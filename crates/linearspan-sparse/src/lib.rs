@@ -22,13 +22,17 @@
     )
 )]
 
+pub mod amd;
 pub mod banded;
+pub mod cholesky;
 pub mod csc;
 pub mod csr;
 pub mod pcg;
 pub mod spmv;
 
+pub use amd::{AmdOrder, amd_order, amd_order_csc};
 pub use banded::{BandedCholesky, banded_spd_trace_ainv_b, solve_banded_spd};
+pub use cholesky::SparseCholesky;
 pub use csc::{CscMat, CscView};
 pub use csr::{CsrMat, CsrView};
 pub use pcg::{PcgScratch, solve_spd_cg_into};
@@ -47,4 +51,16 @@ pub(crate) fn validate_finite_slice(values: &[f64], name: &str) -> linearspan_co
         }
     }
     Ok(())
+}
+
+/// Neumaier compensated accumulation step (`sum + comp`).
+#[inline]
+pub(crate) fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
+    let t = *sum + term;
+    if sum.abs() >= term.abs() {
+        *comp += (*sum - t) + term;
+    } else {
+        *comp += (term - t) + *sum;
+    }
+    *sum = t;
 }

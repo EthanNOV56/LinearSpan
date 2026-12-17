@@ -3,19 +3,7 @@
 
 use linearspan_core::{Error, Result};
 
-use crate::validate_finite_slice;
-
-/// Neumaier compensated accumulation step (`sum + comp`).
-#[inline]
-fn neumaier_add(sum: &mut f64, comp: &mut f64, x: f64) {
-    let t = *sum + x;
-    if sum.abs() >= x.abs() {
-        *comp += (*sum - t) + x;
-    } else {
-        *comp += (x - t) + *sum;
-    }
-    *sum = t;
-}
+use crate::{neumaier_add, validate_finite_slice};
 
 /// Validate lower-band slice shapes and finiteness for a symmetric `n x n` banded matrix.
 ///

@@ -1,0 +1,1061 @@
+//! Up-looking simplicial sparse Cholesky factorization ($P A P^\top = L L^\top$) with
+//! Approximate Minimum Degree (AMD) fill-reducing ordering and exact power-of-two scaling.
+//!
+//! # Triangle Convention
+//!
+//! [`SparseCholesky::factor`], [`SparseCholesky::factor_view`], and
+//! [`CscMat::solve_spd_cholesky`] read **strictly the lower triangle (`row >= col`)** of
+//! the input CSC matrix, ignoring any entries in the strict upper triangle (`row < col`).
+//! Consequently:
+//! - Full symmetric CSC matrices and lower-triangular CSC matrices produce bitwise
+//!   identical factorizations, log-determinants, and solutions.
+//! - Upper-only CSC matrices (missing diagonal or lower entries) fail closed with
+//!   [`Error::NotPositiveDefinite`].
+
+use linearspan_core::{Error, Result, exact_pow2_scale};
+
+use crate::amd::{NONE, PatternMode, symbolic_analysis};
+use crate::csc::{CscMat, CscView};
+use crate::{neumaier_add, validate_finite_slice};
+
+/// Exponent threshold ($|e| > 400$, roughly $10^{\pm 120}$) beyond which exact power-of-two
+/// scaling ($2^{-e}$) is activated to prevent intermediate overflow and subnormal underflow
+/// while introducing 0 ULP mantissa rounding.
+const SCALE_EXP_THRESHOLD: i32 = 400;
+
+/// Reusable up-looking simplicial sparse Cholesky factorization $P A P^\top = L L^\top$.
+///
+/// Each column `j` of the lower-triangular CSC factor $L$ stores its strictly positive
+/// diagonal entry $(j, L_{j, j})$ first at `l_col_ptr[j]`, followed by strictly increasing
+/// off-diagonal row indices $r > j$.
+///
+/// Permutation convention matches [`crate::amd::AmdOrder`]:
+/// `(P A P^T)_{k, m} = A_{perm[k], perm[m]}` and
+/// `inv_perm[perm[k]] == k`.
+#[derive(Debug, Clone)]
+pub struct SparseCholesky {
+    n: usize,
+    perm: Vec<usize>,
+    inv_perm: Vec<usize>,
+    l_col_ptr: Vec<usize>,
+    l_row_idx: Vec<usize>,
+    l_values: Vec<f64>,
+    scale_exp: i32,
+    log_det: f64,
+}
+
+impl SparseCholesky {
+    /// Factorize a symmetric positive definite owned [`CscMat`] as $P A P^\top = L L^\top$.
+    ///
+    /// Only the lower triangle (`row >= col`) of `a` is accessed, so both full symmetric
+    /// and lower-triangular CSC representations are accepted identically.
+    ///
+    /// # Errors
+    ///
+    /// Propagates all errors from [`SparseCholesky::factor_view`].
+    #[inline]
+    pub fn factor(a: &CscMat) -> Result<Self> {
+        Self::factor_view(a.as_view())
+    }
+
+    /// Factorize a symmetric positive definite [`CscView`] as $P A P^\top = L L^\top$.
+    ///
+    /// Only the lower triangle (`row >= col`) of `a` is accessed, so both full symmetric
+    /// and lower-triangular CSC representations produce identical factorizations.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`Error::DimensionMismatch`] if `a` is not square,
+    /// - [`Error::NonFiniteInput`] if `a` contains `NaN` or infinite values,
+    /// - [`Error::NotPositiveDefinite`] if any diagonal entry is missing (`0.0`) or `<= 0.0`,
+    ///   or if a non-positive pivot is encountered during elimination, or
+    /// - [`Error::NumericalInstability`] if symbolic nonzero counts or intermediate arithmetic
+    ///   overflow.
+    pub fn factor_view(a: CscView<'_, f64>) -> Result<Self> {
+        let n = a.nrows();
+        if a.ncols() != n {
+            return Err(Error::DimensionMismatch {
+                context: "SparseCholesky matrix must be square".to_owned(),
+                expected: n,
+                actual: a.ncols(),
+            });
+        }
+        validate_finite_slice(a.values(), "a.values")?;
+
+        if n == 0 {
+            return Ok(Self {
+                n: 0,
+                perm: Vec::new(),
+                inv_perm: Vec::new(),
+                l_col_ptr: vec![0],
+                l_row_idx: Vec::new(),
+                l_values: Vec::new(),
+                scale_exp: 0,
+                log_det: 0.0,
+            });
+        }
+
+        let col_ptr = a.col_ptr();
+        let row_idx = a.row_idx();
+        let values = a.values();
+
+        // Upfront diagonal positivity scan and lower-triangle magnitude scan (`row >= col`).
+        let mut max_abs = 0.0_f64;
+        for col in 0..n {
+            let start = col_ptr[col];
+            let end = col_ptr[col + 1];
+            let rows = &row_idx[start..end];
+            let vals = &values[start..end];
+
+            let lower_offset = rows.partition_point(|&r| r < col);
+            let diag = if lower_offset < rows.len() && rows[lower_offset] == col {
+                vals[lower_offset]
+            } else {
+                0.0
+            };
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(Error::NotPositiveDefinite {
+                    pivot_index: col,
+                    pivot_value: diag,
+                });
+            }
+
+            for &v in &vals[lower_offset..] {
+                let av = v.abs();
+                if av > max_abs {
+                    max_abs = av;
+                }
+            }
+        }
+
+        let raw_exp = pow2_exponent(max_abs);
+        let scale_exp = if raw_exp.abs() > SCALE_EXP_THRESHOLD {
+            raw_exp
+        } else {
+            0
+        };
+
+        // 1. AMD fill-reducing ordering + postordered etree + exact column counts
+        //    strictly over the lower-triangle sparsity pattern (`row >= col`).
+        let sym = symbolic_analysis(n, col_ptr, row_idx, PatternMode::LowerOnly)?;
+        let perm = sym.perm;
+        let inv_perm = sym.inv_perm;
+        let parent = sym.parent;
+        let l_col_ptr = sym.l_col_ptr;
+        let lnz = l_col_ptr[n];
+
+        // 2. Scatter lower triangle (`row >= col`) of `A` into upper triangle + diagonal
+        //    (`i <= k`) of permuted `C = P \tilde{A} P^T`, scaling by exact `2^{-scale_exp}`.
+        let (c_col_ptr, c_row_idx, c_values) =
+            build_permuted_upper_csc(n, col_ptr, row_idx, values, &inv_perm, -scale_exp);
+
+        // 3. Up-looking simplicial numeric Cholesky (`cs_chol` via `ereach` topological reach).
+        let mut l_row_idx = vec![0_usize; lnz];
+        let mut l_values = vec![0.0_f64; lnz];
+        let mut col_write = l_col_ptr[..n].to_vec();
+
+        let mut x = vec![0.0_f64; n];
+        let mut visited = vec![0_usize; n];
+        let mut reach_stack = vec![0_usize; n];
+        let mut path_buf = vec![0_usize; n];
+
+        let mut sum_ln_diag = 0.0_f64;
+        let mut comp_ln_diag = 0.0_f64;
+
+        for k in 0..n {
+            let tag = k + 1;
+            visited[k] = tag;
+            let mut top = n;
+            let mut d = 0.0_f64;
+
+            // Scatter column `k` of `C_upper` into dense workspace `x` and compute `ereach(k)`
+            // in topological descendant-before-ancestor order (`reach_stack[top..n]`).
+            for pos in c_col_ptr[k]..c_col_ptr[k + 1] {
+                let i = c_row_idx[pos];
+                let val = c_values[pos];
+                if i == k {
+                    d = val;
+                } else {
+                    x[i] = val;
+                    let mut path_len = 0_usize;
+                    let mut r = i;
+                    while r != NONE && visited[r] != tag {
+                        path_buf[path_len] = r;
+                        path_len += 1;
+                        visited[r] = tag;
+                        r = parent[r];
+                    }
+                    while path_len > 0 {
+                        path_len -= 1;
+                        top -= 1;
+                        reach_stack[top] = path_buf[path_len];
+                    }
+                }
+            }
+
+            // Up-looking sparse triangular solve `L_{0..k, 0..k} l_k = C_{0..k, k}`.
+            for &j in &reach_stack[top..n] {
+                let xj = x[j];
+                x[j] = 0.0;
+
+                let j_start = l_col_ptr[j];
+                let j_cur_end = col_write[j];
+                let l_jj = l_values[j_start];
+                let l_kj = xj / l_jj;
+                if !l_kj.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!(
+                            "non-finite off-diagonal Cholesky factor entry at ({k}, {j})"
+                        ),
+                    });
+                }
+
+                for p in (j_start + 1)..j_cur_end {
+                    let r = l_row_idx[p];
+                    x[r] = (-l_values[p]).mul_add(l_kj, x[r]);
+                }
+
+                d = (-l_kj).mul_add(l_kj, d);
+
+                l_row_idx[j_cur_end] = k;
+                l_values[j_cur_end] = l_kj;
+                col_write[j] = j_cur_end + 1;
+            }
+
+            if !d.is_finite() {
+                if d.is_sign_negative() {
+                    return Err(Error::NotPositiveDefinite {
+                        pivot_index: k,
+                        pivot_value: d,
+                    });
+                }
+                return Err(Error::NumericalInstability {
+                    detail: format!("Cholesky pivot overflowed or became NaN at step {k}"),
+                });
+            }
+            if d <= 0.0 {
+                let unscaled = scale_by_pow2(d, scale_exp);
+                let reported = if unscaled.is_finite() && (unscaled < 0.0 || d == 0.0) {
+                    unscaled
+                } else {
+                    d
+                };
+                return Err(Error::NotPositiveDefinite {
+                    pivot_index: k,
+                    pivot_value: reported,
+                });
+            }
+
+            let l_kk = d.sqrt();
+            neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
+
+            // Diagonal entry `(k, l_kk)` is stored first in column `k`.
+            let k_start = col_write[k];
+            l_row_idx[k_start] = k;
+            l_values[k_start] = l_kk;
+            col_write[k] = k_start + 1;
+        }
+
+        // Verify symbolic column counts matched numeric reach counts identically.
+        for j in 0..n {
+            if col_write[j] != l_col_ptr[j + 1] {
+                return Err(Error::NumericalInstability {
+                    detail: format!(
+                        "symbolic/numeric Cholesky column count mismatch at column {j}: expected {}, wrote {}",
+                        l_col_ptr[j + 1] - l_col_ptr[j],
+                        col_write[j] - l_col_ptr[j]
+                    ),
+                });
+            }
+        }
+
+        let scale_log_shift = ((n as f64) * (scale_exp as f64)) * core::f64::consts::LN_2;
+        let log_det = 2.0 * (sum_ln_diag + comp_ln_diag) + scale_log_shift;
+
+        Ok(Self {
+            n,
+            perm,
+            inv_perm,
+            l_col_ptr,
+            l_row_idx,
+            l_values,
+            scale_exp,
+            log_det,
+        })
+    }
+
+    /// Solve $A x = b$ using the precomputed sparse Cholesky factorization, returning $x$.
+    ///
+    /// # Errors
+    ///
+    /// Propagates all dimension, finiteness, and overflow errors from [`Self::solve_into`].
+    pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
+        if b.len() != self.n {
+            return Err(Error::DimensionMismatch {
+                context: "SparseCholesky right-hand side b".to_owned(),
+                expected: self.n,
+                actual: b.len(),
+            });
+        }
+        validate_finite_slice(b, "b")?;
+        let mut x = vec![0.0_f64; self.n];
+        let mut work = vec![0.0_f64; self.n];
+        self.solve_into(b, &mut x, &mut work)?;
+        Ok(x)
+    }
+
+    /// Solve $A x = b$ via $x = P^\top L^{-\top} L^{-1} P b$ into `x` using caller-supplied
+    /// scratch slice `work` (length `>= self.len()`), performing **strictly zero heap allocations**.
+    ///
+    /// `x` is left completely unmodified if any validation, numerical overflow, or
+    /// unrepresentable underflow error occurs.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`Error::DimensionMismatch`] if `b.len() != self.len()`, `x.len() != self.len()`,
+    ///   or `work.len() < self.len()`,
+    /// - [`Error::NonFiniteInput`] if `b` contains `NaN` or infinite values, or
+    /// - [`Error::NumericalInstability`] if the solution overflows to a non-finite value or
+    ///   underflows completely to `0.0` for a nonzero right-hand side.
+    pub fn solve_into(&self, b: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<()> {
+        let n = self.n;
+        if b.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "SparseCholesky right-hand side b".to_owned(),
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        if x.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "SparseCholesky solution buffer x".to_owned(),
+                expected: n,
+                actual: x.len(),
+            });
+        }
+        if work.len() < n {
+            return Err(Error::DimensionMismatch {
+                context: "SparseCholesky scratch buffer work".to_owned(),
+                expected: n,
+                actual: work.len(),
+            });
+        }
+
+        let mut b_max = 0.0_f64;
+        for (index, &val) in b.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: "b".to_owned(),
+                    index,
+                });
+            }
+            let av = val.abs();
+            if av > b_max {
+                b_max = av;
+            }
+        }
+
+        if n == 0 {
+            return Ok(());
+        }
+        if b_max == 0.0 {
+            x.fill(0.0);
+            return Ok(());
+        }
+
+        let b_raw_exp = pow2_exponent(b_max);
+        let use_scaling = self.scale_exp != 0 || b_raw_exp.abs() > SCALE_EXP_THRESHOLD;
+        let b_exp = if use_scaling { b_raw_exp } else { 0 };
+
+        let w = &mut work[..n];
+
+        // 1. Permute `w = P b` (with exact 0-ULP power-of-two normalization when needed).
+        if b_exp == 0 {
+            for (k, &orig) in self.perm.iter().enumerate() {
+                w[k] = b[orig];
+            }
+        } else {
+            let neg_b_exp = -b_exp;
+            for (k, &orig) in self.perm.iter().enumerate() {
+                w[k] = scale_by_pow2(b[orig], neg_b_exp);
+            }
+        }
+
+        // 2. Column-oriented forward substitution `L y = w` in-place.
+        for j in 0..n {
+            let p0 = self.l_col_ptr[j];
+            let p1 = self.l_col_ptr[j + 1];
+            let yj = w[j] / self.l_values[p0];
+            w[j] = yj;
+            if yj != 0.0 {
+                let rows = &self.l_row_idx[(p0 + 1)..p1];
+                let vals = &self.l_values[(p0 + 1)..p1];
+                for (&r, &l_rj) in rows.iter().zip(vals.iter()) {
+                    w[r] = (-l_rj).mul_add(yj, w[r]);
+                }
+            }
+        }
+
+        // 3. Column-oriented backward substitution `L^T z = y` in-place.
+        for j in (0..n).rev() {
+            let p0 = self.l_col_ptr[j];
+            let p1 = self.l_col_ptr[j + 1];
+            let mut acc = w[j];
+            let rows = &self.l_row_idx[(p0 + 1)..p1];
+            let vals = &self.l_values[(p0 + 1)..p1];
+            for (&r, &l_rj) in rows.iter().zip(vals.iter()) {
+                acc = (-l_rj).mul_add(w[r], acc);
+            }
+            w[j] = acc / self.l_values[p0];
+        }
+
+        // 4. Unscale in `w` and verify finiteness and non-total-underflow before touching `x`
+        //    (fail-closed: since `b != 0` and `A` is SPD, `A^{-1} b == 0` indicates unrepresentable
+        //    underflow), then scatter `x = P^T z`.
+        let out_shift = b_exp - self.scale_exp;
+        let mut any_nonzero = false;
+        if out_shift == 0 {
+            for &val in w.iter() {
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "SparseCholesky triangular solve produced non-finite value"
+                            .to_owned(),
+                    });
+                }
+                if val != 0.0 {
+                    any_nonzero = true;
+                }
+            }
+        } else {
+            for slot in w.iter_mut() {
+                let unscaled = scale_by_pow2(*slot, out_shift);
+                if !unscaled.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "SparseCholesky unscaled solution overflowed to non-finite"
+                            .to_owned(),
+                    });
+                }
+                if unscaled != 0.0 {
+                    any_nonzero = true;
+                }
+                *slot = unscaled;
+            }
+        }
+
+        if !any_nonzero {
+            return Err(Error::NumericalInstability {
+                detail:
+                    "SparseCholesky unscaled solution underflowed completely to zero for nonzero RHS"
+                        .to_owned(),
+            });
+        }
+
+        for (k, &orig) in self.perm.iter().enumerate() {
+            x[orig] = w[k];
+        }
+        Ok(())
+    }
+
+    /// Natural logarithm of the determinant $\ln \det(A)$, adjusted for exact power-of-two
+    /// matrix scaling so extreme-scale matrices ($10^{\pm 300}$) never overflow or underflow.
+    #[inline]
+    #[must_use]
+    pub const fn log_det(&self) -> f64 {
+        self.log_det
+    }
+
+    /// Total number of stored nonzeros in the lower-triangular Cholesky factor $L$
+    /// (including the $n$ diagonal entries).
+    #[inline]
+    #[must_use]
+    pub fn nnz_l(&self) -> usize {
+        self.l_values.len()
+    }
+
+    /// Matrix dimension `n`.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Returns `true` if `n == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Fill-reducing permutation of length `n` (`(P A P^T)_{k, m} = A_{perm[k], perm[m]}`).
+    #[inline]
+    #[must_use]
+    pub fn perm(&self) -> &[usize] {
+        &self.perm
+    }
+
+    /// Inverse permutation of length `n` (`inv_perm[perm[k]] == k`).
+    #[inline]
+    #[must_use]
+    pub fn inv_perm(&self) -> &[usize] {
+        &self.inv_perm
+    }
+}
+
+impl CscMat {
+    /// Solve a symmetric positive definite linear system $A x = b$ via AMD-ordered
+    /// simplicial sparse Cholesky factorization ($P A P^\top = L L^\top$).
+    ///
+    /// Only the lower triangular part (`row >= col`) of `self` is accessed, so both
+    /// full symmetric and lower-triangular CSC matrices are accepted identically.
+    ///
+    /// For solving multiple right-hand sides against the same matrix, factor once with
+    /// [`SparseCholesky::factor`] and reuse [`SparseCholesky::solve_into`].
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`Error::DimensionMismatch`] if `self` is not square or `b.len() != self.nrows()`,
+    /// - [`Error::NonFiniteInput`] if `b` contains `NaN` or infinite values,
+    /// - [`Error::NotPositiveDefinite`] if `self` is not strictly positive definite, or
+    /// - [`Error::NumericalInstability`] if factorization or back-substitution overflows.
+    pub fn solve_spd_cholesky(&self, b: &[f64]) -> Result<Vec<f64>> {
+        let n = self.nrows();
+        if self.ncols() != n {
+            return Err(Error::DimensionMismatch {
+                context: "CscMat::solve_spd_cholesky matrix must be square".to_owned(),
+                expected: n,
+                actual: self.ncols(),
+            });
+        }
+        if b.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "CscMat::solve_spd_cholesky right-hand side b".to_owned(),
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        validate_finite_slice(b, "b")?;
+
+        let chol = SparseCholesky::factor(self)?;
+        chol.solve(b)
+    }
+}
+
+/// Extract integer power-of-two exponent $\lfloor \log_2 |v| \rfloor \in [-1074, 1023]$
+/// for finite positive `v` via [`linearspan_core::exact_pow2_scale`].
+#[inline]
+fn pow2_exponent(v: f64) -> i32 {
+    if !v.is_finite() || v == 0.0 {
+        return 0;
+    }
+    let s = exact_pow2_scale(v);
+    let bits = s.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    if biased > 0 {
+        biased - 1023
+    } else {
+        -1074 + (bits.trailing_zeros() as i32)
+    }
+}
+
+/// Normal IEEE-754 power of two $2^{\text{exp}}$ for $\text{exp} \in [-1022, 1023]$.
+#[inline]
+const fn pow2_normal(exp: i32) -> f64 {
+    f64::from_bits(((1023 + exp) as u64) << 52)
+}
+
+/// Multiply `val` by $2^{\text{shift}}$ in exact power-of-two steps (`0` ULP mantissa rounding
+/// for all normal outputs, safely bridging subnormal-to-normal spans $> 1023$ bits).
+#[inline]
+fn scale_by_pow2(mut val: f64, mut shift: i32) -> f64 {
+    while shift > 600 {
+        val *= pow2_normal(600);
+        shift -= 600;
+    }
+    while shift < -600 {
+        val *= pow2_normal(-600);
+        shift += 600;
+    }
+    if shift != 0 {
+        val *= pow2_normal(shift);
+    }
+    val
+}
+
+/// Scatter strictly the lower triangle (`row >= col`) of `A` into the upper triangle + diagonal
+/// (`i <= k`) of permuted $C = P \tilde{A} P^\top$, scaling every entry by $2^{\text{shift}}$.
+fn build_permuted_upper_csc(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    values: &[f64],
+    inv_perm: &[usize],
+    shift: i32,
+) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+    let mut counts = vec![0_usize; n];
+    for orig_col in 0..n {
+        let pcol = inv_perm[orig_col];
+        let rows = &row_idx[col_ptr[orig_col]..col_ptr[orig_col + 1]];
+        let start_off = rows.partition_point(|&r| r < orig_col);
+        for &orig_row in &rows[start_off..] {
+            let prow = inv_perm[orig_row];
+            let hi = prow.max(pcol);
+            counts[hi] += 1;
+        }
+    }
+
+    let mut c_col_ptr = vec![0_usize; n + 1];
+    for k in 0..n {
+        c_col_ptr[k + 1] = c_col_ptr[k] + counts[k];
+    }
+    let total = c_col_ptr[n];
+    let mut c_row_idx = vec![0_usize; total];
+    let mut c_values = vec![0.0_f64; total];
+    let mut write = c_col_ptr[..n].to_vec();
+
+    for orig_col in 0..n {
+        let pcol = inv_perm[orig_col];
+        let start = col_ptr[orig_col];
+        let end = col_ptr[orig_col + 1];
+        let rows = &row_idx[start..end];
+        let vals = &values[start..end];
+        let start_off = rows.partition_point(|&r| r < orig_col);
+        for (&orig_row, &val) in rows[start_off..].iter().zip(vals[start_off..].iter()) {
+            let prow = inv_perm[orig_row];
+            let lo = prow.min(pcol);
+            let hi = prow.max(pcol);
+            let pos = write[hi];
+            c_row_idx[pos] = lo;
+            c_values[pos] = if shift == 0 {
+                val
+            } else {
+                scale_by_pow2(val, shift)
+            };
+            write[hi] = pos + 1;
+        }
+    }
+
+    (c_col_ptr, c_row_idx, c_values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SparseCholesky;
+    use crate::amd::amd_order_csc;
+    use crate::csc::{CscMat, CscView};
+    use crate::spmv::spmv_csc;
+    use linearspan_core::{Error, l2_norm};
+
+    /// Reference dense Cholesky factorization `A = L L^T` (row-major `n x n`) returning `(L, log_det)`.
+    fn dense_cholesky_ref(a: &[f64], n: usize) -> (Vec<f64>, f64) {
+        let mut l = vec![0.0_f64; n * n];
+        let mut log_det = 0.0_f64;
+        for i in 0..n {
+            for j in 0..=i {
+                let mut sum = a[i * n + j];
+                for p in 0..j {
+                    sum -= l[i * n + p] * l[j * n + p];
+                }
+                if i == j {
+                    assert!(sum > 0.0, "reference dense matrix not SPD at {i}: {sum}");
+                    let lii = sum.sqrt();
+                    l[i * n + i] = lii;
+                    log_det += 2.0 * lii.ln();
+                } else {
+                    l[i * n + j] = sum / l[j * n + j];
+                }
+            }
+        }
+        (l, log_det)
+    }
+
+    fn dense_chol_solve_ref(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
+        let mut y = vec![0.0_f64; n];
+        for i in 0..n {
+            let mut sum = b[i];
+            for j in 0..i {
+                sum -= l[i * n + j] * y[j];
+            }
+            y[i] = sum / l[i * n + i];
+        }
+        let mut x = vec![0.0_f64; n];
+        for i in (0..n).rev() {
+            let mut sum = y[i];
+            for j in (i + 1)..n {
+                sum -= l[j * n + i] * x[j];
+            }
+            x[i] = sum / l[i * n + i];
+        }
+        x
+    }
+
+    fn rel_l2_err(got: &[f64], expected: &[f64]) -> f64 {
+        let diff: Vec<f64> = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(&g, &e)| g - e)
+            .collect();
+        let denom = l2_norm(expected);
+        if denom == 0.0 {
+            l2_norm(&diff)
+        } else {
+            l2_norm(&diff) / denom
+        }
+    }
+
+    fn build_2d_grid_laplacian(gx: usize, gy: usize) -> CscMat {
+        let n = gx * gy;
+        let mut triplets = Vec::with_capacity(5 * n);
+        for y in 0..gy {
+            for x in 0..gx {
+                let u = y * gx + x;
+                triplets.push((u, u, 4.25 + 0.01 * ((u % 7) as f64)));
+                if x + 1 < gx {
+                    let v = y * gx + (x + 1);
+                    triplets.push((u, v, -1.0));
+                    triplets.push((v, u, -1.0));
+                }
+                if y + 1 < gy {
+                    let v = (y + 1) * gx + x;
+                    triplets.push((u, v, -0.95));
+                    triplets.push((v, u, -0.95));
+                }
+            }
+        }
+        CscMat::from_triplets(n, n, &triplets).unwrap()
+    }
+
+    #[test]
+    fn sparse_cholesky_matches_dense_across_banded_grid_arrow_and_random_spd() {
+        // 1. Banded SPD (pentadiagonal + off-band links, n = 48)
+        let n_band = 48;
+        let mut band_triplets = Vec::new();
+        for i in 0..n_band {
+            band_triplets.push((i, i, 6.0 + 0.1 * (i as f64)));
+            for &(off, val) in &[(1_usize, -1.2), (2, 0.35), (5, -0.25)] {
+                if i + off < n_band {
+                    band_triplets.push((i, i + off, val));
+                    band_triplets.push((i + off, i, val));
+                }
+            }
+        }
+        let banded_mat = CscMat::from_triplets(n_band, n_band, &band_triplets).unwrap();
+
+        // 2. 2D grid Laplacians (10x10 and 20x20): also verify amd_order.estimated_lnz == chol.nnz_l()!
+        let grid_10 = build_2d_grid_laplacian(10, 10);
+        let grid_20 = build_2d_grid_laplacian(20, 20);
+
+        // 3. Block-arrow SPD (hub block at indices 0..6 coupled to 60 sparse interior nodes)
+        let n_hub = 6_usize;
+        let n_leaf = 60_usize;
+        let n_arrow = n_hub + n_leaf;
+        let mut arrow_triplets = Vec::new();
+        for i in 0..n_arrow {
+            arrow_triplets.push((i, i, 15.0 + 0.05 * (i as f64)));
+        }
+        for h in 0..n_hub {
+            for l in 0..n_leaf {
+                let col = n_hub + l;
+                if (h + l) % 2 == 0 {
+                    let v = -0.18 * (1.0 + 0.1 * (h as f64));
+                    arrow_triplets.push((h, col, v));
+                    arrow_triplets.push((col, h, v));
+                }
+            }
+        }
+        for l in 0..(n_leaf - 1) {
+            let u = n_hub + l;
+            arrow_triplets.push((u, u + 1, -0.4));
+            arrow_triplets.push((u + 1, u, -0.4));
+        }
+        let arrow_mat = CscMat::from_triplets(n_arrow, n_arrow, &arrow_triplets).unwrap();
+
+        // 4. Deterministic pseudo-random diagonally-dominant SPD (n = 90)
+        let n_rand = 90_usize;
+        let mut state = 0x1234_5678_9ABC_DEF0_u64;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+        let mut rand_triplets = Vec::new();
+        let mut row_abs_sum = vec![0.0_f64; n_rand];
+        for col in 0..n_rand {
+            for row in (col + 1)..n_rand {
+                if (next_u64() % 100) < 9 {
+                    let mag = ((next_u64() >> 11) as f64) / ((1_u64 << 53) as f64) - 0.5;
+                    rand_triplets.push((row, col, mag));
+                    rand_triplets.push((col, row, mag));
+                    row_abs_sum[row] += mag.abs();
+                    row_abs_sum[col] += mag.abs();
+                }
+            }
+        }
+        for (i, &s) in row_abs_sum.iter().enumerate() {
+            rand_triplets.push((i, i, s + 2.5 + 0.03 * (i as f64)));
+        }
+        let rand_mat = CscMat::from_triplets(n_rand, n_rand, &rand_triplets).unwrap();
+
+        for (label, mat) in [
+            ("banded", &banded_mat),
+            ("grid_10x10", &grid_10),
+            ("grid_20x20", &grid_20),
+            ("block_arrow", &arrow_mat),
+            ("random_spd", &rand_mat),
+        ] {
+            let n = mat.nrows();
+            let amd = amd_order_csc(mat.as_view()).unwrap();
+            let chol = SparseCholesky::factor(mat).unwrap();
+
+            assert_eq!(chol.len(), n);
+            assert!(!chol.is_empty());
+            assert_eq!(chol.perm(), amd.perm());
+            assert_eq!(chol.inv_perm(), amd.inv_perm());
+            assert_eq!(
+                chol.nnz_l(),
+                amd.estimated_lnz(),
+                "{label}: symbolic estimated_lnz must equal numeric SparseCholesky::nnz_l()"
+            );
+
+            let dense = mat.to_dense_row_major().unwrap();
+            let (dense_l, dense_log_det) = dense_cholesky_ref(&dense, n);
+
+            let log_det_tol = 1e-12 * dense_log_det.abs().max(1.0);
+            assert!(
+                (chol.log_det() - dense_log_det).abs() <= log_det_tol,
+                "{label}: log_det mismatch: sparse={} vs dense={dense_log_det}",
+                chol.log_det()
+            );
+
+            let b: Vec<f64> = (0..n)
+                .map(|i| ((i as f64) * 0.37).sin() - 0.5 * ((i as f64) * 0.19).cos())
+                .collect();
+            let x_expected = dense_chol_solve_ref(&dense_l, n, &b);
+            let x_sparse = chol.solve(&b).unwrap();
+            let x_convenience = mat.solve_spd_cholesky(&b).unwrap();
+
+            assert!(
+                rel_l2_err(&x_sparse, &x_expected) <= 1e-12,
+                "{label}: relative error {} exceeded 1e-12",
+                rel_l2_err(&x_sparse, &x_expected)
+            );
+            assert_eq!(x_sparse, x_convenience);
+
+            // Also verify forward residual ||A x - b||_2 / ||b||_2 <= 1e-12
+            let ax = spmv_csc(mat.as_view(), &x_sparse).unwrap();
+            assert!(
+                rel_l2_err(&ax, &b) <= 1e-12,
+                "{label}: residual {} exceeded 1e-12",
+                rel_l2_err(&ax, &b)
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_cholesky_lower_only_matches_full_and_ignores_strict_upper_noise() {
+        let full = build_2d_grid_laplacian(6, 6);
+        let n = full.nrows();
+
+        let mut lower_only_triplets = Vec::new();
+        let mut upper_noisy_triplets = Vec::new();
+        for col in 0..n {
+            if let Some((rows, vals)) = full.col_entries(col) {
+                for (&row, &val) in rows.iter().zip(vals.iter()) {
+                    if row >= col {
+                        lower_only_triplets.push((row, col, val));
+                        upper_noisy_triplets.push((row, col, val));
+                    }
+                }
+            }
+        }
+        // Inject arbitrary extra entries into strict upper triangle (`row < col`):
+        upper_noisy_triplets.push((0, n - 1, 999.0));
+        upper_noisy_triplets.push((1, n - 2, -777.0));
+
+        let lower_mat = CscMat::from_triplets(n, n, &lower_only_triplets).unwrap();
+        let noisy_mat = CscMat::from_triplets(n, n, &upper_noisy_triplets).unwrap();
+
+        let chol_full = SparseCholesky::factor(&full).unwrap();
+        let chol_lower = SparseCholesky::factor(&lower_mat).unwrap();
+        let chol_noisy = SparseCholesky::factor(&noisy_mat).unwrap();
+
+        assert_eq!(chol_full.nnz_l(), chol_lower.nnz_l());
+        assert_eq!(chol_full.nnz_l(), chol_noisy.nnz_l());
+        assert_eq!(chol_full.log_det(), chol_lower.log_det());
+        assert_eq!(chol_full.log_det(), chol_noisy.log_det());
+
+        let b: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 - 2.0).collect();
+        let x_full = chol_full.solve(&b).unwrap();
+        let x_lower = chol_lower.solve(&b).unwrap();
+        let x_noisy = chol_noisy.solve(&b).unwrap();
+        assert_eq!(x_full, x_lower);
+        assert_eq!(x_full, x_noisy);
+    }
+
+    #[test]
+    fn sparse_cholesky_extreme_scales_1e_plus_minus_300_and_zero_rhs() {
+        let base = build_2d_grid_laplacian(5, 5);
+        let n = base.nrows();
+        let b_unit: Vec<f64> = (0..n)
+            .map(|i| 1.0 + 0.3 * ((i as f64) * 0.5).sin())
+            .collect();
+
+        let base_chol = SparseCholesky::factor(&base).unwrap();
+        let x_ref = base_chol.solve(&b_unit).unwrap();
+        let base_log_det = base_chol.log_det();
+
+        for &scale in &[1e-300_f64, 1e300_f64] {
+            let mut scaled_triplets = Vec::new();
+            for col in 0..n {
+                if let Some((rows, vals)) = base.col_entries(col) {
+                    for (&row, &val) in rows.iter().zip(vals.iter()) {
+                        scaled_triplets.push((row, col, val * scale));
+                    }
+                }
+            }
+            let a_scaled = CscMat::from_triplets(n, n, &scaled_triplets).unwrap();
+            let chol_scaled = SparseCholesky::factor(&a_scaled).unwrap();
+
+            // 1. (scale * A) x = (scale * b) => x == x_ref
+            let b_same_scale: Vec<f64> = b_unit.iter().map(|&v| v * scale).collect();
+            let x_same = chol_scaled.solve(&b_same_scale).unwrap();
+            assert!(
+                rel_l2_err(&x_same, &x_ref) <= 1e-12,
+                "scale={scale:e} same-scale RHS error={}",
+                rel_l2_err(&x_same, &x_ref)
+            );
+
+            // 2. (scale * A) x = b_unit => x == x_ref / scale
+            let x_unit_rhs = chol_scaled.solve(&b_unit).unwrap();
+            let x_expected_scaled: Vec<f64> = x_ref.iter().map(|&v| v / scale).collect();
+            assert!(
+                rel_l2_err(&x_unit_rhs, &x_expected_scaled) <= 1e-12,
+                "scale={scale:e} unit-RHS error={}",
+                rel_l2_err(&x_unit_rhs, &x_expected_scaled)
+            );
+
+            // 3. log_det(scale * A) == log_det(A) + n * ln(scale)
+            let expected_log_det = base_log_det + (n as f64) * scale.ln();
+            let tol = 1e-12 * expected_log_det.abs().max(1.0);
+            assert!(
+                (chol_scaled.log_det() - expected_log_det).abs() <= tol,
+                "scale={scale:e}: log_det={} vs expected={expected_log_det}",
+                chol_scaled.log_det()
+            );
+
+            // 4. Zero RHS returns exact zeros
+            let x_zero = chol_scaled.solve(&vec![0.0; n]).unwrap();
+            assert_eq!(x_zero, vec![0.0; n]);
+        }
+
+        // Empty 0x0 edge case
+        let empty = CscMat::zeros(0, 0).unwrap();
+        let empty_chol = SparseCholesky::factor(&empty).unwrap();
+        assert!(empty_chol.is_empty());
+        assert_eq!(empty_chol.len(), 0);
+        assert_eq!(empty_chol.nnz_l(), 0);
+        assert_eq!(empty_chol.log_det(), 0.0);
+        assert_eq!(empty_chol.solve(&[]).unwrap(), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn sparse_cholesky_rejects_non_spd_non_finite_and_mismatched_dimensions() {
+        // 1. Missing / zero diagonal (e.g. upper-only off-diagonal matrix)
+        let missing_diag = CscMat::from_triplets(2, 2, &[(0, 0, 2.0), (0, 1, -0.5)]).unwrap();
+        assert!(matches!(
+            SparseCholesky::factor(&missing_diag),
+            Err(Error::NotPositiveDefinite { pivot_index: 1, .. })
+        ));
+
+        // 2. Negative diagonal entry
+        let neg_diag = CscMat::from_triplets(2, 2, &[(0, 0, 2.0), (1, 1, -1.0)]).unwrap();
+        assert!(matches!(
+            SparseCholesky::factor(&neg_diag),
+            Err(Error::NotPositiveDefinite { pivot_index: 1, .. })
+        ));
+
+        // 3. Positive diagonal but indefinite Schur complement: [[1, 2], [2, 1]]
+        let indefinite =
+            CscMat::from_triplets(2, 2, &[(0, 0, 1.0), (1, 0, 2.0), (0, 1, 2.0), (1, 1, 1.0)])
+                .unwrap();
+        assert!(matches!(
+            SparseCholesky::factor(&indefinite),
+            Err(Error::NotPositiveDefinite { .. })
+        ));
+
+        // 4. Rectangular matrix
+        let rect = CscMat::zeros(2, 3).unwrap();
+        assert!(matches!(
+            SparseCholesky::factor(&rect),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            rect.solve_spd_cholesky(&[1.0, 2.0]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+
+        // 5. Non-finite RHS & dimension mismatches leaving `x` untouched
+        let spd = CscMat::from_triplets(2, 2, &[(0, 0, 4.0), (1, 0, -1.0), (1, 1, 4.0)]).unwrap();
+        let chol = SparseCholesky::factor(&spd).unwrap();
+        let mut x = vec![42.0, 99.0];
+        let mut work = vec![0.0; 2];
+
+        assert!(matches!(
+            chol.solve_into(&[1.0, f64::NAN], &mut x, &mut work),
+            Err(Error::NonFiniteInput { index: 1, .. })
+        ));
+        assert_eq!(x, vec![42.0, 99.0]);
+
+        assert!(matches!(
+            chol.solve_into(&[1.0, f64::INFINITY], &mut x, &mut work),
+            Err(Error::NonFiniteInput { index: 1, .. })
+        ));
+        assert_eq!(x, vec![42.0, 99.0]);
+
+        assert!(matches!(
+            chol.solve_into(&[1.0], &mut x, &mut work),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            chol.solve_into(&[1.0, 2.0], &mut x[..1], &mut work),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            chol.solve_into(&[1.0, 2.0], &mut x, &mut work[..1]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert_eq!(x, vec![42.0, 99.0]);
+
+        // Also verify CscView::new rejects NaN/Inf matrix values upfront
+        assert!(matches!(
+            CscView::new(1, 1, &[0, 1], &[0], &[f64::NAN]),
+            Err(Error::NonFiniteInput { index: 0, .. })
+        ));
+
+        // 6. Genuine overflow (A ~ 1e-300, b ~ 1e300 => x ~ 1e600) and unrepresentable
+        //    underflow (A ~ 1e300, b ~ 1e-300 => x ~ 1e-600) fail closed with
+        //    Error::NumericalInstability while leaving `x` completely unmodified.
+        let tiny_a =
+            CscMat::from_triplets(2, 2, &[(0, 0, 2e-300), (1, 0, -0.5e-300), (1, 1, 2e-300)])
+                .unwrap();
+        let chol_tiny = SparseCholesky::factor(&tiny_a).unwrap();
+        let mut x_guard = vec![17.0, -23.0];
+        assert!(matches!(
+            chol_tiny.solve_into(&[1e300, -1e300], &mut x_guard, &mut work),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(x_guard, vec![17.0, -23.0]);
+
+        let huge_a =
+            CscMat::from_triplets(2, 2, &[(0, 0, 2e300), (1, 0, -0.5e300), (1, 1, 2e300)]).unwrap();
+        let chol_huge = SparseCholesky::factor(&huge_a).unwrap();
+        assert!(matches!(
+            chol_huge.solve_into(&[1e-300, -1e-300], &mut x_guard, &mut work),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(x_guard, vec![17.0, -23.0]);
+    }
+}
