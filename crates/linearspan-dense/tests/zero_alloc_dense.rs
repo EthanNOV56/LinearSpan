@@ -1,0 +1,303 @@
+//! Integration test proving strictly `0` heap allocations, reallocations, and deallocations
+//! inside repeated `linearspan-dense` hot loops after `Workspace` warm-up, measured via a custom
+//! `#[global_allocator]`.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use linearspan_blas::gemm;
+use linearspan_core::{Col, Mat, Par, Workspace};
+use linearspan_dense::{
+    Cholesky, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu, SmallQr, WeightedMgsBasis,
+    khatri_rao_into, kronecker_into, solve_discrete_lyapunov_into,
+};
+
+struct CountingAllocator;
+
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
+
+#[allow(
+    unsafe_code,
+    reason = "GlobalAlloc implementation required to count heap allocations in zero-alloc tests."
+)]
+// SAFETY: Delegates every allocator operation directly to `std::alloc::System` while incrementing
+// lock-free atomic counters without re-entering the allocator.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` layout invariants for `System`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout invariants for `System`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` pointer and layout invariants for `System`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` pointer and layout invariants for `System`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocSnapshot {
+    allocs: usize,
+    reallocs: usize,
+    deallocs: usize,
+    bytes: usize,
+}
+
+fn snapshot() -> AllocSnapshot {
+    AllocSnapshot {
+        allocs: ALLOC_CALLS.load(Ordering::Relaxed),
+        reallocs: REALLOC_CALLS.load(Ordering::Relaxed),
+        deallocs: DEALLOC_CALLS.load(Ordering::Relaxed),
+        bytes: ALLOC_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+#[test]
+fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
+    const ITERS: usize = 8;
+
+    // 1. Blocked-size SPD matrix (n = 56 > CHOL_NB = 48) + small SPD matrix (n = 12 <= 32).
+    let n_blk = 56;
+    let b_seed = Mat::from_fn(n_blk, n_blk, |i, j| {
+        (((i * 5 + j * 11 + 1) % 23) as f64 - 11.0) * 0.03
+    });
+    let mut spd_src = gemm(b_seed.as_ref(), b_seed.as_ref().transpose(), Par::Seq).unwrap();
+    for i in 0..n_blk {
+        spd_src[(i, i)] += 8.0;
+    }
+    let mut spd_work = spd_src.clone();
+    let chol_owned = Cholesky::factor_with_par(spd_src.as_ref(), Par::Seq).unwrap();
+    let eq_chol = EquilibratedCholesky::factor(spd_src.as_ref()).unwrap();
+    let rhs_blk = Col::from_fn(n_blk, |i| ((i as f64) * 0.25).sin() + 0.5);
+    let mut sol_blk = Col::<f64>::zeros(n_blk);
+    let rhs_mat_blk = Mat::from_fn(n_blk, 4, |i, j| ((i + j + 1) as f64) * 0.1);
+    let mut sol_mat_blk = Mat::<f64>::zeros(n_blk, 4);
+
+    // 2. Blocked-size general nonsymmetric matrix for LU (n = 56 > LU_NB = 48).
+    let lu_src = Mat::from_fn(n_blk, n_blk, |i, j| {
+        let base = (((i * 13 + j * 19 + 3) % 31) as f64 - 15.0) * 0.04;
+        if i == j { base + 7.5 } else { base }
+    });
+    let mut lu_work = lu_src.clone();
+    let mut lu_perm = vec![0_usize; n_blk];
+    let lu_owned = Lu::factor_with_par(lu_src.as_ref(), Par::Seq).unwrap();
+    let eq_lu = EquilibratedLu::factor(lu_src.as_ref()).unwrap();
+
+    // 3. SmallQr design matrix (30 x 5) and RHS.
+    let m_qr = 30;
+    let p_qr = 5;
+    let qr_a = Mat::from_fn(m_qr, p_qr, |i, j| {
+        if j == 0 {
+            1.0
+        } else {
+            let t = (i as f64 - 15.0) / 15.0;
+            t.powi(j as i32) + 0.1 * ((i * (j + 2)) as f64).cos()
+        }
+    });
+    let qr_b = Col::from_fn(m_qr, |i| 1.5 + 0.3 * (i as f64) + ((i as f64) * 0.4).sin());
+    let mut qr_out = Col::<f64>::zeros(p_qr);
+    let small_qr_owned = SmallQr::factor(qr_a.as_ref(), SmallQr::DEFAULT_RANK_TOL).unwrap();
+
+    // 4. WeightedMgsBasis projection.
+    let mgs_w: Vec<f64> = (0..m_qr).map(|i| 1.0 + (i % 5) as f64 * 0.2).collect();
+    let mgs_basis = WeightedMgsBasis::build(
+        qr_a.as_ref(),
+        Some(&mgs_w),
+        WeightedMgsBasis::DEFAULT_REL_TOL,
+    )
+    .unwrap();
+    let mut mgs_y: Vec<f64> = qr_b.as_slice().to_vec();
+
+    // 5. GivensQrState push_row + merge_in_place + solve_ls_into.
+    let mut givens_a = GivensQrState::new(p_qr).unwrap();
+    let mut givens_b = GivensQrState::new(p_qr).unwrap();
+    let mut givens_row = vec![0.0_f64; p_qr];
+    let mut givens_sol = Col::<f64>::zeros(p_qr);
+
+    // 6. Kronecker, Khatri-Rao, and discrete Lyapunov.
+    let k_a = Mat::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0], 2, 2).unwrap();
+    let k_b = Mat::from_row_major_slice(&[0.5, -1.0, 2.0, 1.5], 2, 2).unwrap();
+    let mut kron_out = Mat::<f64>::zeros(4, 4);
+    let mut kr_out = Mat::<f64>::zeros(4, 2);
+
+    let lyap_a = Mat::from_row_major_slice(
+        &[
+            0.65, 0.15, -0.1, 0.05, //
+            -0.1, 0.6, 0.12, -0.05, //
+            0.05, -0.08, 0.7, 0.1, //
+            -0.02, 0.04, -0.06, 0.55,
+        ],
+        4,
+        4,
+    )
+    .unwrap();
+    let lyap_q = Mat::from_row_major_slice(
+        &[
+            2.0, 0.3, -0.1, 0.05, //
+            0.3, 1.5, 0.2, -0.04, //
+            -0.1, 0.2, 1.2, 0.1, //
+            0.05, -0.04, 0.1, 1.0,
+        ],
+        4,
+        4,
+    )
+    .unwrap();
+    let mut lyap_out = Mat::<f64>::zeros(4, 4);
+
+    let mut ws = Workspace::new();
+
+    let mut run_all = |ws: &mut Workspace| -> f64 {
+        // Cholesky::factor_in_place (blocked n = 56) + solve_with_factor_into + owned solve_into/solve_mat_into.
+        spd_work.as_mut().copy_from(spd_src.as_ref()).unwrap();
+        Cholesky::factor_in_place(spd_work.as_mut(), Par::Seq, ws).unwrap();
+        Cholesky::solve_with_factor_into(spd_work.as_ref(), rhs_blk.as_ref(), sol_blk.as_mut())
+            .unwrap();
+        let mut acc = sol_blk[0];
+        chol_owned
+            .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
+            .unwrap();
+        acc += sol_blk[1];
+        chol_owned
+            .solve_mat_into(rhs_mat_blk.as_ref(), sol_mat_blk.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += sol_mat_blk[(0, 0)];
+        eq_chol
+            .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
+            .unwrap();
+        acc += sol_blk[2];
+
+        // Lu::factor_in_place (blocked n = 56) + solve_with_factor_into + owned solve_into/solve_mat_into.
+        lu_work.as_mut().copy_from(lu_src.as_ref()).unwrap();
+        let sign = Lu::factor_in_place(lu_work.as_mut(), &mut lu_perm, Par::Seq, ws).unwrap();
+        Lu::solve_with_factor_into(
+            lu_work.as_ref(),
+            &lu_perm,
+            rhs_blk.as_ref(),
+            sol_blk.as_mut(),
+        )
+        .unwrap();
+        acc += sign * sol_blk[0];
+        lu_owned
+            .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
+            .unwrap();
+        acc += sol_blk[1];
+        lu_owned
+            .solve_mat_into(rhs_mat_blk.as_ref(), sol_mat_blk.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += sol_mat_blk[(0, 1)];
+        eq_lu
+            .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
+            .unwrap();
+        acc += sol_blk[3];
+
+        // SmallQr zero-alloc solve_ls_into + solve_ls_into_from_factor.
+        SmallQr::solve_ls_into(
+            qr_a.as_ref(),
+            qr_b.as_ref(),
+            SmallQr::DEFAULT_RANK_TOL,
+            qr_out.as_mut(),
+            ws,
+        )
+        .unwrap();
+        acc += qr_out[0];
+        small_qr_owned
+            .solve_ls_into_from_factor(qr_b.as_ref(), qr_out.as_mut(), ws)
+            .unwrap();
+        acc += qr_out[1];
+
+        // WeightedMgsBasis zero-alloc in-place residual projection.
+        mgs_y.copy_from_slice(qr_b.as_slice());
+        mgs_basis.project_residual_in_place(&mut mgs_y).unwrap();
+        acc += mgs_y[0];
+
+        // GivensQrState zero-alloc push_row + push_weighted_row + merge_in_place + solve_ls_into.
+        givens_a.reset();
+        givens_b.reset();
+        for i in 0..m_qr {
+            for (j, slot) in givens_row.iter_mut().enumerate() {
+                *slot = qr_a[(i, j)];
+            }
+            if i < m_qr / 2 {
+                givens_a.push_row(&givens_row, qr_b[i]).unwrap();
+            } else {
+                givens_b
+                    .push_weighted_row(&givens_row, qr_b[i], 1.0)
+                    .unwrap();
+            }
+        }
+        givens_a.merge_in_place(&givens_b).unwrap();
+        givens_a.solve_ls_into(1e-12, givens_sol.as_mut()).unwrap();
+        acc += givens_sol[0];
+
+        // Kronecker, Khatri-Rao, and zero-alloc Smith doubling Lyapunov.
+        kronecker_into(k_a.as_ref(), k_b.as_ref(), kron_out.as_mut()).unwrap();
+        khatri_rao_into(k_a.as_ref(), k_b.as_ref(), kr_out.as_mut()).unwrap();
+        solve_discrete_lyapunov_into(
+            lyap_a.as_ref(),
+            lyap_q.as_ref(),
+            lyap_out.as_mut(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        acc += kron_out[(0, 0)] + kr_out[(0, 0)] + lyap_out[(0, 0)];
+
+        acc
+    };
+
+    // Warm up the reusable Workspace once.
+    let warm = run_all(&mut ws);
+    assert!(warm.is_finite());
+    let warmed_cap = ws.capacity_bytes();
+    assert!(warmed_cap > 0);
+
+    // Repeated hot iterations MUST perform strictly 0 allocs/reallocs/deallocs/bytes.
+    let before = snapshot();
+    let mut total = 0.0_f64;
+    for _ in 0..ITERS {
+        ws.reset();
+        total += run_all(&mut ws);
+    }
+    let after = snapshot();
+
+    assert!(total.is_finite());
+    assert_eq!(ws.capacity_bytes(), warmed_cap);
+    assert_eq!(
+        after.allocs - before.allocs,
+        0,
+        "warmed dense hot loop performed unexpected heap allocations"
+    );
+    assert_eq!(
+        after.reallocs - before.reallocs,
+        0,
+        "warmed dense hot loop performed unexpected reallocations"
+    );
+    assert_eq!(
+        after.deallocs - before.deallocs,
+        0,
+        "warmed dense hot loop performed unexpected deallocations"
+    );
+    assert_eq!(after.bytes - before.bytes, 0);
+}

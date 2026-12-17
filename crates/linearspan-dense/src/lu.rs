@@ -1,0 +1,1425 @@
+//! Blocked right-looking partial-pivoting LU factorization ($P A = L U$) and exact
+//! power-of-two row/column equilibrated LU ([`EquilibratedLu`]).
+//!
+//! - Uses BLAS-3 panel-trailing updates ([`linearspan_blas::trsm_unit_lower_left_in_place`] +
+//!   [`linearspan_blas::gemm_into`]) with block size `nb = 48` (compact under Miri).
+//! - Guards singularity via $\min_i |U_{ii}| \le n \varepsilon_{\text{mach}} \max_i |U_{ii}|$,
+//!   failing closed with [`Error::SingularMatrix`].
+//! - Tracks exact permutation cycle parity and computes overflow-safe `(sign, log_abs_det)`
+//!   matching `numpy.linalg.slogdet` via the 2176-bit [`ExactAccumulator`].
+//! - [`EquilibratedLu`] performs row and column power-of-two equilibration entirely in `i32`
+//!   binary exponents before scaling, eliminating intermediate float underflow/overflow even when
+//!   rows and columns simultaneously span `1e-300..1e300`.
+
+use linearspan_blas::{
+    axpy, gemm_into, trsm_unit_lower_left_in_place, trsm_upper_left_in_place,
+    trsv_unit_lower_in_place, trsv_upper_in_place,
+};
+use linearspan_core::{
+    Col, ColMut, ColRef, Error, ExactAccumulator, Mat, MatMut, MatRef, Par, Result, Workspace,
+    auto_factor_par, auto_gemm_par, two_prod, validate_finite_mat_named,
+    validate_finite_slice_named,
+};
+
+use crate::{
+    centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat,
+};
+
+/// Panel block size for right-looking blocked BLAS-3 LU (compact under Miri).
+#[cfg(not(miri))]
+const LU_NB: usize = 48;
+#[cfg(miri)]
+const LU_NB: usize = 16;
+
+/// Swap rows `r1` and `r2` across columns `col_start..col_end` of `a`.
+#[inline]
+fn swap_rows_in_cols(
+    a: &mut MatMut<'_, f64>,
+    r1: usize,
+    r2: usize,
+    col_start: usize,
+    col_end: usize,
+) {
+    if r1 == r2 || col_start >= col_end {
+        return;
+    }
+    for c in col_start..col_end {
+        let tmp = a[(r1, c)];
+        a[(r1, c)] = a[(r2, c)];
+        a[(r2, c)] = tmp;
+    }
+}
+
+/// Copy a `rows x cols` rectangular submatrix `src[r0..r0+rows, c0..c0+cols]` into a contiguous
+/// column-major stack tile.
+#[inline]
+fn copy_block_col_major(
+    src: MatRef<'_, f64>,
+    r0: usize,
+    c0: usize,
+    rows: usize,
+    cols: usize,
+    dst: &mut [f64],
+) {
+    for j in 0..cols {
+        let col_off = j * rows;
+        for i in 0..rows {
+            dst[col_off + i] = src[(r0 + i, c0 + j)];
+        }
+    }
+}
+
+/// Factor an `(n - k) x kb` panel `a[k..n, k..k+kb]` in place with partial row pivoting,
+/// recording local pivot row indices into `local_piv[0..kb]`, updating `row_perm` and
+/// `parity_sign`, and failing immediately on exact-zero or non-finite pivots.
+fn lu_panel_factor(
+    a: &mut MatMut<'_, f64>,
+    k: usize,
+    kb: usize,
+    local_piv: &mut [usize],
+    row_perm: &mut [usize],
+    parity_sign: &mut f64,
+) -> Result<()> {
+    let n = a.nrows();
+    let panel_end = k + kb;
+
+    for (j, piv_slot) in local_piv.iter_mut().enumerate().take(kb) {
+        let col = k + j;
+
+        // Locate partial pivot maximizing |a[(i, col)]| over i in col..n.
+        let mut piv_row = col;
+        let mut max_abs = a[(col, col)].abs();
+        if !max_abs.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: format!("LU panel encountered non-finite entry at ({col}, {col})"),
+            });
+        }
+        for i in (col + 1)..n {
+            let v = a[(i, col)].abs();
+            if !v.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: format!("LU panel encountered non-finite entry at ({i}, {col})"),
+                });
+            }
+            if v > max_abs {
+                max_abs = v;
+                piv_row = i;
+            }
+        }
+
+        *piv_slot = piv_row;
+        if piv_row != col {
+            swap_rows_in_cols(a, col, piv_row, k, panel_end);
+            row_perm.swap(col, piv_row);
+            *parity_sign = -*parity_sign;
+        }
+
+        let u_kk = a[(col, col)];
+        if !u_kk.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: format!("LU pivot at index {col} is non-finite"),
+            });
+        }
+        if u_kk == 0.0 {
+            return Err(Error::SingularMatrix {
+                detail: format!("LU encountered exact zero pivot at column {col}"),
+            });
+        }
+
+        let tail_len = n - (col + 1);
+        if tail_len == 0 {
+            continue;
+        }
+
+        // Scale subdiagonal multipliers L[(col+1)..n, col] /= u_kk and perform rank-1 update
+        // within the panel columns (col+1)..panel_end.
+        if a.is_col_major() {
+            let panel_sub = a
+                .reborrow_mut()
+                .submatrix_mut(col, col, n - col, panel_end - col)?;
+            let (mut col_view, mut rem_cols) = panel_sub.split_at_col_mut(1)?;
+            if let Some(col_slice) = col_view.try_as_col_major_slice_mut() {
+                let l_tail = &mut col_slice[1..];
+                for v in l_tail.iter_mut() {
+                    *v /= u_kk;
+                    if !v.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: format!("LU multiplier overflowed at column {col}"),
+                        });
+                    }
+                }
+                let rem_w = rem_cols.ncols();
+                for _ in 0..rem_w {
+                    let (mut target_col, next_cols) = rem_cols.split_at_col_mut(1)?;
+                    rem_cols = next_cols;
+                    if let Some(t_slice) = target_col.try_as_col_major_slice_mut() {
+                        let u_kc = t_slice[0];
+                        if u_kc != 0.0 {
+                            axpy(-u_kc, l_tail, &mut t_slice[1..])?;
+                        }
+                    } else {
+                        let u_kc = target_col[(0, 0)];
+                        if u_kc != 0.0 {
+                            for (off, &l_ik) in l_tail.iter().enumerate() {
+                                target_col[(1 + off, 0)] =
+                                    (-u_kc).mul_add(l_ik, target_col[(1 + off, 0)]);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Row-major or general strided panel update.
+        for i in (col + 1)..n {
+            let mult = a[(i, col)] / u_kk;
+            if !mult.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: format!("LU multiplier overflowed at ({i}, {col})"),
+                });
+            }
+            a[(i, col)] = mult;
+        }
+        for i in (col + 1)..n {
+            let mult = a[(i, col)];
+            if mult == 0.0 {
+                continue;
+            }
+            for c in (col + 1)..panel_end {
+                a[(i, c)] = (-mult).mul_add(a[(col, c)], a[(i, c)]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Core blocked right-looking partial-pivoting LU factorization in place.
+fn lu_factor_in_place_validated(
+    mut a: MatMut<'_, f64>,
+    row_perm: &mut [usize],
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<f64> {
+    let n = a.nrows();
+    for (i, slot) in row_perm.iter_mut().enumerate() {
+        *slot = i;
+    }
+    let mut parity_sign = 1.0_f64;
+    let mut local_piv = [0_usize; LU_NB];
+    let mut tile_a = [0.0_f64; LU_NB * LU_NB];
+    let mut tile_b = [0.0_f64; LU_NB * LU_NB];
+
+    let mut k = 0_usize;
+    while k < n {
+        let kb = (n - k).min(LU_NB);
+        let k1 = k + kb;
+        let rem = n - k1;
+
+        // 1. Panel factorization A[k..n, k..k1].
+        lu_panel_factor(
+            &mut a,
+            k,
+            kb,
+            &mut local_piv[..kb],
+            row_perm,
+            &mut parity_sign,
+        )?;
+
+        // 2. Apply panel row swaps to columns 0..k and k1..n.
+        for (j, &piv_row) in local_piv[..kb].iter().enumerate() {
+            let r1 = k + j;
+            if piv_row != r1 {
+                swap_rows_in_cols(&mut a, r1, piv_row, 0, k);
+                swap_rows_in_cols(&mut a, r1, piv_row, k1, n);
+            }
+        }
+
+        // 3. Trailing BLAS-3 TRSM + GEMM Schur complement update.
+        if rem > 0 {
+            if a.is_col_major() {
+                let sub = a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?;
+                let (panel, mut trail) = sub.split_at_col_mut(kb)?;
+                let l11 = panel.as_ref().subrows(0, kb)?;
+                let l21 = panel.as_ref().subrows(kb, rem)?;
+
+                // U12 <- L11^-1 * A12 (unit lower triangular solve).
+                trsm_unit_lower_left_in_place(
+                    l11,
+                    trail.reborrow_mut().subrows_mut(0, kb)?,
+                    par,
+                    ws,
+                )?;
+
+                // A22 <- A22 - L21 * U12 tiled over column strips of U12 to avoid borrow conflicts
+                // with zero heap allocation.
+                let mut c0 = 0_usize;
+                while c0 < rem {
+                    let cb = (rem - c0).min(LU_NB);
+                    let u_slice = &mut tile_a[..kb * cb];
+                    copy_block_col_major(trail.as_ref(), 0, c0, kb, cb, u_slice);
+                    let u12_tile = MatRef::from_col_major_slice(u_slice, kb, cb)?;
+                    let a22_strip = trail.reborrow_mut().submatrix_mut(kb, c0, rem, cb)?;
+                    gemm_into(1.0, a22_strip, -1.0, l21, u12_tile, par, ws)?;
+                    c0 += cb;
+                }
+            } else if a.is_row_major() {
+                let sub = a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?;
+                let (mut top, mut bot) = sub.split_at_row_mut(kb)?;
+
+                let l11_slice = &mut tile_a[..kb * kb];
+                copy_block_col_major(top.as_ref(), 0, 0, kb, kb, l11_slice);
+                let l11_ref = MatRef::from_col_major_slice(l11_slice, kb, kb)?;
+                trsm_unit_lower_left_in_place(
+                    l11_ref,
+                    top.reborrow_mut().subcols_mut(kb, rem)?,
+                    par,
+                    ws,
+                )?;
+
+                let u12 = top.as_ref().subcols(kb, rem)?;
+                let mut r0 = 0_usize;
+                while r0 < rem {
+                    let rb = (rem - r0).min(LU_NB);
+                    let l21_slice = &mut tile_b[..rb * kb];
+                    copy_block_col_major(bot.as_ref(), r0, 0, rb, kb, l21_slice);
+                    let l21_tile = MatRef::from_col_major_slice(l21_slice, rb, kb)?;
+                    let a22_strip = bot.reborrow_mut().submatrix_mut(r0, kb, rb, rem)?;
+                    gemm_into(1.0, a22_strip, -1.0, l21_tile, u12, par, ws)?;
+                    r0 += rb;
+                }
+            } else {
+                // Arbitrary strided layout: tile-copy L11, L21, and U12 into stack tiles.
+                let l11_slice = &mut tile_a[..kb * kb];
+                copy_block_col_major(a.as_ref(), k, k, kb, kb, l11_slice);
+                let l11_ref = MatRef::from_col_major_slice(l11_slice, kb, kb)?;
+                let a12 = a.reborrow_mut().submatrix_mut(k, k1, kb, rem)?;
+                trsm_unit_lower_left_in_place(l11_ref, a12, par, ws)?;
+
+                let mut c0 = 0_usize;
+                while c0 < rem {
+                    let cb = (rem - c0).min(LU_NB);
+                    let u_slice = &mut tile_a[..kb * cb];
+                    copy_block_col_major(a.as_ref(), k, k1 + c0, kb, cb, u_slice);
+                    let u12_tile = MatRef::from_col_major_slice(u_slice, kb, cb)?;
+
+                    let mut r0 = 0_usize;
+                    while r0 < rem {
+                        let rb = (rem - r0).min(LU_NB);
+                        let l_slice = &mut tile_b[..rb * kb];
+                        copy_block_col_major(a.as_ref(), k1 + r0, k, rb, kb, l_slice);
+                        let l21_tile = MatRef::from_col_major_slice(l_slice, rb, kb)?;
+
+                        let a22_blk = a.reborrow_mut().submatrix_mut(k1 + r0, k1 + c0, rb, cb)?;
+                        gemm_into(1.0, a22_blk, -1.0, l21_tile, u12_tile, par, ws)?;
+                        r0 += rb;
+                    }
+                    c0 += cb;
+                }
+            }
+        }
+        k = k1;
+    }
+
+    // 4. Fail-closed singularity guard: min |U_ii| <= n * eps * max |U_ii|.
+    let mut max_diag = 0.0_f64;
+    let mut min_diag = f64::INFINITY;
+    for i in 0..n {
+        let d = a[(i, i)].abs();
+        if !d.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: format!("LU produced non-finite diagonal pivot at index {i}"),
+            });
+        }
+        max_diag = max_diag.max(d);
+        min_diag = min_diag.min(d);
+    }
+    let singular_tol = (n as f64) * f64::EPSILON * max_diag;
+    if max_diag == 0.0 || min_diag <= singular_tol {
+        return Err(Error::SingularMatrix {
+            detail: format!(
+                "LU pivot below singularity threshold (min |U_ii| = {min_diag:.3e}, max |U_ii| = {max_diag:.3e})"
+            ),
+        });
+    }
+
+    Ok(parity_sign)
+}
+
+/// Validate that `row_perm` is a length-`n` permutation index array whose entries are `< n`.
+#[inline]
+fn validate_row_perm_indices(row_perm: &[usize], n: usize, context: &str) -> Result<()> {
+    if row_perm.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: format!("{context} row_perm length"),
+            expected: n,
+            actual: row_perm.len(),
+        });
+    }
+    for (i, &p) in row_perm.iter().enumerate() {
+        if p >= n {
+            return Err(Error::InvalidInput {
+                detail: format!("{context}: row_perm[{i}] = {p} out of bounds for dim={n}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// General square LU factorization with partial row pivoting ($P A = L U$).
+#[derive(Debug, Clone)]
+pub struct Lu {
+    lu: Mat<f64>,
+    row_perm_fwd: Vec<usize>,
+    parity_sign: f64,
+}
+
+impl Lu {
+    /// Compute the partial-pivoting LU factorization of square matrix `a` with automatic FLOP-
+    /// and outer-Rayon-aware parallelism dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::DimensionMismatch`] if `a` is
+    /// not square, [`Error::NonFiniteInput`] if any entry is non-finite,
+    /// [`Error::SingularMatrix`] if `a` is numerically singular, or
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
+    pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
+        Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Compute the partial-pivoting LU factorization of square matrix `a` using an explicit
+    /// parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::DimensionMismatch`] if `a` is
+    /// not square, [`Error::NonFiniteInput`] if any entry is non-finite,
+    /// [`Error::SingularMatrix`] if `a` is numerically singular, or
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
+    pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        let n = validate_non_empty_square_mat("Lu::factor", a)?;
+        validate_finite_mat_named("a", a)?;
+
+        let mut lu = Mat::<f64>::try_zeros(n, n)?;
+        lu.as_mut().copy_from(a)?;
+        let mut row_perm_fwd = vec![0_usize; n];
+        let mut ws = Workspace::new();
+        let parity_sign =
+            lu_factor_in_place_validated(lu.as_mut(), &mut row_perm_fwd, par, &mut ws)?;
+        Ok(Self {
+            lu,
+            row_perm_fwd,
+            parity_sign,
+        })
+    }
+
+    /// Compute the partial-pivoting LU factorization $P A = L U$ **in place** using a reusable
+    /// 64-byte aligned [`Workspace`] (`0` heap allocations after warm-up).
+    ///
+    /// On success, overwrites `a` with packed unit-lower $L$ (strictly below diagonal) and upper
+    /// $U$ (on and above diagonal), writes the forward row permutation into `row_perm` (satisfying
+    /// $(P A)_{i, :} = A_{\text{row\_perm}(i), :}$), and returns the exact permutation parity sign
+    /// $\det(P) \in \{+1.0, -1.0\}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::DimensionMismatch`] if `a` is
+    /// not square or `row_perm.len() != a.nrows()`, [`Error::NonFiniteInput`] if any entry of `a`
+    /// is non-finite, [`Error::SingularMatrix`] if `a` is numerically singular, or
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on workspace or overflow.
+    pub fn factor_in_place(
+        a: MatMut<'_, f64>,
+        row_perm: &mut [usize],
+        par: Par,
+        ws: &mut Workspace,
+    ) -> Result<f64> {
+        let n = validate_non_empty_square_mat("Lu::factor_in_place", a.as_ref())?;
+        if row_perm.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "Lu::factor_in_place row_perm length".to_owned(),
+                expected: n,
+                actual: row_perm.len(),
+            });
+        }
+        validate_finite_mat_named("a", a.as_ref())?;
+        lu_factor_in_place_validated(a, row_perm, par, ws)
+    }
+
+    /// Solve $A x = b$ into `out` directly from a pre-factored packed `lu` matrix and `row_perm`
+    /// (such as produced by [`Self::factor_in_place`]) with strictly `0` heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::SingularMatrix`], or [`Error::NumericalInstability`].
+    pub fn solve_with_factor_into(
+        lu: MatRef<'_, f64>,
+        row_perm: &[usize],
+        b: ColRef<'_, f64>,
+        mut out: ColMut<'_, f64>,
+    ) -> Result<()> {
+        let n = validate_non_empty_square_mat("Lu::solve_with_factor_into", lu)?;
+        validate_row_perm_indices(row_perm, n, "Lu::solve_with_factor_into")?;
+        if b.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "Lu::solve_with_factor_into rhs length".to_owned(),
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        if out.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "Lu::solve_with_factor_into out length".to_owned(),
+                expected: n,
+                actual: out.len(),
+            });
+        }
+        validate_finite_slice_named("b", b.as_slice())?;
+
+        let b_slice = b.as_slice();
+        let out_slice = out.as_mut_slice();
+        for (slot, &src_row) in out_slice.iter_mut().zip(row_perm.iter()) {
+            *slot = b_slice[src_row];
+        }
+        trsv_unit_lower_in_place(lu, out_slice)?;
+        trsv_upper_in_place(lu, out_slice)?;
+        if out_slice.iter().any(|v| !v.is_finite()) {
+            return Err(Error::NumericalInstability {
+                detail: "Lu solve produced non-finite values".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Solve $A X = B$ into `out` directly from a pre-factored packed `lu` matrix and `row_perm`
+    /// using a reusable [`Workspace`] (`0` heap allocations after warm-up).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::SingularMatrix`], [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_mat_with_factor_into(
+        lu: MatRef<'_, f64>,
+        row_perm: &[usize],
+        b: MatRef<'_, f64>,
+        mut out: MatMut<'_, f64>,
+        par: Par,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let n = validate_non_empty_square_mat("Lu::solve_mat_with_factor_into", lu)?;
+        validate_row_perm_indices(row_perm, n, "Lu::solve_mat_with_factor_into")?;
+        if b.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "Lu::solve_mat_with_factor_into rhs rows".to_owned(),
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        if out.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "Lu::solve_mat_with_factor_into out rows".to_owned(),
+                expected: n,
+                actual: out.nrows(),
+            });
+        }
+        if out.ncols() != b.ncols() {
+            return Err(Error::DimensionMismatch {
+                context: "Lu::solve_mat_with_factor_into out cols".to_owned(),
+                expected: b.ncols(),
+                actual: out.ncols(),
+            });
+        }
+        validate_finite_mat_named("b", b)?;
+        let nrhs = b.ncols();
+        if nrhs == 0 {
+            return Ok(());
+        }
+        for col in 0..nrhs {
+            for (i, &src_row) in row_perm.iter().enumerate() {
+                out[(i, col)] = b[(src_row, col)];
+            }
+        }
+        trsm_unit_lower_left_in_place(lu, out.reborrow_mut(), par, ws)?;
+        trsm_upper_left_in_place(lu, out.reborrow_mut(), par, ws)?;
+        validate_finite_mat_named("out", out.as_ref()).map_err(|_| {
+            Error::NumericalInstability {
+                detail: "Lu::solve_mat_with_factor_into produced non-finite values".to_owned(),
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Matrix dimension $n$.
+    #[inline]
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.lu.nrows()
+    }
+
+    /// View of the combined packed $L \backslash U$ storage (unit lower $L$ strictly below
+    /// diagonal, upper $U$ on and above diagonal).
+    #[inline]
+    #[must_use]
+    pub fn factors(&self) -> MatRef<'_, f64> {
+        self.lu.as_ref()
+    }
+
+    /// Forward row permutation slice satisfying $(P A)_{i, :} = A_{\text{perm}(i), :}$.
+    #[inline]
+    #[must_use]
+    pub fn row_permutation(&self) -> &[usize] {
+        &self.row_perm_fwd
+    }
+
+    /// Exact permutation parity sign $\det(P) \in \{+1.0, -1.0\}$.
+    #[inline]
+    #[must_use]
+    pub const fn parity_sign(&self) -> f64 {
+        self.parity_sign
+    }
+
+    /// Solve $A x = b$ for a single RHS column vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `b.len() != self.dim()`,
+    /// [`Error::NonFiniteInput`] if `b` contains non-finite values, or
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
+    pub fn solve(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
+        let mut out = Col::<f64>::try_zeros(self.dim())?;
+        self.solve_into(b, out.as_mut())?;
+        Ok(out)
+    }
+
+    /// Solve $A x = b$ into `out` with strictly `0` heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::SingularMatrix`], or [`Error::NumericalInstability`].
+    pub fn solve_into(&self, b: ColRef<'_, f64>, out: ColMut<'_, f64>) -> Result<()> {
+        Self::solve_with_factor_into(self.lu.as_ref(), &self.row_perm_fwd, b, out)
+    }
+
+    /// Solve $A X = B$ for multiple RHS columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
+        let n = self.dim();
+        if b.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "Lu::solve_mat rhs rows".to_owned(),
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
+        let par = auto_gemm_par(n, b.ncols(), n);
+        let mut ws = Workspace::new();
+        self.solve_mat_into(b, out.as_mut(), par, &mut ws)?;
+        Ok(out)
+    }
+
+    /// Solve $A X = B$ into `out` using a reusable [`Workspace`] (`0` heap allocations after
+    /// warm-up).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::SingularMatrix`], [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_mat_into(
+        &self,
+        b: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        par: Par,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        Self::solve_mat_with_factor_into(self.lu.as_ref(), &self.row_perm_fwd, b, out, par, ws)
+    }
+
+    /// Compute the explicit matrix inverse $A^{-1}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] on allocation failure or
+    /// [`Error::NumericalInstability`] if $A^{-1}$ overflows `f64::MAX`.
+    pub fn inverse(&self) -> Result<Mat<f64>> {
+        let n = self.dim();
+        let mut out = Mat::<f64>::try_zeros(n, n)?;
+        for (i, &src_row) in self.row_perm_fwd.iter().enumerate() {
+            out[(i, src_row)] = 1.0;
+        }
+        let par = auto_gemm_par(n, n, n);
+        let mut ws = Workspace::new();
+        trsm_unit_lower_left_in_place(self.lu.as_ref(), out.as_mut(), par, &mut ws)?;
+        trsm_upper_left_in_place(self.lu.as_ref(), out.as_mut(), par, &mut ws)?;
+        validate_finite_mat_named("inverse", out.as_ref()).map_err(|_| {
+            Error::NumericalInstability {
+                detail: "Lu::inverse overflowed finite f64 range".to_owned(),
+            }
+        })?;
+        Ok(out)
+    }
+
+    /// Determinant $\det(A) = \det(P) \prod_{i=0}^{n-1} U_{ii}$.
+    ///
+    /// May overflow or underflow for large dimensions or extreme scales; prefer
+    /// [`Self::log_abs_det`] when numerical range safety is required.
+    #[must_use]
+    pub fn det(&self) -> f64 {
+        let mut prod = self.parity_sign;
+        for i in 0..self.dim() {
+            prod *= self.lu[(i, i)];
+        }
+        prod
+    }
+
+    /// Overflow-safe sign and exact-compensated log absolute determinant
+    /// `(sign, ln |det(A)|)`, matching `numpy.linalg.slogdet`.
+    ///
+    /// `sign` is `+1.0` or `-1.0`, and `log_abs` is $\sum_{i=0}^{n-1} \ln |U_{ii}|$ accumulated
+    /// with the 2176-bit [`ExactAccumulator`].
+    #[must_use]
+    pub fn log_abs_det(&self) -> (f64, f64) {
+        let mut sign = self.parity_sign;
+        let mut acc = ExactAccumulator::new();
+        for i in 0..self.dim() {
+            let d = self.lu[(i, i)];
+            if d < 0.0 {
+                sign = -sign;
+            }
+            acc.add(d.abs().ln());
+        }
+        (sign, acc.finalize())
+    }
+}
+
+/// Row- and column-equilibrated partial-pivoting LU factorization
+/// $A_{\text{eq}} = D_r A D_c$ with exact power-of-two diagonal matrices
+/// $D_r = \operatorname{diag}(2^{r_i})$ and $D_c = \operatorname{diag}(2^{c_j})$.
+///
+/// Computes row and column scaling exponents purely in `i32` binary exponents before scaling any
+/// floating-point entry, avoiding both mantissa distortion and intermediate underflow/overflow
+/// across the entire finite `f64` range (`1e-308..1e308`).
+#[derive(Debug, Clone)]
+pub struct EquilibratedLu {
+    lu_eq: Lu,
+    row_exps: Vec<i32>,
+    col_exps: Vec<i32>,
+}
+
+impl EquilibratedLu {
+    /// Compute the power-of-two row/column equilibrated LU factorization of `a` with automatic
+    /// parallelism dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::SingularMatrix`], [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
+        Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Compute the power-of-two row/column equilibrated LU factorization of `a` with explicit
+    /// parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::SingularMatrix`], [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        let n = validate_non_empty_square_mat("EquilibratedLu::factor", a)?;
+        validate_finite_mat_named("a", a)?;
+
+        // Pass 1: Row max binary exponents purely in `i32`.
+        let mut row_exps = vec![0_i32; n];
+        for (i, r_exp) in row_exps.iter_mut().enumerate() {
+            let mut max_e = i32::MIN;
+            for j in 0..n {
+                let v = a[(i, j)].abs();
+                if v > 0.0 {
+                    let e = ilog2_floor_pos(v);
+                    if e > max_e {
+                        max_e = e;
+                    }
+                }
+            }
+            if max_e == i32::MIN {
+                return Err(Error::SingularMatrix {
+                    detail: format!("EquilibratedLu: row {i} is identically zero"),
+                });
+            }
+            *r_exp = -max_e;
+        }
+
+        // Pass 2: Column max binary exponents AFTER virtual row scaling (pure `i32` addition —
+        // zero intermediate float underflow even when row & col scales differ by 600+ decades!).
+        let mut col_exps = vec![0_i32; n];
+        for (j, c_exp) in col_exps.iter_mut().enumerate() {
+            let mut max_e = i32::MIN;
+            for (i, &re) in row_exps.iter().enumerate() {
+                let v = a[(i, j)].abs();
+                if v > 0.0 {
+                    let e = ilog2_floor_pos(v).saturating_add(re);
+                    if e > max_e {
+                        max_e = e;
+                    }
+                }
+            }
+            if max_e == i32::MIN {
+                return Err(Error::SingularMatrix {
+                    detail: format!("EquilibratedLu: column {j} is identically zero"),
+                });
+            }
+            *c_exp = -max_e;
+        }
+
+        // Form A_eq = D_r * A * D_c with a single exact power-of-two scale per entry.
+        let mut a_eq = Mat::<f64>::try_zeros(n, n)?;
+        for j in 0..n {
+            let ce = col_exps[j];
+            for (i, &re) in row_exps.iter().enumerate() {
+                let v = scale_by_pow2_exp(a[(i, j)], re.saturating_add(ce));
+                if !v.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!(
+                            "EquilibratedLu scaling overflowed finite f64 range at ({i}, {j})"
+                        ),
+                    });
+                }
+                a_eq[(i, j)] = v;
+            }
+        }
+
+        let lu_eq = Lu::factor_with_par(a_eq.as_ref(), par)?;
+        Ok(Self {
+            lu_eq,
+            row_exps,
+            col_exps,
+        })
+    }
+
+    /// Matrix dimension $n$.
+    #[inline]
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.lu_eq.dim()
+    }
+
+    /// Exact binary row scaling exponents `r_i` ($D_r = \operatorname{diag}(2^{r_i})$).
+    #[inline]
+    #[must_use]
+    pub fn row_exponents(&self) -> &[i32] {
+        &self.row_exps
+    }
+
+    /// Exact binary column scaling exponents `c_j` ($D_c = \operatorname{diag}(2^{c_j})$).
+    #[inline]
+    #[must_use]
+    pub fn col_exponents(&self) -> &[i32] {
+        &self.col_exps
+    }
+
+    /// Reference to the underlying [`Lu`] factorization of the equilibrated matrix $D_r A D_c$.
+    #[inline]
+    #[must_use]
+    pub const fn equilibrated_factor(&self) -> &Lu {
+        &self.lu_eq
+    }
+
+    /// Solve $A x = b$ for a single RHS column vector across extreme scales (`1e-308..1e308`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
+        let mut out = Col::<f64>::try_zeros(self.dim())?;
+        self.solve_into(b, out.as_mut())?;
+        Ok(out)
+    }
+
+    /// Solve $A x = b$ into `out` with strictly `0` heap allocations using exact power-of-two RHS
+    /// exponent shifting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::SingularMatrix`], or [`Error::NumericalInstability`].
+    pub fn solve_into(&self, b: ColRef<'_, f64>, mut out: ColMut<'_, f64>) -> Result<()> {
+        let n = self.dim();
+        if b.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "EquilibratedLu::solve_into rhs length".to_owned(),
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        if out.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "EquilibratedLu::solve_into out length".to_owned(),
+                expected: n,
+                actual: out.len(),
+            });
+        }
+        validate_finite_slice_named("b", b.as_slice())?;
+
+        let b_slice = b.as_slice();
+        let mut min_exp = i32::MAX;
+        let mut max_exp = i32::MIN;
+        for (&bi, &re) in b_slice.iter().zip(self.row_exps.iter()) {
+            let ab = bi.abs();
+            if ab > 0.0 {
+                let e = ilog2_floor_pos(ab).saturating_add(re);
+                min_exp = min_exp.min(e);
+                max_exp = max_exp.max(e);
+            }
+        }
+        if max_exp == i32::MIN {
+            out.as_mut_slice().fill(0.0);
+            return Ok(());
+        }
+
+        let rhs_shift = centered_rhs_shift(min_exp, max_exp);
+        let dst = out.as_mut_slice();
+        let perm = self.lu_eq.row_permutation();
+        for (slot, &src_row) in dst.iter_mut().zip(perm.iter()) {
+            *slot = scale_by_pow2_exp(
+                b_slice[src_row],
+                self.row_exps[src_row].saturating_add(rhs_shift),
+            );
+        }
+
+        trsv_unit_lower_in_place(self.lu_eq.factors(), dst)?;
+        trsv_upper_in_place(self.lu_eq.factors(), dst)?;
+
+        let had_nonzero = dst.iter().any(|&v| v != 0.0);
+        let mut any_nonzero_out = false;
+        for (slot, &ce) in dst.iter_mut().zip(self.col_exps.iter()) {
+            let val = scale_by_pow2_exp(*slot, ce.saturating_sub(rhs_shift));
+            if !val.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: "EquilibratedLu::solve_into overflowed finite f64 range".to_owned(),
+                });
+            }
+            if val != 0.0 {
+                any_nonzero_out = true;
+            }
+            *slot = val;
+        }
+        if had_nonzero && !any_nonzero_out {
+            return Err(Error::NumericalInstability {
+                detail: "EquilibratedLu::solve_into underflowed to zero".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Solve $A X = B$ for multiple RHS columns across extreme scales.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
+        let n = self.dim();
+        if b.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "EquilibratedLu::solve_mat rhs rows".to_owned(),
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
+        let par = auto_gemm_par(n, b.ncols(), n);
+        let mut ws = Workspace::new();
+        self.solve_mat_into(b, out.as_mut(), par, &mut ws)?;
+        Ok(out)
+    }
+
+    /// Solve $A X = B$ into `out` using a reusable [`Workspace`] (`0` heap allocations after
+    /// warm-up).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_mat_into(
+        &self,
+        b: MatRef<'_, f64>,
+        mut out: MatMut<'_, f64>,
+        par: Par,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let n = self.dim();
+        let nrhs = b.ncols();
+        if b.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "EquilibratedLu::solve_mat_into rhs rows".to_owned(),
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        if out.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "EquilibratedLu::solve_mat_into out rows".to_owned(),
+                expected: n,
+                actual: out.nrows(),
+            });
+        }
+        if out.ncols() != nrhs {
+            return Err(Error::DimensionMismatch {
+                context: "EquilibratedLu::solve_mat_into out cols".to_owned(),
+                expected: nrhs,
+                actual: out.ncols(),
+            });
+        }
+        validate_finite_mat_named("b", b)?;
+        if nrhs == 0 {
+            return Ok(());
+        }
+
+        let mut global_min_exp = i32::MAX;
+        let mut global_max_exp = i32::MIN;
+        for col in 0..nrhs {
+            for (i, &re) in self.row_exps.iter().enumerate() {
+                let ab = b[(i, col)].abs();
+                if ab > 0.0 {
+                    let e = ilog2_floor_pos(ab).saturating_add(re);
+                    global_min_exp = global_min_exp.min(e);
+                    global_max_exp = global_max_exp.max(e);
+                }
+            }
+        }
+        if global_max_exp == i32::MIN {
+            out.fill(0.0);
+            return Ok(());
+        }
+
+        let perm = self.lu_eq.row_permutation();
+        if i64::from(global_max_exp) - i64::from(global_min_exp) <= 800 {
+            let rhs_shift = centered_rhs_shift(global_min_exp, global_max_exp);
+            for col in 0..nrhs {
+                for (i, &src_row) in perm.iter().enumerate() {
+                    out[(i, col)] = scale_by_pow2_exp(
+                        b[(src_row, col)],
+                        self.row_exps[src_row].saturating_add(rhs_shift),
+                    );
+                }
+            }
+            trsm_unit_lower_left_in_place(self.lu_eq.factors(), out.reborrow_mut(), par, ws)?;
+            trsm_upper_left_in_place(self.lu_eq.factors(), out.reborrow_mut(), par, ws)?;
+            for col in 0..nrhs {
+                let mut had_nonzero = false;
+                let mut any_nonzero_out = false;
+                for (i, &ce) in self.col_exps.iter().enumerate() {
+                    let pre = out[(i, col)];
+                    if pre != 0.0 {
+                        had_nonzero = true;
+                    }
+                    let val = scale_by_pow2_exp(pre, ce.saturating_sub(rhs_shift));
+                    if !val.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: "EquilibratedLu::solve_mat_into overflowed finite f64 range"
+                                .to_owned(),
+                        });
+                    }
+                    if val != 0.0 {
+                        any_nonzero_out = true;
+                    }
+                    out[(i, col)] = val;
+                }
+                if had_nonzero && !any_nonzero_out {
+                    return Err(Error::NumericalInstability {
+                        detail: "EquilibratedLu::solve_mat_into underflowed to zero".to_owned(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+
+        // Per-column centered shift fallback when `D_r * B` spans > 800 binary orders of magnitude.
+        let bytes = Workspace::bytes_for::<f64>(n)?;
+        let frame = ws.try_scope(bytes)?;
+        let (col_buf, _) = frame.try_alloc::<f64>(n)?;
+        for col in 0..nrhs {
+            let mut col_min = i32::MAX;
+            let mut col_max = i32::MIN;
+            for (i, &re) in self.row_exps.iter().enumerate() {
+                let ab = b[(i, col)].abs();
+                if ab > 0.0 {
+                    let e = ilog2_floor_pos(ab).saturating_add(re);
+                    col_min = col_min.min(e);
+                    col_max = col_max.max(e);
+                }
+            }
+            if col_max == i32::MIN {
+                for i in 0..n {
+                    out[(i, col)] = 0.0;
+                }
+                continue;
+            }
+            let rhs_shift = centered_rhs_shift(col_min, col_max);
+            for (i, &src_row) in perm.iter().enumerate() {
+                col_buf[i] = scale_by_pow2_exp(
+                    b[(src_row, col)],
+                    self.row_exps[src_row].saturating_add(rhs_shift),
+                );
+            }
+            trsv_unit_lower_in_place(self.lu_eq.factors(), col_buf)?;
+            trsv_upper_in_place(self.lu_eq.factors(), col_buf)?;
+            let had_nonzero = col_buf.iter().any(|&v| v != 0.0);
+            let mut any_nonzero_out = false;
+            for (i, &ce) in self.col_exps.iter().enumerate() {
+                let val = scale_by_pow2_exp(col_buf[i], ce.saturating_sub(rhs_shift));
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "EquilibratedLu::solve_mat_into overflowed finite f64 range"
+                            .to_owned(),
+                    });
+                }
+                if val != 0.0 {
+                    any_nonzero_out = true;
+                }
+                out[(i, col)] = val;
+            }
+            if had_nonzero && !any_nonzero_out {
+                return Err(Error::NumericalInstability {
+                    detail: "EquilibratedLu::solve_mat_into underflowed to zero".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Overflow-safe sign and exact-compensated log absolute determinant
+    /// `(sign, ln |det(A)|)`, matching `numpy.linalg.slogdet`.
+    ///
+    /// Computes $\ln |\det(A)| = \sum_i \ln |U_{\text{eq}, ii}| - (\ln 2) \sum_i (r_i + c_i)$
+    /// using the 2176-bit [`ExactAccumulator`].
+    #[must_use]
+    pub fn log_abs_det(&self) -> (f64, f64) {
+        let mut sign = self.lu_eq.parity_sign();
+        let factors = self.lu_eq.factors();
+        let mut acc = ExactAccumulator::new();
+        let mut exp_sum: i64 = 0;
+        for i in 0..self.dim() {
+            let d = factors[(i, i)];
+            if d < 0.0 {
+                sign = -sign;
+            }
+            acc.add(d.abs().ln());
+            exp_sum += i64::from(self.row_exps[i]) + i64::from(self.col_exps[i]);
+        }
+        let (hi, lo) = two_prod(-(exp_sum as f64), core::f64::consts::LN_2);
+        acc.add(hi);
+        acc.add(lo);
+        (sign, acc.finalize())
+    }
+
+    /// Compute the explicit matrix inverse $A^{-1} = D_c A_{\text{eq}}^{-1} D_r$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] on allocation failure or
+    /// [`Error::NumericalInstability`] if unscaling overflows `f64::MAX`.
+    pub fn inverse(&self) -> Result<Mat<f64>> {
+        let n = self.dim();
+        let mut inv = self.lu_eq.inverse()?;
+        for j in 0..n {
+            let rj = self.row_exps[j];
+            let mut col_nonzero = false;
+            for (i, &ci) in self.col_exps.iter().enumerate() {
+                let v = scale_by_pow2_exp(inv[(i, j)], ci.saturating_add(rj));
+                if !v.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "EquilibratedLu::inverse overflowed finite f64 range".to_owned(),
+                    });
+                }
+                if v != 0.0 {
+                    col_nonzero = true;
+                }
+                inv[(i, j)] = v;
+            }
+            if !col_nonzero {
+                return Err(Error::NumericalInstability {
+                    detail: format!("EquilibratedLu::inverse column {j} underflowed to zero"),
+                });
+            }
+        }
+        Ok(inv)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_blas::{gemm, gemv};
+    use linearspan_core::{Col, Error, Mat, Par, Workspace, frobenius_norm};
+
+    use super::{EquilibratedLu, LU_NB, Lu};
+
+    fn permutation_cycle_parity(perm: &[usize]) -> f64 {
+        let n = perm.len();
+        let mut visited = vec![false; n];
+        let mut cycles = 0_usize;
+        for start in 0..n {
+            if visited[start] {
+                continue;
+            }
+            cycles += 1;
+            let mut cur = start;
+            while !visited[cur] {
+                visited[cur] = true;
+                cur = perm[cur];
+            }
+        }
+        if (n - cycles).is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        }
+    }
+
+    fn make_nonsymmetric_well_cond(n: usize) -> Mat<f64> {
+        Mat::from_fn(n, n, |i, j| {
+            let base = (((i * 17 + j * 31 + 5) % 41) as f64 - 20.0) * 0.05;
+            if i == j {
+                base + (n as f64) * 0.15 + 2.0
+            } else {
+                base
+            }
+        })
+    }
+
+    #[test]
+    fn lu_blocked_and_unblocked_solve_inverse_and_slogdet_across_layouts() {
+        for &n in &[1_usize, 5, 32, LU_NB + 1, LU_NB + 29] {
+            let a_cm = make_nonsymmetric_well_cond(n);
+            let a_rm = a_cm.to_row_major();
+
+            let lu_cm = Lu::factor_with_par(a_cm.as_ref(), Par::Seq).unwrap();
+            let lu_rm = Lu::factor_with_par(a_rm.as_ref(), Par::Seq).unwrap();
+
+            // Exact cycle parity consistency.
+            assert_eq!(
+                lu_cm.parity_sign(),
+                permutation_cycle_parity(lu_cm.row_permutation())
+            );
+            assert_eq!(lu_cm.row_permutation(), lu_rm.row_permutation());
+
+            // Verify P A = L U directly.
+            let factors = lu_cm.factors();
+            let perm = lu_cm.row_permutation();
+            let l = Mat::from_fn(n, n, |i, j| {
+                if i > j {
+                    factors[(i, j)]
+                } else if i == j {
+                    1.0
+                } else {
+                    0.0
+                }
+            });
+            let u = Mat::from_fn(n, n, |i, j| if i <= j { factors[(i, j)] } else { 0.0 });
+            let lu_prod = gemm(l.as_ref(), u.as_ref(), Par::Seq).unwrap();
+            let pa = Mat::from_fn(n, n, |i, j| a_cm[(perm[i], j)]);
+            let diff = Mat::from_fn(n, n, |i, j| lu_prod[(i, j)] - pa[(i, j)]);
+            let rel_err =
+                frobenius_norm(diff.as_ref()).unwrap() / frobenius_norm(a_cm.as_ref()).unwrap();
+            assert!(rel_err <= 1e-13, "n={n}: PA - LU rel_err={rel_err:.3e}");
+
+            // Single-RHS and multi-RHS solves match truth.
+            let x_true = Col::from_fn(n, |i| ((i as f64) * 0.41).cos() + 0.3);
+            let b = gemv(a_cm.as_ref(), x_true.as_slice()).unwrap();
+            let x_sol = lu_cm.solve(b.as_ref()).unwrap();
+            let max_err = x_true
+                .iter()
+                .zip(x_sol.iter())
+                .map(|(&t, &s)| (t - s).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(max_err <= 1e-12, "n={n}: max_err={max_err:.3e}");
+
+            let b_mat = Mat::from_fn(n, 4, |i, j| ((i * 3 + j + 1) as f64) * 0.1 - 0.5);
+            let x_mat = lu_cm.solve_mat(b_mat.as_ref()).unwrap();
+            let ax = gemm(a_cm.as_ref(), x_mat.as_ref(), Par::Seq).unwrap();
+            let res_mat = Mat::from_fn(n, 4, |i, j| ax[(i, j)] - b_mat[(i, j)]);
+            assert!(
+                frobenius_norm(res_mat.as_ref()).unwrap()
+                    <= 1e-12 * frobenius_norm(a_cm.as_ref()).unwrap(),
+                "n={n}: multi-RHS residual too large"
+            );
+
+            // Inverse check: ||A * A^-1 - I||_F <= 1e-12 * n.
+            let inv = lu_cm.inverse().unwrap();
+            let prod = gemm(a_cm.as_ref(), inv.as_ref(), Par::Seq).unwrap();
+            let id_err = Mat::from_fn(n, n, |i, j| prod[(i, j)] - if i == j { 1.0 } else { 0.0 });
+            assert!(frobenius_norm(id_err.as_ref()).unwrap() <= 1e-12 * (n as f64));
+
+            // Row-major in-place factorization matches column-major factors.
+            let mut a_rm_mut = a_rm.clone();
+            let mut rm_perm = vec![0_usize; n];
+            let mut ws = Workspace::new();
+            let rm_sign =
+                Lu::factor_in_place(a_rm_mut.as_mut(), &mut rm_perm, Par::Seq, &mut ws).unwrap();
+            assert_eq!(rm_sign, lu_cm.parity_sign());
+            assert_eq!(rm_perm, lu_cm.row_permutation());
+            let mut max_f_diff = 0.0_f64;
+            for j in 0..n {
+                for i in 0..n {
+                    max_f_diff = max_f_diff.max((a_rm_mut[(i, j)] - factors[(i, j)]).abs());
+                }
+            }
+            assert!(
+                max_f_diff <= 1e-13,
+                "n={n}: rm vs cm factor diff={max_f_diff:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn lu_slogdet_sign_and_magnitude_and_singularity_guard() {
+        // Known 3x3 permutation + sign flip with exact det = -12.0.
+        let a = Mat::from_row_major_slice(
+            &[
+                0.0, 2.0, 1.0, //
+                3.0, 0.0, 0.0, //
+                0.0, 0.0, 2.0,
+            ],
+            3,
+            3,
+        )
+        .unwrap();
+        let lu = Lu::factor(a.as_ref()).unwrap();
+        assert!((lu.det() + 12.0).abs() <= 1e-13);
+        let (sign, log_abs) = lu.log_abs_det();
+        assert_eq!(sign, -1.0);
+        assert!((log_abs - 12.0_f64.ln()).abs() <= 1e-14);
+
+        // Singular matrix fails closed with Error::SingularMatrix.
+        let singular = Mat::from_row_major_slice(
+            &[
+                1.0, 2.0, 3.0, //
+                2.0, 4.0, 6.0, //
+                1.0, 0.0, 1.0,
+            ],
+            3,
+            3,
+        )
+        .unwrap();
+        assert!(matches!(
+            Lu::factor(singular.as_ref()),
+            Err(Error::SingularMatrix { .. })
+        ));
+    }
+
+    #[test]
+    fn equilibrated_lu_handles_extreme_1e_pm_300_and_mixed_row_col_scales() {
+        // 1. Uniform extreme scales: 1e-300 and 1e300.
+        for &scale in &[1e-300_f64, 1e300_f64] {
+            let a =
+                Mat::from_row_major_slice(&[2.0 * scale, -scale, 0.5 * scale, 3.0 * scale], 2, 2)
+                    .unwrap();
+            let eq = EquilibratedLu::factor(a.as_ref()).unwrap();
+            let x_true = Col::from_slice(&[-1.25, 2.5]);
+            let b = Col::from_slice(&[
+                (2.0 * (-1.25) - 2.5) * scale,
+                (0.5 * (-1.25) + 3.0 * 2.5) * scale,
+            ]);
+            let x = eq.solve(b.as_ref()).unwrap();
+            assert!((x[0] - x_true[0]).abs() <= 1e-14);
+            assert!((x[1] - x_true[1]).abs() <= 1e-14);
+
+            // det = 6.5 * scale^2 > 0
+            let (sign, log_abs) = eq.log_abs_det();
+            assert_eq!(sign, 1.0);
+            assert!((log_abs - (6.5_f64.ln() + 2.0 * scale.ln())).abs() <= 1e-11);
+
+            let inv = eq.inverse().unwrap();
+            assert!(((inv[(0, 0)] * scale) - 3.0 / 6.5).abs() <= 1e-14);
+            assert!(((inv[(0, 1)] * scale) - 1.0 / 6.5).abs() <= 1e-14);
+            assert!(((inv[(1, 0)] * scale) + 0.5 / 6.5).abs() <= 1e-14);
+            assert!(((inv[(1, 1)] * scale) - 2.0 / 6.5).abs() <= 1e-14);
+        }
+
+        // 2. Adversarial mixed column scales spanning 600 orders of magnitude:
+        // A = [[1e-300, 1e300], [2e-300, 3e300]], x = [1e300, 1e-300] => b = [2.0, 5.0].
+        // Naive float row-then-col scaling underflows col 0 to zero! Pure i32 exponent scaling
+        // solves this to full machine precision.
+        let a_adv = Mat::from_row_major_slice(&[1e-300, 1e300, 2e-300, 3e300], 2, 2).unwrap();
+        let eq_adv = EquilibratedLu::factor(a_adv.as_ref()).unwrap();
+        let b_adv = Col::from_slice(&[2.0, 5.0]);
+        let x_adv = eq_adv.solve(b_adv.as_ref()).unwrap();
+        assert!((x_adv[0] / 1e300 - 1.0).abs() <= 1e-14);
+        assert!((x_adv[1] / 1e-300 - 1.0).abs() <= 1e-14);
+
+        // det(A) = 1e-300 * 3e300 - 1e300 * 2e-300 = 1.0 => (sign = +1.0, log_abs = 0.0).
+        let (sign_adv, log_adv) = eq_adv.log_abs_det();
+        assert_eq!(sign_adv, 1.0);
+        assert!(log_adv.abs() <= 1e-13);
+
+        // Overflowing RHS (true x_0 = 1e550 > f64::MAX) must fail closed with NumericalInstability.
+        let b_overflow = Col::from_slice(&[2e250, 5e250]);
+        assert!(matches!(
+            eq_adv.solve(b_overflow.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        // Multi-RHS with disparate finite column scales (1e-250 vs 1e250 -> > 400-bit spread)
+        // exercises the per-column power-of-two shift path cleanly.
+        let a_unit = Mat::from_row_major_slice(&[2.0, -1.0, 0.5, 3.0], 2, 2).unwrap();
+        let eq_unit = EquilibratedLu::factor(a_unit.as_ref()).unwrap();
+        let b_multi = Mat::from_row_major_slice(
+            &[
+                1.0e-250, 1.0e250, //
+                3.5e-250, 3.5e250,
+            ],
+            2,
+            2,
+        )
+        .unwrap();
+        let x_multi = eq_unit.solve_mat(b_multi.as_ref()).unwrap();
+        // [2, -1; 0.5, 3] * [1, 1] = [1, 3.5]
+        assert!((x_multi[(0, 0)] / 1e-250 - 1.0).abs() <= 1e-13);
+        assert!((x_multi[(1, 0)] / 1e-250 - 1.0).abs() <= 1e-13);
+        assert!((x_multi[(0, 1)] / 1e250 - 1.0).abs() <= 1e-13);
+        assert!((x_multi[(1, 1)] / 1e250 - 1.0).abs() <= 1e-13);
+
+        // 3. Centered RHS shift regression: diag(2^512, 1.0) with b = [0.5 + 11*2^-53, 2^512]
+        // and 2^1020 * I_2 with b = [2^960, 2^1020] retain full 53-bit precision without
+        // premature subnormal underflow.
+        let p512 = 2.0_f64.powi(512);
+        let a_d512 = Mat::from_row_major_slice(&[p512, 0.0, 0.0, 1.0], 2, 2).unwrap();
+        let eq_d512 = EquilibratedLu::factor(a_d512.as_ref()).unwrap();
+        let v_sr = 0.5 + 11.0 * 2.0_f64.powi(-53);
+        let x_d512 = eq_d512
+            .solve(Col::from_slice(&[v_sr, p512]).as_ref())
+            .unwrap();
+        assert_eq!(x_d512[0], v_sr * 2.0_f64.powi(-512));
+        assert_eq!(x_d512[1], p512);
+
+        let p1020 = 2.0_f64.powi(1020);
+        let a_1020 = Mat::from_row_major_slice(&[p1020, 0.0, 0.0, p1020], 2, 2).unwrap();
+        let eq_1020 = EquilibratedLu::factor(a_1020.as_ref()).unwrap();
+        let x_1020 = eq_1020
+            .solve(Col::from_slice(&[2.0_f64.powi(960), p1020]).as_ref())
+            .unwrap();
+        assert_eq!(x_1020[0], 2.0_f64.powi(-60));
+        assert_eq!(x_1020[1], 1.0);
+
+        // 4. Fail-closed unrepresentable underflow on full column vs allowed partial underflow.
+        let a_huge = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e300], 2, 2).unwrap();
+        let eq_huge = EquilibratedLu::factor(a_huge.as_ref()).unwrap();
+        assert!(matches!(
+            eq_huge.solve(Col::from_slice(&[1e-300, -1e-300]).as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let partial = eq_huge
+            .solve(Col::from_slice(&[1e-300, 1e300]).as_ref())
+            .unwrap();
+        assert_eq!(partial[0], 0.0);
+        assert_eq!(partial[1], 1.0);
+    }
+}
