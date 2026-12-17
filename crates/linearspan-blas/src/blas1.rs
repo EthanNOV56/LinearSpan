@@ -1,0 +1,528 @@
+//! Level-1 BLAS vector kernels (`f64` first-class, widening `f32 -> f64` helpers, and
+//! L1d-conflict-free blocked column-to-row tile transpose).
+
+use linearspan_core::{Error, Float, MatMut, MatRef, Result};
+
+use crate::simd::dot_dispatch;
+
+/// Row strip height for blocked column-to-row tile transpose so active destination rows and
+/// 4-column source strips stay resident in L1d.
+#[cfg(not(miri))]
+const TRANSPOSE_ROW_TILE: usize = 64;
+#[cfg(miri)]
+const TRANSPOSE_ROW_TILE: usize = 16;
+
+/// Compute the Euclidean inner product $\sum_i a_i b_i$ of two equal-length `f64` slices
+/// using 4-way fused multiply-add accumulation.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()`.
+pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
+    if a.len() != b.len() {
+        return Err(Error::DimensionMismatch {
+            context: "dot product".to_owned(),
+            expected: a.len(),
+            actual: b.len(),
+        });
+    }
+    Ok(dot_dispatch(a, b))
+}
+
+/// Compute the widening Euclidean inner product $\sum_i \mathrm{f64}(a_i)\,\mathrm{f64}(b_i)$
+/// of two equal-length `f32` slices using 4-way `f64::mul_add` accumulation.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()`.
+pub fn dot_f32(a: &[f32], b: &[f32]) -> Result<f64> {
+    if a.len() != b.len() {
+        return Err(Error::DimensionMismatch {
+            context: "dot_f32 product".to_owned(),
+            expected: a.len(),
+            actual: b.len(),
+        });
+    }
+
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+
+    let (chunks_a, rem_a) = a.as_chunks::<4>();
+    let (chunks_b, rem_b) = b.as_chunks::<4>();
+
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
+        s0 = f64::from(ca[0]).mul_add(f64::from(cb[0]), s0);
+        s1 = f64::from(ca[1]).mul_add(f64::from(cb[1]), s1);
+        s2 = f64::from(ca[2]).mul_add(f64::from(cb[2]), s2);
+        s3 = f64::from(ca[3]).mul_add(f64::from(cb[3]), s3);
+    }
+
+    let mut rem = 0.0_f64;
+    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+        rem = f64::from(x).mul_add(f64::from(y), rem);
+    }
+    Ok(((s0 + s1) + (s2 + s3)) + rem)
+}
+
+/// Internal equal-length `y <- alpha * x + y` using 4-way `f64::mul_add`.
+///
+/// Caller must ensure `x.len() == y.len()`.
+#[inline]
+pub(crate) fn axpy_slice(alpha: f64, x: &[f64], y: &mut [f64]) {
+    if alpha == 0.0 {
+        return;
+    }
+    let (chunks_x, rem_x) = x.as_chunks::<4>();
+    let (chunks_y, rem_y) = y.as_chunks_mut::<4>();
+    for (cx, cy) in chunks_x.iter().zip(chunks_y.iter_mut()) {
+        cy[0] = alpha.mul_add(cx[0], cy[0]);
+        cy[1] = alpha.mul_add(cx[1], cy[1]);
+        cy[2] = alpha.mul_add(cx[2], cy[2]);
+        cy[3] = alpha.mul_add(cx[3], cy[3]);
+    }
+    for (&xv, yv) in rem_x.iter().zip(rem_y.iter_mut()) {
+        *yv = alpha.mul_add(xv, *yv);
+    }
+}
+
+/// Update `y` in place via $y \leftarrow \alpha x + y$ using 4-way `f64::mul_add`.
+///
+/// When `alpha == 0.0`, returns immediately without reading `x` or modifying `y`
+/// (standard BLAS `daxpy` semantics).
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != y.len()`.
+pub fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) -> Result<()> {
+    if x.len() != y.len() {
+        return Err(Error::DimensionMismatch {
+            context: "axpy vector length".to_owned(),
+            expected: x.len(),
+            actual: y.len(),
+        });
+    }
+    axpy_slice(alpha, x, y);
+    Ok(())
+}
+
+/// Scale `x` in place via $x \leftarrow \alpha x$.
+///
+/// When `alpha == 1.0`, returns immediately without touching `x`.
+#[inline]
+pub fn scal(alpha: f64, x: &mut [f64]) {
+    if alpha == 1.0 {
+        return;
+    }
+    let (chunks, rem) = x.as_chunks_mut::<4>();
+    for c in chunks {
+        c[0] *= alpha;
+        c[1] *= alpha;
+        c[2] *= alpha;
+        c[3] *= alpha;
+    }
+    for v in rem {
+        *v *= alpha;
+    }
+}
+
+/// Widen every element of `src` from `f32` into `dst` as `f64` (`dst[i] = f64::from(src[i])`).
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `src.len() != dst.len()`.
+pub fn widen_f32_to_f64(src: &[f32], dst: &mut [f64]) -> Result<()> {
+    if src.len() != dst.len() {
+        return Err(Error::DimensionMismatch {
+            context: "widen_f32_to_f64 slice length".to_owned(),
+            expected: src.len(),
+            actual: dst.len(),
+        });
+    }
+    let (chunks_s, rem_s) = src.as_chunks::<4>();
+    let (chunks_d, rem_d) = dst.as_chunks_mut::<4>();
+    for (cs, cd) in chunks_s.iter().zip(chunks_d.iter_mut()) {
+        cd[0] = f64::from(cs[0]);
+        cd[1] = f64::from(cs[1]);
+        cd[2] = f64::from(cs[2]);
+        cd[3] = f64::from(cs[3]);
+    }
+    for (&sv, dv) in rem_s.iter().zip(rem_d.iter_mut()) {
+        *dv = f64::from(sv);
+    }
+    Ok(())
+}
+
+/// Compute an L1d-conflict-free row stride for a row-major transpose tile of width `ncols`.
+///
+/// Multiples of 8 (`>= 8`) are padded by `+1` element (`64 -> 65`) so consecutive rows spread
+/// across L1d sets and avoid 4 KiB store-forwarding aliasing during column-to-row tile
+/// transposes.
+#[inline]
+#[must_use]
+pub const fn l1d_tile_row_stride(ncols: usize) -> usize {
+    if ncols >= 8 && (ncols & 7) == 0 {
+        ncols + 1
+    } else {
+        ncols
+    }
+}
+
+/// Internal helper writing a 4-column source strip `(s0, s1, s2, s3)` of length `r_len` into
+/// columns `c..c + 4` of a row-major `dst_strip` (`r_len x ncols`).
+fn write_col4_into_row_major<T: Float, U: Float>(
+    s0: &[T],
+    s1: &[T],
+    s2: &[T],
+    s3: &[T],
+    c: usize,
+    mut dst_strip: MatMut<'_, U>,
+    convert: impl Fn(T) -> U,
+) -> Result<()> {
+    let r_len = dst_strip.nrows();
+    let ncols = dst_strip.ncols();
+    if let Some(flat) = dst_strip.try_as_row_major_slice_mut() {
+        for (lr, row_dst) in flat.chunks_exact_mut(ncols).enumerate().take(r_len) {
+            let out4 = &mut row_dst[c..c + 4];
+            out4[0] = convert(s0[lr]);
+            out4[1] = convert(s1[lr]);
+            out4[2] = convert(s2[lr]);
+            out4[3] = convert(s3[lr]);
+        }
+        return Ok(());
+    }
+
+    let mut rem = dst_strip;
+    for lr in 0..r_len {
+        let (mut row_view, next) = rem.split_at_row_mut(1)?;
+        rem = next;
+        if let Some(row_dst) = row_view.try_as_row_major_slice_mut() {
+            let out4 = &mut row_dst[c..c + 4];
+            out4[0] = convert(s0[lr]);
+            out4[1] = convert(s1[lr]);
+            out4[2] = convert(s2[lr]);
+            out4[3] = convert(s3[lr]);
+        } else {
+            row_view[(0, c)] = convert(s0[lr]);
+            row_view[(0, c + 1)] = convert(s1[lr]);
+            row_view[(0, c + 2)] = convert(s2[lr]);
+            row_view[(0, c + 3)] = convert(s3[lr]);
+        }
+    }
+    Ok(())
+}
+
+/// Internal helper writing a single source column `s` of length `r_len` into column `c` of a
+/// row-major `dst_strip` (`r_len x ncols`).
+fn write_col1_into_row_major<T: Float, U: Float>(
+    s: &[T],
+    c: usize,
+    mut dst_strip: MatMut<'_, U>,
+    convert: impl Fn(T) -> U,
+) -> Result<()> {
+    let r_len = dst_strip.nrows();
+    let ncols = dst_strip.ncols();
+    if let Some(flat) = dst_strip.try_as_row_major_slice_mut() {
+        for (lr, row_dst) in flat.chunks_exact_mut(ncols).enumerate().take(r_len) {
+            row_dst[c] = convert(s[lr]);
+        }
+        return Ok(());
+    }
+
+    let mut rem = dst_strip;
+    for &sv in s.iter().take(r_len) {
+        let (mut row_view, next) = rem.split_at_row_mut(1)?;
+        rem = next;
+        if let Some(row_dst) = row_view.try_as_row_major_slice_mut() {
+            row_dst[c] = convert(sv);
+        } else {
+            row_view[(0, c)] = convert(sv);
+        }
+    }
+    Ok(())
+}
+
+/// Shared blocked 4-column tile layout-transpose engine copying `dst[(r, c)] = convert(src[(r, c)])`.
+fn transpose_tile_col_to_row_impl<T: Float, U: Float>(
+    src: MatRef<'_, T>,
+    mut dst: MatMut<'_, U>,
+    context: &str,
+    convert: impl Fn(T) -> U + Copy,
+) -> Result<()> {
+    if src.nrows() != dst.nrows() {
+        return Err(Error::DimensionMismatch {
+            context: format!("{context} nrows"),
+            expected: src.nrows(),
+            actual: dst.nrows(),
+        });
+    }
+    if src.ncols() != dst.ncols() {
+        return Err(Error::DimensionMismatch {
+            context: format!("{context} ncols"),
+            expected: src.ncols(),
+            actual: dst.ncols(),
+        });
+    }
+    let nrows = src.nrows();
+    let ncols = src.ncols();
+    if nrows == 0 || ncols == 0 {
+        return Ok(());
+    }
+
+    if src.is_col_major() && dst.is_row_major() {
+        let mut r0 = 0_usize;
+        let mut dst_rem = dst;
+        while r0 < nrows {
+            let r_len = (nrows - r0).min(TRANSPOSE_ROW_TILE);
+            let (mut dst_strip, dst_next) = dst_rem.split_at_row_mut(r_len)?;
+            dst_rem = dst_next;
+            let src_strip = src.subrows(r0, r_len)?;
+
+            let mut c = 0_usize;
+            while c + 4 <= ncols {
+                if let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+                    src_strip.col(c)?.try_as_col_major_slice(),
+                    src_strip.col(c + 1)?.try_as_col_major_slice(),
+                    src_strip.col(c + 2)?.try_as_col_major_slice(),
+                    src_strip.col(c + 3)?.try_as_col_major_slice(),
+                ) {
+                    write_col4_into_row_major(
+                        s0,
+                        s1,
+                        s2,
+                        s3,
+                        c,
+                        dst_strip.reborrow_mut(),
+                        convert,
+                    )?;
+                } else {
+                    for lr in 0..r_len {
+                        dst_strip[(lr, c)] = convert(src_strip[(lr, c)]);
+                        dst_strip[(lr, c + 1)] = convert(src_strip[(lr, c + 1)]);
+                        dst_strip[(lr, c + 2)] = convert(src_strip[(lr, c + 2)]);
+                        dst_strip[(lr, c + 3)] = convert(src_strip[(lr, c + 3)]);
+                    }
+                }
+                c += 4;
+            }
+            while c < ncols {
+                if let Some(s) = src_strip.col(c)?.try_as_col_major_slice() {
+                    write_col1_into_row_major(s, c, dst_strip.reborrow_mut(), convert)?;
+                } else {
+                    for lr in 0..r_len {
+                        dst_strip[(lr, c)] = convert(src_strip[(lr, c)]);
+                    }
+                }
+                c += 1;
+            }
+            r0 += r_len;
+        }
+        return Ok(());
+    }
+
+    // Cache-blocked general strided fallback (handles non-unit-stride or already-row-major views).
+    let mut r0 = 0_usize;
+    while r0 < nrows {
+        let r_end = (r0 + TRANSPOSE_ROW_TILE).min(nrows);
+        let mut c0 = 0_usize;
+        while c0 < ncols {
+            let c_end = (c0 + 8).min(ncols);
+            for r in r0..r_end {
+                for c in c0..c_end {
+                    dst[(r, c)] = convert(src[(r, c)]);
+                }
+            }
+            c0 = c_end;
+        }
+        r0 = r_end;
+    }
+    Ok(())
+}
+
+/// Convert a `(nrows, ncols)` column-major tile `src` into row-major layout in `dst`
+/// (`dst[(r, c)] = src[(r, c)]`) using L1d-friendly 4-column blocked strips.
+///
+/// Works for both `f32` and `f64`, zero-copy strided column-major subviews (such as
+/// `src.subrows(row_start, tile_rows)`), and L1d-conflict-free padded row-major destination
+/// views constructed with [`l1d_tile_row_stride`]. Performs zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `src.shape() != dst.shape()`.
+pub fn transpose_tile_col_to_row<T: Float>(src: MatRef<'_, T>, dst: MatMut<'_, T>) -> Result<()> {
+    transpose_tile_col_to_row_impl(src, dst, "transpose_tile_col_to_row", |v| v)
+}
+
+/// Convert a `(nrows, ncols)` column-major tile `src` of `f32` or `f64` into a row-major `f64`
+/// tile `dst` (`dst[(r, c)] = src[(r, c)].to_f64()`) in a single fused L1d-friendly 4-column
+/// blocked pass.
+///
+/// Designed for zero-allocation stack/workspace row-tile staging (using
+/// [`l1d_tile_row_stride`] on `dst` to prevent L1d set conflicts on multiples of 8).
+/// Performs zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `src.shape() != dst.shape()`.
+pub fn transpose_tile_col_to_row_widening<T: Float>(
+    src: MatRef<'_, T>,
+    dst: MatMut<'_, f64>,
+) -> Result<()> {
+    transpose_tile_col_to_row_impl(
+        src,
+        dst,
+        "transpose_tile_col_to_row_widening",
+        Float::to_f64,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_core::{Error, Mat, MatMut, MatRef};
+
+    use super::{
+        axpy, dot, dot_f32, l1d_tile_row_stride, scal, transpose_tile_col_to_row,
+        transpose_tile_col_to_row_widening, widen_f32_to_f64,
+    };
+
+    #[test]
+    fn blas1_dot_axpy_scal_and_widen_cover_remainders_and_errors() {
+        assert_eq!(dot(&[], &[]).unwrap(), 0.0);
+        assert_eq!(dot_f32(&[], &[]).unwrap(), 0.0);
+
+        for len in 0..19 {
+            let a64: Vec<f64> = (0..len).map(|i| (i as f64) * 1.25 - 3.0).collect();
+            let b64: Vec<f64> = (0..len).map(|i| -0.5 * (i as f64) + 2.0).collect();
+            let ref_dot: f64 = a64.iter().zip(&b64).map(|(x, y)| x * y).sum();
+            assert!((dot(&a64, &b64).unwrap() - ref_dot).abs() <= 1e-12);
+
+            let a32: Vec<f32> = a64.iter().map(|&v| v as f32).collect();
+            let b32: Vec<f32> = b64.iter().map(|&v| v as f32).collect();
+            let ref_f32: f64 = a32
+                .iter()
+                .zip(&b32)
+                .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                .sum();
+            assert!((dot_f32(&a32, &b32).unwrap() - ref_f32).abs() <= 1e-12);
+
+            let mut y = b64.clone();
+            axpy(-2.5, &a64, &mut y).unwrap();
+            for i in 0..len {
+                let expected = (-2.5_f64).mul_add(a64[i], b64[i]);
+                assert!((y[i] - expected).abs() <= 1e-13);
+            }
+
+            // alpha == 0.0 is a no-op.
+            let y_before = y.clone();
+            axpy(0.0, &a64, &mut y).unwrap();
+            assert_eq!(y, y_before);
+
+            let mut s = a64.clone();
+            scal(1.0, &mut s);
+            assert_eq!(s, a64);
+            scal(-3.0, &mut s);
+            for i in 0..len {
+                assert_eq!(s[i], a64[i] * -3.0);
+            }
+
+            let mut widened = vec![0.0_f64; len];
+            widen_f32_to_f64(&a32, &mut widened).unwrap();
+            for i in 0..len {
+                assert_eq!(widened[i], f64::from(a32[i]));
+            }
+        }
+
+        // Widening dot_f32 avoids f32 overflow/precision collapse on large magnitudes.
+        let big = [1.0e20_f32; 8];
+        let wide = dot_f32(&big, &big).unwrap();
+        assert!(wide.is_finite());
+        assert!((wide / 8.0e40 - 1.0).abs() <= 1e-6);
+
+        assert!(matches!(
+            dot(&[1.0, 2.0], &[1.0]),
+            Err(Error::DimensionMismatch {
+                expected: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            dot_f32(&[1.0], &[1.0, 2.0]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            axpy(1.0, &[1.0, 2.0], &mut [1.0]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            widen_f32_to_f64(&[1.0_f32], &mut [0.0_f64; 2]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn transpose_tile_col_to_row_handles_f32_f64_padded_strides_and_subrows() {
+        assert_eq!(l1d_tile_row_stride(0), 0);
+        assert_eq!(l1d_tile_row_stride(7), 7);
+        assert_eq!(l1d_tile_row_stride(8), 9);
+        assert_eq!(l1d_tile_row_stride(15), 15);
+        assert_eq!(l1d_tile_row_stride(64), 65);
+
+        // Strided subrows slice of a larger column-major f32 matrix -> padded row-major f64 tile
+        // and same-type f32 tile.
+        let full_rows = 80;
+        for ncols in [1, 3, 4, 7, 8, 13, 16] {
+            let full_f32 = Mat::<f32>::from_fn(full_rows, ncols, |r, c| (r * 31 + c + 1) as f32);
+            let sub = full_f32.as_ref().subrows(5, 67).unwrap();
+            let stride = l1d_tile_row_stride(ncols);
+
+            let mut buf_f32 = vec![-1.0_f32; 67 * stride];
+            let dst_f32 =
+                MatMut::from_strided_slice_mut(&mut buf_f32, 67, ncols, stride, 1).unwrap();
+            transpose_tile_col_to_row(sub, dst_f32).unwrap();
+            for r in 0..67 {
+                for c in 0..ncols {
+                    assert_eq!(buf_f32[r * stride + c], sub[(r, c)]);
+                }
+            }
+
+            let mut buf_f64 = vec![f64::NAN; 67 * stride];
+            let dst_f64 =
+                MatMut::from_strided_slice_mut(&mut buf_f64, 67, ncols, stride, 1).unwrap();
+            transpose_tile_col_to_row_widening(sub, dst_f64).unwrap();
+            for r in 0..67 {
+                for c in 0..ncols {
+                    assert_eq!(buf_f64[r * stride + c], f64::from(sub[(r, c)]));
+                }
+            }
+        }
+
+        // Packed f64 and general-strided fallback.
+        let src_f64 = Mat::<f64>::from_fn(9, 11, |r, c| (r as f64) * 0.5 - (c as f64));
+        let mut dst_rm = Mat::<f64>::zeros_row_major(9, 11);
+        transpose_tile_col_to_row(src_f64.as_ref(), dst_rm.as_mut()).unwrap();
+        assert_eq!(dst_rm.as_ref(), src_f64.as_ref());
+
+        // Transposed input exercises general strided path.
+        let mut dst_t = Mat::<f64>::zeros(11, 9);
+        transpose_tile_col_to_row(src_f64.as_ref().transpose(), dst_t.as_mut()).unwrap();
+        assert_eq!(dst_t.as_ref(), src_f64.as_ref().transpose());
+
+        // Empty and shape mismatches fail cleanly.
+        let empty = MatRef::<f64>::from_col_major_slice(&[], 0, 4).unwrap();
+        let mut empty_dst = Mat::<f64>::zeros_row_major(0, 4);
+        transpose_tile_col_to_row(empty, empty_dst.as_mut()).unwrap();
+
+        let mut bad_rows = Mat::<f64>::zeros_row_major(8, 11);
+        assert!(matches!(
+            transpose_tile_col_to_row(src_f64.as_ref(), bad_rows.as_mut()),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        let mut bad_cols = Mat::<f64>::zeros_row_major(9, 10);
+        assert!(matches!(
+            transpose_tile_col_to_row(src_f64.as_ref(), bad_cols.as_mut()),
+            Err(Error::DimensionMismatch { .. })
+        ));
+    }
+}

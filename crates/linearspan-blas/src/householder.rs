@@ -1,0 +1,680 @@
+//! Overflow/underflow-safe Householder reflector generation and BLAS-3 compact-WY block
+//! reflector construction & left application ($Q = I - V T V^\top$).
+//!
+//! # Storage Convention
+//!
+//! - [`householder_reflector`] constructs $H = I - \tau v v^\top$ annihilating `x[1..]`,
+//!   sets `x[0] = 1.0` so `x` holds the full reflector vector $v = [1, v_{\text{tail}}]^\top$,
+//!   and returns `(beta, tau)` with `tau == 0.0` whenever `x[1..]` is all zeros.
+//! - [`build_block_householder_t`], [`apply_block_householder_left_in_place`], and
+//!   [`apply_block_householder_transpose_left_in_place`] treat the $m \times k$ ($m \ge k$)
+//!   reflector matrix `v` as **unit lower trapezoidal** (implicit `1.0` on the diagonal
+//!   $V_{jj} = 1$ and implicit `0.0` above the diagonal $V_{ij} = 0$ for $i < j$). This
+//!   accepts both standalone unit-lower matrices and in-place QR panels whose upper triangle
+//!   already stores $R$ without copying.
+
+use linearspan_core::{
+    Error, MatMut, MatRef, Par, Result, Workspace, exact_pow2_scale, l2_norm, validate_square_mat,
+};
+
+use crate::blas2::gemv_t_into;
+use crate::blas3::gemm_workspace_bytes;
+use crate::simd::gemm_dispatch_with_frame;
+
+const fn pow2_f64(exp: i32) -> f64 {
+    f64::from_bits(((1023 + exp) as u64) << 52)
+}
+
+const HI_THRESH: f64 = pow2_f64(400);
+const LO_THRESH: f64 = pow2_f64(-400);
+const SCALE_DOWN_600: f64 = pow2_f64(-600);
+const SCALE_UP_600: f64 = pow2_f64(600);
+
+/// Construct an overflow- and underflow-safe Householder reflector $H = I - \tau v v^\top$
+/// mapping `x` to $\beta e_0 = [\beta, 0, \dots, 0]^\top$.
+///
+/// Uses exact power-of-two rescaling ([`exact_pow2_scale`]) and [`l2_norm`] so inputs across
+/// the entire finite `f64` range (from subnormals `f64::from_bits(1)` up to `1e308`) avoid
+/// intermediate overflow, underflow, and mantissa distortion.
+///
+/// On return:
+/// - `x[0]` is set to `1.0` (when `!x.is_empty()`), and `x[1..]` stores the essential tail
+///   $v_{\text{tail}}$ so `x` equals the full reflector vector $v$.
+/// - Returns `(beta, tau)` where `tau == 0.0` whenever `x.len() <= 1` or `x[1..]` is all zero,
+///   and `tau in [1.0, 2.0]` otherwise, with $\beta = -\operatorname{copysign}(\|x\|_2, x_0)$.
+/// - Callers performing in-place QR may immediately write `x[0] = beta` into the diagonal of
+///   $R$ and pass the panel directly to [`build_block_householder_t`] and
+///   [`apply_block_householder_left_in_place`], which treat $V$ as unit lower trapezoidal.
+#[must_use]
+pub fn householder_reflector(x: &mut [f64]) -> (f64, f64) {
+    if x.is_empty() {
+        return (0.0, 0.0);
+    }
+    if x.len() == 1 {
+        let beta = x[0];
+        x[0] = 1.0;
+        return (beta, 0.0);
+    }
+
+    let alpha_raw = x[0];
+    let mut tail_max = 0.0_f64;
+    for &v in &x[1..] {
+        if v.is_nan() {
+            x[0] = 1.0;
+            return (f64::NAN, f64::NAN);
+        }
+        let a = v.abs();
+        if a > tail_max {
+            tail_max = a;
+        }
+    }
+    if alpha_raw.is_nan() {
+        x[0] = 1.0;
+        return (f64::NAN, f64::NAN);
+    }
+    if tail_max == 0.0 {
+        x[0] = 1.0;
+        return (alpha_raw, 0.0);
+    }
+
+    let max_abs = alpha_raw.abs().max(tail_max);
+    if !max_abs.is_finite() {
+        x[0] = 1.0;
+        return (f64::INFINITY.copysign(-alpha_raw), f64::NAN);
+    }
+
+    // Exact power-of-two rescaling into a safe middle exponent window with zero mantissa loss.
+    let mut unscale_steps: i32 = 0; // >0 means multiply beta by SCALE_DOWN_600 that many times
+    let mut unscale_pow2: Option<f64> = None;
+
+    if max_abs > HI_THRESH {
+        for v in x.iter_mut() {
+            *v *= SCALE_DOWN_600;
+        }
+        unscale_steps = -1; // unscale beta by * SCALE_UP_600
+    } else if max_abs < LO_THRESH {
+        // Use exact_pow2_scale when reciprocal fits in normal f64; use 2-step 2^600 for deep subnormals.
+        let p2 = exact_pow2_scale(max_abs);
+        if p2 >= pow2_f64(-1020) {
+            let inv_p2 = 1.0 / p2;
+            for v in x.iter_mut() {
+                *v *= inv_p2;
+            }
+            unscale_pow2 = Some(p2);
+        } else {
+            // Two applications of 2^600 lift even 2^-1074 up to 2^126 with zero rounding.
+            for v in x.iter_mut() {
+                *v = (*v * SCALE_UP_600) * SCALE_UP_600;
+            }
+            unscale_steps = 2;
+        }
+    }
+
+    let alpha = x[0];
+    let norm = l2_norm(x);
+    let beta_scaled = -norm.copysign(alpha);
+    let denom = alpha - beta_scaled;
+    let tau = (beta_scaled - alpha) / beta_scaled;
+    let inv_denom = 1.0 / denom;
+
+    x[0] = 1.0;
+    for v in &mut x[1..] {
+        *v *= inv_denom;
+    }
+
+    let beta = if let Some(p2) = unscale_pow2 {
+        beta_scaled * p2
+    } else if unscale_steps == -1 {
+        beta_scaled * SCALE_UP_600
+    } else if unscale_steps == 2 {
+        (beta_scaled * SCALE_DOWN_600) * SCALE_DOWN_600
+    } else {
+        beta_scaled
+    };
+
+    (beta, tau)
+}
+
+/// Build the $k \times k$ upper-triangular compact-WY factor $T$ for the block Householder
+/// reflector $Q = H_0 H_1 \cdots H_{k-1} = I - V T V^\top$ (LAPACK `dlarft`, forward
+/// columnwise).
+///
+/// Treats `v` ($m \times k$, $m \ge k$) as unit lower trapezoidal (implicit `1.0` on diagonal,
+/// implicit `0.0` above diagonal) and writes all entries of `t_out` (zeroing the strict lower
+/// triangle). Performs strictly `0` heap allocations after [`Workspace`] warm-up.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `t_out` is not square (`k x k`), `v.ncols() != k`,
+/// `taus.len() != k`, or `v.nrows() < k`, or [`Error::AllocationFailed`] if workspace growth
+/// fails.
+pub fn build_block_householder_t(
+    v: MatRef<'_, f64>,
+    taus: &[f64],
+    mut t_out: MatMut<'_, f64>,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let k = validate_square_mat(t_out.as_ref())?;
+    if v.ncols() != k {
+        return Err(Error::DimensionMismatch {
+            context: "build_block_householder_t v.ncols".to_owned(),
+            expected: k,
+            actual: v.ncols(),
+        });
+    }
+    if taus.len() != k {
+        return Err(Error::DimensionMismatch {
+            context: "build_block_householder_t taus length".to_owned(),
+            expected: k,
+            actual: taus.len(),
+        });
+    }
+    let m = v.nrows();
+    if m < k {
+        return Err(Error::DimensionMismatch {
+            context: "build_block_householder_t v.nrows must be >= v.ncols".to_owned(),
+            expected: k,
+            actual: m,
+        });
+    }
+    if k == 0 {
+        return Ok(());
+    }
+
+    let z_bytes = Workspace::bytes_for::<f64>(k)?;
+    let tail_bytes = if v.is_col_major() {
+        0
+    } else {
+        Workspace::bytes_for::<f64>(m)?
+    };
+    let frame = ws.try_scope(z_bytes + tail_bytes)?;
+    let (z_buf, frame) = frame.try_alloc::<f64>(k)?;
+    let (v_tail_buf, _) = if tail_bytes > 0 {
+        frame.try_alloc::<f64>(m)?
+    } else {
+        frame.try_alloc::<f64>(0)?
+    };
+
+    for (j, &tau_j) in taus.iter().enumerate() {
+        for i in (j + 1)..k {
+            t_out[(i, j)] = 0.0;
+        }
+        t_out[(j, j)] = tau_j;
+        if j == 0 {
+            continue;
+        }
+        if tau_j == 0.0 {
+            for r in 0..j {
+                t_out[(r, j)] = 0.0;
+            }
+            continue;
+        }
+
+        // z = -tau_j * V[:, 0..j]^T * v_j, accounting for implicit V[j, j] = 1 and V[0..j, j] = 0.
+        let z = &mut z_buf[..j];
+        for (r, zr) in z.iter_mut().enumerate() {
+            *zr = -tau_j * v[(j, r)];
+        }
+        let tail_len = m - j - 1;
+        if tail_len > 0 {
+            let v_bot_left = v.submatrix(j + 1, 0, tail_len, j)?;
+            let v_tail_view = v.submatrix(j + 1, j, tail_len, 1)?;
+            if let Some(v_tail_slice) = v_tail_view.try_as_col_major_slice() {
+                gemv_t_into(1.0, z, -tau_j, v_bot_left, v_tail_slice)?;
+            } else {
+                let scratch_tail = &mut v_tail_buf[..tail_len];
+                for (idx, slot) in scratch_tail.iter_mut().enumerate() {
+                    *slot = v[(j + 1 + idx, j)];
+                }
+                gemv_t_into(1.0, z, -tau_j, v_bot_left, scratch_tail)?;
+            }
+        }
+
+        // T[0..j, j] = T[0..j, 0..j] * z (T[0..j, 0..j] is upper triangular).
+        for r in 0..j {
+            let mut sum = 0.0_f64;
+            for (c, &zc) in z.iter().enumerate().skip(r) {
+                sum = t_out[(r, c)].mul_add(zc, sum);
+            }
+            t_out[(r, j)] = sum;
+        }
+    }
+    Ok(())
+}
+
+/// Shared BLAS-3 compact-WY left apply implementing both:
+/// - `transpose_t == false`: $C \leftarrow (I - V T V^\top) C$
+/// - `transpose_t == true`:  $C \leftarrow (I - V T^\top V^\top) C$
+fn apply_block_householder_left_impl(
+    v: MatRef<'_, f64>,
+    t: MatRef<'_, f64>,
+    mut c: MatMut<'_, f64>,
+    transpose_t: bool,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let k = validate_square_mat(t)?;
+    if v.ncols() != k {
+        return Err(Error::DimensionMismatch {
+            context: "apply_block_householder v.ncols".to_owned(),
+            expected: k,
+            actual: v.ncols(),
+        });
+    }
+    let m = v.nrows();
+    if m < k {
+        return Err(Error::DimensionMismatch {
+            context: "apply_block_householder v.nrows must be >= v.ncols".to_owned(),
+            expected: k,
+            actual: m,
+        });
+    }
+    if c.nrows() != m {
+        return Err(Error::DimensionMismatch {
+            context: "apply_block_householder c.nrows".to_owned(),
+            expected: m,
+            actual: c.nrows(),
+        });
+    }
+    let n = c.ncols();
+    if k == 0 || n == 0 {
+        return Ok(());
+    }
+
+    let w_elems = k.checked_mul(n).ok_or(Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    })?;
+    let w_bytes = Workspace::bytes_for::<f64>(w_elems)?;
+    let tail_rows = m - k;
+    let gemm1_bytes = gemm_workspace_bytes(k, n, tail_rows, par)?;
+    let gemm2_bytes = gemm_workspace_bytes(tail_rows, n, k, par)?;
+    let total_bytes =
+        w_bytes
+            .checked_add(gemm1_bytes.max(gemm2_bytes))
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })?;
+
+    let frame = ws.try_scope(total_bytes)?;
+    let (w_buf, mut rest_frame) = frame.try_alloc::<f64>(w_elems)?;
+
+    // Step 1: W (k x n, col-major in `w_buf`) <- V1^T * C1 (V1 is k x k unit lower triangular).
+    for j in 0..n {
+        let col_off = j * k;
+        for r in 0..k {
+            let mut sum = c[(r, j)];
+            for p in (r + 1)..k {
+                sum = v[(p, r)].mul_add(c[(p, j)], sum);
+            }
+            w_buf[col_off + r] = sum;
+        }
+    }
+
+    // W <- W + V2^T * C2 via BLAS-3 GEMM.
+    if tail_rows > 0 {
+        let v2 = v.subrows(k, tail_rows)?;
+        let c2_ref = c.as_ref().subrows(k, tail_rows)?;
+        let w_mat = MatMut::from_col_major_slice_mut(w_buf, k, n)?;
+        gemm_dispatch_with_frame(
+            1.0,
+            w_mat,
+            1.0,
+            v2.transpose(),
+            c2_ref,
+            par,
+            rest_frame.reborrow(),
+        )?;
+    }
+
+    // Step 2: W <- T * W (normal) or W <- T^T * W (transpose), in-place over col-major `w_buf`.
+    // Reads only the upper triangle of `t` (p >= r).
+    if transpose_t {
+        for j in 0..n {
+            let col_off = j * k;
+            for r in (0..k).rev() {
+                let mut sum = 0.0_f64;
+                for p in 0..=r {
+                    sum = t[(p, r)].mul_add(w_buf[col_off + p], sum);
+                }
+                w_buf[col_off + r] = sum;
+            }
+        }
+    } else {
+        for j in 0..n {
+            let col_off = j * k;
+            for r in 0..k {
+                let mut sum = 0.0_f64;
+                for p in r..k {
+                    sum = t[(r, p)].mul_add(w_buf[col_off + p], sum);
+                }
+                w_buf[col_off + r] = sum;
+            }
+        }
+    }
+
+    // Step 3a: C2 <- C2 - V2 * W via BLAS-3 GEMM.
+    if tail_rows > 0 {
+        let v2 = v.subrows(k, tail_rows)?;
+        let w_ref = MatRef::from_col_major_slice(w_buf, k, n)?;
+        let c2_mut = c.reborrow_mut().subrows_mut(k, tail_rows)?;
+        gemm_dispatch_with_frame(1.0, c2_mut, -1.0, v2, w_ref, par, rest_frame.reborrow())?;
+    }
+
+    // Step 3b: C1 <- C1 - V1 * W (V1 is k x k unit lower triangular).
+    for j in 0..n {
+        let col_off = j * k;
+        for r in 0..k {
+            let mut sum = w_buf[col_off + r];
+            for p in 0..r {
+                sum = v[(r, p)].mul_add(w_buf[col_off + p], sum);
+            }
+            c[(r, j)] -= sum;
+        }
+    }
+
+    Ok(())
+}
+
+/// Apply the compact-WY block Householder reflector from the left:
+/// $C \leftarrow Q C = (I - V T V^\top) C$ in place using BLAS-3 GEMM and a reusable
+/// [`Workspace`] (`0` heap allocations after warm-up).
+///
+/// Treats `v` ($m \times k$, $m \ge k$) as unit lower trapezoidal and reads only the upper
+/// triangle of `t` ($k \times k$).
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if matrix shapes are incompatible, or
+/// [`Error::AllocationFailed`] if workspace growth fails.
+pub fn apply_block_householder_left_in_place(
+    v: MatRef<'_, f64>,
+    t: MatRef<'_, f64>,
+    c: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    apply_block_householder_left_impl(v, t, c, false, par, ws)
+}
+
+/// Apply the transposed compact-WY block Householder reflector from the left:
+/// $C \leftarrow Q^\top C = (I - V T^\top V^\top) C$ in place using BLAS-3 GEMM and a reusable
+/// [`Workspace`] (`0` heap allocations after warm-up).
+///
+/// Treats `v` ($m \times k$, $m \ge k$) as unit lower trapezoidal and reads only the upper
+/// triangle of `t` ($k \times k$).
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if matrix shapes are incompatible, or
+/// [`Error::AllocationFailed`] if workspace growth fails.
+pub fn apply_block_householder_transpose_left_in_place(
+    v: MatRef<'_, f64>,
+    t: MatRef<'_, f64>,
+    c: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    apply_block_householder_left_impl(v, t, c, true, par, ws)
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_core::{Error, Mat, Par, Workspace, l2_norm};
+
+    use super::{
+        apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
+        build_block_householder_t, householder_reflector,
+    };
+
+    fn apply_single_reflector(v: &[f64], tau: f64, col: &mut [f64]) {
+        if tau == 0.0 {
+            return;
+        }
+        let mut dot = 0.0_f64;
+        for (&vi, &ci) in v.iter().zip(col.iter()) {
+            dot = vi.mul_add(ci, dot);
+        }
+        let factor = tau * dot;
+        for (&vi, ci) in v.iter().zip(col.iter_mut()) {
+            *ci -= factor * vi;
+        }
+    }
+
+    #[test]
+    fn householder_reflector_handles_standard_zero_tail_and_extreme_scales() {
+        assert_eq!(householder_reflector(&mut []), (0.0, 0.0));
+        let mut single = [-4.5];
+        assert_eq!(householder_reflector(&mut single), (-4.5, 0.0));
+        assert_eq!(single, [1.0]);
+
+        // Zero tail => tau = 0.0.
+        let mut ztail = [7.25, 0.0, -0.0, 0.0];
+        let (beta, tau) = householder_reflector(&mut ztail);
+        assert_eq!(beta, 7.25);
+        assert_eq!(tau, 0.0);
+        assert_eq!(ztail[0], 1.0);
+
+        // Standard & negative leading element.
+        for orig in [
+            vec![3.0, 4.0, 12.0],
+            vec![-3.0, 4.0, -12.0],
+            vec![0.0, 3.0, -4.0],
+            vec![-0.0, 3.0, 4.0],
+        ] {
+            let mut v = orig.clone();
+            let (beta, tau) = householder_reflector(&mut v);
+            assert_eq!(v[0], 1.0);
+            assert!((1.0..=2.0).contains(&tau));
+            let mut y = orig.clone();
+            apply_single_reflector(&v, tau, &mut y);
+            assert!((y[0] - beta).abs() <= 1e-13 * beta.abs().max(1.0));
+            for &yi in &y[1..] {
+                assert!(yi.abs() <= 1e-13 * beta.abs().max(1.0));
+            }
+            // Verify H^2 x == x (involution / orthogonality).
+            apply_single_reflector(&v, tau, &mut y);
+            for (yi, oi) in y.iter().zip(&orig) {
+                assert!((yi - oi).abs() <= 1e-13 * beta.abs().max(1.0));
+            }
+        }
+
+        // Extreme scales: 1e-300, deep subnormals, and 1e300.
+        for scale in [1e-300_f64, 1e-200, 1e200, 1e300] {
+            let orig = [3.0 * scale, -4.0 * scale, 12.0 * scale];
+            let mut v = orig;
+            let (beta, tau) = householder_reflector(&mut v);
+            assert!(beta.is_finite() && tau.is_finite());
+            assert_eq!(v[0], 1.0);
+            assert!((beta / (-13.0 * scale) - 1.0).abs() <= 1e-14);
+            let mut y = orig;
+            apply_single_reflector(&v, tau, &mut y);
+            assert!((y[0] / beta - 1.0).abs() <= 1e-14);
+            assert!(y[1].abs() <= 1e-14 * 13.0 * scale);
+            assert!(y[2].abs() <= 1e-14 * 13.0 * scale);
+        }
+
+        // Deep subnormal exactness: [3 * min_sub, 4 * min_sub] -> beta = -5 * min_sub.
+        let mut sub = [f64::from_bits(3), f64::from_bits(4)];
+        let (beta_sub, tau_sub) = householder_reflector(&mut sub);
+        assert_eq!(beta_sub, -f64::from_bits(5));
+        assert!((tau_sub - 1.6).abs() <= 1e-15);
+        assert_eq!(sub[0], 1.0);
+        assert!((sub[1] - 0.5).abs() <= 1e-15);
+    }
+
+    #[test]
+    fn compact_wy_matches_sequential_householder_for_both_q_and_qt_and_ignores_upper_r() {
+        let mut ws = Workspace::new();
+        let (m, k, n) = (19, 6, 11);
+        let mut a_panel = Mat::from_fn(m, k, |i, j| ((i * 5 + j * 7 + 1) as f64).sin());
+        let mut taus = vec![0.0_f64; k];
+        let mut seq_vs: Vec<Vec<f64>> = Vec::with_capacity(k);
+
+        // Panel QR factorization storing R on/above diagonal and essential V below diagonal.
+        for j in 0..k {
+            // Make column 3 have zero tail to test tau == 0.0 inside a WY block!
+            if j == 3 {
+                for i in (j + 1)..m {
+                    a_panel[(i, j)] = 0.0;
+                }
+            }
+            let mut col_vec: Vec<f64> = (j..m).map(|i| a_panel[(i, j)]).collect();
+            let (beta, tau) = householder_reflector(&mut col_vec);
+            taus[j] = tau;
+            // Store R[j, j] = beta on diagonal (NOT 1.0!) to prove implicit unit diagonal works.
+            a_panel[(j, j)] = beta;
+            for i in (j + 1)..m {
+                a_panel[(i, j)] = col_vec[i - j];
+            }
+            // Update remaining panel columns j+1..k by H_j.
+            for col_idx in (j + 1)..k {
+                let mut rhs: Vec<f64> = (j..m).map(|i| a_panel[(i, col_idx)]).collect();
+                apply_single_reflector(&col_vec, tau, &mut rhs);
+                for i in j..m {
+                    a_panel[(i, col_idx)] = rhs[i - j];
+                }
+            }
+            seq_vs.push(col_vec);
+        }
+
+        // Poison diagonal & strict upper triangle of V with NaN to prove WY never reads them!
+        let mut v_poisoned = a_panel.clone();
+        for j in 0..k {
+            for i in 0..=j {
+                v_poisoned[(i, j)] = f64::NAN;
+            }
+        }
+        let v_rm = v_poisoned.to_row_major();
+
+        let mut t_cm = Mat::from_fn(k, k, |_, _| f64::NAN);
+        let mut t_rm = Mat::from_fn_row_major(k, k, |_, _| f64::NAN);
+        build_block_householder_t(v_poisoned.as_ref(), &taus, t_cm.as_mut(), &mut ws).unwrap();
+        build_block_householder_t(v_rm.as_ref(), &taus, t_rm.as_mut(), &mut ws).unwrap();
+        for i in 0..k {
+            for j in 0..k {
+                assert!((t_cm[(i, j)] - t_rm[(i, j)]).abs() <= 1e-14);
+                if i > j {
+                    assert_eq!(t_cm[(i, j)], 0.0);
+                }
+            }
+        }
+
+        let c_orig = Mat::from_fn(m, n, |i, j| ((i * 3 + j * 11) as f64) * 0.2 - 1.3);
+
+        // Reference sequential Q * C = H_0 H_1 ... H_{k-1} C.
+        let mut c_q_seq = c_orig.clone();
+        for j in (0..k).rev() {
+            for col_idx in 0..n {
+                let mut slice: Vec<f64> = (j..m).map(|i| c_q_seq[(i, col_idx)]).collect();
+                apply_single_reflector(&seq_vs[j], taus[j], &mut slice);
+                for i in j..m {
+                    c_q_seq[(i, col_idx)] = slice[i - j];
+                }
+            }
+        }
+
+        // Reference sequential Q^T * C = H_{k-1} ... H_1 H_0 C.
+        let mut c_qt_seq = c_orig.clone();
+        for j in 0..k {
+            for col_idx in 0..n {
+                let mut slice: Vec<f64> = (j..m).map(|i| c_qt_seq[(i, col_idx)]).collect();
+                apply_single_reflector(&seq_vs[j], taus[j], &mut slice);
+                for i in j..m {
+                    c_qt_seq[(i, col_idx)] = slice[i - j];
+                }
+            }
+        }
+
+        // Test WY apply on both ColMajor and RowMajor C (and verify Q^T (Q C) == C!).
+        for row_major in [false, true] {
+            let mut c_q_wy = if row_major {
+                c_orig.to_row_major()
+            } else {
+                c_orig.clone()
+            };
+            let mut c_qt_wy = c_q_wy.clone();
+
+            apply_block_householder_left_in_place(
+                v_poisoned.as_ref(),
+                t_cm.as_ref(),
+                c_q_wy.as_mut(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            apply_block_householder_transpose_left_in_place(
+                v_rm.as_ref(),
+                t_rm.as_ref(),
+                c_qt_wy.as_mut(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+
+            let mut q_err_sq = 0.0_f64;
+            let mut qt_err_sq = 0.0_f64;
+            let mut c_norm_sq = 0.0_f64;
+            for i in 0..m {
+                for j in 0..n {
+                    let dq = (c_q_wy[(i, j)] - c_q_seq[(i, j)]).abs();
+                    let dqt = (c_qt_wy[(i, j)] - c_qt_seq[(i, j)]).abs();
+                    let scale_q = c_q_seq[(i, j)].abs().max(1.0);
+                    let scale_qt = c_qt_seq[(i, j)].abs().max(1.0);
+                    assert!(
+                        dq <= 1e-14 * scale_q,
+                        "Q mismatch at ({i}, {j}) row_major={row_major}: wy={} seq={} diff={dq:e}",
+                        c_q_wy[(i, j)],
+                        c_q_seq[(i, j)]
+                    );
+                    assert!(
+                        dqt <= 1e-14 * scale_qt,
+                        "Q^T mismatch at ({i}, {j}) row_major={row_major}: wy={} seq={} diff={dqt:e}",
+                        c_qt_wy[(i, j)],
+                        c_qt_seq[(i, j)]
+                    );
+                    q_err_sq += dq * dq;
+                    qt_err_sq += dqt * dqt;
+                    c_norm_sq += c_orig[(i, j)] * c_orig[(i, j)];
+                }
+            }
+            assert!(q_err_sq.sqrt() / c_norm_sq.sqrt() <= 1e-14);
+            assert!(qt_err_sq.sqrt() / c_norm_sq.sqrt() <= 1e-14);
+
+            // Roundtrip Q^T (Q C) == C confirms orthogonality.
+            apply_block_householder_transpose_left_in_place(
+                v_poisoned.as_ref(),
+                t_cm.as_ref(),
+                c_q_wy.as_mut(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            let c_q_ref = c_q_wy.as_ref();
+            let c_orig_ref = c_orig.as_ref();
+            let err: Vec<f64> = (0..m)
+                .flat_map(|i| (0..n).map(move |j| c_q_ref[(i, j)] - c_orig_ref[(i, j)]))
+                .collect();
+            assert!(l2_norm(&err) <= 1e-14 * m as f64);
+        }
+
+        // Square edge case m == k (V2 empty) and invalid shapes.
+        let mut t_bad = Mat::<f64>::zeros(k, k + 1);
+        assert!(matches!(
+            build_block_householder_t(v_poisoned.as_ref(), &taus, t_bad.as_mut(), &mut ws),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        let mut c_bad = Mat::<f64>::zeros(m - 1, n);
+        assert!(matches!(
+            apply_block_householder_left_in_place(
+                v_poisoned.as_ref(),
+                t_cm.as_ref(),
+                c_bad.as_mut(),
+                Par::Seq,
+                &mut ws
+            ),
+            Err(Error::DimensionMismatch { .. })
+        ));
+    }
+}

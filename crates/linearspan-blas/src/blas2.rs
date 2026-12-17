@@ -1,0 +1,1089 @@
+//! Level-2 BLAS matrix-vector kernels with layout-aware unit-stride dispatch, zero-allocation
+//! `*_into` / `*_in_place` entry points, and fail-closed validation.
+
+use linearspan_core::{Col, Error, MatMut, MatRef, Result, validate_square_mat};
+
+use crate::blas1::{axpy_slice, scal};
+use crate::simd::dot_dispatch;
+
+/// Internal `y <- beta * y + alpha * A * x` assuming dimensions are already validated.
+fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]) -> Result<()> {
+    let m = a.nrows();
+    let n = a.ncols();
+    if m == 0 {
+        return Ok(());
+    }
+    if n == 0 || alpha == 0.0 {
+        if beta == 0.0 {
+            y.fill(0.0);
+        } else if beta != 1.0 {
+            scal(beta, y);
+        }
+        return Ok(());
+    }
+
+    if a.is_row_major() {
+        if let Some(flat) = a.try_as_row_major_slice() {
+            for (yi, row) in y.iter_mut().zip(flat.chunks_exact(n)) {
+                let acc = dot_dispatch(row, x);
+                *yi = if beta == 0.0 {
+                    alpha * acc
+                } else if beta == 1.0 {
+                    alpha.mul_add(acc, *yi)
+                } else {
+                    alpha.mul_add(acc, beta * *yi)
+                };
+            }
+            return Ok(());
+        }
+        for (i, yi) in y.iter_mut().enumerate() {
+            let row_view = a.row(i)?;
+            let acc = if let Some(row) = row_view.try_as_row_major_slice() {
+                dot_dispatch(row, x)
+            } else {
+                let mut sum = 0.0_f64;
+                for (j, &xj) in x.iter().enumerate() {
+                    sum = a[(i, j)].mul_add(xj, sum);
+                }
+                sum
+            };
+            *yi = if beta == 0.0 {
+                alpha * acc
+            } else if beta == 1.0 {
+                alpha.mul_add(acc, *yi)
+            } else {
+                alpha.mul_add(acc, beta * *yi)
+            };
+        }
+        return Ok(());
+    }
+
+    if beta == 0.0 {
+        y.fill(0.0);
+    } else if beta != 1.0 {
+        scal(beta, y);
+    }
+
+    if a.is_col_major() {
+        if let Some(flat) = a.try_as_col_major_slice() {
+            for (&xj, col) in x.iter().zip(flat.chunks_exact(m)) {
+                let axj = alpha * xj;
+                if axj != 0.0 {
+                    axpy_slice(axj, col, y);
+                }
+            }
+            return Ok(());
+        }
+        for (j, &xj) in x.iter().enumerate() {
+            let axj = alpha * xj;
+            if axj == 0.0 {
+                continue;
+            }
+            let col_view = a.col(j)?;
+            if let Some(col) = col_view.try_as_col_major_slice() {
+                axpy_slice(axj, col, y);
+            } else {
+                for (i, yi) in y.iter_mut().enumerate() {
+                    *yi = axj.mul_add(a[(i, j)], *yi);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // General strided fallback: traverse in cache-friendly stride order.
+    if a.row_stride() <= a.col_stride() {
+        for (j, &xj) in x.iter().enumerate() {
+            let axj = alpha * xj;
+            if axj != 0.0 {
+                for (i, yi) in y.iter_mut().enumerate() {
+                    *yi = axj.mul_add(a[(i, j)], *yi);
+                }
+            }
+        }
+    } else {
+        for (i, yi) in y.iter_mut().enumerate() {
+            let mut sum = 0.0_f64;
+            for (j, &xj) in x.iter().enumerate() {
+                sum = a[(i, j)].mul_add(xj, sum);
+            }
+            *yi = alpha.mul_add(sum, *yi);
+        }
+    }
+    Ok(())
+}
+
+/// Compute $y \leftarrow \beta y + \alpha A x$ in place with layout-aware unit-stride dispatch
+/// and strictly zero heap allocations.
+///
+/// When `beta == 0.0`, pre-existing entries in `y` (including `NaN` or `±Inf` from an
+/// uninitialized scratch buffer) are overwritten without multiplying by `0.0`.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
+pub fn gemv_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    if x.len() != a.ncols() {
+        return Err(Error::DimensionMismatch {
+            context: "gemv x length".to_owned(),
+            expected: a.ncols(),
+            actual: x.len(),
+        });
+    }
+    if y.len() != a.nrows() {
+        return Err(Error::DimensionMismatch {
+            context: "gemv y length".to_owned(),
+            expected: a.nrows(),
+            actual: y.len(),
+        });
+    }
+    gemv_impl(beta, y, alpha, a, x)
+}
+
+/// Compute $y = A x$, returning a newly allocated 64-byte aligned [`Col<f64>`].
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != a.ncols()` or
+/// [`Error::AllocationFailed`] if allocation fails.
+pub fn gemv(a: MatRef<'_, f64>, x: &[f64]) -> Result<Col<f64>> {
+    if x.len() != a.ncols() {
+        return Err(Error::DimensionMismatch {
+            context: "gemv x length".to_owned(),
+            expected: a.ncols(),
+            actual: x.len(),
+        });
+    }
+    let mut y = Col::<f64>::try_zeros(a.nrows())?;
+    gemv_impl(0.0, y.as_mut_slice(), 1.0, a, x)?;
+    Ok(y)
+}
+
+/// Compute $y \leftarrow \beta y + \alpha A^\top x$ in place with layout-aware unit-stride
+/// dispatch and strictly zero heap allocations.
+///
+/// When `beta == 0.0`, pre-existing entries in `y` (including `NaN` or `±Inf`) are overwritten
+/// without multiplying by `0.0`.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != a.nrows()` or `y.len() != a.ncols()`.
+pub fn gemv_t_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    if x.len() != a.nrows() {
+        return Err(Error::DimensionMismatch {
+            context: "gemv_t x length".to_owned(),
+            expected: a.nrows(),
+            actual: x.len(),
+        });
+    }
+    if y.len() != a.ncols() {
+        return Err(Error::DimensionMismatch {
+            context: "gemv_t y length".to_owned(),
+            expected: a.ncols(),
+            actual: y.len(),
+        });
+    }
+    gemv_impl(beta, y, alpha, a.transpose(), x)
+}
+
+/// Compute $y = A^\top x$, returning a newly allocated 64-byte aligned [`Col<f64>`].
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != a.nrows()` or
+/// [`Error::AllocationFailed`] if allocation fails.
+pub fn gemv_t(a: MatRef<'_, f64>, x: &[f64]) -> Result<Col<f64>> {
+    if x.len() != a.nrows() {
+        return Err(Error::DimensionMismatch {
+            context: "gemv_t x length".to_owned(),
+            expected: a.nrows(),
+            actual: x.len(),
+        });
+    }
+    let mut y = Col::<f64>::try_zeros(a.ncols())?;
+    gemv_impl(0.0, y.as_mut_slice(), 1.0, a.transpose(), x)?;
+    Ok(y)
+}
+
+/// Compute symmetric matrix-vector product $y \leftarrow \beta y + \alpha A x$ in place with
+/// strictly zero heap allocations.
+///
+/// Reads **only the lower triangle** ($i \ge j$) of `a_sym` so both lower-triangular-only and
+/// fully populated symmetric matrices produce identical results without touching the strict
+/// upper triangle. When `beta == 0.0`, pre-existing values in `y` are overwritten cleanly.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `a_sym` is not square or `x.len()` / `y.len()`
+/// do not match `a_sym.nrows()`.
+pub fn symv_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a_sym: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    let n = validate_square_mat(a_sym)?;
+    if x.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "symv x length".to_owned(),
+            expected: n,
+            actual: x.len(),
+        });
+    }
+    if y.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "symv y length".to_owned(),
+            expected: n,
+            actual: y.len(),
+        });
+    }
+    if n == 0 {
+        return Ok(());
+    }
+
+    if beta == 0.0 {
+        y.fill(0.0);
+    } else if beta != 1.0 {
+        scal(beta, y);
+    }
+    if alpha == 0.0 {
+        return Ok(());
+    }
+
+    if a_sym.is_col_major() {
+        for j in 0..n {
+            let xj = x[j];
+            let axj = alpha * xj;
+            let col_view = a_sym.col(j)?;
+            if let Some(col) = col_view.try_as_col_major_slice() {
+                y[j] = axj.mul_add(col[j], y[j]);
+                if j + 1 < n {
+                    let tail = &col[j + 1..n];
+                    if axj != 0.0 {
+                        axpy_slice(axj, tail, &mut y[j + 1..n]);
+                    }
+                    let dot_tail = dot_dispatch(tail, &x[j + 1..n]);
+                    y[j] = alpha.mul_add(dot_tail, y[j]);
+                }
+            } else {
+                y[j] = axj.mul_add(a_sym[(j, j)], y[j]);
+                let mut sum = 0.0_f64;
+                for i in (j + 1)..n {
+                    let a_ij = a_sym[(i, j)];
+                    y[i] = axj.mul_add(a_ij, y[i]);
+                    sum = a_ij.mul_add(x[i], sum);
+                }
+                y[j] = alpha.mul_add(sum, y[j]);
+            }
+        }
+        return Ok(());
+    }
+
+    if a_sym.is_row_major() {
+        for i in 0..n {
+            let xi = x[i];
+            let axi = alpha * xi;
+            let row_view = a_sym.row(i)?;
+            if let Some(row) = row_view.try_as_row_major_slice() {
+                let prefix = &row[..i];
+                let dot_pre = dot_dispatch(prefix, &x[..i]);
+                y[i] = alpha.mul_add(row[i].mul_add(xi, dot_pre), y[i]);
+                if axi != 0.0 && i > 0 {
+                    axpy_slice(axi, prefix, &mut y[..i]);
+                }
+            } else {
+                let mut sum = a_sym[(i, i)] * xi;
+                for j in 0..i {
+                    let a_ij = a_sym[(i, j)];
+                    sum = a_ij.mul_add(x[j], sum);
+                    y[j] = axi.mul_add(a_ij, y[j]);
+                }
+                y[i] = alpha.mul_add(sum, y[i]);
+            }
+        }
+        return Ok(());
+    }
+
+    // General strided fallback (lower triangle i >= j).
+    for j in 0..n {
+        let axj = alpha * x[j];
+        y[j] = axj.mul_add(a_sym[(j, j)], y[j]);
+        let mut sum = 0.0_f64;
+        for i in (j + 1)..n {
+            let a_ij = a_sym[(i, j)];
+            y[i] = axj.mul_add(a_ij, y[i]);
+            sum = a_ij.mul_add(x[i], sum);
+        }
+        y[j] = alpha.mul_add(sum, y[j]);
+    }
+    Ok(())
+}
+
+/// Compute the symmetric quadratic form $v^\top M v$ with strictly zero heap allocations.
+///
+/// Reads **only the lower triangle** ($i \ge j$) of `m` via
+/// $\sum_i M_{ii} v_i^2 + 2 \sum_{i > j} v_i M_{ij} v_j$, so both lower-triangular-only and
+/// fully populated symmetric matrices work identically without inspecting the strict upper
+/// triangle.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `m` is not square or `v.len() != m.nrows()`.
+pub fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> Result<f64> {
+    let n = validate_square_mat(m)?;
+    if v.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "quad_form vector length".to_owned(),
+            expected: n,
+            actual: v.len(),
+        });
+    }
+    if n == 0 {
+        return Ok(0.0);
+    }
+
+    let mut diag_sum = 0.0_f64;
+    let mut off_sum = 0.0_f64;
+
+    if m.is_col_major() {
+        for j in 0..n {
+            let vj = v[j];
+            let col_view = m.col(j)?;
+            if let Some(col) = col_view.try_as_col_major_slice() {
+                diag_sum = (vj * vj).mul_add(col[j], diag_sum);
+                if j + 1 < n {
+                    let tail_dot = dot_dispatch(&col[j + 1..n], &v[j + 1..n]);
+                    off_sum = vj.mul_add(tail_dot, off_sum);
+                }
+            } else {
+                diag_sum = (vj * vj).mul_add(m[(j, j)], diag_sum);
+                let mut sum = 0.0_f64;
+                for i in (j + 1)..n {
+                    sum = m[(i, j)].mul_add(v[i], sum);
+                }
+                off_sum = vj.mul_add(sum, off_sum);
+            }
+        }
+    } else if m.is_row_major() {
+        for i in 0..n {
+            let vi = v[i];
+            let row_view = m.row(i)?;
+            if let Some(row) = row_view.try_as_row_major_slice() {
+                diag_sum = (vi * vi).mul_add(row[i], diag_sum);
+                if i > 0 {
+                    let pre_dot = dot_dispatch(&row[..i], &v[..i]);
+                    off_sum = vi.mul_add(pre_dot, off_sum);
+                }
+            } else {
+                diag_sum = (vi * vi).mul_add(m[(i, i)], diag_sum);
+                let mut sum = 0.0_f64;
+                for j in 0..i {
+                    sum = m[(i, j)].mul_add(v[j], sum);
+                }
+                off_sum = vi.mul_add(sum, off_sum);
+            }
+        }
+    } else {
+        for j in 0..n {
+            let vj = v[j];
+            diag_sum = (vj * vj).mul_add(m[(j, j)], diag_sum);
+            let mut sum = 0.0_f64;
+            for i in (j + 1)..n {
+                sum = m[(i, j)].mul_add(v[i], sum);
+            }
+            off_sum = vj.mul_add(sum, off_sum);
+        }
+    }
+
+    Ok(2.0_f64.mul_add(off_sum, diag_sum))
+}
+
+/// Perform the rank-1 outer-product update $A \leftarrow A + \alpha x y^\top$ in place with
+/// layout-aware unit-stride dispatch and strictly zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != a.nrows()` or `y.len() != a.ncols()`.
+pub fn ger_into(alpha: f64, x: &[f64], y: &[f64], mut a: MatMut<'_, f64>) -> Result<()> {
+    let m = a.nrows();
+    let n = a.ncols();
+    if x.len() != m {
+        return Err(Error::DimensionMismatch {
+            context: "ger x length".to_owned(),
+            expected: m,
+            actual: x.len(),
+        });
+    }
+    if y.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "ger y length".to_owned(),
+            expected: n,
+            actual: y.len(),
+        });
+    }
+    if m == 0 || n == 0 || alpha == 0.0 {
+        return Ok(());
+    }
+
+    if a.is_col_major() {
+        if let Some(flat) = a.try_as_col_major_slice_mut() {
+            for (&yj, col) in y.iter().zip(flat.chunks_exact_mut(m)) {
+                let ayj = alpha * yj;
+                if ayj != 0.0 {
+                    axpy_slice(ayj, x, col);
+                }
+            }
+            return Ok(());
+        }
+        let mut rem = a;
+        for &yj in y {
+            let (mut col_view, next) = rem.split_at_col_mut(1)?;
+            rem = next;
+            let ayj = alpha * yj;
+            if ayj == 0.0 {
+                continue;
+            }
+            if let Some(col) = col_view.try_as_col_major_slice_mut() {
+                axpy_slice(ayj, x, col);
+            } else {
+                for (i, &xi) in x.iter().enumerate() {
+                    col_view[(i, 0)] = ayj.mul_add(xi, col_view[(i, 0)]);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if a.is_row_major() {
+        if let Some(flat) = a.try_as_row_major_slice_mut() {
+            for (&xi, row) in x.iter().zip(flat.chunks_exact_mut(n)) {
+                let axi = alpha * xi;
+                if axi != 0.0 {
+                    axpy_slice(axi, y, row);
+                }
+            }
+            return Ok(());
+        }
+        let mut rem = a;
+        for &xi in x {
+            let (mut row_view, next) = rem.split_at_row_mut(1)?;
+            rem = next;
+            let axi = alpha * xi;
+            if axi == 0.0 {
+                continue;
+            }
+            if let Some(row) = row_view.try_as_row_major_slice_mut() {
+                axpy_slice(axi, y, row);
+            } else {
+                for (j, &yj) in y.iter().enumerate() {
+                    row_view[(0, j)] = axi.mul_add(yj, row_view[(0, j)]);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // General strided fallback.
+    if a.row_stride() <= a.col_stride() {
+        for (j, &yj) in y.iter().enumerate() {
+            let ayj = alpha * yj;
+            if ayj != 0.0 {
+                for (i, &xi) in x.iter().enumerate() {
+                    a[(i, j)] = ayj.mul_add(xi, a[(i, j)]);
+                }
+            }
+        }
+    } else {
+        for (i, &xi) in x.iter().enumerate() {
+            let axi = alpha * xi;
+            if axi != 0.0 {
+                for (j, &yj) in y.iter().enumerate() {
+                    a[(i, j)] = axi.mul_add(yj, a[(i, j)]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate that all diagonal pivots of a square triangular matrix are finite and nonzero.
+#[inline]
+pub(crate) fn validate_triangular_pivots(tri: MatRef<'_, f64>, context: &str) -> Result<()> {
+    let n = tri.nrows();
+    for i in 0..n {
+        let diag = tri[(i, i)];
+        if !diag.is_finite() || diag == 0.0 {
+            return Err(Error::SingularMatrix {
+                detail: format!("{context}: zero or non-finite pivot {diag} at index {i}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Internal forward substitution $L x = b$ (optionally unit-diagonal) assuming dimensions and
+/// pivots are already validated.
+pub(crate) fn trsv_lower_validated(
+    l: MatRef<'_, f64>,
+    unit_diag: bool,
+    b: &mut [f64],
+) -> Result<()> {
+    let n = l.nrows();
+    if n == 0 {
+        return Ok(());
+    }
+
+    if l.is_col_major() {
+        for j in 0..n {
+            let col_view = l.col(j)?;
+            if let Some(col) = col_view.try_as_col_major_slice() {
+                if !unit_diag {
+                    b[j] /= col[j];
+                }
+                let xj = b[j];
+                if xj != 0.0 && j + 1 < n {
+                    axpy_slice(-xj, &col[j + 1..n], &mut b[j + 1..n]);
+                }
+            } else {
+                if !unit_diag {
+                    b[j] /= l[(j, j)];
+                }
+                let xj = b[j];
+                if xj != 0.0 {
+                    for i in (j + 1)..n {
+                        b[i] = (-xj).mul_add(l[(i, j)], b[i]);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if l.is_row_major() {
+        for i in 0..n {
+            let row_view = l.row(i)?;
+            if let Some(row) = row_view.try_as_row_major_slice() {
+                if i > 0 {
+                    b[i] -= dot_dispatch(&row[..i], &b[..i]);
+                }
+                if !unit_diag {
+                    b[i] /= row[i];
+                }
+            } else {
+                let mut sum = 0.0_f64;
+                for j in 0..i {
+                    sum = l[(i, j)].mul_add(b[j], sum);
+                }
+                b[i] -= sum;
+                if !unit_diag {
+                    b[i] /= l[(i, i)];
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // General strided fallback.
+    if l.row_stride() <= l.col_stride() {
+        for j in 0..n {
+            if !unit_diag {
+                b[j] /= l[(j, j)];
+            }
+            let xj = b[j];
+            if xj != 0.0 {
+                for i in (j + 1)..n {
+                    b[i] = (-xj).mul_add(l[(i, j)], b[i]);
+                }
+            }
+        }
+    } else {
+        for i in 0..n {
+            let mut sum = 0.0_f64;
+            for j in 0..i {
+                sum = l[(i, j)].mul_add(b[j], sum);
+            }
+            b[i] -= sum;
+            if !unit_diag {
+                b[i] /= l[(i, i)];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Internal backward substitution $U x = b$ assuming dimensions and pivots are already validated.
+pub(crate) fn trsv_upper_validated(u: MatRef<'_, f64>, b: &mut [f64]) -> Result<()> {
+    let n = u.nrows();
+    if n == 0 {
+        return Ok(());
+    }
+
+    if u.is_col_major() {
+        for j in (0..n).rev() {
+            let col_view = u.col(j)?;
+            if let Some(col) = col_view.try_as_col_major_slice() {
+                b[j] /= col[j];
+                let xj = b[j];
+                if xj != 0.0 && j > 0 {
+                    axpy_slice(-xj, &col[..j], &mut b[..j]);
+                }
+            } else {
+                b[j] /= u[(j, j)];
+                let xj = b[j];
+                if xj != 0.0 {
+                    for i in 0..j {
+                        b[i] = (-xj).mul_add(u[(i, j)], b[i]);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if u.is_row_major() {
+        for i in (0..n).rev() {
+            let row_view = u.row(i)?;
+            if let Some(row) = row_view.try_as_row_major_slice() {
+                if i + 1 < n {
+                    b[i] -= dot_dispatch(&row[i + 1..n], &b[i + 1..n]);
+                }
+                b[i] /= row[i];
+            } else {
+                let mut sum = 0.0_f64;
+                for j in (i + 1)..n {
+                    sum = u[(i, j)].mul_add(b[j], sum);
+                }
+                b[i] -= sum;
+                b[i] /= u[(i, i)];
+            }
+        }
+        return Ok(());
+    }
+
+    // General strided fallback.
+    if u.row_stride() <= u.col_stride() {
+        for j in (0..n).rev() {
+            b[j] /= u[(j, j)];
+            let xj = b[j];
+            if xj != 0.0 {
+                for i in 0..j {
+                    b[i] = (-xj).mul_add(u[(i, j)], b[i]);
+                }
+            }
+        }
+    } else {
+        for i in (0..n).rev() {
+            let mut sum = 0.0_f64;
+            for j in (i + 1)..n {
+                sum = u[(i, j)].mul_add(b[j], sum);
+            }
+            b[i] -= sum;
+            b[i] /= u[(i, i)];
+        }
+    }
+    Ok(())
+}
+
+/// Solve the lower-triangular system $L x = b$ in place (overwriting `b` with $x$).
+///
+/// Reads only the lower triangle ($i \ge j$) of `l`. All diagonal pivots are validated before
+/// mutating `b`. Performs strictly zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `l` is not square or `b.len() != l.nrows()`, or
+/// [`Error::SingularMatrix`] if any diagonal entry of `l` is zero or non-finite.
+pub fn trsv_lower_in_place(l: MatRef<'_, f64>, b: &mut [f64]) -> Result<()> {
+    let n = validate_square_mat(l)?;
+    if b.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "trsv_lower rhs length".to_owned(),
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    validate_triangular_pivots(l, "trsv_lower")?;
+    trsv_lower_validated(l, false, b)
+}
+
+/// Solve the unit-lower-triangular system $L x = b$ in place (implicit diagonal $L_{ii} = 1$).
+///
+/// Reads only the strictly lower triangle ($i > j$) of `l` (never inspects the diagonal or
+/// upper triangle). Performs strictly zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `l` is not square or `b.len() != l.nrows()`.
+pub fn trsv_unit_lower_in_place(l: MatRef<'_, f64>, b: &mut [f64]) -> Result<()> {
+    let n = validate_square_mat(l)?;
+    if b.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "trsv_unit_lower rhs length".to_owned(),
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    trsv_lower_validated(l, true, b)
+}
+
+/// Solve the transposed lower-triangular system $L^\top x = b$ in place (overwriting `b`
+/// with $x$).
+///
+/// Reads only the lower triangle ($i \ge j$) of `l` via zero-copy transpose. All diagonal
+/// pivots are validated before mutating `b`. Performs strictly zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `l` is not square or `b.len() != l.nrows()`, or
+/// [`Error::SingularMatrix`] if any diagonal entry of `l` is zero or non-finite.
+pub fn trsv_lower_t_in_place(l: MatRef<'_, f64>, b: &mut [f64]) -> Result<()> {
+    let n = validate_square_mat(l)?;
+    if b.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "trsv_lower_t rhs length".to_owned(),
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    validate_triangular_pivots(l, "trsv_lower_t")?;
+    trsv_upper_validated(l.transpose(), b)
+}
+
+/// Solve the upper-triangular system $U x = b$ in place (overwriting `b` with $x$).
+///
+/// Reads only the upper triangle ($i \le j$) of `u`. All diagonal pivots are validated before
+/// mutating `b`. Performs strictly zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `u` is not square or `b.len() != u.nrows()`, or
+/// [`Error::SingularMatrix`] if any diagonal entry of `u` is zero or non-finite.
+pub fn trsv_upper_in_place(u: MatRef<'_, f64>, b: &mut [f64]) -> Result<()> {
+    let n = validate_square_mat(u)?;
+    if b.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "trsv_upper rhs length".to_owned(),
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    validate_triangular_pivots(u, "trsv_upper")?;
+    trsv_upper_validated(u, b)
+}
+
+/// Solve the transposed upper-triangular system $U^\top x = b$ in place (overwriting `b`
+/// with $x$).
+///
+/// Reads only the upper triangle ($i \le j$) of `u` via zero-copy transpose. All diagonal
+/// pivots are validated before mutating `b`. Performs strictly zero heap allocations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `u` is not square or `b.len() != u.nrows()`, or
+/// [`Error::SingularMatrix`] if any diagonal entry of `u` is zero or non-finite.
+pub fn trsv_upper_t_in_place(u: MatRef<'_, f64>, b: &mut [f64]) -> Result<()> {
+    let n = validate_square_mat(u)?;
+    if b.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "trsv_upper_t rhs length".to_owned(),
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    validate_triangular_pivots(u, "trsv_upper_t")?;
+    trsv_lower_validated(u.transpose(), false, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_core::{Error, Mat, MatMut, MatRef};
+
+    use super::{
+        gemv, gemv_into, gemv_t, gemv_t_into, ger_into, quad_form, symv_into, trsv_lower_in_place,
+        trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
+        trsv_upper_t_in_place,
+    };
+
+    #[test]
+    fn gemv_and_gemv_t_match_across_all_layouts_and_beta_zero_nan() {
+        let a_cm = Mat::from_fn(5, 7, |i, j| ((i * 3 + j) as f64) * 0.5 - 2.0);
+        let a_rm = a_cm.to_row_major();
+        // Strided submatrix embedded in a padded matrix containing NaNs outside bounds.
+        let mut padded = Mat::from_fn(9, 11, |_, _| f64::NAN);
+        for i in 0..5 {
+            for j in 0..7 {
+                padded[(i + 2, j + 3)] = a_cm[(i, j)];
+            }
+        }
+        let a_sub = padded.as_ref().submatrix(2, 3, 5, 7).unwrap();
+        // Non-unit-stride both ways.
+        let mut strided_buf = vec![f64::NAN; 5 * 14 + 7 * 2];
+        for i in 0..5 {
+            for j in 0..7 {
+                strided_buf[i * 14 + j * 2] = a_cm[(i, j)];
+            }
+        }
+        let a_gen = MatRef::from_strided_slice(&strided_buf, 5, 7, 14, 2).unwrap();
+
+        let x = [1.0, -2.0, 0.5, 3.0, -1.5, 2.25, 0.75];
+        let expected: Vec<f64> = (0..5)
+            .map(|i| (0..7).map(|j| a_cm[(i, j)] * x[j]).sum())
+            .collect();
+
+        for view in [a_cm.as_ref(), a_rm.as_ref(), a_sub, a_gen] {
+            let y_alloc = gemv(view, &x).unwrap();
+            for i in 0..5 {
+                assert!((y_alloc[i] - expected[i]).abs() <= 1e-12);
+            }
+
+            // beta == 0.0 must overwrite pre-existing NaNs cleanly.
+            let mut y = [f64::NAN; 5];
+            gemv_into(0.0, &mut y, 2.0, view, &x).unwrap();
+            for i in 0..5 {
+                assert!((y[i] - 2.0 * expected[i]).abs() <= 1e-12);
+            }
+
+            // General alpha/beta accumulation.
+            let y0 = [1.0, 2.0, -1.0, 0.5, 3.0];
+            let mut y_acc = y0;
+            gemv_into(-0.5, &mut y_acc, 1.5, view, &x).unwrap();
+            for i in 0..5 {
+                let want = -0.5 * y0[i] + 1.5 * expected[i];
+                assert!((y_acc[i] - want).abs() <= 1e-12);
+            }
+        }
+
+        // gemv_t across all layouts.
+        let u = [0.5, -1.0, 2.0, 1.5, -0.25];
+        let expected_t: Vec<f64> = (0..7)
+            .map(|j| (0..5).map(|i| a_cm[(i, j)] * u[i]).sum())
+            .collect();
+        for view in [a_cm.as_ref(), a_rm.as_ref(), a_sub, a_gen] {
+            let yt_alloc = gemv_t(view, &u).unwrap();
+            let mut yt_nan = [f64::NAN; 7];
+            gemv_t_into(0.0, &mut yt_nan, 1.0, view, &u).unwrap();
+            for j in 0..7 {
+                assert!((yt_alloc[j] - expected_t[j]).abs() <= 1e-12);
+                assert!((yt_nan[j] - expected_t[j]).abs() <= 1e-12);
+            }
+        }
+
+        // Empty matrices and mismatch errors.
+        let empty = MatRef::<f64>::from_col_major_slice(&[], 3, 0).unwrap();
+        let mut y_e = [f64::NAN; 3];
+        gemv_into(0.0, &mut y_e, 1.0, empty, &[]).unwrap();
+        assert_eq!(y_e, [0.0; 3]);
+        assert!(matches!(
+            gemv(a_cm.as_ref(), &[1.0, 2.0]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            gemv_t_into(0.0, &mut [0.0; 7], 1.0, a_cm.as_ref(), &[1.0]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn symv_and_quad_form_read_only_lower_triangle_across_layouts() {
+        let n = 6;
+        let full_cm = Mat::from_fn(n, n, |i, j| {
+            let lo = i.min(j) as f64;
+            let hi = i.max(j) as f64;
+            (lo + 1.0) * 0.5 + hi * 0.25 + if i == j { 3.0 } else { -0.3 }
+        });
+        // Corrupt strict upper triangle with NaN to prove only lower triangle is read.
+        let mut lower_only_cm = full_cm.clone();
+        for j in 0..n {
+            for i in 0..j {
+                lower_only_cm[(i, j)] = f64::NAN;
+            }
+        }
+        let lower_only_rm = lower_only_cm.to_row_major();
+        let mut strided_buf = vec![f64::NAN; n * 16 + n * 2];
+        for i in 0..n {
+            for j in 0..=i {
+                strided_buf[i * 16 + j * 2] = full_cm[(i, j)];
+            }
+        }
+        let lower_strided = MatRef::from_strided_slice(&strided_buf, n, n, 16, 2).unwrap();
+
+        let x = [1.0, -2.0, 0.5, 3.0, -1.0, 2.0];
+        let ax = gemv(full_cm.as_ref(), &x).unwrap();
+        let ref_quad: f64 = x.iter().zip(ax.iter()).map(|(xi, axi)| xi * axi).sum();
+
+        for view in [
+            full_cm.as_ref(),
+            lower_only_cm.as_ref(),
+            lower_only_rm.as_ref(),
+            lower_strided,
+        ] {
+            let mut y = [f64::NAN; 6];
+            symv_into(0.0, &mut y, 1.0, view, &x).unwrap();
+            for i in 0..n {
+                assert!((y[i] - ax[i]).abs() <= 1e-12);
+            }
+
+            let q = quad_form(&x, view).unwrap();
+            assert!((q - ref_quad).abs() <= 1e-12);
+        }
+
+        // Accumulating beta != 0.
+        let mut y_acc = [1.0; 6];
+        symv_into(2.0, &mut y_acc, -0.5, lower_only_rm.as_ref(), &x).unwrap();
+        for i in 0..n {
+            assert!((y_acc[i] - (2.0 - 0.5 * ax[i])).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn ger_into_works_on_col_major_row_major_and_strided_views() {
+        let base = Mat::from_fn(4, 5, |i, j| (i + j) as f64);
+        let x = [1.5, -2.0, 0.5, 3.0];
+        let y = [-1.0, 2.0, 0.0, 4.0, -0.5];
+        let alpha = -1.25;
+
+        let mut cm = base.clone();
+        let mut rm = base.to_row_major();
+        let mut sbuf = vec![0.0_f64; 4 * 12 + 5 * 2];
+        for i in 0..4 {
+            for j in 0..5 {
+                sbuf[i * 12 + j * 2] = base[(i, j)];
+            }
+        }
+        let sview = MatMut::from_strided_slice_mut(&mut sbuf, 4, 5, 12, 2).unwrap();
+
+        ger_into(alpha, &x, &y, cm.as_mut()).unwrap();
+        ger_into(alpha, &x, &y, rm.as_mut()).unwrap();
+        ger_into(alpha, &x, &y, sview).unwrap();
+
+        for i in 0..4 {
+            for j in 0..5 {
+                let want = base[(i, j)] + alpha * x[i] * y[j];
+                assert!((cm[(i, j)] - want).abs() <= 1e-13);
+                assert!((rm[(i, j)] - want).abs() <= 1e-13);
+                assert!((sbuf[i * 12 + j * 2] - want).abs() <= 1e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn trsv_all_five_directions_across_layouts_and_singular_fail_closed() {
+        let n = 6;
+        let l_full = Mat::from_fn(n, n, |i, j| {
+            if i < j {
+                0.0
+            } else if i == j {
+                2.0 + (i as f64) * 0.5
+            } else {
+                ((i + j) as f64) * 0.25 - 0.6
+            }
+        });
+        let u_full = l_full.as_ref().transpose().to_owned_mat();
+
+        // Corrupt unused opposite triangles with NaN to prove isolation.
+        let mut l_cm = l_full.clone();
+        let mut u_cm = u_full.clone();
+        for i in 0..n {
+            for j in 0..n {
+                if i < j {
+                    l_cm[(i, j)] = f64::NAN;
+                }
+                if i > j {
+                    u_cm[(i, j)] = f64::NAN;
+                }
+            }
+        }
+        let l_rm = l_cm.to_row_major();
+        let u_rm = u_cm.to_row_major();
+
+        let x_true = [1.0, -2.5, 0.75, 4.0, -1.25, 3.5];
+
+        // 1. L x = b
+        let b_l = gemv(l_full.as_ref(), &x_true).unwrap();
+        for l_view in [l_cm.as_ref(), l_rm.as_ref()] {
+            let mut sol = b_l.as_slice().to_vec();
+            trsv_lower_in_place(l_view, &mut sol).unwrap();
+            for i in 0..n {
+                assert!((sol[i] - x_true[i]).abs() <= 1e-12);
+            }
+        }
+
+        // 2. Unit L x = b (corrupt diagonal with NaN too).
+        let mut l_unit_full = l_full.clone();
+        let mut l_unit_nan = l_cm.clone();
+        for i in 0..n {
+            l_unit_full[(i, i)] = 1.0;
+            l_unit_nan[(i, i)] = f64::NAN;
+        }
+        let l_unit_rm = l_unit_nan.to_row_major();
+        let b_ul = gemv(l_unit_full.as_ref(), &x_true).unwrap();
+        for l_view in [l_unit_nan.as_ref(), l_unit_rm.as_ref()] {
+            let mut sol = b_ul.as_slice().to_vec();
+            trsv_unit_lower_in_place(l_view, &mut sol).unwrap();
+            for i in 0..n {
+                assert!((sol[i] - x_true[i]).abs() <= 1e-12);
+            }
+        }
+
+        // 3. L^T x = b
+        let b_lt = gemv_t(l_full.as_ref(), &x_true).unwrap();
+        for l_view in [l_cm.as_ref(), l_rm.as_ref()] {
+            let mut sol = b_lt.as_slice().to_vec();
+            trsv_lower_t_in_place(l_view, &mut sol).unwrap();
+            for i in 0..n {
+                assert!((sol[i] - x_true[i]).abs() <= 1e-12);
+            }
+        }
+
+        // 4. U x = b
+        let b_u = gemv(u_full.as_ref(), &x_true).unwrap();
+        for u_view in [u_cm.as_ref(), u_rm.as_ref()] {
+            let mut sol = b_u.as_slice().to_vec();
+            trsv_upper_in_place(u_view, &mut sol).unwrap();
+            for i in 0..n {
+                assert!((sol[i] - x_true[i]).abs() <= 1e-12);
+            }
+        }
+
+        // 5. U^T x = b
+        let b_ut = gemv_t(u_full.as_ref(), &x_true).unwrap();
+        for u_view in [u_cm.as_ref(), u_rm.as_ref()] {
+            let mut sol = b_ut.as_slice().to_vec();
+            trsv_upper_t_in_place(u_view, &mut sol).unwrap();
+            for i in 0..n {
+                assert!((sol[i] - x_true[i]).abs() <= 1e-12);
+            }
+        }
+
+        // Singular (zero or non-finite pivot) fails closed WITHOUT mutating rhs!
+        let mut sing = l_full.clone();
+        sing[(4, 4)] = 0.0;
+        let orig = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut rhs = orig;
+        assert!(matches!(
+            trsv_lower_in_place(sing.as_ref(), &mut rhs),
+            Err(Error::SingularMatrix { .. })
+        ));
+        assert_eq!(rhs, orig);
+
+        sing[(4, 4)] = f64::NAN;
+        assert!(matches!(
+            trsv_lower_t_in_place(sing.as_ref(), &mut rhs),
+            Err(Error::SingularMatrix { .. })
+        ));
+        assert_eq!(rhs, orig);
+    }
+}

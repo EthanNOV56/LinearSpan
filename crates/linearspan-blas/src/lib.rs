@@ -1,9 +1,10 @@
-//! Layer-1 BLAS-1/2/3, Householder/Givens kernels, and quarantined SIMD microkernels
-//! for LinearSpan.
+//! Layer-1 BLAS-1/2/3, compact-WY Householder, overflow-safe Givens kernels, and
+//! quarantined SIMD microkernel dispatch for LinearSpan.
 //!
 //! `linearspan-blas` enforces `#![deny(unsafe_code)]` at the crate root. Any SIMD microkernel
 //! `unsafe` must live exclusively in allowlisted modules under `src/simd/` audited by
 //! `tools/policy.toml`, paired with a 100% safe scalar oracle and verified under Miri.
+//! Disabling the default `simd` feature compiles a 100% pure-safe scalar build.
 
 #![deny(unsafe_code)]
 #![cfg_attr(
@@ -20,67 +21,29 @@
     )
 )]
 
-use linearspan_core::{Error, Result};
+pub mod blas1;
+pub mod blas2;
+pub mod blas3;
+pub mod givens;
+pub mod householder;
+mod simd;
 
-/// Compute the Euclidean inner product $\sum_i a_i b_i$ of two equal-length real slices.
-///
-/// # Errors
-///
-/// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()`.
-pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
-    if a.len() != b.len() {
-        return Err(Error::DimensionMismatch {
-            context: "dot product".to_owned(),
-            expected: a.len(),
-            actual: b.len(),
-        });
-    }
-    Ok(dot_scalar_4way(a, b))
-}
-
-#[inline]
-fn dot_scalar_4way(a: &[f64], b: &[f64]) -> f64 {
-    let mut s0 = 0.0_f64;
-    let mut s1 = 0.0_f64;
-    let mut s2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-
-    let (chunks_a, rem_a) = a.as_chunks::<4>();
-    let (chunks_b, rem_b) = b.as_chunks::<4>();
-
-    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
-        s0 = ca[0].mul_add(cb[0], s0);
-        s1 = ca[1].mul_add(cb[1], s1);
-        s2 = ca[2].mul_add(cb[2], s2);
-        s3 = ca[3].mul_add(cb[3], s3);
-    }
-
-    let mut rem = 0.0_f64;
-    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
-        rem = x.mul_add(y, rem);
-    }
-    ((s0 + s1) + (s2 + s3)) + rem
-}
-
-#[cfg(test)]
-mod tests {
-    use super::dot;
-    use linearspan_core::Error;
-
-    #[test]
-    fn dot_matches_exact_values_and_checks_length() {
-        assert_eq!(dot(&[], &[]).unwrap(), 0.0);
-        assert_eq!(
-            dot(&[1.0, 2.0, 3.0, 4.0, 5.0], &[2.0, -1.0, 0.5, 3.0, 1.0]).unwrap(),
-            18.5
-        );
-        assert!(matches!(
-            dot(&[1.0, 2.0], &[1.0]),
-            Err(Error::DimensionMismatch {
-                expected: 2,
-                actual: 1,
-                ..
-            })
-        ));
-    }
-}
+pub use blas1::{
+    axpy, dot, dot_f32, l1d_tile_row_stride, scal, transpose_tile_col_to_row,
+    transpose_tile_col_to_row_widening, widen_f32_to_f64,
+};
+pub use blas2::{
+    gemv, gemv_into, gemv_t, gemv_t_into, ger_into, quad_form, symv_into, trsv_lower_in_place,
+    trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place, trsv_upper_t_in_place,
+};
+pub use blas3::{
+    gemm, gemm_into, gram_xtwx_into, gram_xtx_into, symmetrize_in_place, syrk_into,
+    syrk_plus_diag_into, trace, trsm_lower_left_in_place, trsm_lower_t_left_in_place,
+    trsm_lower_t_right_in_place, trsm_unit_lower_left_in_place, trsm_upper_left_in_place,
+    trsm_upper_right_in_place, trsm_upper_t_left_in_place,
+};
+pub use givens::{apply_givens_cols, apply_givens_rows, givens_rotation};
+pub use householder::{
+    apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
+    build_block_householder_t, householder_reflector,
+};
