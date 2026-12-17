@@ -1,0 +1,394 @@
+//! Safe 64-byte aligned reusable bump [`Workspace`] and scoped [`WorkspaceFrame`] checkouts.
+
+use core::fmt;
+
+use super::aligned_vec::{AlignedVec, CacheLine64, WorkspaceScalar, slice_blocks_as_mut};
+use crate::error::{Error, Result};
+
+const CACHE_LINE_BYTES: usize = core::mem::size_of::<CacheLine64>();
+
+#[inline]
+fn blocks_for_bytes(bytes: usize) -> Result<usize> {
+    if bytes == 0 {
+        return Ok(0);
+    }
+    let rounded = bytes
+        .checked_add(CACHE_LINE_BYTES - 1)
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: CACHE_LINE_BYTES,
+        })?;
+    let blocks = rounded / CACHE_LINE_BYTES;
+    // Validate up front that `blocks * 64` fits within `isize::MAX` for `std::alloc::Layout`.
+    let total_bytes = blocks.saturating_mul(CACHE_LINE_BYTES);
+    if total_bytes > isize::MAX as usize {
+        return Err(Error::AllocationFailed {
+            bytes: total_bytes,
+            align: CACHE_LINE_BYTES,
+        });
+    }
+    Ok(blocks)
+}
+
+#[inline]
+fn blocks_for_elements<T: WorkspaceScalar>(len: usize) -> Result<usize> {
+    let raw_bytes = len
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: CACHE_LINE_BYTES,
+        })?;
+    blocks_for_bytes(raw_bytes)
+}
+
+/// Reusable 64-byte aligned linear bump scratch arena for zero-allocation numerical hot loops.
+///
+/// `Workspace` owns a single contiguous 64-byte aligned backing buffer that grows on demand to its
+/// high-water mark during warm-up and performs strictly `0` heap allocations on subsequent calls.
+///
+/// Typed mutable slices (`f64`, `f32`, `usize`, `u32`) are checked out through scoped
+/// [`WorkspaceFrame`] borrows using safe non-overlapping splits (`split_at_mut_checked`) and
+/// lexical [`WorkspaceFrame::reborrow`] scopes, making aliasing statically impossible.
+pub struct Workspace {
+    blocks: AlignedVec<CacheLine64, CACHE_LINE_BYTES>,
+}
+
+impl Workspace {
+    /// Creates an empty `Workspace` with zero capacity and zero heap allocations.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            blocks: AlignedVec::new(),
+        }
+    }
+
+    /// Creates a `Workspace` pre-allocated to hold at least `bytes` bytes (rounded up to a 64-byte
+    /// cache-line multiple; `0` bytes performs zero heap allocations).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if `bytes` overflows `isize::MAX` when rounded to 64
+    /// bytes or if the system allocator fails.
+    pub fn with_capacity_bytes(bytes: usize) -> Result<Self> {
+        let num_blocks = blocks_for_bytes(bytes)?;
+        let blocks = AlignedVec::try_zeroed(num_blocks)?;
+        Ok(Self { blocks })
+    }
+
+    /// Computes the exact 64-byte aligned byte budget consumed when checking out `len` elements of
+    /// `T` from a [`WorkspaceFrame`].
+    ///
+    /// Callers checking out multiple disjoint slices in one frame can sum [`Self::bytes_for`]
+    /// budgets and pass the total to [`Self::preallocate`] or [`Self::try_scope`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if `len * size_of::<T>()` rounded up to 64 bytes
+    /// overflows `isize::MAX`.
+    #[inline]
+    pub fn bytes_for<T: WorkspaceScalar>(len: usize) -> Result<usize> {
+        let blocks = blocks_for_elements::<T>(len)?;
+        Ok(blocks * CACHE_LINE_BYTES)
+    }
+
+    /// Ensures the workspace holds at least `bytes` bytes of 64-byte aligned capacity.
+    ///
+    /// If `self.capacity_bytes() >= bytes`, this method returns immediately in $O(1)$ with strictly
+    /// `0` heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if `bytes` overflows or heap allocation fails.
+    pub fn preallocate(&mut self, bytes: usize) -> Result<()> {
+        let needed_blocks = blocks_for_bytes(bytes)?;
+        if needed_blocks <= self.blocks.len() {
+            return Ok(());
+        }
+        self.blocks.try_grow_zeroed(needed_blocks)
+    }
+
+    /// Resets the workspace between outer computation batches while retaining the full 64-byte
+    /// aligned backing capacity (`0` heap allocations or deallocations).
+    ///
+    /// Taking `&mut self` also serves as a compile-time borrow-checker barrier confirming that no
+    /// [`WorkspaceFrame`] or checked-out slice remains live across the reset boundary.
+    #[inline]
+    #[allow(
+        clippy::unused_self,
+        reason = "Exclusive `&mut self` acts as a compile-time borrow barrier proving all scoped frames have ended."
+    )]
+    pub fn reset(&mut self) {
+        // All scoped `WorkspaceFrame` borrows have ended by virtue of `&mut self`; full
+        // `self.blocks` capacity remains intact for the next `scope()` / `try_scope()` checkout.
+    }
+
+    /// Returns the total 64-byte aligned capacity currently owned by this workspace, in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn capacity_bytes(&self) -> usize {
+        self.blocks.len() * CACHE_LINE_BYTES
+    }
+
+    /// Opens a scoped bump frame over the workspace's currently allocated capacity (`0` heap
+    /// allocations).
+    #[inline]
+    #[must_use]
+    pub fn scope(&mut self) -> WorkspaceFrame<'_> {
+        WorkspaceFrame {
+            blocks: self.blocks.as_mut_slice(),
+        }
+    }
+
+    /// Ensures at least `min_bytes` of capacity (growing once if needed, `0` allocations when
+    /// warmed) and opens a scoped bump frame over the workspace's full capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if growing capacity to `min_bytes` fails.
+    #[inline]
+    pub fn try_scope(&mut self, min_bytes: usize) -> Result<WorkspaceFrame<'_>> {
+        self.preallocate(min_bytes)?;
+        Ok(self.scope())
+    }
+
+    /// Ensures capacity for at least `len` elements of `T`, checks out a 64-byte aligned
+    /// `&mut [T]` slice, and returns the remaining workspace capacity as a [`WorkspaceFrame`] for
+    /// further sibling or nested allocations.
+    ///
+    /// Elements contain arbitrary initialized values from prior scratch use; use
+    /// [`Self::try_alloc_zeroed`] when zero initialization (`0.0` / `0`) is required.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if capacity growth fails.
+    #[inline]
+    pub fn try_alloc<T: WorkspaceScalar>(
+        &mut self,
+        len: usize,
+    ) -> Result<(&mut [T], WorkspaceFrame<'_>)> {
+        let needed_bytes = Self::bytes_for::<T>(len)?;
+        self.try_scope(needed_bytes)?.try_alloc::<T>(len)
+    }
+
+    /// Ensures capacity for at least `len` elements of `T`, checks out a zero-initialized 64-byte
+    /// aligned `&mut [T]` slice, and returns the remaining workspace capacity as a
+    /// [`WorkspaceFrame`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if capacity growth fails.
+    #[inline]
+    pub fn try_alloc_zeroed<T: WorkspaceScalar>(
+        &mut self,
+        len: usize,
+    ) -> Result<(&mut [T], WorkspaceFrame<'_>)> {
+        let needed_bytes = Self::bytes_for::<T>(len)?;
+        self.try_scope(needed_bytes)?.try_alloc_zeroed::<T>(len)
+    }
+}
+
+impl Default for Workspace {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Workspace")
+            .field("capacity_bytes", &self.capacity_bytes())
+            .finish()
+    }
+}
+
+/// Scoped bump-allocation frame over a 64-byte aligned region of a [`Workspace`].
+///
+/// Each [`Self::try_alloc`] / [`Self::try_alloc_zeroed`] call splits off a 64-byte aligned
+/// `&'a mut [T]` slice and returns the non-overlapping remainder frame. Passing
+/// [`Self::reborrow`] into nested helper functions or inner loop iterations creates a child frame
+/// whose bump cursor automatically rewinds as soon as the child scope ends.
+pub struct WorkspaceFrame<'a> {
+    blocks: &'a mut [CacheLine64],
+}
+
+impl<'a> WorkspaceFrame<'a> {
+    /// Returns the remaining 64-byte aligned capacity available in this frame, in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn remaining_bytes(&self) -> usize {
+        self.blocks.len() * CACHE_LINE_BYTES
+    }
+
+    /// Reborrows this frame for a nested lexical scope or inner loop body.
+    ///
+    /// Allocations made through the returned child frame never alias outer slices and are
+    /// reclaimed automatically at zero runtime cost when the child frame goes out of scope.
+    #[inline]
+    #[must_use]
+    pub fn reborrow(&mut self) -> WorkspaceFrame<'_> {
+        WorkspaceFrame {
+            blocks: self.blocks,
+        }
+    }
+
+    /// Splits off a 64-byte aligned mutable slice of `len` elements of `T` and returns
+    /// `(slice, remaining_frame)`.
+    ///
+    /// Performs strictly `0` heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if `len * size_of::<T>()` exceeds
+    /// [`Self::remaining_bytes`].
+    #[inline]
+    pub fn try_alloc<T: WorkspaceScalar>(self, len: usize) -> Result<(&'a mut [T], Self)> {
+        let needed_blocks = blocks_for_elements::<T>(len)?;
+        let needed_bytes = needed_blocks * CACHE_LINE_BYTES;
+        let (head, tail) =
+            self.blocks
+                .split_at_mut_checked(needed_blocks)
+                .ok_or(Error::AllocationFailed {
+                    bytes: needed_bytes,
+                    align: CACHE_LINE_BYTES,
+                })?;
+        let slice = slice_blocks_as_mut::<T>(head, len)?;
+        Ok((slice, Self { blocks: tail }))
+    }
+
+    /// Splits off a zero-initialized (`0.0` / `0`) 64-byte aligned mutable slice of `len`
+    /// elements of `T` and returns `(slice, remaining_frame)`.
+    ///
+    /// Performs strictly `0` heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if `len * size_of::<T>()` exceeds
+    /// [`Self::remaining_bytes`].
+    #[inline]
+    pub fn try_alloc_zeroed<T: WorkspaceScalar>(self, len: usize) -> Result<(&'a mut [T], Self)> {
+        let (slice, rest) = self.try_alloc::<T>(len)?;
+        slice.fill(T::ZERO);
+        Ok((slice, rest))
+    }
+}
+
+impl fmt::Debug for WorkspaceFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceFrame")
+            .field("remaining_bytes", &self.remaining_bytes())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Workspace, WorkspaceFrame};
+    use crate::Error;
+
+    fn nested_accumulate(
+        acc: &mut [f64],
+        indices: &[usize],
+        mut frame: WorkspaceFrame<'_>,
+    ) -> crate::Result<()> {
+        let (tmp_f32, rest) = frame.reborrow().try_alloc_zeroed::<f32>(acc.len())?;
+        let (flags_u32, _) = rest.try_alloc_zeroed::<u32>(indices.len())?;
+        if ((tmp_f32.as_ptr() as usize) & 63 != 0) || ((flags_u32.as_ptr() as usize) & 63 != 0) {
+            return Err(Error::InvalidInput {
+                detail: String::from("unaligned workspace slice"),
+            });
+        }
+        for (k, &idx) in indices.iter().enumerate() {
+            flags_u32[k] = 1;
+            tmp_f32[idx] += (k as f32 + 1.0) * flags_u32[k] as f32;
+        }
+        for (dst, &src) in acc.iter_mut().zip(tmp_f32.iter()) {
+            *dst += f64::from(src);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_mixed_types_alignment_and_nested_reborrow() {
+        let empty = Workspace::new();
+        assert_eq!(empty.capacity_bytes(), 0);
+
+        let budget = Workspace::bytes_for::<f64>(13).unwrap()
+            + Workspace::bytes_for::<usize>(5).unwrap()
+            + Workspace::bytes_for::<f32>(13).unwrap()
+            + Workspace::bytes_for::<u32>(5).unwrap();
+
+        let mut ws = Workspace::with_capacity_bytes(budget).unwrap();
+        assert_eq!(ws.capacity_bytes(), budget);
+        assert_eq!(ws.capacity_bytes() % 64, 0);
+
+        for iter in 0..4 {
+            ws.reset();
+            let frame = ws.scope();
+            let (acc, frame) = frame.try_alloc_zeroed::<f64>(13).unwrap();
+            let (idx, mut frame) = frame.try_alloc::<usize>(5).unwrap();
+            assert_eq!(acc.as_ptr() as usize % 64, 0);
+            assert_eq!(idx.as_ptr() as usize % 64, 0);
+            for (i, slot) in idx.iter_mut().enumerate() {
+                *slot = i * 2;
+            }
+
+            // Reborrow repeatedly in an inner loop without advancing `frame`'s bump cursor.
+            let rem_before = frame.remaining_bytes();
+            for _ in 0..3 {
+                nested_accumulate(acc, idx, frame.reborrow()).unwrap();
+                assert_eq!(frame.remaining_bytes(), rem_before);
+            }
+            assert_eq!(acc[0], 3.0);
+            assert_eq!(acc[8], 15.0);
+            assert_eq!(acc[1], 0.0);
+            if iter == 1 {
+                // Reinterpret the exact same underlying bytes across types on the next iteration.
+                acc.fill(f64::NAN);
+            }
+        }
+        assert_eq!(ws.capacity_bytes(), budget);
+    }
+
+    #[test]
+    fn workspace_zero_len_growth_and_exhaustion_errors() {
+        let mut ws = Workspace::with_capacity_bytes(0).unwrap();
+        assert_eq!(ws.capacity_bytes(), 0);
+
+        // Zero-length slice checkouts succeed with 64B alignment and zero heap allocations.
+        {
+            let (z, rest) = ws.scope().try_alloc::<f64>(0).unwrap();
+            assert!(z.is_empty());
+            assert_eq!(z.as_ptr() as usize % 64, 0);
+            assert_eq!(rest.remaining_bytes(), 0);
+        }
+        assert_eq!(ws.capacity_bytes(), 0);
+
+        // Direct `try_alloc` grows cold workspace and leaves capacity reusable.
+        {
+            let (buf, rest) = ws.try_alloc_zeroed::<f64>(10).unwrap();
+            assert_eq!(buf.len(), 10);
+            assert_eq!(buf.as_ptr() as usize % 64, 0);
+            assert_eq!(rest.remaining_bytes(), 0);
+            // Exhausted frame fails closed without panicking.
+            assert!(matches!(
+                rest.try_alloc::<u32>(1),
+                Err(Error::AllocationFailed { align: 64, .. })
+            ));
+        }
+        assert_eq!(ws.capacity_bytes(), 128);
+
+        // Preallocating larger capacity grows cleanly and handles overflow errors.
+        ws.preallocate(500).unwrap();
+        assert!(ws.capacity_bytes() >= 512);
+        assert!(matches!(
+            Workspace::with_capacity_bytes(usize::MAX),
+            Err(Error::AllocationFailed { align: 64, .. })
+        ));
+        assert!(matches!(
+            Workspace::bytes_for::<f64>(usize::MAX),
+            Err(Error::AllocationFailed { align: 64, .. })
+        ));
+    }
+}

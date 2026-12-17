@@ -1,0 +1,203 @@
+//! Integration test proving strictly `0` heap allocations inside repeated `Workspace` and
+//! `AlignedVec` hot loops after initial warm-up, measured via a custom `#[global_allocator]`.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use linearspan_core::arena::WorkspaceFrame;
+use linearspan_core::{AlignedVec, Error, Workspace};
+
+struct CountingAllocator;
+
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
+
+#[allow(
+    unsafe_code,
+    reason = "GlobalAlloc implementation required to count heap allocations in zero-alloc tests."
+)]
+// SAFETY: Delegates every allocator operation directly to `std::alloc::System` while incrementing
+// lock-free atomic counters without re-entering the allocator.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` layout invariants for `System`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout invariants for `System`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` pointer and layout invariants for `System`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` pointer and layout invariants for `System`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocSnapshot {
+    allocs: usize,
+    reallocs: usize,
+    deallocs: usize,
+    bytes: usize,
+}
+
+fn snapshot() -> AllocSnapshot {
+    AllocSnapshot {
+        allocs: ALLOC_CALLS.load(Ordering::Relaxed),
+        reallocs: REALLOC_CALLS.load(Ordering::Relaxed),
+        deallocs: DEALLOC_CALLS.load(Ordering::Relaxed),
+        bytes: ALLOC_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+fn simulated_nested_kernel(
+    panel: &mut [f64],
+    pivots: &mut [usize],
+    mut frame: WorkspaceFrame<'_>,
+) -> linearspan_core::Result<f64> {
+    let n = pivots.len();
+    let (work_f32, rest) = frame.reborrow().try_alloc::<f32>(n * 4)?;
+    let (marks_u32, _) = rest.try_alloc_zeroed::<u32>(n)?;
+    if ((work_f32.as_ptr() as usize) & 63 != 0) || ((marks_u32.as_ptr() as usize) & 63 != 0) {
+        return Err(Error::InvalidInput {
+            detail: String::from("nested scratch slice not 64B aligned"),
+        });
+    }
+
+    for i in 0..n {
+        marks_u32[i] = (i as u32) ^ 0x5a;
+        work_f32[i] = (pivots[i] as f32) + (marks_u32[i] as f32) * 0.25;
+        panel[i] += f64::from(work_f32[i]);
+    }
+    Ok(panel[0] + panel[n - 1])
+}
+
+fn simulated_outer_solver_step(
+    n: usize,
+    iter: usize,
+    ws: &mut Workspace,
+) -> linearspan_core::Result<f64> {
+    ws.reset();
+    let total_budget = Workspace::bytes_for::<f64>(n * 8)?
+        + Workspace::bytes_for::<usize>(n)?
+        + Workspace::bytes_for::<f32>(n * 4)?
+        + Workspace::bytes_for::<u32>(n)?;
+
+    let frame = ws.try_scope(total_budget)?;
+    let (panel, frame) = frame.try_alloc_zeroed::<f64>(n * 8)?;
+    let (pivots, mut frame) = frame.try_alloc::<usize>(n)?;
+    if ((panel.as_ptr() as usize) & 63 != 0) || ((pivots.as_ptr() as usize) & 63 != 0) {
+        return Err(Error::InvalidInput {
+            detail: String::from("outer scratch slice not 64B aligned"),
+        });
+    }
+
+    for (k, slot) in pivots.iter_mut().enumerate() {
+        *slot = (k + iter) & 31;
+    }
+
+    // Exercise repeated nested `reborrow()` scopes inside the hot loop.
+    let mut checksum = 0.0_f64;
+    for _ in 0..4 {
+        checksum += simulated_nested_kernel(panel, pivots, frame.reborrow())?;
+    }
+    Ok(checksum)
+}
+
+#[test]
+fn workspace_and_aligned_vec_perform_zero_heap_allocations_after_warmup() {
+    const HOT_ITERS: usize = if cfg!(miri) { 16 } else { 1_000 };
+    const PRE_ITERS: usize = if cfg!(miri) { 8 } else { 250 };
+
+    // 1. Cold `Workspace::new()` performs zero heap allocations on construction.
+    let before_new = snapshot();
+    let mut ws = Workspace::new();
+    let after_new = snapshot();
+    assert_eq!(after_new.allocs, before_new.allocs);
+    assert_eq!(after_new.reallocs, before_new.reallocs);
+    assert_eq!(ws.capacity_bytes(), 0);
+
+    // 2. First warm-up iteration grows the 64B-aligned backing buffer to high-water mark.
+    let n = 64;
+    let warmup_val = simulated_outer_solver_step(n, 0, &mut ws).unwrap();
+    assert!(warmup_val.is_finite());
+    let after_warmup = snapshot();
+    assert!(
+        after_warmup.allocs > after_new.allocs,
+        "warm-up must allocate the Workspace backing arena"
+    );
+    assert_eq!(after_warmup.reallocs, after_new.reallocs);
+    let warmed_cap = ws.capacity_bytes();
+    assert!(warmed_cap >= 4096);
+
+    // 3. Hot loop (including smaller sizes, exact high-water sizes, `reset()`, multi-slice
+    //    `f64`/`f32`/`usize`/`u32` checkouts, and nested `reborrow()` frames) must perform
+    //    STRICTLY ZERO heap allocations, reallocations, or deallocations.
+    let hot_start = snapshot();
+    let mut total = 0.0_f64;
+    for iter in 1..=HOT_ITERS {
+        let step_n = if iter % 3 == 0 { n / 2 } else { n };
+        total += simulated_outer_solver_step(step_n, iter, &mut ws).unwrap();
+        let (quick_buf, _) = ws.try_alloc::<f64>(16).unwrap();
+        quick_buf[0] = total * 1e-6;
+        total += quick_buf[0];
+    }
+    let hot_end = snapshot();
+    assert!(total.is_finite());
+    assert_eq!(ws.capacity_bytes(), warmed_cap);
+    assert_eq!(
+        hot_end.allocs - hot_start.allocs,
+        0,
+        "warmed Workspace hot loop performed unexpected heap allocations"
+    );
+    assert_eq!(
+        hot_end.reallocs - hot_start.reallocs,
+        0,
+        "warmed Workspace hot loop performed unexpected reallocations"
+    );
+    assert_eq!(
+        hot_end.deallocs - hot_start.deallocs,
+        0,
+        "warmed Workspace hot loop performed unexpected deallocations"
+    );
+    assert_eq!(hot_end.bytes - hot_start.bytes, 0);
+
+    // 4. Pre-allocated `Workspace::with_capacity_bytes` performs zero allocations from iteration 0,
+    //    and `AlignedVec` reuse (`clear` + `try_push` + `zero_fill`) performs zero allocations.
+    let mut pre_ws = Workspace::with_capacity_bytes(warmed_cap).unwrap();
+    let mut avec = AlignedVec::<f64, 64>::try_with_capacity(128).unwrap();
+    let pre_start = snapshot();
+    for iter in 0..PRE_ITERS {
+        total += simulated_outer_solver_step(n, iter, &mut pre_ws).unwrap();
+        avec.clear();
+        for k in 0..128 {
+            avec.try_push((k + iter) as f64).unwrap();
+        }
+        avec.zero_fill();
+    }
+    let pre_end = snapshot();
+    assert!(total.is_finite());
+    assert_eq!(pre_end.allocs - pre_start.allocs, 0);
+    assert_eq!(pre_end.reallocs - pre_start.reallocs, 0);
+    assert_eq!(pre_end.deallocs - pre_start.deallocs, 0);
+    assert_eq!(pre_end.bytes - pre_start.bytes, 0);
+}

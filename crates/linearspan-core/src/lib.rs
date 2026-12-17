@@ -20,12 +20,14 @@
     )
 )]
 
+pub mod arena;
 pub mod error;
 pub mod layout;
 pub mod norm;
 pub mod par;
 pub mod scalar;
 
+pub use arena::{AlignedVec, Workspace};
 pub use error::{Error, Result};
 pub use layout::Layout;
 pub use norm::{exact_pow2_scale, l2_norm};

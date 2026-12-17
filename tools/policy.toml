@@ -71,6 +71,7 @@ forbid_crates = [
 # - "crates/linearspan-core/src/arena/aligned_vec.rs"
 # - "crates/linearspan-blas/src/simd/x86_avx2.rs"
 [unsafe_audit.allowed_files]
+"crates/linearspan-core/src/arena/aligned_vec.rs" = "64B+ power-of-two aligned heap buffer via std::alloc with strict-provenance ZST/zero-cap dangling pointer and Miri gate"
 
 [strict_lint_ratchet]
 required_lints = [
