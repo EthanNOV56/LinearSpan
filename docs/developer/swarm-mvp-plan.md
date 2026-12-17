@@ -86,7 +86,16 @@ Because `linearspan-dense` and `linearspan-sparse` are independent L2 siblings, 
 - **Worker:** `migrate-alfars` (`inherit`)
 - **Scope:**
   - Migrate `alfars-risk` (native row-major SYRK, equilibrated `SymEig` with Cholesky SPD fast path, thin `SVD`, `LowRankCovariance` GEMV), `alfars-book` (`erc.rs` zero-alloc `Cholesky`, `controls.rs` fill-bound using `linearspan-sparse::amd` dropping external `amd`), `alfars-strat` (`GramStats` + `so-*`), and `alfars-expr` (`SmallQr` + `weighted_mgs_project`, optionally replacing `ndarray::Array2` container with row-major `Mat<f64>`). Keep `clarabel` conic IPM solver.
-- **Exit Gate & Release Closeout:**
+- **Exit Gate:**
   - Zero transitive `faer` in `alfa.rs/Cargo.lock`; `alfa.rs` `just check`, `just test`, and `py-alfars` oracle suites (`1e-12` cov/NAV, `1e-9` style/QP, `audit_truncation tol=0.0`, `1T == 4T`) all pass.
-  - Publish `linearspan-core`, `linearspan-blas`, `linearspan-dense`, `linearspan-sparse`, `linearspan` `0.1.0` to crates.io in topological order.
-  - Switch all three downstream migration branches from temporary local overrides to published `0.1.0` crates.io dependencies (`deny.toml` clean, OSS-clean) and verify final green CI on all four repositories.
+
+### Wave 8 — Pre-Release API Ergonomics, Docs & crates.io/GitHub Polish Gate
+- **Worker:** `docs-api-polish` (`inherit`, audited by `verifier`)
+- **Scope (mandatory before any GitHub push or `0.1.0` crates.io publish):**
+  - **API ergonomics pass (informed by all 3 downstream migrations):** Audit every `pub` signature against Rust API Guidelines — consistent naming & argument order, ergonomic view conversions (`Mat` -> `MatRef`/`MatMut`, `Col` -> `&[T]`), `#[must_use]`, `Debug`/`Display` quality on `Error` variants, clean `linearspan` umbrella re-exports/prelude, removal of any friction or zero-caller `pub` symbols exposed during Waves 5–7.
+  - **Rustdoc & runnable doctests:** Complete crate-level, module-level, and public-item documentation (`# Arguments`, `# Errors`, `# Examples`, `# Safety`, complexity, numerical guarantees, determinism/alloc contracts) across all 5 publishable crates, verified with `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps` and `cargo test --doc`.
+  - **GitHub & crates.io presentation:** Polish root `README.md`, per-crate `README.md`, `CHANGELOG.md`, `LICENSE-MIT` / `LICENSE-APACHE`, measured benchmark & NIST/SciPy accuracy tables, feature-flag guide, and `Cargo.toml` packaging metadata (`description`, `keywords`, `categories`, `repository`, `documentation`).
+  - **Release dry-run & closeout:**
+    - Full `just ci`, `just lint-no-simd`, `just miri`, `just miri-avx2`, `just publish-check` (topological dry-run for all 5 publishable crates), and OSS-clean audit.
+    - Publish `linearspan-core`, `linearspan-blas`, `linearspan-dense`, `linearspan-sparse`, `linearspan` `0.1.0` to crates.io in topological order.
+    - Switch all three downstream migration branches from temporary local overrides to published `0.1.0` crates.io dependencies (`deny.toml` clean, OSS-clean) and verify final green CI on all four repositories.
