@@ -1,16 +1,42 @@
-//! Pure-safe SIMD dispatch seam for `linearspan-blas`.
+//! Runtime SIMD dispatch seam for `linearspan-blas`.
 //!
-//! All Wave 1A routines route through these `pub(crate)` dispatch hooks to the 100% safe
-//! `f64::mul_add` scalar reference implementations. Wave 1B plugs runtime-detected
-//! `x86_64` AVX2+FMA BLIS microkernels behind these exact entry points when the `simd`
-//! feature is enabled, while `--no-default-features` always executes the pure-safe scalar
-//! path.
+//! When the default `simd` feature is enabled on `x86_64` and the host CPU supports AVX2+FMA
+//! (`is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`), Level-1 and Level-3
+//! hot paths route to the register-tiled `8 x 6` BLIS microkernels and 4-YMM FMA inner product.
+//! On CPUs without AVX2+FMA, on non-`x86_64` targets (until `aarch64` NEON / `x86_64` AVX-512
+//! backends are plugged in here), or when built with `--no-default-features`, every hook falls
+//! back cleanly to the 100% pure-safe `f64::mul_add` scalar reference implementation.
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod packing;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod x86_avx2;
 
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use crate::blas3::{
     gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into, syrk_scalar_into,
 };
+
+/// Elements of `f64` scratch required per parallel slab by the active SIMD backend for `(m, n, k)`
+/// (`0` when `simd` is disabled or when `(m, n, k)` uses the zero-workspace small-matrix path).
+#[inline]
+#[must_use]
+pub(crate) const fn simd_single_slab_scratch_elems(m: usize, n: usize, k: usize) -> usize {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if packing::is_small_gemm(m, n, k) {
+            0
+        } else {
+            packing::blis_single_slab_scratch_elems(m, n, k)
+        }
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    {
+        let _ = (m, n, k);
+        0
+    }
+}
 
 /// Pure-safe 4-way `f64::mul_add` scalar reference inner product.
 ///
@@ -46,6 +72,12 @@ pub(crate) fn dot_scalar_4way(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 #[must_use]
 pub(crate) fn dot_dispatch(a: &[f64], b: &[f64]) -> f64 {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx2::has_avx2_fma() {
+            return x86_avx2::dot_avx2(a, b);
+        }
+    }
     dot_scalar_4way(a, b)
 }
 
@@ -63,6 +95,12 @@ pub(crate) fn gemm_dispatch(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx2::has_avx2_fma() {
+            return x86_avx2::gemm_avx2(beta, c, alpha, a, b, par, ws);
+        }
+    }
     gemm_scalar_into(beta, c, alpha, a, b, par, ws)
 }
 
@@ -80,6 +118,12 @@ pub(crate) fn gemm_dispatch_with_frame(
     par: Par,
     frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx2::has_avx2_fma() {
+            return x86_avx2::gemm_avx2_with_frame(beta, c, alpha, a, b, par, frame);
+        }
+    }
     gemm_scalar_into_with_frame(beta, c, alpha, a, b, par, frame)
 }
 
@@ -96,6 +140,12 @@ pub(crate) fn syrk_dispatch(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx2::has_avx2_fma() {
+            return x86_avx2::syrk_avx2(beta, c, alpha, a, par, ws);
+        }
+    }
     syrk_scalar_into(beta, c, alpha, a, par, ws)
 }
 
@@ -112,5 +162,11 @@ pub(crate) fn gram_xtwx_dispatch(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx2::has_avx2_fma() {
+            return x86_avx2::gram_xtwx_avx2(out, x, weights, par, ws);
+        }
+    }
     gram_xtwx_scalar_into(out, x, weights, par, ws)
 }

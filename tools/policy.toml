@@ -72,6 +72,7 @@ forbid_crates = [
 # - "crates/linearspan-blas/src/simd/x86_avx2.rs"
 [unsafe_audit.allowed_files]
 "crates/linearspan-core/src/arena/aligned_vec.rs" = "64B+ power-of-two aligned heap buffer via std::alloc with strict-provenance ZST/zero-cap dangling pointer and Miri gate"
+"crates/linearspan-blas/src/simd/x86_avx2.rs" = "x86_64 AVX2+FMA 8x6 register-tiled BLIS GEMM/SYRK/weighted-Gram microkernels and 4-YMM FMA dot product with scalar mul_add differential oracle and Miri AVX2 strict-provenance gate"
 
 [strict_lint_ratchet]
 required_lints = [

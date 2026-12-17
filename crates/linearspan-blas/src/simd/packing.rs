@@ -1,0 +1,812 @@
+//! Pure-safe BLIS 64-byte aligned panel packing (`MR = 8`, `NR = 6`), fused weighted Gram
+//! packing (`O(1)` in `n`, zero `n x p` `wx` allocation), cache-blocking geometry, and
+//! deterministic output-slab partitioning.
+//!
+//! Contains strictly zero `unsafe` code. All buffers come from [`WorkspaceFrame`] 64-byte
+//! aligned slices or stack micro-tiles.
+
+#[cfg(feature = "rayon")]
+use std::sync::Mutex;
+
+use linearspan_core::{MatMut, MatRef};
+#[cfg(feature = "rayon")]
+use linearspan_core::{
+    Par, Result, WorkspaceFrame, auto_gemm_par, execute_chunks, in_outer_rayon_worker,
+};
+
+/// Microkernel row register tile (`2` AVX2 `__m256d` vectors = `8` `f64` lanes).
+pub(crate) const MR: usize = 8;
+
+/// Microkernel column register tile (`6` broadcast `f64` columns -> `2 x 6 = 12` YMM accumulators).
+pub(crate) const NR: usize = 6;
+
+/// L2 cache block height for `A` panels (`12 * MR = 96`; `96 * 256 * 8 = 192 KiB` resident in L2).
+#[cfg(not(miri))]
+pub(crate) const MC: usize = 96;
+#[cfg(miri)]
+pub(crate) const MC: usize = 16;
+
+/// L1d reduction depth per micro-panel (`8 * 256 * 8 = 16 KiB` for `A_ir`, `6 * 256 * 8 = 12 KiB`
+/// for `B_jr`, fitting jointly inside a 32 KiB L1d cache).
+#[cfg(not(miri))]
+pub(crate) const KC: usize = 256;
+#[cfg(miri)]
+pub(crate) const KC: usize = 16;
+
+/// L3 cache block width for `B` panels (`170 * NR = 1020`, an exact multiple of `NR = 6`).
+#[cfg(not(miri))]
+pub(crate) const NC: usize = 1020;
+#[cfg(miri)]
+pub(crate) const NC: usize = 24;
+
+/// Maximum `m * n * k` work volume using the direct/stack small-matrix fast path without
+/// touching `Workspace` panel allocation.
+pub(crate) const SMALL_MNK_MAX: usize = 4_096;
+
+/// Dimension threshold `min(m, n, k) <= 16` activating the small-matrix fast path.
+pub(crate) const SMALL_DIM_MAX: usize = 16;
+
+/// Stack micro-panel reduction sub-chunk (`8 * 64 * 8 = 4 KiB` for `A`, `6 * 64 * 8 = 3 KiB`
+/// for `B`). Divides `KC` evenly so YMM accumulators stay live across the entire `KC` block
+/// and produce 0-ULP identical results to full BLIS workspace packing.
+#[cfg(not(miri))]
+pub(crate) const MICRO_KC: usize = 64;
+#[cfg(miri)]
+pub(crate) const MICRO_KC: usize = 16;
+
+/// Maximum number of disjoint parallel output slabs allocated on the stack when `rayon` is active.
+#[cfg(feature = "rayon")]
+const MAX_PAR_SLABS: usize = if cfg!(miri) { 4 } else { 32 };
+
+/// Minimum slab width (at least one `MR = 8` strip, `>= 4` scalar slab width) per parallel worker.
+#[cfg(feature = "rayon")]
+const MIN_PAR_SLAB_WIDTH: usize = 8;
+
+/// Returns `true` when `(m, n, k)` should bypass full BLIS `Workspace` panel packing in `gemm`.
+#[inline]
+#[must_use]
+pub(crate) const fn is_small_gemm(m: usize, n: usize, k: usize) -> bool {
+    m.saturating_mul(n).saturating_mul(k) <= SMALL_MNK_MAX
+        || (m <= SMALL_DIM_MAX || n <= SMALL_DIM_MAX || k <= SMALL_DIM_MAX)
+}
+
+/// Returns `true` when a symmetric `n x n` rank-`k` update (`syrk` / `gram_xtwx`) should run
+/// via the stack small-matrix fast path without `Workspace` packing.
+#[inline]
+#[must_use]
+pub(crate) const fn is_small_symmetric(n: usize, k: usize) -> bool {
+    n.saturating_mul(n).saturating_mul(k) <= SMALL_MNK_MAX || n <= SMALL_DIM_MAX
+}
+
+/// Round `m` up to the next multiple of [`MR`] (`8`).
+#[inline]
+#[must_use]
+pub(crate) const fn round_up_mr(m: usize) -> usize {
+    m.div_ceil(MR) * MR
+}
+
+/// Round `n` up to the next multiple of [`NR`] (`6`).
+#[inline]
+#[must_use]
+pub(crate) const fn round_up_nr(n: usize) -> usize {
+    n.div_ceil(NR) * NR
+}
+
+/// Required `f64` elements for a packed `mc x kc` `A` panel (`round_up_mr(mc) * kc`).
+#[inline]
+#[must_use]
+pub(crate) const fn packed_a_elems(mc: usize, kc: usize) -> usize {
+    round_up_mr(mc) * kc
+}
+
+/// Required `f64` elements for a packed `kc x nc` `B` panel (`round_up_nr(nc) * kc`).
+#[inline]
+#[must_use]
+pub(crate) const fn packed_b_elems(nc: usize, kc: usize) -> usize {
+    round_up_nr(nc) * kc
+}
+
+/// Elements of `f64` scratch required by a single sequential BLIS slab of shape `(m, n, k)`.
+#[inline]
+#[must_use]
+pub(crate) const fn blis_single_slab_scratch_elems(m: usize, n: usize, k: usize) -> usize {
+    if m == 0 || n == 0 || k == 0 {
+        return 0;
+    }
+    let mc = if m < MC { m } else { MC };
+    let nc = if n < NC { n } else { NC };
+    let kc = if k < KC { k } else { KC };
+    packed_a_elems(mc, kc) + packed_b_elems(nc, kc)
+}
+
+/// Scale every element of `c` in place by `beta`, or overwrite with `0.0` when `beta == 0.0`
+/// without reading pre-existing entries (`NaN`-safe).
+pub(crate) fn scale_or_zero_mat(mut c: MatMut<'_, f64>, beta: f64) {
+    if c.is_empty() || beta == 1.0 {
+        return;
+    }
+    if beta == 0.0 {
+        c.fill(0.0);
+        return;
+    }
+    if let Some(flat) = c.try_as_col_major_slice_mut() {
+        for v in flat {
+            *v *= beta;
+        }
+        return;
+    }
+    if let Some(flat) = c.try_as_row_major_slice_mut() {
+        for v in flat {
+            *v *= beta;
+        }
+        return;
+    }
+    let nrows = c.nrows();
+    let ncols = c.ncols();
+    if c.row_stride() <= c.col_stride() {
+        for j in 0..ncols {
+            for i in 0..nrows {
+                c[(i, j)] *= beta;
+            }
+        }
+    } else {
+        for i in 0..nrows {
+            for j in 0..ncols {
+                c[(i, j)] *= beta;
+            }
+        }
+    }
+}
+
+/// Mirror the strict lower triangle (`i > j`) of a square matrix onto its strict upper triangle
+/// (`j < i`) so `m[(i, j)].to_bits() == m[(j, i)].to_bits()` for all `i, j`.
+#[inline]
+pub(crate) fn mirror_lower_to_upper(m: &mut MatMut<'_, f64>) {
+    let n = m.nrows();
+    for j in 0..n {
+        for i in (j + 1)..n {
+            let v = m[(i, j)];
+            m[(j, i)] = v;
+        }
+    }
+}
+
+/// Resolve the number of disjoint parallel output slabs for a BLIS BLAS-3 kernel.
+#[cfg(feature = "rayon")]
+#[inline]
+#[must_use]
+pub(crate) fn resolve_blis_par_slabs(
+    m: usize,
+    n: usize,
+    k: usize,
+    par: Par,
+    split_dim: usize,
+) -> usize {
+    if split_dim < 2 * MIN_PAR_SLAB_WIDTH
+        || matches!(par, Par::Seq | Par::Threads(0 | 1))
+        || in_outer_rayon_worker()
+    {
+        return 1;
+    }
+    let desired = match par {
+        Par::Seq => 1,
+        Par::Auto => {
+            if matches!(auto_gemm_par(m, k, n), Par::Seq) {
+                return 1;
+            }
+            std::thread::available_parallelism()
+                .map_or(1, core::num::NonZeroUsize::get)
+                .min(MAX_PAR_SLABS)
+        }
+        Par::Threads(t) => t.min(MAX_PAR_SLABS),
+    };
+    let max_useful = split_dim / MIN_PAR_SLAB_WIDTH;
+    desired.min(max_useful).max(1)
+}
+
+/// Owned disjoint output slab + per-slab 64B-aligned scratch slice handed to a Rayon worker.
+#[cfg(feature = "rayon")]
+struct BlisParSlab<'a> {
+    mat: MatMut<'a, f64>,
+    row_off: usize,
+    col_off: usize,
+    scratch: &'a mut [f64],
+}
+
+/// Partition `out` along columns (if column-major) or rows (if row-major) into `num_slabs`
+/// disjoint slabs backed by `frame` and run `kernel` deterministically across workers.
+#[cfg(feature = "rayon")]
+pub(crate) fn run_blis_par_slabs(
+    out: MatMut<'_, f64>,
+    par: Par,
+    num_slabs: usize,
+    per_slab: usize,
+    frame: WorkspaceFrame<'_>,
+    kernel: impl Fn(MatMut<'_, f64>, usize, usize, &mut [f64]) + Sync,
+) -> Result<()> {
+    let split_cols = out.is_col_major();
+    let split_dim = if split_cols { out.ncols() } else { out.nrows() };
+    let (all_scratch, _) = frame.try_alloc::<f64>(per_slab * num_slabs)?;
+    let mut slabs: [Mutex<Option<BlisParSlab<'_>>>; MAX_PAR_SLABS] =
+        [const { Mutex::new(None) }; MAX_PAR_SLABS];
+
+    let base = split_dim / num_slabs;
+    let rem = split_dim % num_slabs;
+    let mut mat_rem = out;
+    let mut s_rem = all_scratch;
+    let mut offset = 0_usize;
+    for (idx, slot) in slabs.iter_mut().enumerate().take(num_slabs) {
+        let len = base + usize::from(idx < rem);
+        let (mat_part, mat_next) = if split_cols {
+            mat_rem.split_at_col_mut(len)?
+        } else {
+            mat_rem.split_at_row_mut(len)?
+        };
+        mat_rem = mat_next;
+        let (s_part, s_next) = s_rem.split_at_mut(per_slab);
+        s_rem = s_next;
+        let (row_off, col_off) = if split_cols { (0, offset) } else { (offset, 0) };
+        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(BlisParSlab {
+            mat: mat_part,
+            row_off,
+            col_off,
+            scratch: s_part,
+        });
+        offset += len;
+    }
+
+    execute_chunks(par, num_slabs, 1, |start, end| {
+        for slot in &slabs[start..end] {
+            let item = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(slab) = item {
+                kernel(slab.mat, slab.row_off, slab.col_off, slab.scratch);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Pack a single `mr_rem x kc` (`mr_rem <= 8`) micro-panel of `a[r0..r0 + mr_rem, k0..k0 + kc]`
+/// into `dst[..8 * kc]` with zero-padded remainder lanes (`mr_rem..8`).
+#[inline]
+pub(crate) fn pack_a_micro_8(
+    a: MatRef<'_, f64>,
+    r0: usize,
+    mr_rem: usize,
+    k0: usize,
+    kc: usize,
+    dst: &mut [f64],
+) {
+    let strip = &mut dst[..MR * kc];
+    if mr_rem == MR {
+        if a.row_stride() == 1 {
+            if let Ok(sub) = a.submatrix(r0, k0, MR, kc) {
+                if let Some(flat) = sub.try_as_col_major_slice() {
+                    strip.copy_from_slice(flat);
+                    return;
+                }
+                let mut all_ok = true;
+                for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+                    if let Ok(col_v) = sub.col(p)
+                        && let Some(col_s) = col_v.try_as_col_major_slice()
+                    {
+                        chunk.copy_from_slice(&col_s[..MR]);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    return;
+                }
+            }
+        } else if a.col_stride() == 1
+            && let (Ok(v0), Ok(v1), Ok(v2), Ok(v3), Ok(v4), Ok(v5), Ok(v6), Ok(v7)) = (
+                a.submatrix(r0, k0, 1, kc),
+                a.submatrix(r0 + 1, k0, 1, kc),
+                a.submatrix(r0 + 2, k0, 1, kc),
+                a.submatrix(r0 + 3, k0, 1, kc),
+                a.submatrix(r0 + 4, k0, 1, kc),
+                a.submatrix(r0 + 5, k0, 1, kc),
+                a.submatrix(r0 + 6, k0, 1, kc),
+                a.submatrix(r0 + 7, k0, 1, kc),
+            )
+            && let (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5), Some(s6), Some(s7)) = (
+                v0.try_as_row_major_slice(),
+                v1.try_as_row_major_slice(),
+                v2.try_as_row_major_slice(),
+                v3.try_as_row_major_slice(),
+                v4.try_as_row_major_slice(),
+                v5.try_as_row_major_slice(),
+                v6.try_as_row_major_slice(),
+                v7.try_as_row_major_slice(),
+            )
+        {
+            for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+                chunk[0] = s0[p];
+                chunk[1] = s1[p];
+                chunk[2] = s2[p];
+                chunk[3] = s3[p];
+                chunk[4] = s4[p];
+                chunk[5] = s5[p];
+                chunk[6] = s6[p];
+                chunk[7] = s7[p];
+            }
+            return;
+        }
+
+        for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+            let kp = k0 + p;
+            chunk[0] = a[(r0, kp)];
+            chunk[1] = a[(r0 + 1, kp)];
+            chunk[2] = a[(r0 + 2, kp)];
+            chunk[3] = a[(r0 + 3, kp)];
+            chunk[4] = a[(r0 + 4, kp)];
+            chunk[5] = a[(r0 + 5, kp)];
+            chunk[6] = a[(r0 + 6, kp)];
+            chunk[7] = a[(r0 + 7, kp)];
+        }
+        return;
+    }
+
+    // Remainder micro-panel (`0 < mr_rem < 8`) with zero-padded lanes `mr_rem..8`.
+    if a.row_stride() == 1
+        && mr_rem > 0
+        && let Ok(sub) = a.submatrix(r0, k0, mr_rem, kc)
+    {
+        let mut all_ok = true;
+        for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+            if let Ok(col_v) = sub.col(p)
+                && let Some(col_s) = col_v.try_as_col_major_slice()
+            {
+                chunk[..mr_rem].copy_from_slice(&col_s[..mr_rem]);
+                chunk[mr_rem..].fill(0.0);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return;
+        }
+    }
+
+    for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+        let kp = k0 + p;
+        for (d, slot) in chunk.iter_mut().enumerate() {
+            *slot = if d < mr_rem { a[(r0 + d, kp)] } else { 0.0 };
+        }
+    }
+}
+
+/// Pack an `mc x kc` block `a[r0..r0 + mc, k0..k0 + kc]` into contiguous `MR = 8` micro-panels
+/// inside `dst[..round_up_mr(mc) * kc]` (zero-padded on the trailing `< 8` row remainder).
+pub(crate) fn pack_a_panel(
+    a: MatRef<'_, f64>,
+    r0: usize,
+    mc: usize,
+    k0: usize,
+    kc: usize,
+    dst: &mut [f64],
+) {
+    let mut ir = 0_usize;
+    let mut strip_off = 0_usize;
+    let step = MR * kc;
+    while ir < mc {
+        let mr_rem = (mc - ir).min(MR);
+        pack_a_micro_8(
+            a,
+            r0 + ir,
+            mr_rem,
+            k0,
+            kc,
+            &mut dst[strip_off..strip_off + step],
+        );
+        ir += MR;
+        strip_off += step;
+    }
+}
+
+/// Pack a single `kc x nr_rem` (`nr_rem <= 6`) micro-panel of `b[k0..k0 + kc, c0..c0 + nr_rem]`
+/// into `dst[..6 * kc]` with zero-padded remainder lanes (`nr_rem..6`).
+#[inline]
+pub(crate) fn pack_b_micro_6(
+    b: MatRef<'_, f64>,
+    k0: usize,
+    kc: usize,
+    c0: usize,
+    nr_rem: usize,
+    dst: &mut [f64],
+) {
+    let strip = &mut dst[..NR * kc];
+    if nr_rem == NR {
+        if b.col_stride() == 1 {
+            if let Ok(sub) = b.submatrix(k0, c0, kc, NR) {
+                if let Some(flat) = sub.try_as_row_major_slice() {
+                    strip.copy_from_slice(flat);
+                    return;
+                }
+                let mut all_ok = true;
+                for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+                    if let Ok(row_v) = sub.row(p)
+                        && let Some(row_s) = row_v.try_as_row_major_slice()
+                    {
+                        chunk.copy_from_slice(&row_s[..NR]);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    return;
+                }
+            }
+        } else if b.row_stride() == 1
+            && let (Ok(v0), Ok(v1), Ok(v2), Ok(v3), Ok(v4), Ok(v5)) = (
+                b.submatrix(k0, c0, kc, 1),
+                b.submatrix(k0, c0 + 1, kc, 1),
+                b.submatrix(k0, c0 + 2, kc, 1),
+                b.submatrix(k0, c0 + 3, kc, 1),
+                b.submatrix(k0, c0 + 4, kc, 1),
+                b.submatrix(k0, c0 + 5, kc, 1),
+            )
+            && let (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5)) = (
+                v0.try_as_col_major_slice(),
+                v1.try_as_col_major_slice(),
+                v2.try_as_col_major_slice(),
+                v3.try_as_col_major_slice(),
+                v4.try_as_col_major_slice(),
+                v5.try_as_col_major_slice(),
+            )
+        {
+            for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+                chunk[0] = s0[p];
+                chunk[1] = s1[p];
+                chunk[2] = s2[p];
+                chunk[3] = s3[p];
+                chunk[4] = s4[p];
+                chunk[5] = s5[p];
+            }
+            return;
+        }
+
+        for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+            let kp = k0 + p;
+            chunk[0] = b[(kp, c0)];
+            chunk[1] = b[(kp, c0 + 1)];
+            chunk[2] = b[(kp, c0 + 2)];
+            chunk[3] = b[(kp, c0 + 3)];
+            chunk[4] = b[(kp, c0 + 4)];
+            chunk[5] = b[(kp, c0 + 5)];
+        }
+        return;
+    }
+
+    // Remainder micro-panel (`0 < nr_rem < 6`) with zero-padded lanes `nr_rem..6`.
+    if b.col_stride() == 1
+        && nr_rem > 0
+        && let Ok(sub) = b.submatrix(k0, c0, kc, nr_rem)
+    {
+        let mut all_ok = true;
+        for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+            if let Ok(row_v) = sub.row(p)
+                && let Some(row_s) = row_v.try_as_row_major_slice()
+            {
+                chunk[..nr_rem].copy_from_slice(&row_s[..nr_rem]);
+                chunk[nr_rem..].fill(0.0);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return;
+        }
+    }
+
+    for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+        let kp = k0 + p;
+        for (d, slot) in chunk.iter_mut().enumerate() {
+            *slot = if d < nr_rem { b[(kp, c0 + d)] } else { 0.0 };
+        }
+    }
+}
+
+/// Pack a `kc x nc` block `b[k0..k0 + kc, c0..c0 + nc]` into contiguous `NR = 6` micro-panels
+/// inside `dst[..round_up_nr(nc) * kc]` (zero-padded on the trailing `< 6` column remainder).
+pub(crate) fn pack_b_panel(
+    b: MatRef<'_, f64>,
+    k0: usize,
+    kc: usize,
+    c0: usize,
+    nc: usize,
+    dst: &mut [f64],
+) {
+    let mut jr = 0_usize;
+    let mut strip_off = 0_usize;
+    let step = NR * kc;
+    while jr < nc {
+        let nr_rem = (nc - jr).min(NR);
+        pack_b_micro_6(
+            b,
+            k0,
+            kc,
+            c0 + jr,
+            nr_rem,
+            &mut dst[strip_off..strip_off + step],
+        );
+        jr += NR;
+        strip_off += step;
+    }
+}
+
+/// Pack a single `kc x nr_rem` (`nr_rem <= 6`) fused weighted micro-panel multiplying
+/// `weights[k0 + p] * x[k0 + p, c0..c0 + nr_rem]` on the fly into `dst[..6 * kc]`, avoiding
+/// any `n x p` intermediate `wx` allocation and supporting arbitrary signed weights.
+#[inline]
+pub(crate) fn pack_b_weighted_micro_6(
+    x: MatRef<'_, f64>,
+    weights: &[f64],
+    k0: usize,
+    kc: usize,
+    c0: usize,
+    nr_rem: usize,
+    dst: &mut [f64],
+) {
+    let strip = &mut dst[..NR * kc];
+    let w_slice = &weights[k0..k0 + kc];
+
+    if nr_rem == NR {
+        if x.col_stride() == 1
+            && let Ok(sub) = x.submatrix(k0, c0, kc, NR)
+        {
+            if let Some(flat) = sub.try_as_row_major_slice() {
+                for ((chunk, src6), &w) in strip
+                    .as_chunks_mut::<NR>()
+                    .0
+                    .iter_mut()
+                    .zip(flat.as_chunks::<NR>().0.iter())
+                    .zip(w_slice.iter())
+                {
+                    chunk[0] = w * src6[0];
+                    chunk[1] = w * src6[1];
+                    chunk[2] = w * src6[2];
+                    chunk[3] = w * src6[3];
+                    chunk[4] = w * src6[4];
+                    chunk[5] = w * src6[5];
+                }
+                return;
+            }
+            let mut all_ok = true;
+            for ((p, chunk), &w) in strip
+                .as_chunks_mut::<NR>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .zip(w_slice.iter())
+            {
+                if let Ok(row_v) = sub.row(p)
+                    && let Some(row_s) = row_v.try_as_row_major_slice()
+                {
+                    chunk[0] = w * row_s[0];
+                    chunk[1] = w * row_s[1];
+                    chunk[2] = w * row_s[2];
+                    chunk[3] = w * row_s[3];
+                    chunk[4] = w * row_s[4];
+                    chunk[5] = w * row_s[5];
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                return;
+            }
+        } else if x.row_stride() == 1
+            && let (Ok(v0), Ok(v1), Ok(v2), Ok(v3), Ok(v4), Ok(v5)) = (
+                x.submatrix(k0, c0, kc, 1),
+                x.submatrix(k0, c0 + 1, kc, 1),
+                x.submatrix(k0, c0 + 2, kc, 1),
+                x.submatrix(k0, c0 + 3, kc, 1),
+                x.submatrix(k0, c0 + 4, kc, 1),
+                x.submatrix(k0, c0 + 5, kc, 1),
+            )
+            && let (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5)) = (
+                v0.try_as_col_major_slice(),
+                v1.try_as_col_major_slice(),
+                v2.try_as_col_major_slice(),
+                v3.try_as_col_major_slice(),
+                v4.try_as_col_major_slice(),
+                v5.try_as_col_major_slice(),
+            )
+        {
+            for ((p, chunk), &w) in strip
+                .as_chunks_mut::<NR>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .zip(w_slice.iter())
+            {
+                chunk[0] = w * s0[p];
+                chunk[1] = w * s1[p];
+                chunk[2] = w * s2[p];
+                chunk[3] = w * s3[p];
+                chunk[4] = w * s4[p];
+                chunk[5] = w * s5[p];
+            }
+            return;
+        }
+
+        for ((p, chunk), &w) in strip
+            .as_chunks_mut::<NR>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .zip(w_slice.iter())
+        {
+            let kp = k0 + p;
+            chunk[0] = w * x[(kp, c0)];
+            chunk[1] = w * x[(kp, c0 + 1)];
+            chunk[2] = w * x[(kp, c0 + 2)];
+            chunk[3] = w * x[(kp, c0 + 3)];
+            chunk[4] = w * x[(kp, c0 + 4)];
+            chunk[5] = w * x[(kp, c0 + 5)];
+        }
+        return;
+    }
+
+    for ((p, chunk), &w) in strip
+        .as_chunks_mut::<NR>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .zip(w_slice.iter())
+    {
+        let kp = k0 + p;
+        for (d, slot) in chunk.iter_mut().enumerate() {
+            *slot = if d < nr_rem { w * x[(kp, c0 + d)] } else { 0.0 };
+        }
+    }
+}
+
+/// Pack weighted columns `weights[k0 + p] * x[k0 + p, c0..c0 + nc]` fused on the fly into
+/// contiguous `NR = 6` micro-panels inside `dst[..round_up_nr(nc) * kc]`.
+pub(crate) fn pack_b_weighted_panel(
+    x: MatRef<'_, f64>,
+    weights: &[f64],
+    k0: usize,
+    kc: usize,
+    c0: usize,
+    nc: usize,
+    dst: &mut [f64],
+) {
+    let mut jr = 0_usize;
+    let mut strip_off = 0_usize;
+    let step = NR * kc;
+    while jr < nc {
+        let nr_rem = (nc - jr).min(NR);
+        pack_b_weighted_micro_6(
+            x,
+            weights,
+            k0,
+            kc,
+            c0 + jr,
+            nr_rem,
+            &mut dst[strip_off..strip_off + step],
+        );
+        jr += NR;
+        strip_off += step;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_core::{Mat, MatRef};
+
+    use super::{
+        KC, MC, MR, NC, NR, blis_single_slab_scratch_elems, pack_a_panel, pack_b_panel,
+        pack_b_weighted_panel, packed_a_elems, packed_b_elems,
+    };
+
+    #[test]
+    fn pack_a_and_b_panels_match_exact_elements_and_zero_pad_across_all_layouts() {
+        let (full_m, full_k, full_n) = (23, 19, 21);
+        let a_cm = Mat::from_fn(full_m, full_k, |i, j| ((i * 7 + j * 3) as f64) * 0.25 - 2.0);
+        let a_rm = a_cm.to_row_major();
+        let a_t = a_cm.as_ref().transpose().to_owned_mat();
+
+        // Non-unit strided view (`row_stride = 2, col_stride = 2 * full_m`) to cover fallback.
+        let mut a_strided_buf = vec![0.0_f64; 2 * full_m * 2 * full_k];
+        for j in 0..full_k {
+            for i in 0..full_m {
+                a_strided_buf[i * 2 + j * (2 * full_m)] = a_cm[(i, j)];
+            }
+        }
+        let a_strided =
+            MatRef::from_strided_slice(&a_strided_buf, full_m, full_k, 2, 2 * full_m).unwrap();
+
+        let (r0, mc, k0, kc) = (2, 19, 3, 13);
+        let mut buf_a = vec![f64::NAN; packed_a_elems(mc, kc)];
+        for av in [
+            a_cm.as_ref(),
+            a_rm.as_ref(),
+            a_t.as_ref().transpose(),
+            a_strided,
+        ] {
+            buf_a.fill(f64::NAN);
+            pack_a_panel(av, r0, mc, k0, kc, &mut buf_a);
+            let num_strips = mc.div_ceil(MR);
+            for s in 0..num_strips {
+                for p in 0..kc {
+                    for d in 0..MR {
+                        let got = buf_a[(s * kc + p) * MR + d];
+                        let lr = s * MR + d;
+                        let want = if lr < mc {
+                            a_cm[(r0 + lr, k0 + p)]
+                        } else {
+                            0.0
+                        };
+                        assert_eq!(got.to_bits(), want.to_bits());
+                    }
+                }
+            }
+        }
+
+        let b_cm = Mat::from_fn(full_k, full_n, |i, j| {
+            ((i * 5 + j * 11) as f64) * 0.125 - 1.5
+        });
+        let b_rm = b_cm.to_row_major();
+        let b_t = b_cm.as_ref().transpose().to_owned_mat();
+        let mut b_strided_buf = vec![0.0_f64; 2 * full_k * 2 * full_n];
+        for j in 0..full_n {
+            for i in 0..full_k {
+                b_strided_buf[i * 2 + j * (2 * full_k)] = b_cm[(i, j)];
+            }
+        }
+        let b_strided =
+            MatRef::from_strided_slice(&b_strided_buf, full_k, full_n, 2, 2 * full_k).unwrap();
+
+        let (c0, nc) = (2, 16);
+        let weights: Vec<f64> = (0..full_k).map(|k| (k as f64) * 0.5 - 4.25).collect();
+        let mut buf_b = vec![f64::NAN; packed_b_elems(nc, kc)];
+        let mut buf_bw = vec![f64::NAN; packed_b_elems(nc, kc)];
+
+        for bv in [
+            b_cm.as_ref(),
+            b_rm.as_ref(),
+            b_t.as_ref().transpose(),
+            b_strided,
+        ] {
+            buf_b.fill(f64::NAN);
+            pack_b_panel(bv, k0, kc, c0, nc, &mut buf_b);
+            buf_bw.fill(f64::NAN);
+            pack_b_weighted_panel(bv, &weights, k0, kc, c0, nc, &mut buf_bw);
+
+            let num_strips = nc.div_ceil(NR);
+            for s in 0..num_strips {
+                for p in 0..kc {
+                    let w = weights[k0 + p];
+                    for d in 0..NR {
+                        let got = buf_b[(s * kc + p) * NR + d];
+                        let got_w = buf_bw[(s * kc + p) * NR + d];
+                        let lc = s * NR + d;
+                        let (want, want_w) = if lc < nc {
+                            let val = b_cm[(k0 + p, c0 + lc)];
+                            (val, w * val)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        assert_eq!(got.to_bits(), want.to_bits());
+                        assert_eq!(got_w.to_bits(), want_w.to_bits());
+                    }
+                }
+            }
+        }
+
+        assert_eq!(blis_single_slab_scratch_elems(0, 10, 10), 0);
+        assert_eq!(
+            blis_single_slab_scratch_elems(19, 16, 13),
+            packed_a_elems(19.min(MC), 13.min(KC)) + packed_b_elems(16.min(NC), 13.min(KC))
+        );
+    }
+}

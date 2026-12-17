@@ -84,10 +84,17 @@ fn snapshot() -> AllocSnapshot {
 fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
     const ITERS: usize = if cfg!(miri) { 2 } else { 10 };
 
-    // Use m = 36 > TRSM_NB (= 32 native / 16 Miri) so blocked BLAS-3 TRSM paths run too.
-    let m = 36;
-    let k = 12;
-    let n = 18;
+    // Use m = 72, k = 32, n = 48 (compact under Miri: 24 x 20 x 24) so BOTH blocked BLAS-3 TRSM
+    // (`> TRSM_NB = 32`) AND full BLIS-packed AVX2+FMA panels (`min(m, n, k) > 16`, `m*n*k > 4096`)
+    // execute inside the zero-allocation hot loop alongside small-matrix fast paths.
+    let (m, k, n) = if cfg!(miri) {
+        (24, 20, 24)
+    } else {
+        (72, 32, 48)
+    };
+    let a_small = Mat::from_fn(12, 8, |i, j| ((i + j + 1) as f64) * 0.1 - 0.5);
+    let b_small = Mat::from_fn(8, 10, |i, j| ((i * 2 + j + 1) as f64) * 0.08 - 0.4);
+    let mut c_small = Mat::<f64>::zeros(12, 10);
 
     let a = Mat::from_fn(m, k, |i, j| ((i * 3 + j + 1) as f64) * 0.05 - 0.7);
     let b = Mat::from_fn(k, n, |i, j| ((i + j * 2 + 1) as f64) * 0.04 - 0.5);
@@ -157,6 +164,16 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
 
     // Closure executing every required kernel once.
     let mut run_all = |ws: &mut Workspace| -> f64 {
+        gemm_into(
+            0.0,
+            c_small.as_mut(),
+            1.0,
+            a_small.as_ref(),
+            b_small.as_ref(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
         gemm_into(
             0.0,
             c_cm.as_mut(),
@@ -238,6 +255,7 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
         trsv_rhs.fill(0.5);
 
         c_cm[(0, 0)]
+            + c_small[(0, 0)]
             + syrk_out[(0, 0)]
             + gram_out[(0, 0)]
             + spd_out[(0, 0)]

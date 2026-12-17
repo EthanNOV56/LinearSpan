@@ -162,9 +162,11 @@ fn resolve_par_slabs(m: usize, n: usize, k: usize, par: Par, split_dim: usize) -
 }
 
 /// Compute the 64-byte aligned workspace byte budget needed by `gemm_dispatch_with_frame`
-/// for dimensions `(m, n, k)` under parallelism policy `par`.
+/// for dimensions `(m, n, k)` under parallelism policy `par` (covering both BLIS SIMD panels
+/// and the pure-safe scalar fallback).
 pub(crate) fn gemm_workspace_bytes(m: usize, n: usize, k: usize, par: Par) -> Result<usize> {
-    let per_slab = single_slab_scratch_elems(m, n, k);
+    let per_slab = single_slab_scratch_elems(m, n, k)
+        .max(crate::simd::simd_single_slab_scratch_elems(m, n, k));
     if per_slab == 0 {
         return Ok(0);
     }
