@@ -10,7 +10,8 @@ publish = false
 description = "Benchmark and differential oracle runner for LinearSpan"
 
 [dependencies]
-linearspan.workspace = true
+linearspan = { workspace = true, features = ["rayon"] }
+faer = { version = "0.23", default-features = false, features = ["std", "linalg", "sparse-linalg", "rayon"] }
 
 [lints]
 workspace = true

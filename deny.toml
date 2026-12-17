@@ -32,13 +32,16 @@ allow = [
 multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
+skip-tree = [
+    { crate = "faer", reason = "Benchmark-only baseline quarantined inside unpublished linearspan-bench." },
+]
 deny = [
     { name = "blas-src", reason = "LinearSpan is 100% pure Rust with zero system BLAS/LAPACK FFI." },
     { name = "lapack-src", reason = "LinearSpan is 100% pure Rust with zero system BLAS/LAPACK FFI." },
     { name = "openblas-src", reason = "LinearSpan is 100% pure Rust with zero system BLAS/LAPACK FFI." },
     { name = "ndarray-linalg", reason = "LinearSpan forbids C/Fortran BLAS/LAPACK bindings." },
     { name = "nalgebra", reason = "LinearSpan is an independent pure-Rust linalg engine." },
-    { name = "num-complex", reason = "LinearSpan uses zero-dep Complex64 for real-EVD conjugate pairs." },
+    { name = "num-complex", wrappers = ["faer", "faer-traits", "gemm", "gemm-common", "gemm-c32", "gemm-c64", "gemm-f32", "gemm-f64", "nano-gemm", "nano-gemm-c32", "nano-gemm-c64", "pulp"], reason = "LinearSpan publishable crates use zero-dep Complex64; num-complex is permitted only inside benchmark-only faer." },
 ]
 
 [sources]

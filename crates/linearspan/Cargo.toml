@@ -17,6 +17,8 @@ default = ["dense", "sparse", "simd"]
 dense = ["dep:linearspan-dense"]
 sparse = ["dep:linearspan-sparse"]
 simd = ["linearspan-blas/simd", "linearspan-dense?/simd", "linearspan-sparse?/simd"]
+rayon = ["linearspan-core/rayon", "linearspan-blas/rayon", "linearspan-dense?/rayon"]
+serde = ["linearspan-core/serde"]
 
 [dependencies]
 linearspan-core.workspace = true

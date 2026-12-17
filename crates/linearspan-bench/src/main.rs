@@ -1,7 +1,19 @@
 //! Benchmark and differential oracle CLI harness for LinearSpan.
+//!
+//! Usage:
+//! - `cargo run --release -p linearspan-bench` (or `--smoke`): quick smoke check (< 1s)
+//! - `cargo run --release -p linearspan-bench -- --oracles`: full NIST StRD & `faer 0.23` oracle suite
+//! - `cargo run --release -p linearspan-bench -- --bench`: full 4-regime `--release` benchmark suite
+//! - `cargo run --release -p linearspan-bench -- --all`: run both `--oracles` and `--bench`
 
 #![forbid(unsafe_code)]
 
+mod bench;
+mod data;
+mod nist;
+mod oracles;
+
+use std::env;
 use std::process::ExitCode;
 
 #[allow(
@@ -9,14 +21,87 @@ use std::process::ExitCode;
     clippy::print_stderr,
     reason = "CLI benchmark harness writes human-readable diagnostics to stdout/stderr"
 )]
-fn main() -> ExitCode {
+fn run_smoke() -> Result<bool, String> {
+    println!("=== LinearSpan Smoke Check ===");
     let a = [3.0_f64, -4.0];
     let b = [4.0_f64, 3.0];
     let norm = linearspan::l2_norm(&a);
-    match linearspan::blas::dot(&a, &b) {
-        Ok(dp) => {
-            println!("linearspan-bench smoke: l2_norm={norm}, dot={dp}");
-            ExitCode::SUCCESS
+    let dp = linearspan::blas::dot(&a, &b).map_err(|e| format!("dot failed: {e}"))?;
+    println!("  [PASS] Core/BLAS sanity: l2_norm={norm}, dot={dp}");
+    let nist_ok = nist::run_nist_smoke()?;
+    let faer_ok = oracles::run_faer_smoke()?;
+    Ok(nist_ok && faer_ok)
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI benchmark harness writes human-readable diagnostics to stdout/stderr"
+)]
+fn run_oracles() -> Result<bool, String> {
+    let nist_reports = nist::run_nist_suite()?;
+    let faer_reports = oracles::run_faer_oracle_suite()?;
+    let nist_pass = nist_reports.iter().filter(|r| r.passed).count();
+    let faer_pass = faer_reports.iter().filter(|r| r.passed).count();
+    let all_ok = nist_pass == nist_reports.len() && faer_pass == faer_reports.len();
+    println!(
+        "\nOracle Summary: NIST StRD {nist_pass}/{}, faer 0.23 differential {faer_pass}/{} -> {}",
+        nist_reports.len(),
+        faer_reports.len(),
+        if all_ok { "ALL PASS" } else { "FAILED" }
+    );
+    Ok(all_ok)
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI benchmark harness writes human-readable diagnostics to stdout/stderr"
+)]
+fn print_usage() {
+    println!("Usage: linearspan-bench [--smoke | --oracles | --bench | --all | --help]");
+    println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
+    println!(
+        "  --oracles           : Full 6-dataset NIST StRD + 13 faer 0.23 differential oracles"
+    );
+    println!("  --bench             : Full 4-regime timing & GFLOP/s comparison vs faer 0.23");
+    println!("  --all               : Run --oracles followed by --bench");
+}
+
+#[allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI benchmark harness writes human-readable diagnostics to stdout/stderr"
+)]
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mode = args.first().map(String::as_str).unwrap_or("--smoke");
+
+    let outcome = match mode {
+        "--help" | "-h" => {
+            print_usage();
+            Ok(true)
+        }
+        "--smoke" => run_smoke(),
+        "--oracles" => run_oracles(),
+        "--bench" => bench::run_bench_suite().map(|()| true),
+        "--all" => match run_oracles() {
+            Ok(true) => bench::run_bench_suite().map(|()| true),
+            Ok(false) => Ok(false),
+            Err(err) => Err(err),
+        },
+        other => {
+            eprintln!("Unknown argument: {other}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match outcome {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!("linearspan-bench: one or more verification checks failed");
+            ExitCode::FAILURE
         }
         Err(err) => {
             eprintln!("linearspan-bench error: {err}");
