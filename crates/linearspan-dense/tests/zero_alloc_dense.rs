@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use linearspan_blas::gemm;
 use linearspan_core::{Col, Mat, Par, Workspace};
 use linearspan_dense::{
-    Cholesky, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu, SmallQr, WeightedMgsBasis,
-    khatri_rao_into, kronecker_into, solve_discrete_lyapunov_into,
+    Cholesky, ColPivQr, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu, SmallQr,
+    WeightedMgsBasis, khatri_rao_into, kronecker_into, solve_discrete_lyapunov_into,
 };
 
 struct CountingAllocator;
@@ -120,6 +120,17 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     let mut qr_out = Col::<f64>::zeros(p_qr);
     let small_qr_owned = SmallQr::factor(qr_a.as_ref(), SmallQr::DEFAULT_RANK_TOL).unwrap();
 
+    // 3b. ColPivQr blocked + column-equilibrated factorizations & reusable output buffers.
+    let colpiv_qr = ColPivQr::factor_equilibrated(qr_a.as_ref()).unwrap();
+    let qr_b_mat = Mat::from_fn(m_qr, 3, |i, c| qr_b[i] * ((c + 1) as f64) * 0.4);
+    let mut qr_out_mat = Mat::<f64>::zeros(p_qr, 3);
+    let mut qr_pinv_out = Mat::<f64>::zeros(p_qr, p_qr);
+    let mut qr_hat_out = vec![0.0_f64; m_qr];
+    let qr_bil_l: Vec<f64> = (0..p_qr).map(|j| (j as f64 + 1.0) * 0.5).collect();
+    let qr_bil_r: Vec<f64> = (0..p_qr).map(|j| ((j + 2) as f64).cos()).collect();
+    let qr_contrasts = Mat::from_fn(p_qr, 2, |i, c| ((i + c + 1) as f64) * 0.25);
+    let mut qr_contrasts_out = Mat::<f64>::zeros(m_qr, 2);
+
     // 4. WeightedMgsBasis projection.
     let mgs_w: Vec<f64> = (0..m_qr).map(|i| 1.0 + (i % 5) as f64 * 0.2).collect();
     let mgs_basis = WeightedMgsBasis::build(
@@ -226,6 +237,37 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
             .solve_ls_into_from_factor(qr_b.as_ref(), qr_out.as_mut(), ws)
             .unwrap();
         acc += qr_out[1];
+
+        // ColPivQr zero-alloc solve_ls_into, solve_ls_mat_into, xtx_pinv_into, hat_diag_into,
+        // solve_xtx_inv_bilinear_with_ws, and solve_x_xtx_inv_contrasts_with_ws.
+        colpiv_qr
+            .solve_ls_into(qr_b.as_ref(), qr_out.as_mut(), ws)
+            .unwrap();
+        acc += qr_out[0];
+        colpiv_qr
+            .solve_ls_mat_into(qr_b_mat.as_ref(), qr_out_mat.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += qr_out_mat[(0, 0)];
+        colpiv_qr
+            .xtx_pinv_into(qr_pinv_out.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += qr_pinv_out[(0, 0)];
+        colpiv_qr
+            .hat_diag_into(&mut qr_hat_out, Par::Seq, ws)
+            .unwrap();
+        acc += qr_hat_out[0];
+        acc += colpiv_qr
+            .solve_xtx_inv_bilinear_with_ws(&qr_bil_l, &qr_bil_r, ws)
+            .unwrap();
+        colpiv_qr
+            .solve_x_xtx_inv_contrasts_with_ws(
+                qr_contrasts.as_ref(),
+                qr_contrasts_out.as_mut(),
+                Par::Seq,
+                ws,
+            )
+            .unwrap();
+        acc += qr_contrasts_out[(0, 0)];
 
         // WeightedMgsBasis zero-alloc in-place residual projection.
         mgs_y.copy_from_slice(qr_b.as_slice());

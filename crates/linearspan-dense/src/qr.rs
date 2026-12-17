@@ -1,0 +1,603 @@
+//! Rank-revealing column-pivoted Householder QR factorization ([`ColPivQr`]) with an automatic
+//! blocked BLAS-3 compact-WY unpivoted fast path, Drmač–Bujanović column-norm downdating, exact
+//! power-of-two column equilibration, bitwise-symmetric $(X^\top X)^+$, $O(m r^2)$ compact-WY
+//! leverage diagonal (`hat_diag`), and condition-preserving contrast score projections.
+
+mod factor;
+mod solve;
+
+use linearspan_blas::{axpy, dot};
+use linearspan_core::{Mat, MatRef, Par, Result, auto_factor_par};
+
+/// Block size for BLAS-3 compact-WY Householder panels in [`ColPivQr`].
+#[cfg(not(miri))]
+const QR_NB: usize = 48;
+#[cfg(miri)]
+const QR_NB: usize = 16;
+
+/// Default relative rank threshold $\max(m, p) \cdot \varepsilon_{\text{mach}}$.
+#[inline]
+fn default_rel_tol(nrows: usize, ncols: usize) -> f64 {
+    (nrows.max(ncols) as f64) * f64::EPSILON
+}
+
+/// Apply single Householder reflector $H = I - \tau v v^\top$ ($v_0 = 1$, tail in `v_tail`) in
+/// place to `x` (`x.len() == v_tail.len() + 1`).
+#[inline]
+fn apply_householder_to_slice(tau: f64, v_tail: &[f64], x: &mut [f64]) -> Result<()> {
+    if tau == 0.0 || x.is_empty() {
+        return Ok(());
+    }
+    let Some((x0, x_tail)) = x.split_first_mut() else {
+        return Ok(());
+    };
+    let dot_tail = dot(v_tail, x_tail)?;
+    let coeff = tau * (*x0 + dot_tail);
+    *x0 -= coeff;
+    if !x_tail.is_empty() {
+        axpy(-coeff, v_tail, x_tail)?;
+    }
+    Ok(())
+}
+
+/// Rank-revealing QR factorization ($A \Pi = Q R$) with an automatic blocked BLAS-3 compact-WY
+/// fast path, Drmač–Bujanović column-norm downdating, and optional exact power-of-two column
+/// equilibration.
+///
+/// - When $m \ge p$, attempts blocked BLAS-3 unpivoted QR (`nb = 48`) first and accepts it iff
+///   every diagonal entry $|R_{ii}|$ is finite and satisfies
+///   $\min_i |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max_i |R_{ii}|$.
+/// - Whenever $m < p$, rank deficiency, zero columns, or ill-conditioning is detected, executes
+///   full column-pivoted Householder QR with Drmač–Bujanović cancellation-guarded norm downdates.
+/// - Rank-deficient least-squares systems (`solve_ls`, `solve_ls_mat`) follow the basic pivoted
+///   solution convention (setting the $p - r$ dependent columns to `0.0`, matching LINPACK
+///   `dqrdc2` and R `lm.fit`).
+#[derive(Debug, Clone)]
+pub struct ColPivQr {
+    /// Column-major `m x p` factor storing scaled upper-triangular `\tilde{R}` on/above diagonal
+    /// and unit-lower-trapezoidal Householder reflector tails strictly below diagonal.
+    qr: Mat<f64>,
+    /// Clean `k x p` (`k = min(m, p)`) upper-triangular factor `R` (strict lower triangle zeroed).
+    r_mat: Mat<f64>,
+    /// Compact-WY block upper-triangular `T` factors of shape `(QR_NB.min(k)) x k`.
+    t_factors: Mat<f64>,
+    /// Householder scalar factors `\tau_0, ..., \tau_{k-1}`.
+    taus: Vec<f64>,
+    /// Forward column permutation `\pi`: column `j` of pivoted `A \Pi` is column `col_perm[j]` of `A`.
+    col_perm: Vec<usize>,
+    /// Per-column power-of-two scaling exponents `c_j` (`A[:, j] = 2^{c_j} \tilde{A}[:, j]`).
+    col_exps: Vec<i32>,
+    /// Whether per-column power-of-two equilibration (`factor_equilibrated*`) was requested.
+    equilibrated: bool,
+    nrows: usize,
+    ncols: usize,
+    rank: usize,
+    effective_tol: f64,
+}
+
+impl ColPivQr {
+    /// Factor `a` ($m \times p$) with default relative rank tolerance
+    /// $\max(m, p) \cdot \varepsilon_{\text{mach}}$ and automatic parallelism dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`linearspan_core::Error::InvalidInput`] if `a` is empty,
+    /// [`linearspan_core::Error::NonFiniteInput`] if `a` contains non-finite values, or
+    /// [`linearspan_core::Error::AllocationFailed`] / [`linearspan_core::Error::NumericalInstability`].
+    pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
+        let tol_rel = default_rel_tol(a.nrows(), a.ncols());
+        Self::factor_with_tol_and_par(a, tol_rel, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Factor `a` ($m \times p$) with an explicit relative rank tolerance `tol_rel`
+    /// ($\tau_{\text{eff}} = \text{tol\_rel} \cdot \max_i |R_{ii}|$) and automatic parallelism.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`linearspan_core::Error::InvalidInput`] if `a` is empty or `tol_rel < 0.0`,
+    /// [`linearspan_core::Error::NonFiniteInput`] if `a` or `tol_rel` contains non-finite values,
+    /// or [`linearspan_core::Error::AllocationFailed`] / [`linearspan_core::Error::NumericalInstability`].
+    pub fn factor_with_tol(a: MatRef<'_, f64>, tol_rel: f64) -> Result<Self> {
+        Self::factor_with_tol_and_par(a, tol_rel, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Factor `a` ($m \times p$) with default relative rank tolerance and explicit parallelism
+    /// policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`linearspan_core::Error::InvalidInput`] if `a` is empty,
+    /// [`linearspan_core::Error::NonFiniteInput`] if `a` contains non-finite values, or
+    /// [`linearspan_core::Error::AllocationFailed`] / [`linearspan_core::Error::NumericalInstability`].
+    pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        let tol_rel = default_rel_tol(a.nrows(), a.ncols());
+        Self::factor_with_tol_and_par(a, tol_rel, par)
+    }
+
+    /// Factor `a` ($m \times p$) with explicit relative rank tolerance `tol_rel` and explicit
+    /// parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`linearspan_core::Error::InvalidInput`] if `a` is empty or `tol_rel < 0.0`,
+    /// [`linearspan_core::Error::NonFiniteInput`] if `a` or `tol_rel` contains non-finite values,
+    /// or [`linearspan_core::Error::AllocationFailed`] / [`linearspan_core::Error::NumericalInstability`].
+    pub fn factor_with_tol_and_par(a: MatRef<'_, f64>, tol_rel: f64, par: Par) -> Result<Self> {
+        Self::factor_impl(a, tol_rel, par, false)
+    }
+
+    /// Factor `a` ($m \times p$) with exact power-of-two column equilibration
+    /// ($D = \operatorname{diag}(2^{c_0}, \dots, 2^{c_{p-1}})$, zero mantissa rounding),
+    /// making rank detection invariant to arbitrary column unit disparities (`1e-308..1e308`) and
+    /// automatically unscaling all downstream solves, $(X^\top X)^+$, and contrast projections.
+    ///
+    /// Zero-norm columns retain unit scale ($2^0 = 1$) so rank-deficient and rank-0 design
+    /// matrices factor cleanly without division by zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`linearspan_core::Error::InvalidInput`] if `a` is empty,
+    /// [`linearspan_core::Error::NonFiniteInput`] if `a` contains non-finite values, or
+    /// [`linearspan_core::Error::AllocationFailed`] / [`linearspan_core::Error::NumericalInstability`].
+    pub fn factor_equilibrated(a: MatRef<'_, f64>) -> Result<Self> {
+        let tol_rel = default_rel_tol(a.nrows(), a.ncols());
+        Self::factor_equilibrated_with_tol_and_par(
+            a,
+            tol_rel,
+            auto_factor_par(a.nrows(), a.ncols()),
+        )
+    }
+
+    /// Factor `a` ($m \times p$) with exact power-of-two column equilibration and explicit
+    /// relative rank tolerance `tol_rel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`linearspan_core::Error::InvalidInput`] if `a` is empty or `tol_rel < 0.0`,
+    /// [`linearspan_core::Error::NonFiniteInput`] if `a` or `tol_rel` contains non-finite values,
+    /// or [`linearspan_core::Error::AllocationFailed`] / [`linearspan_core::Error::NumericalInstability`].
+    pub fn factor_equilibrated_with_tol(a: MatRef<'_, f64>, tol_rel: f64) -> Result<Self> {
+        Self::factor_equilibrated_with_tol_and_par(
+            a,
+            tol_rel,
+            auto_factor_par(a.nrows(), a.ncols()),
+        )
+    }
+
+    /// Factor `a` ($m \times p$) with exact power-of-two column equilibration, explicit relative
+    /// rank tolerance `tol_rel`, and explicit parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`linearspan_core::Error::InvalidInput`] if `a` is empty or `tol_rel < 0.0`,
+    /// [`linearspan_core::Error::NonFiniteInput`] if `a` or `tol_rel` contains non-finite values,
+    /// or [`linearspan_core::Error::AllocationFailed`] / [`linearspan_core::Error::NumericalInstability`].
+    pub fn factor_equilibrated_with_tol_and_par(
+        a: MatRef<'_, f64>,
+        tol_rel: f64,
+        par: Par,
+    ) -> Result<Self> {
+        Self::factor_impl(a, tol_rel, par, true)
+    }
+
+    /// Number of rows $m$ of the factored matrix.
+    #[inline]
+    #[must_use]
+    pub const fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    /// Number of columns $p$ of the factored matrix.
+    #[inline]
+    #[must_use]
+    pub const fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    /// Numerical rank $r \le \min(m, p)$ determined from the diagonal of $R$.
+    #[inline]
+    #[must_use]
+    pub const fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Returns `true` iff `self.rank() == self.nrows().min(self.ncols())`.
+    #[inline]
+    #[must_use]
+    pub const fn is_full_rank(&self) -> bool {
+        let min_dim = if self.nrows < self.ncols {
+            self.nrows
+        } else {
+            self.ncols
+        };
+        self.rank == min_dim
+    }
+
+    /// Effective absolute diagonal threshold applied to $|R_{ii}|$ for rank detection.
+    #[inline]
+    #[must_use]
+    pub const fn tolerance(&self) -> f64 {
+        self.effective_tol
+    }
+
+    /// Returns `true` if constructed via [`Self::factor_equilibrated`] (or its `_with_*` variants).
+    #[inline]
+    #[must_use]
+    pub const fn is_equilibrated(&self) -> bool {
+        self.equilibrated
+    }
+
+    /// Column pivot permutation $\pi$: `pivot_order()[j]` is the original column index placed at
+    /// pivoted position `j`.
+    #[inline]
+    #[must_use]
+    pub fn pivot_order(&self) -> &[usize] {
+        &self.col_perm
+    }
+
+    /// Original column indices of the `rank()` linearly independent columns selected by pivoting.
+    #[inline]
+    #[must_use]
+    pub fn independent_columns(&self) -> &[usize] {
+        &self.col_perm[..self.rank]
+    }
+
+    /// Clean $\min(m, p) \times p$ upper-triangular factor $R$ (strict lower triangle zeroed).
+    ///
+    /// For [`Self::factor_equilibrated`], returns the column-equilibrated upper-triangular factor
+    /// $\tilde{R}$ satisfying $(A D^{-1}) \Pi = Q \tilde{R}$ where $D = \operatorname{diag}(2^{c_j})$
+    /// is given by [`Self::col_scale_exponents`].
+    #[inline]
+    #[must_use]
+    pub fn r_factor(&self) -> MatRef<'_, f64> {
+        self.r_mat.as_ref()
+    }
+
+    /// Per-column power-of-two scaling exponents $c_j$ satisfying $A_{:, j} = 2^{c_j} \tilde{A}_{:, j}$.
+    #[inline]
+    #[must_use]
+    pub fn col_scale_exponents(&self) -> &[i32] {
+        &self.col_exps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_blas::{gemm, gemv};
+    use linearspan_core::{Col, Error, Mat, Par, Workspace, frobenius_norm, l2_norm};
+
+    use super::ColPivQr;
+
+    #[test]
+    fn blocked_fast_path_and_pivoted_path_match_on_well_conditioned_tall_design() {
+        let m = 130;
+        let p = 56; // > QR_NB (48) so multi-block compact-WY runs
+        let x = Mat::from_fn(m, p, |i, j| {
+            let t = (i as f64 + 0.5) / (m as f64);
+            let freq = (j + 1) as f64;
+            (freq * t * core::f64::consts::PI).cos()
+                + if i == j { 2.5 } else { 0.0 }
+                + 0.05 * (((i * 7 + j * 13) % 19) as f64 - 9.0)
+        });
+        let true_beta = Col::from_fn(p, |j| ((j as f64) * 0.37).sin() - 0.25);
+        let y_clean_vec = gemv(x.as_ref(), true_beta.as_slice()).unwrap();
+        let y = Col::from_fn(m, |i| y_clean_vec[i] + 1e-3 * ((i as f64) * 0.9).cos());
+
+        let qr_blk = ColPivQr::factor_with_par(x.as_ref(), Par::Seq).unwrap();
+        assert_eq!(qr_blk.rank(), p);
+        assert!(qr_blk.is_full_rank());
+        assert_eq!(qr_blk.pivot_order(), &(0..p).collect::<Vec<_>>()[..]);
+
+        // tol_rel = 0.095 -> 10 * tol_rel = 0.95 forces full column-pivoted QR on the exact same matrix.
+        let qr_piv = ColPivQr::factor_with_tol(x.as_ref(), 0.095).unwrap();
+        assert_eq!(qr_piv.rank(), p);
+
+        let b_blk = qr_blk.solve_ls(y.as_ref()).unwrap();
+        let b_piv = qr_piv.solve_ls(y.as_ref()).unwrap();
+        let diff: Vec<f64> = b_blk
+            .as_slice()
+            .iter()
+            .zip(b_piv.as_slice().iter())
+            .map(|(a, b)| a - b)
+            .collect();
+        assert!(
+            l2_norm(&diff) <= 1e-12 * l2_norm(b_blk.as_slice()),
+            "blocked vs pivoted LS diff = {:e}",
+            l2_norm(&diff)
+        );
+
+        let b_wide = Mat::from_fn(m, 10, |i, c| y[i] * (c as f64 + 1.0) * 0.3 + (i % 5) as f64);
+        let sol_wide_blk = qr_blk.solve_ls_mat(b_wide.as_ref()).unwrap();
+        let sol_wide_piv = qr_piv.solve_ls_mat(b_wide.to_row_major().as_ref()).unwrap();
+        for c in 0..10 {
+            for j in 0..p {
+                assert!((sol_wide_blk[(j, c)] - sol_wide_piv[(j, c)]).abs() <= 1e-11);
+            }
+        }
+
+        let h_blk = qr_blk.hat_diag().unwrap();
+        let h_piv = qr_piv.hat_diag().unwrap();
+        let mut h_ws = vec![0.0_f64; m];
+        let mut ws = Workspace::new();
+        qr_blk.hat_diag_into(&mut h_ws, Par::Seq, &mut ws).unwrap();
+        let xtx_inv = qr_blk.xtx_pinv().unwrap();
+        let x_xtx_inv = gemm(x.as_ref(), xtx_inv.as_ref(), Par::Seq).unwrap();
+        let hat_full = gemm(x_xtx_inv.as_ref(), x.as_ref().transpose(), Par::Seq).unwrap();
+        let h_sum: f64 = h_blk.iter().sum();
+        assert!((h_sum - p as f64).abs() <= 1e-11);
+        for i in 0..m {
+            assert!((h_blk[i] - hat_full[(i, i)]).abs() <= 1e-12);
+            assert!((h_blk[i] - h_piv[i]).abs() <= 1e-12);
+            assert!((h_blk[i] - h_ws[i]).abs() <= 1e-14);
+        }
+
+        let pinv_piv = qr_piv.xtx_pinv().unwrap();
+        for j in 0..p {
+            for i in 0..p {
+                assert_eq!(xtx_inv[(i, j)].to_bits(), xtx_inv[(j, i)].to_bits());
+                assert_eq!(pinv_piv[(i, j)].to_bits(), pinv_piv[(j, i)].to_bits());
+                assert!((xtx_inv[(i, j)] - pinv_piv[(i, j)]).abs() <= 1e-11);
+            }
+        }
+
+        let r_inv_t = qr_piv.r_inv_transpose().unwrap();
+        let mtm = gemm(r_inv_t.as_ref().transpose(), r_inv_t.as_ref(), Par::Seq).unwrap();
+        for j in 0..p {
+            for i in 0..p {
+                assert!((mtm[(i, j)] - xtx_inv[(i, j)]).abs() <= 1e-11);
+            }
+        }
+
+        let left: Vec<f64> = (0..p).map(|j| ((j + 1) as f64) * 0.2 - 1.5).collect();
+        let right: Vec<f64> = (0..p).map(|j| ((j * 3 + 2) as f64).cos()).collect();
+        let bil = qr_piv.solve_xtx_inv_bilinear(&left, &right).unwrap();
+        let xtx_inv_r = gemv(xtx_inv.as_ref(), &right).unwrap();
+        let bil_ref: f64 = left.iter().zip(xtx_inv_r.iter()).map(|(a, b)| a * b).sum();
+        assert!((bil - bil_ref).abs() <= 1e-11 * bil_ref.abs().max(1.0));
+
+        let contrasts = Mat::from_fn(p, 4, |i, c| ((i * 5 + c * 3 + 1) as f64).sin());
+        let mut z_out = Mat::<f64>::zeros(m, 4);
+        qr_piv
+            .solve_x_xtx_inv_contrasts(contrasts.as_ref(), z_out.as_mut())
+            .unwrap();
+        let z_ref = gemm(x_xtx_inv.as_ref(), contrasts.as_ref(), Par::Seq).unwrap();
+        for c in 0..4 {
+            let z_single = qr_piv
+                .solve_x_xtx_inv_contrast(&(0..p).map(|r| contrasts[(r, c)]).collect::<Vec<_>>())
+                .unwrap();
+            for i in 0..m {
+                assert!((z_out[(i, c)] - z_ref[(i, c)]).abs() <= 1e-11);
+                assert!((z_single[i] - z_out[(i, c)]).abs() <= 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn rank_deficient_collinear_rank_zero_and_underdetermined_contracts() {
+        let m = 12;
+        let x_col = Mat::from_fn(m, 4, |i, j| {
+            let c0 = 1.0;
+            let c2 = (i as f64 - 5.5) * 0.4;
+            match j {
+                0 => c0,
+                1 => 0.0,
+                2 => c2,
+                3 => 2.0 * c0 - 3.0 * c2,
+                _ => 0.0,
+            }
+        });
+        let y = Col::from_fn(m, |i| 4.0 - 1.5 * (i as f64 - 5.5) * 0.4);
+        let qr = ColPivQr::factor(x_col.as_ref()).unwrap();
+        assert_eq!(qr.rank(), 2);
+        assert!(!qr.is_full_rank());
+        assert_eq!(qr.independent_columns().len(), 2);
+
+        let beta = qr.solve_ls(y.as_ref()).unwrap();
+        let dep_cols = &qr.pivot_order()[2..];
+        for &dc in dep_cols {
+            assert_eq!(beta[dc], 0.0);
+        }
+        let fitted = gemv(x_col.as_ref(), beta.as_slice()).unwrap();
+        for i in 0..m {
+            assert!((fitted[i] - y[i]).abs() <= 1e-12);
+        }
+
+        let pinv = qr.xtx_pinv().unwrap();
+        for j in 0..4 {
+            for i in 0..4 {
+                assert_eq!(pinv[(i, j)].to_bits(), pinv[(j, i)].to_bits());
+            }
+        }
+        let xp = gemm(x_col.as_ref(), pinv.as_ref(), Par::Seq).unwrap();
+        let hat = gemm(xp.as_ref(), x_col.as_ref().transpose(), Par::Seq).unwrap();
+        let h_diag = qr.hat_diag().unwrap();
+        for i in 0..m {
+            assert!((h_diag[i] - hat[(i, i)]).abs() <= 1e-12);
+        }
+
+        assert!(matches!(
+            qr.r_inv_transpose(),
+            Err(Error::SingularMatrix { .. })
+        ));
+        assert!(matches!(
+            qr.solve_xtx_inv_bilinear(&[1.0; 4], &[1.0; 4]),
+            Err(Error::SingularMatrix { .. })
+        ));
+        assert!(matches!(
+            qr.solve_x_xtx_inv_contrast(&[1.0; 4]),
+            Err(Error::SingularMatrix { .. })
+        ));
+
+        let zero_mat = Mat::<f64>::zeros(7, 3);
+        let qr_zero = ColPivQr::factor(zero_mat.as_ref()).unwrap();
+        assert_eq!(qr_zero.rank(), 0);
+        assert!(!qr_zero.is_full_rank());
+        assert_eq!(qr_zero.hat_diag().unwrap(), vec![0.0; 7]);
+        let sol_z = qr_zero
+            .solve_ls(Col::from_slice(&[1.0; 7]).as_ref())
+            .unwrap();
+        assert_eq!(sol_z.as_slice(), &[0.0; 3]);
+        let pinv_z = qr_zero.xtx_pinv().unwrap();
+        assert_eq!(frobenius_norm(pinv_z.as_ref()).unwrap(), 0.0);
+
+        let a_under = Mat::from_fn(4, 7, |i, j| {
+            ((i * 5 + j * 3 + 1) as f64).sin() + if i == j { 2.0 } else { 0.0 }
+        });
+        let b_under = Col::from_slice(&[1.2, -0.7, 2.3, 0.5]);
+        let qr_under = ColPivQr::factor(a_under.as_ref()).unwrap();
+        assert_eq!(qr_under.rank(), 4);
+        assert!(qr_under.is_full_rank());
+        let x_under = qr_under.solve_ls(b_under.as_ref()).unwrap();
+        let nonzeros = x_under.as_slice().iter().filter(|&&v| v != 0.0).count();
+        assert!(nonzeros <= 4);
+        let ax = gemv(a_under.as_ref(), x_under.as_slice()).unwrap();
+        for i in 0..4 {
+            assert!((ax[i] - b_under[i]).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn lauchli_hilbert_equilibrated_extreme_scales_and_fail_closed_underflow() {
+        let p_l = 6;
+        let mu = 1e-7_f64;
+        let lauchli = Mat::from_fn(p_l + 1, p_l, |i, j| {
+            if i == 0 {
+                1.0
+            } else if i - 1 == j {
+                mu
+            } else {
+                0.0
+            }
+        });
+        let true_x = Col::from_fn(p_l, |j| (j + 1) as f64);
+        let b_l = gemv(lauchli.as_ref(), true_x.as_slice()).unwrap();
+        let qr_l = ColPivQr::factor(lauchli.as_ref()).unwrap();
+        assert_eq!(qr_l.rank(), p_l);
+        let sol_l = qr_l.solve_ls(b_l.as_ref()).unwrap();
+        for j in 0..p_l {
+            assert!(
+                (sol_l[j] - true_x[j]).abs() <= 1e-8 * true_x[j],
+                "Lauchli mismatch at {j}: got {} expected {}",
+                sol_l[j],
+                true_x[j]
+            );
+        }
+
+        let n_h = 7;
+        let hilb = Mat::from_fn(n_h, n_h, |i, j| 1.0 / ((i + j + 1) as f64));
+        let x_h = Col::from_slice(&[1.0; 7]);
+        let b_h = gemv(hilb.as_ref(), x_h.as_slice()).unwrap();
+        let qr_h = ColPivQr::factor(hilb.as_ref()).unwrap();
+        let sol_h = qr_h.solve_ls(b_h.as_ref()).unwrap();
+        for j in 0..n_h {
+            assert!((sol_h[j] - 1.0).abs() <= 1e-7);
+        }
+
+        let mixed = Mat::from_row_major_slice(
+            &[
+                1e-300, 1.0, 1e300, //
+                2e-300, -1.0, 1e300, //
+                -1e-300, 2.0, 3e300, //
+                3e-300, 0.5, -2e300,
+            ],
+            4,
+            3,
+        )
+        .unwrap();
+        let true_beta_mix = [2e300_f64, -3.5_f64, 1.25e-300_f64];
+        let y_mix = Col::from_fn(4, |i| {
+            mixed[(i, 0)] * true_beta_mix[0]
+                + mixed[(i, 1)] * true_beta_mix[1]
+                + mixed[(i, 2)] * true_beta_mix[2]
+        });
+        let qr_eq = ColPivQr::factor_equilibrated(mixed.as_ref()).unwrap();
+        assert_eq!(qr_eq.rank(), 3);
+        assert!(qr_eq.is_equilibrated());
+        let sol_mix = qr_eq.solve_ls(y_mix.as_ref()).unwrap();
+        for j in 0..3 {
+            assert!(
+                (sol_mix[j] - true_beta_mix[j]).abs() <= 1e-13 * true_beta_mix[j].abs(),
+                "equilibrated mixed-scale col {j}: got {:e} expected {:e}",
+                sol_mix[j],
+                true_beta_mix[j]
+            );
+        }
+
+        let min_sub = f64::from_bits(1);
+        let sub_grid = [[1.0_f64, 0.0], [1.0, 1.0], [2.0, -1.0], [1.0, 2.0]];
+        let a_sub = Mat::from_fn(4, 2, |i, j| sub_grid[i][j] * min_sub);
+        let b_sub = Col::from_fn(4, |i| (2.0 * sub_grid[i][0] - sub_grid[i][1]) * min_sub);
+        let qr_sub = ColPivQr::factor(a_sub.as_ref()).unwrap();
+        assert_eq!(qr_sub.rank(), 2);
+        let sol_sub = qr_sub.solve_ls(b_sub.as_ref()).unwrap();
+        assert!((sol_sub[0] - 2.0).abs() <= 1e-13);
+        assert!((sol_sub[1] + 1.0).abs() <= 1e-13);
+        let h_sub = qr_sub.hat_diag().unwrap();
+        assert!((h_sub.iter().sum::<f64>() - 2.0).abs() <= 1e-13);
+
+        let base_4x2 = [[1.0_f64, 0.0], [1.0, 1.0], [1.0, -1.0], [1.0, 0.5]];
+        for scale in [1e-300_f64, 1e300, 1e308] {
+            let a_ext = Mat::from_fn(4, 2, |i, j| base_4x2[i][j] * scale);
+            let b_ext = Col::from_fn(4, |i| 0.5 * (base_4x2[i][0] - base_4x2[i][1]) * scale);
+            let qr_ext = ColPivQr::factor(a_ext.as_ref()).unwrap();
+            assert_eq!(qr_ext.rank(), 2);
+            let sol_ext = qr_ext.solve_ls(b_ext.as_ref()).unwrap();
+            assert!((sol_ext[0] - 0.5).abs() <= 1e-13);
+            assert!((sol_ext[1] + 0.5).abs() <= 1e-13);
+            let h_ext = qr_ext.hat_diag().unwrap();
+            assert!((h_ext.iter().sum::<f64>() - 2.0).abs() <= 1e-13);
+        }
+
+        let a_huge = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e300], 2, 2).unwrap();
+        let b_tiny = Col::from_slice(&[1e-300, -1e-300]);
+        let qr_huge = ColPivQr::factor(a_huge.as_ref()).unwrap();
+        assert!(matches!(
+            qr_huge.solve_ls(b_tiny.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            qr_huge.xtx_pinv(),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            qr_huge.solve_xtx_inv_bilinear(&[1.0, 0.0], &[1.0, 0.0]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            qr_huge.solve_x_xtx_inv_contrast(&[1e-100, 0.0]),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        let wampler_x = Mat::from_fn(21, 6, |i, j| (i as f64).powi(j as i32));
+        let wampler_y = Col::from_fn(21, |i| (0..6).map(|j| (i as f64).powi(j)).sum());
+        let qr_wamp = ColPivQr::factor_equilibrated(wampler_x.to_row_major().as_ref()).unwrap();
+        let beta_wamp = qr_wamp.solve_ls(wampler_y.as_ref()).unwrap();
+        for j in 0..6 {
+            assert!(
+                (beta_wamp[j] - 1.0).abs() <= 1e-9,
+                "NIST Wampler1 col {j}: got {} expected 1.0",
+                beta_wamp[j]
+            );
+        }
+
+        let big_p2 = crate::pow2_f64(1020);
+        let a_span = Mat::from_row_major_slice(&[min_sub, 0.0, 0.0, big_p2], 2, 2).unwrap();
+        let b_span = Col::from_slice(&[min_sub, big_p2]);
+        let qr_span = ColPivQr::factor_equilibrated(a_span.as_ref()).unwrap();
+        let sol_span = qr_span.solve_ls(b_span.as_ref()).unwrap();
+        assert_eq!(sol_span.as_slice(), &[1.0, 1.0]);
+
+        let a_part = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1.0], 2, 2).unwrap();
+        let qr_part = ColPivQr::factor_equilibrated(a_part.as_ref()).unwrap();
+        let sol_part = qr_part
+            .solve_ls(Col::from_slice(&[1e-100, 1.0]).as_ref())
+            .unwrap();
+        assert_eq!(sol_part.as_slice(), &[0.0, 1.0]);
+
+        let qr_id2 = ColPivQr::factor(Mat::identity(2, 2).as_ref()).unwrap();
+        let tiny_1070 = crate::scale_by_pow2_exp(1.0, -1070);
+        let wide_vec = [tiny_1070, 1024.0];
+        let bil_wide = qr_id2.solve_xtx_inv_bilinear(&wide_vec, &wide_vec).unwrap();
+        assert_eq!(bil_wide, 1_048_576.0);
+    }
+}
