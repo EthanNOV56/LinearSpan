@@ -1,7 +1,9 @@
 //! Thin Singular Value Decomposition ($A = U \Sigma V^\top$, [`ThinSvd`]) with built-in exact
 //! power-of-two equilibration, tall-skinny / wide blocked compact-WY QR pre-reduction, blocked
-//! Golub–Kahan Householder bidiagonalization (`dgebrd` + `dlabrd`), and Demmel–Kahan zero-shift
-//! implicit QR iteration (`bidiag_svd_qr`, `dbdsqr`-equivalent).
+//! Golub–Kahan Householder bidiagonalization (`dgebrd` + `dlabrd`), Demmel–Kahan zero-shift
+//! implicit QR iteration (`bidiag_svd_qr`, `dbdsqr`-equivalent, $\min(m, n) < 128$), and
+//! Gu–Eisenstat Divide-and-Conquer bidiagonal SVD (`bidiag_svd_dc`, `dbdsdc`-equivalent,
+//! $\min(m, n) \ge 128$).
 //!
 //! - **Extreme-scale power-of-two equilibration:** Inputs spanning IEEE-754 subnormals
 //!   (`f64::from_bits(1)`) through `1e308` are pre-shifted by an exact power of two (`0`-ULP
@@ -11,12 +13,14 @@
 //!   $n \ge 1.6 m$ via transpose duality), reduces to an $n \times n$ (or $m \times m$) upper
 //!   triangle $R$ via blocked BLAS-3 compact-WY QR before bidiagonalization and multiplies
 //!   $U = Q_1 U_R$ without materializing $m \times m$ $Q$.
-//! - **Wave-3 D&C seam:** Exposes `pub(crate)` `bidiag_svd_qr` for Wave-3 Divide-and-Conquer
-//!   Bidiagonal SVD (`min(m, n) >= 128`) base cases and differential oracle checks.
+//! - **Automatic two-wave bidiagonal dispatch:** Dispatches $\min(m, n) < 128$ (and D&C leaf
+//!   subproblems $k \le 32$) to `bidiag_svd_qr` and $\min(m, n) \ge 128$ to `bidiag_svd_dc`.
 
 mod bidiag;
+mod dc;
 mod qr_iter;
 
+pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
 pub(crate) use qr_iter::bidiag_svd_qr;
 
 use linearspan_blas::{dot, gemv_into, gemv_t_into};
@@ -147,9 +151,20 @@ fn factor_tall_bidiag_direct(
     )?;
 
     // Zero-copy RowMajor view `v.transpose_mut()` represents `V^T` (`n x n`), so `bidiag_svd_qr`
-    // updates both `u` (`ColMajor`) and `vt` (`RowMajor`) along unit-stride slices and leaves `v`
+    // and `bidiag_svd_dc` update both `u` (`ColMajor`) and `vt` (`RowMajor`) cleanly and leave `v`
     // directly in `ColMajor` `V` storage!
-    bidiag_svd_qr(&mut d, &mut e, u.as_mut(), v.as_mut().transpose_mut())?;
+    if n >= SVD_DC_THRESHOLD {
+        bidiag_svd_dc(
+            &mut d,
+            &mut e,
+            u.as_mut(),
+            v.as_mut().transpose_mut(),
+            par,
+            ws,
+        )?;
+    } else {
+        bidiag_svd_qr(&mut d, &mut e, u.as_mut(), v.as_mut().transpose_mut())?;
+    }
     Ok((u, d, v))
 }
 
@@ -181,7 +196,11 @@ fn factor_tall_equilibrated(
         ws,
     )?;
 
-    let inner_par = auto_factor_par(n, n);
+    let inner_par = match par {
+        Par::Seq | Par::Threads(0 | 1) => Par::Seq,
+        Par::Auto => auto_factor_par(n, n),
+        Par::Threads(t) => Par::Threads(t),
+    };
     let (u_r, s, v) = factor_tall_bidiag_direct(r_mat, inner_par, ws)?;
     let u = apply_qr_prereduce_q(work.as_ref(), t_factors.as_ref(), u_r.as_ref(), par, ws)?;
     Ok((u, s, v))

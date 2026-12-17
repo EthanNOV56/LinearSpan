@@ -72,7 +72,7 @@ fn wilkinson_shift(d0: f64, e0: f64, d1: f64) -> f64 {
 /// Scale-free overflow- and underflow-proof componentwise relative deflation check used before
 /// local subblock equilibration (`|e_i| <= eps * sqrt(|d_i|) * sqrt(|d_{i+1}|)`).
 #[inline]
-fn is_deflated_scale_free(di: f64, ei: f64, di1: f64) -> bool {
+pub(super) fn is_deflated_scale_free(di: f64, ei: f64, di1: f64) -> bool {
     let aei = ei.abs();
     aei == 0.0 || aei <= f64::EPSILON * (di.abs().sqrt() * di1.abs().sqrt())
 }

@@ -8,19 +8,22 @@
 //!   mantissa preservation) prior to overflow-safe symmetrization $\frac{1}{2}(A + A^\top)$ and
 //!   rescaled afterward, failing closed with [`Error::NumericalInstability`] if any true
 //!   eigenvalue overflows `f64::MAX`.
-//! - **Wave-1 solver & Wave-3 D&C seam:** Reduces symmetric matrices via blocked BLAS-2/3
-//!   Householder tridiagonalization (`dsytrd` + `dlatrd`, `nb = 32`) and backward compact-WY
-//!   orthogonal accumulation (`dorgtr`), then converges the tridiagonal system via implicit
-//!   symmetric QR/QL with Wilkinson shifts (`tridiag_eig_qr`, `dsteqr`-equivalent), exposed as a
-//!   `pub(crate)` seam for Wave-3 Cuppen Divide-and-Conquer (`n >= 128`).
+//! - **Two-wave tridiagonal EVD (`n < 128` QR / `n >= 128` Cuppen D&C):** Reduces symmetric
+//!   matrices via blocked BLAS-2/3 Householder tridiagonalization (`dsytrd` + `dlatrd`, `nb = 32`)
+//!   and backward compact-WY orthogonal accumulation (`dorgtr`), then dispatches $n < 128$ to
+//!   implicit symmetric QR/QL with Wilkinson shifts (`tridiag_eig_qr`, `dsteqr`-equivalent) and
+//!   $n \ge 128$ to Cuppen Divide-and-Conquer with Gu–Eisenstat Löwner eigenvector reconstruction
+//!   and half-block BLAS-3 GEMM (`tridiag_eig_dc`, `dstedc`-equivalent).
 //! - **Fast SPD certificate in `nearest_psd*`:** Combines an $O(n^2)$ rounding-safe Gershgorin
 //!   lower bound and an $O(n^3 / 6)$ shifted [`crate::Cholesky`] SPD certificate inside
 //!   [`Workspace`] so already-feasible covariance matrices bypass eigendecomposition completely
 //!   with zero eigenvector roundoff and strictly `0` heap allocations after warm-up.
 
+mod dc;
 mod qr_iter;
 mod tridiag;
 
+pub(crate) use dc::{SYMEIG_DC_THRESHOLD, tridiag_eig_dc};
 pub(crate) use qr_iter::tridiag_eig_qr;
 
 use linearspan_blas::{axpy, dot, symmetrize_in_place, syrk_into};
@@ -318,7 +321,11 @@ impl SymEig {
 
         tridiag_reduce_in_place(work.as_mut(), &mut d, &mut e, &mut taus, par, &mut ws)?;
         accumulate_tridiag_q_in_place(work.as_ref(), &taus, q.as_mut(), par, &mut ws)?;
-        tridiag_eig_qr(&mut d, &mut e, q.as_mut())?;
+        if n >= SYMEIG_DC_THRESHOLD {
+            tridiag_eig_dc(&mut d, &mut e, q.as_mut(), par, &mut ws)?;
+        } else {
+            tridiag_eig_qr(&mut d, &mut e, q.as_mut())?;
+        }
 
         if global_shift != 0 {
             for lam in &mut d {

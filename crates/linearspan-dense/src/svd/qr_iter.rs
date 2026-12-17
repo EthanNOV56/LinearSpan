@@ -649,7 +649,7 @@ pub(crate) fn bidiag_svd_qr(
             let mut sminoa = mu;
             for j in cur_lo..cur_hi {
                 let aej = e[j].abs();
-                if aej <= (f64::EPSILON * mu).max(f64::from_bits(1)) {
+                if aej <= (8.0 * f64::EPSILON * mu).max(f64::from_bits(1)) {
                     e[j] = 0.0;
                     deflated_any = true;
                     break;
@@ -666,7 +666,7 @@ pub(crate) fn bidiag_svd_qr(
             sminoa = sminoa.min(lam);
             for j in (cur_lo..cur_hi).rev() {
                 let aej = e[j].abs();
-                if aej <= (f64::EPSILON * lam).max(f64::from_bits(1)) {
+                if aej <= (8.0 * f64::EPSILON * lam).max(f64::from_bits(1)) {
                     e[j] = 0.0;
                     deflated_any = true;
                     break;
