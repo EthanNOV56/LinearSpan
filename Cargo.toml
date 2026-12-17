@@ -1,0 +1,90 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/linearspan-core",
+    "crates/linearspan-blas",
+    "crates/linearspan-dense",
+    "crates/linearspan-sparse",
+    "crates/linearspan",
+    "crates/linearspan-bench",
+]
+default-members = [
+    "crates/linearspan-core",
+    "crates/linearspan-blas",
+    "crates/linearspan-dense",
+    "crates/linearspan-sparse",
+    "crates/linearspan",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/EthanNOV56/LinearSpan"
+keywords = ["linear-algebra", "matrix", "blas", "lapack", "numerics"]
+categories = ["mathematics", "science", "algorithms"]
+
+[workspace.dependencies]
+# Internal workspace crates
+linearspan-core = { path = "crates/linearspan-core", version = "0.1.0" }
+linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.0" }
+linearspan-dense = { path = "crates/linearspan-dense", version = "0.1.0" }
+linearspan-sparse = { path = "crates/linearspan-sparse", version = "0.1.0" }
+linearspan = { path = "crates/linearspan", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "deny"
+unused_crate_dependencies = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+dead_code = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unused_mut = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+unused_self = "deny"
+allow_attributes_without_reason = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+get_unwrap = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+exit = "deny"
+lossy_float_literal = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+mem_forget = "deny"
+neg_cmp_op_on_partial_ord = "deny"
+drop_non_drop = "deny"
+unnecessary_unwrap = "deny"
+fallible_impl_from = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+
+[profile.profiling]
+inherits = "release"
+debug = 1
+strip = false
+
+[profile.bench]
+inherits = "release"

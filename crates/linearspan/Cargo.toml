@@ -1,0 +1,28 @@
+[package]
+name = "linearspan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/linearspan"
+readme = "README.md"
+description = "Pure-Rust numerical linear algebra workspace with zero-copy dual-layout views, BLAS, dense/sparse solvers, and exact scalar numerics"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["dense", "sparse", "simd"]
+dense = ["dep:linearspan-dense"]
+sparse = ["dep:linearspan-sparse"]
+simd = ["linearspan-blas/simd", "linearspan-dense?/simd", "linearspan-sparse?/simd"]
+
+[dependencies]
+linearspan-core.workspace = true
+linearspan-blas.workspace = true
+linearspan-dense = { workspace = true, optional = true }
+linearspan-sparse = { workspace = true, optional = true }
+
+[lints]
+workspace = true

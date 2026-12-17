@@ -1,0 +1,21 @@
+[package]
+name = "linearspan-dense"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/linearspan-dense"
+description = "Safe pure-Rust dense matrix decompositions, eigensolvers, and matrix equations for LinearSpan"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["simd"]
+simd = []
+
+[dependencies]
+
+[lints]
+workspace = true

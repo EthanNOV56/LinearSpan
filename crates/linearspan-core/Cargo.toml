@@ -1,0 +1,17 @@
+[package]
+name = "linearspan-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/linearspan-core"
+description = "Core matrix vocabulary, zero-copy strided views, aligned scratch arenas, and exact scalar numerics for LinearSpan"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

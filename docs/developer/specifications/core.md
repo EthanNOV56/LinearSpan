@@ -1,0 +1,34 @@
+# Specification: `linearspan-core` (Layer 0)
+
+- **Layer:** L0 (`zero_workspace_deps`, `no_build_rs`, zero mandatory external deps)
+- **Safety:** `#![deny(unsafe_code)]`; scoped `#[allow(unsafe_code, reason = "...")]` permitted **only** in allowlisted `src/arena/aligned_vec.rs` (Miri strict-provenance gated).
+- **Optional features (all default OFF):**
+  - `rayon` — enables `Par::Auto` / `Par::Threads` Rayon dispatch with outer-Rayon nesting detection.
+  - `serde` — enables validated `Serialize`/`Deserialize` on `Mat<f64>`.
+
+---
+
+## 1. Caller-First API Surface
+
+| Module / Type | Contract & Key Methods | Concrete Downstream Callers |
+| :--- | :--- | :--- |
+| `error::{Error, Result}` | Non-panicking typed errors (`InvalidInput`, `DimensionMismatch`, `NonFiniteInput`, `SingularMatrix`, `NotPositiveDefinite`, `ConvergenceFailure`, `NumericalInstability`, `AllocationFailed`). | All crates; `so-linalg` (`SoError` mapping), `alfars-risk`/`book`/`expr`, `arborsum-core` (`ArborError` mapping). |
+| `scalar::{Float, Complex64}` | Sealed `Float` (`f32`, `f64`); zero-dep `Complex64 { re, im }` with Smith overflow-safe division & `hypot` modulus. | `arborsum-core/src/dataset/views.rs` (`FloatElement`), `so-tsa/src/var.rs` (companion eigenvalues). |
+| `layout::Layout` | `Layout::{ColMajor, RowMajor}`. | `so-linalg/src/view.rs`, `alfars-risk`, `alfars-expr`, `arborsum-core`. |
+| `par::{Par, ParallelExecutor, auto_gemm_par, auto_factor_par}` | `Par::{Seq, Auto, Threads(usize)}`; outer-Rayon guard (`in_outer_rayon_worker()`); `u128` FLOP thresholds; 1-method `ParallelExecutor` hook (`par_for_each_chunk`) for custom pools without `rayon`. | `so-linalg/src/lib.rs`, `alfars-risk/src/spectral.rs` (`Par::Seq`), `arborsum-core/src/parallel/pool.rs`. |
+| `arena::{AlignedVec, Workspace}` | `AlignedVec<T, const ALIGN: usize = 64>` with fallible `try_with_capacity` / `try_zeroed` / `try_reserve` (strict provenance); reusable 64B-aligned bump `Workspace` with `preallocate`, `reset`, and typed slice checkout (`0` allocs in hot loops). | `arborsum-core/src/arena/aligned_vec.rs`, `alfars-expr/src/numerics/qr.rs`, `alfars-book/src/erc.rs`, `so-optim`, `so-bayes`. |
+| `mat::{MatRef, MatMut, Mat}` | Non-layout-generic strided views (`nrows`, `ncols`, `row_stride`, `col_stride`; `MatRef: Send + Sync`, `MatMut: Send`). Zero-copy `from_col_major_slice`, `from_row_major_slice`, `from_strided_slice`, `transpose()`, `submatrix()`, `subrows()`, `subcols()`, `row()`, `col()`, `try_as_col_major_slice()`, `try_as_row_major_slice()`. Dual-layout owned `Mat<T>`: defaults to 64B-aligned `ColMajor` (`zeros`, `from_fn`, `identity`), plus zero-copy `RowMajor` (`zeros_row_major`, `from_row_major_vec`, `into_vec`). | `so-linalg` + 18 `so-*` crates, `so-py/src/numpy_bridge.rs`, `alfars-risk`, `alfars-expr` (optional `ndarray::Array2` replacement), `arborsum-core/src/dataset/views.rs`. |
+| `vec::{ColRef, ColMut, Col}` | Lightweight 1D vector views/owned column compatible with `&[T]` slices (`from_slice`, `as_slice`, `iter`). | `so-formula`, `so-survival`, `so-linalg` (`col_ref_from_slice`, `col_to_vec`). |
+| `validate` | `validate_finite_slice`, `validate_finite_mat` (deterministic earliest linear offset), `validate_non_empty_mat`, `validate_square_mat`, `check_slice_shape` (overflow-safe `checked_mul`). | All `so-linalg` solvers, `alfars-risk`, `alfars-book`, `arborsum-core/src/tree/predict.rs`. |
+| `norm::{l2_norm, exact_pow2_scale, frobenius_norm}` | Exact pow2 scale (normals + subnormals, 0-ULP mantissa preservation); overflow/underflow-safe `l2_norm` with Neumaier + exact boundary `TwoProd` verification near `f64::MAX`; strided/unit-stride `frobenius_norm`. | `linearspan` root compatibility, 15 files across `so-dev` & `alfars-risk/src/spectral.rs` (`exact_pow2_scale`), `so-linalg/src/view.rs`. |
+| `exact::{two_sum, dd_add_with_err, neumaier_sum, ExactAccumulator}` | Knuth `two_sum`, 106-bit double-double add with error bound, fast Neumaier sum with automatic 2176-bit (34-limb/sign) fixed-point `ExactAccumulator` fallback on cancellation/overflow (single RNE round). | `so-linalg/src/group.rs`, `so-linalg/src/decomp.rs`, `so-infer`, `so-reg`, `so-stats`. |
+| `serde` (optional feature) | Canonical `(nrows, ncols, layout, data)` or row-major finite-validated serialization for `Mat<f64>`. | Replaces 6+ duplicated `mod serde_mat` adapters across `so-reg`, `so-tsa`, `so-multivar`, `so-panel`, `so-survival`, `so-bayes`. |
+
+---
+
+## 2. Verification Requirements
+
+1. **Miri strict provenance:** `MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib` passes 100%, covering `AlignedVec` (including zero-sized, realloc, alignment 64/128, drop), `Workspace` (nested scopes, alignment padding, reuse), and strided `MatRef`/`MatMut` split-borrows.
+2. **Zero-alloc hot loop:** `CountingAllocator` integration test confirms strictly `0` allocations after `Workspace` warm-up.
+3. **Numerical edge cases:** `l2_norm`, `exact_pow2_scale`, `two_sum`, `dd_add_with_err`, `neumaier_sum`, and `ExactAccumulator` verified on `[]`, `±0.0`, `f64::from_bits(1)` (min subnormal), `f64::MAX` boundary pairs, `[2^60, 1.0, -2^60]` catastrophic cancellation, `±Inf`, and `NaN`.
+4. **MSRV 1.88:** Compiles cleanly with `cargo +1.88 check -p linearspan-core --all-targets`.

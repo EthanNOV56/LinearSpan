@@ -1,0 +1,21 @@
+[package]
+name = "linearspan-sparse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/linearspan-sparse"
+description = "Safe pure-Rust sparse CSC/CSR, AMD ordering, sparse Cholesky, PCG, and banded SPD solvers for LinearSpan"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["simd"]
+simd = []
+
+[dependencies]
+
+[lints]
+workspace = true

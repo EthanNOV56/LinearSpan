@@ -1,0 +1,98 @@
+# Workspace policy guard configuration for `tools/check_policy.py`.
+# Standard checks (rustfmt, clippy, cargo-deny, miri) run via justfile and CI.
+# This file enforces workspace-specific DAG, unsafe isolation, lint ratchet,
+# structural hygiene, and OSS cleanliness invariants.
+
+[architecture]
+# 4-layer pure-Rust linear algebra DAG:
+#   L0: core   -> vocabulary types, strided views, aligned scratch, exact scalar numerics
+#   L1: blas   -> BLAS-1/2/3, Householder/Givens, quarantined SIMD microkernels
+#   L2: solver -> independent `#![forbid(unsafe_code)]` siblings (`linearspan-dense`, `linearspan-sparse`)
+#   L3: facade -> `#![forbid(unsafe_code)]` umbrella crate (`linearspan`) & non-published `linearspan-bench`
+no_build_rs = [
+    "linearspan-core",
+    "linearspan-blas",
+    "linearspan-dense",
+    "linearspan-sparse",
+    "linearspan",
+    "linearspan-bench",
+]
+zero_workspace_deps = ["linearspan-core"]
+independent_siblings = [
+    ["linearspan-dense", "linearspan-sparse"],
+]
+# Third-party linalg engines are strictly forbidden in all publishable crates.
+# Only `linearspan-bench` (publish = false) may depend on `faer` / `ndarray` for baseline comparisons.
+forbidden_prod_deps = [
+    "faer",
+    "nalgebra",
+    "ndarray",
+    "ndarray-linalg",
+    "blas-src",
+    "lapack-src",
+    "openblas-src",
+    "num-complex",
+    "statrs",
+    "thiserror",
+]
+bench_only_crates = ["linearspan-bench"]
+
+[architecture.tier_ranks]
+core = 0
+blas = 1
+solver = 2
+facade = 3
+
+[architecture.tiers]
+linearspan-core = "core"
+linearspan-blas = "blas"
+linearspan-dense = "solver"
+linearspan-sparse = "solver"
+linearspan = "facade"
+linearspan-bench = "facade"
+
+[architecture.heavy_deps]
+# Benchmark baselines remain strictly quarantined inside `linearspan-bench`.
+faer = ["linearspan-bench"]
+ndarray = ["linearspan-bench"]
+criterion = ["linearspan-bench"]
+
+[unsafe_audit]
+forbid_crates = [
+    "crates/linearspan-dense/src/lib.rs",
+    "crates/linearspan-sparse/src/lib.rs",
+    "crates/linearspan/src/lib.rs",
+    "crates/linearspan-bench/src/main.rs",
+]
+
+# Explicitly audited `unsafe` allowlist (currently empty at scaffold baseline).
+# Future Wave 0 / Wave 1 additions must register exact files here with a concise proof scope
+# and pass Miri (`-Zmiri-strict-provenance` + AVX2) + scalar oracle differential parity:
+# - "crates/linearspan-core/src/arena/aligned_vec.rs"
+# - "crates/linearspan-blas/src/simd/x86_avx2.rs"
+[unsafe_audit.allowed_files]
+
+[strict_lint_ratchet]
+required_lints = [
+    "unreachable_pub",
+    "unused_crate_dependencies",
+    "clippy::expect_used",
+    "clippy::unwrap_used",
+    "clippy::print_stdout",
+    "clippy::print_stderr",
+    "clippy::unused_self",
+    "clippy::allow_attributes_without_reason",
+]
+crates = [
+    "crates/linearspan-core/src/lib.rs",
+    "crates/linearspan-blas/src/lib.rs",
+    "crates/linearspan-dense/src/lib.rs",
+    "crates/linearspan-sparse/src/lib.rs",
+    "crates/linearspan/src/lib.rs",
+]
+
+[structural_hygiene]
+# Permanent Rust 2024 module & file granularity invariants:
+# zero `mod.rs`, zero `#[path = ...]`, zero production `pub use *`,
+# zero single-file subdirectories, and bounded production LOC per file.
+max_prod_loc = 1550

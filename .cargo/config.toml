@@ -1,0 +1,8 @@
+# Portable workspace build settings for LinearSpan.
+# Machine-local compiler caches (sccache) and fast linkers (lld/mold)
+# belong in ~/.cargo/config.toml so CI and fresh checkouts remain portable.
+
+[build]
+# Cap default parallelism to avoid OOM/swap thrashing during parallel workspace builds.
+# Override via CARGO_BUILD_JOBS when more RAM is available.
+jobs = 4

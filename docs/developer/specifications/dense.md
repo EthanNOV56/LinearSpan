@@ -1,0 +1,76 @@
+# Specification: `linearspan-dense` (Layer 2 — Independent Sibling)
+
+- **Layer:** L2 (depends strictly on `linearspan-core` and `linearspan-blas`; independent of `linearspan-sparse`; `no_build_rs`).
+- **Safety:** Permanently **`#![forbid(unsafe_code)]`**.
+- **Design contract:** All solvers validate non-empty shapes and finite entries up front, return typed `Error` diagnostics, provide both ergonomic allocating methods and zero-alloc `Workspace` / `*_into` / `*_in_place` methods, and preserve exact bitwise symmetry on symmetric outputs.
+
+---
+
+## 1. Core Decompositions & Solvers
+
+### 1.1 Cholesky (`cholesky.rs`) — SPD $A = L L^\top$
+- **Algorithms:** Unblocked panel (`nb = 32..64`) + BLAS-3 right-looking blocked Cholesky (`syrk` + `trsm`); automatic small-matrix fast path (`n <= 32`) with zero heap allocation via `Workspace`.
+- **Operations:**
+  - `Cholesky::factor(a)` / `factor_with_par(a, par)` / `factor_in_place(a_mut, par, ws)`
+  - `solve(b)` / `solve_mat(b)` / `solve_into(...)`
+  - `solve_lower(b)` / `solve_lower_mat(b)` ($L X = B$)
+  - `solve_upper_t(b)` / `solve_upper_t_mat(b)` ($L^\top X = B$ — eliminates handwritten loops in `so-multivar` & `so-tsa`)
+  - `inverse()` (bitwise-symmetrized), `log_det()` ($2 \sum \ln L_{ii}$), `lower_factor()`
+  - `EquilibratedCholesky::factor(a)` (exact power-of-two diagonal equilibration $D C D$ + optional condition/jitter policy — replaces 7 duplicated wrappers across `so-tsa`, `so-panel`, `so-multivar`, `so-reg`, `so-survival`, `so-bayes`).
+- **Callers:** 14 `so-*` crates, `alfars-risk/src/spectral.rs` (SPD fast path), `alfars-book/src/erc.rs` (Spinu Newton), future `arborsum` linear leaves.
+
+### 1.2 Partial-Pivoting LU (`lu.rs`) — $P A = L U$
+- **Algorithms:** Blocked right-looking LU with partial row pivoting (`trsm` + `gemm`), singularity threshold $\min |U_{ii}| \le n \varepsilon_{\text{mach}} \max |U_{ii}|$, exact permutation cycle parity sign, optional power-of-two row/col equilibration (`EquilibratedLu`).
+- **Operations:** `factor`, `factor_with_par`, `factor_in_place`, `solve`, `solve_mat`, `solve_into`, `inverse`, `det`, `log_abs_det` (`(sign, log_abs)` matching `numpy.linalg.slogdet`).
+- **Callers:** 10 `so-*` crates, `solve_discrete_sylvester` fallback, `woodbury_update`, `so-tsa`, `so-panel`.
+
+### 1.3 Rank-Revealing, Blocked, Small-Batch & Incremental QR (`qr.rs`)
+- **Blocked + Column-Pivoted QR (`ColPivQr`, `carbon-high`):**
+  - Attempts blocked BLAS-3 unpivoted QR (compact WY Householder) when $m \ge p$ and accepts iff all $|R_{ii}|$ are finite and $\min |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max |R_{ii}|$; otherwise runs full column-pivoted QR ($A \Pi = Q R$) with column-norm downdating + exact recomputation on cancellation (Drmač–Bujanović guard).
+  - Operations: `rank()`, `is_full_rank()`, `tolerance()`, `pivot_order()`, `independent_columns()`, `solve_ls` / `solve_ls_mat` (LINPACK `dqrdc2` / R `lm.fit` basic pivoted solution with dependent cols = `0.0`), `xtx_pinv` ($\Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ without forming $X^\top X$), `hat_diag` ($O(mr^2)$ via block Householder apply), `r_inv_transpose` ($R^{-\top}\Pi^\top$), `solve_xtx_inv_bilinear` (Neumaier-summed), `solve_x_xtx_inv_contrast`, `solve_x_xtx_inv_contrasts` (multi-RHS into `MatMut`).
+  - Optional power-of-two column equilibration (`factor_equilibrated`) eliminating 5× duplicated wrappers in `so-dev`.
+- **Small-Batch Zero-Alloc Householder QR (`SmallQr`):**
+  - Dedicated zero-heap-allocation column-equilibrated Householder QR with strict fail-closed rank threshold (`|R[j,j]| <= tol * max_diag * sqrt(n)`) directly targeting `alfars-expr/src/numerics/qr.rs` ($10^5\text{--}10^6$ solves/panel) and `arborsum` linear leaves.
+- **Thin Orthonormal Basis & Two-Pass Weighted MGS (`orthonormal_basis`, `weighted_mgs_project`):**
+  - Replaces `so-multivar/src/utils.rs::orthonormal_basis` (randomized PCA) and `alfars-expr/src/kernels/cs/neutralize.rs::FwlRowBasis` / `cs_neutralize_f64`.
+- **Incremental Givens-QR Row Push (`GivensQrState`):**
+  - $O(p^2)$ in-place row update and two-stack $R$-merge replacing `so-reg/src/linear.rs` rolling/recursive OLS helpers.
+
+### 1.4 Thin & Divide-and-Conquer SVD (`svd.rs`) — $A = U \Sigma V^\top$
+- **Built-in extreme-scale equilibration:** Exact power-of-two scaling whenever $\max |A_{ij}| \notin [10^{-100}, 10^{100}]$, verifying rescaled singular values remain finite.
+- **Two-wave MVP implementation:**
+  - **Wave 1 (`inherit` + `carbon-high` audit):** Blocked Golub–Kahan Householder bidiagonalization (with QR pre-reduction when $m \ge 1.6 n$ or $n \ge 1.6 m$ for fast tall-skinny SVD!) + Demmel–Kahan zero-shift implicit QR iteration.
+  - **Wave 2 (`carbon-high`, before MVP closeout):** Divide-and-Conquer bidiagonal SVD (secular equation solver + deflation + Gu–Eisenstat orthogonality) dispatched automatically for $\min(m, n) \ge 128$, differentially verified against Wave 1 QR and SciPy/LAPACK.
+- **Operations:** `factor_thin`, `factor_thin_with_par`, `u()`, `v()`, `singular_values()` (non-increasing $\ge 0$), `rank(tol)`, `condition_number()`, `solve_ls(b, tol)` (min-$\ell_2$-norm), `pinv(tol)` (Moore–Penrose).
+- **Callers:** 12 `so-*` crates, `alfars-risk/src/styles/pure_portfolios.rs`.
+
+### 1.5 Symmetric & Generalized Symmetric-Definite EVD (`symeig.rs`)
+- **Built-in exact power-of-two equilibration** (for $\max |A_{ij}| \notin [10^{-150}, 10^{150}]$ — eliminates manual scaling in `alfars-risk/src/spectral.rs` and `so-optim/src/proximal.rs`) + explicit symmetrization $\frac{1}{2}(A + A^\top)$. Eigenvalues sorted ascending ($\lambda_0 \le \dots \le \lambda_{n-1}$).
+- **Two-wave MVP implementation:**
+  - **Wave 1:** Blocked Householder tridiagonalization (`dsytrd`-style BLAS-2/3 panel reduction) + implicit symmetric QR with Wilkinson shift.
+  - **Wave 2 (`carbon-high`, before MVP closeout):** Cuppen Divide-and-Conquer (`dsyevd`) with deflation and Gu–Eisenstat Löwner orthogonal eigenvector reconstruction for $n \ge 128$, differentially verified against Wave 1 QR and SciPy/LAPACK.
+- **Spectral utilities:**
+  - `nearest_psd(min_eig)` with fast $O(n^3/6)$ Gershgorin + Cholesky SPD certificate shortcut (replaces `alfars-risk/src/spectral.rs::project_psd_in_place`!),
+  - `sqrt_psd()` ($A^{1/2}$), `inv_sqrt_psd(tol)` ($A^{-1/2}$ / $(I - H_{gg})^{+1/2}$), `psd_pinv_with_rank(tol)`, `effective_rank()` (Roy–Vetterli entropy) and `participation_ratio()`.
+- **Generalized Symmetric-Definite EVD (`GenSymEig::factor(a, b)` for $A v = \lambda B v$, $B \succ 0$):**
+  - Cholesky congruence reduction $M = L_B^{-1} A L_B^{-\top}$ -> `SymEig` -> back-transform $V = L_B^{-\top} U$ via `solve_upper_t_mat`. Replaces 4 manual reductions across `so-tsa` (Johansen VECM), `so-multivar` (MANOVA/LDA), and `so-panel` (LIML/Cragg–Donald/KP).
+
+### 1.6 Real Nonsymmetric Eigenvalues & Real Schur Form (`schur.rs`, `carbon-high`)
+- **Algorithm:** Exact power-of-two balancing/scaling + Householder reduction to Upper Hessenberg + Francis implicit double-shift QR iteration with Wilkinson exceptional shifts, producing quasi-upper-triangular Real Schur $A = Z T Z^\top$ and `Vec<Complex64>` eigenvalues.
+- **Callers:** Replaces 250-line handwritten `real_matrix_eigenvalues` in `so-tsa/src/utils.rs` (VAR companion stability checks).
+
+### 1.7 Matrix Equations & Products (`matrix_eq.rs`)
+- `kronecker(a, b)` ($A \otimes B$) and `khatri_rao(a, b)` ($A \odot B$)
+- `solve_discrete_lyapunov(a, q)` ($X = A X A^\top + Q$, zero-alloc Smith quadratic doubling, bitwise-symmetrized for symmetric $Q$)
+- `solve_discrete_sylvester(a, b, c)` ($X - A X B = C$, norm-balanced Smith doubling with Kronecker LU fallback for $mn \le 512$)
+- `woodbury_update(a_inv, u, c_inv, v)` ($(A + U C V)^{-1}$)
+- **Callers:** `so-linalg/src/matrix_eq.rs`, `so-tsa/src/{statespace,arima,var}.rs`, `so-dist/src/multivariate.rs`, `so-py/src/linalg.rs`.
+
+---
+
+## 2. Verification & Accuracy Gates
+
+- Relative backward/forward residual `<= 1e-12 * kappa(A)` vs. SciPy/LAPACK (`scipy.linalg.{cholesky, lu, qr, svd, eigh, eig, solve_discrete_lyapunov, solve_discrete_sylvester}`).
+- Certified 10–12 digit agreement on NIST StRD datasets (`Longley`, `Filip`, `Wampler`, `Norris`, `Pontius`).
+- Extreme-scale tests across `1e-300..1e200` and subnormals (`f64::from_bits(1)`), rank-0 / exact-zero-column / all-identical / ill-conditioned Hilbert & Lauchli matrices.
+- Wave 2 D&C SymEig and D&C SVD verified against both Wave 1 QR and SciPy/LAPACK including clustered/repeated eigenvalues ($\|U^\top U - I\|_F \le 10^{-13}$, $\|A - U \Lambda U^\top\|_F / \|A\|_F \le 10^{-13}$).

@@ -1,0 +1,81 @@
+# LinearSpan workspace task runner (Linux / macOS / Windows).
+
+set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
+
+export CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "4")
+export RAYON_NUM_THREADS := env_var_or_default("RAYON_NUM_THREADS", "4")
+
+python := if os_family() == "windows" { "python" } else { "python3" }
+
+# Show all available recipes
+default:
+    @just --list
+
+# Format all workspace crates in place
+fmt-fix:
+    cargo fmt --all
+
+# Check formatting across the entire workspace
+fmt:
+    cargo fmt --all -- --check
+
+# Run Clippy across all workspace targets with warnings denied
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Run Clippy with SIMD disabled (verifies pure-safe scalar build path)
+lint-no-simd:
+    cargo clippy --no-default-features --features dense,sparse --all-targets -- -D warnings
+
+# Audit dependencies, licenses, advisories, bans, and sources with cargo-deny
+deny:
+    cargo deny check advisories bans sources licenses
+
+# Enforce 4-layer DAG, unsafe isolation, lint ratchet, structural hygiene, and OSS cleanliness
+policy:
+    {{python}} tools/check_policy.py
+
+# Check only the current git diff against safety regressions
+policy-diff:
+    {{python}} tools/check_policy.py --diff
+
+# Verify rustdoc builds with zero warnings and zero broken intra-doc links
+doc-check:
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# Verify MSRV (Rust 1.88) compilation across all publishable crates
+msrv:
+    cargo +1.88 check --all-targets
+
+# Run all workspace unit, integration, and doc tests
+test:
+    cargo test --workspace
+    cargo test --doc --workspace
+
+# Run unit tests for a single crate (e.g., `just test-crate linearspan-core`)
+test-crate crate:
+    cargo test -p {{crate}}
+
+# Run Miri with strict provenance across L0/L1 crates
+miri:
+    MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib
+    MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
+
+# Run Miri with strict provenance and AVX2+FMA enabled across L1 SIMD kernels
+miri-avx2:
+    RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
+
+# Run the full static verification gate sequentially
+check: fmt lint policy deny doc-check
+    cargo check --workspace --all-targets
+
+# Run full local CI (static checks + MSRV + tests)
+ci: check msrv test
+
+# Run release smoke / benchmark CLI
+bench *args:
+    cargo run --release -p linearspan-bench -- {{args}}
+
+# Verify crates.io packaging across all 5 publishable crates
+publish-check:
+    cargo package --workspace --exclude linearspan-bench --list
