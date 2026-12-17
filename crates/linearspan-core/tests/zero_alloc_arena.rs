@@ -1,6 +1,11 @@
 //! Integration test proving strictly `0` heap allocations inside repeated `Workspace` and
 //! `AlignedVec` hot loops after initial warm-up, measured via a custom `#[global_allocator]`.
 
+#![allow(
+    unused_crate_dependencies,
+    reason = "Optional library features (`rayon`, `serde`) are exercised in unit tests rather than this arena allocation test."
+)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

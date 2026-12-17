@@ -1,8 +1,18 @@
-//! Overflow- and underflow-safe Euclidean norm and exact power-of-two scale extraction.
+//! Overflow- and underflow-safe Euclidean/Frobenius norms and exact power-of-two scale extraction.
+
+use crate::error::{Error, Result};
+use crate::exact::{ExactAccumulator, two_prod};
+use crate::mat::MatRef;
+use crate::validate::validate_finite_mat_named;
 
 const fn pow2_f64(exp: i32) -> f64 {
     f64::from_bits(((1023 + exp) as u64) << 52)
 }
+
+const HI_THRESH: f64 = pow2_f64(450);
+const LO_THRESH: f64 = pow2_f64(-450);
+const SCALE_DOWN: f64 = pow2_f64(-600);
+const SCALE_UP: f64 = pow2_f64(600);
 
 /// Extract the exact power-of-two scale $2^{\lfloor \log_2 |v| \rfloor}$ for any finite
 /// nonzero `f64`, supporting both IEEE-754 normals and subnormals with zero mantissa rounding.
@@ -24,22 +34,102 @@ pub fn exact_pow2_scale(v: f64) -> f64 {
     }
 }
 
+#[inline]
+fn neumaier_add_nonneg(sum: &mut f64, comp: &mut f64, sq: f64) {
+    let t = *sum + sq;
+    if *sum >= sq {
+        *comp += (*sum - t) + sq;
+    } else {
+        *comp += (sq - t) + *sum;
+    }
+    *sum = t;
+}
+
+/// Exact `two_prod` + 2176-bit [`ExactAccumulator`] verification near `f64::MAX` so finite
+/// representable norms never spuriously overflow while genuinely overflowing norms return `+inf`.
+fn verify_large_norm_boundary_iter(values: impl Iterator<Item = f64>) -> f64 {
+    // Exact half-ULP of f64::MAX (2^970) scaled by 2^-600 = 2^370.
+    const HALF_ULP_MAX_SCALED: f64 = pow2_f64(370);
+
+    let mut sum_sq = ExactAccumulator::new();
+    for v in values {
+        let a = v * SCALE_DOWN;
+        let (hi, lo) = two_prod(a, a);
+        sum_sq.add(hi);
+        sum_sq.add(lo);
+    }
+
+    let m_s = f64::MAX * SCALE_DOWN;
+    let (mm_hi, mm_lo) = two_prod(m_s, m_s);
+    // Exact IEEE-754 overflow cutoff T_s^2 = (m_s + half_ulp)^2 = m_s^2 + 2*m_s*h + h^2.
+    let two_mh = (2.0 * m_s) * HALF_ULP_MAX_SCALED;
+    let hh = HALF_ULP_MAX_SCALED * HALF_ULP_MAX_SCALED;
+
+    let mut diff_cutoff = sum_sq.clone();
+    diff_cutoff.add(-mm_hi);
+    diff_cutoff.add(-mm_lo);
+    diff_cutoff.add(-two_mh);
+    diff_cutoff.add(-hh);
+    if diff_cutoff.finalize_checked().is_none_or(|d| d >= 0.0) {
+        return f64::INFINITY;
+    }
+
+    // Norm is provably strictly below the IEEE-754 overflow threshold T.
+    let mut diff_max = sum_sq.clone();
+    diff_max.add(-mm_hi);
+    diff_max.add(-mm_lo);
+    if diff_max.finalize_checked().is_some_and(|d| d >= 0.0) {
+        return f64::MAX;
+    }
+
+    match sum_sq.finalize_checked() {
+        Some(s) => (s.sqrt() * SCALE_UP).min(f64::MAX),
+        None => f64::INFINITY,
+    }
+}
+
+/// Core scaled Euclidean norm accumulation over a finite contiguous slice with known `max_abs > 0`.
+fn scaled_norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
+    let (scale, unscale, check_large_boundary) = if max_abs >= HI_THRESH {
+        (SCALE_DOWN, SCALE_UP, true)
+    } else if max_abs <= LO_THRESH {
+        (SCALE_UP, SCALE_DOWN, false)
+    } else {
+        (1.0, 1.0, false)
+    };
+
+    let mut sum = 0.0_f64;
+    let mut comp = 0.0_f64;
+    if scale == 1.0 {
+        for &v in values {
+            neumaier_add_nonneg(&mut sum, &mut comp, v * v);
+        }
+    } else {
+        for &v in values {
+            let s = v * scale;
+            neumaier_add_nonneg(&mut sum, &mut comp, s * s);
+        }
+    }
+
+    let res = (sum + comp).sqrt() * unscale;
+    if check_large_boundary && (!res.is_finite() || res >= f64::MAX * (1.0 - 1e-12)) {
+        return verify_large_norm_boundary_iter(values.iter().copied());
+    }
+    res
+}
+
 /// Returns the Euclidean length ($\ell_2$ norm) of a real vector.
 ///
-/// Uses exact power-of-two scaling and Neumaier compensated accumulation of squares to
-/// prevent intermediate overflow and underflow across the full finite `f64` range
-/// (including subnormals down to `f64::from_bits(1)` and norms near `f64::MAX`).
+/// Uses exact power-of-two scaling, Neumaier compensated accumulation of squares, and exact
+/// `two_prod` + 2176-bit [`ExactAccumulator`] boundary verification near `f64::MAX` to prevent
+/// intermediate overflow and underflow across the full finite `f64` range (including subnormals
+/// down to `f64::from_bits(1)` and norms near `f64::MAX`).
 ///
 /// - An empty slice has length `0.0`.
 /// - Any `NaN` component yields `f64::NAN`.
 /// - Otherwise, any infinite component yields `f64::INFINITY`.
 #[must_use]
 pub fn l2_norm(values: &[f64]) -> f64 {
-    const HI_THRESH: f64 = pow2_f64(450);
-    const LO_THRESH: f64 = pow2_f64(-450);
-    const SCALE_DOWN: f64 = pow2_f64(-600);
-    const SCALE_UP: f64 = pow2_f64(600);
-
     let mut max_abs = 0.0_f64;
     for &v in values {
         if v.is_nan() {
@@ -54,6 +144,116 @@ pub fn l2_norm(values: &[f64]) -> f64 {
         return max_abs;
     }
 
+    scaled_norm_from_slice(values, max_abs)
+}
+
+/// Computes the overflow- and underflow-safe Frobenius norm $\|A\|_F = \sqrt{\sum_{i,j} A_{ij}^2}$
+/// for both unit-stride (column-major / row-major) and arbitrarily strided matrix views across
+/// the full finite `f64` range (`1e-308..1e308`, including subnormals and the `f64::MAX` boundary).
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] (at the deterministic earliest column-major linear index)
+/// if any entry of `a` is `NaN` or infinite, or [`Error::NumericalInstability`] if the true
+/// Frobenius norm overflows `f64::MAX`.
+pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
+    if a.is_empty() {
+        return Ok(0.0);
+    }
+
+    if let Some(col_slice) = a.try_as_col_major_slice() {
+        let mut max_abs = 0.0_f64;
+        for (index, &v) in col_slice.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: "a".to_owned(),
+                    index,
+                });
+            }
+            let abs_v = v.abs();
+            if abs_v > max_abs {
+                max_abs = abs_v;
+            }
+        }
+        if max_abs == 0.0 {
+            return Ok(0.0);
+        }
+        let res = scaled_norm_from_slice(col_slice, max_abs);
+        return if res.is_finite() {
+            Ok(res)
+        } else {
+            Err(Error::NumericalInstability {
+                detail: "frobenius_norm overflowed f64::MAX".to_owned(),
+            })
+        };
+    }
+
+    if let Some(row_slice) = a.try_as_row_major_slice() {
+        let mut max_abs = 0.0_f64;
+        for &v in row_slice {
+            if !v.is_finite() {
+                validate_finite_mat_named("a", a)?;
+            }
+            let abs_v = v.abs();
+            if abs_v > max_abs {
+                max_abs = abs_v;
+            }
+        }
+        if max_abs == 0.0 {
+            return Ok(0.0);
+        }
+        let res = scaled_norm_from_slice(row_slice, max_abs);
+        return if res.is_finite() {
+            Ok(res)
+        } else {
+            Err(Error::NumericalInstability {
+                detail: "frobenius_norm overflowed f64::MAX".to_owned(),
+            })
+        };
+    }
+
+    // General strided path: traverse in cache-friendly stride order, deferring to canonical
+    // column-major validation only on the cold error path.
+    let nrows = a.nrows();
+    let ncols = a.ncols();
+    let col_outer = a.row_stride() <= a.col_stride();
+
+    let mut max_abs = 0.0_f64;
+    if col_outer {
+        for j in 0..ncols {
+            for i in 0..nrows {
+                let v = a[(i, j)];
+                if !v.is_finite() {
+                    return Err(Error::NonFiniteInput {
+                        name: "a".to_owned(),
+                        index: j * nrows + i,
+                    });
+                }
+                let abs_v = v.abs();
+                if abs_v > max_abs {
+                    max_abs = abs_v;
+                }
+            }
+        }
+    } else {
+        for i in 0..nrows {
+            for j in 0..ncols {
+                let v = a[(i, j)];
+                if !v.is_finite() {
+                    validate_finite_mat_named("a", a)?;
+                }
+                let abs_v = v.abs();
+                if abs_v > max_abs {
+                    max_abs = abs_v;
+                }
+            }
+        }
+    }
+
+    if max_abs == 0.0 {
+        return Ok(0.0);
+    }
+
     let (scale, unscale, check_large_boundary) = if max_abs >= HI_THRESH {
         (SCALE_DOWN, SCALE_UP, true)
     } else if max_abs <= LO_THRESH {
@@ -64,47 +264,50 @@ pub fn l2_norm(values: &[f64]) -> f64 {
 
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
-    if scale == 1.0 {
-        for &v in values {
-            let sq = v * v;
-            let t = sum + sq;
-            if sum >= sq {
-                comp += (sum - t) + sq;
-            } else {
-                comp += (sq - t) + sum;
+    if col_outer {
+        for j in 0..ncols {
+            for i in 0..nrows {
+                let s = if scale == 1.0 {
+                    a[(i, j)]
+                } else {
+                    a[(i, j)] * scale
+                };
+                neumaier_add_nonneg(&mut sum, &mut comp, s * s);
             }
-            sum = t;
         }
     } else {
-        for &v in values {
-            let s = v * scale;
-            let sq = s * s;
-            let t = sum + sq;
-            if sum >= sq {
-                comp += (sum - t) + sq;
-            } else {
-                comp += (sq - t) + sum;
+        for i in 0..nrows {
+            for j in 0..ncols {
+                let s = if scale == 1.0 {
+                    a[(i, j)]
+                } else {
+                    a[(i, j)] * scale
+                };
+                neumaier_add_nonneg(&mut sum, &mut comp, s * s);
             }
-            sum = t;
         }
     }
 
-    let res = (sum + comp).sqrt() * unscale;
+    let mut res = (sum + comp).sqrt() * unscale;
     if check_large_boundary && (!res.is_finite() || res >= f64::MAX * (1.0 - 1e-12)) {
-        // Defer to `f64::hypot` fold only in the ultra-rare boundary band near `f64::MAX`
-        // so representable norms never spuriously overflow while genuine overflows stay `+inf`.
-        let mut h = 0.0_f64;
-        for &v in values {
-            h = h.hypot(v);
-        }
-        return h;
+        res = verify_large_norm_boundary_iter(
+            (0..ncols).flat_map(move |j| (0..nrows).map(move |i| a[(i, j)])),
+        );
     }
-    res
+
+    if res.is_finite() {
+        Ok(res)
+    } else {
+        Err(Error::NumericalInstability {
+            detail: "frobenius_norm overflowed f64::MAX".to_owned(),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_pow2_scale, l2_norm};
+    use super::{exact_pow2_scale, frobenius_norm, l2_norm, pow2_f64};
+    use crate::{Error, Mat, MatRef};
 
     #[test]
     fn exact_pow2_scale_normals_and_subnormals() {
@@ -127,20 +330,25 @@ mod tests {
     }
 
     #[test]
-    fn l2_norm_extreme_scales_and_subnormals() {
-        for scale in [1e-200, 1e200] {
+    fn l2_norm_extreme_scales_subnormals_and_exact_max_boundary() {
+        for scale in [1e-308, 1e-200, 1e200, 1e307] {
             let norm = l2_norm(&[3.0 * scale, -4.0 * scale]);
             assert!((norm / (5.0 * scale) - 1.0).abs() <= 4.0 * f64::EPSILON);
         }
         let min_sub = f64::from_bits(1);
         assert_eq!(l2_norm(&[min_sub, min_sub]), min_sub);
         assert_eq!(l2_norm(&[min_sub, min_sub, min_sub]), f64::from_bits(2));
-        #[cfg(not(miri))]
-        {
-            let bx = 1.447_252_578_929_594e308_f64;
-            let by = 1.066_377_315_921_873_6e308_f64;
-            assert_eq!(l2_norm(&[bx, by]), f64::MAX);
-        }
+
+        // Exact f64::MAX boundary verified via pure-Rust `two_prod` + `ExactAccumulator`
+        // (runs cleanly under Miri as well as native targets).
+        let bx = 1.447_252_578_929_594e308_f64;
+        let by = 1.066_377_315_921_873_6e308_f64;
+        assert_eq!(l2_norm(&[bx, by]), f64::MAX);
+
+        let b_below = pow2_f64(997);
+        let b_above = pow2_f64(998);
+        assert_eq!(l2_norm(&[f64::MAX, b_below]), f64::MAX);
+        assert!(l2_norm(&[f64::MAX, b_above]).is_infinite());
         assert!(l2_norm(&[1.5e308, 1.5e308]).is_infinite());
     }
 
@@ -149,5 +357,101 @@ mod tests {
         assert_eq!(l2_norm(&[1.0, f64::NEG_INFINITY]), f64::INFINITY);
         assert!(l2_norm(&[f64::NAN, f64::INFINITY]).is_nan());
         assert!(l2_norm(&[f64::INFINITY, f64::NAN]).is_nan());
+    }
+
+    #[test]
+    fn frobenius_norm_unit_stride_strided_extreme_scales_and_errors() {
+        // Empty and zero matrices.
+        let empty = MatRef::<f64>::from_col_major_slice(&[], 0, 3).unwrap();
+        assert_eq!(frobenius_norm(empty).unwrap(), 0.0);
+        let zeros = Mat::<f64>::zeros(3, 3);
+        assert_eq!(frobenius_norm(zeros.as_ref()).unwrap(), 0.0);
+
+        // Exact parity across col-major, row-major, and strided submatrix views.
+        let cm = Mat::from_fn(2, 3, |i, j| (i * 3 + j + 1) as f64);
+        let rm = cm.to_row_major();
+        let expected = 91.0_f64.sqrt();
+        assert!((frobenius_norm(cm.as_ref()).unwrap() - expected).abs() <= 4.0 * f64::EPSILON);
+        assert!((frobenius_norm(rm.as_ref()).unwrap() - expected).abs() <= 4.0 * f64::EPSILON);
+
+        // Strided 2x2 submatrix extracted from a 4x4 padded matrix (both orientations).
+        let big = Mat::from_fn(4, 4, |i, j| {
+            if (1..3).contains(&i) && (1..3).contains(&j) {
+                match (i - 1, j - 1) {
+                    (0, 0) => 3.0,
+                    (1, 0) => 4.0,
+                    (0, 1) => 12.0,
+                    _ => 0.0,
+                }
+            } else {
+                // Non-finite outside submatrix must NOT poison submatrix norm.
+                f64::NAN
+            }
+        });
+        let sub_cm = big.as_ref().submatrix(1, 1, 2, 2).unwrap();
+        assert!((frobenius_norm(sub_cm).unwrap() - 13.0).abs() <= 4.0 * f64::EPSILON);
+        let sub_t = sub_cm.transpose();
+        assert!((frobenius_norm(sub_t).unwrap() - 13.0).abs() <= 4.0 * f64::EPSILON);
+
+        // Extreme scales (`1e-308`, subnormals, `1e307`, and exact `f64::MAX` boundary).
+        let min_sub = f64::from_bits(1);
+        let sub_mat = Mat::from_row_major_slice(&[min_sub, min_sub, min_sub, 0.0], 2, 2).unwrap();
+        assert_eq!(frobenius_norm(sub_mat.as_ref()).unwrap(), f64::from_bits(2));
+
+        let scale = 1e-308_f64;
+        let tiny_mat =
+            Mat::from_col_major_slice(&[3.0 * scale, -4.0 * scale, 0.0, 0.0], 2, 2).unwrap();
+        let tiny_n = frobenius_norm(tiny_mat.as_ref()).unwrap();
+        assert!((tiny_n / (5.0 * scale) - 1.0).abs() <= 4.0 * f64::EPSILON);
+
+        let bx = 1.447_252_578_929_594e308_f64;
+        let by = 1.066_377_315_921_873_6e308_f64;
+        let mut padded_max = Mat::<f64>::zeros(3, 3);
+        padded_max[(1, 1)] = bx;
+        padded_max[(2, 2)] = by;
+        let strided_max = padded_max.as_ref().submatrix(1, 1, 2, 2).unwrap();
+        assert_eq!(frobenius_norm(strided_max).unwrap(), f64::MAX);
+
+        // Genuine overflow fails closed with NumericalInstability.
+        let overflow_mat = Mat::from_col_major_slice(&[1.5e308, 1.5e308, 0.0, 0.0], 2, 2).unwrap();
+        assert!(matches!(
+            frobenius_norm(overflow_mat.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        // Non-finite input fails with deterministic column-major linear index regardless of layout.
+        let row_bad =
+            Mat::from_row_major_slice(&[1.0, f64::NAN, f64::INFINITY, 4.0], 2, 2).unwrap();
+        assert_eq!(
+            frobenius_norm(row_bad.as_ref()),
+            Err(Error::NonFiniteInput {
+                name: "a".to_owned(),
+                index: 1,
+            })
+        );
+
+        // Non-unit-stride row-outer view also reports deterministic column-major index on error.
+        let strided_buf = [
+            1.0,
+            0.0,
+            f64::NAN,
+            0.0,
+            0.0,
+            0.0,
+            f64::INFINITY,
+            0.0,
+            4.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let strided_bad = MatRef::from_strided_slice(&strided_buf, 2, 2, 6, 2).unwrap();
+        assert_eq!(
+            frobenius_norm(strided_bad),
+            Err(Error::NonFiniteInput {
+                name: "a".to_owned(),
+                index: 1,
+            })
+        );
     }
 }

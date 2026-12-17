@@ -11,7 +11,16 @@ description = "Core matrix vocabulary, zero-copy strided views, aligned scratch 
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+# Rayon-backed `Par::Auto` / `Par::Threads` dispatch with outer-Rayon nesting detection.
+rayon = ["dep:rayon"]
+# Canonical finite-validated `Serialize` / `Deserialize` for `Mat<f64>`.
+serde = ["dep:serde"]
+
 [dependencies]
+rayon = { version = "1.10", optional = true }
+serde = { version = "1.0.219", optional = true, default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

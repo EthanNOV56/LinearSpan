@@ -3,6 +3,8 @@
 use core::fmt;
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
+use crate::arena::Zeroable;
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for f32 {}
@@ -11,7 +13,7 @@ mod sealed {
 
 /// Sealed trait implemented strictly for IEEE-754 real floating-point scalars (`f32` and `f64`).
 pub trait Float:
-    Copy + Default + PartialOrd + fmt::Debug + Send + Sync + 'static + sealed::Sealed
+    Copy + Default + PartialOrd + fmt::Debug + Send + Sync + Zeroable + 'static + sealed::Sealed
 {
     /// Additive identity (`0.0`).
     const ZERO: Self;
