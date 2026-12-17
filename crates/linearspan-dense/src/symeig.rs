@@ -1,0 +1,1875 @@
+//! Real symmetric eigendecomposition ($A = Q \Lambda Q^\top$, [`SymEig`]), positive-semidefinite
+//! spectral projections and matrix functions (`nearest_psd*`, `sqrt_psd`, `inv_sqrt_psd`,
+//! `psd_pinv_with_rank`, `effective_rank`, `participation_ratio`), and generalized
+//! symmetric-definite eigendecomposition ($A v = \lambda B v$ with $B \succ 0$, [`GenSymEig`]).
+//!
+//! - **Extreme-scale power-of-two equilibration:** Inputs spanning IEEE-754 subnormals
+//!   (`f64::from_bits(1)`) up to `f64::MAX` are pre-shifted by an exact power of two (`0`-ULP
+//!   mantissa preservation) prior to overflow-safe symmetrization $\frac{1}{2}(A + A^\top)$ and
+//!   rescaled afterward, failing closed with [`Error::NumericalInstability`] if any true
+//!   eigenvalue overflows `f64::MAX`.
+//! - **Wave-1 solver & Wave-3 D&C seam:** Reduces symmetric matrices via blocked BLAS-2/3
+//!   Householder tridiagonalization (`dsytrd` + `dlatrd`, `nb = 32`) and backward compact-WY
+//!   orthogonal accumulation (`dorgtr`), then converges the tridiagonal system via implicit
+//!   symmetric QR/QL with Wilkinson shifts (`tridiag_eig_qr`, `dsteqr`-equivalent), exposed as a
+//!   `pub(crate)` seam for Wave-3 Cuppen Divide-and-Conquer (`n >= 128`).
+//! - **Fast SPD certificate in `nearest_psd*`:** Combines an $O(n^2)$ rounding-safe Gershgorin
+//!   lower bound and an $O(n^3 / 6)$ shifted [`crate::Cholesky`] SPD certificate inside
+//!   [`Workspace`] so already-feasible covariance matrices bypass eigendecomposition completely
+//!   with zero eigenvector roundoff and strictly `0` heap allocations after warm-up.
+
+mod qr_iter;
+mod tridiag;
+
+pub(crate) use qr_iter::tridiag_eig_qr;
+
+use linearspan_blas::{axpy, dot, symmetrize_in_place, syrk_into};
+use linearspan_core::{
+    Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_factor_par, auto_gemm_par,
+    validate_finite_mat_named,
+};
+
+use self::tridiag::{
+    SYMEIG_NB, accumulate_tridiag_q_in_place, tridiag_reduce_and_accumulate_in_slices,
+    tridiag_reduce_in_place,
+};
+use crate::{
+    CholeskyJitterPolicy, EquilibratedCholesky, centered_spectrum_shift, exceeds_rel_threshold,
+    ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat,
+};
+
+/// Global binary exponent window `[-400, 400]` outside which symmetric inputs are pre-shifted by an
+/// exact power of two so norms, `symv`, and tridiagonal QR deflation stay well clear of overflow
+/// and `f64::MIN_POSITIVE` gradual underflow.
+const SYMEIG_GLOBAL_EXP_THRESH: i32 = 400;
+
+/// Scale `v` by $2^{\text{exp}}$ for an arbitrary `i64` shift without `i32` wraparound.
+#[inline]
+fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
+    scale_by_pow2_exp(v, exp.clamp(-3000, 3000) as i32)
+}
+
+/// Overflow- and subnormal-safe symmetric average $\frac{1}{2}(a + b)$.
+#[inline]
+fn symmetric_avg(a: f64, b: f64) -> f64 {
+    if a == b {
+        a
+    } else if a.abs() <= 1.0e300 && b.abs() <= 1.0e300 {
+        0.5 * (a + b)
+    } else {
+        0.5 * a + 0.5 * b
+    }
+}
+
+/// Validate an optional relative tolerance `tol` (`None` -> `default_rel`).
+#[inline]
+fn resolve_opt_rel_tol(name: &str, tol: Option<f64>, default_rel: f64) -> Result<f64> {
+    match tol {
+        Some(t) => {
+            if !t.is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: name.to_owned(),
+                    index: 0,
+                });
+            }
+            if t < 0.0 {
+                return Err(Error::InvalidInput {
+                    detail: format!("`{name}` must be non-negative, got {t}"),
+                });
+            }
+            Ok(t)
+        }
+        None => Ok(default_rel),
+    }
+}
+
+/// Compute exponent-centered square-root weights `out_roots[k] = sqrt(diag[k]) * 2^{half_shift}`
+/// for non-negative `diag`, returning `unscale_exp = -2 * i64::from(half_shift)` so `W * W^T`
+/// stays inside normal `f64` across `> 600`-decade spectra (`diag(1e300, 1e-300)` or
+/// `sqrt_psd` on `diag(1e308, f64::from_bits(1))`) without premature subnormal flushing.
+fn fill_centered_sqrt_weights(diag: &[f64], out_roots: &mut [f64]) -> i64 {
+    let mut min_half = i32::MAX;
+    let mut max_half = i32::MIN;
+    for &dk in diag {
+        if dk > 0.0 {
+            let h = ilog2_floor_pos(dk).div_euclid(2);
+            min_half = min_half.min(h);
+            max_half = max_half.max(h);
+        }
+    }
+    if max_half == i32::MIN {
+        out_roots.fill(0.0);
+        return 0;
+    }
+
+    let ideal_shift = -((min_half + max_half) / 2);
+    let hi_cap = 505 - max_half;
+    let lo_cap = -508 - min_half;
+    let half_shift = if lo_cap <= hi_cap {
+        ideal_shift.clamp(lo_cap, hi_cap)
+    } else {
+        hi_cap
+    };
+
+    for (slot, &dk) in out_roots.iter_mut().zip(diag.iter()) {
+        if dk > 0.0 {
+            let e_k = ilog2_floor_pos(dk);
+            let m_k = scale_by_pow2_exp(dk, -e_k);
+            let h_k = e_k.div_euclid(2);
+            let odd_scale = if e_k.rem_euclid(2) == 1 {
+                core::f64::consts::SQRT_2
+            } else {
+                1.0
+            };
+            *slot = scale_by_pow2_exp(m_k.sqrt() * odd_scale, h_k + half_shift);
+        } else {
+            *slot = 0.0;
+        }
+    }
+    -2 * i64::from(half_shift)
+}
+
+/// Mirror the strict lower triangle (`i > j`) of a square matrix onto its strict upper triangle
+/// (`j < i`) so `m[(i, j)].to_bits() == m[(j, i)].to_bits()` for every `(i, j)`.
+#[inline]
+fn enforce_bitwise_symmetry(mut m: MatMut<'_, f64>) {
+    let n = m.nrows();
+    for j in 0..n {
+        if m[(j, j)] == 0.0 {
+            m[(j, j)] = 0.0;
+        }
+        for i in (j + 1)..n {
+            let mut v = m[(i, j)];
+            if v == 0.0 {
+                v = 0.0;
+            }
+            m[(i, j)] = v;
+            m[(j, i)] = v;
+        }
+    }
+}
+
+/// Zero-allocation in-place column-major lower-triangle Cholesky SPD check (`A = L L^T`),
+/// returning `true` iff every pivot of `a_col_major` (`n x n`) is finite and strictly positive.
+fn certify_spd_col_major_in_place(a_col_major: &mut [f64], n: usize) -> Result<bool> {
+    for j in 0..n {
+        let mut sum_sq = 0.0_f64;
+        for k in 0..j {
+            let l_jk = a_col_major[k * n + j];
+            sum_sq = l_jk.mul_add(l_jk, sum_sq);
+        }
+        let diag = a_col_major[j * n + j] - sum_sq;
+        if !diag.is_finite() || diag <= 0.0 {
+            return Ok(false);
+        }
+        let l_jj = diag.sqrt();
+        if !l_jj.is_finite() || l_jj <= 0.0 {
+            return Ok(false);
+        }
+        a_col_major[j * n + j] = l_jj;
+
+        if j + 1 < n {
+            let (prev_cols, rest_cols) = a_col_major.split_at_mut(j * n);
+            let dst_tail = &mut rest_cols[j + 1..n];
+            for k in 0..j {
+                let l_jk = prev_cols[k * n + j];
+                if l_jk != 0.0 {
+                    axpy(-l_jk, &prev_cols[k * n + j + 1..(k + 1) * n], dst_tail)?;
+                }
+            }
+            for v in dst_tail.iter_mut() {
+                *v /= l_jj;
+                if !v.is_finite() {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Exact [`Workspace`] byte footprint required by [`SymEig::nearest_psd_in_place`] for an
+/// $n \times n$ matrix across both the Cholesky SPD shortcut and the full tridiagonal EVD fallback.
+fn nearest_psd_workspace_bytes(n: usize) -> Result<usize> {
+    let nn = n.checked_mul(n).ok_or(Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    })?;
+    let panel_elems = n
+        .checked_mul(SYMEIG_NB.max(n))
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+    let mat_bytes = Workspace::bytes_for::<f64>(nn)?;
+    let panel_bytes = Workspace::bytes_for::<f64>(panel_elems)?;
+    let vec_bytes = Workspace::bytes_for::<f64>(n)?;
+
+    // 3 `n x n` buffers (`sym_buf`, `work_buf`, `q_buf`) + 1 `n x max(n, SYMEIG_NB)` panel buffer
+    // + 4 length-`n` vectors (`d`, `e`, `taus`, `p`).
+    mat_bytes
+        .checked_mul(3)
+        .and_then(|b| b.checked_add(panel_bytes))
+        .and_then(|b| b.checked_add(vec_bytes.checked_mul(4)?))
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })
+}
+
+/// Real symmetric eigendecomposition $A = Q \Lambda Q^\top$ with eigenvalues sorted in
+/// non-decreasing (ascending) order ($\lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$).
+#[derive(Debug, Clone)]
+pub struct SymEig {
+    eigenvalues: Vec<f64>,
+    eigenvectors: Mat<f64>,
+}
+
+impl SymEig {
+    /// Compute the symmetric eigendecomposition $A = Q \Lambda Q^\top$ of `a` with automatic
+    /// FLOP- and outer-Rayon-aware parallelism dispatch.
+    ///
+    /// Explicitly symmetrizes `a` as $\frac{1}{2}(A + A^\top)$ with exact power-of-two
+    /// pre-equilibration so extreme-scale inputs across `f64::from_bits(1)..1e308` avoid
+    /// intermediate overflow, subnormal mantissa loss, and `a + b` overflow near `f64::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::DimensionMismatch`] if `a` is
+    /// not square, [`Error::NonFiniteInput`] if `a` contains `NaN` or `±Inf`,
+    /// [`Error::NumericalInstability`] if a rescaled eigenvalue overflows `f64::MAX`,
+    /// [`Error::ConvergenceFailure`] if tridiagonal QR fails to converge, or
+    /// [`Error::AllocationFailed`] on allocation failure.
+    pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
+        Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Compute the symmetric eigendecomposition $A = Q \Lambda Q^\top$ of `a` using an explicit
+    /// parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor`].
+    pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        let n = validate_non_empty_square_mat("SymEig::factor", a)?;
+        validate_finite_mat_named("a", a)?;
+
+        if n == 1 {
+            let mut val = a[(0, 0)];
+            if val == 0.0 {
+                val = 0.0;
+            }
+            let mut q = Mat::<f64>::try_zeros(1, 1)?;
+            q[(0, 0)] = 1.0;
+            return Ok(Self {
+                eigenvalues: vec![val],
+                eigenvectors: q,
+            });
+        }
+
+        let mut min_exp = i32::MAX;
+        let mut max_exp = i32::MIN;
+        let mut max_abs = 0.0_f64;
+        for j in 0..n {
+            for i in 0..n {
+                let av = a[(i, j)].abs();
+                if av > 0.0 {
+                    max_abs = max_abs.max(av);
+                    let e = ilog2_floor_pos(av);
+                    min_exp = min_exp.min(e);
+                    max_exp = max_exp.max(e);
+                }
+            }
+        }
+
+        if max_abs == 0.0 {
+            let mut q = Mat::<f64>::try_zeros(n, n)?;
+            for i in 0..n {
+                q[(i, i)] = 1.0;
+            }
+            return Ok(Self {
+                eigenvalues: vec![0.0; n],
+                eigenvectors: q,
+            });
+        }
+
+        let global_shift = centered_spectrum_shift(min_exp, max_exp);
+
+        // Populate lower triangle of equilibrated symmetric matrix `work`.
+        let mut work = Mat::<f64>::try_zeros(n, n)?;
+        for j in 0..n {
+            work[(j, j)] = scale_by_pow2_exp(a[(j, j)], global_shift);
+            for i in (j + 1)..n {
+                work[(i, j)] = if global_shift > 0 {
+                    let aij = scale_by_pow2_exp(a[(i, j)], global_shift);
+                    let aji = scale_by_pow2_exp(a[(j, i)], global_shift);
+                    0.5 * (aij + aji)
+                } else {
+                    scale_by_pow2_exp(symmetric_avg(a[(i, j)], a[(j, i)]), global_shift)
+                };
+            }
+        }
+
+        let mut d = vec![0.0_f64; n];
+        let mut e = vec![0.0_f64; n - 1];
+        let mut taus = vec![0.0_f64; n.saturating_sub(2)];
+        let mut q = Mat::<f64>::try_zeros(n, n)?;
+        let mut ws = Workspace::new();
+
+        tridiag_reduce_in_place(work.as_mut(), &mut d, &mut e, &mut taus, par, &mut ws)?;
+        accumulate_tridiag_q_in_place(work.as_ref(), &taus, q.as_mut(), par, &mut ws)?;
+        tridiag_eig_qr(&mut d, &mut e, q.as_mut())?;
+
+        if global_shift != 0 {
+            for lam in &mut d {
+                let unscaled = scale_by_pow2_exp(*lam, -global_shift);
+                if !unscaled.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "SymEig::factor eigenvalue overflowed finite f64 range".to_owned(),
+                    });
+                }
+                *lam = if unscaled == 0.0 { 0.0 } else { unscaled };
+            }
+        }
+
+        validate_finite_mat_named("eigenvectors", q.as_ref()).map_err(|_| {
+            Error::NumericalInstability {
+                detail: "SymEig::factor produced non-finite eigenvector entries".to_owned(),
+            }
+        })?;
+
+        Ok(Self {
+            eigenvalues: d,
+            eigenvectors: q,
+        })
+    }
+
+    /// Eigenvalues in non-decreasing (ascending) order ($\lambda_0 \le \dots \le \lambda_{n-1}$).
+    #[inline]
+    #[must_use]
+    pub fn eigenvalues(&self) -> &[f64] {
+        &self.eigenvalues
+    }
+
+    /// Orthonormal eigenvector matrix $Q \in \mathbb{R}^{n \times n}$ ($Q^\top Q = I_n$), where
+    /// column `j` is the unit eigenvector corresponding to `self.eigenvalues()[j]`.
+    #[inline]
+    #[must_use]
+    pub fn eigenvectors(&self) -> MatRef<'_, f64> {
+        self.eigenvectors.as_ref()
+    }
+
+    /// Matrix dimension / eigenvalue count $n$.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.eigenvalues.len()
+    }
+
+    /// Returns `true` if empty (always `false` for validated non-empty matrices).
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.eigenvalues.is_empty()
+    }
+
+    /// Reconstruct a bitwise-symmetric PSD matrix $Q \operatorname{diag}(d) Q^\top$ from finite
+    /// non-negative spectral weights `diag` (`len == self.len()`), equilibrating extreme scales so
+    /// subnormal spectra avoid double-quantization and near-`f64::MAX` bounded spectra never
+    /// overflow from unit-vector rounding.
+    fn reconstruct_nonneg_diag(&self, diag: &[f64]) -> Result<Mat<f64>> {
+        let n = self.len();
+        let mut out = Mat::<f64>::try_zeros(n, n)?;
+        let max_d = diag.iter().copied().fold(0.0_f64, f64::max);
+        if max_d == 0.0 {
+            return Ok(out);
+        }
+        if !max_d.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: "SymEig spectral reconstruction weight overflowed finite f64 range"
+                    .to_owned(),
+            });
+        }
+
+        let mut roots = vec![0.0_f64; n];
+        let unscale_exp = fill_centered_sqrt_weights(diag, &mut roots);
+        let par = auto_gemm_par(n, n, n);
+        let mut ws = Workspace::new();
+        let mut w = Mat::<f64>::try_zeros(n, n)?;
+        for (j, &root) in roots.iter().enumerate() {
+            if root > 0.0 {
+                for i in 0..n {
+                    w[(i, j)] = self.eigenvectors[(i, j)] * root;
+                }
+            }
+        }
+        syrk_into(0.0, out.as_mut(), 1.0, w.as_ref(), par, &mut ws)?;
+
+        for j in 0..n {
+            for i in j..n {
+                let val = scale_by_pow2_i64(out[(i, j)], unscale_exp).clamp(-max_d, max_d);
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "SymEig spectral reconstruction overflowed finite f64 range"
+                            .to_owned(),
+                    });
+                }
+                let clean = if val == 0.0 { 0.0 } else { val };
+                out[(i, j)] = clean;
+                out[(j, i)] = clean;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reconstruct the Frobenius-nearest symmetric matrix in $\{S \succeq \mu I\}$
+    /// ($\mu = \text{min\_eig} \ge 0$) directly from an already-computed [`SymEig`] factorization
+    /// by clamping eigenvalues below `min_eig` ($Q \operatorname{diag}(\max(\lambda_i, \mu)) Q^\top$).
+    ///
+    /// Guarantees exact bitwise symmetry (`out[(i, j)].to_bits() == out[(j, i)].to_bits()`).
+    /// When starting from an unfactored matrix, prefer [`Self::nearest_psd`] or
+    /// [`Self::nearest_psd_in_place`] to exploit the $O(n^3 / 6)$ Cholesky SPD certificate shortcut.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NonFiniteInput`] if `min_eig` is non-finite, [`Error::InvalidInput`] if
+    /// `min_eig < 0.0`, or [`Error::AllocationFailed`] / [`Error::NumericalInstability`].
+    pub fn project_psd(&self, min_eig: f64) -> Result<Mat<f64>> {
+        if !min_eig.is_finite() {
+            return Err(Error::NonFiniteInput {
+                name: "min_eig".to_owned(),
+                index: 0,
+            });
+        }
+        if min_eig < 0.0 {
+            return Err(Error::InvalidInput {
+                detail: format!("SymEig::project_psd requires min_eig >= 0.0, got {min_eig}"),
+            });
+        }
+        let clipped: Vec<f64> = self
+            .eigenvalues
+            .iter()
+            .map(|&lam| lam.max(min_eig))
+            .collect();
+        self.reconstruct_nonneg_diag(&clipped)
+    }
+
+    /// Project a square matrix `a` (symmetrized as $\frac{1}{2}(A + A^\top)$) onto the positive
+    /// semidefinite cone $\{S \succeq \mu I\}$ ($\mu = \text{min\_eig} \ge 0$), using a fast
+    /// $O(n^2)$ Gershgorin + $O(n^3 / 6)$ [`crate::Cholesky`] SPD certificate shortcut before falling back
+    /// to full symmetric eigendecomposition.
+    ///
+    /// Guarantees exact bitwise symmetry (`out[(i, j)].to_bits() == out[(j, i)].to_bits()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `a` is empty or `min_eig < 0.0`,
+    /// [`Error::DimensionMismatch`] if `a` is not square, [`Error::NonFiniteInput`] if `a` or
+    /// `min_eig` is non-finite, [`Error::ConvergenceFailure`] if EVD fallback fails to converge,
+    /// or [`Error::AllocationFailed`] / [`Error::NumericalInstability`].
+    pub fn nearest_psd(a: MatRef<'_, f64>, min_eig: f64) -> Result<Mat<f64>> {
+        let n = validate_non_empty_square_mat("SymEig::nearest_psd", a)?;
+        validate_finite_mat_named("a", a)?;
+        if !min_eig.is_finite() {
+            return Err(Error::NonFiniteInput {
+                name: "min_eig".to_owned(),
+                index: 0,
+            });
+        }
+        if min_eig < 0.0 {
+            return Err(Error::InvalidInput {
+                detail: format!("SymEig::nearest_psd requires min_eig >= 0.0, got {min_eig}"),
+            });
+        }
+        let mut out = Mat::<f64>::try_zeros(n, n)?;
+        out.as_mut().copy_from(a)?;
+        let mut ws = Workspace::new();
+        Self::nearest_psd_in_place(out.as_mut(), min_eig, &mut ws)?;
+        Ok(out)
+    }
+
+    /// Project `a_mut` **in place** onto the positive semidefinite cone $\{S \succeq \mu I\}$
+    /// ($\mu = \text{min\_eig} \ge 0$) using a reusable 64-byte aligned [`Workspace`] (`0` heap
+    /// allocations after warm-up across both the SPD shortcut and the full EVD clipping path).
+    ///
+    /// 1. Explicitly symmetrizes `a_mut` in place without overflow near `f64::MAX`.
+    /// 2. Checks an $O(n^2)$ rounding-safe Gershgorin lower-bound certificate; if inconclusive and
+    ///    every diagonal exceeds `min_eig`, attempts an $O(n^3 / 6)$ shifted
+    ///    [`crate::Cholesky`] SPD certificate on an equilibrated workspace copy of
+    ///    $A - (\mu + \delta) I$. When certified, returns immediately preserving the exact
+    ///    symmetrized entries of `a_mut` without eigenvector reconstruction roundoff.
+    /// 3. Otherwise executes zero-allocation in-place tridiagonalization + Wilkinson QR inside
+    ///    `ws`, preserves `a_mut` unchanged if $\lambda_{\min} \ge \mu$, or reconstructs
+    ///    $Q \operatorname{diag}(\max(\lambda_i, \mu)) Q^\top$ via BLAS-3 `syrk_into` with exact
+    ///    bitwise symmetry.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::nearest_psd`].
+    pub fn nearest_psd_in_place(
+        mut a_mut: MatMut<'_, f64>,
+        min_eig: f64,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let n = validate_non_empty_square_mat("SymEig::nearest_psd_in_place", a_mut.as_ref())?;
+        validate_finite_mat_named("a", a_mut.as_ref())?;
+        if !min_eig.is_finite() {
+            return Err(Error::NonFiniteInput {
+                name: "min_eig".to_owned(),
+                index: 0,
+            });
+        }
+        if min_eig < 0.0 {
+            return Err(Error::InvalidInput {
+                detail: format!(
+                    "SymEig::nearest_psd_in_place requires min_eig >= 0.0, got {min_eig}"
+                ),
+            });
+        }
+
+        if n == 1 {
+            let v = a_mut[(0, 0)].max(min_eig);
+            a_mut[(0, 0)] = if v == 0.0 { 0.0 } else { v };
+            return Ok(());
+        }
+
+        // Reserve the deterministic maximum Workspace footprint for dimension `n` up front so a
+        // Workspace warmed on the fast path never reallocates if a later iteration hits EVD.
+        let total_ws_bytes = nearest_psd_workspace_bytes(n)?;
+        let frame = ws.try_scope(total_ws_bytes)?;
+        let nn = n * n;
+        let panel_elems = n * SYMEIG_NB.max(n);
+        let (sym_buf, f1) = frame.try_alloc::<f64>(nn)?;
+        let (work_buf, f2) = f1.try_alloc::<f64>(nn)?;
+        let (q_buf, f3) = f2.try_alloc::<f64>(nn)?;
+        let (panel_buf, f4) = f3.try_alloc::<f64>(panel_elems)?;
+        let (d_buf, f5) = f4.try_alloc::<f64>(n)?;
+        let (e_buf, f6) = f5.try_alloc::<f64>(n)?;
+        let (taus_buf, f7) = f6.try_alloc::<f64>(n)?;
+        let (p_buf, _) = f7.try_alloc::<f64>(n)?;
+
+        // Step 1: Overflow-safe bitwise symmetrization in place + max_abs / min_diag scan.
+        symmetrize_in_place(a_mut.reborrow_mut())?;
+        enforce_bitwise_symmetry(a_mut.reborrow_mut());
+
+        let mut max_abs = 0.0_f64;
+        let mut min_diag = f64::INFINITY;
+        let mut min_exp = i32::MAX;
+        let mut max_exp = i32::MIN;
+        for j in 0..n {
+            let djj = a_mut[(j, j)];
+            min_diag = min_diag.min(djj);
+            let adjj = djj.abs();
+            if adjj > 0.0 {
+                max_abs = max_abs.max(adjj);
+                let e = ilog2_floor_pos(adjj);
+                min_exp = min_exp.min(e);
+                max_exp = max_exp.max(e);
+            }
+            sym_buf[j * n + j] = djj;
+            for i in (j + 1)..n {
+                let v = a_mut[(i, j)];
+                let av = v.abs();
+                if av > 0.0 {
+                    max_abs = max_abs.max(av);
+                    let e = ilog2_floor_pos(av);
+                    min_exp = min_exp.min(e);
+                    max_exp = max_exp.max(e);
+                }
+                sym_buf[j * n + i] = v;
+                sym_buf[i * n + j] = v;
+            }
+        }
+
+        if max_abs == 0.0 && min_eig == 0.0 {
+            return Ok(());
+        }
+
+        // Step 2a: O(n^2) rounding-safe Gershgorin SPD certificate in equilibrated coordinates.
+        // Gate on `min_exp + eq_shift >= -960` (`max_exp - min_exp <= 960`) so zero nonzero
+        // entries enter subnormals under `eq_shift` (preventing off-diagonal underflow false
+        // positives on multi-scale indefinite matrices).
+        if min_diag > min_eig && max_abs > 0.0 {
+            let eq_shift = -ilog2_floor_pos(max_abs);
+            if min_exp + eq_shift >= -960 {
+                let mu_eq = scale_by_pow2_exp(min_eig, eq_shift);
+                if mu_eq.is_finite() {
+                    let nf_eps = (n as f64) * f64::EPSILON;
+                    let mut gershgorin_certified = true;
+                    let mut norm_inf_eq = 0.0_f64;
+                    for i in 0..n {
+                        let dii = scale_by_pow2_exp(sym_buf[i * n + i], eq_shift);
+                        let mut off_sum = 0.0_f64;
+                        for j in 0..n {
+                            if j != i {
+                                off_sum += scale_by_pow2_exp(sym_buf[j * n + i].abs(), eq_shift);
+                            }
+                        }
+                        let row_norm = dii.abs() + off_sum;
+                        norm_inf_eq = norm_inf_eq.max(row_norm);
+                        let gersh_lo = dii - (1.0 + nf_eps) * off_sum;
+                        let gersh_req = mu_eq + 2.0 * nf_eps * row_norm;
+                        if !gersh_lo.is_finite() || !gersh_req.is_finite() || gersh_lo <= gersh_req
+                        {
+                            gershgorin_certified = false;
+                        }
+                    }
+                    if gershgorin_certified {
+                        return Ok(());
+                    }
+
+                    // Step 2b: O(n^3 / 6) shifted Cholesky SPD certificate on
+                    // `\tilde{A} - (\tilde{\mu} + \delta) I`, where `\delta = 8 n eps ||\tilde{A}||_\infty`
+                    // dominates Wilkinson's backward error bound so Cholesky success provably certifies
+                    // `\lambda_{\min}(A) > min_eig`.
+                    let margin = 8.0 * nf_eps * norm_inf_eq;
+                    let total_shift = mu_eq + margin;
+                    if total_shift.is_finite() {
+                        let mut diag_ok = true;
+                        for j in 0..n {
+                            let d_shifted =
+                                scale_by_pow2_exp(sym_buf[j * n + j], eq_shift) - total_shift;
+                            if d_shifted <= 0.0 {
+                                diag_ok = false;
+                                break;
+                            }
+                            work_buf[j * n + j] = d_shifted;
+                            for i in (j + 1)..n {
+                                work_buf[j * n + i] =
+                                    scale_by_pow2_exp(sym_buf[j * n + i], eq_shift);
+                            }
+                        }
+                        if diag_ok && certify_spd_col_major_in_place(work_buf, n)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: Zero-allocation in-place symmetric EVD + eigenvalue clipping fallback.
+        if max_abs == 0.0 {
+            a_mut.fill(0.0);
+            for i in 0..n {
+                a_mut[(i, i)] = min_eig;
+            }
+            return Ok(());
+        }
+        let global_shift = centered_spectrum_shift(min_exp, max_exp);
+
+        for j in 0..n {
+            for i in j..n {
+                work_buf[j * n + i] = scale_by_pow2_exp(sym_buf[j * n + i], global_shift);
+            }
+        }
+
+        let e_slice = &mut e_buf[..n - 1];
+        let taus_slice = &mut taus_buf[..n.saturating_sub(2)];
+        tridiag_reduce_and_accumulate_in_slices(
+            work_buf, q_buf, n, d_buf, e_slice, taus_slice, panel_buf, p_buf,
+        )?;
+        let q_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
+        tridiag_eig_qr(d_buf, e_slice, q_mat)?;
+
+        for lam in d_buf.iter_mut() {
+            let unscaled = scale_by_pow2_exp(*lam, -global_shift);
+            if !unscaled.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: "SymEig::nearest_psd_in_place eigenvalue overflowed finite f64 range"
+                        .to_owned(),
+                });
+            }
+            *lam = unscaled;
+        }
+
+        // If every true eigenvalue already satisfies `lam >= min_eig`, keep `a_mut` untouched!
+        if d_buf[0] >= min_eig {
+            return Ok(());
+        }
+
+        let mut max_d = 0.0_f64;
+        for lam in d_buf.iter_mut() {
+            let c = (*lam).max(min_eig);
+            *lam = c;
+            max_d = max_d.max(c);
+        }
+        if max_d == 0.0 {
+            a_mut.fill(0.0);
+            return Ok(());
+        }
+
+        // Store `W^T` in `work_buf` (`W^T[k, i] = root_k * Q[i, k]`) with exponent-centered
+        // square-root weights in `p_buf` so `600`-decade spectra retain every positive mode and
+        // each row `i` of `W` hits contiguous AVX2+FMA `dot` (`1/2 n^3` FLOPs, 0 allocations).
+        let unscale_exp = fill_centered_sqrt_weights(d_buf, p_buf);
+        for (k, &root) in p_buf.iter().enumerate() {
+            let q_col_off = k * n;
+            for i in 0..n {
+                work_buf[i * n + k] = q_buf[q_col_off + i] * root;
+            }
+        }
+
+        for j in 0..n {
+            let w_row_j = &work_buf[j * n..(j + 1) * n];
+            for i in j..n {
+                let w_row_i = &work_buf[i * n..(i + 1) * n];
+                let raw = dot(w_row_i, w_row_j)?;
+                let val = scale_by_pow2_i64(raw, unscale_exp).clamp(-max_d, max_d);
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "SymEig::nearest_psd_in_place reconstruction overflowed finite f64"
+                            .to_owned(),
+                    });
+                }
+                let clean = if val == 0.0 { 0.0 } else { val };
+                a_mut[(i, j)] = clean;
+                a_mut[(j, i)] = clean;
+            }
+        }
+        Ok(())
+    }
+
+    /// Symmetric positive-semidefinite matrix square root
+    /// $A^{1/2} = Q \operatorname{diag}\!\left(\sqrt{\max(\lambda_i, 0)}\right) Q^\top$.
+    ///
+    /// Guarantees exact bitwise symmetry (`out[(i, j)].to_bits() == out[(j, i)].to_bits()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] on allocation failure or
+    /// [`Error::NumericalInstability`] on non-finite overflow.
+    pub fn sqrt_psd(&self) -> Result<Mat<f64>> {
+        let roots: Vec<f64> = self
+            .eigenvalues
+            .iter()
+            .map(|&ev| ev.max(0.0).sqrt())
+            .collect();
+        self.reconstruct_nonneg_diag(&roots)
+    }
+
+    /// Compute $Q_r \operatorname{diag}(f(\lambda)) Q_r^\top$ bitwise-symmetrically from positive
+    /// retained factor roots `col_roots` (`W[:, k] = Q[:, k] * col_roots[k]`, each scaled by
+    /// `2^{q_shift}`) and unscale by `2^{-2 * q_shift}`.
+    fn reconstruct_from_shifted_roots(
+        &self,
+        col_roots: &[f64],
+        unscale_exp: i64,
+        op_name: &str,
+    ) -> Result<Mat<f64>> {
+        let n = self.len();
+        let mut wt_buf = vec![0.0_f64; n * n];
+        for (k, &rk) in col_roots.iter().enumerate() {
+            if rk != 0.0 {
+                for i in 0..n {
+                    wt_buf[i * n + k] = self.eigenvectors[(i, k)] * rk;
+                }
+            }
+        }
+
+        let mut out = Mat::<f64>::try_zeros(n, n)?;
+        let mut any_nonzero = false;
+        for j in 0..n {
+            let w_row_j = &wt_buf[j * n..(j + 1) * n];
+            for i in j..n {
+                let w_row_i = &wt_buf[i * n..(i + 1) * n];
+                let raw = dot(w_row_i, w_row_j)?;
+                let val = scale_by_pow2_i64(raw, unscale_exp);
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!("{op_name} overflowed finite f64 range"),
+                    });
+                }
+                let clean = if val == 0.0 { 0.0 } else { val };
+                if clean != 0.0 {
+                    any_nonzero = true;
+                }
+                out[(i, j)] = clean;
+                out[(j, i)] = clean;
+            }
+        }
+        if !any_nonzero {
+            return Err(Error::NumericalInstability {
+                detail: format!("{op_name} underflowed to zero"),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Symmetric generalized inverse square root
+    /// $A^{+1/2} = Q \operatorname{diag}(d_0, \dots, d_{n-1}) Q^\top$, where
+    /// $d_i = \lambda_i^{-1/2}$ for $\lambda_i > \tau_{\text{rel}} \cdot \max(\lambda_{\max}, 0)$
+    /// and $d_i = 0$ otherwise.
+    ///
+    /// Splits $\lambda_i^{-1/2} = \lambda_i^{-1/4} \cdot \lambda_i^{-1/4}$ so `600`-decade spectra
+    /// (`diag(1e300, 1e-300)`) retain full 53-bit precision across every retained mode without
+    /// premature subnormal flushing. When `tol` is `None`, defaults to
+    /// $\tau_{\text{rel}} = n \cdot \varepsilon_{\text{mach}}$. Guarantees exact bitwise symmetry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NonFiniteInput`] if `tol` is non-finite, [`Error::InvalidInput`] if
+    /// `tol < 0.0`, [`Error::AllocationFailed`] on allocation failure, or
+    /// [`Error::NumericalInstability`] if $\lambda_i^{-1/2}$ overflows `f64::MAX`.
+    pub fn inv_sqrt_psd(&self, tol: Option<f64>) -> Result<Mat<f64>> {
+        let n = self.len();
+        let rel = resolve_opt_rel_tol("tol", tol, (n as f64) * f64::EPSILON)?;
+        let lam_max = self.eigenvalues.last().copied().unwrap_or(0.0).max(0.0);
+        if lam_max == 0.0 {
+            return Mat::<f64>::try_zeros(n, n);
+        }
+
+        let mut first_retained = None;
+        for (idx, &lam) in self.eigenvalues.iter().enumerate() {
+            if exceeds_rel_threshold(lam, rel, lam_max) {
+                first_retained = Some(idx);
+                break;
+            }
+        }
+        let Some(r_start) = first_retained else {
+            return Mat::<f64>::try_zeros(n, n);
+        };
+
+        let q_max = (-ilog2_floor_pos(self.eigenvalues[r_start])).div_euclid(4);
+        let q_min = (-ilog2_floor_pos(self.eigenvalues[n - 1])).div_euclid(4);
+        let q_shift = -(q_min + q_max) / 2;
+
+        let mut col_roots = vec![0.0_f64; n];
+        for idx in r_start..n {
+            let lam = self.eigenvalues[idx];
+            if lam > 0.0 {
+                let e_k = ilog2_floor_pos(lam);
+                let m_k = scale_by_pow2_exp(lam, -e_k);
+                let neg_ek = -e_k;
+                let q_k = neg_ek.div_euclid(4);
+                let rem_k = neg_ek.rem_euclid(4);
+                let frac_pow2 = match rem_k {
+                    0 => 1.0,
+                    1 => core::f64::consts::SQRT_2.sqrt(),
+                    2 => core::f64::consts::SQRT_2,
+                    _ => core::f64::consts::SQRT_2 * core::f64::consts::SQRT_2.sqrt(),
+                };
+                let mant_quarter = frac_pow2 / m_k.sqrt().sqrt();
+                col_roots[idx] = scale_by_pow2_exp(mant_quarter, q_k + q_shift);
+            }
+        }
+
+        self.reconstruct_from_shifted_roots(
+            &col_roots,
+            -2 * i64::from(q_shift),
+            "SymEig::inv_sqrt_psd",
+        )
+    }
+
+    /// Compute the symmetric positive-semidefinite pseudoinverse and retained numerical rank
+    /// `(A^+, rank)` where $A^+ = \sum_{\lambda_i > \tau} \lambda_i^{-1} q_i q_i^\top$ and
+    /// $\tau = \tau_{\text{rel}} \cdot \max(\lambda_{\max}, 0)$.
+    ///
+    /// Splits $\lambda_i^{-1} = \lambda_i^{-1/2} \cdot \lambda_i^{-1/2}$ across $W W^\top$ so
+    /// `600`-decade spectra (`diag(1e300, 1e-300)`) retain full 53-bit precision across every mode.
+    /// When `tol` is `None`, defaults to $\tau_{\text{rel}} = n \cdot \varepsilon_{\text{mach}}$.
+    /// Guarantees exact bitwise symmetry (`pinv[(i, j)].to_bits() == pinv[(j, i)].to_bits()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NonFiniteInput`] if `tol` is non-finite, [`Error::InvalidInput`] if
+    /// `tol < 0.0`, [`Error::AllocationFailed`] on allocation failure, or
+    /// [`Error::NumericalInstability`] if $A^+$ overflows `f64::MAX` or underflows to zero when
+    /// `rank > 0`.
+    pub fn psd_pinv_with_rank(&self, tol: Option<f64>) -> Result<(Mat<f64>, usize)> {
+        let n = self.len();
+        let rel = resolve_opt_rel_tol("tol", tol, (n as f64) * f64::EPSILON)?;
+        let lam_max = self.eigenvalues.last().copied().unwrap_or(0.0).max(0.0);
+        if lam_max == 0.0 {
+            return Ok((Mat::<f64>::try_zeros(n, n)?, 0));
+        }
+
+        let mut first_retained = None;
+        for (idx, &lam) in self.eigenvalues.iter().enumerate() {
+            if exceeds_rel_threshold(lam, rel, lam_max) {
+                first_retained = Some(idx);
+                break;
+            }
+        }
+        let Some(r_start) = first_retained else {
+            return Ok((Mat::<f64>::try_zeros(n, n)?, 0));
+        };
+
+        let rank = n - r_start;
+        let q_max = (-ilog2_floor_pos(self.eigenvalues[r_start])).div_euclid(2);
+        let q_min = (-ilog2_floor_pos(self.eigenvalues[n - 1])).div_euclid(2);
+        let ideal_shift = -(q_min + q_max) / 2;
+        let hi_cap = 490 - q_max;
+        let lo_cap = -505 - q_min;
+        let q_shift = if lo_cap <= hi_cap {
+            ideal_shift.clamp(lo_cap, hi_cap)
+        } else {
+            hi_cap
+        };
+
+        let mut col_roots = vec![0.0_f64; n];
+        for idx in r_start..n {
+            let lam = self.eigenvalues[idx];
+            if lam > 0.0 {
+                let e_k = ilog2_floor_pos(lam);
+                let m_k = scale_by_pow2_exp(lam, -e_k);
+                let neg_ek = -e_k;
+                let q_k = neg_ek.div_euclid(2);
+                let odd_factor = if neg_ek.rem_euclid(2) == 1 {
+                    core::f64::consts::SQRT_2
+                } else {
+                    1.0
+                };
+                let mant_half = odd_factor / m_k.sqrt();
+                col_roots[idx] = scale_by_pow2_exp(mant_half, q_k + q_shift);
+            }
+        }
+
+        let out = self.reconstruct_from_shifted_roots(
+            &col_roots,
+            -2 * i64::from(q_shift),
+            "SymEig::psd_pinv_with_rank",
+        )?;
+        Ok((out, rank))
+    }
+
+    /// Roy–Vetterli (2007) spectral-entropy effective rank:
+    ///
+    /// $$\operatorname{erank}(A) = \exp\!\left(-\sum_{i=0}^{n-1} p_i \ln p_i\right), \quad
+    /// p_i = \frac{|\lambda_i|}{\sum_{j=0}^{n-1} |\lambda_j|}.$$
+    ///
+    /// Normalizes $|\lambda_i|$ by an exact power of two (`scale_by_pow2_exp`) before summing so
+    /// `effective_rank` is `0`-ULP invariant under dyadic scaling across the entire finite `f64`
+    /// range (`f64::from_bits(1)..=f64::MAX`), returning `0.0` for the zero matrix and a value in
+    /// `[1.0, self.len() as f64]` otherwise.
+    #[must_use]
+    pub fn effective_rank(&self) -> f64 {
+        let max_abs = self
+            .eigenvalues
+            .iter()
+            .fold(0.0_f64, |acc, &ev| acc.max(ev.abs()));
+        if max_abs <= 0.0 || !max_abs.is_finite() {
+            return 0.0;
+        }
+        let max_exp = ilog2_floor_pos(max_abs);
+        let mut sum_w = 0.0_f64;
+        for &ev in &self.eigenvalues {
+            sum_w += scale_by_pow2_exp(ev.abs(), -max_exp);
+        }
+        if sum_w <= 0.0 || !sum_w.is_finite() {
+            return 0.0;
+        }
+        let mut entropy = 0.0_f64;
+        for &ev in &self.eigenvalues {
+            let p = scale_by_pow2_exp(ev.abs(), -max_exp) / sum_w;
+            if p > 0.0 {
+                entropy = (-p).mul_add(p.ln(), entropy);
+            }
+        }
+        entropy.exp().clamp(1.0, self.eigenvalues.len() as f64)
+    }
+
+    /// Eigenvalue participation ratio (inverse Herfindahl / effective number of independent PSD
+    /// modes):
+    ///
+    /// $$N_{\text{eff}}(A) = \frac{\left(\sum_{\lambda_i > 0} \lambda_i\right)^2}
+    /// {\sum_{\lambda_i > 0} \lambda_i^2}.$$
+    ///
+    /// Normalizes positive eigenvalues by an exact power of two (`0`-ULP dyadic scale invariance),
+    /// returning `0.0` when all eigenvalues satisfy $\lambda_i \le 0$ and a value in
+    /// `[1.0, self.len() as f64]` whenever at least one positive eigenvalue exists.
+    #[must_use]
+    pub fn participation_ratio(&self) -> f64 {
+        let max_pos = self.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+        if max_pos <= 0.0 || !max_pos.is_finite() {
+            return 0.0;
+        }
+        let max_exp = ilog2_floor_pos(max_pos);
+        let mut sum_u = 0.0_f64;
+        let mut sum_u2 = 0.0_f64;
+        for &lam in &self.eigenvalues {
+            if lam > 0.0 {
+                let u = scale_by_pow2_exp(lam, -max_exp);
+                sum_u += u;
+                sum_u2 = u.mul_add(u, sum_u2);
+            }
+        }
+        if sum_u2 > 0.0 && sum_u.is_finite() && sum_u2.is_finite() {
+            ((sum_u * sum_u) / sum_u2).clamp(1.0, self.eigenvalues.len() as f64)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Generalized symmetric-definite eigendecomposition solving $A v = \lambda B v$ for symmetric $A$
+/// and symmetric positive-definite $B \succ 0$.
+///
+/// Eigenvalues are sorted in non-decreasing (ascending) order
+/// ($\lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$), and the eigenvector matrix
+/// $V \in \mathbb{R}^{n \times n}$ is $B$-orthonormal ($V^\top B V = I_n$, $A V = B V \Lambda$).
+#[derive(Debug, Clone)]
+pub struct GenSymEig {
+    eigenvalues: Vec<f64>,
+    eigenvectors: Mat<f64>,
+}
+
+impl GenSymEig {
+    /// Solve the generalized symmetric-definite eigenproblem $A v = \lambda B v$ ($B \succ 0$)
+    /// with automatic FLOP- and outer-Rayon-aware parallelism dispatch.
+    ///
+    /// Uses [`EquilibratedCholesky`] congruence reduction ($C_B = D_B B D_B = L_C L_C^\top$,
+    /// $M = L_C^{-1} (D_B A D_B) L_C^{-\top}$) followed by [`SymEig`] and triangular
+    /// back-transformation $V = D_B L_C^{-\top} U$ via [`crate::Cholesky::solve_upper_t_mat`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `a` or `b` is empty, [`Error::DimensionMismatch`] if
+    /// `a` or `b` is not square or `a.shape() != b.shape()`, [`Error::NonFiniteInput`] on
+    /// non-finite entries, [`Error::NotPositiveDefinite`] if `b` (symmetrized) is not strictly
+    /// positive definite, [`Error::ConvergenceFailure`] if tridiagonal QR fails to converge, or
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`].
+    pub fn factor(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Self> {
+        Self::factor_with_par(a, b, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Solve $A v = \lambda B v$ ($B \succ 0$) using an explicit parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor`].
+    pub fn factor_with_par(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        let n = validate_non_empty_square_mat("GenSymEig::factor a", a)?;
+        let nb = validate_non_empty_square_mat("GenSymEig::factor b", b)?;
+        if n != nb {
+            return Err(Error::DimensionMismatch {
+                context: "GenSymEig::factor (a vs b dimension)".to_owned(),
+                expected: n,
+                actual: nb,
+            });
+        }
+        validate_finite_mat_named("a", a)?;
+        validate_finite_mat_named("b", b)?;
+
+        // Overflow-safe symmetrization of `b` prior to strict EquilibratedCholesky factorization.
+        let mut b_sym = Mat::<f64>::try_zeros(n, n)?;
+        for j in 0..n {
+            b_sym[(j, j)] = b[(j, j)];
+            for i in (j + 1)..n {
+                let avg = symmetric_avg(b[(i, j)], b[(j, i)]);
+                b_sym[(i, j)] = avg;
+                b_sym[(j, i)] = avg;
+            }
+        }
+
+        let eq_chol_b = EquilibratedCholesky::factor_with_par_and_policy(
+            b_sym.as_ref(),
+            par,
+            CholeskyJitterPolicy::Strict,
+        )?;
+        let diag_exps = eq_chol_b.diag_exponents();
+        let chol_c = eq_chol_b.equilibrated_factor();
+
+        // Symmetrize `a` and choose an exact centered power-of-two shift `a_shift` so
+        // `\tilde{A} = 2^{a_shift} D_B A_sym D_B` keeps `600`-decade multi-scale entries inside
+        // normal `f64` while leaving >= 48 bits of headroom for `solve_lower_mat`.
+        let mut min_target_exp = i64::MAX;
+        let mut max_target_exp = i64::MIN;
+        for j in 0..n {
+            let ej = i64::from(diag_exps[j]);
+            for i in j..n {
+                let avg = if i == j {
+                    a[(i, i)]
+                } else {
+                    symmetric_avg(a[(i, j)], a[(j, i)])
+                };
+                let av = avg.abs();
+                if av > 0.0 {
+                    let e = i64::from(ilog2_floor_pos(av)) + i64::from(diag_exps[i]) + ej;
+                    min_target_exp = min_target_exp.min(e);
+                    max_target_exp = max_target_exp.max(e);
+                }
+            }
+        }
+
+        let thresh = i64::from(SYMEIG_GLOBAL_EXP_THRESH);
+        let a_shift: i64 = if max_target_exp == i64::MIN
+            || (min_target_exp >= -thresh && max_target_exp <= thresh)
+        {
+            0
+        } else {
+            let ideal = -((min_target_exp + max_target_exp) / 2);
+            let hi_cap = 975 - max_target_exp;
+            let lo_cap = -1018 - min_target_exp;
+            if lo_cap <= hi_cap {
+                ideal.clamp(lo_cap, hi_cap)
+            } else {
+                hi_cap
+            }
+        };
+
+        let mut a_tilde = Mat::<f64>::try_zeros(n, n)?;
+        for j in 0..n {
+            let ej = i64::from(diag_exps[j]);
+            let djj = scale_by_pow2_i64(a[(j, j)], ej + ej + a_shift);
+            a_tilde[(j, j)] = djj;
+            for i in (j + 1)..n {
+                let avg = symmetric_avg(a[(i, j)], a[(j, i)]);
+                let scaled = scale_by_pow2_i64(avg, i64::from(diag_exps[i]) + ej + a_shift);
+                a_tilde[(i, j)] = scaled;
+                a_tilde[(j, i)] = scaled;
+            }
+        }
+
+        // Congruence reduction: M = L_C^{-1} \tilde{A} L_C^{-\top}.
+        let l_inv_a = chol_c.solve_lower_mat(a_tilde.as_ref())?;
+        let mut l_inv_a_t = Mat::<f64>::try_zeros(n, n)?;
+        for j in 0..n {
+            for i in 0..n {
+                l_inv_a_t[(i, j)] = l_inv_a[(j, i)];
+            }
+        }
+        let mut m_sym = chol_c.solve_lower_mat(l_inv_a_t.as_ref())?;
+        symmetrize_in_place(m_sym.as_mut())?;
+
+        let eig_m = SymEig::factor_with_par(m_sym.as_ref(), par)?;
+
+        let had_nonzero_m_eig = eig_m.eigenvalues().iter().any(|&v| v != 0.0);
+        let mut any_nonzero_eig = false;
+        let mut eigenvalues = Vec::with_capacity(n);
+        for &lam_m in eig_m.eigenvalues() {
+            let lam = scale_by_pow2_i64(lam_m, -a_shift);
+            if !lam.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: "GenSymEig::factor generalized eigenvalue overflowed finite f64 range"
+                        .to_owned(),
+                });
+            }
+            let clean = if lam == 0.0 { 0.0 } else { lam };
+            if clean != 0.0 {
+                any_nonzero_eig = true;
+            }
+            eigenvalues.push(clean);
+        }
+        if had_nonzero_m_eig && !any_nonzero_eig {
+            return Err(Error::NumericalInstability {
+                detail: "GenSymEig::factor generalized eigenvalues underflowed finite f64 range"
+                    .to_owned(),
+            });
+        }
+
+        // Back-transform B-orthonormal eigenvectors: V = D_B * L_C^{-\top} * U.
+        let mut v = chol_c.solve_upper_t_mat(eig_m.eigenvectors())?;
+        for col in 0..n {
+            let mut any_nonzero = false;
+            for (row, &ei) in diag_exps.iter().enumerate() {
+                let val = scale_by_pow2_exp(v[(row, col)], ei);
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail:
+                            "GenSymEig::factor generalized eigenvector overflowed finite f64 range"
+                                .to_owned(),
+                    });
+                }
+                if val != 0.0 {
+                    any_nonzero = true;
+                }
+                v[(row, col)] = val;
+            }
+            if !any_nonzero {
+                return Err(Error::NumericalInstability {
+                    detail: format!(
+                        "GenSymEig::factor generalized eigenvector {col} underflowed to zero"
+                    ),
+                });
+            }
+        }
+
+        Ok(Self {
+            eigenvalues,
+            eigenvectors: v,
+        })
+    }
+
+    /// Generalized eigenvalues in non-decreasing (ascending) order
+    /// ($\lambda_0 \le \dots \le \lambda_{n-1}$).
+    #[inline]
+    #[must_use]
+    pub fn eigenvalues(&self) -> &[f64] {
+        &self.eigenvalues
+    }
+
+    /// $B$-orthonormal generalized eigenvector matrix $V \in \mathbb{R}^{n \times n}$ satisfying
+    /// $V^\top B V = I_n$ and $A V = B V \Lambda$.
+    #[inline]
+    #[must_use]
+    pub fn eigenvectors(&self) -> MatRef<'_, f64> {
+        self.eigenvectors.as_ref()
+    }
+
+    /// Matrix dimension / eigenvalue count $n$.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.eigenvalues.len()
+    }
+
+    /// Returns `true` if empty (always `false` for validated non-empty matrices).
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.eigenvalues.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_blas::gemm;
+    use linearspan_core::{Error, Mat, MatRef, Par, Workspace, frobenius_norm};
+
+    use super::tridiag::{
+        SYMEIG_NB, accumulate_tridiag_q_in_place, tridiag_reduce_in_place,
+        tridiag_unblocked_col_major,
+    };
+    use super::{GenSymEig, SymEig, tridiag_eig_qr};
+
+    fn assert_bitwise_symmetric(m: MatRef<'_, f64>) {
+        assert_eq!(m.nrows(), m.ncols());
+        for j in 0..m.ncols() {
+            for i in (j + 1)..m.nrows() {
+                assert_eq!(
+                    m[(i, j)].to_bits(),
+                    m[(j, i)].to_bits(),
+                    "asymmetry at ({i}, {j})"
+                );
+            }
+        }
+    }
+
+    fn verify_symeig_invariants(a_sym: MatRef<'_, f64>, eig: &SymEig, tol: f64) {
+        let n = a_sym.nrows();
+        assert_eq!(eig.len(), n);
+        assert!(!eig.is_empty());
+
+        // Strictly ascending eigenvalues.
+        let evals = eig.eigenvalues();
+        for k in 0..n.saturating_sub(1) {
+            assert!(
+                evals[k] <= evals[k + 1],
+                "eigenvalues not ascending at {k}: {} > {}",
+                evals[k],
+                evals[k + 1]
+            );
+        }
+
+        // Orthonormality ||Q^T Q - I||_F <= tol.
+        let q = eig.eigenvectors();
+        let qtq = gemm(q.transpose(), q, Par::Seq).unwrap();
+        let ortho_diff = Mat::from_fn(n, n, |i, j| qtq[(i, j)] - if i == j { 1.0 } else { 0.0 });
+        let ortho_err = frobenius_norm(ortho_diff.as_ref()).unwrap();
+        assert!(
+            ortho_err <= tol,
+            "n={n}: ||Q^T Q - I||_F = {ortho_err:.3e} > {tol:.3e}"
+        );
+
+        // Backward reconstruction ||A - Q Lambda Q^T||_F / max(||A||_F, 1) <= tol.
+        let a_norm = frobenius_norm(a_sym).unwrap();
+        if a_norm > 0.0 {
+            let q_lam = Mat::from_fn(n, n, |i, j| q[(i, j)] * evals[j]);
+            let recon = gemm(q_lam.as_ref(), q.transpose(), Par::Seq).unwrap();
+            let diff = Mat::from_fn(n, n, |i, j| a_sym[(i, j)] - recon[(i, j)]);
+            let rel_err = frobenius_norm(diff.as_ref()).unwrap() / a_norm;
+            assert!(
+                rel_err <= tol,
+                "n={n}: ||A - Q L Q^T||_F / ||A||_F = {rel_err:.3e} > {tol:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn symeig_handles_1x1_2x2_zero_diagonal_and_wilkinson_clustered_spectra() {
+        // n = 1
+        let a1 = Mat::from_row_major_slice(&[-3.75], 1, 1).unwrap();
+        let e1 = SymEig::factor(a1.as_ref()).unwrap();
+        assert_eq!(e1.eigenvalues(), &[-3.75]);
+        assert_eq!(e1.eigenvectors()[(0, 0)], 1.0);
+
+        // n = 2 (symmetric + asymmetric off-diagonal symmetrized)
+        let a2 = Mat::from_row_major_slice(&[1.0, 2.5, 1.5, 1.0], 2, 2).unwrap();
+        let e2 = SymEig::factor(a2.as_ref()).unwrap();
+        assert!((e2.eigenvalues()[0] - (-1.0)).abs() <= 1e-14);
+        assert!((e2.eigenvalues()[1] - 3.0).abs() <= 1e-14);
+        let a2_sym = Mat::from_row_major_slice(&[1.0, 2.0, 2.0, 1.0], 2, 2).unwrap();
+        verify_symeig_invariants(a2_sym.as_ref(), &e2, 1e-14);
+
+        // Zero matrix
+        let z5 = Mat::<f64>::zeros(5, 5);
+        let ez = SymEig::factor(z5.as_ref()).unwrap();
+        assert_eq!(ez.eigenvalues(), &[0.0; 5]);
+        verify_symeig_invariants(z5.as_ref(), &ez, 1e-14);
+
+        // Diagonal matrix with unordered negative, zero, and repeated entries
+        let diag_vals = [5.0, -2.0, 0.0, 5.0, -2.0, 11.0, 0.0];
+        let ad = Mat::from_fn(7, 7, |i, j| if i == j { diag_vals[i] } else { 0.0 });
+        let ed = SymEig::factor(ad.as_ref()).unwrap();
+        let mut expected = diag_vals;
+        expected.sort_by(f64::total_cmp);
+        for (got, exp) in ed.eigenvalues().iter().zip(expected.iter()) {
+            assert!((got - exp).abs() <= 1e-14);
+        }
+        verify_symeig_invariants(ad.as_ref(), &ed, 1e-14);
+
+        // Wilkinson W_21^+ tridiagonal matrix: famous nearly-degenerate pairs (differing by ~1e-14)
+        let n_w = 21_usize;
+        let mid = (n_w / 2) as f64;
+        let w21 = Mat::from_fn(n_w, n_w, |i, j| {
+            if i == j {
+                (mid - (i as f64)).abs()
+            } else if i.abs_diff(j) == 1 {
+                1.0
+            } else {
+                0.0
+            }
+        });
+        let ew = SymEig::factor(w21.as_ref()).unwrap();
+        verify_symeig_invariants(w21.as_ref(), &ew, 1e-13);
+        // Top two eigenvalues of W_21^+ are clustered around 10.746194182903393 and 10.746194182903322.
+        assert!((ew.eigenvalues()[20] - 10.746_194_182_903_35).abs() <= 1e-12);
+        assert!((ew.eigenvalues()[20] - ew.eigenvalues()[19]).abs() <= 1e-12);
+
+        // Exact high-multiplicity repeated eigenvalues rotated by dense Householder similarity.
+        let mult_eigs = [
+            -3.0, -3.0, -3.0, -3.0, 0.0, 0.0, 0.0, 2.5, 2.5, 2.5, 2.5, 2.5, 7.0, 7.0, 7.0, 7.0,
+        ];
+        let n_m = mult_eigs.len();
+        let u_vec: Vec<f64> = (0..n_m).map(|i| ((i + 1) as f64 * 0.73).sin()).collect();
+        let u_norm_sq: f64 = u_vec.iter().map(|v| v * v).sum();
+        let q_h = Mat::from_fn(n_m, n_m, |i, j| {
+            (if i == j { 1.0 } else { 0.0 }) - 2.0 * u_vec[i] * u_vec[j] / u_norm_sq
+        });
+        let q_lam = Mat::from_fn(n_m, n_m, |i, j| q_h[(i, j)] * mult_eigs[j]);
+        let a_rep = gemm(q_lam.as_ref(), q_h.as_ref().transpose(), Par::Seq).unwrap();
+        let e_rep = SymEig::factor(a_rep.as_ref()).unwrap();
+        verify_symeig_invariants(a_rep.as_ref(), &e_rep, 1e-13);
+        for (&got, &exp) in e_rep.eigenvalues().iter().zip(mult_eigs.iter()) {
+            assert!((got - exp).abs() <= 1e-13, "got={got}, exp={exp}");
+        }
+    }
+
+    #[test]
+    fn symeig_blocked_n80_matches_unblocked_and_satisfies_1e_13_accuracy_across_layouts() {
+        for &n in &[20_usize, SYMEIG_NB + 2, 80] {
+            let a_cm = Mat::from_fn(n, n, |i, j| {
+                let lo = i.min(j);
+                let hi = i.max(j);
+                (((lo * 11 + hi * 17 + 5) % 37) as f64 - 18.0) * 0.15
+                    + if i == j { (i as f64) * 0.25 } else { 0.0 }
+            });
+            let a_rm = a_cm.to_row_major();
+
+            let eig_cm = SymEig::factor_with_par(a_cm.as_ref(), Par::Seq).unwrap();
+            let eig_rm = SymEig::factor_with_par(a_rm.as_ref(), Par::Seq).unwrap();
+
+            verify_symeig_invariants(a_cm.as_ref(), &eig_cm, 1e-13);
+            verify_symeig_invariants(a_cm.as_ref(), &eig_rm, 1e-13);
+
+            for k in 0..n {
+                assert!(
+                    (eig_cm.eigenvalues()[k] - eig_rm.eigenvalues()[k]).abs() <= 1e-12,
+                    "n={n}, k={k}: cm vs rm mismatch"
+                );
+            }
+
+            // Direct differential parity between blocked `dsytrd` (n = 80) and pure unblocked `dsytd2`.
+            if n == 80 {
+                let mut a_blk = a_cm.clone();
+                let mut d_blk = vec![0.0; n];
+                let mut e_blk = vec![0.0; n - 1];
+                let mut taus_blk = vec![0.0; n - 2];
+                let mut ws = Workspace::new();
+                tridiag_reduce_in_place(
+                    a_blk.as_mut(),
+                    &mut d_blk,
+                    &mut e_blk,
+                    &mut taus_blk,
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+
+                let mut a_unblk = a_cm.clone();
+                let mut d_unblk = vec![0.0; n];
+                let mut e_unblk = vec![0.0; n - 1];
+                let mut taus_unblk = vec![0.0; n - 2];
+                let mut work_p = vec![0.0; n];
+                tridiag_unblocked_col_major(
+                    a_unblk.as_mut(),
+                    &mut d_unblk,
+                    &mut e_unblk,
+                    &mut taus_unblk,
+                    &mut work_p,
+                )
+                .unwrap();
+
+                for i in 0..n {
+                    assert!(
+                        (d_blk[i] - d_unblk[i]).abs() <= 1e-12,
+                        "tridiag d[{i}] mismatch: {} vs {}",
+                        d_blk[i],
+                        d_unblk[i]
+                    );
+                }
+                for i in 0..(n - 1) {
+                    assert!(
+                        (e_blk[i] - e_unblk[i]).abs() <= 1e-12,
+                        "tridiag e[{i}] mismatch: {} vs {}",
+                        e_blk[i],
+                        e_unblk[i]
+                    );
+                }
+
+                let mut q_unblk = Mat::<f64>::zeros(n, n);
+                accumulate_tridiag_q_in_place(
+                    a_unblk.as_ref(),
+                    &taus_unblk,
+                    q_unblk.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                tridiag_eig_qr(&mut d_unblk, &mut e_unblk, q_unblk.as_mut()).unwrap();
+
+                for (k, &du) in d_unblk.iter().enumerate() {
+                    assert!(
+                        (eig_cm.eigenvalues()[k] - du).abs() <= 1e-12,
+                        "blocked vs unblocked eig[{k}] mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symeig_handles_extreme_scales_subnormals_near_max_and_true_overflow() {
+        let min_sub = f64::from_bits(1); // 2^-1074
+
+        // Off-diagonal 2x2 [[0, c], [c, 0]] across [2^-1074, 1.2e308] (catches pre-EVD a+b overflow at 1.2e308).
+        for &c in &[min_sub, 1e-300_f64, 1e-160, 1.0, 1e160, 1e300, 1.2e308] {
+            let m = Mat::from_fn(2, 2, |i, j| if i == j { 0.0 } else { c });
+            let eig = SymEig::factor(m.as_ref()).unwrap();
+            let evals = eig.eigenvalues();
+            if c == min_sub {
+                assert_eq!(evals[0], -min_sub);
+                assert_eq!(evals[1], min_sub);
+            } else {
+                assert!(((evals[0] + c) / c).abs() <= 1e-13, "c={c:e}: {evals:?}");
+                assert!(((evals[1] - c) / c).abs() <= 1e-13, "c={c:e}: {evals:?}");
+            }
+            let q = eig.eigenvectors();
+            let qtq = gemm(q.transpose(), q, Par::Seq).unwrap();
+            let id_err = Mat::from_fn(2, 2, |i, j| qtq[(i, j)] - if i == j { 1.0 } else { 0.0 });
+            assert!(frobenius_norm(id_err.as_ref()).unwrap() <= 1e-13);
+            assert!((eig.effective_rank() - 2.0).abs() <= 1e-13);
+        }
+
+        // Multi-scale block-diagonal matrix diag(1e300, 1e-100) (400-order-of-magnitude spread!).
+        let multi = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e-100], 2, 2).unwrap();
+        let eig_multi = SymEig::factor(multi.as_ref()).unwrap();
+        assert!(((eig_multi.eigenvalues()[0] - 1e-100) / 1e-100).abs() <= 1e-14);
+        assert!(((eig_multi.eigenvalues()[1] - 1e300) / 1e300).abs() <= 1e-14);
+
+        // Dyadic 0-ULP scale invariance of effective_rank & participation_ratio across 2^[-1020..1020].
+        let s3 = 3.0_f64.sqrt();
+        let s2 = 2.0_f64.sqrt();
+        let s6 = 6.0_f64.sqrt();
+        let q3 = Mat::from_row_major_slice(
+            &[
+                1.0 / s3,
+                1.0 / s2,
+                1.0 / s6,
+                1.0 / s3,
+                -1.0 / s2,
+                1.0 / s6,
+                1.0 / s3,
+                0.0,
+                -2.0 / s6,
+            ],
+            3,
+            3,
+        )
+        .unwrap();
+        let base_eigs = [1.5_f64, 2.0, 5.0];
+        let base_a = Mat::from_fn(3, 3, |i, j| {
+            (0..3).map(|k| q3[(i, k)] * base_eigs[k] * q3[(j, k)]).sum()
+        });
+        let eig_base = SymEig::factor(base_a.as_ref()).unwrap();
+        let er_base = eig_base.effective_rank();
+        let pr_base = eig_base.participation_ratio();
+
+        for &pow in &[-1020_i32, -500, -100, 100, 500, 1020] {
+            let scaled = Mat::from_fn(3, 3, |i, j| crate::scale_by_pow2_exp(base_a[(i, j)], pow));
+            let eig_s = SymEig::factor(scaled.as_ref()).unwrap();
+            assert_eq!(eig_s.effective_rank().to_bits(), er_base.to_bits());
+            assert_eq!(eig_s.participation_ratio().to_bits(), pr_base.to_bits());
+            for k in 0..3 {
+                let expected = crate::scale_by_pow2_exp(eig_base.eigenvalues()[k], pow);
+                assert!(((eig_s.eigenvalues()[k] - expected) / expected).abs() <= 1e-14);
+            }
+        }
+
+        // True eigenvalue overflow (4 * 1e308 > f64::MAX) fails closed with NumericalInstability.
+        let overflow_a = Mat::from_fn(4, 4, |_, _| 1.0e308);
+        assert!(matches!(
+            SymEig::factor(overflow_a.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
+    fn nearest_psd_covers_cholesky_fast_path_clip_path_bitwise_symmetry_and_near_max() {
+        // 1. Correlated non-diagonally-dominant 24x24 SPD matrix: exercises Cholesky fast path
+        //    (Gershgorin lower bound is negative due to off-diagonal correlation, Cholesky certifies SPD)
+        //    and preserves exact symmetrized entries bitwise!
+        let n = 24_usize;
+        let mut spd_asym = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                1.0
+            } else if i < j {
+                0.35
+            } else {
+                0.45
+            }
+        });
+        let expected_sym = Mat::<f64>::from_fn(n, n, |i, j| if i == j { 1.0 } else { 0.40 });
+        let mut ws = Workspace::new();
+        SymEig::nearest_psd_in_place(spd_asym.as_mut(), 1e-6, &mut ws).unwrap();
+        assert_bitwise_symmetric(spd_asym.as_ref());
+        for j in 0..n {
+            for i in 0..n {
+                assert_eq!(
+                    spd_asym[(i, j)].to_bits(),
+                    expected_sym[(i, j)].to_bits(),
+                    "Cholesky SPD shortcut should preserve exact symmetrized entry at ({i}, {j})"
+                );
+            }
+        }
+
+        // 2. Indefinite 3x3 correlation-like matrix with negative eigenvalue -1.0 -> clipped to floor.
+        let indef =
+            Mat::from_row_major_slice(&[1.0, 1.0, -1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0], 3, 3)
+                .unwrap();
+        let floor = 1e-4;
+        let psd = SymEig::nearest_psd(indef.as_ref(), floor).unwrap();
+        assert_bitwise_symmetric(psd.as_ref());
+        let eig_psd = SymEig::factor(psd.as_ref()).unwrap();
+        assert!(eig_psd.eigenvalues()[0] >= floor - 1e-13);
+
+        // Idempotence of nearest_psd(0.0).
+        let psd0 = SymEig::nearest_psd(indef.as_ref(), 0.0).unwrap();
+        let psd0_idem = SymEig::nearest_psd(psd0.as_ref(), 0.0).unwrap();
+        let diff = Mat::from_fn(3, 3, |i, j| psd0[(i, j)] - psd0_idem[(i, j)]);
+        assert!(frobenius_norm(diff.as_ref()).unwrap() <= 1e-13);
+
+        // Subnormal nearest_psd & near-f64::MAX nearest_psd stay finite and bitwise symmetric.
+        let min_sub = f64::from_bits(1);
+        let sub_rot =
+            Mat::from_row_major_slice(&[0.0, 6.0 * min_sub, 6.0 * min_sub, 0.0], 2, 2).unwrap();
+        let psd_sub = SymEig::nearest_psd(sub_rot.as_ref(), 0.0).unwrap();
+        assert_bitwise_symmetric(psd_sub.as_ref());
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!((psd_sub[(i, j)] - 3.0 * min_sub).abs() <= min_sub);
+            }
+        }
+
+        let near_max = Mat::from_row_major_slice(&[2.0, 2.1, 2.1, 3.0], 2, 2).unwrap();
+        let psd_max = SymEig::nearest_psd(near_max.as_ref(), f64::MAX).unwrap();
+        assert_bitwise_symmetric(psd_max.as_ref());
+        for i in 0..2 {
+            assert!(((psd_max[(i, i)] - f64::MAX) / f64::MAX).abs() <= 1e-14);
+        }
+
+        // Invalid min_eig rejected fail-closed.
+        assert!(matches!(
+            SymEig::nearest_psd(near_max.as_ref(), -1e-6),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            SymEig::nearest_psd(near_max.as_ref(), f64::NAN),
+            Err(Error::NonFiniteInput { .. })
+        ));
+
+        // Adversarial multi-scale indefinite 5x5 (`A[0,0] = 2^1000`, trailing 4x4 equicorrelated
+        // block with diagonal `2^-74`, off-diagonal `-0.45 * 2^-74`, true `lambda_min = -0.35 * 2^-74 < 0`):
+        // Gershgorin/Cholesky shortcut must NOT false-certify via subnormal off-diagonal flush, and
+        // clipped reconstruction must preserve BOTH `2^1000` and `1.45 * 2^-74` positive modes!
+        let p_hi = crate::pow2_f64(1000);
+        let p_lo = crate::pow2_f64(-74);
+        let a_ms = Mat::from_fn(5, 5, |i, j| {
+            if i == 0 && j == 0 {
+                p_hi
+            } else if i == 0 || j == 0 {
+                0.0
+            } else if i == j {
+                p_lo
+            } else {
+                -0.45 * p_lo
+            }
+        });
+        let psd_ms = SymEig::nearest_psd(a_ms.as_ref(), 0.0).unwrap();
+        assert_bitwise_symmetric(psd_ms.as_ref());
+        assert!(((psd_ms[(0, 0)] - p_hi) / p_hi).abs() <= 1e-13);
+        let blk4 = psd_ms
+            .as_ref()
+            .submatrix(1, 1, 4, 4)
+            .unwrap()
+            .to_owned_mat();
+        let eig_blk4 = SymEig::factor(blk4.as_ref()).unwrap();
+        assert!(
+            eig_blk4.eigenvalues()[0].abs() <= 1e-13 * p_lo,
+            "negative mode was not clipped: {}",
+            eig_blk4.eigenvalues()[0]
+        );
+        for k in 1..4 {
+            let expected = 1.45 * p_lo;
+            assert!(
+                ((eig_blk4.eigenvalues()[k] - expected) / expected).abs() <= 1e-13,
+                "mode {k} lost: got {}, expected {expected}",
+                eig_blk4.eigenvalues()[k]
+            );
+        }
+
+        // 600-decade `nearest_psd` & `project_psd` on `diag(-1.0, 1e300, 1e-300)` preserve `1e-300`!
+        let diag600_indef =
+            Mat::from_row_major_slice(&[-1.0, 0.0, 0.0, 0.0, 1e300, 0.0, 0.0, 0.0, 1e-300], 3, 3)
+                .unwrap();
+        let near600 = SymEig::nearest_psd(diag600_indef.as_ref(), 0.0).unwrap();
+        let proj600 = SymEig::factor(diag600_indef.as_ref())
+            .unwrap()
+            .project_psd(0.0)
+            .unwrap();
+        for m600 in [&near600, &proj600] {
+            assert_bitwise_symmetric(m600.as_ref());
+            assert_eq!(m600[(0, 0)], 0.0);
+            assert!(((m600[(1, 1)] - 1e300) / 1e300).abs() <= 1e-13);
+            assert!(((m600[(2, 2)] - 1e-300) / 1e-300).abs() <= 1e-13);
+        }
+    }
+
+    #[test]
+    fn sqrt_psd_inv_sqrt_psd_psd_pinv_effective_rank_and_participation_ratio() {
+        // Rank-2 PSD 3x3 matrix with eigenvalues [0.0, 4.0, 9.0].
+        let q = Mat::from_row_major_slice(
+            &[
+                1.0 / 3.0,
+                2.0 / 3.0,
+                2.0 / 3.0,
+                2.0 / 3.0,
+                1.0 / 3.0,
+                -2.0 / 3.0,
+                2.0 / 3.0,
+                -2.0 / 3.0,
+                1.0 / 3.0,
+            ],
+            3,
+            3,
+        )
+        .unwrap();
+        let lams = [0.0_f64, 4.0, 9.0];
+        let a = Mat::from_fn(3, 3, |i, j| {
+            (0..3).map(|k| q[(i, k)] * lams[k] * q[(j, k)]).sum()
+        });
+
+        let eig = SymEig::factor(a.as_ref()).unwrap();
+        let root = eig.sqrt_psd().unwrap();
+        let inv_root = eig.inv_sqrt_psd(Some(1e-12)).unwrap();
+        let (pinv, rank) = eig.psd_pinv_with_rank(Some(1e-12)).unwrap();
+
+        assert_eq!(rank, 2);
+        assert_bitwise_symmetric(root.as_ref());
+        assert_bitwise_symmetric(inv_root.as_ref());
+        assert_bitwise_symmetric(pinv.as_ref());
+
+        // root * root == A
+        let root_sq = gemm(root.as_ref(), root.as_ref(), Par::Seq).unwrap();
+        let err_root = Mat::from_fn(3, 3, |i, j| root_sq[(i, j)] - a[(i, j)]);
+        assert!(frobenius_norm(err_root.as_ref()).unwrap() <= 1e-13);
+
+        // inv_root * inv_root == pinv
+        let inv_root_sq = gemm(inv_root.as_ref(), inv_root.as_ref(), Par::Seq).unwrap();
+        let err_inv = Mat::from_fn(3, 3, |i, j| inv_root_sq[(i, j)] - pinv[(i, j)]);
+        assert!(frobenius_norm(err_inv.as_ref()).unwrap() <= 1e-13);
+
+        // Moore-Penrose A * pinv * A == A and pinv * A * pinv == pinv.
+        let ap = gemm(a.as_ref(), pinv.as_ref(), Par::Seq).unwrap();
+        let apa = gemm(ap.as_ref(), a.as_ref(), Par::Seq).unwrap();
+        let pap = gemm(pinv.as_ref(), ap.as_ref(), Par::Seq).unwrap();
+        assert!(
+            frobenius_norm(Mat::from_fn(3, 3, |i, j| apa[(i, j)] - a[(i, j)]).as_ref()).unwrap()
+                <= 1e-12
+        );
+        assert!(
+            frobenius_norm(Mat::from_fn(3, 3, |i, j| pap[(i, j)] - pinv[(i, j)]).as_ref()).unwrap()
+                <= 1e-13
+        );
+
+        // Equicorrelated 5x5 matrix C(rho): participation_ratio == 5 / (1 + 4 * rho^2).
+        let k = 5_usize;
+        for rho in [0.0, 0.25, 0.5, 0.85, 1.0] {
+            let c = Mat::from_fn(k, k, |i, j| if i == j { 1.0 } else { rho });
+            let ec = SymEig::factor(c.as_ref()).unwrap();
+            let expected_pr = (k as f64) / (1.0 + ((k - 1) as f64) * rho * rho);
+            assert!(
+                (ec.participation_ratio() - expected_pr).abs() <= 1e-12,
+                "rho={rho}: got {}, expected {expected_pr}",
+                ec.participation_ratio()
+            );
+        }
+        let e_zero = SymEig::factor(Mat::<f64>::zeros(3, 3).as_ref()).unwrap();
+        assert_eq!(e_zero.effective_rank(), 0.0);
+        assert_eq!(e_zero.participation_ratio(), 0.0);
+
+        // Ultra-wide 600-decade spread `diag(1e300, 1e-300)` with `tol = Some(0.0)`:
+        // symmetric factor splitting `L^{-1/2} * L^{-1/2}` preserves full 53-bit accuracy on BOTH modes!
+        let wide_psd = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e-300], 2, 2).unwrap();
+        let eig_wide = SymEig::factor(wide_psd.as_ref()).unwrap();
+        let (pinv_wide, rank_wide) = eig_wide.psd_pinv_with_rank(Some(0.0)).unwrap();
+        assert_eq!(rank_wide, 2);
+        assert_bitwise_symmetric(pinv_wide.as_ref());
+        assert!(((pinv_wide[(0, 0)] - 1e-300) / 1e-300).abs() <= 1e-13);
+        assert!(((pinv_wide[(1, 1)] - 1e300) / 1e300).abs() <= 1e-13);
+
+        let inv_sqrt_wide = eig_wide.inv_sqrt_psd(Some(0.0)).unwrap();
+        assert_bitwise_symmetric(inv_sqrt_wide.as_ref());
+        assert!(((inv_sqrt_wide[(0, 0)] - 1e-150) / 1e-150).abs() <= 1e-13);
+        assert!(((inv_sqrt_wide[(1, 1)] - 1e150) / 1e150).abs() <= 1e-13);
+
+        // Full IEEE-754 span `diag(1e308, f64::from_bits(1))` `sqrt_psd` preserves all 53 bits!
+        let min_sub = f64::from_bits(1);
+        let span_full = Mat::from_row_major_slice(&[1e308, 0.0, 0.0, min_sub], 2, 2).unwrap();
+        let root_full = SymEig::factor(span_full.as_ref())
+            .unwrap()
+            .sqrt_psd()
+            .unwrap();
+        assert_bitwise_symmetric(root_full.as_ref());
+        assert!(((root_full[(0, 0)] - 1e154) / 1e154).abs() <= 1e-13);
+        let expected_sub_root = min_sub.sqrt();
+        assert!(
+            ((root_full[(1, 1)] - expected_sub_root) / expected_sub_root).abs() <= 1e-14,
+            "got {}, expected {expected_sub_root}",
+            root_full[(1, 1)]
+        );
+    }
+
+    #[test]
+    fn gen_sym_eig_verifies_b_orthonormality_residual_extreme_scales_and_rejects_non_spd_b() {
+        for &n in &[1_usize, 5, 24] {
+            let a = Mat::from_fn(n, n, |i, j| {
+                let lo = i.min(j);
+                let hi = i.max(j);
+                (((lo * 7 + hi * 13 + 2) % 23) as f64 - 11.0) * 0.3
+            });
+            let g = Mat::from_fn(n, n, |i, j| {
+                (((i * 5 + j * 11 + 1) % 19) as f64 - 9.0) * 0.1
+            });
+            let mut b = gemm(g.as_ref(), g.as_ref().transpose(), Par::Seq).unwrap();
+            for i in 0..n {
+                b[(i, i)] += 2.0 + (i as f64) * 0.15;
+            }
+
+            let geig = GenSymEig::factor(a.as_ref(), b.as_ref()).unwrap();
+            assert_eq!(geig.len(), n);
+            assert!(!geig.is_empty());
+
+            let evals = geig.eigenvalues();
+            for k in 0..n.saturating_sub(1) {
+                assert!(evals[k] <= evals[k + 1]);
+            }
+
+            let v = geig.eigenvectors();
+            // Verify ||V^T B V - I||_F <= 1e-12.
+            let bv = gemm(b.as_ref(), v, Par::Seq).unwrap();
+            let vtbv = gemm(v.transpose(), bv.as_ref(), Par::Seq).unwrap();
+            let ortho_err = frobenius_norm(
+                Mat::from_fn(n, n, |i, j| vtbv[(i, j)] - if i == j { 1.0 } else { 0.0 }).as_ref(),
+            )
+            .unwrap();
+            assert!(
+                ortho_err <= 1e-12,
+                "n={n}: ||V^T B V - I||_F = {ortho_err:.3e}"
+            );
+
+            // Verify ||A V - B V Lambda||_F / max(||A||_F, 1) <= 1e-12.
+            let av = gemm(a.as_ref(), v, Par::Seq).unwrap();
+            let resid = Mat::from_fn(n, n, |i, j| av[(i, j)] - bv[(i, j)] * evals[j]);
+            let a_norm = frobenius_norm(a.as_ref()).unwrap().max(1.0);
+            let rel_resid = frobenius_norm(resid.as_ref()).unwrap() / a_norm;
+            assert!(
+                rel_resid <= 1e-12,
+                "n={n}: ||A V - B V L||_F / ||A||_F = {rel_resid:.3e}"
+            );
+        }
+
+        // Extreme-scale 1e-250 / 1e250 generalized problem (A and B both scaled by 1e-250 or 1e250).
+        for &scale in &[1e-250_f64, 1e250_f64] {
+            let a = Mat::from_row_major_slice(
+                &[6.0 * scale, 2.0 * scale, 2.0 * scale, 3.0 * scale],
+                2,
+                2,
+            )
+            .unwrap();
+            let b = Mat::from_row_major_slice(
+                &[2.0 * scale, 0.5 * scale, 0.5 * scale, 1.5 * scale],
+                2,
+                2,
+            )
+            .unwrap();
+            let ge = GenSymEig::factor(a.as_ref(), b.as_ref()).unwrap();
+            let ge_ref = GenSymEig::factor(
+                Mat::from_row_major_slice(&[6.0, 2.0, 2.0, 3.0], 2, 2)
+                    .unwrap()
+                    .as_ref(),
+                Mat::from_row_major_slice(&[2.0, 0.5, 0.5, 1.5], 2, 2)
+                    .unwrap()
+                    .as_ref(),
+            )
+            .unwrap();
+            for k in 0..2 {
+                assert!(
+                    (ge.eigenvalues()[k] - ge_ref.eigenvalues()[k]).abs() <= 1e-12,
+                    "scale={scale:e}: eig[{k}] mismatch"
+                );
+            }
+        }
+
+        // Non-SPD `b` and mismatched shapes rejected fail-closed.
+        let a2 = Mat::from_row_major_slice(&[1.0, 0.0, 0.0, 2.0], 2, 2).unwrap();
+        let b_indef = Mat::from_row_major_slice(&[1.0, 3.0, 3.0, 1.0], 2, 2).unwrap();
+        assert!(matches!(
+            GenSymEig::factor(a2.as_ref(), b_indef.as_ref()),
+            Err(Error::NotPositiveDefinite { .. })
+        ));
+        let b3 = Mat::from_fn(3, 3, |i, j| if i == j { 1.0 } else { 0.0 });
+        assert!(matches!(
+            GenSymEig::factor(a2.as_ref(), b3.as_ref()),
+            Err(Error::DimensionMismatch { .. })
+        ));
+
+        // 600-decade multi-scale `GenSymEig::factor(diag(1e300, 1e-300), I_2)` preserves both modes!
+        let a_wide = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e-300], 2, 2).unwrap();
+        let b_id2 = Mat::from_row_major_slice(&[1.0, 0.0, 0.0, 1.0], 2, 2).unwrap();
+        let ge_wide = GenSymEig::factor(a_wide.as_ref(), b_id2.as_ref()).unwrap();
+        assert!(((ge_wide.eigenvalues()[0] - 1e-300) / 1e-300).abs() <= 1e-13);
+        assert!(((ge_wide.eigenvalues()[1] - 1e300) / 1e300).abs() <= 1e-13);
+
+        // Unrepresentable generalized eigenvalue underflow (`1e-200 * I_2` vs `1e200 * I_2` -> `1e-400`)
+        // fails closed with `Error::NumericalInstability` (while exact `A = 0` still succeeds).
+        let a_tiny = Mat::from_row_major_slice(&[1e-200, 0.0, 0.0, 1e-200], 2, 2).unwrap();
+        let b_huge = Mat::from_row_major_slice(&[1e200, 0.0, 0.0, 1e200], 2, 2).unwrap();
+        assert!(matches!(
+            GenSymEig::factor(a_tiny.as_ref(), b_huge.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let ge_zero = GenSymEig::factor(Mat::<f64>::zeros(2, 2).as_ref(), b_huge.as_ref()).unwrap();
+        assert_eq!(ge_zero.eigenvalues(), &[0.0, 0.0]);
+    }
+}

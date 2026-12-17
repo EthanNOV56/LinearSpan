@@ -1,0 +1,539 @@
+//! Blocked (`dgebrd` + `dlabrd`) and unblocked (`dgebd2`) Golub–Kahan Householder upper
+//! bidiagonalization $U_B^\top A V_B = B$ for $m \ge n$, blocked compact-WY QR pre-reduction for
+//! tall-skinny inputs ($m \ge 1.6 n$), and backward compact-WY (`dorgbr`) accumulation of thin
+//! $U_B \in \mathbb{R}^{m \times n}$ and $V_B \in \mathbb{R}^{n \times n}$.
+
+use linearspan_blas::{
+    apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
+    build_block_householder_t, gemm_into, gemv_into, gemv_t_into, ger_into, householder_reflector,
+    scal,
+};
+use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace};
+
+/// Panel block size for `dgebrd`/`dlabrd` blocked Golub–Kahan bidiagonalization and `dorgbr`
+/// compact-WY accumulation.
+#[cfg(not(miri))]
+pub(crate) const BIDIAG_NB: usize = 32;
+#[cfg(miri)]
+pub(crate) const BIDIAG_NB: usize = 16;
+
+/// Panel block size for tall-skinny compact-WY QR pre-reduction (`m >= 1.6 * n`).
+#[cfg(not(miri))]
+pub(crate) const SVD_QR_NB: usize = 48;
+#[cfg(miri)]
+pub(crate) const SVD_QR_NB: usize = 16;
+
+/// Unblocked Golub–Kahan upper bidiagonalization (`LAPACK dgebd2`) on a column-major $m \times n$
+/// ($m \ge n$) submatrix `a`.
+pub(crate) fn bidiag_unblocked_col_major(
+    mut a: MatMut<'_, f64>,
+    d: &mut [f64],
+    e: &mut [f64],
+    tau_u: &mut [f64],
+    tau_v: &mut [f64],
+    work: &mut [f64],
+    row_buf: &mut [f64],
+) -> Result<()> {
+    let m = a.nrows();
+    let n = a.ncols();
+    if n == 0 {
+        return Ok(());
+    }
+
+    for j in 0..n {
+        // 1. Left Householder reflector H_j annihilating `a[(j + 1)..m, j]`.
+        let (d_j, tu_j) = {
+            let mut col_j = a.reborrow_mut().col_mut(j)?;
+            let col_slice =
+                col_j
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "bidiag_unblocked_col_major requires column-major storage"
+                            .to_owned(),
+                    })?;
+            householder_reflector(&mut col_slice[j..m])
+        };
+        d[j] = d_j;
+        tau_u[j] = tu_j;
+
+        if tu_j != 0.0 && j + 1 < n {
+            let (left_cols, right_cols) = a.reborrow_mut().split_at_col_mut(j + 1)?;
+            let u_col = left_cols.as_ref().col(j)?;
+            let u_full = u_col
+                .try_as_col_major_slice()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "bidiag_unblocked_col_major requires column-major storage".to_owned(),
+                })?;
+            let u_vec = &u_full[j..m];
+            let mut a_trail = right_cols.subrows_mut(j, m - j)?;
+            let w = &mut work[..n - j - 1];
+            gemv_t_into(0.0, w, 1.0, a_trail.as_ref(), u_vec)?;
+            ger_into(-tu_j, u_vec, w, a_trail.reborrow_mut())?;
+        }
+
+        // 2. Right Householder reflector G_j annihilating `a[j, (j + 2)..n]` (when j + 2 < n).
+        if j + 1 < n {
+            if j + 2 == n {
+                e[j] = a[(j, j + 1)];
+            } else {
+                let rlen = n - j - 1;
+                let rslice = &mut row_buf[..rlen];
+                for (off, slot) in rslice.iter_mut().enumerate() {
+                    *slot = a[(j, j + 1 + off)];
+                }
+                let (e_j, tv_j) = householder_reflector(rslice);
+                e[j] = e_j;
+                tau_v[j] = tv_j;
+
+                for (off, &val) in rslice.iter().enumerate() {
+                    a[(j, j + 1 + off)] = val;
+                }
+
+                if tv_j != 0.0 && j + 1 < m {
+                    let mut a_bot_right =
+                        a.reborrow_mut()
+                            .submatrix_mut(j + 1, j + 1, m - j - 1, rlen)?;
+                    let w = &mut work[..m - j - 1];
+                    gemv_into(0.0, w, 1.0, a_bot_right.as_ref(), rslice)?;
+                    ger_into(-tv_j, w, rslice, a_bot_right.reborrow_mut())?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Reduce a panel of `nb` rows and columns of an $m_r \times n_c$ ($m_r \ge n_c \ge \text{nb} + 2$)
+/// column-major matrix `m_mat` to upper bidiagonal form (`LAPACK dlabrd`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal LAPACK dlabrd panel kernel passes pre-sliced views directly."
+)]
+fn reduce_panel_dlabrd(
+    mut m_mat: MatMut<'_, f64>,
+    nb: usize,
+    mut x_mat: MatMut<'_, f64>,
+    mut y_mat: MatMut<'_, f64>,
+    d_panel: &mut [f64],
+    e_panel: &mut [f64],
+    tau_u_panel: &mut [f64],
+    tau_v_panel: &mut [f64],
+    z_buf: &mut [f64],
+    row_buf: &mut [f64],
+) -> Result<()> {
+    let mr = m_mat.nrows();
+    let nc = m_mat.ncols();
+    x_mat.fill(0.0);
+    y_mat.fill(0.0);
+
+    for l in 0..nb {
+        if l > 0 {
+            for p in 0..l {
+                z_buf[p] = y_mat[(l, p)];
+            }
+            {
+                let (v_prev_cols, right_cols) = m_mat.reborrow_mut().split_at_col_mut(l)?;
+                let v_prev = v_prev_cols.as_ref().submatrix(l, 0, mr - l, l)?;
+                let mut col_l = right_cols.col_mut(0)?;
+                let col_slice =
+                    col_l
+                        .try_as_col_major_slice_mut()
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "reduce_panel_dlabrd requires column-major storage".to_owned(),
+                        })?;
+                gemv_into(1.0, &mut col_slice[l..mr], -1.0, v_prev, &z_buf[..l])?;
+            }
+
+            for p in 0..l {
+                z_buf[p] = m_mat[(p, l)];
+            }
+            {
+                let x_prev = x_mat.as_ref().submatrix(l, 0, mr - l, l)?;
+                let mut col_l = m_mat.reborrow_mut().col_mut(l)?;
+                let col_slice =
+                    col_l
+                        .try_as_col_major_slice_mut()
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "reduce_panel_dlabrd requires column-major storage".to_owned(),
+                        })?;
+                gemv_into(1.0, &mut col_slice[l..mr], -1.0, x_prev, &z_buf[..l])?;
+            }
+        }
+
+        let (d_val, tu_val) = {
+            let mut col_l = m_mat.reborrow_mut().col_mut(l)?;
+            let col_slice =
+                col_l
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "reduce_panel_dlabrd requires column-major storage".to_owned(),
+                    })?;
+            householder_reflector(&mut col_slice[l..mr])
+        };
+        d_panel[l] = d_val;
+        tau_u_panel[l] = tu_val;
+
+        if tu_val != 0.0 {
+            let m_ref = m_mat.as_ref();
+            let v_col = m_ref.col(l)?;
+            let v_full = v_col
+                .try_as_col_major_slice()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "reduce_panel_dlabrd requires column-major storage".to_owned(),
+                })?;
+            let v_l = &v_full[l..mr];
+
+            let (y_prev_cols, y_right) = y_mat.reborrow_mut().split_at_col_mut(l)?;
+            let mut y_col_l = y_right.col_mut(0)?;
+            let y_col_slice =
+                y_col_l
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "reduce_panel_dlabrd requires column-major Y workspace".to_owned(),
+                    })?;
+            let y_sub = &mut y_col_slice[l + 1..nc];
+
+            let m_rect = m_ref.submatrix(l, l + 1, mr - l, nc - l - 1)?;
+            gemv_t_into(0.0, y_sub, 1.0, m_rect, v_l)?;
+
+            if l > 0 {
+                let v_prev = m_ref.submatrix(l, 0, mr - l, l)?;
+                let y_prev = y_prev_cols.as_ref().submatrix(l + 1, 0, nc - l - 1, l)?;
+                gemv_t_into(0.0, &mut z_buf[..l], 1.0, v_prev, v_l)?;
+                gemv_into(1.0, y_sub, -1.0, y_prev, &z_buf[..l])?;
+
+                let x_prev = x_mat.as_ref().submatrix(l, 0, mr - l, l)?;
+                let u_prev_t = m_ref.submatrix(0, l + 1, l, nc - l - 1)?;
+                gemv_t_into(0.0, &mut z_buf[..l], 1.0, x_prev, v_l)?;
+                gemv_t_into(1.0, y_sub, -1.0, u_prev_t, &z_buf[..l])?;
+            }
+
+            scal(tu_val, y_sub);
+        }
+
+        let rlen = nc - l - 1;
+        let rslice = &mut row_buf[..rlen];
+        for (off, slot) in rslice.iter_mut().enumerate() {
+            *slot = m_mat[(l, l + 1 + off)];
+        }
+        for p in 0..=l {
+            z_buf[p] = m_mat[(l, p)];
+        }
+        {
+            let y_inc = y_mat.as_ref().submatrix(l + 1, 0, rlen, l + 1)?;
+            gemv_into(1.0, rslice, -1.0, y_inc, &z_buf[..=l])?;
+        }
+        if l > 0 {
+            for p in 0..l {
+                z_buf[p] = x_mat[(l, p)];
+            }
+            let u_prev_t = m_mat.as_ref().submatrix(0, l + 1, l, rlen)?;
+            gemv_t_into(1.0, rslice, -1.0, u_prev_t, &z_buf[..l])?;
+        }
+
+        let (e_val, tv_val) = householder_reflector(rslice);
+        e_panel[l] = e_val;
+        tau_v_panel[l] = tv_val;
+        for (off, &val) in rslice.iter().enumerate() {
+            m_mat[(l, l + 1 + off)] = val;
+        }
+
+        if tv_val != 0.0 {
+            let m_ref = m_mat.as_ref();
+            let (x_prev_cols, x_right) = x_mat.reborrow_mut().split_at_col_mut(l)?;
+            let mut x_col_l = x_right.col_mut(0)?;
+            let x_col_slice =
+                x_col_l
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "reduce_panel_dlabrd requires column-major X workspace".to_owned(),
+                    })?;
+            let x_sub = &mut x_col_slice[l + 1..mr];
+
+            let m_sub = m_ref.submatrix(l + 1, l + 1, mr - l - 1, rlen)?;
+            gemv_into(0.0, x_sub, 1.0, m_sub, rslice)?;
+
+            let y_inc = y_mat.as_ref().submatrix(l + 1, 0, rlen, l + 1)?;
+            let v_inc = m_ref.submatrix(l + 1, 0, mr - l - 1, l + 1)?;
+            gemv_t_into(0.0, &mut z_buf[..=l], 1.0, y_inc, rslice)?;
+            gemv_into(1.0, x_sub, -1.0, v_inc, &z_buf[..=l])?;
+
+            if l > 0 {
+                let u_prev_t = m_ref.submatrix(0, l + 1, l, rlen)?;
+                let x_prev = x_prev_cols.as_ref().submatrix(l + 1, 0, mr - l - 1, l)?;
+                gemv_into(0.0, &mut z_buf[..l], 1.0, u_prev_t, rslice)?;
+                gemv_into(1.0, x_sub, -1.0, x_prev, &z_buf[..l])?;
+            }
+
+            scal(tv_val, x_sub);
+        }
+    }
+
+    Ok(())
+}
+
+/// Reduce a column-major matrix `a` ($m \times n$, $m \ge n \ge 1$) to upper bidiagonal form
+/// $U_B^\top A V_B = B$ (`LAPACK dgebrd`) using blocked BLAS-3 panel reductions (`BIDIAG_NB`) while
+/// `n - k0 >= BIDIAG_NB + 2` and finishing via [`bidiag_unblocked_col_major`].
+pub(crate) fn bidiag_reduce_in_place(
+    mut a: MatMut<'_, f64>,
+    d: &mut [f64],
+    e: &mut [f64],
+    tau_u: &mut [f64],
+    tau_v: &mut [f64],
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let m = a.nrows();
+    let n = a.ncols();
+    if n == 0 {
+        return Ok(());
+    }
+
+    let mut z_buf = [0.0_f64; BIDIAG_NB + 1];
+    let mut work_buf = vec![0.0_f64; m];
+    let mut row_buf = vec![0.0_f64; n];
+    let (mut x_store, mut y_store) = if n >= BIDIAG_NB + 2 {
+        (
+            Mat::<f64>::try_zeros(m, BIDIAG_NB)?,
+            Mat::<f64>::try_zeros(n, BIDIAG_NB)?,
+        )
+    } else {
+        (Mat::<f64>::try_zeros(0, 0)?, Mat::<f64>::try_zeros(0, 0)?)
+    };
+
+    let mut k0 = 0_usize;
+    while k0 + BIDIAG_NB + 1 < n {
+        let mr = m - k0;
+        let nc = n - k0;
+        let nb = BIDIAG_NB;
+        let rem_r = mr - nb;
+        let rem_c = nc - nb;
+
+        let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, mr, nc)?;
+        let mut x_mat = x_store.as_mut().subrows_mut(0, mr)?;
+        let mut y_mat = y_store.as_mut().subrows_mut(0, nc)?;
+
+        reduce_panel_dlabrd(
+            sub.reborrow_mut(),
+            nb,
+            x_mat.reborrow_mut(),
+            y_mat.reborrow_mut(),
+            &mut d[k0..k0 + nb],
+            &mut e[k0..k0 + nb],
+            &mut tau_u[k0..k0 + nb],
+            &mut tau_v[k0..k0 + nb],
+            &mut z_buf[..=nb],
+            &mut row_buf[..nc],
+        )?;
+
+        let (left_panel, mut right_panel) = sub.split_at_col_mut(nb)?;
+        let v_trail = left_panel.as_ref().subrows(nb, rem_r)?;
+        let x_trail = x_mat.as_ref().subrows(nb, rem_r)?;
+
+        {
+            let y_trail = y_mat.as_ref().subrows(nb, rem_c)?;
+            let m_trail = right_panel.reborrow_mut().subrows_mut(nb, rem_r)?;
+            gemm_into(1.0, m_trail, -1.0, v_trail, y_trail.transpose(), par, ws)?;
+        }
+
+        // Reuse `y_mat[0..rem_c, 0..nb]` to hold `U_trail` (`right_panel[0..nb, 0..rem_c]^T`) so
+        // `m_trail` can be mutably borrowed cleanly in safe column-major storage.
+        for c in 0..rem_c {
+            for r in 0..nb {
+                y_mat[(c, r)] = right_panel[(r, c)];
+            }
+        }
+        let u_trail = y_mat.as_ref().subrows(0, rem_c)?;
+        let m_trail = right_panel.subrows_mut(nb, rem_r)?;
+        gemm_into(1.0, m_trail, -1.0, x_trail, u_trail.transpose(), par, ws)?;
+
+        k0 += nb;
+    }
+
+    let rem_r = m - k0;
+    let rem_c = n - k0;
+    let a_rem = a.submatrix_mut(k0, k0, rem_r, rem_c)?;
+    let e_rem = if k0 < n { &mut e[k0..n - 1] } else { &mut [] };
+    let tv_rem = if k0 + 2 <= n {
+        &mut tau_v[k0..n - 2]
+    } else {
+        &mut []
+    };
+    bidiag_unblocked_col_major(
+        a_rem,
+        &mut d[k0..n],
+        e_rem,
+        &mut tau_u[k0..n],
+        tv_rem,
+        &mut work_buf[..rem_r],
+        &mut row_buf[..rem_c],
+    )
+}
+
+/// Accumulate thin left bidiagonal basis $U_B = H_0 \cdots H_{n-1} [I_n; 0] \in \mathbb{R}^{m \times n}$
+/// and right bidiagonal basis $V_B = G_0 \cdots G_{n-3} = \operatorname{diag}(1, Q_V) \in \mathbb{R}^{n \times n}$
+/// via backward BLAS-3 compact-WY block application (`LAPACK dorgbr`).
+pub(crate) fn accumulate_bidiag_uv(
+    a_factors: MatRef<'_, f64>,
+    tau_u: &[f64],
+    tau_v: &[f64],
+    mut u_out: MatMut<'_, f64>,
+    mut v_out: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let m = a_factors.nrows();
+    let n = a_factors.ncols();
+
+    u_out.fill(0.0);
+    for j in 0..n {
+        u_out[(j, j)] = 1.0;
+    }
+    v_out.fill(0.0);
+    for j in 0..n {
+        v_out[(j, j)] = 1.0;
+    }
+
+    let mut t_buf = [0.0_f64; BIDIAG_NB * BIDIAG_NB];
+
+    let num_u_blocks = n.div_ceil(BIDIAG_NB);
+    for blk_idx in (0..num_u_blocks).rev() {
+        let b0 = blk_idx * BIDIAG_NB;
+        let kb = (n - b0).min(BIDIAG_NB);
+        let v_blk = a_factors.submatrix(b0, b0, m - b0, kb)?;
+        let mut t_mat = MatMut::from_col_major_slice_mut(&mut t_buf[..kb * kb], kb, kb)?;
+        build_block_householder_t(v_blk, &tau_u[b0..b0 + kb], t_mat.reborrow_mut(), ws)?;
+        let u_sub = u_out.reborrow_mut().submatrix_mut(b0, b0, m - b0, n - b0)?;
+        apply_block_householder_left_in_place(v_blk, t_mat.as_ref(), u_sub, par, ws)?;
+    }
+
+    if n > 2 {
+        let k_v = n - 2;
+        let sub_dim = n - 1;
+        let a_t = a_factors.transpose();
+        let num_v_blocks = k_v.div_ceil(BIDIAG_NB);
+        for blk_idx in (0..num_v_blocks).rev() {
+            let b0 = blk_idx * BIDIAG_NB;
+            let kb = (k_v - b0).min(BIDIAG_NB);
+            let rows = sub_dim - b0;
+
+            let v_blk = a_t.submatrix(1 + b0, b0, rows, kb)?;
+            let mut t_mat = MatMut::from_col_major_slice_mut(&mut t_buf[..kb * kb], kb, kb)?;
+            build_block_householder_t(v_blk, &tau_v[b0..b0 + kb], t_mat.reborrow_mut(), ws)?;
+            let v_sub = v_out
+                .reborrow_mut()
+                .submatrix_mut(1 + b0, 1 + b0, rows, rows)?;
+            apply_block_householder_left_in_place(v_blk, t_mat.as_ref(), v_sub, par, ws)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Blocked compact-WY QR pre-reduction for tall-skinny matrices ($m \ge 1.6 n$).
+pub(crate) fn blocked_qr_prereduce(
+    mut qr: MatMut<'_, f64>,
+    mut t_factors: MatMut<'_, f64>,
+    taus: &mut [f64],
+    mut r_out: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let m = qr.nrows();
+    let n = qr.ncols();
+    let mut work = [0.0_f64; SVD_QR_NB];
+
+    let mut b0 = 0_usize;
+    while b0 < n {
+        let kb = (n - b0).min(SVD_QR_NB);
+
+        for j_loc in 0..kb {
+            let j = b0 + j_loc;
+            let (beta, tau) = {
+                let mut col_j = qr.reborrow_mut().col_mut(j)?;
+                let col_slice =
+                    col_j
+                        .try_as_col_major_slice_mut()
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "blocked_qr_prereduce requires column-major storage".to_owned(),
+                        })?;
+                householder_reflector(&mut col_slice[j..m])
+            };
+            taus[j] = tau;
+
+            if tau != 0.0 && j_loc + 1 < kb {
+                let rem_panel = kb - j_loc - 1;
+                let (left, right) = qr.reborrow_mut().split_at_col_mut(j + 1)?;
+                let v_col = left.as_ref().col(j)?;
+                let v_full = v_col
+                    .try_as_col_major_slice()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "blocked_qr_prereduce requires column-major storage".to_owned(),
+                    })?;
+                let v_vec = &v_full[j..m];
+                let mut panel_rem = right.submatrix_mut(j, 0, m - j, rem_panel)?;
+                let w = &mut work[..rem_panel];
+                gemv_t_into(0.0, w, 1.0, panel_rem.as_ref(), v_vec)?;
+                ger_into(-tau, v_vec, w, panel_rem.reborrow_mut())?;
+            }
+
+            qr[(j, j)] = beta;
+        }
+
+        let (panel_cols, trail_cols) = qr.reborrow_mut().split_at_col_mut(b0 + kb)?;
+        let v_blk = panel_cols.as_ref().submatrix(b0, b0, m - b0, kb)?;
+        let mut t_blk = t_factors.reborrow_mut().submatrix_mut(0, b0, kb, kb)?;
+        build_block_householder_t(v_blk, &taus[b0..b0 + kb], t_blk.reborrow_mut(), ws)?;
+
+        let rem_cols = n - (b0 + kb);
+        if rem_cols > 0 {
+            let trail_sub = trail_cols.subrows_mut(b0, m - b0)?;
+            apply_block_householder_transpose_left_in_place(
+                v_blk,
+                t_blk.as_ref(),
+                trail_sub,
+                par,
+                ws,
+            )?;
+        }
+
+        b0 += kb;
+    }
+
+    r_out.fill(0.0);
+    for j in 0..n {
+        for i in 0..=j {
+            r_out[(i, j)] = qr[(i, j)];
+        }
+    }
+    Ok(())
+}
+
+/// Multiply $U = Q_1 U_R \in \mathbb{R}^{m \times n}$ from a pre-reduced compact-WY QR
+/// factorization (`qr`, `t_factors`) and $n \times n$ inner left singular vectors `u_r` in
+/// $O(m n^2)$ BLAS-3 time without materializing $m \times m$ $Q$.
+pub(crate) fn apply_qr_prereduce_q(
+    qr: MatRef<'_, f64>,
+    t_factors: MatRef<'_, f64>,
+    u_r: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<Mat<f64>> {
+    let m = qr.nrows();
+    let n = qr.ncols();
+    let mut u_full = Mat::<f64>::try_zeros(m, n)?;
+    u_full.as_mut().subrows_mut(0, n)?.copy_from(u_r)?;
+
+    let num_blocks = n.div_ceil(SVD_QR_NB);
+    for blk_idx in (0..num_blocks).rev() {
+        let b0 = blk_idx * SVD_QR_NB;
+        let kb = (n - b0).min(SVD_QR_NB);
+        let v_blk = qr.submatrix(b0, b0, m - b0, kb)?;
+        let t_blk = t_factors.submatrix(0, b0, kb, kb)?;
+        let u_sub = u_full.as_mut().subrows_mut(b0, m - b0)?;
+        apply_block_householder_left_in_place(v_blk, t_blk, u_sub, par, ws)?;
+    }
+    Ok(u_full)
+}

@@ -1,0 +1,522 @@
+//! Blocked (`dsytrd` + `dlatrd`) and unblocked (`dsytd2`) Householder reduction of a real
+//! symmetric matrix to tridiagonal form $Q^\top A Q = T$, plus backward compact-WY (`dorgtr`)
+//! accumulation of the orthogonal basis $Q$.
+
+use linearspan_blas::{
+    apply_block_householder_left_in_place, axpy, build_block_householder_t, dot, gemm_into,
+    gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
+};
+use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace};
+
+/// Panel block size for `dsytrd`/`dlatrd` blocked Householder tridiagonalization and `dorgtr`
+/// compact-WY orthogonal accumulation.
+#[cfg(not(miri))]
+pub(crate) const SYMEIG_NB: usize = 32;
+#[cfg(miri)]
+pub(crate) const SYMEIG_NB: usize = 16;
+
+/// Unblocked lower-triangle Householder tridiagonalization (`LAPACK dsytd2`, `UPLO = 'L'`) on a
+/// column-major $m \times m$ trailing submatrix `a_sub`, writing:
+/// - `d_sub[0..m]` (tridiagonal main diagonal),
+/// - `e_sub[0..m - 1]` (tridiagonal off-diagonal),
+/// - `taus_sub[0..m.saturating_sub(2)]` (Householder scalar factors $\tau_j$),
+/// - unit-lower-trapezoidal reflector vectors into `a_sub[1..m, 0..m.saturating_sub(2)]` with
+///   `a_sub[(j + 1, j)] == 1.0`.
+pub(crate) fn tridiag_unblocked_col_major(
+    mut a_sub: MatMut<'_, f64>,
+    d_sub: &mut [f64],
+    e_sub: &mut [f64],
+    taus_sub: &mut [f64],
+    work_p: &mut [f64],
+) -> Result<()> {
+    let m = a_sub.nrows();
+    if m == 0 {
+        return Ok(());
+    }
+    if m == 1 {
+        d_sub[0] = a_sub[(0, 0)];
+        return Ok(());
+    }
+
+    for j in 0..(m - 2) {
+        d_sub[j] = a_sub[(j, j)];
+        let tail_len = m - j - 1;
+
+        let (beta, tau) = {
+            let mut col_j = a_sub.reborrow_mut().col_mut(j)?;
+            let col_slice =
+                col_j
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "tridiag_unblocked_col_major requires column-major storage"
+                            .to_owned(),
+                    })?;
+            householder_reflector(&mut col_slice[j + 1..m])
+        };
+        e_sub[j] = beta;
+        taus_sub[j] = tau;
+
+        if tau != 0.0 {
+            let (left, mut trail) = a_sub.reborrow_mut().split_at_col_mut(j + 1)?;
+            let v_col = left.as_ref().col(j)?;
+            let v_full = v_col
+                .try_as_col_major_slice()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "tridiag_unblocked_col_major requires column-major storage".to_owned(),
+                })?;
+            let v = &v_full[j + 1..m];
+            let mut trail_sq = trail.reborrow_mut().subrows_mut(j + 1, tail_len)?;
+
+            // p = tau * A_sub * v (reads strictly lower triangle of `trail_sq`).
+            let p = &mut work_p[..tail_len];
+            symv_into(0.0, p, tau, trail_sq.as_ref(), v)?;
+
+            // w = p - 0.5 * tau * (p^T v) * v (overwriting `p`).
+            let pv = dot(p, v)?;
+            let alpha = -0.5 * tau * pv;
+            axpy(alpha, v, p)?;
+
+            // Symmetric rank-2 update of lower triangle: A_sub <- A_sub - v w^T - w v^T.
+            for c in 0..tail_len {
+                let vc = v[c];
+                let wc = p[c];
+                let mut col_c = trail_sq.reborrow_mut().col_mut(c)?;
+                if let Some(dst_col) = col_c.try_as_col_major_slice_mut() {
+                    for r in c..tail_len {
+                        dst_col[r] = (-v[r]).mul_add(wc, (-p[r]).mul_add(vc, dst_col[r]));
+                    }
+                } else {
+                    for r in c..tail_len {
+                        let cur = trail_sq[(r, c)];
+                        trail_sq[(r, c)] = (-v[r]).mul_add(wc, (-p[r]).mul_add(vc, cur));
+                    }
+                }
+            }
+        }
+    }
+
+    // Final 2x2 corner (already tridiagonal; zero reflector needed).
+    d_sub[m - 2] = a_sub[(m - 2, m - 2)];
+    e_sub[m - 2] = a_sub[(m - 1, m - 2)];
+    d_sub[m - 1] = a_sub[(m - 1, m - 1)];
+    Ok(())
+}
+
+/// Reduce a panel of `nb` columns of an $m \times m$ ($m \ge \text{nb} + 2$) lower-triangular
+/// symmetric matrix `m_mat` (`LAPACK dlatrd`, `UPLO = 'L'`).
+fn reduce_panel_dlatrd(
+    mut m_mat: MatMut<'_, f64>,
+    nb: usize,
+    mut w_mat: MatMut<'_, f64>,
+    d_panel: &mut [f64],
+    e_panel: &mut [f64],
+    taus_panel: &mut [f64],
+    z_buf: &mut [f64],
+) -> Result<()> {
+    let m = m_mat.nrows();
+    w_mat.fill(0.0);
+
+    for l in 0..nb {
+        if l > 0 {
+            for p in 0..l {
+                z_buf[p] = w_mat[(l, p)];
+            }
+            {
+                let (v_prev_cols, right_cols) = m_mat.reborrow_mut().split_at_col_mut(l)?;
+                let v_prev = v_prev_cols.as_ref().submatrix(l, 0, m - l, l)?;
+                let mut col_l_view = right_cols.col_mut(0)?;
+                let col_l =
+                    col_l_view
+                        .try_as_col_major_slice_mut()
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "reduce_panel_dlatrd requires column-major storage".to_owned(),
+                        })?;
+                gemv_into(1.0, &mut col_l[l..m], -1.0, v_prev, &z_buf[..l])?;
+            }
+
+            for p in 0..l {
+                z_buf[p] = m_mat[(l, p)];
+            }
+            {
+                let w_prev = w_mat.as_ref().submatrix(l, 0, m - l, l)?;
+                let mut col_l_view = m_mat.reborrow_mut().col_mut(l)?;
+                let col_l =
+                    col_l_view
+                        .try_as_col_major_slice_mut()
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "reduce_panel_dlatrd requires column-major storage".to_owned(),
+                        })?;
+                gemv_into(1.0, &mut col_l[l..m], -1.0, w_prev, &z_buf[..l])?;
+            }
+        }
+
+        d_panel[l] = m_mat[(l, l)];
+
+        let (beta, tau) = {
+            let mut col_l_view = m_mat.reborrow_mut().col_mut(l)?;
+            let col_l =
+                col_l_view
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "reduce_panel_dlatrd requires column-major storage".to_owned(),
+                    })?;
+            householder_reflector(&mut col_l[l + 1..m])
+        };
+        e_panel[l] = beta;
+        taus_panel[l] = tau;
+
+        if tau == 0.0 {
+            continue;
+        }
+
+        let sub_len = m - l - 1;
+        let m_ref = m_mat.as_ref();
+        let v_l_col = m_ref.col(l)?;
+        let v_l_full = v_l_col
+            .try_as_col_major_slice()
+            .ok_or_else(|| Error::InvalidInput {
+                detail: "reduce_panel_dlatrd requires column-major storage".to_owned(),
+            })?;
+        let v_l = &v_l_full[l + 1..m];
+        let m_sub = m_ref.submatrix(l + 1, l + 1, sub_len, sub_len)?;
+
+        let (w_prev_cols, w_right) = w_mat.reborrow_mut().split_at_col_mut(l)?;
+        let mut w_col_l_view = w_right.col_mut(0)?;
+        let w_col_l =
+            w_col_l_view
+                .try_as_col_major_slice_mut()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "reduce_panel_dlatrd requires column-major W workspace".to_owned(),
+                })?;
+        let w_sub = &mut w_col_l[l + 1..m];
+
+        symv_into(0.0, w_sub, 1.0, m_sub, v_l)?;
+
+        if l > 0 {
+            let w_sub_prev = w_prev_cols.as_ref().submatrix(l + 1, 0, sub_len, l)?;
+            let v_sub_prev = m_ref.submatrix(l + 1, 0, sub_len, l)?;
+
+            gemv_t_into(0.0, &mut z_buf[..l], 1.0, w_sub_prev, v_l)?;
+            gemv_into(1.0, w_sub, -1.0, v_sub_prev, &z_buf[..l])?;
+
+            gemv_t_into(0.0, &mut z_buf[..l], 1.0, v_sub_prev, v_l)?;
+            gemv_into(1.0, w_sub, -1.0, w_sub_prev, &z_buf[..l])?;
+        }
+
+        scal(tau, w_sub);
+        let alpha = -0.5 * tau * dot(w_sub, v_l)?;
+        axpy(alpha, v_l, w_sub)?;
+    }
+
+    Ok(())
+}
+
+/// Reduce a column-major symmetric matrix `a` ($n \times n$, reading strictly its lower triangle
+/// $i \ge j$) to symmetric tridiagonal form $Q^\top A Q = T$ (`LAPACK dsytrd`, `UPLO = 'L'`).
+pub(crate) fn tridiag_reduce_in_place(
+    mut a: MatMut<'_, f64>,
+    d: &mut [f64],
+    e: &mut [f64],
+    taus: &mut [f64],
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let n = a.nrows();
+    if n == 0 {
+        return Ok(());
+    }
+    if n == 1 {
+        d[0] = a[(0, 0)];
+        return Ok(());
+    }
+
+    let mut z_buf = [0.0_f64; SYMEIG_NB];
+    let mut p_buf = vec![0.0_f64; n];
+    let mut w_store = if n >= SYMEIG_NB + 2 {
+        Mat::<f64>::try_zeros(n, SYMEIG_NB)?
+    } else {
+        Mat::<f64>::try_zeros(0, 0)?
+    };
+
+    let mut k0 = 0_usize;
+    while k0 + SYMEIG_NB + 1 < n {
+        let m = n - k0;
+        let nb = SYMEIG_NB;
+        let rem = m - nb;
+
+        let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, m, m)?;
+        let mut w_mat = w_store.as_mut().subrows_mut(0, m)?;
+
+        reduce_panel_dlatrd(
+            sub.reborrow_mut(),
+            nb,
+            w_mat.reborrow_mut(),
+            &mut d[k0..k0 + nb],
+            &mut e[k0..k0 + nb],
+            &mut taus[k0..k0 + nb],
+            &mut z_buf,
+        )?;
+
+        let (panel_cols, trail_cols) = sub.split_at_col_mut(nb)?;
+        let v_trail = panel_cols.as_ref().subrows(nb, rem)?;
+        let w_trail = w_mat.as_ref().subrows(nb, rem)?;
+        let mut m_trail = trail_cols.subrows_mut(nb, rem)?;
+
+        gemm_into(
+            1.0,
+            m_trail.reborrow_mut(),
+            -1.0,
+            v_trail,
+            w_trail.transpose(),
+            par,
+            ws,
+        )?;
+        gemm_into(1.0, m_trail, -1.0, w_trail, v_trail.transpose(), par, ws)?;
+
+        k0 += nb;
+    }
+
+    let rem = n - k0;
+    let a_rem = a.submatrix_mut(k0, k0, rem, rem)?;
+    let taus_rem = if k0 + 2 <= n {
+        &mut taus[k0..n - 2]
+    } else {
+        &mut []
+    };
+    tridiag_unblocked_col_major(
+        a_rem,
+        &mut d[k0..n],
+        &mut e[k0..n - 1],
+        taus_rem,
+        &mut p_buf[..rem],
+    )
+}
+
+/// Zero-heap-allocation tridiagonal reduction + `dorgtr` orthogonal accumulation operating purely
+/// over pre-checked-out [`Workspace`] slices (`a_col_major` of length `n * n`, `q_col_major` of
+/// length `n * n`, `w_buf` of length `n * SYMEIG_NB`, and `p_buf` of length `n`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal zero-alloc WorkspaceFrame kernel accepts pre-split 64B-aligned buffers directly."
+)]
+pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
+    a_buf: &mut [f64],
+    q_buf: &mut [f64],
+    n: usize,
+    d: &mut [f64],
+    e: &mut [f64],
+    taus: &mut [f64],
+    w_buf: &mut [f64],
+    p_buf: &mut [f64],
+) -> Result<()> {
+    let mut z_buf = [0.0_f64; SYMEIG_NB];
+
+    {
+        let mut a = MatMut::from_col_major_slice_mut(a_buf, n, n)?;
+        let mut k0 = 0_usize;
+        while k0 + SYMEIG_NB + 1 < n {
+            let m = n - k0;
+            let nb = SYMEIG_NB;
+            let rem = m - nb;
+
+            let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, m, m)?;
+            let mut w_mat = MatMut::from_col_major_slice_mut(&mut w_buf[..m * nb], m, nb)?;
+
+            reduce_panel_dlatrd(
+                sub.reborrow_mut(),
+                nb,
+                w_mat.reborrow_mut(),
+                &mut d[k0..k0 + nb],
+                &mut e[k0..k0 + nb],
+                &mut taus[k0..k0 + nb],
+                &mut z_buf,
+            )?;
+
+            // Update ONLY the lower triangle (`r >= c`) of `m_trail` (`rem x rem`) in 1/2 the FLOPs
+            // of two full GEMMs using unit-stride `axpy`, with zero Workspace re-entry!
+            let (panel_cols, mut trail_cols) = sub.split_at_col_mut(nb)?;
+            let v_trail = panel_cols.as_ref().subrows(nb, rem)?;
+            let w_trail = w_mat.as_ref().subrows(nb, rem)?;
+
+            for p in 0..nb {
+                let v_col_view = v_trail.col(p)?;
+                let w_col_view = w_trail.col(p)?;
+                let v_slice =
+                    v_col_view
+                        .try_as_col_major_slice()
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "expected col-major v_trail".to_owned(),
+                        })?;
+                let w_slice =
+                    w_col_view
+                        .try_as_col_major_slice()
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "expected col-major w_trail".to_owned(),
+                        })?;
+
+                for c in 0..rem {
+                    let vc = v_slice[c];
+                    let wc = w_slice[c];
+                    let mut m_col_view = trail_cols.reborrow_mut().col_mut(c)?;
+                    let m_col = m_col_view.try_as_col_major_slice_mut().ok_or_else(|| {
+                        Error::InvalidInput {
+                            detail: "expected col-major m_trail".to_owned(),
+                        }
+                    })?;
+                    let dst = &mut m_col[nb + c..nb + rem];
+                    if wc != 0.0 {
+                        axpy(-wc, &v_slice[c..rem], dst)?;
+                    }
+                    if vc != 0.0 {
+                        axpy(-vc, &w_slice[c..rem], dst)?;
+                    }
+                }
+            }
+
+            k0 += nb;
+        }
+
+        let rem = n - k0;
+        let a_rem = a.submatrix_mut(k0, k0, rem, rem)?;
+        let taus_rem = if k0 + 2 <= n {
+            &mut taus[k0..n - 2]
+        } else {
+            &mut []
+        };
+        tridiag_unblocked_col_major(
+            a_rem,
+            &mut d[k0..n],
+            &mut e[k0..n - 1],
+            taus_rem,
+            &mut p_buf[..rem],
+        )?;
+    }
+
+    // Backward compact-WY `dorgtr` accumulation directly into `q_buf` using `w_buf` as scratch.
+    q_buf.fill(0.0);
+    for i in 0..n {
+        q_buf[i * n + i] = 1.0;
+    }
+    if n <= 2 {
+        return Ok(());
+    }
+
+    let mut t_tile = [0.0_f64; SYMEIG_NB * SYMEIG_NB];
+    let k_trd = n - 2;
+    let num_blocks = k_trd.div_ceil(SYMEIG_NB);
+    for blk_idx in (0..num_blocks).rev() {
+        let b0 = blk_idx * SYMEIG_NB;
+        let kb = (k_trd - b0).min(SYMEIG_NB);
+        let n_cols = (n - 1) - b0;
+
+        // Build upper-triangular `kb x kb` compact-WY `T` in `t_tile`.
+        for j_loc in 0..kb {
+            let g_col = b0 + j_loc;
+            let tau_j = taus[g_col];
+            t_tile[j_loc * kb + j_loc] = tau_j;
+            if j_loc == 0 {
+                continue;
+            }
+            if tau_j == 0.0 {
+                for r in 0..j_loc {
+                    t_tile[j_loc * kb + r] = 0.0;
+                }
+                continue;
+            }
+            let v_j_tail = &a_buf[g_col * n + (g_col + 2)..(g_col + 1) * n];
+            for (r, z_slot) in z_buf.iter_mut().enumerate().take(j_loc) {
+                let g_r = b0 + r;
+                let v_r_at_j = a_buf[g_r * n + (g_col + 1)];
+                let v_r_tail = &a_buf[g_r * n + (g_col + 2)..(g_r + 1) * n];
+                let d_tail = dot(v_r_tail, v_j_tail)?;
+                *z_slot = -tau_j * (v_r_at_j + d_tail);
+            }
+            for r in 0..j_loc {
+                let mut sum = 0.0_f64;
+                for (c_idx, &zc) in z_buf.iter().enumerate().take(j_loc).skip(r) {
+                    sum = t_tile[c_idx * kb + r].mul_add(zc, sum);
+                }
+                t_tile[j_loc * kb + r] = sum;
+            }
+        }
+
+        // Apply `I - V_blk * T * V_blk^T` to `q_buf[(1 + b0)..n, (1 + b0)..n]` using `w_buf[..kb * n_cols]`.
+        let w_slice = &mut w_buf[..kb * n_cols];
+        for c_off in 0..n_cols {
+            let q_col_idx = 1 + b0 + c_off;
+            let q_col = &q_buf[q_col_idx * n + (1 + b0)..(q_col_idx + 1) * n];
+            let w_col = &mut w_slice[c_off * kb..(c_off + 1) * kb];
+            for (loc_r, w_slot) in w_col.iter_mut().enumerate() {
+                let g_col = b0 + loc_r;
+                let v_tail = &a_buf[g_col * n + (g_col + 2)..(g_col + 1) * n];
+                let tail_dot = dot(v_tail, &q_col[loc_r + 1..])?;
+                *w_slot = q_col[loc_r] + tail_dot;
+            }
+            for loc_r in 0..kb {
+                let mut sum = 0.0_f64;
+                for p_idx in loc_r..kb {
+                    sum = t_tile[p_idx * kb + loc_r].mul_add(w_col[p_idx], sum);
+                }
+                w_col[loc_r] = sum;
+            }
+        }
+
+        for c_off in 0..n_cols {
+            let q_col_idx = 1 + b0 + c_off;
+            let q_col = &mut q_buf[q_col_idx * n + (1 + b0)..(q_col_idx + 1) * n];
+            let w_col = &w_slice[c_off * kb..(c_off + 1) * kb];
+            for (loc_r, &w_val) in w_col.iter().enumerate() {
+                if w_val != 0.0 {
+                    q_col[loc_r] -= w_val;
+                    let g_col = b0 + loc_r;
+                    let v_tail = &a_buf[g_col * n + (g_col + 2)..(g_col + 1) * n];
+                    if !v_tail.is_empty() {
+                        axpy(-w_val, v_tail, &mut q_col[loc_r + 1..])?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Accumulate the orthogonal tridiagonalization basis
+/// $Q = H_0 H_1 \cdots H_{n-3} = \operatorname{diag}(1, Q_{\text{sub}}) \in \mathbb{R}^{n \times n}$
+/// into `q` in place via backward BLAS-3 compact-WY block application (`LAPACK dorgtr`, `UPLO = 'L'`).
+pub(crate) fn accumulate_tridiag_q_in_place(
+    a_factors: MatRef<'_, f64>,
+    taus: &[f64],
+    mut q: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let n = a_factors.nrows();
+    q.fill(0.0);
+    for i in 0..n {
+        q[(i, i)] = 1.0;
+    }
+    if n <= 2 {
+        return Ok(());
+    }
+
+    let mut t_buf = [0.0_f64; SYMEIG_NB * SYMEIG_NB];
+    let k_trd = n - 2;
+    let sub_dim = n - 1;
+
+    let num_blocks = k_trd.div_ceil(SYMEIG_NB);
+    for blk_idx in (0..num_blocks).rev() {
+        let b0 = blk_idx * SYMEIG_NB;
+        let kb = (k_trd - b0).min(SYMEIG_NB);
+        let rows = sub_dim - b0;
+
+        let v_blk = a_factors.submatrix(1 + b0, b0, rows, kb)?;
+        let mut t_mat = MatMut::from_col_major_slice_mut(&mut t_buf[..kb * kb], kb, kb)?;
+        build_block_householder_t(v_blk, &taus[b0..b0 + kb], t_mat.reborrow_mut(), ws)?;
+
+        let q_sub = q.reborrow_mut().submatrix_mut(1 + b0, 1 + b0, rows, rows)?;
+        apply_block_householder_left_in_place(v_blk, t_mat.as_ref(), q_sub, par, ws)?;
+    }
+
+    Ok(())
+}

@@ -1,0 +1,1290 @@
+//! Thin Singular Value Decomposition ($A = U \Sigma V^\top$, [`ThinSvd`]) with built-in exact
+//! power-of-two equilibration, tall-skinny / wide blocked compact-WY QR pre-reduction, blocked
+//! Golub–Kahan Householder bidiagonalization (`dgebrd` + `dlabrd`), and Demmel–Kahan zero-shift
+//! implicit QR iteration (`bidiag_svd_qr`, `dbdsqr`-equivalent).
+//!
+//! - **Extreme-scale power-of-two equilibration:** Inputs spanning IEEE-754 subnormals
+//!   (`f64::from_bits(1)`) through `1e308` are pre-shifted by an exact power of two (`0`-ULP
+//!   mantissa preservation) before factorization and unscaled afterward, failing closed with
+//!   [`Error::NumericalInstability`] if any rescaled singular value overflows `f64::MAX`.
+//! - **Fast $O(m n^2)$ / $O(n m^2)$ rectangular pre-reduction:** Whenever $m \ge 1.6 n$ (or
+//!   $n \ge 1.6 m$ via transpose duality), reduces to an $n \times n$ (or $m \times m$) upper
+//!   triangle $R$ via blocked BLAS-3 compact-WY QR before bidiagonalization and multiplies
+//!   $U = Q_1 U_R$ without materializing $m \times m$ $Q$.
+//! - **Wave-3 D&C seam:** Exposes `pub(crate)` `bidiag_svd_qr` for Wave-3 Divide-and-Conquer
+//!   Bidiagonal SVD (`min(m, n) >= 128`) base cases and differential oracle checks.
+
+mod bidiag;
+mod qr_iter;
+
+pub(crate) use qr_iter::bidiag_svd_qr;
+
+use linearspan_blas::{dot, gemv_into, gemv_t_into};
+use linearspan_core::{
+    Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_factor_par,
+    auto_gemm_par, l2_norm, validate_finite_mat_named, validate_finite_slice_named,
+};
+
+use self::bidiag::{
+    SVD_QR_NB, accumulate_bidiag_uv, apply_qr_prereduce_q, bidiag_reduce_in_place,
+    blocked_qr_prereduce,
+};
+use crate::{
+    centered_rhs_shift, centered_spectrum_shift, exceeds_rel_threshold, ilog2_floor_pos,
+    scale_by_pow2_exp,
+};
+
+/// Scale `v` by $2^{\text{exp}}$ for an arbitrary `i64` exponent without `i32` wraparound.
+#[inline]
+fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
+    scale_by_pow2_exp(v, exp.clamp(-3000, 3000) as i32)
+}
+
+/// Overflow-free integer check for $m \ge 1.6 n$ ($5 m \ge 8 n$).
+#[inline]
+const fn should_qr_prereduce(m: usize, n: usize) -> bool {
+    m > n && (m / n >= 2 || 5 * (m - n) >= 3 * n)
+}
+
+/// Validate an optional relative singular-value tolerance (`None` -> `max(m, n) * f64::EPSILON`).
+#[inline]
+fn resolve_opt_rel_tol(name: &str, tol: Option<f64>, nrows: usize, ncols: usize) -> Result<f64> {
+    match tol {
+        Some(t) => {
+            if !t.is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: name.to_owned(),
+                    index: 0,
+                });
+            }
+            if t < 0.0 {
+                return Err(Error::InvalidInput {
+                    detail: format!("`{name}` must be non-negative, got {t}"),
+                });
+            }
+            Ok(t)
+        }
+        None => Ok((nrows.max(ncols) as f64) * f64::EPSILON),
+    }
+}
+
+/// Compute a safe power-of-two shift for a RHS column whose nonzero binary exponents span
+/// `[min_exp, max_exp]`, preserving ultra-wide `[2^-1074, 2^1020]` spans without premature flush.
+#[inline]
+fn safe_window_shift(min_exp: i32, max_exp: i32) -> i32 {
+    let ideal = centered_rhs_shift(min_exp, max_exp);
+    let hi_max = 1000_i64 - i64::from(max_exp);
+    let lo_norm = -1022_i64 - i64::from(min_exp);
+    if lo_norm <= hi_max {
+        i64::from(ideal).clamp(lo_norm, hi_max) as i32
+    } else {
+        let hi_hard = 1020_i64 - i64::from(max_exp);
+        let lo_sub = -1074_i64 - i64::from(min_exp);
+        if lo_sub <= hi_hard {
+            i64::from(ideal).clamp(lo_sub, hi_hard) as i32
+        } else {
+            hi_hard.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }
+    }
+}
+
+/// Compute the safe power-of-two shift for column `col` of `b`.
+#[inline]
+fn rhs_col_shift(b: MatRef<'_, f64>, col: usize) -> i32 {
+    let mut min_e = i32::MAX;
+    let mut max_e = i32::MIN;
+    for i in 0..b.nrows() {
+        let av = b[(i, col)].abs();
+        if av > 0.0 {
+            let e = ilog2_floor_pos(av);
+            min_e = min_e.min(e);
+            max_e = max_e.max(e);
+        }
+    }
+    if max_e == i32::MIN {
+        0
+    } else {
+        safe_window_shift(min_e, max_e)
+    }
+}
+
+/// Factor an already-equilibrated column-major tall-or-square matrix `work` ($m \times n$,
+/// $m \ge n \ge 1$) directly via Golub–Kahan bidiagonalization + Demmel–Kahan [`bidiag_svd_qr`],
+/// returning `(u, s, v)` where `u` is $m \times n$ and `v` is $n \times n$.
+fn factor_tall_bidiag_direct(
+    mut work: Mat<f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<(Mat<f64>, Vec<f64>, Mat<f64>)> {
+    let m = work.nrows();
+    let n = work.ncols();
+
+    let mut d = vec![0.0_f64; n];
+    let mut e = vec![0.0_f64; n.saturating_sub(1)];
+    let mut tau_u = vec![0.0_f64; n];
+    let mut tau_v = vec![0.0_f64; n.saturating_sub(2)];
+
+    bidiag_reduce_in_place(
+        work.as_mut(),
+        &mut d,
+        &mut e,
+        &mut tau_u,
+        &mut tau_v,
+        par,
+        ws,
+    )?;
+
+    let mut u = Mat::<f64>::try_zeros(m, n)?;
+    let mut v = Mat::<f64>::try_zeros(n, n)?;
+    accumulate_bidiag_uv(
+        work.as_ref(),
+        &tau_u,
+        &tau_v,
+        u.as_mut(),
+        v.as_mut(),
+        par,
+        ws,
+    )?;
+
+    // Zero-copy RowMajor view `v.transpose_mut()` represents `V^T` (`n x n`), so `bidiag_svd_qr`
+    // updates both `u` (`ColMajor`) and `vt` (`RowMajor`) along unit-stride slices and leaves `v`
+    // directly in `ColMajor` `V` storage!
+    bidiag_svd_qr(&mut d, &mut e, u.as_mut(), v.as_mut().transpose_mut())?;
+    Ok((u, d, v))
+}
+
+/// Factor an already-equilibrated tall-or-square matrix `work` ($m \times n$, $m \ge n \ge 1$),
+/// dispatching to blocked compact-WY QR pre-reduction whenever $m \ge 1.6 n$.
+fn factor_tall_equilibrated(
+    mut work: Mat<f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<(Mat<f64>, Vec<f64>, Mat<f64>)> {
+    let m = work.nrows();
+    let n = work.ncols();
+
+    if !should_qr_prereduce(m, n) {
+        return factor_tall_bidiag_direct(work, par, ws);
+    }
+
+    let t_rows = SVD_QR_NB.min(n);
+    let mut t_factors = Mat::<f64>::try_zeros(t_rows, n)?;
+    let mut taus = vec![0.0_f64; n];
+    let mut r_mat = Mat::<f64>::try_zeros(n, n)?;
+
+    blocked_qr_prereduce(
+        work.as_mut(),
+        t_factors.as_mut(),
+        &mut taus,
+        r_mat.as_mut(),
+        par,
+        ws,
+    )?;
+
+    let inner_par = auto_factor_par(n, n);
+    let (u_r, s, v) = factor_tall_bidiag_direct(r_mat, inner_par, ws)?;
+    let u = apply_qr_prereduce_q(work.as_ref(), t_factors.as_ref(), u_r.as_ref(), par, ws)?;
+    Ok((u, s, v))
+}
+
+/// Thin Singular Value Decomposition $A = U \Sigma V^\top$ of an $m \times n$ real matrix ($k = \min(m, n)$),
+/// with $U \in \mathbb{R}^{m \times k}$, $V \in \mathbb{R}^{n \times k}$, and non-negative singular
+/// values sorted in non-increasing order ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$).
+#[derive(Debug, Clone)]
+pub struct ThinSvd {
+    u: Mat<f64>,
+    v: Mat<f64>,
+    s: Vec<f64>,
+    nrows: usize,
+    ncols: usize,
+}
+
+impl ThinSvd {
+    /// Compute the thin SVD $A = U \Sigma V^\top$ of `a` with automatic FLOP- and
+    /// outer-Rayon-aware parallelism dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::NonFiniteInput`] if `a` contains
+    /// `NaN` or `±Inf`, [`Error::NumericalInstability`] if a rescaled singular value overflows
+    /// `f64::MAX`, [`Error::ConvergenceFailure`] if bidiagonal QR fails to converge, or
+    /// [`Error::AllocationFailed`] on allocation failure.
+    pub fn factor_thin(a: MatRef<'_, f64>) -> Result<Self> {
+        Self::factor_thin_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Compute the thin SVD $A = U \Sigma V^\top$ of `a` using an explicit parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor_thin`].
+    pub fn factor_thin_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        if a.is_empty() {
+            return Err(Error::InvalidInput {
+                detail: format!(
+                    "ThinSvd::factor_thin: matrix must be non-empty, got {}x{}",
+                    a.nrows(),
+                    a.ncols()
+                ),
+            });
+        }
+        validate_finite_mat_named("a", a)?;
+
+        let m = a.nrows();
+        let n = a.ncols();
+        let k = m.min(n);
+
+        if m == 1 && n == 1 {
+            let val = a[(0, 0)];
+            let mut u = Mat::<f64>::try_zeros(1, 1)?;
+            let mut v = Mat::<f64>::try_zeros(1, 1)?;
+            u[(0, 0)] = if val < 0.0 { -1.0 } else { 1.0 };
+            v[(0, 0)] = 1.0;
+            let sv = val.abs();
+            return Ok(Self {
+                u,
+                v,
+                s: vec![if sv == 0.0 { 0.0 } else { sv }],
+                nrows: 1,
+                ncols: 1,
+            });
+        }
+
+        let mut max_abs = 0.0_f64;
+        let mut min_exp = i32::MAX;
+        let mut max_exp = i32::MIN;
+        for j in 0..n {
+            for i in 0..m {
+                let av = a[(i, j)].abs();
+                if av > 0.0 {
+                    max_abs = max_abs.max(av);
+                    let e = ilog2_floor_pos(av);
+                    min_exp = min_exp.min(e);
+                    max_exp = max_exp.max(e);
+                }
+            }
+        }
+
+        if max_abs == 0.0 {
+            let mut u = Mat::<f64>::try_zeros(m, k)?;
+            let mut v = Mat::<f64>::try_zeros(n, k)?;
+            for i in 0..k {
+                u[(i, i)] = 1.0;
+                v[(i, i)] = 1.0;
+            }
+            return Ok(Self {
+                u,
+                v,
+                s: vec![0.0; k],
+                nrows: m,
+                ncols: n,
+            });
+        }
+
+        let global_shift = centered_spectrum_shift(min_exp, max_exp);
+        let mut ws = Workspace::new();
+
+        let (u, mut s, v) = if m >= n {
+            let mut work = Mat::<f64>::try_zeros(m, n)?;
+            for j in 0..n {
+                for i in 0..m {
+                    work[(i, j)] = scale_by_pow2_exp(a[(i, j)], global_shift);
+                }
+            }
+            factor_tall_equilibrated(work, par, &mut ws)?
+        } else {
+            // Wide matrix (`m < n`): factor `B = A^T` (`n x m`, tall!) so `n >= 1.6 * m` hits the
+            // exact same blocked compact-WY QR pre-reduction, then swap `(U, V) = (V_B, U_B)`.
+            let mut work_t = Mat::<f64>::try_zeros(n, m)?;
+            for j in 0..n {
+                for i in 0..m {
+                    work_t[(j, i)] = scale_by_pow2_exp(a[(i, j)], global_shift);
+                }
+            }
+            let (u_b, s_b, v_b) = factor_tall_equilibrated(work_t, par, &mut ws)?;
+            (v_b, s_b, u_b)
+        };
+
+        if global_shift != 0 {
+            for sv in &mut s {
+                let unscaled = scale_by_pow2_exp(*sv, -global_shift);
+                if !unscaled.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "ThinSvd::factor_thin singular value overflowed finite f64 range"
+                            .to_owned(),
+                    });
+                }
+                *sv = if unscaled == 0.0 { 0.0 } else { unscaled };
+            }
+        }
+
+        validate_finite_mat_named("u", u.as_ref()).map_err(|_| Error::NumericalInstability {
+            detail: "ThinSvd::factor_thin produced non-finite U entries".to_owned(),
+        })?;
+        validate_finite_mat_named("v", v.as_ref()).map_err(|_| Error::NumericalInstability {
+            detail: "ThinSvd::factor_thin produced non-finite V entries".to_owned(),
+        })?;
+
+        Ok(Self {
+            u,
+            v,
+            s,
+            nrows: m,
+            ncols: n,
+        })
+    }
+
+    /// Number of rows $m$ of the factored matrix.
+    #[inline]
+    #[must_use]
+    pub const fn nrows(&self) -> usize {
+        self.nrows
+    }
+
+    /// Number of columns $n$ of the factored matrix.
+    #[inline]
+    #[must_use]
+    pub const fn ncols(&self) -> usize {
+        self.ncols
+    }
+
+    /// Thin left singular vector matrix $U \in \mathbb{R}^{m \times k}$ ($k = \min(m, n)$,
+    /// $U^\top U = I_k$).
+    #[inline]
+    #[must_use]
+    pub fn u(&self) -> MatRef<'_, f64> {
+        self.u.as_ref()
+    }
+
+    /// Thin right singular vector matrix $V \in \mathbb{R}^{n \times k}$ ($k = \min(m, n)$,
+    /// $V^\top V = I_k$, satisfying $A = U \Sigma V^\top$).
+    #[inline]
+    #[must_use]
+    pub fn v(&self) -> MatRef<'_, f64> {
+        self.v.as_ref()
+    }
+
+    /// Non-negative singular values sorted in non-increasing order
+    /// ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$, length $k = \min(m, n)$).
+    #[inline]
+    #[must_use]
+    pub fn singular_values(&self) -> &[f64] {
+        &self.s
+    }
+
+    /// Numerical rank counting singular values strictly exceeding
+    /// $\tau_{\text{rel}} \cdot \sigma_{\max}$ (evaluated in normalized power-of-two coordinates so
+    /// subnormal spectra never suffer threshold underflow).
+    ///
+    /// When `tol` is `None`, defaults to $\tau_{\text{rel}} = \max(m, n) \cdot \varepsilon_{\text{mach}}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NonFiniteInput`] if `tol` is `NaN` or `±Inf`, or [`Error::InvalidInput`]
+    /// if `tol < 0.0`.
+    pub fn rank(&self, tol: Option<f64>) -> Result<usize> {
+        let rel = resolve_opt_rel_tol("tol", tol, self.nrows, self.ncols)?;
+        let s_max = self.s.first().copied().unwrap_or(0.0);
+        if s_max <= 0.0 {
+            return Ok(0);
+        }
+        Ok(self
+            .s
+            .iter()
+            .filter(|&&sv| exceeds_rel_threshold(sv, rel, s_max))
+            .count())
+    }
+
+    /// Spectral 2-norm condition number $\kappa_2(A) = \sigma_{\max} / \sigma_{\min}$
+    /// (`f64::INFINITY` if singular, zero, or overflowing `f64::MAX`).
+    #[must_use]
+    pub fn condition_number(&self) -> f64 {
+        let (Some(&s_max), Some(&s_min)) = (self.s.first(), self.s.last()) else {
+            return f64::INFINITY;
+        };
+        if s_max <= 0.0 || s_min <= 0.0 {
+            return f64::INFINITY;
+        }
+        // Normalize exponents before dividing so subnormal `(2^-1070 / 2^-1074)` computes exact `16.0`.
+        let max_e = ilog2_floor_pos(s_max);
+        let min_e = ilog2_floor_pos(s_min);
+        let ratio_mant = scale_by_pow2_exp(s_max, -max_e) / scale_by_pow2_exp(s_min, -min_e);
+        scale_by_pow2_i64(ratio_mant, i64::from(max_e) - i64::from(min_e))
+    }
+
+    /// Minimum-$\ell_2$-norm least-squares solution $x = V_r \Sigma_r^{-1} U_r^\top b$ for a single
+    /// RHS column vector `b`, truncating singular values $\le \tau_{\text{rel}} \cdot \sigma_{\max}$.
+    ///
+    /// Uses exact power-of-two RHS and singular-value windowing so extreme-scale systems
+    /// (`f64::from_bits(1)..1e308`) retain full mantissa accuracy, and fails closed with
+    /// [`Error::NumericalInstability`] if a mathematically nonzero projection overflows `f64::MAX`
+    /// or underflows completely to zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `b.len() != self.nrows()`,
+    /// [`Error::NonFiniteInput`] if `b` or `tol` contains non-finite values,
+    /// [`Error::InvalidInput`] if `tol < 0.0`, or [`Error::AllocationFailed`] /
+    /// [`Error::NumericalInstability`].
+    pub fn solve_ls(&self, b: ColRef<'_, f64>, tol: Option<f64>) -> Result<Col<f64>> {
+        let mut out = Col::<f64>::try_zeros(self.ncols)?;
+        let mut ws = Workspace::new();
+        self.solve_ls_into(b, tol, out.as_mut(), &mut ws)?;
+        Ok(out)
+    }
+
+    /// Zero-allocation [`Workspace`] variant of [`Self::solve_ls`] (`0` heap allocations after
+    /// warm-up).
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::solve_ls`], plus [`Error::DimensionMismatch`] if
+    /// `out.len() != self.ncols()`.
+    pub fn solve_ls_into(
+        &self,
+        b: ColRef<'_, f64>,
+        tol: Option<f64>,
+        mut out: ColMut<'_, f64>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        validate_finite_slice_named("b", b.as_slice())?;
+        self.solve_ls_mat_into(b.as_mat(), tol, out.as_mat_mut(), Par::Seq, ws)
+    }
+
+    /// Minimum-Frobenius-norm multi-RHS least-squares solution $X = V_r \Sigma_r^{-1} U_r^\top B$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `b.nrows() != self.nrows()`,
+    /// [`Error::NonFiniteInput`] if `b` or `tol` contains non-finite values,
+    /// [`Error::InvalidInput`] if `tol < 0.0`, or [`Error::AllocationFailed`] /
+    /// [`Error::NumericalInstability`].
+    pub fn solve_ls_mat(&self, b: MatRef<'_, f64>, tol: Option<f64>) -> Result<Mat<f64>> {
+        if b.nrows() != self.nrows {
+            return Err(Error::DimensionMismatch {
+                context: "ThinSvd::solve_ls_mat rhs rows".to_owned(),
+                expected: self.nrows,
+                actual: b.nrows(),
+            });
+        }
+        let mut out = Mat::<f64>::try_zeros(self.ncols, b.ncols())?;
+        let par = auto_gemm_par(self.ncols, b.ncols(), self.s.len());
+        let mut ws = Workspace::new();
+        self.solve_ls_mat_into(b, tol, out.as_mut(), par, &mut ws)?;
+        Ok(out)
+    }
+
+    /// Zero-allocation [`Workspace`] variant of [`Self::solve_ls_mat`] (`0` heap allocations after
+    /// warm-up).
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::solve_ls_mat`], plus [`Error::DimensionMismatch`] if
+    /// `out.shape() != (self.ncols(), b.ncols())`.
+    pub fn solve_ls_mat_into(
+        &self,
+        b: MatRef<'_, f64>,
+        tol: Option<f64>,
+        mut out: MatMut<'_, f64>,
+        _par: Par,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let m = self.nrows;
+        let n = self.ncols;
+        let nrhs = b.ncols();
+        if b.nrows() != m {
+            return Err(Error::DimensionMismatch {
+                context: "ThinSvd::solve_ls_mat_into rhs rows".to_owned(),
+                expected: m,
+                actual: b.nrows(),
+            });
+        }
+        if out.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "ThinSvd::solve_ls_mat_into out rows".to_owned(),
+                expected: n,
+                actual: out.nrows(),
+            });
+        }
+        if out.ncols() != nrhs {
+            return Err(Error::DimensionMismatch {
+                context: "ThinSvd::solve_ls_mat_into out cols".to_owned(),
+                expected: nrhs,
+                actual: out.ncols(),
+            });
+        }
+        validate_finite_mat_named("b", b)?;
+        let r = self.rank(tol)?;
+        if nrhs == 0 {
+            return Ok(());
+        }
+        if r == 0 {
+            out.fill(0.0);
+            return Ok(());
+        }
+
+        let k = self.s.len();
+        let b_bytes = Workspace::bytes_for::<f64>(m)?;
+        let y_bytes = Workspace::bytes_for::<f64>(k)?;
+        let x_bytes = Workspace::bytes_for::<f64>(n)?;
+        let need_bytes = b_bytes
+            .checked_add(y_bytes)
+            .and_then(|acc| acc.checked_add(x_bytes))
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })?;
+        let frame = ws.try_scope(need_bytes)?;
+        let (b_buf, f1) = frame.try_alloc::<f64>(m)?;
+        let (y_buf, f2) = f1.try_alloc::<f64>(k)?;
+        let (x_buf, _) = f2.try_alloc::<f64>(n)?;
+
+        let u_r = self.u.as_ref().subcols(0, r)?;
+        let v_r = self.v.as_ref().subcols(0, r)?;
+
+        for col in 0..nrhs {
+            let b_shift = rhs_col_shift(b, col);
+            for (i, slot) in b_buf.iter_mut().enumerate() {
+                *slot = scale_by_pow2_exp(b[(i, col)], b_shift);
+            }
+            let b_tilde_norm = l2_norm(b_buf);
+            if b_tilde_norm == 0.0 {
+                for i in 0..n {
+                    out[(i, col)] = 0.0;
+                }
+                continue;
+            }
+
+            let y_r = &mut y_buf[..r];
+            gemv_t_into(0.0, y_r, 1.0, u_r, b_buf)?;
+
+            // Distinguish genuine nonzero range projection from O(m * eps * ||b||_2) inner-product
+            // roundoff when `b` lies in the orthogonal complement Null(A^T).
+            let ortho_noise_floor = (m as f64) * 8.0 * f64::EPSILON * b_tilde_norm;
+            let mut had_significant_y = false;
+            let mut min_z_exp = i64::MAX;
+            let mut max_z_exp = i64::MIN;
+            for (j, yj) in y_r.iter_mut().enumerate() {
+                let y_val = *yj;
+                if y_val.abs() > ortho_noise_floor {
+                    had_significant_y = true;
+                }
+                if y_val != 0.0 {
+                    let e_sv = ilog2_floor_pos(self.s[j]);
+                    let m_sv = scale_by_pow2_exp(self.s[j], -e_sv);
+                    let q_j = y_val / m_sv;
+                    *yj = q_j;
+                    let e_z = i64::from(ilog2_floor_pos(q_j.abs())) - i64::from(e_sv);
+                    min_z_exp = min_z_exp.min(e_z);
+                    max_z_exp = max_z_exp.max(e_z);
+                }
+            }
+
+            if max_z_exp == i64::MIN {
+                for i in 0..n {
+                    out[(i, col)] = 0.0;
+                }
+                continue;
+            }
+
+            let ideal_z_shift = -((min_z_exp + max_z_exp) / 2);
+            let hi_z_cap = 980 - max_z_exp;
+            let lo_z_cap = -1022 - min_z_exp;
+            let z_shift = if lo_z_cap <= hi_z_cap {
+                ideal_z_shift.clamp(lo_z_cap, hi_z_cap)
+            } else {
+                hi_z_cap
+            };
+
+            for (j, qj) in y_r.iter_mut().enumerate() {
+                if *qj != 0.0 {
+                    let e_sv = i64::from(ilog2_floor_pos(self.s[j]));
+                    *qj = scale_by_pow2_i64(*qj, -e_sv + z_shift);
+                }
+            }
+
+            gemv_into(0.0, x_buf, 1.0, v_r, y_r)?;
+
+            let total_unscale = -z_shift - i64::from(b_shift);
+            let mut any_nonzero_x = false;
+            for (i, &xv) in x_buf.iter().enumerate() {
+                let val = scale_by_pow2_i64(xv, total_unscale);
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "ThinSvd::solve_ls_mat_into overflowed finite f64 range".to_owned(),
+                    });
+                }
+                let clean = if val == 0.0 { 0.0 } else { val };
+                if clean != 0.0 {
+                    any_nonzero_x = true;
+                }
+                out[(i, col)] = clean;
+            }
+
+            if had_significant_y && !any_nonzero_x {
+                return Err(Error::NumericalInstability {
+                    detail: "ThinSvd::solve_ls_mat_into solution underflowed to zero".to_owned(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Compute the Moore–Penrose pseudoinverse $A^+ = V_r \Sigma_r^{-1} U_r^\top \in \mathbb{R}^{n \times m}$,
+    /// truncating singular values $\le \tau_{\text{rel}} \cdot \sigma_{\max}$.
+    ///
+    /// When `tol` is `None`, defaults to $\tau_{\text{rel}} = \max(m, n) \cdot \varepsilon_{\text{mach}}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NonFiniteInput`] if `tol` is non-finite, [`Error::InvalidInput`] if
+    /// `tol < 0.0`, [`Error::AllocationFailed`] on allocation failure, or
+    /// [`Error::NumericalInstability`] if $A^+$ overflows `f64::MAX` or underflows completely to
+    /// zero when `rank > 0`.
+    pub fn pinv(&self, tol: Option<f64>) -> Result<Mat<f64>> {
+        let mut out = Mat::<f64>::try_zeros(self.ncols, self.nrows)?;
+        let par = auto_gemm_par(self.ncols, self.nrows, self.s.len());
+        let mut ws = Workspace::new();
+        self.pinv_into(tol, out.as_mut(), par, &mut ws)?;
+        Ok(out)
+    }
+
+    /// Compute $A^+ = V_r \Sigma_r^{-1} U_r^\top$ into `out` ($n \times m$) using a reusable
+    /// [`Workspace`] (`0` heap allocations after warm-up).
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::pinv`], plus [`Error::DimensionMismatch`] if
+    /// `out.shape() != (self.ncols(), self.nrows())`.
+    pub fn pinv_into(
+        &self,
+        tol: Option<f64>,
+        mut out: MatMut<'_, f64>,
+        _par: Par,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let m = self.nrows;
+        let n = self.ncols;
+        if out.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "ThinSvd::pinv_into out rows".to_owned(),
+                expected: n,
+                actual: out.nrows(),
+            });
+        }
+        if out.ncols() != m {
+            return Err(Error::DimensionMismatch {
+                context: "ThinSvd::pinv_into out cols".to_owned(),
+                expected: m,
+                actual: out.ncols(),
+            });
+        }
+
+        let r = self.rank(tol)?;
+        if r == 0 {
+            out.fill(0.0);
+            return Ok(());
+        }
+
+        let k = self.s.len();
+        let wt_max_elems = k.checked_mul(n).ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+        let ut_max_elems = k.checked_mul(m).ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+        let wt_bytes = Workspace::bytes_for::<f64>(wt_max_elems)?;
+        let ut_bytes = Workspace::bytes_for::<f64>(ut_max_elems)?;
+        let need_bytes = wt_bytes
+            .checked_add(ut_bytes)
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })?;
+        let frame = ws.try_scope(need_bytes)?;
+        let (wt_buf, rest) = frame.try_alloc::<f64>(r * n)?;
+        let (ut_buf, _) = rest.try_alloc::<f64>(r * m)?;
+
+        // Symmetric factor splitting `\Sigma_r^{-1} = \Sigma_r^{-1/2} \Sigma_r^{-1/2}` across `V_r`
+        // and `U_r` halves the binary exponent span (`2000` bits -> `1000` bits) so `600`-decade
+        // matrices (`diag(1e300, 1e-300)`) retain full 53-bit precision across every mode!
+        let q_max = (-ilog2_floor_pos(self.s[r - 1])).div_euclid(2);
+        let q_min = (-ilog2_floor_pos(self.s[0])).div_euclid(2);
+        let ideal_shift = -(q_min + q_max) / 2;
+        let hi_cap = 490 - q_max;
+        let lo_cap = -505 - q_min;
+        let q_shift = if lo_cap <= hi_cap {
+            ideal_shift.clamp(lo_cap, hi_cap)
+        } else {
+            hi_cap
+        };
+
+        for j in 0..r {
+            let e_sv = ilog2_floor_pos(self.s[j]);
+            let m_sv = scale_by_pow2_exp(self.s[j], -e_sv);
+            let neg_e = -e_sv;
+            let q_j = neg_e.div_euclid(2);
+            let odd_factor = if neg_e.rem_euclid(2) == 1 {
+                core::f64::consts::SQRT_2
+            } else {
+                1.0
+            };
+            let half_scale = scale_by_pow2_exp(odd_factor / m_sv.sqrt(), q_j + q_shift);
+            for i in 0..n {
+                wt_buf[i * r + j] = self.v[(i, j)] * half_scale;
+            }
+            for row_u in 0..m {
+                ut_buf[row_u * r + j] = self.u[(row_u, j)] * half_scale;
+            }
+        }
+
+        let total_unscale = -2 * i64::from(q_shift);
+        let mut any_nonzero = false;
+        for j in 0..m {
+            let u_row = &ut_buf[j * r..(j + 1) * r];
+            for i in 0..n {
+                let w_row = &wt_buf[i * r..(i + 1) * r];
+                let raw = dot(w_row, u_row)?;
+                let val = scale_by_pow2_i64(raw, total_unscale);
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "ThinSvd::pinv_into overflowed finite f64 range".to_owned(),
+                    });
+                }
+                let clean = if val == 0.0 { 0.0 } else { val };
+                if clean != 0.0 {
+                    any_nonzero = true;
+                }
+                out[(i, j)] = clean;
+            }
+        }
+        if !any_nonzero {
+            return Err(Error::NumericalInstability {
+                detail: "ThinSvd::pinv_into underflowed to zero".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_blas::{gemm, gemv};
+    use linearspan_core::{Col, Error, Mat, MatRef, Par, Workspace, frobenius_norm, l2_norm};
+
+    use super::bidiag::{
+        BIDIAG_NB, accumulate_bidiag_uv, bidiag_reduce_in_place, bidiag_unblocked_col_major,
+    };
+    use super::{ThinSvd, bidiag_svd_qr};
+
+    fn verify_thin_svd_invariants(a: MatRef<'_, f64>, svd: &ThinSvd, tol: f64) {
+        let m = a.nrows();
+        let n = a.ncols();
+        let k = m.min(n);
+        assert_eq!(svd.nrows(), m);
+        assert_eq!(svd.ncols(), n);
+        assert_eq!(svd.u().shape(), (m, k));
+        assert_eq!(svd.v().shape(), (n, k));
+        assert_eq!(svd.singular_values().len(), k);
+
+        // Non-negative and non-increasing singular values.
+        let s = svd.singular_values();
+        for (idx, &sv) in s.iter().enumerate() {
+            assert!(sv >= 0.0 && sv.is_finite(), "sv[{idx}] = {sv}");
+            if idx + 1 < k {
+                assert!(
+                    sv >= s[idx + 1],
+                    "singular values not descending at {idx}: {} < {}",
+                    sv,
+                    s[idx + 1]
+                );
+            }
+        }
+
+        // Orthonormality ||U^T U - I_k||_F <= tol and ||V^T V - I_k||_F <= tol.
+        let u = svd.u();
+        let v = svd.v();
+        let utu = gemm(u.transpose(), u, Par::Seq).unwrap();
+        let vtv = gemm(v.transpose(), v, Par::Seq).unwrap();
+        let u_err = frobenius_norm(
+            Mat::from_fn(k, k, |i, j| utu[(i, j)] - if i == j { 1.0 } else { 0.0 }).as_ref(),
+        )
+        .unwrap();
+        let v_err = frobenius_norm(
+            Mat::from_fn(k, k, |i, j| vtv[(i, j)] - if i == j { 1.0 } else { 0.0 }).as_ref(),
+        )
+        .unwrap();
+        assert!(
+            u_err <= tol,
+            "{m}x{n}: ||U^T U - I||_F = {u_err:.3e} > {tol:.3e}"
+        );
+        assert!(
+            v_err <= tol,
+            "{m}x{n}: ||V^T V - I||_F = {v_err:.3e} > {tol:.3e}"
+        );
+
+        // Backward reconstruction ||A - U Sigma V^T||_F / max(||A||_F, 1) <= tol.
+        let a_norm = frobenius_norm(a).unwrap();
+        if a_norm > 0.0 {
+            let us = Mat::from_fn(m, k, |i, j| u[(i, j)] * s[j]);
+            let recon = gemm(us.as_ref(), v.transpose(), Par::Seq).unwrap();
+            let diff = Mat::from_fn(m, n, |i, j| a[(i, j)] - recon[(i, j)]);
+            let rel = frobenius_norm(diff.as_ref()).unwrap() / a_norm;
+            assert!(
+                rel <= tol,
+                "{m}x{n}: ||A - U S V^T||_F / ||A||_F = {rel:.3e} > {tol:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn thin_svd_covers_1x1_square_1_to_64_blocked_bidiag_parity_and_zero_matrices() {
+        // 1x1 negative, zero, positive.
+        for &val in &[-4.25_f64, 0.0, 7.5] {
+            let a = Mat::from_row_major_slice(&[val], 1, 1).unwrap();
+            let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+            assert_eq!(svd.singular_values(), &[val.abs()]);
+            verify_thin_svd_invariants(a.as_ref(), &svd, 1e-14);
+        }
+
+        // Square matrices across n = 1..=64 (exercises unblocked and blocked `dgebrd` for n >= 34).
+        for n in [1_usize, 2, 3, 7, 16, BIDIAG_NB + 1, BIDIAG_NB + 2, 49, 64] {
+            let a_cm = Mat::from_fn(n, n, |i, j| {
+                (((i * 13 + j * 19 + 7) % 41) as f64 - 20.0) * 0.13 + if i == j { 1.5 } else { 0.0 }
+            });
+            let svd = ThinSvd::factor_thin(a_cm.as_ref()).unwrap();
+            verify_thin_svd_invariants(a_cm.as_ref(), &svd, 1e-13);
+
+            // Row-major layout parity.
+            if n == 35 || n == 64 {
+                let a_rm = a_cm.to_row_major();
+                let svd_rm = ThinSvd::factor_thin(a_rm.as_ref()).unwrap();
+                verify_thin_svd_invariants(a_cm.as_ref(), &svd_rm, 1e-13);
+                for idx in 0..n {
+                    assert!(
+                        (svd.singular_values()[idx] - svd_rm.singular_values()[idx]).abs() <= 1e-12
+                    );
+                }
+            }
+
+            // Direct blocked vs unblocked Golub-Kahan bidiagonalization parity at n = 64.
+            if n == 64 {
+                let mut a_blk = a_cm.clone();
+                let mut d_blk = vec![0.0; n];
+                let mut e_blk = vec![0.0; n - 1];
+                let mut tu_blk = vec![0.0; n];
+                let mut tv_blk = vec![0.0; n - 2];
+                let mut ws = Workspace::new();
+                bidiag_reduce_in_place(
+                    a_blk.as_mut(),
+                    &mut d_blk,
+                    &mut e_blk,
+                    &mut tu_blk,
+                    &mut tv_blk,
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+
+                let mut a_un = a_cm.clone();
+                let mut d_un = vec![0.0; n];
+                let mut e_un = vec![0.0; n - 1];
+                let mut tu_un = vec![0.0; n];
+                let mut tv_un = vec![0.0; n - 2];
+                let mut work = vec![0.0; n];
+                let mut rbuf = vec![0.0; n];
+                bidiag_unblocked_col_major(
+                    a_un.as_mut(),
+                    &mut d_un,
+                    &mut e_un,
+                    &mut tu_un,
+                    &mut tv_un,
+                    &mut work,
+                    &mut rbuf,
+                )
+                .unwrap();
+
+                // Verify `U_blk * B_blk * V_blk^T == A` directly on the blocked bidiagonal factors!
+                let mut u_blk = Mat::<f64>::zeros(n, n);
+                let mut v_blk = Mat::<f64>::zeros(n, n);
+                accumulate_bidiag_uv(
+                    a_blk.as_ref(),
+                    &tu_blk,
+                    &tv_blk,
+                    u_blk.as_mut(),
+                    v_blk.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                let b_mat_blk = Mat::from_fn(n, n, |i, j| {
+                    if i == j {
+                        d_blk[i]
+                    } else if i + 1 == j {
+                        e_blk[i]
+                    } else {
+                        0.0
+                    }
+                });
+                let ub_blk = gemm(u_blk.as_ref(), b_mat_blk.as_ref(), Par::Seq).unwrap();
+                let recon_blk =
+                    gemm(ub_blk.as_ref(), v_blk.as_ref().transpose(), Par::Seq).unwrap();
+                let bidiag_rel_err = frobenius_norm(
+                    Mat::from_fn(n, n, |i, j| a_cm[(i, j)] - recon_blk[(i, j)]).as_ref(),
+                )
+                .unwrap()
+                    / frobenius_norm(a_cm.as_ref()).unwrap();
+                assert!(
+                    bidiag_rel_err <= 1e-13,
+                    "blocked bidiag rel err = {bidiag_rel_err:.3e}"
+                );
+
+                // Compare final singular values from blocked vs pure unblocked bidiagonalization.
+                let mut u_un = Mat::<f64>::zeros(n, n);
+                let mut v_un = Mat::<f64>::zeros(n, n);
+                accumulate_bidiag_uv(
+                    a_un.as_ref(),
+                    &tu_un,
+                    &tv_un,
+                    u_un.as_mut(),
+                    v_un.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                bidiag_svd_qr(
+                    &mut d_un,
+                    &mut e_un,
+                    u_un.as_mut(),
+                    v_un.as_mut().transpose_mut(),
+                )
+                .unwrap();
+                for (idx, &du) in d_un.iter().enumerate() {
+                    assert!(
+                        (svd.singular_values()[idx] - du).abs() <= 1e-12,
+                        "idx={idx}: blocked sv={} vs unblocked sv={du}",
+                        svd.singular_values()[idx],
+                    );
+                }
+            }
+        }
+
+        // Zero matrices (square, tall, wide).
+        for &(m, n) in &[(4_usize, 4_usize), (25, 6), (6, 25)] {
+            let z = Mat::<f64>::zeros(m, n);
+            let svd = ThinSvd::factor_thin(z.as_ref()).unwrap();
+            assert_eq!(svd.singular_values(), &vec![0.0; m.min(n)]);
+            assert_eq!(svd.rank(None).unwrap(), 0);
+            assert!(svd.condition_number().is_infinite());
+            verify_thin_svd_invariants(z.as_ref(), &svd, 1e-14);
+        }
+    }
+
+    #[test]
+    fn thin_svd_tall_skinny_200x12_and_wide_12x200_qr_prereduction_and_moderate_rect() {
+        // 1. Tall-skinny 200 x 12 (m >= 1.6 * n -> triggers blocked compact-WY QR pre-reduction).
+        let tall = Mat::from_fn(200, 12, |i, j| {
+            let t = (i as f64 + 1.0) * 0.031;
+            let f = (j as f64 + 1.0) * 0.7;
+            (t * f).sin() + 0.4 * (t * (f + 0.3)).cos() + ((i * 3 + j * 5) % 11) as f64 * 0.05
+        });
+        let svd_tall = ThinSvd::factor_thin(tall.as_ref()).unwrap();
+        verify_thin_svd_invariants(tall.as_ref(), &svd_tall, 1e-13);
+        assert_eq!(svd_tall.rank(None).unwrap(), 12);
+
+        // 2. Wide 12 x 200 (`tall.transpose()` -> triggers transpose + QR pre-reduction + U/V swap!).
+        let wide = tall.as_ref().transpose().to_owned_mat();
+        let svd_wide = ThinSvd::factor_thin(wide.as_ref()).unwrap();
+        verify_thin_svd_invariants(wide.as_ref(), &svd_wide, 1e-13);
+        assert_eq!(svd_wide.rank(None).unwrap(), 12);
+
+        for idx in 0..12 {
+            let rel = (svd_tall.singular_values()[idx] - svd_wide.singular_values()[idx]).abs()
+                / svd_tall.singular_values()[idx];
+            assert!(rel <= 1e-14, "idx={idx}: tall vs wide sv rel={rel:e}");
+        }
+
+        // 3. Moderate rectangular (18 x 14 and 14 x 18, below 1.6x threshold -> direct bidiagonal).
+        let rect_tall = Mat::from_fn(18, 14, |i, j| (((i * 9 + j * 4 + 2) % 29) as f64) - 14.0);
+        let rect_wide = rect_tall.as_ref().transpose().to_owned_mat();
+        let svd_rt = ThinSvd::factor_thin(rect_tall.as_ref()).unwrap();
+        let svd_rw = ThinSvd::factor_thin(rect_wide.as_ref()).unwrap();
+        verify_thin_svd_invariants(rect_tall.as_ref(), &svd_rt, 1e-13);
+        verify_thin_svd_invariants(rect_wide.as_ref(), &svd_rw, 1e-13);
+        for idx in 0..14 {
+            assert!((svd_rt.singular_values()[idx] - svd_rw.singular_values()[idx]).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn thin_svd_demmel_kahan_preserves_tiny_singular_values_hilbert_lauchli_and_extreme_scales() {
+        // 1. Demmel-Kahan tiny singular values `[1.0, 1e-12, 1e-24]` on upper bidiagonal & rotated matrix!
+        //    Direct bidiagonal matrix with diagonal `[1.0, 1e-12, 1e-24]` and superdiagonal `[1e-12, 1e-24]`:
+        //    Demmel-Kahan zero-shift QR must preserve all 3 singular values to high relative accuracy!
+        let mut d_bd = [1.0_f64, 1e-12, 1e-24];
+        let mut e_bd = [1e-12_f64, 1e-24];
+        let mut u_bd = Mat::from_fn(3, 3, |i, j| if i == j { 1.0 } else { 0.0 });
+        let mut vt_bd = Mat::from_fn(3, 3, |i, j| if i == j { 1.0 } else { 0.0 });
+        let orig_bd =
+            Mat::from_row_major_slice(&[1.0, 1e-12, 0.0, 0.0, 1e-12, 1e-24, 0.0, 0.0, 1e-24], 3, 3)
+                .unwrap();
+        bidiag_svd_qr(&mut d_bd, &mut e_bd, u_bd.as_mut(), vt_bd.as_mut()).unwrap();
+        assert!((d_bd[0] - 1.0).abs() <= 1e-14);
+        assert!(((d_bd[1] - 1e-12) / 1e-12).abs() <= 1e-11, "d_bd={d_bd:?}");
+        assert!(((d_bd[2] - 1e-24) / 1e-24).abs() <= 1e-11, "d_bd={d_bd:?}");
+
+        let svd_tiny_mat = ThinSvd::factor_thin(orig_bd.as_ref()).unwrap();
+        verify_thin_svd_invariants(orig_bd.as_ref(), &svd_tiny_mat, 1e-13);
+        assert!(
+            ((svd_tiny_mat.singular_values()[2] - 1e-24) / 1e-24).abs() <= 1e-11,
+            "got tiny sv = {:e}",
+            svd_tiny_mat.singular_values()[2]
+        );
+
+        // Clustered singular values `[5.0, 5.0, 5.0, 1.0 + 1e-11, 1.0, 1e-8]`.
+        let clus_s = [5.0_f64, 5.0, 5.0, 1.0 + 1e-11, 1.0, 1e-8];
+        let u6: Vec<f64> = (0..6).map(|i| ((i + 1) as f64 * 0.61).cos()).collect();
+        let v6: Vec<f64> = (0..6).map(|i| ((i + 2) as f64 * 0.83).sin()).collect();
+        let un2: f64 = u6.iter().map(|x| x * x).sum();
+        let vn2: f64 = v6.iter().map(|x| x * x).sum();
+        let qu = Mat::from_fn(6, 6, |i, j| {
+            (if i == j { 1.0 } else { 0.0 }) - 2.0 * u6[i] * u6[j] / un2
+        });
+        let qv = Mat::from_fn(6, 6, |i, j| {
+            (if i == j { 1.0 } else { 0.0 }) - 2.0 * v6[i] * v6[j] / vn2
+        });
+        let qu_s = Mat::from_fn(6, 6, |i, j| qu[(i, j)] * clus_s[j]);
+        let a_clus = gemm(qu_s.as_ref(), qv.as_ref().transpose(), Par::Seq).unwrap();
+        let svd_clus = ThinSvd::factor_thin(a_clus.as_ref()).unwrap();
+        verify_thin_svd_invariants(a_clus.as_ref(), &svd_clus, 1e-13);
+        for (got, exp) in svd_clus.singular_values().iter().zip(clus_s.iter()) {
+            assert!((got - exp).abs() <= 1e-12, "got={got}, exp={exp}");
+        }
+
+        // 2. Hilbert H_8 and Lauchli (p+1) x p matrix with mu = 1e-7.
+        let h8 = Mat::from_fn(8, 8, |i, j| 1.0 / ((i + j + 1) as f64));
+        let svd_h8 = ThinSvd::factor_thin(h8.as_ref()).unwrap();
+        verify_thin_svd_invariants(h8.as_ref(), &svd_h8, 1e-13);
+        assert_eq!(svd_h8.rank(None).unwrap(), 8);
+        assert!(svd_h8.condition_number() > 1e9);
+
+        // Lauchli matrix: top row all 1s, bottom p x p = mu * I_p -> analytical singular values:
+        // sigma_0 = sqrt(p + mu^2), sigma_1..p = mu!
+        let p_l = 6_usize;
+        let mu = 1e-7_f64;
+        let lauchli = Mat::from_fn(p_l + 1, p_l, |i, j| {
+            if i == 0 {
+                1.0
+            } else if i - 1 == j {
+                mu
+            } else {
+                0.0
+            }
+        });
+        let svd_lauchli = ThinSvd::factor_thin(lauchli.as_ref()).unwrap();
+        verify_thin_svd_invariants(lauchli.as_ref(), &svd_lauchli, 1e-13);
+        let exp_s0 = ((p_l as f64) + mu * mu).sqrt();
+        assert!((svd_lauchli.singular_values()[0] - exp_s0).abs() <= 1e-13);
+        for j in 1..p_l {
+            assert!(
+                ((svd_lauchli.singular_values()[j] - mu) / mu).abs() <= 1e-9,
+                "Lauchli sv[{j}] = {:e}",
+                svd_lauchli.singular_values()[j]
+            );
+        }
+
+        // 3. Extreme IEEE-754 scales: subnormal `f64::from_bits(1)`, `1e-300`, `1e300`, `1e308`.
+        let min_sub = f64::from_bits(1);
+        let sub_diag =
+            Mat::from_row_major_slice(&[0.0, 4.0 * min_sub, 3.0 * min_sub, 0.0], 2, 2).unwrap();
+        let svd_sub = ThinSvd::factor_thin(sub_diag.as_ref()).unwrap();
+        assert_eq!(svd_sub.singular_values()[0], 4.0 * min_sub);
+        assert_eq!(svd_sub.singular_values()[1], 3.0 * min_sub);
+        assert!((svd_sub.condition_number() - 4.0 / 3.0).abs() <= 1e-14);
+
+        let base_rect = Mat::from_fn(6, 2, |i, j| {
+            if j == 0 {
+                (i + 1) as f64
+            } else {
+                [1.0, -1.0, 2.0, -2.0, 1.0, -1.0][i]
+            }
+        });
+        let svd_base = ThinSvd::factor_thin(base_rect.as_ref()).unwrap();
+        for &scale in &[1e-300_f64, 1e300, 1e307] {
+            let scaled = Mat::from_fn(6, 2, |i, j| base_rect[(i, j)] * scale);
+            let svd_s = ThinSvd::factor_thin(scaled.as_ref()).unwrap();
+            assert_eq!(svd_s.rank(None).unwrap(), 2);
+            for c in 0..2 {
+                let exp = svd_base.singular_values()[c] * scale;
+                assert!(((svd_s.singular_values()[c] - exp) / exp).abs() <= 1e-13);
+            }
+        }
+        // Single-entry 1e308 2x2 diagonal (singular values <= 1e308, representable).
+        let ok_308 = Mat::from_row_major_slice(&[1e308, 0.0, 0.0, 0.5e308], 2, 2).unwrap();
+        let svd_308 = ThinSvd::factor_thin(ok_308.as_ref()).unwrap();
+        assert!(((svd_308.singular_values()[0] - 1e308) / 1e308).abs() <= 1e-14);
+        assert!(((svd_308.singular_values()[1] - 0.5e308) / 0.5e308).abs() <= 1e-14);
+
+        // True singular-value overflow (4x4 all-1e308 -> sigma_0 = 4e308 > f64::MAX) fails closed!
+        let overflow_4 = Mat::from_fn(4, 4, |_, _| 1.0e308);
+        assert!(matches!(
+            ThinSvd::factor_thin(overflow_4.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
+    fn thin_svd_pinv_moore_penrose_axioms_min_norm_solve_ls_and_fail_closed_underflow() {
+        // 1. Rank-deficient 5 x 4 matrix (rank 2): verify all 4 Moore-Penrose axioms!
+        //    (1) A A^+ A = A, (2) A^+ A A^+ = A^+, (3) (A A^+)^T = A A^+, (4) (A^+ A)^T = A^+ A.
+        let a_rd = Mat::from_row_major_slice(
+            &[
+                1.0, 2.0, 3.0, 5.0, //
+                2.0, 4.0, 6.0, 10.0, // 2 * row0
+                -1.0, 1.0, 0.0, 0.0, //
+                0.0, 3.0, 3.0, 5.0, // row0 + row2
+                3.0, 3.0, 6.0, 10.0, // 2 * row0 - row2
+            ],
+            5,
+            4,
+        )
+        .unwrap();
+        let svd_rd = ThinSvd::factor_thin(a_rd.as_ref()).unwrap();
+        assert_eq!(svd_rd.rank(None).unwrap(), 2);
+        verify_thin_svd_invariants(a_rd.as_ref(), &svd_rd, 1e-13);
+
+        let pinv = svd_rd.pinv(None).unwrap();
+        assert_eq!(pinv.shape(), (4, 5));
+
+        let a_pinv = gemm(a_rd.as_ref(), pinv.as_ref(), Par::Seq).unwrap();
+        let pinv_a = gemm(pinv.as_ref(), a_rd.as_ref(), Par::Seq).unwrap();
+        let a_pinv_a = gemm(a_pinv.as_ref(), a_rd.as_ref(), Par::Seq).unwrap();
+        let pinv_a_pinv = gemm(pinv_a.as_ref(), pinv.as_ref(), Par::Seq).unwrap();
+
+        assert!(
+            frobenius_norm(Mat::from_fn(5, 4, |i, j| a_pinv_a[(i, j)] - a_rd[(i, j)]).as_ref())
+                .unwrap()
+                <= 1e-12
+        );
+        assert!(
+            frobenius_norm(Mat::from_fn(4, 5, |i, j| pinv_a_pinv[(i, j)] - pinv[(i, j)]).as_ref())
+                .unwrap()
+                <= 1e-13
+        );
+        assert!(
+            frobenius_norm(Mat::from_fn(5, 5, |i, j| a_pinv[(i, j)] - a_pinv[(j, i)]).as_ref())
+                .unwrap()
+                <= 1e-13
+        );
+        assert!(
+            frobenius_norm(Mat::from_fn(4, 4, |i, j| pinv_a[(i, j)] - pinv_a[(j, i)]).as_ref())
+                .unwrap()
+                <= 1e-13
+        );
+
+        // 2. Minimum-norm property on underdetermined system A x = b (2 x 4):
+        //    Any x + z (with z in Null(A)) solves A x = b, and x_svd must have strictly minimal ||x||_2
+        //    and satisfy A^T r = 0 / x_svd in Range(A^T) (i.e. (I - A^+ A) x_svd == 0)!
+        let under = Mat::from_row_major_slice(
+            &[
+                1.0, -2.0, 3.0, 1.0, //
+                2.0, 1.0, -1.0, 4.0,
+            ],
+            2,
+            4,
+        )
+        .unwrap();
+        let b_under = Col::from_slice(&[5.0, -3.0]);
+        let svd_under = ThinSvd::factor_thin(under.as_ref()).unwrap();
+        let x_min = svd_under.solve_ls(b_under.as_ref(), None).unwrap();
+        let ax = gemv(under.as_ref(), x_min.as_slice()).unwrap();
+        assert!((ax[0] - 5.0).abs() <= 1e-13 && (ax[1] + 3.0).abs() <= 1e-13);
+
+        // Compare against pinv * b and verify x_min lies purely in Row(A) (`A^+ A x_min == x_min`).
+        let p_under = svd_under.pinv(None).unwrap();
+        let x_pinv = gemv(p_under.as_ref(), b_under.as_slice()).unwrap();
+        for j in 0..4 {
+            assert!((x_min[j] - x_pinv[j]).abs() <= 1e-13);
+        }
+
+        // Multi-RHS solve_ls_mat matches columnwise solve_ls.
+        let b_multi = Mat::from_row_major_slice(&[5.0, 1.0, -3.0, 2.0], 2, 2).unwrap();
+        let x_multi = svd_under.solve_ls_mat(b_multi.as_ref(), None).unwrap();
+        for j in 0..4 {
+            assert!((x_multi[(j, 0)] - x_min[j]).abs() <= 1e-13);
+        }
+
+        // 3. Subnormal system solve_ls (`f64::from_bits(1)`) recovers exact O(1) solution!
+        let min_sub = f64::from_bits(1);
+        let a_sub =
+            Mat::from_row_major_slice(&[2.0 * min_sub, 0.0, 0.0, 4.0 * min_sub], 2, 2).unwrap();
+        let b_sub = Col::from_slice(&[6.0 * min_sub, 12.0 * min_sub]);
+        let x_sub = ThinSvd::factor_thin(a_sub.as_ref())
+            .unwrap()
+            .solve_ls(b_sub.as_ref(), None)
+            .unwrap();
+        assert!((x_sub[0] - 3.0).abs() <= 1e-13);
+        assert!((x_sub[1] - 3.0).abs() <= 1e-13);
+
+        // 4. Orthogonal zero LS at extreme scale (`A ~ 1e250`, `b` in Null(A^T)) returns Ok(0)!
+        let a_ortho = Mat::from_row_major_slice(&[1e250, 1e250, 1e250, 1e250], 2, 2).unwrap();
+        let b_ortho = Col::from_slice(&[1e-150, -1e-150]);
+        let svd_ortho = ThinSvd::factor_thin(a_ortho.as_ref()).unwrap();
+        let x_ortho = svd_ortho.solve_ls(b_ortho.as_ref(), None).unwrap();
+        assert_eq!(l2_norm(x_ortho.as_slice()), 0.0);
+
+        // 5. Genuine unrepresentable full-vector underflow (`1e-150 / 1e250 = 1e-400 -> 0`) fails closed!
+        let b_underflow = Col::from_slice(&[1e-150, 1e-150]);
+        assert!(matches!(
+            svd_ortho.solve_ls(b_underflow.as_ref(), None),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        // Invalid tolerances rejected fail-closed.
+        assert!(matches!(
+            svd_under.rank(Some(-0.1)),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            svd_under.pinv(Some(f64::NAN)),
+            Err(Error::NonFiniteInput { .. })
+        ));
+
+        // 6. Non-square blocked `dlabrd` (`55 x 38` and `38 x 55`, ratio 1.447 < 1.6 -> direct blocked bidiagonal!)
+        let blk_rect = Mat::from_fn(55, 38, |i, j| {
+            ((i as f64 + 1.0) * 0.23 + (j as f64 + 1.0) * 0.41).sin()
+                + 0.3 * ((i * (j + 1) + 3) as f64 * 0.17).cos()
+        });
+        let blk_rect_w = blk_rect.as_ref().transpose().to_owned_mat();
+        let svd_br = ThinSvd::factor_thin(blk_rect.as_ref()).unwrap();
+        let svd_brw = ThinSvd::factor_thin(blk_rect_w.as_ref()).unwrap();
+        verify_thin_svd_invariants(blk_rect.as_ref(), &svd_br, 1e-13);
+        verify_thin_svd_invariants(blk_rect_w.as_ref(), &svd_brw, 1e-13);
+        for idx in 0..38 {
+            assert!(
+                (svd_br.singular_values()[idx] - svd_brw.singular_values()[idx]).abs() <= 1e-12
+            );
+        }
+
+        // 7. 600-decade `pinv(Some(0.0))` and `solve_ls` (`diag(1e300, 1e-300)`):
+        let span600_a = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e-300], 2, 2).unwrap();
+        let span600_b = Col::from_slice(&[1e300, 1e-300]);
+        let svd_600 = ThinSvd::factor_thin(span600_a.as_ref()).unwrap();
+        assert_eq!(svd_600.rank(Some(0.0)).unwrap(), 2);
+        let pinv_600 = svd_600.pinv(Some(0.0)).unwrap();
+        assert!(((pinv_600[(0, 0)] - 1e-300) / 1e-300).abs() <= 1e-13);
+        assert!(((pinv_600[(1, 1)] - 1e300) / 1e300).abs() <= 1e-13);
+        let x_600 = svd_600.solve_ls(span600_b.as_ref(), Some(0.0)).unwrap();
+        assert!((x_600[0] - 1.0).abs() <= 1e-14);
+        assert!((x_600[1] - 1.0).abs() <= 1e-14);
+
+        // Unit RHS `b = [1.0, 1.0]` on `diag(1e300, 1e-300)` yields `x = [1e-300, 1e300]` (`600`-decade `z` span)!
+        let unit_b = Col::from_slice(&[1.0, 1.0]);
+        let x_600_wide = svd_600.solve_ls(unit_b.as_ref(), Some(0.0)).unwrap();
+        assert!(((x_600_wide[0] - 1e-300) / 1e-300).abs() <= 1e-13);
+        assert!(((x_600_wide[1] - 1e300) / 1e300).abs() <= 1e-13);
+    }
+}

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use linearspan_blas::gemm;
 use linearspan_core::{Col, Mat, Par, Workspace};
 use linearspan_dense::{
-    Cholesky, ColPivQr, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu, SmallQr,
-    WeightedMgsBasis, khatri_rao_into, kronecker_into, solve_discrete_lyapunov_into,
+    Cholesky, ColPivQr, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu, SmallQr, SymEig,
+    ThinSvd, WeightedMgsBasis, khatri_rao_into, kronecker_into, solve_discrete_lyapunov_into,
 };
 
 struct CountingAllocator;
@@ -177,6 +177,26 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     .unwrap();
     let mut lyap_out = Mat::<f64>::zeros(4, 4);
 
+    // 7. SymEig::nearest_psd_in_place (both SPD Cholesky fast path and blocked n = 40 EVD clip path)
+    //    and ThinSvd zero-alloc solve_ls_into / solve_ls_mat_into / pinv_into.
+    let n_psd = 40;
+    let psd_spd_src = Mat::from_fn(n_psd, n_psd, |i, j| if i == j { 1.0 } else { 0.35 });
+    let mut psd_spd_work = psd_spd_src.clone();
+    let psd_indef_src = Mat::from_fn(n_psd, n_psd, |i, j| {
+        let lo = i.min(j);
+        let hi = i.max(j);
+        if i == j {
+            0.5
+        } else {
+            (((lo * 7 + hi * 11 + 3) % 19) as f64 - 9.0) * 0.25
+        }
+    });
+    let mut psd_indef_work = psd_indef_src.clone();
+    let thin_svd = ThinSvd::factor_thin(qr_a.as_ref()).unwrap();
+    let mut svd_sol = Col::<f64>::zeros(p_qr);
+    let mut svd_sol_mat = Mat::<f64>::zeros(p_qr, 3);
+    let mut svd_pinv_out = Mat::<f64>::zeros(p_qr, m_qr);
+
     let mut ws = Workspace::new();
 
     let mut run_all = |ws: &mut Workspace| -> f64 {
@@ -305,6 +325,31 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
         )
         .unwrap();
         acc += kron_out[(0, 0)] + kr_out[(0, 0)] + lyap_out[(0, 0)];
+
+        // SymEig::nearest_psd_in_place (Cholesky SPD fast path + blocked EVD clip path).
+        psd_spd_work
+            .as_mut()
+            .copy_from(psd_spd_src.as_ref())
+            .unwrap();
+        SymEig::nearest_psd_in_place(psd_spd_work.as_mut(), 1e-6, ws).unwrap();
+        psd_indef_work
+            .as_mut()
+            .copy_from(psd_indef_src.as_ref())
+            .unwrap();
+        SymEig::nearest_psd_in_place(psd_indef_work.as_mut(), 1e-4, ws).unwrap();
+        acc += psd_spd_work[(0, 1)] + psd_indef_work[(0, 0)];
+
+        // ThinSvd zero-alloc solve_ls_into + solve_ls_mat_into + pinv_into.
+        thin_svd
+            .solve_ls_into(qr_b.as_ref(), None, svd_sol.as_mut(), ws)
+            .unwrap();
+        thin_svd
+            .solve_ls_mat_into(qr_b_mat.as_ref(), None, svd_sol_mat.as_mut(), Par::Seq, ws)
+            .unwrap();
+        thin_svd
+            .pinv_into(None, svd_pinv_out.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += svd_sol[0] + svd_sol_mat[(0, 0)] + svd_pinv_out[(0, 0)];
 
         acc
     };
