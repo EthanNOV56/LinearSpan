@@ -1,0 +1,225 @@
+//! Integration test proving strictly 0 heap allocations inside hot-path `*_into` kernels
+//! (`BandedCholesky::solve_into`, warm `solve_spd_cg_into`, `spmv_*_into`, and `spmm_csr_into`)
+//! under a process-wide `CountingAllocator`.
+
+#![allow(
+    unsafe_code,
+    reason = "GlobalAlloc requires an unsafe trait implementation in this integration test binary"
+)]
+#![allow(
+    unused_crate_dependencies,
+    reason = "integration test exercises linearspan-sparse public API without directly calling core/blas"
+)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use linearspan_sparse::{
+    BandedCholesky, CscMat, CsrMat, PcgScratch, solve_spd_cg_into, spmm_csr_into, spmv_csc_into,
+    spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
+};
+
+struct CountingAllocator;
+
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+// SAFETY: Delegates every allocation/deallocation directly to `std::alloc::System`
+// while atomically recording allocation calls.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Caller upholds GlobalAlloc layout preconditions; forwarded verbatim to System.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Caller upholds GlobalAlloc pointer/layout preconditions; forwarded verbatim to System.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Caller upholds GlobalAlloc layout preconditions; forwarded verbatim to System.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Caller upholds GlobalAlloc realloc preconditions; forwarded verbatim to System.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+fn reset_alloc_count() {
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+}
+
+fn alloc_count() -> usize {
+    ALLOC_COUNT.load(Ordering::SeqCst)
+}
+
+fn check_zero_allocs(label: &str, observed: usize) -> Result<(), String> {
+    if observed != 0 {
+        return Err(format!(
+            "{label} performed {observed} unexpected heap allocation(s)"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
+    // 1. Setup test fixtures (outside measured zero-alloc windows).
+    let n = 64;
+
+    // Pentadiagonal SPD banded system (HP filter style)
+    let mut d0 = vec![1.0_f64; n];
+    let mut d1 = vec![0.0_f64; n - 1];
+    let mut d2 = vec![0.0_f64; n - 2];
+    let lambda = 1600.0;
+    for r in 0..(n - 2) {
+        d0[r] += lambda;
+        d0[r + 1] += 4.0 * lambda;
+        d0[r + 2] += lambda;
+        d1[r] -= 2.0 * lambda;
+        d1[r + 1] -= 2.0 * lambda;
+        d2[r] += lambda;
+    }
+    let banded = BandedCholesky::factor(&[&d0, &d1, &d2]).map_err(|e| e.to_string())?;
+
+    // Sparse SPD CSC matrix (tridiagonal + off-band links)
+    let mut triplets = Vec::with_capacity(5 * n);
+    for i in 0..n {
+        triplets.push((i, i, 6.0 + 0.1 * (i as f64)));
+        if i + 1 < n {
+            triplets.push((i, i + 1, -1.0));
+            triplets.push((i + 1, i, -1.0));
+        }
+        if i + 4 < n {
+            triplets.push((i, i + 4, -0.25));
+            triplets.push((i + 4, i, -0.25));
+        }
+    }
+    let csc = CscMat::from_triplets(n, n, &triplets).map_err(|e| e.to_string())?;
+
+    // Sparse CSR matrix (same sparsity pattern)
+    let mut indptr = Vec::with_capacity(n + 1);
+    let mut indices = Vec::new();
+    let mut values = Vec::new();
+    indptr.push(0_usize);
+    for i in 0..n {
+        if i >= 4 {
+            indices.push((i - 4) as u32);
+            values.push(-0.25_f64);
+        }
+        if i >= 1 {
+            indices.push((i - 1) as u32);
+            values.push(-1.0_f64);
+        }
+        indices.push(i as u32);
+        values.push(6.0 + 0.1 * (i as f64));
+        if i + 1 < n {
+            indices.push((i + 1) as u32);
+            values.push(-1.0_f64);
+        }
+        if i + 4 < n {
+            indices.push((i + 4) as u32);
+            values.push(-0.25_f64);
+        }
+        indptr.push(indices.len());
+    }
+    let csr = CsrMat::new(n, n, indptr, indices, values).map_err(|e| e.to_string())?;
+
+    let rhs: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).sin() + 1.0).collect();
+    let mut out = vec![0.0_f64; n];
+    let mut x = vec![0.0_f64; n];
+    let mut pcg_scratch = PcgScratch::with_capacity(n);
+
+    let b_ncols = 4;
+    let b_dense: Vec<f64> = (0..(n * b_ncols))
+        .map(|k| ((k as f64) * 0.17).cos())
+        .collect();
+    let mut c_dense = vec![0.0_f64; n * b_ncols];
+
+    // Warm-up every kernel once before measuring.
+    banded
+        .solve_into(&rhs, &mut out)
+        .map_err(|e| e.to_string())?;
+    let _ = solve_spd_cg_into(csc.as_view(), &rhs, &mut x, 1e-12, 500, &mut pcg_scratch)
+        .map_err(|e| e.to_string())?;
+    spmv_csc_into(csc.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
+    spmv_t_csc_into(csc.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
+    spmv_csr_into(csr.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
+    spmv_t_csr_into(csr.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
+    spmm_csr_into(csr.as_view(), &b_dense, b_ncols, &mut c_dense).map_err(|e| e.to_string())?;
+
+    // 2. Measure strictly 0 heap allocations for each kernel across repeated iterations.
+    reset_alloc_count();
+    for _ in 0..8 {
+        banded
+            .solve_into(&rhs, &mut out)
+            .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("BandedCholesky::solve_into", alloc_count())?;
+
+    reset_alloc_count();
+    let mut total_free_iters = 0_usize;
+    for _ in 0..5 {
+        x.fill(0.0);
+        total_free_iters +=
+            solve_spd_cg_into(csc.as_view(), &rhs, &mut x, 1e-12, 500, &mut pcg_scratch)
+                .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("solve_spd_cg_into", alloc_count())?;
+    if total_free_iters == 0 {
+        return Err("solve_spd_cg_into unexpectedly executed 0 iterations".to_owned());
+    }
+
+    reset_alloc_count();
+    let mut total_method_iters = 0_usize;
+    for _ in 0..5 {
+        x.fill(0.0);
+        total_method_iters += csc
+            .solve_spd_cg_into(&rhs, &mut x, 1e-12, 500, &mut pcg_scratch)
+            .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("CscMat::solve_spd_cg_into", alloc_count())?;
+    if total_method_iters == 0 {
+        return Err("CscMat::solve_spd_cg_into unexpectedly executed 0 iterations".to_owned());
+    }
+
+    reset_alloc_count();
+    for _ in 0..8 {
+        spmv_csc_into(csc.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("spmv_csc_into", alloc_count())?;
+
+    reset_alloc_count();
+    for _ in 0..8 {
+        spmv_t_csc_into(csc.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("spmv_t_csc_into", alloc_count())?;
+
+    reset_alloc_count();
+    for _ in 0..8 {
+        spmv_csr_into(csr.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("spmv_csr_into", alloc_count())?;
+
+    reset_alloc_count();
+    for _ in 0..8 {
+        spmv_t_csr_into(csr.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("spmv_t_csr_into", alloc_count())?;
+
+    reset_alloc_count();
+    for _ in 0..8 {
+        spmm_csr_into(csr.as_view(), &b_dense, b_ncols, &mut c_dense).map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("spmm_csr_into", alloc_count())?;
+
+    Ok(())
+}

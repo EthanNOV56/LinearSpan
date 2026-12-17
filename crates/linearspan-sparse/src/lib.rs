@@ -21,3 +21,30 @@
         clippy::allow_attributes_without_reason,
     )
 )]
+
+pub mod banded;
+pub mod csc;
+pub mod csr;
+pub mod pcg;
+pub mod spmv;
+
+pub use banded::{BandedCholesky, banded_spd_trace_ainv_b, solve_banded_spd};
+pub use csc::{CscMat, CscView};
+pub use csr::{CsrMat, CsrView};
+pub use pcg::{PcgScratch, solve_spd_cg_into};
+pub use spmv::{
+    spmm_csr_into, spmv_csc, spmv_csc_into, spmv_csr, spmv_csr_into, spmv_t_csc_into,
+    spmv_t_csr_into,
+};
+
+pub(crate) fn validate_finite_slice(values: &[f64], name: &str) -> linearspan_core::Result<()> {
+    for (index, &val) in values.iter().enumerate() {
+        if !val.is_finite() {
+            return Err(linearspan_core::Error::NonFiniteInput {
+                name: name.to_owned(),
+                index,
+            });
+        }
+    }
+    Ok(())
+}
