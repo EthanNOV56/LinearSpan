@@ -387,21 +387,66 @@ pub(super) fn distribute_strips<T: Send>(
     count: usize,
     job: impl Fn(&mut [T], usize) + Sync,
 ) {
-    share_tasks(data.chunks_mut(width).enumerate(), par, count, job);
+    share_tasks(
+        data.chunks_mut(width).enumerate(),
+        par,
+        count,
+        || (),
+        |part, i, ()| job(part, i),
+    );
+}
+
+/// Store each 16-row strip as two contiguous MR-row micro-panels. On
+/// one worker, visit a short band of columns across the whole panel
+/// to keep the number of source pages in flight small for tall matrices.
+pub(super) fn pack_overwrite_strips(
+    packed: &mut [f64],
+    a: &[f64],
+    lda: usize,
+    depth: usize,
+    par: Par,
+    count: usize,
+) {
+    let fill = |out: &mut [f64], strip: usize, range: std::ops::Range<usize>| {
+        let lanes = out.as_chunks_mut::<MR>().0;
+        for p in range {
+            let start = p * lda + strip * 16;
+            let col = a[start..start + 16].as_chunks::<MR>().0;
+            lanes[p] = col[0];
+            lanes[depth + p] = col[1];
+        }
+    };
+    let span = 16 * depth;
+    if count == 1 {
+        const WIDTH: usize = 32;
+        for head in (0..depth).step_by(WIDTH) {
+            let end = (head + WIDTH).min(depth);
+            for (strip, out) in packed.chunks_exact_mut(span).enumerate() {
+                fill(out, strip, head..end);
+            }
+        }
+    } else {
+        distribute_strips(packed, span, par, count, |out, strip| {
+            fill(out, strip, 0..depth)
+        });
+    }
 }
 
 /// Keep full strips for complete rounds. Split an incomplete final
 /// round into half strips, down to the three-column kernel width.
 /// The output has at least one full strip, so rows * width fits.
+/// Resolve the preferred register tile once per worker and panel, outside
+/// the queue lock. A migrated worker can finish with either tile shape.
 pub(super) fn distribute_columns(
     data: &mut [f64],
     rows: usize,
     par: Par,
     count: usize,
-    job: impl Fn(&mut [f64], usize) + Sync,
+    wide: impl Fn() -> bool + Sync,
+    job: impl Fn(&mut [f64], usize, bool) + Sync,
 ) {
     if count == 1 {
-        return job(data, 0);
+        return job(data, 0, wide());
     }
     let n = data.len() / rows;
     // Aim for at least eight strips per worker, capping queue traffic
@@ -420,29 +465,34 @@ pub(super) fn distribute_columns(
         .chunks_mut(tail_width * rows)
         .enumerate()
         .map(|(j, s)| (boundary + j * tail_width, s));
-    share_tasks(chunks.chain(last), par, count, job);
+    // A queue of three-column jobs always uses tall tiles.
+    let select = || width >= NR && wide();
+    share_tasks(chunks.chain(last), par, count, select, job);
 }
 
-fn share_tasks<'a, T: Send + 'a>(
+fn share_tasks<'a, T: Send + 'a, Hint: Copy>(
     tasks: impl Iterator<Item = (usize, &'a mut [T])> + Send,
     par: Par,
     count: usize,
-    job: impl Fn(&mut [T], usize) + Sync,
+    select: impl Fn() -> Hint + Sync,
+    job: impl Fn(&mut [T], usize, Hint) + Sync,
 ) {
     if count == 1 {
+        let hint = select();
         for (i, part) in tasks {
-            job(part, i);
+            job(part, i, hint);
         }
         return;
     }
     let queue = std::sync::Mutex::new(tasks);
     linearspan_core::execute_chunks(par, count, 1, |_, _| {
+        let hint = select();
         loop {
             let task = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
             let Some((i, part)) = task else {
                 break;
             };
-            job(part, i);
+            job(part, i, hint);
         }
     });
 }
@@ -1077,13 +1127,31 @@ mod tests {
             for workers in [1, 2, 3, 4, 6, 8] {
                 let mut data = vec![-1.; n * rows];
                 let par = linearspan_core::Par::Threads(workers);
-                super::distribute_columns(&mut data, rows, par, workers, |part, first| {
-                    assert_eq!(part.len() % rows, 0);
-                    for (i, cell) in part.iter_mut().enumerate() {
-                        assert_eq!(*cell, -1.);
-                        *cell = (first * rows + i) as f64;
-                    }
-                });
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                let decisions = AtomicUsize::new(0);
+                let has_six = workers == 1 || n >= 8 * NR * workers;
+                super::distribute_columns(
+                    &mut data,
+                    rows,
+                    par,
+                    workers,
+                    || {
+                        decisions.fetch_add(1, Ordering::Relaxed);
+                        true
+                    },
+                    |part, first, wide| {
+                        assert_eq!(wide, has_six);
+                        assert_eq!(part.len() % rows, 0);
+                        for (i, cell) in part.iter_mut().enumerate() {
+                            assert_eq!(*cell, -1.);
+                            *cell = (first * rows + i) as f64;
+                        }
+                    },
+                );
+                assert_eq!(
+                    decisions.load(Ordering::Relaxed),
+                    if has_six { par.partition_budget() } else { 0 }
+                );
                 assert!(data.iter().enumerate().all(|(index, &v)| v == index as f64));
             }
         }

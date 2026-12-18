@@ -64,7 +64,12 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
 - An overwrite with `alpha = 1` and `beta = 0` can use 16 × 3 strips for
   unit-stride columns. Misaligned panels may be packed for reuse. The
   [overwrite path](../../../crates/linearspan-blas/src/simd/x86_avx2.rs)
-  preserves the reduction order across panel boundaries.
+  preserves the reduction order across panel boundaries. For shared
+  packed panels, a worker may choose 8 × 6 or 16 × 3 using the
+  [Intel hybrid core type](https://www.intel.com/content/www/us/en/developer/articles/guide/12th-gen-intel-core-processor-gamedev-guide.html).
+  Both shapes use the same FMA order and panel boundaries. A worker
+  can move between cores without changing any output bits. This hint
+  never enables an instruction set or changes thread affinity.
 - Row-major [GEMV](../../../crates/linearspan-blas/src/simd/x86_avx2_blas12.rs)
   interleaves up to eight rows. Aligning long rows rotates then restores
   the four independent FMA lanes before the final sum.

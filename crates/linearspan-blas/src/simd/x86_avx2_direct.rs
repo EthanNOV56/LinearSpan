@@ -3,7 +3,7 @@
 //! AVX2+FMA at runtime before distributing disjoint output slices to workers.
 #![allow(
     unsafe_code,
-    reason = "Runtime-checked AVX2+FMA Gram/SYRK calls and unaligned loads and stores on fixed-size array references."
+    reason = "CPUID for tile selection, runtime-checked AVX2+FMA kernels and unaligned loads and stores on fixed-size array references."
 )]
 use super::packing::{KC, MR};
 use linearspan_core::{MatMut, MatRef, Par, Workspace};
@@ -12,6 +12,31 @@ use std::arch::x86_64::{
     _mm_storeu_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
     _mm256_setzero_pd, _mm256_storeu_pd,
 };
+
+/// Hybrid x86 processors can trade broadcast throughput against panel traffic differently.
+/// Query the worker's core type as a scheduling hint only. Both shapes use identical FMAs.
+#[inline]
+pub(super) fn prefer_tall_tile() -> bool {
+    if cfg!(any(miri, target_env = "sgx")) {
+        return false;
+    }
+    #[allow(unused_unsafe, reason = "__cpuid is unsafe on the 1.88 MSRV")]
+    // SAFETY: x86_64 supports CPUID and we exclude SGX and Miri above.
+    // Only registers are involved, so there are no memory preconditions.
+    let leaf = |id| unsafe { std::arch::x86_64::__cpuid(id) };
+    static HYBRID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let supported = *HYBRID.get_or_init(|| {
+        let info = leaf(0);
+        // Require an advertised hybrid leaf on an Intel processor.
+        info.eax >= 0x1a
+            && info.ebx.to_le_bytes() == *b"Genu"
+            && info.edx.to_le_bytes() == *b"ineI"
+            && info.ecx.to_le_bytes() == *b"ntel"
+            && leaf(7).edx & (1 << 15) != 0
+    });
+    // CPUID.1AH core type 20H identifies Intel Atom cores.
+    supported && leaf(0x1a).eax >> 24 == 0x20
+}
 
 /// Unaligned 256-bit load of `4` contiguous `f64` values from a safe fixed-size reference.
 #[inline]
