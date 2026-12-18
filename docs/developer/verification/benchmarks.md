@@ -2,10 +2,10 @@
 
 [Documentation](../../README.md) · [Reproduce the measurements](#reproducing-the-current-suite) · [0.1.0 criteria](../release-readiness.md)
 
-## Measured on 2026-12-18
+## Measured on 2026-12-19
 
-**Release pending.** At `e19ced3`, LinearSpan won 114 of 115 main
-comparisons and beat every scheduled rival on 30 of 77 ecosystem
+**Release pending.** At `b325b71`, LinearSpan won 111 of 115 main
+comparisons and beat every scheduled rival on 55 of 77 ecosystem
 workloads. These figures answer different questions. The main suite
 includes 109 comparisons against faer and six against independent
 references. The ecosystem report groups 271 pairs by workload, including
@@ -17,13 +17,13 @@ blocks a win for the pair and its whole workload.
 
 | Suite | Runs | Always faster | Tied or slower at least once | Failed validation |
 | --- | ---: | ---: | ---: | ---: |
-| Main Rust suite | 3 | 114 / 115 | 1 | 0 |
-| Small, performance core | 5 | 18 / 20 | 2 | 0 |
+| Main Rust suite | 3 | 111 / 115 | 4 | 0 |
+| Small, performance core | 5 | 20 / 20 | 0 | 0 |
 | Small, efficiency core | 5 | 19 / 20 | 1 | 0 |
-| faer, ndarray, nalgebra and NumPy | 3 | 146 / 206 | 59 | 1 |
-| SciPy solvers | 3 | 22 / 30 | 8 | 0 |
-| ndarray-linalg | 3 | 14 / 21 | 7 | 0 |
-| Eigen and CHOLMOD | 3 | 8 / 14 | 6 | 0 |
+| faer, ndarray, nalgebra and NumPy | 3 | 183 / 206 | 22 | 1 |
+| SciPy solvers | 3 | 28 / 30 | 2 | 0 |
+| ndarray-linalg | 3 | 19 / 21 | 2 | 0 |
+| Eigen and CHOLMOD | 3 | 13 / 14 | 1 | 0 |
 
 - **Machine.** Intel Core Ultra 9 285H on Linux x86-64 with AVX2 and FMA.
   The main and ecosystem suites used CPUs 0–3. Small runs used CPU 2 and
@@ -43,10 +43,12 @@ blocks a win for the pair and its whole workload.
 
 ### Where the main suite still falls short
 
-Four-thread GEMM at order 512 lost two of three runs against faer.
-The performance core missed symmetric rank updates at orders 16 and 32
-in the third small run. The efficiency core lost all five in-place
-Cholesky comparisons at order 128.
+Four GEMM comparisons against faer each lost one of three runs.
+The misses were at orders 128, 256 and 512 on one thread and at
+order 512 on four threads. The median paired ratio exceeded one
+in all four cases. The small suite missed one run on the efficiency
+core for the batch of 20 × 5 row-major QR problems (522.50 ns per
+fit against 520.67 ns). The performance core won all five runs.
 
 The table shows time per call, including **one fit** from a batch of
 10,000 QR problems.
@@ -56,65 +58,80 @@ ratios. Rounding for display never determines the verdict.
 
 | Workload | Threads | Baseline | LinearSpan | Baseline time | Ratio (range) | Always faster |
 | --- | ---: | --- | ---: | ---: | ---: | --- |
-| QR, 10,000 distinct 20 × 5 matrices | 1 | faer | 390.12 ns | 2.04 µs | 5.228 (5.165–5.390) | Yes |
-| Weighted Gram, 50,000 × 20 | 1 | faer | 592.92 µs | 1.717 ms | 2.895 (2.766–2.997) | Yes |
-| Diagonal plus BᵀB/251, 252 × 1,000 | 1 | faer | 3.907 ms | 4.163 ms | 1.072 (1.056–1.078) | Yes |
-| Weighted Gram, 50,000 × 20 | 4 | faer | 668.00 µs | 2.167 ms | 3.244 (3.154–3.922) | Yes |
-| Diagonal plus BᵀB/251, 252 × 1,000 | 4 | faer | 1.117 ms | 1.416 ms | 1.244 (1.244–1.267) | Yes |
-| GEMM, 512 | 1 | faer | 3.800 ms | 3.859 ms | 1.016 (1.006–1.020) | Yes |
-| SymEig, 1,024 | 1 | faer | 110.532 ms | 134.360 ms | 1.198 (1.190–1.224) | Yes |
-| Thin SVD, 1,024 | 1 | faer | 279.827 ms | 323.095 ms | 1.155 (1.150–1.170) | Yes |
-| GEMM, 512 | 4 | faer | 1.082 ms | 966.80 µs | 0.963 (0.892–1.378) | No |
-| SymEig, 1,024 | 4 | faer | 63.512 ms | 70.523 ms | 1.110 (1.076–1.143) | Yes |
-| Thin SVD, 1,024 | 4 | faer | 124.339 ms | 155.399 ms | 1.250 (1.196–1.304) | Yes |
-| Banded factor and solve, 100,000 | 1 | penta-ldl-proxy | 994.32 µs | 1.168 ms | 1.175 (1.172–1.186) | Yes |
-| 50 × 50 grid, Jacobi-PCG | 1 | jacobi-pcg-proxy | 1.558 ms | 1.701 ms | 1.092 (1.092–1.104) | Yes |
+| QR, 10,000 distinct 20 × 5 matrices | 1 | faer | 390.34 ns | 2.04 µs | 5.170 (5.110–5.226) | Yes |
+| Weighted Gram, 50,000 × 20 | 1 | faer | 653.75 µs | 1.791 ms | 2.681 (2.643–2.755) | Yes |
+| Diagonal plus BᵀB/251, 252 × 1,000 | 1 | faer | 4.074 ms | 4.242 ms | 1.058 (1.041–1.081) | Yes |
+| Weighted Gram, 50,000 × 20 | 4 | faer | 668.01 µs | 2.104 ms | 3.283 (2.920–3.579) | Yes |
+| Diagonal plus BᵀB/251, 252 × 1,000 | 4 | faer | 1.147 ms | 1.386 ms | 1.212 (1.105–1.213) | Yes |
+| GEMM, 128 | 1 | faer | 58.43 µs | 59.03 µs | 1.015 (0.999–1.030) | No |
+| GEMM, 256 | 1 | faer | 519.36 µs | 508.55 µs | 1.003 (0.974–1.006) | No |
+| GEMM, 512 | 1 | faer | 3.931 ms | 3.917 ms | 1.004 (0.996–1.008) | No |
+| SymEig, 1,024 | 1 | faer | 109.839 ms | 139.904 ms | 1.276 (1.274–1.286) | Yes |
+| Thin SVD, 1,024 | 1 | faer | 282.439 ms | 335.759 ms | 1.192 (1.189–1.203) | Yes |
+| GEMM, 128 | 4 | faer | 20.48 µs | 25.77 µs | 1.246 (1.227–1.258) | Yes |
+| GEMM, 256 | 4 | faer | 122.67 µs | 134.18 µs | 1.089 (1.086–1.098) | Yes |
+| GEMM, 512 | 4 | faer | 974.40 µs | 983.60 µs | 1.011 (0.996–1.013) | No |
+| SymEig, 1,024 | 4 | faer | 56.822 ms | 70.886 ms | 1.248 (1.247–1.260) | Yes |
+| Thin SVD, 1,024 | 4 | faer | 127.574 ms | 162.240 ms | 1.250 (1.238–1.378) | Yes |
+| Banded factor and solve, 100,000 | 1 | penta-ldl-proxy | 987.31 µs | 1.167 ms | 1.182 (1.162–1.184) | Yes |
+| 50 × 50 grid, Jacobi-PCG | 1 | jacobi-pcg-proxy | 1.567 ms | 1.716 ms | 1.095 (1.082–1.113) | Yes |
 
 ### External comparisons
 
-Across four suites, 190 of 271 pairs won all three runs. Of the 77
-workloads, 26 of 73 with multiple baselines and all four with one
+Across four suites, 243 of 271 pairs won all three runs. Of the 77
+workloads, 51 of 73 with multiple baselines and all four with one
 baseline passed [the combined comparison](#comparing-all-scheduled-rivals).
-Another 46 workloads missed at least one timing and one failed
+Another 21 workloads missed at least one timing and one failed
 validation. Each driver counts separately, even when drivers share a
 numerical backend.
 
 | Baseline | Always faster | Tied or slower at least once | Failed validation |
 | --- | ---: | ---: | ---: |
-| faer | 51 / 71 | 20 | 0 |
-| ndarray | 13 / 17 | 4 | 0 |
-| nalgebra | 34 / 48 | 13 | 1 |
-| NumPy | 48 / 70 | 22 | 0 |
-| SciPy drivers | 22 / 30 | 8 | 0 |
-| ndarray-linalg | 14 / 21 | 7 | 0 |
-| Eigen | 8 / 13 | 5 | 0 |
-| CHOLMOD | 0 / 1 | 1 | 0 |
+| faer | 62 / 71 | 9 | 0 |
+| ndarray | 14 / 17 | 3 | 0 |
+| nalgebra | 41 / 48 | 6 | 1 |
+| NumPy | 66 / 70 | 4 | 0 |
+| SciPy drivers | 28 / 30 | 2 | 0 |
+| ndarray-linalg | 19 / 21 | 2 | 0 |
+| Eigen | 12 / 13 | 1 | 0 |
+| CHOLMOD | 1 / 1 | 0 | 0 |
 
 The nalgebra thin SVD at order 1,024 failed the normalized error limit of
 1e-12 in all three runs (seed `345195328`, measured 1.125e-10,
-LinearSpan 2.759e-15). That comparison has no speed ratio. This result
+LinearSpan 2.751e-15). That comparison has no speed ratio. This result
 applies to one input, version and driver configuration.
 
-The NumPy timer includes Python dispatch. For 8 × 8 matrix multiplication
-with reusable output, the median of process medians was 54 ns for
-LinearSpan and 470 ns for NumPy. For LU with one solve at order 1,024
-the same statistic was 16.02 ms versus 13.49 ms with one thread and
-16.65 ms versus 5.25 ms with four. This comparison permutes the input
-rows to exercise pivot swaps. The main LU benchmark times factorization
-alone on a different matrix.
+The NumPy timer includes the Python call and dispatch. On the reusable
+8 × 8 matrix product, the median of process medians was 70 ns for
+LinearSpan and 476 ns for NumPy. Larger matrices spend more time in the
+numerical backend. These are the four comparisons that missed at least
+one run against NumPy, plus the corresponding four-thread LU result.
 
-The symmetric eigensolver won all four SciPy EVR comparisons and missed
-all four EVD comparisons. Thin SVD won three of four GESDD comparisons
-and all four GESVD comparisons. On the 50 × 50 grid, the direct solve
-beat SuperLU and trailed both Eigen SimplicialLLT and CHOLMOD.
+| Workload | Threads | LinearSpan | NumPy | Runs won |
+| --- | ---: | ---: | ---: | ---: |
+| Dot product, 4,099 elements | 1 | 750 ns | 657 ns | 0 / 3 |
+| LU and one solve, 128 | 1 | 53.17 µs | 55.22 µs | 1 / 3 |
+| LU and one solve, 1,024 | 1 | 13.52 ms | 13.68 ms | 2 / 3 |
+| LU and one solve, 1,024 | 4 | 4.94 ms | 5.17 ms | 3 / 3 |
+| SymEig, 128 | 4 | 683.51 µs | 633.25 µs | 0 / 3 |
+
+The LU comparison permutes the input rows to exercise pivot selection.
+The main LU benchmark times factorization alone on a different matrix.
+Each time column is summarized independently. The number of wins comes
+from comparing times within each run.
+
+LinearSpan won all four SciPy EVR comparisons and three of four EVD
+comparisons. Thin SVD won all eight GESDD and GESVD comparisons. On the
+50 × 50 grid the direct solve beat SuperLU, Eigen SimplicialLLT and
+CHOLMOD in all three runs.
 
 ### Numerical checks
 
-The run at `e19ced3` passed 6 NIST datasets, 13 faer differential cases,
+The run at `b325b71` passed 6 NIST datasets, 13 faer differential cases,
 4 AMD patterns, 37 NumPy/SciPy comparisons and 19 analytic checks.
 For the clustered 1,024-order SVD the relative reconstruction error was
-3.24e-15. Absolute Frobenius orthogonality errors were 7.33e-14 and
-7.47e-14 for the left and right bases.
+3.24e-15. Absolute Frobenius orthogonality errors were 7.34e-14 and
+7.42e-14 for the left and right bases.
 
 | NIST design | Refined fit vs certificate, minimum digits | Refined fit vs exact solution of the binary64 design, minimum digits |
 | --- | ---: | ---: |
