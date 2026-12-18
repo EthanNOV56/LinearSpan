@@ -456,64 +456,70 @@ impl Lu {
             // A broadcast input may have an enormous logical extent.
             validate_finite_mat_named("a", a)?;
         }
-        let mut lu = Mat::<f64>::try_zeros(n, n)?;
-        let mut row_perm_fwd = Vec::new();
-        crate::reuse::resize(&mut row_perm_fwd, n, 0_usize)?;
-        let mut ws = Workspace::new();
-        // Replay and Schur updates share a single pool entry. Short
-        // factorizations have too little parallel work to amortize it.
-        let mut run = |p| {
-            if let Some(src) = contiguous {
-                // For a permuted, strictly column-dominant matrix, partial
-                // pivoting in exact arithmetic chooses the dominant rows.
-                // Check that each computed pivot is the unique maximum.
-                // If disputed, overwrite the trial from the untouched
-                // source to recover the original tie and error ordering.
-                let dst = lu.try_as_col_major_slice_mut().ok_or_else(column_error)?;
-                if let Some(sign) = ordering::prepare(src, dst, &mut row_perm_fwd, p) {
+        // Enter the pool once for the row prediction, input copy and
+        // Schur updates. Give small copies to the calling thread.
+        let run = |p: Par| -> Result<Self> {
+            let copy_par = if n < 4 * LU_NB { Par::Seq } else { p };
+            let mut row_perm_fwd = Vec::new();
+            crate::reuse::resize(&mut row_perm_fwd, n, 0_usize)?;
+            let mut ws = Workspace::new();
+            let mut lu = if let Some(src) = contiguous {
+                if let Some(sign) = ordering::predict(src, &mut row_perm_fwd, p) {
+                    // Each proposed column has a finite 1-norm estimate. Fold the
+                    // permutation into the initialization of each new element.
+                    let mut trial = Mat::try_from_fn_with_par(n, n, copy_par, |i, j| {
+                        src[j * n + row_perm_fwd[i]]
+                    })?;
                     match lu_factor_in_place_validated::<true>(
-                        lu.as_mut(),
+                        trial.as_mut(),
                         &mut row_perm_fwd,
                         p,
                         &mut ws,
                     ) {
-                        Ok(_) => return Ok(sign),
+                        Ok(_) => {
+                            return Ok(Self {
+                                lu: trial,
+                                row_perm_fwd,
+                                parity_sign: sign,
+                            });
+                        }
                         // Re-run a disputed pivot or a non-finite update in
                         // the original order, including error coordinates.
                         Err(Error::NumericalInstability { .. } | Error::NonFiniteInput { .. }) => {}
                         Err(error) => return Err(error),
                     }
-                }
-                // Fuse the clean scan into the mandatory copy. Only invalid
-                // input needs a second pass to locate the first bad entry.
-                let dst = lu.try_as_col_major_slice_mut().ok_or_else(column_error)?;
-                let valid = with_fma(
-                    #[inline(always)]
-                    || {
-                        dst.iter_mut().zip(src).fold(true, |ok, (to, &x)| {
-                            *to = x;
-                            ok & x.is_finite()
-                        })
-                    },
-                );
-                if !valid {
-                    validate_finite_mat_named("a", a)?;
+                    trial
+                        .try_as_col_major_slice_mut()
+                        .ok_or_else(column_error)?
+                        .copy_from_slice(src);
+                    trial
+                } else {
+                    let copy = Mat::try_from_fn_with_par(n, n, copy_par, |i, j| src[j * n + i])?;
+                    let data = copy.try_as_col_major_slice().ok_or_else(column_error)?;
+                    with_fma(
+                        #[inline(always)]
+                        || validate_finite_slice_named("a", data),
+                    )?;
+                    copy
                 }
             } else {
-                lu.as_mut().copy_from(a)?;
-            }
-            lu_factor_in_place_validated::<false>(lu.as_mut(), &mut row_perm_fwd, p, &mut ws)
+                let mut copy = Mat::try_zeros(n, n)?;
+                copy.as_mut().copy_from(a)?;
+                copy
+            };
+            let parity_sign =
+                lu_factor_in_place_validated::<false>(lu.as_mut(), &mut row_perm_fwd, p, &mut ws)?;
+            Ok(Self {
+                lu,
+                row_perm_fwd,
+                parity_sign,
+            })
         };
-        let parity_sign = if n >= 4 * LU_NB {
-            par.with_batch(|batch| batch.run(run))?
+        if n >= 4 * LU_NB {
+            par.with_batch(|batch| batch.run(run))
         } else {
-            run(par)?
-        };
-        Ok(Self {
-            lu,
-            row_perm_fwd,
-            parity_sign,
-        })
+            run(par)
+        }
     }
 
     /// Compute the partial-pivoting LU factorization $P A = L U$ **in place** using a reusable

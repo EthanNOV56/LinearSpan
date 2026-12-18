@@ -253,6 +253,64 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
         })
     }
 
+    /// Initialize independent columns directly into their final allocation.
+    /// Only the sealed scalar types of Mat use this helper.
+    pub(crate) fn try_init_columns(
+        nrows: usize,
+        ncols: usize,
+        par: crate::Execution<'_>,
+        init: impl Fn(usize, usize) -> T + Sync,
+    ) -> Result<Self>
+    where
+        T: crate::Float,
+    {
+        use core::mem::MaybeUninit;
+        use std::sync::Mutex;
+
+        let len = nrows
+            .checked_mul(ncols)
+            .ok_or_else(|| Error::InvalidInput {
+                detail: format!("matrix dimensions ({nrows} x {ncols}) overflow usize"),
+            })?;
+        let mut out = Self::try_with_capacity(len)?;
+        if len == 0 {
+            return Ok(out);
+        }
+        // SAFETY: Float is sealed to f32/f64. try_with_capacity checked
+        // alignment and allocated len non-ZST elements of T. MaybeUninit<T>
+        // has the same layout, permits uninitialized bytes and does not
+        // read them. This is the only borrow of out's storage until all
+        // disjoint column writes join. No target features are required.
+        let slots = unsafe {
+            core::slice::from_raw_parts_mut(out.ptr.as_ptr().cast::<MaybeUninit<T>>(), len)
+        };
+        let fill = |first, chunk: &mut [MaybeUninit<T>]| {
+            for (j, col) in chunk.chunks_exact_mut(nrows).enumerate() {
+                for (i, slot) in col.iter_mut().enumerate() {
+                    slot.write(init(i, first + j));
+                }
+            }
+        };
+        let workers = par.partition_budget().min(ncols).min(32);
+        if workers == 1 {
+            fill(0, slots);
+        } else {
+            let width = ncols.div_ceil(2 * workers);
+            let chunks = Mutex::new(slots.chunks_mut(width * nrows).enumerate());
+            let take = || chunks.lock().unwrap_or_else(|e| e.into_inner()).next();
+            crate::execute_chunks(par, workers, 1, |_, _| {
+                while let Some((index, chunk)) = take() {
+                    fill(index * width, chunk);
+                }
+            });
+        }
+        // Each chunk contains whole columns. The iterator is exhausted
+        // only after handing out every column exactly once. If init or a
+        // worker unwinds, len stays zero and T: Copy needs no cleanup.
+        out.len = len;
+        Ok(out)
+    }
+
     /// Allocates an `AlignedVec` of length `len` with all elements zero-initialized.
     ///
     /// Uses OS zero-page allocation (`std::alloc::alloc_zeroed`) when `len > 0` and `T` is

@@ -208,17 +208,12 @@ fn update_column_major<const VERIFY: bool>(
         .min(rem / TILE)
         .min(work / MIN_WORK)
         .max(1);
-    // A few extra slabs let an early finisher take another independent
-    // group of columns. Packing L21 for every slab limits the benefit of
-    // subdividing small matrices.
+    // Aim for two tiles per task. A full slab then covers the next
+    // panel and its scratch fits the same budget as later slabs.
     let slabs = if workers == 1 {
         1
     } else {
-        (workers * 4)
-            .min(MAX_SLABS)
-            .min(rem / 48)
-            .min(work / 1_200_000)
-            .max(workers)
+        rem.div_ceil(2 * TILE).clamp(workers, MAX_SLABS)
     };
     // Each worker gets a whole number of tiles. The last one can
     // absorb a short tail without exceeding this common budget.
@@ -234,11 +229,19 @@ fn update_column_major<const VERIFY: bool>(
     let per = Workspace::bytes_for::<f64>(max_width * kb)?
         .checked_add(gemm_workspace_bytes(rem, max_width, kb, Par::Seq)?)
         .ok_or_else(overflow)?;
-    let mut frame = ws.try_scope(per.checked_mul(slabs).ok_or_else(overflow)?)?;
+    let mut frame = ws.try_scope(per.checked_mul(workers).ok_or_else(overflow)?)?;
     let (left, mut right) = a.split_at_col_mut(kb)?;
     let l = left.as_ref();
     if workers == 1 {
         return update_columns(l, right, frame).map(|()| None);
+    }
+    // A worker uses only one slab at a time. Keep that slab's scratch
+    // through the entire queue to avoid allocating it for waiting tasks.
+    let mut buffers: [Mutex<Option<_>>; MAX_SLABS] = [const { Mutex::new(None) }; MAX_SLABS];
+    for cell in &mut buffers[..workers] {
+        let (memory, rest) = frame.try_split_bytes(per)?;
+        *cell.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(memory);
+        frame = rest;
     }
     let mut jobs: [Mutex<Option<_>>; MAX_SLABS] = [const { Mutex::new(None) }; MAX_SLABS];
     for (i, slot) in jobs[..slabs].iter_mut().enumerate() {
@@ -250,9 +253,7 @@ fn update_column_major<const VERIFY: bool>(
             (tiles / slabs + usize::from(i < tiles % slabs)) * TILE
         };
         let (target, other) = right.split_at_col_mut(width)?;
-        let (memory, rest) = frame.try_split_bytes(per)?;
-        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((rem - cols, target, memory));
-        frame = rest;
+        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((rem - cols, target));
         right = other;
     }
     // When the first slab covers a full panel, its owner may factor
@@ -261,16 +262,23 @@ fn update_column_major<const VERIFY: bool>(
     // take precedence over any error from the next panel.
     let next = Mutex::new(None);
     let failure = Mutex::new(None);
-    // The cursor only assigns unique indices. Each job owns its
-    // scratch and destination, so scheduling cannot change reduction order.
+    // The cursor assigns unique columns. Each worker reuses only its
+    // own scratch, so scheduling cannot change reduction order.
     let cursor = AtomicUsize::new(0);
-    execute_chunks(par, workers, 1, |_, _| {
+    execute_chunks(par, workers, 1, |start, _| {
+        let Some(mut memory) = buffers[start]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
         while let Some(slot) = jobs[..slabs].get(cursor.fetch_add(1, Ordering::Relaxed)) {
             let item = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Some((col, mut target, memory)) = item else {
+            let Some((col, mut target)) = item else {
                 continue;
             };
-            if let Err(mut error) = update_columns(l, target.reborrow_mut(), memory) {
+            if let Err(mut error) = update_columns(l, target.reborrow_mut(), memory.reborrow()) {
                 // Match the full-width solve's error priority. L21 and U12
                 // were already checked, so GEMM can only reject the old A22.
                 let mut priority = (0, col);

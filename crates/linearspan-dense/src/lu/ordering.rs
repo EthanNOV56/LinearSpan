@@ -54,38 +54,15 @@ fn parity(order: &mut [usize]) -> Option<f64> {
     Some(sign)
 }
 
-fn columns<T: Send>(
-    par: Par,
-    n: usize,
-    src: &[f64],
-    dst: &mut [T],
-    f: impl Fn(&[f64], &mut [T]) + Sync,
-) {
-    let workers = par.partition_budget().min(32);
-    if n < 4 * LU_NB || workers == 1 {
-        f(src, dst);
-        return;
-    }
-    let width = n.div_ceil(2 * workers);
-    let stride = dst.len() / n;
-    let tasks = Mutex::new(src.chunks(n * width).zip(dst.chunks_mut(stride * width)));
-    let next = || tasks.lock().unwrap_or_else(|e| e.into_inner()).next();
-    execute_chunks(par, workers, 1, |_, _| {
-        while let Some((input, output)) = next() {
-            f(input, output);
-        }
-    });
-}
-
-/// Fold a bijective row permutation into the owned input copy. Skip
+/// Propose a bijective row permutation for an owned input copy. Skip
 /// the full scan when the first column lacks an off-diagonal candidate.
 /// The output permutation also serves as the planning buffer.
-pub(super) fn prepare(src: &[f64], dst: &mut [f64], order: &mut [usize], par: Par) -> Option<f64> {
+pub(super) fn predict(src: &[f64], order: &mut [usize], par: Par) -> Option<f64> {
     let n = order.len();
     if n < 2 * LU_NB || candidate(&src[..n])? == 0 {
         return None;
     }
-    columns(par, n, src, order, |data, indices| {
+    let scan = |data: &[f64], indices: &mut [usize]| {
         with_fma(
             #[inline(always)]
             || {
@@ -94,16 +71,21 @@ pub(super) fn prepare(src: &[f64], dst: &mut [f64], order: &mut [usize], par: Pa
                 }
             },
         );
-    });
-    let sign = parity(order)?;
-    columns(par, n, src, dst, |data, out| {
-        for (col, target) in data.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
-            for (to, &i) in target.iter_mut().zip(order.iter()) {
-                *to = col[i];
+    };
+    let workers = par.partition_budget().min(32);
+    if n < 4 * LU_NB || workers == 1 {
+        scan(src, order);
+    } else {
+        let width = n.div_ceil(2 * workers);
+        let tasks = Mutex::new(src.chunks(n * width).zip(order.chunks_mut(width)));
+        let next = || tasks.lock().unwrap_or_else(|e| e.into_inner()).next();
+        execute_chunks(par, workers, 1, |_, _| {
+            while let Some((input, output)) = next() {
+                scan(input, output);
             }
-        }
-    });
-    Some(sign)
+        });
+    }
+    parity(order)
 }
 
 #[cfg(test)]

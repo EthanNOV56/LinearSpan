@@ -127,6 +127,44 @@ impl<T: Float> Mat<T> {
         })
     }
 
+    /// Build a 64-byte aligned column-major matrix with independent entries.
+    ///
+    /// On success, `f(row, col)` runs exactly once per entry, in unspecified
+    /// order. A panic in `f` propagates to the caller. Pass a [`crate::Par`]
+    /// policy or the token supplied by [`crate::Par::with_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] on shape overflow or
+    /// [`Error::AllocationFailed`] if the allocation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use linearspan_core::{Mat, Par};
+    /// let a = Mat::try_from_fn_with_par(2, 3, Par::Auto, |i, j| (10 * i + j) as f64)?;
+    /// assert_eq!(a[(1, 2)], 12.0);
+    /// # Ok::<(), linearspan_core::Error>(())
+    /// ```
+    pub fn try_from_fn_with_par<'exec>(
+        nrows: usize,
+        ncols: usize,
+        par: impl Into<crate::Execution<'exec>>,
+        f: impl Fn(usize, usize) -> T + Sync,
+    ) -> Result<Self> {
+        Ok(Self {
+            storage: MatStorage::Aligned(AlignedVec::try_init_columns(
+                nrows,
+                ncols,
+                par.into(),
+                f,
+            )?),
+            nrows,
+            ncols,
+            layout: Layout::ColMajor,
+        })
+    }
+
     /// Creates a 64-byte aligned column-major `nrows x ncols` matrix populated by `f(i, j)`.
     #[must_use]
     pub fn from_fn(nrows: usize, ncols: usize, mut f: impl FnMut(usize, usize) -> T) -> Self {
@@ -539,6 +577,57 @@ mod tests {
     use crate::{Error, Layout};
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn aligned_constructor_covers_each_entry_once_and_handles_empty_shapes() {
+        use crate::Par;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for par in [Par::Seq, Par::Threads(3), Par::Threads(usize::MAX)] {
+            let calls = AtomicUsize::new(0);
+            let a = Mat::try_from_fn_with_par(11, 17, par, |i, j| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                (i + j * 11) as f64
+            })
+            .unwrap();
+            assert_eq!(calls.into_inner(), 11 * 17);
+            let data = a.try_as_col_major_slice().unwrap();
+            assert!(data.as_ptr().addr().is_multiple_of(64));
+            for (i, &x) in data.iter().enumerate() {
+                assert_eq!(x, i as f64);
+            }
+            par.with_batch(|batch| {
+                let b = Mat::try_from_fn_with_par(11, 17, batch, |i, j| a[(i, j)]).unwrap();
+                assert_eq!(b.try_as_col_major_slice(), Some(data));
+            });
+            for (m, n) in [(usize::MAX, 0), (0, usize::MAX)] {
+                let empty =
+                    Mat::<f32>::try_from_fn_with_par(m, n, par, |_, _| unreachable!()).unwrap();
+                assert_eq!(empty.shape(), (m, n));
+            }
+        }
+        assert!(matches!(
+            Mat::<f64>::try_from_fn_with_par(usize::MAX, 2, Par::Seq, |_, _| unreachable!()),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            Mat::<f64>::try_from_fn_with_par(usize::MAX, 1, Par::Seq, |_, _| unreachable!()),
+            Err(Error::AllocationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn aligned_constructor_propagates_initializer_unwind() {
+        for par in [crate::Par::Seq, crate::Par::Threads(3)] {
+            let result = std::panic::catch_unwind(|| {
+                Mat::try_from_fn_with_par(11, 17, par, |i, j| {
+                    assert_ne!((i, j), (1, 6));
+                    1.0_f32
+                })
+            });
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn dual_layout_mat_alignment_zero_copy_and_conversions() {

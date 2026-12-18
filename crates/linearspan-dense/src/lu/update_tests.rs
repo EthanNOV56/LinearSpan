@@ -84,17 +84,12 @@ fn subnormal_rounding_can_invalidate_a_dominant_permutation() {
     a[(row(0), 4)] = f64::from_bits(2);
     a[(row(4), 4)] = f64::from_bits(3);
 
-    let mut trial = Mat::zeros(n, n);
     let mut perm = vec![0; n];
     assert_eq!(
-        super::ordering::prepare(
-            a.try_as_col_major_slice().unwrap(),
-            trial.try_as_col_major_slice_mut().unwrap(),
-            &mut perm,
-            Par::Seq,
-        ),
+        super::ordering::predict(a.try_as_col_major_slice().unwrap(), &mut perm, Par::Seq),
         Some(-1.)
     );
+    let mut trial = Mat::from_fn(n, n, |i, j| a[(perm[i], j)]);
     assert!(matches!(
         super::lu_factor_in_place_validated::<true>(
             trial.as_mut(),
