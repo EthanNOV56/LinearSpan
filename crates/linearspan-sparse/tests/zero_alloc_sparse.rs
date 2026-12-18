@@ -276,5 +276,32 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
     }
     check_zero_allocs("spmm_csr_view_into", alloc_count())?;
 
+    // Keep all process-wide counting windows in a single test.
+    let large = f64::from_bits((1023 + 1000) << 52);
+    let tiny = 1.0 / large;
+    let csc = CscMat::from_triplets(
+        2,
+        2,
+        &[(0, 0, large), (1, 0, 0.5), (0, 1, 0.5), (1, 1, tiny)],
+    )
+    .map_err(|e| e.to_string())?;
+    let mut scratch =
+        Workspace::with_capacity_bytes(pcg_workspace_bytes(2).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    reset_alloc_count();
+    for _ in 0..128 {
+        let mut x = [0.; 2];
+        for limit in [2, 0] {
+            let iterations = csc
+                .solve_spd_cg_into(&[0., 0.75], &mut x, 1e-12, limit, &mut scratch)
+                .map_err(|e| e.to_string())?;
+            if iterations != limit || x != [-0.5, large] {
+                return Err(format!(
+                    "mixed-scale PCG returned {x:?} after {iterations} iterations"
+                ));
+            }
+        }
+    }
+    check_zero_allocs("mixed scale solve_spd_cg_into", alloc_count())?;
     Ok(())
 }

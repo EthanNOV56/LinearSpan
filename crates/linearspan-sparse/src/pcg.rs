@@ -2,9 +2,11 @@
 //! sparse CSC linear systems.
 
 use linearspan_blas::dot;
+use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result, Workspace, exact_pow2_scale, l2_norm};
 
 use crate::csc::{CscMat, CscView};
+use crate::equilibration::{checked_scale, checked_solution, common_shift};
 use crate::spmv::spmv_csc_into;
 use crate::validate_finite_slice;
 
@@ -25,50 +27,6 @@ fn within_tolerance(residual: f64, rhs: f64, tol: f64) -> bool {
     } else {
         residual <= limit
     }
-}
-
-// A converged iterate can round to a different value when it is stored
-// in the caller's units. Verify that rounded vector in the scaled system
-// so even a residual below the smallest subnormal remains observable.
-fn restore_solution(
-    a: CscView<'_, f64>,
-    b: &[f64],
-    x: &mut [f64],
-    scale: f64,
-    tol: f64,
-    roundtrip: &mut [f64],
-    residual: &mut [f64],
-) -> Result<()> {
-    if scale == 1.0 {
-        return Ok(());
-    }
-    let inv_scale = 1.0 / scale;
-    let mut rounded = false;
-    for (xi, saved) in x.iter_mut().zip(roundtrip.iter_mut()) {
-        let value = *xi * scale;
-        if !value.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: "PCG solution overflowed during final unscaling".to_owned(),
-            });
-        }
-        *saved = value * inv_scale;
-        rounded |= *saved != *xi;
-        *xi = value;
-    }
-    if rounded {
-        spmv_csc_into(a, roundtrip, residual)?;
-        for ((bi, ri), &original) in roundtrip.iter_mut().zip(residual.iter_mut()).zip(b) {
-            *bi = original * inv_scale;
-            *ri = *bi - *ri;
-        }
-        let actual = l2_norm(residual);
-        if !actual.is_finite() || !within_tolerance(actual, l2_norm(roundtrip), tol) {
-            return Err(Error::NumericalInstability {
-                detail: "PCG solution lost accuracy when rounded to the original scale".to_owned(),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Return the 64-byte aligned [`Workspace`] budget for [`solve_spd_cg_into`]
@@ -107,6 +65,34 @@ fn validate_system(a: CscView<'_, f64>, b: &[f64]) -> Result<()> {
     Ok(())
 }
 
+// For each successive column j, row i requires the next nonzero in column i
+// to be its transpose. Sorted CSC indices let us check both triangles in
+// O(n + nnz) time, treating explicitly stored signed zeros as implicit zeros.
+fn validate_symmetry(a: CscView<'_, f64>, cursor: &mut [usize]) -> Result<()> {
+    let ptr = a.col_ptr();
+    cursor.copy_from_slice(&ptr[..a.ncols()]);
+    for j in 0..a.ncols() {
+        for k in ptr[j]..ptr[j + 1] {
+            let v = a.values()[k];
+            if v == 0.0 {
+                continue;
+            }
+            let i = a.row_idx()[k];
+            let pos = &mut cursor[i];
+            while *pos < ptr[i + 1] && a.values()[*pos] == 0.0 {
+                *pos += 1;
+            }
+            if *pos == ptr[i + 1] || a.row_idx()[*pos] != j || a.values()[*pos] != v {
+                return Err(Error::InvalidInput {
+                    detail: format!("PCG matrix is asymmetric at ({i}, {j})"),
+                });
+            }
+            *pos += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Solve a symmetric positive definite sparse system `A x = b` using Jacobi-preconditioned
 /// Conjugate Gradient with reusable scratch storage.
 ///
@@ -114,26 +100,32 @@ fn validate_system(a: CscView<'_, f64>, b: &[f64]) -> Result<()> {
 /// as the initial guess (pass a zero-filled slice for a standard cold start) and overwritten
 /// with the converged solution.
 ///
-/// Performs strictly zero heap allocations inside the CG iteration loop (and zero allocations
+/// Successful solves perform zero heap allocations in the CG iteration (and zero allocations
 /// overall once `scratch` holds [`pcg_workspace_bytes`] for `b.len()` rows).
 ///
 /// Returns the number of CG iterations executed upon achieving true relative residual
-/// `||b - A x||_2 <= tol * ||b||_2`.
+/// `||b - A x||_2 <= tol * ||b||_2`. The acceptance check recomputes the residual in
+/// floating point for the stored solution. For extreme diagonals, the iteration uses
+/// a power-of-two congruence and the check accumulates both parts of each product
+/// before measuring the norm in caller units. This is a normwise test, with no
+/// componentwise or forward-error guarantee. Positive definiteness is assumed:
+/// curvature checks detect only directions encountered during the solve.
 ///
 /// # Errors
 ///
 /// Returns:
 /// - [`Error::DimensionMismatch`] if `a` is not square or `b.len()` / `x.len()` differ from `a.nrows()`,
 /// - [`Error::AllocationFailed`] if scratch storage cannot grow to the system size,
-/// - [`Error::InvalidInput`] if `tol` is not finite or `<= 0.0`,
+/// - [`Error::InvalidInput`] if `tol` is not finite or `<= 0.0`, or the two triangles differ in value,
 /// - [`Error::NonFiniteInput`] if `b` or `x` contains `NaN` or infinite values,
 /// - [`Error::NotPositiveDefinite`] if any diagonal entry is `<= 0.0` (or missing) or if
 ///   non-positive curvature `p^T A p <= 0.0` is observed,
 /// - [`Error::ConvergenceFailure`] if `max_iter` iterations elapse without reaching tolerance, or
 /// - [`Error::NumericalInstability`] if scaling loses input bits, an intermediate
-///   overflows, or rounding the solution back to caller units violates the tolerance.
+///   overflows, or restoring a component to caller units flushes it to zero or
+///   violates the residual tolerance.
 ///
-/// Upfront validation errors (dimensions, `tol`, finiteness, and diagonal positivity) leave `x`
+/// Upfront validation errors (dimensions, `tol`, finiteness, symmetry, and diagonal positivity) leave `x`
 /// unmodified. On any `Err` returned after scaling or CG iteration begins, the contents of `x`
 /// are unspecified (partially updated or power-of-two scaled).
 pub fn solve_spd_cg_into(
@@ -166,14 +158,16 @@ pub fn solve_spd_cg_into(
     }
 
     let frame = scratch.try_scope(pcg_workspace_bytes(n)?)?;
-    let (inv_diag, frame) = frame.try_alloc::<f64>(n)?;
+    let (jacobi, frame) = frame.try_alloc::<f64>(n)?;
     let (r, frame) = frame.try_alloc::<f64>(n)?;
-    let (z, frame) = frame.try_alloc::<f64>(n)?;
+    // Reuse the symmetry cursors as signed exponents encoded in the low
+    // 32 bits of each usize. This fits the same budget on 32- and 64-bit hosts.
+    let (exps, frame) = frame.try_alloc::<usize>(n)?;
     let (p, frame) = frame.try_alloc::<f64>(n)?;
     let (ap, _) = frame.try_alloc::<f64>(n)?;
 
-    // Extract Jacobi preconditioner M^{-1} = diag(A)^{-1} and validate positive diagonal.
-    for (j, slot) in inv_diag.iter_mut().enumerate() {
+    let mut wide = false;
+    for (j, slot) in jacobi.iter_mut().enumerate() {
         let d = a.get_or_zero(j, j);
         if !d.is_finite() || d <= 0.0 {
             return Err(Error::NotPositiveDefinite {
@@ -181,181 +175,372 @@ pub fn solve_spd_cg_into(
                 pivot_value: d,
             });
         }
-        let inv = 1.0 / d;
-        if !inv.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("PCG Jacobi inverse diagonal overflowed at index {j}"),
-            });
-        }
-        *slot = inv;
+        *slot = d;
+        // Stay on the ordinary inverse-Jacobi path for moderate scales.
+        const LIMIT: f64 = (1_u64 << 32) as f64;
+        wide |= !(1.0 / LIMIT..=LIMIT).contains(&d);
     }
-
+    validate_symmetry(a, exps)?;
     let max_b = b.iter().fold(0.0_f64, |m, bi| m.max(bi.abs()));
     if max_b == 0.0 {
         x.fill(0.0);
         return Ok(0);
     }
 
-    // Scale before taking the norm. Even when all entries are finite, the
-    // unscaled norm may overflow or round to a single subnormal quantum.
-    let (scale, inv_scale) = if !(EXTREME_LO..=EXTREME_HI).contains(&max_b) {
-        let s = exact_pow2_scale(max_b).clamp(POW2_NEG_1000, POW2_1000);
-        (s, 1.0 / s)
-    } else {
-        (1.0, 1.0)
+    let mut data = Coordinates {
+        a,
+        b,
+        jacobi,
+        exps,
+        scale: 1.0,
+        inv_scale: 1.0,
+        shift: 0,
+        norm_shift: 0,
+        norm_b: 0.0,
+        tol,
+        max_iter,
     };
-
-    for (ri, &bi) in r.iter_mut().zip(b) {
-        *ri = bi * inv_scale;
-        if scale > 1.0 && *ri * scale != bi {
-            return Err(Error::NumericalInstability {
-                detail: "PCG right-hand side cannot be scaled without losing bits".to_owned(),
-            });
+    if wide {
+        // C = D A D, Dii = 2^ei with 1 <= Cii < 4.  y = 2^s inv(D) x.
+        // Choose s once for both nonzero D b and any warm-start inv(D) x.
+        for (d, slot) in data.jacobi.iter_mut().zip(data.exps.iter_mut()) {
+            let e = -pow2_exponent(*d).div_euclid(2);
+            *slot = e as usize;
+            *d = scale_by_pow2_exp(*d, 2 * e);
         }
-    }
-    let b_norm_scaled = l2_norm(r);
-    let mut x_is_zero = true;
-    for xi in x.iter_mut() {
-        if *xi != 0.0 {
-            x_is_zero = false;
-            if scale != 1.0 {
-                let original = *xi;
-                *xi *= inv_scale;
-                if !xi.is_finite() || *xi * scale != original {
-                    return Err(Error::NumericalInstability {
-                        detail: "PCG initial guess cannot be scaled exactly".to_owned(),
-                    });
+        data.shift = common_shift(data.exps.iter().enumerate().flat_map(|(i, &bits)| {
+            let e = bits as i32;
+            [(b[i], e), (x[i], -e)]
+        }))?;
+        data.norm_shift = 64 - pow2_exponent(max_b);
+        for (v, &bi) in ap.iter_mut().zip(b) {
+            *v = scale_by_pow2_exp(bi, data.norm_shift);
+        }
+        data.norm_b = l2_norm(ap);
+        for (i, v) in r.iter_mut().enumerate() {
+            *v = checked_scale(b[i], data.shift + data.exps[i] as i32)?;
+            x[i] = checked_scale(x[i], data.shift - data.exps[i] as i32)?;
+        }
+        data.iterate::<true>(x, r, p, ap)
+    } else {
+        for d in data.jacobi.iter_mut() {
+            *d = d.recip();
+        }
+        if !(EXTREME_LO..=EXTREME_HI).contains(&max_b) {
+            data.scale = exact_pow2_scale(max_b).clamp(POW2_NEG_1000, POW2_1000);
+            data.inv_scale = 1.0 / data.scale;
+        }
+        for (ri, &bi) in r.iter_mut().zip(b) {
+            *ri = bi * data.inv_scale;
+            if data.scale > 1.0 && *ri * data.scale != bi {
+                return Err(unstable(
+                    "PCG right-hand side cannot be scaled without losing bits",
+                ));
+            }
+        }
+        data.norm_b = l2_norm(r);
+        if data.scale != 1.0 {
+            for xi in x.iter_mut() {
+                let orig = *xi;
+                *xi *= data.inv_scale;
+                if !xi.is_finite() || *xi * data.scale != orig {
+                    return Err(unstable("PCG initial guess cannot be scaled exactly"));
                 }
             }
         }
+        data.iterate::<false>(x, r, p, ap)
     }
+}
 
-    if !x_is_zero {
-        spmv_csc_into(a, x, ap)?;
-        for (ri, &api) in r.iter_mut().zip(ap.iter()) {
-            *ri -= api;
-        }
+#[cold]
+fn unstable(detail: &str) -> Error {
+    Error::NumericalInstability {
+        detail: detail.to_owned(),
     }
+}
 
-    let mut r_norm = if x_is_zero { b_norm_scaled } else { l2_norm(r) };
-    if !r_norm.is_finite() {
-        return Err(Error::NumericalInstability {
-            detail: "PCG initial residual norm is non-finite".to_owned(),
-        });
-    }
-    if within_tolerance(r_norm, b_norm_scaled, tol) {
-        restore_solution(a, b, x, scale, tol, z, ap)?;
-        return Ok(0);
-    }
+// Inner products in working coordinates can exceed f64 even when their ratios do not.
+// Both x and y have comparable scale because C has a diagonal in [1, 4), and y is
+// either a Jacobi correction or Cx.  A common shift preserves their ratio.
+#[derive(Copy, Clone)]
+struct Inner(f64, i32);
 
-    for ((zi, &inv_d), &ri) in z.iter_mut().zip(inv_diag.iter()).zip(r.iter()) {
-        *zi = inv_d * ri;
-    }
-    p.copy_from_slice(z);
-    let mut rz = dot(r, z)?;
-    if !rz.is_finite() || rz <= 0.0 {
-        return Err(Error::NumericalInstability {
-            detail: format!("PCG initial preconditioned inner product r^T z is invalid ({rz:.3e})"),
-        });
-    }
-
-    for iter in 1..=max_iter {
-        spmv_csc_into(a, p, ap)?;
-        let pap = dot(p, ap)?;
-        if !pap.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("PCG curvature p^T A p became non-finite at iteration {iter}"),
-            });
-        }
-        if pap <= 0.0 {
-            return Err(Error::NotPositiveDefinite {
-                pivot_index: iter - 1,
-                pivot_value: pap,
-            });
-        }
-
-        let alpha = rz / pap;
-        if !alpha.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("PCG step size alpha became non-finite at iteration {iter}"),
-            });
-        }
-
-        for (((xi, ri), &pi), &api) in x.iter_mut().zip(r.iter_mut()).zip(p.iter()).zip(ap.iter()) {
-            *xi = alpha.mul_add(pi, *xi);
-            *ri = (-alpha).mul_add(api, *ri);
-        }
-
-        r_norm = l2_norm(r);
-        if !r_norm.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("PCG residual norm became non-finite at iteration {iter}"),
-            });
-        }
-
-        if within_tolerance(r_norm, b_norm_scaled, tol) {
-            // Verify true residual `b - A x` to guard against recursive residual drift.
-            spmv_csc_into(a, x, ap)?;
-            for ((ri, &bi), &api) in r.iter_mut().zip(b.iter()).zip(ap.iter()) {
-                *ri = bi * inv_scale - api;
+impl Inner {
+    fn of<const EQ: bool>(x: &[f64], y: &[f64]) -> Result<Self> {
+        if EQ {
+            let m = x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            if m > 0.0 {
+                let e = pow2_exponent(m);
+                let mut s = 0.0_f64;
+                let mut c = 0.0;
+                for (&u, &v) in x.iter().zip(y) {
+                    crate::neumaier_add(
+                        &mut s,
+                        &mut c,
+                        scale_by_pow2_exp(u, -e) * scale_by_pow2_exp(v, -e),
+                    );
+                }
+                return Ok(Self(s + c, 2 * e));
             }
-            r_norm = l2_norm(r);
-            if !r_norm.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("PCG true residual norm became non-finite at iteration {iter}"),
+        }
+        Ok(Self(dot(x, y)?, 0))
+    }
+
+    #[inline]
+    fn ratio<const EQ: bool>(self, den: Self) -> f64 {
+        let q = self.0 / den.0;
+        if EQ {
+            scale_by_pow2_exp(q, self.1 - den.1)
+        } else {
+            q
+        }
+    }
+}
+
+struct Coordinates<'a> {
+    a: CscView<'a, f64>,
+    b: &'a [f64],
+    jacobi: &'a mut [f64],
+    exps: &'a mut [usize],
+    scale: f64,
+    inv_scale: f64,
+    shift: i32,
+    norm_shift: i32,
+    norm_b: f64,
+    tol: f64,
+    max_iter: usize,
+}
+
+impl Coordinates<'_> {
+    fn mul<const EQ: bool>(&self, x: &[f64], y: &mut [f64]) -> Result<()> {
+        if !EQ {
+            return spmv_csc_into(self.a, x, y);
+        }
+        validate_finite_slice(x, "PCG working vector")?;
+        y.fill(0.0);
+        for (j, &xj) in x.iter().enumerate() {
+            if xj == 0.0 {
+                continue;
+            }
+            let ej = self.exps[j] as i32;
+            if let Some((rows, vals)) = self.a.col_entries(j) {
+                for (&i, &v) in rows.iter().zip(vals) {
+                    let c = checked_scale(v, ej + self.exps[i] as i32)?;
+                    y[i] = c.mul_add(xj, y[i]);
+                }
+            }
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err(unstable("PCG equilibrated product overflow"));
+        }
+        Ok(())
+    }
+
+    // r' = 2^s D r.  A transient residual can exceed f64 in caller units,
+    // even when the solution is representable. Keep an explicit exponent on
+    // both the working vector and its norm until the tolerance comparison.
+    fn norm<const EQ: bool>(&self, r: &[f64], work: &mut [f64]) -> Inner {
+        if !EQ {
+            return Inner(l2_norm(r), 0);
+        }
+        let mut max_exp = i32::MIN;
+        for (&ri, &ei) in r.iter().zip(self.exps.iter()) {
+            if !ri.is_finite() {
+                return Inner(f64::NAN, 0);
+            }
+            if ri != 0.0 {
+                max_exp = max_exp.max(pow2_exponent(ri.abs()) - ei as i32);
+            }
+        }
+        if max_exp == i32::MIN {
+            return Inner(0.0, 0);
+        }
+        let shift = 64 - max_exp;
+        for ((v, &ri), &ei) in work.iter_mut().zip(r).zip(self.exps.iter()) {
+            *v = scale_by_pow2_exp(ri, shift - ei as i32);
+        }
+        Inner(l2_norm(work), self.norm_shift - self.shift - shift)
+    }
+
+    #[inline]
+    fn converged<const EQ: bool>(&self, norm: Inner) -> bool {
+        let tol = if EQ {
+            scale_by_pow2_exp(self.tol, -norm.1)
+        } else {
+            self.tol
+        };
+        within_tolerance(norm.0, self.norm_b, tol)
+    }
+
+    fn true_residual<const EQ: bool>(
+        &self,
+        x: &[f64],
+        r: &mut [f64],
+        ap: &mut [f64],
+    ) -> Result<Inner> {
+        if EQ {
+            // SPD inputs store both triangles. Gather a row from its matching
+            // column to reuse a single stack accumulator. Retain the low part
+            // of each product before subtracting large nearly equal terms.
+            use linearspan_core::{ExactAccumulator, two_prod};
+            let mut sum = ExactAccumulator::new();
+            for (j, (rj, &bj)) in r.iter_mut().zip(self.b).enumerate() {
+                let ej = self.exps[j] as i32;
+                sum.reset();
+                sum.add(scale_by_pow2_exp(bj, self.shift + ej));
+                if let Some((rows, vals)) = self.a.col_entries(j) {
+                    for (&i, &v) in rows.iter().zip(vals) {
+                        let c = checked_scale(v, ej + self.exps[i] as i32)?;
+                        let (hi, lo) = two_prod(-c, x[i]);
+                        sum.add(hi);
+                        sum.add(lo);
+                    }
+                }
+                *rj = sum
+                    .finalize_checked()
+                    .ok_or_else(|| unstable("PCG checked residual overflowed"))?;
+            }
+        } else {
+            self.mul::<EQ>(x, r)?;
+            for (ri, &bi) in r.iter_mut().zip(self.b) {
+                *ri = bi * self.inv_scale - *ri;
+            }
+        }
+        Ok(self.norm::<EQ>(r, ap))
+    }
+
+    fn restore<const EQ: bool>(
+        &self,
+        x: &mut [f64],
+        p: &mut [f64],
+        r: &mut [f64],
+        ap: &mut [f64],
+    ) -> Result<()> {
+        if !EQ && self.scale == 1.0 {
+            return Ok(());
+        }
+        let common = pow2_exponent(self.scale);
+        let mut rounded = false;
+        for (i, (xi, saved)) in x.iter_mut().zip(p.iter_mut()).enumerate() {
+            let k = if EQ {
+                self.exps[i] as i32 - self.shift
+            } else {
+                common
+            };
+            let value = checked_solution(*xi, k)?;
+            let roundtrip = scale_by_pow2_exp(value, -k);
+            rounded |= roundtrip != *xi;
+            *saved = roundtrip;
+            *xi = value;
+        }
+        if rounded {
+            let n = self.true_residual::<EQ>(p, r, ap)?;
+            if !n.0.is_finite() || !self.converged::<EQ>(n) {
+                return Err(unstable("Stored PCG result fails the requested tolerance"));
+            }
+        }
+        Ok(())
+    }
+
+    fn precondition<const EQ: bool>(&self, r: &[f64], z: &mut [f64]) -> Result<Inner> {
+        for ((zi, &d), &ri) in z.iter_mut().zip(self.jacobi.iter()).zip(r) {
+            *zi = if EQ { ri / d } else { d * ri };
+        }
+        let rz = Inner::of::<EQ>(r, z)?;
+        if !rz.0.is_finite() || rz.0 <= 0.0 {
+            return Err(unstable("PCG invalid preconditioned inner product"));
+        }
+        Ok(rz)
+    }
+
+    fn iterate<const EQ: bool>(
+        &self,
+        x: &mut [f64],
+        r: &mut [f64],
+        p: &mut [f64],
+        ap: &mut [f64],
+    ) -> Result<usize> {
+        let mut norm = if x.iter().all(|v| *v == 0.0) {
+            Inner(self.norm_b, 0)
+        } else {
+            self.true_residual::<EQ>(x, r, ap)?
+        };
+        if !norm.0.is_finite() {
+            return Err(unstable("PCG invalid initial residual norm"));
+        }
+        if self.converged::<EQ>(norm) {
+            self.restore::<EQ>(x, p, r, ap)?;
+            return Ok(0);
+        }
+        // A small recursive residual in the equilibrated system is also a
+        // reason to recompute it. Only caller-coordinate norms certify success.
+        let check_level = if EQ { self.tol * l2_norm(r) } else { 0.0 };
+        let mut rz = self.precondition::<EQ>(r, p)?;
+        for iter in 1..=self.max_iter {
+            self.mul::<EQ>(p, ap)?;
+            let pap = Inner::of::<EQ>(p, ap)?;
+            if !pap.0.is_finite() {
+                return Err(unstable("PCG non-finite curvature"));
+            }
+            if pap.0 <= 0.0 {
+                return Err(Error::NotPositiveDefinite {
+                    pivot_index: iter - 1,
+                    pivot_value: pap.0,
                 });
             }
-            if within_tolerance(r_norm, b_norm_scaled, tol) {
-                restore_solution(a, b, x, scale, tol, z, ap)?;
-                return Ok(iter);
+            let alpha = rz.ratio::<EQ>(pap);
+            if !alpha.is_finite() || alpha <= 0.0 {
+                return Err(unstable("PCG invalid step"));
             }
-
-            // Recursive residual drifted; restart conjugate direction from refreshed true residual.
-            for ((zi, &inv_d), &ri) in z.iter_mut().zip(inv_diag.iter()).zip(r.iter()) {
-                *zi = inv_d * ri;
+            for (((xi, ri), &pi), &api) in
+                x.iter_mut().zip(r.iter_mut()).zip(p.iter()).zip(ap.iter())
+            {
+                *xi = alpha.mul_add(pi, *xi);
+                *ri = (-alpha).mul_add(api, *ri);
             }
-            p.copy_from_slice(z);
-            rz = dot(r, z)?;
-            if !rz.is_finite() || rz <= 0.0 {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "PCG refreshed preconditioned inner product r^T z is invalid ({rz:.3e})"
-                    ),
-                });
+            norm = self.norm::<EQ>(r, ap);
+            if !norm.0.is_finite() {
+                return Err(unstable("PCG invalid recursive residual norm"));
             }
-            continue;
+            if self.converged::<EQ>(norm)
+                || iter == self.max_iter
+                || (EQ && l2_norm(r) <= check_level)
+            {
+                norm = self.true_residual::<EQ>(x, r, ap)?;
+                if !norm.0.is_finite() {
+                    return Err(unstable("PCG invalid true residual norm"));
+                }
+                if self.converged::<EQ>(norm) {
+                    self.restore::<EQ>(x, p, r, ap)?;
+                    return Ok(iter);
+                }
+                if iter == self.max_iter {
+                    break;
+                }
+                rz = self.precondition::<EQ>(r, p)?;
+                continue;
+            }
+            // A p is dead after both updates, use the same vector for z.
+            let next = self.precondition::<EQ>(r, ap)?;
+            let beta = next.ratio::<EQ>(rz);
+            if !beta.is_finite() {
+                return Err(unstable("PCG non-finite direction update"));
+            }
+            for (pi, &zi) in p.iter_mut().zip(ap.iter()) {
+                *pi = beta.mul_add(*pi, zi);
+            }
+            rz = next;
         }
-
-        for ((zi, &inv_d), &ri) in z.iter_mut().zip(inv_diag.iter()).zip(r.iter()) {
-            *zi = inv_d * ri;
-        }
-        let rz_new = dot(r, z)?;
-        if !rz_new.is_finite() || rz_new <= 0.0 {
-            return Err(Error::NumericalInstability {
-                detail: format!(
-                    "PCG preconditioned inner product r^T z became invalid ({rz_new:.3e}) at iteration {iter}"
-                ),
-            });
-        }
-
-        let beta = rz_new / rz;
-        if !beta.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("PCG direction update beta became non-finite at iteration {iter}"),
-            });
-        }
-        for (pi, &zi) in p.iter_mut().zip(z.iter()) {
-            *pi = beta.mul_add(*pi, zi);
-        }
-        rz = rz_new;
+        let rel_res = norm.ratio::<EQ>(Inner(self.norm_b, 0));
+        Err(Error::ConvergenceFailure {
+            algorithm: "Jacobi-PCG".to_owned(),
+            iterations: self.max_iter,
+            detail: format!(
+                "relative residual {rel_res:.3e} exceeded tolerance {:.3e}",
+                self.tol
+            ),
+        })
     }
-
-    let rel_res = r_norm / b_norm_scaled;
-    Err(Error::ConvergenceFailure {
-        algorithm: "Jacobi-PCG".to_owned(),
-        iterations: max_iter,
-        detail: format!("relative residual {rel_res:.3e} exceeded tolerance {tol:.3e}"),
-    })
 }
 
 impl CscMat {
@@ -381,7 +566,7 @@ impl CscMat {
     ///
     /// Store both triangles of the symmetric matrix, even if you also use sparse Cholesky.
     /// Uses `x` as the initial guess (zero-fill for a cold start) and returns the number
-    /// of iterations executed. Performs strictly zero heap allocations inside the CG loop.
+    /// of iterations executed. Successful solves allocate nothing inside the CG loop.
     ///
     /// # Errors
     ///
