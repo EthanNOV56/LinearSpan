@@ -21,6 +21,10 @@ pub(crate) const SYMEIG_NB: usize = 16;
 // exceeds three panels.
 const DIRECT_Q_LIMIT: usize = 3 * SYMEIG_NB;
 
+// Above this tail length the independent output slabs amortize the
+// repeated loads of entries shared between two slabs.
+pub(super) const PARALLEL_SYMV_MIN: usize = 896;
+
 /// Unblocked lower-triangle Householder tridiagonalization (`LAPACK dsytd2`, `UPLO = 'L'`) on a
 /// column-major $m \times m$ trailing submatrix `a_sub`, writing:
 /// - `d_sub[0..m]` (tridiagonal main diagonal),
@@ -205,7 +209,7 @@ fn reduce_panel_dlatrd(
 
         // A single fused SYMV reads each column only once. Parallel
         // row slabs duplicate off-slab loads and need a longer tail.
-        crate::spectral::parallel_segments(par, w_sub, 896, |offset, chunk| {
+        crate::spectral::parallel_segments(par, w_sub, PARALLEL_SYMV_MIN, |offset, chunk| {
             if chunk.len() == v_l.len() {
                 return symv_into(0.0, chunk, 1.0, m_sub, v_l);
             }

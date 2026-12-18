@@ -55,11 +55,8 @@ pub(crate) fn magnitude_bounds(a: MatRef<'_, f64>) -> (f64, f64) {
     (min_nonzero, max_abs)
 }
 
-/// Evaluate the contributions on one side of a shifted secular root.
-/// Independent pairs allow packed divisions without reordering either sum.
-/// The SVD uses the factored squared gap to avoid cancellation.
-/// Keep both divisions in the original order so rounding of the derivative
-/// follows that of the corresponding value.
+/// Evaluate one side of a shifted secular root. The two sides have opposite
+/// signs, so keep them separate until the caller combines their sums.
 #[inline]
 pub(crate) fn secular_terms(
     shifted: &[f64],
@@ -68,14 +65,41 @@ pub(crate) fn secular_terms(
     squared: Option<(&[f64], f64)>,
 ) -> (f64, f64) {
     let weights = &weights[..shifted.len()];
-    let squared = squared.map(|(poles, sigma)| (&poles[..shifted.len()], sigma));
-    let gap = |i: usize| {
-        let diff = shifted[i] - tau;
-        match squared {
-            Some((poles, sigma)) => diff * (poles[i] + sigma),
-            None => diff,
-        }
+    let Some((poles, sigma)) = squared else {
+        // After SymEig deflates tiny couplings, each remaining normalized
+        // weight z contributes z*r to the value and r² to its derivative,
+        // with r = z / (pole - tau). Reuse this division. Four fixed lanes
+        // shorten the same-sign sums independently of the thread budget.
+        return linearspan_blas::blas1::with_fma(
+            #[inline(always)]
+            || {
+                let (poles, tail) = shifted.as_chunks::<4>();
+                let (weights, rem) = weights.as_chunks::<4>();
+                let mut value = [0.0; 4];
+                let mut derivative = [0.0; 4];
+                for (x, z) in poles.iter().zip(weights) {
+                    for i in 0..4 {
+                        let ratio = z[i] / (x[i] - tau);
+                        value[i] = ratio.mul_add(z[i], value[i]);
+                        derivative[i] = ratio.mul_add(ratio, derivative[i]);
+                    }
+                }
+                let sum = |a: [f64; 4]| (a[0] + a[1]) + (a[2] + a[3]);
+                let (mut value, mut derivative) = (sum(value), sum(derivative));
+                for (&x, &z) in tail.iter().zip(rem) {
+                    let ratio = z / (x - tau);
+                    value = ratio.mul_add(z, value);
+                    derivative = ratio.mul_add(ratio, derivative);
+                }
+                (value, derivative)
+            },
+        );
     };
+
+    // SVD retains the factored squared gap and the two divisions in
+    // their original order. Pair independent terms without reassociation.
+    let poles = &poles[..shifted.len()];
+    let gap = |i: usize| (shifted[i] - tau) * (poles[i] + sigma);
     let mut value = 0.0;
     let mut derivative = 0.0;
     let (pairs, tail) = weights.as_chunks::<2>();
@@ -300,6 +324,30 @@ mod tests {
     use super::{Error, Par, Workspace, merge_bytes};
     use crate::{svd::bidiag_svd_dc, symeig::tridiag_eig_dc};
     use linearspan_core::Mat;
+
+    #[test]
+    fn symmetric_secular_value_and_derivative_match_dyadic_sums_on_both_sides() {
+        // With gaps ±2^(i-60) and |z_i| = 2^(i-46), each derivative
+        // term is 2^28 and each value is ±2^(i-32). Start at a pole
+        // shifted to zero and cover every lane and scalar remainder.
+        let z: [_; 15] = std::array::from_fn(|i| {
+            let magnitude = crate::pow2_f64(i as i32 - 46);
+            if i % 2 == 0 { magnitude } else { -magnitude }
+        });
+        for sign in [-1.0, 1.0] {
+            let tau = -sign * crate::pow2_f64(-60);
+            let shifted: [_; 15] =
+                std::array::from_fn(|i| tau + sign * crate::pow2_f64(i as i32 - 60));
+            for k in 0..=z.len() {
+                let (value, derivative) = super::secular_terms(&shifted[..k], &z[..k], tau, None);
+                assert_eq!(
+                    value,
+                    sign * ((1_u32 << k) - 1) as f64 * crate::pow2_f64(-32)
+                );
+                assert_eq!(derivative, k as f64 * crate::pow2_f64(28));
+            }
+        }
+    }
 
     #[test]
     fn wy_reuses_slab_storage_for_partial_blocks_and_smaller_bases() {
