@@ -318,6 +318,43 @@ pub fn spmm_csr_view_into<T: Float>(
     spmm_validated(a, b, out)
 }
 
+// Each lane owns one right-hand side. Keeping the partial sums local avoids a
+// separate zero fill and repeated stores between nonzeros. CSR entries retain
+// their original order, including for empty rows and views with a nonzero base.
+#[inline(always)]
+fn score_block<T: Float, const W: usize>(
+    cols: &[u32],
+    vals: &[T],
+    b: MatRef<'_, f64>,
+    out: &mut MatMut<'_, f64>,
+    row: usize,
+    first: usize,
+) {
+    let mut sums = [0.0; W];
+    let data = b.as_storage_slice();
+    for (&col, &value) in cols.iter().zip(vals) {
+        let v = value.to_f64();
+        let start = col as usize * b.row_stride() + first * b.col_stride();
+        if b.col_stride() == 1 {
+            let weights = &data[start..start + W];
+            for (sum, &weight) in sums.iter_mut().zip(weights) {
+                *sum = v.mul_add(weight, *sum);
+            }
+        } else {
+            for (j, sum) in sums.iter_mut().enumerate() {
+                *sum = v.mul_add(data[start + j * b.col_stride()], *sum);
+            }
+        }
+    }
+    if let Some(dst) = out.row_slice_mut(row, first, W) {
+        dst.copy_from_slice(&sums);
+    } else {
+        for (j, sum) in sums.into_iter().enumerate() {
+            out[(row, first + j)] = sum;
+        }
+    }
+}
+
 fn spmm_validated<T: Float>(
     a: CsrView<'_, T>,
     b: MatRef<'_, f64>,
@@ -326,38 +363,33 @@ fn spmm_validated<T: Float>(
     if out.is_empty() {
         return Ok(());
     }
-    let n = b.ncols();
     with_fma(
         #[inline(always)]
-        || -> Result<()> {
-            out.fill(0.0);
-            for row in 0..a.nrows() {
-                let (cols, vals) = a.row_entries(row).ok_or_else(|| Error::InvalidInput {
-                    detail: "spmm_csr missing row".to_owned(),
-                })?;
-                if b.col_stride() == 1
-                    && let Some(dst) = out.row_slice_mut(row, 0, n)
-                {
-                    for (&col, &val) in cols.iter().zip(vals) {
-                        // CsrStorage checked that every column fits usize and indexes B.
-                        let src = b.row(col as usize)?.as_storage_slice();
-                        let v = val.to_f64();
-                        for (slot, &x) in dst.iter_mut().zip(src) {
-                            *slot = v.mul_add(x, *slot);
-                        }
-                    }
-                } else {
-                    for (&col, &val) in cols.iter().zip(vals) {
-                        let v = val.to_f64();
-                        for j in 0..n {
-                            out[(row, j)] = v.mul_add(b[(col as usize, j)], out[(row, j)]);
-                        }
-                    }
+        || {
+            let ptr = a.indptr();
+            let base = ptr[0];
+            for (row, bounds) in ptr.windows(2).enumerate() {
+                let span = bounds[0] - base..bounds[1] - base;
+                let cols = &a.indices()[span.clone()];
+                let vals = &a.values()[span];
+                let mut j = 0;
+                while b.ncols() - j >= 8 {
+                    score_block::<_, 8>(cols, vals, b, &mut out, row, j);
+                    j += 8;
+                }
+                match b.ncols() - j {
+                    1 => score_block::<_, 1>(cols, vals, b, &mut out, row, j),
+                    2 => score_block::<_, 2>(cols, vals, b, &mut out, row, j),
+                    3 => score_block::<_, 3>(cols, vals, b, &mut out, row, j),
+                    4 => score_block::<_, 4>(cols, vals, b, &mut out, row, j),
+                    5 => score_block::<_, 5>(cols, vals, b, &mut out, row, j),
+                    6 => score_block::<_, 6>(cols, vals, b, &mut out, row, j),
+                    7 => score_block::<_, 7>(cols, vals, b, &mut out, row, j),
+                    _ => {}
                 }
             }
-            Ok(())
         },
-    )?;
+    );
     if let Some(packed) = out.try_as_row_major_slice() {
         return verify_finite_output(packed, "spmm_csr");
     }
@@ -535,6 +567,49 @@ mod tests {
             spmv_csc_into(csc.as_view(), &[10.0, 1.0], &mut y),
             Err(Error::NumericalInstability { .. })
         ));
+    }
+
+    #[test]
+    fn spmm_csr_preserves_fused_order_across_panels_strides_and_broadcasts() {
+        let eps = f64::EPSILON;
+        let values = [-1., 1. + eps, -0., f64::from_bits(1), 2.];
+        let a = crate::CsrView::new(3, 4, &[91, 93, 93, 96], &[0, 1, 0, 2, 3], &values).unwrap();
+        for n in 1..=25 {
+            for (rs, cs) in [(n, 1), (1, 5), (2 * n + 3, 2), (1, 0), (0, 0)] {
+                let mut data = vec![f64::NAN; 3 * rs + (n - 1) * cs + 1];
+                for i in 0..4 {
+                    for j in 0..n {
+                        data[i * rs + j * cs] = match i {
+                            0 => 1.,
+                            1 => 1. - eps,
+                            2 => -1.,
+                            _ => j as f64 / 11.,
+                        };
+                    }
+                }
+                let b = MatRef::from_strided_slice(&data, 4, n, rs, cs).unwrap();
+                for (ors, ocs) in [(n, 1), (n + 2, 1), (1, 4), (2 * n + 1, 2)] {
+                    let len = 2 * ors + (n - 1) * ocs + 1;
+                    let mut buf = vec![77.; len + 2];
+                    let mut expected = buf.clone();
+                    let out =
+                        MatMut::from_strided_slice_mut(&mut buf[1..=len], 3, n, ors, ocs).unwrap();
+                    spmm_csr_view_into(a, b, out).unwrap();
+                    for i in 0..3 {
+                        let (indices, values) = a.row_entries(i).unwrap();
+                        for j in 0..n {
+                            expected[1 + i * ors + j * ocs] = indices
+                                .iter()
+                                .zip(values)
+                                .fold(0., |s, (&k, &v)| v.mul_add(b[(k as usize, j)], s));
+                        }
+                    }
+                    for (got, want) in buf.iter().zip(expected) {
+                        assert_eq!(got.to_bits(), want.to_bits());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
