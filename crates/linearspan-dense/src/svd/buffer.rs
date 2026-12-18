@@ -84,8 +84,8 @@ impl Scratch {
     // warmup use the same reduction dimensions and inner parallelism policy.
     fn prepare(&mut self, m: usize, n: usize, par: Par, ws: &mut Workspace) -> Result<Par> {
         if m <= crate::qr_small::SHORT_ROWS {
-            // The direct path works in the outputs. Only rank verification
-            // after unscaling needs the caller's workspace (n <= SHORT_ROWS).
+            // The direct path works in the outputs. Rank and orientation
+            // checks after unscaling can each reuse this workspace.
             ws.preallocate(Workspace::bytes_for::<f64>(n * n + n)?)?;
             return Ok(par);
         }
@@ -143,6 +143,11 @@ impl Scratch {
                     inner,
                 )?);
             }
+        }
+        // Triangular orientation checks can reuse the larger D&C
+        // workspace above the split and need one square basis otherwise.
+        if m == n && n < SVD_DC_THRESHOLD {
+            bytes = bytes.max(Workspace::bytes_for::<f64>(n * n)?);
         }
         ws.preallocate(bytes)?;
         Ok(inner)
@@ -372,7 +377,14 @@ impl ThinSvdBuffer {
             &mut scratch.work
         };
 
-        if shift == 0 {
+        let gathered = if m == n && n >= 3 && !dual {
+            super::triangular::gather_if_interleaved(a, target.as_mut(), shift, ws)?
+        } else {
+            None
+        };
+        let ordered = gathered.is_some();
+        let dual = dual || gathered == Some(true);
+        if !ordered && shift == 0 {
             if tall.is_row_major() {
                 linearspan_blas::blas1::transpose_tile_col_to_row(
                     tall.transpose(),
@@ -381,7 +393,7 @@ impl ThinSvdBuffer {
             } else {
                 target.as_mut().copy_from(tall)?;
             }
-        } else {
+        } else if !ordered {
             for j in 0..k {
                 for i in 0..tall.nrows() {
                     target[(i, j)] = scale_by_pow2_exp(tall[(i, j)], shift);
@@ -409,7 +421,11 @@ impl ThinSvdBuffer {
             scratch.factor(f, tall, par, inner, ws, shift)
         }
         .map_err(crate::spectral::internal_error)?;
-        let lost_mode = rank != 0 && f.s[rank - 1] == 0.0;
+        if dual {
+            core::mem::swap(&mut f.u, &mut f.v);
+        }
+        let structural_zero = super::triangular::refine(a, f, &mut scratch.work, ordered, ws)?;
+        let lost_mode = !structural_zero && rank != 0 && f.s[rank - 1] == 0.0;
         if lost_mode && direct {
             crate::spectral_rank::check_unscaled_spectrum(a, false, &f.s, ws)?;
         } else if lost_mode {
@@ -429,9 +445,6 @@ impl ThinSvdBuffer {
                 &mut basis[..k * k],
                 &mut scratch.tau_u,
             )?;
-        }
-        if dual {
-            core::mem::swap(&mut f.u, &mut f.v);
         }
         if k < SVD_DC_THRESHOLD
             && f.s
@@ -470,6 +483,67 @@ mod tests {
         }
         for (x, y) in got.singular_values().iter().zip(expected.singular_values()) {
             assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    #[test]
+    fn interleaved_triangles_preserve_rank_and_both_bases() {
+        let mut out = ThinSvdBuffer::default();
+        let mut ws = Workspace::new();
+        let unit = f64::from_bits(1);
+        for n in [4, 64, 65, 128] {
+            let j = n / 2;
+            let mut a = Mat::identity(n, n);
+            a[(j, 0)] = 1.;
+            a[(n - 1, j)] = 1.;
+            a[(1, 1)] = 0.;
+            for (pivot, corner, rounded) in [
+                (0., 1., Some(0.)),
+                (unit, -1., None),
+                (unit, 1., Some(unit)),
+                (1e-300, 1., Some(5e-301)),
+            ] {
+                a[(j, j)] = pivot;
+                a[(n - 1, 0)] = corner;
+                let row = a.to_row_major();
+                for x in [a.as_ref(), row.as_ref(), a.as_ref().transpose()] {
+                    let result = ThinSvd::factor_thin_into(x, Par::Seq, &mut out, &mut ws);
+                    let Some(target) = rounded else {
+                        assert!(matches!(result, Err(Error::NumericalInstability { .. })));
+                        continue;
+                    };
+                    let f = result.unwrap();
+                    let s = f.singular_values();
+                    assert_eq!(s[n - 1], 0.);
+                    assert!((s[n - 2] - target).abs() <= 1e-12 * target);
+                    assert_eq!(f.rank(Some(0.)).unwrap(), n - 1 - usize::from(pivot == 0.));
+                    for &(i, k) in &[(j, 0), (0, j), (n - 1, j), (j, n - 1), (1, 1)] {
+                        let got = (0..n)
+                            .map(|p| f.u()[(i, p)] * s[p] * f.v()[(k, p)])
+                            .sum::<f64>();
+                        assert!((got - x[(i, k)]).abs() < 1e-12);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regrouped_lower_bidiagonal_preserves_the_dual_reduction() {
+        // The inverse entry linking the two tiny pivots has magnitude
+        // 2^-48/(1e-290)^2, forcing the last mode below half a subnormal.
+        let mut a = Mat::identity(97, 97);
+        a[(0, 0)] = 1e-290;
+        a[(49, 49)] = 1e-290;
+        a[(2, 0)] = 0.5;
+        for i in 3..97 {
+            a[(i, i - 1)] = 0.5;
+        }
+        for x in [a.as_ref(), a.as_ref().transpose()] {
+            assert!(matches!(
+                ThinSvd::factor_thin_with_par(x, Par::Seq),
+                Err(Error::NumericalInstability { .. })
+            ));
         }
     }
 

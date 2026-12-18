@@ -826,7 +826,98 @@ For a square lower bidiagonal matrix with a nonzero subdiagonal entry,
 factor the transpose and exchange the two bases. The transpose is
 already upper bidiagonal. This avoids a reflector that could mix an
 extremely small diagonal entry with its much larger neighbor. Diagonal
-and general lower triangular matrices keep their original orientation.
+and ungrouped general lower triangles keep their original orientation.
+
+### Recovering small singular values of a triangular block
+
+A normwise residual can miss an entire direction. For instance, dropping
+the smallest singular value of
+$\left[\begin{smallmatrix}1&0&0\\1&t&0\\1&1&1\end{smallmatrix}\right]$
+costs only about $|t|/2$ in the residual. The corresponding diagonal
+entry of the inverse should be $1/t$.
+
+[Triangular recovery](../../../crates/linearspan-dense/src/svd/triangular.rs)
+works on independent blocks with exact zero couplings. A common row and
+column permutation can expose interleaved blocks. Use it only when every
+component has order at most three or is bidiagonal, and keep the
+bidiagonals upper during reduction. Restore the row order of both bases
+afterwards. A block of order $k$ must have exactly $k$ columns supported
+there across the two bases. Otherwise equal roots may have mixed between
+blocks and the correspondence is ambiguous.
+
+Let $t=A_{jj}$ be a nonzero diagonal of smallest magnitude in a
+nonsingular block. With $g$ the penultimate singular value,
+
+$$
+1=t\sum_i V_{ji}U_{ji}/\sigma_i,\qquad
+\left|t\sum_{i<k} V_{ji}U_{ji}/\sigma_i\right|\le |t|/g.
+$$
+
+Cauchy–Schwarz gives the bound. For $|t|\le\epsilon g$ and
+$|V_{jk}U_{jk}|\ge 1/16$, the last term gives both the sign and a
+magnitude estimate. Otherwise divide the product of the diagonal by
+the resolved singular values, tracking powers of two separately. Each
+basis determinant follows from a QR factorization if the sign is in doubt.
+A poorly resolved neighbor can transfer its error into this quotient.
+Retain the original value when the two estimates agree within the
+estimated relative uncertainty $16k\epsilon\sigma_1/g$. These screens
+select a correction and do not define numerical rank.
+
+In order three, two small roots can lose accuracy together. Form the
+adjugate $J$ from separately scaled minors with exact accumulation
+before rounding. In the complements of the leading singular vectors,
+
+$$
+V_{2:3}^\top J U_{2:3}
+=\det(U)\det(V)\operatorname{diag}(\sigma_1\sigma_3,\sigma_1\sigma_2).
+$$
+
+The computed bases can span these planes in different coordinates.
+A two-by-two SVD of the projected matrix recovers the larger product
+and the directions associated with $\sigma_3$. Divide this product by
+$\sigma_1$ for $\sigma_2$ and divide $|\det A|$ by it for $\sigma_3$.
+If all minors vanish exactly, the block has rank at most one.
+
+### Deciding a subnormal rounding from the input
+
+Let $\mu=2^{-1074}$ and test a midpoint $\delta=(2h+1)\mu/2$.
+Every entry of $M=2A/\mu$ is an even integer. Every leading principal
+minor of $M^\top M-(2h+1)^2 I$ is odd, so no root can equal the midpoint.
+The [integer sign check](../../../crates/linearspan-core/src/minor.rs)
+uses prime fields and a Hadamard bound. A negative determinant suffices
+when only one root can lie below the test point. For multiple candidates,
+count sign changes in the sequence of leading minors starting with one.
+These are the negative pivots of the unpivoted $LDL^\top$ factorization.
+
+The [interval test](../../../crates/linearspan-dense/src/svd/midpoint.rs)
+usually avoids modular elimination. Write $T=tA^{-1}$ and
+$K=T^\top T$. If $B$ omits row and column $j$, then $T$ differs from
+the embedded $tB^{-1}$ by a rank-one matrix. Bounding both the 1-norm
+and infinity norm of $tB^{-1}$ by $1/2$ places every eigenvalue of $K$
+except its largest below or at $1/4$. For $L=(t/\delta)^2>1$ and
+$d_i=e_j^\top K^i e_j$, use the two implications
+
+$$
+\begin{aligned}
+d_i-Ld_{i-1}\ge0 &\implies \lambda_{\max}(K)\ge L,\\
+2d_i-(2L+1)d_{i-1}+L d_{i-2}<0 &\implies \lambda_{\max}(K)< L.
+\end{aligned}
+$$
+
+The first expression is a weighted sum of $x-L$ over the spectrum.
+The second is a weighted sum of $(2x-1)(x-L)$ with nonnegative weights,
+so a negative value requires an eigenvalue in $(1/2,L)$. Only the
+largest can be there. Outward rounding encloses each moment. If the
+intervals do not decide the comparison, use the exact signs.
+
+These checks are exceptional. Each moment takes two triangular solves.
+One exact sign uses quadratic storage and a cubic elimination per prime.
+A count can require a sign for each column prefix. Orders below 128 use
+bounded stack arrays for these comparisons. Larger orders reuse the
+merge workspace. An exact null direction returns zero. A nonzero root
+rounding to zero raises `NumericalInstability`. See the
+[public regressions](../../../crates/linearspan-dense/tests/spectral_regressions.rs)
+for midpoint, orientation and inverse checks.
 
 ### A nonzero mode can round to zero
 

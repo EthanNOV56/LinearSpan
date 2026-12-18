@@ -12,9 +12,13 @@
   rounds each restored coefficient at its final scale. A computed
   nonzero coefficient that would round to zero now returns
   `NumericalInstability` even when other coefficients remain nonzero.
-- Bidiagonal SVD carries the rounding residual through the product used
-  to reconstruct singular vectors. The SciPy suite checks both bases on
-  a dense cluster of 1,024 singular values.
+- Thin SVD recovers small singular values and their directions in
+  [triangular blocks](docs/developer/architecture/numerics.md#recovering-small-singular-values-of-a-triangular-block).
+  It distinguishes exact zeros from underflow at disputed rounding
+  boundaries and checks short outer products for exact rank one.
+- Bidiagonal SVD preserves rounding residuals when reconstructing vectors
+  and corrects column length drift after clustered QR sweeps. The SciPy
+  suite checks both bases on a dense cluster of 1,024 singular values.
 - Dense, sparse and banded Cholesky inspect sensitive pivots and the
   rest of each corrected column using original matrix minors. The
   [numerical guide](docs/developer/architecture/numerics.md) describes the screening heuristic

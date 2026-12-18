@@ -23,11 +23,14 @@ mod buffer;
 mod dc;
 #[cfg(test)]
 mod dc_tests;
-mod secular;
-pub use buffer::ThinSvdBuffer;
+mod midpoint;
 mod qr_iter;
 mod range;
 mod refine;
+mod secular;
+mod triangular;
+
+pub use buffer::ThinSvdBuffer;
 
 pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
 pub(crate) use qr_iter::bidiag_svd_qr;
@@ -111,12 +114,40 @@ impl ThinSvd {
     /// Compute the thin SVD $A = U \Sigma V^\top$ of `a` with automatic FLOP- and
     /// outer-Rayon-aware parallelism dispatch.
     ///
+    /// Rank-deficient inputs are valid. The factor stores all computed
+    /// singular values. Choose a relative cutoff when calling [`Self::rank`],
+    /// [`Self::solve_ls`] or [`Self::pinv`]. A zero cutoff retains every
+    /// positive value, which can amplify noise when solving a system.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::NonFiniteInput`] if `a` contains
-    /// `NaN` or `±Inf`, [`Error::NumericalInstability`] if an intermediate or singular
-    /// value is outside the finite range, [`Error::ConvergenceFailure`] if bidiagonal QR fails to converge, or
-    /// [`Error::AllocationFailed`] on allocation failure.
+    /// Empty or non-finite inputs return [`Error::InvalidInput`] or
+    /// [`Error::NonFiniteInput`]. A non-finite intermediate, overflow or
+    /// detected loss of a nonzero singular value to underflow returns
+    /// [`Error::NumericalInstability`]. Other failures include
+    /// [`Error::ConvergenceFailure`] and [`Error::AllocationFailed`].
+    ///
+    /// # Examples
+    ///
+    /// Inspect a small singular value even when the default solve would
+    /// discard its direction.
+    ///
+    /// ```
+    /// use linearspan_core::Mat;
+    /// use linearspan_dense::ThinSvd;
+    /// # fn main() -> linearspan_core::Result<()> {
+    /// let a = Mat::from_row_major_slice(&[
+    ///     1., 0.,    0.,
+    ///     1., 1e-24, 0.,
+    ///     1., 1.,    1.,
+    /// ], 3, 3)?;
+    /// let svd = ThinSvd::factor_thin(a.as_ref())?;
+    /// assert_eq!(svd.rank(None)?, 2);
+    /// assert_eq!(svd.rank(Some(0.))?, 3);
+    /// assert!((svd.singular_values()[2] / 5e-25 - 1.).abs() < 1e-13);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn factor_thin(a: MatRef<'_, f64>) -> Result<Self> {
         Self::factor_thin_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
     }

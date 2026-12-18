@@ -276,6 +276,247 @@ fn finite_input_and_overflow_in_the_reduction_have_distinct_errors() {
     }
 }
 
+// Each small root here is independently known. A small normwise
+// reconstruction residual alone would also pass with that root set to zero.
+#[test]
+fn triangular_svd_rounds_on_both_sides_of_a_subnormal_midpoint() {
+    let mut dst = ThinSvdBuffer::default();
+    let mut ws = Workspace::new();
+    let mut padded = Mat::from_fn_row_major(5, 6, |_, _| f64::NAN);
+    let mu = f64::from_bits(1);
+    for t in [
+        0.,
+        mu,
+        3. * mu,
+        11. * mu,
+        f64::MIN_POSITIVE.next_up(),
+        (2. * f64::MIN_POSITIVE).next_up(),
+    ] {
+        for sign in [-1., 1.] {
+            for b in [-1., 0., 1.] {
+                // At x=t/2, the sign of det(A^T A - x² I) is
+                // sign(b * sign) for b != 0 and negative for b == 0.
+                // The other two roots are well above the midpoint.
+                let ticks = (t / mu) as u64;
+                let units = ticks / 2 + u64::from(ticks % 2 == 1 && sign * b > 0.);
+                for (i, row) in [[1., 0., 0.], [1., t * sign, 0.], [b, 1., 1.]]
+                    .iter()
+                    .enumerate()
+                {
+                    for (j, &x) in row.iter().enumerate() {
+                        padded[(i + 1, j + 2)] = x;
+                    }
+                }
+                let a = padded.as_ref().submatrix(1, 2, 3, 3).unwrap();
+                for input in [a, a.transpose()] {
+                    let result = ThinSvd::factor_thin_into(input, Par::Seq, &mut dst, &mut ws);
+                    if units == 0 && t != 0. {
+                        assert!(matches!(result, Err(Error::NumericalInstability { .. })));
+                        continue;
+                    }
+                    let f = result.unwrap();
+                    assert_eq!(f.singular_values()[2].to_bits(), units);
+                    assert_eq!(f.rank(Some(0.)).unwrap(), 2 + usize::from(t != 0.));
+                    assert_eq!(f.rank(None).unwrap(), 2);
+                    if t != 0. {
+                        assert!(sign * f.u()[(1, 2)] * f.v()[(1, 2)] > 0.);
+                    }
+                    assert!(orthogonality_defect(f.u()).unwrap() < 1e-13);
+                    assert!(orthogonality_defect(f.v()).unwrap() < 1e-13);
+                    assert!(
+                        reconstruction_error(input, f.u(), f.singular_values(), f.v()).unwrap()
+                            < 1e-13
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn triangular_svd_preserves_inverse_orientation_and_small_products() {
+    let mut a = Mat::identity(3, 3);
+    a[(1, 0)] = 1.;
+    a[(2, 0)] = 1.;
+    a[(2, 1)] = 1.;
+    let mut dst = ThinSvdBuffer::default();
+    let mut ws = Workspace::new();
+    for sign in [-1., 1.] {
+        for t in [1e-40, 1e-150, 1e-290] {
+            a[(1, 1)] = sign * t;
+            for paired in [false, true] {
+                a[(0, 0)] = if paired { t } else { 1. };
+                for input in [a.as_ref(), a.as_ref().transpose()] {
+                    let result = ThinSvd::factor_thin_into(input, Par::Seq, &mut dst, &mut ws);
+                    // The product of the two large roots approaches sqrt(2)
+                    // for paired pivots and 2 for a single small pivot.
+                    let target = if paired {
+                        t * t / std::f64::consts::SQRT_2
+                    } else {
+                        t * 0.5
+                    };
+                    if target == 0. {
+                        assert!(matches!(result, Err(Error::NumericalInstability { .. })));
+                        continue;
+                    }
+                    let f = result.unwrap();
+                    assert!((f.singular_values()[2] / target - 1.).abs() < 1e-13);
+                    assert!(orthogonality_defect(f.u()).unwrap() < 1e-13);
+                    assert!(orthogonality_defect(f.v()).unwrap() < 1e-13);
+                    assert!(
+                        reconstruction_error(input, f.u(), f.singular_values(), f.v()).unwrap()
+                            < 1e-13
+                    );
+                    let inverse = f.pinv(Some(0.)).unwrap();
+                    if paired {
+                        let entry = if input[(1, 0)] == 0. {
+                            inverse[(0, 1)]
+                        } else {
+                            inverse[(1, 0)]
+                        };
+                        assert!((entry * t * (sign * t) + 1.).abs() < 1e-12);
+                    } else {
+                        assert!((inverse[(1, 1)] * (sign * t) - 1.).abs() < 1e-12);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn triangular_svd_keeps_an_accurate_root_beside_an_unreliable_neighbor() {
+    let mut a = Mat::identity(4, 4);
+    a[(1, 0)] = 1.;
+    a[(1, 1)] = 1e-13;
+    a[(2, 0)] = 1.;
+    a[(2, 1)] = 1.;
+    a[(3, 0)] = 1e-40;
+    a[(3, 3)] = 1e-20;
+    // Removing the lone coupling leaves a block diagonal matrix.
+    // Its removal changes the last root by at most 1e-40.
+    for input in [a.as_ref(), a.as_ref().transpose()] {
+        let f = ThinSvd::factor_thin(input).unwrap();
+        assert!((f.singular_values()[3] / 1e-20 - 1.).abs() < 1e-13);
+    }
+
+    let mut b = Mat::identity(5, 5);
+    b[(1, 0)] = 1.;
+    b[(1, 1)] = 1e-12;
+    b[(2, 0)] = 1.;
+    b[(2, 1)] = 1.;
+    b[(3, 0)] = 1e-100;
+    b[(4, 3)] = 16.;
+    // The last root is within a fraction of a tick of |t| / sqrt(257).
+    // Compare squared integers to avoid rounding sqrt(257) first.
+    for t in [3.567064716592362e-307, 1.60312195418814e-299] {
+        b[(4, 4)] = t;
+        for input in [b.as_ref(), b.as_ref().transpose()] {
+            let f = ThinSvd::factor_thin(input).unwrap();
+            let root = f.singular_values()[4];
+            if t < 32. * f64::MIN_POSITIVE {
+                let ticks = (t / f64::from_bits(1)) as u128;
+                let q = (ticks * ticks / 257).isqrt();
+                let up = 4 * ticks * ticks > 257 * (2 * q + 1).pow(2);
+                assert_eq!(u128::from(root.to_bits()), q + u128::from(up));
+            } else {
+                assert!((root / 1e-300 - 1.).abs() < 1e-13);
+            }
+        }
+    }
+}
+
+#[test]
+fn triangular_svd_separates_two_small_roots_from_exact_null_modes() {
+    let mu = f64::from_bits(1);
+    let n = 2_f64.powi(44);
+    // In subnormal units the two small roots approach 3/sqrt(5)
+    // and sqrt(5). At 2.5 the Gram determinant is positive because
+    // both roots lie below the test point.
+    let tick_pair = [[3., 0., 0.], [2. * n, n, 0.], [4. * n, 2. * n, 5.]];
+    for (a, expected) in [
+        (tick_pair.map(|row| row.map(|x| x * mu)), [2. * mu, mu]),
+        ([[mu, 0., 0.], [1., 1., 0.], [1., 1., mu]], [mu, mu]),
+        // Outside the short outer-product range. Every minor is zero.
+        (
+            [[0., 0., 0.], [1., 1., 0.], [1., 1., 0.]].map(|row| row.map(|x| x * 2_f64.powi(200))),
+            [0., 0.],
+        ),
+    ] {
+        let a = Mat::from_fn(3, 3, |i, j| a[i][j]);
+        for input in [a.as_ref(), a.as_ref().transpose()] {
+            let f = ThinSvd::factor_thin(input).unwrap();
+            assert_eq!(&f.singular_values()[1..], &expected);
+            assert!(orthogonality_defect(f.u()).unwrap() < 1e-13);
+            assert!(orthogonality_defect(f.v()).unwrap() < 1e-13);
+            assert!(
+                reconstruction_error(input, f.u(), f.singular_values(), f.v()).unwrap() < 1e-13
+            );
+        }
+    }
+}
+
+#[test]
+fn triangular_svd_preserves_coupled_small_pivots_across_a_permutation() {
+    let mut a = Mat::identity(4, 4);
+    a[(0, 3)] = 1.;
+    a[(2, 3)] = 1.;
+    for (d, t) in [
+        (1e-14, 1e-16),
+        (1e-13, -1e-14),
+        (2. * f64::MIN_POSITIVE, f64::from_bits(1)),
+    ] {
+        a[(0, 0)] = d;
+        a[(2, 2)] = t;
+        // Project the two small columns away from (1,1,1). The scaling
+        // error in their two singular values is O(d²) in relative terms.
+        let r = (t / d).powi(2);
+        let scale = ((1. + r + (1. - r + r * r).sqrt()) / 3.).sqrt();
+        for input in [a.as_ref(), a.as_ref().transpose()] {
+            let f = ThinSvd::factor_thin(input).unwrap();
+            let s = f.singular_values();
+            assert!((s[2] / (d * scale) - 1.).abs() < 1e-13);
+            assert!((s[3] / (t.abs() / (3_f64.sqrt() * scale)) - 1.).abs() < 1e-13);
+            assert_eq!(f.rank(Some(0.)).unwrap(), 4);
+            assert!(orthogonality_defect(f.u()).unwrap() < 1e-13);
+            assert!(orthogonality_defect(f.v()).unwrap() < 1e-13);
+        }
+    }
+    // A longer bidiagonal component shares the permutation with a
+    // three-row block. Its two small directions must both survive.
+    let mut a = Mat::identity(7, 7);
+    a[(0, 0)] = 1e-14;
+    a[(3, 3)] = 1e-20;
+    a[(3, 0)] = 1e-16;
+    a[(4, 3)] = 2.;
+    a[(5, 4)] = 2.;
+    a[(2, 1)] = 1.;
+    a[(6, 1)] = 1.;
+    for input in [a.as_ref(), a.as_ref().transpose()] {
+        let f = ThinSvd::factor_thin(input).unwrap();
+        let s = f.singular_values();
+        assert_eq!(f.rank(Some(0.)).unwrap(), 7);
+        assert!((s.iter().product::<f64>() / 1e-34 - 1.).abs() < 1e-13);
+        assert!(reconstruction_error(input, f.u(), s, f.v()).unwrap() < 1e-13);
+    }
+}
+
+#[test]
+fn signed_terminal_pair_retains_a_small_rotation_across_scales() {
+    let mut a = Mat::identity(3, 3);
+    a[(1, 1)] = -0.005882110843711942;
+    a[(2, 2)] = 0.028069092723772116;
+    for e in -20..=20 {
+        a[(1, 2)] = 4.43566884611446e-12 * 2_f64.powi(e);
+        for input in [a.as_ref(), a.as_ref().transpose()] {
+            let f = ThinSvd::factor_thin(input).unwrap();
+            assert!(
+                reconstruction_error(input, f.u(), f.singular_values(), f.v()).unwrap() < 1e-13
+            );
+        }
+    }
+}
+
 #[test]
 fn long_bidiagonal_qr_sweeps_preserve_both_clustered_bases() {
     let mut dst = ThinSvdBuffer::default();

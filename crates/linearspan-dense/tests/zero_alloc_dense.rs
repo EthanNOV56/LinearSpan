@@ -261,6 +261,38 @@ fn main() {
         }
     }
 
+    // Warm on the zero matrix, then take the interleaved triangular
+    // path and a full inverse-moment check with dirty scratch.
+    for n in [3, 69, 128] {
+        let mut ws = Workspace::new();
+        let mut a = Mat::zeros(n, n);
+        let mut buffer = ThinSvdBuffer::default();
+        ThinSvd::factor_thin_into(a.as_ref(), Par::Seq, &mut buffer, &mut ws).unwrap();
+        for i in 0..n {
+            a[(i, i)] = 1.;
+        }
+        let j = n / 2;
+        a[(j, j)] = f64::from_bits(1);
+        a[(j, 0)] = 1.;
+        a[(n - 1, j)] = 1.;
+        a[(n - 1, 0)] = 1.;
+        for contiguous in [false, true] {
+            if contiguous {
+                for i in 1..n {
+                    a[(i, i - 1)] = 0.125;
+                }
+                a[(j, 0)] = 0.125;
+                a[(n - 1, j)] = 0.125;
+            }
+            for input in [a.as_ref(), a.as_ref().transpose()] {
+                let before = snapshot();
+                let f = ThinSvd::factor_thin_into(input, Par::Seq, &mut buffer, &mut ws).unwrap();
+                assert_eq!(snapshot(), before, "triangular SVD n={n}");
+                assert_eq!(f.singular_values()[n - 1], f64::from_bits(1));
+            }
+        }
+    }
+
     // 1. A shared matrix size large enough for multiple Cholesky and LU panels.
     let n_blk = 103;
     let b_seed = Mat::from_fn(n_blk, n_blk, |i, j| {

@@ -1,6 +1,6 @@
-//! Cold exact check of the final Schur complement and optional later row.
-//! Only the final pivot is certified. Caller must verify all earlier pivots.
-//! Counts a bounded set of 31-bit primes using a per-row Hadamard bound.
+//! Exact determinant signs for Cholesky pivots and thin SVD rounding.
+//! Cholesky certifies only the last pivot of each leading submatrix.
+//! Each reconstruction uses enough 31-bit primes for a Hadamard bound.
 use crate::error::{Error, Result};
 use crate::exact::{integer_parts, scaled_triple_sum};
 use crate::norm::{pow2_exponent, scale_by_pow2_exp};
@@ -26,6 +26,40 @@ fn field_power(mut x: u64, mut exp: u64, p: u64) -> u64 {
     out
 }
 
+// Adjacent midpoint tests each start with the same small moduli. Sieve
+// a single page of odd candidates once at compile time. An odd composite
+// here has a divisor between 3 and sqrt(2^31 - 1), inclusive.
+static FIRST_PRIMES: [u32; 512] = {
+    const TOP: usize = (1 << 31) - 1;
+    let mut composite = [false; 8192];
+    let mut d = 3;
+    while d * d <= TOP {
+        // Find the first i with d dividing TOP - 2*i.
+        let rem = TOP % d;
+        let mut i = if rem.is_multiple_of(2) {
+            rem / 2
+        } else {
+            (rem + d) / 2
+        };
+        while i < composite.len() {
+            composite[i] = true;
+            i += d;
+        }
+        d += 2;
+    }
+    let mut primes = [0; 512];
+    let mut next = 0;
+    let mut i = 0;
+    while next < primes.len() {
+        if !composite[i] {
+            primes[next] = (TOP - 2 * i) as u32;
+            next += 1;
+        }
+        i += 1;
+    }
+    primes
+};
+
 /// A proven 31-bit prime shared by the StatOxide spectral rank check and
 /// Cholesky certification. Private construction keeps products within u64.
 #[derive(Clone, Copy, Debug)]
@@ -34,22 +68,24 @@ pub struct Prime31(u64);
 impl Prime31 {
     /// Enumerate distinct primes above 2^30, largest first.
     pub fn descending() -> impl Iterator<Item = Self> {
-        const MERSENNE: u64 = (1_u64 << 31) - 1;
-        let mut p = MERSENNE - 2;
-        core::iter::once(Self(MERSENNE)).chain(core::iter::from_fn(move || {
-            while p > 1 << 30 {
-                let candidate = p;
-                p -= 2;
-                let mut d = 3;
-                while d * d <= candidate && !candidate.is_multiple_of(d) {
-                    d += 2;
+        let mut p = u64::from(FIRST_PRIMES[FIRST_PRIMES.len() - 1]) - 2;
+        FIRST_PRIMES
+            .iter()
+            .map(|&x| Self(u64::from(x)))
+            .chain(core::iter::from_fn(move || {
+                while p > 1 << 30 {
+                    let candidate = p;
+                    p -= 2;
+                    let mut d = 3;
+                    while d * d <= candidate && !candidate.is_multiple_of(d) {
+                        d += 2;
+                    }
+                    if d * d > candidate {
+                        return Some(Self(candidate));
+                    }
                 }
-                if d * d > candidate {
-                    return Some(Self(candidate));
-                }
-            }
-            None
-        }))
+                None
+            }))
     }
 
     /// Modulus for dense rank elimination.
@@ -173,6 +209,145 @@ fn signed(a: &mut [u32], modulus: &[u32], bits: usize) -> (f64, i32) {
         if negative { -(m as f64) } else { m as f64 },
         (first * 32) as i32,
     )
+}
+
+// Let M = 2^1075 A. Each entry is an even integer. For odd r,
+// det(M^T M - r² I) is odd, hence no singular value can sit exactly
+// on this midpoint between two consecutive subnormal numbers.
+fn gram_residue(a: crate::MatRef<'_, f64>, r: u64, prime: Prime31, field: &mut [u32]) -> u64 {
+    let n = a.ncols();
+    let p = prime.modulus();
+    let (gram, row) = field.split_at_mut(n * n);
+    gram.fill(0);
+    for i in 0..a.nrows() {
+        for (j, slot) in row.iter_mut().enumerate() {
+            let x = a[(i, j)];
+            *slot = if x == 0. {
+                0
+            } else {
+                (2 * prime.residue(x) % p) as u32
+            };
+        }
+        for (j, (&v, col)) in row.iter().zip(gram.chunks_exact_mut(n)).enumerate() {
+            if v != 0 {
+                for (slot, &x) in col[..=j].iter_mut().zip(row.iter()) {
+                    *slot = ((u64::from(*slot) + u64::from(v) * u64::from(x)) % p) as u32;
+                }
+            }
+        }
+    }
+    let q = r % p;
+    let offset = p - q * q % p;
+    for i in 0..n {
+        let diag = &mut gram[i * n + i];
+        *diag = ((u64::from(*diag) + offset) % p) as u32;
+        for j in 0..i {
+            gram[j * n + i] = gram[i * n + j];
+        }
+    }
+    pair_mod(gram, n, p).0
+}
+
+fn gram_sign(a: crate::MatRef<'_, f64>, r: u64, bits: usize, work: &mut [u32]) -> Result<bool> {
+    let n = a.ncols();
+    let (field, buf) = work.split_at_mut(n * n + n);
+    let (full, modulus) = buf.split_at_mut(buf.len() / 2);
+    modulus[0] = 1;
+    let mut primes = Prime31::descending();
+    for i in 1..=(bits + 1).div_ceil(30) {
+        let prime = primes.next().ok_or_else(|| Error::NumericalInstability {
+            detail: "Gram sign certification exhausted its prime field budget".to_owned(),
+        })?;
+        let p = prime.modulus();
+        let det = gram_residue(a, r, prime, field);
+        let used = (31 * i).div_ceil(32);
+        let m = &mut modulus[..used];
+        let inverse = field_power(modulo(m, p), p - 2, p);
+        garner(&mut full[..used], m, inverse, det, p);
+        multiply(m, p);
+    }
+    Ok(signed(full, modulus, bits).0 < 0.)
+}
+
+// Keep short SVDs independent of the caller's scratch on this cold path.
+// The largest frame is below 210 KiB, with no recursion.
+#[inline(never)]
+fn short_gram<const N: usize>(a: crate::MatRef<'_, f64>, r: u64, bits: usize) -> Result<bool> {
+    gram_sign(a, r, bits, &mut [0; N])
+}
+
+const fn gram_words(n: usize) -> usize {
+    // At most 2099 bits per scaled input, plus ceil(log2 n) <= 64
+    // for each summation and row norm. Each 31-bit prime buys 30 bits.
+    n * n + n + 2 * ((n * (2 * 2099 + 2 * 64 + 1) + 1).div_ceil(30) * 31).div_ceil(32)
+}
+
+/// Is an odd number of singular values of the tall or square matrix `a`
+/// below `(lower + 1/2) * 2^-1074`? The thin SVD uses column prefixes
+/// to count roots via leading principal minors of the shifted Gram matrix.
+/// Every sign is exact. The input need not be triangular.
+///
+/// # Errors
+/// Returns a typed error for invalid order, non-finite entries, a lower
+/// endpoint beyond the first normal binade, or exhausted scratch or primes.
+pub fn gram_midpoint_negative(
+    a: crate::MatRef<'_, f64>,
+    lower: u64,
+    ws: &mut crate::Workspace,
+) -> Result<bool> {
+    let (m, n) = a.shape();
+    if m < n {
+        return Err(Error::DimensionMismatch {
+            context: "Gram sign needs at least as many rows as columns".to_owned(),
+            expected: n,
+            actual: m,
+        });
+    }
+    if n == 0 || lower >= 1 << 53 {
+        return Err(Error::InvalidInput {
+            detail: "expected a nonempty matrix and a midpoint below twice MIN_POSITIVE".to_owned(),
+        });
+    }
+    let overflow = || Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    };
+    let entries = n
+        .checked_mul(n)
+        .and_then(|v| v.checked_add(n))
+        .ok_or_else(overflow)?;
+    crate::validate_finite_mat_named("a", a)?;
+    let r = 2 * lower + 1;
+    let mut width = r.ilog2() as usize + 1;
+    for j in 0..n {
+        for i in 0..m {
+            let x = a[(i, j)].abs();
+            if x != 0. {
+                width = width.max((pow2_exponent(x) + 1076) as usize);
+            }
+        }
+    }
+    // Each shifted Gram entry has magnitude < 2^(2w + ceil(log2 m) + 1).
+    // Bound each row norm by its 1-norm, then apply Hadamard.
+    let log_m = (usize::BITS - (m - 1).leading_zeros()) as usize;
+    let bits = n
+        .checked_mul(2 * width + 2 * log_m + 1)
+        .ok_or_else(overflow)?;
+    match n {
+        1..=8 => short_gram::<{ gram_words(8) }>(a, r, bits),
+        9..=32 => short_gram::<{ gram_words(32) }>(a, r, bits),
+        33..=127 => short_gram::<{ gram_words(127) }>(a, r, bits),
+        _ => {
+            let digits = (bits + 1)
+                .div_ceil(30)
+                .checked_mul(31)
+                .ok_or_else(overflow)?
+                .div_ceil(32);
+            let size = entries.checked_add(2 * digits).ok_or_else(overflow)?;
+            let (work, _) = ws.try_alloc_zeroed::<u32>(size)?;
+            gram_sign(a, r, bits, work)
+        }
+    }
 }
 
 type Scaled = Option<(f64, i32)>;
@@ -633,6 +808,94 @@ fn nonpositive(k: usize, diagonal: f64) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(miri))]
+    #[test]
+    fn precomputed_fields_and_their_successors_are_consecutive_primes() {
+        let primes = Prime31::descending();
+        let mut next = (1_u32 << 31) - 1;
+        for p in primes.take(FIRST_PRIMES.len() + 3) {
+            while (3..=next.isqrt())
+                .step_by(2)
+                .any(|d| next.is_multiple_of(d))
+            {
+                next -= 2;
+            }
+            assert_eq!(p.modulus(), u64::from(next));
+            next -= 2;
+        }
+    }
+
+    #[test]
+    fn shifted_gram_sign_counts_roots_modulo_two() {
+        let mut ws = crate::Workspace::new();
+        let mu = f64::from_bits(1);
+        let mut a = crate::Mat::zeros(3, 3);
+        a[(1, 0)] = -mu;
+        a[(0, 1)] = 3. * mu;
+        a[(2, 2)] = 4. * mu;
+        for (lower, odd) in [(0, false), (1, true), (2, true), (3, false), (4, true)] {
+            for input in [a.as_ref(), a.as_ref().transpose()] {
+                assert_eq!(gram_midpoint_negative(input, lower, &mut ws).unwrap(), odd);
+            }
+        }
+        a[(1, 0)] = 0.;
+        assert!(gram_midpoint_negative(a.as_ref(), 0, &mut ws).unwrap());
+        assert_eq!(ws.capacity_bytes(), 0);
+        assert!(matches!(
+            gram_midpoint_negative(a.as_ref(), 1 << 53, &mut ws),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            gram_midpoint_negative(crate::Mat::zeros(0, 0).as_ref(), 0, &mut ws),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            gram_midpoint_negative(crate::Mat::zeros(2, 3).as_ref(), 0, &mut ws),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        a[(2, 1)] = f64::NAN;
+        assert!(matches!(
+            gram_midpoint_negative(a.as_ref(), 0, &mut ws),
+            Err(Error::NonFiniteInput { index: 5, .. })
+        ));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn shifted_gram_sign_covers_multiple_primes_and_dirty_workspace() {
+        let mut ws = crate::Workspace::new();
+        let mut a = crate::Mat::identity(3, 3);
+        a[(1, 0)] = 1.;
+        a[(1, 1)] = f64::from_bits(1);
+        a[(2, 1)] = 1.;
+        // The sign at half a tick depends on a term of order 2^-3222.
+        for b in [-1., 0., 1.] {
+            a[(2, 0)] = b;
+            assert_eq!(
+                gram_midpoint_negative(a.as_ref(), 0, &mut ws).unwrap(),
+                b <= 0.
+            );
+        }
+        let mut wide = crate::Mat::identity(2, 2);
+        wide[(0, 0)] = f64::MAX;
+        wide[(1, 1)] = f64::MIN_POSITIVE.next_up();
+        let middle = 1 << 52;
+        assert!(!gram_midpoint_negative(wide.as_ref(), middle, &mut ws).unwrap());
+        assert!(gram_midpoint_negative(wide.as_ref(), middle + 1, &mut ws).unwrap());
+
+        for n in [9, 33, 127, 128] {
+            let mut diagonal =
+                crate::Mat::from_fn(n, n, |i, j| if i == j { f64::from_bits(2) } else { 0. });
+            let bytes = 3 * n * n * size_of::<f64>();
+            let mut ws = crate::Workspace::with_capacity_bytes(bytes).unwrap();
+            ws.try_alloc::<u32>(bytes / 4).unwrap().0.fill(u32::MAX);
+            assert!(!gram_midpoint_negative(diagonal.as_ref(), 1, &mut ws).unwrap());
+            diagonal[(n - 1, n - 1)] = f64::from_bits(1);
+            assert!(gram_midpoint_negative(diagonal.as_ref(), 1, &mut ws).unwrap());
+            assert_eq!(ws.capacity_bytes(), bytes.next_multiple_of(64));
+        }
+    }
 
     #[test]
     fn cancellation_across_scalar_and_crt_orders() {

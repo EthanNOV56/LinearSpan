@@ -173,6 +173,21 @@ fn svd_2x2_upper(f: f64, g: f64, h: f64) -> Svd2x2 {
     }
 }
 
+// The restriction of the adjugate to the two remaining directions
+// is a general 2x2. Triangularize it once and reuse the terminal SVD.
+pub(super) fn leading_pair([[a, b], [c, d]]: [[f64; 2]; 2]) -> (f64, [f64; 2], [f64; 2]) {
+    use linearspan_blas::givens::apply_givens_pair;
+    let (cos, sin, f) = givens_rotation(a, c);
+    let (g, h) = apply_givens_pair(cos, sin, b, d);
+    let s = svd_2x2_upper(f, g, h);
+    let (x, y) = apply_givens_pair(cos, -sin, s.csl, s.snl);
+    (
+        s.s0.abs(),
+        [x * s.s0.signum(), y * s.s0.signum()],
+        [s.csr, s.snr],
+    )
+}
+
 /// Decouple a zero diagonal entry `d[zero_idx] == 0.0` (`lo <= zero_idx < hi`) by chasing
 /// `e[zero_idx]` across row `zero_idx` via left Givens rotations.
 fn decouple_zero_diag_row(
