@@ -3,17 +3,18 @@
 //!
 //! - Small matrices ($n \le 32$) take an unblocked cache-friendly fast path with zero scratch
 //!   overhead.
-//! - Larger matrices ($n > 32$) use a right-looking blocked BLAS-3 algorithm (`nb = 48`) built on
-//!   [`linearspan_blas::trsm_lower_t_right_in_place`] and [`linearspan_blas::blas3::syrk_lower_into`].
+//! - Larger matrices ($n > 32$) use right-looking blocked Cholesky (`nb = 48`). Column-major
+//!   panels fuse the triangular solve with factorization using [`linearspan_blas::gemv_into`].
+//!   All layouts update the Schur complement with [`linearspan_blas::blas3::syrk_lower_into`].
 //! - All routines read strictly the lower triangle ($i \ge j$), validate finiteness up front
 //!   before mutating caller buffers, fail closed with [`Error::NotPositiveDefinite`] on any
 //!   non-positive pivot, produce exact bitwise-symmetric inverses, and perform strictly `0` heap
 //!   allocations on `*_in_place` / `*_into` hot paths after [`Workspace`] warm-up.
 
 use linearspan_blas::{
-    axpy, blas3::syrk_lower_into, dot, gemm_into, gram_xtx_into, trsm_lower_left_in_place,
-    trsm_lower_t_left_in_place, trsm_lower_t_right_in_place, trsv_lower_in_place,
-    trsv_lower_t_in_place,
+    axpy, blas3::syrk_lower_into, dot, gemm_into, gemv_into, gram_xtx_into,
+    trsm_lower_left_in_place, trsm_lower_t_left_in_place, trsm_lower_t_right_in_place,
+    trsv_lower_in_place, trsv_lower_t_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Mat, MatMut, MatRef, Par, Result, Workspace,
@@ -35,163 +36,131 @@ const CHOL_NB: usize = 48;
 #[cfg(miri)]
 const CHOL_NB: usize = 16;
 
-/// Unblocked in-place lower-triangular Cholesky factorization ($A = L L^\top$) reading only the
-/// lower triangle ($i \ge j$).
-///
-/// `pivot_offset` is added to reported [`Error::NotPositiveDefinite`] indices when factoring a
-/// diagonal panel inside a larger blocked matrix.
-fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> Result<()> {
+/// Check a whole column before branching so the common finite case can vectorize.
+/// The shared validator supplies the canonical column-major error index on failure.
+fn validate_cholesky_lower(a: MatRef<'_, f64>) -> Result<()> {
     let n = a.nrows();
-    if n == 0 {
-        return Ok(());
-    }
-
-    if a.is_col_major() {
+    n.checked_mul(n).ok_or_else(|| Error::InvalidInput {
+        detail: "Cholesky matrix size overflows usize".to_owned(),
+    })?;
+    if let Some((data, ld)) = a.try_strided_col_major() {
         for j in 0..n {
-            let (left, right) = a.reborrow_mut().split_at_col_mut(j)?;
-            let mut col_j_view = right.col_mut(0)?;
-
-            let mut sum_sq = 0.0_f64;
-            for k in 0..j {
-                let l_jk = left[(j, k)];
-                sum_sq = l_jk.mul_add(l_jk, sum_sq);
-            }
-
-            if let Some(col_j) = col_j_view.try_as_col_major_slice_mut() {
-                let diag = col_j[j] - sum_sq;
-                if !diag.is_finite() || diag <= 0.0 {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: pivot_offset + j,
-                        pivot_value: diag,
-                    });
-                }
-                let l_jj = diag.sqrt();
-                if !l_jj.is_finite() || l_jj == 0.0 {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: pivot_offset + j,
-                        pivot_value: diag,
-                    });
-                }
-                col_j[j] = l_jj;
-
-                if j + 1 < n {
-                    let dst_tail = &mut col_j[j + 1..n];
-                    for k in 0..j {
-                        let l_jk = left[(j, k)];
-                        if l_jk == 0.0 {
-                            continue;
-                        }
-                        let col_k_view = left.as_ref().col(k)?;
-                        if let Some(col_k) = col_k_view.try_as_col_major_slice() {
-                            axpy(-l_jk, &col_k[j + 1..n], dst_tail)?;
-                        } else {
-                            for (off, dst) in dst_tail.iter_mut().enumerate() {
-                                *dst = (-l_jk).mul_add(left[(j + 1 + off, k)], *dst);
-                            }
-                        }
-                    }
-                    for dst in dst_tail.iter_mut() {
-                        *dst /= l_jj;
-                        if !dst.is_finite() {
-                            return Err(Error::NumericalInstability {
-                                detail: format!(
-                                    "cholesky column {} overflowed during pivot division",
-                                    pivot_offset + j
-                                ),
-                            });
-                        }
-                    }
-                }
-            } else {
-                let diag = col_j_view[(j, 0)] - sum_sq;
-                if !diag.is_finite() || diag <= 0.0 {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: pivot_offset + j,
-                        pivot_value: diag,
-                    });
-                }
-                let l_jj = diag.sqrt();
-                if !l_jj.is_finite() || l_jj == 0.0 {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: pivot_offset + j,
-                        pivot_value: diag,
-                    });
-                }
-                col_j_view[(j, 0)] = l_jj;
-                for i in (j + 1)..n {
-                    let mut acc = col_j_view[(i, 0)];
-                    for k in 0..j {
-                        acc = (-left[(j, k)]).mul_add(left[(i, k)], acc);
-                    }
-                    let val = acc / l_jj;
-                    if !val.is_finite() {
-                        return Err(Error::NumericalInstability {
-                            detail: format!(
-                                "cholesky entry ({}, {}) overflowed during pivot division",
-                                pivot_offset + i,
-                                pivot_offset + j
-                            ),
-                        });
-                    }
-                    col_j_view[(i, 0)] = val;
-                }
+            let base = j * ld;
+            let col = &data[base + j..base + n];
+            if !col.iter().fold(true, |ok, v| ok & v.is_finite()) {
+                return validate_finite_lower_mat_named("a", a);
             }
         }
         return Ok(());
     }
+    validate_finite_lower_mat_named("a", a)
+}
 
-    if a.is_row_major() {
-        for i in 0..n {
-            let (top, bot) = a.reborrow_mut().split_at_row_mut(i)?;
-            let mut row_i_view = bot.row_mut(0)?;
-            if let Some(row_i) = row_i_view.try_as_row_major_slice_mut() {
-                for j in 0..i {
-                    let row_j_view = top.as_ref().row(j)?;
-                    let sum = if let Some(row_j) = row_j_view.try_as_row_major_slice() {
-                        dot(&row_i[..j], &row_j[..j])?
-                    } else {
-                        let mut s = 0.0_f64;
-                        for k in 0..j {
-                            s = row_i[k].mul_add(top[(j, k)], s);
-                        }
-                        s
-                    };
-                    let val = (row_i[j] - sum) / top[(j, j)];
-                    if !val.is_finite() {
-                        return Err(Error::NumericalInstability {
-                            detail: format!(
-                                "cholesky entry ({}, {}) overflowed during pivot division",
-                                pivot_offset + i,
-                                pivot_offset + j
-                            ),
-                        });
-                    }
-                    row_i[j] = val;
-                }
-                let sum_sq = dot(&row_i[..i], &row_i[..i])?;
-                let diag = row_i[i] - sum_sq;
-                if !diag.is_finite() || diag <= 0.0 {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: pivot_offset + i,
-                        pivot_value: diag,
-                    });
-                }
-                let l_ii = diag.sqrt();
-                if !l_ii.is_finite() || l_ii == 0.0 {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: pivot_offset + i,
-                        pivot_value: diag,
-                    });
-                }
-                row_i[i] = l_ii;
-                continue;
+#[inline]
+fn cholesky_pivot(diag: f64, pivot_index: usize) -> Result<f64> {
+    // A positive finite f64, including the smallest subnormal, has a finite nonzero root.
+    if diag > 0.0 && diag <= f64::MAX {
+        Ok(diag.sqrt())
+    } else {
+        Err(Error::NotPositiveDefinite {
+            pivot_index,
+            pivot_value: diag,
+        })
+    }
+}
+
+/// Factor one column of a tall panel. Its strict upper part holds a temporary copy
+/// of row `j` of the previous columns. No caller-supplied upper entry is read.
+#[inline]
+fn factor_panel_column(
+    left: &[f64],
+    ld: usize,
+    col: &mut [f64],
+    j: usize,
+    pivot_index: usize,
+) -> Result<()> {
+    let n = col.len();
+    let (coeffs, active) = col.split_at_mut(j);
+    let mut diag = active[0];
+    if j != 0 {
+        // Accumulate the negative sum of squares from -0, then add the original
+        // diagonal once. The rest of the column starts at A[i,j], so GEMV
+        // applies the same ordered fused subtractions as successive AXPYs.
+        active[0] = -0.0;
+        if j == 1 {
+            // A one-column GEMV can take the row-dot path, rounding the product
+            // before subtraction. AXPY retains the single FMA here.
+            axpy(-left[j], &left[j..n], active)?;
+        } else {
+            for (k, coeff) in coeffs.iter_mut().enumerate() {
+                *coeff = left[k * ld + j];
             }
+            let panel = MatRef::from_strided_slice(&left[j..], n - j, j, 1, ld)?;
+            gemv_into(1.0, active, -1.0, panel, coeffs)?;
+        }
+        diag += active[0];
+        coeffs.fill(0.0);
+    }
+    let pivot = cholesky_pivot(diag, pivot_index)?;
+    active[0] = pivot;
+    let mut finite = true;
+    for v in &mut active[1..] {
+        *v /= pivot;
+        finite &= v.is_finite();
+    }
+    if !finite {
+        return Err(Error::NumericalInstability {
+            detail: format!("cholesky column {pivot_index} overflowed during pivot division"),
+        });
+    }
+    Ok(())
+}
+
+/// Factor a square diagonal block or a full column-major panel (rows >= columns).
+/// `pivot_offset` maps local pivots to indices in the original matrix.
+fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> Result<()> {
+    let n = a.nrows();
+    let width = a.ncols();
+    if let Some(packed) = a.try_as_col_major_slice_mut() {
+        for j in 0..width {
+            let (left, right) = packed.split_at_mut(j * n);
+            factor_panel_column(left, n, &mut right[..n], j, pivot_offset + j)?;
+        }
+        return Ok(());
+    }
+    if a.is_col_major() {
+        let ld = a.col_stride();
+        for j in 0..width {
+            let (left, mut right) = a.reborrow_mut().split_at_col_mut(j)?;
+            let col = right
+                .col_slice_mut(0, 0, n)
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "expected a contiguous Cholesky panel column".to_owned(),
+                })?;
+            factor_panel_column(
+                left.as_ref().as_storage_slice(),
+                ld,
+                col,
+                j,
+                pivot_offset + j,
+            )?;
+        }
+        return Ok(());
+    }
+    if a.is_row_major() {
+        let ld = a.row_stride();
+        for i in 0..n {
+            let (top, mut bottom) = a.reborrow_mut().split_at_row_mut(i)?;
+            let rows = top.as_ref().as_storage_slice();
+            let row = bottom
+                .row_slice_mut(0, 0, n)
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "expected a contiguous Cholesky panel row".to_owned(),
+                })?;
             for j in 0..i {
-                let mut sum = 0.0_f64;
-                for k in 0..j {
-                    sum = row_i_view[(0, k)].mul_add(top[(j, k)], sum);
-                }
-                let val = (row_i_view[(0, j)] - sum) / top[(j, j)];
+                let base = j * ld;
+                let sum = dot(&row[..j], &rows[base..base + j])?;
+                let val = (row[j] - sum) / rows[base + j];
                 if !val.is_finite() {
                     return Err(Error::NumericalInstability {
                         detail: format!(
@@ -201,28 +170,10 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
                         ),
                     });
                 }
-                row_i_view[(0, j)] = val;
+                row[j] = val;
             }
-            let mut sum_sq = 0.0_f64;
-            for k in 0..i {
-                let v = row_i_view[(0, k)];
-                sum_sq = v.mul_add(v, sum_sq);
-            }
-            let diag = row_i_view[(0, i)] - sum_sq;
-            if !diag.is_finite() || diag <= 0.0 {
-                return Err(Error::NotPositiveDefinite {
-                    pivot_index: pivot_offset + i,
-                    pivot_value: diag,
-                });
-            }
-            let l_ii = diag.sqrt();
-            if !l_ii.is_finite() || l_ii == 0.0 {
-                return Err(Error::NotPositiveDefinite {
-                    pivot_index: pivot_offset + i,
-                    pivot_value: diag,
-                });
-            }
-            row_i_view[(0, i)] = l_ii;
+            let sum_sq = dot(&row[..i], &row[..i])?;
+            row[i] = cholesky_pivot(row[i] - sum_sq, pivot_offset + i)?;
         }
         return Ok(());
     }
@@ -234,20 +185,7 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
             let l_jk = a[(j, k)];
             sum_sq = l_jk.mul_add(l_jk, sum_sq);
         }
-        let diag = a[(j, j)] - sum_sq;
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(Error::NotPositiveDefinite {
-                pivot_index: pivot_offset + j,
-                pivot_value: diag,
-            });
-        }
-        let l_jj = diag.sqrt();
-        if !l_jj.is_finite() || l_jj == 0.0 {
-            return Err(Error::NotPositiveDefinite {
-                pivot_index: pivot_offset + j,
-                pivot_value: diag,
-            });
-        }
+        let l_jj = cholesky_pivot(a[(j, j)] - sum_sq, pivot_offset + j)?;
         a[(j, j)] = l_jj;
         for i in (j + 1)..n {
             let mut acc = a[(i, j)];
@@ -275,8 +213,12 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
 fn zero_strict_upper(a: &mut MatMut<'_, f64>) {
     let n = a.nrows();
     for j in 1..n {
-        for i in 0..j {
-            a[(i, j)] = 0.0;
+        if let Some(upper) = a.col_slice_mut(0, j, j) {
+            upper.fill(0.0);
+        } else {
+            for i in 0..j {
+                a[(i, j)] = 0.0;
+            }
         }
     }
 }
@@ -314,9 +256,9 @@ fn copy_rect_block_to_stack(
 }
 
 /// Right-looking blocked BLAS-3 Cholesky factorization in place (`n > CHOL_SMALL_THRESHOLD`).
+#[inline(never)]
 fn cholesky_blocked_in_place(mut a: MatMut<'_, f64>, par: Par, ws: &mut Workspace) -> Result<()> {
     let n = a.nrows();
-    let mut l11_tile = [0.0_f64; CHOL_NB * CHOL_NB];
 
     if a.is_col_major() {
         let mut k = 0_usize;
@@ -326,16 +268,11 @@ fn cholesky_blocked_in_place(mut a: MatMut<'_, f64>, par: Par, ws: &mut Workspac
             let sub = a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?;
             let (mut panel, trail) = sub.split_at_col_mut(kb)?;
 
-            cholesky_unblocked_in_place(panel.reborrow_mut().subrows_mut(0, kb)?, k)?;
+            // Factor L11 and solve L21 * L11^T = A21 together. Each update
+            // traverses contiguous rows below the pivot, including all of L21.
+            cholesky_unblocked_in_place(panel.reborrow_mut(), k)?;
 
             if rem > 0 {
-                let l11_slice = &mut l11_tile[..kb * kb];
-                copy_lower_block_to_stack(panel.as_ref().subrows(0, kb)?, kb, l11_slice);
-                let l11_ref = MatRef::from_col_major_slice(l11_slice, kb, kb)?;
-
-                let a21 = panel.reborrow_mut().subrows_mut(kb, rem)?;
-                trsm_lower_t_right_in_place(l11_ref, a21, par, ws)?;
-
                 let l21_ref = panel.as_ref().subrows(kb, rem)?;
                 let a22 = trail.subrows_mut(kb, rem)?;
                 syrk_lower_into(1.0, a22, -1.0, l21_ref, par, ws)?;
@@ -345,6 +282,7 @@ fn cholesky_blocked_in_place(mut a: MatMut<'_, f64>, par: Par, ws: &mut Workspac
         return Ok(());
     }
 
+    let mut l11_tile = [0.0_f64; CHOL_NB * CHOL_NB];
     // Row-major or arbitrary strided layout: tile-copy `L21` strips into stack tiles so
     // `trsm_lower_t_right_in_place`, `syrk_lower_into`, and `gemm_into` execute with zero heap
     // allocation and zero aliasing.
@@ -431,12 +369,20 @@ impl Cholesky {
     /// failure.
     pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
         let n = validate_non_empty_square_mat("Cholesky::factor", a)?;
-        validate_finite_lower_mat_named("a", a)?;
+        validate_cholesky_lower(a)?;
 
         let mut l = Mat::<f64>::try_zeros(n, n)?;
-        for j in 0..n {
-            for i in j..n {
-                l[(i, j)] = a[(i, j)];
+        if let (Some((src, ld)), Some(dst)) =
+            (a.try_strided_col_major(), l.try_as_col_major_slice_mut())
+        {
+            for (j, col) in dst.chunks_exact_mut(n).enumerate() {
+                col[j..].copy_from_slice(&src[j * ld + j..j * ld + n]);
+            }
+        } else {
+            for j in 0..n {
+                for i in j..n {
+                    l[(i, j)] = a[(i, j)];
+                }
             }
         }
         let mut ws = Workspace::new();
@@ -459,24 +405,24 @@ impl Cholesky {
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on workspace or overflow
     /// failure.
     pub fn factor_in_place(mut a: MatMut<'_, f64>, par: Par, ws: &mut Workspace) -> Result<()> {
-        let _n = validate_non_empty_square_mat("Cholesky::factor_in_place", a.as_ref())?;
-        validate_finite_lower_mat_named("a", a.as_ref())?;
-        Self::factor_in_place_validated(a.reborrow_mut(), par, ws)
+        let n = validate_non_empty_square_mat("Cholesky::factor_in_place", a.as_ref())?;
+        validate_cholesky_lower(a.as_ref())?;
+        Self::factor_in_place_validated(a.reborrow_mut(), par, ws)?;
+        // Small column-major panels have already cleared their entire upper triangle.
+        if n > CHOL_SMALL_THRESHOLD || !a.is_col_major() {
+            zero_strict_upper(&mut a);
+        }
+        Ok(())
     }
 
-    fn factor_in_place_validated(
-        mut a: MatMut<'_, f64>,
-        par: Par,
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        let n = a.nrows();
-        if n <= CHOL_SMALL_THRESHOLD {
-            cholesky_unblocked_in_place(a.reborrow_mut(), 0)?;
+    // The owned callers start from a zeroed matrix. The public in-place entry
+    // point clears any remaining entries above the diagonal after success.
+    fn factor_in_place_validated(a: MatMut<'_, f64>, par: Par, ws: &mut Workspace) -> Result<()> {
+        if a.nrows() <= CHOL_SMALL_THRESHOLD {
+            cholesky_unblocked_in_place(a, 0)
         } else {
-            cholesky_blocked_in_place(a.reborrow_mut(), par, ws)?;
+            cholesky_blocked_in_place(a, par, ws)
         }
-        zero_strict_upper(&mut a);
-        Ok(())
     }
 
     /// Solve $L L^\top x = b$ into `out` directly from a pre-factored lower-triangular Cholesky
@@ -931,7 +877,7 @@ impl EquilibratedCholesky {
     ) -> Result<Self> {
         policy.validate()?;
         let n = validate_non_empty_square_mat("EquilibratedCholesky::factor", a)?;
-        validate_finite_lower_mat_named("a", a)?;
+        validate_cholesky_lower(a)?;
 
         let mut diag_exps = vec![0_i32; n];
         let mut max_pos_diag = 0.0_f64;
@@ -1416,7 +1362,7 @@ impl EquilibratedCholesky {
 #[cfg(test)]
 mod tests {
     use linearspan_blas::{gemm, gemv};
-    use linearspan_core::{Col, Error, Mat, MatRef, Par, Workspace, frobenius_norm};
+    use linearspan_core::{Col, Error, Mat, MatMut, MatRef, Par, Workspace, frobenius_norm};
 
     use super::{
         CHOL_NB, CHOL_SMALL_THRESHOLD, Cholesky, CholeskyJitterPolicy, EquilibratedCholesky,
@@ -1563,6 +1509,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn panel_fma_order_matches_scalar_strides_and_preserves_padding() {
+        for n in [3, 7, 8, 15, 16, 17, 31, 32, CHOL_NB + 3, CHOL_NB * 2 + 5] {
+            let a = make_spd(n);
+            let expected = Cholesky::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+            // Unit row stride with padding exercises split columns. A non-unit
+            // row stride selects the independent scalar reference on small panels.
+            for stride in [1, 2] {
+                let ld = stride * n + 3;
+                let sentinel = f64::from_bits(f64::NAN.to_bits() | 123);
+                let mut buf = vec![sentinel; ld * n + 1];
+                for j in 0..n {
+                    for i in j..n {
+                        buf[1 + j * ld + i * stride] = a[(i, j)];
+                    }
+                }
+                let view = MatMut::from_strided_slice_mut(&mut buf[1..], n, n, stride, ld).unwrap();
+                let mut ws = Workspace::new();
+                Cholesky::factor_in_place(view, Par::Threads(4), &mut ws).unwrap();
+                if n <= CHOL_SMALL_THRESHOLD {
+                    assert_eq!(ws.capacity_bytes(), 0);
+                }
+                assert_eq!(buf[0].to_bits(), sentinel.to_bits());
+                for (j, col) in buf[1..].chunks_exact(ld).enumerate() {
+                    for (pos, &val) in col.iter().enumerate() {
+                        let i = pos / stride;
+                        if i >= n || pos % stride != 0 {
+                            assert_eq!(val.to_bits(), sentinel.to_bits());
+                        } else {
+                            let want = expected.lower_factor()[(i, j)];
+                            if stride == 1 || n <= CHOL_SMALL_THRESHOLD || i < j {
+                                assert_eq!(val.to_bits(), want.to_bits(), "n={n} ({i},{j})");
+                            } else {
+                                assert!((val - want).abs() <= 1e-13);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panel_preserves_single_fma_cancellation_and_extreme_positive_pivots() {
+        // v^2 rounds down. A separate multiplication and subtraction would
+        // silently erase this nonzero off-diagonal entry.
+        let v = 1.0 + 2.0_f64.powi(-27);
+        let rounded = v * v;
+        for j in [1, 2, 4, 7] {
+            let mut a = Mat::<f64>::identity(j + 2, j + 2);
+            a[(j, 0)] = v;
+            a[(j + 1, 0)] = v;
+            a[(j, j)] = 3.0;
+            a[(j + 1, j)] = rounded;
+            a[(j + 1, j + 1)] = 4.0;
+            let chol = Cholesky::factor(a.as_ref()).unwrap();
+            let expected = (-v).mul_add(v, rounded) / (3.0 - rounded).sqrt();
+            assert_ne!(expected, 0.0);
+            assert_eq!(
+                chol.lower_factor()[(j + 1, j)].to_bits(),
+                expected.to_bits()
+            );
+        }
+
+        let mut a = Mat::<f64>::identity(4, 4);
+        a[(2, 2)] = f64::from_bits(1);
+        a[(3, 3)] = f64::MAX;
+        let chol = Cholesky::factor(a.as_ref()).unwrap();
+        for i in [2, 3] {
+            assert_eq!(chol.lower_factor()[(i, i)], a[(i, i)].sqrt());
+        }
+    }
+
+    #[test]
+    fn panel_errors_keep_global_indices_and_validate_before_writing() {
+        let n = CHOL_NB + 5;
+        let mut a = Mat::<f64>::identity(n, n);
+        a[(0, 1)] = f64::NAN;
+        a[(n - 1, 1)] = f64::INFINITY;
+        a[(2, 2)] = f64::NEG_INFINITY;
+        let before = a.clone();
+        let mut ws = Workspace::new();
+        let err = Cholesky::factor_in_place(a.as_mut(), Par::Seq, &mut ws).unwrap_err();
+        assert_eq!(
+            err,
+            Error::NonFiniteInput {
+                name: "a".to_owned(),
+                index: 2 * n - 1
+            }
+        );
+        for j in 0..n {
+            for i in 0..n {
+                assert_eq!(a[(i, j)].to_bits(), before[(i, j)].to_bits());
+            }
+        }
+
+        let mut a = Mat::<f64>::identity(n, n);
+        a[(n - 1, 0)] = 1.0;
+        assert_eq!(
+            Cholesky::factor(a.as_ref()).unwrap_err(),
+            Error::NotPositiveDefinite {
+                pivot_index: n - 1,
+                pivot_value: 0.0,
+            }
+        );
+        a[(0, 0)] = f64::from_bits(1);
+        a[(n - 1, 0)] = f64::MAX;
+        assert!(matches!(
+            Cholesky::factor(a.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        let huge = MatRef::from_strided_slice(&[1.0], usize::MAX, usize::MAX, 0, 0).unwrap();
+        assert!(matches!(
+            Cholesky::factor_with_par(huge, Par::Seq),
+            Err(Error::InvalidInput { .. })
+        ));
     }
 
     #[test]
