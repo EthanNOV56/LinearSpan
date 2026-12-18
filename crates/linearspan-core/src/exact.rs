@@ -478,29 +478,11 @@ fn shifted_magnitude<const F: usize, const N: usize, const LIMIT: i32>(
     Ok(difference(&pos, &neg))
 }
 
-// Let U be the spacing in the peak's binade. Sum floor((x/U)^2)
-// into s. The true sum in units of U^2 is in [s, s + n), and equals
-// s when all entries are integer multiples of U.
+// In units of U², where U is the spacing of the peak, sum the
+// integer parts of at most 2^20 squared magnitudes. Each is below 2^106.
 #[inline]
-fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Option<f64> {
-    let n = values.size_hint().1?;
-    if n == 1 {
-        return Some(peak);
-    }
-    // Each floor plus one is at most (2^53 - 1)^2 + 1 < 2^106.
-    // Even four times our upper bound fits in u128.
-    if n > 1 << 20 {
-        return None;
-    }
-    let high = integer_parts(peak.to_bits()).1;
+fn square_block(values: impl Iterator<Item = f64>, high: usize, common: bool) -> u128 {
     let mut s = 0_u128;
-    // At the bottom of the range, the absolute bit pattern is the
-    // integer significand. A common exponent gives the same shortcut
-    // after subtracting the excess exponent bits.
-    let common = high == 0
-        || values
-            .clone()
-            .all(|x| (x.abs().to_bits() >> 52) as usize == high + 1);
     if common {
         let base = (high as u64) << 52;
         for x in values {
@@ -515,8 +497,54 @@ fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Opti
             s += (m * m) >> (2 * (high - e)).min(127);
         }
     }
+    s
+}
+
+// The true sum in current squared units lies in [s, s + n).
+// When the unit is unchanged and all inputs are integer multiples
+// of the peak spacing, s is exact.
+#[inline]
+fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Option<f64> {
+    let n = values.size_hint().1?;
+    if n == 1 {
+        return Some(peak);
+    }
+    const BLOCK: usize = 1 << 20;
+    let high = integer_parts(peak.to_bits()).1;
+    // At the bottom of the range, the absolute bit pattern is the
+    // integer significand. A common exponent gives the same shortcut
+    // after subtracting the excess exponent bits.
+    let common = high == 0
+        || values
+            .clone()
+            .all(|x| (x.abs().to_bits() >> 52) as usize == high + 1);
+    // Keep four times the upper bound representable in u128. Once
+    // rescaled, s stays in [2^123, 2^125) at every block boundary.
+    let mut extra = 0;
+    let s = if n <= BLOCK {
+        square_block(values, high, common)
+    } else {
+        // The spacing argument below needs n < 2^52.
+        if n as u64 >= 1 << 52 {
+            return None;
+        }
+        let mut values = values;
+        let mut s = 0_u128;
+        for _ in 0..n.div_ceil(BLOCK) {
+            let block = square_block(values.by_ref().take(BLOCK), high, common);
+            s += block >> (2 * extra);
+            if s >= 1 << 125 {
+                // Double the unit. Replacing an integer lower bound t
+                // with floor(t/4) changes a strict error bound k >= 1
+                // to (k+3)/4 <= k. The same holds for each block above.
+                s >>= 2;
+                extra += 1;
+            }
+        }
+        s
+    };
     let shift = (s.checked_ilog2()? / 2).saturating_sub(52);
-    let exponent = high as u64 + u64::from(shift);
+    let exponent = high as u64 + u64::from(extra + shift);
     if exponent >= 2046 {
         return Some(f64::INFINITY);
     }
@@ -531,13 +559,14 @@ fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Opti
         return None;
     }
 
-    // If high > 0, the peak alone contributes at least 2^104.
-    // Adjacent squared midpoints are then farther apart than n,
-    // even when rounding carries the result into the next binade.
+    // If high > 0, the peak alone contributed at least 2^104.
+    // After any rescaling s >= 2^123. In either case adjacent
+    // squared midpoints are farther apart than n, including when
+    // rounding carries into the next binade.
     let midpoint = ((2 * r + 1) * (2 * r + 1)) << cut;
     let up = if 4 * s > midpoint {
         true
-    } else if common {
+    } else if common && extra == 0 {
         4 * s == midpoint && r & 1 != 0
     } else if 4 * (s + n as u128) <= midpoint {
         false
@@ -811,7 +840,7 @@ mod tests {
 
     #[test]
     #[cfg(not(miri))]
-    fn square_bounds_handle_the_largest_admitted_integer_sum() {
+    fn square_bounds_merge_blocks_without_early_rounding() {
         let top = pow2_f64(720).next_down();
         let values = std::iter::repeat_n(top, 1 << 20);
         assert_eq!(
@@ -819,8 +848,22 @@ mod tests {
             Some(top * 1024.)
         );
         let longer = values.chain([f64::from_bits(1)]);
-        assert!(super::bounded_squares(longer.clone(), top).is_none());
-        assert_eq!(super::norm_from_squares(longer, top), top * 1024.);
+        assert_eq!(super::bounded_squares(longer, top), Some(top * 1024.));
+
+        // The first block alone forces a coarser unit. Its norm h is
+        // 1.5 * 2^610, with spacing u = 2^558. Add h*u + u^2/4 so the
+        // exact root is the midpoint above h, then perturb just one bit.
+        let x = 1.5 * pow2_f64(600);
+        let h = 1024. * x;
+        let data = std::iter::repeat_n(x, 1 << 20).chain([
+            pow2_f64(584),
+            pow2_f64(583),
+            pow2_f64(583),
+            pow2_f64(557),
+        ]);
+        assert_eq!(super::norm_from_squares(data.clone(), x), h);
+        let past = data.chain([f64::from_bits(1)]);
+        assert_eq!(super::norm_from_squares(past, x), h.next_up());
     }
 
     #[test]
