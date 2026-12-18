@@ -6,6 +6,7 @@
 //! - `cargo run --release -p linearspan-bench -- --scipy`: independent NumPy/SciPy oracles
 //! - `cargo run --release -p linearspan-bench -- --bench-small`: small-batch timings only
 //! - `cargo run --release -p linearspan-bench -- --bench`: full 4-regime `--release` benchmark suite
+//! - `--bench-tsv` / `--bench-small-tsv`: raw nanoseconds, blank missing sides, no ratios
 //! - `cargo run --release -p linearspan-bench -- --all`: run both `--oracles` and `--bench`
 
 #![forbid(unsafe_code)]
@@ -65,7 +66,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench | --bench-small | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -76,6 +77,9 @@ fn print_usage() {
     );
     println!("  --bench-small       : Small-batch timing comparison vs faer 0.23");
     println!("  --bench             : Full 4-regime timing & GFLOP/s comparison vs faer 0.23");
+    println!(
+        "  --bench-tsv / --bench-small-tsv : Raw median/min ns, blank missing sides, no ratios"
+    );
     println!("  --all               : Run --oracles followed by --bench");
 }
 
@@ -101,10 +105,12 @@ fn main() -> ExitCode {
         "--smoke" => run_smoke(),
         "--oracles" => run_oracles(),
         "--scipy" => scipy::run(),
-        "--bench-small" => bench::run_small_suite().map(|()| true),
-        "--bench" => bench::run_bench_suite().map(|()| true),
+        "--bench-small" | "--bench-small-tsv" => {
+            bench::run_suite(true, mode.ends_with("-tsv")).map(|()| true)
+        }
+        "--bench" | "--bench-tsv" => bench::run_suite(false, mode.ends_with("-tsv")).map(|()| true),
         "--all" => match run_oracles() {
-            Ok(true) => bench::run_bench_suite().map(|()| true),
+            Ok(true) => bench::run_suite(false, false).map(|()| true),
             Ok(false) => Ok(false),
             Err(err) => Err(err),
         },

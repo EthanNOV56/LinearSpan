@@ -76,60 +76,95 @@ fn fmt_time(ns: f64) -> String {
     }
 }
 
-fn print_row(label: &str, ls: Timing, faer_t: Option<Timing>, flops: Option<f64>) {
-    let ls_gflops = flops
-        .map(|fl| format!("{:6.2} GF/s", fl / ls.median_ns))
-        .unwrap_or_else(|| "          -".to_owned());
-    if let Some(ft) = faer_t {
-        let ratio = ft.median_ns / ls.median_ns;
-        let f_gflops = flops
-            .map(|fl| format!("{:6.2} GF/s", fl / ft.median_ns))
-            .unwrap_or_else(|| "          -".to_owned());
+#[derive(Clone, Copy)]
+struct Table {
+    tsv_suite: Option<&'static str>,
+    regime: u8,
+    threads: usize,
+}
+
+impl Table {
+    fn tsv_row(self, suite: &str, label: &str, ls: Option<Timing>, faer: Option<Timing>) {
+        let times = |t: Option<Timing>| {
+            t.map_or_else(
+                || "\t".to_owned(),
+                |t| format!("{}\t{}", t.median_ns, t.min_ns),
+            )
+        };
         println!(
-            "{:<38} | {:>10} ({:>10}) {:>11} | {:>10} ({:>10}) {:>11} | {:>6.2}x",
-            label,
-            fmt_time(ls.median_ns),
-            fmt_time(ls.min_ns),
-            ls_gflops,
-            fmt_time(ft.median_ns),
-            fmt_time(ft.min_ns),
-            f_gflops,
-            ratio
+            "{suite}\t{}\t{}\t{label}\t{}\t{}\t{}",
+            self.regime,
+            self.threads,
+            ls.is_some() && faer.is_some(),
+            times(ls),
+            times(faer)
         );
-    } else {
+    }
+
+    fn row(self, label: &str, ls: Timing, faer_t: Option<Timing>, flops: Option<f64>) {
+        if let Some(suite) = self.tsv_suite {
+            return self.tsv_row(suite, label, Some(ls), faer_t);
+        }
+        let ls_gflops = flops
+            .map(|fl| format!("{:6.2} GF/s", fl / ls.median_ns))
+            .unwrap_or_else(|| "          -".to_owned());
+        if let Some(ft) = faer_t {
+            let ratio = ft.median_ns / ls.median_ns;
+            let f_gflops = flops
+                .map(|fl| format!("{:6.2} GF/s", fl / ft.median_ns))
+                .unwrap_or_else(|| "          -".to_owned());
+            println!(
+                "{:<38} | {:>10} ({:>10}) {:>11} | {:>10} ({:>10}) {:>11} | {:>6.2}x",
+                label,
+                fmt_time(ls.median_ns),
+                fmt_time(ls.min_ns),
+                ls_gflops,
+                fmt_time(ft.median_ns),
+                fmt_time(ft.min_ns),
+                f_gflops,
+                ratio
+            );
+        } else {
+            println!(
+                "{:<38} | {:>10} ({:>10}) {:>11} | {:>33} |       -",
+                label,
+                fmt_time(ls.median_ns),
+                fmt_time(ls.min_ns),
+                ls_gflops,
+                "-"
+            );
+        }
+    }
+
+    fn faer_only(self, label: &str, timing: Timing) {
+        if let Some(suite) = self.tsv_suite {
+            return self.tsv_row(suite, label, None, Some(timing));
+        }
         println!(
-            "{:<38} | {:>10} ({:>10}) {:>11} | {:>33} |       -",
+            "{:<38} | {:>35} | {:>10} ({:>10}) {:>11} |       -",
             label,
-            fmt_time(ls.median_ns),
-            fmt_time(ls.min_ns),
-            ls_gflops,
+            "-",
+            fmt_time(timing.median_ns),
+            fmt_time(timing.min_ns),
             "-"
         );
     }
+
+    fn header(self, title: &str) {
+        if self.tsv_suite.is_some() {
+            return;
+        }
+        println!("\n=== {title} ===");
+        println!(
+            "{:<38} | {:<34} | {:<34} | {:>7}",
+            "Workload", "linearspan med (min) GFLOP/s", "faer 0.23 med (min) GFLOP/s", "faer/ls"
+        );
+        println!("{}", "-".repeat(122));
+    }
 }
 
-fn print_faer_only(label: &str, timing: Timing) {
-    println!(
-        "{:<38} | {:>35} | {:>10} ({:>10}) {:>11} |       -",
-        label,
-        "-",
-        fmt_time(timing.median_ns),
-        fmt_time(timing.min_ns),
-        "-"
-    );
-}
-
-fn print_header(title: &str) {
-    println!("\n=== {title} ===");
-    println!(
-        "{:<38} | {:<34} | {:<34} | {:>7}",
-        "Workload", "linearspan med (min) GFLOP/s", "faer 0.23 med (min) GFLOP/s", "faer/ls"
-    );
-    println!("{}", "-".repeat(122));
-}
-
-fn bench_regime_1_small_batch() -> Result<(), String> {
-    print_header("Regime 1: Small-Batch (Seq, owned or warmed buffers)");
+fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
+    table.header("Regime 1: Small-Batch (Seq, owned or warmed buffers)");
     faer::set_global_parallelism(faer::Par::Seq);
 
     // 1a. Small Cholesky (8, 16, 32) — both in-place zero-alloc and allocating high-level API.
@@ -171,7 +206,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
             Ok(())
         })?;
         let flops = (n * n * n) as f64 / 3.0;
-        print_row(
+        table.row(
             &format!("Cholesky in-place {n}x{n} (reuse)"),
             t_ls,
             Some(t_f),
@@ -190,7 +225,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
             black_box(&f);
             Ok(())
         })?;
-        print_row(
+        table.row(
             &format!("Cholesky factor {n}x{n} (owned)"),
             t_ls_hi,
             Some(t_f_hi),
@@ -259,7 +294,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
                 return Err(format!("SmallQr {m}x{p} solution mismatch at {j}"));
             }
         }
-        print_row(
+        table.row(
             &format!("SmallQr factor+solve {m}x{p} (reuse)"),
             t_ls,
             Some(t_f),
@@ -278,7 +313,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
             black_box(&sol);
             Ok(())
         })?;
-        print_row(
+        table.row(
             &format!("SmallQr factor+solve {m}x{p} (owned)"),
             t_ls_hi,
             Some(t_f_hi),
@@ -315,7 +350,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
             Ok(())
         })?;
         let gemm_flops = 2.0 * (n * n * n) as f64;
-        print_row(
+        table.row(
             &format!("GEMM {n}x{n} (reuse)"),
             t_ls_gemm,
             Some(t_f_gemm),
@@ -349,7 +384,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
             Ok(())
         })?;
         let syrk_flops = (n * n * n) as f64;
-        print_row(
+        table.row(
             &format!("SYRK {n}x{n} (reuse, full sym)"),
             t_ls_syrk,
             Some(t_f_syrk),
@@ -359,8 +394,8 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
     Ok(())
 }
 
-fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
-    print_header("Regime 2: Tall-Skinny (50,000x20) & Native Row-Major SYRK (252x1000)");
+fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), String> {
+    table.header("Regime 2: Tall-Skinny (50,000x20) & Native Row-Major SYRK (252x1000)");
 
     let m = 50_000;
     let p = 20;
@@ -372,6 +407,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
         (Par::Seq, faer::Par::Seq, "Seq"),
         (Par::Threads(4), faer::Par::rayon(4), "4T requested"),
     ] {
+        table.threads = par_f.degree();
         faer::set_global_parallelism(par_f);
         let mut g_ls = Mat::<f64>::zeros(p, p);
         let mut g_f = faer::Mat::<f64>::zeros(p, p);
@@ -405,7 +441,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
             black_box(&g_f);
             Ok(())
         })?;
-        print_row(
+        table.row(
             &format!("gram_xtx 50kx20 ({tag})"),
             t_ls,
             Some(t_f),
@@ -445,7 +481,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
             black_box(&g_f);
             Ok(())
         })?;
-        print_row(
+        table.row(
             &format!("gram_xtwx 50kx20 fused ({tag})"),
             t_ls_w,
             Some(t_f_w),
@@ -469,13 +505,13 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
             black_box(&qr);
             Ok(())
         })?;
-        print_row(
+        table.row(
             &format!("ColPivQr 50kx20 vs faer cpqr ({tag})"),
             t_ls_qr,
             Some(t_f_cpqr),
             Some(qr_flops),
         );
-        print_faer_only(&format!("Unpivoted QR 50kx20 ({tag})"), t_f_qr);
+        table.faer_only(&format!("Unpivoted QR 50kx20 ({tag})"), t_f_qr);
 
         // 252 x 1000 native row-major SYRK (A A^T)
         let r_m = 252;
@@ -516,7 +552,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
             Ok(())
         })?;
         let syrk_rm_flops = (r_m * r_m * r_k) as f64;
-        print_row(
+        table.row(
             &format!("SYRK 252x1000 row-major ({tag})"),
             t_ls_rm,
             Some(t_f_rm),
@@ -526,12 +562,13 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
     Ok(())
 }
 
-fn bench_regime_3_medium_large_dense() -> Result<(), String> {
+fn bench_regime_3_medium_large_dense(mut table: Table) -> Result<(), String> {
     for &(par_ls, par_f, tag) in &[
         (Par::Seq, faer::Par::Seq, "Par::Seq (1T)"),
         (Par::Threads(4), faer::Par::rayon(4), "4T requested"),
     ] {
-        print_header(&format!("Regime 3: Medium-Large Dense — {tag}"));
+        table.threads = par_f.degree();
+        table.header(&format!("Regime 3: Medium-Large Dense — {tag}"));
         faer::set_global_parallelism(par_f);
 
         for &n in &[128usize, 256, 512, 1024] {
@@ -577,7 +614,7 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
                 black_box(&c_f);
                 Ok(())
             })?;
-            print_row(
+            table.row(
                 &format!("GEMM N={n}"),
                 t_ls,
                 Some(t_f),
@@ -596,7 +633,7 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
                 black_box(&f);
                 Ok(())
             })?;
-            print_row(
+            table.row(
                 &format!("Cholesky N={n}"),
                 t_ls,
                 Some(t_f),
@@ -614,7 +651,7 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
                 black_box(&f);
                 Ok(())
             })?;
-            print_row(
+            table.row(
                 &format!("LU N={n}"),
                 t_ls,
                 Some(t_f),
@@ -639,13 +676,13 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
                 black_box(&f);
                 Ok(())
             })?;
-            print_row(
+            table.row(
                 &format!("ColPivQr N={n} vs faer cpqr"),
                 t_ls_qr,
                 Some(t_f_cpqr),
                 Some(qr_flops),
             );
-            print_faer_only(&format!("Unpivoted QR N={n}"), t_f_qr);
+            table.faer_only(&format!("Unpivoted QR N={n}"), t_f_qr);
 
             // SymEig (Cuppen D&C for n >= 128)
             let t_ls_ev = measure(1, samples_slow, 1, || {
@@ -661,7 +698,7 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
                 black_box(&e);
                 Ok(())
             })?;
-            print_row(&format!("SymEig N={n}"), t_ls_ev, Some(t_f_ev), None);
+            table.row(&format!("SymEig N={n}"), t_ls_ev, Some(t_f_ev), None);
 
             // ThinSvd (Bidiagonal D&C for n >= 128)
             let t_ls_svd = measure(1, samples_slow, 1, || {
@@ -675,14 +712,14 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
                 black_box(&s);
                 Ok(())
             })?;
-            print_row(&format!("ThinSvd N={n}"), t_ls_svd, Some(t_f_svd), None);
+            table.row(&format!("ThinSvd N={n}"), t_ls_svd, Some(t_f_svd), None);
         }
     }
     Ok(())
 }
 
-fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
-    print_header("Regime 4: Sparse & Banded SPD (Par::Seq)");
+fn bench_regime_4_sparse_and_banded(table: Table) -> Result<(), String> {
+    table.header("Regime 4: Sparse & Banded SPD (Par::Seq)");
     faer::set_global_parallelism(faer::Par::Seq);
 
     // 4a. HP filter n = 100,000, b = 2 (pentadiagonal SPD): BandedCholesky + solve + Takahashi trace
@@ -707,8 +744,8 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
         black_box(&sol);
         Ok(())
     })?;
-    print_row("HP n=100k b=2 BandedChol+solve", t_ls_hp_fac, None, None);
-    print_faer_only("HP n=100k CSC SparseChol+solve", t_f_hp_sp);
+    table.row("HP n=100k b=2 BandedChol+solve", t_ls_hp_fac, None, None);
+    table.faer_only("HP n=100k CSC SparseChol+solve", t_f_hp_sp);
 
     let bc_hp = BandedCholesky::factor(&[&d0, &d1, &d2]).map_err(|e| format!("{e}"))?;
     let ones = vec![1.0_f64; n_hp];
@@ -719,7 +756,7 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
         black_box(tr);
         Ok(())
     })?;
-    print_row("HP n=100k b=2 Takahashi trace(A^-1)", t_ls_taka, None, None);
+    table.row("HP n=100k b=2 Takahashi trace(A^-1)", t_ls_taka, None, None);
 
     // 4b. 50x50 2D grid Laplacian (n = 2,500, diag_shift = 0.01): AMD + SparseCholesky & PCG vs faer sp_cholesky
     let grid = 50;
@@ -733,7 +770,7 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
         black_box(&ord);
         Ok(())
     })?;
-    print_row("2D Grid 50x50 AMD ordering only", t_ls_amd, None, None);
+    table.row("2D Grid 50x50 AMD ordering only", t_ls_amd, None, None);
 
     let t_ls_spchol = measure(1, 7, 1, || {
         let chol = SparseCholesky::factor(&csc_ls).map_err(|e| format!("{e}"))?;
@@ -749,7 +786,7 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
         black_box(&sol);
         Ok(())
     })?;
-    print_row(
+    table.row(
         "2D Grid 50x50 SparseChol+solve",
         t_ls_spchol,
         Some(t_f_spchol),
@@ -777,7 +814,7 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
         black_box(&sol);
         Ok(())
     })?;
-    print_row(
+    table.row(
         "2D Grid 50x50 SparseChol solve only",
         t_ls_solve,
         Some(t_f_solve),
@@ -803,22 +840,24 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
         black_box(&x_pcg);
         Ok(())
     })?;
-    print_row(
+    table.row(
         &format!("2D Grid 50x50 Jacobi-PCG ({last_iters} it)"),
         t_ls_pcg,
         None,
         None,
     );
 
-    println!(
-        "  [Grid 50x50 stats: n={n_grid}, nnz(A)={}, nnz(L_ls)={}]",
-        csc_ls.nnz(),
-        chol_ls.nnz_l()
-    );
+    if table.tsv_suite.is_none() {
+        println!(
+            "  [Grid 50x50 stats: n={n_grid}, nnz(A)={}, nnz(L_ls)={}]",
+            csc_ls.nnz(),
+            chol_ls.nnz_l()
+        );
+    }
     Ok(())
 }
 
-pub(crate) fn run_small_suite() -> Result<(), String> {
+pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
     // Brief frequency warm-up so CPU turbo state settles before Regime 1 nanosecond timings.
     let w_a = gen_dense(128, 128, 1);
     let w_b = gen_dense(128, 128, 2);
@@ -838,20 +877,31 @@ pub(crate) fn run_small_suite() -> Result<(), String> {
     }
     black_box(&w_c);
 
-    println!(
-        "LinearSpan vs faer 0.23 Benchmark Suite (ratios = faer_time / linearspan_time; >1.00x = linearspan faster)"
-    );
-    bench_regime_1_small_batch()
-}
-
-pub(crate) fn run_bench_suite() -> Result<(), String> {
-    run_small_suite()?;
-    println!(
-        "Parallel tags show requested threads, not measured utilization. Shared Rayon pool size = {}.",
-        faer::Par::rayon(0).degree()
-    );
-    bench_regime_2_tall_skinny_and_row_major()?;
-    bench_regime_3_medium_large_dense()?;
-    bench_regime_4_sparse_and_banded()?;
-    Ok(())
+    let table = Table {
+        tsv_suite: tsv.then_some(if small_only { "small" } else { "full" }),
+        regime: 1,
+        threads: 1,
+    };
+    if tsv {
+        println!(
+            "suite\tregime\tthreads_requested\tworkload\tcomparable\tls_median_ns\tls_min_ns\tfaer_median_ns\tfaer_min_ns"
+        );
+    } else {
+        println!(
+            "LinearSpan vs faer 0.23 Benchmark Suite (ratios = faer_time / linearspan_time; >1.00x = linearspan faster)"
+        );
+    }
+    bench_regime_1_small_batch(table)?;
+    if small_only {
+        return Ok(());
+    }
+    let pool_size = faer::Par::rayon(0).degree();
+    if !tsv {
+        println!(
+            "Parallel tags show requested threads, not measured utilization. Shared Rayon pool size = {pool_size}."
+        );
+    }
+    bench_regime_2_tall_skinny_and_row_major(Table { regime: 2, ..table })?;
+    bench_regime_3_medium_large_dense(Table { regime: 3, ..table })?;
+    bench_regime_4_sparse_and_banded(Table { regime: 4, ..table })
 }
