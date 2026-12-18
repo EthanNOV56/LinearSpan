@@ -11,7 +11,7 @@ use std::hint::black_box;
 
 use linearspan::{amd_order, strict_lnz_for_order};
 
-use crate::bench::measure;
+use crate::timing::measure;
 
 struct Pattern {
     name: &'static str,

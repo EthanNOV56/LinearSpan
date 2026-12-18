@@ -118,6 +118,31 @@ class BenchTests(unittest.TestCase):
                 self.compare(self.write([self.versioned[0].replace(old, new), self.versioned[1]],
                                         header=bench.VERSIONED_HEADER))
 
+    def test_chronological_sample_totals_and_unequal_arrays(self):
+        samples = [row + "\t2\t2\t5,4,8\t12,10,8" for row in self.versioned]
+        first = self.write(samples, header=bench.SAMPLED_HEADER)
+        self.assertEqual(self.compare(first), 0)
+        for old, new in [("5,4,8", "4,4,8"), ("12,10,8", "12,10,9"),
+                         ("5,4,8", "5,4,8,5"), ("12,10,8", ""), ("5,4,8", "5,4,0"),
+                         ("5,4,8", "5,4,5.0"), ("\t2\t2\t", "\t2\t0\t")]:
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                self.compare(self.write([samples[0].replace(old, new), samples[1]],
+                                        "bad", bench.SAMPLED_HEADER))
+        second = self.write([row.replace("\t2\t2\t5,", "\t1\t2\t5,") for row in samples],
+                            "b", bench.SAMPLED_HEADER)
+        with self.assertRaisesRegex(ValueError, "inconsistent sample plans"):
+            self.compare(first, second)
+        with self.assertRaisesRegex(ValueError, "TSV formats"):
+            self.compare(first, self.write(self.versioned, "c", bench.VERSIONED_HEADER))
+
+    def test_one_sided_samples_must_leave_the_other_side_empty(self):
+        self.write(self.cases[-1:], "cases", bench.CASE_HEADER)
+        row = self.full[-1] + "\tfaer\tobservation\t0.23.2\tpass\t1\t1\t\t2,3,4"
+        self.assertEqual(self.compare(self.write([row], header=bench.SAMPLED_HEADER)), 1)
+        with self.assertRaisesRegex(ValueError, "missing side"):
+            self.compare(self.write([row.replace("\t\t2,3,4", "\t4\t2,3,4")],
+                                    header=bench.SAMPLED_HEADER))
+
     def test_mixed_versions_or_formats(self):
         first = self.write(self.versioned, header=bench.VERSIONED_HEADER)
         changed = [row.replace("0.23.2", "0.23.1") for row in self.versioned]

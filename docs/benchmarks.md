@@ -1,6 +1,44 @@
 # LinearSpan performance and numerical accuracy
 
-**2026-12-18 · Pre-release measurements.** The full suite recorded 27 consistent wins
+## Current comparison protocol
+
+The [case list](../tools/benchmark_cases.tsv) has 100 required pairs and 11
+one-sided observations in the full suite. The small suite has 16 pairs.
+Each pair uses the same input and iteration count on both sides.
+[Sample order](../crates/linearspan-bench/src/timing.rs) alternates between
+LinearSpan first and baseline first, including warm-up rounds. The TSV
+records the baseline and version, validation status, warm-up count,
+calls per batch and chronological integer nanoseconds for whole timed
+batches. The comparison tool recomputes per-call minima and medians and
+rejects mismatched versions or sample plans.
+
+- [QR](../crates/linearspan-bench/src/qr_cases.rs) uses three designs.
+  The unmodified input compares adaptive factorization with faer CPQR.
+  Zeroing the first column forces a rank-deficient pivoted restart and
+  charges the preliminary screening to LinearSpan. The ordered comparison
+  uses a perturbed diagonal with singular values in [0.5, 4.5]. It checks
+  that the input order survives and compares with faer unpivoted QR.
+  Each design checks the permutation, rank and Gram identity. The separate
+  unpivoted timing on the unmodified design is a diagnostic.
+- [Grid](../crates/linearspan-bench/src/grid_reference.rs) ordering includes
+  symbolic fill on both sides. Independent elimination-tree walks check the
+  strict lower count for each permutation. The Jacobi-PCG proxy rebuilds
+  the preconditioner and checks symmetry. Both solves start at zero, allow
+  2,000 steps and must meet a recomputed relative residual of 1e-10.
+- [HP filtering](../crates/linearspan-bench/src/hp_reference.rs) uses a
+  pentadiagonal LDLᵀ reference for factor-and-solve, repeated solve and
+  two selected-inverse traces. The general CSC solve is an observation.
+  The HP and PCG proxies are independent local algorithms for ordinary
+  scales. Direct comparisons with application implementations remain open.
+
+[Output checks](../crates/linearspan-bench/src/timing_checks.rs) run outside
+the timers. Passing a validation check on one fixture says nothing about
+timing on other inputs. The [release criteria](developer/release-readiness.md)
+also require independent numerical, memory and caller evidence.
+
+## Historical results
+
+**2026-12-18 · Earlier pre-release measurements.** The full suite recorded 27 consistent wins
 in 74 paired workloads against faer 0.23.2. On 47 workloads at least one run
 tied or lost. Another 15 measurements have only one implementation. The
 [release criteria](developer/release-readiness.md) remain open.
@@ -11,7 +49,7 @@ cases all beat faer. The result depends on workload and core type. On the
 efficiency core, faer won the small QR and Cholesky cases. Four-thread dense
 decompositions and repeated sparse solves also need work.
 
-## Method and reproduction
+### Historical setup
 
 - **Build** — LinearSpan numerical code through `e8eb11d`, timing harness
   `e8d412e`, Rust 1.100.0, Linux x86-64, release profile with thin LTO and
@@ -35,6 +73,8 @@ decompositions and repeated sparse solves also need work.
 - **Scope** — These are Rust comparisons against faer. NumPy and SciPy
   provide independent numerical references. This run does not establish
   performance against NumPy, ndarray, nalgebra or each application kernel.
+
+## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity
 mask for the host. The SciPy command requires a `python3` environment with
@@ -71,9 +111,12 @@ for a diagnostic comparison of paired rows only.
 Compare each core separately. A passing timing check covers only the
 selected cases. Historical TSV files lack baseline versions and per-input
 validation, so they cannot establish release readiness on their own.
+To inspect archived samples from the historical suite, supply the earlier
+manifest with `--manifest` after extracting it using
+`git show 5a3716b:tools/benchmark_cases.tsv > target/measurements/old-cases.tsv`.
 Use `--bench` or `--bench-small` for a human-readable single run.
 
-## Numerical checks
+## Historical numerical checks
 
 All six [NIST StRD regression fixtures](../crates/linearspan-bench/src/nist.rs)
 met their dataset-specific thresholds. Each entry is the lowest coefficient
@@ -108,7 +151,7 @@ routines. Selected relative errors follow.
 | 100-row sparse Cholesky | Solution | 4.49e-15 | 1e-12 |
 | 100-row Jacobi-PCG | True residual | 3.27e-13 | 1e-10 |
 
-## Single-core sensitivity
+## Historical single-core sensitivity
 
 Each cell gives the median faer / LinearSpan ratio and observed range over
 five runs. Both operands and output use the layouts in the timing harness.
@@ -133,7 +176,7 @@ The full symmetric result includes the cost of mirroring the triangle.
 | GEMM 32x32 (reuse) | 1.137 (1.136–1.145) | 1.066 (1.062–1.075) |
 | SYRK 32x32 (reuse, full sym) | 1.396 (1.253–1.626) | 1.210 (1.194–1.214) |
 
-## Full suite
+## Historical full suite
 
 Each paired row uses the same requested thread count. Owned and warmed
 buffers are separate. A direct sparse factorization and an iterative solve

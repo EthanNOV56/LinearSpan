@@ -1,4 +1,4 @@
-//! 4-regime `--release` benchmark suite comparing `linearspan` against `faer 0.23`.
+//! 4-regime `--release` benchmark suite comparing `linearspan` against `faer 0.23`, AMD and independent Rust references.
 //!
 //! Regimes:
 //! 1. Small-batch (`8x8`, `16x16`, `32x32` Cholesky, `SmallQr`, GEMM/SYRK)
@@ -12,58 +12,27 @@
 )]
 
 use std::hint::black_box;
-use std::time::Instant;
 
+use crate::data::{
+    col_to_faer_mat, gen_col, gen_dense, gen_dense_row_major, gen_invertible, gen_spd,
+    gen_symmetric, ls_to_faer,
+};
+use crate::{
+    qr_cases::QrCase,
+    timing::{Timing, measure, pair},
+    timing_checks,
+};
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor as faer_llt;
 use faer::linalg::matmul::triangular::{self as faer_tri, BlockStructure};
 use faer::linalg::matmul::{self as faer_matmul};
 use faer::linalg::qr::no_pivoting::factor as faer_qr_factor;
 use faer::linalg::qr::no_pivoting::solve as faer_qr_solve;
-use faer::linalg::solvers::{Solve, SolveLstsq};
+use faer::linalg::solvers::SolveLstsq;
 use faer::{Accum, Side};
 use linearspan::{
-    BandedCholesky, Cholesky, Col, ColPivQr, Lu, Mat, Par, SmallQr, SparseCholesky, SymEig,
-    ThinSvd, Workspace, amd_order_csc, banded_spd_trace_ainv_b_with_workspace, blas,
-    solve_spd_cg_into,
+    Cholesky, Col, ColPivQr, Lu, Mat, Par, SmallQr, SymEig, ThinSvd, Workspace, blas,
 };
-
-use crate::data::{
-    build_grid_laplacian_2d, build_hp_filter_bands, build_hp_filter_faer_sparse, col_to_faer_mat,
-    gen_col, gen_dense, gen_dense_row_major, gen_invertible, gen_spd, gen_symmetric, ls_to_faer,
-};
-
-#[derive(Clone, Copy)]
-pub(crate) struct Timing {
-    pub(crate) median_ns: f64,
-    pub(crate) min_ns: f64,
-}
-
-pub(crate) fn measure<F: FnMut() -> Result<(), String>>(
-    warmup: usize,
-    samples: usize,
-    inner_iters: usize,
-    mut f: F,
-) -> Result<Timing, String> {
-    for _ in 0..warmup {
-        for _ in 0..inner_iters {
-            f()?;
-        }
-    }
-    let mut vals = Vec::with_capacity(samples);
-    for _ in 0..samples {
-        let t0 = Instant::now();
-        for _ in 0..inner_iters {
-            f()?;
-        }
-        let dt = t0.elapsed().as_nanos() as f64 / (inner_iters as f64);
-        vals.push(dt);
-    }
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let median_ns = vals[vals.len() / 2];
-    let min_ns = vals[0];
-    Ok(Timing { median_ns, min_ns })
-}
 
 fn fmt_time(ns: f64) -> String {
     if ns < 1_000.0 {
@@ -78,71 +47,110 @@ fn fmt_time(ns: f64) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct Table {
-    tsv_suite: Option<&'static str>,
+pub(crate) enum Baseline {
+    Faer,
+    PentaLdl,
+    GridPcg,
+    Amd,
+}
+
+impl Baseline {
+    fn id(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Faer => ("faer", "0.23.2"),
+            Self::PentaLdl => ("penta-ldl-proxy", "1"),
+            Self::GridPcg => ("jacobi-pcg-proxy", "1"),
+            Self::Amd => ("amd+strict", "0.2.2"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Table {
+    pub(crate) tsv_suite: Option<&'static str>,
     regime: u8,
     threads: usize,
 }
 
+const HEADER: &str = concat!(
+    "suite\tregime\tthreads_requested\tworkload\tcomparable\tls_median_ns\tls_min_ns\t",
+    "baseline_median_ns\tbaseline_min_ns\tbaseline\trole\tbaseline_version\tvalidation\t",
+    "warmup_samples\tinner_iters\tls_elapsed_ns\tbaseline_elapsed_ns"
+);
+
 impl Table {
-    fn tsv_row(self, suite: &str, label: &str, ls: Option<Timing>, faer: Option<Timing>) {
-        let times = |t: Option<Timing>| {
-            t.map_or_else(
-                || "\t".to_owned(),
-                |t| format!("{}\t{}", t.median_ns, t.min_ns),
-            )
+    fn tsv_row(
+        self,
+        suite: &str,
+        label: &str,
+        ls: Option<&Timing>,
+        other: &Timing,
+        reference: Baseline,
+    ) {
+        let (id, version) = reference.id();
+        let (times, raw, role) = match ls {
+            Some(t) => (
+                format!("{}\t{}", t.median_ns, t.min_ns),
+                t.raw(),
+                "required",
+            ),
+            None => ("\t".to_owned(), String::new(), "observation"),
         };
         println!(
-            "{suite}\t{}\t{}\t{label}\t{}\t{}\t{}",
+            "{suite}\t{}\t{}\t{label}\t{}\t{times}\t{}\t{}\t{id}\t{role}\t{version}\tpass\t{}\t{}\t{raw}\t{}",
             self.regime,
             self.threads,
-            ls.is_some() && faer.is_some(),
-            times(ls),
-            times(faer)
+            ls.is_some(),
+            other.median_ns,
+            other.min_ns,
+            other.warmups,
+            other.inner,
+            other.raw(),
         );
     }
 
-    fn row(self, label: &str, ls: Timing, faer_t: Option<Timing>, flops: Option<f64>) {
-        if let Some(suite) = self.tsv_suite {
-            return self.tsv_row(suite, label, Some(ls), faer_t);
-        }
-        let ls_gflops = flops
-            .map(|fl| format!("{:6.2} GF/s", fl / ls.median_ns))
-            .unwrap_or_else(|| "          -".to_owned());
-        if let Some(ft) = faer_t {
-            let ratio = ft.median_ns / ls.median_ns;
-            let f_gflops = flops
-                .map(|fl| format!("{:6.2} GF/s", fl / ft.median_ns))
-                .unwrap_or_else(|| "          -".to_owned());
-            println!(
-                "{:<38} | {:>10} ({:>10}) {:>11} | {:>10} ({:>10}) {:>11} | {:>6.2}x",
-                label,
-                fmt_time(ls.median_ns),
-                fmt_time(ls.min_ns),
-                ls_gflops,
-                fmt_time(ft.median_ns),
-                fmt_time(ft.min_ns),
-                f_gflops,
-                ratio
-            );
-        } else {
-            println!(
-                "{:<38} | {:>10} ({:>10}) {:>11} | {:>33} |       -",
-                label,
-                fmt_time(ls.median_ns),
-                fmt_time(ls.min_ns),
-                ls_gflops,
-                "-"
-            );
-        }
+    pub(crate) fn row(self, label: &str, ls: Timing, other: Timing, flops: Option<f64>) {
+        self.comparison(label, ls, other, flops, Baseline::Faer);
     }
 
-    fn faer_only(self, label: &str, timing: Timing) {
+    pub(crate) fn comparison(
+        self,
+        label: &str,
+        ls: Timing,
+        other: Timing,
+        flops: Option<f64>,
+        baseline: Baseline,
+    ) {
         if let Some(suite) = self.tsv_suite {
-            return self.tsv_row(suite, label, None, Some(timing));
+            return self.tsv_row(suite, label, Some(&ls), &other, baseline);
+        }
+        let rate = |t: &Timing| {
+            flops.map_or_else(
+                || "          -".to_string(),
+                |fl| format!("{:6.2} GF/s", fl / t.median_ns),
+            )
+        };
+        println!(
+            "{:<48} | {:>10} ({:>10}) {:>11} | {:>10} ({:>10}) {:>11} | {:>6.2}x | {} {}",
+            label,
+            fmt_time(ls.median_ns),
+            fmt_time(ls.min_ns),
+            rate(&ls),
+            fmt_time(other.median_ns),
+            fmt_time(other.min_ns),
+            rate(&other),
+            other.median_ns / ls.median_ns,
+            baseline.id().0,
+            baseline.id().1,
+        );
+    }
+
+    pub(crate) fn faer_only(self, label: &str, timing: Timing) {
+        if let Some(suite) = self.tsv_suite {
+            return self.tsv_row(suite, label, None, &timing, Baseline::Faer);
         }
         println!(
-            "{:<38} | {:>35} | {:>10} ({:>10}) {:>11} |       -",
+            "{:<48} | {:>35} | {:>10} ({:>10}) {:>11} |       - | faer 0.23.2",
             label,
             "-",
             fmt_time(timing.median_ns),
@@ -151,17 +159,75 @@ impl Table {
         );
     }
 
-    fn header(self, title: &str) {
+    pub(crate) fn header(self, title: &str) {
         if self.tsv_suite.is_some() {
             return;
         }
         println!("\n=== {title} ===");
         println!(
-            "{:<38} | {:<34} | {:<34} | {:>7}",
-            "Workload", "linearspan med (min) GFLOP/s", "faer 0.23 med (min) GFLOP/s", "faer/ls"
+            "{:<48} | {:<35} | {:<35} | {:>7} | Reference",
+            "Workload", "linearspan med (min) GFLOP/s", "reference med (min) GFLOP/s", "ref/ls"
         );
-        println!("{}", "-".repeat(122));
+        println!("{}", "-".repeat(152));
     }
+}
+
+fn measure_qr(
+    table: Table,
+    base: &Mat<f64>,
+    par: Par,
+    tag: &str,
+    samples: usize,
+    flops: f64,
+) -> Result<(), String> {
+    let (m, p) = base.shape();
+    let shape = if m == p {
+        format!("N={p}")
+    } else {
+        "50kx20".to_owned()
+    };
+    let suffix = if m == p {
+        String::new()
+    } else {
+        format!(" ({tag})")
+    };
+    for kind in QrCase::ALL {
+        let (a, f) = kind.prepare(base, par)?;
+        let (ls, other) = pair(
+            1,
+            samples,
+            1,
+            || {
+                let qr = ColPivQr::factor_with_par(a.as_ref(), par).map_err(|e| e.to_string())?;
+                black_box(&qr);
+                Ok(())
+            },
+            || {
+                if kind == QrCase::Ordered {
+                    black_box(f.qr());
+                } else {
+                    black_box(f.col_piv_qr());
+                }
+                Ok(())
+            },
+        )?;
+        let label = match kind {
+            QrCase::Adaptive => format!("ColPivQr {shape} vs faer cpqr{suffix}"),
+            QrCase::Forced => format!("Forced CPQR {shape} rank p-1{suffix}"),
+            QrCase::Ordered => format!("Ordered QR {shape} full rank{suffix}"),
+        };
+        table.row(&label, ls, other, (kind != QrCase::Forced).then_some(flops));
+        if kind == QrCase::Adaptive {
+            // The original random design has its own diagnostic. The new
+            // ordered pair uses a distinct input with a certified path.
+            let observation = measure(1, samples, 1, || {
+                black_box(f.qr());
+                Ok(())
+            })?;
+            table.faer_only(&format!("Unpivoted QR {shape}{suffix}"), observation);
+        }
+    }
+    Ok(())
 }
 
 fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
@@ -176,16 +242,6 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
         // Zero-alloc in-place Cholesky
         let mut work_ls = a_src.clone();
         let mut ws = Workspace::new();
-        let t_ls = measure(2, 9, inner, || {
-            work_ls
-                .as_mut()
-                .copy_from(a_src.as_ref())
-                .map_err(|e| format!("{e}"))?;
-            Cholesky::factor_in_place(work_ls.as_mut(), Par::Seq, &mut ws)
-                .map_err(|e| format!("{e}"))?;
-            black_box(&work_ls);
-            Ok(())
-        })?;
 
         let mut work_f = a_f_src.clone();
         let mut mem = MemBuffer::new(faer_llt::cholesky_in_place_scratch::<f64>(
@@ -193,43 +249,66 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
             faer::Par::Seq,
             faer::Spec::default(),
         ));
-        let t_f = measure(2, 9, inner, || {
-            work_f.copy_from(&a_f_src);
-            faer_llt::cholesky_in_place(
-                work_f.as_mut(),
-                Default::default(),
-                faer::Par::Seq,
-                MemStack::new(&mut mem),
-                faer::Spec::default(),
-            )
-            .map_err(|e| format!("{e:?}"))?;
-            black_box(&work_f);
-            Ok(())
-        })?;
+        let (t_ls, t_f) = pair(
+            2,
+            9,
+            inner,
+            || {
+                work_ls
+                    .as_mut()
+                    .copy_from(a_src.as_ref())
+                    .map_err(|e| format!("{e}"))?;
+                Cholesky::factor_in_place(work_ls.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| format!("{e}"))?;
+                black_box(&work_ls);
+                Ok(())
+            },
+            || {
+                work_f.copy_from(&a_f_src);
+                faer_llt::cholesky_in_place(
+                    work_f.as_mut(),
+                    Default::default(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut mem),
+                    faer::Spec::default(),
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                black_box(&work_f);
+                Ok(())
+            },
+        )?;
+        timing_checks::cholesky_in_place(a_src.as_ref(), work_ls.as_ref(), work_f.as_ref())?;
         let flops = (n * n * n) as f64 / 3.0;
         table.row(
             &format!("Cholesky in-place {n}x{n} (reuse)"),
             t_ls,
-            Some(t_f),
+            t_f,
             Some(flops),
         );
 
         // High-level allocating Cholesky::factor vs Mat::llt
-        let t_ls_hi = measure(2, 7, inner, || {
-            let f =
-                Cholesky::factor_with_par(a_src.as_ref(), Par::Seq).map_err(|e| format!("{e}"))?;
-            black_box(&f);
-            Ok(())
-        })?;
-        let t_f_hi = measure(2, 7, inner, || {
-            let f = a_f_src.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
-            black_box(&f);
-            Ok(())
-        })?;
+
+        let (t_ls_hi, t_f_hi) = pair(
+            2,
+            7,
+            inner,
+            || {
+                let f = Cholesky::factor_with_par(a_src.as_ref(), Par::Seq)
+                    .map_err(|e| format!("{e}"))?;
+                black_box(&f);
+                Ok(())
+            },
+            || {
+                let f = a_f_src.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
+                black_box(&f);
+                Ok(())
+            },
+        )?;
+        timing_checks::cholesky(a_src.as_ref(), &a_f_src, Par::Seq)?;
         table.row(
             &format!("Cholesky factor {n}x{n} (owned)"),
             t_ls_hi,
-            Some(t_f_hi),
+            t_f_hi,
             Some(flops),
         );
     }
@@ -240,12 +319,6 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
         let y = gen_col(m, 151 + p as u64);
         let mut out = Col::<f64>::zeros(p);
         let mut ws = Workspace::new();
-        let t_ls = measure(2, 9, inner, || {
-            SmallQr::solve_ls_into(x.as_ref(), y.as_ref(), 1.0e-12, out.as_mut(), &mut ws)
-                .map_err(|e| format!("{e}"))?;
-            black_box(&out);
-            Ok(())
-        })?;
 
         let x_f = ls_to_faer(x.as_ref());
         let y_f = col_to_faer_mat(y.as_slice());
@@ -263,61 +336,68 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
         let req_sol =
             faer_qr_solve::solve_lstsq_in_place_scratch::<f64>(m, p, bs, 1, faer::Par::Seq);
         let mut mem = MemBuffer::new(req_fac.or(req_sol));
-        let t_f = measure(2, 9, inner, || {
-            qr_buf.copy_from(&x_f);
-            rhs_buf.copy_from(&y_f);
-            faer_qr_factor::qr_in_place(
-                qr_buf.as_mut(),
-                coeff.as_mut(),
-                faer::Par::Seq,
-                MemStack::new(&mut mem),
-                faer::Spec::default(),
-            );
-            let r_view = qr_buf.as_ref().subrows(0, p);
-            faer_qr_solve::solve_lstsq_in_place(
-                qr_buf.as_ref(),
-                coeff.as_ref(),
-                r_view,
-                rhs_buf.as_mut(),
-                faer::Par::Seq,
-                MemStack::new(&mut mem),
-            );
-            black_box(&rhs_buf);
-            Ok(())
-        })?;
-        // Check the actual in-place solutions outside the timed loops.
-        for j in 0..p {
-            let expected = rhs_buf[(j, 0)];
-            if !out[j].is_finite()
-                || !expected.is_finite()
-                || (out[j] - expected).abs() > 1e-12 * (1.0 + expected.abs())
-            {
-                return Err(format!("SmallQr {m}x{p} solution mismatch at {j}"));
-            }
-        }
+        let (t_ls, t_f) = pair(
+            2,
+            9,
+            inner,
+            || {
+                SmallQr::solve_ls_into(x.as_ref(), y.as_ref(), 1.0e-12, out.as_mut(), &mut ws)
+                    .map_err(|e| format!("{e}"))?;
+                black_box(&out);
+                Ok(())
+            },
+            || {
+                qr_buf.copy_from(&x_f);
+                rhs_buf.copy_from(&y_f);
+                faer_qr_factor::qr_in_place(
+                    qr_buf.as_mut(),
+                    coeff.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut mem),
+                    faer::Spec::default(),
+                );
+                let r_view = qr_buf.as_ref().subrows(0, p);
+                faer_qr_solve::solve_lstsq_in_place(
+                    qr_buf.as_ref(),
+                    coeff.as_ref(),
+                    r_view,
+                    rhs_buf.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut mem),
+                );
+                black_box(&rhs_buf);
+                Ok(())
+            },
+        )?;
+        timing_checks::small_qr(x.as_ref(), &y, &x_f, &y_f, out.as_slice(), &rhs_buf)?;
         table.row(
             &format!("SmallQr factor+solve {m}x{p} (reuse)"),
             t_ls,
-            Some(t_f),
+            t_f,
             None,
         );
 
-        let t_ls_hi = measure(2, 7, inner, || {
-            let sol = SmallQr::factor(x.as_ref(), 1.0e-12)
-                .and_then(|qr| qr.solve_ls(y.as_ref()))
-                .map_err(|e| format!("{e}"))?;
-            black_box(&sol);
-            Ok(())
-        })?;
-        let t_f_hi = measure(2, 7, inner, || {
-            let sol = x_f.qr().solve_lstsq(&y_f);
-            black_box(&sol);
-            Ok(())
-        })?;
+        let (t_ls_hi, t_f_hi) = pair(
+            2,
+            7,
+            inner,
+            || {
+                let sol = SmallQr::factor(x.as_ref(), 1.0e-12)
+                    .and_then(|qr| qr.solve_ls(y.as_ref()))
+                    .map_err(|e| format!("{e}"))?;
+                black_box(&sol);
+                Ok(())
+            },
+            || {
+                let sol = x_f.qr().solve_lstsq(&y_f);
+                black_box(&sol);
+                Ok(())
+            },
+        )?;
         table.row(
             &format!("SmallQr factor+solve {m}x{p} (owned)"),
             t_ls_hi,
-            Some(t_f_hi),
+            t_f_hi,
             None,
         );
     }
@@ -328,67 +408,80 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
         let b = gen_dense(n, n, 201 + n as u64);
         let mut c = Mat::<f64>::zeros(n, n);
         let mut ws = Workspace::new();
-        let t_ls_gemm = measure(2, 9, inner, || {
-            blas::gemm_into(
-                0.0,
-                c.as_mut(),
-                1.0,
-                a.as_ref(),
-                b.as_ref(),
-                Par::Seq,
-                &mut ws,
-            )
-            .map_err(|e| format!("{e}"))?;
-            black_box(&c);
-            Ok(())
-        })?;
+
         let a_f = ls_to_faer(a.as_ref());
         let b_f = ls_to_faer(b.as_ref());
         let mut c_f = faer::Mat::<f64>::zeros(n, n);
-        let t_f_gemm = measure(2, 9, inner, || {
-            faer_matmul::matmul(&mut c_f, Accum::Replace, &a_f, &b_f, 1.0, faer::Par::Seq);
-            black_box(&c_f);
-            Ok(())
-        })?;
+        let (t_ls_gemm, t_f_gemm) = pair(
+            2,
+            9,
+            inner,
+            || {
+                blas::gemm_into(
+                    0.0,
+                    c.as_mut(),
+                    1.0,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .map_err(|e| format!("{e}"))?;
+                black_box(&c);
+                Ok(())
+            },
+            || {
+                faer_matmul::matmul(&mut c_f, Accum::Replace, &a_f, &b_f, 1.0, faer::Par::Seq);
+                black_box(&c_f);
+                Ok(())
+            },
+        )?;
+        timing_checks::product("GEMM", c.as_ref(), c_f.as_ref(), false)?;
         let gemm_flops = 2.0 * (n * n * n) as f64;
         table.row(
             &format!("GEMM {n}x{n} (reuse)"),
             t_ls_gemm,
-            Some(t_f_gemm),
+            t_f_gemm,
             Some(gemm_flops),
         );
 
-        let t_ls_syrk = measure(2, 9, inner, || {
-            blas::syrk_into(0.0, c.as_mut(), 1.0, a.as_ref(), Par::Seq, &mut ws)
-                .map_err(|e| format!("{e}"))?;
-            black_box(&c);
-            Ok(())
-        })?;
-        let t_f_syrk = measure(2, 9, inner, || {
-            faer_tri::matmul(
-                &mut c_f,
-                BlockStructure::TriangularLower,
-                Accum::Replace,
-                &a_f,
-                BlockStructure::Rectangular,
-                a_f.transpose(),
-                BlockStructure::Rectangular,
-                1.0,
-                faer::Par::Seq,
-            );
-            for j in 0..n {
-                for i in (j + 1)..n {
-                    c_f[(j, i)] = c_f[(i, j)];
+        let (t_ls_syrk, t_f_syrk) = pair(
+            2,
+            9,
+            inner,
+            || {
+                blas::syrk_into(0.0, c.as_mut(), 1.0, a.as_ref(), Par::Seq, &mut ws)
+                    .map_err(|e| format!("{e}"))?;
+                black_box(&c);
+                Ok(())
+            },
+            || {
+                faer_tri::matmul(
+                    &mut c_f,
+                    BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    &a_f,
+                    BlockStructure::Rectangular,
+                    a_f.transpose(),
+                    BlockStructure::Rectangular,
+                    1.0,
+                    faer::Par::Seq,
+                );
+                for j in 0..n {
+                    for i in (j + 1)..n {
+                        c_f[(j, i)] = c_f[(i, j)];
+                    }
                 }
-            }
-            black_box(&c_f);
-            Ok(())
-        })?;
+                black_box(&c_f);
+                Ok(())
+            },
+        )?;
+        timing_checks::product("SYRK", c.as_ref(), c_f.as_ref(), true)?;
         let syrk_flops = (n * n * n) as f64;
         table.row(
             &format!("SYRK {n}x{n} (reuse, full sym)"),
             t_ls_syrk,
-            Some(t_f_syrk),
+            t_f_syrk,
             Some(syrk_flops),
         );
     }
@@ -416,103 +509,96 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
         let gram_flops = (m * p * p) as f64;
 
         // gram_xtx
-        let t_ls = measure(2, 7, 3, || {
-            blas::gram_xtx_into(g_ls.as_mut(), x.as_ref(), par_ls, &mut ws)
-                .map_err(|e| format!("{e}"))?;
-            black_box(&g_ls);
-            Ok(())
-        })?;
-        let t_f = measure(2, 7, 3, || {
-            faer_tri::matmul(
-                &mut g_f,
-                BlockStructure::TriangularLower,
-                Accum::Replace,
-                x_f.transpose(),
-                BlockStructure::Rectangular,
-                &x_f,
-                BlockStructure::Rectangular,
-                1.0,
-                par_f,
-            );
-            for j in 0..p {
-                for i in (j + 1)..p {
-                    g_f[(j, i)] = g_f[(i, j)];
+
+        let (t_ls, t_f) = pair(
+            2,
+            7,
+            3,
+            || {
+                blas::gram_xtx_into(g_ls.as_mut(), x.as_ref(), par_ls, &mut ws)
+                    .map_err(|e| format!("{e}"))?;
+                black_box(&g_ls);
+                Ok(())
+            },
+            || {
+                faer_tri::matmul(
+                    &mut g_f,
+                    BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    x_f.transpose(),
+                    BlockStructure::Rectangular,
+                    &x_f,
+                    BlockStructure::Rectangular,
+                    1.0,
+                    par_f,
+                );
+                for j in 0..p {
+                    for i in (j + 1)..p {
+                        g_f[(j, i)] = g_f[(i, j)];
+                    }
                 }
-            }
-            black_box(&g_f);
-            Ok(())
-        })?;
+                black_box(&g_f);
+                Ok(())
+            },
+        )?;
+        timing_checks::product("X^T X", g_ls.as_ref(), g_f.as_ref(), true)?;
         table.row(
             &format!("gram_xtx 50kx20 ({tag})"),
             t_ls,
-            Some(t_f),
+            t_f,
             Some(gram_flops),
         );
 
         // gram_xtwx fused vs faer materialized WX + X^T(WX)
-        let t_ls_w = measure(2, 7, 3, || {
-            blas::gram_xtwx_into(g_ls.as_mut(), x.as_ref(), w.as_slice(), par_ls, &mut ws)
-                .map_err(|e| format!("{e}"))?;
-            black_box(&g_ls);
-            Ok(())
-        })?;
+
         let mut wx_f = faer::Mat::<f64>::zeros(m, p);
-        let t_f_w = measure(2, 7, 3, || {
-            for j in 0..p {
-                for i in 0..m {
-                    wx_f[(i, j)] = w[i] * x_f[(i, j)];
+        let (t_ls_w, t_f_w) = pair(
+            2,
+            7,
+            3,
+            || {
+                blas::gram_xtwx_into(g_ls.as_mut(), x.as_ref(), w.as_slice(), par_ls, &mut ws)
+                    .map_err(|e| format!("{e}"))?;
+                black_box(&g_ls);
+                Ok(())
+            },
+            || {
+                for j in 0..p {
+                    for i in 0..m {
+                        wx_f[(i, j)] = w[i] * x_f[(i, j)];
+                    }
                 }
-            }
-            faer_tri::matmul(
-                &mut g_f,
-                BlockStructure::TriangularLower,
-                Accum::Replace,
-                x_f.transpose(),
-                BlockStructure::Rectangular,
-                &wx_f,
-                BlockStructure::Rectangular,
-                1.0,
-                par_f,
-            );
-            for j in 0..p {
-                for i in (j + 1)..p {
-                    g_f[(j, i)] = g_f[(i, j)];
+                faer_tri::matmul(
+                    &mut g_f,
+                    BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    x_f.transpose(),
+                    BlockStructure::Rectangular,
+                    &wx_f,
+                    BlockStructure::Rectangular,
+                    1.0,
+                    par_f,
+                );
+                for j in 0..p {
+                    for i in (j + 1)..p {
+                        g_f[(j, i)] = g_f[(i, j)];
+                    }
                 }
-            }
-            black_box(&g_f);
-            Ok(())
-        })?;
+                black_box(&g_f);
+                Ok(())
+            },
+        )?;
+        timing_checks::product("X^T W X", g_ls.as_ref(), g_f.as_ref(), true)?;
         table.row(
             &format!("gram_xtwx 50kx20 fused ({tag})"),
             t_ls_w,
-            Some(t_f_w),
+            t_f_w,
             Some(gram_flops),
         );
 
-        // 50,000 x 20 ColPivQr vs faer col_piv_qr and faer qr
+        // Adaptive, pivoted and original-order designs have distinct rows.
         let qr_flops = 2.0 * (m * p * p) as f64 - (2.0 / 3.0) * (p * p * p) as f64;
-        let t_ls_qr = measure(1, 5, 1, || {
-            let qr = ColPivQr::factor_with_par(x.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-            black_box(&qr);
-            Ok(())
-        })?;
-        let t_f_cpqr = measure(1, 5, 1, || {
-            let qr = x_f.col_piv_qr();
-            black_box(&qr);
-            Ok(())
-        })?;
-        let t_f_qr = measure(1, 5, 1, || {
-            let qr = x_f.qr();
-            black_box(&qr);
-            Ok(())
-        })?;
-        table.row(
-            &format!("ColPivQr 50kx20 vs faer cpqr ({tag})"),
-            t_ls_qr,
-            Some(t_f_cpqr),
-            Some(qr_flops),
-        );
-        table.faer_only(&format!("Unpivoted QR 50kx20 ({tag})"), t_f_qr);
+        measure_qr(table, &x, par_ls, tag, 5, qr_flops)?;
 
         // 252 x 1000 native row-major SYRK (A A^T)
         let r_m = 252;
@@ -525,38 +611,49 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
         let a_f_rm = faer::MatRef::from_row_major_slice(rm_slice, r_m, r_k);
         let mut c_f_rm_buf = vec![0.0_f64; r_m * r_m];
 
-        let t_ls_rm = measure(2, 7, 2, || {
-            blas::syrk_into(0.0, c_rm.as_mut(), 1.0, a_rm.as_ref(), par_ls, &mut ws)
-                .map_err(|e| format!("{e}"))?;
-            black_box(&c_rm);
-            Ok(())
-        })?;
-        let t_f_rm = measure(2, 7, 2, || {
-            let mut c_view = faer::MatMut::from_row_major_slice_mut(&mut c_f_rm_buf, r_m, r_m);
-            faer_tri::matmul(
-                c_view.as_mut(),
-                BlockStructure::TriangularLower,
-                Accum::Replace,
-                a_f_rm,
-                BlockStructure::Rectangular,
-                a_f_rm.transpose(),
-                BlockStructure::Rectangular,
-                1.0,
-                par_f,
-            );
-            for j in 0..r_m {
-                for i in (j + 1)..r_m {
-                    c_view[(j, i)] = c_view[(i, j)];
+        let (t_ls_rm, t_f_rm) = pair(
+            2,
+            7,
+            2,
+            || {
+                blas::syrk_into(0.0, c_rm.as_mut(), 1.0, a_rm.as_ref(), par_ls, &mut ws)
+                    .map_err(|e| format!("{e}"))?;
+                black_box(&c_rm);
+                Ok(())
+            },
+            || {
+                let mut c_view = faer::MatMut::from_row_major_slice_mut(&mut c_f_rm_buf, r_m, r_m);
+                faer_tri::matmul(
+                    c_view.as_mut(),
+                    BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    a_f_rm,
+                    BlockStructure::Rectangular,
+                    a_f_rm.transpose(),
+                    BlockStructure::Rectangular,
+                    1.0,
+                    par_f,
+                );
+                for j in 0..r_m {
+                    for i in (j + 1)..r_m {
+                        c_view[(j, i)] = c_view[(i, j)];
+                    }
                 }
-            }
-            black_box(&c_view);
-            Ok(())
-        })?;
+                black_box(&c_view);
+                Ok(())
+            },
+        )?;
+        timing_checks::product(
+            "A A^T",
+            c_rm.as_ref(),
+            faer::MatRef::from_row_major_slice(&c_f_rm_buf, r_m, r_m),
+            true,
+        )?;
         let syrk_rm_flops = (r_m * r_m * r_k) as f64;
         table.row(
             &format!("SYRK 252x1000 row-major ({tag})"),
             t_ls_rm,
-            Some(t_f_rm),
+            t_f_rm,
             Some(syrk_rm_flops),
         );
     }
@@ -596,269 +693,139 @@ fn bench_regime_3_medium_large_dense(mut table: Table) -> Result<(), String> {
             let mut c_ls = Mat::<f64>::zeros(n, n);
             let mut ws = Workspace::new();
             let mut c_f = faer::Mat::<f64>::zeros(n, n);
-            let t_ls = measure(1, samples_fast, inner_fast, || {
-                blas::gemm_into(
-                    0.0,
-                    c_ls.as_mut(),
-                    1.0,
-                    a.as_ref(),
-                    b.as_ref(),
-                    par_ls,
-                    &mut ws,
-                )
-                .map_err(|e| format!("{e}"))?;
-                black_box(&c_ls);
-                Ok(())
-            })?;
-            let t_f = measure(1, samples_fast, inner_fast, || {
-                faer_matmul::matmul(&mut c_f, Accum::Replace, &a_f, &b_f, 1.0, par_f);
-                black_box(&c_f);
-                Ok(())
-            })?;
+
+            let (t_ls, t_f) = pair(
+                1,
+                samples_fast,
+                inner_fast,
+                || {
+                    blas::gemm_into(
+                        0.0,
+                        c_ls.as_mut(),
+                        1.0,
+                        a.as_ref(),
+                        b.as_ref(),
+                        par_ls,
+                        &mut ws,
+                    )
+                    .map_err(|e| format!("{e}"))?;
+                    black_box(&c_ls);
+                    Ok(())
+                },
+                || {
+                    faer_matmul::matmul(&mut c_f, Accum::Replace, &a_f, &b_f, 1.0, par_f);
+                    black_box(&c_f);
+                    Ok(())
+                },
+            )?;
+            timing_checks::product("GEMM", c_ls.as_ref(), c_f.as_ref(), false)?;
             table.row(
                 &format!("GEMM N={n}"),
                 t_ls,
-                Some(t_f),
+                t_f,
                 Some(2.0 * (n * n * n) as f64),
             );
 
             // Cholesky
-            let t_ls = measure(1, samples_fast, inner_fast, || {
-                let f =
-                    Cholesky::factor_with_par(spd.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-                black_box(&f);
-                Ok(())
-            })?;
-            let t_f = measure(1, samples_fast, inner_fast, || {
-                let f = spd_f.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
-                black_box(&f);
-                Ok(())
-            })?;
+
+            let (t_ls, t_f) = pair(
+                1,
+                samples_fast,
+                inner_fast,
+                || {
+                    let f = Cholesky::factor_with_par(spd.as_ref(), par_ls)
+                        .map_err(|e| format!("{e}"))?;
+                    black_box(&f);
+                    Ok(())
+                },
+                || {
+                    let f = spd_f.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
+                    black_box(&f);
+                    Ok(())
+                },
+            )?;
+            timing_checks::cholesky(spd.as_ref(), &spd_f, par_ls)?;
             table.row(
                 &format!("Cholesky N={n}"),
                 t_ls,
-                Some(t_f),
+                t_f,
                 Some((n * n * n) as f64 / 3.0),
             );
 
             // LU
-            let t_ls = measure(1, samples_fast, inner_fast, || {
-                let f = Lu::factor_with_par(inv_m.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-                black_box(&f);
-                Ok(())
-            })?;
-            let t_f = measure(1, samples_fast, inner_fast, || {
-                let f = inv_f.partial_piv_lu();
-                black_box(&f);
-                Ok(())
-            })?;
+
+            let (t_ls, t_f) = pair(
+                1,
+                samples_fast,
+                inner_fast,
+                || {
+                    let f =
+                        Lu::factor_with_par(inv_m.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
+                    black_box(&f);
+                    Ok(())
+                },
+                || {
+                    let f = inv_f.partial_piv_lu();
+                    black_box(&f);
+                    Ok(())
+                },
+            )?;
+            timing_checks::lu(inv_m.as_ref(), &inv_f, par_ls)?;
             table.row(
                 &format!("LU N={n}"),
                 t_ls,
-                Some(t_f),
+                t_f,
                 Some(2.0 * (n * n * n) as f64 / 3.0),
             );
 
-            // ColPivQr (compare against both faer col_piv_qr and unpivoted qr)
+            // Include the rank screen and any pivoted restart in the timed call.
             let qr_flops = (4.0 / 3.0) * (n * n * n) as f64;
-            let t_ls_qr = measure(1, samples_slow, 1, || {
-                let f =
-                    ColPivQr::factor_with_par(a.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-                black_box(&f);
-                Ok(())
-            })?;
-            let t_f_cpqr = measure(1, samples_slow, 1, || {
-                let f = a_f.col_piv_qr();
-                black_box(&f);
-                Ok(())
-            })?;
-            let t_f_qr = measure(1, samples_slow, 1, || {
-                let f = a_f.qr();
-                black_box(&f);
-                Ok(())
-            })?;
-            table.row(
-                &format!("ColPivQr N={n} vs faer cpqr"),
-                t_ls_qr,
-                Some(t_f_cpqr),
-                Some(qr_flops),
-            );
-            table.faer_only(&format!("Unpivoted QR N={n}"), t_f_qr);
+            measure_qr(table, &a, par_ls, tag, samples_slow, qr_flops)?;
 
             // SymEig (Cuppen D&C for n >= 128)
-            let t_ls_ev = measure(1, samples_slow, 1, || {
-                let e =
-                    SymEig::factor_with_par(sym.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-                black_box(&e);
-                Ok(())
-            })?;
-            let t_f_ev = measure(1, samples_slow, 1, || {
-                let e = sym_f
-                    .self_adjoint_eigen(Side::Lower)
-                    .map_err(|e| format!("{e:?}"))?;
-                black_box(&e);
-                Ok(())
-            })?;
-            table.row(&format!("SymEig N={n}"), t_ls_ev, Some(t_f_ev), None);
+
+            let (t_ls_ev, t_f_ev) = pair(
+                1,
+                samples_slow,
+                1,
+                || {
+                    let e = SymEig::factor_with_par(sym.as_ref(), par_ls)
+                        .map_err(|e| format!("{e}"))?;
+                    black_box(&e);
+                    Ok(())
+                },
+                || {
+                    let e = sym_f
+                        .self_adjoint_eigen(Side::Lower)
+                        .map_err(|e| format!("{e:?}"))?;
+                    black_box(&e);
+                    Ok(())
+                },
+            )?;
+            timing_checks::symeig(sym.as_ref(), &sym_f, par_ls)?;
+            table.row(&format!("SymEig N={n}"), t_ls_ev, t_f_ev, None);
 
             // ThinSvd (Bidiagonal D&C for n >= 128)
-            let t_ls_svd = measure(1, samples_slow, 1, || {
-                let s = ThinSvd::factor_thin_with_par(a.as_ref(), par_ls)
-                    .map_err(|e| format!("{e}"))?;
-                black_box(&s);
-                Ok(())
-            })?;
-            let t_f_svd = measure(1, samples_slow, 1, || {
-                let s = a_f.thin_svd().map_err(|e| format!("{e:?}"))?;
-                black_box(&s);
-                Ok(())
-            })?;
-            table.row(&format!("ThinSvd N={n}"), t_ls_svd, Some(t_f_svd), None);
+
+            let (t_ls_svd, t_f_svd) = pair(
+                1,
+                samples_slow,
+                1,
+                || {
+                    let s = ThinSvd::factor_thin_with_par(a.as_ref(), par_ls)
+                        .map_err(|e| format!("{e}"))?;
+                    black_box(&s);
+                    Ok(())
+                },
+                || {
+                    let s = a_f.thin_svd().map_err(|e| format!("{e:?}"))?;
+                    black_box(&s);
+                    Ok(())
+                },
+            )?;
+            timing_checks::thin_svd(a.as_ref(), &a_f, par_ls)?;
+            table.row(&format!("ThinSvd N={n}"), t_ls_svd, t_f_svd, None);
         }
-    }
-    Ok(())
-}
-
-fn bench_regime_4_sparse_and_banded(table: Table) -> Result<(), String> {
-    table.header("Regime 4: Sparse & Banded SPD (Par::Seq)");
-    faer::set_global_parallelism(faer::Par::Seq);
-
-    // 4a. HP filter n = 100,000, b = 2 (pentadiagonal SPD): BandedCholesky + solve + Takahashi trace
-    let n_hp = 100_000;
-    let lambda = 1600.0;
-    let (d0, d1, d2) = build_hp_filter_bands(n_hp, lambda);
-    let rhs_hp = gen_col(n_hp, 900);
-    let rhs_hp_f = col_to_faer_mat(rhs_hp.as_slice());
-    let hp_faer_sp = build_hp_filter_faer_sparse(n_hp, lambda)?;
-
-    let t_ls_hp_fac = measure(1, 7, 1, || {
-        let bc = BandedCholesky::factor(&[&d0, &d1, &d2]).map_err(|e| format!("{e}"))?;
-        let x_hp_out = bc.solve(rhs_hp.as_slice()).map_err(|e| format!("{e}"))?;
-        black_box(&x_hp_out);
-        Ok(())
-    })?;
-    let t_f_hp_sp = measure(1, 7, 1, || {
-        let chol = hp_faer_sp
-            .sp_cholesky(Side::Lower)
-            .map_err(|e| format!("{e:?}"))?;
-        let sol = chol.solve(&rhs_hp_f);
-        black_box(&sol);
-        Ok(())
-    })?;
-    table.row("HP n=100k b=2 BandedChol+solve", t_ls_hp_fac, None, None);
-    table.faer_only("HP n=100k CSC SparseChol+solve", t_f_hp_sp);
-
-    let bc_hp = BandedCholesky::factor(&[&d0, &d1, &d2]).map_err(|e| format!("{e}"))?;
-    let ones = vec![1.0_f64; n_hp];
-    let z1 = vec![0.0_f64; n_hp - 1];
-    let z2 = vec![0.0_f64; n_hp - 2];
-    let mut scratch = Workspace::new();
-    let t_ls_taka = measure(1, 7, 1, || {
-        let tr = banded_spd_trace_ainv_b_with_workspace(&bc_hp, &[&ones, &z1, &z2], &mut scratch)
-            .map_err(|e| format!("{e}"))?;
-        black_box(tr);
-        Ok(())
-    })?;
-    table.row(
-        "HP n=100k b=2 Takahashi trace(A^-1) (reuse)",
-        t_ls_taka,
-        None,
-        None,
-    );
-
-    // 4b. 50x50 2D grid Laplacian (n = 2,500, diag_shift = 0.01): AMD + SparseCholesky & PCG vs faer sp_cholesky
-    let grid = 50;
-    let n_grid = grid * grid;
-    let (csc_ls, csc_f) = build_grid_laplacian_2d(grid, 0.01)?;
-    let rhs_g = gen_col(n_grid, 950);
-    let rhs_g_f = col_to_faer_mat(rhs_g.as_slice());
-
-    let t_ls_amd = measure(1, 7, 1, || {
-        let ord = amd_order_csc(csc_ls.as_view()).map_err(|e| format!("{e}"))?;
-        black_box(&ord);
-        Ok(())
-    })?;
-    table.row("2D Grid 50x50 AMD ordering only", t_ls_amd, None, None);
-
-    let t_ls_spchol = measure(1, 7, 1, || {
-        let chol = SparseCholesky::factor(&csc_ls).map_err(|e| format!("{e}"))?;
-        let sol = chol.solve(rhs_g.as_slice()).map_err(|e| format!("{e}"))?;
-        black_box(&sol);
-        Ok(())
-    })?;
-    let t_f_spchol = measure(1, 7, 1, || {
-        let chol = csc_f
-            .sp_cholesky(Side::Lower)
-            .map_err(|e| format!("{e:?}"))?;
-        let sol = chol.solve(&rhs_g_f);
-        black_box(&sol);
-        Ok(())
-    })?;
-    table.row(
-        "2D Grid 50x50 SparseChol+solve",
-        t_ls_spchol,
-        Some(t_f_spchol),
-        None,
-    );
-
-    // Solve-only comparison (reusing pre-factored SparseCholesky vs faer Llt)
-    let chol_ls = SparseCholesky::factor(&csc_ls).map_err(|e| format!("{e}"))?;
-    let chol_f = csc_f
-        .sp_cholesky(Side::Lower)
-        .map_err(|e| format!("{e:?}"))?;
-    let mut sol_ls = vec![0.0_f64; n_grid];
-    let mut work_ls = vec![0.0_f64; n_grid];
-    let t_ls_solve = measure(2, 9, 20, || {
-        chol_ls
-            .solve_into(rhs_g.as_slice(), &mut sol_ls, &mut work_ls)
-            .map_err(|e| format!("{e}"))?;
-        black_box(&sol_ls);
-        Ok(())
-    })?;
-    let mut sol = rhs_g_f.clone();
-    let t_f_solve = measure(2, 9, 20, || {
-        sol.copy_from(&rhs_g_f);
-        chol_f.solve_in_place(&mut sol);
-        black_box(&sol);
-        Ok(())
-    })?;
-    table.row(
-        "2D Grid 50x50 SparseChol solve only",
-        t_ls_solve,
-        Some(t_f_solve),
-        None,
-    );
-
-    // Jacobi-PCG (reuse warm scratch) on 50x50 grid
-    let mut x_pcg = vec![0.0_f64; n_grid];
-    let mut last_iters = 0usize;
-    let t_ls_pcg = measure(1, 7, 1, || {
-        x_pcg.fill(0.0);
-        last_iters = solve_spd_cg_into(
-            csc_ls.as_view(),
-            rhs_g.as_slice(),
-            &mut x_pcg,
-            1.0e-10,
-            2_000,
-            &mut scratch,
-        )
-        .map_err(|e| format!("{e}"))?;
-        black_box(&x_pcg);
-        Ok(())
-    })?;
-    table.row(
-        &format!("2D Grid 50x50 Jacobi-PCG ({last_iters} it)"),
-        t_ls_pcg,
-        None,
-        None,
-    );
-
-    if table.tsv_suite.is_none() {
-        println!(
-            "  [Grid 50x50 stats: n={n_grid}, nnz(A)={}, nnz(L_ls)={}]",
-            csc_ls.nnz(),
-            chol_ls.nnz_l()
-        );
     }
     Ok(())
 }
@@ -889,13 +856,9 @@ pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
         threads: 1,
     };
     if tsv {
-        println!(
-            "suite\tregime\tthreads_requested\tworkload\tcomparable\tls_median_ns\tls_min_ns\tfaer_median_ns\tfaer_min_ns"
-        );
+        println!("{HEADER}");
     } else {
-        println!(
-            "LinearSpan vs faer 0.23 Benchmark Suite (ratios = faer_time / linearspan_time; >1.00x = linearspan faster)"
-        );
+        println!("Reference median divided by LinearSpan median. Ratios over 1 favor LinearSpan.");
     }
     bench_regime_1_small_batch(table)?;
     if small_only {
@@ -909,5 +872,5 @@ pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
     }
     bench_regime_2_tall_skinny_and_row_major(Table { regime: 2, ..table })?;
     bench_regime_3_medium_large_dense(Table { regime: 3, ..table })?;
-    bench_regime_4_sparse_and_banded(Table { regime: 4, ..table })
+    crate::sparse_bench::run(Table { regime: 4, ..table })
 }

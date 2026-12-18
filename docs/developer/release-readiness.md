@@ -49,8 +49,8 @@ passing tests on the release revision and measurements for its hot paths.
 ## Performance decision
 
 Start with [the release harness](../../crates/linearspan-bench/src/bench.rs).
-It times selected faer comparisons and reports some operations without a
-baseline. Keep third-party comparisons in `linearspan-bench`. For handwritten kernels,
+It times paired faer, AMD and local reference cases and labels one-sided
+observations separately. See the [measurement protocol](../benchmarks.md). Keep third-party comparisons in `linearspan-bench`. For handwritten kernels,
 use versioned, equivalent local baselines with documented provenance. Compare
 the same inputs, layouts, outputs, accuracy, validation, thread budgets and
 allocation policies. Verify outputs outside timing. Split owned and warmed
@@ -61,7 +61,7 @@ calls, and include any required conversions in end-to-end timings.
 | Small batches | Retain the 1.5–3× target against faer 0.23 and current caller routines. Include 10,000 solves at 20×5, 32×16 QR, and Cholesky and SymEig at 32 and 128. Target 2–5× for direct small BLAS-3 kernels. |
 | Tall and row-major | Target 1.1–2× on 50,000×20 Gram, weighted Gram and QR, and 252×1,000 row-major SYRK. Measure `AAᵀ` and the caller's `BᵀB` plus diagonal separately. Require less memory than materializing `WX`. |
 | Dense | Beat faer 0.23 on GEMM, Cholesky, LU, pivoted QR, SymEig and thin SVD at 128, 256, 512 and 1,024. Aim for 105% or more of faer throughput on large matrices. Separate unpivoted QR from pivoted QR. |
-| Sparse and banded | Compare 50×50 grid factor-and-solve and reused solves with faer. Add matched baselines for Jacobi-PCG, AMD, the 100,000-row bandwidth-2 HP solve and Takahashi trace. A general CSC solve cannot establish a banded or iterative speedup. |
+| Sparse and banded | Compare 50×50 grid factor-and-solve and reused solves with faer. Check AMD ordering plus symbolic fill and compare Jacobi-PCG, the 100,000-row bandwidth-2 HP solve and both Takahashi traces against their local references. Establish equivalence to caller workloads separately. A general CSC solve cannot establish a banded or iterative speedup. |
 
 Use unrounded `baseline median / LinearSpan median` per workload. A speedup
 requires a ratio **greater than 1**. Track the higher engineering targets
@@ -89,9 +89,10 @@ sample counts, medians, variability, allocation counts and peak memory in the
    extreme finite scales, scalar and SIMD parity over tails and strides, bitwise
    symmetry and identical results at one and multiple threads. Extend the four
    `zero_alloc_*` suites to require **zero allocations per warmed iteration**
-   for each hot path. Test factorization separately from reuse. Address missing
-   reusable factorization paths for `ColPivQr`, `ThinSvd` and `SymEig`. Check PCG and Takahashi trace with
-   the same preallocated `Workspace`.
+   for each hot path. Test factorization separately from reuse. Exercise `ColPivQrBuffer`,
+   `ThinSvdBuffer` and `SymEigBuffer` under both `Par::Seq` and a warmed
+   `Par::with_batch`. Check PCG and Takahashi trace with a preallocated
+   `Workspace`.
 3. **Repository checks.** Run the following sequentially with four build jobs.
    Verify isolated default, scalar, dense-only, sparse-only, Rayon and Serde
    builds as well. Review `--bench` rows against the targets above.

@@ -22,6 +22,9 @@ HEADER = ("suite regime threads_requested workload comparable ls_median_ns "
 VERSIONED_HEADER = HEADER[:7] + (
     "baseline_median_ns baseline_min_ns baseline role baseline_version validation"
 ).split()
+SAMPLED_HEADER = VERSIONED_HEADER + (
+    "warmup_samples inner_iters ls_elapsed_ns baseline_elapsed_ns"
+).split()
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,7 @@ class Measurement:
     role: str
     version: str | None
     ratio: float | None
+    plan: tuple[int, int, int] | None = None
 
 
 def read_manifest(path):
@@ -65,6 +69,34 @@ def timing(mid, low):
     return mid
 
 
+def check_samples(values):
+    """Validate both published summaries against chronological integer totals."""
+    warmups, inner, left, right = values[8:]
+    if not re.fullmatch(r"[0-9]+", warmups) or not re.fullmatch(r"[1-9][0-9]*", inner):
+        raise ValueError("invalid warmup count or inner loop count")
+    iterations = int(inner)
+    counts = set()
+    for raw, (mid, low) in ((left, values[:2]), (right, values[2:4])):
+        if mid == low == "":
+            if raw:
+                raise ValueError("unexpected samples for missing side")
+            continue
+        if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", raw):
+            raise ValueError("invalid elapsed nanoseconds")
+        try:
+            samples = [float(int(x)) / iterations for x in raw.split(",")]
+        except OverflowError as exc:
+            raise ValueError("elapsed time or loop count out of range") from exc
+        if not all(math.isfinite(x) and x > 0.0 for x in samples):
+            raise ValueError("non-finite or zero sample")
+        if median(samples) != float(mid) or min(samples) != float(low):
+            raise ValueError("reported timing disagrees with samples")
+        counts.add(len(samples))
+    if len(counts) != 1:
+        raise ValueError("unequal sample counts")
+    return int(warmups), iterations, counts.pop()
+
+
 def parse_row(row, versioned, expected, versions):
     regime, threads, name, comparable, *values = row
     ls, baseline_time = timing(*values[:2]), timing(*values[2:4])
@@ -73,8 +105,9 @@ def parse_row(row, versioned, expected, versions):
     side = "baseline" if ls is None else "ls" if baseline_time is None else "paired"
     if comparable != str(side == "paired").lower():
         raise ValueError("comparable flag conflicts with timings")
+    plan = check_samples(values) if len(values) == 12 else None
     if versioned:
-        baseline, role, version, validation = values[4:]
+        baseline, role, version, validation = values[4:8]
         if validation != "pass":
             raise ValueError(f"{name}: validation did not pass")
         if not version.strip() or (version == "-") != (side == "ls"):
@@ -96,7 +129,7 @@ def parse_row(row, versioned, expected, versions):
     ratio = baseline_time / ls if side == "paired" and expected_role == "required" else None
     if ratio is not None and not (ratio > 0 and math.isfinite(ratio)):
         raise ValueError("invalid timing ratio")
-    return key, Measurement(side, expected_role, version, ratio)
+    return key, Measurement(side, expected_role, version, ratio, plan)
 
 
 def read_run(path, cases):
@@ -106,7 +139,7 @@ def read_run(path, cases):
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter="\t", strict=True)
         header = next(reader, None)
-        if header not in (HEADER, VERSIONED_HEADER):
+        if header not in (HEADER, VERSIONED_HEADER, SAMPLED_HEADER):
             raise ValueError(f"{path}: empty file or incorrect TSV header")
         for row in reader:
             try:
@@ -115,7 +148,7 @@ def read_run(path, cases):
                 if row[0] not in cases or (suite is not None and suite != row[0]):
                     raise ValueError("mixed or unknown suites")
                 suite = row[0]
-                key, measurement = parse_row(row[1:], header == VERSIONED_HEADER,
+                key, measurement = parse_row(row[1:], header != HEADER,
                                              cases[suite], versions)
                 if key in rows:
                     raise ValueError(f"duplicate {key}")
@@ -150,6 +183,8 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST):
                 raise ValueError(f"{path}: inconsistent suites")
             if any(row.version != tables[0][key].version for key, row in rows.items()):
                 raise ValueError(f"{path}: inconsistent baseline versions or TSV formats")
+            if any(row.plan != tables[0][key].plan for key, row in rows.items()):
+                raise ValueError(f"{path}: inconsistent sample plans or TSV formats")
         else:
             first_suite = suite
         tables.append(rows)

@@ -7,17 +7,23 @@
 //! - `--bench-kkt`: KKT symbolic ordering timings and strict factor storage
 //! - `cargo run --release -p linearspan-bench -- --bench-small`: small-batch timings only
 //! - `cargo run --release -p linearspan-bench -- --bench`: full 4-regime `--release` benchmark suite
-//! - `--bench-tsv` / `--bench-small-tsv`: raw nanoseconds, blank missing sides, no ratios
+//! - `--bench-tsv` / `--bench-small-tsv`: validated timings with per-sample nanoseconds
 //! - `cargo run --release -p linearspan-bench -- --all`: run both `--oracles` and `--bench`
 
 #![forbid(unsafe_code)]
 
 mod bench;
 mod data;
+mod grid_reference;
+mod hp_reference;
 mod kkt;
 mod nist;
 mod oracles;
+mod qr_cases;
 mod scipy;
+mod sparse_bench;
+mod timing;
+mod timing_checks;
 
 use std::env;
 use std::process::ExitCode;
@@ -80,9 +86,9 @@ fn print_usage() {
     );
     println!("  --bench-kkt           Compare order and strict symbolic counts against AMD 0.2.2");
     println!("  --bench-small       : Small-batch timing comparison vs faer 0.23");
-    println!("  --bench             : Full 4-regime timing & GFLOP/s comparison vs faer 0.23");
+    println!("  --bench             : Full timings with faer, AMD and native references");
     println!(
-        "  --bench-tsv / --bench-small-tsv : Raw median/min ns, blank missing sides, no ratios"
+        "  --bench-tsv / --bench-small-tsv : Paired timings, reference versions and raw samples"
     );
     println!("  --all               : Run --oracles followed by --bench");
 }
