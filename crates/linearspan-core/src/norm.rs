@@ -336,7 +336,8 @@ fn exact_short_squares(values: &[f64]) -> Option<f64> {
     // exponent is at least low. Replay outside the unscaled range.
     let high = bits >> 52;
     let low = (!neg >> 52) & 0x7ff;
-    let zeros = u64::from(bits.trailing_zeros().min(52));
+    // Include the implicit leading bit to bound the count by 52.
+    let zeros = u64::from((bits | (1 << 52)).trailing_zeros());
     if low <= LO_THRESH.to_bits() >> 52
         || high >= HI_THRESH.to_bits() >> 52
         || zeros + low < high + 30
@@ -346,14 +347,21 @@ fn exact_short_squares(values: &[f64]) -> Option<f64> {
     // In units of 2^(low - 1023 - 52 + zeros), every magnitude is
     // an integer < 2^(53 - zeros + high - low) <= 2^23. The sum of
     // at most 64 squared integers fits in 52 bits, in any order.
-    let (groups, tail) = values.as_chunks::<4>();
-    let mut sums = [0.; 4];
-    for group in groups {
-        for k in 0..4 {
-            sums[k] += group[k] * group[k];
+    // Reuse the eight-term blocks and balance each pair of lanes
+    // before adding to the running sum. Partial sums remain exact.
+    let mut sums = [0.; 2];
+    for block in blocks {
+        for (k, sum) in sums.iter_mut().enumerate() {
+            let [a, b, c, d] = [block[k], block[k + 2], block[k + 4], block[k + 6]];
+            *sum += (a * a + b * b) + (c * c + d * d);
         }
     }
-    let sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    let (pairs, tail) = rest.as_chunks::<2>();
+    for &[a, b] in pairs {
+        sums[0] += a * a;
+        sums[1] += b * b;
+    }
+    let sum = sums[0] + sums[1];
     Some(tail.iter().fold(sum, |sum, &x| sum + x * x))
 }
 
@@ -698,6 +706,29 @@ mod tests {
                     assert_eq!(sq.to_bits(), (sum + comp).to_bits());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn exact_squares_keep_both_lanes_and_every_short_tail() {
+        // Include powers of two with no stored fraction bits. The
+        // implicit one limits the shared shift to 52 places.
+        for n in 8..=64 {
+            let scale = pow2_f64(-299);
+            let mut a = [scale; 64];
+            a[n - 1] = -0.0;
+            let expected = (n - 1) as f64 * pow2_f64(-598);
+            assert_eq!(super::exact_short_squares(&a[..n]), Some(expected));
+
+            let mut sum = 0_u64;
+            for (i, slot) in a[..n].iter_mut().enumerate() {
+                let digit = (1 << 23) - 1 - i as u64;
+                *slot = digit as f64 * if i % 2 == 0 { scale } else { -scale };
+                sum += digit * digit;
+            }
+            let expected = sum as f64 * pow2_f64(-598);
+            assert_eq!(super::exact_short_squares(&a[..n]), Some(expected));
+            assert_eq!(l2_norm(&a[..n]).to_bits(), expected.sqrt().to_bits());
         }
     }
 
