@@ -45,6 +45,20 @@
   - **Wave 2 (`carbon-high`, before MVP closeout):** Divide-and-Conquer bidiagonal SVD (secular equation solver + deflation + Gu–Eisenstat orthogonality) dispatched automatically for $\min(m, n) \ge 128$, differentially verified against Wave 1 QR and SciPy/LAPACK.
 - `ThinSvd::factor_thin_into` and `ThinSvdBuffer` retain both bases and the work arrays across changes of numerical rank on the same shape, including transposed and QR-reduced designs.
 - **Operations:** `factor_thin`, `factor_thin_with_par`, `u()`, `v()`, `singular_values()` (non-increasing $\ge 0$), `rank(tol)`, `condition_number()`, `solve_ls(b, tol)` (min-$\ell_2$-norm), `pinv(tol)` (Moore–Penrose).
+- StatOxide regressions with noisy, nearly dependent predictors may opt into
+  `ThinSvd::solve_ls_refined_into(a, b, tol, out, par, buf, ws)`. Factor the
+  same original design used to check the residual. For an $m \times n$ design
+  and $k$ responses, `b` and `out` have shapes $(m,k)$ and $(n,k)$. Start
+  with the minimum-norm solution. Retain it for wide matrices or when either
+  the caller's or the default tolerance discards any column direction.
+  For full column rank, try at most four corrections per response using
+  $V\Sigma^{-2}V^\top A^\top (b-Ax)$, without materializing a Gram matrix.
+  Use the actual rounded candidate and accept only a decrease in the squared
+  residual above the rounding uncertainty. If the correction cannot be
+  evaluated safely, keep the last accepted answer. Initial factorization and
+  solve errors remain errors. The factor buffer and workspace are reusable
+  across different ranks at fixed shape. This operation does not promise
+  accurate coefficients when perturbations in the input dominate.
 - **Callers:** 12 `so-*` crates, `alfars-risk/src/styles/pure_portfolios.rs`.
 
 ### 1.5 Symmetric & Generalized Symmetric-Definite EVD (`symeig.rs`)

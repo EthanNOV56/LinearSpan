@@ -124,6 +124,20 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
         let mut ws_svd = Workspace::new();
         ColPivQr::factor_into(zero.as_ref(), None, Par::Seq, &mut qr, &mut ws_qr).unwrap();
         ThinSvd::factor_thin_into(zero.as_ref(), Par::Seq, &mut svd, &mut ws_svd).unwrap();
+        let mut ws_fit = Workspace::new();
+        let mut fit_buf = ThinSvdBuffer::default();
+        let rhs = Mat::from_fn(m, 2, |i, j| ((3 * i + j) % 17) as f64);
+        let mut fit = Mat::zeros(n, 2);
+        ThinSvd::solve_ls_refined_into(
+            zero.as_ref(),
+            rhs.as_ref(),
+            None,
+            fit.as_mut(),
+            Par::Seq,
+            &mut fit_buf,
+            &mut ws_fit,
+        )
+        .unwrap();
         for panel in [&dense, &rank_one, &zero] {
             let before = snapshot();
             let a = panel.as_ref();
@@ -137,6 +151,17 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
             let f = ThinSvd::factor_thin_into(a, Par::Seq, &mut svd, &mut ws_svd).unwrap();
             assert_eq!(snapshot(), before, "SVD {m}x{n}");
             assert!(f.singular_values().iter().all(|v| v.is_finite()));
+            ThinSvd::solve_ls_refined_into(
+                a,
+                rhs.as_ref(),
+                None,
+                fit.as_mut(),
+                Par::Seq,
+                &mut fit_buf,
+                &mut ws_fit,
+            )
+            .unwrap();
+            assert_eq!(snapshot(), before, "refined SVD fit {m}x{n}");
         }
     }
 
@@ -525,6 +550,8 @@ fn check_parallel_factor_batch() -> linearspan_core::Result<(AllocSnapshot, Allo
     let mut eig = SymEigBuffer::default();
     let mut svd = ThinSvdBuffer::default();
     let mut work = Mat::zeros(n, n);
+    let rhs = Mat::from_fn(n, 1, |i, _| (i % 17) as f64);
+    let mut fit = Mat::zeros(n, 1);
     let mut perm = vec![0; n];
 
     // Store bit patterns rather than comparing floating-point values so
@@ -556,6 +583,16 @@ fn check_parallel_factor_batch() -> linearspan_core::Result<(AllocSnapshot, Allo
             bits.extend(perm.iter().map(|&i| i as u64));
             bits.extend(e.eigenvalues().iter().map(|x| x.to_bits()));
             bits.extend(s.singular_values().iter().map(|x| x.to_bits()));
+            ThinSvd::solve_ls_refined_into(
+                src,
+                rhs.as_ref(),
+                None,
+                fit.as_mut(),
+                p,
+                &mut svd,
+                &mut ws,
+            )?;
+            bits.extend((0..n).map(|i| fit[(i, 0)].to_bits()));
             Ok(())
         };
     let mut expected = Vec::new();

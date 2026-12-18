@@ -25,6 +25,7 @@ mod secular;
 pub use buffer::ThinSvdBuffer;
 mod qr_iter;
 mod range;
+mod refine;
 
 pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
 pub(crate) use qr_iter::bidiag_svd_qr;
@@ -298,12 +299,20 @@ impl ThinSvd {
         &self,
         b: MatRef<'_, f64>,
         tol: Option<f64>,
-        mut out: MatMut<'_, f64>,
+        out: MatMut<'_, f64>,
         _par: Par,
         ws: &mut Workspace,
     ) -> Result<()> {
-        let m = self.nrows;
-        let n = self.ncols;
+        Self::check_ls_buffers(self.nrows, self.ncols, b, &out)?;
+        self.solve_ls_validated(b, self.rank(tol)?, out, ws)
+    }
+
+    fn check_ls_buffers(
+        m: usize,
+        n: usize,
+        b: MatRef<'_, f64>,
+        out: &MatMut<'_, f64>,
+    ) -> Result<()> {
         let nrhs = b.ncols();
         if b.nrows() != m {
             return Err(Error::DimensionMismatch {
@@ -326,8 +335,30 @@ impl ThinSvd {
                 actual: out.ncols(),
             });
         }
-        validate_finite_mat_named("b", b)?;
-        let r = self.rank(tol)?;
+        validate_finite_mat_named("b", b)
+    }
+
+    fn ls_workspace_bytes(&self) -> Result<usize> {
+        let b_bytes = Workspace::bytes_for::<f64>(self.nrows)?;
+        let y_bytes = Workspace::bytes_for::<f64>(self.s.len())?;
+        let x_bytes = Workspace::bytes_for::<f64>(self.ncols)?;
+        b_bytes
+            .checked_add(y_bytes)
+            .and_then(|acc| acc.checked_add(x_bytes))
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })
+    }
+
+    fn solve_ls_validated(
+        &self,
+        b: MatRef<'_, f64>,
+        r: usize,
+        mut out: MatMut<'_, f64>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let (m, n, nrhs) = (self.nrows, self.ncols, b.ncols());
         if nrhs == 0 {
             return Ok(());
         }
@@ -337,16 +368,7 @@ impl ThinSvd {
         }
 
         let k = self.s.len();
-        let b_bytes = Workspace::bytes_for::<f64>(m)?;
-        let y_bytes = Workspace::bytes_for::<f64>(k)?;
-        let x_bytes = Workspace::bytes_for::<f64>(n)?;
-        let need_bytes = b_bytes
-            .checked_add(y_bytes)
-            .and_then(|acc| acc.checked_add(x_bytes))
-            .ok_or(Error::AllocationFailed {
-                bytes: usize::MAX,
-                align: 64,
-            })?;
+        let need_bytes = self.ls_workspace_bytes()?;
         let frame = ws.try_scope(need_bytes)?;
         let (b_buf, f1) = frame.try_alloc::<f64>(m)?;
         let (y_buf, f2) = f1.try_alloc::<f64>(k)?;

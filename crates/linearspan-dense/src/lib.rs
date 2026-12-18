@@ -48,6 +48,24 @@ pub(crate) const fn pow2_f64(exp: i32) -> f64 {
     f64::from_bits(((1023 + exp) as u64) << 52)
 }
 
+// QR and SVD refinement both require products that can be accumulated
+// without rounding. A product of two binary64 values has up to 106 bits.
+// If its leading bit lies below 2^-969, the low limb might lose bits below
+// 2^-1074. Abandon the optional correction in that case or on overflow.
+#[inline]
+fn add_exact_product(sum: &mut linearspan_core::ExactAccumulator, a: f64, b: f64) -> Option<()> {
+    if a == 0.0 || b == 0.0 {
+        return Some(());
+    }
+    let (hi, lo) = linearspan_core::two_prod(a, b);
+    if !hi.is_finite() || !lo.is_finite() || hi.abs() < pow2_f64(-969) {
+        return None;
+    }
+    sum.add(hi);
+    sum.add(lo);
+    Some(())
+}
+
 pub(crate) use linearspan_core::norm::{pow2_exponent as ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Compute an optimal power-of-two shift for an equilibrated RHS whose nonzero binary exponents

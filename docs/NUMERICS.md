@@ -156,6 +156,45 @@ requires every coordinate of $A^\top r$ to vanish exactly. Compare solver
 coefficients both to the certificate and to the last rational fit. Input
 and solver errors can partially cancel.
 
+### A correction when the observation noise dominates
+
+Let $z=(-1,0,1)^\top$, $h=2^{-32}$, $A=[\mathbf{1},\mathbf{1}+hz]$
+and $b=A(3,-1)^\top+(1,-2,1)^\top$. Both columns are orthogonal to
+the noise. The least-squares solution is exactly $(3,-1)^\top$.
+The best squared residual is 6. Perturbing the coefficients by
+$(1,-1)^\top$ adds only $2h^2$ to that value, too little to change
+the rounded sum. A test comparing two binary64 costs can miss a
+whole unit of coefficient error.
+
+[Refined SVD](../crates/linearspan-dense/src/svd/refine.rs) starts from
+the usual solution. For full column rank the exact correction satisfies
+$A^\top A\,\delta=A^\top r$, where $r=b-Ax$. Compute the gradient from
+the input, then apply $V\Sigma^{-2}V^\top$ using the factor. Forming
+$A^\top A$ in binary64 would round away the $2h^2$ in its last diagonal.
+Keep a high and low part for both the residual and gradient. Accumulate
+each product with its FMA rounding error when both parts are representable.
+
+For a **rounded** candidate $x'$ calculate $t=Ax'-Ax$ directly. Accept the
+update only when the following difference is reliably positive.
+
+$$
+\|r\|^2-\|r-t\|^2 = 2r^\top t-t^\top t.
+$$
+
+The right side shrinks with the step. Its rounding uncertainty depends on
+$\sum_i (|r_i t_i|+t_i^2)$ instead of $\|r\|^2$. The implementation uses
+two-part values and a conservative margin of $64u^2$ times the corresponding
+high-part sum, with $u=2^{-53}$. It drops an optional step when product or
+scaling bounds cannot guarantee the precision needed. Four attempts bound
+the cost. A truncated or wide fit retains the original minimum-norm solution.
+
+The [regression](../crates/linearspan-dense/tests/spectral_regressions.rs)
+varies $h$ and the scales of different right-hand sides. The
+[rational checker](../tools/scipy_oracles.py) requires a nonincreasing
+exact squared residual and at least twelve coefficient digits against
+the exact minimum for all six rounded NIST designs. The decimal certificates
+remain a separate check.
+
 ## Weighted projections and zero-weight observations
 
 Let $x=(2^{1023},2^{-52})^\top$ and $W=\operatorname{diag}(0,2^{1022})$.

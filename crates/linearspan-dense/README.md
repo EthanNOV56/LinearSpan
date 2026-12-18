@@ -77,6 +77,42 @@ or `Cholesky::factor_in_place` in the loop. The token supports repeated
 calls with the same partition budget. Use `Par::Seq` for fits inside
 an existing outer parallel loop.
 
+## Fit nearly dependent columns with noisy observations
+
+Use `ThinSvd::solve_ls_refined_into` when coefficient accuracy justifies
+the extra residual and gradient evaluations. Pass all responses as
+columns. This call factors the design once and may take up to four
+corrections per response. If the design is wide or numerically deficient,
+it keeps the minimum-norm solution at the requested tolerance.
+
+```rust
+use linearspan_core::{MatRef, Mat, Par, Result, Workspace};
+use linearspan_dense::{ThinSvd, ThinSvdBuffer};
+
+fn main() -> Result<()> {
+    let h = 2.0_f64.powi(-32);
+    let a = [1., 1., 1., 1. - h, 1., 1. + h];
+    let b = [3. + h, 0., 3. - h];
+    let mut beta = Mat::zeros(2, 1);
+    let mut buf = ThinSvdBuffer::default();
+    let mut ws = Workspace::new();
+    ThinSvd::solve_ls_refined_into(
+        MatRef::from_col_major_slice(&a, 3, 2)?,
+        MatRef::from_col_major_slice(&b, 3, 1)?,
+        None, beta.as_mut(), Par::Seq, &mut buf, &mut ws,
+    )?;
+    // The observation noise [1, -2, 1] is orthogonal to both columns.
+    assert!((beta[(0, 0)] - 3.).abs() < 1e-11);
+    assert!((beta[(1, 0)] + 1.).abs() < 1e-11);
+    Ok(())
+}
+```
+
+This check concerns the supplied binary64 matrix. When constructing a
+polynomial design, rounding the powers can already change the optimal
+coefficients. For an unchanged factor and many right-hand sides, use
+`ThinSvd::solve_ls_mat_into` to skip the extra passes over the design.
+
 For spectral analysis use `ThinSvd`, `SymEig`, `GenSymEig` or `RealSchur`.
 The `matrix_eq` module includes discrete Lyapunov and Sylvester solvers.
 The default `simd` and optional `rayon` features forward to BLAS.

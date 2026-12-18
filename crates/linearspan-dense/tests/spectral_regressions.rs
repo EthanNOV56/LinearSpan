@@ -1,8 +1,10 @@
 //! Public-path regressions for spectral bases, scaling and solves.
 
 use linearspan_blas::gemm;
-use linearspan_core::{Col, Error, Mat, MatRef, Par, Result, frobenius_norm};
-use linearspan_dense::{SymEig, ThinSvd};
+use linearspan_core::{
+    Col, Error, Mat, MatRef, Par, Result, Workspace, frobenius_norm, norm::scale_by_pow2_exp,
+};
+use linearspan_dense::{ColPivQr, SymEig, ThinSvd, ThinSvdBuffer};
 
 fn same_bits(a: MatRef<'_, f64>, b: MatRef<'_, f64>) {
     assert_eq!(a.shape(), b.shape());
@@ -214,4 +216,154 @@ fn extreme_null_projection_and_unrepresentable_components_are_distinct() {
         diag.solve_ls(Col::from_slice(&[8., tiny]).as_ref(), None),
         Err(Error::NumericalInstability { .. })
     ));
+}
+
+fn refined(a: MatRef<'_, f64>, b: MatRef<'_, f64>, tol: Option<f64>, par: Par) -> Result<Mat<f64>> {
+    let mut out = Mat::from_fn_row_major(a.ncols(), b.ncols(), |_, _| f64::NAN);
+    ThinSvd::solve_ls_refined_into(
+        a,
+        b,
+        tol,
+        out.as_mut(),
+        par,
+        &mut ThinSvdBuffer::default(),
+        &mut Workspace::new(),
+    )?;
+    Ok(out)
+}
+
+#[test]
+fn refined_svd_handles_equilibrated_polynomials_and_separate_rhs_scales() {
+    // The first RHS is Wampler1. Change the coefficients, global design
+    // scale and each RHS scale independently of the column equilibration.
+    let x = Mat::from_fn(21, 6, |i, j| (i as f64).powi(j as i32));
+    let qr = ColPivQr::factor_equilibrated(x.as_ref()).unwrap();
+    let exps = qr.col_scale_exponents();
+    let betas = [[1.0; 6], [0.5, -1.0, -2.0, 3.0, -0.5, 1.0], [0.0; 6]];
+    for (a_shift, b_shifts) in [
+        (0, [0, -1000, 0]),
+        (-970, [-1000, -5, 0]),
+        (980, [1000, 5, 0]),
+    ] {
+        let a = Mat::from_fn_row_major(21, 6, |i, j| {
+            scale_by_pow2_exp(x[(i, j)], a_shift - exps[j])
+        });
+        let b = Mat::from_fn(21, 3, |i, c| {
+            let y = (0..6).map(|j| x[(i, j)] * betas[c][j]).sum();
+            scale_by_pow2_exp(y, b_shifts[c])
+        });
+        let fit = refined(a.as_ref(), b.as_ref(), Some(0.0), Par::Seq).unwrap();
+        let other = refined(
+            a.to_col_major().as_ref(),
+            b.to_row_major().as_ref(),
+            None,
+            Par::Threads(4),
+        )
+        .unwrap();
+        same_bits(fit.as_ref(), other.as_ref());
+        for c in 0..b.ncols() {
+            for j in 0..6 {
+                let value = scale_by_pow2_exp(fit[(j, c)], a_shift - b_shifts[c] - exps[j]);
+                assert!(
+                    (value - betas[c][j]).abs() < 1e-12,
+                    "col {c}, j {j}, got {value}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn refined_svd_corrects_small_singular_modes_with_orthogonal_noise() {
+    // Aᵀ[1,-2,1] = 0 exactly, so the least-squares solution is (3,-1).
+    // For d=2^-32 the condition number is about 1e10. The last steps can
+    // improve coefficients while both squared residuals round to 6.
+    let z = [-1.0, 0.0, 1.0];
+    for e in [-16, -24, -32] {
+        let d = scale_by_pow2_exp(1.0, e);
+        let a = Mat::from_fn(3, 2, |i, j| if j == 0 { 1.0 } else { 1.0 + d * z[i] });
+        let b = Mat::from_fn(3, 1, |i, _| 2.0 - d * z[i] + [1.0, -2.0, 1.0][i]);
+        let fit = refined(a.as_ref(), b.as_ref(), None, Par::Seq).unwrap();
+        assert!((fit[(0, 0)] - 3.0).abs() < 1e-11);
+        assert!((fit[(1, 0)] + 1.0).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn refined_svd_preserves_wide_truncated_and_range_sensitive_solutions() {
+    let check = |a: Mat<f64>, b: Mat<f64>, tol| {
+        let factor = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+        let base = factor.solve_ls_mat(b.as_ref(), tol).unwrap();
+        let fit = refined(a.as_ref(), b.as_ref(), tol, Par::Seq).unwrap();
+        same_bits(base.as_ref(), fit.as_ref());
+    };
+    let a = Mat::from_row_major_slice(&[1., 2., 3., 1., 3., 5.], 3, 2).unwrap();
+    let b = Mat::from_fn(3, 1, |i, _| (i + 1) as f64);
+    check(a.clone(), b.clone(), Some(0.5));
+    check(
+        Mat::from_fn(2, 3, |i, j| a[(j, i)]),
+        Mat::identity(2, 2),
+        None,
+    );
+    check(Mat::from_fn(3, 2, |i, _| i as f64), b.clone(), None);
+    check(Mat::zeros(3, 2), b, None);
+    // A zero tolerance retains this near-null mode. Default rank deficiency
+    // still disallows refinement, and the requested tolerance must survive.
+    let tiny = scale_by_pow2_exp(1.0, -70);
+    check(
+        Mat::from_row_major_slice(&[1., 0., 0., tiny], 2, 2).unwrap(),
+        Mat::identity(2, 2),
+        Some(0.0),
+    );
+    let mixed = Mat::from_row_major_slice(&[1e300, f64::from_bits(1)], 2, 1).unwrap();
+    check(Mat::identity(2, 2), mixed, None);
+    check(Mat::identity(2, 2), Mat::zeros(2, 0), None);
+}
+
+#[test]
+fn refined_svd_propagates_input_and_ordinary_solve_errors() {
+    let a = Mat::identity(2, 2);
+    let b = Mat::identity(2, 1);
+    let bad = Mat::from_fn(2, 1, |_, _| f64::NAN);
+    for (design, rhs, tol) in [
+        (&a, &bad, None),
+        (&bad, &b, None),
+        (&a, &b, Some(f64::INFINITY)),
+    ] {
+        assert!(matches!(
+            refined(design.as_ref(), rhs.as_ref(), tol, Par::Seq),
+            Err(Error::NonFiniteInput { .. })
+        ));
+    }
+    assert!(matches!(
+        refined(a.as_ref(), b.as_ref(), Some(-1.0), Par::Seq),
+        Err(Error::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        refined(a.as_ref(), Mat::zeros(3, 1).as_ref(), None, Par::Seq),
+        Err(Error::DimensionMismatch { .. })
+    ));
+    for (m, n) in [(1, 1), (2, 2)] {
+        let mut out = Mat::zeros(m, n);
+        assert!(matches!(
+            ThinSvd::solve_ls_refined_into(
+                a.as_ref(),
+                b.as_ref(),
+                None,
+                out.as_mut(),
+                Par::Seq,
+                &mut ThinSvdBuffer::default(),
+                &mut Workspace::new(),
+            ),
+            Err(Error::DimensionMismatch { .. })
+        ));
+    }
+    for (v, w) in [(1e300, 1e-300), (1e-300, 1e300)] {
+        let a = Mat::from_fn(1, 1, |_, _| v);
+        let b = Mat::from_fn(1, 1, |_, _| w);
+        assert!(matches!(
+            refined(a.as_ref(), b.as_ref(), None, Par::Seq),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
 }

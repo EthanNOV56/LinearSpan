@@ -1,9 +1,9 @@
 //! One correction in equilibrated, pivoted coordinates for nearly consistent systems.
 
-use linearspan_core::{Error, ExactAccumulator, MatRef, Result, l2_norm, two_prod};
+use linearspan_core::{Error, ExactAccumulator, MatRef, Result, l2_norm};
 
 use super::{ColPivQr, default_rel_tol};
-use crate::{pow2_f64, scale_by_pow2_exp};
+use crate::{add_exact_product, scale_by_pow2_exp};
 
 impl ColPivQr {
     pub(super) fn refinement_len(&self) -> Result<usize> {
@@ -52,18 +52,7 @@ impl ColPivQr {
                 let mut sum = ExactAccumulator::new();
                 sum.add(scale_by_pow2_exp(b[(i, col)], shift));
                 for (&value, &j) in x.iter().zip(&self.col_perm) {
-                    let entry = a[(i, j)];
-                    if value == 0.0 || entry == 0.0 {
-                        continue;
-                    }
-                    let (hi, lo) = two_prod(-entry, value);
-                    // A product can carry 106 significant bits. Conservatively
-                    // skip if its least significant bit might lie below 2^-1074.
-                    if !hi.is_finite() || !lo.is_finite() || hi.abs() < pow2_f64(-969) {
-                        return None;
-                    }
-                    sum.add(hi);
-                    sum.add(lo);
+                    add_exact_product(&mut sum, -a[(i, j)], value)?;
                 }
                 *dst = sum.finalize_checked()?;
             }
