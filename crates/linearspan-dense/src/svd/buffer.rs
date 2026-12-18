@@ -269,6 +269,35 @@ fn transpose_lower_bidiagonal(a: MatRef<'_, f64>) -> bool {
         && (0..n).all(|j| (0..j).chain(j + 2..n).all(|i| a[(i, j)] == 0.0))
 }
 
+// Certify that l2_norm would leave a short column unchanged. Use
+// the same rounded squares, with at most d = ceil(m/8) + 2 additions
+// along any path. For u = EPSILON/2, a result within (12-d)u of one
+// puts the exact sum of those squares within 12.01u. This also proves
+// the peak is ordinary, so l2_norm uses the unscaled squares. Its
+// compensated sum has error < 0.01u before final rounding. Even with
+// rounding of both that sum and its square root, the norm differs
+// from one by less than 8u. Non-finite values fail the comparison.
+#[inline]
+fn unit_column(col: &[f64]) -> bool {
+    if col.len() > crate::qr_small::SHORT_ROWS {
+        return false;
+    }
+    let (blocks, rest) = col.as_chunks::<8>();
+    let mut lanes = [0.; 8];
+    for (a, &x) in lanes.iter_mut().zip(rest) {
+        *a = x * x;
+    }
+    for block in blocks {
+        for i in 0..8 {
+            lanes[i] += block[i] * block[i];
+        }
+    }
+    let [a, b, c, d, e, f, g, h] = lanes;
+    let sum = ((a + b) + (c + d)) + ((e + f) + (g + h));
+    let depth = col.len().div_ceil(8) + 2;
+    (sum - 1.).abs() <= (12. - depth as f64) * (0.5 * f64::EPSILON)
+}
+
 // Long QR sweeps through a cluster of nearly equal values can accumulate
 // norm drift on just one basis. Correct only the affected columns. The
 // singular values were computed by the scalar chase, independently of
@@ -281,6 +310,9 @@ fn restore_unit_columns(q: &mut Mat<f64>) -> Result<()> {
             detail: "ThinSvd requires packed output columns".to_owned(),
         })?;
     for col in data.chunks_exact_mut(m) {
+        if unit_column(col) {
+            continue;
+        }
         let norm = linearspan_core::l2_norm(col);
         if norm == 0. || !norm.is_finite() {
             return Err(Error::NumericalInstability {
@@ -406,7 +438,10 @@ impl ThinSvdBuffer {
             let ordinary =
                 ordinary || (shift == 0 && crate::qr_small::ordinary_design(left.as_ref())?);
             super::bidiag::reduce_short(left.as_mut(), right.as_mut(), &mut f.s, e, ordinary)
-                .and_then(|()| {
+                .and_then(|complete| {
+                    if complete {
+                        return Ok(1);
+                    }
                     let rank = bidiagonal_rank(&f.s, e);
                     bidiag_svd_qr(
                         &mut f.s,
@@ -483,6 +518,27 @@ mod tests {
         }
         for (x, y) in got.singular_values().iter().zip(expected.singular_values()) {
             assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    #[test]
+    fn short_unit_column_guard_only_skips_unchanged_norms() {
+        let mut values = [0.; crate::qr_small::SHORT_ROWS];
+        for m in 1..=values.len() {
+            let col = &mut values[..m];
+            for i in -20..=20 {
+                col.fill((1. + f64::from(i) * f64::EPSILON / 2.) / (m as f64).sqrt());
+                if super::unit_column(col) {
+                    assert!((linearspan_core::l2_norm(col) - 1.).abs() <= 4. * f64::EPSILON);
+                }
+            }
+            col.fill(0.);
+            col[m - 1] = 1.;
+            assert!(super::unit_column(col));
+            for x in [f64::INFINITY, f64::NAN, f64::MAX, f64::from_bits(1)] {
+                col[m - 1] = x;
+                assert!(!super::unit_column(col));
+            }
         }
     }
 

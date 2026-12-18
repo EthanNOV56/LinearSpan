@@ -719,6 +719,37 @@ mod tests {
     }
 
     #[test]
+    fn short_outer_product_rounds_midpoints_before_overwriting_the_pivot_column() {
+        // A single nonzero column (3p, 4p, 0) has norm 5p. For odd p
+        // here both components are exact but 5p is a binary64 midpoint.
+        for delta in [1, 3, 5, 9, 23] {
+            let p = (1_u64 << 51) - delta;
+            for scale in [crate::pow2_f64(-198), 1., crate::pow2_f64(145)] {
+                let col = [(3 * p) as f64 * scale, -((4 * p) as f64) * scale, 0.];
+                let a = Mat::from_fn(3, 2, |i, j| if j == 0 { -0. } else { col[i] });
+                for input in [a.as_ref(), a.as_ref().transpose()] {
+                    let svd = ThinSvd::factor_thin(input).unwrap();
+                    assert_eq!(svd.singular_values(), &[(5 * p) as f64 * scale, 0.]);
+                    verify_thin_svd_invariants(input, &svd, 1e-13);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_outer_product_preserves_tiny_null_vector_coordinates() {
+        let tiny = crate::pow2_f64(-100);
+        let v = [tiny, 1.];
+        let a = Mat::from_fn(2, 2, |i, j| v[i] * v[j]);
+        let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+        for q in [svd.u(), svd.v()] {
+            assert_eq!(q[(0, 0)].abs(), tiny);
+            assert_eq!(q[(1, 1)].abs(), tiny);
+            assert_eq!(tiny * q[(0, 1)] + q[(1, 1)], 0.);
+        }
+    }
+
+    #[test]
     fn short_exact_outer_product_keeps_small_components_and_completes_both_bases() {
         let small = crate::pow2_f64(-100);
         let large = crate::pow2_f64(95);

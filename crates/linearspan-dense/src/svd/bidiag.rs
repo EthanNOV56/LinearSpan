@@ -9,7 +9,7 @@ use linearspan_blas::{
     build_block_householder_t, gemm_into, gemv_into, gemv_t_into, ger_into, householder_reflector,
     scal,
 };
-use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace, l2_norm, two_prod};
+use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace, two_prod, two_sum};
 
 /// Panel block size for `dgebrd`/`dlabrd` blocked Golub–Kahan bidiagonalization and `dorgbr`
 /// compact-WY accumulation.
@@ -88,16 +88,145 @@ fn outer_pivot(data: &[f64], m: usize) -> Option<usize> {
     Some(pivot)
 }
 
+// A pivot row and column each have at most 64 entries of magnitude
+// below 2^200 and at least one of magnitude >= 2^-200. Keep both
+// rounding errors from each square and addition. A Newton correction
+// to 1/sqrt(s) supplies the low part needed for a common normalization.
+#[inline(always)]
+fn outer_inverse_norm(values: &[f64]) -> (f64, f64) {
+    let mut sum = 0.;
+    let mut error = 0.;
+    for &x in values {
+        let (square, residual) = two_prod(x, x);
+        let (next, carry) = two_sum(sum, square);
+        sum = next;
+        error += residual + carry;
+    }
+    let inv = sum.sqrt().recip();
+    let (a, b) = two_prod(sum, inv);
+    let delta = (-a).mul_add(inv, 1.) - (b + error * inv) * inv;
+    (inv, 0.5 * inv * delta)
+}
+
+// If the correction ends too close to a rounding midpoint, compare
+// the Frobenius norm to that midpoint exactly before changing the input.
+// Each nonzero product is a multiple of 2^-506, and the sum
+// is bounded by 2^416, so the sign survives the final rounding.
+#[cold]
+fn outer_midpoint(data: &[f64], x: f64, y: f64) -> Result<f64> {
+    let squares = data.iter().map(|&v| [4., v, v]);
+    let mid = [[-1., x, x], [-2., x, y], [-1., y, y]];
+    let diff = linearspan_core::exact::sum_triple_products(squares.chain(mid))?;
+    let use_y = if diff == 0. {
+        x.to_bits() & 1 != 0
+    } else {
+        (diff > 0.) == (y > x)
+    };
+    Ok(if use_y { y } else { x })
+}
+
+// Given a unit vector w in the first column, the complement is
+// H[:,1..] for H = I - (w + s e0)(w + s e0)^T / (1 + |w0|),
+// s = sign(w0). This avoids both subtraction at the pole and a
+// dot product per column. Normalize w directly even for tiny w0.
+#[inline(always)]
+fn outer_basis(data: &mut [f64], m: usize, (hi, lo): (f64, f64)) {
+    let (w, rest) = data.split_at_mut(m);
+    for x in &mut *w {
+        let (a, b) = two_prod(*x, hi);
+        *x = a + x.mul_add(lo, b);
+    }
+    let sign = -1.0_f64.copysign(w[0]);
+    let scale = -(1. + w[0].abs()).recip();
+    for (j, col) in rest.chunks_exact_mut(m).enumerate() {
+        let z = w[j + 1];
+        col[0] = sign * z;
+        let coeff = scale * z;
+        for (a, &b) in col[1..].iter_mut().zip(&w[1..]) {
+            *a = coeff * b;
+        }
+        // At most one tail component can be this large. Compute
+        // 1 - w_j²/(1+|w0|) without cancellation near a coordinate axis.
+        if z.abs() > 0.75 {
+            let rest = w[1..j + 1].iter().chain(&w[j + 2..]);
+            let sq = rest.fold(0., |sum, &x| x.mul_add(x, sum));
+            col[j + 1] = (-scale).mul_add(sq, w[0].abs());
+        } else {
+            col[j + 1] += 1.;
+        }
+    }
+}
+
+// Keep the completed rank-one factorization outside the general
+// reduction loop so its temporaries do not extend the panel state.
+#[inline(never)]
+fn factor_outer(u: &mut [f64], v: &mut [f64], d: &mut [f64], m: usize, index: usize) -> Result<()> {
+    let n = d.len();
+    linearspan_blas::blas1::with_fma(
+        #[inline(always)]
+        move || {
+            // A = c r^T / p. Include the sign of p in the right
+            // singular vector, and keep all other roots exactly zero.
+            let pivot = u[index];
+            let i = index % m;
+            for (dst, col) in v[..n].iter_mut().zip(u.chunks_exact(m)) {
+                *dst = col[i];
+            }
+            let start = index - i;
+            let (cu, du) = outer_inverse_norm(&u[start..start + m]);
+            let (cv, dv) = outer_inverse_norm(&v[..n]);
+            // sigma = 1 / (|p| cu cv). Account for both product
+            // residuals and the rounding of the final reciprocal.
+            let (prod, tail) = two_prod(cu, cv);
+            let (den, rem) = two_prod(prod, pivot.abs());
+            let low = rem + pivot.abs() * (tail + cu * dv + du * cv);
+            let seed = den.recip();
+            let step = (-den).mul_add(seed, 1.) - low * seed;
+            let (mut sigma, residual) = two_sum(seed, seed * step);
+            if !(sigma > 0. && sigma.is_finite()) {
+                return Err(Error::NumericalInstability {
+                    detail: "invalid singular value for an outer product".to_owned(),
+                });
+            }
+            // For u = EPSILON/2 and n <= 64 the sum of square and
+            // addition residuals is bounded by 66u times the total.
+            // Their accumulation costs < 5000u². The two reciprocal
+            // roots start within 36u and the final reciprocal within
+            // 80u. Allow 2^20 u² for all three Newton remainders,
+            // rounded corrections and omitted low-part products.
+            let guard = sigma * (262144. * f64::EPSILON * f64::EPSILON);
+            let adjacent = if residual < 0. {
+                sigma.next_down()
+            } else {
+                sigma.next_up()
+            };
+            if residual.abs() + guard >= 0.5 * (sigma - adjacent).abs() {
+                sigma = outer_midpoint(u, sigma, adjacent)?;
+            }
+            if start != 0 {
+                u.copy_within(start..start + m, 0);
+            }
+            outer_basis(u, m, (cu, du));
+            let sign = 1.0_f64.copysign(pivot);
+            outer_basis(v, n, (sign * cv, sign * dv));
+            d[0] = sigma;
+            d[1..].fill(0.);
+            Ok(())
+        },
+    )
+}
+
 // For short matrices work directly in the two outputs. Store left and
 // right reflectors in separate contiguous columns. No R, T or packed
 // panel products are needed before bidiagonal QR iteration.
+// Return true if an exact rank-one SVD is already complete.
 pub(super) fn reduce_short(
     mut left: MatMut<'_, f64>,
     mut right: MatMut<'_, f64>,
     d: &mut [f64],
     e: &mut [f64],
     ordinary: bool,
-) -> Result<()> {
+) -> Result<bool> {
     use crate::qr_small::{SHORT_ROWS, apply_short, short_reflector};
     let (m, n) = (left.nrows(), left.ncols());
     let packed = || Error::InvalidInput {
@@ -108,43 +237,15 @@ pub(super) fn reduce_short(
     linearspan_blas::blas1::with_fma(
         #[inline(always)]
         move || {
-            let mut tau_u = [0.; SHORT_ROWS];
-            let mut tau_v = [0.; SHORT_ROWS];
             if ordinary
                 && n > 1
                 && let Some(index) = outer_pivot(u, m)
             {
-                // A = c r^T / p for the pivot column, row and pivot.
-                // The Frobenius norm is the unique positive singular value.
-                let sigma = l2_norm(u);
-                // All columns preceding the pivot are identically zero.
-                let pivot = u[index];
-                let i = index % m;
-                for (dst, col) in v[..n].iter_mut().zip(u.chunks_exact(m)) {
-                    *dst = col[i];
-                }
-                let start = index - i;
-                if start != 0 {
-                    u.copy_within(start..start + m, 0);
-                }
-                let (a, b) = (u[0], v[0]);
-                let (cu, tu) = checked_reflector(short_reflector(&mut u[..m]))?;
-                let (cv, tv) = checked_reflector(short_reflector(&mut v[..n]))?;
-                tau_u[0] = tu;
-                tau_v[0] = tv;
-                expand_basis(u, m, &tau_u[..n], 0)?;
-                expand_basis(v, n, &tau_v[..n], 0)?;
-                // Avoid cancellation in 1 - tau when the first component
-                // is tiny. The reflector maps e_0 to c/cu or r/cv.
-                u[0] = a / cu;
-                v[0] = b / cv;
-                d.fill(0.);
-                e.fill(0.);
-                // cu, cv and the pivot have magnitudes in
-                // [2^-200,2^203], so their signed product is normal.
-                d[0] = sigma.copysign(cu * cv * pivot);
-                return Ok(());
+                factor_outer(u, v, d, m, index)?;
+                return Ok(true);
             }
+            let mut tau_u = [0.; SHORT_ROWS];
+            let mut tau_v = [0.; SHORT_ROWS];
             let mut work = [0.; SHORT_ROWS];
             let mut trailing = &mut *u;
             // Right reflectors start at row one. The first and last
@@ -202,7 +303,8 @@ pub(super) fn reduce_short(
                 }
             }
             expand_basis(u, m, &tau_u[..n], 0)?;
-            expand_basis(v, n, &tau_v[..n.saturating_sub(2)], 1)
+            expand_basis(v, n, &tau_v[..n.saturating_sub(2)], 1)?;
+            Ok(false)
         },
     )
 }
