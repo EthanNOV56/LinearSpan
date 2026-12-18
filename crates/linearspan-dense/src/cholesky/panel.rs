@@ -1,6 +1,6 @@
 //! Tall Cholesky panels, parallel Schur updates and the diagonal dominance certificate.
 use std::sync::{
-    Mutex,
+    Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -260,7 +260,7 @@ const STRIP: usize = 24;
 const MIN_TRAIL: usize = 4 * CHOL_NB;
 pub(super) const PARALLEL_MIN: usize = 2 * MIN_TRAIL;
 const _: () =
-    assert!(CHOL_NB.is_multiple_of(COLS) && STRIP.is_multiple_of(COLS) && ROWS == 2 * COLS);
+    assert!(CHOL_NB.is_multiple_of(ROWS) && STRIP.is_multiple_of(COLS) && ROWS == 2 * COLS);
 type Rows = [f64; ROWS];
 type Panel = [Rows; CHOL_NB];
 
@@ -517,9 +517,125 @@ pub(super) fn factor_prefix(
     })
 }
 
-/// The first worker owns every column of the next panel so its solve
-/// can overlap the rest of the update. All workers read the same immutable
-/// pack. The queue hands out disjoint columns from longest to shortest.
+type Square = [[f64; CHOL_NB]; CHOL_NB];
+
+/// Try just the next diagonal block in private storage. A disputed pivot
+/// or zero coefficient falls back to the existing column restart with
+/// the complete, untouched panel, preserving the first numerical error.
+fn start_rows(target: &mut MatMut<'_, f64>, data: &[Panel], top: &mut Square) -> Result<bool> {
+    for (j, col) in top.iter_mut().enumerate() {
+        col[j..].copy_from_slice(
+            target
+                .col_slice_mut(j, j, CHOL_NB - j)
+                .ok_or_else(column_error)?,
+        );
+    }
+    let dst = MatMut::from_col_major_slice_mut(top.as_flattened_mut(), CHOL_NB, CHOL_NB)?;
+    with_fma(
+        #[inline(always)]
+        || strip(dst, &data[..CHOL_NB / ROWS], 0),
+    )?;
+    if super::tile::groups::<8>(None, top.as_flattened_mut(), CHOL_NB, CHOL_NB, 0) != CHOL_NB {
+        return Ok(false);
+    }
+    for (j, col) in top.iter().enumerate() {
+        target
+            .col_slice_mut(j, j, CHOL_NB - j)
+            .ok_or_else(column_error)?
+            .copy_from_slice(&col[j..]);
+    }
+    Ok(true)
+}
+
+/// Below this diagonal block rows are independent. Each entry receives
+/// the same rounded rank update before its ordered triangular solve.
+#[inline(always)]
+fn update_rows(top: &Square, data: &[Panel], start: usize, mut cols: Segment<'_>) {
+    let mut block = [[0.; ROWS]; CHOL_NB];
+    let n = cols[0].len();
+    for i in (0..n).step_by(ROWS) {
+        let width = (n - i).min(ROWS);
+        let left = &data[(start + i) / ROWS];
+        for (q, columns) in cols.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
+            let j = q * COLS;
+            let mut tile = product(left, &data[j / ROWS], j % ROWS / COLS);
+            for (dst, src) in tile.iter_mut().zip(&*columns) {
+                let mut x = [0.; ROWS];
+                if width == ROWS {
+                    x = src.as_chunks::<ROWS>().0[i / ROWS];
+                } else {
+                    x[..width].copy_from_slice(&src[i..i + width]);
+                }
+                for r in 0..ROWS {
+                    dst[r] = x[r] - dst[r];
+                }
+            }
+            let solved = super::tile::solve_strip(top, &mut block, j, tile);
+            for (dst, src) in columns.iter_mut().zip(solved) {
+                if width == ROWS {
+                    dst.as_chunks_mut::<ROWS>().0[i / ROWS] = src;
+                } else {
+                    dst[i..i + width].copy_from_slice(&src[..width]);
+                }
+            }
+        }
+    }
+}
+
+type Segment<'a> = [&'a mut [f64]; CHOL_NB];
+
+struct Solves<'a> {
+    top: &'a Square,
+    rows: Mutex<Segment<'a>>,
+}
+
+impl<'a> Solves<'a> {
+    /// Each column has its own disjoint storage span. Borrow the active
+    /// suffix of each one, even for a padded or transposed view.
+    fn new<'m>(
+        top: &'a Square,
+        mut panel: MatMut<'m, f64>,
+        views: &'a mut [Option<MatMut<'m, f64>>; CHOL_NB],
+    ) -> Result<Self> {
+        let rem = panel.nrows() - CHOL_NB;
+        for entry in &mut *views {
+            let (col, rest) = panel.split_at_col_mut(1)?;
+            *entry = Some(col);
+            panel = rest;
+        }
+        let mut rows: Segment<'_> = std::array::from_fn(|_| &mut [][..]);
+        for (dst, src) in rows.iter_mut().zip(views.iter_mut().flatten()) {
+            *dst = src
+                .col_slice_mut(CHOL_NB, 0, rem)
+                .ok_or_else(column_error)?;
+        }
+        Ok(Self {
+            top,
+            rows: Mutex::new(rows),
+        })
+    }
+
+    /// Give each worker a different group of complete row strips.
+    /// Only the final group can end in a partial strip.
+    fn take(&self, n: usize) -> Option<(usize, Segment<'a>)> {
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let rem = rows[0].len();
+        if rem == 0 {
+            return None;
+        }
+        let part = std::array::from_fn(|j| {
+            let (chunk, rest) = std::mem::take(&mut rows[j]).split_at_mut(rem.min(CHOL_NB));
+            rows[j] = rest;
+            chunk
+        });
+        Some((n - rem, part))
+    }
+}
+
+/// The first worker starts the next panel. While it factors that
+/// diagonal block, other workers update trailing columns. For shorter
+/// updates they help finish the panel as soon as its diagonal is ready.
+/// No worker waits for publication or shares writable output.
 fn advance(
     mut target: MatMut<'_, f64>,
     left: MatRef<'_, f64>,
@@ -533,28 +649,61 @@ fn advance(
     let data = buf.as_chunks_mut::<ROWS>().0.as_chunks_mut::<CHOL_NB>().0;
     pack(left, data, offset)?;
     let next = offset + CHOL_NB;
-    let queue = Mutex::new(Some(target.reborrow_mut()));
+    // The first CHOL_NB columns need both an update and a solve,
+    // about three panel widths of work at the average column cost.
+    // Zeros in the leading column often trigger the column restart on
+    // banded matrices. Avoid speculatively updating the diagonal twice.
+    let share = n <= (3 * workers - 1) * CHOL_NB
+        && !target
+            .col_slice_mut(1, 0, CHOL_NB - 1)
+            .ok_or_else(column_error)?
+            .contains(&0.);
+    let mut top = [[0.; CHOL_NB]; CHOL_NB];
+    let mut views = [const { None }; CHOL_NB];
+    let ready = OnceLock::<Solves<'_>>::new();
+    let queue = Mutex::new((
+        Some(target.reborrow_mut()),
+        share.then_some((&mut top, &mut views)),
+    ));
     let result = Mutex::new(Ok(()));
     let finite = AtomicBool::new(true);
     let work = || -> Result<()> {
+        let mut pending = share;
         loop {
-            let (col, mut part) = {
+            if pending && let Some(solves) = ready.get() {
+                while let Some((start, columns)) = solves.take(n) {
+                    with_fma(
+                        #[inline(always)]
+                        || update_rows(solves.top, data, start, columns),
+                    );
+                }
+                pending = false;
+            }
+            let (col, mut part, first) = {
                 let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(target) = q.take() else {
+                let Some(target) = q.0.take() else {
                     return Ok(());
                 };
                 let col = n - target.ncols();
                 let width = if col == 0 {
                     CHOL_NB
                 } else {
-                    STRIP.min(target.ncols())
+                    let width = if n <= PARALLEL_MIN { 2 * ROWS } else { STRIP };
+                    width.min(target.ncols())
                 };
                 let (part, rest) = target.split_at_col_mut(width)?;
                 if !rest.is_empty() {
-                    *q = Some(rest);
+                    q.0 = Some(rest);
                 }
-                (col, part)
+                (col, part, q.1.take())
             };
+            if let Some((top, views)) = first
+                && start_rows(&mut part, data, top)?
+            {
+                let solves = Solves::new(top, part, views)?;
+                ready.set(solves).map_err(|_| column_error())?;
+                continue;
+            }
             let clean = with_fma(
                 #[inline(always)]
                 || strip(part.reborrow_mut(), data, col),
@@ -677,6 +826,42 @@ mod tests {
 
     #[cfg(feature = "rayon")]
     #[test]
+    fn panel_overflow_preserves_column_order_with_clean_trailing_strips() {
+        // The first panel is packed by advance. The last panel is packed
+        // by the serial tail. Other strips remain finite in both cases.
+        let n = 2 * super::MIN_TRAIL + 7;
+        for start in [CHOL_NB, super::MIN_TRAIL] {
+            let mut a = Mat::identity(n, n);
+            for j in start..start + CHOL_NB {
+                for i in j + 1..start + CHOL_NB {
+                    a[(i, j)] = 1. / 4096.;
+                }
+            }
+            // The earlier column fails in the last, partial row strip.
+            // The later column fails in the first complete row strip.
+            for (row, col) in [(n - 1, start + 5), (start + CHOL_NB, start + 9)] {
+                a[(col, col)] = 0.25;
+                a[(row, col)] = f64::MAX;
+            }
+            let check = |a: &Mat<f64>| {
+                let seq = Cholesky::factor_with_par(a.as_ref(), Par::Seq).unwrap_err();
+                let par = Cholesky::factor_with_par(a.as_ref(), Par::Threads(4)).unwrap_err();
+                assert_eq!(seq, par);
+                par
+            };
+            let first = super::super::column_overflow(start + 5);
+            assert_eq!(check(&a), first);
+            a[(start + 12, start + 12)] = -1.;
+            assert_eq!(check(&a), first);
+            a[(start + 3, start + 3)] = -1.;
+            assert!(
+                matches!(check(&a), Error::NotPositiveDefinite {pivot_index, ..} if pivot_index == start + 3)
+            );
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
     fn parallel_probe_reports_panel_failure_before_nonfinite_tail() {
         let n = 2 * super::MIN_TRAIL + 3;
         let mut a = Mat::identity(n, n);
@@ -787,6 +972,49 @@ mod tests {
         } else {
             ((i * 7 + j * 19) % 53 + 1) as f64 / 4096.
         }
+    }
+
+    #[test]
+    fn shared_panel_keeps_the_diagonal_private_until_all_groups_finish() {
+        use super::{ROWS, Solves, start_rows, update_rows};
+        use linearspan_blas::blas1::with_fma;
+
+        // Two complete claims and a one-row tail. The original upper
+        // triangle is poisoned and must stay untouched, even on restart.
+        let n = 3 * CHOL_NB + 1;
+        let mut panel = Mat::from_fn(n, CHOL_NB, panel_entry);
+        let packed = vec![[[0.; ROWS]; CHOL_NB]; n.div_ceil(ROWS)];
+        let mut top = [[0.; CHOL_NB]; CHOL_NB];
+        let same = |a: &Mat<f64>, b: &Mat<f64>| {
+            for j in 0..CHOL_NB {
+                for i in 0..n {
+                    assert_eq!(a[(i, j)].to_bits(), b[(i, j)].to_bits());
+                }
+            }
+        };
+        for (i, j, bad) in [(1, 0, -0.), (CHOL_NB - 1, CHOL_NB - 1, -1.)] {
+            let mut failed = panel.clone();
+            failed[(i, j)] = bad;
+            let old = failed.clone();
+            assert!(!start_rows(&mut failed.as_mut(), &packed, &mut top).unwrap());
+            same(&failed, &old);
+        }
+
+        let mut expected = panel.clone();
+        factor_panel(expected.as_mut(), 0, None).unwrap();
+        assert!(start_rows(&mut panel.as_mut(), &packed, &mut top).unwrap());
+        let mut views = [const { None }; CHOL_NB];
+        let solves = Solves::new(&top, panel.as_mut(), &mut views).unwrap();
+        for i in 1..=3 {
+            let (start, rows) = solves.take(n).unwrap();
+            assert_eq!(start, i * CHOL_NB);
+            with_fma(
+                #[inline(always)]
+                || update_rows(solves.top, &packed, start, rows),
+            );
+        }
+        assert!(solves.take(n).is_none());
+        same(&panel, &expected);
     }
 
     #[test]
