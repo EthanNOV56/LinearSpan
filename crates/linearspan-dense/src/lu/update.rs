@@ -49,21 +49,10 @@ fn solve_rows<const FUSED_FIRST: bool>(
     u: &mut [f64],
 ) -> Result<()> {
     let (kb, rem) = a12.shape();
-    if let Some((data, stride)) = a12.try_strided_col_major() {
-        for (c, col) in data.chunks(stride).take(rem).enumerate() {
-            for (row, &item) in u.chunks_exact_mut(rem).zip(&col[..kb]) {
-                row[c] = item;
-            }
-        }
-    } else {
-        transpose_tile_col_to_row(a12, MatMut::from_row_major_slice_mut(u, kb, rem)?)?;
-    }
+    transpose_tile_col_to_row(a12, MatMut::from_row_major_slice_mut(u, kb, rem)?)?;
     // On a fringe or with a zero multiplier, keep the GEMV path:
     // skipping zero coefficients is significant for signed zeros.
-    if kb.is_multiple_of(4)
-        && rem.is_multiple_of(8)
-        && (1..kb).all(|i| (0..i).all(|p| a[(i, p)] != 0.0))
-    {
+    if kb.is_multiple_of(4) && rem.is_multiple_of(8) && nonzero_multipliers(a, kb) {
         solve_tiles::<FUSED_FIRST>(a, kb, rem, u);
     } else {
         let mut coeffs = [0.0; LU_NB];
@@ -86,6 +75,22 @@ fn solve_rows<const FUSED_FIRST: bool>(
         });
     }
     Ok(())
+}
+
+// Inspect just the strict lower triangle of L11. A column of multipliers
+// is contiguous even when the leading dimension includes the entire matrix.
+#[inline(always)]
+fn nonzero_multipliers(a: MatRef<'_, f64>, kb: usize) -> bool {
+    if let Some((data, ld)) = a.try_strided_col_major() {
+        (1..kb).all(|i| {
+            let col = (i - 1) * ld;
+            data[col + i..col + kb]
+                .iter()
+                .fold(true, |ok, x| ok & (*x != 0.0))
+        })
+    } else {
+        (1..kb).all(|i| (0..i).all(|p| a[(i, p)] != 0.0))
+    }
 }
 
 /// Accumulate four rows of U12 together, using solved rows in increasing
@@ -167,13 +172,11 @@ fn update_columns(
     let width = target.ncols();
     let (u, pack) = frame.try_alloc::<f64>(kb * width)?;
     solve_panel_rows::<false>(left, target.as_ref().subrows(0, kb)?, u)?;
-    for c in 0..width {
-        let dst = target.col_slice_mut(0, c, kb).ok_or_else(column_error)?;
-        for (item, row) in dst.iter_mut().zip(u.chunks_exact(width)) {
-            *item = row[c];
-        }
-    }
     let u12 = MatRef::from_row_major_slice(u, kb, width)?;
+    transpose_tile_col_to_row(
+        u12.transpose(),
+        target.reborrow_mut().subrows_mut(0, kb)?.transpose_mut(),
+    )?;
     let l21 = left.subrows(kb, rem)?;
     gemm_into_with_frame(
         1.0,

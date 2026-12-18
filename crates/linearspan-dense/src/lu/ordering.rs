@@ -11,15 +11,30 @@ use super::LU_NB;
 // NaN sum selects nothing, so the ordinary input validator runs.
 #[inline(always)]
 fn candidate(col: &[f64]) -> Option<usize> {
-    let mut sums = [0.; 8];
-    let (blocks, tail) = col.as_chunks::<8>();
+    const LANES: usize = 16;
+    let mut sums = [0.; LANES];
+    let (blocks, tail) = col.as_chunks::<LANES>();
     for b in blocks {
-        for i in 0..8 {
+        for i in 0..LANES {
             sums[i] += b[i].abs();
         }
     }
-    let half = (sums.iter().sum::<f64>() + tail.iter().map(|v| v.abs()).sum::<f64>()) * 0.5;
-    col.iter().position(|v| v.abs() > half)
+    let tail_sum = tail.iter().map(|v| v.abs()).sum::<f64>();
+    let half = (sums.iter().sum::<f64>() + tail_sum) * 0.5;
+    // A candidate must belong to a lane whose sum also exceeds half.
+    // The converse need not hold. Test the entry itself before proposing
+    // a row and still verify every pivot during factorization.
+    if tail_sum > half {
+        return tail
+            .iter()
+            .position(|x| x.abs() > half)
+            .map(|i| blocks.len() * LANES + i);
+    }
+    let lane = sums.iter().position(|&v| v > half)?;
+    blocks
+        .iter()
+        .position(|b| b[lane].abs() > half)
+        .map(|i| i * LANES + lane)
 }
 
 // Mark each visited destination by adding n. The index slice itself
@@ -90,7 +105,29 @@ pub(super) fn predict(src: &[f64], order: &mut [usize], par: Par) -> Option<f64>
 
 #[cfg(test)]
 mod tests {
-    use super::parity;
+    use super::{candidate, parity};
+
+    #[test]
+    fn a_dominant_lane_still_needs_a_dominant_entry() {
+        let mut col = [0.; 103];
+        for i in 0..col.len() {
+            col[i] = -1.;
+            assert_eq!(candidate(&col), Some(i));
+            col[i] = 0.;
+        }
+        // Same lane and then same short tail. Neither pair may pick a row.
+        for (i, j) in [(1, 81), (96, 102)] {
+            col[i] = 1.;
+            col[j] = -1.;
+            assert_eq!(candidate(&col), None);
+            col[i] = f64::NAN;
+            assert_eq!(candidate(&col), None);
+            col[i] = f64::INFINITY;
+            assert_eq!(candidate(&col), None);
+            col[i] = 0.;
+            col[j] = 0.;
+        }
+    }
 
     #[test]
     fn cycles_restore_indices_and_reject_collisions() {
