@@ -8,11 +8,9 @@
 #[cfg(feature = "rayon")]
 use std::sync::Mutex;
 
-use linearspan_core::{MatMut, MatRef};
+use linearspan_core::{MatMut, MatRef, Par, Result, Workspace};
 #[cfg(feature = "rayon")]
-use linearspan_core::{
-    Par, Result, WorkspaceFrame, auto_gemm_par, execute_chunks, in_outer_rayon_worker,
-};
+use linearspan_core::{WorkspaceFrame, auto_gemm_par, execute_chunks, in_outer_rayon_worker};
 
 /// Microkernel row register tile (`2` AVX2 `__m256d` vectors = `8` `f64` lanes).
 pub(crate) const MR: usize = 8;
@@ -20,9 +18,10 @@ pub(crate) const MR: usize = 8;
 /// Microkernel column register tile (`6` broadcast `f64` columns -> `2 x 6 = 12` YMM accumulators).
 pub(crate) const NR: usize = 6;
 
-/// L2 cache block height for `A` panels (`12 * MR = 96`; `96 * 256 * 8 = 192 KiB` resident in L2).
+/// L2 cache block height for `A` panels (`16 * MR = 128`; `128 * 256 * 8 = 256 KiB` resident in L2,
+/// dividing power-of-two matrix sizes `128, 256, 512, 1024` evenly with zero remainder blocks).
 #[cfg(not(miri))]
-pub(crate) const MC: usize = 96;
+pub(crate) const MC: usize = 128;
 #[cfg(miri)]
 pub(crate) const MC: usize = 16;
 
@@ -33,11 +32,25 @@ pub(crate) const KC: usize = 256;
 #[cfg(miri)]
 pub(crate) const KC: usize = 16;
 
-/// L3 cache block width for `B` panels (`170 * NR = 1020`, an exact multiple of `NR = 6`).
+/// L3 cache block width for `B` panels (`172 * NR = 1032 >= 1024`, an exact multiple of `NR = 6`
+/// so `N <= 1024` packs `A` strictly once without a trailing 4-column repack pass).
 #[cfg(not(miri))]
-pub(crate) const NC: usize = 1020;
+pub(crate) const NC: usize = 1032;
 #[cfg(miri)]
 pub(crate) const NC: usize = 24;
+
+/// Maximum outer dimension for zero-pack direct register-tiled small GEMM / SYRK.
+pub(crate) const DIRECT_SMALL_DIM_MAX: usize = 32;
+
+/// Maximum inner reduction dimension `k` for zero-pack direct register-tiled small GEMM / SYRK.
+pub(crate) const DIRECT_SMALL_K_MAX: usize = 64;
+
+/// Minimum FMA work budget per parallel output slab so explicit `Par::Threads(k)` never spawns
+/// Rayon barriers on tiny `< 50 us` panel updates inside Cholesky, LU, QR, SymEig, and ThinSvd.
+#[cfg(all(feature = "rayon", not(miri)))]
+pub(crate) const MIN_PAR_SLAB_FMAS: u128 = 4_500_000;
+#[cfg(all(feature = "rayon", miri))]
+pub(crate) const MIN_PAR_SLAB_FMAS: u128 = 1;
 
 /// Maximum `m * n * k` work volume using the direct/stack small-matrix fast path without
 /// touching `Workspace` panel allocation.
@@ -163,6 +176,22 @@ pub(crate) fn scale_or_zero_mat(mut c: MatMut<'_, f64>, beta: f64) {
 #[inline]
 pub(crate) fn mirror_lower_to_upper(m: &mut MatMut<'_, f64>) {
     let n = m.nrows();
+    if let Some(flat) = m.try_as_col_major_slice_mut() {
+        for j in 0..n {
+            for i in (j + 1)..n {
+                flat[i * n + j] = flat[j * n + i];
+            }
+        }
+        return;
+    }
+    if let Some(flat) = m.try_as_row_major_slice_mut() {
+        for j in 0..n {
+            for i in (j + 1)..n {
+                flat[j * n + i] = flat[i * n + j];
+            }
+        }
+        return;
+    }
     for j in 0..n {
         for i in (j + 1)..n {
             let v = m[(i, j)];
@@ -171,7 +200,8 @@ pub(crate) fn mirror_lower_to_upper(m: &mut MatMut<'_, f64>) {
     }
 }
 
-/// Resolve the number of disjoint parallel output slabs for a BLIS BLAS-3 kernel.
+/// Resolve the number of disjoint parallel output slabs for a BLIS BLAS-3 kernel, gating both
+/// `Par::Auto` and explicit `Par::Threads(t)` by [`MIN_PAR_SLAB_FMAS`] per slab.
 #[cfg(feature = "rayon")]
 #[inline]
 #[must_use]
@@ -179,6 +209,7 @@ pub(crate) fn resolve_blis_par_slabs(
     m: usize,
     n: usize,
     k: usize,
+    symmetric_lower: bool,
     par: Par,
     split_dim: usize,
 ) -> usize {
@@ -188,20 +219,29 @@ pub(crate) fn resolve_blis_par_slabs(
     {
         return 1;
     }
+    let work_fmas = if symmetric_lower {
+        ((n as u128).saturating_mul((n as u128).saturating_add(1)) / 2).saturating_mul(k as u128)
+    } else {
+        (m as u128)
+            .saturating_mul(n as u128)
+            .saturating_mul(k as u128)
+    };
+    let max_by_work = (work_fmas / MIN_PAR_SLAB_FMAS).min(MAX_PAR_SLABS as u128) as usize;
+    if max_by_work <= 1 {
+        return 1;
+    }
     let desired = match par {
         Par::Seq => 1,
         Par::Auto => {
             if matches!(auto_gemm_par(m, k, n), Par::Seq) {
                 return 1;
             }
-            std::thread::available_parallelism()
-                .map_or(1, core::num::NonZeroUsize::get)
-                .min(MAX_PAR_SLABS)
+            rayon::current_num_threads().max(1).min(MAX_PAR_SLABS)
         }
         Par::Threads(t) => t.min(MAX_PAR_SLABS),
     };
     let max_useful = split_dim / MIN_PAR_SLAB_WIDTH;
-    desired.min(max_useful).max(1)
+    desired.min(max_useful).min(max_by_work).max(1)
 }
 
 /// Owned disjoint output slab + per-slab 64B-aligned scratch slice handed to a Rayon worker.
@@ -266,6 +306,93 @@ pub(crate) fn run_blis_par_slabs(
     Ok(())
 }
 
+/// Scale or zero the lower triangle (`i >= j`) of `c` when `k == 0 || alpha == 0.0`, optionally
+/// mirroring onto the strict upper triangle.
+pub(crate) fn scale_or_zero_symmetric(mut c: MatMut<'_, f64>, beta: f64, mirror_upper: bool) {
+    let n = c.nrows();
+    if beta == 0.0 {
+        if mirror_upper {
+            c.fill(0.0);
+        } else {
+            for j in 0..n {
+                if let Some(col_s) = c.col_slice_mut(j, j, n - j) {
+                    col_s.fill(0.0);
+                } else {
+                    for i in j..n {
+                        c[(i, j)] = 0.0;
+                    }
+                }
+            }
+        }
+    } else if mirror_upper {
+        for j in 0..n {
+            c[(j, j)] *= beta;
+            for i in (j + 1)..n {
+                let v = c[(i, j)] * beta;
+                c[(i, j)] = v;
+                c[(j, i)] = v;
+            }
+        }
+    } else if beta != 1.0 {
+        for j in 0..n {
+            if let Some(col_s) = c.col_slice_mut(j, j, n - j) {
+                for v in col_s {
+                    *v *= beta;
+                }
+            } else {
+                for i in j..n {
+                    c[(i, j)] *= beta;
+                }
+            }
+        }
+    }
+}
+
+/// Shared parallel/sequential driver running a packed BLIS lower-triangle kernel across slabs
+/// and optionally mirroring the lower triangle to exact bitwise symmetry.
+pub(crate) fn run_symmetric_lower_packed(
+    mut out: MatMut<'_, f64>,
+    k: usize,
+    mirror_upper: bool,
+    par: Par,
+    ws: &mut Workspace,
+    slab_fn: impl Fn(MatMut<'_, f64>, usize, usize, &mut [f64]) + Sync,
+) -> Result<()> {
+    let n = out.nrows();
+    #[cfg(feature = "rayon")]
+    {
+        let split_dim = if out.is_col_major() || out.is_row_major() {
+            n
+        } else {
+            0
+        };
+        let num_slabs = resolve_blis_par_slabs(n, n, k, true, par, split_dim);
+        if num_slabs > 1 {
+            let per_slab = blis_single_slab_scratch_elems(n, n, k);
+            let bytes = Workspace::bytes_for::<f64>(per_slab * num_slabs)?;
+            let frame = ws.try_scope(bytes)?;
+            run_blis_par_slabs(out.reborrow_mut(), par, num_slabs, per_slab, frame, slab_fn)?;
+            if mirror_upper {
+                mirror_lower_to_upper(&mut out);
+            }
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    let _ = par;
+
+    let per_slab = blis_single_slab_scratch_elems(n, n, k);
+    let bytes = Workspace::bytes_for::<f64>(per_slab)?;
+    let frame = ws.try_scope(bytes)?;
+    let (scratch, _) = frame.try_alloc::<f64>(per_slab)?;
+    slab_fn(out.reborrow_mut(), 0, 0, scratch);
+    if mirror_upper {
+        mirror_lower_to_upper(&mut out);
+    }
+    Ok(())
+}
+
 /// Pack a single `mr_rem x kc` (`mr_rem <= 8`) micro-panel of `a[r0..r0 + mr_rem, k0..k0 + kc]`
 /// into `dst[..8 * kc]` with zero-padded remainder lanes (`mr_rem..8`).
 #[inline]
@@ -279,49 +406,24 @@ pub(crate) fn pack_a_micro_8(
 ) {
     let strip = &mut dst[..MR * kc];
     if mr_rem == MR {
-        if a.row_stride() == 1 {
-            if let Ok(sub) = a.submatrix(r0, k0, MR, kc) {
-                if let Some(flat) = sub.try_as_col_major_slice() {
-                    strip.copy_from_slice(flat);
-                    return;
-                }
-                let mut all_ok = true;
-                for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
-                    if let Ok(col_v) = sub.col(p)
-                        && let Some(col_s) = col_v.try_as_col_major_slice()
-                    {
-                        chunk.copy_from_slice(&col_s[..MR]);
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if all_ok {
-                    return;
-                }
+        if let Some((data, lda)) = a.try_strided_col_major() {
+            let mut col_off = k0 * lda + r0;
+            for chunk in strip.as_chunks_mut::<MR>().0 {
+                chunk.copy_from_slice(&data[col_off..col_off + MR]);
+                col_off += lda;
             }
-        } else if a.col_stride() == 1
-            && let (Ok(v0), Ok(v1), Ok(v2), Ok(v3), Ok(v4), Ok(v5), Ok(v6), Ok(v7)) = (
-                a.submatrix(r0, k0, 1, kc),
-                a.submatrix(r0 + 1, k0, 1, kc),
-                a.submatrix(r0 + 2, k0, 1, kc),
-                a.submatrix(r0 + 3, k0, 1, kc),
-                a.submatrix(r0 + 4, k0, 1, kc),
-                a.submatrix(r0 + 5, k0, 1, kc),
-                a.submatrix(r0 + 6, k0, 1, kc),
-                a.submatrix(r0 + 7, k0, 1, kc),
-            )
-            && let (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5), Some(s6), Some(s7)) = (
-                v0.try_as_row_major_slice(),
-                v1.try_as_row_major_slice(),
-                v2.try_as_row_major_slice(),
-                v3.try_as_row_major_slice(),
-                v4.try_as_row_major_slice(),
-                v5.try_as_row_major_slice(),
-                v6.try_as_row_major_slice(),
-                v7.try_as_row_major_slice(),
-            )
-        {
+            return;
+        }
+        if let Some((data, lda)) = a.try_strided_row_major() {
+            let base = r0 * lda + k0;
+            let s0 = &data[base..base + kc];
+            let s1 = &data[base + lda..base + lda + kc];
+            let s2 = &data[base + 2 * lda..base + 2 * lda + kc];
+            let s3 = &data[base + 3 * lda..base + 3 * lda + kc];
+            let s4 = &data[base + 4 * lda..base + 4 * lda + kc];
+            let s5 = &data[base + 5 * lda..base + 5 * lda + kc];
+            let s6 = &data[base + 6 * lda..base + 6 * lda + kc];
+            let s7 = &data[base + 7 * lda..base + 7 * lda + kc];
             for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
                 chunk[0] = s0[p];
                 chunk[1] = s1[p];
@@ -349,26 +451,30 @@ pub(crate) fn pack_a_micro_8(
         return;
     }
 
-    // Remainder micro-panel (`0 < mr_rem < 8`) with zero-padded lanes `mr_rem..8`.
-    if a.row_stride() == 1
-        && mr_rem > 0
-        && let Ok(sub) = a.submatrix(r0, k0, mr_rem, kc)
-    {
-        let mut all_ok = true;
-        for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
-            if let Ok(col_v) = sub.col(p)
-                && let Some(col_s) = col_v.try_as_col_major_slice()
-            {
-                chunk[..mr_rem].copy_from_slice(&col_s[..mr_rem]);
-                chunk[mr_rem..].fill(0.0);
-            } else {
-                all_ok = false;
-                break;
+    // Remainder micro-panel (`0 <= mr_rem < 8`) with zero-padded lanes `mr_rem..8`.
+    if mr_rem == 0 {
+        strip.fill(0.0);
+        return;
+    }
+    if let Some((data, lda)) = a.try_strided_col_major() {
+        let mut col_off = k0 * lda + r0;
+        for chunk in strip.as_chunks_mut::<MR>().0 {
+            chunk[..mr_rem].copy_from_slice(&data[col_off..col_off + mr_rem]);
+            chunk[mr_rem..].fill(0.0);
+            col_off += lda;
+        }
+        return;
+    }
+    if let Some((data, lda)) = a.try_strided_row_major() {
+        strip.fill(0.0);
+        let chunks = strip.as_chunks_mut::<MR>().0;
+        for d in 0..mr_rem {
+            let row_s = &data[(r0 + d) * lda + k0..(r0 + d) * lda + k0 + kc];
+            for (chunk, &val) in chunks.iter_mut().zip(row_s.iter()) {
+                chunk[d] = val;
             }
         }
-        if all_ok {
-            return;
-        }
+        return;
     }
 
     for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
@@ -420,45 +526,22 @@ pub(crate) fn pack_b_micro_6(
 ) {
     let strip = &mut dst[..NR * kc];
     if nr_rem == NR {
-        if b.col_stride() == 1 {
-            if let Ok(sub) = b.submatrix(k0, c0, kc, NR) {
-                if let Some(flat) = sub.try_as_row_major_slice() {
-                    strip.copy_from_slice(flat);
-                    return;
-                }
-                let mut all_ok = true;
-                for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
-                    if let Ok(row_v) = sub.row(p)
-                        && let Some(row_s) = row_v.try_as_row_major_slice()
-                    {
-                        chunk.copy_from_slice(&row_s[..NR]);
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if all_ok {
-                    return;
-                }
+        if let Some((data, ldb)) = b.try_strided_row_major() {
+            let mut row_off = k0 * ldb + c0;
+            for chunk in strip.as_chunks_mut::<NR>().0 {
+                chunk.copy_from_slice(&data[row_off..row_off + NR]);
+                row_off += ldb;
             }
-        } else if b.row_stride() == 1
-            && let (Ok(v0), Ok(v1), Ok(v2), Ok(v3), Ok(v4), Ok(v5)) = (
-                b.submatrix(k0, c0, kc, 1),
-                b.submatrix(k0, c0 + 1, kc, 1),
-                b.submatrix(k0, c0 + 2, kc, 1),
-                b.submatrix(k0, c0 + 3, kc, 1),
-                b.submatrix(k0, c0 + 4, kc, 1),
-                b.submatrix(k0, c0 + 5, kc, 1),
-            )
-            && let (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5)) = (
-                v0.try_as_col_major_slice(),
-                v1.try_as_col_major_slice(),
-                v2.try_as_col_major_slice(),
-                v3.try_as_col_major_slice(),
-                v4.try_as_col_major_slice(),
-                v5.try_as_col_major_slice(),
-            )
-        {
+            return;
+        }
+        if let Some((data, ldb)) = b.try_strided_col_major() {
+            let base = c0 * ldb + k0;
+            let s0 = &data[base..base + kc];
+            let s1 = &data[base + ldb..base + ldb + kc];
+            let s2 = &data[base + 2 * ldb..base + 2 * ldb + kc];
+            let s3 = &data[base + 3 * ldb..base + 3 * ldb + kc];
+            let s4 = &data[base + 4 * ldb..base + 4 * ldb + kc];
+            let s5 = &data[base + 5 * ldb..base + 5 * ldb + kc];
             for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
                 chunk[0] = s0[p];
                 chunk[1] = s1[p];
@@ -482,26 +565,30 @@ pub(crate) fn pack_b_micro_6(
         return;
     }
 
-    // Remainder micro-panel (`0 < nr_rem < 6`) with zero-padded lanes `nr_rem..6`.
-    if b.col_stride() == 1
-        && nr_rem > 0
-        && let Ok(sub) = b.submatrix(k0, c0, kc, nr_rem)
-    {
-        let mut all_ok = true;
-        for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
-            if let Ok(row_v) = sub.row(p)
-                && let Some(row_s) = row_v.try_as_row_major_slice()
-            {
-                chunk[..nr_rem].copy_from_slice(&row_s[..nr_rem]);
-                chunk[nr_rem..].fill(0.0);
-            } else {
-                all_ok = false;
-                break;
+    // Remainder micro-panel (`0 <= nr_rem < 6`) with zero-padded lanes `nr_rem..6`.
+    if nr_rem == 0 {
+        strip.fill(0.0);
+        return;
+    }
+    if let Some((data, ldb)) = b.try_strided_row_major() {
+        let mut row_off = k0 * ldb + c0;
+        for chunk in strip.as_chunks_mut::<NR>().0 {
+            chunk[..nr_rem].copy_from_slice(&data[row_off..row_off + nr_rem]);
+            chunk[nr_rem..].fill(0.0);
+            row_off += ldb;
+        }
+        return;
+    }
+    if let Some((data, ldb)) = b.try_strided_col_major() {
+        strip.fill(0.0);
+        let chunks = strip.as_chunks_mut::<NR>().0;
+        for d in 0..nr_rem {
+            let col_s = &data[(c0 + d) * ldb + k0..(c0 + d) * ldb + k0 + kc];
+            for (chunk, &val) in chunks.iter_mut().zip(col_s.iter()) {
+                chunk[d] = val;
             }
         }
-        if all_ok {
-            return;
-        }
+        return;
     }
 
     for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
@@ -557,69 +644,28 @@ pub(crate) fn pack_b_weighted_micro_6(
     let w_slice = &weights[k0..k0 + kc];
 
     if nr_rem == NR {
-        if x.col_stride() == 1
-            && let Ok(sub) = x.submatrix(k0, c0, kc, NR)
-        {
-            if let Some(flat) = sub.try_as_row_major_slice() {
-                for ((chunk, src6), &w) in strip
-                    .as_chunks_mut::<NR>()
-                    .0
-                    .iter_mut()
-                    .zip(flat.as_chunks::<NR>().0.iter())
-                    .zip(w_slice.iter())
-                {
-                    chunk[0] = w * src6[0];
-                    chunk[1] = w * src6[1];
-                    chunk[2] = w * src6[2];
-                    chunk[3] = w * src6[3];
-                    chunk[4] = w * src6[4];
-                    chunk[5] = w * src6[5];
-                }
-                return;
+        if let Some((data, ldx)) = x.try_strided_row_major() {
+            let mut row_off = k0 * ldx + c0;
+            for (chunk, &w) in strip.as_chunks_mut::<NR>().0.iter_mut().zip(w_slice.iter()) {
+                let row_s = &data[row_off..row_off + NR];
+                chunk[0] = w * row_s[0];
+                chunk[1] = w * row_s[1];
+                chunk[2] = w * row_s[2];
+                chunk[3] = w * row_s[3];
+                chunk[4] = w * row_s[4];
+                chunk[5] = w * row_s[5];
+                row_off += ldx;
             }
-            let mut all_ok = true;
-            for ((p, chunk), &w) in strip
-                .as_chunks_mut::<NR>()
-                .0
-                .iter_mut()
-                .enumerate()
-                .zip(w_slice.iter())
-            {
-                if let Ok(row_v) = sub.row(p)
-                    && let Some(row_s) = row_v.try_as_row_major_slice()
-                {
-                    chunk[0] = w * row_s[0];
-                    chunk[1] = w * row_s[1];
-                    chunk[2] = w * row_s[2];
-                    chunk[3] = w * row_s[3];
-                    chunk[4] = w * row_s[4];
-                    chunk[5] = w * row_s[5];
-                } else {
-                    all_ok = false;
-                    break;
-                }
-            }
-            if all_ok {
-                return;
-            }
-        } else if x.row_stride() == 1
-            && let (Ok(v0), Ok(v1), Ok(v2), Ok(v3), Ok(v4), Ok(v5)) = (
-                x.submatrix(k0, c0, kc, 1),
-                x.submatrix(k0, c0 + 1, kc, 1),
-                x.submatrix(k0, c0 + 2, kc, 1),
-                x.submatrix(k0, c0 + 3, kc, 1),
-                x.submatrix(k0, c0 + 4, kc, 1),
-                x.submatrix(k0, c0 + 5, kc, 1),
-            )
-            && let (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4), Some(s5)) = (
-                v0.try_as_col_major_slice(),
-                v1.try_as_col_major_slice(),
-                v2.try_as_col_major_slice(),
-                v3.try_as_col_major_slice(),
-                v4.try_as_col_major_slice(),
-                v5.try_as_col_major_slice(),
-            )
-        {
+            return;
+        }
+        if let Some((data, ldx)) = x.try_strided_col_major() {
+            let base = c0 * ldx + k0;
+            let s0 = &data[base..base + kc];
+            let s1 = &data[base + ldx..base + ldx + kc];
+            let s2 = &data[base + 2 * ldx..base + 2 * ldx + kc];
+            let s3 = &data[base + 3 * ldx..base + 3 * ldx + kc];
+            let s4 = &data[base + 4 * ldx..base + 4 * ldx + kc];
+            let s5 = &data[base + 5 * ldx..base + 5 * ldx + kc];
             for ((p, chunk), &w) in strip
                 .as_chunks_mut::<NR>()
                 .0
@@ -651,6 +697,34 @@ pub(crate) fn pack_b_weighted_micro_6(
             chunk[3] = w * x[(kp, c0 + 3)];
             chunk[4] = w * x[(kp, c0 + 4)];
             chunk[5] = w * x[(kp, c0 + 5)];
+        }
+        return;
+    }
+
+    if nr_rem == 0 {
+        strip.fill(0.0);
+        return;
+    }
+    if let Some((data, ldx)) = x.try_strided_row_major() {
+        let mut row_off = k0 * ldx + c0;
+        for (chunk, &w) in strip.as_chunks_mut::<NR>().0.iter_mut().zip(w_slice.iter()) {
+            let row_s = &data[row_off..row_off + nr_rem];
+            for (slot, &xv) in chunk[..nr_rem].iter_mut().zip(row_s.iter()) {
+                *slot = w * xv;
+            }
+            chunk[nr_rem..].fill(0.0);
+            row_off += ldx;
+        }
+        return;
+    }
+    if let Some((data, ldx)) = x.try_strided_col_major() {
+        strip.fill(0.0);
+        let chunks = strip.as_chunks_mut::<NR>().0;
+        for d in 0..nr_rem {
+            let col_s = &data[(c0 + d) * ldx + k0..(c0 + d) * ldx + k0 + kc];
+            for ((chunk, &xv), &w) in chunks.iter_mut().zip(col_s.iter()).zip(w_slice.iter()) {
+                chunk[d] = w * xv;
+            }
         }
         return;
     }

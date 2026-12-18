@@ -511,6 +511,36 @@ impl<'a, T: Float> MatRef<'a, T> {
         self.data.get(..len)
     }
 
+    /// Returns `(backing_slice, col_stride)` when columns are unit-strided and non-overlapping
+    /// (`self.is_col_major()`), enabling zero-overhead strided column-major kernel loops where
+    /// column `j` (`0..nrows`) resides at `&backing_slice[j * col_stride .. j * col_stride + nrows]`.
+    #[inline]
+    #[must_use]
+    pub fn try_strided_col_major(self) -> Option<(&'a [T], usize)> {
+        if self.is_empty() {
+            Some((&[], 0))
+        } else if self.is_col_major() {
+            Some((self.data, self.col_stride))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(backing_slice, row_stride)` when rows are unit-strided and non-overlapping
+    /// (`self.is_row_major()`), enabling zero-overhead strided row-major kernel loops where
+    /// row `i` (`0..ncols`) resides at `&backing_slice[i * row_stride .. i * row_stride + ncols]`.
+    #[inline]
+    #[must_use]
+    pub fn try_strided_row_major(self) -> Option<(&'a [T], usize)> {
+        if self.is_empty() {
+            Some((&[], 0))
+        } else if self.is_row_major() {
+            Some((self.data, self.row_stride))
+        } else {
+            None
+        }
+    }
+
     /// Copies this view into a newly allocated 64-byte aligned column-major [`Mat<T>`].
     #[must_use]
     pub fn to_owned_mat(self) -> Mat<T> {
@@ -926,6 +956,191 @@ impl<'a, T: Float> MatMut<'a, T> {
         let len =
             contiguous_row_major_len(self.nrows, self.ncols, self.row_stride, self.col_stride)?;
         self.data.get_mut(..len)
+    }
+
+    /// Returns a contiguous mutable slice covering `row_start..row_start + len` of column `col`
+    /// when unit-strided (`row_stride == 1 || len <= 1`), without allocating or exposing inter-column gaps.
+    #[inline]
+    #[must_use]
+    pub fn col_slice_mut(&mut self, row_start: usize, col: usize, len: usize) -> Option<&mut [T]> {
+        if col >= self.ncols || row_start.checked_add(len).is_none_or(|end| end > self.nrows) {
+            return None;
+        }
+        if len == 0 {
+            return Some(&mut []);
+        }
+        if self.row_stride == 1 || len == 1 {
+            let start = row_start * self.row_stride + col * self.col_stride;
+            self.data.get_mut(start..start + len)
+        } else {
+            None
+        }
+    }
+
+    /// Returns a contiguous mutable slice covering `col_start..col_start + len` of row `row`
+    /// when unit-strided (`col_stride == 1 || len <= 1`), without allocating or exposing inter-row gaps.
+    #[inline]
+    #[must_use]
+    pub fn row_slice_mut(&mut self, row: usize, col_start: usize, len: usize) -> Option<&mut [T]> {
+        if row >= self.nrows || col_start.checked_add(len).is_none_or(|end| end > self.ncols) {
+            return None;
+        }
+        if len == 0 {
+            return Some(&mut []);
+        }
+        if self.col_stride == 1 || len == 1 {
+            let start = row * self.row_stride + col_start * self.col_stride;
+            self.data.get_mut(start..start + len)
+        } else {
+            None
+        }
+    }
+
+    /// Borrows `4` disjoint contiguous column segments `row_start..row_start + len` for columns
+    /// `col_start..col_start + 4` simultaneously on any column-major (packed or strided) view.
+    #[inline]
+    #[must_use]
+    pub fn col_slices_4_mut(
+        &mut self,
+        row_start: usize,
+        col_start: usize,
+        len: usize,
+    ) -> Option<[&mut [T]; 4]> {
+        if !self.is_col_major()
+            || col_start.checked_add(4).is_none_or(|end| end > self.ncols)
+            || row_start.checked_add(len).is_none_or(|end| end > self.nrows)
+        {
+            return None;
+        }
+        if len == 0 {
+            return Some([&mut [], &mut [], &mut [], &mut []]);
+        }
+        let cs = self.col_stride;
+        let base = col_start * cs + row_start;
+        let rem = self.data.get_mut(base..)?;
+        let (c0, rem) = rem.split_at_mut_checked(cs)?;
+        let (c1, rem) = rem.split_at_mut_checked(cs)?;
+        let (c2, rem) = rem.split_at_mut_checked(cs)?;
+        let c3 = rem.get_mut(..len)?;
+        Some([&mut c0[..len], &mut c1[..len], &mut c2[..len], c3])
+    }
+
+    /// Borrows `6` disjoint contiguous column segments `row_start..row_start + len` for columns
+    /// `col_start..col_start + 6` simultaneously on any column-major (packed or strided) view.
+    #[inline]
+    #[must_use]
+    pub fn col_slices_6_mut(
+        &mut self,
+        row_start: usize,
+        col_start: usize,
+        len: usize,
+    ) -> Option<[&mut [T]; 6]> {
+        if !self.is_col_major()
+            || col_start.checked_add(6).is_none_or(|end| end > self.ncols)
+            || row_start.checked_add(len).is_none_or(|end| end > self.nrows)
+        {
+            return None;
+        }
+        if len == 0 {
+            return Some([&mut [], &mut [], &mut [], &mut [], &mut [], &mut []]);
+        }
+        let cs = self.col_stride;
+        let base = col_start * cs + row_start;
+        let rem = self.data.get_mut(base..)?;
+        let (c0, rem) = rem.split_at_mut_checked(cs)?;
+        let (c1, rem) = rem.split_at_mut_checked(cs)?;
+        let (c2, rem) = rem.split_at_mut_checked(cs)?;
+        let (c3, rem) = rem.split_at_mut_checked(cs)?;
+        let (c4, rem) = rem.split_at_mut_checked(cs)?;
+        let c5 = rem.get_mut(..len)?;
+        Some([
+            &mut c0[..len],
+            &mut c1[..len],
+            &mut c2[..len],
+            &mut c3[..len],
+            &mut c4[..len],
+            c5,
+        ])
+    }
+
+    /// Borrows `4` disjoint contiguous row segments `col_start..col_start + len` for rows
+    /// `row_start..row_start + 4` simultaneously on any row-major (packed or strided) view.
+    #[inline]
+    #[must_use]
+    pub fn row_slices_4_mut(
+        &mut self,
+        row_start: usize,
+        col_start: usize,
+        len: usize,
+    ) -> Option<[&mut [T]; 4]> {
+        if !self.is_row_major()
+            || row_start.checked_add(4).is_none_or(|end| end > self.nrows)
+            || col_start.checked_add(len).is_none_or(|end| end > self.ncols)
+        {
+            return None;
+        }
+        if len == 0 {
+            return Some([&mut [], &mut [], &mut [], &mut []]);
+        }
+        let rs = self.row_stride;
+        let base = row_start * rs + col_start;
+        let rem = self.data.get_mut(base..)?;
+        let (r0, rem) = rem.split_at_mut_checked(rs)?;
+        let (r1, rem) = rem.split_at_mut_checked(rs)?;
+        let (r2, rem) = rem.split_at_mut_checked(rs)?;
+        let r3 = rem.get_mut(..len)?;
+        Some([&mut r0[..len], &mut r1[..len], &mut r2[..len], r3])
+    }
+
+    /// Borrows `8` disjoint contiguous row segments `col_start..col_start + len` for rows
+    /// `row_start..row_start + 8` simultaneously on any row-major (packed or strided) view.
+    #[inline]
+    #[must_use]
+    pub fn row_slices_8_mut(
+        &mut self,
+        row_start: usize,
+        col_start: usize,
+        len: usize,
+    ) -> Option<[&mut [T]; 8]> {
+        if !self.is_row_major()
+            || row_start.checked_add(8).is_none_or(|end| end > self.nrows)
+            || col_start.checked_add(len).is_none_or(|end| end > self.ncols)
+        {
+            return None;
+        }
+        if len == 0 {
+            return Some([
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+            ]);
+        }
+        let rs = self.row_stride;
+        let base = row_start * rs + col_start;
+        let rem = self.data.get_mut(base..)?;
+        let (r0, rem) = rem.split_at_mut_checked(rs)?;
+        let (r1, rem) = rem.split_at_mut_checked(rs)?;
+        let (r2, rem) = rem.split_at_mut_checked(rs)?;
+        let (r3, rem) = rem.split_at_mut_checked(rs)?;
+        let (r4, rem) = rem.split_at_mut_checked(rs)?;
+        let (r5, rem) = rem.split_at_mut_checked(rs)?;
+        let (r6, rem) = rem.split_at_mut_checked(rs)?;
+        let r7 = rem.get_mut(..len)?;
+        Some([
+            &mut r0[..len],
+            &mut r1[..len],
+            &mut r2[..len],
+            &mut r3[..len],
+            &mut r4[..len],
+            &mut r5[..len],
+            &mut r6[..len],
+            r7,
+        ])
     }
 
     /// Splits a column-major mutable view into two disjoint mutable column blocks
@@ -1504,6 +1719,67 @@ mod tests {
         assert!(!bcast_col.is_row_major());
         assert_eq!(bcast_col.try_as_col_major_slice(), None);
         assert_eq!(bcast_col.try_as_row_major_slice(), None);
+    }
+
+    #[test]
+    fn strided_multi_col_and_multi_row_slice_helpers_preserve_gaps() {
+        let mut buf = vec![-1.0_f64; 12 * 8];
+        {
+            let mut full = MatMut::from_col_major_slice_mut(&mut buf, 12, 8).unwrap();
+            let mut sub = full.reborrow_mut().submatrix_mut(2, 1, 8, 6).unwrap();
+            assert_eq!(sub.as_ref().try_strided_col_major().unwrap().1, 12);
+            assert!(sub.as_ref().try_strided_row_major().is_none());
+
+            let cols6 = sub.col_slices_6_mut(1, 0, 5).unwrap();
+            for (j, col) in cols6.into_iter().enumerate() {
+                for (i, slot) in col.iter_mut().enumerate() {
+                    *slot = (j * 10 + i) as f64;
+                }
+            }
+            let cols4 = sub.col_slices_4_mut(0, 2, 2).unwrap();
+            cols4[0][0] = 100.0;
+            cols4[3][1] = 200.0;
+            sub.col_slice_mut(6, 5, 2).unwrap().copy_from_slice(&[77.0, 88.0]);
+        }
+        let check = MatRef::from_col_major_slice(&buf, 12, 8).unwrap();
+        assert_eq!(check[(3, 1)], 0.0);
+        assert_eq!(check[(7, 6)], 54.0);
+        assert_eq!(check[(2, 3)], 100.0);
+        assert_eq!(check[(3, 6)], 200.0);
+        assert_eq!(check[(8, 6)], 77.0);
+        assert_eq!(check[(9, 6)], 88.0);
+        // Padding outside submatrix (rows 0..2, 10..12, cols 0 and 7) untouched.
+        assert_eq!(check[(0, 1)], -1.0);
+        assert_eq!(check[(11, 6)], -1.0);
+        assert_eq!(check[(3, 0)], -1.0);
+        assert_eq!(check[(3, 7)], -1.0);
+
+        let mut rbuf = vec![-2.0_f64; 10 * 9];
+        {
+            let mut full = MatMut::from_row_major_slice_mut(&mut rbuf, 10, 9).unwrap();
+            let mut sub = full.reborrow_mut().submatrix_mut(1, 2, 8, 6).unwrap();
+            assert_eq!(sub.as_ref().try_strided_row_major().unwrap().1, 9);
+            assert!(sub.as_ref().try_strided_col_major().is_none());
+
+            let rows8 = sub.row_slices_8_mut(0, 1, 4).unwrap();
+            for (i, row) in rows8.into_iter().enumerate() {
+                for (j, slot) in row.iter_mut().enumerate() {
+                    *slot = (i * 10 + j) as f64;
+                }
+            }
+            let rows4 = sub.row_slices_4_mut(4, 0, 1).unwrap();
+            rows4[3][0] = 333.0;
+            sub.row_slice_mut(0, 5, 1).unwrap()[0] = 444.0;
+        }
+        let rcheck = MatRef::from_row_major_slice(&rbuf, 10, 9).unwrap();
+        assert_eq!(rcheck[(1, 3)], 0.0);
+        assert_eq!(rcheck[(8, 6)], 73.0);
+        assert_eq!(rcheck[(8, 2)], 333.0);
+        assert_eq!(rcheck[(1, 7)], 444.0);
+        assert_eq!(rcheck[(0, 3)], -2.0);
+        assert_eq!(rcheck[(9, 3)], -2.0);
+        assert_eq!(rcheck[(1, 0)], -2.0);
+        assert_eq!(rcheck[(1, 8)], -2.0);
     }
 
     #[test]
