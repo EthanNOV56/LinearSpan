@@ -31,6 +31,8 @@ forbidden_prod_deps = [
     "blas-src",
     "lapack-src",
     "openblas-src",
+    "lapack-sys",
+    "lax",
     "num-complex",
     "statrs",
     "thiserror",
@@ -57,6 +59,7 @@ amd = ["linearspan-bench"]
 faer = ["linearspan-bench"]
 nalgebra = ["linearspan-bench"]
 ndarray = ["linearspan-bench"]
+ndarray-linalg = ["linearspan-bench"]
 criterion = ["linearspan-bench"]
 
 [unsafe_audit]

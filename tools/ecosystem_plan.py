@@ -1,6 +1,6 @@
 """Shared cases for the ecosystem timing driver and the independent TSV reader."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 BLAS = ("dot", "gemv", "gemm", "gram", "weighted", "syrk_diag")
 SOLVERS = ("cholesky", "solve", "lstsq", "eigh", "svd")
@@ -77,7 +77,7 @@ class Case:
     @property
     def rivals(self):
         if self.drivers:
-            return tuple(f"scipy-{name}" for name in self.drivers)
+            return self.drivers
         if self.threads > 1:
             return ("faer", "numpy")
         if self.op in PREPARED:
@@ -91,7 +91,8 @@ class Case:
         return ("faer", "nalgebra", "numpy")
 
     def key(self, rival):
-        return "8" if self.drivers else "7", str(self.threads), self.name, rival
+        regime = {"ndarray-linalg": "9", "eigen": "10", "cholmod": "10"}.get(rival)
+        return regime or ("8" if rival.startswith("scipy-") else "7"), str(self.threads), self.name, rival
 
 
 def regressions():
@@ -138,17 +139,40 @@ def scipy_cases(threads):
     for n in (128, 512):
         samples = 7 if n == 128 else 5
         yield Case("cholesky", n, n, threads, 4 if n == 128 else 1, samples,
-                   drivers=("potrf",))
-        yield Case("eigh", n, n, threads, 1, samples, drivers=("evr", "evd"))
-        yield Case("svd", n, n, threads, 1, samples, drivers=("gesdd", "gesvd"))
-    yield Case("lstsq", 50_000, 20, threads, 1, 7, drivers=("gelsy", "gelsd"))
+                   drivers=("scipy-potrf",))
+        yield Case("eigh", n, n, threads, 1, samples, drivers=("scipy-evr", "scipy-evd"))
+        yield Case("svd", n, n, threads, 1, samples, drivers=("scipy-gesdd", "scipy-gesvd"))
+    yield Case("lstsq", 50_000, 20, threads, 1, 7, drivers=("scipy-gelsy", "scipy-gelsd"))
     if threads == 1:
-        yield Case("cholrhs", 35, 35, 1, 64, 7, "2I+11T", ("potrs",))
-        yield Case("hp", 100_000, 3, 1, 1, 7, drivers=("pbtrf-pbtrs",))
-        yield Case("hpreuse", 100_000, 3, 1, 1, 7, drivers=("pbtrs",))
-        yield Case("griddirect", 50, 1, 1, 1, 7, drivers=("SuperLU",))
-        yield Case("gridcg", 50, 1, 1, 1, 7, drivers=("cg",))
-        yield Case("lyapunov", 32, 32, 1, 4, 7, drivers=("bilinear",))
+        yield Case("cholrhs", 35, 35, 1, 64, 7, "2I+11T", ("scipy-potrs",))
+        yield Case("hp", 100_000, 3, 1, 1, 7, drivers=("scipy-pbtrf-pbtrs",))
+        yield Case("hpreuse", 100_000, 3, 1, 1, 7, drivers=("scipy-pbtrs",))
+        yield Case("griddirect", 50, 1, 1, 1, 7, drivers=("scipy-SuperLU",))
+        yield Case("gridcg", 50, 1, 1, 1, 7, drivers=("scipy-cg",))
+        yield Case("lyapunov", 32, 32, 1, 4, 7, drivers=("scipy-bilinear",))
+
+
+def solver_cases(threads, engine):
+    # Reuse the exact inputs, sample counts and layouts of the main catalog.
+    for case in cases(threads):
+        if case.op in SOLVERS and (case.rows in (128, 512, 50_000)
+                                   or case.variant in ("rank-one", "cutoff")):
+            yield replace(case, drivers=(engine,))
+
+
+def ndarray_linalg_cases(threads):
+    yield from solver_cases(threads, "ndarray-linalg")
+
+
+def eigen_cases(threads):
+    if threads == 1:
+        yield from solver_cases(threads, "eigen")
+        grid = next(c for c in scipy_cases(1) if c.op == "griddirect")
+        yield replace(grid, drivers=("eigen", "cholmod"))
+
+
+SCHEDULES = {"ecosystem": cases, "scipy": scipy_cases,
+             "ndarray-linalg": ndarray_linalg_cases, "eigen": eigen_cases}
 
 
 def manifest(schedule=cases):
@@ -158,5 +182,5 @@ def manifest(schedule=cases):
 
 def sample_plans():
     return {case.key(rival): (2, case.inner, case.samples)
-            for schedule in (cases, scipy_cases) for t in (1, 4)
+            for schedule in SCHEDULES.values() for t in (1, 4)
             for case in schedule(t) for rival in case.rivals}

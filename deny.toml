@@ -28,6 +28,16 @@ allow = [
     "BSL-1.0",
 ]
 
+# Build tools for the unpublished OpenBLAS benchmark only. Recheck
+# the licenses before accepting different versions of these packages.
+[[licenses.exceptions]]
+crate = "option-ext@=0.2.0"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "webpki-roots@=1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
@@ -38,11 +48,13 @@ skip-tree = [
 deny = [
     { name = "blas-src", reason = "LinearSpan is 100% pure Rust with zero system BLAS/LAPACK FFI." },
     { name = "lapack-src", reason = "LinearSpan is 100% pure Rust with zero system BLAS/LAPACK FFI." },
-    { name = "openblas-src", reason = "LinearSpan is 100% pure Rust with zero system BLAS/LAPACK FFI." },
-    { name = "ndarray-linalg", reason = "LinearSpan forbids C/Fortran BLAS/LAPACK bindings." },
+    { name = "openblas-src", wrappers = ["lax"], reason = "Only the optional benchmark LAPACK backend may link OpenBLAS." },
+    { name = "lapack-sys", wrappers = ["lax"], reason = "Only the optional benchmark backend may use LAPACK." },
+    { name = "lax", wrappers = ["ndarray-linalg"], reason = "Only the benchmark ndarray-linalg adapter may use lax." },
+    { name = "ndarray-linalg", wrappers = ["linearspan-bench"], reason = "The LAPACK comparison is exclusive to the unpublished benchmark runner." },
     { name = "nalgebra", wrappers = ["linearspan-bench"], reason = "Only the unpublished benchmark runner may compare nalgebra." },
-    { name = "ndarray", wrappers = ["linearspan-bench"], reason = "Only the unpublished benchmark runner may compare ndarray." },
-    { name = "num-complex", wrappers = ["faer", "faer-traits", "gemm", "gemm-common", "gemm-c32", "gemm-c64", "gemm-f32", "gemm-f64", "nano-gemm", "nano-gemm-c32", "nano-gemm-c64", "pulp", "nalgebra", "ndarray", "simba"], reason = "Publishable crates use zero-dependency Complex64. Only benchmark dependencies use num-complex." },
+    { name = "ndarray", wrappers = ["linearspan-bench", "ndarray-linalg"], reason = "Only the unpublished benchmark runner may compare ndarray." },
+    { name = "num-complex", wrappers = ["faer", "faer-traits", "gemm", "gemm-common", "gemm-c32", "gemm-c64", "gemm-f32", "gemm-f64", "nano-gemm", "nano-gemm-c32", "nano-gemm-c64", "pulp", "nalgebra", "ndarray", "ndarray-linalg", "cauchy", "simba"], reason = "Publishable crates use zero-dependency Complex64. Only benchmark dependencies use num-complex." },
 ]
 
 [sources]

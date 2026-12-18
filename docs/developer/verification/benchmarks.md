@@ -263,6 +263,44 @@ residual limits are 1e-11 for banded SPD, 1e-12 for the direct sparse
 solve and 1e-10 for CG. The Lyapunov shift terminates after 32 powers,
 giving an independent finite sum for the solution.
 
+## Optional native comparisons
+
+The following suites reuse the [same fixtures and sample counts](../../../tools/ecosystem_plan.py).
+They have separate reports and do not change the 0.1.0 workload list.
+Both compare Cholesky, LU with a solve, symmetric eigenpairs and thin SVD at
+orders 128 and 512, plus a 50,000 × 20 least-squares fit. Single-thread
+runs also cover two rectangular rank-one SVDs and a spectral cutoff.
+Validation uses [independent checks](../../../tools/ecosystem_validation.py)
+outside the timer. All inputs use the same column-major binary64 payload.
+
+| Command | Requirements in addition to NumPy | Pairs |
+| --- | --- | ---: |
+| `just bench-ndarray-linalg` | System OpenBLAS development files and `pkg-config` | 12 single-thread and 9 four-thread |
+| `just bench-eigen` | A C++20 GCC or Clang toolchain, Eigen, SuiteSparse CHOLMOD 5 and their `pkg-config` files | 13 Eigen and 1 CHOLMOD, all single-thread |
+
+The [ndarray-linalg adapter](../../../crates/linearspan-bench/src/ecosystem/ndarray_linalg_adapter.rs)
+uses the [Rust LAPACK interface](https://docs.rs/ndarray-linalg/0.18.1/ndarray_linalg/)
+with `openblas-system`. The feature is off by default. Its own default
+features stay off so [ordinary ndarray](../../../crates/linearspan-bench/src/ecosystem/ndarray_adapter.rs)
+continues to use matrixmultiply. The TSV records the crate version and
+the system OpenBLAS version reported by `pkg-config`. Record any runtime
+library overrides separately. Several LAPACK interfaces can share a backend.
+
+The [C++ worker](../../../crates/linearspan-bench/eigen.cpp) runs in a
+separate process on little-endian hosts. The recipe uses `-O3 -march=native`
+without fast math. [Eigen](https://libeigen.gitlab.io/eigen/docs-nightly/group__TutorialLinearAlgebra.html)
+uses LLT, partial-pivot LU, column-pivoted QR, SelfAdjointEigenSolver
+and BDCSVD. The 50 × 50 shifted grid compares Eigen SimplicialLLT and
+[SuiteSparse CHOLMOD](https://github.com/DrTimothyAldenDavis/SuiteSparse)
+with AMD ordering. The timer includes symbolic analysis, factorization
+and the solve. The separate grid stencil checks the residual.
+
+Run each recipe with `--smoke` to verify the setup. For repeated measurements
+build once, then use `python3 -B tools/benchmark_ecosystem.py` with
+`--ndarray-linalg` or `--eigen` and `--profile` for each run. Finish a
+suite before rebuilding the Rust binary with a different feature set.
+The same strict comparator accepts each suite separately.
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity

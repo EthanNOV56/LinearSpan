@@ -97,7 +97,9 @@
   rank-deficient fits, sparse triangles and storage reuse. The
   [developer guide](docs/developer/README.md) covers verification and release.
 - `just bench-ecosystem` compares with faer, ndarray, nalgebra and NumPy.
-  Use `--scipy` for a separate solver comparison. See the
+  Use `--scipy` for a separate solver comparison. Optional
+  `just bench-ndarray-linalg` and `just bench-eigen` runs add OpenBLAS,
+  Eigen and CHOLMOD comparisons to the unpublished benchmark runner. See the
   [benchmark report](docs/developer/verification/benchmarks.md) for validation failures and timings.
 - Tall QR panels share a transposed matrix-vector product across four
   columns. Unpivoted trials replay the input only when needed.

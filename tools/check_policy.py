@@ -293,6 +293,25 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
                     f"(allowed: {heavy_deps[dep_name]})"
                 )
 
+    # cargo-deny license exceptions match a package anywhere in the graph.
+    # Check the complete published graph independently, even when an optional
+    # or target-specific dependency would bring a benchmark tool in indirectly.
+    exceptions = tomllib.loads((repo_root / "deny.toml").read_text())["licenses"].get("exceptions", [])
+    restricted = forbidden_prod_deps | bench_only | {r["crate"].split("@")[0] for r in exceptions}
+    cmd = ["cargo", "tree", "--workspace", "--all-features", "--target", "all",
+           "--edges", "normal,build,dev", "--prefix", "none", "--format", "{p}"]
+    for name in sorted(bench_only):
+        cmd.extend(["--exclude", name])
+    tree = run_cmd(cmd, cwd=repo_root)
+    if tree.returncode:
+        findings.append(f"cannot check publishable dependency tree: {tree.stderr.strip()}")
+    else:
+        resolved = {line.split()[0] for line in tree.stdout.splitlines() if line.strip()}
+        for name in sorted((ws_names - bench_only) - resolved):
+            findings.append(f"publishable crate missing from dependency tree: {name}")
+        for name in sorted(restricted & resolved):
+            findings.append(f"benchmark-only or forbidden package in publishable tree: {name}")
+
     findings.extend(detect_cycles(adj))
 
     for group in independent_siblings:

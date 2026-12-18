@@ -49,6 +49,8 @@ and tests the tools themselves. No published crate requires Python.
 - `just bench --bench-small` times small Rust kernels.
   `just bench-ecosystem --smoke` checks the Rust and NumPy benchmark
   adapters. `just bench-ecosystem --scipy` times the separate solver suite.
+  For [optional native comparisons](verification/benchmarks.md#optional-native-comparisons),
+  run `just bench-ndarray-linalg` or `just bench-eigen`.
   Use [compare_benchmarks.py](../../tools/compare_benchmarks.py) to score
   repeated runs as described in the [measurement protocol](verification/benchmarks.md).
 - [Upstream regressions](verification/upstream-regressions.md) records where a test

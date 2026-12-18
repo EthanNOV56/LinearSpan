@@ -14,10 +14,10 @@ import time
 
 if __package__:
     from .compare_benchmarks import SAMPLED_HEADER
-    from .ecosystem_plan import PITCHED, cases, scipy_cases
+    from .ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 else:
     from compare_benchmarks import SAMPLED_HEADER
-    from ecosystem_plan import PITCHED, cases, scipy_cases
+    from ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 
 ROOT = Path(__file__).resolve().parents[1]
 THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
@@ -211,6 +211,8 @@ def worker(binary, case, engine, x, y, payload):
     if python_engine(engine) and case.threads == 1:
         yield PythonWorker(case, engine, x, y)
         return
+    if engine in ("eigen", "cholmod"):
+        binary = binary.with_name("linearspan-eigen" + binary.suffix)
     args = ([sys.executable, "-B", __file__, "--python-worker"] if python_engine(engine)
             else [binary, "--ecosystem-worker"])
     env = dict(os.environ, **{k: str(case.threads) for k in THREAD_VARS})
@@ -312,10 +314,15 @@ def group(args):
           file=sys.stderr, flush=True)
     failures = 0
     seen = set()
-    schedule = scipy_cases if args.scipy else cases
-    suite = "scipy" if args.scipy else "ecosystem"
+    suite = args.suite
+    schedule = SCHEDULES[suite]
+    backend = ""
+    if suite == "ndarray-linalg":
+        # Read the system backend version in the runner, outside both timers.
+        version = subprocess.check_output(["pkg-config", "--modversion", "openblas"], text=True)
+        backend = "+OpenBLAS-" + version.strip()
     if args.smoke:
-        suite = "scipy-smoke" if args.scipy else "eco-smoke"
+        suite = "eco-smoke" if suite == "ecosystem" else suite + "-smoke"
     for case in schedule(args.group):
         if args.smoke and not case.variant and case.op in seen:
             continue
@@ -338,7 +345,7 @@ def group(args):
                               "scheduler": usage_pair, "validation": validation}), file=sys.stderr, flush=True)
             output.writerow([suite, case.key(rival)[0],
                              case.threads, case.name, str(not bad).lower(), *stats(a, case.inner),
-                             *stats(b, case.inner), rival, "required", version, validation,
+                             *stats(b, case.inner), rival, "required", version + backend, validation,
                              warmups, case.inner, ",".join(map(str, a)), ",".join(map(str, b))])
             sys.stdout.flush()
     return failures
@@ -351,7 +358,12 @@ def main():
     parser.add_argument("--binary", type=Path, default=target / "release" / exe)
     parser.add_argument("--smoke", action="store_true", help="one regular size per operation and all regression fixtures, no release vote")
     parser.add_argument("--profile", action="store_true", help="extra Linux scheduler measurements")
-    parser.add_argument("--scipy", action="store_true", help="specialist SciPy solver suite")
+    suites = parser.add_mutually_exclusive_group()
+    for name, help_text in (("scipy", "SciPy solver drivers"),
+                            ("ndarray-linalg", "ndarray-linalg with system OpenBLAS"),
+                            ("eigen", "Eigen and CHOLMOD, single thread")):
+        suites.add_argument("--" + name, action="store_const", const=name, dest="suite", help=help_text)
+    parser.set_defaults(suite="ecosystem")
     parser.add_argument("--python-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--group", type=int, choices=(1, 4), help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -360,6 +372,8 @@ def main():
     args.binary = args.binary.resolve()
     if not args.binary.is_file():
         parser.error("build the release binary with cargo build --release -p linearspan-bench")
+    if args.suite == "eigen" and not args.binary.with_name("linearspan-eigen" + args.binary.suffix).is_file():
+        parser.error("build the Eigen and CHOLMOD worker beside linearspan-bench")
     if args.group:
         if any(os.environ.get(k) != "1" for k in THREAD_VARS):
             parser.error("launch the driver without --group to configure all thread budgets")
@@ -369,6 +383,8 @@ def main():
     # in fresh children after setting all thread variables.
     status = 0
     for threads in (1, 4):
+        if not any(SCHEDULES[args.suite](threads)):
+            continue
         # The coordinator's validation BLAS uses one thread. Only timed
         # worker processes receive the requested multi-thread budget.
         env = dict(os.environ, **{k: "1" for k in THREAD_VARS})
@@ -376,8 +392,8 @@ def main():
                "--binary", str(args.binary)]
         if args.smoke:
             cmd.append("--smoke")
-        if args.scipy:
-            cmd.append("--scipy")
+        if args.suite != "ecosystem":
+            cmd.append("--" + args.suite)
         if args.profile:
             cmd.append("--profile")
         proc = subprocess.run(cmd, env=env, check=False)

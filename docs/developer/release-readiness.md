@@ -55,6 +55,9 @@ allocations and peak memory. Profile misses and rerun.
 
 Run the [workspace checks](../../justfile) sequentially with four build jobs.
 Use Python 3 with NumPy and SciPy for independent numerical checks.
+Testing the entire workspace with `--all-features` includes the benchmark
+crate's optional solver adapter and needs system OpenBLAS development
+files. The five publishable crates have no such requirement.
 
 ```sh
 just ci

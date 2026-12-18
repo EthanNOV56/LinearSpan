@@ -64,8 +64,8 @@ def read_manifest(path):
                     raise ValueError(f"{where}: duplicate case {key}")
                 target[key] = side, role
     if path == MANIFEST:
-        cases["ecosystem"] = ecosystem_plan.manifest()
-        cases["scipy"] = ecosystem_plan.manifest(ecosystem_plan.scipy_cases)
+        for suite, schedule in ecosystem_plan.SCHEDULES.items():
+            cases[suite] = ecosystem_plan.manifest(schedule)
     return cases
 
 
@@ -164,8 +164,8 @@ def read_run(path, cases):
                     raise ValueError("mixed or unknown suites")
                 suite = row[0]
                 key, measurement = parse_row(row[1:], header != HEADER,
-                                             cases[suite], versions, ecosystem=suite in ("ecosystem", "scipy"))
-                if suite in ("ecosystem", "scipy") and measurement.plan != plans.get(key):
+                                             cases[suite], versions, ecosystem=suite in ecosystem_plan.SCHEDULES)
+                if suite in ecosystem_plan.SCHEDULES and measurement.plan != plans.get(key):
                     raise ValueError(f"unexpected ecosystem sample plan for {key}")
                 if key in rows:
                     raise ValueError(f"duplicate {key}")

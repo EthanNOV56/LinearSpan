@@ -82,6 +82,17 @@ bench-ecosystem *args:
     @cargo build --release -p linearspan-bench
     @{{python}} -B tools/benchmark_ecosystem.py {{args}}
 
+# Compare ndarray-linalg solvers using system OpenBLAS (opt-in)
+bench-ndarray-linalg *args:
+    @cargo build --release -p linearspan-bench --features ndarray-linalg
+    @{{python}} -B tools/benchmark_ecosystem.py --ndarray-linalg {{args}}
+
+# Run Eigen and SuiteSparse CHOLMOD in a separate process (C++20, pkg-config)
+bench-eigen *args:
+    @cargo build --release -p linearspan-bench
+    @{{env_var_or_default("CXX", "c++")}} -std=c++20 -O3 -DNDEBUG -march=native crates/linearspan-bench/eigen.cpp $(pkg-config --cflags --libs eigen3 CHOLMOD) -o "{{env_var_or_default("CARGO_TARGET_DIR", "target")}}/release/linearspan-eigen"
+    @{{python}} -B tools/benchmark_ecosystem.py --eigen {{args}}
+
 # List and build archives for all five publishable crates without uploading
 publish-check:
     {{python}} -B tools/check_packages.py

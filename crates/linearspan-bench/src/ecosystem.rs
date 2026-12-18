@@ -7,6 +7,8 @@ mod faer_adapter;
 mod linearspan_adapter;
 mod nalgebra_adapter;
 mod ndarray_adapter;
+#[cfg(feature = "ndarray-linalg")]
+mod ndarray_linalg_adapter;
 
 use std::hint::black_box;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -59,6 +61,8 @@ enum Engine {
     LinearSpan,
     Faer,
     Ndarray,
+    #[cfg(feature = "ndarray-linalg")]
+    NdarrayLinalg,
     Nalgebra,
 }
 
@@ -68,6 +72,8 @@ impl Engine {
             Self::LinearSpan => env!("CARGO_PKG_VERSION"),
             Self::Faer => "0.23.2",
             Self::Ndarray => "0.17.2",
+            #[cfg(feature = "ndarray-linalg")]
+            Self::NdarrayLinalg => "0.18.1",
             Self::Nalgebra => "0.34.2",
         }
     }
@@ -79,6 +85,12 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         Some("linearspan") => Engine::LinearSpan,
         Some("faer") => Engine::Faer,
         Some("ndarray") => Engine::Ndarray,
+        #[cfg(feature = "ndarray-linalg")]
+        Some("ndarray-linalg") => Engine::NdarrayLinalg,
+        #[cfg(not(feature = "ndarray-linalg"))]
+        Some("ndarray-linalg") => {
+            return Err("enable linearspan-bench's ndarray-linalg feature".into());
+        }
         Some("nalgebra") => Engine::Nalgebra,
         _ => return Err("unknown ecosystem engine".into()),
     };
@@ -113,6 +125,12 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
             .filter(|&x| x > 0)
             .ok_or("expected a positive integer")
     };
+    #[cfg(feature = "ndarray-linalg")]
+    if engine == Engine::NdarrayLinalg
+        && !matches!(op, Cholesky | Solve | LeastSquares | SymEig | Svd)
+    {
+        return Err("unsupported ndarray-linalg operation".into());
+    }
     let (m, n, threads, inner) = (field()?, field()?, field()?, field()?);
     let pitched = matches!(command, Some("skiprows" | "skipcols"));
     let physical = m
@@ -278,6 +296,8 @@ pub(crate) fn worker() -> Result<(), String> {
         Engine::LinearSpan => linearspan_adapter::run(&mut session, job),
         Engine::Faer => faer_adapter::run(&mut session, job),
         Engine::Ndarray => ndarray_adapter::run(&mut session, job),
+        #[cfg(feature = "ndarray-linalg")]
+        Engine::NdarrayLinalg => ndarray_linalg_adapter::run(&mut session, job),
         Engine::Nalgebra => nalgebra_adapter::run(&mut session, job),
     }
 }
@@ -346,11 +366,22 @@ mod tests {
     }
 
     #[test]
+    fn ndarray_solver_backend_is_opt_in_and_distinct_from_matrixmultiply() {
+        let request = "ndarray-linalg svd 6 27 4 1";
+        assert_eq!(parse(request).is_ok(), cfg!(feature = "ndarray-linalg"));
+        assert!(parse("ndarray-linalg gemm 8 8 1 1").is_err());
+        assert!(parse("ndarray svd 6 27 1 1").is_err());
+        assert!(parse("ndarray gemm 8 8 1 1").is_ok());
+    }
+
+    #[test]
     fn reported_versions_match_the_dependency_pins() {
         let manifest = include_str!("../Cargo.toml");
         for (name, engine) in [
             ("faer", Engine::Faer),
             ("ndarray", Engine::Ndarray),
+            #[cfg(feature = "ndarray-linalg")]
+            ("ndarray-linalg", Engine::NdarrayLinalg),
             ("nalgebra", Engine::Nalgebra),
         ] {
             let prefix = format!("{name} = {{ version = \"={}\"", engine.version());

@@ -98,9 +98,11 @@ class ScheduleTests(unittest.TestCase):
         cases = [c for t in (1, 4) for c in plan.cases(t)]
         self.assertEqual(set(c.op for c in cases), set(plan.BLAS + plan.SOLVERS + plan.PREPARED))
         self.assertEqual(sum(len(c.rivals) for c in cases), len(plan.manifest()))
-        scipy = plan.manifest(plan.scipy_cases)
-        self.assertEqual(set(plan.manifest()) | set(scipy), set(plan.sample_plans()))
-        self.assertFalse(set(scipy).intersection(plan.manifest()))
+        suites = {name: plan.manifest(schedule) for name, schedule in plan.SCHEDULES.items()}
+        self.assertEqual({k: len(v) for k, v in suites.items()},
+                         {"ecosystem": 206, "scipy": 30, "ndarray-linalg": 21, "eigen": 14})
+        self.assertEqual(sum(map(len, suites.values())), len(plan.sample_plans()))
+        self.assertEqual(set().union(*suites.values()), set(plan.sample_plans()))
         seq = {c.name: c.seed for c in cases if c.threads == 1}
         for c in cases:
             self.assertEqual(seq[c.name], c.seed)
@@ -109,6 +111,22 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual("faer" in c.rivals, c.variant != "skipcols")
             self.assertEqual("numpy" in c.rivals, c.op not in plan.PREPARED)
         self.assertEqual(len(seq), sum(c.threads == 1 for c in cases))
+
+    def test_optional_rivals_reuse_the_original_inputs_and_sample_budgets(self):
+        self.assertEqual(list(plan.eigen_cases(4)), [])
+        for t in (1, 4):
+            original = {c.name: c for c in plan.cases(t)}
+            for c in (*plan.ndarray_linalg_cases(t), *plan.eigen_cases(t)):
+                if c.op == "griddirect":
+                    other = next(s for s in plan.scipy_cases(t) if s.op == c.op)
+                    self.assertEqual(c.rivals, ("eigen", "cholmod"))
+                else:
+                    other = original[c.name]
+                    self.assertIn(c.op, plan.SOLVERS)
+                    self.assertIn(c.rivals, (("ndarray-linalg",), ("eigen",)))
+                self.assertEqual(c, replace(other, drivers=c.drivers))
+                self.assertEqual(c.seed, other.seed)
+                self.assertTrue(all(not run.python_engine(r) for r in c.rivals))
 
     def test_specialist_cases_use_distinct_versions_and_matching_rhs(self):
         cases = list(plan.scipy_cases(1))
