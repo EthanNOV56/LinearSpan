@@ -298,6 +298,71 @@ fn is_diagonal(a: MatRef<'_, f64>) -> bool {
     (0..n).all(|j| (0..n).all(|i| i == j || a[(i, j)] == 0.))
 }
 
+// Scan the columns in the same pool as the subsequent reduction. Each
+// band computes its own extrema on validated input. Keep the canonical
+// column-major index even when two workers find invalid entries.
+fn check_input(a: MatRef<'_, f64>, par: Par) -> Result<Option<(f64, f64)>> {
+    let n = a.nrows();
+    if n < tridiag::PARALLEL_SYMV_MIN
+        || a.try_as_col_major_slice().is_none()
+        || par.partition_budget() == 1
+    {
+        validate_finite_mat_named("a", a)?;
+        return Ok(None);
+    }
+    let mut parts = [(f64::INFINITY, 0.0); 4];
+    crate::spectral::parallel_segments(par, &mut parts, 2, |start, group| {
+        for (i, bounds) in (start..).zip(group) {
+            let lo = i * n / 4;
+            let block = a.subcols(lo, (i + 1) * n / 4 - lo)?;
+            validate_finite_mat_named("a", block).map_err(|error| match error {
+                Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
+                    name,
+                    index: lo * n + index,
+                },
+                other => other,
+            })?;
+            *bounds = crate::spectral::magnitude_bounds(block);
+        }
+        Ok(())
+    })?;
+    Ok(parts
+        .into_iter()
+        .reduce(|(lo, hi), (x, y)| (lo.min(x), hi.max(y))))
+}
+
+// Keep transposed reads within a stripe. Independent bands of output
+// columns can be filled in parallel without changing the rounding of
+// symmetric_avg. Split by triangular area for long columns.
+fn copy_lower(input: &[f64], work: &mut [f64], n: usize, par: Par) -> Result<()> {
+    let copy = |lo: usize, batch: &mut [f64]| {
+        const STRIPE: usize = 32;
+        for start in (lo..n).step_by(STRIPE) {
+            let end = n.min(start + STRIPE);
+            for (j, col) in (lo..end).zip(batch.chunks_exact_mut(n)) {
+                for i in start.max(j)..end {
+                    col[i] = symmetric_avg(input[j * n + i], input[i * n + j]);
+                }
+            }
+        }
+    };
+    if n < tridiag::PARALLEL_SYMV_MIN || par.partition_budget() < 2 {
+        copy(0, work);
+        return Ok(());
+    }
+    let [i, j, k] = tridiag::lower_cuts(n);
+    let (a, rest) = work.split_at_mut(i * n);
+    let (b, rest) = rest.split_at_mut((j - i) * n);
+    let (c, d) = rest.split_at_mut((k - j) * n);
+    let mut jobs = [(0, a), (i, b), (j, c), (k, d)];
+    crate::spectral::parallel_segments(par, &mut jobs, 2, |_, group| {
+        for (start, cols) in group {
+            copy(*start, cols);
+        }
+        Ok(())
+    })
+}
+
 impl SymEig {
     /// Compute the symmetric eigendecomposition $A = Q \Lambda Q^\top$ of `a` with automatic
     /// FLOP- and outer-Rayon-aware parallelism dispatch.
@@ -366,7 +431,7 @@ impl SymEig {
         use crate::reuse::{resize, resize_mat};
 
         let n = validate_non_empty_square_mat("SymEig::factor", a)?;
-        validate_finite_mat_named("a", a)?;
+        let bounds = check_input(a, par)?;
         let SymEigBuffer {
             output:
                 Self {
@@ -423,7 +488,7 @@ impl SymEig {
             return qr_iter::sort_eigenpairs_in_place(d, q.as_mut());
         }
 
-        let (min_nonzero, max_abs) = crate::spectral::magnitude_bounds(a);
+        let (min_nonzero, max_abs) = bounds.unwrap_or_else(|| crate::spectral::magnitude_bounds(a));
         let min_exp = ilog2_floor_pos(min_nonzero);
         let max_exp = ilog2_floor_pos(max_abs);
         let scaling = sturm::Scaling::new(a, min_exp, max_exp);
@@ -436,17 +501,7 @@ impl SymEig {
                 work.try_as_col_major_slice_mut(),
             )
         {
-            // Bound the span of transposed reads. Each stripe makes
-            // adjacent columns reuse cache lines even for large strides.
-            const STRIPE: usize = 32;
-            for start in (0..n).step_by(STRIPE) {
-                let end = n.min(start + STRIPE);
-                for (j, col) in work.chunks_exact_mut(n).take(end).enumerate() {
-                    for i in start.max(j)..end {
-                        col[i] = symmetric_avg(input[j * n + i], input[i * n + j]);
-                    }
-                }
-            }
+            copy_lower(input, work, n, par)?;
         } else {
             for j in 0..n {
                 work[(j, j)] = scale_by_pow2_exp(a[(j, j)], global_shift);
@@ -488,10 +543,16 @@ impl SymEig {
                 })?;
             crate::spectral_rank::check_rank(a, true, retained, basis, off_diag)?;
         }
-        validate_finite_mat_named("eigenvectors", q.as_ref()).map_err(|_| {
-            Error::NumericalInstability {
-                detail: "SymEig::factor produced non-finite eigenvector entries".to_owned(),
-            }
+        let q = q
+            .try_as_col_major_slice_mut()
+            .ok_or_else(|| Error::InvalidInput {
+                detail: "SymEig requires column-major output".to_owned(),
+            })?;
+        crate::spectral::parallel_segments(par, q, tridiag::PARALLEL_SYMV_MIN.pow(2), |_, part| {
+            linearspan_core::validate_finite_slice_named("eigenvectors", part)
+        })
+        .map_err(|_| Error::NumericalInstability {
+            detail: "SymEig::factor produced non-finite eigenvector entries".to_owned(),
         })?;
 
         Ok(())
@@ -1477,9 +1538,52 @@ mod tests {
 
     #[cfg(feature = "rayon")]
     #[test]
+    fn parallel_input_keeps_global_indices_extrema_and_triangle_bits() {
+        let n = super::tridiag::PARALLEL_SYMV_MIN + 3;
+        let mut a = Mat::from_fn(n, n, |i, j| ((i + n * j) % 257) as f64 - 128.);
+        a[(1, n - 1)] = f64::from_bits(1);
+        a[(2, n / 2)] = -f64::MAX;
+        a[(8, 6)] = -0.0;
+        a[(6, 8)] = 0.0;
+        let input = a.try_as_col_major_slice().unwrap();
+        for workers in [2, 3, 4, 8] {
+            let par = Par::Threads(workers);
+            assert_eq!(
+                super::check_input(a.as_ref(), par).unwrap(),
+                Some((f64::from_bits(1), f64::MAX))
+            );
+            let mut out = vec![f64::NAN; n * n];
+            super::copy_lower(input, &mut out, n, par).unwrap();
+            for j in 0..n {
+                for i in 0..j {
+                    assert!(out[j * n + i].is_nan());
+                }
+                for i in j..n {
+                    assert_eq!(
+                        out[j * n + i].to_bits(),
+                        super::symmetric_avg(a[(i, j)], a[(j, i)]).to_bits()
+                    );
+                }
+            }
+        }
+        let j = n / 2 + 3;
+        a[(n - 1, j)] = f64::INFINITY;
+        a[(0, n - 1)] = f64::NAN;
+        assert_eq!(
+            super::check_input(a.as_ref(), Par::Threads(4)),
+            Err(Error::NonFiniteInput {
+                name: "a".to_owned(),
+                index: j * n + n - 1
+            })
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
     fn odd_split_and_wy_slabs_reuse_zero_warmup_with_serial_bits() {
         check_wy_reuse(super::PARALLEL_BASIS_MIN + 1, Par::Threads(3));
         check_wy_reuse(super::SYMEIG_DC_THRESHOLD + 1, Par::Threads(4));
+        check_wy_reuse(super::tridiag::PARALLEL_SYMV_MIN + 3, Par::Threads(4));
     }
 
     #[cfg(feature = "rayon")]

@@ -78,7 +78,8 @@ a nonzero right-hand side whose whole solution rounds to zero returns
 - **Callers:** 12 `so-*` crates, `alfars-risk/src/styles/pure_portfolios.rs`.
 
 ### 1.5 Symmetric & Generalized Symmetric-Definite EVD (`symeig.rs`)
-- Choose a shared binary scaling window from the minimum nonzero and maximum magnitudes. Form the symmetric part $\frac{1}{2}(A+A^\top)$ and return eigenvalues in ascending order.
+- Validate both triangles in logical column-major order. Choose a shared binary scaling window from the minimum nonzero and maximum magnitudes. Form the symmetric part $\frac{1}{2}(A+A^\top)$ and return eigenvalues in ascending order.
+- Parallel reduction partitions the lower triangle into four fixed column groups. Projections onto prior reflector columns can run alongside the symmetric product. Merge the contributions in the same order for every thread count.
 - **Dispatch by reduced order**
   - Reduce the symmetric matrix to tridiagonal form with Householder reflectors. Below order 128 use implicit symmetric QR with Wilkinson shifts.
   - From order 128, normally use Cuppen divide and conquer with deflation and Gu–Eisenstat eigenvector reconstruction.

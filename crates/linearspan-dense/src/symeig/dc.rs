@@ -820,17 +820,28 @@ fn cuppen_dc_rec(
             },
         )?;
         let s_perm = MatMut::from_col_major_slice_mut(s_storage, k, k)?;
-        let mut q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
-
-        for (p_col, &act_idx) in perm_act.iter().enumerate() {
-            let src_col = active[act_idx].col;
-            let start = if p_col < k_top_dense { 0 } else { n1 };
-            let end = if p_col < k_top { n1 } else { m };
-            q_perm
-                .reborrow_mut()
-                .submatrix_mut(start, p_col, end - start, 1)?
-                .copy_from(z_out.as_ref().submatrix(start, src_col, end - start, 1)?)?;
-        }
+        // The same disjoint column partition works for the active basis.
+        // Preserve each retained row interval and skip the implicit zeros.
+        let src = z_out.as_ref();
+        crate::spectral::secular_columns(
+            par,
+            PARALLEL_BASIS_MIN,
+            k,
+            &mut q_storage[..m * k],
+            &mut [],
+            &mut [],
+            |start, columns, _, _| {
+                for (p_col, out) in (start..).zip(columns.chunks_exact_mut(m)) {
+                    let src_col = active[perm_act[p_col]].col;
+                    let lo = if p_col < k_top_dense { 0 } else { n1 };
+                    let hi = if p_col < k_top { n1 } else { m };
+                    MatMut::from_col_major_slice_mut(&mut out[lo..hi], hi - lo, 1)?
+                        .copy_from(src.submatrix(lo, src_col, hi - lo, 1)?)?;
+                }
+                Ok(())
+            },
+        )?;
+        let q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
         // Half-block BLAS-3 GEMM (`dlaed3`):
         // - Top half `0..n1` multiplies only `0..k_top_dense` (`Top` + `Dense` columns),
         // - Bottom half `n1..m` multiplies only `k_top..k` (`Dense` + `Bot` columns).
@@ -926,7 +937,16 @@ pub(crate) fn tridiag_eig_dc(
                 actual: q.nrows(),
             });
         }
-        q.fill(0.0);
+        if n >= super::tridiag::PARALLEL_SYMV_MIN
+            && let Some(values) = q.try_as_col_major_slice_mut()
+        {
+            crate::spectral::parallel_segments(par, values, 1, |_, slab| {
+                slab.fill(0.0);
+                Ok(())
+            })?;
+        } else {
+            q.fill(0.0);
+        }
         for i in 0..n {
             q[(i, i)] = 1.0;
         }

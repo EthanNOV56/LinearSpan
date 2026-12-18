@@ -115,39 +115,63 @@ pub(crate) fn tridiag_unblocked_col_major(
     Ok(())
 }
 
+// For n >= PARALLEL_SYMV_MIN, split both the input copy and each
+// long symmetric product at the same lower-triangle column cuts.
+// Equal triangular areas leave roughly 28, 23 and 16 parts out of
+// 32. Give the first group extra work to offset the shorter columns
+// in the last group. Round each remaining height to a cache line.
+pub(super) fn lower_cuts(n: usize) -> [usize; 3] {
+    [27, 22, 15].map(|parts| n - (n * parts / 32).next_multiple_of(8))
+}
+
 // Partition the lower triangle by columns so each matrix entry is read
 // once for both contributions. Each column keeps its full ordered dot.
 // The same four groups, including their merge order, apply at every
 // thread budget. Scratch holds three additional vectors of length n.
+// The middle two workers can also compute W^T x and V^T x while the
+// panel is resident. Both are independent of the symmetric product.
 fn panel_product(
     par: Par,
     y: &mut [f64],
     a: MatRef<'_, f64>,
     x: &[f64],
     scratch: &mut [f64],
+    w: (MatRef<'_, f64>, &mut [f64]),
+    v: (MatRef<'_, f64>, &mut [f64]),
 ) -> Result<()> {
     let n = x.len();
     if n < PARALLEL_SYMV_MIN {
-        return symv_into(0.0, y, 1.0, a, x);
+        symv_into(0.0, y, 1.0, a, x)?;
+        if w.0.ncols() != 0 {
+            gemv_t_into(0.0, w.1, 1.0, w.0, x)?;
+            gemv_t_into(0.0, v.1, 1.0, v.0, x)?;
+        }
+        return Ok(());
     }
-    // Equal triangular areas leave roughly 28, 23 and 16 parts out of
-    // 32. Give the first group extra work to offset the shorter columns
-    // in the last group. Round each remaining height to a cache line.
-    let height = |parts: usize| (n * parts / 32).next_multiple_of(8);
-    let [i, j, k] = [27, 22, 15].map(|parts| n - height(parts));
+    let [i, j, k] = lower_cuts(n);
     let (u, rest) = scratch.split_at_mut(n - i);
-    let (v, rest) = rest.split_at_mut(n - j);
-    let mut jobs = [(0, i, y), (i, j, u), (j, k, v), (k, n, &mut rest[..n - k])];
+    let (tmp, rest) = rest.split_at_mut(n - j);
+    let mut jobs = [
+        (0, i, y, None),
+        (i, j, u, Some(w)),
+        (j, k, tmp, Some(v)),
+        (k, n, &mut rest[..n - k], None),
+    ];
 
     crate::spectral::parallel_segments(par, &mut jobs, 2, |_, group| {
-        for (start, end, output) in group {
+        for (start, end, output, projection) in group {
             let panel = a.submatrix(*start, *start, n - *start, *end - *start)?;
             symv_lower_panel_into(output, panel, &x[*start..])?;
+            if let Some((cols, dots)) = projection
+                && !dots.is_empty()
+            {
+                gemv_t_into(0.0, dots, 1.0, *cols, x)?;
+            }
         }
         Ok(())
     })?;
-    let [(_, _, result), rest @ ..] = jobs;
-    for (start, _, terms) in rest {
+    let [(_, _, result, _), rest @ ..] = jobs;
+    for (start, _, terms, _) in rest {
         for (sum, contribution) in result[start..].iter_mut().zip(terms) {
             *sum += *contribution;
         }
@@ -174,6 +198,7 @@ fn reduce_panel_dlatrd(
 ) -> Result<()> {
     let m = m_mat.nrows();
     w_mat.fill(0.0);
+    let mut v_dot = [0.0; SYMEIG_NB];
 
     for l in 0..nb {
         if l > 0 {
@@ -249,21 +274,25 @@ fn reduce_panel_dlatrd(
                 })?;
         let w_sub = &mut w_col_l[l + 1..m];
 
-        panel_product(par, w_sub, m_sub, v_l, scratch)?;
+        let w_sub_prev = w_prev_cols.as_ref().submatrix(l + 1, 0, sub_len, l)?;
+        let v_sub_prev = m_ref.submatrix(l + 1, 0, sub_len, l)?;
+        panel_product(
+            par,
+            w_sub,
+            m_sub,
+            v_l,
+            scratch,
+            (w_sub_prev, &mut z_buf[..l]),
+            (v_sub_prev, &mut v_dot[..l]),
+        )?;
         if !w_sub.iter().fold(true, |ok, x| ok & x.is_finite()) {
             return Err(Error::NumericalInstability {
                 detail: "symmetric panel product lost range".to_owned(),
             });
         }
         if l > 0 {
-            let w_sub_prev = w_prev_cols.as_ref().submatrix(l + 1, 0, sub_len, l)?;
-            let v_sub_prev = m_ref.submatrix(l + 1, 0, sub_len, l)?;
-
-            gemv_t_into(0.0, &mut z_buf[..l], 1.0, w_sub_prev, v_l)?;
             gemv_into(1.0, w_sub, -1.0, v_sub_prev, &z_buf[..l])?;
-
-            gemv_t_into(0.0, &mut z_buf[..l], 1.0, v_sub_prev, v_l)?;
-            gemv_into(1.0, w_sub, -1.0, w_sub_prev, &z_buf[..l])?;
+            gemv_into(1.0, w_sub, -1.0, w_sub_prev, &v_dot[..l])?;
         }
 
         scal(tau, w_sub);
