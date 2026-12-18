@@ -328,7 +328,7 @@ fn solve_secular_dlasd4(
     })
 }
 
-/// Recompute the exact Gu–Eisenstat (1995) Löwner vector $\hat{z} \in \mathbb{R}^m$ for
+/// Recompute the Gu–Eisenstat (1995) Löwner vector $\hat{z} \in \mathbb{R}^m$ for
 /// $1 + \sum_{i=0}^{m-1} \frac{\hat{z}_i^2}{\delta_i^2 - \hat{\sigma}_j^2} = 0$:
 ///
 /// $$\hat{z}_i = \operatorname{copysign}\!\left(
@@ -338,7 +338,7 @@ fn solve_secular_dlasd4(
 /// \right)$$
 ///
 /// evaluating every difference of squares in factored $(a - b)(a + b)$ shifted form with an
-/// integer binary-exponent accumulator so no intermediate product ever overflows or underflows.
+/// integer exponent accumulator. For factors close to one, carry the subtraction residual\n/// through the product. The weight and the individual ratios are still rounded.
 fn reconstruct_gu_eisenstat_svd_z(
     poles: &[f64],
     orig_z: &[f64],
@@ -354,33 +354,55 @@ fn reconstruct_gu_eisenstat_svd_z(
             let mut mant = roots[m - 1].diff_sq_from_pole(poles, i);
             let mut exp_acc = 0_i64;
 
-            for (r, &root_r) in roots.iter().enumerate().take(i) {
-                let num = -root_r.diff_sq_from_pole(poles, i);
+            let mut correction = 0.0;
+            // The paired ratio is 1 - gap / den. Use that form only if the
+            // increment is small, so a ratio near zero is never computed by
+            // subtracting near equals. Otherwise keep the shifted numerator.
+            let mut update = |gap: f64, den: f64, num: f64| {
+                if gap >= 0.0 && gap < 0.5 * den {
+                    let x = gap / den;
+                    let delta = mant * x;
+                    let next = mant - delta;
+                    // next >= mant/2. Sterbenz's lemma gives mant-next
+                    // exactly. Carry the subtraction residual to the next term.
+                    correction = (correction - correction * x) + ((mant - next) - delta);
+                    mant = next;
+                } else {
+                    let ratio = num / den;
+                    mant *= ratio;
+                    correction *= ratio;
+                }
+                if mant > 0.0 && mant < PROD_RENORM_LO {
+                    mant = scale_by_pow2_exp(mant, 256);
+                    correction = scale_by_pow2_exp(correction, 256);
+                    exp_acc -= 256;
+                } else if mant > PROD_RENORM_HI {
+                    mant = scale_by_pow2_exp(mant, -256);
+                    correction = scale_by_pow2_exp(correction, -256);
+                    exp_acc += 256;
+                }
+            };
+            for (r, &root) in roots.iter().enumerate().take(i) {
+                // d_r <= sigma_r <= d_i, so den - num = sigma_r^2 - d_r^2.
                 let den = (di - poles[r]) * (di + poles[r]);
-                mant *= num / den;
-                if mant > 0.0 && mant < PROD_RENORM_LO {
-                    mant = scale_by_pow2_exp(mant, 256);
-                    exp_acc -= 256;
-                } else if mant > PROD_RENORM_HI {
-                    mant = scale_by_pow2_exp(mant, -256);
-                    exp_acc += 256;
-                }
+                update(
+                    root.diff_sq_from_pole(poles, r),
+                    den,
+                    -root.diff_sq_from_pole(poles, i),
+                );
             }
-
             for r in i..(m - 1) {
-                let num = roots[r].diff_sq_from_pole(poles, i);
+                // d_i <= sigma_r <= d_{r+1}. The complementary gap reverses sign.
                 let den = (poles[r + 1] - di) * (poles[r + 1] + di);
-                mant *= num / den;
-                if mant > 0.0 && mant < PROD_RENORM_LO {
-                    mant = scale_by_pow2_exp(mant, 256);
-                    exp_acc -= 256;
-                } else if mant > PROD_RENORM_HI {
-                    mant = scale_by_pow2_exp(mant, -256);
-                    exp_acc += 256;
-                }
+                update(
+                    -roots[r].diff_sq_from_pole(poles, r + 1),
+                    den,
+                    roots[r].diff_sq_from_pole(poles, i),
+                );
             }
+            mant += correction;
 
-            let mag = if mant <= 0.0 {
+            let mag = if mant == 0.0 {
                 0.0
             } else {
                 let half_exp = exp_acc.div_euclid(2);
@@ -391,6 +413,11 @@ fn reconstruct_gu_eisenstat_svd_z(
                 };
                 scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
             };
+            if !mag.is_finite() || (mag == 0.0 && mant != 0.0) {
+                return Err(Error::NumericalInstability {
+                    detail: "bidiag_svd_dc could not represent a reconstructed weight".to_owned(),
+                });
+            }
             *slot = mag.copysign(orig_z[i]);
         }
         Ok(())
@@ -442,4 +469,99 @@ pub(super) fn solve_and_reconstruct_svd_secular(
         },
     )?;
     reconstruct_gu_eisenstat_svd_z(poles, z_sec, roots_out, z_hat_out, par)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SvdSecularRoot, reconstruct_gu_eisenstat_svd_z};
+    use crate::pow2_f64;
+    use linearspan_core::Par;
+
+    fn shifted(poles: &[f64], origin_idx: usize, tau: f64) -> SvdSecularRoot {
+        SvdSecularRoot {
+            origin_idx,
+            tau,
+            sigma: poles[origin_idx] + tau,
+        }
+    }
+
+    #[test]
+    fn adjacent_poles_keep_sub_ulp_offsets_and_signed_zeros() {
+        for exp in [-240, 0, 240] {
+            let scale = pow2_f64(exp);
+            let poles = [scale, scale * (1.0 + f64::EPSILON)];
+            let width = scale * f64::EPSILON;
+            for origin in 0..2 {
+                for fraction in [0.0, pow2_f64(-60), 0.25, 0.5] {
+                    let tau = if origin == 0 {
+                        width * fraction
+                    } else {
+                        -width * fraction
+                    };
+                    let roots = [
+                        shifted(&poles, origin, tau),
+                        shifted(&poles, 1, 0.5 * scale),
+                    ];
+                    let mut z = [0.0; 2];
+                    reconstruct_gu_eisenstat_svd_z(&poles, &[1.0, -1.0], &roots, &mut z, Par::Seq)
+                        .unwrap();
+                    // In units of scale, d = (1, 1+eps), sigma_outer = 1.5+eps.
+                    // Compute the small factors from the exact fractions of the gap.
+                    let [left, right] = if origin == 0 {
+                        [fraction, 1.0 - fraction]
+                    } else {
+                        [1.0 - fraction, fraction]
+                    };
+                    let eps = f64::EPSILON;
+                    let r0 = (0.5 + eps) * (2.5 + eps) * left * (2.0 + left * eps) / (2.0 + eps);
+                    let r1 =
+                        0.5 * (2.5 + 2.0 * eps) * right * (2.0 + (1.0 + left) * eps) / (2.0 + eps);
+                    for (got, want) in z.into_iter().zip([r0.sqrt(), -r1.sqrt()]) {
+                        if want == 0.0 {
+                            assert_eq!(got.to_bits(), want.to_bits());
+                        } else {
+                            assert!((got / scale / want - 1.0).abs() <= 4.0 * eps);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_tiny_ratios_keep_a_representable_signed_weight() {
+        let poles = [0.0, 1.0, 2.0];
+        let t = pow2_f64(-550);
+        let roots = [
+            shifted(&poles, 1, -t),
+            shifted(&poles, 1, t),
+            shifted(&poles, 2, 0.5),
+        ];
+        let mut z = [0.0; 3];
+        reconstruct_gu_eisenstat_svd_z(&poles, &[1.0, -1.0, 1.0], &roots, &mut z, Par::Seq)
+            .unwrap();
+        // z[1]^2 = (2.5^2-1) (2t-t^2) (2t+t^2) / 3. Even t^2 underflows.
+        assert!((z[1] / t + 7.0_f64.sqrt()).abs() <= 4.0 * f64::EPSILON);
+    }
+
+    #[test]
+    fn sub_ulp_decrements_survive_the_complete_product() {
+        const N: usize = 257;
+        let poles: [f64; N] = core::array::from_fn(|i| i as f64 / 256.0);
+        let roots: [_; N] = core::array::from_fn(|r| {
+            if r + 1 == N {
+                shifted(&poles, r, 1.0)
+            } else {
+                shifted(&poles, r + 1, -poles[r + 1] * pow2_f64(-56))
+            }
+        });
+        let mut z = [0.0; N];
+        let mut parallel = [0.0; N];
+        reconstruct_gu_eisenstat_svd_z(&poles, &[-1.0; N], &roots, &mut z, Par::Seq).unwrap();
+        reconstruct_gu_eisenstat_svd_z(&poles, &[-1.0; N], &roots, &mut parallel, Par::Threads(2))
+            .unwrap();
+        // -2(1-2^-56)^256 rounds to -2(1-2^-48) even though each ratio rounds to one.
+        assert_eq!(z[0], -2.0 * (1.0 - pow2_f64(-48)));
+        assert_eq!(z.map(f64::to_bits), parallel.map(f64::to_bits));
+    }
 }

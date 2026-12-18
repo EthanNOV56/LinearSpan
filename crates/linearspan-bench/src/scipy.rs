@@ -14,7 +14,7 @@ use linearspan::{
 
 use crate::data::{
     build_grid_laplacian_2d, build_hp_filter_bands, gen_col, gen_dense, gen_invertible, gen_spd,
-    gen_symmetric,
+    gen_symmetric, ls_to_faer,
 };
 
 // Each record is (rows: u64, cols: u64, row-major f64 values), little endian.
@@ -126,6 +126,44 @@ impl Fixtures {
             self.matrix(svd.u());
             self.matrix(svd.v());
         }
+        Ok(())
+    }
+
+    // A large cluster keeps hundreds of interlaced poles active in
+    // the final merge. The small repeated-block cases deflate too early
+    // to exercise that product. SciPy receives the actual rounded input.
+    fn clustered_svd(&mut self) -> Result<(), String> {
+        let n = 1024;
+        let basis = |seed| {
+            ls_to_faer(gen_dense(n, n, seed).as_ref())
+                .qr()
+                .compute_thin_Q()
+        };
+        let mut q = basis(1424);
+        let v = basis(1444);
+        for j in 0..n {
+            let sigma = 1.0 + j as f64 * 1e-11;
+            for i in 0..n {
+                q[(i, j)] *= sigma;
+            }
+        }
+        let input = &q * v.transpose();
+        let a = Mat::from_fn(n, n, |i, j| input[(i, j)]);
+        let svd = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).map_err(|e| e.to_string())?;
+        let parallel = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Threads(4))
+            .map_err(|e| e.to_string())?;
+        if !crate::oracles::check_bitwise_eq_slice(
+            svd.singular_values(),
+            parallel.singular_values(),
+        ) || !crate::oracles::check_bitwise_eq_mat(svd.u(), parallel.u())
+            || !crate::oracles::check_bitwise_eq_mat(svd.v(), parallel.v())
+        {
+            return Err("clustered SVD changed across thread budgets".into());
+        }
+        self.matrix(a.as_ref());
+        self.vector(svd.singular_values());
+        self.matrix(svd.u());
+        self.matrix(svd.v());
         Ok(())
     }
 
@@ -327,6 +365,7 @@ pub(crate) fn run() -> Result<bool, String> {
     fixtures
         .spectra()
         .map_err(|e| format!("spectral fixtures: {e}"))?;
+    fixtures.clustered_svd()?;
     fixtures
         .matrix_equations()
         .map_err(|e| format!("matrix equation fixtures: {e}"))?;

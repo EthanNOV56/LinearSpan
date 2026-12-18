@@ -4,6 +4,9 @@
 
 ### Numerical behavior
 
+- Bidiagonal SVD carries the rounding residual through the product used
+  to reconstruct singular vectors. The SciPy suite checks both bases on
+  a dense cluster of 1,024 singular values.
 - Dense, sparse and banded Cholesky inspect sensitive pivots and the
   rest of each corrected column using original matrix minors. The
   [numerical guide](docs/NUMERICS.md) describes the screening heuristic

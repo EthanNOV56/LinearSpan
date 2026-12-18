@@ -304,6 +304,42 @@ norm of each orthogonality defect on repeated and clustered cases. For
 instance, dividing $\|Q^\top Q-I\|_F$ by $\|I\|_F=\sqrt n$ would relax a
 fixed absolute threshold as dimension grows.
 
+### Keeping small factors in the singular-vector reconstruction
+
+In the bidiagonal divide-and-conquer merge, let $D_i=d_i^2$ denote the
+squared active poles and $S_r=\sigma_r^2$ the interlaced squared roots.
+The update weight for index $i$ has a squared magnitude equal to
+$S_{m-1}-D_i$ times a product of ratios $N/B$.
+
+| Position | $B$ | $N$ | Complement $G$ |
+| --- | --- | --- | --- |
+| $r<i$ | $D_i-D_r$ | $D_i-S_r$ | $S_r-D_r$ |
+| $i\le r<m-1$ | $D_{r+1}-D_i$ | $S_r-D_i$ | $D_{r+1}-S_r$ |
+
+The interlacing gives $0\le G\le B$ and $N/B=1-G/B$. Compute the
+differences by factoring the difference of squares and keeping the root's
+offset from its origin. Computing $G$ as $B-N$ would lose the small gap
+that this step needs to preserve.
+
+For $0\le G<B/2$, set $x=G/B$. Given a running product $m+c$, compute
+$t=\mathrm{fl}(mx)$, $y=\mathrm{fl}(m-t)$ and $e=(m-y)-t$. Since $y$
+lies between $m/2$ and $m$, Sterbenz's lemma makes $m-y$ exact. The
+two-part subtraction retains the low part $e$ of $m-t$. Carry
+$c\leftarrow(c-cx)+e$ and $m\leftarrow y$, with a common binary scale
+for both parts. Division and multiplication still round. When $G\ge B/2$,
+use $N/B$ directly to retain ratios close to zero.
+
+A [regression test](../crates/linearspan-dense/src/svd/secular.rs)
+uses 256 factors $(1-2^{-56})^2$. Each rounds to one in isolation. For
+an initial weight of magnitude two, the final correctly rounded magnitude
+is $2(1-2^{-48})$. The [SciPy fixture](../crates/linearspan-bench/src/scipy.rs)
+also checks a 1,024-dimensional cluster with spacing $10^{-11}$ and
+requires identical singular values and vectors for sequential and
+four-thread requests. Its orthogonality check uses the absolute Frobenius
+norm on each basis.
+
+### Residual and solution accuracy
+
 For a nonsingular linear system, $\widehat x-x=A^{-1}(A\widehat x-b)$.
 This gives the forward error bound
 $\|\widehat x-x\|_2/\|x\|_2 \le \kappa_2(A)\|A\widehat x-b\|_2/\|b\|_2$

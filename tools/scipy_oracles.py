@@ -111,13 +111,20 @@ def spectra():
             reconstruction=relative((q * w) @ q.T, a),
             orthogonality_abs=la.norm(q.T @ q - np.eye(n), "fro"),
         )
-        s, u, v = read(n), read(n, n), read(n, n)
-        yield f"ThinSvd {case}", 1e-13, dict(
-            values=relative(s, la.svdvals(a)),
-            reconstruction=relative((u * s) @ v.T, a),
-            U_abs=la.norm(u.T @ u - np.eye(n), "fro"),
-            V_abs=la.norm(v.T @ v - np.eye(n), "fro"),
-        )
+        yield svd_spectrum(a, case)
+
+    yield svd_spectrum(read(1024, 1024), "clustered 1024")
+
+
+def svd_spectrum(a, case):
+    n = len(a)
+    s, u, v = read(n), read(n, n), read(n, n)
+    return f"ThinSvd {case}", 1e-13, dict(
+        values=relative(s, la.svdvals(a)),
+        reconstruction=relative((u * s) @ v.T, a),
+        U_abs=la.norm(u.T @ u - np.eye(n), "fro"),
+        V_abs=la.norm(v.T @ v - np.eye(n), "fro"),
+    )
 
 
 def matrix_equations():

@@ -56,7 +56,10 @@ fn check_bitwise_sym(m: linearspan::MatRef<'_, f64>) -> bool {
     true
 }
 
-fn check_bitwise_eq_mat(a: linearspan::MatRef<'_, f64>, b: linearspan::MatRef<'_, f64>) -> bool {
+pub(crate) fn check_bitwise_eq_mat(
+    a: linearspan::MatRef<'_, f64>,
+    b: linearspan::MatRef<'_, f64>,
+) -> bool {
     if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
         return false;
     }
@@ -70,7 +73,7 @@ fn check_bitwise_eq_mat(a: linearspan::MatRef<'_, f64>, b: linearspan::MatRef<'_
     true
 }
 
-fn check_bitwise_eq_slice(a: &[f64], b: &[f64]) -> bool {
+pub(crate) fn check_bitwise_eq_slice(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b.iter())
