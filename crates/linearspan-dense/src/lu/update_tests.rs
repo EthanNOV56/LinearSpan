@@ -70,6 +70,86 @@ fn parallel_columns_preserve_permutation_factors_and_padding() {
 
 #[test]
 #[cfg(not(miri))]
+fn subnormal_rounding_can_invalidate_a_dominant_permutation() {
+    let n = 2 * LU_NB;
+    let row = |i: usize| (i + 1) % n;
+    let mut a = Mat::from_fn(n, n, |i, j| if i == row(j) { 1. } else { 0. });
+    // Every column is strictly dominant after permutation. In units of
+    // the least subnormal each of three entries rounds from 0.6 to 1.
+    // Their three later updates take the predicted pivot from 3 to 0.
+    for j in 1..=3 {
+        a[(row(j), 0)] = -0.3;
+        a[(row(4), j)] = 0.6;
+    }
+    a[(row(0), 4)] = f64::from_bits(2);
+    a[(row(4), 4)] = f64::from_bits(3);
+
+    let mut trial = Mat::zeros(n, n);
+    let mut perm = vec![0; n];
+    assert_eq!(
+        super::ordering::prepare(
+            a.try_as_col_major_slice().unwrap(),
+            trial.try_as_col_major_slice_mut().unwrap(),
+            &mut perm,
+            Par::Seq,
+        ),
+        Some(-1.)
+    );
+    assert!(matches!(
+        super::lu_factor_in_place_validated::<true>(
+            trial.as_mut(),
+            &mut perm,
+            Par::Seq,
+            &mut Workspace::new()
+        ),
+        Err(Error::NumericalInstability { .. })
+    ));
+    let expected = Lu::factor_in_place(
+        a.clone().as_mut(),
+        &mut perm,
+        Par::Seq,
+        &mut Workspace::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(expected, Error::SingularMatrix { .. }));
+    assert_eq!(
+        Lu::factor_with_par(a.as_ref(), Par::Threads(4)).unwrap_err(),
+        expected
+    );
+    a[(row(n - 1), n - 1)] = f64::NAN;
+    assert_eq!(
+        Lu::factor(a.as_ref()).unwrap_err(),
+        Error::NonFiniteInput {
+            name: "a".to_owned(),
+            index: n * (n - 1),
+        }
+    );
+}
+
+#[test]
+#[cfg(not(miri))]
+fn lookahead_keeps_global_pivot_offsets_and_error_precedence() {
+    let n = 9 * LU_NB + 1;
+    let mut a = Mat::<f64>::identity(n, n);
+    a[(LU_NB, LU_NB)] = 0.;
+    let run = |a: &Mat<f64>, p| Lu::factor_with_par(a.as_ref(), p).unwrap_err();
+    let singular = run(&a, Par::Seq);
+    assert!(matches!(&singular, Error::SingularMatrix { detail }
+        if detail.ends_with(&format!("column {LU_NB}"))));
+    assert_eq!(run(&a, Par::Threads(4)), singular);
+
+    // The first slab can see that zero pivot before the last slab
+    // discovers overflow solving U. The current solve must win.
+    a[(1, 0)] = -1.;
+    a[(0, n - 1)] = f64::MAX;
+    a[(1, n - 1)] = f64::MAX;
+    let overflow = run(&a, Par::Seq);
+    assert!(matches!(overflow, Error::NumericalInstability { .. }));
+    assert_eq!(run(&a, Par::Threads(4)), overflow);
+}
+
+#[test]
+#[cfg(not(miri))]
 fn slab_failure_order_and_offsets_match_full_width() {
     let rem = 397;
     let n = LU_NB + rem;
@@ -83,7 +163,13 @@ fn slab_failure_order_and_offsets_match_full_width() {
             a[(1, n - 1)] = f64::MAX;
         }
         let mut reference = a.clone();
-        let expected = update_trailing(reference.as_mut(), LU_NB, Par::Seq, &mut Workspace::new());
+        let expected = update_trailing::<false>(
+            reference.as_mut(),
+            LU_NB,
+            LU_NB,
+            Par::Seq,
+            &mut Workspace::new(),
+        );
         if with_solve_overflow {
             assert!(matches!(expected, Err(Error::NumericalInstability { .. })));
         } else {
@@ -97,8 +183,13 @@ fn slab_failure_order_and_offsets_match_full_width() {
         }
         for t in [2, 3, 4] {
             let mut work = a.clone();
-            let actual =
-                update_trailing(work.as_mut(), LU_NB, Par::Threads(t), &mut Workspace::new());
+            let actual = update_trailing::<false>(
+                work.as_mut(),
+                LU_NB,
+                LU_NB,
+                Par::Threads(t),
+                &mut Workspace::new(),
+            );
             assert_eq!(actual, expected);
         }
     }

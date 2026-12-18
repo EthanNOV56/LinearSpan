@@ -20,6 +20,8 @@
 - **Callers:** 14 `so-*` crates, `alfars-risk/src/spectral.rs` (SPD fast path), `alfars-book/src/erc.rs` (Spinu Newton), future `arborsum` linear leaves.
 
 ### 1.2 Partial-Pivoting LU (`lu.rs`) — $P A = L U$
+- For an owned factor of a compact column-major input, the copy may use a [predicted row permutation](../architecture/numerics.md#when-can-lu-predict-a-row-permutation). Every computed pivot must be finite, nonzero and uniquely maximal in magnitude. A disputed pivot or non-finite update restarts from the original input. In-place calls always select pivots in the current row order.
+- Once a column slab is updated, its owner may start the next panel. Record global pivot indices and replay swaps outside the panel only after all current updates succeed. Any current update error takes precedence over a later panel error.
 - **Algorithms:** Blocked right-looking LU with partial row pivoting (`trsm` + `gemm`), singularity threshold $\min |U_{ii}| \le n \varepsilon_{\text{mach}} \max |U_{ii}|$, exact permutation cycle parity sign, optional power-of-two row/col equilibration (`EquilibratedLu`).
 - **Operations:** `factor`, `factor_with_par`, `factor_in_place`, `solve`, `solve_mat`, `solve_into`, `inverse`, `det`, `log_abs_det` (`(sign, log_abs)` matching `numpy.linalg.slogdet`).
 - **Callers:** 10 `so-*` crates, `solve_discrete_sylvester` fallback, `woodbury_update`, `so-tsa`, `so-panel`.

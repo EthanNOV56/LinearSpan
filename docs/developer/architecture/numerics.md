@@ -387,6 +387,47 @@ $2^{-1022}$ and loses the low bit. The [regression tests](../../../crates/linear
 cover this boundary, a cyclic row permutation and equality between a
 unit-vector solve and the corresponding inverse column on the chain above.
 
+## When can LU predict a row permutation?
+
+Suppose a row permutation makes every column strictly diagonally dominant.
+Write $d_j(A)=|a_{jj}|-\sum_{i\ne j}|a_{ij}|$. The first pivot is unique.
+After its elimination the Schur complement has entries
+$s_{ij}=a_{ij}-a_{i1}a_{1j}/a_{11}$ for $i,j>1$. Keeping the original
+indices, the triangle inequality gives
+
+$$
+d_j(S)\ \ge\ d_j(A)+|a_{1j}|
+\left(1-\frac{\sum_{i>1}|a_{i1}|}{|a_{11}|}\right)>0.
+$$
+
+Induction predicts every pivot in exact arithmetic. A candidate row has
+more than half the column's absolute sum. The [owned LU
+copy](../../../crates/linearspan-dense/src/lu/ordering.rs) can put those
+rows in order once if they form a permutation. The sum is rounded, so
+the factorization checks for a unique finite maximum at each step. A tie
+requires the original row order to preserve the first-maximum rule.
+
+Even exact dominance can be lost during floating-point elimination.
+Let $h=2^{-1074}$ and consider a leading block
+
+$$
+\begin{pmatrix}
+1&0&0&0&2h\\
+-0.3&1&0&0&0\\
+-0.3&0&1&0&0\\
+-0.3&0&0&1&0\\
+0&0.6&0.6&0.6&3h
+\end{pmatrix}.
+$$
+
+In real arithmetic the last pivot is $1.92h$. In binary64 three entries
+in the last column round from about $0.6h$ to $h$. The three updates
+then take $3h$ through $2h$ and $h$ to zero. The
+[regression](../../../crates/linearspan-dense/src/lu/update_tests.rs)
+permutes these rows and checks that the trial restarts and returns the
+same singularity diagnostic as ordinary partial pivoting. A computed
+zero pivot alone cannot certify exact rank.
+
 ## When a Cholesky pivot changes sign
 
 Let $G=33I-11\mathbf{1}\mathbf{1}^\top$ in three dimensions. With

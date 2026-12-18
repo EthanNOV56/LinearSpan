@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use super::{LU_NB, column_error};
+use super::{LU_NB, PanelPivots, column_error, factor_panel};
 use linearspan_blas::{
     axpy,
     blas1::with_fma,
@@ -188,7 +188,13 @@ fn update_columns(
 
 /// Slabs are independent. They keep identical increasing reduction order
 /// and disjoint scratch, and the internal GEMM always runs sequentially.
-fn update_column_major(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspace) -> Result<()> {
+fn update_column_major<const VERIFY: bool>(
+    a: MatMut<'_, f64>,
+    kb: usize,
+    offset: usize,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<Option<PanelPivots>> {
     const MAX_SLABS: usize = 32;
     // Include enough work per slab for the handoff and panel packing.
     const MIN_WORK: usize = 350_000;
@@ -232,7 +238,7 @@ fn update_column_major(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspa
     let (left, mut right) = a.split_at_col_mut(kb)?;
     let l = left.as_ref();
     if workers == 1 {
-        return update_columns(l, right, frame);
+        return update_columns(l, right, frame).map(|()| None);
     }
     let mut jobs: [Mutex<Option<_>>; MAX_SLABS] = [const { Mutex::new(None) }; MAX_SLABS];
     for (i, slot) in jobs[..slabs].iter_mut().enumerate() {
@@ -249,6 +255,11 @@ fn update_column_major(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspa
         frame = rest;
         right = other;
     }
+    // When the first slab covers a full panel, its owner may factor
+    // that panel while other workers finish disjoint Schur updates.
+    // Replay the pivots only after all updates succeed. Their errors
+    // take precedence over any error from the next panel.
+    let next = Mutex::new(None);
     let failure = Mutex::new(None);
     // The cursor only assigns unique indices. Each job owns its
     // scratch and destination, so scheduling cannot change reduction order.
@@ -256,9 +267,10 @@ fn update_column_major(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspa
     execute_chunks(par, workers, 1, |_, _| {
         while let Some(slot) = jobs[..slabs].get(cursor.fetch_add(1, Ordering::Relaxed)) {
             let item = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some((col, target, memory)) = item
-                && let Err(mut error) = update_columns(l, target, memory)
-            {
+            let Some((col, mut target, memory)) = item else {
+                continue;
+            };
+            if let Err(mut error) = update_columns(l, target.reborrow_mut(), memory) {
                 // Match the full-width solve's error priority. L21 and U12
                 // were already checked, so GEMM can only reject the old A22.
                 let mut priority = (0, col);
@@ -270,24 +282,33 @@ fn update_column_major(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspa
                 if first.as_ref().is_none_or(|(key, _)| priority < *key) {
                     *first = Some((priority, error));
                 }
+            } else if col == 0 && slabs > workers && target.ncols() >= LU_NB {
+                let panel = target
+                    .submatrix_mut(kb, 0, rem, LU_NB)
+                    .and_then(|a| factor_panel::<VERIFY>(a, offset));
+                *next.lock().unwrap_or_else(|e| e.into_inner()) = Some(panel);
             }
         }
     });
     match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
         Some((_, e)) => Err(e),
-        None => Ok(()),
+        None => next
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .transpose(),
     }
 }
 
-pub(super) fn update_trailing(
+pub(super) fn update_trailing<const VERIFY: bool>(
     a: MatMut<'_, f64>,
     kb: usize,
+    offset: usize,
     par: Par,
     ws: &mut Workspace,
-) -> Result<()> {
+) -> Result<Option<PanelPivots>> {
     let rem = a.nrows() - kb;
     if a.is_col_major() {
-        return update_column_major(a, kb, par, ws);
+        return update_column_major::<VERIFY>(a, kb, offset, par, ws);
     }
     let len = rem.checked_mul(kb * 2).ok_or(Error::AllocationFailed {
         bytes: usize::MAX,
@@ -298,7 +319,8 @@ pub(super) fn update_trailing(
         let mut tile = [0.0; 2 * LU_NB * LU_NB];
         return update_panel(a, kb, &mut tile[..len], |out, left, right| {
             gemm_into(1.0, out, -1.0, left, right, Par::Seq, ws)
-        });
+        })
+        .map(|()| None);
     }
     let bytes = Workspace::bytes_for::<f64>(len)?
         .checked_add(gemm_workspace_bytes(rem, rem, kb, par)?)
@@ -310,6 +332,7 @@ pub(super) fn update_trailing(
     update_panel(a, kb, buf, |out, left, right| {
         gemm_into_with_frame(1.0, out, -1.0, left, right, par, frame)
     })
+    .map(|()| None)
 }
 
 // Keep a multiple of eight columns active, so both the triangular solve
@@ -321,14 +344,15 @@ const GROUP: usize = 16;
 /// magnitude. Keep the original check order whenever overflow is possible,
 /// or if an earlier Schur update already produced a non-finite value.
 #[inline(always)]
-pub(super) fn panel_width(a: MatRef<'_, f64>, k: usize, kb: usize) -> usize {
+pub(super) fn panel_width(a: MatRef<'_, f64>) -> usize {
+    let kb = a.ncols();
     const BOUND: f64 = f64::from_bits(f64::MAX.to_bits() - ((LU_NB as u64) << 52));
-    if kb <= GROUP || a.nrows() - k < 64 {
+    if kb <= GROUP || a.nrows() < 64 {
         return kb;
     }
     if let Some((data, ld)) = a.try_strided_col_major() {
-        for c in k..k + kb {
-            let col = &data[c * ld + k..c * ld + a.nrows()];
+        for c in 0..kb {
+            let col = &data[c * ld..c * ld + a.nrows()];
             if !col.iter().fold(true, |ok, x| ok & (x.abs() <= BOUND)) {
                 return kb;
             }

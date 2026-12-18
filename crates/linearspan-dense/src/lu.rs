@@ -1,6 +1,8 @@
 //! Blocked right-looking partial-pivoting LU factorization ($P A = L U$) and exact
 //! power-of-two row/column equilibrated LU ([`EquilibratedLu`]).
 //!
+//! - The owned path can prearrange rows of a permuted column-dominant
+//!   matrix during input copy. Every predicted pivot is verified strictly.
 //! - Each column slab solves its unit lower triangular system, then updates
 //!   its Schur complement with GEMM (`nb = 48`, compact under Miri).
 //! - Guards singularity via $\min_i |U_{ii}| \le n \varepsilon_{\text{mach}} \max_i |U_{ii}|$,
@@ -28,6 +30,7 @@ use crate::{
     ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat,
 };
 
+mod ordering;
 mod update;
 #[cfg(test)]
 mod update_tests;
@@ -69,7 +72,7 @@ fn column_error() -> Error {
 /// and put infinity and every NaN above them. Strict comparison preserves the
 /// first maximum on ties and makes one non-finite check per column sufficient.
 #[inline(always)]
-fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
+fn pivot_row<const VERIFY: bool>(a: MatRef<'_, f64>, col: usize, offset: usize) -> Result<usize> {
     let mut best = 0_u64;
     let mut row = col;
     let mut consider = |i, v: f64| {
@@ -86,9 +89,21 @@ fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
         let first = values[0].abs();
         if first > 0.0
             && first.is_finite()
-            && values.iter().fold(true, |ok, x| ok & (x.abs() <= first))
+            && values[1..].iter().fold(true, |ok, x| {
+                ok & if VERIFY {
+                    x.abs() < first
+                } else {
+                    x.abs() <= first
+                }
+            })
         {
             return Ok(col);
+        }
+        if VERIFY {
+            // Equal magnitudes need the original row order to break ties.
+            return Err(Error::NumericalInstability {
+                detail: "LU predicted pivot was not strictly maximal".to_owned(),
+            });
         }
         for (i, &v) in values.iter().enumerate() {
             consider(i, v);
@@ -98,7 +113,11 @@ fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
             consider(i - col, a[(i, col)]);
         }
     }
+    // Keep the returned row panel-local. Only diagnostics and the pivot
+    // log use global coordinates.
+    let col = col + offset;
     if best >= f64::INFINITY.to_bits() {
+        let row = row + offset;
         return Err(Error::NumericalInstability {
             detail: format!("LU panel encountered non-finite entry at ({row}, {col})"),
         });
@@ -113,19 +132,27 @@ fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
 
 /// Apply panel pivots in their original order. On column-major inputs
 /// replay the nontrivial swaps within one contiguous column at a time.
-fn apply_pivots(a: &mut MatMut<'_, f64>, k: usize, pivots: &[usize], par: Par) -> Result<()> {
+fn apply_pivots(
+    a: &mut MatMut<'_, f64>,
+    k: usize,
+    pivots: &[usize],
+    row_perm: &mut [usize],
+    par: Par,
+) -> Result<f64> {
     let n = a.nrows();
     let end = k + pivots.len();
     let mut swaps = [(0, 0); LU_NB];
     let mut count = 0;
     for (j, &row) in pivots.iter().enumerate() {
         if k + j != row {
+            row_perm.swap(k + j, row);
             swaps[count] = (k + j, row);
             count += 1;
         }
     }
-    if count == 0 {
-        return Ok(());
+    let parity = if count.is_multiple_of(2) { 1. } else { -1. };
+    if count == 0 || pivots.len() == n {
+        return Ok(parity);
     }
     if a.is_col_major() {
         let replay = |col: &mut [f64]| {
@@ -168,7 +195,7 @@ fn apply_pivots(a: &mut MatMut<'_, f64>, k: usize, pivots: &[usize], par: Par) -
             swap_rows_in_cols(a, i, j, end, n);
         }
     }
-    Ok(())
+    Ok(parity)
 }
 
 fn nonfinite_upper(col: usize) -> Error {
@@ -184,11 +211,12 @@ fn eliminate_columns(
     col: usize,
     count: usize,
     multipliers: &[f64],
+    offset: usize,
 ) -> Result<()> {
     let update = |target: &mut [f64]| -> Result<()> {
         let entry = target[0];
         if !entry.is_finite() {
-            return Err(nonfinite_upper(col));
+            return Err(nonfinite_upper(col + offset));
         }
         if entry != 0.0 {
             for (x, &m) in target[1..].iter_mut().zip(multipliers) {
@@ -213,32 +241,44 @@ fn eliminate_columns(
     Ok(())
 }
 
+type PanelPivots = [usize; LU_NB];
+
+/// Return global row indices. Only the panel columns may be changed
+/// here, so work on the other columns can proceed concurrently.
+fn factor_panel<const VERIFY: bool>(
+    mut panel: MatMut<'_, f64>,
+    offset: usize,
+) -> Result<PanelPivots> {
+    let mut pivots = [0; LU_NB];
+    let width = panel.ncols();
+    with_fma(
+        #[inline(always)]
+        || lu_panel_factor::<VERIFY>(&mut panel, offset, &mut pivots[..width]),
+    )?;
+    Ok(pivots)
+}
+
 /// Factor an `(n - k) x kb` panel with partial row pivoting. The chosen pivot
 /// has maximal finite magnitude, so each multiplier has magnitude at most one.
 /// Direct division also supports subnormal pivots with infinite reciprocals.
 #[inline(always)]
-fn lu_panel_factor(
+fn lu_panel_factor<const VERIFY: bool>(
     a: &mut MatMut<'_, f64>,
-    k: usize,
-    kb: usize,
+    offset: usize,
     local_piv: &mut [usize],
-    row_perm: &mut [usize],
-    parity_sign: &mut f64,
 ) -> Result<()> {
     let n = a.nrows();
-    let panel_end = k + kb;
-    let block = panel_width(a.as_ref(), k, kb);
-    let mut first = k;
+    let panel_end = local_piv.len();
+    let block = panel_width(a.as_ref());
+    let mut first = 0;
     for group in local_piv.chunks_mut(block) {
         let end = first + group.len();
         for (j, piv_slot) in group.iter_mut().enumerate() {
             let col = first + j;
-            let piv_row = pivot_row(a.as_ref(), col)?;
-            *piv_slot = piv_row;
+            let piv_row = pivot_row::<VERIFY>(a.as_ref(), col, offset)?;
+            *piv_slot = piv_row + offset;
             if piv_row != col {
-                swap_rows_in_cols(a, col, piv_row, k, panel_end);
-                row_perm.swap(col, piv_row);
-                *parity_sign = -*parity_sign;
+                swap_rows_in_cols(a, col, piv_row, 0, panel_end);
             }
 
             let u_kk = a[(col, col)];
@@ -256,11 +296,11 @@ fn lu_panel_factor(
                 for v in l_tail.iter_mut() {
                     *v /= u_kk;
                 }
-                eliminate_columns(right, col, end - next, l_tail)?;
+                eliminate_columns(right, col, end - next, l_tail, offset)?;
             } else {
                 for c in next..panel_end {
                     if !a[(col, c)].is_finite() {
-                        return Err(nonfinite_upper(col));
+                        return Err(nonfinite_upper(col + offset));
                     }
                 }
                 for i in next..n {
@@ -287,18 +327,20 @@ fn lu_panel_factor(
 }
 
 /// Core blocked right-looking partial-pivoting LU factorization in place.
-fn lu_factor_in_place_validated(
+fn lu_factor_in_place_validated<const VERIFY: bool>(
     mut a: MatMut<'_, f64>,
     row_perm: &mut [usize],
     par: Par,
     ws: &mut Workspace,
 ) -> Result<f64> {
     let n = a.nrows();
-    for (i, slot) in row_perm.iter_mut().enumerate() {
-        *slot = i;
+    if !VERIFY {
+        for (i, slot) in row_perm.iter_mut().enumerate() {
+            *slot = i;
+        }
     }
     let mut parity_sign = 1.0_f64;
-    let mut local_piv = [0_usize; LU_NB];
+    let mut next_panel = None;
 
     let mut k = 0_usize;
     while k < n {
@@ -306,31 +348,19 @@ fn lu_factor_in_place_validated(
         let k1 = k + kb;
         let rem = n - k1;
 
-        // 1. Panel factorization A[k..n, k..k1].
-        with_fma(
-            #[inline(always)]
-            || {
-                lu_panel_factor(
-                    &mut a,
-                    k,
-                    kb,
-                    &mut local_piv[..kb],
-                    row_perm,
-                    &mut parity_sign,
-                )
-            },
-        )?;
-
-        // 2. Apply panel row swaps to columns 0..k and k1..n.
-        if kb < n {
-            apply_pivots(&mut a, k, &local_piv[..kb], par)?;
+        let pivots = match next_panel.take() {
+            Some(pivots) => pivots,
+            None => factor_panel::<VERIFY>(a.reborrow_mut().submatrix_mut(k, k, n - k, kb)?, k)?,
+        };
+        if !VERIFY {
+            parity_sign *= apply_pivots(&mut a, k, &pivots[..kb], row_perm, par)?;
         }
 
-        // 3. Triangular solve and Schur update in disjoint column slabs.
         if rem > 0 {
-            update_trailing(
+            next_panel = update_trailing::<VERIFY>(
                 a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?,
                 kb,
+                k1,
                 par,
                 ws,
             )?;
@@ -338,7 +368,7 @@ fn lu_factor_in_place_validated(
         k = k1;
     }
 
-    // 4. Fail-closed singularity guard: min |U_ii| <= n * eps * max |U_ii|.
+    // Fail-closed singularity guard: min |U_ii| <= n * eps * max |U_ii|.
     let mut max_diag = 0.0_f64;
     let mut min_diag = f64::INFINITY;
     for i in 0..n {
@@ -408,6 +438,11 @@ impl Lu {
     /// Compute the partial-pivoting LU factorization of square matrix `a` using an explicit
     /// parallelism policy `par`.
     ///
+    /// For a permuted, strictly column-dominant matrix, the input copy
+    /// may place predicted pivot rows on the diagonal. Each pivot must
+    /// still be the unique maximum in its active column. A tie or a
+    /// mismatch restarts partial pivoting in the original row order.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::DimensionMismatch`] if `a` is
@@ -422,31 +457,53 @@ impl Lu {
             validate_finite_mat_named("a", a)?;
         }
         let mut lu = Mat::<f64>::try_zeros(n, n)?;
-        if let Some(src) = contiguous {
-            // Fuse the clean scan into the mandatory copy. Only invalid
-            // input needs a second pass to locate the first bad entry.
-            let dst = lu.try_as_col_major_slice_mut().ok_or_else(column_error)?;
-            let valid = with_fma(
-                #[inline(always)]
-                || {
-                    dst.iter_mut().zip(src).fold(true, |ok, (to, &x)| {
-                        *to = x;
-                        ok & x.is_finite()
-                    })
-                },
-            );
-            if !valid {
-                validate_finite_mat_named("a", a)?;
-            }
-        } else {
-            lu.as_mut().copy_from(a)?;
-        }
         let mut row_perm_fwd = Vec::new();
         crate::reuse::resize(&mut row_perm_fwd, n, 0_usize)?;
         let mut ws = Workspace::new();
         // Replay and Schur updates share a single pool entry. Short
         // factorizations have too little parallel work to amortize it.
-        let mut run = |p| lu_factor_in_place_validated(lu.as_mut(), &mut row_perm_fwd, p, &mut ws);
+        let mut run = |p| {
+            if let Some(src) = contiguous {
+                // For a permuted, strictly column-dominant matrix, partial
+                // pivoting in exact arithmetic chooses the dominant rows.
+                // Check that each computed pivot is the unique maximum.
+                // If disputed, overwrite the trial from the untouched
+                // source to recover the original tie and error ordering.
+                let dst = lu.try_as_col_major_slice_mut().ok_or_else(column_error)?;
+                if let Some(sign) = ordering::prepare(src, dst, &mut row_perm_fwd, p) {
+                    match lu_factor_in_place_validated::<true>(
+                        lu.as_mut(),
+                        &mut row_perm_fwd,
+                        p,
+                        &mut ws,
+                    ) {
+                        Ok(_) => return Ok(sign),
+                        // Re-run a disputed pivot or a non-finite update in
+                        // the original order, including error coordinates.
+                        Err(Error::NumericalInstability { .. } | Error::NonFiniteInput { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                // Fuse the clean scan into the mandatory copy. Only invalid
+                // input needs a second pass to locate the first bad entry.
+                let dst = lu.try_as_col_major_slice_mut().ok_or_else(column_error)?;
+                let valid = with_fma(
+                    #[inline(always)]
+                    || {
+                        dst.iter_mut().zip(src).fold(true, |ok, (to, &x)| {
+                            *to = x;
+                            ok & x.is_finite()
+                        })
+                    },
+                );
+                if !valid {
+                    validate_finite_mat_named("a", a)?;
+                }
+            } else {
+                lu.as_mut().copy_from(a)?;
+            }
+            lu_factor_in_place_validated::<false>(lu.as_mut(), &mut row_perm_fwd, p, &mut ws)
+        };
         let parity_sign = if n >= 4 * LU_NB {
             par.with_batch(|batch| batch.run(run))?
         } else {
@@ -489,7 +546,7 @@ impl Lu {
         }
         validate_finite_mat_named("a", a.as_ref())?;
         par.into()
-            .run(|par| lu_factor_in_place_validated(a, row_perm, par, ws))
+            .run(|par| lu_factor_in_place_validated::<false>(a, row_perm, par, ws))
     }
 
     /// Solve $A x = b$ into `out` directly from a pre-factored packed `lu` matrix and `row_perm`
@@ -1379,7 +1436,7 @@ mod tests {
         assert_eq!(x_1020[0], 2.0_f64.powi(-60));
         assert_eq!(x_1020[1], 1.0);
 
-        // 4. Fail-closed unrepresentable underflow on full column vs allowed partial underflow.
+        // Fail-closed unrepresentable underflow on full column vs allowed partial underflow.
         let a_huge = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e300], 2, 2).unwrap();
         let eq_huge = EquilibratedLu::factor(a_huge.as_ref()).unwrap();
         assert!(matches!(
