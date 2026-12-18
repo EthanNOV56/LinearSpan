@@ -377,6 +377,69 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
     }
     assert_eq!(snapshot(), before);
 
+    // Start Rayon before allocating the fixtures so lazy worker initialization
+    // does not overlap the process-wide allocation measurements.
+    #[cfg(feature = "rayon")]
+    Par::Threads(4).with_batch(|_| ());
+
+    // Match regime 2 in linearspan-bench, including SplitMix64 and signed weights.
+    #[cfg(not(miri))]
+    {
+        fn samples(mut state: u64) -> impl FnMut() -> f64 {
+            move || {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 52) as f64 - 1.0
+            }
+        }
+
+        let (n, p) = (50_000, 20);
+        let mut draw = samples(301);
+        let x = Mat::from_fn(n, p, |_, _| draw());
+        let mut draw = samples(302);
+        let w = linearspan_core::Col::from_fn(n, |_| draw());
+        let mut out = Mat::zeros(p, p);
+        let resident = (n * p + n + p * p) * size_of::<f64>();
+        let wx = n * p * size_of::<f64>();
+        let mut check_gram = |par: Par| {
+            // Enter a pre-warmed pool outside the kernel measurement.
+            par.with_batch(|batch| {
+                let mut ws = Workspace::new();
+                let mut run = |ws: &mut Workspace| {
+                    gram_xtwx_into(out.as_mut(), x.as_ref(), w.as_slice(), batch, ws).unwrap();
+                    std::hint::black_box(&out);
+                };
+                let cold = snapshot();
+                run(&mut ws);
+                let warm = snapshot();
+                // Cumulative requests bound peak simultaneously live temporary heap,
+                // even if a temporary buffer is freed before the kernel returns.
+                let requested = warm.bytes - cold.bytes;
+                assert!(
+                    requested < wx,
+                    "{par:?} requested {requested} B vs WX {wx} B"
+                );
+                let capacity = ws.capacity_bytes();
+                assert!(capacity < wx);
+                for _ in 0..3 {
+                    run(&mut ws);
+                }
+                assert_eq!(snapshot(), warm);
+                assert_eq!(ws.capacity_bytes(), capacity);
+                eprintln!(
+                    "weighted Gram {par:?} budget={} resident={resident} B WX>={wx} B \
+                     peak extra heap<={requested} B workspace={capacity} B warm allocations=0",
+                    batch.partition_budget(),
+                );
+            });
+        };
+        check_gram(Par::Seq);
+        #[cfg(feature = "rayon")]
+        check_gram(Par::Threads(4));
+    }
+
     #[cfg(feature = "rayon")]
     {
         let (before, after, identical) = check_parallel_batch().unwrap();
