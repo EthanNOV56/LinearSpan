@@ -177,9 +177,25 @@ pub(crate) fn scale_or_zero_mat(mut c: MatMut<'_, f64>, beta: f64) {
 pub(crate) fn mirror_lower_to_upper(m: &mut MatMut<'_, f64>) {
     let n = m.nrows();
     if let Some(flat) = m.try_as_col_major_slice_mut() {
-        for j in 0..n {
-            for i in (j + 1)..n {
-                flat[i * n + j] = flat[j * n + i];
+        // Stream two cache lines per destination column. The leading
+        // columns own the source rectangle below this diagonal block.
+        const WIDTH: usize = 16;
+        for j in (0..n).step_by(WIDTH) {
+            let end = (j + WIDTH).min(n);
+            let (leading, trailing) = flat.split_at_mut(end * n);
+            for src in j..end {
+                for dst in src + 1..end {
+                    leading[dst * n + src] = leading[src * n + dst];
+                }
+            }
+            if end == n {
+                break;
+            }
+            let source = &leading[j * n..];
+            for (i, col) in trailing.chunks_exact_mut(n).enumerate() {
+                for (r, value) in col[j..j + WIDTH].iter_mut().enumerate() {
+                    *value = source[r * n + end + i];
+                }
             }
         }
         return;

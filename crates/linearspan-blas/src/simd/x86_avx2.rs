@@ -18,9 +18,10 @@
 )]
 
 use std::arch::x86_64::{
-    __m128d, __m256d, _mm_fmadd_pd, _mm_mul_pd, _mm_set1_pd, _mm256_castpd256_pd128,
-    _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_mul_pd, _mm256_permute2f128_pd, _mm256_set1_pd,
-    _mm256_setzero_pd, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
+    __m128d, __m256d, _mm_fmadd_pd, _mm_mul_pd, _mm_set1_pd, _mm256_castpd128_pd256,
+    _mm256_castpd256_pd128, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_insertf128_pd,
+    _mm256_mul_pd, _mm256_permute2f128_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_unpackhi_pd,
+    _mm256_unpacklo_pd,
 };
 
 use super::x86_avx2_direct::{
@@ -575,7 +576,7 @@ struct StripPanel {
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn overwrite_strips<const WIDTH: usize, const PACKED: bool>(
+fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
     a: &[f64],
     b: &[f64],
     c: &mut [f64],
@@ -591,6 +592,7 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool>(
     } = panel;
     let a = a.as_chunks::<4>().0;
     let c = c.as_chunks_mut::<4>().0;
+    debug_assert!(!ENDS || (first && rows == 16 && !PACKED));
     let step = if PACKED { 4 } else { lda / 4 };
     let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| &b[j * ldb..j * ldb + depth]);
     let zero = _mm256_setzero_pd();
@@ -605,7 +607,18 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool>(
                 v[j] = _mm256_set1_pd(cols[j][p]);
             }
             for (r, lane) in left.iter().enumerate() {
-                let x = loadu_pd4(lane);
+                let x = if ENDS {
+                    let vals = left.as_flattened();
+                    if r == 0 {
+                        let tail = &data[p * step + ldc / 4 - 1];
+                        let head = _mm256_castpd128_pd256(loadu_pd2(&vals.as_chunks::<2>().0[0]));
+                        _mm256_insertf128_pd::<1>(head, loadu_pd2(&tail.as_chunks::<2>().0[1]))
+                    } else {
+                        loadu_pd4(&vals[2..14].as_chunks::<4>().0[r - 1])
+                    }
+                } else {
+                    loadu_pd4(lane)
+                };
                 for j in 0..WIDTH {
                     acc[j][r] = _mm256_fmadd_pd(x, v[j], acc[j][r]);
                 }
@@ -614,6 +627,21 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool>(
         // Match the packed kernel's KC boundaries. Only the first
         // block overwrites C without reading it (alpha=1, beta=0).
         for (j, result) in acc.iter().enumerate() {
+            if ENDS {
+                let col = &mut c[j * (ldc / 4)..(j + 1) * (ldc / 4)];
+                let flat = col.as_flattened_mut();
+                let pairs = flat.as_chunks_mut::<2>().0;
+                storeu_pd2(&mut pairs[0], _mm256_castpd256_pd128(result[0]));
+                storeu_pd2(
+                    &mut pairs[ldc / 2 - 1],
+                    _mm256_extractf128_pd::<1>(result[0]),
+                );
+                let middle = flat[2..14].as_chunks_mut::<4>().0;
+                for (dst, &val) in middle.iter_mut().zip(&result[1..]) {
+                    storeu_pd4(dst, val);
+                }
+                continue;
+            }
             let dst = j * (ldc / 4) + i;
             for (slot, &value) in c[dst..dst + 4].iter_mut().zip(result) {
                 let y = if first {
@@ -628,7 +656,7 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool>(
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn overwrite_columns<const PACKED: bool>(
+fn overwrite_columns<const PACKED: bool, const ENDS: bool>(
     a: &[f64],
     b: &[f64],
     c: &mut [f64],
@@ -636,32 +664,22 @@ fn overwrite_columns<const PACKED: bool>(
     first: bool,
     row: usize,
 ) {
-    let n = c.len() / panel.ldc;
-    let triples = n / 3 * 3;
-    for j in (0..triples).step_by(3) {
-        overwrite_strips::<3, PACKED>(
-            a,
-            &b[j * panel.ldb..],
-            &mut c[j * panel.ldc + row..],
-            panel,
-            first,
-        );
-    }
-    if triples < n {
-        let b = &b[triples * panel.ldb..];
-        let c = &mut c[triples * panel.ldc + row..];
-        if n - triples == 2 {
-            overwrite_strips::<2, PACKED>(a, b, c, panel, first);
-        } else {
-            overwrite_strips::<1, PACKED>(a, b, c, panel, first);
+    for (tile, out) in c.chunks_mut(3 * panel.ldc).enumerate() {
+        let b = &b[tile * 3 * panel.ldb..];
+        let width = out.len() / panel.ldc;
+        let out = &mut out[row..];
+        match width {
+            1 => overwrite_strips::<1, PACKED, ENDS>(a, b, out, panel, first),
+            2 => overwrite_strips::<2, PACKED, ENDS>(a, b, out, panel, first),
+            _ => overwrite_strips::<3, PACKED, ENDS>(a, b, out, panel, first),
         }
     }
 }
 
 /// Pack each left panel once for all workers. The block spans at most
 /// MC rows per worker. Either orientation fits the public bound because
-/// NC >= MC. A direct strip only needs unit stride within a column and
-/// a short leading dimension divisible by four, regardless of alignment.
+/// NC >= MC. For narrow outputs the small number of reuses does
+/// not repay packing a short strided panel just to align its loads.
 #[target_feature(enable = "avx2,fma")]
 fn overwrite_full_rows(
     c: &mut [f64],
@@ -678,37 +696,45 @@ fn overwrite_full_rows(
     let (a, lda) = (a.as_storage_slice(), a.col_stride());
     let (b, ldb) = (b.as_storage_slice(), b.col_stride());
 
-    // Round work units to whole microkernel widths. The validated
-    // contiguous C bounds m*cols because cols never exceeds n.
-    // Keep tasks small enough to distribute slow columns fairly and
-    // cap queue traffic for very wide products.
+    // Round to whole microkernel widths and cap queue traffic for wide
+    // products. The validated output bounds m*cols since cols <= n.
     let cols = if count == 1 {
         n
     } else {
         n.div_ceil(count * 128).next_multiple_of(3)
     };
 
-    if lda <= 2 * MC && lda.is_multiple_of(4) {
-        // A worker owns each output column for the full reduction. Even
-        // a one-element KC remainder needs no extra pool submission.
+    let make_panel = |rows, depth| StripPanel {
+        rows,
+        depth,
+        lda,
+        ldb,
+        ldc: m,
+    };
+    // A 16-byte offset splits every other vector load across a cache
+    // line. In a single cache block, join rows 0..2 and m-2..m in
+    // one vector. The rest of the first strip uses rows 2..14, and
+    // the remaining strips cover 14..m-2 with aligned loads.
+    let short = lda <= 2 * MC && lda.is_multiple_of(4);
+    let addr = a.as_ptr().addr();
+    let reused = n / 3 >= 32;
+    let misaligned = reused && !addr.is_multiple_of(32);
+    let ends = short && misaligned && addr.is_multiple_of(16) && k <= KC && lda * k <= MC * KC;
+    if short && (!misaligned || ends) {
         distribute_strips(c, m * cols, par, count, |out, col| {
             for p0 in (0..k).step_by(KC) {
                 let depth = (k - p0).min(KC);
-                let panel = StripPanel {
-                    rows: m,
-                    depth,
-                    lda,
-                    ldb,
-                    ldc: m,
-                };
-                overwrite_columns::<false>(
-                    &a[p0 * lda..],
-                    &b[col * cols * ldb + p0..],
-                    out,
-                    panel,
-                    p0 == 0,
-                    0,
-                );
+                let a = &a[p0 * lda..];
+                let b = &b[col * cols * ldb + p0..];
+                let mut panel = make_panel(m, depth);
+                let mut row = 0;
+                if ends {
+                    let edge = StripPanel { rows: 16, ..panel };
+                    overwrite_columns::<false, true>(a, b, out, edge, true, 0);
+                    panel.rows -= 16;
+                    row = 14;
+                }
+                overwrite_columns::<false, false>(&a[row..], b, out, panel, p0 == 0, row);
             }
         });
         return Ok(());
@@ -731,17 +757,11 @@ fn overwrite_full_rows(
                 }
             });
             distribute_strips(c, m * cols, par, count, |out, col| {
-                overwrite_columns::<true>(
+                overwrite_columns::<true, false>(
                     packed,
                     &b[col * cols * ldb + p0..],
                     out,
-                    StripPanel {
-                        rows,
-                        depth,
-                        lda,
-                        ldb,
-                        ldc: m,
-                    },
+                    make_panel(rows, depth),
                     p0 == 0,
                     row,
                 );
@@ -1241,6 +1261,20 @@ fn syrk_avx2_impl(
     }
 
     let a_t = a.transpose();
+    // With beta zero a full symmetric overwrite is invariant under
+    // transposition. Split columns so workers pack disjoint B panels
+    // and write contiguous vectors. Lower-only updates keep their layout.
+    let min_depth = if cfg!(miri) { 17 } else { 96 };
+    let c = if mirror_upper
+        && beta == 0.
+        && n >= MC
+        && k >= min_depth
+        && c.try_as_row_major_slice_mut().is_some()
+    {
+        c.transpose_mut()
+    } else {
+        c
+    };
     run_symmetric_lower_packed(
         c,
         k,
@@ -1569,13 +1603,20 @@ mod tests {
         if !has_avx2_fma() {
             return;
         }
-        let cases = if cfg!(miri) {
-            [(32, 17, 17, 0), (48, 19, 19, 1)]
+        let cases: &[_] = if cfg!(miri) {
+            &[(32, 17, 17, 0, 0), (48, 19, 19, 1, 1)]
         } else {
-            [(128, 49, KC + 1, 4), (288, 50, 2 * KC + 3, 1)]
+            &[
+                (128, 49, KC + 1, 4, 1),
+                (288, 50, 2 * KC + 3, 1, 1),
+                (112, 95, 127, 8, 2),
+                (112, 96, 127, 8, 2),
+                (128, 97, 128, 4, 2),
+                (160, 98, 160, 8, 2),
+                (224, 99, 192, 4, 2),
+            ]
         };
-        for (m, n, k, pad) in cases {
-            let start = usize::from(pad != 0);
+        for &(m, n, k, pad, start) in cases {
             let lhs = Mat::from_fn(m + pad, k, |i, p| {
                 if i < start || i >= m + start {
                     f64::NAN
@@ -1631,6 +1672,104 @@ mod tests {
                             assert_eq!(out[(i, j)].to_bits(), expected[(i, j)].to_bits());
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_strip_joins_only_the_ends_and_preserves_output_guards() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // This is small enough for the reduced Miri panel capacity.
+        // The general small-K dispatch would otherwise skip this kernel.
+        let (m, n, k) = (32, 98, 8);
+        let storage = Mat::from_fn(m * k + 2, 1, |i, _| {
+            if i < 2 {
+                f64::NAN
+            } else {
+                (i % 23) as f64 / 13.0 - 1.0
+            }
+        });
+        let a =
+            MatRef::from_col_major_slice(&storage.as_ref().as_storage_slice()[2..], m, k).unwrap();
+        let b = Mat::from_fn(k, n, |p, j| ((p * 7 + j * 13) % 17) as f64 / 11.0 - 0.5);
+        let mut out = vec![f64::NAN; m * n + 2];
+        let mut ws = Workspace::new();
+        // SAFETY: AVX2 and FMA were detected. The read-only factors have
+        // compatible shapes, a unit row stride and 32 full rows for A.
+        // C and scratch are disjoint exclusive slices. Every load and
+        // store uses an unaligned operation on a checked array reference.
+        unsafe {
+            super::overwrite_full_rows(&mut out[1..1 + m * n], a, b.as_ref(), Par::Seq, &mut ws)
+        }
+        .unwrap();
+        assert_eq!(ws.capacity_bytes(), 0);
+        assert!(out[0].is_nan() && out[m * n + 1].is_nan());
+        for j in 0..n {
+            for i in 0..m {
+                let sum = (0..k).fold(0., |s, p| a[(i, p)].mul_add(b[(p, j)], s));
+                assert_eq!(out[1 + j * m + i].to_bits(), sum.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_overwrite_and_lower_only_keep_order_across_mirror_stripes() {
+        use super::KC;
+        if !has_avx2_fma() {
+            return;
+        }
+        let n = if cfg!(miri) { 19 } else { 225 };
+        let k = KC + 3;
+        let scale = -0.625_f64;
+        let x = Mat::from_fn_row_major(k, n, |p, j| match (p + 7 * j) % 29 {
+            0 => -0.,
+            1 => f64::from_bits(1),
+            2 => 1e130,
+            3 => -1e-130,
+            _ => ((p * 7 + j * 5) % 31) as f64 / 17.0 - 1.,
+        });
+        let diag = vec![0.25; n];
+        let oracle = Mat::from_fn(n, n, |i, j| {
+            let dot = |lo, hi| (lo..hi).fold(0., |s, p| x[(p, i)].mul_add(x[(p, j)], s));
+            scale.mul_add(dot(KC, k), scale * dot(0, KC))
+        });
+        let mut ws = Workspace::new();
+        for par in [Par::Seq, Par::Threads(4)] {
+            let mut out = Mat::from_fn_row_major(n, n, |_, _| f64::NAN);
+            crate::blas3::syrk_plus_diag_into(out.as_mut(), &diag, scale, x.as_ref(), par, &mut ws)
+                .unwrap();
+            assert_bitwise_symmetric(out.as_ref());
+            for i in 0..n {
+                for j in 0..n {
+                    let expected = if i == j {
+                        oracle[(i, j)] + diag[i]
+                    } else {
+                        oracle[(i, j)]
+                    };
+                    assert_eq!(out[(i, j)].to_bits(), expected.to_bits());
+                }
+            }
+            out.as_mut().fill(f64::INFINITY);
+            crate::blas3::syrk_lower_into(
+                -0.,
+                out.as_mut(),
+                scale,
+                x.as_ref().transpose(),
+                par,
+                &mut ws,
+            )
+            .unwrap();
+            for i in 0..n {
+                for j in 0..n {
+                    let expected = if i >= j {
+                        oracle[(i, j)]
+                    } else {
+                        f64::INFINITY
+                    };
+                    assert_eq!(out[(i, j)].to_bits(), expected.to_bits());
                 }
             }
         }
