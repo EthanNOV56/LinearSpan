@@ -100,8 +100,7 @@ fn pack_group<const ROW: bool, const W: usize>(
     a: MatRef<'_, f64>,
     start: usize,
     qr: &mut [f64],
-    scales: &mut [f64],
-    exps: &mut [u32],
+    save: &mut impl FnMut(usize, f64, i32),
 ) -> bool {
     let (m, p) = a.shape();
     let src = a.as_storage_slice();
@@ -129,10 +128,9 @@ fn pack_group<const ROW: bool, const W: usize>(
     // Split the norm itself, avoiding a separate peak reduction. Its
     // mantissa lies in [1, 2), within restore's [1, 2*sqrt(m)] contract.
     let inv = norms.map(|d| 1. / d);
-    for k in 0..W {
-        let exp = ilog2_floor_pos(norms[k]);
-        scales[start + k] = norms[k] * pow2_f64(-exp);
-        exps[start + k] = exp as u32;
+    for (k, &norm) in norms.iter().enumerate() {
+        let exp = ilog2_floor_pos(norm);
+        save(start + k, norm * pow2_f64(-exp), exp);
     }
     for (k, dst) in qr[start * m..(start + W) * m]
         .chunks_exact_mut(m)
@@ -157,18 +155,17 @@ fn pack_group<const ROW: bool, const W: usize>(
 fn pack<const ROW: bool>(
     a: MatRef<'_, f64>,
     qr: &mut [f64],
-    scales: &mut [f64],
-    exps: &mut [u32],
+    save: &mut impl FnMut(usize, f64, i32),
 ) -> bool {
     let mut j = 0;
     while j + 4 <= a.ncols() {
-        if !pack_group::<ROW, 4>(a, j, qr, scales, exps) {
+        if !pack_group::<ROW, 4>(a, j, qr, save) {
             return false;
         }
         j += 4;
     }
     for k in j..a.ncols() {
-        if !pack_group::<ROW, 1>(a, k, qr, scales, exps) {
+        if !pack_group::<ROW, 1>(a, k, qr, save) {
             return false;
         }
     }
@@ -179,17 +176,16 @@ pub(super) fn equilibrate(
     a: MatRef<'_, f64>,
     ordinary: bool,
     qr: &mut [f64],
-    scales: &mut [f64],
-    exps: &mut [u32],
+    mut save: impl FnMut(usize, f64, i32),
 ) -> Result<bool> {
     if ordinary
         && with_fma(
             #[inline(always)]
             || {
                 if a.is_col_major() {
-                    pack::<false>(a, qr, scales, exps)
+                    pack::<false>(a, qr, &mut save)
                 } else {
-                    pack::<true>(a, qr, scales, exps)
+                    pack::<true>(a, qr, &mut save)
                 }
             },
         )
@@ -221,8 +217,7 @@ pub(super) fn equilibrate(
             *v /= norm;
             wide |= v.abs() <= f64::MIN_POSITIVE && a[(i, j)] != 0.;
         }
-        scales[j] = norm;
-        exps[j] = exp as u32;
+        save(j, norm, exp);
     }
     Ok(wide)
 }

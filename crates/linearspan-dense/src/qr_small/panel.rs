@@ -4,7 +4,7 @@
 use linearspan_blas::{axpy, blas1::with_fma, householder_reflector};
 use linearspan_core::{Error, Result};
 
-use super::SHORT_ROWS;
+use super::{Column, SHORT_ROWS};
 use crate::{pow2_f64, qr::apply_householder_to_slice, scale_by_pow2_exp};
 
 // These are active columns of a unit-norm design. A short column permits
@@ -75,7 +75,7 @@ pub(super) fn factor(
     m: usize,
     p: usize,
     panel: &mut [f64],
-    mut taus: Option<&mut [f64]>,
+    mut columns: Option<&mut [Column]>,
 ) -> Result<()> {
     with_fma(
         #[inline(always)]
@@ -92,8 +92,8 @@ pub(super) fn factor(
                     });
                 }
                 pivot[0] = beta;
-                if let Some(taus) = taus.as_deref_mut() {
-                    taus[j] = tau;
+                if let Some(columns) = columns.as_deref_mut() {
+                    columns[j].tau = tau;
                 }
                 if tau != 0. {
                     for col in trailing.chunks_exact_mut(m) {
@@ -106,13 +106,13 @@ pub(super) fn factor(
     )
 }
 
-pub(super) fn project(qr: &[f64], taus: &[f64], rhs: &mut [f64]) -> Result<()> {
+pub(super) fn project(qr: &[f64], columns: &[Column], rhs: &mut [f64]) -> Result<()> {
     with_fma(
         #[inline(always)]
         || {
-            for (j, (&tau, col)) in taus.iter().zip(qr.chunks_exact(rhs.len())).enumerate() {
-                if tau != 0. {
-                    apply(tau, &col[j + 1..], &mut rhs[j..])?;
+            for (j, (meta, col)) in columns.iter().zip(qr.chunks_exact(rhs.len())).enumerate() {
+                if meta.tau != 0. {
+                    apply(meta.tau, &col[j + 1..], &mut rhs[j..])?;
                 }
             }
             Ok(())
@@ -143,8 +143,7 @@ pub(super) fn solve(
     qr: &[f64],
     m: usize,
     sol: &mut [f64],
-    scales: &[f64],
-    exps: &[u32],
+    scaling: impl Iterator<Item = (f64, i32)>,
     rhs_shift: i32,
     op: &'static str,
 ) -> Result<()> {
@@ -157,8 +156,8 @@ pub(super) fn solve(
             axpy(-sol[j], &col[..j], &mut sol[..j])?;
         }
     }
-    for ((x, &scale), &exp) in sol.iter_mut().zip(scales).zip(exps) {
-        let shift = -(exp as i32) - rhs_shift;
+    for (x, (scale, exp)) in sol.iter_mut().zip(scaling) {
+        let shift = -exp - rhs_shift;
         let value = restore(*x, scale, shift);
         if !value.is_finite() {
             return Err(Error::NumericalInstability {

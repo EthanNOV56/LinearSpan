@@ -82,11 +82,15 @@ pub struct SmallQr {
     /// reflector tails strictly below diagonal.
     qr: Mat<f64>,
     original: Option<Mat<f64>>,
-    taus: Vec<f64>,
-    /// Binary exponents encoded as `u32` to match the workspace representation.
-    col_exps: Vec<u32>,
-    /// Column Euclidean norms in `[1.0, 2 * sqrt(m)]` after `2^{-e_j}` pre-scaling.
-    col_scales: Vec<f64>,
+    columns: Vec<Column>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Column {
+    tau: f64,
+    /// Input column norm represented as scale * 2^exp.
+    scale: f64,
+    exp: i32,
 }
 
 impl SmallQr {
@@ -119,20 +123,19 @@ impl SmallQr {
         }
 
         let mut qr = Mat::<f64>::try_zeros(m, p)?;
-        let mut col_exps = Vec::new();
-        let mut col_scales = Vec::new();
-        let mut taus = Vec::new();
-        resize(&mut col_exps, p, 0)?;
-        resize(&mut col_scales, p, 0.)?;
-        resize(&mut taus, p, 0.)?;
+        let mut columns = Vec::new();
+        resize(&mut columns, p, Column::default())?;
 
         let qr_flat = qr
             .try_as_col_major_slice_mut()
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal SmallQr matrix is not column-major".to_owned(),
             })?;
-        let wide = scaling::equilibrate(a, ordinary, qr_flat, &mut col_scales, &mut col_exps)?;
-        panel::factor(m, p, qr_flat, Some(&mut taus))?;
+        let wide = scaling::equilibrate(a, ordinary, qr_flat, |j, scale, exp| {
+            columns[j].scale = scale;
+            columns[j].exp = exp;
+        })?;
+        panel::factor(m, p, qr_flat, Some(&mut columns))?;
         Self::check_rank_diag(qr_flat, m, p, tol)?;
 
         let original = if wide {
@@ -145,9 +148,7 @@ impl SmallQr {
         Ok(Self {
             qr,
             original,
-            taus,
-            col_exps,
-            col_scales,
+            columns,
         })
     }
 
@@ -263,7 +264,7 @@ impl SmallQr {
             .solve(b.as_mat(), out.as_mat_mut(), scratch, |j| {
                 (
                     j,
-                    Scaled::new(self.col_scales[j], i64::from(self.col_exps[j] as i32)),
+                    Scaled::new(self.columns[j].scale, i64::from(self.columns[j].exp)),
                 )
             });
         }
@@ -289,15 +290,14 @@ impl SmallQr {
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal SmallQr matrix is not column-major".to_owned(),
             })?;
-        panel::project(qr_flat, &self.taus, rhs)?;
+        panel::project(qr_flat, &self.columns, rhs)?;
         let out = out.as_mut_slice();
         out.copy_from_slice(&rhs[..p]);
         panel::solve(
             qr_flat,
             m,
             out,
-            &self.col_scales,
-            &self.col_exps,
+            self.columns.iter().map(|c| (c.scale, c.exp)),
             shift,
             "solve_ls_into_from_factor",
         )
@@ -408,7 +408,10 @@ impl SmallQr {
         let (col_exps_u32, frame) = frame.try_alloc::<u32>(p)?;
         let (rhs_shifts_u32, frame) = frame.try_alloc::<u32>(nrhs)?;
 
-        if scaling::equilibrate(a, ordinary, work_a, scales, col_exps_u32)? {
+        if scaling::equilibrate(a, ordinary, work_a, |j, scale, exp| {
+            scales[j] = scale;
+            col_exps_u32[j] = exp as u32;
+        })? {
             panel::factor(m, p, work_a, None)?;
             Self::check_rank_diag(work_a, m, p, tol)?;
             let scratch = frame.try_alloc::<f64>(extra)?.0;
@@ -437,8 +440,10 @@ impl SmallQr {
                 work_a,
                 m,
                 sol,
-                scales,
-                col_exps_u32,
+                scales
+                    .iter()
+                    .zip(col_exps_u32.iter())
+                    .map(|(&scale, &exp)| (scale, exp as i32)),
                 rhs_shifts_u32[j] as i32,
                 "solve_ls_mat_into",
             )?;
