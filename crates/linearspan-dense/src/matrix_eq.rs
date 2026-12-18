@@ -5,7 +5,7 @@
 //!   inside a caller-supplied [`Workspace`] with strictly `0` heap allocations after warm-up,
 //!   bitwise-symmetrizes solutions for symmetric $Q$, and fails closed with
 //!   [`Error::ConvergenceFailure`] whenever $\rho(A) \ge 1$.
-//! - [`solve_discrete_sylvester`] combines norm-balanced Smith doubling with an exact Kronecker
+//! - [`solve_discrete_sylvester`] combines norm-balanced Smith doubling with a direct Kronecker
 //!   [`Lu`] fallback for general invertible systems with $m n \le 512$.
 //! - [`woodbury_update`] evaluates $(A + U C V)^{-1}$ via BLAS-3 [`linearspan_blas::gemm_into`]
 //!   and [`Lu`] factorization of the $k \times k$ capacitance matrix.
@@ -15,8 +15,9 @@ use linearspan_blas::{
     gemm_into, symmetrize_in_place,
 };
 use linearspan_core::{
-    Col, Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_gemm_par, frobenius_norm,
-    validate_finite_mat_named,
+    Col, Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_gemm_par,
+    exact::{scaled_quadruple_sum, scaled_triple_sum},
+    frobenius_norm, validate_finite_mat_named,
 };
 
 use crate::lu::Lu;
@@ -250,6 +251,52 @@ fn is_approximately_symmetric(m: MatRef<'_, f64>) -> Result<bool> {
     Ok(true)
 }
 
+fn diagonal(a: MatRef<'_, f64>) -> bool {
+    (0..a.ncols()).all(|j| (0..a.nrows()).all(|i| i == j || a[(i, j)] == 0.0))
+}
+
+fn scaled_quotient((a, ea): (f64, i32), (b, eb): (f64, i32)) -> Result<f64> {
+    let x = scale_by_pow2_exp(a / b, ea - eb);
+    if !x.is_finite() || (x == 0.0 && a != 0.0) {
+        return Err(Error::NumericalInstability {
+            detail: "matrix equation quotient outside the binary64 range".to_owned(),
+        });
+    }
+    Ok(x)
+}
+
+// For diagonal factors each equation is independent. One fused subtraction
+// keeps e.g. 1 - (1+2^-40)(1-2^-40) = 2^-80, even though a*b rounds to 1.
+// An overflowing denominator can still yield a finite, nonzero solution.
+fn diagonal_sylvester(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    rhs: MatRef<'_, f64>,
+    mut out: MatMut<'_, f64>,
+) -> Result<()> {
+    for j in 0..b.nrows() {
+        for i in 0..a.nrows() {
+            let (ai, bj, c) = (a[(i, i)], b[(j, j)], rhs[(i, j)]);
+            let d = (-ai).mul_add(bj, 1.0);
+            if d == 0.0 {
+                return Err(Error::SingularMatrix {
+                    detail: format!("Sylvester diagonal product equals one at ({i}, {j})"),
+                });
+            }
+            out[(i, j)] = if d.is_finite() {
+                scaled_quotient((c, 0), (d, 0))?
+            } else {
+                let e = ilog2_floor_pos(c.abs());
+                scaled_quotient(
+                    (scale_by_pow2_exp(c, -e), e),
+                    scaled_triple_sum([[1., 1., 1.], [-ai, bj, 1.]])?,
+                )?
+            };
+        }
+    }
+    Ok(())
+}
+
 fn validate_lyapunov_shape(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> Result<usize> {
     let n = validate_non_empty_square_mat("solve_discrete_lyapunov A", a)?;
     if q.nrows() != n || q.ncols() != n {
@@ -266,6 +313,7 @@ fn validate_lyapunov_shape(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> Result<usi
 /// quadratically convergent doubling algorithm using a reusable [`Workspace`] (`0` heap
 /// allocations after warm-up).
 ///
+/// - For diagonal `a`, solves each scalar equation with a fused denominator.
 /// - Requires $A$ to be Schur-stable ($\rho(A) < 1$); fails closed with
 ///   [`Error::ConvergenceFailure`] without mutating `out` if the iteration diverges or fails to
 ///   converge within 100 doubling steps.
@@ -306,6 +354,25 @@ pub fn solve_discrete_lyapunov_into(
         align: 64,
     })?;
     let mat_bytes = Workspace::bytes_for::<f64>(nn)?;
+    if diagonal(a) {
+        if (0..n).any(|i| a[(i, i)].abs() >= 1.0) {
+            return Err(Error::ConvergenceFailure {
+                algorithm: "discrete Lyapunov".to_owned(),
+                iterations: 0,
+                detail: "diagonal A is not Schur-stable".to_owned(),
+            });
+        }
+        // Stage the result so an unrepresentable quotient never changes out.
+        let frame = ws.try_scope(mat_bytes)?;
+        let (buf, _) = frame.try_alloc::<f64>(nn)?;
+        let mut x = MatMut::from_col_major_slice_mut(buf, n, n)?;
+        diagonal_sylvester(a, a, q, x.reborrow_mut())?;
+        if q_sym {
+            symmetrize_in_place(x.reborrow_mut())?;
+        }
+        out.copy_from(x.as_ref())?;
+        return Ok(());
+    }
     let scratch_bytes = gemm_workspace_bytes(n, n, n, par)?;
     let total_bytes = mat_bytes
         .checked_mul(5)
@@ -426,7 +493,7 @@ pub fn solve_discrete_lyapunov(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> Result
     Ok(out)
 }
 
-/// Exact Kronecker linear-system fallback for $X - A X B = C$:
+/// Direct Kronecker linear-system fallback for $X - A X B = C$:
 /// solves $(I_{mn} - B^\top \otimes A) \operatorname{vec}(X) = \operatorname{vec}(C)$ via [`Lu`].
 fn solve_discrete_sylvester_kronecker(
     a: MatRef<'_, f64>,
@@ -445,7 +512,8 @@ fn solve_discrete_sylvester_kronecker(
         }
     }
     for i in 0..mn {
-        sys[(i, i)] += 1.0;
+        let (row, col) = (i % m, i / m);
+        sys[(i, i)] = (-a[(row, row)]).mul_add(b[(col, col)], 1.0);
     }
 
     let mut rhs = Col::<f64>::try_zeros(mn)?;
@@ -466,98 +534,55 @@ fn solve_discrete_sylvester_kronecker(
     Ok(x)
 }
 
-/// Balance `(a, b)` in place preserving the tensor product $A \otimes B$ so $\|A\|_F \approx \|B\|_F$,
-/// returning `Ok((na_before, nb_before))` (pre-balancing norms, or `Err` if non-finite).
-///
-/// Handles both moderate norm ratios (continuous `sqrt(nb / na)`) and extreme exponent gaps
-/// such as `||A|| ~ 1e200, ||B|| ~ 1e-201` (exact power-of-two `half_diff` balancing with zero
-/// mantissa rounding).
+/// Balance maximum exponents before squaring. Multiplying by unrelated
+/// rounded factors can move a product across one and change convergence.
 fn balance_sylvester_pair(a: &mut Mat<f64>, b: &mut Mat<f64>) -> Result<(f64, f64)> {
-    // First guard against near-f64::MAX entries where `frobenius_norm` itself could overflow
-    // before balancing by pre-balancing max magnitudes via exact integer binary exponents.
-    let max_a = a
-        .try_as_col_major_slice()
-        .map_or(0.0, |s| s.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())));
-    let max_b = b
-        .try_as_col_major_slice()
-        .map_or(0.0, |s| s.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())));
-    if !max_a.is_finite() || !max_b.is_finite() {
-        return Err(Error::NumericalInstability {
-            detail: "Sylvester doubling pair became non-finite".to_owned(),
-        });
-    }
-    if max_a > 0.0 && max_b > 0.0 {
-        let ea = ilog2_floor_pos(max_a);
-        let eb = ilog2_floor_pos(max_b);
-        if (i64::from(ea) - i64::from(eb)).abs() > 200 {
-            let half_diff = ((i64::from(eb) - i64::from(ea)) / 2) as i32;
-            if let Some(flat_a) = a.try_as_col_major_slice_mut() {
-                for v in flat_a.iter_mut() {
-                    *v = scale_by_pow2_exp(*v, half_diff);
-                }
-            }
-            if let Some(flat_b) = b.try_as_col_major_slice_mut() {
-                for v in flat_b.iter_mut() {
-                    *v = scale_by_pow2_exp(*v, -half_diff);
+    let peak = |m: &Mat<f64>| {
+        m.as_ref()
+            .as_storage_slice()
+            .iter()
+            .fold(0.0_f64, |acc, v| acc.max(v.abs()))
+    };
+    let (ma, mb) = (peak(a), peak(b));
+    if ma > 0.0 && mb > 0.0 {
+        let shift = (ilog2_floor_pos(mb) - ilog2_floor_pos(ma)) / 2;
+        if shift != 0 {
+            for (m, exp) in [(a.as_mut(), shift), (b.as_mut(), -shift)] {
+                let mut m = m;
+                for j in 0..m.ncols() {
+                    for i in 0..m.nrows() {
+                        let old = m[(i, j)];
+                        let value = scale_by_pow2_exp(old, exp);
+                        if !value.is_finite()
+                            || (value.abs() < f64::MIN_POSITIVE
+                                && scale_by_pow2_exp(value, -exp) != old)
+                        {
+                            return Err(Error::NumericalInstability {
+                                detail: "Sylvester balancing would lose input bits".to_owned(),
+                            });
+                        }
+                        m[(i, j)] = value;
+                    }
                 }
             }
         }
     }
-
-    let na = frobenius_norm(a.as_ref())?;
-    let nb = frobenius_norm(b.as_ref())?;
-    if na > 0.0 && nb > 0.0 {
-        let ratio = nb / na;
-        let used_continuous = if ratio.is_finite() && ratio > 0.0 {
-            let scale = ratio.sqrt();
-            let inv_scale = 1.0 / scale;
-            if scale.is_finite() && inv_scale.is_finite() && scale > 0.0 && inv_scale > 0.0 {
-                if let Some(flat_a) = a.try_as_col_major_slice_mut() {
-                    for v in flat_a.iter_mut() {
-                        *v *= scale;
-                    }
-                }
-                if let Some(flat_b) = b.try_as_col_major_slice_mut() {
-                    for v in flat_b.iter_mut() {
-                        *v *= inv_scale;
-                    }
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if !used_continuous {
-            let half_diff =
-                ((i64::from(ilog2_floor_pos(nb)) - i64::from(ilog2_floor_pos(na))) / 2) as i32;
-            if let Some(flat_a) = a.try_as_col_major_slice_mut() {
-                for v in flat_a.iter_mut() {
-                    *v = scale_by_pow2_exp(*v, half_diff);
-                }
-            }
-            if let Some(flat_b) = b.try_as_col_major_slice_mut() {
-                for v in flat_b.iter_mut() {
-                    *v = scale_by_pow2_exp(*v, -half_diff);
-                }
-            }
-        }
-    }
-    Ok((na, nb))
+    Ok((frobenius_norm(a.as_ref())?, frobenius_norm(b.as_ref())?))
 }
 
 /// Solve the discrete-time Sylvester equation $X - A X B = C$.
 ///
-/// Uses norm-balanced Smith quadratic doubling whenever $\rho(A) \rho(B) < 1$. If doubling does
+/// For diagonal inputs, evaluates each denominator with a fused multiply-add.
+/// Otherwise uses power-of-two balanced Smith quadratic doubling whenever $\rho(A) \rho(B) < 1$. If doubling does
 /// not converge (for example, when $\rho(A) \rho(B) \ge 1$ while $I_{mn} - B^\top \otimes A$
-/// remains invertible) and $m n \le 512$, falls back to the exact Kronecker [`Lu`] solve.
+/// remains invertible) and $m n \le 512$, falls back to the direct Kronecker [`Lu`] solve.
 ///
 /// # Errors
 ///
 /// Returns [`Error::InvalidInput`] for empty inputs, [`Error::DimensionMismatch`] for
 /// incompatible shapes, [`Error::NonFiniteInput`] for non-finite entries,
 /// [`Error::SingularMatrix`] if $I_{mn} - B^\top \otimes A$ is singular on Kronecker fallback,
+/// [`Error::NumericalInstability`] for an unrepresentable diagonal solution,
 /// [`Error::AllocationFailed`] on allocation failure, or [`Error::ConvergenceFailure`] if
 /// doubling fails on a system larger than `m * n > 512`.
 pub fn solve_discrete_sylvester(
@@ -584,6 +609,12 @@ pub fn solve_discrete_sylvester(
     validate_finite_mat_named("a", a)?;
     validate_finite_mat_named("b", b)?;
     validate_finite_mat_named("c", c)?;
+
+    if diagonal(a) && diagonal(b) {
+        let mut x = Mat::<f64>::try_zeros(m, n)?;
+        diagonal_sylvester(a, b, c, x.as_mut())?;
+        return Ok(x);
+    }
 
     let dim_max = m.max(n);
     let par = auto_gemm_par(dim_max, dim_max, dim_max);
@@ -693,9 +724,85 @@ pub fn solve_discrete_sylvester(
     })
 }
 
+// Rank one has a scalar capacitance. Keeping its binary exponent separate
+// avoids both overflow in vBu and underflow in a subsequent division.
+fn rank_one_update(
+    b: MatRef<'_, f64>,
+    u: MatRef<'_, f64>,
+    d: f64,
+    v: MatRef<'_, f64>,
+) -> Result<Mat<f64>> {
+    let n = b.nrows();
+    let den = scaled_triple_sum(
+        core::iter::once([d, 1.0, 1.0])
+            .chain((0..n).flat_map(|r| (0..n).map(move |s| [v[(0, r)], b[(r, s)], u[(s, 0)]]))),
+    )?;
+    if den.0 == 0.0 {
+        return Err(Error::SingularMatrix {
+            detail: "zero rank-one Woodbury capacitance".to_owned(),
+        });
+    }
+
+    let mut out = Mat::<f64>::try_zeros(n, n)?;
+    let mut z = Vec::new();
+    z.try_reserve_exact(n)
+        .map_err(|_| Error::AllocationFailed {
+            bytes: n.saturating_mul(size_of::<(f64, i32)>()),
+            align: align_of::<(f64, i32)>(),
+        })?;
+    for i in 0..n {
+        z.push(scaled_triple_sum(
+            (0..n).map(|s| [b[(i, s)], u[(s, 0)], 1.0]),
+        )?);
+    }
+    for j in 0..n {
+        let (h, eh) = scaled_triple_sum((0..n).map(|r| [v[(0, r)], b[(r, j)], 1.0]))?;
+        for i in 0..n {
+            let bij = b[(i, j)];
+            let (g, eg) = z[i];
+            if g == 0.0 || h == 0.0 {
+                out[(i, j)] = bij;
+                continue;
+            }
+            let corr = scale_by_pow2_exp(g * h / den.0, eg + eh - den.1);
+            let candidate = bij - corr;
+            if candidate.is_finite()
+                && candidate != 0.0
+                && candidate.abs() >= bij.abs().max(corr.abs()) / 1024.0
+            {
+                out[(i, j)] = candidate;
+                continue;
+            }
+            // More than ten bits could be lost to subtraction. Evaluate the
+            // bordered determinant before dividing. In the expansion of
+            // B_ij * (d + vBu) - (Bu)_i * (vB)_j, the entire row r == i
+            // and column s == j cancel identically.
+            let terms = (0..n)
+                .filter(|&r| r != i && v[(0, r)] != 0.0)
+                .flat_map(|r| {
+                    (0..n)
+                        .filter(|&s| s != j && u[(s, 0)] != 0.0)
+                        .flat_map(move |s| {
+                            [
+                                [bij, v[(0, r)], b[(r, s)], u[(s, 0)]],
+                                [-b[(i, s)], v[(0, r)], b[(r, j)], u[(s, 0)]],
+                            ]
+                        })
+                });
+            let numerator = scaled_quadruple_sum(core::iter::once([bij, d, 1., 1.]).chain(terms))?;
+            out[(i, j)] = scaled_quotient(numerator, den)?;
+        }
+    }
+    Ok(out)
+}
+
 /// Compute $(A + U C V)^{-1}$ via the Sherman–Morrison–Woodbury identity:
 ///
 /// $$(A + U C V)^{-1} = A^{-1} - A^{-1} U \bigl(C^{-1} + V A^{-1} U\bigr)^{-1} V A^{-1}.$$
+///
+/// For rank one the scalar capacitance is accumulated exactly and scaled
+/// before rounding. Near cancellation the affected entry is recomputed as
+/// a ratio of determinants. This costs an extra $O(n^2)$ per such entry.
 ///
 /// # Arguments
 ///
@@ -751,6 +858,10 @@ pub fn woodbury_update(
     validate_finite_mat_named("u", u)?;
     validate_finite_mat_named("c_inv", c_inv)?;
     validate_finite_mat_named("v", v)?;
+
+    if k == 1 {
+        return rank_one_update(a_inv, u, c_inv[(0, 0)], v);
+    }
 
     let par = auto_gemm_par(n, n, k);
     let mut ws = Workspace::new();
@@ -1015,6 +1126,81 @@ mod tests {
                     x_ext[(i, j)]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fused_sylvester_denominators_survive_a_rounded_unit_product() {
+        for p in [20, 26, 27, 40, 52] {
+            let d = crate::pow2_f64(-p);
+            let a = Mat::from_fn(1, 1, |_, _| 1.0 + d);
+            let b = Mat::from_fn(1, 1, |_, _| 1.0 - d);
+            for q in [1.0, f64::from_bits(1), -3.0] {
+                let c = Mat::from_fn(1, 1, |_, _| q);
+                let x = solve_discrete_sylvester(a.as_ref(), b.as_ref(), c.as_ref()).unwrap();
+                assert_eq!(x[(0, 0)], q * crate::pow2_f64(2 * p));
+            }
+        }
+        let max = Mat::from_fn(1, 1, |_, _| f64::MAX);
+        let x = solve_discrete_sylvester(max.as_ref(), max.as_ref(), max.as_ref()).unwrap();
+        assert_eq!(x[(0, 0)], -1.0 / f64::MAX);
+        let tiny = Mat::from_fn(1, 1, |_, _| f64::from_bits(1));
+        assert!(matches!(
+            solve_discrete_sylvester(max.as_ref(), max.as_ref(), tiny.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let a = Mat::from_fn(1, 1, |_, _| 1.0 - f64::EPSILON);
+        let mut out = Mat::from_fn(1, 1, |_, _| 17.0);
+        assert!(matches!(
+            solve_discrete_lyapunov_into(
+                a.as_ref(),
+                max.as_ref(),
+                out.as_mut(),
+                Par::Seq,
+                &mut Workspace::new()
+            ),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(out[(0, 0)], 17.0);
+        let x = solve_discrete_lyapunov(a.as_ref(), tiny.as_ref()).unwrap();
+        assert_eq!(
+            x[(0, 0)],
+            f64::from_bits(1) / (-a[(0, 0)]).mul_add(a[(0, 0)], 1.0)
+        );
+    }
+
+    #[test]
+    fn rank_one_woodbury_keeps_the_small_inverse_column() {
+        let b = Mat::identity(2, 2);
+        let d = Mat::identity(1, 1);
+        let v = Mat::from_row_major_slice(&[1., 0.], 1, 2).unwrap();
+        for p in [12, 26, 32, 52, 53, 54, 600, 1023] {
+            let t = crate::pow2_f64(p);
+            let u = Mat::from_row_major_slice(&[t, 0.], 2, 1).unwrap();
+            let x = woodbury_update(b.as_ref(), u.as_ref(), d.as_ref(), v.as_ref()).unwrap();
+            assert_eq!(x[(0, 0)], 1.0 / (1.0 + t));
+            assert_eq!(x[(1, 1)], 1.0);
+            assert_eq!((x[(0, 1)], x[(1, 0)]), (0.0, 0.0));
+        }
+        let u = Mat::from_row_major_slice(&[-1.0, 0.0], 2, 1).unwrap();
+        assert!(matches!(
+            woodbury_update(b.as_ref(), u.as_ref(), d.as_ref(), v.as_ref()),
+            Err(Error::SingularMatrix { .. })
+        ));
+    }
+
+    #[test]
+    fn woodbury_recovers_a_cancelling_nondiagonal_minor() {
+        // det B = 1. d=-2 and v=(1,1) make X00 = -1/(3*t+2).
+        let b = Mat::from_row_major_slice(&[1., 1., 2., 3.], 2, 2).unwrap();
+        let v = Mat::from_row_major_slice(&[1., 1.], 1, 2).unwrap();
+        let d = Mat::from_fn(1, 1, |_, _| -2.0);
+        for p in [54, 600, 1023] {
+            let t = crate::pow2_f64(p);
+            let u = Mat::from_row_major_slice(&[t, 1.], 2, 1).unwrap();
+            let x = woodbury_update(b.as_ref(), u.as_ref(), d.as_ref(), v.as_ref()).unwrap();
+            // vBu+d = 3*t+2, X00 numerator = -1.
+            assert_eq!(x[(0, 0)], (-1.0 / 3.0) / t);
         }
     }
 

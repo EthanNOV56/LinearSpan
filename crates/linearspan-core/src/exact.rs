@@ -1,5 +1,5 @@
-//! Exact error-free scalar transformations, double-double arithmetic, and 2176-bit
-//! fixed-point superaccumulation for finite IEEE-754 `f64` values.
+//! Error-free scalar transformations, double-double arithmetic and exact
+//! fixed-point sums of binary64 values or three-factor products.
 //!
 //! All routines in this module are 100% pure safe Rust with zero external dependencies.
 
@@ -271,17 +271,7 @@ impl ExactAccumulator {
     fn add_finite_nonzero(&mut self, x: f64) {
         let bits = x.to_bits();
         let is_neg = (bits >> 63) != 0;
-        let exp_bits = ((bits >> 52) & 0x7ff) as usize;
-        let frac = bits & ((1_u64 << 52) - 1);
-
-        let (sig, shift) = if exp_bits == 0 {
-            // Subnormal: value = frac * 2^-1074.
-            (frac, 0_usize)
-        } else {
-            // Normal: value = (2^52 + frac) * 2^(exp_bits - 1 - 1074).
-            ((1_u64 << 52) | frac, exp_bits - 1)
-        };
-
+        let (sig, shift) = integer_parts(bits);
         let limbs = if is_neg { &mut self.neg } else { &mut self.pos };
         let w = shift / 64;
         let b = shift % 64;
@@ -331,72 +321,9 @@ impl ExactAccumulator {
             };
         }
 
-        let mut cmp = Ordering::Equal;
-        for w in (0..ACC_WORDS).rev() {
-            match self.pos[w].cmp(&self.neg[w]) {
-                Ordering::Equal => {}
-                ord => {
-                    cmp = ord;
-                    break;
-                }
-            }
-        }
-        let (larger, smaller, sign_bit) = match cmp {
-            Ordering::Equal => return 0.0,
-            Ordering::Greater => (&self.pos, &self.neg, 0_u64),
-            Ordering::Less => (&self.neg, &self.pos, 1_u64 << 63),
-        };
-
-        let mut mag = [0_u64; ACC_WORDS];
-        let mut borrow = 0_u64;
-        for w in 0..ACC_WORDS {
-            let (d1, b1) = larger[w].overflowing_sub(smaller[w]);
-            let (d2, b2) = d1.overflowing_sub(borrow);
-            mag[w] = d2;
-            borrow = u64::from(b1) + u64::from(b2);
-        }
-
-        // Locate highest nonzero limb and most-significant bit index.
-        let mut top = ACC_WORDS;
-        for w in (0..ACC_WORDS).rev() {
-            if mag[w] != 0 {
-                top = w;
-                break;
-            }
-        }
-        if top == ACC_WORDS {
-            return 0.0;
-        }
-        let msb = top * 64 + (63 - mag[top].leading_zeros() as usize);
-
-        if msb < 52 {
-            // Exact subnormal (all bits lie strictly below bit 52; zero rounding needed).
-            return f64::from_bits(sign_bit | mag[0]);
-        }
-
-        let shift_right = msb - 52;
-        if shift_right >= 2046 {
-            // Guaranteed overflow: biased exponent >= 2047 even before rounding.
-            return f64::from_bits(sign_bit | (2047_u64 << 52));
-        }
-        let mut exp_bits = (shift_right + 1) as u64;
-        let mut sig53 = extract_bits_53(&mag, shift_right);
-
-        let round_bit = shift_right >= 1 && get_bit(&mag, shift_right - 1);
-        let sticky = shift_right >= 2 && has_any_bit_below(&mag, shift_right - 1);
-        if round_bit && (sticky || (sig53 & 1) == 1) {
-            sig53 += 1;
-            if sig53 == (1_u64 << 53) {
-                sig53 >>= 1;
-                exp_bits += 1;
-            }
-        }
-
-        if exp_bits >= 2047 {
-            return f64::from_bits(sign_bit | (2047_u64 << 52));
-        }
-        let frac = sig53 & ((1_u64 << 52) - 1);
-        f64::from_bits(sign_bit | (exp_bits << 52) | frac)
+        difference(&self.pos, &self.neg).map_or(0.0, |(mag, sign, msb)| {
+            round_binary64(&mag, sign, msb, -1074)
+        })
     }
 
     /// Return the single correctly rounded finite `f64` sum, or fail closed with
@@ -414,8 +341,207 @@ impl ExactAccumulator {
     }
 }
 
+// |x| = significand * 2^(shift-1074) for a finite binary64 value.
 #[inline]
-fn extract_bits_53(mag: &[u64; ACC_WORDS], shift: usize) -> u64 {
+pub(crate) fn integer_parts(bits: u64) -> (u64, usize) {
+    let exponent = ((bits >> 52) & 0x7ff) as usize;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    (
+        fraction | (u64::from(exponent != 0) << 52),
+        exponent.saturating_sub(1),
+    )
+}
+
+fn difference<const N: usize>(pos: &[u64; N], neg: &[u64; N]) -> Option<([u64; N], u64, usize)> {
+    let (large, small, sign) = match pos.iter().rev().cmp(neg.iter().rev()) {
+        Ordering::Equal => return None,
+        Ordering::Greater => (pos, neg, 0),
+        Ordering::Less => (neg, pos, 1_u64 << 63),
+    };
+    let mut mag = [0; N];
+    let mut borrow = 0_u64;
+    let mut msb = 0;
+    for i in 0..N {
+        let (d, b1) = large[i].overflowing_sub(small[i]);
+        let (v, b2) = d.overflowing_sub(borrow);
+        mag[i] = v;
+        borrow = u64::from(b1 || b2);
+        if v != 0 {
+            msb = 64 * i + 63 - v.leading_zeros() as usize;
+        }
+    }
+    Some((mag, sign, msb))
+}
+
+#[inline]
+fn rounded_significand(mag: &[u64], shift: usize) -> u64 {
+    let sig = extract_bits_53(mag, shift);
+    let halfway = shift > 0 && get_bit(mag, shift - 1);
+    let sticky = shift > 1 && has_any_bit_below(mag, shift - 1);
+    sig + u64::from(halfway && (sticky || sig & 1 == 1))
+}
+
+// One rounding, including at a half-subnormal and at the overflow edge.
+// The implicit leading bit in sig contributes one unit to the biased
+// exponent. A carry at bit 53 advances that same exponent automatically.
+fn round_binary64(mag: &[u64], sign: u64, msb: usize, unit: i32) -> f64 {
+    let exponent = msb as i32 + unit;
+    if exponent > 1023 {
+        return f64::from_bits(sign | f64::INFINITY.to_bits());
+    }
+    let shift = msb.saturating_sub(52).max((-1074 - unit) as usize);
+    let sig = rounded_significand(mag, shift);
+    let exp = (exponent + 1022).max(0) as u64;
+    f64::from_bits(sign | ((exp << 52) + sig))
+}
+
+// A finite triple is an integer multiple of 2^-3222, with magnitude
+// strictly below 2^3072. Even 2^64 terms fit in 6358 bits per sign.
+const PRODUCT_WORDS: usize = 100;
+const PRODUCT_UNIT: i32 = -3 * 1074;
+
+// A fourth factor needs another 2098 bits. Four significands need
+// at most 212 bits and 4 * 2098 + 64 = 8456 bits suffice for either sign.
+const QUARTIC_WORDS: usize = 133;
+
+type ProductMagnitude<const N: usize> = ([u64; N], u64, usize);
+
+fn product_magnitude<const F: usize, const N: usize>(
+    terms: impl IntoIterator<Item = [f64; F]>,
+) -> Result<Option<ProductMagnitude<N>>> {
+    // The two private instantiations below use (3,100) and (4,133).
+    let mut pos = [0_u64; N];
+    let mut neg = [0_u64; N];
+    for (index, factors) in terms.into_iter().enumerate() {
+        if !factors.iter().all(|x| x.is_finite()) {
+            return Err(Error::NonFiniteInput {
+                name: if F == 3 {
+                    "triple product"
+                } else {
+                    "quadruple product"
+                }
+                .to_owned(),
+                index,
+            });
+        }
+        if factors.contains(&0.0) {
+            continue;
+        }
+        let (first, mut offset) = integer_parts(factors[0].to_bits());
+        let mut sign = factors[0].to_bits();
+        let mut words = [0u64; F];
+        words[0] = first;
+        for (k, x) in factors.iter().enumerate().skip(1) {
+            let (mant, shift) = integer_parts(x.to_bits());
+            offset += shift;
+            sign ^= x.to_bits();
+            // Each step multiplies a limb by a 53-bit integer and adds
+            // a carry of at most 53 bits. The sum fits in u128.
+            let mut carry = 0;
+            for word in &mut words[..k] {
+                let v = u128::from(*word) * u128::from(mant) + carry;
+                *word = v as u64;
+                carry = v >> 64;
+            }
+            words[k] = carry as u64;
+        }
+        let limbs = if sign >> 63 != 0 { &mut neg } else { &mut pos };
+        let mut dst = offset / 64;
+        let mut carry = 0_u128;
+        for word in words {
+            let sum = (u128::from(word) << (offset % 64)) + u128::from(limbs[dst]) + carry;
+            limbs[dst] = sum as u64;
+            carry = sum >> 64;
+            dst += 1;
+        }
+        while carry != 0 {
+            let sum = u128::from(limbs[dst]) + carry;
+            limbs[dst] = sum as u64;
+            carry = sum >> 64;
+            dst += 1;
+        }
+    }
+    Ok(difference(&pos, &neg))
+}
+
+/// Sum `x*y*z` exactly, rounding once to the nearest binary64 value
+/// (ties to even). Used by the risk quadratic form in alfa.rs and
+/// StatOxide's weighted Gram when an intermediate product can lose range.
+/// Accepts up to `usize::MAX` triples, with no heap allocation on success.
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the first non-finite triple, or
+/// [`Error::NumericalInstability`] when a nonzero sum rounds to zero or
+/// the result rounds to infinity. Exact cancellation returns positive zero.
+pub fn sum_triple_products(terms: impl IntoIterator<Item = [f64; 3]>) -> Result<f64> {
+    let Some((mag, sign, msb)) = product_magnitude::<3, PRODUCT_WORDS>(terms)? else {
+        return Ok(0.0);
+    };
+    let value = round_binary64(&mag, sign, msb, PRODUCT_UNIT);
+    if value == 0.0 || !value.is_finite() {
+        return Err(Error::NumericalInstability {
+            detail: "sum of triple products is outside the representable range".to_owned(),
+        });
+    }
+    Ok(value)
+}
+
+/// Sum `x*y*z` exactly and return a rounded mantissa `m` and binary
+/// exponent `e` for `m * 2^e`, without limiting the exponent to binary64.
+/// The mantissa is zero or has magnitude in `[1, 2)`. This preserves
+/// determinant signs and lets risk solvers take a ratio of two sums even
+/// if either sum alone would overflow. Accepts up to `usize::MAX` terms.
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the first non-finite triple.
+pub fn scaled_triple_sum(terms: impl IntoIterator<Item = [f64; 3]>) -> Result<(f64, i32)> {
+    Ok(scaled_magnitude(
+        product_magnitude::<3, PRODUCT_WORDS>(terms)?,
+        PRODUCT_UNIT,
+    ))
+}
+
+/// Sum products of four finite values exactly, returning a rounded
+/// mantissa and unbounded binary exponent as in [`scaled_triple_sum`].
+/// StatOxide's rank-one Woodbury update needs the sign and magnitude of
+/// a bordered determinant when the leading terms cancel. Accepts up to
+/// `usize::MAX` terms with fixed stack space.
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the first non-finite quadruple.
+pub fn scaled_quadruple_sum(terms: impl IntoIterator<Item = [f64; 4]>) -> Result<(f64, i32)> {
+    Ok(scaled_magnitude(
+        product_magnitude::<4, QUARTIC_WORDS>(terms)?,
+        -4 * 1074,
+    ))
+}
+
+fn scaled_magnitude<const N: usize>(
+    magnitude: Option<ProductMagnitude<N>>,
+    unit: i32,
+) -> (f64, i32) {
+    let Some((mag, sign, msb)) = magnitude else {
+        return (0.0, 0);
+    };
+    let mut sig = if msb < 52 {
+        mag[0] << (52 - msb)
+    } else {
+        rounded_significand(&mag, msb - 52)
+    };
+    let mut exponent = msb as i32 + unit;
+    if sig == 1 << 53 {
+        sig >>= 1;
+        exponent += 1;
+    }
+    let mantissa = f64::from_bits(sign | (1023 << 52) | (sig & ((1 << 52) - 1)));
+    (mantissa, exponent)
+}
+
+#[inline]
+fn extract_bits_53(mag: &[u64], shift: usize) -> u64 {
     let w = shift / 64;
     let b = shift % 64;
     let raw = if b <= 11 {
@@ -427,12 +553,12 @@ fn extract_bits_53(mag: &[u64; ACC_WORDS], shift: usize) -> u64 {
 }
 
 #[inline]
-fn get_bit(mag: &[u64; ACC_WORDS], pos: usize) -> bool {
+fn get_bit(mag: &[u64], pos: usize) -> bool {
     ((mag[pos / 64] >> (pos % 64)) & 1) != 0
 }
 
 #[inline]
-fn has_any_bit_below(mag: &[u64; ACC_WORDS], limit: usize) -> bool {
+fn has_any_bit_below(mag: &[u64], limit: usize) -> bool {
     let w = limit / 64;
     let b = limit % 64;
     if mag[..w].iter().any(|&limb| limb != 0) {
@@ -482,11 +608,110 @@ pub fn neumaier_sum(values: &[f64]) -> Result<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExactAccumulator, dd_add_with_err, neumaier_sum, two_prod, two_sum};
+    use super::{
+        ExactAccumulator, dd_add_with_err, neumaier_sum, scaled_triple_sum, sum_triple_products,
+        two_prod, two_sum,
+    };
     use crate::Error;
 
     const fn pow2_f64(exp: i32) -> f64 {
         f64::from_bits(((1023 + exp) as u64) << 52)
+    }
+
+    #[test]
+    fn quartic_sum_handles_cancellation_across_the_full_exponent_span() {
+        let t = f64::from_bits(1);
+        let m = f64::MAX;
+        assert_eq!(
+            super::scaled_quadruple_sum([[m; 4], [t; 4], [m, m, m, -m]]),
+            Ok((1.0, -4296))
+        );
+        assert_eq!(super::scaled_quadruple_sum([[m; 4]; 2]).unwrap().1, 4096);
+        assert_eq!(
+            super::scaled_quadruple_sum([[0.0, 1.0, 2.0, f64::NAN]]).unwrap_err(),
+            crate::Error::NonFiniteInput {
+                name: "quadruple product".to_owned(),
+                index: 0
+            }
+        );
+    }
+
+    #[test]
+    fn exact_triples_preserve_cancellation_over_the_whole_exponent_range() {
+        let u = f64::from_bits(1);
+        let max = f64::MAX;
+        for tail in [u, -u, f64::MIN_POSITIVE, 1.0, -max] {
+            let triples = [[max, max, max], [tail, 1.0, 1.0], [max, -max, max]];
+            assert_eq!(
+                sum_triple_products(triples).unwrap().to_bits(),
+                tail.to_bits()
+            );
+        }
+        assert_eq!(scaled_triple_sum([[u, u, -u]]).unwrap(), (-1.0, -3222));
+        assert_eq!(
+            scaled_triple_sum([[pow2_f64(1023); 3]]).unwrap(),
+            (1.0, 3069)
+        );
+        assert_eq!(
+            scaled_triple_sum([[max; 3], [-max, max, max]]).unwrap(),
+            (0.0, 0)
+        );
+        assert_eq!(
+            sum_triple_products([[-0.0, 5.0, 3.0]]).unwrap().to_bits(),
+            0
+        );
+        assert_eq!(sum_triple_products([]).unwrap().to_bits(), 0);
+        for terms in [[[u, 0.5, 1.0]], [[max, max, -max]]] {
+            assert!(matches!(
+                sum_triple_products(terms),
+                Err(Error::NumericalInstability { .. })
+            ));
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let entries = [[0.0; 3], [0.0, invalid, 0.0]];
+            assert!(matches!(
+                scaled_triple_sum(entries),
+                Err(Error::NonFiniteInput { index: 1, .. })
+            ));
+            assert!(matches!(
+                sum_triple_products(entries),
+                Err(Error::NonFiniteInput { index: 1, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn exact_triples_round_once_at_midpoints_and_normalize_carries() {
+        let u = f64::from_bits(1);
+        let eps = f64::EPSILON;
+        // Both signs of the smallest possible triple can change a tie.
+        for (s, expected, subnormal) in [(-u, 1.0, u), (0.0, 1.0, 2.0 * u), (u, 1.0 + eps, 2.0 * u)]
+        {
+            assert_eq!(
+                sum_triple_products([[1.0; 3], [eps, 0.5, 1.0], [s, u, u]]).unwrap(),
+                expected
+            );
+            assert_eq!(
+                sum_triple_products([[u, 1.5, 1.0], [s, u, u]]).unwrap(),
+                subnormal
+            );
+        }
+        assert_eq!(
+            scaled_triple_sum([[2.0, 1.0, 1.0], [-eps, 0.5, 1.0]]).unwrap(),
+            (1.0, 1)
+        );
+        // (1+e)^3-1-3e-3e^2 leaves the 157th significand bit.
+        let residual = [
+            [1.0 + eps; 3],
+            [-1.0, 1.0, 1.0],
+            [-3.0, eps, 1.0],
+            [-3.0, eps, eps],
+        ];
+        assert_eq!(sum_triple_products(residual).unwrap(), pow2_f64(-156));
+        let t = pow2_f64(1023);
+        let below = [[f64::MAX, 1.0, 1.0], [t, pow2_f64(-53), 1.0], [-u, u, u]];
+        assert_eq!(sum_triple_products(below).unwrap(), f64::MAX);
+        assert!(sum_triple_products(below[..2].iter().copied()).is_err());
     }
 
     #[test]
