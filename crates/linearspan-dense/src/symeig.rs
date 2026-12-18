@@ -42,11 +42,6 @@ use crate::{
     scale_by_pow2_exp, validate_non_empty_square_mat,
 };
 
-/// Global binary exponent window `[-400, 400]` outside which symmetric inputs are pre-shifted by an
-/// exact power of two so norms, `symv`, and tridiagonal QR deflation stay well clear of overflow
-/// and `f64::MIN_POSITIVE` gradual underflow.
-const SYMEIG_GLOBAL_EXP_THRESH: i32 = 400;
-
 // A smaller pool needs more reflector panels to amortize pool entry
 // and packing. At four workers the two child solves, secular columns
 // and WY slabs can share the pool from the first D&C size.
@@ -70,16 +65,23 @@ fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
     scale_by_pow2_exp(v, exp.clamp(-3000, 3000) as i32)
 }
 
-/// Overflow- and subnormal-safe symmetric average $\frac{1}{2}(a + b)$.
+// A half-integer number of minimum subnormals can be representable
+// after diagonal equilibration. Keep the division by two separate.
+#[inline]
+fn symmetric_parts(a: f64, b: f64) -> (f64, i32) {
+    if a == b {
+        (a, 0)
+    } else if a.abs() <= 1.0e300 && b.abs() <= 1.0e300 {
+        (a + b, -1)
+    } else {
+        (0.5 * a + 0.5 * b, 0)
+    }
+}
+
 #[inline]
 fn symmetric_avg(a: f64, b: f64) -> f64 {
-    if a == b {
-        a
-    } else if a.abs() <= 1.0e300 && b.abs() <= 1.0e300 {
-        0.5 * (a + b)
-    } else {
-        0.5 * a + 0.5 * b
-    }
+    let (value, shift) = symmetric_parts(a, b);
+    if shift == 0 { value } else { 0.5 * value }
 }
 
 /// Validate an optional relative tolerance `tol` (`None` -> `default_rel`).
@@ -1233,11 +1235,12 @@ impl GenSymEig {
     /// with automatic FLOP- and outer-Rayon-aware parallelism dispatch.
     ///
     /// Fill both triangles of `a` and `b`. The solver averages each
-    /// off-diagonal pair before the reduction.
+    /// off-diagonal pair before the reduction. If both symmetric parts
+    /// are diagonal, it divides corresponding entries directly.
     ///
-    /// Uses [`EquilibratedCholesky`] congruence reduction ($C_B = D_B B D_B = L_C L_C^\top$,
+    /// Otherwise it uses [`EquilibratedCholesky`] congruence reduction ($C_B = D_B B D_B = L_C L_C^\top$,
     /// $M = L_C^{-1} (D_B A D_B) L_C^{-\top}$) followed by [`SymEig`] and triangular
-    /// back-transformation $V = D_B L_C^{-\top} U$ via [`crate::Cholesky::solve_upper_t_mat`].
+    /// back-transformation $V = D_B L_C^{-\top} U$ using the same worker budget.
     ///
     /// # Errors
     ///
@@ -1268,93 +1271,93 @@ impl GenSymEig {
         validate_finite_mat_named("a", a)?;
         validate_finite_mat_named("b", b)?;
 
-        // Overflow-safe symmetrization of `b` prior to strict EquilibratedCholesky factorization.
-        let mut b_sym = Mat::<f64>::try_zeros(n, n)?;
-        for j in 0..n {
-            b_sym[(j, j)] = b[(j, j)];
-            for i in (j + 1)..n {
-                let avg = symmetric_avg(b[(i, j)], b[(j, i)]);
-                b_sym[(i, j)] = avg;
-                b_sym[(j, i)] = avg;
-            }
+        // Opposite entries cancel exactly even at the ends of the f64 range.
+        let diagonal =
+            |x: MatRef<'_, f64>| (0..n).all(|j| (j + 1..n).all(|i| x[(i, j)] == -x[(j, i)]));
+        if diagonal(a) && diagonal(b) {
+            return Self::diagonal(a, b);
         }
 
-        let eq_chol_b = EquilibratedCholesky::factor_with_par_and_policy(
-            b_sym.as_ref(),
+        let eq_chol_b = EquilibratedCholesky::factor_validated(
+            b,
             par,
             CholeskyJitterPolicy::Strict,
+            |i, j| symmetric_parts(b[(i, j)], b[(j, i)]),
         )?;
         let diag_exps = eq_chol_b.diag_exponents();
         let chol_c = eq_chol_b.equilibrated_factor();
 
-        // Symmetrize `a` and choose an exact centered power-of-two shift `a_shift` so
-        // `\tilde{A} = 2^{a_shift} D_B A_sym D_B` keeps `600`-decade multi-scale entries inside
-        // normal `f64` while leaving >= 48 bits of headroom for `solve_lower_mat`.
-        let mut min_target_exp = i64::MAX;
-        let mut max_target_exp = i64::MIN;
+        // Work in units of D sym(A) D. The exponents lie in [-2097, 2097].
+        let entry = |i, j| {
+            let (value, adjust) = symmetric_parts(a[(i, j)], a[(j, i)]);
+            (value, diag_exps[i] + diag_exps[j] + adjust)
+        };
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
         for j in 0..n {
-            let ej = i64::from(diag_exps[j]);
             for i in j..n {
-                let avg = if i == j {
-                    a[(i, i)]
-                } else {
-                    symmetric_avg(a[(i, j)], a[(j, i)])
-                };
-                let av = avg.abs();
-                if av > 0.0 {
-                    let e = i64::from(ilog2_floor_pos(av)) + i64::from(diag_exps[i]) + ej;
-                    min_target_exp = min_target_exp.min(e);
-                    max_target_exp = max_target_exp.max(e);
+                let (value, shift) = entry(i, j);
+                if value != 0.0 {
+                    let e = ilog2_floor_pos(value) + shift;
+                    lo = lo.min(e);
+                    hi = hi.max(e);
                 }
             }
         }
-
-        let thresh = i64::from(SYMEIG_GLOBAL_EXP_THRESH);
-        let a_shift: i64 = if max_target_exp == i64::MIN
-            || (min_target_exp >= -thresh && max_target_exp <= thresh)
-        {
+        let a_shift = if lo > hi {
             0
         } else {
-            let ideal = -((min_target_exp + max_target_exp) / 2);
-            let hi_cap = 975 - max_target_exp;
-            let lo_cap = -1018 - min_target_exp;
-            if lo_cap <= hi_cap {
-                ideal.clamp(lo_cap, hi_cap)
-            } else {
-                hi_cap
-            }
+            // Reserve 48 bits for the triangular solves when possible.
+            // For wider inputs, trade headroom for a lossless shift.
+            let shift = crate::centered_spectrum_shift(lo, hi).min(975 - hi);
+            shift.max(-1022 - lo).min(1023 - hi)
         };
-
         let mut a_tilde = Mat::<f64>::try_zeros(n, n)?;
         for j in 0..n {
-            let ej = i64::from(diag_exps[j]);
-            let djj = scale_by_pow2_i64(a[(j, j)], ej + ej + a_shift);
-            a_tilde[(j, j)] = djj;
-            for i in (j + 1)..n {
-                let avg = symmetric_avg(a[(i, j)], a[(j, i)]);
-                let scaled = scale_by_pow2_i64(avg, i64::from(diag_exps[i]) + ej + a_shift);
+            for i in j..n {
+                let (value, shift) = entry(i, j);
+                let shift = shift + a_shift;
+                let scaled = scale_by_pow2_exp(value, shift);
+                if crate::equilibration::scaling_lost_bits(value, scaled, shift) {
+                    return Err(Error::NumericalInstability {
+                        detail: "GenSymEig congruence would discard input bits".to_owned(),
+                    });
+                }
                 a_tilde[(i, j)] = scaled;
                 a_tilde[(j, i)] = scaled;
             }
         }
 
-        // Congruence reduction: M = L_C^{-1} \tilde{A} L_C^{-\top}.
-        let l_inv_a = chol_c.solve_lower_mat(a_tilde.as_ref())?;
-        let mut l_inv_a_t = Mat::<f64>::try_zeros(n, n)?;
-        for j in 0..n {
-            for i in 0..n {
-                l_inv_a_t[(i, j)] = l_inv_a[(j, i)];
+        // Reuse one column-major matrix for both lower solves. Transposing
+        // X = L_C^-1 A_tilde in place makes the second solve L_C^-1 X^T
+        // and preserves the same arithmetic order for every RHS.
+        let l = chol_c.lower_factor();
+        let mut ws = Workspace::new();
+        for transpose in [false, true] {
+            if transpose {
+                for j in 1..n {
+                    for i in 0..j {
+                        (a_tilde[(i, j)], a_tilde[(j, i)]) = (a_tilde[(j, i)], a_tilde[(i, j)]);
+                    }
+                }
             }
+            linearspan_blas::trsm_lower_left_in_place(l, a_tilde.as_mut(), par, &mut ws)?;
+            validate_finite_mat_named("out", a_tilde.as_ref()).map_err(|_| {
+                Error::NumericalInstability {
+                    detail: "GenSymEig congruence produced non-finite values".to_owned(),
+                }
+            })?;
         }
-        let mut m_sym = chol_c.solve_lower_mat(l_inv_a_t.as_ref())?;
-        symmetrize_in_place(m_sym.as_mut())?;
-
-        let eig_m = SymEig::factor_with_par(m_sym.as_ref(), par)?;
+        symmetrize_in_place(a_tilde.as_mut())?;
+        let SymEig {
+            mut eigenvalues,
+            eigenvectors: mut v,
+        } = SymEig::factor_with_par(a_tilde.as_ref(), par)?;
+        drop(a_tilde);
 
         let mut lost_mode = false;
-        let mut eigenvalues = Vec::with_capacity(n);
-        for &lam_m in eig_m.eigenvalues() {
-            let lam = scale_by_pow2_i64(lam_m, -a_shift);
+        for lam_m in &mut eigenvalues {
+            let lam = scale_by_pow2_exp(*lam_m, -a_shift);
             if !lam.is_finite() {
                 return Err(Error::NumericalInstability {
                     detail: "GenSymEig::factor generalized eigenvalue overflowed finite f64 range"
@@ -1362,22 +1365,17 @@ impl GenSymEig {
                 });
             }
             let clean = if lam == 0.0 { 0.0 } else { lam };
-            lost_mode |= lam_m != 0.0 && clean == 0.0;
-            eigenvalues.push(clean);
+            lost_mode |= *lam_m != 0.0 && clean == 0.0;
+            *lam_m = clean;
         }
         if lost_mode {
             // Invertible congruence preserves the exact rank of sym(A).
             // Use the original data, before rounding in the two triangular solves.
-            crate::spectral_rank::check_unscaled_spectrum(
-                a,
-                true,
-                &eigenvalues,
-                &mut Workspace::new(),
-            )?;
+            crate::spectral_rank::check_unscaled_spectrum(a, true, &eigenvalues, &mut ws)?;
         }
 
         // Back-transform B-orthonormal eigenvectors: V = D_B * L_C^{-\top} * U.
-        let mut v = chol_c.solve_upper_t_mat(eig_m.eigenvectors())?;
+        linearspan_blas::trsm_lower_t_left_in_place(l, v.as_mut(), par, &mut ws)?;
         for col in 0..n {
             let mut any_nonzero = false;
             for (row, &ei) in diag_exps.iter().enumerate() {
@@ -1406,6 +1404,34 @@ impl GenSymEig {
         Ok(Self {
             eigenvalues,
             eigenvectors: v,
+        })
+    }
+
+    // A single division rounds each root once. Two solves with sqrt(B_ii)
+    // can round a true underflow back to the smallest subnormal.
+    fn diagonal(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Self> {
+        let n = a.nrows();
+        let mut eigenvectors = Mat::<f64>::try_zeros(n, n)?;
+        // Check every B pivot before any eigenvalue range error. A positive
+        // binary64 pivot has a reciprocal square root in [2^-512, 2^537].
+        for i in 0..n {
+            eigenvectors[(i, i)] = crate::cholesky::cholesky_pivot(b[(i, i)], i)?.recip();
+        }
+        let mut eigenvalues = Vec::new();
+        crate::reuse::reserve(&mut eigenvalues, n)?;
+        for i in 0..n {
+            let value = a[(i, i)] / b[(i, i)];
+            if !value.is_finite() || (value == 0.0 && a[(i, i)] != 0.0) {
+                return Err(Error::NumericalInstability {
+                    detail: "diagonal generalized eigenvalue is out of range".to_owned(),
+                });
+            }
+            eigenvalues.push(if value == 0. { 0. } else { value });
+        }
+        qr_iter::sort_eigenpairs_in_place(&mut eigenvalues, eigenvectors.as_mut())?;
+        Ok(Self {
+            eigenvalues,
+            eigenvectors,
         })
     }
 
@@ -2153,6 +2179,87 @@ mod tests {
             "got {}, expected {expected_sub_root}",
             root_full[(1, 1)]
         );
+    }
+
+    #[test]
+    fn gen_sym_eig_retains_half_subnormal_entries_in_both_triangles() {
+        let mu = f64::from_bits(1);
+        let unit = [1., 0., 0., 1.];
+        let tiny = |x: [f64; 4]| Mat::from_row_major_slice(&x.map(|v| v * mu), 2, 2).unwrap();
+        for (a, b, expected) in [
+            ([0., 1., 0., 0.], unit, [-0.5, 0.5]),
+            ([0., 1., -2., 0.], unit, [-0.5, 0.5]),
+            (unit, [1., 0., 1., 1.], [2. / 3., 2.]),
+            // Rounding 1.5 mu to 2 mu would make this SPD matrix singular.
+            (unit, [2., 3., 0., 2.], [2. / 7., 2.]),
+        ] {
+            let eig = GenSymEig::factor(tiny(a).as_ref(), tiny(b).as_ref()).unwrap();
+            // Check the equations in units of mu to avoid rounding the oracle.
+            let v = |i, j| eig.eigenvectors()[(i, j)] * mu.sqrt();
+            for (j, lambda) in expected.into_iter().enumerate() {
+                assert!((eig.eigenvalues()[j] - lambda).abs() < 1e-14);
+                let apply = |m: [f64; 4], i| m[3 * i] * v(i, j) + 0.5 * (m[1] + m[2]) * v(1 - i, j);
+                for i in 0..2 {
+                    assert!((apply(a, i) - lambda * apply(b, i)).abs() < 1e-14);
+                    let gram = v(0, i) * apply(b, 0) + v(1, i) * apply(b, 1);
+                    assert!((gram - f64::from(i == j)).abs() < 1e-14);
+                }
+            }
+        }
+
+        // The rounded off-diagonal 2 mu would hide a negative determinant.
+        assert!(matches!(
+            GenSymEig::factor(tiny(unit).as_ref(), tiny([1., 5., 0., 5.]).as_ref()),
+            Err(Error::NotPositiveDefinite { .. })
+        ));
+        assert!(matches!(
+            GenSymEig::factor(
+                tiny([0., 1., 0., 0.]).as_ref(),
+                Mat::identity(2, 2).as_ref()
+            ),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
+    fn gen_sym_eig_cancels_before_scaling_and_preserves_both_endpoints() {
+        let mu = f64::from_bits(1);
+        let matrix = |x: [f64; 4]| Mat::from_row_major_slice(&x, 2, 2).unwrap();
+        let cancelling = matrix([mu, f64::MAX, -f64::MAX, mu]);
+        let eig = GenSymEig::factor(cancelling.as_ref(), cancelling.as_ref()).unwrap();
+        assert_eq!(eig.eigenvalues(), &[1., 1.]);
+
+        let wide = matrix([f64::MAX, 0., 0., mu]);
+        let eig = GenSymEig::factor(wide.as_ref(), Mat::identity(2, 2).as_ref()).unwrap();
+        assert_eq!(eig.eigenvalues(), &[mu, f64::MAX]);
+    }
+
+    #[test]
+    fn gen_sym_eig_rounds_diagonal_quotients_once_and_checks_b_first() {
+        let mu = f64::from_bits(1);
+        let big = f64::MAX;
+        let diagonal = |x, y| Mat::from_row_major_slice(&[x, big, -big, y], 2, 2).unwrap();
+        let a = diagonal(big, mu);
+        for b in [diagonal(2., 2.), diagonal(3., 3.), diagonal(mu, 1.)] {
+            assert!(matches!(
+                GenSymEig::factor(a.as_ref(), b.as_ref()),
+                Err(Error::NumericalInstability { .. })
+            ));
+        }
+        assert!(matches!(
+            GenSymEig::factor(a.as_ref(), diagonal(mu, 0.).as_ref()),
+            Err(Error::NotPositiveDefinite { pivot_index: 1, .. })
+        ));
+        let b = diagonal(big, 2.0_f64.next_down());
+        let eig = GenSymEig::factor(a.as_ref(), b.as_ref()).unwrap();
+        assert_eq!(eig.eigenvalues(), &[mu, 1.]);
+        assert_eq!(eig.eigenvectors()[(1, 0)], b[(1, 1)].sqrt().recip());
+        assert_eq!(eig.eigenvectors()[(0, 1)], big.sqrt().recip());
+
+        // A non-diagonal A still needs the full congruence reduction.
+        let a = Mat::from_row_major_slice(&[0., mu, 0., 0.], 2, 2).unwrap();
+        let eig = GenSymEig::factor(a.as_ref(), diagonal(mu, mu).as_ref()).unwrap();
+        assert_eq!(eig.eigenvalues(), &[-0.5, 0.5]);
     }
 
     #[test]

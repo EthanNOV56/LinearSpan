@@ -90,7 +90,8 @@ a nonzero right-hand side whose whole solution rounds to zero returns
   - `nearest_psd(min_eig)` with fast $O(n^3/6)$ Gershgorin + Cholesky SPD certificate shortcut (replaces `alfars-risk/src/spectral.rs::project_psd_in_place`!),
   - `sqrt_psd()` ($A^{1/2}$), `inv_sqrt_psd(tol)` ($A^{-1/2}$ / $(I - H_{gg})^{+1/2}$), `psd_pinv_with_rank(tol)`, `effective_rank()` (Roy–Vetterli entropy) and `participation_ratio()`.
 - **Generalized Symmetric-Definite EVD (`GenSymEig::factor(a, b)` for $A v = \lambda B v$, $B \succ 0$):**
-  - Cholesky congruence reduction $M = L_B^{-1} A L_B^{-\top}$ -> `SymEig` -> back-transform $V = L_B^{-\top} U$ via `solve_upper_t_mat`. Replaces 4 manual reductions across `so-tsa` (Johansen VECM), `so-multivar` (MANOVA/LDA), and `so-panel` (LIML/Cragg–Donald/KP).
+  - Use both triangles of each matrix and [combine averaging with equilibration](../architecture/numerics.md#averaging-before-a-generalized-eigensolve). If both symmetric parts are diagonal, check every pivot of $B$ and divide the corresponding entries once.
+  - Otherwise factor $D B D=L L^\top$ with diagonal powers of two. Reduce $M=L^{-1}(D A D)L^{-\top}$ using two lower solves on one buffer. Given `SymEig` vectors $U$ for $M$, return $V=D L^{-\top} U$. Use the requested worker budget throughout. Applications include Johansen VECM, MANOVA, LDA and LIML.
 
 ### 1.6 Real Nonsymmetric Eigenvalues & Real Schur Form (`schur.rs`)
 - **Algorithm:** Exact power-of-two balancing/scaling + Householder reduction to Upper Hessenberg + Francis implicit double-shift QR iteration with Wilkinson exceptional shifts, producing quasi-upper-triangular Real Schur $A = Z T Z^\top$ and `Vec<Complex64>` eigenvalues.

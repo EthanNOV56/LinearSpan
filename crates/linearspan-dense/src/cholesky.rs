@@ -165,7 +165,7 @@ fn validate_triangle(name: &str, a: MatRef<'_, f64>) -> Result<()> {
 }
 
 #[inline]
-fn cholesky_pivot(diag: f64, pivot_index: usize) -> Result<f64> {
+pub(super) fn cholesky_pivot(diag: f64, pivot_index: usize) -> Result<f64> {
     // A positive finite f64, including the smallest subnormal, has a finite nonzero root.
     if diag > 0.0 && diag <= f64::MAX {
         Ok(diag.sqrt())
@@ -1032,9 +1032,21 @@ impl EquilibratedCholesky {
         policy: CholeskyJitterPolicy,
     ) -> Result<Self> {
         policy.validate()?;
-        let n = validate_non_empty_square_mat("EquilibratedCholesky::factor", a)?;
+        validate_non_empty_square_mat("EquilibratedCholesky::factor", a)?;
         validate_cholesky_lower(a)?;
+        Self::factor_validated(a, par, policy, |i, j| (a[(i, j)], 0))
+    }
 
+    // The validated lower triangle may come from an average of both
+    // triangles. Fold its binary exponent into the equilibration shift
+    // before rounding. The diagonal must be unchanged.
+    pub(super) fn factor_validated(
+        a: MatRef<'_, f64>,
+        par: Par,
+        policy: CholeskyJitterPolicy,
+        entry: impl Fn(usize, usize) -> (f64, i32),
+    ) -> Result<Self> {
+        let n = a.nrows();
         let mut diag_exps = vec![0_i32; n];
         let mut max_pos_diag = 0.0_f64;
         for i in 0..n {
@@ -1079,15 +1091,16 @@ impl EquilibratedCholesky {
         for j in 0..n {
             let ej = diag_exps[j];
             for i in j..n {
-                let shift = diag_exps[i] + ej;
-                let scaled = scale_by_pow2_exp(a[(i, j)], shift);
+                let (value, adjust) = entry(i, j);
+                let shift = diag_exps[i] + ej + adjust;
+                let scaled = scale_by_pow2_exp(value, shift);
                 if !scaled.is_finite() {
                     return Err(Error::NotPositiveDefinite {
                         pivot_index: i,
                         pivot_value: scaled,
                     });
                 }
-                if scaling_lost_bits(a[(i, j)], scaled, shift) {
+                if scaling_lost_bits(value, scaled, shift) {
                     return Err(Error::NumericalInstability {
                         detail: "Cholesky equilibration would discard input bits".to_owned(),
                     });
