@@ -1,9 +1,10 @@
 //! Rank-revealing column-pivoted Householder QR factorization ([`ColPivQr`]) with an automatic
 //! blocked BLAS-3 compact-WY unpivoted fast path, Drmač–Bujanović column-norm downdating, exact
-//! power-of-two column equilibration, bitwise-symmetric $(X^\top X)^+$, $O(m r^2)$ compact-WY
+//! power-of-two column equilibration, a bitwise-symmetric pivoted Gram inverse, $O(m r^2)$ compact-WY
 //! leverage diagonal (`hat_diag`), and condition-preserving contrast score projections.
 
 mod factor;
+pub(crate) use factor::{factor_pivoted_columns, scale_design};
 mod refine;
 mod solve;
 
@@ -25,7 +26,7 @@ fn default_rel_tol(nrows: usize, ncols: usize) -> f64 {
 /// Apply single Householder reflector $H = I - \tau v v^\top$ ($v_0 = 1$, tail in `v_tail`) in
 /// place to `x` (`x.len() == v_tail.len() + 1`).
 #[inline]
-fn apply_householder_to_slice(tau: f64, v_tail: &[f64], x: &mut [f64]) -> Result<()> {
+pub(crate) fn apply_householder_to_slice(tau: f64, v_tail: &[f64], x: &mut [f64]) -> Result<()> {
     if tau == 0.0 || x.is_empty() {
         return Ok(());
     }
@@ -48,9 +49,11 @@ fn apply_householder_to_slice(tau: f64, v_tail: &[f64], x: &mut [f64]) -> Result
 /// - Full-column-rank equilibrated factors retain an additional `m × p` matrix (8mp bytes)
 ///   for one step of residual refinement on nearly consistent systems, provided scaling
 ///   preserves the design exactly.
-/// - When $m \ge p$, attempts blocked BLAS-3 unpivoted QR (`nb = 48`) first and accepts it iff
-///   every diagonal entry $|R_{ii}|$ is finite and satisfies
+/// - For $m \ge p$ the blocked fast path checks finite diagonals and requires
 ///   $\min_i |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max_i |R_{ii}|$.
+///   At positive tolerance it also estimates whether columns remain separated
+///   after pivoting, using upper bounds on the row norms of $R^{-1}$.
+///   An inconclusive estimate selects the pivoted path.
 /// - Whenever $m < p$, rank deficiency, zero columns, or ill-conditioning is detected, executes
 ///   full column-pivoted Householder QR with Drmač–Bujanović cancellation-guarded norm downdates.
 /// - Rank-deficient least-squares systems (`solve_ls`, `solve_ls_mat`) follow the basic pivoted
@@ -201,6 +204,7 @@ impl ColPivQr {
     }
 
     /// Numerical rank $r \le \min(m, p)$ determined from the diagonal of $R$.
+    /// Singular-value truncation in [`crate::ThinSvd`] can give a different rank.
     #[inline]
     #[must_use]
     pub const fn rank(&self) -> usize {

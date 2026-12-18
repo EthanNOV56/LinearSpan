@@ -1,4 +1,4 @@
-//! Basic pivoted least-squares (`solve_ls*`), bitwise-symmetric LAUUM $(X^\top X)^+$ (`xtx_pinv*`),
+//! Basic pivoted least-squares (`solve_ls*`), bitwise-symmetric pivoted Gram inverse (`xtx_pinv*`),
 //! $O(m r^2)$ compact-WY leverage diagonal (`hat_diag*`), $R^{-\top}\Pi^\top$, exact bilinear
 //! forms, and multi-RHS contrast score projections for [`ColPivQr`].
 
@@ -441,8 +441,13 @@ impl ColPivQr {
         Ok(())
     }
 
-    /// Compute the pivoted generalized inverse $(X^\top X)^+ = \Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$
-    /// without forming $X^\top X$, guaranteeing exact bitwise symmetry (`out[(i, j)] == out[(j, i)]`).
+    /// Compute the pivoted generalized inverse $G = \Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$
+    /// without forming $X^\top X$, guaranteeing exact bitwise symmetry.
+    ///
+    /// This inverts the Gram matrix of the selected independent columns in the original
+    /// units. Rows and columns for dropped variables are zero, consistent with
+    /// [`Self::solve_ls`]. In rank-deficient problems this generally differs from
+    /// the Moore–Penrose inverse. Use [`crate::ThinSvd`] for minimum-norm solutions.
     ///
     /// # Errors
     ///
@@ -458,7 +463,7 @@ impl ColPivQr {
         Ok(out)
     }
 
-    /// Compute $(X^\top X)^+$ into `out` ($p \times p$) using a reusable [`Workspace`] (`0` heap
+    /// Compute [`Self::xtx_pinv`] into `out` ($p \times p$) using a reusable [`Workspace`] (`0` heap
     /// allocations after warm-up) via lower-triangular LAUUM multiplication ($Y = \tilde{R}_{11}^{-\top}$,
     /// $\tilde{R}_{11}^{-1} \tilde{R}_{11}^{-\top} = Y^\top Y$ in $\frac{2}{3} r^3$ FLOPs),
     /// guaranteeing exact bitwise symmetry.

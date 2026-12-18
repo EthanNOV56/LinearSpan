@@ -17,9 +17,10 @@ use linearspan_core::{
     Error, MatMut, MatRef, Par, Result, Workspace, exact_pow2_scale, l2_norm, validate_square_mat,
 };
 
+use crate::blas1::transpose_tile_col_to_row;
 use crate::blas2::gemv_t_into;
 use crate::blas3::gemm_workspace_bytes;
-use crate::simd::gemm_dispatch_with_frame;
+use crate::simd::{axpy_dispatch, axpy_scalar_4way, gemm_dispatch_with_frame};
 
 const fn pow2_f64(exp: i32) -> f64 {
     f64::from_bits(((1023 + exp) as u64) << 52)
@@ -187,7 +188,12 @@ pub fn build_block_householder_t(
     } else {
         Workspace::bytes_for::<f64>(m)?
     };
-    let frame = ws.try_scope(z_bytes + tail_bytes)?;
+    let frame = ws.try_scope(z_bytes.checked_add(tail_bytes).ok_or(
+        Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        },
+    )?)?;
     let (z_buf, frame) = frame.try_alloc::<f64>(k)?;
     let (v_tail_buf, _) = if tail_bytes > 0 {
         frame.try_alloc::<f64>(m)?
@@ -242,6 +248,17 @@ pub fn build_block_householder_t(
     Ok(())
 }
 
+// BLAS AXPY skips zero coefficients, but the triangular products must retain
+// mul_add semantics even for signed zero and non-finite intermediates.
+#[inline]
+fn wy_axpy(alpha: f64, src: &[f64], dst: &mut [f64]) {
+    if alpha == 0.0 {
+        axpy_scalar_4way(alpha, src, dst);
+    } else {
+        axpy_dispatch(alpha, src, dst);
+    }
+}
+
 /// Shared BLAS-3 compact-WY left apply implementing both:
 /// - `transpose_t == false`: $C \leftarrow (I - V T V^\top) C$
 /// - `transpose_t == true`:  $C \leftarrow (I - V T^\top V^\top) C$
@@ -289,88 +306,107 @@ fn apply_block_householder_left_impl(
     let tail_rows = m - k;
     let gemm1_bytes = gemm_workspace_bytes(k, n, tail_rows, par)?;
     let gemm2_bytes = gemm_workspace_bytes(tail_rows, n, k, par)?;
-    let total_bytes =
-        w_bytes
-            .checked_add(gemm1_bytes.max(gemm2_bytes))
-            .ok_or(Error::AllocationFailed {
-                bytes: usize::MAX,
-                align: 64,
-            })?;
+    let total_bytes = w_bytes
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(gemm1_bytes.max(gemm2_bytes)))
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
 
     let frame = ws.try_scope(total_bytes)?;
-    let (w_buf, mut rest_frame) = frame.try_alloc::<f64>(w_elems)?;
+    let (w, frame) = frame.try_alloc::<f64>(w_elems)?;
+    let (packed, mut rest_frame) = frame.try_alloc::<f64>(w_elems)?;
 
-    // Step 1: W (k x n, col-major in `w_buf`) <- V1^T * C1 (V1 is k x k unit lower triangular).
-    for j in 0..n {
-        let col_off = j * k;
-        for r in 0..k {
-            let mut sum = c[(r, j)];
-            for p in (r + 1)..k {
-                sum = v[(p, r)].mul_add(c[(p, j)], sum);
-            }
-            w_buf[col_off + r] = sum;
+    // Row-major W lets AXPY process independent right-hand sides together.
+    transpose_tile_col_to_row(
+        c.as_ref().subrows(0, k)?,
+        MatMut::from_row_major_slice_mut(w, k, n)?,
+    )?;
+    // W <- V1^T C1. Later rows still hold C1 when updating row r.
+    for r in 0..k {
+        let (head, tail) = w.split_at_mut((r + 1) * n);
+        let dst = &mut head[r * n..];
+        for (i, src) in tail.chunks_exact(n).enumerate() {
+            wy_axpy(v[(r + 1 + i, r)], src, dst);
         }
     }
 
-    // W <- W + V2^T * C2 via BLAS-3 GEMM.
+    // Keep the first GEMM's destination column-major. Reinterpret W as its
+    // column-major transpose for the tiled layout conversion.
     if tail_rows > 0 {
-        let v2 = v.subrows(k, tail_rows)?;
-        let c2_ref = c.as_ref().subrows(k, tail_rows)?;
-        let w_mat = MatMut::from_col_major_slice_mut(w_buf, k, n)?;
+        transpose_tile_col_to_row(
+            MatRef::from_col_major_slice(w, n, k)?,
+            MatMut::from_row_major_slice_mut(packed, n, k)?,
+        )?;
         gemm_dispatch_with_frame(
             1.0,
-            w_mat,
+            MatMut::from_col_major_slice_mut(packed, k, n)?,
             1.0,
-            v2.transpose(),
-            c2_ref,
+            v.subrows(k, tail_rows)?.transpose(),
+            c.as_ref().subrows(k, tail_rows)?,
             par,
             rest_frame.reborrow(),
         )?;
+        transpose_tile_col_to_row(
+            MatRef::from_col_major_slice(packed, k, n)?,
+            MatMut::from_row_major_slice_mut(w, k, n)?,
+        )?;
     }
 
-    // Step 2: W <- T * W (normal) or W <- T^T * W (transpose), in-place over col-major `w_buf`.
-    // Reads only the upper triangle of `t` (p >= r).
-    if transpose_t {
-        for j in 0..n {
-            let col_off = j * k;
-            for r in (0..k).rev() {
-                let mut sum = 0.0_f64;
-                for p in 0..=r {
-                    sum = t[(p, r)].mul_add(w_buf[col_off + p], sum);
-                }
-                w_buf[col_off + r] = sum;
+    // Reuse the packing buffer for the row accumulator. Visit output rows in
+    // dependency order, always accumulating products in increasing p order.
+    let tmp = &mut packed[..n];
+    for step in 0..k {
+        let r = if transpose_t { k - 1 - step } else { step };
+        tmp.fill(0.0);
+        if transpose_t {
+            for (p, src) in w[..(r + 1) * n].chunks_exact(n).enumerate() {
+                wy_axpy(t[(p, r)], src, tmp);
+            }
+        } else {
+            for (i, src) in w[r * n..].chunks_exact(n).enumerate() {
+                wy_axpy(t[(r, r + i)], src, tmp);
             }
         }
-    } else {
-        for j in 0..n {
-            let col_off = j * k;
-            for r in 0..k {
-                let mut sum = 0.0_f64;
-                for p in r..k {
-                    sum = t[(r, p)].mul_add(w_buf[col_off + p], sum);
-                }
-                w_buf[col_off + r] = sum;
-            }
-        }
+        w[r * n..(r + 1) * n].copy_from_slice(tmp);
     }
 
-    // Step 3a: C2 <- C2 - V2 * W via BLAS-3 GEMM.
+    // C2 <- C2 - V2 W before overwriting W with V1 W.
     if tail_rows > 0 {
         let v2 = v.subrows(k, tail_rows)?;
-        let w_ref = MatRef::from_col_major_slice(w_buf, k, n)?;
+        let w_ref = MatRef::from_row_major_slice(w, k, n)?;
         let c2_mut = c.reborrow_mut().subrows_mut(k, tail_rows)?;
         gemm_dispatch_with_frame(1.0, c2_mut, -1.0, v2, w_ref, par, rest_frame.reborrow())?;
     }
 
-    // Step 3b: C1 <- C1 - V1 * W (V1 is k x k unit lower triangular).
-    for j in 0..n {
-        let col_off = j * k;
-        for r in 0..k {
-            let mut sum = w_buf[col_off + r];
-            for p in 0..r {
-                sum = v[(r, p)].mul_add(w_buf[col_off + p], sum);
+    for r in (0..k).rev() {
+        let (head, tail) = w.split_at_mut(r * n);
+        let dst = &mut tail[..n];
+        for (p, src) in head.chunks_exact(n).enumerate() {
+            wy_axpy(v[(r, p)], src, dst);
+        }
+    }
+    if c.is_col_major() {
+        transpose_tile_col_to_row(
+            MatRef::from_col_major_slice(w, n, k)?,
+            MatMut::from_row_major_slice_mut(packed, n, k)?,
+        )?;
+        for (j, src) in packed.chunks_exact(k).enumerate() {
+            let dst = c
+                .col_slice_mut(0, j, k)
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "compact-WY column is not contiguous".to_owned(),
+                })?;
+            for (out, &sum) in dst.iter_mut().zip(src) {
+                *out -= sum;
             }
-            c[(r, j)] -= sum;
+        }
+    } else {
+        for (r, src) in w.chunks_exact(n).enumerate() {
+            for (j, &sum) in src.iter().enumerate() {
+                c[(r, j)] -= sum;
+            }
         }
     }
 
@@ -665,7 +701,7 @@ mod tests {
             assert!(l2_norm(&err) <= 1e-14 * m as f64);
         }
 
-        // Square edge case m == k (V2 empty) and invalid shapes.
+        // Invalid shapes.
         let mut t_bad = Mat::<f64>::zeros(k, k + 1);
         assert!(matches!(
             build_block_householder_t(v_poisoned.as_ref(), &taus, t_bad.as_mut(), &mut ws),
@@ -682,5 +718,67 @@ mod tests {
             ),
             Err(Error::DimensionMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn square_wy_preserves_fma_order_on_strided_rhs() {
+        use linearspan_core::MatMut;
+        let k = 5;
+        let v = Mat::from_fn(k, k, |r, p| {
+            if r <= p {
+                f64::NAN
+            } else {
+                (r as f64 - 2.0 * p as f64) / 7.0
+            }
+        });
+        let t = Mat::from_fn(k, k, |r, p| {
+            if r > p {
+                f64::NAN
+            } else {
+                (r + p + 1) as f64 / 9.0
+            }
+        });
+        let mut ws = Workspace::new();
+        for n in [0, 1, 17] {
+            for transpose in [false, true] {
+                let stride = 2 * k + 1;
+                let mut storage = vec![42.0; stride * n];
+                let mut c = MatMut::from_strided_slice_mut(&mut storage, k, n, 2, stride).unwrap();
+                let input = Mat::from_fn(k, n, |i, j| {
+                    [1e300, 1e-305, -0.0, 1.0][j % 4] * (i as f64 - 2.0)
+                });
+                c.copy_from(input.as_ref()).unwrap();
+                super::apply_block_householder_left_impl(
+                    v.as_ref(),
+                    t.as_ref(),
+                    c.reborrow_mut(),
+                    transpose,
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                for j in 0..n {
+                    let mut w = [0.0; 5];
+                    let mut y = [0.0; 5];
+                    for r in 0..k {
+                        w[r] = (r + 1..k).fold(input[(r, j)], |sum, p| {
+                            v[(p, r)].mul_add(input[(p, j)], sum)
+                        });
+                    }
+                    for r in 0..k {
+                        y[r] = if transpose {
+                            (0..=r).fold(0.0, |sum, p| t[(p, r)].mul_add(w[p], sum))
+                        } else {
+                            (r..k).fold(0.0, |sum, p| t[(r, p)].mul_add(w[p], sum))
+                        };
+                        let update = (0..r).fold(y[r], |sum, p| v[(r, p)].mul_add(y[p], sum));
+                        assert_eq!(c[(r, j)].to_bits(), (input[(r, j)] - update).to_bits());
+                    }
+                }
+                for col in storage.chunks_exact(stride) {
+                    assert!(col.iter().skip(1).step_by(2).all(|&v| v == 42.0));
+                }
+            }
+        }
     }
 }

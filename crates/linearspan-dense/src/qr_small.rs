@@ -17,6 +17,7 @@ use linearspan_core::{
     validate_non_empty_mat,
 };
 
+use crate::qr::{apply_householder_to_slice, factor_pivoted_columns, scale_design};
 use crate::{centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Block size for compact-WY accumulation in [`orthonormal_basis`].
@@ -24,25 +25,6 @@ use crate::{centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp};
 const WY_NB: usize = 32;
 #[cfg(miri)]
 const WY_NB: usize = 16;
-
-/// Apply Householder reflector $H = I - \tau v v^\top$ (with $v_0 = 1$, tail stored in `v_tail`)
-/// in place to slice `x` (`x.len() == v_tail.len() + 1`) using `dot` and `axpy`.
-#[inline]
-fn apply_householder_to_slice(tau: f64, v_tail: &[f64], x: &mut [f64]) -> Result<()> {
-    if tau == 0.0 || x.is_empty() {
-        return Ok(());
-    }
-    let Some((x0, x_tail)) = x.split_first_mut() else {
-        return Ok(());
-    };
-    let dot_tail = dot(v_tail, x_tail)?;
-    let coeff = tau * (*x0 + dot_tail);
-    *x0 -= coeff;
-    if !x_tail.is_empty() {
-        axpy(-coeff, v_tail, x_tail)?;
-    }
-    Ok(())
-}
 
 /// Validate a non-negative finite tolerance parameter.
 #[inline]
@@ -605,125 +587,13 @@ pub fn orthonormal_basis(a: MatRef<'_, f64>, tol: f64) -> Result<Mat<f64>> {
     let n = a.ncols();
     let k = m.min(n);
 
-    // Pre-scale `a` by an exact global power of two (`col(2^shift * A) == col(A)`) so neither
-    // near-`f64::MAX` columns (`1e308`) nor deep subnormals (`f64::from_bits(1)`) overflow
-    // `l2_norm` or lose Householder dot-product precision.
-    let mut max_abs = 0.0_f64;
-    for j in 0..n {
-        for i in 0..m {
-            let av = a[(i, j)].abs();
-            if av > max_abs {
-                max_abs = av;
-            }
-        }
-    }
-    if max_abs == 0.0 {
+    let mut qr = Mat::<f64>::try_zeros(m, n)?;
+    qr.as_mut().copy_from(a)?;
+    if scale_design(&mut qr)?.is_none() {
         return Mat::<f64>::try_zeros(m, 0);
     }
-    let global_shift = -ilog2_floor_pos(max_abs);
-
-    let mut qr = Mat::<f64>::try_zeros(m, n)?;
-    let qr_flat = qr
-        .try_as_col_major_slice_mut()
-        .ok_or_else(|| Error::InvalidInput {
-            detail: "internal orthonormal_basis matrix is not column-major".to_owned(),
-        })?;
-    for j in 0..n {
-        let col_j = &mut qr_flat[j * m..(j + 1) * m];
-        for (i, dst) in col_j.iter_mut().enumerate() {
-            *dst = scale_by_pow2_exp(a[(i, j)], global_shift);
-        }
-    }
-
-    let mut cur_norms = vec![0.0_f64; n];
-    let mut orig_norms = vec![0.0_f64; n];
-    for j in 0..n {
-        let cn = l2_norm(&qr_flat[j * m..(j + 1) * m]);
-        if !cn.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("orthonormal_basis column {j} norm overflowed"),
-            });
-        }
-        cur_norms[j] = cn;
-        orig_norms[j] = cn;
-    }
-
     let mut taus = vec![0.0_f64; k];
-    let mut rank = 0_usize;
-    let mut r00_abs = 0.0_f64;
-
-    for j in 0..k {
-        // Select pivot column with maximum remaining Euclidean norm.
-        let mut piv_col = j;
-        let mut max_norm = cur_norms[j];
-        for (c, &cn) in cur_norms.iter().enumerate().skip(j + 1) {
-            if cn > max_norm {
-                max_norm = cn;
-                piv_col = c;
-            }
-        }
-        if max_norm == 0.0 {
-            break;
-        }
-        if piv_col != j {
-            let (left, right) = qr_flat.split_at_mut(piv_col * m);
-            let col_j = &mut left[j * m..(j + 1) * m];
-            let col_p = &mut right[..m];
-            col_j.swap_with_slice(col_p);
-            cur_norms.swap(j, piv_col);
-            orig_norms.swap(j, piv_col);
-        }
-
-        let (left, right) = qr_flat.split_at_mut((j + 1) * m);
-        let col_j = &mut left[j * m + j..(j + 1) * m];
-        let (beta, tau) = householder_reflector(col_j);
-        if !beta.is_finite() || !tau.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("orthonormal_basis Householder step failed at column {j}"),
-            });
-        }
-
-        let diag_abs = beta.abs();
-        if j == 0 {
-            r00_abs = diag_abs;
-        }
-        if r00_abs == 0.0 || diag_abs <= tol * r00_abs {
-            break;
-        }
-
-        taus[j] = tau;
-        rank = j + 1;
-        let v_tail = &col_j[1..];
-
-        if tau != 0.0 {
-            for (offset, rem_col) in right.chunks_exact_mut(m).enumerate() {
-                let c = j + 1 + offset;
-                apply_householder_to_slice(tau, v_tail, &mut rem_col[j..])?;
-                // Downdate column norm with Drmac-Bujanovic cancellation recomputation guard.
-                let old_n = cur_norms[c];
-                let r_jc = rem_col[j].abs();
-                if old_n > 0.0 {
-                    let ratio = r_jc / old_n;
-                    let downdated_sq = (1.0 - ratio) * (1.0 + ratio);
-                    let next_n = if downdated_sq > 0.01 {
-                        old_n * downdated_sq.sqrt()
-                    } else {
-                        let exact = l2_norm(&rem_col[j + 1..]);
-                        orig_norms[c] = exact;
-                        exact
-                    };
-                    if next_n < 0.1 * orig_norms[c] {
-                        let exact = l2_norm(&rem_col[j + 1..]);
-                        cur_norms[c] = exact;
-                        orig_norms[c] = exact;
-                    } else {
-                        cur_norms[c] = next_n;
-                    }
-                }
-            }
-        }
-        col_j[0] = beta;
-    }
+    let rank = factor_pivoted_columns(&mut qr, &mut taus, None, Some(tol))?;
 
     if rank == 0 {
         return Mat::<f64>::try_zeros(m, 0);

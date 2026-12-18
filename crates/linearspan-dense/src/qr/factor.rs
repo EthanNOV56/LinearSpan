@@ -2,8 +2,8 @@
 //! and exact power-of-two column equilibration for [`ColPivQr`].
 
 use linearspan_blas::{
-    apply_block_householder_transpose_left_in_place, build_block_householder_t,
-    householder_reflector,
+    apply_block_householder_transpose_left_in_place, build_block_householder_t, dot,
+    householder_reflector, trsv_upper_in_place,
 };
 use linearspan_core::{
     Error, Mat, MatMut, MatRef, Par, Result, Workspace, l2_norm, validate_finite_mat_named,
@@ -11,7 +11,7 @@ use linearspan_core::{
 };
 
 use super::{ColPivQr, QR_NB, apply_householder_to_slice};
-use crate::{ilog2_floor_pos, scale_by_pow2_exp};
+use crate::{centered_spectrum_shift, exceeds_rel_threshold, ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Exponent threshold outside which un-equilibrated [`ColPivQr::factor`] applies an exact uniform
 /// global power-of-two pre-shift so near-`f64::MAX` (`1e308`) and subnormal (`f64::from_bits(1)`)
@@ -54,17 +54,17 @@ fn validate_rel_tol(name: &str, tol_rel: f64) -> Result<()> {
     Ok(())
 }
 
-/// Factor an `(m - b0) x kb` column-major panel `panel_flat` (leading dimension `ld = m - b0`)
-/// in place without column pivoting, writing `taus[0..kb]`.
-fn factor_unpivoted_panel_col_major(
-    panel_flat: &mut [f64],
-    ld: usize,
-    kb: usize,
-    taus: &mut [f64],
-) -> Result<()> {
-    for (j, tau_slot) in taus.iter_mut().enumerate().take(kb) {
-        let (left, right) = panel_flat.split_at_mut((j + 1) * ld);
-        let col_j = &mut left[j * ld + j..(j + 1) * ld];
+/// The owned QR copy has unit row stride even when a later panel skips earlier rows.
+fn factor_unpivoted_panel_col_major(mut panel: MatMut<'_, f64>, taus: &mut [f64]) -> Result<()> {
+    let rows = panel.nrows();
+    let noncontiguous = || Error::InvalidInput {
+        detail: "internal ColPivQr panel column is not contiguous".to_owned(),
+    };
+    for (j, tau_slot) in taus.iter_mut().enumerate() {
+        let (mut left, mut right) = panel.reborrow_mut().split_at_col_mut(j + 1)?;
+        let col_j = left
+            .col_slice_mut(j, j, rows - j)
+            .ok_or_else(noncontiguous)?;
         let (beta, tau) = householder_reflector(col_j);
         if !beta.is_finite() || !tau.is_finite() {
             return Err(Error::NumericalInstability {
@@ -74,8 +74,11 @@ fn factor_unpivoted_panel_col_major(
         *tau_slot = tau;
         let v_tail = &col_j[1..];
         if tau != 0.0 {
-            for rem_col in right.chunks_exact_mut(ld) {
-                apply_householder_to_slice(tau, v_tail, &mut rem_col[j..])?;
+            for c in 0..right.ncols() {
+                let rem_col = right
+                    .col_slice_mut(j, c, rows - j)
+                    .ok_or_else(noncontiguous)?;
+                apply_householder_to_slice(tau, v_tail, rem_col)?;
             }
         }
         col_j[0] = beta;
@@ -101,6 +104,245 @@ fn build_all_compact_wy_blocks(
         b0 += kb;
     }
     Ok(())
+}
+
+/// Scale a finite QR design by a common power of two. Return the exponent
+/// needed to recover the original, or None for an all-zero design.
+pub(crate) fn scale_design(qr: &mut Mat<f64>) -> Result<Option<i32>> {
+    let flat = qr
+        .try_as_col_major_slice_mut()
+        .ok_or_else(|| Error::InvalidInput {
+            detail: "internal QR copy is not column-major".to_owned(),
+        })?;
+    let hi = flat.iter().fold(0.0_f64, |v, x| v.max(x.abs()));
+    if hi == 0.0 {
+        return Ok(None);
+    }
+    let high = ilog2_floor_pos(hi);
+    if (-GLOBAL_SHIFT_EXP_THRESH..=GLOBAL_SHIFT_EXP_THRESH).contains(&high) {
+        return Ok(Some(0));
+    }
+    let low = flat
+        .iter()
+        .filter(|&&x| x != 0.0)
+        .fold(f64::INFINITY, |v, x| v.min(x.abs()));
+    let low = ilog2_floor_pos(low);
+    let shift = if high - low <= 1022 {
+        -high
+    } else {
+        centered_spectrum_shift(low, high)
+    };
+    if low + shift < -1022
+        && shift < 0
+        && flat
+            .iter()
+            .any(|&x| scale_by_pow2_exp(scale_by_pow2_exp(x, shift), -shift) != x)
+    {
+        // No headroom justifies losing a nonzero direction at zero tolerance.
+        return Ok(Some(0));
+    }
+    for v in flat {
+        *v = scale_by_pow2_exp(*v, shift);
+    }
+    Ok(Some(-shift))
+}
+
+/// Column-pivoted QR shared with the thin-basis constructor. Only the basis
+/// can stop at the first rejected diagonal. A full QR must still form R.
+pub(crate) fn factor_pivoted_columns(
+    qr: &mut Mat<f64>,
+    taus: &mut [f64],
+    mut permutation: Option<&mut [usize]>,
+    stop_tol: Option<f64>,
+) -> Result<usize> {
+    let (m, p) = qr.shape();
+    let k = m.min(p);
+    let mut first = 0.0;
+    let tol3z = f64::EPSILON.sqrt();
+
+    let mut cur_norms = vec![0.0_f64; p];
+    let mut orig_norms = vec![0.0_f64; p];
+
+    {
+        let qr_flat = qr
+            .try_as_col_major_slice_mut()
+            .ok_or_else(|| Error::InvalidInput {
+                detail: "internal ColPivQr matrix is not column-major".to_owned(),
+            })?;
+
+        for j in 0..p {
+            let cn = l2_norm(&qr_flat[j * m..(j + 1) * m]);
+            if !cn.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: format!("ColPivQr column {j} Euclidean norm overflowed"),
+                });
+            }
+            cur_norms[j] = cn;
+            orig_norms[j] = cn;
+        }
+
+        for (j, tau_slot) in taus.iter_mut().enumerate().take(k) {
+            let mut piv_col = j;
+            let mut max_norm = cur_norms[j];
+            for (c, &cn) in cur_norms.iter().enumerate().skip(j + 1) {
+                if cn > max_norm {
+                    max_norm = cn;
+                    piv_col = c;
+                }
+            }
+
+            if piv_col != j {
+                let (left, right) = qr_flat.split_at_mut(piv_col * m);
+                let col_j = &mut left[j * m..(j + 1) * m];
+                let col_p = &mut right[..m];
+                col_j.swap_with_slice(col_p);
+                if let Some(order) = &mut permutation {
+                    order.swap(j, piv_col);
+                }
+                cur_norms.swap(j, piv_col);
+                orig_norms.swap(j, piv_col);
+            }
+
+            let (left, right) = qr_flat.split_at_mut((j + 1) * m);
+            let col_j = &mut left[j * m + j..(j + 1) * m];
+            let (beta, tau) = householder_reflector(col_j);
+            if !beta.is_finite() || !tau.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: format!("ColPivQr Householder reflector failed at step {j}"),
+                });
+            }
+            if let Some(tol) = stop_tol {
+                if j == 0 {
+                    first = beta.abs();
+                }
+                if !exceeds_rel_threshold(beta.abs(), tol, first) {
+                    return Ok(j);
+                }
+            }
+            *tau_slot = tau;
+            let v_tail = &col_j[1..];
+
+            for (offset, rem_col) in right.chunks_exact_mut(m).enumerate() {
+                let c = j + 1 + offset;
+                apply_householder_to_slice(tau, v_tail, &mut rem_col[j..])?;
+                // Even an identity reflector removes row j from the
+                // active subproblem. Downdate the norms in either case.
+
+                // Drmač–Bujanović (LAPACK `dlaqp2`) cancellation-guarded column norm downdate.
+                if j + 1 >= m {
+                    cur_norms[c] = 0.0;
+                    orig_norms[c] = 0.0;
+                } else if cur_norms[c] != 0.0 {
+                    let ratio = (rem_col[j].abs() / cur_norms[c]).min(1.0);
+                    let temp = (1.0 - ratio) * (1.0 + ratio);
+                    let scale_ratio = if orig_norms[c] > 0.0 {
+                        cur_norms[c] / orig_norms[c]
+                    } else {
+                        0.0
+                    };
+                    let temp2 = temp * scale_ratio * scale_ratio;
+                    if temp2 <= tol3z {
+                        let exact = l2_norm(&rem_col[j + 1..]);
+                        if !exact.is_finite() {
+                            return Err(Error::NumericalInstability {
+                                detail: format!(
+                                    "ColPivQr tail norm recomputation overflowed at col {c}"
+                                ),
+                            });
+                        }
+                        cur_norms[c] = exact;
+                        orig_norms[c] = exact;
+                    } else {
+                        cur_norms[c] *= temp.sqrt();
+                    }
+                }
+            }
+            col_j[0] = beta;
+        }
+    }
+
+    Ok(k)
+}
+
+// The diagonal test alone misses, for example, R = [[1, M], [0, 1]].
+// The distance from column i to the span of *all* other columns equals
+// 1 / ||row_i(R^-1)||_2. A pivot chosen against any subset has at least
+// that distance. Bound the inverse row 1-norms by back substitution with
+// absolute coefficients. See docs/NUMERICS.md for the block inequality.
+fn separated_columns(qr: MatRef<'_, f64>, tol: f64, ws: &mut Workspace) -> Result<bool> {
+    if tol == 0.0 {
+        return Ok(true);
+    }
+    let (m, p) = qr.shape();
+    let flat = qr
+        .try_as_col_major_slice()
+        .ok_or_else(|| Error::InvalidInput {
+            detail: "internal QR copy is not column-major".to_owned(),
+        })?;
+    let (bounds, _) = ws.try_alloc::<f64>(p)?;
+    let mut largest_sq = 0.0_f64;
+    bounds.fill(1.0);
+    for j in (0..p).rev() {
+        let col = &flat[j * m..j * m + j + 1];
+        let norm_sq = dot(col, col)?;
+        if !norm_sq.is_finite() {
+            return Ok(false);
+        }
+        largest_sq = largest_sq.max(norm_sq);
+        let d = bounds[j] / col[j].abs();
+        bounds[j] = d;
+        for (dst, &value) in bounds[..j].iter_mut().zip(col) {
+            *dst += value.abs() * d;
+        }
+    }
+    // Leave headroom for rounding. A failed screen always invokes pivoting,
+    // never a direct rank reduction. Zero tolerance was handled above.
+    let margin = (10.0 * tol) * largest_sq.sqrt();
+    if !margin.is_finite() || margin == 0.0 {
+        return Ok(false);
+    }
+    if bounds.iter().all(|&d| d * margin < 1.0) {
+        return Ok(true);
+    }
+
+    // Scalar absolute-value substitution can overestimate growth on dense
+    // designs. Account for cancellation *inside* each diagonal block by
+    // solving for one inverse column at a time. No full inverse is stored.
+    const BLOCK: usize = 128;
+    if p <= BLOCK {
+        return Ok(false);
+    }
+    let mut col = [0.0; BLOCK];
+    let mut local = [0.0; BLOCK];
+    bounds.fill(1.0);
+    let mut end = p;
+    while end != 0 {
+        let start = end.saturating_sub(BLOCK);
+        let width = end - start;
+        local[..width].fill(0.0);
+        for j in 0..width {
+            let x = &mut col[..=j];
+            x[..j].fill(0.0);
+            x[j] = 1.0;
+            let diag = qr.submatrix(start, start, j + 1, j + 1)?;
+            trsv_upper_in_place(diag, x)?;
+            let weight = bounds[start + j];
+            for (dst, &value) in local.iter_mut().zip(x.iter()) {
+                *dst += value.abs() * weight;
+            }
+        }
+        for (j, &d) in (start..end).zip(&local[..width]) {
+            if !d.is_finite() || d * margin >= 1.0 {
+                return Ok(false);
+            }
+            let top = &flat[j * m..j * m + start];
+            for (dst, &value) in bounds[..start].iter_mut().zip(top) {
+                *dst += value.abs() * d;
+            }
+        }
+        end = start;
+    }
+    Ok(true)
 }
 
 impl ColPivQr {
@@ -160,31 +402,10 @@ impl ColPivQr {
             return Ok((scaled, col_exps, any_nonzero));
         }
 
-        // Un-equilibrated mode: preserve exact relative column norms; apply a uniform global
-        // power-of-two pre-shift only when max_abs lies outside [2^-450, 2^450].
-        let mut max_abs = 0.0_f64;
-        for j in 0..p {
-            let col_slice = &mut flat[j * m..(j + 1) * m];
-            for (i, dst) in col_slice.iter_mut().enumerate() {
-                let v = a[(i, j)];
-                let av = v.abs();
-                if av > max_abs {
-                    max_abs = av;
-                }
-                *dst = v;
-            }
-        }
-        if max_abs == 0.0 {
-            return Ok((scaled, col_exps, false));
-        }
-        let max_exp = ilog2_floor_pos(max_abs);
-        if !(-GLOBAL_SHIFT_EXP_THRESH..=GLOBAL_SHIFT_EXP_THRESH).contains(&max_exp) {
-            col_exps.fill(max_exp);
-            for dst in flat.iter_mut() {
-                *dst = scale_by_pow2_exp(*dst, -max_exp);
-            }
-        }
-        Ok((scaled, col_exps, true))
+        scaled.as_mut().copy_from(a)?;
+        let exponent = scale_design(&mut scaled)?;
+        col_exps.fill(exponent.unwrap_or(0));
+        Ok((scaled, col_exps, exponent.is_some()))
     }
 
     fn try_blocked_unpivoted(
@@ -214,23 +435,7 @@ impl ColPivQr {
             {
                 let sub = qr.as_mut().submatrix_mut(b0, b0, sub_rows, p - b0)?;
                 let (mut panel, mut trailing) = sub.split_at_col_mut(kb)?;
-                if let Some(panel_flat) = panel.try_as_col_major_slice_mut() {
-                    if b0 == 0 {
-                        factor_unpivoted_panel_col_major(
-                            panel_flat,
-                            sub_rows,
-                            kb,
-                            &mut taus[b0..b1],
-                        )?;
-                    } else {
-                        Self::factor_unpivoted_panel_strided(
-                            panel.reborrow_mut(),
-                            &mut taus[b0..b1],
-                        )?;
-                    }
-                } else {
-                    Self::factor_unpivoted_panel_strided(panel.reborrow_mut(), &mut taus[b0..b1])?;
-                }
+                factor_unpivoted_panel_col_major(panel.reborrow_mut(), &mut taus[b0..b1])?;
 
                 let t_blk = t_factors.as_mut().submatrix_mut(0, b0, kb, kb)?;
                 build_block_householder_t(panel.as_ref(), &taus[b0..b1], t_blk, ws)?;
@@ -260,7 +465,10 @@ impl ColPivQr {
             min_diag = min_diag.min(d);
         }
         let fast_ratio = BLOCKED_FAST_MIN_RATIO.max(10.0 * tol_rel);
-        if max_diag > 0.0 && min_diag > fast_ratio * max_diag {
+        if max_diag > 0.0
+            && min_diag > fast_ratio * max_diag
+            && separated_columns(qr.as_ref(), tol_rel, ws)?
+        {
             Ok(Some(BlockedQrRaw {
                 qr,
                 t_factors,
@@ -272,148 +480,13 @@ impl ColPivQr {
         }
     }
 
-    fn factor_unpivoted_panel_strided(mut panel: MatMut<'_, f64>, taus: &mut [f64]) -> Result<()> {
-        let rows = panel.nrows();
-        let kb = panel.ncols();
-        let mut col_buf = vec![0.0_f64; rows];
-        for (j, tau_slot) in taus.iter_mut().enumerate().take(kb) {
-            let len = rows - j;
-            let buf = &mut col_buf[..len];
-            for (off, slot) in buf.iter_mut().enumerate() {
-                *slot = panel[(j + off, j)];
-            }
-            let (beta, tau) = householder_reflector(buf);
-            if !beta.is_finite() || !tau.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("ColPivQr panel reflector failed at local column {j}"),
-                });
-            }
-            *tau_slot = tau;
-            panel[(j, j)] = beta;
-            for (off, &v) in buf[1..].iter().enumerate() {
-                panel[(j + 1 + off, j)] = v;
-            }
-            if tau != 0.0 {
-                let v_tail = &buf[1..];
-                for col in (j + 1)..kb {
-                    let mut dot_val = panel[(j, col)];
-                    for (off, &vt) in v_tail.iter().enumerate() {
-                        dot_val = vt.mul_add(panel[(j + 1 + off, col)], dot_val);
-                    }
-                    let coeff = tau * dot_val;
-                    panel[(j, col)] -= coeff;
-                    for (off, &vt) in v_tail.iter().enumerate() {
-                        panel[(j + 1 + off, col)] = (-coeff).mul_add(vt, panel[(j + 1 + off, col)]);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn factor_pivoted(mut qr: Mat<f64>, tol_rel: f64, ws: &mut Workspace) -> Result<PivotedQrRaw> {
         let m = qr.nrows();
         let p = qr.ncols();
         let k = m.min(p);
-        let tol3z = f64::EPSILON.sqrt();
-
         let mut col_perm: Vec<usize> = (0..p).collect();
-        let mut cur_norms = vec![0.0_f64; p];
-        let mut orig_norms = vec![0.0_f64; p];
         let mut taus = vec![0.0_f64; k];
-
-        {
-            let qr_flat = qr
-                .try_as_col_major_slice_mut()
-                .ok_or_else(|| Error::InvalidInput {
-                    detail: "internal ColPivQr matrix is not column-major".to_owned(),
-                })?;
-
-            for j in 0..p {
-                let cn = l2_norm(&qr_flat[j * m..(j + 1) * m]);
-                if !cn.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!("ColPivQr column {j} Euclidean norm overflowed"),
-                    });
-                }
-                cur_norms[j] = cn;
-                orig_norms[j] = cn;
-            }
-
-            for (j, tau_slot) in taus.iter_mut().enumerate().take(k) {
-                let mut piv_col = j;
-                let mut max_norm = cur_norms[j];
-                for (c, &cn) in cur_norms.iter().enumerate().skip(j + 1) {
-                    if cn > max_norm {
-                        max_norm = cn;
-                        piv_col = c;
-                    }
-                }
-
-                if piv_col != j {
-                    let (left, right) = qr_flat.split_at_mut(piv_col * m);
-                    let col_j = &mut left[j * m..(j + 1) * m];
-                    let col_p = &mut right[..m];
-                    col_j.swap_with_slice(col_p);
-                    col_perm.swap(j, piv_col);
-                    cur_norms.swap(j, piv_col);
-                    orig_norms.swap(j, piv_col);
-                }
-
-                let (left, right) = qr_flat.split_at_mut((j + 1) * m);
-                let col_j = &mut left[j * m + j..(j + 1) * m];
-                let (beta, tau) = householder_reflector(col_j);
-                if !beta.is_finite() || !tau.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!("ColPivQr Householder reflector failed at step {j}"),
-                    });
-                }
-                *tau_slot = tau;
-                let v_tail = &col_j[1..];
-
-                if tau != 0.0 {
-                    for (offset, rem_col) in right.chunks_exact_mut(m).enumerate() {
-                        let c = j + 1 + offset;
-                        apply_householder_to_slice(tau, v_tail, &mut rem_col[j..])?;
-
-                        // Drmač–Bujanović (LAPACK `dlaqp2`) cancellation-guarded column norm downdate.
-                        if j + 1 >= m {
-                            cur_norms[c] = 0.0;
-                            orig_norms[c] = 0.0;
-                        } else if cur_norms[c] != 0.0 {
-                            let ratio = (rem_col[j].abs() / cur_norms[c]).min(1.0);
-                            let temp = (1.0 - ratio) * (1.0 + ratio);
-                            let scale_ratio = if orig_norms[c] > 0.0 {
-                                cur_norms[c] / orig_norms[c]
-                            } else {
-                                0.0
-                            };
-                            let temp2 = temp * scale_ratio * scale_ratio;
-                            if temp2 <= tol3z {
-                                let exact = l2_norm(&rem_col[j + 1..]);
-                                if !exact.is_finite() {
-                                    return Err(Error::NumericalInstability {
-                                        detail: format!(
-                                            "ColPivQr tail norm recomputation overflowed at col {c}"
-                                        ),
-                                    });
-                                }
-                                cur_norms[c] = exact;
-                                orig_norms[c] = exact;
-                            } else {
-                                cur_norms[c] *= temp.sqrt();
-                            }
-                        }
-                    }
-                } else if j + 1 >= m {
-                    for c in (j + 1)..p {
-                        cur_norms[c] = 0.0;
-                        orig_norms[c] = 0.0;
-                    }
-                }
-                col_j[0] = beta;
-            }
-        }
+        factor_pivoted_columns(&mut qr, &mut taus, Some(&mut col_perm), None)?;
 
         let mut max_diag = 0.0_f64;
         for i in 0..k {
@@ -426,10 +499,15 @@ impl ColPivQr {
             max_diag = max_diag.max(d);
         }
         let effective_tol = tol_rel * max_diag;
+        if !effective_tol.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: "ColPivQr absolute rank threshold overflowed".to_owned(),
+            });
+        }
         let mut rank = 0_usize;
         if max_diag > 0.0 {
             for i in 0..k {
-                if qr[(i, i)].abs() > effective_tol {
+                if exceeds_rel_threshold(qr[(i, i)].abs(), tol_rel, max_diag) {
                     rank = i + 1;
                 } else {
                     break;
@@ -607,5 +685,197 @@ impl ColPivQr {
             rank,
             effective_tol,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColPivQr, Mat, Par, QR_NB};
+
+    #[test]
+    fn identity_reflector_still_removes_the_pivot_row_from_trailing_norms() {
+        // The first reflector is the identity. Removing row 0 still changes
+        // the trailing norms from (9, 1) to (0, 1) and requires a column swap.
+        let a = Mat::from_row_major_slice(&[10., 9., 0., 0., 0., 1., 0., 0., 0.], 3, 3).unwrap();
+        let qr = ColPivQr::factor(a.as_ref()).unwrap();
+        assert_eq!(qr.rank(), 2);
+        let basis = crate::orthonormal_basis(a.as_ref(), 1e-12).unwrap();
+        assert_eq!(basis.shape(), (3, 2));
+        assert_eq!(qr.pivot_order(), &[0, 2, 1]);
+        let b = linearspan_core::Col::from_slice(&[10., 2., 0.]);
+        let x = qr.solve_ls(b.as_ref()).unwrap();
+        assert_eq!(x.as_slice(), &[1., 0., 2.]);
+        assert_eq!(qr.hat_diag().unwrap(), &[1., 1., 0.]);
+        let g = qr.xtx_pinv().unwrap();
+        assert!((g[(0, 0)] - 0.01).abs() < 1e-17);
+        assert_eq!(g[(1, 1)], 0.0);
+        assert_eq!(g[(2, 2)], 1.0);
+    }
+
+    #[test]
+    fn qr_zero_tolerance_retains_directions_across_wide_exponent_spans() {
+        for (hi, lo) in [
+            (crate::pow2_f64(500), crate::pow2_f64(-600)),
+            (crate::pow2_f64(1023), f64::from_bits(3)),
+        ] {
+            let a = Mat::from_row_major_slice(&[hi, 0., 0., lo], 2, 2).unwrap();
+            let qr = ColPivQr::factor_with_tol(a.as_ref(), 0.0).unwrap();
+            assert_eq!(qr.rank(), 2);
+            assert_eq!(qr.r_factor()[(1, 1)], lo);
+            assert_eq!(crate::orthonormal_basis(a.as_ref(), 0.).unwrap().ncols(), 2);
+            assert_eq!(ColPivQr::factor(a.as_ref()).unwrap().rank(), 1);
+        }
+        let a = Mat::from_row_major_slice(&[2., 0., 0., 1.], 2, 2).unwrap();
+        assert!(matches!(
+            ColPivQr::factor_with_tol(a.as_ref(), f64::MAX),
+            Err(linearspan_core::Error::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
+    fn unit_diagonals_can_hide_nearly_dependent_columns() {
+        // For columns (1,0) and (M,1) the CPQR pivot ratio is 1/(M²+1).
+        let a = Mat::from_row_major_slice(&[1., 1024., 0., 1.], 2, 2).unwrap();
+        for (tol, rank) in [
+            (0.0, 2),
+            (crate::pow2_f64(-21), 2),
+            (crate::pow2_f64(-20), 1),
+        ] {
+            let qr = ColPivQr::factor_with_tol(a.as_ref(), tol).unwrap();
+            assert_eq!(qr.rank(), rank);
+            if rank == 1 {
+                assert_eq!(qr.independent_columns(), &[1]);
+            }
+        }
+        let a = Mat::from_row_major_slice(&[1., 1e16, 0., 1.], 2, 2).unwrap();
+        assert_eq!(ColPivQr::factor(a.as_ref()).unwrap().rank(), 1);
+        let n = 60;
+        // R^-1 has entries 2^(j-i-1) above the diagonal.
+        let k = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                1.
+            } else if i < j {
+                -1.
+            } else {
+                0.
+            }
+        });
+        assert_eq!(ColPivQr::factor(k.as_ref()).unwrap().rank(), n - 1);
+
+        // A single signed probe of either triangular solve can cancel here.
+        let m = crate::pow2_f64(19);
+        let a = Mat::from_row_major_slice(
+            &[
+                1.,
+                -1.,
+                2. * m,
+                -4. * m,
+                0.,
+                1.,
+                -m,
+                2. * m,
+                0.,
+                0.,
+                1.,
+                -1.,
+                0.,
+                0.,
+                0.,
+                1.,
+            ],
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!(
+            ColPivQr::factor_with_tol(a.as_ref(), crate::pow2_f64(-32))
+                .unwrap()
+                .rank(),
+            3
+        );
+    }
+
+    #[test]
+    fn block_screen_retains_cancellation_and_rejects_true_growth() {
+        let n = 145;
+        let mut ws = linearspan_core::Workspace::new();
+        // The inverse of the unit upper triangle of ones is bidiagonal.
+        // Dropping signs before substitution would instead give 2^(n-1).
+        for (off, separated) in [(1., true), (-1., false)] {
+            let r = Mat::from_fn(n, n, |i, j| {
+                if i == j {
+                    1.
+                } else if i < j {
+                    off
+                } else {
+                    0.
+                }
+            });
+            assert_eq!(
+                super::separated_columns(r.as_ref(), 1e-12, &mut ws).unwrap(),
+                separated
+            );
+        }
+    }
+
+    #[test]
+    fn padded_panels_reconstruct_extreme_scale_design_deterministically() {
+        let p = QR_NB + 7;
+        let m = p + 31;
+        for scale in [1e-308, 1e300] {
+            let a = Mat::from_fn_row_major(m, p, |i, j| {
+                let offset = ((i * 17 + j * 13 + i * j) % 37) as f64 - 18.0;
+                scale * (offset / 512.0 + if i == j { 2.0 } else { 0.0 })
+            });
+            let qr = ColPivQr::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+            let repeat = ColPivQr::factor_with_par(a.as_ref(), Par::Auto).unwrap();
+            assert_eq!(qr.rank(), p);
+            assert!(qr.pivot_order().iter().copied().eq(0..p));
+
+            // Build thin Q independently from the individual stored reflectors.
+            let mut q = Mat::from_fn(m, p, |i, j| if i == j { 1.0 } else { 0.0 });
+            for r in (0..p).rev() {
+                assert_eq!(qr.taus[r].to_bits(), repeat.taus[r].to_bits());
+                for j in 0..p {
+                    let dot =
+                        (r + 1..m).fold(q[(r, j)], |sum, i| qr.qr[(i, r)].mul_add(q[(i, j)], sum));
+                    let coeff = qr.taus[r] * dot;
+                    q[(r, j)] -= coeff;
+                    for i in r + 1..m {
+                        q[(i, j)] -= coeff * qr.qr[(i, r)];
+                    }
+                }
+            }
+            let mut residual = 0.0;
+            let mut norm = 0.0;
+            for j in 0..p {
+                for i in 0..m {
+                    assert_eq!(qr.qr[(i, j)].to_bits(), repeat.qr[(i, j)].to_bits());
+                    let approx = (0..=j).fold(0.0, |sum, r| {
+                        q[(i, r)].mul_add(qr.r_mat[(r, j)] / scale, sum)
+                    });
+                    let target = a[(i, j)] / scale;
+                    residual += (approx - target).powi(2);
+                    norm += target * target;
+                }
+                for i in 0..=j {
+                    let gram = (0..m).fold(0.0, |sum, r| q[(r, i)].mul_add(q[(r, j)], sum));
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    assert!((gram - target).abs() < 1e-13);
+                }
+            }
+            assert!((residual / norm).sqrt() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn near_dependent_final_panel_falls_back_to_pivoting() {
+        let p = QR_NB + 3;
+        let mut a = Mat::from_fn(p + 7, p, |i, j| if i == j { 1.0 } else { 0.0 });
+        a[(p - 2, p - 2)] = 1e-14;
+        a[(p + 3, p - 2)] = 1e-14;
+        let qr = ColPivQr::factor_with_tol(a.as_ref(), 1e-12).unwrap();
+        assert_eq!(qr.rank(), p - 1);
+        assert_eq!(qr.pivot_order()[p - 1], p - 2);
     }
 }
