@@ -114,8 +114,8 @@ impl ThinSvd {
     /// # Errors
     ///
     /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::NonFiniteInput`] if `a` contains
-    /// `NaN` or `±Inf`, [`Error::NumericalInstability`] if a rescaled singular value overflows
-    /// `f64::MAX`, [`Error::ConvergenceFailure`] if bidiagonal QR fails to converge, or
+    /// `NaN` or `±Inf`, [`Error::NumericalInstability`] if an intermediate or singular
+    /// value is outside the finite range, [`Error::ConvergenceFailure`] if bidiagonal QR fails to converge, or
     /// [`Error::AllocationFailed`] on allocation failure.
     pub fn factor_thin(a: MatRef<'_, f64>) -> Result<Self> {
         Self::factor_thin_with_par(a, auto_factor_par(a.nrows(), a.ncols()))

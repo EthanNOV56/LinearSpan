@@ -274,11 +274,20 @@ impl ThinSvdBuffer {
         }
         if direct {
             let e = &mut [0.; crate::qr_small::SHORT_ROWS][..k - 1];
-            super::bidiag::reduce_short(left.as_mut(), right.as_mut(), &mut f.s, e)?;
-            bidiag_svd_qr(&mut f.s, e, left.as_mut(), right.as_mut().transpose_mut())?;
+            super::bidiag::reduce_short(left.as_mut(), right.as_mut(), &mut f.s, e).and_then(|()| {
+                bidiag_svd_qr(&mut f.s, e, left.as_mut(), right.as_mut().transpose_mut())
+            })
         } else {
-            scratch.factor(f, par, inner, ws)?;
+            scratch.factor(f, par, inner, ws)
         }
+        // The caller's matrix passed validation before scaling. Any
+        // non-finite operand seen by an inner kernel was generated here.
+        .map_err(|err| match err {
+            Error::NonFiniteInput { .. } => Error::NumericalInstability {
+                detail: "ThinSvd::factor_thin produced a non-finite intermediate".to_owned(),
+            },
+            other => other,
+        })?;
         let mut lost_mode = false;
         if shift != 0 {
             for sv in &mut f.s {
@@ -405,6 +414,48 @@ mod tests {
                 for (&lhs, &rhs) in x.iter().zip(y) {
                     assert_eq!(lhs.to_bits(), rhs.to_bits());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn finite_range_failure_does_not_mask_input_errors_or_poison_reuse() {
+        // A minimum subnormal rules out scaling the whole matrix down.
+        // Exercise short, square, panel and QR pre-reduction paths.
+        let tiny = f64::from_bits(1);
+        let mut out = ThinSvdBuffer::default();
+        let mut ws = Workspace::new();
+        for (m, n) in [(2, 2), (65, 65), (145, 145), (65, 34), (34, 65)] {
+            let mut a = Mat::zeros(m, n);
+            a[(0, 0)] = f64::MAX;
+            a[(1, 1)] = tiny;
+            // Overflow either the first column norm or the singular
+            // value of a finite upper bidiagonal block.
+            for pos in [(1, 0), (0, 1)] {
+                a[pos] = f64::MAX;
+                let par = Par::Threads(2);
+                assert!(matches!(
+                    ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq),
+                    Err(Error::NumericalInstability { .. })
+                ));
+                assert!(matches!(
+                    ThinSvd::factor_thin_into(a.as_ref(), par, &mut out, &mut ws),
+                    Err(Error::NumericalInstability { .. })
+                ));
+                a[(1, 1)] = f64::INFINITY;
+                let err =
+                    ThinSvd::factor_thin_into(a.as_ref(), par, &mut out, &mut ws).unwrap_err();
+                assert_eq!(
+                    err,
+                    Error::NonFiniteInput {
+                        name: "a".to_owned(),
+                        index: m + 1
+                    }
+                );
+                a[(1, 1)] = tiny;
+                a[pos] = 0.;
+                let good = ThinSvd::factor_thin_into(a.as_ref(), par, &mut out, &mut ws).unwrap();
+                assert_eq!(&good.singular_values()[..2], &[f64::MAX, tiny]);
             }
         }
     }

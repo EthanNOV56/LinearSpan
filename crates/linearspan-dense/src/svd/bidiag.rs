@@ -26,6 +26,20 @@ pub(crate) const SVD_QR_NB: usize = 48;
 #[cfg(miri)]
 pub(crate) const SVD_QR_NB: usize = 16;
 
+// The input was already checked. In an exponent range too wide to
+// scale down, even the norm of a finite column can overflow. Stop
+// before a bad reflector can contaminate a panel or either basis.
+#[inline]
+fn checked_reflector((beta, tau): (f64, f64)) -> Result<(f64, f64)> {
+    if beta.is_finite() && tau.is_finite() {
+        Ok((beta, tau))
+    } else {
+        Err(Error::NumericalInstability {
+            detail: "ThinSvd::factor_thin produced a non-finite Householder reflector".to_owned(),
+        })
+    }
+}
+
 // Reverse DORG2R. Each column starts with the reflector below its
 // diagonal. Later reflectors leave e_j unchanged, so H_j e_j can be
 // written directly once H_j has updated all columns to its right.
@@ -83,7 +97,7 @@ pub(super) fn reduce_short(
             for j in 0..n {
                 let (pivot, rest) = trailing.split_at_mut(m);
                 trailing = rest;
-                let (beta, tau) = short_reflector(&mut pivot[j..]);
+                let (beta, tau) = checked_reflector(short_reflector(&mut pivot[j..]))?;
                 d[j] = beta;
                 tau_u[j] = tau;
                 if j + 1 == n {
@@ -102,7 +116,7 @@ pub(super) fn reduce_short(
                     row[0] = 1.;
                     continue;
                 }
-                let (beta, tau) = short_reflector(row);
+                let (beta, tau) = checked_reflector(short_reflector(row))?;
                 e[j] = beta;
                 tau_v[j] = tau;
                 if tau == 0. {
@@ -162,7 +176,7 @@ pub(crate) fn bidiag_unblocked_col_major(
                         detail: "bidiag_unblocked_col_major requires column-major storage"
                             .to_owned(),
                     })?;
-            householder_reflector(&mut col_slice[j..m])
+            checked_reflector(householder_reflector(&mut col_slice[j..m]))?
         };
         d[j] = d_j;
         tau_u[j] = tu_j;
@@ -192,7 +206,7 @@ pub(crate) fn bidiag_unblocked_col_major(
                 for (off, slot) in rslice.iter_mut().enumerate() {
                     *slot = a[(j, j + 1 + off)];
                 }
-                let (e_j, tv_j) = householder_reflector(rslice);
+                let (e_j, tv_j) = checked_reflector(householder_reflector(rslice))?;
                 e[j] = e_j;
                 tau_v[j] = tv_j;
 
@@ -282,7 +296,7 @@ fn reduce_panel_dlabrd(
                     .ok_or_else(|| Error::InvalidInput {
                         detail: "reduce_panel_dlabrd requires column-major storage".to_owned(),
                     })?;
-            householder_reflector(&mut col_slice[l..mr])
+            checked_reflector(householder_reflector(&mut col_slice[l..mr]))?
         };
         d_panel[l] = d_val;
         tau_u_panel[l] = tu_val;
@@ -353,7 +367,7 @@ fn reduce_panel_dlabrd(
             gemv_t_into(1.0, rslice, -1.0, u_prev_t, &z_buf[..l])?;
         }
 
-        let (e_val, tv_val) = householder_reflector(rslice);
+        let (e_val, tv_val) = checked_reflector(householder_reflector(rslice))?;
         e_panel[l] = e_val;
         tau_v_panel[l] = tv_val;
         for (off, &val) in rslice.iter().enumerate() {
@@ -651,7 +665,7 @@ pub(crate) fn blocked_qr_prereduce(
                         .ok_or_else(|| Error::InvalidInput {
                             detail: "blocked_qr_prereduce requires column-major storage".to_owned(),
                         })?;
-                householder_reflector(&mut col_slice[j..m])
+                checked_reflector(householder_reflector(&mut col_slice[j..m]))?
             };
             taus[j] = tau;
 

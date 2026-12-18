@@ -141,7 +141,14 @@ pub(super) fn sort_svd_descending_in_place(
     mut vt: MatMut<'_, f64>,
 ) -> Result<()> {
     let k = d.len();
+    // A mixed-range block may have no lossless downward shift.
+    // QR and D&C both pass here, even with no unscaling step.
     for val in d.iter_mut() {
+        if !val.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: "bidiagonal SVD produced a non-finite singular value".to_owned(),
+            });
+        }
         if *val == 0.0 {
             *val = 0.0;
         }
