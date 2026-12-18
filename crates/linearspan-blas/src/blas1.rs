@@ -59,9 +59,8 @@ fn recover_dot(a: &[f64], b: &[f64]) -> Result<f64> {
     linearspan_core::exact::sum_triple_products(a.iter().zip(b).map(|(&x, &y)| [x, y, 1.]))
 }
 
-/// Internal ordered reduction for the QR rank screen, PCG recurrence
-/// and partitioned symmetric matrix-vector product. Their inputs have
-/// already been validated. Return `None` if the prescribed reduction
+/// Internal ordered reduction for the QR rank screen and PCG recurrence.
+/// Their inputs have already been validated. Return `None` if the reduction
 /// loses range so each solver can reject the step or retry its own way.
 #[doc(hidden)]
 #[inline]

@@ -669,6 +669,7 @@ fn symv_lower_col_avx2_fma(
     a_data: &[f64],
     lda: usize,
     x: &[f64],
+    cols: usize,
 ) {
     let n = x.len();
     if beta == 0.0 {
@@ -681,10 +682,10 @@ fn symv_lower_col_avx2_fma(
     }
 
     let mut j = 0;
-    while j < n {
+    while j < cols {
         // Use a single column for short tails and for groups with zero
         // coefficients. AXPY must skip those terms even when A has infinities.
-        if n - j >= 64 && (n - j).is_multiple_of(4) {
+        if cols - j >= 4 && n - j >= 64 && (n - j).is_multiple_of(4) {
             let ax = [
                 alpha * x[j],
                 alpha * x[j + 1],
@@ -1014,8 +1015,10 @@ pub(crate) fn try_symv_lower_avx2(
         return false;
     }
     if let Some((a_data, lda)) = a_sym.try_strided_col_major() {
-        // SAFETY: AVX2+FMA checked above. Safe slices enforce bounds, alignment and aliasing.
-        unsafe { symv_lower_col_avx2_fma(beta, y, alpha, a_data, lda, x) };
+        // SAFETY: AVX2+FMA checked above. The panel has at most x.len()
+        // columns, each with x.len() rows. Its validated slice permits
+        // unaligned loads and y is an exclusive slice of that same height.
+        unsafe { symv_lower_col_avx2_fma(beta, y, alpha, a_data, lda, x, a_sym.ncols()) };
         return true;
     }
     if let Some((a_data, lda)) = a_sym.try_strided_row_major() {

@@ -2,7 +2,8 @@
 //! symmetric matrix to tridiagonal form $Q^\top A Q = T$, plus backward accumulation of the
 //! orthogonal basis $Q$ using either individual reflectors or compact-WY blocks.
 
-use linearspan_blas::blas1::{dot_4way, with_fma};
+use linearspan_blas::blas1::with_fma;
+use linearspan_blas::blas2::symv_lower_panel_into;
 use linearspan_blas::{
     apply_block_householder_left_in_place, axpy, blas3::syr2k_lower_into,
     build_block_householder_t, dot, gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
@@ -21,9 +22,8 @@ pub(crate) const SYMEIG_NB: usize = 16;
 // exceeds three panels.
 const DIRECT_Q_LIMIT: usize = 3 * SYMEIG_NB;
 
-// Above this tail length the independent output slabs amortize the
-// repeated loads of entries shared between two slabs.
-pub(super) const PARALLEL_SYMV_MIN: usize = 896;
+// Long tails amortize three extra output vectors and the final sum.
+pub(super) const PARALLEL_SYMV_MIN: usize = 384;
 
 /// Unblocked lower-triangle Householder tridiagonalization (`LAPACK dsytd2`, `UPLO = 'L'`) on a
 /// column-major $m \times m$ trailing submatrix `a_sub`, writing:
@@ -114,6 +114,46 @@ pub(crate) fn tridiag_unblocked_col_major(
     Ok(())
 }
 
+// Partition the lower triangle by columns so each matrix entry is read
+// once for both contributions. Each column keeps its full ordered dot.
+// The same four groups, including their merge order, apply at every
+// thread budget. Scratch holds three additional vectors of length n.
+fn panel_product(
+    par: Par,
+    y: &mut [f64],
+    a: MatRef<'_, f64>,
+    x: &[f64],
+    scratch: &mut [f64],
+) -> Result<()> {
+    let n = x.len();
+    if n < PARALLEL_SYMV_MIN {
+        return symv_into(0.0, y, 1.0, a, x);
+    }
+    // Equal triangular areas leave roughly 28, 23 and 16 parts out of
+    // 32. Give the first group extra work to offset the shorter columns
+    // in the last group. Round each remaining height to a cache line.
+    let height = |parts: usize| (n * parts / 32).next_multiple_of(8);
+    let [i, j, k] = [27, 22, 15].map(|parts| n - height(parts));
+    let (u, rest) = scratch.split_at_mut(n - i);
+    let (v, rest) = rest.split_at_mut(n - j);
+    let mut jobs = [(0, i, y), (i, j, u), (j, k, v), (k, n, &mut rest[..n - k])];
+
+    crate::spectral::parallel_segments(par, &mut jobs, 2, |_, group| {
+        for (start, end, output) in group {
+            let panel = a.submatrix(*start, *start, n - *start, *end - *start)?;
+            symv_lower_panel_into(output, panel, &x[*start..])?;
+        }
+        Ok(())
+    })?;
+    let [(_, _, result), rest @ ..] = jobs;
+    for (start, _, terms) in rest {
+        for (sum, contribution) in result[start..].iter_mut().zip(terms) {
+            *sum += *contribution;
+        }
+    }
+    Ok(())
+}
+
 /// Reduce a panel of `nb` columns of an $m \times m$ ($m \ge \text{nb} + 2$) lower-triangular
 /// symmetric matrix `m_mat` (`LAPACK dlatrd`, `UPLO = 'L'`).
 #[allow(
@@ -129,6 +169,7 @@ fn reduce_panel_dlatrd(
     e_panel: &mut [f64],
     taus_panel: &mut [f64],
     z_buf: &mut [f64],
+    scratch: &mut [f64],
 ) -> Result<()> {
     let m = m_mat.nrows();
     w_mat.fill(0.0);
@@ -207,49 +248,11 @@ fn reduce_panel_dlatrd(
                 })?;
         let w_sub = &mut w_col_l[l + 1..m];
 
-        // A single fused SYMV reads each column only once. Parallel
-        // row slabs duplicate off-slab loads and need a longer tail.
-        let lost_range = || Error::NumericalInstability {
-            detail: "symmetric panel product lost range".to_owned(),
-        };
-        crate::spectral::parallel_segments(par, w_sub, PARALLEL_SYMV_MIN, |offset, chunk| {
-            if chunk.len() == v_l.len() {
-                return symv_into(0.0, chunk, 1.0, m_sub, v_l);
-            }
-            // Contributions from earlier columns must precede the diagonal.
-            // Each dot still reduces the complete column tail in serial order.
-            let end = offset + chunk.len();
-            gemv_into(
-                0.0,
-                chunk,
-                1.0,
-                m_sub.submatrix(offset, 0, chunk.len(), offset)?,
-                &v_l[..offset],
-            )?;
-            for j in offset..end {
-                let col =
-                    m_sub
-                        .col(j)?
-                        .try_as_col_major_slice()
-                        .ok_or_else(|| Error::InvalidInput {
-                            detail: "tridiagonal panel requires contiguous columns".to_owned(),
-                        })?;
-                let local = j - offset;
-
-                chunk[local] = v_l[j].mul_add(col[j], chunk[local]);
-                if j + 1 < v_l.len() {
-                    // Retain SYMV's exact reduction tree across worker
-                    // budgets, including its overflow behavior.
-                    chunk[local] +=
-                        dot_4way(&col[j + 1..], &v_l[j + 1..])?.ok_or_else(lost_range)?;
-                }
-                axpy(v_l[j], &col[j + 1..end], &mut chunk[local + 1..])?;
-            }
-            Ok(())
-        })?;
-
+        panel_product(par, w_sub, m_sub, v_l, scratch)?;
         if !w_sub.iter().fold(true, |ok, x| ok & x.is_finite()) {
-            return Err(lost_range());
+            return Err(Error::NumericalInstability {
+                detail: "symmetric panel product lost range".to_owned(),
+            });
         }
         if l > 0 {
             let w_sub_prev = w_prev_cols.as_ref().submatrix(l + 1, 0, sub_len, l)?;
@@ -303,6 +306,13 @@ pub(crate) fn tridiag_reduce_in_place(
         let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, m, m)?;
         let mut w_mat = w_store.reborrow_mut().submatrix_mut(0, 0, m, nb)?;
 
+        // The later merge already reserves an n-square workspace.
+        // Here m <= n and 3*m <= n*n for every blocked panel.
+        let scratch = if m > PARALLEL_SYMV_MIN {
+            ws.try_alloc::<f64>(3 * m)?.0
+        } else {
+            &mut []
+        };
         reduce_panel_dlatrd(
             par,
             sub.reborrow_mut(),
@@ -312,6 +322,7 @@ pub(crate) fn tridiag_reduce_in_place(
             &mut e[k0..k0 + nb],
             &mut taus[k0..k0 + nb],
             &mut z_buf,
+            scratch,
         )?;
 
         let (panel_cols, trail_cols) = sub.split_at_col_mut(nb)?;
@@ -379,6 +390,7 @@ pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
                 &mut e[k0..k0 + nb],
                 &mut taus[k0..k0 + nb],
                 &mut z_buf,
+                q_buf,
             )?;
 
             // Update ONLY the lower triangle (`r >= c`) of `m_trail` (`rem x rem`) in 1/2 the FLOPs
@@ -657,7 +669,7 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn overflowing_symmetric_panel_fails_with_either_partition() {
-        let n = 899;
+        let n = super::PARALLEL_SYMV_MIN + 3;
         let run = |par| {
             let mut a = linearspan_core::Mat::zeros(n, n);
             a[(1, 0)] = 1.;
@@ -674,6 +686,7 @@ mod tests {
                 &mut [0.],
                 &mut [0.],
                 &mut [0.],
+                &mut vec![f64::NAN; 3 * n],
             )
         };
         let expected = run(Par::Seq);
@@ -687,8 +700,8 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn parallel_symmetric_panel_preserves_serial_reduction_order() {
-        // Successive tails cross the 896-row split. Poison the unused upper triangle.
-        let n = 899;
+        // Successive tails cross the grouping threshold. Poison the unused upper triangle.
+        let n = super::PARALLEL_SYMV_MIN + 3;
         let run = |par| {
             let mut a = linearspan_core::Mat::from_fn(n, n, |i, j| {
                 if i < j {
@@ -707,20 +720,23 @@ mod tests {
                 &mut [0.0; 4],
                 &mut [0.0; 4],
                 &mut [0.0; 4],
+                &mut vec![f64::NAN; 3 * n],
             )
             .unwrap();
             w
         };
         let seq = run(Par::Seq);
-        let threaded = run(Par::Threads(3));
-        for j in 0..4 {
-            for i in 0..n {
-                assert!(seq[(i, j)].is_finite());
-                assert_eq!(
-                    seq[(i, j)].to_bits(),
-                    threaded[(i, j)].to_bits(),
-                    "({i}, {j})"
-                );
+        for workers in [2, 3, 4, 8] {
+            let threaded = run(Par::Threads(workers));
+            for j in 0..4 {
+                for i in 0..n {
+                    assert!(seq[(i, j)].is_finite());
+                    assert_eq!(
+                        seq[(i, j)].to_bits(),
+                        threaded[(i, j)].to_bits(),
+                        "({i}, {j})"
+                    );
+                }
             }
         }
     }

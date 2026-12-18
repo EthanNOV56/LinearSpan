@@ -11,7 +11,7 @@
 ### 1.1 BLAS-1 (`f64` first-class; `f32` + widening helpers for `arborsum`)
 - `dot(a: &[f64], b: &[f64]) -> Result<f64>` and `dot_f32(a: &[f32], b: &[f32]) -> Result<f64>` (widening `f32 -> f64` accumulation)
   - `dot` keeps the four independent FMA chains, pairwise merge and separate scalar tail for finite results. On a non-finite reduction, it checks `a` then `b` for invalid inputs and retries finite products with a single final rounding. An unrepresentable retry is a numerical error.
-  - The internal `blas1::dot_4way` contract serves the QR rank screen, Jacobi-PCG recurrence and partitioned symmetric product. It reports lost range as `None` so each caller can follow its own failure or fallback rule without allocating on a discarded trial.
+  - The internal `blas1::dot_4way` contract serves the QR rank screen and Jacobi-PCG recurrence. It reports lost range as `None` so each caller can follow its own failure or fallback rule without allocating on a discarded trial.
 - `axpy(alpha: f64, x: &[f64], y: &mut [f64]) -> Result<()>`
 - `scal(alpha: f64, x: &mut [f64])`
 - `widen_f32_to_f64(src: &[f32], dst: &mut [f64]) -> Result<()>`
@@ -20,6 +20,7 @@
 ### 1.2 BLAS-2 (`f64`, layout-aware unit-stride row/col dispatch, `*_into` zero-alloc)
 - `gemv_into(beta, y, alpha, a, x)` and `gemv_t_into(beta, y, alpha, a, x)` (plus allocating `gemv`, `gemv_t`) — eliminates 6× duplicated `mat_vec_mul` / `mat_t_vec_mul` in `so-dev` & `alfa.rs`
 - `symv_into(beta, y, alpha, a_sym, x)` and `quad_form(v, m)` ($v^\top M v$) — `alfars-risk/src/attribution.rs`, `alfars-book/src/erc.rs`, `so-reg`, `so-panel`, `so-tsa`
+  - The internal `blas2::symv_lower_panel_into(y, panel, x)` supports SymEig tridiagonalization in `linearspan-dense`. It overwrites y with both symmetric contributions from the first k lower columns of an n × n matrix. The panel must be column-major with n rows and k ≤ n columns. Each dot includes the full column tail. SymEig combines the panel outputs in fixed column order for every worker count.
 - `ger_into(alpha, x, y, a)` (rank-1 outer product update) — `so-linalg/src/view.rs`
 - `trsv_lower_in_place`, `trsv_unit_lower_in_place`, `trsv_lower_t_in_place` ($L^\top x = b$), `trsv_upper_in_place`, `trsv_upper_t_in_place` ($R^\top x = b$) — fixes missing `L^T` and `R^T` solves in `so-multivar`, `so-tsa`, `so-reg`
 

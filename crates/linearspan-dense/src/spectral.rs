@@ -198,7 +198,9 @@ pub(crate) fn parallel_segments<T: Send>(
         return op(0, output);
     }
     let width = output.len().div_ceil(parts).max(1);
-    let width = if width > 1 {
+    // A short list can already contain partitioned jobs. Rounding two
+    // jobs up to four would serialize four jobs on a two-worker pool.
+    let width = if width > 1 && output.len() > MAX_PARTS {
         width.next_multiple_of(4)
     } else {
         width

@@ -240,7 +240,34 @@ pub fn symv_into(
     a_sym: MatRef<'_, f64>,
     x: &[f64],
 ) -> Result<()> {
-    let n = validate_square_mat(a_sym)?;
+    validate_square_mat(a_sym)?;
+    symv_impl(beta, y, alpha, a_sym, x)
+}
+
+/// Contribution of the first k lower columns of an n × n symmetric
+/// matrix to the product with x. SymEig passes a column-major n × k
+/// panel, including all entries below its leading square. Overwrite y.
+#[doc(hidden)]
+pub fn symv_lower_panel_into(y: &mut [f64], panel: MatRef<'_, f64>, x: &[f64]) -> Result<()> {
+    if panel.ncols() > panel.nrows() || !panel.is_col_major() {
+        return Err(Error::InvalidInput {
+            detail: "SYMV requires a column-major panel with at least as many rows as columns"
+                .to_owned(),
+        });
+    }
+    symv_impl(0.0, y, 1.0, panel, x)
+}
+
+// The only rectangular input is a column-major panel. Keep the square
+// row-major and general strided paths unchanged.
+fn symv_impl(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a_sym: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    let n = a_sym.nrows();
     if x.len() != n {
         return Err(Error::DimensionMismatch {
             context: "symv x length".to_owned(),
@@ -274,7 +301,7 @@ pub fn symv_into(
     }
 
     if a_sym.is_col_major() {
-        for j in 0..n {
+        for j in 0..a_sym.ncols() {
             let xj = x[j];
             let axj = alpha * xj;
             let col_view = a_sym.col(j)?;
@@ -876,6 +903,50 @@ mod tests {
                 assert_eq!(rm[(j, i)].to_bits(), (-0.0_f64).to_bits());
             }
         }
+    }
+
+    #[test]
+    fn lower_panel_uses_only_the_requested_columns_and_their_full_tails() {
+        use super::symv_lower_panel_into;
+        use crate::simd::{axpy_scalar_4way, dot_scalar_4way};
+
+        let n = 75;
+        let storage = Mat::from_fn(n + 3, n, |i, j| {
+            if i <= j {
+                f64::NAN
+            } else {
+                ((i * 23 + j * 31) % 113) as f64 / 56.0 - 1.0
+            }
+        });
+        let a = storage.as_ref().subrows(1, n).unwrap();
+        let mut x = (0..n).map(|i| (i as f64 - 30.0) / 7.0).collect::<Vec<_>>();
+        x[12] = -0.0;
+        x[17] = f64::from_bits(1);
+        let mut y = vec![f64::NAN; n];
+        for k in [0, 1, 3, 4, 6, 7, 8, 9, 20, n] {
+            let panel = a.subcols(0, k).unwrap();
+            let mut want = vec![0.0; n];
+            for j in 0..k {
+                let col = panel.col(j).unwrap().try_as_col_major_slice().unwrap();
+                want[j] = x[j].mul_add(col[j], want[j]);
+                if j + 1 < n {
+                    want[j] += dot_scalar_4way(&col[j + 1..], &x[j + 1..]);
+                    axpy_scalar_4way(x[j], &col[j + 1..], &mut want[j + 1..]);
+                }
+            }
+            y.fill(f64::NAN);
+            symv_lower_panel_into(&mut y, panel, &x).unwrap();
+            assert!(
+                y.iter().zip(want).all(|(v, w)| v.to_bits() == w.to_bits()),
+                "k={k}"
+            );
+        }
+        let panel = a.subcols(0, 8).unwrap();
+        assert!(symv_into(0.0, &mut y, 1.0, panel, &x).is_err());
+        assert!(symv_lower_panel_into(&mut y, a.subrows(0, n - 1).unwrap(), &x).is_err());
+        assert!(symv_lower_panel_into(&mut y, a.transpose(), &x).is_err());
+        assert!(symv_lower_panel_into(&mut y[..n - 1], panel, &x).is_err());
+        assert!(symv_lower_panel_into(&mut y, panel, &x[..n - 1]).is_err());
     }
 
     #[test]
