@@ -6,10 +6,11 @@
 
 ## Inventory of linear algebra tests
 
-The [inventory tool](../../../tools/upstream_linalg.py) reads source files in
-directories named `linalg`. Store the five checkouts separately from production
-code under an ignored source root. To regenerate the index, run the following
-from the workspace root.
+The [inventory tool](../../../tools/upstream_linalg.py) reads directories
+named `linalg` in the first five checkouts. The dedicated ndarray-linalg
+repository uses `ndarray-linalg/{src,tests}` and `lax/src`. Its examples,
+benchmarks and build outputs stay outside the count. Store all six checkouts
+under an ignored source root, then regenerate the index from the workspace root.
 
 ```sh
 python3 -B tools/upstream_linalg.py --root target/oss --out target/upstream-linalg
@@ -22,7 +23,8 @@ python3 -B tools/upstream_linalg.py --root target/oss --out target/upstream-lina
 | ndarray | `53df84a` | 1 | 11 | 11 |
 | numpy | `df5ad65` | 3 | 133 | 133 |
 | scipy | `dcd1437` | 47 | 1,654 | 1,648 |
-| **Total** | | **143** | **2,127** | **2,121** |
+| ndarray-linalg | `19232cc` | 34 | 198 | 196 |
+| **Total** | | **177** | **2,325** | **2,317** |
 
 `all.csv` preserves every origin, `unique.csv` lists one representative per
 SHA-256 group and `summary.json` records revisions and the Python version.
@@ -42,6 +44,12 @@ the same bad vector length checks in SciPy's `test_fblas.py` cover AXPY,
 copy and swap. Keep each operation when deriving a regression. Select cases
 for their mathematical content and Rust caller contracts. The index also
 contains wrapper, backend and expected-failure checks.
+
+The first five sources contributed 2,121 unique templates. The sixth
+includes 41 templates whose names are assembled by `paste::item!`.
+In `ndarray-linalg/tests/arnoldi.rs`, the real and complex pairs each
+invoke the same routine with the same arguments despite different test
+names. Review the body before attributing an algorithm to a test.
 
 In SciPy the dense directory has 1,286 distinct templates. The sparse
 directory has 363. Both include the same zero-matrix exponential test.
@@ -99,6 +107,17 @@ The cases in `crates/linearspan/tests/scipy_regressions.rs` draw on SciPy commit
 | `scipy/linalg/tests/test_solvers.py:920` • `TestSolveSylvester.test_singular_warns` | `scipy_discrete_sylvester_rejects_resonance_for_both_rhs_classes` adapts continuous resonance to the discrete equation X − AXB = C. A reciprocal eigenvalue pair makes one output entry identically zero. Require a singularity error for both inconsistent and nonunique systems. | Error path only. |
 | `scipy/linalg/tests/test_basic.py:307` • `TestSolveHBanded.test_02_lower` | `scipy_pentadiagonal_solve_separates_low_and_high_frequencies` reuses one lower-band factor for the lowest and highest sine modes of the squared Dirichlet second difference. | Time solves separately from factorization and track conditioning as size grows. |
 | `scipy/sparse/linalg/_dsolve/tests/test_linsolve.py:580` • `TestSplu.test_splu_perm` | `scipy_sparse_permutation_restores_disconnected_paths` adapts the permutation check to symmetric sparse Cholesky. Verify inverse permutation and every scaled inverse column using the piecewise linear Green function of each relabeled path. | Time ordering, factorization and individual solves separately. Keep the full inverse check outside timing. |
+
+## ndarray-linalg 0.18.1
+
+These [public API regressions](../../../crates/linearspan/tests/upstream_regressions.rs)
+use closed forms. They run without a LAPACK installation. Source paths
+are relative to `ndarray-linalg/tests` at revision `19232cc`.
+
+| Source | Property under test |
+| --- | --- |
+| `det.rs:106`, `cholesky.rs:139`, `eigh.rs:81` | `ndarray_linalg_signed_determinant_and_principal_root` uses a five-entry sign vector u. The spectrum of 4I + uuᵀ is 9, 4, 4, 4, 4 and its principal root is 2I + uuᵀ/5. Check the root and log determinant across power-of-two scales, then row permutation parity for LU. |
+| `least_squares_nrhs.rs:75,147` | `ndarray_linalg_full_rank_multi_rhs_across_layouts` uses first differences and their transpose. For each layout of the matrix and responses, check the known residual of the tall fit and the zero-mean minimum-norm solution of the wide system. |
 
 ## Solution spaces and spectral projectors
 

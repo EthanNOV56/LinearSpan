@@ -28,8 +28,8 @@ and workspaces. Add a public API only with a concrete caller or an accepted
 [specification](specifications/dense.md). Each item needs an
 independent numerical check before timing.
 
-The [five-source inventory](verification/upstream-regressions.md#inventory-of-linear-algebra-tests)
-records 2,121 distinct source templates. Here the unit is a mathematical
+The [six-source inventory](verification/upstream-regressions.md#inventory-of-linear-algebra-tests)
+records 2,317 distinct source templates. Here the unit is a mathematical
 contract. Merge names with the same inputs, outputs and failure modes, keep
 materially different contracts separate, and carry over useful edge cases.
 For example, ndarray `dot` can mean an inner product, a matrix-vector product
@@ -37,7 +37,7 @@ or a matrix product. NumPy `slogdet` already maps to `Lu::log_abs_det`.
 SciPy `solve_banded` also accepts nonsymmetric bands, beyond the SPD case in
 `BandedCholesky`.
 
-The examples identify source tests or API names in the five checkouts.
+The examples identify source tests or API names in the six checkouts.
 Search `all.csv` by name and suite to locate indexed tests. Additional sparse
 examples come from faer `faer/src/{operator,sparse}`, nalgebra
 `nalgebra-sparse/tests/unit_tests` and SciPy `scipy/sparse/tests` outside
@@ -55,7 +55,7 @@ bindings, application models and unrelated numerical domains stay outside it.
 | Diagonals and permutations | Extend square `trace` to offset diagonal views, rectangular sums, diagonal scaling and permutation actions. | Check transpose flips the offset. Compare the action to explicit products and invert the permutation. | NumPy `test_diagonal`, `test_trace`, faer `test_diag_mul`, `test_perm_mul` |
 | Matrix structure checks | Add bandwidth and symmetry queries without changing input values. Keep exact and tolerance-based tests distinct. | Check rectangular matrices with an entry in the final row, zero matrices and discrepancies confined to one triangle. | SciPy `test_bandwidth_rect_last_row`, `test_issymmetric_approximate_results` |
 | Matrix linear combinations | Extend vector `axpy` to scaled sums of strided matrices. | Check a transposed operand, shape errors and disjoint subviews without a temporary matrix. | ndarray `scaled_add`, faer `test_matrix_add`, `test_matrix_sub` |
-| Norms and conditioning | Complement `l2_norm`, `frobenius_norm` and SVD conditioning with vector 1 and ∞ norms, induced matrix 1 and ∞ norms, spectral and nuclear norms, and condition estimates using a factor. | Distinguish entrywise and induced norms on rectangular matrices. Check singular, empty and widely scaled cases. | faer `test_norm_l1`, NumPy `_TestNorm2D.test_matrix_2x2`, `TestCond.test_basic_nonsvd` |
+| Norms and conditioning | Add vector and induced 1 and ∞ norms, spectral and nuclear norms, row and column normalization and condition estimates using a factor. | Recover rows and columns from their norms and normalized values. Distinguish reciprocal 1-norm conditioning from SVD conditioning. Check zero and extreme scales. | faer `test_norm_l1`, NumPy `_TestNorm2D.test_matrix_2x2`, `TestCond.test_basic_nonsvd`, ndarray-linalg `n_columns`, `rcond_hilbert` |
 | Structured BLAS | Extend the public BLAS surface to symmetric rank-two updates, SYR2K, SYMM, triangular multiplication and products on packed or banded storage. Reuse internal kernels. | Compare both triangle choices with general products. Poison unused entries and verify unit diagonals are implicit. | SciPy `TestBLAS3Syr2k.test_syr2k`, `TestTRMM.test_side`, `TestFBLAS2Simple.test_gbmv` |
 | Matrix chains | Choose the parenthesization of three or more products. Include vector endpoints and reusable output. | Check the chosen cost against exhaustive small trees and results against independent multiplication. Bound scratch size. | NumPy `multi_dot`, `TestMultiDot.test_dynamic_programming_logic` |
 | Integer powers | Reuse GEMM for exponentiation by squaring and a factor for negative powers. | Check zero, negative and large exponents, nonsquare input and singular inverses. | NumPy `TestMatrixPower.test_exceptions_not_invertible`, nalgebra `pow_static_square_4x4` |
@@ -76,8 +76,8 @@ factors, compare the induced action or invariant subspace.
 | Pivoted Cholesky | Reveal rank on PSD inputs without adding jitter. | Reconstruct the permuted low-rank matrix. Distinguish a zero mode from a negative pivot. | SciPy `test_pstrf`, faer `cholesky/llt_pivoting` |
 | Cholesky updates | Update or downdate factors, insert or remove rows and matching columns. `woodbury_update` operates on an inverse. | Compare with fresh factors. Exercise a downdate that loses definiteness. | nalgebra `cholesky_rank_one_update`, `cholesky_insert_column` |
 | Orthogonal QR actions | `ColPivQr` exposes the triangular factor, pivots and solves. Apply Q and Qᵀ directly and support thin or complete bases. | Check `AP = QR` and apply both directions to multiple columns without materializing full Q. | SciPy `qr_multiply`, `TestQR.test_simple_left_pivoting` |
-| QR edits | Go beyond appending rows and merging `GivensQrState`. Insert or remove columns and rows and apply low-rank changes. | Compare against refactorization across rank changes and tall-to-wide transitions. | SciPy `BaseQRupdate.test_tall_rank_p`, `BaseQRdelete.test_sqr_1_row` |
-| Spectral output choices | Add values-only and selected spectrum paths to `ThinSvd` and `SymEig`, and full SVD bases. | Check subset endpoints through repeated values. Measure scratch and work avoided when vectors are omitted. | NumPy `TestSVD.test_svdvals`, SciPy `test_gesvdx_subset_by_index`, `TestEigh.test_value_subsets` |
+| QR edits | Extend row appends in `GivensQrState` to row and column edits and low-rank changes. Define how a dependent incoming column affects the basis and stored coefficients. | Compare against refactorization across rank changes and tall-to-wide transitions. | SciPy `BaseQRupdate.test_tall_rank_p`, `BaseQRdelete.test_sqr_1_row`, ndarray-linalg `qr_over_real` |
+| Spectral output choices | Add values-only and selected spectrum paths to `ThinSvd` and `SymEig`. Allow one or both SVD bases, thin or full. | Check subset endpoints through repeated values. Measure scratch and work avoided when vectors are omitted. | NumPy `TestSVD.test_svdvals`, SciPy `test_gesvdx_subset_by_index`, `TestEigh.test_value_subsets`, ndarray-linalg `svd`, `svddc` |
 | Signed symmetric inverse and rank | Offer absolute plus relative cutoffs. Preserve negative modes for an indefinite symmetric pseudoinverse. Keep the positive-only PSD operation. | Check modes on either side of the cutoff, all four Penrose identities and mirrored output. | SciPy `TestPinvSymmetric.test_nonpositive`, `TestPinv.test_atol_rtol` |
 | Subspaces | Extend `orthonormal_basis` to rank-aware range and null space bases and principal angles. | Verify `AN ≈ 0`, nullity `n − rank(A)`, projector invariance and nearly coincident subspaces. | SciPy `TestNullSpace.test_null_space`, `test_subspace_angles` |
 | Constrained least squares | Add RQ and trapezoidal RZ transformations for equality-constrained solves. | Check `Bx = d`, stationarity in the null space of B, joint rank and inconsistent constraints. | SciPy `TestRQ.test_random_trap_economic`, `test_tzrzf`, `test_gglse` |
@@ -87,7 +87,7 @@ factors, compare the induced action or invariant subspace.
 
 | Goal | Current boundary and next step | Acceptance example | Upstream evidence |
 | --- | --- | --- | --- |
-| Banded solves | Extend lower SPD bands to upper input and block solves. Add pivoted general band and tridiagonal factors. | Compare compact and dense solves including a zero leading diagonal. Verify transpose solves, conditioning and refinement. | SciPy `TestSolveBanded.test_tridiag_real`, `test_gttrf_gttrs`, `test_pbcon` |
+| Banded solves | Extend lower SPD bands to upper input and block solves. Add pivoted general band and tridiagonal factors. | Compare compact and dense solves including a zero leading diagonal. Verify transpose solves, conditioning, determinant signs and refinement. | SciPy `TestSolveBanded.test_tridiag_real`, `test_gttrf_gttrs`, `test_pbcon`, ndarray-linalg `det_tridiagonal_f64` |
 | Toeplitz and circulant actions | Multiply and solve from defining rows and columns. | Check nonsymmetric and rectangular products against explicit indexing. Distinguish a failed recurrence from a singular matrix. | SciPy `TestMatmulToeplitz.test_real`, `TestSolveCirculant.test_singular` |
 | Reductions and balancing | Make the needed internal Hessenberg, tridiagonal and bidiagonal transformations reusable. Keep similarity scaling separate from orthogonal reduction. | Undo balancing, check structural zeros and reconstruct the original operand. | faer `test_hessenberg_real`, SciPy `TestMatrix_Balance.test_perm_and_scaling` |
 | Structured symmetric spectra | Accept compact bands and tridiagonals. Extend `GenSymEig` beyond `Av = λBv` with SPD B. | Check `ABv = λv` and `BAv = λv` in the B and inverse-B inner products respectively. Compare compact and dense spectra. | SciPy `TestEigTridiagonal.test_eigh_tridiagonal`, `TestEigh.test_various_drivers_generalized` |
@@ -128,8 +128,8 @@ operator and distinguish breakdown from convergence and iteration limits.
 | Preconditioned iteration | Generalize CSC Jacobi-PCG to operators and supplied preconditioners. Add MINRES for shifted symmetric indefinite systems. | Compare explicit and implicit shifts. Check warm starts, zero RHS, true residuals and invalid preconditioners. | SciPy `test_asymmetric_preconditioner_fail`, faer `test_cg_breakdown` |
 | Nonsymmetric systems | Support stabilized short recurrences and restarted GMRES before recycling subspaces across solves. | Check breakdown, Arnoldi orthogonality, restart budgets and left versus right preconditioning. | faer `test_bicgstab`, SciPy `test_arnoldi`, `test_outer_v` |
 | Iterative least squares | Use paired actions in LSQR and LSMR on rectangular systems. | Check residuals and normal residuals including damping. Test minimum norm for compatible wide systems from zero. | SciPy `testNormar`, `test_calc_var`, faer `lsmr` |
-| Partial eigenpairs | Compute selected standard and generalized eigenpairs, including shift-invert and constrained block methods. | Check both conjugate roots and invariant subspaces through clusters. Validate against dense problems with prescribed spectra. | SciPy `eigs`, `eigsh`, `test_MikotaPair`, faer `test_arnoldi_real` |
-| Partial singular triplets | Find singular values at either end of the spectrum with both vector sets. | Verify `Av ≈ σu` and `Aᵀu ≈ σv`, orthogonality and repeated subspaces for tall and wide operators. | SciPy `svds`, `test_small_sigma_sparse`, `test_thin_hilbert` |
+| Partial eigenpairs | Compute selected standard and generalized eigenpairs, including shift-invert and constrained block methods. | Check both conjugate roots and invariant subspaces through clusters. Exclude two known modes and recover the next one. | SciPy `eigs`, `eigsh`, `test_MikotaPair`, faer `test_arnoldi_real`, ndarray-linalg `test_eigsolver_constrained` |
+| Partial singular triplets | Find singular values at either end of the spectrum with both vector sets. | Verify `Av ≈ σu` and `Aᵀu ≈ σv`, orthogonality and repeated subspaces for tall and wide operators. | SciPy `svds`, `test_small_sigma_sparse`, `test_thin_hilbert`, ndarray-linalg `test_truncated_svd` |
 
 ## Matrix functions and advanced decompositions
 

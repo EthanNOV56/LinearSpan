@@ -84,7 +84,7 @@ fn ndarray_skipped_columns_require_general_strides() {
 #[cfg(feature = "dense")]
 mod dense {
     use linearspan::Mat;
-    use linearspan::{Cholesky, ColPivQr, SymEig, ThinSvd};
+    use linearspan::{Cholesky, ColPivQr, Lu, SymEig, ThinSvd};
     use linearspan_dense as _;
     #[test]
     fn numpy_symmetric_rank_uses_a_strict_relative_cutoff() {
@@ -216,6 +216,94 @@ mod dense {
             for i in 0..n {
                 for j in 0..5 {
                     close(x[(i, j)], (i + j) as f64 - (n / 2) as f64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ndarray_linalg_signed_determinant_and_principal_root() {
+        // Along u the eigenvalue is 9, on its orthogonal complement it is 4.
+        let u = [1., -1., -1., 1., -1.];
+        let det = 9. * 4f64.powi(4);
+        for exponent in [-240, 0, 240] {
+            let scale = 2f64.powi(exponent);
+            let a = Mat::from_fn(5, 5, |i, j| scale * (4. * f64::from(i == j) + u[i] * u[j]));
+            let log_det = det.ln() + 5. * f64::from(exponent) * std::f64::consts::LN_2;
+            close(Cholesky::factor(a.as_ref()).unwrap().log_det(), log_det);
+            let root = SymEig::factor(a.as_ref()).unwrap().sqrt_psd().unwrap();
+            for i in 0..5 {
+                for j in 0..5 {
+                    assert_eq!(root[(i, j)].to_bits(), root[(j, i)].to_bits());
+                    close(
+                        root[(i, j)] / scale.sqrt(),
+                        2. * f64::from(i == j) + u[i] * u[j] / 5.,
+                    );
+                }
+            }
+            for (rows, sign) in [([1, 0, 2, 3, 4], -1.), ([1, 2, 0, 3, 4], 1.)] {
+                let permuted = Mat::from_fn(5, 5, |i, j| a[(rows[i], j)]);
+                let lu = Lu::factor(permuted.as_ref()).unwrap();
+                let (actual_sign, log_abs) = lu.log_abs_det();
+                assert_eq!(actual_sign, sign);
+                close(log_abs, log_det);
+                // At the other scales the determinant overflows or rounds to zero.
+                if exponent == 0 {
+                    close(lu.det(), sign * det);
+                }
+            }
+        }
+    }
+
+    fn layouts(m: usize, n: usize, f: impl Fn(usize, usize) -> f64) -> [Mat<f64>; 2] {
+        [Mat::from_fn_row_major(m, n, &f), Mat::from_fn(m, n, &f)]
+    }
+
+    #[test]
+    fn ndarray_linalg_full_rank_multi_rhs_across_layouts() {
+        // The first difference D kills constants. Dᵀ has centered columns.
+        let difference = |i, j| f64::from(i == j) - f64::from(i + 1 == j);
+        let truth = [
+            [1., -1., 0.],
+            [0., 1., 2.],
+            [-1., 1., -1.],
+            [2., 0., 0.],
+            [-2., -1., -1.],
+        ];
+        for (m, n) in [(5, 4), (4, 5)] {
+            let tall = m > n;
+            let entry = |i, j| {
+                if tall {
+                    difference(j, i)
+                } else {
+                    difference(i, j)
+                }
+            };
+            let noise = if tall { [1., -2., 0.5] } else { [0.; 3] };
+            let rhs = layouts(m, 3, |i, j| {
+                noise[j] + (0..n).map(|k| entry(i, k) * truth[k][j]).sum::<f64>()
+            });
+            for a in layouts(m, n, entry) {
+                let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+                assert_eq!(svd.rank(None).unwrap(), 4);
+                for b in &rhs {
+                    let x = svd.solve_ls_mat(b.as_ref(), None).unwrap();
+                    assert_eq!((x.nrows(), x.ncols()), (n, 3));
+                    for j in 0..3 {
+                        let residual =
+                            |i| b[(i, j)] - (0..n).map(|k| a[(i, k)] * x[(k, j)]).sum::<f64>();
+                        for i in 0..m {
+                            close(residual(i), noise[j]);
+                        }
+                        for k in 0..n {
+                            close(x[(k, j)], truth[k][j]);
+                            close((0..m).map(|i| a[(i, k)] * residual(i)).sum(), 0.);
+                        }
+                        if !tall {
+                            // Orthogonality to ker D selects the minimum-norm solution.
+                            close((0..n).map(|k| x[(k, j)]).sum(), 0.);
+                        }
+                    }
                 }
             }
         }

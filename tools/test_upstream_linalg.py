@@ -67,6 +67,22 @@ mod inside {
         self.assertEqual(keys[0], keys[1])
         self.assertEqual(len(set(keys)), 6)
 
+    def test_pasted_test_names_count_once_per_body(self):
+        path = self.source("templates.rs", """
+macro_rules! check_svd {
+    ($t:ty) => { paste::item! {
+        #[test] fn [<svd_ $t>]() { solve::<$t>(); }
+        #[test] fn [<svd_ $t _t>]() { solve_transposed::<$t>(); }
+    } };
+}
+check_svd!(f32);
+check_svd!(f64);
+""")
+        tests = list(index.rust_tests(path))
+        self.assertEqual([t["name"] for t in tests], ["[<svd_$t>]", "[<svd_$t_t>]"])
+        self.assertEqual({t["macro"] for t in tests}, {"check_svd"})
+        self.assertEqual(len({t["sha256"] for t in tests}), 2)
+
     def test_python_templates(self):
         path = self.source("items.py", '''
 raise RuntimeError("must never execute")
@@ -112,6 +128,11 @@ class Base:
             if repo in ("numpy", "scipy"):
                 self.source(f"{repo}/{repo}/linalg/test_math.py",
                             f"def test_ok(): assert answer() == {i}\n")
+            elif repo == "ndarray-linalg":
+                for k, folder in enumerate(("ndarray-linalg/src", "ndarray-linalg/tests", "lax/src")):
+                    self.source(f"{repo}/{folder}/math.rs", f"#[test] fn check() {{ run({i},{k}); }}")
+                for folder in ("target/linalg", "ndarray-linalg/benches", "ndarray-linalg/examples"):
+                    self.source(f"{repo}/{folder}/ignore.rs", "broken(")
             else:
                 self.source(f"{repo}/linalg/math.rs", f"#[test] fn check() {{ run({i}); }}")
         self.source("scipy/.git/HEAD", "ref: refs/heads/main")
@@ -125,7 +146,8 @@ class Base:
         with self.assertRaises(ValueError):
             index.write_inventory(self.root, self.root / "numpy")
         report = json.loads(index.write_inventory(self.root, self.out))
-        self.assertEqual(report["total"], dict(raw=6, unique=5, files=6))
+        self.assertEqual(report["total"], dict(raw=9, unique=8, files=9))
+        self.assertEqual(report["linalg"]["ndarray-linalg"], dict(raw=3, unique=3, files=3))
         self.assertEqual(report["revisions"]["scipy"], "4" * 40)
         before = {p: p.read_bytes() for p in self.out.iterdir()}
         index.write_inventory(self.root, self.out)

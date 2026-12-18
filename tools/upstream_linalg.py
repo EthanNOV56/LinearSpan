@@ -19,7 +19,7 @@ import re
 import sys
 import tempfile
 
-REPOS = ("faer-rs", "nalgebra", "ndarray", "numpy", "scipy")
+REPOS = ("faer-rs", "nalgebra", "ndarray", "numpy", "scipy", "ndarray-linalg")
 
 
 def digest(value):
@@ -162,6 +162,11 @@ def rust_tests(path):
             continue
         kind = framework if framework in ("proptest", "quickcheck") else tag
         args = i + 3 if tokens[i + 1:i + 2] == ["$"] else i + 2
+        # paste::item! builds the identifier inside [<...>]. Count the
+        # template once, independent of its type and shape instantiations.
+        if (framework == "item" and tokens[i + 1:i + 3] == ["[", "<"]
+                and tokens[pairs[i + 1] - 1] == ">"):
+            args = pairs[i + 1] + 1
         if args >= len(tokens) or tokens[args] != "(":
             raise ValueError(f"unsupported test signature at line {lines[i]}")
         body = pairs[args] + 1
@@ -206,9 +211,13 @@ def fail(error):
 def sources(base, python):
     start = base / base.name if python else base
     for directory, dirs, files in os.walk(start, onerror=fail):
-        dirs[:] = sorted(d for d in dirs if d != ".git")
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "target"))
         rel = Path(directory).relative_to(base)
-        if "linalg" not in rel.parts:
+        if base.name == "ndarray-linalg":
+            if rel.parts[:2] not in (("ndarray-linalg", "src"), ("ndarray-linalg", "tests"),
+                                     ("lax", "src")):
+                continue
+        elif "linalg" not in rel.parts:
             continue
         # Excluded by SciPy's collect_ignore.
         if rel.parts[:4] == ("scipy", "linalg", "tests", "_cython_examples"):
