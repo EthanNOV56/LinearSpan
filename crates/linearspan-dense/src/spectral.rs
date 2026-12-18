@@ -441,6 +441,7 @@ mod tests {
                         par,
                         &mut ws,
                         &mut Default::default(),
+                        0,
                     )
                     .unwrap();
                     assert_eq!(d[m - 1], 0.0);

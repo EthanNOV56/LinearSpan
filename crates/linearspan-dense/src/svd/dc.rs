@@ -294,7 +294,7 @@ fn bidiag_svd_dc_rec(
             u_out[(i, i)] = 1.0;
             vt_out[(i, i)] = 1.0;
         }
-        return bidiag_svd_qr(d, e, u_out, vt_out);
+        return bidiag_svd_qr(d, e, u_out, vt_out, 0);
     }
 
     // Remove middle row `m = k / 2` (`n1 = m`, `n2 = k - m - 1`).
@@ -948,6 +948,10 @@ fn negate_row(mut vt: MatMut<'_, f64>, row: usize) {
 ///   `u` is zero-padded. The caller applies Householder reflectors afterwards.
 /// - On return, `d` contains non-negative singular values sorted **descending**
 ///   ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$) and `e` is zeroed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The output scale depends on the input, independently of reusable workspace."
+)]
 pub(crate) fn bidiag_svd_dc(
     d: &mut [f64],
     e: &mut [f64],
@@ -956,6 +960,7 @@ pub(crate) fn bidiag_svd_dc(
     par: Par,
     ws: &mut Workspace,
     scratch: &mut DcScratch,
+    outer_shift: i32,
 ) -> Result<()> {
     let k = d.len();
     let want_u = u.nrows() > 0 || u.ncols() > 0;
@@ -1041,7 +1046,7 @@ pub(crate) fn bidiag_svd_dc(
                 vt[(i, i)] = 1.0;
             }
         }
-        return bidiag_svd_qr(d, e, u, vt);
+        return bidiag_svd_qr(d, e, u, vt, outer_shift);
     }
 
     let mut l_end = 0_usize;
@@ -1064,6 +1069,7 @@ pub(crate) fn bidiag_svd_dc(
             }
         }
         if b_len == 1 {
+            d[l] = super::range::restore(d[l], outer_shift)?;
             if d[l] < 0.0 {
                 d[l] = -d[l];
                 if want_u && u.nrows() > 0 {
@@ -1089,7 +1095,7 @@ pub(crate) fn bidiag_svd_dc(
             } else {
                 MatMut::from_col_major_slice_mut(&mut [], 0, 0)?
             };
-            bidiag_svd_qr(&mut d[l..=hi], &mut e[l..hi], u_sub, vt_sub)?;
+            bidiag_svd_qr(&mut d[l..=hi], &mut e[l..hi], u_sub, vt_sub, outer_shift)?;
             l_end = hi + 1;
             continue;
         }
@@ -1174,17 +1180,8 @@ pub(crate) fn bidiag_svd_dc(
                     .copy_from(vt_blk.as_ref())?;
             }
         }
-        if blk_shift != 0 {
-            for dv in &mut d[l..=hi] {
-                let unscaled = scale_by_pow2_exp(*dv, -blk_shift);
-                if !unscaled.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "bidiag_svd_dc singular value overflowed during block unscaling"
-                            .to_owned(),
-                    });
-                }
-                *dv = unscaled;
-            }
+        for dv in &mut d[l..=hi] {
+            *dv = super::range::restore(*dv, outer_shift + blk_shift)?;
         }
 
         l_end = hi + 1;

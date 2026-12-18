@@ -748,6 +748,30 @@ The [regression tests](../../../crates/linearspan-dense/tests/spectral_regressio
 cover both outcomes. The rational oracle checks each component, since
 a normwise error would miss total loss of the smaller one.
 
+### Rounding the final bidiagonal pair
+
+For the terminal block $B=\left[\begin{smallmatrix}f&g\\0&h\end{smallmatrix}\right]$
+the polynomial
+
+$$
+P(t)=(\sigma_1^2-t^2)(\sigma_2^2-t^2)
+= f^2 h^2 - t^2(f^2+g^2+h^2)+t^4
+$$
+
+distinguishes adjacent rounded answers near the ends of the binary64
+range. The small root is at most $\min(|f|,|h|)$. The larger lies
+between the largest entry magnitude and twice that magnitude. On each
+interval, [compare exact signs](../../../crates/linearspan-dense/src/svd/range.rs)
+at rounding midpoints. Combine the global and local scales first to avoid
+rounding a subnormal twice.
+
+Before iteration, split the bidiagonal at exact zeros of its superdiagonal.
+An unreduced block of order $k$ has a nonzero minor of order $k-1$ from
+its first $k-1$ rows and last $k-1$ columns. Its rank drops by one
+exactly when the product of its diagonal entries vanishes. A loss of
+rank in a divide-and-conquer merge triggers a QR retry on the saved
+bidiagonal. If a direction is still missing, check the original matrix.
+
 ### A nonzero mode can round to zero
 
 For $A=\left[\begin{smallmatrix}a&b\\b&a\end{smallmatrix}\right]$, $b\ne0$,

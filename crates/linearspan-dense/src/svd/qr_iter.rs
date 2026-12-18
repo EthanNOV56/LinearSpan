@@ -464,6 +464,7 @@ pub(crate) fn bidiag_svd_qr(
     e: &mut [f64],
     mut u: MatMut<'_, f64>,
     mut vt: MatMut<'_, f64>,
+    outer_shift: i32,
 ) -> Result<()> {
     let k = d.len();
     let want_u = u.nrows() > 0 || u.ncols() > 0;
@@ -520,6 +521,7 @@ pub(crate) fn bidiag_svd_qr(
     validate_finite_slice_named("e", e)?;
 
     if k == 1 {
+        d[0] = super::range::restore(d[0], outer_shift)?;
         if d[0] < 0.0 {
             d[0] = -d[0];
             if want_u {
@@ -536,11 +538,13 @@ pub(crate) fn bidiag_svd_qr(
     let max_sweeps = MAX_SWEEPS_PER_SV.saturating_mul(k).max(120);
     let mut sweeps = 0_usize;
 
-    let mut hi_outer = k - 1;
-    while hi_outer > 0 {
+    let mut end = k;
+    while end > 0 {
+        let hi_outer = end - 1;
         // Peel off already-converged trailing superdiagonal entries.
-        if e[hi_outer - 1] == 0.0 {
-            hi_outer -= 1;
+        if hi_outer == 0 || e[hi_outer - 1] == 0.0 {
+            d[hi_outer] = super::range::restore(d[hi_outer], outer_shift)?;
+            end = hi_outer;
             continue;
         }
 
@@ -576,7 +580,7 @@ pub(crate) fn bidiag_svd_qr(
             for ev in &mut e[lo_blk..hi_outer] {
                 *ev = 0.0;
             }
-            hi_outer = lo_blk;
+            end = lo_blk;
             continue;
         }
 
@@ -590,11 +594,15 @@ pub(crate) fn bidiag_svd_qr(
             }
         }
 
-        // Converge all superdiagonals inside `lo_blk..=hi_outer` before unscaling this block.
+        // Restore each converged value exactly once as it leaves the active block.
         let mut cur_hi = hi_outer;
         let mut locked_bounds: Option<(usize, usize, bool)> = None;
-        while cur_hi > lo_blk {
-            if e[cur_hi - 1] == 0.0 {
+        loop {
+            if cur_hi == lo_blk || e[cur_hi - 1] == 0.0 {
+                d[cur_hi] = super::range::restore(d[cur_hi], outer_shift + blk_shift)?;
+                if cur_hi == lo_blk {
+                    break;
+                }
                 cur_hi -= 1;
                 continue;
             }
@@ -604,7 +612,32 @@ pub(crate) fn bidiag_svd_qr(
                 cur_lo -= 1;
             }
 
-            // Step A: Exact zero-diagonal decoupling inside `cur_lo..=cur_hi`.
+            // Step A: Closed-form 2x2 SVD (`dlasv2`) whenever `cur_hi == cur_lo + 1`.
+            if cur_hi == cur_lo + 1 {
+                let (f, g, h) = (d[cur_lo], e[cur_lo], d[cur_hi]);
+                let svd2 = svd_2x2_upper(f, g, h);
+                (d[cur_lo], d[cur_hi]) = super::range::restore_pair(
+                    [f, g, h],
+                    svd2.s0,
+                    svd2.s1,
+                    outer_shift + blk_shift,
+                )?;
+                e[cur_lo] = 0.0;
+                if want_u {
+                    apply_givens_cols(u.reborrow_mut(), cur_lo, cur_hi, svd2.csl, svd2.snl)?;
+                }
+                if want_vt {
+                    apply_givens_rows(vt.reborrow_mut(), cur_lo, cur_hi, svd2.csr, svd2.snr)?;
+                }
+                if cur_lo == lo_blk {
+                    break;
+                }
+                cur_hi = cur_lo - 1;
+                locked_bounds = None;
+                continue;
+            }
+
+            // Step B: Exact zero-diagonal decoupling inside `cur_lo..=cur_hi`.
             if d[cur_hi] == 0.0 {
                 decouple_zero_diag_last_col(d, e, vt.reborrow_mut(), cur_lo, cur_hi, want_vt)?;
                 cur_hi -= 1;
@@ -620,23 +653,6 @@ pub(crate) fn bidiag_svd_qr(
             }
             if let Some(z_idx) = zero_row_opt {
                 decouple_zero_diag_row(d, e, u.reborrow_mut(), z_idx, cur_hi, want_u)?;
-                locked_bounds = None;
-                continue;
-            }
-
-            // Step B: Closed-form 2x2 SVD (`dlasv2`) whenever `cur_hi == cur_lo + 1`.
-            if cur_hi == cur_lo + 1 {
-                let svd2 = svd_2x2_upper(d[cur_lo], e[cur_lo], d[cur_hi]);
-                d[cur_lo] = svd2.s0;
-                d[cur_hi] = svd2.s1;
-                e[cur_lo] = 0.0;
-                if want_u {
-                    apply_givens_cols(u.reborrow_mut(), cur_lo, cur_hi, svd2.csl, svd2.snl)?;
-                }
-                if want_vt {
-                    apply_givens_rows(vt.reborrow_mut(), cur_lo, cur_hi, svd2.csr, svd2.snr)?;
-                }
-                cur_hi -= 1;
                 locked_bounds = None;
                 continue;
             }
@@ -751,20 +767,7 @@ pub(crate) fn bidiag_svd_qr(
             )?;
         }
 
-        if blk_shift != 0 {
-            for dv in &mut d[lo_blk..=hi_outer] {
-                let unscaled = scale_by_pow2_exp(*dv, -blk_shift);
-                if !unscaled.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "bidiag_svd_qr singular value overflowed during block unscaling"
-                            .to_owned(),
-                    });
-                }
-                *dv = unscaled;
-            }
-        }
-
-        hi_outer = lo_blk;
+        end = lo_blk;
     }
 
     // Absorb negative diagonal signs into `u` (or `vt` if `u` is unaccumulated) before sorting.
@@ -821,7 +824,7 @@ mod tests {
         let (mut d, mut e) = (diag, off);
         let mut u = Mat::identity(3, 3);
         let mut vt = Mat::identity(3, 3);
-        bidiag_svd_qr(&mut d, &mut e, u.as_mut(), vt.as_mut()).unwrap();
+        bidiag_svd_qr(&mut d, &mut e, u.as_mut(), vt.as_mut(), 0).unwrap();
         assert_eq!(e, [0.0; 2]);
         assert!(d[0] >= d[1] && d[1] >= d[2] && d[2] > 0.0);
 

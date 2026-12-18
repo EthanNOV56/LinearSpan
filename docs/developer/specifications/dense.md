@@ -52,6 +52,7 @@ a nonzero right-hand side whose whole solution rounds to zero returns
 - **Extreme-scale equilibration.** Choose a common power of two with enough headroom for the largest entry while preserving every significand. A span covering both ends of binary64 can require a zero shift. Rescaled singular values must be finite. When a shared RHS or solution scale would erase a retained mode, use separate exponents for the projected components and round each output sum directly to binary64.
 - **Dispatch by reduced order**
   - For $\max(m,n)\le 64$, store the left and right Householder vectors in the output bases during bidiagonalization. Expand the bases in reverse reflector order, then apply implicit bidiagonal QR.
+  - At extreme scales [round the terminal pair in the input units](../architecture/numerics.md#rounding-the-final-bidiagonal-pair). Reject a nonzero mode lost to underflow, and allow exact null directions. A non-finite intermediate from a finite design is a numerical failure.
   - For larger inputs with aspect ratios of at least 1.6, reduce the tall orientation by QR first. Use blocked Householder bidiagonalization with an unblocked tail and implicit bidiagonal QR for $\min(m,n)<128$.
   - At $\min(m,n)\ge 128$, use divide and conquer with deflation and a secular equation at each merge.
 - `ThinSvd::factor_thin_into` and `ThinSvdBuffer` retain both bases and the work arrays across changes of numerical rank on the same shape, including transposed and QR-reduced designs.

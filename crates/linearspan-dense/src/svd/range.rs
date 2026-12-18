@@ -91,3 +91,98 @@ impl ThinSvd {
         Ok(())
     }
 }
+
+fn overflow() -> linearspan_core::Error {
+    linearspan_core::Error::NumericalInstability {
+        detail: "ThinSvd::factor_thin singular value overflowed finite f64 range".to_owned(),
+    }
+}
+
+// Undo both powers of two at once, including within QR leaves.
+#[inline]
+pub(super) fn restore(v: f64, shift: i32) -> Result<f64> {
+    let result = scale_by_pow2_exp(v, -shift);
+    if !result.is_finite() {
+        return Err(overflow());
+    }
+    Ok(result)
+}
+
+// Round each terminal 2x2 root in the original units. Avoid a
+// second rounding after a subnormal intermediate.
+#[inline]
+pub(super) fn restore_pair(entries: [f64; 3], s0: f64, s1: f64, shift: i32) -> Result<(f64, f64)> {
+    let mut large = scale_by_pow2_exp(s0, -shift);
+    let mut small = scale_by_pow2_exp(s1, -shift);
+    // The first normal binade still has subnormal spacing. At
+    // either limit the ordinary formulas may cross a midpoint.
+    let low = 2.0 * f64::MIN_POSITIVE;
+    if large.abs() >= f64::MAX / 2. || large.abs() < low {
+        large = extreme_root(entries, shift, true)?.copysign(s0);
+    }
+    if (s1.abs() < low || small.abs() < low) && entries[0] != 0.0 && entries[2] != 0.0 {
+        small = extreme_root(entries, shift, false)?.copysign(s1);
+    }
+    if !large.is_finite() || !small.is_finite() {
+        return Err(overflow());
+    }
+    Ok((large, small))
+}
+
+// For either root of a 2x2 block, compare candidate rounding midpoints
+// t with the exact sign of the characteristic polynomial
+// P(t) = (sigma_max² - t²)(sigma_min² - t²)
+//      = f² h² - t²(f² + g² + h²) + t⁴.
+// The smaller root cannot exceed either diagonal magnitude. The larger
+// lies between the largest entry magnitude and twice that magnitude.
+#[cold]
+fn extreme_root(entries: [f64; 3], shift: i32, larger: bool) -> Result<f64> {
+    // Use the larger of original and scaled units. The entries are
+    // then exact, and midpoints near overflow fit as two addends.
+    let [f, g, h] = entries.map(|x| scale_by_pow2_exp(x.abs(), (-shift).max(0)));
+    let largest = f.max(g).max(h);
+    if !largest.is_finite() {
+        return Err(overflow());
+    }
+    let shift = shift.max(0);
+    let (left, right) = if larger {
+        (
+            scale_by_pow2_exp(largest, -shift),
+            scale_by_pow2_exp(largest, 1 - shift),
+        )
+    } else {
+        (0.0, scale_by_pow2_exp(f.min(h), -shift))
+    };
+    // Positive bit patterns are ordered. Test half an ULP above k
+    // (also for MAX), breaking exact ties toward the even neighbor.
+    let (mut lo, mut hi) = (left.to_bits(), right.to_bits());
+    while lo < hi {
+        let k = lo + (hi - lo) / 2;
+        let v = f64::from_bits(k);
+        let half = ilog2_floor_pos(v.max(f64::MIN_POSITIVE)) - 53 + shift;
+        // Half a minimum subnormal is not representable. For that
+        // spacing use x+y = 2t and evaluate 16 P(t) instead.
+        let extra = i32::from(half < -1074);
+        let x = scale_by_pow2_exp(v, shift + extra);
+        let y = scale_by_pow2_exp(1.0, half + extra);
+        let weight = 1 << (2 * extra);
+        let terms = core::iter::repeat_n([f, f, h, h], weight * weight).chain(
+            [x, y].into_iter().flat_map(|p| {
+                [x, y].into_iter().flat_map(move |q| {
+                    [f, g, h]
+                        .into_iter()
+                        .flat_map(move |a| core::iter::repeat_n([p, q, -a, a], weight))
+                        .chain([[p, q, x, x], [p, q, x, y], [p, q, y, x], [p, q, y, y]])
+                })
+            }),
+        );
+        let (sign, _) = linearspan_core::exact::scaled_quadruple_sum(terms)?;
+        let above = if larger { sign < 0. } else { sign > 0. };
+        if above || (sign == 0. && k & 1 != 0) {
+            lo = k + 1;
+        } else {
+            hi = k;
+        }
+    }
+    Ok(f64::from_bits(lo))
+}

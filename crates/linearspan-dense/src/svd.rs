@@ -812,6 +812,7 @@ mod tests {
                     &mut e_un,
                     u_un.as_mut(),
                     v_un.as_mut().transpose_mut(),
+                    0,
                 )
                 .unwrap();
                 for (idx, &du) in d_un.iter().enumerate() {
@@ -911,7 +912,7 @@ mod tests {
         let orig_bd =
             Mat::from_row_major_slice(&[1.0, 1e-12, 0.0, 0.0, 1e-12, 1e-24, 0.0, 0.0, 1e-24], 3, 3)
                 .unwrap();
-        bidiag_svd_qr(&mut d_bd, &mut e_bd, u_bd.as_mut(), vt_bd.as_mut()).unwrap();
+        bidiag_svd_qr(&mut d_bd, &mut e_bd, u_bd.as_mut(), vt_bd.as_mut(), 0).unwrap();
         assert!((d_bd[0] - 1.0).abs() <= 1e-14);
         assert!(((d_bd[1] - 1e-12) / 1e-12).abs() <= 1e-11, "d_bd={d_bd:?}");
         assert!(((d_bd[2] - 1e-24) / 1e-24).abs() <= 1e-11, "d_bd={d_bd:?}");

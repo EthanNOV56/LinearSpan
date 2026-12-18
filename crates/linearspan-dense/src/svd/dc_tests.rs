@@ -20,6 +20,7 @@ fn verify_dc_bidiag_against_qr(d_orig: &[f64], e_orig: &[f64], tol: f64) {
         Par::Seq,
         &mut ws,
         &mut Default::default(),
+        0,
     )
     .unwrap();
 
@@ -27,7 +28,7 @@ fn verify_dc_bidiag_against_qr(d_orig: &[f64], e_orig: &[f64], tol: f64) {
     let mut e_qr = e_orig.to_vec();
     let mut u_qr = Mat::from_fn(k, k, |i, j| if i == j { 1.0 } else { 0.0 });
     let mut vt_qr = Mat::from_fn(k, k, |i, j| if i == j { 1.0 } else { 0.0 });
-    bidiag_svd_qr(&mut d_qr, &mut e_qr, u_qr.as_mut(), vt_qr.as_mut()).unwrap();
+    bidiag_svd_qr(&mut d_qr, &mut e_qr, u_qr.as_mut(), vt_qr.as_mut(), 0).unwrap();
 
     for idx in 0..k {
         assert!(d_dc[idx] >= 0.0 && d_dc[idx].is_finite());
@@ -157,7 +158,7 @@ fn verify_full_thin_svd_vs_qr(a: MatRef<'_, f64>, tol: f64) {
             .unwrap();
             let empty_u = MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap();
             let empty_vt = MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap();
-            bidiag_svd_qr(&mut d_qr, &mut e_qr, empty_u, empty_vt).unwrap();
+            bidiag_svd_qr(&mut d_qr, &mut e_qr, empty_u, empty_vt, 0).unwrap();
 
             let spec_tol = 1e-12 * a_norm;
             for idx in 0..k {
@@ -412,6 +413,7 @@ fn bidiag_svd_dc_covers_deflation_stress_extreme_scales_determinism_and_validati
         Par::Seq,
         &mut ws_g,
         &mut Default::default(),
+        0,
     )
     .unwrap();
     assert!(
@@ -462,6 +464,7 @@ fn bidiag_svd_dc_covers_deflation_stress_extreme_scales_determinism_and_validati
             Par::Seq,
             &mut ws,
             &mut Default::default(),
+            0
         )
         .is_ok()
     );
@@ -478,6 +481,7 @@ fn bidiag_svd_dc_covers_deflation_stress_extreme_scales_determinism_and_validati
         Par::Seq,
         &mut ws,
         &mut Default::default(),
+        0,
     )
     .unwrap();
     bidiag_svd_qr(
@@ -485,6 +489,7 @@ fn bidiag_svd_dc_covers_deflation_stress_extreme_scales_determinism_and_validati
         &mut e_only_qr,
         MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
         MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
+        0,
     )
     .unwrap();
     for idx in 0..70 {
@@ -502,6 +507,7 @@ fn bidiag_svd_dc_covers_deflation_stress_extreme_scales_determinism_and_validati
             Par::Seq,
             &mut ws,
             &mut Default::default(),
+            0
         ),
         Err(Error::DimensionMismatch { .. })
     ));
@@ -516,6 +522,7 @@ fn bidiag_svd_dc_covers_deflation_stress_extreme_scales_determinism_and_validati
             Par::Seq,
             &mut ws,
             &mut Default::default(),
+            0
         ),
         Err(Error::NonFiniteInput { .. })
     ));

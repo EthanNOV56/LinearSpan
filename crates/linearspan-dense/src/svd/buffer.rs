@@ -60,6 +60,25 @@ struct Scratch {
     wy: WyScratch,
 }
 
+// Every unreduced block has a nonzero superdiagonal minor of order
+// size - 1. Its nullity is therefore exactly one if any diagonal is
+// zero, and zero otherwise. Check the original matrix only on a drop
+// from this rank, including a mode lost before final unscaling.
+fn bidiagonal_rank(d: &[f64], e: &[f64]) -> usize {
+    let mut rank = d.len();
+    if d.contains(&0.0) {
+        let mut singular = false;
+        for (i, &v) in d.iter().enumerate() {
+            singular |= v == 0.0;
+            if i == e.len() || e[i] == 0.0 {
+                rank -= usize::from(singular);
+                singular = false;
+            }
+        }
+    }
+    rank
+}
+
 impl Scratch {
     // Reserve the largest of the sequential phases. The hot path and the zero
     // warmup use the same reduction dimensions and inner parallelism policy.
@@ -129,7 +148,14 @@ impl Scratch {
         Ok(inner)
     }
 
-    fn factor(&mut self, f: &mut ThinSvd, par: Par, inner: Par, ws: &mut Workspace) -> Result<()> {
+    fn factor(
+        &mut self,
+        f: &mut ThinSvd,
+        par: Par,
+        inner: Par,
+        ws: &mut Workspace,
+        shift: i32,
+    ) -> Result<usize> {
         let (m, n) = self.work.as_ref().shape();
         let (mut u, mut v) = if f.nrows >= f.ncols {
             (f.u.as_mut(), f.v.as_mut())
@@ -160,9 +186,11 @@ impl Scratch {
             ws,
             &mut self.panel,
         )?;
+        let rank = bidiagonal_rank(&f.s, &self.e);
         let reduced = n >= SVD_DC_THRESHOLD;
         let mut left = u.reborrow_mut().subrows_mut(0, work.nrows())?;
         if reduced {
+            let (diag, edge) = self.panel.save_bidiagonal(&f.s, &self.e);
             bidiag_svd_dc(
                 &mut f.s,
                 &mut self.e,
@@ -171,7 +199,28 @@ impl Scratch {
                 inner,
                 ws,
                 &mut self.dc,
+                shift,
             )?;
+            // Deflation during a merge can produce a numerical zero
+            // even for a representable root. Resolve that ambiguity
+            // with QR on the saved bidiagonal before checking rank.
+            if rank != 0 && f.s[rank - 1] == 0.0 {
+                f.s.copy_from_slice(diag);
+                self.e.copy_from_slice(edge);
+                left.fill(0.);
+                v.fill(0.);
+                for i in 0..n {
+                    left[(i, i)] = 1.;
+                    v[(i, i)] = 1.;
+                }
+                bidiag_svd_qr(
+                    &mut f.s,
+                    &mut self.e,
+                    left.reborrow_mut(),
+                    v.reborrow_mut().transpose_mut(),
+                    shift,
+                )?;
+            }
         }
         accumulate_bidiag_uv(
             work.as_ref(),
@@ -185,12 +234,12 @@ impl Scratch {
             &mut self.wy,
         )?;
         if !reduced {
-            bidiag_svd_qr(&mut f.s, &mut self.e, left, v.transpose_mut())?;
+            bidiag_svd_qr(&mut f.s, &mut self.e, left, v.transpose_mut(), shift)?;
         }
         if qr {
             apply_qr_prereduce_q(self.work.as_ref(), self.t.as_ref(), u, par, ws)?;
         }
-        Ok(())
+        Ok(rank)
     }
 }
 
@@ -272,13 +321,21 @@ impl ThinSvdBuffer {
                 }
             }
         }
-        if direct {
+        let rank = if direct {
             let e = &mut [0.; crate::qr_small::SHORT_ROWS][..k - 1];
             super::bidiag::reduce_short(left.as_mut(), right.as_mut(), &mut f.s, e).and_then(|()| {
-                bidiag_svd_qr(&mut f.s, e, left.as_mut(), right.as_mut().transpose_mut())
+                let rank = bidiagonal_rank(&f.s, e);
+                bidiag_svd_qr(
+                    &mut f.s,
+                    e,
+                    left.as_mut(),
+                    right.as_mut().transpose_mut(),
+                    shift,
+                )?;
+                Ok(rank)
             })
         } else {
-            scratch.factor(f, par, inner, ws)
+            scratch.factor(f, par, inner, ws, shift)
         }
         // The caller's matrix passed validation before scaling. Any
         // non-finite operand seen by an inner kernel was generated here.
@@ -288,20 +345,7 @@ impl ThinSvdBuffer {
             },
             other => other,
         })?;
-        let mut lost_mode = false;
-        if shift != 0 {
-            for sv in &mut f.s {
-                let unscaled = scale_by_pow2_exp(*sv, -shift);
-                if !unscaled.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "ThinSvd::factor_thin singular value overflowed finite f64 range"
-                            .to_owned(),
-                    });
-                }
-                lost_mode |= *sv != 0.0 && unscaled == 0.0;
-                *sv = if unscaled == 0.0 { 0.0 } else { unscaled };
-            }
-        }
+        let lost_mode = rank != 0 && f.s[rank - 1] == 0.0;
         if lost_mode && direct {
             crate::spectral_rank::check_unscaled_spectrum(a, false, &f.s, ws)?;
         } else if lost_mode {
@@ -457,6 +501,105 @@ mod tests {
                 let good = ThinSvd::factor_thin_into(a.as_ref(), par, &mut out, &mut ws).unwrap();
                 assert_eq!(&good.singular_values()[..2], &[f64::MAX, tiny]);
             }
+        }
+    }
+
+    #[test]
+    fn mixed_scale_modes_round_once_and_only_true_loss_fails() {
+        let mut out = ThinSvdBuffer::default();
+        let mut ws = Workspace::new();
+        // sqrt(3) rounds down. Its successor is just above the
+        // half-subnormal boundary when the smaller diagonal is one
+        // unit, or the 1.5-unit boundary when it is three.
+        let ratio = 3_f64.sqrt();
+        for n in [2, 65, 128] {
+            let mut a = Mat::zeros(n, n);
+            for (i, j) in [(0, 1), (1, 0)] {
+                for scale in [1.0, 2_f64.powi(1021)] {
+                    a[(i, i)] = -scale;
+                    for (units, factor, result) in [
+                        (1, ratio.next_up(), None),
+                        (1, ratio, Some(1)),
+                        (3, ratio, Some(2)),
+                        (3, ratio.next_up(), Some(1)),
+                        (0, ratio.next_up(), Some(0)),
+                    ] {
+                        a[(0, 1)] = -factor * scale;
+                        a[(j, j)] = f64::from_bits(units);
+                        let svd =
+                            ThinSvd::factor_thin_into(a.as_ref(), Par::Seq, &mut out, &mut ws);
+                        match result {
+                            None => assert!(matches!(svd, Err(Error::NumericalInstability { .. }))),
+                            Some(bits) => {
+                                assert_eq!(svd.unwrap().singular_values()[1].to_bits(), bits)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // In scaled coordinates the smaller root is below the
+        // minimum subnormal, but its original magnitude is normal.
+        let mut a = Mat::zeros(2, 2);
+        a[(0, 0)] = 2_f64.powi(200);
+        a[(0, 1)] = 2_f64.powi(1000);
+        a[(1, 1)] = 2_f64.powi(-100);
+        let svd = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+        assert_eq!(svd.singular_values()[1], 2_f64.powi(-900));
+    }
+
+    #[test]
+    fn last_binade_checks_both_sides_of_the_overflow_midpoint() {
+        let scale = 2_f64.powi(1023);
+        // With f = 2^1023, the adjacent binary64 ratios below and
+        // above the overflow threshold straddle (MAX + 2^970)/f
+        // after taking the larger root. A structural zero must give
+        // the same overflow decision as a tiny nonzero second root.
+        let ratio = 3_f64.sqrt();
+        for h in [0.0, -f64::from_bits(1)] {
+            for sign in [-1.0, 1.0] {
+                let mut a = Mat::zeros(2, 2);
+                a[(0, 0)] = -sign * scale;
+                a[(0, 1)] = sign * ratio.next_down() * scale;
+                a[(1, 1)] = h;
+                let svd = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+                assert_eq!(svd.singular_values(), &[f64::MAX, h.abs()]);
+                a[(0, 1)] = sign * ratio * scale;
+                assert!(matches!(
+                    ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq),
+                    Err(Error::NumericalInstability { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn two_equal_minimum_normals_straddle_the_first_rounding_midpoint() {
+        // The roots are sqrt(d²+(u/2)²) ± u/2. The common shift
+        // above d is positive even though it is far smaller than u.
+        let d = f64::MIN_POSITIVE;
+        let u = f64::from_bits(1);
+        let a = Mat::from_row_major_slice(&[d, u, 0., d], 2, 2).unwrap();
+        let svd = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+        assert_eq!(svd.singular_values(), &[d.next_up(), d]);
+    }
+
+    #[test]
+    fn coupled_blocks_detect_modes_lost_during_qr_or_merging() {
+        // x = (2,-1,1,-1,...) gives ||A x|| = |last| with ||x||>2.
+        // Every diagonal is nonzero exactly when last is nonzero.
+        for n in [3, 65, 128] {
+            let mut a = Mat::from_fn(n, n, |i, j| f64::from(i == j || i + 1 == j));
+            a[(0, 0)] = 2_f64.powi(1020);
+            a[(0, 1)] = 2_f64.powi(1021);
+            a[(n - 1, n - 1)] = f64::from_bits(1);
+            assert!(matches!(
+                ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq),
+                Err(Error::NumericalInstability { .. })
+            ));
+            a[(n - 1, n - 1)] = 0.;
+            let svd = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+            assert_eq!(svd.singular_values()[n - 1], 0.);
         }
     }
 

@@ -433,6 +433,16 @@ pub(super) struct PanelScratch {
 }
 
 impl PanelScratch {
+    // Once reduction finishes, both vectors have room for an
+    // independent copy of the bidiagonal (m >= n).
+    pub(super) fn save_bidiagonal(&mut self, d: &[f64], e: &[f64]) -> (&[f64], &[f64]) {
+        let diag = &mut self.work_buf[..d.len()];
+        let edge = &mut self.row_buf[..e.len()];
+        diag.copy_from_slice(d);
+        edge.copy_from_slice(e);
+        (diag, edge)
+    }
+
     pub(super) fn prepare(&mut self, m: usize, n: usize) -> Result<()> {
         use crate::reuse::{resize, resize_mat};
         // The final unblocked step needs a length-m vector. Earlier steps
