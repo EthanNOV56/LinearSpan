@@ -586,13 +586,6 @@ mod tests {
             );
         }
 
-        let big_p2 = crate::pow2_f64(1020);
-        let a_span = Mat::from_row_major_slice(&[min_sub, 0.0, 0.0, big_p2], 2, 2).unwrap();
-        let b_span = Col::from_slice(&[min_sub, big_p2]);
-        let qr_span = ColPivQr::factor_equilibrated(a_span.as_ref()).unwrap();
-        let sol_span = qr_span.solve_ls(b_span.as_ref()).unwrap();
-        assert_eq!(sol_span.as_slice(), &[1.0, 1.0]);
-
         let a_part = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1.0], 2, 2).unwrap();
         let qr_part = ColPivQr::factor_equilibrated(a_part.as_ref()).unwrap();
         let sol_part = qr_part
@@ -605,6 +598,37 @@ mod tests {
         let wide_vec = [tiny_1070, 1024.0];
         let bil_wide = qr_id2.solve_xtx_inv_bilinear(&wide_vec, &wide_vec).unwrap();
         assert_eq!(bil_wide, 1_048_576.0);
+    }
+
+    #[test]
+    fn equilibrated_rhs_preserves_subnormal_bits_across_full_exponent_span() {
+        // With a -3 shift, 1 rounds to zero and 5 rounds to 1 in units of 2^-1074.
+        let factors = [1.0, 9.0, 8.0, -9.0, 17.0, -1.0, 3.0, 16.0];
+        let mut ws = Workspace::new();
+        for (bits, exp) in [(1, 1020), (1, 1023), (5, 1023)] {
+            let tiny = f64::from_bits(bits);
+            let big = crate::pow2_f64(exp);
+            let a = Mat::from_row_major_slice(&[tiny, 0.0, 0.0, big], 2, 2).unwrap();
+            let qr = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
+            let b = Mat::from_fn(2, factors.len(), |i, j| {
+                if i == 0 { tiny * factors[j] } else { big }
+            });
+            let wide = qr.solve_ls_mat(b.as_ref()).unwrap();
+            let mut out = Mat::zeros(2, factors.len());
+            qr.solve_ls_mat_into(b.as_ref(), out.as_mut(), Par::Seq, &mut ws)
+                .unwrap();
+            let mut single = Col::zeros(2);
+            for (j, &factor) in factors.iter().enumerate() {
+                let rhs = Col::from_slice(&[tiny * factor, big]);
+                let x = qr.solve_ls(rhs.as_ref()).unwrap();
+                qr.solve_ls_into(rhs.as_ref(), single.as_mut(), &mut ws)
+                    .unwrap();
+                assert_eq!(x.as_slice(), &[factor, 1.0]);
+                assert_eq!(single.as_slice(), &[factor, 1.0]);
+                assert_eq!([wide[(0, j)], wide[(1, j)]], [factor, 1.0]);
+                assert_eq!([out[(0, j)], out[(1, j)]], [factor, 1.0]);
+            }
+        }
     }
 
     #[test]

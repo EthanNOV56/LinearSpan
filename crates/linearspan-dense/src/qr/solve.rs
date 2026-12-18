@@ -50,7 +50,7 @@ fn safe_window_shift(min_exp: i32, max_exp: i32) -> i32 {
 
 /// Compute a centered power-of-two shift for column `col` of `b` ($m \times \text{nrhs}$).
 #[inline]
-fn rhs_col_shift(b: MatRef<'_, f64>, col: usize) -> i32 {
+fn rhs_col_shift(b: MatRef<'_, f64>, col: usize, equilibrated: bool) -> i32 {
     let mut min_e = i32::MAX;
     let mut max_e = i32::MIN;
     for i in 0..b.nrows() {
@@ -62,10 +62,21 @@ fn rhs_col_shift(b: MatRef<'_, f64>, col: usize) -> i32 {
         }
     }
     if max_e == i32::MIN {
-        0
-    } else {
-        safe_window_shift(min_e, max_e)
+        return 0;
     }
+    let shift = safe_window_shift(min_e, max_e);
+    // Equilibration can later amplify even one lost subnormal bit into a
+    // unit error in x. Check the entire column since the smallest entry
+    // may scale exactly while a larger odd significand rounds.
+    if equilibrated && shift < 0 && min_e + shift < -1022 {
+        for i in 0..b.nrows() {
+            let v = b[(i, col)];
+            if scale_by_pow2_exp(scale_by_pow2_exp(v, shift), -shift) != v {
+                return 0;
+            }
+        }
+    }
+    shift
 }
 
 /// Compute a centered power-of-two shift for $D^{-1} v$ where $D = \operatorname{diag}(2^{c_j})$.
@@ -226,7 +237,7 @@ impl ColPivQr {
         // BLAS-3 compact-WY + TRSM fast path for wide multi-RHS solves.
         let mut work_b = Mat::<f64>::try_zeros(m, nrhs)?;
         for col in 0..nrhs {
-            let shift = rhs_col_shift(b, col);
+            let shift = rhs_col_shift(b, col, self.equilibrated);
             for i in 0..m {
                 work_b[(i, col)] = scale_by_pow2_exp(b[(i, col)], shift);
             }
@@ -250,12 +261,18 @@ impl ColPivQr {
                     detail: "internal QR RHS is not column-major".to_owned(),
                 })?;
             for (col, rhs) in flat.chunks_exact_mut(m).enumerate() {
-                self.refine_column(b, col, rhs_col_shift(b, col), rhs, scratch);
+                self.refine_column(
+                    b,
+                    col,
+                    rhs_col_shift(b, col, self.equilibrated),
+                    rhs,
+                    scratch,
+                );
             }
         }
 
         for col in 0..nrhs {
-            let shift = rhs_col_shift(b, col);
+            let shift = rhs_col_shift(b, col, self.equilibrated);
             let mut had_nonzero = false;
             let mut any_nonzero_out = false;
             for j in 0..r {
@@ -380,7 +397,7 @@ impl ColPivQr {
 
         out.fill(0.0);
         for col in 0..b.ncols() {
-            let shift = rhs_col_shift(b, col);
+            let shift = rhs_col_shift(b, col, self.equilibrated);
             for (i, dst) in rhs_col.iter_mut().enumerate() {
                 *dst = scale_by_pow2_exp(b[(i, col)], shift);
             }
