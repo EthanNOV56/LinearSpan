@@ -153,155 +153,141 @@ pub(super) fn commit_scalar_entry(slot: &mut f64, val: f64, alpha: f64, beta: f6
     }
 }
 
+/// A slice spanning just the active rows of one column. All columns of the same
+/// matrix have the same span, including for the strided right operand of SYRK.
+#[inline(always)]
+fn rhs_col(b: MatRef<'_, f64>, col: usize) -> &[f64] {
+    let base = col * b.col_stride();
+    let len = (b.nrows() - 1) * b.row_stride() + 1;
+    &b.as_storage_slice()[base..base + len]
+}
+
+/// One outer product on eight independent FMA chains. The two B broadcasts
+/// alternate, leaving room for eight accumulators and two contiguous A vectors.
+macro_rules! rank1_update_8x4 {
+    ($acc:ident, $a:expr, $b0:expr, $b1:expr, $b2:expr, $b3:expr) => {{
+        let (ac, _) = $a.as_chunks::<4>();
+        let a0 = loadu_pd4(&ac[0]);
+        let a1 = loadu_pd4(&ac[1]);
+        let v0 = _mm256_set1_pd($b0);
+        let v1 = _mm256_set1_pd($b1);
+        $acc[0][0] = _mm256_fmadd_pd(a0, v0, $acc[0][0]);
+        $acc[0][1] = _mm256_fmadd_pd(a1, v0, $acc[0][1]);
+        let v2 = _mm256_set1_pd($b2);
+        $acc[1][0] = _mm256_fmadd_pd(a0, v1, $acc[1][0]);
+        $acc[1][1] = _mm256_fmadd_pd(a1, v1, $acc[1][1]);
+        let v3 = _mm256_set1_pd($b3);
+        $acc[2][0] = _mm256_fmadd_pd(a0, v2, $acc[2][0]);
+        $acc[2][1] = _mm256_fmadd_pd(a1, v2, $acc[2][1]);
+        $acc[3][0] = _mm256_fmadd_pd(a0, v3, $acc[3][0]);
+        $acc[3][1] = _mm256_fmadd_pd(a1, v3, $acc[3][1]);
+    }};
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_col8(out: &mut [f64; MR], acc: [__m256d; 2]) {
+    let (chunks, _) = out.as_chunks_mut::<4>();
+    storeu_pd4(&mut chunks[0], acc[0]);
+    storeu_pd4(&mut chunks[1], acc[1]);
+}
+
+/// Apply the same 8x4 update to contiguous column-major products (`C = A B`).
+/// Viewing A and C in eight-row units removes the per-strip strided view setup
+/// and the per-entry scaling branches. Each dot product still follows 0..k.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_full_strips(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) {
+    let rows = m / MR;
+    let (a, _) = a.as_chunks::<MR>();
+    let (c, _) = c.as_chunks_mut::<MR>();
+    for strip in 0..n / 4 {
+        let (b0, rest) = b[4 * strip * k..].split_at(k);
+        let (b1, rest) = rest.split_at(k);
+        let (b2, rest) = rest.split_at(k);
+        let b3 = &rest[..k];
+        let out = &mut c[4 * strip * rows..4 * (strip + 1) * rows];
+        for ir in 0..rows {
+            let mut acc = [[_mm256_setzero_pd(); 2]; 4];
+            for p in 0..k {
+                rank1_update_8x4!(acc, a[p * rows + ir], b0[p], b1[p], b2[p], b3[p]);
+            }
+            overwrite_col8(&mut out[ir], acc[0]);
+            overwrite_col8(&mut out[rows + ir], acc[1]);
+            overwrite_col8(&mut out[2 * rows + ir], acc[2]);
+            overwrite_col8(&mut out[3 * rows + ir], acc[3]);
+        }
+    }
+}
+
 /// Zero-pack direct `m x 4` column-major AVX2+FMA strip (`8x4` + `4x4` + `2x4` + `1x4`) loading
 /// strictly active lanes (`0` stack zeroing, `0` padded-lane `0 * Inf` bleed).
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal register-tiled direct 4-column kernel keeps slice/stride state in registers."
-)]
 fn direct_col_strip4_avx2_fma(
     cols: [&mut [f64]; 4],
     alpha: f64,
     beta: f64,
     a_data: &[f64],
     lda: usize,
-    b_data: &[f64],
-    ldb: usize,
-    b_col_major: bool,
+    b: MatRef<'_, f64>,
     j_base: usize,
-    k: usize,
 ) {
     let [c0, c1, c2, c3] = cols;
     let m = c0.len();
+    let k = b.nrows();
     let alpha_v4 = _mm256_set1_pd(alpha);
     let beta_v4 = _mm256_set1_pd(beta);
     let alpha_v2 = _mm_set1_pd(alpha);
     let beta_v2 = _mm_set1_pd(beta);
 
-    let load_b4 = |p: usize| -> [f64; 4] {
-        if b_col_major {
-            [
-                b_data[j_base * ldb + p],
-                b_data[(j_base + 1) * ldb + p],
-                b_data[(j_base + 2) * ldb + p],
-                b_data[(j_base + 3) * ldb + p],
-            ]
-        } else {
-            let off = p * ldb + j_base;
-            [
-                b_data[off],
-                b_data[off + 1],
-                b_data[off + 2],
-                b_data[off + 3],
-            ]
-        }
-    };
+    // Resolve the four column bases once. A single offset advances all streams,
+    // including a transposed operand. Keep the broadcasts in the FMA loop so no
+    // call crosses a live YMM accumulator (an out-of-line closure spills all eight).
+    let b0 = rhs_col(b, j_base);
+    let b1 = rhs_col(b, j_base + 1);
+    let b2 = rhs_col(b, j_base + 2);
+    let b3 = rhs_col(b, j_base + 3);
+    let rs = b.row_stride();
 
     let mut ir = 0_usize;
     while ir + 8 <= m {
-        let z = _mm256_setzero_pd();
-        let (mut acc00, mut acc10) = (z, z);
-        let (mut acc01, mut acc11) = (z, z);
-        let (mut acc02, mut acc12) = (z, z);
-        let (mut acc03, mut acc13) = (z, z);
-
-        let mut p = 0_usize;
+        let mut acc = [[_mm256_setzero_pd(); 2]; 4];
+        // Unroll in increasing depth order, without reassociating the dot products.
+        macro_rules! step {
+            ($p:expr) => {{
+                let p = $p;
+                let off = p * lda + ir;
+                let t = p * rs;
+                rank1_update_8x4!(acc, a_data[off..off + 8], b0[t], b1[t], b2[t], b3[t]);
+            }};
+        }
+        let mut p = 0;
         while p + 2 <= k {
-            let a_off0 = p * lda + ir;
-            let (ac0, _) = a_data[a_off0..a_off0 + 8].as_chunks::<4>();
-            let a00 = loadu_pd4(&ac0[0]);
-            let a10 = loadu_pd4(&ac0[1]);
-            let [b00, b01, b02, b03] = load_b4(p);
-            let bv0 = _mm256_set1_pd(b00);
-            let bv1 = _mm256_set1_pd(b01);
-            let bv2 = _mm256_set1_pd(b02);
-            let bv3 = _mm256_set1_pd(b03);
-            acc00 = _mm256_fmadd_pd(a00, bv0, acc00);
-            acc10 = _mm256_fmadd_pd(a10, bv0, acc10);
-            acc01 = _mm256_fmadd_pd(a00, bv1, acc01);
-            acc11 = _mm256_fmadd_pd(a10, bv1, acc11);
-            acc02 = _mm256_fmadd_pd(a00, bv2, acc02);
-            acc12 = _mm256_fmadd_pd(a10, bv2, acc12);
-            acc03 = _mm256_fmadd_pd(a00, bv3, acc03);
-            acc13 = _mm256_fmadd_pd(a10, bv3, acc13);
-
-            let a_off1 = (p + 1) * lda + ir;
-            let (ac1, _) = a_data[a_off1..a_off1 + 8].as_chunks::<4>();
-            let a01 = loadu_pd4(&ac1[0]);
-            let a11 = loadu_pd4(&ac1[1]);
-            let [b10, b11, b12, b13] = load_b4(p + 1);
-            let bv0_n = _mm256_set1_pd(b10);
-            let bv1_n = _mm256_set1_pd(b11);
-            let bv2_n = _mm256_set1_pd(b12);
-            let bv3_n = _mm256_set1_pd(b13);
-            acc00 = _mm256_fmadd_pd(a01, bv0_n, acc00);
-            acc10 = _mm256_fmadd_pd(a11, bv0_n, acc10);
-            acc01 = _mm256_fmadd_pd(a01, bv1_n, acc01);
-            acc11 = _mm256_fmadd_pd(a11, bv1_n, acc11);
-            acc02 = _mm256_fmadd_pd(a01, bv2_n, acc02);
-            acc12 = _mm256_fmadd_pd(a11, bv2_n, acc12);
-            acc03 = _mm256_fmadd_pd(a01, bv3_n, acc03);
-            acc13 = _mm256_fmadd_pd(a11, bv3_n, acc13);
+            step!(p);
+            step!(p + 1);
             p += 2;
         }
         if p < k {
-            let a_off = p * lda + ir;
-            let (ac, _) = a_data[a_off..a_off + 8].as_chunks::<4>();
-            let a0 = loadu_pd4(&ac[0]);
-            let a1 = loadu_pd4(&ac[1]);
-            let [b0, b1, b2, b3] = load_b4(p);
-            let bv0 = _mm256_set1_pd(b0);
-            let bv1 = _mm256_set1_pd(b1);
-            let bv2 = _mm256_set1_pd(b2);
-            let bv3 = _mm256_set1_pd(b3);
-            acc00 = _mm256_fmadd_pd(a0, bv0, acc00);
-            acc10 = _mm256_fmadd_pd(a1, bv0, acc10);
-            acc01 = _mm256_fmadd_pd(a0, bv1, acc01);
-            acc11 = _mm256_fmadd_pd(a1, bv1, acc11);
-            acc02 = _mm256_fmadd_pd(a0, bv2, acc02);
-            acc12 = _mm256_fmadd_pd(a1, bv2, acc12);
-            acc03 = _mm256_fmadd_pd(a0, bv3, acc03);
-            acc13 = _mm256_fmadd_pd(a1, bv3, acc13);
+            step!(p);
         }
-
-        commit_col8_avx2(
-            &mut c0[ir..ir + 8],
-            acc00,
-            acc10,
-            alpha_v4,
-            beta_v4,
-            beta,
-            true,
-        );
-        commit_col8_avx2(
-            &mut c1[ir..ir + 8],
-            acc01,
-            acc11,
-            alpha_v4,
-            beta_v4,
-            beta,
-            true,
-        );
-        commit_col8_avx2(
-            &mut c2[ir..ir + 8],
-            acc02,
-            acc12,
-            alpha_v4,
-            beta_v4,
-            beta,
-            true,
-        );
-        commit_col8_avx2(
-            &mut c3[ir..ir + 8],
-            acc03,
-            acc13,
-            alpha_v4,
-            beta_v4,
-            beta,
-            true,
-        );
+        macro_rules! commit {
+            ($c:ident, $j:literal) => {
+                commit_col8_avx2(
+                    &mut $c[ir..ir + 8],
+                    acc[$j][0],
+                    acc[$j][1],
+                    alpha_v4,
+                    beta_v4,
+                    beta,
+                    true,
+                )
+            };
+        }
+        commit!(c0, 0);
+        commit!(c1, 1);
+        commit!(c2, 2);
+        commit!(c3, 3);
         ir += 8;
     }
 
@@ -312,11 +298,11 @@ fn direct_col_strip4_avx2_fma(
             let a_off = p * lda + ir;
             let (ac, _) = a_data[a_off..a_off + 4].as_chunks::<4>();
             let a0 = loadu_pd4(&ac[0]);
-            let [b0, b1, b2, b3] = load_b4(p);
-            acc0 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b0), acc0);
-            acc1 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b1), acc1);
-            acc2 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b2), acc2);
-            acc3 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b3), acc3);
+            let t = p * rs;
+            acc0 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b0[t]), acc0);
+            acc1 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b1[t]), acc1);
+            acc2 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b2[t]), acc2);
+            acc3 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b3[t]), acc3);
         }
         commit_col4_avx2(&mut c0[ir..ir + 4], acc0, alpha_v4, beta_v4, beta);
         commit_col4_avx2(&mut c1[ir..ir + 4], acc1, alpha_v4, beta_v4, beta);
@@ -332,11 +318,11 @@ fn direct_col_strip4_avx2_fma(
             let a_off = p * lda + ir;
             let (ac, _) = a_data[a_off..a_off + 2].as_chunks::<2>();
             let a0 = loadu_pd2(&ac[0]);
-            let [b0, b1, b2, b3] = load_b4(p);
-            acc0 = _mm_fmadd_pd(a0, _mm_set1_pd(b0), acc0);
-            acc1 = _mm_fmadd_pd(a0, _mm_set1_pd(b1), acc1);
-            acc2 = _mm_fmadd_pd(a0, _mm_set1_pd(b2), acc2);
-            acc3 = _mm_fmadd_pd(a0, _mm_set1_pd(b3), acc3);
+            let t = p * rs;
+            acc0 = _mm_fmadd_pd(a0, _mm_set1_pd(b0[t]), acc0);
+            acc1 = _mm_fmadd_pd(a0, _mm_set1_pd(b1[t]), acc1);
+            acc2 = _mm_fmadd_pd(a0, _mm_set1_pd(b2[t]), acc2);
+            acc3 = _mm_fmadd_pd(a0, _mm_set1_pd(b3[t]), acc3);
         }
         commit_col2_avx2(&mut c0[ir..ir + 2], acc0, alpha_v2, beta_v2, beta);
         commit_col2_avx2(&mut c1[ir..ir + 2], acc1, alpha_v2, beta_v2, beta);
@@ -349,11 +335,11 @@ fn direct_col_strip4_avx2_fma(
         let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         for p in 0..k {
             let av = a_data[p * lda + ir];
-            let [b0, b1, b2, b3] = load_b4(p);
-            s0 = av.mul_add(b0, s0);
-            s1 = av.mul_add(b1, s1);
-            s2 = av.mul_add(b2, s2);
-            s3 = av.mul_add(b3, s3);
+            let t = p * rs;
+            s0 = av.mul_add(b0[t], s0);
+            s1 = av.mul_add(b1[t], s1);
+            s2 = av.mul_add(b2[t], s2);
+            s3 = av.mul_add(b3[t], s3);
         }
         commit_scalar_entry(&mut c0[ir], s0, alpha, beta, true);
         commit_scalar_entry(&mut c1[ir], s1, alpha, beta, true);
@@ -365,35 +351,23 @@ fn direct_col_strip4_avx2_fma(
 /// Zero-pack direct `m x 1` column-major AVX2+FMA strip for `1..3` trailing columns.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal register-tiled direct 1-column kernel keeps slice/stride state in registers."
-)]
 fn direct_col_strip1_avx2_fma(
     col: &mut [f64],
     alpha: f64,
     beta: f64,
     a_data: &[f64],
     lda: usize,
-    b_data: &[f64],
-    ldb: usize,
-    b_col_major: bool,
+    b: MatRef<'_, f64>,
     j_col: usize,
-    k: usize,
 ) {
     let m = col.len();
+    let k = b.nrows();
     let alpha_v4 = _mm256_set1_pd(alpha);
     let beta_v4 = _mm256_set1_pd(beta);
     let alpha_v2 = _mm_set1_pd(alpha);
     let beta_v2 = _mm_set1_pd(beta);
-
-    let load_b1 = |p: usize| -> f64 {
-        if b_col_major {
-            b_data[j_col * ldb + p]
-        } else {
-            b_data[p * ldb + j_col]
-        }
-    };
+    let b0 = rhs_col(b, j_col);
+    let rs = b.row_stride();
 
     let mut ir = 0_usize;
     while ir + 8 <= m {
@@ -402,7 +376,7 @@ fn direct_col_strip1_avx2_fma(
         for p in 0..k {
             let a_off = p * lda + ir;
             let (ac, _) = a_data[a_off..a_off + 8].as_chunks::<4>();
-            let bv = _mm256_set1_pd(load_b1(p));
+            let bv = _mm256_set1_pd(b0[p * rs]);
             acc0 = _mm256_fmadd_pd(loadu_pd4(&ac[0]), bv, acc0);
             acc1 = _mm256_fmadd_pd(loadu_pd4(&ac[1]), bv, acc1);
         }
@@ -422,7 +396,7 @@ fn direct_col_strip1_avx2_fma(
         for p in 0..k {
             let a_off = p * lda + ir;
             let (ac, _) = a_data[a_off..a_off + 4].as_chunks::<4>();
-            acc0 = _mm256_fmadd_pd(loadu_pd4(&ac[0]), _mm256_set1_pd(load_b1(p)), acc0);
+            acc0 = _mm256_fmadd_pd(loadu_pd4(&ac[0]), _mm256_set1_pd(b0[p * rs]), acc0);
         }
         commit_col4_avx2(&mut col[ir..ir + 4], acc0, alpha_v4, beta_v4, beta);
         ir += 4;
@@ -432,7 +406,7 @@ fn direct_col_strip1_avx2_fma(
         for p in 0..k {
             let a_off = p * lda + ir;
             let (ac, _) = a_data[a_off..a_off + 2].as_chunks::<2>();
-            acc0 = _mm_fmadd_pd(loadu_pd2(&ac[0]), _mm_set1_pd(load_b1(p)), acc0);
+            acc0 = _mm_fmadd_pd(loadu_pd2(&ac[0]), _mm_set1_pd(b0[p * rs]), acc0);
         }
         commit_col2_avx2(&mut col[ir..ir + 2], acc0, alpha_v2, beta_v2, beta);
         ir += 2;
@@ -440,14 +414,14 @@ fn direct_col_strip1_avx2_fma(
     if ir < m {
         let mut s0 = 0.0_f64;
         for p in 0..k {
-            s0 = a_data[p * lda + ir].mul_add(load_b1(p), s0);
+            s0 = a_data[p * lda + ir].mul_add(b0[p * rs], s0);
         }
         commit_scalar_entry(&mut col[ir], s0, alpha, beta, true);
     }
 }
 
 /// Attempt zero-pack direct register-tiled AVX2+FMA GEMM on small column-major `C` when `A` has
-/// unit-strided columns and `B` has unit-strided columns or rows (`0` stack packing buffers).
+/// unit-strided columns. The right-hand operand can use any valid stride pair.
 #[target_feature(enable = "avx2,fma")]
 pub(super) fn try_gemm_direct_small_avx2_fma(
     beta: f64,
@@ -458,56 +432,36 @@ pub(super) fn try_gemm_direct_small_avx2_fma(
 ) -> bool {
     let m = c.nrows();
     let n = c.ncols();
-    let k = a.ncols();
     if !c.is_col_major() || (m > 1 && c.row_stride() != 1) {
         return false;
     }
     let Some((a_data, lda)) = a.try_strided_col_major() else {
         return false;
     };
-    let (b_data, ldb, b_col_major) = if let Some((bd, ld)) = b.try_strided_col_major() {
-        (bd, ld, true)
-    } else if let Some((bd, ld)) = b.try_strided_row_major() {
-        (bd, ld, false)
-    } else {
-        return false;
-    };
-
     let mut jr = 0_usize;
+    if m.is_multiple_of(MR)
+        && n >= 4
+        && alpha == 1.0
+        && beta == 0.0
+        && lda == m
+        && let Some(b_data) = b.try_as_col_major_slice()
+        && let Some(out) = c.try_as_col_major_slice_mut()
+    {
+        overwrite_full_strips(out, a_data, b_data, m, n, a.ncols());
+        jr = n / 4 * 4;
+    }
     while jr + 4 <= n {
         let Some(cols4) = c.col_slices_4_mut(0, jr, m) else {
             return false;
         };
-        direct_col_strip4_avx2_fma(
-            cols4,
-            alpha,
-            beta,
-            a_data,
-            lda,
-            b_data,
-            ldb,
-            b_col_major,
-            jr,
-            k,
-        );
+        direct_col_strip4_avx2_fma(cols4, alpha, beta, a_data, lda, b, jr);
         jr += 4;
     }
     while jr < n {
         let Some(col1) = c.col_slice_mut(0, jr, m) else {
             return false;
         };
-        direct_col_strip1_avx2_fma(
-            col1,
-            alpha,
-            beta,
-            a_data,
-            lda,
-            b_data,
-            ldb,
-            b_col_major,
-            jr,
-            k,
-        );
+        direct_col_strip1_avx2_fma(col1, alpha, beta, a_data, lda, b, jr);
         jr += 1;
     }
     true
@@ -572,11 +526,8 @@ pub(super) fn try_syrk_lower_direct_small_avx2_fma(
                 beta,
                 &a_data[jr + 4..],
                 lda,
-                a_data,
-                lda,
-                false,
+                a.transpose(),
                 jr,
-                k,
             );
         }
         jr += 4;
@@ -587,19 +538,103 @@ pub(super) fn try_syrk_lower_direct_small_avx2_fma(
         let Some(col_dst) = c.col_slice_mut(jr, jr, rem_inc) else {
             return false;
         };
-        direct_col_strip1_avx2_fma(
-            col_dst,
-            alpha,
-            beta,
-            &a_data[jr..],
-            lda,
-            a_data,
-            lda,
-            false,
-            jr,
-            k,
-        );
+        direct_col_strip1_avx2_fma(col_dst, alpha, beta, &a_data[jr..], lda, a.transpose(), jr);
         jr += 1;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::blas3::{gemm_into, gemm_scalar_into, syrk_lower_into, syrk_lower_scalar_into};
+    use crate::simd::{packing::DIRECT_SMALL_K_MAX, x86_avx2::has_avx2_fma};
+    use linearspan_core::{Mat, MatMut, MatRef, Par, Workspace};
+
+    fn assert_same_bits(got: &[f64], expected: &[f64]) {
+        assert_eq!(got.len(), expected.len());
+        for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
+            if e.is_nan() {
+                assert!(g.is_nan(), "offset {i}: expected NaN, got {g}");
+            } else {
+                assert_eq!(g.to_bits(), e.to_bits(), "offset {i}: {g} != {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_gemm_matches_ordered_fma_with_strides_tails_and_extremes() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut ws = Workspace::new();
+        let mut scalar_ws = Workspace::new();
+        let depth = DIRECT_SMALL_K_MAX;
+        // (m, n, k, leading dimension of A and C, B row stride, B column stride).
+        // Include packed and padded columns, transposes, two non-unit strides,
+        // a broadcast row, and all possible counts of trailing columns.
+        for (m, n, k, ld, rs, cs) in [
+            (8, 7, 1, 8, usize::MAX, 1),
+            (16, 9, 5, 16, 1, 5),
+            (24, 12, depth, 24, 1, depth),
+            (15, 6, 7, 19, 9, 1),
+            (23, 7, 4, 25, 2, 11),
+            (9, 5, 3, 11, 0, 2),
+        ] {
+            let mut a = vec![f64::NAN; 1 + ld * k];
+            let mut b = vec![f64::NAN; 2 + (k - 1) * rs + (n - 1) * cs];
+            for p in 0..k {
+                for i in 0..m {
+                    a[1 + p * ld + i] = ((i * 19 + p * 17) % 31) as f64 / 13.0 - 1.0;
+                }
+                for j in 0..n {
+                    b[1 + p * rs + j * cs] = ((j * 7 + p * 3) % 13) as f64 / 7.0 - 0.5;
+                }
+            }
+            a[1..7].copy_from_slice(&[
+                -0.0,
+                f64::from_bits(1),
+                f64::MAX,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ]);
+            let a = MatRef::from_strided_slice(&a[1..], m, k, 1, ld).unwrap();
+            let b = MatRef::from_strided_slice(&b[1..], k, n, rs, cs).unwrap();
+            for (alpha, beta) in [(1.0, -0.0), (-0.7, 1.0), (1.2, -0.3)] {
+                let mut got = vec![123.0; 2 + ld * n];
+                for j in 0..n {
+                    got[1 + j * ld..1 + j * ld + m].fill(if beta == 0.0 { f64::NAN } else { 0.43 });
+                }
+                let mut expected = got.clone();
+                let c = MatMut::from_strided_slice_mut(&mut got[1..], m, n, 1, ld).unwrap();
+                let oracle =
+                    MatMut::from_strided_slice_mut(&mut expected[1..], m, n, 1, ld).unwrap();
+                gemm_into(beta, c, alpha, a, b, Par::Seq, &mut ws).unwrap();
+                gemm_scalar_into(beta, oracle, alpha, a, b, Par::Seq, &mut scalar_ws).unwrap();
+                // Compare the whole backing store, including unaligned guards and padding.
+                assert_same_bits(&got, &expected);
+                assert_eq!(ws.capacity_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_syrk_matches_scalar_and_preserves_upper_triangle() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let (n, k) = (19, 11);
+        let a = Mat::from_fn(n + 2, k, |i, j| ((17 * i + j) % 31) as f64 / 11.0 - 1.0);
+        let a = a.as_ref().subrows(1, n).unwrap();
+        let mut got = Mat::from_fn(n, n, |i, j| (n * i + j) as f64 / 17.0);
+        let mut expected = got.clone();
+        let mut ws = Workspace::new();
+        syrk_lower_into(-0.3, got.as_mut(), 1.1, a, Par::Seq, &mut ws).unwrap();
+        assert_eq!(ws.capacity_bytes(), 0);
+        syrk_lower_scalar_into(-0.3, expected.as_mut(), 1.1, a, Par::Seq, &mut ws).unwrap();
+        assert_same_bits(
+            got.as_ref().as_storage_slice(),
+            expected.as_ref().as_storage_slice(),
+        );
+    }
 }
