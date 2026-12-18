@@ -45,8 +45,7 @@ pub(crate) const DIRECT_SMALL_DIM_MAX: usize = 32;
 /// Maximum inner reduction dimension `k` for zero-pack direct register-tiled small GEMM / SYRK.
 pub(crate) const DIRECT_SMALL_K_MAX: usize = MICRO_KC;
 
-/// Minimum FMA count per worker for a full-depth panel. Keep the
-/// larger wake-up allowance below for shallow and triangular updates.
+/// Minimum FMA count per worker for a full-depth rectangular panel.
 #[cfg(all(feature = "rayon", not(miri)))]
 const MIN_PAR_SLAB_FMAS: u128 = 420_000;
 #[cfg(all(feature = "rayon", miri))]
@@ -214,6 +213,33 @@ pub(crate) fn resolve_blis_par_slabs(
     par: Par,
     split_dim: usize,
 ) -> usize {
+    let min_work = if !cfg!(miri) && (symmetric_lower || k < 96) {
+        1_600_000
+    } else {
+        MIN_PAR_SLAB_FMAS
+    };
+    resolve_slab_count(m, n, k, symmetric_lower, par, split_dim, min_work)
+}
+
+#[cfg(feature = "rayon")]
+pub(crate) fn resolve_lower_slabs(n: usize, k: usize, par: Par, split_dim: usize) -> usize {
+    // A lower-only update counts just its active cells. Balanced cuts
+    // make the shallow steps between Cholesky panels worth parallelizing.
+    // Keep the threshold independent of k for a monotone scratch bound.
+    let min_work = if cfg!(miri) { 1 } else { 320_000 };
+    resolve_slab_count(n, n, k, true, par, split_dim, min_work)
+}
+
+#[cfg(feature = "rayon")]
+fn resolve_slab_count(
+    m: usize,
+    n: usize,
+    k: usize,
+    symmetric_lower: bool,
+    par: Par,
+    split_dim: usize,
+    per_worker: u128,
+) -> usize {
     if split_dim < 2 * MIN_PAR_SLAB_WIDTH
         || matches!(par, Par::Seq | Par::Threads(0 | 1))
         || in_outer_rayon_worker()
@@ -226,13 +252,6 @@ pub(crate) fn resolve_blis_par_slabs(
         (m as u128)
             .saturating_mul(n as u128)
             .saturating_mul(k as u128)
-    };
-    // Panel updates interleave serial solves with parallel work, so workers
-    // may have gone idle between calls. Budget extra work for waking them.
-    let per_worker = if !cfg!(miri) && (symmetric_lower || k < 96) {
-        1_600_000
-    } else {
-        MIN_PAR_SLAB_FMAS
     };
     let max_by_work = (work_fmas / per_worker).min(MAX_PAR_SLABS as u128) as usize;
     if max_by_work <= 1 {
@@ -356,7 +375,11 @@ pub(crate) fn run_symmetric_lower_packed(
         } else {
             0
         };
-        let num_slabs = resolve_blis_par_slabs(n, n, k, true, par, split_dim);
+        let num_slabs = if mirror_upper {
+            resolve_blis_par_slabs(n, n, k, true, par, split_dim)
+        } else {
+            resolve_lower_slabs(n, k, par, split_dim)
+        };
         if num_slabs > 1 {
             let per_slab = blis_single_slab_scratch_elems(n, n, k);
             let frame = ws.packing_frame(per_slab * num_slabs)?;

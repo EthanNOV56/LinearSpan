@@ -17,6 +17,22 @@ use linearspan_core::{MatMut, MatRef};
 use super::x86_avx2::has_avx2_fma;
 use super::x86_avx2_direct::{loadu_pd4, storeu_pd4};
 
+#[target_feature(enable = "avx2,fma")]
+fn run_fma<R>(kernel: impl FnOnce() -> R) -> R {
+    kernel()
+}
+
+#[inline]
+pub(crate) fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
+    if !has_avx2_fma() {
+        return kernel();
+    }
+    // SAFETY: Both target features are present. The only argument is a safe
+    // FnOnce moved by value. No pointer access, alignment, bounds or aliasing
+    // preconditions are introduced by calling it.
+    unsafe { run_fma(kernel) }
+}
+
 /// Infinity and every NaN have all eleven exponent bits set. Integer
 /// comparisons keep signaling NaNs out of floating-point arithmetic.
 #[inline]

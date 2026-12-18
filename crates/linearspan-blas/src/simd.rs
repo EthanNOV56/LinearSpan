@@ -16,6 +16,10 @@ mod x86_avx2_blas12;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod x86_avx2_direct;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2::try_trsm_panel;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2_blas12::with_fma;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_blas12::{try_gemv_avx2, try_ger_avx2, try_symv_lower_avx2};
 
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
@@ -23,6 +27,10 @@ use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 use crate::blas3::{
     gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into, syrk_scalar_into,
 };
+
+/// The right-side triangular panel fits its 6-column coefficient strips
+/// on the stack up to this order.
+pub(crate) const TRSM_PANEL_MAX: usize = 64;
 
 /// A positive result certifies finite active entries. An unsupported layout
 /// or CPU falls through to the canonical validator.
@@ -54,7 +62,11 @@ pub(crate) fn simd_scratch_elems(m: usize, n: usize, k: usize, par: Par, symmetr
             return 0;
         }
         #[cfg(feature = "rayon")]
-        let count = packing::resolve_blis_par_slabs(m, n, k, symmetric, par, m.max(n));
+        let count = if symmetric {
+            packing::resolve_lower_slabs(n, k, par, n)
+        } else {
+            packing::resolve_blis_par_slabs(m, n, k, false, par, m.max(n))
+        };
         #[cfg(not(feature = "rayon"))]
         let count = {
             let _ = par;

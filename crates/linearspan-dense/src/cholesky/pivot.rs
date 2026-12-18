@@ -4,7 +4,44 @@
 
 use linearspan_core::{Error, MatMut, MatRef, Result, minor::PivotProbe};
 
+/// Transpose one triangle in eight-column strips, reading a short
+/// strided segment and writing a complete contiguous cache line.
+/// The transpose of a row-major input uses the opposite triangle.
+fn mirror_columns<const LOWER: bool>(a: &mut MatMut<'_, f64>) -> Option<()> {
+    const WIDTH: usize = 8;
+    let n = a.nrows();
+    let full = n / WIDTH * WIDTH;
+    for start in (0..full).step_by(WIDTH) {
+        let end = start + WIDTH;
+        let outside = if LOWER { end..n } else { 0..start };
+        for col in outside {
+            let values: [f64; WIDTH] = std::array::from_fn(|r| a[(col, start + r)]);
+            a.col_slice_mut(start, col, WIDTH)?.copy_from_slice(&values);
+        }
+        for row in start..end {
+            let columns = if LOWER { row + 1..end } else { start..row };
+            for col in columns {
+                a[(row, col)] = a[(col, row)];
+            }
+        }
+    }
+    for row in full..n {
+        let columns = if LOWER { row + 1..n } else { 0..row };
+        for col in columns {
+            a[(row, col)] = a[(col, row)];
+        }
+    }
+    Some(())
+}
+
 pub(super) fn mirror_original(a: &mut MatMut<'_, f64>) {
+    if a.is_col_major() && mirror_columns::<true>(a).is_some() {
+        return;
+    }
+    if a.is_row_major() && mirror_columns::<false>(&mut a.reborrow_mut().transpose_mut()).is_some()
+    {
+        return;
+    }
     // Square tiles keep the two sides of the transpose in cache. Only
     // values from the lower triangle are ever read.
     let n = a.nrows();

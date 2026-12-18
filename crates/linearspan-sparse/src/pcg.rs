@@ -1,13 +1,13 @@
 //! Jacobi-preconditioned Conjugate Gradient (PCG) solver for symmetric positive definite
 //! sparse CSC linear systems.
 
-use linearspan_blas::dot;
+use linearspan_blas::{axpy, blas1::with_fma, dot};
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result, Workspace, exact_pow2_scale, l2_norm};
 
 use crate::csc::{CscMat, CscView};
 use crate::equilibration::{checked_scale, checked_solution, common_shift};
-use crate::spmv::spmv_csc_into;
+use crate::spmv::gather_csc;
 use crate::validate_finite_slice;
 
 const EXTREME_HI: f64 = 1e100;
@@ -286,6 +286,13 @@ impl Inner {
         Ok(Self(dot(x, y)?, 0))
     }
 
+    fn positive_rz(self) -> Result<Self> {
+        if !self.0.is_finite() || self.0 <= 0.0 {
+            return Err(unstable("PCG invalid preconditioned inner product"));
+        }
+        Ok(self)
+    }
+
     #[inline]
     fn ratio<const EQ: bool>(self, den: Self) -> f64 {
         let q = self.0 / den.0;
@@ -295,6 +302,48 @@ impl Inner {
             q
         }
     }
+}
+
+// In ordinary coordinates Ap dies after r -= alpha Ap. Write z = D^-1 r
+// in its place and compute both rᵀr and rᵀz in one pass. Keep exactly the
+// four-lane reduction and separate tail of the BLAS dot kernel. The first
+// value only screens for convergence, the second drives the recurrence.
+fn update_residual(
+    neg_alpha: f64,
+    residual: &mut [f64],
+    product: &mut [f64],
+    inv_diag: &[f64],
+) -> (f64, Inner) {
+    with_fma(
+        #[inline(always)]
+        || {
+            let mut rr = [0.0; 4];
+            let mut rz = [0.0; 4];
+            let (rows, r_tail) = residual.as_chunks_mut::<4>();
+            let (products, ap_tail) = product.as_chunks_mut::<4>();
+            let (weights, d_tail) = inv_diag.as_chunks::<4>();
+            for ((r, ap), d) in rows.iter_mut().zip(products).zip(weights) {
+                for j in 0..4 {
+                    let v = neg_alpha.mul_add(ap[j], r[j]);
+                    let z = v * d[j];
+                    r[j] = v;
+                    ap[j] = z;
+                    rr[j] = v.mul_add(v, rr[j]);
+                    rz[j] = v.mul_add(z, rz[j]);
+                }
+            }
+            let mut rr_tail = 0.0;
+            let mut rz_tail = 0.0;
+            for ((r, ap), &d) in r_tail.iter_mut().zip(ap_tail).zip(d_tail) {
+                *r = neg_alpha.mul_add(*ap, *r);
+                *ap = *r * d;
+                rr_tail = r.mul_add(*r, rr_tail);
+                rz_tail = r.mul_add(*ap, rz_tail);
+            }
+            let sum = |v: [f64; 4]| (v[0] + v[1]) + (v[2] + v[3]);
+            (sum(rr) + rr_tail, Inner(sum(rz) + rz_tail, 0))
+        },
+    )
 }
 
 struct Coordinates<'a> {
@@ -314,7 +363,11 @@ struct Coordinates<'a> {
 impl Coordinates<'_> {
     fn mul<const EQ: bool>(&self, x: &[f64], y: &mut [f64]) -> Result<()> {
         if !EQ {
-            return spmv_csc_into(self.a, x, y);
+            // Both triangles were checked exactly at entry. Gathering the
+            // matching column preserves the order of the former row updates.
+            // The next curvature or residual check catches non-finite products.
+            gather_csc(self.a, x, y);
+            return Ok(());
         }
         validate_finite_slice(x, "PCG working vector")?;
         y.fill(0.0);
@@ -446,19 +499,15 @@ impl Coordinates<'_> {
         for ((zi, &d), &ri) in z.iter_mut().zip(self.jacobi.iter()).zip(r) {
             *zi = if EQ { ri / d } else { d * ri };
         }
-        let rz = Inner::of::<EQ>(r, z)?;
-        if !rz.0.is_finite() || rz.0 <= 0.0 {
-            return Err(unstable("PCG invalid preconditioned inner product"));
-        }
-        Ok(rz)
+        Inner::of::<EQ>(r, z)?.positive_rz()
     }
 
-    fn iterate<const EQ: bool>(
+    fn iterate<'a, const EQ: bool>(
         &self,
         x: &mut [f64],
         r: &mut [f64],
-        p: &mut [f64],
-        ap: &mut [f64],
+        mut p: &'a mut [f64],
+        mut ap: &'a mut [f64],
     ) -> Result<usize> {
         let mut norm = if x.iter().all(|v| *v == 0.0) {
             Inner(self.norm_b, 0)
@@ -492,13 +541,23 @@ impl Coordinates<'_> {
             if !alpha.is_finite() || alpha <= 0.0 {
                 return Err(unstable("PCG invalid step"));
             }
-            for (((xi, ri), &pi), &api) in
-                x.iter_mut().zip(r.iter_mut()).zip(p.iter()).zip(ap.iter())
-            {
-                *xi = alpha.mul_add(pi, *xi);
-                *ri = (-alpha).mul_add(api, *ri);
-            }
-            norm = self.norm::<EQ>(r, ap);
+            axpy(alpha, p, x)?;
+            let mut next = Inner(0.0, 0);
+            norm = if EQ {
+                axpy(-alpha, ap, r)?;
+                self.norm::<true>(r, ap)
+            } else {
+                let (square, rho) = update_residual(-alpha, r, ap, self.jacobi);
+                next = rho;
+                // Use the scaled, compensated norm near the stopping boundary
+                // and whenever squaring may have lost the residual's scale.
+                let estimate = square.sqrt();
+                if square.is_normal() && estimate > 2.0 * (self.tol * self.norm_b) {
+                    Inner(estimate, 0)
+                } else {
+                    self.norm::<false>(r, ap)
+                }
+            };
             if !norm.0.is_finite() {
                 return Err(unstable("PCG invalid recursive residual norm"));
             }
@@ -520,15 +579,20 @@ impl Coordinates<'_> {
                 rz = self.precondition::<EQ>(r, p)?;
                 continue;
             }
-            // A p is dead after both updates, use the same vector for z.
-            let next = self.precondition::<EQ>(r, ap)?;
+            // A zero preconditioned inner product at exact convergence
+            // is valid. Check it only when another step is actually needed.
+            if EQ {
+                next = self.precondition::<true>(r, ap)?;
+            } else {
+                next = next.positive_rz()?;
+            }
             let beta = next.ratio::<EQ>(rz);
             if !beta.is_finite() {
                 return Err(unstable("PCG non-finite direction update"));
             }
-            for (pi, &zi) in p.iter_mut().zip(ap.iter()) {
-                *pi = beta.mul_add(*pi, zi);
-            }
+            // Ap now holds z. Form p_new = z + beta p and exchange roles.
+            axpy(beta, p, ap)?;
+            std::mem::swap(&mut p, &mut ap);
             rz = next;
         }
         let rel_res = norm.ratio::<EQ>(Inner(self.norm_b, 0));
@@ -601,6 +665,50 @@ mod tests {
             }
         }
         CscMat::from_triplets(n, n, &triplets).unwrap()
+    }
+
+    #[test]
+    fn fused_update_preserves_each_fma_and_blas_reduction() {
+        let e = f64::EPSILON;
+        let tiny = f64::from_bits(1);
+        let inputs = [
+            (-1.0, 1.0 - e, 1.0),
+            (tiny, -tiny, 2.0),
+            (-0.0, -0.0, 1.0),
+            (1e90, -1e60, 0.1),
+            (-1e-100, 2e-99, 0.75),
+            (0.375, 13.25, 2.75),
+            (1e-6, -3e-3, 0.125),
+        ];
+        for n in 0..=67 {
+            let mut r = vec![7.0; n + 2];
+            let mut ap = vec![11.0; n + 2];
+            let mut d = Vec::new();
+            let mut reference = Vec::new();
+            let mut z = Vec::new();
+            let step = 1.0 + e;
+            for (i, &(ri, ai, di)) in inputs.iter().cycle().take(n).enumerate() {
+                r[i + 1] = ri;
+                ap[i + 1] = ai;
+                d.push(di);
+                let v = step.mul_add(ai, ri);
+                reference.push(v);
+                z.push(di * v);
+            }
+            let (square, rho) = super::update_residual(step, &mut r[1..=n], &mut ap[1..=n], &d);
+            let bits = |x: &[f64]| x.iter().copied().map(f64::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(&r[1..=n]), bits(&reference));
+            assert_eq!(bits(&ap[1..=n]), bits(&z));
+            assert_eq!(
+                square.to_bits(),
+                super::dot(&reference, &reference).unwrap().to_bits()
+            );
+            assert_eq!(
+                rho.0.to_bits(),
+                super::dot(&reference, &z).unwrap().to_bits()
+            );
+            assert_eq!((r[0], r[n + 1], ap[0], ap[n + 1]), (7., 7., 11., 11.));
+        }
     }
 
     #[test]

@@ -386,8 +386,26 @@ pub fn trsm_upper_t_left_in_place<'exec>(
         .run(|par| trsm_lower_left_impl(u.transpose(), false, b, par, ws))
 }
 
+/// Finish the bottom and right fringes of a panel. With no vector tiles
+/// this is the complete scalar oracle, including for general strides.
+#[inline]
+fn solve_right_panel(l: MatRef<'_, f64>, mut b: MatMut<'_, f64>, (rows, cols): (usize, usize)) {
+    for j in 0..b.ncols() {
+        let first = if j < cols { rows } else { 0 };
+        for i in first..b.nrows() {
+            let mut x = b[(i, j)];
+            for p in 0..j {
+                x = (-l[(j, p)]).mul_add(b[(i, p)], x);
+            }
+            b[(i, j)] = x / l[(j, j)];
+        }
+    }
+}
+
 /// Solve the right-side transposed lower-triangular system $X L^\top = B$ in place
-/// (overwriting `b` with $X$) via the zero-copy transpose equivalence $L X^\top = B^\top$.
+/// (overwriting `b` with $X$). Orders through 64 use a direct, scratch-free
+/// solve with ordered fused subtractions. Larger problems use the zero-copy
+/// transpose equivalence $L X^\top = B^\top$ and blocked left solves.
 ///
 /// Performs strictly `0` heap allocations after [`Workspace`] warm-up. Used directly by
 /// right-looking blocked Cholesky factorizations.
@@ -404,6 +422,18 @@ pub fn trsm_lower_t_right_in_place<'exec>(
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_right(l, b.as_ref(), "trsm_lower_t_right")?;
+    if b.ncols() <= crate::simd::TRSM_PANEL_MAX {
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let (b, solved) = {
+            let mut b = b;
+            let solved = crate::simd::try_trsm_panel(l, b.reborrow_mut())?;
+            (b, solved)
+        };
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+        let solved = (0, 0);
+        solve_right_panel(l, b, solved);
+        return Ok(());
+    }
     par.into()
         .run(|par| trsm_lower_left_impl(l, false, b.transpose_mut(), par, ws))
 }
@@ -440,6 +470,92 @@ mod tests {
         trsm_upper_t_left_in_place,
     };
     use crate::blas3::gemm;
+
+    #[test]
+    fn right_panel_matches_ordered_subtractions_on_padded_and_special_inputs() {
+        use linearspan_core::MatMut;
+        let cases: &[(usize, usize)] = if cfg!(miri) {
+            &[(8, 6), (9, 13)]
+        } else {
+            &[
+                (0, 7),
+                (1, 6),
+                (7, 5),
+                (8, 6),
+                (9, 13),
+                (15, 17),
+                (16, 18),
+                (33, 48),
+                (65, 64),
+            ]
+        };
+        let sentinel = f64::from_bits(f64::NAN.to_bits() + 71);
+        let tiny = f64::from_bits(1);
+        let special = [
+            0.,
+            -0.,
+            tiny,
+            -tiny,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for &(rows, width) in cases {
+            for extreme in [false, true] {
+                let l = Mat::from_fn_row_major(width, width, |i, j| {
+                    if i < j {
+                        f64::NAN
+                    } else if i == j {
+                        if extreme && i == 0 {
+                            tiny
+                        } else {
+                            1.25 + i as f64 / 7.0
+                        }
+                    } else {
+                        (((i * 7 + j * 17) % 31) as f64 - 15.) / 103.
+                    }
+                });
+                let mut reference = Mat::from_fn_row_major(rows, width, |i, j| {
+                    if extreme {
+                        special[(i + 3 * j) % special.len()]
+                    } else {
+                        ((i * 37 + j * 101) % 157) as f64 / 67. - 1.
+                    }
+                });
+                let ld = rows + 3;
+                let mut buf = vec![sentinel; 1 + ld * width];
+                for j in 0..width {
+                    for i in 0..rows {
+                        buf[1 + j * ld + i] = reference[(i, j)];
+                    }
+                }
+                super::solve_right_panel(l.as_ref(), reference.as_mut(), (0, 0));
+                let b = MatMut::from_strided_slice_mut(&mut buf[1..], rows, width, 1, ld).unwrap();
+                let mut ws = Workspace::new();
+                trsm_lower_t_right_in_place(l.as_ref(), b, Par::Threads(4), &mut ws).unwrap();
+                assert_eq!(ws.capacity_bytes(), 0);
+                assert_eq!(buf[0].to_bits(), sentinel.to_bits());
+                for (j, col) in buf[1..].chunks_exact(ld).enumerate() {
+                    for (i, &got) in col[..rows].iter().enumerate() {
+                        let expected = reference[(i, j)];
+                        assert!(
+                            got.to_bits() == expected.to_bits()
+                                || (got.is_nan() && expected.is_nan()),
+                            "rows={rows} width={width} at ({i},{j}): {got} vs {expected}"
+                        );
+                    }
+                    assert!(
+                        col[rows..]
+                            .iter()
+                            .all(|v| v.to_bits() == sentinel.to_bits())
+                    );
+                }
+            }
+        }
+    }
 
     fn assert_mat_close(a: MatRef<'_, f64>, b: MatRef<'_, f64>, tol: f64) {
         assert_eq!(a.shape(), b.shape());

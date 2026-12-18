@@ -3,11 +3,12 @@
 //!
 //! - Small matrices ($n \le 32$) take an unblocked cache-friendly fast path with zero scratch
 //!   overhead.
-//! - Larger matrices ($n > 32$) use right-looking blocked Cholesky (`nb = 48`). Column-major
-//!   panels fuse the triangular solve with factorization using [`linearspan_blas::gemv_into`].
-//!   All layouts update the Schur complement with
+//! - Larger matrices ($n > 32$) use right-looking blocked Cholesky (`nb = 48`). Tall
+//!   panels solve against a small diagonal block with
+//!   [`linearspan_blas::trsm_lower_t_right_in_place`]. All layouts update the Schur complement with
 //!   [`linearspan_blas::blas3::syrk_lower_into_with_frame`]. A triangular
-//!   condition probe screens for pivots sensitive to earlier rounding.
+//!   condition probe screens for pivots sensitive to earlier rounding unless
+//!   strict diagonal dominance has already certified positive definiteness.
 //!   Disputed columns use the original entries, including their off-diagonals.
 //! - All routines read strictly the lower triangle ($i \ge j$), validate finiteness up front
 //!   before mutating caller buffers, fail closed with [`Error::NotPositiveDefinite`] on any
@@ -31,6 +32,7 @@ use crate::{
     validate_non_empty_square_mat,
 };
 
+mod panel;
 mod pivot;
 #[cfg(test)]
 mod pivot_tests;
@@ -56,6 +58,15 @@ fn validate_cholesky_lower(a: MatRef<'_, f64>) -> Result<()> {
             let base = j * ld;
             let col = &data[base + j..base + n];
             if !col.iter().fold(true, |ok, v| ok & v.is_finite()) {
+                return validate_finite_lower_mat_named("a", a);
+            }
+        }
+        return Ok(());
+    }
+    if let Some((data, ld)) = a.try_strided_row_major() {
+        for i in 0..n {
+            let row = &data[i * ld..=i * ld + i];
+            if !row.iter().fold(true, |ok, v| ok & v.is_finite()) {
                 return validate_finite_lower_mat_named("a", a);
             }
         }
@@ -198,6 +209,18 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
 #[inline]
 fn zero_strict_upper(a: &mut MatMut<'_, f64>) {
     let n = a.nrows();
+    if a.is_row_major() && !a.is_col_major() {
+        for i in 0..n {
+            if let Some(upper) = a.row_slice_mut(i, i + 1, n - i - 1) {
+                upper.fill(0.0);
+            } else {
+                for j in i + 1..n {
+                    a[(i, j)] = 0.0;
+                }
+            }
+        }
+        return;
+    }
     for j in 1..n {
         if let Some(upper) = a.col_slice_mut(0, j, j) {
             upper.fill(0.0);
@@ -224,11 +247,12 @@ fn cholesky_blocked_in_place(
         let sub = a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?;
         if sub.is_col_major() {
             let (mut panel, trail) = sub.split_at_col_mut(kb)?;
-            cholesky_unblocked_in_place(panel.reborrow_mut(), k)?;
+            panel::factor_panel(panel.reborrow_mut(), k)?;
             if rem > 0 {
                 let l21 = panel.as_ref().subrows(kb, rem)?;
                 let a22 = trail.subrows_mut(kb, rem)?;
-                syrk_lower_into_with_frame(1.0, a22, -1.0, l21, par, scratch.reborrow())?;
+                syrk_lower_into_with_frame(1.0, a22, -1.0, l21, par, scratch.reborrow())
+                    .map_err(|e| panel::update_error(e, k, rem))?;
             }
         } else {
             // A general strided panel may overlap the trailing matrix's
@@ -241,7 +265,7 @@ fn cholesky_blocked_in_place(
                     panel[(i, j)] = sub[(i, j)];
                 }
             }
-            let result = cholesky_unblocked_in_place(panel.reborrow_mut(), k);
+            let result = panel::factor_panel(panel.reborrow_mut(), k);
             for j in 0..kb {
                 for i in j..(n - k) {
                     sub[(i, j)] = panel[(i, j)];
@@ -251,7 +275,8 @@ fn cholesky_blocked_in_place(
             if rem > 0 {
                 let a22 = sub.submatrix_mut(kb, kb, rem, rem)?;
                 let l21 = panel.as_ref().subrows(kb, rem)?;
-                syrk_lower_into_with_frame(1.0, a22, -1.0, l21, par, frame)?;
+                syrk_lower_into_with_frame(1.0, a22, -1.0, l21, par, frame)
+                    .map_err(|e| panel::update_error(e, k, rem))?;
             }
         }
         k += kb;
@@ -292,24 +317,46 @@ impl Cholesky {
     /// failure.
     pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
         let n = validate_non_empty_square_mat("Cholesky::factor", a)?;
-        validate_cholesky_lower(a)?;
-
-        let mut l = Mat::<f64>::try_zeros(n, n)?;
-        if let (Some((src, ld)), Some(dst)) =
-            (a.try_strided_col_major(), l.try_as_col_major_slice_mut())
-        {
+        let mut l = if let Some((src, ld)) = a.try_strided_col_major() {
+            // Unit-stride columns cannot be repeated. Copy only active
+            // entries and check each one while writing the private factor.
+            let mut l = match Mat::<f64>::try_zeros(n, n) {
+                Ok(mat) => mat,
+                Err(err) => {
+                    validate_cholesky_lower(a)?;
+                    return Err(err);
+                }
+            };
+            let dst = l
+                .try_as_col_major_slice_mut()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "expected a column-major Cholesky output".to_owned(),
+                })?;
             for (j, col) in dst.chunks_exact_mut(n).enumerate() {
-                col[j..].copy_from_slice(&src[j * ld + j..j * ld + n]);
+                let mut valid = true;
+                for (slot, &x) in col[j..].iter_mut().zip(&src[j * ld + j..j * ld + n]) {
+                    valid &= x.is_finite();
+                    *slot = x;
+                }
+                if !valid {
+                    validate_finite_lower_mat_named("a", a)?;
+                }
             }
+            l
         } else {
+            // General read-only views can have an overflowing logical
+            // size despite a short backing slice. Check before allocating.
+            validate_cholesky_lower(a)?;
+            let mut l = Mat::<f64>::try_zeros(n, n)?;
             for j in 0..n {
                 for i in j..n {
                     l[(i, j)] = a[(i, j)];
                 }
             }
-        }
+            l
+        };
         let mut ws = Workspace::new();
-        Self::factor_in_place_validated(l.as_mut(), Some(a), par, &mut ws)?;
+        Self::factor_in_place_validated(l.as_mut(), Some(a), false, par, &mut ws)?;
         Ok(Self { l })
     }
 
@@ -334,16 +381,22 @@ impl Cholesky {
     ) -> Result<()> {
         validate_non_empty_square_mat("Cholesky::factor_in_place", a.as_ref())?;
         validate_cholesky_lower(a.as_ref())?;
-        // This also gives the row-major case a contiguous column-major view.
-        pivot::mirror_original(&mut a);
         let transposed = a.is_row_major() && !a.is_col_major();
         par.into().run(|par| {
             if transposed {
-                Self::factor_in_place_validated(a.reborrow_mut().transpose_mut(), None, par, ws)?;
+                // Give the row-major case a contiguous column-major view.
+                pivot::mirror_original(&mut a);
+                Self::factor_in_place_validated(
+                    a.reborrow_mut().transpose_mut(),
+                    None,
+                    true,
+                    par,
+                    ws,
+                )?;
                 let mut t = a.reborrow_mut().transpose_mut();
                 pivot::mirror_original(&mut t);
             } else {
-                Self::factor_in_place_validated(a.reborrow_mut(), None, par, ws)?;
+                Self::factor_in_place_validated(a.reborrow_mut(), None, false, par, ws)?;
             }
             zero_strict_upper(&mut a);
             Ok(())
@@ -353,17 +406,32 @@ impl Cholesky {
     fn factor_in_place_validated(
         mut a: MatMut<'_, f64>,
         original: Option<MatRef<'_, f64>>,
+        mirrored: bool,
         par: Par,
         ws: &mut Workspace,
     ) -> Result<()> {
         let n = a.nrows();
+        let save = original.is_none() && !mirrored;
         if n <= CHOL_SMALL_THRESHOLD {
+            if save {
+                pivot::mirror_original(&mut a);
+            }
             let mut work = [0.0; 3 * CHOL_SMALL_THRESHOLD];
             let (diag, sums) = work[..3 * n].split_at_mut(n);
             pivot::save_diagonal(a.as_ref(), diag);
             let result = cholesky_unblocked_in_place(a.reborrow_mut(), 0);
             return pivot::check(a, original, diag, sums, result);
         }
+        // The whole factorization determines the automatic budget.
+        // A shallow rank update alone may miss the rectangular GEMM
+        // threshold. Short factors need only sequential packing space.
+        let par = if n <= 3 * CHOL_NB {
+            Par::Seq
+        } else if par == Par::Auto {
+            Par::Threads(auto_factor_par(n, n).partition_budget())
+        } else {
+            par
+        };
         let vectors = Workspace::bytes_for::<f64>(3 * n)?;
         let packing = syrk_lower_workspace_bytes(n.saturating_sub(CHOL_NB), CHOL_NB, par)?;
         let panel = if a.is_col_major() {
@@ -380,6 +448,12 @@ impl Cholesky {
             })?;
         let (work, scratch) = ws.try_scope(bytes)?.try_alloc::<f64>(3 * n)?;
         let (diag, sums) = work.split_at_mut(n);
+        if save {
+            if panel::dominant(a.as_ref(), diag) {
+                return cholesky_blocked_in_place(a, par, scratch);
+            }
+            pivot::mirror_original(&mut a);
+        }
         pivot::save_diagonal(a.as_ref(), diag);
         let result = cholesky_blocked_in_place(a.reborrow_mut(), par, scratch);
         pivot::check(a, original, diag, sums, result)

@@ -4,6 +4,7 @@
 //! and input finiteness before mutating the output buffer, and reject non-finite overflow
 //! with [`Error::NumericalInstability`].
 
+use linearspan_blas::blas1::with_fma;
 use linearspan_core::{Error, Float, MatMut, MatRef, Result, validate_finite_mat_named};
 
 use crate::csc::CscView;
@@ -19,6 +20,65 @@ fn verify_finite_output(values: &[f64], context: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// One ordered FMA chain per output for CSC transpose and CSR. Both views
+// validate that indices fit usize and the input dimension. A CSR row slice
+// retains the absolute pointer at its first row, so subtract it exactly once.
+fn gather<T: Float, I: Copy>(
+    ptr: &[usize],
+    indices: &[I],
+    values: &[T],
+    index: impl Fn(I) -> usize,
+    x: &[f64],
+    y: &mut [f64],
+) {
+    let base = ptr[0];
+    with_fma(
+        #[inline(always)]
+        || {
+            for (slot, pair) in y.iter_mut().zip(ptr.windows(2)) {
+                let range = pair[0] - base..pair[1] - base;
+                let mut acc = 0.0;
+                for (&v, &i) in values[range.clone()].iter().zip(&indices[range]) {
+                    acc = v.to_f64().mul_add(x[index(i)], acc);
+                }
+                *slot = acc;
+            }
+        },
+    );
+}
+
+// PCG checks dimensions once and checks curvature or the residual immediately
+// after applying the matrix. Its validated symmetric CSC also represents Aᵀ.
+pub(crate) fn gather_csc<T: Float>(a: CscView<'_, T>, x: &[f64], y: &mut [f64]) {
+    gather(a.col_ptr(), a.row_idx(), a.values(), |i| i, x, y);
+}
+
+fn scatter<T: Float, I: Copy>(
+    ptr: &[usize],
+    indices: &[I],
+    values: &[T],
+    index: impl Fn(I) -> usize,
+    x: &[f64],
+    y: &mut [f64],
+) {
+    y.fill(0.0);
+    let base = ptr[0];
+    with_fma(
+        #[inline(always)]
+        || {
+            for (&xj, pair) in x.iter().zip(ptr.windows(2)) {
+                if xj != 0.0 {
+                    let range = pair[0] - base..pair[1] - base;
+                    for (&v, &i) in values[range.clone()].iter().zip(&indices[range]) {
+                        let slot = &mut y[index(i)];
+                        *slot = v.to_f64().mul_add(xj, *slot);
+                    }
+                }
+            }
+        },
+    );
 }
 
 /// Compute `y = A * x` for a CSC sparse matrix view into a pre-allocated output slice.
@@ -47,21 +107,7 @@ pub fn spmv_csc_into<T: Float>(a: CscView<'_, T>, x: &[f64], y: &mut [f64]) -> R
         });
     }
     validate_finite_slice(x, "x")?;
-
-    y.fill(0.0);
-    for (col, &xj) in x.iter().enumerate() {
-        if xj == 0.0 {
-            continue;
-        }
-        if let Some((rows, vals)) = a.col_entries(col) {
-            for (&row, &val) in rows.iter().zip(vals.iter()) {
-                if let Some(slot) = y.get_mut(row) {
-                    *slot = val.to_f64().mul_add(xj, *slot);
-                }
-            }
-        }
-    }
-
+    scatter(a.col_ptr(), a.row_idx(), a.values(), |i| i, x, y);
     verify_finite_output(y, "spmv_csc")
 }
 
@@ -103,25 +149,8 @@ pub fn spmv_t_csc_into<T: Float>(a: CscView<'_, T>, x: &[f64], y: &mut [f64]) ->
         });
     }
     validate_finite_slice(x, "x")?;
-
-    for (col, y_slot) in y.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        if let Some((rows, vals)) = a.col_entries(col) {
-            for (&row, &val) in rows.iter().zip(vals.iter()) {
-                if let Some(&xr) = x.get(row) {
-                    acc = val.to_f64().mul_add(xr, acc);
-                }
-            }
-        }
-        if !acc.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("spmv_t_csc produced non-finite output at index {col}"),
-            });
-        }
-        *y_slot = acc;
-    }
-
-    Ok(())
+    gather_csc(a, x, y);
+    verify_finite_output(y, "spmv_t_csc")
 }
 
 /// Compute `y = A * x` for a CSR sparse matrix view into a pre-allocated output slice.
@@ -150,28 +179,8 @@ pub fn spmv_csr_into<T: Float>(a: CsrView<'_, T>, x: &[f64], y: &mut [f64]) -> R
         });
     }
     validate_finite_slice(x, "x")?;
-
-    for (row, y_slot) in y.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        if let Some((cols, vals)) = a.row_entries(row) {
-            for (&col, &val) in cols.iter().zip(vals.iter()) {
-                let col_usize = usize::try_from(col).map_err(|_| Error::InvalidInput {
-                    detail: format!("CSR column index {col} cannot be represented as usize"),
-                })?;
-                if let Some(&xc) = x.get(col_usize) {
-                    acc = val.to_f64().mul_add(xc, acc);
-                }
-            }
-        }
-        if !acc.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("spmv_csr produced non-finite output at index {row}"),
-            });
-        }
-        *y_slot = acc;
-    }
-
-    Ok(())
+    gather(a.indptr(), a.indices(), a.values(), |i| i as usize, x, y);
+    verify_finite_output(y, "spmv_csr")
 }
 
 /// Compute `y = A * x` for a CSR sparse matrix view, returning a newly allocated `Vec<f64>`.
@@ -212,24 +221,7 @@ pub fn spmv_t_csr_into<T: Float>(a: CsrView<'_, T>, x: &[f64], y: &mut [f64]) ->
         });
     }
     validate_finite_slice(x, "x")?;
-
-    y.fill(0.0);
-    for (row, &xi) in x.iter().enumerate() {
-        if xi == 0.0 {
-            continue;
-        }
-        if let Some((cols, vals)) = a.row_entries(row) {
-            for (&col, &val) in cols.iter().zip(vals.iter()) {
-                let col_usize = usize::try_from(col).map_err(|_| Error::InvalidInput {
-                    detail: format!("CSR column index {col} cannot be represented as usize"),
-                })?;
-                if let Some(slot) = y.get_mut(col_usize) {
-                    *slot = val.to_f64().mul_add(xi, *slot);
-                }
-            }
-        }
-    }
-
+    scatter(a.indptr(), a.indices(), a.values(), |i| i as usize, x, y);
     verify_finite_output(y, "spmv_t_csr")
 }
 
@@ -335,31 +327,37 @@ fn spmm_validated<T: Float>(
         return Ok(());
     }
     let n = b.ncols();
-    out.fill(0.0);
-    for row in 0..a.nrows() {
-        let (cols, vals) = a.row_entries(row).ok_or_else(|| Error::InvalidInput {
-            detail: "spmm_csr missing row".to_owned(),
-        })?;
-        if b.col_stride() == 1
-            && let Some(dst) = out.row_slice_mut(row, 0, n)
-        {
-            for (&col, &val) in cols.iter().zip(vals) {
-                // CsrStorage checked that every column fits usize and indexes B.
-                let src = b.row(col as usize)?.as_storage_slice();
-                let v = val.to_f64();
-                for (slot, &x) in dst.iter_mut().zip(src) {
-                    *slot = v.mul_add(x, *slot);
+    with_fma(
+        #[inline(always)]
+        || -> Result<()> {
+            out.fill(0.0);
+            for row in 0..a.nrows() {
+                let (cols, vals) = a.row_entries(row).ok_or_else(|| Error::InvalidInput {
+                    detail: "spmm_csr missing row".to_owned(),
+                })?;
+                if b.col_stride() == 1
+                    && let Some(dst) = out.row_slice_mut(row, 0, n)
+                {
+                    for (&col, &val) in cols.iter().zip(vals) {
+                        // CsrStorage checked that every column fits usize and indexes B.
+                        let src = b.row(col as usize)?.as_storage_slice();
+                        let v = val.to_f64();
+                        for (slot, &x) in dst.iter_mut().zip(src) {
+                            *slot = v.mul_add(x, *slot);
+                        }
+                    }
+                } else {
+                    for (&col, &val) in cols.iter().zip(vals) {
+                        let v = val.to_f64();
+                        for j in 0..n {
+                            out[(row, j)] = v.mul_add(b[(col as usize, j)], out[(row, j)]);
+                        }
+                    }
                 }
             }
-        } else {
-            for (&col, &val) in cols.iter().zip(vals) {
-                let v = val.to_f64();
-                for j in 0..n {
-                    out[(row, j)] = v.mul_add(b[(col as usize, j)], out[(row, j)]);
-                }
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
     if let Some(packed) = out.try_as_row_major_slice() {
         return verify_finite_output(packed, "spmm_csr");
     }
@@ -377,6 +375,50 @@ mod tests {
     use crate::csc::CscMat;
     use crate::csr::CsrMat;
     use linearspan_core::{Error, MatMut, MatRef};
+
+    #[test]
+    fn gather_and_scatter_keep_fma_order_for_rebased_rows_and_csc_columns() {
+        use crate::{CscView, CsrView};
+        let e = f64::EPSILON;
+        let tiny = f64::from_bits(1);
+        let values = [-1., 1. + e, tiny, -0., -1., 1. + e];
+        let csr = CsrView::new(4, 4, &[93, 95, 95, 97, 99], &[0, 1, 0, 3, 0, 1], &values).unwrap();
+        let csc = CscView::new(4, 4, &[0, 2, 2, 4, 6], &[0, 1, 0, 3, 0, 1], &values).unwrap();
+        let x = [1., 1. - e, 0.5, 1.];
+        let mut y = [f64::NAN; 6];
+        for transpose in [false, true] {
+            let mut expected = [0.; 4];
+            for i in 0..4 {
+                let (indices, vals) = csr.row_entries(i).unwrap();
+                for (&j, &v) in indices.iter().zip(vals) {
+                    let (k, l) = if transpose {
+                        (j as usize, i)
+                    } else {
+                        (i, j as usize)
+                    };
+                    expected[k] = v.mul_add(x[l], expected[k]);
+                }
+            }
+            for column_storage in [true, false] {
+                let slots = &mut y[1..5];
+                match (column_storage, transpose) {
+                    (true, false) => spmv_t_csc_into(csc, &x, slots),
+                    (true, true) => spmv_csc_into(csc, &x, slots),
+                    (false, false) => spmv_csr_into(csr, &x, slots),
+                    (false, true) => spmv_t_csr_into(csr, &x, slots),
+                }
+                .unwrap();
+                assert_eq!(
+                    std::array::from_fn::<_, 4, _>(|i| slots[i].to_bits()),
+                    expected.map(f64::to_bits)
+                );
+                assert!(y[0].is_nan() && y[5].is_nan());
+            }
+            if !transpose {
+                assert_eq!(expected[0], -e * e);
+            }
+        }
+    }
 
     #[test]
     fn spmv_and_transpose_match_dense_across_csr_and_csc() {

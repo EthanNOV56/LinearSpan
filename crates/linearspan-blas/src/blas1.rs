@@ -12,6 +12,26 @@ const TRANSPOSE_ROW_TILE: usize = 64;
 #[cfg(miri)]
 const TRANSPOSE_ROW_TILE: usize = 16;
 
+/// Internal dispatch for StatOxide's sparse products and Jacobi-PCG recurrences.
+///
+/// Run the safe kernel once. Inlining its `f64::mul_add` calls into a
+/// feature-checked body lets portable builds use hardware FMA without
+/// requiring target-specific code in solver crates. A closure that fails
+/// to inline still computes exactly the same result. Keep dispatch outside
+/// the entire loop and use `#[inline(always)]` on small kernel closures.
+#[doc(hidden)]
+#[inline]
+pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        crate::simd::with_fma(kernel)
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    {
+        kernel()
+    }
+}
+
 /// Compute the Euclidean inner product $\sum_i a_i b_i$ of two equal-length `f64` slices
 /// using 4-way fused multiply-add accumulation.
 ///
@@ -366,6 +386,46 @@ mod tests {
         axpy, dot, dot_f32, l1d_tile_row_stride, scal, transpose_tile_col_to_row,
         transpose_tile_col_to_row_widening, widen_f32_to_f64,
     };
+
+    #[test]
+    fn solver_dispatch_is_single_call_and_preserves_fused_rounding() {
+        let tiny = f64::from_bits(1);
+        let e = f64::EPSILON;
+        let triples = [
+            (1.0 + e, 1.0 - e, -1.0),
+            (tiny, 0.5, tiny),
+            (-0.0, 1.0, -0.0),
+            (0.0, -1.0, 0.0),
+            (f64::MAX, 2.0, -f64::MAX),
+            (f64::INFINITY, 0.0, 1.0),
+            (f64::NEG_INFINITY, 1.5, 1.0),
+            (f64::NAN, 1.0, 0.0),
+        ];
+        let mut calls = 0;
+        let mut out = [13.0; 21];
+        for n in 0..20 {
+            let seen = super::with_fma(
+                #[inline(always)]
+                || {
+                    calls += 1;
+                    for (slot, &(a, b, c)) in out[1..=n].iter_mut().zip(triples.iter().cycle()) {
+                        *slot = a.mul_add(b, c);
+                    }
+                    &out[1..=n]
+                },
+            );
+            for (&actual, &(a, b, c)) in seen.iter().zip(triples.iter().cycle()) {
+                let expected = a.mul_add(b, c);
+                assert!(
+                    actual.to_bits() == expected.to_bits()
+                        || (actual.is_nan() && expected.is_nan())
+                );
+            }
+            assert_eq!((out[0], out[n + 1]), (13.0, 13.0));
+        }
+        assert_eq!(calls, 20);
+        assert_eq!(out[1], -e * e);
+    }
 
     #[test]
     fn dot_preserves_four_way_order_across_sixteen_elements() {

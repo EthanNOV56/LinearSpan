@@ -1,4 +1,4 @@
-//! Quarantined `x86_64` AVX2+FMA BLIS register-tiled `8 x 6` Level-3 microkernels (`gemm`,
+//! Quarantined `x86_64` AVX2+FMA BLIS register-tiled `8 x 6` Level-3 microkernels (`gemm`, `trsm`,
 //! `syrk`, lower-only `syrk_lower` / `syr2k_lower`, fused `O(1)`-workspace `gram_xtwx`) and
 //! zero-pack direct `8 x 4` / `4 x 4` small-matrix kernels (`<= 32 x 32`).
 //!
@@ -1191,6 +1191,108 @@ pub(crate) fn gram_xtwx_avx2(
             );
         }
     })
+}
+
+/// The caller checks a square factor, matching RHS width, and every
+/// diagonal. Report the complete rectangle, leaving either fringe to the
+/// same scalar recurrence as on machines without AVX2.
+pub(crate) fn try_trsm_panel(l: MatRef<'_, f64>, b: MatMut<'_, f64>) -> Result<(usize, usize)> {
+    if !has_avx2_fma() || b.is_empty() || !b.is_col_major() || b.ncols() > super::TRSM_PANEL_MAX {
+        return Ok((0, 0));
+    }
+    // SAFETY: AVX2 and FMA are checked above. Checked matrix splits
+    // separate prior columns from each exclusive output tile. Unaligned
+    // loads and stores take only bounded, initialized array references.
+    unsafe { trsm_panel_avx2(l, b) }
+}
+
+/// For X L^T = B, update six columns together using each eight-row
+/// strip of X once. Finish the small triangular solve in registers.
+/// Each lane subtracts products in increasing index order and divides
+/// by the original diagonal, including for subnormal pivots.
+#[target_feature(enable = "avx2,fma")]
+fn trsm_panel_avx2(l: MatRef<'_, f64>, mut b: MatMut<'_, f64>) -> Result<(usize, usize)> {
+    use std::arch::x86_64::_mm256_div_pd;
+    let full = b.ncols() / NR * NR;
+    let rows = b.nrows() / MR * MR;
+    let mut coeffs = [[0.; NR]; super::TRSM_PANEL_MAX];
+    for j in (0..full).step_by(NR) {
+        // Store -L for the FMA updates. Only the lower triangle is read.
+        for (p, line) in coeffs[..j + NR].iter_mut().enumerate() {
+            for (r, v) in line.iter_mut().enumerate().skip(p.saturating_sub(j)) {
+                *v = -l[(j + r, p)];
+            }
+        }
+        let (prior, mut rhs) = b.reborrow_mut().split_at_col_mut(j)?;
+        let ld = prior.col_stride();
+        let x = prior.as_ref().as_storage_slice();
+        for i in (0..rows).step_by(MR) {
+            let cols = rhs.col_slices_6_mut(i, 0, MR).ok_or_else(|| {
+                linearspan_core::Error::InvalidInput {
+                    detail: "expected six contiguous TRSM column strips".to_owned(),
+                }
+            })?;
+            let mut a = Acc8x6::zero();
+            macro_rules! load {
+                ($u:ident, $v:ident, $col:literal) => {{
+                    let c = cols[$col].as_chunks::<4>().0;
+                    a.$u = loadu_pd4(&c[0]);
+                    a.$v = loadu_pd4(&c[1]);
+                }};
+            }
+            load!(c00, c10, 0);
+            load!(c01, c11, 1);
+            load!(c02, c12, 2);
+            load!(c03, c13, 3);
+            load!(c04, c14, 4);
+            load!(c05, c15, 5);
+            for (p, line) in coeffs[..j].iter().enumerate() {
+                let base = i + p * ld;
+                rank1_update_8x6!(a, x[base..base + MR], line);
+            }
+            // Divide and commit one column, then apply it to every later
+            // column in this tile before solving the next one.
+            macro_rules! solve {
+                ($u:ident, $v:ident, $col:literal $(, ($tu:ident, $tv:ident, $r:literal))*) => {{
+                    let d = _mm256_set1_pd(-coeffs[j + $col][$col]);
+                    let lo = _mm256_div_pd(a.$u, d);
+                    let hi = _mm256_div_pd(a.$v, d);
+                    let c = cols[$col].as_chunks_mut::<4>().0;
+                    storeu_pd4(&mut c[0], lo);
+                    storeu_pd4(&mut c[1], hi);
+                    $(
+                        let t = _mm256_set1_pd(coeffs[j + $col][$r]);
+                        a.$tu = _mm256_fmadd_pd(lo, t, a.$tu);
+                        a.$tv = _mm256_fmadd_pd(hi, t, a.$tv);
+                    )*
+                }};
+            }
+            solve!(
+                c00,
+                c10,
+                0,
+                (c01, c11, 1),
+                (c02, c12, 2),
+                (c03, c13, 3),
+                (c04, c14, 4),
+                (c05, c15, 5)
+            );
+            solve!(
+                c01,
+                c11,
+                1,
+                (c02, c12, 2),
+                (c03, c13, 3),
+                (c04, c14, 4),
+                (c05, c15, 5)
+            );
+            solve!(c02, c12, 2, (c03, c13, 3), (c04, c14, 4), (c05, c15, 5));
+            solve!(c03, c13, 3, (c04, c14, 4), (c05, c15, 5));
+            solve!(c04, c14, 4, (c05, c15, 5));
+            solve!(c05, c15, 5);
+        }
+    }
+    Ok((rows, full))
 }
 
 #[cfg(test)]
