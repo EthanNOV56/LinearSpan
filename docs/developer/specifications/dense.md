@@ -37,6 +37,7 @@ a nonzero right-hand side whose whole solution rounds to zero returns
   - Optional power-of-two column equilibration (`factor_equilibrated`) eliminating 5× duplicated wrappers in `so-dev`.
 - **Small-Batch Zero-Alloc Householder QR (`SmallQr`):**
   - Dedicated zero-heap-allocation column-equilibrated Householder QR with strict fail-closed rank threshold (`|R[j,j]| <= tol * max_diag * sqrt(n)`) directly targeting `alfars-expr/src/numerics/qr.rs` ($10^5\text{--}10^6$ solves/panel) and `arborsum` linear leaves.
+- Both equilibrated QR solvers [project the original columns](../architecture/numerics.md#when-column-scaling-erases-an-equation) if a nonzero entry reaches the smallest normal number or below. The numerical rank and active columns still come from the scaled factor. A solve that cannot resolve an exponent or converge returns `Error::NumericalInstability`.
 - StatOxide rolling fits use `ColPivQr::factor_into` with an explicit tolerance on already scaled windows. Use `factor_equilibrated_into` for raw designs. Both accept `ColPivQrBuffer` and a separate workspace that can be used for the solve immediately.
 - **Thin Orthonormal Basis & Two-Pass Weighted MGS (`orthonormal_basis`, `weighted_mgs_project`):**
   - Replaces `so-multivar/src/utils.rs::orthonormal_basis` (randomized PCA) and `alfars-expr/src/kernels/cs/neutralize.rs::FwlRowBasis` / `cs_neutralize_f64`.

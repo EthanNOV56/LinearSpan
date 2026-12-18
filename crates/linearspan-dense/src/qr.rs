@@ -7,6 +7,7 @@ mod factor;
 pub(crate) use factor::{factor_pivoted_columns, scale_design};
 mod refine;
 mod solve;
+pub(crate) mod wide;
 pub(crate) use solve::rhs_shift;
 pub(crate) mod weighted;
 
@@ -55,12 +56,14 @@ fn apply_householder_with_dot(
 }
 
 /// Rank-revealing QR factorization ($A \Pi = Q R$) with an automatic blocked BLAS-3 compact-WY
-/// fast path, Drmač–Bujanović column-norm downdating, and optional exact power-of-two column
+/// fast path, Drmač–Bujanović column-norm downdating, and optional power-of-two column
 /// equilibration.
 ///
 /// - Full-column-rank equilibrated factors retain an additional `m × p` matrix (8mp bytes)
 ///   for one step of residual refinement on nearly consistent systems, provided scaling
-///   preserves the design exactly.
+///   keeps nonzero entries above the smallest normal number. When scaling brings
+///   an entry to that boundary or below, the factor retains the original matrix
+///   instead and uses its active columns for projection, including at reduced rank.
 /// - For $m \ge p$ the blocked fast path checks finite diagonals and requires
 ///   $\min_i |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max_i |R_{ii}|$.
 ///   At positive tolerance it also estimates whether columns remain separated
@@ -76,8 +79,8 @@ pub struct ColPivQr {
     /// Column-major `m x p` factor storing scaled upper-triangular `\tilde{R}` on/above diagonal
     /// and unit-lower-trapezoidal Householder reflector tails strictly below diagonal.
     qr: Mat<f64>,
-    /// Original column order, retained only for losslessly equilibrated full-rank solves.
-    scaled_design: Option<Mat<f64>>,
+    /// In original column order, with the representation chosen at factorization.
+    design: Option<Design>,
     /// Clean `k x p` (`k = min(m, p)`) upper-triangular factor `R` (strict lower triangle zeroed).
     r_mat: Mat<f64>,
     /// Compact-WY block upper-triangular `T` factors of shape `wy_width(m, p) x k`.
@@ -96,6 +99,20 @@ pub struct ColPivQr {
     effective_tol: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Design {
+    Scaled(Mat<f64>),
+    Original(Mat<f64>),
+}
+
+impl Design {
+    fn into_matrix(self) -> Mat<f64> {
+        match self {
+            Self::Scaled(a) | Self::Original(a) => a,
+        }
+    }
+}
+
 /// Reusable factor and staging storage for StatOxide's
 /// `so-reg::linear::solve_rolling_qr_block` and similar rolling regressions.
 ///
@@ -104,8 +121,7 @@ pub struct ColPivQr {
 /// explicitly if it must survive the next window.
 pub struct ColPivQrBuffer {
     output: ColPivQr,
-    // For tall designs the staging copy moves to output.scaled_design
-    // while it is needed by iterative refinement.
+    // On reuse, reclaim the previous design matrix before preparing the next one.
     spare: Mat<f64>,
 }
 
@@ -120,7 +136,7 @@ impl Default for ColPivQrBuffer {
         Self {
             output: ColPivQr {
                 qr: Mat::default(),
-                scaled_design: None,
+                design: None,
                 r_mat: Mat::default(),
                 t_factors: Mat::default(),
                 taus: Vec::new(),
@@ -258,10 +274,14 @@ impl ColPivQr {
         Self::factor_impl(a, tol_rel, par, false)
     }
 
-    /// Factor `a` ($m \times p$) with exact power-of-two column equilibration
-    /// ($D = \operatorname{diag}(2^{c_0}, \dots, 2^{c_{p-1}})$, zero mantissa rounding),
-    /// making rank detection invariant to arbitrary column unit disparities (`1e-308..1e308`) and
-    /// automatically unscaling all downstream solves, $(X^\top X)^+$, and contrast projections.
+    /// Factor `a` ($m \times p$) with power-of-two column equilibration
+    /// $D = \operatorname{diag}(2^{c_0}, \dots, 2^{c_{p-1}})$. Rank selection
+    /// uses the scaled columns. Solves and contrast projections account for $D$.
+    ///
+    /// A power-of-two shift preserves normal significands. A very small entry
+    /// in the same column as a large one can become subnormal or round to zero.
+    /// In that case least-squares solves use the retained original columns. The
+    /// reported rank, pivot order and $R$ still describe the scaled design.
     ///
     /// Zero-norm columns retain unit scale ($2^0 = 1$) so rank-deficient and rank-0 design
     /// matrices factor cleanly without division by zero.
@@ -280,7 +300,7 @@ impl ColPivQr {
         )
     }
 
-    /// Factor `a` ($m \times p$) with exact power-of-two column equilibration and explicit
+    /// Factor `a` ($m \times p$) with power-of-two column equilibration and explicit
     /// relative rank tolerance `tol_rel`.
     ///
     /// # Errors
@@ -296,7 +316,7 @@ impl ColPivQr {
         )
     }
 
-    /// Factor `a` ($m \times p$) with exact power-of-two column equilibration, explicit relative
+    /// Factor `a` ($m \times p$) with power-of-two column equilibration, explicit relative
     /// rank tolerance `tol_rel`, and explicit parallelism policy `par`.
     ///
     /// # Errors
@@ -386,7 +406,8 @@ impl ColPivQr {
         self.r_mat.as_ref()
     }
 
-    /// Per-column power-of-two scaling exponents $c_j$ satisfying $A_{:, j} = 2^{c_j} \tilde{A}_{:, j}$.
+    /// Per-column exponents $c_j$ in original order. Entry $(i,j)$ of the
+    /// working design is $2^{-c_j} A_{ij}$ rounded to binary64.
     #[inline]
     #[must_use]
     pub fn col_scale_exponents(&self) -> &[i32] {
@@ -796,28 +817,25 @@ mod tests {
     }
 
     #[test]
-    fn refinement_retains_original_column_order_only_for_full_rank_equilibration() {
+    fn ordinary_refinement_keeps_column_order_for_full_rank_designs() {
         let tiny = crate::pow2_f64(-32);
         let a = Mat::from_row_major_slice(&[1.0, 3.0, 0.0, tiny], 2, 2).unwrap();
         let qr = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
         assert_eq!(qr.col_perm, [1, 0]);
-        let scaled = qr.scaled_design.as_ref().unwrap();
+        let super::Design::Scaled(scaled) = qr.design.as_ref().unwrap() else {
+            panic!("unexpected unscaled design")
+        };
         assert_eq!(scaled[(0, 0)], 1.0);
         assert_eq!(scaled[(0, 1)], 1.5);
         let b = Col::from_slice(&[5.0, 2.0 * tiny]);
         let x = qr.solve_ls(b.as_ref()).unwrap();
         assert!((x[0] + 1.0).abs() < 1e-12 && (x[1] - 2.0).abs() < 1e-12);
-        assert!(
-            ColPivQr::factor(a.as_ref())
-                .unwrap()
-                .scaled_design
-                .is_none()
-        );
+        assert!(ColPivQr::factor(a.as_ref()).unwrap().design.is_none());
         let deficient = Mat::from_fn(3, 2, |i, _| i as f64);
         assert!(
             ColPivQr::factor_equilibrated(deficient.as_ref())
                 .unwrap()
-                .scaled_design
+                .design
                 .is_none()
         );
     }

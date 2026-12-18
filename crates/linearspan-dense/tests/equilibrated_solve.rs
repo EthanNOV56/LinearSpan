@@ -2,7 +2,9 @@
 
 use linearspan_blas::gemm;
 use linearspan_core::{Col, Error, Mat, Par, Workspace};
-use linearspan_dense::{CholeskyJitterPolicy, EquilibratedCholesky, EquilibratedLu};
+use linearspan_dense::{
+    CholeskyJitterPolicy, ColPivQr, EquilibratedCholesky, EquilibratedLu, SmallQr,
+};
 
 #[test]
 fn one_rhs_can_span_the_full_binary64_range() {
@@ -433,4 +435,164 @@ fn shared_factors_can_retry_wide_solves_after_overflow() {
             scope.spawn(move || run(scale));
         }
     });
+}
+
+#[cfg(test)]
+fn check_qr(rows: &[f64], b: &[f64], expected: &[f64]) {
+    let a = Mat::from_row_major_slice(rows, b.len(), expected.len()).unwrap();
+    let b = Col::from_slice(b);
+    let mut ws = Workspace::new();
+    let mut x = Col::zeros(expected.len());
+    let small = SmallQr::factor(a.as_ref(), SmallQr::DEFAULT_RANK_TOL).unwrap();
+    let pivot = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
+    SmallQr::solve_ls_into(
+        a.as_ref(),
+        b.as_ref(),
+        SmallQr::DEFAULT_RANK_TOL,
+        x.as_mut(),
+        &mut ws,
+    )
+    .unwrap();
+    for solved in [
+        x,
+        small.solve_ls(b.as_ref()).unwrap(),
+        pivot.solve_ls(b.as_ref()).unwrap(),
+    ] {
+        assert_eq!(solved.as_slice(), expected);
+    }
+}
+
+#[test]
+fn equilibrated_qr_projects_the_original_columns_for_every_rhs() {
+    // In the first case a21/h is rounded to zero. In the second it is
+    // representable, but the tail of the Householder vector can round to zero.
+    for (h, t) in [
+        (2f64.powi(900), 2f64.powi(-200)),
+        (2f64.powi(1023), 2f64.powi(-51)),
+    ] {
+        let a = Mat::from_row_major_slice(&[h, 0., t, t, 0., 0.], 3, 2).unwrap();
+        let qr = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
+        // An irreducible residual in the third row hides a unit error in x2.
+        let b = Mat::from_fn_row_major(3, 9, |i, j| if i == 1 { t * (j as f64 - 3.) } else { h });
+        let expected = Mat::from_fn(2, 9, |i, j| if i == 0 { 1. } else { j as f64 - 4. });
+        let mut ws = Workspace::new();
+        let mut out = Mat::from_fn_row_major(4, 11, |_, _| 42.);
+        assert_eq!(qr.solve_ls_mat(b.as_ref()).unwrap(), expected);
+        for pivoted in [true, false] {
+            let window = out.as_mut().submatrix_mut(1, 1, 2, 9).unwrap();
+            if pivoted {
+                qr.solve_ls_mat_into(b.as_ref(), window, Par::Threads(2), &mut ws)
+                    .unwrap();
+            } else {
+                SmallQr::solve_ls_mat_into(a.as_ref(), b.as_ref(), 0., window, &mut ws).unwrap();
+            }
+            for j in 0..11 {
+                for i in 0..4 {
+                    let x = if (1..=2).contains(&i) && (1..=9).contains(&j) {
+                        expected[(i - 1, j - 1)]
+                    } else {
+                        42.
+                    };
+                    assert_eq!(out[(i, j)], x);
+                }
+            }
+            out.as_mut().fill(42.);
+        }
+    }
+}
+
+#[test]
+fn equilibrated_qr_keeps_products_outside_binary64_until_projection() {
+    let (h, t, b) = (2f64.powi(100), 2f64.powi(-1000), 2f64.powi(1000));
+    // Scaling erases the only row where b is nonzero. The least-squares
+    // solution is (2tb,-hb)/(h²+2t²). The dominant coefficient is negative.
+    check_qr(
+        &[h, t, t, 0., 0., t],
+        &[0., b, 0.],
+        &[2f64.powi(-199), -2f64.powi(900)],
+    );
+    check_qr(&[h, t], &[0., b], &[2f64.powi(-200)]);
+    let (h, t) = (2f64.powi(900), 2f64.powi(-900));
+    // The second equation first receives a contribution of 2^-1100.
+    let x = 2f64.powi(-200);
+    check_qr(&[h, 0., t, t], &[2f64.powi(700), 0.], &[x, -x]);
+    let huge = 2f64.powi(1023);
+    check_qr(
+        &[h, 0., 0., t, t, 0., 0., 0., 3., 0., 0., 4.],
+        &[2f64.powi(700), 0., huge, -0.75 * huge],
+        &[x, -x, 0.],
+    );
+}
+
+#[test]
+fn equilibrated_qr_keeps_coefficient_tails_through_cancellation() {
+    let (h, t) = (2f64.powi(900), 2f64.powi(-200));
+    // In exact arithmetic 3*round(1/3) = 1 - 2^-54.
+    let u = 1. / 3.;
+    check_qr(&[3. * h, 0., t, t * 2f64.powi(-54)], &[h, u * t], &[u, -u]);
+    check_qr(
+        &[3. * h, 0., 0., 3. * t, t, 0., 0., 0., 1.],
+        &[h, t, 1.],
+        &[u, 0., 1.],
+    );
+    // A <1/4 ulp correction to x2 must propagate to x3 before stopping.
+    let v = 1. / 15.;
+    let d = t * 2f64.powi(-56);
+    check_qr(
+        &[h, 0., 0., 0., 15. * h, 0., -v * t, t, d],
+        &[h, h, d],
+        &[1., v, 14. / 15.],
+    );
+}
+
+#[test]
+fn equilibrated_qr_rounds_across_the_range_boundaries() {
+    let (h, t) = (2f64.powi(900), 2f64.powi(-200));
+    // |x1| = 2^-175/(h-t), just above the midpoint 2^-1075.
+    let z = 2f64.powi(-175);
+    check_qr(&[h, 1., t, 1.], &[0., z], &[-f64::from_bits(1), z]);
+    // The opposite perturbation gives a nonzero x1 that rounds to zero.
+    let a = Mat::from_row_major_slice(&[h, 1., -t, 1.], 2, 2).unwrap();
+    let b = Col::from_slice(&[0., z]);
+    let mut x = Col::zeros(2);
+    for result in [
+        SmallQr::factor(a.as_ref(), 0.)
+            .unwrap()
+            .solve_ls(b.as_ref())
+            .map(|_| ()),
+        SmallQr::solve_ls_into(
+            a.as_ref(),
+            b.as_ref(),
+            0.,
+            x.as_mut(),
+            &mut Workspace::new(),
+        ),
+        ColPivQr::factor_equilibrated(a.as_ref())
+            .unwrap()
+            .solve_ls(b.as_ref())
+            .map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(Error::NumericalInstability { .. })))
+    }
+    let d = f64::from_bits(0.8125_f64.to_bits() + 7);
+    check_qr(
+        &[h, 0., t, d],
+        &[0., 2f64.powi(1023) * (2. * d.next_down())],
+        &[0., f64::MAX],
+    );
+}
+
+#[test]
+fn equilibrated_qr_uses_active_columns_in_pivot_order() {
+    let (h, t, d) = (2f64.powi(900), 1.75 * 2f64.powi(-200), 2f64.powi(-30));
+    let a = Mat::from_row_major_slice(&[h, 0., 1.5, t, t, 0., 0., 0., d], 3, 3).unwrap();
+    let b = Col::from_slice(&[h, 2. * t, 0.]);
+    let qr = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
+    assert_eq!(qr.pivot_order(), &[1, 2, 0]);
+    assert_eq!(qr.solve_ls(b.as_ref()).unwrap().as_slice(), &[1., 1., 0.]);
+    let wide = Mat::from_row_major_slice(&[h, 0., 0., t, t, 0.], 2, 3).unwrap();
+    let qr = ColPivQr::factor_equilibrated(wide.as_ref()).unwrap();
+    assert_eq!(qr.rank(), 2);
+    let b = Col::from_slice(&[h, 2. * t]);
+    assert_eq!(qr.solve_ls(b.as_ref()).unwrap().as_slice(), &[1., 1., 0.]);
 }

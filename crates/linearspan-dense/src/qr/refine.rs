@@ -7,7 +7,7 @@ use crate::{add_exact_product, scale_by_pow2_exp};
 
 impl ColPivQr {
     pub(super) fn refinement_len(&self) -> Result<usize> {
-        if self.scaled_design.is_none() {
+        if self.design.is_none() {
             return Ok(0);
         }
         self.nrows
@@ -26,7 +26,9 @@ impl ColPivQr {
         rhs: &mut [f64],
         scratch: &mut [f64],
     ) {
-        let Some(a) = &self.scaled_design else { return };
+        let Some(super::Design::Scaled(a)) = &self.design else {
+            return;
+        };
         let (y, tail) = rhs.split_at_mut(self.ncols);
         let (residual, candidate) = scratch.split_at_mut(self.nrows);
         for (i, dst) in residual.iter_mut().enumerate() {

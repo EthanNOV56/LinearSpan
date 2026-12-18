@@ -43,9 +43,12 @@
 - Lyapunov symmetry testing preserves small asymmetric right-hand sides.
   Jacobi-PCG verifies the returned solution when unscaling rounds it.
 - Equilibrated, full-column-rank QR can apply one residual correction to
-  nearly consistent systems. It retains the scaled design when scaling is
-  reversible and accepts a correction only when the residual norm decreases.
-  This costs up to one additional matrix of persistent storage.
+  nearly consistent systems when it decreases the residual norm.
+  If column scaling reaches the smallest normal number or below, both
+  equilibrated QR solvers use the original columns for least squares.
+  An owned factor can retain one additional copy of the design.
+- Thin SVD reserves scratch for both sets of reflectors during a zero
+  matrix warm-up. A later dense input of the same shape can reuse it.
 - Equilibrated QR checks that shrinking a right-hand side preserves
   subnormal bits. This prevents silent errors when one column of right-hand
   sides spans the smallest subnormal through the largest binary exponent.

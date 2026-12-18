@@ -131,6 +131,52 @@ fn main() {
         }
     }
 
+    // The rare original-coordinate solve must also reuse its retained
+    // design and scratch after a change between ordinary and wide scaling.
+    for p in [2, 3] {
+        let h = 2f64.powi(900);
+        let t = 2f64.powi(-200);
+        let a = Mat::from_fn(p, p, |i, j| match (i, j) {
+            (0, 0) => h,
+            (1, 0 | 1) => t,
+            (2, 2) => 1.,
+            _ => 0.,
+        });
+        let b = Col::from_fn(p, |i| [h, 2. * t, 1.][i]);
+        let mut x = Col::zeros(p);
+        let mut ws = Workspace::new();
+        let mut slot = ColPivQrBuffer::default();
+        let small = SmallQr::factor(a.as_ref(), 0.).unwrap();
+        let ordinary = Mat::from_fn(p, p, |i, j| if i == j { 1. } else { 0. });
+        let mut solve = || {
+            ColPivQr::factor_equilibrated_into(
+                ordinary.as_ref(),
+                None,
+                Par::Seq,
+                &mut slot,
+                &mut ws,
+            )
+            .unwrap();
+            let q =
+                ColPivQr::factor_equilibrated_into(a.as_ref(), None, Par::Seq, &mut slot, &mut ws)
+                    .unwrap();
+            q.solve_ls_into(b.as_ref(), x.as_mut(), &mut ws).unwrap();
+            assert!(x.as_slice().iter().all(|&v| v == 1.));
+            small
+                .solve_ls_into_from_factor(b.as_ref(), x.as_mut(), &mut ws)
+                .unwrap();
+            assert!(x.as_slice().iter().all(|&v| v == 1.));
+            SmallQr::solve_ls_into(a.as_ref(), b.as_ref(), 0., x.as_mut(), &mut ws).unwrap();
+            assert!(x.as_slice().iter().all(|&v| v == 1.));
+        };
+        solve();
+        let before = snapshot();
+        for _ in 0..ITERS {
+            solve();
+        }
+        assert_eq!(snapshot(), before, "original-coordinate QR p={p}");
+    }
+
     let mut qr = ColPivQrBuffer::default();
     let mut svd = ThinSvdBuffer::default();
     for (m, n) in [

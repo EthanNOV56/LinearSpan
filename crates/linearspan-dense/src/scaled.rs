@@ -127,8 +127,28 @@ pub(crate) fn sum_products(
 // coefficient. Each 1408-bit window yields at most 32 nonoverlapping terms,
 // so 160 terms cover the entire 6292-bit span of three binary64 operands.
 pub(crate) struct Expansion {
-    pub(crate) parts: [Scaled; 160],
-    pub(crate) len: usize,
+    parts: [Scaled; 160],
+    len: usize,
+}
+
+impl Expansion {
+    pub(crate) fn sum(terms: impl Iterator<Item = [Scaled; 3]> + Clone) -> Result<(Self, Scaled)> {
+        let mut exact = Self {
+            parts: [Scaled::ZERO; 160],
+            len: 0,
+        };
+        let result = sum_products(terms, Some(&mut exact));
+        if exact.len > exact.parts.len() {
+            return Err(Error::NumericalInstability {
+                detail: "exact projection exhausted its expansion storage".to_owned(),
+            });
+        }
+        Ok((exact, result))
+    }
+
+    pub(crate) fn parts(&self) -> &[Scaled] {
+        &self.parts[..self.len]
+    }
 }
 
 const LOCAL: usize = 128;

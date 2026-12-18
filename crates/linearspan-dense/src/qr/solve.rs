@@ -260,7 +260,7 @@ impl ColPivQr {
             return Ok(out);
         }
 
-        if nrhs < BLAS3_SOLVE_MIN_NRHS {
+        if matches!(self.design, Some(super::Design::Original(_))) || nrhs < BLAS3_SOLVE_MIN_NRHS {
             let mut ws = Workspace::new();
             self.solve_ls_mat_into_validated(b, out.as_mut(), &mut ws)?;
             return Ok(out);
@@ -286,7 +286,7 @@ impl ColPivQr {
         let r11 = self.qr.as_ref().submatrix(0, 0, r, r)?;
         trsm_upper_left_in_place(r11, work_b.as_mut().subrows_mut(0, r)?, par, &mut ws)?;
 
-        if self.scaled_design.is_some() {
+        if self.design.is_some() {
             let len = self.refinement_len()?;
             let frame = ws.try_scope(Workspace::bytes_for::<f64>(len)?)?;
             let (scratch, _) = frame.try_alloc::<f64>(len)?;
@@ -419,6 +419,21 @@ impl ColPivQr {
     ) -> Result<()> {
         let m = self.nrows;
         let r = self.rank;
+        if let Some(super::Design::Original(a)) = &self.design {
+            let scratch = ws.try_alloc::<f64>(super::wide::scratch_len(r)?)?.0;
+            return super::wide::Projection {
+                a: a.as_ref(),
+                qr: self.qr.as_ref(),
+                rank: r,
+            }
+            .solve(b, out, scratch, |j| {
+                let k = self.col_perm[j];
+                (
+                    k,
+                    crate::scaled::Scaled::new(1., i64::from(self.col_exps[k])),
+                )
+            });
+        }
         // Process columns sequentially so scratch size is independent of nrhs.
         let len = m
             .checked_add(self.refinement_len()?)
@@ -435,7 +450,7 @@ impl ColPivQr {
             let shift = rhs_col_shift(b, col, self.equilibrated);
             copy_scaled_rhs(b, col, shift, rhs_col)?;
             self.solve_scaled_column(rhs_col)?;
-            if self.scaled_design.is_some() {
+            if self.design.is_some() {
                 self.refine_column(b, col, shift, rhs_col, scratch);
             }
             let sol_prefix = &rhs_col[..r];

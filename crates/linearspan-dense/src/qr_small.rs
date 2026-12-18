@@ -20,8 +20,9 @@ use linearspan_core::{
 };
 
 pub use crate::qr::weighted::{WeightedMgsBasis, weighted_mgs_project};
-use crate::qr::{factor_pivoted_columns, rhs_shift, scale_design};
+use crate::qr::{factor_pivoted_columns, rhs_shift, scale_design, wide};
 use crate::reuse::resize;
+use crate::scaled::Scaled;
 
 // Keep short sums in the serial-compensation range of core::l2_norm.
 const SHORT_ROWS: usize = 64;
@@ -68,6 +69,9 @@ pub(crate) fn validate_tolerance(name: &str, tol: f64) -> Result<()> {
 /// leaves where `SmallQr::solve_ls_into` runs $10^5\text{--}10^6$ solves inside a reusable
 /// [`Workspace`] with strictly `0` heap allocations after warm-up.
 ///
+/// When a nonzero entry scales to the smallest normal number or below, the factor
+/// retains the original design for projection. The one-shot solve borrows it.
+///
 /// Each response is scaled independently. The solver skips a downward shift
 /// that would lose a bit of the input. If restoring a computed nonzero
 /// coefficient would round it to zero, the solve returns
@@ -77,6 +81,7 @@ pub struct SmallQr {
     /// Column-major `m x p` factor storing upper-triangular `R` on/above diagonal and Householder
     /// reflector tails strictly below diagonal.
     qr: Mat<f64>,
+    original: Option<Mat<f64>>,
     taus: Vec<f64>,
     /// Binary exponents encoded as `u32` to match the workspace representation.
     col_exps: Vec<u32>,
@@ -126,12 +131,20 @@ impl SmallQr {
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal SmallQr matrix is not column-major".to_owned(),
             })?;
-        scaling::equilibrate(a, ordinary, qr_flat, &mut col_scales, &mut col_exps)?;
+        let wide = scaling::equilibrate(a, ordinary, qr_flat, &mut col_scales, &mut col_exps)?;
         panel::factor(m, p, qr_flat, Some(&mut taus))?;
         Self::check_rank_diag(qr_flat, m, p, tol)?;
 
+        let original = if wide {
+            let mut matrix = Mat::try_zeros(m, p)?;
+            matrix.as_mut().copy_from(a)?;
+            Some(matrix)
+        } else {
+            None
+        };
         Ok(Self {
             qr,
+            original,
             taus,
             col_exps,
             col_scales,
@@ -240,6 +253,20 @@ impl SmallQr {
         }
         validate_finite_slice_named("b", b.as_slice())?;
 
+        if let Some(a) = &self.original {
+            let scratch = ws.try_alloc::<f64>(wide::scratch_len(p)?)?.0;
+            return wide::Projection {
+                a: a.as_ref(),
+                qr: self.qr.as_ref(),
+                rank: p,
+            }
+            .solve(b.as_mat(), out.as_mat_mut(), scratch, |j| {
+                (
+                    j,
+                    Scaled::new(self.col_scales[j], i64::from(self.col_exps[j] as i32)),
+                )
+            });
+        }
         let Some(shift) = rhs_shift(b.as_slice().iter().copied(), true) else {
             out.as_mut_slice().fill(0.);
             return Ok(());
@@ -363,8 +390,10 @@ impl SmallQr {
                 bytes: usize::MAX,
                 align: 64,
             })?;
+        let extra = if ordinary { 0 } else { wide::scratch_len(p)? };
         let bytes = Workspace::bytes_for::<f64>(panel_len)?
             .checked_add(Workspace::bytes_for::<f64>(p)?)
+            .and_then(|s| s.checked_add(Workspace::bytes_for::<f64>(extra).ok()?))
             .and_then(|s| s.checked_add(Workspace::bytes_for::<u32>(p).ok()?))
             .and_then(|s| s.checked_add(Workspace::bytes_for::<u32>(nrhs).ok()?))
             .ok_or(Error::AllocationFailed {
@@ -377,9 +406,21 @@ impl SmallQr {
         let (work_a, work_b) = panel.split_at_mut(a_elems);
         let (scales, frame) = frame.try_alloc::<f64>(p)?;
         let (col_exps_u32, frame) = frame.try_alloc::<u32>(p)?;
-        let (rhs_shifts_u32, _) = frame.try_alloc::<u32>(nrhs)?;
+        let (rhs_shifts_u32, frame) = frame.try_alloc::<u32>(nrhs)?;
 
-        scaling::equilibrate(a, ordinary, work_a, scales, col_exps_u32)?;
+        if scaling::equilibrate(a, ordinary, work_a, scales, col_exps_u32)? {
+            panel::factor(m, p, work_a, None)?;
+            Self::check_rank_diag(work_a, m, p, tol)?;
+            let scratch = frame.try_alloc::<f64>(extra)?.0;
+            return wide::Projection {
+                a,
+                qr: MatRef::from_col_major_slice(work_a, m, p)?,
+                rank: p,
+            }
+            .solve(b, out, scratch, |j| {
+                (j, Scaled::new(scales[j], i64::from(col_exps_u32[j] as i32)))
+            });
+        }
         for (j, rhs) in work_b.chunks_exact_mut(m).enumerate() {
             scaling::copy_column(b, j, rhs);
             let shift = rhs_shift(rhs.iter().copied(), true).unwrap_or(0);

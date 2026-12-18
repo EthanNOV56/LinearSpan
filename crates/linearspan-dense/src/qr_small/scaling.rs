@@ -181,7 +181,7 @@ pub(super) fn equilibrate(
     qr: &mut [f64],
     scales: &mut [f64],
     exps: &mut [u32],
-) -> Result<()> {
+) -> Result<bool> {
     if ordinary
         && with_fma(
             #[inline(always)]
@@ -194,9 +194,10 @@ pub(super) fn equilibrate(
             },
         )
     {
-        return Ok(());
+        return Ok(false);
     }
 
+    let mut wide = false;
     // Also replay on a zero column to report the first offending index.
     for (j, col) in qr.chunks_exact_mut(a.nrows()).enumerate() {
         copy_column(a, j, col);
@@ -216,13 +217,14 @@ pub(super) fn equilibrate(
         }
         // The largest shifted magnitude lies in [1, 2), so division by
         // this norm cannot overflow.
-        for v in col {
+        for (i, v) in col.iter_mut().enumerate() {
             *v /= norm;
+            wide |= v.abs() <= f64::MIN_POSITIVE && a[(i, j)] != 0.;
         }
         scales[j] = norm;
         exps[j] = exp as u32;
     }
-    Ok(())
+    Ok(wide)
 }
 
 #[cfg(test)]

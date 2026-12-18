@@ -61,45 +61,20 @@ impl Scaled {
     }
 }
 
-fn wide_dot<T: Into<Scaled> + Copy, U: Into<Scaled> + Copy>(
-    weights: Option<&[f64]>,
-    x: &[T],
-    y: &[U],
-    expansion: Option<&mut Expansion>,
-) -> Scaled {
-    sum_products(
-        x.iter()
-            .zip(y)
-            .enumerate()
-            .map(|(i, (&xi, &yi))| [weights.map_or(1.0, |w| w[i]).into(), xi.into(), yi.into()]),
-        expansion,
-    )
+fn weighted_products<'a, T: Into<Scaled> + Copy + 'a, U: Into<Scaled> + Copy + 'a>(
+    weights: Option<&'a [f64]>,
+    x: &'a [T],
+    y: &'a [U],
+) -> impl Iterator<Item = [Scaled; 3]> + Clone + 'a {
+    x.iter()
+        .zip(y)
+        .enumerate()
+        .map(move |(i, (&xi, &yi))| [weights.map_or(1.0, |w| w[i]).into(), xi.into(), yi.into()])
 }
 
 impl Expansion {
-    fn dot<T: Into<Scaled> + Copy>(
-        w: Option<&[f64]>,
-        q: &[f64],
-        x: &[T],
-    ) -> Result<(Self, Scaled)> {
-        let mut exact = Self {
-            parts: [Scaled::ZERO; 160],
-            len: 0,
-        };
-        let result = wide_dot(w, q, x, Some(&mut exact));
-        if exact.len > exact.parts.len() {
-            return Err(Error::NumericalInstability {
-                detail: "weighted MGS exhausted exponent range during reorthogonalization"
-                    .to_owned(),
-            });
-        }
-        Ok((exact, result))
-    }
-
     fn times(&self, x: Scaled) -> impl Iterator<Item = [Scaled; 3]> + Clone {
-        self.parts[..self.len]
-            .iter()
-            .map(move |&p| [p, x, 1.0.into()])
+        self.parts().iter().map(move |&p| [p, x, 1.0.into()])
     }
 }
 
@@ -110,7 +85,7 @@ fn wide_build(
     first: Option<&[f64]>,
     tol: f64,
 ) -> Result<bool> {
-    let original = wide_dot(w, x, x, None).sqrt();
+    let original = sum_products(weighted_products(w, x, x), None).sqrt();
     if original.mant == 0.0 {
         return Ok(false);
     }
@@ -129,7 +104,7 @@ fn wide_build(
     let norm = if cols.is_empty() {
         original
     } else {
-        wide_dot(w, &v, &v, None).sqrt()
+        sum_products(weighted_products(w, &v, &v), None).sqrt()
     };
     if norm.below_cutoff(tol, original) {
         return Ok(false);
@@ -183,11 +158,11 @@ fn project_one<T: Into<Scaled> + Copy>(
     y: &mut [T],
     store: impl Fn(Scaled) -> Result<T>,
 ) -> Result<()> {
-    let (n, numerator) = Expansion::dot(weights, q, y)?;
+    let (n, numerator) = Expansion::sum(weighted_products(weights, q, y))?;
     if numerator.mant == 0.0 {
         return Ok(());
     }
-    let (d, denominator) = Expansion::dot(weights, q, q)?;
+    let (d, denominator) = Expansion::sum(weighted_products(weights, q, q))?;
     for (yi, &qi) in y.iter_mut().zip(q) {
         if qi != 0.0 {
             let residual = sum_products(d.times((*yi).into()).chain(n.times((-qi).into())), None);

@@ -140,6 +140,62 @@ overflow or become subnormal, shifting both operands by 64 bits keeps them
 normal whenever the final quotient can round to a finite nonzero value.
 The last division then rounds directly to the result's scale.
 
+### When column scaling erases an equation
+
+Let $h=2^{900}$ and $t=2^{-200}$. Consider
+
+$$
+A=\begin{bmatrix}h&0\\t&t\end{bmatrix},\qquad b=(h,t)^\top.
+$$
+
+The solution is $(1,0)^\top$. Dividing the first column by $h$ makes
+$t/h=2^{-1100}$ round to zero. Solving those rounded equations gives
+$(1,1)^\top$. Even the relative residual in the original coordinates
+rounds to zero. Check the second coefficient directly.
+
+The [equilibrated solvers](../../../crates/linearspan-dense/src/qr/wide.rs)
+keep the original design when a nonzero entry scales to $2^{-1022}$ or
+below. A representable subnormal entry can disappear when forming the
+Householder tail. Rank and pivot selection still use the scaled factor.
+Only the selected columns participate in the following calculation.
+
+For one or two columns, evaluate the Gram determinants as sums of products
+of exact dot product expansions. The determinant of two columns $p,q$ is
+$(p^\top p)(q^\top q)-(p^\top q)^2$. Rounding these dot products before
+the subtraction can lose the sign. To round a coefficient $N/D$, where
+$D>0$, compare $2|N|$ with $D(u+v)$ for adjacent candidates $u,v$.
+This comparison also works at half the smallest subnormal and at the
+overflow threshold.
+
+For more columns write $A$ in pivot order, with scale matrix $D$ and
+$AD^{-1}\approx QR$. Each correction uses
+
+$$
+R^\top z=D^{-1}A^\top(b-Ax),\qquad Ry=z,\qquad \Delta x=D^{-1}y.
+$$
+
+Compute each projected residual from the original input products. An
+intermediate residual vector stored in binary64 could lose an entire row.
+Keep previous corrections as separate terms and compare the largest scaled
+change with the smallest nonzero scaled coefficient. A small relative
+change in one large coefficient can still dominate a smaller one.
+
+A zero coefficient needs separate care. Powers of two turn the input
+columns and response into integers. For square systems row scaling also
+preserves the answer. Write $G$ for the resulting square matrix or, in
+least squares, the integer Gram matrix. Cramer's rule gives an integer
+numerator. Hadamard bounds on the determinant and cofactors bound that
+numerator using the current estimate and the unsolved residual. An upper
+bound below one proves it is zero. The same reasoning resolves ambiguous
+rounding at the limits of binary64. A rounded candidate can also be
+accepted when its original projected residual vanishes exactly.
+If refinement has not converged after 128 steps, the solve returns
+`Error::NumericalInstability`. Scratch is reused across right-hand sides.
+
+The [regressions](../../../crates/linearspan-dense/tests/equilibrated_solve.rs)
+cover a response orthogonal to the rounded design, a nontrivial pivot
+permutation and an answer controlled by the rounding tail of $1/3$.
+
 ### Pivoting with a deferred trailing update
 
 The [pivoted panel](../../../crates/linearspan-dense/src/qr/factor.rs) represents
