@@ -3,9 +3,9 @@
 //! AVX2+FMA at runtime before distributing disjoint output slices to workers.
 #![allow(
     unsafe_code,
-    reason = "CPUID for tile selection, runtime-checked AVX2+FMA kernels and unaligned loads and stores on fixed-size array references."
+    reason = "CPUID for tile selection, runtime-checked AVX2+FMA kernels, cache hints and unaligned loads and stores on fixed-size array references."
 )]
-use super::packing::{KC, MR};
+use super::packing::{KC, MR, NR};
 use linearspan_core::{MatMut, MatRef, Par, Workspace};
 use std::arch::x86_64::{
     __m128d, __m256d, _mm_fmadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_set1_pd, _mm_setzero_pd,
@@ -36,6 +36,26 @@ pub(super) fn prefer_tall_tile() -> bool {
     });
     // CPUID.1AH core type 20H identifies Intel Atom cores.
     supported && leaf(0x1a).eax >> 24 == 0x20
+}
+
+/// Prefetch a full six-column GEMM tile before reloading its previous KC sum.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn prefetch_tile(out: &[[f64; MR]], stride: usize, i: usize, enabled: bool) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    if !enabled {
+        return;
+    }
+    for j in 0..NR {
+        let row = &out[j * stride + i];
+        #[allow(unused_unsafe, reason = "_mm_prefetch is unsafe on Rust 1.88")]
+        // SAFETY: Indexing above selects a live, initialized [f64; MR] in
+        // one of the six columns. This read hint takes a shared pointer,
+        // requires no alignment and cannot write. AVX2 includes SSE.
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>(row.as_ptr().cast())
+        }
+    }
 }
 
 /// Unaligned 256-bit load of `4` contiguous `f64` values from a safe fixed-size reference.

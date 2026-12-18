@@ -25,8 +25,8 @@ use std::arch::x86_64::{
 };
 
 use super::x86_avx2_direct::{
-    commit_col8_avx2, commit_scalar_entry, loadu_pd2, loadu_pd4, storeu_pd2, storeu_pd4,
-    try_gemm_direct_small_avx2_fma, try_syrk_lower_direct_small_avx2_fma,
+    commit_col8_avx2, commit_scalar_entry, loadu_pd2, loadu_pd4, prefetch_tile, storeu_pd2,
+    storeu_pd4, try_gemm_direct_small_avx2_fma, try_syrk_lower_direct_small_avx2_fma,
 };
 use crate::blas3::scale_or_zero_symmetric;
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
@@ -106,36 +106,38 @@ impl Acc8x6 {
 }
 
 /// Single rank-1 outer product update `C_8x6 += a_8 * b_6^T` using strictly `12 + 2 + 2 = 16`
-/// YMM registers (`a0, a1` + ping-pong `b_even, b_odd`).
+/// YMM registers. Paired broadcasts update both top vectors before reloading `even`.
 macro_rules! rank1_update_8x6 {
-    ($tile:ident, $a:expr, $b:expr) => {{
+    ($tile:ident, $a:expr, $b:expr) => {
+        rank1_update_8x6!($tile, $a, $b, false)
+    };
+    ($tile:ident, $a:expr, $b:expr, $paired:expr) => {{
         let (a, _) = $a.as_chunks::<4>();
-        let a0 = loadu_pd4(&a[0]);
-        let a1 = loadu_pd4(&a[1]);
+        let (a0, a1) = (loadu_pd4(&a[0]), loadu_pd4(&a[1]));
         let b = $b;
-        let mut b_even = _mm256_set1_pd(b[0]);
-        let mut b_odd = _mm256_set1_pd(b[1]);
-        $tile.c00 = _mm256_fmadd_pd(a0, b_even, $tile.c00);
-        $tile.c10 = _mm256_fmadd_pd(a1, b_even, $tile.c10);
-
-        b_even = _mm256_set1_pd(b[2]);
-        $tile.c01 = _mm256_fmadd_pd(a0, b_odd, $tile.c01);
-        $tile.c11 = _mm256_fmadd_pd(a1, b_odd, $tile.c11);
-
-        b_odd = _mm256_set1_pd(b[3]);
-        $tile.c02 = _mm256_fmadd_pd(a0, b_even, $tile.c02);
-        $tile.c12 = _mm256_fmadd_pd(a1, b_even, $tile.c12);
-
-        b_even = _mm256_set1_pd(b[4]);
-        $tile.c03 = _mm256_fmadd_pd(a0, b_odd, $tile.c03);
-        $tile.c13 = _mm256_fmadd_pd(a1, b_odd, $tile.c13);
-
-        b_odd = _mm256_set1_pd(b[5]);
-        $tile.c04 = _mm256_fmadd_pd(a0, b_even, $tile.c04);
-        $tile.c14 = _mm256_fmadd_pd(a1, b_even, $tile.c14);
-
-        $tile.c05 = _mm256_fmadd_pd(a0, b_odd, $tile.c05);
-        $tile.c15 = _mm256_fmadd_pd(a1, b_odd, $tile.c15);
+        let (mut even, mut odd) = (_mm256_set1_pd(b[0]), _mm256_set1_pd(b[1]));
+        macro_rules! pair {
+            ($tl:ident, $tr:ident, $bl:ident, $br:ident, $reload:expr) => {{
+                $tile.$tl = _mm256_fmadd_pd(a0, even, $tile.$tl);
+                if $paired {
+                    $tile.$tr = _mm256_fmadd_pd(a0, odd, $tile.$tr);
+                }
+                $tile.$bl = _mm256_fmadd_pd(a1, even, $tile.$bl);
+                if !$paired {
+                    $reload;
+                    $tile.$tr = _mm256_fmadd_pd(a0, odd, $tile.$tr);
+                }
+                $tile.$br = _mm256_fmadd_pd(a1, odd, $tile.$br);
+                if $paired {
+                    $reload;
+                }
+            }};
+        }
+        pair!(c00, c01, c10, c11, even = _mm256_set1_pd(b[2]));
+        odd = _mm256_set1_pd(b[3]);
+        pair!(c02, c03, c12, c13, even = _mm256_set1_pd(b[4]));
+        odd = _mm256_set1_pd(b[5]);
+        pair!(c04, c05, c14, c15, {});
     }};
 }
 
@@ -158,15 +160,15 @@ fn accumulate_8x6_packed(mut acc: Acc8x6, pa: &[f64], pb: &[f64]) -> Acc8x6 {
     acc
 }
 
-/// Reuse the same rank-one update with six unit-stride columns of B.
-/// The left strip is either packed (step 1) or read directly in MR-row units.
+/// Six unit-stride B columns. P pairs the top FMAs on packed overwrites.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn accumulate_8x6_columns(a: &[[f64; MR]], step: usize, b: [&[f64]; NR]) -> Acc8x6 {
+fn accumulate_8x6_columns<const P: bool>(a: &[[f64; MR]], step: usize, b: [&[f64]; NR]) -> Acc8x6 {
     let [b0, b1, b2, b3, b4, b5] = b;
     let mut acc = Acc8x6::zero();
     for p in 0..b0.len() {
-        rank1_update_8x6!(acc, a[p * step], [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]]);
+        let left = &a[p * step];
+        rank1_update_8x6!(acc, left, [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]], P);
     }
     acc
 }
@@ -530,6 +532,7 @@ struct StripPanel {
     ldb: usize,
     ldc: usize,
     wide: bool,
+    serial: bool,
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -618,18 +621,14 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool, const STREAM: bool>(
     if !ENDS && panel.wide {
         let a = a.as_chunks::<MR>().0;
         for out in c.chunks_exact_mut(NR * panel.ldc) {
-            let cols = std::array::from_fn(|j| {
-                let p = (start + j) * panel.ldb;
-                &b[p..p + panel.depth]
-            });
+            let cols = std::array::from_fn(|j| &b[(start + j) * panel.ldb..][..panel.depth]);
             let out = out[row..].as_chunks_mut::<MR>().0;
             for i in 0..panel.rows / MR {
-                let (left, step) = if PACKED {
-                    (&a[i * panel.depth..][..panel.depth], 1)
-                } else {
-                    (&a[i..], panel.lda / MR)
-                };
-                let acc = if STREAM {
+                let acc = if PACKED {
+                    prefetch_tile(out, panel.ldc / MR, i, !first && panel.serial);
+                    accumulate_8x6_columns::<true>(&a[i * panel.depth..][..panel.depth], 1, cols)
+                } else if STREAM {
+                    let step = panel.lda / MR;
                     // The last active column can end before its padding.
                     let part = &a[..a.len().min(step * panel.depth)];
                     let [b0, b1, b2, b3, b4, b5] = cols;
@@ -639,7 +638,7 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool, const STREAM: bool>(
                     }
                     acc
                 } else {
-                    accumulate_8x6_columns(left, step, cols)
+                    accumulate_8x6_columns::<false>(&a[i..], panel.lda / MR, cols)
                 };
                 for (j, col) in acc.to_cols().iter().enumerate() {
                     let p = j * (panel.ldc / MR) + i;
@@ -688,6 +687,7 @@ fn overwrite_full_rows(
         ldb,
         ldc: m,
         wide,
+        serial: count == 1,
     };
     // Join the two ends at a 16-byte offset so the middle can use 32-byte aligned loads.
     let short = lda <= 2 * MC && lda.is_multiple_of(4);
@@ -858,7 +858,7 @@ fn gemm_slab_packed_avx2_fma(
                             } else {
                                 (pack_a_mc[ir * kc..].as_chunks::<MR>().0, 1)
                             };
-                            accumulate_8x6_columns(rows, step, columns)
+                            accumulate_8x6_columns::<false>(rows, step, columns)
                         } else {
                             let pa = &pack_a_mc[ir * kc..ir * kc + a_step];
                             let pb = &pack_b[jr * kc..jr * kc + b_step];
@@ -1717,7 +1717,7 @@ mod tests {
                 ((p * 71 + j * 11) % 47) as f64 / 23. - 1.
             }
         });
-        for start_wide in [false, true] {
+        for (start_wide, serial) in [(false, true), (true, true), (false, false), (true, false)] {
             let mut out = vec![f64::NAN; ldc * n];
             for (p, depth, wide) in [
                 (0, first_depth, start_wide),
@@ -1739,6 +1739,7 @@ mod tests {
                     ldb: k + 1,
                     ldc,
                     wide,
+                    serial,
                 };
                 let right = &b.as_ref().as_storage_slice()[p..];
                 // SAFETY: AVX2+FMA were checked. Both inputs have the full indicated
