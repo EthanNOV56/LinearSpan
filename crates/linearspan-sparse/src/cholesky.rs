@@ -25,9 +25,9 @@ use crate::{filled_vec, neumaier_add, validate_finite_slice};
 /// Reusable up-looking simplicial sparse Cholesky factorization $P D A D P^\top = L L^\top$.
 ///
 /// Here $D$ is a diagonal power-of-two equilibration (identity for ordinary scales).
-/// Each column `j` of the lower-triangular CSC factor $L$ stores its strictly positive
-/// diagonal entry $(j, L_{j, j})$ first at `l_col_ptr[j]`, followed by strictly increasing
-/// off-diagonal row indices $r > j$.
+/// Each column of $L$ stores its positive diagonal first, followed by entries
+/// in increasing row order. Values use CSC offsets. Columns in the same exact
+/// supernode share suffixes of their row index lists.
 ///
 /// Permutation convention matches [`crate::amd::AmdOrder`]:
 /// `(P A P^T)_{k, m} = A_{perm[k], perm[m]}` and
@@ -38,6 +38,8 @@ pub struct SparseCholesky {
     perm: Vec<usize>,
     inv_perm: Vec<usize>,
     l_col_ptr: Vec<usize>,
+    // Exact supernodes share suffixes of their sorted row lists.
+    row_starts: Vec<usize>,
     l_row_idx: Vec<usize>,
     l_values: Vec<f64>,
     // Column boundaries of exact supernodes, split into panels of at most four columns.
@@ -74,6 +76,15 @@ fn subtract_product<const FUSED: bool>(acc: f64, a: f64, b: f64) -> f64 {
 
 impl<const W: usize> Panel<'_, W> {
     #[inline(always)]
+    fn tails(&self) -> [&[f64]; W] {
+        let mut tails = self.cols;
+        for (k, col) in tails.iter_mut().enumerate() {
+            *col = &col[W - k..W - k + self.rows.len()];
+        }
+        tails
+    }
+
+    #[inline(always)]
     fn each_row(&self, mut apply: impl FnMut(usize, [f64; W])) {
         if W == 1 {
             // Singleton columns have no cross-column reuse. Unroll contiguous
@@ -89,7 +100,7 @@ impl<const W: usize> Panel<'_, W> {
                 apply(row, [value; W]);
             }
         } else {
-            let tails: [&[f64]; W] = std::array::from_fn(|k| &self.cols[k][W - k..]);
+            let tails = self.tails();
             for (i, &row) in self.rows.iter().enumerate() {
                 apply(row, std::array::from_fn(|k| tails[k][i]));
             }
@@ -98,7 +109,8 @@ impl<const W: usize> Panel<'_, W> {
 
     #[inline(always)]
     fn forward<const FUSED: bool>(&self, x: &mut [f64], j: usize) -> Result<[f64; W]> {
-        let mut y = std::array::from_fn(|k| x[j + k]);
+        let mut y = [0.0; W];
+        y.copy_from_slice(&x[j..j + W]);
         for k in 0..W {
             let quotient = y[k] / self.cols[k][0];
             if FUSED && quotient == 0.0 && y[k] != 0.0 {
@@ -110,6 +122,23 @@ impl<const W: usize> Panel<'_, W> {
             for m in k + 1..W {
                 y[m] = subtract_product::<FUSED>(y[m], self.cols[k][m - k], y[k]);
             }
+        }
+        // Sorted distinct endpoints prove a contiguous destination. The
+        // vectorizable loop keeps the original update order within each row.
+        if W >= 3
+            && self.rows.len() >= 12
+            && self.rows[self.rows.len() - 1] - self.rows[0] + 1 == self.rows.len()
+        {
+            let dest = &mut x[self.rows[0]..self.rows[0] + self.rows.len()];
+            let tails = self.tails();
+            for (i, dst) in dest.iter_mut().enumerate() {
+                let mut acc = *dst;
+                for k in 0..W {
+                    acc = subtract_product::<FUSED>(acc, tails[k][i], y[k]);
+                }
+                *dst = acc;
+            }
+            return Ok(y);
         }
         self.each_row(|row, values| {
             let mut acc = x[row];
@@ -125,7 +154,8 @@ impl<const W: usize> Panel<'_, W> {
     fn backward<const FUSED: bool>(&self, x: &mut [f64], j: usize) -> Result<()> {
         // Gather once per shared row and accumulate W independent dot products
         // before solving the transposed diagonal block.
-        let mut y: [f64; W] = std::array::from_fn(|k| x[j + k]);
+        let mut y = [0.0; W];
+        y.copy_from_slice(&x[j..j + W]);
         self.each_row(|row, values| {
             for k in 0..W {
                 y[k] = subtract_product::<FUSED>(y[k], values[k], x[row]);
@@ -149,15 +179,22 @@ impl<const W: usize> Panel<'_, W> {
 }
 
 impl SparseCholesky {
+    #[inline(always)]
+    fn rows(&self, j: usize, end: usize) -> &[usize] {
+        let start = self.row_starts[j];
+        &self.l_row_idx[start..start + (end - self.l_col_ptr[j])]
+    }
+
     // During factorization only the prefix ending at `end` in the first column
     // has been written. Every column in the panel has the same written tail.
     #[inline(always)]
     fn panel<const W: usize>(&self, j: usize, end: usize) -> Panel<'_, W> {
-        let rows = &self.l_row_idx[self.l_col_ptr[j] + W..end];
-        let cols = std::array::from_fn(|k| {
-            let start = self.l_col_ptr[j + k];
-            &self.l_values[start..start + (W - k) + rows.len()]
-        });
+        let rows = &self.rows(j, end)[W..];
+        let mut cols = [&[][..]; W];
+        let starts = &self.l_col_ptr[j..j + W];
+        for (k, &start) in starts.iter().enumerate() {
+            cols[k] = &self.l_values[start..start + (W - k) + rows.len()];
+        }
         Panel { cols, rows }
     }
 
@@ -170,7 +207,12 @@ impl SparseCholesky {
         x: &mut [f64],
         row: &mut PivotRow<'_>,
     ) -> Result<()> {
-        let solved = self.panel::<W>(j, col_write[j]).forward::<FUSED>(x, j)?;
+        let cols = &mut col_write[j..j + W];
+        let solved = self.panel::<W>(j, cols[0]).forward::<FUSED>(x, j)?;
+        let previous = &row.previous[j..j + W];
+        x[j..j + W].fill(0.0);
+        // All W appends address the same index in the shared row list.
+        self.l_row_idx[self.row_starts[j] + (cols[0] - self.l_col_ptr[j])] = k;
         for (offset, l_kj) in solved.into_iter().enumerate() {
             let col = j + offset;
             if !l_kj.is_finite() {
@@ -180,19 +222,12 @@ impl SparseCholesky {
                     ),
                 });
             }
-            x[col] = 0.0;
             row.diagonal = (-l_kj).mul_add(l_kj, row.diagonal);
-            self.append(&mut col_write[col], k, l_kj);
-            row.probe.add(l_kj, row.previous[col]);
+            self.l_values[cols[offset]] = l_kj;
+            cols[offset] += 1;
+            row.probe.add(l_kj, previous[offset]);
         }
         Ok(())
-    }
-
-    #[inline(always)]
-    fn append(&mut self, pos: &mut usize, row: usize, value: f64) {
-        self.l_row_idx[*pos] = row;
-        self.l_values[*pos] = value;
-        *pos += 1;
     }
 
     /// Factorize a symmetric positive definite owned [`CscMat`] as $P D A D P^\top = L L^\top$.
@@ -229,21 +264,6 @@ impl SparseCholesky {
                 context: "SparseCholesky matrix must be square".to_owned(),
                 expected: n,
                 actual: a.ncols(),
-            });
-        }
-
-        if n == 0 {
-            return Ok(Self {
-                n: 0,
-                perm: Vec::new(),
-                inv_perm: Vec::new(),
-                l_col_ptr: vec![0],
-                l_row_idx: Vec::new(),
-                l_values: Vec::new(),
-                panels: Vec::new(),
-                fused: false,
-                scale: SymmetricScale::default(),
-                log_det: 0.0,
             });
         }
 
@@ -318,7 +338,7 @@ impl SparseCholesky {
         // of j (elimination makes the later neighbors a clique). Equal counts
         // after dropping j's diagonal therefore imply exact pattern equality.
         let mut widths = filled_vec(n, 1_u8)?;
-        for j in (0..n - 1).rev() {
+        for j in (0..n.saturating_sub(1)).rev() {
             if parent[j] == j + 1
                 && l_col_ptr[j + 1] - l_col_ptr[j] == (l_col_ptr[j + 2] - l_col_ptr[j + 1]) + 1
             {
@@ -326,13 +346,24 @@ impl SparseCholesky {
             }
         }
 
+        // If a column shares its entire tail with the next column,
+        // reserve just its diagonal index. This holds across panel splits
+        // and on a fused retry, which visits the same rows in the same order.
+        let mut row_starts = Vec::new();
+        crate::reserve_len(&mut row_starts, n)?;
+        let mut unique = 0;
+        for (&width, col) in widths.iter().zip(l_col_ptr.windows(2)) {
+            row_starts.push(unique);
+            unique += if width > 1 { 1 } else { col[1] - col[0] };
+        }
         let mut col_write = l_col_ptr.clone();
         let mut chol = Self {
             n,
             perm,
             inv_perm,
             l_col_ptr,
-            l_row_idx: filled_vec(lnz, 0)?,
+            l_row_idx: filled_vec(unique, 0)?,
+            row_starts,
             l_values: filled_vec(lnz, 0.0)?,
             panels: Vec::new(),
             fused: false,
@@ -407,39 +438,35 @@ impl SparseCholesky {
                     && let Ok(at) = certified.binary_search_by_key(&j, |&(col, _)| col)
                 {
                     let edge = certified[at].1.edge(k, get)?;
-                    chol.panel::<1>(j, col_write[j]).each_row(|r, [v]| {
+                    let pos = col_write[j];
+                    chol.panel::<1>(j, pos).each_row(|r, [v]| {
                         x[r] = (-edge).mul_add(v, x[r]);
                     });
                     x[j] = 0.0;
                     row.diagonal = (-edge).mul_add(edge, row.diagonal);
-                    chol.append(&mut col_write[j], k, edge);
+                    chol.l_row_idx[chol.row_starts[j] + (pos - chol.l_col_ptr[j])] = k;
+                    chol.l_values[pos] = edge;
+                    col_write[j] += 1;
                     row.probe.add(edge, probes[j]);
                     reach = &reach[1..];
                     continue;
                 }
                 let width = usize::from(widths[j]).min(reach.len());
                 let used = match width {
-                    4 if reach[1] == j + 1 && reach[2] == j + 2 && reach[3] == j + 3 => {
-                        chol.eliminate::<4, false>(j, k, &mut col_write, &mut x, &mut row)?;
-                        4
-                    }
-                    3 if reach[1] == j + 1 && reach[2] == j + 2 => {
-                        chol.eliminate::<3, false>(j, k, &mut col_write, &mut x, &mut row)?;
-                        3
-                    }
-                    2 if reach[1] == j + 1 => {
-                        chol.eliminate::<2, false>(j, k, &mut col_write, &mut x, &mut row)?;
-                        2
-                    }
-                    _ => {
-                        if chol.fused {
-                            chol.eliminate::<1, true>(j, k, &mut col_write, &mut x, &mut row)?;
-                        } else {
-                            chol.eliminate::<1, false>(j, k, &mut col_write, &mut x, &mut row)?;
-                        }
-                        1
-                    }
+                    4 if reach[1] == j + 1 && reach[2] == j + 2 && reach[3] == j + 3 => 4,
+                    3 if reach[1] == j + 1 && reach[2] == j + 2 => 3,
+                    2 if reach[1] == j + 1 => 2,
+                    _ => 1,
                 };
+                match used {
+                    4 => chol.eliminate::<4, false>(j, k, &mut col_write, &mut x, &mut row),
+                    3 => chol.eliminate::<3, false>(j, k, &mut col_write, &mut x, &mut row),
+                    2 => chol.eliminate::<2, false>(j, k, &mut col_write, &mut x, &mut row),
+                    _ if chol.fused => {
+                        chol.eliminate::<1, true>(j, k, &mut col_write, &mut x, &mut row)
+                    }
+                    _ => chol.eliminate::<1, false>(j, k, &mut col_write, &mut x, &mut row),
+                }?;
                 reach = &reach[used..];
             }
 
@@ -477,7 +504,7 @@ impl SparseCholesky {
                 // Each factor column is sorted only in the written prefix.
                 let factor = |i: usize, j: usize| {
                     let start = chol.l_col_ptr[j];
-                    chol.l_row_idx[start..col_write[j]]
+                    chol.rows(j, col_write[j])
                         .binary_search(&i)
                         .map_or(0.0, |pos| chol.l_values[start + pos])
                 };
@@ -516,7 +543,7 @@ impl SparseCholesky {
 
             // Diagonal entry `(k, l_kk)` is stored first in column `k`.
             let k_start = col_write[k];
-            chol.l_row_idx[k_start] = k;
+            chol.l_row_idx[chol.row_starts[k]] = k;
             chol.l_values[k_start] = l_kk;
             col_write[k] = k_start + 1;
             k += 1;
@@ -787,46 +814,6 @@ fn magnitude_scale(values: &[f64]) -> f64 {
     }
 }
 
-impl CscMat {
-    /// Solve a symmetric positive definite linear system $A x = b$ via AMD-ordered
-    /// simplicial sparse Cholesky factorization ($P D A D P^\top = L L^\top$).
-    ///
-    /// Only the lower triangular part (`row >= col`) of `self` is accessed, so both
-    /// full symmetric and lower-triangular CSC matrices are accepted identically.
-    ///
-    /// For solving multiple right-hand sides against the same matrix, factor once with
-    /// [`SparseCholesky::factor`] and reuse [`SparseCholesky::solve_into`].
-    ///
-    /// # Errors
-    ///
-    /// Returns:
-    /// - [`Error::DimensionMismatch`] if `self` is not square or `b.len() != self.nrows()`,
-    /// - [`Error::NonFiniteInput`] if `b` contains `NaN` or infinite values,
-    /// - [`Error::NotPositiveDefinite`] if `self` is not strictly positive definite, or
-    /// - [`Error::NumericalInstability`] if factorization or back-substitution overflows.
-    pub fn solve_spd_cholesky(&self, b: &[f64]) -> Result<Vec<f64>> {
-        let n = self.nrows();
-        if self.ncols() != n {
-            return Err(Error::DimensionMismatch {
-                context: "CscMat::solve_spd_cholesky matrix must be square".to_owned(),
-                expected: n,
-                actual: self.ncols(),
-            });
-        }
-        if b.len() != n {
-            return Err(Error::DimensionMismatch {
-                context: "CscMat::solve_spd_cholesky right-hand side b".to_owned(),
-                expected: n,
-                actual: b.len(),
-            });
-        }
-        validate_finite_slice(b, "b")?;
-
-        let chol = SparseCholesky::factor(self)?;
-        chol.solve(b)
-    }
-}
-
 /// Scatter strictly the lower triangle (`row >= col`) of `A` into the upper triangle + diagonal
 /// (`i <= k`) of permuted $C = P D A D P^\top$.
 fn build_permuted_upper_csc(
@@ -891,6 +878,19 @@ mod tests {
     use linearspan_core::{Error, l2_norm};
 
     #[test]
+    fn dense_supernode_shares_indices_across_panel_splits() {
+        let lower: Vec<_> = (0..20)
+            .flat_map(|j| (j..20).map(move |i| (i, j, 1.0 + f64::from(i == j))))
+            .collect();
+        let a = CscMat::from_triplets(20, 20, &lower).unwrap();
+        let f = SparseCholesky::factor(&a).unwrap();
+        assert_eq!(f.l_row_idx, (0..20).collect::<Vec<_>>());
+        assert_eq!(f.nnz_l(), 210);
+        let x = f.solve(&[21.0; 20]).unwrap();
+        assert!(x.iter().all(|v| (v - 1.0).abs() < 1e-13));
+    }
+
+    #[test]
     fn scaled_gram_reconstructs_with_symbolic_fill_after_cancellation() {
         // Columns of X form K(2,4) in the Gram graph. Every diagonal of
         // X^T X + I is four or five, so equilibration must undo the input scaling and divide by two.
@@ -942,7 +942,7 @@ mod tests {
         for (k, col_ptr) in chol.l_col_ptr.windows(2).enumerate() {
             let rows: Vec<_> = (k..6).filter(|&i| graph[k][i]).collect();
             let col = col_ptr[0]..col_ptr[1];
-            assert_eq!(chol.l_row_idx[col.clone()], rows);
+            assert_eq!(chol.rows(k, col.end), rows);
             nnz += rows.len();
             for (&i, &v) in rows.iter().zip(&chol.l_values[col]) {
                 l[i][k] = v;

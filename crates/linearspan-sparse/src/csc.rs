@@ -2,6 +2,8 @@
 
 use linearspan_core::{Error, Float, Result};
 
+use crate::{SparseCholesky, validate_finite_slice};
+
 /// Zero-copy Compressed Sparse Column (CSC) view over borrowed slices.
 ///
 /// Column `j` stores strictly increasing row indices in `row_idx[col_ptr[j]..col_ptr[j + 1]]`
@@ -545,6 +547,44 @@ impl CscMat {
     /// or [`Error::AllocationFailed`] if the dense buffer cannot be allocated.
     pub fn to_dense_row_major(&self) -> Result<Vec<f64>> {
         self.as_view().to_dense_row_major()
+    }
+
+    /// Solve a symmetric positive definite linear system $A x = b$ via AMD-ordered
+    /// simplicial sparse Cholesky factorization ($P D A D P^\top = L L^\top$).
+    ///
+    /// Only the lower triangular part (`row >= col`) of `self` is accessed, so both
+    /// full symmetric and lower-triangular CSC matrices are accepted identically.
+    ///
+    /// For solving multiple right-hand sides against the same matrix, factor once with
+    /// [`SparseCholesky::factor`] and reuse [`SparseCholesky::solve_into`].
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`Error::DimensionMismatch`] if `self` is not square or `b.len() != self.nrows()`,
+    /// - [`Error::NonFiniteInput`] if `b` contains `NaN` or infinite values,
+    /// - [`Error::NotPositiveDefinite`] if `self` is not strictly positive definite, or
+    /// - [`Error::NumericalInstability`] if factorization or back-substitution overflows.
+    pub fn solve_spd_cholesky(&self, b: &[f64]) -> Result<Vec<f64>> {
+        let n = self.nrows();
+        if self.ncols() != n {
+            return Err(Error::DimensionMismatch {
+                context: "CscMat::solve_spd_cholesky matrix must be square".to_owned(),
+                expected: n,
+                actual: self.ncols(),
+            });
+        }
+        if b.len() != n {
+            return Err(Error::DimensionMismatch {
+                context: "CscMat::solve_spd_cholesky right-hand side b".to_owned(),
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        validate_finite_slice(b, "b")?;
+
+        let chol = SparseCholesky::factor(self)?;
+        chol.solve(b)
     }
 }
 

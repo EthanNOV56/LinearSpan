@@ -735,5 +735,9 @@ Use `strict_lnz_for_order` on the assembled matrix and actual ordering.
 For $n$ vertices and $F$ strict entries the three CSC arrays occupy
 $(n+1+F)\operatorname{sizeof}(\text{usize})+F\operatorname{sizeof}(f64)$
 bytes of logical payload. On a 64-bit target this example needs 66,056 bytes.
-The full solver also stores a diagonal, permutations, matrix copies and
-work arrays. Payload size alone cannot certify peak memory.
+[`SparseCholesky`](../../../crates/linearspan-sparse/src/cholesky.rs) stores
+one value per symbolic entry, including the diagonal. In an exact supernode,
+the row list for each successive column is the preceding list without its
+first row. One start offset per column lets these lists share storage.
+The solver also stores permutations, matrix copies and work arrays.
+Payload size alone cannot certify peak memory.

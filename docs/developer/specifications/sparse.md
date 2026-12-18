@@ -50,6 +50,8 @@
 - Up-looking simplicial sparse $P D A D P^\top = L L^\top$ with diagonal binary equilibration $D$ (Davis *Direct Methods for Sparse Linear Systems*):
   - Symbolic phase: elimination tree (`etree`), exact column counts (`counts`), symbolic `L` pattern.
   - Numeric phase: up-looking sparse triangular solve (`spsolve` via topological DFS reach) computing columns of $L$ into pre-allocated CSC storage, rejecting non-positive pivots with `Error::NotPositiveDefinite`.
+  - Consecutive columns of an exact supernode share row-index suffixes. Every column retains its own CSC values, including any structural entries that evaluate to zero.
+  - [`CscMat::solve_spd_cholesky`](../../../crates/linearspan-sparse/src/csc.rs) provides a one-shot solve for owned matrices.
   - Reusable factor (`SparseCholesky::factor` -> `solve` / `solve_into` / `log_det`), accessing strictly the lower triangle (`row >= col`).
 - Target caller contract for `so-linalg/src/sparse.rs::SparseCsc::solve_spd_cholesky`.
 

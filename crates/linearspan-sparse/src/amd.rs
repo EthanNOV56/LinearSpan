@@ -618,16 +618,11 @@ struct Row {
     elements: usize,
     weight: usize,
     degree: usize,
+    // A clique element is never in a degree bucket. After elimination
+    // these slots hold the pivot stamp, total mass and external mass.
     reached: usize,
     prev: usize,
     next: usize,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Element {
-    mass: usize,
-    external: usize,
-    pivot: usize,
 }
 
 /// SplitMix64 finalizer used for order-independent 64-bit supervariable set hashing.
@@ -745,6 +740,42 @@ fn indistinguishable(a: &Row, b: &Row, iw: &[usize], mark: &mut [u32], mark_tag:
     bv.iter().all(|&v| mark[v] == tag)
 }
 
+// A reached vertex leaves its degree bucket until its external degree
+// has been recomputed. Charge its weight to each incident element once.
+#[inline(always)]
+fn visit(
+    rows: &mut [Row],
+    iw: &[usize],
+    buckets: &mut DegreeBuckets,
+    lp: &mut Vec<usize>,
+    lp_mass: &mut usize,
+    p: usize,
+    j: usize,
+) {
+    if rows[j].weight != 0 && rows[j].reached != p {
+        rows[j].reached = p;
+        *lp_mass += rows[j].weight;
+        buckets.remove(rows, j);
+        let row = rows[j];
+        for &e in &iw[row.start..row.start + row.elements] {
+            if rows[e].len != 0 {
+                let Row {
+                    reached,
+                    prev: mass,
+                    next: external,
+                    ..
+                } = &mut rows[e];
+                if *reached != p {
+                    *reached = p;
+                    *external = *mass;
+                }
+                *external -= row.weight;
+            }
+        }
+        lp.push(j);
+    }
+}
+
 /// Run Amestoy–Davis–Duff quotient-graph AMD on clean symmetric adjacency `(adj_ptr, adj_idx)`.
 ///
 /// Return the raw permutation and, if there were no deferred dense vertices,
@@ -778,7 +809,6 @@ fn run_amd_quotient_graph(
     }
     let mut iw_scratch = Vec::new();
     let mut rows = crate::filled_vec(n, Row::default())?;
-    let mut elements = crate::filled_vec(n, Element::default())?;
 
     // Singly linked member list per active supervariable (head is always `i` itself)
     // for O(1) supervariable merging.
@@ -826,9 +856,15 @@ fn run_amd_quotient_graph(
 
     let mut mark = vec![0_u32; n];
     let mut mark_tag = 0_u32;
-    let hash_mask = n.next_power_of_two() - 1;
+    // Only the current pivot's reach enters the table. Keep fewer
+    // heads than vertices and compare each colliding pair exactly.
+    let hash_mask = n.div_ceil(4).next_power_of_two() - 1;
     let mut hash_head = crate::filled_vec(hash_mask + 1, (0, 0))?;
-    let mut hashes = crate::filled_vec(n, (0_u64, 0))?;
+    // A live vertex and an element cannot have the same ID. Reuse
+    // one key per original ID across every update and both roles.
+    let mut keys = Vec::new();
+    crate::reserve_len(&mut keys, n)?;
+    keys.extend((0..n as u64).map(mix64));
     let mut lp = Vec::with_capacity(n);
 
     let mut nel = 0_usize;
@@ -856,27 +892,6 @@ fn run_amd_quotient_graph(
         lp.clear();
         let mut lp_mass = 0_usize;
         let mut released = (len, start);
-        let mut visit = |rows: &mut [Row], j: usize| {
-            if rows[j].weight != 0 && rows[j].reached != p {
-                rows[j].reached = p;
-                lp_mass += rows[j].weight;
-                buckets.remove(rows, j);
-                // Compute external mass as neighbors enter the reach.
-                // If an element is later absorbed its total is ignored.
-                let row = rows[j];
-                for &e in &iw[row.start..row.start + row.elements] {
-                    if rows[e].len != 0 {
-                        let element = &mut elements[e];
-                        if element.pivot != p {
-                            element.pivot = p;
-                            element.external = element.mass;
-                        }
-                        element.external -= row.weight;
-                    }
-                }
-                lp.push(j);
-            }
-        };
         for &e in &iw[start..start + ne] {
             let row = rows[e];
             if row.len > released.0 {
@@ -884,13 +899,13 @@ fn run_amd_quotient_graph(
             }
             if row.len != 0 {
                 for &j in &iw[row.start..row.start + row.len] {
-                    visit(&mut rows, j);
+                    visit(&mut rows, &iw, &mut buckets, &mut lp, &mut lp_mass, p, j);
                 }
                 rows[e].len = 0;
             }
         }
         for &j in &iw[start + ne..start + len] {
-            visit(&mut rows, j);
+            visit(&mut rows, &iw, &mut buckets, &mut lp, &mut lp_mass, p, j);
         }
 
         // L_p is the exact later neighborhood in the active graph. An
@@ -938,7 +953,7 @@ fn run_amd_quotient_graph(
             for idx in 0..cur_ei {
                 let e = indices[idx];
                 if rows[e].len != 0 {
-                    let rem = elements[e].external;
+                    let rem = rows[e].next; // external mass
                     if rem == 0 {
                         // Aggressive absorption: L_e \subseteq L_p.
                         rows[e].len = 0;
@@ -946,7 +961,7 @@ fn run_amd_quotient_graph(
                         indices[w_e] = e;
                         w_e += 1;
                         ext_deg = ext_deg.saturating_add(rem);
-                        h = h.wrapping_add(mix64(e as u64));
+                        h = h.wrapping_add(keys[e]);
                     }
                 }
             }
@@ -960,7 +975,7 @@ fn run_amd_quotient_graph(
                 indices[w_v] = v;
                 w_v += 1;
                 ext_deg = ext_deg.saturating_add(rows[v].weight);
-                h = h.wrapping_add(mix64((v + n) as u64));
+                h = h.wrapping_add(keys[v]);
             }
 
             rows[i].elements = w_e;
@@ -975,11 +990,10 @@ fn run_amd_quotient_graph(
             let bucket = h as usize & hash_mask;
             let (pivot, head) = hash_head[bucket];
             let mut j = if pivot == p + 1 { head } else { NONE };
-            hashes[i] = (h, j);
+            // Reuse the degree link while this vertex is out of its bucket.
+            rows[i].next = j;
             while j != NONE {
-                if hashes[j].0 == h
-                    && indistinguishable(&rows[i], &rows[j], &iw, &mut mark, &mut mark_tag)
-                {
+                if indistinguishable(&rows[i], &rows[j], &iw, &mut mark, &mut mark_tag) {
                     member_next[member_tail[j]] = i;
                     member_tail[j] = member_tail[i];
                     rows[j].weight += nvi;
@@ -988,7 +1002,7 @@ fn run_amd_quotient_graph(
                     rows[i].len = 0;
                     break;
                 }
-                j = hashes[j].1;
+                j = rows[j].next;
             }
             if j == NONE {
                 hash_head[bucket] = (p + 1, i);
@@ -1034,11 +1048,8 @@ fn run_amd_quotient_graph(
         };
         rows[p].start = pos;
         rows[p].len = survivors.len();
-        elements[p] = Element {
-            mass: lp_mass,
-            external: 0,
-            pivot: NONE,
-        };
+        rows[p].prev = lp_mass;
+        rows[p].reached = NONE; // initialize external mass lazily at the next visit
     }
 
     // Order deferred dense vertices last.
