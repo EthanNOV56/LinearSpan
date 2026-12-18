@@ -890,6 +890,86 @@ mod tests {
     use crate::spmv::spmv_csc;
     use linearspan_core::{Error, l2_norm};
 
+    #[test]
+    fn scaled_gram_reconstructs_with_symbolic_fill_after_cancellation() {
+        // Columns of X form K(2,4) in the Gram graph. Every diagonal of
+        // X^T X + I is four or five, so equilibration must undo the input scaling and divide by two.
+        // Each leaf uses three coordinates, two shared with the hubs.
+        let mut x = [[0.0; 12]; 6];
+        for (k, sign) in [1., -1., 1., -1.].into_iter().enumerate() {
+            x[0][3 * k] = 1.;
+            x[1][3 * k + 1] = sign;
+            x[k + 2][3 * k..3 * k + 3].fill(1.);
+        }
+        let order = [0, 2, 1, 3, 4, 5];
+        let shifts = [-400, 200, 400, 0, -250, 40];
+        let gram = |i: usize, j: usize| {
+            x[order[i]]
+                .iter()
+                .zip(x[order[j]])
+                .map(|(u, v)| u * v)
+                .sum::<f64>()
+                + f64::from(i == j)
+        };
+        let mut entries = Vec::new();
+        for i in 0..6 {
+            for j in 0..=i {
+                if gram(i, j) != 0.0 {
+                    entries.push((i, j, gram(i, j) * 2.0_f64.powi(shifts[i] + shifts[j])));
+                }
+            }
+        }
+        let a = CscMat::from_triplets(6, 6, &entries).unwrap();
+        let chol = SparseCholesky::factor(&a).unwrap();
+        let amd = amd_order_csc(a.as_view()).unwrap();
+        let p = chol.perm();
+        assert_eq!(p, amd.perm());
+        assert_ne!(p, chol.inv_perm());
+        for (k, &orig) in p.iter().enumerate() {
+            assert_eq!(chol.inv_perm()[orig], k);
+            assert_eq!(chol.scale.exp(orig), -shifts[orig] - 1);
+        }
+
+        // Eliminate by joining all remaining neighbors of each pivot.
+        let mut graph = [[false; 6]; 6];
+        for (i, row) in graph.iter_mut().enumerate() {
+            for (j, edge) in row.iter_mut().enumerate() {
+                *edge = gram(p[i], p[j]) != 0.0;
+            }
+        }
+        let mut l = [[0.0; 6]; 6];
+        let mut nnz = 0;
+        for (k, col_ptr) in chol.l_col_ptr.windows(2).enumerate() {
+            let rows: Vec<_> = (k..6).filter(|&i| graph[k][i]).collect();
+            let col = col_ptr[0]..col_ptr[1];
+            assert_eq!(chol.l_row_idx[col.clone()], rows);
+            nnz += rows.len();
+            for (&i, &v) in rows.iter().zip(&chol.l_values[col]) {
+                l[i][k] = v;
+                for &j in &rows {
+                    graph[i][j] = true;
+                }
+            }
+        }
+        assert_eq!(amd.estimated_lnz(), nnz);
+        assert_eq!(chol.nnz_l(), nnz);
+        // Opposite signed leaf updates cancel the fill between the hubs.
+        let a = chol.inv_perm()[0];
+        let b = chol.inv_perm()[2];
+        assert!(graph[a][b]);
+        assert_eq!(l[a.max(b)][a.min(b)], 0.0);
+        for (i, row) in l.iter().enumerate() {
+            for (j, other) in l.iter().enumerate() {
+                let dot = row.iter().zip(other).map(|(u, v)| u * v).sum::<f64>();
+                let want = gram(p[i], p[j]) / 4.0;
+                assert!(
+                    (dot - want).abs() <= 8.0 * f64::EPSILON,
+                    "({i},{j}) {dot} vs {want}"
+                );
+            }
+        }
+    }
+
     /// Reference dense Cholesky factorization `A = L L^T` (row-major `n x n`) returning `(L, log_det)`.
     fn dense_cholesky_ref(a: &[f64], n: usize) -> (Vec<f64>, f64) {
         let mut l = vec![0.0_f64; n * n];
