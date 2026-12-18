@@ -959,8 +959,9 @@ fn gemm_general(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
-    super::validate_gemm(beta, c.as_ref(), alpha, a, b, par)?;
-    gemm_dispatch(beta, c, alpha, a, b, par, ws)
+    super::checked_gemm(beta, c, alpha, a, b, par, |c| {
+        gemm_dispatch(beta, c, alpha, a, b, par, ws)
+    })
 }
 
 /// Compute the matrix product $C = A B$, returning a newly allocated 64-byte aligned

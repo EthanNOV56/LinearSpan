@@ -480,9 +480,11 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
         check_gram(Par::Threads(4));
     }
 
+    // Exercise both independent submissions and a packed overwrite whose
+    // input validation, packing and depth blocks share the caller's batch.
     #[cfg(feature = "rayon")]
-    {
-        let (before, after, identical) = check_parallel_batch().unwrap();
+    for (n, repeats) in [(129, 96), (272, 3)] {
+        let (before, after, identical) = check_parallel_batch(n, repeats).unwrap();
         assert_eq!(before, after, "warmed parallel batch allocated");
         assert!(identical, "batch output differs from sequential bits");
     }
@@ -491,9 +493,11 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
 // A single test owns the process-wide allocator. Cross several periods
 // of Rayon's external submission queue inside one worker entry.
 #[cfg(feature = "rayon")]
-fn check_parallel_batch() -> linearspan_core::Result<(AllocSnapshot, AllocSnapshot, bool)> {
+fn check_parallel_batch(
+    n: usize,
+    repeats: usize,
+) -> linearspan_core::Result<(AllocSnapshot, AllocSnapshot, bool)> {
     use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
-    let n = 129;
     let a = Mat::from_fn(n, n, |i, j| ((i * 89 + j * 13) % 257) as f64 / 64.0 - 2.0);
     let mut expected = Mat::zeros(n, n);
     let mut out = Mat::zeros(n, n);
@@ -525,7 +529,7 @@ fn check_parallel_batch() -> linearspan_core::Result<(AllocSnapshot, AllocSnapsh
         };
         run()?;
         let before = snapshot();
-        for _ in 0..96 {
+        for _ in 0..repeats {
             run()?;
         }
         Ok((before, snapshot()))

@@ -587,7 +587,7 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
     let a = a.as_chunks::<4>().0;
     let c = c.as_chunks_mut::<4>().0;
     debug_assert!(!ENDS || (first && rows == 16 && !PACKED));
-    let step = if PACKED { 4 } else { panel.lda / 4 };
+    let step = panel.lda / 4;
     let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| &b[j * panel.ldb..j * panel.ldb + depth]);
     let zero = _mm256_setzero_pd();
     for strip in 0..rows / 16 {
@@ -595,11 +595,13 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
         let data = &a[if PACKED { i * depth } else { i }..];
         let mut acc = [[zero; 4]; WIDTH];
         for p in 0..depth {
-            let left = &data[p * step..p * step + 4];
             let v = cols.map(|col| _mm256_set1_pd(col[p]));
-            for (r, lane) in left.iter().enumerate() {
-                let x = if ENDS {
-                    let vals = left.as_flattened();
+            for r in 0..4 {
+                let x = if PACKED {
+                    // Two vectors per depth, all top halves before all bottom halves.
+                    loadu_pd4(&data[(r / 2 * depth + p) * 2 + r % 2])
+                } else if ENDS {
+                    let vals = data[p * step..p * step + 4].as_flattened();
                     if r == 0 {
                         let tail = &data[p * step + ldc / 4 - 1];
                         let head = _mm256_castpd128_pd256(loadu_pd2(&vals.as_chunks::<2>().0[0]));
@@ -608,7 +610,7 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
                         loadu_pd4(&vals[2..14].as_chunks::<4>().0[r - 1])
                     }
                 } else {
-                    loadu_pd4(lane)
+                    loadu_pd4(&data[p * step + r])
                 };
                 for j in 0..WIDTH {
                     acc[j][r] = _mm256_fmadd_pd(x, v[j], acc[j][r]);
@@ -631,8 +633,8 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
                 }
                 continue;
             }
-            let dst = j * (ldc / 4) + i;
-            for (slot, &value) in c[dst..dst + 4].iter_mut().zip(result) {
+            let dst = j * (ldc / 16) + strip;
+            for (slot, &value) in c.as_chunks_mut::<4>().0[dst].iter_mut().zip(result) {
                 let y = if first {
                     value
                 } else {
@@ -653,21 +655,27 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool>(
     first: bool,
     row: usize,
 ) {
-    // On taller strided panels, halve the passes over A using six columns.
-    // Finish the remaining columns with the original 16-row strips.
+    // Share one pass over A across six columns. The 16-row kernel
+    // handles any remaining 1..5 columns without duplicating B values.
     let mut start = 0;
-    if !PACKED && !ENDS && panel.rows > MC && panel.lda.is_multiple_of(MR) {
+    if !ENDS && (PACKED || panel.lda.is_multiple_of(MR)) {
         let a = a.as_chunks::<MR>().0;
         for out in c.chunks_exact_mut(NR * panel.ldc) {
             let cols = std::array::from_fn(|j| {
                 let p = (start + j) * panel.ldb;
                 &b[p..p + panel.depth]
             });
+            let out = out[row..].as_chunks_mut::<MR>().0;
             for i in 0..panel.rows / MR {
-                let acc = accumulate_8x6_columns(&a[i..], panel.lda / MR, cols);
+                let (left, step) = if PACKED {
+                    (&a[i * panel.depth..][..panel.depth], 1)
+                } else {
+                    (&a[i..], panel.lda / MR)
+                };
+                let acc = accumulate_8x6_columns(left, step, cols);
                 for (j, col) in acc.to_cols().iter().enumerate() {
-                    let p = j * panel.ldc + row + i * MR;
-                    for (slot, &v) in out[p..p + MR].iter_mut().zip(col) {
+                    let p = j * (panel.ldc / MR) + i;
+                    for (slot, &v) in out[p].iter_mut().zip(col) {
                         commit_scalar_entry(slot, v, 1., 0., first);
                     }
                 }
@@ -710,7 +718,9 @@ fn overwrite_full_rows(
     let cols = if count == 1 {
         n
     } else {
-        n.div_ceil(count * 128).next_multiple_of(3)
+        // Use half strips if there are fewer than eight full tasks per worker.
+        let width = if n < 8 * NR * count { NR / 2 } else { NR };
+        n.div_ceil(count * 128).next_multiple_of(width)
     };
 
     let make_panel = |rows, depth| StripPanel {
@@ -757,9 +767,13 @@ fn overwrite_full_rows(
             let rows = (m - row).min(block);
             let packed = &mut packed[..rows * depth];
             distribute_strips(packed, 16 * depth, par, count, |out, strip| {
-                for (p, chunk) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                // Keep one 16-row task, storing each 8-row half contiguously.
+                let lanes = out.as_chunks_mut::<MR>().0;
+                for p in 0..depth {
                     let start = (p + p0) * lda + row + strip * 16;
-                    chunk.copy_from_slice(&a[start..start + 16]);
+                    let col = a[start..start + 16].as_chunks::<MR>().0;
+                    lanes[p] = col[0];
+                    lanes[depth + p] = col[1];
                 }
             });
             distribute_strips(c, m * cols, par, count, |out, col| {
@@ -789,9 +803,7 @@ fn gemm_slab_packed_avx2_fma(
     scratch: &mut [f64],
     direct: Option<DirectColumns<'_>>,
 ) {
-    let m = c_slab.nrows();
-    let n = c_slab.ncols();
-    let k = a.ncols();
+    let (m, n, k) = (c_slab.nrows(), c_slab.ncols(), a.ncols());
     if m == 0 || n == 0 {
         return;
     }
@@ -800,22 +812,12 @@ fn gemm_slab_packed_avx2_fma(
         return;
     }
 
-    let max_mc = m.min(MC);
-    let max_nc = n.min(NC);
-    let max_kc = k.min(KC);
     let left = direct.and_then(|d| d.left);
-    let pa_cap = if left.is_some() {
-        0
-    } else {
-        packed_a_elems(max_mc, max_kc)
-    };
-    let pb_cap = if direct.is_some() {
-        0
-    } else {
-        packed_b_elems(max_nc, max_kc)
-    };
-    let (pack_a, rest) = scratch.split_at_mut(pa_cap);
-    let pack_b = &mut rest[..pb_cap];
+    let max_mc = if left.is_none() { m.min(MC) } else { 0 };
+    let max_nc = if direct.is_none() { n.min(NC) } else { 0 };
+    let max_kc = k.min(KC);
+    let (pack_a, rest) = scratch.split_at_mut(packed_a_elems(max_mc, max_kc));
+    let pack_b = &mut rest[..packed_b_elems(max_nc, max_kc)];
 
     let mut j0 = 0_usize;
     while j0 < n {
@@ -1092,9 +1094,7 @@ fn gemm_avx2_impl(
     ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     debug_assert!(has_avx2_fma());
-    let m = c.nrows();
-    let n = c.ncols();
-    let k = a.ncols();
+    let (m, n, k) = (c.nrows(), c.ncols(), a.ncols());
     if m == 0 || n == 0 {
         return Ok(());
     }
@@ -1614,6 +1614,14 @@ mod tests {
         } else {
             &[
                 (128, 49, KC + 1, 4, 1),
+                (64, 65, 97, 8, 1),
+                (128, 127, KC + 1, 0, 0),
+                (112, 101, 128, 8, 2),
+                (272, 51, KC + 1, 1, 0),
+                (288, 52, KC + 3, 2, 2),
+                (304, 53, 129, 0, 0),
+                (320, 103, 2 * KC + 1, 3, 2),
+                (272, 197, KC + 3, 1, 1),
                 (288, 50, 2 * KC + 3, 1, 1),
                 (112, 95, 127, 8, 2),
                 (112, 96, 127, 8, 2),

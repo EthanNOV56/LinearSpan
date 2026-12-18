@@ -65,30 +65,37 @@ pub(crate) fn check_factor_size(a: MatRef<'_, f64>) -> Result<()> {
     Ok(())
 }
 
-/// Inspect both operands in one parallel pass. On any failure the
-/// canonical validators still select the first argument and logical index.
-/// No output may be written until every worker has returned.
 #[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon"))]
-fn clean_factors(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: linearspan_core::Par) -> bool {
-    use linearspan_core::{Par, auto_gemm_par, execute_chunks};
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn scan_workers(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: linearspan_core::Par) -> usize {
+    use linearspan_core::{Par, auto_gemm_par};
     if matches!(par, Par::Seq | Par::Threads(0 | 1)) {
-        return false;
+        return 1;
     }
     let (m, n, k) = (a.nrows(), b.ncols(), a.ncols());
-    // Allow at least 256 KiB per task to cover the extra pool entry.
+    // Allow at least 256 KiB per task to amortize parallel validation.
     let limit = k.saturating_mul(m.saturating_add(n)) / 32768;
     if m.min(n) < 48
         || k < 96
         || limit < 2
         || (par == Par::Auto && auto_gemm_par(m, k, n) == Par::Seq)
     {
-        return false;
+        return 1;
     }
-    let count = par.partition_budget().min(32).min(limit);
-    if count < 2 {
-        return false;
-    }
+    par.partition_budget().min(32).min(limit)
+}
+
+/// Inspect both operands in one parallel pass. On any failure the
+/// canonical validators still select the first argument and logical index.
+/// No output may be written until every worker has returned.
+#[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon"))]
+fn clean_factors(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: linearspan_core::Par,
+    count: usize,
+) -> bool {
+    use linearspan_core::execute_chunks;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let clean = AtomicBool::new(true);
     execute_chunks(par, count, 1, |start, end| {
         let part = |x: MatRef<'_, f64>| {
@@ -110,13 +117,14 @@ fn clean_factors(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: linearspan_core::P
 }
 
 #[inline]
-fn validate_gemm(
+fn checked_gemm<'c>(
     beta: f64,
-    c: MatRef<'_, f64>,
+    c: MatMut<'c, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: linearspan_core::Par,
+    dispatch: impl FnOnce(MatMut<'c, f64>) -> Result<()> + Send,
 ) -> Result<()> {
     if a.ncols() != b.nrows() {
         return Err(Error::DimensionMismatch {
@@ -143,22 +151,38 @@ fn validate_gemm(
     check_factor_size(b)?;
     validate_finite_slice_named("alpha", &[alpha])?;
     validate_finite_slice_named("beta", &[beta])?;
-    if !c.is_empty() {
-        if alpha != 0.0 && a.ncols() != 0 {
-            #[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon"))]
-            if beta == 0.0 && clean_factors(a, b, par) {
-                return Ok(());
-            }
-            #[cfg(not(all(feature = "simd", target_arch = "x86_64", feature = "rayon")))]
-            let _ = par;
-            validate_active("a", a)?;
-            validate_active("b", b)?;
-        }
-        if beta != 0.0 {
-            validate_active("c", c)?;
-        }
+    if c.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", feature = "rayon")))]
+    let _ = par;
+    if alpha != 0.0 && a.ncols() != 0 {
+        let validate = || {
+            validate_active("a", a)?;
+            validate_active("b", b)
+        };
+        #[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon"))]
+        if beta == 0.0 {
+            let count = scan_workers(a, b, par);
+            if count > 1 {
+                // One pool entry covers validation, packing and all KC
+                // updates. An existing batch keeps its original budget.
+                return par.with_batch(|batch| {
+                    batch.run(|_| {
+                        if !clean_factors(a, b, par, count) {
+                            validate()?;
+                        }
+                        dispatch(c)
+                    })
+                });
+            }
+        }
+        validate()?;
+    }
+    if beta != 0.0 {
+        validate_active("c", c.as_ref())?;
+    }
+    dispatch(c)
 }
 
 /// Compute `C = beta * C + alpha * A * B` as in [`gemm_into`] using a caller-provided
@@ -184,8 +208,9 @@ pub fn gemm_into_with_frame<'exec>(
         if crate::simd::try_overwrite(beta, &mut c, alpha, a, Some(b)) {
             return Ok(());
         }
-        validate_gemm(beta, c.as_ref(), alpha, a, b, par)?;
-        crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame)
+        checked_gemm(beta, c, alpha, a, b, par, |c| {
+            crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame)
+        })
     })
 }
 
