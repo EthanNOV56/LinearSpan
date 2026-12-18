@@ -4,50 +4,29 @@
 //! restoring the original units. Singular values and eigenvalues share it.
 //! No numerical rank threshold is applied to the original binary64 matrix.
 
+use linearspan_core::minor::Prime31;
 use linearspan_core::{Error, MatRef, Result, Workspace};
-
-/// Every finite binary64 number x is an integer times 2^-1074. Compute that
-/// integer modulo a 31-bit prime without ever scaling x in floating point.
-fn residue(x: f64, p: u64) -> u64 {
-    let bits = x.to_bits();
-    let e = (bits >> 52) & 2047;
-    let mantissa = (bits & ((1 << 52) - 1)) | (u64::from(e != 0) << 52);
-    let mut value = mantissa % p;
-    let mut shift = e.saturating_sub(1);
-    let mut factor = 2;
-    while shift != 0 {
-        if shift & 1 != 0 {
-            value = value * factor % p;
-        }
-        shift >>= 1;
-        factor = factor * factor % p;
-    }
-    if bits >> 63 != 0 && value != 0 {
-        p - value
-    } else {
-        value
-    }
-}
 
 /// Rank over the prime field is a lower bound for rank over the reals.
 /// Eliminate one row at a time. Store 31-bit residues exactly in already
 /// allocated f64 buffers, and do all field arithmetic in u64.
-fn rank_mod(
+pub(crate) fn rank_mod(
     a: MatRef<'_, f64>,
     symmetric: bool,
-    p: u64,
+    prime: Prime31,
     retained: usize,
     basis: &mut [f64],
     row: &mut [f64],
 ) -> bool {
+    let p = prime.modulus();
     let n = a.ncols();
     basis.fill(0.0);
     let mut rank = 0;
     for i in 0..a.nrows() {
         for j in 0..n {
-            let mut value = residue(a[(i, j)], p);
+            let mut value = prime.residue(a[(i, j)]);
             if symmetric {
-                value = (value + residue(a[(j, i)], p)) % p;
+                value = (value + prime.residue(a[(j, i)])) % p;
             }
             row[j] = value as f64;
         }
@@ -133,33 +112,20 @@ pub(crate) fn check_rank(
         bytes: usize::MAX,
         align: 64,
     })?;
-    let mut p = (1u64 << 31) - 1;
-    loop {
-        if rank_mod(a, symmetric, p, retained, basis, row) {
+    for prime in Prime31::descending() {
+        if rank_mod(a, symmetric, prime, retained, basis, row) {
             return Err(Error::NumericalInstability {
                 detail: "nonzero spectral value underflowed to zero".to_owned(),
             });
         }
-        bits = bits.saturating_sub(p.ilog2() as usize);
+        bits = bits.saturating_sub(30);
         if bits == 0 {
             return Ok(());
         }
-        loop {
-            if p <= 3 {
-                return Err(Error::NumericalInstability {
-                    detail: "rank verification exhausted its prime field budget".to_owned(),
-                });
-            }
-            p -= 2;
-            let mut d = 3;
-            while d * d <= p && !p.is_multiple_of(d) {
-                d += 2;
-            }
-            if d * d > p {
-                break;
-            }
-        }
     }
+    Err(Error::NumericalInstability {
+        detail: "rank verification exhausted its prime field budget".to_owned(),
+    })
 }
 
 pub(crate) fn check_unscaled_spectrum(

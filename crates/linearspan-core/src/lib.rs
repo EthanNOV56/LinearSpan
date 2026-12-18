@@ -20,6 +20,8 @@ pub mod error;
 pub mod exact;
 pub mod layout;
 pub mod mat;
+#[doc(hidden)]
+pub mod minor;
 pub mod norm;
 pub mod par;
 pub mod scalar;

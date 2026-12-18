@@ -5,7 +5,7 @@
 //! the original coordinates, including when unpermuting the solution.
 
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
-use linearspan_core::{Error, ExactAccumulator, Result, two_prod};
+use linearspan_core::{Error, Result};
 
 use crate::filled_vec;
 
@@ -131,58 +131,10 @@ pub(crate) fn checked_solution(value: f64, shift: i32) -> Result<f64> {
     Ok(out)
 }
 
-/// Evaluate a delicate 2-by-2 Schur complement in the original matrix.
-/// This formula is valid for a single elimination, never for a general
-/// trailing pivot after several columns have been eliminated.
-pub(crate) fn second_cholesky_diagonal(x: f64, y: f64, z: f64) -> Option<f64> {
-    if x <= 0.0 || y <= 0.0 {
-        return None;
-    }
-    if z == 0.0 {
-        return Some(y.sqrt());
-    }
-    let (ex, ey, ez) = (pow2_exponent(x), pow2_exponent(y), pow2_exponent(z));
-    let diff = 2 * ez - ex - ey;
-    if diff >= 2 {
-        return None;
-    }
-    if diff < -55 {
-        return Some(y.sqrt());
-    }
-    // Products of normalized mantissas cannot overflow or underflow.
-    // Their rounded high parts are monotone. On a tie, the exact low
-    // parts decide the sign of xy-z², even for a gap of one bit in 106.
-    let a = scale_by_pow2_exp(x, -ex);
-    let b = scale_by_pow2_exp(y, -ey);
-    let c = scale_by_pow2_exp(z, -ez);
-    let (p, pe) = two_prod(a, b);
-    let (q, qe) = two_prod(c, scale_by_pow2_exp(c, diff));
-    if (p, pe) <= (q, qe) {
-        return None;
-    }
-    let mut delta = ExactAccumulator::new();
-    for term in [p, pe, -q, -qe] {
-        delta.add(term);
-    }
-    let d = delta.finalize() / a;
-    // Take the square root before restoring the exponent. The pivot
-    // itself may underflow even though the diagonal of L is representable.
-    Some(scale_by_pow2_exp(
-        scale_by_pow2_exp(d, ey.rem_euclid(2)).sqrt(),
-        ey.div_euclid(2),
-    ))
-}
-
-/// A non-positive principal minor rules out SPD independently of ordering.
-pub(crate) fn positive_minor(x: f64, y: f64, z: f64) -> bool {
-    second_cholesky_diagonal(x, y, z).is_some()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        SymmetricScale, checked_scale, checked_solution, positive_minor, second_cholesky_diagonal,
-    };
+    use super::{SymmetricScale, checked_scale, checked_solution};
+    use linearspan_core::minor::cholesky_entry;
     use linearspan_core::norm::scale_by_pow2_exp;
 
     #[test]
@@ -208,6 +160,7 @@ mod tests {
 
     #[test]
     fn determinant_sign_survives_product_rounding_and_extreme_scales() {
+        let minor = |a, b, z| cholesky_entry(2, None, |i, j| [[a, z], [z, b]][i][j]).unwrap();
         let eps = f64::EPSILON;
         let x = 1.0 + eps;
         let y = 1.0 + 2.0_f64.powi(-25) + 2.0 * eps;
@@ -215,12 +168,11 @@ mod tests {
         // The two products round to the same value, but xy-z² = eps².
         assert_eq!(x * y, z * z);
         for e in [-800, 0, 800] {
-            let s = second_cholesky_diagonal(scale_by_pow2_exp(x, e), scale_by_pow2_exp(y, -e), z)
-                .unwrap();
+            let s = minor(scale_by_pow2_exp(x, e), scale_by_pow2_exp(y, -e), z).unwrap();
             assert!((s / scale_by_pow2_exp(eps / x.sqrt(), -e / 2) - 1.0).abs() <= 2.0 * eps);
         }
-        assert!(!positive_minor(1.0, 1.0 + 2.0 * eps, 1.0 + eps));
-        assert!(!positive_minor(2., 2., 2.));
-        assert!(!positive_minor(f64::MAX, f64::MAX, f64::MAX));
+        assert!(minor(1.0, 1.0 + 2.0 * eps, 1.0 + eps).is_none());
+        assert!(minor(2., 2., 2.).is_none());
+        assert!(minor(f64::MAX, f64::MAX, f64::MAX).is_none());
     }
 }

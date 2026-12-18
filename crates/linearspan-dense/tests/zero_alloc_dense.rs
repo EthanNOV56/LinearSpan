@@ -264,6 +264,20 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     let mut svd_sol_mat = Mat::<f64>::zeros(p_qr, 3);
     let mut svd_pinv_out = Mat::<f64>::zeros(p_qr, m_qr);
 
+    // The last four rows form 4 I - 11ᵀ with a single ULP added to
+    // A[3,3]. The positive last pivot needs the modular minor check.
+    let delicate = Mat::from_fn(51, 51, |i, j| {
+        if i.min(j) < 47 {
+            f64::from(i == j)
+        } else if i != j {
+            -1.0
+        } else if j == 50 {
+            3.0_f64.next_up()
+        } else {
+            3.0
+        }
+    });
+    let mut delicate_work = delicate.to_row_major();
     let mut ws = Workspace::new();
 
     let mut run_all = |ws: &mut Workspace| -> f64 {
@@ -273,6 +287,9 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
         Cholesky::solve_with_factor_into(spd_work.as_ref(), rhs_blk.as_ref(), sol_blk.as_mut())
             .unwrap();
         let mut acc = sol_blk[0];
+        delicate_work.as_mut().copy_from(delicate.as_ref()).unwrap();
+        Cholesky::factor_in_place(delicate_work.as_mut(), Par::Seq, ws).unwrap();
+        assert_eq!(delicate_work[(50, 50)], (3.0_f64.next_up() - 3.0).sqrt());
         chol_owned
             .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
             .unwrap();

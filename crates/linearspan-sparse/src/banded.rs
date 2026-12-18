@@ -1,13 +1,11 @@
 //! Symmetric positive definite (SPD) banded Cholesky factorization, linear solver,
 //! and Takahashi (1973) exact `O(n b^2)` banded inverse trace `tr(A^{-1} B)`.
 
+use linearspan_core::minor::PivotProbe;
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result, Workspace};
 
-use crate::equilibration::{
-    SymmetricScale, checked_scale, checked_solution, needs_scaling, positive_minor,
-    second_cholesky_diagonal,
-};
+use crate::equilibration::{SymmetricScale, checked_scale, checked_solution, needs_scaling};
 
 use crate::{filled_vec, neumaier_add, validate_finite_slice};
 
@@ -119,7 +117,8 @@ impl BandedCholesky {
     /// - [`Error::DimensionMismatch`] if any subdiagonal band has length other than `n - k` or `n`,
     /// - [`Error::NonFiniteInput`] if any active entry of `lower_bands` is `NaN` or infinite,
     /// - [`Error::NotPositiveDefinite`] if a non-positive pivot is encountered, or
-    /// - [`Error::NumericalInstability`] if a transformed entry loses bits or a factor is out of range.
+    /// - [`Error::NumericalInstability`] if a transformed entry loses bits, a factor
+    ///   is out of range, or the bounded minor check cannot resolve a suspect pivot.
     pub fn factor(lower_bands: &[&[f64]]) -> Result<Self> {
         let (n, bandwidth) = validate_lower_bands(lower_bands, None, "lower_bands")?;
         let stride = bandwidth + 1;
@@ -149,6 +148,16 @@ impl BandedCholesky {
             }
         }
 
+        // Scaling was checked on every active entry above. Verification must
+        // read the original bands, even after in-place trailing updates.
+        let get = |i: usize, j: usize| {
+            lower_bands.get(i - j).map_or(0.0, |band| {
+                scale_by_pow2_exp(band[j], scale.exp(i) + scale.exp(j))
+            })
+        };
+        // Only the next bandwidth rows can still receive updates.
+        let mut probes = filled_vec(stride, PivotProbe::default())?;
+
         // Right-looking column-oriented banded Cholesky: O(n b^2) time, contiguous inner AXPY.
         for j in 0..n {
             let col_j_base = j * stride;
@@ -158,43 +167,40 @@ impl BandedCholesky {
                 .ok_or_else(|| Error::InvalidInput {
                     detail: "banded factor diagonal index out of bounds".to_owned(),
                 })?;
-            let original = if scale.is_active() {
-                scale.entry(j, j, diagonal[j])?
-            } else {
-                diagonal[j]
-            };
-            let delicate = diag <= (bandwidth.max(4) as f64 * f64::EPSILON) * original;
-            let l_jj = if n == 2 && j == 1 && bandwidth == 1 && delicate {
-                // A single elimination admits an exact determinant sign test
-                // even when the rounded Schur complement is zero or negative.
-                second_cholesky_diagonal(
-                    scale.entry(0, 0, diagonal[0])?,
-                    original,
-                    scale.entry(1, 0, lower_bands[1][0])?,
-                )
-                .ok_or(Error::NotPositiveDefinite {
+            let original = get(j, j);
+            if original <= 0.0 || !diag.is_finite() {
+                return Err(Error::NotPositiveDefinite {
                     pivot_index: j,
-                    pivot_value: diag.min(0.0),
-                })?
+                    pivot_value: diag,
+                });
+            }
+            let mut state = std::mem::take(&mut probes[j % stride]);
+            let mut l_jj = if diag > 0.0 { diag.sqrt() } else { 0.0 };
+            state.finish(original, l_jj);
+            let certified = if state.suspect() {
+                state
+                    .verify(j, l_jj, get, |r, c| {
+                        if r - c <= bandwidth {
+                            l_data[c * stride + (r - c)]
+                        } else {
+                            0.0
+                        }
+                    })
+                    .map_err(|err| match err {
+                        Error::NotPositiveDefinite { pivot_index, .. } if diag < 0.0 => {
+                            Error::NotPositiveDefinite {
+                                pivot_index,
+                                pivot_value: diag,
+                            }
+                        }
+                        other => other,
+                    })?
             } else {
-                if !diag.is_finite() || diag <= 0.0 {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: j,
-                        pivot_value: diag,
-                    });
-                }
-                // Rounding can make a nonpositive principal minor appear positive.
-                if delicate
-                    && (j.saturating_sub(bandwidth)..j)
-                        .any(|i| !positive_minor(diagonal[i], diagonal[j], lower_bands[j - i][i]))
-                {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: j,
-                        pivot_value: 0.0,
-                    });
-                }
-                diag.sqrt()
+                None
             };
+            if let Some(col) = &certified {
+                l_jj = col.diagonal();
+            }
             let inv_l_jj = 1.0 / l_jj;
             if !l_jj.is_finite() || !inv_l_jj.is_finite() {
                 return Err(Error::NumericalInstability {
@@ -216,8 +222,14 @@ impl BandedCholesky {
             if let Some(sub_j) = l_data.get_mut((col_j_base + 1)..=(col_j_base + k_max)) {
                 for (offset, val) in sub_j.iter_mut().enumerate() {
                     let before = *val;
-                    *val *= inv_l_jj;
-                    if !val.is_finite() || (*val == 0.0 && before != 0.0) {
+                    if let Some(col) = &certified {
+                        // An exact mixed minor may be zero even when the
+                        // rounded trailing entry contains a residual.
+                        *val = col.edge(j + 1 + offset, get)?;
+                    } else {
+                        *val *= inv_l_jj;
+                    }
+                    if !val.is_finite() || (certified.is_none() && *val == 0.0 && before != 0.0) {
                         return Err(Error::NumericalInstability {
                             detail: format!(
                                 "banded Cholesky subdiagonal out of range at column {j}"
@@ -248,6 +260,7 @@ impl BandedCholesky {
                 if l_cj == 0.0 {
                     continue;
                 }
+                probes[(j + c_off) % stride].add(l_cj, state);
                 let neg_l_cj = -l_cj;
                 let update_len = k_max - c_off + 1;
                 let dst_start = (c_off - 1) * stride;

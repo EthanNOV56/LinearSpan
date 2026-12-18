@@ -12,10 +12,8 @@
 //! - If only the diagonal and upper triangle are stored, the solver factors a diagonal
 //!   matrix. A missing or nonpositive diagonal entry yields [`Error::NotPositiveDefinite`].
 
-use crate::equilibration::{
-    SCALE_EXP_THRESHOLD, SymmetricScale, checked_solution, needs_scaling, positive_minor,
-    second_cholesky_diagonal,
-};
+use crate::equilibration::{SCALE_EXP_THRESHOLD, SymmetricScale, checked_solution, needs_scaling};
+use linearspan_core::minor::{CertifiedColumn, PivotProbe};
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result};
 
@@ -174,12 +172,15 @@ impl SparseCholesky {
             }
             x[col] = 0.0;
             *d = (-l_kj).mul_add(l_kj, *d);
-            let pos = col_write[col];
-            self.l_row_idx[pos] = k;
-            self.l_values[pos] = l_kj;
-            col_write[col] = pos + 1;
+            self.append(&mut col_write[col], k, l_kj);
         }
         Ok(())
+    }
+
+    fn append(&mut self, pos: &mut usize, row: usize, value: f64) {
+        self.l_row_idx[*pos] = row;
+        self.l_values[*pos] = value;
+        *pos += 1;
     }
 
     /// Factorize a symmetric positive definite owned [`CscMat`] as $P D A D P^\top = L L^\top$.
@@ -208,7 +209,7 @@ impl SparseCholesky {
     /// - [`Error::NotPositiveDefinite`] if any diagonal entry is missing (`0.0`) or `<= 0.0`,
     ///   or if a non-positive pivot is encountered during elimination, or
     /// - [`Error::NumericalInstability`] if symbolic nonzero counts or intermediate arithmetic
-    ///   overflow.
+    ///   overflow, or the bounded minor check cannot resolve a suspect pivot.
     pub fn factor_view(a: CscView<'_, f64>) -> Result<Self> {
         let n = a.nrows();
         if a.ncols() != n {
@@ -308,6 +309,15 @@ impl SparseCholesky {
         let mut sum_ln_diag = 0.0_f64;
         let mut comp_ln_diag = 0.0_f64;
 
+        // Permutation scatters C into unsorted columns. Only the cold
+        // verification path needs random access to these original entries.
+        let get = |i: usize, j: usize| {
+            (c_col_ptr[i]..c_col_ptr[i + 1])
+                .find(|&pos| c_row_idx[pos] == j)
+                .map_or(0.0, |pos| c_values[pos])
+        };
+        let mut probes = filled_vec(n, PivotProbe::default())?;
+        let mut certified: Vec<(usize, CertifiedColumn)> = Vec::new();
         let relative_roundoff = n.max(4) as f64 * f64::EPSILON;
         let mut k = 0;
         while k < n {
@@ -346,8 +356,26 @@ impl SparseCholesky {
             // combine consecutive columns in this row's topological reach.
             let diagonal_k = d;
             let roundoff = relative_roundoff * diagonal_k;
+            let mut state = PivotProbe::default();
             let mut reach = &reach_stack[top..];
             while let Some(&j) = reach.first() {
+                // Certified columns only exist on the fused singleton pass.
+                // Propagate the corrected edge through x before solving any
+                // subsequent column, even if that edge is exactly zero.
+                if !certified.is_empty()
+                    && let Ok(at) = certified.binary_search_by_key(&j, |&(col, _)| col)
+                {
+                    let edge = certified[at].1.edge(k, get)?;
+                    chol.panel::<1>(j, col_write[j]).each_row(|r, [v]| {
+                        x[r] = (-edge).mul_add(v, x[r]);
+                    });
+                    x[j] = 0.0;
+                    d = (-edge).mul_add(edge, d);
+                    chol.append(&mut col_write[j], k, edge);
+                    state.add(edge, probes[j]);
+                    reach = &reach[1..];
+                    continue;
+                }
                 let width = usize::from(widths[j]).min(reach.len());
                 let used = match width {
                     4 if reach[1] == j + 1 && reach[2] == j + 2 && reach[3] == j + 3 => {
@@ -371,12 +399,17 @@ impl SparseCholesky {
                         1
                     }
                 };
+                for &col in &reach[..used] {
+                    state.add(chol.l_values[col_write[col] - 1], probes[col]);
+                }
                 reach = &reach[used..];
             }
 
             // A small or negative pivot can be sensitive to roundoff in earlier
             // updates. Recompute once with fused products before deciding SPD.
             // Resetting the write cursors hides all previous factor entries.
+            let mut l_kk = if d > 0.0 { d.sqrt() } else { 0.0 };
+            state.finish(diagonal_k, l_kk);
             if !chol.fused && d <= roundoff {
                 chol.fused = true;
                 widths.fill(1);
@@ -400,58 +433,45 @@ impl SparseCholesky {
                     detail: format!("Cholesky pivot overflowed or became NaN at step {k}"),
                 });
             }
-            let l_kk = if n == 2 && k == 1 && d <= roundoff {
-                // The Schur complement can be smaller than the rounding
-                // error in L[1,0]. Recover it from the original C entries.
-                let mut off_diag = 0.0;
-                for pos in c_col_ptr[1]..c_col_ptr[2] {
-                    if c_row_idx[pos] == 0 {
-                        off_diag = c_values[pos];
-                    }
-                }
-                second_cholesky_diagonal(c_values[0], diagonal_k, off_diag).ok_or(
-                    Error::NotPositiveDefinite {
-                        pivot_index: k,
-                        pivot_value: d.min(0.0),
-                    },
-                )?
-            } else {
-                if d <= 0.0 {
-                    let unscaled = scale_by_pow2_exp(d, -2 * chol.scale.exp(chol.perm[k]));
-                    let reported = if unscaled.is_finite() && (unscaled < 0.0 || d == 0.0) {
-                        unscaled
-                    } else {
-                        d
-                    };
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: k,
-                        pivot_value: reported,
-                    });
-                }
-
-                // sqrt followed by division can turn a singular 2x2 block
-                // into a tiny positive pivot. Check the original lower triangle
-                // only for edges to earlier columns in the elimination order.
-                if d <= roundoff {
-                    let i = chol.perm[k];
-                    for &prev in &c_row_idx[c_col_ptr[k]..c_col_ptr[k + 1]] {
-                        let j = chol.perm[prev];
-                        if i != j
-                            && !positive_minor(
-                                diagonal(i),
-                                diagonal(j),
-                                a.get_or_zero(i.max(j), i.min(j)),
-                            )
-                        {
-                            return Err(Error::NotPositiveDefinite {
-                                pivot_index: k,
-                                pivot_value: 0.0,
-                            });
+            if state.suspect() {
+                // Each factor column is sorted only in the written prefix.
+                let factor = |i: usize, j: usize| {
+                    let start = chol.l_col_ptr[j];
+                    chol.l_row_idx[start..col_write[j]]
+                        .binary_search(&i)
+                        .map_or(0.0, |pos| chol.l_values[start + pos])
+                };
+                if let Some(col) = state.verify(k, l_kk, get, factor).map_err(|err| {
+                    if d < 0.0 && matches!(err, Error::NotPositiveDefinite { .. }) {
+                        let unscaled = scale_by_pow2_exp(d, -2 * chol.scale.exp(chol.perm[k]));
+                        Error::NotPositiveDefinite {
+                            pivot_index: k,
+                            pivot_value: if unscaled.is_finite() && unscaled < 0.0 {
+                                unscaled
+                            } else {
+                                d
+                            },
                         }
+                    } else {
+                        err
+                    }
+                })? {
+                    // A growth trigger can fire before a tiny pivot.
+                    // Use singleton panels from here on so no later
+                    // panel solve can skip a certified edge.
+                    if !chol.fused {
+                        chol.fused = true;
+                        widths.fill(1);
+                    }
+                    l_kk = col.diagonal();
+                    if col_write[k] + 1 < chol.l_col_ptr[k + 1] {
+                        let len = certified.len() + 1;
+                        crate::reserve_len(&mut certified, len)?;
+                        certified.push((k, col));
                     }
                 }
-                d.sqrt()
-            };
+            }
+            probes[k] = state;
             neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
 
             // Diagonal entry `(k, l_kk)` is stored first in column `k`.
