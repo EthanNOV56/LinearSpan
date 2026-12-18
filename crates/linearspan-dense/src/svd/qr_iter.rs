@@ -331,9 +331,16 @@ fn shifted_sweep_forward(
     let mut f = (d_lo.abs() - shift) * (1.0_f64.copysign(d_lo) + shift / d_lo);
     let mut g = e[lo];
 
+    // Delay each left basis rotation until the following right
+    // coefficients are ready. This overlaps the scalar chase with
+    // independent vector updates and preserves each basis's order.
+    let (mut prev_c, mut prev_s) = (1., 0.);
     for i in lo..hi {
         let (c_r, s_r, r_r) = givens_rotation(f, g);
         if i > lo {
+            if want_u {
+                apply_givens_cols(u.reborrow_mut(), i - 1, i, prev_c, prev_s)?;
+            }
             e[i - 1] = r_r;
         }
         let di = d[i];
@@ -342,10 +349,6 @@ fn shifted_sweep_forward(
         e[i] = c_r.mul_add(ei, -s_r * di);
         g = s_r * d[i + 1];
         d[i + 1] *= c_r;
-
-        if want_vt {
-            apply_givens_rows(vt.reborrow_mut(), i, i + 1, c_r, s_r)?;
-        }
 
         let (c_l, s_l, r_l) = givens_rotation(f, g);
         d[i] = r_l;
@@ -358,11 +361,15 @@ fn shifted_sweep_forward(
             e[i + 1] *= c_l;
         }
 
-        if want_u {
-            apply_givens_cols(u.reborrow_mut(), i, i + 1, c_l, s_l)?;
+        if want_vt {
+            apply_givens_rows(vt.reborrow_mut(), i, i + 1, c_r, s_r)?;
         }
+        (prev_c, prev_s) = (c_l, s_l);
     }
 
+    if want_u {
+        apply_givens_cols(u.reborrow_mut(), hi - 1, hi, prev_c, prev_s)?;
+    }
     e[hi - 1] = f;
     Ok(())
 }
@@ -384,9 +391,16 @@ fn shifted_sweep_backward(
     let mut f = (d_hi.abs() - shift) * (1.0_f64.copysign(d_hi) + shift / d_hi);
     let mut g = e[hi - 1];
 
+    // Delay each right basis rotation until the following left
+    // coefficients are ready. This overlaps the scalar chase with
+    // independent vector updates and preserves each basis's order.
+    let (mut prev_c, mut prev_s) = (1., 0.);
     for i in ((lo + 1)..=hi).rev() {
         let (c_l, s_l, r_l) = givens_rotation(f, g);
         if i < hi {
+            if want_vt {
+                apply_givens_rows(vt.reborrow_mut(), i, i + 1, prev_c, -prev_s)?;
+            }
             e[i] = r_l;
         }
         let di = d[i];
@@ -395,10 +409,6 @@ fn shifted_sweep_backward(
         e[i - 1] = c_l.mul_add(ei1, -s_l * di);
         g = s_l * d[i - 1];
         d[i - 1] *= c_l;
-
-        if want_u {
-            apply_givens_cols(u.reborrow_mut(), i - 1, i, c_l, -s_l)?;
-        }
 
         let (c_r, s_r, r_r) = givens_rotation(f, g);
         d[i] = r_r;
@@ -411,11 +421,15 @@ fn shifted_sweep_backward(
             e[i - 2] *= c_r;
         }
 
-        if want_vt {
-            apply_givens_rows(vt.reborrow_mut(), i - 1, i, c_r, -s_r)?;
+        if want_u {
+            apply_givens_cols(u.reborrow_mut(), i - 1, i, c_l, -s_l)?;
         }
+        (prev_c, prev_s) = (c_r, s_r);
     }
 
+    if want_vt {
+        apply_givens_rows(vt.reborrow_mut(), lo, lo + 1, prev_c, -prev_s)?;
+    }
     e[lo] = f;
     Ok(())
 }
