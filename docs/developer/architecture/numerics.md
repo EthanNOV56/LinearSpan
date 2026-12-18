@@ -675,6 +675,23 @@ stays $e_1$ through this step. The bidiagonal QR sweeps rotate both
 bases afterwards. For wide matrices, transpose the input and exchange
 the roles of the bases.
 
+### Certifying a short outer product
+
+For a nonzero pivot $p=A_{ij}$, write $c=A_{:j}$ and $r=A_{i:}$.
+The identities $p A_{kl}=c_k r_l$ for every $k,l$ are equivalent to
+$A=c r/p$. An ordinary floating-point product test can miss a second
+direction. For example, $(1+2^{-52})(1-2^{-53})$ rounds to one but is
+strictly larger. When each nonzero magnitude is in $[2^{-200},2^{200})$,
+both products and their fused rounding residuals fit comfortably in
+binary64. Compare both parts of each product before declaring rank one.
+
+The Frobenius norm is then the only positive singular value. The two
+Householder reflectors of the pivot column and row give orthonormal
+completions. Evaluate each leading component by division to avoid
+cancellation in $1-\tau$. The signs of the pivot and both reflector
+diagonals determine the relative orientation of the two vectors.
+If the proof fails, continue with the full bidiagonal reduction.
+
 ### Keeping small factors in the singular-vector reconstruction
 
 In the bidiagonal divide-and-conquer merge, let $D_i=d_i^2$ denote the

@@ -362,17 +362,21 @@ impl ThinSvdBuffer {
         }
         let rank = if direct {
             let e = &mut [0.; crate::qr_small::SHORT_ROWS][..k - 1];
-            super::bidiag::reduce_short(left.as_mut(), right.as_mut(), &mut f.s, e).and_then(|()| {
-                let rank = bidiagonal_rank(&f.s, e);
-                bidiag_svd_qr(
-                    &mut f.s,
-                    e,
-                    left.as_mut(),
-                    right.as_mut().transpose_mut(),
-                    shift,
-                )?;
-                Ok(rank)
-            })
+            // Padded input may have bypassed the packed range check.
+            let ordinary =
+                ordinary || (shift == 0 && crate::qr_small::ordinary_design(left.as_ref())?);
+            super::bidiag::reduce_short(left.as_mut(), right.as_mut(), &mut f.s, e, ordinary)
+                .and_then(|()| {
+                    let rank = bidiagonal_rank(&f.s, e);
+                    bidiag_svd_qr(
+                        &mut f.s,
+                        e,
+                        left.as_mut(),
+                        right.as_mut().transpose_mut(),
+                        shift,
+                    )?;
+                    Ok(rank)
+                })
         } else {
             scratch.factor(f, tall, par, inner, ws, shift)
         }

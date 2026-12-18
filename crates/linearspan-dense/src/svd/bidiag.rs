@@ -9,7 +9,7 @@ use linearspan_blas::{
     build_block_householder_t, gemm_into, gemv_into, gemv_t_into, ger_into, householder_reflector,
     scal,
 };
-use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace};
+use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace, l2_norm, two_prod};
 
 /// Panel block size for `dgebrd`/`dlabrd` blocked Golub–Kahan bidiagonalization and `dorgbr`
 /// compact-WY accumulation.
@@ -58,6 +58,36 @@ fn expand_basis(data: &mut [f64], m: usize, tau: &[f64], offset: usize) -> Resul
     Ok(())
 }
 
+// For an ordinary nonzero input, use a nonzero pivot and test every
+// two-by-two minor through it. A nonzero product lies in [2^-400,2^400),
+// so the FMA residual is exact, including its lowest possible bit at
+// 2^-504. Checking both parts distinguishes rounded-product collisions.
+#[inline(always)]
+fn outer_pivot(data: &[f64], m: usize) -> Option<usize> {
+    let pivot = data.iter().position(|&x| x != 0.)?;
+    let r = pivot % m;
+    let base = pivot - r;
+    let reference = &data[base..base + m];
+    let p = reference[r];
+    // For a generic dense matrix one rounded mismatch normally
+    // rules out rank one before examining the complete column.
+    let probe = usize::from(r == 0);
+    for col in data[base + m..].chunks_exact(m) {
+        let t = col[r];
+        if col[probe] * p != reference[probe] * t {
+            return None;
+        }
+        if !col.iter().zip(reference).fold(true, |ok, (&x, &y)| {
+            let (a, b) = two_prod(x, p);
+            let (c, d) = two_prod(y, t);
+            ok & (a == c) & (b == d)
+        }) {
+            return None;
+        }
+    }
+    Some(pivot)
+}
+
 // For short matrices work directly in the two outputs. Store left and
 // right reflectors in separate contiguous columns. No R, T or packed
 // panel products are needed before bidiagonal QR iteration.
@@ -66,6 +96,7 @@ pub(super) fn reduce_short(
     mut right: MatMut<'_, f64>,
     d: &mut [f64],
     e: &mut [f64],
+    ordinary: bool,
 ) -> Result<()> {
     use crate::qr_small::{SHORT_ROWS, apply_short, short_reflector};
     let (m, n) = (left.nrows(), left.ncols());
@@ -79,6 +110,41 @@ pub(super) fn reduce_short(
         move || {
             let mut tau_u = [0.; SHORT_ROWS];
             let mut tau_v = [0.; SHORT_ROWS];
+            if ordinary
+                && n > 1
+                && let Some(index) = outer_pivot(u, m)
+            {
+                // A = c r^T / p for the pivot column, row and pivot.
+                // The Frobenius norm is the unique positive singular value.
+                let sigma = l2_norm(u);
+                // All columns preceding the pivot are identically zero.
+                let pivot = u[index];
+                let i = index % m;
+                for (dst, col) in v[..n].iter_mut().zip(u.chunks_exact(m)) {
+                    *dst = col[i];
+                }
+                let start = index - i;
+                if start != 0 {
+                    u.copy_within(start..start + m, 0);
+                }
+                let (a, b) = (u[0], v[0]);
+                let (cu, tu) = checked_reflector(short_reflector(&mut u[..m]))?;
+                let (cv, tv) = checked_reflector(short_reflector(&mut v[..n]))?;
+                tau_u[0] = tu;
+                tau_v[0] = tv;
+                expand_basis(u, m, &tau_u[..n], 0)?;
+                expand_basis(v, n, &tau_v[..n], 0)?;
+                // Avoid cancellation in 1 - tau when the first component
+                // is tiny. The reflector maps e_0 to c/cu or r/cv.
+                u[0] = a / cu;
+                v[0] = b / cv;
+                d.fill(0.);
+                e.fill(0.);
+                // cu, cv and the pivot have magnitudes in
+                // [2^-200,2^203], so their signed product is normal.
+                d[0] = sigma.copysign(cu * cv * pivot);
+                return Ok(());
+            }
             let mut work = [0.; SHORT_ROWS];
             let mut trailing = &mut *u;
             // Right reflectors start at row one. The first and last
@@ -789,6 +855,17 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rounded_products_alone_cannot_prove_rank_one() {
+        for e in [-199, 0, 199] {
+            let z = crate::pow2_f64(e);
+            // (1 + 2^-52) (1 - 2^-53) rounds to one but is strictly larger.
+            let a = [z, z.next_up(), z.next_down(), z];
+            assert_eq!(a[0] * a[3], a[1] * a[2]);
+            assert_eq!(super::outer_pivot(&a, 2), None);
         }
     }
 }

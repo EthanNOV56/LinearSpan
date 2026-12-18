@@ -688,6 +688,37 @@ mod tests {
     }
 
     #[test]
+    fn short_exact_outer_product_keeps_small_components_and_completes_both_bases() {
+        let small = crate::pow2_f64(-100);
+        let large = crate::pow2_f64(95);
+        let x = [small, 0., -3., large, -large, 0., -small];
+        let y = [-small, -1.25, 0., large, 1.25];
+        for offset in [0, 1] {
+            let a = Mat::from_fn(x.len(), y.len(), |i, j| {
+                if i < offset || j < offset {
+                    -0.
+                } else {
+                    x[i] * y[j]
+                }
+            });
+            for input in [a.as_ref(), a.as_ref().transpose()] {
+                let svd = ThinSvd::factor_thin(input).unwrap();
+                verify_thin_svd_invariants(input, &svd, 1e-13);
+                assert_eq!(svd.rank(Some(0.)).unwrap(), 1);
+                assert_eq!(svd.rank(Some(1.)).unwrap(), 0);
+                assert!(svd.singular_values()[1..].iter().all(|s| s.to_bits() == 0));
+                for j in 0..input.ncols() {
+                    for i in 0..input.nrows() {
+                        let v = svd.u()[(i, 0)] * svd.singular_values()[0] * svd.v()[(j, 0)];
+                        let expected = input[(i, j)];
+                        assert!((v - expected).abs() <= 1e-13 * expected.abs());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn thin_svd_covers_1x1_square_1_to_64_blocked_bidiag_parity_and_zero_matrices() {
         // 1x1 negative, zero, positive.
         for &val in &[-4.25_f64, 0.0, 7.5] {
