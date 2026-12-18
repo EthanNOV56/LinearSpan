@@ -656,9 +656,15 @@ fn checked_compact(c: &mut [f64], a: &[f64], n: usize, k: usize) -> bool {
         let mut bottom = [z; 4];
         for p in 0..k {
             let v = &a[p * rows + j];
-            rank1_update_8x4!(acc, v, v[0], v[1], v[2], v[3]);
-            let low = loadu_pd4(&v.as_chunks::<4>().0[1]);
+            // Interleave each panel column with its corner column so the
+            // twelve accumulators and broadcasts fit in the YMM registers.
+            let (halves, _) = v.as_chunks::<4>();
+            let top = loadu_pd4(&halves[0]);
+            let low = loadu_pd4(&halves[1]);
             for l in 0..4 {
+                let b = _mm256_set1_pd(v[l]);
+                acc[l][0] = _mm256_fmadd_pd(top, b, acc[l][0]);
+                acc[l][1] = _mm256_fmadd_pd(low, b, acc[l][1]);
                 bottom[l] = _mm256_fmadd_pd(low, _mm256_set1_pd(v[l + 4]), bottom[l]);
             }
         }
