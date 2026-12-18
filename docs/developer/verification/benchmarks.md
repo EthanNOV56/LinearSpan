@@ -4,46 +4,49 @@
 
 ## Measured on 2026-12-18
 
-The historical main suite at `6d9c816` included 15 application-specific
-pairs. Its total below predates the current 115-pair catalog. The old
-result cannot establish a pass on the new suite.
+**Release pending.** At `e19ced3`, LinearSpan won 114 of 115 main
+comparisons and beat every scheduled rival on 30 of 77 ecosystem
+workloads. These figures answer different questions. The main suite
+includes 109 comparisons against faer and six against independent
+references. The ecosystem report groups 271 pairs by workload, including
+the thread count. The suites overlap and their totals cannot be added.
 
-**Release pending.** A win requires a correct result on both sides and a
-strictly lower median time in every process run. The same operation appears
-in several suites, so the counts below cannot be added. The comparison
-counts each implementation and thread budget separately.
+A win requires valid output on both sides and a strictly lower
+LinearSpan median in every run. A single tie, loss or invalid result
+blocks a win for the pair and its whole workload.
 
-| Revision | Suite | Runs | Always faster | Tied or slower at least once | Failed validation |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `6d9c816` | Main Rust suite | 3 | 116 / 130 | 14 | 0 |
-| `6d9c816` | Small, performance core | 5 | 20 / 20 | 0 | 0 |
-| `6d9c816` | Small, efficiency core | 5 | 11 / 20 | 9 | 0 |
-| `4b6bb9d` | faer, ndarray, nalgebra and NumPy | 3 | 125 / 206 | 80 | 1 |
-| `4b6bb9d` | SciPy solvers | 3 | 19 / 30 | 11 | 0 |
+| Suite | Runs | Always faster | Tied or slower at least once | Failed validation |
+| --- | ---: | ---: | ---: | ---: |
+| Main Rust suite | 3 | 114 / 115 | 1 | 0 |
+| Small, performance core | 5 | 18 / 20 | 2 | 0 |
+| Small, efficiency core | 5 | 19 / 20 | 1 | 0 |
+| faer, ndarray, nalgebra and NumPy | 3 | 146 / 206 | 59 | 1 |
+| SciPy solvers | 3 | 22 / 30 | 8 | 0 |
+| ndarray-linalg | 3 | 14 / 21 | 7 | 0 |
+| Eigen and CHOLMOD | 3 | 8 / 14 | 6 | 0 |
 
 - **Machine.** Intel Core Ultra 9 285H on Linux x86-64 with AVX2 and FMA.
-  The main and external suites used CPUs 0–3. Small runs used CPU 2 and
-  CPU 8 separately. Other cores could be active. These are observations
-  on one machine, with no confidence interval or cross-platform claim.
+  The main and ecosystem suites used CPUs 0–3. Small runs used CPU 2 and
+  CPU 8 separately. Other cores could be active. These observations cover
+  one machine. The ranges below show variation across runs.
 - **Build.** Rust 1.100.0, release profile, thin LTO, one code generation
-  unit, benchmark crate with Rayon. External drivers used Python 3.14.0,
-  NumPy 2.5.5 with scipy-openblas 0.3.34.237.2 and SciPy 1.18.1 with
-  scipy-openblas 0.3.31.dev. Thread counts are requested budgets.
+  unit, benchmark crate with Rayon. The main and small suites used the
+  default benchmark features. All four ecosystem suites used a single
+  Rust executable with the `ndarray-linalg` feature and system OpenBLAS
+  0.3.32. External drivers used Python 3.14.0, NumPy 2.5.5 with
+  scipy-openblas 0.3.34.237.2, SciPy 1.18.1 with scipy-openblas 0.3.31.dev,
+  Eigen 3.4.0 and CHOLMOD 5.3.4.
 - **Limitations.** The main suite has 11 additional one-sided observations.
-  The runs measure numerical operations and exclude application integration.
-  A first three-run SciPy series had 18 consistent wins. The repeated
-  series shown above had 19.
-  Comparisons can move around parity between runs.
+  Thread counts are requested budgets. The tests exclude application
+  integration. The full numerical check and the timing suites use
+  different inputs.
 
 ### Where the main suite still falls short
 
-The 14 misses included two application-specific comparisons that have
-since left the suite, four single-thread GEMMs at orders 128 through
-1,024 and eight four-thread cases. These eight were the diagonal plus
-scaled Gram update, GEMM at 512, Cholesky at 512 and
-1,024, and late-pivot QR, ordered QR, SymEig and thin SVD at 1,024.
-The efficiency core lost four in-place Cholesky comparisons and five
-small QR comparisons.
+Four-thread GEMM at order 512 lost two of three runs against faer.
+The performance core missed symmetric rank updates at orders 16 and 32
+in the third small run. The efficiency core lost all five in-place
+Cholesky comparisons at order 128.
 
 The table shows time per call, including **one fit** from a batch of
 10,000 QR problems.
@@ -53,36 +56,61 @@ ratios. Rounding for display never determines the verdict.
 
 | Workload | Threads | Baseline | LinearSpan | Baseline time | Ratio (range) | Always faster |
 | --- | ---: | --- | ---: | ---: | ---: | --- |
-| QR, 10,000 distinct 20 × 5 matrices | 1 | faer | 1.09 µs | 2.10 µs | 1.921 (1.862–1.942) | Yes |
-| Weighted Gram, 50,000 × 20 | 1 | faer | 771.99 µs | 2.017 ms | 2.647 (2.547–2.672) | Yes |
-| Diagonal plus BᵀB/251, 252 × 1,000 | 1 | faer | 4.604 ms | 4.869 ms | 1.095 (1.022–1.134) | Yes |
-| Weighted Gram, 50,000 × 20 | 4 | faer | 637.40 µs | 2.394 ms | 3.756 (3.371–3.932) | Yes |
-| Diagonal plus BᵀB/251, 252 × 1,000 | 4 | faer | 2.450 ms | 1.750 ms | 0.772 (0.700–0.938) | No |
-| GEMM, 512 | 1 | faer | 4.551 ms | 4.552 ms | 1.000 (0.978–1.016) | No |
-| Thin SVD, 1,024 | 1 | faer | 315.584 ms | 349.403 ms | 1.094 (1.089–1.120) | Yes |
-| GEMM, 512 | 4 | faer | 1.078 ms | 1.025 ms | 0.970 (0.951–1.390) | No |
-| Thin SVD, 1,024 | 4 | faer | 181.361 ms | 173.405 ms | 1.095 (0.946–1.108) | No |
-| Banded factor and solve, 100,000 | 1 | penta-ldl-proxy | 1.052 ms | 1.255 ms | 1.192 (1.172–1.193) | Yes |
-| 50 × 50 grid, Jacobi-PCG | 1 | jacobi-pcg-proxy | 1.713 ms | 1.859 ms | 1.099 (1.085–1.111) | Yes |
+| QR, 10,000 distinct 20 × 5 matrices | 1 | faer | 390.12 ns | 2.04 µs | 5.228 (5.165–5.390) | Yes |
+| Weighted Gram, 50,000 × 20 | 1 | faer | 592.92 µs | 1.717 ms | 2.895 (2.766–2.997) | Yes |
+| Diagonal plus BᵀB/251, 252 × 1,000 | 1 | faer | 3.907 ms | 4.163 ms | 1.072 (1.056–1.078) | Yes |
+| Weighted Gram, 50,000 × 20 | 4 | faer | 668.00 µs | 2.167 ms | 3.244 (3.154–3.922) | Yes |
+| Diagonal plus BᵀB/251, 252 × 1,000 | 4 | faer | 1.117 ms | 1.416 ms | 1.244 (1.244–1.267) | Yes |
+| GEMM, 512 | 1 | faer | 3.800 ms | 3.859 ms | 1.016 (1.006–1.020) | Yes |
+| SymEig, 1,024 | 1 | faer | 110.532 ms | 134.360 ms | 1.198 (1.190–1.224) | Yes |
+| Thin SVD, 1,024 | 1 | faer | 279.827 ms | 323.095 ms | 1.155 (1.150–1.170) | Yes |
+| GEMM, 512 | 4 | faer | 1.082 ms | 966.80 µs | 0.963 (0.892–1.378) | No |
+| SymEig, 1,024 | 4 | faer | 63.512 ms | 70.523 ms | 1.110 (1.076–1.143) | Yes |
+| Thin SVD, 1,024 | 4 | faer | 124.339 ms | 155.399 ms | 1.250 (1.196–1.304) | Yes |
+| Banded factor and solve, 100,000 | 1 | penta-ldl-proxy | 994.32 µs | 1.168 ms | 1.175 (1.172–1.186) | Yes |
+| 50 × 50 grid, Jacobi-PCG | 1 | jacobi-pcg-proxy | 1.558 ms | 1.701 ms | 1.092 (1.092–1.104) | Yes |
 
 ### External comparisons
 
-Of the 205 valid pairs, LinearSpan was faster every time against faer in
-47/71, ndarray in 9/17, nalgebra in 29/47 and NumPy in 40/70. A separate
-nalgebra thin SVD at 1,024 failed the normalized error limit of 1e-12 in
-all three runs (seed `345195328`, measured 1.125e-10, LinearSpan 2.759e-15).
-It received no speed ratio. This failure belongs to one input, version and
-driver configuration. Preserve the two sample series when investigating it.
+Across four suites, 190 of 271 pairs won all three runs. Of the 77
+workloads, 26 of 73 with multiple baselines and all four with one
+baseline passed [the combined comparison](#comparing-all-scheduled-rivals).
+Another 46 workloads missed at least one timing and one failed
+validation. Each driver counts separately, even when drivers share a
+numerical backend.
 
-In the repeated SciPy series the direct and iterative grid solves, both
-banded cases, the retained Cholesky solve and the Lyapunov case all won.
-Symmetric eigenvalue decomposition missed all four EVD comparisons.
-GESDD had two consistent wins out of four and GESVD had four out of four.
-These are separate comparisons of drivers that share an API.
+| Baseline | Always faster | Tied or slower at least once | Failed validation |
+| --- | ---: | ---: | ---: |
+| faer | 51 / 71 | 20 | 0 |
+| ndarray | 13 / 17 | 4 | 0 |
+| nalgebra | 34 / 48 | 13 | 1 |
+| NumPy | 48 / 70 | 22 | 0 |
+| SciPy drivers | 22 / 30 | 8 | 0 |
+| ndarray-linalg | 14 / 21 | 7 | 0 |
+| Eigen | 8 / 13 | 5 | 0 |
+| CHOLMOD | 0 / 1 | 1 | 0 |
+
+The nalgebra thin SVD at order 1,024 failed the normalized error limit of
+1e-12 in all three runs (seed `345195328`, measured 1.125e-10,
+LinearSpan 2.759e-15). That comparison has no speed ratio. This result
+applies to one input, version and driver configuration.
+
+The NumPy timer includes Python dispatch. For 8 × 8 matrix multiplication
+with reusable output, the median of process medians was 54 ns for
+LinearSpan and 470 ns for NumPy. For LU with one solve at order 1,024
+the same statistic was 16.02 ms versus 13.49 ms with one thread and
+16.65 ms versus 5.25 ms with four. This comparison permutes the input
+rows to exercise pivot swaps. The main LU benchmark times factorization
+alone on a different matrix.
+
+The symmetric eigensolver won all four SciPy EVR comparisons and missed
+all four EVD comparisons. Thin SVD won three of four GESDD comparisons
+and all four GESVD comparisons. On the 50 × 50 grid, the direct solve
+beat SuperLU and trailed both Eigen SimplicialLLT and CHOLMOD.
 
 ### Numerical checks
 
-The run at `6d9c816` passed 6 NIST datasets, 13 faer differential cases,
+The run at `e19ced3` passed 6 NIST datasets, 13 faer differential cases,
 4 AMD patterns, 37 NumPy/SciPy comparisons and 19 analytic checks.
 For the clustered 1,024-order SVD the relative reconstruction error was
 3.24e-15. Absolute Frobenius orthogonality errors were 7.33e-14 and
@@ -218,17 +246,25 @@ On one thread the pair alternates after each timed batch. For four
 requested threads, each side runs in a separate process that exits
 before the next one starts. The order is A, B, B, A. Each block warms
 once, avoiding a competing thread pool that spins after a BLAS call.
-Startup, data transfer and result extraction stay outside all timers.
+Each worker gives its thread budget to the runtime it uses. LinearSpan
+and faer use Rayon with BLAS limited to one thread. NumPy, SciPy and
+ndarray-linalg get the requested BLAS budget with Rayon limited to one.
+This matters when the optional OpenBLAS library starts worker threads as
+soon as the executable loads. Startup, data transfer and result extraction
+stay outside all timers.
 `--profile` additionally samples Linux scheduler time outside the timed
 runs. CPU time includes spinning and cannot establish useful scaling.
 
 The [untimed checks](../../../tools/ecosystem_validation.py) require finite
 results and normalized errors at most 1e-12 for dense comparisons. They check symmetry bit for
 bit and recompute selected dot products with `math.fsum`. Eigensystems
-and SVD must pass both relative Frobenius reconstruction and orthogonality
-checks. An invalid result keeps both sample series and records the failing
-side. It contributes no speed ratio and prevents a passing comparison.
-The driver finishes the suite and returns status 3 on numerical failures.
+and thin SVD must have the requested shapes and pass relative Frobenius
+reconstruction and orthogonality checks. A basis missing the nullspace can
+reconstruct an input exactly while still violating the API.
+If a returned result fails validation, the driver preserves both sample
+series, identifies the failing side and finishes with status 3. The pair
+receives no speed ratio. A worker crash can stop the run earlier and
+leave an incomplete table. Neither outcome counts as a win.
 
 ## SciPy solver comparisons
 
@@ -300,6 +336,48 @@ build once, then use `python3 -B tools/benchmark_ecosystem.py` with
 `--ndarray-linalg` or `--eigen` and `--profile` for each run. Finish a
 suite before rebuilding the Rust binary with a different feature set.
 The same strict comparator accepts each suite separately.
+
+## Comparing all scheduled rivals
+
+The four ecosystem suites share 77 workloads defined by operation,
+shape, layout, fixture, ownership and requested threads. They contain
+271 pairs. Of the 77 workloads, 73 have multiple baselines and four have
+only a SciPy reference. The largest field has seven drivers from six
+libraries. For example, the single-thread symmetric eigenproblem at order
+512 includes faer, nalgebra, NumPy, SciPy EVR and EVD, ndarray-linalg
+and Eigen. A win against one driver does not imply a win against another.
+
+Build the C++ worker first, then keep the same LAPACK-enabled Rust
+executable for all four suites. Use a fresh directory for each series.
+The example uses Bash and Linux CPU affinity.
+
+```bash
+just bench-eigen --smoke
+cargo build --release -p linearspan-bench --features ndarray-linalg
+out=$(mktemp -d target/rivals.XXXXXX)
+for suite in ecosystem scipy ndarray-linalg eigen; do
+    flags=()
+    if [[ $suite != ecosystem ]]; then flags+=("--$suite"); fi
+    for run in 1 2 3; do
+        stem="$out/$suite-$run"
+        rc=0
+        taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --profile "${flags[@]}" \
+            > "$stem.tsv" 2> "$stem.jsonl" || rc=$?
+        if (( rc != 0 && rc != 3 )); then exit "$rc"; fi
+    done
+done
+python3 -B tools/compare_benchmarks.py --all-rivals --runs 3 "$out"/*.tsv
+```
+
+The comparator checks the Rust executable and input SHA-256 digests,
+complete schedules, sample counts and baseline versions. It requires
+the same number of runs for each suite. For each driver, compare the
+two medians from the same paired run. A tie or loss in any run prevents
+a workload win. A numerical failure on either side marks the workload
+invalid, including when other drivers passed. Keep the JSON logs and
+record the CPU mask, C++ build and linked libraries separately. The
+digests cannot establish those conditions or independent execution.
+Older TSV files without digests support only single-suite comparisons.
 
 ## Reproducing the current suite
 

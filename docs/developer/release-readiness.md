@@ -30,12 +30,19 @@ exercise these contracts through the facade.
 
 Use the [case list](../../tools/benchmark_cases.tsv) and
 [measurement protocol](verification/benchmarks.md#reproducing-the-current-suite).
-The main suite measures 115 required pairs and 11 observations. The small
-suite measures 20 pairs. Additional ecosystem comparisons inform future
-work. A required pair wins only if both results validate and the unrounded
+The main suite measures 109 pairs against faer, six against independent
+ordering and solver references, and 11 one-sided observations. The small
+suite measures 20 pairs against faer on each core type. A required pair
+wins only if both results validate and the unrounded
 `baseline median / LinearSpan median` exceeds **1 in every run**.
 Ties, losses, missing data and failed validation remain open. One-sided
 observations carry no verdict. Track the higher targets separately.
+
+Report [all scheduled rivals](verification/benchmarks.md#comparing-all-scheduled-rivals)
+separately. That report covers 271 pairs across 77 workloads. A main-suite
+win alone says nothing about the other implementations. For a claim of
+leadership on a workload, every scheduled comparison for that input and
+thread count must pass. Keep the list of competitors with the result.
 
 | Regime | Comparisons and performance targets |
 | --- | --- |
