@@ -504,6 +504,24 @@ absolute residuals even when a rounded inverse is componentwise accurate.
 
 ## Spectra and residuals
 
+### Splitting a symmetric tridiagonal problem
+
+At a nonzero coupling $\beta$ between rows $j$ and $j+1$, choose
+$\theta>0$ and set $w=\operatorname{sign}(\beta)\sqrt\theta\,e_j+
+e_{j+1}/\sqrt\theta$. Subtracting $|\beta|ww^\top$ removes both
+off-diagonal entries and shifts the adjacent diagonals by
+$-|\beta|\theta$ and $-|\beta|/\theta$. For nonzero neighboring
+diagonals the choice $\theta=\sqrt{|d_j|/|d_{j+1}|}$ makes the two
+relative shift magnitudes equal. The [solver](../../../crates/linearspan-dense/src/symeig/dc.rs)
+bounds this ratio and uses $\theta=1$ if either diagonal is zero.
+
+The resulting blocks have independent eigenproblems. They can share
+the parent's scratch by taking disjoint slices until the rank-one merge.
+Both slices must fit, including aligned packing space. Otherwise the
+children run in order. Each child keeps its serial reduction order
+when the two run concurrently. The parent combines the left and right
+spectra in a fixed order regardless of which child finishes first.
+
 ### A small subdiagonal can still determine the roots
 
 The matrix with zero diagonal and off-diagonal entries $2^p$ and

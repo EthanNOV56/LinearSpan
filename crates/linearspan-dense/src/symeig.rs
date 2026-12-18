@@ -46,6 +46,18 @@ use crate::{
 /// and `f64::MIN_POSITIVE` gradual underflow.
 const SYMEIG_GLOBAL_EXP_THRESH: i32 = 400;
 
+// A full basis needs several reflector panels to amortize pool entry
+// and the packing buffers of independent workers.
+const PARALLEL_BASIS_MIN: usize = 224;
+
+fn parallel_basis(n: usize, par: Par) -> bool {
+    cfg!(feature = "rayon") && n >= PARALLEL_BASIS_MIN && par.partition_budget() > 1
+}
+
+fn use_wy_slabs(n: usize, par: Par) -> bool {
+    crate::spectral::slab_wy(n, par) || parallel_basis(n, par)
+}
+
 /// Scale `v` by $2^{\text{exp}}$ for an arbitrary `i64` shift without `i32` wraparound.
 #[inline]
 fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
@@ -348,26 +360,38 @@ impl SymEig {
         // exponent window. Defer exponent extraction until after the scan.
         let mut min_nonzero = f64::INFINITY;
         let mut max_abs = 0.0_f64;
-        let mut inspect = |value: f64| {
+        let inspect = |value: f64, lo: &mut f64, hi: &mut f64| {
             let magnitude = value.abs();
-            if magnitude != 0.0 && magnitude < min_nonzero {
-                min_nonzero = magnitude;
+            if (magnitude != 0.0) & (magnitude < *lo) {
+                *lo = magnitude;
             }
-            if magnitude > max_abs {
-                max_abs = magnitude;
+            if magnitude > *hi {
+                *hi = magnitude;
             }
         };
         if let Some(packed) = a
             .try_as_col_major_slice()
             .or_else(|| a.try_as_row_major_slice())
         {
-            for &x in packed {
-                inspect(x);
+            // Independent magnitude ranges on validated input. Reduce
+            // extrema once per matrix, keeping zero out of the lower bound.
+            let (rows, tail) = packed.as_chunks::<8>();
+            let mut lo = [f64::INFINITY; 8];
+            let mut hi = [0.0; 8];
+            for row in rows {
+                for i in 0..8 {
+                    inspect(row[i], &mut lo[i], &mut hi[i]);
+                }
+            }
+            min_nonzero = lo.into_iter().fold(min_nonzero, f64::min);
+            max_abs = hi.into_iter().fold(max_abs, f64::max);
+            for &x in tail {
+                inspect(x, &mut min_nonzero, &mut max_abs);
             }
         } else {
             for j in 0..n {
                 for i in 0..n {
-                    inspect(a[(i, j)]);
+                    inspect(a[(i, j)], &mut min_nonzero, &mut max_abs);
                 }
             }
         }
@@ -380,8 +404,8 @@ impl SymEig {
             if reduced {
                 ws.preallocate(crate::spectral::merge_bytes(n, n, 1, par)?)?;
                 if reusable {
-                    merge.reserve(n)?;
-                    if crate::spectral::slab_wy(n, par) {
+                    merge.reserve(n, par)?;
+                    if use_wy_slabs(n, par) {
                         wy.prepare(n - 1, n, SYMEIG_NB, par)?;
                     }
                 }
@@ -414,10 +438,15 @@ impl SymEig {
                 work.try_as_col_major_slice_mut(),
             )
         {
-            for (j, col) in work.chunks_exact_mut(n).enumerate() {
-                col[j] = input[j * n + j];
-                for i in j + 1..n {
-                    col[i] = symmetric_avg(input[j * n + i], input[i * n + j]);
+            // Bound the span of transposed reads. Each stripe makes
+            // adjacent columns reuse cache lines even for large strides.
+            const STRIPE: usize = 32;
+            for start in (0..n).step_by(STRIPE) {
+                let end = n.min(start + STRIPE);
+                for (j, col) in work.chunks_exact_mut(n).take(end).enumerate() {
+                    for i in start.max(j)..end {
+                        col[i] = symmetric_avg(input[j * n + i], input[i * n + j]);
+                    }
                 }
             }
         } else {
@@ -1437,6 +1466,37 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn odd_split_and_wy_slabs_reuse_zero_warmup_with_serial_bits() {
+        let n = super::PARALLEL_BASIS_MIN + 1;
+        let par = Par::Threads(3);
+        let mut ws = Workspace::new();
+        let mut out = SymEigBuffer::default();
+        SymEig::factor_into(Mat::zeros(n, n).as_ref(), par, &mut out, &mut ws).unwrap();
+        let bytes = ws.capacity_bytes();
+        ws.try_alloc::<f64>(bytes / 8).unwrap().0.fill(f64::NAN);
+        let a = Mat::from_fn(n, n, |i, j| {
+            let entry = (i.min(j) * 41 + i.max(j) * 11 + i * j) % 997;
+            (entry as f64 - 498.0) / 512.0
+        });
+        let seq = SymEig::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+        let threaded = SymEig::factor_into(a.as_ref(), par, &mut out, &mut ws).unwrap();
+        assert_eq!(ws.capacity_bytes(), bytes);
+        for (x, y) in [
+            (seq.eigenvalues(), threaded.eigenvalues()),
+            (
+                seq.eigenvectors().as_storage_slice(),
+                threaded.eigenvectors().as_storage_slice(),
+            ),
+        ] {
+            assert_eq!(x.len(), y.len());
+            for (&lhs, &rhs) in x.iter().zip(y) {
+                assert_eq!(lhs.to_bits(), rhs.to_bits());
             }
         }
     }

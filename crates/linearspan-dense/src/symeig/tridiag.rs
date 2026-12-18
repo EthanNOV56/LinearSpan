@@ -600,7 +600,7 @@ pub(crate) fn accumulate_tridiag_q_in_place(
         return Ok(());
     }
 
-    if reduced && crate::spectral::slab_wy(n, par) {
+    if reduced && super::use_wy_slabs(n, par) {
         return wy.apply(
             a_factors.subrows(1, n - 1)?,
             taus,

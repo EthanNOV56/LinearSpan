@@ -8,9 +8,11 @@
 
 use linearspan_blas::{apply_givens_cols, blas3::gemm_into_with_frame, givens_rotation};
 use linearspan_core::{
-    Error, Mat, MatMut, Par, Result, Workspace, l2_norm, validate_finite_slice_named,
+    Error, Mat, MatMut, Par, Result, Workspace, WorkspaceFrame, l2_norm,
+    validate_finite_slice_named,
 };
 
+use super::PARALLEL_BASIS_MIN;
 use super::qr_iter::{is_deflated_scale_free, tridiag_eig_qr};
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
@@ -415,11 +417,29 @@ fn reconstruct_gu_eisenstat_z(
     })
 }
 
-/// Each child has finished using the merge vectors before its parent starts.
-/// A single root-sized set therefore covers the whole recursion tree, even
-/// if repeated poles change the number of active columns between calls.
+// Split siblings on only one level of any path. Larger nodes use the
+// worker pool for secular columns and half-block GEMMs.
+const FORK_RANGE: core::ops::Range<usize> = PARALLEL_BASIS_MIN..2 * PARALLEL_BASIS_MIN;
+
 #[derive(Default)]
-pub(crate) struct MergeScratch {
+pub(crate) struct MergeScratch([MergeBuffers; 2]);
+
+impl MergeScratch {
+    pub(super) fn reserve(&mut self, n: usize, par: Par) -> Result<usize> {
+        self.0[0].reserve(n)?;
+        if super::parallel_basis(n, par) {
+            // An odd split assigns the extra column to the right child.
+            self.0[1].reserve(n.div_ceil(2).min(PARALLEL_BASIS_MIN))?;
+            Ok(2)
+        } else {
+            Ok(1)
+        }
+    }
+}
+
+/// Each child returns its merge vectors before the parent needs them.
+#[derive(Default)]
+struct MergeBuffers {
     coupling: Vec<f64>,
     merged: Vec<MergeEntry>,
     active: Vec<MergeEntry>,
@@ -428,11 +448,10 @@ pub(crate) struct MergeScratch {
     roots: Vec<SecularRoot>,
     z_hat: Vec<f64>,
     perm_act: Vec<usize>,
-    inv_perm: Vec<usize>,
 }
 
-impl MergeScratch {
-    pub(super) fn reserve(&mut self, n: usize) -> Result<()> {
+impl MergeBuffers {
+    fn reserve(&mut self, n: usize) -> Result<()> {
         use crate::reuse::reserve;
         reserve(&mut self.coupling, n)?;
         reserve(&mut self.merged, n)?;
@@ -441,8 +460,7 @@ impl MergeScratch {
         reserve(&mut self.poles, n)?;
         reserve(&mut self.roots, n)?;
         reserve(&mut self.z_hat, n)?;
-        reserve(&mut self.perm_act, n)?;
-        reserve(&mut self.inv_perm, n)
+        reserve(&mut self.perm_act, n)
     }
 }
 
@@ -453,12 +471,11 @@ fn cuppen_dc_rec(
     e: &mut [f64],
     mut z_out: MatMut<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
-    scratch: &mut MergeScratch,
+    mut frame: WorkspaceFrame<'_>,
+    buffers: &mut [MergeBuffers],
 ) -> Result<()> {
     let m = d.len();
     if use_qr_leaf(d, e) {
-        z_out.fill(0.0);
         for i in 0..m {
             z_out[(i, i)] = 1.0;
         }
@@ -473,8 +490,8 @@ fn cuppen_dc_rec(
     // Dongarra-Sorensen (1987) geometric-mean weighted rank-1 splitting:
     // choose `theta = sqrt(|d[n1 - 1]| / |d[n1]|)` (clamped to `[2^-64, 2^64]`, `1.0` when equal
     // or zero) so `[theta * |beta|, beta; beta, |beta| / theta] = |beta| * w * w^T` subtracts
-    // shifts proportional to each side's diagonal magnitude and preserves SPD positivity on
-    // deeply graded tridiagonal matrices!
+    // shifts proportional to the neighboring diagonals when unclamped.
+    // The two child blocks may be indefinite even for a positive definite input.
     let theta = if beta != 0.0 {
         let a_left = d[n1 - 1].abs();
         let a_right = d[n1].abs();
@@ -495,24 +512,46 @@ fn cuppen_dc_rec(
 
     // Solve top `n1 x n1` and bottom `n2 x n2` tridiagonal subproblems directly into the
     // diagonal blocks of `z_out` (`[Q_1, 0; 0, Q_2]`).
-    z_out.fill(0.0);
+    // The root initializes the full off-diagonal to zero before
+    // descending. Each child writes only its own diagonal block.
     {
         let (d1, d2) = d.split_at_mut(n1);
         let (e1, e_rest) = e.split_at_mut(n1 - 1);
         let e2 = &mut e_rest[1..];
 
-        let (mut left_cols, mut right_cols) = z_out.reborrow_mut().split_at_col_mut(n1)?;
-        let z1 = left_cols.reborrow_mut().subrows_mut(0, n1)?;
-        cuppen_dc_rec(d1, e1, z1, par, ws, scratch)?;
+        let (left_cols, right_cols) = z_out.reborrow_mut().split_at_col_mut(n1)?;
+        let z1 = left_cols.subrows_mut(0, n1)?;
+        let z2 = right_cols.subrows_mut(n1, n2)?;
 
-        let z2 = right_cols.reborrow_mut().subrows_mut(n1, n2)?;
-        cuppen_dc_rec(d2, e2, z2, par, ws, scratch)?;
+        // The two diagonal blocks are disjoint. Use the parent's unused
+        // square scratch until both children finish, with one vector set
+        // and a complete serial reduction per worker.
+        let split = if buffers.len() > 1 && FORK_RANGE.contains(&m) {
+            let left = crate::spectral::merge_bytes(n1, n1, 1, Par::Seq)?;
+            let right = crate::spectral::merge_bytes(n2, n2, 1, Par::Seq)?;
+            (left.saturating_add(right) <= frame.remaining_bytes()).then_some(left)
+        } else {
+            None
+        };
+        if let Some(bytes) = split {
+            let (f1, f2) = frame.reborrow().try_split_bytes(bytes)?;
+            let (buf1, buf2) = buffers.split_at_mut(1);
+            let mut jobs = [(d1, e1, z1, f1, buf1), (d2, e2, z2, f2, buf2)];
+            crate::spectral::parallel_segments(par, &mut jobs, 2, |_, group| {
+                for (d, e, z, f, work) in group {
+                    cuppen_dc_rec(d, e, z.reborrow_mut(), Par::Seq, f.reborrow(), work)?;
+                }
+                Ok(())
+            })?;
+        } else {
+            cuppen_dc_rec(d1, e1, z1, par, frame.reborrow(), buffers)?;
+            cuppen_dc_rec(d2, e2, z2, par, frame.reborrow(), buffers)?;
+        }
     }
 
-    // If `beta == 0`, the two subblocks were already decoupled: merge-sort `(d, z_out)` directly.
+    // With zero coupling, only the order of the two spectra needs to change.
     if beta == 0.0 {
-        sort_eigenpairs_in_place(d, z_out.reborrow_mut());
-        return Ok(());
+        return sort_eigenpairs_in_place(d, z_out);
     }
 
     // Form raw rank-1 coupling vector `u = [w1 * Q_1[n1 - 1, :]^T; w2 * Q_2[0, :]^T]`
@@ -521,7 +560,7 @@ fn cuppen_dc_rec(
     let sqrt_theta = theta.sqrt();
     let w1 = s1 * sqrt_theta;
     let w2 = 1.0 / sqrt_theta;
-    let MergeScratch {
+    let MergeBuffers {
         coupling: u_raw,
         merged,
         active,
@@ -530,8 +569,7 @@ fn cuppen_dc_rec(
         roots,
         z_hat,
         perm_act,
-        inv_perm,
-    } = scratch;
+    } = &mut buffers[0];
     u_raw.resize(m, 0.0);
     for c in 0..n1 {
         u_raw[c] = w1 * z_out[(n1 - 1, c)];
@@ -541,8 +579,7 @@ fn cuppen_dc_rec(
     }
     let u_norm = l2_norm(u_raw);
     if u_norm == 0.0 {
-        sort_eigenpairs_in_place(d, z_out.reborrow_mut());
-        return Ok(());
+        return sort_eigenpairs_in_place(d, z_out);
     }
     for v in u_raw.iter_mut() {
         *v /= u_norm;
@@ -653,7 +690,7 @@ fn cuppen_dc_rec(
     }
 
     let k = active.len();
-    let frame = ws.try_scope(crate::spectral::merge_bytes(m, k, 1, par)?)?;
+    let (frame, _) = frame.try_split_bytes(crate::spectral::merge_bytes(m, k, 1, par)?)?;
     let (q_storage, frame) = frame.try_alloc::<f64>(m * m)?;
     let (s_storage, mut gemm_frame) = frame.try_alloc::<f64>(k * k)?;
     let mut q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
@@ -730,12 +767,6 @@ fn cuppen_dc_rec(
             }
         }
 
-        // Map `active_pole_idx -> row_in_s_perm` so `S_perm` is written directly in partitioned row order.
-        inv_perm.resize(k, 0);
-        for (p_row, &act_idx) in perm_act.iter().enumerate() {
-            inv_perm[act_idx] = p_row;
-        }
-
         crate::spectral::secular_columns(
             par,
             k,
@@ -760,8 +791,13 @@ fn cuppen_dc_rec(
                                 .to_owned(),
                         });
                     }
-                    for i in 0..k {
-                        column[inv_perm[i]] = col_vec[i] / nrm;
+                    // Normalize in pole order before gathering into the
+                    // compact Top/Dense/Bot layout for the two GEMMs.
+                    for v in col_vec.iter_mut() {
+                        *v /= nrm;
+                    }
+                    for (dst, &i) in column.iter_mut().zip(perm_act.iter()) {
+                        *dst = col_vec[i];
                     }
                     *slot = scale_by_pow2_exp(root_j.lam, -scale_shift);
                 }
@@ -803,18 +839,19 @@ fn cuppen_dc_rec(
 
     if k < m {
         let q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
-        z_out
-            .reborrow_mut()
-            .subcols_mut(k, m - k)?
-            .copy_from(q_perm.as_ref().subcols(k, m - k)?)?;
+        for col in k..m {
+            z_out
+                .reborrow_mut()
+                .col_mut(col)?
+                .copy_from(q_perm.as_ref().col(col)?)?;
+        }
     }
-    sort_eigenpairs_in_place(d, z_out);
-    Ok(())
+    sort_eigenpairs_in_place(d, z_out)
 }
 
 /// Canonicalize `-0.0 -> +0.0` and sort eigenvalues `d` ascending while permuting columns of `q`
 /// in lockstep (`0` heap allocations).
-fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) {
+fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) -> Result<()> {
     let n = d.len();
     for val in d.iter_mut() {
         if *val == 0.0 {
@@ -822,7 +859,7 @@ fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) {
         }
     }
     if n <= 1 || d.windows(2).all(|w| w[0] <= w[1]) {
-        return;
+        return Ok(());
     }
     let want_q = q.nrows() > 0;
     let q_rows = q.nrows();
@@ -838,6 +875,16 @@ fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) {
         if min_idx != i {
             d.swap(i, min_idx);
             if want_q {
+                if q.as_ref().is_col_major() {
+                    let (mut left, mut right) = q.reborrow_mut().split_at_col_mut(min_idx)?;
+                    if let (Some(dst), Some(src)) = (
+                        left.col_slice_mut(0, i, q_rows),
+                        right.col_slice_mut(0, 0, q_rows),
+                    ) {
+                        dst.swap_with_slice(src);
+                        continue;
+                    }
+                }
                 for r in 0..q_rows {
                     let tmp = q[(r, i)];
                     q[(r, i)] = q[(r, min_idx)];
@@ -846,6 +893,7 @@ fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) {
             }
         }
     }
+    Ok(())
 }
 
 /// Compute all eigenvalues and (optionally) accumulated eigenvectors of a real symmetric
@@ -919,7 +967,8 @@ pub(crate) fn tridiag_eig_dc(
         return tridiag_eig_qr(d, e, q);
     }
 
-    scratch.reserve(n)?;
+    let slots = scratch.reserve(n, par)?;
+    let buffers = &mut scratch.0[..slots];
     let mut l_end = 0_usize;
     while l_end < n {
         if l_end > 0 {
@@ -992,9 +1041,10 @@ pub(crate) fn tridiag_eig_dc(
             }
         }
 
+        let frame = ws.try_scope(crate::spectral::merge_bytes(b_len, b_len, 1, par)?)?;
         if want_q {
             let z_blk = q.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?;
-            cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk, par, ws, scratch)?;
+            cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk, par, frame, buffers)?;
         } else {
             let mut z_blk = Mat::<f64>::try_zeros(b_len, b_len)?;
             cuppen_dc_rec(
@@ -1002,8 +1052,8 @@ pub(crate) fn tridiag_eig_dc(
                 &mut e[l..m],
                 z_blk.as_mut(),
                 par,
-                ws,
-                scratch,
+                frame,
+                buffers,
             )?;
         }
         if block_shift != 0 {
@@ -1022,8 +1072,7 @@ pub(crate) fn tridiag_eig_dc(
         l_end = m + 1;
     }
 
-    sort_eigenpairs_in_place(d, q);
-    Ok(())
+    sort_eigenpairs_in_place(d, q)
 }
 
 #[cfg(test)]
