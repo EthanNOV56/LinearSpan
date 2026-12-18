@@ -106,6 +106,9 @@
 
 ### Performance and verification
 
+- Short vector norms use the final exponent of a sum of squares to
+  certify exact additions. Other ordinary inputs retain serial
+  compensation, with fewer passes over the vector.
 - Parallel AVX2 symmetric overwrites that fit in one depth block can
   share a packed input panel. Workers take disjoint column strips, then
   copy the computed triangle without changing the reduction order.

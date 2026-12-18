@@ -164,12 +164,23 @@ fn norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
 }
 
 fn serial_squares(values: &[f64]) -> f64 {
-    let mut sum = 0.0_f64;
+    let (sum, correction) = serial_parts(values);
+    sum + correction
+}
+
+// The first square is already rounded. Adding it to zero would
+// reproduce the same bits and leave a zero correction.
+#[inline]
+fn serial_parts(values: &[f64]) -> (f64, f64) {
+    let Some((&first, values)) = values.split_first() else {
+        return (0., 0.);
+    };
+    let mut sum = first * first;
     let mut comp = 0.0_f64;
     for &v in values {
         neumaier_add_nonneg(&mut sum, &mut comp, v * v);
     }
-    sum + comp
+    (sum, comp)
 }
 
 /// Returns the Euclidean length ($\ell_2$ norm) of a real vector.
@@ -257,33 +268,34 @@ fn compact_norm(values: &[f64]) -> Option<f64> {
     Some(dense_norm(&active[..used]))
 }
 
-// Check whether LO_THRESH < max(abs(x)) < HI_THRESH without forming
-// the peak. For a signless bit pattern b, b + (SIGN - limit) has its
-// sign bit set exactly when b >= limit. Use the successor of LO_THRESH
-// for a strict lower test. Any infinity or NaN fails the upper test.
+// When the lower bound is known, the uncorrected sum can prove the
+// upper bound. Adding nonnegative terms cannot decrease it. Even one
+// |x| >= HI_THRESH forces sum >= HI_THRESH^2 or a non-finite result.
+// Several smaller squares can also cross the boundary, so check the
+// individual inputs before discarding an otherwise valid serial sum.
 fn ordinary_short_squares(values: &[f64], lower_known: bool) -> Option<f64> {
-    const SIGN: u64 = 1 << 63;
-    let mut too_large = 0_u64;
-    // When the first term already proves the strict lower bound,
-    // all ones make the second OR reduction redundant.
-    let mut above_low = if lower_known { u64::MAX } else { 0 };
-    for x in values {
-        let b = x.abs().to_bits();
-        too_large |= b.wrapping_add(SIGN - HI_THRESH.to_bits());
-        above_low |= b.wrapping_add(SIGN - LO_THRESH.to_bits() - 1);
+    if !lower_known && !values.iter().any(|x| x.abs() > LO_THRESH) {
+        return None;
     }
-    (above_low & !too_large >= SIGN).then(|| serial_squares(values))
+    let (sum, correction) = serial_parts(values);
+    (sum < HI_THRESH * HI_THRESH || values.iter().all(|x| x.abs() < HI_THRESH))
+        .then_some(sum + correction)
 }
 
-// Classify a short vector before squaring. When the exponent bounds
-// prove an ordinary range, even a failed exactness test saves a peak scan.
+// Use independent sums only when their final exponent proves that
+// all the squares and all the additions were exact. Otherwise retain
+// the serial compensation or let the caller handle extreme scales.
 fn short_squares(values: &[f64]) -> Option<f64> {
     const BLOCK: usize = 8;
+    const LOW_BITS: u64 = (1 << 26) - 1;
+    const SQUARE_LIMIT: u64 = (HI_THRESH * HI_THRESH).to_bits() >> 52;
     if !(BLOCK..=64).contains(&values.len()) {
         return None;
     }
-    // Reject the 23-bit proof early on a full-precision first term.
-    if values[0].to_bits() & ((1 << 30) - 1) != 0 {
+    // A normal number with fewer than 26 trailing fraction zeros
+    // needs at least 28 bits. Its squared integer cannot fit in 53.
+    // Most full-precision inputs can go straight to the serial sum.
+    if values[0].to_bits() & LOW_BITS != 0 {
         // A leading extreme still needs a true peak search. Skip the
         // speculative range scan when this looks likely.
         let first = values[0].abs().to_bits();
@@ -293,51 +305,35 @@ fn short_squares(values: &[f64]) -> Option<f64> {
         return ordinary_short_squares(values, true);
     }
 
-    // Combine four lanes before inspecting the masks. Only the low
-    // 63 bits matter, and subtracting one cannot bring the sign bit
-    // into that range. Both signed zeros give all ones in the AND.
     let (blocks, rest) = values.as_chunks::<BLOCK>();
-    let mut upper = [0_u64; 4];
+    // Subtraction never moves the sign into the magnitude bits.
+    // Either signed zero contributes 63 ones. For other values the
+    // biased exponent can only decrease, and each trailing zero in
+    // the original fraction becomes a trailing one.
     let mut lower = [u64::MAX; 4];
     for block in blocks {
         for row in block.as_chunks::<4>().0 {
             for i in 0..4 {
-                let b = row[i].to_bits();
-                upper[i] |= b;
-                lower[i] &= b.wrapping_sub(1);
+                lower[i] &= row[i].to_bits().wrapping_sub(1);
             }
         }
     }
-    let mut bits = upper.into_iter().fold(0, |a, b| a | b);
+
     let mut floor = lower.into_iter().fold(u64::MAX, |a, b| a & b);
     for x in rest {
-        let b = x.to_bits();
-        bits |= b;
-        floor &= b.wrapping_sub(1);
-    }
-    bits &= i64::MAX as u64;
-    if bits == 0 {
-        return Some(0.);
+        floor &= x.to_bits().wrapping_sub(1);
     }
 
-    // The OR gives an upper bound on all biased exponents. The AND of
-    // b - 1 gives a lower bound for every nonzero magnitude. Crossing
-    // a power of two can make either exponent bound too conservative.
-    let high = bits >> 52;
     let low = (floor >> 52) & 0x7ff;
-    if low <= LO_THRESH.to_bits() >> 52 || high >= HI_THRESH.to_bits() >> 52 {
+    if !(1 + (LO_THRESH.to_bits() >> 52)..0x7ff).contains(&low) {
+        if floor & (i64::MAX as u64) == i64::MAX as u64 {
+            return Some(0.);
+        }
         return ordinary_short_squares(values, false);
     }
-    // Include the implicit leading bit to bound the count by 52.
-    let zeros = u64::from((bits | (1 << 52)).trailing_zeros());
-    if zeros + low < high + 30 {
-        return Some(serial_squares(values));
+    if floor & LOW_BITS != LOW_BITS {
+        return ordinary_short_squares(values, true);
     }
-    // In units of 2^(low - 1023 - 52 + zeros), every magnitude is
-    // an integer < 2^(53 - zeros + high - low) <= 2^23. The sum of
-    // at most 64 squared integers fits in 52 bits, in any order.
-    // Accumulate the two halves of each block independently. Merge
-    // once after the loop, while all partial sums are still exact.
     let mut left = [0.; 2];
     let mut right = [0.; 2];
     for block in blocks {
@@ -354,13 +350,33 @@ fn short_squares(values: &[f64]) -> Option<f64> {
         sums[1] += b * b;
     }
     let sum = sums[0] + sums[1];
-    Some(tail.iter().fold(sum, |sum, &x| sum + x * x))
+    let total = tail.iter().fold(sum, |sum, &x| sum + x * x);
+
+    // A high or non-finite trial total cannot certify the range.
+    let exponent = total.to_bits() >> 52;
+    if exponent >= SQUARE_LIMIT {
+        return ordinary_short_squares(values, false);
+    }
+    // Each input is an integer multiple of U = 2^(low + zeros - 1075).
+    // The first result reaching 2^53 U^2 cannot round below that power
+    // of two, nor can nonnegative additions lower it. A strict bound
+    // on the rounded total therefore certifies every partial sum.
+    let zeros = u64::from((floor & ((1_u64 << 52) - 1)).trailing_ones());
+    if exponent >= 2 * (low + zeros) - 1074 {
+        return Some(serial_squares(values));
+    }
+    Some(total)
 }
 
 fn dense_norm(values: &[f64]) -> f64 {
     if let Some(squares) = short_squares(values) {
         return squares.sqrt();
     }
+    general_norm(values)
+}
+
+#[inline(never)]
+fn general_norm(values: &[f64]) -> f64 {
     // Independent peak chains leave the order of every compensated sum unchanged.
     // Keep the serial fallback free of lane setup for short vectors.
     let mut max_abs = 0.0_f64;
@@ -795,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn short_squares_cover_the_last_exact_digit_and_fall_back_for_wider_inputs() {
+    fn short_squares_handle_shared_units_and_outliers() {
         const M: u64 = (1 << 23) - 1;
         for n in [8, 9, 15, 16, 17, 31, 32, 63, 64] {
             for shift in [-300, 0, 300] {
@@ -836,6 +852,33 @@ mod tests {
     }
 
     #[test]
+    fn exact_individual_squares_do_not_certify_their_sum() {
+        // These integer squares are all exact. A grouped sum would round
+        // to ...592 instead of ...588, changing the square root by one ulp.
+        let p = (1_u64 << 26) + 1;
+        let exact = 4 * p * p + (p + 2) * (p + 2);
+        for shift in [-300, 0, 300] {
+            let x = [0, p, p, p, p, p + 2, 0, 0].map(|v| v as f64 * pow2_f64(shift));
+            let expected = exact as f64 * pow2_f64(2 * shift);
+            assert_eq!(super::short_squares(&x), Some(expected));
+            assert_eq!(l2_norm(&x).to_bits(), expected.sqrt().to_bits());
+        }
+    }
+
+    #[test]
+    fn a_large_square_sum_can_still_have_an_ordinary_peak() {
+        for peak in [super::HI_THRESH.next_down(), 0.75 * super::HI_THRESH] {
+            let mut x = [0.; 8];
+            x[0] = peak;
+            x[7] = -peak;
+            let expected = 2. * (peak * peak);
+            assert!(expected >= super::HI_THRESH * super::HI_THRESH);
+            assert_eq!(super::short_squares(&x), Some(expected));
+            assert_eq!(l2_norm(&x).to_bits(), expected.sqrt().to_bits());
+        }
+    }
+
+    #[test]
     fn short_squares_preserve_serial_rounding_and_peak_boundaries() {
         for n in 8..=64 {
             for k in [0, 1, 2, n / 2, n - 1] {
@@ -871,7 +914,7 @@ mod tests {
             }
             let mut x = [-0.; 64];
             // A full-precision leading value proves only the lower
-            // bound. A later extreme must still prevent squaring.
+            // bound. A later extreme must invalidate the trial sum.
             x[0] = super::LO_THRESH.next_up();
             x[n - 1] = super::HI_THRESH.next_down();
             assert_eq!(

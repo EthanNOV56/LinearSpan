@@ -31,16 +31,30 @@ That covers the uncertainty of both orders. A possible tie replays the
 serial calculation. This preserves the serial result at ordinary scales.
 Rounding the individual squares can still change the last bit of the norm.
 
-For 8 to 64 inputs a simpler proof sometimes applies. Suppose every
-nonzero magnitude is an integer below $2^{23}$ times the same power of
-two. Require the input exponents to lie strictly between $-450$ and
-$450$. Every nonzero square is normal and the sum in squared units
-is less than $64 \cdot 2^{46}=2^{52}$. All partial sums are exact in
-any order. Bitwise OR of the magnitudes bounds the biased exponents
-from above and counts common trailing zeros. Bitwise AND after
-subtracting one from each magnitude bounds nonzero exponents from
-below, since either signed zero contributes all ones in the magnitude
-bits. If only the range is certain, keep the serial compensated sum.
+For 8 to 64 inputs, a short integer proof can justify adding squares in
+independent groups. Subtract one from each input bit pattern and take
+the bitwise AND, ignoring the sign. Both signed zeros contribute 63
+ones. Let $L$ be the resulting biased exponent and $t$ the number of
+trailing ones in the 52 fraction bits. For each nonzero input the
+original exponent is at least $L$ and the significand has at least $t$
+trailing zeros. Thus when $573<L<2047$ every finite nonzero input is
+normal and a multiple of $U=2^{L+t-1075}$. Its square cannot underflow.
+
+Accept the grouped result $Y$ only if $Y<2^{900}$ and
+$Y<2^{53} U^2$. In units of $U^2$, every integer below $2^{53}$ is
+exactly representable in the admitted range. A first product or sum
+reaching the boundary cannot round below that power of two. No later
+addition can decrease it, since all terms are nonnegative. The strict
+bound on the rounded result therefore proves exactness of every
+intermediate. For a nonzero finite result with biased exponent $H$,
+the second test is just $H<2(L+t)-1074$.
+
+When exactness is uncertain, retain serial compensation. Once a
+magnitude above $2^{-450}$ is known, the uncorrected running sum can
+also certify the upper limit on the inputs. A square of magnitude at
+least $2^{900}$ would force the sum to reach that limit. Several
+smaller squares can reach it too, so check the inputs in that case.
+Extreme or non-finite inputs go back to the original peak search.
 
 ## Rounding norms at extreme scales
 
