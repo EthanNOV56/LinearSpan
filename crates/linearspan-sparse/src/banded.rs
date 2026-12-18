@@ -1,9 +1,10 @@
 //! Symmetric positive definite (SPD) banded Cholesky factorization, linear solver,
 //! and Takahashi (1973) exact `O(n b^2)` banded inverse trace `tr(A^{-1} B)`.
 
-use linearspan_core::minor::PivotProbe;
+use linearspan_blas::blas1::with_fma;
+use linearspan_core::minor::{CertifiedColumn, PivotProbe};
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
-use linearspan_core::{Error, Result, Workspace};
+use linearspan_core::{Error, Result, Workspace, two_sum};
 
 use crate::equilibration::{SymmetricScale, checked_scale, checked_solution, needs_scaling};
 
@@ -31,7 +32,7 @@ fn validate_lower_bands(
     lower_bands: &[&[f64]],
     expected_n: Option<usize>,
     label: &str,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, bool)> {
     let diag = lower_bands.first().ok_or_else(|| Error::InvalidInput {
         detail: format!("{label} must contain at least the main diagonal band"),
     })?;
@@ -59,6 +60,7 @@ fn validate_lower_bands(
         });
     }
 
+    let mut narrow = true;
     for (k, band) in lower_bands.iter().enumerate() {
         let active_len = n - k;
         if band.len() != active_len && band.len() != n {
@@ -73,8 +75,14 @@ fn validate_lower_bands(
         let active = band.get(..active_len).ok_or_else(|| Error::InvalidInput {
             detail: format!("{label}[{k}] active slice out of bounds"),
         })?;
-        for (j, &val) in active.iter().enumerate() {
-            if !val.is_finite() {
+        // The vectorizable exponent test also catches NaN and both
+        // infinities. Only wide bands need a second scan for the index.
+        if with_fma(
+            #[inline(always)]
+            || needs_scaling(active),
+        ) {
+            narrow = false;
+            if let Some(j) = active.iter().position(|v| !v.is_finite()) {
                 return Err(Error::NonFiniteInput {
                     name: format!("{label}[{k}]"),
                     index: j,
@@ -83,7 +91,7 @@ fn validate_lower_bands(
         }
     }
 
-    Ok((n, bandwidth))
+    Ok((n, bandwidth, narrow))
 }
 
 /// Lower Cholesky factor `L` of a symmetric positive definite (SPD) banded matrix `A = L L^T`.
@@ -99,6 +107,9 @@ pub struct BandedCholesky {
     /// Internally L factors C = D A D. Column-major lower band storage: entry `L[j + k, j]` lives at `j * (bandwidth + 1) + k`
     /// for `0 <= j < n` and `0 <= k <= min(bandwidth, n - 1 - j)`.
     l_data: Vec<f64>,
+    /// True only for unscaled bandwidth two with all nonzero L entries
+    /// in the exponent window checked by factor_penta.
+    penta: bool,
 }
 
 impl BandedCholesky {
@@ -120,19 +131,37 @@ impl BandedCholesky {
     /// - [`Error::NumericalInstability`] if a transformed entry loses bits, a factor
     ///   is out of range, or the bounded minor check cannot resolve a suspect pivot.
     pub fn factor(lower_bands: &[&[f64]]) -> Result<Self> {
-        let (n, bandwidth) = validate_lower_bands(lower_bands, None, "lower_bands")?;
+        let (n, bandwidth, narrow) = validate_lower_bands(lower_bands, None, "lower_bands")?;
         let stride = bandwidth + 1;
         let total_len = n.checked_mul(stride).ok_or_else(|| Error::InvalidInput {
             detail: format!("banded Cholesky storage {n}x{stride} overflows usize"),
         })?;
 
         let diagonal = lower_bands[0];
-        let scale = if needs_scaling(diagonal) {
+        let scale = if !narrow && needs_scaling(diagonal) {
             SymmetricScale::from_diagonal(n, |i| diagonal[i])?
         } else {
             SymmetricScale::default()
         };
+        // Both verification paths read the original bands, independent
+        // of any partially written columns or trailing updates.
+        let get = |i: usize, j: usize| {
+            lower_bands.get(i - j).map_or(0.0, |band| {
+                scale_by_pow2_exp(band[j], scale.exp(i) + scale.exp(j))
+            })
+        };
         let mut l_data = filled_vec(total_len, 0.0_f64)?;
+        if bandwidth == 2 && narrow && factor_penta(lower_bands, &mut l_data, get)? {
+            return Ok(Self {
+                n,
+                bandwidth,
+                l_data,
+                scale,
+                penta: true,
+            });
+        }
+        // Reload every active slot if the register kernel declined.
+
         for (k, band) in lower_bands.iter().enumerate() {
             let active_len = n - k;
             if let Some(active) = band.get(..active_len) {
@@ -148,13 +177,6 @@ impl BandedCholesky {
             }
         }
 
-        // Scaling was checked on every active entry above. Verification must
-        // read the original bands, even after in-place trailing updates.
-        let get = |i: usize, j: usize| {
-            lower_bands.get(i - j).map_or(0.0, |band| {
-                scale_by_pow2_exp(band[j], scale.exp(i) + scale.exp(j))
-            })
-        };
         // Only the next bandwidth rows can still receive updates.
         let mut probes = filled_vec(stride, PivotProbe::default())?;
 
@@ -178,15 +200,8 @@ impl BandedCholesky {
             let mut l_jj = if diag > 0.0 { diag.sqrt() } else { 0.0 };
             state.finish(original, l_jj);
             let certified = if state.suspect() {
-                state
-                    .verify(j, l_jj, get, |r, c| {
-                        if r - c <= bandwidth {
-                            l_data[c * stride + (r - c)]
-                        } else {
-                            0.0
-                        }
-                    })
-                    .map_err(|err| match err {
+                verify_pivot(&mut state, j, l_jj, get, stride, &l_data).map_err(
+                    |err| match err {
                         Error::NotPositiveDefinite { pivot_index, .. } if diag < 0.0 => {
                             Error::NotPositiveDefinite {
                                 pivot_index,
@@ -194,7 +209,8 @@ impl BandedCholesky {
                             }
                         }
                         other => other,
-                    })?
+                    },
+                )?
             } else {
                 None
             };
@@ -280,6 +296,7 @@ impl BandedCholesky {
             bandwidth,
             l_data,
             scale,
+            penta: false,
         })
     }
 
@@ -341,13 +358,20 @@ impl BandedCholesky {
                 actual: out.len(),
             });
         }
-        validate_finite_slice(b, "b")?;
 
         // Scale even for ordinary A if *any* RHS component is extreme.
         // The common shift must preserve the lowest bit of every nonzero.
-        let shift = if self.scale.is_active() || needs_scaling(b) {
+        let shift = if self.scale.is_active()
+            || with_fma(
+                #[inline(always)]
+                || needs_scaling(b),
+            ) {
+            validate_finite_slice(b, "b")?;
             self.scale.rhs_shift(b)?
         } else {
+            if self.penta && solve_penta(&self.l_data, b, out) {
+                return Ok(());
+            }
             0
         };
         let scaled = self.scale.is_active() || shift != 0;
@@ -538,6 +562,8 @@ pub fn banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]
 /// With `w = 1 + max(factor.bandwidth(), b_lower_bands.len() - 1)`, successful
 /// calls allocate nothing once `ws` holds `Workspace::bytes_for::<f64>(w * w)?`
 /// bytes. Smaller workspaces grow on demand. Prior scratch contents are ignored.
+/// For an unscaled pentadiagonal factor and a bandwidth of at most two
+/// in B, the recursion can run entirely in registers.
 ///
 /// # Errors
 ///
@@ -549,7 +575,7 @@ pub fn banded_spd_trace_ainv_b_with_workspace(
     ws: &mut Workspace,
 ) -> Result<f64> {
     let n = factor.dim();
-    let (_, b_b) = validate_lower_bands(b_lower_bands, Some(n), "b_lower_bands")?;
+    let (_, b_b, narrow) = validate_lower_bands(b_lower_bands, Some(n), "b_lower_bands")?;
 
     let b_a = factor.bandwidth();
     let b_eff = b_a.max(b_b);
@@ -567,6 +593,14 @@ pub fn banded_spd_trace_ainv_b_with_workspace(
     // Both bandwidths are < n, so window <= n. All offsets are below window².
     // Descending traversal writes every active entry before its first read.
     let (z_ring, _) = ws.try_alloc::<f64>(ring_len)?;
+    // Warm the same workspace even if a later call needs the ring.
+    if factor.penta
+        && b_b <= 2
+        && narrow
+        && let Some(trace) = trace_penta(&factor.l_data, b_lower_bands)
+    {
+        return Ok(trace);
+    }
 
     let mut trace_sum = 0.0_f64;
     let mut trace_comp = 0.0_f64;
@@ -652,6 +686,203 @@ pub fn banded_spd_trace_ainv_b_with_workspace(
         });
     }
     Ok(trace)
+}
+
+// A refinement of the input exponent window for the register kernels.
+// Require 2^-128 <= x < 2^128 for a positive magnitude. A biased
+// exponent outside [895,1151) includes subnormals, infinities and NaNs.
+// Any failed guard retries the checked kernel in the original coordinates.
+#[inline]
+fn in_window(x: f64) -> bool {
+    (x.to_bits() >> 52).wrapping_sub(1023 - 128) < 256
+}
+
+// Only the previous two columns reach the current one. In column j the
+// first two prior entries of row j are w=L[j,j-2] and u=L[j,j-1].
+// v=L[j+1,j-1] supplies the only correction to the first subdiagonal.
+// Preserve the general kernel's FMA order, signed and absolute probes, and
+// stored L. A certified column needs mixed minors, so let that kernel
+// restart on the original bands before any result escapes.
+fn factor_penta(
+    bands: &[&[f64]],
+    columns: &mut [f64],
+    get: impl Fn(usize, usize) -> f64 + Copy,
+) -> Result<bool> {
+    with_fma(
+        #[inline(always)]
+        || {
+            let diagonal = bands[0];
+            let n = diagonal.len();
+            let first = &bands[1][..n - 1];
+            let second = &bands[2][..n - 2];
+            let (mut near, mut far) = (PivotProbe::default(), PivotProbe::default());
+            let (mut u, mut v, mut w) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for (j, &original) in diagonal.iter().enumerate() {
+                let pivot = (-u).mul_add(u, (-w).mul_add(w, original));
+                let entry = first.get(j).copied().unwrap_or(0.0);
+                // Skip a zero update just like the general kernel. This also
+                // preserves the sign of a stored negative zero.
+                let edge = if u == 0.0 {
+                    entry
+                } else {
+                    (-u).mul_add(v, entry)
+                };
+                if original <= 0.0 || pivot <= 0.0 {
+                    return Ok(false);
+                }
+                let root = pivot.sqrt();
+                if !in_window(root) {
+                    return Ok(false);
+                }
+                // All nonzero inputs have exponents in [-400,400]. The lowest
+                // bit in the edge update is >= 2^-452, and division by root
+                // can shift it down by at most 128 further bits.
+                let inv = 1.0 / root;
+                w = v;
+                u = edge * inv;
+                v = second.get(j).copied().unwrap_or(0.0) * inv;
+                if !(in_window(u.abs()) | (u == 0.0)) || !(in_window(v.abs()) | (v == 0.0)) {
+                    return Ok(false);
+                }
+                near.finish(original, root);
+                if near.suspect() && verify_pivot(&mut near, j, root, get, 3, columns)?.is_some() {
+                    return Ok(false);
+                }
+                columns[3 * j] = root;
+                columns[3 * j + 1] = u;
+                columns[3 * j + 2] = v;
+                far.add(u, near);
+                let mut tail = PivotProbe::default();
+                tail.add(v, near);
+                (near, far) = (far, tail);
+            }
+            Ok(true)
+        },
+    )
+}
+
+// T = L diag(L)^-1 has unit diagonal. Solve T r = b, then
+// T^T x = diag(L)^-2 r. Work from the original L so neither substitution
+// needs cached reciprocals. Bounds on L imply |Tij| <= 2^256, and
+// a nonzero entry is at least 2^-256. All products of two entries with
+// a retained r or x are thus safely within the binary64 exponent range.
+// Fall back on a zero, a large cancellation or a range excursion.
+fn solve_penta(l: &[f64], b: &[f64], out: &mut [f64]) -> bool {
+    with_fma(
+        #[inline(always)]
+        || {
+            let (columns, _) = l.as_chunks::<3>();
+            let (mut u, mut v, mut lag) = (0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut r1, mut r2) = (0.0, 0.0);
+            for ((&[d, a, c], &rhs), slot) in columns.iter().zip(b).zip(out.iter_mut()) {
+                let inv = 1.0 / d;
+                let partial = (-lag).mul_add(r2, rhs);
+                let r = (-u).mul_add(r1, partial);
+                if !in_window(r.abs())
+                    || r.abs() < (64.0 * f64::EPSILON) * (rhs.abs() + partial.abs())
+                {
+                    return false;
+                }
+                *slot = r * (inv * inv);
+                (u, v, lag) = (a * inv, c * inv, v);
+                (r1, r2) = (r, r1);
+            }
+            let (mut x1, mut x2) = (0.0, 0.0);
+            for (&[d, a, c], slot) in columns.iter().zip(out.iter_mut()).rev() {
+                let inv = 1.0 / d;
+                let partial = (-c * inv).mul_add(x2, *slot);
+                let x = (-a * inv).mul_add(x1, partial);
+                if !in_window(x.abs())
+                    || x.abs() < (64.0 * f64::EPSILON) * (slot.abs() + partial.abs())
+                {
+                    return false;
+                }
+                *slot = x;
+                (x1, x2) = (x, x1);
+            }
+            true
+        },
+    )
+}
+
+// Takahashi on the same unit triangular factor as solve_penta. Only the
+// symmetric 2x2 trailing block of Z = A^-1 is live across columns. The
+// two off-diagonals p and q are -Z_tail times the column of T below 1.
+// The non-propagated q comes from two products with exponents >= -384,
+// so its smallest possible nonzero bit is >= 2^-488. Even multiplying
+// it by the smallest admitted B entry (2^-400) stays normal.
+fn trace_penta(l: &[f64], b: &[&[f64]]) -> Option<f64> {
+    with_fma(
+        #[inline(always)]
+        || {
+            let (mut sum, mut comp) = ([0.0_f64; 3], [0.0_f64; 3]);
+            let n = b[0].len();
+            let first = b.get(1).map_or(&[][..], |e| &e[..n - 1]);
+            let second = b.get(2).map_or(&[][..], |f| &f[..n - 2]);
+            let (columns, _) = l.as_chunks::<3>();
+            let last = columns.len() - 1;
+            let top = 1.0 / columns[last][0];
+            let (mut z11, mut z21, mut z22) = (top * top, 0.0, 0.0);
+            if !in_window(z11) {
+                return None;
+            }
+            sum[0] = z11 * b[0][last];
+            let mut magnitude = sum[0].abs();
+            for j in (0..last).rev() {
+                let [d, a, c] = columns[j];
+                let inv = 1.0 / d;
+                let u = -a * inv;
+                let v = -c * inv;
+                let p = u.mul_add(z11, v * z21);
+                let q = u.mul_add(z21, v * z22);
+                let z = u.mul_add(p, v.mul_add(q, inv * inv));
+                if !in_window(p.abs()) || !in_window(z) {
+                    return None;
+                }
+                let terms = [
+                    z * b[0][j],
+                    p * first.get(j).copied().unwrap_or(0.0),
+                    q * second.get(j).copied().unwrap_or(0.0),
+                ];
+                magnitude += terms[0].abs() + 2.0 * (terms[1].abs() + terms[2].abs());
+                // Keep the rounding error of each band separately before
+                // counting the mirrored off-diagonal terms twice.
+                for k in 0..3 {
+                    let (next, error) = two_sum(sum[k], terms[k]);
+                    comp[k] += error;
+                    sum[k] = next;
+                }
+                (z11, z21, z22) = (z, p, z11);
+            }
+            let [mut total, s1, s2] = sum;
+            let [mut correction, c1, c2] = comp;
+            for t in [2.0 * s1, 2.0 * c1, 2.0 * s2, 2.0 * c2] {
+                neumaier_add(&mut total, &mut correction, t);
+            }
+            // For strongly cancelling indefinite B retain the original
+            // product and reduction order, even if all terms fit in range.
+            let trace = total + correction;
+            (trace.is_finite() && magnitude <= 256.0 * trace.abs()).then_some(trace)
+        },
+    )
+}
+
+#[cold]
+fn verify_pivot(
+    probe: &mut PivotProbe,
+    j: usize,
+    root: f64,
+    get: impl Fn(usize, usize) -> f64,
+    stride: usize,
+    l: &[f64],
+) -> Result<Option<CertifiedColumn>> {
+    probe.verify(j, root, get, |r, c| {
+        if r - c < stride {
+            l[c * stride + (r - c)]
+        } else {
+            0.0
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1134,6 +1365,73 @@ mod tests {
                 assert_eq!(trace, 13. / 16.);
             }
         }
+    }
+
+    #[test]
+    fn pentadiagonal_fused_solve_trace_and_fallback_share_buffers() {
+        // 64 A^-1 has diagonal [21,20,16], first band [6,8], second [-4].
+        let d = [4., 5., 6.];
+        let e = [-2., -3., f64::INFINITY];
+        let f = [2., f64::NAN, f64::NEG_INFINITY];
+        let factor = BandedCholesky::factor(&[&d, &e, &f]).unwrap();
+        assert!(factor.penta);
+        let mut out = [7.; 3];
+        factor.solve_into(&[1., 2., -1.], &mut out).unwrap();
+        assert_eq!(out, [37. / 64., 38. / 64., -4. / 64.]);
+        assert!(matches!(
+            factor.solve_into(&[f64::MAX, f64::NAN, f64::INFINITY], &mut out),
+            Err(Error::NonFiniteInput { index: 1, .. })
+        ));
+        assert_eq!(out, [37. / 64., 38. / 64., -4. / 64.]);
+        let mut ws = Workspace::new();
+        let b: [&[f64]; 3] = [&[3., 1., -1.], &[1., 2., f64::NAN], &[-0.5]];
+        let trace = banded_spd_trace_ainv_b_with_workspace(&factor, &b, &mut ws).unwrap();
+        assert_eq!(trace, 115. / 64.);
+        let capacity = ws.capacity_bytes();
+        let large = 2.0_f64.powi(80);
+        let cancelling = [large, 1., -(21. / 16.) * large];
+        assert_eq!(
+            banded_spd_trace_ainv_b_with_workspace(&factor, &[&cancelling], &mut ws).unwrap(),
+            20. / 64.
+        );
+        assert_eq!(ws.capacity_bytes(), capacity);
+        assert!(matches!(
+            banded_spd_trace_ainv_b_with_workspace(&factor, &[&d, &e, &[f64::NAN]], &mut ws),
+            Err(Error::NonFiniteInput { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn pentadiagonal_scale_and_underflow_guards() {
+        let tiny = f64::from_bits(1);
+        let factor = BandedCholesky::factor(&[&[4.; 3], &[-0.; 2], &[0.]]).unwrap();
+        assert!(matches!(
+            factor.solve(&[tiny, 1., 1.]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            banded_spd_trace_ainv_b(&factor, &[&[tiny, 0., 0.]]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let weak = BandedCholesky::factor(&[&[1.; 3], &[tiny, 0.], &[0.]]).unwrap();
+        assert!(matches!(
+            weak.solve(&[0.25, 0., 1.]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let large = 2.0_f64.powi(400);
+        let small = 1.0 / large;
+        let d = [4. * large * large, 5. * small * small, 6. * large * large];
+        let f = [2. * large * large];
+        let scaled = BandedCholesky::factor(&[&d, &[-2., -3.], &f]).unwrap();
+        let sol = scaled.solve(&[large, 2. * small, -large]).unwrap();
+        assert_eq!(
+            sol,
+            [37. / 64. * small, 38. / 64. * large, -4. / 64. * small]
+        );
+        assert_eq!(
+            banded_spd_trace_ainv_b(&scaled, &[&d, &[-2., -3.], &f]).unwrap(),
+            3.
+        );
     }
 
     #[test]
