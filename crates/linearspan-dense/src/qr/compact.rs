@@ -1,16 +1,29 @@
-//! Short packed QR panels with the same rank screen as the blocked path.
+//! Single QR panels with the same rank screen as the blocked path.
 
 use linearspan_blas::{
     blas1::{dot_4way, with_fma},
     trsv_upper_in_place,
 };
-use linearspan_core::{Error, MatRef, Result, Workspace};
+use linearspan_core::{Error, MatRef, Par, Result, Workspace};
 
 use super::ColPivQr;
 use crate::qr_small::{SHORT_ROWS, factor_packed};
 
 impl ColPivQr {
-    pub(super) fn try_short(&mut self, fast_ratio: f64) -> Result<Option<f64>> {
+    pub(super) fn try_direct(&mut self, fast_ratio: f64, par: Par) -> Result<Option<f64>> {
+        let mut max_diag = 0.0_f64;
+        let mut min_diag = f64::INFINITY;
+        if !short(self.nrows, self.ncols) {
+            let accepted = super::factor::factor_unpivoted_panel_col_major(
+                self.qr.as_mut(),
+                &mut self.taus,
+                &mut min_diag,
+                &mut max_diag,
+                fast_ratio,
+                par,
+            )?;
+            return Ok(accepted.then_some(max_diag));
+        }
         let m = self.nrows;
         let panel = self
             .qr
@@ -18,8 +31,6 @@ impl ColPivQr {
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal QR copy is not column-major".to_owned(),
             })?;
-        let mut max_diag = 0.0_f64;
-        let mut min_diag = f64::INFINITY;
         let accepted = factor_packed(m, self.ncols, panel, |j, beta, tau| {
             if !beta.is_finite() || !tau.is_finite() {
                 return Err(Error::NumericalInstability {
@@ -157,6 +168,54 @@ pub(super) fn unshifted(a: MatRef<'_, f64>) -> bool {
     )
 }
 
+// Prove both that scale_design needs no power-of-two shift and
+// that its diagonal pre-screen permits unpivoted QR. Any failure
+// returns to the full scan, including canonical non-finite diagnostics.
+pub(super) fn validated_tall(a: MatRef<'_, f64>, par: Par, ratio: f64, limit: i32) -> bool {
+    let Some((flat, stride)) = a.try_strided_col_major() else {
+        return false;
+    };
+    let (m, p) = a.shape();
+    let first = peak(&flat[..m]);
+    let upper = crate::pow2_f64(limit + 1);
+    if !(crate::pow2_f64(-limit)..upper).contains(&first) {
+        return false;
+    }
+    let threshold = (0.5 * ratio) * first;
+    let root = (m as f64).sqrt();
+    let clean = |start: usize, end: usize| {
+        (start..end).all(|j| {
+            let col_max = peak(&flat[j * stride..j * stride + m]);
+            col_max < upper && col_max * root > threshold
+        })
+    };
+    if m.saturating_mul(p) < 131_072 || par.partition_budget() == 1 {
+        return clean(1, p);
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let passed = AtomicBool::new(true);
+    linearspan_core::execute_chunks(par, p - 1, 1, |first, last| {
+        if !clean(1 + first, 1 + last) {
+            passed.store(false, Ordering::Relaxed);
+        }
+    });
+    passed.into_inner()
+}
+
+// Binary64 magnitudes are ordered as nonnegative integers, including
+// subnormals. Every infinity and NaN sorts above every finite magnitude.
+pub(super) fn peak(col: &[f64]) -> f64 {
+    with_fma(
+        #[inline(always)]
+        || {
+            let bits = col
+                .iter()
+                .fold(0_i64, |max, v| max.max(v.abs().to_bits() as i64));
+            f64::from_bits(bits as u64)
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use linearspan_blas::householder_reflector;
@@ -164,6 +223,51 @@ mod tests {
 
     use super::{ColPivQr, unshifted};
     use crate::ColPivQrBuffer;
+
+    #[test]
+    #[cfg(not(miri))]
+    fn tall_peak_screen_checks_strided_columns_and_preserves_error_order() {
+        let (m, p) = (8193, 17);
+        let mut padded = Mat::from_fn(
+            m + 2,
+            p,
+            |i, _| if i == 0 || i == m + 1 { f64::NAN } else { 1. },
+        );
+        let upper = crate::pow2_f64(451);
+        for v in [
+            1.,
+            0.,
+            -0.,
+            f64::from_bits(1),
+            upper.next_down(),
+            upper,
+            -upper,
+            f64::NAN,
+            -f64::NAN,
+            f64::NEG_INFINITY,
+        ] {
+            padded[(m, p - 1)] = v;
+            let input = padded.as_ref().submatrix(1, 0, m, p).unwrap();
+            for par in [Par::Seq, Par::Threads(4)] {
+                assert_eq!(
+                    super::validated_tall(input, par, 1e-8, 450),
+                    v.abs() < upper
+                );
+            }
+        }
+        padded[(m, 0)] = f64::NAN;
+        padded[(1, 1)] = f64::INFINITY;
+        let input = padded.as_ref().submatrix(1, 0, m, p).unwrap();
+        for par in [Par::Seq, Par::Threads(4)] {
+            assert_eq!(
+                ColPivQr::factor_with_tol_and_par(input, f64::NAN, par).unwrap_err(),
+                Error::NonFiniteInput {
+                    name: "a".to_owned(),
+                    index: m - 1
+                }
+            );
+        }
+    }
 
     #[test]
     fn packed_bounds_preserve_scale_and_canonical_diagnostics() {

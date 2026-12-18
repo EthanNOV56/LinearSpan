@@ -11,7 +11,7 @@ use linearspan_core::{
     validate_non_empty_mat,
 };
 
-use super::compact::{self, separated_columns};
+use super::compact::{self, peak, separated_columns};
 use super::{ColPivQr, ColPivQrBuffer, Design, QR_NB, default_rel_tol};
 use crate::reuse::{resize, resize_mat};
 use crate::{centered_spectrum_shift, exceeds_rel_threshold, ilog2_floor_pos, scale_by_pow2_exp};
@@ -203,7 +203,7 @@ fn update_columns(
 }
 
 /// The owned QR copy has unit row stride even when a later panel skips earlier rows.
-fn factor_unpivoted_panel_col_major(
+pub(super) fn factor_unpivoted_panel_col_major(
     mut panel: MatMut<'_, f64>,
     taus: &mut [f64],
     min_diag: &mut f64,
@@ -215,30 +215,48 @@ fn factor_unpivoted_panel_col_major(
     let noncontiguous = || Error::InvalidInput {
         detail: "internal ColPivQr panel column is not contiguous".to_owned(),
     };
-    for (j, tau_slot) in taus.iter_mut().enumerate() {
-        let (mut left, right) = panel.reborrow_mut().split_at_col_mut(j + 1)?;
-        let col_j = left
-            .col_slice_mut(j, j, rows - j)
-            .ok_or_else(noncontiguous)?;
-        let (beta, tau) = householder_reflector(col_j);
-        if !beta.is_finite() || !tau.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("ColPivQr blocked panel reflector failed at local column {j}"),
-            });
+    // With long columns a full sweep can evict the data before the next
+    // reflector. Finish one strip at a time, replaying prior reflectors
+    // in exactly the same order on each column. Parallel workers share
+    // the full width to preserve available concurrency.
+    let width = if rows >= 16_384 && par.partition_budget() == 1 {
+        if rows >= 32_768 { 4 } else { 8 }
+    } else {
+        taus.len().max(1)
+    };
+    for start in (0..taus.len()).step_by(width) {
+        let end = (start + width).min(taus.len());
+        let (mut prefix, _) = panel.reborrow_mut().split_at_col_mut(end)?;
+        for (j, tau_slot) in taus.iter_mut().enumerate().take(end) {
+            let (mut left, right) = prefix.reborrow_mut().split_at_col_mut((j + 1).max(start))?;
+            let col_j = left
+                .col_slice_mut(j, j, rows - j)
+                .ok_or_else(noncontiguous)?;
+            if j >= start {
+                let (beta, tau) = householder_reflector(col_j);
+                if !beta.is_finite() || !tau.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!(
+                            "ColPivQr blocked panel reflector failed at local column {j}"
+                        ),
+                    });
+                }
+                *max_diag = max_diag.max(beta.abs());
+                *min_diag = min_diag.min(beta.abs());
+                // Each finished diagonal stays fixed. This failed prefix cannot
+                // satisfy the same screen after factoring more columns.
+                if *max_diag == 0.0 || *min_diag <= fast_ratio * *max_diag {
+                    return Ok(false);
+                }
+                *tau_slot = tau;
+                col_j[0] = beta;
+            }
+            let tau = *tau_slot;
+            let v_tail = &col_j[1..];
+            if tau != 0.0 && right.ncols() != 0 {
+                update_columns(tau, v_tail, right, j, par)?;
+            }
         }
-        *max_diag = max_diag.max(beta.abs());
-        *min_diag = min_diag.min(beta.abs());
-        // Each finished diagonal stays fixed. This failed prefix cannot
-        // satisfy the same screen after factoring more columns.
-        if *max_diag == 0.0 || *min_diag <= fast_ratio * *max_diag {
-            return Ok(false);
-        }
-        *tau_slot = tau;
-        let v_tail = &col_j[1..];
-        if tau != 0.0 {
-            update_columns(tau, v_tail, right, j, par)?;
-        }
-        col_j[0] = beta;
     }
     Ok(true)
 }
@@ -263,23 +281,6 @@ fn build_all_compact_wy_blocks(
     Ok(())
 }
 
-// The design was checked for non-finite entries before copying it.
-fn finite_peak(flat: &[f64]) -> f64 {
-    let mut peaks = [0.0_f64; 8];
-    let (chunks, tail) = flat.as_chunks::<8>();
-    for row in chunks {
-        for (peak, x) in peaks.iter_mut().zip(row) {
-            if x.abs() > *peak {
-                *peak = x.abs();
-            }
-        }
-    }
-    tail.iter()
-        .fold(peaks.into_iter().fold(0.0_f64, f64::max), |v, x| {
-            v.max(x.abs())
-        })
-}
-
 /// Scale a finite design, returning its inverse shift and whether the
 /// unpivoted diagonal screen is still feasible. None means all zeros.
 pub(crate) fn scale_design(qr: &mut Mat<f64>) -> Result<Option<(i32, bool)>> {
@@ -289,11 +290,11 @@ pub(crate) fn scale_design(qr: &mut Mat<f64>) -> Result<Option<(i32, bool)>> {
         .ok_or_else(|| Error::InvalidInput {
             detail: "internal QR copy is not column-major".to_owned(),
         })?;
-    let first = finite_peak(&flat[..m]);
+    let first = peak(&flat[..m]);
     let mut hi = first;
     let mut lo = first;
     for col in flat[m..].chunks_exact(m) {
-        let peak = finite_peak(col);
+        let peak = peak(col);
         lo = lo.min(peak);
         hi = hi.max(peak);
     }
@@ -612,7 +613,7 @@ impl ColPivQr {
             let mut ordinary = true;
             for (j, exp_slot) in col_exps.iter_mut().enumerate() {
                 let col_slice = &mut flat[j * m..(j + 1) * m];
-                let col_max = finite_peak(col_slice);
+                let col_max = peak(col_slice);
                 if col_max == 0.0 {
                     *exp_slot = 0;
                     continue;
@@ -682,11 +683,10 @@ impl ColPivQr {
         ws: &mut Workspace,
     ) -> Result<Option<f64>> {
         let fast_ratio = BLOCKED_FAST_MIN_RATIO.max(10.0 * tol_rel);
-        if compact::short(self.nrows, self.ncols) {
-            let Some(max_diag) = self.try_short(fast_ratio)? else {
+        if self.ncols <= QR_NB {
+            let Some(max_diag) = self.try_direct(fast_ratio, par)? else {
                 return Ok(None);
             };
-            // The same separation test is required even on one short panel.
             if !separated_columns(self.qr.as_ref(), tol_rel, ws)? {
                 return Ok(None);
             }
@@ -702,9 +702,7 @@ impl ColPivQr {
         let mut b0 = 0_usize;
         let mut max_diag = 0.0_f64;
         let mut min_diag = f64::INFINITY;
-        // A single direct panel can store multiple smaller T factors.
-        // Only panels with trailing columns need one T of matching width.
-        let panel_width = if p <= QR_NB { p } else { t_factors.nrows() };
+        let panel_width = t_factors.nrows();
         while b0 < p {
             let kb = (p - b0).min(panel_width);
             let b1 = b0 + kb;
@@ -887,7 +885,11 @@ impl ColPivQrBuffer {
         validate_non_empty_mat(a)?;
         let (m, p) = a.shape();
         let short = compact::short(m, p);
-        let unshifted = !equilibrated && short && compact::unshifted(a);
+        let validated_tall = !equilibrated
+            && p <= QR_NB
+            && m >= 4_096
+            && compact::validated_tall(a, par, BLOCKED_FAST_MIN_RATIO, GLOBAL_SHIFT_EXP_THRESH);
+        let unshifted = validated_tall || (!equilibrated && short && compact::unshifted(a));
         if !unshifted {
             validate_finite_mat_named("a", a)?;
         }
@@ -902,11 +904,20 @@ impl ColPivQrBuffer {
         if let Some(design) = out.design.take() {
             self.spare = design.into_matrix();
         }
-        resize_mat(&mut out.qr, m, p)?;
+        let copied = if !reusable
+            && validated_tall
+            && let Some((flat, stride)) = a.try_strided_col_major()
+        {
+            out.qr = Mat::try_from_fn_with_par(m, p, par, |i, j| flat[j * stride + i])?;
+            true
+        } else {
+            resize_mat(&mut out.qr, m, p)?;
+            false
+        };
         resize_mat(&mut out.r_mat, k, p)?;
-        // A short factor needs only the packed reflectors for vector solves.
+        // A single panel needs only the packed reflectors for vector solves.
         // After any block operation, reuse and refresh its cached T in place.
-        if !short || out.t_factors.get().is_some() {
+        if p > QR_NB || out.t_factors.get().is_some() {
             out.t_factors.get_or_init(Mat::default);
             resize_mat(
                 out.t_factors.get_mut().ok_or_else(missing_blocks)?,
@@ -931,7 +942,9 @@ impl ColPivQrBuffer {
             ordinary,
             try_unpivoted,
         } = if unshifted {
-            copy_design(a, out.qr.as_mut())?;
+            if !copied {
+                copy_design(a, out.qr.as_mut())?;
+            }
             out.col_exps.fill(0);
             PreparedDesign {
                 nonzero: true,
@@ -1100,7 +1113,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn tall_panel_matches_individual_reflectors_and_reuses_staging() {
-        for m in [256, 257, 264, 16_417] {
+        for m in [256, 257, 264, 16_417, 32_769] {
             let p = 13;
             let input = Mat::from_fn(m + 2, p + 2, |i, j| {
                 if i == 0 || j == 0 {

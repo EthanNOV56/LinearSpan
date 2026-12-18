@@ -72,7 +72,7 @@ fn apply_householder_with_dot(
 ///   At positive tolerance it also estimates whether columns remain separated
 ///   after pivoting, using upper bounds on the row norms of $R^{-1}$.
 ///   An inconclusive estimate selects the pivoted path.
-/// - On a single short panel the factor stores only the reflectors until
+/// - For a single panel the factor stores only the reflectors until
 ///   a block operation (e.g. `hat_diag`) first builds the compact-WY factors.
 ///   Subsequent operations reuse these blocks, including across threads.
 /// - Whenever $m < p$, rank deficiency, zero columns, or ill-conditioning is detected, executes
@@ -89,7 +89,7 @@ pub struct ColPivQr {
     design: Option<Design>,
     /// Clean `k x p` (`k = min(m, p)`) upper-triangular factor `R` (strict lower triangle zeroed).
     r_mat: Mat<f64>,
-    /// Compact-WY blocks. Short panels form T on the first block
+    /// Compact-WY blocks. Single panels form T on the first block
     /// operation. Reusable buffers retain the allocation across factorizations.
     t_factors: OnceLock<Mat<f64>>,
     /// Householder scalar factors `\tau_0, ..., \tau_{k-1}`.
@@ -128,7 +128,7 @@ impl Design {
 /// explicitly if it must survive the next window.
 ///
 /// To avoid allocation in a loop, warm up the operations you plan to use.
-/// A short panel can solve a vector from its reflectors alone. The first
+/// A single panel can solve a vector from its reflectors alone. The first
 /// block operation, such as [`ColPivQr::hat_diag`], may allocate compact-WY
 /// factors. The buffer reuses that allocation on later windows of the same shape.
 pub struct ColPivQrBuffer {
@@ -228,7 +228,10 @@ impl ColPivQr {
         // Repeated column updates and WY products share one pool entry.
         // Small designs have few parallel panels to amortize it.
         let (m, p) = a.shape();
-        if m >= p && p >= 2 * QR_NB && m.saturating_mul(p) >= 131_072 {
+        if m >= p
+            && (p >= 2 * QR_NB || (m >= 4_096 && (4..=QR_NB).contains(&p)))
+            && m.saturating_mul(p) >= 131_072
+        {
             par.with_batch(|batch| batch.run(run))?;
         } else {
             run(par)?;
@@ -446,7 +449,8 @@ mod tests {
             let qr = ColPivQr::factor(x.as_ref()).unwrap();
             let rank = p - usize::from(dependent);
             assert_eq!(qr.rank(), rank);
-            assert!(qr.t_factors.get().unwrap().nrows() < rank);
+            assert!(qr.t_factors.get().is_none());
+            assert!(qr.wy(&mut Workspace::new()).unwrap().nrows() < rank);
             let rhs = x.as_ref().subcols(0, 8).unwrap();
             let solution = qr.solve_ls_mat(rhs).unwrap();
             let fit = gemm(x.as_ref(), solution.as_ref(), Par::Seq).unwrap();
