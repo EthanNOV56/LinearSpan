@@ -10,7 +10,10 @@
 //! - [`woodbury_update`] evaluates $(A + U C V)^{-1}$ via BLAS-3 [`linearspan_blas::gemm_into`]
 //!   and [`Lu`] factorization of the $k \times k$ capacitance matrix.
 
-use linearspan_blas::{gemm_into, gemv_into, gemv_t_into, symmetrize_in_place};
+use linearspan_blas::{
+    blas3::{gemm_into_with_frame, gemm_workspace_bytes},
+    gemm_into, symmetrize_in_place,
+};
 use linearspan_core::{
     Col, Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_gemm_par, frobenius_norm,
     validate_finite_mat_named,
@@ -21,7 +24,6 @@ use crate::{ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat};
 
 const MAX_DOUBLING_ITER: usize = 100;
 const MAX_KRON_FALLBACK_DIM: usize = 512;
-const LYAPUNOV_BLAS3_THRESHOLD: usize = 64;
 
 /// Compute the Kronecker product $A \otimes B$ into `out` with strictly `0` heap allocations.
 ///
@@ -232,16 +234,32 @@ fn is_approximately_symmetric(m: MatRef<'_, f64>) -> Result<bool> {
     if n != m.ncols() {
         return Ok(false);
     }
-    let scale = frobenius_norm(m)?.max(1.0);
-    let tol = 1e-13 * scale;
+    // Keep the test relative even when the data are subnormal. Forming
+    // 1e-13 * scale first could round away the comparison threshold.
+    let scale = frobenius_norm(m)?;
+    if scale == 0.0 {
+        return Ok(true);
+    }
     for j in 0..n {
         for i in (j + 1)..n {
-            if (m[(i, j)] - m[(j, i)]).abs() > tol {
+            if (m[(i, j)] - m[(j, i)]).abs() / scale > 1e-13 {
                 return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+fn validate_lyapunov_shape(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> Result<usize> {
+    let n = validate_non_empty_square_mat("solve_discrete_lyapunov A", a)?;
+    if q.nrows() != n || q.ncols() != n {
+        return Err(Error::DimensionMismatch {
+            context: "solve_discrete_lyapunov Q shape".to_owned(),
+            expected: n,
+            actual: if q.nrows() != n { q.nrows() } else { q.ncols() },
+        });
+    }
+    Ok(n)
 }
 
 /// Solve the discrete-time Lyapunov equation $X = A X A^\top + Q$ into `out` via Smith's
@@ -264,17 +282,10 @@ pub fn solve_discrete_lyapunov_into(
     a: MatRef<'_, f64>,
     q: MatRef<'_, f64>,
     mut out: MatMut<'_, f64>,
-    _par: Par,
+    par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
-    let n = validate_non_empty_square_mat("solve_discrete_lyapunov_into A", a)?;
-    if q.nrows() != n || q.ncols() != n {
-        return Err(Error::DimensionMismatch {
-            context: "solve_discrete_lyapunov_into Q shape".to_owned(),
-            expected: n,
-            actual: if q.nrows() != n { q.nrows() } else { q.ncols() },
-        });
-    }
+    let n = validate_lyapunov_shape(a, q)?;
     if out.nrows() != n || out.ncols() != n {
         return Err(Error::DimensionMismatch {
             context: "solve_discrete_lyapunov_into out shape".to_owned(),
@@ -295,86 +306,85 @@ pub fn solve_discrete_lyapunov_into(
         align: 64,
     })?;
     let mat_bytes = Workspace::bytes_for::<f64>(nn)?;
-    let total_bytes = mat_bytes.checked_mul(5).ok_or(Error::AllocationFailed {
-        bytes: usize::MAX,
-        align: 64,
-    })?;
+    let scratch_bytes = gemm_workspace_bytes(n, n, n, par)?;
+    let total_bytes = mat_bytes
+        .checked_mul(5)
+        .and_then(|bytes| bytes.checked_add(scratch_bytes))
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
 
+    // Keep both powers, the partial sum and the two products disjoint.
+    // The three GEMMs run in sequence and share the remaining frame.
     let frame = ws.try_scope(total_bytes)?;
-    let (mut a_cur_buf, frame) = frame.try_alloc::<f64>(nn)?;
-    let (mut a_next_buf, frame) = frame.try_alloc::<f64>(nn)?;
+    let (a_buf, frame) = frame.try_alloc::<f64>(nn)?;
+    let (next_buf, frame) = frame.try_alloc::<f64>(nn)?;
     let (x_buf, frame) = frame.try_alloc::<f64>(nn)?;
     let (tmp_buf, frame) = frame.try_alloc::<f64>(nn)?;
-    let (delta_buf, _) = frame.try_alloc::<f64>(nn)?;
-
-    // Store `a_cur` / `a_next` in row-major so `gemv_into` hits SIMD dot and `a_cur` rows are
-    // contiguous for `tmp * a_cur^T` and `a_cur^T * row_i(a_cur)` squaring.
-    // Store `x`, `tmp`, `delta` in column-major for unit-stride column GEMV updates.
-    for i in 0..n {
-        let row_off = i * n;
-        for j in 0..n {
-            a_cur_buf[row_off + j] = a[(i, j)];
-        }
-    }
-    for j in 0..n {
-        let col_off = j * n;
-        for i in 0..n {
-            x_buf[col_off + i] = q[(i, j)];
-        }
-    }
+    let (delta_buf, mut scratch) = frame.try_alloc::<f64>(nn)?;
+    let mut a_cur = MatMut::from_col_major_slice_mut(a_buf, n, n)?;
+    let mut a_next = MatMut::from_col_major_slice_mut(next_buf, n, n)?;
+    let mut tmp = MatMut::from_col_major_slice_mut(tmp_buf, n, n)?;
+    a_cur.copy_from(a)?;
+    MatMut::from_col_major_slice_mut(x_buf, n, n)?.copy_from(q)?;
 
     for iter in 0..MAX_DOUBLING_ITER {
-        let a_cur_ref = MatRef::from_row_major_slice(a_cur_buf, n, n)?;
-
-        // 1. tmp (col-major) = a_cur (row-major) * x (col-major).
-        for (tmp_col, x_col) in tmp_buf.chunks_exact_mut(n).zip(x_buf.chunks_exact(n)) {
-            gemv_into(0.0, tmp_col, 1.0, a_cur_ref, x_col)?;
-        }
-
-        // 2. delta (col-major) = tmp (col-major) * a_cur^T -> col j = tmp * row_j(a_cur).
-        let tmp_ref = MatRef::from_col_major_slice(tmp_buf, n, n)?;
-        for (delta_col, a_row) in delta_buf.chunks_exact_mut(n).zip(a_cur_buf.chunks_exact(n)) {
-            gemv_into(0.0, delta_col, 1.0, tmp_ref, a_row)?;
-        }
-
-        // 3. x += delta.
+        let power = a_cur.as_ref();
+        gemm_into_with_frame(
+            0.0,
+            tmp.reborrow_mut(),
+            1.0,
+            power,
+            MatRef::from_col_major_slice(x_buf, n, n)?,
+            par,
+            scratch.reborrow(),
+        )?;
+        gemm_into_with_frame(
+            0.0,
+            MatMut::from_col_major_slice_mut(delta_buf, n, n)?,
+            1.0,
+            tmp.as_ref(),
+            power.transpose(),
+            par,
+            scratch.reborrow(),
+        )?;
+        let mut finite = true;
         for (xv, &dv) in x_buf.iter_mut().zip(delta_buf.iter()) {
             *xv += dv;
+            finite &= xv.is_finite();
         }
+        gemm_into_with_frame(
+            0.0,
+            a_next.reborrow_mut(),
+            1.0,
+            power,
+            power,
+            par,
+            scratch.reborrow(),
+        )?;
 
-        // 4. a_next (row-major) = a_cur * a_cur -> row_i(a_next) = a_cur^T * row_i(a_cur).
-        for (next_row, cur_row) in a_next_buf
-            .chunks_exact_mut(n)
-            .zip(a_cur_buf.chunks_exact(n))
-        {
-            gemv_t_into(0.0, next_row, 1.0, a_cur_ref, cur_row)?;
+        let diverged = || Error::ConvergenceFailure {
+            algorithm: "discrete Lyapunov (Smith doubling)".to_owned(),
+            iterations: iter + 1,
+            detail: "a matrix or its norm overflowed during doubling".to_owned(),
+        };
+        if !finite {
+            return Err(diverged());
         }
+        let a_norm = frobenius_norm(a_next.as_ref()).map_err(|_| diverged())?;
+        core::mem::swap(&mut a_cur, &mut a_next);
 
-        let x_ref = MatRef::from_col_major_slice(x_buf, n, n)?;
-        let delta_ref = MatRef::from_col_major_slice(delta_buf, n, n)?;
-        let a_next_ref = MatRef::from_row_major_slice(a_next_buf, n, n)?;
-
-        let (Ok(x_norm), Ok(delta_norm), Ok(a_norm)) = (
-            frobenius_norm(x_ref),
-            frobenius_norm(delta_ref),
-            frobenius_norm(a_next_ref),
-        ) else {
-            return Err(Error::ConvergenceFailure {
-                algorithm: "discrete Lyapunov (Smith doubling)".to_owned(),
-                iterations: iter + 1,
-                detail: "iteration diverged to non-finite values (spectral radius of A >= 1)"
-                    .to_owned(),
-            });
-        };
-
-        core::mem::swap(&mut a_cur_buf, &mut a_next_buf);
-
-        let delta_ok = if x_norm > 0.0 {
-            delta_norm <= 1e-14 * x_norm
-        } else {
-            delta_norm == 0.0
-        };
-        if delta_ok && a_norm <= 1e-13 {
+        // Neither norm of the partial sum can certify convergence while
+        // the matrix power is large. Avoid two full traversals in that case.
+        if a_norm > 1e-13 {
+            continue;
+        }
+        let x_norm =
+            frobenius_norm(MatRef::from_col_major_slice(x_buf, n, n)?).map_err(|_| diverged())?;
+        let delta_norm = frobenius_norm(MatRef::from_col_major_slice(delta_buf, n, n)?)
+            .map_err(|_| diverged())?;
+        if delta_norm == 0.0 || (x_norm > 0.0 && delta_norm / x_norm <= 1e-14) {
             let mut x_mut = MatMut::from_col_major_slice_mut(x_buf, n, n)?;
             if q_sym {
                 symmetrize_in_place(x_mut.reborrow_mut())?;
@@ -395,114 +405,19 @@ pub fn solve_discrete_lyapunov_into(
 /// Solve the discrete-time Lyapunov equation $X = A X A^\top + Q$, returning a newly allocated
 /// 64-byte aligned column-major [`Mat<f64>`].
 ///
-/// Uses zero-allocation `Workspace` Smith doubling for $n < 64$ and BLAS-3 `gemm_into` Smith
-/// doubling for $n \ge 64$. Guarantees exact bitwise symmetry whenever `q` is symmetric.
+/// Uses the same Smith doubling algorithm as [`solve_discrete_lyapunov_into`].
+/// Guarantees exact bitwise symmetry whenever `q` is symmetric.
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-/// [`Error::AllocationFailed`], or [`Error::ConvergenceFailure`].
+/// Propagates the shape, numerical, allocation and convergence errors of
+/// [`solve_discrete_lyapunov_into`].
 pub fn solve_discrete_lyapunov(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> Result<Mat<f64>> {
-    let n = validate_non_empty_square_mat("solve_discrete_lyapunov A", a)?;
-    if q.nrows() != n || q.ncols() != n {
-        return Err(Error::DimensionMismatch {
-            context: "solve_discrete_lyapunov Q shape".to_owned(),
-            expected: n,
-            actual: if q.nrows() != n { q.nrows() } else { q.ncols() },
-        });
-    }
-    validate_finite_mat_named("a", a)?;
-    validate_finite_mat_named("q", q)?;
-
-    let par = auto_gemm_par(n, n, n);
+    let n = validate_lyapunov_shape(a, q)?;
+    let mut out = Mat::<f64>::try_zeros(n, n)?;
     let mut ws = Workspace::new();
-
-    if n < LYAPUNOV_BLAS3_THRESHOLD {
-        let mut out = Mat::<f64>::try_zeros(n, n)?;
-        solve_discrete_lyapunov_into(a, q, out.as_mut(), par, &mut ws)?;
-        return Ok(out);
-    }
-
-    let q_sym = is_approximately_symmetric(q)?;
-    let mut a_cur = Mat::<f64>::try_zeros(n, n)?;
-    a_cur.as_mut().copy_from(a)?;
-    let mut a_next = Mat::<f64>::try_zeros(n, n)?;
-    let mut x = Mat::<f64>::try_zeros(n, n)?;
-    x.as_mut().copy_from(q)?;
-    let mut tmp = Mat::<f64>::try_zeros(n, n)?;
-    let mut delta = Mat::<f64>::try_zeros(n, n)?;
-
-    for iter in 0..MAX_DOUBLING_ITER {
-        gemm_into(
-            0.0,
-            tmp.as_mut(),
-            1.0,
-            a_cur.as_ref(),
-            x.as_ref(),
-            par,
-            &mut ws,
-        )?;
-        gemm_into(
-            0.0,
-            delta.as_mut(),
-            1.0,
-            tmp.as_ref(),
-            a_cur.as_ref().transpose(),
-            par,
-            &mut ws,
-        )?;
-        if let (Some(xs), Some(ds)) = (
-            x.try_as_col_major_slice_mut(),
-            delta.try_as_col_major_slice(),
-        ) {
-            for (xv, &dv) in xs.iter_mut().zip(ds.iter()) {
-                *xv += dv;
-            }
-        }
-        gemm_into(
-            0.0,
-            a_next.as_mut(),
-            1.0,
-            a_cur.as_ref(),
-            a_cur.as_ref(),
-            par,
-            &mut ws,
-        )?;
-
-        let (Ok(x_norm), Ok(delta_norm), Ok(a_norm)) = (
-            frobenius_norm(x.as_ref()),
-            frobenius_norm(delta.as_ref()),
-            frobenius_norm(a_next.as_ref()),
-        ) else {
-            return Err(Error::ConvergenceFailure {
-                algorithm: "discrete Lyapunov (Smith doubling)".to_owned(),
-                iterations: iter + 1,
-                detail: "iteration diverged to non-finite values (spectral radius of A >= 1)"
-                    .to_owned(),
-            });
-        };
-
-        core::mem::swap(&mut a_cur, &mut a_next);
-
-        let delta_ok = if x_norm > 0.0 {
-            delta_norm <= 1e-14 * x_norm
-        } else {
-            delta_norm == 0.0
-        };
-        if delta_ok && a_norm <= 1e-13 {
-            if q_sym {
-                symmetrize_in_place(x.as_mut())?;
-            }
-            return Ok(x);
-        }
-    }
-
-    Err(Error::ConvergenceFailure {
-        algorithm: "discrete Lyapunov (Smith doubling)".to_owned(),
-        iterations: MAX_DOUBLING_ITER,
-        detail: "exceeded maximum doubling iterations (matrix A may not be Schur-stable)"
-            .to_owned(),
-    })
+    solve_discrete_lyapunov_into(a, q, out.as_mut(), auto_gemm_par(n, n, n), &mut ws)?;
+    Ok(out)
 }
 
 /// Exact Kronecker linear-system fallback for $X - A X B = C$:
@@ -898,6 +813,34 @@ mod tests {
     }
 
     #[test]
+    fn lyapunov_preserves_relative_asymmetry_at_tiny_scales() {
+        for n in [2, 64] {
+            let a = Mat::<f64>::zeros(n, n);
+            let mut q = Mat::<f64>::zeros_row_major(n, n);
+            let mut out = Mat::<f64>::zeros_row_major(n, n);
+            let mut ws = Workspace::new();
+            for value in [1e-200, f64::from_bits(1)] {
+                q[(0, 1)] = value;
+                for symmetric in [false, true] {
+                    q[(1, 0)] = if symmetric { value } else { 0.0 };
+                    let x = solve_discrete_lyapunov(a.as_ref(), q.as_ref()).unwrap();
+                    out.as_mut().fill(f64::NAN);
+                    solve_discrete_lyapunov_into(
+                        a.as_ref(),
+                        q.as_ref(),
+                        out.as_mut(),
+                        Par::Threads(4),
+                        &mut ws,
+                    )
+                    .unwrap();
+                    assert_eq!(x.as_ref(), q.as_ref());
+                    assert_eq!(out.as_ref(), q.as_ref());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn discrete_lyapunov_residual_bitwise_symmetry_and_unstable_rejection() {
         let a = Mat::from_row_major_slice(
             &[
@@ -961,7 +904,7 @@ mod tests {
         ));
         assert_eq!(sentinel[(0, 0)], 42.0);
 
-        // Large n = 68 >= LYAPUNOV_BLAS3_THRESHOLD exercises the BLAS-3 gemm_into doubling path.
+        // A larger block exercises packed GEMM during doubling.
         let n_big = 68;
         let a_big = Mat::from_fn(n_big, n_big, |i, j| {
             if i == j {

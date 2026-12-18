@@ -178,6 +178,9 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     )
     .unwrap();
     let mut lyap_out = Mat::<f64>::zeros(4, 4);
+    let mut lyap_packed = Mat::<f64>::zeros(65, 65);
+    let lyap_zero = lyap_packed.clone();
+    let lyap_eye = Mat::<f64>::identity(65, 65);
 
     // 7. SymEig::nearest_psd_in_place (both SPD Cholesky fast path and blocked n = 40 EVD clip path)
     //    and ThinSvd zero-alloc solve_ls_into / solve_ls_mat_into / pinv_into.
@@ -336,6 +339,15 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
         )
         .unwrap();
         acc += kron_out[(0, 0)] + kr_out[(0, 0)] + lyap_out[(0, 0)];
+        solve_discrete_lyapunov_into(
+            lyap_zero.as_ref(),
+            lyap_eye.as_ref(),
+            lyap_packed.as_mut(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        acc += lyap_packed[(64, 64)];
 
         // SymEig::nearest_psd_in_place (Cholesky SPD fast path + blocked EVD clip path).
         psd_spd_work
