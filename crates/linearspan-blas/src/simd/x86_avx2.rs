@@ -1119,7 +1119,7 @@ fn syrk_avx2_impl(
     a: MatRef<'_, f64>,
     mirror_upper: bool,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::SymmetricScratch,
 ) -> Result<()> {
     debug_assert!(has_avx2_fma());
     let n = c.nrows();
@@ -1210,7 +1210,7 @@ pub(crate) fn syrk_lower_avx2(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::SymmetricScratch,
 ) -> Result<()> {
     syrk_avx2_impl(beta, c, alpha, a, false, par, ws)
 }

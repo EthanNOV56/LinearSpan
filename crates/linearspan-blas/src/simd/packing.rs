@@ -2,13 +2,13 @@
 //! packing (`O(1)` in `n`, zero `n x p` `wx` allocation), cache-blocking geometry, and
 //! deterministic output-slab partitioning.
 //!
-//! Contains strictly zero `unsafe` code. All buffers come from [`WorkspaceFrame`] 64-byte
+//! Contains strictly zero `unsafe` code. All buffers come from [`linearspan_core::WorkspaceFrame`] 64-byte
 //! aligned slices or stack micro-tiles.
 
 #[cfg(feature = "rayon")]
 use std::sync::Mutex;
 
-use linearspan_core::{MatMut, MatRef, Par, Result, Workspace};
+use linearspan_core::{MatMut, MatRef, Par, Result};
 #[cfg(feature = "rayon")]
 use linearspan_core::{WorkspaceFrame, auto_gemm_par, execute_chunks, in_outer_rayon_worker};
 
@@ -344,7 +344,7 @@ pub(crate) fn run_symmetric_lower_packed(
     k: usize,
     mirror_upper: bool,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::SymmetricScratch,
     slab_fn: impl Fn(MatMut<'_, f64>, usize, usize, &mut [f64]) + Sync,
 ) -> Result<()> {
     let n = out.nrows();
@@ -358,8 +358,7 @@ pub(crate) fn run_symmetric_lower_packed(
         let num_slabs = resolve_blis_par_slabs(n, n, k, true, par, split_dim);
         if num_slabs > 1 {
             let per_slab = blis_single_slab_scratch_elems(n, n, k);
-            let bytes = Workspace::bytes_for::<f64>(per_slab * num_slabs)?;
-            let frame = ws.try_scope(bytes)?;
+            let frame = ws.packing_frame(per_slab * num_slabs)?;
             run_blis_par_slabs::<true>(
                 out.reborrow_mut(),
                 par,
@@ -379,8 +378,7 @@ pub(crate) fn run_symmetric_lower_packed(
     let _ = par;
 
     let per_slab = blis_single_slab_scratch_elems(n, n, k);
-    let bytes = Workspace::bytes_for::<f64>(per_slab)?;
-    let frame = ws.try_scope(bytes)?;
+    let frame = ws.packing_frame(per_slab)?;
     let (scratch, _) = frame.try_alloc::<f64>(per_slab)?;
     slab_fn(out.reborrow_mut(), 0, 0, scratch);
     if mirror_upper {

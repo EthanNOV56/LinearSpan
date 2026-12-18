@@ -156,6 +156,9 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
     let mut ger_mat = Mat::<f64>::zeros(m, k);
     let mut trsv_rhs = vec![1.0_f64; m];
     let mut sym_mat = Mat::from_fn(k, k, |i, j| ((i.min(j) + 1) as f64) * 0.3);
+    let big = f64::from_bits((1023 + 400) << 52);
+    let extreme = Mat::from_fn(2, 2, |i, j| if i == j { big } else { 0.0 });
+    let mut exact_out = Mat::<f64>::zeros_row_major(2, 2);
     let src_f32 = Mat::<f32>::from_fn(16, 8, |i, j| (i * 8 + j) as f32);
     let stride = l1d_tile_row_stride(8);
     let mut tile_f32 = vec![0.0_f32; 16 * stride];
@@ -210,6 +213,20 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
         gram_xtx_into(gram_out.as_mut(), a.as_ref(), Par::Seq, ws).unwrap();
         syrk_plus_diag_into(spd_out.as_mut(), &diag, 1.0, a.as_ref(), Par::Seq, ws).unwrap();
         gram_xtwx_into(xtwx_out.as_mut(), a.as_ref(), &weights, Par::Seq, ws).unwrap();
+        gram_xtx_into(exact_out.as_mut(), extreme.as_ref(), Par::Seq, ws).unwrap();
+        gram_xtwx_into(
+            exact_out.as_mut(),
+            extreme.as_ref(),
+            &[1.0 / big, -1.0 / big],
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        assert_eq!(exact_out[(1, 1)], -big);
+        assert_eq!(
+            quad_form(&[0.0, 1.0 / big], extreme.as_ref()).unwrap(),
+            1.0 / big
+        );
 
         trsm_lower_left_in_place(l_mat.as_ref(), rhs_left_cm.as_mut(), Par::Seq, ws).unwrap();
         trsm_unit_lower_left_in_place(l_mat.as_ref(), rhs_left_rm.as_mut(), Par::Seq, ws).unwrap();

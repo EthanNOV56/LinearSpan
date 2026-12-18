@@ -21,7 +21,7 @@ use super::x86_avx2_direct::{loadu_pd4, storeu_pd4};
 /// comparisons keep signaling NaNs out of floating-point arithmetic.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn finite_strip(values: &[f64]) -> bool {
+fn clean_strip<const PRODUCTS: bool>(values: &[f64]) -> bool {
     use std::arch::x86_64::{
         _mm256_and_si256, _mm256_castpd_si256, _mm256_cmpeq_epi64, _mm256_or_si256,
         _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_testz_si256,
@@ -33,36 +33,55 @@ fn finite_strip(values: &[f64]) -> bool {
         let mut hits = _mm256_setzero_si256();
         for lanes in block.as_chunks::<4>().0 {
             let bits = _mm256_castpd_si256(loadu_pd4(lanes));
-            let exponent = _mm256_and_si256(bits, mask);
-            hits = _mm256_or_si256(hits, _mm256_cmpeq_epi64(exponent, mask));
+            let failed = if PRODUCTS {
+                use crate::products::{END, FIRST};
+                use std::arch::x86_64::_mm256_cmpgt_epi64;
+
+                let mag = _mm256_and_si256(bits, _mm256_set1_epi64x(i64::MAX));
+                let hi = _mm256_cmpgt_epi64(mag, _mm256_set1_epi64x((END - 1) as i64));
+                let lo = _mm256_cmpgt_epi64(_mm256_set1_epi64x(FIRST as i64), mag);
+                let nonzero = _mm256_cmpgt_epi64(mag, _mm256_setzero_si256());
+                _mm256_or_si256(hi, _mm256_and_si256(lo, nonzero))
+            } else {
+                let exponent = _mm256_and_si256(bits, mask);
+                _mm256_cmpeq_epi64(exponent, mask)
+            };
+            hits = _mm256_or_si256(hits, failed);
         }
         bad = _mm256_or_si256(bad, hits);
     }
-    _mm256_testz_si256(bad, bad) != 0 && tail.iter().all(|x| x.is_finite())
+    _mm256_testz_si256(bad, bad) != 0
+        && tail.iter().all(|&x| {
+            if PRODUCTS {
+                crate::products::ordinary(x)
+            } else {
+                x.is_finite()
+            }
+        })
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn finite_matrix(a: MatRef<'_, f64>, lower: bool) -> bool {
+fn clean_matrix<const PRODUCTS: bool>(a: MatRef<'_, f64>, lower: bool) -> bool {
     if !lower
         && let Some(flat) = a
             .try_as_col_major_slice()
             .or_else(|| a.try_as_row_major_slice())
     {
-        return finite_strip(flat);
+        return clean_strip::<PRODUCTS>(flat);
     }
     // Padding may contain arbitrary values, as may the unused upper triangle.
     if let Some((data, stride)) = a.try_strided_col_major() {
         return (0..a.ncols()).all(|j| {
             let start = j * stride;
             let skip = if lower { j } else { 0 };
-            finite_strip(&data[start + skip..start + a.nrows()])
+            clean_strip::<PRODUCTS>(&data[start + skip..start + a.nrows()])
         });
     }
     if let Some((data, stride)) = a.try_strided_row_major() {
         return (0..a.nrows()).all(|i| {
             let start = i * stride;
             let width = if lower { i + 1 } else { a.ncols() };
-            finite_strip(&data[start..start + width])
+            clean_strip::<PRODUCTS>(&data[start..start + width])
         });
     }
     false
@@ -71,13 +90,13 @@ fn finite_matrix(a: MatRef<'_, f64>, lower: bool) -> bool {
 /// Return true only for a complete, successful SIMD scan. The caller
 /// falls back to the scalar validator to recover the exact error location.
 #[inline]
-pub(crate) fn finite_fast_path(a: MatRef<'_, f64>, lower: bool) -> bool {
+pub(crate) fn scan_fast_path<const PRODUCTS: bool>(a: MatRef<'_, f64>, lower: bool) -> bool {
     if a.is_empty() || (lower && a.ncols() != a.nrows()) || !has_avx2_fma() {
         return false;
     }
     // SAFETY: both target features were checked above. The matrix is
     // read-only and its unit-stride slices use checked, unaligned loads.
-    unsafe { finite_matrix(a, lower) }
+    unsafe { clean_matrix::<PRODUCTS>(a, lower) }
 }
 
 /// Match the scalar reduction tree (0 + 1) + (2 + 3).
@@ -877,13 +896,13 @@ mod tests {
                     let view =
                         linearspan_core::MatRef::from_col_major_slice(&data[1..=len], len, 1)
                             .unwrap();
-                    assert!(!super::finite_fast_path(view, false));
+                    assert!(!super::scan_fast_path::<false>(view, false));
                     data[1 + index] = -f64::MAX;
                 }
             }
             let view =
                 linearspan_core::MatRef::from_col_major_slice(&data[1..=len], len, 1).unwrap();
-            assert!(super::finite_fast_path(view, false));
+            assert!(super::scan_fast_path::<false>(view, false));
         }
         for row_major in [false, true] {
             let n = 23;
@@ -897,10 +916,10 @@ mod tests {
                 }
             }
             let view = a.as_ref().subrows(1, n).unwrap();
-            assert!(super::finite_fast_path(view, true));
-            assert!(!super::finite_fast_path(view, false));
+            assert!(super::scan_fast_path::<false>(view, true));
+            assert!(!super::scan_fast_path::<false>(view, false));
             a[(n, n - 1)] = f64::NEG_INFINITY;
-            assert!(!super::finite_fast_path(
+            assert!(!super::scan_fast_path::<false>(
                 a.as_ref().subrows(1, n).unwrap(),
                 true
             ));

@@ -351,7 +351,10 @@ pub fn symv_into(
 ///
 /// # Errors
 ///
-/// Returns [`Error::DimensionMismatch`] if `m` is not square or `v.len() != m.nrows()`.
+/// Returns [`Error::DimensionMismatch`] for incompatible shapes, [`Error::InvalidInput`]
+/// for a logical size overflow, [`Error::NonFiniteInput`] for a non-finite vector
+/// or lower triangle, or [`Error::NumericalInstability`] if an extreme-scale
+/// result overflows or a nonzero form rounds to zero.
 pub fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> Result<f64> {
     let n = validate_square_mat(m)?;
     if v.len() != n {
@@ -363,6 +366,13 @@ pub fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> Result<f64> {
     }
     if n == 0 {
         return Ok(0.0);
+    }
+
+    crate::blas3::check_factor_size(m)?;
+    let ordinary_v = crate::products::ordinary_slice("v", v)?;
+    let ordinary_m = crate::products::ordinary_matrix("m", m, true)?;
+    if !(ordinary_v && ordinary_m) {
+        return crate::products::exact_quadratic(v, m);
     }
 
     let mut diag_sum = 0.0_f64;

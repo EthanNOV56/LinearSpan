@@ -19,6 +19,7 @@ pub mod blas2;
 pub mod blas3;
 pub mod givens;
 pub mod householder;
+mod products;
 mod simd;
 
 pub use blas1::{

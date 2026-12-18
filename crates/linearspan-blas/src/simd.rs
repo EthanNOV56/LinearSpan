@@ -27,10 +27,10 @@ use crate::blas3::{
 /// A positive result certifies finite active entries. An unsupported layout
 /// or CPU falls through to the canonical validator.
 #[inline]
-pub(crate) fn finite_fast_path(a: MatRef<'_, f64>, lower: bool) -> bool {
+pub(crate) fn scan_fast_path<const PRODUCTS: bool>(a: MatRef<'_, f64>, lower: bool) -> bool {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if a.nrows().saturating_mul(a.ncols()) >= 64 {
-        return x86_avx2_blas12::finite_fast_path(a, lower);
+        return x86_avx2_blas12::scan_fast_path::<PRODUCTS>(a, lower);
     }
     let _ = (a, lower);
     false
@@ -41,14 +41,20 @@ pub(crate) fn finite_fast_path(a: MatRef<'_, f64>, lower: bool) -> bool {
 /// than the scalar fallback because one SIMD worker covers more cells.
 #[inline]
 #[must_use]
-pub(crate) fn simd_gemm_scratch_elems(m: usize, n: usize, k: usize, par: Par) -> usize {
+pub(crate) fn simd_scratch_elems(m: usize, n: usize, k: usize, par: Par, symmetric: bool) -> usize {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
-        if packing::is_small_gemm(m, n, k) {
+        // A shallow SYRK may still pack panels even for k <= 16.
+        let small = if symmetric {
+            packing::is_small_symmetric(n, k)
+        } else {
+            packing::is_small_gemm(m, n, k)
+        };
+        if small {
             return 0;
         }
         #[cfg(feature = "rayon")]
-        let count = packing::resolve_blis_par_slabs(m, n, k, false, par, m.max(n));
+        let count = packing::resolve_blis_par_slabs(m, n, k, symmetric, par, m.max(n));
         #[cfg(not(feature = "rayon"))]
         let count = {
             let _ = par;
@@ -59,7 +65,7 @@ pub(crate) fn simd_gemm_scratch_elems(m: usize, n: usize, k: usize, par: Par) ->
     }
     #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
     {
-        let _ = (m, n, k, par);
+        let _ = (m, n, k, par, symmetric);
         0
     }
 }
@@ -241,7 +247,7 @@ pub(crate) fn syrk_lower_dispatch(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::SymmetricScratch,
 ) -> Result<()> {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {

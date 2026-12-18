@@ -167,7 +167,23 @@ pub fn gemm_workspace_bytes(m: usize, n: usize, k: usize, par: Par) -> Result<us
         return Ok(0);
     }
     let scalar = single_slab_scratch_elems(m, n, k) * resolve_par_slabs(m, n, k, par, m.max(n));
-    let simd = crate::simd::simd_gemm_scratch_elems(m, n, k, par);
+    let simd = crate::simd::simd_scratch_elems(m, n, k, par, false);
+    Workspace::bytes_for::<f64>(scalar.max(simd))
+}
+
+/// Sufficient aligned scratch for [`super::syrk_lower_into_with_frame`] for all
+/// orders up to `n` and depths up to `k` with the same parallelism and worker
+/// context. StatOxide's blocked Cholesky reserves this once alongside its original
+/// diagonal and pivot monitoring buffers.
+///
+/// # Errors
+/// Returns [`Error::AllocationFailed`] if the byte budget overflows.
+pub fn syrk_lower_workspace_bytes(n: usize, k: usize, par: Par) -> Result<usize> {
+    if n == 0 || k == 0 {
+        return Ok(0);
+    }
+    let scalar = single_slab_scratch_elems(n, n, k) * resolve_par_slabs(n, n, k, par, n);
+    let simd = crate::simd::simd_scratch_elems(n, n, k, par, true);
     Workspace::bytes_for::<f64>(scalar.max(simd))
 }
 
@@ -648,7 +664,7 @@ fn run_symmetric_lower(
     mut out: MatMut<'_, f64>,
     k: usize,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::SymmetricScratch,
     slab_fn: impl Fn(MatMut<'_, f64>, usize, usize, &mut [f64]) + Sync,
 ) -> Result<()> {
     let n = out.nrows();
@@ -662,8 +678,7 @@ fn run_symmetric_lower(
         let num_slabs = resolve_par_slabs(n, n, k, par, split_dim);
         if num_slabs > 1 {
             let per_slab = single_slab_scratch_elems(n, n, k);
-            let bytes = Workspace::bytes_for::<f64>(per_slab * num_slabs)?;
-            let frame = ws.try_scope(bytes)?;
+            let frame = ws.packing_frame(per_slab * num_slabs)?;
             run_par_slabs(out.reborrow_mut(), par, num_slabs, per_slab, frame, slab_fn)?;
             if mirror_upper {
                 mirror_lower_to_upper(&mut out);
@@ -676,8 +691,7 @@ fn run_symmetric_lower(
     let _ = par;
 
     let per_slab = single_slab_scratch_elems(n, n, k);
-    let bytes = Workspace::bytes_for::<f64>(per_slab)?;
-    let frame = ws.try_scope(bytes)?;
+    let frame = ws.packing_frame(per_slab)?;
     let (scratch, _) = frame.try_alloc::<f64>(per_slab)?;
     slab_fn(out.reborrow_mut(), 0, 0, scratch);
     if mirror_upper {
@@ -790,7 +804,7 @@ pub(crate) fn syrk_lower_scalar_into(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::SymmetricScratch,
 ) -> Result<()> {
     rank_update_scalar(beta, c, alpha, a, None, false, par, ws)
 }
@@ -819,7 +833,7 @@ fn rank_update_scalar(
     b: Option<MatRef<'_, f64>>,
     mirror_upper: bool,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::SymmetricScratch,
 ) -> Result<()> {
     let k = a.ncols();
     if c.nrows() == 0 {
@@ -984,6 +998,9 @@ pub fn syrk_into(
 ///
 /// Returns [`Error::DimensionMismatch`] if `out` is not square or `x.ncols() != out.nrows()`,
 /// or [`Error::AllocationFailed`] if workspace growth fails.
+/// Returns [`Error::NumericalInstability`] when an extreme-scale entry
+/// would overflow or a nonzero value would round to zero. On that error
+/// the output can be partially written.
 pub fn gram_xtx_into(
     out: MatMut<'_, f64>,
     x: MatRef<'_, f64>,
@@ -999,7 +1016,9 @@ pub fn gram_xtx_into(
         });
     }
     super::check_factor_size(x)?;
-    super::validate_active("x", x)?;
+    if !crate::products::ordinary_matrix("x", x, false)? {
+        return crate::products::exact_gram(out, x, None);
+    }
     syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws)
 }
 
@@ -1069,6 +1088,9 @@ pub fn syrk_plus_diag_into(
 /// Returns [`Error::DimensionMismatch`] if `out` is not square, `x.ncols() != out.nrows()`,
 /// or `weights.len() != x.nrows()`; [`Error::NonFiniteInput`] if `weights` or `x` contains
 /// `NaN` or infinite entries; or [`Error::AllocationFailed`] if workspace growth fails.
+/// Returns [`Error::NumericalInstability`] when an extreme-scale entry
+/// would overflow or a nonzero value would round to zero. On that error
+/// the output can be partially written.
 pub fn gram_xtwx_into(
     out: MatMut<'_, f64>,
     x: MatRef<'_, f64>,
@@ -1092,8 +1114,11 @@ pub fn gram_xtwx_into(
         });
     }
     super::check_factor_size(x)?;
-    validate_finite_slice_named("weights", weights)?;
-    super::validate_active("x", x)?;
+    let ordinary_w = crate::products::ordinary_slice("weights", weights)?;
+    let ordinary_x = crate::products::ordinary_matrix("x", x, false)?;
+    if !(ordinary_w && ordinary_x) {
+        return crate::products::exact_gram(out, x, Some(weights));
+    }
     gram_xtwx_dispatch(out, x, weights, par, ws)
 }
 

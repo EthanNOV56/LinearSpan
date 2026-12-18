@@ -10,12 +10,12 @@ mod gemm;
 mod lower;
 mod trsm;
 
-pub(crate) use lower::scale_or_zero_symmetric;
-pub use lower::{syr2k_lower_into, syrk_lower_into};
+pub(crate) use lower::{SymmetricScratch, scale_or_zero_symmetric};
+pub use lower::{syr2k_lower_into, syrk_lower_into, syrk_lower_into_with_frame};
 
 pub use gemm::{
     gemm, gemm_into, gemm_workspace_bytes, gram_xtwx_into, gram_xtx_into, symmetrize_in_place,
-    syrk_into, syrk_plus_diag_into, trace,
+    syrk_into, syrk_lower_workspace_bytes, syrk_plus_diag_into, trace,
 };
 pub(crate) use gemm::{
     gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into, syr2k_lower_scalar_into,
@@ -29,14 +29,14 @@ pub use trsm::{
 
 #[inline]
 fn validate_active(name: &str, a: MatRef<'_, f64>) -> Result<()> {
-    if crate::simd::finite_fast_path(a, false) {
+    if crate::simd::scan_fast_path::<false>(a, false) {
         return Ok(());
     }
     linearspan_core::validate_finite_mat_named(name, a)
 }
 
 #[inline]
-fn check_factor_size(a: MatRef<'_, f64>) -> Result<()> {
+pub(crate) fn check_factor_size(a: MatRef<'_, f64>) -> Result<()> {
     a.nrows()
         .checked_mul(a.ncols())
         .and_then(|len| len.checked_mul(size_of::<f64>()))

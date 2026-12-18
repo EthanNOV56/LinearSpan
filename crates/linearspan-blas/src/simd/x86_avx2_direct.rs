@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn tall_gram_cancelling_weights_retry_with_packed_order() {
+    fn tall_gram_cancelling_weights_skip_unsafe_reordering() {
         let n = 4;
         let k = super::GRAM_DEPTH * super::GRAM_PARTS;
         let x = Mat::from_fn(k, n, |_, _| 1.0);
