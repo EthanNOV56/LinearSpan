@@ -58,28 +58,29 @@ pub fn householder_reflector(x: &mut [f64]) -> (f64, f64) {
     }
 
     let alpha_raw = x[0];
-    let mut tail_max = 0.0_f64;
-    for &v in &x[1..] {
-        if v.is_nan() {
-            x[0] = 1.0;
-            return (f64::NAN, f64::NAN);
-        }
-        let a = v.abs();
-        if a > tail_max {
-            tail_max = a;
-        }
-    }
     if alpha_raw.is_nan() {
         x[0] = 1.0;
         return (f64::NAN, f64::NAN);
     }
-    if tail_max == 0.0 {
+    if x[1..].iter().all(|&v| v == 0.0) {
         x[0] = 1.0;
         return (alpha_raw, 0.0);
     }
 
-    let max_abs = alpha_raw.abs().max(tail_max);
-    if !max_abs.is_finite() {
+    let mut norm = l2_norm(x);
+    if norm.is_nan() {
+        x[0] = 1.0;
+        return (f64::NAN, f64::NAN);
+    }
+    // The norm also bounds max |x_i| between norm/sqrt(n) and norm.
+    // Avoid a second peak scan in the ordinary range, using n rather
+    // than sqrt(n) to leave slack for rounding (n >= 2).
+    let scale_probe = if norm >= HI_THRESH || norm <= LO_THRESH * (x.len() as f64) {
+        x.iter().fold(0.0_f64, |p, v| p.max(v.abs()))
+    } else {
+        norm
+    };
+    if !scale_probe.is_finite() {
         x[0] = 1.0;
         return (f64::INFINITY.copysign(-alpha_raw), f64::NAN);
     }
@@ -88,14 +89,14 @@ pub fn householder_reflector(x: &mut [f64]) -> (f64, f64) {
     let mut unscale_steps: i32 = 0; // >0 means multiply beta by SCALE_DOWN_600 that many times
     let mut unscale_pow2: Option<f64> = None;
 
-    if max_abs > HI_THRESH {
+    if scale_probe > HI_THRESH {
         for v in x.iter_mut() {
             *v *= SCALE_DOWN_600;
         }
         unscale_steps = -1; // unscale beta by * SCALE_UP_600
-    } else if max_abs < LO_THRESH {
+    } else if scale_probe < LO_THRESH {
         // Use exact_pow2_scale when reciprocal fits in normal f64; use 2-step 2^600 for deep subnormals.
-        let p2 = exact_pow2_scale(max_abs);
+        let p2 = exact_pow2_scale(scale_probe);
         if p2 >= pow2_f64(-1020) {
             let inv_p2 = 1.0 / p2;
             for v in x.iter_mut() {
@@ -111,8 +112,10 @@ pub fn householder_reflector(x: &mut [f64]) -> (f64, f64) {
         }
     }
 
+    if unscale_steps != 0 || unscale_pow2.is_some() {
+        norm = l2_norm(x);
+    }
     let alpha = x[0];
-    let norm = l2_norm(x);
     let beta_scaled = -norm.copysign(alpha);
     let denom = alpha - beta_scaled;
     let tau = (beta_scaled - alpha) / beta_scaled;
@@ -580,6 +583,30 @@ mod tests {
         assert!((tau_sub - 1.6).abs() <= 1e-15);
         assert_eq!(sub[0], 1.0);
         assert!((sub[1] - 0.5).abs() <= 1e-15);
+    }
+
+    #[test]
+    fn reflector_norm_probe_handles_thresholds_and_nonfinite_tails() {
+        // The norm can cross a threshold even when the maximum entry does not.
+        for exp in [-403, -402, -401, 397, 398, 399] {
+            let scale = super::pow2_f64(exp);
+            let mut x = [-3.0 * scale, 4.0 * scale];
+            let (beta, tau) = householder_reflector(&mut x);
+            assert_eq!(beta, 5.0 * scale);
+            assert_eq!(tau, 1.6);
+            assert_eq!(x, [1.0, -0.5]);
+        }
+        let mut x = [f64::MAX, f64::MAX];
+        let (beta, tau) = householder_reflector(&mut x);
+        assert_eq!(beta, f64::NEG_INFINITY);
+        assert!(tau.is_finite() && x[1].is_finite());
+
+        let mut x = [-1.0, 2.0, f64::INFINITY, f64::NAN];
+        let (beta, tau) = householder_reflector(&mut x);
+        assert!(beta.is_nan() && tau.is_nan());
+        let (beta, tau) = householder_reflector(&mut x[..3]);
+        assert_eq!(beta, f64::NEG_INFINITY);
+        assert!(tau.is_nan());
     }
 
     #[test]

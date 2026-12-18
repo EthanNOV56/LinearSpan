@@ -192,8 +192,30 @@ fn scaled_norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
 /// - Otherwise, any infinite component yields `f64::INFINITY`.
 #[must_use]
 pub fn l2_norm(values: &[f64]) -> f64 {
+    // Independent peak chains leave the order of every compensated sum unchanged.
+    // Keep the short-vector path free of lane setup and horizontal reductions.
     let mut max_abs = 0.0_f64;
-    for &v in values {
+    let mut rest = values;
+    if values.len() >= 64 {
+        let (chunks, tail) = values.as_chunks::<8>();
+        let mut peaks = [0.0; 8];
+        let mut clean = true;
+        for row in chunks {
+            for (peak, v) in peaks.iter_mut().zip(row) {
+                let av = v.abs();
+                clean &= !v.is_nan();
+                if av > *peak {
+                    *peak = av;
+                }
+            }
+        }
+        if !clean {
+            return f64::NAN;
+        }
+        max_abs = peaks.into_iter().fold(0.0, f64::max);
+        rest = tail;
+    }
+    for &v in rest {
         if v.is_nan() {
             return f64::NAN;
         }
@@ -474,6 +496,26 @@ mod tests {
         assert_eq!(l2_norm(&[f64::MAX, b_below]), f64::MAX);
         assert!(l2_norm(&[f64::MAX, b_above]).is_infinite());
         assert!(l2_norm(&[1.5e308, 1.5e308]).is_infinite());
+    }
+
+    #[test]
+    fn l2_norm_peak_lanes_and_remainder_preserve_scaling_and_nan_priority() {
+        for n in 63..=71 {
+            let mut x = vec![-0.0; n];
+            assert_eq!(l2_norm(&x).to_bits(), 0);
+            for k in n - 8..n {
+                for scale in [f64::from_bits(1), pow2_f64(990)] {
+                    x[0] = -3.0 * scale;
+                    x[k] = 4.0 * scale;
+                    assert_eq!(l2_norm(&x), 5.0 * scale);
+                }
+                x[0] = f64::NEG_INFINITY;
+                assert_eq!(l2_norm(&x), f64::INFINITY);
+                x[k] = f64::NAN;
+                assert!(l2_norm(&x).is_nan());
+                x[k] = 0.0;
+            }
+        }
     }
 
     #[test]

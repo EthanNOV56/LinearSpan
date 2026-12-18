@@ -3,7 +3,7 @@
 
 use linearspan_blas::{
     apply_block_householder_transpose_left_in_place, block_householder_workspace_bytes,
-    build_block_householder_t, dot, householder_reflector, trsv_upper_in_place,
+    build_block_householder_t, dot, gemv_t_into, householder_reflector, trsv_upper_in_place,
 };
 use linearspan_core::{
     Error, Mat, MatMut, MatRef, Par, Result, Workspace, l2_norm, validate_finite_mat_named,
@@ -85,7 +85,25 @@ fn factor_unpivoted_panel_col_major(mut panel: MatMut<'_, f64>, taus: &mut [f64]
         *tau_slot = tau;
         let v_tail = &col_j[1..];
         if tau != 0.0 {
-            for c in 0..right.ncols() {
+            // A four-column transposed GEMV uses the same four-lane reduction
+            // as four separate dots. Update each group while its data are hot.
+            let grouped = if v_tail.len() >= 256 {
+                right.ncols() / 4 * 4
+            } else {
+                0
+            };
+            for col in (0..grouped).step_by(4) {
+                let group = right.as_ref().submatrix(j + 1, col, v_tail.len(), 4)?;
+                let mut dots = [0.0; 4];
+                gemv_t_into(0.0, &mut dots, 1.0, group, v_tail)?;
+                for (offset, value) in dots.into_iter().enumerate() {
+                    let x = right
+                        .col_slice_mut(j, col + offset, rows - j)
+                        .ok_or_else(noncontiguous)?;
+                    super::apply_householder_with_dot(tau, v_tail, x, value)?;
+                }
+            }
+            for c in grouped..right.ncols() {
                 let rem_col = right
                     .col_slice_mut(j, c, rows - j)
                     .ok_or_else(noncontiguous)?;
@@ -359,10 +377,12 @@ fn separated_columns(qr: MatRef<'_, f64>, tol: f64, ws: &mut Workspace) -> Resul
 }
 
 impl ColPivQr {
-    fn prepare_scaled_matrix(&mut self, a: MatRef<'_, f64>) -> Result<bool> {
+    // Return whether any entry was nonzero and whether scaling round-tripped exactly.
+    fn prepare_scaled_matrix(&mut self, a: MatRef<'_, f64>) -> Result<(bool, bool)> {
         let m = a.nrows();
         let scaled = &mut self.qr;
         let col_exps = &mut self.col_exps;
+        scaled.as_mut().copy_from(a)?;
         let flat = scaled
             .try_as_col_major_slice_mut()
             .ok_or_else(|| Error::InvalidInput {
@@ -371,25 +391,25 @@ impl ColPivQr {
 
         if self.equilibrated {
             let mut any_nonzero = false;
+            let mut lossless = true;
             for (j, exp_slot) in col_exps.iter_mut().enumerate() {
                 let col_slice = &mut flat[j * m..(j + 1) * m];
-                let mut col_max = 0.0_f64;
-                for (i, dst) in col_slice.iter_mut().enumerate() {
-                    let v = a[(i, j)];
-                    let av = v.abs();
-                    if av > col_max {
-                        col_max = av;
-                    }
-                    *dst = v;
-                }
+                let col_max = col_slice.iter().fold(0.0_f64, |v, x| v.max(x.abs()));
                 if col_max == 0.0 {
                     *exp_slot = 0;
                     continue;
                 }
                 any_nonzero = true;
                 let e_max = ilog2_floor_pos(col_max);
-                for dst in col_slice.iter_mut() {
-                    *dst = scale_by_pow2_exp(*dst, -e_max);
+                if (-1022..=1023).contains(&-e_max) {
+                    let multiplier = crate::pow2_f64(-e_max);
+                    for x in col_slice.iter_mut() {
+                        *x *= multiplier;
+                    }
+                } else {
+                    for x in col_slice.iter_mut() {
+                        *x = scale_by_pow2_exp(*x, -e_max);
+                    }
                 }
                 let unit_norm = l2_norm(col_slice);
                 if !unit_norm.is_finite() || unit_norm == 0.0 {
@@ -401,20 +421,32 @@ impl ColPivQr {
                 }
                 let e_norm = ilog2_floor_pos(unit_norm);
                 let total_exp = e_max.saturating_add(e_norm);
-                if e_norm != 0 {
+                // Scale the original values once. Reusing the intermediate
+                // column here could round a subnormal entry a second time.
+                if let Some(src) = a.col(j)?.try_as_col_major_slice()
+                    && (-1022..=1022).contains(&total_exp)
+                {
+                    let multiplier = crate::pow2_f64(-total_exp);
+                    let undo = crate::pow2_f64(total_exp);
+                    for (dst, &x) in col_slice.iter_mut().zip(src) {
+                        *dst = x * multiplier;
+                        lossless &= *dst * undo == x;
+                    }
+                } else {
                     for (i, dst) in col_slice.iter_mut().enumerate() {
-                        *dst = scale_by_pow2_exp(a[(i, j)], -total_exp);
+                        let x = a[(i, j)];
+                        *dst = scale_by_pow2_exp(x, -total_exp);
+                        lossless &= scale_by_pow2_exp(*dst, total_exp) == x;
                     }
                 }
                 *exp_slot = total_exp;
             }
-            return Ok(any_nonzero);
+            return Ok((any_nonzero, lossless));
         }
 
-        scaled.as_mut().copy_from(a)?;
         let exponent = scale_design(scaled)?;
         col_exps.fill(exponent.unwrap_or(0));
-        Ok(exponent.is_some())
+        Ok((exponent.is_some(), true))
     }
 
     fn try_blocked_unpivoted(
@@ -606,8 +638,9 @@ impl ColPivQrBuffer {
         out.rank = 0;
         out.effective_tol = 0.0;
 
-        let nonzero = out.prepare_scaled_matrix(a)?;
-        if m >= p && (nonzero || reusable) {
+        let (nonzero, lossless) = out.prepare_scaled_matrix(a)?;
+        let keep_design = equilibrated && lossless && m >= p;
+        if m >= p && (reusable || (keep_design && nonzero)) {
             resize_mat(&mut self.spare, m, p)?;
         } else if m < p {
             // A wide design can neither take the blocked path nor use refinement.
@@ -621,7 +654,9 @@ impl ColPivQrBuffer {
         }
 
         let blocked = if m >= p {
-            self.spare.as_mut().copy_from(out.qr.as_ref())?;
+            if keep_design {
+                self.spare.as_mut().copy_from(out.qr.as_ref())?;
+            }
             out.try_blocked_unpivoted(tol_rel, par, ws)?
         } else {
             None
@@ -631,22 +666,18 @@ impl ColPivQrBuffer {
             tol_rel * max_diag
         } else {
             if m >= p {
-                if equilibrated {
+                if keep_design {
                     // Preserve the original column order for possible refinement.
                     out.qr.as_mut().copy_from(self.spare.as_ref())?;
                 } else {
-                    core::mem::swap(&mut out.qr, &mut self.spare);
+                    // The immutable input remains available if the separation test fails.
+                    out.prepare_scaled_matrix(a)?;
                 }
             }
             out.factor_pivoted(tol_rel, ws)?
         };
         out.effective_tol = out.extract_clean_r(scaled_tol);
-        if equilibrated
-            && out.rank == p
-            && out.col_exps.iter().enumerate().all(|(j, &exp)| {
-                (0..m).all(|i| scale_by_pow2_exp(self.spare[(i, j)], exp) == a[(i, j)])
-            })
-        {
+        if keep_design && out.rank == p {
             out.scaled_design = Some(core::mem::take(&mut self.spare));
         }
         Ok(())
@@ -682,6 +713,101 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(bits(left), bits(right));
+        }
+    }
+
+    #[test]
+    fn equilibrated_subnormal_scaling_rounds_once_and_disables_lossy_refinement() {
+        // The original values have e_max=1, e_norm=2. Dividing the final
+        // entry by 2 and then by 4 gives 0. A single division by 8 gives 1 ulp.
+        let a = Mat::from_fn(17, 1, |i, _| if i < 16 { 2.0 } else { f64::from_bits(5) });
+        let mut qr = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
+        assert!(qr.scaled_design.is_none());
+        assert_eq!(qr.col_scale_exponents(), &[3]);
+        assert_eq!(qr.prepare_scaled_matrix(a.as_ref()).unwrap(), (true, false));
+        assert_eq!(qr.qr[(16, 0)].to_bits(), 1);
+    }
+
+    #[test]
+    fn rejected_panel_replays_global_and_lossy_column_scaling() {
+        // A zero last column forces pivoting after the first reflector has
+        // overwritten the input copy. Neither case keeps a refinement matrix.
+        let scale = crate::pow2_f64(600);
+        for equilibrated in [false, true] {
+            let a = Mat::from_fn_row_major(5, 3, |i, j| match (i, j) {
+                (1, 0) => scale,
+                (0, 1) => 1.5 * scale,
+                (4, 0) if equilibrated => f64::from_bits(1),
+                _ => 0.0,
+            });
+            let mut slot = ColPivQrBuffer::default();
+            slot.compute(
+                a.as_ref(),
+                None,
+                Par::Seq,
+                equilibrated,
+                &mut Workspace::new(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(slot.spare.shape(), (0, 0));
+            let qr = slot.output;
+            assert_eq!(qr.rank, 2);
+            assert_eq!(qr.col_perm, [1, 0, 2]);
+            assert_eq!(qr.qr[(0, 0)], 1.5);
+            assert_eq!(qr.qr[(1, 1)], 1.0);
+            assert_eq!(qr.taus, [0.0; 3]);
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn tall_panel_matches_individual_reflectors_and_reuses_staging() {
+        for m in [256, 257, 264, 16_417] {
+            let p = 13;
+            let input = Mat::from_fn(m + 2, p + 2, |i, j| {
+                if i == 0 || j == 0 {
+                    return f64::NAN;
+                }
+                let value = ((i * 79 + j * 5 + i * j * 71) % 257) as f64 - 128.;
+                value / 1024. + if i == j { 16. } else { 0. }
+            });
+            let a = input.as_ref().submatrix(1, 1, m, p).unwrap();
+            let mut reference = a.to_owned_mat();
+            let flat = reference.try_as_col_major_slice_mut().unwrap();
+            for j in 0..p {
+                let (left, right) = flat.split_at_mut((j + 1) * m);
+                let pivot = &mut left[j * m + j..];
+                let (beta, tau) = super::householder_reflector(pivot);
+                for col in right.chunks_exact_mut(m) {
+                    super::apply_householder_to_slice(tau, &pivot[1..], &mut col[j..]).unwrap();
+                }
+                pivot[0] = beta;
+            }
+            let expected = ColPivQr::factor_with_par(a, Par::Seq).unwrap();
+            for (got, want) in expected
+                .qr
+                .try_as_col_major_slice()
+                .unwrap()
+                .iter()
+                .zip(flat)
+            {
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+            let parallel = ColPivQr::factor_with_par(a, Par::Threads(4)).unwrap();
+            assert_same_factor(&parallel, &expected);
+            let mut slot = ColPivQrBuffer::default();
+            let mut ws = Workspace::new();
+            let zero = Mat::<f64>::zeros(m, p);
+            ColPivQr::factor_into(zero.as_ref(), None, Par::Seq, &mut slot, &mut ws).unwrap();
+            let cap = ws.capacity_bytes();
+            let scaled =
+                ColPivQr::factor_equilibrated_into(a, None, Par::Threads(4), &mut slot, &mut ws)
+                    .unwrap();
+            assert!(scaled.scaled_design.is_some());
+            let got = ColPivQr::factor_into(a, None, Par::Seq, &mut slot, &mut ws).unwrap();
+            assert_same_factor(got, &expected);
+            assert_eq!(ws.capacity_bytes(), cap);
         }
     }
 

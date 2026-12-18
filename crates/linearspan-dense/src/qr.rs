@@ -31,10 +31,20 @@ pub(crate) fn apply_householder_to_slice(tau: f64, v_tail: &[f64], x: &mut [f64]
     if tau == 0.0 || x.is_empty() {
         return Ok(());
     }
+    let dot_tail = dot(v_tail, &x[1..])?;
+    apply_householder_with_dot(tau, v_tail, x, dot_tail)
+}
+
+#[inline]
+fn apply_householder_with_dot(
+    tau: f64,
+    v_tail: &[f64],
+    x: &mut [f64],
+    dot_tail: f64,
+) -> Result<()> {
     let Some((x0, x_tail)) = x.split_first_mut() else {
         return Ok(());
     };
-    let dot_tail = dot(v_tail, x_tail)?;
     let coeff = tau * (*x0 + dot_tail);
     *x0 -= coeff;
     if !x_tail.is_empty() {
