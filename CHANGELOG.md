@@ -106,6 +106,9 @@
 
 ### Performance and verification
 
+- Misaligned GEMM overwrites eligible for streaming use the same
+  workspace on both core types of a hybrid CPU. A worker moving to a
+  different core could previously need extra packing space.
 - Short vector norms use the final exponent of a sum of squares to
   certify exact additions. Other ordinary inputs retain serial
   compensation, with fewer passes over the vector.

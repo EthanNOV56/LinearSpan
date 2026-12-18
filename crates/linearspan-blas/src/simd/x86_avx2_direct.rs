@@ -277,8 +277,10 @@ pub(crate) fn try_checked_stream(
     ) else {
         return false;
     };
-    // On efficiency cores keep the ordinary stream and broadcast order.
-    if prefer_tall_tile() {
+    // The ordinary path can pack a misaligned left panel. Keep the
+    // scratch-free stream on every core in that case, so migrating
+    // cannot turn a successful fixed-frame call into a capacity error.
+    if a.as_ptr().addr().is_multiple_of(32) && prefer_tall_tile() {
         return false;
     }
     // SAFETY: AVX2 and FMA are present. Both compact inputs are shared,
@@ -1608,14 +1610,14 @@ mod tests {
             }
         }
         // A transposed output swaps the two input views. A core can
-        // decline this tile shape, but Miri always takes the wide path.
+        // decline this tile shape only for an aligned left operand.
         let mut t = Mat::from_fn(m, n, |_, _| f64::NAN);
         let handled = super::try_checked_stream(
             &mut t.as_mut().transpose_mut(),
             b.as_ref().transpose(),
             a.as_ref().transpose(),
         );
-        if cfg!(miri) {
+        if cfg!(miri) || offset != 0 {
             assert!(handled);
         }
         for (slot, expect) in t.as_ref().as_storage_slice().iter().zip(&c[1..=m * n]) {
@@ -1625,6 +1627,20 @@ mod tests {
                 assert!(slot.is_nan());
             }
         }
+        // Neither eligible schedule needs a packing buffer for this
+        // product. Check the public frame entry point on the current CPU.
+        t.try_as_col_major_slice_mut().unwrap().fill(f64::NAN);
+        crate::blas3::gemm_into_with_frame(
+            0.,
+            t.as_mut(),
+            1.,
+            a.as_ref(),
+            b.as_ref(),
+            Par::Seq,
+            Workspace::new().scope(),
+        )
+        .unwrap();
+        assert_same_bits(t.as_ref().as_storage_slice(), &c[1..=m * n]);
         c.fill(-3.);
         b[(0, 0)] = 0.;
         // Include both sides of each join and the last, shortened column.
