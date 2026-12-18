@@ -78,8 +78,8 @@ fn snapshot() -> AllocSnapshot {
 fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     const ITERS: usize = 8;
 
-    // 1. Blocked-size SPD matrix (n = 56 > CHOL_NB = 48) + small SPD matrix (n = 12 <= 32).
-    let n_blk = 56;
+    // 1. A shared matrix size large enough for multiple Cholesky and LU panels.
+    let n_blk = 103;
     let b_seed = Mat::from_fn(n_blk, n_blk, |i, j| {
         (((i * 5 + j * 11 + 1) % 23) as f64 - 11.0) * 0.03
     });
@@ -95,7 +95,7 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     let rhs_mat_blk = Mat::from_fn(n_blk, 4, |i, j| ((i + j + 1) as f64) * 0.1);
     let mut sol_mat_blk = Mat::<f64>::zeros(n_blk, 4);
 
-    // 2. Blocked-size general nonsymmetric matrix for LU (n = 56 > LU_NB = 48).
+    // 2. LU first stages 48 × 55 entries in Workspace, then a 48 × 7 tail on the stack.
     let lu_src = Mat::from_fn(n_blk, n_blk, |i, j| {
         let base = (((i * 13 + j * 19 + 3) % 31) as f64 - 15.0) * 0.04;
         if i == j { base + 7.5 } else { base }
@@ -202,7 +202,7 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     let mut ws = Workspace::new();
 
     let mut run_all = |ws: &mut Workspace| -> f64 {
-        // Cholesky::factor_in_place (blocked n = 56) + solve_with_factor_into + owned solve_into/solve_mat_into.
+        // Blocked Cholesky factorization, solve_with_factor_into and owned solves.
         spd_work.as_mut().copy_from(spd_src.as_ref()).unwrap();
         Cholesky::factor_in_place(spd_work.as_mut(), Par::Seq, ws).unwrap();
         Cholesky::solve_with_factor_into(spd_work.as_ref(), rhs_blk.as_ref(), sol_blk.as_mut())
@@ -221,7 +221,7 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
             .unwrap();
         acc += sol_blk[2];
 
-        // Lu::factor_in_place (blocked n = 56) + solve_with_factor_into + owned solve_into/solve_mat_into.
+        // Blocked LU factorization, solve_with_factor_into and owned solves.
         lu_work.as_mut().copy_from(lu_src.as_ref()).unwrap();
         let sign = Lu::factor_in_place(lu_work.as_mut(), &mut lu_perm, Par::Seq, ws).unwrap();
         Lu::solve_with_factor_into(

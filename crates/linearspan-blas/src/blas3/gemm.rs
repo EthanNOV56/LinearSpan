@@ -161,10 +161,16 @@ fn resolve_par_slabs(m: usize, n: usize, k: usize, par: Par, split_dim: usize) -
     }
 }
 
-/// Compute the 64-byte aligned workspace byte budget needed by `gemm_dispatch_with_frame`
-/// for dimensions `(m, n, k)` under parallelism policy `par` (covering both BLIS SIMD panels
-/// and the pure-safe scalar fallback).
-pub(crate) fn gemm_workspace_bytes(m: usize, n: usize, k: usize, par: Par) -> Result<usize> {
+/// Sufficient 64-byte aligned scratch capacity for [`super::gemm_into_with_frame`]
+/// with output shape `m × n` and reduction depth `k`. Covers scalar and SIMD kernels,
+/// both output layouts and the parallel slabs selected by `par`.
+///
+/// Blocked LU in `linearspan-dense` reserves this many bytes alongside its panel copy.
+///
+/// # Errors
+///
+/// Returns [`Error::AllocationFailed`] if the byte budget overflows.
+pub fn gemm_workspace_bytes(m: usize, n: usize, k: usize, par: Par) -> Result<usize> {
     let per_slab = single_slab_scratch_elems(m, n, k)
         .max(crate::simd::simd_single_slab_scratch_elems(m, n, k));
     if per_slab == 0 {
@@ -920,27 +926,7 @@ pub fn gemm_into(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
-    if a.ncols() != b.nrows() {
-        return Err(Error::DimensionMismatch {
-            context: "gemm inner dimension (a.ncols vs b.nrows)".to_owned(),
-            expected: a.ncols(),
-            actual: b.nrows(),
-        });
-    }
-    if c.nrows() != a.nrows() {
-        return Err(Error::DimensionMismatch {
-            context: "gemm output rows".to_owned(),
-            expected: a.nrows(),
-            actual: c.nrows(),
-        });
-    }
-    if c.ncols() != b.ncols() {
-        return Err(Error::DimensionMismatch {
-            context: "gemm output cols".to_owned(),
-            expected: b.ncols(),
-            actual: c.ncols(),
-        });
-    }
+    super::validate_gemm_shapes(c.as_ref(), a, b)?;
     gemm_dispatch(beta, c, alpha, a, b, par, ws)
 }
 

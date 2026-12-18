@@ -1,8 +1,8 @@
 //! Blocked right-looking partial-pivoting LU factorization ($P A = L U$) and exact
 //! power-of-two row/column equilibrated LU ([`EquilibratedLu`]).
 //!
-//! - Uses BLAS-3 panel-trailing updates ([`linearspan_blas::trsm_unit_lower_left_in_place`] +
-//!   [`linearspan_blas::gemm_into`]) with block size `nb = 48` (compact under Miri).
+//! - Solves each trailing block row with [`linearspan_blas::gemv_into`] and reuses it for
+//!   a single full-width GEMM per panel (`nb = 48`, compact under Miri).
 //! - Guards singularity via $\min_i |U_{ii}| \le n \varepsilon_{\text{mach}} \max_i |U_{ii}|$,
 //!   failing closed with [`Error::SingularMatrix`].
 //! - Tracks exact permutation cycle parity and computes overflow-safe `(sign, log_abs_det)`
@@ -12,8 +12,10 @@
 //!   rows and columns simultaneously span `1e-300..1e300`.
 
 use linearspan_blas::{
-    axpy, gemm_into, trsm_unit_lower_left_in_place, trsm_upper_left_in_place,
-    trsv_unit_lower_in_place, trsv_upper_in_place,
+    axpy,
+    blas3::{gemm_into_with_frame, gemm_workspace_bytes},
+    gemm_into, gemv_into, transpose_tile_col_to_row, trsm_unit_lower_left_in_place,
+    trsm_upper_left_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Mat, MatMut, MatRef, Par, Result, Workspace,
@@ -50,28 +52,123 @@ fn swap_rows_in_cols(
     }
 }
 
-/// Copy a `rows x cols` rectangular submatrix `src[r0..r0+rows, c0..c0+cols]` into a contiguous
-/// column-major stack tile.
-#[inline]
-fn copy_block_col_major(
-    src: MatRef<'_, f64>,
-    r0: usize,
-    c0: usize,
-    rows: usize,
-    cols: usize,
-    dst: &mut [f64],
-) {
-    for j in 0..cols {
-        let col_off = j * rows;
-        for i in 0..rows {
-            dst[col_off + i] = src[(r0 + i, c0 + j)];
+/// Solve L11 U12 = A12 one whole row at a time. Each GEMV uses previously
+/// solved, contiguous rows of the staged U12, including on padded inputs.
+fn solve_panel_rows(a: MatRef<'_, f64>, kb: usize, u: &mut [f64]) -> Result<()> {
+    let rem = a.ncols() - kb;
+    let a12 = a.submatrix(0, kb, kb, rem)?;
+    transpose_tile_col_to_row(a12, MatMut::from_row_major_slice_mut(u, kb, rem)?)?;
+    let mut coeffs = [0.0; LU_NB];
+    for i in 1..kb {
+        let (prior, rest) = u.split_at_mut(i * rem);
+        let left = MatRef::from_col_major_slice(prior, rem, i)?;
+        for (p, slot) in coeffs[..i].iter_mut().enumerate() {
+            *slot = a[(i, p)];
         }
+        gemv_into(1.0, &mut rest[..rem], -1.0, left, &coeffs[..i])?;
+    }
+    if u.iter().any(|v| !v.is_finite()) {
+        return Err(Error::NumericalInstability {
+            detail: "LU produced non-finite trailing panel entries".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Store U12 and compute the entire Schur complement with a single GEMM.
+/// A column split gives disjoint L21 and A22 views. Other strides need a
+/// second staged operand because those two views share a storage span.
+fn update_panel(
+    mut a: MatMut<'_, f64>,
+    kb: usize,
+    buf: &mut [f64],
+    gemm: impl FnOnce(MatMut<'_, f64>, MatRef<'_, f64>, MatRef<'_, f64>) -> Result<()>,
+) -> Result<()> {
+    let rem = a.nrows() - kb;
+    let (u, l) = buf.split_at_mut(kb * rem);
+    solve_panel_rows(a.as_ref(), kb, u)?;
+    let u12 = MatRef::from_row_major_slice(u, kb, rem)?;
+    a.reborrow_mut()
+        .submatrix_mut(0, kb, kb, rem)?
+        .copy_from(u12)?;
+    let bottom = a.subrows_mut(kb, rem)?;
+    if bottom.is_col_major() {
+        let (l21, a22) = bottom.split_at_col_mut(kb)?;
+        gemm(a22, l21.as_ref(), u12)
+    } else {
+        let mut l21 = MatMut::from_col_major_slice_mut(l, rem, kb)?;
+        l21.copy_from(bottom.as_ref().subcols(0, kb)?)?;
+        gemm(bottom.subcols_mut(kb, rem)?, l21.as_ref(), u12)
     }
 }
 
-/// Factor an `(n - k) x kb` panel `a[k..n, k..k+kb]` in place with partial row pivoting,
-/// recording local pivot row indices into `local_piv[0..kb]`, updating `row_perm` and
-/// `parity_sign`, and failing immediately on exact-zero or non-finite pivots.
+fn update_trailing(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspace) -> Result<()> {
+    let rem = a.nrows() - kb;
+    let copies = if a.is_col_major() { 1 } else { 2 };
+    let len = rem
+        .checked_mul(kb * copies)
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+    // Small tails need no workspace beyond GEMM's own scratch.
+    if rem <= LU_NB {
+        let mut tile = [0.0; 2 * LU_NB * LU_NB];
+        return update_panel(a, kb, &mut tile[..len], |out, left, right| {
+            gemm_into(1.0, out, -1.0, left, right, par, ws)
+        });
+    }
+    let bytes = Workspace::bytes_for::<f64>(len)?
+        .checked_add(gemm_workspace_bytes(rem, rem, kb, par)?)
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+    let (buf, frame) = ws.try_scope(bytes)?.try_alloc::<f64>(len)?;
+    update_panel(a, kb, buf, |out, left, right| {
+        gemm_into_with_frame(1.0, out, -1.0, left, right, par, frame)
+    })
+}
+
+/// Absolute binary64 bits preserve magnitude ordering for all finite entries
+/// and put infinity and every NaN above them. Strict comparison preserves the
+/// first maximum on ties and makes one non-finite check per column sufficient.
+fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
+    let active = a.submatrix(col, col, a.nrows() - col, 1)?;
+    let mut best = 0_u64;
+    let mut row = col;
+    let mut consider = |i, v: f64| {
+        let magnitude = v.abs().to_bits();
+        if magnitude > best {
+            best = magnitude;
+            row = col + i;
+        }
+    };
+    if let Some(values) = active.try_as_col_major_slice() {
+        for (i, &v) in values.iter().enumerate() {
+            consider(i, v);
+        }
+    } else {
+        for i in 0..active.nrows() {
+            consider(i, active[(i, 0)]);
+        }
+    }
+    if best >= f64::INFINITY.to_bits() {
+        return Err(Error::NumericalInstability {
+            detail: format!("LU panel encountered non-finite entry at ({row}, {col})"),
+        });
+    }
+    if best == 0 {
+        return Err(Error::SingularMatrix {
+            detail: format!("LU encountered exact zero pivot at column {col}"),
+        });
+    }
+    Ok(row)
+}
+
+/// Factor an `(n - k) x kb` panel with partial row pivoting. The chosen pivot
+/// has maximal finite magnitude, so each multiplier has magnitude at most one.
+/// Direct division also supports subnormal pivots with infinite reciprocals.
 fn lu_panel_factor(
     a: &mut MatMut<'_, f64>,
     k: usize,
@@ -82,31 +179,9 @@ fn lu_panel_factor(
 ) -> Result<()> {
     let n = a.nrows();
     let panel_end = k + kb;
-
-    for (j, piv_slot) in local_piv.iter_mut().enumerate().take(kb) {
+    for (j, piv_slot) in local_piv.iter_mut().enumerate() {
         let col = k + j;
-
-        // Locate partial pivot maximizing |a[(i, col)]| over i in col..n.
-        let mut piv_row = col;
-        let mut max_abs = a[(col, col)].abs();
-        if !max_abs.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("LU panel encountered non-finite entry at ({col}, {col})"),
-            });
-        }
-        for i in (col + 1)..n {
-            let v = a[(i, col)].abs();
-            if !v.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("LU panel encountered non-finite entry at ({i}, {col})"),
-                });
-            }
-            if v > max_abs {
-                max_abs = v;
-                piv_row = i;
-            }
-        }
-
+        let piv_row = pivot_row(a.as_ref(), col)?;
         *piv_slot = piv_row;
         if piv_row != col {
             swap_rows_in_cols(a, col, piv_row, k, panel_end);
@@ -115,79 +190,51 @@ fn lu_panel_factor(
         }
 
         let u_kk = a[(col, col)];
-        if !u_kk.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: format!("LU pivot at index {col} is non-finite"),
-            });
-        }
-        if u_kk == 0.0 {
-            return Err(Error::SingularMatrix {
-                detail: format!("LU encountered exact zero pivot at column {col}"),
-            });
-        }
-
-        let tail_len = n - (col + 1);
-        if tail_len == 0 {
+        let next = col + 1;
+        if next == n {
             continue;
         }
-
-        // Scale subdiagonal multipliers L[(col+1)..n, col] /= u_kk and perform rank-1 update
-        // within the panel columns (col+1)..panel_end.
         if a.is_col_major() {
-            let panel_sub = a
-                .reborrow_mut()
-                .submatrix_mut(col, col, n - col, panel_end - col)?;
-            let (mut col_view, mut rem_cols) = panel_sub.split_at_col_mut(1)?;
-            if let Some(col_slice) = col_view.try_as_col_major_slice_mut() {
-                let l_tail = &mut col_slice[1..];
-                for v in l_tail.iter_mut() {
-                    *v /= u_kk;
-                    if !v.is_finite() {
-                        return Err(Error::NumericalInstability {
-                            detail: format!("LU multiplier overflowed at column {col}"),
-                        });
+            let (mut left, mut right) = a.reborrow_mut().split_at_col_mut(next)?;
+            let l_tail =
+                left.col_slice_mut(next, col, n - next)
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "LU expected contiguous pivot column".to_owned(),
+                    })?;
+            for v in l_tail.iter_mut() {
+                *v /= u_kk;
+            }
+            for c in 0..(panel_end - next) {
+                let target =
+                    right
+                        .col_slice_mut(col, c, n - col)
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "LU expected contiguous panel column".to_owned(),
+                        })?;
+                let u_kc = target[0];
+                if !u_kc.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!("LU produced non-finite U entry in row {col}"),
+                    });
+                }
+                axpy(-u_kc, l_tail, &mut target[1..])?;
+            }
+        } else {
+            for c in next..panel_end {
+                if !a[(col, c)].is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!("LU produced non-finite U entry in row {col}"),
+                    });
+                }
+            }
+            for i in next..n {
+                let mult = a[(i, col)] / u_kk;
+                a[(i, col)] = mult;
+                if mult != 0.0 {
+                    for c in next..panel_end {
+                        a[(i, c)] = (-mult).mul_add(a[(col, c)], a[(i, c)]);
                     }
                 }
-                let rem_w = rem_cols.ncols();
-                for _ in 0..rem_w {
-                    let (mut target_col, next_cols) = rem_cols.split_at_col_mut(1)?;
-                    rem_cols = next_cols;
-                    if let Some(t_slice) = target_col.try_as_col_major_slice_mut() {
-                        let u_kc = t_slice[0];
-                        if u_kc != 0.0 {
-                            axpy(-u_kc, l_tail, &mut t_slice[1..])?;
-                        }
-                    } else {
-                        let u_kc = target_col[(0, 0)];
-                        if u_kc != 0.0 {
-                            for (off, &l_ik) in l_tail.iter().enumerate() {
-                                target_col[(1 + off, 0)] =
-                                    (-u_kc).mul_add(l_ik, target_col[(1 + off, 0)]);
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-        }
-
-        // Row-major or general strided panel update.
-        for i in (col + 1)..n {
-            let mult = a[(i, col)] / u_kk;
-            if !mult.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("LU multiplier overflowed at ({i}, {col})"),
-                });
-            }
-            a[(i, col)] = mult;
-        }
-        for i in (col + 1)..n {
-            let mult = a[(i, col)];
-            if mult == 0.0 {
-                continue;
-            }
-            for c in (col + 1)..panel_end {
-                a[(i, c)] = (-mult).mul_add(a[(col, c)], a[(i, c)]);
             }
         }
     }
@@ -207,8 +254,6 @@ fn lu_factor_in_place_validated(
     }
     let mut parity_sign = 1.0_f64;
     let mut local_piv = [0_usize; LU_NB];
-    let mut tile_a = [0.0_f64; LU_NB * LU_NB];
-    let mut tile_b = [0.0_f64; LU_NB * LU_NB];
 
     let mut k = 0_usize;
     while k < n {
@@ -235,88 +280,14 @@ fn lu_factor_in_place_validated(
             }
         }
 
-        // 3. Trailing BLAS-3 TRSM + GEMM Schur complement update.
+        // 3. Full-width triangular solve and Schur update.
         if rem > 0 {
-            if a.is_col_major() {
-                let sub = a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?;
-                let (panel, mut trail) = sub.split_at_col_mut(kb)?;
-                let l11 = panel.as_ref().subrows(0, kb)?;
-                let l21 = panel.as_ref().subrows(kb, rem)?;
-
-                // U12 <- L11^-1 * A12 (unit lower triangular solve).
-                trsm_unit_lower_left_in_place(
-                    l11,
-                    trail.reborrow_mut().subrows_mut(0, kb)?,
-                    par,
-                    ws,
-                )?;
-
-                // A22 <- A22 - L21 * U12 tiled over column strips of U12 to avoid borrow conflicts
-                // with zero heap allocation.
-                let mut c0 = 0_usize;
-                while c0 < rem {
-                    let cb = (rem - c0).min(LU_NB);
-                    let u_slice = &mut tile_a[..kb * cb];
-                    copy_block_col_major(trail.as_ref(), 0, c0, kb, cb, u_slice);
-                    let u12_tile = MatRef::from_col_major_slice(u_slice, kb, cb)?;
-                    let a22_strip = trail.reborrow_mut().submatrix_mut(kb, c0, rem, cb)?;
-                    gemm_into(1.0, a22_strip, -1.0, l21, u12_tile, par, ws)?;
-                    c0 += cb;
-                }
-            } else if a.is_row_major() {
-                let sub = a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?;
-                let (mut top, mut bot) = sub.split_at_row_mut(kb)?;
-
-                let l11_slice = &mut tile_a[..kb * kb];
-                copy_block_col_major(top.as_ref(), 0, 0, kb, kb, l11_slice);
-                let l11_ref = MatRef::from_col_major_slice(l11_slice, kb, kb)?;
-                trsm_unit_lower_left_in_place(
-                    l11_ref,
-                    top.reborrow_mut().subcols_mut(kb, rem)?,
-                    par,
-                    ws,
-                )?;
-
-                let u12 = top.as_ref().subcols(kb, rem)?;
-                let mut r0 = 0_usize;
-                while r0 < rem {
-                    let rb = (rem - r0).min(LU_NB);
-                    let l21_slice = &mut tile_b[..rb * kb];
-                    copy_block_col_major(bot.as_ref(), r0, 0, rb, kb, l21_slice);
-                    let l21_tile = MatRef::from_col_major_slice(l21_slice, rb, kb)?;
-                    let a22_strip = bot.reborrow_mut().submatrix_mut(r0, kb, rb, rem)?;
-                    gemm_into(1.0, a22_strip, -1.0, l21_tile, u12, par, ws)?;
-                    r0 += rb;
-                }
-            } else {
-                // Arbitrary strided layout: tile-copy L11, L21, and U12 into stack tiles.
-                let l11_slice = &mut tile_a[..kb * kb];
-                copy_block_col_major(a.as_ref(), k, k, kb, kb, l11_slice);
-                let l11_ref = MatRef::from_col_major_slice(l11_slice, kb, kb)?;
-                let a12 = a.reborrow_mut().submatrix_mut(k, k1, kb, rem)?;
-                trsm_unit_lower_left_in_place(l11_ref, a12, par, ws)?;
-
-                let mut c0 = 0_usize;
-                while c0 < rem {
-                    let cb = (rem - c0).min(LU_NB);
-                    let u_slice = &mut tile_a[..kb * cb];
-                    copy_block_col_major(a.as_ref(), k, k1 + c0, kb, cb, u_slice);
-                    let u12_tile = MatRef::from_col_major_slice(u_slice, kb, cb)?;
-
-                    let mut r0 = 0_usize;
-                    while r0 < rem {
-                        let rb = (rem - r0).min(LU_NB);
-                        let l_slice = &mut tile_b[..rb * kb];
-                        copy_block_col_major(a.as_ref(), k1 + r0, k, rb, kb, l_slice);
-                        let l21_tile = MatRef::from_col_major_slice(l_slice, rb, kb)?;
-
-                        let a22_blk = a.reborrow_mut().submatrix_mut(k1 + r0, k1 + c0, rb, cb)?;
-                        gemm_into(1.0, a22_blk, -1.0, l21_tile, u12_tile, par, ws)?;
-                        r0 += rb;
-                    }
-                    c0 += cb;
-                }
-            }
+            update_trailing(
+                a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?,
+                kb,
+                par,
+                ws,
+            )?;
         }
         k = k1;
     }
@@ -1158,7 +1129,7 @@ impl EquilibratedLu {
 #[cfg(test)]
 mod tests {
     use linearspan_blas::{gemm, gemv};
-    use linearspan_core::{Col, Error, Mat, Par, Workspace, frobenius_norm};
+    use linearspan_core::{Col, Error, Mat, MatMut, Par, Workspace, frobenius_norm};
 
     use super::{EquilibratedLu, LU_NB, Lu};
 
@@ -1276,6 +1247,78 @@ mod tests {
                 max_f_diff <= 1e-13,
                 "n={n}: rm vs cm factor diff={max_f_diff:.3e}"
             );
+        }
+    }
+
+    #[test]
+    fn lu_full_width_pivots_match_across_strides_and_reuse_workspace() {
+        // Shift the largest entries out of the panel and leave a partial final block.
+        let n = 2 * LU_NB + 7;
+        let base = make_nonsymmetric_well_cond(n);
+        let a = Mat::from_fn(n, n, |i, j| base[((i + LU_NB + 3) % n, j)]);
+        let reference = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+        let expected = reference.factors();
+        let perm = reference.row_permutation();
+        assert!(perm[0] >= LU_NB);
+        assert_eq!(reference.parity_sign(), permutation_cycle_parity(perm));
+        // Independent scalar reconstruction of P A, without calling GEMM.
+        for i in 0..n {
+            for j in 0..n {
+                let mut sum = if i <= j { expected[(i, j)] } else { 0.0 };
+                for p in 0..i.min(j + 1) {
+                    sum = expected[(i, p)].mul_add(expected[(p, j)], sum);
+                }
+                assert!((sum - a[(perm[i], j)]).abs() <= 1e-12);
+            }
+        }
+        for (rs, cs) in [(1, n + 3), (n + 5, 1), (2, 2 * n + 3)] {
+            let mut storage = vec![f64::NAN; (rs + cs) * n];
+            let mut work = MatMut::from_strided_slice_mut(&mut storage, n, n, rs, cs).unwrap();
+            let mut got = vec![0; n];
+            let mut ws = Workspace::new();
+            let mut capacity = 0;
+            for _ in 0..2 {
+                work.copy_from(a.as_ref()).unwrap();
+                let sign =
+                    Lu::factor_in_place(work.reborrow_mut(), &mut got, Par::Threads(4), &mut ws)
+                        .unwrap();
+                assert_eq!(got, perm);
+                assert_eq!(sign, reference.parity_sign());
+                if capacity != 0 {
+                    assert_eq!(ws.capacity_bytes(), capacity);
+                }
+                capacity = ws.capacity_bytes();
+                assert!(capacity >= Workspace::bytes_for::<f64>(LU_NB * (n - LU_NB)).unwrap());
+                for i in 0..n {
+                    for j in 0..n {
+                        if rs == 1 {
+                            assert_eq!(work[(i, j)].to_bits(), expected[(i, j)].to_bits());
+                        } else {
+                            assert!((work[(i, j)] - expected[(i, j)]).abs() <= 1e-13);
+                        }
+                    }
+                }
+            }
+            assert!(storage[rs.min(cs) * (n - 1) + 1].is_nan());
+        }
+    }
+
+    #[test]
+    fn lu_rejects_overflow_in_upper_entries_and_keeps_first_pivot_on_ties() {
+        let tiny = f64::from_bits(1);
+        let a = Mat::from_row_major_slice(&[tiny, 0.0, -tiny, tiny], 2, 2).unwrap();
+        let lu = Lu::factor(a.as_ref()).unwrap();
+        assert_eq!(lu.row_permutation(), &[0, 1]);
+        assert_eq!(lu.factors()[(1, 0)], -1.0);
+        for n in [3, 2 * LU_NB + 1] {
+            let mut a = Mat::from_fn(n, n, |i, j| if i == j { 1.0 } else { 0.0 });
+            a[(1, 0)] = -1.0;
+            a[(0, n - 1)] = f64::MAX;
+            a[(1, n - 1)] = f64::MAX;
+            assert!(matches!(
+                Lu::factor(a.as_ref()),
+                Err(Error::NumericalInstability { .. })
+            ));
         }
     }
 
