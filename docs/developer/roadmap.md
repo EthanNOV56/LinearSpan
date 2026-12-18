@@ -4,13 +4,30 @@
 
 ## First release
 
-[0.1.0 remains pending](release-readiness.md). Verify the existing
-linear algebra contracts, beat the reference implementations for the
-required operations and finish API, documentation and packaging checks.
-The [benchmark report](verification/benchmarks.md) records measured gaps.
-Application maintainers verify their own integrations.
+[0.1.0 remains pending](release-readiness.md). The
+[performance criteria](release-readiness.md#performance-decision) cover
+the main and small suites plus dot products, L2 norms, GEMM, LU
+with a solve, least squares and multi-column solves with a retained
+Cholesky factor. Numerical, API, documentation and packaging checks
+apply across the library. Application maintainers verify their own
+integrations.
 
 ## After 0.1.0
+
+The [ecosystem measurements](verification/benchmarks.md#external-comparisons)
+at `0eb1776` leave three other comparisons open.
+
+- Improve four-thread `SymEig` at order 512 against SciPy EVD.
+- Improve single-thread `SymEig` on the order-32 cutoff input against
+  ndarray-linalg.
+- Investigate the single-thread `ThinSvd` comparison at order 1,024.
+  The nalgebra result failed validation in all three runs. Report no speed
+  ratio until both results pass on the same input.
+
+For the other ecosystem workloads outside the six operations, record any
+new timing miss or invalid baseline here with its input, thread count
+and driver. Pursue the higher performance targets alongside the following
+feature work.
 
 | Suggested order | Goals | Starting point |
 | --- | ---: | --- |

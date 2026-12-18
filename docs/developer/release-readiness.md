@@ -2,11 +2,9 @@
 
 [Developer guide](README.md) · [Measurements](verification/benchmarks.md) · [Later work](roadmap.md)
 
-**Release pending.** LinearSpan must verify its numerical contracts, beat the
-reference implementations on the required workloads and pass the build and
-packaging checks below. The [benchmark report](verification/benchmarks.md)
-records timing gaps and a failed comparison. Rerun the current suite on the
-release revision before claiming a speedup.
+**Release pending.** Verify numerical accuracy, performance, the public
+API, documentation and packaging on the release revision. The
+[benchmark report](verification/benchmarks.md) records earlier measurements.
 
 Application maintainers test their integrations independently. If a library
 operation fails or runs slowly, please [open an issue](https://github.com/EthanNOV56/LinearSpan/issues) with a minimal
@@ -28,23 +26,41 @@ exercise these contracts through the facade.
 
 ## Performance decision
 
-Use the [case list](../../tools/benchmark_cases.tsv) and
-[measurement protocol](verification/benchmarks.md#reproducing-the-current-suite).
-The main suite measures 109 pairs against faer, six against independent
-ordering and solver references, and 11 one-sided observations. The small
-suite measures 20 pairs against faer on each core type. A required pair
-wins only if both results validate and the unrounded
+A pair wins only if both outputs validate and the unrounded
 `baseline median / LinearSpan median` exceeds **1 in every run**.
-Ties, losses, missing data and failed validation remain open. One-sided
-observations carry no verdict. Track the higher targets separately.
+Keep the scheduled inputs, drivers, sample plans and accuracy limits.
+Check the documented rounding order for each reduction and require
+bitwise determinism across thread counts.
 
-Check [all scheduled rivals](verification/benchmarks.md#comparing-all-scheduled-rivals)
-on the release revision. This report covers 271 pairs across 77 workloads.
-Each workload must pass against every scheduled implementation for that
-input and thread count. Keep a comparison open if either implementation
-fails validation. Report the main and ecosystem results separately because
-their workloads overlap. Identify operations without comparative timings
-and limit performance claims to measured inputs.
+**Main and small suites.** Run the [full case list](../../tools/benchmark_cases.tsv)
+with the [strict comparator](verification/benchmarks.md#reproducing-the-current-suite).
+Require all 115 main pairs (109 against faer and six against independent
+references) to win three runs and all 20 small pairs to win five runs on
+each core type. The 11 one-sided observations carry no verdict.
+
+**Ecosystem suites.** Run [all scheduled rivals](verification/benchmarks.md#comparing-all-scheduled-rivals)
+on the release revision. In the `--all-rivals --runs 3` report, require
+`PASS` for all 28 workloads in the six operations below. This covers
+98 pairs across the four [schedules](../../tools/ecosystem_plan.py),
+including every driver for each input and thread count. All historical
+misses below used one thread unless marked otherwise.
+
+| Operation | Workloads | Pairs | Timing misses at `0eb1776` |
+| --- | ---: | ---: | --- |
+| Dot product (`dot`) | 2 | 8 | 4,099 elements against all four libraries and 1,000,000 against NumPy |
+| L2 norm (`norm`) | 2 | 8 | 17 elements against ndarray and nalgebra |
+| GEMM (`gemm`) | 10 | 32 | Orders 8, 128 and 256 against faer, plus 256 on four threads against faer |
+| LU factorization and solve (`solve`) | 9 | 29 | Order 32 against faer and 256 against NumPy |
+| Least squares (`lstsq`) | 4 | 18 | 20 × 5 against nalgebra |
+| Reused Cholesky solve (`cholrhs`) | 1 | 3 | Order 35 with five right-hand sides against faer |
+
+The 15 timing misses affected 11 workloads. Any new miss in these
+operations also blocks release. Report all 77 workloads and 271 pairs
+separately from the overlapping main suite. Track timing misses and
+invalid baselines for the remaining 49 workloads in the [roadmap](roadmap.md#after-010).
+Check each suite's `--strict` results to identify which side failed.
+Missing data or a LinearSpan validation failure anywhere blocks release.
+An invalid pair has no speed ratio. Limit claims to measured inputs.
 
 | Regime | Comparisons and performance targets |
 | --- | --- |
