@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use crate::qr_small::validate_tolerance;
 use crate::reuse::{reserve, resize};
 use crate::{ilog2_floor_pos, scale_by_pow2_exp};
-use linearspan_blas::{axpy, dot};
+use linearspan_blas::{axpy, blas1::with_fma, dot};
 use linearspan_core::{
     Col, Error, ExactAccumulator, Mat, MatRef, Result, exact_pow2_scale, l2_norm, two_prod,
     validate_finite_mat_named, validate_finite_slice_named, validate_non_empty_mat,
@@ -14,12 +14,23 @@ use linearspan_core::{
 
 // The ordinary path only sees finite nonzero entries in [2^-128, 2^49).
 // Even a 64-bit slice of triple products has headroom in that range.
+#[inline(always)]
+fn needs_scaling(v: f64) -> bool {
+    let a = v.abs();
+    (a != 0.0) & !((a >= crate::pow2_f64(-128)) & (a < crate::pow2_f64(49)))
+}
+
 #[inline]
 fn extreme(x: &[f64]) -> bool {
-    x.iter().fold(false, |any, &v| {
-        let ordinary = (v.abs() >= crate::pow2_f64(-128)) & (v.abs() < crate::pow2_f64(49));
-        any | ((v != 0.0) & !ordinary)
-    })
+    with_fma(
+        #[inline(always)]
+        || outside(x),
+    )
+}
+
+#[inline(always)]
+fn outside(x: &[f64]) -> bool {
+    x.iter().fold(false, |any, &v| any | needs_scaling(v))
 }
 
 // In the exceptional path a nonzero value is mantissa * 2^exp, 1 <= |mantissa| < 2.
@@ -206,23 +217,23 @@ impl Expansion {
 
 fn wide_build(
     w: Option<&[f64]>,
-    x: &[f64],
-    cols: &[Vec<f64>],
+    x: &mut [f64],
+    cols: &[f64],
     first: Option<&[f64]>,
     tol: f64,
-) -> Result<Option<Vec<f64>>> {
+) -> Result<bool> {
     let original = wide_dot(w, x, x, None).sqrt();
     if original.mant == 0.0 {
-        return Ok(None);
+        return Ok(false);
     }
     let mut v = Vec::new();
     reserve(&mut v, x.len())?;
     v.extend(x.iter().copied().map(Scaled::from));
     // The exact rank-one numerator already applies the idempotent projector.
     // Reapplying it to rounded coordinates can double an inactive-row update.
-    let passes = if cols.len() == 1 { 1 } else { 2 };
+    let passes = if cols.len() == x.len() { 1 } else { 2 };
     for _ in 0..passes {
-        for (j, q) in cols.iter().enumerate() {
+        for (j, q) in cols.chunks_exact(x.len()).enumerate() {
             let ray = if j == 0 { first.unwrap_or(q) } else { q };
             project_one(w, ray, &mut v, Ok)?;
         }
@@ -233,14 +244,12 @@ fn wide_build(
         wide_dot(w, &v, &v, None).sqrt()
     };
     if norm.below_cutoff(tol, original) {
-        return Ok(None);
+        return Ok(false);
     }
-    let mut q = Vec::new();
-    reserve(&mut q, x.len())?;
-    for vi in v {
-        q.push(vi.div(norm).checked()?);
+    for (qi, vi) in x.iter_mut().zip(v) {
+        *qi = vi.div(norm).checked()?;
     }
-    Ok(Some(q))
+    Ok(true)
 }
 
 const LOCAL: usize = 128;
@@ -347,60 +356,206 @@ fn project_one<T: Into<Scaled> + Copy>(
     Ok(())
 }
 
-/// Ordinary-range weighted inner product $\sum_i w_i x_i y_i$.
 #[inline]
-fn weighted_dot(weights: Option<&[f64]>, x: &[f64], y: &[f64]) -> Result<f64> {
-    match weights {
-        None => dot(x, y),
-        Some(w) => {
-            let mut sum = 0.0_f64;
-            for ((&wi, &xi), &yi) in w.iter().zip(x.iter()).zip(y.iter()) {
-                sum = (wi * xi).mul_add(yi, sum);
+fn project_unweighted(cols: &[f64], y: &mut [f64]) -> Result<()> {
+    for _ in 0..2 {
+        for q in cols.chunks_exact(y.len()) {
+            let alpha = dot(q, y)?;
+            if !alpha.is_finite() {
+                return Err(invalid_coefficient());
             }
-            Ok(sum)
+            axpy(-alpha, q, y)?;
         }
+    }
+    Ok(())
+}
+
+// Preserve the order of both MGS passes. During factorization even the last
+// bit of a dot product can affect the rank cutoff, so use the serial chain.
+// For ordinary, well-scaled projection use the four chains and separate tail
+// of BLAS dot. Both variants round w_i*q_i before the fused multiply-add.
+#[inline(always)]
+fn weighted_dot<const SERIAL: bool>(w: &[f64], q: &[f64], v: &[f64]) -> f64 {
+    let mut main = 0.0;
+    let (w, q, v) = if SERIAL {
+        (w, q, v)
+    } else {
+        let (wc, wr) = w.as_chunks::<4>();
+        let (qc, qr) = q.as_chunks::<4>();
+        let (vc, vr) = v.as_chunks::<4>();
+        let mut sum = [0.0; 4];
+        for ((wi, qi), vi) in wc.iter().zip(qc).zip(vc) {
+            for k in 0..4 {
+                sum[k] = (wi[k] * qi[k]).mul_add(vi[k], sum[k]);
+            }
+        }
+        main = (sum[0] + sum[1]) + (sum[2] + sum[3]);
+        (wr, qr, vr)
+    };
+    let mut tail = 0.0;
+    for ((&wi, &qi), &vi) in w.iter().zip(q).zip(v) {
+        tail = (wi * qi).mul_add(vi, tail);
+    }
+    if SERIAL {
+        tail
+    } else if v.is_empty() {
+        main
+    } else {
+        main + tail
     }
 }
 
-/// Ordinary-range weighted Euclidean norm $\sqrt{\sum_i w_i x_i^2}$ for $w_i \ge 0$.
-fn weighted_l2_norm(weights: Option<&[f64]>, x: &[f64]) -> f64 {
-    match weights {
-        None => l2_norm(x),
-        Some(w) => {
-            let mut max_term = 0.0_f64;
-            for (&wi, &xi) in w.iter().zip(x.iter()) {
-                if wi > 0.0 && xi != 0.0 {
-                    let t = wi.sqrt() * xi.abs();
-                    if !t.is_finite() {
-                        return f64::INFINITY;
-                    }
-                    if t > max_term {
-                        max_term = t;
-                    }
+#[inline(always)]
+fn project_weighted<const SERIAL: bool>(w: &[f64], cols: &[f64], v: &mut [f64]) -> Result<()> {
+    let m = v.len();
+    let w = &w[..m];
+    for _ in 0..2 {
+        for q in cols.chunks_exact(m) {
+            let alpha = weighted_dot::<SERIAL>(w, q, v);
+            if !alpha.is_finite() {
+                return Err(invalid_coefficient());
+            }
+            if alpha != 0.0 {
+                for (&qi, vi) in q.iter().zip(v.iter_mut()) {
+                    *vi = (-alpha).mul_add(qi, *vi);
                 }
             }
-            if max_term == 0.0 {
-                return 0.0;
-            }
-            let scale = exact_pow2_scale(max_term);
-            let mut sum = 0.0_f64;
-            let mut comp = 0.0_f64;
-            for (&wi, &xi) in w.iter().zip(x.iter()) {
-                if wi > 0.0 && xi != 0.0 {
-                    let s = (wi.sqrt() * xi) / scale;
-                    let sq = s * s;
-                    let t = sum + sq;
-                    if sum >= sq {
-                        comp += (sum - t) + sq;
-                    } else {
-                        comp += (sq - t) + sum;
-                    }
-                    sum = t;
-                }
-            }
-            (sum + comp).sqrt() * scale
         }
     }
+    Ok(())
+}
+
+#[cold]
+fn invalid_coefficient() -> Error {
+    Error::NumericalInstability {
+        detail: "WeightedMgsBasis projection coefficient became non-finite".to_owned(),
+    }
+}
+
+#[inline(always)]
+fn check_residuals(v: &[f64]) -> Result<()> {
+    if !v.iter().fold(true, |ok, v| ok & v.is_finite()) {
+        return Err(Error::NumericalInstability {
+            detail: "WeightedMgsBasis projection produced non-finite residuals".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+// Keep the target in registers across successive columns on small panels.
+// A range miss must leave the caller's output untouched for validation.
+#[inline(always)]
+fn project_short<const M: usize>(
+    w: &[f64],
+    cols: &[f64],
+    src: Option<&[f64]>,
+    y: &mut [f64],
+) -> Result<bool> {
+    let mut v = [0.0; M];
+    v.copy_from_slice(src.unwrap_or(y));
+    if outside(&v) {
+        return Ok(false);
+    }
+    project_weighted::<false>(w, cols, &mut v)?;
+    check_residuals(&v)?;
+    y.copy_from_slice(&v);
+    Ok(true)
+}
+
+// With ordinary x and w, nonzero sqrt(w)*x lies in [2^-192, 2^74).
+// Squares, serial Neumaier corrections and even a 64-bit slice sum
+// are normal or zero with or without the exact power-of-two shift.
+// Recheck residuals, which can leave this range after subtraction.
+#[inline(always)]
+fn weighted_norm(roots: Option<&[f64]>, x: &[f64], residual: bool) -> f64 {
+    let Some(w) = roots else { return l2_norm(x) };
+    let scale = if residual && outside(x) {
+        let mut max_term = 0.0;
+        for (&wi, &xi) in w.iter().zip(x) {
+            let t = wi * xi.abs();
+            if !t.is_finite() {
+                return f64::INFINITY;
+            }
+            if t > max_term {
+                max_term = t;
+            }
+        }
+        exact_pow2_scale(max_term)
+    } else {
+        1.0
+    };
+    let mut sum = 0.0;
+    let mut comp = 0.0;
+    for (&wi, &xi) in w.iter().zip(x) {
+        let s = wi * xi;
+        let s = if scale == 1.0 { s } else { s / scale };
+        let sq = s * s;
+        let t = sum + sq;
+        let (hi, lo) = if sum >= sq { (sum, sq) } else { (sq, sum) };
+        comp += (hi - t) + lo;
+        sum = t;
+    }
+    (sum + comp).sqrt() * scale
+}
+
+#[cold]
+fn invalid_norm(j: usize) -> Error {
+    Error::NumericalInstability {
+        detail: format!("WeightedMgsBasis::build normalization failed on column {j}"),
+    }
+}
+
+// The returned flag indicates that this normalized column requires wide
+// arithmetic in subsequent steps. None denotes a rejected column.
+fn factor_column(
+    weights: Option<&[f64]>,
+    roots: Option<&[f64]>,
+    cols: &[f64],
+    v: &mut [f64],
+    rel_tol: f64,
+    j: usize,
+) -> Result<Option<bool>> {
+    with_fma(
+        #[inline(always)]
+        || {
+            let original = weighted_norm(roots, v, false);
+            if !original.is_finite() {
+                return Err(invalid_norm(j));
+            }
+            if original == 0.0 {
+                return Ok(None);
+            }
+            let residual = if cols.is_empty() {
+                original
+            } else {
+                if let Some(w) = weights {
+                    project_weighted::<true>(w, cols, v)?;
+                } else {
+                    project_unweighted(cols, v)?;
+                }
+                weighted_norm(roots, v, true)
+            };
+            if !residual.is_finite() {
+                return Err(invalid_norm(j));
+            }
+            if residual <= rel_tol * original {
+                return Ok(None);
+            }
+
+            let mut valid = true;
+            let mut wide = false;
+            for vi in v {
+                let scaled = *vi / residual;
+                valid &= scaled.is_finite() & ((scaled != 0.0) | (*vi == 0.0));
+                wide |= needs_scaling(scaled);
+                *vi = scaled;
+            }
+            if !valid {
+                return Err(invalid_norm(j));
+            }
+            Ok(Some(wide))
+        },
+    )
 }
 
 /// Reusable two-pass weighted Modified Gram-Schmidt (MGS2) orthonormal basis $Q \in \mathbb{R}^{m \times r}$
@@ -426,7 +581,9 @@ pub struct WeightedMgsBasis {
     kept_columns: Vec<usize>,
     /// Select exponent-aware arithmetic when unscaled products are unsafe.
     wide: bool,
-    /// For rank one retain the original ray in the column scratch buffer.
+    /// Retain the serial dot order for sensitive inactive or low-weight rows.
+    serial: bool,
+    /// For rank one retain the original ray.
     /// Rounding a unit vector first can change the direction of the projection.
     direction: Option<Vec<f64>>,
     scratch: Option<ProjectionScratch>,
@@ -451,12 +608,25 @@ impl WeightedMgsBasis {
     /// a nonzero retained basis component outside the representable range.
     pub fn build(x: MatRef<'_, f64>, weights: Option<&[f64]>, rel_tol: f64) -> Result<Self> {
         validate_non_empty_mat(x)?;
-        validate_finite_mat_named("x", x)?;
+        // A packed range scan validates all entries, including columns
+        // after the numerical rank limit. Fall back to canonical diagnostics
+        // on a miss or for strided views that can contain arbitrary padding.
+        let check_columns = x
+            .try_as_row_major_slice()
+            .or_else(|| x.try_as_col_major_slice())
+            .is_none_or(extreme);
+        if check_columns {
+            validate_finite_mat_named("x", x)?;
+        }
         validate_tolerance("rel_tol", rel_tol)?;
 
         let m = x.nrows();
         let k = x.ncols();
-        if let Some(w) = weights {
+        // Use the eventual weights allocation for sqrt(w) during construction.
+        let mut storage = Vec::new();
+        let mut active = m;
+        let mut wide = rel_tol <= f64::EPSILON;
+        let roots = if let Some(w) = weights {
             if w.len() != m {
                 return Err(Error::DimensionMismatch {
                     context: "WeightedMgsBasis::build weights length".to_owned(),
@@ -464,138 +634,111 @@ impl WeightedMgsBasis {
                     actual: w.len(),
                 });
             }
-            validate_finite_slice_named("weights", w)?;
-            for (idx, &wi) in w.iter().enumerate() {
-                if wi < 0.0 {
-                    return Err(Error::InvalidInput {
-                        detail: format!(
-                            "WeightedMgsBasis::build requires non-negative weights, got {wi} at index {idx}"
-                        ),
-                    });
-                }
-            }
-        }
-
-        let active = weights.map_or(m, |w| w.iter().filter(|&&wi| wi > 0.0).count());
-        let max_rank = active.min(k);
-        let mut wide = weights.is_some_and(extreme) || rel_tol <= f64::EPSILON;
-        let mut first = None;
-        let mut cols_q = Vec::new();
-        let mut kept_columns = Vec::new();
-        let mut v = Vec::new();
-        reserve(&mut cols_q, max_rank)?;
-        reserve(&mut kept_columns, max_rank)?;
-        resize(&mut v, m, 0.0)?;
-
-        for j in 0..k {
-            if cols_q.len() == max_rank || rel_tol >= 1.0 {
-                break;
-            }
-            for (i, dst) in v.iter_mut().enumerate() {
-                *dst = x[(i, j)];
-            }
-            if wide || extreme(&v) {
-                if first.is_none() && !cols_q.is_empty() {
-                    let mut ray = Vec::new();
-                    reserve(&mut ray, m)?;
-                    ray.extend((0..m).map(|i| x[(i, kept_columns[0])]));
-                    first = Some(ray);
-                }
-                if let Some(q) = wide_build(weights, &v, &cols_q, first.as_deref(), rel_tol)? {
-                    wide = true;
-                    cols_q.push(q);
-                    kept_columns.push(j);
-                }
-                continue;
-            }
-            let orig_norm = weighted_l2_norm(weights, &v);
-            if !orig_norm.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("WeightedMgsBasis::build column {j} norm became non-finite"),
-                });
-            }
-            if orig_norm == 0.0 {
-                continue;
-            }
-
-            // Two-pass weighted Modified Gram-Schmidt for machine-precision W-orthogonality.
-            for _pass in 0..2 {
-                for q_l in &cols_q {
-                    let alpha = weighted_dot(weights, q_l, &v)?;
-                    if !alpha.is_finite() {
-                        return Err(Error::NumericalInstability {
+            let unusual = with_fma(
+                #[inline(always)]
+                || {
+                    w.iter()
+                        .fold(false, |any, &wi| any | (wi < 0.0) | needs_scaling(wi))
+                },
+            );
+            if unusual {
+                validate_finite_slice_named("weights", w)?;
+                for (idx, &wi) in w.iter().enumerate() {
+                    if wi < 0.0 {
+                        return Err(Error::InvalidInput {
                             detail: format!(
-                                "WeightedMgsBasis::build projection coefficient became non-finite on column {j}"
+                                "WeightedMgsBasis::build requires non-negative weights, got {wi} at index {idx}"
                             ),
                         });
                     }
-                    if alpha != 0.0 {
-                        axpy(-alpha, q_l, &mut v)?;
-                    }
                 }
+                wide = true;
             }
-
-            let res_norm = if cols_q.is_empty() {
-                orig_norm
-            } else {
-                weighted_l2_norm(weights, &v)
-            };
-            if !res_norm.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "WeightedMgsBasis::build residual norm became non-finite on column {j}"
-                    ),
-                });
-            }
-            if res_norm == 0.0 || res_norm <= rel_tol * orig_norm {
-                continue;
-            }
-
-            let mut q_new = Vec::new();
-            reserve(&mut q_new, m)?;
-            for &vi in &v {
-                let scaled = vi / res_norm;
-                if !scaled.is_finite() || (scaled == 0.0 && vi != 0.0) {
-                    return Err(Error::NumericalInstability {
-                        detail: format!(
-                            "WeightedMgsBasis::build normalization became non-finite on column {j}"
-                        ),
-                    });
-                }
-                q_new.push(scaled);
-            }
-            wide |= extreme(&q_new);
-            cols_q.push(q_new);
-            kept_columns.push(j);
-        }
-
-        let rank = cols_q.len();
-        let mut basis = Mat::<f64>::try_zeros(m, rank)?;
-        let flat = basis
-            .try_as_col_major_slice_mut()
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "internal WeightedMgsBasis is not column-major".to_owned(),
-            })?;
-        for (dest, col) in flat.chunks_exact_mut(m).zip(cols_q) {
-            dest.copy_from_slice(&col);
-        }
-        let weights = if let Some(w) = weights {
-            let mut copy = Vec::new();
-            reserve(&mut copy, m)?;
-            copy.extend_from_slice(w);
-            Some(copy)
+            reserve(&mut storage, m)?;
+            storage.extend(w.iter().map(|wi| wi.sqrt()));
+            active = w.iter().filter(|&&wi| wi > 0.0).count();
+            Some(storage.as_slice())
         } else {
             None
         };
+        let max_rank = active.min(k);
+        let mut first = None;
+        let mut cols_q = Vec::new();
+        let mut kept_columns = Vec::new();
+        // Small panels fit in one allocation. Grow larger factors only as
+        // rank increases, so a low-rank input need not allocate a dense copy.
+        let initial = max_rank.min((8192 / m).max(1));
+        reserve(&mut cols_q, m * initial)?;
+        reserve(&mut kept_columns, max_rank)?;
+        let ray = |j| -> Result<Vec<f64>> {
+            let mut col = Vec::new();
+            reserve(&mut col, m)?;
+            col.extend((0..m).map(|i| x[(i, j)]));
+            Ok(col)
+        };
 
-        let direction = (rank == 1).then(|| {
-            if k != 1 {
-                for (i, dst) in v.iter_mut().enumerate() {
-                    *dst = x[(i, kept_columns[0])];
-                }
+        for j in 0..k {
+            if kept_columns.len() == max_rank || rel_tol >= 1.0 {
+                break;
             }
-            v
+            let start = cols_q.len();
+            cols_q.try_reserve(m).map_err(|_| Error::AllocationFailed {
+                bytes: (start + m).saturating_mul(size_of::<f64>()),
+                align: align_of::<f64>(),
+            })?;
+            cols_q.extend((0..m).map(|i| x[(i, j)]));
+            let (cols, v) = cols_q.split_at_mut(start);
+            if wide || (check_columns && extreme(v)) {
+                if first.is_none() && !cols.is_empty() {
+                    first = Some(ray(kept_columns[0])?);
+                }
+                if wide_build(weights, v, cols, first.as_deref(), rel_tol)? {
+                    wide = true;
+                    kept_columns.push(j);
+                } else {
+                    cols_q.truncate(start);
+                }
+                continue;
+            }
+            if let Some(leaves_range) = factor_column(weights, roots, cols, v, rel_tol, j)? {
+                wide |= leaves_range;
+                kept_columns.push(j);
+            } else {
+                cols_q.truncate(start);
+            }
+        }
+
+        let rank = kept_columns.len();
+        // sqrt(sum(w)) * ||Q[i,:]|| bounds the gain from a unit
+        // infinity-norm target to its fitted value on row i. Use a cheap
+        // upper estimate and retain the serial order above six bits of gain.
+        let serial = !wide
+            && rank != 0
+            && weights.is_some_and(|w| {
+                let gain = rank as f64 * w.iter().sum::<f64>();
+                with_fma(
+                    #[inline(always)]
+                    || {
+                        cols_q
+                            .iter()
+                            .fold(false, |flag, &v| flag | (v * v * gain > 4096.0))
+                    },
+                )
+            });
+        let basis = Mat::from_col_major_vec(cols_q, m, rank)?;
+        let weights = weights.map(|w| {
+            storage.copy_from_slice(w);
+            storage
         });
+
+        let direction = if rank == 1 {
+            Some(match first {
+                Some(v) => v,
+                None => ray(kept_columns[0])?,
+            })
+        } else {
+            None
+        };
         let scratch = if m > LOCAL && rank > 1 && rank < m {
             Some(ProjectionScratch::new(m)?)
         } else {
@@ -604,6 +747,7 @@ impl WeightedMgsBasis {
         Ok(Self {
             scratch,
             wide,
+            serial,
             direction,
             basis,
             weights,
@@ -666,57 +810,82 @@ impl WeightedMgsBasis {
                 actual: y.len(),
             });
         }
-        // The range test includes the exponent shared by infinities and NaNs.
-        let wide = self.wide || extreme(y);
-        if wide {
-            validate_finite_slice_named("y", y)?;
-        }
+        self.project_checked(None, y)
+    }
+
+    fn project_checked(&self, src: Option<&[f64]>, y: &mut [f64]) -> Result<()> {
+        let m = y.len();
         let r = self.rank();
+        let q_flat = self.basis().as_storage_slice();
+        let weights = self.weights.as_deref();
+        let wide = if self.wide {
+            true
+        } else if !self.serial
+            && let Some(w) = weights
+        {
+            // Up to eight full four-lane blocks. The generic loop uses
+            // exactly the same reductions, including on odd-length tails.
+            let done = with_fma(
+                #[inline(always)]
+                || match y.len() {
+                    4 => project_short::<4>(w, q_flat, src, y),
+                    8 => project_short::<8>(w, q_flat, src, y),
+                    12 => project_short::<12>(w, q_flat, src, y),
+                    16 => project_short::<16>(w, q_flat, src, y),
+                    20 => project_short::<20>(w, q_flat, src, y),
+                    24 => project_short::<24>(w, q_flat, src, y),
+                    28 => project_short::<28>(w, q_flat, src, y),
+                    32 => project_short::<32>(w, q_flat, src, y),
+                    _ => {
+                        if outside(src.unwrap_or(y)) {
+                            return Ok(false);
+                        }
+                        if let Some(src) = src {
+                            y.copy_from_slice(src);
+                        }
+                        project_weighted::<false>(w, q_flat, y)?;
+                        check_residuals(y)?;
+                        Ok(true)
+                    }
+                },
+            )?;
+            if done {
+                return Ok(());
+            }
+            true
+        } else {
+            extreme(src.unwrap_or(y))
+        };
+        if wide {
+            validate_finite_slice_named("y", src.unwrap_or(y))?;
+        }
+        if let Some(src) = src {
+            y.copy_from_slice(src);
+        }
         if r == 0 {
             return Ok(());
         }
-
-        let q_flat = self
-            .basis
-            .try_as_col_major_slice()
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "internal WeightedMgsBasis is not column-major".to_owned(),
-            })?;
-        let w = self.weights.as_deref();
-        if wide {
-            if r == m {
-                y.fill(0.0);
-                return Ok(());
+        if !wide {
+            if let Some(w) = weights {
+                with_fma(
+                    #[inline(always)]
+                    || project_weighted::<true>(w, q_flat, y),
+                )?;
+            } else {
+                project_unweighted(q_flat, y)?;
             }
-            return wide_project(
-                w,
-                self.direction.as_deref().unwrap_or(q_flat),
-                y,
-                self.scratch.as_ref(),
-            );
+            return check_residuals(y);
         }
-
-        for _pass in 0..2 {
-            for l in 0..r {
-                let q_l = &q_flat[l * m..(l + 1) * m];
-                let alpha = weighted_dot(w, q_l, y)?;
-                if !alpha.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "WeightedMgsBasis projection coefficient became non-finite"
-                            .to_owned(),
-                    });
-                }
-                if alpha != 0.0 {
-                    axpy(-alpha, q_l, y)?;
-                }
-            }
+        if r == m {
+            y.fill(0.0);
+            return Ok(());
         }
-        if !y.iter().fold(true, |ok, v| ok & v.is_finite()) {
-            return Err(Error::NumericalInstability {
-                detail: "WeightedMgsBasis projection produced non-finite residuals".to_owned(),
-            });
-        }
-        Ok(())
+        wide_project(
+            weights,
+            self.direction.as_deref().unwrap_or(q_flat),
+            y,
+            self.scratch.as_ref(),
+        )
     }
 
     /// Copy `y` into `out` and project onto the $W$-orthogonal complement with strictly `0` heap
@@ -742,9 +911,7 @@ impl WeightedMgsBasis {
                 actual: out.len(),
             });
         }
-        validate_finite_slice_named("y", y)?;
-        out.copy_from_slice(y);
-        self.project_residual_in_place(out)
+        self.project_checked(Some(y), out)
     }
 
     /// Project `y` onto the $W$-orthogonal complement of [`Self::basis`], returning a newly
@@ -911,6 +1078,93 @@ mod tests {
             for (tol, rank) in [(p(-39), 1), (p(-41), 2)] {
                 let b = WeightedMgsBasis::build(a.as_ref(), Some(&[p(exp); 3]), tol).unwrap();
                 assert_eq!(b.rank(), rank);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_weighted_panels_cover_vector_tails_and_strided_padding() {
+        for m in [7, 8, 11, 12, 15, 16, 17, 20, 24, 28, 31, 32, 33, 129, 513] {
+            // The NaNs in physical padding are not matrix entries.
+            let mut data = vec![f64::NAN; 6 * m];
+            let mut w = vec![0.0; m];
+            let mut y = vec![0.0; m];
+            for i in 0..m {
+                let u = i as f64 / m as f64;
+                data[i * 6..i * 6 + 4].copy_from_slice(&[1.0, u, 2.0 * u, u * u]);
+                w[i] = (i % 5) as f64 / 4.0;
+                y[i] = ((i * 17 + 3) % 23) as f64 / 13.0 - 1.0;
+            }
+            let a = super::MatRef::from_strided_slice(&data, m, 4, 6, 1).unwrap();
+            let basis = WeightedMgsBasis::build(a, Some(&w), 1e-10).unwrap();
+            assert_eq!(basis.kept_columns(), &[0, 1, 3]);
+            let mut out = vec![42.0; m + 2];
+            basis.project_residual_into(&y, &mut out[1..m + 1]).unwrap();
+            assert_eq!((out[0], out[m + 1]), (42.0, 42.0));
+            let mut projected = y.clone();
+            basis.project_residual_in_place(&mut projected).unwrap();
+            assert_eq!(projected, &out[1..m + 1]);
+            // Independent serial reconstruction, including the inactive rows.
+            let mut fit = vec![0.0; m];
+            for q in basis.basis().as_storage_slice().chunks_exact(m) {
+                let dot = |x: &[f64]| (0..m).map(|i| w[i] * q[i] * x[i]).sum::<f64>();
+                let coefficient = dot(&y);
+                assert!(dot(&projected).abs() < 1e-12);
+                for i in 0..m {
+                    fit[i] += coefficient * q[i];
+                }
+            }
+            for i in 0..m {
+                assert!((projected[i] + fit[i] - y[i]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn large_inactive_row_retains_serial_fma_order() {
+        let w = [0.0, 1.0, 0.25, 1.0, 0.75, 0.5, 0.25, 1.0];
+        let b = build(&[p(36), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], &w).unwrap();
+        let y = [2.0, 0.2, -4.0, 0.1, 0.5, 0.25, -0.5, 1.0];
+        let mut expected = y;
+        let q = b.basis().as_storage_slice();
+        for _ in 0..2 {
+            let mut s = 0.0;
+            for i in 0..8 {
+                s = (w[i] * q[i]).mul_add(expected[i], s);
+            }
+            for i in 0..8 {
+                expected[i] = (-s).mul_add(q[i], expected[i]);
+            }
+        }
+        let mut got = y;
+        b.project_residual_in_place(&mut got).unwrap();
+        assert_eq!(got.map(f64::to_bits), expected.map(f64::to_bits));
+    }
+
+    #[test]
+    fn range_screen_preserves_diagnostics_and_output_on_invalid_input() {
+        let a = Mat::from_row_major_slice(&[1.0, f64::NAN, f64::INFINITY, 1.0], 2, 2).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build(a.as_ref(), None, 1e-9),
+            Err(Error::NonFiniteInput { name, index:1 }) if name == "x"
+        ));
+        assert!(matches!(
+            build(&[1.0; 4], &[1.0, -1.0, f64::NAN, 0.0]),
+            Err(Error::NonFiniteInput { name, index:2 }) if name == "weights"
+        ));
+        assert!(matches!(
+            build(&[1.0; 4], &[1.0, -1.0, 0.0, 0.0]),
+            Err(Error::InvalidInput { .. })
+        ));
+        for w in [[0.0; 4], [1.0; 4]] {
+            let b = build(&[1.0; 4], &w).unwrap();
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut out = [42.0; 4];
+                assert!(matches!(
+                    b.project_residual_into(&[0.0, bad, 2.0, f64::NAN], &mut out),
+                    Err(Error::NonFiniteInput { name, index:1 }) if name == "y"
+                ));
+                assert_eq!(out, [42.0; 4]);
             }
         }
     }
