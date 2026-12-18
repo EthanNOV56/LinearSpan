@@ -233,6 +233,28 @@ impl<'a> WorkspaceFrame<'a> {
         }
     }
 
+    /// Split a frame into disjoint aligned frames. The first frame has
+    /// `bytes` bytes of capacity rounded up to a whole cache line. Blocked
+    /// LU for StatOxide uses one frame per independent triangular solve
+    /// and Schur update.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if `bytes` overflows when rounded
+    /// up, or exceeds [`Self::remaining_bytes`].
+    #[inline]
+    pub fn try_split_bytes(self, bytes: usize) -> Result<(Self, Self)> {
+        let count = blocks_for_bytes(bytes)?;
+        let (head, tail) =
+            self.blocks
+                .split_at_mut_checked(count)
+                .ok_or(Error::AllocationFailed {
+                    bytes: count * CACHE_LINE_BYTES,
+                    align: CACHE_LINE_BYTES,
+                })?;
+        Ok((Self { blocks: head }, Self { blocks: tail }))
+    }
+
     /// Splits off a 64-byte aligned mutable slice of `len` elements of `T` and returns
     /// `(slice, remaining_frame)`.
     ///
@@ -390,5 +412,29 @@ mod tests {
             Workspace::bytes_for::<f64>(usize::MAX),
             Err(Error::AllocationFailed { align: 64, .. })
         ));
+    }
+
+    #[test]
+    fn split_frames_remain_disjoint_aligned_and_checked() {
+        let mut workspace = Workspace::with_capacity_bytes(192).unwrap();
+        let (empty, rest) = workspace.scope().try_split_bytes(0).unwrap();
+        assert_eq!(empty.remaining_bytes(), 0);
+        let (left, right) = rest.try_split_bytes(65).unwrap();
+        assert_eq!(left.remaining_bytes(), 128);
+        assert_eq!(right.remaining_bytes(), 64);
+        let (x, _) = left.try_alloc::<f64>(16).unwrap();
+        let (y, _) = right.try_alloc::<f64>(8).unwrap();
+        x.fill(2.0);
+        y.fill(3.0);
+        assert_eq!(x.as_ptr() as usize % 64, 0);
+        assert_eq!(y.as_ptr() as usize % 64, 0);
+        assert_eq!(x, &[2.0; 16]);
+        assert_eq!(y, &[3.0; 8]);
+        for bytes in [193, usize::MAX] {
+            assert!(matches!(
+                workspace.scope().try_split_bytes(bytes),
+                Err(Error::AllocationFailed { .. })
+            ));
+        }
     }
 }

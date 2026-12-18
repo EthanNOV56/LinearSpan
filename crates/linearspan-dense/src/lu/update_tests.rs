@@ -1,0 +1,113 @@
+#[cfg(not(miri))]
+use linearspan_core::{Error, MatMut, Workspace};
+use linearspan_core::{Mat, Par};
+
+#[cfg(not(miri))]
+use super::update::update_trailing;
+use super::{LU_NB, Lu};
+
+#[test]
+fn grouped_updates_reproduce_fused_pivots_and_signed_zero() {
+    // Keep every solved coefficient in the first group nonzero. A
+    // separately rounded first product here would lose exactly 2^-54.
+    let n = 2 * LU_NB + 19;
+    let mut a = Mat::from_fn(n, n, |i, j| {
+        if i == j {
+            1.0
+        } else if i < 12 && (12..LU_NB).contains(&j) {
+            0.125
+        } else {
+            0.0
+        }
+    });
+    let delta = 2.0_f64.powi(-27);
+    a[(1, 0)] = 1.0 - delta;
+    a[(0, LU_NB - 1)] = 1.0 + delta;
+    a[(1, LU_NB - 1)] = 1.0 + f64::EPSILON;
+    let lu = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+    assert_eq!(lu.factors()[(1, LU_NB - 1)], f64::EPSILON + delta * delta);
+
+    let mut a = Mat::<f64>::identity(n, n);
+    a[(2, LU_NB - 2)] = -0.0;
+    let lu = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+    assert_eq!(lu.factors()[(2, LU_NB - 2)].to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+#[cfg(not(miri))]
+fn parallel_columns_preserve_permutation_factors_and_padding() {
+    let n = 5 * LU_NB + 19;
+    let a = Mat::from_fn(n, n, |i, j| {
+        let x = ((i * 31 + j * 71 + i * j) % 97) as f64 - 48.0;
+        if (i + 103) % n == j { 15.0 } else { x / 1024.0 }
+    });
+    let lu = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+    let mut data = vec![f64::NAN; (n + 1) * n];
+    let mut perm = vec![0; n];
+    let mut ws = Workspace::new();
+    for t in [2, 3, 4, usize::MAX] {
+        let mut out = MatMut::from_strided_slice_mut(&mut data, n, n, 1, n + 1).unwrap();
+        out.copy_from(a.as_ref()).unwrap();
+        let sign =
+            Lu::factor_in_place(out.reborrow_mut(), &mut perm, Par::Threads(t), &mut ws).unwrap();
+        assert_eq!(sign, lu.parity_sign());
+        assert_eq!(perm, lu.row_permutation());
+        for j in 0..n {
+            for i in 0..n {
+                assert_eq!(out[(i, j)].to_bits(), lu.factors()[(i, j)].to_bits());
+            }
+        }
+        assert!(data.chunks_exact(n + 1).all(|col| col[n].is_nan()));
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn slab_failure_order_and_offsets_match_full_width() {
+    let rem = 211;
+    let n = LU_NB + rem;
+    let mut a = Mat::<f64>::identity(n, n);
+    a[(LU_NB + 3, LU_NB + 155)] = f64::INFINITY;
+    a[(LU_NB, n - 1)] = f64::NAN;
+    for with_solve_overflow in [false, true] {
+        if with_solve_overflow {
+            a[(1, 0)] = -1.0;
+            a[(0, n - 1)] = f64::MAX;
+            a[(1, n - 1)] = f64::MAX;
+        }
+        let mut reference = a.clone();
+        let expected = update_trailing(reference.as_mut(), LU_NB, Par::Seq, &mut Workspace::new());
+        if with_solve_overflow {
+            assert!(matches!(expected, Err(Error::NumericalInstability { .. })));
+        } else {
+            assert_eq!(
+                expected,
+                Err(Error::NonFiniteInput {
+                    name: "c".to_owned(),
+                    index: 155 * rem + 3
+                })
+            );
+        }
+        for t in [2, 3, 4] {
+            let mut work = a.clone();
+            let actual =
+                update_trailing(work.as_mut(), LU_NB, Par::Threads(t), &mut Workspace::new());
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn overflowing_upper_entry_precedes_later_zero_pivot() {
+    let n = LU_NB + 31;
+    let mut a = Mat::<f64>::identity(n, n);
+    a[(1, 0)] = -1.0;
+    a[(0, LU_NB - 1)] = f64::MAX;
+    a[(1, LU_NB - 1)] = f64::MAX;
+    a[(2, 2)] = 0.0;
+    assert!(matches!(
+        Lu::factor_with_par(a.as_ref(), Par::Seq),
+        Err(linearspan_core::Error::NumericalInstability { detail })
+            if detail == "LU produced non-finite U entry in row 1"
+    ));
+}

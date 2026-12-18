@@ -1,8 +1,8 @@
 //! Blocked right-looking partial-pivoting LU factorization ($P A = L U$) and exact
 //! power-of-two row/column equilibrated LU ([`EquilibratedLu`]).
 //!
-//! - Solves each trailing block row with [`linearspan_blas::gemv_into`] and reuses it for
-//!   a single full-width GEMM per panel (`nb = 48`, compact under Miri).
+//! - Each column slab solves its trailing block row with [`linearspan_blas::gemv_into`]
+//!   then updates its Schur complement with GEMM (`nb = 48`, compact under Miri).
 //! - Guards singularity via $\min_i |U_{ii}| \le n \varepsilon_{\text{mach}} \max_i |U_{ii}|$,
 //!   failing closed with [`Error::SingularMatrix`].
 //! - Tracks exact permutation cycle parity and computes overflow-safe `(sign, log_abs_det)`
@@ -12,10 +12,8 @@
 //!   rows and columns simultaneously span `1e-300..1e300`.
 
 use linearspan_blas::{
-    axpy,
-    blas3::{gemm_into_with_frame, gemm_workspace_bytes},
-    gemm_into, gemv_into, transpose_tile_col_to_row, trsm_unit_lower_left_in_place,
-    trsm_upper_left_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
+    axpy, trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsv_unit_lower_in_place,
+    trsv_upper_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
@@ -26,6 +24,12 @@ use linearspan_core::{
 use crate::{
     centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat,
 };
+
+mod update;
+#[cfg(test)]
+mod update_tests;
+
+use update::{panel_width, update_group, update_trailing};
 
 /// Panel block size for right-looking blocked BLAS-3 LU (compact under Miri).
 #[cfg(not(miri))]
@@ -52,82 +56,10 @@ fn swap_rows_in_cols(
     }
 }
 
-/// Solve L11 U12 = A12 one whole row at a time. Each GEMV uses previously
-/// solved, contiguous rows of the staged U12, including on padded inputs.
-fn solve_panel_rows(a: MatRef<'_, f64>, kb: usize, u: &mut [f64]) -> Result<()> {
-    let rem = a.ncols() - kb;
-    let a12 = a.submatrix(0, kb, kb, rem)?;
-    transpose_tile_col_to_row(a12, MatMut::from_row_major_slice_mut(u, kb, rem)?)?;
-    let mut coeffs = [0.0; LU_NB];
-    for i in 1..kb {
-        let (prior, rest) = u.split_at_mut(i * rem);
-        let left = MatRef::from_col_major_slice(prior, rem, i)?;
-        for (p, slot) in coeffs[..i].iter_mut().enumerate() {
-            *slot = a[(i, p)];
-        }
-        gemv_into(1.0, &mut rest[..rem], -1.0, left, &coeffs[..i])?;
+fn column_error() -> Error {
+    Error::InvalidInput {
+        detail: "LU expected contiguous panel column".to_owned(),
     }
-    if u.iter().any(|v| !v.is_finite()) {
-        return Err(Error::NumericalInstability {
-            detail: "LU produced non-finite trailing panel entries".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-/// Store U12 and compute the entire Schur complement with a single GEMM.
-/// A column split gives disjoint L21 and A22 views. Other strides need a
-/// second staged operand because those two views share a storage span.
-fn update_panel(
-    mut a: MatMut<'_, f64>,
-    kb: usize,
-    buf: &mut [f64],
-    gemm: impl FnOnce(MatMut<'_, f64>, MatRef<'_, f64>, MatRef<'_, f64>) -> Result<()>,
-) -> Result<()> {
-    let rem = a.nrows() - kb;
-    let (u, l) = buf.split_at_mut(kb * rem);
-    solve_panel_rows(a.as_ref(), kb, u)?;
-    let u12 = MatRef::from_row_major_slice(u, kb, rem)?;
-    a.reborrow_mut()
-        .submatrix_mut(0, kb, kb, rem)?
-        .copy_from(u12)?;
-    let bottom = a.subrows_mut(kb, rem)?;
-    if bottom.is_col_major() {
-        let (l21, a22) = bottom.split_at_col_mut(kb)?;
-        gemm(a22, l21.as_ref(), u12)
-    } else {
-        let mut l21 = MatMut::from_col_major_slice_mut(l, rem, kb)?;
-        l21.copy_from(bottom.as_ref().subcols(0, kb)?)?;
-        gemm(bottom.subcols_mut(kb, rem)?, l21.as_ref(), u12)
-    }
-}
-
-fn update_trailing(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspace) -> Result<()> {
-    let rem = a.nrows() - kb;
-    let copies = if a.is_col_major() { 1 } else { 2 };
-    let len = rem
-        .checked_mul(kb * copies)
-        .ok_or(Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        })?;
-    // Small tails need no workspace beyond GEMM's own scratch.
-    if rem <= LU_NB {
-        let mut tile = [0.0; 2 * LU_NB * LU_NB];
-        return update_panel(a, kb, &mut tile[..len], |out, left, right| {
-            gemm_into(1.0, out, -1.0, left, right, par, ws)
-        });
-    }
-    let bytes = Workspace::bytes_for::<f64>(len)?
-        .checked_add(gemm_workspace_bytes(rem, rem, kb, par)?)
-        .ok_or(Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        })?;
-    let (buf, frame) = ws.try_scope(bytes)?.try_alloc::<f64>(len)?;
-    update_panel(a, kb, buf, |out, left, right| {
-        gemm_into_with_frame(1.0, out, -1.0, left, right, par, frame)
-    })
 }
 
 /// Absolute binary64 bits preserve magnitude ordering for all finite entries
@@ -166,6 +98,79 @@ fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
     Ok(row)
 }
 
+/// Apply panel pivots in their original order. On column-major inputs
+/// replay the nontrivial swaps within one contiguous column at a time.
+fn apply_pivots(a: &mut MatMut<'_, f64>, k: usize, pivots: &[usize]) -> Result<()> {
+    let n = a.nrows();
+    let end = k + pivots.len();
+    let mut swaps = [(0, 0); LU_NB];
+    let mut count = 0;
+    for (j, &row) in pivots.iter().enumerate() {
+        if k + j != row {
+            swaps[count] = (k + j, row);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if a.is_col_major() {
+        for c in (0..k).chain(end..n) {
+            let col = a.col_slice_mut(0, c, n).ok_or_else(column_error)?;
+            for &(i, j) in &swaps[..count] {
+                col.swap(i, j);
+            }
+        }
+    } else {
+        for &(i, j) in &swaps[..count] {
+            swap_rows_in_cols(a, i, j, 0, k);
+            swap_rows_in_cols(a, i, j, end, n);
+        }
+    }
+    Ok(())
+}
+
+fn nonfinite_upper(col: usize) -> Error {
+    Error::NumericalInstability {
+        detail: format!("LU produced non-finite U entry in row {col}"),
+    }
+}
+
+/// For two or more four-column strips, GER amortizes the coefficient
+/// gather and reads the pivot column once per strip. Shorter tails
+/// use individual AXPYs. Both skip zero upper entries and apply one FMA.
+#[inline]
+fn eliminate_columns(
+    mut right: MatMut<'_, f64>,
+    col: usize,
+    count: usize,
+    multipliers: &[f64],
+) -> Result<()> {
+    if count >= 8 {
+        let mut upper = [0.0; LU_NB];
+        let coeffs = &mut upper[..count];
+        for (c, value) in coeffs.iter_mut().enumerate() {
+            *value = right[(col, c)];
+        }
+        if !coeffs.iter().fold(true, |ok, v| ok & v.is_finite()) {
+            return Err(nonfinite_upper(col));
+        }
+        let trailing = right.submatrix_mut(col + 1, 0, multipliers.len(), count)?;
+        return linearspan_blas::ger_into(-1.0, multipliers, coeffs, trailing);
+    }
+    for c in 0..count {
+        let target = right
+            .col_slice_mut(col, c, multipliers.len() + 1)
+            .ok_or_else(column_error)?;
+        let entry = target[0];
+        if !entry.is_finite() {
+            return Err(nonfinite_upper(col));
+        }
+        axpy(-entry, multipliers, &mut target[1..])?;
+    }
+    Ok(())
+}
+
 /// Factor an `(n - k) x kb` panel with partial row pivoting. The chosen pivot
 /// has maximal finite magnitude, so each multiplier has magnitude at most one.
 /// Direct division also supports subnormal pivots with infinite reciprocals.
@@ -179,64 +184,61 @@ fn lu_panel_factor(
 ) -> Result<()> {
     let n = a.nrows();
     let panel_end = k + kb;
-    for (j, piv_slot) in local_piv.iter_mut().enumerate() {
-        let col = k + j;
-        let piv_row = pivot_row(a.as_ref(), col)?;
-        *piv_slot = piv_row;
-        if piv_row != col {
-            swap_rows_in_cols(a, col, piv_row, k, panel_end);
-            row_perm.swap(col, piv_row);
-            *parity_sign = -*parity_sign;
-        }
+    let block = panel_width(a.as_ref(), k, kb);
+    let mut first = k;
+    for group in local_piv.chunks_mut(block) {
+        let end = first + group.len();
+        for (j, piv_slot) in group.iter_mut().enumerate() {
+            let col = first + j;
+            let piv_row = pivot_row(a.as_ref(), col)?;
+            *piv_slot = piv_row;
+            if piv_row != col {
+                swap_rows_in_cols(a, col, piv_row, k, panel_end);
+                row_perm.swap(col, piv_row);
+                *parity_sign = -*parity_sign;
+            }
 
-        let u_kk = a[(col, col)];
-        let next = col + 1;
-        if next == n {
-            continue;
-        }
-        if a.is_col_major() {
-            let (mut left, mut right) = a.reborrow_mut().split_at_col_mut(next)?;
-            let l_tail =
-                left.col_slice_mut(next, col, n - next)
-                    .ok_or_else(|| Error::InvalidInput {
-                        detail: "LU expected contiguous pivot column".to_owned(),
-                    })?;
-            for v in l_tail.iter_mut() {
-                *v /= u_kk;
+            let u_kk = a[(col, col)];
+            let next = col + 1;
+            if next == n {
+                continue;
             }
-            for c in 0..(panel_end - next) {
-                let target =
-                    right
-                        .col_slice_mut(col, c, n - col)
+            if a.is_col_major() {
+                let (mut left, right) = a.reborrow_mut().split_at_col_mut(next)?;
+                let l_tail =
+                    left.col_slice_mut(next, col, n - next)
                         .ok_or_else(|| Error::InvalidInput {
-                            detail: "LU expected contiguous panel column".to_owned(),
+                            detail: "LU expected contiguous pivot column".to_owned(),
                         })?;
-                let u_kc = target[0];
-                if !u_kc.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!("LU produced non-finite U entry in row {col}"),
-                    });
+                for v in l_tail.iter_mut() {
+                    *v /= u_kk;
                 }
-                axpy(-u_kc, l_tail, &mut target[1..])?;
-            }
-        } else {
-            for c in next..panel_end {
-                if !a[(col, c)].is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!("LU produced non-finite U entry in row {col}"),
-                    });
+                eliminate_columns(right, col, end - next, l_tail)?;
+            } else {
+                for c in next..panel_end {
+                    if !a[(col, c)].is_finite() {
+                        return Err(nonfinite_upper(col));
+                    }
                 }
-            }
-            for i in next..n {
-                let mult = a[(i, col)] / u_kk;
-                a[(i, col)] = mult;
-                if mult != 0.0 {
-                    for c in next..panel_end {
-                        a[(i, c)] = (-mult).mul_add(a[(col, c)], a[(i, c)]);
+                for i in next..n {
+                    let mult = a[(i, col)] / u_kk;
+                    a[(i, col)] = mult;
+                    if mult != 0.0 {
+                        for c in next..panel_end {
+                            a[(i, c)] = (-mult).mul_add(a[(col, c)], a[(i, c)]);
+                        }
                     }
                 }
             }
         }
+        if end < panel_end {
+            let (left, right) = a.reborrow_mut().split_at_col_mut(end)?;
+            update_group(
+                left.as_ref().submatrix(first, first, n - first, block)?,
+                right.submatrix_mut(first, 0, n - first, panel_end - end)?,
+            )?;
+        }
+        first = end;
     }
     Ok(())
 }
@@ -272,15 +274,11 @@ fn lu_factor_in_place_validated(
         )?;
 
         // 2. Apply panel row swaps to columns 0..k and k1..n.
-        for (j, &piv_row) in local_piv[..kb].iter().enumerate() {
-            let r1 = k + j;
-            if piv_row != r1 {
-                swap_rows_in_cols(&mut a, r1, piv_row, 0, k);
-                swap_rows_in_cols(&mut a, r1, piv_row, k1, n);
-            }
+        if kb < n {
+            apply_pivots(&mut a, k, &local_piv[..kb])?;
         }
 
-        // 3. Full-width triangular solve and Schur update.
+        // 3. Triangular solve and Schur update in disjoint column slabs.
         if rem > 0 {
             update_trailing(
                 a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?,
