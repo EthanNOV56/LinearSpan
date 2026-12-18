@@ -164,6 +164,18 @@ fn checked_gemm<'c>(
     }
     #[cfg(not(all(feature = "simd", target_arch = "x86_64", feature = "rayon")))]
     let _ = par;
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    let c = {
+        let mut c = c;
+        if par == linearspan_core::Par::Seq
+            && alpha == 1.
+            && beta == 0.
+            && crate::simd::try_checked_stream(&mut c, a, b)
+        {
+            return Ok(());
+        }
+        c
+    };
     if alpha != 0.0 && a.ncols() != 0 {
         let validate = || {
             validate_active("a", a)?;

@@ -24,6 +24,7 @@ use std::arch::x86_64::{
     _mm256_unpacklo_pd,
 };
 
+use super::stream::StripPanel;
 use super::x86_avx2_direct::{
     commit_col8_avx2, commit_scalar_entry, loadu_pd2, loadu_pd4, prefetch_tile, storeu_pd2,
     storeu_pd4, try_gemm_direct_small_avx2_fma, try_syrk_lower_direct_small_avx2_fma,
@@ -50,7 +51,7 @@ pub(crate) fn has_avx2_fma() -> bool {
 
 /// `12`-YMM register accumulator tile representing an `8 x 6` column-major block of `f64`s.
 #[derive(Clone, Copy)]
-struct Acc8x6 {
+pub(super) struct Acc8x6 {
     c00: __m256d,
     c10: __m256d,
     c01: __m256d,
@@ -88,7 +89,7 @@ impl Acc8x6 {
 
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    fn to_cols(self) -> [[f64; MR]; NR] {
+    pub(super) fn to_cols(self) -> [[f64; MR]; NR] {
         let mut out = [[0.0_f64; MR]; NR];
         let store_col = |dst: &mut [f64; MR], top: __m256d, bot: __m256d| {
             let (chunks, _) = dst.as_chunks_mut::<4>();
@@ -156,6 +157,24 @@ fn accumulate_8x6_packed(mut acc: Acc8x6, pa: &[f64], pb: &[f64]) -> Acc8x6 {
     }
     if let ([a_last], [b_last]) = (a_tail, b_tail) {
         rank1_update_8x6!(acc, a_last, b_last);
+    }
+    acc
+}
+
+/// Read one MR-row block from each column. P groups broadcasts in pairs.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn stream_tile<const P: bool>(
+    a: &[[f64; MR]],
+    step: usize,
+    b: [&[f64]; NR],
+    i: usize,
+) -> Acc8x6 {
+    let [b0, b1, b2, b3, b4, b5] = b;
+    let mut acc = Acc8x6::zero();
+    for (p, col) in a.chunks(step).enumerate() {
+        let left = &col[i];
+        rank1_update_8x6!(acc, left, [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]], P);
     }
     acc
 }
@@ -523,20 +542,13 @@ fn gemm_slab_small_avx2_fma(
     }
 }
 
-/// With 16-row strips, 12 accumulators leave room for three broadcasts and one A vector.
-#[derive(Clone, Copy)]
-struct StripPanel {
-    rows: usize,
-    depth: usize,
-    lda: usize,
-    ldb: usize,
-    ldc: usize,
-    wide: bool,
-    serial: bool,
-}
-
 #[target_feature(enable = "avx2,fma")]
-fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
+fn overwrite_strips<
+    const WIDTH: usize,
+    const PACKED: bool,
+    const ENDS: bool,
+    const SINGLE: bool,
+>(
     a: &[f64],
     b: &[f64],
     c: &mut [f64],
@@ -596,7 +608,7 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
             }
             let dst = j * (ldc / 16) + strip;
             for (slot, &value) in c.as_chunks_mut::<4>().0[dst].iter_mut().zip(result) {
-                let y = if first {
+                let y = if SINGLE || first {
                     value
                 } else {
                     _mm256_fmadd_pd(_mm256_set1_pd(1.), value, loadu_pd4(slot))
@@ -608,7 +620,12 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn overwrite_columns<const PACKED: bool, const ENDS: bool, const STREAM: bool>(
+pub(super) fn overwrite_columns<
+    const PACKED: bool,
+    const ENDS: bool,
+    const STREAM: bool,
+    const TAIL: bool,
+>(
     a: &[f64],
     b: &[f64],
     c: &mut [f64],
@@ -618,7 +635,7 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool, const STREAM: bool>(
 ) {
     // Use 8 x 6 where selected and 16 x 3 for the remaining columns.
     let mut start = 0;
-    if !ENDS && panel.wide {
+    if !TAIL && !ENDS && panel.wide {
         let a = a.as_chunks::<MR>().0;
         for out in c.chunks_exact_mut(NR * panel.ldc) {
             let cols = std::array::from_fn(|j| &b[(start + j) * panel.ldb..][..panel.depth]);
@@ -631,12 +648,7 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool, const STREAM: bool>(
                     let step = panel.lda / MR;
                     // The last active column can end before its padding.
                     let part = &a[..a.len().min(step * panel.depth)];
-                    let [b0, b1, b2, b3, b4, b5] = cols;
-                    let mut acc = Acc8x6::zero();
-                    for (p, col) in part.chunks(step).enumerate() {
-                        rank1_update_8x6!(acc, col[i], [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]]);
-                    }
-                    acc
+                    stream_tile::<false>(part, step, cols, i)
                 } else {
                     accumulate_8x6_columns::<false>(&a[i..], panel.lda / MR, cols)
                 };
@@ -655,9 +667,9 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool, const STREAM: bool>(
         let width = out.len() / panel.ldc;
         let out = &mut out[row..];
         match width {
-            1 => overwrite_strips::<1, PACKED, ENDS>(a, b, out, panel, first),
-            2 => overwrite_strips::<2, PACKED, ENDS>(a, b, out, panel, first),
-            _ => overwrite_strips::<3, PACKED, ENDS>(a, b, out, panel, first),
+            1 => overwrite_strips::<1, PACKED, ENDS, TAIL>(a, b, out, panel, first),
+            2 => overwrite_strips::<2, PACKED, ENDS, TAIL>(a, b, out, panel, first),
+            _ => overwrite_strips::<3, PACKED, ENDS, TAIL>(a, b, out, panel, first),
         }
     }
 }
@@ -712,15 +724,15 @@ fn overwrite_full_rows(
                 let mut row = 0;
                 if ends {
                     let edge = StripPanel { rows: 16, ..panel };
-                    overwrite_columns::<false, true, false>(a, b, out, edge, true, 0);
+                    overwrite_columns::<false, true, false, false>(a, b, out, edge, true, 0);
                     panel.rows -= 16;
                     row = 14;
                 }
                 let a = &a[row..];
                 if count == 1 {
-                    overwrite_columns::<false, false, true>(a, b, out, panel, p0 == 0, row);
+                    overwrite_columns::<false, false, true, false>(a, b, out, panel, p0 == 0, row);
                 } else {
-                    overwrite_columns::<false, false, false>(a, b, out, panel, p0 == 0, row);
+                    overwrite_columns::<false, false, false, false>(a, b, out, panel, p0 == 0, row);
                 }
             }
         });
@@ -741,7 +753,7 @@ fn overwrite_full_rows(
             distribute_columns(c, m, par, count, shape, |out, col, wide| {
                 let b = &b[col * ldb + p0..];
                 let panel = make_panel(rows, depth, wide);
-                overwrite_columns::<true, false, false>(packed, b, out, panel, p0 == 0, row);
+                overwrite_columns::<true, false, false, false>(packed, b, out, panel, p0 == 0, row);
             });
         }
     }
@@ -1070,23 +1082,11 @@ pub(crate) fn gemm_avx2_with_frame(
     par: Par,
     mut frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    gemm_avx2_impl(beta, c, alpha, a, b, par, &mut frame)
+    gemm_avx2(beta, c, alpha, a, b, par, &mut frame)
 }
 
 /// Dispatch entry for `gemm_dispatch` when AVX2+FMA is available at runtime.
 pub(crate) fn gemm_avx2(
-    beta: f64,
-    c: MatMut<'_, f64>,
-    alpha: f64,
-    a: MatRef<'_, f64>,
-    b: MatRef<'_, f64>,
-    par: Par,
-    ws: &mut Workspace,
-) -> Result<()> {
-    gemm_avx2_impl(beta, c, alpha, a, b, par, ws)
-}
-
-fn gemm_avx2_impl(
     beta: f64,
     mut c: MatMut<'_, f64>,
     alpha: f64,
@@ -1746,7 +1746,7 @@ mod tests {
                 // depth. C has exclusive, disjoint columns and guard rows at both
                 // ends. All loads and stores use checked unaligned array references.
                 unsafe {
-                    super::overwrite_columns::<true, false, false>(
+                    super::overwrite_columns::<true, false, false, false>(
                         &packed,
                         right,
                         &mut out,

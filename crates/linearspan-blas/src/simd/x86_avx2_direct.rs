@@ -1,4 +1,4 @@
-//! Small direct GEMM/SYRK kernels, direct Gram and weighted Gram reductions,
+//! Direct GEMM/SYRK kernels, direct Gram and weighted Gram reductions,
 //! and vector loads and stores shared with packed tiles. Gram dispatch checks
 //! AVX2+FMA at runtime before distributing disjoint output slices to workers.
 #![allow(
@@ -237,6 +237,55 @@ fn overwrite_col8(out: &mut [f64; MR], acc: [__m256d; 2]) {
     let (chunks, _) = out.as_chunks_mut::<4>();
     storeu_pd4(&mut chunks[0], acc[0]);
     storeu_pd4(&mut chunks[1], acc[1]);
+}
+
+/// Single-KC serial overwrite, after the common shape and coefficient checks.
+/// Unsupported layouts and nonfinite sums fall back to the usual validators.
+#[inline(never)]
+pub(crate) fn try_checked_stream(
+    c: &mut MatMut<'_, f64>,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> bool {
+    use super::packing::MC;
+    let (left, right) = if c.is_row_major() {
+        (b.transpose(), a.transpose())
+    } else {
+        (a, b)
+    };
+    let (m, n, k) = (left.nrows(), right.ncols(), left.ncols());
+    let (min_dim, min_depth) = if cfg!(miri) { (17, 9) } else { (48, 96) };
+    if m.min(n) < min_dim
+        || m > 2 * MC
+        || n > 2 * MC
+        || !(min_depth..=KC).contains(&k)
+        || !m.is_multiple_of(16)
+        || n / NR < m / MR
+        || !super::x86_avx2::has_avx2_fma()
+    {
+        return false;
+    }
+    let out = if c.is_row_major() {
+        c.try_as_row_major_slice_mut()
+    } else {
+        c.try_as_col_major_slice_mut()
+    };
+    let (Some(c), Some(a), Some(b)) = (
+        out,
+        left.try_as_col_major_slice(),
+        right.try_as_col_major_slice(),
+    ) else {
+        return false;
+    };
+    // On efficiency cores keep the ordinary stream and broadcast order.
+    if !a.as_ptr().addr().is_multiple_of(32) || prefer_tall_tile() {
+        return false;
+    }
+    // SAFETY: AVX2 and FMA are present. Both compact inputs are shared,
+    // C is exclusive and disjoint. Slice indexing checks every access,
+    // vector loads and stores support unaligned arrays, and the bounds
+    // above cap the staging buffer and cover every input row and column.
+    unsafe { super::stream::checked_stream(c, a, b, m, n, k) }
 }
 
 /// Try a complete overwrite before the generic strided dispatch. A failure
@@ -1510,6 +1559,88 @@ mod tests {
                 assert_eq!(g.to_bits(), e.to_bits(), "offset {i}: {g} != {e}");
             }
         }
+    }
+
+    #[test]
+    fn checked_stream_visits_every_strip_before_any_write() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let (m, n, k) = if cfg!(miri) {
+            (32, 29, 13)
+        } else {
+            (112, 101, 193)
+        };
+        let run = |c: &mut [f64], a: &Mat<f64>, b: &Mat<f64>| {
+            let (a, b) = (a.as_ref().as_storage_slice(), b.as_ref().as_storage_slice());
+            // SAFETY: The runtime check above verifies both features. The
+            // compact factors and exclusive output cover the stated extents,
+            // n/6 >= m/8 and n <= 2*MC. Array accesses allow unaligned data.
+            unsafe { crate::simd::stream::checked_stream(c, a, b, m, n, k) }
+        };
+        let mut a = Mat::from_fn(m, k, |i, p| match (i + p) % 13 {
+            0 => -0.,
+            1 => f64::from_bits(3),
+            _ => ((7 * i + p) % 17) as f64 / 8. - 1.,
+        });
+        let mut b = Mat::from_fn(k, n, |p, j| ((19 * p + j) % 31) as f64 / 16. - 1.);
+        let mut c = vec![-3.; m * n + 2];
+        assert!(run(&mut c[1..=m * n], &a, &b));
+        assert_eq!((c[0], c[m * n + 1]), (-3., -3.));
+        for j in 0..n {
+            for i in 0..m {
+                let want = (0..k).fold(0., |sum, p| a[(i, p)].mul_add(b[(p, j)], sum));
+                assert_eq!(c[j * m + i + 1].to_bits(), want.to_bits());
+            }
+        }
+        // A transposed output swaps the two input views. A core can
+        // decline this tile shape, but Miri always takes the wide path.
+        let mut t = Mat::from_fn(m, n, |_, _| f64::NAN);
+        let handled = super::try_checked_stream(
+            &mut t.as_mut().transpose_mut(),
+            b.as_ref().transpose(),
+            a.as_ref().transpose(),
+        );
+        if cfg!(miri) {
+            assert!(handled);
+        }
+        for (slot, expect) in t.as_ref().as_storage_slice().iter().zip(&c[1..=m * n]) {
+            if handled {
+                assert_eq!(slot.to_bits(), expect.to_bits());
+            } else {
+                assert!(slot.is_nan());
+            }
+        }
+        c.fill(-3.);
+        b[(0, 0)] = 0.;
+        for &(i, p) in &[(0, 0), (m - 1, k - 1), (m / 2, k / 2)] {
+            let old = a[(i, p)];
+            a[(i, p)] = f64::INFINITY;
+            assert!(!run(&mut c[1..=m * n], &a, &b));
+            a[(i, p)] = old;
+        }
+        for &(p, j) in &[(0, 0), (k - 1, n - 1), (k / 2, n - 6)] {
+            let old = b[(p, j)];
+            b[(p, j)] = f64::from_bits(0xfff0_0000_0000_0001);
+            assert!(!run(&mut c[1..=m * n], &a, &b));
+            b[(p, j)] = old;
+        }
+        a[(0, 0)] = f64::MAX;
+        b[(0, 0)] = 2.;
+        assert!(!run(&mut c[1..=m * n], &a, &b));
+        assert!(c.iter().all(|&x| x == -3.));
+        let mut out = Mat::zeros(m, n);
+        crate::gemm_into(
+            0.,
+            out.as_mut(),
+            1.,
+            a.as_ref(),
+            b.as_ref(),
+            Par::Seq,
+            &mut Workspace::new(),
+        )
+        .unwrap();
+        assert_eq!(out[(0, 0)], f64::INFINITY);
     }
 
     #[test]
