@@ -6,15 +6,79 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from importlib.util import find_spec
 from pathlib import Path
+import json
 import tempfile
 import unittest
 
 if __package__:
+    from . import check_policy
     from . import benchmark_ecosystem as run, compare_benchmarks as compare, ecosystem_plan as plan
 else:
+    import check_policy
     import benchmark_ecosystem as run
     import compare_benchmarks as compare
     import ecosystem_plan as plan
+
+
+class BenchmarkLicenseTests(unittest.TestCase):
+    libraries = ("linearspan", "linearspan-core", "linearspan-blas",
+                 "linearspan-dense", "linearspan-sparse")
+    exceptions = {"option-ext@=0.2.0": "MPL-2.0",
+                  "webpki-roots@=1.0.12": "CDLA-Permissive-2.0"}
+
+    def test_only_exact_benchmark_exceptions(self):
+        licenses = check_policy.load_config(check_policy.REPO_ROOT / "deny.toml")["licenses"]
+        self.assertCountEqual(licenses["exceptions"], [
+            {"crate": spec, "allow": [license_id]}
+            for spec, license_id in self.exceptions.items()
+        ])
+        self.assertTrue(set(self.exceptions.values()).isdisjoint(licenses["allow"]))
+
+    def check_tree(self, lines, status=0, *, omit=None, publish=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "deny.toml").write_bytes((check_policy.REPO_ROOT / "deny.toml").read_bytes())
+            packages = [{"name": name, "manifest_path": str(root / name / "Cargo.toml")}
+                        for name in (*self.libraries, "linearspan-bench") if name != omit]
+            packages[-1]["publish"] = None if publish else []
+            packages[-1]["dependencies"] = [{"name": spec.split("@")[0]} for spec in self.exceptions]
+            metadata = SimpleNamespace(returncode=0, stdout=json.dumps({"packages": packages}))
+            tree = SimpleNamespace(returncode=status, stdout="\n".join(lines), stderr="tree failed")
+            with patch.object(check_policy, "run_cmd", side_effect=[metadata, tree]) as run_cmd:
+                result = check_policy.check_arch(check_policy.load_config(), root)
+            # Flat output loses edge kinds and target information. Check the query too.
+            self.assertEqual(run_cmd.call_args.args[0], [
+                "cargo", "tree", "--workspace", "--all-features", "--target", "all",
+                "--edges", "normal,build,dev", "--prefix", "none", "--format", "{p}",
+                "--exclude", "linearspan-bench",
+            ])
+            return result
+
+    def test_benchmark_dependencies_stay_isolated(self):
+        result = self.check_tree(self.libraries)
+        self.assertTrue(result.passed, result.findings)
+        for spec in self.exceptions:
+            name, version = spec.split("@=")
+            with self.subTest(package=name):
+                # Only the resolved tree reveals this transitive dependency.
+                result = self.check_tree([*self.libraries, "helper v1.0.0", f"{name} v{version} (*)"])
+                self.assertFalse(result.passed)
+                self.assertIn(f"benchmark-only or forbidden package in publishable tree: {name}",
+                              result.findings)
+
+    def test_failed_or_incomplete_tree_is_rejected(self):
+        self.assertFalse(self.check_tree(self.libraries, status=1).passed)
+        self.assertFalse(self.check_tree(self.libraries, publish=True).passed)
+        for missing in self.libraries:
+            with self.subTest(missing=missing):
+                names = [name for name in self.libraries if name != missing]
+                result = self.check_tree(names)
+                self.assertFalse(result.passed)
+                self.assertIn(f"publishable crate missing from dependency tree: {missing}",
+                              result.findings)
+                result = self.check_tree(names, omit=missing)
+                self.assertIn(f"workspace crate missing from cargo metadata: {missing}",
+                              result.findings)
 
 
 class ScheduleTests(unittest.TestCase):

@@ -242,10 +242,13 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     forbidden_prod_deps: set[str] = set(arch.get("forbidden_prod_deps", []))
     bench_only: set[str] = set(arch.get("bench_only_crates", []))
 
+    findings: list[str] = []
     pkg_deps: dict[str, list[str]] = {}
     build_rs_crates: set[str] = set()
     for pkg in meta["packages"]:
         name = pkg["name"]
+        if name in bench_only and pkg.get("publish") != []:
+            findings.append(f"benchmark crate `{name}` must set publish = false")
         if (Path(pkg["manifest_path"]).parent / "build.rs").exists():
             build_rs_crates.add(name)
         pkg_deps[name] = [
@@ -255,7 +258,8 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
         ]
 
     ws_names = set(pkg_deps.keys())
-    findings: list[str] = []
+    for name in sorted(set(tiers) - ws_names):
+        findings.append(f"workspace crate missing from cargo metadata: {name}")
     adj: dict[str, set[str]] = defaultdict(set)
 
     for name in sorted(ws_names):
@@ -296,8 +300,9 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     # cargo-deny license exceptions match a package anywhere in the graph.
     # Check the complete published graph independently, even when an optional
     # or target-specific dependency would bring a benchmark tool in indirectly.
-    exceptions = tomllib.loads((repo_root / "deny.toml").read_text())["licenses"].get("exceptions", [])
+    exceptions = load_config(repo_root / "deny.toml")["licenses"].get("exceptions", [])
     restricted = forbidden_prod_deps | bench_only | {r["crate"].split("@")[0] for r in exceptions}
+    restricted.update(dep for dep, consumers in heavy_deps.items() if set(consumers) <= bench_only)
     cmd = ["cargo", "tree", "--workspace", "--all-features", "--target", "all",
            "--edges", "normal,build,dev", "--prefix", "none", "--format", "{p}"]
     for name in sorted(bench_only):
