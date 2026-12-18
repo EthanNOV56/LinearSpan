@@ -264,6 +264,34 @@ fn transpose_lower_bidiagonal(a: MatRef<'_, f64>) -> bool {
         && (0..n).all(|j| (0..j).chain(j + 2..n).all(|i| a[(i, j)] == 0.0))
 }
 
+// Long QR sweeps through a cluster of nearly equal values can accumulate
+// norm drift on just one basis. Correct only the affected columns. The
+// singular values were computed by the scalar chase, independently of
+// the vector updates, and must not absorb this drift.
+fn restore_unit_columns(q: &mut Mat<f64>) -> Result<()> {
+    let m = q.nrows();
+    let data = q
+        .try_as_col_major_slice_mut()
+        .ok_or_else(|| Error::InvalidInput {
+            detail: "ThinSvd requires packed output columns".to_owned(),
+        })?;
+    for col in data.chunks_exact_mut(m) {
+        let norm = linearspan_core::l2_norm(col);
+        if norm == 0. || !norm.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: "ThinSvd produced an invalid singular vector".to_owned(),
+            });
+        }
+        if (norm - 1.).abs() > 4. * f64::EPSILON {
+            let scale = norm.recip();
+            for x in col {
+                *x *= scale;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ThinSvdBuffer {
     pub(super) fn compute(
         &mut self,
@@ -404,6 +432,14 @@ impl ThinSvdBuffer {
         }
         if dual {
             core::mem::swap(&mut f.u, &mut f.v);
+        }
+        if k < SVD_DC_THRESHOLD
+            && f.s
+                .windows(2)
+                .any(|pair| pair[1] > 0. && pair[0] - pair[1] <= f64::EPSILON.sqrt() * pair[0])
+        {
+            restore_unit_columns(&mut f.u)?;
+            restore_unit_columns(&mut f.v)?;
         }
         validate_finite_mat_named("u", f.u.as_ref()).map_err(|_| Error::NumericalInstability {
             detail: "ThinSvd::factor_thin produced non-finite U entries".to_owned(),

@@ -692,6 +692,22 @@ cancellation in $1-\tau$. The signs of the pivot and both reflector
 diagonals determine the relative orientation of the two vectors.
 If the proof fails, continue with the full bidiagonal reduction.
 
+### Keeping clustered singular vectors at unit length
+
+In a shifted bidiagonal QR sweep the scalar recurrence determines all
+rotation coefficients. Applying a rotation to one basis can wait until
+the next pair of coefficients is ready. Each basis still receives its
+rotations in the original order. The last pending rotation must run
+before leaving the sweep.
+
+For a computed rotation, $c^2+s^2$ can differ slightly from one. Many
+sweeps through a tight cluster can then change the length of a vector
+while its inner products with other columns stay small. On the QR path,
+if two adjacent positive singular values are within $\sqrt{\epsilon}$
+of each other in relative terms, check both bases. Rescale columns whose
+norm differs from one by more than $4\epsilon$. The scalar recurrence
+computed the singular values independently, so leave them unchanged.
+
 ### Keeping small factors in the singular-vector reconstruction
 
 In the bidiagonal divide-and-conquer merge, let $D_i=d_i^2$ denote the

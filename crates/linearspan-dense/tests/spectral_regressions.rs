@@ -277,6 +277,33 @@ fn finite_input_and_overflow_in_the_reduction_have_distinct_errors() {
 }
 
 #[test]
+fn long_bidiagonal_qr_sweeps_preserve_both_clustered_bases() {
+    let mut dst = ThinSvdBuffer::default();
+    let mut ws = Workspace::new();
+    for (n, noise) in [
+        (64, 2_f64.powi(-40)),
+        (96, 2_f64.powi(-53)),
+        (127, 2_f64.powi(-53)),
+    ] {
+        let a = Mat::from_fn_row_major(n, n, |i, j| {
+            let t = ((i * 41 + j * 61 + i * j * 7) % 257) as f64 - 128.;
+            f64::from(i == j) + t * noise
+        });
+        for input in [a.as_ref(), a.as_ref().transpose()] {
+            let svd = ThinSvd::factor_thin_into(input, Par::Seq, &mut dst, &mut ws).unwrap();
+            assert!(orthogonality_defect(svd.u()).unwrap() < 1e-13);
+            assert!(orthogonality_defect(svd.v()).unwrap() < 1e-13);
+            let error = reconstruction_error(input, svd.u(), svd.singular_values(), svd.v());
+            assert!(error.unwrap() < 1e-13);
+            let parallel = ThinSvd::factor_thin_with_par(input, Par::Threads(4)).unwrap();
+            assert_eq!(svd.singular_values(), parallel.singular_values());
+            same_bits(svd.u(), parallel.u());
+            same_bits(svd.v(), parallel.v());
+        }
+    }
+}
+
+#[test]
 fn wide_spectrum_with_repeated_and_zero_modes() {
     // Pair the diagonal entries in a non-monotone order. Every power of
     // two is representable, even when the largest/smallest ratio overflows.
