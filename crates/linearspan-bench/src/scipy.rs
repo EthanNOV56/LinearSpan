@@ -1,0 +1,172 @@
+//! Send exact binary64 fixtures to an independent NumPy/SciPy process.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use linearspan::{
+    BandedCholesky, Cholesky, ColPivQr, GenSymEig, Lu, Mat, MatRef, Par, PcgScratch, RealSchur,
+    SparseCholesky, SymEig, ThinSvd, banded_spd_trace_ainv_b, blas, solve_spd_cg_into,
+};
+
+use crate::data::{
+    build_grid_laplacian_2d, build_hp_filter_bands, gen_col, gen_dense, gen_invertible, gen_spd,
+    gen_symmetric,
+};
+
+// Each record is (rows: u64, cols: u64, row-major f64 values), little endian.
+// The receiver independently checks every shape and rejects non-finite values.
+#[derive(Default)]
+struct Fixtures(Vec<u8>);
+
+impl Fixtures {
+    fn shape(&mut self, rows: usize, cols: usize) {
+        self.0.extend((rows as u64).to_le_bytes());
+        self.0.extend((cols as u64).to_le_bytes());
+    }
+
+    fn vector(&mut self, data: &[f64]) {
+        self.shape(data.len(), 1);
+        self.0.extend(data.iter().flat_map(|x| x.to_le_bytes()));
+    }
+
+    fn matrix(&mut self, a: MatRef<'_, f64>) {
+        self.shape(a.nrows(), a.ncols());
+        for i in 0..a.nrows() {
+            for j in 0..a.ncols() {
+                self.0.extend(a[(i, j)].to_le_bytes());
+            }
+        }
+    }
+
+    fn dense(&mut self) -> linearspan::Result<()> {
+        let n = 24;
+        let general = gen_invertible(n, 401);
+        let spd = gen_spd(n, 301);
+        let b = gen_col(n, 302);
+        self.vector(b.as_slice());
+        for scale in [1e-200, 1.0, 1e200] {
+            // Rotate rows to exercise partial pivoting and determinant parity.
+            let a = Mat::from_fn(n, n, |i, j| general[((i + 1) % n, j)] * scale);
+            let lu = Lu::factor(a.as_ref())?;
+            self.matrix(a.as_ref());
+            self.vector(lu.solve(b.as_ref())?.as_slice());
+            let (sign, log_abs) = lu.log_abs_det();
+            self.vector(&[sign, log_abs]);
+
+            let h = Mat::from_fn(n, n, |i, j| spd[(i, j)] * scale);
+            let chol = Cholesky::factor(h.as_ref())?;
+            self.matrix(h.as_ref());
+            self.vector(chol.solve(b.as_ref())?.as_slice());
+            self.matrix(chol.inverse()?.as_ref());
+            self.vector(&[chol.log_det()]);
+        }
+
+        for (m, n, seed) in [(64, 48, 601), (160, 140, 602), (20, 31, 603)] {
+            let a = gen_dense(m, n, seed);
+            let b = gen_col(m, 502);
+            self.matrix(a.as_ref());
+            self.vector(b.as_slice());
+            if m >= n {
+                let qr = ColPivQr::factor_equilibrated(a.as_ref())?;
+                self.vector(qr.solve_ls(b.as_ref())?.as_slice());
+            }
+            let svd = ThinSvd::factor_thin(a.as_ref())?;
+            self.vector(svd.singular_values());
+            self.matrix(svd.u());
+            self.matrix(svd.v());
+            self.vector(svd.solve_ls(b.as_ref(), None)?.as_slice());
+            self.matrix(blas::gemm(a.as_ref().transpose(), a.as_ref(), Par::Seq)?.as_ref());
+        }
+        Ok(())
+    }
+
+    fn spectra(&mut self) -> linearspan::Result<()> {
+        for n in [64, 160] {
+            let a = gen_symmetric(n, 651);
+            let eig = SymEig::factor(a.as_ref())?;
+            self.matrix(a.as_ref());
+            self.vector(eig.eigenvalues());
+            self.matrix(eig.eigenvectors());
+        }
+        let a = gen_symmetric(64, 701);
+        let b = gen_spd(64, 702);
+        let eig = GenSymEig::factor(a.as_ref(), b.as_ref())?;
+        self.matrix(a.as_ref());
+        self.matrix(b.as_ref());
+        self.vector(eig.eigenvalues());
+        self.matrix(eig.eigenvectors());
+
+        let a = gen_dense(48, 48, 801);
+        let schur = RealSchur::factor(a.as_ref())?;
+        self.matrix(a.as_ref());
+        self.matrix(schur.z());
+        self.matrix(schur.t());
+        let ev = schur.eigenvalues();
+        self.vector(&ev.iter().map(|z| z.re).collect::<Vec<_>>());
+        self.vector(&ev.iter().map(|z| z.im).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    fn structured(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let n = 120;
+        let (d0, d1, d2) = build_hp_filter_bands(n, 1600.0);
+        let rhs = gen_col(n, 901);
+        let chol = BandedCholesky::factor(&[&d0, &d1, &d2])?;
+        self.vector(&d0);
+        self.vector(&d1);
+        self.vector(&d2);
+        self.vector(rhs.as_slice());
+        self.vector(&chol.solve(rhs.as_slice())?);
+        self.vector(&[banded_spd_trace_ainv_b(&chol, &[&vec![1.0; n]])?]);
+
+        let (grid, _) = build_grid_laplacian_2d(10, 0.05)?;
+        let rhs = gen_col(100, 1001);
+        self.vector(&grid.to_dense_row_major()?);
+        self.vector(rhs.as_slice());
+        self.vector(&SparseCholesky::factor(&grid)?.solve(rhs.as_slice())?);
+        let mut x = [0.0; 100];
+        let mut scratch = PcgScratch::try_with_capacity(x.len())?;
+        solve_spd_cg_into(
+            grid.as_view(),
+            rhs.as_slice(),
+            &mut x,
+            1e-12,
+            2000,
+            &mut scratch,
+        )?;
+        self.vector(&x);
+        Ok(())
+    }
+}
+
+pub(crate) fn run() -> Result<bool, String> {
+    let mut fixtures = Fixtures::default();
+    fixtures
+        .dense()
+        .map_err(|e| format!("dense fixtures: {e}"))?;
+    fixtures
+        .spectra()
+        .map_err(|e| format!("spectral fixtures: {e}"))?;
+    fixtures
+        .structured()
+        .map_err(|e| format!("structured fixtures: {e}"))?;
+
+    let mut child = Command::new("python3")
+        .args(["-c", include_str!("../../../tools/scipy_oracles.py")])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("starting python3 with NumPy/SciPy: {e}"))?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stdin"))
+        .and_then(|mut pipe| pipe.write_all(&fixtures.0));
+    let status = child
+        .wait()
+        .map_err(|e| format!("waiting for python3: {e}"))?;
+    if !status.success() {
+        return Err(format!("NumPy/SciPy oracle suite failed ({status})"));
+    }
+    sent.map_err(|e| format!("sending fixtures to python3: {e}"))?;
+    Ok(true)
+}

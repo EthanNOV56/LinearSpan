@@ -3,6 +3,7 @@
 //! Usage:
 //! - `cargo run --release -p linearspan-bench` (or `--smoke`): quick smoke check (< 1s)
 //! - `cargo run --release -p linearspan-bench -- --oracles`: full NIST StRD & `faer 0.23` oracle suite
+//! - `cargo run --release -p linearspan-bench -- --scipy`: independent NumPy/SciPy oracles
 //! - `cargo run --release -p linearspan-bench -- --bench-small`: small-batch timings only
 //! - `cargo run --release -p linearspan-bench -- --bench`: full 4-regime `--release` benchmark suite
 //! - `cargo run --release -p linearspan-bench -- --all`: run both `--oracles` and `--bench`
@@ -13,6 +14,7 @@ mod bench;
 mod data;
 mod nist;
 mod oracles;
+mod scipy;
 
 use std::env;
 use std::process::ExitCode;
@@ -63,11 +65,14 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --bench | --bench-small | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench | --bench-small | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
         "  --oracles           : Full 6-dataset NIST StRD + 13 faer 0.23 differential oracles"
+    );
+    println!(
+        "  --scipy             : Independent differential checks (python3 with NumPy and SciPy)"
     );
     println!("  --bench-small       : Small-batch timing comparison vs faer 0.23");
     println!("  --bench             : Full 4-regime timing & GFLOP/s comparison vs faer 0.23");
@@ -81,6 +86,11 @@ fn print_usage() {
 )]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() > 1 {
+        eprintln!("Select one mode per invocation.");
+        print_usage();
+        return ExitCode::FAILURE;
+    }
     let mode = args.first().map(String::as_str).unwrap_or("--smoke");
 
     let outcome = match mode {
@@ -90,6 +100,7 @@ fn main() -> ExitCode {
         }
         "--smoke" => run_smoke(),
         "--oracles" => run_oracles(),
+        "--scipy" => scipy::run(),
         "--bench-small" => bench::run_small_suite().map(|()| true),
         "--bench" => bench::run_bench_suite().map(|()| true),
         "--all" => match run_oracles() {

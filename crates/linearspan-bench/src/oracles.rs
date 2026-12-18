@@ -1,14 +1,11 @@
 //! Differential oracle suite comparing `linearspan` against `faer 0.23` across BLAS-3,
 //! dense decompositions (both QR and Divide-and-Conquer paths), generalized EVD, Real Schur,
-//! banded SPD + Takahashi trace, simplicial sparse Cholesky, and Jacobi-PCG, plus an honest
-//! local Python/SciPy availability probe.
+//! banded SPD + Takahashi trace, simplicial sparse Cholesky, and Jacobi-PCG.
 
 #![allow(
     clippy::print_stdout,
     reason = "CLI oracle harness prints human-readable differential verification tables to stdout"
 )]
-
-use std::process::Command;
 
 use faer::linalg::matmul as faer_matmul;
 use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
@@ -692,26 +689,6 @@ fn oracle_sparse_cholesky_and_pcg() -> Result<OracleResult, String> {
     })
 }
 
-fn probe_local_scipy() {
-    let probe = Command::new("python3")
-        .args([
-            "-c",
-            "import numpy, scipy; print(f'{numpy.__version__} / {scipy.__version__}')",
-        ])
-        .output();
-    match probe {
-        Ok(out) if out.status.success() => {
-            let ver = String::from_utf8_lossy(&out.stdout);
-            println!("Local Python NumPy/SciPy probe: available ({})", ver.trim());
-        }
-        _ => {
-            println!(
-                "Local Python NumPy/SciPy probe: skipped (numpy/scipy not installed in local python3; verified against faer 0.23.2 + certified NIST StRD)"
-            );
-        }
-    }
-}
-
 pub(crate) fn run_faer_smoke() -> Result<bool, String> {
     let results = [oracle_gemm()?, oracle_cholesky()?];
     let mut all_ok = true;
@@ -757,7 +734,6 @@ pub(crate) fn run_faer_oracle_suite() -> Result<Vec<OracleResult>, String> {
         );
     }
     println!();
-    probe_local_scipy();
     Ok(results)
 }
 

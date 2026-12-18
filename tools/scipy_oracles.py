@@ -1,0 +1,136 @@
+"""Read linearspan-bench --scipy binary fixtures on stdin and check LAPACK parity."""
+
+import struct
+import sys
+
+import numpy as np
+import scipy
+from scipy import linalg as la
+from scipy.optimize import linear_sum_assignment
+from scipy.sparse import csc_matrix
+from scipy.sparse.linalg import spsolve
+
+
+def read(rows, cols=1):
+    stream = sys.stdin.buffer
+    shape = struct.unpack("<QQ", stream.read(16))
+    if shape != (rows, cols):
+        raise ValueError(f"expected {(rows, cols)}, got {shape}")
+    data = np.frombuffer(stream.read(8 * rows * cols), dtype="<f8")
+    if data.size != rows * cols or not np.isfinite(data).all():
+        raise ValueError(f"truncated or non-finite record of shape {shape}")
+    return data if cols == 1 else data.reshape(shape)
+
+
+def relative(actual, expected):
+    if np.shape(actual) != np.shape(expected):
+        raise ValueError(f"shape mismatch {np.shape(actual)} vs {np.shape(expected)}")
+    if not np.isfinite(actual).all() or not np.isfinite(expected).all():
+        raise ValueError("non-finite comparison")
+    # Scale before squaring to preserve relative errors at 1e-200 and 1e200.
+    scale = np.max(np.abs(expected))
+    if scale == 0:
+        return 0.0 if np.all(actual == 0) else np.inf
+    return la.norm((actual - expected) / scale) / la.norm(expected / scale)
+
+
+def dense():
+    n = 24
+    b = read(n)
+    for scale in ("1e-200", "1", "1e200"):
+        a, x, det = read(n, n), read(n), read(2)
+        sign, logabs = np.linalg.slogdet(a)
+        yield f"LU {scale}", 1e-12, dict(
+            solve=relative(x, la.lu_solve(la.lu_factor(a), b)),
+            sign=relative(det[0], sign),
+            logabs=relative(det[1], logabs),
+        )
+        h, x, inverse, logdet = read(n, n), read(n), read(n, n), read(1)
+        factor = la.cho_factor(h)
+        yield f"Cholesky {scale}", 1e-12, dict(
+            solve=relative(x, la.cho_solve(factor, b)),
+            inverse=relative(inverse, la.cho_solve(factor, np.eye(n))),
+            logdet=relative(logdet[0], np.linalg.slogdet(h)[1]),
+        )
+
+    for m, n in ((64, 48), (160, 140), (20, 31)):
+        a, b = read(m, n), read(m)
+        k = min(m, n)
+        if m >= n:
+            beta = la.lstsq(a, b, lapack_driver="gelsy")[0]
+            yield f"ColPivQr {m}x{n}", 1e-12, dict(solve=relative(read(n), beta))
+        s, u, v = read(k), read(m, k), read(n, k)
+        yield f"ThinSvd {m}x{n}", 1e-12, dict(
+            values=relative(s, la.svdvals(a)),
+            reconstruction=relative((u * s) @ v.T, a),
+            U=relative(u.T @ u, np.eye(k)),
+            V=relative(v.T @ v, np.eye(k)),
+            solve=relative(read(n), la.lstsq(a, b, lapack_driver="gelsd")[0]),
+        )
+        yield f"GEMM {n}x{m}x{n}", 1e-13, dict(gram=relative(read(n, n), a.T @ a))
+
+
+def spectra():
+    for n, generalized in ((64, False), (160, False), (64, True)):
+        a = read(n, n)
+        b = read(n, n) if generalized else np.eye(n)
+        w, q = read(n), read(n, n)
+        name = "GenSymEig" if generalized else "SymEig"
+        yield f"{name} {n}", 1e-12, dict(
+            values=relative(w, la.eigvalsh(a, b if generalized else None)),
+            residual=relative(a @ q, (b @ q) * w),
+            orthogonality=relative(q.T @ b @ q, np.eye(n)),
+        )
+
+    n = 48
+    a, z, t = read(n, n), read(n, n), read(n, n)
+    w = read(n) + 1j * read(n)
+    ref = la.eigvals(a)
+    # Conjugate pairs and real roots can appear in different orders.
+    rows, cols = linear_sum_assignment(np.abs(w[:, None] - ref))
+    yield "RealSchur 48", 1e-12, dict(
+        values=relative(w[rows], ref[cols]),
+        reconstruction=relative(z @ t @ z.T, a),
+        orthogonality=relative(z.T @ z, np.eye(n)),
+    )
+
+
+def structured():
+    n = 120
+    bands = np.zeros((3, n))
+    for k in range(3):
+        bands[k, : n - k] = read(n - k)
+    b, x, trace = read(n), read(n), read(1)
+    yield "BandedCholesky 120", 1e-11, dict(
+        solve=relative(x, la.solveh_banded(bands, b, lower=True)),
+        trace=relative(trace[0], np.trace(la.solveh_banded(bands, np.eye(n), lower=True))),
+    )
+    n = 100
+    a = csc_matrix(read(n * n).reshape(n, n))
+    b = read(n)
+    ref = spsolve(a, b)
+    for name, tol in (("SparseCholesky", 1e-12), ("Jacobi-PCG", 1e-10)):
+        x = read(n)
+        yield f"{name} 100", tol, dict(solve=relative(x, ref), residual=relative(a @ x, b))
+
+
+def main():
+    np.seterr(over="raise", invalid="raise", divide="raise")
+    print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
+    print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Relative errors")
+    passed = total = 0
+    for suite in (dense, spectra, structured):
+        for name, tol, errors in suite():
+            ok = all(np.isfinite(e) and e <= tol for e in errors.values())
+            details = ", ".join(f"{key}={e:.2e}" for key, e in errors.items())
+            print(f"{name:24} {'PASS' if ok else 'FAIL':5} {tol:9.0e}  {details}")
+            total += 1
+            passed += int(ok)
+    if sys.stdin.buffer.read(1):
+        raise ValueError("unexpected trailing fixture data")
+    print(f"NumPy/SciPy passed {passed}/{total}")
+    return int(total != passed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
