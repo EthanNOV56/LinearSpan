@@ -1,41 +1,37 @@
 //! Real nonsymmetric Schur decomposition ($A = Z T Z^\top$, [`RealSchur`]) and Osborne-balanced
 //! nonsymmetric eigenvalue solver ([`real_eigenvalues`]).
 //!
-//! - Uses exact global power-of-two pre-scaling (`ldexp`) so inputs spanning
-//!   subnormals (`f64::from_bits(1)`) through `1e308` preserve exact orthogonal similarity
-//!   without intermediate overflow or gradual-underflow precision loss.
-//! - [`real_eigenvalues`] additionally performs permutation isolation and exact power-of-two
-//!   Osborne diagonal balancing (`dgebal`-style, `0`-ULP mantissa preservation) before Upper
-//!   Hessenberg reduction for high accuracy on badly scaled companion and VAR state matrices.
-//! - Converges Upper Hessenberg matrices via Francis implicit double-shift QR iteration (`dlahqr`)
-//!   with LAPACK two-subdiagonal interior bulge starts, Wilkinson exceptional shifts every 10/20
+//! - Isolate triangular rows/columns, then balance the active block by exact binary shifts
+//!   before applying a centered power-of-two scale. A common shift must preserve every input.
+//! - After diagonal balancing, recover an orthogonal basis by QR of the rescaled Schur
+//!   vectors. Verify the projection onto this basis before accepting its canonical blocks.
+//! - Reduce upper Hessenberg matrices via Francis implicit double-shift QR iteration (`dlahqr`)
+//!   with LAPACK two-subdiagonal interior bulge starts, Wilkinson exceptional shifts every ten
 //!   stagnation steps, and `dlanv2`-equivalent canonical $2 \times 2$ Schur block standardization.
 
+mod balance;
+#[cfg(test)]
+mod tests;
+
+use balance::{Balance, osborne_balance_in_place, prescale, upper_hessenberg};
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_givens_cols, apply_givens_rows,
-    build_block_householder_t, givens_rotation, householder_reflector,
+    build_block_householder_t, gemm, gemm_into, givens_rotation, householder_reflector,
 };
 use linearspan_core::{
-    Complex64, Error, Mat, MatRef, Result, Workspace, auto_gemm_par, l2_norm,
+    Complex64, Error, Mat, MatRef, Result, Workspace, auto_gemm_par, exact::scaled_triple_sum,
     validate_finite_mat_named,
 };
 
-use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp, validate_non_empty_square_mat};
+use crate::{
+    centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat,
+};
 
 /// Block size for compact-WY accumulation of the orthogonal Hessenberg basis $Q$.
 #[cfg(not(miri))]
 const HESS_WY_NB: usize = 32;
 #[cfg(miri)]
 const HESS_WY_NB: usize = 16;
-
-/// Global binary exponent threshold outside which `a` is pre-shifted into $[1.0, 2.0)$.
-const SCHUR_GLOBAL_EXP_THRESH: i32 = 400;
-
-/// Maximum iterative sweeps in Osborne power-of-two diagonal balancing.
-const MAX_OSBORNE_SWEEPS: usize = 30;
-
-/// Minimum reduction factor (`0.95`, matching LAPACK `dgebal`) required to accept a balancing step.
-const OSBORNE_ACCEPT_FACTOR: f64 = 0.95;
 
 /// Maximum Francis QR iterations per active matrix dimension before failing closed.
 const MAX_ITERS_PER_EIG: usize = 100;
@@ -57,314 +53,157 @@ struct Schur2x2 {
     eig2: Complex64,
 }
 
-/// Apply orthogonal congruence $G \begin{bmatrix} a & b \\ c & d \end{bmatrix} G^\top$ with
-/// $G = \begin{bmatrix} cs & sn \\ -sn & cs \end{bmatrix}$.
-#[inline]
-fn rotate_2x2(a: f64, b: f64, c: f64, d: f64, cs: f64, sn: f64) -> (f64, f64, f64, f64) {
-    let t00 = cs.mul_add(a, sn * c);
-    let t01 = cs.mul_add(b, sn * d);
-    let t10 = cs.mul_add(c, -sn * a);
-    let t11 = cs.mul_add(d, -sn * b);
-
-    let a_out = cs.mul_add(t00, sn * t01);
-    let b_out = cs.mul_add(t01, -sn * t00);
-    let c_out = cs.mul_add(t10, sn * t11);
-    let d_out = cs.mul_add(t11, -sn * t10);
-    (a_out, b_out, c_out, d_out)
+fn checked_scale(x: f64, k: i32) -> Result<f64> {
+    let y = scale_by_pow2_exp(x, k);
+    if y.is_finite() && (y != 0.0 || x == 0.0) {
+        Ok(y)
+    } else {
+        Err(Error::NumericalInstability {
+            detail: format!("RealSchur cannot represent {x:e} times 2^{k}"),
+        })
+    }
 }
 
-/// Standardize a real $2 \times 2$ matrix into canonical Real Schur form (`LAPACK dlanv2`):
-///
-/// $$G \begin{bmatrix} a & b \\ c & d \end{bmatrix} G^\top
-/// = \begin{bmatrix} a' & b' \\ c' & d' \end{bmatrix}, \quad
-/// G = \begin{bmatrix} cs & sn \\ -sn & cs \end{bmatrix}.$$
-///
-/// - Real-eigenvalue blocks (including repeated / defective Jordan blocks) satisfy $c' = 0$.
-/// - Strictly complex-conjugate blocks satisfy $a' == d'$ bitwise and $b' \cdot c' < 0$, with
-///   eigenvalues $a' \pm i \sqrt{|b'|} \sqrt{|c'|}$.
-#[must_use]
-fn standardize_2x2_schur(a: f64, b: f64, c: f64, d: f64) -> Schur2x2 {
+fn sqrt_abs((m, e): (f64, i32)) -> Result<f64> {
+    checked_scale(scale_by_pow2_exp(m.abs(), e & 1).sqrt(), e >> 1)
+}
+
+/// Check against the original discriminant before replacing the block,
+/// then against the returned eigenvalues after restoring original units.
+fn verify_imaginary_part(b: f64, c: f64, expected: f64) -> Result<()> {
+    let im = sqrt_abs(scaled_triple_sum([[b, c, 1.0]])?)?;
+    if (im - expected).abs() > 8.0 * f64::EPSILON * expected {
+        return Err(Error::NumericalInstability {
+            detail: "RealSchur cannot represent both off-diagonals of a conjugate block accurately"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn divide_scaled((m, e): (f64, i32), x: f64) -> Result<f64> {
+    let ex = ilog2_floor_pos(x);
+    checked_scale(m / scale_by_pow2_exp(x, -ex), e - ex)
+}
+
+/// Use the trace, determinant and discriminant instead of reading roots
+/// from rounded rotations. Only a caller accumulating Z needs an
+/// orthogonal transformation preserving the skew component b-c. For
+/// shifts and eigenvalues alone, return the real diagonal or a balanced
+/// conjugate pair even if the orthogonal block would be unrepresentable.
+fn solve_2x2(a: f64, b: f64, c: f64, d: f64, orthogonal: bool) -> Result<Schur2x2> {
+    if ![a, b, c, d].iter().all(|x| x.is_finite()) {
+        return Err(Error::NumericalInstability {
+            detail: "RealSchur encountered a non-finite shift or diagonal block".to_owned(),
+        });
+    }
+    let real = |a, b, d, cs, sn| Schur2x2 {
+        a,
+        b,
+        c: 0.0,
+        d,
+        cs,
+        sn,
+        eig1: Complex64::from_real(a),
+        eig2: Complex64::from_real(d),
+    };
     if c == 0.0 {
-        return Schur2x2 {
-            a,
-            b,
-            c: 0.0,
-            d,
-            cs: 1.0,
-            sn: 0.0,
-            eig1: Complex64::from_real(a),
-            eig2: Complex64::from_real(d),
-        };
+        return Ok(real(a, b, d, 1.0, 0.0));
     }
     if b == 0.0 {
-        return Schur2x2 {
-            a: d,
-            b: -c,
-            c: 0.0,
-            d: a,
-            cs: 0.0,
-            sn: 1.0,
-            eig1: Complex64::from_real(d),
-            eig2: Complex64::from_real(a),
-        };
-    }
-    let temp = a - d;
-    if temp == 0.0 && b.signum() != c.signum() {
-        let im = b.abs().sqrt() * c.abs().sqrt();
-        return Schur2x2 {
-            a,
-            b,
-            c,
-            d,
-            cs: 1.0,
-            sn: 0.0,
-            eig1: Complex64::new(a, im),
-            eig2: Complex64::new(a, -im),
-        };
+        return Ok(real(d, -c, a, 0.0, 1.0));
     }
 
-    let p = 0.5 * temp;
-    let bcmax = b.abs().max(c.abs());
-    let bcmis = b.abs().min(c.abs()) * b.signum() * c.signum();
-    let scale = p.abs().max(bcmax);
-    let z = (p / scale) * p + (bcmax / scale) * bcmis;
-
-    if z >= 0.0 {
-        // Real eigenvalues: choose root sign matching `p` to avoid cancellation in `p + tau`.
-        let tau = scale.sqrt() * z.sqrt();
-        let signed_tau = if p >= 0.0 { tau } else { -tau };
-        let z_val = p + signed_tau;
-        let (cs, sn, _) = givens_rotation(z_val, c);
-        let (aa, bb, _, dd) = rotate_2x2(a, b, c, d, cs, sn);
-        return Schur2x2 {
-            a: aa,
-            b: bb,
-            c: 0.0,
-            d: dd,
-            cs,
-            sn,
-            eig1: Complex64::from_real(aa),
-            eig2: Complex64::from_real(dd),
+    let delta = if a == d {
+        scaled_triple_sum([[b, c, 1.0]])?
+    } else {
+        // Expanding (a-d)^2 / 4 preserves the sign near cancellation.
+        // Applying the factors before accumulation could flush subnormals.
+        scaled_triple_sum([[a, a, 0.25], [-a, d, 0.5], [d, d, 0.25], [b, c, 1.0]])?
+    };
+    let mean = a.midpoint(d);
+    let tau = sqrt_abs(delta)?;
+    if delta.0 >= 0.0 {
+        // Choose the larger-magnitude root first. Vieta's relation
+        // recovers the smaller one even for a nearly singular matrix.
+        let large = checked_scale(mean + tau.copysign(mean), 0)?;
+        let small = if large == 0.0 {
+            if a != -d {
+                return Err(Error::NumericalInstability {
+                    detail: "RealSchur repeated root underflowed".to_owned(),
+                });
+            }
+            0.0
+        } else {
+            divide_scaled(scaled_triple_sum([[a, d, 1.0], [-b, c, 1.0]])?, large)?
         };
+        let p = a.midpoint(-d);
+        let (aa, dd) = if p.is_sign_negative() == mean.is_sign_negative() {
+            (large, small)
+        } else {
+            (small, large)
+        };
+        if !orthogonal {
+            return Ok(real(aa, 0.0, dd, 1.0, 0.0));
+        }
+        let z = p + tau.copysign(p);
+        let (cs, sn, _) = if z.is_finite() {
+            givens_rotation(z, c)
+        } else {
+            givens_rotation(0.5 * p + 0.5 * tau.copysign(p), 0.5 * c)
+        };
+        return Ok(real(aa, checked_scale(b - c, 0)?, dd, cs, sn));
     }
 
-    // Complex conjugate eigenvalues: half-angle rotation equalizing diagonal entries (a' == d').
-    let sigma = b + c;
-    let tau2 = l2_norm(&[sigma, temp]);
-    let cs1 = (0.5 * (1.0 + sigma.abs() / tau2)).sqrt();
-    let sign_sigma = if sigma >= 0.0 { 1.0 } else { -1.0 };
-    let sn1 = -(p * sign_sigma) / (tau2 * cs1);
-    let (aa, bb, cc, dd) = rotate_2x2(a, b, c, d, cs1, sn1);
+    if mean == 0.0 && a != -d {
+        return Err(Error::NumericalInstability {
+            detail: "RealSchur conjugate pair real part underflowed".to_owned(),
+        });
+    }
+    let (bb, cc, cs, sn) = if !orthogonal {
+        (tau, -tau, 1.0, 0.0)
+    } else if a == d {
+        (b, c, 1.0, 0.0)
+    } else {
+        // A half-angle rotation equalizes the two diagonals. The larger
+        // off-diagonal has magnitude (|b-c| + hypot(b+c,a-d))/2.
+        // Recover the smaller one from b'c'=delta, avoiding cancellation.
+        let e = ilog2_floor_pos(b.abs().max(c.abs()));
+        let sigma = scale_by_pow2_exp(b + c, -e);
+        let diff = if (a - d).is_finite() {
+            scale_by_pow2_exp(a - d, -e)
+        } else {
+            scale_by_pow2_exp(a, -e) - scale_by_pow2_exp(d, -e)
+        };
+        let (cos2, sin2, r) = givens_rotation(sigma, diff);
+        let cs = (0.5 * (1.0 + cos2)).sqrt();
+        let sn = -0.5 * sin2 / cs;
+        let big = checked_scale(
+            0.5 * (scale_by_pow2_exp(b.abs(), -e) + scale_by_pow2_exp(c.abs(), -e) + r.abs()),
+            e,
+        )?;
+        let little = divide_scaled(delta, big)?.abs();
+        if little.is_subnormal() {
+            verify_imaginary_part(big, little, tau)?;
+        }
 
-    // Bai–Demmel post-rotation boundary guards when discriminant hovers near floating-point zero.
-    if cc == 0.0 {
-        return Schur2x2 {
-            a: aa,
-            b: bb,
-            c: 0.0,
-            d: dd,
-            cs: cs1,
-            sn: sn1,
-            eig1: Complex64::from_real(aa),
-            eig2: Complex64::from_real(dd),
+        let (x, y) = if (sigma >= 0.0) == (b > 0.0) {
+            (big, little)
+        } else {
+            (little, big)
         };
-    }
-    if bb == 0.0 {
-        return Schur2x2 {
-            a: dd,
-            b: -cc,
-            c: 0.0,
-            d: aa,
-            cs: -sn1,
-            sn: cs1,
-            eig1: Complex64::from_real(dd),
-            eig2: Complex64::from_real(aa),
-        };
-    }
-    if bb.signum() == cc.signum() {
-        let p2 = 0.5 * (aa - dd);
-        let sc2 = p2.abs().max(bb.abs().max(cc.abs()));
-        let z2 = ((p2 / sc2) * p2 + (bb / sc2) * cc).max(0.0);
-        let t2 = sc2.sqrt() * z2.sqrt();
-        let zv2 = p2 + if p2 >= 0.0 { t2 } else { -t2 };
-        let (cs2, sn2, _) = givens_rotation(zv2, cc);
-        let cs = cs2.mul_add(cs1, -(sn2 * sn1));
-        let sn = cs2.mul_add(sn1, sn2 * cs1);
-        let (a2, b2, _, d2) = rotate_2x2(a, b, c, d, cs, sn);
-        return Schur2x2 {
-            a: a2,
-            b: b2,
-            c: 0.0,
-            d: d2,
-            cs,
-            sn,
-            eig1: Complex64::from_real(a2),
-            eig2: Complex64::from_real(d2),
-        };
-    }
-
-    let mean = 0.5 * (aa + dd);
-    let im = bb.abs().sqrt() * cc.abs().sqrt();
-    Schur2x2 {
+        (x.copysign(b), y.copysign(c), cs, sn)
+    };
+    Ok(Schur2x2 {
         a: mean,
         b: bb,
         c: cc,
         d: mean,
-        cs: cs1,
-        sn: sn1,
-        eig1: Complex64::new(mean, im),
-        eig2: Complex64::new(mean, -im),
-    }
-}
-
-/// Swap rows `i` and `j` and columns `i` and `j` of `h` across `0..n` (exact permutation
-/// similarity transformation $P^\top H P$).
-fn symmetric_perm_swap(h: &mut Mat<f64>, i: usize, j: usize) {
-    if i == j {
-        return;
-    }
-    let n = h.nrows();
-    for col in 0..n {
-        let tmp = h[(i, col)];
-        h[(i, col)] = h[(j, col)];
-        h[(j, col)] = tmp;
-    }
-    for row in 0..n {
-        let tmp = h[(row, i)];
-        h[(row, i)] = h[(row, j)];
-        h[(row, j)] = tmp;
-    }
-}
-
-/// Isolate zero-off-diagonal rows/columns via permutation similarity and balance the irreducible
-/// core `ilo..ihi` in place via exact power-of-two diagonal similarity (`LAPACK dgebal`).
-///
-/// Every floating-point update modifies only normal IEEE-754 exponents (`0`-ULP mantissa error).
-fn osborne_balance_in_place(h: &mut Mat<f64>) -> (usize, usize) {
-    let n = h.nrows();
-    let mut ilo = 0_usize;
-    let mut ihi = n;
-
-    // Phase 1a: Deflate rows in `ilo..ihi` whose off-diagonal entries in `ilo..ihi` are all zero.
-    loop {
-        let mut isolated_row = None;
-        for i in (ilo..ihi).rev() {
-            let all_zero = (ilo..ihi).all(|j| j == i || h[(i, j)] == 0.0);
-            if all_zero {
-                isolated_row = Some(i);
-                break;
-            }
-        }
-        if let Some(r_idx) = isolated_row {
-            symmetric_perm_swap(h, r_idx, ihi - 1);
-            ihi -= 1;
-            if ihi <= ilo + 1 {
-                return (ilo, ihi);
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Phase 1b: Deflate columns in `ilo..ihi` whose off-diagonal entries in `ilo..ihi` are all zero.
-    loop {
-        let mut isolated_col = None;
-        for j in ilo..ihi {
-            let all_zero = (ilo..ihi).all(|i| i == j || h[(i, j)] == 0.0);
-            if all_zero {
-                isolated_col = Some(j);
-                break;
-            }
-        }
-        if let Some(c_idx) = isolated_col {
-            symmetric_perm_swap(h, c_idx, ilo);
-            ilo += 1;
-            if ihi <= ilo + 1 {
-                return (ilo, ihi);
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Phase 2: Iterative radix-2 Osborne diagonal similarity on `ilo..ihi`.
-    let hi_bound = pow2_f64(450);
-    let lo_bound = pow2_f64(-900);
-
-    for _sweep in 0..MAX_OSBORNE_SWEEPS {
-        let mut changed = false;
-        for i in ilo..ihi {
-            let mut c_norm = 0.0_f64;
-            let mut r_norm = 0.0_f64;
-            let mut c_max = 0.0_f64;
-            let mut r_max = 0.0_f64;
-            let mut c_min = f64::INFINITY;
-            let mut r_min = f64::INFINITY;
-
-            for k in ilo..ihi {
-                if k == i {
-                    continue;
-                }
-                let cv = h[(k, i)].abs();
-                if cv > 0.0 {
-                    c_norm += cv;
-                    c_max = c_max.max(cv);
-                    c_min = c_min.min(cv);
-                }
-                let rv = h[(i, k)].abs();
-                if rv > 0.0 {
-                    r_norm += rv;
-                    r_max = r_max.max(rv);
-                    r_min = r_min.min(rv);
-                }
-            }
-
-            if c_norm == 0.0 || r_norm == 0.0 || !c_norm.is_finite() || !r_norm.is_finite() {
-                continue;
-            }
-
-            let sum_orig = c_norm + r_norm;
-            let mut f_exp = 0_i32;
-            let mut c_cur = c_norm;
-            let mut r_cur = r_norm;
-
-            while c_cur < r_cur * 0.5 && f_exp < 400 {
-                if scale_by_pow2_exp(c_max, f_exp + 1) > hi_bound
-                    || scale_by_pow2_exp(r_min, -(f_exp + 1)) < lo_bound
-                {
-                    break;
-                }
-                c_cur *= 2.0;
-                r_cur *= 0.5;
-                f_exp += 1;
-            }
-            while r_cur < c_cur * 0.5 && f_exp > -400 {
-                if scale_by_pow2_exp(r_max, -(f_exp - 1)) > hi_bound
-                    || scale_by_pow2_exp(c_min, f_exp - 1) < lo_bound
-                {
-                    break;
-                }
-                c_cur *= 0.5;
-                r_cur *= 2.0;
-                f_exp -= 1;
-            }
-
-            if f_exp != 0 && (c_cur + r_cur) < OSBORNE_ACCEPT_FACTOR * sum_orig {
-                changed = true;
-                for k in ilo..ihi {
-                    if k != i {
-                        h[(k, i)] = scale_by_pow2_exp(h[(k, i)], f_exp);
-                        h[(i, k)] = scale_by_pow2_exp(h[(i, k)], -f_exp);
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    (ilo, ihi)
+        cs,
+        sn,
+        eig1: Complex64::new(mean, tau),
+        eig2: Complex64::new(mean, -tau),
+    })
 }
 
 /// Reduce `h[ilo..ihi, ilo..ihi]` in place to Upper Hessenberg form via overflow-safe Householder
@@ -377,7 +216,7 @@ fn reduce_to_hessenberg(
     want_z: bool,
 ) -> Result<Option<Mat<f64>>> {
     let n = h.nrows();
-    if ihi <= ilo + 2 {
+    if upper_hessenberg(h, ilo, ihi) {
         if want_z {
             let mut z = Mat::<f64>::try_zeros(n, n)?;
             for i in 0..n {
@@ -608,17 +447,25 @@ fn francis_qr_hessenberg(
             if sub == 0.0 {
                 break;
             }
-            let mut tst = h[(lo - 1, lo - 1)].abs() + h[(lo, lo)].abs();
-            if tst == 0.0 {
-                tst = h[(lo - 1, lo)].abs();
-                if lo >= base_lo + 2 {
-                    tst += h[(lo - 1, lo - 2)].abs();
-                }
-                if lo + 1 < hi {
-                    tst += h[(lo + 1, lo)].abs();
-                }
-            }
-            if sub <= f64::MIN_POSITIVE.max(f64::EPSILON * tst) {
+            // Solve an exactly separated trailing pair as a pair. In larger
+            // blocks the Ahues–Tisseur test checks the effect of dropping c
+            // on the characteristic polynomial, not just its magnitude.
+            let pair = lo + 1 == hi && (lo == base_lo + 1 || h[(lo - 1, lo - 2)] == 0.0);
+            let a = h[(lo - 1, lo - 1)];
+            let d = h[(lo, lo)];
+            let b = h[(lo - 1, lo)].abs();
+            // Compare |bc| <= eps |d| |a-d| without forming a-d, which
+            // may overflow for finite diagonals of opposite signs.
+            let signed_eps = if a >= d { f64::EPSILON } else { -f64::EPSILON };
+            if !pair
+                && sub <= f64::EPSILON * a.abs() + f64::EPSILON * d.abs()
+                && scaled_triple_sum([
+                    [b, sub, 1.0],
+                    [-d.abs(), a, signed_eps],
+                    [d.abs(), d, signed_eps],
+                ])?
+                .0 <= 0.0
+            {
                 h[(lo, lo - 1)] = 0.0;
                 break;
             }
@@ -634,11 +481,28 @@ fn francis_qr_hessenberg(
         if block_size == 2 {
             let i0 = lo;
             let i1 = lo + 1;
-            let s2 = standardize_2x2_schur(h[(i0, i0)], h[(i0, i1)], h[(i1, i0)], h[(i1, i1)]);
-            h[(i0, i0)] = s2.a;
-            h[(i0, i1)] = s2.b;
-            h[(i1, i0)] = s2.c;
-            h[(i1, i1)] = s2.d;
+            // A large isolated eigenvalue can prevent an upward global shift.
+            // Normalize a tiny pair locally so its half-trace and square root
+            // round only after the roots are combined. The rotation is unchanged.
+            let entries = [h[(i0, i0)], h[(i0, i1)], h[(i1, i0)], h[(i1, i1)]];
+            let shift = if entries.iter().all(|x| x.abs() <= f64::MIN_POSITIVE) {
+                1022
+            } else {
+                0
+            };
+            let [a, b, c, d] = entries.map(|x| scale_by_pow2_exp(x, shift));
+            let s2 = solve_2x2(a, b, c, d, z.is_some())?;
+            h[(i0, i0)] = checked_scale(s2.a, -shift)?;
+            h[(i0, i1)] = checked_scale(s2.b, -shift)?;
+            h[(i1, i0)] = checked_scale(s2.c, -shift)?;
+            h[(i1, i1)] = checked_scale(s2.d, -shift)?;
+            if shift != 0 && s2.eig1.im != 0.0 {
+                verify_imaginary_part(
+                    h[(i0, i1)],
+                    h[(i1, i0)],
+                    checked_scale(s2.eig1.im, -shift)?,
+                )?;
+            }
 
             if let Some(z_mat) = z.as_deref_mut()
                 && (s2.cs != 1.0 || s2.sn != 0.0)
@@ -674,22 +538,23 @@ fn francis_qr_hessenberg(
             });
         }
 
-        // 3. Double-shift selection (trailing 2x2 `dlanv2` or Wilkinson exceptional shifts every 10/20 steps).
+        // 3. Double-shift selection (trailing 2x2 `dlanv2` or Wilkinson exceptional shifts every ten steps).
         let shift_block = if stag_iters == 10 || stag_iters == 30 {
             let s = h[(hi - 1, hi - 2)].abs() + h[(hi - 2, hi - 3)].abs();
             let a_ad = EXCEPTIONAL_DAT1.mul_add(s, h[(hi - 1, hi - 1)]);
             let b_ad = EXCEPTIONAL_DAT2 * s;
-            standardize_2x2_schur(a_ad, b_ad, s, a_ad)
+            solve_2x2(a_ad, b_ad, s, a_ad, false)
         } else if stag_iters.is_multiple_of(10) {
             let s = h[(lo + 1, lo)].abs() + h[(lo + 2, lo + 1)].abs();
             let a_ad = EXCEPTIONAL_DAT1.mul_add(s, h[(lo, lo)]);
             let b_ad = EXCEPTIONAL_DAT2 * s;
-            standardize_2x2_schur(a_ad, b_ad, s, a_ad)
+            solve_2x2(a_ad, b_ad, s, a_ad, false)
         } else {
             let m1 = hi - 2;
             let m2 = hi - 1;
-            standardize_2x2_schur(h[(m1, m1)], h[(m1, m2)], h[(m2, m1)], h[(m2, m2)])
+            solve_2x2(h[(m1, m1)], h[(m1, m2)], h[(m2, m1)], h[(m2, m2)], false)
         };
+        let shift_block = shift_block?;
         let rt1r = shift_block.eig1.re;
         let rt1i = shift_block.eig1.im;
         let rt2r = shift_block.eig2.re;
@@ -785,41 +650,43 @@ fn francis_qr_hessenberg(
     Ok(())
 }
 
-/// Extract eigenvalues in diagonal index order `0..n` from a converged quasi-upper-triangular
-/// Real Schur matrix `t_scaled` and unscale them by `-global_shift`.
+/// Extract canonical blocks in diagonal order, undoing the shift only
+/// on the active submatrix. Isolated eigenvalues stayed in original units.
 fn extract_unscaled_eigenvalues(
-    t_scaled: MatRef<'_, f64>,
+    t: MatRef<'_, f64>,
+    lo: usize,
+    hi: usize,
     global_shift: i32,
 ) -> Result<Vec<Complex64>> {
-    let n = t_scaled.nrows();
+    let n = t.nrows();
     let mut eigs = Vec::with_capacity(n);
-    let mut i = 0_usize;
+    let mut i = 0;
     while i < n {
-        if i + 1 < n && t_scaled[(i + 1, i)] != 0.0 {
-            let re_scaled = 0.5 * (t_scaled[(i, i)] + t_scaled[(i + 1, i + 1)]);
-            let im_scaled = t_scaled[(i, i + 1)].abs().sqrt() * t_scaled[(i + 1, i)].abs().sqrt();
-            let re = scale_by_pow2_exp(re_scaled, -global_shift);
-            let im = scale_by_pow2_exp(im_scaled, -global_shift);
-            if !re.is_finite() || !im.is_finite() {
+        let k = if (lo..hi).contains(&i) {
+            -global_shift
+        } else {
+            0
+        };
+        let re = checked_scale(t[(i, i)], k)?;
+        if i + 1 < n && t[(i + 1, i)] != 0.0 {
+            let b = t[(i, i + 1)];
+            let c = t[(i + 1, i)];
+            if b == 0.0
+                || b.signum() == c.signum()
+                || !b.is_finite()
+                || !c.is_finite()
+                || t[(i, i)] != t[(i + 1, i + 1)]
+            {
                 return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "RealSchur complex eigenvalue pair at ({i}, {}) overflowed finite f64 range",
-                        i + 1
-                    ),
+                    detail: format!("RealSchur invalid block at {i}"),
                 });
             }
+            let (m, e) = scaled_triple_sum([[b, c, 1.0]])?;
+            let im = sqrt_abs((m, e + 2 * k))?;
             eigs.push(Complex64::new(re, im));
             eigs.push(Complex64::new(re, -im));
             i += 2;
         } else {
-            let re = scale_by_pow2_exp(t_scaled[(i, i)], -global_shift);
-            if !re.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "RealSchur real eigenvalue at index {i} overflowed finite f64 range"
-                    ),
-                });
-            }
             eigs.push(Complex64::from_real(re));
             i += 1;
         }
@@ -827,8 +694,115 @@ fn extract_unscaled_eigenvalues(
     Ok(eigs)
 }
 
+/// Recover an orthogonal basis after diagonal balancing. In permuted
+/// coordinates the balanced active block satisfies B = Q S Q^T. From
+/// D Q = U R we get A = U (R S R^-1) U^T. Forming the triangular
+/// inverse is ill-conditioned, so project the original A onto U instead.
+/// Isolated rows and columns have Q = I and do not need diagonal scaling.
+fn restore_orthogonal(
+    a: MatRef<'_, f64>,
+    t: &mut Mat<f64>,
+    z: &mut Mat<f64>,
+    eigs: &[Complex64],
+    balance: Balance,
+) -> Result<i32> {
+    let n = t.nrows();
+    let min = balance.powers.iter().copied().min().unwrap_or(0);
+    let max = balance.powers.iter().copied().max().unwrap_or(0);
+    let offset = centered_spectrum_shift(min, max);
+    for i in 0..n {
+        for j in 0..n {
+            t[(i, j)] = checked_scale(z[(i, j)], balance.powers[i] + offset)?;
+            z[(i, j)] = if balance.perm[j] == i { 1.0 } else { 0.0 };
+        }
+    }
+    for k in 0..n {
+        for i in k + 1..n {
+            if t[(i, k)] == 0.0 {
+                continue;
+            }
+            let (cs, sn, r) = givens_rotation(t[(k, k)], t[(i, k)]);
+            t[(k, k)] = r;
+            apply_givens_rows(t.as_mut().subcols_mut(k + 1, n - k - 1)?, k, i, cs, sn)?;
+            apply_givens_cols(z.as_mut(), k, i, cs, sn)?;
+        }
+        if t[(k, k)] == 0.0 || !t[(k, k)].is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: format!("RealSchur lost rank recovering column {k}"),
+            });
+        }
+    }
+    let mut norm = 0.0f64;
+    for j in 0..n {
+        for i in 0..n {
+            t[(i, j)] = a[(i, j)];
+            norm = norm.max(a[(i, j)].abs());
+        }
+    }
+    let shift = prescale(t, 0, n);
+    let par = auto_gemm_par(n, n, n);
+    let tmp = gemm(z.as_ref().transpose(), t.as_ref(), par)?;
+    gemm_into(
+        0.0,
+        t.as_mut(),
+        1.0,
+        tmp.as_ref(),
+        z.as_ref(),
+        par,
+        &mut Workspace::new(),
+    )?;
+
+    // Preserve the balanced roots, including the tiny subdiagonal
+    // determined by b' c' = -im^2. Bound every change to U^T A U.
+    let tolerance = scale_by_pow2_exp(norm, shift) * (32.0 * f64::EPSILON * n as f64);
+    let replace = |slot: &mut f64, value: f64| -> Result<()> {
+        if !(*slot - value).is_finite() || (*slot - value).abs() > tolerance {
+            return Err(Error::NumericalInstability {
+                detail: "RealSchur failed the orthogonal projection residual check".to_owned(),
+            });
+        }
+        *slot = value;
+        Ok(())
+    };
+    let mut k = 0;
+    while k < n {
+        let end = if eigs[k].im == 0.0 { k + 1 } else { k + 2 };
+        if end == k + 2 {
+            let j = k + 1;
+            let (x, y, _) = givens_rotation(t[(k, j)] + t[(j, k)], t[(k, k)] - t[(j, j)]);
+            let cs = (0.5 * (1.0 + x)).sqrt();
+            let sn = -0.5 * y / cs;
+            apply_givens_rows(t.as_mut(), k, j, cs, sn)?;
+            apply_givens_cols(t.as_mut(), k, j, cs, sn)?;
+            apply_givens_cols(z.as_mut(), k, j, cs, sn)?;
+            let (p, q) = if t[(k, j)].abs() >= t[(j, k)].abs() {
+                (k, j)
+            } else {
+                (j, k)
+            };
+            let im = checked_scale(eigs[k].im, shift)?;
+            if t[(p, q)] == 0.0 {
+                replace(&mut t[(p, q)], im)?;
+            }
+            let small = divide_scaled(scaled_triple_sum([[-im, im, 1.0]])?, t[(p, q)])?;
+            replace(&mut t[(q, p)], small)?;
+        }
+        for j in k..end {
+            replace(&mut t[(j, j)], checked_scale(eigs[j].re, shift)?)?;
+            for i in end..n {
+                replace(&mut t[(i, j)], 0.0)?;
+            }
+        }
+        k = end;
+    }
+    Ok(shift)
+}
+
 /// Real Schur decomposition $A = Z T Z^\top$ of a real square nonsymmetric matrix
 /// $A \in \mathbb{R}^{n \times n}$.
+///
+/// With the iteration budget proportional to the matrix dimension, the
+/// full decomposition takes at most cubic time and quadratic storage.
 ///
 /// - $Z \in \mathbb{R}^{n \times n}$ is orthogonal ($Z^\top Z = I_n$).
 /// - $T \in \mathbb{R}^{n \times n}$ is quasi-upper-triangular with $1 \times 1$ blocks for real
@@ -849,89 +823,66 @@ impl RealSchur {
     /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::DimensionMismatch`] if `a` is
     /// not square, [`Error::NonFiniteInput`] if `a` contains `NaN` or `±Inf`,
     /// [`Error::ConvergenceFailure`] if Francis QR iteration fails to converge, or
-    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation failure,
+    /// unrepresentable output, or an inaccurate recovery of the orthogonal Schur form.
     pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
         let n = validate_non_empty_square_mat("RealSchur::factor", a)?;
         validate_finite_mat_named("a", a)?;
 
-        if n == 1 {
-            let v = a[(0, 0)];
-            let mut t = Mat::<f64>::try_zeros(1, 1)?;
-            t[(0, 0)] = v;
-            let mut z = Mat::<f64>::try_zeros(1, 1)?;
-            z[(0, 0)] = 1.0;
-            return Ok(Self {
-                t,
-                z,
-                eigs: vec![Complex64::from_real(v)],
-            });
-        }
-
-        let mut max_abs = 0.0_f64;
-        for j in 0..n {
-            for i in 0..n {
-                let av = a[(i, j)].abs();
-                if av > max_abs {
-                    max_abs = av;
-                }
-            }
-        }
-        if max_abs == 0.0 {
-            let t = Mat::<f64>::try_zeros(n, n)?;
-            let mut z = Mat::<f64>::try_zeros(n, n)?;
-            for i in 0..n {
-                z[(i, i)] = 1.0;
-            }
-            return Ok(Self {
-                t,
-                z,
-                eigs: vec![Complex64::from_real(0.0); n],
-            });
-        }
-
-        let max_exp = ilog2_floor_pos(max_abs);
-        let global_shift =
-            if !(-SCHUR_GLOBAL_EXP_THRESH..=SCHUR_GLOBAL_EXP_THRESH).contains(&max_exp) {
-                -max_exp
-            } else {
-                0
-            };
-
         let mut t = Mat::<f64>::try_zeros(n, n)?;
         for j in 0..n {
             for i in 0..n {
-                t[(i, j)] = scale_by_pow2_exp(a[(i, j)], global_shift);
+                t[(i, j)] = a[(i, j)];
             }
         }
-
-        let mut z =
-            reduce_to_hessenberg(&mut t, 0, n, true)?.ok_or_else(|| Error::InvalidInput {
-                detail: "internal Hessenberg builder failed to return orthogonal Z".to_owned(),
-            })?;
-        francis_qr_hessenberg(&mut t, Some(&mut z), 0, n)?;
-
-        // Extract eigenvalues before unscaling `t` so deep-subnormal imaginary parts never lose
-        // precision to premature subdiagonal flushing.
-        let eigs = extract_unscaled_eigenvalues(t.as_ref(), global_shift)?;
-
-        if global_shift != 0 {
+        let mut balance = Balance {
+            perm: (0..n).collect(),
+            powers: vec![0; n],
+        };
+        let (ilo, ihi) = osborne_balance_in_place(&mut t, Some(&mut balance));
+        let balanced = balance.powers.iter().any(|&p| p != 0);
+        let (lo, hi) = if balanced { (ilo, ihi) } else { (0, n) };
+        if balanced {
+            // Couplings to isolated indices do not affect the spectrum.
+            // Recover them from the original matrix during projection.
             for j in 0..n {
                 for i in 0..n {
-                    let val = scale_by_pow2_exp(t[(i, j)], -global_shift);
-                    if !val.is_finite() {
-                        return Err(Error::NumericalInstability {
-                            detail: format!(
-                                "RealSchur::factor Schur entry ({i}, {j}) overflowed finite f64 range"
-                            ),
-                        });
+                    if i != j && (!(lo..hi).contains(&i) || !(lo..hi).contains(&j)) {
+                        t[(i, j)] = 0.0;
                     }
-                    t[(i, j)] = val;
                 }
             }
         }
+        let global_shift = prescale(&mut t, lo, hi);
+        let mut z =
+            reduce_to_hessenberg(&mut t, lo, hi, true)?.ok_or_else(|| Error::InvalidInput {
+                detail: "internal Hessenberg builder failed to return orthogonal Z".to_owned(),
+            })?;
+        francis_qr_hessenberg(&mut t, Some(&mut z), lo, hi)?;
+
+        // Extract eigenvalues before unscaling `t` so deep-subnormal imaginary parts never lose
+        // precision to premature subdiagonal flushing.
+        let eigs = extract_unscaled_eigenvalues(t.as_ref(), lo, hi, global_shift)?;
+        let global_shift = if balanced {
+            restore_orthogonal(a, &mut t, &mut z, &eigs, balance)?
+        } else {
+            if balance.perm.iter().enumerate().any(|(i, &j)| i != j) {
+                let mut tmp = vec![0.0; n];
+                for j in 0..n {
+                    for i in 0..n {
+                        tmp[balance.perm[i]] = z[(i, j)];
+                    }
+                    for i in 0..n {
+                        z[(i, j)] = tmp[i];
+                    }
+                }
+            }
+            global_shift
+        };
 
         for j in 0..n {
             for i in 0..n {
+                t[(i, j)] = checked_scale(t[(i, j)], -global_shift)?;
                 if !z[(i, j)].is_finite() {
                     return Err(Error::NumericalInstability {
                         detail: format!(
@@ -942,6 +893,13 @@ impl RealSchur {
             }
         }
 
+        // In the subnormal range even nonzero rounding of an off-diagonal
+        // can change the radius by a large relative amount.
+        for (i, lambda) in eigs.iter().enumerate() {
+            if lambda.im > 0.0 {
+                verify_imaginary_part(t[(i, i + 1)], t[(i + 1, i)], lambda.im)?;
+            }
+        }
         Ok(Self { t, z, eigs })
     }
 
@@ -982,8 +940,8 @@ impl RealSchur {
 }
 
 /// Compute all complex eigenvalues of a real non-empty square matrix $A \in \mathbb{R}^{n \times n}$
-/// via exact global power-of-two scaling, permutation isolation, `0`-ULP power-of-two Osborne
-/// diagonal balancing (`dgebal`), Householder reduction to Upper Hessenberg form, and Francis
+/// via permutation isolation, exact power-of-two Osborne diagonal balancing (`dgebal`),
+/// centered scaling, Householder reduction to upper Hessenberg form, and Francis
 /// implicit double-shift QR iteration (without accumulating Schur vectors $Z$).
 ///
 /// # Errors
@@ -996,430 +954,18 @@ pub fn real_eigenvalues(a: MatRef<'_, f64>) -> Result<Vec<Complex64>> {
     let n = validate_non_empty_square_mat("real_eigenvalues", a)?;
     validate_finite_mat_named("a", a)?;
 
-    if n == 1 {
-        return Ok(vec![Complex64::from_real(a[(0, 0)])]);
-    }
-
-    let mut max_abs = 0.0_f64;
-    for j in 0..n {
-        for i in 0..n {
-            let av = a[(i, j)].abs();
-            if av > max_abs {
-                max_abs = av;
-            }
-        }
-    }
-    if max_abs == 0.0 {
-        return Ok(vec![Complex64::from_real(0.0); n]);
-    }
-
-    let max_exp = ilog2_floor_pos(max_abs);
-    let global_shift = if !(-SCHUR_GLOBAL_EXP_THRESH..=SCHUR_GLOBAL_EXP_THRESH).contains(&max_exp) {
-        -max_exp
-    } else {
-        0
-    };
-
     let mut h = Mat::<f64>::try_zeros(n, n)?;
     for j in 0..n {
         for i in 0..n {
-            h[(i, j)] = scale_by_pow2_exp(a[(i, j)], global_shift);
+            h[(i, j)] = a[(i, j)];
         }
     }
-
-    let (ilo, ihi) = osborne_balance_in_place(&mut h);
-    // Clean isolated subdiagonal entries outside `ilo..ihi` so `extract_unscaled_eigenvalues`
-    // treats `0..ilo` and `ihi..n` strictly as 1x1 diagonal blocks.
-    for k in 0..ilo {
-        if k + 1 < n {
-            h[(k + 1, k)] = 0.0;
-        }
-    }
-    for k in ihi..n {
-        if k > 0 {
-            h[(k, k - 1)] = 0.0;
-        }
-    }
-
+    let (ilo, ihi) = osborne_balance_in_place(&mut h, None);
+    let global_shift = prescale(&mut h, ilo, ihi);
     if ihi > ilo + 1 {
         let _ = reduce_to_hessenberg(&mut h, ilo, ihi, false)?;
         francis_qr_hessenberg(&mut h, None, ilo, ihi)?;
     }
 
-    extract_unscaled_eigenvalues(h.as_ref(), global_shift)
-}
-
-#[cfg(test)]
-mod tests {
-    use linearspan_blas::gemm;
-    use linearspan_core::{Complex64, Error, Mat, MatRef, Par, frobenius_norm};
-
-    use super::{RealSchur, real_eigenvalues, standardize_2x2_schur};
-    use crate::Lu;
-
-    fn verify_schur_invariants(a: MatRef<'_, f64>, schur: &RealSchur, tol: f64) {
-        let n = a.nrows();
-        assert_eq!(schur.len(), n);
-        assert!(!schur.is_empty());
-        let z = schur.z();
-        let t = schur.t();
-
-        // 1. Orthogonality ||Z^T Z - I||_F <= tol.
-        let ztz = gemm(z.transpose(), z, Par::Seq).unwrap();
-        let mut ortho_diff = ztz;
-        for i in 0..n {
-            ortho_diff[(i, i)] -= 1.0;
-        }
-        let ortho_err = frobenius_norm(ortho_diff.as_ref()).unwrap();
-        assert!(
-            ortho_err <= tol,
-            "orthogonality error ||Z^T Z - I||_F = {ortho_err:e} > {tol:e} (n={n})"
-        );
-
-        // 2. Canonical quasi-upper-triangular structure of T.
-        let mut i = 0_usize;
-        while i < n {
-            if i + 1 < n && t[(i + 1, i)] != 0.0 {
-                // Must be canonical 2x2 complex block: T[i,i] == T[i+1,i+1] and b, c nonzero with opposite signs
-                // (check signum() rather than `b * c < 0.0`, which underflows to -0.0 at 1e-300 / subnormals!).
-                assert_eq!(t[(i, i)].to_bits(), t[(i + 1, i + 1)].to_bits());
-                assert!(t[(i, i + 1)] != 0.0 && t[(i, i + 1)].signum() != t[(i + 1, i)].signum());
-                for r in (i + 2)..n {
-                    assert_eq!(t[(r, i)], 0.0);
-                    assert_eq!(t[(r, i + 1)], 0.0);
-                }
-                i += 2;
-            } else {
-                for r in (i + 1)..n {
-                    assert_eq!(t[(r, i)], 0.0);
-                }
-                i += 1;
-            }
-        }
-
-        // 3. Backward reconstruction ||A - Z T Z^T||_F / ||A||_F <= tol.
-        let zt = gemm(z, t, Par::Seq).unwrap();
-        let ztzt = gemm(zt.as_ref(), z.transpose(), Par::Seq).unwrap();
-        let diff = Mat::from_fn(n, n, |r, c| a[(r, c)] - ztzt[(r, c)]);
-        let a_norm = frobenius_norm(a).unwrap();
-        let rel_err = if a_norm > 0.0 {
-            frobenius_norm(diff.as_ref()).unwrap() / a_norm
-        } else {
-            frobenius_norm(diff.as_ref()).unwrap()
-        };
-        assert!(
-            rel_err <= tol,
-            "reconstruction error ||A - Z T Z^T||_F / ||A||_F = {rel_err:e} > {tol:e} (n={n})"
-        );
-
-        // 4. Trace == sum(eigenvalues).
-        let tr_a: f64 = (0..n).map(|k| a[(k, k)]).sum();
-        let sum_re: f64 = schur.eigenvalues().iter().map(|z| z.re).sum();
-        let sum_im: f64 = schur.eigenvalues().iter().map(|z| z.im).sum();
-        assert!(
-            (tr_a - sum_re).abs() <= 10.0 * tol * a_norm.max(1.0),
-            "trace mismatch: tr(A)={tr_a}, sum(re)={sum_re}"
-        );
-        assert!(sum_im.abs() <= 10.0 * tol * a_norm.max(1.0));
-    }
-
-    fn assert_eigs_multiset_close(got: &[Complex64], expected: &[Complex64], tol: f64) {
-        assert_eq!(got.len(), expected.len());
-        let mut used = vec![false; expected.len()];
-        for &g in got {
-            let mut best_idx = 0;
-            let mut best_dist = f64::INFINITY;
-            for (idx, &e) in expected.iter().enumerate() {
-                if !used[idx] {
-                    let d = (g - e).norm();
-                    if d < best_dist {
-                        best_dist = d;
-                        best_idx = idx;
-                    }
-                }
-            }
-            used[best_idx] = true;
-            assert!(
-                best_dist <= tol,
-                "unmatched eigenvalue {g}: closest expected {} at dist {best_dist:e} > {tol:e}",
-                expected[best_idx]
-            );
-        }
-    }
-
-    #[test]
-    fn dlanv2_canonical_2x2_covers_real_defective_asymmetric_and_complex_blocks() {
-        let cases = [
-            (2.0_f64, 3.0, 0.0, -1.0), // already upper triangular
-            (2.0, 0.0, -4.0, 5.0),     // lower triangular
-            (1.0, 1.0, 0.0, 1.0),      // defective Jordan [[1, 1], [0, 1]]
-            (3.0, -1.0, 1.0, 1.0),     // non-triangular defective (lambda = 2, 2)
-            (2.0, -1e-15, 1e15, 0.0),  // 10^30 scale asymmetry defective
-            (4.0, -5.0, 2.0, 0.0),     // skewed complex 2 +- i sqrt(6)
-            (0.0, -2.5, 2.5, 0.0),     // pure rotation +- 2.5 i
-            (1.5, 2.0, 3.0, -0.5),     // real distinct
-        ];
-        for (a, b, c, d) in cases {
-            let s = standardize_2x2_schur(a, b, c, d);
-            assert!((s.cs * s.cs + s.sn * s.sn - 1.0).abs() <= 1e-14);
-            // Verify G * M * G^T == M_out
-            let m = Mat::from_row_major_slice(&[a, b, c, d], 2, 2).unwrap();
-            let g = Mat::from_row_major_slice(&[s.cs, s.sn, -s.sn, s.cs], 2, 2).unwrap();
-            let gm = gemm(g.as_ref(), m.as_ref(), Par::Seq).unwrap();
-            let gmgt = gemm(gm.as_ref(), g.as_ref().transpose(), Par::Seq).unwrap();
-            let out = Mat::from_row_major_slice(&[s.a, s.b, s.c, s.d], 2, 2).unwrap();
-            let diff = Mat::from_fn(2, 2, |i, j| gmgt[(i, j)] - out[(i, j)]);
-            let norm_m = frobenius_norm(m.as_ref()).unwrap().max(1.0);
-            assert!(frobenius_norm(diff.as_ref()).unwrap() <= 1e-14 * norm_m);
-            if s.eig1.im == 0.0 {
-                assert_eq!(s.c, 0.0);
-            } else {
-                assert_eq!(s.a.to_bits(), s.d.to_bits());
-                assert!(s.b * s.c < 0.0);
-            }
-        }
-    }
-
-    #[test]
-    fn small_1x1_2x2_jordan_and_badly_scaled_var_companion_matrices() {
-        // n = 1
-        let a1 = Mat::from_row_major_slice(&[-3.75], 1, 1).unwrap();
-        let s1 = RealSchur::factor(a1.as_ref()).unwrap();
-        verify_schur_invariants(a1.as_ref(), &s1, 1e-14);
-        assert_eq!(s1.eigenvalues(), &[Complex64::from_real(-3.75)]);
-        assert_eq!(
-            real_eigenvalues(a1.as_ref()).unwrap(),
-            vec![Complex64::from_real(-3.75)]
-        );
-
-        // n = 2: real distinct, repeated, complex conjugate, defective Jordan [[1, 1], [0, 1]]
-        for (mat_data, expected) in [
-            (
-                [4.0, 1.0, 2.0, 3.0],
-                [Complex64::from_real(2.0), Complex64::from_real(5.0)],
-            ),
-            (
-                [1.0, 1.0, 0.0, 1.0],
-                [Complex64::from_real(1.0), Complex64::from_real(1.0)],
-            ),
-            (
-                [3.0, -1.0, 1.0, 1.0],
-                [Complex64::from_real(2.0), Complex64::from_real(2.0)],
-            ),
-            (
-                [1.0, -2.0, 2.0, 1.0],
-                [Complex64::new(1.0, -2.0), Complex64::new(1.0, 2.0)],
-            ),
-        ] {
-            let m = Mat::from_row_major_slice(&mat_data, 2, 2).unwrap();
-            let schur = RealSchur::factor(m.as_ref()).unwrap();
-            verify_schur_invariants(m.as_ref(), &schur, 1e-13);
-            let got_e = real_eigenvalues(m.as_ref()).unwrap();
-            assert_eigs_multiset_close(schur.eigenvalues(), &expected, 1e-13);
-            assert_eigs_multiset_close(&got_e, &expected, 1e-13);
-        }
-
-        // VAR companion matrices: roots strictly inside (0.8, 0.6 +- 0.5i), on (1.0, e^{+-i pi/3}),
-        // and outside (1.25) the unit circle, plus badly scaled state variables (`1e10` vs `1e-10`).
-        // Polynomial (z - 0.8)(z - 1.0)(z - 1.25)(z^2 - 1.2z + 0.61):
-        // roots = 0.8, 1.0, 1.25, 0.6 + 0.5i, 0.6 - 0.5i.
-        // Expand:
-        // (z - 0.8)(z - 1.25) = z^2 - 2.05 z + 1.0
-        // (z^2 - 2.05 z + 1.0)(z - 1.0) = z^3 - 3.05 z^2 + 3.05 z - 1.0
-        // Multiply by (z^2 - 1.2 z + 0.61):
-        // z^5 + (-3.05 - 1.2) z^4 + (3.05 + 3.66 + 0.61) z^3 + (-1.0 - 3.66 - 1.8605) z^2
-        //     + (1.2 + 1.8605) z - 0.61
-        // = z^5 - 4.25 z^4 + 7.32 z^3 - 6.5205 z^2 + 3.0605 z - 0.61
-        let phi = [4.25_f64, -7.32, 6.5205, -3.0605, 0.61];
-        let mut comp = Mat::<f64>::zeros(5, 5);
-        for j in 0..5 {
-            comp[(0, j)] = phi[j];
-        }
-        for i in 1..5 {
-            comp[(i, i - 1)] = 1.0;
-        }
-        let schur_c = RealSchur::factor(comp.as_ref()).unwrap();
-        verify_schur_invariants(comp.as_ref(), &schur_c, 1e-13);
-
-        // Badly scaled similarity transform D^{-1} * comp * D with D = diag(1, 1e5, 1e10, 1e15, 1e20)
-        // where unbalanced QR loses accuracy while Osborne-balanced `real_eigenvalues` stays tight!
-        let d_scales = [1.0_f64, 1e5, 1e10, 1e15, 1e20];
-        let comp_bad = Mat::from_fn(5, 5, |i, j| comp[(i, j)] * (d_scales[j] / d_scales[i]));
-        let eigs_bad = real_eigenvalues(comp_bad.as_ref()).unwrap();
-        let expected_roots = [
-            Complex64::new(0.6, -0.5),
-            Complex64::new(0.6, 0.5),
-            Complex64::from_real(0.8),
-            Complex64::from_real(1.0),
-            Complex64::from_real(1.25),
-        ];
-        assert_eigs_multiset_close(&eigs_bad, &expected_roots, 1e-12);
-    }
-
-    #[test]
-    fn orthogonal_rotation_frank_grcar_wilkinson_and_extreme_scales() {
-        // 1. Block orthogonal rotation matrix (n = 17: 8 planar rotations + 1 reflection = -1),
-        // exercising zero-diagonal cyclic Hessenberg blocks and exceptional shifts!
-        let n_rot = 17;
-        let mut rot = Mat::<f64>::zeros(n_rot, n_rot);
-        for b in 0..8 {
-            let theta = 0.23 * ((b + 1) as f64);
-            let (c, s) = (theta.cos(), theta.sin());
-            rot[(2 * b, 2 * b)] = c;
-            rot[(2 * b, 2 * b + 1)] = -s;
-            rot[(2 * b + 1, 2 * b)] = s;
-            rot[(2 * b + 1, 2 * b + 1)] = c;
-        }
-        rot[(16, 16)] = -1.0;
-        let schur_rot = RealSchur::factor(rot.as_ref()).unwrap();
-        verify_schur_invariants(rot.as_ref(), &schur_rot, 1e-13);
-        for eig in schur_rot.eigenvalues() {
-            assert!((eig.norm() - 1.0).abs() <= 1e-13);
-        }
-
-        // 1b. Classic Francis zero-shift trap: cyclic permutation matrices P_12 (even) & P_13 (odd),
-        // whose eigenvalues are the exact n-th roots of unity exp(2*pi*i*k/n)!
-        for n_cyc in [12_usize, 13_usize] {
-            let mut cyc = Mat::<f64>::zeros(n_cyc, n_cyc);
-            cyc[(0, n_cyc - 1)] = 1.0;
-            for i in 1..n_cyc {
-                cyc[(i, i - 1)] = 1.0;
-            }
-            let schur_cyc = RealSchur::factor(cyc.to_row_major().as_ref()).unwrap();
-            verify_schur_invariants(cyc.as_ref(), &schur_cyc, 1e-13);
-            let got_cyc = real_eigenvalues(cyc.as_ref()).unwrap();
-            let exp_cyc: Vec<Complex64> = (0..n_cyc)
-                .map(|k| {
-                    let ang = 2.0 * core::f64::consts::PI * (k as f64) / (n_cyc as f64);
-                    Complex64::new(ang.cos(), ang.sin())
-                })
-                .collect();
-            assert_eigs_multiset_close(schur_cyc.eigenvalues(), &exp_cyc, 1e-13);
-            assert_eigs_multiset_close(&got_cyc, &exp_cyc, 1e-13);
-        }
-
-        // 2. Grcar nonsymmetric matrix (n = 36, subdiagonal -1, diagonal 1, 3 superdiagonals +1:
-        // classic highly non-normal complex-spectrum benchmark) + determinant check!
-        let n_grcar = 36;
-        let grcar = Mat::from_fn(n_grcar, n_grcar, |i, j| {
-            if i == j + 1 {
-                -1.0
-            } else if j >= i && j <= i + 3 {
-                1.0
-            } else {
-                0.0
-            }
-        });
-        let schur_g = RealSchur::factor(grcar.as_ref()).unwrap();
-        verify_schur_invariants(grcar.as_ref(), &schur_g, 1e-13);
-        let (lu_sign, lu_log_det) = Lu::factor(grcar.as_ref()).unwrap().log_abs_det();
-        let eig_log_det: f64 = schur_g.eigenvalues().iter().map(|z| z.norm().ln()).sum();
-        let neg_real_cnt = schur_g
-            .eigenvalues()
-            .iter()
-            .filter(|z| z.im == 0.0 && z.re < 0.0)
-            .count();
-        let eig_sign = if neg_real_cnt % 2 == 0 { 1.0 } else { -1.0 };
-        assert_eq!(eig_sign, lu_sign);
-        assert!((eig_log_det - lu_log_det).abs() <= 1e-11 * lu_log_det.abs().max(1.0));
-
-        // 3. Frank upper-Hessenberg matrix (n = 16) and Wilkinson nonsymmetric perturbed matrix (n = 50).
-        let n_frank = 16;
-        let frank = Mat::from_fn(n_frank, n_frank, |i, j| {
-            if i > j + 1 {
-                0.0
-            } else {
-                (n_frank - i.max(j)) as f64
-            }
-        });
-        let schur_f = RealSchur::factor(frank.as_ref()).unwrap();
-        verify_schur_invariants(frank.as_ref(), &schur_f, 1e-13);
-
-        let n_wilk = 50;
-        let wilk = Mat::from_fn(n_wilk, n_wilk, |i, j| {
-            let mid = (n_wilk as f64 - 1.0) * 0.5;
-            if i == j {
-                (i as f64 - mid).abs()
-            } else if i == j + 1 {
-                1.0
-            } else if j == i + 1 {
-                -0.85
-            } else if j == i + 2 {
-                0.25
-            } else {
-                0.0
-            }
-        });
-        let schur_w = RealSchur::factor(wilk.as_ref()).unwrap();
-        verify_schur_invariants(wilk.as_ref(), &schur_w, 1e-13);
-
-        // Compare RealSchur eigenvalues vs Osborne-balanced `real_eigenvalues` on n = 50.
-        let ew2 = real_eigenvalues(wilk.as_ref()).unwrap();
-        assert_eigs_multiset_close(schur_w.eigenvalues(), &ew2, 1e-11);
-
-        // 4. Extreme scales: 1e-300, 1e300, and deep subnormals f64::from_bits(1).
-        for scale in [1e-300_f64, 1e300] {
-            let a_ext = Mat::from_row_major_slice(
-                &[
-                    2.0 * scale,
-                    -3.0 * scale,
-                    0.5 * scale,
-                    3.0 * scale,
-                    2.0 * scale,
-                    -scale,
-                    0.0,
-                    0.0,
-                    -4.0 * scale,
-                ],
-                3,
-                3,
-            )
-            .unwrap();
-            let s_ext = RealSchur::factor(a_ext.as_ref()).unwrap();
-            verify_schur_invariants(a_ext.as_ref(), &s_ext, 1e-13);
-            let e_ext = real_eigenvalues(a_ext.as_ref()).unwrap();
-            let exp_ext = [
-                Complex64::from_real(-4.0 * scale),
-                Complex64::new(2.0 * scale, -3.0 * scale),
-                Complex64::new(2.0 * scale, 3.0 * scale),
-            ];
-            assert_eigs_multiset_close(&e_ext, &exp_ext, 1e-13 * scale);
-        }
-
-        // Subnormal complex rotation: [[0, -2*min_sub], [2*min_sub, 0]] -> +- 2*min_sub * i!
-        let min_sub = f64::from_bits(1);
-        let sub_rot =
-            Mat::from_row_major_slice(&[0.0, -2.0 * min_sub, 2.0 * min_sub, 0.0], 2, 2).unwrap();
-        let s_sub = RealSchur::factor(sub_rot.as_ref()).unwrap();
-        verify_schur_invariants(sub_rot.as_ref(), &s_sub, 1e-13);
-        assert_eigs_multiset_close(
-            s_sub.eigenvalues(),
-            &[
-                Complex64::new(0.0, -2.0 * min_sub),
-                Complex64::new(0.0, 2.0 * min_sub),
-            ],
-            0.0,
-        );
-
-        // Fail-closed validation checks: empty, non-square, NaN/Inf, and eigenvalue overflow.
-        assert!(matches!(
-            RealSchur::factor(Mat::<f64>::zeros(0, 0).as_ref()),
-            Err(Error::InvalidInput { .. })
-        ));
-        assert!(matches!(
-            real_eigenvalues(Mat::<f64>::zeros(2, 3).as_ref()),
-            Err(Error::DimensionMismatch { .. })
-        ));
-        let nan_m = Mat::from_row_major_slice(&[1.0, f64::NAN, 0.0, 1.0], 2, 2).unwrap();
-        assert!(matches!(
-            RealSchur::factor(nan_m.as_ref()),
-            Err(Error::NonFiniteInput { index: 2, .. }) // col-major (0, 1) -> col 1 * 2 + 0 = 2
-        ));
-        let overflow_eig =
-            Mat::from_row_major_slice(&[1.2e308, 1.2e308, 1.2e308, 1.2e308], 2, 2).unwrap();
-        assert!(matches!(
-            real_eigenvalues(overflow_eig.as_ref()), // lambda = 2.4e308 > f64::MAX
-            Err(Error::NumericalInstability { .. })
-        ));
-    }
+    extract_unscaled_eigenvalues(h.as_ref(), ilo, ihi, global_shift)
 }
