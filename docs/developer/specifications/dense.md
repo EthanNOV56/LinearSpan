@@ -85,13 +85,15 @@ a nonzero right-hand side whose whole solution rounds to zero returns
   - From order 128, normally use Cuppen divide and conquer with deflation and Gu–Eisenstat eigenvector reconstruction.
   - Keep strongly graded tridiagonal inputs on QR. After deflation, a subblock of subnormal entries can be scaled up independently. Combine shifts before restoring units and enforce a total limit of $35n$ sweeps.
   - For original symmetric tridiagonals, [count roots at rounding boundaries](../architecture/numerics.md#counting-tridiagonal-roots-at-rounding-boundaries) when a nonzero mode may have been lost or a root may overflow. Preserve exact null directions. Report numerical failures separately from non-finite user input.
+  - For [two-by-two inputs](../architecture/numerics.md#certifying-two-symmetric-eigenvalues), keep both triangles when averaging could hide a small mode or change rounding at zero or overflow.
 - `SymEig::factor_into` with `SymEigBuffer` reuses the tridiagonalization scratch and all divide-and-conquer merge vectors. The output and workspace have independent lifetimes. On failure neither this buffer nor the QR and SVD buffers expose partial results.
 - **Spectral utilities:**
   - `nearest_psd(min_eig)` with fast $O(n^3/6)$ Gershgorin + Cholesky SPD certificate shortcut (replaces `alfars-risk/src/spectral.rs::project_psd_in_place`!),
   - `sqrt_psd()` ($A^{1/2}$), `inv_sqrt_psd(tol)` ($A^{-1/2}$ / $(I - H_{gg})^{+1/2}$), `psd_pinv_with_rank(tol)`, `effective_rank()` (Roy–Vetterli entropy) and `participation_ratio()`.
 - **Generalized Symmetric-Definite EVD (`GenSymEig::factor(a, b)` for $A v = \lambda B v$, $B \succ 0$):**
   - Use both triangles of each matrix and [combine averaging with equilibration](../architecture/numerics.md#averaging-before-a-generalized-eigensolve). If both symmetric parts are diagonal, check every pivot of $B$ and divide the corresponding entries once.
-  - Otherwise factor $D B D=L L^\top$ with diagonal powers of two. Reduce $M=L^{-1}(D A D)L^{-\top}$ using two lower solves on one buffer. Given `SymEig` vectors $U$ for $M$, return $V=D L^{-\top} U$. Use the requested worker budget throughout. Applications include Johansen VECM, MANOVA, LDA and LIML.
+  - For difficult two-by-two problems, check the pivot and root rounding against the original entries. If the stored columns lose independence in the $B$ inner product, return `Error::NumericalInstability`.
+  - For the general reduction, factor $D B D=L L^\top$ with diagonal powers of two. Reduce $M=L^{-1}(D A D)L^{-\top}$ using two lower solves on one buffer. Given `SymEig` vectors $U$ for $M$, return $V=D L^{-\top} U$. Use the requested worker budget throughout. Applications include Johansen VECM, MANOVA, LDA and LIML.
 
 ### 1.6 Real Nonsymmetric Eigenvalues & Real Schur Form (`schur.rs`)
 - **Algorithm:** Exact power-of-two balancing/scaling + Householder reduction to Upper Hessenberg + Francis implicit double-shift QR iteration with Wilkinson exceptional shifts, producing quasi-upper-triangular Real Schur $A = Z T Z^\top$ and `Vec<Complex64>` eigenvalues.

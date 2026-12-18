@@ -138,7 +138,20 @@ $$
 
 This costs $O(p^2)$ work and $O(p)$ scratch for $p$ columns. It can be
 pessimistic. A unit upper triangle filled with ones has a bidiagonal inverse,
-yet the recurrence gives $d_1=2^{p-1}$. For larger problems a second pass
+yet the recurrence gives $d_1=2^{p-1}$.
+
+For [short panels](../../../crates/linearspan-dense/src/qr/compact.rs)
+let $h=\min_i|R_{ii}|$. If $p\le16$ and every entry is bounded by $2h$,
+a column update increases the largest pending numerator $B$ to at most
+$B+2h(B/h)=3B$ in exact arithmetic. Allow a factor of four per step
+and two for the final division. At most 15 steps give
+$d_i<2^{31}/h$. Each column norm is at most $8h$ before rounding.
+Including the factor of ten, the margin is below $2^7\tau h$ for
+relative tolerance $\tau$. Thus the product is below $1/2$ when
+$\tau\le2^{-39}$. Range checks protect the norms, divisions and margin.
+If any condition fails, compute the original bound by substitution.
+
+For larger problems a second pass
 retains cancellation inside diagonal blocks. For a block $J$ with diagonal
 $D=R_{J,J}$ and trailing columns $K$, the elementwise bound is
 
@@ -483,9 +496,21 @@ permutes these rows and checks that the trial restarts and returns the
 same singularity diagnostic as ordinary partial pivoting. A computed
 zero pivot alone cannot certify exact rank.
 
+### Sharing the updates of two pivots
+
+Within a panel the second pivot depends only on the updated second
+column. Let $l$ contain the first multipliers and let $P$ exchange the
+second pivot row with its chosen successor. For a later column $c$
+with top entry $u$, $P(c-lu)=Pc-(Pl)u$ on the remaining rows. Move
+the old entries and their multipliers together. The two updates can
+then share a pass as long as each subtraction keeps its original
+rounding order. Moving just $c$ would apply the wrong multipliers.
+The [panel code](../../../crates/linearspan-dense/src/lu.rs) also
+preserves the first maximum on ties.
+
 ### When can an LU update wait?
 
-A successful trial never swaps two rows during elimination. Once panel
+A successful permutation trial never swaps two rows during elimination. Once panel
 $p$ is factored, its multipliers remain fixed. For any later column
 group $J$, solve $L_{pp}U_{pJ}=A_{pJ}$, then apply
 $A_{>p,J}\gets A_{>p,J}-L_{>p,p}U_{pJ}$. Both operations depend only
@@ -699,6 +724,61 @@ could each round to $\mu$. A single division rounds to zero, which
 the solver rejects because the root is nonzero. Test $AV=BV\Lambda$
 in common scaled units and check $V^\top B V=I$ after restoring the
 eigenvectors.
+
+### Certifying two symmetric eigenvalues
+
+With diagonal entries 1 and off-diagonals 2 and $2^{-60}$, the smaller
+eigenvalue of the symmetric part is $-2^{-61}$. Averaging first in
+binary64 makes it zero. Another failure occurs for
+$A=\left(\begin{smallmatrix}\mathrm{MAX}&\mu\\\mu&\mu\end{smallmatrix}\right)$
+and $B=2I$. The off-diagonal puts the smaller root just below $\mu/2$.
+It is nonzero but rounds to zero. Returning a structural zero would give
+the wrong rank.
+
+The [two-by-two solver](../../../crates/linearspan-dense/src/symeig/pencil.rs)
+retains both triangles. Write $a,d$ and $b,e$ for the diagonals of
+$A$ and $B$. Let $z$ and $u$ be the sums of their respective off-diagonals.
+All formulas below use symmetric parts. Define
+
+$$
+P_A=4ad-z^2,\quad P_B=4be-u^2,\quad C=2ae+2bd-zu.
+$$
+
+For $b>0$, the sign of $P_B$ settles positive definiteness. The
+characteristic equation is $P_B\lambda^2-2C\lambda+P_A=0$. Its coefficients
+give the inertia at zero. To check a rounding boundary $t$, count the
+negative and zero eigenvalues of $A-tB$. Congruence by $B^{-1/2}$
+preserves these counts, so they count roots below and at $t$.
+The determinant and trace suffice. At a midpoint of adjacent floats
+$x,y$, expand $2A-(x+y)B$ as products of original entries, keeping
+$x,y$ separate. Accumulating products of up to four factors preserves
+the determinant sign. The ordinary case takes $B=I$. Both solvers use
+the same [nearest-even search](../../../crates/linearspan-dense/src/symeig/sturm.rs).
+
+For directions, $Av$ and $Bv$ must be parallel. Write
+$Q=bz-au$, $R=ez-du$, $T=ae-bd$. A direction $(x,y)$ satisfies
+
+$$
+Qx^2-2Txy-Ry^2=0,\qquad C^2-P_AP_B=4(T^2+QR).
+$$
+
+Add the square root of $T^2+QR$ to $T$ with the sign of $T$, obtaining
+$H$. The directions $(H,Q)$ and $(-R,H)$ avoid subtracting nearly
+equal roots. For a repeated root, reduce a pair of coordinate vectors
+in the $B$ inner product and take a short vector and its $B$-orthogonal
+complement. Distinct exact roots also admit the identity
+$\operatorname{adj}(A-\lambda_i B)=(\lambda_j-\lambda_i)\det(B)v_i v_i^\top$,
+where $v_i^\top Bv_i=1$.
+
+A finite pair of roots can still have eigenvectors that round to the
+same line. Check the stored columns against $V^\top BV=I$. The
+exceptional path rejects entrywise defects above $4\sqrt{\epsilon}$,
+where $\epsilon=2^{-52}$. This threshold allows for loss of precision
+in a nearly singular metric. A replacement using a common multiplier
+must also pass the original equation. For subnormal eigenvalues allow
+up to $(\mu/2)|(Bv)_i|$ per residual component for final rounding.
+These checks apply to difficult pairs. Ordinary inputs retain the
+usual rounded factorization.
 
 ### Splitting a symmetric tridiagonal problem
 

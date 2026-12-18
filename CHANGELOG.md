@@ -45,7 +45,9 @@
 - `GenSymEig` preserves [half-subnormal averages](docs/developer/architecture/numerics.md#averaging-before-a-generalized-eigensolve)
   through equilibration. When both symmetric parts are diagonal, each
   eigenvalue is a single division. A nonzero root that rounds to zero
-  returns `NumericalInstability`.
+  returns `NumericalInstability`. Both symmetric eigensolvers now check
+  [sensitive two-by-two problems](docs/developer/architecture/numerics.md#certifying-two-symmetric-eigenvalues)
+  against the original entries before discarding a tiny root.
 - Sparse and banded SPD solves use per-coordinate binary scaling.
   PCG checks symmetry and the true residual in the original units.
 
@@ -109,7 +111,8 @@
   copy the computed triangle without changing the reduction order.
 - `SmallQr` packs the design and responses together and applies each
   reflector once across the trailing columns. Short columns share
-  compensated passes for scaling. The rank cutoff is unchanged.
+  compensated passes for scaling. Short QR trials can certify column
+  separation with a single scan. The rank cutoff is unchanged.
 - Narrow row-major Gram products can use a direct AVX2 kernel without
   packing. It preserves the order of the fused multiply-adds and panel sums.
 - The [user guide](docs/user-guide/README.md) explains solver choice,
@@ -137,9 +140,12 @@
   Rounding can change in the last few bits. Sensitive pivots trigger a
   second pass with fused updates.
 - Direct AVX2/FMA matrix products keep an 8-by-4 output tile in registers.
-  Column-major Cholesky factors a tall panel in one pass.
+  Selected single-panel products validate both factors through disjoint
+  output tiles before writing to the destination. Column-major Cholesky
+  factors a tall panel in one pass.
 - Blocked LU stages the solved panel and updates the entire trailing matrix
-  with one GEMM. The temporary panel grows with the remaining matrix width.
+  with one GEMM. Successive pivots can share a pass over later columns.
+  Column-major triangular solves update four columns together.
   `blas3::gemm_workspace_bytes` and `blas3::gemm_into_with_frame` let a
   caller reserve GEMM scratch beside a live panel.
 - The benchmark CLI separates owned and reusable operations. Run
