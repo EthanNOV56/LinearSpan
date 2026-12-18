@@ -13,10 +13,10 @@ import sys
 import time
 
 if __package__:
-    from .compare_benchmarks import SAMPLED_HEADER
+    from .compare_benchmarks import ECOSYSTEM_HEADER
     from .ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 else:
-    from compare_benchmarks import SAMPLED_HEADER
+    from compare_benchmarks import ECOSYSTEM_HEADER
     from ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +43,14 @@ def specialist():
 
 def python_engine(engine):
     return engine == "numpy" or engine.startswith("scipy-")
+
+
+def thread_budget(engine, threads):
+    # An opt-in LAPACK build also links OpenBLAS into the Rayon workers.
+    # Allow only the active runtime to start a multithreaded pool.
+    rayon = engine in ("linearspan", "faer")
+    return {k: str(threads) if (k == "RAYON_NUM_THREADS") == rayon else "1"
+            for k in THREAD_VARS}
 
 
 def stats(raw, inner):
@@ -215,7 +223,7 @@ def worker(binary, case, engine, x, y, payload):
         binary = binary.with_name("linearspan-eigen" + binary.suffix)
     args = ([sys.executable, "-B", __file__, "--python-worker"] if python_engine(engine)
             else [binary, "--ecosystem-worker"])
-    env = dict(os.environ, **{k: str(case.threads) for k in THREAD_VARS})
+    env = dict(os.environ, **thread_budget(engine, case.threads))
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
         try:
             yield Remote(proc, case, engine, payload)
@@ -316,6 +324,7 @@ def group(args):
     seen = set()
     suite = args.suite
     schedule = SCHEDULES[suite]
+    binary_digest = hashlib.sha256(args.binary.read_bytes()).hexdigest()
     backend = ""
     if suite == "ndarray-linalg":
         # Read the system backend version in the runner, outside both timers.
@@ -346,7 +355,8 @@ def group(args):
             output.writerow([suite, case.key(rival)[0],
                              case.threads, case.name, str(not bad).lower(), *stats(a, case.inner),
                              *stats(b, case.inner), rival, "required", version + backend, validation,
-                             warmups, case.inner, ",".join(map(str, a)), ",".join(map(str, b))])
+                             warmups, case.inner, ",".join(map(str, a)), ",".join(map(str, b)),
+                             binary_digest, digest])
             sys.stdout.flush()
     return failures
 
@@ -378,7 +388,7 @@ def main():
         if any(os.environ.get(k) != "1" for k in THREAD_VARS):
             parser.error("launch the driver without --group to configure all thread budgets")
         return 3 if group(args) else 0
-    print("\t".join(SAMPLED_HEADER), flush=True)
+    print("\t".join(ECOSYSTEM_HEADER), flush=True)
     # NumPy's linked BLAS can read its budget at import time. Import it only
     # in fresh children after setting all thread variables.
     status = 0

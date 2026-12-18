@@ -300,6 +300,8 @@ def check(case, x, y, result):
         error = norm(x.T @ (x @ result - y)) / (norm(x)*(norm(x)*norm(result)+norm(y)))
     elif op == "eigh":
         d, q = result
+        if d.shape != (n,) or q.shape != (n, n):
+            raise ValueError("incorrect symmetric eigensystem shapes")
         reconstruction = relative((q*d) @ q.T, x)
         error = max(reconstruction, orthogonal(q))
         if case.variant == "cutoff":

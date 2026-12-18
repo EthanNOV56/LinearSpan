@@ -98,6 +98,14 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual((left, right), ([5, 8, 9], [6, 7, 10]))
         self.assertEqual(run.stats(left, 2), (4., 2.5))
 
+    def test_only_the_active_runtime_receives_the_thread_budget(self):
+        for engine in ("linearspan", "faer", "ndarray-linalg", "numpy", "scipy-evd"):
+            self.assertEqual(set(run.thread_budget(engine, 1).values()), {"1"})
+            env = run.thread_budget(engine, 4)
+            rayon = engine in ("linearspan", "faer")
+            self.assertEqual(env.pop("RAYON_NUM_THREADS"), "4" if rayon else "1")
+            self.assertEqual(set(env.values()), {"1" if rayon else "4"})
+
     def test_many_thread_blocks_alternate_independent_lifetimes(self):
         for n in (3, 4, 5, 7):
             self.assertEqual(list(run.blocks(n)), [
@@ -130,33 +138,61 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual((len(a), warmups, min(a)), (case.samples, 2, 2))
         self.assertEqual(errors, ["broken", 2e-17])
 
-    def test_one_numerical_failure_excludes_both_timings_and_blocks_a_pass(self):
-        def table(status):
-            rows = ["\t".join(compare.SAMPLED_HEADER)]
-            for k, (key, (warm, inner, count)) in enumerate(plan.sample_plans().items()):
-                regime, t, name, rival = key
-                if regime != "7":
-                    continue
-                flag = status if k == 0 else "pass"
-                samples = [",".join([str(v * inner)] * count) for v in (1, 2)]
-                rows.append("\t".join(["ecosystem", regime, t, name, str(flag == "pass").lower(),
-                                       "1", "1", "2", "2", rival, "required", "1.0", flag,
-                                       str(warm), str(inner), *samples]))
-            return "\n".join(rows) + "\n"
+    @staticmethod
+    def table(suite="ecosystem", status="pass", *, tie=False):
+        rows = ["\t".join(compare.ECOSYSTEM_HEADER)]
+        plans = plan.sample_plans()
+        for k, key in enumerate(plan.manifest(plan.SCHEDULES[suite])):
+            regime, t, name, rival = key
+            warm, inner, count = plans[key]
+            flag = status if k == 0 else "pass"
+            base = 1 if k == 0 and tie else 2
+            samples = [",".join([str(v * inner)] * count) for v in (1, base)]
+            rows.append("\t".join([suite, regime, t, name, str(flag == "pass").lower(),
+                                   "1", "1", str(base), str(base), rival, "required", "1.0", flag,
+                                   str(warm), str(inner), *samples, "a"*64, "b"*64]))
+        return "\n".join(rows) + "\n"
 
+    def test_one_numerical_failure_excludes_both_timings_and_blocks_a_pass(self):
         with tempfile.TemporaryDirectory() as root:
             a, b = (Path(root) / f"{c}.tsv" for c in ("a", "b"))
-            a.write_text(table("pass"))
+            a.write_text(self.table())
             for flag in ("fail-linearspan", "fail-baseline", "fail-linearspan-baseline"):
-                b.write_text(table(flag))
+                b.write_text(self.table(status=flag))
                 with redirect_stdout(StringIO()) as log, redirect_stderr(StringIO()):
                     self.assertEqual(compare.compare([a, b], strict=True, runs=2), 1)
                 self.assertEqual(log.getvalue().count("INVALID-"), 1)
                 self.assertTrue(log.getvalue().splitlines()[1].startswith("INVALID-" + flag + "\t"))
                 self.assertTrue(log.getvalue().splitlines()[1].endswith("\t\t\t"))
-            b.write_text(table("fail-baseline").replace("\tfalse\t", "\ttrue\t", 1))
+            b.write_text(self.table(status="fail-baseline").replace("\tfalse\t", "\ttrue\t", 1))
             with self.assertRaisesRegex(ValueError, "comparable"):
                 compare.read_run(b, compare.read_manifest(compare.MANIFEST))
+
+    def test_all_rivals_requires_every_pair_every_run_on_one_build_and_input(self):
+        with tempfile.TemporaryDirectory() as root, redirect_stderr(StringIO()):
+            paths = []
+            for suite in plan.SCHEDULES:
+                for run_id in range(2):
+                    path = Path(root) / f"{suite}-{run_id}.tsv"
+                    path.write_text(self.table(suite))
+                    paths.append(path)
+            with redirect_stdout(StringIO()) as log:
+                self.assertEqual(compare.compare(paths, all_rivals=True), 0)
+            self.assertEqual(log.getvalue().count("PASS\t"), 77)
+            for subset in (paths[:-2], paths[:-1], paths[::2]):
+                with self.assertRaises(ValueError):
+                    compare.compare(subset, all_rivals=True)
+            path = Path(root) / "scipy-1.tsv"
+            for stamp in ("a"*64, "b"*64):
+                path.write_text(self.table("scipy").replace(stamp, "c"*64, 1))
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    compare.compare(paths, all_rivals=True)
+            for status, args in (("INVALID", {"status": "fail-baseline"}), ("FAIL", {"tie": True})):
+                path.write_text(self.table("scipy", **args))
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(compare.compare(paths, all_rivals=True), 1)
+                self.assertEqual(log.getvalue().count("PASS\t"), 76)
+                self.assertIn(status+"\t1\tCholesky 128x128", log.getvalue())
 
     def test_roles_and_reproducible_catalog(self):
         cases = [c for t in (1, 4) for c in plan.cases(t)]
@@ -281,6 +317,11 @@ class NumericalTests(unittest.TestCase):
                 self.assertLessEqual(self.api.check(case, x, y, replay), 1.e-12)
                 if case.variant == "cutoff":
                     d, q = replay
+                    # Omitting the nullspace preserves both reconstruction
+                    # and orthogonality of the remaining columns.
+                    skip = case.cols//4
+                    with self.assertRaisesRegex(ValueError, "eigensystem shapes"):
+                        self.api.check(case, x, y, (d[skip:], q[:, skip:]))
                     d = d.copy()
                     d[case.cols//4] = np.nextafter(2.**-28, 1.)
                     with self.assertRaisesRegex(ValueError, "rank boundary"):

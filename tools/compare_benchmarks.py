@@ -1,6 +1,7 @@
 """Compare repeated full, small or ecosystem runs against their case lists.
 
 Each required pair must exceed 1 in every run. Observations never vote.
+Use --all-rivals to group the complete ecosystem suites by input and thread count.
 Exit 0 means the selected timing checks passed, 1 means a miss or a required
 one-sided case in strict mode, and 2 means invalid or incomplete input.
 This tool cannot certify the release, numerical accuracy or independent runs.
@@ -30,6 +31,7 @@ VERSIONED_HEADER = HEADER[:7] + (
 SAMPLED_HEADER = VERSIONED_HEADER + (
     "warmup_samples inner_iters ls_elapsed_ns baseline_elapsed_ns"
 ).split()
+ECOSYSTEM_HEADER = SAMPLED_HEADER + ["binary_sha256", "input_sha256"]
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,8 @@ class Measurement:
     ratio: float | None
     plan: tuple[int, int, int] | None = None
     invalid: str | None = None
+    binary: str | None = None
+    payload: str | None = None
 
 
 def read_manifest(path):
@@ -108,6 +112,11 @@ def check_samples(values):
 
 def parse_row(row, versioned, expected, versions, *, ecosystem=False):
     regime, threads, name, comparable, *values = row
+    binary = payload = None
+    if len(values) == 14:
+        *values, binary, payload = values
+        if not ecosystem or not all(re.fullmatch("[0-9a-f]{64}", s) for s in (binary, payload)):
+            raise ValueError("invalid ecosystem SHA-256")
     ls, baseline_time = timing(*values[:2]), timing(*values[2:4])
     if ls is None and baseline_time is None:
         raise ValueError("both timings missing")
@@ -143,7 +152,7 @@ def parse_row(row, versioned, expected, versions, *, ecosystem=False):
              and invalid is None else None)
     if ratio is not None and not (ratio > 0 and math.isfinite(ratio)):
         raise ValueError("invalid timing ratio")
-    return key, Measurement(side, expected_role, version, ratio, plan, invalid)
+    return key, Measurement(side, expected_role, version, ratio, plan, invalid, binary, payload)
 
 
 def read_run(path, cases):
@@ -154,7 +163,7 @@ def read_run(path, cases):
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter="\t", strict=True)
         header = next(reader, None)
-        if header not in (HEADER, VERSIONED_HEADER, SAMPLED_HEADER):
+        if header not in (HEADER, VERSIONED_HEADER, SAMPLED_HEADER, ECOSYSTEM_HEADER):
             raise ValueError(f"{path}: empty file or incorrect TSV header")
         for row in reader:
             try:
@@ -180,14 +189,42 @@ def read_run(path, cases):
     return suite, rows
 
 
-def compare(paths, *, strict=False, runs=None, manifest=MANIFEST):
-    if not paths or (runs is not None and runs != len(paths)):
-        raise ValueError(f"expected {runs or 'one or more'} runs, received {len(paths)}")
-    if strict and len(paths) < 2:
-        raise ValueError("strict comparison requires repeated runs")
+def report_rivals(groups):
+    """Require LinearSpan to beat each scheduled driver in every paired run."""
+    workloads = {}
+    for tables in groups.values():
+        for key in tables[0]:
+            _, threads, name, rival = key
+            wins, losses, invalid = workloads.setdefault((threads, name), ([], [], []))
+            rows = [table[key] for table in tables]
+            if any(row.invalid for row in rows):
+                invalid.append(rival)
+            elif all(row.ratio > 1 for row in rows):
+                wins.append(rival)
+            else:
+                losses.append(rival)
+
+    print("status\tthreads_requested\tworkload\twins\tties_or_losses\tinvalid")
+    passed = 0
+    for (threads, name), (wins, losses, invalid) in workloads.items():
+        status = "INVALID" if invalid else "FAIL" if losses else "PASS"
+        passed += status == "PASS"
+        print(status, threads, name, ",".join(wins), ",".join(losses), ",".join(invalid), sep="\t")
+    print(f"all rivals: {passed}/{len(workloads)} workloads faster in every run "
+          f"against every scheduled baseline", file=sys.stderr)
+    return int(passed != len(workloads))
+
+
+def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=False):
+    if not paths:
+        raise ValueError("expected at least one run")
+    if all_rivals and manifest != MANIFEST:
+        raise ValueError("all rivals requires the default ecosystem schedules")
     cases = read_manifest(manifest)
     seen = set()
-    tables = []
+    groups = {}
+    binaries = set()
+    inputs = {}
     for path in paths:
         stat = path.stat()
         identity = stat.st_dev, stat.st_ino
@@ -195,16 +232,33 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST):
             raise ValueError(f"{path}: duplicate run file")
         seen.add(identity)
         suite, rows = read_run(path, cases)
+        if all_rivals and suite not in ecosystem_plan.SCHEDULES:
+            raise ValueError(f"{path}: expected an ecosystem suite")
+        if not all_rivals and groups and suite not in groups:
+            raise ValueError(f"{path}: inconsistent suites")
+        tables = groups.setdefault(suite, [])
         if tables:
-            if suite != first_suite:
-                raise ValueError(f"{path}: inconsistent suites")
             if any(row.version != tables[0][key].version for key, row in rows.items()):
                 raise ValueError(f"{path}: inconsistent baseline versions or TSV formats")
             if any(row.plan != tables[0][key].plan for key, row in rows.items()):
                 raise ValueError(f"{path}: inconsistent sample plans or TSV formats")
-        else:
-            first_suite = suite
+        for (_, threads, name, _), row in rows.items():
+            binaries.add(row.binary)
+            if len(binaries) != 1 or (all_rivals and row.binary is None):
+                raise ValueError(f"{path}: missing or inconsistent benchmark binary SHA-256")
+            if row.payload and inputs.setdefault((threads, name), row.payload) != row.payload:
+                raise ValueError(f"{path}: inconsistent input SHA-256 for {name} ({threads}T)")
         tables.append(rows)
+
+    if all_rivals and groups.keys() != ecosystem_plan.SCHEDULES.keys():
+        raise ValueError("expected all ecosystem suites")
+    count = len(tables) if runs is None else runs
+    if any(len(group) != count for group in groups.values()):
+        raise ValueError(f"expected {count} runs per suite")
+    if (strict or all_rivals) and count < 2:
+        raise ValueError("strict comparison requires repeated runs")
+    if all_rivals:
+        return report_rivals(groups)
 
     failed = unresolved = invalid = paired = 0
     by_baseline = {}
@@ -245,11 +299,14 @@ if __name__ == "__main__":
     parser.add_argument("paths", nargs="+", type=Path)
     parser.add_argument("--strict", action="store_true",
                         help="require repeated runs and fail on unresolved comparisons")
+    parser.add_argument("--all-rivals", action="store_true",
+                        help="require all four ecosystem suites, repeated with the same binary and inputs")
     parser.add_argument("--runs", type=int, help="exact number of expected process runs")
     parser.add_argument("--manifest", type=Path, default=MANIFEST,
                         help="independent case list in tools/benchmark_cases.tsv format")
     args = parser.parse_args()
     try:
-        raise SystemExit(compare(args.paths, strict=args.strict, runs=args.runs, manifest=args.manifest))
+        raise SystemExit(compare(args.paths, strict=args.strict, runs=args.runs, manifest=args.manifest,
+                                 all_rivals=args.all_rivals))
     except (ValueError, OSError, csv.Error) as error:
         parser.error(str(error))
