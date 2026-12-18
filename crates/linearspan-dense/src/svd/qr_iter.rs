@@ -438,6 +438,110 @@ fn negate_row(mut vt: MatMut<'_, f64>, row: usize) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum BlockStep {
+    Split(usize),
+    Sweep { peak: f64, allow_shift: bool },
+}
+
+#[inline]
+fn split_threshold(scale: f64) -> f64 {
+    (8. * f64::EPSILON * scale).max(f64::from_bits(1))
+}
+
+// Let D = max |d| and t = D/64. Require both diagonals next to
+// every edge e to exceed |e| + 2t. In either direction mu >= t gives
+//   |d'| mu / (mu + |e|) >= t (|e| + 2t) / (|e| + t) >= t (1 + 1/65).
+// The exponent guard keeps these operations normal. The margin covers
+// their rounding, and 2t is exact so rounding a gap cannot admit a
+// smaller difference. For a block of length m, sminoa / sqrt(m) is
+// at least t / sqrt(m) > D / (100m), which passes the shift screen.
+// Also mu <= |d| <= D, so edges above the peak threshold cannot split.
+#[inline]
+fn dominant_peak(d: &[f64], e: &[f64]) -> Option<f64> {
+    let mut left = d[0].abs();
+    let mut peak = left;
+    let mut gap = left;
+    let mut smallest_edge = f64::INFINITY;
+    for (&next, &off) in d[1..].iter().zip(e) {
+        let right = next.abs();
+        let edge = off.abs();
+        let near = if left < right { left } else { right };
+        if near > edge {
+            if near - edge < gap {
+                gap = near - edge;
+            }
+        } else {
+            return None;
+        }
+        if right > peak {
+            peak = right;
+        }
+        if edge < smallest_edge {
+            smallest_edge = edge;
+        }
+        left = right;
+    }
+    ((crate::pow2_f64(-400)..crate::pow2_f64(400)).contains(&peak)
+        && gap > peak / 32.
+        && smallest_edge > split_threshold(peak))
+    .then_some(peak)
+}
+
+// A forward split always takes precedence. The last edge is the
+// first backward candidate, and in a forward pass mu[j] <= |d[j]|.
+// Only take it early when that bound rules out every prior split.
+#[inline]
+fn block_step(d: &[f64], e: &[f64]) -> BlockStep {
+    let last = e.len() - 1;
+    if e[0].abs() <= split_threshold(d[0].abs()) {
+        return BlockStep::Split(0);
+    }
+    if e[last].abs() <= split_threshold(d[last + 1].abs())
+        && (1..last).all(|j| e[j].abs() > split_threshold(d[j].abs()))
+    {
+        return BlockStep::Split(last);
+    }
+    if let Some(peak) = dominant_peak(d, e) {
+        return BlockStep::Sweep {
+            peak,
+            allow_shift: true,
+        };
+    }
+    relative_step(d, e)
+}
+
+// Demmel–Kahan forward and backward estimates in lockstep.
+fn relative_step(d: &[f64], e: &[f64]) -> BlockStep {
+    let mut mu = d[0].abs();
+    let mut lam = d[e.len()].abs();
+    let mut peak = lam;
+    let mut sminoa = mu.min(lam);
+    let mut backward = None;
+    for (j, k) in (0..e.len()).zip((0..e.len()).rev()) {
+        let aej = e[j].abs();
+        let aek = e[k].abs();
+        peak = peak.max(d[j].abs()).max(aej);
+        if aej <= split_threshold(mu) {
+            return BlockStep::Split(j);
+        }
+        if backward.is_none() && aek <= split_threshold(lam) {
+            backward = Some(k);
+        }
+        mu = d[j + 1].abs() * (mu / (mu + aej));
+        lam = d[k].abs() * (lam / (lam + aek));
+        sminoa = sminoa.min(mu).min(lam);
+    }
+    if let Some(j) = backward {
+        return BlockStep::Split(j);
+    }
+    let m = d.len() as f64;
+    BlockStep::Sweep {
+        peak,
+        allow_shift: sminoa / m.sqrt() > peak / (m * 100.),
+    }
+}
+
 /// Compute all singular values and (optionally) accumulated left/right singular vectors of an
 /// upper bidiagonal matrix $B \in \mathbb{R}^{k \times k}$ (`d` of length `k`, superdiagonal `e`
 /// of length `k - 1`) via Demmel–Kahan zero-shift and Wilkinson-shift implicit QR/QL iteration
@@ -657,35 +761,15 @@ pub(crate) fn bidiag_svd_qr(
                 continue;
             }
 
-            // Step C: Demmel–Kahan O(1)-space forward & backward relative deflation checks and
-            // `sminoa` lower-bound estimation across `cur_lo..=cur_hi`.
-            // Two independent recurrences. Compute them together, but keep
-            // the first qualifying forward split ahead of all backward ones.
-            let mut mu = d[cur_lo].abs();
-            let mut lam = d[cur_hi].abs();
-            let mut smax = lam;
-            let mut sminoa = mu.min(lam);
-            let mut deflate = None;
-            for (j, k) in (cur_lo..cur_hi).zip((cur_lo..cur_hi).rev()) {
-                let aej = e[j].abs();
-                let aek = e[k].abs();
-                smax = smax.max(d[j].abs()).max(aej);
-                if aej <= (8.0 * f64::EPSILON * mu).max(f64::from_bits(1)) {
-                    deflate = Some(j);
-                    break;
+            // Step C. Relative deflation and shift screening.
+            let (smax, allow_shift) = match block_step(&d[cur_lo..=cur_hi], &e[cur_lo..cur_hi]) {
+                BlockStep::Split(j) => {
+                    e[cur_lo + j] = 0.0;
+                    locked_bounds = None;
+                    continue;
                 }
-                if deflate.is_none() && aek <= (8.0 * f64::EPSILON * lam).max(f64::from_bits(1)) {
-                    deflate = Some(k);
-                }
-                mu = d[j + 1].abs() * (mu / (mu + aej));
-                lam = d[k].abs() * (lam / (lam + aek));
-                sminoa = sminoa.min(mu).min(lam);
-            }
-            if let Some(split) = deflate {
-                e[split] = 0.0;
-                locked_bounds = None;
-                continue;
-            }
+                BlockStep::Sweep { peak, allow_shift } => (peak, allow_shift),
+            };
 
             if sweeps >= max_sweeps {
                 let max_e = e[cur_lo..cur_hi]
@@ -700,9 +784,6 @@ pub(crate) fn bidiag_svd_qr(
                 });
             }
             sweeps += 1;
-
-            let m_sub = (cur_hi - cur_lo + 1) as f64;
-            let smin_est = sminoa / m_sub.sqrt();
 
             // Lock chase direction (`LAPACK dbdsqr IDIR`) for the lifetime of `[cur_lo..=cur_hi]`
             // so equal-end blocks never oscillate between QR and QL:
@@ -721,7 +802,7 @@ pub(crate) fn bidiag_svd_qr(
             // so tiny singular values retain full relative precision; otherwise compute Wilkinson
             // 2x2 smallest-singular-value shift at the target chase end.
             let mut shift = 0.0_f64;
-            if smin_est > smax / (m_sub * 100.0) {
+            if allow_shift {
                 let sll = if forward {
                     svd_2x2_upper(d[cur_hi - 1], e[cur_hi - 1], d[cur_hi]).ssmin
                 } else {
@@ -789,6 +870,40 @@ mod tests {
     use super::{bidiag_svd_qr, svd_2x2_upper};
     use linearspan_blas::gemm;
     use linearspan_core::{Mat, Par};
+
+    #[test]
+    fn shortcut_preserves_the_relative_split_order_and_shift_test() {
+        use super::{BlockStep, block_step, dominant_peak, relative_step};
+        let threshold = 8. * f64::EPSILON;
+        let low = f64::from_bits(threshold.to_bits() - 1);
+        let high = f64::from_bits(threshold.to_bits() + 1);
+        let edge: f64 = 1. - 1. / 32.;
+        let inside = f64::from_bits(edge.to_bits() - 1);
+        let outside = f64::from_bits(edge.to_bits() + 1);
+        let d = [1., -1., 1., -1., 1.];
+        assert_eq!(dominant_peak(&d, &[inside, -high, high, inside]), Some(1.));
+        for bound in [0., low, threshold, edge, outside, 2.] {
+            assert_eq!(dominant_peak(&d, &[inside, bound, high, inside]), None);
+        }
+        // The split at the trailing end qualifies backward but a
+        // forward split in the middle has priority.
+        assert_eq!(
+            block_step(&d, &[0.25, low / 2., 0.25, low]),
+            BlockStep::Split(1)
+        );
+        for exp in [-1000, -401, -400, -399, 0, 399, 400, 401, 1000] {
+            let scale = crate::pow2_f64(exp);
+            for a in [low, threshold, high, 0.25, inside, edge, outside] {
+                for b in [low / 2., low, threshold, high, 0.5, outside] {
+                    let off = [a, -b, a, b].map(|x| x * scale);
+                    for small in [1., 0.5, 1e-6] {
+                        let diag = [1., -small, 1., -1., 1.].map(|x| x * scale);
+                        assert_eq!(block_step(&diag, &off), relative_step(&diag, &off));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn two_by_two_rotations_keep_the_signed_determinant_across_scales() {

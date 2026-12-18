@@ -13,6 +13,7 @@ pub(crate) use panel::{
     solve_packed_upper,
 };
 mod scaling;
+pub(crate) use scaling::ordinary_design;
 
 use linearspan_blas::{
     apply_block_householder_left_in_place, build_block_householder_t, givens_rotation,

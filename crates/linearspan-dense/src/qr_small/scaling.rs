@@ -7,7 +7,7 @@ use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
 
 // A single range check also validates finiteness for packed, short inputs.
 // In all other cases retain the canonical column-major error index.
-pub(super) fn ordinary_design(a: MatRef<'_, f64>) -> Result<bool> {
+pub(crate) fn ordinary_design(a: MatRef<'_, f64>) -> Result<bool> {
     if a.nrows() <= super::SHORT_ROWS
         && let Some(flat) = a
             .try_as_col_major_slice()

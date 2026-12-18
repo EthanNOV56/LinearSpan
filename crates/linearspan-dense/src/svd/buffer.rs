@@ -278,7 +278,13 @@ impl ThinSvdBuffer {
                 detail: format!("ThinSvd::factor_thin: matrix must be non-empty, got {m}x{n}"),
             });
         }
-        validate_finite_mat_named("a", a)?;
+        let direct = m.max(n) <= crate::qr_small::SHORT_ROWS;
+        let ordinary = if direct {
+            crate::qr_small::ordinary_design(a)?
+        } else {
+            validate_finite_mat_named("a", a)?;
+            false
+        };
         let k = m.min(n);
         let f = &mut self.factor;
         resize_mat(&mut f.u, m, k)?;
@@ -294,8 +300,18 @@ impl ThinSvdBuffer {
             return Ok(());
         }
         let tall = if m >= n { a } else { a.transpose() };
-        let (smallest, largest) = crate::spectral::magnitude_bounds(tall);
-        if largest == 0.0 {
+        // The short QR range screen has already proved finiteness
+        // and a zero shift. A nonzero leading entry rules out the
+        // all-zero case. Otherwise retain the full magnitude scan.
+        let shift = if ordinary && a[(0, 0)] != 0.0 {
+            Some(0)
+        } else {
+            let (smallest, largest) = crate::spectral::magnitude_bounds(tall);
+            (largest != 0.0).then(|| {
+                centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest))
+            })
+        };
+        let Some(shift) = shift else {
             f.u.as_mut().fill(0.0);
             f.v.as_mut().fill(0.0);
             f.s.fill(0.0);
@@ -307,11 +323,11 @@ impl ThinSvdBuffer {
                 self.scratch.prepare(tall.nrows(), k, par, ws)?;
             }
             return Ok(());
-        }
+        };
         let dual = transpose_lower_bidiagonal(tall);
         let tall = if dual { tall.transpose() } else { tall };
         let scratch = &mut self.scratch;
-        let direct = tall.nrows() <= crate::qr_small::SHORT_ROWS;
+
         let inner = if direct && !reuse {
             par
         } else {
@@ -327,7 +343,7 @@ impl ThinSvdBuffer {
         } else {
             &mut scratch.work
         };
-        let shift = centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest));
+
         if shift == 0 {
             if tall.is_row_major() {
                 linearspan_blas::blas1::transpose_tile_col_to_row(
@@ -414,6 +430,56 @@ mod tests {
         }
         for (x, y) in got.singular_values().iter().zip(expected.singular_values()) {
             assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    #[test]
+    fn short_range_check_keeps_zero_inputs_and_layout_independent_errors() {
+        for scale in [
+            0.,
+            crate::pow2_f64(-201),
+            crate::pow2_f64(-200),
+            1.,
+            crate::pow2_f64(200),
+        ] {
+            for zero_head in [false, true] {
+                let mut a = Mat::from_fn_row_major(7, 11, |i, j| {
+                    if zero_head && i == 0 && j == 0 {
+                        -0.
+                    } else if i == j {
+                        -scale
+                    } else {
+                        0.
+                    }
+                });
+                let mut out = ThinSvdBuffer::default();
+                let mut ws = Workspace::new();
+                let svd =
+                    ThinSvd::factor_thin_into(a.as_ref(), Par::Seq, &mut out, &mut ws).unwrap();
+                let rank = if scale == 0. {
+                    0
+                } else {
+                    7 - usize::from(zero_head)
+                };
+                assert_eq!(svd.rank(Some(0.)).unwrap(), rank);
+                assert!(svd.singular_values()[..rank].iter().all(|&x| x == scale));
+                if rank == 0 {
+                    for basis in [svd.u(), svd.v()] {
+                        for j in 0..7 {
+                            for i in 0..basis.nrows() {
+                                assert_eq!(basis[(i, j)], f64::from(i == j));
+                            }
+                        }
+                    }
+                }
+                a[(0, 4)] = f64::NAN;
+                a[(6, 3)] = f64::NEG_INFINITY;
+                let result = ThinSvd::factor_thin_into(a.as_ref(), Par::Seq, &mut out, &mut ws);
+                assert!(matches!(
+                    result,
+                    Err(Error::NonFiniteInput { name, index: 27 }) if name == "a"
+                ));
+            }
         }
     }
 
