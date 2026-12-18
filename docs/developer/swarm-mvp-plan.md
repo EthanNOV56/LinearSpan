@@ -1,5 +1,10 @@
 # LinearSpan MVP Swarm Execution Plan
 
+> **Release scope update (2026-12-18).** The [0.1.0 release criteria](release-readiness.md)
+> supersede the publication prerequisites in Waves 5–8 below. Verify caller coverage,
+> performance, numerical accuracy, API quality, documentation and packaging in LinearSpan.
+> Downstream migrations and their CI are independently scheduled after release.
+
 This document is the executable dispatch blueprint for transitioning LinearSpan into
 `/swarm` development. It partitions MVP delivery into **8 vertical waves (Wave 0 – Wave 7)**
 with explicit **`inherit` vs. `carbon-high`** model routing, disjoint crate/file ownership,

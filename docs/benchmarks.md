@@ -1,247 +1,243 @@
-# LinearSpan Benchmarks & Differential Oracle Report
+# LinearSpan performance and numerical accuracy
 
-Measured `--release` accuracy and performance baseline for **LinearSpan `0.1.0`** (`linearspan` +
-`linearspan-bench`) against certified **NIST StRD** linear regression benchmarks and **`faer 0.23.2`**.
+**2026-12-18 · Pre-release measurements.** The full suite recorded 27 consistent wins
+in 74 paired workloads against faer 0.23.2. On 47 workloads at least one run
+tied or lost. Another 15 measurements have only one implementation. The
+[release criteria](developer/release-readiness.md) remain open.
 
-> **Honesty note:** Every number below is directly measured on the host hardware listed in
-> [Test Environment](#test-environment) via `linearspan-bench`. Targets from
-> [docs/developer/swarm-mvp-plan.md](developer/swarm-mvp-plan.md) that have not yet been reached
-> are called out explicitly with code-level root-cause analysis for Wave 4B (`perf-audit`).
+Small matrix multiplication showed the clearest improvement. In five runs
+on each of two different core types, the 8, 16 and 32 square GEMM and SYRK
+cases all beat faer. The result depends on workload and core type. On the
+efficiency core, faer won the small QR and Cholesky cases. Four-thread dense
+decompositions and repeated sparse solves also need work.
 
----
+## Method and reproduction
 
-## Test Environment
+- **Build** — LinearSpan numerical code through `e8eb11d`, timing harness
+  `e8d412e`, Rust 1.100.0, Linux x86-64, release profile with thin LTO and
+  one codegen unit. The benchmark crate enables Rayon. The public facade
+  has no third-party dependencies with its default features.
+- **Machine** — Intel Core Ultra 9 285H, AVX2 and FMA. The three full runs
+  were restricted to logical CPUs 0–3. Five additional small-suite runs
+  per core were pinned separately to CPU 2 and CPU 8. CPU numbering is
+  machine-specific. Four requested threads do not establish that every
+  kernel used four workers.
+- **Inputs and samples** — See the deterministic [generators](../crates/linearspan-bench/src/data.rs)
+  and [timing loops](../crates/linearspan-bench/src/bench.rs) for shapes,
+  seeds and repetitions. Each process warms up before measuring. Per operation
+  it runs one or two warm-up batches, then 3–9 timed batches. Times below
+  are medians of process medians, including the named allocation policy.
+- **Reading the tables** — Divide faer's median by LinearSpan's median
+  **within each run**. The ratio column gives the median and range of those
+  ratios. A win requires every unrounded ratio to exceed 1. The ranges are
+  observed minima and maxima, without a statistical confidence claim.
+  Peak memory and actual worker occupancy were not measured.
+- **Scope** — These are Rust comparisons against faer. NumPy and SciPy
+  provide independent numerical references. This run does not establish
+  performance against NumPy, ndarray, nalgebra or each application kernel.
 
-| Property | Value |
-| :--- | :--- |
-| **CPU** | Intel Core Ultra 9 285H (16 cores, hybrid P/E-core, `x86_64` AVX2 + FMA; no AVX-512) |
-| **OS** | Linux (`x86_64`) |
-| **Rust Toolchain** | `rustc 1.100.0 (0ef1bc386 2026-11-09)`, MSRV verified on `cargo 1.88.0 (873a06493 2025-05-10)` |
-| **Build Profile** | `--release` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`), `RAYON_NUM_THREADS=4` |
-| **Baseline Crate** | `faer 0.23.2` (`features = ["std", "linalg", "sparse-linalg", "rayon"]`, quarantined inside `linearspan-bench`) |
-| **Local Python SciPy** | Not installed in local `python3` (`3.14.4`); verified against certified NIST StRD + `faer 0.23.2` |
-| **Facade Dependency Footprint** | `cargo tree -p linearspan` (default features `dense,sparse,simd`): **0 external dependencies** |
+Run from the repository root. On Linux, choose an appropriate affinity
+mask for the host. The SciPy command requires a `python3` environment with
+NumPy and SciPy.
 
-Reproduce locally:
-
-```bash
-RAYON_NUM_THREADS=4 cargo run --release -p linearspan-bench -- --oracles
-RAYON_NUM_THREADS=4 cargo run --release -p linearspan-bench -- --bench
+```sh
+export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+cargo build --release -p linearspan-bench
+bin=target/release/linearspan-bench
+"$bin" --oracles
+"$bin" --scipy
+mkdir -p target/measurements
+for run in 1 2 3; do
+    taskset -c 0-3 "$bin" --bench-tsv > "target/measurements/full-$run.tsv"
+done
+for cpu in 2 8; do
+    for run in 1 2 3 4 5; do
+        taskset -c "$cpu" "$bin" --bench-small-tsv > "target/measurements/small-$cpu-$run.tsv"
+    done
+done
+python3 tools/compare_benchmarks.py target/measurements/full-*.tsv
 ```
 
----
+The [comparison tool](../tools/compare_benchmarks.py) returns 0 when all
+paired rows win, 1 for a performance miss and 2 for malformed or incomplete
+input. One-sided observations carry no ratio. Compare each core separately
+by passing `target/measurements/small-2-*.tsv` or `small-8-*.tsv`.
+Use `--bench` or `--bench-small` for a human-readable single run.
 
-## 1. Official NIST StRD Linear Least Squares Oracles (6/6 PASS)
+## Numerical checks
 
-Datasets and 15-digit certified parameters / residual standard deviations (`rstd`) are transcribed
-verbatim from the official NIST/ITL StRD `.dat` files (`Norris`, `Pontius`, `Longley`, `Wampler1`,
-`Wampler2`, `Filip`). Accuracy is reported in NIST **Log Relative Error (LRE)** base-10 digits
-(clamped to `[0.0, 15.0]`, taking the worst-case parameter across all $\beta_j$). For exact
-zero-residual polynomials (`Wampler1`, `Wampler2`), the computed residual standard error is reported
-directly.
+All six [NIST StRD regression fixtures](../crates/linearspan-bench/src/nist.rs)
+met their dataset-specific thresholds. Each entry is the lowest coefficient
+log relative error in decimal digits, capped at 15. The two LinearSpan methods
+use column equilibration. The faer column uses its unscaled column-pivoted QR.
 
-| Dataset | Shape | $\kappa(X_{\text{raw}})$ | $\kappa(X_{\text{eq}})$ | Rank | `ColPivQr` $\beta$ | `ColPivQr` `rstd` | `ThinSvd` $\beta$ | `ThinSvd` `rstd` | `faer` CPQR $\beta$ | Status |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Norris** | `36 x 2` | `8.55e2` | `2.81e0` | `2/2` | `12.36 d` | `14.04 d` | `12.68 d` | `15.00 d` | `13.03 d` | PASS |
-| **Pontius** | `40 x 3` | `1.42e13` | `1.93e1` | `3/3` | `11.81 d` | `13.17 d` | `12.17 d` | `13.35 d` | `12.43 d` | PASS |
-| **Longley** | `16 x 7` | `4.86e9` | `5.40e4` | `7/7` | `10.92 d` | `12.34 d` | `11.83 d` | `13.06 d` | `10.91 d` | PASS |
-| **Wampler1** | `21 x 6` | `6.40e6` | `2.58e3` | `6/6` | `10.06 d` | `1.1e-10` | `9.24 d` | `1.9e-9` | `9.67 d` | PASS |
-| **Wampler2** | `21 x 6` | `6.40e6` | `2.58e3` | `6/6` | `13.42 d` | `1.4e-15` | `12.99 d` | `2.1e-14` | `13.14 d` | PASS |
-| **Filip** | `82 x 11` | `1.77e15` | `5.50e9` | `11/11` | `8.19 d` | `8.44 d` | `7.39 d` | `10.52 d` | `8.30 d` | PASS |
+| Dataset | Equilibrated QR | Thin SVD | faer CPQR |
+| --- | ---: | ---: | ---: |
+| Norris | 12.10 | 12.68 | 13.03 |
+| Pontius | 12.36 | 11.68 | 12.43 |
+| Longley | 11.57 | 11.29 | 10.91 |
+| Wampler1 | 15.00 | 9.35 | 9.67 |
+| Wampler2 | 13.20 | 12.56 | 13.14 |
+| Filip | 8.19 | 7.35 | 8.30 |
 
-Key observations:
+Wampler1 has zero certified residual. Its QR coefficient score rose from
+9.62 digits at `9b4d263` to the reporting cap after one guarded refinement
+in `c1a1cc6`. The measured residual standard deviation was zero. Filip
+remains difficult in the original polynomial basis. Centering improves the
+residual diagnostic without establishing extra digits for those coefficients.
 
-- **Exact power-of-two column equilibration** drops condition numbers by $3$–$11$ orders of magnitude
-  with zero mantissa rounding (`Pontius`: `1.42e13 -> 1.93e1`; `Longley`: `4.86e9 -> 5.40e4`;
-  `Filip`: `1.77e15 -> 5.50e9`).
-- On **`Wampler1`**, `||y||_2 / |beta_0| = 5.58e6` with $\kappa(X_{\text{eq}}) = 2.58 \times 10^3$
-  bounds binary64 $\beta_0$ accuracy near `9–10` digits; LinearSpan `ColPivQr::factor_equilibrated`
-  achieves `10.06` certified digits (ahead of `faer` CPQR at `9.67` digits).
-- On **`Filip`** (degree-10 raw monomial Vandermonde on $x \in [-8.78, -3.13]$), raw monomial
-  equilibration still achieves **`8.19` digits** on all 11 raw $\beta_j$ (`10.52` digits on `rstd`
-  via `ThinSvd`), and re-centering to $z = (x - \bar{x}) / s_x$ lowers $\kappa(Z)$ to `1.15e4` and
-  recovers `rstd = 3.348010513245443e-3` (**`14.98` certified digits**).
+All 13 [faer differential checks](../crates/linearspan-bench/src/oracles.rs)
+and 21 [NumPy 2.5.5 / SciPy 1.18.1 checks](../tools/scipy_oracles.py) passed.
+The latter compare binary64 fixtures with independent dense and sparse
+routines. Selected relative errors follow.
 
----
+| Problem | Metric | Observed | Limit |
+| --- | --- | ---: | ---: |
+| 160 × 140 thin SVD | Reconstruction | 2.32e-15 | 1e-12 |
+| 48 × 48 real Schur | Reconstruction | 4.16e-15 | 1e-12 |
+| 120-row banded SPD | Solution | 3.20e-13 | 1e-11 |
+| 100-row sparse Cholesky | Solution | 4.49e-15 | 1e-12 |
+| 100-row Jacobi-PCG | True residual | 3.27e-13 | 1e-10 |
 
-## 2. Differential Oracles: `linearspan` vs `faer 0.23.2` (13/13 PASS)
+## Single-core sensitivity
 
-| Oracle Case | Status | Measured Error & Invariants | Tolerance |
-| :--- | :---: | :--- | :---: |
-| **GEMM** (`64x48 * 48x52`, col/row, `1T==4T`) | PASS | `rel_frob = 0.00e0`, `1T==4T = true` | `1e-13` |
-| **SYRK** (`64x96` row) & **`gram_xtwx`** (`200x16`) | PASS | `syrk = 0.00e0`, `xtwx = 1.39e-16`, `bit_sym = true` | `1e-13` |
-| **Cholesky** (`n = 96`, `solve` / `inverse` / `log_det`) | PASS | `x = 2.77e-16`, `inv = 5.27e-16`, `logdet = 0.00e0`, `bit_sym = true` | `1e-12` |
-| **LU** (`n = 96`, `solve` + `slogdet`) | PASS | `x = 3.27e-16`, `logdet = 3.60e-16`, `sign_ok = true` | `1e-12` |
-| **ColPivQr** (`120x40` full & rank-28 deficient) | PASS | `full_beta = 6.56e-16`, `rank = 28`, `||X^T r|| / (||X|| ||y||) = 8.24e-17` | `1e-12` |
-| **ThinSvd QR path** (`64x48`) | PASS | `sv = 2.80e-15`, `recon = 2.20e-15`, `ortho = 1.31e-14` | `1e-12` |
-| **ThinSvd D&C path** (`160x140`, `1T==4T`) | PASS | `sv = 2.52e-15`, `recon = 2.21e-15`, `ortho = 2.34e-14`, `1T==4T = true` | `1e-12` |
-| **SymEig QR path** (`n = 64`) | PASS | `ev = 3.63e-15`, `recon = 3.48e-15`, `ortho = 1.55e-14` | `1e-12` |
-| **SymEig Cuppen D&C** (`n = 160`, `1T==4T`) | PASS | `ev = 1.90e-15`, `recon = 2.51e-15`, `ortho = 2.32e-14`, `1T==4T = true` | `1e-12` |
-| **GenSymEig** (`n = 64`, $AV = BV\Lambda$) | PASS | `ev = 2.33e-15`, `res = 1.04e-15`, `B_ortho = 1.60e-14` | `1e-12` |
-| **RealSchur** (`n = 48`, $Z T Z^\top$ & complex ev) | PASS | `ev = 6.77e-16`, `recon = 4.13e-15`, `ortho = 1.90e-14` | `1e-11` |
-| **Banded SPD** (`n = 500` HP + `n = 120` Takahashi) | PASS | `solve = 1.48e-13`, `trace = 3.18e-15` | `1e-11` |
-| **SparseCholesky & PCG** (`20x20` 2D grid, `n = 400`) | PASS | `direct = 1.08e-15` (`nnz_L = 3703`), `pcg = 1.92e-13` (`91` iters) | `1e-10` |
+Each cell gives the median faer / LinearSpan ratio and observed range over
+five runs. Both operands and output use the layouts in the timing harness.
+The full symmetric result includes the cost of mirroring the triangle.
 
----
+| Operation | CPU 2, performance | CPU 8, efficiency |
+| --- | ---: | ---: |
+| Cholesky in-place 8x8 (reuse) | 3.826 (3.803–3.837) | 0.461 (0.461–0.464) |
+| Cholesky factor 8x8 (owned) | 3.552 (3.479–3.636) | 0.526 (0.522–0.532) |
+| Cholesky in-place 16x16 (reuse) | 2.916 (2.867–2.953) | 0.383 (0.378–0.421) |
+| Cholesky factor 16x16 (owned) | 2.808 (2.790–2.825) | 0.441 (0.436–0.468) |
+| Cholesky in-place 32x32 (reuse) | 2.178 (2.170–2.225) | 0.425 (0.420–0.437) |
+| Cholesky factor 32x32 (owned) | 2.123 (2.092–2.149) | 0.442 (0.440–0.458) |
+| SmallQr factor+solve 20x5 (reuse) | 2.028 (2.021–2.037) | 0.369 (0.360–0.373) |
+| SmallQr factor+solve 20x5 (owned) | 2.299 (2.286–2.302) | 0.475 (0.464–0.483) |
+| SmallQr factor+solve 32x16 (reuse) | 2.113 (2.079–2.120) | 0.722 (0.714–0.734) |
+| SmallQr factor+solve 32x16 (owned) | 2.512 (2.510–2.523) | 0.894 (0.881–0.908) |
+| GEMM 8x8 (reuse) | 1.168 (1.150–1.217) | 1.137 (1.114–1.156) |
+| SYRK 8x8 (reuse, full sym) | 4.875 (4.816–4.930) | 1.917 (1.870–2.063) |
+| GEMM 16x16 (reuse) | 1.195 (1.192–1.196) | 1.235 (1.234–1.236) |
+| SYRK 16x16 (reuse, full sym) | 2.344 (2.337–2.377) | 1.495 (1.481–1.536) |
+| GEMM 32x32 (reuse) | 1.137 (1.136–1.145) | 1.066 (1.062–1.075) |
+| SYRK 32x32 (reuse, full sym) | 1.396 (1.253–1.626) | 1.210 (1.194–1.214) |
 
-## 3. Four-Regime `--release` Benchmarks (`linearspan` vs `faer 0.23.2`)
+## Full suite
 
-Ratio column shows `faer_median / linearspan_median` (**`> 1.00x` means LinearSpan is faster**;
-`< 1.00x` means `faer` is faster). All runs use a brief CPU frequency warm-up before Regime 1 and
-report median (min) wall time per operation.
+Each paired row uses the same requested thread count. Owned and warmed
+buffers are separate. A direct sparse factorization and an iterative solve
+have different work, as do pivoted and unpivoted QR. Their separate timings
+are retained when no matching baseline exists. The older report at
+`90f50c2` used different pairings and should be read as a historical snapshot.
 
-### Regime 1 — Small-Batch Zero-Alloc (`Par::Seq`, warmed `Workspace` / `MemBuffer`)
 
-| Workload | `linearspan` med (min) | `linearspan` GF/s | `faer 0.23` med (min) | `faer 0.23` GF/s | `faer / ls` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Cholesky in-place `8x8` (0-alloc) | `482.7 ns` (`477.1 ns`) | `0.35` | `133.4 ns` (`132.1 ns`) | `1.28` | `0.28x` |
-| Cholesky factor `8x8` (owned) | `526.6 ns` (`525.8 ns`) | `0.32` | `164.9 ns` (`164.1 ns`) | `1.03` | `0.31x` |
-| Cholesky in-place `16x16` (0-alloc) | `1.92 us` (`1.92 us`) | `0.71` | `310.4 ns` (`310.3 ns`) | `4.40` | `0.16x` |
-| Cholesky factor `16x16` (owned) | `2.08 us` (`2.07 us`) | `0.66` | `378.0 ns` (`377.9 ns`) | `3.61` | `0.18x` |
-| Cholesky in-place `32x32` (0-alloc) | `11.16 us` (`11.10 us`) | `0.98` | `1.12 us` (`1.11 us`) | `9.74` | `0.10x` |
-| Cholesky factor `32x32` (owned) | `11.54 us` (`11.52 us`) | `0.95` | `1.21 us` (`1.20 us`) | `9.06` | `0.10x` |
-| `SmallQr::solve_ls_into` `20x5` (0-alloc) | `1.53 us` (`1.53 us`) | `0.60` | `451.4 ns` (`451.2 ns`) | `2.03` | `0.29x` |
-| `SmallQr` `20x5` vs `faer Mat::qr` | `1.53 us` (`1.53 us`) | `0.60` | `526.5 ns` (`526.1 ns`) | `1.74` | `0.34x` |
-| `SmallQr::solve_ls_into` `32x16` (0-alloc) | `26.49 us` (`10.44 us`) | `0.52` | `15.31 us` (`10.25 us`) | `0.89` | `0.58x` |
-| `SmallQr` `32x16` vs `faer Mat::qr` | `26.49 us` (`10.44 us`) | `0.52` | `10.90 us` (`10.50 us`) | `1.25` | `0.41x` |
-| GEMM `8x8` (0-alloc) | `148.5 ns` (`147.9 ns`) | `6.89` | `31.7 ns` (`31.6 ns`) | `32.33` | `0.21x` |
-| SYRK `8x8` (0-alloc, full sym) | `236.7 ns` (`235.1 ns`) | `2.16` | `174.3 ns` (`172.1 ns`) | `2.94` | `0.74x` |
-| GEMM `16x16` (0-alloc) | `674.1 ns` (`672.8 ns`) | `12.15` | `143.7 ns` (`143.2 ns`) | `57.00` | `0.21x` |
-| SYRK `16x16` (0-alloc, full sym) | `1.08 us` (`1.08 us`) | `3.80` | `333.2 ns` (`331.5 ns`) | `12.29` | `0.31x` |
-| GEMM `32x32` (0-alloc) | `2.07 us` (`2.06 us`) | `31.73` | `1.03 us` (`1.02 us`) | `63.80` | `0.50x` |
-| SYRK `32x32` (0-alloc, full sym) | `2.61 us` (`2.60 us`) | `12.56` | `1.04 us` (`1.04 us`) | `31.53` | `0.40x` |
+### Small dense kernels
 
-### Regime 2 — Tall-Skinny (`50,000 x 20`) & Native Row-Major SYRK (`252 x 1000`)
+| Workload | Threads requested | LinearSpan | faer | Ratio (range) | Won every run |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Cholesky in-place 8x8 (reuse) | 1 | 240.1 ns | 913.6 ns | 3.793 (3.690–3.805) | Yes |
+| Cholesky factor 8x8 (owned) | 1 | 266.1 ns | 944.2 ns | 3.534 (3.490–3.574) | Yes |
+| Cholesky in-place 16x16 (reuse) | 1 | 635.6 ns | 1.85 µs | 2.896 (2.811–2.931) | Yes |
+| Cholesky factor 16x16 (owned) | 1 | 681.6 ns | 1.92 µs | 2.809 (2.794–2.813) | Yes |
+| Cholesky in-place 32x32 (reuse) | 1 | 1.87 µs | 4.07 µs | 2.171 (2.169–2.185) | Yes |
+| Cholesky factor 32x32 (owned) | 1 | 1.93 µs | 4.17 µs | 2.163 (2.132–2.168) | Yes |
+| SmallQr factor+solve 20x5 (reuse) | 1 | 987.3 ns | 2.00 µs | 2.025 (2.024–2.030) | Yes |
+| SmallQr factor+solve 20x5 (owned) | 1 | 905.3 ns | 2.07 µs | 2.283 (2.266–2.305) | Yes |
+| SmallQr factor+solve 32x16 (reuse) | 1 | 5.10 µs | 10.82 µs | 2.111 (2.109–2.130) | Yes |
+| SmallQr factor+solve 32x16 (owned) | 1 | 4.43 µs | 11.02 µs | 2.492 (2.486–2.518) | Yes |
+| GEMM 8x8 (reuse) | 1 | 27.2 ns | 31.5 ns | 1.163 (1.151–1.167) | Yes |
+| SYRK 8x8 (reuse, full sym) | 1 | 37.3 ns | 188.9 ns | 5.050 (5.049–5.194) | Yes |
+| GEMM 16x16 (reuse) | 1 | 120.0 ns | 143.7 ns | 1.197 (1.196–3.520) | Yes |
+| SYRK 16x16 (reuse, full sym) | 1 | 138.7 ns | 329.6 ns | 2.340 (2.299–2.406) | Yes |
+| GEMM 32x32 (reuse) | 1 | 902.2 ns | 1.03 µs | 1.137 (1.137–1.137) | Yes |
+| SYRK 32x32 (reuse, full sym) | 1 | 722.6 ns | 1.02 µs | 1.400 (1.398–1.407) | Yes |
 
-| Workload | `linearspan` med (min) | `linearspan` GF/s | `faer 0.23` med (min) | `faer 0.23` GF/s | `faer / ls` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `gram_xtx` `50k x 20` (`1T`) | `1.58 ms` (`1.56 ms`) | `12.65` | `650.06 us` (`647.50 us`) | `30.77` | `0.41x` |
-| `gram_xtwx` `50k x 20` fused (`1T`) | `1.89 ms` (`1.89 ms`) | `10.57` | `1.73 ms` (`1.69 ms`) | `11.59` | `0.91x` |
-| `ColPivQr` `50k x 20` vs `faer` CPQR (`1T`) | `27.82 ms` (`27.74 ms`) | `1.44` | `15.09 ms` (`14.93 ms`) | `2.65` | `0.54x` |
-| `ColPivQr` `50k x 20` vs `faer` QR (`1T`) | `27.82 ms` (`27.74 ms`) | `1.44` | `8.05 ms` (`8.02 ms`) | `4.97` | `0.29x` |
-| SYRK `252 x 1000` row-major (`1T`) | `1.58 ms` (`1.57 ms`) | `40.31` | `949.69 us` (`949.02 us`) | `66.87` | `0.60x` |
-| `gram_xtx` `50k x 20` (`4T`) | `1.29 ms` (`1.17 ms`) | `15.46` | `1.19 ms` (`1.16 ms`) | `16.88` | `0.92x` |
-| `gram_xtwx` `50k x 20` fused (`4T`) | `1.74 ms` (`1.63 ms`) | `11.49` | `7.21 ms` (`3.41 ms`) | `2.77` | **`4.14x`** |
-| `ColPivQr` `50k x 20` vs `faer` CPQR (`4T`) | `27.54 ms` (`26.56 ms`) | `1.45` | `23.34 ms` (`20.09 ms`) | `1.71` | `0.85x` |
-| `ColPivQr` `50k x 20` vs `faer` QR (`4T`) | `27.54 ms` (`26.56 ms`) | `1.45` | `42.96 ms` (`35.36 ms`) | `0.93` | **`1.56x`** |
-| SYRK `252 x 1000` row-major (`4T`) | `1.62 ms` (`1.52 ms`) | `39.26` | `652.04 us` (`548.91 us`) | `97.39` | `0.40x` |
+### Tall designs and row-major products
 
-### Regime 3 — Medium-Large Dense (`N = 128, 256, 512, 1024`)
+| Workload | Threads requested | LinearSpan | faer | Ratio (range) | Won every run |
+| --- | ---: | ---: | ---: | ---: | --- |
+| gram_xtx 50kx20 | 1 | 1.13 ms | 649.30 µs | 0.577 (0.558–0.578) | No |
+| gram_xtwx 50kx20 fused | 1 | 1.36 ms | 1.67 ms | 1.217 (1.185–1.233) | Yes |
+| ColPivQr 50kx20 vs faer cpqr | 1 | 16.27 ms | 15.39 ms | 0.940 (0.926–0.948) | No |
+| Unpivoted QR 50kx20 | 1 | — | 7.94 ms | — | Unpaired |
+| SYRK 252x1000 row-major | 1 | 1.07 ms | 986.44 µs | 0.921 (0.911–0.927) | No |
+| gram_xtx 50kx20 | 4 | 795.02 µs | 1.01 ms | 1.254 (1.205–1.297) | Yes |
+| gram_xtwx 50kx20 fused | 4 | 1.29 ms | 2.02 ms | 1.559 (1.496–1.843) | Yes |
+| ColPivQr 50kx20 vs faer cpqr | 4 | 16.25 ms | 16.96 ms | 1.043 (1.034–1.064) | Yes |
+| Unpivoted QR 50kx20 | 4 | — | 13.73 ms | — | Unpaired |
+| SYRK 252x1000 row-major | 4 | 592.67 µs | 300.39 µs | 0.500 (0.458–0.551) | No |
 
-#### Single-Threaded (`Par::Seq`)
+### Dense factorizations and products
 
-| Workload | `linearspan` med (min) | `linearspan` GF/s | `faer 0.23` med (min) | `faer 0.23` GF/s | `faer / ls` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| GEMM `N = 128` | `342.34 us` (`306.96 us`) | `12.25` | `249.32 us` (`247.60 us`) | `16.82` | `0.73x` |
-| Cholesky `N = 128` | `373.94 us` (`276.67 us`) | `1.87` | `33.64 us` (`33.23 us`) | `20.78` | `0.09x` |
-| LU `N = 128` | `522.60 us` (`519.72 us`) | `2.68` | `62.62 us` (`62.37 us`) | `22.33` | `0.12x` |
-| ColPivQr `N = 128` vs `faer` CPQR | `1.39 ms` (`1.38 ms`) | `2.01` | `167.15 us` (`163.96 us`) | `16.73` | `0.12x` |
-| SymEig D&C `N = 128` | `4.00 ms` (`3.96 ms`) | — | `2.18 ms` (`1.58 ms`) | — | `0.55x` |
-| ThinSvd D&C `N = 128` | `6.44 ms` (`6.39 ms`) | — | `1.61 ms` (`1.58 ms`) | — | `0.25x` |
-| GEMM `N = 256` | `777.34 us` (`774.78 us`) | `43.17` | `447.36 us` (`445.05 us`) | `75.01` | `0.58x` |
-| Cholesky `N = 256` | `1.04 ms` (`1.03 ms`) | `5.39` | `158.26 us` (`157.40 us`) | `35.34` | `0.15x` |
-| LU `N = 256` | `2.21 ms` (`2.21 ms`) | `5.05` | `282.89 us` (`281.01 us`) | `39.54` | `0.13x` |
-| ColPivQr `N = 256` vs `faer` CPQR | `4.99 ms` (`4.97 ms`) | `4.48` | `4.39 ms` (`4.33 ms`) | `5.10` | `0.88x` |
-| SymEig D&C `N = 256` | `15.79 ms` (`15.77 ms`) | — | `4.62 ms` (`4.60 ms`) | — | `0.29x` |
-| ThinSvd D&C `N = 256` | `30.42 ms` (`30.32 ms`) | — | `8.11 ms` (`8.06 ms`) | — | `0.27x` |
-| GEMM `N = 512` | `6.06 ms` (`5.99 ms`) | `44.32` | `3.73 ms` (`3.69 ms`) | `71.98` | `0.62x` |
-| Cholesky `N = 512` | `7.16 ms` (`7.14 ms`) | `6.25` | `1.04 ms` (`1.04 ms`) | `43.04` | `0.15x` |
-| LU `N = 512` | `10.54 ms` (`10.52 ms`) | `8.49` | `1.93 ms` (`1.92 ms`) | `46.41` | `0.18x` |
-| ColPivQr `N = 512` vs `faer` CPQR | `24.11 ms` (`24.06 ms`) | `7.42` | `20.56 ms` (`20.39 ms`) | `8.70` | `0.85x` |
-| SymEig D&C `N = 512` | `89.46 ms` (`89.10 ms`) | — | `22.31 ms` (`22.30 ms`) | — | `0.25x` |
-| ThinSvd D&C `N = 512` | `176.91 ms` (`176.22 ms`) | — | `45.93 ms` (`45.80 ms`) | — | `0.26x` |
-| GEMM `N = 1024` | `52.40 ms` (`52.18 ms`) | `40.98` | `32.11 ms` (`31.31 ms`) | `66.88` | `0.61x` |
-| Cholesky `N = 1024` | `51.52 ms` (`51.02 ms`) | `6.95` | `8.38 ms` (`8.36 ms`) | `42.73` | `0.16x` |
-| LU `N = 1024` | `58.67 ms` (`58.64 ms`) | `12.20` | `14.23 ms` (`14.18 ms`) | `50.32` | `0.24x` |
-| ColPivQr `N = 1024` vs `faer` CPQR | `121.11 ms` (`120.43 ms`) | `11.82` | `122.95 ms` (`122.49 ms`) | `11.64` | **`1.02x`** |
-| ColPivQr `N = 1024` vs `faer` QR | `121.11 ms` (`120.43 ms`) | `11.82` | `29.32 ms` (`29.29 ms`) | `48.83` | `0.24x` |
-| SymEig D&C `N = 1024` | `592.40 ms` (`590.61 ms`) | — | `135.61 ms` (`134.43 ms`) | — | `0.23x` |
-| ThinSvd D&C `N = 1024` | `1.175 s` (`1.169 s`) | — | `333.49 ms` (`332.26 ms`) | — | `0.28x` |
+| Workload | Threads requested | LinearSpan | faer | Ratio (range) | Won every run |
+| --- | ---: | ---: | ---: | ---: | --- |
+| GEMM N=128 | 1 | 64.08 µs | 56.57 µs | 0.883 (0.883–0.903) | No |
+| Cholesky N=128 | 1 | 34.46 µs | 36.61 µs | 1.062 (1.012–1.071) | Yes |
+| LU N=128 | 1 | 63.95 µs | 51.16 µs | 0.800 (0.788–0.805) | No |
+| ColPivQr N=128 vs faer cpqr | 1 | 869.73 µs | 1.06 ms | 1.219 (1.203–1.225) | Yes |
+| Unpivoted QR N=128 | 1 | — | 244.89 µs | — | Unpaired |
+| SymEig N=128 | 1 | 2.19 ms | 1.12 ms | 0.513 (0.509–0.513) | No |
+| ThinSvd N=128 | 1 | 3.97 ms | 1.65 ms | 0.416 (0.415–0.420) | No |
+| GEMM N=256 | 1 | 480.33 µs | 451.92 µs | 0.941 (0.935–0.963) | No |
+| Cholesky N=256 | 1 | 209.31 µs | 160.42 µs | 0.769 (0.762–0.774) | No |
+| LU N=256 | 1 | 346.67 µs | 294.50 µs | 0.827 (0.824–0.892) | No |
+| ColPivQr N=256 vs faer cpqr | 1 | 4.52 ms | 4.51 ms | 0.993 (0.988–1.001) | No |
+| Unpivoted QR N=256 | 1 | — | 985.74 µs | — | Unpaired |
+| SymEig N=256 | 1 | 8.08 ms | 4.69 ms | 0.581 (0.579–0.583) | No |
+| ThinSvd N=256 | 1 | 15.74 ms | 8.17 ms | 0.519 (0.514–0.519) | No |
+| GEMM N=512 | 1 | 3.89 ms | 3.84 ms | 0.986 (0.958–0.993) | No |
+| Cholesky N=512 | 1 | 1.23 ms | 1.05 ms | 0.844 (0.827–0.859) | No |
+| LU N=512 | 1 | 2.15 ms | 1.98 ms | 0.919 (0.916–0.944) | No |
+| ColPivQr N=512 vs faer cpqr | 1 | 21.57 ms | 20.77 ms | 0.963 (0.956–0.965) | No |
+| Unpivoted QR N=512 | 1 | — | 4.92 ms | — | Unpaired |
+| SymEig N=512 | 1 | 37.53 ms | 22.80 ms | 0.617 (0.605–0.619) | No |
+| ThinSvd N=512 | 1 | 88.73 ms | 45.24 ms | 0.510 (0.498–0.548) | No |
+| GEMM N=1024 | 1 | 31.40 ms | 31.58 ms | 1.001 (0.993–1.006) | No |
+| Cholesky N=1024 | 1 | 8.58 ms | 8.36 ms | 0.987 (0.974–0.992) | No |
+| LU N=1024 | 1 | 14.63 ms | 13.85 ms | 0.959 (0.947–0.971) | No |
+| ColPivQr N=1024 vs faer cpqr | 1 | 102.29 ms | 126.10 ms | 1.230 (1.229–1.247) | Yes |
+| Unpivoted QR N=1024 | 1 | — | 29.34 ms | — | Unpaired |
+| SymEig N=1024 | 1 | 222.85 ms | 135.36 ms | 0.610 (0.607–0.617) | No |
+| ThinSvd N=1024 | 1 | 514.88 ms | 324.36 ms | 0.630 (0.628–0.654) | No |
+| GEMM N=128 | 4 | 63.52 µs | 26.62 µs | 0.420 (0.392–0.459) | No |
+| Cholesky N=128 | 4 | 34.88 µs | 59.96 µs | 1.742 (1.589–1.755) | Yes |
+| LU N=128 | 4 | 67.93 µs | 98.15 µs | 1.434 (1.432–1.455) | Yes |
+| ColPivQr N=128 vs faer cpqr | 4 | 868.71 µs | 1.18 ms | 1.360 (1.351–1.363) | Yes |
+| Unpivoted QR N=128 | 4 | — | 814.75 µs | — | Unpaired |
+| SymEig N=128 | 4 | 2.21 ms | 1.27 ms | 0.575 (0.543–0.598) | No |
+| ThinSvd N=128 | 4 | 3.99 ms | 1.67 ms | 0.417 (0.408–0.471) | No |
+| GEMM N=256 | 4 | 183.96 µs | 134.35 µs | 0.714 (0.580–0.759) | No |
+| Cholesky N=256 | 4 | 207.75 µs | 198.74 µs | 0.957 (0.925–0.967) | No |
+| LU N=256 | 4 | 349.05 µs | 393.13 µs | 1.126 (1.111–1.128) | Yes |
+| ColPivQr N=256 vs faer cpqr | 4 | 4.53 ms | 4.59 ms | 1.016 (0.976–1.036) | No |
+| Unpivoted QR N=256 | 4 | — | 2.22 ms | — | Unpaired |
+| SymEig N=256 | 4 | 8.67 ms | 3.91 ms | 0.451 (0.436–0.480) | No |
+| ThinSvd N=256 | 4 | 16.24 ms | 7.63 ms | 0.472 (0.462–0.479) | No |
+| GEMM N=512 | 4 | 1.04 ms | 962.84 µs | 0.937 (0.737–0.938) | No |
+| Cholesky N=512 | 4 | 1.22 ms | 672.49 µs | 0.551 (0.549–0.553) | No |
+| LU N=512 | 4 | 2.24 ms | 1.55 ms | 0.685 (0.658–0.709) | No |
+| ColPivQr N=512 vs faer cpqr | 4 | 22.27 ms | 12.43 ms | 0.558 (0.551–0.563) | No |
+| Unpivoted QR N=512 | 4 | — | 6.86 ms | — | Unpaired |
+| SymEig N=512 | 4 | 34.72 ms | 16.29 ms | 0.471 (0.458–0.517) | No |
+| ThinSvd N=512 | 4 | 70.62 ms | 31.71 ms | 0.454 (0.442–0.456) | No |
+| GEMM N=1024 | 4 | 8.07 ms | 8.06 ms | 0.992 (0.977–0.999) | No |
+| Cholesky N=1024 | 4 | 9.72 ms | 3.32 ms | 0.356 (0.342–0.610) | No |
+| LU N=1024 | 4 | 12.30 ms | 7.16 ms | 0.582 (0.564–0.667) | No |
+| ColPivQr N=1024 vs faer cpqr | 4 | 98.43 ms | 46.50 ms | 0.472 (0.467–0.484) | No |
+| Unpivoted QR N=1024 | 4 | — | 20.33 ms | — | Unpaired |
+| SymEig N=1024 | 4 | 174.11 ms | 69.36 ms | 0.398 (0.391–0.490) | No |
+| ThinSvd N=1024 | 4 | 448.09 ms | 152.05 ms | 0.335 (0.333–0.340) | No |
 
-#### Multi-Threaded (`Par::Threads(4)`, `RAYON_NUM_THREADS=4`)
+### Sparse and banded systems
 
-| Workload | `linearspan` med (min) | `linearspan` GF/s | `faer 0.23` med (min) | `faer 0.23` GF/s | `faer / ls` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| GEMM `N = 128` | `259.77 us` (`238.36 us`) | `16.15` | `81.98 us` (`57.44 us`) | `51.16` | `0.32x` |
-| Cholesky `N = 128` | `550.64 us` (`472.97 us`) | `1.27` | `182.01 us` (`175.21 us`) | `3.84` | `0.33x` |
-| LU `N = 128` | `1.64 ms` (`1.26 ms`) | `0.85` | `504.91 us` (`429.26 us`) | `2.77` | `0.31x` |
-| ColPivQr `N = 128` vs `faer` CPQR | `2.93 ms` (`2.71 ms`) | `0.95` | `1.55 ms` (`1.41 ms`) | `1.81` | `0.53x` |
-| SymEig D&C `N = 128` | `7.63 ms` (`6.54 ms`) | — | `2.09 ms` (`2.08 ms`) | — | `0.27x` |
-| ThinSvd D&C `N = 128` | `12.35 ms` (`11.85 ms`) | — | `6.01 ms` (`5.75 ms`) | — | `0.49x` |
-| GEMM `N = 256` | `1.34 ms` (`1.12 ms`) | `25.05` | `503.92 us` (`458.91 us`) | `66.59` | `0.38x` |
-| Cholesky `N = 256` | `4.06 ms` (`3.97 ms`) | `1.38` | `1.09 ms` (`986.27 us`) | `5.11` | `0.27x` |
-| LU `N = 256` | `8.47 ms` (`6.30 ms`) | `1.32` | `2.59 ms` (`2.32 ms`) | `4.33` | `0.31x` |
-| ColPivQr `N = 256` vs `faer` CPQR | `9.09 ms` (`8.87 ms`) | `2.46` | `3.78 ms` (`3.47 ms`) | `5.92` | `0.42x` |
-| SymEig D&C `N = 256` | `27.53 ms` (`27.11 ms`) | — | `11.38 ms` (`10.22 ms`) | — | `0.41x` |
-| ThinSvd D&C `N = 256` | `47.10 ms` (`44.35 ms`) | — | `21.78 ms` (`15.46 ms`) | — | `0.46x` |
-| GEMM `N = 512` | `3.70 ms` (`2.35 ms`) | `72.62` | `1.24 ms` (`1.19 ms`) | `215.61` | `0.34x` |
-| Cholesky `N = 512` | `12.70 ms` (`10.65 ms`) | `3.52` | `1.32 ms` (`1.22 ms`) | `33.90` | `0.10x` |
-| LU `N = 512` | `17.87 ms` (`15.48 ms`) | `5.01` | `3.54 ms` (`3.15 ms`) | `25.27` | `0.20x` |
-| ColPivQr `N = 512` vs `faer` CPQR | `39.52 ms` (`39.25 ms`) | `4.53` | `15.39 ms` (`15.12 ms`) | `11.62` | `0.39x` |
-| SymEig D&C `N = 512` | `118.36 ms` (`117.31 ms`) | — | `40.55 ms` (`38.73 ms`) | — | `0.34x` |
-| ThinSvd D&C `N = 512` | `242.01 ms` (`230.53 ms`) | — | `62.69 ms` (`57.19 ms`) | — | `0.26x` |
-| GEMM `N = 1024` | `13.39 ms` (`13.34 ms`) | **`160.39`** | `10.08 ms` (`10.04 ms`) | `213.06` | **`0.75x`** |
-| Cholesky `N = 1024` | `63.50 ms` (`57.51 ms`) | `5.64` | `10.58 ms` (`9.68 ms`) | `33.83` | `0.17x` |
-| LU `N = 1024` | `95.02 ms` (`94.28 ms`) | `7.53` | `15.30 ms` (`13.62 ms`) | `46.80` | `0.16x` |
-| ColPivQr `N = 1024` vs `faer` CPQR | `133.45 ms` (`130.76 ms`) | `10.73` | `108.14 ms` (`73.24 ms`) | `13.24` | `0.81x` |
-| SymEig D&C `N = 1024` | `630.43 ms` (`612.74 ms`) | — | `102.29 ms` (`88.88 ms`) | — | `0.16x` |
-| ThinSvd D&C `N = 1024` | `1.522 s` (`1.148 s`) | — | `420.63 ms` (`400.31 ms`) | — | `0.28x` |
-
-### Regime 4 — Sparse & Banded SPD (`Par::Seq`)
-
-| Workload | `linearspan` med (min) | `faer 0.23` med (min) | `faer / ls` |
-| :--- | :---: | :---: | :---: |
-| HP Filter `n = 100,000, b = 2` Banded Cholesky + Solve vs `faer sp_cholesky` | `3.08 ms` (`2.98 ms`) | `16.50 ms` (`15.60 ms`) | **`5.36x`** |
-| HP Filter `n = 100,000, b = 2` Takahashi `tr(A^-1)` | `1.51 ms` (`1.50 ms`) | *(no direct `faer` API)* | — |
-| 2D Grid `50 x 50` (`n = 2,500`) AMD ordering only | `465.72 us` (`456.20 us`) | *(bundled in `sp_cholesky`)* | — |
-| 2D Grid `50 x 50` (`nnz(A)=12,300`, `nnz(L)=34,992`) SparseChol + Solve | `1.39 ms` (`1.37 ms`) | `917.33 us` (`913.31 us`) | `0.66x` |
-| 2D Grid `50 x 50` SparseChol solve only | `86.09 us` (`85.88 us`) | `26.32 us` (`26.21 us`) | `0.31x` |
-| 2D Grid `50 x 50` Jacobi-PCG (`208` iters, `tol = 1e-10`) vs `faer` direct | `7.04 ms` (`7.03 ms`) | `917.33 us` (`913.31 us`) | `0.13x` |
-
----
-
-## 4. Honest Bottleneck Diagnosis for Wave 4B (`perf-audit`)
-
-Where LinearSpan already meets or beats `faer 0.23`:
-
-- **Dedicated banded SPD + Takahashi trace (`5.36x` faster)**: `O(n b^2)` banded Cholesky factors
-  and solves `n = 100,000, b = 2` in `3.08 ms` (`1.51 ms` for `tr(A^-1)`) vs `16.50 ms` for general
-  sparse Cholesky.
-- **Fused weighted Gram (`4.14x` faster at 4T, `0.91x` at 1T, `0` `n x p` allocation)**: avoids
-  materializing the `50,000 x 20` `W X` temporary entirely.
-- **Large GEMM scaling (`160.39 GF/s` at 4T, `3.91x` scaling over 1T)** and **`ColPivQr N = 1024`
-  (`1.02x` vs `faer` CPQR)**.
-- **Pure-safe `#![forbid(unsafe_code)]` Simplicial SparseCholesky (`0.66x` of `faer` supernodal)**.
-
-Concrete root causes behind every shortfall relative to Wave 4 targets (ranked by impact):
-
-1. **Blocked Cholesky (`0.09x–0.16x`, only `6.95 GF/s` at `N = 1024` vs `41 GF/s` GEMM):**
-   - `crates/linearspan-dense/src/cholesky.rs` calls `syrk_into` on `a22` on every `nb = 48` panel
-     step; `syrk_avx2` executes `mirror_lower_to_upper` (strided scalar writes across the upper
-     triangle that Cholesky never reads) on every step, and writes tiles through
-     `commit_tile_rect_8x6` Fast Path 1b (`submatrix_mut` per column inside the `8x6` epilogue).
-   - `trsm_lower_t_right_in_place` transposes column-major `a21` into a row-major `48 x rem` view,
-     hitting the unvectorized triple-nested scalar loop in `trsm_lower_unblocked` (`blas3/trsm.rs`).
-   - **Remediation:** add an internal `syrk_lower_no_mirror_into` path for Cholesky, vectorize
-     strided `C` epilogue without per-column `submatrix_mut`, and vectorize row-major `trsm` panels.
-2. **Blocked LU (`0.12x–0.24x` at 1T, `0.16x` at 4T):**
-   - `crates/linearspan-dense/src/lu.rs` slices `U12` into `cb <= 48` stack tiles and invokes
-     `gemm_into` up to `~20` times per panel step (`~220` calls total at `N = 1024`), re-packing
-     `L21` every strip and triggering ~220 Rayon barriers under `Par::Threads(4)`.
-   - **Remediation:** stage `U12` once per panel step in `Workspace` (`kb * rem` `f64`s) and run a
-     single full-width `gemm_into` Schur update.
-3. **Rayon barrier overhead on small panels under explicit `Par::Threads(4)`:**
-   - `resolve_blis_par_slabs` (`crates/linearspan-blas/src/simd/packing.rs`) applies FLOP gating
-     only to `Par::Auto`, not `Par::Threads(k)`, so panel updates (`k = 32..48`) inside Cholesky,
-     LU, QR, SymEig, and ThinSvd spawn 4 Rayon slabs even when work is `< 10 us`.
-   - **Remediation:** gate `Par::Threads(k)` with a minimum FLOP floor per slab (e.g. `>= 1e6`
-     FMAs) inside BLIS dispatch so small trailing updates stay inline with zero barrier cost.
-4. **Missing AVX2+FMA Level-2 BLAS (`gemv` / `symv` / `ger`) & direct micro-GEMM (`<= 16x16`):**
-   - `SymEig` (`0.23x–0.55x`), `ThinSvd` (`0.25x–0.28x`), `ColPivQr 50k x 20` (`0.54x`), `SmallQr`
-     (`0.29x–0.58x`), and small Cholesky (`0.10x–0.28x`) spend the majority of their time in pure
-     scalar `symv`/`gemv`/Householder/unblocked loops rather than AVX2+FMA kernels.
-   - `GEMM 8x8` (`0.21x`) and `16x16` (`0.21x`) still copy into stack micro-panels (`pack_a_micro_8`
-     / `pack_b_micro_6`) instead of a direct register-tiled load path like `faer`'s `nano-gemm`.
-   - Single-threaded BLIS GEMM (`41–44 GF/s` vs `faer` `67–75 GF/s`, `0.60x`) can close the gap
-     via 4x `K`-loop unrolling, software prefetching on `A`/`B` panels, and eliminating per-column
-     `MatMut::submatrix_mut` overhead on strided views.
+| Workload | Threads requested | LinearSpan | faer | Ratio (range) | Won every run |
+| --- | ---: | ---: | ---: | ---: | --- |
+| HP n=100k b=2 BandedChol+solve | 1 | 3.05 ms | — | — | Unpaired |
+| HP n=100k CSC SparseChol+solve | 1 | — | 12.84 ms | — | Unpaired |
+| HP n=100k b=2 Takahashi trace(A^-1) | 1 | 1.51 ms | — | — | Unpaired |
+| 2D Grid 50x50 AMD ordering only | 1 | 451.27 µs | — | — | Unpaired |
+| 2D Grid 50x50 SparseChol+solve | 1 | 1.38 ms | 920.77 µs | 0.667 (0.652–0.677) | No |
+| 2D Grid 50x50 SparseChol solve only | 1 | 86.69 µs | 26.56 µs | 0.306 (0.306–0.307) | No |
+| 2D Grid 50x50 Jacobi-PCG (208 it) | 1 | 7.05 ms | — | — | Unpaired |

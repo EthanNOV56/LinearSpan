@@ -5,7 +5,7 @@ boundaries of **LinearSpan** (`linearspan`), designed to serve as the unified pu
 algebra foundation for `arborsum`, `statoxide` (`so-dev`), and `alfa.rs`, as well as general
 numerical Rust applications.
 
-For the rationale behind every architectural choice, see
+For the rationale behind the layer boundaries, see
 [ADR-001](developer/decisions/ADR-001-four-layer-pure-rust-architecture.md).
 
 ---
@@ -19,7 +19,7 @@ flowchart TD
     DENSE["L2: linearspan-dense\n(#![forbid(unsafe_code)]\nCholesky, LU, QR, SVD, SymEig, GenSymEig,\nReal Schur, Lyapunov/Sylvester/Woodbury/Kron)"]
     SPARSE["L2: linearspan-sparse\n(#![forbid(unsafe_code)]\nCSR/CSC, SpMV/SpMM, Jacobi-PCG,\nAMD, Sparse Cholesky, Banded SPD + Takahashi)"]
     FACADE["L3: linearspan\n(#![forbid(unsafe_code)] Umbrella Facade)"]
-    BENCH["L3 Dev: linearspan-bench\n(publish = false; vs faer/SciPy/NIST)"]
+    BENCH["L3 Dev: linearspan-bench\n(unpublished, faer comparison)"]
 
     CORE --> BLAS
     CORE --> DENSE
@@ -33,10 +33,12 @@ flowchart TD
     FACADE --> BENCH
 ```
 
-### Invariants Locked in `tools/policy.toml`
+Arrows point from a dependency to its consumer. The facade enables the two solver crates independently.
+
+### Workspace invariants
 
 1. **Monotonic acyclicity:** Dependencies flow strictly downward (`L3 -> L2 -> L1 -> L0`).
-2. **Independent L2 siblings:** `linearspan-dense` and `linearspan-sparse` never depend on each other, enabling clean Swarm parallel development and minimal feature-gated builds.
+2. **Independent L2 siblings:** `linearspan-dense` and `linearspan-sparse` never depend on each other, so applications can select either solver independently.
 3. **Zero external compute engines:** Publishable crates never depend on `faer`, `nalgebra`, `ndarray`, `blas-src`, `lapack-src`, `openblas-src`, or `num-complex`.
 4. **`unsafe` quarantine:** `linearspan-dense`, `linearspan-sparse`, `linearspan`, and `linearspan-bench` permanently enforce `#![forbid(unsafe_code)]`. Only explicitly allowlisted low-level files in `linearspan-core` (64B aligned storage) and `linearspan-blas` (SIMD microkernels) may contain `unsafe`.
 
@@ -46,56 +48,96 @@ flowchart TD
 
 ### 2.1 Zero-Copy Strided Views (`MatRef<'a, T>` / `MatMut<'a, T>`)
 
-Downstream workloads span both storage conventions:
-- `statoxide` (and companion `r-statoxide`) predominantly operate on column-major matrices and zero-copy R/Arrow buffers, plus row-major NumPy inputs.
-- `alfa.rs` operates 99% on flat row-major `&[f64]` / `Vec<f64>` covariance, low-rank factor `(K, N)`, and market panel `(T, N)` buffers.
-- `arborsum` requires zero-copy borrowing of contiguous row-major, strided column-major (`col_stride >= nrows` with `row_offset`), and relative-offset CSR views over `f32` and `f64`.
+A view holds a borrowed slice, its dimensions and two strides in elements.
+Element `(i, j)` is at offset `i * row_stride + j * col_stride`. For a packed
+row-major matrix these strides are `(ncols, 1)`. For packed column-major
+storage they are `(1, nrows)`.
 
-To unify all three without type-level layout monomorphization bloat:
-- `MatRef<'a, T: Float>` and `MatMut<'a, T: Float>` carry `(ptr/slice, nrows, ncols, row_stride, col_stride)` and implement `Send + Sync` (for `MatRef`; `Send` for `MatMut` when `T: Send`).
-- Transposes (`.transpose()`), submatrices (`.submatrix(...)`, `.subrows(...)`, `.subcols(...)`), rows, and columns are strictly $O(1)$ zero-copy stride re-interpretations.
-- Every BLAS/decomposition kernel checks `row_stride == 1` vs `col_stride == 1` once at entry ($O(1)$ dispatch) and routes directly to unit-stride SIMD paths, eliminating `mat_from_row_major` / `mat_to_row_major` transpose-copy churn.
+Use `MatRef::from_strided_slice` for a buffer with gaps between rows or columns.
+The constructor checks the accessible span. `MatMut::from_strided_slice_mut`
+also checks that distinct elements cannot alias. Transposition and slicing
+change only view metadata. A unit stride on one axis does not guarantee a
+contiguous matrix. For example, selecting the middle columns of a row-major
+matrix leaves gaps between rows. Kernels can still pack panels into scratch.
 
-### 2.2 Dual-Layout Owned `Mat<T: Float>`
+### 2.2 Dual-layout owned matrices
 
-- Single non-layout-generic type `Mat<T>` supporting both `Layout::ColMajor` (default, 64B-aligned padded stride for optimal LAPACK-style factorizations) and `Layout::RowMajor` (supports $O(1)$ zero-copy adoption `from_row_major_vec` and extraction `into_vec` for `alfa.rs`, NumPy, and `alfars-expr` panels).
-- Optional `serde` feature (default OFF) serializes/deserializes `Mat<f64>` with shape and finite validation, eliminating duplicated `serde_mat` adapters across `statoxide`.
+`Mat<T>` stores exactly `nrows * ncols` contiguous elements without padding.
+`Mat::try_zeros` defaults to column-major storage. Use
+`Mat::try_zeros_row_major` for row-major output. Both allocate a 64-byte
+aligned buffer. Individual rows, columns and subviews can begin at other
+alignments.
 
-### 2.3 Scalar Type Scope
+| Constructor | Ownership and alignment | `into_vec()` |
+| --- | --- | --- |
+| `from_row_major_slice`, `from_col_major_slice` | Copies into aligned storage in the specified order | Copies in storage order |
+| `from_row_major_vec`, `from_col_major_vec` | Adopts the original allocation with its existing alignment | Returns the original buffer |
 
-- Views and owned containers parameterize over a sealed `Float` trait (`f64` and `f32`).
-- MVP BLAS-3 and decompositions treat `f64` as first-class; `f32` receives zero-copy views, exact widening (`f32 -> f64`), and BLAS-1/2 primitives in MVP.
-- Real nonsymmetric eigendecomposition (Real Schur / Francis QR) returns zero-dependency `Complex64 { re, im }` pairs without introducing `num-complex` or complex matrix generics.
+Optional `serde` support for `Mat<f64>` encodes `(nrows, ncols, row_major_data)`
+regardless of physical layout. Both directions validate finiteness and
+deserialization also checks that the shape matches the data length.
+
+### 2.3 Scalar types and sparse layouts
+
+- The sealed `Float` trait supports `f32` and `f64`. Both work with dense
+  matrices, CSR storage and CSC views. Owned `CscMat` uses `f64`.
+- CSR row pointers are relative to `indptr[0]`, so a row range can retain
+  its original pointer values. CSC requires `col_ptr[0] == 0`.
+- Dense matrix multiplication and solvers use `f64`. BLAS provides
+  `dot_f32` with an `f64` result and `widen_f32_to_f64` for conversion.
+  Real nonsymmetric eigenvalues use `Complex64 { re, im }`.
 
 ---
 
-## 3. Execution, Determinism & Zero-Allocation Contracts
+## 3. Execution and storage reuse
 
-### 3.1 Parallelism (`Par` + Optional `rayon` + Pluggable `Executor`)
+### 3.1 Parallelism
 
-- `Par::Seq` is the default, zero-overhead, strictly deterministic execution mode.
-- Optional `rayon` feature (**off by default**) powers `Par::Auto` and `Par::Threads(n)` with:
-  - Automatic outer-Rayon detection (`rayon::current_thread_index().is_some()`) forcing `Par::Seq` to prevent nested pool oversubscription.
-  - `u128`-overflow-safe FLOP thresholds (`auto_gemm_par`, `auto_factor_par`).
-- A minimal pluggable `ParallelExecutor` hook lets `arborsum` bridge its custom L3-coherent spin-then-park `ThreadPool` without depending on `rayon`.
-- All parallel reductions use fixed block-tree ordering to preserve `0`-ULP `1T == NT` determinism.
+`Par::Seq` is the default policy. Without the optional `rayon` feature,
+`execute_chunks` runs sequentially. With Rayon enabled, GEMM can partition
+independent output regions. `Par::Auto` considers workload size and
+`Par::Threads(n)` requests a chunk budget within the existing pool.
+Budgets of zero or one run sequentially. Inside a Rayon worker,
+`execute_chunks` also stays sequential to avoid nested parallelism.
 
-### 3.2 Dual-Layer Zero-Allocation API
+`ParallelExecutor` defines a separate callback interface for partitioning
+a range. Applications can implement it and invoke `par_for_each_chunk`
+directly. BLAS and solver entry points that accept `Par` do not accept
+a custom executor. When scheduling independent solves externally, use
+`Par::Seq` for the inner kernels.
 
-Every non-trivial BLAS-2/3 and decomposition routine exposes:
-1. **Ergonomic allocating API:** e.g., `Cholesky::factor(a)?`, `chol.solve(b)?`, `gemm(a, b)?`.
-2. **Zero-allocation reusable `Workspace` API:** e.g., `Cholesky::factor_in_place(a_mut, &mut ws)?`, `chol.solve_into(b, out, &mut ws)?`, `gemm_into(c_mut, a, b, &mut ws)?`. `Workspace` is a 64B-aligned linear bump arena that grows once to high-water mark and performs strictly `0` heap allocations inside hot loops (verified via `CountingAllocator` tests).
+### 3.2 Choosing output and scratch storage
+
+| Operation | Owned result | Caller-provided storage |
+| --- | --- | --- |
+| Matrix product | `blas::gemm(a, b, par)?` | `blas::gemm_into(0.0, c, 1.0, a, b, par, &mut ws)?` |
+| SPD factorization | `Cholesky::factor(a)?` | `Cholesky::factor_in_place(a_mut, par, &mut ws)?` |
+| Solve with an owned factor | `chol.solve(b)?` | `chol.solve_into(b, out)?` |
+
+GEMM writes `beta * C + alpha * A * B` into a mutable matrix view.
+In-place Cholesky reads the lower triangle, replaces it with the factor
+and clears the strict upper triangle on success. It returns `()`. Use
+`Cholesky::solve_with_factor_into` to solve with that stored factor.
+
+A `Workspace` owns 64-byte aligned scratch memory. It can grow when an
+operation needs more space. Reuse it across calls with similar shapes.
+The `_into` suffix identifies a caller-provided destination. Allocation
+behavior depends on the routine and available scratch capacity.
 
 ---
 
 ## 4. Ecosystem Responsibility Boundary
 
+The table maps intended applications to the code that provides each capability.
+Each application manages its own adoption. LinearSpan verifies the numerical
+and performance contracts [in this workspace](developer/release-readiness.md).
+
 | Capability Class | Owner | Rationale |
 | :--- | :--- | :--- |
 | Views, dual-layout `Mat`, `AlignedVec`/`Workspace`, `ExactAccumulator`, `two_sum`, `neumaier_sum`, `l2_norm`, `exact_pow2_scale` | `linearspan-core` | Shared foundational primitives across all 3 downstream repos |
-| BLAS-1/2/3, layout-aware SYRK/Gram, all-direction TRSV/TRSM (`L`/`L^T`/`U`/`U^T`), Householder/Givens, AVX2+FMA microkernels | `linearspan-blas` | Eliminates duplicated naive loops across `so-dev` & `alfa.rs` |
-| Cholesky, LU, Blocked/ColPiv/Small/Givens QR, Wave-1 QR + Wave-2 Cuppen D&C SVD/SymEig, GenSymEig, Real Schur, Lyapunov/Sylvester/Woodbury/Kron/Khatri-Rao | `linearspan-dense` | Pure mathematical linear algebra replacing `faer` & handwritten solvers |
-| Relative-offset CSR/CSC, SpMV/SpMM, Jacobi-PCG, AMD ordering, Simplicial Sparse Cholesky, Banded SPD + Takahashi trace | `linearspan-sparse` | Replaces `faer::sparse`, unifies `arborsum` CSR & `alfars-book` AMD checks |
+| BLAS-1/2/3, layout-aware SYRK/Gram, triangular solves (`L`/`L^T`/`U`/`U^T`), Householder/Givens, AVX2+FMA microkernels | `linearspan-blas` | Eliminates duplicated naive loops across `so-dev` & `alfa.rs` |
+| Cholesky, LU, column-pivoted/small/Givens QR, ThinSvd, SymEig, GenSymEig, Real Schur, Lyapunov/Sylvester/Woodbury/Kron/Khatri-Rao | `linearspan-dense` | Pure mathematical linear algebra replacing `faer` & handwritten solvers |
+| Relative-offset CSR, zero-based CSC, SpMV/SpMM, Jacobi-PCG, AMD ordering, simplicial sparse Cholesky, banded SPD + Takahashi trace | `linearspan-sparse` | Finite sparse arithmetic and symbolic fill counts for the selected permutation. A different solver ordering requires its own memory bound. |
 | HDFE fixed-effects absorption, `group_sum_rows`, `accurate_mean`, `SoError` mapping | `so-linalg` (`statoxide`) | Statistical/econometric domain semantics built atop `linearspan` |
 | Conic IPM QP solver (`clarabel`), box-simplex projection, Barra/Ledoit-Wolf risk models | `alfars-book` / `alfars-risk` (`alfa.rs`) | Financial optimization & risk domain logic built atop `linearspan` |
 | Quantized histogram tables, GBDT/Forest/SHAP engines, custom L3 `ThreadPool` | `arborsum` | Tree-ensemble domain logic built atop `linearspan-core` / `linearspan-blas` |
@@ -108,4 +150,3 @@ Every non-trivial BLAS-2/3 and decomposition routine exposes:
 - [BLAS & SIMD Specification (`linearspan-blas`)](developer/specifications/blas.md)
 - [Dense Solver Specification (`linearspan-dense`)](developer/specifications/dense.md)
 - [Sparse & Banded Specification (`linearspan-sparse`)](developer/specifications/sparse.md)
-- [MVP Swarm Execution Plan](developer/swarm-mvp-plan.md)

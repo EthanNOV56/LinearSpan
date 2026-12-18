@@ -76,6 +76,7 @@ ci: check msrv test
 bench *args:
     cargo run --release -p linearspan-bench -- {{args}}
 
-# Verify crates.io packaging across all 5 publishable crates
+# List and build archives for all five publishable crates without uploading
 publish-check:
     cargo package --workspace --exclude linearspan-bench --list
+    cargo package --workspace --exclude linearspan-bench

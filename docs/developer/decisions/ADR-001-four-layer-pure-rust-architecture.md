@@ -1,8 +1,14 @@
 # ADR-001: Four-Layer Pure-Rust Linear Algebra Architecture
 
-- **Status:** Accepted
+- **Status:** Accepted, with the release prerequisite in decision 10 superseded
 - **Date:** 2026-12-17
 - **Deciders:** LinearSpan Architecture Review (pre-Swarm design alignment)
+
+> **Release scope update (2026-12-18).** The [0.1.0 release criteria](../release-readiness.md)
+> supersede the pre-publication migration requirement in decision 10 and its
+> consequences below. LinearSpan verifies all three caller contracts and performance
+> against their current implementations within this repository. Each consumer
+> schedules adoption independently. The architecture and engineering requirements stand.
 
 ## Context
 

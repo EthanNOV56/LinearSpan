@@ -1,11 +1,4 @@
-//! Layer-1 BLAS-1/2/3, compact-WY Householder, overflow-safe Givens kernels, and
-//! quarantined SIMD microkernel dispatch for LinearSpan.
-//!
-//! `linearspan-blas` enforces `#![deny(unsafe_code)]` at the crate root. Any SIMD microkernel
-//! `unsafe` must live exclusively in allowlisted modules under `src/simd/` audited by
-//! `tools/policy.toml`, paired with a 100% safe scalar oracle and verified under Miri.
-//! Disabling the default `simd` feature compiles a 100% pure-safe scalar build.
-
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
 #![cfg_attr(
     not(test),
