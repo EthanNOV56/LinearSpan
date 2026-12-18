@@ -103,22 +103,48 @@ fn clean_factors(
     count: usize,
 ) -> bool {
     use linearspan_core::execute_chunks;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    // A long scan should not wait for one slow worker. Start with one
+    // range per worker, then claim bounded chunks of roughly 128 KiB.
+    // Visit the first columns last so a following pack can reuse them.
+    let entries = a
+        .ncols()
+        .saturating_mul(a.nrows().saturating_add(b.ncols()));
+    let pieces = if entries / count >= 65_536 {
+        (entries / 16_384).min(64 * count)
+    } else {
+        count
+    };
+    let next = AtomicUsize::new(count);
     let clean = AtomicBool::new(true);
-    execute_chunks(par, count, 1, |start, end| {
-        let part = |x: MatRef<'_, f64>| {
-            let x = if x.is_row_major() { x.transpose() } else { x };
-            let width = x.ncols() / count;
-            let extra = x.ncols() % count;
-            let offset = |i: usize| width * i + i.min(extra);
-            let lo = offset(start);
-            let hi = offset(end);
-            lo == hi
-                || x.subcols(lo, hi - lo)
-                    .is_ok_and(|v| crate::simd::scan_fast_path::<false>(v, false))
-        };
-        if !part(a) || !part(b) {
-            clean.store(false, Ordering::Relaxed);
+    execute_chunks(par, count, 1, |mut start, mut end| {
+        loop {
+            let part = |x: MatRef<'_, f64>| {
+                let x = if x.is_row_major() { x.transpose() } else { x };
+                let width = x.ncols() / pieces;
+                let extra = x.ncols() % pieces;
+                let offset = |i: usize| width * i + i.min(extra);
+                let (lo, hi) = if pieces == count {
+                    (offset(start), offset(end))
+                } else {
+                    (offset(pieces - end), offset(pieces - start))
+                };
+                lo == hi
+                    || x.subcols(lo, hi - lo)
+                        .is_ok_and(|v| crate::simd::scan_fast_path::<false>(v, false))
+            };
+            if !part(a) || !part(b) {
+                clean.store(false, Ordering::Relaxed);
+                break;
+            }
+            if pieces == count {
+                break;
+            }
+            start = next.fetch_add(1, Ordering::Relaxed);
+            if start >= pieces {
+                break;
+            }
+            end = start + 1;
         }
     });
     clean.load(Ordering::Relaxed)
@@ -379,6 +405,53 @@ mod tests {
             );
             assert_eq!(saved, c);
             a[(m - 1, k - 1)] = 1.;
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon", not(miri)))]
+    fn many_scan_ranges_keep_logical_input_order() {
+        let (m, n, k) = (385, 393, 397);
+        let mut a = Mat::<f64>::zeros_row_major(m, k);
+        let mut b = Mat::<f64>::zeros(k, n);
+        let mut c = Mat::from_fn(m, n, |_, _| -3.);
+        let saved = c.clone();
+        let mut ws = Workspace::new();
+        a[(0, 1)] = f64::INFINITY;
+        a[(m - 1, 0)] = f64::NEG_INFINITY;
+        a[(m - 1, k - 1)] = f64::NAN;
+        b[(0, 0)] = f64::NAN;
+        b[(k - 1, n - 1)] = f64::INFINITY;
+        for (name, index) in [
+            ("a", m - 1),
+            ("a", m),
+            ("a", m * k - 1),
+            ("b", 0),
+            ("b", k * n - 1),
+        ] {
+            let err = gemm_into_with_frame(
+                0.,
+                c.as_mut(),
+                1.,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Threads(4),
+                ws.scope(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                Error::NonFiniteInput {
+                    name: name.into(),
+                    index
+                }
+            );
+            assert_eq!(saved, c);
+            if name == "a" {
+                a[(index % m, index / m)] = 0.;
+            } else {
+                b[(index % k, index / k)] = 0.;
+            }
         }
     }
 

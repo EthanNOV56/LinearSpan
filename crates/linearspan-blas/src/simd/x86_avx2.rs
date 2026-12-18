@@ -713,9 +713,10 @@ fn overwrite_full_rows(
         && k <= 2 * KC
         && lda <= 3 * MC
         && lda.is_multiple_of(MR);
+    let shape = || count == 1 || !super::x86_avx2_direct::prefer_tall_tile();
     if ends || ((short || medium) && !misaligned) {
-        let shape = || lda.is_multiple_of(MR);
-        distribute_columns(c, m, par, count, shape, |out, col, wide| {
+        let direct = || lda.is_multiple_of(MR) && (!short || shape());
+        distribute_columns(c, m, par, count, direct, |out, col, wide| {
             for p0 in (0..k).step_by(KC) {
                 let depth = (k - p0).min(KC);
                 let a = &a[p0 * lda..];
@@ -738,7 +739,6 @@ fn overwrite_full_rows(
         });
         return Ok(());
     }
-    let shape = || count == 1 || !super::x86_avx2_direct::prefer_tall_tile();
     // Balance row blocks to avoid a final pass of tiny tasks.
     let limit = MC * count.min(4);
     let block = m.div_ceil(m.div_ceil(limit)).next_multiple_of(16);
