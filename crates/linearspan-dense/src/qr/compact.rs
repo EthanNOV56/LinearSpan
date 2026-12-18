@@ -4,7 +4,7 @@ use linearspan_blas::{
     blas1::{dot_4way, with_fma},
     trsv_upper_in_place,
 };
-use linearspan_core::{Error, MatRef, Par, Result, Workspace};
+use linearspan_core::{Error, Mat, MatRef, Par, Result, Workspace};
 
 use super::ColPivQr;
 use crate::qr_small::{SHORT_ROWS, factor_packed};
@@ -168,10 +168,28 @@ pub(super) fn unshifted(a: MatRef<'_, f64>) -> bool {
     )
 }
 
+// The owned unshifted path can initialize R directly after factorization.
+pub(super) fn owned_r(qr: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>> {
+    let (m, p) = qr.shape();
+    let flat = qr
+        .try_as_col_major_slice()
+        .ok_or_else(|| Error::InvalidInput {
+            detail: "internal QR copy is not column-major".to_owned(),
+        })?;
+    Mat::try_from_fn_with_par(
+        m.min(p),
+        p,
+        par,
+        |i, j| {
+            if i <= j { flat[j * m + i] } else { 0. }
+        },
+    )
+}
+
 // Prove both that scale_design needs no power-of-two shift and
 // that its diagonal pre-screen permits unpivoted QR. Any failure
 // returns to the full scan, including canonical non-finite diagnostics.
-pub(super) fn validated_tall(a: MatRef<'_, f64>, par: Par, ratio: f64, limit: i32) -> bool {
+pub(super) fn peak_screen(a: MatRef<'_, f64>, par: Par, ratio: f64, limit: i32) -> bool {
     let Some((flat, stride)) = a.try_strided_col_major() else {
         return false;
     };
@@ -249,10 +267,7 @@ mod tests {
             padded[(m, p - 1)] = v;
             let input = padded.as_ref().submatrix(1, 0, m, p).unwrap();
             for par in [Par::Seq, Par::Threads(4)] {
-                assert_eq!(
-                    super::validated_tall(input, par, 1e-8, 450),
-                    v.abs() < upper
-                );
+                assert_eq!(super::peak_screen(input, par, 1e-8, 450), v.abs() < upper);
             }
         }
         padded[(m, 0)] = f64::NAN;
@@ -266,6 +281,40 @@ mod tests {
                     index: m - 1
                 }
             );
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn blocked_qr_matches_row_major_for_unshifted_panels_and_pivoted_restart() {
+        let (m, p) = (521, 253);
+        for duplicate in [false, true] {
+            let padded = Mat::from_fn(m + 2, p, |i, j| {
+                if i == 0 || i > m {
+                    return f64::NAN;
+                }
+                let j = if duplicate && j == p - 1 { 0 } else { j };
+                let noise = ((i * 79 + j * 5 + i * j * 71) % 257) as f64 - 128.;
+                noise / 16384. + if i == j + 1 { 2. } else { 0. }
+            });
+            let a = padded.as_ref().submatrix(1, 0, m, p).unwrap();
+            let row = a.to_owned_mat().to_row_major();
+            let expected = ColPivQr::factor_with_par(row.as_ref(), Par::Seq).unwrap();
+            let got = ColPivQr::factor_with_par(a, Par::Threads(4)).unwrap();
+            assert_eq!(got.rank, p - usize::from(duplicate));
+            assert_eq!(got.rank, expected.rank);
+            assert_eq!(got.col_perm, expected.col_perm);
+            assert_eq!(
+                got.effective_tol.to_bits(),
+                expected.effective_tol.to_bits()
+            );
+            for (out, reference) in [(&got.qr, &expected.qr), (&got.r_mat, &expected.r_mat)] {
+                for j in 0..p {
+                    for i in 0..out.nrows() {
+                        assert_eq!(out[(i, j)].to_bits(), reference[(i, j)].to_bits());
+                    }
+                }
+            }
         }
     }
 

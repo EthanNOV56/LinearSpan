@@ -885,11 +885,10 @@ impl ColPivQrBuffer {
         validate_non_empty_mat(a)?;
         let (m, p) = a.shape();
         let short = compact::short(m, p);
-        let validated_tall = !equilibrated
-            && p <= QR_NB
-            && m >= 4_096
-            && compact::validated_tall(a, par, BLOCKED_FAST_MIN_RATIO, GLOBAL_SHIFT_EXP_THRESH);
-        let unshifted = validated_tall || (!equilibrated && short && compact::unshifted(a));
+        let peak_screen = !equilibrated
+            && ((p <= QR_NB && m >= 4_096) || (m >= p && m.saturating_mul(p) >= 131_072))
+            && compact::peak_screen(a, par, BLOCKED_FAST_MIN_RATIO, GLOBAL_SHIFT_EXP_THRESH);
+        let unshifted = peak_screen || (!equilibrated && short && compact::unshifted(a));
         if !unshifted {
             validate_finite_mat_named("a", a)?;
         }
@@ -905,7 +904,7 @@ impl ColPivQrBuffer {
             self.spare = design.into_matrix();
         }
         let copied = if !reusable
-            && validated_tall
+            && peak_screen
             && let Some((flat, stride)) = a.try_strided_col_major()
         {
             out.qr = Mat::try_from_fn_with_par(m, p, par, |i, j| flat[j * stride + i])?;
@@ -914,16 +913,16 @@ impl ColPivQrBuffer {
             resize_mat(&mut out.qr, m, p)?;
             false
         };
-        resize_mat(&mut out.r_mat, k, p)?;
+        let direct_r = copied && p > QR_NB;
+        if !direct_r {
+            resize_mat(&mut out.r_mat, k, p)?;
+        }
         // A single panel needs only the packed reflectors for vector solves.
         // After any block operation, reuse and refresh its cached T in place.
         if p > QR_NB || out.t_factors.get().is_some() {
             out.t_factors.get_or_init(Mat::default);
-            resize_mat(
-                out.t_factors.get_mut().ok_or_else(missing_blocks)?,
-                wy_width(m, p),
-                k,
-            )?;
+            let blocks = out.t_factors.get_mut().ok_or_else(missing_blocks)?;
+            resize_mat(blocks, wy_width(m, p), k)?;
         }
         resize(&mut out.taus, k, 0.)?;
         resize(&mut out.col_perm, p, 0)?;
@@ -993,7 +992,12 @@ impl ColPivQrBuffer {
             }
             out.factor_pivoted(tol_rel, par, ws)?
         };
-        out.effective_tol = out.extract_clean_r(scaled_tol);
+        out.effective_tol = if direct_r {
+            out.r_mat = compact::owned_r(out.qr.as_ref(), par)?;
+            scaled_tol
+        } else {
+            out.extract_clean_r(scaled_tol)
+        };
         if !ordinary && out.rank > 0 {
             self.spare.as_mut().copy_from(a)?;
             out.design = Some(Design::Original(core::mem::take(&mut self.spare)));

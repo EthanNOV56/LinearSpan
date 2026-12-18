@@ -14,8 +14,8 @@
 //!   already stores $R$ without copying.
 
 use linearspan_core::{
-    Error, Execution, MatMut, MatRef, Par, Result, Workspace, exact_pow2_scale, l2_norm,
-    validate_square_mat,
+    Error, Execution, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, exact_pow2_scale,
+    l2_norm, validate_square_mat,
 };
 
 use crate::blas1::{transpose_tile_col_to_row, with_fma};
@@ -344,11 +344,11 @@ pub fn block_householder_workspace_bytes<'exec>(
     if n == 0 {
         return Ok(build);
     }
-    Ok(build.max(par.into().run(|par| apply_storage(m, k, n, par))?.1))
+    Ok(build.max(par.into().run(|par| apply_storage(m, k, n, par))?))
 }
 
 #[inline]
-fn apply_storage(m: usize, k: usize, n: usize, par: Par) -> Result<(usize, usize)> {
+fn apply_storage(m: usize, k: usize, n: usize, par: Par) -> Result<usize> {
     let w_elems = k.checked_mul(n).ok_or(Error::AllocationFailed {
         bytes: usize::MAX,
         align: 64,
@@ -365,7 +365,7 @@ fn apply_storage(m: usize, k: usize, n: usize, par: Par) -> Result<(usize, usize
             align: 64,
         })?;
 
-    Ok((w_elems, total_bytes))
+    Ok(total_bytes)
 }
 
 /// Shared BLAS-3 compact-WY left apply implementing both:
@@ -374,7 +374,7 @@ fn apply_storage(m: usize, k: usize, n: usize, par: Par) -> Result<(usize, usize
 fn apply_block_householder_left_impl(
     v: MatRef<'_, f64>,
     t: MatRef<'_, f64>,
-    mut c: MatMut<'_, f64>,
+    c: MatMut<'_, f64>,
     transpose_t: bool,
     par: Par,
     ws: &mut Workspace,
@@ -407,9 +407,73 @@ fn apply_block_householder_left_impl(
         return Ok(());
     }
 
-    let tail_rows = m - k;
-    let (w_elems, total_bytes) = apply_storage(m, k, n, par)?;
-    let frame = ws.try_scope(total_bytes)?;
+    let total_bytes = apply_storage(m, k, n, par)?;
+    // Each trailing column is independent. Keep both GEMMs and all
+    // triangular products for a group on one worker, in the same order.
+    #[cfg(feature = "rayon")]
+    if transpose_t && k >= 16 && c.is_col_major() && n >= 96 && m.saturating_mul(n) >= 16_384 {
+        let workers = par.partition_budget().min(MAX_WY_SLABS).min(n / 48);
+        if workers > 1 {
+            let bytes = apply_storage(m, k, n.div_ceil(workers), Par::Seq)?;
+            // Preserve the public scratch bound, including on small GEMMs.
+            if bytes <= total_bytes / workers {
+                let frame = ws.try_scope(bytes * workers)?;
+                return apply_parallel(v, t, c, par, frame, workers, bytes);
+            }
+        }
+    }
+    apply_columns(v, t, c, transpose_t, par, ws.try_scope(total_bytes)?)
+}
+
+#[cfg(feature = "rayon")]
+const MAX_WY_SLABS: usize = 16;
+
+#[cfg(feature = "rayon")]
+fn apply_parallel(
+    v: MatRef<'_, f64>,
+    t: MatRef<'_, f64>,
+    mut c: MatMut<'_, f64>,
+    par: Par,
+    mut frame: WorkspaceFrame<'_>,
+    workers: usize,
+    bytes: usize,
+) -> Result<()> {
+    use std::sync::Mutex;
+    let n = c.ncols();
+    let mut jobs: [Mutex<Option<_>>; MAX_WY_SLABS] = [const { Mutex::new(None) }; MAX_WY_SLABS];
+    for (idx, job) in jobs.iter_mut().enumerate().take(workers) {
+        let width = n / workers + usize::from(idx < n % workers);
+        let (block, rest) = c.split_at_col_mut(width)?;
+        let (scratch, tail) = frame.try_split_bytes(bytes)?;
+        c = rest;
+        frame = tail;
+        *job.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((block, scratch));
+    }
+    let error = Mutex::new(Ok(()));
+    linearspan_core::execute_chunks(par, workers, 1, |start, end| {
+        for job in &jobs[start..end] {
+            if let Some((block, scratch)) = job.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Err(e) = apply_columns(v, t, block, true, Par::Seq, scratch)
+            {
+                *error.lock().unwrap_or_else(|e| e.into_inner()) = Err(e);
+            }
+        }
+    });
+    error.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+fn apply_columns(
+    v: MatRef<'_, f64>,
+    t: MatRef<'_, f64>,
+    mut c: MatMut<'_, f64>,
+    transpose_t: bool,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let k = t.nrows();
+    let n = c.ncols();
+    let tail_rows = v.nrows() - k;
+    let w_elems = k * n; // Checked by apply_storage for the full matrix.
     let (w, frame) = frame.try_alloc::<f64>(w_elems)?;
     let (packed, mut rest_frame) = frame.try_alloc::<f64>(w_elems)?;
 
@@ -908,6 +972,53 @@ mod tests {
             ),
             Err(Error::DimensionMismatch { .. })
         ));
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn parallel_wy_has_identical_bits_and_fits_the_workspace_bound() {
+        let (m, k, n) = (385, 31, 199);
+        let v = Mat::from_fn(m, k, |i, j| {
+            if i <= j {
+                f64::NAN
+            } else {
+                ((i + j) % 41) as f64 / 4096.
+            }
+        });
+        let t = Mat::from_fn(k, k, |i, j| {
+            if i > j {
+                f64::NAN
+            } else {
+                ((i + j) % 73) as f64 / 128.
+            }
+        });
+        let input = Mat::from_fn(m + 2, n, |i, j| {
+            [1e300, 1e-305, -0.0, 1.0][j % 4] * ((i + j) % 37) as f64
+        });
+        let mut reference = input.clone();
+        for par in [Par::Seq, Par::Threads(3), Par::Threads(4)] {
+            let bytes = block_householder_workspace_bytes(m, k, n, par).unwrap();
+            let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+            let mut output = input.clone();
+            apply_block_householder_transpose_left_in_place(
+                v.as_ref(),
+                t.as_ref(),
+                output.as_mut().subrows_mut(1, m).unwrap(),
+                par,
+                &mut ws,
+            )
+            .unwrap();
+            assert_eq!(ws.capacity_bytes(), bytes);
+            if par == Par::Seq {
+                reference = output;
+            } else {
+                for j in 0..n {
+                    for i in 0..m + 2 {
+                        assert_eq!(output[(i, j)].to_bits(), reference[(i, j)].to_bits());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
