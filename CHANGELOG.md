@@ -105,8 +105,8 @@
 - AVX2 Gram kernels for contiguous observations use four-lane dot products
   and fixed reduction partitions. Changing the worker count preserves bits.
 - `just bench --scipy` separates input rounding and solver error on Filip.
-  `just bench --bench-kkt` reports strict counts and ordered CSC storage
-  using the benchmark-only AMD 0.2.2 reference.
+  `just bench --oracles` checks strict symbolic counts against explicit
+  elimination on permutations from AMD 0.2.2.
 
 - Compact WY updates process multiple right-hand sides together and use two
   temporary panel buffers. The Lyapunov solver reuses GEMM scratch.

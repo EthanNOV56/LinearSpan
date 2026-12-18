@@ -110,6 +110,8 @@ evaluating and contributing to LinearSpan.
 - **Checking results** — read the [numerical derivations](docs/developer/architecture/numerics.md) and [benchmark results](docs/developer/verification/benchmarks.md).
 - **Contributing** — start with the [developer guide](docs/developer/README.md) for architecture, crate contracts and verification. The [roadmap](docs/developer/roadmap.md) covers work after 0.1.0.
 
+[Report a problem](docs/user-guide/README.md#report-a-problem) with a reproducible calculation.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

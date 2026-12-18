@@ -4,6 +4,10 @@
 
 ## Measured on 2026-12-18
 
+The historical main suite at `6d9c816` included 15 application-specific
+pairs. Its total below predates the current 115-pair catalog. The old
+result cannot establish a pass on the new suite.
+
 **Release pending.** A win requires a correct result on both sides and a
 strictly lower median time in every process run. The same operation appears
 in several suites, so the counts below cannot be added. The comparison
@@ -26,23 +30,23 @@ counts each implementation and thread budget separately.
   NumPy 2.5.5 with scipy-openblas 0.3.34.237.2 and SciPy 1.18.1 with
   scipy-openblas 0.3.31.dev. Thread counts are requested budgets.
 - **Limitations.** The main suite has 11 additional one-sided observations.
-  Local proxies isolate caller workloads. They cannot establish complete
-  application performance or peak memory. A first three-run SciPy series
-  had 18 consistent wins. The repeated series shown above had 19.
+  The runs measure numerical operations and exclude application integration.
+  A first three-run SciPy series had 18 consistent wins. The repeated
+  series shown above had 19.
   Comparisons can move around parity between runs.
 
 ### Where the main suite still falls short
 
-The 14 misses were four single-thread GEMMs (orders 128 through 1,024),
-two weighted basis builds with projection, and eight four-thread cases.
-Those eight were risk matrix assembly, GEMM at 512, Cholesky at 512 and
+The 14 misses included two application-specific comparisons that have
+since left the suite, four single-thread GEMMs at orders 128 through
+1,024 and eight four-thread cases. These eight were the diagonal plus
+scaled Gram update, GEMM at 512, Cholesky at 512 and
 1,024, and late-pivot QR, ordered QR, SymEig and thin SVD at 1,024.
 The efficiency core lost four in-place Cholesky comparisons and five
-small QR comparisons. Both weighted basis **reuse** cases beat their
-local proxy in the main suite.
+small QR comparisons.
 
 The table shows time per call, including **one fit** from a batch of
-10,000 QR problems or **one response** from 100,000 weighted projections.
+10,000 QR problems.
 Each time is the median of process medians. Divide baseline time by
 LinearSpan time within each run, then take the median and range of those
 ratios. Rounding for display never determines the verdict.
@@ -60,8 +64,6 @@ ratios. Rounding for display never determines the verdict.
 | Thin SVD, 1,024 | 4 | faer | 181.361 ms | 173.405 ms | 1.095 (0.946–1.108) | No |
 | Banded factor and solve, 100,000 | 1 | penta-ldl-proxy | 1.052 ms | 1.255 ms | 1.192 (1.172–1.193) | Yes |
 | 50 × 50 grid, Jacobi-PCG | 1 | jacobi-pcg-proxy | 1.713 ms | 1.859 ms | 1.099 (1.085–1.111) | Yes |
-| Weighted basis and projection, 16 × 3 | 1 | alfa-proxy | 395.03 ns | 219.30 ns | 0.567 (0.555–0.571) | No |
-| Reuse weighted basis, 16 × 3 | 1 | alfa-proxy | 51.83 ns | 57.37 ns | 1.107 (1.086–1.128) | Yes |
 
 ### External comparisons
 
@@ -104,9 +106,36 @@ rounded design.
 For the former 74-pair suite and its measurements, see
 `git show 6d9c816:docs/benchmarks.md`.
 
+## Weighted Gram memory
+
+The [allocation test](../../../crates/linearspan-blas/tests/zero_alloc_blas.rs)
+at `4bb15ec` uses the 50,000 × 20 column-major design and signed weights
+from the timing suite. The logical payload of `X`, the weights and the
+20 × 20 output totals 8,403,200 bytes. Storing a separate `WX` would add
+at least 8,000,000 bytes.
+
+| Kernel | Requested threads | Extra heap upper bound (bytes) | Workspace capacity (bytes) |
+| --- | ---: | ---: | ---: |
+| AVX2 + FMA | 1 | 25,600 | 25,600 |
+| AVX2 + FMA | 4 | 25,600 | 25,600 |
+| Scalar | 1 | 20,480 | 20,480 |
+| Scalar | 4 | 81,920 | 81,920 |
+
+The test starts with an empty workspace inside a warmed execution context.
+The cumulative bytes requested from the allocator during the first call
+bound the peak temporary heap. The next three calls allocate, resize and
+free zero buffers. This excludes thread startup, stacks and allocator
+overhead. It does not measure process RSS or faer's peak memory.
+
+```sh
+export RAYON_NUM_THREADS=4
+cargo test --release -p linearspan-blas --features rayon --test zero_alloc_blas -- --nocapture
+cargo test --release -p linearspan-blas --no-default-features --features rayon --test zero_alloc_blas -- --nocapture
+```
+
 ## Current comparison protocol
 
-The [case list](../../../tools/benchmark_cases.tsv) has 130 required pairs and 11
+The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 11
 one-sided observations in the full suite. The small suite has 20 pairs.
 Each pair uses the same input and iteration count on both sides.
 [Sample order](../../../crates/linearspan-bench/src/timing.rs) alternates between
@@ -135,25 +164,19 @@ rejects mismatched versions or sample plans.
   pentadiagonal LDLᵀ reference for factor-and-solve, repeated solve and
   two selected-inverse traces. The general CSC solve is an observation.
   The HP and PCG proxies are independent local algorithms for ordinary
-  scales. Direct comparisons with application implementations remain open.
+  scales.
 
 - [Small QR](../../../crates/linearspan-bench/src/batch_qr.rs) includes 10,000
   distinct row-major 20 × 5 problems. Both implementations retain the
   coefficients. Validation includes the least-squares stationarity residual.
-- [ArborSum](../../../crates/linearspan-bench/src/arbor_bench.rs) covers packed
-  and padded tiles with optional widening, short and long `f32` dot
-  products, and packed and strided CSR scores with seven outputs.
-- [alfa.rs](../../../crates/linearspan-bench/src/alfa_bench.rs) compares the
-  Newton step for 32 and 128 variables, accumulating a Gram matrix, and
-  projecting 100,000 distinct responses with and without building the
-  weighted basis each time. Both application suites use local proxies.
-  The separate 252 × 1,000 risk fixture forms the full 1,000 × 1,000
-  matrix `diag(d) + BᵀB / 251` from row-major data.
+- [Row-major SYRK](../../../crates/linearspan-bench/src/bench.rs) forms both
+  `B Bᵀ` and `diag(d) + BᵀB / 251` on a 252 × 1,000 matrix. The outputs
+  have orders 252 and 1,000 respectively. Both include symmetric writeback.
 
 [Output checks](../../../crates/linearspan-bench/src/timing_checks.rs) run outside
 the timers. Passing a validation check on one fixture says nothing about
 timing on other inputs. The [release criteria](../release-readiness.md)
-also require independent numerical, memory and caller evidence.
+also require numerical validation and allocation measurements.
 
 ## Ecosystem comparisons
 
@@ -167,7 +190,7 @@ facade on its own.
 
 | Contract | Included baselines |
 | --- | --- |
-| Dot, GEMV, GEMM, Gram, weighted Gram and risk | faer, ndarray, nalgebra and NumPy |
+| Dot, GEMV, GEMM, Gram, weighted Gram and SYRK with a diagonal update | faer, ndarray, nalgebra and NumPy |
 | Owned Cholesky, LU solve, least squares, symmetric eigensystem and thin SVD | faer, nalgebra and NumPy |
 | Conditioned norm inputs | faer, ndarray dot then square root, nalgebra and NumPy |
 | Reused Cholesky solves and inverses | faer and nalgebra |

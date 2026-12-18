@@ -14,6 +14,7 @@
 | Decide what a rank-deficient fit should return | [Least squares with dependent columns](user-guide/least-squares.md) |
 | Borrow existing buffers or reduce allocations | [Layouts and reuse](user-guide/storage.md) |
 | Pick a triangle convention or handle a failed solve | [Sparse inputs](user-guide/storage.md#sparse-inputs) and [errors](user-guide/README.md#when-a-solve-fails) |
+| Report a numerical or performance issue | [What to include](user-guide/README.md#report-a-problem) |
 
 ## Evaluate or contribute to LinearSpan
 

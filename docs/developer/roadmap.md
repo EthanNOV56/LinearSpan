@@ -4,10 +4,11 @@
 
 ## First release
 
-[0.1.0 remains pending](release-readiness.md). Verify the workloads of
-ArborSum, statoxide and alfa.rs in LinearSpan, beat their current implementations
-and finish the API, documentation and packaging checks. Track timing gaps in the
-[benchmark report](verification/benchmarks.md). Each application owns its migration.
+[0.1.0 remains pending](release-readiness.md). Verify the existing
+linear algebra contracts, beat the reference implementations for the
+required operations and finish API, documentation and packaging checks.
+The [benchmark report](verification/benchmarks.md) records measured gaps.
+Application maintainers verify their own integrations.
 
 ## After 0.1.0
 

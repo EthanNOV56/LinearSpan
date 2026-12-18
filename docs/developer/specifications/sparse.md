@@ -36,17 +36,15 @@
 - `strict_lnz_for_order(n, col_ptr, row_idx, perm)` counts the strict triangle
   for a specified permutation, where `perm[k]` is the original vertex
   eliminated at step `k`. It validates the bijection and the CSC pattern.
-  Run `just bench --bench-kkt` to compare with AMD 0.2.2 using a dense
-  threshold multiplier of 1.5. [The fixtures](../../../crates/linearspan-bench/src/kkt.rs)
-  simulate fill explicitly and report strict CSC payload bytes.
-- **KKT memory admission in `alfars-book/src/controls.rs`.** A count for one
-  permutation cannot bound fill for a different permutation. Before using
-  this API for admission, reproduce the ordering actually used by Clarabel
-  on the same assembled pattern, with matching settings, index widths and
-  diagonal conventions. Verify the count against that ordering's symbolic
-  factor and account for all required buffers with checked byte arithmetic.
-  Reject overflow or unverifiable bounds. A low fill count on a synthetic
-  graph alone cannot establish compatibility with `amd = "=0.2.2"`.
+  Run `just bench --oracles` to compare permutations from AMD 0.2.2
+  with [explicit elimination](../../../crates/linearspan-bench/src/ordering.rs).
+  Each column adds one entry per remaining neighbor. Elimination joins
+  those neighbors into a clique. Keep the inverse permutation as a separate
+  input because its fill can differ.
+- A symbolic count determines the payload of the factor's strict triangle.
+  [The storage formula](../architecture/numerics.md#symbolic-fill-belongs-to-an-ordering)
+  excludes work arrays, the diagonal and permutations. A consuming solver
+  manages its own memory limit.
 
 ### 1.5 Simplicial Sparse Cholesky (`cholesky.rs`)
 - Up-looking simplicial sparse $P D A D P^\top = L L^\top$ with diagonal binary equilibration $D$ (Davis *Direct Methods for Sparse Linear Systems*):
@@ -69,6 +67,6 @@
 ## 2. Verification & Accuracy Gates
 
 - `SparseCholesky` and `solve_spd_cg` verified against dense `Cholesky` and SciPy (`scipy.sparse.linalg.spsolve` / CHOLMOD reference) on banded, 2D-grid Laplacian, block-arrow, and random diagonally-dominant SPD sparse graphs (`<= 1e-12` direct, `<= 1e-10` PCG).
-- `amd_order` fill-in (`nnz(L)`) must beat natural ordering on 2D grid Laplacians and arrow graphs. Separately test Clarabel ordering and symbolic counts on KKT fixtures, including ties, dense rows and budget boundaries. Any underestimate blocks release.
+- `amd_order` fill-in (`nnz(L)`) must beat natural ordering on 2D grid Laplacians and arrow graphs. Check prescribed permutations against explicit elimination on bipartite graphs, including degree ties and dense rows.
 - `solve_banded_spd` and `banded_spd_trace_ainv_b` verified against exact dense `Cholesky::inverse` on $b \in \{1, 2, 3, 5\}$ (`<= 1e-11`), plus $n = 100{,}000$ HP-filter scale test.
 - Verify `CsrView::slice_rows` preserves the core relative-offset invariants and the numerical constructor rejects the same non-finite payloads that core storage accepts.

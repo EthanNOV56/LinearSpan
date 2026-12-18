@@ -581,11 +581,12 @@ $5\cdot2+1=11$. The [independent graph test](../../../crates/linearspan-sparse/t
 checks the count for the actual permutation against explicit elimination.
 A different solver's ordering requires its own bound.
 
-For example, build an upper KKT pattern with $4k$ primal and $7k$ dual
-vertices and a full diagonal. The seven dual blocks use the primal-block
+For example, build a bipartite graph with $4k$ left and $7k$ right
+vertices and store the upper triangle with all diagonals. The seven
+right blocks select left blocks using the
 bit masks `[3,15,15,12,7,3,12]`. Each set bit adds all $k^2$ edges between
 the two blocks. For $k=12$, the AMD 0.2.2 permutation in the
-[reference workload](../../../crates/linearspan-bench/src/kkt.rs) requires 4,062
+[reference workload](../../../crates/linearspan-bench/src/ordering.rs) requires 4,062
 strict entries. On the same input another order used 3,918 strict entries,
 or 4,050 with the diagonal. Even including that diagonal would underestimate
 the reference requirement. Applying the inverse permutation instead gives

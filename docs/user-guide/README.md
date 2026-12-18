@@ -51,3 +51,12 @@ Keep a copy if you will need to retry with the original input.
 | `ConvergenceFailure` | The algorithm, iteration count and residual. For iterative solves inspect conditioning and the requested tolerance. |
 | `NumericalInstability` | Units and representable range. Check whether scaling or a different basis is justified. |
 | `AllocationFailed` | Requested dimensions and storage. Reuse a [workspace](storage.md#reuse-storage) across calls. |
+
+## Report a problem
+
+If a calculation fails, [open an issue](https://github.com/EthanNOV56/LinearSpan/issues)
+with the smallest Rust example that reproduces it. Include the LinearSpan
+version, features, matrix dimensions and layout, expected result and actual
+output or error. For accuracy problems, include the residual and tolerance.
+For performance problems, include your CPU, build profile, thread count and
+timing method. Use synthetic inputs if your data are private.

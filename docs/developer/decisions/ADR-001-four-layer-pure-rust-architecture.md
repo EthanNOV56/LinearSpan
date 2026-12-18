@@ -6,9 +6,9 @@
 
 > **Release scope update (2026-12-18).** The [0.1.0 release criteria](../release-readiness.md)
 > supersede the pre-publication migration requirement in decision 10 and its
-> consequences below. LinearSpan verifies all three caller contracts and performance
-> against their current implementations within this repository. Each consumer
-> schedules adoption independently. The architecture and engineering requirements stand.
+> consequences below. LinearSpan verifies the numerical library against independent
+> reference implementations. Applications verify their own integrations. The
+> architecture and engineering requirements stand.
 
 ## Context
 

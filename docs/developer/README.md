@@ -15,7 +15,7 @@ for the current scope.
 | Products, triangular solves or SIMD | [BLAS](specifications/blas.md) | [linearspan-blas](../../crates/linearspan-blas/README.md) |
 | Dense factors, spectra or equations | [Dense](specifications/dense.md) | [linearspan-dense](../../crates/linearspan-dense/README.md) |
 | Compressed matrices, ordering or banded solves | [Sparse](specifications/sparse.md) | [linearspan-sparse](../../crates/linearspan-sparse/README.md) |
-| Imports and feature selection | [Facade](../../crates/linearspan/src/lib.rs) | [Caller examples](../../crates/linearspan/tests/caller_contracts.rs) |
+| Imports and feature selection | [Facade](../../crates/linearspan/src/lib.rs) | [Public API tests](../../crates/linearspan/tests/public_api.rs) |
 
 Start a numerical change with a failing property or measured workload.
 Keep test inputs independent of the implementation. Check the
@@ -51,7 +51,7 @@ show the exact toolchains and flags.
 
 ## Decide what ships
 
-Use the [0.1.0 checklist](release-readiness.md) for current caller needs,
+Use the [0.1.0 checklist](release-readiness.md) for current numerical contracts,
 numerical thresholds, timing evidence and packaging. File new mathematical
 capabilities in the [post-0.1.0 roadmap](roadmap.md). An item there
 does not enlarge the first release.
