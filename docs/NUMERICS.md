@@ -5,6 +5,31 @@ and what the routine returns when the bound fails. The examples below explain
 decisions in the [dense](developer/specifications/dense.md) and
 [sparse](developer/specifications/sparse.md) solvers.
 
+## A rounding test for four independent norm accumulators
+
+A QR pivot may depend on the last bit of a column norm. For ordinary
+scales the [norm kernel](../crates/linearspan-core/src/norm.rs) forms
+four compensated sums of squares. A rounding check decides whether to
+keep their merge or repeat the original serial sum.
+
+Let $S$ be the exact sum of the **rounded** nonnegative squares,
+$u=2^{-53}$, $d=n+8$ and $\gamma=du/(1-du)$. Along any path there are
+at most $d$ additions, including the merge. For the admitted vector
+lengths, $\gamma < d\,2^{-52}$. The absolute errors of the main additions
+sum to at most $\gamma S$. Ordering each pair by magnitude lets FastTwoSum
+recover each error exactly. Accumulating these errors in a second sum
+leaves an error bounded by $\gamma^2 S$ before the final rounding.
+This bound holds for either reduction order.
+
+Let $q$ be the merged rounded sum and $e$ its last addition's exact
+remainder. The distance to the nearer rounding boundary is at least
+half the smaller adjacent spacing of $q$ minus $|e|$. The implementation
+accepts $q$ only when this distance exceeds $8(d\,2^{-52})^2q$.
+That covers the uncertainty of both orders. A possible tie replays the
+serial calculation. The existing power-of-two scaling and overflow
+boundary checks handle extreme inputs separately. This preserves the
+serial result without claiming correct rounding of the exact real norm.
+
 ## QR and the distance to a column space
 
 Consider a tall, full-column-rank design $A=QR$ with $Q^\top Q=I$. When
@@ -80,6 +105,26 @@ $$
 the two remaining norms change from $(9,1)$ to $(0,1)$. Both `ColPivQr`
 and `orthonormal_basis` retain two directions. The basic solution is
 $(1,0,2)^\top$ and the leverage diagonal is $(1,1,0)^\top$.
+
+### Pivoting with a deferred trailing update
+
+The [pivoted panel](../crates/linearspan-dense/src/qr/factor.rs) represents
+the active matrix as $C=A-VF^\top$. A pivot exchange must also exchange the
+corresponding rows of $F$. After bringing the chosen column up to date,
+form $H=I-\tau vv^\top$. Then
+
+$$
+HC=A-[V\;\;v][F\;\;f]^\top,\qquad
+f=\tau(A^\top v-F(V^\top v)).
+$$
+
+The first active row of $HC$ is enough to update the remaining column
+norms. If a downdate loses too much relative accuracy, first apply the
+deferred matrix product to the entire tail. Recompute the affected norms
+from these updated columns **before** choosing the next pivot. An identity
+reflector contributes a zero column to $F$ and still removes one row.
+At zero rank tolerance or extreme scales the direct update avoids
+rounding an additional product before cancellation.
 
 ### What does `xtx_pinv` return?
 
@@ -202,6 +247,21 @@ The [dense](../crates/linearspan-dense/src/cholesky/pivot_tests.rs) and
 [sparse](../crates/linearspan-sparse/tests/positive_definite.rs) tests
 exercise these distinctions.
 
+### A sufficient test before saving a second triangle
+
+For an in-place factorization the original entries may be needed to
+check a disputed pivot. A validated column-major lower triangle permits
+a cheaper test. Sum $r_i=\sum_{j\ne i}|a_{ij}|$ from both halves of
+the symmetric matrix by adding each stored off-diagonal to two rows.
+For the bounded scales and $n\le 2^{20}$ used by the
+[panel kernel](../crates/linearspan-dense/src/cholesky/panel.rs), the
+positive summation has relative error below $2^{-32}$. Requiring every
+computed radius to be smaller than $(255/256)a_{ii}$ leaves a strict gap
+even after rounding. All Gershgorin intervals then lie in the positive
+half-line. The factorization can omit the backup triangle and still checks
+the computed pivots. Failure of this sufficient test leaves the ordinary
+pivot checks and backup intact.
+
 ## PCG must check the result the caller receives
 
 For a positive power of two $s$, solving $Ay=b/s$ yields $x=sy$. In exact
@@ -222,6 +282,16 @@ A miss returns `Error::NumericalInstability`. The comparison rescales a
 subnormal tolerance product before multiplying. This avoids accepting a
 residual merely because a threshold rounded up. The true residual here is
 a freshly computed matrix-vector product in working precision.
+
+The solver first checks that both triangles agree. The sorted entries
+of each CSC column then enumerate the corresponding row in increasing
+index order. A gather produces the same ordered FMA chain as a scatter
+through successive columns. Once $r^+=r-\alpha A p$ is known, the buffer
+holding $Ap$ can store $z=M^{-1}r^+$. One pass computes both
+$(r^+)^\top r^+$ and $(r^+)^\top z$ in the same four-lane order as BLAS
+dot. The former only screens for convergence. Near the threshold or at
+extreme scales the solver uses its compensated norm. A zero inner product
+after an exact step is acceptable if the recomputed residual passes.
 
 ## Discrete Lyapunov doubling and symmetry
 

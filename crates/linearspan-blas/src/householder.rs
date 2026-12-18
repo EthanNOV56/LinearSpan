@@ -241,6 +241,20 @@ pub fn build_block_householder_t(
         }
 
         // T[0..j, j] = T[0..j, 0..j] * z (T[0..j, 0..j] is upper triangular).
+        if t_out.as_ref().is_col_major() {
+            let (source, mut output) = t_out.reborrow_mut().split_at_col_mut(j)?;
+            if let Some((cols, stride)) = source.as_ref().try_strided_col_major()
+                && let Some(column) = output.col_slice_mut(0, 0, j)
+            {
+                // Stream each prefix once. Each row accumulates the same FMA
+                // sequence, including signed zero and non-finite coefficients.
+                column.fill(0.0);
+                for (c, &zc) in z.iter().enumerate() {
+                    wy_axpy(zc, &cols[c * stride..c * stride + c + 1], &mut column[..=c]);
+                }
+                continue;
+            }
+        }
         for r in 0..j {
             let mut sum = 0.0_f64;
             for (c, &zc) in z.iter().enumerate().skip(r) {
@@ -642,6 +656,37 @@ mod tests {
         build_block_householder_t(v.as_ref(), &[0.5; 4], t.as_mut(), &mut ws).unwrap();
         assert_eq!(ws.capacity_bytes(), cap);
         assert!(t[(0, 3)].is_finite());
+    }
+
+    #[test]
+    fn wy_column_prefixes_match_rowwise_fmas_in_padded_output() {
+        let (m, k) = (37, 13);
+        let v = Mat::from_fn(m, k, |i, j| {
+            if i <= j {
+                f64::NAN
+            } else {
+                (((17 * i + j * 11) % 19) as f64 - 9.) / 128.
+            }
+        });
+        let taus: Vec<_> = (0..k).map(|j| if j % 5 == 3 { 0. } else { 1.25 }).collect();
+        let mut row = Mat::zeros_row_major(k, k);
+        let mut col = Mat::from_fn(k + 2, k, |_, _| f64::NAN);
+        let mut ws = Workspace::new();
+        build_block_householder_t(v.as_ref(), &taus, row.as_mut(), &mut ws).unwrap();
+        build_block_householder_t(
+            v.as_ref(),
+            &taus,
+            col.as_mut().submatrix_mut(1, 0, k, k).unwrap(),
+            &mut ws,
+        )
+        .unwrap();
+        for j in 0..k {
+            assert!(col[(0, j)].is_nan() && col[(k + 1, j)].is_nan());
+            for i in 0..k {
+                assert!(row[(i, j)].is_finite());
+                assert_eq!(row[(i, j)].to_bits(), col[(i + 1, j)].to_bits());
+            }
+        }
     }
 
     #[test]

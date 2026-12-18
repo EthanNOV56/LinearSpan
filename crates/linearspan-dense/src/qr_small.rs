@@ -594,7 +594,14 @@ pub fn orthonormal_basis(a: MatRef<'_, f64>, tol: f64) -> Result<Mat<f64>> {
     }
     let mut taus = vec![0.0_f64; k];
     let mut ws = Workspace::new();
-    let rank = factor_pivoted_columns(&mut qr, &mut taus, None, Some(tol), &mut ws)?;
+    let rank = factor_pivoted_columns(
+        &mut qr,
+        &mut taus,
+        None,
+        tol,
+        linearspan_core::Par::Seq,
+        &mut ws,
+    )?;
 
     if rank == 0 {
         return Mat::<f64>::try_zeros(m, 0);
