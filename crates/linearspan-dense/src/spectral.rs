@@ -23,6 +23,43 @@ fn parts(par: Par) -> usize {
     }
 }
 
+/// Split paired, column-major secular outputs without splitting any reduction.
+/// The permutation workspace is available as disjoint temporary storage before
+/// child vectors are gathered for the half-block GEMMs.
+pub(crate) fn secular_columns<T: Send>(
+    par: Par,
+    columns: usize,
+    mut first: &mut [T],
+    mut second: &mut [f64],
+    mut scratch: &mut [f64],
+    op: impl Fn(usize, &mut [T], &mut [f64], &mut [f64]) -> Result<()> + Sync,
+) -> Result<()> {
+    let count = parts(par);
+    if columns < 192 || count == 1 {
+        return op(0, first, second, scratch);
+    }
+    let rows_first = first.len() / columns;
+    let rows_second = second.len() / columns;
+    let temporary = scratch.len() / count;
+    let mut jobs = [const { None }; MAX_PARTS];
+    let mut start = 0;
+    for (idx, job) in jobs[..count].iter_mut().enumerate() {
+        let width = columns / count + usize::from(idx < columns % count);
+        let (a, next_a) = first.split_at_mut(width * rows_first);
+        let (b, next_b) = second.split_at_mut(width * rows_second);
+        let (tmp, next_tmp) = scratch.split_at_mut(temporary);
+        *job = Some((start, a, b, tmp));
+        (first, second, scratch) = (next_a, next_b, next_tmp);
+        start += width;
+    }
+    parallel_segments(par, &mut jobs[..count], 2, |_, group| {
+        for (start, a, b, tmp) in group.iter_mut().flatten() {
+            op(*start, a, b, tmp)?;
+        }
+        Ok(())
+    })
+}
+
 /// Each D&C merge stages its permuted child basis in an n-square buffer, keeps
 /// one or two active-square secular matrices, then performs half-height GEMMs.
 /// U and V reuse the same permutation buffer in separate passes.

@@ -329,6 +329,7 @@ impl ThinSvd {
             (v_b, s_b, u_b)
         };
 
+        let mut lost_mode = false;
         if global_shift != 0 {
             for sv in &mut s {
                 let unscaled = scale_by_pow2_exp(*sv, -global_shift);
@@ -338,10 +339,14 @@ impl ThinSvd {
                             .to_owned(),
                     });
                 }
+                lost_mode |= *sv != 0.0 && unscaled == 0.0;
                 *sv = if unscaled == 0.0 { 0.0 } else { unscaled };
             }
         }
 
+        if lost_mode {
+            crate::spectral_rank::check_unscaled_spectrum(a, false, &s, &mut ws)?;
+        }
         validate_finite_mat_named("u", u.as_ref()).map_err(|_| Error::NumericalInstability {
             detail: "ThinSvd::factor_thin produced non-finite U entries".to_owned(),
         })?;

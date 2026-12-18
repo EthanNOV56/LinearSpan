@@ -14,6 +14,68 @@ const LO_THRESH: f64 = pow2_f64(-450);
 const SCALE_DOWN: f64 = pow2_f64(-600);
 const SCALE_UP: f64 = pow2_f64(600);
 
+/// Return the binary exponent of the absolute value of a finite nonzero
+/// input, ranging from -1074 to 1023. For zero or a non-finite input,
+/// return 0, consistent with the neutral [`exact_pow2_scale`] of 1.
+///
+/// Dense equilibration and the sparse SPD solvers use these integer
+/// exponents to combine row and column scaling before rounding.
+#[inline]
+#[must_use]
+pub const fn pow2_exponent(v: f64) -> i32 {
+    let bits = v.abs().to_bits();
+    let biased = (bits >> 52) as i32;
+    if bits == 0 || biased == 2047 {
+        0
+    } else if biased > 0 {
+        biased - 1023
+    } else {
+        63 - bits.leading_zeros() as i32 - 1074
+    }
+}
+
+/// Multiply `v` by `2^exp` with at most one rounding, even on
+/// entering the subnormal range. Preserves signed zero and non-finite
+/// inputs. Overflow rounds to signed infinity, and underflow can round
+/// to signed zero. The solver must check the result against its contract.
+///
+/// This is the shared scaling primitive for dense and sparse equilibration.
+/// Combining exponent shifts before applying them avoids intermediate
+/// underflow in a diagonal congruence or a scaled triangular solve.
+#[inline]
+#[must_use]
+pub fn scale_by_pow2_exp(mut v: f64, mut exp: i32) -> f64 {
+    if v == 0.0 || !v.is_finite() || exp == 0 {
+        return v;
+    }
+    let mut bits = v.to_bits();
+    let sign_bit = bits & (1_u64 << 63);
+    if ((bits >> 52) & 0x7ff) == 0 {
+        // Normalize subnormal input cleanly before bit-level exponent adjustment.
+        v *= pow2_f64(54);
+        exp = exp.saturating_sub(54);
+        bits = v.to_bits();
+    }
+    let ev = (((bits >> 52) & 0x7ff) as i32) - 1023;
+    let target = i64::from(ev) + i64::from(exp);
+    if target > 1023 {
+        return f64::INFINITY.copysign(v);
+    }
+    if target < -1075 {
+        return 0.0_f64.copysign(v);
+    }
+    let frac = bits & ((1_u64 << 52) - 1);
+    if target >= -1022 {
+        let biased = (target + 1023) as u64;
+        f64::from_bits(sign_bit | (biased << 52) | frac)
+    } else {
+        // `-1075 <= target <= -1023`: assemble at minimum normal exponent (`2^-1022`, zero
+        // rounding) and multiply once by `2^(target + 1022)` for single-rounded subnormal output.
+        let min_norm = f64::from_bits(sign_bit | (1_u64 << 52) | frac);
+        min_norm * pow2_f64((target + 1022) as i32)
+    }
+}
+
 /// Extract the exact power-of-two scale $2^{\lfloor \log_2 |v| \rfloor}$ for any finite
 /// nonzero `f64`, supporting both IEEE-754 normals and subnormals with zero mantissa rounding.
 ///
@@ -306,8 +368,65 @@ pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_pow2_scale, frobenius_norm, l2_norm, pow2_f64};
+    use super::{
+        exact_pow2_scale, frobenius_norm, l2_norm, pow2_exponent, pow2_f64, scale_by_pow2_exp,
+    };
     use crate::{Error, Mat, MatRef};
+
+    #[test]
+    fn pow2_exponent_helpers_cover_subnormals_and_max_range() {
+        let min_sub = f64::from_bits(1);
+        assert_eq!(pow2_exponent(min_sub), -1074);
+        assert_eq!(pow2_exponent(f64::MIN_POSITIVE), -1022);
+        assert_eq!(pow2_exponent(1.0), 0);
+        assert_eq!(pow2_exponent(3.75), 1);
+        assert_eq!(pow2_exponent(f64::MAX), 1023);
+
+        assert_eq!(scale_by_pow2_exp(min_sub, 1074), 1.0);
+        assert_eq!(scale_by_pow2_exp(1.0, -1074), min_sub);
+        assert_eq!(scale_by_pow2_exp(1.5, 1000) * 2.0_f64.powi(-1000), 1.5);
+        assert_eq!(scale_by_pow2_exp(f64::MAX, -2097), f64::from_bits(2));
+        assert!(scale_by_pow2_exp(1.0, 2000).is_infinite());
+        assert_eq!(
+            scale_by_pow2_exp(-1.0, -2500).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+
+        // Single-rounding subnormal entry regression: no double-rounding at target = -1025.
+        let v_sr = 0.5 + 11.0 * 2.0_f64.powi(-53);
+        assert_eq!(
+            scale_by_pow2_exp(v_sr, -1024).to_bits(),
+            0x0002_0000_0000_0001_u64
+        );
+        // Exact tie-to-even at target = -1075.
+        assert_eq!(scale_by_pow2_exp(1.0, -1075), 0.0);
+        assert_eq!(
+            scale_by_pow2_exp(1.0 + f64::EPSILON, -1075),
+            f64::from_bits(1)
+        );
+    }
+
+    #[test]
+    fn exponent_and_scaling_cover_the_full_exponent_range() {
+        for v in [-0.0, 0.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            assert_eq!(pow2_exponent(v), 0);
+            assert_eq!(scale_by_pow2_exp(v, -1).to_bits(), v.to_bits());
+        }
+        for e in -1074..=1023 {
+            let value = scale_by_pow2_exp(-1.0, e);
+            assert_eq!(pow2_exponent(value), e);
+            assert_eq!(exact_pow2_scale(value), -value);
+            assert_eq!(scale_by_pow2_exp(value, -e), -1.0);
+        }
+        assert_eq!(
+            scale_by_pow2_exp(f64::from_bits(1), i32::MAX),
+            f64::INFINITY
+        );
+        assert_eq!(
+            scale_by_pow2_exp(-f64::MAX, i32::MIN).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+    }
 
     #[test]
     fn exact_pow2_scale_normals_and_subnormals() {

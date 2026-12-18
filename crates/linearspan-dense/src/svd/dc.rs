@@ -456,52 +456,57 @@ fn reconstruct_gu_eisenstat_svd_z(
     orig_z: &[f64],
     roots: &[SvdSecularRoot],
     z_hat: &mut [f64],
-) {
+    par: Par,
+) -> Result<()> {
     let m = poles.len();
-    for i in 0..m {
-        let di = poles[i];
-        let mut mant = roots[m - 1].diff_sq_from_pole(poles, i);
-        let mut exp_acc = 0_i64;
+    crate::spectral::parallel_segments(par, z_hat, 192, |start, values| {
+        for (local, slot) in values.iter_mut().enumerate() {
+            let i = start + local;
+            let di = poles[i];
+            let mut mant = roots[m - 1].diff_sq_from_pole(poles, i);
+            let mut exp_acc = 0_i64;
 
-        for (r, &root_r) in roots.iter().enumerate().take(i) {
-            let num = -root_r.diff_sq_from_pole(poles, i);
-            let den = (di - poles[r]) * (di + poles[r]);
-            mant *= num / den;
-            if mant > 0.0 && mant < PROD_RENORM_LO {
-                mant = scale_by_pow2_exp(mant, 256);
-                exp_acc -= 256;
-            } else if mant > PROD_RENORM_HI {
-                mant = scale_by_pow2_exp(mant, -256);
-                exp_acc += 256;
+            for (r, &root_r) in roots.iter().enumerate().take(i) {
+                let num = -root_r.diff_sq_from_pole(poles, i);
+                let den = (di - poles[r]) * (di + poles[r]);
+                mant *= num / den;
+                if mant > 0.0 && mant < PROD_RENORM_LO {
+                    mant = scale_by_pow2_exp(mant, 256);
+                    exp_acc -= 256;
+                } else if mant > PROD_RENORM_HI {
+                    mant = scale_by_pow2_exp(mant, -256);
+                    exp_acc += 256;
+                }
             }
-        }
 
-        for r in i..(m - 1) {
-            let num = roots[r].diff_sq_from_pole(poles, i);
-            let den = (poles[r + 1] - di) * (poles[r + 1] + di);
-            mant *= num / den;
-            if mant > 0.0 && mant < PROD_RENORM_LO {
-                mant = scale_by_pow2_exp(mant, 256);
-                exp_acc -= 256;
-            } else if mant > PROD_RENORM_HI {
-                mant = scale_by_pow2_exp(mant, -256);
-                exp_acc += 256;
+            for r in i..(m - 1) {
+                let num = roots[r].diff_sq_from_pole(poles, i);
+                let den = (poles[r + 1] - di) * (poles[r + 1] + di);
+                mant *= num / den;
+                if mant > 0.0 && mant < PROD_RENORM_LO {
+                    mant = scale_by_pow2_exp(mant, 256);
+                    exp_acc -= 256;
+                } else if mant > PROD_RENORM_HI {
+                    mant = scale_by_pow2_exp(mant, -256);
+                    exp_acc += 256;
+                }
             }
-        }
 
-        let mag = if mant <= 0.0 {
-            0.0
-        } else {
-            let half_exp = exp_acc.div_euclid(2);
-            let odd_scale = if exp_acc.rem_euclid(2) == 1 {
-                core::f64::consts::SQRT_2
+            let mag = if mant <= 0.0 {
+                0.0
             } else {
-                1.0
+                let half_exp = exp_acc.div_euclid(2);
+                let odd_scale = if exp_acc.rem_euclid(2) == 1 {
+                    core::f64::consts::SQRT_2
+                } else {
+                    1.0
+                };
+                scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
             };
-            scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
-        };
-        z_hat[i] = mag.copysign(orig_z[i]);
-    }
+            *slot = mag.copysign(orig_z[i]);
+        }
+        Ok(())
+    })
 }
 
 /// Canonicalize `-0.0 -> +0.0` and sort singular values `d` **descending**
@@ -514,7 +519,7 @@ fn sort_svd_descending_in_place(d: &mut [f64], mut u: MatMut<'_, f64>, mut vt: M
             *val = 0.0;
         }
     }
-    if k <= 1 {
+    if k <= 1 || d.windows(2).all(|w| w[0] >= w[1]) {
         return;
     }
     let want_u = u.nrows() > 0;
@@ -559,6 +564,7 @@ fn solve_and_reconstruct_svd_secular(
     roots_out: &mut Vec<SvdSecularRoot>,
     par: Par,
     z_hat_out: &mut [f64],
+    shifted_storage: &mut [f64],
 ) -> Result<()> {
     let m = poles.len();
     let z_norm = l2_norm(z_sec);
@@ -579,15 +585,21 @@ fn solve_and_reconstruct_svd_secular(
             sigma: 0.0,
         },
     );
-    crate::spectral::parallel_segments(par, roots_out, 192, |start, slice| {
-        let mut shifted_poles = vec![0.0; m];
-        for (local, slot) in slice.iter_mut().enumerate() {
-            *slot = solve_secular_dlasd4(poles, &w, z_norm, start + local, &mut shifted_poles)?;
-        }
-        Ok(())
-    })?;
-    reconstruct_gu_eisenstat_svd_z(poles, z_sec, roots_out, z_hat_out);
-    Ok(())
+    crate::spectral::secular_columns(
+        par,
+        m,
+        roots_out,
+        &mut [],
+        shifted_storage,
+        |start, slice, _, scratch| {
+            let shifted_poles = &mut scratch[..m];
+            for (local, slot) in slice.iter_mut().enumerate() {
+                *slot = solve_secular_dlasd4(poles, &w, z_norm, start + local, shifted_poles)?;
+            }
+            Ok(())
+        },
+    )?;
+    reconstruct_gu_eisenstat_svd_z(poles, z_sec, roots_out, z_hat_out, par)
 }
 
 /// Recursively compute singular values `d[0..k]` (sorted descending) and square orthogonal factors
@@ -900,12 +912,6 @@ fn bidiag_svd_dc_rec(
         let (su_storage, frame) = frame.try_alloc::<f64>(p * p)?;
         let (sv_storage, frame) = frame.try_alloc::<f64>(p * p)?;
         let (perm_storage, mut gemm_frame) = frame.try_alloc::<f64>(k * k)?;
-        let mut s_u = MatMut::from_col_major_slice_mut(su_storage, p, p)?;
-        let mut s_v = MatMut::from_col_major_slice_mut(sv_storage, p, p)?;
-        if !z0_active {
-            s_v.reborrow_mut().col_mut(p - 1)?.fill(0.0);
-        }
-
         let mut sigma_scaled = vec![0.0_f64; p];
 
         if z0_active {
@@ -919,31 +925,55 @@ fn bidiag_svd_dc_rec(
             }
             let mut roots = Vec::with_capacity(p);
             let mut z_hat = vec![0.0_f64; p];
-            solve_and_reconstruct_svd_secular(&poles, &z_sec, &mut roots, par, &mut z_hat)?;
+            solve_and_reconstruct_svd_secular(
+                &poles,
+                &z_sec,
+                &mut roots,
+                par,
+                &mut z_hat,
+                perm_storage,
+            )?;
 
-            let mut v_col = vec![0.0_f64; p];
-            let mut u_col = vec![0.0_f64; p];
-            for (j, &root_j) in roots.iter().enumerate() {
-                for i in 0..p {
-                    v_col[i] = -z_hat[i] / root_j.diff_sq_from_pole(&poles, i);
-                }
-                u_col[0] = -1.0;
-                for i in 1..p {
-                    u_col[i] = poles[i] * v_col[i];
-                }
-                let vn = l2_norm(&v_col);
-                let un = l2_norm(&u_col);
-                if vn == 0.0 || !vn.is_finite() || un == 0.0 || !un.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "bidiag_svd_dc secular singular-vector normalization failed"
-                            .to_owned(),
-                    });
-                }
-                for i in 0..p {
-                    s_v[(v_rows[i], p - 1 - j)] = v_col[i] / vn;
-                    s_u[(u_rows[i], p - 1 - j)] = u_col[i] / un;
-                }
-                sigma_scaled[j] = root_j.sigma;
+            crate::spectral::secular_columns(
+                par,
+                p,
+                su_storage,
+                sv_storage,
+                perm_storage,
+                |start, u_cols, v_cols, work| {
+                    let (u_col, v_col) = work[..2 * p].split_at_mut(p);
+                    for (idx, (left, right)) in u_cols
+                        .chunks_exact_mut(p)
+                        .zip(v_cols.chunks_exact_mut(p))
+                        .enumerate()
+                    {
+                        let root_j = roots[p - 1 - start - idx];
+                        for i in 0..p {
+                            v_col[i] = -z_hat[i] / root_j.diff_sq_from_pole(&poles, i);
+                        }
+                        u_col[0] = -1.0;
+                        for i in 1..p {
+                            u_col[i] = poles[i] * v_col[i];
+                        }
+                        let vn = l2_norm(v_col);
+                        let un = l2_norm(u_col);
+                        if vn == 0.0 || !vn.is_finite() || un == 0.0 || !un.is_finite() {
+                            return Err(Error::NumericalInstability {
+                                detail:
+                                    "bidiag_svd_dc secular singular-vector normalization failed"
+                                        .to_owned(),
+                            });
+                        }
+                        for i in 0..p {
+                            right[v_rows[i]] = v_col[i] / vn;
+                            left[u_rows[i]] = u_col[i] / un;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            for (slot, root) in sigma_scaled.iter_mut().zip(&roots) {
+                *slot = root.sigma;
             }
         } else {
             // `|z_0| <= tol` with `p_pos >= 1`: exact zero mode `sigma_0 = 0.0` paired with
@@ -963,8 +993,12 @@ fn bidiag_svd_dc_rec(
                 &mut roots_pos,
                 par,
                 &mut z_hat_pos,
+                perm_storage,
             )?;
 
+            let mut s_u = MatMut::from_col_major_slice_mut(su_storage, p, p)?;
+            let mut s_v = MatMut::from_col_major_slice_mut(sv_storage, p, p)?;
+            s_v.reborrow_mut().col_mut(p - 1)?.fill(0.0);
             let mut u0_col = vec![0.0_f64; p];
             u0_col[0] = -1.0;
             for i in 0..p_pos {
@@ -1014,6 +1048,8 @@ fn bidiag_svd_dc_rec(
             d[j] = scale_by_pow2_exp(sigma_scaled[p - 1 - j], -scale_shift);
         }
 
+        let s_u = MatMut::from_col_major_slice_mut(su_storage, p, p)?;
+        let s_v = MatMut::from_col_major_slice_mut(sv_storage, p, p)?;
         // Half-block BLAS-3 GEMM for `U_merged[:, 0..p] = U_active * S_U`:
         // - Row `m` (`n1`) comes strictly from slot `0` (`u_out[(m, 0)] == 1.0`),
         // - Rows `0..n1` multiply `Top + Dense` positive columns,

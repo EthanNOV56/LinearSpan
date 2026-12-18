@@ -13,6 +13,34 @@ use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 /// Maximum QR/QL sweeps per eigenvalue before failing closed with [`Error::ConvergenceFailure`].
 const MAX_ITERS_PER_EIG: usize = 35;
 
+/// Evaluate (a*d - b*b) / large after cancellation of the smaller
+/// Jacobi eigenvalue. Scale both products to a common binary exponent
+/// before the compensated difference, without forming a large square.
+fn small_sym_root(a: f64, b: f64, d: f64, large: f64) -> f64 {
+    let eb = ilog2_floor_pos(b.abs());
+    let (ea, ead) = if a == 0.0 || d == 0.0 {
+        (0, 2 * eb)
+    } else {
+        let ea = ilog2_floor_pos(a.abs());
+        (ea, ea + ilog2_floor_pos(d.abs()))
+    };
+    let product_exp = ead.max(2 * eb);
+    let (x, y) = if a == 0.0 || d == 0.0 {
+        (0.0, 0.0)
+    } else {
+        (
+            scale_by_pow2_exp(a, -ea),
+            scale_by_pow2_exp(d, ea - product_exp),
+        )
+    };
+    let left = scale_by_pow2_exp(b, -eb);
+    let right = scale_by_pow2_exp(b, eb - product_exp);
+    let bb = left * right;
+    let det = x.mul_add(y, -bb) - left.mul_add(right, -bb);
+    let el = ilog2_floor_pos(large.abs());
+    scale_by_pow2_exp(det / scale_by_pow2_exp(large, -el), product_exp - el)
+}
+
 /// Closed-form $2 \times 2$ real symmetric eigensolver (`LAPACK dlaev2` / cancellation-free
 /// Rutishauser tangent formula) for $\begin{bmatrix} a & b \\ b & d \end{bmatrix}$.
 ///
@@ -29,11 +57,9 @@ fn solve_sym_2x2(a: f64, b: f64, d: f64) -> (f64, f64, f64, f64) {
         let cs = core::f64::consts::FRAC_1_SQRT_2;
         let sn = if b >= 0.0 { cs } else { -cs };
         let ab = b.abs();
-        return if b >= 0.0 {
-            (a + ab, d - ab, cs, sn)
-        } else {
-            (a - ab, d + ab, cs, sn)
-        };
+        // sn already carries the sign of b. The first Rayleigh quotient
+        // is a + |b| for either sign of the off-diagonal.
+        return (a + ab, d - ab, cs, sn);
     }
 
     // Solve cot(2*theta) = (a - d) / (2 * b) without overflow or cancellation:
@@ -50,7 +76,14 @@ fn solve_sym_2x2(a: f64, b: f64, d: f64) -> (f64, f64, f64, f64) {
     let tb = t * b;
     let lam1 = a + tb;
     let lam2 = d - tb;
-    (lam1, lam2, cs, sn)
+    let tol = f64::EPSILON.sqrt();
+    if lam1.abs() < tol * lam2.abs() && lam2.is_finite() {
+        (small_sym_root(a, b, d, lam2), lam2, cs, sn)
+    } else if lam2.abs() < tol * lam1.abs() && lam1.is_finite() {
+        (lam1, small_sym_root(a, b, d, lam1), cs, sn)
+    } else {
+        (lam1, lam2, cs, sn)
+    }
 }
 
 /// Compute Wilkinson's eigenvalue shift for a trailing or leading $2 \times 2$ symmetric block
@@ -412,4 +445,29 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{scale_by_pow2_exp, solve_sym_2x2, tridiag_eig_qr};
+
+    #[test]
+    fn signed_two_by_two_eigenvectors_and_cancellation() {
+        use linearspan_core::Mat;
+        for off_diagonal in [-1.0, 1.0] {
+            let mut q = Mat::from_fn(2, 2, |i, j| if i == j { 1.0 } else { 0.0 });
+            let mut d = [1.0, 1.0];
+            tridiag_eig_qr(&mut d, &mut [off_diagonal], q.as_mut()).unwrap();
+            assert_eq!(d, [0.0, 2.0]);
+            let actual = q[(0, 1)] * q[(1, 1)] * d[1];
+            assert!((actual - off_diagonal).abs() <= 2.0 * f64::EPSILON);
+        }
+        for scale in [-512, 0, 512] {
+            let unit = scale_by_pow2_exp(1.0, scale);
+            let t = crate::pow2_f64(32);
+            let (hi, lo, _, _) = solve_sym_2x2((t + 1.0) * unit, t * unit, (t - 1.0) * unit);
+            assert_eq!(hi, 2.0 * t * unit);
+            assert_eq!(lo, -unit / (2.0 * t));
+        }
+    }
 }

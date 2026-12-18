@@ -378,52 +378,57 @@ fn reconstruct_gu_eisenstat_z(
     roots: &[SecularRoot],
     rho: f64,
     z_hat: &mut [f64],
-) {
+    par: Par,
+) -> Result<()> {
     let k = poles.len();
-    for i in 0..k {
-        let di = poles[i];
-        let mut mant = roots[k - 1].diff_from_pole(poles, i) / rho;
-        let mut exp_acc = 0_i64;
+    crate::spectral::parallel_segments(par, z_hat, 192, |start, values| {
+        for (local, slot) in values.iter_mut().enumerate() {
+            let i = start + local;
+            let di = poles[i];
+            let mut mant = roots[k - 1].diff_from_pole(poles, i) / rho;
+            let mut exp_acc = 0_i64;
 
-        for (m, &root_m) in roots.iter().enumerate().take(i) {
-            let num = -root_m.diff_from_pole(poles, i);
-            let den = di - poles[m];
-            mant *= num / den;
-            if mant > 0.0 && mant < PROD_RENORM_LO {
-                mant = scale_by_pow2_exp(mant, 256);
-                exp_acc -= 256;
-            } else if mant > PROD_RENORM_HI {
-                mant = scale_by_pow2_exp(mant, -256);
-                exp_acc += 256;
+            for (m, &root_m) in roots.iter().enumerate().take(i) {
+                let num = -root_m.diff_from_pole(poles, i);
+                let den = di - poles[m];
+                mant *= num / den;
+                if mant > 0.0 && mant < PROD_RENORM_LO {
+                    mant = scale_by_pow2_exp(mant, 256);
+                    exp_acc -= 256;
+                } else if mant > PROD_RENORM_HI {
+                    mant = scale_by_pow2_exp(mant, -256);
+                    exp_acc += 256;
+                }
             }
-        }
 
-        for m in i..(k - 1) {
-            let num = roots[m].diff_from_pole(poles, i);
-            let den = poles[m + 1] - di;
-            mant *= num / den;
-            if mant > 0.0 && mant < PROD_RENORM_LO {
-                mant = scale_by_pow2_exp(mant, 256);
-                exp_acc -= 256;
-            } else if mant > PROD_RENORM_HI {
-                mant = scale_by_pow2_exp(mant, -256);
-                exp_acc += 256;
+            for m in i..(k - 1) {
+                let num = roots[m].diff_from_pole(poles, i);
+                let den = poles[m + 1] - di;
+                mant *= num / den;
+                if mant > 0.0 && mant < PROD_RENORM_LO {
+                    mant = scale_by_pow2_exp(mant, 256);
+                    exp_acc -= 256;
+                } else if mant > PROD_RENORM_HI {
+                    mant = scale_by_pow2_exp(mant, -256);
+                    exp_acc += 256;
+                }
             }
-        }
 
-        let mag = if mant <= 0.0 {
-            0.0
-        } else {
-            let half_exp = exp_acc.div_euclid(2);
-            let odd_scale = if exp_acc.rem_euclid(2) == 1 {
-                core::f64::consts::SQRT_2
+            let mag = if mant <= 0.0 {
+                0.0
             } else {
-                1.0
+                let half_exp = exp_acc.div_euclid(2);
+                let odd_scale = if exp_acc.rem_euclid(2) == 1 {
+                    core::f64::consts::SQRT_2
+                } else {
+                    1.0
+                };
+                scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
             };
-            scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
-        };
-        z_hat[i] = mag.copysign(orig_z[i]);
-    }
+            *slot = mag.copysign(orig_z[i]);
+        }
+        Ok(())
+    })
 }
 
 /// Recursively compute eigenvalues `d[0..m]` (sorted ascending) and orthogonal eigenvectors
@@ -658,22 +663,29 @@ fn cuppen_dc_rec(
             };
             k
         ];
-        crate::spectral::parallel_segments(par, &mut roots, 192, |start, slice| {
-            let mut shifted_poles = vec![0.0; k];
-            for (local, slot) in slice.iter_mut().enumerate() {
-                *slot = solve_secular_dlaed4(
-                    &poles,
-                    &z_act,
-                    rho_eff,
-                    start + local,
-                    &mut shifted_poles,
-                )?;
-            }
-            Ok(())
-        })?;
+        crate::spectral::secular_columns(
+            par,
+            k,
+            &mut roots,
+            &mut [],
+            s_storage,
+            |start, slice, _, scratch| {
+                let shifted_poles = &mut scratch[..k];
+                for (local, slot) in slice.iter_mut().enumerate() {
+                    *slot = solve_secular_dlaed4(
+                        &poles,
+                        &z_act,
+                        rho_eff,
+                        start + local,
+                        shifted_poles,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
         // Gu–Eisenstat (1994) Löwner reconstruction of `z_hat` and normalized secular matrix `S`.
         let mut z_hat = vec![0.0_f64; k];
-        reconstruct_gu_eisenstat_z(&poles, &z_act, &roots, rho_eff, &mut z_hat);
+        reconstruct_gu_eisenstat_z(&poles, &z_act, &roots, rho_eff, &mut z_hat, par)?;
         // Partition active indices by `ColOrigin` (`Top`, `Dense`, `Bot`) so `Q_perm * S_perm`
         // executes via two half-height BLAS-3 GEMMs (`0..n1` and `n1..m`) in 1/2 the FLOPs!
         let mut perm_act = Vec::with_capacity(k);
@@ -701,6 +713,41 @@ fn cuppen_dc_rec(
             inv_perm[act_idx] = p_row;
         }
 
+        crate::spectral::secular_columns(
+            par,
+            k,
+            &mut d[..k],
+            s_storage,
+            &mut q_storage[..m * k],
+            |start, values, columns, tmp| {
+                let col_vec = &mut tmp[..k];
+                for (j, (slot, column)) in values
+                    .iter_mut()
+                    .zip(columns.chunks_exact_mut(k))
+                    .enumerate()
+                {
+                    let root_j = roots[start + j];
+                    for i in 0..k {
+                        col_vec[i] = -z_hat[i] / root_j.diff_from_pole(&poles, i);
+                    }
+                    let nrm = l2_norm(col_vec);
+                    if nrm == 0.0 || !nrm.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: "tridiag_eig_dc secular eigenvector normalization failed"
+                                .to_owned(),
+                        });
+                    }
+                    for i in 0..k {
+                        column[inv_perm[i]] = col_vec[i] / nrm;
+                    }
+                    *slot = scale_by_pow2_exp(root_j.lam, -scale_shift);
+                }
+                Ok(())
+            },
+        )?;
+        let s_perm = MatMut::from_col_major_slice_mut(s_storage, k, k)?;
+        let mut q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
+
         for (p_col, &act_idx) in perm_act.iter().enumerate() {
             let src_col = active[act_idx].col;
             let start = if p_col < k_top_dense { 0 } else { n1 };
@@ -710,24 +757,6 @@ fn cuppen_dc_rec(
                 .submatrix_mut(start, p_col, end - start, 1)?
                 .copy_from(z_out.as_ref().submatrix(start, src_col, end - start, 1)?)?;
         }
-        let mut s_perm = MatMut::from_col_major_slice_mut(s_storage, k, k)?;
-        let mut col_vec = vec![0.0_f64; k];
-        for (j, &root_j) in roots.iter().enumerate() {
-            for i in 0..k {
-                col_vec[i] = -z_hat[i] / root_j.diff_from_pole(&poles, i);
-            }
-            let nrm = l2_norm(&col_vec);
-            if nrm == 0.0 || !nrm.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "tridiag_eig_dc secular eigenvector normalization failed".to_owned(),
-                });
-            }
-            for i in 0..k {
-                s_perm[(inv_perm[i], j)] = col_vec[i] / nrm;
-            }
-            d[j] = scale_by_pow2_exp(root_j.lam, -scale_shift);
-        }
-
         // Half-block BLAS-3 GEMM (`dlaed3`):
         // - Top half `0..n1` multiplies only `0..k_top_dense` (`Top` + `Dense` columns),
         // - Bottom half `n1..m` multiplies only `k_top..k` (`Dense` + `Bot` columns).
@@ -750,6 +779,7 @@ fn cuppen_dc_rec(
     }
 
     if k < m {
+        let q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
         z_out
             .reborrow_mut()
             .subcols_mut(k, m - k)?

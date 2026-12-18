@@ -333,6 +333,7 @@ impl SymEig {
             tridiag_eig_qr(&mut d, &mut e, q.as_mut())?;
         }
 
+        let mut lost_mode = false;
         if global_shift != 0 {
             for lam in &mut d {
                 let unscaled = scale_by_pow2_exp(*lam, -global_shift);
@@ -341,10 +342,14 @@ impl SymEig {
                         detail: "SymEig::factor eigenvalue overflowed finite f64 range".to_owned(),
                     });
                 }
+                lost_mode |= *lam != 0.0 && unscaled == 0.0;
                 *lam = if unscaled == 0.0 { 0.0 } else { unscaled };
             }
         }
 
+        if lost_mode {
+            crate::spectral_rank::check_unscaled_spectrum(a, true, &d, &mut ws)?;
+        }
         validate_finite_mat_named("eigenvectors", q.as_ref()).map_err(|_| {
             Error::NumericalInstability {
                 detail: "SymEig::factor produced non-finite eigenvector entries".to_owned(),
@@ -684,6 +689,7 @@ impl SymEig {
         let q_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
         tridiag_eig_qr(d_buf, e_slice, q_mat)?;
 
+        let mut lost_mode = false;
         for lam in d_buf.iter_mut() {
             let unscaled = scale_by_pow2_exp(*lam, -global_shift);
             if !unscaled.is_finite() {
@@ -692,9 +698,16 @@ impl SymEig {
                         .to_owned(),
                 });
             }
+            lost_mode |= *lam != 0.0 && unscaled == 0.0;
             *lam = unscaled;
         }
 
+        if lost_mode {
+            let retained = d_buf.iter().filter(|&&x| x != 0.0).count();
+            if retained < n {
+                crate::spectral_rank::check_rank(a_mut.as_ref(), false, retained, work_buf, p_buf)?;
+            }
+        }
         // If every true eigenvalue already satisfies `lam >= min_eig`, keep `a_mut` untouched!
         if d_buf[0] >= min_eig {
             return Ok(());
@@ -1146,8 +1159,7 @@ impl GenSymEig {
 
         let eig_m = SymEig::factor_with_par(m_sym.as_ref(), par)?;
 
-        let had_nonzero_m_eig = eig_m.eigenvalues().iter().any(|&v| v != 0.0);
-        let mut any_nonzero_eig = false;
+        let mut lost_mode = false;
         let mut eigenvalues = Vec::with_capacity(n);
         for &lam_m in eig_m.eigenvalues() {
             let lam = scale_by_pow2_i64(lam_m, -a_shift);
@@ -1158,16 +1170,18 @@ impl GenSymEig {
                 });
             }
             let clean = if lam == 0.0 { 0.0 } else { lam };
-            if clean != 0.0 {
-                any_nonzero_eig = true;
-            }
+            lost_mode |= lam_m != 0.0 && clean == 0.0;
             eigenvalues.push(clean);
         }
-        if had_nonzero_m_eig && !any_nonzero_eig {
-            return Err(Error::NumericalInstability {
-                detail: "GenSymEig::factor generalized eigenvalues underflowed finite f64 range"
-                    .to_owned(),
-            });
+        if lost_mode {
+            // Invertible congruence preserves the exact rank of sym(A).
+            // Use the original data, before rounding in the two triangular solves.
+            crate::spectral_rank::check_unscaled_spectrum(
+                a,
+                true,
+                &eigenvalues,
+                &mut Workspace::new(),
+            )?;
         }
 
         // Back-transform B-orthonormal eigenvectors: V = D_B * L_C^{-\top} * U.
