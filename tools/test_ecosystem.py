@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from importlib.util import find_spec
 from pathlib import Path
+import hashlib
 import json
 import tempfile
 import unittest
@@ -198,8 +199,9 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(errors, ["broken", 2e-17])
 
     @staticmethod
-    def table(suite="ecosystem", status="pass", *, tie=False):
-        rows = ["\t".join(compare.ECOSYSTEM_HEADER)]
+    def table(suite="ecosystem", status="pass", *, tie=False, cpp=True):
+        extra = ["c"*64] if suite == "eigen" and cpp else []
+        rows = ["\t".join(compare.EIGEN_HEADER if extra else compare.ECOSYSTEM_HEADER)]
         plans = plan.sample_plans()
         for k, key in enumerate(plan.manifest(plan.SCHEDULES[suite])):
             regime, t, name, rival = key
@@ -209,7 +211,7 @@ class ScheduleTests(unittest.TestCase):
             samples = [",".join([str(v * inner)] * count) for v in (1, base)]
             rows.append("\t".join([suite, regime, t, name, str(flag == "pass").lower(),
                                    "1", "1", str(base), str(base), rival, "required", "1.0", flag,
-                                   str(warm), str(inner), *samples, "a"*64, "b"*64]))
+                                   str(warm), str(inner), *samples, "a"*64, "b"*64, *extra]))
         return "\n".join(rows) + "\n"
 
     def test_one_numerical_failure_excludes_both_timings_and_blocks_a_pass(self):
@@ -245,6 +247,48 @@ class ScheduleTests(unittest.TestCase):
                 self.assertIn(f"{rival}: {total - errors}/{total} faster in every run, {errors} failed validation",
                               summary.getvalue())
 
+    def test_eigen_worker_digest_and_older_tables(self):
+        new = self.table("eigen")
+        old = self.table("eigen", cpp=False)
+        stamp = "c"*64
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            a, b = (Path(root) / name for name in ("a", "b"))
+            for table in (new, old):
+                a.write_text(table)
+                b.write_text(table)
+                self.assertEqual(compare.compare([a, b], strict=True), 0)
+            a.write_text(new)
+            for bad in (old, new.replace(stamp, "d"*64), new.replace(stamp, "d"*64, 1),
+                        new.replace(stamp, "g"*64), new.replace(stamp, "c"*63), new.replace(stamp, ""),
+                        new.replace("eigen\t10", "scipy\t10")):
+                b.write_text(bad)
+                with self.assertRaisesRegex(ValueError, "worker SHA-256"):
+                    compare.compare([b, a])
+
+    def test_eigen_header_and_worker_hashes_use_the_sibling_binary(self):
+        with tempfile.TemporaryDirectory() as root:
+            binary = Path(root) / "linearspan-bench.exe"
+            binary.write_bytes(b"rust")
+            (binary.parent / "linearspan-eigen.exe").write_bytes(b"cpp")
+            argv = ["benchmark_ecosystem.py", "--binary", str(binary), "--eigen"]
+            with (patch.object(run.sys, "argv", argv), redirect_stdout(StringIO()) as out,
+                  patch.object(run.subprocess, "run", return_value=SimpleNamespace(returncode=0))):
+                self.assertEqual(run.main(), 0)
+            self.assertEqual(out.getvalue().strip().split("\t"), compare.EIGEN_HEADER)
+            args = SimpleNamespace(suite="eigen", group=1, binary=binary, smoke=False)
+            api = SimpleNamespace(fixture=lambda case: (None, None))
+            with (patch.dict(run.sys.modules, {"numpy": SimpleNamespace(seterr=lambda **kw: None)}),
+                  patch.object(run, "rules", return_value=api), patch.object(run, "numpy_config", return_value=()),
+                  patch.object(run, "noop_ns", return_value=0), patch.object(run, "wire_input", return_value=b"input"),
+                  patch.object(run, "measure", return_value=([1], [2], [0., 0.], [], "1", 2)),
+                  redirect_stdout(StringIO()) as rows, redirect_stderr(StringIO())):
+                self.assertEqual(run.group(args), 0)
+            expected = [hashlib.sha256(x).hexdigest() for x in (b"rust", b"input", b"cpp")]
+            lines = [line.split("\t") for line in rows.getvalue().splitlines()]
+            self.assertEqual({row[9] for row in lines}, {"eigen", "cholmod"})
+            for row in lines:
+                self.assertEqual(row[-3:], expected)
+
     def test_all_rivals_requires_every_pair_every_run_on_one_build_and_input(self):
         with tempfile.TemporaryDirectory() as root, redirect_stderr(StringIO()):
             paths = []
@@ -256,6 +300,13 @@ class ScheduleTests(unittest.TestCase):
             with redirect_stdout(StringIO()) as log:
                 self.assertEqual(compare.compare(paths, all_rivals=True), 0)
             self.assertEqual(log.getvalue().count("PASS\t"), 77)
+            eigen = [path for path in paths if path.stem.startswith("eigen-")]
+            for path in eigen:
+                path.write_text(self.table("eigen", cpp=False))
+            with self.assertRaisesRegex(ValueError, "missing C[+][+] worker SHA-256"):
+                compare.compare(paths, all_rivals=True)
+            for path in eigen:
+                path.write_text(self.table("eigen"))
             for subset in (paths[:-2], paths[:-1], paths[::2]):
                 with self.assertRaises(ValueError):
                     compare.compare(subset, all_rivals=True)

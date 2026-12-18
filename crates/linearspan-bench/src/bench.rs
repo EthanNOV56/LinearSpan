@@ -878,25 +878,44 @@ fn bench_regime_3_medium_large_dense(mut table: Table) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
-    // Brief frequency warm-up so CPU turbo state settles before Regime 1 nanosecond timings.
-    let w_a = gen_dense(128, 128, 1);
-    let w_b = gen_dense(128, 128, 2);
-    let mut w_c = Mat::<f64>::zeros(128, 128);
-    let mut w_ws = Workspace::new();
-    for _ in 0..40 {
+// Alternate the first library in each round before the small-batch timings.
+fn warm_up_gemm() -> Result<(), String> {
+    let a = gen_dense(128, 128, 1);
+    let b = gen_dense(128, 128, 2);
+    let a_f = ls_to_faer(a.as_ref());
+    let b_f = ls_to_faer(b.as_ref());
+    let mut c = Mat::<f64>::zeros(128, 128);
+    let mut c_f = faer::Mat::<f64>::zeros(128, 128);
+    let mut ws = Workspace::new();
+    let mut ls = || {
         blas::gemm_into(
             0.0,
-            w_c.as_mut(),
+            c.as_mut(),
             1.0,
-            w_a.as_ref(),
-            w_b.as_ref(),
+            a.as_ref(),
+            b.as_ref(),
             Par::Seq,
-            &mut w_ws,
+            &mut ws,
         )
         .map_err(|e| format!("warmup gemm: {e}"))?;
+        black_box(&c);
+        Ok::<(), String>(())
+    };
+    let mut reference = || {
+        faer_matmul::matmul(&mut c_f, Accum::Replace, &a_f, &b_f, 1.0, faer::Par::Seq);
+        black_box(&c_f);
+    };
+    for _ in 0..10 {
+        ls()?;
+        reference();
+        reference();
+        ls()?;
     }
-    black_box(&w_c);
+    Ok(())
+}
+
+pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
+    warm_up_gemm()?;
 
     let table = Table {
         tsv_suite: tsv.then_some(if small_only { "small" } else { "full" }),

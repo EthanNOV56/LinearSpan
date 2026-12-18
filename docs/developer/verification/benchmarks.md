@@ -247,6 +247,9 @@ cargo test --release -p linearspan-blas --no-default-features --features rayon -
 
 The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 11
 one-sided observations in the full suite. The small suite has 20 pairs.
+Before either suite starts, LinearSpan and faer each run 20 untimed
+128 × 128 matrix multiplications, alternating which library goes first.
+The earlier measurements above used 40 untimed calls to LinearSpan alone.
 Each pair uses the same input and iteration count on both sides.
 [Sample order](../../../crates/linearspan-bench/src/timing.rs) alternates between
 LinearSpan first and baseline first, including warm-up rounds. Each
@@ -478,14 +481,17 @@ python3 -B tools/compare_benchmarks.py --all-rivals --runs 3 "$out"/*.tsv
 ```
 
 The comparator checks the Rust executable and input SHA-256 digests,
-complete schedules, sample counts and baseline versions. It requires
-the same number of runs for each suite. For each driver, compare the
+complete schedules, sample counts and baseline versions. The Eigen suite
+also records the SHA-256 digest of its C++ worker in `cpp_binary_sha256`.
+A combined comparison requires the same C++ build for every Eigen and
+CHOLMOD row and the same number of runs for each suite. For each driver, compare the
 two medians from the same paired run. A tie or loss in any run prevents
 a workload win. A numerical failure on either side marks the workload
 invalid, including when other drivers passed. Keep the JSON logs and
 record the CPU mask, C++ build and linked libraries separately. The
 digests cannot establish those conditions or independent execution.
-Older TSV files without digests support only single-suite comparisons.
+Older TSV files without the required digests support only single-suite
+comparisons. Keep Eigen tables with and without the C++ digest separate.
 To inspect ecosystem samples from an earlier schedule, use that
 revision's `compare_benchmarks.py` and `ecosystem_plan.py` together.
 

@@ -32,6 +32,7 @@ SAMPLED_HEADER = VERSIONED_HEADER + (
     "warmup_samples inner_iters ls_elapsed_ns baseline_elapsed_ns"
 ).split()
 ECOSYSTEM_HEADER = SAMPLED_HEADER + ["binary_sha256", "input_sha256"]
+EIGEN_HEADER = ECOSYSTEM_HEADER + ["cpp_binary_sha256"]
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class Measurement:
     invalid: str | None = None
     binary: str | None = None
     payload: str | None = None
+    cpp_binary: str | None = None
 
 
 def read_manifest(path):
@@ -110,7 +112,7 @@ def check_samples(values):
     return int(warmups), iterations, counts.pop()
 
 
-def parse_row(row, versioned, expected, versions, *, ecosystem=False):
+def parse_row(row, versioned, expected, versions, *, ecosystem=False, cpp_binary=None):
     regime, threads, name, comparable, *values = row
     binary = payload = None
     if len(values) == 14:
@@ -152,7 +154,7 @@ def parse_row(row, versioned, expected, versions, *, ecosystem=False):
              and invalid is None else None)
     if ratio is not None and not (ratio > 0 and math.isfinite(ratio)):
         raise ValueError("invalid timing ratio")
-    return key, Measurement(side, expected_role, version, ratio, plan, invalid, binary, payload)
+    return key, Measurement(side, expected_role, version, ratio, plan, invalid, binary, payload, cpp_binary)
 
 
 def read_run(path, cases):
@@ -160,10 +162,11 @@ def read_run(path, cases):
     plans = ecosystem_plan.sample_plans()
     versions = {}
     suite = None
+    cpp_binary = None
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter="\t", strict=True)
         header = next(reader, None)
-        if header not in (HEADER, VERSIONED_HEADER, SAMPLED_HEADER, ECOSYSTEM_HEADER):
+        if header not in (HEADER, VERSIONED_HEADER, SAMPLED_HEADER, ECOSYSTEM_HEADER, EIGEN_HEADER):
             raise ValueError(f"{path}: empty file or incorrect TSV header")
         for row in reader:
             try:
@@ -172,8 +175,15 @@ def read_run(path, cases):
                 if row[0] not in cases or (suite is not None and suite != row[0]):
                     raise ValueError("mixed or unknown suites")
                 suite = row[0]
-                key, measurement = parse_row(row[1:], header != HEADER,
-                                             cases[suite], versions, ecosystem=suite in ecosystem_plan.SCHEDULES)
+                if header == EIGEN_HEADER:
+                    digest = row.pop()
+                    if suite != "eigen" or not re.fullmatch("[0-9a-f]{64}", digest):
+                        raise ValueError("unexpected or invalid C++ worker SHA-256")
+                    if cpp_binary is not None and cpp_binary != digest:
+                        raise ValueError("inconsistent C++ worker SHA-256")
+                    cpp_binary = digest
+                key, measurement = parse_row(row[1:], header != HEADER, cases[suite], versions,
+                                             ecosystem=suite in ecosystem_plan.SCHEDULES, cpp_binary=cpp_binary)
                 if suite in ecosystem_plan.SCHEDULES and measurement.plan != plans.get(key):
                     raise ValueError(f"unexpected ecosystem sample plan for {key}")
                 if key in rows:
@@ -242,13 +252,19 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=Fal
                 raise ValueError(f"{path}: inconsistent baseline versions or TSV formats")
             if any(row.plan != tables[0][key].plan for key, row in rows.items()):
                 raise ValueError(f"{path}: inconsistent sample plans or TSV formats")
-        for (_, threads, name, _), row in rows.items():
+        for key, row in rows.items():
+            _, threads, name, _ = key
             if ((strict or all_rivals) and row.side == "paired" and row.role == "required"
                     and row.plan is not None and (not row.plan[0] or row.plan[2] % 2)):
                 raise ValueError(f"{path}: unbalanced paired timing plan for {name}")
             binaries.add(row.binary)
             if len(binaries) != 1 or (all_rivals and row.binary is None):
                 raise ValueError(f"{path}: missing or inconsistent benchmark binary SHA-256")
+            if suite == "eigen":
+                if all_rivals and row.cpp_binary is None:
+                    raise ValueError(f"{path}: missing C++ worker SHA-256")
+                if tables and row.cpp_binary != tables[0][key].cpp_binary:
+                    raise ValueError(f"{path}: inconsistent C++ worker SHA-256 or TSV formats")
             if row.payload and inputs.setdefault((threads, name), row.payload) != row.payload:
                 raise ValueError(f"{path}: inconsistent input SHA-256 for {name} ({threads}T)")
         tables.append(rows)
@@ -306,7 +322,7 @@ if __name__ == "__main__":
     parser.add_argument("--strict", action="store_true",
                         help="require repeated runs and fail on unresolved comparisons")
     parser.add_argument("--all-rivals", action="store_true",
-                        help="require all four ecosystem suites, repeated with the same binary and inputs")
+                        help="require all four ecosystem suites with matching Rust and C++ builds and inputs")
     parser.add_argument("--runs", type=int, help="exact number of expected process runs")
     parser.add_argument("--manifest", type=Path, default=MANIFEST,
                         help="independent case list in tools/benchmark_cases.tsv format")

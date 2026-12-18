@@ -13,10 +13,10 @@ import sys
 import time
 
 if __package__:
-    from .compare_benchmarks import ECOSYSTEM_HEADER
+    from .compare_benchmarks import ECOSYSTEM_HEADER, EIGEN_HEADER
     from .ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 else:
-    from compare_benchmarks import ECOSYSTEM_HEADER
+    from compare_benchmarks import ECOSYSTEM_HEADER, EIGEN_HEADER
     from ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -214,13 +214,17 @@ def wire_input(case, x, y):
             y.astype("<f8", copy=False).tobytes(order="A"))
 
 
+def cpp_worker(binary):
+    return binary.with_name("linearspan-eigen" + binary.suffix)
+
+
 @contextmanager
 def worker(binary, case, engine, x, y, payload):
     if python_engine(engine) and case.threads == 1:
         yield PythonWorker(case, engine, x, y)
         return
     if engine in ("eigen", "cholmod"):
-        binary = binary.with_name("linearspan-eigen" + binary.suffix)
+        binary = cpp_worker(binary)
     args = ([sys.executable, "-B", __file__, "--python-worker"] if python_engine(engine)
             else [binary, "--ecosystem-worker"])
     env = dict(os.environ, **thread_budget(engine, case.threads))
@@ -327,6 +331,9 @@ def group(args):
     suite = args.suite
     schedule = SCHEDULES[suite]
     binary_digest = hashlib.sha256(args.binary.read_bytes()).hexdigest()
+    extra = []
+    if suite == "eigen":
+        extra.append(hashlib.sha256(cpp_worker(args.binary).read_bytes()).hexdigest())
     backend = ""
     if suite == "ndarray-linalg":
         # Read the system backend version in the runner, outside both timers.
@@ -358,7 +365,7 @@ def group(args):
                              case.threads, case.name, str(not bad).lower(), *stats(a, case.inner),
                              *stats(b, case.inner), rival, "required", version + backend, validation,
                              warmups, case.inner, ",".join(map(str, a)), ",".join(map(str, b)),
-                             binary_digest, digest])
+                             binary_digest, digest, *extra])
             sys.stdout.flush()
     return failures
 
@@ -386,7 +393,7 @@ def main():
     args.binary = args.binary.resolve()
     if not args.binary.is_file():
         parser.error("build the release binary with cargo build --release -p linearspan-bench")
-    if args.suite == "eigen" and not args.binary.with_name("linearspan-eigen" + args.binary.suffix).is_file():
+    if args.suite == "eigen" and not cpp_worker(args.binary).is_file():
         parser.error("build the Eigen and CHOLMOD worker beside linearspan-bench")
     if args.single_cpu is not None:
         if not hasattr(os, "sched_setaffinity") or not hasattr(os, "sched_getaffinity"):
@@ -404,7 +411,7 @@ def main():
         if any(os.environ.get(k) != "1" for k in THREAD_VARS):
             parser.error("launch the driver without --group to configure all thread budgets")
         return 3 if group(args) else 0
-    print("\t".join(ECOSYSTEM_HEADER), flush=True)
+    print("\t".join(EIGEN_HEADER if args.suite == "eigen" else ECOSYSTEM_HEADER), flush=True)
     # NumPy's linked BLAS can read its budget at import time. Import it only
     # in fresh children after setting all thread variables.
     status = 0
