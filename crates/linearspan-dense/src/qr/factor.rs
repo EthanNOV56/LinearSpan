@@ -23,8 +23,8 @@ const GLOBAL_SHIFT_EXP_THRESH: i32 = 450;
 
 /// Minimum relative diagonal conditioning ratio required to accept the blocked unpivoted fast path.
 const BLOCKED_FAST_MIN_RATIO: f64 = 1e-8;
-// The short packed validation in compact::unshifted implies this test.
-const _: () = assert!(crate::pow2_f64(-26) > 0.5 * BLOCKED_FAST_MIN_RATIO);
+// The short range check in compact::unshifted implies this test.
+const _: () = assert!(crate::pow2_f64(-27) > 0.5 * BLOCKED_FAST_MIN_RATIO);
 
 // A deferred update needs a full trailing panel to amortize packing.
 const PIV_NB: usize = 32;
@@ -807,6 +807,9 @@ impl ColPivQr {
         Ok(effective_tol)
     }
 
+    // The strict lower triangle starts zero on allocation or resize.
+    // This method overwrites only the upper trapezoid. All other writers
+    // either zero the entire matrix or replace it with a clean R.
     fn extract_clean_r(&mut self, scaled_tol: f64) -> f64 {
         let qr = self.qr.as_ref();
         let col_exps = &self.col_exps;
@@ -826,15 +829,8 @@ impl ColPivQr {
             {
                 let n = (j + 1).min(k);
                 r[..n].copy_from_slice(&q[..n]);
-                r[n..].fill(0.);
             }
             return scaled_tol;
-        }
-
-        for j in 0..k {
-            for i in j + 1..k {
-                r_mat[(i, j)] = 0.0;
-            }
         }
 
         // For un-equilibrated factorizations that applied a uniform global shift `g`, restore the

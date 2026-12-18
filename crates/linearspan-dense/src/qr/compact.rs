@@ -64,6 +64,30 @@ pub(super) fn separated_columns(qr: MatRef<'_, f64>, tol: f64, ws: &mut Workspac
         .ok_or_else(|| Error::InvalidInput {
             detail: "internal QR copy is not column-major".to_owned(),
         })?;
+    // For a short panel, first try to prove the same test without
+    // divisions. Let d be the smallest diagonal magnitude. With entries
+    // bounded by 2d each backward step grows the remaining upper bound
+    // B by at most 4 (exactly B + 2d * B/d = 3B before rounding).
+    // After at most 15 steps every divided bound is below 2^31 / d.
+    // Each column norm is at most 8d before rounding, hence margin is
+    // below 2^7 * tol * d. Their product is below 1/2 for tol <= 2^-39.
+    // The exponent guards keep the norms, divisions and margin normal.
+    // A failed guard still runs the original ordered substitution.
+    if p <= 16 && m <= SHORT_ROWS && (crate::pow2_f64(-450)..=crate::pow2_f64(-39)).contains(&tol) {
+        let mut min_diag = f64::INFINITY;
+        let mut peak = 0_i64;
+        for j in 0..p {
+            let col = &flat[j * m..j * m + j + 1];
+            min_diag = min_diag.min(col[j].abs());
+            for &x in col {
+                peak = peak.max(x.abs().to_bits() as i64);
+            }
+        }
+        let max = f64::from_bits(peak as u64);
+        if min_diag >= crate::pow2_f64(-450) && max < crate::pow2_f64(450) && max <= 2. * min_diag {
+            return Ok(true);
+        }
+    }
     let mut short = [1.; super::QR_NB];
     let bounds = if p <= short.len() {
         &mut short[..p]
@@ -142,22 +166,33 @@ pub(super) fn short(m: usize, p: usize) -> bool {
 }
 
 // Guaranteed unshifted and strictly inside the diagonal pre-screen:
-// min |Aij| / max |Aij| >= 2^-26 > 0.5 * BLOCKED_FAST_MIN_RATIO.
-// Falling outside only selects the full scan, including zero entries,
-// nonfinite diagnostics, sparse columns or any nonpacked design.
+// min |Aij| / max |Aij| >= 2^-27 > 0.5 * BLOCKED_FAST_MIN_RATIO.
+// 2^-14 is the smallest power-of-two lower cutoff for upper limit
+// 2^13 that works even for a single row. Outside this range, retain
+// the full scan, including canonical non-finite diagnostics.
 pub(super) fn unshifted(a: MatRef<'_, f64>) -> bool {
-    // Nonnegative binary64 bit patterns are ordered. A subtraction
-    // sets the sign bit iff the value falls outside the indicated bound.
-    let Some(flat) = a
+    if let Some(flat) = a
         .try_as_col_major_slice()
         .or_else(|| a.try_as_row_major_slice())
-    else {
-        return false;
-    };
+    {
+        return unshifted_slice(flat);
+    }
+    if let Some((data, stride)) = a.try_strided_col_major() {
+        return (0..a.ncols()).all(|j| unshifted_slice(&data[j * stride..j * stride + a.nrows()]));
+    }
+    if let Some((data, stride)) = a.try_strided_row_major() {
+        return (0..a.nrows()).all(|i| unshifted_slice(&data[i * stride..i * stride + a.ncols()]));
+    }
+    false
+}
+
+fn unshifted_slice(flat: &[f64]) -> bool {
+    // Nonnegative binary64 bit patterns are ordered. A subtraction
+    // sets the sign bit iff the value falls outside the indicated bound.
     with_fma(
         #[inline(always)]
         || {
-            let lo = crate::pow2_f64(-13).to_bits();
+            let lo = crate::pow2_f64(-14).to_bits();
             let hi = crate::pow2_f64(13).to_bits();
             let flags = flat.iter().fold(0u64, |flags, x| {
                 let v = x.abs().to_bits();
@@ -320,7 +355,7 @@ mod tests {
 
     #[test]
     fn packed_bounds_preserve_scale_and_canonical_diagnostics() {
-        let low = crate::pow2_f64(-13);
+        let low = crate::pow2_f64(-14);
         let high = crate::pow2_f64(13);
         for value in [
             low,
@@ -342,6 +377,16 @@ mod tests {
                 unshifted(a.as_ref().transpose()),
                 (low..high).contains(&value.abs())
             );
+            let padded = Mat::from_fn_row_major(7, 5, |i, j| {
+                if (1..4).contains(&j) {
+                    a[(i, j - 1)]
+                } else {
+                    f64::NAN
+                }
+            });
+            let view = padded.as_ref().subcols(1, 3).unwrap();
+            assert_eq!(unshifted(view), unshifted(a.as_ref()));
+            assert_eq!(unshifted(view.transpose()), unshifted(a.as_ref()));
             if !value.is_finite() {
                 a[(0, 2)] = value;
                 a[(6, 1)] = value;
@@ -352,6 +397,27 @@ mod tests {
                         index: 13
                     }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn short_separation_bound_matches_full_substitution_at_its_limits() {
+        for shift in [-450, 0, 448] {
+            let d = crate::pow2_f64(shift);
+            let r = Mat::from_fn(65, 16, |i, j| match i.cmp(&j) {
+                core::cmp::Ordering::Less => -2. * d,
+                core::cmp::Ordering::Equal => d,
+                core::cmp::Ordering::Greater => 0.,
+            });
+            let short = r.as_ref().subrows(0, 16).unwrap().to_owned_mat();
+            for tol in [crate::pow2_f64(-450), crate::pow2_f64(-39)] {
+                for matrix in [&short, &r] {
+                    assert!(
+                        super::separated_columns(matrix.as_ref(), tol, &mut Workspace::new())
+                            .unwrap()
+                    );
+                }
             }
         }
     }
