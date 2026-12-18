@@ -357,6 +357,35 @@ pub(crate) fn run_blis_par_slabs<const LOWER: bool>(
     Ok(())
 }
 
+/// Each task owns entire columns or packed strips. Workers can share
+/// the remaining work even when one core is busy. The order in which
+/// they claim tasks never changes the reduction for a single entry.
+pub(super) fn distribute_strips(
+    data: &mut [f64],
+    width: usize,
+    par: Par,
+    count: usize,
+    job: impl Fn(&mut [f64], usize) + Sync,
+) {
+    let tasks = data.chunks_mut(width).enumerate();
+    if count == 1 {
+        for (i, part) in tasks {
+            job(part, i);
+        }
+        return;
+    }
+    let queue = std::sync::Mutex::new(tasks);
+    linearspan_core::execute_chunks(par, count, 1, |_, _| {
+        loop {
+            let task = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((i, part)) = task else {
+                break;
+            };
+            job(part, i);
+        }
+    });
+}
+
 /// Shared parallel/sequential driver running a packed BLIS lower-triangle kernel across slabs
 /// and optionally mirroring the lower triangle to exact bitwise symmetry.
 pub(crate) fn run_symmetric_lower_packed(

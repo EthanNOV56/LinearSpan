@@ -65,6 +65,50 @@ pub(crate) fn check_factor_size(a: MatRef<'_, f64>) -> Result<()> {
     Ok(())
 }
 
+/// Inspect both operands in one parallel pass. On any failure the
+/// canonical validators still select the first argument and logical index.
+/// No output may be written until every worker has returned.
+#[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon"))]
+fn clean_factors(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: linearspan_core::Par) -> bool {
+    use linearspan_core::{Par, auto_gemm_par, execute_chunks};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if matches!(par, Par::Seq | Par::Threads(0 | 1)) {
+        return false;
+    }
+    let (m, n, k) = (a.nrows(), b.ncols(), a.ncols());
+    // Allow at least 256 KiB per task to cover the extra pool entry.
+    let limit = k.saturating_mul(m.saturating_add(n)) / 32768;
+    if m.min(n) < 48
+        || k < 96
+        || limit < 2
+        || (par == Par::Auto && auto_gemm_par(m, k, n) == Par::Seq)
+    {
+        return false;
+    }
+    let count = par.partition_budget().min(32).min(limit);
+    if count < 2 {
+        return false;
+    }
+    let clean = AtomicBool::new(true);
+    execute_chunks(par, count, 1, |start, end| {
+        let part = |x: MatRef<'_, f64>| {
+            let x = if x.is_row_major() { x.transpose() } else { x };
+            let width = x.ncols() / count;
+            let extra = x.ncols() % count;
+            let offset = |i: usize| width * i + i.min(extra);
+            let lo = offset(start);
+            let hi = offset(end);
+            lo == hi
+                || x.subcols(lo, hi - lo)
+                    .is_ok_and(|v| crate::simd::scan_fast_path::<false>(v, false))
+        };
+        if !part(a) || !part(b) {
+            clean.store(false, Ordering::Relaxed);
+        }
+    });
+    clean.load(Ordering::Relaxed)
+}
+
 #[inline]
 fn validate_gemm(
     beta: f64,
@@ -72,6 +116,7 @@ fn validate_gemm(
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
+    par: linearspan_core::Par,
 ) -> Result<()> {
     if a.ncols() != b.nrows() {
         return Err(Error::DimensionMismatch {
@@ -100,6 +145,12 @@ fn validate_gemm(
     validate_finite_slice_named("beta", &[beta])?;
     if !c.is_empty() {
         if alpha != 0.0 && a.ncols() != 0 {
+            #[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon"))]
+            if beta == 0.0 && clean_factors(a, b, par) {
+                return Ok(());
+            }
+            #[cfg(not(all(feature = "simd", target_arch = "x86_64", feature = "rayon")))]
+            let _ = par;
             validate_active("a", a)?;
             validate_active("b", b)?;
         }
@@ -122,16 +173,20 @@ fn validate_gemm(
 /// [`Error::AllocationFailed`] if the selected kernel cannot fit in `frame`.
 pub fn gemm_into_with_frame<'exec>(
     beta: f64,
-    c: MatMut<'_, f64>,
+    mut c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
     frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    validate_gemm(beta, c.as_ref(), alpha, a, b)?;
-    par.into()
-        .run(|par| crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame))
+    par.into().run(|par| {
+        if crate::simd::try_overwrite(beta, &mut c, alpha, a, Some(b)) {
+            return Ok(());
+        }
+        validate_gemm(beta, c.as_ref(), alpha, a, b, par)?;
+        crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame)
+    })
 }
 
 #[cfg(test)]
@@ -194,6 +249,57 @@ mod tests {
         assert_eq!(c, Mat::zeros(2, 2));
         super::syrk_plus_diag_into(c.as_mut(), &[1., 1.], 0., b, Par::Seq, &mut ws).unwrap();
         assert_eq!(c, clean);
+    }
+
+    #[test]
+    fn compact_overwrites_reject_bad_inputs_before_writing_in_both_layouts() {
+        let mut ws = Workspace::new();
+        for row in [false, true] {
+            let init = if row {
+                Mat::<f64>::zeros_row_major
+            } else {
+                Mat::<f64>::zeros
+            };
+            let mut a = init(8, 7);
+            let mut b = init(7, 8);
+            let mut c = init(8, 8);
+            c.as_mut().fill(-1.);
+            let before = c.clone();
+            // Put one failure in the vectorized body and one in a tail.
+            a[(7, 6)] = f64::NEG_INFINITY;
+            b[(2, 3)] = f64::from_bits(0x7ff0_0000_0000_0001);
+            for result in [
+                crate::gemm_into(
+                    0.,
+                    c.as_mut(),
+                    1.,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                ),
+                crate::syrk_into(0., c.as_mut(), 1., a.as_ref(), Par::Seq, &mut ws),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::NonFiniteInput { name, index: 55 }) if name == "a")
+                );
+                assert_eq!(c, before);
+            }
+            a[(7, 6)] = 1.;
+            let result = crate::blas3::gemm_into_with_frame(
+                0.,
+                c.as_mut(),
+                1.,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                ws.scope(),
+            );
+            assert!(
+                matches!(result, Err(Error::NonFiniteInput { name, index: 23 }) if name == "b")
+            );
+            assert_eq!(c, before);
+        }
     }
 
     #[test]

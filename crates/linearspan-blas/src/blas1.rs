@@ -12,7 +12,7 @@ const TRANSPOSE_ROW_TILE: usize = 64;
 #[cfg(miri)]
 const TRANSPOSE_ROW_TILE: usize = 16;
 
-/// Internal dispatch for StatOxide's sparse products and Jacobi-PCG recurrences.
+/// Internal dispatch for ArborSum widening kernels and StatOxide's sparse products and Jacobi-PCG recurrences.
 ///
 /// Run the safe kernel once. Inlining its `f64::mul_add` calls into a
 /// feature-checked body lets portable builds use hardware FMA without
@@ -50,11 +50,14 @@ pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
 }
 
 /// Compute the widening Euclidean inner product $\sum_i \mathrm{f64}(a_i)\,\mathrm{f64}(b_i)$
-/// of two equal-length `f32` slices using 4-way `f64::mul_add` accumulation.
+/// of two equal-length `f32` slices using four ordered `f64` accumulators.
+/// Each finite product is exact after widening. Separate multiply and add
+/// therefore preserve the `mul_add` result for each term.
 ///
 /// # Errors
 ///
-/// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()`.
+/// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()` or
+/// [`Error::NonFiniteInput`] at the first non-finite entry of `a` then `b`.
 pub fn dot_f32(a: &[f32], b: &[f32]) -> Result<f64> {
     if a.len() != b.len() {
         return Err(Error::DimensionMismatch {
@@ -64,6 +67,36 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> Result<f64> {
         });
     }
 
+    let sum = with_fma(
+        #[inline(always)]
+        || dot_f32_widened(a, b),
+    );
+    if !sum.is_finite() {
+        return invalid_dot_f32(a, b);
+    }
+    Ok(sum)
+}
+
+// A finite nonzero f32 product lies in [2^-298, 2^256), with at most 48 bits
+// of precision. Even usize::MAX terms cannot overflow f64. Conversely,
+// a non-finite term always reaches the final sum, so scan only on error.
+#[cold]
+fn invalid_dot_f32(a: &[f32], b: &[f32]) -> Result<f64> {
+    for (name, values) in [("a", a), ("b", b)] {
+        if let Some(index) = values.iter().position(|v| !v.is_finite()) {
+            return Err(Error::NonFiniteInput {
+                name: name.to_owned(),
+                index,
+            });
+        }
+    }
+    Err(Error::NumericalInstability {
+        detail: "non-finite widening dot product".to_owned(),
+    })
+}
+
+#[inline(always)]
+fn dot_f32_widened(a: &[f32], b: &[f32]) -> f64 {
     let mut s0 = 0.0_f64;
     let mut s1 = 0.0_f64;
     let mut s2 = 0.0_f64;
@@ -73,17 +106,17 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> Result<f64> {
     let (chunks_b, rem_b) = b.as_chunks::<4>();
 
     for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
-        s0 = f64::from(ca[0]).mul_add(f64::from(cb[0]), s0);
-        s1 = f64::from(ca[1]).mul_add(f64::from(cb[1]), s1);
-        s2 = f64::from(ca[2]).mul_add(f64::from(cb[2]), s2);
-        s3 = f64::from(ca[3]).mul_add(f64::from(cb[3]), s3);
+        s0 += f64::from(ca[0]) * f64::from(cb[0]);
+        s1 += f64::from(ca[1]) * f64::from(cb[1]);
+        s2 += f64::from(ca[2]) * f64::from(cb[2]);
+        s3 += f64::from(ca[3]) * f64::from(cb[3]);
     }
 
     let mut rem = 0.0_f64;
     for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
-        rem = f64::from(x).mul_add(f64::from(y), rem);
+        rem += f64::from(x) * f64::from(y);
     }
-    Ok(((s0 + s1) + (s2 + s3)) + rem)
+    ((s0 + s1) + (s2 + s3)) + rem
 }
 
 /// Internal equal-length `y <- alpha * x + y` using 4-way `f64::mul_add`.
@@ -170,80 +203,6 @@ pub const fn l1d_tile_row_stride(ncols: usize) -> usize {
     }
 }
 
-/// Internal helper writing a 4-column source strip `(s0, s1, s2, s3)` of length `r_len` into
-/// columns `c..c + 4` of a row-major `dst_strip` (`r_len x ncols`).
-fn write_col4_into_row_major<T: Float, U: Float>(
-    s0: &[T],
-    s1: &[T],
-    s2: &[T],
-    s3: &[T],
-    c: usize,
-    mut dst_strip: MatMut<'_, U>,
-    convert: impl Fn(T) -> U,
-) -> Result<()> {
-    let r_len = dst_strip.nrows();
-    let ncols = dst_strip.ncols();
-    if let Some(flat) = dst_strip.try_as_row_major_slice_mut() {
-        for (lr, row_dst) in flat.chunks_exact_mut(ncols).enumerate().take(r_len) {
-            let out4 = &mut row_dst[c..c + 4];
-            out4[0] = convert(s0[lr]);
-            out4[1] = convert(s1[lr]);
-            out4[2] = convert(s2[lr]);
-            out4[3] = convert(s3[lr]);
-        }
-        return Ok(());
-    }
-
-    let mut rem = dst_strip;
-    for lr in 0..r_len {
-        let (mut row_view, next) = rem.split_at_row_mut(1)?;
-        rem = next;
-        if let Some(row_dst) = row_view.try_as_row_major_slice_mut() {
-            let out4 = &mut row_dst[c..c + 4];
-            out4[0] = convert(s0[lr]);
-            out4[1] = convert(s1[lr]);
-            out4[2] = convert(s2[lr]);
-            out4[3] = convert(s3[lr]);
-        } else {
-            row_view[(0, c)] = convert(s0[lr]);
-            row_view[(0, c + 1)] = convert(s1[lr]);
-            row_view[(0, c + 2)] = convert(s2[lr]);
-            row_view[(0, c + 3)] = convert(s3[lr]);
-        }
-    }
-    Ok(())
-}
-
-/// Internal helper writing a single source column `s` of length `r_len` into column `c` of a
-/// row-major `dst_strip` (`r_len x ncols`).
-fn write_col1_into_row_major<T: Float, U: Float>(
-    s: &[T],
-    c: usize,
-    mut dst_strip: MatMut<'_, U>,
-    convert: impl Fn(T) -> U,
-) -> Result<()> {
-    let r_len = dst_strip.nrows();
-    let ncols = dst_strip.ncols();
-    if let Some(flat) = dst_strip.try_as_row_major_slice_mut() {
-        for (lr, row_dst) in flat.chunks_exact_mut(ncols).enumerate().take(r_len) {
-            row_dst[c] = convert(s[lr]);
-        }
-        return Ok(());
-    }
-
-    let mut rem = dst_strip;
-    for &sv in s.iter().take(r_len) {
-        let (mut row_view, next) = rem.split_at_row_mut(1)?;
-        rem = next;
-        if let Some(row_dst) = row_view.try_as_row_major_slice_mut() {
-            row_dst[c] = convert(sv);
-        } else {
-            row_view[(0, c)] = convert(sv);
-        }
-    }
-    Ok(())
-}
-
 /// Shared blocked 4-column tile layout-transpose engine copying `dst[(r, c)] = convert(src[(r, c)])`.
 fn transpose_tile_col_to_row_impl<T: Float, U: Float>(
     src: MatRef<'_, T>,
@@ -271,55 +230,58 @@ fn transpose_tile_col_to_row_impl<T: Float, U: Float>(
         return Ok(());
     }
 
-    if src.is_col_major() && dst.is_row_major() {
-        let mut r0 = 0_usize;
-        let mut dst_rem = dst;
-        while r0 < nrows {
-            let r_len = (nrows - r0).min(TRANSPOSE_ROW_TILE);
-            let (mut dst_strip, dst_next) = dst_rem.split_at_row_mut(r_len)?;
-            dst_rem = dst_next;
-            let src_strip = src.subrows(r0, r_len)?;
-
-            let mut c = 0_usize;
-            while c + 4 <= ncols {
-                if let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
-                    src_strip.col(c)?.try_as_col_major_slice(),
-                    src_strip.col(c + 1)?.try_as_col_major_slice(),
-                    src_strip.col(c + 2)?.try_as_col_major_slice(),
-                    src_strip.col(c + 3)?.try_as_col_major_slice(),
-                ) {
-                    write_col4_into_row_major(
-                        s0,
-                        s1,
-                        s2,
-                        s3,
-                        c,
-                        dst_strip.reborrow_mut(),
-                        convert,
-                    )?;
-                } else {
-                    for lr in 0..r_len {
-                        dst_strip[(lr, c)] = convert(src_strip[(lr, c)]);
-                        dst_strip[(lr, c + 1)] = convert(src_strip[(lr, c + 1)]);
-                        dst_strip[(lr, c + 2)] = convert(src_strip[(lr, c + 2)]);
-                        dst_strip[(lr, c + 3)] = convert(src_strip[(lr, c + 3)]);
+    if let Some((src_data, ld)) = src.try_strided_col_major()
+        && dst.is_row_major()
+    {
+        return with_fma(
+            #[inline(always)]
+            || {
+                // A tile borrows four output rows once. No inter-row padding is writable.
+                let end = nrows / 4 * 4;
+                // Limit each pass to 128 source columns, so successive row tiles
+                // reuse cache lines even for very wide matrices.
+                for start in (0..ncols).step_by(128) {
+                    let ncols = (ncols - start).min(128);
+                    let src_data = &src_data[start * ld..];
+                    for r in (0..end).step_by(4) {
+                        let Some(rows) = dst.row_slices_4_mut(r, start, ncols) else {
+                            return Err(Error::InvalidInput {
+                                detail: "invalid tile row span".into(),
+                            });
+                        };
+                        let d = rows.map(|row| row.as_chunks_mut::<4>());
+                        let body = ncols / 4 * 4;
+                        for c in (0..body).step_by(4) {
+                            let base = r + c * ld;
+                            let x0 = &src_data[base..base + 4];
+                            let x1 = &src_data[base + ld..base + ld + 4];
+                            let x2 = &src_data[base + 2 * ld..base + 2 * ld + 4];
+                            let x3 = &src_data[base + 3 * ld..base + 3 * ld + 4];
+                            for j in 0..4 {
+                                d[j].0[c / 4] = [
+                                    convert(x0[j]),
+                                    convert(x1[j]),
+                                    convert(x2[j]),
+                                    convert(x3[j]),
+                                ];
+                            }
+                        }
+                        for (t, c) in (body..ncols).enumerate() {
+                            let base = r + c * ld;
+                            for j in 0..4 {
+                                d[j].1[t] = convert(src_data[base + j]);
+                            }
+                        }
                     }
                 }
-                c += 4;
-            }
-            while c < ncols {
-                if let Some(s) = src_strip.col(c)?.try_as_col_major_slice() {
-                    write_col1_into_row_major(s, c, dst_strip.reborrow_mut(), convert)?;
-                } else {
-                    for lr in 0..r_len {
-                        dst_strip[(lr, c)] = convert(src_strip[(lr, c)]);
+                for r in end..nrows {
+                    for c in 0..ncols {
+                        dst[(r, c)] = convert(src_data[r + ld * c]);
                     }
                 }
-                c += 1;
-            }
-            r0 += r_len;
-        }
-        return Ok(());
+                Ok(())
+            },
+        );
     }
 
     // Cache-blocked general strided fallback (handles non-unit-stride or already-row-major views).
@@ -427,6 +389,123 @@ mod tests {
         assert_eq!(out[1], -e * e);
     }
 
+    #[test]
+    fn widening_dot_matches_fused_reference_and_reports_the_first_bad_input() {
+        let pattern = [
+            f32::MAX,
+            -0.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            -f32::MAX,
+            f32::from_bits(0x3f7f_ffff),
+            1.0,
+            -2.0,
+            -f32::from_bits(3),
+        ];
+        for n in 0..=35 {
+            let a: Vec<_> = pattern
+                .iter()
+                .copied()
+                .cycle()
+                .skip(1)
+                .take(n + 1)
+                .collect();
+            let b: Vec<_> = pattern
+                .iter()
+                .copied()
+                .rev()
+                .cycle()
+                .skip(2)
+                .take(n + 1)
+                .collect();
+            let (x, y) = (&a[1..], &b[1..]);
+            let mut s = [0.0; 5];
+            for i in 0..n {
+                let lane = if i < n / 4 * 4 { i % 4 } else { 4 };
+                s[lane] = f64::from(x[i]).mul_add(f64::from(y[i]), s[lane]);
+            }
+            let expected = ((s[0] + s[1]) + (s[2] + s[3])) + s[4];
+            assert_eq!(dot_f32(x, y).unwrap().to_bits(), expected.to_bits());
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for k in 0..11 {
+                let mut a = [0.0; 11];
+                let mut b = [1.0; 11];
+                b[k] = bad;
+                assert!(
+                    matches!(dot_f32(&a,&b), Err(Error::NonFiniteInput{name,index}) if name=="b" && index==k)
+                );
+                a[10] = bad;
+                assert!(
+                    matches!(dot_f32(&a,&b), Err(Error::NonFiniteInput{name,index:10}) if name=="a")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn padded_tile_respects_exact_storage_spans_at_block_edges() {
+        let shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(4, 5), (5, 1), (7, 129)]
+        } else {
+            &[
+                (1, 1),
+                (2, 7),
+                (4, 4),
+                (4, 5),
+                (5, 1),
+                (63, 127),
+                (64, 128),
+                (65, 129),
+                (67, 261),
+            ]
+        };
+        for &(m, n) in shapes {
+            let (ld, stride) = (m + 5, n + 3);
+            let src_len = (n - 1) * ld + m;
+            let dst_len = (m - 1) * stride + n;
+            let mut input = vec![f32::NAN; src_len + 1];
+            let mut output = vec![77.0; dst_len + 2];
+            let mut expected = output.clone();
+            for r in 0..m {
+                for c in 0..n {
+                    let x = match (r * n + c) % 29 {
+                        0 => -0.0,
+                        1 => f32::from_bits(0x7fc0_0123),
+                        2 => f32::from_bits(1),
+                        3 => f32::NEG_INFINITY,
+                        4 => f32::INFINITY,
+                        _ => (r * n + c) as f32,
+                    };
+                    input[1 + r + c * ld] = x;
+                    expected[1 + r * stride + c] = f64::from(x);
+                }
+            }
+            let src = MatRef::from_strided_slice(&input[1..], m, n, 1, ld).unwrap();
+            let dst =
+                MatMut::from_strided_slice_mut(&mut output[1..=dst_len], m, n, stride, 1).unwrap();
+            transpose_tile_col_to_row_widening(src, dst).unwrap();
+            // A floating-point cast may canonicalize a NaN. Copies of
+            // the same width must preserve every payload and sign bit.
+            for (got, want) in output.iter().zip(expected) {
+                assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()));
+            }
+            let mut copy = vec![77.0_f32; dst_len + 2];
+            let dst =
+                MatMut::from_strided_slice_mut(&mut copy[1..=dst_len], m, n, stride, 1).unwrap();
+            transpose_tile_col_to_row(src, dst).unwrap();
+            for (pos, got) in copy.iter().enumerate() {
+                let index = pos.saturating_sub(1);
+                let (r, c) = (index / stride, index % stride);
+                let want = if pos > 0 && r < m && c < n {
+                    input[1 + r + c * ld]
+                } else {
+                    77.0
+                };
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+        }
+    }
     #[test]
     fn dot_preserves_four_way_order_across_sixteen_elements() {
         let mut a = [0.0; 16];

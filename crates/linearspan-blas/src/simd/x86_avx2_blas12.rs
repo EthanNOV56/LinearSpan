@@ -33,47 +33,67 @@ pub(crate) fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
     unsafe { run_fma(kernel) }
 }
 
-/// Infinity and every NaN have all eleven exponent bits set. Integer
-/// comparisons keep signaling NaNs out of floating-point arithmetic.
+/// An exponent occupies the high 32-bit half of each double. Unsigned
+/// lane maxima after masking are exact, with zero low halves. A single
+/// all-ones exponent therefore survives across both compact GEMM inputs,
+/// without performing arithmetic on any signaling NaN.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn clean_strip<const PRODUCTS: bool>(values: &[f64]) -> bool {
+pub(super) fn finite_strips<const N: usize>(inputs: [&[f64]; N]) -> bool {
     use std::arch::x86_64::{
-        _mm256_and_si256, _mm256_castpd_si256, _mm256_cmpeq_epi64, _mm256_or_si256,
+        _mm256_and_si256, _mm256_castpd_si256, _mm256_cmpeq_epi64, _mm256_max_epu32,
         _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_testz_si256,
     };
     let mask = _mm256_set1_epi64x(0x7ff0_0000_0000_0000);
+    let mut max = [_mm256_setzero_si256(); 4];
+    for x in inputs {
+        let (blocks, rem) = x.as_chunks::<16>();
+        for block in blocks {
+            let lanes = block.as_chunks::<4>().0;
+            for i in 0..4 {
+                let bits = _mm256_castpd_si256(loadu_pd4(&lanes[i]));
+                max[i] = _mm256_max_epu32(max[i], _mm256_and_si256(bits, mask));
+            }
+        }
+        if !rem.iter().all(|x| x.is_finite()) {
+            return false;
+        }
+    }
+    let high = _mm256_max_epu32(
+        _mm256_max_epu32(max[0], max[1]),
+        _mm256_max_epu32(max[2], max[3]),
+    );
+    let bad = _mm256_cmpeq_epi64(high, mask);
+    _mm256_testz_si256(bad, bad) != 0
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn clean_strip<const PRODUCTS: bool>(values: &[f64]) -> bool {
+    if !PRODUCTS {
+        return finite_strips([values]);
+    }
+    use crate::products::{END, FIRST};
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_castpd_si256, _mm256_cmpgt_epi64, _mm256_or_si256,
+        _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_testz_si256,
+    };
     let mut bad = _mm256_setzero_si256();
     let (blocks, tail) = values.as_chunks::<16>();
     for block in blocks {
         let mut hits = _mm256_setzero_si256();
         for lanes in block.as_chunks::<4>().0 {
             let bits = _mm256_castpd_si256(loadu_pd4(lanes));
-            let failed = if PRODUCTS {
-                use crate::products::{END, FIRST};
-                use std::arch::x86_64::_mm256_cmpgt_epi64;
-
-                let mag = _mm256_and_si256(bits, _mm256_set1_epi64x(i64::MAX));
-                let hi = _mm256_cmpgt_epi64(mag, _mm256_set1_epi64x((END - 1) as i64));
-                let lo = _mm256_cmpgt_epi64(_mm256_set1_epi64x(FIRST as i64), mag);
-                let nonzero = _mm256_cmpgt_epi64(mag, _mm256_setzero_si256());
-                _mm256_or_si256(hi, _mm256_and_si256(lo, nonzero))
-            } else {
-                let exponent = _mm256_and_si256(bits, mask);
-                _mm256_cmpeq_epi64(exponent, mask)
-            };
+            let mag = _mm256_and_si256(bits, _mm256_set1_epi64x(i64::MAX));
+            let hi = _mm256_cmpgt_epi64(mag, _mm256_set1_epi64x((END - 1) as i64));
+            let lo = _mm256_cmpgt_epi64(_mm256_set1_epi64x(FIRST as i64), mag);
+            let nonzero = _mm256_cmpgt_epi64(mag, _mm256_setzero_si256());
+            let failed = _mm256_or_si256(hi, _mm256_and_si256(lo, nonzero));
             hits = _mm256_or_si256(hits, failed);
         }
         bad = _mm256_or_si256(bad, hits);
     }
-    _mm256_testz_si256(bad, bad) != 0
-        && tail.iter().all(|&x| {
-            if PRODUCTS {
-                crate::products::ordinary(x)
-            } else {
-                x.is_finite()
-            }
-        })
+    _mm256_testz_si256(bad, bad) != 0 && tail.iter().all(|&x| crate::products::ordinary(x))
 }
 
 #[target_feature(enable = "avx2,fma")]

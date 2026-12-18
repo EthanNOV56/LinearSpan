@@ -933,18 +933,34 @@ pub(crate) fn gram_xtwx_scalar_into(
 ///
 /// Returns [`Error::DimensionMismatch`] if `a.ncols() != b.nrows()`, `c.nrows() != a.nrows()`,
 /// or `c.ncols() != b.ncols()`, or [`Error::AllocationFailed`] if workspace growth fails.
+#[inline(always)]
 pub fn gemm_into<'exec>(
     beta: f64,
-    c: MatMut<'_, f64>,
+    mut c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
-    super::validate_gemm(beta, c.as_ref(), alpha, a, b)?;
-    par.into()
-        .run(|par| gemm_dispatch(beta, c, alpha, a, b, par, ws))
+    let par = par.into();
+    if crate::simd::try_overwrite(beta, &mut c, alpha, a, Some(b)) {
+        return Ok(());
+    }
+    par.run(|par| gemm_general(beta, c, alpha, a, b, par, ws))
+}
+
+fn gemm_general(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    super::validate_gemm(beta, c.as_ref(), alpha, a, b, par)?;
+    gemm_dispatch(beta, c, alpha, a, b, par, ws)
 }
 
 /// Compute the matrix product $C = A B$, returning a newly allocated 64-byte aligned
@@ -993,18 +1009,33 @@ pub fn gemm<'exec>(
 ///
 /// Returns [`Error::DimensionMismatch`] if `c` is not square or `a.nrows() != c.nrows()`, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
+#[inline(always)]
 pub fn syrk_into<'exec>(
     beta: f64,
-    c: MatMut<'_, f64>,
+    mut c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
+    let par = par.into();
+    if crate::simd::try_overwrite(beta, &mut c, alpha, a, None) {
+        return Ok(());
+    }
+    par.run(|par| syrk_general(beta, c, alpha, a, par, ws))
+}
+
+fn syrk_general(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
     super::lower::validate_syrk(c.as_ref(), a)?;
     super::lower::validate_lower_inputs(beta, c.as_ref(), alpha, a, None)?;
-    par.into()
-        .run(|par| syrk_dispatch(beta, c, alpha, a, par, ws))
+    syrk_dispatch(beta, c, alpha, a, par, ws)
 }
 
 /// Compute the symmetric Gram matrix $\text{out} \leftarrow X^\top X$ in place with exact

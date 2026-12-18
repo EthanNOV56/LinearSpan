@@ -194,32 +194,347 @@ fn overwrite_col8(out: &mut [f64; MR], acc: [__m256d; 2]) {
     storeu_pd4(&mut chunks[1], acc[1]);
 }
 
-/// Apply the same 8x4 update to contiguous column-major products (`C = A B`).
-/// Viewing A and C in eight-row units removes the per-strip strided view setup
-/// and the per-entry scaling branches. Each dot product still follows 0..k.
+/// Try a complete overwrite before the generic strided dispatch. A failure
+/// leaves C untouched so the public validator can report the original name
+/// and column-major index, including for row-major views.
+#[inline(always)]
+pub(crate) fn try_overwrite(
+    beta: f64,
+    c: &mut MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: Option<MatRef<'_, f64>>,
+) -> bool {
+    use super::packing::{DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX};
+    let (m, k) = a.shape();
+    let n = c.ncols();
+    // These limits bound every factor's logical byte count. Beta zero
+    // makes C inactive, so only A and (for GEMM) B need a finite scan.
+    if alpha != 1.0
+        || beta != 0.0
+        || !(1..=DIRECT_SMALL_DIM_MAX).contains(&m)
+        || !(1..=DIRECT_SMALL_DIM_MAX).contains(&n)
+        || !(1..=DIRECT_SMALL_K_MAX).contains(&k)
+        || c.nrows() != m
+        || !super::x86_avx2::has_avx2_fma()
+    {
+        return false;
+    }
+    // Row-major GEMM stores Cᵀ = Bᵀ Aᵀ. Each FMA still visits p in order.
+    if let Some(b) = b {
+        if b.shape() != (k, n) {
+            return false;
+        }
+        let (dst, left, right, rows, cols) = if c.row_stride() == 1 {
+            (
+                c.try_as_col_major_slice_mut(),
+                a.try_as_col_major_slice(),
+                b.try_as_col_major_slice(),
+                m,
+                n,
+            )
+        } else {
+            (
+                c.try_as_row_major_slice_mut(),
+                b.try_as_row_major_slice(),
+                a.try_as_row_major_slice(),
+                n,
+                m,
+            )
+        };
+        if (rows == 4 || rows.is_multiple_of(MR))
+            && cols.is_multiple_of(4)
+            && let (Some(dst), Some(left), Some(right)) = (dst, left, right)
+        {
+            // SAFETY: AVX2+FMA were detected. Both inputs are shared, dst
+            // is exclusive and disjoint. All accesses are checked and unaligned.
+            return unsafe { checked_product(dst, left, right, rows, cols, k) };
+        }
+        return false;
+    }
+    if m != n || !(m == 4 || m.is_multiple_of(MR)) {
+        return false;
+    }
+    // C is bitwise symmetric, so its storage can use either order.
+    let dst = if c.row_stride() == 1 {
+        c.try_as_col_major_slice_mut()
+    } else {
+        c.try_as_row_major_slice_mut()
+    };
+    let Some(dst) = dst else {
+        return false;
+    };
+    if let Some(left) = a.try_as_col_major_slice() {
+        // SAFETY: AVX2+FMA were detected. The input slice is shared, dst
+        // is exclusive and disjoint. All accesses are checked and unaligned.
+        return unsafe { checked_symmetric(dst, left, m, k) };
+    }
+    if let Some(left) = a.try_as_row_major_slice() {
+        // SAFETY: AVX2+FMA were detected. Shared input, disjoint exclusive
+        // output and private stack storage use checked, unaligned accesses.
+        return unsafe { checked_symmetric_row(dst, left, m, k) };
+    }
+    false
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> bool {
+    if !super::x86_avx2_blas12::finite_strips([a, b]) {
+        return false;
+    }
+    if m == 4 {
+        overwrite_four(c, a, Some(b));
+    } else {
+        overwrite_full_strips(c, a, b, m, n, k);
+    }
+    true
+}
+
+/// A single four-lane strip does not fill an MR tile. For SYRK the
+/// right operand is the current strip itself, with no second load.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_four(c: &mut [f64], a: &[f64], b: Option<&[f64]>) {
+    let left = a.as_chunks::<4>().0;
+    for (j, out) in c
+        .as_chunks_mut::<4>()
+        .0
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let mut acc = [_mm256_setzero_pd(); 4];
+        for (p, x) in left.iter().enumerate() {
+            let v = loadu_pd4(x);
+            for col in 0..4 {
+                let right = if let Some(b) = b {
+                    b[(4 * j + col) * left.len() + p]
+                } else {
+                    x[col]
+                };
+                acc[col] = _mm256_fmadd_pd(v, _mm256_set1_pd(right), acc[col]);
+            }
+        }
+        for col in 0..4 {
+            storeu_pd4(&mut out[col], acc[col]);
+        }
+    }
+}
+
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 fn overwrite_full_strips(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) {
-    let rows = m / MR;
     let (a, _) = a.as_chunks::<MR>();
     let (c, _) = c.as_chunks_mut::<MR>();
-    for strip in 0..n / 4 {
-        let (b0, rest) = b[4 * strip * k..].split_at(k);
-        let (b1, rest) = rest.split_at(k);
-        let (b2, rest) = rest.split_at(k);
-        let b3 = &rest[..k];
-        let out = &mut c[4 * strip * rows..4 * (strip + 1) * rows];
-        for ir in 0..rows {
-            let mut acc = [[_mm256_setzero_pd(); 2]; 4];
-            for p in 0..k {
-                rank1_update_8x4!(acc, a[p * rows + ir], b0[p], b1[p], b2[p], b3[p]);
+    let c = &mut c[..(n / 4 * 4) * (m / MR)];
+    // Small products use a fixed column height in MR units. A thin B
+    // can also reach this kernel with more than four strips of A.
+    match m / MR {
+        1 => overwrite_columns::<1, 1, 4>(c, a, b, k),
+        2 => overwrite_pairs::<2>(c, a, b, k),
+        3 => overwrite_columns::<3, 3, 2>(c, a, b, k),
+        4 => overwrite_pairs::<4>(c, a, b, k),
+        rows => {
+            for strip in 0..n / 4 {
+                let (b0, rest) = b[4 * strip * k..].split_at(k);
+                let (b1, rest) = rest.split_at(k);
+                let (b2, rest) = rest.split_at(k);
+                let b3 = &rest[..k];
+                let out = &mut c[4 * strip * rows..4 * (strip + 1) * rows];
+                for ir in 0..rows {
+                    let mut acc = [[_mm256_setzero_pd(); 2]; 4];
+                    for p in 0..k {
+                        rank1_update_8x4!(acc, a[p * rows + ir], b0[p], b1[p], b2[p], b3[p]);
+                    }
+                    overwrite_col8(&mut out[ir], acc[0]);
+                    overwrite_col8(&mut out[rows + ir], acc[1]);
+                    overwrite_col8(&mut out[2 * rows + ir], acc[2]);
+                    overwrite_col8(&mut out[3 * rows + ir], acc[3]);
+                }
             }
-            overwrite_col8(&mut out[ir], acc[0]);
-            overwrite_col8(&mut out[rows + ir], acc[1]);
-            overwrite_col8(&mut out[2 * rows + ir], acc[2]);
-            overwrite_col8(&mut out[3 * rows + ir], acc[3]);
         }
     }
+}
+
+/// Keep twelve independent YMM accumulators for a 16x3 tile. Use
+/// groups of six columns so the remainder takes only 16x2 tiles.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_pairs<const R: usize>(c: &mut [[f64; MR]], a: &[[f64; MR]], b: &[f64], k: usize) {
+    let cols = c.len() / R / 6 * 6;
+    let (left, right) = c.split_at_mut(cols * R);
+    overwrite_columns::<R, 2, 3>(left, a, b, k);
+    overwrite_columns::<R, 2, 2>(right, a, &b[cols * k..], k);
+}
+
+/// R is the number of eight-row strips per column. A tile covers H
+/// such strips by W columns. Broadcast B once for all H strips, then
+/// stream one four-row vector of A at a time across the accumulators.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_columns<const R: usize, const H: usize, const W: usize>(
+    c: &mut [[f64; MR]],
+    a: &[[f64; MR]],
+    mut b: &[f64],
+    k: usize,
+) {
+    debug_assert!(R.is_multiple_of(H) && c.len().is_multiple_of(R * W));
+    let a = &a.as_chunks::<R>().0[..k];
+    let c = c.as_chunks_mut::<R>().0.as_chunks_mut::<W>().0;
+    for out in c {
+        let mut cols = [&[][..]; W];
+        for col in &mut cols {
+            let (head, tail) = b.split_at(k);
+            *col = head;
+            b = tail;
+        }
+        for ir in (0..R).step_by(H) {
+            let z = _mm256_setzero_pd();
+            let mut acc = [[[z; 2]; H]; W];
+            for p in 0..k {
+                let mut v = [z; W];
+                for j in 0..W {
+                    v[j] = _mm256_set1_pd(cols[j][p]);
+                }
+                for i in 0..H {
+                    for (half, lanes) in a[p][ir + i].as_chunks::<4>().0.iter().enumerate() {
+                        let left = loadu_pd4(lanes);
+                        for j in 0..W {
+                            acc[j][i][half] = _mm256_fmadd_pd(left, v[j], acc[j][i][half]);
+                        }
+                    }
+                }
+            }
+            for j in 0..W {
+                for i in 0..H {
+                    overwrite_col8(&mut out[j][ir + i], acc[j][i]);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn transpose4(v: [__m256d; 4]) -> [__m256d; 4] {
+    use std::arch::x86_64::{_mm256_permute2f128_pd, _mm256_unpackhi_pd, _mm256_unpacklo_pd};
+    let t0 = _mm256_unpacklo_pd(v[0], v[1]);
+    let t1 = _mm256_unpackhi_pd(v[0], v[1]);
+    let t2 = _mm256_unpacklo_pd(v[2], v[3]);
+    let t3 = _mm256_unpackhi_pd(v[2], v[3]);
+    [
+        _mm256_permute2f128_pd::<0x20>(t0, t2),
+        _mm256_permute2f128_pd::<0x20>(t1, t3),
+        _mm256_permute2f128_pd::<0x31>(t0, t2),
+        _mm256_permute2f128_pd::<0x31>(t1, t3),
+    ]
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn checked_symmetric(c: &mut [f64], a: &[f64], n: usize, k: usize) -> bool {
+    if !super::x86_avx2_blas12::finite_strips([a]) {
+        return false;
+    }
+    if n == 4 {
+        overwrite_four(c, a, None);
+        return true;
+    }
+    let a = a.as_chunks::<MR>().0;
+    let c = c.as_chunks_mut::<MR>().0;
+    let rows = n / MR;
+    let z = _mm256_setzero_pd();
+    for j in 0..rows {
+        // One diagonal 8x8 tile comprises an 8x4 panel and a 4x4
+        // corner. Each 4x4 diagonal is symmetric by construction:
+        // swapping two finite multiplicands leaves each ordered FMA
+        // unchanged, including signed zeros and finite-input overflow.
+        let mut acc = [[z; 2]; 4];
+        let mut bottom = [z; 4];
+        for p in 0..k {
+            let v = &a[p * rows + j];
+            rank1_update_8x4!(acc, v, v[0], v[1], v[2], v[3]);
+            let low = loadu_pd4(&v.as_chunks::<4>().0[1]);
+            for l in 0..4 {
+                bottom[l] = _mm256_fmadd_pd(low, _mm256_set1_pd(v[l + 4]), bottom[l]);
+            }
+        }
+        let upper = transpose4([acc[0][1], acc[1][1], acc[2][1], acc[3][1]]);
+        let diag = &mut c[j * MR * rows..(j + 1) * MR * rows];
+        for l in 0..4 {
+            overwrite_col8(&mut diag[l * rows + j], acc[l]);
+            overwrite_col8(&mut diag[(l + 4) * rows + j], [upper[l], bottom[l]]);
+        }
+        // Store each below-diagonal panel and its exact transpose
+        // together, avoiding a separate traversal of the output.
+        for i in j + 1..rows {
+            for h in [0, 4] {
+                let mut acc = [[z; 2]; 4];
+                for p in 0..k {
+                    let v = &a[p * rows + j];
+                    rank1_update_8x4!(acc, a[p * rows + i], v[h], v[h + 1], v[h + 2], v[h + 3]);
+                }
+                let upper0 = transpose4([acc[0][0], acc[1][0], acc[2][0], acc[3][0]]);
+                let upper1 = transpose4([acc[0][1], acc[1][1], acc[2][1], acc[3][1]]);
+                for l in 0..4 {
+                    overwrite_col8(&mut c[(j * MR + h + l) * rows + i], acc[l]);
+                    storeu_pd4(
+                        &mut c[(i * MR + l) * rows + j].as_chunks_mut::<4>().0[h / 4],
+                        upper0[l],
+                    );
+                    storeu_pd4(
+                        &mut c[(i * MR + l + 4) * rows + j].as_chunks_mut::<4>().0[h / 4],
+                        upper1[l],
+                    );
+                }
+            }
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn checked_symmetric_row(c: &mut [f64], a: &[f64], m: usize, k: usize) -> bool {
+    use super::packing::{DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX};
+    if a.len() <= 256 {
+        stage_symmetric::<256>(c, a, m, k)
+    } else if a.len() <= 1024 {
+        stage_symmetric::<1024>(c, a, m, k)
+    } else {
+        stage_symmetric::<{ DIRECT_SMALL_DIM_MAX * DIRECT_SMALL_K_MAX }>(c, a, m, k)
+    }
+}
+
+/// Transpose a row-major input once for all panels. Isolate the bounded
+/// stack frame (2 KiB for short inputs, at most 16 KiB otherwise) from
+/// the column-major path. Only the active prefix reaches the scan.
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn stage_symmetric<const N: usize>(c: &mut [f64], a: &[f64], m: usize, k: usize) -> bool {
+    let mut t = [0.0_f64; N];
+    let dst = t[..a.len()].as_chunks_mut::<4>().0;
+    let stride = m / 4;
+    for j in 0..stride {
+        let (a0, rest) = a[4 * j * k..].split_at(k);
+        let (a1, rest) = rest.split_at(k);
+        let (a2, rest) = rest.split_at(k);
+        let a3 = &rest[..k];
+        for p in 0..k / 4 {
+            let v = transpose4([
+                loadu_pd4(&a0.as_chunks::<4>().0[p]),
+                loadu_pd4(&a1.as_chunks::<4>().0[p]),
+                loadu_pd4(&a2.as_chunks::<4>().0[p]),
+                loadu_pd4(&a3.as_chunks::<4>().0[p]),
+            ]);
+            for l in 0..4 {
+                storeu_pd4(&mut dst[(p * 4 + l) * stride + j], v[l]);
+            }
+        }
+        for p in k / 4 * 4..k {
+            dst[p * stride + j] = [a0[p], a1[p], a2[p], a3[p]];
+        }
+    }
+    checked_symmetric(c, &t[..a.len()], m, k)
 }
 
 /// Zero-pack direct `m x 4` column-major AVX2+FMA strip (`8x4` + `4x4` + `2x4` + `1x4`) loading
@@ -867,6 +1182,61 @@ mod tests {
                 assert!(g.is_nan(), "offset {i}: expected NaN, got {g}");
             } else {
                 assert_eq!(g.to_bits(), e.to_bits(), "offset {i}: {g} != {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_overwrites_preserve_order_and_unaligned_guards() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut oracle_ws = Workspace::new();
+        for (n, k) in [
+            (4, 5),
+            (8, 1),
+            (16, 4),
+            (24, 13),
+            (32, if cfg!(miri) { 9 } else { DIRECT_SMALL_K_MAX }),
+        ] {
+            let mut left: Vec<_> = (0..n * k + 2)
+                .map(|i| ((17 * i + 13) % 31) as f64 / 11.0 - 1.0)
+                .collect();
+            left[0] = f64::NAN;
+            left[1..4].copy_from_slice(&[f64::MAX, -0.0, f64::from_bits(1)]);
+            left[n * k + 1] = f64::INFINITY;
+            let right: Vec<_> = (0..n * k + 1)
+                .map(|i| ((19 * i + 3) % 37) as f64 / 17.0 - 1.0)
+                .collect();
+            for row in [false, true] {
+                let (ar, ac, br, bc, cr, cc) = if row {
+                    (k, 1, n, 1, n, 1)
+                } else {
+                    (1, n, 1, k, 1, n)
+                };
+                let a = MatRef::from_strided_slice(&left[1..], n, k, ar, ac).unwrap();
+                let b = MatRef::from_strided_slice(&right[1..], k, n, br, bc).unwrap();
+                for rhs in [Some(b), None] {
+                    let mut got = vec![123.; n * n + 2];
+                    got[1..=n * n].fill(f64::NAN);
+                    let mut expected = got.clone();
+                    let mut c =
+                        MatMut::from_strided_slice_mut(&mut got[1..], n, n, cr, cc).unwrap();
+                    let oracle =
+                        MatMut::from_strided_slice_mut(&mut expected[1..], n, n, cr, cc).unwrap();
+                    assert!(super::try_overwrite(-0., &mut c, 1., a, rhs));
+                    gemm_scalar_into(
+                        0.,
+                        oracle,
+                        1.,
+                        a,
+                        rhs.unwrap_or(a.transpose()),
+                        Par::Seq,
+                        &mut oracle_ws,
+                    )
+                    .unwrap();
+                    assert_same_bits(&got, &expected);
+                }
             }
         }
     }

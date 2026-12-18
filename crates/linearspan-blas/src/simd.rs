@@ -21,6 +21,8 @@ pub(crate) use x86_avx2::try_trsm_panel;
 pub(crate) use x86_avx2_blas12::with_fma;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_blas12::{try_gemv_avx2, try_ger_avx2, try_symv_lower_avx2};
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2_direct::try_overwrite;
 
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
@@ -31,6 +33,19 @@ use crate::blas3::{
 /// The right-side triangular panel fits its 6-column coefficient strips
 /// on the stack up to this order.
 pub(crate) const TRSM_PANEL_MAX: usize = 64;
+
+/// The scalar fallback always uses the canonical validation and packing.
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_overwrite(
+    _: f64,
+    _: &mut MatMut<'_, f64>,
+    _: f64,
+    _: MatRef<'_, f64>,
+    _: Option<MatRef<'_, f64>>,
+) -> bool {
+    false
+}
 
 /// A positive result certifies finite active entries. An unsupported layout
 /// or CPU falls through to the canonical validator.

@@ -1,6 +1,6 @@
 //! Quarantined `x86_64` AVX2+FMA BLIS register-tiled `8 x 6` Level-3 microkernels (`gemm`, `trsm`,
 //! `syrk`, lower-only `syrk_lower` / `syr2k_lower`, fused `O(1)`-workspace `gram_xtwx`) and
-//! zero-pack direct `8 x 4` / `4 x 4` small-matrix kernels (`<= 32 x 32`).
+//! full-height 16 x 3 GEMM overwrites plus zero-pack direct `8 x 4` / `4 x 4` small-matrix kernels (`<= 32 x 32`).
 //!
 //! # Register Allocation (`MR = 8, NR = 6`, 16/16 YMM Registers)
 //!
@@ -32,10 +32,10 @@ use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::packing::{
     DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, KC, MC, MICRO_KC, MR, NC, NR,
-    blis_single_slab_scratch_elems, is_small_gemm, is_small_symmetric, mirror_lower_to_upper,
-    pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel, pack_b_weighted_micro_6,
-    pack_b_weighted_panel, packed_a_elems, packed_b_elems, run_symmetric_lower_packed,
-    scale_or_zero_mat,
+    blis_single_slab_scratch_elems, distribute_strips, is_small_gemm, is_small_symmetric,
+    mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel,
+    pack_b_weighted_micro_6, pack_b_weighted_panel, packed_a_elems, packed_b_elems,
+    run_symmetric_lower_packed, scale_or_zero_mat,
 };
 #[cfg(feature = "rayon")]
 use super::packing::{resolve_blis_par_slabs, run_blis_par_slabs};
@@ -562,6 +562,195 @@ impl<'a> DirectColumns<'a> {
     }
 }
 
+/// Full 16-row strips need four vectors of A per rank-one update.
+/// Keep up to three broadcasts live and stream each A vector once
+/// across them. The 12 independent accumulators use the remaining YMMs.
+#[derive(Clone, Copy)]
+struct StripPanel {
+    rows: usize,
+    depth: usize,
+    lda: usize,
+    ldb: usize,
+    ldc: usize,
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_strips<const WIDTH: usize, const PACKED: bool>(
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+    panel: StripPanel,
+    first: bool,
+) {
+    let StripPanel {
+        rows,
+        depth,
+        lda,
+        ldb,
+        ldc,
+    } = panel;
+    let a = a.as_chunks::<4>().0;
+    let c = c.as_chunks_mut::<4>().0;
+    let step = if PACKED { 4 } else { lda / 4 };
+    let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| &b[j * ldb..j * ldb + depth]);
+    let zero = _mm256_setzero_pd();
+    for strip in 0..rows / 16 {
+        let i = 4 * strip;
+        let data = &a[if PACKED { i * depth } else { i }..];
+        let mut acc = [[zero; 4]; WIDTH];
+        for p in 0..depth {
+            let left = &data[p * step..p * step + 4];
+            let mut v = [zero; WIDTH];
+            for j in 0..WIDTH {
+                v[j] = _mm256_set1_pd(cols[j][p]);
+            }
+            for (r, lane) in left.iter().enumerate() {
+                let x = loadu_pd4(lane);
+                for j in 0..WIDTH {
+                    acc[j][r] = _mm256_fmadd_pd(x, v[j], acc[j][r]);
+                }
+            }
+        }
+        // Match the packed kernel's KC boundaries. Only the first
+        // block overwrites C without reading it (alpha=1, beta=0).
+        for (j, result) in acc.iter().enumerate() {
+            let dst = j * (ldc / 4) + i;
+            for (slot, &value) in c[dst..dst + 4].iter_mut().zip(result) {
+                let y = if first {
+                    value
+                } else {
+                    _mm256_fmadd_pd(_mm256_set1_pd(1.), value, loadu_pd4(slot))
+                };
+                storeu_pd4(slot, y);
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_columns<const PACKED: bool>(
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+    panel: StripPanel,
+    first: bool,
+    row: usize,
+) {
+    let n = c.len() / panel.ldc;
+    let triples = n / 3 * 3;
+    for j in (0..triples).step_by(3) {
+        overwrite_strips::<3, PACKED>(
+            a,
+            &b[j * panel.ldb..],
+            &mut c[j * panel.ldc + row..],
+            panel,
+            first,
+        );
+    }
+    if triples < n {
+        let b = &b[triples * panel.ldb..];
+        let c = &mut c[triples * panel.ldc + row..];
+        if n - triples == 2 {
+            overwrite_strips::<2, PACKED>(a, b, c, panel, first);
+        } else {
+            overwrite_strips::<1, PACKED>(a, b, c, panel, first);
+        }
+    }
+}
+
+/// Pack each left panel once for all workers. The block spans at most
+/// MC rows per worker. Either orientation fits the public bound because
+/// NC >= MC. A direct strip only needs unit stride within a column and
+/// a short leading dimension divisible by four, regardless of alignment.
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_full_rows(
+    c: &mut [f64],
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut dyn crate::blas3::PackingScratch,
+) -> Result<()> {
+    let (m, n, k) = (a.nrows(), b.ncols(), a.ncols());
+    #[cfg(feature = "rayon")]
+    let count = resolve_blis_par_slabs(m, n, k, false, par, n);
+    #[cfg(not(feature = "rayon"))]
+    let count = 1;
+    let (a, lda) = (a.as_storage_slice(), a.col_stride());
+    let (b, ldb) = (b.as_storage_slice(), b.col_stride());
+
+    // Round work units to whole microkernel widths. The validated
+    // contiguous C bounds m*cols because cols never exceeds n.
+    // Keep tasks small enough to distribute slow columns fairly and
+    // cap queue traffic for very wide products.
+    let cols = if count == 1 {
+        n
+    } else {
+        n.div_ceil(count * 128).next_multiple_of(3)
+    };
+
+    if lda <= 2 * MC && lda.is_multiple_of(4) {
+        // A worker owns each output column for the full reduction. Even
+        // a one-element KC remainder needs no extra pool submission.
+        distribute_strips(c, m * cols, par, count, |out, col| {
+            for p0 in (0..k).step_by(KC) {
+                let depth = (k - p0).min(KC);
+                let panel = StripPanel {
+                    rows: m,
+                    depth,
+                    lda,
+                    ldb,
+                    ldc: m,
+                };
+                overwrite_columns::<false>(
+                    &a[p0 * lda..],
+                    &b[col * cols * ldb + p0..],
+                    out,
+                    panel,
+                    p0 == 0,
+                    0,
+                );
+            }
+        });
+        return Ok(());
+    }
+    // Split nearly equally so a short row remainder cannot introduce
+    // a separate packing pass followed by many tiny output tasks.
+    let limit = MC * count.min(4);
+    let block = m.div_ceil(m.div_ceil(limit)).next_multiple_of(16);
+    let capacity = block * k.min(KC);
+    let (packed, _) = ws.packing_frame(capacity)?.try_alloc::<f64>(capacity)?;
+    for p0 in (0..k).step_by(KC) {
+        let depth = (k - p0).min(KC);
+        for row in (0..m).step_by(block) {
+            let rows = (m - row).min(block);
+            let packed = &mut packed[..rows * depth];
+            distribute_strips(packed, 16 * depth, par, count, |out, strip| {
+                for (p, chunk) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    let start = (p + p0) * lda + row + strip * 16;
+                    chunk.copy_from_slice(&a[start..start + 16]);
+                }
+            });
+            distribute_strips(c, m * cols, par, count, |out, col| {
+                overwrite_columns::<true>(
+                    packed,
+                    &b[col * cols * ldb + p0..],
+                    out,
+                    StripPanel {
+                        rows,
+                        depth,
+                        lda,
+                        ldb,
+                        ldc: m,
+                    },
+                    p0 == 0,
+                    row,
+                );
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Full BLIS cache-blocked (`NC -> KC -> MC -> NR -> MR`) AVX2+FMA GEMM over a single slab.
 #[target_feature(enable = "avx2,fma")]
 #[allow(
@@ -894,6 +1083,28 @@ fn gemm_avx2_impl(
         let handled = unsafe { try_gemm_direct_small_avx2_fma(beta, &mut c, alpha, a, b) };
         if handled {
             return Ok(());
+        }
+    }
+
+    let min_dim = if cfg!(miri) { 17 } else { 48 };
+    let min_depth = if cfg!(miri) { 17 } else { 96 };
+    if alpha == 1.0 && beta == 0.0 && m.min(n) >= min_dim && k >= min_depth {
+        // Cᵀ = Bᵀ Aᵀ reuses the same streams for row-major products.
+        let (left, right, storage) = if c.is_row_major() {
+            (b.transpose(), a.transpose(), c.try_as_row_major_slice_mut())
+        } else {
+            (a, b, c.try_as_col_major_slice_mut())
+        };
+        if left.nrows().is_multiple_of(16)
+            && left.is_col_major()
+            && right.is_col_major()
+            && let Some(out) = storage
+        {
+            // SAFETY: AVX2 and FMA were checked at dispatch. Inputs are
+            // shared views with validated dimensions. The exclusive output
+            // and workspace are split into disjoint checked slices and all
+            // vector loads and stores accept unaligned four-value arrays.
+            return unsafe { overwrite_full_rows(out, left, right, par, ws) };
         }
     }
 
@@ -1349,6 +1560,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn overwrite_strips_match_ordered_fma_on_padded_panels_in_both_layouts() {
+        use super::KC;
+        use crate::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
+        if !has_avx2_fma() {
+            return;
+        }
+        let cases = if cfg!(miri) {
+            [(32, 17, 17, 0), (48, 19, 19, 1)]
+        } else {
+            [(128, 49, KC + 1, 4), (288, 50, 2 * KC + 3, 1)]
+        };
+        for (m, n, k, pad) in cases {
+            let start = usize::from(pad != 0);
+            let lhs = Mat::from_fn(m + pad, k, |i, p| {
+                if i < start || i >= m + start {
+                    f64::NAN
+                } else {
+                    match (i + 3 * p) % 23 {
+                        0 => -0.,
+                        1 => f64::from_bits(1),
+                        2 => 1e200,
+                        _ => ((i * 7 + p * 13) % 37) as f64 / 17. - 1.,
+                    }
+                }
+            });
+            let rhs = Mat::from_fn(k + 2, n, |p, j| {
+                if p == 0 || p > k {
+                    f64::INFINITY
+                } else if (p + j) % 17 == 0 {
+                    -1e-200
+                } else {
+                    ((p * 19 + j * 3) % 41) as f64 / 19. - 1.
+                }
+            });
+            let a = lhs.as_ref().subrows(start, m).unwrap();
+            let b = rhs.as_ref().subrows(1, k).unwrap();
+            let expected = Mat::from_fn(m, n, |i, j| {
+                let mut sum = 0.;
+                for p0 in (0..k).step_by(KC) {
+                    let mut block = 0.;
+                    for p in p0..k.min(p0 + KC) {
+                        block = a[(i, p)].mul_add(b[(p, j)], block);
+                    }
+                    sum = if p0 == 0 {
+                        block
+                    } else {
+                        1_f64.mul_add(block, sum)
+                    };
+                }
+                sum
+            });
+            let mut ws = Workspace::new();
+            for par in [Par::Seq, Par::Threads(4)] {
+                for row in [false, true] {
+                    let mut out = Mat::from_fn(m, n, |_, _| f64::NAN);
+                    let (x, y, c) = if row {
+                        (b.transpose(), a.transpose(), out.as_mut().transpose_mut())
+                    } else {
+                        (a, b, out.as_mut())
+                    };
+                    let bytes = gemm_workspace_bytes(c.nrows(), c.ncols(), k, par).unwrap();
+                    gemm_into_with_frame(-0., c, 1., x, y, par, ws.try_scope(bytes).unwrap())
+                        .unwrap();
+                    for j in 0..n {
+                        for i in 0..m {
+                            assert_eq!(out[(i, j)].to_bits(), expected[(i, j)].to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "rayon", not(miri)))]
+    #[test]
+    fn overwrite_preflight_keeps_first_invalid_argument_and_output() {
+        use crate::blas3::gemm_into_with_frame;
+        use linearspan_core::Error;
+        if !has_avx2_fma() {
+            return;
+        }
+        let (m, n, k) = (288, 101, 257);
+        let mut a = Mat::<f64>::zeros(m, k);
+        let mut b = Mat::<f64>::zeros(k, n);
+        a[(0, k - 1)] = f64::NAN;
+        a[(m - 1, 0)] = f64::NEG_INFINITY;
+        b[(0, 0)] = f64::INFINITY;
+        let mut out = Mat::from_fn(m, n, |_, _| -3.);
+        let saved = out.clone();
+        let mut ws = Workspace::new();
+        for (name, index) in [("a", m - 1), ("b", 0)] {
+            let result = gemm_into_with_frame(
+                0.,
+                out.as_mut(),
+                1.,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Threads(4),
+                ws.scope(),
+            );
+            assert_eq!(
+                result,
+                Err(Error::NonFiniteInput {
+                    name: name.into(),
+                    index
+                })
+            );
+            assert_eq!(out, saved);
+            a[(0, k - 1)] = 0.;
+            a[(m - 1, 0)] = 0.;
+        }
+        b[(0, 0)] = 0.;
+        assert!(matches!(
+            gemm_into_with_frame(
+                0.,
+                out.as_mut(),
+                1.,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Threads(4),
+                ws.scope()
+            ),
+            Err(Error::AllocationFailed { .. })
+        ));
+        assert_eq!(out, saved);
     }
 
     #[test]
