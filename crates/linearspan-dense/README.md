@@ -77,6 +77,38 @@ or `Cholesky::factor_in_place` in the loop. The token supports repeated
 calls with the same partition budget. Use `Par::Seq` for fits inside
 an existing outer parallel loop.
 
+## Solve a square system with very different scales
+
+Use `EquilibratedCholesky` for a symmetric positive definite system or
+`EquilibratedLu` for a general nonsingular system. Both choose powers of
+two from the matrix, solve in scaled coordinates and return the answer
+in the original units. Factorization returns `Error::NumericalInstability`
+if scaling would discard any bits of a matrix entry.
+
+For example, the two equations below use different units. Checking just
+the norm of the residual could miss a completely wrong second component.
+
+```rust
+use linearspan_core::{Col, MatRef, Result};
+use linearspan_dense::EquilibratedLu;
+
+fn main() -> Result<()> {
+    let h = 2_f64.powi(900);
+    let t = 2_f64.powi(-900);
+    let a = [h, h, 0., t];
+    let lu = EquilibratedLu::factor(MatRef::from_row_major_slice(&a, 2, 2)?)?;
+    let b = Col::from_slice(&[3. * h, 2. * t]);
+    let x = lu.solve(b.as_ref())?;
+    assert_eq!(x.as_slice(), &[1., 2.]);
+    Ok(())
+}
+```
+
+Reuse the factor for subsequent right-hand sides. Call `solve_into` for
+one column or `solve_mat_into` for a block. A solution that overflows or
+rounds entirely to zero for a nonzero right-hand side returns an error.
+An individual entry can still round to zero at the final scale.
+
 ## Fit nearly dependent columns with noisy observations
 
 Use `ThinSvd::solve_ls_refined_into` when coefficient accuracy justifies

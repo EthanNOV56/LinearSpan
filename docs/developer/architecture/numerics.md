@@ -291,6 +291,46 @@ single round-to-nearest, ties-to-even step, including at the subnormal
 boundary. A scaled result retains a separate exponent, so even a determinant
 larger than the largest floating-point value can participate in a ratio.
 
+## When does a common exponent suffice for a solve?
+
+For each nonzero right-hand side entry $b_i$, let $h_i$ and $l_i$ be the
+exponents of its highest and lowest set bits. Let $r_i$ be its row scaling
+exponent. A common integer shift $s$ preserves every input bit exactly when
+
+$$
+-1074 - \min_i(l_i+r_i) \le s \le 1023 - \max_i(h_i+r_i).
+$$
+
+Even a feasible shift leaves the triangular solves to check. Consider a
+lower bidiagonal matrix with diagonal $(2^{-1000},1,1,1,1)$ and subdiagonal
+$t=2^{-300}$. Its first inverse column begins with $2^{1000}$ and ends with
+$2^{1000}(-t)^4=2^{-200}$. Forming $t^4$ before restoring the scale gives
+zero. A separate risk is cancellation. For $h=2^{301}$ and $b=2^{-20}$,
+the update $(b-h)+h$ can return zero even though each input fits exactly.
+
+[Equilibrated LU and Cholesky](../../../crates/linearspan-dense/src/equilibration.rs)
+use the original divisors for a diagonal system with no applied jitter.
+For coupled systems, the usual solve centers the scaled inputs. A span of
+at least 53 binary exponents or a nonzero factor magnitude outside
+$[2^{-224},2^{224})$ triggers separate exponents per row. After each
+triangular pass, any nonzero magnitude outside $[2^{-448},2^{448})$
+triggers a retry from the original right-hand side. Checking both passes
+matters because the second can hide a small intermediate value.
+
+The fallback [accumulates](../../../crates/linearspan-dense/src/scaled.rs)
+the right-hand side and all products in a row together. It keeps the
+exponent separate until the final output. Divisions and solved components
+still round. The thresholds protect range and catch common cancellation
+patterns without certifying forward accuracy. For more than 128 rows the
+factor reserves 16 bytes per row for this path. Concurrent fallback solves
+on one factor share that storage. Ordinary solves need no lock.
+
+Matrix scaling must also preserve bits when a rounded subnormal becomes
+the smallest normal. Halving the predecessor of $2^{-1021}$ rounds to
+$2^{-1022}$ and loses the low bit. The [regression tests](../../../crates/linearspan-dense/tests/equilibrated_solve.rs)
+cover this boundary, a cyclic row permutation and equality between a
+unit-vector solve and the corresponding inverse column on the chain above.
+
 ## When a Cholesky pivot changes sign
 
 Let $G=33I-11\mathbf{1}\mathbf{1}^\top$ in three dimensions. With

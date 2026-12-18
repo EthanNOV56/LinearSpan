@@ -16,13 +16,19 @@
   - `solve_lower(b)` / `solve_lower_mat(b)` ($L X = B$)
   - `solve_upper_t(b)` / `solve_upper_t_mat(b)` ($L^\top X = B$ — eliminates handwritten loops in `so-multivar` & `so-tsa`)
   - `inverse()` (bitwise-symmetrized), `log_det()` ($2 \sum \ln L_{ii}$), `lower_factor()`
-  - `EquilibratedCholesky::factor(a)` (exact power-of-two diagonal equilibration $D C D$ + optional condition/jitter policy — replaces 7 duplicated wrappers across `so-tsa`, `so-panel`, `so-multivar`, `so-reg`, `so-survival`, `so-bayes`).
+  - `EquilibratedCholesky::factor(a)` forms $C = D A D$ with powers of two. Only an explicit jitter policy may change the system to $C + \delta I$.
 - **Callers:** 14 `so-*` crates, `alfars-risk/src/spectral.rs` (SPD fast path), `alfars-book/src/erc.rs` (Spinu Newton), future `arborsum` linear leaves.
 
 ### 1.2 Partial-Pivoting LU (`lu.rs`) — $P A = L U$
 - **Algorithms:** Blocked right-looking LU with partial row pivoting (`trsm` + `gemm`), singularity threshold $\min |U_{ii}| \le n \varepsilon_{\text{mach}} \max |U_{ii}|$, exact permutation cycle parity sign, optional power-of-two row/col equilibration (`EquilibratedLu`).
 - **Operations:** `factor`, `factor_with_par`, `factor_in_place`, `solve`, `solve_mat`, `solve_into`, `inverse`, `det`, `log_abs_det` (`(sign, log_abs)` matching `numpy.linalg.slogdet`).
 - **Callers:** 10 `so-*` crates, `solve_discrete_sylvester` fallback, `woodbury_update`, `so-tsa`, `so-panel`.
+
+Both equilibrated solvers reject matrix scaling that discards input bits.
+They solve and invert in [scaled coordinates](../architecture/numerics.md#when-does-a-common-exponent-suffice-for-a-solve)
+and restore the original units before checking the result. An overflow or
+a nonzero right-hand side whose whole solution rounds to zero returns
+`Error::NumericalInstability`. Individual entries may round to zero.
 
 ### 1.3 Rank-Revealing, Blocked, Small-Batch & Incremental QR (`qr.rs`)
 - **Blocked + Column-Pivoted QR (`ColPivQr`):**

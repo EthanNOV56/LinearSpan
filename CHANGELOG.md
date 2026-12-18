@@ -4,6 +4,10 @@
 
 ### Numerical behavior
 
+- Equilibrated LU and Cholesky preserve a separate exponent for each
+  component when triangular solves risk losing range. This also protects
+  inverse entries that become representable only after unscaling.
+  Factorization rejects matrix scaling that would discard input bits.
 - `SmallQr` preserves mixed-scale responses during equilibration and
   rounds each restored coefficient at its final scale. A computed
   nonzero coefficient that would round to zero now returns

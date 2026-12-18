@@ -27,7 +27,8 @@ use linearspan_core::{
 };
 
 use crate::{
-    centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp, validate_finite_lower_mat_named,
+    equilibration::{Solve, SolveRange, scaling_lost_bits},
+    ilog2_floor_pos, scale_by_pow2_exp, validate_finite_lower_mat_named,
     validate_non_empty_square_mat,
 };
 
@@ -865,12 +866,20 @@ impl CholeskyJitterPolicy {
 /// Diagonally equilibrated SPD Cholesky factorization $A = D^{-1} C D^{-1}$ ($C = L_C L_C^\top$)
 /// using exact power-of-two diagonal scaling $D = \operatorname{diag}(2^{e_i})$.
 ///
-/// Handles covariance/Gram matrices spanning the full finite `f64` scale range (`1e-308` through
-/// `1e308`) with zero mantissa distortion, optional relative jitter stabilization via
-/// [`CholeskyJitterPolicy`], exact exponent-compensated [`Self::log_det`], and bitwise-symmetric
-/// [`Self::inverse`].
+/// Diagonal scaling must preserve every bit of the lower triangle. If a
+/// nonzero entry would lose bits, factorization returns
+/// [`Error::NumericalInstability`]. Optional [`CholeskyJitterPolicy`]
+/// applies to the scaled matrix. For a diagonal matrix with no applied
+/// jitter, solves divide directly by the original diagonal.
+///
+/// When a common scale is insufficient, the solver tracks an exponent
+/// per row through both triangular solves. For more than 128 rows,
+/// factors that use triangular solves reserve 16 bytes per row for this
+/// fallback. Concurrent fallback solves on the same factor share a lock.
+/// Ordinary solves take no lock. Clones own independent storage.
 #[derive(Debug, Clone)]
 pub struct EquilibratedCholesky {
+    limits: SolveRange,
     chol_c: Cholesky,
     /// Exact binary exponents `e_i` such that $D = \operatorname{diag}(2^{e_i})$ and $C = D A D$.
     diag_exps: Vec<i32>,
@@ -965,30 +974,36 @@ impl EquilibratedCholesky {
         }
 
         // Form lower triangle of C = D A D with exact power-of-two scaling (zero mantissa loss).
+        let mut diagonal = true;
         let mut c_base = Mat::<f64>::try_zeros(n, n)?;
         for j in 0..n {
             let ej = diag_exps[j];
             for i in j..n {
-                let scaled = scale_by_pow2_exp(a[(i, j)], diag_exps[i] + ej);
+                let shift = diag_exps[i] + ej;
+                let scaled = scale_by_pow2_exp(a[(i, j)], shift);
                 if !scaled.is_finite() {
                     return Err(Error::NotPositiveDefinite {
                         pivot_index: i,
                         pivot_value: scaled,
                     });
                 }
-                if scaled.abs() < f64::MIN_POSITIVE
-                    && scale_by_pow2_exp(scaled, -diag_exps[i] - ej) != a[(i, j)]
-                {
+                if scaling_lost_bits(a[(i, j)], scaled, shift) {
                     return Err(Error::NumericalInstability {
                         detail: "Cholesky equilibration would discard input bits".to_owned(),
                     });
                 }
+                diagonal &= i == j || scaled == 0.;
                 c_base[(i, j)] = scaled;
             }
         }
 
         match Cholesky::factor_with_par(c_base.as_ref(), par) {
             Ok(chol_c) => Ok(Self {
+                limits: if diagonal {
+                    SolveRange::diagonal(a)?
+                } else {
+                    SolveRange::new(chol_c.lower_factor())?
+                },
                 chol_c,
                 diag_exps,
                 applied_jitter: 0.0,
@@ -1021,6 +1036,7 @@ impl EquilibratedCholesky {
                     }
                     if Cholesky::factor_in_place(c_try.as_mut(), par, &mut ws).is_ok() {
                         return Ok(Self {
+                            limits: SolveRange::new(c_try.as_ref())?,
                             chol_c: Cholesky { l: c_try },
                             diag_exps,
                             applied_jitter: jitter,
@@ -1069,7 +1085,8 @@ impl EquilibratedCholesky {
     /// # Errors
     ///
     /// Returns [`Error::AllocationFailed`] on allocation failure or
-    /// [`Error::NumericalInstability`] if unscaling overflows `f64::MAX`.
+    /// [`Error::NumericalInstability`] if unscaling overflows or a diagonal
+    /// entry rounds to zero.
     pub fn lower_factor(&self) -> Result<Mat<f64>> {
         let n = self.dim();
         let lc = self.chol_c.lower_factor();
@@ -1090,27 +1107,39 @@ impl EquilibratedCholesky {
         Ok(out)
     }
 
+    fn solver(&self) -> Solve<'_> {
+        Solve {
+            factor: self.chol_c.lower_factor(),
+            rows: &self.diag_exps,
+            cols: &self.diag_exps,
+            perm: None,
+            limits: &self.limits,
+        }
+    }
+
     /// Solve $A x = b$ for a single RHS column vector across extreme scales (`1e-308..1e308`).
     ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] if `b.len() != self.dim()`,
     /// [`Error::NonFiniteInput`] if `b` has non-finite entries, or
-    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation
+    /// or range failure.
     pub fn solve(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
         let mut out = Col::<f64>::try_zeros(self.dim())?;
         self.solve_into(b, out.as_mut())?;
         Ok(out)
     }
 
-    /// Solve $A x = b$ into `out` with strictly `0` heap allocations, using exact power-of-two
-    /// RHS shifting so intermediate scaled vectors never spuriously overflow or underflow.
+    /// Solve $A x = b$ into `out` with no heap allocations on success.
+    /// A nonzero right-hand side whose entire solution rounds to zero is
+    /// a range error. Individual entries may round to zero.
     ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] if lengths mismatch, [`Error::NonFiniteInput`] if `b`
-    /// has non-finite entries, or [`Error::NumericalInstability`] if the final solution overflows
-    /// `f64::MAX`.
+    /// has non-finite entries, or [`Error::NumericalInstability`] if the solution overflows
+    /// or the entire nonzero solution underflows.
     pub fn solve_into(&self, b: ColRef<'_, f64>, mut out: ColMut<'_, f64>) -> Result<()> {
         let n = self.dim();
         if b.len() != n {
@@ -1128,58 +1157,7 @@ impl EquilibratedCholesky {
             });
         }
         validate_finite_slice_named("b", b.as_slice())?;
-
-        // Center the active binary exponent window of `D * b` around 0 before solving `C` so
-        // widely separated entries stay inside normal f64 range without premature subnormal loss.
-        let mut min_exp = i32::MAX;
-        let mut max_exp = i32::MIN;
-        for (&bi, &ei) in b.as_slice().iter().zip(self.diag_exps.iter()) {
-            let ab = bi.abs();
-            if ab > 0.0 {
-                let e = ilog2_floor_pos(ab).saturating_add(ei);
-                min_exp = min_exp.min(e);
-                max_exp = max_exp.max(e);
-            }
-        }
-        if max_exp == i32::MIN {
-            out.as_mut_slice().fill(0.0);
-            return Ok(());
-        }
-
-        let rhs_shift = centered_rhs_shift(min_exp, max_exp);
-        let dst = out.as_mut_slice();
-        for ((slot, &bi), &ei) in dst
-            .iter_mut()
-            .zip(b.as_slice().iter())
-            .zip(self.diag_exps.iter())
-        {
-            *slot = scale_by_pow2_exp(bi, ei.saturating_add(rhs_shift));
-        }
-
-        trsv_lower_in_place(self.chol_c.lower_factor(), dst)?;
-        trsv_lower_t_in_place(self.chol_c.lower_factor(), dst)?;
-
-        let had_nonzero = dst.iter().any(|&v| v != 0.0);
-        let mut any_nonzero_out = false;
-        for (slot, &ei) in dst.iter_mut().zip(self.diag_exps.iter()) {
-            let val = scale_by_pow2_exp(*slot, ei.saturating_sub(rhs_shift));
-            if !val.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "EquilibratedCholesky::solve_into overflowed finite f64 range"
-                        .to_owned(),
-                });
-            }
-            if val != 0.0 {
-                any_nonzero_out = true;
-            }
-            *slot = val;
-        }
-        if had_nonzero && !any_nonzero_out {
-            return Err(Error::NumericalInstability {
-                detail: "EquilibratedCholesky::solve_into underflowed to zero".to_owned(),
-            });
-        }
-        Ok(())
+        self.solver().column(|i| b[i], out.as_mut_slice())
     }
 
     /// Solve $A X = B$ for multiple RHS columns across extreme scales.
@@ -1188,7 +1166,8 @@ impl EquilibratedCholesky {
     ///
     /// Returns [`Error::DimensionMismatch`] if `b.nrows() != self.dim()`,
     /// [`Error::NonFiniteInput`] if `b` has non-finite entries, or
-    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation
+    /// or range failure.
     pub fn solve_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
         let n = self.dim();
         if b.nrows() != n {
@@ -1212,11 +1191,11 @@ impl EquilibratedCholesky {
     ///
     /// Returns [`Error::DimensionMismatch`] on incompatible shapes, [`Error::NonFiniteInput`] if
     /// `b` has non-finite entries, or [`Error::AllocationFailed`] /
-    /// [`Error::NumericalInstability`] on workspace or overflow failure.
+    /// [`Error::NumericalInstability`] on workspace, scaling or range failure.
     pub fn solve_mat_into<'exec>(
         &self,
         b: MatRef<'_, f64>,
-        mut out: MatMut<'_, f64>,
+        out: MatMut<'_, f64>,
         par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
@@ -1249,114 +1228,7 @@ impl EquilibratedCholesky {
             return Ok(());
         }
 
-        // Compute global exponent spread across all nonzero entries of `D * B`.
-        let mut global_min_exp = i32::MAX;
-        let mut global_max_exp = i32::MIN;
-        for col in 0..nrhs {
-            for (i, &ei) in self.diag_exps.iter().enumerate() {
-                let ab = b[(i, col)].abs();
-                if ab > 0.0 {
-                    let e = ilog2_floor_pos(ab).saturating_add(ei);
-                    global_min_exp = global_min_exp.min(e);
-                    global_max_exp = global_max_exp.max(e);
-                }
-            }
-        }
-        if global_max_exp == i32::MIN {
-            out.fill(0.0);
-            return Ok(());
-        }
-
-        // Fast BLAS-3 path when all nonzero `D * B` entries fit within an 800-bit centered window.
-        if i64::from(global_max_exp) - i64::from(global_min_exp) <= 800 {
-            let rhs_shift = centered_rhs_shift(global_min_exp, global_max_exp);
-            for col in 0..nrhs {
-                for (i, &ei) in self.diag_exps.iter().enumerate() {
-                    out[(i, col)] = scale_by_pow2_exp(b[(i, col)], ei.saturating_add(rhs_shift));
-                }
-            }
-            trsm_lower_left_in_place(self.chol_c.lower_factor(), out.reborrow_mut(), par, ws)?;
-            trsm_lower_t_left_in_place(self.chol_c.lower_factor(), out.reborrow_mut(), par, ws)?;
-            for col in 0..nrhs {
-                let mut had_nonzero = false;
-                let mut any_nonzero_out = false;
-                for (i, &ei) in self.diag_exps.iter().enumerate() {
-                    let pre = out[(i, col)];
-                    if pre != 0.0 {
-                        had_nonzero = true;
-                    }
-                    let val = scale_by_pow2_exp(pre, ei.saturating_sub(rhs_shift));
-                    if !val.is_finite() {
-                        return Err(Error::NumericalInstability {
-                            detail:
-                                "EquilibratedCholesky::solve_mat_into overflowed finite f64 range"
-                                    .to_owned(),
-                        });
-                    }
-                    if val != 0.0 {
-                        any_nonzero_out = true;
-                    }
-                    out[(i, col)] = val;
-                }
-                if had_nonzero && !any_nonzero_out {
-                    return Err(Error::NumericalInstability {
-                        detail: "EquilibratedCholesky::solve_mat_into underflowed to zero"
-                            .to_owned(),
-                    });
-                }
-            }
-            return Ok(());
-        }
-
-        // Extreme scale disparity: center-shift each column independently inside Workspace.
-        let bytes = Workspace::bytes_for::<f64>(n)?;
-        let frame = ws.try_scope(bytes)?;
-        let (col_buf, _) = frame.try_alloc::<f64>(n)?;
-        for col in 0..nrhs {
-            let mut col_min = i32::MAX;
-            let mut col_max = i32::MIN;
-            for (i, &ei) in self.diag_exps.iter().enumerate() {
-                let ab = b[(i, col)].abs();
-                if ab > 0.0 {
-                    let e = ilog2_floor_pos(ab).saturating_add(ei);
-                    col_min = col_min.min(e);
-                    col_max = col_max.max(e);
-                }
-            }
-            if col_max == i32::MIN {
-                for i in 0..n {
-                    out[(i, col)] = 0.0;
-                }
-                continue;
-            }
-            let rhs_shift = centered_rhs_shift(col_min, col_max);
-            for (i, &ei) in self.diag_exps.iter().enumerate() {
-                col_buf[i] = scale_by_pow2_exp(b[(i, col)], ei.saturating_add(rhs_shift));
-            }
-            trsv_lower_in_place(self.chol_c.lower_factor(), col_buf)?;
-            trsv_lower_t_in_place(self.chol_c.lower_factor(), col_buf)?;
-            let had_nonzero = col_buf.iter().any(|&v| v != 0.0);
-            let mut any_nonzero_out = false;
-            for (i, &ei) in self.diag_exps.iter().enumerate() {
-                let val = scale_by_pow2_exp(col_buf[i], ei.saturating_sub(rhs_shift));
-                if !val.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "EquilibratedCholesky::solve_mat_into overflowed finite f64 range"
-                            .to_owned(),
-                    });
-                }
-                if val != 0.0 {
-                    any_nonzero_out = true;
-                }
-                out[(i, col)] = val;
-            }
-            if had_nonzero && !any_nonzero_out {
-                return Err(Error::NumericalInstability {
-                    detail: "EquilibratedCholesky::solve_mat_into underflowed to zero".to_owned(),
-                });
-            }
-        }
-        Ok(())
+        self.solver().matrix(b, out, par, ws)
     }
 
     /// Exact exponent-compensated log-determinant
@@ -1376,41 +1248,17 @@ impl EquilibratedCholesky {
         2.0 * acc.finalize()
     }
 
-    /// Compute the exact bitwise-symmetric inverse $A^{-1} = D C^{-1} D$.
+    /// Compute the bitwise-symmetric inverse $A^{-1} = D C^{-1} D$.
     ///
     /// Guarantees `inv[(i, j)].to_bits() == inv[(j, i)].to_bits()` for all `(i, j)`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::AllocationFailed`] on allocation failure or
-    /// [`Error::NumericalInstability`] if unscaling overflows `f64::MAX`.
+    /// [`Error::NumericalInstability`] on overflow, loss of an entire inverse column,
+    /// or a nonpositive inverse diagonal.
     pub fn inverse(&self) -> Result<Mat<f64>> {
-        let n = self.dim();
-        let mut inv = self.chol_c.inverse()?;
-        for j in 0..n {
-            let ej = self.diag_exps[j];
-            let diag = scale_by_pow2_exp(inv[(j, j)], ej + ej);
-            if !diag.is_finite() || diag <= 0.0 {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "EquilibratedCholesky::inverse diagonal {j} overflowed or underflowed to non-positive"
-                    ),
-                });
-            }
-            inv[(j, j)] = diag;
-            for i in (j + 1)..n {
-                let v = scale_by_pow2_exp(inv[(i, j)], self.diag_exps[i] + ej);
-                if !v.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "EquilibratedCholesky::inverse overflowed finite f64 range"
-                            .to_owned(),
-                    });
-                }
-                inv[(i, j)] = v;
-                inv[(j, i)] = v;
-            }
-        }
-        Ok(inv)
+        self.solver().inverse()
     }
 }
 

@@ -218,6 +218,30 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     let lu_owned = Lu::factor_with_par(lu_src.as_ref(), Par::Seq).unwrap();
     let eq_lu = EquilibratedLu::factor(lu_src.as_ref()).unwrap();
 
+    // Both stack and factor-owned buffers must be allocation free.
+    let big_coupled = Mat::from_fn(129, 129, |i, j| match (i, j) {
+        (1, 2) | (2, 1) => 0.5,
+        (2, 2) => 1.25,
+        _ if i == j => 1.,
+        _ => 0.,
+    });
+    let big_chol = EquilibratedCholesky::factor(big_coupled.as_ref()).unwrap();
+    let big_lu = EquilibratedLu::factor(big_coupled.as_ref()).unwrap();
+    let big_rhs = Col::from_fn(129, |i| {
+        if i == 0 {
+            f64::MAX
+        } else {
+            f64::from_bits(i as u64)
+        }
+    });
+    let mut big_out = Col::zeros(129);
+    let unit = Mat::from_row_major_slice(&[1., 0., 0., 0., 1., 0.5, 0., 0.5, 1.25], 3, 3).unwrap();
+    let unit_chol = EquilibratedCholesky::factor(unit.as_ref()).unwrap();
+    let unit_lu = EquilibratedLu::factor(unit.as_ref()).unwrap();
+    let wide_rhs =
+        Mat::from_row_major_slice(&[f64::MAX, 0., f64::from_bits(1), 0., 0., 0.], 3, 2).unwrap();
+    let mut wide_out = Mat::<f64>::zeros(3, 2);
+
     // 3. SmallQr design matrix (30 x 5) and RHS.
     let m_qr = 30;
     let p_qr = 5;
@@ -358,6 +382,23 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
             .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
             .unwrap();
         acc += sol_blk[2];
+        big_chol
+            .solve_into(big_rhs.as_ref(), big_out.as_mut())
+            .unwrap();
+        assert_eq!(big_out[128], big_rhs[128]);
+        big_lu
+            .solve_into(big_rhs.as_ref(), big_out.as_mut())
+            .unwrap();
+        assert_eq!(big_out[128], big_rhs[128]);
+        unit_chol
+            .solve_mat_into(wide_rhs.as_ref(), wide_out.as_mut(), Par::Seq, ws)
+            .unwrap();
+        assert_eq!(wide_out[(1, 0)].to_bits(), 1);
+        wide_out.as_mut().fill(f64::NAN);
+        unit_lu
+            .solve_mat_into(wide_rhs.as_ref(), wide_out.as_mut(), Par::Seq, ws)
+            .unwrap();
+        assert_eq!(wide_out[(1, 0)].to_bits(), 1);
 
         // Blocked LU factorization, solve_with_factor_into and owned solves.
         lu_work.as_mut().copy_from(lu_src.as_ref()).unwrap();

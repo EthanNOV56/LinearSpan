@@ -1,0 +1,436 @@
+//! Regressions for the row and column exponents used by equilibrated solves.
+
+use linearspan_blas::gemm;
+use linearspan_core::{Col, Error, Mat, Par, Workspace};
+use linearspan_dense::{CholeskyJitterPolicy, EquilibratedCholesky, EquilibratedLu};
+
+#[test]
+fn one_rhs_can_span_the_full_binary64_range() {
+    let tiny = f64::from_bits(1);
+    let cases = [
+        ([1., 1.], [1e300, -1e-300]),
+        ([1., 1.], [f64::MAX, tiny]),
+        ([1., 1.], [f64::MIN_POSITIVE.next_up(), -f64::MAX]),
+        ([16., 0.0625], [f64::MAX, -3. * tiny]),
+        ([4., 0.25], [f64::MAX, 9. * tiny]),
+    ];
+    let mut ws = Workspace::new();
+    for (d, rhs) in cases {
+        let a = Mat::from_fn(2, 2, |i, j| if i == j { d[i] } else { 0. });
+        let b = Col::from_slice(&rhs);
+        let expected = [b[0] / d[0], b[1] / d[1]];
+        let chol = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+        let lu = EquilibratedLu::factor(a.as_ref()).unwrap();
+        for x in [
+            chol.solve(b.as_ref()).unwrap(),
+            lu.solve(b.as_ref()).unwrap(),
+        ] {
+            assert_eq!(x.as_slice(), &expected);
+        }
+        let block = Mat::from_fn_row_major(2, 3, |i, j| [b[i], 0., -b[i]][j]);
+        let mut out = Mat::from_fn_row_major(2, 3, |_, _| f64::NAN);
+        for x in [
+            chol.solve_mat(block.as_ref()).unwrap(),
+            lu.solve_mat(block.as_ref()).unwrap(),
+        ] {
+            for i in 0..2 {
+                assert_eq!(x[(i, 0)], expected[i]);
+                assert_eq!(x[(i, 1)], 0.);
+                assert_eq!(x[(i, 2)], -expected[i]);
+            }
+        }
+        chol.solve_mat_into(block.as_ref(), out.as_mut(), Par::Seq, &mut ws)
+            .unwrap();
+        for i in 0..2 {
+            assert_eq!(out[(i, 2)], -expected[i]);
+        }
+        out.as_mut().fill(f64::NAN);
+        lu.solve_mat_into(block.as_ref(), out.as_mut(), Par::Seq, &mut ws)
+            .unwrap();
+        for i in 0..2 {
+            assert_eq!(out[(i, 0)], expected[i]);
+        }
+    }
+}
+
+#[test]
+fn use_the_available_exponent_before_two_triangular_divisions() {
+    let tiny = f64::from_bits(1);
+    let a = Mat::from_row_major_slice(&[0.5, 0., 0., 2.], 2, 2).unwrap();
+    let b = Col::from_slice(&[f64::MAX / 2., 2. * tiny]);
+    let chol = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+    let x = chol.solve(b.as_ref()).unwrap();
+    assert!((x[0] / f64::MAX - 1.).abs() < 2. * f64::EPSILON);
+    assert_eq!(x[1], tiny);
+}
+
+#[test]
+fn scaling_preserves_the_lowest_set_bit_before_lu_pivoting() {
+    // After row scaling the second entry has the smallest magnitude, but
+    // the third entry's odd significand sets the tightest bound.
+    let tiny = f64::from_bits(1);
+    let rhs = [f64::MAX, 4. * tiny, 9. * tiny];
+    let a = Mat::from_row_major_slice(&[0., 2., 0., 0., 0., 0.5, 1., 0., 0.], 3, 3).unwrap();
+    let eq = EquilibratedLu::factor(a.as_ref()).unwrap();
+    let x = eq.solve(Col::from_slice(&rhs).as_ref()).unwrap();
+    assert_eq!(x.as_slice(), &[9. * tiny, f64::MAX / 2., 8. * tiny]);
+}
+
+#[test]
+fn no_common_shift_still_permits_a_solution() {
+    let s = f64::from_bits(1);
+    // The odd entries cannot both survive row scaling under any common shift.
+    // The last component may underflow at the final rounding.
+    let d = [1., 4., 4., 4.];
+    let a = Mat::from_fn(4, 4, |i, j| if i == j { d[i] } else { 0. });
+    let b = Col::from_slice(&[f64::MAX, 4. * s, 9. * s, s]);
+    let block = Mat::from_fn(4, 2, |i, _| b[i]);
+    let chol = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+    let lu = EquilibratedLu::factor(a.as_ref()).unwrap();
+    let answer = [f64::MAX, s, 2. * s, 0.];
+    for solve in [chol.solve(b.as_ref()), lu.solve(b.as_ref())] {
+        assert_eq!(solve.unwrap().as_slice(), &answer);
+    }
+    for solve in [chol.solve_mat(block.as_ref()), lu.solve_mat(block.as_ref())] {
+        let x = solve.unwrap();
+        for i in 0..4 {
+            assert_eq!(x[(i, 1)], answer[i]);
+        }
+    }
+}
+
+#[test]
+fn keep_intermediate_exponents_through_both_triangular_solves() {
+    let s = f64::from_bits(1);
+    let h = f64::MAX;
+    let t = f64::MIN_POSITIVE * 0.5;
+    // The equilibrated solution contains s/2. Column scaling restores it
+    // to 2^-52. In the second system forward elimination forms -2*MAX.
+    for (a, b, x) in [
+        (
+            [1., 0., 0., 0., 1., t, 0., 1., -t],
+            [h, s, 0.],
+            [h, 0., f64::EPSILON],
+        ),
+        (
+            [1., 1., 0., 1., -1., 0., 0., 0., 1.],
+            [h, -h, s],
+            [0., h, s],
+        ),
+        // The tiny coupling must survive even with a single active RHS row.
+        (
+            [1., 0., 0., 0., 1., 0., s, 1., t],
+            [1.5, 0., 0.],
+            [1.5, 0., -3. * f64::EPSILON],
+        ),
+        // In this connected system the two large terms cancel exactly.
+        (
+            [1., 0., 0., 0., 1., 0., 1., -1., t],
+            [h, h, s],
+            [h, h, 2. * f64::EPSILON],
+        ),
+    ] {
+        let a = Mat::from_row_major_slice(&a, 3, 3).unwrap();
+        let lu = EquilibratedLu::factor(a.as_ref()).unwrap();
+        let col = Col::from_slice(&b);
+        let block = Mat::from_fn_row_major(3, 3, |i, j| [b[i], 0., -b[i]][j]);
+        assert_eq!(lu.solve(col.as_ref()).unwrap().as_slice(), &x);
+        let mut out = Mat::from_fn_row_major(3, 3, |_, _| f64::NAN);
+        lu.solve_mat_into(
+            block.as_ref(),
+            out.as_mut(),
+            Par::Seq,
+            &mut Workspace::new(),
+        )
+        .unwrap();
+        for i in 0..3 {
+            assert_eq!(out[(i, 0)], x[i]);
+            assert_eq!(out[(i, 1)], 0.);
+            assert_eq!(out[(i, 2)], -x[i]);
+        }
+    }
+    let d = 0.75 * 2_f64.powi(-50);
+    let a = Mat::from_row_major_slice(&[1., 0., 0., d], 2, 2).unwrap();
+    let b = Col::from_slice(&[h, s]);
+    let chol = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+    let x = chol.solve(b.as_ref()).unwrap();
+    assert_eq!(x[0], h);
+    assert!(x[1].to_bits().abs_diff((s / d).to_bits()) <= 2);
+}
+
+#[test]
+fn equilibration_must_preserve_off_diagonal_bits() {
+    // The first row will be divided by 2^1020. The exact solution to
+    // A x = (0, 2^1020) is (-t, 2^1020), however small t is.
+    let big = 2_f64.powi(1020);
+    let edge = 2_f64.powi(-54);
+    let a = Mat::from_row_major_slice(&[big, edge, 0., 1.], 2, 2).unwrap();
+    let b = Mat::from_row_major_slice(&[0., big], 2, 1).unwrap();
+    let x = EquilibratedLu::factor(a.as_ref())
+        .unwrap()
+        .solve_mat(b.as_ref())
+        .unwrap();
+    assert_eq!(x[(0, 0)], -edge);
+    assert_eq!(x[(1, 0)], big);
+    let check = gemm(a.as_ref(), x.as_ref(), Par::Seq).unwrap();
+    assert_eq!(check[(0, 0)], 0.);
+    assert_eq!(check[(1, 0)], big);
+
+    for t in [f64::from_bits(1), 2_f64.powi(-200), edge.next_up()] {
+        let a = Mat::from_row_major_slice(&[big, t, 0., 1.], 2, 2).unwrap();
+        assert!(matches!(
+            EquilibratedLu::factor(a.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+}
+
+#[test]
+fn rounding_up_to_the_smallest_normal_is_also_lossy() {
+    // Halfway between the largest subnormal and the smallest normal.
+    let off = (2. * f64::MIN_POSITIVE).next_down();
+    assert_eq!(0.5 * off, f64::MIN_POSITIVE);
+    let a = Mat::from_row_major_slice(&[2., off, 0., 1.], 2, 2).unwrap();
+    assert!(matches!(
+        EquilibratedLu::factor(a.as_ref()),
+        Err(Error::NumericalInstability { .. })
+    ));
+    let a = Mat::from_row_major_slice(&[4., off, off, 1.], 2, 2).unwrap();
+    assert!(matches!(
+        EquilibratedCholesky::factor(a.as_ref()),
+        Err(Error::NumericalInstability { .. })
+    ));
+}
+
+#[test]
+fn check_magnitudes_in_both_triangular_passes() {
+    // Centering moves the first RHS entry to one. No individual factor
+    // is extreme, but the eleventh product falls below 2^-1074.
+    for upper in [false, true] {
+        let n = 12;
+        let t = 2_f64.powi(-100);
+        let a = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                1.
+            } else if if upper { j == i + 1 } else { i == j + 1 } {
+                t
+            } else {
+                0.
+            }
+        });
+        let start = if upper { n - 1 } else { 0 };
+        let b = Col::from_fn(n, |i| if i == start { 2_f64.powi(1023) } else { 0. });
+        let block = Mat::from_fn_row_major(n, 2, |i, j| [b[i], -b[i]][j]);
+        let lu = EquilibratedLu::factor(a.as_ref()).unwrap();
+        let x = lu.solve(b.as_ref()).unwrap();
+        let y = lu.solve_mat(block.as_ref()).unwrap();
+        let end = n - 1 - start;
+        assert_eq!(x[end], -2_f64.powi(-77));
+        assert_eq!(y[(end, 0)], x[end]);
+        assert_eq!(y[(end, 1)], -x[end]);
+    }
+}
+
+#[test]
+fn later_updates_can_hide_an_earlier_loss_in_only_one_column() {
+    let n = 13;
+    let q = 2_f64.powi(-100);
+    let h = 2_f64.powi(1023);
+    // L has a chain of eleven small multipliers. U's final column
+    // hides all the small intermediate entries except the one already
+    // rounded to zero. Checking only the backward result cannot recover it.
+    let a = Mat::from_fn(n, n, |i, j| match (i, j) {
+        (11, 12) => q,
+        (_, 12) => 1.,
+        _ if i == j => 1.,
+        _ if i == j + 1 && i < 12 => q,
+        _ => 0.,
+    });
+    let f = EquilibratedLu::factor(a.as_ref()).unwrap();
+    let b = Mat::from_fn_row_major(n, 4, |i, j| match (j, i) {
+        (0, 12) => h,
+        (1, 0 | 12) => h,
+        (3, 12) => -h,
+        _ => 0.,
+    });
+    let mut x = Mat::from_fn_row_major(n, 4, |_, _| f64::NAN);
+    f.solve_mat_into(b.as_ref(), x.as_mut(), Par::Seq, &mut Workspace::new())
+        .unwrap();
+    assert_eq!(x[(11, 1)], -2_f64.powi(-77));
+    for j in 0..4 {
+        let rhs = Col::from_fn(n, |i| b[(i, j)]);
+        let v = f.solve(rhs.as_ref()).unwrap();
+        for i in 0..n {
+            assert_eq!(x[(i, j)], v[i]);
+        }
+    }
+}
+
+#[test]
+fn diagonal_solve_and_inverse_use_the_original_divisor() {
+    let s = f64::from_bits(1);
+    for d in [0.5, 0.5037841796875, 0.75, 1.5, f64::MAX] {
+        let a = Mat::from_row_major_slice(&[d, f64::NAN, -0., 1.], 2, 2).unwrap();
+        let chol = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+        let lu_matrix = Mat::from_row_major_slice(&[d, 0., -0., 1.], 2, 2).unwrap();
+        let lu = EquilibratedLu::factor(lu_matrix.as_ref()).unwrap();
+        let b = Col::from_slice(&[f64::MAX * d.min(1.), s]);
+        let block = Mat::from_fn_row_major(2, 2, |i, j| [b[i], -b[i]][j]);
+        for x in [chol.solve(b.as_ref()), lu.solve(b.as_ref())] {
+            assert_eq!(x.unwrap()[0], b[0] / d);
+        }
+        for x in [chol.solve_mat(block.as_ref()), lu.solve_mat(block.as_ref())] {
+            assert_eq!(x.unwrap()[(0, 1)], -b[0] / d);
+        }
+        for inv in [chol.inverse(), lu.inverse()] {
+            let x = inv.unwrap();
+            assert_eq!(x[(0, 0)], 1. / d);
+            assert_eq!(x[(0, 1)].to_bits(), x[(1, 0)].to_bits());
+        }
+        if d < 1. {
+            let overflow = Col::from_slice(&[b[0].next_up(), s]);
+            for x in [chol.solve(overflow.as_ref()), lu.solve(overflow.as_ref())] {
+                assert!(matches!(x, Err(Error::NumericalInstability { .. })));
+            }
+        }
+    }
+    // Adding jitter changes the divisors. A zero on the original diagonal
+    // must never enter the direct solve.
+    let a = Mat::from_row_major_slice(&[1., f64::NAN, 0., 0.], 2, 2).unwrap();
+    let f = EquilibratedCholesky::factor_with_policy(
+        a.as_ref(),
+        CholeskyJitterPolicy::AdaptiveRelative {
+            initial_jitter: 0.25,
+            growth: 2.,
+            max_retries: 2,
+        },
+    )
+    .unwrap();
+    let b = Col::from_slice(&[0., 1.]);
+    assert_eq!(f.applied_jitter(), 0.25);
+    assert_eq!(f.solve(b.as_ref()).unwrap()[1], 4.);
+    assert_eq!(f.inverse().unwrap()[(1, 1)], 4.);
+}
+
+#[test]
+fn invert_a_chain_whose_intermediate_product_underflows() {
+    // The first inverse column ends at (-2^-k)^(n-1) * 2^(2r).
+    // The product alone would round to zero. For the SPD chain the
+    // relative correction is O(n * 2^(-2k)), below half an ulp here.
+    for (k, n, r) in [(300, 5, 500), (200, 7, 500), (120, 11, 400), (35, 32, 80)] {
+        let t = 2_f64.powi(-k);
+        let first = Col::from_fn(n, |i| f64::from(i == 0));
+        let sign = if n % 2 == 1 { 1. } else { -1. };
+        let expected = sign * 2_f64.powi(2 * r - (n as i32 - 1) * k);
+        let lower = Mat::from_fn(n, n, |i, j| match (i, j) {
+            (0, 0) => 2_f64.powi(-2 * r),
+            _ if i == j => 1.,
+            _ if i == j + 1 => t,
+            _ => 0.,
+        });
+        let lu = EquilibratedLu::factor(lower.as_ref()).unwrap();
+        let inv = lu.inverse().unwrap();
+        let x = lu.solve(first.as_ref()).unwrap();
+        assert_eq!(inv[(n - 1, 0)], expected);
+        for i in 0..n {
+            assert_eq!(inv[(i, 0)], x[i]);
+        }
+
+        let e = |i: usize| if i == 0 || i + 1 == n { -r } else { 0 };
+        let spd = Mat::from_fn_row_major(n, n, |i, j| match i.abs_diff(j) {
+            0 => 2_f64.powi(2 * e(i)),
+            1 => 2_f64.powi(e(i) + e(j) - k),
+            _ => 0.,
+        });
+        let chol = EquilibratedCholesky::factor(spd.as_ref()).unwrap();
+        let inv = chol.inverse().unwrap();
+        let x = chol.solve(first.as_ref()).unwrap();
+        assert_eq!(inv[(n - 1, 0)], expected);
+        for i in 0..n {
+            assert_eq!(inv[(i, 0)], x[i]);
+            for j in 0..i {
+                assert_eq!(inv[(i, j)].to_bits(), inv[(j, i)].to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn lu_inverse_applies_the_row_permutation_before_unscaling() {
+    // A three-cycle distinguishes P from its transpose.
+    let a = Mat::from_row_major_slice(&[0., 8., 2., 0., 0., 0.125, 32., 4., 0.], 3, 3).unwrap();
+    let lu = EquilibratedLu::factor(a.as_ref()).unwrap();
+    assert_eq!(lu.equilibrated_factor().row_permutation(), &[2, 0, 1]);
+    let inv = lu.inverse().unwrap();
+    let product = gemm(a.as_ref(), inv.as_ref(), Par::Seq).unwrap();
+    for j in 0..3 {
+        let b = Col::from_fn(3, |i| f64::from(i == j));
+        let x = lu.solve(b.as_ref()).unwrap();
+        for i in 0..3 {
+            assert_eq!(product[(i, j)], b[i]);
+            assert_eq!(inv[(i, j)], x[i]);
+        }
+    }
+}
+
+#[test]
+fn keep_the_rhs_until_large_terms_cancel_after_a_pivot() {
+    // A common exponent can represent all entries exactly, but applying
+    // the two updates separately can turn (t - h) + h into zero.
+    let t = 2_f64.powi(-20);
+    let a = Mat::from_row_major_slice(&[0., 1., 0., 1., 0., 0., 1., -1., t], 3, 3).unwrap();
+    let lu = EquilibratedLu::factor(a.as_ref()).unwrap();
+    for exponent in [32, 33, 34, 301, 1023] {
+        let h = 2_f64.powi(exponent);
+        let b = Col::from_slice(&[h, h, t]);
+        assert_eq!(lu.solve(b.as_ref()).unwrap().as_slice(), &[h, h, 1.]);
+        let block = Mat::from_fn_row_major(3, 3, |i, j| [b[i], 0., -b[i]][j]);
+        let x = lu.solve_mat(block.as_ref()).unwrap();
+        for j in 0..3 {
+            assert_eq!(x[(2, j)], [1., 0., -1.][j]);
+        }
+    }
+}
+
+#[test]
+fn shared_factors_can_retry_wide_solves_after_overflow() {
+    let n = 129;
+    let a = Mat::from_fn(n, n, |i, j| match (i, j) {
+        (1, 2) | (2, 1) => 0.5,
+        (2, 2) => 1.25,
+        _ if i == j => 1.,
+        _ => 0.,
+    });
+    let chol = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+    let lu = EquilibratedLu::factor(a.as_ref()).unwrap();
+    let bad = Col::from_fn(n, |i| match i {
+        0 => f64::from_bits(1),
+        1 => f64::MAX,
+        2 => -f64::MAX,
+        _ => 0.,
+    });
+    for failed in [chol.solve(bad.as_ref()), lu.solve(bad.as_ref())] {
+        assert!(matches!(failed, Err(Error::NumericalInstability { .. })));
+    }
+    // Concurrent solves reuse one scratch vector per factor. Distinct
+    // right-hand sides must never see another caller's partial solution.
+    let run = |scale: f64| {
+        let b = Col::from_fn(n, |i| match i {
+            0 => f64::MAX,
+            1 => scale,
+            2 => scale * 0.5,
+            _ => 0.,
+        });
+        for x in [chol.solve(b.as_ref()), lu.solve(b.as_ref())] {
+            let x = x.unwrap();
+            assert_eq!(x[0], f64::MAX);
+            assert_eq!(x[1], scale);
+            assert!(x.as_slice()[2..].iter().all(|&v| v == 0.));
+        }
+    };
+    std::thread::scope(|scope| {
+        for scale in [2_f64.powi(-900), -1., f64::MIN_POSITIVE, 0.25] {
+            scope.spawn(move || run(scale));
+        }
+    });
+}

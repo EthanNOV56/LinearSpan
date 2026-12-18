@@ -1,15 +1,14 @@
 //! Reusable weighted projections for `alfars-expr` cross-sectional neutralization
 //! (`FwlRowBasis` and `cs_neutralize_f64`, dense specification §1.3).
 
-use std::sync::Mutex;
-
 use crate::qr_small::validate_tolerance;
-use crate::reuse::{reserve, resize};
-use crate::{ilog2_floor_pos, scale_by_pow2_exp};
+use crate::reuse::reserve;
+use crate::scale_by_pow2_exp;
+use crate::scaled::{Expansion, Scaled, ScaledScratch, sum_products, with_scaled};
 use linearspan_blas::{axpy, blas1::with_fma, dot};
 use linearspan_core::{
-    Col, Error, ExactAccumulator, Mat, MatRef, Result, exact_pow2_scale, l2_norm, two_prod,
-    validate_finite_mat_named, validate_finite_slice_named, validate_non_empty_mat,
+    Col, Error, Mat, MatRef, Result, exact_pow2_scale, l2_norm, validate_finite_mat_named,
+    validate_finite_slice_named, validate_non_empty_mat,
 };
 
 // The ordinary path only sees finite nonzero entries in [2^-128, 2^49).
@@ -33,30 +32,9 @@ fn outside(x: &[f64]) -> bool {
     x.iter().fold(false, |any, &v| any | needs_scaling(v))
 }
 
-// In the exceptional path a nonzero value is mantissa * 2^exp, 1 <= |mantissa| < 2.
-// In particular neither weighted norms nor projection coefficients have to fit in f64.
-#[derive(Clone, Copy, Debug, Default)]
-struct Scaled {
-    mant: f64,
-    exp: i32,
-}
-
 impl Scaled {
-    const ZERO: Self = Self { mant: 0.0, exp: 0 };
-
-    fn new(value: f64, exp: i32) -> Self {
-        if value == 0.0 {
-            return Self::ZERO;
-        }
-        let shift = ilog2_floor_pos(value);
-        Self {
-            mant: scale_by_pow2_exp(value, -shift),
-            exp: exp + shift,
-        }
-    }
-
     fn checked(self) -> Result<f64> {
-        let value = scale_by_pow2_exp(self.mant, self.exp);
+        let value = self.restore(0);
         if !value.is_finite() || (value == 0.0 && self.mant != 0.0) {
             return Err(Error::NumericalInstability {
                 detail: "weighted MGS component is outside the representable range".to_owned(),
@@ -68,13 +46,9 @@ impl Scaled {
     fn sqrt(self) -> Self {
         let odd = self.exp.rem_euclid(2);
         Self::new(
-            scale_by_pow2_exp(self.mant, odd).sqrt(),
+            scale_by_pow2_exp(self.mant, odd as i32).sqrt(),
             self.exp.div_euclid(2),
         )
-    }
-
-    fn div(self, b: Self) -> Self {
-        Self::new(self.mant / b.mant, self.exp - b.exp)
     }
 
     fn below_cutoff(self, tol: f64, original: Self) -> bool {
@@ -84,83 +58,6 @@ impl Scaled {
         let t = Self::new(tol, 0);
         let cutoff = Self::new(t.mant * original.mant, t.exp + original.exp);
         tol > 0.0 && (self.exp, self.mant) <= (cutoff.exp, cutoff.mant)
-    }
-}
-
-impl From<f64> for Scaled {
-    fn from(x: f64) -> Self {
-        Self::new(x, 0)
-    }
-}
-
-// Each exact three-factor term has at most 159 significant bits. A window
-// with top exponent 832 and width 1408 leaves the least bit at -732 or above,
-// and even a 64-bit slice sum below 2^900. After cancellation an omitted
-// tail can matter only if |sum| < 2^-448 (all omitted terms sum to < 2^-509).
-// In that case move the exact remainder into the next window, including
-// every bit lost by rounding the partial sum.
-fn sum_products(
-    terms: impl Iterator<Item = [Scaled; 3]> + Clone,
-    mut expansion: Option<&mut Expansion>,
-) -> Scaled {
-    let terms = terms.filter_map(|[w, x, y]| {
-        if w.mant == 0.0 || x.mant == 0.0 || y.mant == 0.0 {
-            None
-        } else {
-            Some((w.exp + x.exp + y.exp, w.mant, x.mant, y.mant))
-        }
-    });
-    let Some(mut top) = terms.clone().map(|p| p.0).max() else {
-        return Scaled::ZERO;
-    };
-    let mut sum = ExactAccumulator::new();
-    let mut estimate = None;
-    loop {
-        let mut omitted = false;
-        for (e, w, x, y) in terms.clone() {
-            if e > top {
-                continue;
-            }
-            if e <= top - 1408 {
-                omitted = true;
-                continue;
-            }
-            let (xy, xy_err) = two_prod(x, y);
-            let w_scaled = scale_by_pow2_exp(w, e - top + 832);
-            for part in [xy, xy_err] {
-                let (hi, lo) = two_prod(part, w_scaled);
-                sum.add(hi);
-                sum.add(lo);
-            }
-        }
-        let mut total = sum.finalize();
-        if !omitted || total.abs() >= crate::pow2_f64(-448) {
-            let answer = *estimate.get_or_insert_with(|| Scaled::new(total, top - 832));
-            let Some(out) = expansion.as_deref_mut() else {
-                return answer;
-            };
-            while total != 0.0 {
-                if let Some(next) = out.parts.get_mut(out.len) {
-                    *next = Scaled::new(total, top - 832);
-                }
-                out.len += 1;
-                sum.add(-total);
-                total = sum.finalize();
-            }
-            if !omitted {
-                return answer;
-            }
-            top -= 1408;
-            continue;
-        }
-        let mut carry = ExactAccumulator::new();
-        while total != 0.0 {
-            carry.add(scale_by_pow2_exp(total, 1408));
-            sum.add(-total);
-            total = sum.finalize();
-        }
-        sum = carry;
-        top -= 1408;
     }
 }
 
@@ -177,15 +74,6 @@ fn wide_dot<T: Into<Scaled> + Copy, U: Into<Scaled> + Copy>(
             .map(|(i, (&xi, &yi))| [weights.map_or(1.0, |w| w[i]).into(), xi.into(), yi.into()]),
         expansion,
     )
-}
-
-// Retain the exact dot products as sums of binary64 terms. Four rounded
-// operands can cancel by thousands of bits even with an exactly rounded
-// coefficient. Each 1408-bit window yields at most 32 nonoverlapping terms,
-// so 160 terms cover the entire 6292-bit span of three binary64 operands.
-struct Expansion {
-    parts: [Scaled; 160],
-    len: usize,
 }
 
 impl Expansion {
@@ -252,47 +140,11 @@ fn wide_build(
     Ok(true)
 }
 
-const LOCAL: usize = 128;
-
-// Scratch contents belong to the previous caller. Never print or clone them.
-struct ProjectionScratch {
-    rows: usize,
-    values: Mutex<Vec<Scaled>>,
-}
-
-impl ProjectionScratch {
-    fn new(rows: usize) -> Result<Self> {
-        let mut values = Vec::new();
-        resize(&mut values, rows, Scaled::ZERO)?;
-        Ok(Self {
-            rows,
-            values: Mutex::new(values),
-        })
-    }
-}
-
-impl Clone for ProjectionScratch {
-    fn clone(&self) -> Self {
-        Self {
-            rows: self.rows,
-            values: Mutex::new(vec![Scaled::ZERO; self.rows]),
-        }
-    }
-}
-
-impl std::fmt::Debug for ProjectionScratch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProjectionScratch")
-            .field("rows", &self.rows)
-            .finish_non_exhaustive()
-    }
-}
-
 fn wide_project(
     w: Option<&[f64]>,
     q: &[f64],
     y: &mut [f64],
-    scratch: Option<&ProjectionScratch>,
+    scratch: Option<&ScaledScratch>,
 ) -> Result<()> {
     // For rank one, (I - P)^2 = I - P exactly. Reprojecting a rounded
     // intermediate would double some corrections on inactive observations.
@@ -300,37 +152,26 @@ fn wide_project(
         return project_one(w, q, y, Scaled::checked);
     }
     let m = y.len();
-    let mut local = [Scaled::ZERO; LOCAL];
-    let mut guard;
-    let v = if let Some(scratch) = scratch {
-        guard = scratch
-            .values
-            .lock()
-            .map_err(|_| Error::NumericalInstability {
-                detail: "weighted MGS projection scratch lock poisoned".to_owned(),
-            })?;
-        guard.as_mut_slice()
-    } else {
-        &mut local[..m]
-    };
-    for (dest, &yi) in v.iter_mut().zip(y.iter()) {
-        *dest = yi.into();
-    }
-    for _ in 0..2 {
-        for col in q.chunks_exact(m) {
-            project_one(w, col, v, Ok)?;
+    with_scaled(m, scratch, |v| {
+        for (dest, &yi) in v.iter_mut().zip(y.iter()) {
+            *dest = yi.into();
         }
-    }
-    // A basis spanning the support of W interpolates every active row.
-    let interpolated = w.filter(|w| w.iter().filter(|&&wi| wi > 0.0).count() == q.len() / m);
-    for (i, (yi, &vi)) in y.iter_mut().zip(v.iter()).enumerate() {
-        *yi = if interpolated.is_some_and(|w| w[i] > 0.0) {
-            0.0
-        } else {
-            vi.checked()?
-        };
-    }
-    Ok(())
+        for _ in 0..2 {
+            for col in q.chunks_exact(m) {
+                project_one(w, col, v, Ok)?;
+            }
+        }
+        // A basis spanning the support of W interpolates every active row.
+        let interpolated = w.filter(|w| w.iter().filter(|&&wi| wi > 0.0).count() == q.len() / m);
+        for (i, (yi, &vi)) in y.iter_mut().zip(v.iter()).enumerate() {
+            *yi = if interpolated.is_some_and(|w| w[i] > 0.0) {
+                0.0
+            } else {
+                vi.checked()?
+            };
+        }
+        Ok(())
+    })
 }
 
 // Compute (D*y_i - S*q_i) / D, with D = q^T W q and S = q^T W y.
@@ -586,7 +427,7 @@ pub struct WeightedMgsBasis {
     /// For rank one retain the original ray.
     /// Rounding a unit vector first can change the direction of the projection.
     direction: Option<Vec<f64>>,
-    scratch: Option<ProjectionScratch>,
+    scratch: Option<ScaledScratch>,
 }
 
 impl WeightedMgsBasis {
@@ -739,8 +580,8 @@ impl WeightedMgsBasis {
         } else {
             None
         };
-        let scratch = if m > LOCAL && rank > 1 && rank < m {
-            Some(ProjectionScratch::new(m)?)
+        let scratch = if rank > 1 && rank < m {
+            ScaledScratch::for_rows(m)?
         } else {
             None
         };

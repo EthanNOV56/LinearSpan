@@ -22,7 +22,8 @@ use linearspan_core::{
 };
 
 use crate::{
-    centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat,
+    equilibration::{Solve, SolveRange, scaling_lost_bits},
+    ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat,
 };
 
 mod update;
@@ -712,11 +713,19 @@ impl Lu {
 /// $A_{\text{eq}} = D_r A D_c$ with exact power-of-two diagonal matrices
 /// $D_r = \operatorname{diag}(2^{r_i})$ and $D_c = \operatorname{diag}(2^{c_j})$.
 ///
-/// Computes row and column scaling exponents purely in `i32` binary exponents before scaling any
-/// floating-point entry, avoiding both mantissa distortion and intermediate underflow/overflow
-/// across the entire finite `f64` range (`1e-308..1e308`).
+/// Each matrix entry is scaled once by the sum of its row and column
+/// exponents. Factorization returns [`Error::NumericalInstability`] if
+/// this would discard input bits. For a diagonal matrix, solves divide
+/// directly by the original diagonal.
+///
+/// When a common scale is insufficient, the solver tracks an exponent
+/// per row through both triangular solves. For more than 128 rows,
+/// factors that use triangular solves reserve 16 bytes per row for this
+/// fallback. Concurrent fallback solves on the same factor share a lock.
+/// Ordinary solves take no lock. Clones own independent storage.
 #[derive(Debug, Clone)]
 pub struct EquilibratedLu {
+    limits: SolveRange,
     lu_eq: Lu,
     row_exps: Vec<i32>,
     col_exps: Vec<i32>,
@@ -789,11 +798,13 @@ impl EquilibratedLu {
         }
 
         // Form A_eq = D_r * A * D_c with a single exact power-of-two scale per entry.
+        let mut diagonal = true;
         let mut a_eq = Mat::<f64>::try_zeros(n, n)?;
         for j in 0..n {
             let ce = col_exps[j];
             for (i, &re) in row_exps.iter().enumerate() {
-                let v = scale_by_pow2_exp(a[(i, j)], re.saturating_add(ce));
+                let shift = re + ce;
+                let v = scale_by_pow2_exp(a[(i, j)], shift);
                 if !v.is_finite() {
                     return Err(Error::NumericalInstability {
                         detail: format!(
@@ -801,12 +812,23 @@ impl EquilibratedLu {
                         ),
                     });
                 }
+                if scaling_lost_bits(a[(i, j)], v, shift) {
+                    return Err(Error::NumericalInstability {
+                        detail: format!("LU equilibration would discard input bits at ({i}, {j})"),
+                    });
+                }
+                diagonal &= i == j || v == 0.;
                 a_eq[(i, j)] = v;
             }
         }
 
         let lu_eq = Lu::factor_with_par(a_eq.as_ref(), par)?;
         Ok(Self {
+            limits: if diagonal {
+                SolveRange::diagonal(a)?
+            } else {
+                SolveRange::new(lu_eq.factors())?
+            },
             lu_eq,
             row_exps,
             col_exps,
@@ -841,6 +863,16 @@ impl EquilibratedLu {
         &self.lu_eq
     }
 
+    fn solver(&self) -> Solve<'_> {
+        Solve {
+            factor: self.lu_eq.factors(),
+            rows: &self.row_exps,
+            cols: &self.col_exps,
+            perm: Some(self.lu_eq.row_permutation()),
+            limits: &self.limits,
+        }
+    }
+
     /// Solve $A x = b$ for a single RHS column vector across extreme scales (`1e-308..1e308`).
     ///
     /// # Errors
@@ -853,8 +885,9 @@ impl EquilibratedLu {
         Ok(out)
     }
 
-    /// Solve $A x = b$ into `out` with strictly `0` heap allocations using exact power-of-two RHS
-    /// exponent shifting.
+    /// Solve $A x = b$ into `out` with no heap allocations on success.
+    /// A nonzero right-hand side whose entire solution rounds to zero is
+    /// a range error. Individual entries may round to zero.
     ///
     /// # Errors
     ///
@@ -877,56 +910,7 @@ impl EquilibratedLu {
             });
         }
         validate_finite_slice_named("b", b.as_slice())?;
-
-        let b_slice = b.as_slice();
-        let mut min_exp = i32::MAX;
-        let mut max_exp = i32::MIN;
-        for (&bi, &re) in b_slice.iter().zip(self.row_exps.iter()) {
-            let ab = bi.abs();
-            if ab > 0.0 {
-                let e = ilog2_floor_pos(ab).saturating_add(re);
-                min_exp = min_exp.min(e);
-                max_exp = max_exp.max(e);
-            }
-        }
-        if max_exp == i32::MIN {
-            out.as_mut_slice().fill(0.0);
-            return Ok(());
-        }
-
-        let rhs_shift = centered_rhs_shift(min_exp, max_exp);
-        let dst = out.as_mut_slice();
-        let perm = self.lu_eq.row_permutation();
-        for (slot, &src_row) in dst.iter_mut().zip(perm.iter()) {
-            *slot = scale_by_pow2_exp(
-                b_slice[src_row],
-                self.row_exps[src_row].saturating_add(rhs_shift),
-            );
-        }
-
-        trsv_unit_lower_in_place(self.lu_eq.factors(), dst)?;
-        trsv_upper_in_place(self.lu_eq.factors(), dst)?;
-
-        let had_nonzero = dst.iter().any(|&v| v != 0.0);
-        let mut any_nonzero_out = false;
-        for (slot, &ce) in dst.iter_mut().zip(self.col_exps.iter()) {
-            let val = scale_by_pow2_exp(*slot, ce.saturating_sub(rhs_shift));
-            if !val.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "EquilibratedLu::solve_into overflowed finite f64 range".to_owned(),
-                });
-            }
-            if val != 0.0 {
-                any_nonzero_out = true;
-            }
-            *slot = val;
-        }
-        if had_nonzero && !any_nonzero_out {
-            return Err(Error::NumericalInstability {
-                detail: "EquilibratedLu::solve_into underflowed to zero".to_owned(),
-            });
-        }
-        Ok(())
+        self.solver().column(|i| b[i], out.as_mut_slice())
     }
 
     /// Solve $A X = B$ for multiple RHS columns across extreme scales.
@@ -961,7 +945,7 @@ impl EquilibratedLu {
     pub fn solve_mat_into<'exec>(
         &self,
         b: MatRef<'_, f64>,
-        mut out: MatMut<'_, f64>,
+        out: MatMut<'_, f64>,
         par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
@@ -994,117 +978,7 @@ impl EquilibratedLu {
             return Ok(());
         }
 
-        let mut global_min_exp = i32::MAX;
-        let mut global_max_exp = i32::MIN;
-        for col in 0..nrhs {
-            for (i, &re) in self.row_exps.iter().enumerate() {
-                let ab = b[(i, col)].abs();
-                if ab > 0.0 {
-                    let e = ilog2_floor_pos(ab).saturating_add(re);
-                    global_min_exp = global_min_exp.min(e);
-                    global_max_exp = global_max_exp.max(e);
-                }
-            }
-        }
-        if global_max_exp == i32::MIN {
-            out.fill(0.0);
-            return Ok(());
-        }
-
-        let perm = self.lu_eq.row_permutation();
-        if i64::from(global_max_exp) - i64::from(global_min_exp) <= 800 {
-            let rhs_shift = centered_rhs_shift(global_min_exp, global_max_exp);
-            for col in 0..nrhs {
-                for (i, &src_row) in perm.iter().enumerate() {
-                    out[(i, col)] = scale_by_pow2_exp(
-                        b[(src_row, col)],
-                        self.row_exps[src_row].saturating_add(rhs_shift),
-                    );
-                }
-            }
-            trsm_unit_lower_left_in_place(self.lu_eq.factors(), out.reborrow_mut(), par, ws)?;
-            trsm_upper_left_in_place(self.lu_eq.factors(), out.reborrow_mut(), par, ws)?;
-            for col in 0..nrhs {
-                let mut had_nonzero = false;
-                let mut any_nonzero_out = false;
-                for (i, &ce) in self.col_exps.iter().enumerate() {
-                    let pre = out[(i, col)];
-                    if pre != 0.0 {
-                        had_nonzero = true;
-                    }
-                    let val = scale_by_pow2_exp(pre, ce.saturating_sub(rhs_shift));
-                    if !val.is_finite() {
-                        return Err(Error::NumericalInstability {
-                            detail: "EquilibratedLu::solve_mat_into overflowed finite f64 range"
-                                .to_owned(),
-                        });
-                    }
-                    if val != 0.0 {
-                        any_nonzero_out = true;
-                    }
-                    out[(i, col)] = val;
-                }
-                if had_nonzero && !any_nonzero_out {
-                    return Err(Error::NumericalInstability {
-                        detail: "EquilibratedLu::solve_mat_into underflowed to zero".to_owned(),
-                    });
-                }
-            }
-            return Ok(());
-        }
-
-        // Per-column centered shift fallback when `D_r * B` spans > 800 binary orders of magnitude.
-        let bytes = Workspace::bytes_for::<f64>(n)?;
-        let frame = ws.try_scope(bytes)?;
-        let (col_buf, _) = frame.try_alloc::<f64>(n)?;
-        for col in 0..nrhs {
-            let mut col_min = i32::MAX;
-            let mut col_max = i32::MIN;
-            for (i, &re) in self.row_exps.iter().enumerate() {
-                let ab = b[(i, col)].abs();
-                if ab > 0.0 {
-                    let e = ilog2_floor_pos(ab).saturating_add(re);
-                    col_min = col_min.min(e);
-                    col_max = col_max.max(e);
-                }
-            }
-            if col_max == i32::MIN {
-                for i in 0..n {
-                    out[(i, col)] = 0.0;
-                }
-                continue;
-            }
-            let rhs_shift = centered_rhs_shift(col_min, col_max);
-            for (i, &src_row) in perm.iter().enumerate() {
-                col_buf[i] = scale_by_pow2_exp(
-                    b[(src_row, col)],
-                    self.row_exps[src_row].saturating_add(rhs_shift),
-                );
-            }
-            trsv_unit_lower_in_place(self.lu_eq.factors(), col_buf)?;
-            trsv_upper_in_place(self.lu_eq.factors(), col_buf)?;
-            let had_nonzero = col_buf.iter().any(|&v| v != 0.0);
-            let mut any_nonzero_out = false;
-            for (i, &ce) in self.col_exps.iter().enumerate() {
-                let val = scale_by_pow2_exp(col_buf[i], ce.saturating_sub(rhs_shift));
-                if !val.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "EquilibratedLu::solve_mat_into overflowed finite f64 range"
-                            .to_owned(),
-                    });
-                }
-                if val != 0.0 {
-                    any_nonzero_out = true;
-                }
-                out[(i, col)] = val;
-            }
-            if had_nonzero && !any_nonzero_out {
-                return Err(Error::NumericalInstability {
-                    detail: "EquilibratedLu::solve_mat_into underflowed to zero".to_owned(),
-                });
-            }
-        }
-        Ok(())
+        self.solver().matrix(b, out, par, ws)
     }
 
     /// Overflow-safe sign and exact-compensated log absolute determinant
@@ -1137,32 +1011,9 @@ impl EquilibratedLu {
     /// # Errors
     ///
     /// Returns [`Error::AllocationFailed`] on allocation failure or
-    /// [`Error::NumericalInstability`] if unscaling overflows `f64::MAX`.
+    /// [`Error::NumericalInstability`] on overflow or loss of an entire inverse column.
     pub fn inverse(&self) -> Result<Mat<f64>> {
-        let n = self.dim();
-        let mut inv = self.lu_eq.inverse()?;
-        for j in 0..n {
-            let rj = self.row_exps[j];
-            let mut col_nonzero = false;
-            for (i, &ci) in self.col_exps.iter().enumerate() {
-                let v = scale_by_pow2_exp(inv[(i, j)], ci.saturating_add(rj));
-                if !v.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "EquilibratedLu::inverse overflowed finite f64 range".to_owned(),
-                    });
-                }
-                if v != 0.0 {
-                    col_nonzero = true;
-                }
-                inv[(i, j)] = v;
-            }
-            if !col_nonzero {
-                return Err(Error::NumericalInstability {
-                    detail: format!("EquilibratedLu::inverse column {j} underflowed to zero"),
-                });
-            }
-        }
-        Ok(inv)
+        self.solver().inverse()
     }
 }
 

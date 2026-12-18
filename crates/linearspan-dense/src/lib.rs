@@ -15,11 +15,13 @@
 )]
 
 pub mod cholesky;
+mod equilibration;
 pub mod lu;
 pub mod matrix_eq;
 pub mod qr;
 pub mod qr_small;
 mod reuse;
+mod scaled;
 pub mod schur;
 mod spectral;
 mod spectral_rank;
