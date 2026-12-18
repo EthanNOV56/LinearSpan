@@ -10,7 +10,7 @@
 )]
 
 use faer::linalg::solvers::SolveLstsq;
-use linearspan::{Col, ColPivQr, Mat, ThinSvd, blas, l2_norm};
+use linearspan::{Col, ColPivQr, Mat, Par, ThinSvd, ThinSvdBuffer, Workspace, blas, l2_norm};
 
 use crate::data::{col_to_faer_mat, ls_to_faer};
 
@@ -27,6 +27,9 @@ pub(crate) struct NistReport {
     pub(crate) svd_min_beta_lre: f64,
     pub(crate) svd_rstd_lre: f64,
     pub(crate) svd_rstd: f64,
+    pub(crate) refined_min_beta_lre: f64,
+    pub(crate) refined_rstd_lre: f64,
+    pub(crate) refined_rstd: f64,
     pub(crate) faer_cpqr_beta_lre: f64,
     pub(crate) cert_rstd: f64,
     pub(crate) passed: bool,
@@ -334,6 +337,7 @@ struct Evaluation {
     report: NistReport,
     qr_beta: Col<f64>,
     svd_beta: Col<f64>,
+    refined_beta: Col<f64>,
     faer_beta: faer::Mat<f64>,
 }
 
@@ -366,6 +370,24 @@ fn evaluate_dataset(ds: &NistDataset) -> Result<Evaluation, String> {
     let svd_beta = Col::from_fn(ds.x.ncols(), |j| svd_beta_eq[j] * 2.0_f64.powi(-exps[j]));
     let svd_rstd = residual_std(&ds.x, &ds.y, &svd_beta)?;
 
+    // Compare both SVD paths in the same coordinates. This run includes a fresh
+    // factorization so that the refinement always sees the original design.
+    let mut refined_beta = Col::zeros(ds.x.ncols());
+    ThinSvd::solve_ls_refined_into(
+        x_eq.as_ref(),
+        ds.y.as_mat(),
+        Some(0.0),
+        refined_beta.as_mat_mut(),
+        Par::Seq,
+        &mut ThinSvdBuffer::default(),
+        &mut Workspace::new(),
+    )
+    .map_err(|e| format!("{}: refined least squares failed: {e}", ds.name))?;
+    for (value, &exponent) in refined_beta.as_mut_slice().iter_mut().zip(exps) {
+        *value *= 2.0_f64.powi(-exponent);
+    }
+    let refined_rstd = residual_std(&ds.x, &ds.y, &refined_beta)?;
+
     // Side-by-side reference: un-equilibrated faer 0.23 `col_piv_qr` on raw X.
     faer::set_global_parallelism(faer::Par::Seq);
     let x_f = ls_to_faer(ds.x.as_ref());
@@ -374,25 +396,34 @@ fn evaluate_dataset(ds: &NistDataset) -> Result<Evaluation, String> {
 
     let mut qr_min_beta_lre = 15.0_f64;
     let mut svd_min_beta_lre = 15.0_f64;
+    let mut refined_min_beta_lre = 15.0_f64;
     let mut faer_cpqr_beta_lre = 15.0_f64;
     for j in 0..ds.cert_beta.len() {
         qr_min_beta_lre = qr_min_beta_lre.min(lre_digits(qr_beta[j], ds.cert_beta[j]));
         svd_min_beta_lre = svd_min_beta_lre.min(lre_digits(svd_beta[j], ds.cert_beta[j]));
+        refined_min_beta_lre =
+            refined_min_beta_lre.min(lre_digits(refined_beta[j], ds.cert_beta[j]));
         faer_cpqr_beta_lre = faer_cpqr_beta_lre.min(lre_digits(beta_f[(j, 0)], ds.cert_beta[j]));
     }
 
-    let (qr_rstd_lre, svd_rstd_lre, rstd_ok) = if ds.cert_rstd == 0.0 {
-        let ok = qr_rstd <= ds.zero_residual_tol && svd_rstd <= ds.zero_residual_tol;
-        (15.0, 15.0, ok)
-    } else {
-        let q_lre = lre_digits(qr_rstd, ds.cert_rstd);
-        let s_lre = lre_digits(svd_rstd, ds.cert_rstd);
-        let ok = q_lre >= ds.min_required_rstd_lre && s_lre >= ds.min_required_rstd_lre;
-        (q_lre, s_lre, ok)
-    };
-
+    let rstd_lre = |value: f64| lre_digits(value, ds.cert_rstd);
+    let rstd_ok = [qr_rstd, svd_rstd, refined_rstd].into_iter().all(|value| {
+        if ds.cert_rstd == 0.0 {
+            value <= ds.zero_residual_tol
+        } else {
+            rstd_lre(value) >= ds.min_required_rstd_lre
+        }
+    });
+    let qr_rstd_lre = rstd_lre(qr_rstd);
+    let svd_rstd_lre = rstd_lre(svd_rstd);
+    let refined_rstd_lre = rstd_lre(refined_rstd);
+    // The rounded monomial design limits agreement with the decimal Filip
+    // certificate. The Fraction check independently enforces 12 digits on
+    // the actual binary64 least-squares problem for every fixture.
+    let goal = if ds.name == "Filip" { 7.5 } else { 12.0 };
     let beta_ok = qr_min_beta_lre >= ds.min_required_qr_beta_lre
-        && svd_min_beta_lre >= ds.min_required_svd_beta_lre;
+        && svd_min_beta_lre >= ds.min_required_svd_beta_lre
+        && refined_min_beta_lre >= goal;
 
     let report = NistReport {
         name: ds.name,
@@ -407,6 +438,9 @@ fn evaluate_dataset(ds: &NistDataset) -> Result<Evaluation, String> {
         svd_min_beta_lre,
         svd_rstd_lre,
         svd_rstd,
+        refined_min_beta_lre,
+        refined_rstd_lre,
+        refined_rstd,
         faer_cpqr_beta_lre,
         cert_rstd: ds.cert_rstd,
         passed: beta_ok && rstd_ok,
@@ -416,6 +450,7 @@ fn evaluate_dataset(ds: &NistDataset) -> Result<Evaluation, String> {
         report,
         qr_beta,
         svd_beta,
+        refined_beta,
         faer_beta: beta_f,
     })
 }
@@ -461,16 +496,18 @@ fn fit_filip_centered(ds: &NistDataset) -> Result<CenteredFit, String> {
 }
 
 /// Append the exact inputs and outputs used by the NIST harness to --scipy.
-pub(crate) fn append_filip(fixtures: &mut crate::scipy::Fixtures) -> Result<(), String> {
-    let ds = filip_dataset();
-    let fit = evaluate_dataset(&ds)?;
-    let centered = fit_filip_centered(&ds)?;
-    fixtures.matrix(ds.x.as_ref());
-    fixtures.vector(ds.y.as_slice());
-    fixtures.vector(ds.cert_beta);
-    fixtures.vector(fit.qr_beta.as_slice());
-    fixtures.vector(fit.svd_beta.as_slice());
-    fixtures.vector(fit.faer_beta.col_as_slice(0));
+pub(crate) fn append_nist(fixtures: &mut crate::scipy::Fixtures) -> Result<(), String> {
+    for ds in datasets() {
+        let fit = evaluate_dataset(&ds)?;
+        fixtures.matrix(ds.x.as_ref());
+        fixtures.vector(ds.y.as_slice());
+        fixtures.vector(ds.cert_beta);
+        fixtures.vector(fit.qr_beta.as_slice());
+        fixtures.vector(fit.svd_beta.as_slice());
+        fixtures.vector(fit.refined_beta.as_slice());
+        fixtures.vector(fit.faer_beta.col_as_slice(0));
+    }
+    let centered = fit_filip_centered(&filip_dataset())?;
     fixtures.vector(&[centered.mean, centered.sd]);
     fixtures.vector(centered.beta.as_slice());
     Ok(())
@@ -482,7 +519,7 @@ pub(crate) fn run_nist_smoke() -> Result<bool, String> {
     for ds in &datasets {
         let rep = evaluate_dataset(ds)?.report;
         println!(
-            "  [{}] NIST {:<8} ({}x{}, kappa_raw={:.2e}, kappa_eq={:.2e}) QR beta={:.1}d SVD beta={:.1}d faer={:.1}d",
+            "  [{}] NIST {:<8} ({}x{}, kappa_raw={:.2e}, kappa_eq={:.2e}) QR beta={:.1}d SVD beta={:.1}d refined={:.1}d faer={:.1}d",
             if rep.passed { "PASS" } else { "FAIL" },
             rep.name,
             rep.nrows,
@@ -491,6 +528,7 @@ pub(crate) fn run_nist_smoke() -> Result<bool, String> {
             rep.cond_eq,
             rep.qr_min_beta_lre,
             rep.svd_min_beta_lre,
+            rep.refined_min_beta_lre,
             rep.faer_cpqr_beta_lre
         );
         all_ok &= rep.passed;
@@ -498,18 +536,22 @@ pub(crate) fn run_nist_smoke() -> Result<bool, String> {
     Ok(all_ok)
 }
 
-pub(crate) fn run_nist_suite() -> Result<Vec<NistReport>, String> {
-    let datasets = [
+fn datasets() -> [NistDataset; 6] {
+    [
         norris_dataset(),
         pontius_dataset(),
         longley_dataset(),
         wampler1_dataset(),
         wampler2_dataset(),
         filip_dataset(),
-    ];
+    ]
+}
+
+pub(crate) fn run_nist_suite() -> Result<Vec<NistReport>, String> {
+    let datasets = datasets();
     println!("=== NIST StRD Linear Least Squares Oracles ===");
     println!(
-        "{:<10} {:>6} {:>10} {:>10} {:>5} {:>9} {:>9} {:>9} {:>9} {:>9} {:>6}",
+        "{:<10} {:>6} {:>10} {:>10} {:>5} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>6}",
         "Dataset",
         "Shape",
         "kappa_raw",
@@ -519,24 +561,23 @@ pub(crate) fn run_nist_suite() -> Result<Vec<NistReport>, String> {
         "QR rstd",
         "SVD beta",
         "SVD rstd",
+        "Ref beta",
+        "Ref rstd",
         "faer QR",
         "State"
     );
     let mut reports = Vec::with_capacity(datasets.len());
     for ds in &datasets {
         let rep = evaluate_dataset(ds)?.report;
-        let qr_rstd_str = if rep.cert_rstd == 0.0 {
-            format!("{:.1e}", rep.qr_rstd)
-        } else {
-            format!("{:.2} d", rep.qr_rstd_lre)
-        };
-        let svd_rstd_str = if rep.cert_rstd == 0.0 {
-            format!("{:.1e}", rep.svd_rstd)
-        } else {
-            format!("{:.2} d", rep.svd_rstd_lre)
+        let rstd = |value: f64, digits: f64| {
+            if rep.cert_rstd == 0.0 {
+                format!("{value:.1e}")
+            } else {
+                format!("{digits:.2} d")
+            }
         };
         println!(
-            "{:<10} {:>3}x{:<2} {:>10.2e} {:>10.2e} {:>2}/{:<2} {:>7.2} d {:>9} {:>7.2} d {:>9} {:>7.2} d {:>6}  ({})",
+            "{:<10} {:>3}x{:<2} {:>10.2e} {:>10.2e} {:>2}/{:<2} {:>7.2} d {:>9} {:>7.2} d {:>9} {:>7.2} d {:>9} {:>7.2} d {:>6}  ({})",
             rep.name,
             rep.nrows,
             rep.ncols,
@@ -545,9 +586,11 @@ pub(crate) fn run_nist_suite() -> Result<Vec<NistReport>, String> {
             rep.qr_rank,
             rep.ncols,
             rep.qr_min_beta_lre,
-            qr_rstd_str,
+            rstd(rep.qr_rstd, rep.qr_rstd_lre),
             rep.svd_min_beta_lre,
-            svd_rstd_str,
+            rstd(rep.svd_rstd, rep.svd_rstd_lre),
+            rep.refined_min_beta_lre,
+            rstd(rep.refined_rstd, rep.refined_rstd_lre),
             rep.faer_cpqr_beta_lre,
             if rep.passed { "PASS" } else { "FAIL" },
             rep.note

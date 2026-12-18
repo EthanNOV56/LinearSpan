@@ -231,17 +231,45 @@ def uncenter(beta, mean, sd):
 
 
 def min_lre(beta, reference):
-    # All Filip reference coefficients are nonzero. Round only for display.
+    # All NIST reference coefficients used here are nonzero. Round only for display.
     worst = max(abs((a - b) / b) for a, b in zip(beta, reference, strict=True))
     return -log10(worst) if worst else float("inf")
 
 
-def filip():
-    n = 11
-    design = read(82, n).tolist()
-    response = read(82).tolist()
-    cert = list(map(Fraction, read(n).tolist()))
-    qr, svd, faer = [list(map(Fraction, read(n).tolist())) for _ in range(3)]
+def nist():
+    """Check all coefficients and residuals with the actual binary64 design."""
+    cases = (("Norris", 36, 2), ("Pontius", 40, 3), ("Longley", 16, 7),
+             ("Wampler1", 21, 6), ("Wampler2", 21, 6), ("Filip", 82, 11))
+    print("=== Exact least-squares fits of the binary64 inputs ===")
+    print(f"{'Case':12} {'SVD digits':>12} {'Refined':>12} {'SSE change':>15}")
+    for name, m, n in cases:
+        design = read(m, n).tolist()
+        response = read(m).tolist()
+        cert, qr, svd, refined, faer = [
+            list(map(Fraction, read(n).tolist())) for _ in range(5)]
+        x = [list(map(Fraction, row)) for row in design]
+        y = list(map(Fraction, response))
+        actual = exact_fit(x, y)
+
+        def sse(beta):
+            return sum((sum(u*v for u, v in zip(row, beta, strict=True)) - b)**2
+                       for row, b in zip(x, y, strict=True))
+
+        change = sse(refined) - sse(svd)
+        print(f"{name:12} {min_lre(svd, actual):12.6f} "
+              f"{min_lre(refined, actual):12.6f} {float(change):+15.6e}")
+        if change > 0:
+            raise ArithmeticError(f"{name} refinement increased the exact squared residual")
+        if any(abs(a-b) * 10**12 > abs(b) for a, b in zip(refined, actual, strict=True)):
+            raise ArithmeticError(f"{name} fewer than 12 digits against the exact binary64 fit")
+        if name == "Wampler1" and (refined != [1]*n or sse(refined)):
+            raise ArithmeticError("Wampler1 failed to recover the exact fit")
+        if name == "Filip":
+            filip(design, response, cert, qr, svd, refined, faer, actual)
+
+
+def filip(design, response, cert, qr, svd, refined, faer, actual):
+    n = len(cert)
     mean, sd = map(Fraction, read(2).tolist())
     centered = uncenter(list(map(Fraction, read(n).tolist())), mean, sd)
 
@@ -252,8 +280,6 @@ def filip():
 
     decimal = exact_powers(lambda v: Fraction(repr(v)))
     binary = exact_powers(Fraction)
-    actual = exact_fit([list(map(Fraction, row)) for row in design],
-                       list(map(Fraction, response)))
     print("=== Filip minimum coefficient LRE (raw powers, unclipped digits) ===")
     print(f"{'Fit':36} {'vs f64 cert':>14} {'vs exact Rust X':>17}")
     for name, beta in (
@@ -262,6 +288,7 @@ def filip():
         ("Rust X,y / exact fit", actual),
         ("equilibrated QR", qr),
         ("equilibrated SVD", svd),
+        ("refined equilibrated SVD", refined),
         ("faer raw CPQR", faer),
         ("centered QR / exact back-transform", centered),
     ):
@@ -396,7 +423,7 @@ def main():
     print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
     print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Errors (relative unless marked _abs)")
     passed, total = report(dense, spectra, matrix_equations, structured)
-    filip()
+    nist()
     print("=== Analytic and rational checks ===")
     exact_passed, exact_total = report(analytic)
     if sys.stdin.buffer.read(1):

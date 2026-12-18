@@ -397,7 +397,7 @@ pub(crate) fn run() -> Result<bool, String> {
         .structured()
         .map_err(|e| format!("structured fixtures: {e}"))?;
 
-    crate::nist::append_filip(&mut fixtures)?;
+    crate::nist::append_nist(&mut fixtures)?;
     fixtures.analytic()?;
 
     let mut child = Command::new("python3")

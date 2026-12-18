@@ -82,8 +82,11 @@ sample counts, medians, variability, allocation counts and peak memory in the
    ≤ `1e-11`. Compare clustered and repeated spectra against QR and LAPACK with
    orthogonality and relative reconstruction errors ≤ `1e-13`. Check all six
    [NIST datasets](../../crates/linearspan-bench/src/nist.rs) against the
-   10–12 digit target. The current Filip and Wampler1 thresholds allow fewer
-   digits. Report original coefficients separately from centered residuals.
+   10–12 digit target. The one-pass Filip and Wampler1 thresholds allow fewer
+   digits. The optional refined fit also checks all six exact binary64
+   problems against rational oracles with a 12-digit minimum. Its original
+   Filip coefficients still fall short of the decimal certificate target.
+   Report original coefficients separately from centered residuals.
 2. **Contracts.** Check typed errors for invalid shapes, overflow, non-finite
    numerical inputs, invalid pivots and non-convergence. Test subnormals through
    extreme finite scales, scalar and SIMD parity over tails and strides, bitwise
