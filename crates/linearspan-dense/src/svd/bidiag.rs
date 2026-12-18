@@ -116,6 +116,7 @@ fn reduce_panel_dlabrd(
     nb: usize,
     mut x_mat: MatMut<'_, f64>,
     mut y_mat: MatMut<'_, f64>,
+    mut right: MatMut<'_, f64>,
     d_panel: &mut [f64],
     e_panel: &mut [f64],
     tau_u_panel: &mut [f64],
@@ -147,7 +148,7 @@ fn reduce_panel_dlabrd(
             }
 
             for p in 0..l {
-                z_buf[p] = m_mat[(p, l)];
+                z_buf[p] = right[(p, l)];
             }
             {
                 let x_prev = x_mat.as_ref().submatrix(l, 0, mr - l, l)?;
@@ -207,7 +208,7 @@ fn reduce_panel_dlabrd(
                 gemv_into(1.0, y_sub, -1.0, y_prev, &z_buf[..l])?;
 
                 let x_prev = x_mat.as_ref().submatrix(l, 0, mr - l, l)?;
-                let u_prev_t = m_ref.submatrix(0, l + 1, l, nc - l - 1)?;
+                let u_prev_t = right.as_ref().submatrix(0, l + 1, l, nc - l - 1)?;
                 gemv_t_into(0.0, &mut z_buf[..l], 1.0, x_prev, v_l)?;
                 gemv_t_into(1.0, y_sub, -1.0, u_prev_t, &z_buf[..l])?;
             }
@@ -231,7 +232,7 @@ fn reduce_panel_dlabrd(
             for p in 0..l {
                 z_buf[p] = x_mat[(l, p)];
             }
-            let u_prev_t = m_mat.as_ref().submatrix(0, l + 1, l, rlen)?;
+            let u_prev_t = right.as_ref().submatrix(0, l + 1, l, rlen)?;
             gemv_t_into(1.0, rslice, -1.0, u_prev_t, &z_buf[..l])?;
         }
 
@@ -239,7 +240,7 @@ fn reduce_panel_dlabrd(
         e_panel[l] = e_val;
         tau_v_panel[l] = tv_val;
         for (off, &val) in rslice.iter().enumerate() {
-            m_mat[(l, l + 1 + off)] = val;
+            right[(l, l + 1 + off)] = val;
         }
 
         if tv_val != 0.0 {
@@ -265,7 +266,7 @@ fn reduce_panel_dlabrd(
             gemv_into(1.0, x_sub, -1.0, v_inc, &z_buf[..=l])?;
 
             if l > 0 {
-                let u_prev_t = m_ref.submatrix(0, l + 1, l, rlen)?;
+                let u_prev_t = right.as_ref().submatrix(0, l + 1, l, rlen)?;
                 let x_prev = x_prev_cols.as_ref().submatrix(l + 1, 0, mr - l - 1, l)?;
                 gemv_into(0.0, &mut z_buf[..l], 1.0, u_prev_t, rslice)?;
                 gemv_into(1.0, x_sub, -1.0, x_prev, &z_buf[..l])?;
@@ -274,7 +275,15 @@ fn reduce_panel_dlabrd(
             scal(tv_val, x_sub);
         }
     }
-
+    // Restore the row reflectors once, in contiguous column slices. Within
+    // the panel only earlier rows of right were live, never its lower triangle.
+    for c in 1..nc {
+        let height = nb.min(c);
+        m_mat
+            .reborrow_mut()
+            .submatrix_mut(0, c, height, 1)?
+            .copy_from(right.as_ref().submatrix(0, c, height, 1)?)?;
+    }
     Ok(())
 }
 
@@ -289,7 +298,17 @@ pub(super) struct PanelScratch {
 impl PanelScratch {
     pub(super) fn prepare(&mut self, m: usize, n: usize) -> Result<()> {
         use crate::reuse::{resize, resize_mat};
-        resize(&mut self.work_buf, m, 0.0)?;
+        // The final unblocked step needs a length-m vector. Earlier steps
+        // reuse that allocation for a compact block of right reflectors.
+        let panel_len = if n >= BIDIAG_NB + 2 {
+            BIDIAG_NB.checked_mul(n).ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })?
+        } else {
+            0
+        };
+        resize(&mut self.work_buf, panel_len.max(m), 0.0)?;
         resize(&mut self.row_buf, n, 0.0)?;
         if n >= BIDIAG_NB + 2 {
             resize_mat(&mut self.x_store, m, BIDIAG_NB)?;
@@ -340,6 +359,8 @@ pub(super) fn bidiag_reduce_in_place(
         let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, mr, nc)?;
         let mut x_mat = x_store.as_mut().subrows_mut(0, mr)?;
         let mut y_mat = y_store.as_mut().subrows_mut(0, nc)?;
+        // GEMVs repeatedly consume these rows. Use stride nb instead of m.
+        let mut packed = MatMut::from_col_major_slice_mut(&mut work_buf[..nb * nc], nb, nc)?;
 
         reduce_panel_dlabrd(
             par,
@@ -347,6 +368,7 @@ pub(super) fn bidiag_reduce_in_place(
             nb,
             x_mat.reborrow_mut(),
             y_mat.reborrow_mut(),
+            packed.reborrow_mut(),
             &mut d[k0..k0 + nb],
             &mut e[k0..k0 + nb],
             &mut tau_u[k0..k0 + nb],
@@ -365,16 +387,10 @@ pub(super) fn bidiag_reduce_in_place(
             gemm_into(1.0, m_trail, -1.0, v_trail, y_trail.transpose(), par, ws)?;
         }
 
-        // Reuse `y_mat[0..rem_c, 0..nb]` to hold `U_trail` (`right_panel[0..nb, 0..rem_c]^T`) so
-        // `m_trail` can be mutably borrowed cleanly in safe column-major storage.
-        for c in 0..rem_c {
-            for r in 0..nb {
-                y_mat[(c, r)] = right_panel[(r, c)];
-            }
-        }
-        let u_trail = y_mat.as_ref().subrows(0, rem_c)?;
+        // The right panel is already in GEMM order. No transpose via Y.
+        let u_trail_t = packed.as_ref().subcols(nb, rem_c)?;
         let m_trail = right_panel.subrows_mut(nb, rem_r)?;
-        gemm_into(1.0, m_trail, -1.0, x_trail, u_trail.transpose(), par, ws)?;
+        gemm_into(1.0, m_trail, -1.0, x_trail, u_trail_t, par, ws)?;
 
         k0 += nb;
     }
@@ -430,7 +446,7 @@ pub(crate) fn accumulate_bidiag_uv(
         }
     }
 
-    if reduced && crate::spectral::parallel_wy(n, par) {
+    if reduced && crate::spectral::slab_wy(n, par) {
         scratch.apply(a_factors, tau_u, u_out, BIDIAG_NB, par, ws)?;
         return scratch.apply(
             a_factors.transpose().subrows(1, n - 1)?,
@@ -611,6 +627,7 @@ mod tests {
                 4,
                 x.as_mut(),
                 y.as_mut(),
+                linearspan_core::Mat::zeros(4, n).as_mut(),
                 &mut [0.0; 4],
                 &mut [0.0; 4],
                 &mut [0.0; 4],

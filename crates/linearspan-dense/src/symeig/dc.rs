@@ -100,25 +100,9 @@ fn eval_secular_shifted(
     j: usize,
     tau: f64,
 ) -> (f64, f64, f64, f64, f64, f64) {
-    let mut psi = 0.0_f64;
-    let mut dpsi = 0.0_f64;
-    for i in 0..=j {
-        let delta = shifted_poles[i] - tau;
-        let z2 = z[i] * z[i];
-        let term = z2 / delta;
-        psi += term;
-        dpsi += term / delta;
-    }
-
-    let mut phi = 0.0_f64;
-    let mut dphi = 0.0_f64;
-    for i in (j + 1)..shifted_poles.len() {
-        let delta = shifted_poles[i] - tau;
-        let z2 = z[i] * z[i];
-        let term = z2 / delta;
-        phi += term;
-        dphi += term / delta;
-    }
+    let mid = j + 1;
+    let (psi, dpsi) = crate::spectral::secular_terms(&shifted_poles[..mid], &z[..mid], tau, None);
+    let (phi, dphi) = crate::spectral::secular_terms(&shifted_poles[mid..], &z[mid..], tau, None);
 
     let pos = rho_inv + phi;
     let f = pos + psi;

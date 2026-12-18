@@ -15,7 +15,7 @@ use crate::{
     centered_spectrum_shift, ilog2_floor_pos,
     reuse::{resize, resize_mat},
     scale_by_pow2_exp,
-    spectral::{WyScratch, merge_bytes, parallel_wy},
+    spectral::{WyScratch, merge_bytes, slab_wy},
 };
 
 /// Reusable output and scratch for [`ThinSvd::factor_thin_into`], for repeated
@@ -97,7 +97,7 @@ impl Scratch {
             self.dc.prepare(n)?;
             bytes = bytes.max(merge_bytes(n, n, 2, inner)?);
         }
-        if n >= SVD_DC_THRESHOLD && parallel_wy(n, inner) {
+        if n >= SVD_DC_THRESHOLD && slab_wy(n, inner) {
             self.wy.prepare(rows, n, BIDIAG_NB, inner)?;
             bytes = bytes.max(Workspace::bytes_for::<f64>(BIDIAG_NB * n)?);
         } else {

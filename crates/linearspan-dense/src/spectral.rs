@@ -10,6 +10,49 @@ use std::sync::Mutex;
 
 const MAX_PARTS: usize = 8;
 
+/// Evaluate the contributions on one side of a shifted secular root.
+/// Independent pairs allow packed divisions without reordering either sum.
+/// The SVD uses the factored squared gap to avoid cancellation.
+/// Keep both divisions in the original order so rounding of the derivative
+/// follows that of the corresponding value.
+#[inline]
+pub(crate) fn secular_terms(
+    shifted: &[f64],
+    weights: &[f64],
+    tau: f64,
+    squared: Option<(&[f64], f64)>,
+) -> (f64, f64) {
+    let weights = &weights[..shifted.len()];
+    let squared = squared.map(|(poles, sigma)| (&poles[..shifted.len()], sigma));
+    let gap = |i: usize| {
+        let diff = shifted[i] - tau;
+        match squared {
+            Some((poles, sigma)) => diff * (poles[i] + sigma),
+            None => diff,
+        }
+    };
+    let mut value = 0.0;
+    let mut derivative = 0.0;
+    let (pairs, tail) = weights.as_chunks::<2>();
+    for (i, &[w0, w1]) in pairs.iter().enumerate() {
+        let d0 = gap(2 * i);
+        let d1 = gap(2 * i + 1);
+        let term0 = w0 * w0 / d0;
+        let term1 = w1 * w1 / d1;
+        value += term0;
+        value += term1;
+        derivative += term0 / d0;
+        derivative += term1 / d1;
+    }
+    if let &[z] = tail {
+        let d = gap(weights.len() - 1);
+        let term = z * z / d;
+        value += term;
+        derivative += term / d;
+    }
+    (value, derivative)
+}
+
 fn parts(par: Par) -> usize {
     if cfg!(feature = "rayon") {
         par.partition_budget().min(MAX_PARTS)
@@ -111,9 +154,13 @@ pub(crate) fn parallel_segments<T: Send>(
     Ok(())
 }
 
-/// Amortize triangular storage and worker setup over sufficiently wide bases.
-pub(crate) fn parallel_wy(n: usize, par: Par) -> bool {
-    n >= 256 && parts(par) > 1
+// A 1024 x 192 basis slab occupies 1.5 MiB. Walk all blocks of one slab
+// while it is hot. Cap both the working set and each worker's packing space.
+const WY_SLAB: usize = 192;
+
+/// Precompute triangular factors only if there are multiple slabs or workers.
+pub(crate) fn slab_wy(n: usize, par: Par) -> bool {
+    n >= 2 * WY_SLAB || (n >= 256 && parts(par) > 1)
 }
 
 /// Per-slab storage reused for every block and both singular vector bases.
@@ -125,7 +172,7 @@ impl WyScratch {
     /// borrowing distinct slabs. Used even on a zero-input warmup.
     pub(crate) fn prepare(&mut self, rows: usize, n: usize, nb: usize, par: Par) -> Result<usize> {
         let nworkers = parts(par).min(n.div_ceil(64)).max(1);
-        let width = n.div_ceil(nworkers);
+        let width = n.div_ceil(nworkers).min(WY_SLAB);
         let capacity = block_householder_workspace_bytes(rows, nb.min(rows), width, Par::Seq)?;
         for worker in &mut self.0[..nworkers] {
             worker.preallocate(capacity)?;
@@ -185,13 +232,17 @@ impl WyScratch {
         }
         parallel_segments(par, &mut splits[..nworkers], 2, |_, group| {
             for (part, worker) in group.iter_mut().flatten() {
-                for idx in (0..blocks).rev() {
-                    let start = idx * nb;
-                    let kb = nb.min(taus.len() - start);
-                    let v = factors.submatrix(start, start, rows - start, kb)?;
-                    let t = triangular.submatrix(0, start, kb, kb)?;
-                    let slab = part.reborrow_mut().subrows_mut(start, rows - start)?;
-                    apply_block_householder_left_in_place(v, t, slab, Par::Seq, worker)?;
+                for col in (0..part.ncols()).step_by(WY_SLAB) {
+                    let width = (part.ncols() - col).min(WY_SLAB);
+                    let mut tile = part.reborrow_mut().subcols_mut(col, width)?;
+                    for idx in (0..blocks).rev() {
+                        let start = idx * nb;
+                        let kb = nb.min(taus.len() - start);
+                        let v = factors.submatrix(start, start, rows - start, kb)?;
+                        let t = triangular.submatrix(0, start, kb, kb)?;
+                        let slab = tile.reborrow_mut().subrows_mut(start, rows - start)?;
+                        apply_block_householder_left_in_place(v, t, slab, Par::Seq, worker)?;
+                    }
                 }
             }
             Ok(())

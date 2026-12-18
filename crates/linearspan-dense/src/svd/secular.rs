@@ -45,29 +45,19 @@ fn eval_svd_secular_shifted(
     tau: f64,
 ) -> (f64, f64, f64, f64, f64, f64) {
     let sigma = orig_pole + tau;
-    let mut psi = 0.0_f64;
-    let mut dpsi = 0.0_f64;
-    for i in 0..=j {
-        let d_minus = shifted_poles[i] - tau;
-        let d_plus = poles[i] + sigma;
-        let di_sq = d_minus * d_plus;
-        let w2 = w[i] * w[i];
-        let term = w2 / di_sq;
-        psi += term;
-        dpsi += term / di_sq;
-    }
-
-    let mut phi = 0.0_f64;
-    let mut dphi = 0.0_f64;
-    for i in (j + 1)..poles.len() {
-        let d_minus = shifted_poles[i] - tau;
-        let d_plus = poles[i] + sigma;
-        let di_sq = d_minus * d_plus;
-        let w2 = w[i] * w[i];
-        let term = w2 / di_sq;
-        phi += term;
-        dphi += term / di_sq;
-    }
+    let mid = j + 1;
+    let (psi, dpsi) = crate::spectral::secular_terms(
+        &shifted_poles[..mid],
+        &w[..mid],
+        tau,
+        Some((&poles[..mid], sigma)),
+    );
+    let (phi, dphi) = crate::spectral::secular_terms(
+        &shifted_poles[mid..],
+        &w[mid..],
+        tau,
+        Some((&poles[mid..], sigma)),
+    );
 
     let pos = rho_inv + phi;
     let f = pos + psi;

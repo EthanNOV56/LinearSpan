@@ -369,7 +369,7 @@ impl SymEig {
                 ws.preallocate(crate::spectral::merge_bytes(n, n, 1, par)?)?;
                 if reusable {
                     merge.reserve(n)?;
-                    if crate::spectral::parallel_wy(n, par) {
+                    if crate::spectral::slab_wy(n, par) {
                         wy.prepare(n - 1, n, SYMEIG_NB, par)?;
                     }
                 }

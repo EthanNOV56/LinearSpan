@@ -195,7 +195,9 @@ fn reduce_panel_dlatrd(
                 })?;
         let w_sub = &mut w_col_l[l + 1..m];
 
-        crate::spectral::parallel_segments(par, w_sub, 608, |offset, chunk| {
+        // A single fused SYMV reads each column only once. Parallel
+        // row slabs duplicate off-slab loads and need a longer tail.
+        crate::spectral::parallel_segments(par, w_sub, 896, |offset, chunk| {
             if chunk.len() == v_l.len() {
                 return symv_into(0.0, chunk, 1.0, m_sub, v_l);
             }
@@ -532,7 +534,7 @@ pub(crate) fn accumulate_tridiag_q_in_place(
         return Ok(());
     }
 
-    if reduced && crate::spectral::parallel_wy(n, par) {
+    if reduced && crate::spectral::slab_wy(n, par) {
         return wy.apply(
             a_factors.subrows(1, n - 1)?,
             taus,
@@ -576,8 +578,8 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn parallel_symmetric_panel_preserves_serial_reduction_order() {
-        // Successive tails cross the 608-row split. Poison the unused upper triangle.
-        let n = 611;
+        // Successive tails cross the 896-row split. Poison the unused upper triangle.
+        let n = 899;
         let run = |par| {
             let mut a = linearspan_core::Mat::from_fn(n, n, |i, j| {
                 if i < j {
