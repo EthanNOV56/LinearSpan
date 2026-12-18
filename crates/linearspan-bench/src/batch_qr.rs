@@ -131,7 +131,7 @@ pub(crate) fn run(table: Table) -> Result<(), String> {
     let (mut i, mut j) = (0, 0);
     let (left, right) = pair(
         2,
-        9,
+        10,
         COUNT,
         || {
             black_box(&panel[i])

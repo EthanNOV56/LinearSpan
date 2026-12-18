@@ -2,7 +2,12 @@
 
 [Documentation](../../README.md) · [Reproduce the measurements](#reproducing-the-current-suite) · [0.1.0 criteria](../release-readiness.md)
 
-## Measured on 2026-12-19
+## Earlier measurements on 2026-12-19
+
+These runs used odd numbers of timed rounds. They are historical data.
+An order-reversal check changed the winner on the million-element dot
+product. Recheck every pair under the [current protocol](#current-comparison-protocol)
+before using a count below for a release decision.
 
 **Release pending.** At `ea02ed5`, LinearSpan won 114 of 115 main
 comparisons and beat every scheduled rival on 63 of 77 ecosystem
@@ -225,7 +230,12 @@ The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 1
 one-sided observations in the full suite. The small suite has 20 pairs.
 Each pair uses the same input and iteration count on both sides.
 [Sample order](../../../crates/linearspan-bench/src/timing.rs) alternates between
-LinearSpan first and baseline first, including warm-up rounds. The TSV
+LinearSpan first and baseline first, including warm-up rounds. Each
+timed pair uses at least one warm-up and an even number of measured
+rounds. If the previous round ended
+with B, the next begins with B. With odd counts one side gets an extra
+consecutive batch, which can change the median for cache-sensitive
+operations. Strict comparisons reject unbalanced sampled pairs. The TSV
 records the baseline and version, validation status, warm-up count,
 calls per batch and chronological integer nanoseconds for whole timed
 batches. The comparison tool recomputes per-call minima and medians and
@@ -299,11 +309,15 @@ matrix measures that public call path as well as arithmetic.
 
 The [driver](../../../tools/benchmark_ecosystem.py) generates each binary64
 fixture once from a fixed PCG64 seed. Rust workers receive its physical
-bytes. On one thread the pair alternates after each timed batch. NumPy
-and SciPy run directly in the Python coordinator for that group.
+bytes. All workers place each nonempty dot and norm input at a 64-byte
+boundary before timing. This controls for loads that cross cache lines.
+Results for those vectors describe aligned, contiguous inputs.
+On one thread, each side goes first in exactly half of the timed rounds.
+NumPy and SciPy run directly in the Python coordinator for that group.
 For four requested threads, each side runs in a separate process that
 exits before the next one starts. Python workers regenerate the input
-and verify its SHA-256 digest. The order is A, B, B, A. Each block warms
+and verify its SHA-256 digest. Four equal blocks run in the order
+A, B, B, A. Each block warms
 once, avoiding a competing thread pool that spins after a BLAS call.
 Each worker gives its thread budget to the runtime it uses. LinearSpan
 and faer use Rayon with BLAS limited to one thread. NumPy, SciPy and
@@ -443,6 +457,8 @@ invalid, including when other drivers passed. Keep the JSON logs and
 record the CPU mask, C++ build and linked libraries separately. The
 digests cannot establish those conditions or independent execution.
 Older TSV files without digests support only single-suite comparisons.
+To inspect ecosystem samples from an earlier schedule, use that
+revision's `compare_benchmarks.py` and `ecosystem_plan.py` together.
 
 ## Reproducing the current suite
 

@@ -37,14 +37,52 @@ enum Op {
     Lyapunov,
 }
 
+// Use the same cache-line alignment for vector kernels across all engines.
+enum Input {
+    Plain(Vec<f64>),
+    Aligned(linearspan::AlignedVec<f64>),
+}
+
+impl Input {
+    fn new(op: Op, len: usize) -> Result<Self, String> {
+        if matches!(op, Op::Dot | Op::Norm) {
+            Ok(Self::Aligned(
+                linearspan::AlignedVec::try_zeroed(len).map_err(error)?,
+            ))
+        } else {
+            Ok(Self::Plain(vec![0.; len]))
+        }
+    }
+}
+
+impl std::ops::Deref for Input {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        match self {
+            Self::Plain(v) => v,
+            Self::Aligned(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Input {
+    fn deref_mut(&mut self) -> &mut [f64] {
+        match self {
+            Self::Plain(v) => v,
+            Self::Aligned(v) => v,
+        }
+    }
+}
+
 struct Job {
     op: Op,
     m: usize,
     n: usize,
     threads: usize,
     strides: (usize, usize),
-    x: Vec<f64>,
-    y: Vec<f64>,
+    x: Input,
+    y: Input,
 }
 
 impl Job {
@@ -191,15 +229,15 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
             n,
             threads,
             strides,
-            x: vec![
-                0.;
+            x: Input::new(
+                op,
                 if matches!(op, GridCg | GridDirect) {
                     1
                 } else {
                     physical
-                }
-            ],
-            y: vec![0.; rhs],
+                },
+            )?,
+            y: Input::new(op, rhs)?,
         },
         inner,
     ))
@@ -354,6 +392,36 @@ mod tests {
             assert_eq!((job.x.len(), job.y.len()), (xlen, ylen));
         }
         assert!(parse("linearspan svd 6 27 1 2").is_ok());
+    }
+
+    #[test]
+    fn vector_inputs_preserve_wire_bytes_and_cache_line_alignment() {
+        for engine in ["linearspan", "faer", "ndarray", "nalgebra"] {
+            for m in [1, 64, 4099] {
+                for (op, rhs) in [("dot", m), ("norm", 0)] {
+                    let (_, mut job, _) = parse(&format!("{engine} {op} {m} 1 1 1")).unwrap();
+                    assert_eq!((job.x.len(), job.y.len()), (m, rhs));
+                    let payload: Vec<_> = (0..m + rhs)
+                        .flat_map(|i| (-(i as f64)).to_le_bytes())
+                        .collect();
+                    let mut wire = payload.as_slice();
+                    for values in [&mut job.x, &mut job.y] {
+                        read_values(&mut wire, values).unwrap();
+                        if !values.is_empty() {
+                            assert_eq!(values.as_ptr().addr() % 64, 0);
+                        }
+                    }
+                    assert!(wire.is_empty());
+                    assert!(
+                        job.x
+                            .iter()
+                            .chain(job.y.iter())
+                            .flat_map(|v| v.to_le_bytes())
+                            .eq(payload)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

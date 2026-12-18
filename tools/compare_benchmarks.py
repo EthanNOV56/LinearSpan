@@ -243,6 +243,9 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=Fal
             if any(row.plan != tables[0][key].plan for key, row in rows.items()):
                 raise ValueError(f"{path}: inconsistent sample plans or TSV formats")
         for (_, threads, name, _), row in rows.items():
+            if ((strict or all_rivals) and row.side == "paired" and row.role == "required"
+                    and row.plan is not None and (not row.plan[0] or row.plan[2] % 2)):
+                raise ValueError(f"{path}: unbalanced paired timing plan for {name}")
             binaries.add(row.binary)
             if len(binaries) != 1 or (all_rivals and row.binary is None):
                 raise ValueError(f"{path}: missing or inconsistent benchmark binary SHA-256")

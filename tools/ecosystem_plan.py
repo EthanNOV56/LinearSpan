@@ -95,41 +95,43 @@ class Case:
         return regime or ("8" if rival.startswith("scipy-") else "7"), str(self.threads), self.name, rival
 
 
+# Timed counts are even. Each side starts half the alternating rounds,
+# or receives two independent process blocks of exactly equal length.
 def regressions():
     """Time mathematical properties from upstream-regressions.md, rebuilt independently."""
     for m, scale, inner in ((17, "tiny pairs", 512), (4099, "large pairs", 64)):
-        yield Case("norm", m, 1, 1, inner, 9, scale)
+        yield Case("norm", m, 1, 1, inner, 10, scale)
     for layout in ("packed", "skiprows", "skipcols"):
-        yield Case("gram", 4099, 17, 1, 4, 7, layout)
-    yield Case("cholrhs", 35, 35, 1, 64, 7, "2I+11T")
-    yield Case("cholinverse", 35, 35, 1, 16, 7, "2I+11T")
+        yield Case("gram", 4099, 17, 1, 4, 8, layout)
+    yield Case("cholrhs", 35, 35, 1, 64, 8, "2I+11T")
+    yield Case("cholinverse", 35, 35, 1, 16, 8, "2I+11T")
     for m, n in ((27, 6), (6, 27)):
-        yield Case("svd", m, n, 1, 16, 7, "rank-one")
+        yield Case("svd", m, n, 1, 16, 8, "rank-one")
     for lost in (0, 1, 2):
-        yield Case("svd", 32, 9, 1, 16, 7, f"Walsh loss {lost}")
-    yield Case("eigh", 32, 32, 1, 16, 7, "cutoff")
+        yield Case("svd", 32, 9, 1, 16, 8, f"Walsh loss {lost}")
+    yield Case("eigh", 32, 32, 1, 16, 8, "cutoff")
 
 
 def cases(threads):
     if threads == 1:
         for n, inner in ((4099, 256), (1_000_000, 4)):
-            yield Case("dot", n, 1, threads, inner, 9)
-        yield Case("gemv", 252, 1000, threads, 20, 9)
+            yield Case("dot", n, 1, threads, inner, 10)
+        yield Case("gemv", 252, 1000, threads, 20, 10)
     for n, inner in ((8, 512), (32, 128), (128, 12), (256, 4), (512, 1), (1024, 1)):
         if threads == 1 or n >= 128:
-            yield Case("gemm", n, n, threads, inner, 9 if n <= 256 else 5)
+            yield Case("gemm", n, n, threads, inner, 10 if n <= 256 else 6)
     for op in ("gram", "weighted"):
-        yield Case(op, 50_000, 20, threads, 2, 7)
-    yield Case("syrk_diag", 252, 1000, threads, 1, 7)
+        yield Case(op, 50_000, 20, threads, 2, 8)
+    yield Case("syrk_diag", 252, 1000, threads, 1, 8)
     for op in ("cholesky", "solve", "eigh", "svd"):
         for n in (32, 128, 256, 512, 1024):
             if threads == 1 or n >= 128:
                 fast = op in ("cholesky", "solve")
                 inner = (32 if fast else 4) if n == 32 else (4 if fast and n == 128 else 1)
-                yield Case(op, n, n, threads, inner, 7 if n <= 128 else 5 if n <= 512 else 3)
+                yield Case(op, n, n, threads, inner, 8 if n <= 128 else 6 if n <= 512 else 4)
     for m, n, inner in ((20, 5, 256), (32, 16, 64), (50_000, 20, 1)):
         if threads == 1 or m > 32:
-            yield Case("lstsq", m, n, threads, inner, 7)
+            yield Case("lstsq", m, n, threads, inner, 8)
     if threads == 1:
         yield from regressions()
 
@@ -137,19 +139,19 @@ def cases(threads):
 def scipy_cases(threads):
     """Specialist comparisons, including driver choices within LAPACK."""
     for n in (128, 512):
-        samples = 7 if n == 128 else 5
+        samples = 8 if n == 128 else 6
         yield Case("cholesky", n, n, threads, 4 if n == 128 else 1, samples,
                    drivers=("scipy-potrf",))
         yield Case("eigh", n, n, threads, 1, samples, drivers=("scipy-evr", "scipy-evd"))
         yield Case("svd", n, n, threads, 1, samples, drivers=("scipy-gesdd", "scipy-gesvd"))
-    yield Case("lstsq", 50_000, 20, threads, 1, 7, drivers=("scipy-gelsy", "scipy-gelsd"))
+    yield Case("lstsq", 50_000, 20, threads, 1, 8, drivers=("scipy-gelsy", "scipy-gelsd"))
     if threads == 1:
-        yield Case("cholrhs", 35, 35, 1, 64, 7, "2I+11T", ("scipy-potrs",))
-        yield Case("hp", 100_000, 3, 1, 1, 7, drivers=("scipy-pbtrf-pbtrs",))
-        yield Case("hpreuse", 100_000, 3, 1, 1, 7, drivers=("scipy-pbtrs",))
-        yield Case("griddirect", 50, 1, 1, 1, 7, drivers=("scipy-SuperLU",))
-        yield Case("gridcg", 50, 1, 1, 1, 7, drivers=("scipy-cg",))
-        yield Case("lyapunov", 32, 32, 1, 4, 7, drivers=("scipy-bilinear",))
+        yield Case("cholrhs", 35, 35, 1, 64, 8, "2I+11T", ("scipy-potrs",))
+        yield Case("hp", 100_000, 3, 1, 1, 8, drivers=("scipy-pbtrf-pbtrs",))
+        yield Case("hpreuse", 100_000, 3, 1, 1, 8, drivers=("scipy-pbtrs",))
+        yield Case("griddirect", 50, 1, 1, 1, 8, drivers=("scipy-SuperLU",))
+        yield Case("gridcg", 50, 1, 1, 1, 8, drivers=("scipy-cg",))
+        yield Case("lyapunov", 32, 32, 1, 4, 8, drivers=("scipy-bilinear",))
 
 
 def solver_cases(threads, engine):

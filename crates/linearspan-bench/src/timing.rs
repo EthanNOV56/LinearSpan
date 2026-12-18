@@ -54,6 +54,8 @@ fn sample(inner: usize, f: &mut impl FnMut() -> Result<(), String>) -> Result<u1
 
 /// Each side runs once per round. Alternate the first timed side to
 /// distribute thermal drift and cache order across both implementations.
+/// An even number of timed rounds gives each side the same number of
+/// consecutive batches, independent of which side ends the warm-up.
 pub(crate) fn pair(
     warmups: usize,
     samples: usize,
@@ -61,9 +63,13 @@ pub(crate) fn pair(
     mut left: impl FnMut() -> Result<(), String>,
     mut right: impl FnMut() -> Result<(), String>,
 ) -> Result<(Timing, Timing), String> {
+    if warmups == 0 || samples == 0 || !samples.is_multiple_of(2) {
+        return Err("paired timing requires a warm-up and a positive even sample count".into());
+    }
+    let rounds = warmups.checked_add(samples).ok_or("too many rounds")?;
     let mut a = Vec::with_capacity(samples);
     let mut b = Vec::with_capacity(samples);
-    for i in 0..warmups + samples {
+    for i in 0..rounds {
         let (x, y) = if i.is_multiple_of(2) {
             (sample(inner, &mut left)?, sample(inner, &mut right)?)
         } else {
@@ -108,7 +114,7 @@ mod tests {
         let order = RefCell::new(Vec::new());
         let (a, b) = pair(
             1,
-            3,
+            4,
             2,
             || {
                 order.borrow_mut().push('a');
@@ -122,10 +128,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             order.into_inner().into_iter().collect::<String>(),
-            "aabbbbaaaabbbbaa"
+            "aabbbbaaaabbbbaaaabb"
         );
-        assert_eq!(a.elapsed_ns.len(), 3);
-        assert_eq!(b.elapsed_ns.len(), 3);
+        assert_eq!(a.elapsed_ns.len(), 4);
+        assert_eq!(b.elapsed_ns.len(), 4);
         let t = Timing::new(1, 2, vec![16, 4, 8, 6]).unwrap();
         assert_eq!((t.median_ns, t.min_ns), (3.5, 2.));
         assert_eq!(t.raw(), "16,4,8,6");
@@ -133,11 +139,46 @@ mod tests {
     }
 
     #[test]
+    fn timed_rounds_balance_repeats_after_either_warmup_order() {
+        for warmups in [1, 2] {
+            let order = RefCell::new(Vec::new());
+            pair(
+                warmups,
+                10,
+                1,
+                || {
+                    order.borrow_mut().push(0);
+                    Ok(())
+                },
+                || {
+                    order.borrow_mut().push(1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let order = order.into_inner();
+            let mut repeats = [0; 2];
+            for round in 0..10 {
+                let i = 2 * (warmups + round);
+                assert_ne!(order[i], order[i + 1]);
+                if order[i] == order[i - 1] {
+                    repeats[order[i]] += 1;
+                }
+            }
+            assert_eq!(repeats, [5, 5]);
+        }
+        for n in [0, 3, 9] {
+            assert!(pair(2, n, 1, || panic!(), || panic!()).is_err());
+        }
+        assert!(pair(0, 10, 1, || panic!(), || panic!()).is_err());
+    }
+
+    #[test]
     fn errors_stop_the_current_pair() {
         let mut right_count = 0;
         let failed = pair(
-            0,
-            5,
+            1,
+            6,
             1,
             || Err("factorization failed".into()),
             || {

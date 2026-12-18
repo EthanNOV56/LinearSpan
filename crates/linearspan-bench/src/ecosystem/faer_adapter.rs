@@ -7,6 +7,7 @@ use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
 use faer::{Accum, Mat, MatRef, Par, Side};
 
 pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
+    let rhs = &job.y[..];
     let (m, n) = (job.m, job.n);
     let par = if job.threads == 1 {
         Par::Seq
@@ -19,7 +20,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
     } else {
         MatRef::from_column_major_slice(&job.x, m, n)
     };
-    let b = MatRef::from_column_major_slice(&job.y, job.y.len(), 1);
+    let b = MatRef::from_column_major_slice(rhs, rhs.len(), 1);
     match job.op {
         Op::Norm => session.run(|save| {
             let value = black_box(a).norm_l2();
@@ -84,7 +85,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
             session.run(|save| {
                 let x = black_box(a);
                 let right = if job.op == Op::Weighted {
-                    let w = black_box(&job.y);
+                    let w = black_box(rhs);
                     for j in 0..n {
                         for i in 0..m {
                             wx[(i, j)] = w[i] * x[(i, j)];
@@ -121,7 +122,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                     }
                 }
                 if job.op == Op::SyrkDiag {
-                    for (j, &d) in black_box(&job.y).iter().enumerate() {
+                    for (j, &d) in black_box(rhs).iter().enumerate() {
                         result[(j, j)] += d;
                     }
                 }

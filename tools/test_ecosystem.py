@@ -125,6 +125,38 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual((left, right), ([5, 8, 9], [6, 7, 10]))
         self.assertEqual(run.stats(left, 2), (4., 2.5))
 
+    def test_all_timed_pairs_balance_batch_order(self):
+        for schedule in plan.SCHEDULES.values():
+            for threads in (1, 4):
+                for case in schedule(threads):
+                    n = case.samples
+                    self.assertGreater(n, 0)
+                    self.assertEqual(n % 2, 0, case)
+                    if threads == 4:
+                        self.assertEqual(list(run.blocks(n)),
+                                         [(i, n // 2) for i in (0, 1, 1, 0)])
+
+        for warm in (1, 2):
+            history = []
+
+            class Side:
+                def __init__(self, key):
+                    self.key = key
+
+                def sample(self):
+                    elapsed = 1 if history and history[-1] == self.key else 3
+                    history.append(self.key)
+                    return elapsed
+
+            left, right = run.pair(Side("L"), Side("R"), warm, 10)
+            self.assertEqual((left.count(1), right.count(1)), (5, 5))
+            self.assertEqual(run.stats(left, 1), run.stats(right, 1))
+
+        for threads in (1, 4):
+            case = replace(next(plan.cases(threads)), samples=9)
+            with self.assertRaisesRegex(ValueError, "even sample count"):
+                run.measure(SimpleNamespace(smoke=False), case, "faer", None, None, None)
+
     def test_only_the_active_runtime_receives_the_thread_budget(self):
         for engine in ("linearspan", "faer", "ndarray-linalg", "numpy", "scipy-evd"):
             self.assertEqual(set(run.thread_budget(engine, 1).values()), {"1"})
@@ -294,6 +326,27 @@ class NumericalTests(unittest.TestCase):
         else:
             import ecosystem_validation as validate
         cls.api = validate
+
+    def test_vector_alignment_preserves_the_physical_packet(self):
+        import numpy as np
+        for case in plan.cases(1):
+            if case.op not in ("dot", "norm"):
+                continue
+            x, y = self.api.fixture(case)
+            self.assertEqual(x.shape, (case.rows, 1))
+            self.assertEqual(y.shape, (case.rows if case.op == "dot" else 0,))
+            for v in (x, y):
+                if v.size:
+                    self.assertEqual(v.ctypes.data % 64, 0)
+                    self.assertTrue(v.flags.c_contiguous)
+            if case.op == "dot":
+                rng = np.random.Generator(np.random.PCG64(case.seed))
+                expected = rng.uniform(-1., 1., size=2 * case.rows)
+            else:
+                expected = np.zeros(case.rows)
+                expected[:4] = -3. * self.api.norm_scale(case)
+                expected[-4:] = 4. * self.api.norm_scale(case)
+            self.assertEqual(run.wire_input(case, x, y), expected.astype("<f8").tobytes())
 
     def test_native_kernel_and_independent_checks(self):
         import numpy as np

@@ -250,7 +250,7 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
         ));
         let (t_ls, t_f) = pair(
             2,
-            9,
+            10,
             inner,
             || {
                 work_ls
@@ -292,7 +292,7 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
 
         let (t_ls_hi, t_f_hi) = pair(
             2,
-            7,
+            8,
             inner,
             || {
                 let f = Cholesky::factor_with_par(a_src.as_ref(), Par::Seq)
@@ -327,7 +327,7 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
         let mut other = crate::batch_qr::FaerQr::new(m, p);
         let (t_ls, t_f) = pair(
             2,
-            9,
+            10,
             inner,
             || {
                 SmallQr::solve_ls_into(x.as_ref(), y.as_ref(), 1.0e-12, out.as_mut(), &mut ws)
@@ -351,7 +351,7 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
 
         let (t_ls_hi, t_f_hi) = pair(
             2,
-            7,
+            8,
             inner,
             || {
                 let sol = SmallQr::factor(x.as_ref(), 1.0e-12)
@@ -375,7 +375,7 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
     }
 
     crate::batch_qr::run(table)?;
-    measure_symeig(table, 32, Par::Seq, 9)?;
+    measure_symeig(table, 32, Par::Seq, 10)?;
 
     // 1c. Small GEMM & SYRK (8, 16, 32)
     for &(n, inner) in &[(8usize, 600usize), (16, 200), (32, 60)] {
@@ -389,7 +389,7 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
         let mut c_f = faer::Mat::<f64>::zeros(n, n);
         let (t_ls_gemm, t_f_gemm) = pair(
             2,
-            9,
+            10,
             inner,
             || {
                 blas::gemm_into(
@@ -422,7 +422,7 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
 
         let (t_ls_syrk, t_f_syrk) = pair(
             2,
-            9,
+            10,
             inner,
             || {
                 blas::syrk_into(0.0, c.as_mut(), 1.0, a.as_ref(), Par::Seq, &mut ws)
@@ -487,7 +487,7 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
 
         let (t_ls, t_f) = pair(
             2,
-            7,
+            8,
             3,
             || {
                 blas::gram_xtx_into(g_ls.as_mut(), x.as_ref(), par_ls, &mut ws)
@@ -529,7 +529,7 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
         let mut wx_f = faer::Mat::<f64>::zeros(m, p);
         let (t_ls_w, t_f_w) = pair(
             2,
-            7,
+            8,
             3,
             || {
                 blas::gram_xtwx_into(g_ls.as_mut(), x.as_ref(), w.as_slice(), par_ls, &mut ws)
@@ -573,7 +573,7 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
 
         // Adaptive, pivoted and original-order designs have distinct rows.
         let qr_flops = 2.0 * (m * p * p) as f64 - (2.0 / 3.0) * (p * p * p) as f64;
-        measure_qr(table, &x, par_ls, tag, 5, qr_flops)?;
+        measure_qr(table, &x, par_ls, tag, 6, qr_flops)?;
 
         // 252 x 1000 native row-major SYRK (A A^T)
         let r_m = 252;
@@ -588,7 +588,7 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
 
         let (t_ls_rm, t_f_rm) = pair(
             2,
-            7,
+            8,
             2,
             || {
                 blas::syrk_into(0.0, c_rm.as_mut(), 1.0, a_rm.as_ref(), par_ls, &mut ws)
@@ -640,7 +640,7 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
         let mut other = vec![0.; r_k * r_k];
         let (left, right) = pair(
             2,
-            7,
+            8,
             1,
             || {
                 blas::syrk_plus_diag_into(
@@ -752,10 +752,10 @@ fn bench_regime_3_medium_large_dense(mut table: Table) -> Result<(), String> {
             let inv_f = ls_to_faer(inv_m.as_ref());
 
             let (samples_fast, inner_fast, samples_slow) = match n {
-                128 => (7, 3, 5),
-                256 => (5, 1, 5),
-                512 => (5, 1, 3),
-                _ => (3, 1, 3),
+                128 => (8, 3, 6),
+                256 => (6, 1, 6),
+                512 => (6, 1, 4),
+                _ => (4, 1, 4),
             };
 
             // GEMM
@@ -911,7 +911,7 @@ pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
     bench_regime_1_small_batch(table)?;
     if small_only {
         // Replay the sequential dense N=128 case without counting it twice in full.
-        return measure_symeig(Table { regime: 3, ..table }, 128, Par::Seq, 5);
+        return measure_symeig(Table { regime: 3, ..table }, 128, Par::Seq, 6);
     }
     let pool_size = faer::Par::rayon(0).degree();
     if !tsv {

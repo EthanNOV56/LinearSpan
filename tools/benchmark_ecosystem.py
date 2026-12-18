@@ -273,6 +273,8 @@ def blocks(samples):
 
 
 def measure(args, case, rival, x, y, payload):
+    if not args.smoke and (case.samples <= 0 or case.samples % 2):
+        raise ValueError("paired timing requires a positive even sample count")
     samples = 1 if args.smoke else case.samples
     warmups = 1 if args.smoke else 2
     errors, usage_pair = [0., 0.], []

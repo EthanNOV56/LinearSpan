@@ -55,7 +55,7 @@ fn hp(table: Table) -> Result<(), String> {
     check_solution(bands, b, &reference()?)?;
     let (ls, other) = pair(
         1,
-        7,
+        8,
         1,
         || {
             black_box(owned()?);
@@ -96,7 +96,7 @@ fn hp(table: Table) -> Result<(), String> {
     let mut y = vec![0.; n];
     let (ls, other) = pair(
         1,
-        7,
+        8,
         1,
         || {
             bc.solve_into(b, &mut x).map_err(|e| e.to_string())?;
@@ -128,7 +128,7 @@ fn hp(table: Table) -> Result<(), String> {
         let (mut tx, mut ty) = (0., 0.);
         let (ls, other) = pair(
             1,
-            7,
+            8,
             1,
             || {
                 tx = black_box(
@@ -177,7 +177,7 @@ fn grid_system(table: Table) -> Result<(), String> {
     }
     let (ls, other) = pair(
         1,
-        7,
+        8,
         1,
         || {
             black_box(order()?);
@@ -204,7 +204,7 @@ fn grid_system(table: Table) -> Result<(), String> {
     grid::check_residual(a, b, &column(&chol_f.solve(&bf))?, 1e-12)?;
     let (ls, other) = pair(
         1,
-        7,
+        8,
         1,
         || {
             black_box(factor()?.solve(b).map_err(|e| e.to_string())?);
@@ -222,7 +222,7 @@ fn grid_system(table: Table) -> Result<(), String> {
     let mut xf = bf.clone();
     let (ls, other) = pair(
         2,
-        9,
+        10,
         20,
         || {
             chol.solve_into(b, &mut x, &mut work)
@@ -247,7 +247,7 @@ fn grid_system(table: Table) -> Result<(), String> {
     let (mut x_it, mut y_it) = (0, 0);
     let (ls, other) = pair(
         1,
-        7,
+        8,
         1,
         || {
             x.fill(0.);

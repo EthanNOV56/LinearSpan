@@ -9,6 +9,14 @@ else:
     from ecosystem_plan import BLAS, PITCHED, PREPARED
 
 
+def aligned_vector(n):
+    # Match the Rust vector workers before any timer starts. The input
+    # addresses otherwise depend on the preceding fixture allocations.
+    raw = np.empty(n + 7, dtype=np.float64)
+    start = (-raw.ctypes.data % 64) // raw.itemsize
+    return raw[start:start+n]
+
+
 def norm_scale(case):
     return 2.**(-300 if case.variant == "tiny pairs" else 300)
 
@@ -47,11 +55,17 @@ def fixture(case):
         q = rng.uniform(-1., 1., size=(n, n))
         a = np.diag(-.875*np.ones(n-1), -1)
         return np.asfortranarray(a), np.asfortranarray(q + q.T)
-    if op == "norm":
-        x = np.zeros((m, 1))
-        x[:4] = -3.*norm_scale(case)
-        x[-4:] = 4.*norm_scale(case)
-        return x, np.empty(0)
+    if op in ("dot", "norm"):
+        x = aligned_vector(m).reshape(m, 1)
+        if op == "norm":
+            x.fill(0.)
+            x[:4] = -3.*norm_scale(case)
+            x[-4:] = 4.*norm_scale(case)
+            return x, np.empty(0)
+        y = aligned_vector(m)
+        x[:] = rng.uniform(-1., 1., x.shape)
+        y[:] = rng.uniform(-1., 1., y.shape)
+        return x, y
     if op in PREPARED:
         x = np.asfortranarray(2.*np.eye(n) + 1.)
         y = np.empty(0)
@@ -92,7 +106,7 @@ def fixture(case):
     elif op == "syrk_diag":
         y = rng.uniform(0.0001, 0.0023, n)
     else:
-        count = {"gemv": n, "dot": m, "weighted": m, "solve": m, "lstsq": m}.get(op, 0)
+        count = {"gemv": n, "weighted": m, "solve": m, "lstsq": m}.get(op, 0)
         y = rng.uniform(-1., 1., count)
     order = "C" if op in ("gemv", "syrk_diag") else "F"
     return np.asarray(x, order=order), y

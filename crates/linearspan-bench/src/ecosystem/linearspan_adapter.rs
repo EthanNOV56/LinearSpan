@@ -8,6 +8,7 @@ use super::{Job, Op, Session, error, matrix};
 
 pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
     let (m, n) = (job.m, job.n);
+    let (values, y) = (&job.x[..], &job.y[..]);
     let par = if job.threads == 1 {
         Par::Seq
     } else {
@@ -17,7 +18,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
         let (grid, _) = crate::data::build_grid_laplacian_2d(m, job.x[0])?;
         return session.run(|save| {
             let a = black_box(&grid);
-            let b = black_box(&job.y);
+            let b = black_box(y);
             let sol = if job.op == Op::GridDirect {
                 linearspan::SparseCholesky::factor(a).and_then(|f| f.solve(b))
             } else {
@@ -32,11 +33,10 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
         });
     }
     let (rs, cs) = job.strides;
-    let x = MatRef::from_strided_slice(&job.x, m, n, rs, cs).map_err(error)?;
-    let y = &job.y;
+    let x = MatRef::from_strided_slice(values, m, n, rs, cs).map_err(error)?;
     match job.op {
         Op::Norm => session.run(|save| {
-            let norm = linearspan::l2_norm(black_box(&job.x));
+            let norm = linearspan::l2_norm(black_box(values));
             black_box(norm);
             if let Some(dst) = save {
                 dst.push(norm);
@@ -44,7 +44,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
             Ok(())
         }),
         Op::Dot => session.run(|save| {
-            let s = blas::dot(black_box(&job.x), black_box(y)).map_err(error)?;
+            let s = blas::dot(black_box(values), black_box(y)).map_err(error)?;
             black_box(s);
             if let Some(dst) = save {
                 dst.push(s);

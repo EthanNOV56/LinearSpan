@@ -139,6 +139,19 @@ class BenchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "TSV formats"):
             self.compare(first, self.write(self.versioned, "c", bench.VERSIONED_HEADER))
 
+    def test_strict_timing_requires_balanced_pairs(self):
+        for warmup, raw, expected in [(2, "5,4,8,5", "12,10,8,10"),
+                                      (0, "5,4,8,5", "12,10,8,10"),
+                                      (2, "5,4,8", "12,10,8")]:
+            data = [row + f"\t{warmup}\t2\t{raw}\t{expected}" for row in self.versioned]
+            tables = [self.write(data, key, bench.SAMPLED_HEADER) for key in ("a", "b")]
+            self.assertEqual(self.compare(*tables), 0)
+            if not warmup or len(raw.split(",")) % 2:
+                with self.assertRaisesRegex(ValueError, "unbalanced paired"):
+                    self.compare(*tables, strict=True)
+            else:
+                self.assertEqual(self.compare(*tables, strict=True), 0)
+
     def test_one_sided_samples_must_leave_the_other_side_empty(self):
         self.write(self.cases[-1:], "cases", bench.CASE_HEADER)
         row = self.full[-1] + "\tfaer\tobservation\t0.23.2\tpass\t1\t1\t\t2,3,4"

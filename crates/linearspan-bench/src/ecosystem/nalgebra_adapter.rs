@@ -7,11 +7,12 @@ use nalgebra::linalg::{SVD, SymmetricEigen};
 use nalgebra::{DMatrix, DMatrixView, DVector, DVectorView, Dyn};
 
 pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
+    let rhs = &job.y[..];
     let (m, n) = (job.m, job.n);
     let (rs, cs) = job.strides;
     let x = DMatrixView::<f64, Dyn, Dyn>::from_slice_with_strides(&job.x, m, n, rs, cs);
     let xt = DMatrixView::<f64, Dyn, Dyn>::from_slice_with_strides(&job.x, n, m, cs, rs);
-    let y = DVectorView::from_slice(&job.y, job.y.len());
+    let y = DVectorView::from_slice(rhs, rhs.len());
     match job.op {
         Op::Norm => {
             let a = DVectorView::from_slice(&job.x, m);
@@ -121,7 +122,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                         };
                         out.gemm(scale, &black_box(xt), &a, 0.);
                         if job.op == Op::SyrkDiag {
-                            for (j, &d) in black_box(&job.y).iter().enumerate() {
+                            for (j, &d) in black_box(rhs).iter().enumerate() {
                                 out[(j, j)] += d;
                             }
                         }
