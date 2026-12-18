@@ -19,7 +19,8 @@
 //!    - Supervariable detection and merging via order-independent 64-bit hash buckets.
 //! 3. **Exact symbolic Cholesky analysis** (Liu 1990; Gilbert, Ng & Peyton 1994;
 //!    Davis *Direct Methods for Sparse Linear Systems*, Ch. 4):
-//!    - Elimination tree (`etree`) via virtual path compression.
+//!    - Elimination tree from the earliest neighbor in each exact reach, or
+//!      by virtual path compression for deferred dense vertices and fixed orders.
 //!    - Iterative topological DFS postordering (`postorder_etree`) preserving exact
 //!      fill-in while making every elimination subtree contiguous.
 //!    - The exact reach of an eliminated supervariable gives the strict
@@ -176,15 +177,16 @@ pub fn strict_lnz_for_order(
     perm: &[usize],
 ) -> Result<usize> {
     validate_csc_pattern(n, col_ptr, row_idx)?;
-    let mut inv = inverse_order(n, perm)?;
+    let mut inv = inverse_order(n, perm, Vec::new())?;
     let (ptr, rows) = canonical_graph(n, col_ptr, row_idx)?;
     let mut perm = perm.to_vec();
-    let parent = postorder_etree(&ptr, &rows, &mut perm, &mut inv);
+    let raw = etree(&ptr, &rows, &perm, &inv);
+    let parent = postorder_etree(&raw, &mut perm, &mut inv);
     let counts = col_counts(&ptr, &rows, &perm, &inv, &parent)?;
     counts.into_iter().try_fold(0, add_count)
 }
 
-fn inverse_order(n: usize, perm: &[usize]) -> Result<Vec<usize>> {
+fn inverse_order(n: usize, perm: &[usize], mut inv: Vec<usize>) -> Result<Vec<usize>> {
     if perm.len() != n {
         return Err(Error::DimensionMismatch {
             context: "elimination order length".to_owned(),
@@ -192,7 +194,8 @@ fn inverse_order(n: usize, perm: &[usize]) -> Result<Vec<usize>> {
             actual: perm.len(),
         });
     }
-    let mut inv = vec![NONE; n];
+    inv.clear();
+    inv.resize(n, NONE);
     for (k, &orig) in perm.iter().enumerate() {
         if orig >= n || inv[orig] != NONE {
             return Err(Error::InvalidInput {
@@ -257,9 +260,13 @@ pub(crate) fn lower_symbolic(a: CscView<'_, f64>, diagonal: &[usize]) -> Result<
 
 fn symbolic_analysis(ptr: &[usize], rows: &[usize]) -> Result<SymbolicCholesky> {
     let n = ptr.len() - 1;
-    let (mut perm, exact) = run_amd_quotient_graph(n, ptr, rows)?;
-    let mut inv_perm = inverse_order(n, &perm)?;
-    let parent = postorder_etree(ptr, rows, &mut perm, &mut inv_perm);
+    let QuotientOrder {
+        mut perm,
+        mut inv_perm,
+        parent_by_vertex,
+        exact,
+    } = run_amd_quotient_graph(n, ptr, rows)?;
+    let parent = postorder_etree(&parent_by_vertex, &mut perm, &mut inv_perm);
 
     // A deferred dense vertex is missing from the quotient graph. Count on
     // the original graph in that case, just as for a caller-supplied order.
@@ -454,6 +461,7 @@ fn symmetric_adjacency<'a>(
 
 /// Liu's virtual path compression on the permuted strict upper triangle.
 /// Read the original symmetric adjacency directly in elimination order.
+/// Return parent links in original vertex IDs, as for the quotient graph.
 fn etree(ptr: &[usize], rows: &[usize], perm: &[usize], inv: &[usize]) -> Vec<usize> {
     let n = perm.len();
     let mut parent = vec![NONE; n];
@@ -465,7 +473,7 @@ fn etree(ptr: &[usize], rows: &[usize], perm: &[usize], inv: &[usize]) -> Vec<us
                 let next = ancestor[r];
                 ancestor[r] = k;
                 if next == NONE {
-                    parent[r] = k;
+                    parent[perm[r]] = v;
                     break;
                 }
                 r = next;
@@ -476,19 +484,14 @@ fn etree(ptr: &[usize], rows: &[usize], perm: &[usize], inv: &[usize]) -> Vec<us
 }
 
 /// Assign each subtree a contiguous interval in DFS postorder. Parents
-/// have larger indices, so subtree sizes accumulate bottom-up and the
-/// reverse scan distributes intervals to children from right to left.
+/// follow their children in `perm`, so walking it forward accumulates subtree
+/// sizes and the reverse scan assigns child intervals from right to left.
 /// This visits roots and siblings in increasing index order without a stack.
-fn postorder_etree(
-    ptr: &[usize],
-    rows: &[usize],
-    perm: &mut [usize],
-    inv: &mut [usize],
-) -> Vec<usize> {
+fn postorder_etree(raw: &[usize], perm: &mut [usize], inv: &mut [usize]) -> Vec<usize> {
     let n = perm.len();
-    let raw = etree(ptr, rows, perm, inv);
     let mut size = vec![1_usize; n + 1];
-    for (j, &p) in raw.iter().enumerate() {
+    for &j in perm.iter() {
+        let p = raw[j];
         if p != NONE {
             size[p] += size[j];
         }
@@ -498,15 +501,15 @@ fn postorder_etree(
     let mut end = size;
     end[n] = n; // virtual parent of all roots
     let mut parent = vec![NONE; n];
-    for j in (0..n).rev() {
+    for &j in perm.iter().rev() {
         let p = raw[j].min(n);
         let k = end[p] - 1;
         end[p] -= end[j];
         end[j] = k;
         if p != n {
-            parent[k] = inv[perm[p]];
+            parent[k] = inv[p];
         }
-        inv[perm[j]] = k;
+        inv[j] = k;
     }
     for (orig, &k) in inv.iter().enumerate() {
         perm[k] = orig;
@@ -610,7 +613,9 @@ fn union_find_root(mut u: usize, ancestor: &mut [usize]) -> usize {
 // Keep adjacency, active weight, degree key and its bucket links together.
 // A principal vertex has nonzero weight. When it becomes a clique element
 // its weight is zero and its row lists surviving neighbors. Merged vertices
-// and absorbed elements have empty rows.
+// and absorbed elements have no live entries. A retired element awaiting
+// its parent keeps the clique length in `elements`, the last eliminated
+// member in `prev` and a link to the next pending element in `next`.
 #[derive(Clone, Copy, Default)]
 struct Row {
     start: usize,
@@ -699,18 +704,20 @@ impl DegreeBuckets {
     }
 }
 
-/// Pack only live rows. Every pivot replaces its own row and all absorbed
-/// rows by a subset of their union. Every updated vertex trades at least
-/// one incident entry for the new element. The total live length therefore
-/// never exceeds the initial adjacency length.
+/// Each pivot replaces its own row and its incident elements by a subset
+/// of their union. Each survivor gives up at least one slot for the new
+/// element. An aggressively absorbed element was outside this union, so
+/// retaining its row cannot exceed the original adjacency length.
 #[cold]
 fn compact_iw(rows: &mut [Row], iw: &mut Vec<usize>, scratch: &mut Vec<usize>) -> Result<()> {
     scratch.clear();
     crate::reserve_len(scratch, iw.capacity())?;
     for row in rows {
         let start = scratch.len();
-        if row.len != 0 {
-            scratch.extend_from_slice(&iw[row.start..row.start + row.len]);
+        // Only a pending parent has zero live length but a saved clique.
+        let len = row.len.max(row.elements);
+        if len != 0 {
+            scratch.extend_from_slice(&iw[row.start..row.start + len]);
         }
         row.start = start;
     }
@@ -776,17 +783,26 @@ fn visit(
     }
 }
 
+struct QuotientOrder {
+    perm: Vec<usize>,
+    inv_perm: Vec<usize>,
+    // Before postordering both endpoints are original vertex IDs.
+    parent_by_vertex: Vec<usize>,
+    exact: Option<Vec<usize>>,
+}
+
 /// Run Amestoy–Davis–Duff quotient-graph AMD on clean symmetric adjacency `(adj_ptr, adj_idx)`.
 ///
-/// Return the raw permutation and, if there were no deferred dense vertices,
-/// exact strict column counts indexed by the original vertex.
-fn run_amd_quotient_graph(
-    n: usize,
-    adj_ptr: &[usize],
-    adj_idx: &[usize],
-) -> Result<(Vec<usize>, Option<Vec<usize>>)> {
+/// Also recover the elimination tree and exact strict column counts when
+/// every vertex participates in the quotient graph.
+fn run_amd_quotient_graph(n: usize, adj_ptr: &[usize], adj_idx: &[usize]) -> Result<QuotientOrder> {
     if adj_idx.is_empty() {
-        return Ok(((0..n).collect(), Some(vec![0; n])));
+        return Ok(QuotientOrder {
+            perm: (0..n).collect(),
+            inv_perm: (0..n).collect(),
+            parent_by_vertex: vec![NONE; n],
+            exact: Some(vec![0; n]),
+        });
     }
 
     // Preserve the AMD dense-vertex threshold: max(16, 10 * floor(sqrt(n))).
@@ -800,6 +816,10 @@ fn run_amd_quotient_graph(
         }
     }
 
+    // Allocate the two permutation buffers before the transient graph.
+    // Reuse the member-list tails for the inverse once all groups retire.
+    let mut raw_perm = Vec::with_capacity(n);
+    let mut member_tail: Vec<usize> = (0..n).collect();
     let total_edges = adj_ptr[n];
     let init_iw_cap = total_edges + (total_edges / 5) + (2 * n) + 16;
     let mut iw = Vec::new();
@@ -810,13 +830,12 @@ fn run_amd_quotient_graph(
     let mut iw_scratch = Vec::new();
     let mut rows = crate::filled_vec(n, Row::default())?;
 
-    // Singly linked member list per active supervariable (head is always `i` itself)
-    // for O(1) supervariable merging.
-    let mut member_tail: Vec<usize> = (0..n).collect();
+    // A merged group forms a clique eliminated in list order. Each member
+    // except the last therefore has its successor as its tree parent.
     let mut member_next = vec![NONE; n];
+    let mut pending = NONE;
 
     let mut buckets = DegreeBuckets::new(n);
-    let mut raw_perm = Vec::with_capacity(n);
     let mut n_active = 0_usize;
 
     // Populate initial quotient graph with non-dense edges; eliminate degree-0 vertices upfront.
@@ -902,6 +921,9 @@ fn run_amd_quotient_graph(
                     visit(&mut rows, &iw, &mut buckets, &mut lp, &mut lp_mass, p, j);
                 }
                 rows[e].len = 0;
+                // The first pivot incident to this clique is the first
+                // later neighbor of its final member.
+                member_next[member_tail[e]] = p;
             }
         }
         for &j in &iw[start + ne..start + len] {
@@ -955,8 +977,14 @@ fn run_amd_quotient_graph(
                 if rows[e].len != 0 {
                     let rem = rows[e].next; // external mass
                     if rem == 0 {
-                        // Aggressive absorption: L_e \subseteq L_p.
+                        // Aggressive absorption: L_e \subseteq L_p, but p is
+                        // outside L_e. Retire the element and save its clique
+                        // until we know which member is eliminated first.
+                        rows[e].elements = rows[e].len;
                         rows[e].len = 0;
+                        rows[e].next = pending;
+                        rows[e].prev = member_tail[e];
+                        pending = e;
                     } else {
                         indices[w_e] = e;
                         w_e += 1;
@@ -1000,6 +1028,7 @@ fn run_amd_quotient_graph(
                     rows[j].degree = rows[j].degree.saturating_sub(nvi);
                     rows[i].weight = 0;
                     rows[i].len = 0;
+                    rows[i].elements = 0;
                     break;
                 }
                 j = rows[j].next;
@@ -1016,6 +1045,7 @@ fn run_amd_quotient_graph(
         if survivors.len() <= 1 {
             // A singleton clique adds zero external edges.
             if let Some(&only) = survivors.first() {
+                member_next[member_tail[p]] = only;
                 buckets.insert(&mut rows, only);
             }
             continue;
@@ -1054,10 +1084,36 @@ fn run_amd_quotient_graph(
 
     // Order deferred dense vertices last.
     raw_perm.extend_from_slice(&dense_nodes);
-    let exact = dense_nodes
-        .is_empty()
-        .then(|| rows.into_iter().map(|r| r.degree).collect());
-    Ok((raw_perm, exact))
+    let inv_perm = inverse_order(n, &raw_perm, member_tail)?;
+    let (parent_by_vertex, exact) = if dense_nodes.is_empty() {
+        // Merges append to a surviving principal, so the earliest
+        // candidate is still one of the saved IDs, even after later merges.
+        while pending != NONE {
+            let row = rows[pending];
+            let clique = &iw[row.start..row.start + row.elements];
+            let last_member = row.prev;
+            member_next[last_member] = clique
+                .iter()
+                .copied()
+                .min_by_key(|&v| inv_perm[v])
+                .ok_or_else(|| Error::NumericalInstability {
+                    detail: "AMD lost a pending clique".to_owned(),
+                })?;
+            pending = row.next;
+        }
+        (
+            member_next,
+            Some(rows.into_iter().map(|r| r.degree).collect()),
+        )
+    } else {
+        (etree(adj_ptr, adj_idx, &raw_perm, &inv_perm), None)
+    };
+    Ok(QuotientOrder {
+        perm: raw_perm,
+        inv_perm,
+        parent_by_vertex,
+        exact,
+    })
 }
 
 #[cfg(test)]
@@ -1307,6 +1363,30 @@ mod tests {
                 assert_eq!(column[1] - column[0], expected + 1);
             }
         }
+    }
+
+    #[test]
+    fn quotient_tree_preserves_pending_cliques_across_compaction() {
+        // This irregular pattern triggers aggressive absorption before the
+        // first compaction. Check every link before DFS can reorder siblings.
+        let n = 192;
+        let ptr: Vec<_> = (0..=n).map(|j| 2 * j).collect();
+        let mut state = 37_u64;
+        let rows: Vec<_> = (0..2 * n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 32) as usize % n
+            })
+            .collect();
+        let (ptr, rows) = super::canonical_graph(n, &ptr, &rows).unwrap();
+        let order = super::run_amd_quotient_graph(n, &ptr, &rows).unwrap();
+        assert!(order.exact.is_some());
+        assert_eq!(
+            order.parent_by_vertex,
+            super::etree(&ptr, &rows, &order.perm, &order.inv_perm)
+        );
     }
 
     #[test]
