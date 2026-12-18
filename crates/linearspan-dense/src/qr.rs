@@ -3,6 +3,7 @@
 //! power-of-two column equilibration, a bitwise-symmetric pivoted Gram inverse, $O(m r^2)$ compact-WY
 //! leverage diagonal (`hat_diag`), and condition-preserving contrast score projections.
 
+mod compact;
 mod factor;
 pub(crate) use factor::{factor_pivoted_columns, scale_design};
 mod refine;
@@ -10,6 +11,8 @@ mod solve;
 pub(crate) mod wide;
 pub(crate) use solve::rhs_shift;
 pub(crate) mod weighted;
+
+use std::sync::OnceLock;
 
 use linearspan_blas::{axpy, dot};
 use linearspan_core::{Execution, Mat, MatRef, Par, Result, Workspace, auto_factor_par};
@@ -69,6 +72,9 @@ fn apply_householder_with_dot(
 ///   At positive tolerance it also estimates whether columns remain separated
 ///   after pivoting, using upper bounds on the row norms of $R^{-1}$.
 ///   An inconclusive estimate selects the pivoted path.
+/// - On a single short panel the factor stores only the reflectors until
+///   a block operation (e.g. `hat_diag`) first builds the compact-WY factors.
+///   Subsequent operations reuse these blocks, including across threads.
 /// - Whenever $m < p$, rank deficiency, zero columns, or ill-conditioning is detected, executes
 ///   full column-pivoted Householder QR with Drmač–Bujanović cancellation-guarded norm downdates.
 /// - Rank-deficient least-squares systems (`solve_ls`, `solve_ls_mat`) follow the basic pivoted
@@ -83,8 +89,9 @@ pub struct ColPivQr {
     design: Option<Design>,
     /// Clean `k x p` (`k = min(m, p)`) upper-triangular factor `R` (strict lower triangle zeroed).
     r_mat: Mat<f64>,
-    /// Compact-WY block upper-triangular `T` factors of shape `wy_width(m, p) x k`.
-    t_factors: Mat<f64>,
+    /// Compact-WY blocks. Short panels form T on the first block
+    /// operation. Reusable buffers retain the allocation across factorizations.
+    t_factors: OnceLock<Mat<f64>>,
     /// Householder scalar factors `\tau_0, ..., \tau_{k-1}`.
     taus: Vec<f64>,
     /// Forward column permutation `\pi`: column `j` of pivoted `A \Pi` is column `col_perm[j]` of `A`.
@@ -119,6 +126,11 @@ impl Design {
 /// Start with [`Default::default`]. Only a successful [`ColPivQr::factor_into`] or
 /// [`ColPivQr::factor_equilibrated_into`] exposes a factor. Clone that factor
 /// explicitly if it must survive the next window.
+///
+/// To avoid allocation in a loop, warm up the operations you plan to use.
+/// A short panel can solve a vector from its reflectors alone. The first
+/// block operation, such as [`ColPivQr::hat_diag`], may allocate compact-WY
+/// factors. The buffer reuses that allocation on later windows of the same shape.
 pub struct ColPivQrBuffer {
     output: ColPivQr,
     // On reuse, reclaim the previous design matrix before preparing the next one.
@@ -138,7 +150,7 @@ impl Default for ColPivQrBuffer {
                 qr: Mat::default(),
                 design: None,
                 r_mat: Mat::default(),
-                t_factors: Mat::default(),
+                t_factors: OnceLock::new(),
                 taus: Vec::new(),
                 col_perm: Vec::new(),
                 col_exps: Vec::new(),
@@ -434,7 +446,7 @@ mod tests {
             let qr = ColPivQr::factor(x.as_ref()).unwrap();
             let rank = p - usize::from(dependent);
             assert_eq!(qr.rank(), rank);
-            assert!(qr.t_factors.nrows() < rank);
+            assert!(qr.t_factors.get().unwrap().nrows() < rank);
             let rhs = x.as_ref().subcols(0, 8).unwrap();
             let solution = qr.solve_ls_mat(rhs).unwrap();
             let fit = gemm(x.as_ref(), solution.as_ref(), Par::Seq).unwrap();

@@ -8,7 +8,10 @@
 //! perform strictly `0` heap allocations after warm-up and are 100% pure safe Rust.
 
 mod panel;
-pub(crate) use panel::{apply as apply_short, reflector as short_reflector};
+pub(crate) use panel::{
+    apply as apply_short, factor_packed, project_packed, reflector as short_reflector,
+    solve_packed_upper,
+};
 mod scaling;
 
 use linearspan_blas::{
@@ -291,7 +294,7 @@ impl SmallQr {
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal SmallQr matrix is not column-major".to_owned(),
             })?;
-        panel::project(qr_flat, &self.columns, rhs)?;
+        project_packed(qr_flat, self.columns.iter().map(|column| column.tau), rhs)?;
         let out = out.as_mut_slice();
         out.copy_from_slice(&rhs[..p]);
         panel::solve(

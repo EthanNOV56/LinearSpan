@@ -3,15 +3,15 @@
 
 use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
 use linearspan_blas::{
-    apply_block_householder_transpose_left_in_place, blas1::dot_4way,
-    block_householder_workspace_bytes, build_block_householder_t, gemv_into, gemv_t_into, ger_into,
-    householder_reflector, trsv_upper_in_place,
+    apply_block_householder_transpose_left_in_place, block_householder_workspace_bytes,
+    build_block_householder_t, gemv_into, gemv_t_into, ger_into, householder_reflector,
 };
 use linearspan_core::{
     Error, Mat, MatMut, MatRef, Par, Result, Workspace, l2_norm, validate_finite_mat_named,
     validate_non_empty_mat,
 };
 
+use super::compact::{self, separated_columns};
 use super::{ColPivQr, ColPivQrBuffer, Design, QR_NB, default_rel_tol};
 use crate::reuse::{resize, resize_mat};
 use crate::{centered_spectrum_shift, exceeds_rel_threshold, ilog2_floor_pos, scale_by_pow2_exp};
@@ -23,6 +23,8 @@ const GLOBAL_SHIFT_EXP_THRESH: i32 = 450;
 
 /// Minimum relative diagonal conditioning ratio required to accept the blocked unpivoted fast path.
 const BLOCKED_FAST_MIN_RATIO: f64 = 1e-8;
+// The short packed validation in compact::unshifted implies this test.
+const _: () = assert!(crate::pow2_f64(-26) > 0.5 * BLOCKED_FAST_MIN_RATIO);
 
 // A deferred update needs a full trailing panel to amortize packing.
 const PIV_NB: usize = 32;
@@ -568,93 +570,32 @@ pub(crate) fn factor_pivoted_columns(
     Ok(k)
 }
 
-// The diagonal test alone misses, for example, R = [[1, M], [0, 1]].
-// The distance from column i to the span of *all* other columns equals
-// 1 / ||row_i(R^-1)||_2. A pivot chosen against any subset has at least
-// that distance. Bound the inverse row 1-norms by back substitution with
-// absolute coefficients. See docs/developer/architecture/numerics.md for the block inequality.
-fn separated_columns(qr: MatRef<'_, f64>, tol: f64, ws: &mut Workspace) -> Result<bool> {
-    if tol == 0.0 {
-        return Ok(true);
-    }
-    let (m, p) = qr.shape();
-    let flat = qr
-        .try_as_col_major_slice()
-        .ok_or_else(|| Error::InvalidInput {
-            detail: "internal QR copy is not column-major".to_owned(),
-        })?;
-    let (bounds, _) = ws.try_alloc::<f64>(p)?;
-    let mut largest_sq = 0.0_f64;
-    bounds.fill(1.0);
-    for j in (0..p).rev() {
-        let col = &flat[j * m..j * m + j + 1];
-        let Some(norm_sq) = dot_4way(col, col)? else {
-            return Ok(false);
-        };
-        largest_sq = largest_sq.max(norm_sq);
-        let d = bounds[j] / col[j].abs();
-        bounds[j] = d;
-        for (dst, &value) in bounds[..j].iter_mut().zip(col) {
-            *dst += value.abs() * d;
-        }
-    }
-    // Leave headroom for rounding. A failed screen always invokes pivoting,
-    // never a direct rank reduction. Zero tolerance was handled above.
-    let margin = (10.0 * tol) * largest_sq.sqrt();
-    if !margin.is_finite() || margin == 0.0 {
-        return Ok(false);
-    }
-    if bounds.iter().all(|&d| d * margin < 1.0) {
-        return Ok(true);
-    }
-
-    // Scalar absolute-value substitution can overestimate growth on dense
-    // designs. Account for cancellation *inside* each diagonal block by
-    // solving for one inverse column at a time. No full inverse is stored.
-    const BLOCK: usize = 128;
-    if p <= BLOCK {
-        return Ok(false);
-    }
-    let mut col = [0.0; BLOCK];
-    let mut local = [0.0; BLOCK];
-    bounds.fill(1.0);
-    let mut end = p;
-    while end != 0 {
-        let start = end.saturating_sub(BLOCK);
-        let width = end - start;
-        local[..width].fill(0.0);
-        for j in 0..width {
-            let x = &mut col[..=j];
-            x[..j].fill(0.0);
-            x[j] = 1.0;
-            let diag = qr.submatrix(start, start, j + 1, j + 1)?;
-            trsv_upper_in_place(diag, x)?;
-            let weight = bounds[start + j];
-            for (dst, &value) in local.iter_mut().zip(x.iter()) {
-                *dst += value.abs() * weight;
-            }
-        }
-        for (j, &d) in (start..end).zip(&local[..width]) {
-            if !d.is_finite() || d * margin >= 1.0 {
-                return Ok(false);
-            }
-            let top = &flat[j * m..j * m + start];
-            for (dst, &value) in bounds[..start].iter_mut().zip(top) {
-                *dst += value.abs() * d;
-            }
-        }
-        end = start;
-    }
-    Ok(true)
-}
-
 struct PreparedDesign {
     nonzero: bool,
     ordinary: bool,
     try_unpivoted: bool,
 }
 
+fn missing_blocks() -> Error {
+    Error::InvalidInput {
+        detail: "internal QR block storage is missing".to_owned(),
+    }
+}
+
 impl ColPivQr {
+    // A failed allocation leaves the cache empty so a later call can retry.
+    pub(super) fn wy(&self, ws: &mut Workspace) -> Result<&Mat<f64>> {
+        if let Some(t) = self.t_factors.get() {
+            return Ok(t);
+        }
+        let k = self.taus.len();
+        let mut t = Mat::try_zeros(wy_width(self.nrows, self.ncols), k)?;
+        build_all_compact_wy_blocks(self.qr.as_ref(), &self.taus, t.as_mut(), ws)?;
+        // A concurrent reader may already have installed an equivalent factor.
+        let _ = self.t_factors.set(t);
+        self.t_factors.get().ok_or_else(missing_blocks)
+    }
+
     fn prepare_scaled_matrix(&mut self, a: MatRef<'_, f64>) -> Result<PreparedDesign> {
         let m = a.nrows();
         let scaled = &mut self.qr;
@@ -740,14 +681,27 @@ impl ColPivQr {
         par: Par,
         ws: &mut Workspace,
     ) -> Result<Option<f64>> {
+        let fast_ratio = BLOCKED_FAST_MIN_RATIO.max(10.0 * tol_rel);
+        if compact::short(self.nrows, self.ncols) {
+            let Some(max_diag) = self.try_short(fast_ratio)? else {
+                return Ok(None);
+            };
+            // The same separation test is required even on one short panel.
+            if !separated_columns(self.qr.as_ref(), tol_rel, ws)? {
+                return Ok(None);
+            }
+            if let Some(t) = self.t_factors.get_mut() {
+                build_all_compact_wy_blocks(self.qr.as_ref(), &self.taus, t.as_mut(), ws)?;
+            }
+            return Ok(Some(max_diag));
+        }
         let qr = &mut self.qr;
         let (m, p) = qr.shape();
-        let t_factors = &mut self.t_factors;
+        let t_factors = self.t_factors.get_mut().ok_or_else(missing_blocks)?;
         let taus = &mut self.taus;
         let mut b0 = 0_usize;
         let mut max_diag = 0.0_f64;
         let mut min_diag = f64::INFINITY;
-        let fast_ratio = BLOCKED_FAST_MIN_RATIO.max(10.0 * tol_rel);
         // A single direct panel can store multiple smaller T factors.
         // Only panels with trailing columns need one T of matching width.
         let panel_width = if p <= QR_NB { p } else { t_factors.nrows() };
@@ -848,7 +802,9 @@ impl ColPivQr {
             }
         }
 
-        build_all_compact_wy_blocks(qr.as_ref(), &self.taus, self.t_factors.as_mut(), ws)?;
+        if let Some(t) = self.t_factors.get_mut() {
+            build_all_compact_wy_blocks(qr.as_ref(), &self.taus, t.as_mut(), ws)?;
+        }
         self.rank = rank;
         Ok(effective_tol)
     }
@@ -929,8 +885,12 @@ impl ColPivQrBuffer {
         reusable: bool,
     ) -> Result<()> {
         validate_non_empty_mat(a)?;
-        validate_finite_mat_named("a", a)?;
         let (m, p) = a.shape();
+        let short = compact::short(m, p);
+        let unshifted = !equilibrated && short && compact::unshifted(a);
+        if !unshifted {
+            validate_finite_mat_named("a", a)?;
+        }
         let k = m.min(p);
         let tol_rel = tol.unwrap_or_else(|| default_rel_tol(m, p));
         validate_rel_tol("tol_rel", tol_rel)?;
@@ -944,7 +904,16 @@ impl ColPivQrBuffer {
         }
         resize_mat(&mut out.qr, m, p)?;
         resize_mat(&mut out.r_mat, k, p)?;
-        resize_mat(&mut out.t_factors, wy_width(m, p), k)?;
+        // A short factor needs only the packed reflectors for vector solves.
+        // After any block operation, reuse and refresh its cached T in place.
+        if !short || out.t_factors.get().is_some() {
+            out.t_factors.get_or_init(Mat::default);
+            resize_mat(
+                out.t_factors.get_mut().ok_or_else(missing_blocks)?,
+                wy_width(m, p),
+                k,
+            )?;
+        }
         resize(&mut out.taus, k, 0.)?;
         resize(&mut out.col_perm, p, 0)?;
         resize(&mut out.col_exps, p, 0)?;
@@ -961,7 +930,17 @@ impl ColPivQrBuffer {
             nonzero,
             ordinary,
             try_unpivoted,
-        } = out.prepare_scaled_matrix(a)?;
+        } = if unshifted {
+            copy_design(a, out.qr.as_mut())?;
+            out.col_exps.fill(0);
+            PreparedDesign {
+                nonzero: true,
+                ordinary: true,
+                try_unpivoted: true,
+            }
+        } else {
+            out.prepare_scaled_matrix(a)?
+        };
         let attempt = try_unpivoted && m >= p;
         let keep_design = equilibrated && ordinary && m >= p;
         if reusable || !ordinary || (keep_design && nonzero) {
@@ -969,7 +948,9 @@ impl ColPivQrBuffer {
         }
         if !nonzero {
             out.r_mat.as_mut().fill(0.);
-            out.t_factors.as_mut().fill(0.);
+            if let Some(t) = out.t_factors.get_mut() {
+                t.as_mut().fill(0.);
+            }
             out.taus.fill(0.);
             return Ok(());
         }
@@ -1028,7 +1009,10 @@ mod tests {
         for (left, right) in [
             (&got.qr, &expected.qr),
             (&got.r_mat, &expected.r_mat),
-            (&got.t_factors, &expected.t_factors),
+            (
+                got.wy(&mut Workspace::new()).unwrap(),
+                expected.wy(&mut Workspace::new()).unwrap(),
+            ),
         ] {
             assert_eq!(left.shape(), right.shape());
             let bits = |a: &Mat<f64>| {
@@ -1525,7 +1509,7 @@ mod tests {
                 .try_blocked_unpivoted(super::default_rel_tol(n, n), Par::Seq, &mut ws)
                 .unwrap();
             assert!(trial.is_none());
-            assert!(qr.taus[qr.t_factors.nrows()].is_nan());
+            assert!(qr.taus[qr.t_factors.get().unwrap().nrows()].is_nan());
         }
 
         // A zero at the future diagonal alone must not trigger pivoting.

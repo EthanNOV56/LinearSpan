@@ -78,6 +78,28 @@ pub(super) fn factor(
     panel: &mut [f64],
     mut columns: Option<&mut [Column]>,
 ) -> Result<()> {
+    factor_packed(m, p, panel, |j, beta, tau| {
+        if !beta.is_finite() || !tau.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: format!("SmallQr Householder reflector failed at column {j}"),
+            });
+        }
+        if let Some(columns) = columns.as_deref_mut() {
+            columns[j].tau = tau;
+        }
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+// ColPivQr may reject a diagonal prefix and replay with pivoting.
+// Both factorizations use the same ordered updates on packed data.
+pub(crate) fn factor_packed(
+    m: usize,
+    p: usize,
+    panel: &mut [f64],
+    mut accept: impl FnMut(usize, f64, f64) -> Result<bool>,
+) -> Result<bool> {
     with_fma(
         #[inline(always)]
         || {
@@ -87,19 +109,32 @@ pub(super) fn factor(
                 trailing = rest;
                 let pivot = &mut pivot[j..];
                 let (beta, tau) = reflector(pivot);
-                if !beta.is_finite() || !tau.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!("SmallQr Householder reflector failed at column {j}"),
-                    });
+                if !accept(j, beta, tau)? {
+                    return Ok(false);
                 }
                 pivot[0] = beta;
-                if let Some(columns) = columns.as_deref_mut() {
-                    columns[j].tau = tau;
-                }
                 if tau != 0. {
                     for col in trailing.chunks_exact_mut(m) {
                         apply(tau, &pivot[1..], &mut col[j..])?;
                     }
+                }
+            }
+            Ok(true)
+        },
+    )
+}
+
+pub(crate) fn project_packed(
+    qr: &[f64],
+    taus: impl Iterator<Item = f64>,
+    rhs: &mut [f64],
+) -> Result<()> {
+    with_fma(
+        #[inline(always)]
+        || {
+            for (j, (tau, col)) in taus.zip(qr.chunks_exact(rhs.len())).enumerate() {
+                if tau != 0. {
+                    apply(tau, &col[j + 1..], &mut rhs[j..])?;
                 }
             }
             Ok(())
@@ -107,13 +142,24 @@ pub(super) fn factor(
     )
 }
 
-pub(super) fn project(qr: &[f64], columns: &[Column], rhs: &mut [f64]) -> Result<()> {
+// Both rank screens have already checked the active pivots. Fuse short
+// column updates within a single FMA dispatch in the same order as TRSV.
+pub(crate) fn solve_packed_upper(qr: &[f64], m: usize, sol: &mut [f64]) -> Result<()> {
     with_fma(
         #[inline(always)]
         || {
-            for (j, (meta, col)) in columns.iter().zip(qr.chunks_exact(rhs.len())).enumerate() {
-                if meta.tau != 0. {
-                    apply(meta.tau, &col[j + 1..], &mut rhs[j..])?;
+            for j in (0..sol.len()).rev() {
+                let col = &qr[j * m..j * m + j + 1];
+                sol[j] /= col[j];
+                let x = sol[j];
+                if x != 0. && j != 0 {
+                    if m <= SHORT_ROWS {
+                        for (dst, &v) in sol[..j].iter_mut().zip(col) {
+                            *dst = (-x).mul_add(v, *dst);
+                        }
+                    } else {
+                        axpy(-x, &col[..j], &mut sol[..j])?;
+                    }
                 }
             }
             Ok(())
@@ -148,15 +194,7 @@ pub(super) fn solve(
     rhs_shift: i32,
     op: &'static str,
 ) -> Result<()> {
-    // The rank check has already validated all pivots. Apply the same
-    // column updates as trsv_upper_in_place directly to the packed R.
-    for j in (0..sol.len()).rev() {
-        let col = &qr[j * m..j * m + j + 1];
-        sol[j] /= col[j];
-        if j != 0 {
-            axpy(-sol[j], &col[..j], &mut sol[..j])?;
-        }
-    }
+    solve_packed_upper(qr, m, sol)?;
     for (x, (scale, exp)) in sol.iter_mut().zip(scaling) {
         let shift = -exp - rhs_shift;
         let value = restore(*x, scale, shift);

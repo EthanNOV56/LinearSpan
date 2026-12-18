@@ -1,0 +1,290 @@
+//! Short packed QR panels with the same rank screen as the blocked path.
+
+use linearspan_blas::{
+    blas1::{dot_4way, with_fma},
+    trsv_upper_in_place,
+};
+use linearspan_core::{Error, MatRef, Result, Workspace};
+
+use super::ColPivQr;
+use crate::qr_small::{SHORT_ROWS, factor_packed};
+
+impl ColPivQr {
+    pub(super) fn try_short(&mut self, fast_ratio: f64) -> Result<Option<f64>> {
+        let m = self.nrows;
+        let panel = self
+            .qr
+            .try_as_col_major_slice_mut()
+            .ok_or_else(|| Error::InvalidInput {
+                detail: "internal QR copy is not column-major".to_owned(),
+            })?;
+        let mut max_diag = 0.0_f64;
+        let mut min_diag = f64::INFINITY;
+        let accepted = factor_packed(m, self.ncols, panel, |j, beta, tau| {
+            if !beta.is_finite() || !tau.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: format!("ColPivQr blocked panel reflector failed at local column {j}"),
+                });
+            }
+            max_diag = max_diag.max(beta.abs());
+            min_diag = min_diag.min(beta.abs());
+            if max_diag == 0. || min_diag <= fast_ratio * max_diag {
+                return Ok(false);
+            }
+            self.taus[j] = tau;
+            Ok(true)
+        })?;
+        Ok(accepted.then_some(max_diag))
+    }
+}
+
+// The diagonal test alone misses, for example, R = [[1, M], [0, 1]].
+// The distance from column i to the span of *all* other columns equals
+// 1 / ||row_i(R^-1)||_2. A pivot chosen against any subset has at least
+// that distance. Bound the inverse row 1-norms by back substitution with
+// absolute coefficients. See docs/developer/architecture/numerics.md for the block inequality.
+pub(super) fn separated_columns(qr: MatRef<'_, f64>, tol: f64, ws: &mut Workspace) -> Result<bool> {
+    if tol == 0.0 {
+        return Ok(true);
+    }
+    let (m, p) = qr.shape();
+    let flat = qr
+        .try_as_col_major_slice()
+        .ok_or_else(|| Error::InvalidInput {
+            detail: "internal QR copy is not column-major".to_owned(),
+        })?;
+    let mut short = [1.; super::QR_NB];
+    let bounds = if p <= short.len() {
+        &mut short[..p]
+    } else {
+        let (large, _) = ws.try_alloc::<f64>(p)?;
+        large.fill(1.);
+        large
+    };
+    let mut largest_sq = 0.0_f64;
+    for j in (0..p).rev() {
+        let col = &flat[j * m..j * m + j + 1];
+        let Some(norm_sq) = dot_4way(col, col)? else {
+            return Ok(false);
+        };
+        largest_sq = largest_sq.max(norm_sq);
+        let d = bounds[j] / col[j].abs();
+        bounds[j] = d;
+        for (dst, &value) in bounds[..j].iter_mut().zip(col) {
+            *dst += value.abs() * d;
+        }
+    }
+    // Leave headroom for rounding. A failed screen always invokes pivoting,
+    // never a direct rank reduction. Zero tolerance was handled above.
+    let margin = (10.0 * tol) * largest_sq.sqrt();
+    if !margin.is_finite() || margin == 0.0 {
+        return Ok(false);
+    }
+    if bounds.iter().all(|&d| d * margin < 1.0) {
+        return Ok(true);
+    }
+
+    // Scalar absolute-value substitution can overestimate growth on dense
+    // designs. Account for cancellation *inside* each diagonal block by
+    // solving for one inverse column at a time. No full inverse is stored.
+    const BLOCK: usize = 128;
+    if p <= BLOCK {
+        return Ok(false);
+    }
+    let mut col = [0.0; BLOCK];
+    let mut local = [0.0; BLOCK];
+    bounds.fill(1.0);
+    let mut end = p;
+    while end != 0 {
+        let start = end.saturating_sub(BLOCK);
+        let width = end - start;
+        local[..width].fill(0.0);
+        for j in 0..width {
+            let x = &mut col[..=j];
+            x[..j].fill(0.0);
+            x[j] = 1.0;
+            let diag = qr.submatrix(start, start, j + 1, j + 1)?;
+            trsv_upper_in_place(diag, x)?;
+            let weight = bounds[start + j];
+            for (dst, &value) in local.iter_mut().zip(x.iter()) {
+                *dst += value.abs() * weight;
+            }
+        }
+        for (j, &d) in (start..end).zip(&local[..width]) {
+            if !d.is_finite() || d * margin >= 1.0 {
+                return Ok(false);
+            }
+            let top = &flat[j * m..j * m + start];
+            for (dst, &value) in bounds[..start].iter_mut().zip(top) {
+                *dst += value.abs() * d;
+            }
+        }
+        end = start;
+    }
+    Ok(true)
+}
+
+// Only single panels need no T during factorization. The row limit
+// matches the serial compensated norm used by the shared reflectors.
+pub(super) fn short(m: usize, p: usize) -> bool {
+    m <= SHORT_ROWS && p <= super::QR_NB
+}
+
+// Guaranteed unshifted and strictly inside the diagonal pre-screen:
+// min |Aij| / max |Aij| >= 2^-26 > 0.5 * BLOCKED_FAST_MIN_RATIO.
+// Falling outside only selects the full scan, including zero entries,
+// nonfinite diagnostics, sparse columns or any nonpacked design.
+pub(super) fn unshifted(a: MatRef<'_, f64>) -> bool {
+    // Nonnegative binary64 bit patterns are ordered. A subtraction
+    // sets the sign bit iff the value falls outside the indicated bound.
+    let Some(flat) = a
+        .try_as_col_major_slice()
+        .or_else(|| a.try_as_row_major_slice())
+    else {
+        return false;
+    };
+    with_fma(
+        #[inline(always)]
+        || {
+            let lo = crate::pow2_f64(-13).to_bits();
+            let hi = crate::pow2_f64(13).to_bits();
+            let flags = flat.iter().fold(0u64, |flags, x| {
+                let v = x.abs().to_bits();
+                flags | v.wrapping_sub(lo) | (hi - 1).wrapping_sub(v)
+            });
+            flags >> 63 == 0
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use linearspan_blas::householder_reflector;
+    use linearspan_core::{Col, Error, Mat, Par, Workspace};
+
+    use super::{ColPivQr, unshifted};
+    use crate::ColPivQrBuffer;
+
+    #[test]
+    fn packed_bounds_preserve_scale_and_canonical_diagnostics() {
+        let low = crate::pow2_f64(-13);
+        let high = crate::pow2_f64(13);
+        for value in [
+            low,
+            -low,
+            high.next_down(),
+            -high.next_down(),
+            low.next_down(),
+            high,
+            -high,
+            0.,
+            -0.,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let mut a = Mat::from_fn_row_major(7, 3, |_, _| 1.);
+            a[(6, 2)] = value;
+            assert_eq!(unshifted(a.as_ref()), (low..high).contains(&value.abs()));
+            assert_eq!(
+                unshifted(a.as_ref().transpose()),
+                (low..high).contains(&value.abs())
+            );
+            if !value.is_finite() {
+                a[(0, 2)] = value;
+                a[(6, 1)] = value;
+                assert_eq!(
+                    ColPivQr::factor(a.as_ref()).unwrap_err(),
+                    Error::NonFiniteInput {
+                        name: "a".to_owned(),
+                        index: 13
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_panel_matches_blas_reflectors_and_ordered_updates() {
+        for (m, p) in [(5, 1), (17, 5), (32, 16), (64, super::super::QR_NB)] {
+            let a = Mat::from_fn(m, p, |i, j| {
+                let x = ((i * 43 + j * 127 + i * j * 9 + 101) % 193) as f64 / 193. - 0.5;
+                if i == j { x + 8. } else { x }
+            });
+            let qr = ColPivQr::factor(a.as_ref()).unwrap();
+            assert!(qr.pivot_order().iter().copied().eq(0..p));
+            assert!(qr.t_factors.get().is_none());
+            let mut expected = a.clone();
+            let mut rest = expected.try_as_col_major_slice_mut().unwrap();
+            for j in 0..p {
+                let (pivot, tail) = rest.split_at_mut(m);
+                rest = tail;
+                let (beta, tau) = householder_reflector(&mut pivot[j..]);
+                assert_eq!(qr.taus[j].to_bits(), tau.to_bits());
+                pivot[j] = beta;
+                for col in rest.chunks_exact_mut(m) {
+                    super::super::apply_householder_to_slice(tau, &pivot[j + 1..], &mut col[j..])
+                        .unwrap();
+                }
+            }
+            for i in 0..m {
+                for j in 0..p {
+                    assert_eq!(qr.qr[(i, j)].to_bits(), expected[(i, j)].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_first_block_reads_share_the_installed_factor() {
+        let a = Mat::from_fn(21, 6, |i, j| if i == j { 2. } else { 1. });
+        let reference = ColPivQr::factor(a.as_ref()).unwrap().hat_diag().unwrap();
+        let qr = ColPivQr::factor(a.as_ref()).unwrap();
+        assert!(qr.t_factors.get().is_none());
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(qr.hat_diag().unwrap(), reference);
+                    let cached = qr.wy(&mut Workspace::new()).unwrap();
+                    assert!(std::ptr::eq(cached, qr.t_factors.get().unwrap()));
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn blocks_materialize_once_and_refresh_after_buffer_reuse() {
+        let (m, p) = (21, 6);
+        let a = Mat::from_fn(m, p, |i, j| {
+            ((31 * i + 47 * j + i * j) % 53) as f64 + if i == j { 88. } else { 0. }
+        });
+        let mut b = a.clone();
+        for i in 0..m {
+            b[(i, 0)] = a[(i, 3)];
+        }
+        let zero = Mat::zeros(m, p);
+        let y = Col::from_fn(m, |i| i as f64 - 7.);
+        let rhs = Mat::from_fn_row_major(m, 8, |i, j| y[i] * (j + 1) as f64);
+        let mut slot = ColPivQrBuffer::default();
+        let mut ws = Workspace::new();
+        for (step, input) in [&a, &b, &zero, &a].into_iter().enumerate() {
+            let qr =
+                ColPivQr::factor_into(input.as_ref(), None, Par::Seq, &mut slot, &mut ws).unwrap();
+            let reference = ColPivQr::factor(input.as_ref()).unwrap();
+            assert_eq!(
+                qr.solve_ls(y.as_ref()).unwrap(),
+                reference.solve_ls(y.as_ref()).unwrap()
+            );
+            assert_eq!(qr.t_factors.get().is_some(), step != 0);
+            assert_eq!(
+                qr.solve_ls_mat(rhs.as_ref()).unwrap(),
+                reference.solve_ls_mat(rhs.as_ref()).unwrap()
+            );
+            let cached = qr.t_factors.get().unwrap();
+            assert_eq!(qr.hat_diag().unwrap(), reference.hat_diag().unwrap());
+            assert!(std::ptr::eq(cached, qr.wy(&mut ws).unwrap()));
+            assert_eq!(cached, reference.wy(&mut ws).unwrap());
+        }
+    }
+}

@@ -23,6 +23,10 @@ const BLAS3_SOLVE_MIN_NRHS: usize = 8;
 /// [`scale_by_pow2_exp`], clamping extreme shifts safely without `i32` wraparound.
 #[inline]
 fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
+    // A normal multiplier also rounds subnormal results only once.
+    if (-1022..=1023).contains(&exp) {
+        return v * crate::pow2_f64(exp as i32);
+    }
     let clamped = exp.clamp(-3000, 3000) as i32;
     scale_by_pow2_exp(v, clamped)
 }
@@ -94,14 +98,23 @@ pub(crate) fn rhs_shift(
 
 // A normal binary64 power of two gives the same single rounding as
 // scale_by_pow2_exp, including when the result becomes subnormal.
-fn copy_scaled_rhs(b: MatRef<'_, f64>, col: usize, shift: i32, dst: &mut [f64]) -> Result<()> {
-    if let Some(src) = b.col(col)?.try_as_col_major_slice()
-        && (-1022..=1023).contains(&shift)
-    {
+#[inline]
+fn copy_rhs_slice(src: &[f64], shift: i32, dst: &mut [f64]) {
+    if (-1022..=1023).contains(&shift) {
         let factor = crate::pow2_f64(shift);
         for (y, &x) in dst.iter_mut().zip(src) {
             *y = x * factor;
         }
+    } else {
+        for (y, &x) in dst.iter_mut().zip(src) {
+            *y = scale_by_pow2_exp(x, shift);
+        }
+    }
+}
+
+fn copy_scaled_rhs(b: MatRef<'_, f64>, col: usize, shift: i32, dst: &mut [f64]) -> Result<()> {
+    if let Some(src) = b.col(col)?.try_as_col_major_slice() {
+        copy_rhs_slice(src, shift, dst);
     } else {
         for (i, y) in dst.iter_mut().enumerate() {
             *y = scale_by_pow2_exp(b[(i, col)], shift);
@@ -164,11 +177,12 @@ impl ColPivQr {
         ws: &mut Workspace,
     ) -> Result<()> {
         let m = self.nrows;
+        let blocks = self.wy(ws)?;
         let mut b0 = 0_usize;
         while b0 < active {
-            let kb = (active - b0).min(self.t_factors.nrows());
+            let kb = (active - b0).min(blocks.nrows());
             let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
-            let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
+            let t_blk = blocks.as_ref().submatrix(0, b0, kb, kb)?;
             let c_sub = c.reborrow_mut().subrows_mut(b0, m - b0)?;
             apply_block_householder_transpose_left_in_place(v_blk, t_blk, c_sub, par, ws)?;
             b0 += kb;
@@ -188,13 +202,14 @@ impl ColPivQr {
             return Ok(());
         }
         let m = self.nrows;
-        let nb = self.t_factors.nrows();
+        let blocks = self.wy(ws)?;
+        let nb = blocks.nrows();
         let num_blocks = active.div_ceil(nb);
         for blk_idx in (0..num_blocks).rev() {
             let b0 = blk_idx * nb;
             let kb = (active - b0).min(nb);
             let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
-            let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
+            let t_blk = blocks.as_ref().submatrix(0, b0, kb, kb)?;
             let c_sub = c.reborrow_mut().subrows_mut(b0, m - b0)?;
             apply_block_householder_left_in_place(v_blk, t_blk, c_sub, par, ws)?;
         }
@@ -231,6 +246,22 @@ impl ColPivQr {
         mut out: ColMut<'_, f64>,
         ws: &mut Workspace,
     ) -> Result<()> {
+        if self.nrows <= crate::qr_small::SHORT_ROWS
+            && self.design.is_none()
+            && self.rank > 0
+            && b.len() == self.nrows
+            && out.len() == self.ncols
+        {
+            let b = b.as_slice();
+            validate_finite_slice_named("b", b)?;
+            let mut tmp = [0.; crate::qr_small::SHORT_ROWS];
+            let rhs = &mut tmp[..self.nrows];
+            let shift = rhs_shift(b.iter().copied(), self.equilibrated).unwrap_or(0);
+            copy_rhs_slice(b, shift, rhs);
+            out.as_mut_slice().fill(0.);
+            self.solve_scaled_column(rhs)?;
+            return self.restore(&rhs[..self.rank], shift, |k, v| out[k] = v);
+        }
         self.solve_ls_mat_into(b.as_mat(), out.as_mat_mut(), Par::Seq, ws)
     }
 
@@ -401,6 +432,17 @@ impl ColPivQr {
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal ColPivQr matrix is not column-major".to_owned(),
             })?;
+        // Short Householder vectors have unit head and tail norm <= 1
+        // up to rounding. This bound leaves ample headroom for at most
+        // 64 orthogonal updates. Keep the BLAS dot retry for extreme RHS.
+        if m <= crate::qr_small::SHORT_ROWS
+            && rhs
+                .iter()
+                .fold(true, |ok, x| ok & (x.abs() < crate::pow2_f64(900)))
+        {
+            crate::qr_small::project_packed(qr, self.taus.iter().copied(), rhs)?;
+            return crate::qr_small::solve_packed_upper(qr, m, &mut rhs[..self.rank]);
+        }
         for (j, &tau) in self.taus.iter().enumerate() {
             if tau != 0.0 {
                 let tail = &qr[j * m + j + 1..(j + 1) * m];
@@ -441,8 +483,12 @@ impl ColPivQr {
                 bytes: usize::MAX,
                 align: 64,
             })?;
-        let frame = ws.try_scope(Workspace::bytes_for::<f64>(len)?)?;
-        let (work, _) = frame.try_alloc::<f64>(len)?;
+        let mut short = [0.; crate::qr_small::SHORT_ROWS];
+        let work = if len <= short.len() {
+            &mut short[..len]
+        } else {
+            ws.try_alloc::<f64>(len)?.0
+        };
         let (rhs_col, scratch) = work.split_at_mut(m);
 
         out.fill(0.0);
@@ -455,36 +501,46 @@ impl ColPivQr {
             }
             let sol_prefix = &rhs_col[..r];
 
-            let mut had_nonzero = false;
-            let mut any_nonzero_out = false;
-            for (j, &y) in sol_prefix.iter().enumerate() {
-                if !y.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "ColPivQr::solve_ls_mat_into produced non-finite value".to_owned(),
-                    });
-                }
-                if y != 0.0 {
-                    had_nonzero = true;
-                }
-                let orig_idx = self.col_perm[j];
-                let total_shift = -i64::from(self.col_exps[orig_idx]) - i64::from(shift);
-                let val = scale_by_pow2_i64(y, total_shift);
-                if !val.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "ColPivQr::solve_ls_mat_into overflowed finite f64 range"
-                            .to_owned(),
-                    });
-                }
-                if val != 0.0 {
-                    any_nonzero_out = true;
-                }
-                out[(orig_idx, col)] = val;
-            }
-            if had_nonzero && !any_nonzero_out {
+            self.restore(sol_prefix, shift, |k, v| out[(k, col)] = v)?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn restore(
+        &self,
+        sol_prefix: &[f64],
+        shift: i32,
+        mut write: impl FnMut(usize, f64),
+    ) -> Result<()> {
+        let mut had_nonzero = false;
+        let mut any_nonzero_out = false;
+        for (j, &y) in sol_prefix.iter().enumerate() {
+            if !y.is_finite() {
                 return Err(Error::NumericalInstability {
-                    detail: "ColPivQr::solve_ls_mat_into solution underflowed to zero".to_owned(),
+                    detail: "ColPivQr::solve_ls_mat_into produced non-finite value".to_owned(),
                 });
             }
+            if y != 0.0 {
+                had_nonzero = true;
+            }
+            let orig_idx = self.col_perm[j];
+            let total_shift = -i64::from(self.col_exps[orig_idx]) - i64::from(shift);
+            let val = scale_by_pow2_i64(y, total_shift);
+            if !val.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: "ColPivQr::solve_ls_mat_into overflowed finite f64 range".to_owned(),
+                });
+            }
+            if val != 0.0 {
+                any_nonzero_out = true;
+            }
+            write(orig_idx, val);
+        }
+        if had_nonzero && !any_nonzero_out {
+            return Err(Error::NumericalInstability {
+                detail: "ColPivQr::solve_ls_mat_into solution underflowed to zero".to_owned(),
+            });
         }
         Ok(())
     }
@@ -637,13 +693,14 @@ impl ColPivQr {
         let mut ws = Workspace::new();
 
         // Backward compact-WY accumulation exploiting zeros in columns `0..b0` below row `b0`.
-        let nb = self.t_factors.nrows();
+        let blocks = self.wy(&mut ws)?;
+        let nb = blocks.nrows();
         let num_blocks = r.div_ceil(nb);
         for blk_idx in (0..num_blocks).rev() {
             let b0 = blk_idx * nb;
             let kb = (r - b0).min(nb);
             let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
-            let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
+            let t_blk = blocks.as_ref().submatrix(0, b0, kb, kb)?;
             let q_sub = q_r.as_mut().submatrix_mut(b0, b0, m - b0, r - b0)?;
             apply_block_householder_left_in_place(v_blk, t_blk, q_sub, par, &mut ws)?;
         }
@@ -689,7 +746,8 @@ impl ColPivQr {
             bytes: usize::MAX,
             align: 64,
         })?;
-        let nb = self.t_factors.nrows();
+        let blocks = self.wy(ws)?;
+        let nb = blocks.nrows();
         let w_elems = nb.min(r).checked_mul(r).ok_or(Error::AllocationFailed {
             bytes: usize::MAX,
             align: 64,
@@ -735,16 +793,23 @@ impl ColPivQr {
                 }
             }
 
-            for c_off in 0..n_cols {
-                let w_col = &mut w_slice[c_off * kb..(c_off + 1) * kb];
-                for loc_r in 0..kb {
-                    let mut sum = 0.0_f64;
-                    for p_idx in loc_r..kb {
-                        sum = self.t_factors[(loc_r, b0 + p_idx)].mul_add(w_col[p_idx], sum);
+            // T is upper triangular. Visiting rows in increasing order
+            // leaves the remaining input entries intact. Dispatch once per
+            // block, preserving the ascending sequence of fused products.
+            linearspan_blas::blas1::with_fma(
+                #[inline(always)]
+                || {
+                    for w_col in w_slice.chunks_exact_mut(kb) {
+                        for loc_r in 0..kb {
+                            let mut sum = 0.0_f64;
+                            for p_idx in loc_r..kb {
+                                sum = blocks[(loc_r, b0 + p_idx)].mul_add(w_col[p_idx], sum);
+                            }
+                            w_col[loc_r] = sum;
+                        }
                     }
-                    w_col[loc_r] = sum;
-                }
-            }
+                },
+            );
 
             for c_off in 0..n_cols {
                 let q_col = &mut q_buf[(b0 + c_off) * m + b0..(b0 + c_off + 1) * m];
