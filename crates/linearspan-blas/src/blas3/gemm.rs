@@ -5,7 +5,7 @@
 //! sequential and parallel (`Par::Auto` / `Par::Threads`) executions are bit-for-bit (`0`-ULP)
 //! identical, perform strictly `0` heap allocations after [`Workspace`] warm-up, handle
 //! arbitrary strided [`MatRef`]/[`MatMut`] layouts without copying full inputs, and produce
-//! bitwise-symmetric outputs for all symmetric routines.
+//! bitwise-symmetric outputs for full symmetric updates.
 
 #[cfg(feature = "rayon")]
 use std::sync::Mutex;
@@ -651,8 +651,9 @@ fn symmetric_lower_slab_seq(
 }
 
 /// Shared parallel/sequential driver computing the lower triangle of a symmetric `n x n`
-/// output via `slab_fn` and mirroring the result to exact bitwise symmetry.
+/// output via `slab_fn` and optionally mirroring the result to exact bitwise symmetry.
 fn run_symmetric_lower(
+    mirror_upper: bool,
     mut out: MatMut<'_, f64>,
     k: usize,
     par: Par,
@@ -673,7 +674,9 @@ fn run_symmetric_lower(
             let bytes = Workspace::bytes_for::<f64>(per_slab * num_slabs)?;
             let frame = ws.try_scope(bytes)?;
             run_par_slabs(out.reborrow_mut(), par, num_slabs, per_slab, frame, slab_fn)?;
-            mirror_lower_to_upper(&mut out);
+            if mirror_upper {
+                mirror_lower_to_upper(&mut out);
+            }
             return Ok(());
         }
     }
@@ -686,7 +689,9 @@ fn run_symmetric_lower(
     let frame = ws.try_scope(bytes)?;
     let (scratch, _) = frame.try_alloc::<f64>(per_slab)?;
     slab_fn(out.reborrow_mut(), 0, 0, scratch);
-    mirror_lower_to_upper(&mut out);
+    if mirror_upper {
+        mirror_lower_to_upper(&mut out);
+    }
     Ok(())
 }
 
@@ -779,46 +784,86 @@ pub(crate) fn gemm_scalar_into(
 /// bitwise symmetric).
 pub(crate) fn syrk_scalar_into(
     beta: f64,
-    mut c: MatMut<'_, f64>,
+    c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
-    let n = c.nrows();
+    rank_update_scalar(beta, c, alpha, a, None, true, par, ws)
+}
+
+pub(crate) fn syrk_lower_scalar_into(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    rank_update_scalar(beta, c, alpha, a, None, false, par, ws)
+}
+
+pub(crate) fn syr2k_lower_scalar_into(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    rank_update_scalar(beta, c, alpha, a, Some(b), false, par, ws)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared SYRK and SYR2K parameters plus the upper triangle policy."
+)]
+fn rank_update_scalar(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: Option<MatRef<'_, f64>>,
+    mirror_upper: bool,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
     let k = a.ncols();
-    if n == 0 {
+    if c.nrows() == 0 {
         return Ok(());
     }
     if k == 0 || alpha == 0.0 {
-        if beta == 0.0 {
-            c.fill(0.0);
-        } else {
-            for j in 0..n {
-                c[(j, j)] *= beta;
-                for i in (j + 1)..n {
-                    let v = c[(i, j)] * beta;
-                    c[(i, j)] = v;
-                    c[(j, i)] = v;
-                }
-            }
-        }
+        super::scale_or_zero_symmetric(c, beta, mirror_upper);
         return Ok(());
     }
-
-    run_symmetric_lower(c, k, par, ws, |c_part, r_off, c_off, scratch| {
-        symmetric_lower_slab_seq(
-            beta,
-            c_part,
-            alpha,
-            k,
-            r_off,
-            c_off,
-            scratch,
-            |r0, mr, p0, kc, dst| pack_rows_4(a, r0, mr, p0, kc, dst),
-            |c0, nr, p0, kc, dst| pack_rows_4(a, c0, nr, p0, kc, dst),
-        );
-    })
+    run_symmetric_lower(
+        mirror_upper,
+        c,
+        k,
+        par,
+        ws,
+        |mut c_part, r_off, c_off, scratch| {
+            let mut update = |scale, left, right| {
+                symmetric_lower_slab_seq(
+                    scale,
+                    c_part.reborrow_mut(),
+                    alpha,
+                    k,
+                    r_off,
+                    c_off,
+                    scratch,
+                    |r0, mr, p0, kc, dst| pack_rows_4(left, r0, mr, p0, kc, dst),
+                    |c0, nr, p0, kc, dst| pack_rows_4(right, c0, nr, p0, kc, dst),
+                );
+            };
+            update(beta, a, b.unwrap_or(a));
+            if let Some(b) = b {
+                update(1.0, b, a);
+            }
+        },
+    )
 }
 
 /// Pure-safe `f64::mul_add` scalar reference fused weighted Gram ($X^\top \operatorname{diag}(w) X$,
@@ -840,7 +885,7 @@ pub(crate) fn gram_xtwx_scalar_into(
         return Ok(());
     }
 
-    run_symmetric_lower(out, n, par, ws, |o_part, r_off, c_off, scratch| {
+    run_symmetric_lower(true, out, n, par, ws, |o_part, r_off, c_off, scratch| {
         symmetric_lower_slab_seq(
             0.0,
             o_part,
@@ -940,14 +985,7 @@ pub fn syrk_into(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
-    let n = validate_square_mat(c.as_ref())?;
-    if a.nrows() != n {
-        return Err(Error::DimensionMismatch {
-            context: "syrk a.nrows vs c.nrows".to_owned(),
-            expected: n,
-            actual: a.nrows(),
-        });
-    }
+    super::lower::validate_syrk(c.as_ref(), a)?;
     syrk_dispatch(beta, c, alpha, a, par, ws)
 }
 

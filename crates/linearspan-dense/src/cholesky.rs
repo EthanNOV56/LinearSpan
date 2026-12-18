@@ -4,14 +4,14 @@
 //! - Small matrices ($n \le 32$) take an unblocked cache-friendly fast path with zero scratch
 //!   overhead.
 //! - Larger matrices ($n > 32$) use a right-looking blocked BLAS-3 algorithm (`nb = 48`) built on
-//!   [`linearspan_blas::trsm_lower_t_right_in_place`] and [`linearspan_blas::syrk_into`].
+//!   [`linearspan_blas::trsm_lower_t_right_in_place`] and [`linearspan_blas::blas3::syrk_lower_into`].
 //! - All routines read strictly the lower triangle ($i \ge j$), validate finiteness up front
 //!   before mutating caller buffers, fail closed with [`Error::NotPositiveDefinite`] on any
 //!   non-positive pivot, produce exact bitwise-symmetric inverses, and perform strictly `0` heap
 //!   allocations on `*_in_place` / `*_into` hot paths after [`Workspace`] warm-up.
 
 use linearspan_blas::{
-    axpy, dot, gemm_into, gram_xtx_into, syrk_into, trsm_lower_left_in_place,
+    axpy, blas3::syrk_lower_into, dot, gemm_into, gram_xtx_into, trsm_lower_left_in_place,
     trsm_lower_t_left_in_place, trsm_lower_t_right_in_place, trsv_lower_in_place,
     trsv_lower_t_in_place,
 };
@@ -338,7 +338,7 @@ fn cholesky_blocked_in_place(mut a: MatMut<'_, f64>, par: Par, ws: &mut Workspac
 
                 let l21_ref = panel.as_ref().subrows(kb, rem)?;
                 let a22 = trail.subrows_mut(kb, rem)?;
-                syrk_into(1.0, a22, -1.0, l21_ref, par, ws)?;
+                syrk_lower_into(1.0, a22, -1.0, l21_ref, par, ws)?;
             }
             k += kb;
         }
@@ -346,7 +346,7 @@ fn cholesky_blocked_in_place(mut a: MatMut<'_, f64>, par: Par, ws: &mut Workspac
     }
 
     // Row-major or arbitrary strided layout: tile-copy `L21` strips into stack tiles so
-    // `trsm_lower_t_right_in_place`, `syrk_into`, and `gemm_into` execute with zero heap
+    // `trsm_lower_t_right_in_place`, `syrk_lower_into`, and `gemm_into` execute with zero heap
     // allocation and zero aliasing.
     let mut tile_i = [0.0_f64; CHOL_NB * CHOL_NB];
     let mut tile_j = [0.0_f64; CHOL_NB * CHOL_NB];
@@ -375,7 +375,7 @@ fn cholesky_blocked_in_place(mut a: MatMut<'_, f64>, par: Par, ws: &mut Workspac
                 let a22_jj = a
                     .reborrow_mut()
                     .submatrix_mut(k + kb + j0, k + kb + j0, jb, jb)?;
-                syrk_into(1.0, a22_jj, -1.0, tj_ref, par, ws)?;
+                syrk_lower_into(1.0, a22_jj, -1.0, tj_ref, par, ws)?;
 
                 let mut i0 = j0 + jb;
                 while i0 < rem {

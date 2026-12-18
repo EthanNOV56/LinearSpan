@@ -74,17 +74,7 @@ pub(crate) fn axpy_slice(alpha: f64, x: &[f64], y: &mut [f64]) {
     if alpha == 0.0 {
         return;
     }
-    let (chunks_x, rem_x) = x.as_chunks::<4>();
-    let (chunks_y, rem_y) = y.as_chunks_mut::<4>();
-    for (cx, cy) in chunks_x.iter().zip(chunks_y.iter_mut()) {
-        cy[0] = alpha.mul_add(cx[0], cy[0]);
-        cy[1] = alpha.mul_add(cx[1], cy[1]);
-        cy[2] = alpha.mul_add(cx[2], cy[2]);
-        cy[3] = alpha.mul_add(cx[3], cy[3]);
-    }
-    for (&xv, yv) in rem_x.iter().zip(rem_y.iter_mut()) {
-        *yv = alpha.mul_add(xv, *yv);
-    }
+    crate::simd::axpy_dispatch(alpha, x, y);
 }
 
 /// Update `y` in place via $y \leftarrow \alpha x + y$ using 4-way `f64::mul_add`.
@@ -115,16 +105,7 @@ pub fn scal(alpha: f64, x: &mut [f64]) {
     if alpha == 1.0 {
         return;
     }
-    let (chunks, rem) = x.as_chunks_mut::<4>();
-    for c in chunks {
-        c[0] *= alpha;
-        c[1] *= alpha;
-        c[2] *= alpha;
-        c[3] *= alpha;
-    }
-    for v in rem {
-        *v *= alpha;
-    }
+    crate::simd::scal_dispatch(alpha, x);
 }
 
 /// Widen every element of `src` from `f32` into `dst` as `f64` (`dst[i] = f64::from(src[i])`).
@@ -385,6 +366,15 @@ mod tests {
         axpy, dot, dot_f32, l1d_tile_row_stride, scal, transpose_tile_col_to_row,
         transpose_tile_col_to_row_widening, widen_f32_to_f64,
     };
+
+    #[test]
+    fn dot_preserves_four_way_order_across_sixteen_elements() {
+        let mut a = [0.0; 16];
+        a[0] = 1e16;
+        a[8] = -1e16;
+        a[12] = 1.0;
+        assert_eq!(dot(&a, &[1.0; 16]).unwrap(), 1.0);
+    }
 
     #[test]
     fn blas1_dot_axpy_scal_and_widen_cover_remainders_and_errors() {

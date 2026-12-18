@@ -65,15 +65,13 @@ forbid_crates = [
     "crates/linearspan-bench/src/main.rs",
 ]
 
-# Explicitly audited `unsafe` allowlist (currently empty at scaffold baseline).
-# Future Wave 0 / Wave 1 additions must register exact files here with a concise proof scope
-# and pass Miri (`-Zmiri-strict-provenance` + AVX2) + scalar oracle differential parity:
-# - "crates/linearspan-core/src/arena/aligned_vec.rs"
-# - "crates/linearspan-blas/src/simd/x86_avx2.rs"
+# Register each unsafe module with its proof scope. SIMD changes require both
+# strict-provenance Miri gates and differential tests against the scalar path.
 [unsafe_audit.allowed_files]
 "crates/linearspan-core/src/arena/aligned_vec.rs" = "64B+ power-of-two aligned heap buffer via std::alloc with strict-provenance ZST/zero-cap dangling pointer and Miri gate"
-"crates/linearspan-blas/src/simd/x86_avx2.rs" = "x86_64 AVX2+FMA register-tiled BLIS GEMM/SYRK/SYR2K/weighted-Gram microkernels and zero-pack direct small-matrix kernels with scalar mul_add differential oracle and Miri AVX2 strict-provenance gate"
-"crates/linearspan-blas/src/simd/x86_avx2_blas12.rs" = "x86_64 AVX2+FMA 4-YMM Level-1/2 BLAS microkernels (dot, axpy, scal, 4-way gemv, single-pass 4-col symv, 4-way ger) with scalar mul_add differential oracle and Miri AVX2 strict-provenance gate"
+"crates/linearspan-blas/src/simd/x86_avx2.rs" = "Runtime-checked x86_64 AVX2+FMA BLIS GEMM/SYRK/SYR2K and weighted Gram microkernels with bounded panel loads"
+"crates/linearspan-blas/src/simd/x86_avx2_direct.rs" = "x86_64 AVX2+FMA direct small GEMM/SYRK and unaligned loads/stores through fixed-size slice references"
+"crates/linearspan-blas/src/simd/x86_avx2_blas12.rs" = "Runtime-checked x86_64 AVX2+FMA dot, axpy, scal, gemv, symv and ger on validated slices and strided views"
 
 [strict_lint_ratchet]
 required_lints = [

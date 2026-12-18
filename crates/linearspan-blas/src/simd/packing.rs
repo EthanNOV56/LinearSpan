@@ -43,7 +43,7 @@ pub(crate) const NC: usize = 24;
 pub(crate) const DIRECT_SMALL_DIM_MAX: usize = 32;
 
 /// Maximum inner reduction dimension `k` for zero-pack direct register-tiled small GEMM / SYRK.
-pub(crate) const DIRECT_SMALL_K_MAX: usize = 64;
+pub(crate) const DIRECT_SMALL_K_MAX: usize = MICRO_KC;
 
 /// Minimum FMA work budget per parallel output slab so explicit `Par::Threads(k)` never spawns
 /// Rayon barriers on tiny `< 50 us` panel updates inside Cholesky, LU, QR, SymEig, and ThinSvd.
@@ -236,7 +236,9 @@ pub(crate) fn resolve_blis_par_slabs(
             if matches!(auto_gemm_par(m, k, n), Par::Seq) {
                 return 1;
             }
-            rayon::current_num_threads().max(1).min(MAX_PAR_SLABS)
+            std::thread::available_parallelism()
+                .map_or(1, core::num::NonZeroUsize::get)
+                .min(MAX_PAR_SLABS)
         }
         Par::Threads(t) => t.min(MAX_PAR_SLABS),
     };
@@ -306,48 +308,6 @@ pub(crate) fn run_blis_par_slabs(
     Ok(())
 }
 
-/// Scale or zero the lower triangle (`i >= j`) of `c` when `k == 0 || alpha == 0.0`, optionally
-/// mirroring onto the strict upper triangle.
-pub(crate) fn scale_or_zero_symmetric(mut c: MatMut<'_, f64>, beta: f64, mirror_upper: bool) {
-    let n = c.nrows();
-    if beta == 0.0 {
-        if mirror_upper {
-            c.fill(0.0);
-        } else {
-            for j in 0..n {
-                if let Some(col_s) = c.col_slice_mut(j, j, n - j) {
-                    col_s.fill(0.0);
-                } else {
-                    for i in j..n {
-                        c[(i, j)] = 0.0;
-                    }
-                }
-            }
-        }
-    } else if mirror_upper {
-        for j in 0..n {
-            c[(j, j)] *= beta;
-            for i in (j + 1)..n {
-                let v = c[(i, j)] * beta;
-                c[(i, j)] = v;
-                c[(j, i)] = v;
-            }
-        }
-    } else if beta != 1.0 {
-        for j in 0..n {
-            if let Some(col_s) = c.col_slice_mut(j, j, n - j) {
-                for v in col_s {
-                    *v *= beta;
-                }
-            } else {
-                for i in j..n {
-                    c[(i, j)] *= beta;
-                }
-            }
-        }
-    }
-}
-
 /// Shared parallel/sequential driver running a packed BLIS lower-triangle kernel across slabs
 /// and optionally mirroring the lower triangle to exact bitwise symmetry.
 pub(crate) fn run_symmetric_lower_packed(
@@ -407,10 +367,9 @@ pub(crate) fn pack_a_micro_8(
     let strip = &mut dst[..MR * kc];
     if mr_rem == MR {
         if let Some((data, lda)) = a.try_strided_col_major() {
-            let mut col_off = k0 * lda + r0;
-            for chunk in strip.as_chunks_mut::<MR>().0 {
+            for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+                let col_off = (k0 + p) * lda + r0;
                 chunk.copy_from_slice(&data[col_off..col_off + MR]);
-                col_off += lda;
             }
             return;
         }
@@ -457,11 +416,10 @@ pub(crate) fn pack_a_micro_8(
         return;
     }
     if let Some((data, lda)) = a.try_strided_col_major() {
-        let mut col_off = k0 * lda + r0;
-        for chunk in strip.as_chunks_mut::<MR>().0 {
+        for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+            let col_off = (k0 + p) * lda + r0;
             chunk[..mr_rem].copy_from_slice(&data[col_off..col_off + mr_rem]);
             chunk[mr_rem..].fill(0.0);
-            col_off += lda;
         }
         return;
     }
@@ -527,10 +485,9 @@ pub(crate) fn pack_b_micro_6(
     let strip = &mut dst[..NR * kc];
     if nr_rem == NR {
         if let Some((data, ldb)) = b.try_strided_row_major() {
-            let mut row_off = k0 * ldb + c0;
-            for chunk in strip.as_chunks_mut::<NR>().0 {
+            for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+                let row_off = (k0 + p) * ldb + c0;
                 chunk.copy_from_slice(&data[row_off..row_off + NR]);
-                row_off += ldb;
             }
             return;
         }
@@ -571,11 +528,10 @@ pub(crate) fn pack_b_micro_6(
         return;
     }
     if let Some((data, ldb)) = b.try_strided_row_major() {
-        let mut row_off = k0 * ldb + c0;
-        for chunk in strip.as_chunks_mut::<NR>().0 {
+        for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
+            let row_off = (k0 + p) * ldb + c0;
             chunk[..nr_rem].copy_from_slice(&data[row_off..row_off + nr_rem]);
             chunk[nr_rem..].fill(0.0);
-            row_off += ldb;
         }
         return;
     }
@@ -645,8 +601,14 @@ pub(crate) fn pack_b_weighted_micro_6(
 
     if nr_rem == NR {
         if let Some((data, ldx)) = x.try_strided_row_major() {
-            let mut row_off = k0 * ldx + c0;
-            for (chunk, &w) in strip.as_chunks_mut::<NR>().0.iter_mut().zip(w_slice.iter()) {
+            for ((p, chunk), &w) in strip
+                .as_chunks_mut::<NR>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .zip(w_slice.iter())
+            {
+                let row_off = (k0 + p) * ldx + c0;
                 let row_s = &data[row_off..row_off + NR];
                 chunk[0] = w * row_s[0];
                 chunk[1] = w * row_s[1];
@@ -654,7 +616,6 @@ pub(crate) fn pack_b_weighted_micro_6(
                 chunk[3] = w * row_s[3];
                 chunk[4] = w * row_s[4];
                 chunk[5] = w * row_s[5];
-                row_off += ldx;
             }
             return;
         }
@@ -706,14 +667,19 @@ pub(crate) fn pack_b_weighted_micro_6(
         return;
     }
     if let Some((data, ldx)) = x.try_strided_row_major() {
-        let mut row_off = k0 * ldx + c0;
-        for (chunk, &w) in strip.as_chunks_mut::<NR>().0.iter_mut().zip(w_slice.iter()) {
+        for ((p, chunk), &w) in strip
+            .as_chunks_mut::<NR>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .zip(w_slice.iter())
+        {
+            let row_off = (k0 + p) * ldx + c0;
             let row_s = &data[row_off..row_off + nr_rem];
             for (slot, &xv) in chunk[..nr_rem].iter_mut().zip(row_s.iter()) {
                 *slot = w * xv;
             }
             chunk[nr_rem..].fill(0.0);
-            row_off += ldx;
         }
         return;
     }
@@ -781,6 +747,25 @@ mod tests {
         KC, MC, MR, NC, NR, blis_single_slab_scratch_elems, pack_a_panel, pack_b_panel,
         pack_b_weighted_panel, packed_a_elems, packed_b_elems,
     };
+
+    #[test]
+    fn weighted_gram_ignores_unused_single_row_stride() {
+        let x = MatRef::from_strided_slice(&[1.; 7], 1, 7, usize::MAX, 1).unwrap();
+        let mut out = Mat::zeros(7, 7);
+        crate::blas3::gram_xtwx_into(
+            out.as_mut(),
+            x,
+            &[1.],
+            linearspan_core::Par::Seq,
+            &mut linearspan_core::Workspace::new(),
+        )
+        .unwrap();
+        for i in 0..7 {
+            for j in 0..7 {
+                assert_eq!(out[(i, j)].to_bits(), 1.0_f64.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn pack_a_and_b_panels_match_exact_elements_and_zero_pad_across_all_layouts() {

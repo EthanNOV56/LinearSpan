@@ -1,8 +1,8 @@
 //! Runtime SIMD dispatch seam for `linearspan-blas`.
 //!
 //! When the default `simd` feature is enabled on `x86_64` and the host CPU supports AVX2+FMA
-//! (`is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`), Level-1 and Level-3
-//! hot paths route to the register-tiled `8 x 6` BLIS microkernels and 4-YMM FMA inner product.
+//! (`is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`), Level-1 through
+//! Level-3 kernels can use the AVX2 backend.
 //! On CPUs without AVX2+FMA, on non-`x86_64` targets (until `aarch64` NEON / `x86_64` AVX-512
 //! backends are plugged in here), or when built with `--no-default-features`, every hook falls
 //! back cleanly to the 100% pure-safe `f64::mul_add` scalar reference implementation.
@@ -11,6 +11,12 @@
 mod packing;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod x86_avx2;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod x86_avx2_blas12;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod x86_avx2_direct;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2_blas12::{try_gemv_avx2, try_ger_avx2, try_symv_lower_avx2};
 
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
@@ -66,19 +72,33 @@ pub(crate) fn dot_scalar_4way(a: &[f64], b: &[f64]) -> f64 {
     ((s0 + s1) + (s2 + s3)) + rem
 }
 
-/// Dispatch hook for equal-length `f64` Euclidean inner product.
-///
-/// Caller must ensure `a.len() == b.len()`.
 #[inline]
-#[must_use]
-pub(crate) fn dot_dispatch(a: &[f64], b: &[f64]) -> f64 {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    {
-        if x86_avx2::has_avx2_fma() {
-            return x86_avx2::dot_avx2(a, b);
-        }
+pub(crate) fn axpy_scalar_4way(alpha: f64, x: &[f64], y: &mut [f64]) {
+    let (chunks_x, rem_x) = x.as_chunks::<4>();
+    let (chunks_y, rem_y) = y.as_chunks_mut::<4>();
+    for (cx, cy) in chunks_x.iter().zip(chunks_y.iter_mut()) {
+        cy[0] = alpha.mul_add(cx[0], cy[0]);
+        cy[1] = alpha.mul_add(cx[1], cy[1]);
+        cy[2] = alpha.mul_add(cx[2], cy[2]);
+        cy[3] = alpha.mul_add(cx[3], cy[3]);
     }
-    dot_scalar_4way(a, b)
+    for (&xv, yv) in rem_x.iter().zip(rem_y.iter_mut()) {
+        *yv = alpha.mul_add(xv, *yv);
+    }
+}
+
+#[inline]
+pub(crate) fn scal_scalar_4way(alpha: f64, x: &mut [f64]) {
+    let (chunks, rem) = x.as_chunks_mut::<4>();
+    for c in chunks {
+        c[0] *= alpha;
+        c[1] *= alpha;
+        c[2] *= alpha;
+        c[3] *= alpha;
+    }
+    for v in rem {
+        *v *= alpha;
+    }
 }
 
 /// Dispatch hook for general matrix-matrix multiplication $C \leftarrow \beta C + \alpha A B$.
@@ -169,4 +189,56 @@ pub(crate) fn gram_xtwx_dispatch(
         }
     }
     gram_xtwx_scalar_into(out, x, weights, par, ws)
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+pub(crate) use dot_scalar_4way as dot_dispatch;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2_blas12::dot_avx2 as dot_dispatch;
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+pub(crate) use axpy_scalar_4way as axpy_dispatch;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2_blas12::axpy_avx2 as axpy_dispatch;
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+pub(crate) use scal_scalar_4way as scal_dispatch;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2_blas12::scal_avx2 as scal_dispatch;
+
+#[inline]
+pub(crate) fn syrk_lower_dispatch(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx2::has_avx2_fma() {
+            return x86_avx2::syrk_lower_avx2(beta, c, alpha, a, par, ws);
+        }
+    }
+    crate::blas3::syrk_lower_scalar_into(beta, c, alpha, a, par, ws)
+}
+
+#[inline]
+pub(crate) fn syr2k_lower_dispatch(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx2::has_avx2_fma() {
+            return x86_avx2::syr2k_lower_avx2(beta, c, alpha, a, b, par, ws);
+        }
+    }
+    crate::blas3::syr2k_lower_scalar_into(beta, c, alpha, a, b, par, ws)
 }

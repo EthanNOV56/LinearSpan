@@ -726,8 +726,12 @@ pub(crate) fn bidiag_svd_qr(
                 };
                 if sll > 0.0 && d_start > 0.0 {
                     let ratio_max = sll / smax;
-                    let ratio_start = sll / d_start;
-                    if ratio_max * ratio_max > f64::EPSILON && ratio_start < 1.0 {
+                    // With a locked direction, a clustered target shift can equal or
+                    // slightly exceed |d_start|. Forcing zero shifts here can stall.
+                    // Allow either sign and zero, but reject overflow in the first
+                    // sweep component when the endpoints differ widely in scale.
+                    let initial_f = (d_start - sll) * (1.0 + sll / d_start);
+                    if ratio_max * ratio_max > f64::EPSILON && initial_f.is_finite() {
                         shift = sll;
                     }
                 }
@@ -839,4 +843,44 @@ pub(crate) fn bidiag_svd_qr(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bidiag_svd_qr;
+    use linearspan_blas::gemm;
+    use linearspan_core::{Mat, Par};
+
+    #[test]
+    fn clustered_bidiagonal_converges_with_shift_at_start_magnitude() {
+        let diag = [1.0, 1.0 + 512.0 * f64::EPSILON, 1.0];
+        let off = [32.0 * f64::EPSILON; 2];
+        let (mut d, mut e) = (diag, off);
+        let mut u = Mat::identity(3, 3);
+        let mut vt = Mat::identity(3, 3);
+        bidiag_svd_qr(&mut d, &mut e, u.as_mut(), vt.as_mut()).unwrap();
+        assert_eq!(e, [0.0; 2]);
+        assert!(d[0] >= d[1] && d[1] >= d[2] && d[2] > 0.0);
+
+        let us = Mat::from_fn(3, 3, |i, j| u[(i, j)] * d[j]);
+        let recon = gemm(us.as_ref(), vt.as_ref(), Par::Seq).unwrap();
+        let utu = gemm(u.as_ref().transpose(), u.as_ref(), Par::Seq).unwrap();
+        let vtv = gemm(vt.as_ref(), vt.as_ref().transpose(), Par::Seq).unwrap();
+        let tol = 16.0 * f64::EPSILON;
+        for i in 0..3 {
+            for j in 0..3 {
+                let expected = if i == j {
+                    diag[i]
+                } else if j == i + 1 {
+                    off[i]
+                } else {
+                    0.0
+                };
+                let identity = if i == j { 1.0 } else { 0.0 };
+                assert!((recon[(i, j)] - expected).abs() <= tol);
+                assert!((utu[(i, j)] - identity).abs() <= tol);
+                assert!((vtv[(i, j)] - identity).abs() <= tol);
+            }
+        }
+    }
 }

@@ -23,6 +23,7 @@
 
 ### 1.3 BLAS-3 (`f64`, BLIS-packed AVX2+FMA microkernels + zero-alloc `Workspace`)
 - `gemm_into(beta, c, alpha, a, b, par, ws)` supporting arbitrary `MatRef` transposes ($A B$, $A^\top B$, $A B^\top$, $A^\top B^\top$) natively without copying row-major inputs — eliminates 6× duplicated `mat_mul*` loops in `so-dev` & `alfa.rs`
+- `blas3::syrk_lower_into` updates the Cholesky Schur complement with `βC + αAAᵀ`. SymEig uses `blas3::syr2k_lower_into` for `βC + α(ABᵀ + BAᵀ)` during blocked tridiagonalization. Both require square C and matching n×k factors, preserve the strict upper triangle, and ignore old C when β is zero. Before writing, both reject logical size overflow and non-finite coefficients or active entries with column-major matrix indices, skipping factor reads when α is zero.
 - `syrk_into` / `gram_xtx_into` ($X^\top X$ and $X X^\top$, bitwise symmetrized) and `syrk_plus_diag_into` (`diag + scale * B^T B` native row-major 4-row-strip / BLIS SYRK) — replaces hand-rolled SYRK in `alfars-risk/src/cov/dense.rs` & `spectral.rs`
 - `gram_xtwx_into` ($X^\top \operatorname{diag}(w) X$, fused blocked accumulation with **zero `n × p` `wx` matrix allocation** — strictly faster and lower-memory than current `so-linalg/src/view.rs::gram_xtwx`!)
 - `trsm_lower_left_in_place`, `trsm_unit_lower_left_in_place`, `trsm_lower_t_left_in_place`, `trsm_upper_left_in_place`, `trsm_upper_t_left_in_place` (and right-side variants needed for blocked LU/Cholesky/QR)

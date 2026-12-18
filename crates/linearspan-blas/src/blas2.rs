@@ -22,6 +22,11 @@ fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]
         return Ok(());
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::simd::try_gemv_avx2(beta, y, alpha, a, x) {
+        return Ok(());
+    }
+
     if a.is_row_major() {
         if let Some(flat) = a.try_as_row_major_slice() {
             for (yi, row) in y.iter_mut().zip(flat.chunks_exact(n)) {
@@ -254,6 +259,11 @@ pub fn symv_into(
         return Ok(());
     }
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::simd::try_symv_lower_avx2(beta, y, alpha, a_sym, x) {
+        return Ok(());
+    }
+
     if beta == 0.0 {
         y.fill(0.0);
     } else if beta != 1.0 {
@@ -435,6 +445,11 @@ pub fn ger_into(alpha: f64, x: &[f64], y: &[f64], mut a: MatMut<'_, f64>) -> Res
         });
     }
     if m == 0 || n == 0 || alpha == 0.0 {
+        return Ok(());
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if crate::simd::try_ger_avx2(alpha, x, y, &mut a) {
         return Ok(());
     }
 
@@ -816,6 +831,78 @@ mod tests {
         trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
         trsv_upper_t_in_place,
     };
+
+    #[test]
+    fn zero_coefficients_skip_poisoned_inputs_across_layouts() {
+        let poison = Mat::from_fn(5, 5, |_, _| f64::NAN);
+        for a in [poison.as_ref(), poison.as_ref().transpose()] {
+            let mut y = [f64::INFINITY; 5];
+            gemv_into(-0.0, &mut y, 0.0, a, &[f64::INFINITY; 5]).unwrap();
+            assert_eq!(y, [0.0; 5]);
+            y.fill(2.0);
+            symv_into(-1.5, &mut y, -0.0, a, &[f64::NAN; 5]).unwrap();
+            assert_eq!(y, [-3.0; 5]);
+        }
+
+        // Column updates skip zero coefficients, including underflow in alpha*x.
+        // Cover both the four-column block and the remaining column.
+        let a = Mat::from_fn(5, 5, |_, j| match j {
+            1 => f64::NAN,
+            4 => f64::INFINITY,
+            _ => 2.0,
+        });
+        let x = [1.0, -0.0, 1.0, 1.0, f64::from_bits(1)];
+        let mut y = [f64::NAN; 5];
+        gemv_into(0.0, &mut y, 0.5, a.as_ref(), &x).unwrap();
+        assert_eq!(y, [3.0; 5]);
+
+        let mut cm = Mat::from_fn(5, 5, |_, _| -0.0);
+        let mut rm = cm.to_row_major();
+        ger_into(0.5, &[f64::INFINITY; 5], &x, cm.as_mut()).unwrap();
+        ger_into(0.5, &x, &[f64::INFINITY; 5], rm.as_mut()).unwrap();
+        for j in [1, 4] {
+            for i in 0..5 {
+                assert_eq!(cm[(i, j)].to_bits(), (-0.0_f64).to_bits());
+                assert_eq!(rm[(j, i)].to_bits(), (-0.0_f64).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn symv_reduces_the_full_column_tail_before_adding_the_diagonal() {
+        for (diag, magnitude) in [(f64::MAX, f64::MAX), (1.0, 1e16)] {
+            let mut a = Mat::from_fn(5, 5, |_, _| 0.0);
+            a[(0, 0)] = diag;
+            a[(1, 0)] = magnitude;
+            a[(4, 0)] = -magnitude;
+            let mut y = [f64::NAN; 5];
+            symv_into(0.0, &mut y, 1.0, a.as_ref(), &[1.0; 5]).unwrap();
+            let expected = [diag, magnitude, 0.0, 0.0, -magnitude];
+            assert_eq!(y.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn symv_does_not_scale_empty_partial_sums_by_infinity() {
+        let a = Mat::from_fn(5, 5, |_, _| 1.0);
+        let mut y = [f64::NAN; 5];
+        symv_into(0.0, &mut y, f64::INFINITY, a.as_ref(), &[1.0; 5]).unwrap();
+        assert_eq!(y, [f64::INFINITY; 5]);
+    }
+
+    #[test]
+    fn gemv_row_blocks_and_remaining_rows_share_one_reduction_order() {
+        for (row, expected) in [
+            (&[1e16, -1e16, 1.0, 1.0][..], 2.0),
+            (&[f64::MAX, -f64::MAX, f64::MAX, -f64::MAX][..], 0.0),
+            (&[1e16, 0.0, 0.0, 0.0, -1e16, 1.0][..], 0.0),
+        ] {
+            let a = Mat::from_fn_row_major(5, row.len(), |_, j| row[j]);
+            let mut y = [f64::NAN; 5];
+            gemv_into(0.0, &mut y, 1.0, a.as_ref(), &[1.0; 6][..row.len()]).unwrap();
+            assert_eq!(y, [expected; 5]);
+        }
+    }
 
     #[test]
     fn gemv_and_gemv_t_match_across_all_layouts_and_beta_zero_nan() {

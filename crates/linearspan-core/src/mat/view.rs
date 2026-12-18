@@ -963,7 +963,11 @@ impl<'a, T: Float> MatMut<'a, T> {
     #[inline]
     #[must_use]
     pub fn col_slice_mut(&mut self, row_start: usize, col: usize, len: usize) -> Option<&mut [T]> {
-        if col >= self.ncols || row_start.checked_add(len).is_none_or(|end| end > self.nrows) {
+        if col >= self.ncols
+            || row_start
+                .checked_add(len)
+                .is_none_or(|end| end > self.nrows)
+        {
             return None;
         }
         if len == 0 {
@@ -982,7 +986,11 @@ impl<'a, T: Float> MatMut<'a, T> {
     #[inline]
     #[must_use]
     pub fn row_slice_mut(&mut self, row: usize, col_start: usize, len: usize) -> Option<&mut [T]> {
-        if row >= self.nrows || col_start.checked_add(len).is_none_or(|end| end > self.ncols) {
+        if row >= self.nrows
+            || col_start
+                .checked_add(len)
+                .is_none_or(|end| end > self.ncols)
+        {
             return None;
         }
         if len == 0 {
@@ -1008,7 +1016,9 @@ impl<'a, T: Float> MatMut<'a, T> {
     ) -> Option<[&mut [T]; 4]> {
         if !self.is_col_major()
             || col_start.checked_add(4).is_none_or(|end| end > self.ncols)
-            || row_start.checked_add(len).is_none_or(|end| end > self.nrows)
+            || row_start
+                .checked_add(len)
+                .is_none_or(|end| end > self.nrows)
         {
             return None;
         }
@@ -1037,7 +1047,9 @@ impl<'a, T: Float> MatMut<'a, T> {
     ) -> Option<[&mut [T]; 6]> {
         if !self.is_col_major()
             || col_start.checked_add(6).is_none_or(|end| end > self.ncols)
-            || row_start.checked_add(len).is_none_or(|end| end > self.nrows)
+            || row_start
+                .checked_add(len)
+                .is_none_or(|end| end > self.nrows)
         {
             return None;
         }
@@ -1075,7 +1087,9 @@ impl<'a, T: Float> MatMut<'a, T> {
     ) -> Option<[&mut [T]; 4]> {
         if !self.is_row_major()
             || row_start.checked_add(4).is_none_or(|end| end > self.nrows)
-            || col_start.checked_add(len).is_none_or(|end| end > self.ncols)
+            || col_start
+                .checked_add(len)
+                .is_none_or(|end| end > self.ncols)
         {
             return None;
         }
@@ -1104,7 +1118,9 @@ impl<'a, T: Float> MatMut<'a, T> {
     ) -> Option<[&mut [T]; 8]> {
         if !self.is_row_major()
             || row_start.checked_add(8).is_none_or(|end| end > self.nrows)
-            || col_start.checked_add(len).is_none_or(|end| end > self.ncols)
+            || col_start
+                .checked_add(len)
+                .is_none_or(|end| end > self.ncols)
         {
             return None;
         }
@@ -1739,7 +1755,9 @@ mod tests {
             let cols4 = sub.col_slices_4_mut(0, 2, 2).unwrap();
             cols4[0][0] = 100.0;
             cols4[3][1] = 200.0;
-            sub.col_slice_mut(6, 5, 2).unwrap().copy_from_slice(&[77.0, 88.0]);
+            sub.col_slice_mut(6, 5, 2)
+                .unwrap()
+                .copy_from_slice(&[77.0, 88.0]);
         }
         let check = MatRef::from_col_major_slice(&buf, 12, 8).unwrap();
         assert_eq!(check[(3, 1)], 0.0);

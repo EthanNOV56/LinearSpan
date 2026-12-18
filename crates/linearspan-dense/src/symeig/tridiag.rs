@@ -3,8 +3,8 @@
 //! accumulation of the orthogonal basis $Q$.
 
 use linearspan_blas::{
-    apply_block_householder_left_in_place, axpy, build_block_householder_t, dot, gemm_into,
-    gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
+    apply_block_householder_left_in_place, axpy, blas3::syr2k_lower_into,
+    build_block_householder_t, dot, gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
 };
 use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace};
 
@@ -260,18 +260,9 @@ pub(crate) fn tridiag_reduce_in_place(
         let (panel_cols, trail_cols) = sub.split_at_col_mut(nb)?;
         let v_trail = panel_cols.as_ref().subrows(nb, rem)?;
         let w_trail = w_mat.as_ref().subrows(nb, rem)?;
-        let mut m_trail = trail_cols.subrows_mut(nb, rem)?;
+        let m_trail = trail_cols.subrows_mut(nb, rem)?;
 
-        gemm_into(
-            1.0,
-            m_trail.reborrow_mut(),
-            -1.0,
-            v_trail,
-            w_trail.transpose(),
-            par,
-            ws,
-        )?;
-        gemm_into(1.0, m_trail, -1.0, w_trail, v_trail.transpose(), par, ws)?;
+        syr2k_lower_into(1.0, m_trail, -1.0, v_trail, w_trail, par, ws)?;
 
         k0 += nb;
     }

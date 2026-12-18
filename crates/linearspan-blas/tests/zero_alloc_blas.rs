@@ -5,6 +5,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use linearspan_blas::blas3::{syr2k_lower_into, syrk_lower_into};
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
     apply_givens_cols, apply_givens_rows, build_block_householder_t, gemm_into, gemv_into,
@@ -195,6 +196,17 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
         )
         .unwrap();
         syrk_into(0.0, syrk_out.as_mut(), 1.0, a.as_ref(), Par::Seq, ws).unwrap();
+        syrk_lower_into(1.0, syrk_out.as_mut(), -1.0, a.as_ref(), Par::Seq, ws).unwrap();
+        syr2k_lower_into(
+            1.0,
+            syrk_out.as_mut(),
+            -1.0,
+            v_mat.as_ref(),
+            a.as_ref(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
         gram_xtx_into(gram_out.as_mut(), a.as_ref(), Par::Seq, ws).unwrap();
         syrk_plus_diag_into(spd_out.as_mut(), &diag, 1.0, a.as_ref(), Par::Seq, ws).unwrap();
         gram_xtwx_into(xtwx_out.as_mut(), a.as_ref(), &weights, Par::Seq, ws).unwrap();
