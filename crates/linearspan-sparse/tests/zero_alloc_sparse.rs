@@ -8,15 +8,16 @@
 )]
 #![allow(
     unused_crate_dependencies,
-    reason = "integration test exercises linearspan-sparse public API without directly calling core/blas"
+    reason = "integration test exercises linearspan-sparse public API without directly calling blas"
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use linearspan_core::{MatMut, MatRef};
 use linearspan_sparse::{
     BandedCholesky, CscMat, CsrMat, PcgScratch, SparseCholesky, solve_spd_cg_into, spmm_csr_into,
-    spmv_csc_into, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
+    spmm_csr_view_into, spmv_csc_into, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
 };
 
 struct CountingAllocator;
@@ -154,6 +155,11 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
         .collect();
     let mut c_dense = vec![0.0_f64; n * b_ncols];
 
+    let b_view = MatRef::from_col_major_slice(&b_dense, n, b_ncols).map_err(|e| e.to_string())?;
+    let mut padded = vec![0.; n * (b_ncols + 1)];
+    let mut c_view = MatMut::from_strided_slice_mut(&mut padded, n, b_ncols, b_ncols + 1, 1)
+        .map_err(|e| e.to_string())?;
+
     // Warm-up every kernel once before measuring.
     banded
         .solve_into(&rhs, &mut out)
@@ -171,6 +177,8 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
     spmv_csr_into(csr.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
     spmv_t_csr_into(csr.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
     spmm_csr_into(csr.as_view(), &b_dense, b_ncols, &mut c_dense).map_err(|e| e.to_string())?;
+
+    spmm_csr_view_into(csr.as_view(), b_view, c_view.reborrow_mut()).map_err(|e| e.to_string())?;
 
     // 2. Measure strictly 0 heap allocations for each kernel across repeated iterations.
     reset_alloc_count();
@@ -247,6 +255,13 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
         spmm_csr_into(csr.as_view(), &b_dense, b_ncols, &mut c_dense).map_err(|e| e.to_string())?;
     }
     check_zero_allocs("spmm_csr_into", alloc_count())?;
+
+    reset_alloc_count();
+    for _ in 0..8 {
+        spmm_csr_view_into(csr.as_view(), b_view, c_view.reborrow_mut())
+            .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("spmm_csr_view_into", alloc_count())?;
 
     Ok(())
 }

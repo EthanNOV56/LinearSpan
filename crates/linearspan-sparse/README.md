@@ -66,4 +66,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+For multi-output scoring, `spmm_csr_view_into` multiplies a CSR view by
+a dense `MatRef<f64>` into a `MatMut<f64>`. Both dense views can use
+independent strides and padding. Use `spmm_csr_into` for packed row-major
+slices. Both calls validate input values before writing output.
+
 Licensed under MIT or Apache-2.0.

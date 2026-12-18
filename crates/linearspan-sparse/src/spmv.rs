@@ -4,7 +4,7 @@
 //! and input finiteness before mutating the output buffer, and reject non-finite overflow
 //! with [`Error::NumericalInstability`].
 
-use linearspan_core::{Error, Float, Result};
+use linearspan_core::{Error, Float, MatMut, MatRef, Result, validate_finite_mat_named};
 
 use crate::csc::CscView;
 use crate::csr::CsrView;
@@ -234,7 +234,7 @@ pub fn spmv_t_csr_into<T: Float>(a: CsrView<'_, T>, x: &[f64], y: &mut [f64]) ->
 }
 
 /// Compute `C = A * B` where `A` is CSR (`m x k`), `B` is flat row-major (`k x n`),
-/// and `C` is flat row-major (`m x n`).
+/// and `C` is flat row-major (`m x n`). For strided operands use [`spmm_csr_view_into`].
 ///
 /// Performs zero heap allocations.
 ///
@@ -280,46 +280,103 @@ pub fn spmm_csr_into<T: Float>(
     }
     validate_finite_slice(b_row_major, "b_row_major")?;
 
-    out_row_major.fill(0.0);
-    if b_ncols == 0 {
+    let b = MatRef::from_row_major_slice(b_row_major, a.ncols(), b_ncols)?;
+    let out = MatMut::from_row_major_slice_mut(out_row_major, a.nrows(), b_ncols)?;
+    spmm_validated(a, b, out)
+}
+
+/// Compute `out = A B` for ArborSum multi-output scoring (sparse specification §1.2).
+///
+/// `B` and `out` may independently be row-major, column-major or strided.
+/// Padding is neither read nor written. Successful calls allocate no memory.
+/// For packed row-major slices, see [`spmm_csr_into`].
+///
+/// # Errors
+///
+/// Before writing output, rejects shape mismatches with [`Error::DimensionMismatch`],
+/// overflowing logical sizes with [`Error::InvalidInput`], and non-finite entries
+/// in `B` with [`Error::NonFiniteInput`] at the first logical column-major index.
+/// If arithmetic overflows, returns [`Error::NumericalInstability`] after computation.
+pub fn spmm_csr_view_into<T: Float>(
+    a: CsrView<'_, T>,
+    b: MatRef<'_, f64>,
+    out: MatMut<'_, f64>,
+) -> Result<()> {
+    for (context, expected, actual) in [
+        ("spmm_csr B rows", a.ncols(), b.nrows()),
+        ("spmm_csr output rows", a.nrows(), out.nrows()),
+        ("spmm_csr output columns", b.ncols(), out.ncols()),
+    ] {
+        if expected != actual {
+            return Err(Error::DimensionMismatch {
+                context: context.to_owned(),
+                expected,
+                actual,
+            });
+        }
+    }
+    // A read-only broadcast view can have more logical entries than its span.
+    if b.nrows().checked_mul(b.ncols()).is_none() || out.nrows().checked_mul(out.ncols()).is_none()
+    {
+        return Err(Error::InvalidInput {
+            detail: "spmm_csr matrix size overflows usize".to_owned(),
+        });
+    }
+    validate_finite_mat_named("b", b)?;
+    spmm_validated(a, b, out)
+}
+
+fn spmm_validated<T: Float>(
+    a: CsrView<'_, T>,
+    b: MatRef<'_, f64>,
+    mut out: MatMut<'_, f64>,
+) -> Result<()> {
+    if out.is_empty() {
         return Ok(());
     }
-
+    let n = b.ncols();
+    out.fill(0.0);
     for row in 0..a.nrows() {
-        let out_start = row * b_ncols;
-        let out_end = out_start + b_ncols;
-        let Some(out_row) = out_row_major.get_mut(out_start..out_end) else {
-            continue;
-        };
-        if let Some((cols, vals)) = a.row_entries(row) {
-            for (&col, &val) in cols.iter().zip(vals.iter()) {
-                let col_usize = usize::try_from(col).map_err(|_| Error::InvalidInput {
-                    detail: format!("CSR column index {col} cannot be represented as usize"),
-                })?;
-                let b_start = col_usize * b_ncols;
-                let b_end = b_start + b_ncols;
-                let vf = val.to_f64();
-                if let Some(b_row) = b_row_major.get(b_start..b_end) {
-                    for (dst, &bv) in out_row.iter_mut().zip(b_row.iter()) {
-                        *dst = vf.mul_add(bv, *dst);
-                    }
+        let (cols, vals) = a.row_entries(row).ok_or_else(|| Error::InvalidInput {
+            detail: "spmm_csr missing row".to_owned(),
+        })?;
+        if b.col_stride() == 1
+            && let Some(dst) = out.row_slice_mut(row, 0, n)
+        {
+            for (&col, &val) in cols.iter().zip(vals) {
+                // CsrStorage checked that every column fits usize and indexes B.
+                let src = b.row(col as usize)?.as_storage_slice();
+                let v = val.to_f64();
+                for (slot, &x) in dst.iter_mut().zip(src) {
+                    *slot = v.mul_add(x, *slot);
+                }
+            }
+        } else {
+            for (&col, &val) in cols.iter().zip(vals) {
+                let v = val.to_f64();
+                for j in 0..n {
+                    out[(row, j)] = v.mul_add(b[(col as usize, j)], out[(row, j)]);
                 }
             }
         }
     }
-
-    verify_finite_output(out_row_major, "spmm_csr")
+    if let Some(packed) = out.try_as_row_major_slice() {
+        return verify_finite_output(packed, "spmm_csr");
+    }
+    validate_finite_mat_named("out", out.as_ref()).map_err(|err| Error::NumericalInstability {
+        detail: format!("spmm_csr produced non-finite output: {err}"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        spmm_csr_into, spmv_csc, spmv_csc_into, spmv_csr, spmv_csr_into, spmv_t_csc_into,
-        spmv_t_csr_into,
+        spmm_csr_into, spmm_csr_view_into, spmv_csc, spmv_csc_into, spmv_csr, spmv_csr_into,
+        spmv_t_csc_into, spmv_t_csr_into,
     };
     use crate::csc::CscMat;
     use crate::csr::CsrMat;
-    use linearspan_core::Error;
+    use linearspan_core::{Error, MatMut, MatRef};
 
     #[test]
     fn spmv_and_transpose_match_dense_across_csr_and_csc() {
@@ -434,6 +491,78 @@ mod tests {
 
         assert!(matches!(
             spmv_csc_into(csc.as_view(), &[10.0, 1.0], &mut y),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
+    fn spmm_independent_layouts_preserve_padding() {
+        let a = CsrMat::new(2, 3, vec![7, 9, 10], vec![0, 2, 1], vec![2., -1., 3.]).unwrap();
+        for (rs, cs) in [(2, 1), (1, 3), (4, 1), (5, 2)] {
+            let mut data = [f64::NAN; 14];
+            for i in 0..3 {
+                for j in 0..2 {
+                    data[i * rs + j * cs] = (i * 2 + j + 1) as f64;
+                }
+            }
+            let b = MatRef::from_strided_slice(&data, 3, 2, rs, cs).unwrap();
+            for (out_rs, out_cs) in [(2, 1), (1, 2), (4, 1), (5, 2)] {
+                let mut output = [77.; 9];
+                let out =
+                    MatMut::from_strided_slice_mut(&mut output, 2, 2, out_rs, out_cs).unwrap();
+                spmm_csr_view_into(a.as_view(), b, out).unwrap();
+                let mut expected = [77.; 9];
+                expected[0] = -3.;
+                expected[out_cs] = -2.;
+                expected[out_rs] = 9.;
+                expected[out_rs + out_cs] = 12.;
+                assert_eq!(output, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn spmm_input_errors_leave_output_unchanged() {
+        let a = CsrMat::<f64>::zeros(1, 3).unwrap();
+        let mut scores = [7.; 3];
+        let mut out = MatMut::from_strided_slice_mut(&mut scores, 1, 2, 1, 2).unwrap();
+        let data = [1., f64::INFINITY, 2., 3., f64::NAN, 4.];
+        let b = MatRef::from_row_major_slice(&data, 3, 2).unwrap();
+        assert!(matches!(
+            spmm_csr_view_into(a.as_view(), b, out.reborrow_mut()),
+            Err(Error::NonFiniteInput { index: 2, .. })
+        ));
+        for bad in [b.transpose(), b.subcols(0, 1).unwrap()] {
+            assert!(matches!(
+                spmm_csr_view_into(a.as_view(), bad, out.reborrow_mut()),
+                Err(Error::DimensionMismatch { .. })
+            ));
+        }
+        let huge = CsrMat::<f64>::zeros(1, usize::MAX).unwrap();
+        let broadcast = MatRef::from_strided_slice(&[1.], usize::MAX, 2, 0, 0).unwrap();
+        assert!(matches!(
+            spmm_csr_view_into(huge.as_view(), broadcast, out),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            spmm_csr_into(a.as_view(), &data, 2, &mut scores[..2]),
+            Err(Error::NonFiniteInput { index: 1, .. })
+        ));
+        assert_eq!(scores, [7.; 3]);
+    }
+
+    #[test]
+    fn spmm_view_handles_empty_inner_dimension_and_arithmetic_overflow() {
+        let empty = CsrMat::<f64>::zeros(2, 0).unwrap();
+        let mut scores = [7.; 4];
+        let mut out = MatMut::from_col_major_slice_mut(&mut scores, 2, 2).unwrap();
+        let b = MatRef::from_row_major_slice(&[], 0, 2).unwrap();
+        spmm_csr_view_into(empty.as_view(), b, out.reborrow_mut()).unwrap();
+        assert_eq!(out.as_ref().as_storage_slice(), &[0.; 4]);
+        let a = CsrMat::new(2, 1, vec![0, 1, 1], vec![0], vec![f64::MAX]).unwrap();
+        let b = MatRef::from_row_major_slice(&[1., 2.], 1, 2).unwrap();
+        assert!(matches!(
+            spmm_csr_view_into(a.as_view(), b, out),
             Err(Error::NumericalInstability { .. })
         ));
     }

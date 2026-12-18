@@ -19,7 +19,7 @@
 
 ### 1.2 Sparse Matrix Products (`spmv.rs`)
 - `spmv_csr` and `spmv_csc` compute $y = A x$ from views. Use their `_into` variants for reusable outputs and `spmv_t_csr_into` or `spmv_t_csc_into` for $y = A^\top x$.
-- Multi-output CSR scoring in `arborsum` requires $C = A B$ with dense `MatRef`/`MatMut`. The current `spmm_csr_into` takes packed row-major slices.
+- For multi-output scoring in `arborsum`, `spmm_csr_view_into` computes $C = A B$ with independent dense `MatRef`/`MatMut` layouts. `spmm_csr_into` accepts packed row-major slices. Both reject invalid input before writing and allocate no memory on success.
 
 ### 1.3 Iterative Sparse SPD Solver (`pcg.rs`)
 - `CscMat::solve_spd_cg` and `solve_spd_cg_into` use Jacobi-preconditioned Conjugate Gradient with both triangles stored. Require zero heap allocations inside the iteration loop, true relative residual stopping $\|b - Ax\|_2 \le \text{tol} \cdot \|b\|_2$ and `Error::NotPositiveDefinite` for $p^\top A p \le 0$. The current reusable buffer is `PcgScratch`. The common `Workspace` requirement remains open.

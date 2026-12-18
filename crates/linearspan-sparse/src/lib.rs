@@ -29,8 +29,8 @@ pub use csc::{CscMat, CscView};
 pub use csr::{CsrMat, CsrView};
 pub use pcg::{PcgScratch, solve_spd_cg_into};
 pub use spmv::{
-    spmm_csr_into, spmv_csc, spmv_csc_into, spmv_csr, spmv_csr_into, spmv_t_csc_into,
-    spmv_t_csr_into,
+    spmm_csr_into, spmm_csr_view_into, spmv_csc, spmv_csc_into, spmv_csr, spmv_csr_into,
+    spmv_t_csc_into, spmv_t_csr_into,
 };
 
 // A sparse matrix can have an arbitrarily large uncompressed dimension.
