@@ -19,7 +19,7 @@ use crate::data::{
 // Each record is (rows: u64, cols: u64, row-major f64 values), little endian.
 // The receiver independently checks every shape and rejects non-finite values.
 #[derive(Default)]
-struct Fixtures(Vec<u8>);
+pub(crate) struct Fixtures(Vec<u8>);
 
 impl Fixtures {
     fn shape(&mut self, rows: usize, cols: usize) {
@@ -27,12 +27,12 @@ impl Fixtures {
         self.0.extend((cols as u64).to_le_bytes());
     }
 
-    fn vector(&mut self, data: &[f64]) {
+    pub(crate) fn vector(&mut self, data: &[f64]) {
         self.shape(data.len(), 1);
         self.0.extend(data.iter().flat_map(|x| x.to_le_bytes()));
     }
 
-    fn matrix(&mut self, a: MatRef<'_, f64>) {
+    pub(crate) fn matrix(&mut self, a: MatRef<'_, f64>) {
         self.shape(a.nrows(), a.ncols());
         for i in 0..a.nrows() {
             for j in 0..a.ncols() {
@@ -252,6 +252,8 @@ pub(crate) fn run() -> Result<bool, String> {
     fixtures
         .structured()
         .map_err(|e| format!("structured fixtures: {e}"))?;
+
+    crate::nist::append_filip(&mut fixtures)?;
 
     let mut child = Command::new("python3")
         .args(["-c", include_str!("../../../tools/scipy_oracles.py")])

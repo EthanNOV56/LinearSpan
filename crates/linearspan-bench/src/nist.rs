@@ -330,7 +330,14 @@ fn pontius_dataset() -> NistDataset {
     }
 }
 
-fn evaluate_dataset(ds: &NistDataset) -> Result<NistReport, String> {
+struct Evaluation {
+    report: NistReport,
+    qr_beta: Col<f64>,
+    svd_beta: Col<f64>,
+    faer_beta: faer::Mat<f64>,
+}
+
+fn evaluate_dataset(ds: &NistDataset) -> Result<Evaluation, String> {
     let qr = ColPivQr::factor_equilibrated(ds.x.as_ref())
         .map_err(|e| format!("{}: ColPivQr failed: {e}", ds.name))?;
     let qr_beta = qr
@@ -387,7 +394,7 @@ fn evaluate_dataset(ds: &NistDataset) -> Result<NistReport, String> {
     let beta_ok = qr_min_beta_lre >= ds.min_required_qr_beta_lre
         && svd_min_beta_lre >= ds.min_required_svd_beta_lre;
 
-    Ok(NistReport {
+    let report = NistReport {
         name: ds.name,
         nrows: ds.x.nrows(),
         ncols: ds.x.ncols(),
@@ -404,14 +411,27 @@ fn evaluate_dataset(ds: &NistDataset) -> Result<NistReport, String> {
         cert_rstd: ds.cert_rstd,
         passed: beta_ok && rstd_ok,
         note: ds.note,
+    };
+    Ok(Evaluation {
+        report,
+        qr_beta,
+        svd_beta,
+        faer_beta: beta_f,
     })
 }
 
-/// Also verify Filip in centered/scaled polynomial coordinates (`z = (x - mean) / std`), where
-/// `kappa(Z)` drops from ~3.4e14 to ~4e4, demonstrating full 14+ digit residual agreement and
-/// confirming that raw-monomial `Filip` accuracy is strictly bounded by binary64 conditioning.
-fn verify_filip_centered() -> Result<(f64, f64, f64), String> {
-    let ds = filip_dataset();
+struct CenteredFit {
+    mean: f64,
+    sd: f64,
+    beta: Col<f64>,
+    cond_z: f64,
+    rstd_z: f64,
+    rstd_z_lre: f64,
+}
+
+/// Centering changes the rounded design. Agreement with the certificate alone
+/// does not measure solver error on the raw monomial matrix.
+fn fit_filip_centered(ds: &NistDataset) -> Result<CenteredFit, String> {
     let m = ds.x.nrows();
     let xs: Vec<f64> = (0..m).map(|i| ds.x[(i, 1)]).collect();
     let mean = xs.iter().sum::<f64>() / (m as f64);
@@ -430,14 +450,37 @@ fn verify_filip_centered() -> Result<(f64, f64, f64), String> {
         .map_err(|e| format!("Filip centered solve failed: {e}"))?;
     let rstd_z = residual_std(&z_mat, &ds.y, &beta_z)?;
     let rstd_lre = lre_digits(rstd_z, ds.cert_rstd);
-    Ok((cond_z, rstd_z, rstd_lre))
+    Ok(CenteredFit {
+        mean,
+        sd,
+        beta: beta_z,
+        cond_z,
+        rstd_z,
+        rstd_z_lre: rstd_lre,
+    })
+}
+
+/// Append the exact inputs and outputs used by the NIST harness to --scipy.
+pub(crate) fn append_filip(fixtures: &mut crate::scipy::Fixtures) -> Result<(), String> {
+    let ds = filip_dataset();
+    let fit = evaluate_dataset(&ds)?;
+    let centered = fit_filip_centered(&ds)?;
+    fixtures.matrix(ds.x.as_ref());
+    fixtures.vector(ds.y.as_slice());
+    fixtures.vector(ds.cert_beta);
+    fixtures.vector(fit.qr_beta.as_slice());
+    fixtures.vector(fit.svd_beta.as_slice());
+    fixtures.vector(fit.faer_beta.col_as_slice(0));
+    fixtures.vector(&[centered.mean, centered.sd]);
+    fixtures.vector(centered.beta.as_slice());
+    Ok(())
 }
 
 pub(crate) fn run_nist_smoke() -> Result<bool, String> {
     let datasets = [longley_dataset(), wampler1_dataset()];
     let mut all_ok = true;
     for ds in &datasets {
-        let rep = evaluate_dataset(ds)?;
+        let rep = evaluate_dataset(ds)?.report;
         println!(
             "  [{}] NIST {:<8} ({}x{}, kappa_raw={:.2e}, kappa_eq={:.2e}) QR beta={:.1}d SVD beta={:.1}d faer={:.1}d",
             if rep.passed { "PASS" } else { "FAIL" },
@@ -481,7 +524,7 @@ pub(crate) fn run_nist_suite() -> Result<Vec<NistReport>, String> {
     );
     let mut reports = Vec::with_capacity(datasets.len());
     for ds in &datasets {
-        let rep = evaluate_dataset(ds)?;
+        let rep = evaluate_dataset(ds)?.report;
         let qr_rstd_str = if rep.cert_rstd == 0.0 {
             format!("{:.1e}", rep.qr_rstd)
         } else {
@@ -511,7 +554,12 @@ pub(crate) fn run_nist_suite() -> Result<Vec<NistReport>, String> {
         );
         reports.push(rep);
     }
-    let (cond_z, rstd_z, rstd_z_lre) = verify_filip_centered()?;
+    let CenteredFit {
+        cond_z,
+        rstd_z,
+        rstd_z_lre,
+        ..
+    } = fit_filip_centered(&filip_dataset())?;
     println!(
         "  Filip centered z=(x-mean)/sd diagnostic: kappa(Z)={cond_z:.2e}, rstd={rstd_z:.15e} ({rstd_z_lre:.2} certified digits)"
     );

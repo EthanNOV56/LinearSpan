@@ -2,6 +2,8 @@
 
 import struct
 import sys
+from fractions import Fraction
+from math import comb, log10
 
 import numpy as np
 import scipy
@@ -179,6 +181,84 @@ def structured():
         yield f"{name} 100", tol, dict(solve=relative(x, ref), residual=relative(a @ x, b))
 
 
+def exact_fit(x, y):
+    """Solve over Fraction. Normal equations here incur no rounding."""
+    cols = list(zip(*x, strict=True))
+
+    def dot(u, v):
+        return sum(a * b for a, b in zip(u, v, strict=True))
+
+    work = [[dot(u, v) for v in cols] + [dot(u, y)] for u in cols]
+    for i, row in enumerate(work):
+        pivot = row[i]
+        if pivot <= 0:
+            raise ArithmeticError(f"non-positive normal equation pivot at {i}")
+        row[:] = [a / pivot for a in row]
+        for j, other in enumerate(work):
+            if j != i:
+                other[:] = [a - other[i] * b for a, b in zip(other, row, strict=True)]
+    beta = [row[-1] for row in work]
+    # Recompute X^T (X beta - y) from the input, independent of elimination.
+    residual = [dot(row, beta) - yi for row, yi in zip(x, y, strict=True)]
+    for i, col in enumerate(cols):
+        if dot(col, residual) != 0:
+            raise ArithmeticError(f"nonzero exact normal residual at {i}")
+    return beta
+
+
+def uncenter(beta, mean, sd):
+    """Expand sum_j beta[j] ((x - mean) / sd)^j in ascending powers of x."""
+    if sd <= 0:
+        raise ValueError("non-positive Filip scale")
+    return [
+        sum(beta[j] * comb(j, k) * (-mean) ** (j - k) / sd**j
+            for j in range(k, len(beta)))
+        for k in range(len(beta))
+    ]
+
+
+def min_lre(beta, reference):
+    # All Filip reference coefficients are nonzero. Round only for display.
+    worst = max(abs((a - b) / b) for a, b in zip(beta, reference, strict=True))
+    return -log10(worst) if worst else float("inf")
+
+
+def filip():
+    n = 11
+    design = read(82, n).tolist()
+    response = read(82).tolist()
+    cert = list(map(Fraction, read(n).tolist()))
+    qr, svd, faer = [list(map(Fraction, read(n).tolist())) for _ in range(3)]
+    mean, sd = map(Fraction, read(2).tolist())
+    centered = uncenter(list(map(Fraction, read(n).tolist())), mean, sd)
+
+    # repr recovers this fixture's short decimal x,y, not arbitrary source text.
+    def exact_powers(convert):
+        x = [[convert(row[1]) ** j for j in range(n)] for row in design]
+        return exact_fit(x, list(map(convert, response)))
+
+    decimal = exact_powers(lambda v: Fraction(repr(v)))
+    binary = exact_powers(Fraction)
+    actual = exact_fit([list(map(Fraction, row)) for row in design],
+                       list(map(Fraction, response)))
+    print("=== Filip minimum coefficient LRE (raw powers, unclipped digits) ===")
+    print(f"{'Fit':36} {'vs f64 cert':>14} {'vs exact Rust X':>17}")
+    for name, beta in (
+        ("decimal x,y / exact powers", decimal),
+        ("binary64 x,y / exact powers", binary),
+        ("Rust X,y / exact fit", actual),
+        ("equilibrated QR", qr),
+        ("equilibrated SVD", svd),
+        ("faer raw CPQR", faer),
+        ("centered QR / exact back-transform", centered),
+    ):
+        print(f"{name:36} {min_lre(beta, cert):14.9f} {min_lre(beta, actual):17.9f}")
+    print(f"Input rounding (binary vs decimal): {min_lre(binary, decimal):.9f} d")
+    print(f"Power rounding (Rust X vs binary): {min_lre(actual, binary):.9f} d")
+    print("Certificate agreement is not a solver accuracy ceiling. "
+          "Centered QR uses a different rounded design.")
+
+
 def main():
     np.seterr(over="raise", invalid="raise", divide="raise")
     print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
@@ -191,6 +271,7 @@ def main():
             print(f"{name:24} {'PASS' if ok else 'FAIL':5} {tol:9.0e}  {details}")
             total += 1
             passed += int(ok)
+    filip()
     if sys.stdin.buffer.read(1):
         raise ValueError("unexpected trailing fixture data")
     print(f"NumPy/SciPy passed {passed}/{total}")
