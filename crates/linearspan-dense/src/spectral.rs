@@ -65,61 +65,44 @@ pub(crate) fn secular_terms(
     squared: Option<(&[f64], f64)>,
 ) -> (f64, f64) {
     let weights = &weights[..shifted.len()];
-    let Some((poles, sigma)) = squared else {
-        // After SymEig deflates tiny couplings, each remaining normalized
-        // weight z contributes z*r to the value and r² to its derivative,
-        // with r = z / (pole - tau). Reuse this division. Four fixed lanes
-        // shorten the same-sign sums independently of the thread budget.
-        return linearspan_blas::blas1::with_fma(
-            #[inline(always)]
-            || {
-                let (poles, tail) = shifted.as_chunks::<4>();
-                let (weights, rem) = weights.as_chunks::<4>();
-                let mut value = [0.0; 4];
-                let mut derivative = [0.0; 4];
-                for (x, z) in poles.iter().zip(weights) {
-                    for i in 0..4 {
-                        let ratio = z[i] / (x[i] - tau);
-                        value[i] = ratio.mul_add(z[i], value[i]);
-                        derivative[i] = ratio.mul_add(ratio, derivative[i]);
-                    }
+    // Deflation discards tiny couplings before either solver normalizes
+    // its weights. With z a remaining weight and d a signed gap, reuse
+    // r = z/d to accumulate z*r and r². For SVD, d is the factored
+    // difference of squares, preserving the shifted distance to a pole.
+    // Four fixed lanes shorten the same-sign sums for all thread budgets.
+    let poles = squared.map_or(shifted, |(poles, _)| &poles[..shifted.len()]);
+    linearspan_blas::blas1::with_fma(
+        #[inline(always)]
+        || {
+            let gap = |x: f64, pole: f64| {
+                let d = x - tau;
+                match squared {
+                    Some((_, sigma)) => d * (pole + sigma),
+                    None => d,
                 }
-                let sum = |a: [f64; 4]| (a[0] + a[1]) + (a[2] + a[3]);
-                let (mut value, mut derivative) = (sum(value), sum(derivative));
-                for (&x, &z) in tail.iter().zip(rem) {
-                    let ratio = z / (x - tau);
-                    value = ratio.mul_add(z, value);
-                    derivative = ratio.mul_add(ratio, derivative);
+            };
+            let (shifts, shifts_tail) = shifted.as_chunks::<4>();
+            let (weights, weights_tail) = weights.as_chunks::<4>();
+            let (poles, poles_tail) = poles.as_chunks::<4>();
+            let mut value = [0.0; 4];
+            let mut derivative = [0.0; 4];
+            for ((x, z), d) in shifts.iter().zip(weights).zip(poles) {
+                for i in 0..4 {
+                    let ratio = z[i] / gap(x[i], d[i]);
+                    value[i] = ratio.mul_add(z[i], value[i]);
+                    derivative[i] = ratio.mul_add(ratio, derivative[i]);
                 }
-                (value, derivative)
-            },
-        );
-    };
-
-    // SVD retains the factored squared gap and the two divisions in
-    // their original order. Pair independent terms without reassociation.
-    let poles = &poles[..shifted.len()];
-    let gap = |i: usize| (shifted[i] - tau) * (poles[i] + sigma);
-    let mut value = 0.0;
-    let mut derivative = 0.0;
-    let (pairs, tail) = weights.as_chunks::<2>();
-    for (i, &[w0, w1]) in pairs.iter().enumerate() {
-        let d0 = gap(2 * i);
-        let d1 = gap(2 * i + 1);
-        let term0 = w0 * w0 / d0;
-        let term1 = w1 * w1 / d1;
-        value += term0;
-        value += term1;
-        derivative += term0 / d0;
-        derivative += term1 / d1;
-    }
-    if let &[z] = tail {
-        let d = gap(weights.len() - 1);
-        let term = z * z / d;
-        value += term;
-        derivative += term / d;
-    }
-    (value, derivative)
+            }
+            let sum = |a: [f64; 4]| (a[0] + a[1]) + (a[2] + a[3]);
+            let (mut value, mut derivative) = (sum(value), sum(derivative));
+            for ((&x, &z), &d) in shifts_tail.iter().zip(weights_tail).zip(poles_tail) {
+                let ratio = z / gap(x, d);
+                value = ratio.mul_add(z, value);
+                derivative = ratio.mul_add(ratio, derivative);
+            }
+            (value, derivative)
+        },
+    )
 }
 
 fn parts(par: Par) -> usize {
@@ -347,6 +330,40 @@ mod tests {
                     sign * ((1_u32 << k) - 1) as f64 * crate::pow2_f64(-32)
                 );
                 assert_eq!(derivative, k as f64 * crate::pow2_f64(28));
+            }
+        }
+    }
+
+    #[test]
+    fn svd_secular_terms_keep_factored_gaps_in_all_lanes_and_tails() {
+        // sigma rounds back to the unit pole. Only the shift carries
+        // the gap there. A difference of rounded squares would be zero.
+        for sign in [-1., 1.] {
+            let tau = -sign * crate::pow2_f64(-84);
+            let sigma = 1. + tau;
+            let (value, derivative) = super::secular_terms(&[0.], &[1.], tau, Some((&[1.], sigma)));
+            assert_eq!(value, sign * crate::pow2_f64(83));
+            assert_eq!(derivative, crate::pow2_f64(166));
+
+            // At the other poles tau is below half an ulp of each
+            // dyadic offset x. With |z| = |x(2+x)| every derivative
+            // is one. These products and their sums are all exact.
+            let shifted: [_; 15] = std::array::from_fn(|i| sign * crate::pow2_f64(i as i32 - 28));
+            let poles = shifted.map(|x| 1. + x);
+            let weights = shifted.map(|x| (2. * x + x * x).abs());
+            let mut expected = 0.;
+            for k in 0..=shifted.len() {
+                let (value, derivative) = super::secular_terms(
+                    &shifted[..k],
+                    &weights[..k],
+                    tau,
+                    Some((&poles[..k], sigma)),
+                );
+                assert_eq!(value, expected);
+                assert_eq!(derivative, k as f64);
+                if let Some(w) = weights.get(k) {
+                    expected += sign * w;
+                }
             }
         }
     }

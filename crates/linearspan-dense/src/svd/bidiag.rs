@@ -17,6 +17,12 @@ pub(crate) const BIDIAG_NB: usize = 32;
 #[cfg(miri)]
 pub(crate) const BIDIAG_NB: usize = 16;
 
+// Near the end of DGEBRD the trailing matrix fits in cache. The extra
+// passes in DGEBD2 cost less than building and correcting both panel
+// products. Keep the crossover independent of the thread budget.
+pub(super) const UNBLOCKED_COLS: usize = 144;
+const _: () = assert!(UNBLOCKED_COLS > BIDIAG_NB);
+
 /// Partition the long output vectors of the blocked reduction.
 pub(super) const PAR_GEMV_MIN: usize = 320;
 
@@ -447,7 +453,7 @@ impl PanelScratch {
         use crate::reuse::{resize, resize_mat};
         // The final unblocked step needs a length-m vector. Earlier steps
         // reuse that allocation for a compact block of right reflectors.
-        let panel_len = if n >= BIDIAG_NB + 2 {
+        let panel_len = if n > UNBLOCKED_COLS {
             BIDIAG_NB.checked_mul(n).ok_or(Error::AllocationFailed {
                 bytes: usize::MAX,
                 align: 64,
@@ -457,7 +463,7 @@ impl PanelScratch {
         };
         resize(&mut self.work_buf, panel_len.max(m), 0.0)?;
         resize(&mut self.row_buf, n, 0.0)?;
-        if n >= BIDIAG_NB + 2 {
+        if n > UNBLOCKED_COLS {
             resize_mat(&mut self.x_store, m, BIDIAG_NB)?;
             resize_mat(&mut self.y_store, n, BIDIAG_NB)?;
         }
@@ -467,7 +473,7 @@ impl PanelScratch {
 
 /// Reduce a column-major matrix `a` ($m \times n$, $m \ge n \ge 1$) to upper bidiagonal form
 /// $U_B^\top A V_B = B$ (`LAPACK dgebrd`) using blocked BLAS-3 panel reductions (`BIDIAG_NB`) while
-/// `n - k0 >= BIDIAG_NB + 2` and finishing via [`bidiag_unblocked_col_major`].
+/// `n - k0 > UNBLOCKED_COLS` and finishing via [`bidiag_unblocked_col_major`].
 #[allow(
     clippy::too_many_arguments,
     reason = "Bidiagonal, two sets of reflectors, execution policy and separate panel storage."
@@ -496,7 +502,7 @@ pub(super) fn bidiag_reduce_in_place(
         y_store,
     } = panel;
     let mut k0 = 0_usize;
-    while k0 + BIDIAG_NB + 1 < n {
+    while n - k0 > UNBLOCKED_COLS {
         let mr = m - k0;
         let nc = n - k0;
         let nb = BIDIAG_NB;

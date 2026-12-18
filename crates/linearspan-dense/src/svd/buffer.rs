@@ -5,7 +5,7 @@ use linearspan_core::{
 };
 
 use super::bidiag::{
-    BIDIAG_NB, PanelScratch, SVD_QR_NB, accumulate_bidiag_uv, apply_qr_prereduce_q,
+    BIDIAG_NB, PanelScratch, SVD_QR_NB, UNBLOCKED_COLS, accumulate_bidiag_uv, apply_qr_prereduce_q,
     bidiag_reduce_in_place, blocked_qr_prereduce,
 };
 use super::{
@@ -111,7 +111,7 @@ impl Scratch {
             (m, par)
         };
         self.panel.prepare(rows, n)?;
-        if n >= BIDIAG_NB + 2 {
+        if n > UNBLOCKED_COLS {
             bytes = bytes.max(gemm_workspace_bytes(
                 rows - BIDIAG_NB,
                 n - BIDIAG_NB,
@@ -401,6 +401,7 @@ mod tests {
     #[test]
     fn reusable_bases_survive_layout_rank_and_dispatch_changes() {
         let mut out = ThinSvdBuffer::default();
+        let tail = crate::svd::bidiag::UNBLOCKED_COLS;
         for (m, n, par) in [
             (1, 1, Par::Seq),
             (8, 8, Par::Seq),
@@ -410,6 +411,9 @@ mod tests {
             (2, 64, Par::Seq),
             (64, 11, Par::Seq),
             (65, 11, Par::Seq),
+            (tail + 3, tail, Par::Seq),
+            (tail + 1, tail + 4, Par::Threads(2)),
+            (tail - 1, tail + 2, Par::Seq),
             (204, 128, Par::Seq),
             (128, 205, Par::Threads(2)),
         ] {
