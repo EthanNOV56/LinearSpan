@@ -3,6 +3,7 @@
 //! tall-skinny inputs ($m \ge 1.6 n$), and backward compact-WY (`dorgbr`) accumulation of thin
 //! $U_B \in \mathbb{R}^{m \times n}$ and $V_B \in \mathbb{R}^{n \times n}$.
 
+use crate::spectral::checked_reflector;
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
     build_block_householder_t, gemm_into, gemv_into, gemv_t_into, ger_into, householder_reflector,
@@ -31,20 +32,6 @@ pub(super) const PAR_GEMV_MIN: usize = 320;
 pub(crate) const SVD_QR_NB: usize = 48;
 #[cfg(miri)]
 pub(crate) const SVD_QR_NB: usize = 16;
-
-// The input was already checked. In an exponent range too wide to
-// scale down, even the norm of a finite column can overflow. Stop
-// before a bad reflector can contaminate a panel or either basis.
-#[inline]
-fn checked_reflector((beta, tau): (f64, f64)) -> Result<(f64, f64)> {
-    if beta.is_finite() && tau.is_finite() {
-        Ok((beta, tau))
-    } else {
-        Err(Error::NumericalInstability {
-            detail: "ThinSvd::factor_thin produced a non-finite Householder reflector".to_owned(),
-        })
-    }
-}
 
 // Reverse DORG2R. Each column starts with the reflector below its
 // diagonal. Later reflectors leave e_j unchanged, so H_j e_j can be

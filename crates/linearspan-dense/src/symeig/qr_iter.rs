@@ -205,16 +205,23 @@ fn solve_sym_2x2(a: f64, b: f64, d: f64) -> (f64, f64, f64, f64) {
 /// $\begin{bmatrix} d_0 & e_0 \\ e_0 & d_1 \end{bmatrix}$ (selecting the eigenvalue closer to
 /// `d1` without catastrophic cancellation).
 #[inline]
-fn wilkinson_shift(d0: f64, e0: f64, d1: f64) -> f64 {
+fn wilkinson_shift<const WIDE: bool>(d0: f64, e0: f64, d1: f64) -> f64 {
     if e0 == 0.0 {
         return d1;
     }
-    let delta = 0.5 * (d0 - d1);
+    // A lossless block shift may leave entries near MAX when a tiny
+    // diagonal is also present. Shrink only the ratio, including its
+    // denominator, and form the final correction in the original units.
+    let (delta, off) = if WIDE && d0.abs().max(d1.abs()).max(e0.abs()) > 0.125 * f64::MAX {
+        (0.0625 * d0 - 0.0625 * d1, 0.125 * e0)
+    } else {
+        (0.5 * (d0 - d1), e0)
+    };
     if delta == 0.0 {
         return d1 - e0.abs();
     }
-    let r = l2_norm(&[delta, e0]);
-    d1 - e0 * (e0 / (delta + r.copysign(delta)))
+    let r = l2_norm(&[delta, off]);
+    d1 - e0 * (off / (delta + r.copysign(delta)))
 }
 
 /// Scale-free overflow- and underflow-proof componentwise relative deflation check used before
@@ -247,20 +254,76 @@ fn is_deflated_equilibrated(di: f64, ei: f64, di1: f64) -> bool {
     aei <= thr && (di.abs().max(di1.abs()) + aei).is_finite()
 }
 
-/// Execute one implicit symmetric QR bulge-chase step from `l` down to `m` (`m >= l + 2`) with
-/// Wilkinson shift taken from the trailing $2 \times 2$ block `(m - 1, m)`.
+// The first Givens uses only the direction of (head - mu, off).
+// Subsequent Givens must keep the actual radius in the tridiagonal.
 #[inline(always)]
-fn qr_step_top_to_bottom(
+fn initial_pair<const WIDE: bool>(head: f64, off: f64, mu: f64) -> (f64, f64) {
+    let x = head - mu;
+    if !WIDE || x.is_finite() {
+        (x, off)
+    } else {
+        (0.5 * head - 0.5 * mu, 0.5 * off)
+    }
+}
+
+#[inline(always)]
+fn rotate_pair(
+    a: f64,
+    b: f64,
+    d: f64,
+    c: f64,
+    s: f64,
+    first: Option<(f64, f64, f64)>,
+) -> Result<(f64, f64, f64)> {
+    let c2 = c * c;
+    let s2 = s * s;
+    let twice = 2. * c * s * b;
+    // On graded blocks s*s may vanish even while s*(s*a) survives.
+    // Form each convex combination before the signed cross term.
+    let left = c * (c * a) + s * (s * d) + twice;
+    let right = s * (s * a) + c * (c * d) - twice;
+    let diff = a - d;
+    let cs = c * s;
+    let delta = if diff.is_finite() {
+        cs * diff
+    } else {
+        cs * a - cs * d
+    };
+    let off = if c == 1.
+        && let Some((sine, tail, mu)) = first
+    {
+        // When head - mu rounded to head, use s*(head - mu) = c*b
+        // to avoid cancelling the first updated off-diagonal to zero.
+        sine * ((tail - mu) - sine * b)
+    } else {
+        (c2 - s2) * b - delta
+    };
+    if !(left.is_finite() && right.is_finite() && off.is_finite()) {
+        return Err(Error::NumericalInstability {
+            detail: "tridiag_eig_qr sweep overflowed".to_owned(),
+        });
+    }
+    Ok((left, off, right))
+}
+
+/// Execute one implicit symmetric QR bulge-chase step from `l` down to `m` (`m >= l + 2`).
+/// The usual Wilkinson shift comes from the trailing $2 \times 2$ block `(m - 1, m)`.
+#[inline(always)]
+fn qr_step_top_to_bottom<const WIDE: bool>(
     d: &mut [f64],
     e: &mut [f64],
     mut q: MatMut<'_, f64>,
     l: usize,
     m: usize,
     want_q: bool,
+    forced: Option<f64>,
 ) -> Result<()> {
-    let mu = wilkinson_shift(d[m - 1], e[m - 1], d[m]);
-    let mut x = d[l] - mu;
-    let mut z = e[l];
+    let mu = if WIDE && let Some(shift) = forced {
+        shift
+    } else {
+        wilkinson_shift::<WIDE>(d[m - 1], e[m - 1], d[m])
+    };
+    let (mut x, mut z) = initial_pair::<WIDE>(d[l], e[l], mu);
 
     for i in l..m {
         let (c, s, r) = givens_rotation(x, z);
@@ -268,19 +331,30 @@ fn qr_step_top_to_bottom(
             e[i - 1] = r;
         }
 
-        let di = d[i];
-        let di1 = d[i + 1];
-        let ei = e[i];
+        let ei_new = if WIDE {
+            let first = if i == l && x == d[l] && mu.abs() < d[l].abs() {
+                Some((s, d[i + 1], mu))
+            } else {
+                None
+            };
+            let (left, ei_new, right) = rotate_pair(d[i], e[i], d[i + 1], c, s, first)?;
+            d[i] = left;
+            d[i + 1] = right;
+            ei_new
+        } else {
+            let di = d[i];
+            let di1 = d[i + 1];
+            let ei = e[i];
 
-        let c2 = c * c;
-        let s2 = s * s;
-        let two_cs_ei = 2.0 * c * s * ei;
+            let c2 = c * c;
+            let s2 = s * s;
+            let two_cs_ei = 2.0 * c * s * ei;
 
-        d[i] = c2 * di + two_cs_ei + s2 * di1;
-        d[i + 1] = s2 * di - two_cs_ei + c2 * di1;
-        let ei_new = (c2 - s2) * ei - c * s * (di - di1);
+            d[i] = c2 * di + two_cs_ei + s2 * di1;
+            d[i + 1] = s2 * di - two_cs_ei + c2 * di1;
+            (c2 - s2) * ei - c * s * (di - di1)
+        };
         e[i] = ei_new;
-
         x = ei_new;
         if i + 1 < m {
             z = s * e[i + 1];
@@ -294,20 +368,24 @@ fn qr_step_top_to_bottom(
     Ok(())
 }
 
-/// Execute one implicit symmetric QL bulge-chase step from `m` up to `l` (`m >= l + 2`) with
-/// Wilkinson shift taken from the leading $2 \times 2$ block `(l, l + 1)`.
+/// Execute one implicit symmetric QL bulge-chase step from `m` up to `l` (`m >= l + 2`).
+/// The usual Wilkinson shift comes from the leading $2 \times 2$ block `(l, l + 1)`.
 #[inline(always)]
-fn ql_step_bottom_to_top(
+fn ql_step_bottom_to_top<const WIDE: bool>(
     d: &mut [f64],
     e: &mut [f64],
     mut q: MatMut<'_, f64>,
     l: usize,
     m: usize,
     want_q: bool,
+    forced: Option<f64>,
 ) -> Result<()> {
-    let mu = wilkinson_shift(d[l + 1], e[l], d[l]);
-    let mut x = d[m] - mu;
-    let mut z = e[m - 1];
+    let mu = if WIDE && let Some(shift) = forced {
+        shift
+    } else {
+        wilkinson_shift::<WIDE>(d[l + 1], e[l], d[l])
+    };
+    let (mut x, mut z) = initial_pair::<WIDE>(d[m], e[m - 1], mu);
 
     for i in (l..m).rev() {
         let (c, s, r) = givens_rotation(x, z);
@@ -316,19 +394,30 @@ fn ql_step_bottom_to_top(
         }
 
         let s_col = -s;
-        let di = d[i];
-        let di1 = d[i + 1];
-        let ei = e[i];
+        let ei_new = if WIDE {
+            let first = if i + 1 == m && x == d[m] && mu.abs() < d[m].abs() {
+                Some((s, d[i], mu))
+            } else {
+                None
+            };
+            let (left, ei_new, right) = rotate_pair(d[i], e[i], d[i + 1], c, s_col, first)?;
+            d[i] = left;
+            d[i + 1] = right;
+            ei_new
+        } else {
+            let di = d[i];
+            let di1 = d[i + 1];
+            let ei = e[i];
 
-        let c2 = c * c;
-        let s2 = s_col * s_col;
-        let two_cs_ei = 2.0 * c * s_col * ei;
+            let c2 = c * c;
+            let s2 = s_col * s_col;
+            let two_cs_ei = 2.0 * c * s_col * ei;
 
-        d[i] = c2 * di + two_cs_ei + s2 * di1;
-        d[i + 1] = s2 * di - two_cs_ei + c2 * di1;
-        let ei_new = (c2 - s2) * ei - c * s_col * (di - di1);
+            d[i] = c2 * di + two_cs_ei + s2 * di1;
+            d[i + 1] = s2 * di - two_cs_ei + c2 * di1;
+            (c2 - s2) * ei - c * s_col * (di - di1)
+        };
         e[i] = ei_new;
-
         x = ei_new;
         if i > l {
             z = s * e[i - 1];
@@ -337,6 +426,76 @@ fn ql_step_bottom_to_top(
 
         if want_q {
             apply_givens_cols(q.reborrow_mut(), i, i + 1, c, s_col)?;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn graded_step(
+    d: &mut [f64],
+    e: &mut [f64],
+    q: MatMut<'_, f64>,
+    l: usize,
+    m: usize,
+    sweeps: usize,
+) -> Result<()> {
+    let want_q = q.nrows() != 0 || q.ncols() != 0;
+    let down = (d[m].abs() <= d[l].abs()) ^ (sweeps % 16 >= 8);
+    // Alternating zero shifts can undo one another when the intervening
+    // distant shifts round an entire chase to the identity. After the
+    // per-root budget without a split, follow each restart with a shift
+    // from the starting pair. In exact arithmetic this first rotation
+    // diagonalizes that pair before the next coupling enters the chase.
+    let forced = if sweeps > MAX_ITERS_PER_EIG && sweeps % 8 == 1 {
+        Some(if down {
+            wilkinson_shift::<true>(d[l], e[l], d[l + 1])
+        } else {
+            wilkinson_shift::<true>(d[m], e[m - 1], d[m - 1])
+        })
+    } else if sweeps.is_multiple_of(8) {
+        Some(0.)
+    } else {
+        None
+    };
+    with_fma(
+        #[inline(always)]
+        || {
+            if down {
+                qr_step_top_to_bottom::<true>(d, e, q, l, m, want_q, forced)
+            } else {
+                ql_step_bottom_to_top::<true>(d, e, q, l, m, want_q, forced)
+            }
+        },
+    )
+}
+
+// A subnormal multiplied by 2^1022 has magnitude in [2^-52,1).
+const SUBNORMAL_SHIFT: i32 = 1022;
+
+// Completed rows before raised.start are already in their original units.
+// Combine both shifts before rounding the lifted roots back to subnormals.
+#[cold]
+fn restore_completed(
+    d: &mut [f64],
+    block_shift: i32,
+    raised: core::ops::Range<usize>,
+    end: usize,
+) -> Result<()> {
+    let rest = raised.end..end;
+    for (rows, shift) in [(raised, block_shift + SUBNORMAL_SHIFT), (rest, block_shift)] {
+        if shift != 0 {
+            for dv in &mut d[rows] {
+                let unscaled = scale_by_pow2_exp(*dv, -shift);
+                if !unscaled.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "tridiag_eig_qr eigenvalue overflowed during block unscaling"
+                            .to_owned(),
+                    });
+                }
+                *dv = unscaled;
+            }
         }
     }
     Ok(())
@@ -417,49 +576,42 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
         // Locate the maximal unreduced subblock `l..=m` starting at `l = l_end`.
         let l = l_end;
         let mut m = l;
+        // Collect the extreme magnitudes in the same pass. Each link
+        // that survives deflation is nonzero, so m > l guarantees bounds.
+        let mut lo = f64::MAX;
+        let mut hi = 0.0_f64;
         while m + 1 < n {
-            if is_deflated_scale_free(d[m], e[m], d[m + 1]) {
+            let (x, z, y) = (d[m], e[m], d[m + 1]);
+            if is_deflated_scale_free(x, z, y) {
                 e[m] = 0.0;
                 break;
             }
+            if z.abs() < lo {
+                lo = z.abs();
+            }
+            if z.abs() > hi {
+                hi = z.abs();
+            }
+            if x != 0.0 && x.abs() < lo {
+                lo = x.abs();
+            }
+            if x.abs() > hi {
+                hi = x.abs();
+            }
             m += 1;
         }
-
         if m == l {
             l_end = l + 1;
             continue;
         }
-
-        // Local exact power-of-two equilibration of isolated subblock `l..=m` so multi-scale
-        // block-diagonal or deeply graded matrices never suffer gradual-underflow precision loss.
-        let mut anorm = 0.0_f64;
-        let mut min_exp = i32::MAX;
-        let mut max_exp = i32::MIN;
-        for &dv in &d[l..=m] {
-            let av = dv.abs();
-            if av > 0.0 {
-                anorm = anorm.max(av);
-                let ex = ilog2_floor_pos(av);
-                min_exp = min_exp.min(ex);
-                max_exp = max_exp.max(ex);
-            }
+        if d[m] != 0.0 && d[m].abs() < lo {
+            lo = d[m].abs();
         }
-        for &ev in &e[l..m] {
-            let av = ev.abs();
-            if av > 0.0 {
-                anorm = anorm.max(av);
-                let ex = ilog2_floor_pos(av);
-                min_exp = min_exp.min(ex);
-                max_exp = max_exp.max(ex);
-            }
+        if d[m].abs() > hi {
+            hi = d[m].abs();
         }
-        if anorm == 0.0 {
-            for ev in &mut e[l..m] {
-                *ev = 0.0;
-            }
-            l_end = m + 1;
-            continue;
-        }
+        let min_exp = ilog2_floor_pos(lo);
+        let max_exp = ilog2_floor_pos(hi);
 
         let block_shift = centered_spectrum_shift(min_exp, max_exp);
         // The pair solver scales just the angle. A downward shift of
@@ -481,9 +633,31 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
         // Iterate on the active block `l..=m` until all eigenvalues in `l..=m_orig` deflate.
         let m_orig = m;
         let mut cur_l = l;
+        // Squaring a rotation component of order 2^-512 enters the
+        // subnormal range. Keep ordinary sweeps in their original order.
+        let mut wide = max_exp - min_exp >= 511;
+        // A chase can generate a much smaller coupling than any input.
+        // Reuse the budget check to switch stalled ordinary sweeps to the
+        // graded restarts after 8*n sweeps. The global 35*n cap stays fixed.
+        let mut limit = if wide {
+            max_total_iters
+        } else {
+            n.saturating_mul(8)
+        };
+        let mut raised = l..l;
+        let mut active = (l, m);
+        let mut sweeps = 0_usize;
+        // Without a scale change the outer scan already found this
+        // split, unless the local one-subnormal floor can be active.
+        let mut initial_split = if block_shift == 0 && min_exp > -1074 {
+            m
+        } else {
+            l
+        };
         while cur_l <= m_orig {
             // Skip already-deflated 1x1 leading entries inside `cur_l..=m_orig`.
-            let mut cur_m = cur_l;
+            let mut cur_m = cur_l.max(initial_split);
+            initial_split = 0;
             while cur_m < m_orig {
                 if is_deflated_equilibrated(d[cur_m], e[cur_m], d[cur_m + 1]) {
                     e[cur_m] = 0.0;
@@ -516,19 +690,50 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
                 continue;
             }
 
-            if total_iters >= max_total_iters {
-                let unconverged = e[cur_l..cur_m]
-                    .iter()
-                    .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-                return Err(Error::ConvergenceFailure {
-                    algorithm: "tridiag_eig_qr".to_owned(),
-                    iterations: total_iters,
-                    detail: format!(
-                        "unconverged tridiagonal subblock [{cur_l}..={cur_m}] (max |e| = {unconverged:.3e})"
-                    ),
-                });
+            if total_iters >= limit {
+                if total_iters < max_total_iters {
+                    wide = true;
+                    limit = max_total_iters;
+                } else {
+                    let unconverged = e[cur_l..cur_m]
+                        .iter()
+                        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+                    return Err(Error::ConvergenceFailure {
+                        algorithm: "tridiag_eig_qr".to_owned(),
+                        iterations: total_iters,
+                        detail: format!(
+                            "unconverged tridiagonal subblock [{cur_l}..={cur_m}] (max |e| = {unconverged:.3e})"
+                        ),
+                    });
+                }
             }
             total_iters += 1;
+            if wide {
+                // A distant shift can round the first sine to zero.
+                // On every eighth sweep without a split, restart from
+                // the opposite direction with a zero shift.
+                if active != (cur_l, cur_m) {
+                    if cur_l >= raised.end
+                        && d[cur_l..=cur_m]
+                            .iter()
+                            .chain(&e[cur_l..cur_m])
+                            .all(|v| v.abs() < f64::MIN_POSITIVE)
+                    {
+                        // A split can isolate a subnormal tail. Raise it exactly
+                        // once, keeping that scale through all descendant splits.
+                        restore_completed(d, block_shift, raised, cur_l)?;
+                        raised = cur_l..cur_m + 1;
+                        for v in d[raised.clone()].iter_mut().chain(&mut e[cur_l..cur_m]) {
+                            *v *= crate::pow2_f64(SUBNORMAL_SHIFT);
+                        }
+                    }
+                    active = (cur_l, cur_m);
+                    sweeps = 0;
+                }
+                sweeps += 1;
+                graded_step(d, e, q.reborrow_mut(), cur_l, cur_m, sweeps)?;
+                continue;
+            }
 
             // Choose QR (`cur_l -> cur_m`, shift at `cur_m`) vs QL (`cur_m -> cur_l`, shift at
             // `cur_l`) so the Wilkinson shift always forms at the smaller-magnitude diagonal end.
@@ -536,25 +741,32 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
                 #[inline(always)]
                 || {
                     if d[cur_m].abs() <= d[cur_l].abs() {
-                        qr_step_top_to_bottom(d, e, q.reborrow_mut(), cur_l, cur_m, want_q)
+                        qr_step_top_to_bottom::<false>(
+                            d,
+                            e,
+                            q.reborrow_mut(),
+                            cur_l,
+                            cur_m,
+                            want_q,
+                            None,
+                        )
                     } else {
-                        ql_step_bottom_to_top(d, e, q.reborrow_mut(), cur_l, cur_m, want_q)
+                        ql_step_bottom_to_top::<false>(
+                            d,
+                            e,
+                            q.reborrow_mut(),
+                            cur_l,
+                            cur_m,
+                            want_q,
+                            None,
+                        )
                     }
                 },
             )?;
         }
 
-        if block_shift != 0 {
-            for dv in &mut d[l..=m_orig] {
-                let unscaled = scale_by_pow2_exp(*dv, -block_shift);
-                if !unscaled.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "tridiag_eig_qr eigenvalue overflowed during block unscaling"
-                            .to_owned(),
-                    });
-                }
-                *dv = unscaled;
-            }
+        if block_shift != 0 || !raised.is_empty() {
+            restore_completed(d, block_shift, raised, m_orig + 1)?;
         }
 
         l_end = m_orig + 1;
@@ -620,6 +832,116 @@ pub(super) fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) ->
 #[cfg(test)]
 mod tests {
     use super::{scale_by_pow2_exp, solve_sym_2x2, tridiag_eig_qr};
+
+    #[test]
+    fn distant_shift_does_not_stall_a_graded_block() {
+        let mut d = [0., f64::from_bits(1), 0.];
+        let b = 0.25 * f64::MAX;
+        let mut e = [1e-80, b];
+        // A shift of order b makes the first sine round to zero.
+        // The exact central eigenvalue is zero by the characteristic polynomial.
+        tridiag_eig_qr(&mut d, &mut e, linearspan_core::Mat::zeros(0, 0).as_mut()).unwrap();
+        assert!((d[0] / b + 1.).abs() < 2e-14 && (d[2] / b - 1.).abs() < 2e-14);
+        assert_eq!(d[1], 0.);
+    }
+
+    #[test]
+    fn ordinary_sweep_can_generate_a_subnormal_rotation() {
+        let b = crate::pow2_f64(-500);
+        let mut d = [0., 0., 0.6];
+        let mut e = [b, 0.8 * b];
+        // The initial span is only 500 bits. A chase drives the second
+        // link so low that the next sine vanishes before deflation.
+        tridiag_eig_qr(&mut d, &mut e, linearspan_core::Mat::zeros(0, 0).as_mut()).unwrap();
+        for (actual, expected) in d.into_iter().zip([-b, b, 0.6]) {
+            assert!((actual / expected - 1.).abs() < 2e-14);
+        }
+    }
+
+    #[test]
+    fn split_subnormal_chain_keeps_the_parent_scale() {
+        let t = f64::from_bits(1);
+        let a = 1_048_576. * t;
+        for exponent in [984, 1016] {
+            let b = crate::pow2_f64(exponent);
+            let mut d = [0., 0., 0., 0., 1024. * t, a];
+            let mut e = [a, 64. * t, a, 32. * t, b];
+            tridiag_eig_qr(&mut d, &mut e, linearspan_core::Mat::zeros(0, 0).as_mut()).unwrap();
+            // The small chain gives ±(sqrt(a²+(32t)²) ± 32t). The
+            // correction to a is below 0.001t, as is the effect of the
+            // bridge to the large pair.
+            assert_eq!(
+                d,
+                [-b, -a - 32. * t, -a + 32. * t, a - 32. * t, a + 32. * t, b]
+            );
+            assert_eq!(e, [0.; 5]);
+        }
+    }
+
+    #[test]
+    fn graded_sweeps_escape_a_cycle_between_large_endpoints() {
+        // The end diagonals isolate a central pair with roots near ±1.
+        // A distant shift rounds the first sine at the large end to zero.
+        let big = f64::MAX * 0.5;
+        let small = f64::MAX * 0.0625;
+        for reverse in [false, true] {
+            let mut d = [-small, f64::from_bits(1), 0., -big];
+            let mut e = [-1., -1., -1e-200];
+            if reverse {
+                d.reverse();
+                e.reverse();
+            }
+            tridiag_eig_qr(&mut d, &mut e, linearspan_core::Mat::zeros(0, 0).as_mut()).unwrap();
+            assert_eq!(e, [0.; 3]);
+            for (actual, expected) in d.into_iter().zip([-big, -small, -1., 1.]) {
+                assert!((actual / expected - 1.).abs() < 2e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn graded_three_by_three_sweeps_preserve_finite_spectra() {
+        use linearspan_core::Mat;
+        let max = f64::MAX;
+        let tiny = f64::from_bits(1);
+        for (diag, off) in [
+            ([0.625 * max, tiny, -0.5 * max], [0.125 * max; 2]),
+            ([0.625 * max, -0.625 * max, tiny], [0.125 * max; 2]),
+            ([0.25 * max, tiny, 0.], [1.; 2]),
+            ([0.25 * max, tiny, tiny], [0.25 * max, 1.]),
+        ] {
+            for reverse in [false, true] {
+                let mut d = diag;
+                let mut e = off;
+                if reverse {
+                    d.reverse();
+                    e.reverse();
+                }
+                let before = d;
+                let links = e;
+                let mut q = Mat::from_fn(3, 3, |i, j| if i == j { 1. } else { 0. });
+                tridiag_eig_qr(&mut d, &mut e, q.as_mut()).unwrap();
+                assert_eq!(e, [0., 0.]);
+                for j in 0..3 {
+                    for i in 0..3 {
+                        let mut aq = before[i] / max * q[(i, j)];
+                        if i > 0 {
+                            aq += links[i - 1] / max * q[(i - 1, j)];
+                        }
+                        if i < 2 {
+                            aq += links[i] / max * q[(i + 1, j)];
+                        }
+                        assert!((aq - d[j] / max * q[(i, j)]).abs() < 2e-14);
+                    }
+                }
+                if off[0] == 1. {
+                    assert!((d[0] + 1.).abs() < 2e-14 && (d[1] - 1.).abs() < 2e-14);
+                } else if off[1] == 1. {
+                    assert!((d[1] * (0.25 * max) - 1.).abs() < 2e-14);
+                }
+            }
+        }
+    }
 
     #[test]
     fn signed_two_by_two_eigenvectors_and_cancellation() {

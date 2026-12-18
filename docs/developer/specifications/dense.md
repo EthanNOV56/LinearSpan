@@ -78,7 +78,9 @@ a nonzero right-hand side whose whole solution rounds to zero returns
 - Choose a shared binary scaling window from the minimum nonzero and maximum magnitudes. Form the symmetric part $\frac{1}{2}(A+A^\top)$ and return eigenvalues in ascending order.
 - **Dispatch by reduced order**
   - Reduce the symmetric matrix to tridiagonal form with Householder reflectors. Below order 128 use implicit symmetric QR with Wilkinson shifts.
-  - At $n\ge 128$, use Cuppen divide and conquer with deflation and Gu–Eisenstat eigenvector reconstruction.
+  - From order 128, normally use Cuppen divide and conquer with deflation and Gu–Eisenstat eigenvector reconstruction.
+  - Keep strongly graded tridiagonal inputs on QR. After deflation, a subblock of subnormal entries can be scaled up independently. Combine shifts before restoring units and enforce a total limit of $35n$ sweeps.
+  - For original symmetric tridiagonals, [count roots at rounding boundaries](../architecture/numerics.md#counting-tridiagonal-roots-at-rounding-boundaries) when a nonzero mode may have been lost or a root may overflow. Preserve exact null directions. Report numerical failures separately from non-finite user input.
 - `SymEig::factor_into` with `SymEigBuffer` reuses the tridiagonalization scratch and all divide-and-conquer merge vectors. The output and workspace have independent lifetimes. On failure neither this buffer nor the QR and SVD buffers expose partial results.
 - **Spectral utilities:**
   - `nearest_psd(min_eig)` with fast $O(n^3/6)$ Gershgorin + Cholesky SPD certificate shortcut (replaces `alfars-risk/src/spectral.rs::project_psd_in_place`!),

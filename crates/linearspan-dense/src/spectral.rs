@@ -10,6 +10,31 @@ use std::sync::Mutex;
 
 const MAX_PARTS: usize = 8;
 
+// The input was already checked. In an exponent range too wide to
+// scale down, even the norm of a finite column can overflow. Stop
+// before a bad reflector can contaminate a panel or either basis.
+#[inline]
+pub(crate) fn checked_reflector((beta, tau): (f64, f64)) -> Result<(f64, f64)> {
+    if beta.is_finite() && tau.is_finite() {
+        Ok((beta, tau))
+    } else {
+        Err(Error::NumericalInstability {
+            detail: "non-finite Householder reflector during spectral reduction".to_owned(),
+        })
+    }
+}
+
+// Only use after the original matrix has passed input validation.
+// A non-finite argument reported by a nested kernel was generated here.
+pub(crate) fn internal_error(error: Error) -> Error {
+    match error {
+        Error::NonFiniteInput { name, index } => Error::NumericalInstability {
+            detail: format!("non-finite spectral intermediate {name}[{index}]"),
+        },
+        other => other,
+    }
+}
+
 /// Smallest nonzero magnitude and largest magnitude of a matrix
 /// already checked for finiteness. All-zero matrices return (infinity, 0).
 pub(crate) fn magnitude_bounds(a: MatRef<'_, f64>) -> (f64, f64) {

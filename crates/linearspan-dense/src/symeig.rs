@@ -3,24 +3,24 @@
 //! `psd_pinv_with_rank`, `effective_rank`, `participation_ratio`), and generalized
 //! symmetric-definite eigendecomposition ($A v = \lambda B v$ with $B \succ 0$, [`GenSymEig`]).
 //!
-//! - **Extreme-scale power-of-two equilibration:** Inputs spanning IEEE-754 subnormals
-//!   (`f64::from_bits(1)`) up to `f64::MAX` are pre-shifted by an exact power of two (`0`-ULP
-//!   mantissa preservation) prior to overflow-safe symmetrization $\frac{1}{2}(A + A^\top)$ and
-//!   rescaled afterward, failing closed with [`Error::NumericalInstability`] if any true
-//!   eigenvalue overflows `f64::MAX`.
-//! - **Two-wave tridiagonal EVD (`n < 128` QR / `n >= 128` Cuppen D&C):** Reduces symmetric
-//!   matrices via blocked BLAS-2/3 Householder tridiagonalization (`dsytrd` + `dlatrd`, `nb = 32`)
-//!   and backward orthogonal accumulation (direct or compact-WY), then dispatches $n < 128$ to
-//!   implicit symmetric QR/QL with Wilkinson shifts (`tridiag_eig_qr`, `dsteqr`-equivalent) and
-//!   $n \ge 128$ to Cuppen Divide-and-Conquer with Gu–Eisenstat Löwner eigenvector reconstruction
-//!   and half-block BLAS-3 GEMM (`tridiag_eig_dc`, `dstedc`-equivalent).
-//! - **Fast SPD certificate in `nearest_psd*`:** Combines an $O(n^2)$ rounding-safe Gershgorin
-//!   lower bound and an $O(n^3 / 6)$ shifted [`crate::Cholesky`] SPD certificate inside
-//!   [`Workspace`] so already-feasible covariance matrices bypass eigendecomposition completely
-//!   with zero eigenvector roundoff and strictly `0` heap allocations after warm-up.
+//! The solver forms the symmetric part $\frac{1}{2}(A+A^\top)$, chooses
+//! power-of-two working units, and reduces to tridiagonal form with
+//! blocked Householder reflectors. Below order 128 it uses implicit
+//! QR/QL with Wilkinson shifts. Larger problems normally use Cuppen's
+//! divide and conquer with Gu–Eisenstat eigenvector reconstruction.
+//!
+//! An original tridiagonal matrix with a very wide range of magnitudes
+//! can stay on QR at any size. The original entries let us check
+//! rounding boundaries by exact signs of the leading minors, even if a
+//! working entry lost precision during scaling. An unrepresentable
+//! eigenvalue produces [`Error::NumericalInstability`].
+//!
+//! [`SymEig::nearest_psd`] first tries Gershgorin and shifted Cholesky
+//! certificates. A matrix that passes needs no spectral reconstruction.
 
 mod dc;
 mod qr_iter;
+mod sturm;
 mod tridiag;
 
 pub(crate) use dc::{SYMEIG_DC_THRESHOLD, tridiag_eig_dc};
@@ -36,9 +36,10 @@ use self::tridiag::{
     SYMEIG_NB, accumulate_tridiag_q_in_place, tridiag_reduce_and_accumulate_in_slices,
     tridiag_reduce_in_place,
 };
+use crate::spectral::internal_error;
 use crate::{
-    CholeskyJitterPolicy, EquilibratedCholesky, centered_spectrum_shift, exceeds_rel_threshold,
-    ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat,
+    CholeskyJitterPolicy, EquilibratedCholesky, exceeds_rel_threshold, ilog2_floor_pos,
+    scale_by_pow2_exp, validate_non_empty_square_mat,
 };
 
 /// Global binary exponent window `[-400, 400]` outside which symmetric inputs are pre-shifted by an
@@ -400,7 +401,9 @@ impl SymEig {
 
         let min_exp = ilog2_floor_pos(min_nonzero);
         let max_exp = ilog2_floor_pos(max_abs);
-        let global_shift = centered_spectrum_shift(min_exp, max_exp);
+        let scaling = sturm::Scaling::new(a, min_exp, max_exp);
+        let global_shift = scaling.shift();
+        let reduced = reduced && !scaling.use_qr();
         // Only the lower triangle participates in the reduction.
         if global_shift == 0
             && let (Some(input), Some(work)) = (
@@ -437,31 +440,19 @@ impl SymEig {
         let e = &mut off_diag[..n - 1];
         // Q is not live until the tridiagonal solve. Lend its first panel
         // to the reduction, which clears W before each use.
-        tridiag_reduce_in_place(work.as_mut(), d, e, taus, par, ws, q.as_mut())?;
-        let global_shift = qr_iter::restore_pair_units(global_shift, d, e, taus);
+        tridiag_reduce_in_place(work.as_mut(), d, e, taus, par, ws, q.as_mut())
+            .map_err(internal_error)?;
+        let global_shift = scaling.restore_pairs(d, e, taus);
         if reduced {
-            tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge)?;
+            tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge).map_err(internal_error)?;
         }
-        accumulate_tridiag_q_in_place(work.as_ref(), taus, q.as_mut(), reduced, par, ws, wy)?;
+        accumulate_tridiag_q_in_place(work.as_ref(), taus, q.as_mut(), reduced, par, ws, wy)
+            .map_err(internal_error)?;
         if !reduced {
-            tridiag_eig_qr(d, e, q.as_mut())?;
+            tridiag_eig_qr(d, e, q.as_mut()).map_err(internal_error)?;
         }
 
-        let mut lost_mode = false;
-        if global_shift != 0 {
-            for lam in d.iter_mut() {
-                let unscaled = scale_by_pow2_exp(*lam, -global_shift);
-                if !unscaled.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "SymEig::factor eigenvalue overflowed finite f64 range".to_owned(),
-                    });
-                }
-                lost_mode |= *lam != 0.0 && unscaled == 0.0;
-                *lam = if unscaled == 0.0 { 0.0 } else { unscaled };
-            }
-        }
-
-        if lost_mode || qr_iter::needs_rank_witness(min_exp, max_exp, d) {
+        if scaling.restore(d, global_shift, ws.scope())? {
             // The reflectors and off-diagonal are dead. Reuse their storage
             // for the modular rank witness, including after a zero warm-up.
             let retained = d.iter().filter(|&&value| value != 0.0).count();
@@ -676,14 +667,16 @@ impl SymEig {
         let frame = ws.try_scope(total_ws_bytes)?;
         let nn = n * n;
         let panel_elems = n * SYMEIG_NB.max(n);
-        let (sym_buf, f1) = frame.try_alloc::<f64>(nn)?;
-        let (work_buf, f2) = f1.try_alloc::<f64>(nn)?;
-        let (q_buf, f3) = f2.try_alloc::<f64>(nn)?;
-        let (panel_buf, f4) = f3.try_alloc::<f64>(panel_elems)?;
-        let (d_buf, f5) = f4.try_alloc::<f64>(n)?;
-        let (e_buf, f6) = f5.try_alloc::<f64>(n)?;
-        let (taus_buf, f7) = f6.try_alloc::<f64>(n)?;
-        let (p_buf, _) = f7.try_alloc::<f64>(n)?;
+        let (work_buf, f1) = frame.try_alloc::<f64>(nn)?;
+        let (q_buf, f2) = f1.try_alloc::<f64>(nn)?;
+        let (d_buf, f3) = f2.try_alloc::<f64>(n)?;
+        let (e_buf, f4) = f3.try_alloc::<f64>(n)?;
+        let (taus_buf, f5) = f4.try_alloc::<f64>(n)?;
+        let (p_buf, mut scratch) = f5.try_alloc::<f64>(n)?;
+        // The copy and reduction panel are dead by the time exact
+        // leading minors may need their storage.
+        let (sym_buf, f6) = scratch.reborrow().try_alloc::<f64>(nn)?;
+        let (panel_buf, _) = f6.try_alloc::<f64>(panel_elems)?;
 
         // Step 1: Overflow-safe bitwise symmetrization in place + max_abs / min_diag scan.
         symmetrize_in_place(a_mut.reborrow_mut())?;
@@ -792,7 +785,8 @@ impl SymEig {
             }
             return Ok(());
         }
-        let global_shift = centered_spectrum_shift(min_exp, max_exp);
+        let scaling = sturm::Scaling::new(a_mut.as_ref(), min_exp, max_exp);
+        let global_shift = scaling.shift();
 
         for j in 0..n {
             for i in j..n {
@@ -804,25 +798,13 @@ impl SymEig {
         let taus_slice = &mut taus_buf[..n.saturating_sub(2)];
         tridiag_reduce_and_accumulate_in_slices(
             work_buf, q_buf, n, d_buf, e_slice, taus_slice, panel_buf, p_buf,
-        )?;
-        let global_shift = qr_iter::restore_pair_units(global_shift, d_buf, e_slice, taus_slice);
+        )
+        .map_err(internal_error)?;
+        let global_shift = scaling.restore_pairs(d_buf, e_slice, taus_slice);
         let q_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
-        tridiag_eig_qr(d_buf, e_slice, q_mat)?;
+        tridiag_eig_qr(d_buf, e_slice, q_mat).map_err(internal_error)?;
 
-        let mut lost_mode = false;
-        for lam in d_buf.iter_mut() {
-            let unscaled = scale_by_pow2_exp(*lam, -global_shift);
-            if !unscaled.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "SymEig::nearest_psd_in_place eigenvalue overflowed finite f64 range"
-                        .to_owned(),
-                });
-            }
-            lost_mode |= *lam != 0.0 && unscaled == 0.0;
-            *lam = unscaled;
-        }
-
-        if lost_mode || qr_iter::needs_rank_witness(min_exp, max_exp, d_buf) {
+        if scaling.restore(d_buf, global_shift, scratch)? {
             let retained = d_buf.iter().filter(|&&x| x != 0.0).count();
             if retained < n {
                 crate::spectral_rank::check_rank(a_mut.as_ref(), false, retained, work_buf, p_buf)?;

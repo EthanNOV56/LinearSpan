@@ -58,7 +58,7 @@ unsafe impl Zeroable for Complex64 {}
 unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
 
 /// Sealed trait for primitive scalar and index types supported by [`Workspace`](super::Workspace)
-/// scoped bump checkouts (`f64`, `f32`, `usize`, and `u32`).
+/// scoped bump checkouts (`f64`, `f32`, `i64`, `usize`, and `u32`).
 ///
 /// Every implementing type is a zero-padding [`Zeroable`] scalar with `align_of::<Self>() <= 64`
 /// for which any initialized byte sequence forms a valid value.
@@ -75,6 +75,11 @@ impl WorkspaceScalar for f64 {
 impl sealed::WorkspaceScalarSealed for f32 {}
 impl WorkspaceScalar for f32 {
     const ZERO: Self = 0.0;
+}
+
+impl sealed::WorkspaceScalarSealed for i64 {}
+impl WorkspaceScalar for i64 {
+    const ZERO: Self = 0;
 }
 
 impl sealed::WorkspaceScalarSealed for usize {}
@@ -121,7 +126,7 @@ pub(super) fn slice_blocks_as_mut<T: WorkspaceScalar>(
     // SAFETY:
     // 1. Alignment & non-null: `blocks` is a valid mutable slice of `CacheLine64`
     //    (`#[repr(C, align(64))]`), so `ptr` is non-null and 64-byte aligned, satisfying
-    //    `64 >= align_of::<T>()` for all sealed `T: WorkspaceScalar` (`f64`, `f32`, `usize`, `u32`).
+    //    `64 >= align_of::<T>()` for all sealed `T: WorkspaceScalar` (`f64`, `f32`, `i64`, `usize`, `u32`).
     // 2. Bounds & provenance: `byte_need = len * size_of::<T>() <= blocks.len() * 64`, so all
     //    `len` elements reside strictly within the single allocated object and exclusive mutable
     //    provenance of `blocks`.

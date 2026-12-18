@@ -46,7 +46,7 @@ fn blocks_for_elements<T: WorkspaceScalar>(len: usize) -> Result<usize> {
 /// `Workspace` owns a single contiguous 64-byte aligned backing buffer that grows on demand to its
 /// high-water mark during warm-up and performs strictly `0` heap allocations on subsequent calls.
 ///
-/// Typed mutable slices (`f64`, `f32`, `usize`, `u32`) are checked out through scoped
+/// Typed mutable slices (`f64`, `f32`, `i64`, `usize`, `u32`) are checked out through scoped
 /// [`WorkspaceFrame`] borrows using safe non-overlapping splits (`split_at_mut_checked`) and
 /// lexical [`WorkspaceFrame::reborrow`] scopes, making aliasing statically impossible.
 pub struct Workspace {
@@ -371,6 +371,22 @@ mod tests {
             }
         }
         assert_eq!(ws.capacity_bytes(), budget);
+    }
+
+    #[test]
+    fn reuse_floating_storage_for_signed_minor_digits() {
+        let bytes = Workspace::bytes_for::<i64>(17).unwrap();
+        let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+        ws.scope().try_alloc::<f64>(17).unwrap().0.fill(f64::NAN);
+        let (digits, rest) = ws.scope().try_alloc_zeroed::<i64>(17).unwrap();
+        assert_eq!(digits.as_ptr() as usize % 64, 0);
+        assert_eq!(digits, &[0; 17]);
+        assert_eq!(rest.remaining_bytes(), 0);
+        digits[0] = i64::MIN;
+        digits[16] = i64::MAX;
+        let (values, _) = ws.scope().try_alloc::<f64>(17).unwrap();
+        assert_eq!(values[0].to_bits(), i64::MIN as u64);
+        assert_eq!(values[16].to_bits(), i64::MAX as u64);
     }
 
     #[test]

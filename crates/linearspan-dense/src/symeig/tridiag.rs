@@ -2,6 +2,7 @@
 //! symmetric matrix to tridiagonal form $Q^\top A Q = T$, plus backward accumulation of the
 //! orthogonal basis $Q$ using either individual reflectors or compact-WY blocks.
 
+use crate::spectral::checked_reflector;
 use linearspan_blas::blas1::with_fma;
 use linearspan_blas::blas2::symv_lower_panel_into;
 use linearspan_blas::{
@@ -61,7 +62,7 @@ pub(crate) fn tridiag_unblocked_col_major(
                         detail: "tridiag_unblocked_col_major requires column-major storage"
                             .to_owned(),
                     })?;
-            householder_reflector(&mut col_slice[j + 1..m])
+            checked_reflector(householder_reflector(&mut col_slice[j + 1..m]))?
         };
         e_sub[j] = beta;
         taus_sub[j] = tau;
@@ -218,7 +219,7 @@ fn reduce_panel_dlatrd(
                     .ok_or_else(|| Error::InvalidInput {
                         detail: "reduce_panel_dlatrd requires column-major storage".to_owned(),
                     })?;
-            householder_reflector(&mut col_l[l + 1..m])
+            checked_reflector(householder_reflector(&mut col_l[l + 1..m]))?
         };
         e_panel[l] = beta;
         taus_panel[l] = tau;

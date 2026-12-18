@@ -131,6 +131,24 @@ fn main() {
         }
     }
 
+    // A zero warm-up must prepare the exact tridiagonal root check,
+    // including the first size that borrows the D&C merge buffers.
+    for n in [3, 128, 129] {
+        let mut ws = Workspace::new();
+        let mut a = Mat::zeros(n, n);
+        SymEig::factor_into(a.as_ref(), Par::Seq, &mut eig, &mut ws).unwrap();
+        a[(0, 0)] = f64::from_bits(1);
+        a[(1, 1)] = f64::from_bits(1);
+        for i in 1..3 {
+            a[(i - 1, i)] = 1.;
+            a[(i, i - 1)] = 1.;
+        }
+        let before = snapshot();
+        let f = SymEig::factor_into(a.as_ref(), Par::Seq, &mut eig, &mut ws).unwrap();
+        assert_eq!(snapshot(), before, "tridiagonal range n={n}");
+        assert_eq!(f.eigenvalues()[n - 2].to_bits(), 1);
+    }
+
     // The rare original-coordinate solve must also reuse its retained
     // design and scratch after a change between ordinary and wide scaling.
     for p in [2, 3] {

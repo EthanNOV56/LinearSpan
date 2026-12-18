@@ -3,7 +3,7 @@
 //! eigenvector reconstruction, and half-block BLAS-3 `gemm_into_with_frame` back-transformation
 //! (`LAPACK dstedc` / `dlaed1`–`dlaed4` equivalent).
 //!
-//! Dispatched automatically by [`super::SymEig`] for $n \ge 128$, delegating leaf subproblems
+//! The default for [`super::SymEig`] at $n \ge 128$, delegating leaf subproblems
 //! ($m \le 32$) to [`super::tridiag_eig_qr`].
 
 use linearspan_blas::{apply_givens_cols, blas3::gemm_into_with_frame, givens_rotation};
@@ -16,7 +16,7 @@ use super::PARALLEL_BASIS_MIN;
 use super::qr_iter::{is_deflated_scale_free, sort_eigenpairs_in_place, tridiag_eig_qr};
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
-/// Dimension threshold (`n >= 128`) at which [`super::SymEig`] dispatches to Cuppen D&C.
+/// Default order threshold for Cuppen divide and conquer.
 pub(crate) const SYMEIG_DC_THRESHOLD: usize = 128;
 
 /// Keep isolated blocks and graded recursive subproblems on QR up to this size.

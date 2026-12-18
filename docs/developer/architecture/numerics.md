@@ -830,6 +830,45 @@ product exceeds their Hadamard bound, they vanish over the integers.
 This rare path can require several elimination passes. It cannot diagnose
 a mode that disappeared earlier during reduction.
 
+### Counting tridiagonal roots at rounding boundaries
+
+A residual bound relative to $\|T\|$ can hide the loss of a small root.
+For example, take the tridiagonal with diagonal $(u,u,0)$ and off-diagonal
+$(b,c)$, where $u=2^{-1074}$. At $u=0$ the null vector is $(c,0,-b)$.
+Its first-order eigenvalue correction is $uc^2/(b^2+c^2)$. Interchanging
+$b=1$ and $c=2$ moves the root across $u/2$. For $b=c=1$ the first-order
+term lands exactly on the midpoint. Evaluating the determinant there
+gives $-u^3/8$, so the root is slightly larger and rounds to $u$.
+
+For an original symmetric tridiagonal with diagonal $d$ and links $e$,
+the leading minors of $T-xI$ satisfy
+
+$$
+p_0=1,\qquad p_1=d_1-x,\qquad
+p_j=(d_j-x)p_{j-1}-e_{j-1}^2p_{j-2}.
+$$
+
+Start a new sequence at every exact zero link. Within a connected block
+the number of sign changes, omitting zeros, counts roots below $x$.
+A zero final minor adds one root exactly at $x$. Compare the counts at
+$-u/2$, zero and $u/2$ to distinguish an exact nullspace from underflow.
+The analogous outer boundaries are $\pm(\mathrm{MAX}+2^{970})$.
+For an unresolved root, bisect the ordered binary64 magnitudes and
+compare at adjacent rounding midpoints. Equality selects the even endpoint.
+
+The [implementation](../../../crates/linearspan-dense/src/symeig/sturm.rs)
+represents the matrix and midpoints in units of $2^{-1075}$.
+A row of the resulting integer matrix has norm below $2^{2101}$, so the
+order-$j$ Hadamard bound is $2^{2101j}$. Only three consecutive minors
+are live. Their signed radix-$2^{30}$ digits fit on a bounded stack
+below order 128 and in the reusable workspace at larger orders.
+
+Two limits matter. The QR or divide-and-conquer basis retains the usual
+backward-error guarantee. Refining a root alone cannot guarantee relative
+accuracy of its eigenvector within a tight cluster. Also, the recurrence
+requires original coefficients. Rounded Householder data from a dense
+matrix would certify a different input.
+
 ## Symbolic fill belongs to an ordering
 
 Eliminating vertex $v$ joins every pair of remaining neighbors. Its column

@@ -360,14 +360,7 @@ impl ThinSvdBuffer {
         } else {
             scratch.factor(f, tall, par, inner, ws, shift)
         }
-        // The caller's matrix passed validation before scaling. Any
-        // non-finite operand seen by an inner kernel was generated here.
-        .map_err(|err| match err {
-            Error::NonFiniteInput { .. } => Error::NumericalInstability {
-                detail: "ThinSvd::factor_thin produced a non-finite intermediate".to_owned(),
-            },
-            other => other,
-        })?;
+        .map_err(crate::spectral::internal_error)?;
         let lost_mode = rank != 0 && f.s[rank - 1] == 0.0;
         if lost_mode && direct {
             crate::spectral_rank::check_unscaled_spectrum(a, false, &f.s, ws)?;

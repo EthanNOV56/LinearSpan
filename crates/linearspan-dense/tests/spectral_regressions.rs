@@ -137,6 +137,146 @@ fn deflation_cannot_hide_overflow_at_the_last_finite_bin() {
 }
 
 #[test]
+fn tiny_tridiagonal_roots_are_distinct_from_structural_zeros() {
+    let t = f64::from_bits(1);
+    for sign in [-1., 1.] {
+        for (b, c, middle) in [(2., 1., None), (1., 2., Some(t)), (1., 1., Some(t))] {
+            // On the unperturbed null vector (c,0,-b), the first-order
+            // correction is t*c²/(b²+c²). For b=c=1 the midpoint
+            // determinant det(T - (t/2)I) = -t³/8 is strictly negative.
+            let mut a =
+                Mat::from_row_major_slice(&[sign * t, b, 0., b, sign * t, c, 0., c, 0.], 3, 3)
+                    .unwrap();
+            for layout in 0..2 {
+                let eig = SymEig::factor_with_par(a.as_ref(), Par::Threads(4));
+                let mut projection = a.clone();
+                let psd =
+                    SymEig::nearest_psd_in_place(projection.as_mut(), 0., &mut Workspace::new());
+                if let Some(v) = middle {
+                    let f = eig.unwrap();
+                    assert_eq!(f.eigenvalues()[1], sign * v);
+                    assert!(orthogonality_defect(f.eigenvectors()).unwrap() < 1e-13);
+                    assert!(
+                        reconstruction_error(
+                            a.as_ref(),
+                            f.eigenvectors(),
+                            f.eigenvalues(),
+                            f.eigenvectors()
+                        )
+                        .unwrap()
+                            < 1e-13
+                    );
+                    psd.unwrap();
+                    same_bits(projection.as_ref(), projection.as_ref().transpose());
+                } else {
+                    assert!(matches!(eig, Err(Error::NumericalInstability { .. })));
+                    assert!(matches!(psd, Err(Error::NumericalInstability { .. })));
+                }
+                if layout == 0 {
+                    a = a.to_row_major();
+                }
+            }
+            a[(0, 0)] = 0.;
+            let f = SymEig::factor(a.as_ref()).unwrap();
+            assert_eq!(f.eigenvalues()[1].to_bits(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_long_chain_can_underflow_despite_moderate_entries() {
+    // The leading 12x12 block has determinant +1. The full determinant
+    // is sign*b^12, and the product of the 12 large roots differs
+    // from 1 by O(b^2). For b=2^-90 the magnitude
+    // 2^-1080 is too small. For b=2^-89 the result rounds to 2^-1068.
+    for sign in [1., -1.] {
+        let mut out = SymEigBuffer::default();
+        let mut ws = Workspace::new();
+        for power in [-90, -89] {
+            let b = 2_f64.powi(power);
+            let a = Mat::from_fn(13, 13, |i, j| match i.abs_diff(j) {
+                0 if i == 0 => sign,
+                1 if i.min(j) % 2 == 0 => 1.,
+                1 => b,
+                _ => 0.,
+            });
+            let f = SymEig::factor_into(a.as_ref(), Par::Seq, &mut out, &mut ws);
+            if power == -90 {
+                assert!(matches!(f, Err(Error::NumericalInstability { .. })));
+            } else {
+                assert_eq!(f.unwrap().eigenvalues()[6], sign * f64::from_bits(64));
+            }
+        }
+    }
+}
+
+#[test]
+fn tridiagonal_overflow_requires_checking_the_entire_chain() {
+    // The nontrivial block has roots sign*MAX and sign*MAX ± sqrt(2)*b.
+    // Its outer root can overflow even if every 2x2 principal submatrix fits.
+    let h = 2_f64.powi(968);
+    for n in [3, 128, 129] {
+        let mut ws = Workspace::new();
+        let mut out = SymEigBuffer::default();
+        for sign in [1., -1.] {
+            for b in [3. * h, h] {
+                let mut a = Mat::zeros(n, n);
+                for i in 0..3 {
+                    a[(i, i)] = sign * f64::MAX;
+                    if i > 0 {
+                        a[(i - 1, i)] = b;
+                        a[(i, i - 1)] = b;
+                    }
+                }
+                let f = SymEig::factor_into(a.as_ref(), Par::Threads(4), &mut out, &mut ws);
+                if b == h {
+                    let f = f.unwrap();
+                    let roots = f.eigenvalues();
+                    assert_eq!(roots.iter().filter(|&&v| v == sign * f64::MAX).count(), 3);
+                    assert_eq!(roots.iter().filter(|&&v| v.to_bits() == 0).count(), n - 3);
+                } else {
+                    assert!(matches!(f, Err(Error::NumericalInstability { .. })));
+                }
+                if sign < 0. {
+                    let r = SymEig::nearest_psd_in_place(a.as_mut(), 0., &mut ws);
+                    if b == h {
+                        r.unwrap();
+                        assert_eq!(a, Mat::zeros(n, n));
+                    } else {
+                        assert!(matches!(r, Err(Error::NumericalInstability { .. })));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_input_and_overflow_in_the_reduction_have_distinct_errors() {
+    for n in [3, 37, 129] {
+        let mut a = Mat::identity(n, n);
+        a[(0, 0)] = f64::from_bits(1);
+        for i in [1, 2] {
+            a[(i, 0)] = f64::MAX;
+            a[(0, i)] = f64::MAX;
+        }
+        assert!(matches!(
+            SymEig::factor(a.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let mut projection = a.clone();
+        assert!(matches!(
+            SymEig::nearest_psd_in_place(projection.as_mut(), 0., &mut Workspace::new()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        a[(0, 0)] = f64::NAN;
+        assert!(
+            matches!(SymEig::factor(a.as_ref()),Err(Error::NonFiniteInput{name,index:0}) if name=="a")
+        );
+    }
+}
+
+#[test]
 fn wide_spectrum_with_repeated_and_zero_modes() {
     // Pair the diagonal entries in a non-monotone order. Every power of
     // two is representable, even when the largest/smallest ratio overflows.
