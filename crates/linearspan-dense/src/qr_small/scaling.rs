@@ -5,37 +5,49 @@ use linearspan_core::{Error, MatRef, Result, l2_norm, validate_finite_mat_named}
 
 use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
 
-// A single range check also validates finiteness for packed, short inputs.
+// A single range check also validates finiteness for short inputs.
 // In all other cases retain the canonical column-major error index.
 pub(crate) fn ordinary_design(a: MatRef<'_, f64>) -> Result<bool> {
-    if a.nrows() <= super::SHORT_ROWS
-        && let Some(flat) = a
+    if a.nrows() <= super::SHORT_ROWS {
+        let ordinary = if let Some(flat) = a
             .try_as_col_major_slice()
             .or_else(|| a.try_as_row_major_slice())
-    {
-        let ordinary = with_fma(
-            #[inline(always)]
-            || {
-                // Magnitudes occupy the low 63 bits. Inspect the sign of
-                // each difference, combining them before a single test.
-                // The sign bit of -v excludes either zero from the low
-                // range failure. NaNs and infinities fail the high test.
-                let lo = pow2_f64(-200).to_bits();
-                let hi = pow2_f64(200).to_bits();
-                let flags = flat.iter().fold(0_u64, |flags, x| {
-                    let v = x.abs().to_bits();
-                    let tiny = v.wrapping_sub(lo) & v.wrapping_neg();
-                    flags | tiny | (hi - 1).wrapping_sub(v)
-                });
-                flags >> 63 == 0
-            },
-        );
+        {
+            ordinary_slice(flat)
+        } else if let Some((data, stride)) = a.try_strided_col_major() {
+            (0..a.ncols()).all(|j| ordinary_slice(&data[j * stride..j * stride + a.nrows()]))
+        } else if let Some((data, stride)) = a.try_strided_row_major() {
+            (0..a.nrows()).all(|i| ordinary_slice(&data[i * stride..i * stride + a.ncols()]))
+        } else {
+            false
+        };
         if ordinary {
             return Ok(true);
         }
     }
     validate_finite_mat_named("a", a)?;
     Ok(false)
+}
+
+// Exclude padding from both the bounds check and norm calculation.
+fn ordinary_slice(flat: &[f64]) -> bool {
+    with_fma(
+        #[inline(always)]
+        || {
+            // Magnitudes occupy the low 63 bits. Inspect the sign of
+            // each difference, combining them before a single test.
+            // The sign bit of -v excludes either zero from the low
+            // range failure. NaNs and infinities fail the high test.
+            let lo = pow2_f64(-200).to_bits();
+            let hi = pow2_f64(200).to_bits();
+            let flags = flat.iter().fold(0_u64, |flags, x| {
+                let v = x.abs().to_bits();
+                let tiny = v.wrapping_sub(lo) & v.wrapping_neg();
+                flags | tiny | (hi - 1).wrapping_sub(v)
+            });
+            flags >> 63 == 0
+        },
+    )
 }
 
 #[inline]
@@ -102,19 +114,22 @@ fn pack_group<const ROW: bool, const W: usize>(
     qr: &mut [f64],
     save: &mut impl FnMut(usize, f64, i32),
 ) -> bool {
-    let (m, p) = a.shape();
+    let m = a.nrows();
+    let stride = a.row_stride();
     let src = a.as_storage_slice();
     // Avoid bounds checks for unused column slices on row-major input.
     let cols: [&[f64]; W] = if ROW {
         [&[]; W]
     } else {
-        std::array::from_fn(|k| &src[(start + k) * m..(start + k + 1) * m])
+        std::array::from_fn(|k| {
+            &src[(start + k) * a.col_stride()..(start + k) * a.col_stride() + m]
+        })
     };
     let mut sums = [0.; W];
     let mut errors = [0.; W];
     for i in 0..m {
         let row: [f64; W] = if ROW {
-            let row = &src[i * p + start..i * p + start + W];
+            let row = &src[i * stride + start..i * stride + start + W];
             std::array::from_fn(|k| row[k])
         } else {
             std::array::from_fn(|k| cols[k][i])
@@ -141,26 +156,27 @@ fn pack_group<const ROW: bool, const W: usize>(
     // at a time. Apply all four corrected divisions before scattering
     // into the packed columns. The norm trees and quotients are the
     // same as for a column-major design.
-    if ROW && W == 4 {
+    let scatter = ROW && W >= 4;
+    if scatter {
         let (first, rest) = qr[start * m..(start + 4) * m].split_at_mut(m);
         let (second, rest) = rest.split_at_mut(m);
         let (third, fourth) = rest.split_at_mut(m);
         for i in 0..m {
-            let row = &src[i * p + start..i * p + start + 4];
+            let row = &src[i * stride + start..i * stride + start + 4];
             let z: [f64; 4] = std::array::from_fn(|k| corrected_div(row[k], norms[k], inv[k]));
             [first[i], second[i], third[i], fourth[i]] = z;
         }
-        return true;
     }
     for (k, dst) in qr[start * m..(start + W) * m]
         .chunks_exact_mut(m)
         .enumerate()
+        .skip(if scatter { 4 } else { 0 })
     {
         let norm = norms[k];
         let reciprocal = inv[k];
         if ROW {
             for (i, x) in dst.iter_mut().enumerate() {
-                *x = corrected_div(src[i * p + start + k], norm, reciprocal);
+                *x = corrected_div(src[i * stride + start + k], norm, reciprocal);
             }
         } else {
             for (x, &v) in dst.iter_mut().zip(cols[k]) {
@@ -177,19 +193,25 @@ fn pack<const ROW: bool>(
     qr: &mut [f64],
     save: &mut impl FnMut(usize, f64, i32),
 ) -> bool {
+    // Keep the last group together so a lone trailing column shares
+    // its serial norm pass with the preceding four columns. Splitting
+    // earlier groups at four leaves two to five columns (or one if
+    // the entire design has one column).
     let mut j = 0;
-    while j + 4 <= a.ncols() {
+    while j + 6 <= a.ncols() {
         if !pack_group::<ROW, 4>(a, j, qr, save) {
             return false;
         }
         j += 4;
     }
-    for k in j..a.ncols() {
-        if !pack_group::<ROW, 1>(a, k, qr, save) {
-            return false;
-        }
+    match a.ncols() - j {
+        1 => pack_group::<ROW, 1>(a, j, qr, save),
+        2 => pack_group::<ROW, 2>(a, j, qr, save),
+        3 => pack_group::<ROW, 3>(a, j, qr, save),
+        4 => pack_group::<ROW, 4>(a, j, qr, save),
+        5 => pack_group::<ROW, 5>(a, j, qr, save),
+        _ => true,
     }
-    true
 }
 
 pub(super) fn equilibrate(

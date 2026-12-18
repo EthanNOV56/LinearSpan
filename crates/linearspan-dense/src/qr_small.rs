@@ -1008,7 +1008,26 @@ mod tests {
             for y in rhs.chunks_exact_mut(m) {
                 trsv_upper_in_place(r, &mut y[..p]).unwrap();
             }
-            for design in [a.as_ref(), rows.as_ref()] {
+            let padded = Mat::from_fn(m + 2, p, |i, j| {
+                if (1..=m).contains(&i) {
+                    a[(i - 1, j)]
+                } else {
+                    f64::NAN
+                }
+            });
+            let padded_rows = Mat::from_fn_row_major(m, p + 2, |i, j| {
+                if (1..=p).contains(&j) {
+                    a[(i, j - 1)]
+                } else {
+                    f64::NAN
+                }
+            });
+            for design in [
+                a.as_ref(),
+                rows.as_ref(),
+                padded.as_ref().subrows(1, m).unwrap(),
+                padded_rows.as_ref().subcols(1, p).unwrap(),
+            ] {
                 let mut out = Mat::<f64>::zeros_row_major(p, 2);
                 SmallQr::solve_ls_mat_into(design, b.as_ref(), 1e-12, out.as_mut(), &mut ws)
                     .unwrap();
