@@ -84,5 +84,4 @@ bench-ecosystem *args:
 
 # List and build archives for all five publishable crates without uploading
 publish-check:
-    cargo package --workspace --exclude linearspan-bench --list
-    cargo package --workspace --exclude linearspan-bench
+    {{python}} -B tools/check_packages.py

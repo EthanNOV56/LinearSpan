@@ -28,13 +28,18 @@ Run the commands from the repository root, one at a time. The workspace
 uses Rust 2024, MSRV 1.88 and four build jobs. [The recipes](../../justfile)
 show the exact toolchains and flags.
 
+The [tools directory](../../tools/) is for maintainers. Use `just policy` to
+check the workspace and `just publish-check` to inspect the crates. The
+remaining Python code runs or validates comparisons, indexes upstream tests
+and tests the tools themselves. No published crate requires Python.
+
 | Change | Local checks |
 | --- | --- |
 | Every change | `just ci` runs formatting, Clippy, policy, dependency audit, rustdoc, build, MSRV and tests. |
 | Features or dispatch | `just lint-no-simd`, `cargo test --no-default-features --features dense,sparse` and `cargo test --workspace --all-features` |
 | Audited low-level files | `just miri` and `just miri-avx2` with nightly Miri. Check the [allowlist](../../tools/policy.toml) first. |
 | Scratch or allocation behavior | Run the affected crate's `zero_alloc_*` integration test. Warm the operation at the measured shape and thread budget. |
-| Package contents | `just publish-check` lists the archives and builds their contents locally. |
+| Package contents | `just publish-check` lists the five archives and compiles them against a fresh local registry. It saves verified `.crate` files under Cargo’s `target/package/` directory. |
 
 ## Evaluate accuracy and speed
 
@@ -44,10 +49,10 @@ show the exact toolchains and flags.
 - `just bench --bench-small` times small Rust kernels.
   `just bench-ecosystem --smoke` checks the Rust and NumPy benchmark
   adapters. `just bench-ecosystem --scipy` times the separate solver suite.
-  Follow the [measurement protocol](verification/benchmarks.md) for repeated runs.
+  Use [compare_benchmarks.py](../../tools/compare_benchmarks.py) to score
+  repeated runs as described in the [measurement protocol](verification/benchmarks.md).
 - [Upstream regressions](verification/upstream-regressions.md) records where a test
-  property came from and how to reproduce the static inventory. The
-  application libraries and published crates need no Python installation.
+  property came from and how to reproduce the static inventory.
 
 ## Decide what ships
 
