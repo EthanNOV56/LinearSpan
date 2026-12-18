@@ -99,11 +99,8 @@ pub fn exact_pow2_scale(v: f64) -> f64 {
 #[inline]
 fn neumaier_add_nonneg(sum: &mut f64, comp: &mut f64, sq: f64) {
     let t = *sum + sq;
-    if *sum >= sq {
-        *comp += (*sum - t) + sq;
-    } else {
-        *comp += (sq - t) + *sum;
-    }
+    let (hi, lo) = if *sum >= sq { (*sum, sq) } else { (sq, *sum) };
+    *comp += (hi - t) + lo;
     *sum = t;
 }
 
@@ -150,6 +147,51 @@ fn verify_large_norm_boundary_iter(values: impl Iterator<Item = f64>) -> f64 {
     }
 }
 
+// Run four independent compensated chains for ordinary-range values.
+// Only use their result if it rounds exactly as the original serial chain.
+//
+// Let S be the exact sum of the rounded, nonnegative squares. There are
+// at most d = n+8 additions along any path, including the final merges.
+// For u = EPSILON/2 and gamma = d*u/(1-d*u), the sum of absolute errors
+// of the main additions is at most gamma*S. FastTwoSum recovers each of
+// those errors exactly, so accumulating the corrections leaves at most
+// gamma²*S error before the final rounding, for either order. Subnormal
+// sums of binary64 inputs are exact. The ordinary exponent range and
+// length limit keep the squared norm normal and away from overflow.
+fn striped_squares(values: &[f64]) -> Option<f64> {
+    const N: usize = 4;
+    if !(128..=4_194_304).contains(&values.len()) {
+        return None;
+    }
+    let (chunks, rest) = values.as_chunks::<N>();
+    let mut sums = [0.; N];
+    let mut comps = [0.; N];
+    for block in chunks {
+        for i in 0..N {
+            neumaier_add_nonneg(&mut sums[i], &mut comps[i], block[i] * block[i]);
+        }
+    }
+    let mut sum = 0.;
+    let mut comp = 0.;
+    for i in 0..N {
+        neumaier_add_nonneg(&mut sum, &mut comp, sums[i]);
+        comp += comps[i];
+    }
+    for &x in rest {
+        neumaier_add_nonneg(&mut sum, &mut comp, x * x);
+    }
+    // |comp| < sum, so FastTwoSum also gives the exact residual of
+    // this final rounding. Since gamma < d*EPSILON and S < 2*sq,
+    // twice the error above fits the bound below with extra slack.
+    // A possible midpoint crossing replays the serial sum.
+    let sq = sum + comp;
+    let err = (sum - sq) + comp;
+    let eps = (values.len() + 2 * N) as f64 * f64::EPSILON;
+    let bound = 8. * eps * eps * sq;
+    let margin = (sq.next_up() - sq).min(sq - sq.next_down());
+    (err.abs() + bound < 0.5 * margin).then_some(sq)
+}
+
 /// Core scaled Euclidean norm accumulation over a finite contiguous slice with known `max_abs > 0`.
 fn scaled_norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
     let (scale, unscale, check_large_boundary) = if max_abs >= HI_THRESH {
@@ -160,6 +202,11 @@ fn scaled_norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
         (1.0, 1.0, false)
     };
 
+    if scale == 1.0
+        && let Some(squares) = striped_squares(values)
+    {
+        return squares.sqrt();
+    }
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
     if scale == 1.0 {
@@ -496,6 +543,40 @@ mod tests {
         assert_eq!(l2_norm(&[f64::MAX, b_below]), f64::MAX);
         assert!(l2_norm(&[f64::MAX, b_above]).is_infinite());
         assert!(l2_norm(&[1.5e308, 1.5e308]).is_infinite());
+    }
+
+    #[test]
+    fn striped_norm_matches_serial_compensation_even_at_rounding_midpoints() {
+        let mut x = [0.; 128];
+        x[0] = 1.;
+        x[1] = pow2_f64(-27);
+        x[2] = pow2_f64(-27);
+        assert_eq!(super::striped_squares(&x), None);
+        assert_eq!(l2_norm(&x), 1.);
+        x[2] = 0.;
+        x[1] = pow2_f64(-28);
+        assert_eq!(super::striped_squares(&x), Some(1.));
+        let mut seed = 0x81234abcu64;
+        for len in [127, 128, 129, 130, 131, 257, 8191, 50000] {
+            if cfg!(miri) && len > 257 {
+                continue;
+            }
+            for shift in [-449, 0, 448] {
+                let mut v = vec![0.; len];
+                let mut sum = 0.;
+                let mut comp = 0.;
+                for (j, x) in v.iter_mut().enumerate() {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let exp = shift - ((seed >> 56) as i32 % (1 + (j % 49) as i32));
+                    *x = f64::from_bits(pow2_f64(exp).to_bits() | (seed & ((1 << 52) - 1)));
+                    super::neumaier_add_nonneg(&mut sum, &mut comp, *x * *x);
+                }
+                assert_eq!(l2_norm(&v).to_bits(), (sum + comp).sqrt().to_bits());
+                if let Some(sq) = super::striped_squares(&v) {
+                    assert_eq!(sq.to_bits(), (sum + comp).to_bits());
+                }
+            }
+        }
     }
 
     #[test]
