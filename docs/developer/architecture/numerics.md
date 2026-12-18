@@ -32,6 +32,15 @@ serial calculation. The existing power-of-two scaling and overflow
 boundary checks handle extreme inputs separately. This preserves the
 serial result without claiming correct rounding of the exact real norm.
 
+For 8 to 64 inputs a simpler proof sometimes applies. Suppose every
+nonzero magnitude is an integer below $2^{23}$ times the same power of
+two. Require the input exponents to lie strictly between $-450$ and
+$450$. Every nonzero square is normal and the sum in squared units
+is less than $64 \cdot 2^{46}=2^{52}$. All partial sums are exact in
+any order. The kernel verifies this using conservative bounds on the
+biased exponents and a count of common trailing significand zeros.
+It keeps the original reduction when the bounds are inconclusive.
+
 ## QR and the distance to a column space
 
 Consider a tall, full-column-rank design $A=QR$ with $Q^\top Q=I$. When

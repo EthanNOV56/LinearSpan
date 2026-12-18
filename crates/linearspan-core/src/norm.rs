@@ -99,7 +99,10 @@ pub fn exact_pow2_scale(v: f64) -> f64 {
 #[inline]
 fn neumaier_add_nonneg(sum: &mut f64, comp: &mut f64, sq: f64) {
     let t = *sum + sq;
-    let (hi, lo) = if *sum >= sq { (*sum, sq) } else { (sq, *sum) };
+    // Both inputs are nonnegative. Strict comparisons allow the
+    // compiler to use min and max without changing the correction.
+    let hi = if *sum > sq { *sum } else { sq };
+    let lo = if *sum < sq { *sum } else { sq };
     *comp += (hi - t) + lo;
     *sum = t;
 }
@@ -253,8 +256,9 @@ pub fn l2_norm(values: &[f64]) -> f64 {
 // certifies agreement with serial compensation for either length.
 #[inline(never)]
 fn compact_norm(values: &[f64]) -> Option<f64> {
-    const WIDTH: usize = 32;
-    fn zero(block: &[f64; WIDTH]) -> bool {
+    const GROUP: usize = 8;
+    const WIDTH: usize = 4 * GROUP;
+    fn zero<const N: usize>(block: &[f64; N]) -> bool {
         // Drop the sign bit after reduction. This skips both signed zeros
         // but keeps subnormals, infinities and every NaN payload.
         block.iter().fold(0_u64, |bits, x| bits | x.to_bits()) << 1 == 0
@@ -275,18 +279,90 @@ fn compact_norm(values: &[f64]) -> Option<f64> {
         }
         Some(())
     };
+    // Separating collection keeps the outer zero test vectorizable.
+    // Recheck smaller groups only within a partly populated block.
+    #[inline(never)]
+    fn gather(block: &[f64; WIDTH], collect: &mut impl FnMut(&[f64]) -> Option<()>) -> Option<()> {
+        for group in block.as_chunks::<GROUP>().0 {
+            if !zero(group) {
+                collect(group)?;
+            }
+        }
+        Some(())
+    }
     for block in blocks {
         if !zero(block) {
-            collect(block)?;
+            gather(block, &mut collect)?;
         }
     }
     collect(tail)?;
     Some(dense_norm(&active[..used]))
 }
 
+// For 8 to 64 quantized inputs, prove that every square and their sum
+// are exact in binary64 before using independent addition chains.
+fn exact_short_squares(values: &[f64]) -> Option<f64> {
+    const BLOCK: usize = 8;
+    if !(BLOCK..=64).contains(&values.len()) {
+        return None;
+    }
+    // Each nonzero term must have at least 30 trailing significand
+    // zeros for the proof below. Reject full-precision blocks promptly.
+    let mut bits = 0_u64;
+    let mut neg = 0_u64;
+    let mut scan = |part: &[f64]| {
+        for x in part {
+            let b = x.abs().to_bits();
+            bits |= b;
+            neg |= b.wrapping_neg();
+        }
+        bits & ((1 << 30) - 1) == 0
+    };
+    let (blocks, rest) = values.as_chunks::<BLOCK>();
+    for block in blocks {
+        if !scan(block) {
+            return None;
+        }
+    }
+    if !scan(rest) {
+        return None;
+    }
+    if bits == 0 {
+        return Some(0.);
+    }
+    // An OR bounds every biased exponent from above, including
+    // non-finite values. !neg is the AND of b - 1 with wrapping
+    // subtraction, so zeros contribute all ones and every nonzero
+    // exponent is at least low. Replay outside the unscaled range.
+    let high = bits >> 52;
+    let low = (!neg >> 52) & 0x7ff;
+    let zeros = u64::from(bits.trailing_zeros().min(52));
+    if low <= LO_THRESH.to_bits() >> 52
+        || high >= HI_THRESH.to_bits() >> 52
+        || zeros + low < high + 30
+    {
+        return None;
+    }
+    // In units of 2^(low - 1023 - 52 + zeros), every magnitude is
+    // an integer < 2^(53 - zeros + high - low) <= 2^23. The sum of
+    // at most 64 squared integers fits in 52 bits, in any order.
+    let (groups, tail) = values.as_chunks::<4>();
+    let mut sums = [0.; 4];
+    for group in groups {
+        for k in 0..4 {
+            sums[k] += group[k] * group[k];
+        }
+    }
+    let sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    Some(tail.iter().fold(sum, |sum, &x| sum + x * x))
+}
+
 fn dense_norm(values: &[f64]) -> f64 {
+    if let Some(squares) = exact_short_squares(values) {
+        return squares.sqrt();
+    }
     // Independent peak chains leave the order of every compensated sum unchanged.
-    // Keep the short-vector path free of lane setup and horizontal reductions.
+    // Keep the serial fallback free of lane setup for short vectors.
     let mut max_abs = 0.0_f64;
     let mut rest = values;
     if values.len() >= 64 {
@@ -622,6 +698,40 @@ mod tests {
                     assert_eq!(sq.to_bits(), (sum + comp).to_bits());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn short_square_proof_covers_the_last_exact_digit_and_rejects_wider_inputs() {
+        const M: u64 = (1 << 23) - 1;
+        for n in [8, 9, 15, 16, 17, 31, 32, 63, 64] {
+            for shift in [-300, 0, 300] {
+                let x = M as f64 * pow2_f64(shift);
+                let mut data = [x; 64];
+                data[0] = -0.;
+                data[n - 1] = -x;
+                let input = &data[..n];
+                let exact = ((n as u64 - 1) * M * M) as f64 * pow2_f64(2 * shift);
+                assert_eq!(super::exact_short_squares(input), Some(exact));
+                assert_eq!(l2_norm(input).to_bits(), exact.sqrt().to_bits());
+            }
+        }
+        assert_eq!(super::exact_short_squares(&[-0.; 64]), Some(0.));
+        assert!(super::exact_short_squares(&[1.; 7]).is_none());
+        assert!(super::exact_short_squares(&[1.; 65]).is_none());
+        for x in [
+            (M + 2) as f64,
+            pow2_f64(-30),
+            super::HI_THRESH,
+            super::LO_THRESH,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let mut data = [1.; 17];
+            data[16] = x;
+            assert!(super::exact_short_squares(&data).is_none());
         }
     }
 
