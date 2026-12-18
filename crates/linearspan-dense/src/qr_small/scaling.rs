@@ -1,7 +1,7 @@
 //! Column equilibration shared by the owned and workspace factorizations.
 
 use linearspan_blas::blas1::with_fma;
-use linearspan_core::{Error, MatRef, Result, l2_norm, two_sum, validate_finite_mat_named};
+use linearspan_core::{Error, MatRef, Result, l2_norm, validate_finite_mat_named};
 
 use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
 
@@ -16,10 +16,18 @@ pub(super) fn ordinary_design(a: MatRef<'_, f64>) -> Result<bool> {
         let ordinary = with_fma(
             #[inline(always)]
             || {
-                flat.iter().fold(true, |ok, x| {
-                    let v = x.abs();
-                    ok & ((v == 0.) | ((v >= pow2_f64(-200)) & (v < pow2_f64(200))))
-                })
+                // Magnitudes occupy the low 63 bits. Inspect the sign of
+                // each difference, combining them before a single test.
+                // The sign bit of -v excludes either zero from the low
+                // range failure. NaNs and infinities fail the high test.
+                let lo = pow2_f64(-200).to_bits();
+                let hi = pow2_f64(200).to_bits();
+                let flags = flat.iter().fold(0_u64, |flags, x| {
+                    let v = x.abs().to_bits();
+                    let tiny = v.wrapping_sub(lo) & v.wrapping_neg();
+                    flags | tiny | (hi - 1).wrapping_sub(v)
+                });
+                flags >> 63 == 0
             },
         );
         if ordinary {
@@ -58,13 +66,35 @@ pub(super) fn shift_column(col: &mut [f64], exp: i32) {
     }
 }
 
+// Divide by a shared ordinary column norm with both corrections fused.
+// The numerator is zero or has magnitude in [2^-200, 2^200), and norm
+// lies in [2^-200, 2^203]. All nonzero intermediates stay normal.
+//
+// For u = 2^-53, the initial product has relative error < 3u. Correcting
+// once leaves < 7u² relative error before rounding, so near is one of the
+// two floats bracketing x/norm. Let D be the 53-bit significand of norm.
+// In units of the spacing of these floats the gap from near to x/norm
+// is k/D with integer 0 <= k < D. Thus the second fused residual is exact
+// (significand k). The correction moves by (k/D) * (norm * reciprocal)
+// before rounding. It cannot cross the midpoint: |1 - norm * reciprocal|
+// < u and 2k*u <= |2k - D| since D <= 2^53 - 1 and 2k != D (binary
+// division of two binary64 inputs cannot give an exact midpoint).
+// Subtracting x in the residual keeps the sign when x is zero.
+#[inline(always)]
+fn corrected_div(x: f64, norm: f64, reciprocal: f64) -> f64 {
+    if !cfg!(feature = "simd") {
+        return x / norm;
+    }
+    let approx = x * reciprocal;
+    let near = approx.mul_add(norm, -x).mul_add(-reciprocal, approx);
+    near.mul_add(norm, -x).mul_add(-reciprocal, near)
+}
+
 // Process independent columns together, preserving the row order of each
-// compensated sum. two_sum recovers the same exact addition error as the
-// Neumaier step in l2_norm. For ordinary_design the nonzero entries after
-// pre-scaling lie between 2^-400 and 2^400. Even the low bits of rounded
-// squares are normal (>= 2^-852), and there are at most 64 terms. Hence
-// binary scaling commutes with each sum, sqrt and final division. Keep
-// the original exponent and scaled norm for undoing the solve.
+// compensated sum. For ordinary_design the nonzero entries after the
+// reference pre-scaling lie between 2^-400 and 2^400. Even the low bits
+// of rounded squares are normal (>= 2^-852), with at most 64 terms.
+// Binary scaling thus commutes with each sum, sqrt and final division.
 #[inline(always)]
 fn pack_group<const ROW: bool, const W: usize>(
     a: MatRef<'_, f64>,
@@ -78,7 +108,6 @@ fn pack_group<const ROW: bool, const W: usize>(
     let cols: [&[f64]; W] = std::array::from_fn(|k| &src[(start + k) * m..(start + k + 1) * m]);
     let mut sums = [0.; W];
     let mut errors = [0.; W];
-    let mut peaks = [0.; W];
     for i in 0..m {
         let row: [f64; W] = if ROW {
             let row = &src[i * p + start..i * p + start + W];
@@ -88,21 +117,20 @@ fn pack_group<const ROW: bool, const W: usize>(
         };
         for k in 0..W {
             let x = row[k];
-            if x.abs() > peaks[k] {
-                peaks[k] = x.abs();
-            }
-            let (sum, err) = two_sum(sums[k], x * x);
+            let (sum, err) = super::add_square(sums[k], x);
             sums[k] = sum;
             errors[k] += err;
         }
     }
-    let mut norms = [0.; W];
+    let norms: [f64; W] = std::array::from_fn(|k| (sums[k] + errors[k]).sqrt());
+    if norms.contains(&0.) {
+        return false;
+    }
+    // Split the norm itself, avoiding a separate peak reduction. Its
+    // mantissa lies in [1, 2), within restore's [1, 2*sqrt(m)] contract.
+    let inv = norms.map(|d| 1. / d);
     for k in 0..W {
-        if peaks[k] == 0. {
-            return false;
-        }
-        let exp = ilog2_floor_pos(peaks[k]);
-        norms[k] = (sums[k] + errors[k]).sqrt();
+        let exp = ilog2_floor_pos(norms[k]);
         scales[start + k] = norms[k] * pow2_f64(-exp);
         exps[start + k] = exp as u32;
     }
@@ -111,13 +139,14 @@ fn pack_group<const ROW: bool, const W: usize>(
         .enumerate()
     {
         let norm = norms[k];
+        let reciprocal = inv[k];
         if ROW {
             for (i, x) in dst.iter_mut().enumerate() {
-                *x = src[i * p + start + k] / norm;
+                *x = corrected_div(src[i * p + start + k], norm, reciprocal);
             }
         } else {
             for (x, &v) in dst.iter_mut().zip(cols[k]) {
-                *x = v / norm;
+                *x = corrected_div(v, norm, reciprocal);
             }
         }
     }
@@ -194,4 +223,52 @@ pub(super) fn equilibrate(
         exps[j] = exp as u32;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{corrected_div, ordinary_design, pow2_f64};
+    use linearspan_core::MatRef;
+
+    #[test]
+    fn ordinary_range_checks_zeros_and_finite_limits() {
+        for (x, expected) in [
+            (0., true),
+            (-0., true),
+            (f64::from_bits(1), false),
+            (pow2_f64(-200).next_down(), false),
+            (pow2_f64(-200), true),
+            (pow2_f64(200).next_down(), true),
+            (pow2_f64(200), false),
+            (f64::MAX, false),
+        ] {
+            for i in 0..19 {
+                let mut values = [1.; 19];
+                values[i] = -x;
+                let a = MatRef::from_col_major_slice(&values, 19, 1).unwrap();
+                assert_eq!(ordinary_design(a).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn corrected_division_rounds_on_both_sides_of_a_midpoint() {
+        // For these significands X, D the residue (2^54 * X) mod D
+        // is either 1 or D-1. The exact quotient misses the midpoint by
+        // just 1/(2D) ulps. A plain reciprocal multiply fails the first.
+        for (x, d) in [
+            (0x3ffa_aaaa_aaaa_aaa8, 0x3fff_ffff_ffff_fffd),
+            (0x3ff6_6666_6666_6663, 0x3fff_ffff_ffff_fffb),
+        ] {
+            for exponent in [-200, -1, 0, 1, 199] {
+                let scale = pow2_f64(exponent);
+                let x = f64::from_bits(x) * scale;
+                let norm = f64::from_bits(d) * scale;
+                for n in [0., -0., x, -x, norm, -norm, pow2_f64(-200)] {
+                    let got = corrected_div(n, norm, 1. / norm);
+                    assert_eq!(got.to_bits(), (n / norm).to_bits());
+                }
+            }
+        }
+    }
 }

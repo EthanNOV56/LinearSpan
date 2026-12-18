@@ -26,6 +26,18 @@ use crate::reuse::resize;
 // Keep short sums in the serial-compensation range of core::l2_norm.
 const SHORT_ROWS: usize = 64;
 
+// Both operands are nonnegative. Ordering them explicitly gives the
+// error-free FastTwoSum step used in l2_norm with no data-dependent
+// branch. Each caller still accumulates the errors in observation order.
+#[inline(always)]
+fn add_square(sum: f64, value: f64) -> (f64, f64) {
+    let sq = value * value;
+    let hi = if sum > sq { sum } else { sq };
+    let lo = if sum < sq { sum } else { sq };
+    let next = sum + sq;
+    (next, (hi - next) + lo)
+}
+
 /// Block size for compact-WY accumulation in [`orthonormal_basis`].
 #[cfg(not(miri))]
 const WY_NB: usize = 32;
@@ -233,7 +245,14 @@ impl SmallQr {
             return Ok(());
         };
 
-        let (rhs, _) = ws.try_alloc::<f64>(m)?;
+        // The owned solve starts with an empty workspace. Keep its short
+        // response on the stack to avoid a second allocation.
+        let mut short = [0.; SHORT_ROWS];
+        let rhs = if m <= SHORT_ROWS {
+            &mut short[..m]
+        } else {
+            ws.try_alloc::<f64>(m)?.0
+        };
         rhs.copy_from_slice(b.as_slice());
         scaling::shift_column(rhs, shift);
 

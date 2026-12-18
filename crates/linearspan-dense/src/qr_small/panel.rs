@@ -2,7 +2,7 @@
 //! follow the design so each reflector updates a single trailing panel.
 
 use linearspan_blas::{axpy, blas1::with_fma, householder_reflector};
-use linearspan_core::{Error, Result, two_sum};
+use linearspan_core::{Error, Result};
 
 use super::SHORT_ROWS;
 use crate::{pow2_f64, qr::apply_householder_to_slice, scale_by_pow2_exp};
@@ -24,7 +24,7 @@ fn reflector(col: &mut [f64]) -> (f64, f64) {
     let mut sum = alpha * alpha;
     let mut err = 0.;
     for &v in tail.iter() {
-        let (s, e) = two_sum(sum, v * v);
+        let (s, e) = super::add_square(sum, v);
         sum = s;
         err += e;
     }
