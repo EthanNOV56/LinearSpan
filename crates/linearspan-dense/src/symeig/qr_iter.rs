@@ -11,6 +11,34 @@ use linearspan_core::{Error, MatMut, Result, l2_norm, validate_finite_slice_name
 
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
+// A tridiagonal with no active reflectors or adjacent couplings is a
+// direct sum of 1x1 and 2x2 problems in the original coordinates.
+// Restore its units before solving it. For example, the small root
+// of [MAX, 1; 1, 0] is subnormal even before a downward shift.
+pub(super) fn restore_pair_units(shift: i32, d: &mut [f64], e: &mut [f64], taus: &[f64]) -> i32 {
+    if shift < 0
+        && taus.iter().all(|&tau| tau == 0.0)
+        && e.windows(2).all(|v| v[0] == 0.0 || v[1] == 0.0)
+    {
+        for x in d.iter_mut().chain(e.iter_mut()) {
+            *x = scale_by_pow2_exp(*x, -shift);
+        }
+        0
+    } else {
+        shift
+    }
+}
+
+// An input pair after symmetrization has entries on a grid of step
+// 2^(min_exp - 53). A nonzero determinant is at least the squared
+// step. The larger root is below 2^(max_exp + 2) in magnitude. A
+// smaller root below half a subnormal can therefore arise directly
+// in the pair solver only if 2*min_exp - max_exp - 108 <= -1075.
+// Ask the original matrix for a rank witness before accepting zero.
+pub(super) fn needs_rank_witness(min_exp: i32, max_exp: i32, values: &[f64]) -> bool {
+    2 * min_exp - max_exp <= -967 && values.contains(&0.0)
+}
+
 /// Maximum QR/QL sweeps per eigenvalue before failing closed with [`Error::ConvergenceFailure`].
 const MAX_ITERS_PER_EIG: usize = 35;
 
@@ -42,6 +70,84 @@ fn small_sym_root(a: f64, b: f64, d: f64, large: f64) -> f64 {
     scale_by_pow2_exp(det / scale_by_pow2_exp(large, -el), product_exp - el)
 }
 
+// Use the characteristic polynomial to decide whether a root
+// rounds past an endpoint. Its sign is exact even at half the
+// smallest subnormal or half an ulp beyond the largest finite value.
+#[cold]
+fn midpoint_sign(a: f64, b: f64, d: f64, x: f64, step: f64) -> Result<f64> {
+    // 4 det(A - (x + step/2) I)
+    let (p, _) = linearspan_core::exact::scaled_triple_sum([
+        [a, d, 4.],
+        [-b, b, 4.],
+        [-a, x, 4.],
+        [-d, x, 4.],
+        [x, x, 4.],
+        [-a, step, 2.],
+        [-d, step, 2.],
+        [x, step, 4.],
+        [step, step, 1.],
+    ])?;
+    Ok(p)
+}
+
+#[cold]
+fn certify_pair_range(a: f64, b: f64, d: f64, l1: &mut f64, l2: &mut f64) -> Result<()> {
+    let overflow = || Error::NumericalInstability {
+        detail: "tridiagonal eigenvalue overflowed finite f64 range".to_owned(),
+    };
+    // By the row sum bound an eigenvalue can overflow only when
+    // some entry exceeds MAX/2. The sign of the trace selects a
+    // root of largest modulus. The midpoint after MAX lies beyond
+    // both diagonals, so P <= 0 means that root rounds to infinity.
+    let ulp = crate::pow2_f64(971);
+    if a.abs().max(b.abs()).max(d.abs()) >= f64::MAX / 2. {
+        let sign = if a >= -d { 1. } else { -1. };
+        if midpoint_sign(a, b, d, sign * f64::MAX, sign * ulp)? <= 0.0 {
+            return Err(overflow());
+        }
+        for x in [&mut *l1, &mut *l2] {
+            if x.is_infinite() {
+                // Rounding the rotation alone can push a finite root
+                // across the boundary. Certify both sides of its bin.
+                let s = x.signum();
+                let mut edge = f64::MAX;
+                // Bound the search. Accept only a certified bin,
+                // even if the initial estimate was off by several ulps.
+                for _ in 0..4 {
+                    let p = midpoint_sign(a, b, d, s * edge, -s * ulp)?;
+                    if edge <= (s * a).max(s * d) || p < 0.0 || (p == 0. && edge.to_bits() & 1 == 0)
+                    {
+                        *x = s * edge;
+                        break;
+                    }
+                    edge = edge.next_down();
+                }
+                if !x.is_finite() {
+                    return Err(overflow());
+                }
+            }
+        }
+    }
+    let (small, large) = if l1.abs() < l2.abs() {
+        (l1, *l2)
+    } else {
+        (l2, *l1)
+    };
+    if small.abs() <= f64::from_bits(1) && large.abs() >= f64::MIN_POSITIVE {
+        let (det, _) = linearspan_core::exact::scaled_triple_sum([[a, d, 1.], [-b, b, 1.]])?;
+        let step = f64::from_bits(1).copysign(det * large.signum());
+        // Both endpoints round to zero on a tie. The rank witness
+        // distinguishes a structural zero from a lost eigenvalue.
+        let p = midpoint_sign(a, b, d, 0., step)?;
+        *small = if det != 0. && p.signum() == det.signum() && p != 0. {
+            step
+        } else {
+            0.
+        };
+    }
+    Ok(())
+}
+
 /// Closed-form $2 \times 2$ real symmetric eigensolver (`LAPACK dlaev2` / cancellation-free
 /// Rutishauser tangent formula) for $\begin{bmatrix} a & b \\ b & d \end{bmatrix}$.
 ///
@@ -53,8 +159,7 @@ fn solve_sym_2x2(a: f64, b: f64, d: f64) -> (f64, f64, f64, f64) {
         return (a, d, 1.0, 0.0);
     }
 
-    let diff = a - d;
-    if diff == 0.0 {
+    if a == d {
         let cs = core::f64::consts::FRAC_1_SQRT_2;
         let sn = if b >= 0.0 { cs } else { -cs };
         let ab = b.abs();
@@ -66,7 +171,14 @@ fn solve_sym_2x2(a: f64, b: f64, d: f64) -> (f64, f64, f64, f64) {
     // Solve cot(2*theta) = (a - d) / (2 * b) without overflow or cancellation:
     // t = tan(theta) = sgn(tau) / (|tau| + sqrt(1 + tau^2))
     //   = 2 * b / ((a - d) + copysign(hypot(a - d, 2 * b), a - d)).
-    let two_b = 2.0 * b;
+    // The angle is homogeneous. With an eighth of each entry the
+    // denominator is bounded by (1 + sqrt(2)) * MAX / 4. Keep a, b, d
+    // at their original scale for the eigenvalues and determinant.
+    let (diff, two_b) = if a.abs().max(b.abs()).max(d.abs()) > f64::MAX / 8.0 {
+        (0.125 * a - 0.125 * d, 0.25 * b)
+    } else {
+        (a - d, 2. * b)
+    };
     let hyp = l2_norm(&[diff, two_b]);
     let denom = diff + hyp.copysign(diff);
     let t = two_b / denom;
@@ -77,7 +189,9 @@ fn solve_sym_2x2(a: f64, b: f64, d: f64) -> (f64, f64, f64, f64) {
     let tb = t * b;
     let lam1 = a + tb;
     let lam2 = d - tb;
-    let tol = f64::EPSILON.sqrt();
+    // A Rayleigh subtraction loses three or more bits for a small
+    // root below one eighth of its partner. Use the determinant there.
+    let tol = 0.125;
     if lam1.abs() < tol * lam2.abs() && lam2.is_finite() {
         (small_sym_root(a, b, d, lam2), lam2, cs, sn)
     } else if lam2.abs() < tol * lam1.abs() && lam1.is_finite() {
@@ -108,7 +222,11 @@ fn wilkinson_shift(d0: f64, e0: f64, d1: f64) -> f64 {
 #[inline]
 pub(super) fn is_deflated_scale_free(di: f64, ei: f64, di1: f64) -> bool {
     let aei = ei.abs();
-    aei == 0.0 || aei <= f64::EPSILON * (di.abs().sqrt() * di1.abs().sqrt())
+    // A relatively small coupling can still push a near-MAX pair
+    // past the overflow midpoint. Retain it if the row bound overflows.
+    aei == 0.0
+        || (aei <= f64::EPSILON * (di.abs().sqrt() * di1.abs().sqrt())
+            && (di.abs().max(di1.abs()) + aei).is_finite())
 }
 
 /// Componentwise relative deflation check inside an equilibrated active tridiagonal block
@@ -126,7 +244,7 @@ fn is_deflated_equilibrated(di: f64, ei: f64, di1: f64) -> bool {
         return false;
     }
     let thr = (f64::EPSILON * (di.abs().sqrt() * di1.abs().sqrt())).max(f64::from_bits(1));
-    aei <= thr
+    aei <= thr && (di.abs().max(di1.abs()) + aei).is_finite()
 }
 
 /// Execute one implicit symmetric QR bulge-chase step from `l` down to `m` (`m >= l + 2`) with
@@ -344,6 +462,13 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
         }
 
         let block_shift = centered_spectrum_shift(min_exp, max_exp);
+        // The pair solver scales just the angle. A downward shift of
+        // both eigenvalues could lose a representable determinant ratio.
+        let block_shift = if m == l + 1 {
+            block_shift.max(0)
+        } else {
+            block_shift
+        };
         if block_shift != 0 {
             for dv in &mut d[l..=m] {
                 *dv = scale_by_pow2_exp(*dv, block_shift);
@@ -374,7 +499,13 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
 
             // Exact closed-form 2x2 deflation whenever the active subblock has size 2.
             if cur_m == cur_l + 1 {
-                let (lam1, lam2, cs, sn) = solve_sym_2x2(d[cur_l], e[cur_l], d[cur_l + 1]);
+                let (a, b, c) = (d[cur_l], e[cur_l], d[cur_l + 1]);
+                let (mut lam1, mut lam2, cs, sn) = solve_sym_2x2(a, b, c);
+                if a.abs().max(b.abs()).max(c.abs()) >= f64::MAX / 2.0
+                    || (lam1.abs().min(lam2.abs()) <= f64::from_bits(1) && b != 0.0)
+                {
+                    certify_pair_range(a, b, c, &mut lam1, &mut lam2)?;
+                }
                 d[cur_l] = lam1;
                 d[cur_l + 1] = lam2;
                 e[cur_l] = 0.0;
@@ -429,13 +560,29 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
         l_end = m_orig + 1;
     }
 
-    // Canonicalize `-0.0` to `+0.0` and sort eigenvalues strictly ascending (`d[0] <= ... <= d[n-1]`),
-    // permuting columns of `q` in lockstep via O(n) selection swaps.
+    sort_eigenpairs_in_place(d, q)
+}
+
+/// Canonicalize `-0.0 -> +0.0` and sort eigenvalues `d` ascending while permuting columns of `q`
+/// in lockstep (`0` heap allocations).
+pub(super) fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) -> Result<()> {
+    let n = d.len();
     for val in d.iter_mut() {
+        // Even when no back-scaling is needed, a finite mixed-scale
+        // tridiagonal can have an unrepresentable spectrum.
+        if !val.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: "tridiagonal solve produced a non-finite eigenvalue".to_owned(),
+            });
+        }
         if *val == 0.0 {
             *val = 0.0;
         }
     }
+    if n <= 1 || d.windows(2).all(|w| w[0] <= w[1]) {
+        return Ok(());
+    }
+    let want_q = q.nrows() > 0;
     let q_rows = q.nrows();
     for i in 0..(n - 1) {
         let mut min_idx = i;
@@ -449,6 +596,16 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
         if min_idx != i {
             d.swap(i, min_idx);
             if want_q {
+                if q.as_ref().is_col_major() {
+                    let (mut left, mut right) = q.reborrow_mut().split_at_col_mut(min_idx)?;
+                    if let (Some(dst), Some(src)) = (
+                        left.col_slice_mut(0, i, q_rows),
+                        right.col_slice_mut(0, 0, q_rows),
+                    ) {
+                        dst.swap_with_slice(src);
+                        continue;
+                    }
+                }
                 for r in 0..q_rows {
                     let tmp = q[(r, i)];
                     q[(r, i)] = q[(r, min_idx)];
@@ -457,7 +614,6 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
             }
         }
     }
-
     Ok(())
 }
 

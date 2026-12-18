@@ -4,7 +4,7 @@ use linearspan_blas::gemm;
 use linearspan_core::{
     Col, Error, Mat, MatRef, Par, Result, Workspace, frobenius_norm, norm::scale_by_pow2_exp,
 };
-use linearspan_dense::{ColPivQr, SymEig, ThinSvd, ThinSvdBuffer};
+use linearspan_dense::{ColPivQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer};
 
 fn same_bits(a: MatRef<'_, f64>, b: MatRef<'_, f64>) {
     assert_eq!(a.shape(), b.shape());
@@ -33,6 +33,107 @@ fn reconstruction_error(
         a[(i, j)] - reconstructed[(i, j)]
     });
     Ok(frobenius_norm(err.as_ref())? / frobenius_norm(a)?)
+}
+
+#[test]
+fn isolated_pairs_keep_small_and_large_roots_in_their_original_units() {
+    let tiny = f64::from_bits(1);
+    let mut out = SymEigBuffer::default();
+    let mut ws = Workspace::new();
+    for n in [2, 3, 129] {
+        let mut a = Mat::zeros(n, n);
+        let par = Par::Threads(4);
+        for sign in [1., -1.] {
+            // The unscaled tangent denominator overflows, even though
+            // both eigenvalues are finite. Evaluate the residual in units
+            // of MAX to avoid overflowing the norm of the input.
+            let x = sign * (f64::MAX * 0.5);
+            a[(0, 0)] = x;
+            a[(1, 1)] = tiny;
+            a[(0, 1)] = x;
+            a[(1, 0)] = x;
+            let eig = SymEig::factor_into(a.as_ref(), par, &mut out, &mut ws).unwrap();
+            let q = eig.eigenvectors();
+            let vals = eig.eigenvalues();
+            assert!(vals[0] < 0. && vals[n - 1] > 0.);
+            for j in [0, n - 1] {
+                let lambda = vals[j] / f64::MAX;
+                let u = q[(0, j)];
+                let v = q[(1, j)];
+                assert!((u.hypot(v) - 1.).abs() < 8. * f64::EPSILON);
+                assert!((0.5 * sign * (u + v) - lambda * u).abs() < 8. * f64::EPSILON);
+                assert!((0.5 * sign * u - lambda * v).abs() < 8. * f64::EPSILON);
+            }
+
+            // The determinant is -1. A downward shift would discard the
+            // isolated small root before the final rescaling.
+            a[(0, 0)] = sign * f64::MAX;
+            a[(1, 1)] = 0.;
+            a[(0, 1)] = 1.;
+            a[(1, 0)] = 1.;
+            let eig = SymEig::factor(a.as_ref()).unwrap();
+            let index = if sign > 0. { 0 } else { n - 1 };
+            assert_eq!(eig.eigenvalues()[index], -sign / f64::MAX);
+        }
+
+        let h = 2_f64.powi(-26);
+        a[(1, 1)] = tiny;
+        a[(0, 1)] = h;
+        a[(1, 0)] = h;
+        // det=2^-52, and the large root is strictly above 2^1023,
+        // so the small root falls just below half a subnormal.
+        a[(0, 0)] = 2_f64.powi(1023);
+        assert!(matches!(
+            SymEig::factor_into(a.as_ref(), par, &mut out, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        // The neighboring off-diagonal gives a representable root.
+        a[(0, 1)] = h.next_down();
+        a[(1, 0)] = h.next_down();
+        let f = SymEig::factor_into(a.as_ref(), par, &mut out, &mut ws).unwrap();
+        assert_eq!(f.eigenvalues()[n - 2], tiny);
+        // With a smaller leading entry the determinant is exactly zero.
+        a[(0, 0)] = 2_f64.powi(1022);
+        a[(0, 1)] = h;
+        a[(1, 0)] = h;
+        let f = SymEig::factor_into(a.as_ref(), par, &mut out, &mut ws).unwrap();
+        assert_eq!(f.eigenvalues()[n - 2].to_bits(), 0.0_f64.to_bits());
+    }
+}
+
+#[test]
+fn deflation_cannot_hide_overflow_at_the_last_finite_bin() {
+    let tiny = f64::from_bits(1);
+    for sign in [1., -1.] {
+        // Equal diagonals give exact roots ±(MAX ± b). At the
+        // overflow midpoint the tie rounds away from MAX.
+        let half = 2.0_f64.powi(970);
+        let mut a = Mat::from_fn(2, 2, |i, j| if i == j { sign * f64::MAX } else { half });
+        assert!(matches!(
+            SymEig::factor(a.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        a[(1, 0)] = half.next_down();
+        a[(0, 1)] = half.next_down();
+        let eig = SymEig::factor(a.as_ref()).unwrap();
+        assert_eq!(eig.eigenvalues()[usize::from(sign > 0.)], sign * f64::MAX);
+
+        // At these exact binary64 entries the larger magnitude root
+        // rounds to MAX. Raising |b| by one ulp takes it past the bin.
+        let b = 1.5915490827265473e308_f64;
+        a[(0, 0)] = sign * 3.8864926991941657e307;
+        a[(1, 1)] = sign * tiny;
+        a[(0, 1)] = b;
+        a[(1, 0)] = b;
+        let eig = SymEig::factor(a.as_ref()).unwrap();
+        assert_eq!(eig.eigenvalues()[usize::from(sign > 0.)], sign * f64::MAX);
+        a[(0, 1)] = b.next_up();
+        a[(1, 0)] = b.next_up();
+        assert!(matches!(
+            SymEig::factor(a.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
 }
 
 #[test]

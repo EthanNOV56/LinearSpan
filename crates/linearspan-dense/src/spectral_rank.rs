@@ -1,7 +1,8 @@
 //! Distinguish unrepresentable spectral values from true null directions.
 //!
-//! This check runs only after a computed nonzero would round to zero on
-//! restoring the original units. Singular values and eigenvalues share it.
+//! Check a zero when a computed nonzero vanished on restoring units
+//! or when an extreme pair could have lost a root during the solve.
+//! Singular values and eigenvalues share the same rank witness.
 //! No numerical rank threshold is applied to the original binary64 matrix.
 
 use linearspan_core::minor::Prime31;

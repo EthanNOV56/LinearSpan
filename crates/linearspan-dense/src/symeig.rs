@@ -287,7 +287,8 @@ impl SymEig {
     ///
     /// Returns [`Error::InvalidInput`] if `a` is empty, [`Error::DimensionMismatch`] if `a` is
     /// not square, [`Error::NonFiniteInput`] if `a` contains `NaN` or `±Inf`,
-    /// [`Error::NumericalInstability`] if a rescaled eigenvalue overflows `f64::MAX`,
+    /// [`Error::NumericalInstability`] if a spectral value overflows or an
+    /// unrepresentable nonzero mode is detected,
     /// [`Error::ConvergenceFailure`] if tridiagonal QR fails to converge, or
     /// [`Error::AllocationFailed`] on allocation failure.
     pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
@@ -437,6 +438,7 @@ impl SymEig {
         // Q is not live until the tridiagonal solve. Lend its first panel
         // to the reduction, which clears W before each use.
         tridiag_reduce_in_place(work.as_mut(), d, e, taus, par, ws, q.as_mut())?;
+        let global_shift = qr_iter::restore_pair_units(global_shift, d, e, taus);
         if reduced {
             tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge)?;
         }
@@ -459,7 +461,7 @@ impl SymEig {
             }
         }
 
-        if lost_mode {
+        if lost_mode || qr_iter::needs_rank_witness(min_exp, max_exp, d) {
             // The reflectors and off-diagonal are dead. Reuse their storage
             // for the modular rank witness, including after a zero warm-up.
             let retained = d.iter().filter(|&&value| value != 0.0).count();
@@ -803,6 +805,7 @@ impl SymEig {
         tridiag_reduce_and_accumulate_in_slices(
             work_buf, q_buf, n, d_buf, e_slice, taus_slice, panel_buf, p_buf,
         )?;
+        let global_shift = qr_iter::restore_pair_units(global_shift, d_buf, e_slice, taus_slice);
         let q_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
         tridiag_eig_qr(d_buf, e_slice, q_mat)?;
 
@@ -819,7 +822,7 @@ impl SymEig {
             *lam = unscaled;
         }
 
-        if lost_mode {
+        if lost_mode || qr_iter::needs_rank_witness(min_exp, max_exp, d_buf) {
             let retained = d_buf.iter().filter(|&&x| x != 0.0).count();
             if retained < n {
                 crate::spectral_rank::check_rank(a_mut.as_ref(), false, retained, work_buf, p_buf)?;

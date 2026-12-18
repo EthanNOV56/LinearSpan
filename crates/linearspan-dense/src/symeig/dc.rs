@@ -13,7 +13,7 @@ use linearspan_core::{
 };
 
 use super::PARALLEL_BASIS_MIN;
-use super::qr_iter::{is_deflated_scale_free, tridiag_eig_qr};
+use super::qr_iter::{is_deflated_scale_free, sort_eigenpairs_in_place, tridiag_eig_qr};
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Dimension threshold (`n >= 128`) at which [`super::SymEig`] dispatches to Cuppen D&C.
@@ -847,53 +847,6 @@ fn cuppen_dc_rec(
         }
     }
     sort_eigenpairs_in_place(d, z_out)
-}
-
-/// Canonicalize `-0.0 -> +0.0` and sort eigenvalues `d` ascending while permuting columns of `q`
-/// in lockstep (`0` heap allocations).
-fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) -> Result<()> {
-    let n = d.len();
-    for val in d.iter_mut() {
-        if *val == 0.0 {
-            *val = 0.0;
-        }
-    }
-    if n <= 1 || d.windows(2).all(|w| w[0] <= w[1]) {
-        return Ok(());
-    }
-    let want_q = q.nrows() > 0;
-    let q_rows = q.nrows();
-    for i in 0..(n - 1) {
-        let mut min_idx = i;
-        let mut min_val = d[i];
-        for (j, &dj) in d.iter().enumerate().skip(i + 1) {
-            if dj < min_val {
-                min_val = dj;
-                min_idx = j;
-            }
-        }
-        if min_idx != i {
-            d.swap(i, min_idx);
-            if want_q {
-                if q.as_ref().is_col_major() {
-                    let (mut left, mut right) = q.reborrow_mut().split_at_col_mut(min_idx)?;
-                    if let (Some(dst), Some(src)) = (
-                        left.col_slice_mut(0, i, q_rows),
-                        right.col_slice_mut(0, 0, q_rows),
-                    ) {
-                        dst.swap_with_slice(src);
-                        continue;
-                    }
-                }
-                for r in 0..q_rows {
-                    let tmp = q[(r, i)];
-                    q[(r, i)] = q[(r, min_idx)];
-                    q[(r, min_idx)] = tmp;
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Compute all eigenvalues and (optionally) accumulated eigenvectors of a real symmetric

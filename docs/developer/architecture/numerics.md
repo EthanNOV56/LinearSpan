@@ -761,7 +761,27 @@ is $(3-\sqrt{5})u/2$. It is positive but rounds to zero. Changing the last
 diagonal to zero gives $(1-\sqrt{2})u$, which rounds to negative zero and
 can evade a check for negative eigenvalues.
 
-If a computed nonzero would become zero on restoring units, the
+The reverse can happen when scaling down. The eigenvalues of
+$\left[\begin{smallmatrix}M&1\\1&0\end{smallmatrix}\right]$, with
+$M=\mathrm{MAX}$, have product $-1$. The small root rounds to
+$-1/M$, a representable subnormal. A downward shift that preserves
+every input can erase this root before the units are restored.
+For isolated pairs the [QR solver](../../../crates/linearspan-dense/src/symeig/qr_iter.rs)
+restores the input units before solving, scales the rotation angle's
+numerator and denominator together, and recovers the small root from
+the determinant when subtraction loses precision.
+
+At a rounding boundary use $P(x)=(a-x)(d-x)-b^2$. For a symmetric
+pair with entries $a,b,d$, the sign of $4P(x+h/2)$ comes from an exact
+sum of products of binary64 numbers. This works even when the midpoint
+itself lies beyond the representable range. At
+$\pm(M+2^{970})$, the midpoint lies outside the two diagonal entries.
+A nonpositive value means the corresponding root rounds to infinity.
+At $\pm u/2$, compare with the sign at zero to detect a small root
+that would disappear. The [regressions](../../../crates/linearspan-dense/tests/spectral_regressions.rs)
+include adjacent inputs on opposite sides of both boundaries.
+
+If a nonzero could have become zero during the solve or on restoring units, the
 [rank check](../../../crates/linearspan-dense/src/spectral_rank.rs) asks whether
 the original binary64 matrix has rank above the surviving count $r$. Work
 with the integer matrix obtained by dividing by $u$, or the sum with its
