@@ -36,9 +36,11 @@ nonzero magnitude is an integer below $2^{23}$ times the same power of
 two. Require the input exponents to lie strictly between $-450$ and
 $450$. Every nonzero square is normal and the sum in squared units
 is less than $64 \cdot 2^{46}=2^{52}$. All partial sums are exact in
-any order. The kernel verifies this using conservative bounds on the
-biased exponents and a count of common trailing significand zeros.
-It keeps the original reduction when the bounds are inconclusive.
+any order. Bitwise OR of the magnitudes bounds the biased exponents
+from above and counts common trailing zeros. Bitwise AND after
+subtracting one from each magnitude bounds nonzero exponents from
+below, since either signed zero contributes all ones in the magnitude
+bits. If only the range is certain, keep the serial compensated sum.
 
 ## Rounding norms at extreme scales
 
@@ -50,16 +52,24 @@ $(h+1/2)^2=h^2+h+1/4$ lies strictly between the two squared lengths.
 The results must differ by $\mu$. Rounding the sum to binary64 before
 taking the square root can lose that last unit.
 
-Let $U$ be the spacing at the largest input magnitude. For up to $2^{20}$
-entries the [integer kernel](../../../crates/linearspan-core/src/exact.rs)
-can sum $s=\sum_i \lfloor (x_i/U)^2\rfloor$ in 128 bits. The exact
-squared length in these units lies in $[s,s+n)$. If all entries are
-multiples of $U$, it equals $s$. The kernel checks the approximate root
-by squaring its integer part. It accepts a rounded result only when the
-bounds decide which side of the squared midpoint contains the true sum,
-or when an exact tie can be rounded to even.
+Let $U$ be the spacing at the largest input magnitude. The
+[integer kernel](../../../crates/linearspan-core/src/exact.rs) sums
+$s=\sum_i \lfloor (x_i/U)^2\rfloor$ in blocks of at most $2^{20}$ entries.
+Each term is below $2^{106}$, so a block fits in 128 bits. For $k$ entries
+the exact squared length lies in $[s,s+k)$. If all are multiples of $U$,
+it equals $s$.
 
-For ambiguous intervals or longer inputs, form the exact integer
+To make room for another block, double the unit when the running sum
+reaches $2^{125}$. Replacing $s$ by $\lfloor s/4\rfloor$ in these new
+squared units leaves an error below $(k+3)/4\le k$. Apply the same
+rule to incoming blocks. Thus the final interval still has width $n$.
+After a change of unit the lower bound is at least $2^{123}$, so for
+$n<2^{52}$ the interval cannot span two consecutive squared midpoints.
+Check the approximate root by squaring its integer part. Accept a
+rounded result if the bounds determine which side of a midpoint
+contains the sum or if an exact tie can be rounded to even.
+
+For ambiguous intervals or $n\ge 2^{52}$, form the exact integer
 $S=\sum_i (x_i/\mu)^2$. Every term is below $2^{4196}$ and 67 words
 of 64 bits suffice even for $2^{64}$ terms. For nonzero $S$ the output
 spacing is $2^k\mu$, where $k=\max(0,\lfloor(\log_2 S)/2\rfloor-52)$.
@@ -665,6 +675,30 @@ can still lose relative accuracy. Ill-conditioned products can have large
 absolute residuals even when a rounded inverse is componentwise accurate.
 
 ## Spectra and residuals
+
+### Averaging before a generalized eigensolve
+
+Let $\mu=2^{-1074}$, $B=\mu I$, $A_{01}=\mu$ and every other entry of
+$A$ be zero. The symmetric part of $A$ has off-diagonals $\mu/2$.
+Rounding them to binary64 gives a zero matrix. In the correct working
+units $D=2^{537}I$, the matrix $DBD$ is the identity and the off-diagonals
+of $D\operatorname{sym}(A)D$ are $1/2$. Its eigenvalues are $\pm1/2$.
+
+[`GenSymEig`](../../../crates/linearspan-dense/src/symeig.rs) keeps the
+factor $2^{-1}$ separate from the sum whenever averaging can lose a
+subnormal bit. Combining it with both diagonal exponents applies a
+single shift. The same rule for $B$ keeps the positive-definiteness
+test from inspecting a prematurely rounded matrix. For example, a
+two-by-two matrix with diagonal $2\mu$ and off-diagonals $3\mu$ and
+zero has a positive definite symmetric part. Rounding $1.5\mu$ to
+$2\mu$ makes it singular.
+
+If both symmetric parts are diagonal, divide $A_{ii}$ by $B_{ii}$
+directly. For $A_{ii}=\mu$ and $B_{ii}=2$, two divisions by $\sqrt{2}$
+could each round to $\mu$. A single division rounds to zero, which
+the solver rejects because the root is nonzero. Test $AV=BV\Lambda$
+in common scaled units and check $V^\top B V=I$ after restoring the
+eigenvectors.
 
 ### Splitting a symmetric tridiagonal problem
 

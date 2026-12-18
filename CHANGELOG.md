@@ -7,7 +7,8 @@
 - `l2_norm` and `frobenius_norm` round directly from the original
   squares at [extreme scales](docs/developer/architecture/numerics.md#rounding-norms-at-extreme-scales).
   This preserves subnormal lengths and distinguishes a finite maximum
-  from a norm that rounds to infinity.
+  from a norm that rounds to infinity. The Frobenius norm counts
+  broadcast rows and columns without traversing each copy.
 - Equilibrated LU and Cholesky preserve a separate exponent for each
   component when triangular solves risk losing range. This also protects
   inverse entries that become representable only after unscaling.
@@ -41,6 +42,10 @@
 - Symmetric eigenvectors retain their eigenvalue pairing for negative
   off-diagonals. Spectral solvers check for a lost nonzero direction
   when unscaling would round a computed mode to zero.
+- `GenSymEig` preserves [half-subnormal averages](docs/developer/architecture/numerics.md#averaging-before-a-generalized-eigensolve)
+  through equilibration. When both symmetric parts are diagonal, each
+  eigenvalue is a single division. A nonzero root that rounds to zero
+  returns `NumericalInstability`.
 - Sparse and banded SPD solves use per-coordinate binary scaling.
   PCG checks symmetry and the true residual in the original units.
 
