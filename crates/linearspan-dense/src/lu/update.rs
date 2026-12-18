@@ -375,27 +375,28 @@ pub(super) fn update_trailing<const VERIFY: bool>(
 // and the fused strip update use full tiles inside each complete panel.
 const GROUP: usize = 16;
 
-/// Grouping delays some U checks until the entire group is factored.
-/// Since |L[i,j]| <= 1, each pivot can at most double the largest
-/// magnitude. Keep the original check order whenever overflow is possible,
-/// or if an earlier Schur update already produced a non-finite value.
+/// Return the group width and whether two pivots can share a sweep.
+/// Grouping and paired pivots can delay the detection of a non-finite U
+/// entry. Each pivot can at most double any magnitude since |L[i,j]| <= 1.
+/// Retain the original dynamic schedule unless that growth is safe.
+/// A verified trial can always retry in the original order on failure.
 #[inline(always)]
-pub(super) fn panel_width(a: MatRef<'_, f64>) -> usize {
-    let kb = a.ncols();
+pub(super) fn panel_width<const VERIFY: bool>(a: MatRef<'_, f64>) -> (usize, bool) {
     const BOUND: f64 = f64::from_bits(f64::MAX.to_bits() - ((LU_NB as u64) << 52));
-    if kb <= GROUP || a.nrows() < 64 {
-        return kb;
+    let kb = a.ncols();
+    let grouped = kb > GROUP && a.nrows() >= 64;
+    if !grouped && (VERIFY || kb <= 8) {
+        return (kb, VERIFY);
     }
-    if let Some((data, ld)) = a.try_strided_col_major() {
-        for c in 0..kb {
-            let col = &data[c * ld..c * ld + a.nrows()];
-            if !col.iter().fold(true, |ok, x| ok & (x.abs() <= BOUND)) {
-                return kb;
-            }
-        }
-        return GROUP;
-    }
-    kb
+    let bounded = |x: &[f64]| x.iter().fold(true, |ok, v| ok & (v.abs() <= BOUND));
+    let safe = if let Some(data) = a.try_as_col_major_slice() {
+        bounded(data)
+    } else if let Some((data, ld)) = a.try_strided_col_major() {
+        (0..kb).all(|c| bounded(&data[c * ld..][..a.nrows()]))
+    } else {
+        false
+    };
+    (if grouped && safe { GROUP } else { kb }, VERIFY || safe)
 }
 
 /// Apply a group of pivots to all remaining columns of the panel.

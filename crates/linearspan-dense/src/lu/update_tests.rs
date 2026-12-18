@@ -7,6 +7,76 @@ use super::update::update_trailing;
 use super::{LU_NB, Lu};
 
 #[test]
+fn pivot_pairs_preserve_cancellation_swaps_and_signed_zero() {
+    // A cyclic shift makes the second pivot swap rows. The first pair
+    // covers both signs of zero and a cancellation on the second row.
+    let n = LU_NB / 2 + 3;
+    let row = |i| (i + 1) % n;
+    let mut a = Mat::from_fn(n, n, |i, j| f64::from(i == row(j)));
+    a[(row(1), 0)] = 0.25;
+    a[(row(2), 0)] = -0.125;
+    a[(row(2), 1)] = 0.125;
+    for (j, (x, y)) in [(0.25, 0.0625), (-0.0, 0.125), (0.0, -0.0), (0.25, 0.125)]
+        .into_iter()
+        .enumerate()
+    {
+        a[(row(0), j + 3)] = x;
+        a[(row(1), j + 3)] = y;
+        a[(row(2), j + 3)] = -0.0;
+    }
+    let mut perm = vec![0; n];
+    assert!(
+        super::ordering::predict(a.try_as_col_major_slice().unwrap(), &mut perm, Par::Seq)
+            .is_some()
+    );
+    let verified = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+    let sign = Lu::factor_in_place(
+        a.as_mut(),
+        &mut perm,
+        Par::Seq,
+        &mut linearspan_core::Workspace::new(),
+    )
+    .unwrap();
+    assert_eq!(verified.parity_sign(), sign);
+    assert_eq!(verified.row_permutation(), perm);
+    for factors in [verified.factors(), a.as_ref()] {
+        for (j, expected) in [0.03125_f64, -0.015625, -0.0, 0.0234375]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(factors[(2, j + 3)].to_bits(), expected.to_bits());
+        }
+        assert_eq!(factors[(1, 3)].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(factors[(1, 5)].to_bits(), (-0.0_f64).to_bits());
+    }
+}
+
+#[test]
+fn failed_second_pivot_leaves_the_first_update_complete() {
+    let n = LU_NB / 2 + 3;
+    let mut a = Mat::<f64>::identity(n, n);
+    a[(1, 0)] = 2.;
+    a[(0, 1)] = 1.;
+    a[(1, 1)] = 2.;
+    a[(1, n - 1)] = 3.;
+    a[(0, n - 1)] = 2.;
+    let mut perm = vec![0; n];
+    let error = Lu::factor_in_place(
+        a.as_mut(),
+        &mut perm,
+        Par::Seq,
+        &mut linearspan_core::Workspace::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, linearspan_core::Error::SingularMatrix { detail } if detail.ends_with("column 1"))
+    );
+    assert_eq!(a[(1, 0)], 0.5);
+    assert_eq!(a[(0, n - 1)], 3.);
+    assert_eq!(a[(1, n - 1)], 0.5);
+}
+
+#[test]
 fn grouped_updates_reproduce_fused_pivots_and_signed_zero() {
     // Keep every solved coefficient in the first group nonzero. A
     // separately rounded first product here would lose exactly 2^-54.

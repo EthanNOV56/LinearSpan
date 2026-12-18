@@ -204,38 +204,70 @@ fn nonfinite_upper(col: usize) -> Error {
     }
 }
 
-/// Apply the pivot row in order, keeping the read-only column hot.
+/// Apply one pivot, or a pair in substitution order. Skipping
+/// zero coefficients preserves the signs of zeros in the target column.
+#[inline(always)]
+fn eliminate_column(
+    target: &mut [f64],
+    row: usize,
+    first: &[f64],
+    second: Option<&[f64]>,
+) -> Result<()> {
+    let x = -target[0];
+    if !x.is_finite() {
+        return Err(nonfinite_upper(row));
+    }
+    let (tail, coefficient, multipliers) = if let Some(second) = second {
+        if x != 0.0 {
+            target[1] = x.mul_add(first[0], target[1]);
+        }
+        let y = -target[1];
+        if !y.is_finite() {
+            return Err(nonfinite_upper(row + 1));
+        }
+        if x != 0.0 && y != 0.0 {
+            for ((v, &l), &m) in target[2..].iter_mut().zip(&first[1..]).zip(second) {
+                *v = y.mul_add(m, x.mul_add(l, *v));
+            }
+            return Ok(());
+        }
+        if x != 0.0 {
+            (&mut target[2..], x, &first[1..])
+        } else {
+            (&mut target[2..], y, second)
+        }
+    } else {
+        (&mut target[1..], x, first)
+    };
+    if coefficient != 0.0 {
+        for (v, &m) in tail.iter_mut().zip(multipliers) {
+            *v = coefficient.mul_add(m, *v);
+        }
+    }
+    Ok(())
+}
+
+/// Apply the pivot rows in order, keeping the read-only columns hot.
 #[inline(always)]
 fn eliminate_columns(
     mut right: MatMut<'_, f64>,
     col: usize,
     count: usize,
-    multipliers: &[f64],
+    first: &[f64],
+    second: Option<&[f64]>,
     offset: usize,
 ) -> Result<()> {
-    let update = |target: &mut [f64]| -> Result<()> {
-        let entry = target[0];
-        if !entry.is_finite() {
-            return Err(nonfinite_upper(col + offset));
-        }
-        if entry != 0.0 {
-            for (x, &m) in target[1..].iter_mut().zip(multipliers) {
-                *x = (-entry).mul_add(m, *x);
-            }
-        }
-        Ok(())
-    };
     let n = right.nrows();
     if let Some(data) = right.try_as_col_major_slice_mut() {
         for x in data[..n * count].chunks_exact_mut(n) {
-            update(&mut x[col..])?;
+            eliminate_column(&mut x[col..], col + offset, first, second)?;
         }
     } else {
         for c in 0..count {
             let target = right
-                .col_slice_mut(col, c, multipliers.len() + 1)
+                .col_slice_mut(col, c, n - col)
                 .ok_or_else(column_error)?;
-            update(target)?;
+            eliminate_column(target, col + offset, first, second)?;
         }
     }
     Ok(())
@@ -269,13 +301,26 @@ fn lu_panel_factor<const VERIFY: bool>(
 ) -> Result<()> {
     let n = a.nrows();
     let panel_end = local_piv.len();
-    let block = panel_width(a.as_ref());
+    let (block, pair) = panel_width::<VERIFY>(a.as_ref());
     let mut first = 0;
     for group in local_piv.chunks_mut(block) {
         let end = first + group.len();
         for (j, piv_slot) in group.iter_mut().enumerate() {
             let col = first + j;
-            let piv_row = pivot_row::<VERIFY>(a.as_ref(), col, offset)?;
+            let piv_row = match pivot_row::<VERIFY>(a.as_ref(), col, offset) {
+                Ok(row) => row,
+                Err(error) => {
+                    // Leave the same completed prefix on in-place failure.
+                    if !VERIFY && pair && j % 2 == 1 {
+                        let (mut left, right) = a.reborrow_mut().split_at_col_mut(col + 1)?;
+                        let prev = left
+                            .col_slice_mut(col, col - 1, n - col)
+                            .ok_or_else(column_error)?;
+                        eliminate_columns(right, col - 1, end - col - 1, prev, None, offset)?;
+                    }
+                    return Err(error);
+                }
+            };
             *piv_slot = piv_row + offset;
             if piv_row != col {
                 swap_rows_in_cols(a, col, piv_row, 0, panel_end);
@@ -296,7 +341,25 @@ fn lu_panel_factor<const VERIFY: bool>(
                 for v in l_tail.iter_mut() {
                     *v /= u_kk;
                 }
-                eliminate_columns(right, col, end - next, l_tail, offset)?;
+                // Advance one pivot column first. A later swap moves both
+                // its multipliers and the untouched rows of each target.
+                // Apply both pivots in order on the remaining columns.
+                if pair && j % 2 == 1 {
+                    let (data, ld) = left
+                        .as_ref()
+                        .try_strided_col_major()
+                        .ok_or_else(column_error)?;
+                    let prev = &data[(col - 1) * ld + col..][..n - col];
+                    let curr = &data[col * ld + next..][..n - next];
+                    eliminate_columns(right, col - 1, end - next, prev, Some(curr), offset)?;
+                } else {
+                    let count = if pair {
+                        (end - next).min(1)
+                    } else {
+                        end - next
+                    };
+                    eliminate_columns(right, col, count, l_tail, None, offset)?;
+                }
             } else {
                 for c in next..panel_end {
                     if !a[(col, c)].is_finite() {
