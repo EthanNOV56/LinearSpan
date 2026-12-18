@@ -128,6 +128,80 @@ a tiny residual. Since $P=q q^\top W/D$ satisfies $P^2=P$, one rational
 projection already represents $(I-P)^2$. Reapplying a correction after
 rounding can change rows of zero weight without feedback into the next fit.
 
+## How much of a product must survive?
+
+In $v^\top M v$ a single diagonal term with $v=2^{-600}$ and $M=2^{800}$
+equals $2^{-400}$. Squaring first returns zero. In $X^\top W X$ even a
+permutation of the columns can expose a different intermediate overflow.
+For nonzero factors in $[2^{-280},2^{280})$ in magnitude, a triple product's
+lowest bit is at least $-996$ and even $2^{64}$ terms have absolute sum
+below $2^{904}$. We keep the ordinary reduction for that range. This
+bound protects exponents and does not bound relative cancellation error.
+
+Outside that range the [product kernels](../crates/linearspan-blas/src/products.rs)
+use a fixed-size [integer sum](../crates/linearspan-core/src/exact.rs).
+A binary64 value is an integer of fewer than $2^{2098}$ units of $2^{-1074}$.
+A triple product therefore takes at most $3\cdot2098$ bits in units of
+$2^{-3222}$. With 64 carry bits, 100 64-bit words per sign suffice.
+Subtract the two unsigned sums before rounding. A direct result uses a
+single round-to-nearest, ties-to-even step, including at the subnormal
+boundary. A scaled result retains a separate exponent, so even a determinant
+larger than the largest floating-point value can participate in a ratio.
+
+## When a Cholesky pivot changes sign
+
+Let $G=33I-11\mathbf{1}\mathbf{1}^\top$ in three dimensions. With
+$A=G+h e_3e_3^\top$, the first two leading minors are $22$ and $363$.
+The determinant is $363h$. Hence the last squared pivot is $h$.
+Adding one ULP to 22 gives $h=2^{-48}$ and $L_{33}=2^{-24}$. At or
+below zero the factorization must fail. A fixed absolute tolerance cannot
+resolve these three cases across all units.
+
+The detector also looks for error amplification from earlier columns.
+For example, take $A=2B^\top B$ with rows of $B$ equal to $e_i-2e_{i+1}$.
+The null vector has entries $2^{n-i}$ using one-based indices. Many
+rounding errors can grow before the last column. A final subtraction in
+binary64 can then give a substantial positive pivot for a singular matrix.
+
+For the proposed triangular factor, perform a triangular solve with a
+right-hand side of magnitude $\sqrt{A_{ii}}$ whose sign opposes the
+partial dot product. Also propagate
+
+$$
+g_i=\frac{\sqrt{A_{ii}}+\sum_{j<i}|L_{ij}|g_j}{L_{ii}}
+$$
+
+on short dependency chains. A large $g_i$ can be pessimistic. An inverse
+row solve can tighten it. The [probe](../crates/linearspan-core/src/minor.rs)
+uses $2^{17}$ to request closer inspection. It is a heuristic and provides
+no general proof that every accepted floating-point matrix is SPD.
+
+For a disputed pivot use the original entries of its connected leading
+component. If $J$ contains the earlier indices and $k$ is the pivot, then
+
+$$
+L_{kk}^2=\frac{\det A_{J+k,J+k}}{\det A_{J,J}},\qquad
+L_{ik}=\frac{\det A_{J+i,J+k}}{\det A_{J,J}\, L_{kk}}.
+$$
+
+Here $J+i$ appends $i$ to the ordered index list. The second formula
+matters because a rounded numerator divided by a newly corrected tiny
+pivot can corrupt the rest of the column. Up to order three, short
+product expansions suffice. For larger components through order 64,
+binary scaling and integer elimination modulo distinct primes give the
+determinants. Once the modulus exceeds twice a Hadamard bound, signed
+reconstruction is unambiguous. The ratio and square root are rounded.
+
+For larger components, minimizing $x^\top A x$ subject to $x_k=1$ on
+a smaller support gives an upper bound on the Schur complement. A
+nonpositive upper bound proves failure. A positive restricted solution
+only suffices if every excluded coordinate has exactly zero gradient.
+The implementation tries supports through order four in this case and
+returns `NumericalInstability` when a required check remains unresolved.
+The [dense](../crates/linearspan-dense/src/cholesky/pivot_tests.rs) and
+[sparse](../crates/linearspan-sparse/tests/positive_definite.rs) tests
+exercise these distinctions.
+
 ## PCG must check the result the caller receives
 
 For a positive power of two $s$, solving $Ay=b/s$ yields $x=sy$. In exact
@@ -170,7 +244,58 @@ misclassify $10^{-200} e_1 e_2^\top$ as symmetric. With $A=0$, the correct
 answer is $X=Q$. Averaging the two off-diagonal entries would create a
 relative Frobenius error of $1/\sqrt{2}$.
 
+### Exact cancellations in diagonal Sylvester equations
+
+When both factors are diagonal, $X-AXB=C$ gives
+$X_{ij}=C_{ij}/(1-A_{ii}B_{jj})$. For $a=1+2^{-40}$ and $b=1-2^{-40}$,
+the denominator is $2^{-80}$, yet $ab$ rounds to 1. The fused expression
+`(-a).mul_add(b, 1.0)` retains the gap. The same evaluation forms diagonal
+entries of the Kronecker fallback. Diagonal Lyapunov solves additionally
+require every $|A_{ii}|<1$, even for a zero right-hand side.
+
+### A small inverse entry can carry an entire equation
+
+For $B=A^{-1}$, $D=C^{-1}$, $H=BU$ and $K=D+VH$, the Woodbury result is
+$X=B-HY$ with $KY=VB$. Consider $B=I$, $D=1$, $U=2^{54}e_1$ and
+$V=e_1^\top$. Losing the leading entry $1/(1+2^{54})$ barely changes the
+norm of the inverse but makes the first diagonal entry of the product
+with the original matrix zero. Test both left and right residuals.
+
+Rank one uses the bordered numerator
+
+$$
+KX_{ij}=DB_{ij}+\sum_{r,s} V_r U_s
+        (B_{ij}B_{rs}-B_{is}B_{rj})
+$$
+
+for severe cancellation. A four-factor integer sum preserves the
+numerator before division. For higher ranks the
+[update](../crates/linearspan-dense/src/matrix_eq/woodbury.rs) can recover
+small rows and columns from $VX=DY$ and $XU=PD$ where $PK=H$.
+These tests address disappearing rows or columns. Individual entries
+can still lose relative accuracy. Ill-conditioned products can have large
+absolute residuals even when a rounded inverse is componentwise accurate.
+
 ## Spectra and residuals
+
+### A small subdiagonal can still determine the roots
+
+The matrix with zero diagonal and off-diagonal entries $2^p$ and
+$-4\cdot 2^{-p}$ has characteristic polynomial $\lambda^2+4$.
+Deleting the small subdiagonal can give tiny normwise reconstruction
+error and still replace both eigenvalues by zero. The
+[real Schur solver](../crates/linearspan-dense/src/schur.rs) checks
+the product of the coupling terms before deflating a block. It uses the
+sign of $((a-d)/2)^2+bc$ to distinguish a real pair from a complex pair.
+
+Diagonal similarity preserves the spectrum while changing the geometry.
+After $D^{-1}P^\top A P D=Q S Q^\top$, factor $DQ=UR$ and form
+$Z=PU$. In exact arithmetic $T=Z^\top A Z=RSR^{-1}$. This restores an
+orthogonal basis in the original coordinates. A conjugate pair can have
+representable eigenvalues even when a required subnormal off-diagonal in
+the standard real block cannot represent its radius accurately enough.
+In that situation `real_eigenvalues` may succeed while `RealSchur::factor`
+returns `NumericalInstability`.
 
 Eigenvectors in a repeated eigenspace can rotate. Singular vectors can
 change signs in pairs. The [NumPy/SciPy checks](../tools/scipy_oracles.py)

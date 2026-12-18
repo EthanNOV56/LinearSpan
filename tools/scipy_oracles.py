@@ -15,12 +15,18 @@ from scipy.sparse.linalg import spsolve
 
 def read(rows, cols=1):
     stream = sys.stdin.buffer
-    shape = struct.unpack("<QQ", stream.read(16))
+    header = stream.read(16)
+    if len(header) != 16:
+        raise ValueError(f"truncated header for {(rows, cols)}")
+    shape = struct.unpack("<QQ", header)
     if shape != (rows, cols):
         raise ValueError(f"expected {(rows, cols)}, got {shape}")
-    data = np.frombuffer(stream.read(8 * rows * cols), dtype="<f8")
-    if data.size != rows * cols or not np.isfinite(data).all():
-        raise ValueError(f"truncated or non-finite record of shape {shape}")
+    payload = stream.read(8 * rows * cols)
+    if len(payload) != 8 * rows * cols:
+        raise ValueError(f"truncated record of shape {shape}")
+    data = np.frombuffer(payload, dtype="<f8")
+    if not np.isfinite(data).all():
+        raise ValueError(f"non-finite record of shape {shape}")
     return data if cols == 1 else data.reshape(shape)
 
 
@@ -259,23 +265,111 @@ def filip():
           "Centered QR uses a different rounded design.")
 
 
-def main():
-    np.seterr(over="raise", invalid="raise", divide="raise")
-    print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
-    print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Errors (relative unless marked _abs)")
+def operand(expected):
+    """Check the case order and the binary64 inputs before using a closed form."""
+    expected = np.asarray(expected, dtype=float)
+    actual = read(*expected.shape)
+    if not np.array_equal(actual, expected):
+        raise ValueError(f"expected operand {expected}, got {actual}")
+    return actual
+
+
+def root_error(ref):
+    w = read(len(ref)) + 1j * read(len(ref))
+    costs = np.abs(w[:, None] - ref) / np.abs(ref)
+    return np.max(costs[linear_sum_assignment(costs)])
+
+
+def analytic():
+    for n in (2, 3):
+        for p in (32, 600, 1023):
+            # The trailing block squares to -4I. A small backward error
+            # alone would allow both roots to vanish by deflation.
+            block = np.array([[3, 1, -1], [0, 0, 2.0**p], [0, -2.0**(2 - p), 0]])
+            a = operand(block[-n:, -n:])
+            z, t = read(n, n), read(n, n)
+            ref = np.array([3, 2j, -2j])[-n:]
+
+            yield f"RealSchur {n} p={p}", 1e-12, dict(
+                reconstruction=relative(z @ t @ z.T, a),
+                orthogonality=relative(z.T @ z, np.eye(n)),
+                schur_roots=root_error(ref),
+                real_eigenvalues=root_error(ref),
+            )
+
+    for p in (27, 52):
+        # Rounding a*b first would make this nonsingular equation singular.
+        d = 2.0**-p
+        a, b, c = (Fraction(operand([v]).item()) for v in (1 + d, 1 - d, 1))
+        x = Fraction(read(1).item())
+        gap = 1 - a * b
+        yield f"Sylvester p={p}", 1e-12, dict(residual=float(abs(gap * x / c - 1)))
+
+    for p in (54, 600, 1023):
+        operand(np.eye(2))
+        u = operand([2.0**p, 0])
+        operand([1])
+        operand([[1, 0]])
+        x = read(2, 2)
+        m = 1 + Fraction(u.item(0))
+        # M = diag(m,1). Form both products before rounding. The relative
+        # error in column zero scales *both* entries by m.
+        a, b, c, d = map(Fraction, x.ravel().tolist())
+        yield f"Woodbury p={p}", 1e-12, dict(
+            col0=float(max(abs(m * a - 1), abs(m * c))),
+            col1=float(max(abs(b), abs(d - 1))),
+            left_abs=float(max(abs(m * a - 1), abs(m * b), abs(c), abs(d - 1))),
+            right_abs=float(max(abs(m * a - 1), abs(b), abs(m * c), abs(d - 1))),
+        )
+
+    for step in (1, -1):
+        panel = np.array([[1, 0], [2.0**-300, 2.0**600]])
+        x = operand(panel[:, ::step])
+        w = operand([1, 2.0**-800])
+        gram = read(2, 2)
+        # Round only the final sums. WX would lose a factor of 2^-1100.
+        def entry(i, j):
+            return float(sum(Fraction(weight) * Fraction(row[i]) * Fraction(row[j])
+                             for row, weight in zip(x.tolist(), w.tolist(), strict=True)))
+
+        ref = [[entry(i, j) for j in range(2)] for i in range(2)]
+        yield f"Weighted Gram step={step}", 0, dict(
+            mismatch=float(not np.array_equal(gram, ref)),
+            asymmetry=float(not np.array_equal(gram.view("u8"), gram.T.view("u8"))),
+        )
+
+    for sign in (-1, 1):
+        v = Fraction(operand([2.0**(600 * sign)]).item())
+        m = Fraction(operand([2.0**(-800 * sign)]).item())
+        q = Fraction(read(1).item())
+        yield f"quad_form sign={sign}", 0, dict(relative=float(abs(q / (m * v * v) - 1)))
+
+
+def report(*suites):
     passed = total = 0
-    for suite in (dense, spectra, matrix_equations, structured):
+    for suite in suites:
         for name, tol, errors in suite():
             ok = all(np.isfinite(e) and e <= tol for e in errors.values())
             details = ", ".join(f"{key}={e:.2e}" for key, e in errors.items())
             print(f"{name:24} {'PASS' if ok else 'FAIL':5} {tol:9.0e}  {details}")
             total += 1
             passed += int(ok)
+    return passed, total
+
+
+def main():
+    np.seterr(over="raise", invalid="raise", divide="raise")
+    print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
+    print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Errors (relative unless marked _abs)")
+    passed, total = report(dense, spectra, matrix_equations, structured)
     filip()
+    print("=== Analytic and rational checks ===")
+    exact_passed, exact_total = report(analytic)
     if sys.stdin.buffer.read(1):
         raise ValueError("unexpected trailing fixture data")
     print(f"NumPy/SciPy passed {passed}/{total}")
-    return int(total != passed)
+    print(f"Analytic passed {exact_passed}/{exact_total}")
+    return int(total != passed or exact_total != exact_passed)
 
 
 if __name__ == "__main__":

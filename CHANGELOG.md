@@ -4,6 +4,18 @@
 
 ### Numerical behavior
 
+- Dense, sparse and banded Cholesky inspect sensitive pivots and the
+  rest of each corrected column using original matrix minors. The
+  [numerical guide](docs/NUMERICS.md) describes the screening heuristic
+  and the bounded fallback for large components.
+- Real Schur retains coupled pairs across changes of scale. Request
+  `real_eigenvalues` when only the roots are needed. A representable
+  spectrum can require an unrepresentable orthogonal standard block.
+- Gram and symmetric quadratic forms handle extreme products and signed
+  cancellation before rounding. Diagonal Lyapunov and Sylvester equations
+  retain small denominators. Woodbury updates protect small inverse rows
+  and columns from subtraction loss.
+
 - Weighted MGS accounts for positive and zero weights when scaling extreme
   inputs. A representable direction can survive even if the largest entry
   belongs to a zero-weight observation. Large multi-column bases keep
@@ -33,6 +45,9 @@
 
 ### API
 
+- `syrk_lower_workspace_bytes` and `syrk_lower_into_with_frame` let
+  Cholesky retain its pivot scratch across lower-triangle updates.
+
 - `ColPivQrBuffer`, `ThinSvdBuffer` and `SymEigBuffer` retain decomposition
   storage across changes in rank. Each returned factor borrows only its
   output buffer. `block_householder_workspace_bytes` sizes BLAS scratch.
@@ -52,6 +67,12 @@
   Sparse output buffers report capacity overflow as a typed error.
 
 ### Performance and verification
+
+- Tall QR panels share a transposed matrix-vector product across four
+  columns. Unpivoted trials replay the input only when needed.
+- The Python oracle stream includes analytic roots, small inverse entries,
+  diagonal Sylvester equations and extreme-scale matrix products. The
+  benchmark comparator checks repeated runs against a workload manifest.
 
 - AVX2 Gram kernels for contiguous observations use four-lane dot products
   and fixed reduction partitions. Changing the worker count preserves bits.

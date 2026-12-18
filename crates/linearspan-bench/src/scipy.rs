@@ -7,8 +7,9 @@ use linearspan::dense::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
 };
 use linearspan::{
-    BandedCholesky, Cholesky, ColPivQr, GenSymEig, Lu, Mat, MatRef, Par, RealSchur, SparseCholesky,
-    SymEig, ThinSvd, Workspace, banded_spd_trace_ainv_b, blas, solve_spd_cg_into,
+    BandedCholesky, Cholesky, ColPivQr, Complex64, GenSymEig, Lu, Mat, MatRef, Par, RealSchur,
+    SparseCholesky, SymEig, ThinSvd, Workspace, banded_spd_trace_ainv_b, blas, real_eigenvalues,
+    solve_spd_cg_into,
 };
 
 use crate::data::{
@@ -104,9 +105,7 @@ impl Fixtures {
         self.matrix(a.as_ref());
         self.matrix(schur.z());
         self.matrix(schur.t());
-        let ev = schur.eigenvalues();
-        self.vector(&ev.iter().map(|z| z.re).collect::<Vec<_>>());
-        self.vector(&ev.iter().map(|z| z.im).collect::<Vec<_>>());
+        self.roots(schur.eigenvalues());
 
         // Duplicated SPD blocks give repeated eigenvalues and singular values.
         // Split every pair by an exact power of two in the second fixture.
@@ -176,6 +175,88 @@ impl Fixtures {
         self.matrix(b.as_ref());
         self.matrix(kronecker(v.as_ref(), b.as_ref())?.as_ref());
         self.matrix(khatri_rao(u.as_ref(), b.as_ref())?.as_ref());
+        Ok(())
+    }
+
+    fn roots(&mut self, ev: &[Complex64]) {
+        self.vector(&ev.iter().map(|z| z.re).collect::<Vec<_>>());
+        self.vector(&ev.iter().map(|z| z.im).collect::<Vec<_>>());
+    }
+
+    // Keep the operands in the stream so the receiver can check the exact
+    // binary64 problem independently of the algorithms used to solve it.
+    fn analytic(&mut self) -> Result<(), String> {
+        for n in [2, 3] {
+            for p in [32, 600, 1023] {
+                let mut a = Mat::zeros(n, n);
+                a[(n - 2, n - 1)] = 2.0_f64.powi(p);
+                a[(n - 1, n - 2)] = -2.0_f64.powi(2 - p);
+                if n == 3 {
+                    a[(0, 0)] = 3.0;
+                    a[(0, 1)] = 1.0;
+                    a[(0, 2)] = -1.0;
+                }
+                let schur = RealSchur::factor(a.as_ref())
+                    .map_err(|e| format!("RealSchur n={n} p={p}: {e}"))?;
+                let values = real_eigenvalues(a.as_ref())
+                    .map_err(|e| format!("real_eigenvalues n={n} p={p}: {e}"))?;
+                self.matrix(a.as_ref());
+                self.matrix(schur.z());
+                self.matrix(schur.t());
+                self.roots(schur.eigenvalues());
+                self.roots(&values);
+            }
+        }
+
+        let one = Mat::identity(1, 1);
+        for p in [27, 52] {
+            let gap = 2.0_f64.powi(-p);
+            let a = Mat::from_fn(1, 1, |_, _| 1.0 + gap);
+            let b = Mat::from_fn(1, 1, |_, _| 1.0 - gap);
+            let x = solve_discrete_sylvester(a.as_ref(), b.as_ref(), one.as_ref())
+                .map_err(|e| format!("Sylvester p={p}: {e}"))?;
+            for mat in [&a, &b, &one, &x] {
+                self.matrix(mat.as_ref());
+            }
+        }
+
+        let identity = Mat::identity(2, 2);
+        let v = Mat::from_fn(1, 2, |_, j| identity[(0, j)]);
+        for p in [54, 600, 1023] {
+            let u = Mat::from_fn(2, 1, |i, _| if i == 0 { 2.0_f64.powi(p) } else { 0.0 });
+            let x = woodbury_update(identity.as_ref(), u.as_ref(), one.as_ref(), v.as_ref())
+                .map_err(|e| format!("Woodbury p={p}: {e}"))?;
+            for mat in [&identity, &u, &one, &v, &x] {
+                self.matrix(mat.as_ref());
+            }
+        }
+
+        let panel = [[1.0, 0.0], [2.0_f64.powi(-300), 2.0_f64.powi(600)]];
+        let weights = [1.0, 2.0_f64.powi(-800)];
+        for swap in [0, 1] {
+            let x = Mat::from_fn(2, 2, |i, j| panel[i][j ^ swap]);
+            let mut gram = Mat::zeros(2, 2);
+            blas::gram_xtwx_into(
+                gram.as_mut(),
+                x.as_ref(),
+                &weights,
+                Par::Seq,
+                &mut Workspace::new(),
+            )
+            .map_err(|e| format!("weighted Gram swap={swap}: {e}"))?;
+            self.matrix(x.as_ref());
+            self.vector(&weights);
+            self.matrix(gram.as_ref());
+        }
+        for sign in [-1, 1] {
+            let v = [2.0_f64.powi(sign * 600)];
+            let m = Mat::from_fn(1, 1, |_, _| 2.0_f64.powi(-sign * 800));
+            let q = blas::quad_form(&v, m.as_ref())
+                .map_err(|e| format!("quad_form sign={sign}: {e}"))?;
+            self.vector(&v);
+            self.matrix(m.as_ref());
+            self.vector(&[q]);
+        }
         Ok(())
     }
 
@@ -254,6 +335,7 @@ pub(crate) fn run() -> Result<bool, String> {
         .map_err(|e| format!("structured fixtures: {e}"))?;
 
     crate::nist::append_filip(&mut fixtures)?;
+    fixtures.analytic()?;
 
     let mut child = Command::new("python3")
         .args(["-c", include_str!("../../../tools/scipy_oracles.py")])
