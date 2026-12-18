@@ -107,6 +107,16 @@ impl Scratch {
                 n,
                 inner,
             )?);
+            // With a full-width left block U has no trailing GEMM on
+            // square inputs, but V still has one row below its n-2 reflectors.
+            if n > 2 {
+                bytes = bytes.max(block_householder_workspace_bytes(
+                    n - 1,
+                    (n - 2).min(BIDIAG_NB),
+                    if n >= SVD_DC_THRESHOLD { n } else { n - 1 },
+                    inner,
+                )?);
+            }
         }
         ws.preallocate(bytes)?;
         Ok(inner)
@@ -207,20 +217,8 @@ impl ThinSvdBuffer {
             return Ok(());
         }
         let tall = if m >= n { a } else { a.transpose() };
-        let mut min_exp = i32::MAX;
-        let mut max_exp = i32::MIN;
-        for j in 0..k {
-            for i in 0..tall.nrows() {
-                let av = tall[(i, j)].abs();
-                if av > 0.0 {
-                    let exp = ilog2_floor_pos(av);
-                    min_exp = min_exp.min(exp);
-                    max_exp = max_exp.max(exp);
-                }
-            }
-        }
-        let zero = max_exp == i32::MIN;
-        if zero {
+        let (smallest, largest) = crate::spectral::magnitude_bounds(tall);
+        if largest == 0.0 {
             f.u.as_mut().fill(0.0);
             f.v.as_mut().fill(0.0);
             f.s.fill(0.0);
@@ -235,7 +233,7 @@ impl ThinSvdBuffer {
         }
         let scratch = &mut self.scratch;
         let inner = scratch.prepare(tall.nrows(), k, par, ws)?;
-        let shift = centered_spectrum_shift(min_exp, max_exp);
+        let shift = centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest));
         for j in 0..k {
             for i in 0..tall.nrows() {
                 scratch.work[(i, j)] = scale_by_pow2_exp(tall[(i, j)], shift);
@@ -311,6 +309,8 @@ mod tests {
         let mut out = ThinSvdBuffer::default();
         for (m, n, par) in [
             (1, 1, Par::Seq),
+            (8, 8, Par::Seq),
+            (32, 32, Par::Threads(2)),
             (38, 61, Par::Auto),
             (204, 128, Par::Seq),
             (128, 205, Par::Threads(2)),

@@ -356,45 +356,7 @@ impl SymEig {
             return Ok(());
         }
 
-        // Only the smallest nonzero and largest magnitudes determine the
-        // exponent window. Defer exponent extraction until after the scan.
-        let mut min_nonzero = f64::INFINITY;
-        let mut max_abs = 0.0_f64;
-        let inspect = |value: f64, lo: &mut f64, hi: &mut f64| {
-            let magnitude = value.abs();
-            if (magnitude != 0.0) & (magnitude < *lo) {
-                *lo = magnitude;
-            }
-            if magnitude > *hi {
-                *hi = magnitude;
-            }
-        };
-        if let Some(packed) = a
-            .try_as_col_major_slice()
-            .or_else(|| a.try_as_row_major_slice())
-        {
-            // Independent magnitude ranges on validated input. Reduce
-            // extrema once per matrix, keeping zero out of the lower bound.
-            let (rows, tail) = packed.as_chunks::<8>();
-            let mut lo = [f64::INFINITY; 8];
-            let mut hi = [0.0; 8];
-            for row in rows {
-                for i in 0..8 {
-                    inspect(row[i], &mut lo[i], &mut hi[i]);
-                }
-            }
-            min_nonzero = lo.into_iter().fold(min_nonzero, f64::min);
-            max_abs = hi.into_iter().fold(max_abs, f64::max);
-            for &x in tail {
-                inspect(x, &mut min_nonzero, &mut max_abs);
-            }
-        } else {
-            for j in 0..n {
-                for i in 0..n {
-                    inspect(a[(i, j)], &mut min_nonzero, &mut max_abs);
-                }
-            }
-        }
+        let (min_nonzero, max_abs) = crate::spectral::magnitude_bounds(a);
         let reduced = n >= SYMEIG_DC_THRESHOLD;
         if reusable || max_abs != 0.0 {
             resize_mat(work, n, n)?;
