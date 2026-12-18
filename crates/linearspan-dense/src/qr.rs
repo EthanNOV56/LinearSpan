@@ -4,6 +4,7 @@
 //! leverage diagonal (`hat_diag`), and condition-preserving contrast score projections.
 
 mod factor;
+mod refine;
 mod solve;
 
 use linearspan_blas::{axpy, dot};
@@ -44,6 +45,9 @@ fn apply_householder_to_slice(tau: f64, v_tail: &[f64], x: &mut [f64]) -> Result
 /// fast path, Drmač–Bujanović column-norm downdating, and optional exact power-of-two column
 /// equilibration.
 ///
+/// - Full-column-rank equilibrated factors retain an additional `m × p` matrix (8mp bytes)
+///   for one step of residual refinement on nearly consistent systems, provided scaling
+///   preserves the design exactly.
 /// - When $m \ge p$, attempts blocked BLAS-3 unpivoted QR (`nb = 48`) first and accepts it iff
 ///   every diagonal entry $|R_{ii}|$ is finite and satisfies
 ///   $\min_i |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max_i |R_{ii}|$.
@@ -57,6 +61,8 @@ pub struct ColPivQr {
     /// Column-major `m x p` factor storing scaled upper-triangular `\tilde{R}` on/above diagonal
     /// and unit-lower-trapezoidal Householder reflector tails strictly below diagonal.
     qr: Mat<f64>,
+    /// Original column order, retained only for losslessly equilibrated full-rank solves.
+    scaled_design: Option<Mat<f64>>,
     /// Clean `k x p` (`k = min(m, p)`) upper-triangular factor `R` (strict lower triangle zeroed).
     r_mat: Mat<f64>,
     /// Compact-WY block upper-triangular `T` factors of shape `(QR_NB.min(k)) x k`.
@@ -574,7 +580,7 @@ mod tests {
         let beta_wamp = qr_wamp.solve_ls(wampler_y.as_ref()).unwrap();
         for j in 0..6 {
             assert!(
-                (beta_wamp[j] - 1.0).abs() <= 1e-9,
+                (beta_wamp[j] - 1.0).abs() <= 1e-10,
                 "NIST Wampler1 col {j}: got {} expected 1.0",
                 beta_wamp[j]
             );
@@ -599,5 +605,60 @@ mod tests {
         let wide_vec = [tiny_1070, 1024.0];
         let bil_wide = qr_id2.solve_xtx_inv_bilinear(&wide_vec, &wide_vec).unwrap();
         assert_eq!(bil_wide, 1_048_576.0);
+    }
+
+    #[test]
+    fn refinement_retains_original_column_order_only_for_full_rank_equilibration() {
+        let tiny = crate::pow2_f64(-32);
+        let a = Mat::from_row_major_slice(&[1.0, 3.0, 0.0, tiny], 2, 2).unwrap();
+        let qr = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
+        assert_eq!(qr.col_perm, [1, 0]);
+        let scaled = qr.scaled_design.as_ref().unwrap();
+        assert_eq!(scaled[(0, 0)], 1.0);
+        assert_eq!(scaled[(0, 1)], 1.5);
+        let b = Col::from_slice(&[5.0, 2.0 * tiny]);
+        let x = qr.solve_ls(b.as_ref()).unwrap();
+        assert!((x[0] + 1.0).abs() < 1e-12 && (x[1] - 2.0).abs() < 1e-12);
+        assert!(
+            ColPivQr::factor(a.as_ref())
+                .unwrap()
+                .scaled_design
+                .is_none()
+        );
+        let deficient = Mat::from_fn(3, 2, |i, _| i as f64);
+        assert!(
+            ColPivQr::factor_equilibrated(deficient.as_ref())
+                .unwrap()
+                .scaled_design
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn equilibrated_refinement_handles_extreme_scales_and_wide_rhs() {
+        let beta = [0.5, -1.0, -2.0, 3.0, -0.5, 1.0];
+        let x = Mat::from_fn(21, 6, |i, j| (i as f64).powi(j as i32));
+        let shifts = [-1000, -900, -100, 0, 5, 200, 800, 1000];
+        let b = Mat::from_fn(21, shifts.len(), |i, c| {
+            let value = (0..6).map(|j| x[(i, j)] * beta[j]).sum();
+            crate::scale_by_pow2_exp(value, shifts[c])
+        });
+        let qr = ColPivQr::factor_equilibrated(x.as_ref()).unwrap();
+        let wide = qr.solve_ls_mat(b.as_ref()).unwrap();
+        let mut ws = Workspace::new();
+        let mut out = Mat::zeros(6, shifts.len());
+        qr.solve_ls_mat_into(b.as_ref(), out.as_mut(), Par::Seq, &mut ws)
+            .unwrap();
+        for (c, &shift) in shifts.iter().enumerate() {
+            for (j, &expected) in beta.iter().enumerate() {
+                for value in [wide[(j, c)], out[(j, c)]] {
+                    let got = crate::scale_by_pow2_exp(value, -shift);
+                    assert!(
+                        (got - expected).abs() <= 1e-10 * expected.abs(),
+                        "shift {shift}, j {j}: {got}"
+                    );
+                }
+            }
+        }
     }
 }

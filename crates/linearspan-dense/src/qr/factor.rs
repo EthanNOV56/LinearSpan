@@ -523,6 +523,7 @@ impl ColPivQr {
             let t_factors = Mat::<f64>::try_zeros(QR_NB.min(k), k)?;
             return Ok(Self {
                 qr: scaled_a,
+                scaled_design: None,
                 r_mat,
                 t_factors,
                 taus: vec![0.0_f64; k],
@@ -549,6 +550,11 @@ impl ColPivQr {
                 Self::extract_clean_r(qr.as_ref(), p, scaled_tol, &col_exps, equilibrated)?;
             return Ok(Self {
                 qr,
+                scaled_design: equilibrated.then_some(scaled_a).filter(|scaled| {
+                    col_exps.iter().enumerate().all(|(j, &exp)| {
+                        (0..m).all(|i| scale_by_pow2_exp(scaled[(i, j)], exp) == a[(i, j)])
+                    })
+                }),
                 r_mat,
                 t_factors,
                 taus,
@@ -573,7 +579,22 @@ impl ColPivQr {
         let (r_mat, effective_tol) =
             Self::extract_clean_r(qr.as_ref(), rank, scaled_tol, &col_exps, equilibrated)?;
 
+        // Pivoting consumed the scaled input. Reconstruct only for full column rank.
+        let mut scaled_design = None;
+        if equilibrated && rank == p {
+            let mut scaled = Mat::<f64>::try_zeros(m, p)?;
+            let mut lossless = true;
+            for (j, &exp) in col_exps.iter().enumerate() {
+                for i in 0..m {
+                    let v = scale_by_pow2_exp(a[(i, j)], -exp);
+                    scaled[(i, j)] = v;
+                    lossless &= scale_by_pow2_exp(v, exp) == a[(i, j)];
+                }
+            }
+            scaled_design = lossless.then_some(scaled);
+        }
         Ok(Self {
+            scaled_design,
             qr,
             r_mat,
             t_factors,

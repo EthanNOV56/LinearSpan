@@ -508,7 +508,13 @@ mod tests {
     fn compact_wy_matches_sequential_householder_for_both_q_and_qt_and_ignores_upper_r() {
         let mut ws = Workspace::new();
         let (m, k, n) = (19, 6, 11);
-        let mut a_panel = Mat::from_fn(m, k, |i, j| ((i * 5 + j * 7 + 1) as f64).sin());
+        // Exact binary fractions avoid platform-dependent transcendental rounding.
+        // The leading square block is strictly diagonally dominant, hence full rank.
+        let mut a_panel = Mat::from_fn(m, k, |i, j| {
+            let code = (17 * i + 23 * j + 11 * i * j + 7) % 31;
+            let offset = (code as f64 - 15.0) / 128.0;
+            if i == j { 1.0 + offset } else { offset }
+        });
         let mut taus = vec![0.0_f64; k];
         let mut seq_vs: Vec<Vec<f64>> = Vec::with_capacity(k);
 

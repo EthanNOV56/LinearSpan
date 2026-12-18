@@ -122,6 +122,8 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
 
     // 3b. ColPivQr blocked + column-equilibrated factorizations & reusable output buffers.
     let colpiv_qr = ColPivQr::factor_equilibrated(qr_a.as_ref()).unwrap();
+    let consistent = Col::from_fn(m_qr, |i| qr_a[(i, 0)] + qr_a[(i, 2)]);
+    let consistent_mat = Mat::from_fn(m_qr, 3, |i, c| consistent[i] * (c + 1) as f64);
     let qr_b_mat = Mat::from_fn(m_qr, 3, |i, c| qr_b[i] * ((c + 1) as f64) * 0.4);
     let mut qr_out_mat = Mat::<f64>::zeros(p_qr, 3);
     let mut qr_pinv_out = Mat::<f64>::zeros(p_qr, p_qr);
@@ -266,6 +268,15 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
         acc += qr_out[0];
         colpiv_qr
             .solve_ls_mat_into(qr_b_mat.as_ref(), qr_out_mat.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += qr_out_mat[(0, 0)];
+        // Nearly consistent RHS trigger exact residual accumulation and refinement.
+        colpiv_qr
+            .solve_ls_into(consistent.as_ref(), qr_out.as_mut(), ws)
+            .unwrap();
+        acc += qr_out[0];
+        colpiv_qr
+            .solve_ls_mat_into(consistent_mat.as_ref(), qr_out_mat.as_mut(), Par::Seq, ws)
             .unwrap();
         acc += qr_out_mat[(0, 0)];
         colpiv_qr

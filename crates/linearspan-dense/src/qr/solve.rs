@@ -240,6 +240,20 @@ impl ColPivQr {
         let r11 = self.qr.as_ref().submatrix(0, 0, r, r)?;
         trsm_upper_left_in_place(r11, work_b.as_mut().subrows_mut(0, r)?, par, &mut ws)?;
 
+        if self.scaled_design.is_some() {
+            let len = self.refinement_len()?;
+            let frame = ws.try_scope(Workspace::bytes_for::<f64>(len)?)?;
+            let (scratch, _) = frame.try_alloc::<f64>(len)?;
+            let flat = work_b
+                .try_as_col_major_slice_mut()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "internal QR RHS is not column-major".to_owned(),
+                })?;
+            for (col, rhs) in flat.chunks_exact_mut(m).enumerate() {
+                self.refine_column(b, col, rhs_col_shift(b, col), rhs, scratch);
+            }
+        }
+
         for col in 0..nrhs {
             let shift = rhs_col_shift(b, col);
             let mut had_nonzero = false;
@@ -327,6 +341,24 @@ impl ColPivQr {
         self.solve_ls_mat_into_validated(b, out, ws)
     }
 
+    pub(super) fn solve_scaled_column(&self, rhs: &mut [f64]) -> Result<()> {
+        let m = self.nrows;
+        let qr = self
+            .qr
+            .try_as_col_major_slice()
+            .ok_or_else(|| Error::InvalidInput {
+                detail: "internal ColPivQr matrix is not column-major".to_owned(),
+            })?;
+        for (j, &tau) in self.taus.iter().enumerate() {
+            if tau != 0.0 {
+                let tail = &qr[j * m + j + 1..(j + 1) * m];
+                apply_householder_to_slice(tau, tail, &mut rhs[j..])?;
+            }
+        }
+        let r = self.rank;
+        trsv_upper_in_place(MatRef::from_strided_slice(qr, r, r, 1, m)?, &mut rhs[..r])
+    }
+
     fn solve_ls_mat_into_validated(
         &self,
         b: MatRef<'_, f64>,
@@ -334,38 +366,29 @@ impl ColPivQr {
         ws: &mut Workspace,
     ) -> Result<()> {
         let m = self.nrows;
-        let nrhs = b.ncols();
         let r = self.rank;
-        let work_elems = m.checked_mul(nrhs).ok_or(Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        })?;
-        let bytes = Workspace::bytes_for::<f64>(work_elems)?;
-        let frame = ws.try_scope(bytes)?;
-        let (work_b, _) = frame.try_alloc::<f64>(work_elems)?;
-
-        let qr_flat = self
-            .qr
-            .try_as_col_major_slice()
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "internal ColPivQr matrix is not column-major".to_owned(),
+        // Process columns sequentially so scratch size is independent of nrhs.
+        let len = m
+            .checked_add(self.refinement_len()?)
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
             })?;
-        let r11 = MatRef::from_strided_slice(qr_flat, r, r, 1, m)?;
+        let frame = ws.try_scope(Workspace::bytes_for::<f64>(len)?)?;
+        let (work, _) = frame.try_alloc::<f64>(len)?;
+        let (rhs_col, scratch) = work.split_at_mut(m);
 
         out.fill(0.0);
-        for (col, rhs_col) in work_b.chunks_exact_mut(m).enumerate() {
+        for col in 0..b.ncols() {
             let shift = rhs_col_shift(b, col);
             for (i, dst) in rhs_col.iter_mut().enumerate() {
                 *dst = scale_by_pow2_exp(b[(i, col)], shift);
             }
-            for (j, &tau) in self.taus.iter().enumerate() {
-                if tau != 0.0 {
-                    let v_tail = &qr_flat[j * m + j + 1..(j + 1) * m];
-                    apply_householder_to_slice(tau, v_tail, &mut rhs_col[j..])?;
-                }
+            self.solve_scaled_column(rhs_col)?;
+            if self.scaled_design.is_some() {
+                self.refine_column(b, col, shift, rhs_col, scratch);
             }
-            let sol_prefix = &mut rhs_col[..r];
-            trsv_upper_in_place(r11, sol_prefix)?;
+            let sol_prefix = &rhs_col[..r];
 
             let mut had_nonzero = false;
             let mut any_nonzero_out = false;

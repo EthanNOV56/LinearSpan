@@ -226,8 +226,7 @@ fn wampler1_dataset() -> NistDataset {
         y,
         cert_beta: &CERT_BETA,
         cert_rstd: 0.0,
-        // ||y||_2 / |beta_0| = 5.58e6 with equilibrated kappa(X_eq) bounds binary64 beta_0
-        // accuracy to ~9-10 digits (Wampler 1970).
+        // ||y||_2 ≈ 5.1952e6 and beta_0 = 1, so cancellation matters for the intercept.
         min_required_qr_beta_lre: 10.0,
         min_required_svd_beta_lre: 9.0,
         min_required_rstd_lre: 0.0,
