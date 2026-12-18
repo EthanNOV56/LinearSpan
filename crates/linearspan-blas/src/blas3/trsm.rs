@@ -14,9 +14,9 @@ use crate::simd::gemm_dispatch;
 
 /// Panel block size for blocked BLAS-3 triangular solves (`trsm_*`).
 #[cfg(not(miri))]
-const TRSM_NB: usize = 32;
+pub(super) const TRSM_NB: usize = 32;
 #[cfg(miri)]
-const TRSM_NB: usize = 16;
+pub(super) const TRSM_NB: usize = 16;
 
 /// Apply a column-wise triangular solver `col_solve` across every column of a column-major
 /// `MatMut`, returning `Ok(true)` if `b` was handled as column-major and `Ok(false)` otherwise.
@@ -292,6 +292,58 @@ fn validate_trsm_right(tri: MatRef<'_, f64>, b: MatRef<'_, f64>, context: &str) 
     validate_triangular_pivots(tri, context)
 }
 
+/// Apply L^-1, L^-T or both to a validated RHS. The packed form keeps
+/// the forward result in the same strip for the backward substitution.
+fn solve_lower<const FORWARD: bool, const BACKWARD: bool>(
+    l: MatRef<'_, f64>,
+    mut b: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    if b.ncols() >= 2
+        && (8..=4 * TRSM_NB).contains(&b.nrows())
+        && b.is_col_major()
+        // Extra lanes in a short strip cost full scalar FMA calls without SIMD.
+        && crate::simd::has_avx2_fma()
+        && let Some((data, ld)) = l.try_strided_col_major()
+    {
+        let done = super::compact::solve::<FORWARD, BACKWARD>(data, ld, b.reborrow_mut())?;
+        if done == b.ncols() {
+            return Ok(());
+        }
+        b = b.split_at_col_mut(done)?.1;
+    }
+    if FORWARD {
+        trsm_lower_left_impl(l, false, b.reborrow_mut(), par, ws)?;
+    }
+    if BACKWARD {
+        trsm_upper_left_impl(l.transpose(), b, par, ws)?;
+    }
+    Ok(())
+}
+
+/// Internal paired triangular solve for `linearspan_dense::Cholesky::solve_mat_into`.
+/// Overwrites B with the solution to L Lᵀ X = B, with identical per-column
+/// arithmetic to consecutive lower and transposed lower solves. The caller
+/// checks finite RHS values and the final output.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] for shape mismatches, [`Error::SingularMatrix`]
+/// before changing B for a zero or non-finite pivot, or [`Error::AllocationFailed`]
+/// if workspace growth fails.
+#[doc(hidden)]
+pub fn trsm_llt_left_in_place<'exec>(
+    l: MatRef<'_, f64>,
+    b: MatMut<'_, f64>,
+    par: impl Into<Execution<'exec>>,
+    ws: &mut Workspace,
+) -> Result<()> {
+    validate_trsm_left(l, b.as_ref(), true, "trsm_lower_left")?;
+    par.into()
+        .run(|par| solve_lower::<true, true>(l, b, par, ws))
+}
+
 /// Solve the lower-triangular matrix system $L X = B$ in place (overwriting `b` with $X$)
 /// with strictly `0` heap allocations after [`Workspace`] warm-up.
 ///
@@ -308,7 +360,7 @@ pub fn trsm_lower_left_in_place<'exec>(
 ) -> Result<()> {
     validate_trsm_left(l, b.as_ref(), true, "trsm_lower_left")?;
     par.into()
-        .run(|par| trsm_lower_left_impl(l, false, b, par, ws))
+        .run(|par| solve_lower::<true, false>(l, b, par, ws))
 }
 
 /// Solve the unit-lower-triangular matrix system $L X = B$ in place (implicit diagonal
@@ -346,7 +398,7 @@ pub fn trsm_lower_t_left_in_place<'exec>(
 ) -> Result<()> {
     validate_trsm_left(l, b.as_ref(), true, "trsm_lower_t_left")?;
     par.into()
-        .run(|par| trsm_upper_left_impl(l.transpose(), b, par, ws))
+        .run(|par| solve_lower::<false, true>(l, b, par, ws))
 }
 
 /// Solve the upper-triangular matrix system $U X = B$ in place (overwriting `b` with $X$)
@@ -364,7 +416,8 @@ pub fn trsm_upper_left_in_place<'exec>(
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_left(u, b.as_ref(), true, "trsm_upper_left")?;
-    par.into().run(|par| trsm_upper_left_impl(u, b, par, ws))
+    par.into()
+        .run(|par| solve_lower::<false, true>(u.transpose(), b, par, ws))
 }
 
 /// Solve the transposed upper-triangular matrix system $U^\top X = B$ in place (overwriting
@@ -383,7 +436,7 @@ pub fn trsm_upper_t_left_in_place<'exec>(
 ) -> Result<()> {
     validate_trsm_left(u, b.as_ref(), true, "trsm_upper_t_left")?;
     par.into()
-        .run(|par| trsm_lower_left_impl(u.transpose(), false, b, par, ws))
+        .run(|par| solve_lower::<true, false>(u.transpose(), b, par, ws))
 }
 
 /// Finish the bottom and right fringes of a panel. With no vector tiles
@@ -567,6 +620,109 @@ mod tests {
                     a[(i, j)],
                     b[(i, j)]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_left_solves_match_column_order_and_preserve_padding() {
+        use linearspan_core::MatMut;
+        let tiny = f64::from_bits(1);
+        let poison = f64::from_bits(f64::NAN.to_bits() + 37);
+        let sizes: &[usize] = if cfg!(miri) {
+            &[8, 19]
+        } else {
+            &[8, 15, 16, 31, 32, 33, 39, 64, 65, 95, 96, 113, 128]
+        };
+        for &m in sizes {
+            let l = Mat::from_fn(m, m, |i, j| {
+                if i < j {
+                    poison
+                } else if i == j {
+                    if j % 2 == 0 { 1.25 } else { -0.75 }
+                } else {
+                    (((i * 7 + j * 3) % 17) as f64 - 8.) / 64.
+                }
+            });
+            for n in [2, 5, 8, 11, 16, 17] {
+                let ld = m + 3;
+                let mut buf = vec![poison; 1 + ld * n];
+                let mut reference = Mat::from_fn(m, n, |i, j| {
+                    if i < j {
+                        if i % 2 == 0 { -0. } else { 0. }
+                    } else if i == j {
+                        1.
+                    } else if j % 2 == 0 {
+                        tiny
+                    } else {
+                        ((i * 5 + j * 11) % 13) as f64 - 6.
+                    }
+                });
+                for j in 0..n {
+                    for i in 0..m {
+                        buf[1 + j * ld + i] = reference[(i, j)];
+                    }
+                }
+                let mut ws = Workspace::new();
+                super::trsm_lower_left_impl(
+                    l.as_ref(),
+                    false,
+                    reference.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                super::trsm_upper_left_impl(
+                    l.as_ref().transpose(),
+                    reference.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                let rhs = MatMut::from_strided_slice_mut(&mut buf[1..], m, n, 1, ld).unwrap();
+                super::trsm_llt_left_in_place(l.as_ref(), rhs, Par::Seq, &mut ws).unwrap();
+                assert_eq!(buf[0].to_bits(), poison.to_bits());
+                for (j, col) in buf[1..].chunks_exact(ld).enumerate() {
+                    for (i, &value) in col[..m].iter().enumerate() {
+                        assert_eq!(
+                            value.to_bits(),
+                            reference[(i, j)].to_bits(),
+                            "m={m} n={n} ({i},{j})"
+                        );
+                    }
+                    assert!(col[m..].iter().all(|x| x.to_bits() == poison.to_bits()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_left_solve_validates_all_pivots_and_replays_overflow() {
+        let mut ws = Workspace::new();
+        let mut l = Mat::from_fn(12, 12, |i, j| f64::from(i == j));
+        let mut rhs = Mat::from_fn(12, 13, |i, j| if j >= 8 && i == 2 { f64::MAX } else { 1. });
+        l[(10, 10)] = -0.;
+        let before = rhs.clone();
+        assert!(matches!(
+            super::trsm_llt_left_in_place(l.as_ref(), rhs.as_mut(), Par::Seq, &mut ws),
+            Err(Error::SingularMatrix { .. })
+        ));
+        assert_eq!(
+            rhs.try_as_col_major_slice(),
+            before.try_as_col_major_slice()
+        );
+        l[(10, 10)] = 1.;
+        l[(2, 2)] = 0.5;
+        let mut expected = before;
+        super::trsm_lower_left_impl(l.as_ref(), false, expected.as_mut(), Par::Seq, &mut ws)
+            .unwrap();
+        super::trsm_upper_left_impl(l.as_ref().transpose(), expected.as_mut(), Par::Seq, &mut ws)
+            .unwrap();
+        super::trsm_llt_left_in_place(l.as_ref(), rhs.as_mut(), Par::Seq, &mut ws).unwrap();
+        for j in 0..rhs.ncols() {
+            for i in 0..rhs.nrows() {
+                let (x, y) = (rhs[(i, j)], expected[(i, j)]);
+                assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()));
             }
         }
     }

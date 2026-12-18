@@ -18,8 +18,10 @@
 //!   allocations on `*_in_place` / `*_into` hot paths after [`Workspace`] warm-up.
 
 use linearspan_blas::{
-    axpy, blas3::syrk_lower_into_with_frame, gemv_into, gram_xtx_into, trsm_lower_left_in_place,
-    trsm_lower_t_left_in_place, trsv_lower_in_place, trsv_lower_t_in_place,
+    axpy,
+    blas3::{syrk_lower_into_with_frame, trsm_llt_left_in_place},
+    gemv_into, gram_xtx_into, trsm_lower_left_in_place, trsm_lower_t_left_in_place,
+    trsv_lower_in_place, trsv_lower_t_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
@@ -622,8 +624,7 @@ impl Cholesky {
             return Ok(());
         }
         out.copy_from(b)?;
-        trsm_lower_left_in_place(self.l.as_ref(), out.reborrow_mut(), par, ws)?;
-        trsm_lower_t_left_in_place(self.l.as_ref(), out.reborrow_mut(), par, ws)?;
+        trsm_llt_left_in_place(self.l.as_ref(), out.reborrow_mut(), par, ws)?;
         validate_finite_mat_named("out", out.as_ref()).map_err(|_| {
             Error::NumericalInstability {
                 detail: "Cholesky::solve_mat_into produced non-finite values".to_owned(),

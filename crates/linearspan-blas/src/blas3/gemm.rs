@@ -341,7 +341,7 @@ fn pack_weighted_cols_4(
 
 /// Core 4x4 `f64::mul_add` register-blocked microkernel over packed `pa` (`4 * kc`) and
 /// `pb` (`4 * kc`) strips, returning `acc[di][dj]` for `0 <= di < 4`, `0 <= dj < 4`.
-#[inline]
+#[inline(always)]
 fn microkernel_4x4(pa: &[f64], pb: &[f64]) -> [[f64; 4]; 4] {
     let mut c00 = 0.0_f64;
     let mut c01 = 0.0_f64;
@@ -1039,6 +1039,63 @@ fn syrk_general(
     syrk_dispatch(beta, c, alpha, a, par, ws)
 }
 
+/// The factors passed the ordinary-range check. A product with either
+/// zero sign contributes +0 to a +0 accumulator, so each pair of strips
+/// can start at the later of its two nonzero prefixes. All surviving
+/// terms follow the same single KC block as scalar and SIMD SYRK.
+fn compact_gram(
+    data: &[f64],
+    ld: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f64],
+    ws: &mut Workspace,
+) -> Result<()> {
+    let blocks = n.div_ceil(4);
+    let (pack, _) = ws.try_alloc::<f64>(blocks * 4 * k)?;
+    crate::blas1::with_fma(
+        #[inline(always)]
+        || {
+            let mut start = [0; NC / 4];
+            for (idx, panel) in pack.as_chunks_mut::<4>().0.chunks_exact_mut(k).enumerate() {
+                super::compact::load(panel, &data[idx * 4 * ld..], ld, (n - idx * 4).min(4));
+                start[idx] = panel
+                    .iter()
+                    .position(|row| row.iter().fold(false, |ok, &v| ok | (v != 0.)))
+                    .unwrap_or(k);
+            }
+            for r in 0..blocks {
+                for c in 0..=r {
+                    let first = start[r].max(start[c]);
+                    let a = &pack[4 * (r * k + first)..4 * (r * k + k)];
+                    let b = &pack[4 * (c * k + first)..4 * (c * k + k)];
+                    let acc = microkernel_4x4(b, a);
+                    if r * 4 + 4 <= n {
+                        for (j, line) in acc.iter().enumerate() {
+                            let col = c * 4 + j;
+                            let offset = col * n + r * 4;
+                            out[offset..offset + 4].copy_from_slice(line);
+                            for (i, &value) in line.iter().enumerate() {
+                                out[(r * 4 + i) * n + col] = value;
+                            }
+                        }
+                    } else {
+                        for (j, line) in acc.iter().enumerate().take(n - c * 4) {
+                            let col = c * 4 + j;
+                            for (i, &value) in line.iter().enumerate().take(n - r * 4) {
+                                let row = r * 4 + i;
+                                out[col * n + row] = value;
+                                out[row * n + col] = value;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+    Ok(())
+}
+
 /// Compute the symmetric Gram matrix $\text{out} \leftarrow X^\top X$ in place with exact
 /// bitwise symmetry and strictly `0` heap allocations after [`Workspace`] warm-up.
 ///
@@ -1074,6 +1131,18 @@ pub fn gram_xtx_into<'exec>(
     }
     if !crate::products::ordinary_matrix("x", x, false)? {
         return crate::products::exact_gram(out, x, None);
+    }
+    // Each dimension fits a single cache panel. Above the stack-only
+    // range the existing SYRK scratch covers one shared pack of X.
+    let k = x.nrows();
+    if k > 16
+        && p > 16
+        && k <= KC
+        && p <= NC
+        && let Some((src, ld)) = x.try_strided_col_major()
+        && let Some(dst) = out.try_as_col_major_slice_mut()
+    {
+        return par.into().run(|_| compact_gram(src, ld, k, p, dst, ws));
     }
     par.into()
         .run(|par| syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws))
@@ -1370,6 +1439,39 @@ mod tests {
                 let want = -0.25 * c_orig[(i + 1, j + 2)] + 2.0 * expected[(i, j)];
                 assert!((c_pad[(i + 1, j + 2)] - want).abs() <= 1e-11);
             }
+        }
+    }
+
+    #[test]
+    fn compact_gram_keeps_syrk_order_with_shifted_zero_prefixes() {
+        let mut ws = Workspace::new();
+        let shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(17, 17)]
+        } else {
+            &[(17, 19), (32, 32), (37, 31), (49, 51), (64, 64)]
+        };
+        for &(k, n) in shapes {
+            let mut padded = Mat::from_fn(k + 3, n, |_, _| f64::NAN);
+            for j in 0..n {
+                for i in 0..k {
+                    padded[(1 + i, j)] = if i < j || (8..12).contains(&j) {
+                        if i % 2 == 0 { 0. } else { -0. }
+                    } else {
+                        ((i * 7 + j * 3) % 17) as f64 / 13. - 0.5
+                    };
+                }
+            }
+            let x = padded.as_ref().subrows(1, k).unwrap();
+            let mut got = Mat::from_fn(n, n, |_, _| f64::NAN);
+            let mut reference = got.clone();
+            syrk_into(0., reference.as_mut(), 1., x.transpose(), Par::Seq, &mut ws).unwrap();
+            gram_xtx_into(got.as_mut(), x, Par::Seq, &mut ws).unwrap();
+            for j in 0..n {
+                for i in 0..n {
+                    assert_eq!(got[(i, j)].to_bits(), reference[(i, j)].to_bits());
+                }
+            }
+            assert_bitwise_symmetric(got.as_ref());
         }
     }
 

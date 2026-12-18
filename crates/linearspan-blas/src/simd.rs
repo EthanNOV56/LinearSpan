@@ -16,7 +16,12 @@ mod x86_avx2_blas12;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod x86_avx2_direct;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-pub(crate) use x86_avx2::try_trsm_panel;
+pub(crate) use x86_avx2::{has_avx2_fma, try_trsm_panel};
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+pub(crate) const fn has_avx2_fma() -> bool {
+    false
+}
+
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_blas12::with_fma;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]

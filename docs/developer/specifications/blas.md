@@ -29,6 +29,7 @@
 - `syrk_into` / `gram_xtx_into` ($X^\top X$ and $X X^\top$, bitwise symmetrized) and `syrk_plus_diag_into` (`diag + scale * B^T B` native row-major 4-row-strip / BLIS SYRK) — replaces hand-rolled SYRK in `alfars-risk/src/cov/dense.rs` & `spectral.rs`
 - `gram_xtwx_into` accumulates $X^\top \operatorname{diag}(w) X$ without materializing $WX$. For contiguous samples, the AVX2 tall Gram path reduces fixed sample blocks into eight partial triangles and combines them in index order. Slots are independent of the thread budget. The direct row-major `syrk_into` path owns strips of output rows. Measure these [workloads](../verification/benchmarks.md) separately.
 - `trsm_lower_left_in_place`, `trsm_unit_lower_left_in_place`, `trsm_lower_t_left_in_place`, `trsm_upper_left_in_place`, `trsm_upper_t_left_in_place` (and right-side variants needed for blocked LU/Cholesky/QR)
+- `blas3::trsm_llt_left_in_place` is the internal paired solve used by [`Cholesky::solve_mat_into`](../../../crates/linearspan-dense/src/cholesky.rs). Solve $LL^\top X=B$ in the RHS buffer. Check the shape and all pivots before writing. A zero or non-finite pivot returns `Error::SingularMatrix`. Keep the arithmetic order of the two triangular solves, including signed zeros and the four-way transpose dot. The dense caller checks the RHS and rejects non-finite solutions.
 - `symmetrize_in_place(m: MatMut<'_, f64>)` and `trace(m: MatRef<'_, f64>) -> Result<f64>`
 
 ### 1.4 Orthogonal Transform Primitives (shared by `linearspan-dense` QR/SVD/EVD/Schur)

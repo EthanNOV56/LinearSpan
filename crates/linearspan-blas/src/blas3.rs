@@ -7,6 +7,7 @@ use linearspan_core::{
     validate_finite_slice_named,
 };
 
+mod compact;
 mod gemm;
 mod lower;
 mod trsm;
@@ -23,9 +24,9 @@ pub(crate) use gemm::{
     syrk_lower_scalar_into, syrk_scalar_into,
 };
 pub use trsm::{
-    trsm_lower_left_in_place, trsm_lower_t_left_in_place, trsm_lower_t_right_in_place,
-    trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsm_upper_right_in_place,
-    trsm_upper_t_left_in_place,
+    trsm_llt_left_in_place, trsm_lower_left_in_place, trsm_lower_t_left_in_place,
+    trsm_lower_t_right_in_place, trsm_unit_lower_left_in_place, trsm_upper_left_in_place,
+    trsm_upper_right_in_place, trsm_upper_t_left_in_place,
 };
 
 /// Obtain scratch only once the kernel has selected its packing strategy.

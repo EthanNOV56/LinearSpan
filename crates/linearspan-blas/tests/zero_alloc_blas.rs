@@ -214,6 +214,14 @@ fn main() {
         )
         .unwrap();
         gram_xtx_into(gram_out.as_mut(), a.as_ref(), Par::Seq, ws).unwrap();
+        // One depth panel with a padded leading dimension.
+        gram_xtx_into(
+            gram_out.as_mut(),
+            a.as_ref().subrows(1, k).unwrap(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
         syrk_plus_diag_into(spd_out.as_mut(), &diag, 1.0, a.as_ref(), Par::Seq, ws).unwrap();
         gram_xtwx_into(xtwx_out.as_mut(), a.as_ref(), &weights, Par::Seq, ws).unwrap();
         gram_xtx_into(exact_out.as_mut(), extreme.as_ref(), Par::Seq, ws).unwrap();
