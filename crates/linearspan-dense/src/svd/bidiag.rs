@@ -278,10 +278,35 @@ fn reduce_panel_dlabrd(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct PanelScratch {
+    work_buf: Vec<f64>,
+    row_buf: Vec<f64>,
+    x_store: Mat<f64>,
+    y_store: Mat<f64>,
+}
+
+impl PanelScratch {
+    pub(super) fn prepare(&mut self, m: usize, n: usize) -> Result<()> {
+        use crate::reuse::{resize, resize_mat};
+        resize(&mut self.work_buf, m, 0.0)?;
+        resize(&mut self.row_buf, n, 0.0)?;
+        if n >= BIDIAG_NB + 2 {
+            resize_mat(&mut self.x_store, m, BIDIAG_NB)?;
+            resize_mat(&mut self.y_store, n, BIDIAG_NB)?;
+        }
+        Ok(())
+    }
+}
+
 /// Reduce a column-major matrix `a` ($m \times n$, $m \ge n \ge 1$) to upper bidiagonal form
 /// $U_B^\top A V_B = B$ (`LAPACK dgebrd`) using blocked BLAS-3 panel reductions (`BIDIAG_NB`) while
 /// `n - k0 >= BIDIAG_NB + 2` and finishing via [`bidiag_unblocked_col_major`].
-pub(crate) fn bidiag_reduce_in_place(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bidiagonal, two sets of reflectors, execution policy and separate panel storage."
+)]
+pub(super) fn bidiag_reduce_in_place(
     mut a: MatMut<'_, f64>,
     d: &mut [f64],
     e: &mut [f64],
@@ -289,25 +314,21 @@ pub(crate) fn bidiag_reduce_in_place(
     tau_v: &mut [f64],
     par: Par,
     ws: &mut Workspace,
+    panel: &mut PanelScratch,
 ) -> Result<()> {
     let m = a.nrows();
     let n = a.ncols();
     if n == 0 {
         return Ok(());
     }
-
-    let mut z_buf = [0.0_f64; BIDIAG_NB + 1];
-    let mut work_buf = vec![0.0_f64; m];
-    let mut row_buf = vec![0.0_f64; n];
-    let (mut x_store, mut y_store) = if n >= BIDIAG_NB + 2 {
-        (
-            Mat::<f64>::try_zeros(m, BIDIAG_NB)?,
-            Mat::<f64>::try_zeros(n, BIDIAG_NB)?,
-        )
-    } else {
-        (Mat::<f64>::try_zeros(0, 0)?, Mat::<f64>::try_zeros(0, 0)?)
-    };
-
+    let mut z_buf = [0.0; BIDIAG_NB + 1];
+    panel.prepare(m, n)?;
+    let PanelScratch {
+        work_buf,
+        row_buf,
+        x_store,
+        y_store,
+    } = panel;
     let mut k0 = 0_usize;
     while k0 + BIDIAG_NB + 1 < n {
         let mr = m - k0;
@@ -396,6 +417,7 @@ pub(crate) fn accumulate_bidiag_uv(
     reduced: bool,
     par: Par,
     ws: &mut Workspace,
+    scratch: &mut crate::spectral::WyScratch,
 ) -> Result<()> {
     let m = a_factors.nrows();
     let n = a_factors.ncols();
@@ -409,7 +431,6 @@ pub(crate) fn accumulate_bidiag_uv(
     }
 
     if reduced && crate::spectral::parallel_wy(n, par) {
-        let mut scratch = crate::spectral::WyScratch::default();
         scratch.apply(a_factors, tau_u, u_out, BIDIAG_NB, par, ws)?;
         return scratch.apply(
             a_factors.transpose().subrows(1, n - 1)?,
@@ -544,19 +565,18 @@ pub(crate) fn blocked_qr_prereduce(
 }
 
 /// Multiply $U = Q_1 U_R \in \mathbb{R}^{m \times n}$ from a pre-reduced compact-WY QR
-/// factorization (`qr`, `t_factors`) and $n \times n$ inner left singular vectors `u_r` in
+/// factorization (`qr`, `t_factors`) and $n \times n$ inner left singular vectors in the first rows of `u_full` in
 /// $O(m n^2)$ BLAS-3 time without materializing $m \times m$ $Q$.
 pub(crate) fn apply_qr_prereduce_q(
     qr: MatRef<'_, f64>,
     t_factors: MatRef<'_, f64>,
-    u_r: MatRef<'_, f64>,
+    mut u_full: MatMut<'_, f64>,
     par: Par,
     ws: &mut Workspace,
-) -> Result<Mat<f64>> {
+) -> Result<()> {
     let m = qr.nrows();
     let n = qr.ncols();
-    let mut u_full = Mat::<f64>::try_zeros(m, n)?;
-    u_full.as_mut().subrows_mut(0, n)?.copy_from(u_r)?;
+    u_full.reborrow_mut().subrows_mut(n, m - n)?.fill(0.0);
 
     let num_blocks = n.div_ceil(SVD_QR_NB);
     for blk_idx in (0..num_blocks).rev() {
@@ -564,10 +584,10 @@ pub(crate) fn apply_qr_prereduce_q(
         let kb = (n - b0).min(SVD_QR_NB);
         let v_blk = qr.submatrix(b0, b0, m - b0, kb)?;
         let t_blk = t_factors.submatrix(0, b0, kb, kb)?;
-        let u_sub = u_full.as_mut().subrows_mut(b0, m - b0)?;
+        let u_sub = u_full.reborrow_mut().subrows_mut(b0, m - b0)?;
         apply_block_householder_left_in_place(v_blk, t_blk, u_sub, par, ws)?;
     }
-    Ok(u_full)
+    Ok(())
 }
 
 #[cfg(test)]

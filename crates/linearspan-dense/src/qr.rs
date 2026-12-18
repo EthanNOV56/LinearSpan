@@ -7,9 +7,10 @@ mod factor;
 pub(crate) use factor::{factor_pivoted_columns, scale_design};
 mod refine;
 mod solve;
+pub(crate) mod weighted;
 
 use linearspan_blas::{axpy, dot};
-use linearspan_core::{Mat, MatRef, Par, Result, auto_factor_par};
+use linearspan_core::{Mat, MatRef, Par, Result, Workspace, auto_factor_par};
 
 /// Block size for BLAS-3 compact-WY Householder panels in [`ColPivQr`].
 #[cfg(not(miri))]
@@ -84,7 +85,106 @@ pub struct ColPivQr {
     effective_tol: f64,
 }
 
+/// Reusable factor and staging storage for StatOxide's
+/// `so-reg::linear::solve_rolling_qr_block` and similar rolling regressions.
+///
+/// Start with [`Default::default`]. Only a successful [`ColPivQr::factor_into`] or
+/// [`ColPivQr::factor_equilibrated_into`] exposes a factor. Clone that factor
+/// explicitly if it must survive the next window.
+pub struct ColPivQrBuffer {
+    output: ColPivQr,
+    // For tall designs the staging copy moves to output.scaled_design
+    // while it is needed by iterative refinement.
+    spare: Mat<f64>,
+}
+
+impl core::fmt::Debug for ColPivQrBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ColPivQrBuffer").finish_non_exhaustive()
+    }
+}
+
+impl Default for ColPivQrBuffer {
+    fn default() -> Self {
+        Self {
+            output: ColPivQr {
+                qr: Mat::default(),
+                scaled_design: None,
+                r_mat: Mat::default(),
+                t_factors: Mat::default(),
+                taus: Vec::new(),
+                col_perm: Vec::new(),
+                col_exps: Vec::new(),
+                equilibrated: false,
+                nrows: 0,
+                ncols: 0,
+                rank: 0,
+                effective_tol: 0.0,
+            },
+            spare: Mat::default(),
+        }
+    }
+}
+
 impl ColPivQr {
+    /// Factor an already scaled or unscaled design without column equilibration.
+    /// StatOxide's `so-reg::linear::solve_rolling_qr_block` can pass its original
+    /// observation-based relative tolerance when factoring a triangular summary.
+    /// `None` uses `max(m, p) * f64::EPSILON` for the supplied matrix.
+    ///
+    /// Reuse the same buffer and workspace across windows. With [`Par::Seq`],
+    /// one successful call (even on zeros) prepares all factorization paths
+    /// for that shape. The workspace is immediately available for solves.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::factor_with_tol_and_par`]. On failure the caller
+    /// can retry directly with the same buffer and workspace.
+    pub fn factor_into<'r>(
+        a: MatRef<'_, f64>,
+        tol: Option<f64>,
+        par: Par,
+        out: &'r mut ColPivQrBuffer,
+        ws: &mut Workspace,
+    ) -> Result<&'r Self> {
+        out.compute(a, tol, par, false, ws, true)?;
+        Ok(&out.output)
+    }
+
+    /// Factor with column equilibration and the tolerance convention of
+    /// [`Self::factor_into`]. Use this for raw rolling designs. StatOxide's
+    /// `so-reg::linear::solve_rolling_qr_block` already scales its columns
+    /// and should use [`Self::factor_into`] to avoid double equilibration.
+    /// Both variants share buffer and workspace capacity.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::factor_equilibrated_with_tol_and_par`]. Retry
+    /// with the same buffer and workspace after any failure.
+    pub fn factor_equilibrated_into<'r>(
+        a: MatRef<'_, f64>,
+        tol: Option<f64>,
+        par: Par,
+        out: &'r mut ColPivQrBuffer,
+        ws: &mut Workspace,
+    ) -> Result<&'r Self> {
+        out.compute(a, tol, par, true, ws, true)?;
+        Ok(&out.output)
+    }
+
+    fn factor_impl(a: MatRef<'_, f64>, tol_rel: f64, par: Par, equilibrated: bool) -> Result<Self> {
+        let mut out = ColPivQrBuffer::default();
+        out.compute(
+            a,
+            Some(tol_rel),
+            par,
+            equilibrated,
+            &mut Workspace::new(),
+            false,
+        )?;
+        Ok(out.output)
+    }
+
     /// Factor `a` ($m \times p$) with default relative rank tolerance
     /// $\max(m, p) \cdot \varepsilon_{\text{mach}}$ and automatic parallelism dispatch.
     ///

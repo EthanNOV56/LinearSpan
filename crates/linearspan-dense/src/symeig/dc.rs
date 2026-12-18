@@ -431,6 +431,37 @@ fn reconstruct_gu_eisenstat_z(
     })
 }
 
+/// Each child has finished using the merge vectors before its parent starts.
+/// A single root-sized set therefore covers the whole recursion tree, even
+/// if repeated poles change the number of active columns between calls.
+#[derive(Default)]
+pub(crate) struct MergeScratch {
+    coupling: Vec<f64>,
+    merged: Vec<MergeEntry>,
+    active: Vec<MergeEntry>,
+    deflated: Vec<(f64, usize)>,
+    poles: Vec<f64>,
+    roots: Vec<SecularRoot>,
+    z_hat: Vec<f64>,
+    perm_act: Vec<usize>,
+    inv_perm: Vec<usize>,
+}
+
+impl MergeScratch {
+    pub(super) fn reserve(&mut self, n: usize) -> Result<()> {
+        use crate::reuse::reserve;
+        reserve(&mut self.coupling, n)?;
+        reserve(&mut self.merged, n)?;
+        reserve(&mut self.active, n)?;
+        reserve(&mut self.deflated, n)?;
+        reserve(&mut self.poles, n)?;
+        reserve(&mut self.roots, n)?;
+        reserve(&mut self.z_hat, n)?;
+        reserve(&mut self.perm_act, n)?;
+        reserve(&mut self.inv_perm, n)
+    }
+}
+
 /// Recursively compute eigenvalues `d[0..m]` (sorted ascending) and orthogonal eigenvectors
 /// `z_out` ($m \times m$) of an already-equilibrated unreduced symmetric tridiagonal matrix.
 fn cuppen_dc_rec(
@@ -439,6 +470,7 @@ fn cuppen_dc_rec(
     mut z_out: MatMut<'_, f64>,
     par: Par,
     ws: &mut Workspace,
+    scratch: &mut MergeScratch,
 ) -> Result<()> {
     let m = d.len();
     if use_qr_leaf(d, e) {
@@ -487,10 +519,10 @@ fn cuppen_dc_rec(
 
         let (mut left_cols, mut right_cols) = z_out.reborrow_mut().split_at_col_mut(n1)?;
         let z1 = left_cols.reborrow_mut().subrows_mut(0, n1)?;
-        cuppen_dc_rec(d1, e1, z1, par, ws)?;
+        cuppen_dc_rec(d1, e1, z1, par, ws, scratch)?;
 
         let z2 = right_cols.reborrow_mut().subrows_mut(n1, n2)?;
-        cuppen_dc_rec(d2, e2, z2, par, ws)?;
+        cuppen_dc_rec(d2, e2, z2, par, ws, scratch)?;
     }
 
     // If `beta == 0`, the two subblocks were already decoupled: merge-sort `(d, z_out)` directly.
@@ -505,19 +537,30 @@ fn cuppen_dc_rec(
     let sqrt_theta = theta.sqrt();
     let w1 = s1 * sqrt_theta;
     let w2 = 1.0 / sqrt_theta;
-    let mut u_raw = vec![0.0_f64; m];
+    let MergeScratch {
+        coupling: u_raw,
+        merged,
+        active,
+        deflated,
+        poles,
+        roots,
+        z_hat,
+        perm_act,
+        inv_perm,
+    } = scratch;
+    u_raw.resize(m, 0.0);
     for c in 0..n1 {
         u_raw[c] = w1 * z_out[(n1 - 1, c)];
     }
     for c in 0..n2 {
         u_raw[n1 + c] = w2 * z_out[(n1, n1 + c)];
     }
-    let u_norm = l2_norm(&u_raw);
+    let u_norm = l2_norm(u_raw);
     if u_norm == 0.0 {
         sort_eigenpairs_in_place(d, z_out.reborrow_mut());
         return Ok(());
     }
-    for v in &mut u_raw {
+    for v in u_raw.iter_mut() {
         *v /= u_norm;
     }
     let rho_raw = beta.abs() * (u_norm * u_norm);
@@ -531,7 +574,7 @@ fn cuppen_dc_rec(
     let rho_scaled = scale_by_pow2_exp(rho_raw, scale_shift);
 
     // Merge the two already-sorted halves `0..n1` and `n1..m` into ascending pole order in O(m).
-    let mut merged = Vec::with_capacity(m);
+    merged.clear();
     let (mut i1, mut i2) = (0_usize, n1);
     while i1 < n1 && i2 < m {
         let d1_s = scale_by_pow2_exp(d[i1], scale_shift);
@@ -591,10 +634,10 @@ fn cuppen_dc_rec(
         .max(rho_scaled * max_z);
     let tol = 8.0 * f64::EPSILON * norm_est;
 
-    let mut active: Vec<MergeEntry> = Vec::with_capacity(m);
-    let mut deflated: Vec<(f64, usize)> = Vec::with_capacity(m);
+    active.clear();
+    deflated.clear();
 
-    for mut item in merged {
+    for mut item in merged.drain(..) {
         if rho_scaled * item.z.abs() <= tol {
             deflated.push((item.d_orig, item.col));
             continue;
@@ -640,55 +683,51 @@ fn cuppen_dc_rec(
     }
 
     if k > 0 {
-        let mut poles = Vec::with_capacity(k);
-        let mut z_act = Vec::with_capacity(k);
-        for item in &active {
+        poles.clear();
+        let z_act = u_raw;
+        z_act.clear();
+        for item in active.iter() {
             poles.push(item.d);
             z_act.push(item.z);
         }
 
         // Renormalize `z_act` after Type-1 deflation so `||z_act||_2 == 1` exactly for `dlaed4`.
-        let z_act_norm = l2_norm(&z_act);
+        let z_act_norm = l2_norm(z_act);
         let rho_eff = rho_scaled * (z_act_norm * z_act_norm);
-        for zv in &mut z_act {
+        for zv in z_act.iter_mut() {
             *zv /= z_act_norm;
         }
 
         // Solve all `k` secular roots via `dlaed4`.
-        let mut roots = vec![
+        roots.resize(
+            k,
             SecularRoot {
                 origin_idx: 0,
                 tau: 0.0,
-                lam: 0.0
-            };
-            k
-        ];
+                lam: 0.0,
+            },
+        );
         crate::spectral::secular_columns(
             par,
             k,
-            &mut roots,
+            roots,
             &mut [],
             s_storage,
             |start, slice, _, scratch| {
                 let shifted_poles = &mut scratch[..k];
                 for (local, slot) in slice.iter_mut().enumerate() {
-                    *slot = solve_secular_dlaed4(
-                        &poles,
-                        &z_act,
-                        rho_eff,
-                        start + local,
-                        shifted_poles,
-                    )?;
+                    *slot =
+                        solve_secular_dlaed4(poles, z_act, rho_eff, start + local, shifted_poles)?;
                 }
                 Ok(())
             },
         )?;
         // Gu–Eisenstat (1994) Löwner reconstruction of `z_hat` and normalized secular matrix `S`.
-        let mut z_hat = vec![0.0_f64; k];
-        reconstruct_gu_eisenstat_z(&poles, &z_act, &roots, rho_eff, &mut z_hat, par)?;
+        z_hat.resize(k, 0.0);
+        reconstruct_gu_eisenstat_z(poles, z_act, roots, rho_eff, z_hat, par)?;
         // Partition active indices by `ColOrigin` (`Top`, `Dense`, `Bot`) so `Q_perm * S_perm`
         // executes via two half-height BLAS-3 GEMMs (`0..n1` and `n1..m`) in 1/2 the FLOPs!
-        let mut perm_act = Vec::with_capacity(k);
+        perm_act.clear();
         for (idx, item) in active.iter().enumerate() {
             if item.origin == ColOrigin::Top {
                 perm_act.push(idx);
@@ -708,7 +747,7 @@ fn cuppen_dc_rec(
         }
 
         // Map `active_pole_idx -> row_in_s_perm` so `S_perm` is written directly in partitioned row order.
-        let mut inv_perm = vec![0_usize; k];
+        inv_perm.resize(k, 0);
         for (p_row, &act_idx) in perm_act.iter().enumerate() {
             inv_perm[act_idx] = p_row;
         }
@@ -728,7 +767,7 @@ fn cuppen_dc_rec(
                 {
                     let root_j = roots[start + j];
                     for i in 0..k {
-                        col_vec[i] = -z_hat[i] / root_j.diff_from_pole(&poles, i);
+                        col_vec[i] = -z_hat[i] / root_j.diff_from_pole(poles, i);
                     }
                     let nrm = l2_norm(col_vec);
                     if nrm == 0.0 || !nrm.is_finite() {
@@ -840,6 +879,7 @@ pub(crate) fn tridiag_eig_dc(
     mut q: MatMut<'_, f64>,
     par: Par,
     ws: &mut Workspace,
+    scratch: &mut MergeScratch,
 ) -> Result<()> {
     let n = d.len();
     let want_q = q.nrows() > 0 || q.ncols() > 0;
@@ -895,6 +935,7 @@ pub(crate) fn tridiag_eig_dc(
         return tridiag_eig_qr(d, e, q);
     }
 
+    scratch.reserve(n)?;
     let mut l_end = 0_usize;
     while l_end < n {
         if l_end > 0 {
@@ -969,10 +1010,17 @@ pub(crate) fn tridiag_eig_dc(
 
         if want_q {
             let z_blk = q.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?;
-            cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk, par, ws)?;
+            cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk, par, ws, scratch)?;
         } else {
             let mut z_blk = Mat::<f64>::try_zeros(b_len, b_len)?;
-            cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk.as_mut(), par, ws)?;
+            cuppen_dc_rec(
+                &mut d[l..=m],
+                &mut e[l..m],
+                z_blk.as_mut(),
+                par,
+                ws,
+                scratch,
+            )?;
         }
         if block_shift != 0 {
             for dv in &mut d[l..=m] {
@@ -1009,7 +1057,15 @@ mod tests {
         let mut e_dc = e_orig.to_vec();
         let mut q_dc = Mat::from_fn(n, n, |i, j| if i == j { 1.0 } else { 0.0 });
         let mut ws = Workspace::new();
-        tridiag_eig_dc(&mut d_dc, &mut e_dc, q_dc.as_mut(), Par::Seq, &mut ws).unwrap();
+        tridiag_eig_dc(
+            &mut d_dc,
+            &mut e_dc,
+            q_dc.as_mut(),
+            Par::Seq,
+            &mut ws,
+            &mut Default::default(),
+        )
+        .unwrap();
 
         let mut d_qr = d_orig.to_vec();
         let mut e_qr = e_orig.to_vec();
@@ -1119,6 +1175,7 @@ mod tests {
                 &mut taus,
                 Par::Seq,
                 &mut ws,
+                q_qr.as_mut(),
             )
             .unwrap();
             crate::symeig::tridiag::accumulate_tridiag_q_in_place(
@@ -1128,6 +1185,7 @@ mod tests {
                 false,
                 Par::Seq,
                 &mut ws,
+                &mut Default::default(),
             )
             .unwrap();
             tridiag_eig_qr(&mut d_qr, &mut e_qr, q_qr.as_mut()).unwrap();
@@ -1361,6 +1419,7 @@ mod tests {
             q_g_dc.as_mut(),
             Par::Seq,
             &mut ws_g,
+            &mut Default::default(),
         )
         .unwrap();
         assert!(
@@ -1436,7 +1495,17 @@ mod tests {
         // 5. Validation & eigenvalues-only `0 x 0` view coverage on `tridiag_eig_dc`.
         let mut ws = Workspace::new();
         let empty_q = MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap();
-        assert!(tridiag_eig_dc(&mut [], &mut [], empty_q, Par::Seq, &mut ws).is_ok());
+        assert!(
+            tridiag_eig_dc(
+                &mut [],
+                &mut [],
+                empty_q,
+                Par::Seq,
+                &mut ws,
+                &mut Default::default()
+            )
+            .is_ok()
+        );
 
         let mut d_only: Vec<f64> = (0..70).map(|i| (i as f64) * 0.5).collect();
         let mut e_only = vec![0.25_f64; 69];
@@ -1448,6 +1517,7 @@ mod tests {
             MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
             Par::Seq,
             &mut ws,
+            &mut Default::default(),
         )
         .unwrap();
         tridiag_eig_qr(
@@ -1469,6 +1539,7 @@ mod tests {
                 MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
                 Par::Seq,
                 &mut ws,
+                &mut Default::default()
             ),
             Err(Error::DimensionMismatch { .. })
         ));
@@ -1481,6 +1552,7 @@ mod tests {
                 MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
                 Par::Seq,
                 &mut ws,
+                &mut Default::default()
             ),
             Err(Error::NonFiniteInput { .. })
         ));

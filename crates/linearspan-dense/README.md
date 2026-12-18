@@ -29,6 +29,47 @@ fn main() -> Result<()> {
 }
 ```
 
+## Refit a changing design
+
+When only the response changes, reuse the same factor. When the design
+changes at each step, retain the output buffer and the workspace instead.
+The example fits two consecutive three-point windows.
+
+```rust
+use linearspan_core::{Col, Mat, Par, Result, Workspace};
+use linearspan_dense::{ColPivQr, ColPivQrBuffer};
+
+fn main() -> Result<()> {
+    let design = Mat::from_fn(4, 2, |i, j| if j == 0 { 1.0 } else { i as f64 });
+    let y = [1.0, 3.0, 5.0, 10.0];
+    let mut storage = ColPivQrBuffer::default();
+    let mut scratch = Workspace::new();
+    let mut beta = Col::zeros(2);
+    for (start, slope) in [2.0, 3.5].into_iter().enumerate() {
+        let block = design.as_ref().subrows(start, 3)?;
+        let rhs = linearspan_core::ColRef::from_slice(&y[start..start + 3]);
+        let qr = ColPivQr::factor_equilibrated_into(
+            block, None, Par::Seq, &mut storage, &mut scratch,
+        )?;
+        qr.solve_ls_into(rhs, beta.as_mut(), &mut scratch)?;
+        assert!((beta[1] - slope).abs() < 1e-13);
+    }
+    Ok(())
+}
+```
+
+Use `factor_into` when the caller already scales columns. Pass `Some(tol)`
+for an explicit relative rank threshold. The same ownership pattern applies
+to `SymEig::factor_into` with `SymEigBuffer` and `ThinSvd::factor_thin_into`
+with `ThinSvdBuffer`. A result borrows its buffer, leaving the workspace free.
+Clone the factor to retain it across the next window. Failed calls expose
+no partial factor and the next call may reuse both buffers.
+
+After warming each operation at a fixed shape, serial calls reuse heap
+storage, including when a zero input is followed by a dense matrix.
+Changing shape or parallelism can grow storage. A parallel runtime may
+also allocate when accepting work from an external thread.
+
 For spectral analysis use `ThinSvd`, `SymEig`, `GenSymEig` or `RealSchur`.
 The `matrix_eq` module includes discrete Lyapunov and Sylvester solvers.
 The default `simd` and optional `rayon` features forward to BLAS.

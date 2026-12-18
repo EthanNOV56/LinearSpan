@@ -31,8 +31,10 @@
   - Optional power-of-two column equilibration (`factor_equilibrated`) eliminating 5× duplicated wrappers in `so-dev`.
 - **Small-Batch Zero-Alloc Householder QR (`SmallQr`):**
   - Dedicated zero-heap-allocation column-equilibrated Householder QR with strict fail-closed rank threshold (`|R[j,j]| <= tol * max_diag * sqrt(n)`) directly targeting `alfars-expr/src/numerics/qr.rs` ($10^5\text{--}10^6$ solves/panel) and `arborsum` linear leaves.
+- StatOxide rolling fits use `ColPivQr::factor_into` with an explicit tolerance on already scaled windows. Use `factor_equilibrated_into` for raw designs. Both accept `ColPivQrBuffer` and a separate workspace that can be used for the solve immediately.
 - **Thin Orthonormal Basis & Two-Pass Weighted MGS (`orthonormal_basis`, `weighted_mgs_project`):**
   - Replaces `so-multivar/src/utils.rs::orthonormal_basis` (randomized PCA) and `alfars-expr/src/kernels/cs/neutralize.rs::FwlRowBasis` / `cs_neutralize_f64`.
+  - A zero observation weight removes that row's contribution to the inner product. Its fitted value is still evaluated. Use exponent-aware products when raw scaling could destroy a retained direction. Large multi-column bases reserve one mantissa and exponent per observation for extreme projections.
 - **Incremental Givens-QR Row Push (`GivensQrState`):**
   - $O(p^2)$ in-place row update and two-stack $R$-merge replacing `so-reg/src/linear.rs` rolling/recursive OLS helpers.
 
@@ -41,6 +43,7 @@
 - **Two-wave MVP implementation:**
   - **Wave 1 (`inherit` + `carbon-high` audit):** Blocked Golub–Kahan Householder bidiagonalization (with QR pre-reduction when $m \ge 1.6 n$ or $n \ge 1.6 m$ for fast tall-skinny SVD!) + Demmel–Kahan zero-shift implicit QR iteration.
   - **Wave 2 (`carbon-high`, before MVP closeout):** Divide-and-Conquer bidiagonal SVD (secular equation solver + deflation + Gu–Eisenstat orthogonality) dispatched automatically for $\min(m, n) \ge 128$, differentially verified against Wave 1 QR and SciPy/LAPACK.
+- `ThinSvd::factor_thin_into` and `ThinSvdBuffer` retain both bases and the work arrays across changes of numerical rank on the same shape, including transposed and QR-reduced designs.
 - **Operations:** `factor_thin`, `factor_thin_with_par`, `u()`, `v()`, `singular_values()` (non-increasing $\ge 0$), `rank(tol)`, `condition_number()`, `solve_ls(b, tol)` (min-$\ell_2$-norm), `pinv(tol)` (Moore–Penrose).
 - **Callers:** 12 `so-*` crates, `alfars-risk/src/styles/pure_portfolios.rs`.
 
@@ -49,6 +52,7 @@
 - **Two-wave MVP implementation:**
   - **Wave 1:** Blocked Householder tridiagonalization (`dsytrd`-style BLAS-2/3 panel reduction) + implicit symmetric QR with Wilkinson shift.
   - **Wave 2 (`carbon-high`, before MVP closeout):** Cuppen Divide-and-Conquer (`dsyevd`) with deflation and Gu–Eisenstat Löwner orthogonal eigenvector reconstruction for $n \ge 128$, differentially verified against Wave 1 QR and SciPy/LAPACK.
+- `SymEig::factor_into` with `SymEigBuffer` reuses the tridiagonalization scratch and all divide-and-conquer merge vectors. The output and workspace have independent lifetimes. On failure neither this buffer nor the QR and SVD buffers expose partial results.
 - **Spectral utilities:**
   - `nearest_psd(min_eig)` with fast $O(n^3/6)$ Gershgorin + Cholesky SPD certificate shortcut (replaces `alfars-risk/src/spectral.rs::project_psd_in_place`!),
   - `sqrt_psd()` ($A^{1/2}$), `inv_sqrt_psd(tol)` ($A^{-1/2}$ / $(I - H_{gg})^{+1/2}$), `psd_pinv_with_rank(tol)`, `effective_rank()` (Roy–Vetterli entropy) and `participation_ratio()`.

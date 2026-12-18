@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use linearspan_blas::gemm;
 use linearspan_core::{Col, Mat, Par, Workspace};
 use linearspan_dense::{
-    Cholesky, ColPivQr, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu, SmallQr, SymEig,
-    ThinSvd, WeightedMgsBasis, khatri_rao_into, kronecker_into, solve_discrete_lyapunov_into,
+    Cholesky, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu,
+    SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, WeightedMgsBasis, khatri_rao_into,
+    kronecker_into, solve_discrete_lyapunov_into,
 };
 
 struct CountingAllocator;
@@ -77,6 +78,67 @@ fn snapshot() -> AllocSnapshot {
 #[test]
 fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     const ITERS: usize = 8;
+
+    // Include zero -> dense -> clustered -> zero transitions. Each workspace
+    // starts empty, so another factor cannot hide a missed scratch reservation.
+    let mut eig = SymEigBuffer::default();
+    for n in [1, 2, 33, 34, 127, 128, 193] {
+        let mut ws = Workspace::new();
+        let zero = Mat::zeros(n, n);
+        let dense = Mat::from_fn_row_major(n, n, |i, j| {
+            ((i.min(j) * 73 + i.max(j) * 19 + i * j * 5) % 1009) as f64 / 1024.0
+        });
+        let clustered = Mat::from_fn(n, n, |i, j| match i.abs_diff(j) {
+            0 => 2.0,
+            1 if i.min(j) % 11 != 4 => 1e-9,
+            _ => 0.0,
+        });
+        SymEig::factor_into(zero.as_ref(), Par::Seq, &mut eig, &mut ws).unwrap();
+        for panel in [&dense, &clustered, &zero] {
+            let before = snapshot();
+            let f = SymEig::factor_into(panel.as_ref(), Par::Seq, &mut eig, &mut ws).unwrap();
+            assert_eq!(snapshot(), before, "SymEig n={n}");
+            assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+        }
+    }
+
+    let mut qr = ColPivQrBuffer::default();
+    let mut svd = ThinSvdBuffer::default();
+    for (m, n) in [
+        (1, 1),
+        (2, 1),
+        (17, 5),
+        (5, 17),
+        (97, 67),
+        (257, 35),
+        (130, 128),
+        (129, 290),
+    ] {
+        let zero = Mat::zeros(m, n);
+        let dense = Mat::from_fn_row_major(m, n, |i, j| {
+            let x = ((i * 211 + j * 37 + i * j * 11) % 1013) as f64 / 4096.0;
+            if i == j { x + 4.0 } else { x }
+        });
+        let rank_one = Mat::from_fn(m, n, |i, j| (((i % 7) + 1) * ((j % 3) + 1)) as f64);
+        let mut ws_qr = Workspace::new();
+        let mut ws_svd = Workspace::new();
+        ColPivQr::factor_into(zero.as_ref(), None, Par::Seq, &mut qr, &mut ws_qr).unwrap();
+        ThinSvd::factor_thin_into(zero.as_ref(), Par::Seq, &mut svd, &mut ws_svd).unwrap();
+        for panel in [&dense, &rank_one, &zero] {
+            let before = snapshot();
+            let a = panel.as_ref();
+            let q =
+                ColPivQr::factor_equilibrated_into(a, None, Par::Seq, &mut qr, &mut ws_qr).unwrap();
+            assert_eq!(snapshot(), before, "equilibrated QR {m}x{n}");
+            assert!(q.rank() <= m.min(n));
+            let q = ColPivQr::factor_into(a, None, Par::Seq, &mut qr, &mut ws_qr).unwrap();
+            assert_eq!(snapshot(), before, "QR {m}x{n}");
+            assert!(q.rank() <= m.min(n));
+            let f = ThinSvd::factor_thin_into(a, Par::Seq, &mut svd, &mut ws_svd).unwrap();
+            assert_eq!(snapshot(), before, "SVD {m}x{n}");
+            assert!(f.singular_values().iter().all(|v| v.is_finite()));
+        }
+    }
 
     // 1. A shared matrix size large enough for multiple Cholesky and LU panels.
     let n_blk = 103;

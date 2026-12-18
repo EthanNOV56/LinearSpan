@@ -1,0 +1,455 @@
+//! Shifted secular equation and Gu–Eisenstat weight reconstruction.
+use crate::scale_by_pow2_exp;
+use linearspan_core::{Error, Par, Result, l2_norm};
+
+/// Maximum safeguarded rational secular iterations per singular value before failing closed.
+const MAX_SECULAR_ITERS: usize = 120;
+
+/// Binary-exponent renormalization bounds (`2^-256` / `2^256`) keeping Gu–Eisenstat product
+/// mantissas clear of IEEE-754 overflow and gradual underflow.
+const PROD_RENORM_LO: f64 = crate::pow2_f64(-256);
+const PROD_RENORM_HI: f64 = crate::pow2_f64(256);
+
+/// Shifted secular singular-value root $\hat{\sigma}_j = \delta_{\text{origin\_idx}} + \tau_j > 0$
+/// preserving full 53-bit relative accuracy on $(\hat{\sigma}_j - \delta_i)(\hat{\sigma}_j + \delta_i)$.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SvdSecularRoot {
+    origin_idx: usize,
+    tau: f64,
+    pub(super) sigma: f64,
+}
+
+impl SvdSecularRoot {
+    /// Evaluate $\hat{\sigma}_j^2 - \delta_i^2 = (\hat{\sigma}_j - \delta_i)(\hat{\sigma}_j + \delta_i)$
+    /// without squaring or catastrophic cancellation.
+    #[inline]
+    pub(super) fn diff_sq_from_pole(self, poles: &[f64], i: usize) -> f64 {
+        let diff = (poles[self.origin_idx] - poles[i]) + self.tau;
+        let sum = self.sigma + poles[i];
+        diff * sum
+    }
+}
+
+/// Evaluate the shifted SVD secular function
+/// $f(\tau) = \rho^{-1} + \sum_{i=0}^{m-1} \frac{w_i^2}{(\delta_i - \sigma)(\delta_i + \sigma)}$
+/// at $\sigma = \delta_{\text{orig}} + \tau > 0$, together with squared-coordinate split
+/// derivatives $(\psi', \phi')$ and floating-point stopping floor `err_f`.
+#[inline]
+fn eval_svd_secular_shifted(
+    poles: &[f64],
+    shifted_poles: &[f64],
+    w: &[f64],
+    rho_inv: f64,
+    orig_pole: f64,
+    j: usize,
+    tau: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let sigma = orig_pole + tau;
+    let mut psi = 0.0_f64;
+    let mut dpsi = 0.0_f64;
+    for i in 0..=j {
+        let d_minus = shifted_poles[i] - tau;
+        let d_plus = poles[i] + sigma;
+        let di_sq = d_minus * d_plus;
+        let w2 = w[i] * w[i];
+        let term = w2 / di_sq;
+        psi += term;
+        dpsi += term / di_sq;
+    }
+
+    let mut phi = 0.0_f64;
+    let mut dphi = 0.0_f64;
+    for i in (j + 1)..poles.len() {
+        let d_minus = shifted_poles[i] - tau;
+        let d_plus = poles[i] + sigma;
+        let di_sq = d_minus * d_plus;
+        let w2 = w[i] * w[i];
+        let term = w2 / di_sq;
+        phi += term;
+        dphi += term / di_sq;
+    }
+
+    let pos = rho_inv + phi;
+    let f = pos + psi;
+    let df_dtau = 2.0 * sigma * (dpsi + dphi);
+    let err_f = f64::EPSILON * (8.0 * (pos - psi) + tau.abs() * df_dtau);
+    (f, psi, phi, dpsi, dphi, err_f)
+}
+
+/// Two-pole Borges–Gragg rational step $\delta x \in (D_j, D_{j+1})$ in squared coordinates
+/// ($0 \le j < m - 1$, where $D_j = \delta_j^2 - \sigma^2 < 0 < \delta_{j+1}^2 - \sigma^2 = D_{j+1}$).
+#[inline]
+fn interior_rational_step_sq(f: f64, dpsi: f64, dphi: f64, dj_sq: f64, dj1_sq: f64) -> f64 {
+    let prod = dj_sq * dj1_sq;
+    let b = f * prod;
+    let a = (dj_sq + dj1_sq).mul_add(f, -prod * (dpsi + dphi));
+    let c = f - dj_sq.mul_add(dpsi, dj1_sq * dphi);
+    let disc = (a * a - 4.0 * b * c).max(0.0).sqrt();
+
+    if a >= 0.0 {
+        let denom = a + disc;
+        if denom == 0.0 { 0.0 } else { (2.0 * b) / denom }
+    } else if c != 0.0 {
+        (a - disc) / (2.0 * c)
+    } else {
+        -f / (dpsi + dphi)
+    }
+}
+
+/// Exact-pole + linear Bunch–Nielsen–Sorensen rational step $\delta x \in (D_{m-1}, +\infty)$
+/// for the exterior singular value $j = m - 1$ ($m \ge 2$, where $D_{m-1} = \delta_{m-1}^2 - \sigma^2 < 0$).
+#[inline]
+fn exterior_rational_step_sq(f: f64, dpsi_total: f64, w_last: f64, dr_sq: f64) -> f64 {
+    let w2_last = w_last * w_last;
+    let dpsi_last = w2_last / (dr_sq * dr_sq);
+    let h1 = (dpsi_total - dpsi_last).max(0.0);
+    if h1 == 0.0 {
+        let c1 = f - dr_sq * dpsi_total;
+        return if c1 > 0.0 {
+            (f * dr_sq) / c1
+        } else {
+            -f / dpsi_total
+        };
+    }
+
+    let h0 = f - w2_last / dr_sq;
+    let b_ext = h0 - h1 * dr_sq;
+    let c_ext = f * dr_sq;
+    let disc = (b_ext * b_ext - 4.0 * h1 * c_ext).max(0.0).sqrt();
+
+    if b_ext >= 0.0 {
+        let denom = b_ext + disc;
+        if denom == 0.0 {
+            0.0
+        } else {
+            (-2.0 * c_ext) / denom
+        }
+    } else {
+        (-b_ext + disc) / (2.0 * h1)
+    }
+}
+
+/// Cancellation-free conversion from a squared-coordinate step $\delta x = (\sigma + \delta\tau)^2 - \sigma^2$
+/// to the linear singular-value offset step $\delta\tau$.
+#[inline]
+fn dx_to_dtau(sigma: f64, dx: f64) -> f64 {
+    let denom = sigma + (sigma * sigma + dx).max(0.0).sqrt();
+    if denom == 0.0 { 0.0 } else { dx / denom }
+}
+
+/// Safeguarded midpoint between `tau_lo` and `tau_hi` (`tau_lo < tau_hi`, same non-zero sign).
+#[inline]
+fn safeguarded_bisect(tau_lo: f64, tau_hi: f64) -> f64 {
+    if tau_lo > 0.0 && tau_hi > 64.0 * tau_lo {
+        (tau_lo * tau_hi).sqrt()
+    } else if tau_hi < 0.0 && tau_lo < 64.0 * tau_hi {
+        -((tau_lo * tau_hi).sqrt())
+    } else {
+        0.5 * (tau_lo + tau_hi)
+    }
+}
+
+/// Solve the $j$-th root ($0 \le j < m$) of $1 + \rho \sum_{i=0}^{m-1} \frac{w_i^2}{\delta_i^2 - \sigma^2} = 0$
+/// (`LAPACK dlasd4`), where $0 \le \delta_0 < \delta_1 < \dots < \delta_{m-1}$, `rho > 0`, and $\|w\|_2 = 1$.
+fn solve_secular_dlasd4(
+    poles: &[f64],
+    w: &[f64],
+    sqrt_rho: f64,
+    j: usize,
+    shifted_poles: &mut [f64],
+) -> Result<SvdSecularRoot> {
+    let m = poles.len();
+    let rho = sqrt_rho * sqrt_rho;
+    if m == 1 {
+        let sigma = l2_norm(&[poles[0], sqrt_rho]);
+        let tau = if sigma + poles[0] == 0.0 {
+            0.0
+        } else {
+            rho / (sigma + poles[0])
+        };
+        return Ok(SvdSecularRoot {
+            origin_idx: 0,
+            tau,
+            sigma: poles[0] + tau,
+        });
+    }
+
+    let rho_inv = 1.0 / rho;
+    let (origin_idx, mut tau_lo, mut tau_hi, mut tau) = if j + 1 < m {
+        let dj = poles[j];
+        let dj1 = poles[j + 1];
+        let h = dj1 - dj;
+        for i in 0..m {
+            shifted_poles[i] = poles[i] - dj;
+        }
+        let tau_mid = 0.5 * h;
+        let (f_mid, psi_mid, phi_mid, dpsi_mid, dphi_mid, err_mid) =
+            eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, dj, j, tau_mid);
+        if f_mid.abs() <= err_mid {
+            return Ok(SvdSecularRoot {
+                origin_idx: j,
+                tau: tau_mid,
+                sigma: dj + tau_mid,
+            });
+        }
+
+        let sigma_mid = dj + tau_mid;
+        if f_mid > 0.0 {
+            let hi = tau_mid;
+            let pos_mid = rho_inv + phi_mid;
+            let dx_lo = 0.5 * (w[j] * w[j]) / pos_mid;
+            let lo = (dx_lo / (dj + (dj * dj + dx_lo).sqrt()))
+                .min(0.5 * hi)
+                .max(f64::MIN_POSITIVE);
+            let dj_sq = (-tau_mid) * (dj + sigma_mid);
+            let dj1_sq = (h - tau_mid) * (dj1 + sigma_mid);
+            let dx = interior_rational_step_sq(f_mid, dpsi_mid, dphi_mid, dj_sq, dj1_sq);
+            let cand = tau_mid + dx_to_dtau(sigma_mid, dx);
+            let init = if cand > lo && cand < hi {
+                cand
+            } else {
+                safeguarded_bisect(lo, hi)
+            };
+            (j, lo, hi, init)
+        } else {
+            let orig = j + 1;
+            for i in 0..m {
+                shifted_poles[i] = poles[i] - dj1;
+            }
+            let lo = -0.5 * h;
+            let abs_psi = (-psi_mid).max(rho_inv);
+            let dx_hi = 0.5 * (w[orig] * w[orig]) / abs_psi;
+            let hi = (-(dx_hi / (2.0 * dj1)))
+                .max(0.5 * lo)
+                .min(-f64::MIN_POSITIVE);
+            let dj_sq = (-0.5 * h) * (dj + sigma_mid);
+            let dj1_sq = (0.5 * h) * (dj1 + sigma_mid);
+            let dx = interior_rational_step_sq(f_mid, dpsi_mid, dphi_mid, dj_sq, dj1_sq);
+            let cand = lo + dx_to_dtau(sigma_mid, dx);
+            let init = if cand > lo && cand < hi {
+                cand
+            } else {
+                safeguarded_bisect(lo, hi)
+            };
+            (orig, lo, hi, init)
+        }
+    } else {
+        let orig = m - 1;
+        let dm1 = poles[orig];
+        for i in 0..m {
+            shifted_poles[i] = poles[i] - dm1;
+        }
+        let dx_upper = rho * (1.0 + 16.0 * f64::EPSILON);
+        let upper = dx_upper / (dm1 + (dm1 * dm1 + dx_upper).sqrt());
+        let tau_mid = 0.5 * upper;
+        let (f_mid, _psi_mid, _phi_mid, dpsi_mid, _dphi_mid, err_mid) =
+            eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, dm1, orig, tau_mid);
+        if f_mid.abs() <= err_mid {
+            return Ok(SvdSecularRoot {
+                origin_idx: orig,
+                tau: tau_mid,
+                sigma: dm1 + tau_mid,
+            });
+        }
+
+        let (lo, hi) = if f_mid > 0.0 {
+            let hi = tau_mid;
+            let dx_lo = 0.5 * rho * (w[orig] * w[orig]);
+            let lo = (dx_lo / (dm1 + (dm1 * dm1 + dx_lo).sqrt()))
+                .min(0.5 * hi)
+                .max(f64::MIN_POSITIVE);
+            (lo, hi)
+        } else {
+            (tau_mid, upper)
+        };
+        let sigma_mid = dm1 + tau_mid;
+        let dr_sq = (-tau_mid) * (dm1 + sigma_mid);
+        let dx = exterior_rational_step_sq(f_mid, dpsi_mid, w[orig], dr_sq);
+        let cand = tau_mid + dx_to_dtau(sigma_mid, dx);
+        let init = if cand > lo && cand < hi {
+            cand
+        } else {
+            safeguarded_bisect(lo, hi)
+        };
+        (orig, lo, hi, init)
+    };
+
+    let orig_pole = poles[origin_idx];
+    let mut prev_abs_f = f64::INFINITY;
+    let mut slow_steps = 0_u32;
+
+    for _iter in 0..MAX_SECULAR_ITERS {
+        let (f, _psi, _phi, dpsi, dphi, err_f) =
+            eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, orig_pole, j, tau);
+
+        if f < 0.0 {
+            tau_lo = tau_lo.max(tau);
+        } else if f > 0.0 {
+            tau_hi = tau_hi.min(tau);
+        } else {
+            return Ok(SvdSecularRoot {
+                origin_idx,
+                tau,
+                sigma: orig_pole + tau,
+            });
+        }
+
+        let scale_tau = tau_lo.abs().max(tau_hi.abs());
+        if f.abs() <= err_f || (tau_hi - tau_lo) <= 2.0 * f64::EPSILON * scale_tau {
+            return Ok(SvdSecularRoot {
+                origin_idx,
+                tau,
+                sigma: orig_pole + tau,
+            });
+        }
+
+        if f.abs() > 0.5 * prev_abs_f {
+            slow_steps += 1;
+        } else {
+            slow_steps = 0;
+        }
+        prev_abs_f = f.abs();
+
+        let sigma = orig_pole + tau;
+        let dx = if j + 1 < m {
+            let dj_sq = (shifted_poles[j] - tau) * (poles[j] + sigma);
+            let dj1_sq = (shifted_poles[j + 1] - tau) * (poles[j + 1] + sigma);
+            interior_rational_step_sq(f, dpsi, dphi, dj_sq, dj1_sq)
+        } else {
+            let dr_sq = (shifted_poles[m - 1] - tau) * (poles[m - 1] + sigma);
+            exterior_rational_step_sq(f, dpsi, w[m - 1], dr_sq)
+        };
+
+        let cand = tau + dx_to_dtau(sigma, dx);
+        tau = if slow_steps < 2 && cand > tau_lo && cand < tau_hi {
+            cand
+        } else {
+            slow_steps = 0;
+            safeguarded_bisect(tau_lo, tau_hi)
+        };
+    }
+
+    Err(Error::ConvergenceFailure {
+        algorithm: "bidiag_svd_dc::dlasd4".to_owned(),
+        iterations: MAX_SECULAR_ITERS,
+        detail: format!(
+            "SVD secular root j={j}/{m} failed to converge in bracket [{tau_lo:.3e}, {tau_hi:.3e}]"
+        ),
+    })
+}
+
+/// Recompute the exact Gu–Eisenstat (1995) Löwner vector $\hat{z} \in \mathbb{R}^m$ for
+/// $1 + \sum_{i=0}^{m-1} \frac{\hat{z}_i^2}{\delta_i^2 - \hat{\sigma}_j^2} = 0$:
+///
+/// $$\hat{z}_i = \operatorname{copysign}\!\left(
+/// \sqrt{ (\hat{\sigma}_{m-1}^2 - \delta_i^2)
+///        \prod_{r=0}^{i-1} \frac{\delta_i^2 - \hat{\sigma}_r^2}{\delta_i^2 - \delta_r^2}
+///        \prod_{r=i}^{m-2} \frac{\hat{\sigma}_r^2 - \delta_i^2}{\delta_{r+1}^2 - \delta_i^2} },\; z_i
+/// \right)$$
+///
+/// evaluating every difference of squares in factored $(a - b)(a + b)$ shifted form with an
+/// integer binary-exponent accumulator so no intermediate product ever overflows or underflows.
+fn reconstruct_gu_eisenstat_svd_z(
+    poles: &[f64],
+    orig_z: &[f64],
+    roots: &[SvdSecularRoot],
+    z_hat: &mut [f64],
+    par: Par,
+) -> Result<()> {
+    let m = poles.len();
+    crate::spectral::parallel_segments(par, z_hat, 192, |start, values| {
+        for (local, slot) in values.iter_mut().enumerate() {
+            let i = start + local;
+            let di = poles[i];
+            let mut mant = roots[m - 1].diff_sq_from_pole(poles, i);
+            let mut exp_acc = 0_i64;
+
+            for (r, &root_r) in roots.iter().enumerate().take(i) {
+                let num = -root_r.diff_sq_from_pole(poles, i);
+                let den = (di - poles[r]) * (di + poles[r]);
+                mant *= num / den;
+                if mant > 0.0 && mant < PROD_RENORM_LO {
+                    mant = scale_by_pow2_exp(mant, 256);
+                    exp_acc -= 256;
+                } else if mant > PROD_RENORM_HI {
+                    mant = scale_by_pow2_exp(mant, -256);
+                    exp_acc += 256;
+                }
+            }
+
+            for r in i..(m - 1) {
+                let num = roots[r].diff_sq_from_pole(poles, i);
+                let den = (poles[r + 1] - di) * (poles[r + 1] + di);
+                mant *= num / den;
+                if mant > 0.0 && mant < PROD_RENORM_LO {
+                    mant = scale_by_pow2_exp(mant, 256);
+                    exp_acc -= 256;
+                } else if mant > PROD_RENORM_HI {
+                    mant = scale_by_pow2_exp(mant, -256);
+                    exp_acc += 256;
+                }
+            }
+
+            let mag = if mant <= 0.0 {
+                0.0
+            } else {
+                let half_exp = exp_acc.div_euclid(2);
+                let odd_scale = if exp_acc.rem_euclid(2) == 1 {
+                    core::f64::consts::SQRT_2
+                } else {
+                    1.0
+                };
+                scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
+            };
+            *slot = mag.copysign(orig_z[i]);
+        }
+        Ok(())
+    })
+}
+
+/// Solve all secular roots on `poles` (`len == m >= 1`) with raw weights `z_sec` (`len == m`) and
+/// reconstruct Gu–Eisenstat weights `z_hat` (`len == m`).
+pub(super) fn solve_and_reconstruct_svd_secular(
+    poles: &[f64],
+    z_sec: &[f64],
+    roots_out: &mut Vec<SvdSecularRoot>,
+    par: Par,
+    z_hat_out: &mut [f64],
+    shifted_storage: &mut [f64],
+    w: &mut Vec<f64>,
+) -> Result<()> {
+    let m = poles.len();
+    let z_norm = l2_norm(z_sec);
+    if z_norm == 0.0 || !z_norm.is_finite() {
+        return Err(Error::NumericalInstability {
+            detail: "bidiag_svd_dc secular weight vector norm underflowed".to_owned(),
+        });
+    }
+    w.clear();
+    for &zv in z_sec {
+        w.push(zv / z_norm);
+    }
+    roots_out.resize(
+        m,
+        SvdSecularRoot {
+            origin_idx: 0,
+            tau: 0.0,
+            sigma: 0.0,
+        },
+    );
+    crate::spectral::secular_columns(
+        par,
+        m,
+        roots_out,
+        &mut [],
+        shifted_storage,
+        |start, slice, _, scratch| {
+            let shifted_poles = &mut scratch[..m];
+            for (local, slot) in slice.iter_mut().enumerate() {
+                *slot = solve_secular_dlasd4(poles, w, z_norm, start + local, shifted_poles)?;
+            }
+            Ok(())
+        },
+    )?;
+    reconstruct_gu_eisenstat_svd_z(poles, z_sec, roots_out, z_hat_out, par)
+}

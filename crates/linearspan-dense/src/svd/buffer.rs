@@ -1,0 +1,356 @@
+//! Thin SVD storage and dispatch. All work is oriented tall, including wide inputs.
+use linearspan_blas::{blas3::gemm_workspace_bytes, block_householder_workspace_bytes};
+use linearspan_core::{
+    Error, Mat, MatRef, Par, Result, Workspace, auto_factor_par, validate_finite_mat_named,
+};
+
+use super::bidiag::{
+    BIDIAG_NB, PanelScratch, SVD_QR_NB, accumulate_bidiag_uv, apply_qr_prereduce_q,
+    bidiag_reduce_in_place, blocked_qr_prereduce,
+};
+use super::{
+    SVD_DC_THRESHOLD, ThinSvd, bidiag_svd_dc, bidiag_svd_qr, dc::DcScratch, should_qr_prereduce,
+};
+use crate::{
+    centered_spectrum_shift, ilog2_floor_pos,
+    reuse::{resize, resize_mat},
+    scale_by_pow2_exp,
+    spectral::{WyScratch, merge_bytes, parallel_wy},
+};
+
+/// Reusable output and scratch for [`ThinSvd::factor_thin_into`], for repeated
+/// weighted designs in alfa.rs `pure_portfolios::solve_weights`.
+pub struct ThinSvdBuffer {
+    pub(super) factor: ThinSvd,
+    scratch: Scratch,
+}
+
+impl Default for ThinSvdBuffer {
+    fn default() -> Self {
+        Self {
+            factor: ThinSvd {
+                u: Mat::default(),
+                v: Mat::default(),
+                s: Vec::new(),
+                nrows: 0,
+                ncols: 0,
+            },
+            scratch: Scratch::default(),
+        }
+    }
+}
+
+impl core::fmt::Debug for ThinSvdBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ThinSvdBuffer").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct Scratch {
+    work: Mat<f64>,
+    t: Mat<f64>,
+    r: Mat<f64>,
+    e: Vec<f64>,
+    tau_u: Vec<f64>,
+    tau_v: Vec<f64>,
+    panel: PanelScratch,
+    dc: DcScratch,
+    wy: WyScratch,
+}
+
+impl Scratch {
+    // Reserve the largest of the sequential phases. The hot path and the zero
+    // warmup use the same reduction dimensions and inner parallelism policy.
+    fn prepare(&mut self, m: usize, n: usize, par: Par, ws: &mut Workspace) -> Result<Par> {
+        resize_mat(&mut self.work, m, n)?;
+        resize(&mut self.e, n - 1, 0.0)?;
+        resize(&mut self.tau_u, n, 0.0)?;
+        resize(&mut self.tau_v, n.saturating_sub(2), 0.0)?;
+        let mut bytes = 0;
+        let (rows, inner) = if should_qr_prereduce(m, n) {
+            let nb = n.min(SVD_QR_NB);
+            resize_mat(&mut self.t, nb, n)?;
+            resize_mat(&mut self.r, n, n)?;
+            bytes = block_householder_workspace_bytes(m, nb, n, par)?;
+            (
+                n,
+                match par {
+                    Par::Seq | Par::Threads(0 | 1) => Par::Seq,
+                    Par::Auto => auto_factor_par(n, n),
+                    Par::Threads(t) => Par::Threads(t),
+                },
+            )
+        } else {
+            (m, par)
+        };
+        self.panel.prepare(rows, n)?;
+        if n >= BIDIAG_NB + 2 {
+            bytes = bytes.max(gemm_workspace_bytes(
+                rows - BIDIAG_NB,
+                n - BIDIAG_NB,
+                BIDIAG_NB,
+                inner,
+            )?);
+        }
+        if n >= SVD_DC_THRESHOLD {
+            self.dc.prepare(n)?;
+            bytes = bytes.max(merge_bytes(n, n, 2, inner)?);
+        }
+        if n >= SVD_DC_THRESHOLD && parallel_wy(n, inner) {
+            self.wy.prepare(rows, n, BIDIAG_NB, inner)?;
+            bytes = bytes.max(Workspace::bytes_for::<f64>(BIDIAG_NB * n)?);
+        } else {
+            bytes = bytes.max(block_householder_workspace_bytes(
+                rows,
+                n.min(BIDIAG_NB),
+                n,
+                inner,
+            )?);
+        }
+        ws.preallocate(bytes)?;
+        Ok(inner)
+    }
+
+    fn factor(&mut self, f: &mut ThinSvd, par: Par, inner: Par, ws: &mut Workspace) -> Result<()> {
+        let (m, n) = self.work.as_ref().shape();
+        let (mut u, mut v) = if f.nrows >= f.ncols {
+            (f.u.as_mut(), f.v.as_mut())
+        } else {
+            (f.v.as_mut(), f.u.as_mut())
+        };
+        let qr = should_qr_prereduce(m, n);
+        let work = if qr {
+            blocked_qr_prereduce(
+                self.work.as_mut(),
+                self.t.as_mut(),
+                &mut self.tau_u,
+                self.r.as_mut(),
+                par,
+                ws,
+            )?;
+            &mut self.r
+        } else {
+            &mut self.work
+        };
+        bidiag_reduce_in_place(
+            work.as_mut(),
+            &mut f.s,
+            &mut self.e,
+            &mut self.tau_u,
+            &mut self.tau_v,
+            inner,
+            ws,
+            &mut self.panel,
+        )?;
+        let reduced = n >= SVD_DC_THRESHOLD;
+        let mut left = u.reborrow_mut().subrows_mut(0, work.nrows())?;
+        if reduced {
+            bidiag_svd_dc(
+                &mut f.s,
+                &mut self.e,
+                left.reborrow_mut(),
+                v.reborrow_mut().transpose_mut(),
+                inner,
+                ws,
+                &mut self.dc,
+            )?;
+        }
+        accumulate_bidiag_uv(
+            work.as_ref(),
+            &self.tau_u,
+            &self.tau_v,
+            left.reborrow_mut(),
+            v.reborrow_mut(),
+            reduced,
+            inner,
+            ws,
+            &mut self.wy,
+        )?;
+        if !reduced {
+            bidiag_svd_qr(&mut f.s, &mut self.e, left, v.transpose_mut())?;
+        }
+        if qr {
+            apply_qr_prereduce_q(self.work.as_ref(), self.t.as_ref(), u, par, ws)?;
+        }
+        Ok(())
+    }
+}
+
+impl ThinSvdBuffer {
+    pub(super) fn compute(
+        &mut self,
+        a: MatRef<'_, f64>,
+        par: Par,
+        ws: &mut Workspace,
+        reuse: bool,
+    ) -> Result<()> {
+        let (m, n) = a.shape();
+        if a.is_empty() {
+            return Err(Error::InvalidInput {
+                detail: format!("ThinSvd::factor_thin: matrix must be non-empty, got {m}x{n}"),
+            });
+        }
+        validate_finite_mat_named("a", a)?;
+        let k = m.min(n);
+        let f = &mut self.factor;
+        resize_mat(&mut f.u, m, k)?;
+        resize_mat(&mut f.v, n, k)?;
+        resize(&mut f.s, k, 0.0)?;
+        f.nrows = m;
+        f.ncols = n;
+        if m == 1 && n == 1 {
+            let val = a[(0, 0)];
+            f.u[(0, 0)] = if val < 0.0 { -1.0 } else { 1.0 };
+            f.v[(0, 0)] = 1.0;
+            f.s[0] = val.abs();
+            return Ok(());
+        }
+        let tall = if m >= n { a } else { a.transpose() };
+        let mut min_exp = i32::MAX;
+        let mut max_exp = i32::MIN;
+        for j in 0..k {
+            for i in 0..tall.nrows() {
+                let av = tall[(i, j)].abs();
+                if av > 0.0 {
+                    let exp = ilog2_floor_pos(av);
+                    min_exp = min_exp.min(exp);
+                    max_exp = max_exp.max(exp);
+                }
+            }
+        }
+        let zero = max_exp == i32::MIN;
+        if zero {
+            f.u.as_mut().fill(0.0);
+            f.v.as_mut().fill(0.0);
+            f.s.fill(0.0);
+            for i in 0..k {
+                f.u[(i, i)] = 1.0;
+                f.v[(i, i)] = 1.0;
+            }
+            if reuse {
+                self.scratch.prepare(tall.nrows(), k, par, ws)?;
+            }
+            return Ok(());
+        }
+        let scratch = &mut self.scratch;
+        let inner = scratch.prepare(tall.nrows(), k, par, ws)?;
+        let shift = centered_spectrum_shift(min_exp, max_exp);
+        for j in 0..k {
+            for i in 0..tall.nrows() {
+                scratch.work[(i, j)] = scale_by_pow2_exp(tall[(i, j)], shift);
+            }
+        }
+        scratch.factor(f, par, inner, ws)?;
+        let mut lost_mode = false;
+        if shift != 0 {
+            for sv in &mut f.s {
+                let unscaled = scale_by_pow2_exp(*sv, -shift);
+                if !unscaled.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "ThinSvd::factor_thin singular value overflowed finite f64 range"
+                            .to_owned(),
+                    });
+                }
+                lost_mode |= *sv != 0.0 && unscaled == 0.0;
+                *sv = if unscaled == 0.0 { 0.0 } else { unscaled };
+            }
+        }
+        if lost_mode {
+            // Reflectors are no longer needed. The tall copy contains at least k² entries.
+            let basis =
+                scratch
+                    .work
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "ThinSvd requires column-major scratch".to_owned(),
+                    })?;
+            let retained = f.s.iter().filter(|&&v| v != 0.0).count();
+            crate::spectral_rank::check_rank(
+                a,
+                false,
+                retained,
+                &mut basis[..k * k],
+                &mut scratch.tau_u,
+            )?;
+        }
+        validate_finite_mat_named("u", f.u.as_ref()).map_err(|_| Error::NumericalInstability {
+            detail: "ThinSvd::factor_thin produced non-finite U entries".to_owned(),
+        })?;
+        validate_finite_mat_named("v", f.v.as_ref()).map_err(|_| Error::NumericalInstability {
+            detail: "ThinSvd::factor_thin produced non-finite V entries".to_owned(),
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ThinSvd, ThinSvdBuffer};
+    use linearspan_core::{Error, Mat, MatRef, Par, Workspace};
+
+    fn compare(a: MatRef<'_, f64>, par: Par, out: &mut ThinSvdBuffer, ws: &mut Workspace) {
+        let expected = ThinSvd::factor_thin_with_par(a, par).unwrap();
+        let got = ThinSvd::factor_thin_into(a, par, out, ws).unwrap();
+        assert_eq!((got.nrows(), got.ncols()), a.shape());
+        for (x, y) in [(got.u(), expected.u()), (got.v(), expected.v())] {
+            assert_eq!(x.shape(), y.shape());
+            for j in 0..x.ncols() {
+                for i in 0..x.nrows() {
+                    assert_eq!(x[(i, j)].to_bits(), y[(i, j)].to_bits());
+                }
+            }
+        }
+        for (x, y) in got.singular_values().iter().zip(expected.singular_values()) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+
+    #[test]
+    fn reusable_bases_survive_layout_rank_and_dispatch_changes() {
+        let mut out = ThinSvdBuffer::default();
+        for (m, n, par) in [
+            (1, 1, Par::Seq),
+            (38, 61, Par::Auto),
+            (204, 128, Par::Seq),
+            (128, 205, Par::Threads(2)),
+        ] {
+            let mut ws = Workspace::new();
+            let zero = Mat::zeros(m, n);
+            compare(zero.as_ref(), par, &mut out, &mut ws);
+            let capacity = ws.capacity_bytes();
+            let padded = Mat::from_fn_row_major(m + 2, n + 3, |i, j| {
+                (((i * 971 + j * 37 + i * j * 11) % 1009) as f64 - 504.0) / 509.
+            });
+            let a = padded.as_ref().submatrix(1, 1, m, n).unwrap();
+            compare(a, par, &mut out, &mut ws);
+            let split = Mat::from_fn(m, n, |i, j| if i == j && i % 3 != 0 { 1.0 } else { 0.0 });
+            compare(split.as_ref(), par, &mut out, &mut ws);
+            compare(a, par, &mut out, &mut ws);
+            compare(zero.as_ref(), par, &mut out, &mut ws);
+            assert_eq!(capacity, ws.capacity_bytes());
+        }
+    }
+
+    #[test]
+    fn retry_after_invalid_input_overflow_and_unrepresentable_mode() {
+        let mut out = ThinSvdBuffer::default();
+        let mut ws = Workspace::new();
+        let valid = Mat::identity(2, 3);
+        for values in [
+            [f64::NAN; 6],
+            [f64::MAX; 6],
+            [2.0, 1.0, 0.0, 1.0, 1.0, 0.0].map(|x| x * f64::from_bits(1)),
+        ] {
+            let a = Mat::from_row_major_slice(&values, 2, 3).unwrap();
+            let err =
+                ThinSvd::factor_thin_into(a.as_ref(), Par::Seq, &mut out, &mut ws).unwrap_err();
+            if values[0].is_nan() {
+                assert!(matches!(err, Error::NonFiniteInput { .. }));
+            } else {
+                assert!(matches!(err, Error::NumericalInstability { .. }));
+            }
+            compare(valid.as_ref(), Par::Seq, &mut out, &mut ws);
+        }
+    }
+}

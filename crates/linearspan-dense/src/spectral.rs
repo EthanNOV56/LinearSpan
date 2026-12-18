@@ -1,25 +1,20 @@
 //! Scratch storage and disjoint work shared by the two dense spectral factorizations.
 
 use linearspan_blas::blas3::gemm_workspace_bytes;
-use linearspan_blas::{apply_block_householder_left_in_place, build_block_householder_t};
-use linearspan_core::{
-    Error, MatMut, MatRef, Par, Result, Workspace, execute_chunks, in_outer_rayon_worker,
+use linearspan_blas::{
+    apply_block_householder_left_in_place, block_householder_workspace_bytes,
+    build_block_householder_t,
 };
+use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace, execute_chunks};
 use std::sync::Mutex;
 
 const MAX_PARTS: usize = 8;
 
 fn parts(par: Par) -> usize {
-    if !cfg!(feature = "rayon")
-        || matches!(par, Par::Seq | Par::Threads(0 | 1))
-        || in_outer_rayon_worker()
-    {
-        return 1;
-    }
-    match par {
-        Par::Auto => MAX_PARTS,
-        Par::Threads(n) => n.clamp(1, MAX_PARTS),
-        Par::Seq => 1,
+    if cfg!(feature = "rayon") {
+        par.partition_budget().min(MAX_PARTS)
+    } else {
+        1
     }
 }
 
@@ -126,6 +121,18 @@ pub(crate) fn parallel_wy(n: usize, par: Par) -> bool {
 pub(crate) struct WyScratch([Workspace; MAX_PARTS]);
 
 impl WyScratch {
+    /// Allocate per-partition scratch on the caller's thread before
+    /// borrowing distinct slabs. Used even on a zero-input warmup.
+    pub(crate) fn prepare(&mut self, rows: usize, n: usize, nb: usize, par: Par) -> Result<usize> {
+        let nworkers = parts(par).min(n.div_ceil(64)).max(1);
+        let width = n.div_ceil(nworkers);
+        let capacity = block_householder_workspace_bytes(rows, nb.min(rows), width, Par::Seq)?;
+        for worker in &mut self.0[..nworkers] {
+            worker.preallocate(capacity)?;
+        }
+        Ok(nworkers)
+    }
+
     /// Apply a sequence of compact-WY blocks to a dense reduced basis. All worker
     /// slabs share the same precomputed triangular factors, and each worker walks
     /// every block of its own columns before returning to the pool.
@@ -149,26 +156,11 @@ impl WyScratch {
             return Ok(());
         }
         let blocks = taus.len().div_ceil(nb);
-        let nworkers = parts(par).min(n.div_ceil(64));
+        let nworkers = self.prepare(rows, n, nb, par)?;
         let overflow = || Error::AllocationFailed {
             bytes: usize::MAX,
             align: 64,
         };
-        let width = n.div_ceil(nworkers);
-        let bytes = gemm_workspace_bytes(nb, width, rows, Par::Seq)?.max(gemm_workspace_bytes(
-            rows,
-            width,
-            nb,
-            Par::Seq,
-        )?);
-        let buffer = Workspace::bytes_for::<f64>(nb.checked_mul(width).ok_or_else(overflow)?)?;
-        let capacity = buffer
-            .checked_mul(2)
-            .and_then(|bytes2| bytes2.checked_add(bytes))
-            .ok_or_else(overflow)?;
-        for worker in &mut self.0[..nworkers] {
-            worker.preallocate(capacity)?;
-        }
         let (buf, _) = ws.try_alloc::<f64>(nb.checked_mul(taus.len()).ok_or_else(overflow)?)?;
         let mut triangular = MatMut::from_col_major_slice_mut(buf, nb, taus.len())?;
         for idx in 0..blocks {
@@ -282,7 +274,15 @@ mod tests {
                 let mut e = vec![0.5; m - 1];
                 let mut q = Mat::zeros(m, m);
                 if sides == 1 {
-                    tridiag_eig_dc(&mut d, &mut e, q.as_mut(), par, &mut ws).unwrap();
+                    tridiag_eig_dc(
+                        &mut d,
+                        &mut e,
+                        q.as_mut(),
+                        par,
+                        &mut ws,
+                        &mut Default::default(),
+                    )
+                    .unwrap();
                 } else {
                     // Force an exact null direction at the top-level split.
                     d[m / 2] = 0.0;
@@ -294,6 +294,7 @@ mod tests {
                         v.as_mut().transpose_mut(),
                         par,
                         &mut ws,
+                        &mut Default::default(),
                     )
                     .unwrap();
                     assert_eq!(d[m - 1], 0.0);

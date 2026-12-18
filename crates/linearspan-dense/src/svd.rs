@@ -17,7 +17,12 @@
 //!   subproblems of up to 32 entries) to `bidiag_svd_qr` and $\min(m, n) \ge 128$ to `bidiag_svd_dc`.
 
 mod bidiag;
+mod buffer;
 mod dc;
+#[cfg(test)]
+mod dc_tests;
+mod secular;
+pub use buffer::ThinSvdBuffer;
 mod qr_iter;
 
 pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
@@ -29,14 +34,7 @@ use linearspan_core::{
     auto_gemm_par, l2_norm, validate_finite_mat_named, validate_finite_slice_named,
 };
 
-use self::bidiag::{
-    SVD_QR_NB, accumulate_bidiag_uv, apply_qr_prereduce_q, bidiag_reduce_in_place,
-    blocked_qr_prereduce,
-};
-use crate::{
-    centered_rhs_shift, centered_spectrum_shift, exceeds_rel_threshold, ilog2_floor_pos,
-    scale_by_pow2_exp,
-};
+use crate::{centered_rhs_shift, exceeds_rel_threshold, ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Scale `v` by $2^{\text{exp}}$ for an arbitrary `i64` exponent without `i32` wraparound.
 #[inline]
@@ -112,101 +110,6 @@ fn rhs_col_shift(b: MatRef<'_, f64>, col: usize) -> i32 {
     }
 }
 
-/// Factor an already-equilibrated column-major tall-or-square matrix `work` ($m \times n$,
-/// $m \ge n \ge 1$) directly via Golub–Kahan bidiagonalization + Demmel–Kahan [`bidiag_svd_qr`],
-/// returning `(u, s, v)` where `u` is $m \times n$ and `v` is $n \times n$.
-fn factor_tall_bidiag_direct(
-    mut work: Mat<f64>,
-    par: Par,
-    ws: &mut Workspace,
-) -> Result<(Mat<f64>, Vec<f64>, Mat<f64>)> {
-    let m = work.nrows();
-    let n = work.ncols();
-
-    let mut d = vec![0.0_f64; n];
-    let mut e = vec![0.0_f64; n.saturating_sub(1)];
-    let mut tau_u = vec![0.0_f64; n];
-    let mut tau_v = vec![0.0_f64; n.saturating_sub(2)];
-
-    bidiag_reduce_in_place(
-        work.as_mut(),
-        &mut d,
-        &mut e,
-        &mut tau_u,
-        &mut tau_v,
-        par,
-        ws,
-    )?;
-
-    let mut u = Mat::<f64>::try_zeros(m, n)?;
-    let mut v = Mat::<f64>::try_zeros(n, n)?;
-    // On the D&C path, first solve B in its own basis. Applying both sets
-    // of reflectors directly to its singular vectors avoids two full GEMMs.
-    let reduced = n >= SVD_DC_THRESHOLD;
-    if reduced {
-        bidiag_svd_dc(
-            &mut d,
-            &mut e,
-            u.as_mut(),
-            v.as_mut().transpose_mut(),
-            par,
-            ws,
-        )?;
-    }
-    accumulate_bidiag_uv(
-        work.as_ref(),
-        &tau_u,
-        &tau_v,
-        u.as_mut(),
-        v.as_mut(),
-        reduced,
-        par,
-        ws,
-    )?;
-    if !reduced {
-        bidiag_svd_qr(&mut d, &mut e, u.as_mut(), v.as_mut().transpose_mut())?;
-    }
-    Ok((u, d, v))
-}
-
-/// Factor an already-equilibrated tall-or-square matrix `work` ($m \times n$, $m \ge n \ge 1$),
-/// dispatching to blocked compact-WY QR pre-reduction whenever $m \ge 1.6 n$.
-fn factor_tall_equilibrated(
-    mut work: Mat<f64>,
-    par: Par,
-    ws: &mut Workspace,
-) -> Result<(Mat<f64>, Vec<f64>, Mat<f64>)> {
-    let m = work.nrows();
-    let n = work.ncols();
-
-    if !should_qr_prereduce(m, n) {
-        return factor_tall_bidiag_direct(work, par, ws);
-    }
-
-    let t_rows = SVD_QR_NB.min(n);
-    let mut t_factors = Mat::<f64>::try_zeros(t_rows, n)?;
-    let mut taus = vec![0.0_f64; n];
-    let mut r_mat = Mat::<f64>::try_zeros(n, n)?;
-
-    blocked_qr_prereduce(
-        work.as_mut(),
-        t_factors.as_mut(),
-        &mut taus,
-        r_mat.as_mut(),
-        par,
-        ws,
-    )?;
-
-    let inner_par = match par {
-        Par::Seq | Par::Threads(0 | 1) => Par::Seq,
-        Par::Auto => auto_factor_par(n, n),
-        Par::Threads(t) => Par::Threads(t),
-    };
-    let (u_r, s, v) = factor_tall_bidiag_direct(r_mat, inner_par, ws)?;
-    let u = apply_qr_prereduce_q(work.as_ref(), t_factors.as_ref(), u_r.as_ref(), par, ws)?;
-    Ok((u, s, v))
-}
-
 /// Thin Singular Value Decomposition $A = U \Sigma V^\top$ of an $m \times n$ real matrix ($k = \min(m, n)$),
 /// with $U \in \mathbb{R}^{m \times k}$, $V \in \mathbb{R}^{n \times k}$, and non-negative singular
 /// values sorted in non-increasing order ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$).
@@ -239,128 +142,27 @@ impl ThinSvd {
     ///
     /// Same error conditions as [`Self::factor_thin`].
     pub fn factor_thin_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
-        if a.is_empty() {
-            return Err(Error::InvalidInput {
-                detail: format!(
-                    "ThinSvd::factor_thin: matrix must be non-empty, got {}x{}",
-                    a.nrows(),
-                    a.ncols()
-                ),
-            });
-        }
-        validate_finite_mat_named("a", a)?;
+        let mut out = ThinSvdBuffer::default();
+        out.compute(a, par, &mut Workspace::new(), false)?;
+        Ok(out.factor)
+    }
 
-        let m = a.nrows();
-        let n = a.ncols();
-        let k = m.min(n);
-
-        if m == 1 && n == 1 {
-            let val = a[(0, 0)];
-            let mut u = Mat::<f64>::try_zeros(1, 1)?;
-            let mut v = Mat::<f64>::try_zeros(1, 1)?;
-            u[(0, 0)] = if val < 0.0 { -1.0 } else { 1.0 };
-            v[(0, 0)] = 1.0;
-            let sv = val.abs();
-            return Ok(Self {
-                u,
-                v,
-                s: vec![if sv == 0.0 { 0.0 } else { sv }],
-                nrows: 1,
-                ncols: 1,
-            });
-        }
-
-        let mut max_abs = 0.0_f64;
-        let mut min_exp = i32::MAX;
-        let mut max_exp = i32::MIN;
-        for j in 0..n {
-            for i in 0..m {
-                let av = a[(i, j)].abs();
-                if av > 0.0 {
-                    max_abs = max_abs.max(av);
-                    let e = ilog2_floor_pos(av);
-                    min_exp = min_exp.min(e);
-                    max_exp = max_exp.max(e);
-                }
-            }
-        }
-
-        if max_abs == 0.0 {
-            let mut u = Mat::<f64>::try_zeros(m, k)?;
-            let mut v = Mat::<f64>::try_zeros(n, k)?;
-            for i in 0..k {
-                u[(i, i)] = 1.0;
-                v[(i, i)] = 1.0;
-            }
-            return Ok(Self {
-                u,
-                v,
-                s: vec![0.0; k],
-                nrows: m,
-                ncols: n,
-            });
-        }
-
-        let global_shift = centered_spectrum_shift(min_exp, max_exp);
-        let mut ws = if k >= SVD_DC_THRESHOLD {
-            Workspace::with_capacity_bytes(crate::spectral::merge_bytes(k, k, 2, par)?)?
-        } else {
-            Workspace::new()
-        };
-
-        let (u, mut s, v) = if m >= n {
-            let mut work = Mat::<f64>::try_zeros(m, n)?;
-            for j in 0..n {
-                for i in 0..m {
-                    work[(i, j)] = scale_by_pow2_exp(a[(i, j)], global_shift);
-                }
-            }
-            factor_tall_equilibrated(work, par, &mut ws)?
-        } else {
-            // Wide matrix (`m < n`): factor `B = A^T` (`n x m`, tall!) so `n >= 1.6 * m` hits the
-            // exact same blocked compact-WY QR pre-reduction, then swap `(U, V) = (V_B, U_B)`.
-            let mut work_t = Mat::<f64>::try_zeros(n, m)?;
-            for j in 0..n {
-                for i in 0..m {
-                    work_t[(j, i)] = scale_by_pow2_exp(a[(i, j)], global_shift);
-                }
-            }
-            let (u_b, s_b, v_b) = factor_tall_equilibrated(work_t, par, &mut ws)?;
-            (v_b, s_b, u_b)
-        };
-
-        let mut lost_mode = false;
-        if global_shift != 0 {
-            for sv in &mut s {
-                let unscaled = scale_by_pow2_exp(*sv, -global_shift);
-                if !unscaled.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "ThinSvd::factor_thin singular value overflowed finite f64 range"
-                            .to_owned(),
-                    });
-                }
-                lost_mode |= *sv != 0.0 && unscaled == 0.0;
-                *sv = if unscaled == 0.0 { 0.0 } else { unscaled };
-            }
-        }
-
-        if lost_mode {
-            crate::spectral_rank::check_unscaled_spectrum(a, false, &s, &mut ws)?;
-        }
-        validate_finite_mat_named("u", u.as_ref()).map_err(|_| Error::NumericalInstability {
-            detail: "ThinSvd::factor_thin produced non-finite U entries".to_owned(),
-        })?;
-        validate_finite_mat_named("v", v.as_ref()).map_err(|_| Error::NumericalInstability {
-            detail: "ThinSvd::factor_thin produced non-finite V entries".to_owned(),
-        })?;
-
-        Ok(Self {
-            u,
-            v,
-            s,
-            nrows: m,
-            ncols: n,
-        })
+    /// Factor a rolling design for alfa.rs pure-portfolio WLS, retaining both bases
+    /// and the descending spectrum in `out`. Reuse the same buffer and workspace
+    /// across windows. Even a zero window prepares storage for this shape and policy.
+    /// The returned borrow leaves the workspace available for solves.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::factor_thin`]. After an error the buffer can be reused.
+    pub fn factor_thin_into<'a>(
+        a: MatRef<'_, f64>,
+        par: Par,
+        out: &'a mut ThinSvdBuffer,
+        ws: &mut Workspace,
+    ) -> Result<&'a Self> {
+        out.compute(a, par, ws, true)?;
+        Ok(&out.factor)
     }
 
     /// Number of rows $m$ of the factored matrix.
@@ -915,6 +717,7 @@ mod tests {
                     &mut tv_blk,
                     Par::Seq,
                     &mut ws,
+                    &mut Default::default(),
                 )
                 .unwrap();
 
@@ -948,6 +751,7 @@ mod tests {
                     false,
                     Par::Seq,
                     &mut ws,
+                    &mut Default::default(),
                 )
                 .unwrap();
                 let b_mat_blk = Mat::from_fn(n, n, |i, j| {
@@ -984,6 +788,7 @@ mod tests {
                     false,
                     Par::Seq,
                     &mut ws,
+                    &mut Default::default(),
                 )
                 .unwrap();
                 bidiag_svd_qr(

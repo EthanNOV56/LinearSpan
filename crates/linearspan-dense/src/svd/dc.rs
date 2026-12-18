@@ -14,6 +14,7 @@ use linearspan_core::{
 };
 
 use super::qr_iter::bidiag_svd_qr;
+use super::secular::{SvdSecularRoot, solve_and_reconstruct_svd_secular};
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Dimension threshold (`min(m, n) >= 128`) at which [`super::ThinSvd`] dispatches to bidiagonal D&C.
@@ -45,14 +46,6 @@ fn use_qr_leaf(d: &[f64], e: &[f64]) -> bool {
     }
     mu.min(lam) <= threshold
 }
-
-/// Maximum safeguarded rational secular iterations per singular value before failing closed.
-const MAX_SECULAR_ITERS: usize = 120;
-
-/// Binary-exponent renormalization bounds (`2^-256` / `2^256`) keeping Gu–Eisenstat product
-/// mantissas clear of IEEE-754 overflow and gradual underflow.
-const PROD_RENORM_LO: f64 = crate::pow2_f64(-256);
-const PROD_RENORM_HI: f64 = crate::pow2_f64(256);
 
 /// Sparsity support of an active left basis column (`i >= 1`) in $U_{\text{work}}$ (all zero on
 /// removed middle row `m = n1`), enabling half-block BLAS-3 GEMMs on `0..n1` and `(m + 1)..k`.
@@ -112,403 +105,6 @@ struct PosPoleEntry {
     v_origin: VOrigin,
 }
 
-/// Shifted secular singular-value root $\hat{\sigma}_j = \delta_{\text{origin\_idx}} + \tau_j > 0$
-/// preserving full 53-bit relative accuracy on $(\hat{\sigma}_j - \delta_i)(\hat{\sigma}_j + \delta_i)$.
-#[derive(Debug, Clone, Copy)]
-struct SvdSecularRoot {
-    origin_idx: usize,
-    tau: f64,
-    sigma: f64,
-}
-
-impl SvdSecularRoot {
-    /// Evaluate $\hat{\sigma}_j^2 - \delta_i^2 = (\hat{\sigma}_j - \delta_i)(\hat{\sigma}_j + \delta_i)$
-    /// without squaring or catastrophic cancellation.
-    #[inline]
-    fn diff_sq_from_pole(self, poles: &[f64], i: usize) -> f64 {
-        let diff = (poles[self.origin_idx] - poles[i]) + self.tau;
-        let sum = self.sigma + poles[i];
-        diff * sum
-    }
-}
-
-/// Evaluate the shifted SVD secular function
-/// $f(\tau) = \rho^{-1} + \sum_{i=0}^{m-1} \frac{w_i^2}{(\delta_i - \sigma)(\delta_i + \sigma)}$
-/// at $\sigma = \delta_{\text{orig}} + \tau > 0$, together with squared-coordinate split
-/// derivatives $(\psi', \phi')$ and floating-point stopping floor `err_f`.
-#[inline]
-fn eval_svd_secular_shifted(
-    poles: &[f64],
-    shifted_poles: &[f64],
-    w: &[f64],
-    rho_inv: f64,
-    orig_pole: f64,
-    j: usize,
-    tau: f64,
-) -> (f64, f64, f64, f64, f64, f64) {
-    let sigma = orig_pole + tau;
-    let mut psi = 0.0_f64;
-    let mut dpsi = 0.0_f64;
-    for i in 0..=j {
-        let d_minus = shifted_poles[i] - tau;
-        let d_plus = poles[i] + sigma;
-        let di_sq = d_minus * d_plus;
-        let w2 = w[i] * w[i];
-        let term = w2 / di_sq;
-        psi += term;
-        dpsi += term / di_sq;
-    }
-
-    let mut phi = 0.0_f64;
-    let mut dphi = 0.0_f64;
-    for i in (j + 1)..poles.len() {
-        let d_minus = shifted_poles[i] - tau;
-        let d_plus = poles[i] + sigma;
-        let di_sq = d_minus * d_plus;
-        let w2 = w[i] * w[i];
-        let term = w2 / di_sq;
-        phi += term;
-        dphi += term / di_sq;
-    }
-
-    let pos = rho_inv + phi;
-    let f = pos + psi;
-    let df_dtau = 2.0 * sigma * (dpsi + dphi);
-    let err_f = f64::EPSILON * (8.0 * (pos - psi) + tau.abs() * df_dtau);
-    (f, psi, phi, dpsi, dphi, err_f)
-}
-
-/// Two-pole Borges–Gragg rational step $\delta x \in (D_j, D_{j+1})$ in squared coordinates
-/// ($0 \le j < m - 1$, where $D_j = \delta_j^2 - \sigma^2 < 0 < \delta_{j+1}^2 - \sigma^2 = D_{j+1}$).
-#[inline]
-fn interior_rational_step_sq(f: f64, dpsi: f64, dphi: f64, dj_sq: f64, dj1_sq: f64) -> f64 {
-    let prod = dj_sq * dj1_sq;
-    let b = f * prod;
-    let a = (dj_sq + dj1_sq).mul_add(f, -prod * (dpsi + dphi));
-    let c = f - dj_sq.mul_add(dpsi, dj1_sq * dphi);
-    let disc = (a * a - 4.0 * b * c).max(0.0).sqrt();
-
-    if a >= 0.0 {
-        let denom = a + disc;
-        if denom == 0.0 { 0.0 } else { (2.0 * b) / denom }
-    } else if c != 0.0 {
-        (a - disc) / (2.0 * c)
-    } else {
-        -f / (dpsi + dphi)
-    }
-}
-
-/// Exact-pole + linear Bunch–Nielsen–Sorensen rational step $\delta x \in (D_{m-1}, +\infty)$
-/// for the exterior singular value $j = m - 1$ ($m \ge 2$, where $D_{m-1} = \delta_{m-1}^2 - \sigma^2 < 0$).
-#[inline]
-fn exterior_rational_step_sq(f: f64, dpsi_total: f64, w_last: f64, dr_sq: f64) -> f64 {
-    let w2_last = w_last * w_last;
-    let dpsi_last = w2_last / (dr_sq * dr_sq);
-    let h1 = (dpsi_total - dpsi_last).max(0.0);
-    if h1 == 0.0 {
-        let c1 = f - dr_sq * dpsi_total;
-        return if c1 > 0.0 {
-            (f * dr_sq) / c1
-        } else {
-            -f / dpsi_total
-        };
-    }
-
-    let h0 = f - w2_last / dr_sq;
-    let b_ext = h0 - h1 * dr_sq;
-    let c_ext = f * dr_sq;
-    let disc = (b_ext * b_ext - 4.0 * h1 * c_ext).max(0.0).sqrt();
-
-    if b_ext >= 0.0 {
-        let denom = b_ext + disc;
-        if denom == 0.0 {
-            0.0
-        } else {
-            (-2.0 * c_ext) / denom
-        }
-    } else {
-        (-b_ext + disc) / (2.0 * h1)
-    }
-}
-
-/// Cancellation-free conversion from a squared-coordinate step $\delta x = (\sigma + \delta\tau)^2 - \sigma^2$
-/// to the linear singular-value offset step $\delta\tau$.
-#[inline]
-fn dx_to_dtau(sigma: f64, dx: f64) -> f64 {
-    let denom = sigma + (sigma * sigma + dx).max(0.0).sqrt();
-    if denom == 0.0 { 0.0 } else { dx / denom }
-}
-
-/// Safeguarded midpoint between `tau_lo` and `tau_hi` (`tau_lo < tau_hi`, same non-zero sign).
-#[inline]
-fn safeguarded_bisect(tau_lo: f64, tau_hi: f64) -> f64 {
-    if tau_lo > 0.0 && tau_hi > 64.0 * tau_lo {
-        (tau_lo * tau_hi).sqrt()
-    } else if tau_hi < 0.0 && tau_lo < 64.0 * tau_hi {
-        -((tau_lo * tau_hi).sqrt())
-    } else {
-        0.5 * (tau_lo + tau_hi)
-    }
-}
-
-/// Solve the $j$-th root ($0 \le j < m$) of $1 + \rho \sum_{i=0}^{m-1} \frac{w_i^2}{\delta_i^2 - \sigma^2} = 0$
-/// (`LAPACK dlasd4`), where $0 \le \delta_0 < \delta_1 < \dots < \delta_{m-1}$, `rho > 0`, and $\|w\|_2 = 1$.
-fn solve_secular_dlasd4(
-    poles: &[f64],
-    w: &[f64],
-    sqrt_rho: f64,
-    j: usize,
-    shifted_poles: &mut [f64],
-) -> Result<SvdSecularRoot> {
-    let m = poles.len();
-    let rho = sqrt_rho * sqrt_rho;
-    if m == 1 {
-        let sigma = l2_norm(&[poles[0], sqrt_rho]);
-        let tau = if sigma + poles[0] == 0.0 {
-            0.0
-        } else {
-            rho / (sigma + poles[0])
-        };
-        return Ok(SvdSecularRoot {
-            origin_idx: 0,
-            tau,
-            sigma: poles[0] + tau,
-        });
-    }
-
-    let rho_inv = 1.0 / rho;
-    let (origin_idx, mut tau_lo, mut tau_hi, mut tau) = if j + 1 < m {
-        let dj = poles[j];
-        let dj1 = poles[j + 1];
-        let h = dj1 - dj;
-        for i in 0..m {
-            shifted_poles[i] = poles[i] - dj;
-        }
-        let tau_mid = 0.5 * h;
-        let (f_mid, psi_mid, phi_mid, dpsi_mid, dphi_mid, err_mid) =
-            eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, dj, j, tau_mid);
-        if f_mid.abs() <= err_mid {
-            return Ok(SvdSecularRoot {
-                origin_idx: j,
-                tau: tau_mid,
-                sigma: dj + tau_mid,
-            });
-        }
-
-        let sigma_mid = dj + tau_mid;
-        if f_mid > 0.0 {
-            let hi = tau_mid;
-            let pos_mid = rho_inv + phi_mid;
-            let dx_lo = 0.5 * (w[j] * w[j]) / pos_mid;
-            let lo = (dx_lo / (dj + (dj * dj + dx_lo).sqrt()))
-                .min(0.5 * hi)
-                .max(f64::MIN_POSITIVE);
-            let dj_sq = (-tau_mid) * (dj + sigma_mid);
-            let dj1_sq = (h - tau_mid) * (dj1 + sigma_mid);
-            let dx = interior_rational_step_sq(f_mid, dpsi_mid, dphi_mid, dj_sq, dj1_sq);
-            let cand = tau_mid + dx_to_dtau(sigma_mid, dx);
-            let init = if cand > lo && cand < hi {
-                cand
-            } else {
-                safeguarded_bisect(lo, hi)
-            };
-            (j, lo, hi, init)
-        } else {
-            let orig = j + 1;
-            for i in 0..m {
-                shifted_poles[i] = poles[i] - dj1;
-            }
-            let lo = -0.5 * h;
-            let abs_psi = (-psi_mid).max(rho_inv);
-            let dx_hi = 0.5 * (w[orig] * w[orig]) / abs_psi;
-            let hi = (-(dx_hi / (2.0 * dj1)))
-                .max(0.5 * lo)
-                .min(-f64::MIN_POSITIVE);
-            let dj_sq = (-0.5 * h) * (dj + sigma_mid);
-            let dj1_sq = (0.5 * h) * (dj1 + sigma_mid);
-            let dx = interior_rational_step_sq(f_mid, dpsi_mid, dphi_mid, dj_sq, dj1_sq);
-            let cand = lo + dx_to_dtau(sigma_mid, dx);
-            let init = if cand > lo && cand < hi {
-                cand
-            } else {
-                safeguarded_bisect(lo, hi)
-            };
-            (orig, lo, hi, init)
-        }
-    } else {
-        let orig = m - 1;
-        let dm1 = poles[orig];
-        for i in 0..m {
-            shifted_poles[i] = poles[i] - dm1;
-        }
-        let dx_upper = rho * (1.0 + 16.0 * f64::EPSILON);
-        let upper = dx_upper / (dm1 + (dm1 * dm1 + dx_upper).sqrt());
-        let tau_mid = 0.5 * upper;
-        let (f_mid, _psi_mid, _phi_mid, dpsi_mid, _dphi_mid, err_mid) =
-            eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, dm1, orig, tau_mid);
-        if f_mid.abs() <= err_mid {
-            return Ok(SvdSecularRoot {
-                origin_idx: orig,
-                tau: tau_mid,
-                sigma: dm1 + tau_mid,
-            });
-        }
-
-        let (lo, hi) = if f_mid > 0.0 {
-            let hi = tau_mid;
-            let dx_lo = 0.5 * rho * (w[orig] * w[orig]);
-            let lo = (dx_lo / (dm1 + (dm1 * dm1 + dx_lo).sqrt()))
-                .min(0.5 * hi)
-                .max(f64::MIN_POSITIVE);
-            (lo, hi)
-        } else {
-            (tau_mid, upper)
-        };
-        let sigma_mid = dm1 + tau_mid;
-        let dr_sq = (-tau_mid) * (dm1 + sigma_mid);
-        let dx = exterior_rational_step_sq(f_mid, dpsi_mid, w[orig], dr_sq);
-        let cand = tau_mid + dx_to_dtau(sigma_mid, dx);
-        let init = if cand > lo && cand < hi {
-            cand
-        } else {
-            safeguarded_bisect(lo, hi)
-        };
-        (orig, lo, hi, init)
-    };
-
-    let orig_pole = poles[origin_idx];
-    let mut prev_abs_f = f64::INFINITY;
-    let mut slow_steps = 0_u32;
-
-    for _iter in 0..MAX_SECULAR_ITERS {
-        let (f, _psi, _phi, dpsi, dphi, err_f) =
-            eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, orig_pole, j, tau);
-
-        if f < 0.0 {
-            tau_lo = tau_lo.max(tau);
-        } else if f > 0.0 {
-            tau_hi = tau_hi.min(tau);
-        } else {
-            return Ok(SvdSecularRoot {
-                origin_idx,
-                tau,
-                sigma: orig_pole + tau,
-            });
-        }
-
-        let scale_tau = tau_lo.abs().max(tau_hi.abs());
-        if f.abs() <= err_f || (tau_hi - tau_lo) <= 2.0 * f64::EPSILON * scale_tau {
-            return Ok(SvdSecularRoot {
-                origin_idx,
-                tau,
-                sigma: orig_pole + tau,
-            });
-        }
-
-        if f.abs() > 0.5 * prev_abs_f {
-            slow_steps += 1;
-        } else {
-            slow_steps = 0;
-        }
-        prev_abs_f = f.abs();
-
-        let sigma = orig_pole + tau;
-        let dx = if j + 1 < m {
-            let dj_sq = (shifted_poles[j] - tau) * (poles[j] + sigma);
-            let dj1_sq = (shifted_poles[j + 1] - tau) * (poles[j + 1] + sigma);
-            interior_rational_step_sq(f, dpsi, dphi, dj_sq, dj1_sq)
-        } else {
-            let dr_sq = (shifted_poles[m - 1] - tau) * (poles[m - 1] + sigma);
-            exterior_rational_step_sq(f, dpsi, w[m - 1], dr_sq)
-        };
-
-        let cand = tau + dx_to_dtau(sigma, dx);
-        tau = if slow_steps < 2 && cand > tau_lo && cand < tau_hi {
-            cand
-        } else {
-            slow_steps = 0;
-            safeguarded_bisect(tau_lo, tau_hi)
-        };
-    }
-
-    Err(Error::ConvergenceFailure {
-        algorithm: "bidiag_svd_dc::dlasd4".to_owned(),
-        iterations: MAX_SECULAR_ITERS,
-        detail: format!(
-            "SVD secular root j={j}/{m} failed to converge in bracket [{tau_lo:.3e}, {tau_hi:.3e}]"
-        ),
-    })
-}
-
-/// Recompute the exact Gu–Eisenstat (1995) Löwner vector $\hat{z} \in \mathbb{R}^m$ for
-/// $1 + \sum_{i=0}^{m-1} \frac{\hat{z}_i^2}{\delta_i^2 - \hat{\sigma}_j^2} = 0$:
-///
-/// $$\hat{z}_i = \operatorname{copysign}\!\left(
-/// \sqrt{ (\hat{\sigma}_{m-1}^2 - \delta_i^2)
-///        \prod_{r=0}^{i-1} \frac{\delta_i^2 - \hat{\sigma}_r^2}{\delta_i^2 - \delta_r^2}
-///        \prod_{r=i}^{m-2} \frac{\hat{\sigma}_r^2 - \delta_i^2}{\delta_{r+1}^2 - \delta_i^2} },\; z_i
-/// \right)$$
-///
-/// evaluating every difference of squares in factored $(a - b)(a + b)$ shifted form with an
-/// integer binary-exponent accumulator so no intermediate product ever overflows or underflows.
-fn reconstruct_gu_eisenstat_svd_z(
-    poles: &[f64],
-    orig_z: &[f64],
-    roots: &[SvdSecularRoot],
-    z_hat: &mut [f64],
-    par: Par,
-) -> Result<()> {
-    let m = poles.len();
-    crate::spectral::parallel_segments(par, z_hat, 192, |start, values| {
-        for (local, slot) in values.iter_mut().enumerate() {
-            let i = start + local;
-            let di = poles[i];
-            let mut mant = roots[m - 1].diff_sq_from_pole(poles, i);
-            let mut exp_acc = 0_i64;
-
-            for (r, &root_r) in roots.iter().enumerate().take(i) {
-                let num = -root_r.diff_sq_from_pole(poles, i);
-                let den = (di - poles[r]) * (di + poles[r]);
-                mant *= num / den;
-                if mant > 0.0 && mant < PROD_RENORM_LO {
-                    mant = scale_by_pow2_exp(mant, 256);
-                    exp_acc -= 256;
-                } else if mant > PROD_RENORM_HI {
-                    mant = scale_by_pow2_exp(mant, -256);
-                    exp_acc += 256;
-                }
-            }
-
-            for r in i..(m - 1) {
-                let num = roots[r].diff_sq_from_pole(poles, i);
-                let den = (poles[r + 1] - di) * (poles[r + 1] + di);
-                mant *= num / den;
-                if mant > 0.0 && mant < PROD_RENORM_LO {
-                    mant = scale_by_pow2_exp(mant, 256);
-                    exp_acc -= 256;
-                } else if mant > PROD_RENORM_HI {
-                    mant = scale_by_pow2_exp(mant, -256);
-                    exp_acc += 256;
-                }
-            }
-
-            let mag = if mant <= 0.0 {
-                0.0
-            } else {
-                let half_exp = exp_acc.div_euclid(2);
-                let odd_scale = if exp_acc.rem_euclid(2) == 1 {
-                    core::f64::consts::SQRT_2
-                } else {
-                    1.0
-                };
-                scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
-            };
-            *slot = mag.copysign(orig_z[i]);
-        }
-        Ok(())
-    })
-}
-
 /// Canonicalize `-0.0 -> +0.0` and sort singular values `d` **descending**
 /// ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$), permuting columns of `u` and rows
 /// of `vt` in lockstep (`0` heap allocations).
@@ -556,55 +152,80 @@ fn sort_svd_descending_in_place(d: &mut [f64], mut u: MatMut<'_, f64>, mut vt: M
     }
 }
 
-/// Solve all secular roots on `poles` (`len == m >= 1`) with raw weights `z_sec` (`len == m`) and
-/// reconstruct Gu–Eisenstat weights `z_hat` (`len == m`).
-fn solve_and_reconstruct_svd_secular(
-    poles: &[f64],
-    z_sec: &[f64],
-    roots_out: &mut Vec<SvdSecularRoot>,
-    par: Par,
-    z_hat_out: &mut [f64],
-    shifted_storage: &mut [f64],
-) -> Result<()> {
-    let m = poles.len();
-    let z_norm = l2_norm(z_sec);
-    if z_norm == 0.0 || !z_norm.is_finite() {
-        return Err(Error::NumericalInstability {
-            detail: "bidiag_svd_dc secular weight vector norm underflowed".to_owned(),
-        });
+/// All children finish before their parent begins merging.
+#[derive(Default)]
+pub(crate) struct DcScratch {
+    rotations: Vec<(f64, f64)>,
+    merge: MergeScratch,
+}
+
+#[derive(Default)]
+struct MergeScratch {
+    merged_pos: Vec<PosPoleEntry>,
+    active_pos: Vec<PosPoleEntry>,
+    deflated: Vec<(f64, usize)>,
+    u_perm_idx: Vec<usize>,
+    v_slots: Vec<usize>,
+    v_origins: Vec<VOrigin>,
+    v_perm_idx: Vec<usize>,
+
+    d_orig_arr: Vec<f64>,
+    z_orig_arr: Vec<f64>,
+    d_arr: Vec<f64>,
+    z_arr: Vec<f64>,
+    u_rows: Vec<usize>,
+    v_rows: Vec<usize>,
+    sigma_scaled: Vec<f64>,
+    u0_col: Vec<f64>,
+    v_col: Vec<f64>,
+    u_col: Vec<f64>,
+    poles: Vec<f64>,
+    z_sec: Vec<f64>,
+    weights: Vec<f64>,
+    roots: Vec<SvdSecularRoot>,
+    z_hat: Vec<f64>,
+}
+
+impl DcScratch {
+    pub(super) fn prepare(&mut self, n: usize) -> Result<()> {
+        use crate::reuse::{reserve, resize};
+
+        let m = &mut self.merge;
+        reserve(&mut m.merged_pos, n)?;
+        reserve(&mut m.active_pos, n)?;
+        reserve(&mut m.deflated, n)?;
+        reserve(&mut m.u_perm_idx, n)?;
+        reserve(&mut m.v_slots, n)?;
+        reserve(&mut m.v_origins, n)?;
+        reserve(&mut m.v_perm_idx, n)?;
+
+        resize(&mut m.d_orig_arr, n, 0.0)?;
+        resize(&mut m.z_orig_arr, n, 0.0)?;
+        resize(&mut m.d_arr, n, 0.0)?;
+        resize(&mut m.z_arr, n, 0.0)?;
+        resize(&mut m.u_rows, n, 0)?;
+        resize(&mut m.v_rows, n, 0)?;
+        resize(&mut m.sigma_scaled, n, 0.0)?;
+        resize(&mut m.u0_col, n, 0.0)?;
+        resize(&mut m.v_col, n, 0.0)?;
+        resize(&mut m.u_col, n, 0.0)?;
+        reserve(&mut m.poles, n)?;
+        reserve(&mut m.z_sec, n)?;
+        reserve(&mut m.weights, n)?;
+        reserve(&mut m.roots, n)?;
+        resize(&mut m.z_hat, n, 0.0)?;
+        resize(&mut self.rotations, n, (1.0, 0.0))?;
+        Ok(())
     }
-    let mut w = Vec::with_capacity(m);
-    for &zv in z_sec {
-        w.push(zv / z_norm);
-    }
-    roots_out.resize(
-        m,
-        SvdSecularRoot {
-            origin_idx: 0,
-            tau: 0.0,
-            sigma: 0.0,
-        },
-    );
-    crate::spectral::secular_columns(
-        par,
-        m,
-        roots_out,
-        &mut [],
-        shifted_storage,
-        |start, slice, _, scratch| {
-            let shifted_poles = &mut scratch[..m];
-            for (local, slot) in slice.iter_mut().enumerate() {
-                *slot = solve_secular_dlasd4(poles, &w, z_norm, start + local, shifted_poles)?;
-            }
-            Ok(())
-        },
-    )?;
-    reconstruct_gu_eisenstat_svd_z(poles, z_sec, roots_out, z_hat_out, par)
 }
 
 /// Recursively compute singular values `d[0..k]` (sorted descending) and square orthogonal factors
 /// `u_out` ($k \times k$, $U$) and `vt_out` ($k \times k$, $V^\top$) of an already-equilibrated
 /// upper bidiagonal matrix $B = \operatorname{bidiag}(d, e)$.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Parent rotations survive recursion independently of the merge storage."
+)]
 fn bidiag_svd_dc_rec(
     d: &mut [f64],
     e: &mut [f64],
@@ -612,6 +233,8 @@ fn bidiag_svd_dc_rec(
     mut vt_out: MatMut<'_, f64>,
     par: Par,
     ws: &mut Workspace,
+    scratch: &mut MergeScratch,
+    rotations: &mut [(f64, f64)],
 ) -> Result<()> {
     let k = d.len();
     if use_qr_leaf(d, e) {
@@ -636,7 +259,10 @@ fn bidiag_svd_dc_rec(
 
     // 1. Reduce `n1 x (n1 + 1)` top block `B_top = [B_1, e_couple * e_{n1}]` to `[B_1_tilde, 0]`
     //    in `n1` right Givens rotations (`B_top * R_0 = [B_1_tilde, 0]`).
-    let mut r0_cs = vec![(1.0_f64, 0.0_f64); n1];
+    // Siblings are sequential. Keep parent rotations in the prefix
+    // across the left child. Along a path the prefixes total less than k.
+    let (r0_cs, tail) = rotations.split_at_mut(n1);
+    r0_cs.fill((1.0, 0.0));
     {
         let d1 = &mut d[0..n1];
         let e1 = &mut e[0..(n1 - 1)];
@@ -665,6 +291,8 @@ fn bidiag_svd_dc_rec(
         vt_out.reborrow_mut().submatrix_mut(1, 0, n1, n1)?,
         par,
         ws,
+        scratch,
+        tail,
     )?;
     vt_out[(0, n1)] = 1.0;
     {
@@ -684,11 +312,14 @@ fn bidiag_svd_dc_rec(
         vt_out.reborrow_mut().submatrix_mut(m + 1, m + 1, n2, n2)?,
         par,
         ws,
+        scratch,
+        tail,
     )?;
-    let mut d_orig_arr = vec![0.0_f64; k];
-    let mut z_orig_arr = vec![0.0_f64; k];
-    let mut d_arr = vec![0.0_f64; k];
-    let mut z_arr = vec![0.0_f64; k];
+    let d_orig_arr = &mut scratch.d_orig_arr[..k];
+    d_orig_arr[0] = 0.0;
+    let z_orig_arr = &mut scratch.z_orig_arr[..k];
+    let d_arr = &mut scratch.d_arr[..k];
+    let z_arr = &mut scratch.z_arr[..k];
     u_out[(m, 0)] = 1.0;
     for slot in 0..=n1 {
         z_orig_arr[slot] = alpha * vt_out[(slot, n1)];
@@ -698,8 +329,8 @@ fn bidiag_svd_dc_rec(
     }
     d_orig_arr[1..=n1].copy_from_slice(&d[..n1]);
     d_orig_arr[(m + 1)..].copy_from_slice(&d[(m + 1)..]);
-    d_arr.copy_from_slice(&d_orig_arr);
-    z_arr.copy_from_slice(&z_orig_arr);
+    d_arr.copy_from_slice(d_orig_arr);
+    z_arr.copy_from_slice(z_orig_arr);
 
     // Exact power-of-two scaling of `(d_arr, z_arr)` into `[0.0, 2.0)`.
     let mut scale_max = 0.0_f64;
@@ -719,7 +350,8 @@ fn bidiag_svd_dc_rec(
 
     // 4. Merge the two descending child spectra (`1..=n1` and `(n1 + 1)..k`) into ascending pole
     //    order in O(k) by reading both ranges backwards.
-    let mut merged_pos = Vec::with_capacity(k - 1);
+    let merged_pos = &mut scratch.merged_pos;
+    merged_pos.clear();
     let (mut p1, mut p2) = (n1, n2);
     while p1 > 0 && p2 > 0 {
         let s1 = p1;
@@ -785,10 +417,12 @@ fn bidiag_svd_dc_rec(
     let mut z0 = z_arr[0];
     let mut z0_orig = z_orig_arr[0];
     let mut v0_origin = VOrigin::Top;
-    let mut active_pos: Vec<PosPoleEntry> = Vec::with_capacity(k - 1);
-    let mut deflated: Vec<(f64, usize)> = Vec::with_capacity(k);
+    let active_pos = &mut scratch.active_pos;
+    active_pos.clear();
+    let deflated = &mut scratch.deflated;
+    deflated.clear();
 
-    for mut item in merged_pos {
+    for mut item in merged_pos.drain(..) {
         if item.z.abs() <= tol {
             deflated.push((item.d_orig, item.slot));
             continue;
@@ -845,13 +479,14 @@ fn bidiag_svd_dc_rec(
     let p = if p_pos == 0 { 0 } else { 1 + p_pos };
 
     if p == 0 {
-        for &(d_def, slot) in &deflated {
+        for &(d_def, slot) in deflated.iter() {
             d[slot] = d_def;
         }
     } else {
         // Build `p x p` left (`s_u_cols[:, j]`) and right (`s_v_cols[:, j]`) secular singular
         // vectors plus scaled singular values `sigma_scaled[0..p]`.
-        let mut u_perm_idx = Vec::with_capacity(p_pos);
+        let u_perm_idx = &mut scratch.u_perm_idx;
+        u_perm_idx.clear();
         for (idx, item) in active_pos.iter().enumerate() {
             if item.u_origin == UOrigin::Top {
                 u_perm_idx.push(idx);
@@ -870,16 +505,19 @@ fn bidiag_svd_dc_rec(
             }
         }
 
-        let mut v_slots = Vec::with_capacity(p);
-        let mut v_origins = Vec::with_capacity(p);
+        let v_slots = &mut scratch.v_slots;
+        v_slots.clear();
+        let v_origins = &mut scratch.v_origins;
+        v_origins.clear();
         v_slots.push(0_usize);
         v_origins.push(v0_origin);
-        for item in &active_pos {
+        for item in active_pos.iter() {
             v_slots.push(item.slot);
             v_origins.push(item.v_origin);
         }
 
-        let mut v_perm_idx = Vec::with_capacity(p);
+        let v_perm_idx = &mut scratch.v_perm_idx;
+        v_perm_idx.clear();
         for (idx, &orig) in v_origins.iter().enumerate() {
             if orig == VOrigin::Top {
                 v_perm_idx.push(idx);
@@ -900,8 +538,9 @@ fn bidiag_svd_dc_rec(
 
         // Write normalized vectors in partitioned row order and descending
         // root order, so later GEMMs consume the secular matrices directly.
-        let mut u_rows = vec![0usize; p];
-        let mut v_rows = vec![0usize; p];
+        let u_rows = &mut scratch.u_rows[..p];
+        u_rows[0] = 0;
+        let v_rows = &mut scratch.v_rows[..p];
         for (p_row, &act_idx) in u_perm_idx.iter().enumerate() {
             u_rows[1 + act_idx] = 1 + p_row;
         }
@@ -912,28 +551,33 @@ fn bidiag_svd_dc_rec(
         let (su_storage, frame) = frame.try_alloc::<f64>(p * p)?;
         let (sv_storage, frame) = frame.try_alloc::<f64>(p * p)?;
         let (perm_storage, mut gemm_frame) = frame.try_alloc::<f64>(k * k)?;
-        let mut sigma_scaled = vec![0.0_f64; p];
+        let sigma_scaled = &mut scratch.sigma_scaled[..p];
 
+        // The zero pole joins the secular solve only when its weight is active.
+        let poles = &mut scratch.poles;
+        let z_sec = &mut scratch.z_sec;
+        poles.clear();
+        z_sec.clear();
         if z0_active {
-            let mut poles = Vec::with_capacity(p);
-            let mut z_sec = Vec::with_capacity(p);
             poles.push(0.0);
             z_sec.push(z0);
-            for item in &active_pos {
-                poles.push(item.d);
-                z_sec.push(item.z);
-            }
-            let mut roots = Vec::with_capacity(p);
-            let mut z_hat = vec![0.0_f64; p];
-            solve_and_reconstruct_svd_secular(
-                &poles,
-                &z_sec,
-                &mut roots,
-                par,
-                &mut z_hat,
-                perm_storage,
-            )?;
-
+        }
+        for item in active_pos.iter() {
+            poles.push(item.d);
+            z_sec.push(item.z);
+        }
+        let roots = &mut scratch.roots;
+        let z_hat = &mut scratch.z_hat[..poles.len()];
+        solve_and_reconstruct_svd_secular(
+            poles,
+            z_sec,
+            roots,
+            par,
+            z_hat,
+            perm_storage,
+            &mut scratch.weights,
+        )?;
+        if z0_active {
             crate::spectral::secular_columns(
                 par,
                 p,
@@ -949,7 +593,7 @@ fn bidiag_svd_dc_rec(
                     {
                         let root_j = roots[p - 1 - start - idx];
                         for i in 0..p {
-                            v_col[i] = -z_hat[i] / root_j.diff_sq_from_pole(&poles, i);
+                            v_col[i] = -z_hat[i] / root_j.diff_sq_from_pole(poles, i);
                         }
                         u_col[0] = -1.0;
                         for i in 1..p {
@@ -972,39 +616,22 @@ fn bidiag_svd_dc_rec(
                     Ok(())
                 },
             )?;
-            for (slot, root) in sigma_scaled.iter_mut().zip(&roots) {
+            for (slot, root) in sigma_scaled.iter_mut().zip(roots.iter()) {
                 *slot = root.sigma;
             }
         } else {
             // `|z_0| <= tol` with `p_pos >= 1`: exact zero mode `sigma_0 = 0.0` paired with
             // `p_pos` positive secular roots on `active_pos`, with Gu-Eisenstat-orthogonal left
             // nullvector `u_0 = normalize([-1, z_hat_1 / d_1, ..., z_hat_{p-1} / d_{p-1}])`.
-            let mut poles_pos = Vec::with_capacity(p_pos);
-            let mut z_pos = Vec::with_capacity(p_pos);
-            for item in &active_pos {
-                poles_pos.push(item.d);
-                z_pos.push(item.z);
-            }
-            let mut roots_pos = Vec::with_capacity(p_pos);
-            let mut z_hat_pos = vec![0.0_f64; p_pos];
-            solve_and_reconstruct_svd_secular(
-                &poles_pos,
-                &z_pos,
-                &mut roots_pos,
-                par,
-                &mut z_hat_pos,
-                perm_storage,
-            )?;
-
             let mut s_u = MatMut::from_col_major_slice_mut(su_storage, p, p)?;
             let mut s_v = MatMut::from_col_major_slice_mut(sv_storage, p, p)?;
             s_v.reborrow_mut().col_mut(p - 1)?.fill(0.0);
-            let mut u0_col = vec![0.0_f64; p];
+            let u0_col = &mut scratch.u0_col[..p];
             u0_col[0] = -1.0;
             for i in 0..p_pos {
-                u0_col[1 + i] = z_hat_pos[i] / poles_pos[i];
+                u0_col[1 + i] = z_hat[i] / poles[i];
             }
-            let u0_norm = l2_norm(&u0_col);
+            let u0_norm = l2_norm(u0_col);
             if u0_norm == 0.0 || !u0_norm.is_finite() {
                 return Err(Error::NumericalInstability {
                     detail: "bidiag_svd_dc zero-mode left singular vector normalization failed"
@@ -1017,19 +644,19 @@ fn bidiag_svd_dc_rec(
             }
             sigma_scaled[0] = 0.0;
 
-            let mut v_col = vec![0.0_f64; p];
-            let mut u_col = vec![0.0_f64; p];
-            for (r, &root_r) in roots_pos.iter().enumerate() {
+            let v_col = &mut scratch.v_col[..p];
+            let u_col = &mut scratch.u_col[..p];
+            for (r, &root_r) in roots.iter().enumerate() {
                 let j = 1 + r;
                 v_col[0] = 0.0;
                 u_col[0] = -1.0;
                 for i in 0..p_pos {
-                    let vi = -z_hat_pos[i] / root_r.diff_sq_from_pole(&poles_pos, i);
+                    let vi = -z_hat[i] / root_r.diff_sq_from_pole(poles, i);
                     v_col[1 + i] = vi;
-                    u_col[1 + i] = poles_pos[i] * vi;
+                    u_col[1 + i] = poles[i] * vi;
                 }
-                let vn = l2_norm(&v_col);
-                let un = l2_norm(&u_col);
+                let vn = l2_norm(v_col);
+                let un = l2_norm(u_col);
                 if vn == 0.0 || !vn.is_finite() || un == 0.0 || !un.is_finite() {
                     return Err(Error::NumericalInstability {
                         detail: "bidiag_svd_dc positive secular vector normalization failed"
@@ -1198,6 +825,7 @@ pub(crate) fn bidiag_svd_dc(
     mut vt: MatMut<'_, f64>,
     par: Par,
     ws: &mut Workspace,
+    scratch: &mut DcScratch,
 ) -> Result<()> {
     let k = d.len();
     let want_u = u.nrows() > 0 || u.ncols() > 0;
@@ -1362,6 +990,9 @@ pub(crate) fn bidiag_svd_dc(
             }
         }
 
+        if scratch.rotations.len() < b_len {
+            scratch.prepare(b_len)?;
+        }
         if want_u && want_vt {
             bidiag_svd_dc_rec(
                 &mut d[l..=hi],
@@ -1370,6 +1001,8 @@ pub(crate) fn bidiag_svd_dc(
                 vt.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?,
                 par,
                 ws,
+                &mut scratch.merge,
+                &mut scratch.rotations,
             )?;
         } else {
             let mut u_blk = Mat::<f64>::try_zeros(b_len, b_len)?;
@@ -1381,6 +1014,8 @@ pub(crate) fn bidiag_svd_dc(
                 vt_blk.as_mut(),
                 par,
                 ws,
+                &mut scratch.merge,
+                &mut scratch.rotations,
             )?;
             if want_u {
                 u.reborrow_mut()
@@ -1415,13 +1050,7 @@ pub(crate) fn bidiag_svd_dc(
 
 #[cfg(test)]
 mod tests {
-    use linearspan_blas::gemm;
-    use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Workspace, frobenius_norm};
-
-    use super::bidiag_svd_dc;
-    use crate::ThinSvd;
-    use crate::svd::bidiag_svd_qr;
-
+    use linearspan_core::{Mat, Par, Workspace};
     #[test]
     fn graded_recursive_leaves_preserve_tiny_singular_values() {
         // All entries are O(1), but the smallest singular value decays as
@@ -1432,524 +1061,22 @@ mod tests {
             let mut e = vec![1.0; n - 1];
             let mut u = Mat::zeros(n, n);
             let mut vt = Mat::zeros(n, n);
-            super::bidiag_svd_dc_rec(&mut d, &mut e, u.as_mut(), vt.as_mut(), Par::Seq, &mut ws)
-                .unwrap();
+            let mut scratch = super::DcScratch::default();
+            scratch.prepare(n).unwrap();
+            super::bidiag_svd_dc_rec(
+                &mut d,
+                &mut e,
+                u.as_mut(),
+                vt.as_mut(),
+                Par::Seq,
+                &mut ws,
+                &mut scratch.merge,
+                &mut scratch.rotations,
+            )
+            .unwrap();
             // |det B| = product(sigma_i) exactly for this triangular B.
             let ratio = d.iter().product::<f64>() / 0.125_f64.powi(n as i32);
             assert!((ratio - 1.0).abs() < 1e-12, "n={n}, det ratio={ratio}");
         }
-    }
-
-    fn verify_dc_bidiag_against_qr(d_orig: &[f64], e_orig: &[f64], tol: f64) {
-        let k = d_orig.len();
-        let mut d_dc = d_orig.to_vec();
-        let mut e_dc = e_orig.to_vec();
-        let mut u_dc = Mat::from_fn(k, k, |i, j| if i == j { 1.0 } else { 0.0 });
-        let mut vt_dc = Mat::from_fn(k, k, |i, j| if i == j { 1.0 } else { 0.0 });
-        let mut ws = Workspace::new();
-        bidiag_svd_dc(
-            &mut d_dc,
-            &mut e_dc,
-            u_dc.as_mut(),
-            vt_dc.as_mut(),
-            Par::Seq,
-            &mut ws,
-        )
-        .unwrap();
-
-        let mut d_qr = d_orig.to_vec();
-        let mut e_qr = e_orig.to_vec();
-        let mut u_qr = Mat::from_fn(k, k, |i, j| if i == j { 1.0 } else { 0.0 });
-        let mut vt_qr = Mat::from_fn(k, k, |i, j| if i == j { 1.0 } else { 0.0 });
-        bidiag_svd_qr(&mut d_qr, &mut e_qr, u_qr.as_mut(), vt_qr.as_mut()).unwrap();
-
-        for idx in 0..k {
-            assert!(d_dc[idx] >= 0.0 && d_dc[idx].is_finite());
-            if idx + 1 < k {
-                assert!(
-                    d_dc[idx] >= d_dc[idx + 1],
-                    "k={k}: non-descending sv at {idx}: {} < {}",
-                    d_dc[idx],
-                    d_dc[idx + 1]
-                );
-            }
-        }
-
-        let utu = gemm(u_dc.as_ref().transpose(), u_dc.as_ref(), Par::Seq).unwrap();
-        let vtv = gemm(vt_dc.as_ref(), vt_dc.as_ref().transpose(), Par::Seq).unwrap();
-        let u_err = frobenius_norm(
-            Mat::from_fn(k, k, |i, j| utu[(i, j)] - if i == j { 1.0 } else { 0.0 }).as_ref(),
-        )
-        .unwrap();
-        let v_err = frobenius_norm(
-            Mat::from_fn(k, k, |i, j| vtv[(i, j)] - if i == j { 1.0 } else { 0.0 }).as_ref(),
-        )
-        .unwrap();
-        assert!(
-            u_err <= tol,
-            "k={k}: ||U^T U - I||_F = {u_err:.3e} > {tol:.3e}"
-        );
-        assert!(
-            v_err <= tol,
-            "k={k}: ||V^T V - I||_F = {v_err:.3e} > {tol:.3e}"
-        );
-
-        let b_mat = Mat::from_fn(k, k, |i, j| {
-            if i == j {
-                d_orig[i]
-            } else if i + 1 == j {
-                e_orig[i]
-            } else {
-                0.0
-            }
-        });
-        let b_norm = frobenius_norm(b_mat.as_ref()).unwrap();
-        if b_norm > 0.0 {
-            let u_sig = Mat::from_fn(k, k, |i, j| u_dc[(i, j)] * d_dc[j]);
-            let recon = gemm(u_sig.as_ref(), vt_dc.as_ref(), Par::Seq).unwrap();
-            let rel_err =
-                frobenius_norm(Mat::from_fn(k, k, |i, j| b_mat[(i, j)] - recon[(i, j)]).as_ref())
-                    .unwrap()
-                    / b_norm;
-            assert!(
-                rel_err <= tol,
-                "k={k}: ||B - U S V^T||_F / ||B||_F = {rel_err:.3e} > {tol:.3e}"
-            );
-
-            let spec_tol = 1e-12 * b_norm;
-            for idx in 0..k {
-                let diff = (d_dc[idx] - d_qr[idx]).abs();
-                assert!(
-                    diff <= spec_tol,
-                    "k={k}, idx={idx}: dc={} vs qr={} (diff={diff:.3e})",
-                    d_dc[idx],
-                    d_qr[idx]
-                );
-            }
-        }
-    }
-
-    fn verify_full_thin_svd_vs_qr(a: MatRef<'_, f64>, tol: f64) {
-        let m = a.nrows();
-        let n = a.ncols();
-        let k = m.min(n);
-        let svd = ThinSvd::factor_thin_with_par(a, Par::Seq).unwrap();
-
-        let s = svd.singular_values();
-        for idx in 0..k {
-            assert!(s[idx] >= 0.0 && s[idx].is_finite());
-            if idx + 1 < k {
-                assert!(s[idx] >= s[idx + 1]);
-            }
-        }
-
-        let u = svd.u();
-        let v = svd.v();
-        let utu = gemm(u.transpose(), u, Par::Seq).unwrap();
-        let vtv = gemm(v.transpose(), v, Par::Seq).unwrap();
-        let u_err = frobenius_norm(
-            Mat::from_fn(k, k, |i, j| utu[(i, j)] - if i == j { 1.0 } else { 0.0 }).as_ref(),
-        )
-        .unwrap();
-        let v_err = frobenius_norm(
-            Mat::from_fn(k, k, |i, j| vtv[(i, j)] - if i == j { 1.0 } else { 0.0 }).as_ref(),
-        )
-        .unwrap();
-        assert!(u_err <= tol, "{m}x{n}: ||U^T U - I||_F = {u_err:.3e}");
-        assert!(v_err <= tol, "{m}x{n}: ||V^T V - I||_F = {v_err:.3e}");
-
-        let a_norm = frobenius_norm(a).unwrap();
-        if a_norm > 0.0 {
-            let us = Mat::from_fn(m, k, |i, j| u[(i, j)] * s[j]);
-            let recon = gemm(us.as_ref(), v.transpose(), Par::Seq).unwrap();
-            let rel_err =
-                frobenius_norm(Mat::from_fn(m, n, |i, j| a[(i, j)] - recon[(i, j)]).as_ref())
-                    .unwrap()
-                    / a_norm;
-            assert!(
-                rel_err <= tol,
-                "{m}x{n}: ||A - U S V^T||_F / ||A||_F = {rel_err:.3e}"
-            );
-
-            // Differential oracle against Wave-1 bidiagonalization + `bidiag_svd_qr` (when `m == n`).
-            if m == n {
-                let mut work = a.to_owned_mat();
-                let mut d_qr = vec![0.0; n];
-                let mut e_qr = vec![0.0; n - 1];
-                let mut tu = vec![0.0; n];
-                let mut tv = vec![0.0; n - 2];
-                let mut ws = Workspace::new();
-                crate::svd::bidiag::bidiag_reduce_in_place(
-                    work.as_mut(),
-                    &mut d_qr,
-                    &mut e_qr,
-                    &mut tu,
-                    &mut tv,
-                    Par::Seq,
-                    &mut ws,
-                )
-                .unwrap();
-                let empty_u = MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap();
-                let empty_vt = MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap();
-                bidiag_svd_qr(&mut d_qr, &mut e_qr, empty_u, empty_vt).unwrap();
-
-                let spec_tol = 1e-12 * a_norm;
-                for idx in 0..k {
-                    let diff = (s[idx] - d_qr[idx]).abs();
-                    assert!(
-                        diff <= spec_tol,
-                        "n={n}, idx={idx}: ThinSvd dc={} vs qr={} (diff={diff:.3e})",
-                        s[idx],
-                        d_qr[idx]
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn bidiag_svd_dc_matches_qr_across_n128_n160_n224_and_rectangular_shapes() {
-        for &n in &[128_usize, 160, 224] {
-            let a = Mat::from_fn(n, n, |i, j| {
-                ((i as f64 + 1.0) * 0.31 + (j as f64 + 1.0) * 0.57).sin()
-                    + 0.4 * (((i * 7 + j * 11 + 3) % 43) as f64 - 21.0) * 0.05
-                    + if i == j { 0.75 } else { 0.0 }
-            });
-            verify_full_thin_svd_vs_qr(a.as_ref(), 1e-13);
-
-            // Clement-style bidiagonal matrix at `n`.
-            let d_bd: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).cos()).collect();
-            let e_bd: Vec<f64> = (0..(n - 1))
-                .map(|i| (((i + 1) * (n - 1 - i)) as f64).sqrt() * 0.02)
-                .collect();
-            verify_dc_bidiag_against_qr(&d_bd, &e_bd, 1e-13);
-        }
-
-        // Moderate rectangular (`170 x 132` and `132 x 170`, ratio < 1.6 -> direct bidiag + D&C)
-        // and tall/wide (`260 x 134` and `134 x 260`, ratio >= 1.6 -> QR pre-reduction + D&C!).
-        for &(m, n) in &[(170_usize, 132_usize), (260, 134)] {
-            let tall = Mat::from_fn(m, n, |i, j| {
-                ((i as f64 + 0.5) * 0.19 - (j as f64) * 0.43).sin()
-                    + 0.35 * ((i * (j + 1) + 5) as f64 * 0.09).cos()
-            });
-            let wide = tall.as_ref().transpose().to_owned_mat();
-            let svd_t = ThinSvd::factor_thin_with_par(tall.as_ref(), Par::Seq).unwrap();
-            let svd_w = ThinSvd::factor_thin_with_par(wide.as_ref(), Par::Seq).unwrap();
-            verify_full_thin_svd_vs_qr(tall.as_ref(), 1e-13);
-            verify_full_thin_svd_vs_qr(wide.as_ref(), 1e-13);
-            let norm = frobenius_norm(tall.as_ref()).unwrap();
-            for idx in 0..n {
-                assert!(
-                    (svd_t.singular_values()[idx] - svd_w.singular_values()[idx]).abs()
-                        <= 1e-12 * norm
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn bidiag_svd_dc_preserves_orthogonality_on_wilkinson_repeated_and_clustered_spectra() {
-        // 1. Wilkinson-like nearly-degenerate bidiagonal matrix at `n = 129, 161`.
-        for &n in &[129_usize, 161] {
-            let mid = (n / 2) as f64;
-            let d_w: Vec<f64> = (0..n).map(|i| (mid - i as f64).abs() + 0.5).collect();
-            let e_w = vec![1.0_f64; n - 1];
-            verify_dc_bidiag_against_qr(&d_w, &e_w, 1e-13);
-        }
-
-        // 2. 10x repeated singular values (including exact 0.0) rotated by distinct left and right
-        //    dense Householder transforms (`140 x 140`).
-        let n_rep = 140_usize;
-        let levels = [
-            25.0_f64, 18.0, 12.5, 9.0, 6.0, 4.0, 2.5, 1.5, 1.0, 0.5, 0.25, 0.1, 0.01, 0.0,
-        ];
-        let mut s_rep = Vec::with_capacity(n_rep);
-        for &lv in &levels {
-            for _ in 0..10 {
-                s_rep.push(lv);
-            }
-        }
-        let u_v: Vec<f64> = (0..n_rep).map(|i| ((i + 1) as f64 * 0.37).sin()).collect();
-        let v_v: Vec<f64> = (0..n_rep).map(|i| ((i + 2) as f64 * 0.61).cos()).collect();
-        let un2: f64 = u_v.iter().map(|x| x * x).sum();
-        let vn2: f64 = v_v.iter().map(|x| x * x).sum();
-        let qu = Mat::from_fn(n_rep, n_rep, |i, j| {
-            (if i == j { 1.0 } else { 0.0 }) - 2.0 * u_v[i] * u_v[j] / un2
-        });
-        let qv = Mat::from_fn(n_rep, n_rep, |i, j| {
-            (if i == j { 1.0 } else { 0.0 }) - 2.0 * v_v[i] * v_v[j] / vn2
-        });
-        let qu_s = Mat::from_fn(n_rep, n_rep, |i, j| qu[(i, j)] * s_rep[j]);
-        let a_rep = gemm(qu_s.as_ref(), qv.as_ref().transpose(), Par::Seq).unwrap();
-        verify_full_thin_svd_vs_qr(a_rep.as_ref(), 1e-13);
-
-        // 3. Tight `1e-12` and `1e-14` singular-value clusters (`136 x 136`).
-        let n_cl = 136_usize;
-        let mut s_cl = Vec::with_capacity(n_cl);
-        for g in 0..17 {
-            let base = 20.0 - (g as f64) * 1.1;
-            for off in 0..4 {
-                s_cl.push(base - (off as f64) * 1.0e-12);
-            }
-            for off in 0..4 {
-                s_cl.push(base - 0.4 - (off as f64) * 1.0e-14);
-            }
-        }
-        let uc: Vec<f64> = (0..n_cl).map(|i| ((i + 1) as f64 * 0.49).cos()).collect();
-        let vc: Vec<f64> = (0..n_cl).map(|i| ((i + 4) as f64 * 0.73).sin()).collect();
-        let ucn: f64 = uc.iter().map(|x| x * x).sum();
-        let vcn: f64 = vc.iter().map(|x| x * x).sum();
-        let qu_c = Mat::from_fn(n_cl, n_cl, |i, j| {
-            (if i == j { 1.0 } else { 0.0 }) - 2.0 * uc[i] * uc[j] / ucn
-        });
-        let qv_c = Mat::from_fn(n_cl, n_cl, |i, j| {
-            (if i == j { 1.0 } else { 0.0 }) - 2.0 * vc[i] * vc[j] / vcn
-        });
-        let qu_cs = Mat::from_fn(n_cl, n_cl, |i, j| qu_c[(i, j)] * s_cl[j]);
-        let a_cl = gemm(qu_cs.as_ref(), qv_c.as_ref().transpose(), Par::Seq).unwrap();
-        verify_full_thin_svd_vs_qr(a_cl.as_ref(), 1e-13);
-    }
-
-    #[test]
-    fn bidiag_svd_dc_covers_deflation_stress_extreme_scales_determinism_and_validation() {
-        let n = 136_usize;
-
-        // 1. Zero off-diagonals (`e = 0`) with negative, zero, and positive diagonals.
-        let d_diag: Vec<f64> = (0..n)
-            .map(|i| (((i * 17 + 5) % 23) as f64 - 11.0) * 0.9)
-            .collect();
-        verify_dc_bidiag_against_qr(&d_diag, &vec![0.0_f64; n - 1], 1e-14);
-
-        // 2. All-zero diagonals (`d = 0, e = 1` -> stresses `alpha = 0`, `z_0 = 0` exact zero-mode
-        //    nullvector `u_0`, and tiny-`d_i` deflation across every merge level!).
-        verify_dc_bidiag_against_qr(&vec![0.0_f64; n], &vec![1.0_f64; n - 1], 1e-13);
-
-        // 3. Zero middle row (`d[n/2] = 0`, `e[n/2] = 0`) inside otherwise dense bidiagonal.
-        let mut d_mid0 = vec![2.0_f64; n];
-        let mut e_mid0 = vec![1.0_f64; n - 1];
-        d_mid0[n / 2] = 0.0;
-        e_mid0[n / 2] = 0.0;
-        verify_dc_bidiag_against_qr(&d_mid0, &e_mid0, 1e-13);
-
-        // 4. Identity, zero matrix, and rank-deficient (`140 x 132` of rank 24).
-        let id = Mat::from_fn(n, n, |i, j| if i == j { 1.0 } else { 0.0 });
-        let svd_id = ThinSvd::factor_thin(id.as_ref()).unwrap();
-        assert!(
-            svd_id
-                .singular_values()
-                .iter()
-                .all(|&v| (v - 1.0).abs() <= 1e-14)
-        );
-        verify_full_thin_svd_vs_qr(id.as_ref(), 1e-14);
-
-        let z_mat = Mat::<f64>::zeros(n, n);
-        let svd_z = ThinSvd::factor_thin(z_mat.as_ref()).unwrap();
-        assert_eq!(svd_z.singular_values(), &vec![0.0; n]);
-        verify_full_thin_svd_vs_qr(z_mat.as_ref(), 1e-14);
-
-        let lhs_rk = Mat::from_fn(140, 24, |i, j| {
-            let base = if i == j { 3.0 } else { 0.0 };
-            base + (((i + 1) * (j + 2) + (i % 7) * (j % 5)) as f64 * 0.37).sin()
-        });
-        let rhs_rk = Mat::from_fn(24, 132, |i, j| {
-            let base = if i == j { 3.0 } else { 0.0 };
-            base + (((i + 2) * (j + 1) + (i % 5) * (j % 11)) as f64 * 0.29).cos()
-        });
-        let a_rk24 = gemm(lhs_rk.as_ref(), rhs_rk.as_ref(), Par::Seq).unwrap();
-        let svd_rk24 = ThinSvd::factor_thin(a_rk24.as_ref()).unwrap();
-        assert_eq!(svd_rk24.rank(Some(1e-10)).unwrap(), 24);
-        verify_full_thin_svd_vs_qr(a_rk24.as_ref(), 1e-13);
-
-        // 5. Extreme scales (`1e-300`, `1e300`, `1e308` bounded bidiagonal, subnormal `f64::from_bits(1)`,
-        //    and 600-decade multi-scale block-diagonal) at `n = 132`.
-        let n_sc = 132_usize;
-        let base_b = Mat::from_fn(n_sc, n_sc, |i, j| {
-            if i == j {
-                0.45 * (1.0 + (i % 5) as f64 * 0.04)
-            } else if i + 1 == j {
-                0.2
-            } else {
-                0.0
-            }
-        });
-        let svd_base = ThinSvd::factor_thin_with_par(base_b.as_ref(), Par::Seq).unwrap();
-        for &scale in &[1e-300_f64, 1e300, 1e308] {
-            let scaled = Mat::from_fn(n_sc, n_sc, |i, j| base_b[(i, j)] * scale);
-            let svd_s = ThinSvd::factor_thin_with_par(scaled.as_ref(), Par::Seq).unwrap();
-            let u = svd_s.u();
-            let v = svd_s.v();
-            let utu = gemm(u.transpose(), u, Par::Seq).unwrap();
-            let vtv = gemm(v.transpose(), v, Par::Seq).unwrap();
-            let u_err = frobenius_norm(
-                Mat::from_fn(n_sc, n_sc, |i, j| {
-                    utu[(i, j)] - if i == j { 1.0 } else { 0.0 }
-                })
-                .as_ref(),
-            )
-            .unwrap();
-            let v_err = frobenius_norm(
-                Mat::from_fn(n_sc, n_sc, |i, j| {
-                    vtv[(i, j)] - if i == j { 1.0 } else { 0.0 }
-                })
-                .as_ref(),
-            )
-            .unwrap();
-            assert!(u_err <= 1e-13 && v_err <= 1e-13);
-            for idx in 0..n_sc {
-                let exp_sv = svd_base.singular_values()[idx] * scale;
-                let rel = (svd_s.singular_values()[idx] - exp_sv).abs() / exp_sv;
-                assert!(rel <= 1e-12, "scale={scale:e}, idx={idx}: rel={rel:.3e}");
-            }
-        }
-
-        // Subnormal `f64::from_bits(1)` (`2^-1074`) 128x128 anti-diagonal permutation matrix.
-        let min_sub = f64::from_bits(1);
-        let a_sub = Mat::from_fn(128, 128, |i, j| if i + j == 127 { min_sub } else { 0.0 });
-        let svd_sub = ThinSvd::factor_thin_with_par(a_sub.as_ref(), Par::Seq).unwrap();
-        assert!(svd_sub.singular_values().iter().all(|&sv| sv == min_sub));
-
-        // 600-decade multi-scale block-diagonal (`66` modes at `1e300` + `66` modes at `1e-300`).
-        let a_multi = Mat::from_fn(132, 132, |i, j| {
-            if i < 66 && j < 66 {
-                base_b[(i, j)] * 1e300
-            } else if i >= 66 && j >= 66 {
-                base_b[(i, j)] * 1e-300
-            } else {
-                0.0
-            }
-        });
-        let svd_multi = ThinSvd::factor_thin_with_par(a_multi.as_ref(), Par::Seq).unwrap();
-        assert_eq!(svd_multi.rank(Some(0.0)).unwrap(), 132);
-        assert!(svd_multi.singular_values()[0] > 1e299);
-        assert!(
-            svd_multi.singular_values()[131] > 1e-301 && svd_multi.singular_values()[131] < 1e-299
-        );
-
-        // True singular-value overflow at `128 x 128` fails closed with `Error::NumericalInstability`.
-        let over = Mat::from_fn(128, 128, |_, _| 1.0e308);
-        assert!(matches!(
-            ThinSvd::factor_thin(over.as_ref()),
-            Err(Error::NumericalInstability { .. })
-        ));
-
-        // Graded unreduced bidiagonal (`n = 130`, `d_i = 10^{-i}`, `e_i = 0.25 * 10^{-i}`):
-        // verifies checking `|z_i| <= tol` before `d_i <= tol` + keeping exact unscaled `d_orig`
-        // preserves even the `1e-129` singular value inside a single unreduced D&C tree!
-        let d_grad: Vec<f64> = (0..130_i32).map(|i| 10.0_f64.powi(-i)).collect();
-        let e_grad: Vec<f64> = (0..129_i32).map(|i| 0.25 * 10.0_f64.powi(-i)).collect();
-        verify_dc_bidiag_against_qr(&d_grad, &e_grad, 1e-13);
-        let mut d_g_dc = d_grad;
-        let mut e_g_dc = e_grad;
-        let mut ws_g = Workspace::new();
-        bidiag_svd_dc(
-            &mut d_g_dc,
-            &mut e_g_dc,
-            MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-            MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-            Par::Seq,
-            &mut ws_g,
-        )
-        .unwrap();
-        assert!(
-            d_g_dc[129] > 1e-130 && d_g_dc[129] < 1e-128,
-            "smallest graded singular value lost: {:e}",
-            d_g_dc[129]
-        );
-
-        // 6. Strict 0-ULP (`to_bits()`) determinism across `Par::Seq`, `Par::Auto`, and `Par::Threads(4)`
-        //    at `160 x 160` and tall `280 x 160`.
-        for &(m_d, n_d) in &[(160_usize, 160_usize), (280, 160)] {
-            let a_det = Mat::from_fn(m_d, n_d, |i, j| {
-                ((i as f64 + 1.0) * 0.27 + (j as f64 + 1.0) * 0.41).sin()
-                    + 0.3 * (((i + 1) * (j + 2)) as f64 * 0.05).cos()
-            });
-            let s_seq = ThinSvd::factor_thin_with_par(a_det.as_ref(), Par::Seq).unwrap();
-            let s_auto = ThinSvd::factor_thin_with_par(a_det.as_ref(), Par::Auto).unwrap();
-            let s_t4 = ThinSvd::factor_thin_with_par(a_det.as_ref(), Par::Threads(4)).unwrap();
-
-            for c in 0..n_d {
-                assert_eq!(
-                    s_seq.singular_values()[c].to_bits(),
-                    s_auto.singular_values()[c].to_bits()
-                );
-                assert_eq!(
-                    s_seq.singular_values()[c].to_bits(),
-                    s_t4.singular_values()[c].to_bits()
-                );
-                for r in 0..m_d {
-                    assert_eq!(s_seq.u()[(r, c)].to_bits(), s_auto.u()[(r, c)].to_bits());
-                    assert_eq!(s_seq.u()[(r, c)].to_bits(), s_t4.u()[(r, c)].to_bits());
-                }
-                for r in 0..n_d {
-                    assert_eq!(s_seq.v()[(r, c)].to_bits(), s_auto.v()[(r, c)].to_bits());
-                    assert_eq!(s_seq.v()[(r, c)].to_bits(), s_t4.v()[(r, c)].to_bits());
-                }
-            }
-        }
-
-        // 7. Validation & singular-values-only `0 x 0` view coverage on `bidiag_svd_dc`.
-        let mut ws = Workspace::new();
-        assert!(
-            bidiag_svd_dc(
-                &mut [],
-                &mut [],
-                MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-                MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-                Par::Seq,
-                &mut ws,
-            )
-            .is_ok()
-        );
-
-        let mut d_only: Vec<f64> = (0..70).map(|i| 1.0 + (i as f64) * 0.2).collect();
-        let mut e_only = vec![0.35_f64; 69];
-        let mut d_only_qr = d_only.clone();
-        let mut e_only_qr = e_only.clone();
-        bidiag_svd_dc(
-            &mut d_only,
-            &mut e_only,
-            MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-            MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-            Par::Seq,
-            &mut ws,
-        )
-        .unwrap();
-        bidiag_svd_qr(
-            &mut d_only_qr,
-            &mut e_only_qr,
-            MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-            MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-        )
-        .unwrap();
-        for idx in 0..70 {
-            assert!((d_only[idx] - d_only_qr[idx]).abs() <= 1e-12);
-        }
-
-        let mut d_bad = [1.0, 2.0];
-        let mut e_bad = [1.0, 2.0];
-        assert!(matches!(
-            bidiag_svd_dc(
-                &mut d_bad,
-                &mut e_bad,
-                MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-                MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-                Par::Seq,
-                &mut ws,
-            ),
-            Err(Error::DimensionMismatch { .. })
-        ));
-        let mut d_nan = [1.0, f64::INFINITY];
-        let mut e_ok = [0.5];
-        assert!(matches!(
-            bidiag_svd_dc(
-                &mut d_nan,
-                &mut e_ok,
-                MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-                MatMut::from_col_major_slice_mut(&mut [], 0, 0).unwrap(),
-                Par::Seq,
-                &mut ws,
-            ),
-            Err(Error::NonFiniteInput { .. })
-        ));
     }
 }

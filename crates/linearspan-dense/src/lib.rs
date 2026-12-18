@@ -19,6 +19,7 @@ pub mod lu;
 pub mod matrix_eq;
 pub mod qr;
 pub mod qr_small;
+mod reuse;
 pub mod schur;
 mod spectral;
 mod spectral_rank;
@@ -31,13 +32,13 @@ pub use matrix_eq::{
     khatri_rao, khatri_rao_into, kronecker, kronecker_into, solve_discrete_lyapunov,
     solve_discrete_lyapunov_into, solve_discrete_sylvester, woodbury_update,
 };
-pub use qr::ColPivQr;
+pub use qr::{ColPivQr, ColPivQrBuffer};
 pub use qr_small::{
     GivensQrState, SmallQr, WeightedMgsBasis, orthonormal_basis, weighted_mgs_project,
 };
 pub use schur::{RealSchur, real_eigenvalues};
-pub use svd::ThinSvd;
-pub use symeig::{GenSymEig, SymEig};
+pub use svd::{ThinSvd, ThinSvdBuffer};
+pub use symeig::{GenSymEig, SymEig, SymEigBuffer};
 
 use linearspan_core::{Error, MatRef, Result};
 

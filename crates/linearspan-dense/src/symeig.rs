@@ -228,6 +228,41 @@ pub struct SymEig {
     eigenvectors: Mat<f64>,
 }
 
+/// Reusable storage for the covariance decompositions in alfa.rs risk models.
+///
+/// Use [`SymEig::factor_into`] to fill the buffer. A failed call leaves the
+/// storage reusable and exposes no incomplete decomposition.
+pub struct SymEigBuffer {
+    output: SymEig,
+    work: Mat<f64>,
+    off_diag: Vec<f64>,
+    taus: Vec<f64>,
+    merge: dc::MergeScratch,
+    wy: crate::spectral::WyScratch,
+}
+
+impl Default for SymEigBuffer {
+    fn default() -> Self {
+        Self {
+            output: SymEig {
+                eigenvalues: Vec::new(),
+                eigenvectors: Mat::default(),
+            },
+            work: Mat::default(),
+            off_diag: Vec::new(),
+            taus: Vec::new(),
+            merge: dc::MergeScratch::default(),
+            wy: crate::spectral::WyScratch::default(),
+        }
+    }
+}
+
+impl core::fmt::Debug for SymEigBuffer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SymEigBuffer").finish_non_exhaustive()
+    }
+}
+
 impl SymEig {
     /// Compute the symmetric eigendecomposition $A = Q \Lambda Q^\top$ of `a` with automatic
     /// FLOP- and outer-Rayon-aware parallelism dispatch.
@@ -254,20 +289,59 @@ impl SymEig {
     ///
     /// Same error conditions as [`Self::factor`].
     pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        let mut out = SymEigBuffer::default();
+        Self::compute(a, par, &mut out, &mut Workspace::new(), false)?;
+        Ok(out.output)
+    }
+
+    /// Refresh a covariance spectrum for alfa.rs using reusable output and scratch.
+    ///
+    /// The result borrows only `out`. For fixed shape and parallelism, even a
+    /// zero input prepares storage for later dense and clustered spectra. The
+    /// caller may immediately reuse `ws` for other operations.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::factor`]. On error `out` can be used again.
+    pub fn factor_into<'a>(
+        a: MatRef<'_, f64>,
+        par: Par,
+        out: &'a mut SymEigBuffer,
+        ws: &mut Workspace,
+    ) -> Result<&'a Self> {
+        Self::compute(a, par, out, ws, true)?;
+        Ok(&out.output)
+    }
+
+    fn compute(
+        a: MatRef<'_, f64>,
+        par: Par,
+        out: &mut SymEigBuffer,
+        ws: &mut Workspace,
+        reusable: bool,
+    ) -> Result<()> {
+        use crate::reuse::{resize, resize_mat};
+
         let n = validate_non_empty_square_mat("SymEig::factor", a)?;
         validate_finite_mat_named("a", a)?;
-
+        let SymEigBuffer {
+            output:
+                Self {
+                    eigenvalues: d,
+                    eigenvectors: q,
+                },
+            work,
+            off_diag,
+            taus,
+            merge,
+            wy,
+        } = out;
+        resize_mat(q, n, n)?;
+        resize(d, n, 0.0)?;
         if n == 1 {
-            let mut val = a[(0, 0)];
-            if val == 0.0 {
-                val = 0.0;
-            }
-            let mut q = Mat::<f64>::try_zeros(1, 1)?;
             q[(0, 0)] = 1.0;
-            return Ok(Self {
-                eigenvalues: vec![val],
-                eigenvectors: q,
-            });
+            d[0] = if a[(0, 0)] == 0.0 { 0.0 } else { a[(0, 0)] };
+            return Ok(());
         }
 
         let mut min_exp = i32::MAX;
@@ -285,21 +359,39 @@ impl SymEig {
             }
         }
 
+        let reduced = n >= SYMEIG_DC_THRESHOLD;
+        if reusable || max_abs != 0.0 {
+            resize_mat(work, n, n)?;
+            // One extra slot allows rank certification after back-scaling.
+            resize(off_diag, n, 0.0)?;
+            resize(taus, n - 2, 0.0)?;
+            if reduced {
+                ws.preallocate(crate::spectral::merge_bytes(n, n, 1, par)?)?;
+                if reusable {
+                    merge.reserve(n)?;
+                    if crate::spectral::parallel_wy(n, par) {
+                        wy.prepare(n - 1, n, SYMEIG_NB, par)?;
+                    }
+                }
+            } else if reusable && n > 2 {
+                let k = (n - 2).min(SYMEIG_NB);
+                let wy_bytes =
+                    linearspan_blas::block_householder_workspace_bytes(n - 1, k, n, par)?;
+                let panel = linearspan_blas::blas3::gemm_workspace_bytes(n, n, k, par)?;
+                ws.preallocate(wy_bytes.max(panel))?;
+            }
+        }
         if max_abs == 0.0 {
-            let mut q = Mat::<f64>::try_zeros(n, n)?;
+            d.fill(0.0);
+            q.as_mut().fill(0.0);
             for i in 0..n {
                 q[(i, i)] = 1.0;
             }
-            return Ok(Self {
-                eigenvalues: vec![0.0; n],
-                eigenvectors: q,
-            });
+            return Ok(());
         }
 
         let global_shift = centered_spectrum_shift(min_exp, max_exp);
-
-        // Populate lower triangle of equilibrated symmetric matrix `work`.
-        let mut work = Mat::<f64>::try_zeros(n, n)?;
+        // Only the lower triangle participates in the reduction.
         for j in 0..n {
             work[(j, j)] = scale_by_pow2_exp(a[(j, j)], global_shift);
             for i in (j + 1)..n {
@@ -313,29 +405,21 @@ impl SymEig {
             }
         }
 
-        let mut d = vec![0.0_f64; n];
-        let mut e = vec![0.0_f64; n - 1];
-        let mut taus = vec![0.0_f64; n.saturating_sub(2)];
-        let mut q = Mat::<f64>::try_zeros(n, n)?;
-        let reduced = n >= SYMEIG_DC_THRESHOLD;
-        let mut ws = if reduced {
-            Workspace::with_capacity_bytes(crate::spectral::merge_bytes(n, n, 1, par)?)?
-        } else {
-            Workspace::new()
-        };
-        tridiag_reduce_in_place(work.as_mut(), &mut d, &mut e, &mut taus, par, &mut ws)?;
-        // D&C computes Z directly. Applying the reflectors to Z avoids forming Q and multiplying Q Z.
+        let e = &mut off_diag[..n - 1];
+        // Q is not live until the tridiagonal solve. Lend its first panel
+        // to the reduction, which clears W before each use.
+        tridiag_reduce_in_place(work.as_mut(), d, e, taus, par, ws, q.as_mut())?;
         if reduced {
-            tridiag_eig_dc(&mut d, &mut e, q.as_mut(), par, &mut ws)?;
+            tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge)?;
         }
-        accumulate_tridiag_q_in_place(work.as_ref(), &taus, q.as_mut(), reduced, par, &mut ws)?;
+        accumulate_tridiag_q_in_place(work.as_ref(), taus, q.as_mut(), reduced, par, ws, wy)?;
         if !reduced {
-            tridiag_eig_qr(&mut d, &mut e, q.as_mut())?;
+            tridiag_eig_qr(d, e, q.as_mut())?;
         }
 
         let mut lost_mode = false;
         if global_shift != 0 {
-            for lam in &mut d {
+            for lam in d.iter_mut() {
                 let unscaled = scale_by_pow2_exp(*lam, -global_shift);
                 if !unscaled.is_finite() {
                     return Err(Error::NumericalInstability {
@@ -348,7 +432,15 @@ impl SymEig {
         }
 
         if lost_mode {
-            crate::spectral_rank::check_unscaled_spectrum(a, true, &d, &mut ws)?;
+            // The reflectors and off-diagonal are dead. Reuse their storage
+            // for the modular rank witness, including after a zero warm-up.
+            let retained = d.iter().filter(|&&value| value != 0.0).count();
+            let basis = work
+                .try_as_col_major_slice_mut()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "SymEig requires column-major scratch".to_owned(),
+                })?;
+            crate::spectral_rank::check_rank(a, true, retained, basis, off_diag)?;
         }
         validate_finite_mat_named("eigenvectors", q.as_ref()).map_err(|_| {
             Error::NumericalInstability {
@@ -356,10 +448,7 @@ impl SymEig {
             }
         })?;
 
-        Ok(Self {
-            eigenvalues: d,
-            eigenvectors: q,
-        })
+        Ok(())
     }
 
     /// Eigenvalues in non-decreasing (ascending) order ($\lambda_0 \le \dots \le \lambda_{n-1}$).
@@ -1257,7 +1346,70 @@ mod tests {
         SYMEIG_NB, accumulate_tridiag_q_in_place, tridiag_reduce_in_place,
         tridiag_unblocked_col_major,
     };
-    use super::{GenSymEig, SymEig, tridiag_eig_qr};
+    use super::{GenSymEig, SymEig, SymEigBuffer, tridiag_eig_qr};
+
+    #[test]
+    fn reused_spectrum_matches_owned_after_deflation_and_failure() {
+        let mut out = SymEigBuffer::default();
+        let mut ws = Workspace::new();
+        let u = f64::from_bits(1);
+        for bad in [
+            Mat::from_fn(2, 2, |i, j| if i + j == 0 { 2.0 * u } else { u }),
+            Mat::from_fn(2, 2, |_, _| f64::MAX),
+            Mat::from_fn(131, 131, |_, _| f64::MAX),
+        ] {
+            assert!(matches!(
+                SymEig::factor_into(bad.as_ref(), Par::Seq, &mut out, &mut ws),
+                Err(Error::NumericalInstability { .. })
+            ));
+            let n = bad.nrows();
+            let identity = Mat::identity(n, n);
+            let f = SymEig::factor_into(identity.as_ref(), Par::Seq, &mut out, &mut ws).unwrap();
+            assert!(f.eigenvalues().iter().all(|&x| x == 1.0));
+            assert_eq!(
+                f.eigenvectors().as_storage_slice(),
+                identity.as_ref().as_storage_slice()
+            );
+        }
+        for (n, par) in [
+            (2, Par::Seq),
+            (33, Par::Seq),
+            (128, Par::Seq),
+            (257, Par::Threads(4)),
+            (1, Par::Seq),
+        ] {
+            let dense = Mat::from_fn_row_major(n, n, |i, j| {
+                let x = (i * 557 + j * 139 + i * j * 257 + 1) % 1021;
+                (x as f64 - 510.0) / 1024.0
+            });
+            let repeated = Mat::from_fn(n, n, |i, j| match i.abs_diff(j) {
+                0 => 2.0,
+                1 if i.min(j) % 13 != 12 => -1.0,
+                _ => 0.0,
+            });
+            let zero = Mat::<f64>::zeros(n, n);
+            for a in [&zero, &dense, &repeated, &dense, &zero] {
+                let owned = SymEig::factor_with_par(a.as_ref(), par).unwrap();
+                let cap = ws.capacity_bytes() / 8;
+                if cap > 0 {
+                    ws.try_alloc::<f64>(cap).unwrap().0.fill(f64::NAN);
+                }
+                let f = SymEig::factor_into(a.as_ref(), par, &mut out, &mut ws).unwrap();
+                ws.reset();
+                for (&x, &y) in f.eigenvalues().iter().zip(owned.eigenvalues()) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+                for j in 0..n {
+                    for i in 0..n {
+                        assert_eq!(
+                            f.eigenvectors()[(i, j)].to_bits(),
+                            owned.eigenvectors()[(i, j)].to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn assert_bitwise_symmetric(m: MatRef<'_, f64>) {
         assert_eq!(m.nrows(), m.ncols());
@@ -1420,6 +1572,7 @@ mod tests {
                     &mut taus_blk,
                     Par::Seq,
                     &mut ws,
+                    Mat::zeros(n, n).as_mut(),
                 )
                 .unwrap();
 
@@ -1462,6 +1615,7 @@ mod tests {
                     false,
                     Par::Seq,
                     &mut ws,
+                    &mut Default::default(),
                 )
                 .unwrap();
                 tridiag_eig_qr(&mut d_unblk, &mut e_unblk, q_unblk.as_mut()).unwrap();

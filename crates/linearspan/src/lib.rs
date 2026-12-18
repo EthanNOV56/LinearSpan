@@ -141,13 +141,14 @@ pub use linearspan_core::{
 
 #[cfg(feature = "dense")]
 pub use linearspan_dense::{
-    Cholesky, CholeskyJitterPolicy, ColPivQr, EquilibratedCholesky, EquilibratedLu, GenSymEig,
-    GivensQrState, Lu, RealSchur, SmallQr, SymEig, ThinSvd, WeightedMgsBasis, real_eigenvalues,
+    Cholesky, CholeskyJitterPolicy, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu,
+    GenSymEig, GivensQrState, Lu, RealSchur, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer,
+    WeightedMgsBasis, real_eigenvalues,
 };
 
 #[cfg(feature = "sparse")]
 pub use linearspan_sparse::{
     AmdOrder, BandedCholesky, CscMat, CscView, CsrMat, CsrView, SparseCholesky, amd_order,
     amd_order_csc, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
-    pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into,
+    pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into, strict_lnz_for_order,
 };

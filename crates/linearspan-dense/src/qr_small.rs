@@ -8,15 +8,15 @@
 //! perform strictly `0` heap allocations after warm-up and are 100% pure safe Rust.
 
 use linearspan_blas::{
-    apply_block_householder_left_in_place, axpy, build_block_householder_t, dot, givens_rotation,
+    apply_block_householder_left_in_place, build_block_householder_t, givens_rotation,
     householder_reflector, trsv_upper_in_place,
 };
 use linearspan_core::{
-    Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
-    exact_pow2_scale, l2_norm, validate_finite_mat_named, validate_finite_slice_named,
-    validate_non_empty_mat,
+    Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par, l2_norm,
+    validate_finite_mat_named, validate_finite_slice_named, validate_non_empty_mat,
 };
 
+pub use crate::qr::weighted::{WeightedMgsBasis, weighted_mgs_project};
 use crate::qr::{apply_householder_to_slice, factor_pivoted_columns, scale_design};
 use crate::{centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
@@ -28,7 +28,7 @@ const WY_NB: usize = 16;
 
 /// Validate a non-negative finite tolerance parameter.
 #[inline]
-fn validate_tolerance(name: &str, tol: f64) -> Result<()> {
+pub(crate) fn validate_tolerance(name: &str, tol: f64) -> Result<()> {
     if !tol.is_finite() {
         return Err(Error::NonFiniteInput {
             name: name.to_owned(),
@@ -593,7 +593,8 @@ pub fn orthonormal_basis(a: MatRef<'_, f64>, tol: f64) -> Result<Mat<f64>> {
         return Mat::<f64>::try_zeros(m, 0);
     }
     let mut taus = vec![0.0_f64; k];
-    let rank = factor_pivoted_columns(&mut qr, &mut taus, None, Some(tol))?;
+    let mut ws = Workspace::new();
+    let rank = factor_pivoted_columns(&mut qr, &mut taus, None, Some(tol), &mut ws)?;
 
     if rank == 0 {
         return Mat::<f64>::try_zeros(m, 0);
@@ -607,7 +608,6 @@ pub fn orthonormal_basis(a: MatRef<'_, f64>, tol: f64) -> Result<Mat<f64>> {
 
     let par = auto_gemm_par(m, rank, rank);
     let mut t_mat = Mat::<f64>::try_zeros(WY_NB.min(rank), WY_NB.min(rank))?;
-    let mut ws = Workspace::new();
 
     let mut b1 = rank;
     while b1 > 0 {
@@ -622,371 +622,6 @@ pub fn orthonormal_basis(a: MatRef<'_, f64>, tol: f64) -> Result<Mat<f64>> {
     }
 
     Ok(q)
-}
-
-/// Overflow- and underflow-safe weighted inner product $\sum_i w_i x_i y_i$.
-#[inline]
-fn weighted_dot(weights: Option<&[f64]>, x: &[f64], y: &[f64]) -> Result<f64> {
-    match weights {
-        None => dot(x, y),
-        Some(w) => {
-            let mut sum = 0.0_f64;
-            for ((&wi, &xi), &yi) in w.iter().zip(x.iter()).zip(y.iter()) {
-                sum = (wi * xi).mul_add(yi, sum);
-            }
-            Ok(sum)
-        }
-    }
-}
-
-/// Overflow- and underflow-safe weighted Euclidean norm $\sqrt{\sum_i w_i x_i^2}$ for $w_i \ge 0$.
-fn weighted_l2_norm(weights: Option<&[f64]>, x: &[f64]) -> f64 {
-    match weights {
-        None => l2_norm(x),
-        Some(w) => {
-            let mut max_term = 0.0_f64;
-            for (&wi, &xi) in w.iter().zip(x.iter()) {
-                if wi > 0.0 && xi != 0.0 {
-                    let t = wi.sqrt() * xi.abs();
-                    if !t.is_finite() {
-                        return f64::INFINITY;
-                    }
-                    if t > max_term {
-                        max_term = t;
-                    }
-                }
-            }
-            if max_term == 0.0 {
-                return 0.0;
-            }
-            let scale = exact_pow2_scale(max_term);
-            let mut sum = 0.0_f64;
-            let mut comp = 0.0_f64;
-            for (&wi, &xi) in w.iter().zip(x.iter()) {
-                if wi > 0.0 && xi != 0.0 {
-                    let s = (wi.sqrt() * xi) / scale;
-                    let sq = s * s;
-                    let t = sum + sq;
-                    if sum >= sq {
-                        comp += (sum - t) + sq;
-                    } else {
-                        comp += (sq - t) + sum;
-                    }
-                    sum = t;
-                }
-            }
-            (sum + comp).sqrt() * scale
-        }
-    }
-}
-
-/// Reusable two-pass weighted Modified Gram-Schmidt (MGS2) orthonormal basis $Q \in \mathbb{R}^{m \times r}$
-/// satisfying $Q^\top W Q = I_r$ ($W = \operatorname{diag}(w)$ or $I_m$).
-///
-/// Built once from covariate columns and weights, then reused across arbitrarily many target
-/// vectors via zero-allocation [`Self::project_residual_in_place`] (e.g., cross-sectional FWL
-/// factor neutralization).
-#[derive(Debug, Clone)]
-pub struct WeightedMgsBasis {
-    /// Column-major `m x rank` matrix of $W$-orthonormal basis columns ($Q^\top W Q = I_r$).
-    basis: Mat<f64>,
-    /// Optional non-negative observation weights (length `m`).
-    weights: Option<Vec<f64>>,
-    /// Original covariate column count `k`.
-    input_ncols: usize,
-    /// Indices of linearly independent input columns retained in `basis`.
-    kept_columns: Vec<usize>,
-}
-
-impl WeightedMgsBasis {
-    /// Default relative residual norm cutoff (`1e-9`, corresponding to `norm2 > 1e-18 * orig_norm2`).
-    pub const DEFAULT_REL_TOL: f64 = 1e-9;
-
-    /// Build a reusable two-pass weighted MGS basis from covariate matrix `x` ($m \times k$) and
-    /// optional non-negative observation weights `weights`.
-    ///
-    /// Zero or collinear columns (residual $W$-norm $\le \text{rel\_tol} \cdot \text{orig\_norm}$)
-    /// are skipped gracefully and excluded from [`Self::kept_columns`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidInput`] if `x` is empty, `rel_tol < 0.0`, or any weight is
-    /// negative; [`Error::DimensionMismatch`] if `weights.len() != x.nrows()`;
-    /// [`Error::NonFiniteInput`] if `x`, `weights`, or `rel_tol` contains non-finite values; or
-    /// [`Error::AllocationFailed`] on allocation failure.
-    pub fn build(x: MatRef<'_, f64>, weights: Option<&[f64]>, rel_tol: f64) -> Result<Self> {
-        validate_non_empty_mat(x)?;
-        validate_finite_mat_named("x", x)?;
-        validate_tolerance("rel_tol", rel_tol)?;
-
-        let m = x.nrows();
-        let k = x.ncols();
-        if let Some(w) = weights {
-            if w.len() != m {
-                return Err(Error::DimensionMismatch {
-                    context: "WeightedMgsBasis::build weights length".to_owned(),
-                    expected: m,
-                    actual: w.len(),
-                });
-            }
-            validate_finite_slice_named("weights", w)?;
-            for (idx, &wi) in w.iter().enumerate() {
-                if wi < 0.0 {
-                    return Err(Error::InvalidInput {
-                        detail: format!(
-                            "WeightedMgsBasis::build requires non-negative weights, got {wi} at index {idx}"
-                        ),
-                    });
-                }
-            }
-        }
-
-        let mut cols_q: Vec<Vec<f64>> = Vec::with_capacity(k);
-        let mut kept_columns: Vec<usize> = Vec::with_capacity(k);
-        let mut v = vec![0.0_f64; m];
-
-        for j in 0..k {
-            let mut col_max = 0.0_f64;
-            for (i, dst) in v.iter_mut().enumerate() {
-                let val = x[(i, j)];
-                let av = val.abs();
-                if av > col_max {
-                    col_max = av;
-                }
-                *dst = val;
-            }
-            if col_max == 0.0 {
-                continue;
-            }
-            // Pre-scale candidate column by exact power of two so `1e308` or subnormal columns
-            // never overflow/underflow `weighted_l2_norm` (column span is scale-invariant).
-            let col_shift = -ilog2_floor_pos(col_max);
-            for dst in v.iter_mut() {
-                *dst = scale_by_pow2_exp(*dst, col_shift);
-            }
-
-            let orig_norm = weighted_l2_norm(weights, &v);
-            if !orig_norm.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("WeightedMgsBasis::build column {j} norm became non-finite"),
-                });
-            }
-            if orig_norm == 0.0 {
-                continue;
-            }
-
-            // Two-pass weighted Modified Gram-Schmidt for machine-precision W-orthogonality.
-            for _pass in 0..2 {
-                for q_l in &cols_q {
-                    let alpha = weighted_dot(weights, q_l, &v)?;
-                    if !alpha.is_finite() {
-                        return Err(Error::NumericalInstability {
-                            detail: format!(
-                                "WeightedMgsBasis::build projection coefficient became non-finite on column {j}"
-                            ),
-                        });
-                    }
-                    if alpha != 0.0 {
-                        axpy(-alpha, q_l, &mut v)?;
-                    }
-                }
-            }
-
-            let res_norm = weighted_l2_norm(weights, &v);
-            if !res_norm.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "WeightedMgsBasis::build residual norm became non-finite on column {j}"
-                    ),
-                });
-            }
-            if res_norm == 0.0 || res_norm <= rel_tol * orig_norm {
-                continue;
-            }
-
-            let mut q_new = vec![0.0_f64; m];
-            for (dst, &vi) in q_new.iter_mut().zip(v.iter()) {
-                let scaled = vi / res_norm;
-                if !scaled.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!(
-                            "WeightedMgsBasis::build normalization became non-finite on column {j}"
-                        ),
-                    });
-                }
-                *dst = scaled;
-            }
-            cols_q.push(q_new);
-            kept_columns.push(j);
-        }
-
-        let rank = cols_q.len();
-        let mut basis = Mat::<f64>::try_zeros(m, rank)?;
-        if let Some(flat) = basis.try_as_col_major_slice_mut() {
-            for (l, q_l) in cols_q.iter().enumerate() {
-                flat[l * m..(l + 1) * m].copy_from_slice(q_l);
-            }
-        }
-
-        Ok(Self {
-            basis,
-            weights: weights.map(<[f64]>::to_vec),
-            input_ncols: k,
-            kept_columns,
-        })
-    }
-
-    /// Number of observations $m$.
-    #[inline]
-    #[must_use]
-    pub const fn nrows(&self) -> usize {
-        self.basis.nrows()
-    }
-
-    /// Number of input covariate columns $k$.
-    #[inline]
-    #[must_use]
-    pub const fn input_ncols(&self) -> usize {
-        self.input_ncols
-    }
-
-    /// Number of linearly independent basis vectors $r \le k$ retained.
-    #[inline]
-    #[must_use]
-    pub const fn rank(&self) -> usize {
-        self.basis.ncols()
-    }
-
-    /// View of the $m \times r$ $W$-orthonormal basis $Q$ ($Q^\top W Q = I_r$).
-    #[inline]
-    #[must_use]
-    pub fn basis(&self) -> MatRef<'_, f64> {
-        self.basis.as_ref()
-    }
-
-    /// Original indices of the covariate columns retained in [`Self::basis`].
-    #[inline]
-    #[must_use]
-    pub fn kept_columns(&self) -> &[usize] {
-        &self.kept_columns
-    }
-
-    /// Project `y` in place onto the $W$-orthogonal complement of [`Self::basis`]
-    /// ($y \leftarrow y - Q (Q^\top W y)$) via two-pass reorthogonalized projection with strictly
-    /// `0` heap allocations.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `y.len() != self.nrows()`,
-    /// [`Error::NonFiniteInput`] if `y` contains non-finite values, or
-    /// [`Error::NumericalInstability`] if projection overflows to non-finite values.
-    pub fn project_residual_in_place(&self, y: &mut [f64]) -> Result<()> {
-        let m = self.nrows();
-        if y.len() != m {
-            return Err(Error::DimensionMismatch {
-                context: "WeightedMgsBasis::project_residual_in_place y length".to_owned(),
-                expected: m,
-                actual: y.len(),
-            });
-        }
-        validate_finite_slice_named("y", y)?;
-        let r = self.rank();
-        if r == 0 {
-            return Ok(());
-        }
-
-        let q_flat = self
-            .basis
-            .try_as_col_major_slice()
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "internal WeightedMgsBasis is not column-major".to_owned(),
-            })?;
-        let w = self.weights.as_deref();
-
-        for _pass in 0..2 {
-            for l in 0..r {
-                let q_l = &q_flat[l * m..(l + 1) * m];
-                let alpha = weighted_dot(w, q_l, y)?;
-                if !alpha.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "WeightedMgsBasis projection coefficient became non-finite"
-                            .to_owned(),
-                    });
-                }
-                if alpha != 0.0 {
-                    axpy(-alpha, q_l, y)?;
-                }
-            }
-        }
-        if y.iter().any(|v| !v.is_finite()) {
-            return Err(Error::NumericalInstability {
-                detail: "WeightedMgsBasis projection produced non-finite residuals".to_owned(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Copy `y` into `out` and project onto the $W$-orthogonal complement with strictly `0` heap
-    /// allocations.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], or
-    /// [`Error::NumericalInstability`].
-    pub fn project_residual_into(&self, y: &[f64], out: &mut [f64]) -> Result<()> {
-        let m = self.nrows();
-        if y.len() != m {
-            return Err(Error::DimensionMismatch {
-                context: "WeightedMgsBasis::project_residual_into y length".to_owned(),
-                expected: m,
-                actual: y.len(),
-            });
-        }
-        if out.len() != m {
-            return Err(Error::DimensionMismatch {
-                context: "WeightedMgsBasis::project_residual_into out length".to_owned(),
-                expected: m,
-                actual: out.len(),
-            });
-        }
-        validate_finite_slice_named("y", y)?;
-        out.copy_from_slice(y);
-        self.project_residual_in_place(out)
-    }
-
-    /// Project `y` onto the $W$-orthogonal complement of [`Self::basis`], returning a newly
-    /// allocated 64-byte aligned residual column [`Col<f64>`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn project_residual(&self, y: &[f64]) -> Result<Col<f64>> {
-        let mut out = Col::<f64>::try_zeros(self.nrows())?;
-        self.project_residual_into(y, out.as_mut_slice())?;
-        Ok(out)
-    }
-}
-
-/// Convenience one-shot two-pass weighted Modified Gram-Schmidt residual projection
-/// $e = (I - Q Q^\top W) y$ of `y` orthogonal to the columns of `x` under optional non-negative
-/// observation weights `weights`.
-///
-/// For repeated projections against the same design matrix `x` and weights, prefer constructing
-/// [`WeightedMgsBasis::build`] once and calling [`WeightedMgsBasis::project_residual_in_place`].
-///
-/// # Errors
-///
-/// Propagates validation or numerical errors from [`WeightedMgsBasis::build`] and
-/// [`WeightedMgsBasis::project_residual`].
-pub fn weighted_mgs_project(
-    x: MatRef<'_, f64>,
-    weights: Option<&[f64]>,
-    y: &[f64],
-    rel_tol: f64,
-) -> Result<Col<f64>> {
-    let basis = WeightedMgsBasis::build(x, weights, rel_tol)?;
-    basis.project_residual(y)
 }
 
 /// Incremental Givens-QR least-squares state maintaining a row-major $(p + 1) \times (p + 1)$

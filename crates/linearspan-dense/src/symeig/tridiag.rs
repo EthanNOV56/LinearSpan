@@ -6,7 +6,7 @@ use linearspan_blas::{
     apply_block_householder_left_in_place, axpy, blas3::syr2k_lower_into,
     build_block_householder_t, dot, gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
 };
-use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace};
+use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace};
 
 /// Panel block size for `dsytrd`/`dlatrd` blocked Householder tridiagonalization and `dorgtr`
 /// compact-WY orthogonal accumulation.
@@ -256,6 +256,7 @@ pub(crate) fn tridiag_reduce_in_place(
     taus: &mut [f64],
     par: Par,
     ws: &mut Workspace,
+    mut w_store: MatMut<'_, f64>,
 ) -> Result<()> {
     let n = a.nrows();
     if n == 0 {
@@ -267,12 +268,8 @@ pub(crate) fn tridiag_reduce_in_place(
     }
 
     let mut z_buf = [0.0_f64; SYMEIG_NB];
-    let mut p_buf = vec![0.0_f64; n];
-    let mut w_store = if n >= SYMEIG_NB + 2 {
-        Mat::<f64>::try_zeros(n, SYMEIG_NB)?
-    } else {
-        Mat::<f64>::try_zeros(0, 0)?
-    };
+    // Only the final unblocked remainder needs a temporary vector.
+    let mut p_buf = [0.0_f64; SYMEIG_NB + 1];
 
     let mut k0 = 0_usize;
     while k0 + SYMEIG_NB + 1 < n {
@@ -281,7 +278,7 @@ pub(crate) fn tridiag_reduce_in_place(
         let rem = m - nb;
 
         let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, m, m)?;
-        let mut w_mat = w_store.as_mut().subrows_mut(0, m)?;
+        let mut w_mat = w_store.reborrow_mut().submatrix_mut(0, 0, m, nb)?;
 
         reduce_panel_dlatrd(
             par,
@@ -522,6 +519,7 @@ pub(crate) fn accumulate_tridiag_q_in_place(
     reduced: bool,
     par: Par,
     ws: &mut Workspace,
+    wy: &mut crate::spectral::WyScratch,
 ) -> Result<()> {
     let n = a_factors.nrows();
     if !reduced {
@@ -535,7 +533,7 @@ pub(crate) fn accumulate_tridiag_q_in_place(
     }
 
     if reduced && crate::spectral::parallel_wy(n, par) {
-        return crate::spectral::WyScratch::default().apply(
+        return wy.apply(
             a_factors.subrows(1, n - 1)?,
             taus,
             q.subrows_mut(1, n - 1)?,
