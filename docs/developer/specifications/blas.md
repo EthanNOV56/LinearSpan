@@ -56,11 +56,20 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
   corresponding small tests use the work volume and the output dimension.
   Other [direct kernels](../../../crates/linearspan-blas/src/simd/x86_avx2_direct.rs)
   also depend on shape, strides and scalar coefficients.
-  For compact overwrites, a kernel may compute the first few columns in
-  scratch before writing any output. A finite strip proves every entry
-  of the left factor and the covered columns of the right factor finite.
-  Check the remaining columns directly. If a sum is non-finite, check
-  both factors to distinguish arithmetic overflow from invalid input.
+  For compact overwrites a kernel can check the inputs by computing
+  part of the requested product in scratch. The selected tiles must
+  cover every row of the left factor and every column of the right
+  factor that is not checked directly. A non-finite operand cannot
+  produce a finite dot product. If any staged sum is non-finite,
+  leave the output untouched and check both factors to distinguish
+  arithmetic overflow from invalid input.
+- For a single depth panel, the [streaming kernel](../../../crates/linearspan-blas/src/simd/stream.rs)
+  checks one 8 × 6 tile per complete group of six columns. It cycles
+  through the row blocks and checks any trailing columns directly.
+  When a column of the left factor starts `h` elements before a
+  32-byte boundary, one block joins its first `h` and last `8 − h`
+  rows. The interior blocks start on aligned addresses. Each row keeps
+  its original FMA order and returns to its original output position.
 - An overwrite with `alpha = 1` and `beta = 0` can use 16 × 3 strips for
   unit-stride columns. Misaligned panels may be packed for reuse. The
   [overwrite path](../../../crates/linearspan-blas/src/simd/x86_avx2.rs)

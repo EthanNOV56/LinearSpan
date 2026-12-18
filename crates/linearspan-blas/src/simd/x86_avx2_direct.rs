@@ -278,7 +278,7 @@ pub(crate) fn try_checked_stream(
         return false;
     };
     // On efficiency cores keep the ordinary stream and broadcast order.
-    if !a.as_ptr().addr().is_multiple_of(32) || prefer_tall_tile() {
+    if prefer_tall_tile() {
         return false;
     }
     // SAFETY: AVX2 and FMA are present. Both compact inputs are shared,
@@ -1563,26 +1563,40 @@ mod tests {
 
     #[test]
     fn checked_stream_visits_every_strip_before_any_write() {
+        // Aligned allocation makes these the four possible residues mod 32.
+        for offset in 0..4 {
+            check_stream_offset(offset);
+        }
+    }
+
+    fn check_stream_offset(offset: usize) {
         if !has_avx2_fma() {
             return;
         }
+        let head = (4 - offset) % 4;
         let (m, n, k) = if cfg!(miri) {
             (32, 29, 13)
         } else {
             (112, 101, 193)
         };
-        let run = |c: &mut [f64], a: &Mat<f64>, b: &Mat<f64>| {
+        let run = |c: &mut [f64], a: &MatMut<'_, f64>, b: &Mat<f64>| {
             let (a, b) = (a.as_ref().as_storage_slice(), b.as_ref().as_storage_slice());
             // SAFETY: The runtime check above verifies both features. The
             // compact factors and exclusive output cover the stated extents,
             // n/6 >= m/8 and n <= 2*MC. Array accesses allow unaligned data.
             unsafe { crate::simd::stream::checked_stream(c, a, b, m, n, k) }
         };
-        let mut a = Mat::from_fn(m, k, |i, p| match (i + p) % 13 {
-            0 => -0.,
-            1 => f64::from_bits(3),
-            _ => ((7 * i + p) % 17) as f64 / 8. - 1.,
-        });
+        let mut storage = linearspan_core::AlignedVec::<f64>::try_zeroed(offset + m * k).unwrap();
+        let data = &mut storage.as_mut_slice()[offset..];
+        for (index, x) in data.iter_mut().enumerate() {
+            let (i, p) = (index % m, index / m);
+            *x = match (i + p) % 13 {
+                0 => -0.,
+                1 => f64::from_bits(3),
+                _ => ((7 * i + p) % 17) as f64 / 8. - 1.,
+            };
+        }
+        let mut a = MatMut::from_col_major_slice_mut(data, m, k).unwrap();
         let mut b = Mat::from_fn(k, n, |p, j| ((19 * p + j) % 31) as f64 / 16. - 1.);
         let mut c = vec![-3.; m * n + 2];
         assert!(run(&mut c[1..=m * n], &a, &b));
@@ -1613,7 +1627,16 @@ mod tests {
         }
         c.fill(-3.);
         b[(0, 0)] = 0.;
-        for &(i, p) in &[(0, 0), (m - 1, k - 1), (m / 2, k / 2)] {
+        // Include both sides of each join and the last, shortened column.
+        for (i, p) in [
+            (0, 0),
+            (m - 1, k - 1),
+            (m / 2, k / 2),
+            (head.saturating_sub(1), k - 1),
+            (head, k - 1),
+            (m - 9 + head, k - 1),
+            (m - 8 + head, k - 1),
+        ] {
             let old = a[(i, p)];
             a[(i, p)] = f64::INFINITY;
             assert!(!run(&mut c[1..=m * n], &a, &b));
@@ -1625,7 +1648,8 @@ mod tests {
             assert!(!run(&mut c[1..=m * n], &a, &b));
             b[(p, j)] = old;
         }
-        a[(0, 0)] = f64::MAX;
+        // The first witness starts at the first aligned row.
+        a[(head, 0)] = f64::MAX;
         b[(0, 0)] = 2.;
         assert!(!run(&mut c[1..=m * n], &a, &b));
         assert!(c.iter().all(|&x| x == -3.));
@@ -1640,7 +1664,7 @@ mod tests {
             &mut Workspace::new(),
         )
         .unwrap();
-        assert_eq!(out[(0, 0)], f64::INFINITY);
+        assert_eq!(out[(head, 0)], f64::INFINITY);
     }
 
     #[test]

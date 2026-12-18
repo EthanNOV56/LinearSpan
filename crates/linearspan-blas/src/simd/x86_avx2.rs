@@ -168,12 +168,12 @@ pub(super) fn stream_tile<const P: bool>(
     a: &[[f64; MR]],
     step: usize,
     b: [&[f64]; NR],
-    i: usize,
+    take: impl Fn(&[[f64; MR]]) -> [f64; MR],
 ) -> Acc8x6 {
     let [b0, b1, b2, b3, b4, b5] = b;
     let mut acc = Acc8x6::zero();
     for (p, col) in a.chunks(step).enumerate() {
-        let left = &col[i];
+        let left = take(col);
         rank1_update_8x6!(acc, left, [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]], P);
     }
     acc
@@ -648,7 +648,7 @@ pub(super) fn overwrite_columns<
                     let step = panel.lda / MR;
                     // The last active column can end before its padding.
                     let part = &a[..a.len().min(step * panel.depth)];
-                    stream_tile::<false>(part, step, cols, i)
+                    stream_tile::<false>(part, step, cols, |col| col[i])
                 } else {
                     accumulate_8x6_columns::<false>(&a[i..], panel.lda / MR, cols)
                 };
