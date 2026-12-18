@@ -32,7 +32,7 @@ use crate::blas3::scale_or_zero_symmetric;
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::packing::{
-    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, KC, MC, MICRO_KC, MR, NC, NR,
+    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectColumns, KC, MC, MICRO_KC, MR, NC, NR,
     blis_single_slab_scratch_elems, distribute_strips, is_small_gemm, is_small_symmetric,
     mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel,
     pack_b_weighted_micro_6, pack_b_weighted_panel, packed_a_elems, packed_b_elems,
@@ -521,48 +521,6 @@ fn gemm_slab_small_avx2_fma(
     }
 }
 
-/// A compact right panel can be streamed one column at a time instead
-/// of transposing it into NR-wide strips. A single MC block never reuses
-/// B across row blocks. Otherwise bound its address span by one NC×KC panel.
-#[derive(Clone, Copy)]
-struct DirectColumns<'a> {
-    right: &'a [f64],
-    stride: usize,
-    left: Option<(&'a [[f64; MR]], usize)>,
-}
-
-impl<'a> DirectColumns<'a> {
-    fn select(c: &MatMut<'_, f64>, a: MatRef<'a, f64>, b: MatRef<'a, f64>) -> Option<Self> {
-        let (right, stride) = b.try_strided_col_major()?;
-        if a.nrows() > MC && stride.saturating_mul(b.ncols().min(NC)) > NC * KC {
-            return None;
-        }
-        // A direct strip has no padded bottom lanes. A column split
-        // preserves the full height, and a short stride limits cache misses.
-        let left = a.try_strided_col_major().and_then(|(data, lda)| {
-            (c.is_col_major()
-                && a.nrows().is_multiple_of(MR)
-                && lda.is_multiple_of(MR)
-                && lda <= 2 * MC)
-                .then_some((data.as_chunks::<MR>().0, lda / MR))
-        });
-        Some(Self {
-            right,
-            stride,
-            left,
-        })
-    }
-
-    fn columns(self, start: usize, width: usize, p0: usize, kc: usize) -> [&'a [f64]; NR] {
-        // Replicate the last active column in unused lanes. The epilogue
-        // only writes width columns and no padding is ever read.
-        std::array::from_fn(|j| {
-            let offset = (start + j.min(width - 1)) * self.stride + p0;
-            &self.right[offset..offset + kc]
-        })
-    }
-}
-
 /// Full 16-row strips need four vectors of A per rank-one update.
 /// Keep up to three broadcasts live and stream each A vector once
 /// across them. The 12 independent accumulators use the remaining YMMs.
@@ -809,6 +767,46 @@ fn gemm_slab_packed_avx2_fma(
     }
     if k == 0 || alpha == 0.0 {
         scale_or_zero_mat(c_slab, beta);
+        return;
+    }
+
+    // LU, pivoted QR and bidiagonalization subtract a shallow product.
+    // Reuse one packed B strip across all rows. Stream A only if aligned
+    // and within four MC x KC panels (1 MiB), limiting cache misses.
+    if alpha == -1.
+        && beta == 1.
+        && k <= MICRO_KC
+        && direct.is_none()
+        && b.is_row_major()
+        && c_slab.is_col_major()
+        && let Some((data, lda)) = a.try_strided_col_major()
+        && lda.saturating_mul(k) <= 4 * MC * KC
+        && data[row_off..].as_ptr().addr().is_multiple_of(32)
+        && m.is_multiple_of(MR)
+        && lda.is_multiple_of(MR)
+        && let Ok((mut full, tail)) = c_slab.reborrow_mut().split_at_col_mut(n / NR * NR)
+    {
+        let data = data[row_off..].as_chunks::<MR>().0;
+        let step = lda / MR;
+        let pb = &mut scratch[..NR * k];
+        let mut j0 = 0;
+        while let Some(cols) = full.col_slices_6_mut(0, j0, m) {
+            pack_b_micro_6(b, 0, k, col_off + j0, NR, pb);
+            let mut dst = cols.map(|col| col.as_chunks_mut::<MR>().0);
+            for i in 0..m / MR {
+                let mut acc = Acc8x6::zero();
+                for (p, row) in pb.as_chunks::<NR>().0.iter().enumerate() {
+                    rank1_update_8x6!(acc, data[p * step + i], row);
+                }
+                for (col, values) in dst.iter_mut().zip(acc.to_cols()) {
+                    for (slot, v) in col[i].iter_mut().zip(values) {
+                        *slot = (-1.0_f64).mul_add(v, *slot);
+                    }
+                }
+            }
+            j0 += NR;
+        }
+        gemm_slab_small_avx2_fma(beta, tail, alpha, a, b, row_off, col_off + j0);
         return;
     }
 
@@ -1902,6 +1900,74 @@ mod tests {
                     }
                     assert_eq!(out[(i, j)].to_bits(), expected.to_bits());
                     assert_eq!(threaded[(i, j)].to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shallow_update_matches_ordered_fma_with_padded_slabs() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // Exercise the packed driver directly. Miri's reduced KC otherwise
+        // routes every eligible depth through the stack-only dispatcher.
+        let cases: &[(usize, usize, usize)] = if cfg!(miri) {
+            &[(8, 11, 15)]
+        } else {
+            &[(40, 24, 32), (136, 49, 47), (208, 53, 48), (40, 31, 64)]
+        };
+        let (r, s) = (4, 2);
+        for &(m, n, k) in cases {
+            let a = Mat::from_fn(m + 8, k, |i, p| {
+                if !(r..r + m).contains(&i) {
+                    f64::NAN
+                } else if i == r {
+                    -0.
+                } else if i == r + 1 {
+                    f64::from_bits(1)
+                } else {
+                    ((7 * i + 3 * p) % 29) as f64 / 13. - 1.
+                }
+            });
+            let b = Mat::from_fn_row_major(k, n + 5, |p, j| {
+                if (s..s + n).contains(&j) {
+                    ((p + 11 * j) % 23) as f64 / 11. - 1.
+                } else {
+                    f64::INFINITY
+                }
+            });
+            let mut out = Mat::from_fn(m + 3, n, |i, _| if i <= 2 { -0. } else { 0.375 });
+            let before = out.clone();
+            let mut scratch = vec![0.; blis_single_slab_scratch_elems(m, n, k)];
+            let slab = out.as_mut().subrows_mut(2, m).unwrap();
+            // SAFETY: AVX2 and FMA were checked above. A and B cover this
+            // entire slab, and scratch and output are disjoint allocations.
+            // Vector loads and stores support unaligned slice addresses.
+            unsafe {
+                gemm_slab_packed_avx2_fma(
+                    1.,
+                    slab,
+                    -1.,
+                    a.as_ref(),
+                    b.as_ref(),
+                    r,
+                    s,
+                    &mut scratch,
+                    None,
+                );
+            }
+            for j in 0..n {
+                for i in 0..m + 3 {
+                    let mut expected = before[(i, j)];
+                    if (2..2 + m).contains(&i) {
+                        let mut dot = 0.;
+                        for p in 0..k {
+                            dot = a[(r + i - 2, p)].mul_add(b[(p, s + j)], dot);
+                        }
+                        expected = (-1.0_f64).mul_add(dot, expected);
+                    }
+                    assert_eq!(out[(i, j)].to_bits(), expected.to_bits(), "({i}, {j})");
                 }
             }
         }

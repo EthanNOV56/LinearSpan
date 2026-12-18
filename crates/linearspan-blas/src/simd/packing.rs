@@ -580,6 +580,58 @@ pub(crate) fn run_symmetric_lower_packed(
     Ok(())
 }
 
+/// A compact right panel can be streamed one column at a time instead
+/// of transposing it into NR-wide strips. A single MC block never reuses
+/// B across row blocks. Otherwise bound its address span by one NC×KC panel.
+#[derive(Clone, Copy)]
+pub(super) struct DirectColumns<'a> {
+    right: &'a [f64],
+    stride: usize,
+    pub(super) left: Option<(&'a [[f64; MR]], usize)>,
+}
+
+impl<'a> DirectColumns<'a> {
+    pub(super) fn select(
+        c: &MatMut<'_, f64>,
+        a: MatRef<'a, f64>,
+        b: MatRef<'a, f64>,
+    ) -> Option<Self> {
+        let (right, stride) = b.try_strided_col_major()?;
+        if a.nrows() > MC && stride.saturating_mul(b.ncols().min(NC)) > NC * KC {
+            return None;
+        }
+        // A direct strip has no padded bottom lanes. A column split
+        // preserves the full height, and a short stride limits cache misses.
+        let left = a.try_strided_col_major().and_then(|(data, lda)| {
+            (c.is_col_major()
+                && a.nrows().is_multiple_of(MR)
+                && lda.is_multiple_of(MR)
+                && lda <= 2 * MC)
+                .then_some((data.as_chunks::<MR>().0, lda / MR))
+        });
+        Some(Self {
+            right,
+            stride,
+            left,
+        })
+    }
+
+    pub(super) fn columns(
+        self,
+        start: usize,
+        width: usize,
+        p0: usize,
+        kc: usize,
+    ) -> [&'a [f64]; NR] {
+        // Replicate the last active column in unused lanes. The epilogue
+        // only writes width columns and no padding is ever read.
+        std::array::from_fn(|j| {
+            let offset = (start + j.min(width - 1)) * self.stride + p0;
+            &self.right[offset..offset + kc]
+        })
+    }
+}
+
 /// Pack a single `mr_rem x kc` (`mr_rem <= 8`) micro-panel of `a[r0..r0 + mr_rem, k0..k0 + kc]`
 /// into `dst[..8 * kc]` with zero-padded remainder lanes (`mr_rem..8`).
 #[inline]
