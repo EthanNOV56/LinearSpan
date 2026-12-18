@@ -46,6 +46,11 @@ fn parallel_columns_preserve_permutation_factors_and_padding() {
     let mut perm = vec![0; n];
     let mut ws = Workspace::new();
     for t in [2, 3, 4, usize::MAX] {
+        // A compact input distributes the swaps on both sides of the
+        // panel. A padded view below replays those same swaps in order.
+        let compact = Lu::factor_with_par(a.as_ref(), Par::Threads(t)).unwrap();
+        assert_eq!(compact.parity_sign(), lu.parity_sign());
+        assert_eq!(compact.row_permutation(), lu.row_permutation());
         let mut out = MatMut::from_strided_slice_mut(&mut data, n, n, 1, n + 1).unwrap();
         out.copy_from(a.as_ref()).unwrap();
         let sign =
@@ -54,7 +59,9 @@ fn parallel_columns_preserve_permutation_factors_and_padding() {
         assert_eq!(perm, lu.row_permutation());
         for j in 0..n {
             for i in 0..n {
-                assert_eq!(out[(i, j)].to_bits(), lu.factors()[(i, j)].to_bits());
+                let bits = lu.factors()[(i, j)].to_bits();
+                assert_eq!(out[(i, j)].to_bits(), bits);
+                assert_eq!(compact.factors()[(i, j)].to_bits(), bits);
             }
         }
         assert!(data.chunks_exact(n + 1).all(|col| col[n].is_nan()));

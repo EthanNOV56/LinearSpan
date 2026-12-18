@@ -676,6 +676,9 @@ fn check_parallel_factor_batch() -> linearspan_core::Result<(AllocSnapshot, Allo
         }
     });
     let mut panel_factor = Mat::zeros(panel_n, panel_n);
+    // Force full panels of nontrivial swaps, including the parallel
+    // replay on columns to the left and right of the active panel.
+    let permuted = Mat::from_fn(n, n, |i, j| a[((i + n / 2) % n, j)]);
     let mut work = Mat::zeros(n, n);
     let rhs = Mat::from_fn(n, 1, |i, _| (i % 17) as f64);
     let mut fit = Mat::zeros(n, 1);
@@ -700,7 +703,7 @@ fn check_parallel_factor_batch() -> linearspan_core::Result<(AllocSnapshot, Allo
             panel_factor.as_mut().copy_from(panel_input.as_ref())?;
             Cholesky::factor_in_place(panel_factor.as_mut(), p, &mut ws)?;
             save(panel_factor.as_ref());
-            work.as_mut().copy_from(src)?;
+            work.as_mut().copy_from(permuted.as_ref())?;
             Lu::factor_in_place(work.as_mut(), &mut perm, p, &mut ws)?;
             save(work.as_ref());
             let q = ColPivQr::factor_into(src, None, p, &mut qr, &mut ws)?;

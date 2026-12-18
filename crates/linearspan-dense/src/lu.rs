@@ -11,13 +11,15 @@
 //!   binary exponents before scaling, eliminating intermediate float underflow/overflow even when
 //!   rows and columns simultaneously span `1e-300..1e300`.
 
+use std::sync::Mutex;
+
 use linearspan_blas::{
     blas1::with_fma, trsm_unit_lower_left_in_place, trsm_upper_left_in_place,
     trsv_unit_lower_in_place, trsv_upper_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
-    Workspace, auto_factor_par, auto_gemm_par, two_prod, validate_finite_mat_named,
+    Workspace, auto_factor_par, auto_gemm_par, execute_chunks, two_prod, validate_finite_mat_named,
     validate_finite_slice_named,
 };
 
@@ -111,7 +113,7 @@ fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
 
 /// Apply panel pivots in their original order. On column-major inputs
 /// replay the nontrivial swaps within one contiguous column at a time.
-fn apply_pivots(a: &mut MatMut<'_, f64>, k: usize, pivots: &[usize]) -> Result<()> {
+fn apply_pivots(a: &mut MatMut<'_, f64>, k: usize, pivots: &[usize], par: Par) -> Result<()> {
     let n = a.nrows();
     let end = k + pivots.len();
     let mut swaps = [(0, 0); LU_NB];
@@ -126,10 +128,38 @@ fn apply_pivots(a: &mut MatMut<'_, f64>, k: usize, pivots: &[usize]) -> Result<(
         return Ok(());
     }
     if a.is_col_major() {
-        for c in (0..k).chain(end..n) {
-            let col = a.col_slice_mut(0, c, n).ok_or_else(column_error)?;
+        let replay = |col: &mut [f64]| {
             for &(i, j) in &swaps[..count] {
                 col.swap(i, j);
+            }
+        };
+        // Keep the order inside a column, but distribute independent
+        // strips when there are enough swaps to cover the pool handoff.
+        const STRIP: usize = 24;
+        let workers = par.partition_budget().min(n / STRIP);
+        if workers > 1
+            && (n - pivots.len()).saturating_mul(count) >= 8192
+            && let Some(data) = a.try_as_col_major_slice_mut()
+        {
+            let (before, rest) = data.split_at_mut(k * n);
+            let after = &mut rest[pivots.len() * n..];
+            let strips = Mutex::new(
+                before
+                    .chunks_mut(STRIP * n)
+                    .chain(after.chunks_mut(STRIP * n)),
+            );
+            // Drop the guard before replaying the swaps.
+            let next = || strips.lock().unwrap_or_else(|e| e.into_inner()).next();
+            execute_chunks(par, workers, 1, |_, _| {
+                while let Some(strip) = next() {
+                    for col in strip.chunks_exact_mut(n) {
+                        replay(col);
+                    }
+                }
+            });
+        } else {
+            for c in (0..k).chain(end..n) {
+                replay(a.col_slice_mut(0, c, n).ok_or_else(column_error)?);
             }
         }
     } else {
@@ -293,7 +323,7 @@ fn lu_factor_in_place_validated(
 
         // 2. Apply panel row swaps to columns 0..k and k1..n.
         if kb < n {
-            apply_pivots(&mut a, k, &local_piv[..kb])?;
+            apply_pivots(&mut a, k, &local_piv[..kb], par)?;
         }
 
         // 3. Triangular solve and Schur update in disjoint column slabs.
@@ -414,8 +444,14 @@ impl Lu {
         let mut row_perm_fwd = Vec::new();
         crate::reuse::resize(&mut row_perm_fwd, n, 0_usize)?;
         let mut ws = Workspace::new();
-        let parity_sign =
-            lu_factor_in_place_validated(lu.as_mut(), &mut row_perm_fwd, par, &mut ws)?;
+        // Replay and Schur updates share a single pool entry. Short
+        // factorizations have too little parallel work to amortize it.
+        let mut run = |p| lu_factor_in_place_validated(lu.as_mut(), &mut row_perm_fwd, p, &mut ws);
+        let parity_sign = if n >= 4 * LU_NB {
+            par.with_batch(|batch| batch.run(run))?
+        } else {
+            run(par)?
+        };
         Ok(Self {
             lu,
             row_perm_fwd,
