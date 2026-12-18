@@ -8,7 +8,7 @@
 //! - [`solve_discrete_sylvester`] combines norm-balanced Smith doubling with a direct Kronecker
 //!   [`Lu`] fallback for general invertible systems with $m n \le 512$.
 //! - [`woodbury_update`] evaluates $(A + U C V)^{-1}$ via BLAS-3 [`linearspan_blas::gemm_into`]
-//!   and [`Lu`] factorization of the $k \times k$ capacitance matrix.
+//!   and equilibrated LU of the $k \times k$ capacitance matrix.
 
 use linearspan_blas::{
     blas3::{gemm_into_with_frame, gemm_workspace_bytes},
@@ -724,6 +724,10 @@ pub fn solve_discrete_sylvester(
     })
 }
 
+mod woodbury;
+#[cfg(test)]
+mod woodbury_tests;
+
 // Rank one has a scalar capacitance. Keeping its binary exponent separate
 // avoids both overflow in vBu and underflow in a subsequent division.
 fn rank_one_update(
@@ -804,6 +808,13 @@ fn rank_one_update(
 /// before rounding. Near cancellation the affected entry is recomputed as
 /// a ratio of determinants. This costs an extra $O(n^2)$ per such entry.
 ///
+/// For multiple columns we equilibrate the capacitance system. If subtraction
+/// cancels whole rows or columns, we recover them from independent update
+/// constraints using equilibrated LU. Pivoted QR selects the equations
+/// when there are more constraints than unknowns. Isolated entries can
+/// still lose relative accuracy. Rechecking a cancelled capacitance entry
+/// by exact accumulation costs an additional $O(n^2)$ per entry.
+///
 /// # Arguments
 ///
 /// - `a_inv`: $n \times n$ matrix $A^{-1}$
@@ -863,39 +874,14 @@ pub fn woodbury_update(
         return rank_one_update(a_inv, u, c_inv[(0, 0)], v);
     }
 
-    let par = auto_gemm_par(n, n, k);
-    let mut ws = Workspace::new();
-
-    let mut a_inv_u = Mat::<f64>::try_zeros(n, k)?;
-    gemm_into(0.0, a_inv_u.as_mut(), 1.0, a_inv, u, par, &mut ws)?;
-
-    let mut v_a_inv = Mat::<f64>::try_zeros(k, n)?;
-    gemm_into(0.0, v_a_inv.as_mut(), 1.0, v, a_inv, par, &mut ws)?;
-
-    let mut cap = Mat::<f64>::try_zeros(k, k)?;
-    cap.as_mut().copy_from(c_inv)?;
-    gemm_into(1.0, cap.as_mut(), 1.0, v, a_inv_u.as_ref(), par, &mut ws)?;
-
-    let lu = Lu::factor(cap.as_ref())?;
-    let mut solved = Mat::<f64>::try_zeros(k, n)?;
-    lu.solve_mat_into(v_a_inv.as_ref(), solved.as_mut(), par, &mut ws)?;
-
-    let mut out = Mat::<f64>::try_zeros(n, n)?;
-    out.as_mut().copy_from(a_inv)?;
-    gemm_into(
-        1.0,
-        out.as_mut(),
-        -1.0,
-        a_inv_u.as_ref(),
-        solved.as_ref(),
-        par,
-        &mut ws,
-    )?;
-
-    validate_finite_mat_named("out", out.as_ref()).map_err(|_| Error::NumericalInstability {
-        detail: "woodbury_update produced non-finite values".to_owned(),
-    })?;
-    Ok(out)
+    woodbury::update(a_inv, u, c_inv, v).map_err(|error| match error {
+        // All inputs were checked above. A non-finite value here is
+        // an intermediate arithmetic failure.
+        Error::NonFiniteInput { .. } => Error::NumericalInstability {
+            detail: "non-finite intermediate in Woodbury update".to_owned(),
+        },
+        other => other,
+    })
 }
 
 #[cfg(test)]
