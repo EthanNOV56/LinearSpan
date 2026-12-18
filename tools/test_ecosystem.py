@@ -227,6 +227,24 @@ class ScheduleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "comparable"):
                 compare.read_run(b, compare.read_manifest(compare.MANIFEST))
 
+    def test_repeated_numerical_failures_stay_in_pair_counts(self):
+        keys = list(plan.manifest())
+        rival = keys[0][-1]
+        total = sum(key[-1] == rival for key in keys)
+        mixed = self.table(status="fail-baseline")
+        invalid = mixed.replace("\ttrue\t", "\tfalse\t").replace("\tpass\t", "\tfail-baseline\t")
+        with tempfile.TemporaryDirectory() as root:
+            paths = [Path(root) / name for name in ("a", "b")]
+            for table, failures, errors in [(mixed, 1, 1), (invalid, len(keys), total)]:
+                for path in paths:
+                    path.write_text(table)
+                with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as summary:
+                    self.assertEqual(compare.compare(paths, strict=True), 1)
+                self.assertIn(f"{len(keys)} required pairs, 0 tied or slower, {failures} failed validation",
+                              summary.getvalue())
+                self.assertIn(f"{rival}: {total - errors}/{total} faster in every run, {errors} failed validation",
+                              summary.getvalue())
+
     def test_all_rivals_requires_every_pair_every_run_on_one_build_and_input(self):
         with tempfile.TemporaryDirectory() as root, redirect_stderr(StringIO()):
             paths = []

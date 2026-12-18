@@ -268,6 +268,7 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=Fal
     print("status\tregime\tthreads_requested\tworkload\tbaseline\tmedian_baseline_over_ls\tmin\tmax")
     for key, row in tables[0].items():
         rejected = {table[key].invalid for table in tables if table[key].invalid}
+        won = False
         if rejected:
             invalid += 1
             print("INVALID-" + "+".join(sorted(rejected)), *key, "", "", "", sep="\t")
@@ -277,23 +278,25 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=Fal
             unresolved += 1
             print("ONE-SIDED", *key, "", "", "", sep="\t")
         else:
-            paired += 1
             ratios = [table[key].ratio for table in tables]
             miss = min(ratios) <= 1
             failed += miss
-            wins, total = by_baseline.get(key[-1], (0, 0))
-            by_baseline[key[-1]] = wins + (not miss), total + 1
+            won = not miss
             # statistics.median adds the middle values before dividing by two.
             mid = median(ratios)
             if not math.isfinite(mid):
                 mid = median(value / 2 for value in ratios) * 2
             print("FAIL" if miss else "PASS", *key, mid, min(ratios), max(ratios), sep="\t")
+        if row.role == "required" and row.side == "paired":
+            paired += 1
+            wins, total, errors = by_baseline.get(key[-1], (0, 0, 0))
+            by_baseline[key[-1]] = wins + won, total + 1, errors + bool(rejected)
     mode = "strict" if strict else "diagnostic"
     print(f"{mode} {suite}: {len(tables)} run(s), {paired} required pairs, "
-          f"{failed} misses, {invalid} numerical failures, {unresolved} required cases without pairs", file=sys.stderr)
+          f"{failed} tied or slower, {invalid} failed validation, {unresolved} required but unpaired", file=sys.stderr)
     if len(by_baseline) > 1:
-        for name, (wins, count) in sorted(by_baseline.items()):
-            print(f"  {name}: {wins}/{count} faster in every run", file=sys.stderr)
+        for name, (wins, count, errors) in sorted(by_baseline.items()):
+            print(f"  {name}: {wins}/{count} faster in every run, {errors} failed validation", file=sys.stderr)
     return int(not paired or failed > 0 or invalid > 0 or (strict and unresolved > 0))
 
 

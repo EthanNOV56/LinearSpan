@@ -32,7 +32,7 @@ class BenchTests(unittest.TestCase):
         self.versioned = [row + "\tfaer\trequired\t0.23.2\tpass" for row in self.rows]
         self.output = io.StringIO()
         self.enterContext(redirect_stdout(self.output))
-        self.enterContext(redirect_stderr(io.StringIO()))
+        self.summary = self.enterContext(redirect_stderr(io.StringIO()))
 
     def write(self, rows, name="a", header=bench.HEADER):
         path = self.root / name
@@ -107,6 +107,8 @@ class BenchTests(unittest.TestCase):
         second = self.write([row.replace("208 it", "207 it") for row in self.full], "b")
         self.assertEqual(self.compare(first), 0)
         self.assertEqual(self.compare(first, second, strict=True), 1)
+        self.assertIn("2 required pairs, 0 tied or slower, 0 failed validation, 1 required but unpaired",
+                      self.summary.getvalue())
         self.assertIn("ONE-SIDED\t4\t1\t2D Grid 50x50 Jacobi-PCG\t-\t\t\t\n", self.output.getvalue())
         self.assertIn("OBSERVATION\t4\t1\treference\tfaer\t\t\t\n", self.output.getvalue())
         with self.assertRaisesRegex(ValueError, "duplicate"):
@@ -183,3 +185,5 @@ class BenchTests(unittest.TestCase):
                 self.compare(self.write(self.rows))
         self.write(self.cases[-1:], "cases", bench.CASE_HEADER)
         self.assertEqual(self.compare(self.write(self.full[-1:])), 1)
+        self.assertIn("0 required pairs, 0 tied or slower, 0 failed validation, 0 required but unpaired",
+                      self.summary.getvalue())
