@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img">
+<title>LinearSpan</title>
+<desc>An L and a folded S on a shared slanted grid.</desc>
+<style>@media (prefers-color-scheme:dark){.ls-ink{fill:#F2F4FF}.ls-cobalt{fill:#788FFF}.ls-sea{fill:#25E1CA}}</style>
+<g transform="translate(0 16) scale(1)">
+<path class="ls-ink" fill="#12133A" d="M0 96L30 16H50L26 80H98L92 96Z"/>
+<path class="ls-sea" fill="#00BAAF" d="M59.375 15L56 24L88 48L87.625 49H109.625L113 40L81 16L81.375 15Z"/>
+<path class="ls-cobalt" fill="#253DFA" d="M65 0H128L122 16H59ZM47 48H110L104 64H41Z"/>
+</g>
+</svg>

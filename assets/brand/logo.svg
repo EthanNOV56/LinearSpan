@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="168" viewBox="0 0 960 168" role="img">
+<title>LinearSpan</title>
+<desc>An L and a folded S on a shared slanted grid.</desc>
+<style>@media (prefers-color-scheme:dark){.ls-ink{fill:#F2F4FF}.ls-cobalt{fill:#788FFF}.ls-sea{fill:#25E1CA}}</style>
+<g transform="translate(17.5 12) scale(1)">
+<g transform="translate(0 0) scale(1.5)">
+<path class="ls-ink" fill="#12133A" d="M0 96L31.5 12H52.5L28.5 76H99.5L92 96Z"/>
+<path class="ls-sea" fill="#00BAAF" d="M57.875 19L56 24L88 48L87.625 49H109.625L111.5 44L79.5 20L79.875 19Z"/>
+<path class="ls-cobalt" fill="#253DFA" d="M65 0H128L120.5 20H57.5ZM47 48H110L102.5 68H39.5Z"/>
+</g>
+<g transform="translate(226 24) scale(1)">
+<g class="ls-ink" fill="#12133A" fill-rule="evenodd">
+<path transform="translate(0 0)" d="M0 0H21V78H64V96H0Z"/>
+<path transform="translate(72 0)" class="ls-cobalt" fill="#253DFA" d="M3 0H23.75L17 18H-3.75Z"/>
+<path transform="translate(72 0)" d="M0 26H20V96H0Z"/>
+<path transform="translate(103 0)" d="M0 26H20V35C25 28 32 24 43 24C59 24 69 35 69 53V96H49V57Q49 42 36 42C26 42 20 49 20 60V96H0Z"/>
+<path transform="translate(180 0)" d="M70.5 66.5H19.7C21.5 76 29 81.5 39.1 81.5C47 81.5 52.5 79 58.2 73.7L69 85C61 94 51 98 38.4 98C15.7 98 0 82.3 0 61.3C0 40 15.7 24 36.4 24C58 24 71 40.1 71 60.5Q71 63.5 70.5 66.5ZM19.8 53H51.3C50 45.1 44.6 39.8 36 39.8C27.4 39.8 21.8 45 19.8 53Z"/>
+<path transform="translate(257 0)" d="M2 35.5C9.5 28.3 20.4 24 33.7 24C54.6 24 66 34 66 53.6V96H46.6V88Q38.8 98 24.8 98C10 98 0 89.9 0 76C0 61.8 11.3 53 31 53Q39 53 46.5 55V52.9Q46.5 40.7 32 40.7Q20.1 40.7 11.8 48ZM46.6 67Q40.2 65.2 33.7 65.2Q19.5 65.2 19.5 74.4Q19.5 82.8 30.2 82.8C39.3 82.8 46.6 77.2 46.6 70.8Z"/>
+<path transform="translate(334 0)" d="M0 26H20V39Q27.7 23.5 46 24.8V45.8C30 44 20 51 20 69V96H0Z"/>
+<path transform="translate(384 0)" d="M74 13L61.5 27.4C55.5 20.6 47 16.2 37.4 16.2C28.2 16.2 23.3 19.9 23.3 25.2C23.3 31.2 28.3 33.3 44.6 37.7C66.8 43.6 77 51.7 77 68C77 85.9 62.7 98 39.9 98C23.2 98 8.3 91.8 0 80L13.9 66.6C20.7 75.2 30.5 80.2 41 80.2C50.8 80.2 56.1 76.1 56.1 70.5C56.1 64.7 51.1 61 35.4 57.3C14.4 52.3 2.3 44.4 2.3 27.2C2.3 9.8 16.5 -2 37.8 -2C53.4 -2 66 3.6 74 13Z"/>
+<path transform="translate(470 0)" d="M0 26H20V34.8C25.2 27.7 33.3 24 43.3 24C62.6 24 77 40.1 77 61C77 81.9 62.6 98 43.3 98C33.8 98 25.4 94.4 20 87.4V118H0ZM19.3 61C19.3 72 27.4 80 38 80C48.6 80 56.7 72 56.7 61C56.7 50 48.6 42 38 42C27.4 42 19.3 50 19.3 61Z"/>
+<path transform="translate(553 0)" d="M2 35.5C9.5 28.3 20.4 24 33.7 24C54.6 24 66 34 66 53.6V96H46.6V88Q38.8 98 24.8 98C10 98 0 89.9 0 76C0 61.8 11.3 53 31 53Q39 53 46.5 55V52.9Q46.5 40.7 32 40.7Q20.1 40.7 11.8 48ZM46.6 67Q40.2 65.2 33.7 65.2Q19.5 65.2 19.5 74.4Q19.5 82.8 30.2 82.8C39.3 82.8 46.6 77.2 46.6 70.8Z"/>
+<path transform="translate(630 0)" d="M0 26H20V35C25 28 32 24 43 24C59 24 69 35 69 53V96H49V57Q49 42 36 42C26 42 20 49 20 60V96H0Z"/>
+</g>
+</g>
+</g>
+</svg>

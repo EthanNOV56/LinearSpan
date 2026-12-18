@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img">
+<title>LinearSpan</title>
+<desc>An L and a folded S on a shared slanted grid.</desc>
+<g transform="translate(0 16) scale(1)">
+<path fill="#F2F4FF" d="M0 96L31.5 12H52.5L28.5 76H99.5L92 96Z"/>
+<path fill="#25E1CA" d="M57.875 19L56 24L88 48L87.625 49H109.625L111.5 44L79.5 20L79.875 19Z"/>
+<path fill="#788FFF" d="M65 0H128L120.5 20H57.5ZM47 48H110L102.5 68H39.5Z"/>
+</g>
+</svg>

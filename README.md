@@ -1,4 +1,11 @@
-# LinearSpan
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/dark/logo.svg">
+    <img src="assets/brand/light/logo.svg" width="460" alt="LinearSpan">
+  </picture>
+</h1>
+
+<p align="center"><em>A basis you can count on.</em></p>
 
 LinearSpan is a pure-Rust numerical linear algebra workspace designed for zero-copy
 dual-layout workloads, zero-allocation hot loops, extreme-scale numerical accuracy,
@@ -42,6 +49,7 @@ assert!(l2_norm(&[3e200, 4e200]).is_finite());
 - [Sparse & Banded Specification (`linearspan-sparse`)](docs/developer/specifications/sparse.md)
 - [MVP Swarm Execution Plan](docs/developer/swarm-mvp-plan.md)
 - [Engineering & Agent Guidelines](AGENTS.md)
+- [Brand assets and logo construction](assets/brand/README.md)
 
 ## Verification
 
