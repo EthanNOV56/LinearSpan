@@ -85,6 +85,9 @@
 
 ### Performance and verification
 
+- Parallel AVX2 symmetric overwrites that fit in one depth block can
+  share a packed input panel. Workers take disjoint column strips, then
+  copy the computed triangle without changing the reduction order.
 - `SmallQr` packs the design and responses together and applies each
   reflector once across the trailing columns. Short columns share
   compensated passes for scaling. The rank cutoff is unchanged.

@@ -382,6 +382,46 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
     #[cfg(feature = "rayon")]
     Par::Threads(4).with_batch(|_| ());
 
+    // Odd panel lengths exercise the final MR, NR and mirror strips.
+    #[cfg(all(feature = "rayon", not(miri)))]
+    {
+        let (n, k) = (383, 193);
+        let x = Mat::from_fn_row_major(k, n, |i, j| ((i * 83 + j * 37) % 251) as f64 / 9. - 13.);
+        let diag = vec![0.125; n];
+        let mut expected = Mat::zeros_row_major(n, n);
+        syrk_plus_diag_into(
+            expected.as_mut(),
+            &diag,
+            -0.7,
+            x.as_ref(),
+            Par::Seq,
+            &mut ws,
+        )
+        .unwrap();
+        for threads in [2, 4, 8] {
+            let mut out = Mat::zeros_row_major(n, n);
+            Par::Threads(threads).with_batch(|batch| {
+                let mut ws = Workspace::new();
+                let mut run = || {
+                    out.as_mut().fill(f64::NAN);
+                    syrk_plus_diag_into(out.as_mut(), &diag, -0.7, x.as_ref(), batch, &mut ws)
+                        .unwrap();
+                };
+                run();
+                let warm = snapshot();
+                for _ in 0..3 {
+                    run();
+                }
+                assert_eq!(snapshot(), warm);
+            });
+            for i in 0..n {
+                for j in 0..n {
+                    assert_eq!(out[(i, j)].to_bits(), expected[(i, j)].to_bits());
+                }
+            }
+        }
+    }
+
     // Match regime 2 in linearspan-bench, including SplitMix64 and signed weights.
     #[cfg(not(miri))]
     {

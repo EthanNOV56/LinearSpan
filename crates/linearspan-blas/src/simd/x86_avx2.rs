@@ -960,7 +960,7 @@ fn symmetric_lower_slab_packed_avx2_fma(
     k: usize,
     row_off: usize,
     col_off: usize,
-    scratch: &mut [f64],
+    (scratch, shared): (&mut [f64], Option<&[f64]>),
     pack_a_fn: impl Fn(usize, usize, usize, usize, &mut [f64]),
     pack_b_fn: impl Fn(usize, usize, usize, usize, &mut [f64]),
 ) {
@@ -970,7 +970,7 @@ fn symmetric_lower_slab_packed_avx2_fma(
         return;
     }
 
-    let max_mc = m.min(MC);
+    let max_mc = if shared.is_some() { 0 } else { m.min(MC) };
     let max_nc = n.min(NC);
     let max_kc = k.min(KC);
     let pa_cap = packed_a_elems(max_mc, max_kc);
@@ -1003,8 +1003,12 @@ fn symmetric_lower_slab_packed_avx2_fma(
                     continue;
                 }
                 let pa_used = packed_a_elems(mc, kc);
-                let pack_a_mc = &mut pack_a[..pa_used];
-                pack_a_fn(row_off + i0, mc, p0, kc, pack_a_mc);
+                let pack_a_mc = if let Some(left) = shared {
+                    &left[i0 * kc..i0 * kc + pa_used]
+                } else {
+                    pack_a_fn(row_off + i0, mc, p0, kc, &mut pack_a[..pa_used]);
+                    &pack_a[..pa_used]
+                };
 
                 let mut jr = 0_usize;
                 let mut b_strip = 0_usize;
@@ -1275,10 +1279,11 @@ fn syrk_avx2_impl(
     } else {
         c
     };
-    run_symmetric_lower_packed(
+    super::packing::run_syrk_packed(
         c,
-        k,
+        a,
         mirror_upper,
+        beta == 0.,
         par,
         ws,
         |c_part, r_off, c_off, scratch| {
@@ -1361,7 +1366,7 @@ pub(crate) fn syr2k_lower_avx2(
                 k,
                 r_off,
                 c_off,
-                scratch,
+                (scratch, None),
                 |r0, mc, p0, kc, dst| pack_a_panel(a, r0, mc, p0, kc, dst),
                 |c0, nc, p0, kc, dst| pack_b_panel(b_t, p0, kc, c0, nc, dst),
             );
@@ -1375,7 +1380,7 @@ pub(crate) fn syr2k_lower_avx2(
                 k,
                 r_off,
                 c_off,
-                scratch,
+                (scratch, None),
                 |r0, mc, p0, kc, dst| pack_a_panel(b, r0, mc, p0, kc, dst),
                 |c0, nc, p0, kc, dst| pack_b_panel(a_t, p0, kc, c0, nc, dst),
             );
@@ -1430,7 +1435,7 @@ pub(crate) fn gram_xtwx_avx2(
                 n,
                 r_off,
                 c_off,
-                scratch,
+                (scratch, None),
                 |r0, mc, t0, kc, dst| pack_a_panel(x_t, r0, mc, t0, kc, dst),
                 |c0, nc, t0, kc, dst| pack_b_weighted_panel(x, weights, t0, kc, c0, nc, dst),
             );

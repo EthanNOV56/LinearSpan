@@ -380,12 +380,12 @@ pub(crate) fn run_blis_par_slabs<const LOWER: bool>(
 /// Each task owns entire columns or packed strips. Workers can share
 /// the remaining work even when one core is busy. The order in which
 /// they claim tasks never changes the reduction for a single entry.
-pub(super) fn distribute_strips(
-    data: &mut [f64],
+pub(super) fn distribute_strips<T: Send>(
+    data: &mut [T],
     width: usize,
     par: Par,
     count: usize,
-    job: impl Fn(&mut [f64], usize) + Sync,
+    job: impl Fn(&mut [T], usize) + Sync,
 ) {
     let tasks = data.chunks_mut(width).enumerate();
     if count == 1 {
@@ -402,6 +402,126 @@ pub(super) fn distribute_strips(
                 break;
             };
             job(part, i);
+        }
+    });
+}
+
+/// Share one packed left panel for full symmetric overwrites fitting a
+/// single depth block. Lower-only and accumulating updates retain their
+/// original output orientation and packing.
+pub(super) fn run_syrk_packed(
+    out: MatMut<'_, f64>,
+    a: MatRef<'_, f64>,
+    mirror_upper: bool,
+    overwrite: bool,
+    par: Par,
+    ws: &mut dyn crate::blas3::PackingScratch,
+    kernel: impl Fn(MatMut<'_, f64>, usize, usize, (&mut [f64], Option<&[f64]>)) + Sync,
+) -> Result<()> {
+    let k = a.ncols();
+    #[cfg(not(feature = "rayon"))]
+    let _ = overwrite;
+    #[cfg(feature = "rayon")]
+    let mut out = out;
+    #[cfg(feature = "rayon")]
+    if mirror_upper
+        && overwrite
+        && (2 * MC..=NC).contains(&a.nrows())
+        && k <= KC
+        && let Some(flat) = out.try_as_col_major_slice_mut()
+    {
+        let n = a.nrows();
+        let workers = resolve_blis_par_slabs(n, n, k, true, par, n);
+        if workers > 1 {
+            return shared_syrk(flat, a, par, workers, ws, kernel);
+        }
+    }
+    run_symmetric_lower_packed(out, k, mirror_upper, par, ws, |m, i, j, s| {
+        kernel(m, i, j, (s, None))
+    })
+}
+
+/// Queue whole NR strips from the heavy end of the triangle. A late
+/// worker can pick up a smaller strip without delaying a whole slab.
+#[cfg(feature = "rayon")]
+fn shared_syrk(
+    flat: &mut [f64],
+    a: MatRef<'_, f64>,
+    par: Par,
+    workers: usize,
+    ws: &mut dyn crate::blas3::PackingScratch,
+    kernel: impl Fn(MatMut<'_, f64>, usize, usize, (&mut [f64], Option<&[f64]>)) + Sync,
+) -> Result<()> {
+    let (n, k) = (a.nrows(), a.ncols());
+    const TASKS: usize = 64;
+    let width = round_up_nr(n.div_ceil(TASKS.min(16 * workers)));
+    let size = packed_a_elems(n, k);
+    let stride = packed_b_elems(width, k).next_multiple_of(8);
+    // The full left panel and narrow worker panels fit in the original
+    // budget of one MC x KC and one NC x KC block per worker.
+    let total = size + workers * stride;
+    let (scratch, _) = ws.packing_frame(total)?.try_alloc::<f64>(total)?;
+    let (left, local) = scratch.split_at_mut(size);
+    // The pack, update and mirror phases need one external pool entry.
+    // In an existing batch the active policy already carries the budget.
+    par.with_batch(|batch| {
+        batch.run(|_| {
+            distribute_strips(left, MR * k, par, workers, |dst, strip| {
+                let row = strip * MR;
+                pack_a_micro_8(a, row, (n - row).min(MR), 0, k, dst);
+            });
+
+            let mut tasks = [const { None }; TASKS];
+            let mut rest = MatMut::from_col_major_slice_mut(flat, n, n)?;
+            for slot in tasks.iter_mut().take(n.div_ceil(width)) {
+                let len = width.min(rest.ncols());
+                let (block, tail) = rest.split_at_col_mut(len)?;
+                *slot = Some(block);
+                rest = tail;
+            }
+            let queue = Mutex::new(tasks.iter_mut().flatten().enumerate());
+            distribute_strips(local, stride, par, workers, |scratch, _| {
+                loop {
+                    let task = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some((index, block)) = task else { break };
+                    kernel(
+                        block.reborrow_mut(),
+                        0,
+                        index * width,
+                        (scratch, Some(left)),
+                    );
+                }
+            });
+            mirror_columns(flat, n, par, workers);
+            Ok(())
+        })
+    })
+}
+
+/// Split each packed column at its diagonal. The lower suffixes are shared
+/// read-only, and each worker gets exclusive upper prefixes. Reverse the
+/// destination order to process the longest columns first.
+#[cfg(feature = "rayon")]
+fn mirror_columns(flat: &mut [f64], n: usize, par: Par, workers: usize) {
+    let mut lower = [&[][..]; NC];
+    let mut upper: [&mut [f64]; NC] = std::array::from_fn(|_| &mut [][..]);
+    for (i, col) in flat.chunks_exact_mut(n).enumerate() {
+        let (dst, src) = col.split_at_mut(i);
+        lower[i] = src;
+        upper[n - 1 - i] = dst;
+    }
+    const WIDTH: usize = 24;
+    distribute_strips(&mut upper[..n], WIDTH, par, workers, |columns, _| {
+        for start in (0..columns[0].len()).step_by(32) {
+            for dst in columns.iter_mut() {
+                let j = dst.len();
+                if j <= start {
+                    break;
+                }
+                for (i, slot) in dst[start..j.min(start + 32)].iter_mut().enumerate() {
+                    *slot = lower[start + i][j - start - i];
+                }
+            }
         }
     });
 }
