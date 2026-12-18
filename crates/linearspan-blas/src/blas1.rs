@@ -43,6 +43,7 @@ pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
 /// [`Error::NonFiniteInput`] for the first non-finite value in `a` then `b`,
 /// or [`Error::NumericalInstability`] if the exact retry overflows or a
 /// nonzero retry result rounds to zero.
+#[inline(always)]
 pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
     if let Some(sum) = dot_4way(a, b)? {
         return Ok(sum);
@@ -63,7 +64,9 @@ fn recover_dot(a: &[f64], b: &[f64]) -> Result<f64> {
 /// Their inputs have already been validated. Return `None` if the reduction
 /// loses range so each solver can reject the step or retry its own way.
 #[doc(hidden)]
-#[inline]
+// Inline both checked wrappers so short products return the SIMD result
+// directly to the caller. The exact retry stays out of line.
+#[inline(always)]
 pub fn dot_4way(a: &[f64], b: &[f64]) -> Result<Option<f64>> {
     if a.len() != b.len() {
         return Err(Error::DimensionMismatch {

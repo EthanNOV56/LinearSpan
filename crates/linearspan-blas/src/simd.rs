@@ -105,7 +105,10 @@ pub(crate) fn simd_scratch_elems(m: usize, n: usize, k: usize, par: Par, symmetr
 /// Pure-safe 4-way `f64::mul_add` scalar reference inner product.
 ///
 /// Caller must ensure `a.len() == b.len()`.
-#[inline]
+// In a dispatched build, inlining the scalar loop makes the SIMD path
+// save the fallback's registers even when AVX2 and FMA are available.
+#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), cold)]
+#[cfg_attr(not(all(feature = "simd", target_arch = "x86_64")), inline)]
 #[must_use]
 pub(crate) fn dot_scalar_4way(a: &[f64], b: &[f64]) -> f64 {
     let mut s0 = 0.0_f64;
