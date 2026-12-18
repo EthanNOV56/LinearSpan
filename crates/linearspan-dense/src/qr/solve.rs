@@ -12,7 +12,7 @@ use linearspan_core::{
     Workspace, auto_gemm_par, two_prod, validate_finite_mat_named, validate_finite_slice_named,
 };
 
-use super::{ColPivQr, QR_NB, apply_householder_to_slice};
+use super::{ColPivQr, apply_householder_to_slice};
 use crate::{centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Multi-RHS column count above which allocating `solve_ls_mat` dispatches to BLAS-3 compact-WY +
@@ -51,19 +51,23 @@ fn safe_window_shift(min_exp: i32, max_exp: i32) -> i32 {
 /// Compute a centered power-of-two shift for column `col` of `b` ($m \times \text{nrhs}$).
 #[inline]
 fn rhs_col_shift(b: MatRef<'_, f64>, col: usize, equilibrated: bool) -> i32 {
-    let mut min_e = i32::MAX;
-    let mut max_e = i32::MIN;
+    // The exponent is monotone on the positive finite magnitudes.
+    let mut lo = f64::INFINITY;
+    let mut hi = 0.;
     for i in 0..b.nrows() {
         let av = b[(i, col)].abs();
-        if av > 0.0 {
-            let e = ilog2_floor_pos(av);
-            min_e = min_e.min(e);
-            max_e = max_e.max(e);
+        if av > 0. && av < lo {
+            lo = av;
+        }
+        if av > hi {
+            hi = av;
         }
     }
-    if max_e == i32::MIN {
+    if hi == 0. {
         return 0;
     }
+    let min_e = ilog2_floor_pos(lo);
+    let max_e = ilog2_floor_pos(hi);
     let shift = safe_window_shift(min_e, max_e);
     // Equilibration can later amplify even one lost subnormal bit into a
     // unit error in x. Check the entire column since the smallest entry
@@ -77,6 +81,24 @@ fn rhs_col_shift(b: MatRef<'_, f64>, col: usize, equilibrated: bool) -> i32 {
         }
     }
     shift
+}
+
+// A normal binary64 power of two gives the same single rounding as
+// scale_by_pow2_exp, including when the result becomes subnormal.
+fn copy_scaled_rhs(b: MatRef<'_, f64>, col: usize, shift: i32, dst: &mut [f64]) -> Result<()> {
+    if let Some(src) = b.col(col)?.try_as_col_major_slice()
+        && (-1022..=1023).contains(&shift)
+    {
+        let factor = crate::pow2_f64(shift);
+        for (y, &x) in dst.iter_mut().zip(src) {
+            *y = x * factor;
+        }
+    } else {
+        for (i, y) in dst.iter_mut().enumerate() {
+            *y = scale_by_pow2_exp(b[(i, col)], shift);
+        }
+    }
+    Ok(())
 }
 
 /// Compute a centered power-of-two shift for $D^{-1} v$ where $D = \operatorname{diag}(2^{c_j})$.
@@ -135,7 +157,7 @@ impl ColPivQr {
         let m = self.nrows;
         let mut b0 = 0_usize;
         while b0 < active {
-            let kb = (active - b0).min(QR_NB);
+            let kb = (active - b0).min(self.t_factors.nrows());
             let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
             let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
             let c_sub = c.reborrow_mut().subrows_mut(b0, m - b0)?;
@@ -157,10 +179,11 @@ impl ColPivQr {
             return Ok(());
         }
         let m = self.nrows;
-        let num_blocks = active.div_ceil(QR_NB);
+        let nb = self.t_factors.nrows();
+        let num_blocks = active.div_ceil(nb);
         for blk_idx in (0..num_blocks).rev() {
-            let b0 = blk_idx * QR_NB;
-            let kb = (active - b0).min(QR_NB);
+            let b0 = blk_idx * nb;
+            let kb = (active - b0).min(nb);
             let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
             let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
             let c_sub = c.reborrow_mut().subrows_mut(b0, m - b0)?;
@@ -236,11 +259,14 @@ impl ColPivQr {
 
         // BLAS-3 compact-WY + TRSM fast path for wide multi-RHS solves.
         let mut work_b = Mat::<f64>::try_zeros(m, nrhs)?;
-        for col in 0..nrhs {
+        let packed = work_b
+            .try_as_col_major_slice_mut()
+            .ok_or_else(|| Error::InvalidInput {
+                detail: "internal QR RHS is not column-major".to_owned(),
+            })?;
+        for (col, dst) in packed.chunks_exact_mut(m).enumerate() {
             let shift = rhs_col_shift(b, col, self.equilibrated);
-            for i in 0..m {
-                work_b[(i, col)] = scale_by_pow2_exp(b[(i, col)], shift);
-            }
+            copy_scaled_rhs(b, col, shift, dst)?;
         }
 
         let par = auto_gemm_par(m, nrhs, p);
@@ -398,9 +424,7 @@ impl ColPivQr {
         out.fill(0.0);
         for col in 0..b.ncols() {
             let shift = rhs_col_shift(b, col, self.equilibrated);
-            for (i, dst) in rhs_col.iter_mut().enumerate() {
-                *dst = scale_by_pow2_exp(b[(i, col)], shift);
-            }
+            copy_scaled_rhs(b, col, shift, rhs_col)?;
             self.solve_scaled_column(rhs_col)?;
             if self.scaled_design.is_some() {
                 self.refine_column(b, col, shift, rhs_col, scratch);
@@ -589,10 +613,11 @@ impl ColPivQr {
         let mut ws = Workspace::new();
 
         // Backward compact-WY accumulation exploiting zeros in columns `0..b0` below row `b0`.
-        let num_blocks = r.div_ceil(QR_NB);
+        let nb = self.t_factors.nrows();
+        let num_blocks = r.div_ceil(nb);
         for blk_idx in (0..num_blocks).rev() {
-            let b0 = blk_idx * QR_NB;
-            let kb = (r - b0).min(QR_NB);
+            let b0 = blk_idx * nb;
+            let kb = (r - b0).min(nb);
             let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
             let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
             let q_sub = q_r.as_mut().submatrix_mut(b0, b0, m - b0, r - b0)?;
@@ -640,7 +665,8 @@ impl ColPivQr {
             bytes: usize::MAX,
             align: 64,
         })?;
-        let w_elems = QR_NB.min(r).checked_mul(r).ok_or(Error::AllocationFailed {
+        let nb = self.t_factors.nrows();
+        let w_elems = nb.min(r).checked_mul(r).ok_or(Error::AllocationFailed {
             bytes: usize::MAX,
             align: 64,
         })?;
@@ -667,10 +693,10 @@ impl ColPivQr {
             })?;
 
         // Backward compact-WY block apply inside `q_buf` + `w_buf` with zero heap allocation.
-        let num_blocks = r.div_ceil(QR_NB);
+        let num_blocks = r.div_ceil(nb);
         for blk_idx in (0..num_blocks).rev() {
-            let b0 = blk_idx * QR_NB;
-            let kb = (r - b0).min(QR_NB);
+            let b0 = blk_idx * nb;
+            let kb = (r - b0).min(nb);
             let n_cols = r - b0;
             let w_slice = &mut w_buf[..kb * n_cols];
 

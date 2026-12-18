@@ -49,15 +49,41 @@ fn pivot_storage(m: usize, p: usize, par: Par) -> Result<(usize, usize)> {
     Ok((len, total))
 }
 
+// Building T costs O(m k nb) in repeated column scans. A smaller
+// width helps short factorizations and a single direct panel with
+// long columns (32 KiB or more per column). Larger problems amortize
+// the wider panel in BLAS-3 updates. Store the width in T.nrows().
+fn wy_width(m: usize, p: usize) -> usize {
+    let k = m.min(p);
+    let cap = if m >= 4096 && k <= QR_NB {
+        8
+    } else if k <= 6 * QR_NB {
+        QR_NB / 2
+    } else {
+        QR_NB
+    };
+    cap.min(k)
+}
+
+// Packing the transposed views converts row to column storage in tiles.
+fn copy_design(src: MatRef<'_, f64>, mut dst: MatMut<'_, f64>) -> Result<()> {
+    if src.is_row_major() && !src.is_col_major() {
+        linearspan_blas::transpose_tile_col_to_row(src.transpose(), dst.transpose_mut())
+    } else {
+        dst.copy_from(src)
+    }
+}
+
 // Pivot workspace, the separation screen and the WY build/apply phases never overlap.
 // Each WY build uses at most p doubles for a column-major panel.
 fn prepare_workspace(m: usize, p: usize, par: Par, ws: &mut Workspace) -> Result<()> {
     let (_, mut bytes) = pivot_storage(m, p, par)?;
-    if m >= p {
-        for end in (QR_NB..p).step_by(QR_NB) {
+    if m >= p && p > QR_NB {
+        let nb = wy_width(m, p);
+        for end in (nb..p).step_by(nb) {
             bytes = bytes.max(block_householder_workspace_bytes(
-                m - (end - QR_NB),
-                QR_NB,
+                m - (end - nb),
+                nb,
                 p - end,
                 par,
             )?);
@@ -215,7 +241,7 @@ fn build_all_compact_wy_blocks(
     let k = taus.len();
     let mut b0 = 0_usize;
     while b0 < k {
-        let kb = (k - b0).min(QR_NB);
+        let kb = (k - b0).min(t_factors.nrows());
         let v_blk = qr.submatrix(b0, b0, m - b0, kb)?;
         let t_blk = t_factors.reborrow_mut().submatrix_mut(0, b0, kb, kb)?;
         build_block_householder_t(v_blk, &taus[b0..b0 + kb], t_blk, ws)?;
@@ -241,21 +267,35 @@ fn finite_peak(flat: &[f64]) -> f64 {
         })
 }
 
-/// Scale a finite QR design by a common power of two. Return the exponent
-/// needed to recover the original, or None for an all-zero design.
-pub(crate) fn scale_design(qr: &mut Mat<f64>) -> Result<Option<i32>> {
+/// Scale a finite design, returning its inverse shift and whether the
+/// unpivoted diagonal screen is still feasible. None means all zeros.
+pub(crate) fn scale_design(qr: &mut Mat<f64>) -> Result<Option<(i32, bool)>> {
+    let m = qr.nrows();
     let flat = qr
         .try_as_col_major_slice_mut()
         .ok_or_else(|| Error::InvalidInput {
             detail: "internal QR copy is not column-major".to_owned(),
         })?;
-    let hi = finite_peak(flat);
-    if hi == 0.0 {
+    let first = finite_peak(&flat[..m]);
+    let mut hi = first;
+    let mut lo = first;
+    for col in flat[m..].chunks_exact(m) {
+        let peak = finite_peak(col);
+        lo = lo.min(peak);
+        hi = hi.max(peak);
+    }
+    if hi == 0. {
         return Ok(None);
     }
+    // The first diagonal has magnitude ||a_0||₂ and every diagonal
+    // is bounded by ||a_j||₂. Hence min |Rjj| ≤ sqrt(m) lo, while
+    // max |Rjj| ≥ first. Leave a factor of two for rounding. When
+    // first is zero, a zero first diagonal already fails the screen.
+    // A failed bound only selects CPQR, it never determines rank.
+    let attempt = lo * (m as f64).sqrt() > (0.5 * BLOCKED_FAST_MIN_RATIO) * first;
     let high = ilog2_floor_pos(hi);
     if (-GLOBAL_SHIFT_EXP_THRESH..=GLOBAL_SHIFT_EXP_THRESH).contains(&high) {
-        return Ok(Some(0));
+        return Ok(Some((0, attempt)));
     }
     let low = flat
         .iter()
@@ -267,19 +307,12 @@ pub(crate) fn scale_design(qr: &mut Mat<f64>) -> Result<Option<i32>> {
     } else {
         centered_spectrum_shift(low, high)
     };
-    if low + shift < -1022
-        && shift < 0
-        && flat
-            .iter()
-            .any(|&x| scale_by_pow2_exp(scale_by_pow2_exp(x, shift), -shift) != x)
-    {
-        // No headroom justifies losing a nonzero direction at zero tolerance.
-        return Ok(Some(0));
-    }
+    // The common spectral shift preserves all input significands
+    // when the exponent span forces some entries to stay subnormal.
     for v in flat {
         *v = scale_by_pow2_exp(*v, shift);
     }
-    Ok(Some(-shift))
+    Ok(Some((-shift, attempt)))
 }
 
 // On entry the active matrix is A - V F^T. The exposed pivot column
@@ -605,13 +638,18 @@ fn separated_columns(qr: MatRef<'_, f64>, tol: f64, ws: &mut Workspace) -> Resul
     Ok(true)
 }
 
+struct PreparedDesign {
+    nonzero: bool,
+    lossless: bool,
+    try_unpivoted: bool,
+}
+
 impl ColPivQr {
-    // Return whether any entry was nonzero and whether scaling round-tripped exactly.
-    fn prepare_scaled_matrix(&mut self, a: MatRef<'_, f64>) -> Result<(bool, bool)> {
+    fn prepare_scaled_matrix(&mut self, a: MatRef<'_, f64>) -> Result<PreparedDesign> {
         let m = a.nrows();
         let scaled = &mut self.qr;
         let col_exps = &mut self.col_exps;
-        scaled.as_mut().copy_from(a)?;
+        copy_design(a, scaled.as_mut())?;
         let flat = scaled
             .try_as_col_major_slice_mut()
             .ok_or_else(|| Error::InvalidInput {
@@ -670,12 +708,21 @@ impl ColPivQr {
                 }
                 *exp_slot = total_exp;
             }
-            return Ok((any_nonzero, lossless));
+            return Ok(PreparedDesign {
+                nonzero: any_nonzero,
+                lossless,
+                try_unpivoted: true,
+            });
         }
 
-        let exponent = scale_design(scaled)?;
-        col_exps.fill(exponent.unwrap_or(0));
-        Ok((exponent.is_some(), true))
+        let scaling = scale_design(scaled)?;
+        let (exponent, try_unpivoted) = scaling.unwrap_or((0, false));
+        col_exps.fill(exponent);
+        Ok(PreparedDesign {
+            nonzero: scaling.is_some(),
+            lossless: true,
+            try_unpivoted,
+        })
     }
 
     fn try_blocked_unpivoted(
@@ -692,8 +739,11 @@ impl ColPivQr {
         let mut max_diag = 0.0_f64;
         let mut min_diag = f64::INFINITY;
         let fast_ratio = BLOCKED_FAST_MIN_RATIO.max(10.0 * tol_rel);
+        // A single direct panel can store multiple smaller T factors.
+        // Only panels with trailing columns need one T of matching width.
+        let panel_width = if p <= QR_NB { p } else { t_factors.nrows() };
         while b0 < p {
-            let kb = (p - b0).min(QR_NB);
+            let kb = (p - b0).min(panel_width);
             let b1 = b0 + kb;
             let sub_rows = m - b0;
 
@@ -711,8 +761,8 @@ impl ColPivQr {
                     return Ok(None);
                 }
 
-                let t_blk = t_factors.as_mut().submatrix_mut(0, b0, kb, kb)?;
-                build_block_householder_t(panel.as_ref(), &taus[b0..b1], t_blk, ws)?;
+                let blocks = t_factors.as_mut().subcols_mut(b0, kb)?;
+                build_all_compact_wy_blocks(panel.as_ref(), &taus[b0..b1], blocks, ws)?;
 
                 if b1 < p {
                     let t_blk_ref = t_factors.as_ref().submatrix(0, b0, kb, kb)?;
@@ -870,7 +920,7 @@ impl ColPivQrBuffer {
         }
         resize_mat(&mut out.qr, m, p)?;
         resize_mat(&mut out.r_mat, k, p)?;
-        resize_mat(&mut out.t_factors, QR_NB.min(k), k)?;
+        resize_mat(&mut out.t_factors, wy_width(m, p), k)?;
         resize(&mut out.taus, k, 0.)?;
         resize(&mut out.col_perm, p, 0)?;
         resize(&mut out.col_exps, p, 0)?;
@@ -883,7 +933,12 @@ impl ColPivQrBuffer {
         out.rank = 0;
         out.effective_tol = 0.0;
 
-        let (nonzero, lossless) = out.prepare_scaled_matrix(a)?;
+        let PreparedDesign {
+            nonzero,
+            lossless,
+            try_unpivoted,
+        } = out.prepare_scaled_matrix(a)?;
+        let attempt = try_unpivoted && m >= p;
         let keep_design = equilibrated && lossless && m >= p;
         if m >= p && (reusable || (keep_design && nonzero)) {
             resize_mat(&mut self.spare, m, p)?;
@@ -898,7 +953,7 @@ impl ColPivQrBuffer {
             return Ok(());
         }
 
-        let blocked = if m >= p {
+        let blocked = if attempt {
             if keep_design {
                 self.spare.as_mut().copy_from(out.qr.as_ref())?;
             }
@@ -910,13 +965,13 @@ impl ColPivQrBuffer {
             out.rank = p;
             tol_rel * max_diag
         } else {
-            if m >= p {
+            if attempt {
                 if keep_design {
                     // Preserve the original column order for possible refinement.
                     out.qr.as_mut().copy_from(self.spare.as_ref())?;
                 } else if !equilibrated && out.col_exps[0] == 0 {
                     // No shift was applied, so the original is the working design.
-                    out.qr.as_mut().copy_from(a)?;
+                    copy_design(a, out.qr.as_mut())?;
                 } else {
                     out.prepare_scaled_matrix(a)?;
                 }
@@ -971,18 +1026,45 @@ mod tests {
         let mut qr = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
         assert!(qr.scaled_design.is_none());
         assert_eq!(qr.col_scale_exponents(), &[3]);
-        assert_eq!(qr.prepare_scaled_matrix(a.as_ref()).unwrap(), (true, false));
+        let prepared = qr.prepare_scaled_matrix(a.as_ref()).unwrap();
+        assert!(prepared.nonzero && !prepared.lossless);
         assert_eq!(qr.qr[(16, 0)].to_bits(), 1);
     }
 
     #[test]
+    fn diagonal_bound_selects_pivoting_without_dropping_small_columns() {
+        for j in [0, 1, 3] {
+            let mut a = Mat::from_fn(7, 4, |i, c| {
+                if i != c {
+                    0.
+                } else if c == j {
+                    1e-11
+                } else {
+                    1.
+                }
+            });
+            let (_, attempt) = super::scale_design(&mut a).unwrap().unwrap();
+            // With a small first column the bound can be inconclusive.
+            assert_eq!(attempt, j == 0);
+            let qr = ColPivQr::factor(a.as_ref()).unwrap();
+            assert_eq!(qr.rank(), 4);
+            assert_eq!(qr.pivot_order()[3], j);
+            assert_eq!(
+                ColPivQr::factor_with_tol(a.as_ref(), 1e-10).unwrap().rank(),
+                3
+            );
+        }
+    }
+
+    #[test]
     fn rejected_panel_replays_global_and_lossy_column_scaling() {
-        // A zero last column forces pivoting after the first reflector has
-        // overwritten the input copy. Neither case keeps a refinement matrix.
+        // A dependent nonzero final column passes the peak screen but
+        // forces pivoting after the first reflector overwrote the copy.
+        // Neither case keeps a refinement matrix.
         let scale = crate::pow2_f64(600);
         for equilibrated in [false, true] {
             let a = Mat::from_fn_row_major(5, 3, |i, j| match (i, j) {
-                (1, 0) => scale,
+                (1, 0 | 2) => scale,
                 (0, 1) => 1.5 * scale,
                 (4, 0) if equilibrated => f64::from_bits(1),
                 _ => 0.0,

@@ -12,7 +12,7 @@ pub(crate) mod weighted;
 use linearspan_blas::{axpy, dot};
 use linearspan_core::{Execution, Mat, MatRef, Par, Result, Workspace, auto_factor_par};
 
-/// Block size for BLAS-3 compact-WY Householder panels in [`ColPivQr`].
+/// Maximum block size for BLAS-3 compact-WY Householder panels in [`ColPivQr`].
 #[cfg(not(miri))]
 const QR_NB: usize = 48;
 #[cfg(miri)]
@@ -79,7 +79,7 @@ pub struct ColPivQr {
     scaled_design: Option<Mat<f64>>,
     /// Clean `k x p` (`k = min(m, p)`) upper-triangular factor `R` (strict lower triangle zeroed).
     r_mat: Mat<f64>,
-    /// Compact-WY block upper-triangular `T` factors of shape `(QR_NB.min(k)) x k`.
+    /// Compact-WY block upper-triangular `T` factors of shape `wy_width(m, p) x k`.
     t_factors: Mat<f64>,
     /// Householder scalar factors `\tau_0, ..., \tau_{k-1}`.
     taus: Vec<f64>,
@@ -389,6 +389,43 @@ mod tests {
     use linearspan_core::{Col, Error, Mat, Par, Workspace, frobenius_norm, l2_norm};
 
     use super::ColPivQr;
+
+    #[test]
+    #[cfg(not(miri))]
+    fn long_direct_panel_applies_compact_blocks_in_both_directions() {
+        let (m, p) = (4097, 13);
+        for dependent in [false, true] {
+            let x = Mat::from_fn_row_major(m, p, |i, j| {
+                let freq = if dependent && j == p / 2 { 1 } else { j + 1 };
+                (core::f64::consts::PI * (i as f64 + 0.5) * freq as f64 / m as f64).cos()
+            });
+            let qr = ColPivQr::factor(x.as_ref()).unwrap();
+            let rank = p - usize::from(dependent);
+            assert_eq!(qr.rank(), rank);
+            assert!(qr.t_factors.nrows() < rank);
+            let rhs = x.as_ref().subcols(0, 8).unwrap();
+            let solution = qr.solve_ls_mat(rhs).unwrap();
+            let fit = gemm(x.as_ref(), solution.as_ref(), Par::Seq).unwrap();
+            for j in 0..8 {
+                for i in 0..m {
+                    assert!((fit[(i, j)] - rhs[(i, j)]).abs() < 2e-12);
+                }
+            }
+            let h = qr.hat_diag().unwrap();
+            let mut h_ws = vec![0.; m];
+            qr.hat_diag_into(&mut h_ws, Par::Seq, &mut Workspace::new())
+                .unwrap();
+            for i in 0..m {
+                let expected = (0..p)
+                    .filter(|&j| !dependent || j != p / 2)
+                    .map(|j| x[(i, j)].powi(2))
+                    .sum::<f64>()
+                    * (2. / m as f64);
+                assert!((h[i] - expected).abs() < 1e-14);
+                assert!((h_ws[i] - expected).abs() < 1e-14);
+            }
+        }
+    }
 
     #[test]
     fn blocked_fast_path_and_pivoted_path_match_on_well_conditioned_tall_design() {
