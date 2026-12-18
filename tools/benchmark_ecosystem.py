@@ -14,10 +14,10 @@ import time
 
 if __package__:
     from .compare_benchmarks import SAMPLED_HEADER
-    from .ecosystem_plan import cases
+    from .ecosystem_plan import PITCHED, cases
 else:
     from compare_benchmarks import SAMPLED_HEADER
-    from ecosystem_plan import cases
+    from ecosystem_plan import PITCHED, cases
 
 ROOT = Path(__file__).resolve().parents[1]
 THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
@@ -92,7 +92,7 @@ class Remote:
         self.pid = proc.pid
         self.stream = proc.stdout
         self.sink = proc.stdin
-        self.sink.write(f"{engine} {case.op} {case.rows} {case.cols} "
+        self.sink.write(f"{engine} {case.wire_op} {case.rows} {case.cols} "
                         f"{case.threads} {case.inner}\n".encode("ascii"))
         if engine == "numpy":
             self.sink.write(hashlib.sha256(payload).digest())
@@ -151,7 +151,7 @@ def numpy_worker():
     reader, writer = sys.stdin.buffer, sys.stdout.buffer
     fields = reader.readline(256).decode("ascii").split()
     case = next((c for c in cases(4) if fields == [
-        "numpy", c.op, str(c.rows), str(c.cols), str(c.threads), str(c.inner)]), None)
+        "numpy", c.wire_op, str(c.rows), str(c.cols), str(c.threads), str(c.inner)]), None)
     if case is None:
         raise ValueError("invalid NumPy worker case")
     x, y = checks.fixture(case)
@@ -177,7 +177,14 @@ def numpy_worker():
 
 
 def wire_input(case, x, y):
-    return x.tobytes(order="A") + y.tobytes(order="A")
+    # Keep the unused finite canaries in the packet and its digest. The Rust
+    # and NumPy views must have the same physical leading dimension.
+    if case.variant in PITCHED:
+        if x.base is None or x.base.shape != (case.rows, 2*case.cols):
+            raise ValueError("incomplete strided input")
+        x = x.base
+    return (x.astype("<f8", copy=False).tobytes(order="A") +
+            y.astype("<f8", copy=False).tobytes(order="A"))
 
 
 @contextmanager
@@ -287,7 +294,7 @@ def group(args):
     failures = 0
     seen = set()
     for case in cases(args.group):
-        if args.smoke and case.op in seen:
+        if args.smoke and not case.variant and case.op in seen:
             continue
         seen.add(case.op)
         x, y = checks.fixture(case)
@@ -319,7 +326,7 @@ def main():
     target = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target"))
     exe = "linearspan-bench.exe" if os.name == "nt" else "linearspan-bench"
     parser.add_argument("--binary", type=Path, default=target / "release" / exe)
-    parser.add_argument("--smoke", action="store_true", help="one size per operation, no release vote")
+    parser.add_argument("--smoke", action="store_true", help="one regular size per operation and all regression fixtures, no release vote")
     parser.add_argument("--profile", action="store_true", help="extra Linux scheduler measurements")
     parser.add_argument("--numpy-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--group", type=int, choices=(1, 4), help=argparse.SUPPRESS)

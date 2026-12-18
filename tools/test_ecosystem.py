@@ -93,7 +93,7 @@ class ScheduleTests(unittest.TestCase):
 
     def test_roles_and_reproducible_catalog(self):
         cases = [c for t in (1, 4) for c in plan.cases(t)]
-        self.assertEqual(set(c.op for c in cases), set(plan.BLAS + plan.SOLVERS))
+        self.assertEqual(set(c.op for c in cases), set(plan.BLAS + plan.SOLVERS + plan.PREPARED))
         self.assertEqual(sum(len(c.rivals) for c in cases), len(plan.manifest()))
         self.assertEqual(set(plan.manifest()), set(plan.sample_plans()))
         seq = {c.name: c.seed for c in cases if c.threads == 1}
@@ -101,8 +101,9 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(seq[c.name], c.seed)
             self.assertEqual("ndarray" in c.rivals, c.op in plan.BLAS and c.threads == 1)
             self.assertEqual("nalgebra" in c.rivals, c.threads == 1)
-            self.assertIn("faer", c.rivals)
-            self.assertIn("numpy", c.rivals)
+            self.assertEqual("faer" in c.rivals, c.variant != "skipcols")
+            self.assertEqual("numpy" in c.rivals, c.op not in plan.PREPARED)
+        self.assertEqual(len(seq), sum(c.threads == 1 for c in cases))
 
     def test_reject_partial_smoke_and_modified_plans(self):
         catalog = compare.read_manifest(compare.MANIFEST)
@@ -134,7 +135,7 @@ class NumericalTests(unittest.TestCase):
         import numpy as np
         for op in plan.BLAS + plan.SOLVERS:
             with self.subTest(op=op):
-                n = 1 if op == "dot" else 8
+                n = 1 if op in ("dot", "norm") else 8
                 m = 13 if op in ("gram", "weighted", "risk", "lstsq", "gemv") else 8
                 case = plan.Case(op, m, n, 1, 1, 1)
                 x, y = self.api.fixture(case)
@@ -149,9 +150,48 @@ class NumericalTests(unittest.TestCase):
                     bad[0].flat[0] += 0.25
                 else:
                     bad = np.copy(got)
-                    bad.flat[0] += 0.25
+                    bad.flat[0] += float(got) if op == "norm" else 0.25
                 with self.assertRaises(ValueError):
                     self.api.check(case, x, y, bad)
+
+    def test_regression_packets_and_closed_forms(self):
+        import numpy as np
+        gram = {}
+        for case in plan.regressions():
+            with self.subTest(workload=case.name):
+                x, y = self.api.fixture(case)
+                raw = run.wire_input(case, x, y)
+                data = np.frombuffer(raw, dtype="<f8")
+                if case.op == "gram":
+                    gram[case.variant] = x
+                    pitch = 1 if case.variant == "packed" else 2
+                    self.assertEqual(data.size, x.size*pitch)
+                    view = np.ndarray(x.shape, dtype="<f8", buffer=raw, strides=x.strides)
+                    np.testing.assert_array_equal(x, view)
+                    self.assertEqual(np.count_nonzero(data == 77.), (pitch - 1)*x.size)
+                if case.op == "cholrhs":
+                    got = np.linalg.solve(x, y)
+                elif case.op == "cholinverse":
+                    got = np.eye(case.rows)*.5 - .5/(case.rows+2)
+                else:
+                    got = self.api.numpy_kernel(case, x, y)()
+                packet = np.frombuffer(self.api.pack(case, got), dtype="<f8")
+                replay = self.api.unpack(case, packet)
+                self.assertLessEqual(self.api.check(case, x, y, replay), 1.e-12)
+                if case.variant == "cutoff":
+                    d, q = replay
+                    d = d.copy()
+                    d[case.cols//4] = np.nextafter(2.**-28, 1.)
+                    with self.assertRaisesRegex(ValueError, "rank boundary"):
+                        self.api.check(case, x, y, (d, q))
+                if case.variant == "rank-one":
+                    u, d, vt = replay
+                    d = d.copy()
+                    d[1] = d[0]*1.e-13
+                    with self.assertRaisesRegex(ValueError, "numerical rank"):
+                        self.api.check(case, x, y, (u, d, vt))
+        np.testing.assert_array_equal(gram["packed"], gram["skiprows"])
+        np.testing.assert_array_equal(gram["packed"], gram["skipcols"])
 
     def test_wire_order_and_truncation(self):
         import numpy as np

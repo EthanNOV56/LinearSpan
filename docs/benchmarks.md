@@ -53,7 +53,8 @@ also require independent numerical, memory and caller evidence.
 
 ## Ecosystem comparisons
 
-The [separate catalog](../tools/ecosystem_plan.py) defines 165 required pairs.
+The [separate catalog](../tools/ecosystem_plan.py) defines 206 required pairs,
+including 41 from [upstream properties](developer/upstream-regressions.md#timed-counterparts).
 The unpublished `linearspan-bench` crate pins faer 0.23.2, nalgebra 0.34.2
 and ndarray 0.17.2. Its Python driver reports NumPy and the linked BLAS
 version. No published crate links any of them. The tests derived from
@@ -64,7 +65,16 @@ facade on its own.
 | --- | --- |
 | Dot, GEMV, GEMM, Gram, weighted Gram and risk | faer, ndarray, nalgebra and NumPy |
 | Owned Cholesky, LU solve, least squares, symmetric eigensystem and thin SVD | faer, nalgebra and NumPy |
+| Conditioned norm inputs | faer, ndarray dot then square root, nalgebra and NumPy |
+| Reused Cholesky solves and inverses | faer and nalgebra |
 | Four requested threads for larger problems | faer and NumPy |
+
+All Gram inputs with skipped entries include their physical padding. The
+pinned faer release has no safe constructor for the skipped-column view.
+That comparison omits faer. NumPy's general-stride product can round the
+two triangles differently, so its timing includes mirroring one triangle.
+The same rule applies to nalgebra's inverse. The prepared solve copies an
+immutable right-hand side into reusable storage when the API consumes it.
 
 BLAS operations reuse output storage. Weighted Gram allows a reusable
 weighted design for the baselines and charges each multiplication by the

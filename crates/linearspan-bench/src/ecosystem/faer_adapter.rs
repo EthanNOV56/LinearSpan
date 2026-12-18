@@ -3,7 +3,7 @@ use std::hint::black_box;
 use super::{Job, Op, Session, matrix};
 use faer::linalg::matmul::matmul;
 use faer::linalg::matmul::triangular::{self, BlockStructure};
-use faer::linalg::solvers::{Solve, SolveLstsq};
+use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
 use faer::{Accum, Mat, MatRef, Par, Side};
 
 pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
@@ -14,13 +14,21 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
         Par::rayon(job.threads)
     };
     faer::set_global_parallelism(par);
-    let a = if job.row_major() {
-        MatRef::from_row_major_slice(&job.x, m, n)
+    let a = if job.strides.1 == 1 {
+        MatRef::from_row_major_slice_with_stride(&job.x, m, n, job.strides.0)
     } else {
         MatRef::from_column_major_slice(&job.x, m, n)
     };
     let b = MatRef::from_column_major_slice(&job.y, job.y.len(), 1);
     match job.op {
+        Op::Norm => session.run(|save| {
+            let value = black_box(a).norm_l2();
+            black_box(value);
+            if let Some(dst) = save {
+                dst.push(value);
+            }
+            Ok(())
+        }),
         Op::Dot => session.run(|save| {
             let s = black_box(a.col(0)).transpose() * black_box(b.col(0));
             black_box(s);
@@ -86,7 +94,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 } else {
                     x
                 };
-                let mut result = if job.row_major() {
+                let mut result = if job.row_major_output() {
                     faer::MatMut::from_row_major_slice_mut(&mut out, n, n)
                 } else {
                     faer::MatMut::from_column_major_slice_mut(&mut out, n, n)
@@ -120,6 +128,31 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 Ok(())
             })
         }
+        Op::CholRhs => {
+            let f = a.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
+            let rhs = MatRef::from_column_major_slice(&job.y, n, 5);
+            let mut out = Mat::zeros(n, 5);
+            session.run(|save| {
+                out.copy_from(black_box(rhs));
+                black_box(&f).solve_in_place(&mut out);
+                black_box(&out);
+                if let Some(dst) = save {
+                    matrix(dst, n, 5, |i, j| out[(i, j)]);
+                }
+                Ok(())
+            })
+        }
+        Op::CholInverse => {
+            let f = a.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
+            session.run(|save| {
+                let inv = black_box(&f).inverse();
+                black_box(&inv);
+                if let Some(dst) = save {
+                    matrix(dst, n, n, |i, j| inv[(i, j)]);
+                }
+                Ok(())
+            })
+        }
         Op::Cholesky => session.run(|save| {
             let f = black_box(a)
                 .llt(Side::Lower)
@@ -149,7 +182,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             black_box(&f);
             if let Some(dst) = save {
-                dst.extend((0..n).map(|i| f.S().column_vector()[i]));
+                dst.extend((0..m.min(n)).map(|i| f.S().column_vector()[i]));
                 let q = f.U();
                 matrix(dst, n, n, |i, j| q[(i, j)]);
             }
@@ -159,10 +192,10 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
             let f = black_box(a).thin_svd().map_err(|e| format!("{e:?}"))?;
             black_box(&f);
             if let Some(dst) = save {
-                dst.extend((0..n).map(|i| f.S().column_vector()[i]));
+                dst.extend((0..m.min(n)).map(|i| f.S().column_vector()[i]));
                 let (u, v) = (f.U(), f.V());
-                matrix(dst, n, n, |i, j| u[(i, j)]);
-                matrix(dst, n, n, |i, j| v[(i, j)]);
+                matrix(dst, m, m.min(n), |i, j| u[(i, j)]);
+                matrix(dst, n, m.min(n), |i, j| v[(i, j)]);
             }
             Ok(())
         }),

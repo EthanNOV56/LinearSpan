@@ -8,14 +8,23 @@ use super::{Job, Op, Session, error, matrix};
 
 pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
     let (m, n) = (job.m, job.n);
-    let shape = if job.row_major() {
-        (m, n).into_shape_with_order()
-    } else {
-        (m, n).f()
-    };
+    let shape = (m, n).strides(job.strides);
     let a = ArrayView2::from_shape(shape, &job.x).map_err(error)?;
     let y = ArrayView1::from(&job.y[..]);
     match job.op {
+        Op::Norm => {
+            let x = ArrayView1::from(&job.x[..]);
+            session.run(|save| {
+                // The two norm fixtures keep every square in the normal range.
+                let a = black_box(x);
+                let value = a.dot(&a).sqrt();
+                black_box(value);
+                if let Some(dst) = save {
+                    dst.push(value);
+                }
+                Ok(())
+            })
+        }
         Op::Dot => {
             let x = ArrayView1::from(&job.x[..]);
             session.run(|save| {
@@ -39,7 +48,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
             })
         }
         Op::Gemm | Op::Gram | Op::Weighted | Op::Risk => {
-            let mut out = if job.row_major() {
+            let mut out = if job.row_major_output() {
                 Array2::zeros((n, n))
             } else {
                 Array2::zeros((n, n).f())

@@ -8,11 +8,60 @@ use nalgebra::{DMatrix, DMatrixView, DVector, DVectorView, Dyn};
 
 pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
     let (m, n) = (job.m, job.n);
-    let (rs, cs) = if job.row_major() { (n, 1) } else { (1, m) };
+    let (rs, cs) = job.strides;
     let x = DMatrixView::<f64, Dyn, Dyn>::from_slice_with_strides(&job.x, m, n, rs, cs);
     let xt = DMatrixView::<f64, Dyn, Dyn>::from_slice_with_strides(&job.x, n, m, cs, rs);
     let y = DVectorView::from_slice(&job.y, job.y.len());
     match job.op {
+        Op::Norm => {
+            let a = DVectorView::from_slice(&job.x, m);
+            session.run(|save| {
+                let value = black_box(a).norm();
+                black_box(value);
+                if let Some(dst) = save {
+                    dst.push(value);
+                }
+                Ok(())
+            })
+        }
+        Op::CholRhs => {
+            let f = x
+                .into_owned()
+                .cholesky()
+                .ok_or("nalgebra Cholesky failed")?;
+            let rhs = DMatrixView::from_slice(&job.y, n, 5);
+            let mut out = DMatrix::zeros(n, 5);
+            session.run(|save| {
+                out.copy_from(&black_box(rhs));
+                black_box(&f).solve_mut(&mut out);
+                black_box(&out);
+                if let Some(dst) = save {
+                    dst.extend_from_slice(out.as_slice());
+                }
+                Ok(())
+            })
+        }
+        Op::CholInverse => {
+            let f = x
+                .into_owned()
+                .cholesky()
+                .ok_or("nalgebra Cholesky failed")?;
+            session.run(|save| {
+                let mut inv = black_box(&f).inverse();
+                // nalgebra solves against an identity matrix. Complete a
+                // symmetric triangle explicitly for the requested output.
+                for j in 0..n {
+                    for i in j + 1..n {
+                        inv[(j, i)] = inv[(i, j)];
+                    }
+                }
+                black_box(&inv);
+                if let Some(dst) = save {
+                    dst.extend_from_slice(inv.as_slice());
+                }
+                Ok(())
+            })
+        }
         Op::Dot => {
             let a = DVectorView::from_slice(&job.x, m);
             session.run(|save| {
@@ -135,7 +184,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                             dst.extend_from_slice(f.singular_values.as_slice());
                             dst.extend_from_slice(f.u.as_ref().ok_or("missing U")?.as_slice());
                             let vt = f.v_t.as_ref().ok_or("missing V transpose")?;
-                            matrix(dst, n, n, |i, j| vt[(j, i)]);
+                            matrix(dst, n, m.min(n), |i, j| vt[(j, i)]);
                         }
                     }
                     _ => return Err("invalid nalgebra solver".into()),

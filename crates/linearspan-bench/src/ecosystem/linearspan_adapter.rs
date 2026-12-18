@@ -13,14 +13,18 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
     } else {
         Par::Threads(job.threads)
     };
-    let x = if job.row_major() {
-        MatRef::from_row_major_slice(&job.x, m, n)
-    } else {
-        MatRef::from_col_major_slice(&job.x, m, n)
-    }
-    .map_err(error)?;
+    let (rs, cs) = job.strides;
+    let x = MatRef::from_strided_slice(&job.x, m, n, rs, cs).map_err(error)?;
     let y = &job.y;
     match job.op {
+        Op::Norm => session.run(|save| {
+            let norm = linearspan::l2_norm(black_box(&job.x));
+            black_box(norm);
+            if let Some(dst) = save {
+                dst.push(norm);
+            }
+            Ok(())
+        }),
         Op::Dot => session.run(|save| {
             let s = blas::dot(black_box(&job.x), black_box(y)).map_err(error)?;
             black_box(s);
@@ -42,7 +46,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
         }
         Op::Gemm | Op::Gram | Op::Weighted | Op::Risk => {
             let mut ws = Workspace::new();
-            let mut out = if job.row_major() {
+            let mut out = if job.row_major_output() {
                 Mat::zeros_row_major(n, n)
             } else {
                 Mat::zeros(n, n)
@@ -75,6 +79,33 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 black_box(&out);
                 if let Some(dst) = save {
                     matrix(dst, n, n, |i, j| out[(i, j)]);
+                }
+                Ok(())
+            })
+        }
+        Op::CholRhs => {
+            let f = Cholesky::factor(x).map_err(error)?;
+            let rhs = MatRef::from_col_major_slice(y, n, 5).map_err(error)?;
+            let mut out = Mat::zeros(n, 5);
+            let mut ws = Workspace::new();
+            session.run(|save| {
+                black_box(&f)
+                    .solve_mat_into(black_box(rhs), out.as_mut(), par, &mut ws)
+                    .map_err(error)?;
+                black_box(&out);
+                if let Some(dst) = save {
+                    matrix(dst, n, 5, |i, j| out[(i, j)]);
+                }
+                Ok(())
+            })
+        }
+        Op::CholInverse => {
+            let f = Cholesky::factor(x).map_err(error)?;
+            session.run(|save| {
+                let inv = black_box(&f).inverse().map_err(error)?;
+                black_box(&inv);
+                if let Some(dst) = save {
+                    matrix(dst, n, n, |i, j| inv[(i, j)]);
                 }
                 Ok(())
             })
@@ -118,8 +149,8 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
             if let Some(dst) = save {
                 dst.extend_from_slice(f.singular_values());
                 let (u, v) = (f.u(), f.v());
-                matrix(dst, n, n, |i, j| u[(i, j)]);
-                matrix(dst, n, n, |i, j| v[(i, j)]);
+                matrix(dst, m, m.min(n), |i, j| u[(i, j)]);
+                matrix(dst, n, m.min(n), |i, j| v[(i, j)]);
             }
             Ok(())
         }),

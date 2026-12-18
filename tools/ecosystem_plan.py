@@ -4,7 +4,15 @@ from dataclasses import dataclass
 
 BLAS = ("dot", "gemv", "gemm", "gram", "weighted", "risk")
 SOLVERS = ("cholesky", "solve", "lstsq", "eigh", "svd")
+# Freeze the seeds of the original random designs when adding new operations.
+SEED_ORDER = BLAS + SOLVERS + ("norm", "cholrhs", "cholinverse")
+BLAS += ("norm",)
+PREPARED = ("cholrhs", "cholinverse")
+PITCHED = ("skiprows", "skipcols")
 NAMES = {
+    "norm": "L2 norm",
+    "cholrhs": "Cholesky solve 5 RHS",
+    "cholinverse": "Cholesky inverse",
     "dot": "Dot",
     "gemv": "GEMV",
     "gemm": "GEMM",
@@ -27,30 +35,65 @@ class Case:
     threads: int
     inner: int
     samples: int
+    variant: str = ""
+
+    @property
+    def wire_op(self):
+        if self.variant in PITCHED or self.variant == "packed":
+            return self.variant
+        return self.op
 
     @property
     def name(self):
         order = "C" if self.op in ("gemv", "risk") else "F"
         if self.op == "dot":
             return f"Dot n={self.rows}"
+        if self.op == "norm":
+            return f"L2 norm n={self.rows} ({self.variant})"
+        if self.variant in PITCHED or self.variant == "packed":
+            order = "C"
         mode = "reuse" if self.op in BLAS else "owned"
-        return f"{NAMES[self.op]} {self.rows}x{self.cols} {order} ({mode})"
+        if self.op in PREPARED:
+            mode = "reused factor"
+        suffix = f" [{self.variant}]" if self.variant else ""
+        return f"{NAMES[self.op]} {self.rows}x{self.cols} {order} ({mode}){suffix}"
 
     @property
     def seed(self):
         # Thread budgets and libraries change independently of the data.
-        return 31_000_000 * (1 + (BLAS + SOLVERS).index(self.op)) + 4096 * self.rows + self.cols
+        return 31_000_000 * (1 + SEED_ORDER.index(self.op)) + 4096 * self.rows + self.cols
 
     @property
     def rivals(self):
         if self.threads > 1:
             return ("faer", "numpy")
+        if self.op in PREPARED:
+            # Native solves and inverses from a retained Cholesky factor.
+            return ("faer", "nalgebra")
+        if self.variant == "skipcols":
+            # No safe constructor for this stride pair in the pinned faer.
+            return ("ndarray", "nalgebra", "numpy")
         if self.op in BLAS:
             return ("faer", "ndarray", "nalgebra", "numpy")
         return ("faer", "nalgebra", "numpy")
 
     def key(self, rival):
         return "7", str(self.threads), self.name, rival
+
+
+def regressions():
+    """Time mathematical properties from upstream-regressions.md, rebuilt independently."""
+    for m, scale, inner in ((17, "tiny pairs", 512), (4099, "large pairs", 64)):
+        yield Case("norm", m, 1, 1, inner, 9, scale)
+    for layout in ("packed", "skiprows", "skipcols"):
+        yield Case("gram", 4099, 17, 1, 4, 7, layout)
+    yield Case("cholrhs", 35, 35, 1, 64, 7, "2I+11T")
+    yield Case("cholinverse", 35, 35, 1, 16, 7, "2I+11T")
+    for m, n in ((27, 6), (6, 27)):
+        yield Case("svd", m, n, 1, 16, 7, "rank-one")
+    for lost in (0, 1, 2):
+        yield Case("svd", 32, 9, 1, 16, 7, f"Walsh loss {lost}")
+    yield Case("eigh", 32, 32, 1, 16, 7, "cutoff")
 
 
 def cases(threads):
@@ -73,6 +116,8 @@ def cases(threads):
     for m, n, inner in ((20, 5, 256), (32, 16, 64), (50_000, 20, 1)):
         if threads == 1 or m > 32:
             yield Case("lstsq", m, n, threads, inner, 7)
+    if threads == 1:
+        yield from regressions()
 
 
 def manifest():

@@ -15,12 +15,15 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     Dot,
+    Norm,
     Gemv,
     Gemm,
     Gram,
     Weighted,
     Risk,
     Cholesky,
+    CholRhs,
+    CholInverse,
     Solve,
     LeastSquares,
     SymEig,
@@ -32,12 +35,13 @@ struct Job {
     m: usize,
     n: usize,
     threads: usize,
+    strides: (usize, usize),
     x: Vec<f64>,
     y: Vec<f64>,
 }
 
 impl Job {
-    fn row_major(&self) -> bool {
+    fn row_major_output(&self) -> bool {
         matches!(self.op, Op::Risk | Op::Gemv)
     }
     fn scale(&self) -> f64 {
@@ -74,14 +78,18 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         _ => return Err("unknown ecosystem engine".into()),
     };
     use Op::*;
-    let op = match fields.next() {
+    let command = fields.next();
+    let op = match command {
         Some("dot") => Dot,
+        Some("norm") => Norm,
         Some("gemv") => Gemv,
         Some("gemm") => Gemm,
-        Some("gram") => Gram,
+        Some("gram" | "packed" | "skiprows" | "skipcols") => Gram,
         Some("weighted") => Weighted,
         Some("risk") => Risk,
         Some("cholesky") => Cholesky,
+        Some("cholrhs") => CholRhs,
+        Some("cholinverse") => CholInverse,
         Some("solve") => Solve,
         Some("lstsq") => LeastSquares,
         Some("eigh") => SymEig,
@@ -96,19 +104,29 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
             .ok_or("expected a positive integer")
     };
     let (m, n, threads, inner) = (field()?, field()?, field()?, field()?);
+    let pitched = matches!(command, Some("skiprows" | "skipcols"));
+    let physical = m
+        .checked_mul(n)
+        .and_then(|len| len.checked_mul(if pitched { 2 } else { 1 }))
+        .filter(|&len| len <= 4_194_304)
+        .ok_or("ecosystem input too large")?;
     // Bound input, output and solver storage before allocating anything.
     if fields.next().is_some()
         || !matches!(threads, 1 | 4)
         || inner > 1_000_000
         || n > 2048
-        || m.checked_mul(n).is_none_or(|x| x > 4_194_304)
+        || (engine == Engine::Faer && command == Some("skipcols"))
+        || (threads != 1 && matches!(command, Some("packed" | "skiprows" | "skipcols")))
         || (matches!(engine, Engine::Ndarray | Engine::Nalgebra) && threads != 1)
-        || (matches!(op, Dot | Gemv) && threads != 1)
-        || (matches!(op, Cholesky | Solve | LeastSquares | SymEig | Svd)
-            && engine == Engine::Ndarray)
+        || (matches!(op, Norm | Dot | Gemv | CholRhs | CholInverse) && threads != 1)
+        || (matches!(
+            op,
+            Cholesky | CholRhs | CholInverse | Solve | LeastSquares | SymEig | Svd
+        ) && engine == Engine::Ndarray)
         || match op {
-            Dot => n != 1,
-            Gemm | Cholesky | Solve | SymEig | Svd => m != n,
+            Dot | Norm => n != 1,
+            Gemm | Cholesky | CholRhs | CholInverse | Solve | SymEig => m != n,
+            Svd => m > 2048,
             LeastSquares => m < n,
             Risk => m < 2,
             _ => false,
@@ -116,7 +134,14 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
     {
         return Err("invalid ecosystem shape, thread budget or kernel".into());
     }
+    let strides = match command {
+        Some("gemv" | "risk" | "packed") => (n, 1),
+        Some("skiprows") => (2 * n, 1),
+        Some("skipcols") => (2 * n, 2),
+        _ => (1, m),
+    };
     let rhs = match op {
+        CholRhs => 5 * n,
         Dot | Weighted | Solve | LeastSquares => m,
         Gemm => m * n,
         Risk | Gemv => n,
@@ -129,7 +154,8 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
             m,
             n,
             threads,
-            x: vec![0.; m * n],
+            strides,
+            x: vec![0.; physical],
             y: vec![0.; rhs],
         },
         inner,
@@ -239,6 +265,12 @@ mod tests {
         for arg in [
             "unknown dot 9 1 1 1",
             "faer z 4 4 1 1",
+            "faer skipcols 17 3 1 4",
+            "ndarray cholrhs 9 9 1 3",
+            "faer svd 2049 6 1 2",
+            "nalgebra norm 9 9 1 5",
+            "linearspan skipcols 2147483649 1 1 4",
+            "linearspan skiprows 4194304 1 1 1",
             "faer gemm 2 6 1 1",
             "linearspan risk 1 5 1 2",
             "ndarray svd 8 8 1 1",
@@ -252,6 +284,17 @@ mod tests {
         }
         let (_, job, inner) = parse("linearspan weighted 17 3 4 8").unwrap();
         assert_eq!((job.x.len(), job.y.len(), inner), (51, 17, 8));
+        for (op, stride, len) in [
+            ("packed", (3, 1), 51),
+            ("skiprows", (6, 1), 102),
+            ("skipcols", (6, 2), 102),
+        ] {
+            let (_, job, _) = parse(&format!("linearspan {op} 17 3 1 1")).unwrap();
+            assert_eq!((job.strides, job.x.len(), job.op), (stride, len, Op::Gram));
+        }
+        let (_, job, _) = parse("faer cholrhs 9 9 1 3").unwrap();
+        assert_eq!(job.y.len(), 45);
+        assert!(parse("linearspan svd 6 27 1 2").is_ok());
     }
 
     #[test]

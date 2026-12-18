@@ -4,15 +4,57 @@ import math
 import numpy as np
 
 if __package__:
-    from .ecosystem_plan import BLAS
+    from .ecosystem_plan import BLAS, PITCHED, PREPARED
 else:
-    from ecosystem_plan import BLAS
+    from ecosystem_plan import BLAS, PITCHED, PREPARED
+
+
+def norm_scale(case):
+    return 2.**(-300 if case.variant == "tiny pairs" else 300)
+
+
+def walsh(m, n, lost):
+    # Character columns of the binary group are orthogonal. Both replacements
+    # use only retained columns and remove independent directions.
+    a = np.array([[1. if (i & j).bit_count() % 2 == 0 else -1.
+                   for j in range(n)] for i in range(m)], order="F")
+    if lost >= 1:
+        a[:, -2] = a[:, 2] - 3.*a[:, 5]
+    if lost == 2:
+        a[:, -1] = 2.*a[:, 1] + a[:, 6]
+    return a
 
 
 def fixture(case):
     m, n, op = case.rows, case.cols, case.op
+    if op == "norm":
+        x = np.zeros((m, 1))
+        x[:4] = -3.*norm_scale(case)
+        x[-4:] = 4.*norm_scale(case)
+        return x, np.empty(0)
+    if op in PREPARED:
+        x = np.asfortranarray(2.*np.eye(n) + 1.)
+        y = np.empty(0)
+        if op == "cholrhs":
+            y = np.asfortranarray((np.arange(n) - (n-1)/2)[:, None] + np.arange(5) - 2.)
+        return x, y
+    if case.variant == "rank-one":
+        signs = np.where(np.arange(max(m, n)) % 2 == 0, 1., -1.)
+        return np.asfortranarray(np.outer(signs[:m], signs[:n])), np.empty(0)
+    if case.variant.startswith("Walsh loss "):
+        return walsh(m, n, int(case.variant[-1])), np.empty(0)
+    if case.variant == "cutoff":
+        spectrum = np.tile([0., 2.**-28, 1., .25], n//4)
+        return np.asfortranarray(np.diag(spectrum)), np.empty(0)
     rng = np.random.Generator(np.random.PCG64(case.seed))
     x = rng.uniform(-1., 1., size=(m, n))
+    if case.variant in PITCHED:
+        parent = np.full((m, 2*n), 77.)
+        view = parent[:, :n] if case.variant == "skiprows" else parent[:, ::2]
+        view[:] = x
+        return view, np.empty(0)
+    if case.variant == "packed":
+        return x, np.empty(0)
     if op == "cholesky":
         x = (x + x.T) / (4 * n)
         x.flat[::n + 1] += 1.
@@ -39,6 +81,9 @@ def fixture(case):
 
 def numpy_kernel(case, x, y):
     op, n = case.op, case.cols
+    if op == "norm":
+        a = x[:, 0]
+        return lambda: np.linalg.norm(a)
     if op == "dot":
         a = x[:, 0]
         return lambda: np.dot(a, y)
@@ -51,6 +96,17 @@ def numpy_kernel(case, x, y):
             return lambda: np.matmul(x, y, out=out)
         xt = x.T
         if op == "gram":
+            if case.variant == "skipcols":
+                # General-stride matmul can round opposite triangles
+                # differently. Charge the required symmetric writeback.
+                j, i = np.triu_indices(n, 1)
+
+                def strided_gram():
+                    np.matmul(xt, x, out=out)
+                    out[j, i] = out[i, j]
+                    return out
+
+                return strided_gram
             return lambda: np.matmul(xt, x, out=out)
         if op == "weighted":
             wx = np.empty_like(x)
@@ -89,8 +145,9 @@ def numpy_kernel(case, x, y):
 
 def packet_size(case):
     n = case.cols
-    return {"dot": 1, "gemv": case.rows, "solve": n, "lstsq": n,
-            "eigh": n + n*n, "svd": n + 2*n*n}.get(case.op, n*n)
+    k = min(case.rows, n)
+    return {"dot": 1, "norm": 1, "gemv": case.rows, "solve": n, "lstsq": n,
+            "cholrhs": n*5, "eigh": n + n*n, "svd": k*(1+case.rows+n)}.get(case.op, n*n)
 
 
 def pack(case, result):
@@ -107,8 +164,10 @@ def pack(case, result):
 def unpack(case, packet):
     if packet.size != packet_size(case):
         raise ValueError(f"incorrect result size for {case.name}")
-    if case.op == "dot":
+    if case.op in ("dot", "norm"):
         return packet[0]
+    if case.op == "cholrhs":
+        return packet.reshape(case.cols, 5, order="F")
     if case.op in ("gemv", "solve", "lstsq"):
         return packet
     n = case.cols
@@ -119,7 +178,10 @@ def unpack(case, packet):
     if case.op == "eigh":
         return packet[:n], square(packet[n:])
     if case.op == "svd":
-        return square(packet[n:n+n*n]), packet[:n], square(packet[n+n*n:]).T
+        m, k = case.rows, min(case.rows, n)
+        u = packet[k:k+m*k].reshape(m, k, order="F")
+        v = packet[k+m*k:].reshape(n, k, order="F")
+        return u, packet[:k], v.T
     return square(packet)
 
 
@@ -137,9 +199,13 @@ def check(case, x, y, result):
         return norm(a-b) / max(norm(b), np.finfo(float).tiny)
 
     def orthogonal(q):
-        return norm(q.T @ q - np.eye(n)) / math.sqrt(n)
+        k = q.shape[1]
+        return norm(q.T @ q - np.eye(k)) / math.sqrt(k)
 
-    if op == "dot":
+    if op == "norm":
+        reference = 10.*norm_scale(case)
+        error = abs(result-reference) / reference
+    elif op == "dot":
         # fsum rounds only after combining the separately rounded products.
         reference = math.fsum(x[:, 0] * y)
         error = abs(result-reference) / math.fsum(np.abs(x[:, 0] * y))
@@ -167,6 +233,15 @@ def check(case, x, y, result):
             if op == "risk" and i == j:
                 s += y[i]
             error = max(error, abs(result[i, j]-s) / (1. + scale*math.fsum(np.abs(products))))
+    elif op == "cholrhs":
+        mean = np.mean(y, axis=0, keepdims=True)
+        error = max(relative(x @ result, y),
+                    relative(result, (y - mean)*.5 + mean/(n+2)))
+    elif op == "cholinverse":
+        if not np.array_equal(result.view(np.uint64), result.T.view(np.uint64)):
+            raise ValueError(f"{case.name} is not bitwise symmetric")
+        error = max(relative(x @ result, np.eye(n)),
+                    relative(result, .5*(np.eye(n) - 1./(n+2))))
     elif op == "cholesky":
         if np.any(np.diag(result) <= 0) or np.any(np.triu(result, 1) != 0):
             raise ValueError("invalid Cholesky triangle")
@@ -179,11 +254,27 @@ def check(case, x, y, result):
         d, q = result
         reconstruction = relative((q*d) @ q.T, x)
         error = max(reconstruction, orthogonal(q))
+        if case.variant == "cutoff":
+            ratio = 2.**-28
+            for value, rank in ((np.nextafter(ratio, 0.), 3*n//4),
+                                (ratio, n//2), (np.nextafter(ratio, 1.), n//2)):
+                if np.count_nonzero(d > value*np.max(d)) != rank:
+                    raise ValueError("symmetric spectrum lost the rank boundary")
     elif op == "svd":
         u, d, vt = result
+        k = min(case.rows, n)
+        if u.shape != (case.rows, k) or d.shape != (k,) or vt.shape != (k, n):
+            raise ValueError("incorrect thin SVD shapes")
         if np.any(d < 0):
             raise ValueError("negative singular value")
         error = max(relative((u*d) @ vt, x), orthogonal(u), orthogonal(vt.T))
+        if case.variant == "rank-one" or case.variant.startswith("Walsh loss "):
+            tol = max(case.rows, n) * np.finfo(float).eps * max(d)
+            expected = 1 if case.variant == "rank-one" else n - int(case.variant[-1])
+            if np.count_nonzero(d > tol) != expected:
+                raise ValueError("singular values imply the wrong numerical rank")
+            if expected == 1:
+                error = max(error, abs(max(d)/math.sqrt(case.rows*n) - 1.))
     else:
         raise ValueError(f"unverified operation {op}")
     if not math.isfinite(error) or error > 1e-12:
