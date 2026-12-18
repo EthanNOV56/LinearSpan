@@ -1,8 +1,8 @@
 //! Blocked right-looking partial-pivoting LU factorization ($P A = L U$) and exact
 //! power-of-two row/column equilibrated LU ([`EquilibratedLu`]).
 //!
-//! - Each column slab solves its trailing block row with [`linearspan_blas::gemv_into`]
-//!   then updates its Schur complement with GEMM (`nb = 48`, compact under Miri).
+//! - Each column slab solves its unit lower triangular system, then updates
+//!   its Schur complement with GEMM (`nb = 48`, compact under Miri).
 //! - Guards singularity via $\min_i |U_{ii}| \le n \varepsilon_{\text{mach}} \max_i |U_{ii}|$,
 //!   failing closed with [`Error::SingularMatrix`].
 //! - Tracks exact permutation cycle parity and computes overflow-safe `(sign, log_abs_det)`
@@ -12,8 +12,8 @@
 //!   rows and columns simultaneously span `1e-300..1e300`.
 
 use linearspan_blas::{
-    axpy, trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsv_unit_lower_in_place,
-    trsv_upper_in_place,
+    blas1::with_fma, trsm_unit_lower_left_in_place, trsm_upper_left_in_place,
+    trsv_unit_lower_in_place, trsv_upper_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
@@ -65,8 +65,8 @@ fn column_error() -> Error {
 /// Absolute binary64 bits preserve magnitude ordering for all finite entries
 /// and put infinity and every NaN above them. Strict comparison preserves the
 /// first maximum on ties and makes one non-finite check per column sufficient.
+#[inline(always)]
 fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
-    let active = a.submatrix(col, col, a.nrows() - col, 1)?;
     let mut best = 0_u64;
     let mut row = col;
     let mut consider = |i, v: f64| {
@@ -76,13 +76,23 @@ fn pivot_row(a: MatRef<'_, f64>, col: usize) -> Result<usize> {
             row = col + i;
         }
     };
-    if let Some(values) = active.try_as_col_major_slice() {
+    if let Some((data, ld)) = a.try_strided_col_major() {
+        // Comparing all lanes against the diagonal avoids a serial argmax
+        // dependency when no swap is needed. NaNs fail the ordered comparison.
+        let values = &data[col * ld + col..col * ld + a.nrows()];
+        let first = values[0].abs();
+        if first > 0.0
+            && first.is_finite()
+            && values.iter().fold(true, |ok, x| ok & (x.abs() <= first))
+        {
+            return Ok(col);
+        }
         for (i, &v) in values.iter().enumerate() {
             consider(i, v);
         }
     } else {
-        for i in 0..active.nrows() {
-            consider(i, active[(i, 0)]);
+        for i in col..a.nrows() {
+            consider(i - col, a[(i, col)]);
         }
     }
     if best >= f64::INFINITY.to_bits() {
@@ -136,37 +146,38 @@ fn nonfinite_upper(col: usize) -> Error {
     }
 }
 
-/// For two or more four-column strips, GER amortizes the coefficient
-/// gather and reads the pivot column once per strip. Shorter tails
-/// use individual AXPYs. Both skip zero upper entries and apply one FMA.
-#[inline]
+/// Apply the pivot row in order, keeping the read-only column hot.
+#[inline(always)]
 fn eliminate_columns(
     mut right: MatMut<'_, f64>,
     col: usize,
     count: usize,
     multipliers: &[f64],
 ) -> Result<()> {
-    if count >= 8 {
-        let mut upper = [0.0; LU_NB];
-        let coeffs = &mut upper[..count];
-        for (c, value) in coeffs.iter_mut().enumerate() {
-            *value = right[(col, c)];
-        }
-        if !coeffs.iter().fold(true, |ok, v| ok & v.is_finite()) {
-            return Err(nonfinite_upper(col));
-        }
-        let trailing = right.submatrix_mut(col + 1, 0, multipliers.len(), count)?;
-        return linearspan_blas::ger_into(-1.0, multipliers, coeffs, trailing);
-    }
-    for c in 0..count {
-        let target = right
-            .col_slice_mut(col, c, multipliers.len() + 1)
-            .ok_or_else(column_error)?;
+    let update = |target: &mut [f64]| -> Result<()> {
         let entry = target[0];
         if !entry.is_finite() {
             return Err(nonfinite_upper(col));
         }
-        axpy(-entry, multipliers, &mut target[1..])?;
+        if entry != 0.0 {
+            for (x, &m) in target[1..].iter_mut().zip(multipliers) {
+                *x = (-entry).mul_add(m, *x);
+            }
+        }
+        Ok(())
+    };
+    let n = right.nrows();
+    if let Some(data) = right.try_as_col_major_slice_mut() {
+        for x in data[..n * count].chunks_exact_mut(n) {
+            update(&mut x[col..])?;
+        }
+    } else {
+        for c in 0..count {
+            let target = right
+                .col_slice_mut(col, c, multipliers.len() + 1)
+                .ok_or_else(column_error)?;
+            update(target)?;
+        }
     }
     Ok(())
 }
@@ -174,6 +185,7 @@ fn eliminate_columns(
 /// Factor an `(n - k) x kb` panel with partial row pivoting. The chosen pivot
 /// has maximal finite magnitude, so each multiplier has magnitude at most one.
 /// Direct division also supports subnormal pivots with infinite reciprocals.
+#[inline(always)]
 fn lu_panel_factor(
     a: &mut MatMut<'_, f64>,
     k: usize,
@@ -264,13 +276,18 @@ fn lu_factor_in_place_validated(
         let rem = n - k1;
 
         // 1. Panel factorization A[k..n, k..k1].
-        lu_panel_factor(
-            &mut a,
-            k,
-            kb,
-            &mut local_piv[..kb],
-            row_perm,
-            &mut parity_sign,
+        with_fma(
+            #[inline(always)]
+            || {
+                lu_panel_factor(
+                    &mut a,
+                    k,
+                    kb,
+                    &mut local_piv[..kb],
+                    row_perm,
+                    &mut parity_sign,
+                )
+            },
         )?;
 
         // 2. Apply panel row swaps to columns 0..k and k1..n.
@@ -368,11 +385,33 @@ impl Lu {
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
     pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
         let n = validate_non_empty_square_mat("Lu::factor", a)?;
-        validate_finite_mat_named("a", a)?;
-
+        let contiguous = a.try_as_col_major_slice();
+        if contiguous.is_none() {
+            // A broadcast input may have an enormous logical extent.
+            validate_finite_mat_named("a", a)?;
+        }
         let mut lu = Mat::<f64>::try_zeros(n, n)?;
-        lu.as_mut().copy_from(a)?;
-        let mut row_perm_fwd = vec![0_usize; n];
+        if let Some(src) = contiguous {
+            // Fuse the clean scan into the mandatory copy. Only invalid
+            // input needs a second pass to locate the first bad entry.
+            let dst = lu.try_as_col_major_slice_mut().ok_or_else(column_error)?;
+            let valid = with_fma(
+                #[inline(always)]
+                || {
+                    dst.iter_mut().zip(src).fold(true, |ok, (to, &x)| {
+                        *to = x;
+                        ok & x.is_finite()
+                    })
+                },
+            );
+            if !valid {
+                validate_finite_mat_named("a", a)?;
+            }
+        } else {
+            lu.as_mut().copy_from(a)?;
+        }
+        let mut row_perm_fwd = Vec::new();
+        crate::reuse::resize(&mut row_perm_fwd, n, 0_usize)?;
         let mut ws = Workspace::new();
         let parity_sign =
             lu_factor_in_place_validated(lu.as_mut(), &mut row_perm_fwd, par, &mut ws)?;

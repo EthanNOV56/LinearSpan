@@ -14,8 +14,8 @@ fn grouped_updates_reproduce_fused_pivots_and_signed_zero() {
     let mut a = Mat::from_fn(n, n, |i, j| {
         if i == j {
             1.0
-        } else if i < 12 && (12..LU_NB).contains(&j) {
-            0.125
+        } else if i < LU_NB && j < LU_NB {
+            0.0009765625
         } else {
             0.0
         }
@@ -64,7 +64,7 @@ fn parallel_columns_preserve_permutation_factors_and_padding() {
 #[test]
 #[cfg(not(miri))]
 fn slab_failure_order_and_offsets_match_full_width() {
-    let rem = 211;
+    let rem = 397;
     let n = LU_NB + rem;
     let mut a = Mat::<f64>::identity(n, n);
     a[(LU_NB + 3, LU_NB + 155)] = f64::INFINITY;
@@ -110,4 +110,58 @@ fn overflowing_upper_entry_precedes_later_zero_pivot() {
         Err(linearspan_core::Error::NumericalInstability { detail })
             if detail == "LU produced non-finite U entry in row 1"
     ));
+}
+
+#[test]
+#[cfg(not(miri))]
+fn full_tiles_match_the_first_dot_and_signed_zero_on_a_slab_fringe() {
+    // A full slab uses four-row tiles. Appending a single column sends
+    // the sequential solve through GEMV and only the last parallel slab
+    // through that same fallback. Both must agree on all output bits.
+    for rem in [384, 385] {
+        let n = LU_NB + rem;
+        let mut a = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                1.0
+            } else if i > j && i < LU_NB {
+                0.03125
+            } else {
+                0.0
+            }
+        });
+        let d = 2.0_f64.powi(-27);
+        a[(1, 0)] = 1.0 - d;
+        a[(0, LU_NB)] = 1.0 + d;
+        a[(1, LU_NB)] = 1.0 + f64::EPSILON;
+        a[(0, LU_NB + 1)] = -0.0;
+        a[(1, LU_NB + 1)] = -0.0;
+        let reference = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+        let factors = reference.factors();
+        assert_eq!(factors[(1, LU_NB)], f64::EPSILON);
+        assert_eq!(factors[(1, LU_NB + 1)].to_bits(), (-0.0_f64).to_bits());
+        let mut ws = Workspace::new();
+        let mut perm = vec![0; n];
+        Lu::factor_in_place(a.as_mut(), &mut perm, Par::Threads(4), &mut ws).unwrap();
+        assert_eq!(perm, reference.row_permutation());
+        for j in 0..n {
+            for i in 0..n {
+                assert_eq!(a[(i, j)].to_bits(), factors[(i, j)].to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn input_copy_reports_the_first_bad_column_major_offset() {
+    let n = LU_NB + 5;
+    let mut a = Mat::<f64>::identity(n, n);
+    a[(0, n - 1)] = f64::NAN;
+    a[(n - 1, 1)] = f64::NEG_INFINITY;
+    for m in [a.as_ref(), a.as_ref().transpose()] {
+        let expected = if m.is_col_major() { 2 * n - 1 } else { n - 1 };
+        assert!(matches!(Lu::factor_with_par(m,Par::Seq),
+            Err(linearspan_core::Error::NonFiniteInput {name,index})
+            if name=="a" && index==expected
+        ));
+    }
 }

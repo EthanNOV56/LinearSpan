@@ -1,9 +1,13 @@
 //! Contiguous triangular solves and trailing updates for blocked partial-pivoting LU.
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use super::{LU_NB, column_error};
 use linearspan_blas::{
     axpy,
+    blas1::with_fma,
     blas3::{gemm_into_with_frame, gemm_workspace_bytes},
     gemm_into, gemv_into, transpose_tile_col_to_row, trsv_unit_lower_in_place,
 };
@@ -11,29 +15,69 @@ use linearspan_core::{
     Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, execute_chunks,
 };
 
-/// Solve L11 U12 = A12 one whole row at a time. Each GEMV uses previously
-/// solved, contiguous rows of the staged U12, including on padded inputs.
-/// Within a panel the first subtraction replaces an AXPY and must stay fused.
-/// In the full trailing solve keep the original GEMV ordering including
-/// its single-column dot product, which rounds before subtraction.
+// Both the panel update and the transposed triangular solve apply
+// four independent coefficients to the same eight contiguous entries.
+type Tile = [[f64; 8]; 4];
+
+#[inline(always)]
+fn update_tile(tile: &mut Tile, coefficients: &[f64; 4], values: &[f64; 8]) {
+    for r in 0..4 {
+        for c in 0..8 {
+            tile[r][c] = coefficients[r].mul_add(values[c], tile[r][c]);
+        }
+    }
+}
+
+/// Solve L11 U12 = A12 with contiguous rows of staged U12. The grouped
+/// panel must match direct AXPYs. A full trailing solve matches GEMV,
+/// including its separately rounded first dot product.
 fn solve_panel_rows<const FUSED_FIRST: bool>(
     a: MatRef<'_, f64>,
     a12: MatRef<'_, f64>,
     u: &mut [f64],
 ) -> Result<()> {
+    with_fma(
+        #[inline(always)]
+        || solve_rows::<FUSED_FIRST>(a, a12, u),
+    )
+}
+
+#[inline(always)]
+fn solve_rows<const FUSED_FIRST: bool>(
+    a: MatRef<'_, f64>,
+    a12: MatRef<'_, f64>,
+    u: &mut [f64],
+) -> Result<()> {
     let (kb, rem) = a12.shape();
-    transpose_tile_col_to_row(a12, MatMut::from_row_major_slice_mut(u, kb, rem)?)?;
-    let mut coeffs = [0.0; LU_NB];
-    for i in 1..kb {
-        let (prior, rest) = u.split_at_mut(i * rem);
-        let left = MatRef::from_col_major_slice(prior, rem, i)?;
-        for (p, slot) in coeffs[..i].iter_mut().enumerate() {
-            *slot = a[(i, p)];
+    if let Some((data, stride)) = a12.try_strided_col_major() {
+        for (c, col) in data.chunks(stride).take(rem).enumerate() {
+            for (row, &item) in u.chunks_exact_mut(rem).zip(&col[..kb]) {
+                row[c] = item;
+            }
         }
-        if FUSED_FIRST && i == 1 {
-            axpy(-coeffs[0], prior, &mut rest[..rem])?;
-        } else {
-            gemv_into(1.0, &mut rest[..rem], -1.0, left, &coeffs[..i])?;
+    } else {
+        transpose_tile_col_to_row(a12, MatMut::from_row_major_slice_mut(u, kb, rem)?)?;
+    }
+    // On a fringe or with a zero multiplier, keep the GEMV path:
+    // skipping zero coefficients is significant for signed zeros.
+    if kb.is_multiple_of(4)
+        && rem.is_multiple_of(8)
+        && (1..kb).all(|i| (0..i).all(|p| a[(i, p)] != 0.0))
+    {
+        solve_tiles::<FUSED_FIRST>(a, kb, rem, u);
+    } else {
+        let mut coeffs = [0.0; LU_NB];
+        for i in 1..kb {
+            let (prior, rest) = u.split_at_mut(i * rem);
+            let left = MatRef::from_col_major_slice(prior, rem, i)?;
+            for (p, slot) in coeffs[..i].iter_mut().enumerate() {
+                *slot = a[(i, p)];
+            }
+            if FUSED_FIRST && i == 1 {
+                axpy(-coeffs[0], prior, &mut rest[..rem])?;
+            } else {
+                gemv_into(1.0, &mut rest[..rem], -1.0, left, &coeffs[..i])?;
+            }
         }
     }
     if !u.iter().fold(true, |ok, v| ok & v.is_finite()) {
@@ -44,9 +88,54 @@ fn solve_panel_rows<const FUSED_FIRST: bool>(
     Ok(())
 }
 
-/// Small tails and non-column-major layouts use a single full-width GEMM.
-/// A column split gives disjoint L21 and A22 views. Other strides need a
-/// second staged operand because those two views share a storage span.
+/// Accumulate four rows of U12 together, using solved rows in increasing
+/// order. Within each four-row diagonal block the triangular recurrence
+/// completes one row before using it in later subtractions.
+#[inline(always)]
+fn solve_tiles<const FUSED_FIRST: bool>(
+    left: MatRef<'_, f64>,
+    kb: usize,
+    width: usize,
+    u: &mut [f64],
+) {
+    let mut coeffs = [[0.0; 4]; LU_NB];
+    for first in (0..kb).step_by(4) {
+        let (prior, rows) = u.split_at_mut(first * width);
+        let rows = &mut rows[..4 * width];
+        for (p, line) in coeffs[..first + 4].iter_mut().enumerate() {
+            for (r, slot) in line.iter_mut().enumerate() {
+                *slot = -left[(first + r, p)];
+            }
+        }
+        for j in (0..width).step_by(8) {
+            let mut tile: Tile =
+                core::array::from_fn(|r| rows[r * width + j..].as_chunks::<8>().0[0]);
+            for (co, src) in coeffs.iter().zip(prior.chunks_exact(width)) {
+                update_tile(&mut tile, co, &src[j..].as_chunks::<8>().0[0]);
+            }
+            for r in 1..4 {
+                for p in 0..r {
+                    let coef = coeffs[first + p][r];
+                    for c in 0..8 {
+                        tile[r][c] = if !FUSED_FIRST && first == 0 && r == 1 {
+                            // A one-term dot adds its tail to +0.0, which
+                            // also normalizes a product rounded to -0.0.
+                            tile[r][c] - ((-coef) * tile[p][c] + 0.0)
+                        } else {
+                            coef.mul_add(tile[p][c], tile[r][c])
+                        };
+                    }
+                }
+            }
+            for r in 0..4 {
+                rows[r * width + j..].as_chunks_mut::<8>().0[0] = tile[r];
+            }
+        }
+    }
+}
+
+/// Other layouts use one full-width GEMM and stage L21 separately
+/// because the storage spans of L21 and A22 overlap.
 fn update_panel(
     mut a: MatMut<'_, f64>,
     kb: usize,
@@ -61,14 +150,9 @@ fn update_panel(
         .submatrix_mut(0, kb, kb, rem)?
         .copy_from(u12)?;
     let bottom = a.subrows_mut(kb, rem)?;
-    if bottom.is_col_major() {
-        let (l21, a22) = bottom.split_at_col_mut(kb)?;
-        gemm(a22, l21.as_ref(), u12)
-    } else {
-        let mut l21 = MatMut::from_col_major_slice_mut(l, rem, kb)?;
-        l21.copy_from(bottom.as_ref().subcols(0, kb)?)?;
-        gemm(bottom.subcols_mut(kb, rem)?, l21.as_ref(), u12)
-    }
+    let mut l21 = MatMut::from_col_major_slice_mut(l, rem, kb)?;
+    l21.copy_from(bottom.as_ref().subcols(0, kb)?)?;
+    gemm(bottom.subcols_mut(kb, rem)?, l21.as_ref(), u12)
 }
 
 /// Each task owns all rows of its columns. Its solved U block is both
@@ -108,22 +192,34 @@ fn update_column_major(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspa
     const MAX_SLABS: usize = 32;
     // Include enough work per slab for the handoff and panel packing.
     const MIN_WORK: usize = 350_000;
-    // Align the cuts to complete six-column GEMM tiles.
-    const TILE: usize = 6;
+    // Complete both eight-column solves and six-column GEMM tiles.
+    const TILE: usize = 24;
     let rem = a.nrows() - kb;
     let work = rem.saturating_mul(rem).saturating_mul(kb);
     let workers = par
         .partition_budget()
         .min(MAX_SLABS)
-        .min(rem / 24)
+        .min(rem / TILE)
         .min(work / MIN_WORK)
         .max(1);
-    // Rounding each cut upward can only reduce the average remaining
-    // width. Every job therefore fits the same fixed-size checkout.
+    // A few extra slabs let an early finisher take another independent
+    // group of columns. Packing L21 for every slab limits the benefit of
+    // subdividing small matrices.
+    let slabs = if workers == 1 {
+        1
+    } else {
+        (workers * 4)
+            .min(MAX_SLABS)
+            .min(rem / 48)
+            .min(work / 1_200_000)
+            .max(workers)
+    };
+    // Each worker gets a whole number of tiles. The last one can
+    // absorb a short tail without exceeding this common budget.
     let max_width = if workers == 1 {
         rem
     } else {
-        rem.div_ceil(workers).next_multiple_of(TILE)
+        rem.div_ceil(slabs).next_multiple_of(TILE)
     };
     let overflow = || Error::AllocationFailed {
         bytes: usize::MAX,
@@ -132,16 +228,21 @@ fn update_column_major(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspa
     let per = Workspace::bytes_for::<f64>(max_width * kb)?
         .checked_add(gemm_workspace_bytes(rem, max_width, kb, Par::Seq)?)
         .ok_or_else(overflow)?;
-    let mut frame = ws.try_scope(per.checked_mul(workers).ok_or_else(overflow)?)?;
+    let mut frame = ws.try_scope(per.checked_mul(slabs).ok_or_else(overflow)?)?;
     let (left, mut right) = a.split_at_col_mut(kb)?;
     let l = left.as_ref();
     if workers == 1 {
         return update_columns(l, right, frame);
     }
     let mut jobs: [Mutex<Option<_>>; MAX_SLABS] = [const { Mutex::new(None) }; MAX_SLABS];
-    for (i, slot) in jobs[..workers].iter_mut().enumerate() {
+    for (i, slot) in jobs[..slabs].iter_mut().enumerate() {
         let cols = right.ncols();
-        let width = cols.div_ceil(workers - i).next_multiple_of(TILE).min(cols);
+        let width = if i + 1 == slabs {
+            cols
+        } else {
+            let tiles = rem / TILE;
+            (tiles / slabs + usize::from(i < tiles % slabs)) * TILE
+        };
         let (target, other) = right.split_at_col_mut(width)?;
         let (memory, rest) = frame.try_split_bytes(per)?;
         *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((rem - cols, target, memory));
@@ -149,8 +250,11 @@ fn update_column_major(a: MatMut<'_, f64>, kb: usize, par: Par, ws: &mut Workspa
         right = other;
     }
     let failure = Mutex::new(None);
-    execute_chunks(par, workers, 1, |start, end| {
-        for slot in &jobs[start..end] {
+    // The cursor only assigns unique indices. Each job owns its
+    // scratch and destination, so scheduling cannot change reduction order.
+    let cursor = AtomicUsize::new(0);
+    execute_chunks(par, workers, 1, |_, _| {
+        while let Some(slot) = jobs[..slabs].get(cursor.fetch_add(1, Ordering::Relaxed)) {
             let item = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some((col, target, memory)) = item
                 && let Err(mut error) = update_columns(l, target, memory)
@@ -182,16 +286,13 @@ pub(super) fn update_trailing(
     ws: &mut Workspace,
 ) -> Result<()> {
     let rem = a.nrows() - kb;
-    if a.is_col_major() && rem > LU_NB {
+    if a.is_col_major() {
         return update_column_major(a, kb, par, ws);
     }
-    let copies = if a.is_col_major() { 1 } else { 2 };
-    let len = rem
-        .checked_mul(kb * copies)
-        .ok_or(Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        })?;
+    let len = rem.checked_mul(kb * 2).ok_or(Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    })?;
     // Small tails need no workspace beyond GEMM's own scratch.
     if rem <= LU_NB {
         let mut tile = [0.0; 2 * LU_NB * LU_NB];
@@ -211,14 +312,15 @@ pub(super) fn update_trailing(
     })
 }
 
-// Multiple of the four-column GEMV register block. Keeping only this
-// many columns active avoids repeatedly streaming the entire tall panel.
-const GROUP: usize = 12;
+// Keep a multiple of eight columns active, so both the triangular solve
+// and the fused strip update use full tiles inside each complete panel.
+const GROUP: usize = 16;
 
 /// Grouping delays some U checks until the entire group is factored.
 /// Since |L[i,j]| <= 1, each pivot can at most double the largest
 /// magnitude. Keep the original check order whenever overflow is possible,
 /// or if an earlier Schur update already produced a non-finite value.
+#[inline(always)]
 pub(super) fn panel_width(a: MatRef<'_, f64>, k: usize, kb: usize) -> usize {
     const BOUND: f64 = f64::from_bits(f64::MAX.to_bits() - ((LU_NB as u64) << 52));
     if kb <= GROUP || a.nrows() - k < 64 {
@@ -236,10 +338,17 @@ pub(super) fn panel_width(a: MatRef<'_, f64>, k: usize, kb: usize) -> usize {
     kb
 }
 
-/// Solve the short unit triangular system and apply all GROUP ordered
-/// subtractions to each remaining column in one GEMV. The untouched
-/// column has already undergone the same swaps as L.
-pub(super) fn update_group(l: MatRef<'_, f64>, mut right: MatMut<'_, f64>) -> Result<()> {
+/// Apply a group of pivots to all remaining columns of the panel.
+/// Each of these columns has already undergone the same swaps as L.
+pub(super) fn update_group(l: MatRef<'_, f64>, right: MatMut<'_, f64>) -> Result<()> {
+    with_fma(
+        #[inline(always)]
+        || update_group_inner(l, right),
+    )
+}
+
+#[inline(always)]
+fn update_group_inner(l: MatRef<'_, f64>, mut right: MatMut<'_, f64>) -> Result<()> {
     debug_assert_eq!(l.ncols(), GROUP);
     let height = l.nrows();
     let width = right.ncols();
@@ -256,7 +365,51 @@ pub(super) fn update_group(l: MatRef<'_, f64>, mut right: MatMut<'_, f64>) -> Re
     } else {
         false
     };
-    for j in 0..width {
+    let mut first = 0;
+    if staged {
+        let stride = l21.col_stride();
+        let data = l21.as_storage_slice();
+        let columns: [&[f64]; GROUP] =
+            core::array::from_fn(|p| &data[p * stride..p * stride + l21.nrows()]);
+        while first + 4 <= width {
+            let strips = right
+                .col_slices_4_mut(0, first, height)
+                .ok_or_else(column_error)?;
+            let mut coefficients = [[0.0; 4]; GROUP];
+            let parts = strips.map(|col| col.split_at_mut(GROUP));
+            for (p, line) in coefficients.iter_mut().enumerate() {
+                for (c, slot) in line.iter_mut().enumerate() {
+                    let value = u[p * width + first + c];
+                    parts[c].0[p] = value;
+                    *slot = -value;
+                }
+            }
+            let tails = parts.map(|(_, tail)| tail.as_chunks_mut::<8>());
+            for i in 0..l21.nrows() / 8 {
+                let mut tile: Tile = core::array::from_fn(|c| tails[c].0[i]);
+                for p in 0..GROUP {
+                    update_tile(
+                        &mut tile,
+                        &coefficients[p],
+                        &columns[p].as_chunks::<8>().0[i],
+                    );
+                }
+                for c in 0..4 {
+                    tails[c].0[i] = tile[c];
+                }
+            }
+            let offset = l21.nrows() / 8 * 8;
+            for (c, (_, tail)) in tails.into_iter().enumerate() {
+                for (i, yi) in tail.iter_mut().enumerate() {
+                    for p in 0..GROUP {
+                        *yi = coefficients[p][c].mul_add(columns[p][offset + i], *yi);
+                    }
+                }
+            }
+            first += 4;
+        }
+    }
+    for j in first..width {
         let target = right.col_slice_mut(0, j, height).ok_or_else(column_error)?;
         let (head, tail) = target.split_at_mut(GROUP);
         if staged {
