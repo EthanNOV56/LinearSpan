@@ -2,7 +2,7 @@
 //! symmetric matrix to tridiagonal form $Q^\top A Q = T$, plus backward accumulation of the
 //! orthogonal basis $Q$ using either individual reflectors or compact-WY blocks.
 
-use linearspan_blas::blas1::with_fma;
+use linearspan_blas::blas1::{dot_4way, with_fma};
 use linearspan_blas::{
     apply_block_householder_left_in_place, axpy, blas3::syr2k_lower_into,
     build_block_householder_t, dot, gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
@@ -209,6 +209,9 @@ fn reduce_panel_dlatrd(
 
         // A single fused SYMV reads each column only once. Parallel
         // row slabs duplicate off-slab loads and need a longer tail.
+        let lost_range = || Error::NumericalInstability {
+            detail: "symmetric panel product lost range".to_owned(),
+        };
         crate::spectral::parallel_segments(par, w_sub, PARALLEL_SYMV_MIN, |offset, chunk| {
             if chunk.len() == v_l.len() {
                 return symv_into(0.0, chunk, 1.0, m_sub, v_l);
@@ -235,13 +238,19 @@ fn reduce_panel_dlatrd(
 
                 chunk[local] = v_l[j].mul_add(col[j], chunk[local]);
                 if j + 1 < v_l.len() {
-                    chunk[local] += dot(&col[j + 1..], &v_l[j + 1..])?;
+                    // Retain SYMV's exact reduction tree across worker
+                    // budgets, including its overflow behavior.
+                    chunk[local] +=
+                        dot_4way(&col[j + 1..], &v_l[j + 1..])?.ok_or_else(lost_range)?;
                 }
                 axpy(v_l[j], &col[j + 1..end], &mut chunk[local + 1..])?;
             }
             Ok(())
         })?;
 
+        if !w_sub.iter().fold(true, |ok, x| ok & x.is_finite()) {
+            return Err(lost_range());
+        }
         if l > 0 {
             let w_sub_prev = w_prev_cols.as_ref().submatrix(l + 1, 0, sub_len, l)?;
             let v_sub_prev = m_ref.submatrix(l + 1, 0, sub_len, l)?;
@@ -644,6 +653,36 @@ pub(crate) fn accumulate_tridiag_q_in_place(
 mod tests {
     #[cfg(feature = "rayon")]
     use super::{Par, reduce_panel_dlatrd};
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn overflowing_symmetric_panel_fails_with_either_partition() {
+        let n = 899;
+        let run = |par| {
+            let mut a = linearspan_core::Mat::zeros(n, n);
+            a[(1, 0)] = 1.;
+            a[(2, 0)] = 1.;
+            a[(2, 1)] = f64::MAX;
+            a[(2, 2)] = f64::MAX;
+            let mut w = linearspan_core::Mat::zeros(n, 1);
+            reduce_panel_dlatrd(
+                par,
+                a.as_mut(),
+                1,
+                w.as_mut(),
+                &mut [0.],
+                &mut [0.],
+                &mut [0.],
+                &mut [0.],
+            )
+        };
+        let expected = run(Par::Seq);
+        assert!(matches!(
+            expected,
+            Err(super::Error::NumericalInstability { .. })
+        ));
+        assert_eq!(run(Par::Threads(3)), expected);
+    }
 
     #[cfg(feature = "rayon")]
     #[test]

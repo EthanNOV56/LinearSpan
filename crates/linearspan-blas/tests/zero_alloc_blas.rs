@@ -308,6 +308,9 @@ fn main() {
     let mut acc = 0.0_f64;
     for _ in 0..ITERS {
         ws.reset();
+        // Individual products overflow, but the exact dot is one.
+        let a = std::hint::black_box([f64::MAX, f64::MAX, 1.]);
+        assert_eq!(linearspan_blas::dot(&a, &[2., -2., 1.]).unwrap(), 1.);
         acc += run_all(&mut ws);
     }
     let after = snapshot();

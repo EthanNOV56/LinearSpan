@@ -1,7 +1,10 @@
 //! Jacobi-preconditioned Conjugate Gradient (PCG) solver for symmetric positive definite
 //! sparse CSC linear systems.
 
-use linearspan_blas::{axpy, blas1::with_fma, dot};
+use linearspan_blas::{
+    axpy,
+    blas1::{dot_4way, with_fma},
+};
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result, Workspace, exact_pow2_scale, l2_norm};
 
@@ -283,7 +286,9 @@ impl Inner {
                 return Ok(Self(s + c, 2 * e));
             }
         }
-        Ok(Self(dot(x, y)?, 0))
+        let inner =
+            dot_4way(x, y)?.ok_or_else(|| unstable("PCG working inner product lost range"))?;
+        Ok(Self(inner, 0))
     }
 
     fn positive_rz(self) -> Result<Self> {
@@ -668,6 +673,17 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_product_is_a_working_error_with_finite_inputs() {
+        // The finite, indefinite matrix overflows Ap before the first
+        // curvature test. The supplied right hand side is valid.
+        let a = tridiag_spd(2, 1., f64::MAX);
+        assert!(matches!(
+            a.solve_spd_cg(&[2., 2.], 1e-12, 8),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
     fn fused_update_preserves_each_fma_and_blas_reduction() {
         let e = f64::EPSILON;
         let tiny = f64::from_bits(1);
@@ -701,11 +717,13 @@ mod tests {
             assert_eq!(bits(&ap[1..=n]), bits(&z));
             assert_eq!(
                 square.to_bits(),
-                super::dot(&reference, &reference).unwrap().to_bits()
+                linearspan_blas::dot(&reference, &reference)
+                    .unwrap()
+                    .to_bits()
             );
             assert_eq!(
                 rho.0.to_bits(),
-                super::dot(&reference, &z).unwrap().to_bits()
+                linearspan_blas::dot(&reference, &z).unwrap().to_bits()
             );
             assert_eq!((r[0], r[n + 1], ap[0], ap[n + 1]), (7., 7., 11., 11.));
         }

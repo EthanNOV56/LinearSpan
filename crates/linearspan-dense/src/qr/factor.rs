@@ -3,9 +3,9 @@
 
 use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
 use linearspan_blas::{
-    apply_block_householder_transpose_left_in_place, block_householder_workspace_bytes,
-    build_block_householder_t, dot, gemv_into, gemv_t_into, ger_into, householder_reflector,
-    trsv_upper_in_place,
+    apply_block_householder_transpose_left_in_place, blas1::dot_4way,
+    block_householder_workspace_bytes, build_block_householder_t, gemv_into, gemv_t_into, ger_into,
+    householder_reflector, trsv_upper_in_place,
 };
 use linearspan_core::{
     Error, Mat, MatMut, MatRef, Par, Result, Workspace, l2_norm, validate_finite_mat_named,
@@ -588,10 +588,9 @@ fn separated_columns(qr: MatRef<'_, f64>, tol: f64, ws: &mut Workspace) -> Resul
     bounds.fill(1.0);
     for j in (0..p).rev() {
         let col = &flat[j * m..j * m + j + 1];
-        let norm_sq = dot(col, col)?;
-        if !norm_sq.is_finite() {
+        let Some(norm_sq) = dot_4way(col, col)? else {
             return Ok(false);
-        }
+        };
         largest_sq = largest_sq.max(norm_sq);
         let d = bounds[j] / col[j].abs();
         bounds[j] = d;
@@ -1365,7 +1364,8 @@ mod tests {
         let mut ws = linearspan_core::Workspace::new();
         // The inverse of the unit upper triangle of ones is bidiagonal.
         // Dropping signs before substitution would instead give 2^(n-1).
-        for (off, separated) in [(1., true), (-1., false)] {
+        // An overflowing squared norm must also fall back to pivoting.
+        for (off, separated) in [(1., true), (-1., false), (f64::MAX, false)] {
             let r = Mat::from_fn(n, n, |i, j| {
                 if i == j {
                     1.
@@ -1486,7 +1486,8 @@ mod tests {
         for (i, &pi) in qr.col_perm.iter().enumerate() {
             for (j, &pj) in qr.col_perm.iter().enumerate().skip(i) {
                 let gram =
-                    super::dot(&cols[pi * m..(pi + 1) * m], &cols[pj * m..(pj + 1) * m]).unwrap();
+                    linearspan_blas::dot(&cols[pi * m..(pi + 1) * m], &cols[pj * m..(pj + 1) * m])
+                        .unwrap();
                 let product =
                     (0..=i).fold(0., |sum, k| qr.r_mat[(k, i)].mul_add(qr.r_mat[(k, j)], sum));
                 err += (gram - product).powi(2);

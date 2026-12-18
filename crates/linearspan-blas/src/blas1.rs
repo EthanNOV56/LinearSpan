@@ -33,12 +33,39 @@ pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
 }
 
 /// Compute the Euclidean inner product $\sum_i a_i b_i$ of two equal-length `f64` slices
-/// using 4-way fused multiply-add accumulation.
+/// using four-way fused multiply-add accumulation. A finite result keeps
+/// that reduction order. If an intermediate overflows, finite inputs are
+/// recomputed as an exact sum of products, rounded once to binary64.
 ///
 /// # Errors
 ///
-/// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()`.
+/// Returns [`Error::DimensionMismatch`] for unequal lengths,
+/// [`Error::NonFiniteInput`] for the first non-finite value in `a` then `b`,
+/// or [`Error::NumericalInstability`] if the exact retry overflows or a
+/// nonzero retry result rounds to zero.
 pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
+    if let Some(sum) = dot_4way(a, b)? {
+        return Ok(sum);
+    }
+    recover_dot(a, b)
+}
+
+// No later FMA or addition can turn a non-finite operand back into
+// a finite result. The ordinary path needs no separate input scan.
+#[cold]
+fn recover_dot(a: &[f64], b: &[f64]) -> Result<f64> {
+    linearspan_core::validate_finite_slice_named("a", a)?;
+    linearspan_core::validate_finite_slice_named("b", b)?;
+    linearspan_core::exact::sum_triple_products(a.iter().zip(b).map(|(&x, &y)| [x, y, 1.]))
+}
+
+/// Internal ordered reduction for the QR rank screen, PCG recurrence
+/// and partitioned symmetric matrix-vector product. Their inputs have
+/// already been validated. Return `None` if the prescribed reduction
+/// loses range so each solver can reject the step or retry its own way.
+#[doc(hidden)]
+#[inline]
+pub fn dot_4way(a: &[f64], b: &[f64]) -> Result<Option<f64>> {
     if a.len() != b.len() {
         return Err(Error::DimensionMismatch {
             context: "dot product".to_owned(),
@@ -46,7 +73,8 @@ pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
             actual: b.len(),
         });
     }
-    Ok(dot_dispatch(a, b))
+    let sum = dot_dispatch(a, b);
+    Ok(sum.is_finite().then_some(sum))
 }
 
 /// Compute the widening Euclidean inner product $\sum_i \mathrm{f64}(a_i)\,\mathrm{f64}(b_i)$
@@ -513,6 +541,60 @@ mod tests {
         a[8] = -1e16;
         a[12] = 1.0;
         assert_eq!(dot(&a, &[1.0; 16]).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn dot_preserves_long_cancellation_and_recovers_lost_range() {
+        // More accumulators separate the cancelling pair. That can
+        // swallow the last unit or overflow before cancellation.
+        for (x, y) in [(1e16, 1.0), (f64::MAX, f64::MAX)] {
+            let mut a = [0.; 67];
+            a[0] = x;
+            a[4] = -x;
+            a[32] = y;
+            assert_eq!(super::dot_4way(&a, &[1.; 67]).unwrap(), Some(y));
+            assert_eq!(dot(&a, &[1.; 67]).unwrap(), y);
+        }
+        let tiny = f64::from_bits(1);
+        let a = [f64::MAX, f64::MAX, tiny];
+        let b = [2., -2., 1.];
+        assert_eq!(super::dot_4way(&a, &b).unwrap(), None);
+        assert_eq!(dot(&a, &b).unwrap().to_bits(), 1);
+        assert_eq!(dot(&a[..2], &b[..2]).unwrap().to_bits(), 0);
+        for rhs in [[2., 1., 0.], [2., -2., 0.5]] {
+            assert!(matches!(
+                dot(&a, &rhs),
+                Err(Error::NumericalInstability { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn dot_rejects_invalid_inputs_in_argument_order() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for i in 0..11 {
+                let mut a = [0.; 11];
+                a[i] = value;
+                assert_eq!(
+                    dot(&a, &[f64::NAN; 11]),
+                    Err(Error::NonFiniteInput {
+                        name: "a".to_owned(),
+                        index: i,
+                    })
+                );
+                assert_eq!(
+                    dot(&[0.; 11], &a),
+                    Err(Error::NonFiniteInput {
+                        name: "b".to_owned(),
+                        index: i,
+                    })
+                );
+            }
+            assert!(matches!(
+                dot(&[value], &[]),
+                Err(Error::DimensionMismatch { .. })
+            ));
+        }
     }
 
     #[test]
