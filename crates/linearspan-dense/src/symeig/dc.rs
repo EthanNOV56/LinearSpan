@@ -1,12 +1,12 @@
 //! Cuppen Divide-and-Conquer real symmetric tridiagonal eigensolver with exact deflation,
 //! shifted two-pole/exterior rational secular root finding, Gu–Eisenstat (1994) Löwner orthogonal
-//! eigenvector reconstruction, and half-block BLAS-3 `gemm_into` back-transformation
+//! eigenvector reconstruction, and half-block BLAS-3 `gemm_into_with_frame` back-transformation
 //! (`LAPACK dstedc` / `dlaed1`–`dlaed4` equivalent).
 //!
 //! Dispatched automatically by [`super::SymEig`] for $n \ge 128$, delegating leaf subproblems
 //! ($m \le 32$) to [`super::tridiag_eig_qr`].
 
-use linearspan_blas::{apply_givens_cols, gemm_into, givens_rotation};
+use linearspan_blas::{apply_givens_cols, blas3::gemm_into_with_frame, givens_rotation};
 use linearspan_core::{
     Error, Mat, MatMut, Par, Result, Workspace, l2_norm, validate_finite_slice_named,
 };
@@ -17,8 +17,19 @@ use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 /// Dimension threshold (`n >= 128`) at which [`super::SymEig`] dispatches to Cuppen D&C.
 pub(crate) const SYMEIG_DC_THRESHOLD: usize = 128;
 
-/// Leaf subproblem threshold (`m <= 32`) solved directly via [`tridiag_eig_qr`].
+/// Keep isolated blocks and graded recursive subproblems on QR up to this size.
 const DC_LEAF: usize = 32;
+
+// Small balanced blocks benefit from further splitting. Keep graded blocks
+// on QR to preserve small scales through the last levels of the tree.
+fn use_qr_leaf(d: &[f64], e: &[f64]) -> bool {
+    d.len() <= 8
+        || d.len() <= DC_LEAF && {
+            let lo = d.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
+            let hi = d.iter().chain(e).map(|v| v.abs()).fold(0.0, f64::max);
+            lo <= hi * f64::EPSILON.sqrt()
+        }
+}
 
 /// Maximum safeguarded rational secular iterations per eigenvalue before failing closed.
 const MAX_SECULAR_ITERS: usize = 120;
@@ -425,7 +436,7 @@ fn cuppen_dc_rec(
     ws: &mut Workspace,
 ) -> Result<()> {
     let m = d.len();
-    if m <= DC_LEAF {
+    if use_qr_leaf(d, e) {
         z_out.fill(0.0);
         for i in 0..m {
             z_out[(i, i)] = 1.0;
@@ -610,7 +621,18 @@ fn cuppen_dc_rec(
     }
 
     let k = active.len();
-    let mut q_merged = Mat::<f64>::try_zeros(m, m)?;
+    let frame = ws.try_scope(crate::spectral::merge_bytes(m, k, 1, par)?)?;
+    let (q_storage, frame) = frame.try_alloc::<f64>(m * m)?;
+    let (s_storage, mut gemm_frame) = frame.try_alloc::<f64>(k * k)?;
+    let mut q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
+    // Preserve deflated columns before either half-block GEMM writes z_out.
+    for (off, &(d_def_orig, src_col)) in deflated.iter().enumerate() {
+        d[k + off] = d_def_orig;
+        q_perm
+            .reborrow_mut()
+            .col_mut(k + off)?
+            .copy_from(z_out.as_ref().col(src_col)?)?;
+    }
 
     if k > 0 {
         let mut poles = Vec::with_capacity(k);
@@ -628,22 +650,30 @@ fn cuppen_dc_rec(
         }
 
         // Solve all `k` secular roots via `dlaed4`.
-        let mut roots = Vec::with_capacity(k);
-        let mut shifted_poles = vec![0.0_f64; k];
-        for j in 0..k {
-            roots.push(solve_secular_dlaed4(
-                &poles,
-                &z_act,
-                rho_eff,
-                j,
-                &mut shifted_poles,
-            )?);
-        }
-
+        let mut roots = vec![
+            SecularRoot {
+                origin_idx: 0,
+                tau: 0.0,
+                lam: 0.0
+            };
+            k
+        ];
+        crate::spectral::parallel_segments(par, &mut roots, 192, |start, slice| {
+            let mut shifted_poles = vec![0.0; k];
+            for (local, slot) in slice.iter_mut().enumerate() {
+                *slot = solve_secular_dlaed4(
+                    &poles,
+                    &z_act,
+                    rho_eff,
+                    start + local,
+                    &mut shifted_poles,
+                )?;
+            }
+            Ok(())
+        })?;
         // Gu–Eisenstat (1994) Löwner reconstruction of `z_hat` and normalized secular matrix `S`.
         let mut z_hat = vec![0.0_f64; k];
         reconstruct_gu_eisenstat_z(&poles, &z_act, &roots, rho_eff, &mut z_hat);
-
         // Partition active indices by `ColOrigin` (`Top`, `Dense`, `Bot`) so `Q_perm * S_perm`
         // executes via two half-height BLAS-3 GEMMs (`0..n1` and `n1..m`) in 1/2 the FLOPs!
         let mut perm_act = Vec::with_capacity(k);
@@ -671,29 +701,16 @@ fn cuppen_dc_rec(
             inv_perm[act_idx] = p_row;
         }
 
-        let mut q_perm = Mat::<f64>::try_zeros(m, k)?;
         for (p_col, &act_idx) in perm_act.iter().enumerate() {
             let src_col = active[act_idx].col;
-            match active[act_idx].origin {
-                ColOrigin::Top => {
-                    for r in 0..n1 {
-                        q_perm[(r, p_col)] = z_out[(r, src_col)];
-                    }
-                }
-                ColOrigin::Bot => {
-                    for r in n1..m {
-                        q_perm[(r, p_col)] = z_out[(r, src_col)];
-                    }
-                }
-                ColOrigin::Dense => {
-                    for r in 0..m {
-                        q_perm[(r, p_col)] = z_out[(r, src_col)];
-                    }
-                }
-            }
+            let start = if p_col < k_top_dense { 0 } else { n1 };
+            let end = if p_col < k_top { n1 } else { m };
+            q_perm
+                .reborrow_mut()
+                .submatrix_mut(start, p_col, end - start, 1)?
+                .copy_from(z_out.as_ref().submatrix(start, src_col, end - start, 1)?)?;
         }
-
-        let mut s_perm = Mat::<f64>::try_zeros(k, k)?;
+        let mut s_perm = MatMut::from_col_major_slice_mut(s_storage, k, k)?;
         let mut col_vec = vec![0.0_f64; k];
         for (j, &root_j) in roots.iter().enumerate() {
             for i in 0..k {
@@ -714,31 +731,30 @@ fn cuppen_dc_rec(
         // Half-block BLAS-3 GEMM (`dlaed3`):
         // - Top half `0..n1` multiplies only `0..k_top_dense` (`Top` + `Dense` columns),
         // - Bottom half `n1..m` multiplies only `k_top..k` (`Dense` + `Bot` columns).
+        if k_top_dense == 0 || k_top == k {
+            z_out.reborrow_mut().subcols_mut(0, k)?.fill(0.0);
+        }
         if k_top_dense > 0 {
             let q_top = q_perm.as_ref().submatrix(0, 0, n1, k_top_dense)?;
             let s_top = s_perm.as_ref().subrows(0, k_top_dense)?;
-            let out_top = q_merged.as_mut().submatrix_mut(0, 0, n1, k)?;
-            gemm_into(0.0, out_top, 1.0, q_top, s_top, par, ws)?;
+            let out_top = z_out.reborrow_mut().submatrix_mut(0, 0, n1, k)?;
+            gemm_into_with_frame(0.0, out_top, 1.0, q_top, s_top, par, gemm_frame.reborrow())?;
         }
         let k_dense_bot = k - k_top;
         if k_dense_bot > 0 {
             let q_bot = q_perm.as_ref().submatrix(n1, k_top, n2, k_dense_bot)?;
             let s_bot = s_perm.as_ref().subrows(k_top, k_dense_bot)?;
-            let out_bot = q_merged.as_mut().submatrix_mut(n1, 0, n2, k)?;
-            gemm_into(0.0, out_bot, 1.0, q_bot, s_bot, par, ws)?;
+            let out_bot = z_out.reborrow_mut().submatrix_mut(n1, 0, n2, k)?;
+            gemm_into_with_frame(0.0, out_bot, 1.0, q_bot, s_bot, par, gemm_frame.reborrow())?;
         }
     }
 
-    // Copy deflated eigenpairs (kept in exact unscaled coordinates) into columns `k..m`.
-    for (off, &(d_def_orig, src_col)) in deflated.iter().enumerate() {
-        let dst_col = k + off;
-        d[dst_col] = d_def_orig;
-        for r in 0..m {
-            q_merged[(r, dst_col)] = z_out[(r, src_col)];
-        }
+    if k < m {
+        z_out
+            .reborrow_mut()
+            .subcols_mut(k, m - k)?
+            .copy_from(q_perm.as_ref().subcols(k, m - k)?)?;
     }
-
-    z_out.copy_from(q_merged.as_ref())?;
     sort_eigenpairs_in_place(d, z_out);
     Ok(())
 }
@@ -752,7 +768,7 @@ fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) {
             *val = 0.0;
         }
     }
-    if n <= 1 {
+    if n <= 1 || d.windows(2).all(|w| w[0] <= w[1]) {
         return;
     }
     let want_q = q.nrows() > 0;
@@ -784,9 +800,8 @@ fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) {
 /// Cuppen's Divide-and-Conquer algorithm with Gu–Eisenstat Löwner eigenvector reconstruction
 /// (`LAPACK dstedc`-equivalent).
 ///
-/// - When `q` is non-empty (`q.nrows() > 0`), requires `q.ncols() == n` and right-multiplies
-///   `q` by the orthogonal tridiagonal eigenvector matrix $Z$ ($Q \leftarrow Q Z$) via BLAS-3
-///   `gemm_into` respecting `par` (`0`-ULP deterministic across `Par::Seq == Par::Auto == Par::Threads`).
+/// - A non-empty `q` receives the tridiagonal eigenvectors. The caller
+///   applies the original Householder reflectors after this solve.
 /// - On return, `d` contains eigenvalues sorted ascending ($\lambda_0 \le \dots \le \lambda_{n-1}$),
 ///   `e` is zeroed, and columns of `q` match `d`.
 pub(crate) fn tridiag_eig_dc(
@@ -833,6 +848,19 @@ pub(crate) fn tridiag_eig_dc(
     validate_finite_slice_named("d", d)?;
     validate_finite_slice_named("e", e)?;
 
+    if want_q {
+        if q.nrows() != n {
+            return Err(Error::DimensionMismatch {
+                context: "tridiag_eig_dc q.nrows".to_owned(),
+                expected: n,
+                actual: q.nrows(),
+            });
+        }
+        q.fill(0.0);
+        for i in 0..n {
+            q[(i, i)] = 1.0;
+        }
+    }
     if n <= DC_LEAF {
         return tridiag_eig_qr(d, e, q);
     }
@@ -860,7 +888,7 @@ pub(crate) fn tridiag_eig_dc(
 
         if b_len <= DC_LEAF {
             let q_sub = if want_q {
-                q.reborrow_mut().subcols_mut(l, b_len)?
+                q.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?
             } else {
                 MatMut::from_col_major_slice_mut(&mut [], 0, 0)?
             };
@@ -909,9 +937,13 @@ pub(crate) fn tridiag_eig_dc(
             }
         }
 
-        let mut z_blk = Mat::<f64>::try_zeros(b_len, b_len)?;
-        cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk.as_mut(), par, ws)?;
-
+        if want_q {
+            let z_blk = q.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?;
+            cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk, par, ws)?;
+        } else {
+            let mut z_blk = Mat::<f64>::try_zeros(b_len, b_len)?;
+            cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk.as_mut(), par, ws)?;
+        }
         if block_shift != 0 {
             for dv in &mut d[l..=m] {
                 let unscaled = scale_by_pow2_exp(*dv, -block_shift);
@@ -923,22 +955,6 @@ pub(crate) fn tridiag_eig_dc(
                 }
                 *dv = unscaled;
             }
-        }
-
-        if want_q && q.nrows() > 0 {
-            let q_rows = q.nrows();
-            let mut q_sub = q.reborrow_mut().subcols_mut(l, b_len)?;
-            let mut q_prod = Mat::<f64>::try_zeros(q_rows, b_len)?;
-            gemm_into(
-                0.0,
-                q_prod.as_mut(),
-                1.0,
-                q_sub.as_ref(),
-                z_blk.as_ref(),
-                par,
-                ws,
-            )?;
-            q_sub.copy_from(q_prod.as_ref())?;
         }
 
         l_end = m + 1;
@@ -1079,6 +1095,7 @@ mod tests {
                 work.as_ref(),
                 &taus,
                 q_qr.as_mut(),
+                false,
                 Par::Seq,
                 &mut ws,
             )

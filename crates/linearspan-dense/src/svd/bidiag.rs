@@ -111,6 +111,7 @@ pub(crate) fn bidiag_unblocked_col_major(
     reason = "Internal LAPACK dlabrd panel kernel passes pre-sliced views directly."
 )]
 fn reduce_panel_dlabrd(
+    par: Par,
     mut m_mat: MatMut<'_, f64>,
     nb: usize,
     mut x_mat: MatMut<'_, f64>,
@@ -195,7 +196,9 @@ fn reduce_panel_dlabrd(
             let y_sub = &mut y_col_slice[l + 1..nc];
 
             let m_rect = m_ref.submatrix(l, l + 1, mr - l, nc - l - 1)?;
-            gemv_t_into(0.0, y_sub, 1.0, m_rect, v_l)?;
+            crate::spectral::parallel_segments(par, y_sub, 448, |offset, chunk| {
+                gemv_t_into(0.0, chunk, 1.0, m_rect.subcols(offset, chunk.len())?, v_l)
+            })?;
 
             if l > 0 {
                 let v_prev = m_ref.submatrix(l, 0, mr - l, l)?;
@@ -252,7 +255,9 @@ fn reduce_panel_dlabrd(
             let x_sub = &mut x_col_slice[l + 1..mr];
 
             let m_sub = m_ref.submatrix(l + 1, l + 1, mr - l - 1, rlen)?;
-            gemv_into(0.0, x_sub, 1.0, m_sub, rslice)?;
+            crate::spectral::parallel_segments(par, x_sub, 448, |offset, chunk| {
+                gemv_into(0.0, chunk, 1.0, m_sub.subrows(offset, chunk.len())?, rslice)
+            })?;
 
             let y_inc = y_mat.as_ref().submatrix(l + 1, 0, rlen, l + 1)?;
             let v_inc = m_ref.submatrix(l + 1, 0, mr - l - 1, l + 1)?;
@@ -316,6 +321,7 @@ pub(crate) fn bidiag_reduce_in_place(
         let mut y_mat = y_store.as_mut().subrows_mut(0, nc)?;
 
         reduce_panel_dlabrd(
+            par,
             sub.reborrow_mut(),
             nb,
             x_mat.reborrow_mut(),
@@ -375,27 +381,45 @@ pub(crate) fn bidiag_reduce_in_place(
 /// Accumulate thin left bidiagonal basis $U_B = H_0 \cdots H_{n-1} [I_n; 0] \in \mathbb{R}^{m \times n}$
 /// and right bidiagonal basis $V_B = G_0 \cdots G_{n-3} = \operatorname{diag}(1, Q_V) \in \mathbb{R}^{n \times n}$
 /// via backward BLAS-3 compact-WY block application (`LAPACK dorgbr`).
+/// When `reduced` is set, apply the reflectors to every column of the
+/// existing bidiagonal singular vectors. Otherwise start from the identity.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The left and right reflectors, outputs and execution policy are distinct borrows."
+)]
 pub(crate) fn accumulate_bidiag_uv(
     a_factors: MatRef<'_, f64>,
     tau_u: &[f64],
     tau_v: &[f64],
     mut u_out: MatMut<'_, f64>,
     mut v_out: MatMut<'_, f64>,
+    reduced: bool,
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
     let m = a_factors.nrows();
     let n = a_factors.ncols();
-
-    u_out.fill(0.0);
-    for j in 0..n {
-        u_out[(j, j)] = 1.0;
+    if !reduced {
+        u_out.fill(0.0);
+        v_out.fill(0.0);
+        for i in 0..n {
+            u_out[(i, i)] = 1.0;
+            v_out[(i, i)] = 1.0;
+        }
     }
-    v_out.fill(0.0);
-    for j in 0..n {
-        v_out[(j, j)] = 1.0;
-    }
 
+    if reduced && crate::spectral::parallel_wy(n, par) {
+        let mut scratch = crate::spectral::WyScratch::default();
+        scratch.apply(a_factors, tau_u, u_out, BIDIAG_NB, par, ws)?;
+        return scratch.apply(
+            a_factors.transpose().subrows(1, n - 1)?,
+            tau_v,
+            v_out.subrows_mut(1, n - 1)?,
+            BIDIAG_NB,
+            par,
+            ws,
+        );
+    }
     let mut t_buf = [0.0_f64; BIDIAG_NB * BIDIAG_NB];
 
     let num_u_blocks = n.div_ceil(BIDIAG_NB);
@@ -405,7 +429,12 @@ pub(crate) fn accumulate_bidiag_uv(
         let v_blk = a_factors.submatrix(b0, b0, m - b0, kb)?;
         let mut t_mat = MatMut::from_col_major_slice_mut(&mut t_buf[..kb * kb], kb, kb)?;
         build_block_householder_t(v_blk, &tau_u[b0..b0 + kb], t_mat.reborrow_mut(), ws)?;
-        let u_sub = u_out.reborrow_mut().submatrix_mut(b0, b0, m - b0, n - b0)?;
+        let u_sub = u_out.reborrow_mut().submatrix_mut(
+            b0,
+            if reduced { 0 } else { b0 },
+            m - b0,
+            if reduced { n } else { n - b0 },
+        )?;
         apply_block_householder_left_in_place(v_blk, t_mat.as_ref(), u_sub, par, ws)?;
     }
 
@@ -422,9 +451,12 @@ pub(crate) fn accumulate_bidiag_uv(
             let v_blk = a_t.submatrix(1 + b0, b0, rows, kb)?;
             let mut t_mat = MatMut::from_col_major_slice_mut(&mut t_buf[..kb * kb], kb, kb)?;
             build_block_householder_t(v_blk, &tau_v[b0..b0 + kb], t_mat.reborrow_mut(), ws)?;
-            let v_sub = v_out
-                .reborrow_mut()
-                .submatrix_mut(1 + b0, 1 + b0, rows, rows)?;
+            let v_sub = v_out.reborrow_mut().submatrix_mut(
+                1 + b0,
+                if reduced { 0 } else { 1 + b0 },
+                rows,
+                if reduced { n } else { rows },
+            )?;
             apply_block_householder_left_in_place(v_blk, t_mat.as_ref(), v_sub, par, ws)?;
         }
     }
@@ -536,4 +568,50 @@ pub(crate) fn apply_qr_prereduce_q(
         apply_block_householder_left_in_place(v_blk, t_blk, u_sub, par, ws)?;
     }
     Ok(u_full)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "rayon")]
+    use super::{Par, reduce_panel_dlabrd};
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn parallel_bidiagonal_panel_preserves_serial_reduction_order() {
+        // The right and left products cross the 448-entry split at different steps.
+        let (m, n) = (451, 449);
+        let run = |par| {
+            let mut a =
+                linearspan_core::Mat::from_fn(m, n, |i, j| ((i + 19 * j + 3) % 107) as f64 - 53.0);
+            let mut x = linearspan_core::Mat::zeros(m, 4);
+            let mut y = linearspan_core::Mat::zeros(n, 4);
+            reduce_panel_dlabrd(
+                par,
+                a.as_mut(),
+                4,
+                x.as_mut(),
+                y.as_mut(),
+                &mut [0.0; 4],
+                &mut [0.0; 4],
+                &mut [0.0; 4],
+                &mut [0.0; 4],
+                &mut [0.0; 5],
+                &mut vec![0.0; n],
+            )
+            .unwrap();
+            [x, y]
+        };
+        for (seq, threaded) in run(Par::Seq).into_iter().zip(run(Par::Threads(3))) {
+            for j in 0..4 {
+                for i in 0..seq.nrows() {
+                    assert!(seq[(i, j)].is_finite());
+                    assert_eq!(
+                        seq[(i, j)].to_bits(),
+                        threaded[(i, j)].to_bits(),
+                        "({i}, {j})"
+                    );
+                }
+            }
+        }
+    }
 }

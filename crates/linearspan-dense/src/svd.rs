@@ -14,7 +14,7 @@
 //!   triangle $R$ via blocked BLAS-3 compact-WY QR before bidiagonalization and multiplies
 //!   $U = Q_1 U_R$ without materializing $m \times m$ $Q$.
 //! - **Automatic two-wave bidiagonal dispatch:** Dispatches $\min(m, n) < 128$ (and D&C leaf
-//!   subproblems $k \le 32$) to `bidiag_svd_qr` and $\min(m, n) \ge 128$ to `bidiag_svd_dc`.
+//!   subproblems of up to 32 entries) to `bidiag_svd_qr` and $\min(m, n) \ge 128$ to `bidiag_svd_dc`.
 
 mod bidiag;
 mod dc;
@@ -140,20 +140,10 @@ fn factor_tall_bidiag_direct(
 
     let mut u = Mat::<f64>::try_zeros(m, n)?;
     let mut v = Mat::<f64>::try_zeros(n, n)?;
-    accumulate_bidiag_uv(
-        work.as_ref(),
-        &tau_u,
-        &tau_v,
-        u.as_mut(),
-        v.as_mut(),
-        par,
-        ws,
-    )?;
-
-    // Zero-copy RowMajor view `v.transpose_mut()` represents `V^T` (`n x n`), so `bidiag_svd_qr`
-    // and `bidiag_svd_dc` update both `u` (`ColMajor`) and `vt` (`RowMajor`) cleanly and leave `v`
-    // directly in `ColMajor` `V` storage!
-    if n >= SVD_DC_THRESHOLD {
+    // On the D&C path, first solve B in its own basis. Applying both sets
+    // of reflectors directly to its singular vectors avoids two full GEMMs.
+    let reduced = n >= SVD_DC_THRESHOLD;
+    if reduced {
         bidiag_svd_dc(
             &mut d,
             &mut e,
@@ -162,7 +152,18 @@ fn factor_tall_bidiag_direct(
             par,
             ws,
         )?;
-    } else {
+    }
+    accumulate_bidiag_uv(
+        work.as_ref(),
+        &tau_u,
+        &tau_v,
+        u.as_mut(),
+        v.as_mut(),
+        reduced,
+        par,
+        ws,
+    )?;
+    if !reduced {
         bidiag_svd_qr(&mut d, &mut e, u.as_mut(), v.as_mut().transpose_mut())?;
     }
     Ok((u, d, v))
@@ -301,7 +302,11 @@ impl ThinSvd {
         }
 
         let global_shift = centered_spectrum_shift(min_exp, max_exp);
-        let mut ws = Workspace::new();
+        let mut ws = if k >= SVD_DC_THRESHOLD {
+            Workspace::with_capacity_bytes(crate::spectral::merge_bytes(k, k, 2, par)?)?
+        } else {
+            Workspace::new()
+        };
 
         let (u, mut s, v) = if m >= n {
             let mut work = Mat::<f64>::try_zeros(m, n)?;
@@ -935,6 +940,7 @@ mod tests {
                     &tv_blk,
                     u_blk.as_mut(),
                     v_blk.as_mut(),
+                    false,
                     Par::Seq,
                     &mut ws,
                 )
@@ -970,6 +976,7 @@ mod tests {
                     &tv_un,
                     u_un.as_mut(),
                     v_un.as_mut(),
+                    false,
                     Par::Seq,
                     &mut ws,
                 )

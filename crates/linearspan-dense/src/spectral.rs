@@ -1,0 +1,270 @@
+//! Scratch storage and disjoint work shared by the two dense spectral factorizations.
+
+use linearspan_blas::blas3::gemm_workspace_bytes;
+use linearspan_blas::{apply_block_householder_left_in_place, build_block_householder_t};
+use linearspan_core::{
+    Error, MatMut, MatRef, Par, Result, Workspace, execute_chunks, in_outer_rayon_worker,
+};
+use std::sync::Mutex;
+
+const MAX_PARTS: usize = 8;
+
+fn parts(par: Par) -> usize {
+    if !cfg!(feature = "rayon")
+        || matches!(par, Par::Seq | Par::Threads(0 | 1))
+        || in_outer_rayon_worker()
+    {
+        return 1;
+    }
+    match par {
+        Par::Auto => MAX_PARTS,
+        Par::Threads(n) => n.clamp(1, MAX_PARTS),
+        Par::Seq => 1,
+    }
+}
+
+/// Each D&C merge stages its permuted child basis in an n-square buffer, keeps
+/// one or two active-square secular matrices, then performs half-height GEMMs.
+/// U and V reuse the same permutation buffer in separate passes.
+pub(crate) fn merge_bytes(n: usize, active: usize, sides: usize, par: Par) -> Result<usize> {
+    let overflow = || Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    };
+    let perm = Workspace::bytes_for::<f64>(n.checked_mul(n).ok_or_else(overflow)?)?;
+    let secular = Workspace::bytes_for::<f64>(active.checked_mul(active).ok_or_else(overflow)?)?;
+    let gemm = gemm_workspace_bytes(n / 2 + 1, active, active, par)?;
+    secular
+        .checked_mul(sides)
+        .and_then(|b| b.checked_add(perm))
+        .and_then(|b| b.checked_add(gemm))
+        .ok_or_else(overflow)
+}
+
+/// Hand independent outputs to workers. Each output keeps its complete
+/// reduction in the serial order. Report errors in ascending output order.
+pub(crate) fn parallel_segments<T: Send>(
+    par: Par,
+    output: &mut [T],
+    min_len: usize,
+    op: impl Fn(usize, &mut [T]) -> Result<()> + Sync,
+) -> Result<()> {
+    let parts = parts(par);
+    if parts == 1 || output.len() < min_len {
+        return op(0, output);
+    }
+    let width = output.len().div_ceil(parts).max(1);
+    let width = if width > 1 {
+        width.next_multiple_of(4)
+    } else {
+        width
+    };
+    let count = output.len().div_ceil(width);
+    // Each lock is acquired by exactly one worker. The split borrows and the
+    // result slots stay on the caller's stack, even inside the panel loop.
+    let mut slots: [Mutex<(&mut [T], Result<()>)>; MAX_PARTS] =
+        [const { Mutex::new((&mut [], Ok(()))) }; MAX_PARTS];
+    for (slot, chunk) in slots.iter_mut().zip(output.chunks_mut(width)) {
+        slot.get_mut().unwrap_or_else(|err| err.into_inner()).0 = chunk;
+    }
+    execute_chunks(par, count, 1, |start, end| {
+        for (offset, slot) in slots[start..end].iter().enumerate() {
+            let mut job = slot.lock().unwrap_or_else(|err| err.into_inner());
+            job.1 = op((start + offset) * width, job.0);
+        }
+    });
+    for slot in slots.into_iter().take(count) {
+        slot.into_inner().unwrap_or_else(|err| err.into_inner()).1?;
+    }
+    Ok(())
+}
+
+/// Amortize triangular storage and worker setup over sufficiently wide bases.
+pub(crate) fn parallel_wy(n: usize, par: Par) -> bool {
+    n >= 256 && parts(par) > 1
+}
+
+/// Per-slab storage reused for every block and both singular vector bases.
+#[derive(Default)]
+pub(crate) struct WyScratch([Workspace; MAX_PARTS]);
+
+impl WyScratch {
+    /// Apply a sequence of compact-WY blocks to a dense reduced basis. All worker
+    /// slabs share the same precomputed triangular factors, and each worker walks
+    /// every block of its own columns before returning to the pool.
+    pub(crate) fn apply(
+        &mut self,
+        factors: MatRef<'_, f64>,
+        taus: &[f64],
+        basis: MatMut<'_, f64>,
+        nb: usize,
+        par: Par,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let rows = basis.nrows();
+        let n = basis.ncols();
+        if nb == 0 {
+            return Err(Error::InvalidInput {
+                detail: "compact-WY block width must be positive".to_owned(),
+            });
+        }
+        if n == 0 || taus.is_empty() {
+            return Ok(());
+        }
+        let blocks = taus.len().div_ceil(nb);
+        let nworkers = parts(par).min(n.div_ceil(64));
+        let overflow = || Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        };
+        let width = n.div_ceil(nworkers);
+        let bytes = gemm_workspace_bytes(nb, width, rows, Par::Seq)?.max(gemm_workspace_bytes(
+            rows,
+            width,
+            nb,
+            Par::Seq,
+        )?);
+        let buffer = Workspace::bytes_for::<f64>(nb.checked_mul(width).ok_or_else(overflow)?)?;
+        let capacity = buffer
+            .checked_mul(2)
+            .and_then(|bytes2| bytes2.checked_add(bytes))
+            .ok_or_else(overflow)?;
+        for worker in &mut self.0[..nworkers] {
+            worker.preallocate(capacity)?;
+        }
+        let (buf, _) = ws.try_alloc::<f64>(nb.checked_mul(taus.len()).ok_or_else(overflow)?)?;
+        let mut triangular = MatMut::from_col_major_slice_mut(buf, nb, taus.len())?;
+        for idx in 0..blocks {
+            let start = idx * nb;
+            let kb = nb.min(taus.len() - start);
+            let v = factors.submatrix(start, start, rows - start, kb)?;
+            let t = triangular.reborrow_mut().submatrix_mut(0, start, kb, kb)?;
+            build_block_householder_t(v, &taus[start..start + kb], t, &mut self.0[0])?;
+        }
+        let triangular = triangular.as_ref();
+        let mut splits = [const { None }; MAX_PARTS];
+        let mut remaining = basis;
+        for (idx, (slot, worker)) in splits[..nworkers]
+            .iter_mut()
+            .zip(self.0.iter_mut())
+            .enumerate()
+        {
+            let width = n / nworkers + usize::from(idx < n % nworkers);
+            let (slab, tail) = remaining.split_at_col_mut(width)?;
+            *slot = Some((slab, worker));
+            remaining = tail;
+        }
+        parallel_segments(par, &mut splits[..nworkers], 2, |_, group| {
+            for (part, worker) in group.iter_mut().flatten() {
+                for idx in (0..blocks).rev() {
+                    let start = idx * nb;
+                    let kb = nb.min(taus.len() - start);
+                    let v = factors.submatrix(start, start, rows - start, kb)?;
+                    let t = triangular.submatrix(0, start, kb, kb)?;
+                    let slab = part.reborrow_mut().subrows_mut(start, rows - start)?;
+                    apply_block_householder_left_in_place(v, t, slab, Par::Seq, worker)?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Par, Workspace, merge_bytes};
+    use crate::{svd::bidiag_svd_dc, symeig::tridiag_eig_dc};
+    use linearspan_core::Mat;
+
+    #[test]
+    fn wy_reuses_slab_storage_for_partial_blocks_and_smaller_bases() {
+        // Each panel consists of coordinate reflections. A second pass
+        // reverses every sign without relying on a floating-point tolerance.
+        let n = 257;
+        let mut scratch = super::WyScratch::default();
+        let mut ws = Workspace::new();
+        let mut warm = [0; super::MAX_PARTS];
+        let mut capacity = 0;
+        for rows in [n + 21, n - 1] {
+            let factors = Mat::zeros(rows, n);
+            let taus = vec![2.0; rows.min(n)];
+            let mut basis = Mat::from_fn(rows, n, |i, j| (i * n + j + 1) as f64);
+            for pass in 0..2 {
+                ws.try_alloc::<f64>(capacity / 8).unwrap().0.fill(f64::NAN);
+                scratch
+                    .apply(
+                        factors.as_ref(),
+                        &taus,
+                        basis.as_mut(),
+                        32,
+                        Par::Threads(4),
+                        &mut ws,
+                    )
+                    .unwrap();
+                let sizes = scratch.0.each_ref().map(Workspace::capacity_bytes);
+                if capacity == 0 {
+                    warm = sizes;
+                    capacity = ws.capacity_bytes();
+                } else {
+                    assert_eq!(warm, sizes);
+                    assert_eq!(capacity, ws.capacity_bytes());
+                }
+                for j in 0..n {
+                    for i in 0..rows {
+                        let sign = if pass == 0 && i < taus.len() {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        assert_eq!(basis[(i, j)], sign * (i * n + j + 1) as f64);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_scratch_reuses_dirty_storage_without_growing() {
+        assert!(matches!(
+            merge_bytes(usize::MAX, 1, 1, Par::Seq),
+            Err(Error::AllocationFailed { .. })
+        ));
+        assert!(matches!(
+            merge_bytes(1, usize::MAX, 2, Par::Seq),
+            Err(Error::AllocationFailed { .. })
+        ));
+        let n = 193;
+        let par = Par::Threads(4);
+        for sides in [1, 2] {
+            let bytes = merge_bytes(n, n, sides, par).unwrap();
+            let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+            let capacity = ws.capacity_bytes();
+            for m in [n, 128, n - 1] {
+                ws.try_alloc::<f64>(capacity / 8).unwrap().0.fill(f64::NAN);
+                let mut d = vec![2.0; m];
+                let mut e = vec![0.5; m - 1];
+                let mut q = Mat::zeros(m, m);
+                if sides == 1 {
+                    tridiag_eig_dc(&mut d, &mut e, q.as_mut(), par, &mut ws).unwrap();
+                } else {
+                    // Force an exact null direction at the top-level split.
+                    d[m / 2] = 0.0;
+                    let mut v = Mat::zeros(m, m);
+                    bidiag_svd_dc(
+                        &mut d,
+                        &mut e,
+                        q.as_mut(),
+                        v.as_mut().transpose_mut(),
+                        par,
+                        &mut ws,
+                    )
+                    .unwrap();
+                    assert_eq!(d[m - 1], 0.0);
+                    assert!((0..m).all(|i| (0..m).all(|j| v[(i, j)].is_finite())));
+                }
+                assert!((0..m).all(|i| (0..m).all(|j| q[(i, j)].is_finite())));
+                assert_eq!(ws.capacity_bytes(), capacity);
+            }
+        }
+    }
+}

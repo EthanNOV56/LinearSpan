@@ -20,6 +20,7 @@ pub mod matrix_eq;
 pub mod qr;
 pub mod qr_small;
 pub mod schur;
+mod spectral;
 pub mod svd;
 pub mod symeig;
 

@@ -104,7 +104,12 @@ pub(crate) fn tridiag_unblocked_col_major(
 
 /// Reduce a panel of `nb` columns of an $m \times m$ ($m \ge \text{nb} + 2$) lower-triangular
 /// symmetric matrix `m_mat` (`LAPACK dlatrd`, `UPLO = 'L'`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The panel kernel accepts disjoint caller-owned buffers and the factorization thread budget."
+)]
 fn reduce_panel_dlatrd(
+    par: Par,
     mut m_mat: MatMut<'_, f64>,
     nb: usize,
     mut w_mat: MatMut<'_, f64>,
@@ -190,7 +195,38 @@ fn reduce_panel_dlatrd(
                 })?;
         let w_sub = &mut w_col_l[l + 1..m];
 
-        symv_into(0.0, w_sub, 1.0, m_sub, v_l)?;
+        crate::spectral::parallel_segments(par, w_sub, 608, |offset, chunk| {
+            if chunk.len() == v_l.len() {
+                return symv_into(0.0, chunk, 1.0, m_sub, v_l);
+            }
+            // Contributions from earlier columns must precede the diagonal.
+            // Each dot still reduces the complete column tail in serial order.
+            let end = offset + chunk.len();
+            gemv_into(
+                0.0,
+                chunk,
+                1.0,
+                m_sub.submatrix(offset, 0, chunk.len(), offset)?,
+                &v_l[..offset],
+            )?;
+            for j in offset..end {
+                let col =
+                    m_sub
+                        .col(j)?
+                        .try_as_col_major_slice()
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "tridiagonal panel requires contiguous columns".to_owned(),
+                        })?;
+                let local = j - offset;
+
+                chunk[local] = v_l[j].mul_add(col[j], chunk[local]);
+                if j + 1 < v_l.len() {
+                    chunk[local] += dot(&col[j + 1..], &v_l[j + 1..])?;
+                }
+                axpy(v_l[j], &col[j + 1..end], &mut chunk[local + 1..])?;
+            }
+            Ok(())
+        })?;
 
         if l > 0 {
             let w_sub_prev = w_prev_cols.as_ref().submatrix(l + 1, 0, sub_len, l)?;
@@ -248,6 +284,7 @@ pub(crate) fn tridiag_reduce_in_place(
         let mut w_mat = w_store.as_mut().subrows_mut(0, m)?;
 
         reduce_panel_dlatrd(
+            par,
             sub.reborrow_mut(),
             nb,
             w_mat.reborrow_mut(),
@@ -314,6 +351,7 @@ pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
             let mut w_mat = MatMut::from_col_major_slice_mut(&mut w_buf[..m * nb], m, nb)?;
 
             reduce_panel_dlatrd(
+                Par::Seq,
                 sub.reborrow_mut(),
                 nb,
                 w_mat.reborrow_mut(),
@@ -475,22 +513,37 @@ pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
 /// Accumulate the orthogonal tridiagonalization basis
 /// $Q = H_0 H_1 \cdots H_{n-3} = \operatorname{diag}(1, Q_{\text{sub}}) \in \mathbb{R}^{n \times n}$
 /// into `q` in place via backward BLAS-3 compact-WY block application (`LAPACK dorgtr`, `UPLO = 'L'`).
+/// With `reduced` set, apply Q to the existing tridiagonal eigenvectors.
+/// Otherwise build Q from the identity, skipping columns that cannot change.
 pub(crate) fn accumulate_tridiag_q_in_place(
     a_factors: MatRef<'_, f64>,
     taus: &[f64],
     mut q: MatMut<'_, f64>,
+    reduced: bool,
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
     let n = a_factors.nrows();
-    q.fill(0.0);
-    for i in 0..n {
-        q[(i, i)] = 1.0;
+    if !reduced {
+        q.fill(0.0);
+        for i in 0..n {
+            q[(i, i)] = 1.0;
+        }
     }
     if n <= 2 {
         return Ok(());
     }
 
+    if reduced && crate::spectral::parallel_wy(n, par) {
+        return crate::spectral::WyScratch::default().apply(
+            a_factors.subrows(1, n - 1)?,
+            taus,
+            q.subrows_mut(1, n - 1)?,
+            SYMEIG_NB,
+            par,
+            ws,
+        );
+    }
     let mut t_buf = [0.0_f64; SYMEIG_NB * SYMEIG_NB];
     let k_trd = n - 2;
     let sub_dim = n - 1;
@@ -505,9 +558,61 @@ pub(crate) fn accumulate_tridiag_q_in_place(
         let mut t_mat = MatMut::from_col_major_slice_mut(&mut t_buf[..kb * kb], kb, kb)?;
         build_block_householder_t(v_blk, &taus[b0..b0 + kb], t_mat.reborrow_mut(), ws)?;
 
-        let q_sub = q.reborrow_mut().submatrix_mut(1 + b0, 1 + b0, rows, rows)?;
+        let q_sub = q.reborrow_mut().submatrix_mut(
+            1 + b0,
+            if reduced { 0 } else { 1 + b0 },
+            rows,
+            if reduced { n } else { rows },
+        )?;
         apply_block_householder_left_in_place(v_blk, t_mat.as_ref(), q_sub, par, ws)?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "rayon")]
+    use super::{Par, reduce_panel_dlatrd};
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn parallel_symmetric_panel_preserves_serial_reduction_order() {
+        // Successive tails cross the 608-row split. Poison the unused upper triangle.
+        let n = 611;
+        let run = |par| {
+            let mut a = linearspan_core::Mat::from_fn(n, n, |i, j| {
+                if i < j {
+                    f64::NAN
+                } else {
+                    ((i + 19 * j + 3) % 107) as f64 - 53.0
+                }
+            });
+            let mut w = linearspan_core::Mat::zeros(n, 4);
+            reduce_panel_dlatrd(
+                par,
+                a.as_mut(),
+                4,
+                w.as_mut(),
+                &mut [0.0; 4],
+                &mut [0.0; 4],
+                &mut [0.0; 4],
+                &mut [0.0; 4],
+            )
+            .unwrap();
+            w
+        };
+        let seq = run(Par::Seq);
+        let threaded = run(Par::Threads(3));
+        for j in 0..4 {
+            for i in 0..n {
+                assert!(seq[(i, j)].is_finite());
+                assert_eq!(
+                    seq[(i, j)].to_bits(),
+                    threaded[(i, j)].to_bits(),
+                    "({i}, {j})"
+                );
+            }
+        }
+    }
 }

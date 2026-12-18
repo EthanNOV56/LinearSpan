@@ -317,13 +317,19 @@ impl SymEig {
         let mut e = vec![0.0_f64; n - 1];
         let mut taus = vec![0.0_f64; n.saturating_sub(2)];
         let mut q = Mat::<f64>::try_zeros(n, n)?;
-        let mut ws = Workspace::new();
-
-        tridiag_reduce_in_place(work.as_mut(), &mut d, &mut e, &mut taus, par, &mut ws)?;
-        accumulate_tridiag_q_in_place(work.as_ref(), &taus, q.as_mut(), par, &mut ws)?;
-        if n >= SYMEIG_DC_THRESHOLD {
-            tridiag_eig_dc(&mut d, &mut e, q.as_mut(), par, &mut ws)?;
+        let reduced = n >= SYMEIG_DC_THRESHOLD;
+        let mut ws = if reduced {
+            Workspace::with_capacity_bytes(crate::spectral::merge_bytes(n, n, 1, par)?)?
         } else {
+            Workspace::new()
+        };
+        tridiag_reduce_in_place(work.as_mut(), &mut d, &mut e, &mut taus, par, &mut ws)?;
+        // D&C computes Z directly. Applying the reflectors to Z avoids forming Q and multiplying Q Z.
+        if reduced {
+            tridiag_eig_dc(&mut d, &mut e, q.as_mut(), par, &mut ws)?;
+        }
+        accumulate_tridiag_q_in_place(work.as_ref(), &taus, q.as_mut(), reduced, par, &mut ws)?;
+        if !reduced {
             tridiag_eig_qr(&mut d, &mut e, q.as_mut())?;
         }
 
@@ -1439,6 +1445,7 @@ mod tests {
                     a_unblk.as_ref(),
                     &taus_unblk,
                     q_unblk.as_mut(),
+                    false,
                     Par::Seq,
                     &mut ws,
                 )
