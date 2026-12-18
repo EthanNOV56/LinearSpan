@@ -768,9 +768,23 @@ rounding a subnormal twice.
 Before iteration, split the bidiagonal at exact zeros of its superdiagonal.
 An unreduced block of order $k$ has a nonzero minor of order $k-1$ from
 its first $k-1$ rows and last $k-1$ columns. Its rank drops by one
-exactly when the product of its diagonal entries vanishes. A loss of
-rank in a divide-and-conquer merge triggers a QR retry on the saved
-bidiagonal. If a direction is still missing, check the original matrix.
+exactly when the product of its diagonal entries vanishes.
+
+When a divide-and-conquer merge loses rank, retry QR on the saved
+bidiagonal unless the original matrix has a provable rank bound. Zero
+rows and equal or opposite rows contribute no new directions. The
+same reasoning applies to columns. Compare this bound with the number
+of modes above the default relative tolerance. Counting every positive
+output here could let roundoff in a repeated column hide a genuine
+small singular value in another block. The comparison only selects
+the algorithm and never truncates the reported spectrum. If a direction
+is still missing after QR, check the original matrix.
+
+For a square lower bidiagonal matrix with a nonzero subdiagonal entry,
+factor the transpose and exchange the two bases. The transpose is
+already upper bidiagonal. This avoids a reflector that could mix an
+extremely small diagonal entry with its much larger neighbor. Diagonal
+and general lower triangular matrices keep their original orientation.
 
 ### A nonzero mode can round to zero
 

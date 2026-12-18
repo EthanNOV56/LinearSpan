@@ -151,6 +151,7 @@ impl Scratch {
     fn factor(
         &mut self,
         f: &mut ThinSvd,
+        original: MatRef<'_, f64>,
         par: Par,
         inner: Par,
         ws: &mut Workspace,
@@ -186,7 +187,7 @@ impl Scratch {
             ws,
             &mut self.panel,
         )?;
-        let rank = bidiagonal_rank(&f.s, &self.e);
+        let mut rank = bidiagonal_rank(&f.s, &self.e);
         let reduced = n >= SVD_DC_THRESHOLD;
         let mut left = u.reborrow_mut().subrows_mut(0, work.nrows())?;
         if reduced {
@@ -201,25 +202,34 @@ impl Scratch {
                 &mut self.dc,
                 shift,
             )?;
-            // Deflation during a merge can produce a numerical zero
-            // even for a representable root. Resolve that ambiguity
-            // with QR on the saved bidiagonal before checking rank.
+            // Skip a retry only with an exact structural rank bound.
+            // Count resolved modes using the same criterion as rank(None):
+            // a positive rounding artifact from a repeated column must
+            // not stand in for a lost direction in another block.
+            // This test chooses the solver and never truncates its output.
             if rank != 0 && f.s[rank - 1] == 0.0 {
-                f.s.copy_from_slice(diag);
-                self.e.copy_from_slice(edge);
-                left.fill(0.);
-                v.fill(0.);
-                for i in 0..n {
-                    left[(i, i)] = 1.;
-                    v[(i, i)] = 1.;
+                let tol = super::resolve_opt_rel_tol("tol", None, m, n)?;
+                let resolved =
+                    f.s.partition_point(|&v| crate::exceeds_rel_threshold(v, tol, f.s[0]));
+                if crate::spectral_rank::structural_rank_at_most(original, false, resolved) {
+                    rank = resolved;
+                } else {
+                    f.s.copy_from_slice(diag);
+                    self.e.copy_from_slice(edge);
+                    left.fill(0.);
+                    v.fill(0.);
+                    for i in 0..n {
+                        left[(i, i)] = 1.;
+                        v[(i, i)] = 1.;
+                    }
+                    bidiag_svd_qr(
+                        &mut f.s,
+                        &mut self.e,
+                        left.reborrow_mut(),
+                        v.reborrow_mut().transpose_mut(),
+                        shift,
+                    )?;
                 }
-                bidiag_svd_qr(
-                    &mut f.s,
-                    &mut self.e,
-                    left.reborrow_mut(),
-                    v.reborrow_mut().transpose_mut(),
-                    shift,
-                )?;
             }
         }
         accumulate_bidiag_uv(
@@ -241,6 +251,17 @@ impl Scratch {
         }
         Ok(rank)
     }
+}
+
+// A square lower bidiagonal is already in the target form after
+// transposition. That orientation needs no nontrivial Householder
+// reflector and preserves the relative scale of every entry. The
+// argument does not extend to an arbitrary lower triangle.
+fn transpose_lower_bidiagonal(a: MatRef<'_, f64>) -> bool {
+    let n = a.ncols();
+    a.nrows() == n
+        && (1..n).any(|i| a[(i, i - 1)] != 0.0)
+        && (0..n).all(|j| (0..j).chain(j + 2..n).all(|i| a[(i, j)] == 0.0))
 }
 
 impl ThinSvdBuffer {
@@ -287,6 +308,8 @@ impl ThinSvdBuffer {
             }
             return Ok(());
         }
+        let dual = transpose_lower_bidiagonal(tall);
+        let tall = if dual { tall.transpose() } else { tall };
         let scratch = &mut self.scratch;
         let direct = tall.nrows() <= crate::qr_small::SHORT_ROWS;
         let inner = if direct && !reuse {
@@ -335,7 +358,7 @@ impl ThinSvdBuffer {
                 Ok(rank)
             })
         } else {
-            scratch.factor(f, par, inner, ws, shift)
+            scratch.factor(f, tall, par, inner, ws, shift)
         }
         // The caller's matrix passed validation before scaling. Any
         // non-finite operand seen by an inner kernel was generated here.
@@ -365,6 +388,9 @@ impl ThinSvdBuffer {
                 &mut basis[..k * k],
                 &mut scratch.tau_u,
             )?;
+        }
+        if dual {
+            core::mem::swap(&mut f.u, &mut f.v);
         }
         validate_finite_mat_named("u", f.u.as_ref()).map_err(|_| Error::NumericalInstability {
             detail: "ThinSvd::factor_thin produced non-finite U entries".to_owned(),
@@ -586,6 +612,116 @@ mod tests {
         let a = Mat::from_row_major_slice(&[d, u, 0., d], 2, 2).unwrap();
         let svd = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
         assert_eq!(svd.singular_values(), &[d.next_up(), d]);
+    }
+
+    #[test]
+    fn merge_zeros_do_not_erase_representable_directions() {
+        // Across a single tiny diagonal t, the inverse has a rank-one
+        // term with norm approaching 4/(3t) by two geometric series.
+        // The remaining diagonal blocks have norm at most 2.
+        let mut a = Mat::identity(128, 128);
+        for i in 0..127 {
+            a[(i, i + 1)] = 0.5;
+        }
+        let mut out = ThinSvdBuffer::default();
+        let mut ws = Workspace::new();
+        for t in [1e-30, 1e-150, 1e-290] {
+            a[(64, 64)] = t;
+            let svd = ThinSvd::factor_thin_into(a.as_ref(), Par::Seq, &mut out, &mut ws).unwrap();
+            assert!((svd.singular_values()[127] / t - 0.75).abs() < 1e-13);
+            assert_eq!(svd.rank(Some(0.0)).unwrap(), 128);
+            assert_eq!(svd.rank(None).unwrap(), 127);
+            assert!(svd.condition_number().is_finite());
+            let pinv = svd.pinv(Some(0.)).unwrap();
+            assert!((pinv[(64, 64)] * t - 1.).abs() < 1e-13);
+        }
+        // The same direction still survives at the last subnormal.
+        a[(64, 64)] = f64::from_bits(1);
+        let svd = ThinSvd::factor_thin_into(a.as_ref(), Par::Seq, &mut out, &mut ws).unwrap();
+        assert_eq!(svd.singular_values()[127].to_bits(), 1);
+    }
+
+    #[test]
+    fn duplicate_roundoff_cannot_replace_a_small_independent_mode() {
+        // A rank-one block can leave a positive rounding artifact.
+        // An independent bidiagonal block has a genuine root near
+        // 3t/4, strictly smaller than that possible artifact.
+        for sign in [-1., 1.] {
+            for transpose in [false, true] {
+                let mut a = Mat::identity(128, 128);
+                let (x, y) = if transpose { (2., sign) } else { (sign, 2.) };
+                a[(0, 1)] = x;
+                a[(1, 0)] = y;
+                a[(1, 1)] = 2. * sign;
+                for i in 2..127 {
+                    a[(i, i + 1)] = 0.5;
+                }
+                let t = 1e-150;
+                a[(64, 64)] = t;
+                let svd = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+                assert_eq!(svd.rank(None).unwrap(), 126);
+                assert!(
+                    svd.singular_values()
+                        .iter()
+                        .any(|&v| (v / t - 0.75).abs() < 1e-13)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lower_bidiagonals_use_the_dual_bases_in_both_layouts() {
+        let mut out = ThinSvdBuffer::default();
+        let mut ws = Workspace::new();
+        for n in [2, 64, 65, 128, 145] {
+            let mut a = Mat::identity(n, n);
+            assert!(!super::transpose_lower_bidiagonal(a.as_ref()));
+            for j in 1..n {
+                a[(j, j - 1)] = -0.5;
+            }
+            a[(n / 2, n / 2)] = 1e-150;
+            assert!(super::transpose_lower_bidiagonal(a.as_ref()));
+            a[(0, n - 1)] = f64::from_bits(1);
+            assert!(!super::transpose_lower_bidiagonal(a.as_ref()));
+            a[(0, n - 1)] = -0.;
+            if n > 2 {
+                a[(n - 1, 0)] = f64::from_bits(1);
+                assert!(!super::transpose_lower_bidiagonal(a.as_ref()));
+                a[(n - 1, 0)] = 0.;
+            }
+            let dual = ThinSvd::factor_thin_with_par(a.as_ref().transpose(), Par::Seq).unwrap();
+            let row_major = a.as_ref().transpose().to_owned_mat();
+            for input in [a.as_ref(), row_major.as_ref().transpose()] {
+                let svd = ThinSvd::factor_thin_into(input, Par::Seq, &mut out, &mut ws).unwrap();
+                assert_eq!(svd.singular_values(), dual.singular_values());
+                assert_eq!(svd.u().as_storage_slice(), dual.v().as_storage_slice());
+                assert_eq!(svd.v().as_storage_slice(), dual.u().as_storage_slice());
+                assert!(svd.singular_values()[n - 1] > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_subdiagonal_keeps_a_tiny_last_column_in_place() {
+        let t = 1e-290;
+        let mut a = Mat::identity(8, 8);
+        for i in 1..8 {
+            a[(i, i - 1)] = 0.25;
+            if i >= 2 {
+                a[(i, i - 2)] = 0.5;
+            }
+        }
+        a[(7, 7)] = t;
+        // The last inverse row is q/t. The other seven rows are
+        // bounded independently of t.
+        let mut q = [0.0_f64; 9];
+        q[7] = 1.;
+        for i in (0..7).rev() {
+            q[i] = -0.25 * q[i + 1] - 0.5 * q[i + 2];
+        }
+        let svd = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+        let ratio = svd.singular_values()[7] / t;
+        assert!((ratio * linearspan_core::l2_norm(&q) - 1.).abs() < 1e-13);
     }
 
     #[test]

@@ -1,8 +1,7 @@
 //! Distinguish unrepresentable spectral values from true null directions.
 //!
-//! Check a zero when a computed nonzero vanished on restoring units
-//! or when an extreme pair could have lost a root during the solve.
-//! Singular values and eigenvalues share the same rank witness.
+//! Singular values and eigenvalues share rank witnesses for deflation,
+//! loss of a mode during iteration and underflow on restoring units.
 //! No numerical rank threshold is applied to the original binary64 matrix.
 
 use linearspan_core::minor::Prime31;
@@ -56,6 +55,49 @@ pub(crate) fn rank_mod(
     false
 }
 
+/// Certify an upper bound from exact zero, duplicate or opposite columns
+/// or rows. For A + Aᵀ, both halves must agree under the *same* sign.
+/// Never form the potentially overflowing sum, or compare magnitudes
+/// without checking that one sign works for the entire vector.
+pub(crate) fn structural_rank_at_most(
+    a: MatRef<'_, f64>,
+    symmetric: bool,
+    retained: usize,
+) -> bool {
+    let columns = |a: MatRef<'_, f64>| {
+        let mut distinct = 0;
+        for j in 0..a.ncols() {
+            let Some(i) =
+                (0..a.nrows()).find(|&i| a[(i, j)] != 0.0 || (symmetric && a[(j, i)] != 0.0))
+            else {
+                continue;
+            };
+            let reversed = symmetric && a[(i, j)] == 0.0;
+            let pivot = |k| if reversed { a[(k, i)] } else { a[(i, k)] };
+            let first = pivot(j);
+            let dependent = (0..j).any(|k| {
+                let other = pivot(k);
+                if first.abs() != other.abs() {
+                    return false;
+                }
+                let flip = first != other;
+                let agrees = |x: f64, y: f64| x == if flip { -y } else { y };
+                (0..a.nrows()).all(|r| {
+                    agrees(a[(r, j)], a[(r, k)]) && (!symmetric || agrees(a[(j, r)], a[(k, r)]))
+                })
+            });
+            if !dependent {
+                distinct += 1;
+                if distinct > retained {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    columns(a) || (!symmetric && columns(a.transpose()))
+}
+
 /// A rounded spectral zero can be a structural zero perturbed by roundoff.
 /// Reject only if there is a nonvanishing minor of order retained+1.
 /// A product of distinct primes exceeding the Hadamard bound suffices
@@ -72,16 +114,14 @@ pub(crate) fn check_rank(
     } else {
         original.transpose()
     };
+    if structural_rank_at_most(a, symmetric, retained) {
+        return Ok(());
+    }
     let size = retained + 1;
     let mut min_bit = i32::MAX;
     let mut max_bit = i32::MIN;
-    let mut distinct = 0;
     for j in 0..a.ncols() {
-        let mut first = None;
         for i in 0..a.nrows() {
-            if first.is_none() && (a[(i, j)] != 0.0 || (symmetric && a[(j, i)] != 0.0)) {
-                first = Some(i);
-            }
             let value = a[(i, j)].abs();
             if value > 0.0 {
                 let exponent = crate::ilog2_floor_pos(value);
@@ -92,18 +132,6 @@ pub(crate) fn check_rank(
                 max_bit = max_bit.max(exponent);
             }
         }
-        // Zero or repeated columns give an immediate upper bound on rank.
-        if let Some(first) = first {
-            let equal = |col: usize, i: usize| {
-                a[(i, j)] == a[(i, col)] && (!symmetric || a[(j, i)] == a[(col, i)])
-            };
-            if !(0..j).any(|col| equal(col, first) && (0..a.nrows()).all(|i| equal(col, i))) {
-                distinct += 1;
-            }
-        }
-    }
-    if distinct <= retained {
-        return Ok(());
     }
     let entry_bits = (max_bit - min_bit + 1) as usize + usize::from(symmetric);
     let row_bits = entry_bits + (size.ilog2() as usize + 1).div_ceil(2);
@@ -156,6 +184,26 @@ pub(crate) fn check_unscaled_spectrum(
 mod scaled_zeros {
     use crate::{GenSymEig, SymEig, ThinSvd};
     use linearspan_core::{Error, Mat, Par, Workspace};
+    #[test]
+    fn rank_witness_requires_one_sign_for_both_halves_and_all_rows() {
+        use super::structural_rank_at_most as at_most;
+        let u = f64::from_bits(1);
+        let big = f64::MAX;
+        let mut a = Mat::from_row_major_slice(&[big, -big, -0., u, -u, 0.], 2, 3).unwrap();
+        assert!(at_most(a.as_ref(), false, 1));
+        assert!(at_most(a.as_ref().transpose(), false, 1));
+        a[(1, 1)] = u;
+        assert!(!at_most(a.as_ref(), false, 1));
+        a[(1, 1)] = -u.next_up();
+        assert!(!at_most(a.as_ref().transpose(), false, 1));
+        // Opposite columns in A, but A+Aᵀ has two nonzero diagonals.
+        let a = Mat::from_row_major_slice(&[big, -big, big, -big], 2, 2).unwrap();
+        assert!(at_most(a.as_ref(), false, 1));
+        assert!(!at_most(a.as_ref(), true, 1));
+        let a = Mat::from_row_major_slice(&[big, -big, -big, big], 2, 2).unwrap();
+        assert!(at_most(a.as_ref(), true, 1));
+    }
+
     #[test]
     fn rejects_lost_modes_even_with_true_zeros_and_modular_cancellation() {
         let unit = f64::from_bits(1);
