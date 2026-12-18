@@ -36,6 +36,7 @@ mod panel;
 mod pivot;
 #[cfg(test)]
 mod pivot_tests;
+mod tile;
 
 /// Dimension threshold at or below which Cholesky uses the unblocked fast path directly.
 const CHOL_SMALL_THRESHOLD: usize = 32;
@@ -88,6 +89,13 @@ fn cholesky_pivot(diag: f64, pivot_index: usize) -> Result<f64> {
     }
 }
 
+#[cold]
+fn column_overflow(pivot_index: usize) -> Error {
+    Error::NumericalInstability {
+        detail: format!("cholesky column {pivot_index} overflowed during pivot division"),
+    }
+}
+
 /// Factor one column without touching the strict upper triangle. In-place
 /// callers keep original off-diagonals there for the condition check.
 #[inline]
@@ -129,9 +137,7 @@ fn factor_panel_column(
         finite &= v.is_finite();
     }
     if !finite {
-        return Err(Error::NumericalInstability {
-            detail: format!("cholesky column {pivot_index} overflowed during pivot division"),
-        });
+        return Err(column_overflow(pivot_index));
     }
     Ok(())
 }
@@ -150,11 +156,7 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
     if width <= PANEL_CAPACITY
         && let Some(packed) = a.try_as_col_major_slice_mut()
     {
-        for j in 0..width {
-            let (left, right) = packed.split_at_mut(j * n);
-            factor_panel_column(left, n, &mut right[..n], j, pivot_offset + j)?;
-        }
-        return Ok(());
+        return tile::factor(None, packed, n, width, pivot_offset);
     }
     if width <= PANEL_CAPACITY && a.is_col_major() {
         let ld = a.col_stride();
@@ -332,6 +334,22 @@ impl Cholesky {
                 .ok_or_else(|| Error::InvalidInput {
                     detail: "expected a column-major Cholesky output".to_owned(),
                 })?;
+            if n <= tile::STACK_LIMIT && ld == n {
+                // Read the lower triangle straight into the private solve.
+                // A nonfinite input survives every fused subtraction and
+                // division by a finite positive pivot. A successful factor
+                // therefore validates every input. On failure rescan before
+                // checking pivots to preserve the first input error.
+                let result = tile::owned(src, dst, n);
+                if result.is_err() {
+                    validate_finite_lower_mat_named("a", a)?;
+                }
+                let mut work = [0.; 3 * tile::STACK_LIMIT];
+                let (diag, sums) = work[..3 * n].split_at_mut(n);
+                pivot::save_diagonal(a, diag);
+                pivot::check(l.as_mut(), Some(a), diag, sums, result)?;
+                return Ok(Self { l });
+            }
             for (j, col) in dst.chunks_exact_mut(n).enumerate() {
                 let mut valid = true;
                 for (slot, &x) in col[j..].iter_mut().zip(&src[j * ld + j..j * ld + n]) {
@@ -1556,7 +1574,21 @@ mod tests {
 
     #[test]
     fn panel_fma_order_matches_scalar_strides_and_preserves_padding() {
-        for n in [3, 7, 8, 15, 16, 17, 31, 32, CHOL_NB + 3, CHOL_NB * 2 + 5] {
+        for n in [
+            3,
+            7,
+            8,
+            15,
+            16,
+            17,
+            31,
+            32,
+            CHOL_NB + 1,
+            CHOL_NB + 3,
+            CHOL_NB + 15,
+            CHOL_NB + 16,
+            CHOL_NB * 2 + 5,
+        ] {
             let a = make_spd(n);
             let expected = Cholesky::factor_with_par(a.as_ref(), Par::Seq).unwrap();
             // Unit row stride with padding exercises split columns. A non-unit

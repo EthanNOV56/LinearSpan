@@ -59,10 +59,7 @@ pub(super) fn factor_panel(mut panel: MatMut<'_, f64>, offset: usize) -> Result<
 pub(super) fn update_error(err: Error, offset: usize, rows: usize) -> Error {
     match err {
         Error::NonFiniteInput { ref name, index } if name == "a" => {
-            let pivot_index = offset + index / rows;
-            Error::NumericalInstability {
-                detail: format!("cholesky column {pivot_index} overflowed during pivot division"),
-            }
+            super::column_overflow(offset + index / rows)
         }
         other => other,
     }
@@ -158,6 +155,95 @@ mod tests {
             4.
         } else {
             ((i * 7 + j * 19) % 53 + 1) as f64 / 4096.
+        }
+    }
+
+    #[test]
+    fn packed_panels_match_column_order_including_fringe_and_zero_coefficients() {
+        use crate::cholesky::{factor_panel_column, tile};
+        for n in [
+            4,
+            7,
+            8,
+            9,
+            10,
+            11,
+            31,
+            32,
+            CHOL_NB,
+            CHOL_NB + 1,
+            CHOL_NB + 13,
+        ] {
+            let width = n.min(CHOL_NB);
+            let mut a = Mat::from_fn(n, width, panel_entry);
+            for zeros in [false, true] {
+                if zeros {
+                    let j = width - 3;
+                    for k in 0..j {
+                        a[(j, k)] = 0.;
+                    }
+                    a[(n - 1, 0)] = -1.;
+                    a[(n - 1, j)] = -0.;
+                }
+                let src = a.try_as_col_major_slice().unwrap();
+                let mut expected = src.to_vec();
+                for j in 0..width {
+                    let (left, right) = expected.split_at_mut(j * n);
+                    factor_panel_column(left, n, &mut right[..n], j, 7 + j).unwrap();
+                }
+                let mut actual = src.to_vec();
+                tile::factor(None, &mut actual, n, width, 7).unwrap();
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "n={n} zeros={zeros}"
+                );
+                if n == width {
+                    let owned = Cholesky::factor(a.as_ref()).unwrap();
+                    for j in 0..n {
+                        for i in 0..n {
+                            let want = if i < j { 0. } else { expected[j * n + i] };
+                            assert_eq!(
+                                owned.lower_factor()[(i, j)].to_bits(),
+                                want.to_bits(),
+                                "n={n} zeros={zeros} ({i},{j})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_input_errors_precede_overflow_and_failed_pivots() {
+        let n = 8;
+        let mut a = Mat::from_fn(n, n, panel_entry);
+        a[(0, 0)] = 0.25;
+        a[(n - 1, 0)] = f64::MAX;
+        a[(5, 5)] = -1.;
+        // The first tile succeeds on top but overflows below it.
+        assert_eq!(
+            Cholesky::factor(a.as_ref()).unwrap_err(),
+            super::super::column_overflow(0)
+        );
+        assert_eq!(
+            Cholesky::factor_in_place(a.clone().as_mut(), Par::Seq, &mut Workspace::new())
+                .unwrap_err(),
+            super::super::column_overflow(0)
+        );
+        for (i, j) in [(3, 1), (7, 1), (6, 5), (7, 7)] {
+            let mut bad = a.clone();
+            bad[(i, j)] = f64::NAN;
+            assert_eq!(
+                Cholesky::factor(bad.as_ref()).unwrap_err(),
+                Error::NonFiniteInput {
+                    name: "a".into(),
+                    index: j * n + i
+                }
+            );
         }
     }
 

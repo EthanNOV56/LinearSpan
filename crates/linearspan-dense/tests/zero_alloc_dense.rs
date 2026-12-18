@@ -79,6 +79,32 @@ fn snapshot() -> AllocSnapshot {
 fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     const ITERS: usize = 8;
 
+    // Small packed panels and the row-major Newton factor + solve.
+    for n in [7, 31, 32, 48, 64] {
+        let src = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                2.
+            } else {
+                ((i + j) % 31 + 1) as f64 / 4096.
+            }
+        });
+        let rhs = Col::from_fn(n, |i| i as f64 / 32.);
+        let mut out = Col::zeros(n);
+        for mut work in [src.clone(), src.to_row_major()] {
+            let mut ws = Workspace::new();
+            for rep in 0..=ITERS {
+                work.as_mut().copy_from(src.as_ref()).unwrap();
+                let before = snapshot();
+                Cholesky::factor_in_place(work.as_mut(), Par::Seq, &mut ws).unwrap();
+                Cholesky::solve_with_factor_into(work.as_ref(), rhs.as_ref(), out.as_mut())
+                    .unwrap();
+                if rep > 0 || n <= 32 {
+                    assert_eq!(snapshot(), before, "Cholesky n={n}");
+                }
+            }
+        }
+    }
+
     // Include zero -> dense -> clustered -> zero transitions. Each workspace
     // starts empty, so another factor cannot hide a missed scratch reservation.
     let mut eig = SymEigBuffer::default();

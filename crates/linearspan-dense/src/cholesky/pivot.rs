@@ -143,6 +143,9 @@ pub(super) fn check(
     result: Result<()>,
 ) -> Result<()> {
     let n = a.nrows();
+    if n <= super::tile::STACK_LIMIT && result.is_ok() && bounded(a.as_ref(), diagonal) {
+        return Ok(());
+    }
     let failure = match result {
         Ok(()) => None,
         Err(Error::NotPositiveDefinite {
@@ -210,4 +213,24 @@ pub(super) fn check(
         propagate(a.as_ref(), j, signed, absolute, probe.multipliers());
     }
     Ok(())
+}
+
+/// Bound both probe multipliers without running the triangular recurrences.
+/// Across at most two panels p² = d - ||r||², where r is the
+/// strict lower part of the row. On the scales below, rounding in the
+/// nonnegative sums of at most 64 squares, subtractions and square root
+/// costs less than 2^-44 d, including subnormal terms. Thus p² >= 7d/8
+/// implies sqrt(d)/p < 1.1 and ||r||/p < 0.38.
+///
+/// For S the sum of earlier squared multipliers, Cauchy-Schwarz bounds
+/// the next magnitude by 1.2 + 0.4 sqrt(S) with slack for the rounded probe.
+/// Hence S_next <= 1.32 S + 3 and sqrt(S) <= sqrt(10 * (1.32^64 - 1)) < 32768.
+/// Neither probe can request a correction.
+fn bounded(a: MatRef<'_, f64>, diagonal: &[f64]) -> bool {
+    const _: () =
+        assert!(super::tile::STACK_LIMIT <= 64 && linearspan_core::minor::PROBE_LIMIT > 32768.);
+    diagonal.iter().enumerate().all(|(i, &d)| {
+        let p = a[(i, i)];
+        (crate::pow2_f64(-128)..=crate::pow2_f64(128)).contains(&d) && p * p >= (7. / 8.) * d
+    })
 }

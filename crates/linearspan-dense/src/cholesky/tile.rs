@@ -1,0 +1,195 @@
+//! Ordered four-column updates for packed Cholesky panels.
+//! A tile stores four contiguous values from each of four columns.
+use linearspan_blas::{blas1::with_fma, blas3::syrk_lower_into};
+use linearspan_core::{MatMut, MatRef, Par, Result, Workspace};
+
+type Quad = [f64; 4];
+type Tile = [Quad; 4];
+
+#[inline(always)]
+fn update(tile: &mut Tile, coeff: &Quad, values: &Quad) {
+    for col in 0..4 {
+        for row in 0..4 {
+            tile[col][row] = (-coeff[col]).mul_add(values[row], tile[col][row]);
+        }
+    }
+}
+
+/// Return false before changing the block if the columns must be
+/// evaluated individually. GEMV skips zero coefficients (significant for
+/// signed zero), and a bad pivot can follow an earlier overflowing division.
+#[inline(always)]
+fn group(
+    initial: Option<&[f64]>,
+    left: &[f64],
+    block: &mut [f64],
+    first: usize,
+    pitch: usize,
+) -> bool {
+    #[inline(always)]
+    fn values(src: &[f64], start: usize) -> &Quad {
+        &src[start..].as_chunks::<4>().0[0]
+    }
+    let src = initial.unwrap_or(block);
+    let diagonal: [&Quad; 4] = std::array::from_fn(|j| values(src, j * pitch + first));
+    // Accumulate the negative sums of squares from -0. Off-diagonals
+    // start from A itself. Each entry sees k in the same order as GEMV.
+    let mut top = [
+        [-0., diagonal[0][1], diagonal[0][2], diagonal[0][3]],
+        [0., -0., diagonal[1][2], diagonal[1][3]],
+        [0., 0., -0., diagonal[2][3]],
+        [0., 0., 0., -0.],
+    ];
+    for col in left.chunks_exact(pitch) {
+        let p = values(col, first);
+        if p.iter().fold(false, |any, v| any | (*v == 0.)) {
+            return false;
+        }
+        update(&mut top, p, p);
+    }
+
+    // Finish the diagonal tile in registers before writing any of it.
+    let [
+        [s0, r10, r20, r30],
+        [_, s1, r21, r31],
+        [_, _, s2, r32],
+        [_, _, _, s3],
+    ] = top;
+    let p0 = (diagonal[0][0] + s0).sqrt();
+    let l10 = r10 / p0;
+    let l20 = r20 / p0;
+    let l30 = r30 / p0;
+    let p1 = (diagonal[1][1] + (-l10).mul_add(l10, s1)).sqrt();
+    let l21 = (-l10).mul_add(l20, r21) / p1;
+    let l31 = (-l10).mul_add(l30, r31) / p1;
+    let p2 = (diagonal[2][2] + (-l21).mul_add(l21, (-l20).mul_add(l20, s2))).sqrt();
+    let l32 = (-l21).mul_add(l31, (-l20).mul_add(l30, r32)) / p2;
+    let s3 = (-l32).mul_add(l32, (-l31).mul_add(l31, (-l30).mul_add(l30, s3)));
+    let p3 = (diagonal[3][3] + s3).sqrt();
+    // The square root of every finite positive f64 is normal, even
+    // for the smallest subnormal. Negative arguments give NaN.
+    if ![p0, p1, p2, p3].iter().all(|x| x.is_normal())
+        || [l10, l20, l30, l21, l31, l32].contains(&0.)
+    {
+        return false;
+    }
+    let top = [
+        [p0, l10, l20, l30],
+        [0., p1, l21, l31],
+        [0., 0., p2, l32],
+        [0., 0., 0., p3],
+    ];
+    for j in 0..4 {
+        block[j * pitch + first..].as_chunks_mut::<4>().0[0][j..].copy_from_slice(&top[j][j..]);
+    }
+
+    // Apply the same prefix, then solve against the diagonal tile.
+    for row in (first + 4..pitch).step_by(4) {
+        let src = initial.unwrap_or(block);
+        let mut tile: Tile = std::array::from_fn(|c| *values(src, c * pitch + row));
+        for col in left.chunks_exact(pitch) {
+            update(&mut tile, values(col, first), values(col, row));
+        }
+        for j in 0..4 {
+            for k in 0..j {
+                for i in 0..4 {
+                    tile[j][i] = (-top[k][j]).mul_add(tile[k][i], tile[j][i]);
+                }
+            }
+            for v in &mut tile[j] {
+                *v /= top[j][j];
+            }
+            block[j * pitch + row..].as_chunks_mut::<4>().0[0] = tile[j];
+        }
+    }
+    true
+}
+
+/// The optional original supplies packed columns for a private factor.
+/// In-place panels already contain their validated inputs.
+pub(super) fn factor(
+    original: Option<&[f64]>,
+    data: &mut [f64],
+    n: usize,
+    width: usize,
+    offset: usize,
+) -> Result<()> {
+    let single = |j: usize, data: &mut [f64]| {
+        let (left, right) = data.split_at_mut(j * n);
+        if let Some(src) = original {
+            right[j..n].copy_from_slice(&src[j * n + j..j * n + n]);
+        }
+        super::factor_panel_column(left, n, &mut right[..n], j, offset + j)
+    };
+    // Place the fringe first so each remaining column ends in full tiles.
+    let lead = (n % 4).min(width);
+    for j in 0..lead {
+        single(j, data)?;
+    }
+    let done = with_fma(
+        #[inline(always)]
+        || {
+            let mut j = lead;
+            while j + 4 <= width {
+                let (left, right) = data.split_at_mut(j * n);
+                if !group(
+                    original.map(|s| &s[j * n..]),
+                    left,
+                    &mut right[..4 * n],
+                    j,
+                    n,
+                ) {
+                    break;
+                }
+                j += 4;
+            }
+            j
+        },
+    );
+    // Every off-diagonal in a completed square prefix participates in
+    // its row's sum of squares. A nonfinite entry makes that pivot invalid.
+    // Only the rectangle below the prefix still needs an explicit scan,
+    // in column order to preserve the first failing division.
+    if done < n {
+        for (j, col) in data.chunks_exact(n).take(done).enumerate() {
+            if !col[done..].iter().fold(true, |ok, v| ok & v.is_finite()) {
+                return Err(super::column_overflow(offset + j));
+            }
+        }
+        for j in done..width {
+            single(j, data)?;
+        }
+    }
+    Ok(())
+}
+
+// Cap the temporary Schur complement at 2 KiB.
+const TAIL: usize = 16;
+pub(super) const STACK_LIMIT: usize = super::CHOL_NB + TAIL;
+
+/// Read the private factor directly from a packed input. Beyond one panel,
+/// keep the same BLAS rank update and round it before the next factor.
+/// Copy back a failed panel's completed prefix for the pivot probe too.
+pub(super) fn owned(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
+    let width = super::PANEL_CAPACITY.min(n);
+    let (panel, columns) = dst.split_at_mut(width * n);
+    factor(Some(src), panel, n, width, 0)?;
+    let rem = n - width;
+    if rem == 0 {
+        return Ok(());
+    }
+    let mut tmp = [0.; TAIL * TAIL];
+    let buf = &mut tmp[..rem * rem];
+    for (j, col) in buf.chunks_exact_mut(rem).enumerate() {
+        let start = (width + j) * n + width;
+        col[j..].copy_from_slice(&src[start + j..start + rem]);
+    }
+    let l21 = MatRef::from_strided_slice(&panel[width..], rem, width, 1, n)?;
+    let c = MatMut::from_col_major_slice_mut(buf, rem, rem)?;
+    syrk_lower_into(1., c, -1., l21, Par::Seq, &mut Workspace::new())?;
+    let result = factor(None, buf, rem, rem, width);
+    for (j, col) in buf.chunks_exact(rem).enumerate() {
+        columns[j * n + width + j..j * n + n].copy_from_slice(&col[j..]);
+    }
+    result
+}
