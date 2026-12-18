@@ -7,7 +7,8 @@
 //!   panels solve against a small diagonal block with
 //!   [`linearspan_blas::trsm_lower_t_right_in_place`]. Large parallel updates share a
 //!   packed panel and start the next solve as soon as its columns are ready.
-//!   Short tails and other layouts use [`linearspan_blas::blas3::syrk_lower_into_with_frame`].
+//!   Sequential updates can reuse the same packed tiles for a short tail.
+//!   Other layouts use [`linearspan_blas::blas3::syrk_lower_into_with_frame`].
 //!   A triangular condition probe screens for pivots sensitive to rounding unless
 //!   strict diagonal dominance has already certified positive definiteness.
 //!   Disputed columns use the original entries, including their off-diagonals.
@@ -50,6 +51,10 @@ const CHOL_NB: usize = 16;
 /// Check a whole column before branching so the common finite case can vectorize.
 /// The shared validator supplies the canonical column-major error index on failure.
 fn validate_cholesky_lower(a: MatRef<'_, f64>) -> Result<()> {
+    validate_triangle("a", a)
+}
+
+fn validate_triangle(name: &str, a: MatRef<'_, f64>) -> Result<()> {
     let n = a.nrows();
     n.checked_mul(n).ok_or_else(|| Error::InvalidInput {
         detail: "Cholesky matrix size overflows usize".to_owned(),
@@ -59,7 +64,7 @@ fn validate_cholesky_lower(a: MatRef<'_, f64>) -> Result<()> {
             let base = j * ld;
             let col = &data[base + j..base + n];
             if !col.iter().fold(true, |ok, v| ok & v.is_finite()) {
-                return validate_finite_lower_mat_named("a", a);
+                return validate_finite_lower_mat_named(name, a);
             }
         }
         return Ok(());
@@ -68,12 +73,12 @@ fn validate_cholesky_lower(a: MatRef<'_, f64>) -> Result<()> {
         for i in 0..n {
             let row = &data[i * ld..=i * ld + i];
             if !row.iter().fold(true, |ok, v| ok & v.is_finite()) {
-                return validate_finite_lower_mat_named("a", a);
+                return validate_finite_lower_mat_named(name, a);
             }
         }
         return Ok(());
     }
-    validate_finite_lower_mat_named("a", a)
+    validate_finite_lower_mat_named(name, a)
 }
 
 #[inline]
@@ -258,26 +263,25 @@ fn cholesky_blocked_in_place(
         if sub.is_col_major() {
             let (mut panel, trail) = sub.split_at_col_mut(kb)?;
             if !pipeline || k != start {
-                panel::factor_panel(panel.reborrow_mut(), k)?;
+                panel::factor_panel(panel.reborrow_mut(), k, Some(scratch.reborrow()))?;
             }
             if rem > 0 {
                 let l21 = panel.as_ref().subrows(kb, rem)?;
                 let a22 = trail.subrows_mut(kb, rem)?;
-                syrk_lower_into_with_frame(1.0, a22, -1.0, l21, par, scratch.reborrow())
-                    .map_err(|e| panel::update_error(e, k, rem))?;
+                panel::update(a22, l21, k, par, scratch.reborrow())?;
             }
         } else {
             // A general strided panel may overlap the trailing matrix's
             // storage span. Detach only those columns, keeping padding intact.
             let mut sub = sub;
-            let (buf, frame) = scratch.reborrow().try_alloc::<f64>((n - k) * kb)?;
+            let (buf, mut frame) = scratch.reborrow().try_alloc::<f64>((n - k) * kb)?;
             let mut panel = MatMut::from_col_major_slice_mut(buf, n - k, kb)?;
             for j in 0..kb {
                 for i in j..(n - k) {
                     panel[(i, j)] = sub[(i, j)];
                 }
             }
-            let result = panel::factor_panel(panel.reborrow_mut(), k);
+            let result = panel::factor_panel(panel.reborrow_mut(), k, Some(frame.reborrow()));
             for j in 0..kb {
                 for i in j..(n - k) {
                     sub[(i, j)] = panel[(i, j)];

@@ -5,6 +5,7 @@ use linearspan_core::{MatMut, MatRef, Par, Result, Workspace};
 
 type Quad = [f64; 4];
 type Tile = [Quad; 4];
+type Input<'a> = Option<(&'a [f64], usize)>;
 
 #[inline(always)]
 fn update(tile: &mut Tile, coeff: &Quad, values: &Quad) {
@@ -15,23 +16,35 @@ fn update(tile: &mut Tile, coeff: &Quad, values: &Quad) {
     }
 }
 
+#[inline(always)]
+fn values(src: &[f64], start: usize) -> &Quad {
+    &src[start..].as_chunks::<4>().0[0]
+}
+
+#[inline(always)]
+fn updated(
+    initial: Input<'_>,
+    left: &[f64],
+    first: usize,
+    pitch: usize,
+    row: usize,
+    block: &[f64],
+) -> Tile {
+    let (src, ld) = initial.unwrap_or((block, pitch));
+    let mut tile: Tile = std::array::from_fn(|c| *values(src, c * ld + row));
+    for col in left.chunks_exact(pitch) {
+        update(&mut tile, values(col, first), values(col, row));
+    }
+    tile
+}
+
 /// Return false before changing the block if the columns must be
 /// evaluated individually. GEMV skips zero coefficients (significant for
 /// signed zero), and a bad pivot can follow an earlier overflowing division.
 #[inline(always)]
-fn group(
-    initial: Option<&[f64]>,
-    left: &[f64],
-    block: &mut [f64],
-    first: usize,
-    pitch: usize,
-) -> bool {
-    #[inline(always)]
-    fn values(src: &[f64], start: usize) -> &Quad {
-        &src[start..].as_chunks::<4>().0[0]
-    }
-    let src = initial.unwrap_or(block);
-    let diagonal: [&Quad; 4] = std::array::from_fn(|j| values(src, j * pitch + first));
+fn group(initial: Input<'_>, left: &[f64], block: &mut [f64], first: usize, pitch: usize) -> bool {
+    let (src, ld) = initial.unwrap_or((block, pitch));
+    let diagonal: [&Quad; 4] = std::array::from_fn(|j| values(src, j * ld + first));
     // Accumulate the negative sums of squares from -0. Off-diagonals
     // start from A itself. Each entry sees k in the same order as GEMV.
     let mut top = [
@@ -60,6 +73,10 @@ fn group(
     let l20 = r20 / p0;
     let l30 = r30 / p0;
     let p1 = (diagonal[1][1] + (-l10).mul_add(l10, s1)).sqrt();
+    // The first tile below the diagonal depends only on the prefix.
+    // Issue its fused updates while the pivot chain is still in flight.
+    let mut next =
+        (first + 4 < pitch).then(|| updated(initial, left, first, pitch, first + 4, block));
     let l21 = (-l10).mul_add(l20, r21) / p1;
     let l31 = (-l10).mul_add(l30, r31) / p1;
     let p2 = (diagonal[2][2] + (-l21).mul_add(l21, (-l20).mul_add(l20, s2))).sqrt();
@@ -83,13 +100,10 @@ fn group(
         block[j * pitch + first..].as_chunks_mut::<4>().0[0][j..].copy_from_slice(&top[j][j..]);
     }
 
-    // Apply the same prefix, then solve against the diagonal tile.
     for row in (first + 4..pitch).step_by(4) {
-        let src = initial.unwrap_or(block);
-        let mut tile: Tile = std::array::from_fn(|c| *values(src, c * pitch + row));
-        for col in left.chunks_exact(pitch) {
-            update(&mut tile, values(col, first), values(col, row));
-        }
+        let mut tile = next
+            .take()
+            .unwrap_or_else(|| updated(initial, left, first, pitch, row, block));
         for j in 0..4 {
             for k in 0..j {
                 for i in 0..4 {
@@ -105,35 +119,24 @@ fn group(
     true
 }
 
-/// The optional original supplies packed columns for a private factor.
-/// In-place panels already contain their validated inputs.
-pub(super) fn factor(
-    original: Option<&[f64]>,
+/// Stop before the first disputed group. On a full square block starting
+/// at zero, completion also certifies the strict lower triangle has no
+/// zeros. Each entry occurred in a diagonal tile or as a prefix coefficient.
+pub(super) fn groups(
+    original: Input<'_>,
     data: &mut [f64],
     n: usize,
     width: usize,
-    offset: usize,
-) -> Result<()> {
-    let single = |j: usize, data: &mut [f64]| {
-        let (left, right) = data.split_at_mut(j * n);
-        if let Some(src) = original {
-            right[j..n].copy_from_slice(&src[j * n + j..j * n + n]);
-        }
-        super::factor_panel_column(left, n, &mut right[..n], j, offset + j)
-    };
-    // Place the fringe first so each remaining column ends in full tiles.
-    let lead = (n % 4).min(width);
-    for j in 0..lead {
-        single(j, data)?;
-    }
-    let done = with_fma(
+    lead: usize,
+) -> usize {
+    with_fma(
         #[inline(always)]
         || {
             let mut j = lead;
             while j + 4 <= width {
                 let (left, right) = data.split_at_mut(j * n);
                 if !group(
-                    original.map(|s| &s[j * n..]),
+                    original.map(|(s, ld)| (&s[j * ld..], ld)),
                     left,
                     &mut right[..4 * n],
                     j,
@@ -145,7 +148,31 @@ pub(super) fn factor(
             }
             j
         },
-    );
+    )
+}
+
+/// The optional original supplies columns at their input stride. In-place
+/// panels already contain their validated inputs.
+pub(super) fn factor(
+    original: Input<'_>,
+    data: &mut [f64],
+    n: usize,
+    width: usize,
+    offset: usize,
+) -> Result<()> {
+    let single = |j: usize, data: &mut [f64]| {
+        let (left, right) = data.split_at_mut(j * n);
+        if let Some((src, ld)) = original {
+            right[j..n].copy_from_slice(&src[j * ld + j..j * ld + n]);
+        }
+        super::factor_panel_column(left, n, &mut right[..n], j, offset + j)
+    };
+    // Place the fringe first so each remaining column ends in full tiles.
+    let lead = (n % 4).min(width);
+    for j in 0..lead {
+        single(j, data)?;
+    }
+    let done = groups(original, data, n, width, lead);
     // Every off-diagonal in a completed square prefix participates in
     // its row's sum of squares. A nonfinite entry makes that pivot invalid.
     // Only the rectangle below the prefix still needs an explicit scan,
@@ -173,7 +200,7 @@ pub(super) const STACK_LIMIT: usize = super::CHOL_NB + TAIL;
 fn owned(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
     let width = super::PANEL_CAPACITY.min(n);
     let (panel, columns) = dst.split_at_mut(width * n);
-    factor(Some(src), panel, n, width, 0)?;
+    factor(Some((src, n)), panel, n, width, 0)?;
     let rem = n - width;
     if rem == 0 {
         return Ok(());
@@ -201,6 +228,11 @@ fn owned(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
 #[inline]
 pub(super) fn checked(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
     let result = owned(src, dst, n);
+    verify(src, dst, n, result)
+}
+
+#[inline]
+fn verify(src: &[f64], dst: &mut [f64], n: usize, result: Result<()>) -> Result<()> {
     if result.is_ok()
         && super::pivot::bounded(n, |i| {
             let k = i * (n + 1);
@@ -209,6 +241,11 @@ pub(super) fn checked(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
     {
         return Ok(());
     }
+    check_disputed(src, dst, n, result)
+}
+
+#[cold]
+fn check_disputed(src: &[f64], dst: &mut [f64], n: usize, result: Result<()>) -> Result<()> {
     let original = MatRef::from_col_major_slice(&src[..n * n], n, n)?;
     if result.is_err() {
         super::validate_finite_lower_mat_named("a", original)?;
@@ -223,26 +260,56 @@ pub(super) fn checked(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
 /// Stage short packed factors with a zero upper triangle. The source
 /// stays available for exact pivot certification until the single commit.
 pub(super) fn staged(data: &mut [f64], n: usize) -> Result<()> {
+    #[inline(always)]
+    fn run(data: &mut [f64], n: usize, buf: &mut [f64]) -> Result<()> {
+        let dst = &mut buf[..data.len()];
+        // A staged matrix fits in one panel, so no rank update is needed.
+        let result = factor(Some((data, n)), dst, n, n, 0);
+        verify(data, dst, n, result)?;
+        // Bound each writeback to the short-copy range.
+        if data.len() <= SMALL {
+            data.copy_from_slice(dst);
+        } else {
+            for (chunk, src) in data.chunks_mut(SMALL).zip(dst.chunks(SMALL)) {
+                chunk.copy_from_slice(src);
+            }
+        }
+        Ok(())
+    }
+
     #[inline(never)]
-    fn run<const LEN: usize>(data: &mut [f64], n: usize) -> Result<()> {
+    fn short<const LEN: usize>(data: &mut [f64], n: usize) -> Result<()> {
         #[repr(align(64))]
         struct Aligned<T>(T);
         let mut buf = Aligned([0.; LEN]);
-        let dst = &mut buf.0[..data.len()];
-        checked(data, dst, n)?;
-        data.copy_from_slice(dst);
-        Ok(())
+        run(data, n, &mut buf.0)
     }
+
+    // Keep each clear within the same bound as a short writeback.
+    // Flatten four adjacent arrays to keep a contiguous factor.
+    #[inline(never)]
+    fn large<const BLOCK: usize>(data: &mut [f64], n: usize) -> Result<()> {
+        #[inline(never)]
+        fn cleared<const LEN: usize>() -> [f64; LEN] {
+            [0.; LEN]
+        }
+        let mut buf = [cleared::<BLOCK>(), cleared(), cleared(), cleared()];
+        run(data, n, buf.as_flattened_mut())
+    }
+
     // Keep the cleared span within a factor of two beyond the
-    // initial 2 KiB, without changing the one factorization kernel.
-    const SMALL: usize = 2048 / size_of::<f64>();
+    // initial 1 KiB, without changing the factorization kernel.
+    const TINY: usize = 1024 / size_of::<f64>();
+    const SMALL: usize = 2 * TINY;
     const MEDIUM: usize = 2 * SMALL;
     const FULL: usize = super::CHOL_SMALL_THRESHOLD * super::CHOL_SMALL_THRESHOLD;
-    if data.len() <= SMALL {
-        run::<SMALL>(data, n)
+    if data.len() <= TINY {
+        short::<TINY>(data, n)
+    } else if data.len() <= SMALL {
+        short::<SMALL>(data, n)
     } else if data.len() <= MEDIUM {
-        run::<MEDIUM>(data, n)
+        large::<{ MEDIUM / 4 }>(data, n)
     } else {
-        run::<FULL>(data, n)
+        large::<{ FULL.div_ceil(4) }>(data, n)
     }
 }
