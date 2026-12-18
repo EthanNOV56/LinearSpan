@@ -11,7 +11,7 @@ use faer::linalg::matmul as faer_matmul;
 use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
 use faer::{Accum, Side};
 use linearspan::{
-    BandedCholesky, Cholesky, ColPivQr, Complex64, GenSymEig, Lu, Mat, Par, PcgScratch, RealSchur,
+    BandedCholesky, Cholesky, ColPivQr, Complex64, GenSymEig, Lu, Mat, Par, RealSchur,
     SparseCholesky, SymEig, ThinSvd, Workspace, banded_spd_trace_ainv_b, blas, frobenius_norm,
     l2_norm, solve_spd_cg_into,
 };
@@ -655,7 +655,7 @@ fn oracle_sparse_cholesky_and_pcg() -> Result<OracleResult, String> {
         .map_err(|e| format!("sparse chol solve: {e}"))?;
 
     let mut x_pcg = vec![0.0_f64; n];
-    let mut scratch = PcgScratch::try_with_capacity(n).map_err(|e| format!("PCG scratch: {e}"))?;
+    let mut scratch = Workspace::new();
     let iters = solve_spd_cg_into(
         csc_ls.as_view(),
         rhs.as_slice(),

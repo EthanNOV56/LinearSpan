@@ -8,6 +8,7 @@ the Takahashi trace for banded systems.
 ```toml
 [dependencies]
 linearspan-sparse = "0.1"
+linearspan-core = "0.1"
 ```
 
 The default `simd` feature enables runtime dispatch in the BLAS kernels.
@@ -22,7 +23,8 @@ Cholesky reads only the lower triangle, while PCG multiplies by the matrix
 as stored and needs **both triangles**.
 
 ```rust
-use linearspan_sparse::{CscMat, PcgScratch, SparseCholesky};
+use linearspan_core::Workspace;
+use linearspan_sparse::{CscMat, SparseCholesky, pcg_workspace_bytes};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = CscMat::from_triplets(2, 2, &[
@@ -36,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!((direct[0] - 1.0).abs() < 1e-12);
     assert!((direct[1] - 2.0).abs() < 1e-12);
 
-    let mut scratch = PcgScratch::try_with_capacity(b.len())?;
+    let mut scratch = Workspace::with_capacity_bytes(pcg_workspace_bytes(b.len())?)?;
     let mut x = [0.0; 2];
     a.solve_spd_cg_into(&b, &mut x, 1e-12, 10, &mut scratch)?;
     for (actual, expected) in x.iter().zip(direct) {
@@ -45,6 +47,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+The same `Workspace` can also serve dense solvers and
+`banded_spd_trace_ainv_b_with_workspace`. Use `Workspace::new()` for automatic
+growth on the first call. For PCG, a solution rounded back to subnormal
+values must still meet the requested relative residual tolerance.
 
 ## Borrow sparse data
 

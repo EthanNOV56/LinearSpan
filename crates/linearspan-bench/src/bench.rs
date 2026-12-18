@@ -23,8 +23,9 @@ use faer::linalg::qr::no_pivoting::solve as faer_qr_solve;
 use faer::linalg::solvers::{Solve, SolveLstsq};
 use faer::{Accum, Side};
 use linearspan::{
-    BandedCholesky, Cholesky, Col, ColPivQr, Lu, Mat, Par, PcgScratch, SmallQr, SparseCholesky,
-    SymEig, ThinSvd, Workspace, amd_order_csc, banded_spd_trace_ainv_b, blas, solve_spd_cg_into,
+    BandedCholesky, Cholesky, Col, ColPivQr, Lu, Mat, Par, SmallQr, SparseCholesky, SymEig,
+    ThinSvd, Workspace, amd_order_csc, banded_spd_trace_ainv_b_with_workspace, blas,
+    solve_spd_cg_into,
 };
 
 use crate::data::{
@@ -751,12 +752,19 @@ fn bench_regime_4_sparse_and_banded(table: Table) -> Result<(), String> {
     let ones = vec![1.0_f64; n_hp];
     let z1 = vec![0.0_f64; n_hp - 1];
     let z2 = vec![0.0_f64; n_hp - 2];
+    let mut scratch = Workspace::new();
     let t_ls_taka = measure(1, 7, 1, || {
-        let tr = banded_spd_trace_ainv_b(&bc_hp, &[&ones, &z1, &z2]).map_err(|e| format!("{e}"))?;
+        let tr = banded_spd_trace_ainv_b_with_workspace(&bc_hp, &[&ones, &z1, &z2], &mut scratch)
+            .map_err(|e| format!("{e}"))?;
         black_box(tr);
         Ok(())
     })?;
-    table.row("HP n=100k b=2 Takahashi trace(A^-1)", t_ls_taka, None, None);
+    table.row(
+        "HP n=100k b=2 Takahashi trace(A^-1) (reuse)",
+        t_ls_taka,
+        None,
+        None,
+    );
 
     // 4b. 50x50 2D grid Laplacian (n = 2,500, diag_shift = 0.01): AMD + SparseCholesky & PCG vs faer sp_cholesky
     let grid = 50;
@@ -823,8 +831,6 @@ fn bench_regime_4_sparse_and_banded(table: Table) -> Result<(), String> {
 
     // Jacobi-PCG (reuse warm scratch) on 50x50 grid
     let mut x_pcg = vec![0.0_f64; n_grid];
-    let mut scratch =
-        PcgScratch::try_with_capacity(n_grid).map_err(|e| format!("PCG scratch: {e}"))?;
     let mut last_iters = 0usize;
     let t_ls_pcg = measure(1, 7, 1, || {
         x_pcg.fill(0.0);

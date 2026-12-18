@@ -23,11 +23,14 @@ pub mod pcg;
 pub mod spmv;
 
 pub use amd::{AmdOrder, amd_order, amd_order_csc};
-pub use banded::{BandedCholesky, banded_spd_trace_ainv_b, solve_banded_spd};
+pub use banded::{
+    BandedCholesky, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
+    solve_banded_spd,
+};
 pub use cholesky::SparseCholesky;
 pub use csc::{CscMat, CscView};
 pub use csr::{CsrMat, CsrView};
-pub use pcg::{PcgScratch, solve_spd_cg_into};
+pub use pcg::{pcg_workspace_bytes, solve_spd_cg_into};
 pub use spmv::{
     spmm_csr_into, spmm_csr_view_into, spmv_csc, spmv_csc_into, spmv_csr, spmv_csr_into,
     spmv_t_csc_into, spmv_t_csr_into,
@@ -80,7 +83,7 @@ pub(crate) fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CscMat, CsrMat, PcgScratch, spmv_csc};
+    use super::{CscMat, CsrMat, pcg_workspace_bytes, spmv_csc};
     use linearspan_core::Error;
 
     #[test]
@@ -99,7 +102,7 @@ mod tests {
             Err(Error::AllocationFailed { .. })
         ));
         assert!(matches!(
-            PcgScratch::try_with_capacity(n),
+            pcg_workspace_bytes(n),
             Err(Error::AllocationFailed { .. })
         ));
     }

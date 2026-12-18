@@ -3,9 +3,12 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use linearspan::dense::{
+    khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
+};
 use linearspan::{
-    BandedCholesky, Cholesky, ColPivQr, GenSymEig, Lu, Mat, MatRef, Par, PcgScratch, RealSchur,
-    SparseCholesky, SymEig, ThinSvd, banded_spd_trace_ainv_b, blas, solve_spd_cg_into,
+    BandedCholesky, Cholesky, ColPivQr, GenSymEig, Lu, Mat, MatRef, Par, RealSchur, SparseCholesky,
+    SymEig, ThinSvd, Workspace, banded_spd_trace_ainv_b, blas, solve_spd_cg_into,
 };
 
 use crate::data::{
@@ -104,6 +107,75 @@ impl Fixtures {
         let ev = schur.eigenvalues();
         self.vector(&ev.iter().map(|z| z.re).collect::<Vec<_>>());
         self.vector(&ev.iter().map(|z| z.im).collect::<Vec<_>>());
+
+        // Duplicated SPD blocks give repeated eigenvalues and singular values.
+        // Split every pair by an exact power of two in the second fixture.
+        let block = gen_spd(64, 802);
+        for gap in [0.0, 2.0_f64.powi(-34)] {
+            let a = Mat::from_fn(128, 128, |i, j| {
+                if i / 64 != j / 64 {
+                    return 0.0;
+                }
+                block[(i % 64, j % 64)] + if i == j && i >= 64 { gap } else { 0.0 }
+            });
+            let eig = SymEig::factor(a.as_ref())?;
+            let svd = ThinSvd::factor_thin(a.as_ref())?;
+            self.matrix(a.as_ref());
+            self.vector(eig.eigenvalues());
+            self.matrix(eig.eigenvectors());
+            self.vector(svd.singular_values());
+            self.matrix(svd.u());
+            self.matrix(svd.v());
+        }
+        Ok(())
+    }
+
+    fn matrix_equations(&mut self) -> linearspan::Result<()> {
+        let zero = Mat::zeros(2, 2);
+        let tiny = Mat::from_fn(2, 2, |i, j| if (i, j) == (0, 1) { 1e-200 } else { 0.0 });
+        let raw = gen_dense(64, 64, 811);
+        let stable = Mat::from_fn(64, 64, |i, j| raw[(i, j)] / 16.0);
+        for (a, q) in [(zero, tiny), (stable, gen_spd(64, 812))] {
+            self.matrix(a.as_ref());
+            self.matrix(q.as_ref());
+            self.matrix(solve_discrete_lyapunov(a.as_ref(), q.as_ref())?.as_ref());
+        }
+
+        // Triangular factors fix the spectral radius product at 1/8 or 3/2.
+        // The second pair forces the small-system Kronecker fallback.
+        for (m, n, diagonal) in [(9, 5, 0.25), (3, 4, 3.0)] {
+            let a = Mat::from_fn(m, m, |i, j| match j.checked_sub(i) {
+                Some(0) => diagonal,
+                Some(1) => 0.125,
+                _ => 0.0,
+            });
+            let b = Mat::from_fn(n, n, |i, j| match i.checked_sub(j) {
+                Some(0) => 0.5,
+                Some(1) => -0.0625,
+                _ => 0.0,
+            });
+            let c = gen_dense(m, n, 813);
+            let x = solve_discrete_sylvester(a.as_ref(), b.as_ref(), c.as_ref())?;
+            for mat in [&a, &b, &c, &x] {
+                self.matrix(mat.as_ref());
+            }
+        }
+
+        let a = gen_invertible(17, 814);
+        let c = gen_invertible(3, 815);
+        let u = gen_dense(17, 3, 816);
+        let v = gen_dense(3, 17, 817);
+        let a_inv = Lu::factor(a.as_ref())?.inverse()?;
+        let c_inv = Lu::factor(c.as_ref())?.inverse()?;
+        let x = woodbury_update(a_inv.as_ref(), u.as_ref(), c_inv.as_ref(), v.as_ref())?;
+        for mat in [&a, &u, &c, &v, &x] {
+            self.matrix(mat.as_ref());
+        }
+
+        let b = gen_dense(5, 3, 818);
+        self.matrix(b.as_ref());
+        self.matrix(kronecker(v.as_ref(), b.as_ref())?.as_ref());
+        self.matrix(khatri_rao(u.as_ref(), b.as_ref())?.as_ref());
         Ok(())
     }
 
@@ -119,13 +191,40 @@ impl Fixtures {
         self.vector(&chol.solve(rhs.as_slice())?);
         self.vector(&[banded_spd_trace_ainv_b(&chol, &[&vec![1.0; n]])?]);
 
+        let n = 47;
+        for width in [1, 2, 3, 5] {
+            // Strictly diagonally dominant A and zero-diagonal B isolate
+            // the off-diagonal contributions to the Takahashi trace.
+            let mut a = vec![vec![4.0; n]];
+            let mut b = vec![vec![0.0; n]];
+            for k in 1..=width {
+                a.push(
+                    (0..n - k)
+                        .map(|i| -0.1 - ((i + k) % 7) as f64 * 0.02)
+                        .collect(),
+                );
+                b.push(
+                    (0..n - k)
+                        .map(|i| 0.5 + ((2 * i + k) % 11) as f64 * 0.1)
+                        .collect(),
+                );
+            }
+            for band in a.iter().chain(&b) {
+                self.vector(band);
+            }
+            let a: Vec<_> = a.iter().map(Vec::as_slice).collect();
+            let b: Vec<_> = b.iter().map(Vec::as_slice).collect();
+            let chol = BandedCholesky::factor(&a)?;
+            self.vector(&[banded_spd_trace_ainv_b(&chol, &b)?]);
+        }
+
         let (grid, _) = build_grid_laplacian_2d(10, 0.05)?;
         let rhs = gen_col(100, 1001);
         self.vector(&grid.to_dense_row_major()?);
         self.vector(rhs.as_slice());
         self.vector(&SparseCholesky::factor(&grid)?.solve(rhs.as_slice())?);
         let mut x = [0.0; 100];
-        let mut scratch = PcgScratch::try_with_capacity(x.len())?;
+        let mut scratch = Workspace::new();
         solve_spd_cg_into(
             grid.as_view(),
             rhs.as_slice(),
@@ -147,6 +246,9 @@ pub(crate) fn run() -> Result<bool, String> {
     fixtures
         .spectra()
         .map_err(|e| format!("spectral fixtures: {e}"))?;
+    fixtures
+        .matrix_equations()
+        .map_err(|e| format!("matrix equation fixtures: {e}"))?;
     fixtures
         .structured()
         .map_err(|e| format!("structured fixtures: {e}"))?;

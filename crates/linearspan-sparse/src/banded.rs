@@ -1,7 +1,7 @@
 //! Symmetric positive definite (SPD) banded Cholesky factorization, linear solver,
 //! and Takahashi (1973) exact `O(n b^2)` banded inverse trace `tr(A^{-1} B)`.
 
-use linearspan_core::{Error, Result};
+use linearspan_core::{Error, Result, Workspace};
 
 use crate::{neumaier_add, validate_finite_slice};
 
@@ -407,9 +407,29 @@ pub fn solve_banded_spd(lower_bands: &[&[f64]], b: &[f64]) -> Result<Vec<f64>> {
 /// Returns:
 /// - [`Error::InvalidInput`] if `b_lower_bands` is empty, has bandwidth `>= n`, or scratch size overflows,
 /// - [`Error::DimensionMismatch`] if `b_lower_bands` dimensions do not match `factor.dim()`,
-/// - [`Error::NonFiniteInput`] if any active entry of `b_lower_bands` is `NaN` or infinite, or
+/// - [`Error::NonFiniteInput`] if any active entry of `b_lower_bands` is `NaN` or infinite,
+/// - [`Error::AllocationFailed`] if scratch storage cannot be allocated, or
 /// - [`Error::NumericalInstability`] if the Takahashi recursion produces non-finite values.
 pub fn banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]) -> Result<f64> {
+    banded_spd_trace_ainv_b_with_workspace(factor, b_lower_bands, &mut Workspace::new())
+}
+
+/// Compute [`banded_spd_trace_ainv_b`] using reusable scratch for StatOxide's
+/// HP filter and smoothing spline effective degrees of freedom calculations.
+///
+/// With `w = 1 + max(factor.bandwidth(), b_lower_bands.len() - 1)`, successful
+/// calls allocate nothing once `ws` holds `Workspace::bytes_for::<f64>(w * w)?`
+/// bytes. Smaller workspaces grow on demand. Prior scratch contents are ignored.
+///
+/// # Errors
+///
+/// Returns the same validation, allocation and numerical errors as
+/// [`banded_spd_trace_ainv_b`]. Validation precedes workspace growth.
+pub fn banded_spd_trace_ainv_b_with_workspace(
+    factor: &BandedCholesky,
+    b_lower_bands: &[&[f64]],
+    ws: &mut Workspace,
+) -> Result<f64> {
     let n = factor.dim();
     let (_, b_b) = validate_lower_bands(b_lower_bands, Some(n), "b_lower_bands")?;
 
@@ -426,7 +446,9 @@ pub fn banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]
     // Rolling window of Z = A^{-1} lower-band columns:
     // active column `c` in `[j, min(j + b_eff, n - 1)]` maps to `slot = c % window`,
     // storing `Z[c + d, c]` at `z_ring[slot * window + d]` for `0 <= d <= b_eff`.
-    let mut z_ring = vec![0.0_f64; ring_len];
+    // Both bandwidths are < n, so window <= n. All offsets are below window².
+    // Descending traversal writes every active entry before its first read.
+    let (z_ring, _) = ws.try_alloc::<f64>(ring_len)?;
 
     let mut trace_sum = 0.0_f64;
     let mut trace_comp = 0.0_f64;
@@ -453,13 +475,13 @@ pub fn banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]
             let mut acc = 0.0_f64;
             let col_jk_offset = ((j + k) % window) * window;
             for m in 1..=k_max_l {
-                let l_mj = factor.l_data.get(base_l + m).copied().unwrap_or(0.0);
+                let l_mj = factor.l_data[base_l + m];
                 let z_idx = if m >= k {
                     col_jk_offset + (m - k)
                 } else {
                     ((j + m) % window) * window + (k - m)
                 };
-                let z_mk = z_ring.get(z_idx).copied().unwrap_or(0.0);
+                let z_mk = z_ring[z_idx];
                 acc = l_mj.mul_add(z_mk, acc);
             }
             let z_jk = -acc * inv_l_jj;
@@ -471,17 +493,15 @@ pub fn banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]
                     ),
                 });
             }
-            if let Some(slot) = z_ring.get_mut(row_j_offset + k) {
-                *slot = z_jk;
-            }
+            z_ring[row_j_offset + k] = z_jk;
         }
 
         // Diagonal entry Z[j, j]:
         //   Z[j, j] = (1 / L[j, j]) * (1 / L[j, j] - sum_{m=1}^{k_max_l} L[j + m, j] * Z[j + m, j])
         let mut diag_acc = 0.0_f64;
         for m in 1..=k_max_l {
-            let l_mj = factor.l_data.get(base_l + m).copied().unwrap_or(0.0);
-            let z_mj = z_ring.get(row_j_offset + m).copied().unwrap_or(0.0);
+            let l_mj = factor.l_data[base_l + m];
+            let z_mj = z_ring[row_j_offset + m];
             diag_acc = l_mj.mul_add(z_mj, diag_acc);
         }
         let z_jj = (inv_l_jj - diag_acc) * inv_l_jj;
@@ -490,22 +510,14 @@ pub fn banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]
                 detail: format!("Takahashi recursion produced non-finite diagonal Z[{j}, {j}]"),
             });
         }
-        if let Some(slot) = z_ring.get_mut(row_j_offset) {
-            *slot = z_jj;
-        }
+        z_ring[row_j_offset] = z_jj;
 
-        // Accumulate tr(Z B) = sum_j Z[j, j] B[j, j] + 2 * sum_{j, k>=1} Z[j + k, j] B[j + k, j].
-        if let Some(&b_jj) = b_lower_bands.first().and_then(|d| d.get(j)) {
-            neumaier_add(&mut trace_sum, &mut trace_comp, z_jj * b_jj);
-        }
+        // For each validated band k, j < n - k. Count symmetric off-diagonals twice.
+        neumaier_add(&mut trace_sum, &mut trace_comp, z_jj * b_lower_bands[0][j]);
         let k_max_b = b_b.min(n - 1 - j);
         for k in 1..=k_max_b {
-            if let (Some(&z_jk), Some(&b_jk)) = (
-                z_ring.get(row_j_offset + k),
-                b_lower_bands.get(k).and_then(|band| band.get(j)),
-            ) {
-                neumaier_add(&mut trace_sum, &mut trace_comp, 2.0 * z_jk * b_jk);
-            }
+            let term = 2.0 * z_ring[row_j_offset + k] * b_lower_bands[k][j];
+            neumaier_add(&mut trace_sum, &mut trace_comp, term);
         }
     }
 
@@ -520,8 +532,11 @@ pub fn banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]
 
 #[cfg(test)]
 mod tests {
-    use super::{BandedCholesky, banded_spd_trace_ainv_b, solve_banded_spd};
-    use linearspan_core::{Error, l2_norm};
+    use super::{
+        BandedCholesky, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
+        solve_banded_spd,
+    };
+    use linearspan_core::{Error, Workspace, l2_norm};
 
     /// Construct dense symmetric matrix (row-major) from lower bands.
     fn bands_to_dense(lower_bands: &[&[f64]]) -> Vec<f64> {
@@ -737,6 +752,7 @@ mod tests {
     #[test]
     fn takahashi_trace_matches_explicit_dense_inverse_for_b1_b2_b3_b5() {
         let n = 22;
+        let mut ws = Workspace::new();
         for b_a in [1_usize, 2, 3, 5] {
             // Build strictly diagonally dominant SPD banded matrix A with bandwidth b_a
             let mut a_vecs: Vec<Vec<f64>> = Vec::with_capacity(b_a + 1);
@@ -806,6 +822,13 @@ mod tests {
                 }
 
                 let tr_takahashi = banded_spd_trace_ainv_b(&factor, &b_slices).unwrap();
+                let window = b_a.max(b_b) + 1;
+                let (scratch, _) = ws.try_alloc::<f64>(window * window).unwrap();
+                scratch.fill(f64::NAN);
+                let capacity = ws.capacity_bytes();
+                let tr_reused =
+                    banded_spd_trace_ainv_b_with_workspace(&factor, &b_slices, &mut ws).unwrap();
+                assert_eq!(tr_reused.to_bits(), tr_takahashi.to_bits());
                 let tol = 1e-11 * tr_exact.abs().max(1.0);
                 assert!(
                     (tr_takahashi - tr_exact).abs() <= tol,
@@ -815,10 +838,9 @@ mod tests {
                 // Verify LAPACK/SciPy padded B bands with trailing sentinels give identical trace.
                 let b_padded_vecs: Vec<Vec<f64>> = b_vecs
                     .iter()
-                    .enumerate()
-                    .map(|(k, v)| {
+                    .map(|v| {
                         let mut p = v.clone();
-                        p.resize(n, 123_456.0 + (k as f64));
+                        p.resize(n, f64::NAN);
                         p
                     })
                     .collect();
@@ -826,6 +848,11 @@ mod tests {
                     b_padded_vecs.iter().map(Vec::as_slice).collect();
                 let tr_padded = banded_spd_trace_ainv_b(&factor, &b_padded_slices).unwrap();
                 assert_eq!(tr_takahashi, tr_padded);
+                let tr_reused_padded =
+                    banded_spd_trace_ainv_b_with_workspace(&factor, &b_padded_slices, &mut ws)
+                        .unwrap();
+                assert_eq!(tr_reused_padded.to_bits(), tr_reused.to_bits());
+                assert_eq!(ws.capacity_bytes(), capacity);
             }
         }
 
@@ -843,6 +870,33 @@ mod tests {
         assert_eq!(one.solve(&[18.0]).unwrap(), vec![2.0]);
         assert!((one.log_det() - 9.0_f64.ln()).abs() <= 1e-14);
         assert!((banded_spd_trace_ainv_b(&one, &[&[3.0]]).unwrap() - (1.0 / 3.0)).abs() <= 1e-14);
+    }
+
+    #[test]
+    fn takahashi_validates_before_growth_and_reuses_workspace_after_overflow() {
+        let factor = BandedCholesky::factor(&[&[0.25, 0.25]]).unwrap();
+        let mut ws = Workspace::new();
+        assert!(matches!(
+            banded_spd_trace_ainv_b_with_workspace(&factor, &[&[1.0]], &mut ws),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            banded_spd_trace_ainv_b_with_workspace(
+                &factor,
+                &[&[1.0, 1.0], &[f64::INFINITY]],
+                &mut ws
+            ),
+            Err(Error::NonFiniteInput { index: 0, .. })
+        ));
+        assert_eq!(ws.capacity_bytes(), 0);
+        assert!(matches!(
+            banded_spd_trace_ainv_b_with_workspace(&factor, &[&[f64::MAX, 1.0]], &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(
+            banded_spd_trace_ainv_b_with_workspace(&factor, &[&[1.0, 2.0]], &mut ws).unwrap(),
+            12.0
+        );
     }
 
     #[test]

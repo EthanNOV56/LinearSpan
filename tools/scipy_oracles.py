@@ -94,6 +94,63 @@ def spectra():
         orthogonality=relative(z.T @ z, np.eye(n)),
     )
 
+    # Bases within repeated eigenspaces need not agree across implementations.
+    n = 128
+    for case in ("repeated", "clustered"):
+        a, w, q = read(n, n), read(n), read(n, n)
+        yield f"SymEig {case}", 1e-13, dict(
+            values=relative(w, la.eigvalsh(a)),
+            reconstruction=relative((q * w) @ q.T, a),
+            orthogonality_abs=la.norm(q.T @ q - np.eye(n), "fro"),
+        )
+        s, u, v = read(n), read(n, n), read(n, n)
+        yield f"ThinSvd {case}", 1e-13, dict(
+            values=relative(s, la.svdvals(a)),
+            reconstruction=relative((u * s) @ v.T, a),
+            U_abs=la.norm(u.T @ u - np.eye(n), "fro"),
+            V_abs=la.norm(v.T @ v - np.eye(n), "fro"),
+        )
+
+
+def matrix_equations():
+    for n in (2, 64):
+        a, q, x = read(n, n), read(n, n), read(n, n)
+        errors = dict(
+            solve=relative(x, la.solve_discrete_lyapunov(a, q)),
+            residual=relative(x - a @ x @ a.T, q),
+        )
+        if n == 64:
+            errors["bitwise_symmetry"] = float(not np.array_equal(x.view("u8"), x.T.view("u8")))
+        yield f"Discrete Lyapunov {n}", 1e-12, errors
+
+    for m, n in ((9, 5), (3, 4)):
+        a, b, c, x = read(m, m), read(n, n), read(m, n), read(m, n)
+        # vec(AXB) = (B^T ⊗ A) vec(X) for column-major vectorization.
+        op = np.eye(m * n) - np.kron(b.T, a)
+        ref = la.solve(op, c.ravel(order="F")).reshape((m, n), order="F")
+        yield f"Discrete Sylvester {m}x{n}", 1e-12, dict(
+            solve=relative(x, ref), residual=relative(x - a @ x @ b, c),
+        )
+
+    n, k = 17, 3
+    a, u, c, v, x = read(n, n), read(n, k), read(k, k), read(k, n), read(n, n)
+    updated = a + u @ c @ v
+    yield "Woodbury 17 rank 3", 1e-12, dict(
+        inverse=relative(x, la.solve(updated, np.eye(n))),
+        residual=relative(updated @ x, np.eye(n)),
+    )
+    b = read(5, k)
+    yield "Kronecker", 1e-13, dict(product=relative(read(k * 5, n * k), np.kron(v, b)))
+    yield "Khatri-Rao", 1e-13, dict(product=relative(read(n * 5, k), la.khatri_rao(u, b)))
+
+
+def read_symmetric_bands(n, width):
+    a = np.diag(read(n))
+    for k in range(1, width + 1):
+        lower = np.diag(read(n - k), -k)
+        a += lower + lower.T
+    return a
+
 
 def structured():
     n = 120
@@ -105,6 +162,14 @@ def structured():
         solve=relative(x, la.solveh_banded(bands, b, lower=True)),
         trace=relative(trace[0], np.trace(la.solveh_banded(bands, np.eye(n), lower=True))),
     )
+    n = 47
+    for width in (1, 2, 3, 5):
+        a = read_symmetric_bands(n, width)
+        b = read_symmetric_bands(n, width)
+        yield f"Takahashi width {width}", 1e-11, dict(
+            trace=relative(read(1)[0], np.trace(la.solve(a, b, assume_a="pos"))),
+        )
+
     n = 100
     a = csc_matrix(read(n * n).reshape(n, n))
     b = read(n)
@@ -117,9 +182,9 @@ def structured():
 def main():
     np.seterr(over="raise", invalid="raise", divide="raise")
     print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
-    print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Relative errors")
+    print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Errors (relative unless marked _abs)")
     passed = total = 0
-    for suite in (dense, spectra, structured):
+    for suite in (dense, spectra, matrix_equations, structured):
         for name, tol, errors in suite():
             ok = all(np.isfinite(e) and e <= tol for e in errors.values())
             details = ", ".join(f"{key}={e:.2e}" for key, e in errors.items())

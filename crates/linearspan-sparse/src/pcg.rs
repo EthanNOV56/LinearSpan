@@ -2,7 +2,7 @@
 //! sparse CSC linear systems.
 
 use linearspan_blas::dot;
-use linearspan_core::{Error, Result, exact_pow2_scale, l2_norm};
+use linearspan_core::{Error, Result, Workspace, exact_pow2_scale, l2_norm};
 
 use crate::csc::{CscMat, CscView};
 use crate::spmv::spmv_csc_into;
@@ -13,66 +13,79 @@ const EXTREME_LO: f64 = 1e-100;
 const POW2_1000: f64 = f64::from_bits(((1023 + 1000) as u64) << 52);
 const POW2_NEG_1000: f64 = f64::from_bits(((1023 - 1000) as u64) << 52);
 
-/// Reusable scratch buffers for zero-allocation Jacobi-PCG iterations.
-///
-/// Pre-sizing with [`PcgScratch::try_with_capacity`] or reusing the same instance across
-/// repeated [`solve_spd_cg_into`] calls eliminates heap allocations inside hot loops.
-#[derive(Debug, Clone, Default)]
-pub struct PcgScratch {
-    inv_diag: Vec<f64>,
-    r: Vec<f64>,
-    z: Vec<f64>,
-    p: Vec<f64>,
-    ap: Vec<f64>,
+// Compare the norms in a common scale. A subnormal tolerance product can
+// round *up* to the smallest residual and turn a miss into a false success.
+fn within_tolerance(residual: f64, rhs: f64, tol: f64) -> bool {
+    let limit = tol * rhs;
+    if limit < f64::MIN_POSITIVE {
+        const UP: f64 = f64::from_bits((1023 + 512) << 52);
+        // The scaled RHS norm is between 2^-74 and 1e110. Both sides of
+        // this comparison are normal unless the residual is exactly zero.
+        residual * UP <= tol * (rhs * UP)
+    } else {
+        residual <= limit
+    }
 }
 
-impl PcgScratch {
-    /// Create an empty scratch workspace.
-    #[inline]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            inv_diag: Vec::new(),
-            r: Vec::new(),
-            z: Vec::new(),
-            p: Vec::new(),
-            ap: Vec::new(),
+// A converged iterate can round to a different value when it is stored
+// in the caller's units. Verify that rounded vector in the scaled system
+// so even a residual below the smallest subnormal remains observable.
+fn restore_solution(
+    a: CscView<'_, f64>,
+    b: &[f64],
+    x: &mut [f64],
+    scale: f64,
+    tol: f64,
+    roundtrip: &mut [f64],
+    residual: &mut [f64],
+) -> Result<()> {
+    if scale == 1.0 {
+        return Ok(());
+    }
+    let inv_scale = 1.0 / scale;
+    let mut rounded = false;
+    for (xi, saved) in x.iter_mut().zip(roundtrip.iter_mut()) {
+        let value = *xi * scale;
+        if !value.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: "PCG solution overflowed during final unscaling".to_owned(),
+            });
+        }
+        *saved = value * inv_scale;
+        rounded |= *saved != *xi;
+        *xi = value;
+    }
+    if rounded {
+        spmv_csc_into(a, roundtrip, residual)?;
+        for ((bi, ri), &original) in roundtrip.iter_mut().zip(residual.iter_mut()).zip(b) {
+            *bi = original * inv_scale;
+            *ri = *bi - *ri;
+        }
+        let actual = l2_norm(residual);
+        if !actual.is_finite() || !within_tolerance(actual, l2_norm(roundtrip), tol) {
+            return Err(Error::NumericalInstability {
+                detail: "PCG solution lost accuracy when rounded to the original scale".to_owned(),
+            });
         }
     }
+    Ok(())
+}
 
-    /// Create a scratch workspace pre-allocated for linear systems of dimension `n`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::AllocationFailed`] if any buffer cannot hold `n` elements.
-    pub fn try_with_capacity(n: usize) -> Result<Self> {
-        let mut scratch = Self::new();
-        scratch.reserve(n)?;
-        Ok(scratch)
-    }
-
-    fn reserve(&mut self, n: usize) -> Result<()> {
-        for buf in [
-            &mut self.inv_diag,
-            &mut self.r,
-            &mut self.z,
-            &mut self.p,
-            &mut self.ap,
-        ] {
-            crate::reserve_len(buf, n)?;
-        }
-        Ok(())
-    }
-
-    fn prepare(&mut self, n: usize) -> Result<()> {
-        self.reserve(n)?;
-        self.inv_diag.resize(n, 0.0);
-        self.r.resize(n, 0.0);
-        self.z.resize(n, 0.0);
-        self.p.resize(n, 0.0);
-        self.ap.resize(n, 0.0);
-        Ok(())
-    }
+/// Return the 64-byte aligned [`Workspace`] budget for [`solve_spd_cg_into`]
+/// on an `n`-row system. StatOxide can reserve this space once for a batch of
+/// sparse regressions. The five vectors occupy independent aligned slices.
+///
+/// # Errors
+///
+/// Returns [`Error::AllocationFailed`] if the budget cannot fit in one allocation.
+pub fn pcg_workspace_bytes(n: usize) -> Result<usize> {
+    Workspace::bytes_for::<f64>(n)?
+        .checked_mul(5)
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })
 }
 
 fn validate_system(a: CscView<'_, f64>, b: &[f64]) -> Result<()> {
@@ -102,7 +115,7 @@ fn validate_system(a: CscView<'_, f64>, b: &[f64]) -> Result<()> {
 /// with the converged solution.
 ///
 /// Performs strictly zero heap allocations inside the CG iteration loop (and zero allocations
-/// overall once `scratch` has capacity `>= b.len()`).
+/// overall once `scratch` holds [`pcg_workspace_bytes`] for `b.len()` rows).
 ///
 /// Returns the number of CG iterations executed upon achieving true relative residual
 /// `||b - A x||_2 <= tol * ||b||_2`.
@@ -117,7 +130,8 @@ fn validate_system(a: CscView<'_, f64>, b: &[f64]) -> Result<()> {
 /// - [`Error::NotPositiveDefinite`] if any diagonal entry is `<= 0.0` (or missing) or if
 ///   non-positive curvature `p^T A p <= 0.0` is observed,
 /// - [`Error::ConvergenceFailure`] if `max_iter` iterations elapse without reaching tolerance, or
-/// - [`Error::NumericalInstability`] if intermediate values overflow or underflow to non-finite.
+/// - [`Error::NumericalInstability`] if scaling loses input bits, an intermediate
+///   overflows, or rounding the solution back to caller units violates the tolerance.
 ///
 /// Upfront validation errors (dimensions, `tol`, finiteness, and diagonal positivity) leave `x`
 /// unmodified. On any `Err` returned after scaling or CG iteration begins, the contents of `x`
@@ -128,7 +142,7 @@ pub fn solve_spd_cg_into(
     x: &mut [f64],
     tol: f64,
     max_iter: usize,
-    scratch: &mut PcgScratch,
+    scratch: &mut Workspace,
 ) -> Result<usize> {
     validate_system(a, b)?;
     let n = a.nrows();
@@ -151,12 +165,12 @@ pub fn solve_spd_cg_into(
         return Ok(0);
     }
 
-    scratch.prepare(n)?;
-    let inv_diag = &mut scratch.inv_diag[..n];
-    let r = &mut scratch.r[..n];
-    let z = &mut scratch.z[..n];
-    let p = &mut scratch.p[..n];
-    let ap = &mut scratch.ap[..n];
+    let frame = scratch.try_scope(pcg_workspace_bytes(n)?)?;
+    let (inv_diag, frame) = frame.try_alloc::<f64>(n)?;
+    let (r, frame) = frame.try_alloc::<f64>(n)?;
+    let (z, frame) = frame.try_alloc::<f64>(n)?;
+    let (p, frame) = frame.try_alloc::<f64>(n)?;
+    let (ap, _) = frame.try_alloc::<f64>(n)?;
 
     // Extract Jacobi preconditioner M^{-1} = diag(A)^{-1} and validate positive diagonal.
     for (j, slot) in inv_diag.iter_mut().enumerate() {
@@ -176,72 +190,61 @@ pub fn solve_spd_cg_into(
         *slot = inv;
     }
 
-    let b_norm = l2_norm(b);
-    if !b_norm.is_finite() {
-        return Err(Error::NumericalInstability {
-            detail: "PCG right-hand side norm is non-finite".to_owned(),
-        });
-    }
-    if b_norm == 0.0 {
+    let max_b = b.iter().fold(0.0_f64, |m, bi| m.max(bi.abs()));
+    if max_b == 0.0 {
         x.fill(0.0);
         return Ok(0);
     }
 
-    // Power-of-two scaling prevents dot-product overflow/underflow on extreme-scale RHS vectors
-    // while introducing 0 ULP rounding distortion.
-    let (scale, inv_scale) = if !(EXTREME_LO..=EXTREME_HI).contains(&b_norm) {
-        let s = exact_pow2_scale(b_norm).clamp(POW2_NEG_1000, POW2_1000);
+    // Scale before taking the norm. Even when all entries are finite, the
+    // unscaled norm may overflow or round to a single subnormal quantum.
+    let (scale, inv_scale) = if !(EXTREME_LO..=EXTREME_HI).contains(&max_b) {
+        let s = exact_pow2_scale(max_b).clamp(POW2_NEG_1000, POW2_1000);
         (s, 1.0 / s)
     } else {
         (1.0, 1.0)
     };
 
+    for (ri, &bi) in r.iter_mut().zip(b) {
+        *ri = bi * inv_scale;
+        if scale > 1.0 && *ri * scale != bi {
+            return Err(Error::NumericalInstability {
+                detail: "PCG right-hand side cannot be scaled without losing bits".to_owned(),
+            });
+        }
+    }
+    let b_norm_scaled = l2_norm(r);
     let mut x_is_zero = true;
     for xi in x.iter_mut() {
         if *xi != 0.0 {
             x_is_zero = false;
             if scale != 1.0 {
+                let original = *xi;
                 *xi *= inv_scale;
-                if !xi.is_finite() {
+                if !xi.is_finite() || *xi * scale != original {
                     return Err(Error::NumericalInstability {
-                        detail: "PCG initial guess overflowed during RHS scaling".to_owned(),
+                        detail: "PCG initial guess cannot be scaled exactly".to_owned(),
                     });
                 }
             }
         }
     }
 
-    let b_norm_scaled = b_norm * inv_scale;
-    let tol_abs = tol * b_norm_scaled;
-
-    if x_is_zero {
-        for (ri, &bi) in r.iter_mut().zip(b.iter()) {
-            *ri = bi * inv_scale;
-        }
-    } else {
+    if !x_is_zero {
         spmv_csc_into(a, x, ap)?;
-        for ((ri, &bi), &api) in r.iter_mut().zip(b.iter()).zip(ap.iter()) {
-            *ri = bi * inv_scale - api;
+        for (ri, &api) in r.iter_mut().zip(ap.iter()) {
+            *ri -= api;
         }
     }
 
-    let mut r_norm = l2_norm(r);
+    let mut r_norm = if x_is_zero { b_norm_scaled } else { l2_norm(r) };
     if !r_norm.is_finite() {
         return Err(Error::NumericalInstability {
             detail: "PCG initial residual norm is non-finite".to_owned(),
         });
     }
-    if r_norm <= tol_abs {
-        if scale != 1.0 {
-            for xi in x.iter_mut() {
-                *xi *= scale;
-                if !xi.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "PCG initial guess overflowed during final unscaling".to_owned(),
-                    });
-                }
-            }
-        }
+    if within_tolerance(r_norm, b_norm_scaled, tol) {
+        restore_solution(a, b, x, scale, tol, z, ap)?;
         return Ok(0);
     }
 
@@ -290,7 +293,7 @@ pub fn solve_spd_cg_into(
             });
         }
 
-        if r_norm <= tol_abs {
+        if within_tolerance(r_norm, b_norm_scaled, tol) {
             // Verify true residual `b - A x` to guard against recursive residual drift.
             spmv_csc_into(a, x, ap)?;
             for ((ri, &bi), &api) in r.iter_mut().zip(b.iter()).zip(ap.iter()) {
@@ -302,17 +305,8 @@ pub fn solve_spd_cg_into(
                     detail: format!("PCG true residual norm became non-finite at iteration {iter}"),
                 });
             }
-            if r_norm <= tol_abs {
-                if scale != 1.0 {
-                    for xi in x.iter_mut() {
-                        *xi *= scale;
-                        if !xi.is_finite() {
-                            return Err(Error::NumericalInstability {
-                                detail: "PCG solution overflowed during final unscaling".to_owned(),
-                            });
-                        }
-                    }
-                }
+            if within_tolerance(r_norm, b_norm_scaled, tol) {
+                restore_solution(a, b, x, scale, tol, z, ap)?;
                 return Ok(iter);
             }
 
@@ -378,12 +372,12 @@ impl CscMat {
     pub fn solve_spd_cg(&self, b: &[f64], tol: f64, max_iter: usize) -> Result<Vec<f64>> {
         validate_system(self.as_view(), b)?;
         let mut x = crate::filled_vec(self.nrows(), 0.0_f64)?;
-        let mut scratch = PcgScratch::new();
+        let mut scratch = Workspace::new();
         let _ = self.solve_spd_cg_into(b, &mut x, tol, max_iter, &mut scratch)?;
         Ok(x)
     }
 
-    /// Solve `self * x = b` into a caller-supplied buffer `x` using reusable [`PcgScratch`].
+    /// Solve `self * x = b` into a caller-supplied buffer `x` using reusable [`Workspace`].
     ///
     /// Store both triangles of the symmetric matrix, even if you also use sparse Cholesky.
     /// Uses `x` as the initial guess (zero-fill for a cold start) and returns the number
@@ -399,7 +393,7 @@ impl CscMat {
         x: &mut [f64],
         tol: f64,
         max_iter: usize,
-        scratch: &mut PcgScratch,
+        scratch: &mut Workspace,
     ) -> Result<usize> {
         solve_spd_cg_into(self.as_view(), b, x, tol, max_iter, scratch)
     }
@@ -407,10 +401,10 @@ impl CscMat {
 
 #[cfg(test)]
 mod tests {
-    use super::PcgScratch;
+    use super::pcg_workspace_bytes;
     use crate::csc::CscMat;
     use crate::spmv::spmv_csc;
-    use linearspan_core::{Error, l2_norm};
+    use linearspan_core::{Error, Workspace, l2_norm};
 
     fn tridiag_spd(n: usize, diag: f64, off: f64) -> CscMat {
         let mut triplets = Vec::with_capacity(3 * n);
@@ -473,26 +467,25 @@ mod tests {
         let x_true: Vec<f64> = (0..20).map(|i| (i as f64) * 0.25 - 2.0).collect();
         let b = spmv_csc(a.as_view(), &x_true).unwrap();
 
-        let mut scratch = PcgScratch::try_with_capacity(20).unwrap();
+        let bytes = pcg_workspace_bytes(20).unwrap();
+        assert_eq!(bytes, 5 * 192);
+        assert_eq!(pcg_workspace_bytes(0), Ok(0));
+        let mut scratch = Workspace::with_capacity_bytes(bytes).unwrap();
+        // Simulate another solver leaving data in the same arena.
+        scratch
+            .scope()
+            .try_alloc::<f64>(bytes / 8)
+            .unwrap()
+            .0
+            .fill(f64::NAN);
         let mut x = vec![0.0; 20];
         let iters_cold = a
             .solve_spd_cg_into(&b, &mut x, 1e-13, 200, &mut scratch)
             .unwrap();
         assert!(iters_cold > 0);
-        let ptrs_before = (
-            scratch.inv_diag.as_ptr(),
-            scratch.r.as_ptr(),
-            scratch.z.as_ptr(),
-            scratch.p.as_ptr(),
-            scratch.ap.as_ptr(),
-        );
-        let caps_before = (
-            scratch.inv_diag.capacity(),
-            scratch.r.capacity(),
-            scratch.z.capacity(),
-            scratch.p.capacity(),
-            scratch.ap.capacity(),
-        );
+        let ptr = scratch.scope().try_alloc::<f64>(20).unwrap().0.as_ptr();
+        assert_eq!(ptr.align_offset(64), 0);
+        assert_eq!(scratch.capacity_bytes(), bytes);
 
         // Second cold solve on warm scratch must not reallocate any scratch buffer.
         x.fill(0.0);
@@ -500,25 +493,10 @@ mod tests {
             .solve_spd_cg_into(&b, &mut x, 1e-13, 200, &mut scratch)
             .unwrap();
         assert_eq!(iters_repeat, iters_cold);
+        assert_eq!(scratch.capacity_bytes(), bytes);
         assert_eq!(
-            (
-                scratch.inv_diag.as_ptr(),
-                scratch.r.as_ptr(),
-                scratch.z.as_ptr(),
-                scratch.p.as_ptr(),
-                scratch.ap.as_ptr(),
-            ),
-            ptrs_before
-        );
-        assert_eq!(
-            (
-                scratch.inv_diag.capacity(),
-                scratch.r.capacity(),
-                scratch.z.capacity(),
-                scratch.p.capacity(),
-                scratch.ap.capacity(),
-            ),
-            caps_before
+            scratch.scope().try_alloc::<f64>(20).unwrap().0.as_ptr(),
+            ptr
         );
 
         // Warm-starting from converged solution must finish in 0 iterations.
@@ -534,6 +512,61 @@ mod tests {
             .unwrap();
         assert_eq!(iters_zero, 0);
         assert!(x.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn pcg_certifies_the_stored_subnormal_solution() {
+        let a = CscMat::from_triplets(1, 1, &[(0, 0, 2.0)]).unwrap();
+        let mut scratch = Workspace::new();
+        for bits in [1, 3, 5] {
+            let b = [f64::from_bits(bits)];
+            let mut x = [0.0];
+            assert!(matches!(
+                a.solve_spd_cg_into(&b, &mut x, 1e-12, 2, &mut scratch),
+                Err(Error::NumericalInstability { .. })
+            ));
+        }
+        let exact = [f64::from_bits(2)];
+        let mut x = [0.0];
+        assert_eq!(
+            a.solve_spd_cg_into(&exact, &mut x, 1e-12, 2, &mut scratch),
+            Ok(1)
+        );
+        assert_eq!(x[0].to_bits(), 1);
+        assert_eq!(
+            a.solve_spd_cg_into(&exact, &mut x, 1e-12, 0, &mut scratch),
+            Ok(0)
+        );
+
+        // A rounded nonzero result is still usable if it meets the requested tolerance.
+        let b = [f64::from_bits(3)];
+        let rounded = a.solve_spd_cg(&b, 0.34, 2).unwrap();
+        assert_eq!(rounded[0].to_bits(), 2);
+        assert!(matches!(
+            a.solve_spd_cg(&b, 0.33, 2),
+            Err(Error::NumericalInstability { .. })
+        ));
+        // Multiplying by 0.75 would round the threshold up to one quantum.
+        let quantum = f64::from_bits(1);
+        assert!(!super::within_tolerance(quantum, 0.75, quantum));
+        assert!(super::within_tolerance(quantum, 1.0, quantum));
+    }
+
+    #[test]
+    fn pcg_scales_before_measuring_the_norm_and_checks_mixed_scales() {
+        let a = CscMat::from_triplets(2, 2, &[(0, 0, 1.0), (1, 1, 1.0)]).unwrap();
+        let b = [f64::MAX, -f64::MAX];
+        assert_eq!(a.solve_spd_cg(&b, 1e-12, 2).unwrap(), b);
+        let tiny = f64::from_bits(1);
+        assert!(matches!(
+            a.solve_spd_cg(&[f64::MAX, tiny], 1e-12, 2),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let mut scratch = Workspace::new();
+        assert!(matches!(
+            a.solve_spd_cg_into(&b, &mut [tiny, 0.0], 1e-12, 2, &mut scratch),
+            Err(Error::NumericalInstability { .. })
+        ));
     }
 
     #[test]

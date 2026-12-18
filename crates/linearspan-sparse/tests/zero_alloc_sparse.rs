@@ -14,10 +14,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use linearspan_core::{MatMut, MatRef};
+use linearspan_core::{MatMut, MatRef, Workspace};
 use linearspan_sparse::{
-    BandedCholesky, CscMat, CsrMat, PcgScratch, SparseCholesky, solve_spd_cg_into, spmm_csr_into,
-    spmm_csr_view_into, spmv_csc_into, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
+    BandedCholesky, CscMat, CsrMat, SparseCholesky, banded_spd_trace_ainv_b_with_workspace,
+    pcg_workspace_bytes, solve_spd_cg_into, spmm_csr_into, spmm_csr_view_into, spmv_csc_into,
+    spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
 };
 
 struct CountingAllocator;
@@ -147,7 +148,8 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
     let mut out = vec![0.0_f64; n];
     let mut work = vec![0.0_f64; n];
     let mut x = vec![0.0_f64; n];
-    let mut pcg_scratch = PcgScratch::try_with_capacity(n).map_err(|e| e.to_string())?;
+    let bytes = pcg_workspace_bytes(n).map_err(|e| e.to_string())?;
+    let mut scratch = Workspace::with_capacity_bytes(bytes).map_err(|e| e.to_string())?;
 
     let b_ncols = 4;
     let b_dense: Vec<f64> = (0..(n * b_ncols))
@@ -170,7 +172,7 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
     sparse_chol_extreme
         .solve_into(&rhs_extreme, &mut out, &mut work)
         .map_err(|e| e.to_string())?;
-    let _ = solve_spd_cg_into(csc.as_view(), &rhs, &mut x, 1e-12, 500, &mut pcg_scratch)
+    let _ = solve_spd_cg_into(csc.as_view(), &rhs, &mut x, 1e-12, 500, &mut scratch)
         .map_err(|e| e.to_string())?;
     spmv_csc_into(csc.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
     spmv_t_csc_into(csc.as_view(), &rhs, &mut out).map_err(|e| e.to_string())?;
@@ -201,11 +203,22 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
     check_zero_allocs("SparseCholesky::solve_into", alloc_count())?;
 
     reset_alloc_count();
+    for _ in 0..8 {
+        // A and B are identical, so the trace equals the number of rows.
+        let trace = banded_spd_trace_ainv_b_with_workspace(&banded, &[&d0, &d1, &d2], &mut scratch)
+            .map_err(|e| e.to_string())?;
+        if (trace - n as f64).abs() > 1e-10 {
+            return Err(format!("unexpected trace {trace}"));
+        }
+    }
+    check_zero_allocs("banded_spd_trace_ainv_b_with_workspace", alloc_count())?;
+
+    reset_alloc_count();
     let mut total_free_iters = 0_usize;
     for _ in 0..5 {
         x.fill(0.0);
         total_free_iters +=
-            solve_spd_cg_into(csc.as_view(), &rhs, &mut x, 1e-12, 500, &mut pcg_scratch)
+            solve_spd_cg_into(csc.as_view(), &rhs, &mut x, 1e-12, 500, &mut scratch)
                 .map_err(|e| e.to_string())?;
     }
     check_zero_allocs("solve_spd_cg_into", alloc_count())?;
@@ -218,7 +231,7 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
     for _ in 0..5 {
         x.fill(0.0);
         total_method_iters += csc
-            .solve_spd_cg_into(&rhs, &mut x, 1e-12, 500, &mut pcg_scratch)
+            .solve_spd_cg_into(&rhs, &mut x, 1e-12, 500, &mut scratch)
             .map_err(|e| e.to_string())?;
     }
     check_zero_allocs("CscMat::solve_spd_cg_into", alloc_count())?;

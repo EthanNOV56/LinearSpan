@@ -147,6 +147,7 @@ pub use linearspan_dense::{
 
 #[cfg(feature = "sparse")]
 pub use linearspan_sparse::{
-    AmdOrder, BandedCholesky, CscMat, CscView, CsrMat, CsrView, PcgScratch, SparseCholesky,
-    amd_order, amd_order_csc, banded_spd_trace_ainv_b, solve_banded_spd, solve_spd_cg_into,
+    AmdOrder, BandedCholesky, CscMat, CscView, CsrMat, CsrView, SparseCholesky, amd_order,
+    amd_order_csc, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
+    pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into,
 };
