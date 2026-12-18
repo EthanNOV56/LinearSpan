@@ -1,0 +1,90 @@
+suite	regime	threads_requested	workload	side	role	baseline
+both	1	1	Cholesky in-place 8x8 (reuse)	paired	required	faer
+both	1	1	Cholesky factor 8x8 (owned)	paired	required	faer
+both	1	1	GEMM 8x8 (reuse)	paired	required	faer
+both	1	1	SYRK 8x8 (reuse, full sym)	paired	required	faer
+both	1	1	Cholesky in-place 16x16 (reuse)	paired	required	faer
+both	1	1	Cholesky factor 16x16 (owned)	paired	required	faer
+both	1	1	GEMM 16x16 (reuse)	paired	required	faer
+both	1	1	SYRK 16x16 (reuse, full sym)	paired	required	faer
+both	1	1	Cholesky in-place 32x32 (reuse)	paired	required	faer
+both	1	1	Cholesky factor 32x32 (owned)	paired	required	faer
+both	1	1	GEMM 32x32 (reuse)	paired	required	faer
+both	1	1	SYRK 32x32 (reuse, full sym)	paired	required	faer
+both	1	1	SmallQr factor+solve 20x5 (reuse)	paired	required	faer
+both	1	1	SmallQr factor+solve 20x5 (owned)	paired	required	faer
+both	1	1	SmallQr factor+solve 32x16 (reuse)	paired	required	faer
+both	1	1	SmallQr factor+solve 32x16 (owned)	paired	required	faer
+full	2	1	gram_xtx 50kx20 (Seq)	paired	required	faer
+full	2	1	gram_xtwx 50kx20 fused (Seq)	paired	required	faer
+full	2	1	ColPivQr 50kx20 vs faer cpqr (Seq)	paired	required	faer
+full	2	1	SYRK 252x1000 row-major (Seq)	paired	required	faer
+full	2	1	Unpivoted QR 50kx20 (Seq)	baseline	observation	faer
+full	3	1	GEMM N=128	paired	required	faer
+full	3	1	Cholesky N=128	paired	required	faer
+full	3	1	LU N=128	paired	required	faer
+full	3	1	SymEig N=128	paired	required	faer
+full	3	1	ThinSvd N=128	paired	required	faer
+full	3	1	ColPivQr N=128 vs faer cpqr	paired	required	faer
+full	3	1	Unpivoted QR N=128	baseline	observation	faer
+full	3	1	GEMM N=256	paired	required	faer
+full	3	1	Cholesky N=256	paired	required	faer
+full	3	1	LU N=256	paired	required	faer
+full	3	1	SymEig N=256	paired	required	faer
+full	3	1	ThinSvd N=256	paired	required	faer
+full	3	1	ColPivQr N=256 vs faer cpqr	paired	required	faer
+full	3	1	Unpivoted QR N=256	baseline	observation	faer
+full	3	1	GEMM N=512	paired	required	faer
+full	3	1	Cholesky N=512	paired	required	faer
+full	3	1	LU N=512	paired	required	faer
+full	3	1	SymEig N=512	paired	required	faer
+full	3	1	ThinSvd N=512	paired	required	faer
+full	3	1	ColPivQr N=512 vs faer cpqr	paired	required	faer
+full	3	1	Unpivoted QR N=512	baseline	observation	faer
+full	3	1	GEMM N=1024	paired	required	faer
+full	3	1	Cholesky N=1024	paired	required	faer
+full	3	1	LU N=1024	paired	required	faer
+full	3	1	SymEig N=1024	paired	required	faer
+full	3	1	ThinSvd N=1024	paired	required	faer
+full	3	1	ColPivQr N=1024 vs faer cpqr	paired	required	faer
+full	3	1	Unpivoted QR N=1024	baseline	observation	faer
+full	2	4	gram_xtx 50kx20 (4T requested)	paired	required	faer
+full	2	4	gram_xtwx 50kx20 fused (4T requested)	paired	required	faer
+full	2	4	ColPivQr 50kx20 vs faer cpqr (4T requested)	paired	required	faer
+full	2	4	SYRK 252x1000 row-major (4T requested)	paired	required	faer
+full	2	4	Unpivoted QR 50kx20 (4T requested)	baseline	observation	faer
+full	3	4	GEMM N=128	paired	required	faer
+full	3	4	Cholesky N=128	paired	required	faer
+full	3	4	LU N=128	paired	required	faer
+full	3	4	SymEig N=128	paired	required	faer
+full	3	4	ThinSvd N=128	paired	required	faer
+full	3	4	ColPivQr N=128 vs faer cpqr	paired	required	faer
+full	3	4	Unpivoted QR N=128	baseline	observation	faer
+full	3	4	GEMM N=256	paired	required	faer
+full	3	4	Cholesky N=256	paired	required	faer
+full	3	4	LU N=256	paired	required	faer
+full	3	4	SymEig N=256	paired	required	faer
+full	3	4	ThinSvd N=256	paired	required	faer
+full	3	4	ColPivQr N=256 vs faer cpqr	paired	required	faer
+full	3	4	Unpivoted QR N=256	baseline	observation	faer
+full	3	4	GEMM N=512	paired	required	faer
+full	3	4	Cholesky N=512	paired	required	faer
+full	3	4	LU N=512	paired	required	faer
+full	3	4	SymEig N=512	paired	required	faer
+full	3	4	ThinSvd N=512	paired	required	faer
+full	3	4	ColPivQr N=512 vs faer cpqr	paired	required	faer
+full	3	4	Unpivoted QR N=512	baseline	observation	faer
+full	3	4	GEMM N=1024	paired	required	faer
+full	3	4	Cholesky N=1024	paired	required	faer
+full	3	4	LU N=1024	paired	required	faer
+full	3	4	SymEig N=1024	paired	required	faer
+full	3	4	ThinSvd N=1024	paired	required	faer
+full	3	4	ColPivQr N=1024 vs faer cpqr	paired	required	faer
+full	3	4	Unpivoted QR N=1024	baseline	observation	faer
+full	4	1	HP n=100k b=2 BandedChol+solve	ls	required	-
+full	4	1	HP n=100k CSC SparseChol+solve	baseline	observation	faer
+full	4	1	HP n=100k b=2 Takahashi trace(A^-1) (reuse)	ls	required	-
+full	4	1	2D Grid 50x50 AMD ordering only	ls	required	-
+full	4	1	2D Grid 50x50 SparseChol+solve	paired	required	faer
+full	4	1	2D Grid 50x50 SparseChol solve only	paired	required	faer
+full	4	1	2D Grid 50x50 Jacobi-PCG	ls	required	-

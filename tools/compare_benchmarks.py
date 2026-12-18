@@ -1,27 +1,59 @@
-"""Compare repeated --bench-tsv or --bench-small-tsv runs.
+"""Compare repeated --bench-tsv or --bench-small-tsv runs against a case list.
 
-Each ratio uses the two medians from the same run. A workload passes only
-when every ratio exceeds one. One-sided observations have no ratio or vote.
-Exit codes: 0 all paired workloads pass, 1 performance misses, 2 invalid input.
+Each required pair must exceed 1 in every run. Observations never vote.
+Exit 0 means the selected timing checks passed, 1 means a miss or a required
+one-sided case in strict mode, and 2 means invalid or incomplete input.
+This tool cannot certify the release, numerical accuracy or independent runs.
 """
 
 import argparse
-from collections import Counter
 import csv
+from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 from statistics import median
+import sys
 
+MANIFEST = Path(__file__).with_name("benchmark_cases.tsv")
+CASE_HEADER = "suite regime threads_requested workload side role baseline".split()
 HEADER = ("suite regime threads_requested workload comparable ls_median_ns "
           "ls_min_ns faer_median_ns faer_min_ns").split()
-# Also detect truncation of the first run, even if every file ends early.
-SMALL = {("1", "1", "paired"): 16}
-FULL = {
-    **SMALL,
-    **{("2", t, side): n for t in ("1", "4") for side, n in (("paired", 4), ("faer", 1))},
-    **{("3", t, side): n for t in ("1", "4") for side, n in (("paired", 24), ("faer", 4))},
-    ("4", "1", "paired"): 2, ("4", "1", "ls"): 4, ("4", "1", "faer"): 1,
-}
+VERSIONED_HEADER = HEADER[:7] + (
+    "baseline_median_ns baseline_min_ns baseline role baseline_version validation"
+).split()
+
+
+@dataclass(frozen=True)
+class Measurement:
+    side: str
+    role: str
+    version: str | None
+    ratio: float | None
+
+
+def read_manifest(path):
+    cases = {"small": {}, "full": {}}
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.reader(stream, delimiter="\t", strict=True)
+        if next(reader, None) != CASE_HEADER:
+            raise ValueError(f"{path}: incorrect manifest header")
+        for row in reader:
+            where = f"{path}:{reader.line_num}"
+            if len(row) != len(CASE_HEADER) or any(not cell.strip() for cell in row):
+                raise ValueError(f"{where}: incomplete case")
+            suite, regime, threads, name, side, role, baseline = row
+            if (suite not in ("small", "full", "both")
+                    or side not in ("paired", "ls", "baseline")
+                    or (side == "ls") != (baseline == "-")
+                    or role not in ("required", "observation")):
+                raise ValueError(f"{where}: invalid suite, side, role or baseline")
+            key = regime, threads, name, baseline
+            for target in cases.values() if suite == "both" else (cases[suite],):
+                if key in target:
+                    raise ValueError(f"{where}: duplicate case {key}")
+                target[key] = side, role
+    return cases
 
 
 def timing(mid, low):
@@ -33,73 +65,129 @@ def timing(mid, low):
     return mid
 
 
-def read_run(path):
+def parse_row(row, versioned, expected, versions):
+    regime, threads, name, comparable, *values = row
+    ls, baseline_time = timing(*values[:2]), timing(*values[2:4])
+    if ls is None and baseline_time is None:
+        raise ValueError("both timings missing")
+    side = "baseline" if ls is None else "ls" if baseline_time is None else "paired"
+    if comparable != str(side == "paired").lower():
+        raise ValueError("comparable flag conflicts with timings")
+    if versioned:
+        baseline, role, version, validation = values[4:]
+        if validation != "pass":
+            raise ValueError(f"{name}: validation did not pass")
+        if not version.strip() or (version == "-") != (side == "ls"):
+            raise ValueError(f"{name}: missing or invalid baseline version")
+        if versions.setdefault(baseline, version) != version:
+            raise ValueError(f"{name}: mixed versions for {baseline}")
+    else:
+        # Historical PCG labels contain an outcome, not part of the case ID.
+        name = re.sub(r"^(2D Grid 50x50 Jacobi-PCG) \([1-9][0-9]* it\)\Z", r"\1", name)
+        baseline = "-" if side == "ls" else "faer"
+        version = None
+
+    key = regime, threads, name, baseline
+    if key not in expected:
+        raise ValueError(f"unexpected workload or baseline {key}")
+    expected_side, expected_role = expected[key]
+    if side != expected_side or (versioned and role != expected_role):
+        raise ValueError(f"{key}: expected {expected_side} {expected_role}")
+    ratio = baseline_time / ls if side == "paired" and expected_role == "required" else None
+    if ratio is not None and not (ratio > 0 and math.isfinite(ratio)):
+        raise ValueError("invalid timing ratio")
+    return key, Measurement(side, expected_role, version, ratio)
+
+
+def read_run(path, cases):
     rows = {}
-    counts = Counter()
+    versions = {}
+    suite = None
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter="\t", strict=True)
-        if next(reader, None) != HEADER:
+        header = next(reader, None)
+        if header not in (HEADER, VERSIONED_HEADER):
             raise ValueError(f"{path}: empty file or incorrect TSV header")
         for row in reader:
             try:
-                suite, regime, threads, name, comparable, *values = row
-                if len(values) != 4 or not name.strip():
-                    raise ValueError("missing workload or wrong column count")
-                ls, faer = timing(*values[:2]), timing(*values[2:])
-                if ls is None and faer is None:
-                    raise ValueError("both timings missing")
-                side = "faer" if ls is None else "ls" if faer is None else "paired"
-                if comparable != str(side == "paired").lower():
-                    raise ValueError("comparable flag conflicts with timings")
-                key = suite, regime, threads, name
+                if len(row) != len(header):
+                    raise ValueError("wrong column count")
+                if row[0] not in cases or (suite is not None and suite != row[0]):
+                    raise ValueError("mixed or unknown suites")
+                suite = row[0]
+                key, measurement = parse_row(row[1:], header == VERSIONED_HEADER,
+                                             cases[suite], versions)
                 if key in rows:
                     raise ValueError(f"duplicate {key}")
-                ratio = faer / ls if side == "paired" else None
-                if ratio is not None and not (ratio > 0 and math.isfinite(ratio)):
-                    raise ValueError("invalid timing ratio")
-                rows[key] = side, ratio
-                counts[regime, threads, side] += 1
+                rows[key] = measurement
             except ValueError as exc:
                 raise ValueError(f"{path}:{reader.line_num}: {exc}") from exc
     if not rows:
         raise ValueError(f"{path}: empty table")
-    suites = {key[0] for key in rows}
-    if suites not in ({"small"}, {"full"}):
-        raise ValueError(f"{path}: mixed or unknown suites {suites}")
-    expected = Counter(SMALL if suites == {"small"} else FULL)
-    if counts != expected:
-        raise ValueError(f"{path}: missing {expected - counts}, unexpected {counts - expected}")
-    return rows
+    missing = cases[suite].keys() - rows.keys()
+    if missing:
+        raise ValueError(f"{path}: missing {sorted(missing)}")
+    return suite, rows
 
 
-def compare(paths):
-    runs = [read_run(path) for path in paths]
-    first = runs[0]
-    for path, run in zip(paths, runs):
-        if run.keys() != first.keys():
-            raise ValueError(f"{path}: missing {first.keys() - run.keys()}, extra {run.keys() - first.keys()}")
-        if any(row[0] != first[key][0] for key, row in run.items()):
-            raise ValueError(f"{path}: inconsistent single-sided data")
-    failed = skipped = 0
-    print("status\tregime\tthreads_requested\tworkload\tmedian_faer_over_ls\tmin\tmax")
-    for key in first:
-        _, regime, threads, name = key
-        if first[key][0] != "paired":
-            skipped += 1
-            print("ONE-SIDED", regime, threads, name, "", "", "", sep="\t")
-            continue
-        ratios = [run[key][1] for run in runs]
-        miss = min(ratios) <= 1
-        failed += miss
-        print("FAIL" if miss else "PASS", regime, threads, name,
-              median(ratios), min(ratios), max(ratios), sep="\t")
-    return int(failed > 0 or skipped == len(first))
+def compare(paths, *, strict=False, runs=None, manifest=MANIFEST):
+    if not paths or (runs is not None and runs != len(paths)):
+        raise ValueError(f"expected {runs or 'one or more'} runs, received {len(paths)}")
+    if strict and len(paths) < 2:
+        raise ValueError("strict comparison requires repeated runs")
+    cases = read_manifest(manifest)
+    seen = set()
+    tables = []
+    for path in paths:
+        stat = path.stat()
+        identity = stat.st_dev, stat.st_ino
+        if identity in seen:
+            raise ValueError(f"{path}: duplicate run file")
+        seen.add(identity)
+        suite, rows = read_run(path, cases)
+        if tables:
+            if suite != first_suite:
+                raise ValueError(f"{path}: inconsistent suites")
+            if any(row.version != tables[0][key].version for key, row in rows.items()):
+                raise ValueError(f"{path}: inconsistent baseline versions or TSV formats")
+        else:
+            first_suite = suite
+        tables.append(rows)
+
+    failed = unresolved = paired = 0
+    print("status\tregime\tthreads_requested\tworkload\tbaseline\tmedian_baseline_over_ls\tmin\tmax")
+    for key, row in tables[0].items():
+        if row.role == "observation":
+            print("OBSERVATION", *key, "", "", "", sep="\t")
+        elif row.side != "paired":
+            unresolved += 1
+            print("ONE-SIDED", *key, "", "", "", sep="\t")
+        else:
+            paired += 1
+            ratios = [table[key].ratio for table in tables]
+            miss = min(ratios) <= 1
+            failed += miss
+            # statistics.median adds the middle values before dividing by two.
+            mid = median(ratios)
+            if not math.isfinite(mid):
+                mid = median(value / 2 for value in ratios) * 2
+            print("FAIL" if miss else "PASS", *key, mid, min(ratios), max(ratios), sep="\t")
+    mode = "strict" if strict else "diagnostic"
+    print(f"{mode} {suite}: {len(tables)} run(s), {paired} required pairs, "
+          f"{failed} misses, {unresolved} required cases without pairs", file=sys.stderr)
+    return int(not paired or failed > 0 or (strict and unresolved > 0))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path)
+    parser.add_argument("--strict", action="store_true",
+                        help="require repeated runs and fail on unresolved comparisons")
+    parser.add_argument("--runs", type=int, help="exact number of expected process runs")
+    parser.add_argument("--manifest", type=Path, default=MANIFEST,
+                        help="independent case list in tools/benchmark_cases.tsv format")
+    args = parser.parse_args()
     try:
-        raise SystemExit(compare(parser.parse_args().paths))
+        raise SystemExit(compare(args.paths, strict=args.strict, runs=args.runs, manifest=args.manifest))
     except (ValueError, OSError, csv.Error) as error:
         parser.error(str(error))

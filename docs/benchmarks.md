@@ -55,13 +55,22 @@ for cpu in 2 8; do
         taskset -c "$cpu" "$bin" --bench-small-tsv > "target/measurements/small-$cpu-$run.tsv"
     done
 done
-python3 tools/compare_benchmarks.py target/measurements/full-*.tsv
+python3 tools/compare_benchmarks.py --strict --runs 3 target/measurements/full-*.tsv
+python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-2-*.tsv
+python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-8-*.tsv
 ```
 
-The [comparison tool](../tools/compare_benchmarks.py) returns 0 when all
-paired rows win, 1 for a performance miss and 2 for malformed or incomplete
-input. One-sided observations carry no ratio. Compare each core separately
-by passing `target/measurements/small-2-*.tsv` or `small-8-*.tsv`.
+The [comparison tool](../tools/compare_benchmarks.py) checks each run against
+the [case list](../tools/benchmark_cases.tsv). In strict mode, every required
+row must have a paired baseline and win in **every** run. Exit status 1
+flags a miss or an unresolved comparison. Status 2 flags malformed or
+incomplete input, including a missing workload or duplicate file. Each
+observation is displayed without a ratio and has no vote. Omit `--strict`
+for a diagnostic comparison of paired rows only.
+
+Compare each core separately. A passing timing check covers only the
+selected cases. Historical TSV files lack baseline versions and per-input
+validation, so they cannot establish release readiness on their own.
 Use `--bench` or `--bench-small` for a human-readable single run.
 
 ## Numerical checks
