@@ -108,9 +108,9 @@ fn factor_and_pack(
         .try_strided_col_major()
         .ok_or_else(column_error)?;
     let solved = if rem == 0 {
-        super::tile::factor(Some(input), tile, width, width, offset).is_ok()
+        super::tile::factor::<8>(Some(input), tile, width, width, offset).is_ok()
     } else {
-        super::tile::groups(Some(input), tile, width, width, 0) == width
+        super::tile::groups::<8>(Some(input), tile, width, width, 0) == width
     };
     if !solved {
         // Keep the column-wise GEMV zero-skip rule and the first failing
@@ -786,15 +786,19 @@ mod tests {
                     let (left, right) = expected.split_at_mut(j * n);
                     factor_panel_column(left, n, &mut right[..n], j, 7 + j).unwrap();
                 }
-                let mut actual = src.to_vec();
-                tile::factor(None, &mut actual, n, width, 7).unwrap();
-                assert!(
-                    actual
-                        .iter()
-                        .zip(&expected)
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "n={n} zeros={zeros}"
-                );
+                let mut narrow = src.to_vec();
+                let mut paired = src.to_vec();
+                tile::factor::<4>(None, &mut narrow, n, width, 7).unwrap();
+                tile::factor::<8>(None, &mut paired, n, width, 7).unwrap();
+                for actual in [narrow, paired] {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(&expected)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "n={n} zeros={zeros}"
+                    );
+                }
                 if n == width {
                     let owned = Cholesky::factor(a.as_ref()).unwrap();
                     let mut packed = a.clone();

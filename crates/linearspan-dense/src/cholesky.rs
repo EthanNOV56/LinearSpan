@@ -161,7 +161,7 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
     if width <= PANEL_CAPACITY
         && let Some(packed) = a.try_as_col_major_slice_mut()
     {
-        return tile::factor(None, packed, n, width, pivot_offset);
+        return tile::factor::<8>(None, packed, n, width, pivot_offset);
     }
     if width <= PANEL_CAPACITY && a.is_col_major() {
         let ld = a.col_stride();
