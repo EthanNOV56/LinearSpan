@@ -19,7 +19,7 @@ flowchart TD
     DENSE["L2: linearspan-dense\n(#![forbid(unsafe_code)]\nCholesky, LU, QR, SVD, SymEig, GenSymEig,\nReal Schur, Lyapunov/Sylvester/Woodbury/Kron)"]
     SPARSE["L2: linearspan-sparse\n(#![forbid(unsafe_code)]\nCSR/CSC, SpMV/SpMM, Jacobi-PCG,\nAMD, Sparse Cholesky, Banded SPD + Takahashi)"]
     FACADE["L3: linearspan\n(#![forbid(unsafe_code)] Umbrella Facade)"]
-    BENCH["L3 Dev: linearspan-bench\n(unpublished, faer comparison)"]
+    BENCH["L3 Dev: linearspan-bench\n(unpublished, external comparisons)"]
 
     CORE --> BLAS
     CORE --> DENSE

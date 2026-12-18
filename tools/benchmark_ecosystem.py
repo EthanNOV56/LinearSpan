@@ -1,0 +1,359 @@
+"""Paired multi-engine benchmarks. Run with a release linearspan-bench binary."""
+
+import argparse
+from contextlib import contextmanager
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import time
+
+if __package__:
+    from .compare_benchmarks import SAMPLED_HEADER
+    from .ecosystem_plan import cases
+else:
+    from compare_benchmarks import SAMPLED_HEADER
+    from ecosystem_plan import cases
+
+ROOT = Path(__file__).resolve().parents[1]
+THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+               "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS", "RAYON_NUM_THREADS")
+
+
+def rules():
+    # Import NumPy only in processes with an explicit BLAS budget.
+    if __package__:
+        from . import ecosystem_validation as checks
+    else:
+        import ecosystem_validation as checks
+    return checks
+
+
+def stats(raw, inner):
+    values = [x / inner for x in raw]
+    return statistics.median(values), min(values)
+
+
+def pair(left, right, warmups, samples):
+    a, b = [], []
+    for i in range(warmups + samples):
+        if i % 2:
+            y = right.sample()
+            x = left.sample()
+        else:
+            x = left.sample()
+            y = right.sample()
+        if i >= warmups:
+            a.append(x)
+            b.append(y)
+    return a, b
+
+
+def cpu_snapshot(pid):
+    """Linux scheduler time in nanoseconds, including waiting workers that spin."""
+    result = {}
+    try:
+        for task in Path(f"/proc/{pid}/task").iterdir():
+            try:
+                result[task.name] = int((task / "schedstat").read_text().split()[0])
+            except (OSError, ValueError, IndexError):
+                continue
+    except OSError:
+        return {}
+    return result
+
+
+def usage(worker):
+    # Separate from all latency measurements. Use sufficiently long batches to
+    # limit the fraction of wall time spent crossing the process boundary.
+    before = cpu_snapshot(worker.pid)
+    if not before:
+        return {}
+    start = time.perf_counter_ns()
+    elapsed = 0
+    while elapsed < 24_000_000:
+        elapsed += worker.sample()
+    wall = time.perf_counter_ns() - start
+    after = cpu_snapshot(worker.pid)
+    delta = [t - before[k] for k, t in after.items() if k in before]
+    if not delta or wall <= 0:
+        return {}
+    return {"cpu_per_wall": round(sum(delta) / wall, 3),
+            "busy_tasks": sum(t >= 0.05 * wall for t in delta), "wall_ns": wall}
+
+
+class Remote:
+    def __init__(self, proc, case, engine, payload):
+        self.case = case
+        self.pid = proc.pid
+        self.stream = proc.stdout
+        self.sink = proc.stdin
+        self.sink.write(f"{engine} {case.op} {case.rows} {case.cols} "
+                        f"{case.threads} {case.inner}\n".encode("ascii"))
+        if engine == "numpy":
+            self.sink.write(hashlib.sha256(payload).digest())
+        else:
+            self.sink.write(payload)
+        self.sink.flush()
+        self.version = self.stream.readline().decode("ascii").strip()
+        if not self.version:
+            raise ValueError(f"{engine} failed to initialize")
+
+    def sample(self):
+        self.sink.write(b"t")
+        self.sink.flush()
+        ns = int(self.stream.readline())
+        if ns <= 0:
+            raise ValueError("nonpositive worker timing")
+        return ns
+
+    def result(self):
+        import numpy as np
+        checks = rules()
+        self.sink.write(b"v")
+        self.sink.flush()
+        length = int(self.stream.readline())
+        if length != checks.packet_size(self.case):
+            raise ValueError("incorrect result length")
+        packet = np.frombuffer(self.stream.read(length * 8), dtype="<f8")
+        return checks.unpack(self.case, packet)
+
+
+def numpy_config():
+    import numpy as np
+    info = getattr(np.__config__, "CONFIG", {}).get("Build Dependencies", {}).get("blas", {})
+    return (np.__version__, info.get("name", "unknown"), info.get("version", "unknown"))
+
+
+class NumPy:
+    def __init__(self, case, x, y):
+        checks = rules()
+        self.result = checks.numpy_kernel(case, x, y)
+        self.inner = case.inner
+        self.pid = os.getpid()
+        self.version = "+".join(numpy_config())
+
+    def sample(self):
+        kernel = self.result
+        start = time.perf_counter_ns()
+        for _ in range(self.inner):
+            kernel()
+        return time.perf_counter_ns() - start
+
+
+def numpy_worker():
+    import numpy as np
+    checks = rules()
+    reader, writer = sys.stdin.buffer, sys.stdout.buffer
+    fields = reader.readline(256).decode("ascii").split()
+    case = next((c for c in cases(4) if fields == [
+        "numpy", c.op, str(c.rows), str(c.cols), str(c.threads), str(c.inner)]), None)
+    if case is None:
+        raise ValueError("invalid NumPy worker case")
+    x, y = checks.fixture(case)
+    if hashlib.sha256(wire_input(case, x, y)).digest() != reader.read(32):
+        raise ValueError("NumPy worker fixture mismatch")
+    np.seterr(over="raise", invalid="raise", divide="raise")
+    runner = NumPy(case, x, y)
+    writer.write((runner.version + "\n").encode("ascii"))
+    writer.flush()
+    while True:
+        cmd = reader.read(1)
+        if cmd == b"q":
+            return 0
+        if cmd == b"t":
+            writer.write(f"{runner.sample()}\n".encode("ascii"))
+        elif cmd == b"v":
+            packet = checks.pack(case, runner.result())
+            writer.write(f"{len(packet)//8}\n".encode("ascii"))
+            writer.write(packet)
+        else:
+            raise ValueError("invalid NumPy sample command")
+        writer.flush()
+
+
+def wire_input(case, x, y):
+    return x.tobytes(order="A") + y.tobytes(order="A")
+
+
+@contextmanager
+def worker(binary, case, engine, x, y, payload):
+    if engine == "numpy" and case.threads == 1:
+        yield NumPy(case, x, y)
+        return
+    args = ([sys.executable, "-B", __file__, "--numpy-worker"] if engine == "numpy"
+            else [binary, "--ecosystem-worker"])
+    env = dict(os.environ, **{k: str(case.threads) for k in THREAD_VARS})
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
+        try:
+            yield Remote(proc, case, engine, payload)
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
+            proc.stdin.close()
+            if proc.wait() != 0:
+                raise ValueError(f"{engine} failed at exit")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def noop_ns():
+    # The Python loop is part of public NumPy latency. Report this lower
+    # bound on dispatch cost separately and never subtract it from samples.
+    def noop():
+        return None
+
+    measurements = []
+    for _ in range(7):
+        start = time.perf_counter_ns()
+        for _ in range(10_000):
+            noop()
+        measurements.append((time.perf_counter_ns() - start) / 10_000)
+    return statistics.median(measurements)
+
+
+def inspect(case, x, y, runner):
+    checks = rules()
+    result = runner.result()
+    try:
+        return checks.check(case, x, y, result)
+    except (ValueError, FloatingPointError) as exc:
+        return str(exc)
+
+
+def blocks(samples):
+    # Split the samples evenly, reversing the order on the second pass.
+    # Each of the two process lifetimes per side has its own warm-up.
+    first, second = samples - samples // 2, samples // 2
+    yield 0, first
+    yield 1, first
+    if second:
+        yield 1, second
+        yield 0, second
+
+
+def measure(args, case, rival, x, y, payload):
+    samples = 1 if args.smoke else case.samples
+    warmups = 1 if args.smoke else 2
+    errors, usage_pair = [0., 0.], []
+    if case.threads == 1:
+        with worker(args.binary, case, "linearspan", x, y, payload) as left, \
+                worker(args.binary, case, rival, x, y, payload) as right:
+            a, b = pair(left, right, warmups, samples)
+            version = right.version
+            for i, runner in enumerate((left, right)):
+                errors[i] = inspect(case, x, y, runner)
+                if args.profile:
+                    usage_pair.append(usage(runner))
+    else:
+        # A multi-thread BLAS pool can actively spin long after the timed
+        # call. Exit each process before its rival starts, including when
+        # the idle implementation would otherwise be LinearSpan.
+        engines = ("linearspan", rival)
+        values = ([], [])
+        version = None
+        for i, count in blocks(samples):
+            with worker(args.binary, case, engines[i], x, y, payload) as runner:
+                if i == 1:
+                    if version is not None and runner.version != version:
+                        raise ValueError("changed backend version between blocks")
+                    version = runner.version
+                runner.sample()
+                values[i].extend(runner.sample() for _ in range(count))
+                error = inspect(case, x, y, runner)
+                if isinstance(error, str):
+                    errors[i] = error
+                elif not isinstance(errors[i], str):
+                    errors[i] = max(errors[i], error)
+                if args.profile and len(usage_pair) == i:
+                    usage_pair.append(usage(runner))
+        a, b = values
+    return a, b, errors, usage_pair, version, warmups
+
+
+def group(args):
+    import numpy as np
+    checks = rules()
+    np.seterr(over="raise", invalid="raise", divide="raise")
+    output = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    print(json.dumps({"numpy": numpy_config(), "requested": args.group, "sampling": "alternating" if args.group == 1 else "isolated-blocks",
+                      "python": sys.version.split()[0], "noop_ns": noop_ns(),
+                      "cpus": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None}),
+          file=sys.stderr, flush=True)
+    failures = 0
+    seen = set()
+    for case in cases(args.group):
+        if args.smoke and case.op in seen:
+            continue
+        seen.add(case.op)
+        x, y = checks.fixture(case)
+        payload = wire_input(case, x, y)
+        digest = hashlib.sha256(payload).hexdigest()
+        for rival in case.rivals:
+            try:
+                a, b, errors, usage_pair, version, warmups = measure(
+                    args, case, rival, x, y, payload)
+                bad = [name for name, err in zip(("linearspan", "baseline"), errors)
+                       if isinstance(err, str)]
+                validation = "fail-" + "-".join(bad) if bad else "pass"
+                failures += bool(bad)
+            except Exception as exc:
+                raise ValueError(f"{case.name}, {rival}, {args.group}T: {exc}") from exc
+            print(json.dumps({"case": case.name, "rival": rival, "threads": args.group,
+                              "seed": case.seed, "sha256": digest, "error": errors,
+                              "scheduler": usage_pair, "validation": validation}), file=sys.stderr, flush=True)
+            output.writerow(["eco-smoke" if args.smoke else "ecosystem", 7,
+                             case.threads, case.name, str(not bad).lower(), *stats(a, case.inner),
+                             *stats(b, case.inner), rival, "required", version, validation,
+                             warmups, case.inner, ",".join(map(str, a)), ",".join(map(str, b))])
+            sys.stdout.flush()
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    target = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target"))
+    exe = "linearspan-bench.exe" if os.name == "nt" else "linearspan-bench"
+    parser.add_argument("--binary", type=Path, default=target / "release" / exe)
+    parser.add_argument("--smoke", action="store_true", help="one size per operation, no release vote")
+    parser.add_argument("--profile", action="store_true", help="extra Linux scheduler measurements")
+    parser.add_argument("--numpy-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--group", type=int, choices=(1, 4), help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.numpy_worker:
+        return numpy_worker()
+    args.binary = args.binary.resolve()
+    if not args.binary.is_file():
+        parser.error("build the release binary with cargo build --release -p linearspan-bench")
+    if args.group:
+        if any(os.environ.get(k) != "1" for k in THREAD_VARS):
+            parser.error("launch the driver without --group to configure all thread budgets")
+        return 3 if group(args) else 0
+    print("\t".join(SAMPLED_HEADER), flush=True)
+    # NumPy's linked BLAS can read its budget at import time. Import it only
+    # in fresh children after setting all thread variables.
+    status = 0
+    for threads in (1, 4):
+        # The coordinator's validation BLAS uses one thread. Only timed
+        # worker processes receive the requested multi-thread budget.
+        env = dict(os.environ, **{k: "1" for k in THREAD_VARS})
+        cmd = [sys.executable, "-B", __file__, "--group", str(threads),
+               "--binary", str(args.binary)]
+        if args.smoke:
+            cmd.append("--smoke")
+        if args.profile:
+            cmd.append("--profile")
+        proc = subprocess.run(cmd, env=env, check=False)
+        if proc.returncode == 3:
+            status = 3
+        elif proc.returncode:
+            return proc.returncode
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

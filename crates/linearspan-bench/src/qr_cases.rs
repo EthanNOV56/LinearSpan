@@ -6,11 +6,21 @@ use linearspan::{Col, ColPivQr, Mat, Par};
 pub(crate) enum QrCase {
     Adaptive,
     Forced,
+    LateDependency,
     Ordered,
 }
 
 impl QrCase {
-    pub(crate) const ALL: [Self; 3] = [Self::Adaptive, Self::Forced, Self::Ordered];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Adaptive,
+        Self::Forced,
+        Self::LateDependency,
+        Self::Ordered,
+    ];
+
+    pub(crate) fn deficient(self) -> bool {
+        matches!(self, Self::Forced | Self::LateDependency)
+    }
 
     /// Call after setting faer's global parallelism, outside both timers.
     pub(crate) fn prepare(
@@ -33,6 +43,9 @@ impl QrCase {
         let scale = 0.5 / ((m as f64) * (p as f64)).sqrt();
         let a = Mat::from_fn(m, p, |i, j| match self {
             Self::Forced if j == 0 => 0.,
+            // A duplicate final column has a normal peak. It defeats the
+            // zero-column screen and exposes a dependency after the prefix.
+            Self::LateDependency if j == p - 1 => base[(i, 0)],
             Self::Ordered => {
                 let d = if i != j {
                     0.
@@ -53,7 +66,7 @@ impl QrCase {
 
     fn validate(self, a: &Mat<f64>, f: &faer::Mat<f64>, par: Par) -> Result<(), String> {
         let (m, p) = a.shape();
-        let rank = p - usize::from(self == Self::Forced);
+        let rank = p - usize::from(self.deficient());
         let qr = ColPivQr::factor_with_par(a.as_ref(), par).map_err(|e| e.to_string())?;
         let identity: Vec<_> = (0..p).collect();
         if qr.rank() != rank || (self == Self::Ordered && qr.pivot_order() != identity) {
@@ -88,7 +101,11 @@ impl QrCase {
 
         // A consistent RHS exercises every independent column.
         let apply = |x: &[f64]| Col::from_fn(m, |i| (0..p).map(|j| a[(i, j)] * x[j]).sum::<f64>());
-        let beta: Vec<_> = (0..p).map(|j| if j % 2 == 0 { 1. } else { -1. }).collect();
+        let mut beta: Vec<_> = (0..p).map(|j| if j % 2 == 0 { 1. } else { -1. }).collect();
+        if self == Self::LateDependency {
+            // Keep a nonzero contribution from the duplicate pair.
+            beta[p - 1] = 0.5;
+        }
         let y = apply(&beta);
         let ls = qr.solve_ls(y.as_ref()).map_err(|e| e.to_string())?;
         // Solve only the nonsingular leading triangular system. Scatter
@@ -99,12 +116,21 @@ impl QrCase {
             let tail: f64 = (i + 1..rank).map(|j| r[(i, j)] * reference[perm[j]]).sum();
             reference[perm[i]] = (rhs - tail) / r[(i, i)];
         }
-        for (name, x) in [
-            ("LinearSpan", ls.as_slice()),
-            ("faer", reference.as_slice()),
+        for (name, x, order) in [
+            ("LinearSpan", ls.as_slice(), qr.pivot_order()),
+            ("faer", reference.as_slice(), perm.as_slice()),
         ] {
-            if x.len() != p || (rank < p && x[0] != 0.) {
-                return Err(format!("{name} invalid basic solution"));
+            if x.len() != p {
+                return Err(format!("{name} invalid solution length"));
+            }
+            if rank < p {
+                let dropped = order[rank];
+                let allowed = dropped == 0 || (self == Self::LateDependency && dropped == p - 1);
+                if !allowed || x[dropped] != 0. {
+                    return Err(format!(
+                        "{name} invalid basic solution, dropped column {dropped}"
+                    ));
+                }
             }
             let residual = rel_vec_diff(apply(x).as_slice(), y.as_slice());
             if !residual.is_finite() || residual > 1e-12 {
@@ -127,7 +153,7 @@ fn check_factor(
     let p = gram.ncols();
     let mut sorted = perm.to_vec();
     sorted.sort_unstable();
-    if r.shape() != (p, p) || sorted.into_iter().ne(0..p) || (rank < p && perm[rank] != 0) {
+    if r.shape() != (p, p) || sorted.into_iter().ne(0..p) {
         return Err("invalid R dimensions or permutation".into());
     }
     let max_diag = (0..p).map(|i| r[(i, i)].abs()).fold(0., f64::max);
@@ -153,4 +179,24 @@ fn check_factor(
         return Err(format!("relative Gram residual {residual:e}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Par, QrCase};
+    use crate::data::gen_dense;
+
+    #[test]
+    fn full_and_deficient_designs_verify_at_panel_boundaries() {
+        for (m, p) in [(24, 6), (65, 65), (150, 97)] {
+            let base = gen_dense(m, p, 95);
+            for case in QrCase::ALL {
+                let (a, _) = case.prepare(&base, Par::Seq).unwrap();
+                if case == QrCase::LateDependency {
+                    assert!((0..m).all(|i| a[(i, 0)] == a[(i, p - 1)]));
+                    assert!((0..p).all(|j| (0..m).any(|i| a[(i, j)] != 0.0)));
+                }
+            }
+        }
+    }
 }

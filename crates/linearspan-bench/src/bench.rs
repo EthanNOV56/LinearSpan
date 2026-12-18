@@ -1,10 +1,12 @@
-//! 4-regime `--release` benchmark suite comparing `linearspan` against `faer 0.23`, AMD and independent Rust references.
+//! Six-regime `--release` benchmark suite comparing `linearspan` against `faer 0.23`, AMD and independent Rust references.
 //!
 //! Regimes:
-//! 1. Small-batch (`8x8`, `16x16`, `32x32` Cholesky, `SmallQr`, GEMM/SYRK)
+//! 1. Small-batch Cholesky, `SmallQr`, GEMM/SYRK and SymEig
 //! 2. Tall-skinny & row-major native (`50,000x20` Gram/weighted-Gram/QR, `252x1000` row-major SYRK)
 //! 3. Medium-large dense (`N = 128, 256, 512, 1024`, both `Par::Seq` and `Par::Threads(4)`)
-//! 4. Sparse & banded (`n = 100,000, b = 2` HP filter + Takahashi trace; `50x50` 2D grid Laplacian)
+//! 4. Sparse and banded HP filter, Takahashi traces and grid Laplacian
+//! 5. ArborSum layout conversion, widening dot and multi-output scoring
+//! 6. alfa.rs Newton, strategy Gram and weighted MGS
 
 #![allow(
     clippy::print_stdout,
@@ -26,8 +28,6 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor as faer_llt;
 use faer::linalg::matmul::triangular::{self as faer_tri, BlockStructure};
 use faer::linalg::matmul::{self as faer_matmul};
-use faer::linalg::qr::no_pivoting::factor as faer_qr_factor;
-use faer::linalg::qr::no_pivoting::solve as faer_qr_solve;
 use faer::linalg::solvers::SolveLstsq;
 use faer::{Accum, Side};
 use linearspan::{
@@ -52,6 +52,8 @@ pub(crate) enum Baseline {
     PentaLdl,
     GridPcg,
     Amd,
+    Arbor,
+    Alfa,
 }
 
 impl Baseline {
@@ -60,6 +62,8 @@ impl Baseline {
             Self::Faer => ("faer", "0.23.2"),
             Self::PentaLdl => ("penta-ldl-proxy", "1"),
             Self::GridPcg => ("jacobi-pcg-proxy", "1"),
+            Self::Alfa => ("alfa-proxy", "1"),
+            Self::Arbor => ("arbor-proxy", "1"),
             Self::Amd => ("amd+strict", "0.2.2"),
         }
     }
@@ -214,9 +218,10 @@ fn measure_qr(
         let label = match kind {
             QrCase::Adaptive => format!("ColPivQr {shape} vs faer cpqr{suffix}"),
             QrCase::Forced => format!("Forced CPQR {shape} rank p-1{suffix}"),
+            QrCase::LateDependency => format!("Late CPQR {shape} rank p-1{suffix}"),
             QrCase::Ordered => format!("Ordered QR {shape} full rank{suffix}"),
         };
-        table.row(&label, ls, other, (kind != QrCase::Forced).then_some(flops));
+        table.row(&label, ls, other, (!kind.deficient()).then_some(flops));
         if kind == QrCase::Adaptive {
             // The original random design has its own diagnostic. The new
             // ordered pair uses a distinct input with a certified path.
@@ -234,8 +239,8 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
     table.header("Regime 1: Small-Batch (Seq, owned or warmed buffers)");
     faer::set_global_parallelism(faer::Par::Seq);
 
-    // 1a. Small Cholesky (8, 16, 32) — both in-place zero-alloc and allocating high-level API.
-    for &(n, inner) in &[(8usize, 400usize), (16, 150), (32, 40)] {
+    // The dense suite already covers the owned 128x128 factorization.
+    for &(n, inner) in &[(8usize, 400usize), (16, 150), (32, 40), (128, 4)] {
         let a_src = gen_spd(n, 100 + n as u64);
         let a_f_src = ls_to_faer(a_src.as_ref());
 
@@ -286,6 +291,9 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
             Some(flops),
         );
 
+        if n == 128 {
+            continue;
+        }
         // High-level allocating Cholesky::factor vs Mat::llt
 
         let (t_ls_hi, t_f_hi) = pair(
@@ -322,20 +330,7 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
 
         let x_f = ls_to_faer(x.as_ref());
         let y_f = col_to_faer_mat(y.as_slice());
-        let bs = faer_qr_factor::recommended_block_size::<f64>(m, p);
-        let mut qr_buf = x_f.clone();
-        let mut coeff = faer::Mat::<f64>::zeros(bs, p);
-        let mut rhs_buf = y_f.clone();
-        let req_fac = faer_qr_factor::qr_in_place_scratch::<f64>(
-            m,
-            p,
-            bs,
-            faer::Par::Seq,
-            faer::Spec::default(),
-        );
-        let req_sol =
-            faer_qr_solve::solve_lstsq_in_place_scratch::<f64>(m, p, bs, 1, faer::Par::Seq);
-        let mut mem = MemBuffer::new(req_fac.or(req_sol));
+        let mut other = crate::batch_qr::FaerQr::new(m, p);
         let (t_ls, t_f) = pair(
             2,
             9,
@@ -347,29 +342,12 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
                 Ok(())
             },
             || {
-                qr_buf.copy_from(&x_f);
-                rhs_buf.copy_from(&y_f);
-                faer_qr_factor::qr_in_place(
-                    qr_buf.as_mut(),
-                    coeff.as_mut(),
-                    faer::Par::Seq,
-                    MemStack::new(&mut mem),
-                    faer::Spec::default(),
-                );
-                let r_view = qr_buf.as_ref().subrows(0, p);
-                faer_qr_solve::solve_lstsq_in_place(
-                    qr_buf.as_ref(),
-                    coeff.as_ref(),
-                    r_view,
-                    rhs_buf.as_mut(),
-                    faer::Par::Seq,
-                    MemStack::new(&mut mem),
-                );
-                black_box(&rhs_buf);
+                other.solve(x_f.as_ref(), y_f.as_ref());
+                black_box(other.rhs());
                 Ok(())
             },
         )?;
-        timing_checks::small_qr(x.as_ref(), &y, &x_f, &y_f, out.as_slice(), &rhs_buf)?;
+        timing_checks::small_qr(x.as_ref(), &y, &x_f, &y_f, out.as_slice(), other.rhs())?;
         table.row(
             &format!("SmallQr factor+solve {m}x{p} (reuse)"),
             t_ls,
@@ -401,6 +379,9 @@ fn bench_regime_1_small_batch(table: Table) -> Result<(), String> {
             None,
         );
     }
+
+    crate::batch_qr::run(table)?;
+    measure_symeig(table, 32, Par::Seq, 9)?;
 
     // 1c. Small GEMM & SYRK (8, 16, 32)
     for &(n, inner) in &[(8usize, 600usize), (16, 200), (32, 60)] {
@@ -656,7 +637,103 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
             t_f_rm,
             Some(syrk_rm_flops),
         );
+
+        // Risk covariance uses observations in rows. This output has
+        // one row per asset, unlike the observation Gram above.
+        let diag: Vec<_> = (0..r_k).map(|j| (1 + j % 23) as f64 * 1e-4).collect();
+        let scale = 1.0 / (r_m - 1) as f64;
+        let mut risk = Mat::<f64>::zeros_row_major(r_k, r_k);
+        let mut other = vec![0.; r_k * r_k];
+        let (left, right) = pair(
+            2,
+            7,
+            1,
+            || {
+                blas::syrk_plus_diag_into(
+                    risk.as_mut(),
+                    &diag,
+                    scale,
+                    a_rm.as_ref(),
+                    par_ls,
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                black_box(&risk);
+                Ok(())
+            },
+            || {
+                let mut out = faer::MatMut::from_row_major_slice_mut(&mut other, r_k, r_k);
+                faer_tri::matmul(
+                    out.as_mut(),
+                    BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    a_f_rm.transpose(),
+                    BlockStructure::Rectangular,
+                    a_f_rm,
+                    BlockStructure::Rectangular,
+                    scale,
+                    par_f,
+                );
+                for j in 0..r_k {
+                    out[(j, j)] += diag[j];
+                    for i in j + 1..r_k {
+                        out[(j, i)] = out[(i, j)];
+                    }
+                }
+                black_box(&out);
+                Ok(())
+            },
+        )?;
+        let reference = faer::MatRef::from_row_major_slice(&other, r_k, r_k);
+        timing_checks::product("diag + scale B^T B", risk.as_ref(), reference, true)?;
+        for j in 0..r_k {
+            for i in [j, (j + 37) % r_k] {
+                let sum = (0..r_m)
+                    .rev()
+                    .map(|k| a_rm[(k, i)] * a_rm[(k, j)])
+                    .sum::<f64>();
+                let expected = scale * sum + if i == j { diag[j] } else { 0. };
+                for observed in [risk[(i, j)], reference[(i, j)]] {
+                    if !observed.is_finite()
+                        || (observed - expected).abs() > 1e-13 * (1. + expected.abs())
+                    {
+                        return Err(format!("risk covariance mismatch at ({i}, {j})"));
+                    }
+                }
+            }
+        }
+        table.row(
+            &format!("Risk diag + scaled BtB 252x1000 row-major ({tag})"),
+            left,
+            right,
+            Some((r_k * r_k * r_m) as f64),
+        );
     }
+    Ok(())
+}
+
+fn measure_symeig(table: Table, n: usize, par_ls: Par, samples_slow: usize) -> Result<(), String> {
+    let sym = gen_symmetric(n, 404 + n as u64);
+    let sym_f = ls_to_faer(sym.as_ref());
+    let (t_ls_ev, t_f_ev) = pair(
+        1,
+        samples_slow,
+        1,
+        || {
+            let e = SymEig::factor_with_par(sym.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
+            black_box(&e);
+            Ok(())
+        },
+        || {
+            let e = sym_f
+                .self_adjoint_eigen(Side::Lower)
+                .map_err(|e| format!("{e:?}"))?;
+            black_box(&e);
+            Ok(())
+        },
+    )?;
+    timing_checks::symeig(sym.as_ref(), &sym_f, par_ls)?;
+    table.row(&format!("SymEig N={n}"), t_ls_ev, t_f_ev, None);
     Ok(())
 }
 
@@ -674,13 +751,11 @@ fn bench_regime_3_medium_large_dense(mut table: Table) -> Result<(), String> {
             let b = gen_dense(n, n, 401 + n as u64);
             let spd = gen_spd(n, 402 + n as u64);
             let inv_m = gen_invertible(n, 403 + n as u64);
-            let sym = gen_symmetric(n, 404 + n as u64);
 
             let a_f = ls_to_faer(a.as_ref());
             let b_f = ls_to_faer(b.as_ref());
             let spd_f = ls_to_faer(spd.as_ref());
             let inv_f = ls_to_faer(inv_m.as_ref());
-            let sym_f = ls_to_faer(sym.as_ref());
 
             let (samples_fast, inner_fast, samples_slow) = match n {
                 128 => (7, 3, 5),
@@ -782,28 +857,7 @@ fn bench_regime_3_medium_large_dense(mut table: Table) -> Result<(), String> {
             let qr_flops = (4.0 / 3.0) * (n * n * n) as f64;
             measure_qr(table, &a, par_ls, tag, samples_slow, qr_flops)?;
 
-            // SymEig (Cuppen D&C for n >= 128)
-
-            let (t_ls_ev, t_f_ev) = pair(
-                1,
-                samples_slow,
-                1,
-                || {
-                    let e = SymEig::factor_with_par(sym.as_ref(), par_ls)
-                        .map_err(|e| format!("{e}"))?;
-                    black_box(&e);
-                    Ok(())
-                },
-                || {
-                    let e = sym_f
-                        .self_adjoint_eigen(Side::Lower)
-                        .map_err(|e| format!("{e:?}"))?;
-                    black_box(&e);
-                    Ok(())
-                },
-            )?;
-            timing_checks::symeig(sym.as_ref(), &sym_f, par_ls)?;
-            table.row(&format!("SymEig N={n}"), t_ls_ev, t_f_ev, None);
+            measure_symeig(table, n, par_ls, samples_slow)?;
 
             // ThinSvd (Bidiagonal D&C for n >= 128)
 
@@ -862,7 +916,8 @@ pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
     }
     bench_regime_1_small_batch(table)?;
     if small_only {
-        return Ok(());
+        // Replay the sequential dense N=128 case without counting it twice in full.
+        return measure_symeig(Table { regime: 3, ..table }, 128, Par::Seq, 5);
     }
     let pool_size = faer::Par::rayon(0).degree();
     if !tsv {
@@ -872,5 +927,7 @@ pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
     }
     bench_regime_2_tall_skinny_and_row_major(Table { regime: 2, ..table })?;
     bench_regime_3_medium_large_dense(Table { regime: 3, ..table })?;
-    crate::sparse_bench::run(Table { regime: 4, ..table })
+    crate::sparse_bench::run(Table { regime: 4, ..table })?;
+    crate::arbor_bench::run(Table { regime: 5, ..table })?;
+    crate::alfa_bench::run(Table { regime: 6, ..table })
 }

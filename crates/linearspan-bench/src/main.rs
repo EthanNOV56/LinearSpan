@@ -6,14 +6,20 @@
 //! - `cargo run --release -p linearspan-bench -- --scipy`: independent NumPy/SciPy oracles
 //! - `--bench-kkt`: KKT symbolic ordering timings and strict factor storage
 //! - `cargo run --release -p linearspan-bench -- --bench-small`: small-batch timings only
-//! - `cargo run --release -p linearspan-bench -- --bench`: full 4-regime `--release` benchmark suite
+//! - `cargo run --release -p linearspan-bench -- --bench`: full 6-regime `--release` benchmark suite
 //! - `--bench-tsv` / `--bench-small-tsv`: validated timings with per-sample nanoseconds
 //! - `cargo run --release -p linearspan-bench -- --all`: run both `--oracles` and `--bench`
 
 #![forbid(unsafe_code)]
 
+mod alfa_bench;
+mod alfa_reference;
+mod arbor_bench;
+mod arbor_reference;
+mod batch_qr;
 mod bench;
 mod data;
+mod ecosystem;
 mod grid_reference;
 mod hp_reference;
 mod kkt;
@@ -115,6 +121,7 @@ fn main() -> ExitCode {
         "--smoke" => run_smoke(),
         "--oracles" => run_oracles(),
         "--scipy" => scipy::run(),
+        "--ecosystem-worker" => ecosystem::worker().map(|()| true),
         "--bench-kkt" => kkt::benchmark().map(|()| true),
         "--bench-small" | "--bench-small-tsv" => {
             bench::run_suite(true, mode.ends_with("-tsv")).map(|()| true)

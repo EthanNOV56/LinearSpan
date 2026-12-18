@@ -1,4 +1,4 @@
-"""Compare repeated --bench-tsv or --bench-small-tsv runs against a case list.
+"""Compare repeated full, small or ecosystem runs against their case lists.
 
 Each required pair must exceed 1 in every run. Observations never vote.
 Exit 0 means the selected timing checks passed, 1 means a miss or a required
@@ -14,6 +14,11 @@ from pathlib import Path
 import re
 from statistics import median
 import sys
+
+if __package__:
+    from . import ecosystem_plan
+else:
+    import ecosystem_plan
 
 MANIFEST = Path(__file__).with_name("benchmark_cases.tsv")
 CASE_HEADER = "suite regime threads_requested workload side role baseline".split()
@@ -34,6 +39,7 @@ class Measurement:
     version: str | None
     ratio: float | None
     plan: tuple[int, int, int] | None = None
+    invalid: str | None = None
 
 
 def read_manifest(path):
@@ -57,6 +63,8 @@ def read_manifest(path):
                 if key in target:
                     raise ValueError(f"{where}: duplicate case {key}")
                 target[key] = side, role
+    if path == MANIFEST:
+        cases["ecosystem"] = ecosystem_plan.manifest()
     return cases
 
 
@@ -97,18 +105,22 @@ def check_samples(values):
     return int(warmups), iterations, counts.pop()
 
 
-def parse_row(row, versioned, expected, versions):
+def parse_row(row, versioned, expected, versions, *, ecosystem=False):
     regime, threads, name, comparable, *values = row
     ls, baseline_time = timing(*values[:2]), timing(*values[2:4])
     if ls is None and baseline_time is None:
         raise ValueError("both timings missing")
     side = "baseline" if ls is None else "ls" if baseline_time is None else "paired"
-    if comparable != str(side == "paired").lower():
+    invalid = None
+    if ecosystem and versioned and side == "paired" and values[7] in (
+            "fail-linearspan", "fail-baseline", "fail-linearspan-baseline"):
+        invalid = values[7]
+    if comparable != str(side == "paired" and invalid is None).lower():
         raise ValueError("comparable flag conflicts with timings")
     plan = check_samples(values) if len(values) == 12 else None
     if versioned:
         baseline, role, version, validation = values[4:8]
-        if validation != "pass":
+        if validation != "pass" and invalid is None:
             raise ValueError(f"{name}: validation did not pass")
         if not version.strip() or (version == "-") != (side == "ls"):
             raise ValueError(f"{name}: missing or invalid baseline version")
@@ -126,14 +138,16 @@ def parse_row(row, versioned, expected, versions):
     expected_side, expected_role = expected[key]
     if side != expected_side or (versioned and role != expected_role):
         raise ValueError(f"{key}: expected {expected_side} {expected_role}")
-    ratio = baseline_time / ls if side == "paired" and expected_role == "required" else None
+    ratio = (baseline_time / ls if side == "paired" and expected_role == "required"
+             and invalid is None else None)
     if ratio is not None and not (ratio > 0 and math.isfinite(ratio)):
         raise ValueError("invalid timing ratio")
-    return key, Measurement(side, expected_role, version, ratio, plan)
+    return key, Measurement(side, expected_role, version, ratio, plan, invalid)
 
 
 def read_run(path, cases):
     rows = {}
+    plans = ecosystem_plan.sample_plans()
     versions = {}
     suite = None
     with path.open(encoding="utf-8", newline="") as stream:
@@ -149,7 +163,9 @@ def read_run(path, cases):
                     raise ValueError("mixed or unknown suites")
                 suite = row[0]
                 key, measurement = parse_row(row[1:], header != HEADER,
-                                             cases[suite], versions)
+                                             cases[suite], versions, ecosystem=suite == "ecosystem")
+                if suite == "ecosystem" and measurement.plan != plans.get(key):
+                    raise ValueError(f"unexpected ecosystem sample plan for {key}")
                 if key in rows:
                     raise ValueError(f"duplicate {key}")
                 rows[key] = measurement
@@ -189,10 +205,15 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST):
             first_suite = suite
         tables.append(rows)
 
-    failed = unresolved = paired = 0
+    failed = unresolved = invalid = paired = 0
+    by_baseline = {}
     print("status\tregime\tthreads_requested\tworkload\tbaseline\tmedian_baseline_over_ls\tmin\tmax")
     for key, row in tables[0].items():
-        if row.role == "observation":
+        rejected = {table[key].invalid for table in tables if table[key].invalid}
+        if rejected:
+            invalid += 1
+            print("INVALID-" + "+".join(sorted(rejected)), *key, "", "", "", sep="\t")
+        elif row.role == "observation":
             print("OBSERVATION", *key, "", "", "", sep="\t")
         elif row.side != "paired":
             unresolved += 1
@@ -202,6 +223,8 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST):
             ratios = [table[key].ratio for table in tables]
             miss = min(ratios) <= 1
             failed += miss
+            wins, total = by_baseline.get(key[-1], (0, 0))
+            by_baseline[key[-1]] = wins + (not miss), total + 1
             # statistics.median adds the middle values before dividing by two.
             mid = median(ratios)
             if not math.isfinite(mid):
@@ -209,8 +232,11 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST):
             print("FAIL" if miss else "PASS", *key, mid, min(ratios), max(ratios), sep="\t")
     mode = "strict" if strict else "diagnostic"
     print(f"{mode} {suite}: {len(tables)} run(s), {paired} required pairs, "
-          f"{failed} misses, {unresolved} required cases without pairs", file=sys.stderr)
-    return int(not paired or failed > 0 or (strict and unresolved > 0))
+          f"{failed} misses, {invalid} numerical failures, {unresolved} required cases without pairs", file=sys.stderr)
+    if len(by_baseline) > 1:
+        for name, (wins, count) in sorted(by_baseline.items()):
+            print(f"  {name}: {wins}/{count} faster in every run", file=sys.stderr)
+    return int(not paired or failed > 0 or invalid > 0 or (strict and unresolved > 0))
 
 
 if __name__ == "__main__":

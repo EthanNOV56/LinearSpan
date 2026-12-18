@@ -22,7 +22,7 @@ independent_siblings = [
     ["linearspan-dense", "linearspan-sparse"],
 ]
 # Third-party linalg engines are strictly forbidden in all publishable crates.
-# Only `linearspan-bench` (publish = false) may depend on `faer` / `ndarray` for baseline comparisons.
+# Only the unpublished benchmark runner may depend on comparison libraries.
 forbidden_prod_deps = [
     "faer",
     "nalgebra",
@@ -55,6 +55,7 @@ linearspan-bench = "facade"
 # Benchmark baselines remain strictly quarantined inside `linearspan-bench`.
 amd = ["linearspan-bench"]
 faer = ["linearspan-bench"]
+nalgebra = ["linearspan-bench"]
 ndarray = ["linearspan-bench"]
 criterion = ["linearspan-bench"]
 

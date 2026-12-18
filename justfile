@@ -47,10 +47,11 @@ doc-check:
 msrv:
     cargo +1.88 check --all-targets
 
-# Run all workspace unit, integration, and doc tests
+# Run workspace tests, doctests and the benchmark protocol checks
 test:
     cargo test --workspace
     cargo test --doc --workspace
+    {{python}} -B -m unittest discover -s tools
 
 # Run unit tests for a single crate (e.g., `just test-crate linearspan-core`)
 test-crate crate:
@@ -75,6 +76,11 @@ ci: check msrv test
 # Run release smoke / benchmark CLI
 bench *args:
     cargo run --release -p linearspan-bench -- {{args}}
+
+# Equal-input Rust and NumPy timings. The TSV goes to stdout, diagnostic JSON to stderr.
+bench-ecosystem *args:
+    @cargo build --release -p linearspan-bench
+    @{{python}} -B tools/benchmark_ecosystem.py {{args}}
 
 # List and build archives for all five publishable crates without uploading
 publish-check:

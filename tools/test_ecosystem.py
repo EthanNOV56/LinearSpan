@@ -1,0 +1,177 @@
+"""Validate catalog coverage, comparison rules and numerical failure modes."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+from unittest.mock import patch
+from importlib.util import find_spec
+from pathlib import Path
+import tempfile
+import unittest
+
+if __package__:
+    from . import benchmark_ecosystem as run, compare_benchmarks as compare, ecosystem_plan as plan
+else:
+    import benchmark_ecosystem as run
+    import compare_benchmarks as compare
+    import ecosystem_plan as plan
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_alternation_and_warmups(self):
+        order = []
+
+        class Side:
+            def __init__(self, name):
+                self.name = name
+
+            def sample(self):
+                order.append(self.name)
+                return len(order)
+
+        left, right = run.pair(Side("L"), Side("R"), 2, 3)
+        self.assertEqual("".join(order), "LRRLLRRLLR")
+        self.assertEqual((left, right), ([5, 8, 9], [6, 7, 10]))
+        self.assertEqual(run.stats(left, 2), (4., 2.5))
+
+    def test_many_thread_blocks_alternate_independent_lifetimes(self):
+        for n in (3, 4, 5, 7):
+            self.assertEqual(list(run.blocks(n)), [
+                (0, (n+1)//2), (1, (n+1)//2), (1, n//2), (0, n//2)])
+        self.assertEqual(list(run.blocks(1)), [(0, 1), (1, 1)])
+
+        case = next(plan.cases(4))
+        live, log = [], []
+
+        @contextmanager
+        def worker(binary, case, engine, x, y, payload):
+            self.assertFalse(live)
+            live.append(engine)
+            log.append([engine, 0])
+
+            def sample():
+                log[-1][1] += 1
+                return log[-1][1]
+
+            yield SimpleNamespace(sample=sample, version="1.0")
+            live.pop()
+
+        args = SimpleNamespace(binary=None, profile=False, smoke=False)
+        with patch.object(run, "worker", worker), patch.object(
+                run, "inspect", side_effect=["broken", 2e-17, 3e-18, 4e-17]):
+            a, b, errors, _, _, warmups = run.measure(args, case, "faer", None, None, None)
+        self.assertEqual(log, [[("linearspan", "faer")[i], k+1]
+                               for i, k in run.blocks(case.samples)])
+        self.assertEqual(a, b)
+        self.assertEqual((len(a), warmups, min(a)), (case.samples, 2, 2))
+        self.assertEqual(errors, ["broken", 2e-17])
+
+    def test_one_numerical_failure_excludes_both_timings_and_blocks_a_pass(self):
+        def table(status):
+            rows = ["\t".join(compare.SAMPLED_HEADER)]
+            for k, (key, (warm, inner, count)) in enumerate(plan.sample_plans().items()):
+                regime, t, name, rival = key
+                flag = status if k == 0 else "pass"
+                samples = [",".join([str(v * inner)] * count) for v in (1, 2)]
+                rows.append("\t".join(["ecosystem", regime, t, name, str(flag == "pass").lower(),
+                                       "1", "1", "2", "2", rival, "required", "1.0", flag,
+                                       str(warm), str(inner), *samples]))
+            return "\n".join(rows) + "\n"
+
+        with tempfile.TemporaryDirectory() as root:
+            a, b = (Path(root) / f"{c}.tsv" for c in ("a", "b"))
+            a.write_text(table("pass"))
+            for flag in ("fail-linearspan", "fail-baseline", "fail-linearspan-baseline"):
+                b.write_text(table(flag))
+                with redirect_stdout(StringIO()) as log, redirect_stderr(StringIO()):
+                    self.assertEqual(compare.compare([a, b], strict=True, runs=2), 1)
+                self.assertEqual(log.getvalue().count("INVALID-"), 1)
+                self.assertTrue(log.getvalue().splitlines()[1].startswith("INVALID-" + flag + "\t"))
+                self.assertTrue(log.getvalue().splitlines()[1].endswith("\t\t\t"))
+            b.write_text(table("fail-baseline").replace("\tfalse\t", "\ttrue\t", 1))
+            with self.assertRaisesRegex(ValueError, "comparable"):
+                compare.read_run(b, compare.read_manifest(compare.MANIFEST))
+
+    def test_roles_and_reproducible_catalog(self):
+        cases = [c for t in (1, 4) for c in plan.cases(t)]
+        self.assertEqual(set(c.op for c in cases), set(plan.BLAS + plan.SOLVERS))
+        self.assertEqual(sum(len(c.rivals) for c in cases), len(plan.manifest()))
+        self.assertEqual(set(plan.manifest()), set(plan.sample_plans()))
+        seq = {c.name: c.seed for c in cases if c.threads == 1}
+        for c in cases:
+            self.assertEqual(seq[c.name], c.seed)
+            self.assertEqual("ndarray" in c.rivals, c.op in plan.BLAS and c.threads == 1)
+            self.assertEqual("nalgebra" in c.rivals, c.threads == 1)
+            self.assertIn("faer", c.rivals)
+            self.assertIn("numpy", c.rivals)
+
+    def test_reject_partial_smoke_and_modified_plans(self):
+        catalog = compare.read_manifest(compare.MANIFEST)
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / "partial.tsv"
+            case = next(plan.cases(1))
+            r, t, name, rival = case.key("numpy")
+            raw = ",".join([str(case.inner)] * case.samples)
+            for suite, warmups, problem in [("eco-smoke", 2, "unknown"), ("ecosystem", 1, "plan"),
+                                             ("ecosystem", 2, "missing")]:
+                row = [suite, r, t, name, "true", "1", "1", "1", "1", rival, "required",
+                       "1.0", "pass", str(warmups), str(case.inner), raw, raw]
+                p.write_text("\t".join(compare.SAMPLED_HEADER) + "\n" + "\t".join(row) + "\n")
+                with self.assertRaisesRegex(ValueError, problem):
+                    compare.read_run(p, catalog)
+
+
+@unittest.skipIf(find_spec("numpy") is None, "NumPy is required for numerical self-tests")
+class NumericalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if __package__:
+            from . import ecosystem_validation as validate
+        else:
+            import ecosystem_validation as validate
+        cls.api = validate
+
+    def test_native_kernel_and_independent_checks(self):
+        import numpy as np
+        for op in plan.BLAS + plan.SOLVERS:
+            with self.subTest(op=op):
+                n = 1 if op == "dot" else 8
+                m = 13 if op in ("gram", "weighted", "risk", "lstsq", "gemv") else 8
+                case = plan.Case(op, m, n, 1, 1, 1)
+                x, y = self.api.fixture(case)
+                got = self.api.numpy_kernel(case, x, y)()
+                self.assertLessEqual(self.api.check(case, x, y, got), 1e-12)
+                payload = self.api.pack(case, got)
+                replay = self.api.unpack(case, np.frombuffer(payload, dtype="<f8"))
+                self.assertEqual(payload, self.api.pack(case, replay))
+                self.assertLessEqual(self.api.check(case, x, y, replay), 1e-12)
+                if op in ("svd", "eigh"):
+                    bad = tuple(np.copy(a) for a in got)
+                    bad[0].flat[0] += 0.25
+                else:
+                    bad = np.copy(got)
+                    bad.flat[0] += 0.25
+                with self.assertRaises(ValueError):
+                    self.api.check(case, x, y, bad)
+
+    def test_wire_order_and_truncation(self):
+        import numpy as np
+        c = plan.Case("svd", 2, 2, 1, 1, 1)
+        x = np.arange(10.)
+        u, d, vt = self.api.unpack(c, x)
+        np.testing.assert_array_equal(u, [[2, 4], [3, 5]])
+        np.testing.assert_array_equal(d, [0, 1])
+        np.testing.assert_array_equal(vt, [[6, 7], [8, 9]])
+        with self.assertRaises(ValueError):
+            self.api.unpack(c, x[:-1])
+
+    def test_bitwise_symmetry_and_finiteness(self):
+        import numpy as np
+        c = plan.Case("gram", 2, 2, 1, 1, 1)
+        x, y = np.eye(2), np.empty(0)
+        damaged = x.copy()
+        damaged[0, 1] = -0.
+        with self.assertRaisesRegex(ValueError, "bitwise"):
+            self.api.check(c, x, y, damaged)
+        damaged[0, 1] = np.nan
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            self.api.check(c, x, y, damaged)

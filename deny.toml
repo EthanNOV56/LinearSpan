@@ -40,8 +40,9 @@ deny = [
     { name = "lapack-src", reason = "LinearSpan is 100% pure Rust with zero system BLAS/LAPACK FFI." },
     { name = "openblas-src", reason = "LinearSpan is 100% pure Rust with zero system BLAS/LAPACK FFI." },
     { name = "ndarray-linalg", reason = "LinearSpan forbids C/Fortran BLAS/LAPACK bindings." },
-    { name = "nalgebra", reason = "LinearSpan is an independent pure-Rust linalg engine." },
-    { name = "num-complex", wrappers = ["faer", "faer-traits", "gemm", "gemm-common", "gemm-c32", "gemm-c64", "gemm-f32", "gemm-f64", "nano-gemm", "nano-gemm-c32", "nano-gemm-c64", "pulp"], reason = "LinearSpan publishable crates use zero-dep Complex64; num-complex is permitted only inside benchmark-only faer." },
+    { name = "nalgebra", wrappers = ["linearspan-bench"], reason = "Only the unpublished benchmark runner may compare nalgebra." },
+    { name = "ndarray", wrappers = ["linearspan-bench"], reason = "Only the unpublished benchmark runner may compare ndarray." },
+    { name = "num-complex", wrappers = ["faer", "faer-traits", "gemm", "gemm-common", "gemm-c32", "gemm-c64", "gemm-f32", "gemm-f64", "nano-gemm", "nano-gemm-c32", "nano-gemm-c64", "pulp", "nalgebra", "ndarray", "simba"], reason = "Publishable crates use zero-dependency Complex64. Only benchmark dependencies use num-complex." },
 ]
 
 [sources]

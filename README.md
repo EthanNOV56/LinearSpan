@@ -100,6 +100,7 @@ Use `Par::Seq` when a caller already parallelizes over panels or dates.
 - [Numerical decisions, derivations and counterexamples](docs/NUMERICS.md)
 - [Architecture and memory model](docs/ARCHITECTURE.md)
 - [Measured performance and numerical accuracy](docs/benchmarks.md)
+- [Regression cases from faer, ndarray, nalgebra and NumPy](docs/developer/upstream-regressions.md)
 - [Release criteria and caller coverage](docs/developer/release-readiness.md)
 - [Core types](crates/linearspan-core/README.md) and [BLAS kernels](crates/linearspan-blas/README.md)
 - [Dense solvers](crates/linearspan-dense/README.md) and [sparse solvers](crates/linearspan-sparse/README.md)
@@ -115,6 +116,7 @@ just miri-avx2  # Miri strict-provenance + AVX2+FMA checks on L1 SIMD kernels
 just bench --oracles    # NIST StRD and faer differential checks
 just bench --scipy      # independent comparisons via python3 with NumPy and SciPy
 just bench --bench-small  # single-thread small matrix timings
+just bench-ecosystem --smoke  # quick four-library integration check, requires NumPy
 ```
 
 ## License

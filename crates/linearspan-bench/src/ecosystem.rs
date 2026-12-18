@@ -1,0 +1,278 @@
+//! Synchronous worker for the cross-library benchmarks in tools/benchmark_ecosystem.py.
+//! Each process prepares one immutable fixture and warms all reusable buffers.
+//! Only the kernel loop runs between the two clock reads. Process startup,
+//! deserialization, result extraction, IPC and independent checks stay outside.
+
+mod faer_adapter;
+mod linearspan_adapter;
+mod nalgebra_adapter;
+mod ndarray_adapter;
+
+use std::hint::black_box;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Dot,
+    Gemv,
+    Gemm,
+    Gram,
+    Weighted,
+    Risk,
+    Cholesky,
+    Solve,
+    LeastSquares,
+    SymEig,
+    Svd,
+}
+
+struct Job {
+    op: Op,
+    m: usize,
+    n: usize,
+    threads: usize,
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl Job {
+    fn row_major(&self) -> bool {
+        matches!(self.op, Op::Risk | Op::Gemv)
+    }
+    fn scale(&self) -> f64 {
+        1.0 / (self.m - 1) as f64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    LinearSpan,
+    Faer,
+    Ndarray,
+    Nalgebra,
+}
+
+impl Engine {
+    fn version(self) -> &'static str {
+        match self {
+            Self::LinearSpan => env!("CARGO_PKG_VERSION"),
+            Self::Faer => "0.23.2",
+            Self::Ndarray => "0.17.2",
+            Self::Nalgebra => "0.34.2",
+        }
+    }
+}
+
+fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
+    let mut fields = header.split_whitespace();
+    let engine = match fields.next() {
+        Some("linearspan") => Engine::LinearSpan,
+        Some("faer") => Engine::Faer,
+        Some("ndarray") => Engine::Ndarray,
+        Some("nalgebra") => Engine::Nalgebra,
+        _ => return Err("unknown ecosystem engine".into()),
+    };
+    use Op::*;
+    let op = match fields.next() {
+        Some("dot") => Dot,
+        Some("gemv") => Gemv,
+        Some("gemm") => Gemm,
+        Some("gram") => Gram,
+        Some("weighted") => Weighted,
+        Some("risk") => Risk,
+        Some("cholesky") => Cholesky,
+        Some("solve") => Solve,
+        Some("lstsq") => LeastSquares,
+        Some("eigh") => SymEig,
+        Some("svd") => Svd,
+        _ => return Err("unknown ecosystem operation".into()),
+    };
+    let mut field = || {
+        fields
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&x| x > 0)
+            .ok_or("expected a positive integer")
+    };
+    let (m, n, threads, inner) = (field()?, field()?, field()?, field()?);
+    // Bound input, output and solver storage before allocating anything.
+    if fields.next().is_some()
+        || !matches!(threads, 1 | 4)
+        || inner > 1_000_000
+        || n > 2048
+        || m.checked_mul(n).is_none_or(|x| x > 4_194_304)
+        || (matches!(engine, Engine::Ndarray | Engine::Nalgebra) && threads != 1)
+        || (matches!(op, Dot | Gemv) && threads != 1)
+        || (matches!(op, Cholesky | Solve | LeastSquares | SymEig | Svd)
+            && engine == Engine::Ndarray)
+        || match op {
+            Dot => n != 1,
+            Gemm | Cholesky | Solve | SymEig | Svd => m != n,
+            LeastSquares => m < n,
+            Risk => m < 2,
+            _ => false,
+        }
+    {
+        return Err("invalid ecosystem shape, thread budget or kernel".into());
+    }
+    let rhs = match op {
+        Dot | Weighted | Solve | LeastSquares => m,
+        Gemm => m * n,
+        Risk | Gemv => n,
+        _ => 0,
+    };
+    Ok((
+        engine,
+        Job {
+            op,
+            m,
+            n,
+            threads,
+            x: vec![0.; m * n],
+            y: vec![0.; rhs],
+        },
+        inner,
+    ))
+}
+
+struct Session {
+    input: BufReader<io::Stdin>,
+    output: BufWriter<io::Stdout>,
+    inner: usize,
+}
+
+type Capture<'a> = Option<&'a mut Vec<f64>>;
+
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+// Return every matrix in logical column-major order regardless of the native
+// layout. The validation packet is never built by a timed invocation.
+fn matrix(dst: &mut Vec<f64>, rows: usize, cols: usize, get: impl Fn(usize, usize) -> f64) {
+    for j in 0..cols {
+        dst.extend((0..rows).map(|i| get(i, j)));
+    }
+}
+
+fn read_values(input: &mut impl Read, into: &mut [f64]) -> Result<(), String> {
+    let mut block = [0u8; 8192];
+    for values in into.chunks_mut(1024) {
+        let bytes = &mut block[..values.len() * 8];
+        input.read_exact(bytes).map_err(error)?;
+        for (slot, &raw) in values.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *slot = f64::from_le_bytes(raw);
+            if !slot.is_finite() {
+                return Err("non-finite benchmark input".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Session {
+    fn run(&mut self, mut f: impl FnMut(Capture<'_>) -> Result<(), String>) -> Result<(), String> {
+        loop {
+            let mut cmd = [0];
+            self.input.read_exact(&mut cmd).map_err(error)?;
+            match cmd[0] {
+                b't' => {
+                    let start = Instant::now();
+                    for _ in 0..self.inner {
+                        f(None)?;
+                    }
+                    let elapsed = start.elapsed().as_nanos();
+                    writeln!(self.output, "{elapsed}").map_err(error)?;
+                }
+                b'v' => {
+                    let mut data = Vec::new();
+                    f(Some(&mut data))?;
+                    writeln!(self.output, "{}", data.len()).map_err(error)?;
+                    for x in data {
+                        self.output.write_all(&x.to_le_bytes()).map_err(error)?;
+                    }
+                }
+                b'q' => return Ok(()),
+                _ => return Err("invalid sample command".into()),
+            }
+            self.output.flush().map_err(error)?;
+        }
+    }
+}
+
+pub(crate) fn worker() -> Result<(), String> {
+    let mut input = BufReader::new(io::stdin());
+    let mut header = String::new();
+    input
+        .by_ref()
+        .take(256)
+        .read_line(&mut header)
+        .map_err(error)?;
+    if !header.ends_with('\n') {
+        return Err("invalid ecosystem header".into());
+    }
+    let (engine, mut job, inner) = parse(&header)?;
+    read_values(&mut input, &mut job.x)?;
+    read_values(&mut input, &mut job.y)?;
+    let mut session = Session {
+        input,
+        output: BufWriter::new(io::stdout()),
+        inner,
+    };
+    writeln!(session.output, "{}", engine.version()).map_err(error)?;
+    session.output.flush().map_err(error)?;
+    let job = black_box(&job);
+    match engine {
+        Engine::LinearSpan => linearspan_adapter::run(&mut session, job),
+        Engine::Faer => faer_adapter::run(&mut session, job),
+        Engine::Ndarray => ndarray_adapter::run(&mut session, job),
+        Engine::Nalgebra => nalgebra_adapter::run(&mut session, job),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_shapes_and_thread_budgets() {
+        for arg in [
+            "unknown dot 9 1 1 1",
+            "faer z 4 4 1 1",
+            "faer gemm 2 6 1 1",
+            "linearspan risk 1 5 1 2",
+            "ndarray svd 8 8 1 1",
+            "nalgebra gemv 4 8 4 1",
+            "ndarray gram 1 18446744073709551615 1 1",
+            "faer dot 9 1 1 0",
+            "faer lstsq 5 8 1 1",
+            "linearspan cholesky 8 8 1 1 x",
+        ] {
+            assert!(parse(arg).is_err(), "{arg}");
+        }
+        let (_, job, inner) = parse("linearspan weighted 17 3 4 8").unwrap();
+        assert_eq!((job.x.len(), job.y.len(), inner), (51, 17, 8));
+    }
+
+    #[test]
+    fn exact_wire_values_and_malformed_packets() {
+        let mut out = [0.; 1];
+        read_values(&mut &(-0.0_f64).to_le_bytes()[..], &mut out).unwrap();
+        assert_eq!(out[0].to_bits(), (-0_f64).to_bits());
+        assert!(read_values(&mut &[0; 7][..], &mut out).is_err());
+        assert!(read_values(&mut &f64::NAN.to_le_bytes()[..], &mut out).is_err());
+    }
+
+    #[test]
+    fn reported_versions_match_the_dependency_pins() {
+        let manifest = include_str!("../Cargo.toml");
+        for (name, engine) in [
+            ("faer", Engine::Faer),
+            ("ndarray", Engine::Ndarray),
+            ("nalgebra", Engine::Nalgebra),
+        ] {
+            let prefix = format!("{name} = {{ version = \"={}\"", engine.version());
+            assert!(manifest.lines().any(|line| line.starts_with(&prefix)));
+        }
+    }
+}

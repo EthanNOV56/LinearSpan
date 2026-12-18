@@ -51,6 +51,10 @@ class BenchTests(unittest.TestCase):
         for shape in ("20x5", "32x16"):
             for mode in ("owned", "reuse"):
                 rows.append(self.rows[0].replace("first", f"SmallQr factor+solve {shape} ({mode})"))
+        for name in ("Cholesky in-place 128x128 (reuse)", "SymEig N=32",
+                     "SmallQr 10000 distinct 20x5 row-major (reuse)"):
+            rows.append(self.rows[0].replace("first", name))
+        rows.append(self.rows[0].replace("first", "SymEig N=128").replace("small\t1", "small\t3"))
         self.assertEqual(bench.compare([self.write(rows)]), 0)
         with self.assertRaisesRegex(ValueError, "missing"):
             bench.compare([self.write(rows[:-1])])
