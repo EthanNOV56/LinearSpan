@@ -1,20 +1,13 @@
-//! Unified pure-Rust numerical linear algebra facade for LinearSpan.
+//! Pure Rust linear algebra for dense, sparse and banded systems.
 //!
-//! `linearspan` permanently enforces `#![forbid(unsafe_code)]`, ships **zero external dependencies
-//! by default** (with optional `rayon` and `serde` features off by default), and re-exports the
-//! layered workspace crates:
+//! Use [`MatRef`] to borrow existing data and [`Mat`] to own a matrix.
+//! [`core`] and [`blas`] are always available. The default features also
+//! provide `dense` and `sparse` solvers and enable `simd` dispatch.
+//! Enable `rayon` for parallel GEMM or `serde` for `Mat<f64>` serialization.
 //!
-//! - [`core`] (`linearspan-core`): strided views (`MatRef`, `MatMut`), dual-layout owned
-//!   matrices (`Mat`), 64-byte aligned scratch (`AlignedVec`, `Workspace`), parallelism contracts
-//!   (`Par`, `ParallelExecutor`), and exact scalar numerics (`ExactAccumulator`, `l2_norm`).
-//! - [`blas`] (`linearspan-blas`): BLAS-1/2/3 kernels, compact-WY Householder, Givens rotations,
-//!   and runtime-dispatched SIMD microkernels with a 100% safe scalar fallback.
-//! - `dense` (`linearspan-dense`, gated by the default `dense` feature): Cholesky, LU,
-//!   column-pivoted/small/streaming QR, Cuppen D&C symmetric & generalized EVD, D&C thin SVD,
-//!   Real Schur eigensolver, and discrete matrix equations.
-//! - `sparse` (`linearspan-sparse`, gated by the default `sparse` feature): relative-offset
-//!   CSR/CSC views and owned matrices, SpMV/SpMM, Jacobi-PCG, banded SPD Cholesky + Takahashi
-//!   trace, AMD ordering, and simplicial sparse Cholesky.
+//! Matrix products and solvers use `f64`. Both `f32` and `f64` work with
+//! dense views and sparse views. CSR accepts a nonzero pointer base.
+//! CSC column pointers start at zero.
 //!
 //! # Examples
 //!
@@ -140,8 +133,8 @@ pub use linearspan_dense as dense;
 pub use linearspan_sparse as sparse;
 
 pub use linearspan_core::{
-    AlignedVec, Col, ColMut, ColRef, Complex64, Error, ExactAccumulator, Float, Layout, Mat,
-    MatMut, MatRef, Par, ParallelExecutor, Result, SeqExecutor, Workspace, WorkspaceFrame,
+    AlignedVec, Col, ColMut, ColRef, Complex64, CsrStorage, Error, ExactAccumulator, Float, Layout,
+    Mat, MatMut, MatRef, Par, ParallelExecutor, Result, SeqExecutor, Workspace, WorkspaceFrame,
     WorkspaceScalar, Zeroable, dd_add_with_err, exact_pow2_scale, frobenius_norm, l2_norm,
     neumaier_sum, two_prod, two_sum,
 };

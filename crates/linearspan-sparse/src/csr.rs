@@ -5,7 +5,7 @@
 
 use core::ops::Range;
 
-use linearspan_core::{Error, Float, Result};
+use linearspan_core::{CsrStorage, Error, Float, Result, csr::CsrBuffers};
 
 /// Zero-copy Compressed Sparse Row (CSR) view over borrowed slices.
 ///
@@ -16,11 +16,17 @@ use linearspan_core::{Error, Float, Result};
 /// without allocating or rewriting `indptr`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CsrView<'a, T: Float> {
-    nrows: usize,
-    ncols: usize,
-    indptr: &'a [usize],
-    indices: &'a [u32],
-    values: &'a [T],
+    storage: CsrStorage<'a, T>,
+}
+
+fn validate_values<T: Float>(values: &[T]) -> Result<()> {
+    if let Some(index) = values.iter().position(|value| !value.is_finite_val()) {
+        return Err(Error::NonFiniteInput {
+            name: "values".to_owned(),
+            index,
+        });
+    }
+    Ok(())
 }
 
 impl<'a, T: Float> CsrView<'a, T> {
@@ -42,192 +48,72 @@ impl<'a, T: Float> CsrView<'a, T> {
         indices: &'a [u32],
         values: &'a [T],
     ) -> Result<Self> {
-        let expected_indptr_len = nrows.checked_add(1).ok_or_else(|| Error::InvalidInput {
-            detail: "CSR row count overflows usize when adding 1".to_owned(),
-        })?;
-        if indptr.len() != expected_indptr_len {
-            return Err(Error::DimensionMismatch {
-                context: "CSR indptr length".to_owned(),
-                expected: expected_indptr_len,
-                actual: indptr.len(),
-            });
-        }
-
-        let base = *indptr.first().ok_or_else(|| Error::InvalidInput {
-            detail: "CSR indptr cannot be empty".to_owned(),
-        })?;
-        for row in 0..nrows {
-            let cur = indptr
-                .get(row)
-                .copied()
-                .ok_or_else(|| Error::InvalidInput {
-                    detail: "CSR indptr index out of bounds".to_owned(),
-                })?;
-            let next = indptr
-                .get(row + 1)
-                .copied()
-                .ok_or_else(|| Error::InvalidInput {
-                    detail: "CSR indptr index out of bounds".to_owned(),
-                })?;
-            if next < cur {
-                return Err(Error::InvalidInput {
-                    detail: format!(
-                        "CSR indptr is not non-decreasing at row {row}: {cur} > {next}"
-                    ),
-                });
-            }
-        }
-
-        let last = *indptr.last().ok_or_else(|| Error::InvalidInput {
-            detail: "CSR indptr cannot be empty".to_owned(),
-        })?;
-        let nnz = last.checked_sub(base).ok_or_else(|| Error::InvalidInput {
-            detail: "CSR indptr end offset precedes base offset".to_owned(),
-        })?;
-
-        if indices.len() != nnz {
-            return Err(Error::DimensionMismatch {
-                context: "CSR indices length".to_owned(),
-                expected: nnz,
-                actual: indices.len(),
-            });
-        }
-        if values.len() != nnz {
-            return Err(Error::DimensionMismatch {
-                context: "CSR values length".to_owned(),
-                expected: nnz,
-                actual: values.len(),
-            });
-        }
-
-        for row in 0..nrows {
-            let start = indptr
-                .get(row)
-                .and_then(|&p| p.checked_sub(base))
-                .ok_or_else(|| Error::InvalidInput {
-                    detail: "CSR indptr offset underflow".to_owned(),
-                })?;
-            let end = indptr
-                .get(row + 1)
-                .and_then(|&p| p.checked_sub(base))
-                .ok_or_else(|| Error::InvalidInput {
-                    detail: "CSR indptr offset underflow".to_owned(),
-                })?;
-
-            let row_indices = indices.get(start..end).ok_or_else(|| Error::InvalidInput {
-                detail: "CSR row index slice out of bounds".to_owned(),
-            })?;
-            let row_values = values.get(start..end).ok_or_else(|| Error::InvalidInput {
-                detail: "CSR row value slice out of bounds".to_owned(),
-            })?;
-
-            let mut prev_col: Option<u32> = None;
-            for (offset, (&col, &val)) in row_indices.iter().zip(row_values.iter()).enumerate() {
-                let col_usize = usize::try_from(col).map_err(|_| Error::InvalidInput {
-                    detail: format!("CSR column index {col} cannot be represented as usize"),
-                })?;
-                if col_usize >= ncols {
-                    return Err(Error::InvalidInput {
-                        detail: format!(
-                            "CSR column index {col_usize} out of bounds for ncols={ncols} in row {row}"
-                        ),
-                    });
-                }
-                if let Some(prev) = prev_col
-                    && col <= prev
-                {
-                    return Err(Error::InvalidInput {
-                        detail: format!(
-                            "CSR column indices in row {row} are not strictly increasing: {prev} followed by {col}"
-                        ),
-                    });
-                }
-                if !val.is_finite_val() {
-                    return Err(Error::NonFiniteInput {
-                        name: "values".to_owned(),
-                        index: start + offset,
-                    });
-                }
-                prev_col = Some(col);
-            }
-        }
-
-        Ok(Self {
-            nrows,
-            ncols,
-            indptr,
-            indices,
-            values,
-        })
+        let storage = CsrStorage::new(nrows, ncols, indptr, indices, values)?;
+        validate_values(values)?;
+        Ok(Self { storage })
     }
 
     /// Number of rows in this view.
     #[inline]
     #[must_use]
     pub const fn nrows(&self) -> usize {
-        self.nrows
+        self.storage.nrows()
     }
 
     /// Number of columns in this view.
     #[inline]
     #[must_use]
     pub const fn ncols(&self) -> usize {
-        self.ncols
+        self.storage.ncols()
     }
 
     /// Number of explicitly stored entries in this view.
     #[inline]
     #[must_use]
     pub const fn nnz(&self) -> usize {
-        self.values.len()
+        self.storage.nnz()
     }
 
     /// Returns `true` if either dimension is zero.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.nrows == 0 || self.ncols == 0
+        self.nrows() == 0 || self.ncols() == 0
     }
 
     /// Raw row-pointer slice (length `nrows + 1`), interpreted relative to `indptr()[0]`.
     #[inline]
     #[must_use]
     pub const fn indptr(&self) -> &'a [usize] {
-        self.indptr
+        self.storage.indptr()
     }
 
     /// Base offset `indptr()[0]` subtracted from all entries of `indptr()`.
     #[inline]
     #[must_use]
     pub fn base_offset(&self) -> usize {
-        self.indptr.first().copied().unwrap_or(0)
+        self.storage.base_offset()
     }
 
     /// Column indices for all stored entries in this view.
     #[inline]
     #[must_use]
     pub const fn indices(&self) -> &'a [u32] {
-        self.indices
+        self.storage.indices()
     }
 
     /// Values for all stored entries in this view.
     #[inline]
     #[must_use]
     pub const fn values(&self) -> &'a [T] {
-        self.values
+        self.storage.values()
     }
 
     /// Borrow the `(column_indices, values)` slices for `row`, or `None` if `row >= nrows`.
     #[inline]
     #[must_use]
     pub fn row_entries(&self, row: usize) -> Option<(&'a [u32], &'a [T])> {
-        if row >= self.nrows {
-            return None;
-        }
-        let base = *self.indptr.first()?;
-        let start = self.indptr.get(row)?.checked_sub(base)?;
-        let end = self.indptr.get(row + 1)?.checked_sub(base)?;
-        Some((self.indices.get(start..end)?, self.values.get(start..end)?))
+        self.storage.row_entries(row)
     }
 
     /// Zero-copy O(1) row-range slice preserving relative-`indptr` semantics.
@@ -237,52 +123,8 @@ impl<'a, T: Float> CsrView<'a, T> {
     /// Returns [`Error::InvalidInput`] if `row_range.start > row_range.end` or
     /// `row_range.end > self.nrows()`.
     pub fn slice_rows(&self, row_range: Range<usize>) -> Result<Self> {
-        if row_range.start > row_range.end || row_range.end > self.nrows {
-            return Err(Error::InvalidInput {
-                detail: format!(
-                    "invalid row range {}..{} for CSR matrix with {} rows",
-                    row_range.start, row_range.end, self.nrows
-                ),
-            });
-        }
-        let base = self.base_offset();
-        let indptr = self
-            .indptr
-            .get(row_range.start..=row_range.end)
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "CSR row slice exceeds indptr length".to_owned(),
-            })?;
-        let val_start = indptr
-            .first()
-            .and_then(|&p| p.checked_sub(base))
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "CSR indptr start offset underflow".to_owned(),
-            })?;
-        let val_end = indptr
-            .last()
-            .and_then(|&p| p.checked_sub(base))
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "CSR indptr end offset underflow".to_owned(),
-            })?;
-        let indices = self
-            .indices
-            .get(val_start..val_end)
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "CSR indices slice out of bounds".to_owned(),
-            })?;
-        let values = self
-            .values
-            .get(val_start..val_end)
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "CSR values slice out of bounds".to_owned(),
-            })?;
-
         Ok(Self {
-            nrows: row_range.end - row_range.start,
-            ncols: self.ncols,
-            indptr,
-            indices,
-            values,
+            storage: self.storage.slice_rows(row_range)?,
         })
     }
 
@@ -293,7 +135,7 @@ impl<'a, T: Float> CsrView<'a, T> {
     #[inline]
     #[must_use]
     pub fn get(&self, row: usize, col: usize) -> Option<T> {
-        if row >= self.nrows || col >= self.ncols {
+        if row >= self.nrows() || col >= self.ncols() {
             return None;
         }
         let col_u32 = u32::try_from(col).ok()?;
@@ -312,14 +154,8 @@ impl<'a, T: Float> CsrView<'a, T> {
     /// Materialize this view as an owned [`CsrMat`] with `indptr` rebased to start at `0`.
     #[must_use]
     pub fn to_owned_mat(&self) -> CsrMat<T> {
-        let base = self.base_offset();
-        let indptr = self.indptr.iter().map(|&p| p - base).collect();
         CsrMat {
-            nrows: self.nrows,
-            ncols: self.ncols,
-            indptr,
-            indices: self.indices.to_vec(),
-            values: self.values.to_vec(),
+            buffers: self.storage.into(),
         }
     }
 }
@@ -330,11 +166,7 @@ impl<'a, T: Float> CsrView<'a, T> {
 /// [`CsrMat::as_view`] and [`CsrMat::slice_rows`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsrMat<T: Float> {
-    nrows: usize,
-    ncols: usize,
-    indptr: Vec<usize>,
-    indices: Vec<u32>,
-    values: Vec<T>,
+    buffers: CsrBuffers<T>,
 }
 
 impl<T: Float> CsrMat<T> {
@@ -350,14 +182,9 @@ impl<T: Float> CsrMat<T> {
         indices: Vec<u32>,
         values: Vec<T>,
     ) -> Result<Self> {
-        let _ = CsrView::new(nrows, ncols, &indptr, &indices, &values)?;
-        Ok(Self {
-            nrows,
-            ncols,
-            indptr,
-            indices,
-            values,
-        })
+        let buffers = CsrBuffers::new(nrows, ncols, indptr, indices, values)?;
+        validate_values(buffers.as_storage().values())?;
+        Ok(Self { buffers })
     }
 
     /// Construct an all-zero CSR matrix with shape `(nrows, ncols)` and `nnz == 0`.
@@ -370,13 +197,13 @@ impl<T: Float> CsrMat<T> {
         let len = nrows.checked_add(1).ok_or_else(|| Error::InvalidInput {
             detail: "CSR row count overflows usize when adding 1".to_owned(),
         })?;
-        Ok(Self {
+        Self::new(
             nrows,
             ncols,
-            indptr: crate::filled_vec(len, 0)?,
-            indices: Vec::new(),
-            values: Vec::new(),
-        })
+            crate::filled_vec(len, 0)?,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
     /// Borrow this matrix as a zero-copy [`CsrView`].
@@ -384,11 +211,7 @@ impl<T: Float> CsrMat<T> {
     #[must_use]
     pub fn as_view(&self) -> CsrView<'_, T> {
         CsrView {
-            nrows: self.nrows,
-            ncols: self.ncols,
-            indptr: &self.indptr,
-            indices: &self.indices,
-            values: &self.values,
+            storage: self.buffers.as_storage(),
         }
     }
 
@@ -396,49 +219,49 @@ impl<T: Float> CsrMat<T> {
     #[inline]
     #[must_use]
     pub const fn nrows(&self) -> usize {
-        self.nrows
+        self.buffers.as_storage().nrows()
     }
 
     /// Number of columns.
     #[inline]
     #[must_use]
     pub const fn ncols(&self) -> usize {
-        self.ncols
+        self.buffers.as_storage().ncols()
     }
 
     /// Number of explicitly stored entries.
     #[inline]
     #[must_use]
     pub fn nnz(&self) -> usize {
-        self.values.len()
+        self.buffers.as_storage().nnz()
     }
 
     /// Returns `true` if either dimension is zero.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.nrows == 0 || self.ncols == 0
+        self.nrows() == 0 || self.ncols() == 0
     }
 
     /// Raw row-pointer slice (length `nrows + 1`).
     #[inline]
     #[must_use]
     pub fn indptr(&self) -> &[usize] {
-        &self.indptr
+        self.buffers.as_storage().indptr()
     }
 
     /// Column indices slice.
     #[inline]
     #[must_use]
     pub fn indices(&self) -> &[u32] {
-        &self.indices
+        self.buffers.as_storage().indices()
     }
 
     /// Stored values slice.
     #[inline]
     #[must_use]
     pub fn values(&self) -> &[T] {
-        &self.values
+        self.buffers.as_storage().values()
     }
 
     /// Borrow `(column_indices, values)` for `row`, or `None` if `row >= nrows`.
@@ -605,5 +428,28 @@ mod tests {
             mat.slice_rows(0..4),
             Err(Error::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn first_nonfinite_offset_is_relative_to_the_values_slice() {
+        fn check<T: linearspan_core::Float>(bad: T) {
+            let values = [T::ONE, T::ZERO, bad, bad];
+            let ptr = [15, 16, 16, 19];
+            let cols = [0, 0, 1, 2];
+            assert!(matches!(
+                CsrView::new(3, 3, &ptr, &cols, &values),
+                Err(Error::NonFiniteInput { index: 2, .. })
+            ));
+            assert!(matches!(
+                CsrMat::new(3, 3, ptr.to_vec(), cols.to_vec(), values.to_vec()),
+                Err(Error::NonFiniteInput { index: 2, .. })
+            ));
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            check(value);
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            check(value);
+        }
     }
 }

@@ -9,27 +9,37 @@
 
 ### 1.1 Relative-Offset CSR & CSC Views and Owned Containers (`csr.rs`, `csc.rs`)
 - **`CsrView<'a, T: Float>` & `CsrMat<T: Float>`:**
-  - `indptr: &[usize]` interpreted **relative to `indptr[0]`**, enabling $O(1)$ zero-copy `slice_rows(row_range)` directly matching `arborsum-core/src/dataset/views.rs::CsrView`!
-  - Strictly increasing `indices: &[u32]` (or `usize` adapter), `values: &[T]`, implicit `0.0`, binary-search `get` / `get_or_zero`.
+  - Reuse [`CsrStorage`](core.md) for structural validation and O(1) row slices with relative `indptr: &[usize]` and strictly increasing per-row `indices: &[u32]`.
+  - Numerical views and owned matrices must also reject `NaN` and `±Inf` with `Error::NonFiniteInput` at the first offending value offset. Only validated finite inputs may enter sparse products. ArborSum dataset code can retain non-finite payloads in core storage.
+  - `get` uses binary search for explicit entries. `get_or_zero` supplies implicit zeros.
 - **`CscView<'a, T: Float>` & `CscMat<f64>`:**
   - `CscMat::from_triplets(nrows, ncols, triplets: &[(usize, usize, f64)])` with deterministic duplicate summing, upfront bounds & finite validation.
-  - Accessors: `nrows`, `ncols`, `nnz`, `get`, `col_ptr`, `row_idx`, `values`, `to_dense`.
+  - Expose `nrows`, `ncols`, `nnz`, `get`, `col_ptr`, `row_idx`, `values`, `to_dense_col_major` and `to_dense_row_major`. CSC column pointers start at zero.
   - Direct replacement for `so-linalg/src/sparse.rs::SparseCsc` (eliminating `faer::sparse`).
 
 ### 1.2 Sparse Matrix Products (`spmv.rs`)
-- `spmv_into` / `spmv` ($y = A x$) and `spmv_t_into` ($y = A^\top x$) for both `CsrView`/`CsrMat` and `CscView`/`CscMat`.
-- `spmm_into` ($C = A B$ for dense `MatRef`/`MatMut`) supporting future `arborsum` `gblinear` / multi-output CSR scoring.
+- `spmv_csr` and `spmv_csc` compute $y = A x$ from views. Use their `_into` variants for reusable outputs and `spmv_t_csr_into` or `spmv_t_csc_into` for $y = A^\top x$.
+- Multi-output CSR scoring in `arborsum` requires $C = A B$ with dense `MatRef`/`MatMut`. The current `spmm_csr_into` takes packed row-major slices.
 
 ### 1.3 Iterative Sparse SPD Solver (`pcg.rs`)
-- `solve_spd_cg` / `solve_spd_cg_into` (Jacobi-preconditioned Conjugate Gradient over `CscView`/`CscMat`, zero heap allocation inside iteration loop via `Workspace`, relative residual stopping $\|b - Ax\|_2 \le \text{tol} \cdot \|b\|_2$, non-positive curvature $p^\top A p \le 0$ detection returning `Error::NotPositiveDefinite`).
+- `CscMat::solve_spd_cg` and `solve_spd_cg_into` use Jacobi-preconditioned Conjugate Gradient with both triangles stored. Require zero heap allocations inside the iteration loop, true relative residual stopping $\|b - Ax\|_2 \le \text{tol} \cdot \|b\|_2$ and `Error::NotPositiveDefinite` for $p^\top A p \le 0$. The current reusable buffer is `PcgScratch`. The common `Workspace` requirement remains open.
 - Replaces `so-linalg/src/sparse.rs::SparseCsc::solve_spd_cg`.
 
 ### 1.4 AMD Fill-Reducing Ordering (`amd.rs`, `carbon-high`)
 - Pure-Rust Approximate Minimum Degree (Amestoy–Davis–Duff 1996/2004) ordering over symmetric sparsity patterns:
   - `amd_order(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> Result<AmdOrder>` returning permutation `perm`, inverse permutation `inv_perm`, and symbolic fill estimate `estimated_lnz` (exact elimination-tree column counts via Gilbert–Ng–Peyton / Davis CSparse `ereach`!).
-- **Dual concrete callers:**
-  1. Fill-reducing ordering for `SimplicialCholesky` (replaces `faer::sparse` AMD),
-  2. Pre-allocation KKT fill-bound verification in `alfars-book/src/controls.rs` (eliminates external `amd = "=0.2.2"` dependency!).
+- **Fill and memory accounting.** `AmdOrder::estimated_lnz()` counts symbolic
+  entries **including the diagonal** for the returned permutation. Public
+  `amd_order` symmetrizes the supplied pattern. `SparseCholesky` derives its
+  pattern from the lower triangle. Compare counts on equivalent graphs.
+- **KKT memory admission in `alfars-book/src/controls.rs`.** A count for one
+  permutation cannot bound fill for a different permutation. Before using
+  this API for admission, reproduce the ordering actually used by Clarabel
+  on the same assembled pattern, with matching settings, index widths and
+  diagonal conventions. Verify the count against that ordering's symbolic
+  factor and account for all required buffers with checked byte arithmetic.
+  Reject overflow or unverifiable bounds. A low fill count on a synthetic
+  graph alone cannot establish compatibility with `amd = "=0.2.2"`.
 
 ### 1.5 Simplicial Sparse Cholesky (`cholesky.rs`, `carbon-high`)
 - Left-looking / up-looking simplicial sparse $P A P^\top = L L^\top$ (Davis *Direct Methods for Sparse Linear Systems*):
@@ -51,6 +61,6 @@
 ## 2. Verification & Accuracy Gates
 
 - `SparseCholesky` and `solve_spd_cg` verified against dense `Cholesky` and SciPy (`scipy.sparse.linalg.spsolve` / CHOLMOD reference) on banded, 2D-grid Laplacian, block-arrow, and random diagonally-dominant SPD sparse graphs (`<= 1e-12` direct, `<= 1e-10` PCG).
-- `amd_order` fill-in (`nnz(L)`) verified strictly better than natural ordering on 2D grid Laplacians and arrow graphs, and consistent with `alfars-book` KKT fill bounds.
+- `amd_order` fill-in (`nnz(L)`) must beat natural ordering on 2D grid Laplacians and arrow graphs. Separately test Clarabel ordering and symbolic counts on KKT fixtures, including ties, dense rows and budget boundaries. Any underestimate blocks release.
 - `solve_banded_spd` and `banded_spd_trace_ainv_b` verified against exact dense `Cholesky::inverse` on $b \in \{1, 2, 3, 5\}$ (`<= 1e-11`), plus $n = 100{,}000$ HP-filter scale test.
-- `CsrView::slice_rows` zero-copy relative-`indptr` invariants verified identically to `arborsum-core`.
+- Verify `CsrView::slice_rows` preserves the core relative-offset invariants and the numerical constructor rejects the same non-finite payloads that core storage accepts.

@@ -378,6 +378,21 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
         Ok(())
     }
 
+    /// Removes and returns the last element, or returns `None` if empty.
+    ///
+    /// ArborSum's `arborsum-core` arena can reuse the allocation after a pop.
+    /// The caller takes ownership of the returned value, including its destructor.
+    #[inline]
+    pub fn pop(&mut self) -> Option<T> {
+        self.len = self.len.checked_sub(1)?;
+        let last = self.ptr.as_ptr().wrapping_add(self.len);
+        // SAFETY: The old length was nonzero and at most capacity, so `last` is the
+        // final initialized, T-aligned slot. For a ZST the byte offset is zero and
+        // the non-null aligned dangling pointer suffices. The exclusive borrow and
+        // shortened length transfer ownership exactly once, without a second drop.
+        Some(unsafe { last.read() })
+    }
+
     /// Overwrites all `0..self.len()` elements in place with all-zero bytes (`0.0` / `0`).
     #[inline]
     pub fn zero_fill(&mut self)
@@ -764,6 +779,52 @@ mod tests {
             assert_eq!(drops.get(), 8);
         }
         assert_eq!(drops.get(), 10);
+    }
+
+    #[test]
+    fn pop_moves_last_element_and_preserves_capacity() {
+        let mut v = AlignedVec::<Rc<usize>>::new();
+        assert!(v.pop().is_none());
+        let last = Rc::new(2);
+        v.try_push(Rc::new(1)).unwrap();
+        v.try_push(Rc::clone(&last)).unwrap();
+        let capacity = v.capacity();
+        let popped = v.pop().unwrap();
+        assert!(Rc::ptr_eq(&popped, &last));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v.capacity(), capacity);
+        assert_eq!(*v.pop().unwrap(), 1);
+        assert!(v.pop().is_none());
+        v.try_push(Rc::new(3)).unwrap();
+        drop(v);
+        assert_eq!(Rc::strong_count(&last), 2);
+        drop(popped);
+        assert_eq!(Rc::strong_count(&last), 1);
+    }
+
+    #[test]
+    fn pop_transfers_zero_sized_destructor() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        #[repr(align(64))]
+        struct Tag;
+        impl Drop for Tag {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        assert_eq!(core::mem::size_of::<Tag>(), 0);
+        let mut v = AlignedVec::<Tag>::new();
+        v.try_push(Tag).unwrap();
+        v.try_push(Tag).unwrap();
+        let popped = v.pop().unwrap();
+        assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+        drop(v);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+        drop(popped);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 2);
     }
 
     #[test]

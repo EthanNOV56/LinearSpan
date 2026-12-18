@@ -1,14 +1,45 @@
 # LinearSpan
 
-Pure-Rust numerical linear algebra built for zero-copy dual-layout workloads,
-zero-allocation hot loops, extreme-scale numerical accuracy, and deterministic execution.
+Use `linearspan` to access the matrix types, BLAS kernels and solvers through
+one dependency. For a symmetric positive definite matrix, factor once and
+call `solve` for each right-hand side.
 
-```rust
-use linearspan::l2_norm;
-
-assert_eq!(l2_norm(&[3.0, -4.0]), 5.0);
-assert!(l2_norm(&[3e200, 4e200]).is_finite());
+```toml
+[dependencies]
+linearspan = "0.1"
 ```
 
-Licensed under either the MIT license or the Apache License, Version 2.0,
-at your option.
+```rust
+use linearspan::{Cholesky, Col, MatRef, Result};
+
+fn main() -> Result<()> {
+    let a = MatRef::from_row_major_slice(&[4.0, 2.0, 2.0, 3.0], 2, 2)?;
+    let b = Col::from_slice(&[6.0, 5.0]);
+    let factor = Cholesky::factor(a)?;
+    let x = factor.solve(b.as_ref())?;
+    assert!((x[0] - 1.0).abs() < 1e-14);
+    assert!((x[1] - 1.0).abs() < 1e-14);
+    Ok(())
+}
+```
+
+For general square systems use `Lu`. For least squares use `ColPivQr`.
+For sparse positive definite systems use `SparseCholesky` with `CscMat`.
+The solvers take `f64` inputs.
+
+## Cargo features
+
+The defaults are `dense`, `sparse` and `simd`. They require no third-party crates
+or native BLAS libraries. With `default-features = false`, core types and scalar
+BLAS remain available. Add `features = ["dense", "sparse"]` to keep both solver
+families with scalar BLAS. Ensure other dependencies do not enable `simd`.
+
+| Feature | What it enables |
+| --- | --- |
+| `dense` | Dense factorizations, eigensolvers and matrix equations |
+| `sparse` | CSR and CSC matrices, iterative and direct solvers, banded Cholesky |
+| `simd` | Runtime dispatch for supported x86-64 AVX2/FMA kernels with scalar fallback |
+| `rayon` | Optional Rayon execution for supported operations such as parallel GEMM |
+| `serde` | Optional serialization of finite `Mat<f64>` values as `(rows, columns, row_major_data)` |
+
+Requires Rust 1.88 or later. Licensed under MIT or Apache-2.0 at your option.

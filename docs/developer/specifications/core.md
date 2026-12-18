@@ -22,7 +22,31 @@
 | `validate` | `validate_finite_slice`, `validate_finite_mat` (deterministic earliest linear offset), `validate_non_empty_mat`, `validate_square_mat`, `check_slice_shape` (overflow-safe `checked_mul`). | All `so-linalg` solvers, `alfars-risk`, `alfars-book`, `arborsum-core/src/tree/predict.rs`. |
 | `norm::{l2_norm, exact_pow2_scale, frobenius_norm}` | Exact pow2 scale (normals + subnormals, 0-ULP mantissa preservation); overflow/underflow-safe `l2_norm` with Neumaier + exact boundary `TwoProd` verification near `f64::MAX`; strided/unit-stride `frobenius_norm`. | `linearspan` root compatibility, 15 files across `so-dev` & `alfars-risk/src/spectral.rs` (`exact_pow2_scale`), `so-linalg/src/view.rs`. |
 | `exact::{two_sum, dd_add_with_err, neumaier_sum, ExactAccumulator}` | Knuth `two_sum`, 106-bit double-double add with error bound, fast Neumaier sum with automatic 2176-bit (34-limb/sign) fixed-point `ExactAccumulator` fallback on cancellation/overflow (single RNE round). | `so-linalg/src/group.rs`, `so-linalg/src/decomp.rs`, `so-infer`, `so-reg`, `so-stats`. |
-| `serde` (optional feature) | Canonical `(nrows, ncols, layout, data)` or row-major finite-validated serialization for `Mat<f64>`. | Replaces 6+ duplicated `mod serde_mat` adapters across `so-reg`, `so-tsa`, `so-multivar`, `so-panel`, `so-survival`, `so-bayes`. |
+| `serde` (optional feature) | Encode `Mat<f64>` as `(nrows, ncols, row_major_data)` in either layout. Validate finiteness in both directions and check shape on input. | Matrix adapters across `so-reg`, `so-tsa`, `so-multivar`, `so-panel`, `so-survival`, `so-bayes`. |
+
+### ArborSum storage contracts
+
+These operations serve `arborsum-core` without requiring a solver crate, Rayon or Serde.
+
+- **Arena reuse.** `AlignedVec::pop(&mut self) -> Option<T>` moves the last
+  initialized element to the caller, transferring its destructor exactly once.
+  Empty buffers return `None`. Capacity and alignment survive pop and reuse,
+  including for zero-sized elements.
+- **Dense dataset views.** `MatRef::as_storage_slice(self) -> &'a [T]` borrows
+  the span from the first through the last logical element. A subview retains
+  interior gaps and excludes trailing padding. Index with the view's row and
+  column strides. Empty views return an empty slice.
+- **Sparse dataset views.** `CsrStorage<'a, T: Float>` borrows `indptr: &[usize]`,
+  `indices: &[u32]` and `values: &[T]`. Validate the checked row count plus one,
+  nondecreasing pointers, lengths relative to `indptr[0]` and strictly increasing,
+  in-bounds column indices per row. Preserve stored `NaN`, `±Inf` and signed zeros
+  bit for bit so dataset code can apply its own missing-value rules. Expose
+  `nrows`, `ncols`, `nnz`, `base_offset`, all three slices and `row_entries`.
+  Checked `slice_rows` keeps original pointer values and borrows only the selected
+  entries in O(1), including nested and empty ranges. Numerical CSR inputs
+  require the [sparse crate's finite-value check](sparse.md).
+  `core::csr::CsrBuffers` owns validated buffers so `CsrMat::as_view` can
+  borrow them in O(1) without an unchecked constructor.
 
 ---
 
@@ -32,3 +56,6 @@
 2. **Zero-alloc hot loop:** `CountingAllocator` integration test confirms strictly `0` allocations after `Workspace` warm-up.
 3. **Numerical edge cases:** `l2_norm`, `exact_pow2_scale`, `two_sum`, `dd_add_with_err`, `neumaier_sum`, and `ExactAccumulator` verified on `[]`, `±0.0`, `f64::from_bits(1)` (min subnormal), `f64::MAX` boundary pairs, `[2^60, 1.0, -2^60]` catastrophic cancellation, `±Inf`, and `NaN`.
 4. **MSRV 1.88:** Compiles cleanly with `cargo +1.88 check -p linearspan-core --all-targets`.
+5. **Storage:** Test pop/drop ownership and reuse under Miri, strided and split
+   view span bounds, malformed CSR structures, and zero-copy row slices with
+   nonzero bases and non-finite `f32` and `f64` payloads.

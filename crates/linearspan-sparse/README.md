@@ -52,7 +52,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 increasing `usize` row indices within each column. `CsrView::new` accepts
 a nonzero first row pointer and strictly increasing `u32` column indices
 within each row. This lets you borrow a row range without renumbering its
-pointers or copying the values.
+pointers or copying the values. Both `CsrView` and `CsrMat` require finite
+values. Use `linearspan_core::CsrStorage` for raw datasets with missing values.
 
 ```rust
 use linearspan_sparse::{CsrView, spmv_csr};

@@ -491,6 +491,26 @@ impl<'a, T: Float> MatRef<'a, T> {
         Ok((self.subrows(0, mid)?, self.subrows(mid, self.nrows - mid)?))
     }
 
+    /// Returns the physical span from the first through the last element of this
+    /// view, or an empty slice for an empty view. Excludes any trailing padding.
+    ///
+    /// ArborSum's `arborsum-core` dataset views can index this slice at
+    /// `row * row_stride + col * col_stride`. Interior gaps can contain padding
+    /// or elements of the parent matrix outside the logical submatrix.
+    /// Use [`Self::try_as_row_major_slice`] or [`Self::try_as_col_major_slice`]
+    /// when only packed matrix entries are acceptable.
+    #[inline]
+    #[must_use]
+    pub const fn as_storage_slice(self) -> &'a [T] {
+        if self.is_empty() {
+            return &[];
+        }
+        // Constructors validate this span. A split MatMut can retain additional
+        // padding at the end of its first block when reborrowed as a MatRef.
+        let last = (self.nrows - 1) * self.row_stride + (self.ncols - 1) * self.col_stride;
+        self.data.split_at(last + 1).0
+    }
+
     /// Returns a contiguous flat column-major slice of length `nrows * ncols` if this view is
     /// packed without padding in column-major order.
     #[inline]
@@ -1479,6 +1499,24 @@ mod tests {
     fn assert_copy<T: Copy>() {}
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
+
+    #[test]
+    fn storage_slice_bounds_strided_subviews_and_split_reborrows() {
+        let mut data = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let view = MatRef::from_strided_slice(&data, 2, 2, 5, 2).unwrap();
+        assert_eq!(view.as_storage_slice(), &data[..8]);
+        assert_eq!(view.transpose().as_storage_slice(), &data[..8]);
+        assert_eq!(view.col(1).unwrap().as_storage_slice(), &data[2..8]);
+        assert!(view.subrows(1, 0).unwrap().as_storage_slice().is_empty());
+
+        let padded = MatMut::from_strided_slice_mut(&mut data, 3, 2, 4, 1).unwrap();
+        let (top, bottom) = padded.split_at_row_mut(2).unwrap();
+        assert_eq!(
+            top.as_ref().as_storage_slice(),
+            &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+        );
+        assert_eq!(bottom.as_ref().as_storage_slice(), &[8.0, 9.0]);
+    }
 
     #[test]
     fn mat_views_traits_transpose_submatrix_and_slices() {
