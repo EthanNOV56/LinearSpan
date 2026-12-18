@@ -15,6 +15,7 @@ pub(crate) use panel::{
 mod scaling;
 pub(crate) use scaling::ordinary_design;
 
+use linearspan_blas::givens::apply_givens_pair;
 use linearspan_blas::{
     apply_block_householder_left_in_place, build_block_householder_t, givens_rotation,
     trsv_upper_in_place,
@@ -641,10 +642,7 @@ impl GivensQrState {
             let (c, s, r_kk) = givens_rotation(row_k[k], vk);
             row_k[k] = r_kk;
             for j in (k + 1)..d {
-                let r_kj = row_k[j];
-                let vj = self.scratch[j];
-                row_k[j] = c.mul_add(r_kj, s * vj);
-                self.scratch[j] = c.mul_add(vj, -s * r_kj);
+                (row_k[j], self.scratch[j]) = apply_givens_pair(c, s, row_k[j], self.scratch[j]);
             }
         }
     }

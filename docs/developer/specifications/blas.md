@@ -39,6 +39,7 @@
 - `build_block_householder_t(v: MatRef<'_, f64>, taus: &[f64], t_out: MatMut<'_, f64>, ws)` (compact WY representation $Q = I - V T V^\top$)
 - `apply_block_householder_left_in_place` and `apply_block_householder_transpose_left_in_place` (BLAS-3 GEMM/TRMM panel apply for `ColPivQr`, `hat_diag`, and multi-RHS contrast projections)
 - `givens_rotation(a: f64, b: f64) -> (f64, f64, f64)` (`(c, s, r)` overflow-safe LAPACK `dlartg`-equivalent) and `apply_givens_rows` / `apply_givens_cols`
+- [`givens::apply_givens_pair(c, s, x, y)`](../../../crates/linearspan-blas/src/givens.rs) evaluates both scalar components for [incremental QR](../../../crates/linearspan-dense/src/qr_small.rs) and [paired rotations in SymEig](../../../crates/linearspan-dense/src/symeig/qr_iter.rs). Round each sine product first, then fuse the cosine product and addition. The matrix routines skip identity rotations to preserve signed zeros.
 
 ---
 

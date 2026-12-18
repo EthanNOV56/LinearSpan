@@ -1,5 +1,6 @@
 //! Shifted secular equation and Gu–Eisenstat weight reconstruction.
 use crate::scale_by_pow2_exp;
+use crate::spectral::MIN_SECULAR_COLS;
 use linearspan_core::{Error, Par, Result, l2_norm};
 
 /// Maximum safeguarded rational secular iterations per singular value before failing closed.
@@ -347,7 +348,7 @@ fn reconstruct_gu_eisenstat_svd_z(
     par: Par,
 ) -> Result<()> {
     let m = poles.len();
-    crate::spectral::parallel_segments(par, z_hat, 192, |start, values| {
+    crate::spectral::parallel_segments(par, z_hat, MIN_SECULAR_COLS, |start, values| {
         for (local, slot) in values.iter_mut().enumerate() {
             let i = start + local;
             let di = poles[i];
@@ -456,6 +457,7 @@ pub(super) fn solve_and_reconstruct_svd_secular(
     );
     crate::spectral::secular_columns(
         par,
+        MIN_SECULAR_COLS,
         m,
         roots_out,
         &mut [],

@@ -9,6 +9,8 @@ use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace, execute_chu
 use std::sync::Mutex;
 
 const MAX_PARTS: usize = 8;
+// SVD and small thread pools wait for a full secular panel.
+pub(crate) const MIN_SECULAR_COLS: usize = 192;
 
 // The input was already checked. In an exponent range too wide to
 // scale down, even the norm of a finite column can overflow. Stop
@@ -143,6 +145,7 @@ fn parts(par: Par) -> usize {
 /// child vectors are gathered for the half-block GEMMs.
 pub(crate) fn secular_columns<T: Send>(
     par: Par,
+    min_columns: usize,
     columns: usize,
     mut first: &mut [T],
     mut second: &mut [f64],
@@ -150,7 +153,7 @@ pub(crate) fn secular_columns<T: Send>(
     op: impl Fn(usize, &mut [T], &mut [f64], &mut [f64]) -> Result<()> + Sync,
 ) -> Result<()> {
     let count = parts(par);
-    if columns < 192 || count == 1 {
+    if columns < min_columns || count == 1 {
         return op(0, first, second, scratch);
     }
     let rows_first = first.len() / columns;

@@ -41,6 +41,17 @@ const MAX_SECULAR_ITERS: usize = 120;
 const PROD_RENORM_LO: f64 = crate::pow2_f64(-256);
 const PROD_RENORM_HI: f64 = crate::pow2_f64(256);
 
+// Root solves, reconstruction products and normalized columns all
+// partition by independent outputs with the same reduction order.
+fn parallel_columns_min(par: Par) -> usize {
+    let min = crate::spectral::MIN_SECULAR_COLS;
+    if par.partition_budget() >= 4 {
+        min / 2
+    } else {
+        min
+    }
+}
+
 /// Sparsity support of a basis column inside a merged $\operatorname{diag}(Q_1, Q_2)$ block
 /// (`LAPACK dlaed2` `COLTYP` 1, 2, 3), enabling 2× fewer FLOPs during the `dlaed3` GEMM update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,7 +378,7 @@ fn reconstruct_gu_eisenstat_z(
     par: Par,
 ) -> Result<()> {
     let k = poles.len();
-    crate::spectral::parallel_segments(par, z_hat, 192, |start, values| {
+    crate::spectral::parallel_segments(par, z_hat, parallel_columns_min(par), |start, values| {
         for (local, slot) in values.iter_mut().enumerate() {
             let i = start + local;
             let di = poles[i];
@@ -418,8 +429,10 @@ fn reconstruct_gu_eisenstat_z(
 }
 
 // Split siblings on only one level of any path. Larger nodes use the
-// worker pool for secular columns and half-block GEMMs.
-const FORK_RANGE: core::ops::Range<usize> = PARALLEL_BASIS_MIN..2 * PARALLEL_BASIS_MIN;
+// worker pool for secular columns and half-block GEMMs. A split
+// passes a single buffer to each child, so lowering the minimum
+// keeps the upper limit and maximum child scratch unchanged.
+const FORK_LIMIT: usize = 2 * PARALLEL_BASIS_MIN;
 
 #[derive(Default)]
 pub(crate) struct MergeScratch([MergeBuffers; 2]);
@@ -526,7 +539,7 @@ fn cuppen_dc_rec(
         // The two diagonal blocks are disjoint. Use the parent's unused
         // square scratch until both children finish, with one vector set
         // and a complete serial reduction per worker.
-        let split = if buffers.len() > 1 && FORK_RANGE.contains(&m) {
+        let split = if buffers.len() > 1 && m < FORK_LIMIT && super::parallel_basis(m, par) {
             let left = crate::spectral::merge_bytes(n1, n1, 1, Par::Seq)?;
             let right = crate::spectral::merge_bytes(n2, n2, 1, Par::Seq)?;
             (left.saturating_add(right) <= frame.remaining_bytes()).then_some(left)
@@ -730,6 +743,7 @@ fn cuppen_dc_rec(
         );
         crate::spectral::secular_columns(
             par,
+            parallel_columns_min(par),
             k,
             roots,
             &mut [],
@@ -769,6 +783,7 @@ fn cuppen_dc_rec(
 
         crate::spectral::secular_columns(
             par,
+            parallel_columns_min(par),
             k,
             &mut d[..k],
             s_storage,

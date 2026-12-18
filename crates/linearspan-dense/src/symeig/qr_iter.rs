@@ -6,6 +6,7 @@
 //! solver.
 
 use linearspan_blas::blas1::with_fma;
+use linearspan_blas::givens::apply_givens_pair;
 use linearspan_blas::{apply_givens_cols, givens_rotation};
 use linearspan_core::{Error, MatMut, Result, l2_norm, validate_finite_slice_named};
 
@@ -306,6 +307,64 @@ fn rotate_pair(
     Ok((left, off, right))
 }
 
+// Two consecutive rotations share the middle column. Hold its first
+// result in registers and keep both BLAS rounding points in the same
+// order. For QL read the columns in reverse, which reverses the sign
+// of each sine. Separate slice arguments let the compiler vectorize
+// this loop without speculating about overlapping columns.
+fn rotate_three(
+    x: &mut [f64],
+    y: &mut [f64],
+    z: &mut [f64],
+    (c, s): (f64, f64),
+    (u, v): (f64, f64),
+) {
+    with_fma(
+        #[inline(always)]
+        move || {
+            for ((x, y), z) in x.iter_mut().zip(y).zip(z) {
+                let (first, middle) = apply_givens_pair(c, s, *x, *y);
+                *x = first;
+                (*y, *z) = apply_givens_pair(u, v, middle, *z);
+            }
+        },
+    );
+}
+
+#[inline(always)]
+fn rotate_neighbors<const REVERSE: bool>(
+    mut q: MatMut<'_, f64>,
+    first: usize,
+    a: (f64, f64),
+    b: (f64, f64),
+) -> Result<()> {
+    let n = q.nrows();
+    // The BLAS identity case skips all writes, including signed zeros.
+    if a.1 != 0.0
+        && b.1 != 0.0
+        && let Some(q) = q.try_as_col_major_slice_mut()
+    {
+        let (x, rest) = q[first * n..(first + 3) * n].split_at_mut(n);
+        let (y, z) = rest.split_at_mut(n);
+        if REVERSE {
+            rotate_three(z, y, x, a, b);
+        } else {
+            rotate_three(x, y, z, a, b);
+        }
+        return Ok(());
+    }
+    let i = first + usize::from(REVERSE);
+    let j = first + usize::from(!REVERSE);
+    apply_givens_cols(
+        q.reborrow_mut(),
+        i,
+        i + 1,
+        a.0,
+        if REVERSE { -a.1 } else { a.1 },
+    )?;
+    apply_givens_cols(q, j, j + 1, b.0, if REVERSE { -b.1 } else { b.1 })
+}
+
 /// Execute one implicit symmetric QR bulge-chase step from `l` down to `m` (`m >= l + 2`).
 /// The usual Wilkinson shift comes from the trailing $2 \times 2$ block `(m - 1, m)`.
 #[inline(always)]
@@ -325,6 +384,7 @@ fn qr_step_top_to_bottom<const WIDE: bool>(
     };
     let (mut x, mut z) = initial_pair::<WIDE>(d[l], e[l], mu);
 
+    let mut previous = (0.0, 0.0);
     for i in l..m {
         let (c, s, r) = givens_rotation(x, z);
         if i > l {
@@ -362,7 +422,14 @@ fn qr_step_top_to_bottom<const WIDE: bool>(
         }
 
         if want_q {
-            apply_givens_cols(q.reborrow_mut(), i, i + 1, c, s)?;
+            let k = i - l;
+            if WIDE || q.col_stride() != q.nrows() || k >= (m - l) / 2 * 2 {
+                apply_givens_cols(q.reborrow_mut(), i, i + 1, c, s)?;
+            } else if k.is_multiple_of(2) {
+                previous = (c, s);
+            } else {
+                rotate_neighbors::<false>(q.reborrow_mut(), i - 1, previous, (c, s))?;
+            }
         }
     }
     Ok(())
@@ -387,6 +454,7 @@ fn ql_step_bottom_to_top<const WIDE: bool>(
     };
     let (mut x, mut z) = initial_pair::<WIDE>(d[m], e[m - 1], mu);
 
+    let mut previous = (0.0, 0.0);
     for i in (l..m).rev() {
         let (c, s, r) = givens_rotation(x, z);
         if i + 1 < m {
@@ -425,7 +493,14 @@ fn ql_step_bottom_to_top<const WIDE: bool>(
         }
 
         if want_q {
-            apply_givens_cols(q.reborrow_mut(), i, i + 1, c, s_col)?;
+            let k = m - 1 - i;
+            if WIDE || q.col_stride() != q.nrows() || k >= (m - l) / 2 * 2 {
+                apply_givens_cols(q.reborrow_mut(), i, i + 1, c, s_col)?;
+            } else if k.is_multiple_of(2) {
+                previous = (c, s);
+            } else {
+                rotate_neighbors::<true>(q.reborrow_mut(), i, previous, (c, s))?;
+            }
         }
     }
     Ok(())
@@ -832,6 +907,43 @@ pub(super) fn sort_eigenpairs_in_place(d: &mut [f64], mut q: MatMut<'_, f64>) ->
 #[cfg(test)]
 mod tests {
     use super::{scale_by_pow2_exp, solve_sym_2x2, tridiag_eig_qr};
+
+    #[test]
+    fn adjacent_rotations_match_individual_blas_updates() {
+        use linearspan_blas::apply_givens_cols;
+        use linearspan_core::Mat;
+        let u = f64::from_bits(1);
+        let data = [0.0, -0.0, u, -u, 0.7, -0.3, 1e-290, -1e290];
+        for n in [1, 3, 4, 7, 8, 15, 16, 31, 32, 33] {
+            for backwards in [false, true] {
+                for (a, b) in [
+                    ((0.6, -0.8), (-0.8, 0.6)),
+                    ((1.0, -0.0), (0.0, 1.0)),
+                    ((0.0, -1.0), (1.0, 0.0)),
+                ] {
+                    let mut q = Mat::from_fn(n, 5, |i, j| data[(i + 3 * j) % data.len()]);
+                    let mut want = q.clone();
+                    if backwards {
+                        apply_givens_cols(want.as_mut(), 2, 3, a.0, -a.1).unwrap();
+                        apply_givens_cols(want.as_mut(), 1, 2, b.0, -b.1).unwrap();
+                        super::rotate_neighbors::<true>(q.as_mut(), 1, a, b).unwrap();
+                    } else {
+                        apply_givens_cols(want.as_mut(), 1, 2, a.0, a.1).unwrap();
+                        apply_givens_cols(want.as_mut(), 2, 3, b.0, b.1).unwrap();
+                        super::rotate_neighbors::<false>(q.as_mut(), 1, a, b).unwrap();
+                    }
+                    for (&x, &y) in q
+                        .as_ref()
+                        .as_storage_slice()
+                        .iter()
+                        .zip(want.as_ref().as_storage_slice())
+                    {
+                        assert_eq!(x.to_bits(), y.to_bits());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn distant_shift_does_not_stall_a_graded_block() {

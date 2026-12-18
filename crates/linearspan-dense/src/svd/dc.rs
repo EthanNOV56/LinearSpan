@@ -711,6 +711,7 @@ fn bidiag_svd_dc_rec(
         if z0_active {
             crate::spectral::secular_columns(
                 par,
+                crate::spectral::MIN_SECULAR_COLS,
                 p,
                 su_storage,
                 sv_storage,

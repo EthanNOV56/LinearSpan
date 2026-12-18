@@ -141,15 +141,22 @@ fn rotate_strided(mut a: MatMut<'_, f64>, i: usize, j: usize, c: f64, s: f64) ->
         #[inline(always)]
         move || {
             for k in 0..ncols {
-                (a[(i, k)], a[(j, k)]) = rotated(c, s, a[(i, k)], a[(j, k)]);
+                (a[(i, k)], a[(j, k)]) = apply_givens_pair(c, s, a[(i, k)], a[(j, k)]);
             }
         },
     );
     Ok(())
 }
 
+/// Apply the coefficients from [`givens_rotation`] to a pair of scalars.
+///
+/// Returns `(c*x + s*y, c*y - s*x)`, rounding each sine product before
+/// fusing the cosine product with the addition. Both expressions are
+/// evaluated even for an identity rotation, so a zero may change sign.
+/// Incremental QR and adjacent symmetric QR rotations use this same order.
 #[inline(always)]
-fn rotated(c: f64, s: f64, x: f64, y: f64) -> (f64, f64) {
+#[must_use]
+pub fn apply_givens_pair(c: f64, s: f64, x: f64, y: f64) -> (f64, f64) {
     (c.mul_add(x, s * y), c.mul_add(y, -s * x))
 }
 
@@ -162,7 +169,7 @@ fn rotate(lo: &mut [f64], hi: &mut [f64], reversed: bool, c: f64, s: f64) {
         #[inline(always)]
         move || {
             for (ai, aj) in row_i.iter_mut().zip(row_j) {
-                (*ai, *aj) = rotated(c, s, *ai, *aj);
+                (*ai, *aj) = apply_givens_pair(c, s, *ai, *aj);
             }
         },
     );
@@ -204,7 +211,16 @@ pub fn apply_givens_cols(a: MatMut<'_, f64>, i: usize, j: usize, c: f64, s: f64)
 mod tests {
     use linearspan_core::{Error, Mat};
 
-    use super::{apply_givens_cols, apply_givens_rows, givens_rotation};
+    use super::{apply_givens_cols, apply_givens_pair, apply_givens_rows, givens_rotation};
+
+    #[test]
+    fn scalar_rotation_fuses_only_the_cosine_product() {
+        let d = 2.0_f64.powi(-27);
+        let (x, y) = apply_givens_pair(1.0 - d, 1.0, 1.0 + d, -1.0);
+        assert_eq!((x, y), (-d * d, -2.0));
+        let (x, y) = apply_givens_pair(1.0, 0.0, -0.0, 0.0);
+        assert_eq!((x.to_bits(), y.to_bits()), (0, 0));
+    }
 
     #[test]
     fn reversed_rotations_preserve_fma_order_and_padding() {

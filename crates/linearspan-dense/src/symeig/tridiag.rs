@@ -565,7 +565,28 @@ fn accumulate_short(a: &[f64], taus: &[f64], q: &mut [f64], n: usize) {
                 let lead = &mut prefix[r * n + r..];
                 lead[0] = 1.0 - tau;
                 let t = &mut lead[1..];
-                for (&wj, col) in w.iter().zip(trailing.chunks_exact(n)) {
+                // Keep four consecutive contributions to each t[i] in
+                // registers. Preserve the serial left-to-right FMA chain.
+                let (panels, tail) = w.as_chunks::<4>();
+                for (wj, columns) in panels.iter().zip(trailing.chunks_exact(4 * n)) {
+                    let (a, columns) = columns.split_at(n);
+                    let (b, columns) = columns.split_at(n);
+                    let (c, d) = columns.split_at(n);
+                    for ((((ti, &a), &b), &c), &d) in t
+                        .iter_mut()
+                        .zip(&a[r + 1..])
+                        .zip(&b[r + 1..])
+                        .zip(&c[r + 1..])
+                        .zip(&d[r + 1..])
+                    {
+                        *ti = wj[3]
+                            .mul_add(d, wj[2].mul_add(c, wj[1].mul_add(b, wj[0].mul_add(a, *ti))));
+                    }
+                }
+                for (&wj, col) in tail
+                    .iter()
+                    .zip(trailing[panels.len() * 4 * n..].chunks_exact(n))
+                {
                     for (ti, &qij) in t.iter_mut().zip(&col[r + 1..]) {
                         *ti = wj.mul_add(qij, *ti);
                     }

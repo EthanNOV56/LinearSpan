@@ -47,12 +47,17 @@ use crate::{
 /// and `f64::MIN_POSITIVE` gradual underflow.
 const SYMEIG_GLOBAL_EXP_THRESH: i32 = 400;
 
-// A full basis needs several reflector panels to amortize pool entry
-// and the packing buffers of independent workers.
+// A smaller pool needs more reflector panels to amortize pool entry
+// and packing. At four workers the two child solves, secular columns
+// and WY slabs can share the pool from the first D&C size.
 const PARALLEL_BASIS_MIN: usize = 224;
 
 fn parallel_basis(n: usize, par: Par) -> bool {
-    cfg!(feature = "rayon") && n >= PARALLEL_BASIS_MIN && par.partition_budget() > 1
+    if !cfg!(feature = "rayon") || n < SYMEIG_DC_THRESHOLD {
+        return false;
+    }
+    let workers = par.partition_budget();
+    workers >= 4 || (workers >= 2 && n >= PARALLEL_BASIS_MIN)
 }
 
 fn use_wy_slabs(n: usize, par: Par) -> bool {
@@ -276,6 +281,23 @@ impl core::fmt::Debug for SymEigBuffer {
     }
 }
 
+// Between two successive diagonal slots a packed square has exactly
+// n off-diagonal entries, in either major order. Inspect both triangles
+// before averaging. Discarding the sign bit accepts either signed zero
+// without losing a subnormal or accepting a near-diagonal matrix.
+fn is_diagonal(a: MatRef<'_, f64>) -> bool {
+    let n = a.nrows();
+    if let Some(data) = a
+        .try_as_col_major_slice()
+        .or_else(|| a.try_as_row_major_slice())
+    {
+        return data[1..]
+            .chunks_exact(n + 1)
+            .all(|chunk| chunk[..n].iter().fold(0_u64, |mask, x| mask | x.to_bits()) << 1 == 0);
+    }
+    (0..n).all(|j| (0..n).all(|i| i == j || a[(i, j)] == 0.))
+}
+
 impl SymEig {
     /// Compute the symmetric eigendecomposition $A = Q \Lambda Q^\top$ of `a` with automatic
     /// FLOP- and outer-Rayon-aware parallelism dispatch.
@@ -365,9 +387,11 @@ impl SymEig {
             return Ok(());
         }
 
-        let (min_nonzero, max_abs) = crate::spectral::magnitude_bounds(a);
+        // A diagonal spectrum needs neither equilibration nor iteration.
+        // Reusable calls still prepare for a dense matrix of this size.
+        let diagonal = is_diagonal(a);
         let reduced = n >= SYMEIG_DC_THRESHOLD;
-        if reusable || max_abs != 0.0 {
+        if reusable || !diagonal {
             resize_mat(work, n, n)?;
             // One extra slot allows rank certification after back-scaling.
             resize(off_diag, n, 0.0)?;
@@ -390,15 +414,16 @@ impl SymEig {
                 ws.preallocate(wy_bytes.max(panel))?;
             }
         }
-        if max_abs == 0.0 {
-            d.fill(0.0);
+        if diagonal {
             q.as_mut().fill(0.0);
             for i in 0..n {
+                d[i] = a[(i, i)];
                 q[(i, i)] = 1.0;
             }
-            return Ok(());
+            return qr_iter::sort_eigenpairs_in_place(d, q.as_mut());
         }
 
+        let (min_nonzero, max_abs) = crate::spectral::magnitude_bounds(a);
         let min_exp = ilog2_floor_pos(min_nonzero);
         let max_exp = ilog2_floor_pos(max_abs);
         let scaling = sturm::Scaling::new(a, min_exp, max_exp);
@@ -1362,6 +1387,32 @@ mod tests {
     use super::{GenSymEig, SymEig, SymEigBuffer, tridiag_eig_qr};
 
     #[test]
+    fn diagonal_spectrum_preserves_extremes_and_checks_both_triangles() {
+        let u = f64::from_bits(1);
+        let values = [f64::MAX, -0.0, u, -f64::MAX];
+        for (rs, cs) in [(1, 4), (4, 1), (2, 9)] {
+            let mut storage = [f64::NAN; 34];
+            for j in 0..4 {
+                for i in 0..4 {
+                    storage[i * rs + j * cs] = if i == j { values[i] } else { -0.0 };
+                }
+            }
+            let view = MatRef::from_strided_slice(&storage, 4, 4, rs, cs).unwrap();
+            let f = SymEig::factor_with_par(view, Par::Seq).unwrap();
+            for (j, i) in [3, 1, 2, 0].into_iter().enumerate() {
+                assert_eq!(f.eigenvalues()[j].to_bits(), (values[i] + 0.0).to_bits());
+                assert_eq!(f.eigenvectors()[(i, j)], 1.0);
+            }
+            for idx in [3 * rs, 3 * cs] {
+                storage[idx] = u;
+                let view = MatRef::from_strided_slice(&storage, 4, 4, rs, cs).unwrap();
+                assert!(!super::is_diagonal(view));
+                storage[idx] = -0.0;
+            }
+        }
+    }
+
+    #[test]
     fn reused_spectrum_matches_owned_after_deflation_and_failure() {
         let mut out = SymEigBuffer::default();
         let mut ws = Workspace::new();
@@ -1427,8 +1478,12 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn odd_split_and_wy_slabs_reuse_zero_warmup_with_serial_bits() {
-        let n = super::PARALLEL_BASIS_MIN + 1;
-        let par = Par::Threads(3);
+        check_wy_reuse(super::PARALLEL_BASIS_MIN + 1, Par::Threads(3));
+        check_wy_reuse(super::SYMEIG_DC_THRESHOLD + 1, Par::Threads(4));
+    }
+
+    #[cfg(feature = "rayon")]
+    fn check_wy_reuse(n: usize, par: Par) {
         let mut ws = Workspace::new();
         let mut out = SymEigBuffer::default();
         SymEig::factor_into(Mat::zeros(n, n).as_ref(), par, &mut out, &mut ws).unwrap();
