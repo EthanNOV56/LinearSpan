@@ -500,6 +500,35 @@ fn square_block(values: impl Iterator<Item = f64>, high: usize, common: bool) ->
     s
 }
 
+const SQUARE_BLOCK: usize = 1 << 20;
+
+#[inline(never)]
+fn merge_square_blocks(
+    mut values: impl Iterator<Item = f64>,
+    n: usize,
+    high: usize,
+    common: bool,
+) -> Option<(u128, u32)> {
+    let mut extra = 0;
+    // The spacing argument below needs n < 2^52.
+    if n as u64 >= 1 << 52 {
+        return None;
+    }
+    let mut s = 0_u128;
+    for _ in 0..n.div_ceil(SQUARE_BLOCK) {
+        let block = square_block(values.by_ref().take(SQUARE_BLOCK), high, common);
+        s += block >> (2 * extra);
+        if s >= 1 << 125 {
+            // Double the unit. Replacing an integer lower bound t
+            // with floor(t/4) changes a strict error bound k >= 1
+            // to (k+3)/4 <= k. The same holds for each block above.
+            s >>= 2;
+            extra += 1;
+        }
+    }
+    Some((s, extra))
+}
+
 // The true sum in current squared units lies in [s, s + n).
 // When the unit is unchanged and all inputs are integer multiples
 // of the peak spacing, s is exact.
@@ -509,7 +538,6 @@ fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Opti
     if n == 1 {
         return Some(peak);
     }
-    const BLOCK: usize = 1 << 20;
     let high = integer_parts(peak.to_bits()).1;
     // At the bottom of the range, the absolute bit pattern is the
     // integer significand. A common exponent gives the same shortcut
@@ -520,28 +548,10 @@ fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Opti
             .all(|x| (x.abs().to_bits() >> 52) as usize == high + 1);
     // Keep four times the upper bound representable in u128. Once
     // rescaled, s stays in [2^123, 2^125) at every block boundary.
-    let mut extra = 0;
-    let s = if n <= BLOCK {
-        square_block(values, high, common)
+    let (s, extra) = if n <= SQUARE_BLOCK {
+        (square_block(values, high, common), 0)
     } else {
-        // The spacing argument below needs n < 2^52.
-        if n as u64 >= 1 << 52 {
-            return None;
-        }
-        let mut values = values;
-        let mut s = 0_u128;
-        for _ in 0..n.div_ceil(BLOCK) {
-            let block = square_block(values.by_ref().take(BLOCK), high, common);
-            s += block >> (2 * extra);
-            if s >= 1 << 125 {
-                // Double the unit. Replacing an integer lower bound t
-                // with floor(t/4) changes a strict error bound k >= 1
-                // to (k+3)/4 <= k. The same holds for each block above.
-                s >>= 2;
-                extra += 1;
-            }
-        }
-        s
+        merge_square_blocks(values, n, high, common)?
     };
     let shift = (s.checked_ilog2()? / 2).saturating_sub(52);
     let exponent = high as u64 + u64::from(extra + shift);

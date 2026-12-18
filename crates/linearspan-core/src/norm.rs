@@ -267,6 +267,12 @@ fn short_squares(values: &[f64]) -> Option<f64> {
     }
     // Reject the 23-bit proof early on a full-precision first term.
     if values[0].to_bits() & ((1 << 30) - 1) != 0 {
+        // A leading extreme still needs a true peak search. Skip the
+        // speculative range scan when this looks likely.
+        let first = values[0].abs().to_bits();
+        if !(LO_THRESH.to_bits() + 1..HI_THRESH.to_bits()).contains(&first) {
+            return None;
+        }
         return ordinary_short_squares(values);
     }
 
