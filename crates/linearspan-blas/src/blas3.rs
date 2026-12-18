@@ -73,16 +73,23 @@ fn scan_workers(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: linearspan_core::Pa
         return 1;
     }
     let (m, n, k) = (a.nrows(), b.ncols(), a.ncols());
-    // Allow at least 256 KiB per task to amortize parallel validation.
-    let limit = k.saturating_mul(m.saturating_add(n)) / 32768;
+    let entries = k.saturating_mul(m.saturating_add(n));
     if m.min(n) < 48
         || k < 96
-        || limit < 2
+        || entries < 32_768
         || (par == Par::Auto && auto_gemm_par(m, k, n) == Par::Seq)
     {
         return 1;
     }
-    par.partition_budget().min(32).min(limit)
+    let budget = par.partition_budget().min(32);
+    // Use 128 KiB per scan when all three dimensions are at least 96
+    // and the caller has a budget of at least four workers.
+    let grain = if budget >= 4 && m.min(n) >= 96 {
+        16_384
+    } else {
+        32_768
+    };
+    budget.min(entries / grain)
 }
 
 /// Inspect both operands in one parallel pass. On any failure the
@@ -325,6 +332,41 @@ mod tests {
                 matches!(result, Err(Error::NonFiniteInput { name, index: 23 }) if name == "b")
             );
             assert_eq!(c, before);
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon", not(miri)))]
+    fn parallel_validation_preserves_first_error_across_padded_columns() {
+        let (m, n, k) = (127, 131, 129);
+        let mut a = Mat::from_fn(m + 1, k, |i, _| if i == m { f64::NAN } else { 1. });
+        let mut b = Mat::<f64>::zeros(k, n);
+        let mut c = Mat::from_fn(m, n, |_, _| -3.);
+        let saved = c.clone();
+        let mut ws = Workspace::new();
+        a[(m - 1, k - 1)] = f64::NEG_INFINITY;
+        b[(0, 0)] = f64::INFINITY;
+        for (name, index) in [("a", m * k - 1), ("b", 0)] {
+            let input = a.as_ref().subrows(0, m).unwrap();
+            let error = gemm_into(
+                0.,
+                c.as_mut(),
+                1.,
+                input,
+                b.as_ref(),
+                Par::Threads(4),
+                &mut ws,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                Error::NonFiniteInput {
+                    name: name.into(),
+                    index
+                }
+            );
+            assert_eq!(saved, c);
+            a[(m - 1, k - 1)] = 1.;
         }
     }
 
