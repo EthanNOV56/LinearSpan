@@ -69,6 +69,14 @@ In that case compare the discarded fraction to $1/4$ and break exact
 ties using the parity of $r$. The same comparison handles the overflow
 threshold `f64::MAX` plus $2^{970}$.
 
+A zero stride in a matrix view repeats an entire row or column. Check
+the logical element count before computing indices. Accumulate the
+squares of one copy and multiply the integer sum by the repetition
+count before taking the square root. For $h=2^{30}$, a view of a single
+$\mu$ repeated $h^2+h$ times has norm $h\mu$ after rounding. Adding one
+copy changes the result to $(h+1)\mu$. Converting either count to
+binary64 would give the same value.
+
 ## QR and the distance to a column space
 
 Consider a tall, full-column-rank design $A=QR$ with $Q^\top Q=I$. When
@@ -732,13 +740,37 @@ direction. For example, $(1+2^{-52})(1-2^{-53})$ rounds to one but is
 strictly larger. When each nonzero magnitude is in $[2^{-200},2^{200})$,
 both products and their fused rounding residuals fit comfortably in
 binary64. Compare both parts of each product before declaring rank one.
-
-The Frobenius norm is then the only positive singular value. The two
-Householder reflectors of the pivot column and row give orthonormal
-completions. Evaluate each leading component by division to avoid
-cancellation in $1-\tau$. The signs of the pivot and both reflector
-diagonals determine the relative orientation of the two vectors.
 If the proof fails, continue with the full bidiagonal reduction.
+
+The only positive singular value is
+$\sigma=\|A\|_F=\|c\|_2\|r\|_2/|p|$. Computing the norms of the two
+vectors avoids another pass over the entire matrix. The implementation
+keeps the square and sum residuals, corrects both reciprocal norms with
+one Newton step and corrects the final reciprocal. For a relative
+error $t$ in a reciprocal square root, the exact update leaves
+$-3t^2/2-t^3/2$. With at most 64 entries per vector, the implementation
+uses a conservative relative guard of $2^{20}u^2$, where $u=2^{-53}$.
+
+If the corrected value could cross a midpoint between adjacent floats
+$x,y$, compare $4\sum A_{ij}^2-x^2-2xy-y^2$ to zero with the exact
+product accumulator. Never form the rounded sum $x+y$. An exact zero
+selects the even significand. The permitted input exponents imply that
+every nonzero difference is at least $2^{-506}$ in magnitude, so its
+sign survives conversion back to binary64.
+
+Normalize $c$ and $\operatorname{sign}(p)r^\top$ to obtain the leading
+vectors. For either unit vector $w$, let $s$ be the sign of $w_0$,
+choosing either sign at zero. Then
+
+$$
+H=I-\frac{(w+s e_0)(w+s e_0)^\top}{1+|w_0|}
+\quad\text{satisfies}\quad He_0=-s w.
+$$
+
+The remaining columns of $H$ complete the thin basis. Near a coordinate
+axis, evaluating $1-w_j^2/(1+|w_0|)$ can erase a tiny diagonal entry.
+For $j>0$ with $|w_j|>3/4$, use the equivalent expression
+$|w_0|+\sum_{i\ne 0,j} w_i^2/(1+|w_0|)$.
 
 ### Keeping clustered singular vectors at unit length
 
@@ -755,6 +787,14 @@ if two adjacent positive singular values are within $\sqrt{\epsilon}$
 of each other in relative terms, check both bases. Rescale columns whose
 norm differs from one by more than $4\epsilon$. The scalar recurrence
 computed the singular values independently, so leave them unchanged.
+
+For a vector with at most 64 entries, sum the rounded squares in eight
+lanes and merge them in pairs. The longest addition path has depth
+$d=\lceil m/8\rceil+2$. If that result is within $(12-d)u$ of one, the
+exact sum of those rounded squares differs from one by less than
+$12.01u$. Including the final two roundings of the compensated sum and
+its square root puts the norm within $8u=4\epsilon$ of one. All other
+columns take the ordinary norm check.
 
 ### Keeping small factors in the singular-vector reconstruction
 

@@ -369,7 +369,11 @@ impl ColPivQr {
         self.rank
     }
 
-    /// Returns `true` iff `self.rank() == self.nrows().min(self.ncols())`.
+    /// Returns `true` when the estimated rank equals the smaller dimension.
+    ///
+    /// A wide matrix can have full row rank and multiple least-squares
+    /// solutions. To check for unique coefficients at the chosen tolerance,
+    /// compare [`Self::rank`] with [`Self::ncols`].
     #[inline]
     #[must_use]
     pub const fn is_full_rank(&self) -> bool {

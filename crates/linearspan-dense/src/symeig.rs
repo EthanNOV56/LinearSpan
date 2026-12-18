@@ -246,7 +246,7 @@ pub struct SymEig {
     eigenvectors: Mat<f64>,
 }
 
-/// Reusable storage for the covariance decompositions in alfa.rs risk models.
+/// Reusable storage for symmetric eigendecompositions of the same shape.
 ///
 /// Use [`SymEig::factor_into`] to fill the buffer. A failed call leaves the
 /// storage reusable and exposes no incomplete decomposition.
@@ -367,9 +367,10 @@ impl SymEig {
     /// Compute the symmetric eigendecomposition $A = Q \Lambda Q^\top$ of `a` with automatic
     /// FLOP- and outer-Rayon-aware parallelism dispatch.
     ///
-    /// Explicitly symmetrizes `a` as $\frac{1}{2}(A + A^\top)$ with exact power-of-two
-    /// pre-equilibration so extreme-scale inputs across `f64::from_bits(1)..1e308` avoid
-    /// intermediate overflow, subnormal mantissa loss, and `a + b` overflow near `f64::MAX`.
+    /// Fill both triangles. The factorization uses the symmetric part
+    /// $(A + A^\top)/2$, so a zero in one triangle halves the corresponding
+    /// entry in the other. Power-of-two scaling protects the reduction at
+    /// extreme magnitudes.
     ///
     /// # Errors
     ///
@@ -402,7 +403,7 @@ impl SymEig {
         Ok(out.output)
     }
 
-    /// Refresh a covariance spectrum for alfa.rs using reusable output and scratch.
+    /// Compute a symmetric eigendecomposition using reusable output and scratch.
     ///
     /// The result borrows only `out`. For fixed shape and parallelism, even a
     /// zero input prepares storage for later dense and clustered spectra. The
@@ -1230,6 +1231,9 @@ pub struct GenSymEig {
 impl GenSymEig {
     /// Solve the generalized symmetric-definite eigenproblem $A v = \lambda B v$ ($B \succ 0$)
     /// with automatic FLOP- and outer-Rayon-aware parallelism dispatch.
+    ///
+    /// Fill both triangles of `a` and `b`. The solver averages each
+    /// off-diagonal pair before the reduction.
     ///
     /// Uses [`EquilibratedCholesky`] congruence reduction ($C_B = D_B B D_B = L_C L_C^\top$,
     /// $M = L_C^{-1} (D_B A D_B) L_C^{-\top}$) followed by [`SymEig`] and triangular
