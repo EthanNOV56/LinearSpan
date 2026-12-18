@@ -29,6 +29,32 @@ fn validate_values<T: Float>(values: &[T]) -> Result<()> {
     Ok(())
 }
 
+/// Turn an ArborSum dataset batch into a numerical view without copying it
+/// or repeating the structural checks performed by [`CsrStorage`].
+///
+/// Only the values of the selected rows are scanned. A non-finite value
+/// returns [`Error::NonFiniteInput`] with an index relative to this slice.
+///
+/// ```
+/// use linearspan_core::CsrStorage;
+/// use linearspan_sparse::CsrView;
+///
+/// # fn main() -> linearspan_core::Result<()> {
+/// let data = CsrStorage::new(2, 3, &[8, 9, 10], &[0, 2], &[f32::NAN, 4.0])?;
+/// let batch = CsrView::try_from(data.slice_rows(1..2)?)?;
+/// assert_eq!(batch.base_offset(), 9);
+/// assert_eq!(batch.get_or_zero(0, 2), 4.0);
+/// # Ok(()) }
+/// ```
+impl<'a, T: Float> TryFrom<CsrStorage<'a, T>> for CsrView<'a, T> {
+    type Error = Error;
+
+    fn try_from(storage: CsrStorage<'a, T>) -> Result<Self> {
+        validate_values(storage.values())?;
+        Ok(Self { storage })
+    }
+}
+
 impl<'a, T: Float> CsrView<'a, T> {
     /// Construct a validated zero-copy CSR view.
     ///
@@ -48,9 +74,7 @@ impl<'a, T: Float> CsrView<'a, T> {
         indices: &'a [u32],
         values: &'a [T],
     ) -> Result<Self> {
-        let storage = CsrStorage::new(nrows, ncols, indptr, indices, values)?;
-        validate_values(values)?;
-        Ok(Self { storage })
+        CsrStorage::new(nrows, ncols, indptr, indices, values)?.try_into()
     }
 
     /// Number of rows in this view.

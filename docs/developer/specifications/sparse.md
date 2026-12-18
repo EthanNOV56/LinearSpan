@@ -11,6 +11,7 @@
 - **`CsrView<'a, T: Float>` & `CsrMat<T: Float>`:**
   - Reuse [`CsrStorage`](core.md) for structural validation and O(1) row slices with relative `indptr: &[usize]` and strictly increasing per-row `indices: &[u32]`.
   - Numerical views and owned matrices must also reject `NaN` and `±Inf` with `Error::NonFiniteInput` at the first offending value offset. Only validated finite inputs may enter sparse products. ArborSum dataset code can retain non-finite payloads in core storage.
+  - `CsrView::try_from(storage)` checks only the values in an ArborSum batch. It must preserve the three borrowed buffers and their row-pointer base. Errors report the first invalid offset relative to the batch.
   - `get` uses binary search for explicit entries. `get_or_zero` supplies implicit zeros.
 - **`CscView<'a, T: Float>` & `CscMat<f64>`:**
   - `CscMat::from_triplets(nrows, ncols, triplets: &[(usize, usize, f64)])` with deterministic duplicate summing, upfront bounds & finite validation.

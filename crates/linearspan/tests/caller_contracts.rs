@@ -53,23 +53,16 @@ fn arborsum_routes_missing_rows_before_multi_output_scoring() {
     {
         use linearspan::CsrView;
         assert!(matches!(
-            CsrView::new(
-                batch.nrows(),
-                batch.ncols(),
-                batch.indptr(),
-                batch.indices(),
-                batch.values()
-            ),
-            Err(Error::NonFiniteInput { index: 1, .. })
+            CsrView::try_from(batch),
+            Err(Error::NonFiniteInput { name, index: 1 }) if name == "values"
         ));
-        let x = CsrView::new(
-            finite.nrows(),
-            finite.ncols(),
-            finite.indptr(),
-            finite.indices(),
-            finite.values(),
-        )
-        .unwrap();
+        let x = CsrView::try_from(finite).unwrap();
+        assert_eq!(x.base_offset(), 14);
+        assert!(std::ptr::eq(x.indptr(), finite.indptr()));
+        assert!(std::ptr::eq(x.indices(), finite.indices()));
+        assert!(std::ptr::eq(x.values(), finite.values()));
+        let empty = CsrView::try_from(batch.slice_rows(0..0).unwrap()).unwrap();
+        assert_eq!((empty.nrows(), empty.ncols(), empty.nnz()), (0, 3, 0));
         assert_eq!(x.get_or_zero(0, 1), 0.);
         let mut scores = [f64::NAN; 6];
         linearspan_sparse::spmm_csr_into(x, &[1., 2., 3., 4., 5., 6.], 2, &mut scores).unwrap();

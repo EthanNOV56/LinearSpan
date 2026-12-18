@@ -226,6 +226,16 @@ impl<'a, T: Float> ColMut<'a, T> {
     }
 }
 
+/// Borrow an existing output slice for StatOxide regression coefficients or
+/// an alfa.rs Newton step. Like [`ColRef`] for inputs, this conversion copies
+/// no values and leaves ownership with the caller.
+impl<'a, T: Float> From<&'a mut [T]> for ColMut<'a, T> {
+    #[inline]
+    fn from(data: &'a mut [T]) -> Self {
+        Self::from_slice_mut(data)
+    }
+}
+
 impl<T: Float> fmt::Debug for ColMut<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.data.iter()).finish()
@@ -549,7 +559,9 @@ mod tests {
         assert_eq!(view.as_mat().shape(), (3, 1));
         assert_eq!(view.as_mat()[(1, 0)], 2.5);
 
-        let mut mut_view = ColMut::from_slice_mut(&mut raw);
+        let ptr = raw.as_mut_ptr();
+        let mut mut_view: ColMut<'_, f64> = raw.as_mut_slice().into();
+        assert_eq!(mut_view.as_mut_slice().as_mut_ptr(), ptr);
         mut_view[0] = 9.0;
         *mut_view.get_mut(2).unwrap() = 4.0;
         assert_eq!(mut_view.reborrow().as_slice(), &[9.0, 2.5, 4.0]);
