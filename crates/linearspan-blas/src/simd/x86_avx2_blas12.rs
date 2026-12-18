@@ -94,7 +94,7 @@ fn hsum_pd(v: __m256d) -> f64 {
 /// Simultaneous pairwise horizontal sum of `4` `__m256d` vectors into `[sum(v0), sum(v1), sum(v2), sum(v3)]`.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn hsum4_pd(v0: __m256d, v1: __m256d, v2: __m256d, v3: __m256d) -> [f64; 4] {
+pub(super) fn hsum4_pd(v0: __m256d, v1: __m256d, v2: __m256d, v3: __m256d) -> [f64; 4] {
     let t0 = _mm256_hadd_pd(v0, v1);
     let t1 = _mm256_hadd_pd(v2, v3);
     let lo = _mm256_permute2f128_pd::<0x20>(t0, t1);

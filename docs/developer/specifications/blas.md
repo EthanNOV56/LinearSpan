@@ -25,12 +25,13 @@
 - `gemm_into(beta, c, alpha, a, b, par, ws)` supporting arbitrary `MatRef` transposes ($A B$, $A^\top B$, $A B^\top$, $A^\top B^\top$) natively without copying row-major inputs — eliminates 6× duplicated `mat_mul*` loops in `so-dev` & `alfa.rs`
 - `blas3::syrk_lower_into` updates the Cholesky Schur complement with `βC + αAAᵀ`. SymEig uses `blas3::syr2k_lower_into` for `βC + α(ABᵀ + BAᵀ)` during blocked tridiagonalization. Both require square C and matching n×k factors, preserve the strict upper triangle, and ignore old C when β is zero. Before writing, both reject logical size overflow and non-finite coefficients or active entries with column-major matrix indices, skipping factor reads when α is zero.
 - `syrk_into` / `gram_xtx_into` ($X^\top X$ and $X X^\top$, bitwise symmetrized) and `syrk_plus_diag_into` (`diag + scale * B^T B` native row-major 4-row-strip / BLIS SYRK) — replaces hand-rolled SYRK in `alfars-risk/src/cov/dense.rs` & `spectral.rs`
-- `gram_xtwx_into` ($X^\top \operatorname{diag}(w) X$, fused blocked accumulation with **zero `n × p` `wx` matrix allocation** — strictly faster and lower-memory than current `so-linalg/src/view.rs::gram_xtwx`!)
+- `gram_xtwx_into` accumulates $X^\top \operatorname{diag}(w) X$ without materializing $WX$. For contiguous samples, the AVX2 tall Gram path reduces fixed sample blocks into eight partial triangles and combines them in index order. Slots are independent of the thread budget. The direct row-major `syrk_into` path owns strips of output rows. Measure these [workloads](../../benchmarks.md) separately.
 - `trsm_lower_left_in_place`, `trsm_unit_lower_left_in_place`, `trsm_lower_t_left_in_place`, `trsm_upper_left_in_place`, `trsm_upper_t_left_in_place` (and right-side variants needed for blocked LU/Cholesky/QR)
 - `symmetrize_in_place(m: MatMut<'_, f64>)` and `trace(m: MatRef<'_, f64>) -> Result<f64>`
 
 ### 1.4 Orthogonal Transform Primitives (shared by `linearspan-dense` QR/SVD/EVD/Schur)
 - `householder_reflector(x: &mut [f64]) -> (f64, f64)` (overflow/underflow-safe via `l2_norm` / `exact_pow2_scale`, returning `(beta, tau)`)
+- `block_householder_workspace_bytes(m, k, n, par)` sizes scratch for the build and left application of an `m × k` reflector panel to `n` columns. Both phases reuse one arena, including strided reflector tails.
 - `build_block_householder_t(v: MatRef<'_, f64>, taus: &[f64], t_out: MatMut<'_, f64>, ws)` (compact WY representation $Q = I - V T V^\top$)
 - `apply_block_householder_left_in_place` and `apply_block_householder_transpose_left_in_place` (BLAS-3 GEMM/TRMM panel apply for `ColPivQrSolver`, `hat_diag`, and multi-RHS contrast projections)
 - `givens_rotation(a: f64, b: f64) -> (f64, f64, f64)` (`(c, s, r)` overflow-safe LAPACK `dlartg`-equivalent) and `apply_givens_rows` / `apply_givens_cols`

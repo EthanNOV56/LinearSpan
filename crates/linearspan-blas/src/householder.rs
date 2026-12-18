@@ -259,6 +259,62 @@ fn wy_axpy(alpha: f64, src: &[f64], dst: &mut [f64]) {
     }
 }
 
+/// Sufficient scratch in bytes to build a compact-WY block with `m` rows
+/// and `k` reflectors and then apply it (or its transpose) to `n` columns.
+/// The same workspace is reused for both operations. This includes copying
+/// strided reflector tails when building the triangular factor.
+///
+/// StatOxide rolling QR and the risk-model spectral solvers can reserve
+/// scratch before entering a sequence of same-sized factorizations.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] when `m < k` or
+/// [`Error::AllocationFailed`] if the byte count overflows.
+pub fn block_householder_workspace_bytes(m: usize, k: usize, n: usize, par: Par) -> Result<usize> {
+    if m < k {
+        return Err(Error::DimensionMismatch {
+            context: "block Householder rows".to_owned(),
+            expected: k,
+            actual: m,
+        });
+    }
+    if k == 0 {
+        return Ok(0);
+    }
+    let build = Workspace::bytes_for::<f64>(k)?
+        .checked_add(Workspace::bytes_for::<f64>(m)?)
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+    if n == 0 {
+        return Ok(build);
+    }
+    Ok(build.max(apply_storage(m, k, n, par)?.1))
+}
+
+#[inline]
+fn apply_storage(m: usize, k: usize, n: usize, par: Par) -> Result<(usize, usize)> {
+    let w_elems = k.checked_mul(n).ok_or(Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    })?;
+    let w_bytes = Workspace::bytes_for::<f64>(w_elems)?;
+    let tail_rows = m - k;
+    let gemm1_bytes = gemm_workspace_bytes(k, n, tail_rows, par)?;
+    let gemm2_bytes = gemm_workspace_bytes(tail_rows, n, k, par)?;
+    let total_bytes = w_bytes
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(gemm1_bytes.max(gemm2_bytes)))
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+
+    Ok((w_elems, total_bytes))
+}
+
 /// Shared BLAS-3 compact-WY left apply implementing both:
 /// - `transpose_t == false`: $C \leftarrow (I - V T V^\top) C$
 /// - `transpose_t == true`:  $C \leftarrow (I - V T^\top V^\top) C$
@@ -298,22 +354,8 @@ fn apply_block_householder_left_impl(
         return Ok(());
     }
 
-    let w_elems = k.checked_mul(n).ok_or(Error::AllocationFailed {
-        bytes: usize::MAX,
-        align: 64,
-    })?;
-    let w_bytes = Workspace::bytes_for::<f64>(w_elems)?;
     let tail_rows = m - k;
-    let gemm1_bytes = gemm_workspace_bytes(k, n, tail_rows, par)?;
-    let gemm2_bytes = gemm_workspace_bytes(tail_rows, n, k, par)?;
-    let total_bytes = w_bytes
-        .checked_mul(2)
-        .and_then(|bytes| bytes.checked_add(gemm1_bytes.max(gemm2_bytes)))
-        .ok_or(Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        })?;
-
+    let (w_elems, total_bytes) = apply_storage(m, k, n, par)?;
     let frame = ws.try_scope(total_bytes)?;
     let (w, frame) = frame.try_alloc::<f64>(w_elems)?;
     let (packed, mut rest_frame) = frame.try_alloc::<f64>(w_elems)?;
@@ -461,7 +503,7 @@ mod tests {
 
     use super::{
         apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
-        build_block_householder_t, householder_reflector,
+        block_householder_workspace_bytes, build_block_householder_t, householder_reflector,
     };
 
     fn apply_single_reflector(v: &[f64], tau: f64, col: &mut [f64]) {
@@ -541,9 +583,38 @@ mod tests {
     }
 
     #[test]
+    fn wy_sizing_checks_invalid_shapes_overflow_and_build_only() {
+        let size = |m, k, n| block_householder_workspace_bytes(m, k, n, Par::Seq);
+        assert_eq!(size(usize::MAX, 0, usize::MAX).unwrap(), 0);
+        assert!(matches!(
+            size(3, 4, 1),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        for dims in [
+            (usize::MAX, 1, 0),
+            (3, 2, usize::MAX),
+            (1, 1, usize::MAX / 8),
+        ] {
+            assert!(matches!(
+                size(dims.0, dims.1, dims.2),
+                Err(Error::AllocationFailed { .. })
+            ));
+        }
+        let v = Mat::from_fn_row_major(113, 4, |i, j| (i + j) as f64 / 128.0);
+        let mut ws = Workspace::with_capacity_bytes(size(113, 4, 0).unwrap()).unwrap();
+        let cap = ws.capacity_bytes();
+        let mut t = Mat::zeros(4, 4);
+        build_block_householder_t(v.as_ref(), &[0.5; 4], t.as_mut(), &mut ws).unwrap();
+        assert_eq!(ws.capacity_bytes(), cap);
+        assert!(t[(0, 3)].is_finite());
+    }
+
+    #[test]
     fn compact_wy_matches_sequential_householder_for_both_q_and_qt_and_ignores_upper_r() {
-        let mut ws = Workspace::new();
         let (m, k, n) = (19, 6, 11);
+        let bytes = block_householder_workspace_bytes(m, k, n, Par::Seq).unwrap();
+        let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+        let cap = ws.capacity_bytes();
         // Exact binary fractions avoid platform-dependent transcendental rounding.
         // The leading square block is strictly diagonally dominant, hence full rank.
         let mut a_panel = Mat::from_fn(m, k, |i, j| {
@@ -655,6 +726,7 @@ mod tests {
             )
             .unwrap();
 
+            assert_eq!(ws.capacity_bytes(), cap);
             let mut q_err_sq = 0.0_f64;
             let mut qt_err_sq = 0.0_f64;
             let mut c_norm_sq = 0.0_f64;

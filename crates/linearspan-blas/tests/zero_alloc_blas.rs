@@ -332,4 +332,31 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
         "gram_xtwx workspace ({} B) must stay strictly below full n*p wx size ({full_wx_bytes} B)",
         tall_ws.capacity_bytes()
     );
+
+    // 4. Both tall Gram variants reuse the same warmed scratch.
+    gram_xtx_into(tall_out.as_mut(), tall_x.as_ref(), Par::Seq, &mut tall_ws).unwrap();
+    let before = snapshot();
+    for _ in 0..ITERS {
+        gram_xtx_into(tall_out.as_mut(), tall_x.as_ref(), Par::Seq, &mut tall_ws).unwrap();
+        gram_xtwx_into(
+            tall_out.as_mut(),
+            tall_x.as_ref(),
+            &tall_w,
+            Par::Seq,
+            &mut tall_ws,
+        )
+        .unwrap();
+    }
+    assert_eq!(snapshot(), before);
+
+    // 5. Native row-major replacement SYRK reuses warmed buffers.
+    let (nr, kr) = if cfg!(miri) { (8, 12) } else { (64, 256) };
+    let a_rm = Mat::from_fn_row_major(nr, kr, |i, j| ((i + j) % 17) as f64 * 0.1);
+    let mut c_rm = Mat::zeros_row_major(nr, nr);
+    syrk_into(0.0, c_rm.as_mut(), 1.0, a_rm.as_ref(), Par::Seq, &mut ws).unwrap();
+    let before = snapshot();
+    for _ in 0..ITERS {
+        syrk_into(0.0, c_rm.as_mut(), 1.0, a_rm.as_ref(), Par::Seq, &mut ws).unwrap();
+    }
+    assert_eq!(snapshot(), before);
 }

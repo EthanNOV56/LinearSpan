@@ -384,7 +384,12 @@ mod tests {
 
         assert_eq!(scale_by_pow2_exp(min_sub, 1074), 1.0);
         assert_eq!(scale_by_pow2_exp(1.0, -1074), min_sub);
-        assert_eq!(scale_by_pow2_exp(1.5, 1000) * 2.0_f64.powi(-1000), 1.5);
+        // Exact oracle: biased exponent 2023, significand 1.5. Calling
+        // powi to undo the scale would introduce an unrelated rounding.
+        assert_eq!(
+            scale_by_pow2_exp(1.5, 1000).to_bits(),
+            0x7e78_0000_0000_0000
+        );
         assert_eq!(scale_by_pow2_exp(f64::MAX, -2097), f64::from_bits(2));
         assert!(scale_by_pow2_exp(1.0, 2000).is_infinite());
         assert_eq!(
@@ -393,7 +398,7 @@ mod tests {
         );
 
         // Single-rounding subnormal entry regression: no double-rounding at target = -1025.
-        let v_sr = 0.5 + 11.0 * 2.0_f64.powi(-53);
+        let v_sr = f64::from_bits(0.5_f64.to_bits() + 11);
         assert_eq!(
             scale_by_pow2_exp(v_sr, -1024).to_bits(),
             0x0002_0000_0000_0001_u64

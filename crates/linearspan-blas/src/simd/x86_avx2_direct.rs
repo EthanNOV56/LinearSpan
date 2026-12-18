@@ -1,10 +1,12 @@
-//! Small direct GEMM/SYRK kernels and vector loads and stores shared with packed tiles.
+//! Small direct GEMM/SYRK kernels, direct Gram and weighted Gram reductions,
+//! and vector loads and stores shared with packed tiles. Gram dispatch checks
+//! AVX2+FMA at runtime before distributing disjoint output slices to workers.
 #![allow(
     unsafe_code,
-    reason = "Unaligned AVX2 loads and stores operate on fixed-size array references."
+    reason = "Runtime-checked AVX2+FMA Gram/SYRK calls and unaligned loads and stores on fixed-size array references."
 )]
 use super::packing::MR;
-use linearspan_core::{MatMut, MatRef};
+use linearspan_core::{MatMut, MatRef, Par, Workspace};
 use std::arch::x86_64::{
     __m128d, __m256d, _mm_fmadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_set1_pd, _mm_setzero_pd,
     _mm_storeu_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
@@ -544,6 +546,247 @@ pub(super) fn try_syrk_lower_direct_small_avx2_fma(
     true
 }
 
+/// A 4 x 2 tile of four-lane dot products on contiguous sample ranges.
+/// The lower-triangle convention multiplies the weights into the right
+/// operand first. Signed weights therefore follow the scalar FMA oracle.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gram_tile(
+    a: &[f64],
+    b: &[f64],
+    stride: usize,
+    depth: usize,
+    weights: Option<&[f64]>,
+) -> [[f64; 4]; 2] {
+    use super::x86_avx2_blas12::hsum4_pd;
+
+    let x0 = a[..depth].as_chunks::<4>().0;
+    let x1 = a[stride..stride + depth].as_chunks::<4>().0;
+    let x2 = a[2 * stride..2 * stride + depth].as_chunks::<4>().0;
+    let x3 = a[3 * stride..3 * stride + depth].as_chunks::<4>().0;
+    let y0 = b[..depth].as_chunks::<4>().0;
+    let y1 = b[stride..stride + depth].as_chunks::<4>().0;
+    let weights = weights.map(|w| w[..depth].as_chunks::<4>().0);
+    let [
+        mut c00,
+        mut c10,
+        mut c20,
+        mut c30,
+        mut c01,
+        mut c11,
+        mut c21,
+        mut c31,
+    ] = [_mm256_setzero_pd(); 8];
+    for p in 0..x0.len() {
+        let a0 = loadu_pd4(&x0[p]);
+        let a1 = loadu_pd4(&x1[p]);
+        let a2 = loadu_pd4(&x2[p]);
+        let a3 = loadu_pd4(&x3[p]);
+        let mut b0 = loadu_pd4(&y0[p]);
+        let mut b1 = loadu_pd4(&y1[p]);
+        if let Some(w) = weights {
+            let weight = loadu_pd4(&w[p]);
+            b0 = _mm256_mul_pd(b0, weight);
+            b1 = _mm256_mul_pd(b1, weight);
+        }
+        c00 = _mm256_fmadd_pd(a0, b0, c00);
+        c10 = _mm256_fmadd_pd(a1, b0, c10);
+        c20 = _mm256_fmadd_pd(a2, b0, c20);
+        c30 = _mm256_fmadd_pd(a3, b0, c30);
+        c01 = _mm256_fmadd_pd(a0, b1, c01);
+        c11 = _mm256_fmadd_pd(a1, b1, c11);
+        c21 = _mm256_fmadd_pd(a2, b1, c21);
+        c31 = _mm256_fmadd_pd(a3, b1, c31);
+    }
+    [hsum4_pd(c00, c10, c20, c30), hsum4_pd(c01, c11, c21, c31)]
+}
+
+const GRAM_PARTS: usize = 8;
+const GRAM_DEPTH: usize = if cfg!(miri) { 8 } else { 128 };
+
+/// Independent of thread count. Each part owns one column-major partial
+/// result and streams the original rows without allocating a packed copy.
+#[target_feature(enable = "avx2,fma")]
+fn gram_part(
+    _features: &GramAvx2,
+    c: &mut [f64],
+    a: &[f64],
+    stride: usize,
+    n: usize,
+    samples: std::ops::Range<usize>,
+    weights: Option<&[f64]>,
+) {
+    c.fill(0.0);
+    let end = samples.end;
+    for p in samples.step_by(GRAM_DEPTH) {
+        let depth = (end - p).min(GRAM_DEPTH);
+        let w = weights.map(|w| &w[p..p + depth]);
+        for i in (0..n).step_by(4) {
+            let left = &a[i * stride + p..];
+            for j in (0..i + 4).step_by(2) {
+                let right = &a[j * stride + p..];
+                let [lo, hi] = gram_tile(left, right, stride, depth, w);
+                let dst = &mut c[j * n + i..];
+                for row in 0..4 {
+                    dst[row] += lo[row];
+                    dst[row + n] += hi[row];
+                }
+            }
+        }
+    }
+}
+
+/// The iterator hands out disjoint mutable slices. Only parallel workers
+/// lock it, once per part or strip, releasing it before any arithmetic.
+fn run_gram_jobs<'a>(
+    jobs: impl Iterator<Item = (usize, &'a mut [f64])> + Send,
+    workers: usize,
+    run: impl Fn(usize, &mut [f64]) + Sync,
+) {
+    if workers > 1 {
+        let queue = std::sync::Mutex::new(jobs);
+        linearspan_core::execute_chunks(Par::Threads(workers), workers, 1, |_, _| {
+            loop {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((index, dst)) = next else { break };
+                run(index, dst);
+            }
+        });
+    } else {
+        for (index, dst) in jobs {
+            run(index, dst);
+        }
+    }
+}
+
+/// Only constructed after runtime detection, including in direct kernel tests.
+pub(super) struct GramAvx2(());
+
+impl GramAvx2 {
+    pub(super) fn detect() -> Option<Self> {
+        super::x86_avx2::has_avx2_fma().then_some(Self(()))
+    }
+
+    /// Full replacement XᵀX or XᵀWX using A = Xᵀ. Dimensions, weights and
+    /// finite inputs have already been checked by the public entry point.
+    pub(super) fn try_gram(
+        &self,
+        mut out: MatMut<'_, f64>,
+        a: MatRef<'_, f64>,
+        weights: Option<&[f64]>,
+        par: Par,
+        ws: &mut Workspace,
+    ) -> linearspan_core::Result<bool> {
+        let (n, k) = a.shape();
+        if n < 4 || !n.is_multiple_of(4) {
+            return Ok(false);
+        }
+        let Some((data, stride)) = a.try_strided_row_major() else {
+            return Ok(false);
+        };
+        let tall = n <= 64 && k >= GRAM_DEPTH * GRAM_PARTS;
+        let (min_rows, min_depth) = if cfg!(miri) { (4, 8) } else { (64, 256) };
+        if !tall
+            && (weights.is_some()
+                || !(min_rows..=512).contains(&n)
+                || !(min_depth..=1536).contains(&k)
+                || !k.is_multiple_of(4))
+        {
+            return Ok(false);
+        }
+        #[cfg(feature = "rayon")]
+        let workers =
+            super::packing::resolve_blis_par_slabs(n, n, k, true, par, if tall { k } else { n });
+        #[cfg(not(feature = "rayon"))]
+        let workers = {
+            let _ = par;
+            1
+        };
+
+        if !tall {
+            let Some(flat) = out.try_as_row_major_slice_mut() else {
+                return Ok(false);
+            };
+            // Longest strips first for load balance. Each strip owns four rows.
+            let strips = flat.chunks_exact_mut(4 * n).enumerate().rev();
+            run_gram_jobs(strips, workers, |index, dst| {
+                // SAFETY: Self proves AVX2+FMA. dst is an exclusive strip of
+                // four rows, disjoint from the shared input. The tile uses only
+                // bounds-checked slices and unaligned vector loads.
+                unsafe { row_gram_strip(self, dst, data, stride, n, k, index * 4) };
+            });
+            super::packing::mirror_lower_to_upper(&mut out);
+            return Ok(true);
+        }
+        // Bounded by 64 * 64 * 8 doubles. Since n is a multiple of four,
+        // every disjoint part starts on a 64-byte boundary.
+        let (partials, _) = ws.try_alloc::<f64>(GRAM_PARTS * n * n)?;
+        let pieces = partials.chunks_exact_mut(n * n).enumerate();
+        let vector_end = k / 4 * 4;
+        let blocks = vector_end.div_ceil(GRAM_DEPTH);
+        run_gram_jobs(pieces, workers.min(GRAM_PARTS), |t, dst| {
+            let begin = blocks * t / GRAM_PARTS * GRAM_DEPTH;
+            let end = (blocks * (t + 1) / GRAM_PARTS * GRAM_DEPTH).min(vector_end);
+            // SAFETY: Self proves AVX2+FMA. Each exclusive partial result
+            // is disjoint from the shared validated input. The kernel uses
+            // only bounds-checked slices and unaligned vector loads.
+            unsafe { gram_part(self, dst, data, stride, n, begin..end, weights) };
+        });
+
+        let (sum, rest) = partials.split_at_mut(n * n);
+        for chunk in rest.chunks_exact(n * n) {
+            for (acc, &v) in sum.iter_mut().zip(chunk) {
+                *acc += v;
+            }
+        }
+        for j in 0..n {
+            for i in j..n {
+                let mut v = sum[i + j * n];
+                for t in vector_end..k {
+                    let y = a[(j, t)];
+                    v = a[(i, t)].mul_add(weights.map_or(y, |w| w[t] * y), v);
+                }
+                // A lane can overflow even if alternating signed terms
+                // cancel in sample order. Retry the packed kernel without
+                // changing the output when the new reduction loses finiteness.
+                if !v.is_finite() {
+                    return Ok(false);
+                }
+                sum[i + j * n] = v;
+            }
+        }
+        for j in 0..n {
+            for i in j..n {
+                out[(i, j)] = sum[i + j * n];
+                out[(j, i)] = sum[i + j * n];
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Vectorize each dot over consecutive samples.
+/// Only the strip’s 4 x 4 diagonal tile also writes unused strict-upper values.
+#[target_feature(enable = "avx2,fma")]
+fn row_gram_strip(
+    _features: &GramAvx2,
+    c: &mut [f64],
+    a: &[f64],
+    stride: usize,
+    n: usize,
+    depth: usize,
+    i: usize,
+) {
+    let left = &a[i * stride..];
+    for j in (0..i + 4).step_by(2) {
+        let [lo, hi] = gram_tile(left, &a[j * stride..], stride, depth, None);
+        for t in 0..4 {
+            c[t * n + j] = lo[t];
+            c[t * n + j + 1] = hi[t];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::blas3::{gemm_scalar_into, syrk_lower_into, syrk_lower_scalar_into};
@@ -638,5 +881,226 @@ mod tests {
             got.as_ref().as_storage_slice(),
             expected.as_ref().as_storage_slice(),
         );
+    }
+
+    #[test]
+    fn tall_gram_matches_scalar_lane_order_for_padded_inputs_and_tails() {
+        use super::{GRAM_DEPTH, GRAM_PARTS};
+        let Some(gram) = super::GramAvx2::detect() else {
+            return;
+        };
+        let mut ws = Workspace::new();
+        let n = if cfg!(miri) { 4 } else { 8 };
+        for tail in 0..4 {
+            let k = GRAM_PARTS * GRAM_DEPTH + 4 + tail;
+            let mut x = Mat::from_fn(k + 2, n, |t, i| {
+                if t == 0 || t > k {
+                    f64::NAN
+                } else {
+                    ((i * 19 + t * 17) % 31) as f64 / 13.0 - 1.0
+                }
+            });
+            x[(1, 0)] = f64::from_bits(1);
+            x[(2, 1)] = -0.0;
+            x[(3, 2)] = 1e130;
+            x[(3, 3)] = 1e-130;
+            let a = x.as_ref().subrows(1, k).unwrap().transpose();
+            let w: Vec<f64> = (0..k).map(|t| (t % 11) as f64 / 5.0 - 1.0).collect();
+            let mut got = Mat::from_fn_row_major(n, n, |_, _| f64::NAN);
+            for weights in [None, Some(w.as_slice())] {
+                assert!(
+                    gram.try_gram(got.as_mut(), a, weights, Par::Seq, &mut ws)
+                        .unwrap()
+                );
+                for j in 0..n {
+                    for i in j..n {
+                        let end = k - tail;
+                        let right = |t: usize| weights.map_or(a[(j, t)], |w| w[t] * a[(j, t)]);
+                        let mut expected = 0.0_f64;
+                        let blocks = end.div_ceil(GRAM_DEPTH);
+                        for part in 0..GRAM_PARTS {
+                            let first = blocks * part / GRAM_PARTS;
+                            let last = blocks * (part + 1) / GRAM_PARTS;
+                            let mut local = 0.0;
+                            for b in first..last {
+                                let mut s = [0.0; 4];
+                                for t in b * GRAM_DEPTH..((b + 1) * GRAM_DEPTH).min(end) {
+                                    s[t % 4] = a[(i, t)].mul_add(right(t), s[t % 4]);
+                                }
+                                local += (s[0] + s[1]) + (s[2] + s[3]);
+                            }
+                            expected += local;
+                        }
+                        for t in end..k {
+                            expected = a[(i, t)].mul_add(right(t), expected);
+                        }
+                        assert_eq!(got[(i, j)].to_bits(), expected.to_bits());
+                        assert_eq!(got[(j, i)].to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn tall_gram_boundary_matches_both_layouts_and_packed_order_on_integer_data() {
+        let Some(gram) = super::GramAvx2::detect() else {
+            return;
+        };
+        let (n, k) = (64, 1024);
+        let x = Mat::from_fn(k, n, |t, i| ((t + 7 * i) % 13) as f64 - 6.0);
+        let row = x.to_row_major();
+        let w: Vec<f64> = (0..k).map(|t| (t % 5) as f64 - 2.0).collect();
+        let mut ws = Workspace::new();
+        for weights in [None, Some(w.as_slice())] {
+            let mut expected = Mat::zeros(n, n);
+            if let Some(w) = weights {
+                crate::gram_xtwx_into(expected.as_mut(), row.as_ref(), w, Par::Seq, &mut ws)
+                    .unwrap();
+            } else {
+                crate::gram_xtx_into(expected.as_mut(), row.as_ref(), Par::Seq, &mut ws).unwrap();
+            }
+            for mut out in [Mat::zeros(n, n), Mat::zeros_row_major(n, n)] {
+                assert!(
+                    gram.try_gram(
+                        out.as_mut(),
+                        x.as_ref().transpose(),
+                        weights,
+                        Par::Seq,
+                        &mut ws
+                    )
+                    .unwrap()
+                );
+                for i in 0..n {
+                    for j in 0..n {
+                        assert_eq!(out[(i, j)].to_bits(), expected[(i, j)].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tall_gram_rejects_nonfinite_active_inputs_before_writeback() {
+        use linearspan_core::Error;
+        let n = 4;
+        let k = super::GRAM_DEPTH * super::GRAM_PARTS + 1;
+        let mut x = Mat::from_fn(k, n, |_, _| 1.0);
+        let mut w = vec![1.0; k];
+        let mut out = Mat::from_fn(n, n, |_, _| 42.0);
+        let mut ws = Workspace::new();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            w[k - 1] = bad;
+            assert!(matches!(
+                crate::gram_xtwx_into(out.as_mut(), x.as_ref(), &w, Par::Seq, &mut ws),
+                Err(Error::NonFiniteInput { .. })
+            ));
+            w[k - 1] = 1.0;
+            x[(k - 1, n - 1)] = bad;
+            assert!(matches!(
+                crate::gram_xtx_into(out.as_mut(), x.as_ref(), Par::Seq, &mut ws),
+                Err(Error::NonFiniteInput { .. })
+            ));
+            assert!(matches!(
+                crate::gram_xtwx_into(out.as_mut(), x.as_ref(), &w, Par::Seq, &mut ws),
+                Err(Error::NonFiniteInput { .. })
+            ));
+            x[(k - 1, n - 1)] = 1.0;
+            assert!(out.as_ref().as_storage_slice().iter().all(|&v| v == 42.0));
+        }
+    }
+
+    #[test]
+    fn tall_gram_cancelling_weights_retry_with_packed_order() {
+        let n = 4;
+        let k = super::GRAM_DEPTH * super::GRAM_PARTS;
+        let x = Mat::from_fn(k, n, |_, _| 1.0);
+        let w: Vec<f64> = (0..k)
+            .map(|t| if t % 2 == 0 { f64::MAX } else { -f64::MAX })
+            .collect();
+        let mut c = Mat::from_fn(n, n, |_, _| f64::NAN);
+        let mut ws = Workspace::new();
+        if let Some(gram) = super::GramAvx2::detect() {
+            assert!(
+                !gram
+                    .try_gram(
+                        c.as_mut(),
+                        x.as_ref().transpose(),
+                        Some(&w),
+                        Par::Seq,
+                        &mut ws
+                    )
+                    .unwrap()
+            );
+            assert!(c.as_ref().as_storage_slice().iter().all(|v| v.is_nan()));
+        }
+        crate::gram_xtwx_into(c.as_mut(), x.as_ref(), &w, Par::Seq, &mut ws).unwrap();
+        assert!(c.as_ref().as_storage_slice().iter().all(|&v| v == 0.0));
+    }
+
+    #[cfg(all(feature = "rayon", not(miri)))]
+    #[test]
+    fn tall_gram_mixed_sign_weights_are_bitwise_deterministic() {
+        let (n, k) = (64, 4_099);
+        let x = Mat::from_fn(k, n, |t, i| ((i * 37 + t * 19) % 127) as f64 / 65.0 - 1.0);
+        let w: Vec<f64> = (0..k).map(|t| (t % 13) as f64 / 6.0 - 1.0).collect();
+        let mut ws = Workspace::new();
+        for weighted in [false, true] {
+            let mut run = |par| {
+                let mut c = Mat::zeros(n, n);
+                if weighted {
+                    crate::gram_xtwx_into(c.as_mut(), x.as_ref(), &w, par, &mut ws).unwrap();
+                } else {
+                    crate::gram_xtx_into(c.as_mut(), x.as_ref(), par, &mut ws).unwrap();
+                }
+                c
+            };
+            let expected = run(Par::Seq);
+            for par in [Par::Auto, Par::Threads(1), Par::Threads(2), Par::Threads(4)] {
+                assert_same_bits(
+                    run(par).as_ref().as_storage_slice(),
+                    expected.as_ref().as_storage_slice(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn row_gram_matches_scalar_four_way_for_padded_and_parallel_inputs() {
+        let Some(gram) = super::GramAvx2::detect() else {
+            return;
+        };
+        let (n, k) = if cfg!(miri) { (8, 12) } else { (128, 800) };
+        let x = Mat::from_fn_row_major(n, k + 3, |i, j| {
+            if j == 0 || j > k {
+                f64::NAN
+            } else {
+                ((i * 29 + j * 17) % 113) as f64 / 53.0 - 1.0
+            }
+        });
+        let a = x.as_ref().submatrix(0, 1, n, k).unwrap();
+        let (data, stride) = a.try_strided_row_major().unwrap();
+        let src = |i: usize| &data[i * stride..i * stride + k];
+        let mut got = Mat::from_fn_row_major(n, n, |_, _| f64::NAN);
+        assert!(
+            gram.try_gram(got.as_mut(), a, None, Par::Seq, &mut Workspace::new())
+                .unwrap()
+        );
+        for i in 0..n {
+            for j in 0..=i {
+                let v = crate::simd::dot_scalar_4way(src(i), src(j));
+                assert_eq!(got[(i, j)].to_bits(), v.to_bits());
+                assert_eq!(got[(j, i)].to_bits(), v.to_bits());
+            }
+        }
+        let mut threaded = Mat::from_fn_row_major(n, n, |_, _| f64::NAN);
+        let mut ws = Workspace::new();
+        crate::syrk_into(0.0, threaded.as_mut(), 1.0, a, Par::Threads(4), &mut ws).unwrap();
+        assert_same_bits(
+            got.as_ref().as_storage_slice(),
+            threaded.as_ref().as_storage_slice(),
+        );
+        assert_eq!(ws.capacity_bytes(), 0);
     }
 }

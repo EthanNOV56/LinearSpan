@@ -144,18 +144,10 @@ fn resolve_par_slabs(m: usize, n: usize, k: usize, par: Par, split_dim: usize) -
         {
             return 1;
         }
-        let desired = match par {
-            Par::Seq => 1,
-            Par::Auto => {
-                if matches!(auto_gemm_par(m, k, n), Par::Seq) {
-                    return 1;
-                }
-                std::thread::available_parallelism()
-                    .map_or(1, core::num::NonZeroUsize::get)
-                    .min(MAX_PAR_SLABS)
-            }
-            Par::Threads(t) => t.min(MAX_PAR_SLABS),
-        };
+        if par == Par::Auto && auto_gemm_par(m, k, n) == Par::Seq {
+            return 1;
+        }
+        let desired = par.partition_budget().min(MAX_PAR_SLABS);
         let max_useful = split_dim / MIN_PAR_SLAB_WIDTH;
         desired.min(max_useful).max(1)
     }

@@ -38,5 +38,5 @@ pub use blas3::{
 pub use givens::{apply_givens_cols, apply_givens_rows, givens_rotation};
 pub use householder::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
-    build_block_householder_t, householder_reflector,
+    block_householder_workspace_bytes, build_block_householder_t, householder_reflector,
 };

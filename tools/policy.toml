@@ -53,6 +53,7 @@ linearspan-bench = "facade"
 
 [architecture.heavy_deps]
 # Benchmark baselines remain strictly quarantined inside `linearspan-bench`.
+amd = ["linearspan-bench"]
 faer = ["linearspan-bench"]
 ndarray = ["linearspan-bench"]
 criterion = ["linearspan-bench"]
@@ -70,7 +71,7 @@ forbid_crates = [
 [unsafe_audit.allowed_files]
 "crates/linearspan-core/src/arena/aligned_vec.rs" = "64B+ power-of-two aligned heap buffer via std::alloc with strict-provenance ZST/zero-cap dangling pointer and Miri gate"
 "crates/linearspan-blas/src/simd/x86_avx2.rs" = "Runtime-checked x86_64 AVX2+FMA BLIS GEMM/SYRK/SYR2K and weighted Gram microkernels with bounded panel loads"
-"crates/linearspan-blas/src/simd/x86_avx2_direct.rs" = "x86_64 AVX2+FMA direct small GEMM/SYRK and unaligned loads/stores through fixed-size slice references"
+"crates/linearspan-blas/src/simd/x86_avx2_direct.rs" = "x86_64 runtime-checked AVX2+FMA direct small GEMM/SYRK and sample-wise Gram kernels using unaligned loads/stores through fixed-size slice references"
 "crates/linearspan-blas/src/simd/x86_avx2_blas12.rs" = "Runtime-checked x86_64 AVX2+FMA dot, axpy, scal, gemv, symv and ger on validated slices and strided views"
 
 [strict_lint_ratchet]

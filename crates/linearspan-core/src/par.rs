@@ -20,6 +20,35 @@ pub enum Par {
     Threads(usize),
 }
 
+impl Par {
+    /// Upper bound on partitions for [`execute_chunks`] in the current context.
+    ///
+    /// StatOxide's dense solvers reserve panel scratch using the same budget
+    /// that runs a kernel. [`Par::Auto`] queries the active Rayon pool, which
+    /// can be smaller than the available hardware. Explicit budgets count
+    /// logical partitions. Worker nesting and builds without Rayon give one.
+    /// Kernels may further limit this by problem size.
+    #[inline]
+    #[must_use]
+    pub fn partition_budget(self) -> usize {
+        #[cfg(feature = "rayon")]
+        {
+            if matches!(self, Self::Seq | Self::Threads(0 | 1)) || in_outer_rayon_worker() {
+                return 1;
+            }
+            match self {
+                Self::Auto => rayon::current_num_threads().max(1),
+                Self::Threads(n) => n,
+                Self::Seq => 1,
+            }
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            1
+        }
+    }
+}
+
 /// Single-method pluggable execution hook allowing downstream runtimes with custom thread
 /// pools (without depending on `rayon`) to drive LinearSpan chunked kernels.
 ///
@@ -154,17 +183,7 @@ pub fn execute_chunks(par: Par, total: usize, min_chunk: usize, f: impl Fn(usize
     {
         use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 
-        if in_outer_rayon_worker() {
-            f(0, total);
-            return;
-        }
-        let max_chunks = total.div_ceil(chunk);
-        let desired_threads = match par {
-            Par::Auto => rayon::current_num_threads().max(1),
-            Par::Threads(t) => t,
-            Par::Seq => 1,
-        };
-        let parts = desired_threads.min(max_chunks);
+        let parts = par.partition_budget().min(total.div_ceil(chunk));
         if parts <= 1 {
             f(0, total);
             return;
@@ -230,6 +249,33 @@ mod tests {
                 assert!(hits.iter().all(|c| c.load(Ordering::Relaxed) == 1));
             }
         }
+    }
+
+    #[test]
+    fn partition_budget_matches_execution_and_collapses_in_workers() {
+        for par in [
+            Par::Seq,
+            Par::Auto,
+            Par::Threads(0),
+            Par::Threads(1),
+            Par::Threads(7),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let budget = par.partition_budget();
+            assert!(budget >= 1);
+            execute_chunks(par, 32, 1, |_, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if in_outer_rayon_worker() {
+                    assert_eq!(Par::Auto.partition_budget(), 1);
+                    assert_eq!(Par::Threads(7).partition_budget(), 1);
+                }
+            });
+            assert_eq!(calls.load(Ordering::Relaxed), budget.min(32));
+        }
+        #[cfg(feature = "rayon")]
+        assert_eq!(Par::Auto.partition_budget(), rayon::current_num_threads());
+        #[cfg(not(feature = "rayon"))]
+        assert_eq!(Par::Threads(7).partition_budget(), 1);
     }
 
     #[test]

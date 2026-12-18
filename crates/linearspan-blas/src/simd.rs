@@ -182,7 +182,11 @@ pub(crate) fn syrk_dispatch(
 ) -> Result<()> {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
-        if x86_avx2::has_avx2_fma() {
+        if let Some(gram) = x86_avx2_direct::GramAvx2::detect() {
+            let mut c = c;
+            if beta == 0.0 && alpha == 1.0 && gram.try_gram(c.reborrow_mut(), a, None, par, ws)? {
+                return Ok(());
+            }
             return x86_avx2::syrk_avx2(beta, c, alpha, a, par, ws);
         }
     }
@@ -204,7 +208,11 @@ pub(crate) fn gram_xtwx_dispatch(
 ) -> Result<()> {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
-        if x86_avx2::has_avx2_fma() {
+        if let Some(gram) = x86_avx2_direct::GramAvx2::detect() {
+            let mut out = out;
+            if gram.try_gram(out.reborrow_mut(), x.transpose(), Some(weights), par, ws)? {
+                return Ok(());
+            }
             return x86_avx2::gram_xtwx_avx2(out, x, weights, par, ws);
         }
     }
