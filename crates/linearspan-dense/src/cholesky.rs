@@ -4,10 +4,10 @@
 //! - Small matrices ($n \le 32$) use no workspace storage. Packed in-place
 //!   factors stage their result on the stack before committing it.
 //! - Larger matrices ($n > 32$) use right-looking blocked Cholesky (`nb = 48`). Tall
-//!   panels solve against a small diagonal block with
-//!   [`linearspan_blas::trsm_lower_t_right_in_place`]. Large parallel updates share a
-//!   packed panel and start the next solve as soon as its columns are ready.
-//!   Sequential updates can reuse the same packed tiles for a short tail.
+//!   panels solve against a small diagonal block. Short sequential updates
+//!   solve directly into the pack shared by both sides of the rank update.
+//!   Other panels can use [`linearspan_blas::trsm_lower_t_right_in_place`]. Large
+//!   parallel updates start the next solve as soon as its columns are ready.
 //!   Other layouts use [`linearspan_blas::blas3::syrk_lower_into_with_frame`].
 //!   A triangular condition probe screens for pivots sensitive to rounding unless
 //!   strict diagonal dominance has already certified positive definiteness.
@@ -261,14 +261,13 @@ fn cholesky_blocked_in_place(
         let rem = n - (k + kb);
         let sub = a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?;
         if sub.is_col_major() {
-            let (mut panel, trail) = sub.split_at_col_mut(kb)?;
-            if !pipeline || k != start {
-                panel::factor_panel(panel.reborrow_mut(), k, Some(scratch.reborrow()))?;
-            }
+            let (panel, trail) = sub.split_at_col_mut(kb)?;
+            let solved = pipeline && k == start;
             if rem > 0 {
-                let l21 = panel.as_ref().subrows(kb, rem)?;
                 let a22 = trail.subrows_mut(kb, rem)?;
-                panel::update(a22, l21, k, par, scratch.reborrow())?;
+                panel::update(a22, panel, k, par, scratch.reborrow(), solved)?;
+            } else if !solved {
+                panel::factor_panel(panel, k, Some(scratch.reborrow()))?;
             }
         } else {
             // A general strided panel may overlap the trailing matrix's

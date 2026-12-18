@@ -1,16 +1,16 @@
 //! Ordered four-column updates for packed Cholesky panels.
-//! A tile stores four contiguous values from each of four columns.
+//! Each of four columns holds four diagonal-block rows or eight packed rows.
 use linearspan_blas::{blas1::with_fma, blas3::syrk_lower_into};
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace};
 
 type Quad = [f64; 4];
-type Tile = [Quad; 4];
+type Tile<const H: usize = 4> = [[f64; H]; 4];
 type Input<'a> = Option<(&'a [f64], usize)>;
 
 #[inline(always)]
-fn update(tile: &mut Tile, coeff: &Quad, values: &Quad) {
+fn update<const H: usize>(tile: &mut Tile<H>, coeff: &Quad, values: &[f64; H]) {
     for col in 0..4 {
-        for row in 0..4 {
+        for row in 0..H {
             tile[col][row] = (-coeff[col]).mul_add(values[row], tile[col][row]);
         }
     }
@@ -38,14 +38,14 @@ fn updated(
     tile
 }
 
-/// Divide one four-row column and apply it to the unprocessed columns.
+/// Divide one column and apply it to the unprocessed columns.
 #[inline(always)]
-fn solve_step<const K: usize>(tile: &mut Tile, top: Quad) {
+fn solve_step<const K: usize, const H: usize>(tile: &mut Tile<H>, top: Quad) {
     for x in &mut tile[K] {
         *x /= top[K];
     }
     for col in K + 1..4 {
-        for i in 0..4 {
+        for i in 0..H {
             tile[col][i] = (-top[col]).mul_add(tile[K][i], tile[col][i]);
         }
     }
@@ -53,12 +53,33 @@ fn solve_step<const K: usize>(tile: &mut Tile, top: Quad) {
 
 #[inline(always)]
 fn finish_tile(block: &mut [f64], pitch: usize, row: usize, mut tile: Tile, top: &Tile) {
-    solve_step::<1>(&mut tile, top[1]);
-    solve_step::<2>(&mut tile, top[2]);
-    solve_step::<3>(&mut tile, top[3]);
+    solve_step::<1, 4>(&mut tile, top[1]);
+    solve_step::<2, 4>(&mut tile, top[2]);
+    solve_step::<3, 4>(&mut tile, top[3]);
     for (j, values) in tile.into_iter().enumerate() {
         block[j * pitch + row..].as_chunks_mut::<4>().0[0] = values;
     }
+}
+
+/// Solve the next four columns of one independent row strip and
+/// keep the result in the same pack used by the rank update.
+#[inline(always)]
+pub(super) fn solve_strip<const H: usize>(
+    diagonal: &[[f64; super::CHOL_NB]; super::CHOL_NB],
+    pack: &mut [[f64; H]; super::CHOL_NB],
+    j: usize,
+    mut tile: Tile<H>,
+) -> Tile<H> {
+    let part = j / 4;
+    for p in 0..j {
+        update(&mut tile, &diagonal[p].as_chunks::<4>().0[part], &pack[p]);
+    }
+    solve_step::<0, H>(&mut tile, diagonal[j].as_chunks::<4>().0[part]);
+    solve_step::<1, H>(&mut tile, diagonal[j + 1].as_chunks::<4>().0[part]);
+    solve_step::<2, H>(&mut tile, diagonal[j + 2].as_chunks::<4>().0[part]);
+    solve_step::<3, H>(&mut tile, diagonal[j + 3].as_chunks::<4>().0[part]);
+    pack.as_chunks_mut::<4>().0[part] = tile;
+    tile
 }
 
 /// Return false before changing the block if the columns must be
@@ -102,7 +123,7 @@ fn group(initial: Input<'_>, left: &[f64], block: &mut [f64], first: usize, pitc
     let mut next =
         (first + 4 < pitch).then(|| updated(initial, left, first, pitch, first + 4, block));
     if let Some(tile) = next.as_mut() {
-        solve_step::<0>(tile, [p0, l10, l20, l30]);
+        solve_step::<0, 4>(tile, [p0, l10, l20, l30]);
     }
     let l21 = (-l10).mul_add(l20, r21) / p1;
     let l31 = (-l10).mul_add(l30, r31) / p1;
@@ -132,7 +153,7 @@ fn group(initial: Input<'_>, left: &[f64], block: &mut [f64], first: usize, pitc
     }
     for row in (first + 8..pitch).step_by(4) {
         let mut tile = updated(initial, left, first, pitch, row, block);
-        solve_step::<0>(&mut tile, top[0]);
+        solve_step::<0, 4>(&mut tile, top[0]);
         finish_tile(block, pitch, row, tile, &top);
     }
     true

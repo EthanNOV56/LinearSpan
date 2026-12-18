@@ -59,21 +59,40 @@ pub(super) fn scratch(
 /// each active input at its original stride and write only the lower
 /// triangle. A disputed pivot or zero coefficient needs a column restart.
 pub(super) fn factor_panel(
-    mut panel: MatMut<'_, f64>,
+    panel: MatMut<'_, f64>,
     offset: usize,
     scratch: Option<WorkspaceFrame<'_>>,
 ) -> Result<()> {
+    factor_and_pack(panel, offset, scratch, None)
+}
+
+/// Only a complete panel followed by a short sequential update
+/// supplies a pack. On a column restart, pack the solved rows afterwards.
+fn factor_and_pack(
+    mut panel: MatMut<'_, f64>,
+    offset: usize,
+    scratch: Option<WorkspaceFrame<'_>>,
+    packed: Option<&mut [Panel]>,
+) -> Result<()> {
     let width = panel.ncols();
     let rem = panel.nrows() - width;
+    let unblocked = |mut panel: MatMut<'_, f64>, packed: Option<&mut [Panel]>| -> Result<()> {
+        cholesky_unblocked_in_place(panel.reborrow_mut(), offset)?;
+        if let Some(data) = packed {
+            pack(panel.as_ref().subrows(width, rem)?, data, offset)?;
+        }
+        Ok(())
+    };
     // A short contiguous rectangle already supports the four-column
     // kernel. A strided one benefits from packing even for a single strip.
     if rem < 32
         && (panel.try_as_col_major_slice().is_some() || width < 4 || (rem != 0 && rem < ROWS))
     {
-        return cholesky_unblocked_in_place(panel, offset);
+        return unblocked(panel, packed);
     }
     // Use idle rank-update space without increasing the allocation.
-    // Parallel tasks may already own this space, so keep a stack fallback.
+    // A reserved pack or parallel task may already own this space.
+    // Keep the same bounded stack fallback.
     let mut buffer;
     let len = width * width;
     let tile = if let Some(frame) = scratch
@@ -96,7 +115,7 @@ pub(super) fn factor_panel(
     if !solved {
         // Keep the column-wise GEMV zero-skip rule and the first failing
         // division below the block, even if a later pivot has failed.
-        return cholesky_unblocked_in_place(panel, offset);
+        return unblocked(panel, packed);
     }
     for (j, col) in tile.chunks_exact(width).enumerate() {
         panel
@@ -107,8 +126,20 @@ pub(super) fn factor_panel(
     if rem == 0 {
         return Ok(());
     }
-    let top = MatRef::from_col_major_slice(tile, width, width)?;
-    solve_rows(top, panel.subrows_mut(width, rem)?)
+    let rhs = panel.subrows_mut(width, rem)?;
+    if let Some(data) = packed {
+        let top = tile
+            .as_chunks::<CHOL_NB>()
+            .0
+            .as_chunks::<CHOL_NB>()
+            .0
+            .first()
+            .ok_or_else(column_error)?;
+        solve_packed(top, rhs, data, offset)
+    } else {
+        let top = MatRef::from_col_major_slice(tile, width, width)?;
+        solve_rows(top, rhs)
+    }
 }
 
 /// Pad only the final partial row strip. TRSM keeps the same sequence
@@ -173,40 +204,52 @@ pub(super) fn dominant(a: MatRef<'_, f64>, radii: &mut [f64]) -> bool {
     if n > 1 << 20 {
         return false;
     }
-    radii.fill(0.);
-    let minimum = crate::pow2_f64(-256);
-    for j in 0..n {
-        let off = j * ld;
-        let d = data[off + j];
-        if !(crate::pow2_f64(-128)..=crate::pow2_f64(128)).contains(&d) {
-            return false;
-        }
-        // Each value counts toward two radii. The suffix of this column
-        // completes radius j and feeds the as yet incomplete later rows.
-        let (blocks, tail) = data[off + j + 1..off + n].as_chunks::<8>();
-        let (tracked, rest) = radii[j + 1..].as_chunks_mut::<8>();
-        let mut acc = [0.; 8];
-        let mut ordinary = true;
-        for (x, r) in blocks.iter().zip(tracked) {
-            for t in 0..8 {
-                let v = x[t].abs();
-                ordinary &= (v == 0.0) | (v >= minimum);
-                r[t] += v;
-                acc[t] += v;
+    with_fma(
+        #[inline(always)]
+        || {
+            radii.fill(0.);
+            let minimum = crate::pow2_f64(-256);
+            for j in 0..n {
+                let off = j * ld;
+                let d = data[off + j];
+                if !(crate::pow2_f64(-128)..=crate::pow2_f64(128)).contains(&d) {
+                    return false;
+                }
+                // Each value counts toward two radii. The suffix of this column
+                // completes radius j and feeds the as yet incomplete later rows.
+                let (blocks, tail) = data[off + j + 1..off + n].as_chunks::<8>();
+                let (tracked, rest) = radii[j + 1..].as_chunks_mut::<8>();
+                let mut acc = [0.; 8];
+                // Preserve a full mask for each lane until the column is
+                // complete, alongside the eight ordered partial sums.
+                let mut failures = [0_u64; 8];
+                for (&x, r) in blocks.iter().zip(tracked) {
+                    for t in 0..8 {
+                        let v = x[t].abs();
+                        failures[t] |= if (v == 0.) | (v >= minimum) {
+                            0
+                        } else {
+                            u64::MAX
+                        };
+                        r[t] += v;
+                        acc[t] += v;
+                    }
+                }
+                let mut ordinary = failures == [0; 8];
+                let mut sum = acc.into_iter().sum::<f64>();
+                for (x, r) in tail.iter().zip(rest) {
+                    let v = x.abs();
+                    ordinary &= (v == 0.0) | (v >= minimum);
+                    *r += v;
+                    sum += v;
+                }
+                if !ordinary || radii[j] + sum >= d * (255.0 / 256.0) {
+                    return false;
+                }
             }
-        }
-        let mut sum = acc.into_iter().sum::<f64>();
-        for (x, r) in tail.iter().zip(rest) {
-            let v = x.abs();
-            ordinary &= (v == 0.0) | (v >= minimum);
-            *r += v;
-            sum += v;
-        }
-        if !ordinary || radii[j] + sum >= d * (255.0 / 256.0) {
-            return false;
-        }
-    }
-    true
+            true
+        },
+    )
 }
 
 // Both the first task (one panel) and later strips start on whole
@@ -219,6 +262,61 @@ const _: () =
     assert!(CHOL_NB.is_multiple_of(COLS) && STRIP.is_multiple_of(COLS) && ROWS == 2 * COLS);
 type Rows = [f64; ROWS];
 type Panel = [Rows; CHOL_NB];
+
+/// For a short sequential update, solve directly into the shared pack.
+/// Write the already solved rectangle back once, validating L21 before C.
+fn solve_packed(
+    diagonal: &[[f64; CHOL_NB]; CHOL_NB],
+    mut rhs: MatMut<'_, f64>,
+    data: &mut [Panel],
+    offset: usize,
+) -> Result<()> {
+    let n = rhs.nrows();
+    let clean = with_fma(
+        #[inline(always)]
+        || -> Result<bool> {
+            for j in (0..CHOL_NB).step_by(COLS) {
+                let cols = rhs.col_slices_4_mut(0, j, n).ok_or_else(column_error)?;
+                let [a, b, c, d] = cols.map(|col| col.as_chunks_mut::<ROWS>().0);
+                for ((((v, w), x), y), block) in
+                    a.iter_mut().zip(b).zip(c).zip(d).zip(data.iter_mut())
+                {
+                    [*v, *w, *x, *y] =
+                        super::tile::solve_strip(diagonal, block, j, [*v, *w, *x, *y]);
+                }
+            }
+            // Only the last strip may need private zero padding. Its
+            // inactive lanes stay zero under finite solves.
+            if !n.is_multiple_of(ROWS) {
+                let start = n / ROWS * ROWS;
+                for j in (0..CHOL_NB).step_by(COLS) {
+                    let ends = rhs
+                        .col_slices_4_mut(start, j, n - start)
+                        .ok_or_else(column_error)?;
+                    let mut tile = [[0.; ROWS]; COLS];
+                    for (dest, src) in tile.iter_mut().zip(&ends) {
+                        dest[..src.len()].copy_from_slice(src);
+                    }
+                    let solved = super::tile::solve_strip(diagonal, &mut data[n / ROWS], j, tile);
+                    for (dest, src) in ends.into_iter().zip(solved) {
+                        dest.copy_from_slice(&src[..dest.len()]);
+                    }
+                }
+            }
+            // Scan the contiguous pack once. Only a failure needs the
+            // column-major traversal to report the first overflowing column.
+            Ok(data
+                .as_flattened()
+                .as_flattened()
+                .iter()
+                .fold(true, |ok, x| ok & x.is_finite()))
+        },
+    )?;
+    if !clean {
+        validate_finite_mat_named("a", rhs.as_ref()).map_err(|e| update_error(e, offset, n))?;
+    }
+    Ok(())
+}
 
 /// Store each eight-row strip in increasing panel-column order. Zero
 /// padding is private to this pack and never reads matrix padding.
@@ -304,8 +402,10 @@ fn strip(mut target: MatMut<'_, f64>, data: &[Panel], start: usize) -> Result<bo
                 let dst = target
                     .col_slices_4_mut(row, j, ROWS)
                     .ok_or_else(column_error)?;
+                // Share the full products across masks. Apply the triangular
+                // restriction only when writing back active entries.
+                let block = product(left, right, part);
                 if row > col {
-                    let block = product(left, right, part);
                     for (column, values) in dst.into_iter().zip(block) {
                         let y = &mut column.as_chunks_mut::<ROWS>().0[0];
                         for i in 0..ROWS {
@@ -313,9 +413,9 @@ fn strip(mut target: MatMut<'_, f64>, data: &[Panel], start: usize) -> Result<bo
                         }
                     }
                 } else if row == col {
-                    store_diagonal::<0>(dst, product(left, right, part));
+                    store_diagonal::<0>(dst, block);
                 } else {
-                    store_diagonal::<COLS>(dst, product(left, right, part));
+                    store_diagonal::<COLS>(dst, block);
                 }
             } else {
                 let block = product(left, right, part);
@@ -347,24 +447,30 @@ fn strip(mut target: MatMut<'_, f64>, data: &[Panel], start: usize) -> Result<bo
     }))
 }
 
-/// Reuse one pack on both sides of a short sequential update. A full
-/// panel supplies every dot in increasing column order. The initial lower
+/// The parallel prefix may already have solved this panel. Otherwise
+/// solve it here, directly into the shared pack for a short sequential
+/// update. Each dot follows increasing panel-column order. The initial lower
 /// triangle has already been validated. Later updates must check C after
 /// L21 to preserve the same first error as the BLAS path.
 pub(super) fn update(
     target: MatMut<'_, f64>,
-    left: MatRef<'_, f64>,
+    mut panel: MatMut<'_, f64>,
     offset: usize,
     par: Par,
-    scratch: WorkspaceFrame<'_>,
+    mut scratch: WorkspaceFrame<'_>,
+    solved: bool,
 ) -> Result<()> {
     let n = target.nrows();
     if par == Par::Seq && (ROWS..=MIN_TRAIL).contains(&n) {
         let len = n.next_multiple_of(ROWS) * CHOL_NB;
         if scratch.remaining_bytes() >= Workspace::bytes_for::<f64>(len)? {
-            let (buf, _) = scratch.try_alloc::<f64>(len)?;
+            let (buf, rest) = scratch.try_alloc::<f64>(len)?;
             let data = buf.as_chunks_mut::<ROWS>().0.as_chunks_mut::<CHOL_NB>().0;
-            pack(left, data, offset)?;
+            if solved {
+                pack(panel.as_ref().subrows(CHOL_NB, n)?, data, offset)?;
+            } else {
+                factor_and_pack(panel, offset, Some(rest), Some(data))?;
+            }
             if offset != 0 {
                 super::validate_triangle("c", target.as_ref())?;
             }
@@ -375,6 +481,10 @@ pub(super) fn update(
             return Ok(());
         }
     }
+    if !solved {
+        factor_panel(panel.reborrow_mut(), offset, Some(scratch.reborrow()))?;
+    }
+    let left = panel.as_ref().subrows(CHOL_NB, n)?;
     syrk_lower_into_with_frame(1., target, -1., left, par, scratch)
         .map_err(|e| update_error(e, offset, n))
 }
@@ -599,6 +709,23 @@ mod tests {
             a[(5, 1)] = 0.0;
         }
         a[(n - 1, 1)] = 0.125;
+        let min = crate::pow2_f64(-256);
+        for row in [2, 5, 8, 9, 31, n - 1] {
+            for v in [0., -0., min, -min, min.next_up()] {
+                a[(row, 1)] = v;
+                assert!(dominant(a.as_ref(), &mut r));
+            }
+            for v in [
+                min.next_down(),
+                -min.next_down(),
+                f64::from_bits(1),
+                f64::from_bits(0x7ff0_0000_0000_0001),
+            ] {
+                a[(row, 1)] = v;
+                assert!(!dominant(a.as_ref(), &mut r));
+            }
+            a[(row, 1)] = 0.;
+        }
         for d in [
             f64::MAX,
             f64::MIN_POSITIVE,
@@ -812,7 +939,22 @@ mod tests {
                 .unwrap()
                 .0
                 .fill(poison);
-            super::update(actual.as_mut(), left.as_ref(), CHOL_NB, Par::Seq, frame).unwrap();
+            let mut panel = Mat::from_fn(CHOL_NB + n, CHOL_NB, |i, j| {
+                if i < CHOL_NB {
+                    poison
+                } else {
+                    left[(i - CHOL_NB, j)]
+                }
+            });
+            super::update(
+                actual.as_mut(),
+                panel.as_mut(),
+                CHOL_NB,
+                Par::Seq,
+                frame,
+                true,
+            )
+            .unwrap();
             for j in 0..n {
                 for i in 0..n {
                     assert_eq!(
@@ -828,7 +970,7 @@ mod tests {
     #[test]
     fn short_update_keeps_error_order_and_rejects_before_writing() {
         let n = CHOL_NB + 1;
-        let mut left = Mat::from_fn(n, CHOL_NB, |_, _| 1.);
+        let mut left = Mat::from_fn(CHOL_NB + n, CHOL_NB, |_, _| 1.);
         let mut target = Mat::identity(n, n);
         let mut ws = Workspace::new();
         let slots = n.next_multiple_of(super::ROWS) * CHOL_NB;
@@ -836,15 +978,16 @@ mod tests {
             .try_scope(Workspace::bytes_for::<f64>(slots).unwrap())
             .unwrap();
         target[(n - 1, 2)] = f64::INFINITY;
-        left[(n - 1, 3)] = f64::NEG_INFINITY;
+        left[(CHOL_NB + n - 1, 3)] = f64::NEG_INFINITY;
         let old = target.clone();
         assert_eq!(
             super::update(
                 target.as_mut(),
-                left.as_ref(),
+                left.as_mut(),
                 CHOL_NB,
                 Par::Seq,
-                frame.reborrow()
+                frame.reborrow(),
+                true
             )
             .unwrap_err(),
             super::super::column_overflow(CHOL_NB + 3)
@@ -853,9 +996,17 @@ mod tests {
             target.as_ref().as_storage_slice(),
             old.as_ref().as_storage_slice()
         );
-        left[(n - 1, 3)] = 1.;
+        left[(CHOL_NB + n - 1, 3)] = 1.;
         assert_eq!(
-            super::update(target.as_mut(), left.as_ref(), CHOL_NB, Par::Seq, frame).unwrap_err(),
+            super::update(
+                target.as_mut(),
+                left.as_mut(),
+                CHOL_NB,
+                Par::Seq,
+                frame,
+                true
+            )
+            .unwrap_err(),
             Error::NonFiniteInput {
                 name: "c".into(),
                 index: 3 * n - 1
@@ -869,7 +1020,9 @@ mod tests {
 
     #[test]
     fn tall_panel_matches_column_recurrence_down_to_signed_zeros() {
-        for rem in [1, 7, 8, 9, 16, 17, 25, 31, 32, 33, 39, 40, 57] {
+        for rem in [
+            1, 7, 8, 9, 16, 17, 25, 31, 32, 33, 39, 40, 47, 48, 49, 57, 79, 80, 81,
+        ] {
             let height = CHOL_NB + rem;
             for zeros in [false, true] {
                 let mut expected = Mat::from_fn(height, CHOL_NB, panel_entry);
@@ -904,7 +1057,30 @@ mod tests {
                     .unwrap()
                     .0
                     .fill(poison);
-                factor_panel(padded, 7, Some(frame)).unwrap();
+                if rem >= super::ROWS {
+                    let mut packed =
+                        vec![[[poison; super::ROWS]; CHOL_NB]; rem.div_ceil(super::ROWS)];
+                    super::factor_and_pack(padded, 7, Some(frame), Some(&mut packed)).unwrap();
+                    for (b, block) in packed.iter().enumerate() {
+                        for (j, col) in block.iter().enumerate() {
+                            for (r, &v) in col.iter().enumerate() {
+                                let row = CHOL_NB + b * super::ROWS + r;
+                                if row < height {
+                                    assert_eq!(
+                                        v.to_bits(),
+                                        expected[(row, j)].to_bits(),
+                                        "pack rem={rem} row={row} j={j} zeros={zeros}"
+                                    );
+                                } else {
+                                    assert_eq!(v, 0.);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    factor_panel(padded, 7, Some(frame)).unwrap();
+                }
+
                 factor_panel(actual.as_mut(), 7, None).unwrap();
                 for j in 0..CHOL_NB {
                     let col = &data[1 + j * ld..1 + (j + 1) * ld];
@@ -941,6 +1117,32 @@ mod tests {
             let err = Error::NumericalInstability {
                 detail: "cholesky column 0 overflowed during pivot division".to_owned(),
             };
+            let mut trouble = a.clone();
+            let rem = n - CHOL_NB;
+            let mut c = Mat::identity(rem, rem);
+            c[(rem - 1, 0)] = f64::INFINITY;
+            let old = c.clone();
+            let mut ws = Workspace::new();
+            let entries = rem.next_multiple_of(super::ROWS) * CHOL_NB + CHOL_NB * CHOL_NB;
+            let scratch = ws
+                .try_scope(Workspace::bytes_for::<f64>(entries).unwrap())
+                .unwrap();
+            assert_eq!(
+                super::update(
+                    c.as_mut(),
+                    trouble.as_mut().subcols_mut(0, CHOL_NB).unwrap(),
+                    CHOL_NB,
+                    Par::Seq,
+                    scratch,
+                    false
+                )
+                .unwrap_err(),
+                super::super::column_overflow(CHOL_NB)
+            );
+            assert_eq!(
+                c.as_ref().as_storage_slice(),
+                old.as_ref().as_storage_slice()
+            );
             assert_eq!(Cholesky::factor(a.as_ref()).unwrap_err(), err);
             assert_eq!(
                 Cholesky::factor_in_place(a.as_mut(), Par::Threads(4), &mut Workspace::new())
