@@ -437,6 +437,26 @@ permutes these rows and checks that the trial restarts and returns the
 same singularity diagnostic as ordinary partial pivoting. A computed
 zero pivot alone cannot certify exact rank.
 
+### When can an LU update wait?
+
+A successful trial never swaps two rows during elimination. Once panel
+$p$ is factored, its multipliers remain fixed. For any later column
+group $J$, solve $L_{pp}U_{pJ}=A_{pJ}$, then apply
+$A_{>p,J}\gets A_{>p,J}-L_{>p,p}U_{pJ}$. Both operations depend only
+on panel $p$ and the current contents of $J$. Updates to other groups
+can wait as long as each group receives the panels in increasing order
+before its first pivot.
+
+The [single-worker trial](../../../crates/linearspan-dense/src/lu.rs)
+uses groups of four 48-column panels on large inputs. A partial last
+panel joins the final group. The
+[update](../../../crates/linearspan-dense/src/lu/update.rs) needs scratch
+only for the active group and uses the same inner reduction as an
+immediate update. A later row exchange could change an earlier panel
+before its deferred update. Ordinary partial pivoting therefore keeps
+the immediate schedule. A failed trial returns to that schedule with
+the original input.
+
 ## When a Cholesky pivot changes sign
 
 Let $G=33I-11\mathbf{1}\mathbf{1}^\top$ in three dimensions. With

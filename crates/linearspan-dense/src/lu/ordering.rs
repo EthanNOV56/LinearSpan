@@ -74,7 +74,9 @@ fn parity(order: &mut [usize]) -> Option<f64> {
 /// The output permutation also serves as the planning buffer.
 pub(super) fn predict(src: &[f64], order: &mut [usize], par: Par) -> Option<f64> {
     let n = order.len();
-    if n < 2 * LU_NB || candidate(&src[..n])? == 0 {
+    // Once half a panel is active, folding a verified row permutation
+    // into the copy can pay for the scan even without a Schur update.
+    if n < LU_NB / 2 || candidate(&src[..n])? == 0 {
         return None;
     }
     let scan = |data: &[f64], indices: &mut [usize]| {
@@ -83,6 +85,11 @@ pub(super) fn predict(src: &[f64], order: &mut [usize], par: Par) -> Option<f64>
             || {
                 for (slot, col) in indices.iter_mut().zip(data.chunks_exact(n)) {
                     *slot = candidate(col).unwrap_or(usize::MAX);
+                    // The sentinel already forces parity() to reject this
+                    // proposal. The unused suffix is overwritten on replay.
+                    if *slot == usize::MAX {
+                        break;
+                    }
                 }
             },
         );

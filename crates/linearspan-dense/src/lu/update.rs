@@ -189,6 +189,33 @@ fn update_columns(
     )
 }
 
+pub(super) fn column_bytes(rem: usize, width: usize, kb: usize) -> Result<usize> {
+    Workspace::bytes_for::<f64>(width * kb)?
+        .checked_add(gemm_workspace_bytes(rem, width, kb, Par::Seq)?)
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })
+}
+
+// Advance just the requested columns by one full verified panel.
+// The left and right views never overlap, including a deferred update.
+pub(super) fn update_range(
+    a: MatMut<'_, f64>,
+    k: usize,
+    first: usize,
+    end: usize,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let height = a.nrows() - k;
+    let width = end - first;
+    let (left, right) = a.split_at_col_mut(first)?;
+    let l = left.as_ref().submatrix(k, k, height, LU_NB)?;
+    let target = right.submatrix_mut(k, 0, height, width)?;
+    let bytes = column_bytes(height - LU_NB, width, LU_NB)?;
+    update_columns(l, target, ws.try_scope(bytes)?)
+}
+
 /// Slabs are independent. They keep identical increasing reduction order
 /// and disjoint scratch, and the internal GEMM always runs sequentially.
 fn update_column_major<const VERIFY: bool>(
@@ -229,9 +256,7 @@ fn update_column_major<const VERIFY: bool>(
         bytes: usize::MAX,
         align: 64,
     };
-    let per = Workspace::bytes_for::<f64>(max_width * kb)?
-        .checked_add(gemm_workspace_bytes(rem, max_width, kb, Par::Seq)?)
-        .ok_or_else(overflow)?;
+    let per = column_bytes(rem, max_width, kb)?;
     let mut frame = ws.try_scope(per.checked_mul(workers).ok_or_else(overflow)?)?;
     let (left, mut right) = a.split_at_col_mut(kb)?;
     let l = left.as_ref();

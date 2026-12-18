@@ -342,8 +342,28 @@ fn lu_factor_in_place_validated<const VERIFY: bool>(
     let mut parity_sign = 1.0_f64;
     let mut next_panel = None;
 
+    // In a verified trial no previous panel is changed by later row
+    // swaps. On one worker, advance a cache-sized group of columns
+    // through earlier panels in order, then factor that group. Keep
+    // the usual schedule for pivoting, parallelism and small problems.
+    const STRIP: usize = 4 * LU_NB;
+    let mut end = if VERIFY && n >= 4 * STRIP && par.partition_budget() == 1 {
+        // The initial panel updates less than a full group. Reserve
+        // room for a full group and its possible tail before the first write.
+        ws.preallocate(update::column_bytes(n - LU_NB, STRIP + LU_NB, LU_NB)?)?;
+        0
+    } else {
+        n
+    };
     let mut k = 0_usize;
     while k < n {
+        if k == end {
+            // Let the last group absorb a partial panel.
+            end = if n - k >= STRIP + LU_NB { k + STRIP } else { n };
+            for panel in (0..k).step_by(LU_NB) {
+                update::update_range(a.reborrow_mut(), panel, k, end, ws)?;
+            }
+        }
         let kb = (n - k).min(LU_NB);
         let k1 = k + kb;
         let rem = n - k1;
@@ -356,7 +376,11 @@ fn lu_factor_in_place_validated<const VERIFY: bool>(
             parity_sign *= apply_pivots(&mut a, k, &pivots[..kb], row_perm, par)?;
         }
 
-        if rem > 0 {
+        if end < n {
+            if k1 < end {
+                update::update_range(a.reborrow_mut(), k, k1, end, ws)?;
+            }
+        } else if rem > 0 {
             next_panel = update_trailing::<VERIFY>(
                 a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?,
                 kb,

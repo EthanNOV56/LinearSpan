@@ -258,3 +258,115 @@ fn input_copy_reports_the_first_bad_column_major_offset() {
         ));
     }
 }
+
+#[test]
+#[cfg(not(miri))]
+fn short_predictions_leave_failed_columns_to_the_input_validator() {
+    for n in [LU_NB / 2 - 1, LU_NB / 2, LU_NB / 2 + 1, 32] {
+        let mut a = Mat::from_fn(n, n, |i, j| f64::from(i == (j + 1) % n));
+        let mut order = vec![usize::MAX; n];
+        let plan = |m: &Mat<f64>, order: &mut [usize]| {
+            super::ordering::predict(m.try_as_col_major_slice().unwrap(), order, Par::Seq)
+        };
+        assert_eq!(plan(&a, &mut order).is_some(), n >= LU_NB / 2);
+        let owned = Lu::factor(a.as_ref()).unwrap();
+        for (j, &row) in owned.row_permutation().iter().enumerate() {
+            assert_eq!(row, (j + 1) % n);
+        }
+
+        // Column one ties. The untouched suffix can still contain
+        // plausible row indices from a previous successful trial.
+        a[(0, 1)] = 1.;
+        order.copy_from_slice(owned.row_permutation());
+        assert!(plan(&a, &mut order).is_none());
+        if n >= LU_NB / 2 {
+            assert_eq!(order[1], usize::MAX);
+            assert_eq!(&order[2..], &owned.row_permutation()[2..]);
+        }
+        let fallback = Lu::factor(a.as_ref()).unwrap();
+        let mut immediate = a.clone();
+        let sign = Lu::factor_in_place(
+            immediate.as_mut(),
+            &mut order,
+            Par::Seq,
+            &mut Workspace::new(),
+        )
+        .unwrap();
+        assert_eq!(fallback.row_permutation(), order);
+        assert_eq!(fallback.parity_sign(), sign);
+        assert_eq!(
+            fallback.factors().as_storage_slice(),
+            immediate.as_ref().as_storage_slice()
+        );
+
+        a[(3, n - 1)] = f64::NAN;
+        assert_eq!(
+            Lu::factor(a.as_ref()).unwrap_err(),
+            Error::NonFiniteInput {
+                name: "a".to_owned(),
+                index: n * (n - 1) + 3,
+            }
+        );
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn deferred_columns_match_immediate_pivoting_at_a_partial_panel() {
+    // One final column after four full groups forces a partial panel
+    // into the last group. The cyclic shift moves every pivot.
+    let n = 16 * LU_NB + 1;
+    let a = Mat::from_fn(n, n, |i, j| {
+        if (j + 17) % n == i {
+            1.
+        } else {
+            let v = (i * 17 + j * 23 + i * j) % 101;
+            (v as f64 - 50.) / (128 * n) as f64
+        }
+    });
+    let mut immediate = a.clone();
+    let mut perm = vec![0; n];
+    let sign = Lu::factor_in_place(
+        immediate.as_mut(),
+        &mut perm,
+        Par::Seq,
+        &mut Workspace::new(),
+    )
+    .unwrap();
+    let grouped = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+    assert_eq!(grouped.row_permutation(), perm);
+    assert_eq!(grouped.parity_sign(), sign);
+    for (&actual, &expected) in grouped
+        .factors()
+        .as_storage_slice()
+        .iter()
+        .zip(immediate.as_ref().as_storage_slice())
+    {
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn late_group_replays_a_disputed_dominant_order() {
+    let n = 16 * LU_NB + 1;
+    let start = 8 * LU_NB;
+    let row = |j| (j + 1) % n;
+    let mut a = Mat::from_fn(n, n, |i, j| f64::from(i == row(j)));
+    for j in start + 1..=start + 3 {
+        a[(row(j), start)] = -0.3;
+        a[(row(start + 4), j)] = 0.6;
+    }
+    a[(row(start), start + 4)] = f64::from_bits(2);
+    a[(row(start + 4), start + 4)] = f64::from_bits(3);
+    let mut perm = vec![0; n];
+    assert!(
+        super::ordering::predict(a.try_as_col_major_slice().unwrap(), &mut perm, Par::Seq)
+            .is_some()
+    );
+    let err = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap_err();
+    let expected =
+        Lu::factor_in_place(a.as_mut(), &mut perm, Par::Seq, &mut Workspace::new()).unwrap_err();
+    assert!(matches!(expected, Error::SingularMatrix { .. }));
+    assert_eq!(err, expected);
+}
