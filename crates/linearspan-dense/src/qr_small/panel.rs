@@ -7,12 +7,13 @@ use linearspan_core::{Error, Result};
 use super::{Column, SHORT_ROWS};
 use crate::{pow2_f64, qr::apply_householder_to_slice, scale_by_pow2_exp};
 
-// These are active columns of a unit-norm design. A short column permits
+// Small QR panels and thin SVD use only beta, tau and the tail.
+// The caller owns the first entry. A short column permits
 // a single compensated pass without a separate peak scan. For <=64 terms
 // the guard implies 2^-400 < max(|x|) < 2^400, so both l2_norm and the BLAS
 // reflector use their unscaled arithmetic. Replay all other cases in BLAS.
 #[inline(always)]
-fn reflector(col: &mut [f64]) -> (f64, f64) {
+pub(crate) fn reflector(col: &mut [f64]) -> (f64, f64) {
     if col.len() > SHORT_ROWS || col.len() <= 1 {
         return householder_reflector(col);
     }
@@ -43,7 +44,7 @@ fn reflector(col: &mut [f64]) -> (f64, f64) {
 // Called within one with_fma dispatch for the whole panel. Keep BLAS
 // dot's four-way reduction tree and axpy's zero-coefficient semantics.
 #[inline(always)]
-fn apply(tau: f64, tail: &[f64], col: &mut [f64]) -> Result<()> {
+pub(crate) fn apply(tau: f64, tail: &[f64], col: &mut [f64]) -> Result<()> {
     if col.len() > SHORT_ROWS {
         return apply_householder_to_slice(tau, tail, col);
     }

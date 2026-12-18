@@ -50,7 +50,8 @@ a nonzero right-hand side whose whole solution rounds to zero returns
 ### 1.4 Thin & Divide-and-Conquer SVD (`svd.rs`) — $A = U \Sigma V^\top$
 - **Extreme-scale equilibration.** Choose a common power of two with enough headroom for the largest entry while preserving every significand. A span covering both ends of binary64 can require a zero shift. Rescaled singular values must be finite. When a shared RHS or solution scale would erase a retained mode, use separate exponents for the projected components and round each output sum directly to binary64.
 - **Dispatch by reduced order**
-  - For aspect ratios of at least 1.6, first use QR on the tall orientation. Apply Householder bidiagonalization and use implicit QR for $\min(m,n)<128$.
+  - For $\max(m,n)\le 64$, store the left and right Householder vectors in the output bases during bidiagonalization. Expand the bases in reverse reflector order, then apply implicit bidiagonal QR.
+  - For larger inputs with aspect ratios of at least 1.6, reduce the tall orientation by QR first. Use blocked Householder bidiagonalization with an unblocked tail and implicit bidiagonal QR for $\min(m,n)<128$.
   - At $\min(m,n)\ge 128$, use divide and conquer with deflation and a secular equation at each merge.
 - `ThinSvd::factor_thin_into` and `ThinSvdBuffer` retain both bases and the work arrays across changes of numerical rank on the same shape, including transposed and QR-reduced designs.
 - **Operations:** `factor_thin`, `factor_thin_with_par`, `u()`, `v()`, `singular_values()` (non-increasing $\ge 0$), `rank(tol)`, `condition_number()`, `solve_ls(b, tol)` (min-$\ell_2$-norm), `pinv(tol)` (Moore–Penrose).

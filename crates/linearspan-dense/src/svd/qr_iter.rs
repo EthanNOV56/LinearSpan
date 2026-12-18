@@ -1,12 +1,11 @@
 //! Demmel–Kahan zero-shift and Golub–Kahan Wilkinson-shift implicit bidiagonal SVD solver
 //! (`LAPACK dbdsqr` + `dlasv2` equivalent).
 //!
-//! Exposed as [`bidiag_svd_qr`] so Wave 3 Divide-and-Conquer Bidiagonal SVD (`min(m, n) >= 128`)
-//! can dispatch leaf subproblems and run in-repo differential oracle checks directly against this
-//! high-relative-accuracy QR solver.
+//! [`bidiag_svd_qr`] solves small bidiagonal systems and the leaf subproblems
+//! of the divide-and-conquer solver.
 
-use linearspan_blas::{apply_givens_cols, apply_givens_rows, givens_rotation};
-use linearspan_core::{Error, MatMut, Result, l2_norm, validate_finite_slice_named};
+use linearspan_blas::{apply_givens_cols, apply_givens_rows, blas1::with_fma, givens_rotation};
+use linearspan_core::{Error, MatMut, Result, validate_finite_slice_named};
 
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
@@ -40,6 +39,7 @@ struct Svd2x2 {
 /// = \begin{bmatrix} s_0 & 0 \\ 0 & s_1 \end{bmatrix},$$
 /// with $|s_0| = \sigma_{\max} \ge |s_1| = \sigma_{\min} \ge 0$.
 #[must_use]
+#[inline(always)]
 fn svd_2x2_upper(f: f64, g: f64, h: f64) -> Svd2x2 {
     let mut ft = f;
     let mut fa = ft.abs();
@@ -88,11 +88,15 @@ fn svd_2x2_upper(f: f64, g: f64, h: f64) -> Svd2x2 {
     };
     let t = 2.0 - l;
 
+    // The larger component of each pair is of order one except for
+    // (l, m). If fa > ha, binary64 spacing gives l >= 2^-53. If they
+    // coincide, take abs(m) directly since both squares can underflow.
+    let hypot = |x: f64, y: f64| (x * x + y * y).sqrt();
     let (ssmin, ssmax, clt, slt, crt, srt) = if ga < fa {
         // `ga < fa` (note `fa > 0` strictly).
         let m = gt / ft;
-        let s = l2_norm(&[t, m]);
-        let r = if l == 0.0 { m.abs() } else { l2_norm(&[l, m]) };
+        let s = hypot(t, m);
+        let r = if l == 0.0 { m.abs() } else { hypot(l, m) };
         let a = 0.5 * (s + r);
         let ssmin = ha / a;
         let ssmax = fa * a;
@@ -106,7 +110,7 @@ fn svd_2x2_upper(f: f64, g: f64, h: f64) -> Svd2x2 {
         } else {
             (m / (s + t) + m / (r + l)) * (1.0 + a)
         };
-        let l_hyp = l2_norm(&[t_val, 2.0]);
+        let l_hyp = hypot(t_val, 2.);
         let crt = 2.0 / l_hyp;
         let srt = t_val / l_hyp;
         let clt = (crt + srt * m) / a;
@@ -125,19 +129,15 @@ fn svd_2x2_upper(f: f64, g: f64, h: f64) -> Svd2x2 {
         // `ga >= fa > 0`: normalize by `1 / m = ft / gt` (`inv_ma = fa / ga in (0, 1]`).
         let inv_m = ft / gt;
         let inv_ma = fa / ga;
-        let s_bar = l2_norm(&[1.0, t * inv_ma]);
-        let r_bar = if l == 0.0 {
-            1.0
-        } else {
-            l2_norm(&[1.0, l * inv_ma])
-        };
+        let s_bar = hypot(1., t * inv_ma);
+        let r_bar = if l == 0.0 { 1.0 } else { hypot(1., l * inv_ma) };
         let a_bar = 0.5 * (s_bar + r_bar);
         let ssmin = (ha / a_bar) * inv_ma;
         let ssmax = ga * a_bar;
 
         let t_bar = (1.0 / (s_bar + t * inv_ma) + 1.0 / (r_bar + l * inv_ma)) * (inv_ma + a_bar);
         let two_na = 2.0 * inv_ma;
-        let hyp = l2_norm(&[two_na, t_bar]);
+        let hyp = hypot(two_na, t_bar);
         let crt = two_na / hyp;
         let srt = t_bar.copysign(inv_m) / hyp;
         let sgn_m = inv_m.signum();
@@ -233,6 +233,7 @@ fn decouple_zero_diag_last_col(
 
 /// Demmel–Kahan implicit zero-shift QR sweep (`lo -> hi`, pure products + Givens rotations, zero
 /// additions/subtractions on `d` or `e`).
+#[inline(always)]
 fn zero_shift_sweep_forward(
     d: &mut [f64],
     e: &mut [f64],
@@ -273,6 +274,7 @@ fn zero_shift_sweep_forward(
 }
 
 /// Demmel–Kahan implicit zero-shift QL sweep (`hi -> lo`, pure products + Givens rotations).
+#[inline(always)]
 fn zero_shift_sweep_backward(
     d: &mut [f64],
     e: &mut [f64],
@@ -313,6 +315,7 @@ fn zero_shift_sweep_backward(
 }
 
 /// Standard Golub–Kahan shifted implicit QR sweep (`lo -> hi`, `shift > 0`).
+#[inline(always)]
 fn shifted_sweep_forward(
     d: &mut [f64],
     e: &mut [f64],
@@ -365,6 +368,7 @@ fn shifted_sweep_forward(
 }
 
 /// Standard Golub–Kahan shifted implicit QL sweep (`hi -> lo`, `shift > 0`).
+#[inline(always)]
 fn shifted_sweep_backward(
     d: &mut [f64],
     e: &mut [f64],
@@ -639,42 +643,30 @@ pub(crate) fn bidiag_svd_qr(
 
             // Step C: Demmel–Kahan O(1)-space forward & backward relative deflation checks and
             // `sminoa` lower-bound estimation across `cur_lo..=cur_hi`.
-            let mut smax = d[cur_hi].abs();
-            for j in cur_lo..cur_hi {
-                smax = smax.max(d[j].abs()).max(e[j].abs());
-            }
-
-            let mut deflated_any = false;
+            // Two independent recurrences. Compute them together, but keep
+            // the first qualifying forward split ahead of all backward ones.
             let mut mu = d[cur_lo].abs();
-            let mut sminoa = mu;
-            for j in cur_lo..cur_hi {
+            let mut lam = d[cur_hi].abs();
+            let mut smax = lam;
+            let mut sminoa = mu.min(lam);
+            let mut deflate = None;
+            for (j, k) in (cur_lo..cur_hi).zip((cur_lo..cur_hi).rev()) {
                 let aej = e[j].abs();
+                let aek = e[k].abs();
+                smax = smax.max(d[j].abs()).max(aej);
                 if aej <= (8.0 * f64::EPSILON * mu).max(f64::from_bits(1)) {
-                    e[j] = 0.0;
-                    deflated_any = true;
+                    deflate = Some(j);
                     break;
+                }
+                if deflate.is_none() && aek <= (8.0 * f64::EPSILON * lam).max(f64::from_bits(1)) {
+                    deflate = Some(k);
                 }
                 mu = d[j + 1].abs() * (mu / (mu + aej));
-                sminoa = sminoa.min(mu);
+                lam = d[k].abs() * (lam / (lam + aek));
+                sminoa = sminoa.min(mu).min(lam);
             }
-            if deflated_any {
-                locked_bounds = None;
-                continue;
-            }
-
-            let mut lam = d[cur_hi].abs();
-            sminoa = sminoa.min(lam);
-            for j in (cur_lo..cur_hi).rev() {
-                let aej = e[j].abs();
-                if aej <= (8.0 * f64::EPSILON * lam).max(f64::from_bits(1)) {
-                    e[j] = 0.0;
-                    deflated_any = true;
-                    break;
-                }
-                lam = d[j].abs() * (lam / (lam + aej));
-                sminoa = sminoa.min(lam);
-            }
-            if deflated_any {
+            if let Some(split) = deflate {
+                e[split] = 0.0;
                 locked_bounds = None;
                 continue;
             }
@@ -737,47 +729,26 @@ pub(crate) fn bidiag_svd_qr(
                 }
             }
 
-            if shift == 0.0 {
-                if forward {
-                    zero_shift_sweep_forward(
-                        d,
-                        e,
-                        u.reborrow_mut(),
-                        vt.reborrow_mut(),
-                        cur_lo,
-                        cur_hi,
-                    )?;
-                } else {
-                    zero_shift_sweep_backward(
-                        d,
-                        e,
-                        u.reborrow_mut(),
-                        vt.reborrow_mut(),
-                        cur_lo,
-                        cur_hi,
-                    )?;
-                }
-            } else if forward {
-                shifted_sweep_forward(
-                    d,
-                    e,
-                    u.reborrow_mut(),
-                    vt.reborrow_mut(),
-                    cur_lo,
-                    cur_hi,
-                    shift,
-                )?;
-            } else {
-                shifted_sweep_backward(
-                    d,
-                    e,
-                    u.reborrow_mut(),
-                    vt.reborrow_mut(),
-                    cur_lo,
-                    cur_hi,
-                    shift,
-                )?;
-            }
+            // Dispatch once per sweep so the scalar chase and the basis
+            // updates use the same hardware FMA path where available.
+            with_fma(
+                #[inline(always)]
+                || {
+                    let (left, right) = (u.reborrow_mut(), vt.reborrow_mut());
+                    match (forward, shift == 0.0) {
+                        (true, true) => zero_shift_sweep_forward(d, e, left, right, cur_lo, cur_hi),
+                        (false, true) => {
+                            zero_shift_sweep_backward(d, e, left, right, cur_lo, cur_hi)
+                        }
+                        (true, false) => {
+                            shifted_sweep_forward(d, e, left, right, cur_lo, cur_hi, shift)
+                        }
+                        (false, false) => {
+                            shifted_sweep_backward(d, e, left, right, cur_lo, cur_hi, shift)
+                        }
+                    }
+                },
+            )?;
         }
 
         if blk_shift != 0 {
@@ -796,7 +767,7 @@ pub(crate) fn bidiag_svd_qr(
         hi_outer = lo_blk;
     }
 
-    // Absorb negative diagonal signs into `u` (or `vt` if `u` is unaccumulated) and canonicalize `-0.0`.
+    // Absorb negative diagonal signs into `u` (or `vt` if `u` is unaccumulated) before sorting.
     for (j, dj) in d.iter_mut().enumerate() {
         if *dj < 0.0 {
             *dj = -*dj;
@@ -805,51 +776,43 @@ pub(crate) fn bidiag_svd_qr(
             } else if want_vt {
                 negate_row(vt.reborrow_mut(), j);
             }
-        } else if *dj == 0.0 {
-            *dj = 0.0;
         }
     }
-
-    // Sort singular values non-increasing (`d[0] >= d[1] >= ... >= d[k - 1] >= 0.0`), permuting
-    // columns of `u` and rows of `vt` in lockstep.
-    let u_rows = u.nrows();
-    let vt_cols = vt.ncols();
-    for i in 0..(k - 1) {
-        let mut max_idx = i;
-        let mut max_val = d[i];
-        for (j, &dj) in d.iter().enumerate().skip(i + 1) {
-            if dj > max_val {
-                max_val = dj;
-                max_idx = j;
-            }
-        }
-        if max_idx != i {
-            d.swap(i, max_idx);
-            if want_u {
-                for r in 0..u_rows {
-                    let tmp = u[(r, i)];
-                    u[(r, i)] = u[(r, max_idx)];
-                    u[(r, max_idx)] = tmp;
-                }
-            }
-            if want_vt {
-                for c in 0..vt_cols {
-                    let tmp = vt[(i, c)];
-                    vt[(i, c)] = vt[(max_idx, c)];
-                    vt[(max_idx, c)] = tmp;
-                }
-            }
-        }
-    }
-
-    Ok(())
+    super::dc::sort_svd_descending_in_place(d, u, vt)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::bidiag_svd_qr;
+    use super::{bidiag_svd_qr, svd_2x2_upper};
     use linearspan_blas::gemm;
     use linearspan_core::{Mat, Par};
+
+    #[test]
+    fn two_by_two_rotations_keep_the_signed_determinant_across_scales() {
+        let near = f64::from_bits(1.0_f64.to_bits() - 1);
+        let tiny = 2.0_f64.powi(-580);
+        // With equal diagonals, squaring the small off-diagonal ratio
+        // would erase it. One ulp away, use the nonzero relative gap.
+        for (f, g, h) in [
+            (1., tiny, 1.),
+            (-1., -tiny, near),
+            (near, tiny, -1.),
+            (1., -1., tiny),
+            (-tiny, 4., 1.),
+        ] {
+            for shift in [-360, 0, 360] {
+                let scale = 2.0_f64.powi(shift);
+                let x = svd_2x2_upper(f * scale, g * scale, h * scale);
+                let tol = 8. * f64::EPSILON;
+                for (c, s) in [(x.csl, x.snl), (x.csr, x.snr)] {
+                    assert!((c * c + s * s - 1.).abs() <= tol);
+                }
+                let det = (x.s0 / scale) * (x.s1 / scale);
+                assert!((det / (f * h) - 1.).abs() <= tol);
+                assert!(x.s0.abs() >= x.ssmin && x.ssmin > 0.);
+            }
+        }
+    }
 
     #[test]
     fn clustered_bidiagonal_converges_with_shift_at_start_magnitude() {

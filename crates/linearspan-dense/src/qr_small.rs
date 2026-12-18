@@ -8,6 +8,7 @@
 //! perform strictly `0` heap allocations after warm-up and are 100% pure safe Rust.
 
 mod panel;
+pub(crate) use panel::{apply as apply_short, reflector as short_reflector};
 mod scaling;
 
 use linearspan_blas::{
@@ -25,7 +26,7 @@ use crate::reuse::resize;
 use crate::scaled::Scaled;
 
 // Keep short sums in the serial-compensation range of core::l2_norm.
-const SHORT_ROWS: usize = 64;
+pub(crate) const SHORT_ROWS: usize = 64;
 
 // Both operands are nonnegative. Ordering them explicitly gives the
 // error-free FastTwoSum step used in l2_norm with no data-dependent

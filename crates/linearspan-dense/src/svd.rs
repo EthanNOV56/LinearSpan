@@ -9,7 +9,9 @@
 //!   (`f64::from_bits(1)`) through `1e308` are pre-shifted by an exact power of two (`0`-ULP
 //!   mantissa preservation) before factorization and unscaled afterward, failing closed with
 //!   [`Error::NumericalInstability`] if any rescaled singular value overflows `f64::MAX`.
-//! - **Fast $O(m n^2)$ / $O(n m^2)$ rectangular pre-reduction:** Whenever $m \ge 1.6 n$ (or
+//! - **Short matrices:** If both dimensions are at most 64, store Householder vectors
+//!   in the two output bases and expand them in place before bidiagonal QR iteration.
+//! - **Fast $O(m n^2)$ / $O(n m^2)$ rectangular pre-reduction:** For larger inputs with $m \ge 1.6 n$ (or
 //!   $n \ge 1.6 m$ via transpose duality), reduces to an $n \times n$ (or $m \times m$) upper
 //!   triangle $R$ via blocked BLAS-3 compact-WY QR before bidiagonalization and multiplies
 //!   $U = Q_1 U_R$ without materializing $m \times m$ $Q$.
@@ -136,10 +138,14 @@ impl ThinSvd {
         Ok(out.factor)
     }
 
-    /// Factor a rolling design for alfa.rs pure-portfolio WLS, retaining both bases
-    /// and the descending spectrum in `out`. Reuse the same buffer and workspace
-    /// across windows. Even a zero window prepares storage for this shape and policy.
-    /// The returned borrow leaves the workspace available for solves.
+    /// Compute a thin SVD in `out`, reusing both bases and the singular values
+    /// across calls. A zero matrix also prepares storage for the same shape and
+    /// execution policy. The returned factor borrows `out`, leaving `ws` free
+    /// for solves.
+    ///
+    /// For a parallel loop, call [`Par::with_batch`] once and pass its token
+    /// to every factorization, including warm-up. Submitting separate calls
+    /// to the thread pool can allocate even with a warmed workspace.
     ///
     /// # Errors
     ///
@@ -691,7 +697,7 @@ mod tests {
             verify_thin_svd_invariants(a.as_ref(), &svd, 1e-14);
         }
 
-        // Square matrices across n = 1..=64 (exercises unblocked and blocked `dgebrd` for n >= 34).
+        // The short path is also compared with both general reductions at n = 64.
         for n in [1_usize, 2, 3, 7, 16, BIDIAG_NB + 1, BIDIAG_NB + 2, 49, 64] {
             let a_cm = Mat::from_fn(n, n, |i, j| {
                 (((i * 13 + j * 19 + 7) % 41) as f64 - 20.0) * 0.13 + if i == j { 1.5 } else { 0.0 }
@@ -786,7 +792,7 @@ mod tests {
                     "blocked bidiag rel err = {bidiag_rel_err:.3e}"
                 );
 
-                // Compare final singular values from blocked vs pure unblocked bidiagonalization.
+                // Compare the short path with the unblocked reduction.
                 let mut u_un = Mat::<f64>::zeros(n, n);
                 let mut v_un = Mat::<f64>::zeros(n, n);
                 accumulate_bidiag_uv(
@@ -811,7 +817,7 @@ mod tests {
                 for (idx, &du) in d_un.iter().enumerate() {
                     assert!(
                         (svd.singular_values()[idx] - du).abs() <= 1e-12,
-                        "idx={idx}: blocked sv={} vs unblocked sv={du}",
+                        "idx={idx}: short sv={} vs unblocked sv={du}",
                         svd.singular_values()[idx],
                     );
                 }
@@ -826,6 +832,34 @@ mod tests {
             assert_eq!(svd.rank(None).unwrap(), 0);
             assert!(svd.condition_number().is_infinite());
             verify_thin_svd_invariants(z.as_ref(), &svd, 1e-14);
+        }
+    }
+
+    #[test]
+    fn repeated_and_nearly_null_modes_across_short_matrix_boundary() {
+        let sigma = [4., 4., 1., 1., 1e-12, 0., 0.];
+        let n = sigma.len();
+        for m in [63, 64, 65] {
+            // Orthogonal reflections of the all-ones directions on both sides.
+            let a = Mat::from_fn(m, n, |i, j| {
+                sigma
+                    .iter()
+                    .enumerate()
+                    .map(|(k, s)| {
+                        (f64::from(i == k) - 2. / m as f64)
+                            * s
+                            * (f64::from(j == k) - 2. / n as f64)
+                    })
+                    .sum::<f64>()
+            });
+            for input in [a.as_ref(), a.as_ref().transpose()] {
+                let svd = ThinSvd::factor_thin(input).unwrap();
+                verify_thin_svd_invariants(input, &svd, 1e-13);
+                assert_eq!(svd.rank(None).unwrap(), 5);
+                for (&s, expected) in svd.singular_values().iter().zip(sigma) {
+                    assert!((s - expected).abs() < 1e-13);
+                }
+            }
         }
     }
 
@@ -1099,20 +1133,22 @@ mod tests {
             Err(Error::NonFiniteInput { .. })
         ));
 
-        // 6. Non-square blocked `dlabrd` (`55 x 38` and `38 x 55`, ratio 1.447 < 1.6 -> direct blocked bidiagonal!)
-        let blk_rect = Mat::from_fn(55, 38, |i, j| {
-            ((i as f64 + 1.0) * 0.23 + (j as f64 + 1.0) * 0.41).sin()
-                + 0.3 * ((i * (j + 1) + 3) as f64 * 0.17).cos()
-        });
-        let blk_rect_w = blk_rect.as_ref().transpose().to_owned_mat();
-        let svd_br = ThinSvd::factor_thin(blk_rect.as_ref()).unwrap();
-        let svd_brw = ThinSvd::factor_thin(blk_rect_w.as_ref()).unwrap();
-        verify_thin_svd_invariants(blk_rect.as_ref(), &svd_br, 1e-13);
-        verify_thin_svd_invariants(blk_rect_w.as_ref(), &svd_brw, 1e-13);
-        for idx in 0..38 {
-            assert!(
-                (svd_br.singular_values()[idx] - svd_brw.singular_values()[idx]).abs() <= 1e-12
-            );
+        // 6. Exercise short and blocked rectangular reductions in both orientations.
+        for (m, n) in [(55, 38), (73, 49)] {
+            let blk_rect = Mat::from_fn(m, n, |i, j| {
+                ((i as f64 + 1.0) * 0.23 + (j as f64 + 1.0) * 0.41).sin()
+                    + 0.3 * ((i * (j + 1) + 3) as f64 * 0.17).cos()
+            });
+            let blk_rect_w = blk_rect.as_ref().transpose().to_owned_mat();
+            let svd_br = ThinSvd::factor_thin(blk_rect.as_ref()).unwrap();
+            let svd_brw = ThinSvd::factor_thin(blk_rect_w.as_ref()).unwrap();
+            verify_thin_svd_invariants(blk_rect.as_ref(), &svd_br, 1e-13);
+            verify_thin_svd_invariants(blk_rect_w.as_ref(), &svd_brw, 1e-13);
+            for idx in 0..n {
+                assert!(
+                    (svd_br.singular_values()[idx] - svd_brw.singular_values()[idx]).abs() <= 1e-12
+                );
+            }
         }
 
         // 7. 600-decade `pinv(Some(0.0))` and `solve_ls` (`diag(1e300, 1e-300)`):

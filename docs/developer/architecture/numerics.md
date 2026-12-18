@@ -645,6 +645,27 @@ norm of each orthogonality defect on repeated and clustered cases. For
 instance, dividing $\|Q^\top Q-I\|_F$ by $\|I\|_F=\sqrt n$ would relax a
 fixed absolute threshold as dimension grows.
 
+### Reusing the output bases for a short SVD
+
+For $m\ge n$ write the bidiagonal reduction as $B=Q_L^\top A Q_R$.
+Each basis is a product of Householder reflectors. A reflector
+$H_j=I-\tau_j v_jv_j^\top$ has $v_j=(0,\ldots,0,1,t_j)^\top$,
+with the leading one at index $j$. Later reflectors fix $e_j$.
+When expanding the product in reverse order, first apply $H_j$ to
+the columns on its right. Its tail $t_j$ is then dead and the same
+column can hold
+
+$$
+H_j e_j=(0,\ldots,0,1-\tau_j,-\tau_j t_j)^\top.
+$$
+
+The [short reduction](../../../crates/linearspan-dense/src/svd/bidiag.rs)
+stores the two sets of tails directly in the two thin output bases. The
+right reflectors start one index later, so the first right basis vector
+stays $e_1$ through this step. The bidiagonal QR sweeps rotate both
+bases afterwards. For wide matrices, transpose the input and exchange
+the roles of the bases.
+
 ### Keeping small factors in the singular-vector reconstruction
 
 In the bidiagonal divide-and-conquer merge, let $D_i=d_i^2$ denote the

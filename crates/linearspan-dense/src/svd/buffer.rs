@@ -18,8 +18,9 @@ use crate::{
     spectral::{WyScratch, merge_bytes, slab_wy},
 };
 
-/// Reusable output and scratch for [`ThinSvd::factor_thin_into`], for repeated
-/// weighted designs in alfa.rs `pure_portfolios::solve_weights`.
+/// Reusable output and scratch for [`ThinSvd::factor_thin_into`].
+/// Reuse the buffer across matrices of the same shape, even when their
+/// numerical ranks differ. A new factorization replaces both bases.
 pub struct ThinSvdBuffer {
     pub(super) factor: ThinSvd,
     scratch: Scratch,
@@ -63,6 +64,12 @@ impl Scratch {
     // Reserve the largest of the sequential phases. The hot path and the zero
     // warmup use the same reduction dimensions and inner parallelism policy.
     fn prepare(&mut self, m: usize, n: usize, par: Par, ws: &mut Workspace) -> Result<Par> {
+        if m <= crate::qr_small::SHORT_ROWS {
+            // The direct path works in the outputs. Only rank verification
+            // after unscaling needs the caller's workspace (n <= SHORT_ROWS).
+            ws.preallocate(Workspace::bytes_for::<f64>(n * n + n)?)?;
+            return Ok(par);
+        }
         resize_mat(&mut self.work, m, n)?;
         resize(&mut self.e, n - 1, 0.0)?;
         resize(&mut self.tau_u, n, 0.0)?;
@@ -232,25 +239,46 @@ impl ThinSvdBuffer {
             return Ok(());
         }
         let scratch = &mut self.scratch;
-        let inner = scratch.prepare(tall.nrows(), k, par, ws)?;
+        let direct = tall.nrows() <= crate::qr_small::SHORT_ROWS;
+        let inner = if direct && !reuse {
+            par
+        } else {
+            scratch.prepare(tall.nrows(), k, par, ws)?
+        };
+        let (left, right) = if m >= n {
+            (&mut f.u, &mut f.v)
+        } else {
+            (&mut f.v, &mut f.u)
+        };
+        let target = if direct {
+            &mut *left
+        } else {
+            &mut scratch.work
+        };
         let shift = centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest));
         if shift == 0 {
             if tall.is_row_major() {
                 linearspan_blas::blas1::transpose_tile_col_to_row(
                     tall.transpose(),
-                    scratch.work.as_mut().transpose_mut(),
+                    target.as_mut().transpose_mut(),
                 )?;
             } else {
-                scratch.work.as_mut().copy_from(tall)?;
+                target.as_mut().copy_from(tall)?;
             }
         } else {
             for j in 0..k {
                 for i in 0..tall.nrows() {
-                    scratch.work[(i, j)] = scale_by_pow2_exp(tall[(i, j)], shift);
+                    target[(i, j)] = scale_by_pow2_exp(tall[(i, j)], shift);
                 }
             }
         }
-        scratch.factor(f, par, inner, ws)?;
+        if direct {
+            let e = &mut [0.; crate::qr_small::SHORT_ROWS][..k - 1];
+            super::bidiag::reduce_short(left.as_mut(), right.as_mut(), &mut f.s, e)?;
+            bidiag_svd_qr(&mut f.s, e, left.as_mut(), right.as_mut().transpose_mut())?;
+        } else {
+            scratch.factor(f, par, inner, ws)?;
+        }
         let mut lost_mode = false;
         if shift != 0 {
             for sv in &mut f.s {
@@ -265,7 +293,9 @@ impl ThinSvdBuffer {
                 *sv = if unscaled == 0.0 { 0.0 } else { unscaled };
             }
         }
-        if lost_mode {
+        if lost_mode && direct {
+            crate::spectral_rank::check_unscaled_spectrum(a, false, &f.s, ws)?;
+        } else if lost_mode {
             // Reflectors are no longer needed. The tall copy contains at least k² entries.
             let basis =
                 scratch
@@ -323,6 +353,10 @@ mod tests {
             (8, 8, Par::Seq),
             (32, 32, Par::Threads(2)),
             (38, 61, Par::Auto),
+            (64, 1, Par::Seq),
+            (2, 64, Par::Seq),
+            (64, 11, Par::Seq),
+            (65, 11, Par::Seq),
             (204, 128, Par::Seq),
             (128, 205, Par::Threads(2)),
         ] {

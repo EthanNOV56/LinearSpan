@@ -135,7 +135,7 @@ fn swap_basis(mut a: MatMut<'_, f64>, i: usize, j: usize) -> Result<()> {
 /// Canonicalize `-0.0 -> +0.0` and sort singular values `d` **descending**
 /// ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$), permuting columns of `u` and rows
 /// of `vt` in lockstep (`0` heap allocations).
-fn sort_svd_descending_in_place(
+pub(super) fn sort_svd_descending_in_place(
     d: &mut [f64],
     mut u: MatMut<'_, f64>,
     mut vt: MatMut<'_, f64>,

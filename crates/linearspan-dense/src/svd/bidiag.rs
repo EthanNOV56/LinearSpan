@@ -26,6 +26,114 @@ pub(crate) const SVD_QR_NB: usize = 48;
 #[cfg(miri)]
 pub(crate) const SVD_QR_NB: usize = 16;
 
+// Reverse DORG2R. Each column starts with the reflector below its
+// diagonal. Later reflectors leave e_j unchanged, so H_j e_j can be
+// written directly once H_j has updated all columns to its right.
+#[inline(always)]
+fn expand_basis(data: &mut [f64], m: usize, tau: &[f64], offset: usize) -> Result<()> {
+    for (j, &t) in tau.iter().enumerate().rev() {
+        let i = j + offset;
+        let (pivot, trailing) = data[i * m..].split_at_mut(m);
+        pivot[..i].fill(0.);
+        pivot[i] = 1. - t;
+        if t != 0. {
+            let tail = &mut pivot[i + 1..];
+            for col in trailing.chunks_exact_mut(m) {
+                crate::qr_small::apply_short(t, tail, &mut col[i..])?;
+            }
+            for x in tail {
+                *x *= -t;
+            }
+        } else {
+            pivot[i + 1..].fill(0.);
+        }
+    }
+    Ok(())
+}
+
+// For short matrices work directly in the two outputs. Store left and
+// right reflectors in separate contiguous columns. No R, T or packed
+// panel products are needed before bidiagonal QR iteration.
+pub(super) fn reduce_short(
+    mut left: MatMut<'_, f64>,
+    mut right: MatMut<'_, f64>,
+    d: &mut [f64],
+    e: &mut [f64],
+) -> Result<()> {
+    use crate::qr_small::{SHORT_ROWS, apply_short, short_reflector};
+    let (m, n) = (left.nrows(), left.ncols());
+    let packed = || Error::InvalidInput {
+        detail: "short SVD requires column-major bases".to_owned(),
+    };
+    let u = left.try_as_col_major_slice_mut().ok_or_else(packed)?;
+    let v = right.try_as_col_major_slice_mut().ok_or_else(packed)?;
+    linearspan_blas::blas1::with_fma(
+        #[inline(always)]
+        move || {
+            let mut tau_u = [0.; SHORT_ROWS];
+            let mut tau_v = [0.; SHORT_ROWS];
+            let mut work = [0.; SHORT_ROWS];
+            let mut trailing = &mut *u;
+            // Right reflectors start at row one. The first and last
+            // columns have no reflector of their own.
+            v[..n].fill(0.);
+            v[0] = 1.;
+            v[n * (n - 1)..].fill(0.);
+            v[n * n - 1] = 1.;
+            for j in 0..n {
+                let (pivot, rest) = trailing.split_at_mut(m);
+                trailing = rest;
+                let (beta, tau) = short_reflector(&mut pivot[j..]);
+                d[j] = beta;
+                tau_u[j] = tau;
+                if j + 1 == n {
+                    break;
+                }
+                let row = &mut v[(j + 1) * n + j + 1..(j + 2) * n];
+                for (col, r) in trailing.chunks_exact_mut(m).zip(&mut *row) {
+                    if tau != 0. {
+                        apply_short(tau, &pivot[j + 1..], &mut col[j..])?;
+                    }
+                    *r = col[j];
+                }
+                if j + 2 == n {
+                    // Restore the identity column after gathering the last edge.
+                    e[j] = row[0];
+                    row[0] = 1.;
+                    continue;
+                }
+                let (beta, tau) = short_reflector(row);
+                e[j] = beta;
+                tau_v[j] = tau;
+                if tau == 0. {
+                    continue;
+                }
+                row[0] = 1.;
+                // First w = A v, then A -= tau w v^T in column order.
+                let w = &mut work[..m - j - 1];
+                w.copy_from_slice(&trailing[j + 1..m]);
+                for (col, &x) in trailing[m..].chunks_exact(m).zip(&row[1..]) {
+                    if x != 0. {
+                        for (a, &z) in w.iter_mut().zip(&col[j + 1..]) {
+                            *a = x.mul_add(z, *a);
+                        }
+                    }
+                }
+                for (col, &x) in trailing.chunks_exact_mut(m).zip(row.iter()) {
+                    let c = -tau * x;
+                    if c != 0. {
+                        for (a, &z) in col[j + 1..].iter_mut().zip(&*w) {
+                            *a = c.mul_add(z, *a);
+                        }
+                    }
+                }
+            }
+            expand_basis(u, m, &tau_u[..n], 0)?;
+            expand_basis(v, n, &tau_v[..n.saturating_sub(2)], 1)
+        },
+    )
+}
+
 /// Unblocked Golub–Kahan upper bidiagonalization (`LAPACK dgebd2`) on a column-major $m \times n$
 /// ($m \ge n$) submatrix `a`.
 pub(crate) fn bidiag_unblocked_col_major(
