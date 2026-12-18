@@ -677,7 +677,7 @@ fn run_symmetric_lower(
     mut out: MatMut<'_, f64>,
     k: usize,
     par: Par,
-    ws: &mut dyn crate::blas3::SymmetricScratch,
+    ws: &mut dyn crate::blas3::PackingScratch,
     slab_fn: impl Fn(MatMut<'_, f64>, usize, usize, &mut [f64]) + Sync,
 ) -> Result<()> {
     let n = out.nrows();
@@ -817,7 +817,7 @@ pub(crate) fn syrk_lower_scalar_into(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut dyn crate::blas3::SymmetricScratch,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     rank_update_scalar(beta, c, alpha, a, None, false, par, ws)
 }
@@ -846,7 +846,7 @@ fn rank_update_scalar(
     b: Option<MatRef<'_, f64>>,
     mirror_upper: bool,
     par: Par,
-    ws: &mut dyn crate::blas3::SymmetricScratch,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     let k = a.ncols();
     if c.nrows() == 0 {

@@ -5,23 +5,7 @@ use linearspan_core::{
     validate_finite_mat_named, validate_finite_slice_named, validate_square_mat,
 };
 
-/// Obtain scratch only once the kernel has selected its packing strategy.
-/// The driver's single try_alloc checks the entire slab budget before any writes.
-pub(crate) trait SymmetricScratch {
-    fn packing_frame(&mut self, elems: usize) -> Result<WorkspaceFrame<'_>>;
-}
-
-impl SymmetricScratch for Workspace {
-    fn packing_frame(&mut self, elems: usize) -> Result<WorkspaceFrame<'_>> {
-        self.try_scope(Self::bytes_for::<f64>(elems)?)
-    }
-}
-
-impl SymmetricScratch for WorkspaceFrame<'_> {
-    fn packing_frame(&mut self, _: usize) -> Result<WorkspaceFrame<'_>> {
-        Ok(self.reborrow())
-    }
-}
+use super::PackingScratch;
 
 pub(super) fn validate_syrk(c: MatRef<'_, f64>, a: MatRef<'_, f64>) -> Result<()> {
     let n = validate_square_mat(c)?;
@@ -113,7 +97,7 @@ fn checked_syrk_lower(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut dyn SymmetricScratch,
+    ws: &mut dyn PackingScratch,
 ) -> Result<()> {
     validate_syrk(c.as_ref(), a)?;
     validate_lower_inputs(beta, c.as_ref(), alpha, a, None)?;

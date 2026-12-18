@@ -345,7 +345,7 @@ pub(crate) fn run_symmetric_lower_packed(
     k: usize,
     mirror_upper: bool,
     par: Par,
-    ws: &mut dyn crate::blas3::SymmetricScratch,
+    ws: &mut dyn crate::blas3::PackingScratch,
     slab_fn: impl Fn(MatMut<'_, f64>, usize, usize, &mut [f64]) + Sync,
 ) -> Result<()> {
     let n = out.nrows();

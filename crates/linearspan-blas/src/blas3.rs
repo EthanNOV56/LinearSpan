@@ -3,14 +3,15 @@
 //! compensated `trace`).
 
 use linearspan_core::{
-    Error, Execution, MatMut, MatRef, Result, WorkspaceFrame, validate_finite_slice_named,
+    Error, Execution, MatMut, MatRef, Result, Workspace, WorkspaceFrame,
+    validate_finite_slice_named,
 };
 
 mod gemm;
 mod lower;
 mod trsm;
 
-pub(crate) use lower::{SymmetricScratch, scale_or_zero_symmetric};
+pub(crate) use lower::scale_or_zero_symmetric;
 pub use lower::{syr2k_lower_into, syrk_lower_into, syrk_lower_into_with_frame};
 
 pub use gemm::{
@@ -26,6 +27,24 @@ pub use trsm::{
     trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsm_upper_right_in_place,
     trsm_upper_t_left_in_place,
 };
+
+/// Obtain scratch only once the kernel has selected its packing strategy.
+/// The driver's single try_alloc checks the entire slab budget before any writes.
+pub(crate) trait PackingScratch {
+    fn packing_frame(&mut self, elems: usize) -> Result<WorkspaceFrame<'_>>;
+}
+
+impl PackingScratch for Workspace {
+    fn packing_frame(&mut self, elems: usize) -> Result<WorkspaceFrame<'_>> {
+        self.try_scope(Self::bytes_for::<f64>(elems)?)
+    }
+}
+
+impl PackingScratch for WorkspaceFrame<'_> {
+    fn packing_frame(&mut self, _: usize) -> Result<WorkspaceFrame<'_>> {
+        Ok(self.reborrow())
+    }
+}
 
 #[inline]
 fn validate_active(name: &str, a: MatRef<'_, f64>) -> Result<()> {

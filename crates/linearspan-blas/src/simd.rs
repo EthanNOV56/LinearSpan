@@ -247,7 +247,7 @@ pub(crate) fn syrk_lower_dispatch(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut dyn crate::blas3::SymmetricScratch,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
