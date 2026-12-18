@@ -246,10 +246,12 @@ fn compact_norm(values: &[f64]) -> Option<f64> {
 // the peak. For a signless bit pattern b, b + (SIGN - limit) has its
 // sign bit set exactly when b >= limit. Use the successor of LO_THRESH
 // for a strict lower test. Any infinity or NaN fails the upper test.
-fn ordinary_short_squares(values: &[f64]) -> Option<f64> {
+fn ordinary_short_squares(values: &[f64], lower_known: bool) -> Option<f64> {
     const SIGN: u64 = 1 << 63;
     let mut too_large = 0_u64;
-    let mut above_low = 0_u64;
+    // When the first term already proves the strict lower bound,
+    // all ones make the second OR reduction redundant.
+    let mut above_low = if lower_known { u64::MAX } else { 0 };
     for x in values {
         let b = x.abs().to_bits();
         too_large |= b.wrapping_add(SIGN - HI_THRESH.to_bits());
@@ -273,7 +275,7 @@ fn short_squares(values: &[f64]) -> Option<f64> {
         if !(LO_THRESH.to_bits() + 1..HI_THRESH.to_bits()).contains(&first) {
             return None;
         }
-        return ordinary_short_squares(values);
+        return ordinary_short_squares(values, true);
     }
 
     // Combine four lanes before inspecting the masks. Only the low
@@ -309,7 +311,7 @@ fn short_squares(values: &[f64]) -> Option<f64> {
     let high = bits >> 52;
     let low = (floor >> 52) & 0x7ff;
     if low <= LO_THRESH.to_bits() >> 52 || high >= HI_THRESH.to_bits() >> 52 {
-        return ordinary_short_squares(values);
+        return ordinary_short_squares(values, false);
     }
     // Include the implicit leading bit to bound the count by 52.
     let zeros = u64::from((bits | (1 << 52)).trailing_zeros());
@@ -319,15 +321,18 @@ fn short_squares(values: &[f64]) -> Option<f64> {
     // In units of 2^(low - 1023 - 52 + zeros), every magnitude is
     // an integer < 2^(53 - zeros + high - low) <= 2^23. The sum of
     // at most 64 squared integers fits in 52 bits, in any order.
-    // Reuse the eight-term blocks and balance each pair of lanes
-    // before adding to the running sum. Partial sums remain exact.
-    let mut sums = [0.; 2];
+    // Accumulate the two halves of each block independently. Merge
+    // once after the loop, while all partial sums are still exact.
+    let mut left = [0.; 2];
+    let mut right = [0.; 2];
     for block in blocks {
-        for (k, sum) in sums.iter_mut().enumerate() {
+        for k in 0..2 {
             let [a, b, c, d] = [block[k], block[k + 2], block[k + 4], block[k + 6]];
-            *sum += (a * a + b * b) + (c * c + d * d);
+            left[k] += a * a + b * b;
+            right[k] += c * c + d * d;
         }
     }
+    let mut sums = [left[0] + right[0], left[1] + right[1]];
     let (pairs, tail) = rest.as_chunks::<2>();
     for &[a, b] in pairs {
         sums[0] += a * a;
@@ -832,6 +837,18 @@ mod tests {
                 }
             }
             let mut x = [-0.; 64];
+            // A full-precision leading value proves only the lower
+            // bound. A later extreme must still prevent squaring.
+            x[0] = super::LO_THRESH.next_up();
+            x[n - 1] = super::HI_THRESH.next_down();
+            assert_eq!(
+                super::short_squares(&x[..n]),
+                Some(super::serial_squares(&x[..n]))
+            );
+            for tail in [super::HI_THRESH, f64::MAX, f64::INFINITY, f64::NAN] {
+                x[n - 1] = tail;
+                assert!(super::short_squares(&x[..n]).is_none());
+            }
             x[0] = f64::MAX;
             x[n - 1] = pow2_f64(997);
             assert_eq!(l2_norm(&x[..n]), f64::MAX);
