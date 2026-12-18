@@ -583,18 +583,12 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
     panel: StripPanel,
     first: bool,
 ) {
-    let StripPanel {
-        rows,
-        depth,
-        lda,
-        ldb,
-        ldc,
-    } = panel;
+    let (rows, depth, ldc) = (panel.rows, panel.depth, panel.ldc);
     let a = a.as_chunks::<4>().0;
     let c = c.as_chunks_mut::<4>().0;
     debug_assert!(!ENDS || (first && rows == 16 && !PACKED));
-    let step = if PACKED { 4 } else { lda / 4 };
-    let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| &b[j * ldb..j * ldb + depth]);
+    let step = if PACKED { 4 } else { panel.lda / 4 };
+    let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| &b[j * panel.ldb..j * panel.ldb + depth]);
     let zero = _mm256_setzero_pd();
     for strip in 0..rows / 16 {
         let i = 4 * strip;
@@ -602,10 +596,7 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
         let mut acc = [[zero; 4]; WIDTH];
         for p in 0..depth {
             let left = &data[p * step..p * step + 4];
-            let mut v = [zero; WIDTH];
-            for j in 0..WIDTH {
-                v[j] = _mm256_set1_pd(cols[j][p]);
-            }
+            let v = cols.map(|col| _mm256_set1_pd(col[p]));
             for (r, lane) in left.iter().enumerate() {
                 let x = if ENDS {
                     let vals = left.as_flattened();
@@ -632,10 +623,8 @@ fn overwrite_strips<const WIDTH: usize, const PACKED: bool, const ENDS: bool>(
                 let flat = col.as_flattened_mut();
                 let pairs = flat.as_chunks_mut::<2>().0;
                 storeu_pd2(&mut pairs[0], _mm256_castpd256_pd128(result[0]));
-                storeu_pd2(
-                    &mut pairs[ldc / 2 - 1],
-                    _mm256_extractf128_pd::<1>(result[0]),
-                );
+                let tail = _mm256_extractf128_pd::<1>(result[0]);
+                storeu_pd2(&mut pairs[ldc / 2 - 1], tail);
                 let middle = flat[2..14].as_chunks_mut::<4>().0;
                 for (dst, &val) in middle.iter_mut().zip(&result[1..]) {
                     storeu_pd4(dst, val);
@@ -664,8 +653,30 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool>(
     first: bool,
     row: usize,
 ) {
-    for (tile, out) in c.chunks_mut(3 * panel.ldc).enumerate() {
-        let b = &b[tile * 3 * panel.ldb..];
+    // On taller strided panels, halve the passes over A using six columns.
+    // Finish the remaining columns with the original 16-row strips.
+    let mut start = 0;
+    if !PACKED && !ENDS && panel.rows > MC && panel.lda.is_multiple_of(MR) {
+        let a = a.as_chunks::<MR>().0;
+        for out in c.chunks_exact_mut(NR * panel.ldc) {
+            let cols = std::array::from_fn(|j| {
+                let p = (start + j) * panel.ldb;
+                &b[p..p + panel.depth]
+            });
+            for i in 0..panel.rows / MR {
+                let acc = accumulate_8x6_columns(&a[i..], panel.lda / MR, cols);
+                for (j, col) in acc.to_cols().iter().enumerate() {
+                    let p = j * panel.ldc + row + i * MR;
+                    for (slot, &v) in out[p..p + MR].iter_mut().zip(col) {
+                        commit_scalar_entry(slot, v, 1., 0., first);
+                    }
+                }
+            }
+            start += NR;
+        }
+    }
+    for (tile, out) in c[start * panel.ldc..].chunks_mut(3 * panel.ldc).enumerate() {
+        let b = &b[(start + tile * 3) * panel.ldb..];
         let width = out.len() / panel.ldc;
         let out = &mut out[row..];
         match width {
@@ -676,10 +687,8 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool>(
     }
 }
 
-/// Pack each left panel once for all workers. The block spans at most
-/// MC rows per worker. Either orientation fits the public bound because
-/// NC >= MC. For narrow outputs the small number of reuses does
-/// not repay packing a short strided panel just to align its loads.
+/// Share the packed left panel. With at most MC rows per worker and
+/// NC >= MC, either orientation fits the public workspace budget.
 #[target_feature(enable = "avx2,fma")]
 fn overwrite_full_rows(
     c: &mut [f64],
@@ -711,14 +720,11 @@ fn overwrite_full_rows(
         ldb,
         ldc: m,
     };
-    // A 16-byte offset splits every other vector load across a cache
-    // line. In a single cache block, join rows 0..2 and m-2..m in
-    // one vector. The rest of the first strip uses rows 2..14, and
-    // the remaining strips cover 14..m-2 with aligned loads.
+    // For a 16-byte offset, join rows 0..2 and m-2..m so the
+    // contiguous middle 2..m-2 can use 32-byte aligned loads.
     let short = lda <= 2 * MC && lda.is_multiple_of(4);
     let addr = a.as_ptr().addr();
-    let reused = n / 3 >= 32;
-    let misaligned = reused && !addr.is_multiple_of(32);
+    let misaligned = n / 3 >= 32 && !addr.is_multiple_of(32);
     let ends = short && misaligned && addr.is_multiple_of(16) && k <= KC && lda * k <= MC * KC;
     if short && (!misaligned || ends) {
         distribute_strips(c, m * cols, par, count, |out, col| {
@@ -757,14 +763,9 @@ fn overwrite_full_rows(
                 }
             });
             distribute_strips(c, m * cols, par, count, |out, col| {
-                overwrite_columns::<true, false>(
-                    packed,
-                    &b[col * cols * ldb + p0..],
-                    out,
-                    make_panel(rows, depth),
-                    p0 == 0,
-                    row,
-                );
+                let b = &b[col * cols * ldb + p0..];
+                let panel = make_panel(rows, depth);
+                overwrite_columns::<true, false>(packed, b, out, panel, p0 == 0, row);
             });
         }
     }
@@ -1619,6 +1620,8 @@ mod tests {
                 (128, 97, 128, 4, 2),
                 (160, 98, 160, 8, 2),
                 (224, 99, 192, 4, 2),
+                (192, 100, 2 * KC + 3, 8, 0),
+                (240, 101, KC + 1, 16, 4),
             ]
         };
         for &(m, n, k, pad, start) in cases {
