@@ -56,6 +56,11 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
   corresponding small tests use the work volume and the output dimension.
   Other [direct kernels](../../../crates/linearspan-blas/src/simd/x86_avx2_direct.rs)
   also depend on shape, strides and scalar coefficients.
+  For compact overwrites, a kernel may compute the first few columns in
+  scratch before writing any output. A finite strip proves every entry
+  of the left factor and the covered columns of the right factor finite.
+  Check the remaining columns directly. If a sum is non-finite, check
+  both factors to distinguish arithmetic overflow from invalid input.
 - An overwrite with `alpha = 1` and `beta = 0` can use 16 × 3 strips for
   unit-stride columns. Misaligned panels may be packed for reuse. The
   [overwrite path](../../../crates/linearspan-blas/src/simd/x86_avx2.rs)

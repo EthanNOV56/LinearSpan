@@ -209,7 +209,7 @@ pub(crate) fn try_overwrite(
     let (m, k) = a.shape();
     let n = c.ncols();
     // These limits bound every factor's logical byte count. Beta zero
-    // makes C inactive, so only A and (for GEMM) B need a finite scan.
+    // makes C inactive, so only A and (for GEMM) B must be checked.
     if alpha != 1.0
         || beta != 0.0
         || !(1..=DIRECT_SMALL_DIM_MAX).contains(&m)
@@ -260,8 +260,7 @@ pub(crate) fn try_overwrite(
                 m,
             )
         };
-        if (rows == 4 || rows.is_multiple_of(MR))
-            && cols.is_multiple_of(4)
+        if ((rows == 4 && cols.is_multiple_of(4)) || rows.is_multiple_of(MR))
             && let (Some(dst), Some(left), Some(right)) = (dst, left, right)
         {
             // SAFETY: AVX2+FMA were detected. Both inputs are shared, dst
@@ -297,13 +296,86 @@ pub(crate) fn try_overwrite(
 
 #[target_feature(enable = "avx2,fma")]
 fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> bool {
-    if !super::x86_avx2_blas12::finite_strips([a, b]) {
+    if m == 4 {
+        if !super::x86_avx2_blas12::finite_strips([a, b]) {
+            return false;
+        }
+        overwrite_four(c, a, Some(b));
+        return true;
+    }
+    // Leave only full groups after the leading strip. Eight rows use
+    // four columns at a time. Taller kernels accept any even width.
+    match m / MR {
+        1 => match n % 4 {
+            1 => checked_strip::<1, 1, 1>(c, a, b, k),
+            2 => checked_strip::<1, 1, 2>(c, a, b, k),
+            3 => checked_strip::<1, 1, 3>(c, a, b, k),
+            _ => checked_strip::<1, 1, 4>(c, a, b, k),
+        },
+        2 => check_pairs::<2, 2>(c, a, b, n, k),
+        3 => check_pairs::<3, 3>(c, a, b, n, k),
+        4 => check_pairs::<4, 2>(c, a, b, n, k),
+        _ => false,
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn check_pairs<const R: usize, const H: usize>(
+    c: &mut [f64],
+    a: &[f64],
+    b: &[f64],
+    n: usize,
+    k: usize,
+) -> bool {
+    // The 16-row and 32-row kernels can handle any even width directly.
+    // At depth one or two the first pair is at least as large as A.
+    if R != 3 && k <= 2 && n.is_multiple_of(2) {
+        if !super::x86_avx2_blas12::finite_strips([a, b]) {
+            return false;
+        }
+        let left = a.as_chunks::<MR>().0;
+        let out = c.as_chunks_mut::<MR>().0;
+        overwrite_pairs::<R>(out, left, b, k);
+        return true;
+    }
+    if n.is_multiple_of(2) {
+        checked_strip::<R, H, 2>(c, a, b, k)
+    } else {
+        checked_strip::<R, H, 1>(c, a, b, k)
+    }
+}
+
+/// Cover every row of A and the first W columns of B in one output strip.
+/// A nonfinite factor makes at least one of these sums nonfinite, including
+/// infinity times zero. If a sum overflows on finite inputs, keep that
+/// result after checking the original factors. Until then C is untouched.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn checked_strip<const R: usize, const H: usize, const W: usize>(
+    c: &mut [f64],
+    a: &[f64],
+    b: &[f64],
+    k: usize,
+) -> bool {
+    let left = &a.as_chunks::<MR>().0[..k * R];
+    let mut first = [[[0.; MR]; R]; W];
+    let tile = first.as_flattened_mut();
+    overwrite_columns::<R, H, W>(tile, left, b, k);
+    let rest = &b[W * k..];
+    if !super::x86_avx2_blas12::finite_strips([tile.as_flattened(), rest])
+        && !super::x86_avx2_blas12::finite_strips([a, b])
+    {
         return false;
     }
-    if m == 4 {
-        overwrite_four(c, a, Some(b));
+    let (head, tail) = c.as_chunks_mut::<MR>().0.split_at_mut(tile.len());
+    head.copy_from_slice(tile);
+    if R == 1 {
+        overwrite_columns::<1, 1, 4>(tail, left, rest, k);
+    } else if R == 3 {
+        overwrite_columns::<3, 3, 2>(tail, left, rest, k);
     } else {
-        overwrite_full_strips(c, a, b, m, n, k);
+        overwrite_pairs::<R>(tail, left, rest, k);
     }
     true
 }
@@ -1392,6 +1464,58 @@ mod tests {
             } else {
                 assert_eq!(g.to_bits(), e.to_bits(), "offset {i}: {g} != {e}");
             }
+        }
+    }
+
+    #[test]
+    fn compact_gemm_checks_first_strip_and_remaining_columns_before_writing() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut ws = Workspace::new();
+        for (m, n) in [(8, 1), (8, 6), (8, 7), (8, 8), (16, 9), (24, 10), (32, 11)] {
+            let mut a = Mat::from_fn(m, 5, |i, j| (i + 2 * j) as f64 / 13.);
+            let mut b = Mat::from_fn(5, n, |i, j| (i + j) as f64 / 7. - 0.5);
+            let mut expected = Mat::zeros(m, n);
+            gemm_scalar_into(
+                0.,
+                expected.as_mut(),
+                1.,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            let mut c = Mat::zeros(m, n);
+            let run = |c: &mut Mat<f64>, a: &Mat<f64>, b: &Mat<f64>| {
+                super::try_overwrite(0., &mut c.as_mut(), 1., a.as_ref(), Some(b.as_ref()))
+            };
+            assert!(run(&mut c, &a, &b));
+            assert_same_bits(
+                c.as_ref().as_storage_slice(),
+                expected.as_ref().as_storage_slice(),
+            );
+
+            // The first product is infinity times zero. Checking only
+            // infinities in the computed strip would miss the resulting NaN.
+            c.as_mut().fill(-1.);
+            let before = c.clone();
+            a[(m - 1, 0)] = f64::INFINITY;
+            b[(0, 0)] = 0.;
+            assert!(!run(&mut c, &a, &b));
+            assert_eq!(c, before);
+
+            a[(m - 1, 0)] = 1.;
+            b[(4, n - 1)] = f64::from_bits(0x7ff0_0000_0000_0001);
+            assert!(!run(&mut c, &a, &b));
+            assert_eq!(c, before);
+
+            b[(4, n - 1)] = 1.;
+            a[(0, 0)] = f64::MAX;
+            b[(0, 0)] = 2.;
+            assert!(run(&mut c, &a, &b));
+            assert_eq!(c[(0, 0)], f64::INFINITY);
         }
     }
 
