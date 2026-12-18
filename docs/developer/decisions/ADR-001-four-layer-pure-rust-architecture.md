@@ -1,14 +1,14 @@
 # ADR-001: Four-Layer Pure-Rust Linear Algebra Architecture
 
-- **Status:** Accepted, with the release prerequisite in decision 10 superseded
+- **Status:** Accepted, with the original release prerequisite superseded
 - **Date:** 2026-12-17
-- **Deciders:** LinearSpan Architecture Review (pre-Swarm design alignment)
+- **Deciders:** LinearSpan Architecture Review
 
 > **Release scope update (2026-12-18).** The [0.1.0 release criteria](../release-readiness.md)
-> supersede the pre-publication migration requirement in decision 10 and its
-> consequences below. LinearSpan verifies the numerical library against independent
-> reference implementations. Applications verify their own integrations. The
-> architecture and engineering requirements stand.
+> superseded the original requirement to migrate three applications before
+> publication. Each application team owns its integration tests, performance
+> checks and migration schedule. The architecture and engineering requirements
+> remain in force.
 
 ## Context
 
@@ -70,9 +70,7 @@ Three downstream pure-Rust scientific computing ecosystems (`arborsum`, `statoxi
    reconstruction (size-gated `N >= 128`) before MVP closeout.
 10. **Governance & MSRV:** Edition `2024`, MSRV `1.88` (matching `arborsum`), `MIT OR Apache-2.0`,
     `no_build_rs`, strict lint ratchet, structural hygiene (`0` `mod.rs`, `0` `#[path]`,
-    `0` prod `pub use *`, `0` single-file subdirs, `max_prod_loc <= 1550`), and closed-loop
-    migration verification across all three downstream repositories before crates.io `0.1.0`
-    publication.
+    `0` prod `pub use *`, `0` single-file subdirs, `max_prod_loc <= 1550`).
 
 ## Alternatives Considered
 
@@ -83,19 +81,18 @@ Three downstream pure-Rust scientific computing ecosystems (`arborsum`, `statoxi
   monomorphization compile times and complicates every downstream solver signature without
   meaningful runtime gain over $O(1)$ entry-point unit-stride dispatch.
 - **Single-crate workspace:** Rejected because crate-level `#![forbid(unsafe_code)]` cannot
-  mechanically isolate high-level decompositions from SIMD microkernels, and parallel Swarm
-  workers would contend on shared crate files.
+  isolate high-level decompositions from SIMD microkernels in the same crate.
+  Concurrent changes would also contend on shared files.
 - **Deferring Divide-and-Conquer SVD/SymEig to v0.2:** Rejected because medium-large dense
   covariance matrices ($N = 500\text{--}2000$ in `alfa.rs`) require D&C to match `faer`
-  throughput; staging Wave 1 QR before Wave 2 D&C preserves both speed of integration and
-  strong differential verification.
+  throughput. The initial QR implementation provides an independent check on
+  the divide-and-conquer solver.
 
 ## Consequences
 
 - `linearspan-core` and `linearspan-blas` become immediately usable by `arborsum` with zero
   external dependencies.
-- High-difficulty math and microkernel modules cleanly route to `carbon-high` Swarm workers
-  while views, BLAS-1/2, wiring, oracles, and downstream migrations route to `inherit`
-  workers across disjoint crates.
-- All three downstream repositories require dedicated migration branches tested locally
-  before publishing `linearspan-* 0.1.0` to crates.io and switching to registry versions.
+- Separate crates let contributors work on kernels, solvers and independent
+  checks in parallel with distinct ownership and safety boundaries.
+- LinearSpan verifies library operations and their performance. Application
+  maintainers decide when to integrate and test a release.

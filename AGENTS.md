@@ -1,12 +1,9 @@
-# AGENTS.md — LinearSpan Engineering & Swarm Guidelines
+# LinearSpan engineering guidelines
 
-This document defines the architectural invariants, numerical standards, `unsafe`/SIMD
-discipline, Swarm routing protocol, resource budgets, and verification gates for
-**LinearSpan** (`linearspan`).
-
-> **Scope separation:** This file governs engineering workflow and AI-agent/Swarm execution.
-> Architecture, ADRs, and Caller-First crate specifications live under
-> [architecture overview](docs/developer/architecture/overview.md) and `docs/developer/`.
+Use these rules for implementation, review and verification. See the
+[architecture overview](docs/developer/architecture/overview.md) for crate
+boundaries and the [developer guide](docs/developer/README.md) for caller
+contracts and test procedures.
 
 ---
 
@@ -31,7 +28,13 @@ Mechanically enforced by [tools/policy.toml](tools/policy.toml),
   - **L1 (`blas`)**: `linearspan-blas` — depends only on `linearspan-core`.
   - **L2 (`solver`)**: `linearspan-dense` and `linearspan-sparse` — mutually **independent siblings** (never depend on each other), depend only on L0/L1.
   - **L3 (`facade`)**: `linearspan` (publishable umbrella) and `linearspan-bench` (`publish = false`, excluded from `default-members`).
-- **Pure Rust, zero `build.rs`, zero C/Fortran FFI:** All 6 crates forbid `build.rs`. Publishable crates permanently forbid `faer`, `nalgebra`, `ndarray`, `ndarray-linalg`, `blas-src`, `lapack-src`, `openblas-src`, `num-complex`, `statrs`, and `thiserror`. Benchmark baselines (`faer`, `ndarray`, `criterion`) are permitted strictly inside `linearspan-bench`.
+- **Pure Rust.** All six crates forbid `build.rs`. Keep C and Fortran
+  interfaces out of LinearSpan. The five publishable crates permanently
+  forbid `faer`, `nalgebra`, `ndarray`, `ndarray-linalg`, `blas-src`,
+  `lapack-src`, `openblas-src`, `lapack-sys`, `lax`, `num-complex`,
+  `statrs` and `thiserror`. Only the private `linearspan-bench` crate may
+  depend on benchmark libraries, including the optional
+  [ndarray-linalg adapter](docs/developer/verification/benchmarks.md#optional-native-comparisons).
 - **Optional features default OFF for external deps:** `rayon` and `serde` must remain optional and **off by default** so `arborsum` and lean Rust consumers pay zero external dependencies. `simd` is enabled by default and disabling it must compile a 100% pure-safe scalar fallback.
 - **Edition, MSRV & License:** Rust `edition = "2024"`, `resolver = "3"`, `rust-version = "1.88"`, `MIT OR Apache-2.0`. Never use post-1.88 `std` APIs in production crates (mechanically verified by `just msrv`).
 - **Structural hygiene:** Zero `mod.rs`, zero `#[path = ...]`, zero production `pub use *`, zero single-file subdirectories, and every production source file strictly bounded to `<= 1,550` LOC.
@@ -59,35 +62,31 @@ Mechanically enforced by [tools/policy.toml](tools/policy.toml),
 
 ---
 
-## 5. Swarm Delegation & Model Routing Protocol
+## 5. Work ownership and integration
 
-Execution follows the staged vertical plan in
-[docs/developer/swarm-mvp-plan.md](docs/developer/swarm-mvp-plan.md):
-
-1. **Model routing discipline:**
-   - **`carbon-high` (hard numerical/algorithmic work & adversarial math audits):**
-     - BLIS L1/L2/L3 packing + `x86_64` AVX2+FMA register-tiled GEMM/SYRK/TRSM microkernels (`linearspan-blas`)
-     - Blocked Householder QR, Column-Pivoted rank-revealing QR, TSQR, and extreme-scale equilibration (`linearspan-dense`)
-     - Cuppen Divide-and-Conquer SymEig + Gu–Eisenstat orthogonal eigenvector reconstruction (`linearspan-dense`)
-     - Divide-and-Conquer Bidiagonal SVD (`linearspan-dense`)
-     - Householder Hessenberg + Francis implicit double-shift Real Schur eigensolver (`linearspan-dense`)
-     - AMD fill-reducing ordering + simplicial sparse Cholesky (`linearspan-sparse`)
-     - Adversarial numerical audits (cancellation, subnormals, ill-conditioned NIST StRD, Miri UB review)
-   - **`inherit` (standard engineering, views, BLAS-1/2, foundational solvers, benches, downstream wiring):**
-     - `linearspan-core` (views, dual-layout `Mat`, `AlignedVec`/`Workspace`, `ExactAccumulator`, `serde`, `rayon`/`Executor`)
-     - `linearspan-blas` scalar references, BLAS-1/2, `symmetrize`, Householder/Givens helpers
-     - `linearspan-dense` Cholesky, LU, Wave-1 QR/SVD/SymEig plumbing, GenSymEig, matrix equations (Lyapunov/Sylvester/Woodbury/Kron/Khatri-Rao)
-     - `linearspan-sparse` CSR/CSC views & owned containers, SpMV/SpMM, Jacobi-PCG, banded SPD Cholesky, Takahashi trace
-     - `linearspan` umbrella re-exports, `linearspan-bench`, Python/SciPy/NIST oracle suite, and downstream migrations (`arborsum`, `statoxide`, `alfa.rs`)
-2. **Disjoint ownership:** Never assign two concurrent workers to edit the same file or crate manifest. Partition along crate/module boundaries (`core` vs `blas` vs `dense` vs `sparse` vs `bench`).
-3. **Coordinator pre-commit audit:** Before merging any wave, verify zero 0-caller `pub` symbols, zero duplicated math across crates, sequential workspace verification (`just ci`), and clean OSS hygiene.
+1. **Partition work by crate or module.** Assign each file and manifest to
+   one writer at a time. Coordinate dependent changes across layers and
+   verify them in dependency order.
+2. **Review numerical changes.** Check derivations, rounding bounds and
+   fallback conditions in work on packed kernels, pivoting, scaling,
+   spectral reconstruction and sparse ordering. Include independent
+   references and adversarial inputs covering cancellation, subnormals
+   and ill-conditioning. Apply the safety and Miri rules in section 3.
+3. **Audit before committing.** The coordinator checks for public symbols
+   without a caller or specification, duplicated math across crates and
+   repository hygiene. Run `just ci` sequentially before integration.
+   Use the [release criteria](docs/developer/release-readiness.md) to
+   decide what ships. Application maintainers own downstream integration
+   and migration.
 
 ---
 
 ## 6. Build Budget & Verification Gates
 
 - **Serialize Cargo invocations:** Never run concurrent `cargo` commands against the same `target/` directory. Respect `CARGO_BUILD_JOBS=4` (configured in `.cargo/config.toml` and [justfile](justfile)).
-- **OSS-clean red line:** Never commit absolute local paths, personal emails, credentials, `.env` files, or local `[patch]` / `path` overrides into downstream `main` branches. During local downstream verification, use dedicated migration branches and switch to published `linearspan-* 0.1.0` crates.io dependencies before merging.
+- **Repository hygiene.** Keep absolute local paths, personal emails,
+  credentials, `.env` files and local dependency overrides out of commits.
+  Use the declared workspace and registry dependencies.
 - **Required commands (run sequentially via [justfile](justfile)):**
 
 ```bash

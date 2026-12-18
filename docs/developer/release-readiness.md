@@ -38,11 +38,13 @@ wins only if both results validate and the unrounded
 Ties, losses, missing data and failed validation remain open. One-sided
 observations carry no verdict. Track the higher targets separately.
 
-Report [all scheduled rivals](verification/benchmarks.md#comparing-all-scheduled-rivals)
-separately. That report covers 271 pairs across 77 workloads. A main-suite
-win alone says nothing about the other implementations. For a claim of
-leadership on a workload, every scheduled comparison for that input and
-thread count must pass. Keep the list of competitors with the result.
+Check [all scheduled rivals](verification/benchmarks.md#comparing-all-scheduled-rivals)
+on the release revision. This report covers 271 pairs across 77 workloads.
+Each workload must pass against every scheduled implementation for that
+input and thread count. Keep a comparison open if either implementation
+fails validation. Report the main and ecosystem results separately because
+their workloads overlap. Identify operations without comparative timings
+and limit performance claims to measured inputs.
 
 | Regime | Comparisons and performance targets |
 | --- | --- |
@@ -104,15 +106,27 @@ just publish-check
   Exercise `ColPivQrBuffer`, `ThinSvdBuffer` and `SymEigBuffer` with
   `Par::Seq` and a warmed `Par::with_batch`. Preallocate a `Workspace`
   for PCG and Takahashi traces.
-- **Build and API.** Verify Rust 1.88 and isolated default, scalar,
+- **Build.** Verify Rust 1.88 and isolated default, scalar,
   dense-only, sparse-only, Rayon and Serde builds. Preserve the
   [pure Rust dependency boundaries](architecture/overview.md) and keep
-  comparison libraries in `linearspan-bench`. Review public API usage,
-  names, conversions, errors, re-exports, rustdoc and runnable examples.
-- **Packaging.** Review READMEs, features, changelog, accuracy tables,
-  licenses, registry metadata and repository hygiene. Inspect the contents
-  and builds of all five archives with `just publish-check`. Dry-run
-  publication in dependency order. Once all checks pass, publish
+  comparison libraries in `linearspan-bench`.
+- **Public API.** Review every public signature against the Rust API
+  Guidelines. Check names, argument order, borrowing matrices and
+  columns as views or slices, `#[must_use]`, error messages in `Debug` and
+  `Display`, and explicit facade re-exports. Remove public items without
+  a production caller or a specification.
+- **Rustdoc.** Review crate, module and public item documentation across
+  the five publishable crates. Cover arguments, errors, safety where
+  applicable, complexity, numerical guarantees, determinism and
+  allocations. Run the examples as doctests in `just ci` and build
+  all-feature documentation with warnings denied.
+- **Release materials.** Check the root and crate READMEs, feature guide,
+  changelog, both licenses, benchmark and NIST/SciPy accuracy tables,
+  and repository hygiene. Verify each package's description, keywords,
+  categories, repository and documentation links.
+- **Packaging.** Inspect the contents and builds of all five archives
+  with `just publish-check`. Dry-run publication in dependency order.
+  Once all checks pass, publish
   `linearspan-core`, `linearspan-blas`, `linearspan-dense`,
   `linearspan-sparse` and `linearspan` in that order. Keep
   `linearspan-bench` private.
