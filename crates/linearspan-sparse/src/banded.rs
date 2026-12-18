@@ -150,7 +150,8 @@ impl BandedCholesky {
                 scale_by_pow2_exp(band[j], scale.exp(i) + scale.exp(j))
             })
         };
-        let mut l_data = filled_vec(total_len, 0.0_f64)?;
+        let mut l_data = Vec::new();
+        crate::reserve_len(&mut l_data, total_len)?;
         if bandwidth == 2 && narrow && factor_penta(lower_bands, &mut l_data, get)? {
             return Ok(Self {
                 n,
@@ -161,6 +162,8 @@ impl BandedCholesky {
             });
         }
         // Reload every active slot if the register kernel declined.
+        l_data.clear();
+        l_data.resize(total_len, 0.0);
 
         for (k, band) in lower_bands.iter().enumerate() {
             let active_len = n - k;
@@ -697,17 +700,19 @@ fn in_window(x: f64) -> bool {
     (x.to_bits() >> 52).wrapping_sub(1023 - 128) < 256
 }
 
-// Only the previous two columns reach the current one. In column j the
-// first two prior entries of row j are w=L[j,j-2] and u=L[j,j-1].
-// v=L[j+1,j-1] supplies the only correction to the first subdiagonal.
-// Preserve the general kernel's FMA order, signed and absolute probes, and
-// stored L. A certified column needs mixed minors, so let that kernel
-// restart on the original bands before any result escapes.
+// Leading 3x3 Schur front has rows [s,t,r], [t,a,b], [r,b,c].
+// Advance it with the outer product of (t,r) divided by s. The next
+// column needs only 1/s, so sqrt(s) leaves the elimination recurrence.
+// Store the ordinary Cholesky factor and keep both pivot probes.
+// The two extra screens only select a kernel. The shared minor check
+// still decides disputed signs, and the full kernel handles corrections.
 fn factor_penta(
     bands: &[&[f64]],
-    columns: &mut [f64],
+    columns: &mut Vec<f64>,
     get: impl Fn(usize, usize) -> f64 + Copy,
 ) -> Result<bool> {
+    const MIN_RATIO: f64 = 1.0 / 4096.0;
+    const MAX_GROWTH: f64 = 1024.0;
     with_fma(
         #[inline(always)]
         || {
@@ -715,46 +720,65 @@ fn factor_penta(
             let n = diagonal.len();
             let first = &bands[1][..n - 1];
             let second = &bands[2][..n - 2];
-            let (mut near, mut far) = (PivotProbe::default(), PivotProbe::default());
-            let (mut u, mut v, mut w) = (0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut signed, mut absolute, mut far_signed, mut far_absolute) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s, mut t, mut a) = (diagonal[0], first[0], diagonal[1]);
             for (j, &original) in diagonal.iter().enumerate() {
-                let pivot = (-u).mul_add(u, (-w).mul_add(w, original));
-                let entry = first.get(j).copied().unwrap_or(0.0);
-                // Skip a zero update just like the general kernel. This also
-                // preserves the sign of a stored negative zero.
-                let edge = if u == 0.0 {
-                    entry
-                } else {
-                    (-u).mul_add(v, entry)
-                };
-                if original <= 0.0 || pivot <= 0.0 {
+                let r = second.get(j).copied().unwrap_or(0.0);
+                if original <= 0.0 || s < original * MIN_RATIO {
                     return Ok(false);
                 }
-                let root = pivot.sqrt();
-                if !in_window(root) {
+                let inv = 1.0 / s;
+                let root = s.sqrt();
+                // A Newton step gives the reciprocal of the stored root to
+                // working precision without another division. Neither the
+                // estimate nor the correction affects the next pivot.
+                let estimate = root * inv;
+                let inv_root = estimate.mul_add((-root).mul_add(estimate, 1.0), estimate);
+                let u = t * inv_root;
+                let v = r * inv_root;
+                if !in_window(root)
+                    || (!in_window(u.abs()) && j + 1 < n)
+                    || (!in_window(v.abs()) && j + 2 < n)
+                {
                     return Ok(false);
                 }
-                // All nonzero inputs have exponents in [-400,400]. The lowest
-                // bit in the edge update is >= 2^-452, and division by root
-                // can shift it down by at most 128 further bits.
-                let inv = 1.0 / root;
-                w = v;
-                u = edge * inv;
-                v = second.get(j).copied().unwrap_or(0.0) * inv;
-                if !(in_window(u.abs()) | (u == 0.0)) || !(in_window(v.abs()) | (v == 0.0)) {
+                // Nonzero t and r now lie between 2^-257 and 2^257 in
+                // magnitude. All three products are normal or exactly zero.
+                let c = diagonal.get(j + 2).copied().unwrap_or(0.0);
+                let b = first.get(j + 1).copied().unwrap_or(0.0);
+                let next_s = (-t * t).mul_add(inv, a);
+                let next_t = (-t * r).mul_add(inv, b);
+                let next_a = (-r * r).mul_add(inv, c);
+                // Retry if a local cofactor risks losing twelve bits.
+                // A nearly zero mixed minor can carry a large trace weight.
+                let ra = r * a;
+                let rb = r * b;
+                if next_t.abs() < b.abs() * MIN_RATIO
+                    || t.mul_add(b, -ra).abs() < ra.abs() * MIN_RATIO
+                    || t.mul_add(c, -rb).abs() < rb.abs() * MIN_RATIO
+                {
                     return Ok(false);
                 }
-                near.finish(original, root);
-                if near.suspect() && verify_pivot(&mut near, j, root, get, 3, columns)?.is_some() {
+                // Every preceding first subdiagonal was nonzero. Hence j
+                // is a valid chain length for the absolute growth bound.
+                let mut probe = PivotProbe::from_sums(signed, absolute, j);
+                probe.finish(original, root);
+                // Recompute in the ordinary Cholesky order well before
+                // signed growth reaches the probe's verification threshold.
+                if probe.multipliers().0.abs() > MAX_GROWTH {
                     return Ok(false);
                 }
-                columns[3 * j] = root;
-                columns[3 * j + 1] = u;
-                columns[3 * j + 2] = v;
-                far.add(u, near);
-                let mut tail = PivotProbe::default();
-                tail.add(v, near);
-                (near, far) = (far, tail);
+                if probe.suspect() && verify_pivot(&mut probe, j, root, get, 3, columns)?.is_some()
+                {
+                    return Ok(false);
+                }
+                let (p, q) = probe.multipliers();
+                signed = far_signed + u * p;
+                absolute = far_absolute + u.abs() * q;
+                far_signed = v * p;
+                far_absolute = v.abs() * q;
+                columns.extend_from_slice(&[root, u, v]);
+                (s, t, a) = (next_s, next_t, next_a);
             }
             Ok(true)
         },
@@ -1431,6 +1455,38 @@ mod tests {
         assert_eq!(
             banded_spd_trace_ainv_b(&scaled, &[&d, &[-2., -3.], &f]).unwrap(),
             3.
+        );
+    }
+
+    #[test]
+    fn pentadiagonal_growth_and_zero_cofactor_retry_checked_updates() {
+        // R has n-1 rows with stencil [3,-6,2] truncated at the right edge.
+        // det(R^T R + h e_n e_n^T) = 9^(n-1) h.
+        const N: usize = 21;
+        let mut d = [49.0; N];
+        d[0] = 9.0;
+        d[1] = 45.0;
+        let mut e = [-30.0; N - 1];
+        e[0] = -18.0;
+        let f = [6.0; N - 2];
+        for last in [40.0_f64.next_down(), 40.0] {
+            d[N - 1] = last;
+            let result = BandedCholesky::factor(&[&d, &e, &f]);
+            assert!(matches!(
+                result,
+                Err(Error::NotPositiveDefinite { pivot_index, .. }) if pivot_index == N - 1
+            ));
+        }
+        d[N - 1] = 40.0_f64.next_up();
+        let factor = BandedCholesky::factor(&[&d, &e, &f]).unwrap();
+        assert_eq!(factor.factor_entry(N - 1, N - 1), (d[N - 1] - 40.0).sqrt());
+
+        // The inverse entry (2,0) vanishes since 2*2 - 4*1 = 0.
+        let factor = BandedCholesky::factor(&[&[2., 4., 5.], &[2., 2.], &[1.]]).unwrap();
+        let weight = 2.0_f64.powi(400);
+        assert_eq!(
+            banded_spd_trace_ainv_b(&factor, &[&[0.; 3], &[0.; 2], &[weight]]).unwrap(),
+            0.0
         );
     }
 
