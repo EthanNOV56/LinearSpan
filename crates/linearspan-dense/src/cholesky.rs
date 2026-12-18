@@ -50,6 +50,16 @@ const CHOL_NB: usize = 48;
 #[cfg(miri)]
 const CHOL_NB: usize = 16;
 
+/// Require disjoint row or column spans before parallel initialization.
+/// A broadcast can have a tiny physical footprint even when its logical
+/// allocation would be enormous.
+#[inline]
+fn disjoint_square_spans(a: MatRef<'_, f64>) -> bool {
+    let inner = a.row_stride().min(a.col_stride());
+    let outer = a.row_stride().max(a.col_stride());
+    inner != 0 && outer > a.nrows().saturating_sub(1).saturating_mul(inner)
+}
+
 /// Check a whole column before branching so the common finite case can vectorize.
 /// The shared validator supplies the canonical column-major error index on failure.
 fn validate_cholesky_lower(a: MatRef<'_, f64>) -> Result<()> {
@@ -257,6 +267,9 @@ fn cholesky_blocked_in_place(
     } else {
         0
     };
+    // After the last parallel update the trailing order is below
+    // MIN_TRAIL. Keep its packed solves and updates on the caller.
+    let par = if pipeline { Par::Seq } else { par };
     let mut k = start;
     while k < n {
         let kb = (n - k).min(CHOL_NB);
@@ -334,7 +347,30 @@ impl Cholesky {
     /// failure.
     pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
         let n = validate_non_empty_square_mat("Cholesky::factor", a)?;
-        let mut l = if let Some((src, ld)) = a.try_strided_col_major() {
+        let init_parallel =
+            n >= panel::PARALLEL_MIN && disjoint_square_spans(a) && par.partition_budget() > 1;
+        let mut l = if init_parallel {
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            // Share the first writes to the private factor across workers.
+            // Only an invalid value writes the flag. On failure, replay the
+            // canonical lower scan for shape and first-error precedence.
+            let invalid = AtomicBool::new(false);
+            let trial = Mat::try_from_fn_with_par(n, n, par, |i, j| {
+                if i < j {
+                    return 0.;
+                }
+                let value = a[(i, j)];
+                if !value.is_finite() {
+                    invalid.store(true, Ordering::Relaxed);
+                }
+                value
+            });
+            if trial.is_err() || invalid.into_inner() {
+                validate_cholesky_lower(a)?;
+            }
+            trial?
+        } else if let Some((src, ld)) = a.try_strided_col_major() {
             // Unit-stride columns cannot be repeated. Copy only active
             // entries and check each one while writing the private factor.
             let mut l = match Mat::<f64>::try_zeros(n, n) {
@@ -448,8 +484,9 @@ impl Cholesky {
         }
         // The whole factorization determines the automatic budget.
         // A shallow rank update alone may miss the rectangular GEMM
-        // threshold. Short factors need only sequential packing space.
-        let par = if n <= 3 * CHOL_NB {
+        // threshold. Below the parallel prefix crossover, contiguous
+        // panels share one pack and need no separate pool entries.
+        let par = if n <= 3 * CHOL_NB || (a.is_col_major() && n < panel::PARALLEL_MIN) {
             Par::Seq
         } else if par == Par::Auto {
             Par::Threads(auto_factor_par(n, n).partition_budget())
@@ -1378,6 +1415,25 @@ mod tests {
             // Log-determinant finiteness & monotonicity check on diagonal.
             let ld = chol.log_det();
             assert!(ld.is_finite());
+        }
+    }
+
+    #[test]
+    fn owned_initialization_requires_disjoint_input_spans() {
+        let n = 1usize << (usize::BITS / 2 - 2);
+        let broadcast = MatRef::from_strided_slice(&[f64::NAN], n, n, 0, 0).unwrap();
+        assert!(!super::disjoint_square_spans(broadcast));
+
+        let data = [0.; 64];
+        // Strides (3, 6) cover 28 slots for 16 entries, but (2, 0)
+        // and (0, 1) alias. A length check alone is insufficient.
+        for (rs, cs) in [(0, 8), (1, 1), (3, 6), (6, 3)] {
+            let a = MatRef::from_strided_slice(&data, 4, 4, rs, cs).unwrap();
+            assert!(!super::disjoint_square_spans(a));
+        }
+        for (rs, cs) in [(1, 4), (7, 1), (2, 7), (9, 2)] {
+            let a = MatRef::from_strided_slice(&data, 4, 4, rs, cs).unwrap();
+            assert!(super::disjoint_square_spans(a));
         }
     }
 

@@ -30,12 +30,12 @@ pub(super) fn scratch(
     par: Par,
 ) -> Result<(&mut [f64], WorkspaceFrame<'_>, bool)> {
     let vectors = Workspace::bytes_for::<f64>(3 * n)?;
-    let pipeline = n >= 2 * MIN_TRAIL && col_major && par.partition_budget() > 1;
+    let pipeline = n >= PARALLEL_MIN && col_major && par.partition_budget() > 1;
     let rem = n.saturating_sub(CHOL_NB);
     // The shared pack and the BLAS scratch for the short tail never overlap.
     let packing = if pipeline {
         let packed = Workspace::bytes_for::<f64>(rem.next_multiple_of(ROWS) * CHOL_NB)?;
-        packed.max(syrk_lower_workspace_bytes(MIN_TRAIL, CHOL_NB, par)?)
+        packed.max(syrk_lower_workspace_bytes(MIN_TRAIL, CHOL_NB, Par::Seq)?)
     } else {
         syrk_lower_workspace_bytes(rem, CHOL_NB, par)?
     };
@@ -258,6 +258,7 @@ const ROWS: usize = 8;
 const COLS: usize = 4;
 const STRIP: usize = 24;
 const MIN_TRAIL: usize = 4 * CHOL_NB;
+pub(super) const PARALLEL_MIN: usize = 2 * MIN_TRAIL;
 const _: () =
     assert!(CHOL_NB.is_multiple_of(COLS) && STRIP.is_multiple_of(COLS) && ROWS == 2 * COLS);
 type Rows = [f64; ROWS];
@@ -461,7 +462,9 @@ pub(super) fn update(
     solved: bool,
 ) -> Result<()> {
     let n = target.nrows();
-    if par == Par::Seq && (ROWS..=MIN_TRAIL).contains(&n) {
+    // A sequential strip can use the same working set up to the
+    // parallel crossover. Only use space already reserved for SYRK.
+    if par == Par::Seq && (ROWS..=PARALLEL_MIN).contains(&n) {
         let len = n.next_multiple_of(ROWS) * CHOL_NB;
         if scratch.remaining_bytes() >= Workspace::bytes_for::<f64>(len)? {
             let (buf, rest) = scratch.try_alloc::<f64>(len)?;
@@ -591,6 +594,44 @@ mod tests {
     use super::{CHOL_NB, cholesky_unblocked_in_place, dominant, factor_panel};
     use crate::Cholesky;
     use linearspan_core::{Error, Mat, Par, Workspace};
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn owned_factor_ignores_padding_and_reports_the_first_invalid_lower_entry() {
+        use linearspan_core::MatRef;
+
+        let n = super::PARALLEL_MIN + 3;
+        let a = Mat::from_fn(n, n, panel_entry);
+        let expected = Cholesky::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+        for (rs, cs) in [(1, n + 3), (n + 5, 1), (2, 2 * n + 3)] {
+            let mut data = vec![f64::NAN; (n - 1) * (rs + cs) + 1];
+            for j in 0..n {
+                for i in j..n {
+                    data[i * rs + j * cs] = a[(i, j)];
+                }
+            }
+            let view = MatRef::from_strided_slice(&data, n, n, rs, cs).unwrap();
+            let got = Cholesky::factor_with_par(view, Par::Threads(4)).unwrap();
+            for j in 0..n {
+                for i in 0..n {
+                    assert_eq!(
+                        got.lower_factor()[(i, j)].to_bits(),
+                        expected.lower_factor()[(i, j)].to_bits()
+                    );
+                }
+            }
+            data[(n - 1) * rs] = f64::NEG_INFINITY;
+            data[rs + cs] = f64::INFINITY;
+            let view = MatRef::from_strided_slice(&data, n, n, rs, cs).unwrap();
+            assert_eq!(
+                Cholesky::factor_with_par(view, Par::Threads(4)).unwrap_err(),
+                Error::NonFiniteInput {
+                    name: "a".into(),
+                    index: n - 1,
+                }
+            );
+        }
+    }
 
     #[cfg(feature = "rayon")]
     #[test]
@@ -907,6 +948,7 @@ mod tests {
             CHOL_NB + 1,
             2 * CHOL_NB - 7,
             super::MIN_TRAIL,
+            super::PARALLEL_MIN - 1,
         ] {
             let left = Mat::from_fn(n, CHOL_NB, |i, j| match (i + 3 * j) % 11 {
                 0 => -0.,
