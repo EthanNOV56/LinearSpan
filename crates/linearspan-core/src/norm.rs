@@ -183,6 +183,21 @@ fn serial_squares(values: &[f64]) -> f64 {
 /// - An empty slice has length `0.0`.
 /// - Any `NaN` component yields `f64::NAN`.
 /// - Otherwise, any infinite component yields `f64::INFINITY`.
+///
+/// # Examples
+///
+/// The length can be representable even when squaring each component
+/// separately would give zero or infinity.
+///
+/// ```
+/// use linearspan_core::l2_norm;
+///
+/// let u = f64::from_bits(1);
+/// assert_eq!(l2_norm(&[3. * u, -4. * u]), 5. * u);
+/// let large = 2.0_f64.powi(900);
+/// assert_eq!(l2_norm(&[3. * large, 4. * large]), 5. * large);
+/// assert!(l2_norm(&[f64::INFINITY, f64::NAN]).is_nan());
+/// ```
 #[must_use]
 pub fn l2_norm(values: &[f64]) -> f64 {
     if values.len() >= 1024
@@ -391,6 +406,24 @@ fn dense_norm(values: &[f64]) -> f64 {
 /// rules as [`l2_norm`], including subnormals and the overflow boundary.
 /// A broadcast row or column contributes once per logical occurrence,
 /// even though the input is scanned only once along a zero-stride axis.
+///
+/// # Examples
+///
+/// A zero row stride repeats the same two entries in each of four rows.
+/// Unlike [`l2_norm`], this function reports a non-finite input as an error.
+///
+/// ```
+/// use linearspan_core::{Error, MatRef, frobenius_norm};
+///
+/// let a = MatRef::from_strided_slice(&[3., 4.], 4, 2, 0, 1)?;
+/// assert_eq!(frobenius_norm(a)?, 10.);
+/// let b = MatRef::from_strided_slice(&[3., f64::NAN], 4, 2, 0, 1)?;
+/// assert!(matches!(
+///     frobenius_norm(b),
+///     Err(Error::NonFiniteInput { index: 4, .. })
+/// ));
+/// # Ok::<(), Error>(())
+/// ```
 ///
 /// # Errors
 ///

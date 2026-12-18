@@ -921,18 +921,42 @@ pub(crate) fn gram_xtwx_scalar_into(
 /// Compute general matrix-matrix multiplication $C \leftarrow \beta C + \alpha A B$ in place
 /// using a reusable 64-byte aligned [`Workspace`] (`0` heap allocations after warm-up).
 ///
-/// Natively supports arbitrary [`MatRef`]/[`MatMut`] layouts (column-major, row-major,
-/// zero-copy transposed, and strided submatrices). When `beta == 0.0`, pre-existing entries in
-/// `c` (including `NaN`/`±Inf`) are overwritten without multiplying by `0.0`.
+/// Supports column-major, row-major, transposed and strided views. With
+/// `beta == 0.0`, the update overwrites `c` without reading its old entries.
+/// With `alpha == 0.0`, it scales `c` without reading entries of `a` or `b`.
+/// Shapes must still agree and both coefficients must be finite.
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::gemm_into;
+/// use linearspan_core::{Error, Mat, MatRef, Par, Workspace};
+///
+/// let a = MatRef::from_row_major_slice(&[2., -1.], 2, 1)?;
+/// let b = MatRef::from_row_major_slice(&[3.], 1, 1)?;
+/// let mut c = Mat::from_row_major_slice(&[f64::NAN, f64::INFINITY], 2, 1)?;
+/// let mut ws = Workspace::new();
+///
+/// // Overwrite the buffer, then accumulate a second product into it.
+/// gemm_into(0., c.as_mut(), 1., a, b, Par::Seq, &mut ws)?;
+/// assert_eq!([c[(0, 0)], c[(1, 0)]], [6., -3.]);
+/// gemm_into(1., c.as_mut(), 2., a, b, Par::Seq, &mut ws)?;
+/// assert_eq!([c[(0, 0)], c[(1, 0)]], [18., -9.]);
+///
+/// // Only the existing output contributes when alpha is zero.
+/// let unused = MatRef::from_row_major_slice(&[f64::NAN], 1, 1)?;
+/// gemm_into(-1., c.as_mut(), 0., a, unused, Par::Seq, &mut ws)?;
+/// assert_eq!([c[(0, 0)], c[(1, 0)]], [-18., 9.]);
+/// # Ok::<(), Error>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
-/// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.
-/// Ignores `a` and `b` when `alpha == 0` and ignores `c` when `beta == 0`.
-///
-/// Returns [`Error::DimensionMismatch`] if `a.ncols() != b.nrows()`, `c.nrows() != a.nrows()`,
-/// or `c.ncols() != b.ncols()`, or [`Error::AllocationFailed`] if workspace growth fails.
+/// Returns [`Error::DimensionMismatch`] unless `a`, `b` and `c` have shapes
+/// `m × k`, `k × n` and `m × n`, respectively. Returns [`Error::InvalidInput`]
+/// if a logical factor byte count overflows `usize`, [`Error::NonFiniteInput`]
+/// for non-finite coefficients or active entries, or [`Error::AllocationFailed`]
+/// if workspace growth fails.
 #[inline(always)]
 pub fn gemm_into<'exec>(
     beta: f64,

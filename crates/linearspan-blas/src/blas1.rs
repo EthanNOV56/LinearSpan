@@ -32,10 +32,43 @@ pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
     }
 }
 
-/// Compute the Euclidean inner product $\sum_i a_i b_i$ of two equal-length `f64` slices
-/// using four-way fused multiply-add accumulation. A finite result keeps
-/// that reduction order. If an intermediate overflows, finite inputs are
-/// recomputed as an exact sum of products, rounded once to binary64.
+/// Compute the inner product of two equal-length slices. Two empty slices give zero.
+///
+/// Each group of four products updates four independent accumulators by fused
+/// multiply-add. The remaining zero to three products form a separate FMA sum.
+/// The result is `((s0 + s1) + (s2 + s3)) + tail`.
+///
+/// A finite result is returned as computed, even if cancellation or underflow
+/// lost information. If an intermediate overflows on finite inputs, the retry
+/// sums the original products exactly and rounds once to binary64.
+/// For a single rounding even on finite results, pass triples `[x, y, 1.]`
+/// to [`sum_triple_products`](linearspan_core::exact::sum_triple_products).
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::dot;
+/// use linearspan_core::{Error, exact::sum_triple_products};
+///
+/// // The first pair loses the unit before cancellation. The tail adds 3.
+/// let big = 2.0_f64.powi(54);
+/// let x = [big, 1., -big, 0., 3.];
+/// let y = [1.; 5];
+/// assert_eq!(dot(&x, &y)?, 3.);
+/// let terms = x.into_iter().zip(y).map(|(a, b)| [a, b, 1.]);
+/// assert_eq!(sum_triple_products(terms)?, 4.);
+///
+/// // All three terms are in the tail. The first product overflows, so the
+/// // exact retry cancels the first two products and recovers the third.
+/// assert_eq!(dot(&[f64::MAX, f64::MAX, 3.], &[2., -2., 1.])?, 3.);
+///
+/// assert!(matches!(dot(&[1.], &[]), Err(Error::DimensionMismatch { .. })));
+/// assert!(matches!(
+///     dot(&[1., f64::NAN], &[f64::INFINITY, 2.]),
+///     Err(Error::NonFiniteInput { name, index: 1 }) if name == "a"
+/// ));
+/// # Ok::<(), Error>(())
+/// ```
 ///
 /// # Errors
 ///

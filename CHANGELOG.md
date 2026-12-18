@@ -141,8 +141,10 @@
   second pass with fused updates.
 - Direct AVX2/FMA matrix products keep an 8-by-4 output tile in registers.
   Selected single-panel products validate both factors through disjoint
-  output tiles before writing to the destination. Column-major Cholesky
-  factors a tall panel in one pass.
+  output tiles before writing to the destination. A misaligned column can
+  use one tile for its first and last rows, leaving the interior aligned
+  without copying the whole panel. Column-major Cholesky factors a tall
+  panel in one pass.
 - Blocked LU stages the solved panel and updates the entire trailing matrix
   with one GEMM. Successive pivots can share a pass over later columns.
   Column-major triangular solves update four columns together.
@@ -152,6 +154,8 @@
   `just bench --oracles` for NIST and faer and `just bench --scipy` for
   independent NumPy and SciPy checks.
 - Export unrounded median and minimum times with `--bench-tsv` or
-  `--bench-small-tsv`. Compare repeated runs with `tools/compare_benchmarks.py`.
+  `--bench-small-tsv`. Paired timings balance which implementation runs
+  first. The comparison tool counts failed numerical checks in the
+  required total and omits their speed ratios.
 - See [measurements](docs/developer/verification/benchmarks.md) and
   [release criteria](docs/developer/release-readiness.md) for open work.
