@@ -575,6 +575,17 @@ fn check_parallel_factor_batch() -> linearspan_core::Result<(AllocSnapshot, Allo
     let mut qr = ColPivQrBuffer::default();
     let mut eig = SymEigBuffer::default();
     let mut svd = ThinSvdBuffer::default();
+    // Exercise the shared Cholesky panel pack and its short final strip
+    // without increasing the cost of every other decomposition here.
+    let panel_n = 389;
+    let panel_input = Mat::from_fn(panel_n, panel_n, |i, j| {
+        if i == j {
+            4.
+        } else {
+            ((i * j + i + j) % 127) as f64 / 65_536.
+        }
+    });
+    let mut panel_factor = Mat::zeros(panel_n, panel_n);
     let mut work = Mat::zeros(n, n);
     let rhs = Mat::from_fn(n, 1, |i, _| (i % 17) as f64);
     let mut fit = Mat::zeros(n, 1);
@@ -596,6 +607,9 @@ fn check_parallel_factor_batch() -> linearspan_core::Result<(AllocSnapshot, Allo
             work.as_mut().copy_from(src)?;
             Cholesky::factor_in_place(work.as_mut(), p, &mut ws)?;
             save(work.as_ref());
+            panel_factor.as_mut().copy_from(panel_input.as_ref())?;
+            Cholesky::factor_in_place(panel_factor.as_mut(), p, &mut ws)?;
+            save(panel_factor.as_ref());
             work.as_mut().copy_from(src)?;
             Lu::factor_in_place(work.as_mut(), &mut perm, p, &mut ws)?;
             save(work.as_ref());

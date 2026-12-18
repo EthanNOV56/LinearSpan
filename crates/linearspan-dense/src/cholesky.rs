@@ -1,13 +1,14 @@
 //! Symmetric Positive Definite (SPD) Cholesky factorization ($A = L L^\top$) and exact
 //! power-of-two diagonally equilibrated Cholesky ([`EquilibratedCholesky`]).
 //!
-//! - Small matrices ($n \le 32$) take an unblocked cache-friendly fast path with zero scratch
-//!   overhead.
+//! - Small matrices ($n \le 32$) use no workspace storage. Packed in-place
+//!   factors stage their result on the stack before committing it.
 //! - Larger matrices ($n > 32$) use right-looking blocked Cholesky (`nb = 48`). Tall
 //!   panels solve against a small diagonal block with
-//!   [`linearspan_blas::trsm_lower_t_right_in_place`]. All layouts update the Schur complement with
-//!   [`linearspan_blas::blas3::syrk_lower_into_with_frame`]. A triangular
-//!   condition probe screens for pivots sensitive to earlier rounding unless
+//!   [`linearspan_blas::trsm_lower_t_right_in_place`]. Large parallel updates share a
+//!   packed panel and start the next solve as soon as its columns are ready.
+//!   Short tails and other layouts use [`linearspan_blas::blas3::syrk_lower_into_with_frame`].
+//!   A triangular condition probe screens for pivots sensitive to rounding unless
 //!   strict diagonal dominance has already certified positive definiteness.
 //!   Disputed columns use the original entries, including their off-diagonals.
 //! - All routines read strictly the lower triangle ($i \ge j$), validate finiteness up front
@@ -16,10 +17,8 @@
 //!   allocations on `*_in_place` / `*_into` hot paths after [`Workspace`] warm-up.
 
 use linearspan_blas::{
-    axpy,
-    blas3::{syrk_lower_into_with_frame, syrk_lower_workspace_bytes},
-    gemv_into, gram_xtx_into, trsm_lower_left_in_place, trsm_lower_t_left_in_place,
-    trsv_lower_in_place, trsv_lower_t_in_place,
+    axpy, blas3::syrk_lower_into_with_frame, gemv_into, gram_xtx_into, trsm_lower_left_in_place,
+    trsm_lower_t_left_in_place, trsv_lower_in_place, trsv_lower_t_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
@@ -240,16 +239,26 @@ fn cholesky_blocked_in_place(
     mut a: MatMut<'_, f64>,
     par: Par,
     mut scratch: WorkspaceFrame<'_>,
+    pipeline: bool,
 ) -> Result<()> {
     let n = a.nrows();
-    let mut k = 0;
+    // The last panel from the parallel prefix is already solved. Its rank
+    // update is the first of the ordinary short-tail updates below.
+    let start = if pipeline {
+        panel::factor_prefix(a.reborrow_mut(), par, scratch.reborrow())?
+    } else {
+        0
+    };
+    let mut k = start;
     while k < n {
         let kb = (n - k).min(CHOL_NB);
         let rem = n - (k + kb);
         let sub = a.reborrow_mut().submatrix_mut(k, k, n - k, n - k)?;
         if sub.is_col_major() {
             let (mut panel, trail) = sub.split_at_col_mut(kb)?;
-            panel::factor_panel(panel.reborrow_mut(), k)?;
+            if !pipeline || k != start {
+                panel::factor_panel(panel.reborrow_mut(), k)?;
+            }
             if rem > 0 {
                 let l21 = panel.as_ref().subrows(kb, rem)?;
                 let a22 = trail.subrows_mut(kb, rem)?;
@@ -335,19 +344,7 @@ impl Cholesky {
                     detail: "expected a column-major Cholesky output".to_owned(),
                 })?;
             if n <= tile::STACK_LIMIT && ld == n {
-                // Read the lower triangle straight into the private solve.
-                // A nonfinite input survives every fused subtraction and
-                // division by a finite positive pivot. A successful factor
-                // therefore validates every input. On failure rescan before
-                // checking pivots to preserve the first input error.
-                let result = tile::owned(src, dst, n);
-                if result.is_err() {
-                    validate_finite_lower_mat_named("a", a)?;
-                }
-                let mut work = [0.; 3 * tile::STACK_LIMIT];
-                let (diag, sums) = work[..3 * n].split_at_mut(n);
-                pivot::save_diagonal(a, diag);
-                pivot::check(l.as_mut(), Some(a), diag, sums, result)?;
+                tile::checked(src, dst, n)?;
                 return Ok(Self { l });
             }
             for (j, col) in dst.chunks_exact_mut(n).enumerate() {
@@ -374,7 +371,7 @@ impl Cholesky {
             l
         };
         let mut ws = Workspace::new();
-        Self::factor_in_place_validated(l.as_mut(), Some(a), false, par, &mut ws)?;
+        Self::factor_prepared(l.as_mut(), Some(a), false, par, &mut ws)?;
         Ok(Self { l })
     }
 
@@ -397,31 +394,34 @@ impl Cholesky {
         par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
-        validate_non_empty_square_mat("Cholesky::factor_in_place", a.as_ref())?;
-        validate_cholesky_lower(a.as_ref())?;
+        let n = validate_non_empty_square_mat("Cholesky::factor_in_place", a.as_ref())?;
+        if n <= CHOL_SMALL_THRESHOLD
+            && let Some(data) = a.try_as_col_major_slice_mut()
+        {
+            return tile::staged(data, n);
+        }
         let transposed = a.is_row_major() && !a.is_col_major();
+        // The blocked column-major path also validates while checking
+        // diagonal dominance. Mirroring needs validated inputs immediately.
+        if transposed || n <= CHOL_SMALL_THRESHOLD {
+            validate_cholesky_lower(a.as_ref())?;
+        }
         par.into().run(|par| {
             if transposed {
                 // Give the row-major case a contiguous column-major view.
                 pivot::mirror_original(&mut a);
-                Self::factor_in_place_validated(
-                    a.reborrow_mut().transpose_mut(),
-                    None,
-                    true,
-                    par,
-                    ws,
-                )?;
+                Self::factor_prepared(a.reborrow_mut().transpose_mut(), None, true, par, ws)?;
                 let mut t = a.reborrow_mut().transpose_mut();
                 pivot::mirror_original(&mut t);
             } else {
-                Self::factor_in_place_validated(a.reborrow_mut(), None, false, par, ws)?;
+                Self::factor_prepared(a.reborrow_mut(), None, false, par, ws)?;
             }
             zero_strict_upper(&mut a);
             Ok(())
         })
     }
 
-    fn factor_in_place_validated(
+    fn factor_prepared(
         mut a: MatMut<'_, f64>,
         original: Option<MatRef<'_, f64>>,
         mirrored: bool,
@@ -450,30 +450,24 @@ impl Cholesky {
         } else {
             par
         };
-        let vectors = Workspace::bytes_for::<f64>(3 * n)?;
-        let packing = syrk_lower_workspace_bytes(n.saturating_sub(CHOL_NB), CHOL_NB, par)?;
-        let panel = if a.is_col_major() {
-            0
-        } else {
-            Workspace::bytes_for::<f64>(n * CHOL_NB.min(n))?
-        };
-        let bytes = vectors
-            .checked_add(packing)
-            .and_then(|b| b.checked_add(panel))
-            .ok_or(Error::AllocationFailed {
-                bytes: usize::MAX,
-                align: 64,
+        let (work, scratch, pipeline) =
+            panel::scratch(ws, n, a.is_col_major(), par).or_else(|err| {
+                // Preserve the first nonfinite input error even on scratch failure.
+                if save {
+                    validate_cholesky_lower(a.as_ref())?;
+                }
+                Err(err)
             })?;
-        let (work, scratch) = ws.try_scope(bytes)?.try_alloc::<f64>(3 * n)?;
         let (diag, sums) = work.split_at_mut(n);
         if save {
             if panel::dominant(a.as_ref(), diag) {
-                return cholesky_blocked_in_place(a, par, scratch);
+                return cholesky_blocked_in_place(a, par, scratch, pipeline);
             }
+            validate_cholesky_lower(a.as_ref())?;
             pivot::mirror_original(&mut a);
         }
         pivot::save_diagonal(a.as_ref(), diag);
-        let result = cholesky_blocked_in_place(a.reborrow_mut(), par, scratch);
+        let result = cholesky_blocked_in_place(a.reborrow_mut(), par, scratch, pipeline);
         pivot::check(a, original, diag, sums, result)
     }
 

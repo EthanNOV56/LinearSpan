@@ -136,6 +136,20 @@ fn propagate(
 }
 
 pub(super) fn check(
+    a: MatMut<'_, f64>,
+    original: Option<MatRef<'_, f64>>,
+    diagonal: &[f64],
+    sums: &mut [f64],
+    result: Result<()>,
+) -> Result<()> {
+    let n = a.nrows();
+    if n <= super::tile::STACK_LIMIT && result.is_ok() && bounded(n, |i| (diagonal[i], a[(i, i)])) {
+        return Ok(());
+    }
+    probe(a, original, diagonal, sums, result)
+}
+
+pub(super) fn probe(
     mut a: MatMut<'_, f64>,
     original: Option<MatRef<'_, f64>>,
     diagonal: &[f64],
@@ -143,9 +157,6 @@ pub(super) fn check(
     result: Result<()>,
 ) -> Result<()> {
     let n = a.nrows();
-    if n <= super::tile::STACK_LIMIT && result.is_ok() && bounded(a.as_ref(), diagonal) {
-        return Ok(());
-    }
     let failure = match result {
         Ok(()) => None,
         Err(Error::NotPositiveDefinite {
@@ -226,11 +237,12 @@ pub(super) fn check(
 /// the next magnitude by 1.2 + 0.4 sqrt(S) with slack for the rounded probe.
 /// Hence S_next <= 1.32 S + 3 and sqrt(S) <= sqrt(10 * (1.32^64 - 1)) < 32768.
 /// Neither probe can request a correction.
-fn bounded(a: MatRef<'_, f64>, diagonal: &[f64]) -> bool {
+#[inline]
+pub(super) fn bounded(n: usize, mut diagonal: impl FnMut(usize) -> (f64, f64)) -> bool {
     const _: () =
         assert!(super::tile::STACK_LIMIT <= 64 && linearspan_core::minor::PROBE_LIMIT > 32768.);
-    diagonal.iter().enumerate().all(|(i, &d)| {
-        let p = a[(i, i)];
+    (0..n).all(|i| {
+        let (d, p) = diagonal(i);
         (crate::pow2_f64(-128)..=crate::pow2_f64(128)).contains(&d) && p * p >= (7. / 8.) * d
     })
 }

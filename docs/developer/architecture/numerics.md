@@ -360,6 +360,24 @@ half-line. The factorization can omit the backup triangle and still checks
 the computed pivots. Failure of this sufficient test leaves the ordinary
 pivot checks and backup intact.
 
+### When the next panel can start
+
+After a block solve, write the panel below the diagonal as $B$. The
+trailing update is $C_{ij}\gets C_{ij}-B_i B_j^\top$ for $i\ge j$.
+Each entry needs just two rows of the finished panel and its own old
+value. Once the first block of columns is updated, its diagonal block
+and the rows below it are ready for the next factorization. The workers
+updating later columns still read the previous panel.
+
+The [parallel update](../../../crates/linearspan-dense/src/cholesky/panel.rs)
+keeps one immutable copy of $B$ and assigns disjoint columns to workers.
+Each dot product starts at positive zero, uses fused operations in the
+same order as the serial update and rounds before the subtraction.
+All workers finish before the packed storage is reused. The
+[allocation test](../../../crates/linearspan-dense/tests/zero_alloc_dense.rs)
+compares every output bit, including signed zeros, on a matrix whose
+last strip is incomplete.
+
 ## PCG must check the result the caller receives
 
 For a positive power of two $s$, solving $Ay=b/s$ yields $x=sy$. In exact

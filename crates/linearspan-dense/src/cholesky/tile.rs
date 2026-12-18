@@ -170,7 +170,7 @@ pub(super) const STACK_LIMIT: usize = super::CHOL_NB + TAIL;
 /// Read the private factor directly from a packed input. Beyond one panel,
 /// keep the same BLAS rank update and round it before the next factor.
 /// Copy back a failed panel's completed prefix for the pivot probe too.
-pub(super) fn owned(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
+fn owned(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
     let width = super::PANEL_CAPACITY.min(n);
     let (panel, columns) = dst.split_at_mut(width * n);
     factor(Some(src), panel, n, width, 0)?;
@@ -192,4 +192,57 @@ pub(super) fn owned(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
         columns[j * n + width + j..j * n + n].copy_from_slice(&col[j..]);
     }
     result
+}
+
+/// For packed input a successful private factor validates every active
+/// value. A nonfinite entry survives ordered subtraction and division by
+/// positive finite pivots. On failure, scan the untouched input first
+/// to report the canonical column-major error before checking pivots.
+#[inline]
+pub(super) fn checked(src: &[f64], dst: &mut [f64], n: usize) -> Result<()> {
+    let result = owned(src, dst, n);
+    if result.is_ok()
+        && super::pivot::bounded(n, |i| {
+            let k = i * (n + 1);
+            (src[k], dst[k])
+        })
+    {
+        return Ok(());
+    }
+    let original = MatRef::from_col_major_slice(&src[..n * n], n, n)?;
+    if result.is_err() {
+        super::validate_finite_lower_mat_named("a", original)?;
+    }
+    let mut work = [0.; 3 * STACK_LIMIT];
+    let (diag, sums) = work[..3 * n].split_at_mut(n);
+    super::pivot::save_diagonal(original, diag);
+    let out = MatMut::from_col_major_slice_mut(dst, n, n)?;
+    super::pivot::probe(out, Some(original), diag, sums, result)
+}
+
+/// Stage short packed factors with a zero upper triangle. The source
+/// stays available for exact pivot certification until the single commit.
+pub(super) fn staged(data: &mut [f64], n: usize) -> Result<()> {
+    #[inline(never)]
+    fn run<const LEN: usize>(data: &mut [f64], n: usize) -> Result<()> {
+        #[repr(align(64))]
+        struct Aligned<T>(T);
+        let mut buf = Aligned([0.; LEN]);
+        let dst = &mut buf.0[..data.len()];
+        checked(data, dst, n)?;
+        data.copy_from_slice(dst);
+        Ok(())
+    }
+    // Keep the cleared span within a factor of two beyond the
+    // initial 2 KiB, without changing the one factorization kernel.
+    const SMALL: usize = 2048 / size_of::<f64>();
+    const MEDIUM: usize = 2 * SMALL;
+    const FULL: usize = super::CHOL_SMALL_THRESHOLD * super::CHOL_SMALL_THRESHOLD;
+    if data.len() <= SMALL {
+        run::<SMALL>(data, n)
+    } else if data.len() <= MEDIUM {
+        run::<MEDIUM>(data, n)
+    } else {
+        run::<FULL>(data, n)
+    }
 }
