@@ -1,7 +1,7 @@
 //! Overflow- and underflow-safe Euclidean/Frobenius norms and exact power-of-two scale extraction.
 
 use crate::error::{Error, Result};
-use crate::exact::{ExactAccumulator, two_prod};
+use crate::exact::norm_from_squares;
 use crate::mat::MatRef;
 use crate::validate::validate_finite_mat_named;
 
@@ -11,8 +11,6 @@ const fn pow2_f64(exp: i32) -> f64 {
 
 const HI_THRESH: f64 = pow2_f64(450);
 const LO_THRESH: f64 = pow2_f64(-450);
-const SCALE_DOWN: f64 = pow2_f64(-600);
-const SCALE_UP: f64 = pow2_f64(600);
 
 /// Return the binary exponent of the absolute value of a finite nonzero
 /// input, ranging from -1074 to 1023. For zero or a non-finite input,
@@ -107,49 +105,6 @@ fn neumaier_add_nonneg(sum: &mut f64, comp: &mut f64, sq: f64) {
     *sum = t;
 }
 
-/// Exact `two_prod` + 2176-bit [`ExactAccumulator`] verification near `f64::MAX` so finite
-/// representable norms never spuriously overflow while genuinely overflowing norms return `+inf`.
-fn verify_large_norm_boundary_iter(values: impl Iterator<Item = f64>) -> f64 {
-    // Exact half-ULP of f64::MAX (2^970) scaled by 2^-600 = 2^370.
-    const HALF_ULP_MAX_SCALED: f64 = pow2_f64(370);
-
-    let mut sum_sq = ExactAccumulator::new();
-    for v in values {
-        let a = v * SCALE_DOWN;
-        let (hi, lo) = two_prod(a, a);
-        sum_sq.add(hi);
-        sum_sq.add(lo);
-    }
-
-    let m_s = f64::MAX * SCALE_DOWN;
-    let (mm_hi, mm_lo) = two_prod(m_s, m_s);
-    // Exact IEEE-754 overflow cutoff T_s^2 = (m_s + half_ulp)^2 = m_s^2 + 2*m_s*h + h^2.
-    let two_mh = (2.0 * m_s) * HALF_ULP_MAX_SCALED;
-    let hh = HALF_ULP_MAX_SCALED * HALF_ULP_MAX_SCALED;
-
-    let mut diff_cutoff = sum_sq.clone();
-    diff_cutoff.add(-mm_hi);
-    diff_cutoff.add(-mm_lo);
-    diff_cutoff.add(-two_mh);
-    diff_cutoff.add(-hh);
-    if diff_cutoff.finalize_checked().is_none_or(|d| d >= 0.0) {
-        return f64::INFINITY;
-    }
-
-    // Norm is provably strictly below the IEEE-754 overflow threshold T.
-    let mut diff_max = sum_sq.clone();
-    diff_max.add(-mm_hi);
-    diff_max.add(-mm_lo);
-    if diff_max.finalize_checked().is_some_and(|d| d >= 0.0) {
-        return f64::MAX;
-    }
-
-    match sum_sq.finalize_checked() {
-        Some(s) => (s.sqrt() * SCALE_UP).min(f64::MAX),
-        None => f64::INFINITY,
-    }
-}
-
 // Run four independent compensated chains for ordinary-range values.
 // Only use their result if it rounds exactly as the original serial chain.
 //
@@ -195,47 +150,31 @@ fn striped_squares(values: &[f64]) -> Option<f64> {
     (err.abs() + bound < 0.5 * margin).then_some(sq)
 }
 
-/// Core scaled Euclidean norm accumulation over a finite contiguous slice with known `max_abs > 0`.
-fn scaled_norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
-    let (scale, unscale, check_large_boundary) = if max_abs >= HI_THRESH {
-        (SCALE_DOWN, SCALE_UP, true)
-    } else if max_abs <= LO_THRESH {
-        (SCALE_UP, SCALE_DOWN, false)
-    } else {
-        (1.0, 1.0, false)
-    };
-
-    if scale == 1.0
-        && let Some(squares) = striped_squares(values)
-    {
+// At ordinary scales even 2^64 squares of values below 2^450
+// sum to less than 2^964. At either extreme, square the original
+// entries in integer units instead of scaling the smallest ones away.
+fn norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
+    if max_abs <= LO_THRESH || max_abs >= HI_THRESH {
+        return norm_from_squares(values.iter().copied(), max_abs);
+    }
+    if let Some(squares) = striped_squares(values) {
         return squares.sqrt();
     }
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
-    if scale == 1.0 {
-        for &v in values {
-            neumaier_add_nonneg(&mut sum, &mut comp, v * v);
-        }
-    } else {
-        for &v in values {
-            let s = v * scale;
-            neumaier_add_nonneg(&mut sum, &mut comp, s * s);
-        }
+    for &v in values {
+        neumaier_add_nonneg(&mut sum, &mut comp, v * v);
     }
-
-    let res = (sum + comp).sqrt() * unscale;
-    if check_large_boundary && (!res.is_finite() || res >= f64::MAX * (1.0 - 1e-12)) {
-        return verify_large_norm_boundary_iter(values.iter().copied());
-    }
-    res
+    (sum + comp).sqrt()
 }
 
 /// Returns the Euclidean length ($\ell_2$ norm) of a real vector.
 ///
-/// Uses exact power-of-two scaling, Neumaier compensated accumulation of squares, and exact
-/// `two_prod` + 2176-bit [`ExactAccumulator`] boundary verification near `f64::MAX` to prevent
-/// intermediate overflow and underflow across the full finite `f64` range (including subnormals
-/// down to `f64::from_bits(1)` and norms near `f64::MAX`).
+/// Uses compensated summation at ordinary scales. For finite inputs with
+/// maximum magnitude at most $2^{-450}$ or at least $2^{450}$, integer
+/// bounds and an exact fallback round the norm once, directly from the
+/// original squares. A norm that rounds above `f64::MAX` returns positive
+/// infinity.
 ///
 /// - An empty slice has length `0.0`.
 /// - Any `NaN` component yields `f64::NAN`.
@@ -405,18 +344,19 @@ fn dense_norm(values: &[f64]) -> f64 {
         return max_abs;
     }
 
-    scaled_norm_from_slice(values, max_abs)
+    norm_from_slice(values, max_abs)
 }
 
-/// Computes the overflow- and underflow-safe Frobenius norm $\|A\|_F = \sqrt{\sum_{i,j} A_{ij}^2}$
-/// for both unit-stride (column-major / row-major) and arbitrarily strided matrix views across
-/// the full finite `f64` range (`1e-308..1e308`, including subnormals and the `f64::MAX` boundary).
+/// Computes the Frobenius norm $\|A\|_F = \sqrt{\sum_{i,j} A_{ij}^2}$.
+///
+/// Contiguous and strided views use the same extreme-scale rounding
+/// rules as [`l2_norm`], including subnormals and the overflow boundary.
 ///
 /// # Errors
 ///
 /// Returns [`Error::NonFiniteInput`] (at the deterministic earliest column-major linear index)
-/// if any entry of `a` is `NaN` or infinite, or [`Error::NumericalInstability`] if the true
-/// Frobenius norm overflows `f64::MAX`.
+/// if any entry of `a` is `NaN` or infinite, or [`Error::NumericalInstability`] if the
+/// norm rounds above `f64::MAX`.
 pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
     if a.is_empty() {
         return Ok(0.0);
@@ -439,14 +379,7 @@ pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
         if max_abs == 0.0 {
             return Ok(0.0);
         }
-        let res = scaled_norm_from_slice(col_slice, max_abs);
-        return if res.is_finite() {
-            Ok(res)
-        } else {
-            Err(Error::NumericalInstability {
-                detail: "frobenius_norm overflowed f64::MAX".to_owned(),
-            })
-        };
+        return finite_frobenius(norm_from_slice(col_slice, max_abs));
     }
 
     if let Some(row_slice) = a.try_as_row_major_slice() {
@@ -463,14 +396,7 @@ pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
         if max_abs == 0.0 {
             return Ok(0.0);
         }
-        let res = scaled_norm_from_slice(row_slice, max_abs);
-        return if res.is_finite() {
-            Ok(res)
-        } else {
-            Err(Error::NumericalInstability {
-                detail: "frobenius_norm overflowed f64::MAX".to_owned(),
-            })
-        };
+        return finite_frobenius(norm_from_slice(row_slice, max_abs));
     }
 
     // General strided path: traverse in cache-friendly stride order, deferring to canonical
@@ -515,47 +441,33 @@ pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
         return Ok(0.0);
     }
 
-    let (scale, unscale, check_large_boundary) = if max_abs >= HI_THRESH {
-        (SCALE_DOWN, SCALE_UP, true)
-    } else if max_abs <= LO_THRESH {
-        (SCALE_UP, SCALE_DOWN, false)
-    } else {
-        (1.0, 1.0, false)
-    };
+    if max_abs <= LO_THRESH || max_abs >= HI_THRESH {
+        let entries = (0..ncols).flat_map(move |j| (0..nrows).map(move |i| a[(i, j)]));
+        return finite_frobenius(norm_from_squares(entries, max_abs));
+    }
 
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
     if col_outer {
         for j in 0..ncols {
             for i in 0..nrows {
-                let s = if scale == 1.0 {
-                    a[(i, j)]
-                } else {
-                    a[(i, j)] * scale
-                };
+                let s = a[(i, j)];
                 neumaier_add_nonneg(&mut sum, &mut comp, s * s);
             }
         }
     } else {
         for i in 0..nrows {
             for j in 0..ncols {
-                let s = if scale == 1.0 {
-                    a[(i, j)]
-                } else {
-                    a[(i, j)] * scale
-                };
+                let s = a[(i, j)];
                 neumaier_add_nonneg(&mut sum, &mut comp, s * s);
             }
         }
     }
 
-    let mut res = (sum + comp).sqrt() * unscale;
-    if check_large_boundary && (!res.is_finite() || res >= f64::MAX * (1.0 - 1e-12)) {
-        res = verify_large_norm_boundary_iter(
-            (0..ncols).flat_map(move |j| (0..nrows).map(move |i| a[(i, j)])),
-        );
-    }
+    Ok((sum + comp).sqrt())
+}
 
+fn finite_frobenius(res: f64) -> Result<f64> {
     if res.is_finite() {
         Ok(res)
     } else {
@@ -662,8 +574,7 @@ mod tests {
         assert_eq!(l2_norm(&[min_sub, min_sub]), min_sub);
         assert_eq!(l2_norm(&[min_sub, min_sub, min_sub]), f64::from_bits(2));
 
-        // Exact f64::MAX boundary verified via pure-Rust `two_prod` + `ExactAccumulator`
-        // (runs cleanly under Miri as well as native targets).
+        // A borderline sum of two squares rounds to the largest finite value.
         let bx = 1.447_252_578_929_594e308_f64;
         let by = 1.066_377_315_921_873_6e308_f64;
         assert_eq!(l2_norm(&[bx, by]), f64::MAX);
@@ -673,6 +584,71 @@ mod tests {
         assert_eq!(l2_norm(&[f64::MAX, b_below]), f64::MAX);
         assert!(l2_norm(&[f64::MAX, b_above]).is_infinite());
         assert!(l2_norm(&[1.5e308, 1.5e308]).is_infinite());
+    }
+
+    #[test]
+    fn subnormal_length_retains_the_term_beyond_the_midpoint() {
+        // In units of the minimum subnormal, let h = 2^30.
+        // (h+1/2)^2 = h^2 + h + 1/4 lies between these two sums.
+        let h = 1_u64 << 30;
+        let mut v = [h, 1 << 15, 0].map(f64::from_bits);
+        for last in [0, 1] {
+            v[2] = -f64::from_bits(last);
+            let expected = h + last;
+            assert_eq!(l2_norm(&v).to_bits(), expected);
+            let storage = [v[0], f64::NAN, v[1], f64::NAN, v[2]];
+            let a = MatRef::from_strided_slice(&storage, 3, 1, 2, 5).unwrap();
+            for view in [
+                a,
+                a.transpose(),
+                MatRef::from_col_major_slice(&v, 1, 3).unwrap(),
+            ] {
+                assert_eq!(frobenius_norm(view).unwrap().to_bits(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn large_norm_rounds_a_pythagorean_midpoint_only_once() {
+        // 5*k is odd and has 54 bits, so the exact norm is halfway.
+        // A nonzero last component breaks the tie even at exponent -1074.
+        for k in [(1_u64 << 51) - 3, (1 << 51) - 1] {
+            let scale = pow2_f64(970);
+            let x = (3 * k) as f64 * scale;
+            let y = (4 * k) as f64 * scale;
+            let floor = (5 * k) >> 1;
+            let lower = floor as f64 * pow2_f64(971);
+            let nearest = if floor & 1 == 0 {
+                lower
+            } else {
+                lower.next_up()
+            };
+            assert_eq!(l2_norm(&[x, -y]), nearest);
+            assert_eq!(l2_norm(&[x, -y, f64::from_bits(1)]), lower.next_up());
+        }
+    }
+
+    #[test]
+    fn overflow_rounding_keeps_squares_lost_by_common_scaling() {
+        // For M = f64::MAX and T = M + 2^970,
+        // T^2 - M^2 = (2^1995 - 2^1942) + 2^1940.
+        // Use 3*4^k = 4^(k+1) - 4^k to leave a gap of 2^126.
+        let mut values = vec![f64::MAX, pow2_f64(997)];
+        for k in (63..970).chain(971..997) {
+            values.extend([pow2_f64(k); 3]);
+        }
+        // The squares of the four final terms would each round
+        // to zero after scaling the components by 2^-600.
+        values.extend([pow2_f64(62); 3]);
+        assert_eq!(l2_norm(&values), f64::MAX);
+        values.push(pow2_f64(62));
+        assert_eq!(l2_norm(&values), f64::INFINITY);
+        values.push(f64::from_bits(1));
+        let input = MatRef::from_col_major_slice(&values, values.len(), 1).unwrap();
+        assert!(matches!(
+            frobenius_norm(input),
+            Err(Error::NumericalInstability { .. })
+        ));
     }
 
     #[test]

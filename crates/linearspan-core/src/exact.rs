@@ -1,5 +1,5 @@
 //! Error-free scalar transformations, double-double arithmetic and exact
-//! fixed-point sums of binary64 values or three-factor products.
+//! fixed-point sums of binary64 values and products of two to four factors.
 //!
 //! All routines in this module are 100% pure safe Rust with zero external dependencies.
 
@@ -423,10 +423,10 @@ fn shifted_magnitude<const F: usize, const N: usize, const LIMIT: i32>(
     for (index, (factors, shift)) in terms.into_iter().enumerate() {
         if !factors.iter().all(|x| x.is_finite()) {
             return Err(Error::NonFiniteInput {
-                name: if F == 3 {
-                    "triple product"
-                } else {
-                    "quadruple product"
+                name: match F {
+                    2 => "square",
+                    3 => "triple product",
+                    _ => "quadruple product",
                 }
                 .to_owned(),
                 index,
@@ -476,6 +476,118 @@ fn shifted_magnitude<const F: usize, const N: usize, const LIMIT: i32>(
         }
     }
     Ok(difference(&pos, &neg))
+}
+
+// Let U be the spacing in the peak's binade. Sum floor((x/U)^2)
+// into s. The true sum in units of U^2 is in [s, s + n), and equals
+// s when all entries are integer multiples of U.
+#[inline]
+fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Option<f64> {
+    let n = values.size_hint().1?;
+    // Each floor plus one is at most (2^53 - 1)^2 + 1 < 2^106.
+    // Even four times our upper bound fits in u128.
+    if n > 1 << 20 {
+        return None;
+    }
+    let high = integer_parts(peak.to_bits()).1;
+    let mut s = 0_u128;
+    // At the bottom of the range, the absolute bit pattern is the
+    // integer significand. A common exponent gives the same shortcut
+    // after subtracting the excess exponent bits.
+    let common = high == 0
+        || values
+            .clone()
+            .all(|x| (x.abs().to_bits() >> 52) as usize == high + 1);
+    if common {
+        let base = (high as u64) << 52;
+        for x in values {
+            let m = u128::from(x.abs().to_bits() - base);
+            s += m * m;
+        }
+    } else {
+        for x in values {
+            let (mantissa, e) = integer_parts(x.to_bits());
+            let m = u128::from(mantissa);
+            // Shifts of 106 or more discard the entire product.
+            s += (m * m) >> (2 * (high - e)).min(127);
+        }
+    }
+    let shift = (s.checked_ilog2()? / 2).saturating_sub(52);
+    let exponent = high as u64 + u64::from(shift);
+    if exponent >= 2046 {
+        return Some(f64::INFINITY);
+    }
+
+    // Find the floor r of sqrt(s) in output ULPs. Reduce to at
+    // most 106 bits and check the estimate with integer arithmetic.
+    let cut = 2 * shift;
+    let q = s >> cut;
+    let guess = u128::from((q as f64).sqrt() as u64);
+    let r = guess - u128::from(guess * guess > q);
+    if r * r > q || (r + 1) * (r + 1) <= q {
+        return None;
+    }
+
+    // If high > 0, the peak alone contributes at least 2^104.
+    // Adjacent squared midpoints are then farther apart than n,
+    // even when rounding carries the result into the next binade.
+    let midpoint = ((2 * r + 1) * (2 * r + 1)) << cut;
+    let up = if 4 * s > midpoint {
+        true
+    } else if common {
+        4 * s == midpoint && r & 1 != 0
+    } else if 4 * (s + n as u128) <= midpoint {
+        false
+    } else {
+        return None;
+    };
+    Some(f64::from_bits((exponent << 52) + r as u64 + u64::from(up)))
+}
+
+/// Correctly round the length of finite input with known maximum
+/// magnitude `peak > 0`. Resolve ambiguous intervals in absolute units.
+pub(crate) fn norm_from_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> f64 {
+    bounded_squares(values.clone(), peak).unwrap_or_else(|| exact_square_root(values))
+}
+
+// Round sqrt(S) directly, where S is the integer sum of squares in
+// units of 2^-2148. A scaled floating-point square can lose a decisive
+// low bit, even for a norm whose largest component is f64::MAX.
+#[cold]
+fn exact_square_root(values: impl Iterator<Item = f64>) -> f64 {
+    // At most 2^64 terms, each below 2^4196 in squared units.
+    const WORDS: usize = (2 * 2098_usize + 64).div_ceil(64);
+    let squares = values.map(|x| [x, x]);
+    let (mag, _, msb) = match product_magnitude::<2, WORDS>(squares) {
+        Ok(Some(sum)) => sum,
+        Ok(None) => return 0.,
+        Err(_) => return f64::NAN, // Callers have already checked finiteness.
+    };
+    if msb / 2 >= 2098 {
+        return f64::INFINITY;
+    }
+    // One output ULP is 2^shift ticks of 2^-1074. Removing pairs
+    // of low bits leaves at most 106 bits in q and preserves the
+    // integer part r of the root in ULPs.
+    let shift = (msb / 2).saturating_sub(52);
+    let cut = 2 * shift;
+    let q = u128::from(extract_bits_53(&mag, cut))
+        | (u128::from(extract_bits_53(&mag, cut + 53)) << 53);
+    let r = q.isqrt();
+    // Compare S / 2^cut with (r + 1/2)^2 = r^2 + r + 1/4.
+    // Only equality of the integer parts needs the low bits of S.
+    let up = match (q - r * r).cmp(&r) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => {
+            cut >= 2
+                && (get_bit(&mag, cut - 1)
+                    || (get_bit(&mag, cut - 2) && (r & 1 != 0 || has_any_bit_below(&mag, cut - 2))))
+        }
+    };
+    // The implicit one and any rounding carry contribute directly
+    // to the exponent, including at the two ends of the finite range.
+    f64::from_bits(((shift as u64) << 52) + r as u64 + u64::from(up))
 }
 
 /// Sum `x*y*z` exactly, rounding once to the nearest binary64 value
@@ -663,6 +775,34 @@ mod tests {
 
     const fn pow2_f64(exp: i32) -> f64 {
         f64::from_bits(((1023 + exp) as u64) << 52)
+    }
+
+    #[test]
+    fn square_bounds_match_the_full_accumulator_across_binades() {
+        let step = if cfg!(miri) { 127 } else { 1 };
+        for exp in (1_u64..=2046).step_by(step) {
+            let top = f64::from_bits(((exp + 1) << 52) - 1);
+            for gap in [0, 1, 52, 53, 63, 64, 2046] {
+                let other = f64::from_bits((exp.saturating_sub(gap) << 52) + 1);
+                let data = [top, -other, other, -other];
+                let expected = super::exact_square_root(data.into_iter());
+                assert_eq!(super::norm_from_squares(data.into_iter(), top), expected);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn square_bounds_handle_the_largest_admitted_integer_sum() {
+        let top = pow2_f64(720).next_down();
+        let values = std::iter::repeat_n(top, 1 << 20);
+        assert_eq!(
+            super::bounded_squares(values.clone(), top),
+            Some(top * 1024.)
+        );
+        let longer = values.chain([f64::from_bits(1)]);
+        assert!(super::bounded_squares(longer.clone(), top).is_none());
+        assert_eq!(super::norm_from_squares(longer, top), top * 1024.);
     }
 
     #[test]

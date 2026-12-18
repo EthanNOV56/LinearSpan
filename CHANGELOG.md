@@ -4,6 +4,10 @@
 
 ### Numerical behavior
 
+- `l2_norm` and `frobenius_norm` round directly from the original
+  squares at [extreme scales](docs/developer/architecture/numerics.md#rounding-norms-at-extreme-scales).
+  This preserves subnormal lengths and distinguishes a finite maximum
+  from a norm that rounds to infinity.
 - Equilibrated LU and Cholesky preserve a separate exponent for each
   component when triangular solves risk losing range. This also protects
   inverse entries that become representable only after unscaling.
@@ -30,7 +34,6 @@
   cancellation before rounding. Diagonal Lyapunov and Sylvester equations
   retain small denominators. Woodbury updates protect small inverse rows
   and columns from subtraction loss.
-
 - Weighted MGS accounts for positive and zero weights when scaling extreme
   inputs. A representable direction can survive even if the largest entry
   belongs to a zero-weight observation. Large multi-column bases keep
@@ -117,7 +120,6 @@
 - The Python oracle stream includes analytic roots, small inverse entries,
   diagonal Sylvester equations and extreme-scale matrix products. The
   benchmark comparator checks repeated runs against a workload manifest.
-
 - AVX2 Gram kernels for contiguous observations use four-lane dot products
   and fixed reduction partitions. Changing the worker count preserves bits.
 - `just bench --scipy` separates input rounding and solver error on Filip.

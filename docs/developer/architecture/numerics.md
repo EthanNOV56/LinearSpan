@@ -28,9 +28,8 @@ remainder. The distance to the nearer rounding boundary is at least
 half the smaller adjacent spacing of $q$ minus $|e|$. The implementation
 accepts $q$ only when this distance exceeds $8(d\,2^{-52})^2q$.
 That covers the uncertainty of both orders. A possible tie replays the
-serial calculation. The existing power-of-two scaling and overflow
-boundary checks handle extreme inputs separately. This preserves the
-serial result without claiming correct rounding of the exact real norm.
+serial calculation. This preserves the serial result at ordinary scales.
+Rounding the individual squares can still change the last bit of the norm.
 
 For 8 to 64 inputs a simpler proof sometimes applies. Suppose every
 nonzero magnitude is an integer below $2^{23}$ times the same power of
@@ -40,6 +39,35 @@ is less than $64 \cdot 2^{46}=2^{52}$. All partial sums are exact in
 any order. The kernel verifies this using conservative bounds on the
 biased exponents and a count of common trailing significand zeros.
 It keeps the original reduction when the bounds are inconclusive.
+
+## Rounding norms at extreme scales
+
+When the largest magnitude is at most $2^{-450}$ or at least $2^{450}$,
+`l2_norm` and `frobenius_norm` decide which way to round the square
+root using integer comparisons. In units of $\mu=2^{-1074}$, compare
+$(h,2^{15})$ with $(h,2^{15},1)$ for $h=2^{30}$. The squared midpoint
+$(h+1/2)^2=h^2+h+1/4$ lies strictly between the two squared lengths.
+The results must differ by $\mu$. Rounding the sum to binary64 before
+taking the square root can lose that last unit.
+
+Let $U$ be the spacing at the largest input magnitude. For up to $2^{20}$
+entries the [integer kernel](../../../crates/linearspan-core/src/exact.rs)
+can sum $s=\sum_i \lfloor (x_i/U)^2\rfloor$ in 128 bits. The exact
+squared length in these units lies in $[s,s+n)$. If all entries are
+multiples of $U$, it equals $s$. The kernel checks the approximate root
+by squaring its integer part. It accepts a rounded result only when the
+bounds decide which side of the squared midpoint contains the true sum,
+or when an exact tie can be rounded to even.
+
+For ambiguous intervals or longer inputs, form the exact integer
+$S=\sum_i (x_i/\mu)^2$. Every term is below $2^{4196}$ and 67 words
+of 64 bits suffice even for $2^{64}$ terms. For nonzero $S$ the output
+spacing is $2^k\mu$, where $k=\max(0,\lfloor(\log_2 S)/2\rfloor-52)$.
+Put $q=\lfloor S/2^{2k}\rfloor$ and $r=\lfloor\sqrt q\rfloor$.
+Comparing $q-r^2$ with $r$ decides rounding unless they are equal.
+In that case compare the discarded fraction to $1/4$ and break exact
+ties using the parity of $r$. The same comparison handles the overflow
+threshold `f64::MAX` plus $2^{970}$.
 
 ## QR and the distance to a column space
 
