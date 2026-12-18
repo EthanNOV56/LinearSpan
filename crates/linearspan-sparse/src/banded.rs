@@ -1,9 +1,28 @@
 //! Symmetric positive definite (SPD) banded Cholesky factorization, linear solver,
 //! and Takahashi (1973) exact `O(n b^2)` banded inverse trace `tr(A^{-1} B)`.
 
+use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result, Workspace};
 
-use crate::{neumaier_add, validate_finite_slice};
+use crate::equilibration::{
+    SymmetricScale, checked_scale, checked_solution, needs_scaling, positive_minor,
+    second_cholesky_diagonal,
+};
+
+use crate::{filled_vec, neumaier_add, validate_finite_slice};
+
+// A zero result can be exact cancellation, but a nonzero product that
+// vanishes on an initially empty slot is always a range failure.
+#[inline]
+fn band_update(a: f64, b: f64, c: f64) -> Result<f64> {
+    let value = a.mul_add(b, c);
+    if value == 0.0 && c == 0.0 && a != 0.0 && b != 0.0 {
+        return Err(Error::NumericalInstability {
+            detail: "banded update underflowed".to_owned(),
+        });
+    }
+    Ok(value)
+}
 
 /// Validate lower-band slice shapes and finiteness for a symmetric `n x n` banded matrix.
 ///
@@ -78,7 +97,8 @@ fn validate_lower_bands(
 pub struct BandedCholesky {
     n: usize,
     bandwidth: usize,
-    /// Column-major lower band storage: entry `L[j + k, j]` lives at `j * (bandwidth + 1) + k`
+    scale: SymmetricScale,
+    /// Internally L factors C = D A D. Column-major lower band storage: entry `L[j + k, j]` lives at `j * (bandwidth + 1) + k`
     /// for `0 <= j < n` and `0 <= k <= min(bandwidth, n - 1 - j)`.
     l_data: Vec<f64>,
 }
@@ -99,7 +119,7 @@ impl BandedCholesky {
     /// - [`Error::DimensionMismatch`] if any subdiagonal band has length other than `n - k` or `n`,
     /// - [`Error::NonFiniteInput`] if any active entry of `lower_bands` is `NaN` or infinite,
     /// - [`Error::NotPositiveDefinite`] if a non-positive pivot is encountered, or
-    /// - [`Error::NumericalInstability`] if intermediate scaling produces non-finite entries.
+    /// - [`Error::NumericalInstability`] if a transformed entry loses bits or a factor is out of range.
     pub fn factor(lower_bands: &[&[f64]]) -> Result<Self> {
         let (n, bandwidth) = validate_lower_bands(lower_bands, None, "lower_bands")?;
         let stride = bandwidth + 1;
@@ -107,13 +127,23 @@ impl BandedCholesky {
             detail: format!("banded Cholesky storage {n}x{stride} overflows usize"),
         })?;
 
-        let mut l_data = vec![0.0_f64; total_len];
+        let diagonal = lower_bands[0];
+        let scale = if needs_scaling(diagonal) {
+            SymmetricScale::from_diagonal(n, |i| diagonal[i])?
+        } else {
+            SymmetricScale::default()
+        };
+        let mut l_data = filled_vec(total_len, 0.0_f64)?;
         for (k, band) in lower_bands.iter().enumerate() {
             let active_len = n - k;
             if let Some(active) = band.get(..active_len) {
                 for (j, &val) in active.iter().enumerate() {
                     if let Some(slot) = l_data.get_mut(j * stride + k) {
-                        *slot = val;
+                        *slot = if scale.is_active() {
+                            scale.entry(j + k, j, val)?
+                        } else {
+                            val
+                        };
                     }
                 }
             }
@@ -128,14 +158,43 @@ impl BandedCholesky {
                 .ok_or_else(|| Error::InvalidInput {
                     detail: "banded factor diagonal index out of bounds".to_owned(),
                 })?;
-            if !diag.is_finite() || diag <= 0.0 {
-                return Err(Error::NotPositiveDefinite {
+            let original = if scale.is_active() {
+                scale.entry(j, j, diagonal[j])?
+            } else {
+                diagonal[j]
+            };
+            let delicate = diag <= (bandwidth.max(4) as f64 * f64::EPSILON) * original;
+            let l_jj = if n == 2 && j == 1 && bandwidth == 1 && delicate {
+                // A single elimination admits an exact determinant sign test
+                // even when the rounded Schur complement is zero or negative.
+                second_cholesky_diagonal(
+                    scale.entry(0, 0, diagonal[0])?,
+                    original,
+                    scale.entry(1, 0, lower_bands[1][0])?,
+                )
+                .ok_or(Error::NotPositiveDefinite {
                     pivot_index: j,
-                    pivot_value: diag,
-                });
-            }
-
-            let l_jj = diag.sqrt();
+                    pivot_value: diag.min(0.0),
+                })?
+            } else {
+                if !diag.is_finite() || diag <= 0.0 {
+                    return Err(Error::NotPositiveDefinite {
+                        pivot_index: j,
+                        pivot_value: diag,
+                    });
+                }
+                // Rounding can make a nonpositive principal minor appear positive.
+                if delicate
+                    && (j.saturating_sub(bandwidth)..j)
+                        .any(|i| !positive_minor(diagonal[i], diagonal[j], lower_bands[j - i][i]))
+                {
+                    return Err(Error::NotPositiveDefinite {
+                        pivot_index: j,
+                        pivot_value: 0.0,
+                    });
+                }
+                diag.sqrt()
+            };
             let inv_l_jj = 1.0 / l_jj;
             if !l_jj.is_finite() || !inv_l_jj.is_finite() {
                 return Err(Error::NumericalInstability {
@@ -155,12 +214,19 @@ impl BandedCholesky {
 
             // Scale subdiagonal entries of column j by 1 / L[j, j].
             if let Some(sub_j) = l_data.get_mut((col_j_base + 1)..=(col_j_base + k_max)) {
-                for val in sub_j.iter_mut() {
+                for (offset, val) in sub_j.iter_mut().enumerate() {
+                    let before = *val;
                     *val *= inv_l_jj;
-                    if !val.is_finite() {
+                    if !val.is_finite() || (*val == 0.0 && before != 0.0) {
                         return Err(Error::NumericalInstability {
-                            detail: format!("banded Cholesky subdiagonal overflowed at column {j}"),
+                            detail: format!(
+                                "banded Cholesky subdiagonal out of range at column {j}"
+                            ),
                         });
+                    }
+                    if scale.is_active() {
+                        // factor_entry is infallible, so validate its unscaled output here.
+                        checked_solution(*val, -scale.exp(j + 1 + offset))?;
                     }
                 }
             }
@@ -190,7 +256,7 @@ impl BandedCholesky {
                     right.get_mut(dst_start..(dst_start + update_len)),
                 ) {
                     for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                        *d = neg_l_cj.mul_add(s, *d);
+                        *d = band_update(neg_l_cj, s, *d)?;
                     }
                 }
             }
@@ -200,6 +266,7 @@ impl BandedCholesky {
             n,
             bandwidth,
             l_data,
+            scale,
         })
     }
 
@@ -228,10 +295,12 @@ impl BandedCholesky {
         if k > self.bandwidth {
             return 0.0;
         }
-        self.l_data
+        let entry = self
+            .l_data
             .get(col * (self.bandwidth + 1) + k)
             .copied()
-            .unwrap_or(0.0)
+            .unwrap_or(0.0);
+        scale_by_pow2_exp(entry, -self.scale.exp(row))
     }
 
     /// Solve `A x = L L^T x = b` into a pre-allocated output slice `out`.
@@ -243,7 +312,7 @@ impl BandedCholesky {
     /// Returns:
     /// - [`Error::DimensionMismatch`] if `b.len() != self.dim()` or `out.len() != self.dim()`,
     /// - [`Error::NonFiniteInput`] if `b` contains `NaN` or infinite values, or
-    /// - [`Error::NumericalInstability`] if triangular substitution produces non-finite values.
+    /// - [`Error::NumericalInstability`] if scaling loses input bits or substitution goes out of range.
     pub fn solve_into(&self, b: &[f64], out: &mut [f64]) -> Result<()> {
         if b.len() != self.n {
             return Err(Error::DimensionMismatch {
@@ -261,7 +330,21 @@ impl BandedCholesky {
         }
         validate_finite_slice(b, "b")?;
 
-        out.copy_from_slice(b);
+        // Scale even for ordinary A if *any* RHS component is extreme.
+        // The common shift must preserve the lowest bit of every nonzero.
+        let shift = if self.scale.is_active() || needs_scaling(b) {
+            self.scale.rhs_shift(b)?
+        } else {
+            0
+        };
+        let scaled = self.scale.is_active() || shift != 0;
+        if scaled {
+            for (i, (&v, dst)) in b.iter().zip(out.iter_mut()).enumerate() {
+                *dst = checked_scale(v, self.scale.exp(i) + shift)?;
+            }
+        } else {
+            out.copy_from_slice(b);
+        }
         let stride = self.bandwidth + 1;
 
         // Forward substitution: solve L y = b (column-oriented, contiguous AXPY).
@@ -277,10 +360,10 @@ impl BandedCholesky {
             let yj = out.get(j).copied().ok_or_else(|| Error::InvalidInput {
                 detail: "banded solve index out of bounds".to_owned(),
             })? / l_jj;
-            if !yj.is_finite() {
+            if !yj.is_finite() || (yj == 0.0 && out[j] != 0.0) {
                 return Err(Error::NumericalInstability {
                     detail: format!(
-                        "banded Cholesky forward substitution became non-finite at index {j}"
+                        "banded Cholesky forward substitution out of range at index {j}"
                     ),
                 });
             }
@@ -295,7 +378,7 @@ impl BandedCholesky {
                     out.get_mut((j + 1)..=(j + k_max)),
                 ) {
                     for (o, &l_val) in dst.iter_mut().zip(l_sub.iter()) {
-                        *o = neg_yj.mul_add(l_val, *o);
+                        *o = band_update(neg_yj, l_val, *o)?;
                     }
                 }
             }
@@ -315,7 +398,7 @@ impl BandedCholesky {
                 )
             {
                 for (&l_val, &x_val) in l_sub.iter().zip(x_tail.iter()) {
-                    sum = (-l_val).mul_add(x_val, sum);
+                    sum = band_update(-l_val, x_val, sum)?;
                 }
             }
             let l_jj = self
@@ -326,11 +409,9 @@ impl BandedCholesky {
                     detail: "banded factor diagonal index out of bounds".to_owned(),
                 })?;
             let xj = sum / l_jj;
-            if !xj.is_finite() {
+            if !xj.is_finite() || (xj == 0.0 && sum != 0.0) {
                 return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "banded Cholesky back-substitution became non-finite at index {j}"
-                    ),
+                    detail: format!("banded Cholesky back-substitution out of range at index {j}"),
                 });
             }
             if let Some(slot) = out.get_mut(j) {
@@ -338,6 +419,11 @@ impl BandedCholesky {
             }
         }
 
+        if scaled {
+            for (i, v) in out.iter_mut().enumerate() {
+                *v = checked_solution(*v, self.scale.exp(i) - shift)?;
+            }
+        }
         Ok(())
     }
 
@@ -347,7 +433,7 @@ impl BandedCholesky {
     ///
     /// Propagates all validation and numerical errors from [`BandedCholesky::solve_into`].
     pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
-        let mut out = vec![0.0_f64; self.n];
+        let mut out = filled_vec(self.n, 0.0_f64)?;
         self.solve_into(b, &mut out)?;
         Ok(out)
     }
@@ -363,7 +449,7 @@ impl BandedCholesky {
                 neumaier_add(&mut sum, &mut comp, l_jj.ln());
             }
         }
-        2.0 * (sum + comp)
+        2.0 * (sum + comp) + self.scale.log_det_correction()
     }
 }
 
@@ -391,6 +477,25 @@ pub fn solve_banded_spd(lower_bands: &[&[f64]], b: &[f64]) -> Result<Vec<f64>> {
     factor.solve(b)
 }
 
+// Compute Z[i,j] * (D B D)[i,j] with both binary shifts applied together.
+// B need not be SPD. In particular D B D itself can exceed the f64 range
+// even though its product with Z is finite. Never materialize it separately.
+fn trace_term(z: f64, b: f64, shift: i32) -> Result<f64> {
+    if z == 0.0 || b == 0.0 {
+        return Ok(0.0);
+    }
+    let product = z * b;
+    if product.is_normal() {
+        return checked_solution(product, shift);
+    }
+    let ez = pow2_exponent(z);
+    let eb = pow2_exponent(b);
+    checked_solution(
+        scale_by_pow2_exp(z, -ez) * scale_by_pow2_exp(b, -eb),
+        shift + ez + eb,
+    )
+}
+
 /// Compute the exact trace `tr(A^{-1} B)` for an SPD banded matrix `A = L L^T` and a
 /// symmetric banded matrix `B` via the Takahashi (1973) banded inverse recursion without
 /// forming the dense inverse `A^{-1}`.
@@ -409,7 +514,7 @@ pub fn solve_banded_spd(lower_bands: &[&[f64]], b: &[f64]) -> Result<Vec<f64>> {
 /// - [`Error::DimensionMismatch`] if `b_lower_bands` dimensions do not match `factor.dim()`,
 /// - [`Error::NonFiniteInput`] if any active entry of `b_lower_bands` is `NaN` or infinite,
 /// - [`Error::AllocationFailed`] if scratch storage cannot be allocated, or
-/// - [`Error::NumericalInstability`] if the Takahashi recursion produces non-finite values.
+/// - [`Error::NumericalInstability`] if a recursion entry or trace term is out of range.
 pub fn banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]) -> Result<f64> {
     banded_spd_trace_ainv_b_with_workspace(factor, b_lower_bands, &mut Workspace::new())
 }
@@ -443,7 +548,7 @@ pub fn banded_spd_trace_ainv_b_with_workspace(
             detail: format!("Takahashi rolling buffer {window}x{window} overflows usize"),
         })?;
 
-    // Rolling window of Z = A^{-1} lower-band columns:
+    // Rolling window of Z = C^{-1} lower-band columns:
     // active column `c` in `[j, min(j + b_eff, n - 1)]` maps to `slot = c % window`,
     // storing `Z[c + d, c]` at `z_ring[slot * window + d]` for `0 <= d <= b_eff`.
     // Both bandwidths are < n, so window <= n. All offsets are below window².
@@ -482,13 +587,13 @@ pub fn banded_spd_trace_ainv_b_with_workspace(
                     ((j + m) % window) * window + (k - m)
                 };
                 let z_mk = z_ring[z_idx];
-                acc = l_mj.mul_add(z_mk, acc);
+                acc = band_update(l_mj, z_mk, acc)?;
             }
             let z_jk = -acc * inv_l_jj;
-            if !z_jk.is_finite() {
+            if !z_jk.is_finite() || (z_jk == 0.0 && acc != 0.0) {
                 return Err(Error::NumericalInstability {
                     detail: format!(
-                        "Takahashi recursion produced non-finite entry Z[{}, {j}]",
+                        "Takahashi recursion produced out-of-range entry Z[{}, {j}]",
                         j + k
                     ),
                 });
@@ -502,7 +607,7 @@ pub fn banded_spd_trace_ainv_b_with_workspace(
         for m in 1..=k_max_l {
             let l_mj = factor.l_data[base_l + m];
             let z_mj = z_ring[row_j_offset + m];
-            diag_acc = l_mj.mul_add(z_mj, diag_acc);
+            diag_acc = band_update(l_mj, z_mj, diag_acc)?;
         }
         let z_jj = (inv_l_jj - diag_acc) * inv_l_jj;
         if !z_jj.is_finite() {
@@ -513,10 +618,16 @@ pub fn banded_spd_trace_ainv_b_with_workspace(
         z_ring[row_j_offset] = z_jj;
 
         // For each validated band k, j < n - k. Count symmetric off-diagonals twice.
-        neumaier_add(&mut trace_sum, &mut trace_comp, z_jj * b_lower_bands[0][j]);
+        let ej = factor.scale.exp(j);
+        let diagonal = trace_term(z_jj, b_lower_bands[0][j], 2 * ej)?;
+        neumaier_add(&mut trace_sum, &mut trace_comp, diagonal);
         let k_max_b = b_b.min(n - 1 - j);
         for k in 1..=k_max_b {
-            let term = 2.0 * z_ring[row_j_offset + k] * b_lower_bands[k][j];
+            let term = trace_term(
+                z_ring[row_j_offset + k],
+                b_lower_bands[k][j],
+                1 + ej + factor.scale.exp(j + k),
+            )?;
             neumaier_add(&mut trace_sum, &mut trace_comp, term);
         }
     }
@@ -953,5 +1064,86 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn ordinary_factor_handles_extreme_rhs_components() {
+        let beta = 7.0 * 2.0_f64.powi(1021);
+        let f = BandedCholesky::factor(&[&[4., 5.], &[-2.]]).unwrap();
+        assert!(!f.scale.is_active());
+        assert_eq!(
+            f.solve(&[beta, beta]).unwrap(),
+            [beta / 16. * 7., beta / 16. * 6.]
+        );
+        let q = f64::from_bits(1);
+        for bands in [&[4.][..], &[4., 1.][..]] {
+            let f = BandedCholesky::factor(&[bands]).unwrap();
+            assert!(matches!(
+                f.solve(&[q, 1.][..bands.len()]),
+                Err(Error::NumericalInstability { .. })
+            ));
+        }
+        let weak = BandedCholesky::factor(&[&[1., 1.], &[q]]).unwrap();
+        assert!(matches!(
+            weak.solve(&[0.25, 0.]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let tiny = BandedCholesky::factor(&[&[q]]).unwrap();
+        assert_eq!(tiny.solve(&[q]).unwrap(), [1.]);
+        assert_eq!(banded_spd_trace_ainv_b(&tiny, &[&[q]]).unwrap(), 1.);
+        assert!(matches!(
+            banded_spd_trace_ainv_b(&tiny, &[&[1.]]),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
+    fn binary_congruence_recovers_factor_solution_and_indefinite_trace() {
+        // A = S [[4,-2],[-2,5]] S and B = S [[1,3],[3,-1]] S.
+        for (i, j) in [(400, -400), (-400, 400), (400, 400), (-400, -400)] {
+            let (u, v) = (2.0_f64.powi(i), 2.0_f64.powi(j));
+            for padded in [false, true] {
+                let width = if padded { 2 } else { 1 };
+                let a = [4. * u * u, 5. * v * v];
+                let sub = [-2. * u * v, f64::NAN];
+                let f = BandedCholesky::factor(&[&a, &sub[..width]]).unwrap();
+                assert_eq!(f.factor_entry(0, 0), 2. * u);
+                assert_eq!(f.factor_entry(1, 0), -v);
+                assert_eq!(f.factor_entry(1, 1), 2. * v);
+                assert_eq!(f.solve(&[u, v]).unwrap(), [(7. / 16.) / u, (6. / 16.) / v]);
+                let expected = f64::from(4 + 2 * (i + j)) * core::f64::consts::LN_2;
+                assert!((f.log_det() - expected).abs() < 5e-13);
+                let trace = banded_spd_trace_ainv_b(
+                    &f,
+                    &[&[u * u, -v * v], &[3. * u * v, f64::NAN][..width]],
+                )
+                .unwrap();
+                assert_eq!(trace, 13. / 16.);
+            }
+        }
+    }
+
+    #[test]
+    fn delicate_second_pivot_uses_exact_minor_sign() {
+        let eps = f64::EPSILON;
+        let x = 1. + eps;
+        let y = 1. + 2.0_f64.powi(-25) + 2. * eps;
+        let z = 1. + 2.0_f64.powi(-26) + eps;
+        for e in [-800, 0, 800] {
+            let s = 2.0_f64.powi(e);
+            let f = BandedCholesky::factor(&[&[x * s, y / s], &[z]]).unwrap();
+            assert!((f.factor_entry(1, 1) * s.sqrt() / eps - 1.).abs() <= 2. * eps);
+            for n in [2, 3] {
+                let d = 2. * s;
+                assert!(matches!(
+                    BandedCholesky::factor(&[&[d; 3][..n], &[d, 0.][..n - 1]]),
+                    Err(Error::NotPositiveDefinite { pivot_index: 1, .. })
+                ));
+            }
+            assert!(matches!(
+                BandedCholesky::factor(&[&[s, (1. + 2. * eps) / s], &[x]]),
+                Err(Error::NotPositiveDefinite { .. })
+            ));
+        }
     }
 }

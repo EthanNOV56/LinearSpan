@@ -1,4 +1,4 @@
-//! Up-looking simplicial sparse Cholesky factorization ($P A P^\top = L L^\top$) with
+//! Up-looking simplicial sparse Cholesky factorization ($P D A D P^\top = L L^\top$) with
 //! Approximate Minimum Degree (AMD) fill-reducing ordering and exact power-of-two scaling.
 //!
 //! # Triangle Convention
@@ -12,19 +12,20 @@
 //! - If only the diagonal and upper triangle are stored, the solver factors a diagonal
 //!   matrix. A missing or nonpositive diagonal entry yields [`Error::NotPositiveDefinite`].
 
-use linearspan_core::{Error, Result, exact_pow2_scale};
+use crate::equilibration::{
+    SCALE_EXP_THRESHOLD, SymmetricScale, checked_solution, needs_scaling, positive_minor,
+    second_cholesky_diagonal,
+};
+use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
+use linearspan_core::{Error, Result};
 
 use crate::amd::{NONE, PatternMode, symbolic_analysis};
 use crate::csc::{CscMat, CscView};
 use crate::{filled_vec, neumaier_add, validate_finite_slice};
 
-/// Exponent threshold ($|e| > 400$, roughly $10^{\pm 120}$) beyond which exact power-of-two
-/// scaling ($2^{-e}$) is activated to prevent intermediate overflow and subnormal underflow
-/// while introducing 0 ULP mantissa rounding.
-const SCALE_EXP_THRESHOLD: i32 = 400;
-
-/// Reusable up-looking simplicial sparse Cholesky factorization $P A P^\top = L L^\top$.
+/// Reusable up-looking simplicial sparse Cholesky factorization $P D A D P^\top = L L^\top$.
 ///
+/// Here $D$ is a diagonal power-of-two equilibration (identity for ordinary scales).
 /// Each column `j` of the lower-triangular CSC factor $L$ stores its strictly positive
 /// diagonal entry $(j, L_{j, j})$ first at `l_col_ptr[j]`, followed by strictly increasing
 /// off-diagonal row indices $r > j$.
@@ -43,7 +44,7 @@ pub struct SparseCholesky {
     // Column boundaries of exact supernodes, split into panels of at most four columns.
     panels: Vec<usize>,
     fused: bool,
-    scale_exp: i32,
+    scale: SymmetricScale,
     log_det: f64,
 }
 
@@ -89,10 +90,16 @@ impl<const W: usize> Panel<'_, W> {
     }
 
     #[inline(always)]
-    fn forward<const FUSED: bool>(&self, x: &mut [f64], j: usize) -> [f64; W] {
+    fn forward<const FUSED: bool>(&self, x: &mut [f64], j: usize) -> Result<[f64; W]> {
         let mut y = std::array::from_fn(|k| x[j + k]);
         for k in 0..W {
-            y[k] /= self.cols[k][0];
+            let quotient = y[k] / self.cols[k][0];
+            if FUSED && quotient == 0.0 && y[k] != 0.0 {
+                return Err(Error::NumericalInstability {
+                    detail: "sparse triangular division underflowed".to_owned(),
+                });
+            }
+            y[k] = quotient;
             for m in k + 1..W {
                 y[m] = subtract_product::<FUSED>(y[m], self.cols[k][m - k], y[k]);
             }
@@ -104,11 +111,11 @@ impl<const W: usize> Panel<'_, W> {
             }
             x[row] = acc;
         });
-        y
+        Ok(y)
     }
 
     #[inline(always)]
-    fn backward<const FUSED: bool>(&self, x: &mut [f64], j: usize) {
+    fn backward<const FUSED: bool>(&self, x: &mut [f64], j: usize) -> Result<()> {
         // Gather once per shared row and accumulate W independent dot products
         // before solving the transposed diagonal block.
         let mut y: [f64; W] = std::array::from_fn(|k| x[j + k]);
@@ -121,9 +128,16 @@ impl<const W: usize> Panel<'_, W> {
             for m in k + 1..W {
                 y[k] = subtract_product::<FUSED>(y[k], self.cols[k][m - k], y[m]);
             }
-            y[k] /= self.cols[k][0];
+            let quotient = y[k] / self.cols[k][0];
+            if FUSED && quotient == 0.0 && y[k] != 0.0 {
+                return Err(Error::NumericalInstability {
+                    detail: "sparse triangular division underflowed".to_owned(),
+                });
+            }
+            y[k] = quotient;
             x[j + k] = y[k];
         }
+        Ok(())
     }
 }
 
@@ -148,7 +162,7 @@ impl SparseCholesky {
         x: &mut [f64],
         d: &mut f64,
     ) -> Result<()> {
-        let solved = self.panel::<W>(j, col_write[j]).forward::<FUSED>(x, j);
+        let solved = self.panel::<W>(j, col_write[j]).forward::<FUSED>(x, j)?;
         for (offset, l_kj) in solved.into_iter().enumerate() {
             let col = j + offset;
             if !l_kj.is_finite() {
@@ -168,7 +182,7 @@ impl SparseCholesky {
         Ok(())
     }
 
-    /// Factorize a symmetric positive definite owned [`CscMat`] as $P A P^\top = L L^\top$.
+    /// Factorize a symmetric positive definite owned [`CscMat`] as $P D A D P^\top = L L^\top$.
     ///
     /// Only the lower triangle (`row >= col`) of `a` is accessed, so both full symmetric
     /// and lower-triangular CSC representations are accepted identically.
@@ -181,7 +195,7 @@ impl SparseCholesky {
         Self::factor_view(a.as_view())
     }
 
-    /// Factorize a symmetric positive definite [`CscView`] as $P A P^\top = L L^\top$.
+    /// Factorize a symmetric positive definite [`CscView`] as $P D A D P^\top = L L^\top$.
     ///
     /// Only the lower triangle (`row >= col`) of `a` is accessed, so both full symmetric
     /// and lower-triangular CSC representations produce identical factorizations.
@@ -216,7 +230,7 @@ impl SparseCholesky {
                 l_values: Vec::new(),
                 panels: Vec::new(),
                 fused: false,
-                scale_exp: 0,
+                scale: SymmetricScale::default(),
                 log_det: 0.0,
             });
         }
@@ -225,40 +239,24 @@ impl SparseCholesky {
         let row_idx = a.row_idx();
         let values = a.values();
 
-        // Upfront diagonal positivity scan and lower-triangle magnitude scan (`row >= col`).
-        let mut max_abs = 0.0_f64;
+        // SPD bounds each off-diagonal magnitude by the geometric mean
+        // of its two diagonals, so only the latter determine the scale.
+        let diagonal = |col| a.get_or_zero(col, col);
+        let mut extreme = false;
         for col in 0..n {
-            let start = col_ptr[col];
-            let end = col_ptr[col + 1];
-            let rows = &row_idx[start..end];
-            let vals = &values[start..end];
-
-            let lower_offset = rows.partition_point(|&r| r < col);
-            let diag = if lower_offset < rows.len() && rows[lower_offset] == col {
-                vals[lower_offset]
-            } else {
-                0.0
-            };
+            let diag = diagonal(col);
             if !diag.is_finite() || diag <= 0.0 {
                 return Err(Error::NotPositiveDefinite {
                     pivot_index: col,
                     pivot_value: diag,
                 });
             }
-
-            for &v in &vals[lower_offset..] {
-                let av = v.abs();
-                if av > max_abs {
-                    max_abs = av;
-                }
-            }
+            extreme |= pow2_exponent(diag).abs() > SCALE_EXP_THRESHOLD;
         }
-
-        let raw_exp = pow2_exponent(max_abs);
-        let scale_exp = if raw_exp.abs() > SCALE_EXP_THRESHOLD {
-            raw_exp
+        let scale = if extreme {
+            SymmetricScale::from_diagonal(n, diagonal)?
         } else {
-            0
+            SymmetricScale::default()
         };
 
         // 1. AMD fill-reducing ordering + postordered etree + exact column counts
@@ -271,9 +269,9 @@ impl SparseCholesky {
         let lnz = l_col_ptr[n];
 
         // 2. Scatter lower triangle (`row >= col`) of `A` into upper triangle + diagonal
-        //    (`i <= k`) of permuted `C = P \tilde{A} P^T`, scaling by exact `2^{-scale_exp}`.
+        //    (`i <= k`) of permuted `C = P D A D P^T`.
         let (c_col_ptr, c_row_idx, c_values) =
-            build_permuted_upper_csc(n, col_ptr, row_idx, values, &inv_perm, -scale_exp);
+            build_permuted_upper_csc(n, col_ptr, row_idx, values, &inv_perm, &scale)?;
 
         // 3. Up-looking simplicial numeric Cholesky (`cs_chol` via `ereach` topological reach).
         // If j+1 is the parent, its column contains every off-diagonal row
@@ -298,7 +296,7 @@ impl SparseCholesky {
             l_values: filled_vec(lnz, 0.0)?,
             panels: Vec::new(),
             fused: false,
-            scale_exp,
+            scale,
             log_det: 0.0,
         };
 
@@ -310,7 +308,7 @@ impl SparseCholesky {
         let mut sum_ln_diag = 0.0_f64;
         let mut comp_ln_diag = 0.0_f64;
 
-        let roundoff = scale_by_pow2(max_abs, -scale_exp) * (n as f64 * f64::EPSILON);
+        let relative_roundoff = n.max(4) as f64 * f64::EPSILON;
         let mut k = 0;
         while k < n {
             let tag = k + 1;
@@ -346,6 +344,8 @@ impl SparseCholesky {
             // Up-looking sparse triangular solve `L_{0..k, 0..k} l_k = C_{0..k, k}`.
             // Other branches can enter a supernode partway through, so only
             // combine consecutive columns in this row's topological reach.
+            let diagonal_k = d;
+            let roundoff = relative_roundoff * diagonal_k;
             let mut reach = &reach_stack[top..];
             while let Some(&j) = reach.first() {
                 let width = usize::from(widths[j]).min(reach.len());
@@ -400,20 +400,58 @@ impl SparseCholesky {
                     detail: format!("Cholesky pivot overflowed or became NaN at step {k}"),
                 });
             }
-            if d <= 0.0 {
-                let unscaled = scale_by_pow2(d, scale_exp);
-                let reported = if unscaled.is_finite() && (unscaled < 0.0 || d == 0.0) {
-                    unscaled
-                } else {
-                    d
-                };
-                return Err(Error::NotPositiveDefinite {
-                    pivot_index: k,
-                    pivot_value: reported,
-                });
-            }
+            let l_kk = if n == 2 && k == 1 && d <= roundoff {
+                // The Schur complement can be smaller than the rounding
+                // error in L[1,0]. Recover it from the original C entries.
+                let mut off_diag = 0.0;
+                for pos in c_col_ptr[1]..c_col_ptr[2] {
+                    if c_row_idx[pos] == 0 {
+                        off_diag = c_values[pos];
+                    }
+                }
+                second_cholesky_diagonal(c_values[0], diagonal_k, off_diag).ok_or(
+                    Error::NotPositiveDefinite {
+                        pivot_index: k,
+                        pivot_value: d.min(0.0),
+                    },
+                )?
+            } else {
+                if d <= 0.0 {
+                    let unscaled = scale_by_pow2_exp(d, -2 * chol.scale.exp(chol.perm[k]));
+                    let reported = if unscaled.is_finite() && (unscaled < 0.0 || d == 0.0) {
+                        unscaled
+                    } else {
+                        d
+                    };
+                    return Err(Error::NotPositiveDefinite {
+                        pivot_index: k,
+                        pivot_value: reported,
+                    });
+                }
 
-            let l_kk = d.sqrt();
+                // sqrt followed by division can turn a singular 2x2 block
+                // into a tiny positive pivot. Check the original lower triangle
+                // only for edges to earlier columns in the elimination order.
+                if d <= roundoff {
+                    let i = chol.perm[k];
+                    for &prev in &c_row_idx[c_col_ptr[k]..c_col_ptr[k + 1]] {
+                        let j = chol.perm[prev];
+                        if i != j
+                            && !positive_minor(
+                                diagonal(i),
+                                diagonal(j),
+                                a.get_or_zero(i.max(j), i.min(j)),
+                            )
+                        {
+                            return Err(Error::NotPositiveDefinite {
+                                pivot_index: k,
+                                pivot_value: 0.0,
+                            });
+                        }
+                    }
+                }
+                d.sqrt()
+            };
             neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
 
             // Diagonal entry `(k, l_kk)` is stored first in column `k`.
@@ -446,7 +484,7 @@ impl SparseCholesky {
         }
         col_write.push(n);
         chol.panels = col_write;
-        let scale_log_shift = ((n as f64) * (scale_exp as f64)) * core::f64::consts::LN_2;
+        let scale_log_shift = chol.scale.log_det_correction();
         chol.log_det = 2.0 * (sum_ln_diag + comp_ln_diag) + scale_log_shift;
         Ok(chol)
     }
@@ -471,7 +509,7 @@ impl SparseCholesky {
         Ok(x)
     }
 
-    /// Solve $A x = b$ via $x = P^\top L^{-\top} L^{-1} P b$ into `x` using caller-supplied
+    /// Solve $A x = b$ via $x = D P^\top L^{-\top} L^{-1} P D b$ into `x` using caller-supplied
     /// scratch slice `work` (length `>= self.len()`), performing **strictly zero heap allocations**.
     ///
     /// `x` is left completely unmodified if any validation, numerical overflow, or
@@ -483,8 +521,8 @@ impl SparseCholesky {
     /// - [`Error::DimensionMismatch`] if `b.len() != self.len()`, `x.len() != self.len()`,
     ///   or `work.len() < self.len()`,
     /// - [`Error::NonFiniteInput`] if `b` contains `NaN` or infinite values, or
-    /// - [`Error::NumericalInstability`] if the solution overflows to a non-finite value or
-    ///   underflows completely to `0.0` for a nonzero right-hand side.
+    /// - [`Error::NumericalInstability`] on irreversible input scaling, overflow
+    ///   or loss of a nonzero solution component on restoration.
     pub fn solve_into(&self, b: &[f64], x: &mut [f64], work: &mut [f64]) -> Result<()> {
         let n = self.n;
         if b.len() != n {
@@ -509,33 +547,33 @@ impl SparseCholesky {
             });
         }
 
-        let b_scale = magnitude_scale(b);
-        if !b_scale.is_finite() {
-            // Only the error path needs the first offending index.
+        let extreme_rhs = needs_scaling(b);
+        if extreme_rhs {
             validate_finite_slice(b, "b")?;
         }
-
-        if b_scale == 0.0 {
+        if b.iter().all(|&v| v == 0.0) {
             x.fill(0.0);
             return Ok(());
         }
-
-        let b_raw_exp = pow2_exponent(b_scale);
-        let use_scaling = self.scale_exp != 0 || b_raw_exp.abs() > SCALE_EXP_THRESHOLD;
-        let b_exp = if use_scaling { b_raw_exp } else { 0 };
+        let use_scaling = self.scale.is_active() || extreme_rhs;
+        let shift = if use_scaling {
+            self.scale.rhs_shift(b)?
+        } else {
+            0
+        };
 
         let w = &mut work[..n];
 
         let out_scale = if self.fused || use_scaling {
-            self.substitute::<true>(b, w, b_exp)
+            self.substitute::<true>(b, w, shift)?
         } else {
-            let magnitude = self.substitute::<false>(b, w, 0);
+            let magnitude = self.substitute::<false>(b, w, 0)?;
             if magnitude.is_finite() && magnitude != 0.0 {
                 magnitude
             } else {
                 // A product may overflow before cancellation, even when the
                 // fused result is representable. Retry from the original RHS.
-                self.substitute::<true>(b, w, 0)
+                self.substitute::<true>(b, w, 0)?
             }
         };
         if !out_scale.is_finite() {
@@ -544,29 +582,15 @@ impl SparseCholesky {
             });
         }
 
-        // Unscale in `w` and verify finiteness and non-total-underflow before touching `x`
-        //    (fail-closed: since `b != 0` and `A` is SPD, `A^{-1} b == 0` indicates unrepresentable
-        //    underflow), then scatter `x = P^T z`.
-        let out_shift = b_exp - self.scale_exp;
-        let mut any_nonzero = out_scale != 0.0;
-        if out_shift != 0 {
-            any_nonzero = false;
-            for slot in w.iter_mut() {
-                let unscaled = scale_by_pow2(*slot, out_shift);
-                if !unscaled.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "SparseCholesky unscaled solution overflowed to non-finite"
-                            .to_owned(),
-                    });
-                }
-                if unscaled != 0.0 {
-                    any_nonzero = true;
-                }
-                *slot = unscaled;
+        // Restore in scratch before committing any output. The exponent
+        // belongs to the original coordinate, not the permuted slot.
+        if use_scaling {
+            for (slot, &orig) in w.iter_mut().zip(&self.perm) {
+                *slot = checked_solution(*slot, self.scale.exp(orig) - shift)?;
             }
         }
 
-        if !any_nonzero {
+        if out_scale == 0.0 {
             return Err(Error::NumericalInstability {
                 detail:
                     "SparseCholesky unscaled solution underflowed completely to zero for nonzero RHS"
@@ -581,36 +605,37 @@ impl SparseCholesky {
     }
 
     #[inline(always)]
-    fn forward<const W: usize, const FUSED: bool>(&self, w: &mut [f64], j: usize) {
+    fn forward<const W: usize, const FUSED: bool>(&self, w: &mut [f64], j: usize) -> Result<()> {
         let y = self
             .panel::<W>(j, self.l_col_ptr[j + 1])
-            .forward::<FUSED>(w, j);
+            .forward::<FUSED>(w, j)?;
         w[j..j + W].copy_from_slice(&y);
+        Ok(())
     }
 
     #[inline(always)]
-    fn backward<const W: usize, const FUSED: bool>(&self, w: &mut [f64], j: usize) {
+    fn backward<const W: usize, const FUSED: bool>(&self, w: &mut [f64], j: usize) -> Result<()> {
         self.panel::<W>(j, self.l_col_ptr[j + 1])
-            .backward::<FUSED>(w, j);
+            .backward::<FUSED>(w, j)
     }
 
-    fn substitute<const FUSED: bool>(&self, b: &[f64], w: &mut [f64], b_exp: i32) -> f64 {
-        if b_exp == 0 {
+    fn substitute<const FUSED: bool>(&self, b: &[f64], w: &mut [f64], shift: i32) -> Result<f64> {
+        if !FUSED || (shift == 0 && !self.scale.is_active()) {
             for (slot, &orig) in w.iter_mut().zip(&self.perm) {
                 *slot = b[orig];
             }
         } else {
             for (slot, &orig) in w.iter_mut().zip(&self.perm) {
-                *slot = scale_by_pow2(b[orig], -b_exp);
+                *slot = scale_by_pow2_exp(b[orig], self.scale.exp(orig) + shift);
             }
         }
         if FUSED {
             // Preserve column order (including in L^T) for sensitive systems.
             for j in 0..self.n {
-                self.forward::<1, true>(w, j);
+                self.forward::<1, true>(w, j)?;
             }
             for j in (0..self.n).rev() {
-                self.backward::<1, true>(w, j);
+                self.backward::<1, true>(w, j)?;
             }
         } else {
             for bounds in self.panels.windows(2) {
@@ -620,7 +645,7 @@ impl SparseCholesky {
                     3 => self.forward::<3, false>(w, j),
                     2 => self.forward::<2, false>(w, j),
                     _ => self.forward::<1, false>(w, j),
-                }
+                }?;
             }
             for bounds in self.panels.windows(2).rev() {
                 let j = bounds[0];
@@ -629,10 +654,10 @@ impl SparseCholesky {
                     3 => self.backward::<3, false>(w, j),
                     2 => self.backward::<2, false>(w, j),
                     _ => self.backward::<1, false>(w, j),
-                }
+                }?;
             }
         }
-        magnitude_scale(w)
+        Ok(magnitude_scale(w))
     }
 
     /// Natural logarithm of the determinant $\ln \det(A)$, adjusted for exact power-of-two
@@ -697,7 +722,7 @@ fn magnitude_scale(values: &[f64]) -> f64 {
 
 impl CscMat {
     /// Solve a symmetric positive definite linear system $A x = b$ via AMD-ordered
-    /// simplicial sparse Cholesky factorization ($P A P^\top = L L^\top$).
+    /// simplicial sparse Cholesky factorization ($P D A D P^\top = L L^\top$).
     ///
     /// Only the lower triangular part (`row >= col`) of `self` is accessed, so both
     /// full symmetric and lower-triangular CSC matrices are accepted identically.
@@ -735,57 +760,16 @@ impl CscMat {
     }
 }
 
-/// Extract integer power-of-two exponent $\lfloor \log_2 |v| \rfloor \in [-1074, 1023]$
-/// for finite positive `v` via [`linearspan_core::exact_pow2_scale`].
-#[inline]
-fn pow2_exponent(v: f64) -> i32 {
-    if !v.is_finite() || v == 0.0 {
-        return 0;
-    }
-    let s = exact_pow2_scale(v);
-    let bits = s.to_bits();
-    let biased = ((bits >> 52) & 0x7ff) as i32;
-    if biased > 0 {
-        biased - 1023
-    } else {
-        -1074 + (bits.trailing_zeros() as i32)
-    }
-}
-
-/// Normal IEEE-754 power of two $2^{\text{exp}}$ for $\text{exp} \in [-1022, 1023]$.
-#[inline]
-const fn pow2_normal(exp: i32) -> f64 {
-    f64::from_bits(((1023 + exp) as u64) << 52)
-}
-
-/// Multiply `val` by $2^{\text{shift}}$ in exact power-of-two steps (`0` ULP mantissa rounding
-/// for all normal outputs, safely bridging subnormal-to-normal spans $> 1023$ bits).
-#[inline]
-fn scale_by_pow2(mut val: f64, mut shift: i32) -> f64 {
-    while shift > 600 {
-        val *= pow2_normal(600);
-        shift -= 600;
-    }
-    while shift < -600 {
-        val *= pow2_normal(-600);
-        shift += 600;
-    }
-    if shift != 0 {
-        val *= pow2_normal(shift);
-    }
-    val
-}
-
 /// Scatter strictly the lower triangle (`row >= col`) of `A` into the upper triangle + diagonal
-/// (`i <= k`) of permuted $C = P \tilde{A} P^\top$, scaling every entry by $2^{\text{shift}}$.
+/// (`i <= k`) of permuted $C = P D A D P^\top$.
 fn build_permuted_upper_csc(
     n: usize,
     col_ptr: &[usize],
     row_idx: &[usize],
     values: &[f64],
     inv_perm: &[usize],
-    shift: i32,
-) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+    scale: &SymmetricScale,
+) -> Result<(Vec<usize>, Vec<usize>, Vec<f64>)> {
     let mut counts = vec![0_usize; n];
     for orig_col in 0..n {
         let pcol = inv_perm[orig_col];
@@ -820,16 +804,16 @@ fn build_permuted_upper_csc(
             let hi = prow.max(pcol);
             let pos = write[hi];
             c_row_idx[pos] = lo;
-            c_values[pos] = if shift == 0 {
+            c_values[pos] = if !scale.is_active() {
                 val
             } else {
-                scale_by_pow2(val, shift)
+                scale.entry(orig_row, orig_col, val)?
             };
             write[hi] = pos + 1;
         }
     }
 
-    (c_col_ptr, c_row_idx, c_values)
+    Ok((c_col_ptr, c_row_idx, c_values))
 }
 
 #[cfg(test)]
@@ -974,7 +958,7 @@ mod tests {
             rows: &[1],
         };
         let mut rhs = [f64::MAX, f64::MAX];
-        panel.forward::<true>(&mut rhs, 0);
+        panel.forward::<true>(&mut rhs, 0).unwrap();
         assert_eq!(rhs[1], -f64::MAX);
     }
 
@@ -1160,6 +1144,91 @@ mod tests {
         let x_noisy = chol_noisy.solve(&b).unwrap();
         assert_eq!(x_full, x_lower);
         assert_eq!(x_full, x_noisy);
+    }
+
+    #[test]
+    fn mixed_scales_preserve_small_rhs_components() {
+        let big = 2.0_f64.powi(800);
+        for (small, expected) in [(2.0_f64.powi(-800), 1.0), (2.0_f64.powi(-274), 1.5)] {
+            let a = CscMat::from_triplets(2, 2, &[(0, 0, big), (1, 1, small)]).unwrap();
+            let chol = SparseCholesky::factor(&a).unwrap();
+            assert_eq!(
+                chol.solve(&[big, small * expected]).unwrap(),
+                [1.0, expected]
+            );
+            assert_eq!(
+                chol.solve(&[1.0, 1.0]).unwrap(),
+                [big.recip(), small.recip()]
+            );
+            let mut x = [17.0, 23.0];
+            assert!(matches!(
+                chol.solve_into(&[2.0_f64.powi(-300), small], &mut x, &mut [0.0; 2]),
+                Err(Error::NumericalInstability { .. })
+            ));
+            assert_eq!(x, [17.0, 23.0]);
+        }
+    }
+
+    #[test]
+    fn equilibrated_star_preserves_original_coordinates_and_log_det() {
+        // A = S M S. M has unit leaf pivots and center Schur complement 4 - 3/4.
+        let s = [2.0_f64.powi(400), 2.0_f64.powi(-400), 2.0_f64.powi(40), 1.0];
+        let mut entries = vec![(0, 0, 4.0 * s[0] * s[0])];
+        for i in 1..4 {
+            entries.push((i, i, s[i] * s[i]));
+            entries.push((i, 0, -0.5 * s[i] * s[0]));
+        }
+        let a = CscMat::from_triplets(4, 4, &entries).unwrap();
+        let chol = SparseCholesky::factor(&a).unwrap();
+        assert_ne!(chol.perm(), &[0, 1, 2, 3]);
+        let b = [2.5 * s[0], 0.5 * s[1], 0.5 * s[2], 0.5 * s[3]];
+        let x = chol.solve(&b).unwrap();
+        for i in 0..4 {
+            assert!((x[i] * s[i] - 1.0).abs() < 1e-14);
+        }
+        let expected = 3.25_f64.ln() + 80.0 * core::f64::consts::LN_2;
+        assert!((chol.log_det() - expected).abs() < 1e-13);
+    }
+
+    #[test]
+    fn tiny_second_pivot_distinguishes_opposite_determinant_signs() {
+        let u = f64::EPSILON;
+        let t = 2.0_f64.powi(-26);
+        let factor = |x, y, z| {
+            let a = CscMat::from_triplets(2, 2, &[(0, 0, x), (1, 1, y), (1, 0, z)]).unwrap();
+            SparseCholesky::factor(&a)
+        };
+        // t^2 = u, so the determinants are exactly u^2 and -u^2.
+        let chol = factor(1.0 + u, 1.0 + 2.0 * t + 2.0 * u, 1.0 + t + u).unwrap();
+        assert!((chol.log_det() - 2.0 * u.ln()).abs() < 1e-13);
+        assert!(matches!(
+            factor(1.0, 1.0 + 2.0 * u, 1.0 + u),
+            Err(Error::NotPositiveDefinite { .. })
+        ));
+    }
+
+    #[test]
+    fn rounded_positive_pivot_does_not_hide_singular_minor() {
+        for d in [2.0, 3.0, 2.0_f64.powi(801)] {
+            let a = CscMat::from_triplets(3, 3, &[(0, 0, d), (1, 0, d), (1, 1, d), (2, 2, 1.0)])
+                .unwrap();
+            assert!(matches!(
+                SparseCholesky::factor(&a),
+                Err(Error::NotPositiveDefinite { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn component_underflow_does_not_commit_a_partial_solution() {
+        let a = CscMat::from_triplets(2, 2, &[(0, 0, 4.), (1, 1, 4.)]).unwrap();
+        let factor = SparseCholesky::factor(&a).unwrap();
+        let mut x = [42., -42.];
+        for big in [1., f64::MAX] {
+            let result = factor.solve_into(&[big, f64::from_bits(1)], &mut x, &mut [0.; 2]);
+            assert!(matches!(result, Err(Error::NumericalInstability { .. })));
+            assert_eq!(x, [42., -42.]);
+        }
     }
 
     #[test]

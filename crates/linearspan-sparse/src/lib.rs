@@ -19,6 +19,7 @@ pub mod banded;
 pub mod cholesky;
 pub mod csc;
 pub mod csr;
+mod equilibration;
 pub mod pcg;
 pub mod spmv;
 
@@ -58,15 +59,7 @@ fn filled_vec<T: Copy>(len: usize, value: T) -> linearspan_core::Result<Vec<T>> 
 }
 
 pub(crate) fn validate_finite_slice(values: &[f64], name: &str) -> linearspan_core::Result<()> {
-    for (index, &val) in values.iter().enumerate() {
-        if !val.is_finite() {
-            return Err(linearspan_core::Error::NonFiniteInput {
-                name: name.to_owned(),
-                index,
-            });
-        }
-    }
-    Ok(())
+    linearspan_core::validate_finite_slice_named(name, values)
 }
 
 /// Neumaier compensated accumulation step (`sum + comp`).
