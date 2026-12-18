@@ -66,8 +66,15 @@ $d_i\ge\|e_i^\top R^{-1}\|_2$ satisfying
 $\tau C\max_i d_i < 1$ suffice to keep every pivot above the relative
 cutoff $\tau$ in any order.
 
-[The fast path](../../../crates/linearspan-dense/src/qr/factor.rs) first checks
-the diagonal spread. For positive tolerance it then bounds row 1-norms
+[The fast path](../../../crates/linearspan-dense/src/qr/factor.rs) checks
+the diagonal spread as it proceeds. After a panel leaves $r$ active
+rows, a trailing column $u$ can contribute at most
+$\|u\|_2\le\sqrt r\,\|u\|_\infty$ to its future diagonal in exact arithmetic.
+If this bound is at most half the fast path's current minimum acceptable
+pivot, restart with column pivoting immediately. This shortcut only
+rejects the trial. The pivoted factorization decides the numerical rank.
+
+For a completed trial and positive tolerance the solver bounds row 1-norms
 by taking absolute values in $R R^{-1}=I$ and substituting backwards.
 
 $$

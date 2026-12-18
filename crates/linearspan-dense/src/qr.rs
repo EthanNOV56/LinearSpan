@@ -187,14 +187,24 @@ impl ColPivQr {
 
     fn factor_impl(a: MatRef<'_, f64>, tol_rel: f64, par: Par, equilibrated: bool) -> Result<Self> {
         let mut out = ColPivQrBuffer::default();
-        out.compute(
-            a,
-            Some(tol_rel),
-            par,
-            equilibrated,
-            &mut Workspace::new(),
-            false,
-        )?;
+        let mut run = |par| {
+            out.compute(
+                a,
+                Some(tol_rel),
+                par,
+                equilibrated,
+                &mut Workspace::new(),
+                false,
+            )
+        };
+        // Repeated column updates and WY products share one pool entry.
+        // Small designs have few parallel panels to amortize it.
+        let (m, p) = a.shape();
+        if m >= p && p >= 2 * QR_NB && m.saturating_mul(p) >= 131_072 {
+            par.with_batch(|batch| batch.run(run))?;
+        } else {
+            run(par)?;
+        }
         Ok(out.output)
     }
 

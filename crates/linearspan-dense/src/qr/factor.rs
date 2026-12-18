@@ -118,16 +118,26 @@ fn column_jobs<'a>(
     run: impl Fn(MatMut<'a, f64>, &'a mut [f64]) -> Result<()> + Sync,
 ) -> Result<()> {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     const MAX: usize = 16;
     let n = matrix.ncols();
-    let parts = if matrix.nrows().saturating_mul(n) < 65_536 {
+    let work = matrix.nrows().saturating_mul(n);
+    let workers = if work < 65_536 {
         1
     } else {
         par.partition_budget().min(MAX).min(n / 2)
     };
-    if parts <= 1 {
+    if workers <= 1 {
         return run(matrix, coefficients);
     }
+    // Each job owns complete columns, so workers may take another
+    // group without changing any dot product or pivot reduction.
+    // Keep at least 32 columns and 32 Ki elements per extra job.
+    let parts = (workers * 4)
+        .min(MAX)
+        .min(n / 32)
+        .min(work / 32_768)
+        .max(workers);
     let mut jobs: [Mutex<Option<_>>; MAX] = [const { Mutex::new(None) }; MAX];
     for (idx, item) in jobs.iter_mut().enumerate().take(parts) {
         let len = n / parts + usize::from(idx < n % parts);
@@ -138,8 +148,9 @@ fn column_jobs<'a>(
         *item.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((block, c));
     }
     let err = Mutex::new(Ok(()));
-    linearspan_core::execute_chunks(par, parts, 1, |lo, hi| {
-        for item in &jobs[lo..hi] {
+    let cursor = AtomicUsize::new(0);
+    linearspan_core::execute_chunks(par, workers, 1, |_, _| {
+        while let Some(item) = jobs[..parts].get(cursor.fetch_add(1, Ordering::Relaxed)) {
             if let Some((block, c)) = item.lock().unwrap_or_else(|e| e.into_inner()).take()
                 && let Err(e) = run(block, c)
             {
@@ -773,6 +784,21 @@ impl ColPivQr {
                         par,
                         ws,
                     )?;
+                    // A future |Rjj| cannot exceed this column's remaining
+                    // norm. Bound it by sqrt(rows) times the largest entry,
+                    // leaving a factor of two for rounding. A small tail
+                    // only selects full CPQR. It never determines rank.
+                    // m >= p on this path, so kb + j is a valid row.
+                    let rows = m - b1;
+                    let limit = (0.5 * fast_ratio * max_diag) / (rows as f64).sqrt();
+                    for j in 0..trailing.ncols() {
+                        if trailing[(kb + j, j)].abs() <= limit
+                            && let Some(tail) = trailing.col_slice_mut(kb, j, rows)
+                            && tail.iter().all(|x| x.abs() <= limit)
+                        {
+                            return Ok(None);
+                        }
+                    }
                 }
             }
             b0 = b1;
@@ -1477,6 +1503,36 @@ mod tests {
             let fit = (0..p).fold(0., |sum, j| a[(i, j)].mul_add(x[j], sum));
             assert!((fit - y[i]).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn trailing_norm_rejects_the_first_panel_without_deciding_rank() {
+        let n = QR_NB + 3;
+        let mut a = Mat::identity(n, n);
+        a[(0, n - 1)] = 1.0;
+        a[(1, n - 1)] = -1.0;
+        for (tail, rank) in [(0.0, n - 1), (1e-10, n)] {
+            a[(n - 1, n - 1)] = tail;
+            let mut qr = ColPivQr::factor(a.as_ref()).unwrap();
+            assert_eq!(qr.rank(), rank);
+            assert_eq!(qr.pivot_order()[0], n - 1);
+
+            // Re-run the trial in isolation. The next panel is untouched.
+            assert!(qr.prepare_scaled_matrix(a.as_ref()).unwrap().try_unpivoted);
+            qr.taus.fill(f64::NAN);
+            let mut ws = Workspace::new();
+            let trial = qr
+                .try_blocked_unpivoted(super::default_rel_tol(n, n), Par::Seq, &mut ws)
+                .unwrap();
+            assert!(trial.is_none());
+            assert!(qr.taus[qr.t_factors.nrows()].is_nan());
+        }
+
+        // A zero at the future diagonal alone must not trigger pivoting.
+        let mut a = Mat::from_fn(n, n, |i, j| if i == (j + 1) % n { 1. } else { 0. });
+        a[(1, 0)] = 0.5;
+        let qr = ColPivQr::factor(a.as_ref()).unwrap();
+        assert!(qr.pivot_order().iter().copied().eq(0..n));
     }
 
     #[test]
