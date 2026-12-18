@@ -4,6 +4,10 @@
 
 ### Numerical behavior
 
+- `SmallQr` preserves mixed-scale responses during equilibration and
+  rounds each restored coefficient at its final scale. A computed
+  nonzero coefficient that would round to zero now returns
+  `NumericalInstability` even when other coefficients remain nonzero.
 - Bidiagonal SVD carries the rounding residual through the product used
   to reconstruct singular vectors. The SciPy suite checks both bases on
   a dense cluster of 1,024 singular values.
@@ -81,6 +85,11 @@
 
 ### Performance and verification
 
+- `SmallQr` packs the design and responses together and applies each
+  reflector once across the trailing columns. Short columns share
+  compensated passes for scaling. The rank cutoff is unchanged.
+- Narrow row-major Gram products can use a direct AVX2 kernel without
+  packing. It preserves the order of the fused multiply-adds and panel sums.
 - The [user guide](docs/user-guide/README.md) explains solver choice,
   rank-deficient fits, sparse triangles and storage reuse. The
   [developer guide](docs/developer/README.md) covers verification and release.

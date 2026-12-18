@@ -7,18 +7,24 @@
 //! `GivensQrState::push_row`, `GivensQrState::merge_in_place`, and `GivensQrState::solve_ls_into`)
 //! perform strictly `0` heap allocations after warm-up and are 100% pure safe Rust.
 
+mod panel;
+mod scaling;
+
 use linearspan_blas::{
     apply_block_householder_left_in_place, build_block_householder_t, givens_rotation,
-    householder_reflector, trsv_upper_in_place,
+    trsv_upper_in_place,
 };
 use linearspan_core::{
-    Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par, l2_norm,
+    Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
     validate_finite_mat_named, validate_finite_slice_named, validate_non_empty_mat,
 };
 
 pub use crate::qr::weighted::{WeightedMgsBasis, weighted_mgs_project};
-use crate::qr::{apply_householder_to_slice, factor_pivoted_columns, scale_design};
-use crate::{centered_rhs_shift, ilog2_floor_pos, scale_by_pow2_exp};
+use crate::qr::{factor_pivoted_columns, rhs_shift, scale_design};
+use crate::reuse::resize;
+
+// Keep short sums in the serial-compensation range of core::l2_norm.
+const SHORT_ROWS: usize = 64;
 
 /// Block size for compact-WY accumulation in [`orthonormal_basis`].
 #[cfg(not(miri))]
@@ -49,15 +55,20 @@ pub(crate) fn validate_tolerance(name: &str, tol: f64) -> Result<()> {
 /// Designed for high-frequency rolling/cross-sectional multivariate regressions and linear tree
 /// leaves where `SmallQr::solve_ls_into` runs $10^5\text{--}10^6$ solves inside a reusable
 /// [`Workspace`] with strictly `0` heap allocations after warm-up.
+///
+/// Each response is scaled independently. The solver skips a downward shift
+/// that would lose a bit of the input. If restoring a computed nonzero
+/// coefficient would round it to zero, the solve returns
+/// [`Error::NumericalInstability`] even when another coefficient is representable.
 #[derive(Debug, Clone)]
 pub struct SmallQr {
     /// Column-major `m x p` factor storing upper-triangular `R` on/above diagonal and Householder
     /// reflector tails strictly below diagonal.
     qr: Mat<f64>,
     taus: Vec<f64>,
-    /// Exact binary pre-scaling exponent `e_j` applied to column `j` before computing `col_scales`.
-    col_exps: Vec<i32>,
-    /// Unit-scaled column Euclidean norms in `[1.0, sqrt(m)]` after `2^{-e_j}` pre-scaling.
+    /// Binary exponents encoded as `u32` to match the workspace representation.
+    col_exps: Vec<u32>,
+    /// Column Euclidean norms in `[1.0, 2 * sqrt(m)]` after `2^{-e_j}` pre-scaling.
     col_scales: Vec<f64>,
 }
 
@@ -77,7 +88,7 @@ impl SmallQr {
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
     pub fn factor(a: MatRef<'_, f64>, tol: f64) -> Result<Self> {
         validate_non_empty_mat(a)?;
-        validate_finite_mat_named("a", a)?;
+        let ordinary = scaling::ordinary_design(a)?;
         validate_tolerance("tol", tol)?;
 
         let m = a.nrows();
@@ -91,74 +102,20 @@ impl SmallQr {
         }
 
         let mut qr = Mat::<f64>::try_zeros(m, p)?;
-        let mut col_exps = vec![0_i32; p];
-        let mut col_scales = vec![0.0_f64; p];
-        let mut taus = vec![0.0_f64; p];
+        let mut col_exps = Vec::new();
+        let mut col_scales = Vec::new();
+        let mut taus = Vec::new();
+        resize(&mut col_exps, p, 0)?;
+        resize(&mut col_scales, p, 0.)?;
+        resize(&mut taus, p, 0.)?;
 
         let qr_flat = qr
             .try_as_col_major_slice_mut()
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal SmallQr matrix is not column-major".to_owned(),
             })?;
-        for (j, (exp_slot, scale_slot)) in
-            col_exps.iter_mut().zip(col_scales.iter_mut()).enumerate()
-        {
-            let col_j = &mut qr_flat[j * m..(j + 1) * m];
-            let mut col_max = 0.0_f64;
-            for (i, dst) in col_j.iter_mut().enumerate() {
-                let v = a[(i, j)];
-                let av = v.abs();
-                if av > col_max {
-                    col_max = av;
-                }
-                *dst = v;
-            }
-            if col_max == 0.0 {
-                return Err(Error::SingularMatrix {
-                    detail: format!("SmallQr column {j} is identically zero"),
-                });
-            }
-            let col_exp = ilog2_floor_pos(col_max);
-            for dst in col_j.iter_mut() {
-                *dst = scale_by_pow2_exp(*dst, -col_exp);
-            }
-            let unit_norm = l2_norm(col_j);
-            if !unit_norm.is_finite() || unit_norm == 0.0 {
-                return Err(Error::NumericalInstability {
-                    detail: format!("SmallQr column {j} unit norm failed ({unit_norm})"),
-                });
-            }
-            for dst in col_j.iter_mut() {
-                *dst /= unit_norm;
-                if !dst.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!("SmallQr column {j} equilibration overflowed"),
-                    });
-                }
-            }
-            *exp_slot = col_exp;
-            *scale_slot = unit_norm;
-        }
-
-        for (j, tau_slot) in taus.iter_mut().enumerate() {
-            let (left, right) = qr_flat.split_at_mut((j + 1) * m);
-            let col_j = &mut left[j * m + j..(j + 1) * m];
-            let (beta, tau) = householder_reflector(col_j);
-            if !beta.is_finite() || !tau.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("SmallQr Householder reflector failed at column {j}"),
-                });
-            }
-            *tau_slot = tau;
-            let v_tail = &col_j[1..];
-            if tau != 0.0 {
-                for rem_col in right.chunks_exact_mut(m) {
-                    apply_householder_to_slice(tau, v_tail, &mut rem_col[j..])?;
-                }
-            }
-            col_j[0] = beta;
-        }
-
+        scaling::equilibrate(a, ordinary, qr_flat, &mut col_scales, &mut col_exps)?;
+        panel::factor(m, p, qr_flat, Some(&mut taus))?;
         Self::check_rank_diag(qr_flat, m, p, tol)?;
 
         Ok(Self {
@@ -271,29 +228,14 @@ impl SmallQr {
         }
         validate_finite_slice_named("b", b.as_slice())?;
 
-        let b_slice = b.as_slice();
-        let mut b_min_exp = i32::MAX;
-        let mut b_max_exp = i32::MIN;
-        for &bv in b_slice {
-            let av = bv.abs();
-            if av > 0.0 {
-                let e = ilog2_floor_pos(av);
-                b_min_exp = b_min_exp.min(e);
-                b_max_exp = b_max_exp.max(e);
-            }
-        }
-        if b_max_exp == i32::MIN {
-            out.as_mut_slice().fill(0.0);
+        let Some(shift) = rhs_shift(b.as_slice().iter().copied(), true) else {
+            out.as_mut_slice().fill(0.);
             return Ok(());
-        }
-        let rhs_shift = centered_rhs_shift(b_min_exp, b_max_exp);
+        };
 
-        let bytes = Workspace::bytes_for::<f64>(m)?;
-        let frame = ws.try_scope(bytes)?;
-        let (rhs, _) = frame.try_alloc::<f64>(m)?;
-        for (dst, &bv) in rhs.iter_mut().zip(b_slice.iter()) {
-            *dst = scale_by_pow2_exp(bv, rhs_shift);
-        }
+        let (rhs, _) = ws.try_alloc::<f64>(m)?;
+        rhs.copy_from_slice(b.as_slice());
+        scaling::shift_column(rhs, shift);
 
         let qr_flat = self
             .qr
@@ -301,43 +243,18 @@ impl SmallQr {
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal SmallQr matrix is not column-major".to_owned(),
             })?;
-        for (j, &tau) in self.taus.iter().enumerate() {
-            if tau != 0.0 {
-                let v_tail = &qr_flat[j * m + j + 1..(j + 1) * m];
-                apply_householder_to_slice(tau, v_tail, &mut rhs[j..])?;
-            }
-        }
-
-        let r_view = MatRef::from_strided_slice(qr_flat, p, p, 1, m)?;
-        let out_slice = out.as_mut_slice();
-        out_slice.copy_from_slice(&rhs[..p]);
-        trsv_upper_in_place(r_view, out_slice)?;
-
-        let had_nonzero = out_slice.iter().any(|&v| v != 0.0);
-        let mut any_nonzero_out = false;
-        for ((slot, &sc), &ce) in out_slice
-            .iter_mut()
-            .zip(self.col_scales.iter())
-            .zip(self.col_exps.iter())
-        {
-            let val = scale_by_pow2_exp(*slot / sc, (-ce).saturating_sub(rhs_shift));
-            if !val.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "SmallQr::solve_ls_into_from_factor produced non-finite solution"
-                        .to_owned(),
-                });
-            }
-            if val != 0.0 {
-                any_nonzero_out = true;
-            }
-            *slot = val;
-        }
-        if had_nonzero && !any_nonzero_out {
-            return Err(Error::NumericalInstability {
-                detail: "SmallQr::solve_ls_into_from_factor underflowed to zero".to_owned(),
-            });
-        }
-        Ok(())
+        panel::project(qr_flat, &self.taus, rhs)?;
+        let out = out.as_mut_slice();
+        out.copy_from_slice(&rhs[..p]);
+        panel::solve(
+            qr_flat,
+            m,
+            out,
+            &self.col_scales,
+            &self.col_exps,
+            shift,
+            "solve_ls_into_from_factor",
+        )
     }
 
     /// Factor `a` ($m \times p$, $m \ge p$) and solve $\min_\beta \|A \beta - b\|_2$ into `out`
@@ -400,7 +317,7 @@ impl SmallQr {
                 actual: out.ncols(),
             });
         }
-        validate_finite_mat_named("a", a)?;
+        let ordinary = scaling::ordinary_design(a)?;
         validate_finite_mat_named("b", b)?;
         if m < p {
             return Err(Error::SingularMatrix {
@@ -421,9 +338,14 @@ impl SmallQr {
             bytes: usize::MAX,
             align: 64,
         })?;
-        let bytes = Workspace::bytes_for::<f64>(a_elems)?
-            .checked_add(Workspace::bytes_for::<f64>(b_elems)?)
-            .and_then(|s| s.checked_add(Workspace::bytes_for::<f64>(p).ok()?))
+        let panel_len = a_elems
+            .checked_add(b_elems)
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })?;
+        let bytes = Workspace::bytes_for::<f64>(panel_len)?
+            .checked_add(Workspace::bytes_for::<f64>(p)?)
             .and_then(|s| s.checked_add(Workspace::bytes_for::<u32>(p).ok()?))
             .and_then(|s| s.checked_add(Workspace::bytes_for::<u32>(nrhs).ok()?))
             .ok_or(Error::AllocationFailed {
@@ -432,131 +354,36 @@ impl SmallQr {
             })?;
 
         let frame = ws.try_scope(bytes)?;
-        let (work_a, frame) = frame.try_alloc::<f64>(a_elems)?;
-        let (work_b, frame) = frame.try_alloc::<f64>(b_elems)?;
+        let (panel, frame) = frame.try_alloc::<f64>(panel_len)?;
+        let (work_a, work_b) = panel.split_at_mut(a_elems);
         let (scales, frame) = frame.try_alloc::<f64>(p)?;
         let (col_exps_u32, frame) = frame.try_alloc::<u32>(p)?;
         let (rhs_shifts_u32, _) = frame.try_alloc::<u32>(nrhs)?;
 
-        // Copy & exact-pow2 pre-scale + column-equilibrate `a` into column-major `work_a`.
-        for (j, (scale_slot, exp_slot)) in
-            scales.iter_mut().zip(col_exps_u32.iter_mut()).enumerate()
-        {
-            let col_j = &mut work_a[j * m..(j + 1) * m];
-            let mut col_max = 0.0_f64;
-            for (i, dst) in col_j.iter_mut().enumerate() {
-                let v = a[(i, j)];
-                let av = v.abs();
-                if av > col_max {
-                    col_max = av;
-                }
-                *dst = v;
-            }
-            if col_max == 0.0 {
-                return Err(Error::SingularMatrix {
-                    detail: format!("SmallQr column {j} is identically zero"),
-                });
-            }
-            let col_exp = ilog2_floor_pos(col_max);
-            for dst in col_j.iter_mut() {
-                *dst = scale_by_pow2_exp(*dst, -col_exp);
-            }
-            let unit_norm = l2_norm(col_j);
-            if !unit_norm.is_finite() || unit_norm == 0.0 {
-                return Err(Error::NumericalInstability {
-                    detail: format!("SmallQr column {j} unit norm failed ({unit_norm})"),
-                });
-            }
-            for dst in col_j.iter_mut() {
-                *dst /= unit_norm;
-                if !dst.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!("SmallQr column {j} equilibration overflowed"),
-                    });
-                }
-            }
-            *scale_slot = unit_norm;
-            *exp_slot = col_exp as u32;
+        scaling::equilibrate(a, ordinary, work_a, scales, col_exps_u32)?;
+        for (j, rhs) in work_b.chunks_exact_mut(m).enumerate() {
+            scaling::copy_column(b, j, rhs);
+            let shift = rhs_shift(rhs.iter().copied(), true).unwrap_or(0);
+            rhs_shifts_u32[j] = shift as u32;
+            scaling::shift_column(rhs, shift);
         }
 
-        // Copy & center-shift each column of `b` into column-major `work_b`.
-        for (col, shift_slot) in rhs_shifts_u32.iter_mut().enumerate() {
-            let mut b_min_exp = i32::MAX;
-            let mut b_max_exp = i32::MIN;
-            for i in 0..m {
-                let av = b[(i, col)].abs();
-                if av > 0.0 {
-                    let e = ilog2_floor_pos(av);
-                    b_min_exp = b_min_exp.min(e);
-                    b_max_exp = b_max_exp.max(e);
-                }
-            }
-            let rhs_shift = if b_max_exp == i32::MIN {
-                0
-            } else {
-                centered_rhs_shift(b_min_exp, b_max_exp)
-            };
-            *shift_slot = rhs_shift as u32;
-            let dst_col = &mut work_b[col * m..(col + 1) * m];
-            for (i, dst) in dst_col.iter_mut().enumerate() {
-                *dst = scale_by_pow2_exp(b[(i, col)], rhs_shift);
-            }
-        }
-
-        // Householder QR with fused application to `work_a` trailing columns and `work_b`.
-        for j in 0..p {
-            let (left, right) = work_a.split_at_mut((j + 1) * m);
-            let col_j = &mut left[j * m + j..(j + 1) * m];
-            let (beta, tau) = householder_reflector(col_j);
-            if !beta.is_finite() || !tau.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("SmallQr Householder reflector failed at column {j}"),
-                });
-            }
-            let v_tail = &col_j[1..];
-            if tau != 0.0 {
-                for rem_col in right.chunks_exact_mut(m) {
-                    apply_householder_to_slice(tau, v_tail, &mut rem_col[j..])?;
-                }
-                for rhs_col in work_b.chunks_exact_mut(m) {
-                    apply_householder_to_slice(tau, v_tail, &mut rhs_col[j..])?;
-                }
-            }
-            col_j[0] = beta;
-        }
-
+        panel::factor(m, p, panel, None)?;
+        let (work_a, work_b) = panel.split_at_mut(a_elems);
         Self::check_rank_diag(work_a, m, p, tol)?;
-
-        let r_view = MatRef::from_strided_slice(work_a, p, p, 1, m)?;
-        for (col, &shift_u32) in rhs_shifts_u32.iter().enumerate() {
-            let rhs_shift = shift_u32 as i32;
-            let sol_col = &mut work_b[col * m..col * m + p];
-            trsv_upper_in_place(r_view, sol_col)?;
-            let had_nonzero = sol_col.iter().any(|&v| v != 0.0);
-            let mut any_nonzero_out = false;
-            for (j, ((&bs, &sc), &ce_u32)) in sol_col
-                .iter()
-                .zip(scales.iter())
-                .zip(col_exps_u32.iter())
-                .enumerate()
-            {
-                let ce = ce_u32 as i32;
-                let val = scale_by_pow2_exp(bs / sc, (-ce).saturating_sub(rhs_shift));
-                if !val.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "SmallQr::solve_ls_mat_into produced non-finite solution"
-                            .to_owned(),
-                    });
-                }
-                if val != 0.0 {
-                    any_nonzero_out = true;
-                }
-                out[(j, col)] = val;
-            }
-            if had_nonzero && !any_nonzero_out {
-                return Err(Error::NumericalInstability {
-                    detail: "SmallQr::solve_ls_mat_into underflowed to zero".to_owned(),
-                });
+        for (j, rhs) in work_b.chunks_exact_mut(m).enumerate() {
+            let sol = &mut rhs[..p];
+            panel::solve(
+                work_a,
+                m,
+                sol,
+                scales,
+                col_exps_u32,
+                rhs_shifts_u32[j] as i32,
+                "solve_ls_mat_into",
+            )?;
+            for (i, &x) in sol.iter().enumerate() {
+                out[(i, j)] = x;
             }
         }
         Ok(())
@@ -1052,6 +879,162 @@ mod tests {
             ),
             Err(Error::SingularMatrix { .. })
         ));
+    }
+
+    #[test]
+    fn small_qr_matches_prescaled_blas_across_layouts_and_short_tails() {
+        use crate::{pow2_f64, qr::apply_householder_to_slice};
+        use linearspan_blas::{householder_reflector, trsv_upper_in_place};
+        use linearspan_core::MatRef;
+
+        let mut ws = Workspace::new();
+        for m in 1..=super::SHORT_ROWS + 1 {
+            let p = m.min(4 + m % 4);
+            let scale = |j: usize| [pow2_f64(-120), pow2_f64(199), 1., 2.][j % 4];
+            let entry = |i: usize, j: usize| {
+                if i == j {
+                    1.75
+                } else if (i + j).is_multiple_of(3) {
+                    -0.
+                } else {
+                    ((i * 17 + j * 11 + 3) as f64).sin() * 0.125
+                }
+            };
+            let a = Mat::from_fn(m, p, |i, j| entry(i, j) * scale(j));
+            let rows = Mat::from_fn_row_major(m, p, |i, j| a[(i, j)]);
+            // The diagonal determines each pre-scale exactly. Both RHS
+            // columns have zero exponent shift.
+            let b = Mat::from_fn_row_major(m, 2, |i, j| 1. + ((i + j) % 8) as f64 / 8.);
+            let mut reference = Mat::from_fn(m, p, entry);
+            let panel = reference.try_as_col_major_slice_mut().unwrap();
+            let mut norms = Vec::new();
+            for col in panel.chunks_exact_mut(m) {
+                let norm = l2_norm(col);
+                norms.push(norm);
+                for x in col {
+                    *x /= norm;
+                }
+            }
+            let mut rhs = Mat::from_fn(m, 2, |i, j| b[(i, j)]);
+            let rhs = rhs.try_as_col_major_slice_mut().unwrap();
+            for j in 0..p {
+                let (left, right) = panel.split_at_mut((j + 1) * m);
+                let pivot = &mut left[j * m + j..];
+                let (beta, tau) = householder_reflector(pivot);
+                for col in right.chunks_exact_mut(m).chain(rhs.chunks_exact_mut(m)) {
+                    apply_householder_to_slice(tau, &pivot[1..], &mut col[j..]).unwrap();
+                }
+                pivot[0] = beta;
+            }
+            let r = MatRef::from_strided_slice(panel, p, p, 1, m).unwrap();
+            for y in rhs.chunks_exact_mut(m) {
+                trsv_upper_in_place(r, &mut y[..p]).unwrap();
+            }
+            for design in [a.as_ref(), rows.as_ref()] {
+                let mut out = Mat::<f64>::zeros_row_major(p, 2);
+                SmallQr::solve_ls_mat_into(design, b.as_ref(), 1e-12, out.as_mut(), &mut ws)
+                    .unwrap();
+                let factor = SmallQr::factor(design, 1e-12).unwrap();
+                for k in 0..2 {
+                    let y = Col::from_fn(m, |i| b[(i, k)]);
+                    let got = factor.solve_ls(y.as_ref()).unwrap();
+                    for j in 0..p {
+                        let expected = rhs[k * m + j] / norms[j] / scale(j);
+                        assert_eq!(got[j].to_bits(), expected.to_bits(), "owned {m}x{p}");
+                        assert_eq!(out[(j, k)].to_bits(), expected.to_bits(), "reuse {m}x{p}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_qr_preserves_individual_rhs_bits_and_rounds_coefficients_once() {
+        let tiny = f64::from_bits(1);
+        let mut ws = Workspace::new();
+        // Every system is diagonal, so one correctly rounded division is
+        // an independent oracle, even at a subnormal boundary.
+        for (d, rhs) in [
+            ([1e300, 1e-300], [1e300, 1e-300]),
+            ([1., 1.], [f64::MAX, tiny]),
+            ([f64::MAX, 3. * tiny], [f64::MAX, tiny]),
+            ([f64::MAX, 9. * tiny], [f64::MAX, 5. * tiny]),
+            ([1.5 * crate::pow2_f64(1023), 1.], [2.0_f64.next_up(), 1.]),
+            ([0.75, 1.], [f64::MAX * 0.75, tiny]),
+        ] {
+            let a = Mat::from_fn_row_major(2, 2, |i, j| if i == j { d[i] } else { 0. });
+            let factor = SmallQr::factor(a.as_ref(), 1e-12).unwrap();
+            let b = Mat::from_fn_row_major(2, 3, |i, j| [rhs[i], -rhs[i], d[i]][j]);
+            let mut out = Mat::zeros(2, 3);
+            SmallQr::solve_ls_mat_into(a.as_ref(), b.as_ref(), 1e-12, out.as_mut(), &mut ws)
+                .unwrap();
+            for j in 0..3 {
+                let y = Col::from_slice(&[b[(0, j)], b[(1, j)]]);
+                let x = factor.solve_ls(y.as_ref()).unwrap();
+                let mut single = Col::zeros(2);
+                SmallQr::solve_ls_into(a.as_ref(), y.as_ref(), 1e-12, single.as_mut(), &mut ws)
+                    .unwrap();
+                for i in 0..2 {
+                    let want = b[(i, j)] / d[i];
+                    assert!(want.is_finite() && want != 0.);
+                    assert_eq!(out[(i, j)], want, "batch {d:?}, {rhs:?}, {j}");
+                    assert_eq!(single[i], want, "single {d:?}, {rhs:?}, {j}");
+                    assert_eq!(x[i], want, "factor {d:?}, {rhs:?}, {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_qr_rejects_one_lost_nonzero_coefficient() {
+        let a = Mat::from_row_major_slice(&[1., 0., 0., 2.], 2, 2).unwrap();
+        let factor = SmallQr::factor(a.as_ref(), 1e-12).unwrap();
+        let tiny = f64::from_bits(1);
+        let mut ws = Workspace::new();
+        let mut out = Col::zeros(2);
+        for sign in [1., -1.] {
+            let y = Col::from_slice(&[1., sign * tiny]);
+            assert!(matches!(
+                factor.solve_ls(y.as_ref()),
+                Err(Error::NumericalInstability { .. })
+            ));
+            assert!(matches!(
+                SmallQr::solve_ls_into(a.as_ref(), y.as_ref(), 1e-12, out.as_mut(), &mut ws),
+                Err(Error::NumericalInstability { .. })
+            ));
+            let y = Col::from_slice(&[1., sign * 3. * tiny]);
+            assert_eq!(factor.solve_ls(y.as_ref()).unwrap()[1], sign * 2. * tiny);
+        }
+    }
+
+    #[test]
+    fn small_qr_keeps_inclusive_rank_cutoff_and_canonical_input_error() {
+        let mut a = Mat::from_fn_row_major(4, 4, |i, j| if i == j { 1. } else { 0. });
+        let b = Col::from_slice(&[1., -1., 3., -2.]);
+        let mut out = Col::<f64>::zeros(4);
+        let mut ws = Workspace::new();
+        let mut solve = |design: linearspan_core::MatRef<'_, f64>, tol| {
+            SmallQr::solve_ls_into(design, b.as_ref(), tol, out.as_mut(), &mut ws)
+        };
+        let below = 0.5_f64.next_down();
+        SmallQr::factor(a.as_ref(), below).unwrap();
+        solve(a.as_ref(), below).unwrap();
+        assert!(matches!(
+            SmallQr::factor(a.as_ref(), 0.5),
+            Err(Error::SingularMatrix { .. })
+        ));
+        assert!(matches!(
+            solve(a.as_ref(), 0.5),
+            Err(Error::SingularMatrix { .. })
+        ));
+        a[(0, 3)] = f64::NAN;
+        a[(2, 1)] = f64::INFINITY;
+        let err = Error::NonFiniteInput {
+            name: "a".to_owned(),
+            index: 6,
+        };
+        assert_eq!(SmallQr::factor(a.as_ref(), 0.).unwrap_err(), err);
+        assert_eq!(solve(a.as_ref(), 0.).unwrap_err(), err);
     }
 
     #[test]

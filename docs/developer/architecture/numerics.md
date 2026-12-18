@@ -108,6 +108,31 @@ the two remaining norms change from $(9,1)$ to $(0,1)$. Both `ColPivQr`
 and `orthonormal_basis` retain two directions. The basic solution is
 $(1,0,2)^\top$ and the leverage diagonal is $(1,1,0)^\top$.
 
+### Keep the response in range when columns have different scales
+
+Take $A=\operatorname{diag}(10^{300},10^{-300})$ and
+$b=(10^{300},10^{-300})^\top$. The exact solution is $(1,1)^\top$.
+Giving the largest entry of $b$ 223 bits of headroom can erase the second
+component. In this example the resulting solution $(1,0)^\top$ has a
+relative residual too small to represent in binary64.
+
+The [QR solvers](../../../crates/linearspan-dense/src/qr/solve.rs) choose a
+separate shift for each right-hand side. If a downward shift could produce
+subnormals, an equilibrated solve checks that scaling every entry back
+recovers its original value. The smallest entry alone is insufficient.
+An even significand can survive a shift that rounds a larger odd one.
+If the check fails, the solver leaves that column unshifted.
+
+For [small QR](../../../crates/linearspan-dense/src/qr_small/panel.rs), a
+coefficient is $x=2^s y/d$ with $1\le d\le 2\sqrt m$ for $m$ rows.
+Dividing before restoring the exponent can round twice. For example,
+$\operatorname{nextUp}(2)/(1.5\cdot2^{1023})$ rounds to
+$3\,002\,399\,751\,580\,331$ units of $2^{-1074}$. Dividing by 1.5
+first gives one extra unit. Small QR forms the numerator first. If it would
+overflow or become subnormal, shifting both operands by 64 bits keeps them
+normal whenever the final quotient can round to a finite nonzero value.
+The last division then rounds directly to the result's scale.
+
 ### Pivoting with a deferred trailing update
 
 The [pivoted panel](../../../crates/linearspan-dense/src/qr/factor.rs) represents

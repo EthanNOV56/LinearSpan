@@ -51,11 +51,21 @@ fn safe_window_shift(min_exp: i32, max_exp: i32) -> i32 {
 /// Compute a centered power-of-two shift for column `col` of `b` ($m \times \text{nrhs}$).
 #[inline]
 fn rhs_col_shift(b: MatRef<'_, f64>, col: usize, equilibrated: bool) -> i32 {
+    rhs_shift((0..b.nrows()).map(|i| b[(i, col)]), equilibrated).unwrap_or(0)
+}
+
+/// A reusable or one-shot QR solve must apply the same reversible scaling
+/// to each equilibrated RHS. A zero column needs no projection.
+#[inline]
+pub(crate) fn rhs_shift(
+    mut values: impl Iterator<Item = f64> + Clone,
+    equilibrated: bool,
+) -> Option<i32> {
     // The exponent is monotone on the positive finite magnitudes.
     let mut lo = f64::INFINITY;
     let mut hi = 0.;
-    for i in 0..b.nrows() {
-        let av = b[(i, col)].abs();
+    for value in values.clone() {
+        let av = value.abs();
         if av > 0. && av < lo {
             lo = av;
         }
@@ -64,7 +74,7 @@ fn rhs_col_shift(b: MatRef<'_, f64>, col: usize, equilibrated: bool) -> i32 {
         }
     }
     if hi == 0. {
-        return 0;
+        return None;
     }
     let min_e = ilog2_floor_pos(lo);
     let max_e = ilog2_floor_pos(hi);
@@ -72,15 +82,14 @@ fn rhs_col_shift(b: MatRef<'_, f64>, col: usize, equilibrated: bool) -> i32 {
     // Equilibration can later amplify even one lost subnormal bit into a
     // unit error in x. Check the entire column since the smallest entry
     // may scale exactly while a larger odd significand rounds.
-    if equilibrated && shift < 0 && min_e + shift < -1022 {
-        for i in 0..b.nrows() {
-            let v = b[(i, col)];
-            if scale_by_pow2_exp(scale_by_pow2_exp(v, shift), -shift) != v {
-                return 0;
-            }
-        }
+    if equilibrated
+        && shift < 0
+        && min_e + shift < -1022
+        && values.any(|v| scale_by_pow2_exp(scale_by_pow2_exp(v, shift), -shift) != v)
+    {
+        return Some(0);
     }
-    shift
+    Some(shift)
 }
 
 // A normal binary64 power of two gives the same single rounding as

@@ -7,6 +7,7 @@ mod factor;
 pub(crate) use factor::{factor_pivoted_columns, scale_design};
 mod refine;
 mod solve;
+pub(crate) use solve::rhs_shift;
 pub(crate) mod weighted;
 
 use linearspan_blas::{axpy, dot};
