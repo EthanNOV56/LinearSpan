@@ -131,6 +131,24 @@ fn main() {
         }
     }
 
+    // A hidden low part can decide the sign of a two-by-two root.
+    // The original-input check must also fit a warmed zero problem.
+    {
+        let mut ws = Workspace::new();
+        let mut pair = Mat::zeros(2, 2);
+        SymEig::factor_into(pair.as_ref(), Par::Seq, &mut eig, &mut ws).unwrap();
+        pair[(0, 0)] = 1.;
+        pair[(1, 1)] = 1.;
+        pair[(0, 1)] = 2.;
+        pair[(1, 0)] = 2_f64.powi(-500);
+        for par in [Par::Seq, Par::Threads(4)] {
+            let before = snapshot();
+            let f = SymEig::factor_into(pair.as_ref(), par, &mut eig, &mut ws).unwrap();
+            assert_eq!(snapshot(), before, "two-by-two symmetric input check");
+            assert_eq!(f.eigenvalues(), [-2_f64.powi(-501), 2.]);
+        }
+    }
+
     // A zero warm-up must prepare the exact tridiagonal root check,
     // including the first size that borrows the D&C merge buffers.
     for n in [3, 128, 129] {

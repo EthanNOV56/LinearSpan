@@ -3,7 +3,6 @@
 
 use crate::qr_small::validate_tolerance;
 use crate::reuse::reserve;
-use crate::scale_by_pow2_exp;
 use crate::scaled::{Expansion, Scaled, ScaledScratch, sum_products, with_scaled};
 use linearspan_blas::{axpy, blas1::with_fma, dot};
 use linearspan_core::{
@@ -41,14 +40,6 @@ impl Scaled {
             });
         }
         Ok(value)
-    }
-
-    fn sqrt(self) -> Self {
-        let odd = self.exp.rem_euclid(2);
-        Self::new(
-            scale_by_pow2_exp(self.mant, odd as i32).sqrt(),
-            self.exp.div_euclid(2),
-        )
     }
 
     fn below_cutoff(self, tol: f64, original: Self) -> bool {

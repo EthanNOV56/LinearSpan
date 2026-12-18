@@ -34,6 +34,14 @@ impl Scaled {
         scale_by_pow2_exp(self.mant, e.clamp(-1076, 1024) as i32)
     }
 
+    pub(crate) fn sqrt(self) -> Self {
+        let odd = self.exp.rem_euclid(2);
+        Self::new(
+            scale_by_pow2_exp(self.mant, odd as i32).sqrt(),
+            self.exp.div_euclid(2),
+        )
+    }
+
     pub(crate) fn div(self, b: Self) -> Self {
         Self::new(self.mant / b.mant, self.exp - b.exp)
     }

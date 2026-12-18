@@ -194,47 +194,71 @@ impl Sturm<'_, '_> {
         (changes, equal + usize::from(n.hi == 0))
     }
 
-    fn above(&mut self, index: usize, negative: bool, bits: u64) -> bool {
-        let mut x = Term::parts(f64::from_bits(bits), true);
-        if negative {
-            x.coeff = -x.coeff;
-        }
-        let (count, hit) = self.count(x);
-        if (count..count + hit).contains(&index) {
+    fn rounded(&mut self, index: usize, negative: bool, estimate: f64) -> Result<f64> {
+        rounded_root(index, negative, estimate, |bits| {
+            let mut x = Term::parts(f64::from_bits(bits), true);
+            if negative {
+                x.coeff = -x.coeff;
+            }
+            Ok(self.count(x))
+        })
+    }
+}
+
+// The callback counts roots strictly below and exactly at the signed
+// midpoint following each nonnegative bit pattern in magnitude.
+pub(super) fn rounded_root(
+    index: usize,
+    negative: bool,
+    estimate: f64,
+    mut counts: impl FnMut(u64) -> Result<(usize, usize)>,
+) -> Result<f64> {
+    let mut above = |bits| -> Result<bool> {
+        let (below, equal) = counts(bits)?;
+        Ok(if (below..below + equal).contains(&index) {
             bits & 1 != 0
         } else if negative {
-            count > index
+            below > index
         } else {
-            count <= index
-        }
-    }
-
-    fn rounded(&mut self, index: usize, negative: bool, estimate: f64) -> f64 {
-        let mut lo = 0;
-        let mut hi = f64::INFINITY.to_bits();
-        // Most near-maximum roots are within a few ulps. Keep the
-        // search inside that interval only when the endpoint signs agree.
-        let seed = estimate.to_bits().min(hi);
-        if seed > 8 && self.above(index, negative, seed - 9) {
+            below <= index
+        })
+    };
+    let mut lo = 0;
+    let mut hi = f64::INFINITY.to_bits();
+    let seed = estimate.to_bits().min(hi);
+    // Well-scaled estimates usually round to the target or a neighbor.
+    // Keep the unrestricted search on the side where the root lies.
+    if seed > 0 && !above(seed - 1)? {
+        hi = seed - 1;
+        if hi > 0 && above(hi - 1)? {
+            lo = hi;
+        } else if seed > 8 && above(seed - 9)? {
             lo = seed - 8;
         }
-        if seed < hi - 8 && !self.above(index, negative, seed + 8) {
+    } else if seed < hi && above(seed)? {
+        lo = seed + 1;
+        if lo < hi && !above(lo)? {
+            hi = lo;
+        } else if hi - seed > 8 && !above(seed + 8)? {
             hi = seed + 8;
         }
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.above(index, negative, mid) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if negative {
-            -f64::from_bits(lo)
+    } else {
+        lo = seed;
+        hi = seed;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if above(mid)? {
+            lo = mid + 1;
         } else {
-            f64::from_bits(lo)
+            hi = mid;
         }
     }
+    Ok(if negative {
+        -f64::from_bits(lo)
+    } else {
+        f64::from_bits(lo)
+    })
 }
 
 // A dispatch threshold near the absolute backward error of a sweep.
@@ -283,7 +307,7 @@ fn correct(a: MatRef<'_, f64>, values: &mut [f64], max_exp: i32, buf: &mut [i64]
             || v.abs() <= cutoff
             || (*v < 0.) != (j < negative)
         {
-            *v = sturm.rounded(j, j < negative, v.abs());
+            *v = sturm.rounded(j, j < negative, v.abs())?;
             if !v.is_finite() || *v == 0. {
                 return Err(Error::NumericalInstability {
                     detail: "a tridiagonal eigenvalue is out of range".to_owned(),
@@ -467,7 +491,7 @@ mod tests {
                 };
                 for seed in [0., d, f64::INFINITY] {
                     assert_eq!(
-                        s.rounded(usize::from(sign > 0.), sign < 0., seed),
+                        s.rounded(usize::from(sign > 0.), sign < 0., seed).unwrap(),
                         sign * expected
                     );
                 }

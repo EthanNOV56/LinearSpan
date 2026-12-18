@@ -15,10 +15,14 @@
 //! working entry lost precision during scaling. An unrepresentable
 //! eigenvalue produces [`Error::NumericalInstability`].
 //!
+//! For sensitive two-by-two problems, both solvers can count roots
+//! directly from the two input triangles before rounding their average.
+//!
 //! [`SymEig::nearest_psd`] first tries Gershgorin and shifted Cholesky
 //! certificates. A matrix that passes needs no spectral reconstruction.
 
 mod dc;
+mod pencil;
 mod qr_iter;
 mod sturm;
 mod tridiag;
@@ -494,6 +498,9 @@ impl SymEig {
         let (min_nonzero, max_abs) = bounds.unwrap_or_else(|| crate::spectral::magnitude_bounds(a));
         let min_exp = ilog2_floor_pos(min_nonzero);
         let max_exp = ilog2_floor_pos(max_abs);
+        if n == 2 && pencil::needs_symmetric(a, min_exp, max_exp) {
+            return pencil::symmetric(a, d, q);
+        }
         let scaling = sturm::Scaling::new(a, min_exp, max_exp);
         let global_shift = scaling.shift();
         let reduced = reduced && !scaling.use_qr();
@@ -1241,6 +1248,9 @@ impl GenSymEig {
     /// Otherwise it uses [`EquilibratedCholesky`] congruence reduction ($C_B = D_B B D_B = L_C L_C^\top$,
     /// $M = L_C^{-1} (D_B A D_B) L_C^{-\top}$) followed by [`SymEig`] and triangular
     /// back-transformation $V = D_B L_C^{-\top} U$ using the same worker budget.
+    /// For a nearly singular two-by-two `b` or a spectrum near a range
+    /// boundary, the solver checks the original entries and verifies
+    /// the stored columns in the inner product defined by `b`.
     ///
     /// # Errors
     ///
@@ -1248,7 +1258,9 @@ impl GenSymEig {
     /// `a` or `b` is not square or `a.shape() != b.shape()`, [`Error::NonFiniteInput`] on
     /// non-finite entries, [`Error::NotPositiveDefinite`] if `b` (symmetrized) is not strictly
     /// positive definite, [`Error::ConvergenceFailure`] if tridiagonal QR fails to converge, or
-    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`].
+    /// [`Error::AllocationFailed`] on allocation failure. Returns
+    /// [`Error::NumericalInstability`] for a detected loss of range or
+    /// when the two-by-two basis loses orthogonality after rounding.
     pub fn factor(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Self> {
         Self::factor_with_par(a, b, auto_factor_par(a.nrows(), a.ncols()))
     }
@@ -1278,6 +1290,16 @@ impl GenSymEig {
             return Self::diagonal(a, b);
         }
 
+        let trial = Self::reduce(a, b, par);
+        if n == 2 {
+            pencil::finish(a, b, trial)
+        } else {
+            trial
+        }
+    }
+
+    fn reduce(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        let n = a.nrows();
         let eq_chol_b = EquilibratedCholesky::factor_validated(
             b,
             par,
@@ -1476,6 +1498,59 @@ mod tests {
         tridiag_unblocked_col_major,
     };
     use super::{GenSymEig, SymEig, SymEigBuffer, tridiag_eig_qr};
+
+    #[test]
+    fn ordinary_pair_uses_both_triangles_at_rounding_boundaries() {
+        let tiny = f64::from_bits(1);
+        let big = f64::MAX;
+        let lead = 2_f64.powi(1023);
+        let mut out = SymEigBuffer::default();
+        let mut ws = Workspace::new();
+        let k = 2_f64.powi(27) + 1.;
+        let diag = 2. * (k * k - 1.) * tiny;
+        // Even for an exactly symmetric pair, rounding the scaled
+        // small root before restoring units can discard its sign.
+        // In units of tiny, P(-1/2) = -3/4 for the first pair.
+        for (entries, values) in [
+            ([diag, k * tiny, k * tiny, 0.], [-tiny, diag]),
+            ([1., 2., 2_f64.powi(-60), 1.], [-2_f64.powi(-61), 2.]),
+            ([1., 2., 2_f64.powi(-500), 1.], [-2_f64.powi(-501), 2.]),
+            ([1., 2., 3. * tiny, 1.], [-2. * tiny, 2.]),
+            ([1., 2., 0., 1.], [0., 2.]),
+            ([lead, 2_f64.powi(-25), -tiny, tiny], [tiny, lead]),
+            ([big, 2_f64.powi(971), -1., big], [big, big]),
+        ] {
+            let a = MatRef::from_row_major_slice(&entries, 2, 2).unwrap();
+            let owned = SymEig::factor(a).unwrap();
+            assert_eq!(owned.eigenvalues(), values);
+            let f = SymEig::factor_into(a.transpose(), Par::Threads(4), &mut out, &mut ws).unwrap();
+            for (j, value) in values.into_iter().enumerate() {
+                assert_eq!(f.eigenvalues()[j].to_bits(), value.to_bits());
+                for i in 0..2 {
+                    assert_eq!(
+                        owned.eigenvectors()[(i, j)].to_bits(),
+                        f.eigenvectors()[(i, j)].to_bits()
+                    );
+                }
+            }
+        }
+        for entries in [
+            [1., 2., tiny, 1.],
+            [lead.next_up(), 2_f64.powi(-25), 2_f64.powi(-78), tiny],
+            [
+                big,
+                2_f64.powi(998),
+                -1.25 * 2_f64.powi(944),
+                2_f64.powi(971),
+            ],
+        ] {
+            let a = MatRef::from_row_major_slice(&entries, 2, 2).unwrap();
+            assert!(matches!(
+                SymEig::factor_into(a, Par::Seq, &mut out, &mut ws),
+                Err(Error::NumericalInstability { .. })
+            ));
+        }
+    }
 
     #[test]
     fn diagonal_spectrum_preserves_extremes_and_checks_both_triangles() {
