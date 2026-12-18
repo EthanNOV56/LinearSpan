@@ -39,7 +39,7 @@
   - $O(p^2)$ in-place row update and two-stack $R$-merge replacing `so-reg/src/linear.rs` rolling/recursive OLS helpers.
 
 ### 1.4 Thin & Divide-and-Conquer SVD (`svd.rs`) — $A = U \Sigma V^\top$
-- **Built-in extreme-scale equilibration:** Exact power-of-two scaling whenever $\max |A_{ij}| \notin [10^{-100}, 10^{100}]$, verifying rescaled singular values remain finite.
+- **Extreme-scale equilibration.** Choose a common power of two with enough headroom for the largest entry while preserving every significand. A span covering both ends of binary64 can require a zero shift. Rescaled singular values must be finite. When a shared RHS or solution scale would erase a retained mode, use separate exponents for the projected components and round each output sum directly to binary64.
 - **Two-wave MVP implementation:**
   - **Wave 1 (`inherit` + `carbon-high` audit):** Blocked Golub–Kahan Householder bidiagonalization (with QR pre-reduction when $m \ge 1.6 n$ or $n \ge 1.6 m$ for fast tall-skinny SVD!) + Demmel–Kahan zero-shift implicit QR iteration.
   - **Wave 2 (`carbon-high`, before MVP closeout):** Divide-and-Conquer bidiagonal SVD (secular equation solver + deflation + Gu–Eisenstat orthogonality) dispatched automatically for $\min(m, n) \ge 128$, differentially verified against Wave 1 QR and SciPy/LAPACK.

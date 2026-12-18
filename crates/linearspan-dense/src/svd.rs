@@ -24,6 +24,7 @@ mod dc_tests;
 mod secular;
 pub use buffer::ThinSvdBuffer;
 mod qr_iter;
+mod range;
 
 pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
 pub(crate) use qr_iter::bidiag_svd_qr;
@@ -31,8 +32,7 @@ pub(crate) use qr_iter::bidiag_svd_qr;
 use linearspan_blas::{dot, gemv_into, gemv_t_into};
 use linearspan_core::{
     Col, ColMut, ColRef, Error, Execution, Mat, MatMut, MatRef, Par, Result, Workspace,
-    auto_factor_par, auto_gemm_par, l2_norm, validate_finite_mat_named,
-    validate_finite_slice_named,
+    auto_factor_par, auto_gemm_par, validate_finite_mat_named, validate_finite_slice_named,
 };
 
 use crate::{centered_rhs_shift, exceeds_rel_threshold, ilog2_floor_pos, scale_by_pow2_exp};
@@ -71,29 +71,10 @@ fn resolve_opt_rel_tol(name: &str, tol: Option<f64>, nrows: usize, ncols: usize)
     }
 }
 
-/// Compute a safe power-of-two shift for a RHS column whose nonzero binary exponents span
-/// `[min_exp, max_exp]`, preserving ultra-wide `[2^-1074, 2^1020]` spans without premature flush.
+/// Keep all nonzero RHS entries normal, with room for a column dot
+/// product. A wider column uses independent exponents for the modes.
 #[inline]
-fn safe_window_shift(min_exp: i32, max_exp: i32) -> i32 {
-    let ideal = centered_rhs_shift(min_exp, max_exp);
-    let hi_max = 1000_i64 - i64::from(max_exp);
-    let lo_norm = -1022_i64 - i64::from(min_exp);
-    if lo_norm <= hi_max {
-        i64::from(ideal).clamp(lo_norm, hi_max) as i32
-    } else {
-        let hi_hard = 1020_i64 - i64::from(max_exp);
-        let lo_sub = -1074_i64 - i64::from(min_exp);
-        if lo_sub <= hi_hard {
-            i64::from(ideal).clamp(lo_sub, hi_hard) as i32
-        } else {
-            hi_hard.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-        }
-    }
-}
-
-/// Compute the safe power-of-two shift for column `col` of `b`.
-#[inline]
-fn rhs_col_shift(b: MatRef<'_, f64>, col: usize) -> i32 {
+fn rhs_col_shift(b: MatRef<'_, f64>, col: usize) -> Option<i32> {
     let mut min_e = i32::MAX;
     let mut max_e = i32::MIN;
     for i in 0..b.nrows() {
@@ -105,10 +86,10 @@ fn rhs_col_shift(b: MatRef<'_, f64>, col: usize) -> i32 {
         }
     }
     if max_e == i32::MIN {
-        0
-    } else {
-        safe_window_shift(min_e, max_e)
+        return Some(0);
     }
+    let (lo, hi) = (-980 - min_e, 980 - max_e);
+    (lo <= hi).then(|| centered_rhs_shift(min_e, max_e).clamp(lo, hi))
 }
 
 /// Thin Singular Value Decomposition $A = U \Sigma V^\top$ of an $m \times n$ real matrix ($k = \min(m, n)$),
@@ -247,10 +228,10 @@ impl ThinSvd {
     /// Minimum-$\ell_2$-norm least-squares solution $x = V_r \Sigma_r^{-1} U_r^\top b$ for a single
     /// RHS column vector `b`, truncating singular values $\le \tau_{\text{rel}} \cdot \sigma_{\max}$.
     ///
-    /// Uses exact power-of-two RHS and singular-value windowing so extreme-scale systems
-    /// (`f64::from_bits(1)..1e308`) retain full mantissa accuracy, and fails closed with
-    /// [`Error::NumericalInstability`] if a mathematically nonzero projection overflows `f64::MAX`
-    /// or underflows completely to zero.
+    /// Uses exact power-of-two windows. When a shared window cannot
+    /// preserve the retained modes, projects each one with its own binary
+    /// exponent. Returns [`Error::NumericalInstability`] for range failure,
+    /// including a nonzero component rounding to zero in the scaled sum.
     ///
     /// # Errors
     ///
@@ -374,13 +355,16 @@ impl ThinSvd {
         let u_r = self.u.as_ref().subcols(0, r)?;
         let v_r = self.v.as_ref().subcols(0, r)?;
 
-        for col in 0..nrhs {
-            let b_shift = rhs_col_shift(b, col);
+        let wide = self.needs_split_exponents(r);
+        'columns: for col in 0..nrhs {
+            let Some(b_shift) = rhs_col_shift(b, col).filter(|_| !wide) else {
+                self.solve_separate_exponents(b, col, &mut y_buf[..r], b_buf, &mut out)?;
+                continue;
+            };
             for (i, slot) in b_buf.iter_mut().enumerate() {
                 *slot = scale_by_pow2_exp(b[(i, col)], b_shift);
             }
-            let b_tilde_norm = l2_norm(b_buf);
-            if b_tilde_norm == 0.0 {
+            if b_buf.iter().all(|&value| value == 0.0) {
                 for i in 0..n {
                     out[(i, col)] = 0.0;
                 }
@@ -390,21 +374,18 @@ impl ThinSvd {
             let y_r = &mut y_buf[..r];
             gemv_t_into(0.0, y_r, 1.0, u_r, b_buf)?;
 
-            // Distinguish genuine nonzero range projection from O(m * eps * ||b||_2) inner-product
-            // roundoff when `b` lies in the orthogonal complement Null(A^T).
-            let ortho_noise_floor = (m as f64) * 8.0 * f64::EPSILON * b_tilde_norm;
-            let mut had_significant_y = false;
             let mut min_z_exp = i64::MAX;
             let mut max_z_exp = i64::MIN;
             for (j, yj) in y_r.iter_mut().enumerate() {
                 let y_val = *yj;
-                if y_val.abs() > ortho_noise_floor {
-                    had_significant_y = true;
-                }
                 if y_val != 0.0 {
                     let e_sv = ilog2_floor_pos(self.s[j]);
                     let m_sv = scale_by_pow2_exp(self.s[j], -e_sv);
                     let q_j = y_val / m_sv;
+                    if !q_j.is_normal() {
+                        self.solve_separate_exponents(b, col, y_r, b_buf, &mut out)?;
+                        continue 'columns;
+                    }
                     *yj = q_j;
                     let e_z = i64::from(ilog2_floor_pos(q_j.abs())) - i64::from(e_sv);
                     min_z_exp = min_z_exp.min(e_z);
@@ -421,12 +402,12 @@ impl ThinSvd {
 
             let ideal_z_shift = -((min_z_exp + max_z_exp) / 2);
             let hi_z_cap = 980 - max_z_exp;
-            let lo_z_cap = -1022 - min_z_exp;
-            let z_shift = if lo_z_cap <= hi_z_cap {
-                ideal_z_shift.clamp(lo_z_cap, hi_z_cap)
-            } else {
-                hi_z_cap
-            };
+            let lo_z_cap = -980 - min_z_exp;
+            if lo_z_cap > hi_z_cap {
+                self.solve_separate_exponents(b, col, y_r, b_buf, &mut out)?;
+                continue;
+            }
+            let z_shift = ideal_z_shift.clamp(lo_z_cap, hi_z_cap);
 
             for (j, qj) in y_r.iter_mut().enumerate() {
                 if *qj != 0.0 {
@@ -441,10 +422,9 @@ impl ThinSvd {
             let mut any_nonzero_x = false;
             for (i, &xv) in x_buf.iter().enumerate() {
                 let val = scale_by_pow2_i64(xv, total_unscale);
-                if !val.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "ThinSvd::solve_ls_mat_into overflowed finite f64 range".to_owned(),
-                    });
+                if !val.is_finite() || (val == 0.0 && xv != 0.0) {
+                    self.solve_separate_exponents(b, col, y_r, b_buf, &mut out)?;
+                    continue 'columns;
                 }
                 let clean = if val == 0.0 { 0.0 } else { val };
                 if clean != 0.0 {
@@ -453,10 +433,8 @@ impl ThinSvd {
                 out[(i, col)] = clean;
             }
 
-            if had_significant_y && !any_nonzero_x {
-                return Err(Error::NumericalInstability {
-                    detail: "ThinSvd::solve_ls_mat_into solution underflowed to zero".to_owned(),
-                });
+            if !any_nonzero_x {
+                self.solve_separate_exponents(b, col, y_r, b_buf, &mut out)?;
             }
         }
 
@@ -472,8 +450,8 @@ impl ThinSvd {
     ///
     /// Returns [`Error::NonFiniteInput`] if `tol` is non-finite, [`Error::InvalidInput`] if
     /// `tol < 0.0`, [`Error::AllocationFailed`] on allocation failure, or
-    /// [`Error::NumericalInstability`] if $A^+$ overflows `f64::MAX` or underflows completely to
-    /// zero when `rank > 0`.
+    /// [`Error::NumericalInstability`] if $A^+$ overflows `f64::MAX`, underflows completely,
+    /// or a nonzero entry in the separate-exponent path rounds to zero.
     pub fn pinv(&self, tol: Option<f64>) -> Result<Mat<f64>> {
         let mut out = Mat::<f64>::try_zeros(self.ncols, self.nrows)?;
         let par = auto_gemm_par(self.ncols, self.nrows, self.s.len());
@@ -519,6 +497,10 @@ impl ThinSvd {
             return Ok(());
         }
 
+        if self.needs_split_exponents(r) {
+            return self.pinv_separate_exponents(r, &mut out);
+        }
+
         let k = self.s.len();
         let wt_max_elems = k.checked_mul(n).ok_or(Error::AllocationFailed {
             bytes: usize::MAX,
@@ -541,8 +523,7 @@ impl ThinSvd {
         let (ut_buf, _) = rest.try_alloc::<f64>(r * m)?;
 
         // Symmetric factor splitting `\Sigma_r^{-1} = \Sigma_r^{-1/2} \Sigma_r^{-1/2}` across `V_r`
-        // and `U_r` halves the binary exponent span (`2000` bits -> `1000` bits) so `600`-decade
-        // matrices (`diag(1e300, 1e-300)`) retain full 53-bit precision across every mode!
+        // and `U_r` halves the binary exponent span for the ordinary dot path.
         let q_max = (-ilog2_floor_pos(self.s[r - 1])).div_euclid(2);
         let q_min = (-ilog2_floor_pos(self.s[0])).div_euclid(2);
         let ideal_shift = -(q_min + q_max) / 2;

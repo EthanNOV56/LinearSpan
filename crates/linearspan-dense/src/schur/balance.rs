@@ -196,7 +196,7 @@ pub(super) fn prescale(h: &mut Mat<f64>, lo: usize, hi: usize) -> i32 {
     if max == i32::MIN {
         return 0;
     }
-    let shift = centered_spectrum_shift(min, max).max((-1022 - min).min(0));
+    let shift = centered_spectrum_shift(min, max);
     // The direct 1x1 and 2x2 solvers already handle large exponents.
     // Shifting them down could erase a small, representable root from
     // cancellation in the determinant even when every input survives.

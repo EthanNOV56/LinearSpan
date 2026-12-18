@@ -417,6 +417,45 @@ for $b\ne0$. A small residual can coexist with inaccurate coefficients
 on ill-conditioned data. [NIST regression checks](../crates/linearspan-bench/src/nist.rs)
 therefore score coefficients independently.
 
+### How a nonzero scale can still lose a mode
+
+Take $A=\mathrm{diag}(10^{-308},10^{308})$. A shift of $-38$ leaves the
+first entry nonzero but discards many of its low bits. Undoing the shift
+gives about $9.9995232\cdot10^{-309}$. A common downward shift $s$ must
+therefore satisfy $s\ge\min(0,-1022-e_{\min})$, where $e_{\min}$ is
+the smallest nonzero entry exponent. The bound keeps normal inputs
+normal and forbids shifting an existing subnormal down. The same rule
+applies to symmetric eigenvalues and spectral subproblems.
+
+A second failure can occur in the solve. With $A=I$ and
+$b=(\mathrm{MAX},2^{-1074})^\top$, the exact solution is $b$, yet a
+single centered shift can erase its second component. The
+[wide-range path](../crates/linearspan-dense/src/svd/range.rs) computes
+
+$$
+u_j^\top b=m_j 2^{h_j},\quad \sigma_j=d_j2^{g_j},\quad
+x_i=\sum_j v_{ij}(m_j/d_j)2^{h_j-g_j}.
+$$
+
+Each projection is accumulated exactly before rounding its normalized
+mantissa. Division takes place at ordinary scale. Each output sum uses
+an integer accumulator and rounds once, including when subnormal. A
+nonzero rounded projection can have exponent from $-2148$ through $2112$
+for at most $2^{64}$ binary64 products. Subtracting the singular-value
+exponent extends this to $[-3171,3186]$. The
+[shifted triple sum](../crates/linearspan-core/src/exact.rs) allows
+$\pm3200$ and uses 200 64-bit words per sign. The divisions and computed
+singular vectors still carry floating-point error.
+
+One subtlety is $b\in\mathrm{Null}(A^\top)$. The computed left basis can
+leave projection noise. Returning zero on the separate-exponent path
+requires the entire result to lie below half a subnormal ULP and each
+nonzero projection to be small relative to $\sum_i|u_{ij}b_i|$. A large
+unrelated entry of $b$ cannot mask genuine underflow of an isolated term.
+The [regression tests](../crates/linearspan-dense/tests/spectral_regressions.rs)
+cover both outcomes. The rational oracle checks each component, since
+a normwise error would miss total loss of the smaller one.
+
 ### A nonzero mode can round to zero
 
 For $A=\left[\begin{smallmatrix}a&b\\b&a\end{smallmatrix}\right]$, $b\ne0$,

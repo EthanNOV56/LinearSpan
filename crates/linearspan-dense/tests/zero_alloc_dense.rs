@@ -263,6 +263,11 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
     let mut svd_sol = Col::<f64>::zeros(p_qr);
     let mut svd_sol_mat = Mat::<f64>::zeros(p_qr, 3);
     let mut svd_pinv_out = Mat::<f64>::zeros(p_qr, m_qr);
+    let wide = Mat::from_row_major_slice(&[1e308, 0., 0., 1e-308], 2, 2).unwrap();
+    let wide_svd = ThinSvd::factor_thin(wide.as_ref()).unwrap();
+    let wide_b = Col::from_slice(&[1e308, 1e-308]);
+    let mut wide_sol = Col::<f64>::zeros(2);
+    let mut wide_pinv = Mat::<f64>::zeros(2, 2);
 
     // The last four rows form 4 I - 11ᵀ with a single ULP added to
     // A[3,3]. The positive last pivot needs the modular minor check.
@@ -452,6 +457,13 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
             .pinv_into(None, svd_pinv_out.as_mut(), Par::Seq, ws)
             .unwrap();
         acc += svd_sol[0] + svd_sol_mat[(0, 0)] + svd_pinv_out[(0, 0)];
+        wide_svd
+            .solve_ls_into(wide_b.as_ref(), Some(0.), wide_sol.as_mut(), ws)
+            .unwrap();
+        wide_svd
+            .pinv_into(Some(0.), wide_pinv.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += wide_sol[1] + wide_pinv[(0, 0)] * 1e308;
 
         acc
     };

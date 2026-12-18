@@ -409,10 +409,18 @@ type ProductMagnitude<const N: usize> = ([u64; N], u64, usize);
 fn product_magnitude<const F: usize, const N: usize>(
     terms: impl IntoIterator<Item = [f64; F]>,
 ) -> Result<Option<ProductMagnitude<N>>> {
-    // The two private instantiations below use (3,100) and (4,133).
+    shifted_magnitude::<F, N, 0>(terms.into_iter().map(|v| (v, 0)))
+}
+
+fn shifted_magnitude<const F: usize, const N: usize, const LIMIT: i32>(
+    terms: impl IntoIterator<Item = ([f64; F], i32)>,
+) -> Result<Option<ProductMagnitude<N>>> {
+    // In units of 2^(-1074 F - LIMIT), either sign needs at most
+    // F * 2098 + 2 * LIMIT + 64 bits, including all carries.
+    const { assert!(N * 64 >= F * 2098 + 2 * LIMIT as usize + 64) };
     let mut pos = [0_u64; N];
     let mut neg = [0_u64; N];
-    for (index, factors) in terms.into_iter().enumerate() {
+    for (index, (factors, shift)) in terms.into_iter().enumerate() {
         if !factors.iter().all(|x| x.is_finite()) {
             return Err(Error::NonFiniteInput {
                 name: if F == 3 {
@@ -424,10 +432,16 @@ fn product_magnitude<const F: usize, const N: usize>(
                 index,
             });
         }
+        if !(-LIMIT..=LIMIT).contains(&shift) {
+            return Err(Error::InvalidInput {
+                detail: format!("product {index} binary shift {shift} exceeds ±{LIMIT}"),
+            });
+        }
         if factors.contains(&0.0) {
             continue;
         }
         let (first, mut offset) = integer_parts(factors[0].to_bits());
+        offset += (shift + LIMIT) as usize;
         let mut sign = factors[0].to_bits();
         let mut words = [0u64; F];
         words[0] = first;
@@ -475,10 +489,43 @@ fn product_magnitude<const F: usize, const N: usize>(
 /// [`Error::NumericalInstability`] when a nonzero sum rounds to zero or
 /// the result rounds to infinity. Exact cancellation returns positive zero.
 pub fn sum_triple_products(terms: impl IntoIterator<Item = [f64; 3]>) -> Result<f64> {
-    let Some((mag, sign, msb)) = product_magnitude::<3, PRODUCT_WORDS>(terms)? else {
+    checked_product_sum(product_magnitude::<3, PRODUCT_WORDS>(terms)?, PRODUCT_UNIT)
+}
+
+/// Sum `x*y*z*2^shift` with independent integer shifts in `-3200..=3200`.
+/// Products and cancellation are exact, with one final round to nearest
+/// binary64, ties to even. Zero cancellation returns positive zero.
+/// Uses fixed stack storage and accepts up to `usize::MAX` terms.
+///
+/// StatOxide and alfa.rs use this through thin SVD when a single scaling
+/// would lose a retained mode. The exponent limit covers the entire
+/// binary64 range of a dot product divided by a positive singular value.
+/// A dot of at most 2^64 terms has exponent in [-2148, 2112] when nonzero.
+/// Removing a singular value's exponent extends this to [-3171, 3186].
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] for a non-finite factor,
+/// [`Error::InvalidInput`] for a shift outside the allowed interval, and
+/// [`Error::NumericalInstability`] for a nonzero sum rounding to zero or
+/// an unrepresentable result.
+pub fn sum_scaled_triple_products(terms: impl IntoIterator<Item = ([f64; 3], i32)>) -> Result<f64> {
+    const LIMIT: i32 = 3200;
+    const WORDS: usize = (3 * 2098 + 2 * LIMIT as usize + 64).div_ceil(64);
+    checked_product_sum(
+        shifted_magnitude::<3, WORDS, LIMIT>(terms)?,
+        PRODUCT_UNIT - LIMIT,
+    )
+}
+
+fn checked_product_sum<const N: usize>(
+    magnitude: Option<ProductMagnitude<N>>,
+    unit: i32,
+) -> Result<f64> {
+    let Some((mag, sign, msb)) = magnitude else {
         return Ok(0.0);
     };
-    let value = round_binary64(&mag, sign, msb, PRODUCT_UNIT);
+    let value = round_binary64(&mag, sign, msb, unit);
     if value == 0.0 || !value.is_finite() {
         return Err(Error::NumericalInstability {
             detail: "sum of triple products is outside the representable range".to_owned(),
@@ -634,6 +681,38 @@ mod tests {
                 index: 0
             }
         );
+    }
+
+    #[test]
+    fn shifted_triples_cancel_across_thousands_of_bits_and_round_only_once() {
+        use super::sum_scaled_triple_products as sum;
+        let tiny = f64::from_bits(1);
+        let max = f64::MAX;
+        let large = ([max; 3], 3200);
+        let negative = ([-max, max, max], 3200);
+        let low = ([tiny; 3], -3200);
+        let half = ([tiny, 1., 1.], -1);
+        assert_eq!(sum([large, negative]).unwrap().to_bits(), 0);
+        assert_eq!(sum([large, half, low, negative]).unwrap(), tiny);
+        assert_eq!(sum([([tiny, 3., 1.], -1)]).unwrap(), 2. * tiny);
+        assert_eq!(sum([([tiny, 1., 1.], 1074)]).unwrap(), 1.);
+        assert_eq!(sum([([max, 1., 1.], -1023)]).unwrap(), 2.0 - f64::EPSILON);
+        for terms in [[large], [low], [half]] {
+            assert!(matches!(
+                sum(terms),
+                Err(Error::NumericalInstability { .. })
+            ));
+        }
+        for shift in [i32::MIN, -3201, 3201, i32::MAX] {
+            assert!(matches!(
+                sum([([0.; 3], shift)]),
+                Err(Error::InvalidInput { .. })
+            ));
+        }
+        assert!(matches!(
+            sum([low, ([1., f64::NAN, 0.], 0)]),
+            Err(Error::NonFiniteInput { index: 1, .. })
+        ));
     }
 
     #[test]

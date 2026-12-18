@@ -295,6 +295,30 @@ impl Fixtures {
             self.matrix(m.as_ref());
             self.vector(&[q]);
         }
+        let tiny = f64::from_bits(1);
+        let max = f64::MAX;
+        for (diagonal, rhs) in [
+            ([1., 1.], [max, tiny]),
+            ([tiny, max], [tiny, -max]),
+            ([1e-308, 1e308], [1., -1.]),
+            ([1e308, 1e-308], [-1., 1.]),
+        ] {
+            let a = Mat::from_fn(2, 2, |i, j| if i == j { diagonal[i] } else { 0. });
+            let b = linearspan::Col::from_slice(&rhs);
+            let svd = ThinSvd::factor_thin(a.as_ref()).map_err(|e| e.to_string())?;
+            let eig = SymEig::factor(a.as_ref()).map_err(|e| e.to_string())?;
+            let x = svd
+                .solve_ls(b.as_ref(), Some(0.))
+                .map_err(|e| e.to_string())?;
+            self.vector(&diagonal);
+            self.vector(&rhs);
+            self.vector(svd.singular_values());
+            self.vector(eig.eigenvalues());
+            self.vector(x.as_slice());
+            if diagonal.iter().all(|x| x.recip().is_finite()) {
+                self.matrix(svd.pinv(Some(0.)).map_err(|e| e.to_string())?.as_ref());
+            }
+        }
         Ok(())
     }
 

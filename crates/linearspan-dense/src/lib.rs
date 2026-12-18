@@ -83,11 +83,11 @@ pub(crate) fn centered_spectrum_shift(min_exp: i32, max_exp: i32) -> i32 {
     let s = if lo_cap <= hi_cap {
         (-mid).clamp(lo_cap, hi_cap)
     } else {
-        // Ultra-wide `(1990, 2097]`-bit span (e.g. `diag(1e308, f64::from_bits(1))`): maximize top
-        // headroom without flushing `min_exp` below `2^-1074`.
-        let lo_sub = -1074_i64 - i64::from(min_exp);
-        let hi_hard = 1023_i64 - i64::from(max_exp);
-        hi_cap.max(lo_sub).min(hi_hard)
+        // With a wider span, a nonzero rounded subnormal may still
+        // have lost most of its significand. Never push a normal entry
+        // below the normal range or shift an existing subnormal down.
+        let lossless = (-1022_i64 - i64::from(min_exp)).min(0);
+        hi_cap.max(lossless)
     };
     s.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }

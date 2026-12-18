@@ -351,6 +351,33 @@ def analytic():
         q = Fraction(read(1).item())
         yield f"quad_form sign={sign}", 0, dict(relative=float(abs(q / (m * v * v) - 1)))
 
+    # Use rational division on the actual binary64 inputs. A global
+    # normwise check would be insensitive to losing the smaller entry.
+    tiny = float.fromhex("0x0.0000000000001p-1022")
+    high = sys.float_info.max
+    for label, diag, rhs in (
+        ("identity", [1, 1], [high, tiny]),
+        ("endpoints", [tiny, high], [tiny, -high]),
+        ("ascending", [1e-308, 1e308], [1, -1]),
+        ("descending", [1e308, 1e-308], [-1, 1]),
+    ):
+        d, b = operand(diag).ravel(), operand(rhs).ravel()
+        sigma, eig, x = (read(2).ravel() for _ in range(3))
+        ref = np.array([float(Fraction(v) / Fraction(a)) for v, a in zip(b, d, strict=True)])
+        # Consecutive positive binary64 numbers have consecutive bit patterns.
+        def distance(actual, expected):
+            return max(abs(int(u) - int(v)) for u, v in
+                       zip(actual.view("u8"), expected.view("u8"), strict=True))
+
+        metrics = dict(svd=distance(sigma, np.sort(d)[::-1]),
+                       eigenvalues=distance(eig, np.sort(d)),
+                       solution=distance(x, ref))
+        if tiny not in d:
+            inv = read(2, 2)
+            ref_inv = np.diag([float(1 / Fraction(v)) for v in d])
+            metrics["inverse"] = distance(inv.ravel(), ref_inv.ravel())
+        yield f"Mixed exponents {label}", 0, metrics
+
 
 def report(*suites):
     passed = total = 0

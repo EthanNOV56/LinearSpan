@@ -1,7 +1,7 @@
-//! Public-path regressions for applying Householder reflectors after a D&C solve.
+//! Public-path regressions for spectral bases, scaling and solves.
 
 use linearspan_blas::gemm;
-use linearspan_core::{Mat, MatRef, Par, Result, frobenius_norm};
+use linearspan_core::{Col, Error, Mat, MatRef, Par, Result, frobenius_norm};
 use linearspan_dense::{SymEig, ThinSvd};
 
 fn same_bits(a: MatRef<'_, f64>, b: MatRef<'_, f64>) {
@@ -109,4 +109,109 @@ fn interleaved_poles_restore_the_original_basis_across_thread_counts() {
         assert!(orthogonality_defect(svd.v()).unwrap() < 1e-12);
         assert!(reconstruction_error(a, svd.u(), svd.singular_values(), svd.v()).unwrap() < 1e-12);
     }
+}
+
+#[test]
+fn extreme_diagonals_and_rhs_retain_independent_significands() {
+    let tiny = f64::from_bits(1);
+    let max = f64::MAX;
+    let eye = ThinSvd::factor_thin(Mat::identity(2, 2).as_ref()).unwrap();
+    let mut backing = [f64::NAN; 14];
+    let columns = [
+        [max, tiny],
+        [1e308, 1e-308],
+        [tiny, -max],
+        [-1e-300, max],
+        [0., 0.],
+    ];
+    for (j, &[a, b]) in columns.iter().enumerate() {
+        backing[j * 3] = a;
+        backing[j * 3 + 1] = b;
+    }
+    let rhs = MatRef::from_strided_slice(&backing, 2, columns.len(), 1, 3).unwrap();
+    same_bits(eye.solve_ls_mat(rhs, None).unwrap().as_ref(), rhs);
+    let mut ws = linearspan_core::Workspace::new();
+    let mut output = Mat::from_fn_row_major(2, columns.len() + 2, |_, _| f64::NAN);
+    eye.solve_ls_mat_into(
+        rhs,
+        None,
+        output.as_mut().subcols_mut(1, columns.len()).unwrap(),
+        Par::Threads(4),
+        &mut ws,
+    )
+    .unwrap();
+    same_bits(output.as_ref().subcols(1, columns.len()).unwrap(), rhs);
+    assert!(output[(0, 0)].is_nan() && output[(1, columns.len() + 1)].is_nan());
+
+    for lo in [
+        tiny,
+        f64::from_bits(31),
+        1e-308,
+        f64::MIN_POSITIVE,
+        1.53e-300,
+    ] {
+        for hi in [1.12e300, 1e308, max] {
+            let a = Mat::from_row_major_slice(&[lo, 0., 0., hi], 2, 2).unwrap();
+            let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+            let eig = SymEig::factor(a.as_ref()).unwrap();
+            assert_eq!(svd.singular_values(), &[hi, lo]);
+            assert_eq!(eig.eigenvalues(), &[lo, hi]);
+            let b = Col::from_slice(&[lo, -hi]);
+            let solution = svd.solve_ls(b.as_ref(), Some(0.)).unwrap();
+            assert_eq!(solution.as_slice(), &[1., -1.]);
+            assert_eq!(
+                svd.solve_ls(b.as_ref(), None).unwrap().as_slice(),
+                &[0., -1.]
+            );
+            if lo.recip().is_finite() {
+                let pinv = svd.pinv(Some(0.)).unwrap();
+                let x = svd
+                    .solve_ls(Col::from_slice(&[1., 1.]).as_ref(), Some(0.))
+                    .unwrap();
+                for (i, d) in [lo, hi].into_iter().enumerate() {
+                    let reference = d.recip().to_bits();
+                    assert!(pinv[(i, i)].to_bits().abs_diff(reference) <= 1);
+                    assert!(x[i].to_bits().abs_diff(reference) <= 1);
+                    assert_eq!(pinv[(i, 1 - i)], 0.);
+                }
+            } else {
+                assert!(matches!(
+                    svd.pinv(Some(0.)),
+                    Err(Error::NumericalInstability { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn extreme_null_projection_and_unrepresentable_components_are_distinct() {
+    let tiny = f64::from_bits(1);
+    let svd = ThinSvd::factor_thin(Mat::from_fn(2, 2, |_, _| 4e307).as_ref()).unwrap();
+    let zero = svd
+        .solve_ls(Col::from_slice(&[1e-100, -1e-100]).as_ref(), None)
+        .unwrap();
+    assert_eq!(zero.as_slice(), &[0., 0.]);
+    assert!(matches!(
+        svd.solve_ls(Col::from_slice(&[1e-100, 1e-100]).as_ref(), None),
+        Err(Error::NumericalInstability { .. })
+    ));
+    // The only active product is tiny. A huge component in Null(Aᵀ)
+    // cannot make that contribution a cancellation of opposite signs.
+    let single =
+        ThinSvd::factor_thin(Mat::from_row_major_slice(&[2., 0.], 2, 1).unwrap().as_ref()).unwrap();
+    assert!(matches!(
+        single.solve_ls(Col::from_slice(&[tiny, f64::MAX]).as_ref(), None),
+        Err(Error::NumericalInstability { .. })
+    ));
+    let diag = ThinSvd::factor_thin(
+        Mat::from_row_major_slice(&[1., 0., 0., 2.], 2, 2)
+            .unwrap()
+            .as_ref(),
+    )
+    .unwrap();
+    assert!(matches!(
+        diag.solve_ls(Col::from_slice(&[8., tiny]).as_ref(), None),
+        Err(Error::NumericalInstability { .. })
+    ));
 }
