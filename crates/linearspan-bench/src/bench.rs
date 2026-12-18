@@ -34,12 +34,12 @@ use crate::data::{
 };
 
 #[derive(Clone, Copy)]
-struct Timing {
-    median_ns: f64,
-    min_ns: f64,
+pub(crate) struct Timing {
+    pub(crate) median_ns: f64,
+    pub(crate) min_ns: f64,
 }
 
-fn measure<F: FnMut() -> Result<(), String>>(
+pub(crate) fn measure<F: FnMut() -> Result<(), String>>(
     warmup: usize,
     samples: usize,
     inner_iters: usize,

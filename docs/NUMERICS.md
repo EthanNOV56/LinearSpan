@@ -92,6 +92,42 @@ For the matrix above, $G=\operatorname{diag}(0.01,0,1)$. The product $HG$
 is asymmetric, so this generalized inverse differs from the Moore–Penrose
 inverse. Use `ThinSvd::solve_ls` for a minimum-norm fit.
 
+## Separate the input polynomial from its rounded design
+
+Write $r=y-A\beta$ for the residual of a full-column-rank least-squares
+fit. Differentiating $A^\top r=0$ with respect to $A$ and $y$ gives
+
+$$
+d\beta=A^+(dy-dA\,\beta)+(A^\top A)^{-1}dA^\top r.
+$$
+
+A perturbation in the powers of a Vandermonde design can change the fitted
+coefficients even if a solver returns the exact optimum for its input.
+The [Filip check](../tools/scipy_oracles.py) solves three rational problems
+using the short decimal observations, binary64 observations with exact
+powers, and the actual binary64 powers supplied to Rust. Rational arithmetic
+avoids rounding in the small normal equations. The check independently
+requires every coordinate of $A^\top r$ to vanish exactly. Compare solver
+coefficients both to the certificate and to the last rational fit. Input
+and solver errors can partially cancel.
+
+## Weighted projections and zero-weight observations
+
+Let $x=(2^{1023},2^{-52})^\top$ and $W=\operatorname{diag}(0,2^{1022})$.
+Dividing by the largest entry rounds the second entry to zero. Yet
+$\|x\|_W=2^{459}$ and the unit direction $(2^{564},2^{-511})^\top$
+is representable. A zero weight excludes a row from the fit while leaving
+its predicted value relevant. For $y=(0,2^{-52})^\top$ the residual is
+$(-2^{1023},0)^\top$.
+
+The [weighted basis](../crates/linearspan-dense/src/qr/weighted.rs) keeps
+extreme products in binary exponent windows. For a single ray $q$, write
+$D=q^\top Wq$ and $S=q^\top Wy$. Form $(D y_i-S q_i)/D$ with the low
+parts of both inner products intact. Computing $S/D$ first can destroy
+a tiny residual. Since $P=q q^\top W/D$ satisfies $P^2=P$, one rational
+projection already represents $(I-P)^2$. Reapplying a correction after
+rounding can change rows of zero weight without feedback into the next fit.
+
 ## PCG must check the result the caller receives
 
 For a positive power of two $s$, solving $Ay=b/s$ yields $x=sy$. In exact
@@ -150,6 +186,30 @@ for $b\ne0$. A small residual can coexist with inaccurate coefficients
 on ill-conditioned data. [NIST regression checks](../crates/linearspan-bench/src/nist.rs)
 therefore score coefficients independently.
 
+### A nonzero mode can round to zero
+
+For $A=\left[\begin{smallmatrix}a&b\\b&a\end{smallmatrix}\right]$, $b\ne0$,
+the vector $(1,\operatorname{sign}(b))^\top/\sqrt{2}$ has Rayleigh
+quotient $a+|b|$. Check the eigenpair residual and reconstruction since a
+sorted spectrum alone would miss swapped vectors for negative $b$.
+
+Let $u=2^{-1074}$. The smaller eigenvalue of
+$u\left[\begin{smallmatrix}2&1\\1&1\end{smallmatrix}\right]$
+is $(3-\sqrt{5})u/2$. It is positive but rounds to zero. Changing the last
+diagonal to zero gives $(1-\sqrt{2})u$, which rounds to negative zero and
+can evade a check for negative eigenvalues.
+
+If a computed nonzero would become zero on restoring units, the
+[rank check](../crates/linearspan-dense/src/spectral_rank.rs) asks whether
+the original binary64 matrix has rank above the surviving count $r$. Work
+with the integer matrix obtained by dividing by $u$, or the sum with its
+transpose for symmetric problems. A nonzero minor of order $r+1$ modulo
+any odd prime proves a direction was lost. A zero residue alone is
+inconclusive. If all such minors vanish modulo distinct primes whose
+product exceeds their Hadamard bound, they vanish over the integers.
+This rare path can require several elimination passes. It cannot diagnose
+a mode that disappeared earlier during reduction.
+
 ## Symbolic fill belongs to an ordering
 
 Eliminating vertex $v$ joins every pair of remaining neighbors. Its column
@@ -159,3 +219,20 @@ $6+5+4+3+2+1=21$ entries. Eliminating the leaves first produces
 $5\cdot2+1=11$. The [independent graph test](../crates/linearspan-sparse/tests/amd_symbolic.rs)
 checks the count for the actual permutation against explicit elimination.
 A different solver's ordering requires its own bound.
+
+For example, build an upper KKT pattern with $4k$ primal and $7k$ dual
+vertices and a full diagonal. The seven dual blocks use the primal-block
+bit masks `[3,15,15,12,7,3,12]`. Each set bit adds all $k^2$ edges between
+the two blocks. For $k=12$, the AMD 0.2.2 permutation in the
+[reference workload](../crates/linearspan-bench/src/kkt.rs) requires 4,062
+strict entries. On the same input another order used 3,918 strict entries,
+or 4,050 with the diagonal. Even including that diagonal would underestimate
+the reference requirement. Applying the inverse permutation instead gives
+4,241 strict entries.
+
+Use `strict_lnz_for_order` on the assembled matrix and actual ordering.
+For $n$ vertices and $F$ strict entries the three CSC arrays occupy
+$(n+1+F)\operatorname{sizeof}(\text{usize})+F\operatorname{sizeof}(f64)$
+bytes of logical payload. On a 64-bit target this example needs 66,056 bytes.
+The full solver also stores a diagonal, permutations, matrix copies and
+work arrays. Payload size alone cannot certify peak memory.

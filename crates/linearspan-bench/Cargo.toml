@@ -10,6 +10,8 @@ publish = false
 description = "Benchmark and differential oracle runner for LinearSpan"
 
 [dependencies]
+# Match the ordering used by the QDLDL reference fixtures.
+amd = "=0.2.2"
 linearspan = { workspace = true, features = ["rayon"] }
 faer = { version = "0.23", default-features = false, features = ["std", "linalg", "sparse-linalg", "rayon"] }
 

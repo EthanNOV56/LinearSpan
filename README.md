@@ -64,6 +64,8 @@ fn main() -> Result<()> {
 | Multiply dense matrices | `blas::gemm` for an owned result or `blas::gemm_into` for reusable output and scratch |
 | Solve a general nonsingular square system | `Lu::factor`, then `solve` |
 | Fit a full-column-rank least-squares model | `ColPivQr::factor_equilibrated`, then `solve_ls` |
+| Refit a changing design | [Reusable QR, SVD and eigenvalue buffers](crates/linearspan-dense/README.md#refit-a-changing-design) |
+| Count symbolic fill for an external elimination order | [`strict_lnz_for_order`](crates/linearspan-sparse/README.md#count-fill-for-a-given-order) |
 | Compute singular values or symmetric eigenvalues | `ThinSvd` or `SymEig` |
 | Solve a sparse SPD system | `SparseCholesky` for CSC input or `solve_spd_cg_into` for iterative solution |
 | Solve an SPD system stored by diagonals | `BandedCholesky` |

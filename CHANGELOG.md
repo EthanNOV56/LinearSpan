@@ -4,6 +4,16 @@
 
 ### Numerical behavior
 
+- Weighted MGS accounts for positive and zero weights when scaling extreme
+  inputs. A representable direction can survive even if the largest entry
+  belongs to a zero-weight observation. Large multi-column bases keep
+  scratch for extreme projections, which serialize on the same basis.
+- Symmetric eigenvectors retain their eigenvalue pairing for negative
+  off-diagonals. Spectral solvers check for a lost nonzero direction
+  when unscaling would round a computed mode to zero.
+- Sparse and banded SPD solves use per-coordinate binary scaling.
+  PCG checks symmetry and the true residual in the original units.
+
 - QR updates trailing column norms even when the reflector is the identity.
   A column separation check guards the unpivoted path on ill-conditioned
   triangular designs. See [numerical decisions](docs/NUMERICS.md).
@@ -18,10 +28,17 @@
   sides spans the smallest subnormal through the largest binary exponent.
 - Bidiagonal SVD handles a clustered spectrum that previously exhausted
   the iteration budget. The convergence tolerance is unchanged.
-- Scalar and AVX2 BLAS kernels share the reduction order tested by the
-  differential suite. Disable default features for scalar builds.
+- AVX2 arithmetic is checked against scalar references with the same
+  operation order. Different algorithms can use different reduction trees. Disable default features for scalar builds.
 
 ### API
+
+- `ColPivQrBuffer`, `ThinSvdBuffer` and `SymEigBuffer` retain decomposition
+  storage across changes in rank. Each returned factor borrows only its
+  output buffer. `block_householder_workspace_bytes` sizes BLAS scratch.
+- `strict_lnz_for_order` counts strict symbolic fill for a caller-supplied
+  permutation. `Par::partition_budget` reports the partition limit used by
+  `execute_chunks` in the current context.
 
 - `CsrStorage` validates offsets, lengths and column order while preserving
   dataset markers. `CsrView` and `CsrMat` require finite values for arithmetic.
@@ -35,6 +52,12 @@
   Sparse output buffers report capacity overflow as a typed error.
 
 ### Performance and verification
+
+- AVX2 Gram kernels for contiguous observations use four-lane dot products
+  and fixed reduction partitions. Changing the worker count preserves bits.
+- `just bench --scipy` separates input rounding and solver error on Filip.
+  `just bench --bench-kkt` reports strict counts and ordered CSC storage
+  using the benchmark-only AMD 0.2.2 reference.
 
 - Compact WY updates process multiple right-hand sides together and use two
   temporary panel buffers. The Lyapunov solver reuses GEMM scratch.
