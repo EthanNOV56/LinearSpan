@@ -368,6 +368,8 @@ def main():
     parser.add_argument("--binary", type=Path, default=target / "release" / exe)
     parser.add_argument("--smoke", action="store_true", help="one regular size per operation and all regression fixtures, no release vote")
     parser.add_argument("--profile", action="store_true", help="extra Linux scheduler measurements")
+    parser.add_argument("--single-cpu", type=int, metavar="CPU",
+                        help="pin both sides of one-thread comparisons to one allowed Linux CPU")
     suites = parser.add_mutually_exclusive_group()
     for name, help_text in (("scipy", "SciPy solver drivers"),
                             ("ndarray-linalg", "ndarray-linalg with system OpenBLAS"),
@@ -384,6 +386,18 @@ def main():
         parser.error("build the release binary with cargo build --release -p linearspan-bench")
     if args.suite == "eigen" and not args.binary.with_name("linearspan-eigen" + args.binary.suffix).is_file():
         parser.error("build the Eigen and CHOLMOD worker beside linearspan-bench")
+    if args.single_cpu is not None:
+        if not hasattr(os, "sched_setaffinity") or not hasattr(os, "sched_getaffinity"):
+            parser.error("--single-cpu requires CPU affinity support")
+        try:
+            if args.single_cpu not in os.sched_getaffinity(0):
+                parser.error("--single-cpu must be in the current affinity mask")
+            # Pin only the one-thread child, before NumPy import or worker
+            # startup. Both sides inherit its mask, including Python workers.
+            if args.group == 1:
+                os.sched_setaffinity(0, {args.single_cpu})
+        except OSError as exc:
+            parser.error(f"cannot set CPU affinity: {exc}")
     if args.group:
         if any(os.environ.get(k) != "1" for k in THREAD_VARS):
             parser.error("launch the driver without --group to configure all thread budgets")
@@ -400,6 +414,8 @@ def main():
         env = dict(os.environ, **{k: "1" for k in THREAD_VARS})
         cmd = [sys.executable, "-B", __file__, "--group", str(threads),
                "--binary", str(args.binary)]
+        if args.single_cpu is not None and threads == 1:
+            cmd.extend(["--single-cpu", str(args.single_cpu)])
         if args.smoke:
             cmd.append("--smoke")
         if args.suite != "ecosystem":

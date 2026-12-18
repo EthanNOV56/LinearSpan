@@ -82,6 +82,33 @@ class BenchmarkLicenseTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_pin_one_thread_before_worker_startup_only(self):
+        def invoke(*flags):
+            argv = ["benchmark_ecosystem.py", "--binary", __file__, *flags]
+            with patch.object(run.sys, "argv", argv), redirect_stdout(StringIO()):
+                return run.main()
+
+        with (patch.object(run.os, "sched_getaffinity", return_value={0, 2}, create=True),
+              patch.object(run.os, "sched_setaffinity", create=True) as pin,
+              patch.object(run.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as child):
+            self.assertEqual(invoke("--single-cpu", "0"), 0)
+            one, four = [c.args[0] for c in child.call_args_list]
+            self.assertEqual(one[one.index("--group") + 1], "1")
+            self.assertEqual(one[one.index("--single-cpu") + 1], "0")
+            self.assertNotIn("--single-cpu", four)
+            pin.assert_not_called()
+
+            with (patch.dict(run.os.environ, {key: "1" for key in run.THREAD_VARS}),
+                  patch.object(run, "group", return_value=0) as group):
+                self.assertEqual(invoke("--group", "1"), 0)
+                pin.assert_not_called()
+                group.side_effect = lambda _: pin.assert_called_once_with(0, {0})
+                self.assertEqual(invoke("--group", "1", "--single-cpu", "0"), 0)
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                invoke("--single-cpu", "1")
+            self.assertEqual(exc.exception.code, 2)
+            self.assertEqual(child.call_count, 2)
+
     def test_alternation_and_warmups(self):
         order = []
 
