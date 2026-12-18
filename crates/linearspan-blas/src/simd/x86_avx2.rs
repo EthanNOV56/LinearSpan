@@ -1004,7 +1004,7 @@ pub(crate) fn gemm_avx2_with_frame(
             } else {
                 blis_single_slab_scratch_elems(m, n, k)
             };
-            return run_blis_par_slabs(
+            return run_blis_par_slabs::<false>(
                 c,
                 par,
                 num_slabs,

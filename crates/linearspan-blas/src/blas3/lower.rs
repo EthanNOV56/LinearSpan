@@ -18,7 +18,7 @@ pub(super) fn validate_syrk(c: MatRef<'_, f64>, a: MatRef<'_, f64>) -> Result<()
 }
 
 // Shape checks precede this call, so A and B have the same logical size.
-fn validate_lower_inputs(
+pub(super) fn validate_lower_inputs(
     beta: f64,
     c: MatRef<'_, f64>,
     alpha: f64,
@@ -29,17 +29,14 @@ fn validate_lower_inputs(
     validate_finite_slice_named("beta", &[beta])?;
     let n = c.nrows();
     // Read-only views can repeat columns even if their logical size overflows.
-    n.checked_mul(a.ncols())
-        .ok_or_else(|| Error::InvalidInput {
-            detail: "lower update factor size overflows usize".to_owned(),
-        })?;
+    super::check_factor_size(a)?;
     if alpha != 0.0 && a.ncols() != 0 {
-        validate_finite_mat_named("a", a)?;
+        super::validate_active("a", a)?;
         if let Some(b) = b {
-            validate_finite_mat_named("b", b)?;
+            super::validate_active("b", b)?;
         }
     }
-    if beta != 0.0 {
+    if beta != 0.0 && !crate::simd::finite_fast_path(c, true) {
         for j in 0..n {
             let active = c.submatrix(j, j, n - j, 1)?;
             validate_finite_mat_named("c", active).map_err(|error| match error {

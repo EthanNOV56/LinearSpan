@@ -330,6 +330,11 @@ pub fn solve_discrete_lyapunov_into(
     MatMut::from_col_major_slice_mut(x_buf, n, n)?.copy_from(q)?;
 
     for iter in 0..MAX_DOUBLING_ITER {
+        let diverged = || Error::ConvergenceFailure {
+            algorithm: "discrete Lyapunov (Smith doubling)".to_owned(),
+            iterations: iter + 1,
+            detail: "a matrix or its norm overflowed during doubling".to_owned(),
+        };
         let power = a_cur.as_ref();
         gemm_into_with_frame(
             0.0,
@@ -348,7 +353,13 @@ pub fn solve_discrete_lyapunov_into(
             power.transpose(),
             par,
             scratch.reborrow(),
-        )?;
+        )
+        .map_err(|error| match error {
+            // The public inputs are finite. A non-finite intermediate
+            // product here means the doubling iteration diverged.
+            Error::NonFiniteInput { .. } => diverged(),
+            other => other,
+        })?;
         let mut finite = true;
         for (xv, &dv) in x_buf.iter_mut().zip(delta_buf.iter()) {
             *xv += dv;
@@ -364,11 +375,6 @@ pub fn solve_discrete_lyapunov_into(
             scratch.reborrow(),
         )?;
 
-        let diverged = || Error::ConvergenceFailure {
-            algorithm: "discrete Lyapunov (Smith doubling)".to_owned(),
-            iterations: iter + 1,
-            detail: "a matrix or its norm overflowed during doubling".to_owned(),
-        };
         if !finite {
             return Err(diverged());
         }
@@ -596,8 +602,10 @@ pub fn solve_discrete_sylvester(
 
     // Balance initial `(a_cur, b_cur)` BEFORE `iter = 0` so extreme complementary norms
     // (e.g. `||A|| = 1e200`, `||B|| = 1e-201`) never overflow on the very first squaring step.
+    let mut iterations = 0;
     if balance_sylvester_pair(&mut a_cur, &mut b_cur).is_ok() {
-        for _iter in 0..MAX_DOUBLING_ITER {
+        for _ in 0..MAX_DOUBLING_ITER {
+            iterations += 1;
             gemm_into(
                 0.0,
                 tmp.as_mut(),
@@ -607,7 +615,7 @@ pub fn solve_discrete_sylvester(
                 par,
                 &mut ws,
             )?;
-            gemm_into(
+            if let Err(error) = gemm_into(
                 0.0,
                 delta.as_mut(),
                 1.0,
@@ -615,7 +623,14 @@ pub fn solve_discrete_sylvester(
                 b_cur.as_ref(),
                 par,
                 &mut ws,
-            )?;
+            ) {
+                // A*X may overflow even though the original system has a
+                // finite solution. Let the Kronecker fallback try that case.
+                if matches!(error, Error::NonFiniteInput { .. }) {
+                    break;
+                }
+                return Err(error);
+            }
             if let (Some(xs), Some(ds)) = (
                 x.try_as_col_major_slice_mut(),
                 delta.try_as_col_major_slice(),
@@ -656,7 +671,7 @@ pub fn solve_discrete_sylvester(
             core::mem::swap(&mut b_cur, &mut b_next);
 
             let delta_ok = if x_norm > 0.0 {
-                delta_norm <= 1e-14 * x_norm
+                delta_norm / x_norm <= 1e-14
             } else {
                 delta_norm == 0.0
             };
@@ -672,7 +687,7 @@ pub fn solve_discrete_sylvester(
 
     Err(Error::ConvergenceFailure {
         algorithm: "discrete Sylvester (Smith doubling)".to_owned(),
-        iterations: MAX_DOUBLING_ITER,
+        iterations,
         detail: "doubling did not converge and system exceeds Kronecker fallback limit (m*n > 512)"
             .to_owned(),
     })

@@ -24,22 +24,42 @@ use crate::blas3::{
     gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into, syrk_scalar_into,
 };
 
-/// Elements of `f64` scratch required per parallel slab by the active SIMD backend for `(m, n, k)`
-/// (`0` when `simd` is disabled or when `(m, n, k)` uses the zero-workspace small-matrix path).
+/// A positive result certifies finite active entries. An unsupported layout
+/// or CPU falls through to the canonical validator.
+#[inline]
+pub(crate) fn finite_fast_path(a: MatRef<'_, f64>, lower: bool) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if a.nrows().saturating_mul(a.ncols()) >= 64 {
+        return x86_avx2_blas12::finite_fast_path(a, lower);
+    }
+    let _ = (a, lower);
+    false
+}
+
+/// Upper bound for all SIMD packing buffers, including both output layouts.
+/// A small GEMM uses the stack. The number of SIMD slabs can be smaller
+/// than the scalar fallback because one SIMD worker covers more cells.
 #[inline]
 #[must_use]
-pub(crate) const fn simd_single_slab_scratch_elems(m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn simd_gemm_scratch_elems(m: usize, n: usize, k: usize, par: Par) -> usize {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
         if packing::is_small_gemm(m, n, k) {
-            0
-        } else {
-            packing::blis_single_slab_scratch_elems(m, n, k)
+            return 0;
         }
+        #[cfg(feature = "rayon")]
+        let count = packing::resolve_blis_par_slabs(m, n, k, false, par, m.max(n));
+        #[cfg(not(feature = "rayon"))]
+        let count = {
+            let _ = par;
+            1
+        };
+        // At most 32 slabs, each bounded by (MC + NC) * KC elements.
+        count * packing::blis_single_slab_scratch_elems(m, n, k)
     }
     #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
     {
-        let _ = (m, n, k);
+        let _ = (m, n, k, par);
         0
     }
 }

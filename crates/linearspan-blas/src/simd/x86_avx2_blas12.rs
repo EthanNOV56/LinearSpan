@@ -17,6 +17,69 @@ use linearspan_core::{MatMut, MatRef};
 use super::x86_avx2::has_avx2_fma;
 use super::x86_avx2_direct::{loadu_pd4, storeu_pd4};
 
+/// Infinity and every NaN have all eleven exponent bits set. Integer
+/// comparisons keep signaling NaNs out of floating-point arithmetic.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn finite_strip(values: &[f64]) -> bool {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_castpd_si256, _mm256_cmpeq_epi64, _mm256_or_si256,
+        _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_testz_si256,
+    };
+    let mask = _mm256_set1_epi64x(0x7ff0_0000_0000_0000);
+    let mut bad = _mm256_setzero_si256();
+    let (blocks, tail) = values.as_chunks::<16>();
+    for block in blocks {
+        let mut hits = _mm256_setzero_si256();
+        for lanes in block.as_chunks::<4>().0 {
+            let bits = _mm256_castpd_si256(loadu_pd4(lanes));
+            let exponent = _mm256_and_si256(bits, mask);
+            hits = _mm256_or_si256(hits, _mm256_cmpeq_epi64(exponent, mask));
+        }
+        bad = _mm256_or_si256(bad, hits);
+    }
+    _mm256_testz_si256(bad, bad) != 0 && tail.iter().all(|x| x.is_finite())
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn finite_matrix(a: MatRef<'_, f64>, lower: bool) -> bool {
+    if !lower
+        && let Some(flat) = a
+            .try_as_col_major_slice()
+            .or_else(|| a.try_as_row_major_slice())
+    {
+        return finite_strip(flat);
+    }
+    // Padding may contain arbitrary values, as may the unused upper triangle.
+    if let Some((data, stride)) = a.try_strided_col_major() {
+        return (0..a.ncols()).all(|j| {
+            let start = j * stride;
+            let skip = if lower { j } else { 0 };
+            finite_strip(&data[start + skip..start + a.nrows()])
+        });
+    }
+    if let Some((data, stride)) = a.try_strided_row_major() {
+        return (0..a.nrows()).all(|i| {
+            let start = i * stride;
+            let width = if lower { i + 1 } else { a.ncols() };
+            finite_strip(&data[start..start + width])
+        });
+    }
+    false
+}
+
+/// Return true only for a complete, successful SIMD scan. The caller
+/// falls back to the scalar validator to recover the exact error location.
+#[inline]
+pub(crate) fn finite_fast_path(a: MatRef<'_, f64>, lower: bool) -> bool {
+    if a.is_empty() || (lower && a.ncols() != a.nrows()) || !has_avx2_fma() {
+        return false;
+    }
+    // SAFETY: both target features were checked above. The matrix is
+    // read-only and its unit-stride slices use checked, unaligned loads.
+    unsafe { finite_matrix(a, lower) }
+}
+
 /// Match the scalar reduction tree (0 + 1) + (2 + 3).
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -787,6 +850,62 @@ mod tests {
         try_symv_lower_avx2,
     };
     use crate::simd::{axpy_scalar_4way, dot_scalar_4way, scal_scalar_4way};
+
+    #[test]
+    fn finite_scan_covers_unaligned_tails_padding_and_all_exponent_bits() {
+        if !super::has_avx2_fma() {
+            return;
+        }
+        for len in [1, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            let mut data = vec![f64::NAN; len + 2];
+            data[1..=len].fill(f64::MAX);
+            for (i, value) in [-0.0, 0.0, f64::from_bits(1), -f64::MAX]
+                .into_iter()
+                .enumerate()
+                .take(len)
+            {
+                data[1 + i] = value;
+            }
+            for bad in [
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::from_bits(0x7ff0_0000_0000_0001),
+                f64::NAN,
+            ] {
+                for index in [0, len / 2, len - 1] {
+                    data[1 + index] = bad;
+                    let view =
+                        linearspan_core::MatRef::from_col_major_slice(&data[1..=len], len, 1)
+                            .unwrap();
+                    assert!(!super::finite_fast_path(view, false));
+                    data[1 + index] = -f64::MAX;
+                }
+            }
+            let view =
+                linearspan_core::MatRef::from_col_major_slice(&data[1..=len], len, 1).unwrap();
+            assert!(super::finite_fast_path(view, false));
+        }
+        for row_major in [false, true] {
+            let n = 23;
+            let mut a = linearspan_core::Mat::from_fn(n + 2, n, |_, _| f64::NAN);
+            if row_major {
+                a = a.to_row_major();
+            }
+            for j in 0..n {
+                for i in j..n {
+                    a[(i + 1, j)] = f64::from_bits(1);
+                }
+            }
+            let view = a.as_ref().subrows(1, n).unwrap();
+            assert!(super::finite_fast_path(view, true));
+            assert!(!super::finite_fast_path(view, false));
+            a[(n, n - 1)] = f64::NEG_INFINITY;
+            assert!(!super::finite_fast_path(
+                a.as_ref().subrows(1, n).unwrap(),
+                true
+            ));
+        }
+    }
 
     #[test]
     fn dot_axpy_and_scal_avx2_match_scalar_oracles_across_tails_and_ieee_specials() {

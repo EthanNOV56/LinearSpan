@@ -546,8 +546,8 @@ pub(super) fn try_syrk_lower_direct_small_avx2_fma(
 
 #[cfg(test)]
 mod tests {
-    use crate::blas3::{gemm_into, gemm_scalar_into, syrk_lower_into, syrk_lower_scalar_into};
-    use crate::simd::{packing::DIRECT_SMALL_K_MAX, x86_avx2::has_avx2_fma};
+    use crate::blas3::{gemm_scalar_into, syrk_lower_into, syrk_lower_scalar_into};
+    use crate::simd::{gemm_dispatch, packing::DIRECT_SMALL_K_MAX, x86_avx2::has_avx2_fma};
     use linearspan_core::{Mat, MatMut, MatRef, Par, Workspace};
 
     fn assert_same_bits(got: &[f64], expected: &[f64]) {
@@ -609,7 +609,9 @@ mod tests {
                 let c = MatMut::from_strided_slice_mut(&mut got[1..], m, n, 1, ld).unwrap();
                 let oracle =
                     MatMut::from_strided_slice_mut(&mut expected[1..], m, n, 1, ld).unwrap();
-                gemm_into(beta, c, alpha, a, b, Par::Seq, &mut ws).unwrap();
+                // Exercise raw IEEE-754 kernel parity below the public
+                // preflight, which rejects these non-finite operands.
+                gemm_dispatch(beta, c, alpha, a, b, Par::Seq, &mut ws).unwrap();
                 gemm_scalar_into(beta, oracle, alpha, a, b, Par::Seq, &mut scalar_ws).unwrap();
                 // Compare the whole backing store, including unaligned guards and padding.
                 assert_same_bits(&got, &expected);

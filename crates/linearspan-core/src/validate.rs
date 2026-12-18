@@ -20,6 +20,11 @@ pub fn validate_finite_slice(values: &[f64]) -> Result<()> {
 /// Returns [`Error::NonFiniteInput`] at the earliest zero-based offending index.
 #[inline]
 pub fn validate_finite_slice_named(name: &str, values: &[f64]) -> Result<()> {
+    // Keep the common clean scan vectorizable. A second pass on error
+    // preserves the precise index, including distinct NaN payloads.
+    if all_finite(values) {
+        return Ok(());
+    }
     for (index, &val) in values.iter().enumerate() {
         if !val.is_finite() {
             return Err(Error::NonFiniteInput {
@@ -31,6 +36,11 @@ pub fn validate_finite_slice_named(name: &str, values: &[f64]) -> Result<()> {
     Ok(())
 }
 
+#[inline]
+fn all_finite(values: &[f64]) -> bool {
+    values.iter().fold(true, |ok, x| ok & x.is_finite())
+}
+
 /// Validate that every element of matrix `a` is finite (`!is_nan() && !is_infinite()`).
 ///
 /// Reports the deterministic earliest zero-based **column-major** linear offset
@@ -38,7 +48,8 @@ pub fn validate_finite_slice_named(name: &str, values: &[f64]) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::NonFiniteInput`] at the earliest column-major offending index.
+/// Returns [`Error::InvalidInput`] if the logical element count overflows and
+/// [`Error::NonFiniteInput`] at the earliest column-major offending index.
 #[inline]
 pub fn validate_finite_mat(a: MatRef<'_, f64>) -> Result<()> {
     validate_finite_mat_named("matrix", a)
@@ -52,23 +63,52 @@ pub fn validate_finite_mat(a: MatRef<'_, f64>) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::NonFiniteInput`] at the earliest column-major offending index.
+/// Returns [`Error::InvalidInput`] if the logical element count overflows and
+/// [`Error::NonFiniteInput`] at the earliest column-major offending index.
 pub fn validate_finite_mat_named(name: &str, a: MatRef<'_, f64>) -> Result<()> {
     if a.is_empty() {
         return Ok(());
     }
+    let (nrows, ncols) = a.shape();
+    nrows
+        .checked_mul(ncols)
+        .ok_or_else(|| Error::InvalidInput {
+            detail: "matrix element count overflows usize".to_owned(),
+        })?;
     if let Some(col_slice) = a.try_as_col_major_slice() {
         return validate_finite_slice_named(name, col_slice);
     }
-    if let Some(row_slice) = a.try_as_row_major_slice()
-        && row_slice.iter().all(|v| v.is_finite())
-    {
+    if let Some((data, stride)) = a.try_strided_col_major() {
+        for j in 0..ncols {
+            let start = j * stride;
+            validate_finite_slice_named(name, &data[start..start + nrows]).map_err(|error| {
+                match error {
+                    Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
+                        name,
+                        index: j * nrows + index,
+                    },
+                    other => other,
+                }
+            })?;
+        }
         return Ok(());
     }
-    let nrows = a.nrows();
-    let ncols = a.ncols();
-    for j in 0..ncols {
-        for i in 0..nrows {
+    let clean = if let Some(flat) = a.try_as_row_major_slice() {
+        all_finite(flat)
+    } else if let Some((data, stride)) = a.try_strided_row_major() {
+        (0..nrows).all(|i| all_finite(&data[i * stride..i * stride + ncols]))
+    } else {
+        false
+    };
+    if clean {
+        return Ok(());
+    }
+    // A zero stride broadcasts a single row or column. Its first
+    // occurrence determines the canonical offset of any error.
+    let cols = if a.col_stride() == 0 { 1 } else { ncols };
+    let rows = if a.row_stride() == 0 { 1 } else { nrows };
+    for j in 0..cols {
+        for i in 0..rows {
             if !a[(i, j)].is_finite() {
                 return Err(Error::NonFiniteInput {
                     name: name.to_owned(),
@@ -204,6 +244,33 @@ mod tests {
         assert!(validate_finite_mat(clean).is_ok());
         let empty = MatRef::<f64>::from_col_major_slice(&[], 0, 3).unwrap();
         assert!(validate_finite_mat(empty).is_ok());
+    }
+
+    #[test]
+    fn finite_validation_skips_padding_and_checks_broadcast_offsets() {
+        let data = [1., 2., f64::NAN, 3., 4.];
+        for strides in [(1, 3), (3, 1)] {
+            let a = MatRef::from_strided_slice(&data, 2, 2, strides.0, strides.1).unwrap();
+            validate_finite_mat(a).unwrap();
+            let mut bad = data;
+            bad[3] = f64::NEG_INFINITY;
+            bad[1] = f64::NAN;
+            let a = MatRef::from_strided_slice(&bad, 2, 2, strides.0, strides.1).unwrap();
+            assert!(matches!(
+                validate_finite_mat(a),
+                Err(Error::NonFiniteInput { index: 1, .. })
+            ));
+        }
+        let a = MatRef::from_strided_slice(&[2.0], usize::MAX, 2, 0, 0).unwrap();
+        assert!(matches!(
+            validate_finite_mat(a),
+            Err(Error::InvalidInput { .. })
+        ));
+        let b = MatRef::from_strided_slice(&[1., f64::INFINITY], 37, 2, 0, 1).unwrap();
+        assert!(matches!(
+            validate_finite_mat(b),
+            Err(Error::NonFiniteInput { index: 37, .. })
+        ));
     }
 
     #[test]

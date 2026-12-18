@@ -45,12 +45,11 @@ pub(crate) const DIRECT_SMALL_DIM_MAX: usize = 32;
 /// Maximum inner reduction dimension `k` for zero-pack direct register-tiled small GEMM / SYRK.
 pub(crate) const DIRECT_SMALL_K_MAX: usize = MICRO_KC;
 
-/// Minimum FMA work budget per parallel output slab so explicit `Par::Threads(k)` never spawns
-/// Rayon barriers on tiny `< 50 us` panel updates inside Cholesky, LU, QR, SymEig, and ThinSvd.
+/// Minimum work per slab. Short trailing updates must amortize the Rayon barrier.
 #[cfg(all(feature = "rayon", not(miri)))]
-pub(crate) const MIN_PAR_SLAB_FMAS: u128 = 4_500_000;
+const MIN_PAR_SLAB_FMAS: u128 = 650_000;
 #[cfg(all(feature = "rayon", miri))]
-pub(crate) const MIN_PAR_SLAB_FMAS: u128 = 1;
+const MIN_PAR_SLAB_FMAS: u128 = 1;
 
 /// Maximum `m * n * k` work volume using the direct/stack small-matrix fast path without
 /// touching `Workspace` panel allocation.
@@ -129,7 +128,8 @@ pub(crate) const fn blis_single_slab_scratch_elems(m: usize, n: usize, k: usize)
     let mc = if m < MC { m } else { MC };
     let nc = if n < NC { n } else { NC };
     let kc = if k < KC { k } else { KC };
-    packed_a_elems(mc, kc) + packed_b_elems(nc, kc)
+    // Every slab starts at a fresh cache line even with odd reduction depths.
+    (packed_a_elems(mc, kc) + packed_b_elems(nc, kc)).next_multiple_of(8)
 }
 
 /// Scale every element of `c` in place by `beta`, or overwrite with `0.0` when `beta == 0.0`
@@ -226,7 +226,14 @@ pub(crate) fn resolve_blis_par_slabs(
             .saturating_mul(n as u128)
             .saturating_mul(k as u128)
     };
-    let max_by_work = (work_fmas / MIN_PAR_SLAB_FMAS).min(MAX_PAR_SLABS as u128) as usize;
+    // Panel updates interleave serial solves with parallel work, so workers
+    // may have gone idle between calls. Budget extra work for waking them.
+    let per_worker = if !cfg!(miri) && (symmetric_lower || k < 96) {
+        1_600_000
+    } else {
+        MIN_PAR_SLAB_FMAS
+    };
+    let max_by_work = (work_fmas / per_worker).min(MAX_PAR_SLABS as u128) as usize;
     if max_by_work <= 1 {
         return 1;
     }
@@ -246,6 +253,38 @@ pub(crate) fn resolve_blis_par_slabs(
     desired.min(max_useful).min(max_by_work).max(1)
 }
 
+/// End of a contiguous slab. For a lower triangle, the first `r` rows
+/// contain `r(r+1)/2` entries. The nearest cumulative work to `w` occurs
+/// at `r = floor(sqrt(2w))`, since the midpoint of two successive
+/// triangular numbers is a half-square. Count columns from the right.
+#[cfg(feature = "rayon")]
+fn slab_end(
+    dim: usize,
+    part: usize,
+    parts: usize,
+    split_cols: bool,
+    lower: bool,
+    start: usize,
+) -> usize {
+    if part == parts {
+        return dim;
+    }
+    let n = dim as u128;
+    let p = parts as u128;
+    let target = if lower {
+        let i = if split_cols { parts - part } else { part } as u128;
+        let twice = n * (n + 1);
+        // Divide first to avoid overflow even for a usize::MAX dimension.
+        let count = ((twice / p) * i + (twice % p) * i / p).isqrt() as usize;
+        if split_cols { dim - count } else { count }
+    } else {
+        (n * part as u128 / p) as usize
+    };
+    let tile = if split_cols { NR } else { MR };
+    let cut = ((target as u128 + (tile / 2) as u128) / tile as u128) * tile as u128;
+    cut.clamp((start + 1) as u128, (dim - (parts - part)) as u128) as usize
+}
+
 /// Owned disjoint output slab + per-slab 64B-aligned scratch slice handed to a Rayon worker.
 #[cfg(feature = "rayon")]
 struct BlisParSlab<'a> {
@@ -258,7 +297,7 @@ struct BlisParSlab<'a> {
 /// Partition `out` along columns (if column-major) or rows (if row-major) into `num_slabs`
 /// disjoint slabs backed by `frame` and run `kernel` deterministically across workers.
 #[cfg(feature = "rayon")]
-pub(crate) fn run_blis_par_slabs(
+pub(crate) fn run_blis_par_slabs<const LOWER: bool>(
     out: MatMut<'_, f64>,
     par: Par,
     num_slabs: usize,
@@ -272,13 +311,11 @@ pub(crate) fn run_blis_par_slabs(
     let mut slabs: [Mutex<Option<BlisParSlab<'_>>>; MAX_PAR_SLABS] =
         [const { Mutex::new(None) }; MAX_PAR_SLABS];
 
-    let base = split_dim / num_slabs;
-    let rem = split_dim % num_slabs;
     let mut mat_rem = out;
     let mut s_rem = all_scratch;
     let mut offset = 0_usize;
     for (idx, slot) in slabs.iter_mut().enumerate().take(num_slabs) {
-        let len = base + usize::from(idx < rem);
+        let len = slab_end(split_dim, idx + 1, num_slabs, split_cols, LOWER, offset) - offset;
         let (mat_part, mat_next) = if split_cols {
             mat_rem.split_at_col_mut(len)?
         } else {
@@ -331,7 +368,14 @@ pub(crate) fn run_symmetric_lower_packed(
             let per_slab = blis_single_slab_scratch_elems(n, n, k);
             let bytes = Workspace::bytes_for::<f64>(per_slab * num_slabs)?;
             let frame = ws.try_scope(bytes)?;
-            run_blis_par_slabs(out.reborrow_mut(), par, num_slabs, per_slab, frame, slab_fn)?;
+            run_blis_par_slabs::<true>(
+                out.reborrow_mut(),
+                par,
+                num_slabs,
+                per_slab,
+                frame,
+                slab_fn,
+            )?;
             if mirror_upper {
                 mirror_lower_to_upper(&mut out);
             }
@@ -749,6 +793,51 @@ mod tests {
     };
 
     #[test]
+    #[cfg(feature = "rayon")]
+    fn slab_boundaries_cover_both_layouts_and_balance_triangular_work() {
+        for n in [16, 31, 61, 131, 257, 513, 1024, usize::MAX] {
+            for parts in 2..=super::MAX_PAR_SLABS.min(n / super::MIN_PAR_SLAB_WIDTH) {
+                for cols in [false, true] {
+                    for lower in [false, true] {
+                        let mut start = 0;
+                        for part in 1..=parts {
+                            let end = super::slab_end(n, part, parts, cols, lower, start);
+                            assert!(start < end && end <= n);
+                            if n == 1024 && parts == 4 {
+                                let len = end - start;
+                                let area = if !lower {
+                                    len * n
+                                } else if cols {
+                                    len * (2 * n + 1 - start - end) / 2
+                                } else {
+                                    len * (start + end + 1) / 2
+                                };
+                                let target = if lower { n * (n + 1) / 2 } else { n * n } / parts;
+                                assert!(area.abs_diff(target) <= n * MR);
+                                if part < parts {
+                                    assert_eq!(end % if cols { NR } else { MR }, 0);
+                                }
+                            }
+                            start = end;
+                        }
+                        assert_eq!(start, n);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_stride_keeps_every_slab_cache_line_aligned() {
+        for (m, n, k) in [(23, 17, 21), (257, 131, 17), (1024, 1024, 257)] {
+            let raw = packed_a_elems(m.min(MC), k.min(KC)) + packed_b_elems(n.min(NC), k.min(KC));
+            let stride = blis_single_slab_scratch_elems(m, n, k);
+            assert_eq!(stride % 8, 0);
+            assert!((raw..raw + 8).contains(&stride));
+        }
+    }
+
+    #[test]
     fn weighted_gram_ignores_unused_single_row_stride() {
         let x = MatRef::from_strided_slice(&[1.; 7], 1, 7, usize::MAX, 1).unwrap();
         let mut out = Mat::zeros(7, 7);
@@ -865,7 +954,8 @@ mod tests {
         assert_eq!(blis_single_slab_scratch_elems(0, 10, 10), 0);
         assert_eq!(
             blis_single_slab_scratch_elems(19, 16, 13),
-            packed_a_elems(19.min(MC), 13.min(KC)) + packed_b_elems(16.min(NC), 13.min(KC))
+            (packed_a_elems(19.min(MC), 13.min(KC)) + packed_b_elems(16.min(NC), 13.min(KC)))
+                .next_multiple_of(8)
         );
     }
 }

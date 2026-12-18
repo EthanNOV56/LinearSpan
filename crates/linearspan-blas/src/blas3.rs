@@ -2,7 +2,9 @@
 //! zero-copy `gram_xtwx`, all-direction blocked `trsm`, `symmetrize_in_place`, and exact
 //! compensated `trace`).
 
-use linearspan_core::{Error, MatMut, MatRef, Par, Result, WorkspaceFrame};
+use linearspan_core::{
+    Error, MatMut, MatRef, Par, Result, WorkspaceFrame, validate_finite_slice_named,
+};
 
 mod gemm;
 mod lower;
@@ -26,7 +28,32 @@ pub use trsm::{
 };
 
 #[inline]
-fn validate_gemm_shapes(c: MatRef<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<()> {
+fn validate_active(name: &str, a: MatRef<'_, f64>) -> Result<()> {
+    if crate::simd::finite_fast_path(a, false) {
+        return Ok(());
+    }
+    linearspan_core::validate_finite_mat_named(name, a)
+}
+
+#[inline]
+fn check_factor_size(a: MatRef<'_, f64>) -> Result<()> {
+    a.nrows()
+        .checked_mul(a.ncols())
+        .and_then(|len| len.checked_mul(size_of::<f64>()))
+        .ok_or_else(|| Error::InvalidInput {
+            detail: "BLAS factor byte count overflows usize".to_owned(),
+        })?;
+    Ok(())
+}
+
+#[inline]
+fn validate_gemm(
+    beta: f64,
+    c: MatRef<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> Result<()> {
     if a.ncols() != b.nrows() {
         return Err(Error::DimensionMismatch {
             context: "gemm inner dimension (a.ncols vs b.nrows)".to_owned(),
@@ -48,6 +75,19 @@ fn validate_gemm_shapes(c: MatRef<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f6
             actual: c.ncols(),
         });
     }
+    check_factor_size(a)?;
+    check_factor_size(b)?;
+    validate_finite_slice_named("alpha", &[alpha])?;
+    validate_finite_slice_named("beta", &[beta])?;
+    if !c.is_empty() {
+        if alpha != 0.0 && a.ncols() != 0 {
+            validate_active("a", a)?;
+            validate_active("b", b)?;
+        }
+        if beta != 0.0 {
+            validate_active("c", c)?;
+        }
+    }
     Ok(())
 }
 
@@ -58,6 +98,7 @@ fn validate_gemm_shapes(c: MatRef<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f6
 ///
 /// # Errors
 ///
+/// Checks the same active inputs and logical sizes as [`gemm_into`].
 /// Returns [`Error::DimensionMismatch`] on incompatible matrix dimensions or
 /// [`Error::AllocationFailed`] if the selected kernel cannot fit in `frame`.
 pub fn gemm_into_with_frame(
@@ -69,15 +110,87 @@ pub fn gemm_into_with_frame(
     par: Par,
     frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    validate_gemm_shapes(c.as_ref(), a, b)?;
+    validate_gemm(beta, c.as_ref(), alpha, a, b)?;
     crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame)
 }
 
 #[cfg(test)]
 mod tests {
-    use linearspan_core::{Error, Mat, Par, Workspace};
+    use linearspan_core::{Error, Mat, MatRef, Par, Workspace};
 
     use super::{gemm_into, gemm_into_with_frame, gemm_workspace_bytes};
+
+    #[test]
+    fn checked_products_validate_active_operands_before_writing() {
+        let clean = Mat::<f64>::identity(2, 2);
+        let mut bad = clean.to_row_major();
+        bad[(0, 1)] = f64::NAN;
+        bad[(1, 0)] = f64::INFINITY;
+        let a = clean.as_ref();
+        let b = bad.as_ref();
+        let mut c = clean.clone();
+        let mut ws = Workspace::new();
+        for result in [
+            gemm_into(0., c.as_mut(), 1., b, a, Par::Seq, &mut ws),
+            gemm_into_with_frame(0., c.as_mut(), 1., a, b, Par::Seq, ws.scope()),
+            super::syrk_into(0., c.as_mut(), 1., b, Par::Seq, &mut ws),
+            super::gram_xtx_into(c.as_mut(), b, Par::Seq, &mut ws),
+            super::syrk_plus_diag_into(c.as_mut(), &[0., 1.], 1., b, Par::Seq, &mut ws),
+            super::syrk_plus_diag_into(c.as_mut(), &[0., f64::NAN], 1., a, Par::Seq, &mut ws),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::NonFiniteInput { index: 1, .. })
+            ));
+        }
+        assert_eq!(c, clean);
+        assert!(matches!(
+            super::gemm(a, b, Par::Seq),
+            Err(Error::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            super::symmetrize_in_place(bad.clone().as_mut()),
+            Err(Error::NonFiniteInput { index: 1, .. })
+        ));
+        for (alpha, beta) in [(f64::INFINITY, 0.), (0., f64::NAN)] {
+            assert!(matches!(
+                gemm_into(beta, c.as_mut(), alpha, a, a, Par::Seq, &mut ws),
+                Err(Error::NonFiniteInput { index: 0, .. })
+            ));
+            assert_eq!(c, clean);
+        }
+
+        c[(0, 1)] = f64::NAN;
+        assert!(matches!(
+            gemm_into(1., c.as_mut(), 0., b, b, Par::Seq, &mut ws),
+            Err(Error::NonFiniteInput { index: 2, .. })
+        ));
+        // SYRK consumes only the lower triangle. GEMM with beta=0
+        // overwrites both triangles without reading the old values.
+        super::syrk_into(1., c.as_mut(), 0., b, Par::Seq, &mut ws).unwrap();
+        assert_eq!(c, clean);
+        c.as_mut().fill(f64::NAN);
+        gemm_into(-0., c.as_mut(), 0., b, b, Par::Seq, &mut ws).unwrap();
+        assert_eq!(c, Mat::zeros(2, 2));
+        super::syrk_plus_diag_into(c.as_mut(), &[1., 1.], 0., b, Par::Seq, &mut ws).unwrap();
+        assert_eq!(c, clean);
+    }
+
+    #[test]
+    fn checked_products_reject_logically_oversized_broadcasts() {
+        let a = MatRef::from_strided_slice(&[2.], 1, usize::MAX, 0, 0).unwrap();
+        let mut out = Mat::<f64>::identity(1, 1);
+        let mut ws = Workspace::new();
+        for result in [
+            gemm_into(0., out.as_mut(), 0., a, a.transpose(), Par::Seq, &mut ws),
+            gemm_into_with_frame(0., out.as_mut(), 0., a, a.transpose(), Par::Seq, ws.scope()),
+            super::syrk_into(0., out.as_mut(), 0., a, Par::Seq, &mut ws),
+            super::gram_xtx_into(out.as_mut(), a.transpose(), Par::Seq, &mut ws),
+        ] {
+            assert!(matches!(result, Err(Error::InvalidInput { .. })));
+        }
+        assert_eq!(out[(0, 0)], 1.);
+    }
 
     #[test]
     fn gemm_frame_checks_shapes_and_capacity_before_writing() {

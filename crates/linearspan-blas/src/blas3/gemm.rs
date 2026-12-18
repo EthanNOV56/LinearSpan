@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use linearspan_core::{
     Error, ExactAccumulator, Mat, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame,
-    validate_finite_mat_named, validate_finite_slice_named, validate_square_mat,
+    validate_finite_slice_named, validate_square_mat,
 };
 #[cfg(feature = "rayon")]
 use linearspan_core::{auto_gemm_par, execute_chunks, in_outer_rayon_worker};
@@ -125,7 +125,7 @@ const fn single_slab_scratch_elems(m: usize, n: usize, k: usize) -> usize {
     let mc = if m < MC { m } else { MC };
     let nc = if n < NC { n } else { NC };
     let kc = if k < KC { k } else { KC };
-    round_up_4(mc) * kc + round_up_4(nc) * kc
+    (round_up_4(mc) * kc + round_up_4(nc) * kc).next_multiple_of(8)
 }
 
 /// Resolve the number of disjoint parallel slabs for a BLAS-3 kernel of shape `(m, n, k)`.
@@ -171,19 +171,12 @@ fn resolve_par_slabs(m: usize, n: usize, k: usize, par: Par, split_dim: usize) -
 ///
 /// Returns [`Error::AllocationFailed`] if the byte budget overflows.
 pub fn gemm_workspace_bytes(m: usize, n: usize, k: usize, par: Par) -> Result<usize> {
-    let per_slab = single_slab_scratch_elems(m, n, k)
-        .max(crate::simd::simd_single_slab_scratch_elems(m, n, k));
-    if per_slab == 0 {
+    if m == 0 || n == 0 || k == 0 {
         return Ok(0);
     }
-    let max_slabs = resolve_par_slabs(m, n, k, par, m.max(n));
-    let total_elems = per_slab
-        .checked_mul(max_slabs)
-        .ok_or(Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        })?;
-    Workspace::bytes_for::<f64>(total_elems)
+    let scalar = single_slab_scratch_elems(m, n, k) * resolve_par_slabs(m, n, k, par, m.max(n));
+    let simd = crate::simd::simd_gemm_scratch_elems(m, n, k, par);
+    Workspace::bytes_for::<f64>(scalar.max(simd))
 }
 
 /// Scale every element of `c` in place by `beta`, or overwrite with `0.0` when `beta == 0.0`
@@ -915,6 +908,10 @@ pub(crate) fn gram_xtwx_scalar_into(
 ///
 /// # Errors
 ///
+/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
+/// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.
+/// Ignores `a` and `b` when `alpha == 0` and ignores `c` when `beta == 0`.
+///
 /// Returns [`Error::DimensionMismatch`] if `a.ncols() != b.nrows()`, `c.nrows() != a.nrows()`,
 /// or `c.ncols() != b.ncols()`, or [`Error::AllocationFailed`] if workspace growth fails.
 pub fn gemm_into(
@@ -926,7 +923,7 @@ pub fn gemm_into(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
-    super::validate_gemm_shapes(c.as_ref(), a, b)?;
+    super::validate_gemm(beta, c.as_ref(), alpha, a, b)?;
     gemm_dispatch(beta, c, alpha, a, b, par, ws)
 }
 
@@ -934,6 +931,9 @@ pub fn gemm_into(
 /// column-major [`Mat<f64>`].
 ///
 /// # Errors
+///
+/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
+/// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.
 ///
 /// Returns [`Error::DimensionMismatch`] if `a.ncols() != b.nrows()`, or
 /// [`Error::InvalidInput`] / [`Error::AllocationFailed`] if allocation fails.
@@ -945,9 +945,11 @@ pub fn gemm(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>
             actual: b.nrows(),
         });
     }
+    super::check_factor_size(a)?;
+    super::check_factor_size(b)?;
     let mut out = Mat::<f64>::try_zeros(a.nrows(), b.ncols())?;
     let mut ws = Workspace::new();
-    gemm_dispatch(0.0, out.as_mut(), 1.0, a, b, par, &mut ws)?;
+    gemm_into(0.0, out.as_mut(), 1.0, a, b, par, &mut ws)?;
     Ok(out)
 }
 
@@ -961,6 +963,10 @@ pub fn gemm(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>
 ///
 /// # Errors
 ///
+/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
+/// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.
+/// Ignores `a` when `alpha == 0` and reads only the active lower triangle of `c`.
+///
 /// Returns [`Error::DimensionMismatch`] if `c` is not square or `a.nrows() != c.nrows()`, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
 pub fn syrk_into(
@@ -972,6 +978,7 @@ pub fn syrk_into(
     ws: &mut Workspace,
 ) -> Result<()> {
     super::lower::validate_syrk(c.as_ref(), a)?;
+    super::lower::validate_lower_inputs(beta, c.as_ref(), alpha, a, None)?;
     syrk_dispatch(beta, c, alpha, a, par, ws)
 }
 
@@ -979,6 +986,9 @@ pub fn syrk_into(
 /// bitwise symmetry and strictly `0` heap allocations after [`Workspace`] warm-up.
 ///
 /// # Errors
+///
+/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
+/// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.
 ///
 /// Returns [`Error::DimensionMismatch`] if `out` is not square or `x.ncols() != out.nrows()`,
 /// or [`Error::AllocationFailed`] if workspace growth fails.
@@ -996,6 +1006,8 @@ pub fn gram_xtx_into(
             actual: x.ncols(),
         });
     }
+    super::check_factor_size(x)?;
+    super::validate_active("x", x)?;
     syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws)
 }
 
@@ -1005,6 +1017,10 @@ pub fn gram_xtx_into(
 /// `0` heap allocations after [`Workspace`] warm-up.
 ///
 /// # Errors
+///
+/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
+/// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.
+/// Ignores `b` when `scale == 0`.
 ///
 /// Returns [`Error::DimensionMismatch`] if `out` is not square, `b.ncols() != out.nrows()`,
 /// or `diag.len() != out.nrows()`, or [`Error::AllocationFailed`] if workspace growth fails.
@@ -1031,6 +1047,12 @@ pub fn syrk_plus_diag_into(
             actual: diag.len(),
         });
     }
+    super::check_factor_size(b)?;
+    validate_finite_slice_named("scale", &[scale])?;
+    validate_finite_slice_named("diag", diag)?;
+    if scale != 0.0 {
+        super::validate_active("b", b)?;
+    }
     if n == 0 {
         return Ok(());
     }
@@ -1049,6 +1071,8 @@ pub fn syrk_plus_diag_into(
 /// Performs strictly `0` heap allocations after [`Workspace`] warm-up.
 ///
 /// # Errors
+///
+/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
 ///
 /// Returns [`Error::DimensionMismatch`] if `out` is not square, `x.ncols() != out.nrows()`,
 /// or `weights.len() != x.nrows()`; [`Error::NonFiniteInput`] if `weights` or `x` contains
@@ -1075,8 +1099,9 @@ pub fn gram_xtwx_into(
             actual: weights.len(),
         });
     }
+    super::check_factor_size(x)?;
     validate_finite_slice_named("weights", weights)?;
-    validate_finite_mat_named("x", x)?;
+    super::validate_active("x", x)?;
     gram_xtwx_dispatch(out, x, weights, par, ws)
 }
 
@@ -1086,9 +1111,11 @@ pub fn gram_xtwx_into(
 ///
 /// # Errors
 ///
-/// Returns [`Error::DimensionMismatch`] if `m` is not square.
+/// Returns [`Error::DimensionMismatch`] if `m` is not square or
+/// [`Error::NonFiniteInput`] if an entry is non-finite.
 pub fn symmetrize_in_place(mut m: MatMut<'_, f64>) -> Result<()> {
     let n = validate_square_mat(m.as_ref())?;
+    super::validate_active("m", m.as_ref())?;
     for j in 0..n {
         for i in (j + 1)..n {
             let a = m[(i, j)];
