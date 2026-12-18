@@ -1,8 +1,8 @@
 # LinearSpan
 
 Use `linearspan` to access the matrix types, BLAS kernels and solvers through
-one dependency. The dependency below targets the 0.1 release. Before
-publication, use the path to `crates/linearspan` in a local checkout.
+one dependency. The example targets 0.1. For a source checkout, use a
+path dependency pointing to `crates/linearspan`.
 
 ```toml
 [dependencies]
@@ -13,13 +13,13 @@ For a symmetric positive definite matrix, factor once and call `solve`
 for each right-hand side.
 
 ```rust
-use linearspan::{Cholesky, Col, MatRef, Result};
+use linearspan::{Cholesky, ColRef, MatRef, Result};
 
 fn main() -> Result<()> {
     let a = MatRef::from_row_major_slice(&[4.0, 2.0, 2.0, 3.0], 2, 2)?;
-    let b = Col::from_slice(&[6.0, 5.0]);
+    let b = ColRef::from_slice(&[6.0, 5.0]);
     let factor = Cholesky::factor(a)?;
-    let x = factor.solve(b.as_ref())?;
+    let x = factor.solve(b)?;
     assert!((x[0] - 1.0).abs() < 1e-14);
     assert!((x[1] - 1.0).abs() < 1e-14);
     Ok(())

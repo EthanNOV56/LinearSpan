@@ -5,6 +5,9 @@ and CSC storage, sparse matrix products, AMD ordering, sparse and banded
 Cholesky factorizations, Jacobi-preconditioned conjugate gradient (PCG), and
 the Takahashi trace for banded systems.
 
+The example targets 0.1. For a source checkout, point each
+dependency at the matching directory under `crates/`.
+
 ```toml
 [dependencies]
 linearspan-sparse = "0.1"
@@ -23,10 +26,10 @@ Cholesky reads only the lower triangle, while PCG multiplies by the matrix
 as stored and needs **both triangles**.
 
 ```rust
-use linearspan_core::Workspace;
+use linearspan_core::{Result, Workspace};
 use linearspan_sparse::{CscMat, SparseCholesky, pcg_workspace_bytes};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<()> {
     let a = CscMat::from_triplets(2, 2, &[
         (0, 0, 4.0), (0, 1, -1.0),
         (1, 0, -1.0), (1, 1, 3.0),
@@ -63,16 +66,18 @@ pointers or copying the values. Both `CsrView` and `CsrMat` require finite
 values. Use `linearspan_core::CsrStorage` for raw datasets with missing values.
 
 ```rust
+use linearspan_core::Result;
 use linearspan_sparse::{CsrView, spmv_csr};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let rows = CsrView::new(2, 3, &[7, 9, 10], &[0, 2, 1], &[1.0, 2.0, 3.0])?;
+fn main() -> Result<()> {
+    let rows = CsrView::new(2, 3, &[7, 9, 10], &[0, 2, 1], &[1.0_f32, 2.0, 3.0])?;
     let last = rows.slice_rows(1..2)?;
     assert_eq!(spmv_csr(last, &[2.0, 4.0, 6.0])?, vec![12.0]);
     Ok(())
 }
 ```
 
+The sparse values above are `f32`. The dense input and result use `f64`.
 For multi-output scoring, `spmm_csr_view_into` multiplies a CSR view by
 a dense `MatRef<f64>` into a `MatMut<f64>`. Both dense views can use
 independent strides and padding. Use `spmm_csr_into` for packed row-major
@@ -101,4 +106,4 @@ For LinearSpan's own `amd_order`, `estimated_lnz()` includes the diagonal,
 so subtract the dimension for a strict count. Solver memory also includes
 the matrix, indices, permutations, work buffers and any separate diagonal.
 
-Licensed under MIT or Apache-2.0.
+Requires Rust 1.88 or later. Licensed under MIT or Apache-2.0 at your option.

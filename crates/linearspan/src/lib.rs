@@ -5,8 +5,9 @@
 //! provide `dense` and `sparse` solvers and enable `simd` dispatch.
 //! Enable `rayon` for parallel GEMM or `serde` for `Mat<f64>` serialization.
 //!
-//! Matrix products and solvers use `f64`. Both `f32` and `f64` work with
-//! dense views and sparse views. CSR accepts a nonzero pointer base.
+//! Dense products and solvers use `f64`. Dense and sparse views accept
+//! `f32` or `f64` entries. Sparse products can multiply an `f32` matrix
+//! by an `f64` vector directly. CSR accepts a nonzero pointer base.
 //! CSC column pointers start at zero.
 //!
 //! # Examples
@@ -14,21 +15,19 @@
 //! ## Core vocabulary, exact summation, and reusable scratch
 //!
 //! ```rust
-//! use linearspan::{ExactAccumulator, Mat, Par, Workspace, blas, l2_norm};
+//! use linearspan::{ExactAccumulator, Mat, MatRef, Par, Workspace, blas, l2_norm};
 //!
 //! assert_eq!(l2_norm(&[3.0, -4.0]), 5.0);
 //! assert!(l2_norm(&[3e200, 4e200]).is_finite());
 //!
 //! let mut acc = ExactAccumulator::new();
-//! acc.add(1.0e100);
-//! acc.add(1.0);
-//! acc.add(-1.0e100);
-//! assert_eq!(acc.finalize(), 1.0);
+//! acc.add_slice(&[1.0e100, 1.0, -1.0e100])?;
+//! assert_eq!(acc.try_finalize()?, 1.0);
 //!
-//! let a = Mat::from_fn(2, 2, |i, j| if i == j { 2.0 } else { 1.0 });
-//! let mut c = Mat::zeros(2, 2);
+//! let a = MatRef::from_row_major_slice(&[2., 1., 1., 2.], 2, 2)?;
+//! let mut c = Mat::try_zeros(2, 2)?;
 //! let mut ws = Workspace::new();
-//! blas::gemm_into(0.0, c.as_mut(), 1.0, a.as_ref(), a.as_ref(), Par::Seq, &mut ws)?;
+//! blas::gemm_into(0.0, c.as_mut(), 1.0, a, a, Par::Seq, &mut ws)?;
 //! assert!((c[(0, 0)] - 5.0).abs() <= 1e-14);
 //! # Ok::<(), linearspan::Error>(())
 //! ```
@@ -38,24 +37,24 @@
 //! ```rust
 //! # #[cfg(feature = "dense")]
 //! # fn main() -> linearspan::Result<()> {
-//! use linearspan::{Cholesky, Col, ColPivQr, Mat, SymEig};
+//! use linearspan::{Cholesky, ColPivQr, ColRef, MatRef, SymEig};
 //!
-//! // SPD linear solve via Cholesky.
-//! let spd = Mat::from_col_major_slice(&[4.0, 2.0, 2.0, 3.0], 2, 2)?;
-//! let rhs = Col::from_slice(&[6.0, 5.0]);
-//! let x = Cholesky::factor(spd.as_ref())?.solve(rhs.as_ref())?;
+//! // Cholesky uses the lower triangle. Fill both triangles for SymEig below.
+//! let spd = MatRef::from_col_major_slice(&[4.0, 2.0, 2.0, 3.0], 2, 2)?;
+//! let rhs = ColRef::from_slice(&[6.0, 5.0]);
+//! let x = Cholesky::factor(spd)?.solve(rhs)?;
 //! assert!((x[0] - 1.0).abs() <= 1e-14);
 //! assert!((x[1] - 1.0).abs() <= 1e-14);
 //!
 //! // Least-squares via column-pivoted QR.
-//! let design = Mat::from_col_major_slice(&[1.0, 1.0, 1.0, 0.0, 1.0, 2.0], 3, 2)?;
-//! let y = Col::from_slice(&[1.0, 3.0, 5.0]);
-//! let beta = ColPivQr::factor_equilibrated(design.as_ref())?.solve_ls(y.as_ref())?;
+//! let design = MatRef::from_col_major_slice(&[1.0, 1.0, 1.0, 0.0, 1.0, 2.0], 3, 2)?;
+//! let y = ColRef::from_slice(&[1.0, 3.0, 5.0]);
+//! let beta = ColPivQr::factor_equilibrated(design)?.solve_ls(y)?;
 //! assert!((beta[0] - 1.0).abs() <= 1e-13);
 //! assert!((beta[1] - 2.0).abs() <= 1e-13);
 //!
 //! // Symmetric eigendecomposition.
-//! let eig = SymEig::factor(spd.as_ref())?;
+//! let eig = SymEig::factor(spd)?;
 //! assert_eq!(eig.eigenvalues().len(), 2);
 //! assert!(eig.eigenvalues()[0] > 0.0);
 //! # Ok(())
@@ -85,17 +84,15 @@
 //! let tr_inv = banded_spd_trace_ainv_b(&banded, &[&ones, &zeros])?;
 //! assert!(tr_inv > 1.0);
 //!
-//! // General sparse SPD solve via AMD + simplicial sparse Cholesky.
+//! // Sparse Cholesky reads only the lower triangle. PCG needs both triangles.
 //! let csc = CscMat::from_triplets(
 //!     3,
 //!     3,
 //!     &[
 //!         (0, 0, 4.0),
 //!         (1, 0, -1.0),
-//!         (0, 1, -1.0),
 //!         (1, 1, 4.0),
 //!         (2, 1, -1.0),
-//!         (1, 2, -1.0),
 //!         (2, 2, 4.0),
 //!     ],
 //! )?;

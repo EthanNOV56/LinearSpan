@@ -100,10 +100,89 @@ fn exact_accumulator_rejects_nonfinite_slices_atomically() {
     }
 }
 
+#[cfg(feature = "sparse")]
+#[test]
+fn sparse_cholesky_and_pcg_require_different_parts_of_csc() {
+    use linearspan::{CscMat, SparseCholesky, Workspace, solve_spd_cg_into};
+
+    let lower = CscMat::from_triplets(2, 2, &[(0, 0, 4.), (1, 0, 2.), (1, 1, 3.)]).unwrap();
+    let b = [6., 5.];
+    let direct = SparseCholesky::factor(&lower).unwrap().solve(&b).unwrap();
+    let initial = [3., -1.];
+    let mut x = initial;
+    let mut ws = Workspace::new();
+    assert!(matches!(
+        solve_spd_cg_into(lower.as_view(), &b, &mut x, 1e-12, 10, &mut ws),
+        Err(Error::InvalidInput { .. })
+    ));
+    assert_eq!(x, initial);
+    let full =
+        CscMat::from_triplets(2, 2, &[(0, 0, 4.), (1, 0, 2.), (0, 1, 2.), (1, 1, 3.)]).unwrap();
+    full.solve_spd_cg_into(&b, &mut x, 1e-12, 10, &mut ws)
+        .unwrap();
+    for i in 0..2 {
+        assert!((direct[i] - 1.).abs() < 1e-13);
+        assert!((x[i] - direct[i]).abs() < 1e-11);
+    }
+}
+
+#[cfg(feature = "sparse")]
+#[test]
+fn pcg_reports_the_iteration_of_negative_curvature() {
+    use linearspan::{CscMat, Workspace};
+
+    let a = CscMat::from_triplets(2, 2, &[(0, 0, 1.), (1, 0, 2.), (0, 1, 2.), (1, 1, 1.)]).unwrap();
+    let mut ws = Workspace::new();
+    // [1, -1] is a negative eigenvector. The right-hand side
+    // [1, 0] gives one positive curvature before the first failure.
+    for (b, expected) in [([1., -1.], 0), ([1., 0.], 1)] {
+        assert!(matches!(
+            a.solve_spd_cg_into(&b, &mut [0.; 2], 1e-12, 10, &mut ws),
+            Err(Error::NotPositiveDefinite { pivot_index, pivot_value })
+                if pivot_index == expected && pivot_value < 0.
+        ));
+    }
+}
+
 #[cfg(feature = "dense")]
 mod dense {
     use super::{Error, MatMut, MatRef, blas};
     use linearspan::{Cholesky, ColPivQr, ColRef, Mat, Par, SymEig, Workspace};
+
+    #[test]
+    fn cholesky_and_symmetric_eigenvalues_read_different_triangles() {
+        let a = MatRef::from_row_major_slice(&[4., f64::NAN, 2., 3.], 2, 2).unwrap();
+        let b = [6., 5.];
+        let x = Cholesky::factor(a)
+            .unwrap()
+            .solve(ColRef::from_slice(&b))
+            .unwrap();
+        let mut residual = b;
+        blas::symv_into(-1., &mut residual, 1., a, x.as_slice()).unwrap();
+        assert!(linearspan::l2_norm(&residual) / linearspan::l2_norm(&b) < 1e-13);
+        assert!(matches!(
+            SymEig::factor(a),
+            Err(Error::NonFiniteInput { index: 2, .. })
+        ));
+        let a = MatRef::from_row_major_slice(&[4., 0., 2., 3.], 2, 2).unwrap();
+        let eig = SymEig::factor(a).unwrap();
+        // SymEig averages 0 and 2. The characteristic polynomial is λ² − 7λ + 11.
+        for (&value, sign) in eig.eigenvalues().iter().zip([-1., 1.]) {
+            assert!((value - (7. + sign * 5_f64.sqrt()) / 2.).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn full_row_rank_still_allows_multiple_exact_solutions() {
+        let a = MatRef::from_row_major_slice(&[1., 0., 1., 0., 1., 1.], 2, 3).unwrap();
+        let qr = ColPivQr::factor_equilibrated(a).unwrap();
+        assert!(qr.is_full_rank());
+        assert_eq!(qr.rank(), a.nrows());
+        assert!(qr.rank() < a.ncols());
+        let x = qr.solve_ls(ColRef::from_slice(&[1., 1.])).unwrap();
+        assert!((x[0] + x[2] - 1.).abs() < 1e-13);
+        assert!((x[1] + x[2] - 1.).abs() < 1e-13);
+    }
 
     #[test]
     fn equilibrated_qr_restores_units_and_projector_diagonal() {

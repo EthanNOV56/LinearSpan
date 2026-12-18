@@ -30,13 +30,13 @@ For a symmetric positive definite (SPD) matrix, use Cholesky. This example solve
 `4x + 2y = 6` and `2x + 3y = 5`. Keep the factor to solve for new right-hand sides.
 
 ```rust
-use linearspan::{Cholesky, Col, MatRef, Result};
+use linearspan::{Cholesky, ColRef, MatRef, Result};
 
 fn main() -> Result<()> {
     let a = MatRef::from_row_major_slice(&[4.0, 2.0, 2.0, 3.0], 2, 2)?;
-    let b = Col::from_slice(&[6.0, 5.0]);
+    let b = ColRef::from_slice(&[6.0, 5.0]);
     let factor = Cholesky::factor(a)?;
-    let x = factor.solve(b.as_ref())?;
+    let x = factor.solve(b)?;
     assert!((x[0] - 1.0).abs() < 1e-14);
     assert!((x[1] - 1.0).abs() < 1e-14);
     Ok(())
@@ -64,6 +64,12 @@ fn main() -> Result<()> {
 
 ## Choose an API
 
+The examples in individual crates use direct dependencies. With the
+single `linearspan` dependency above, use `linearspan::core`,
+`linearspan::blas`, `linearspan::dense` and `linearspan::sparse`
+where those examples use `linearspan_core`, `linearspan_blas`,
+`linearspan_dense` and `linearspan_sparse`.
+
 | Task | Start with |
 | --- | --- |
 | Multiply dense matrices | `blas::gemm` for an owned result or `blas::gemm_into` for reusable output and scratch |
@@ -76,10 +82,11 @@ fn main() -> Result<()> {
 | Solve a sparse SPD system | [Lower CSC for `SparseCholesky` or full CSC for `solve_spd_cg_into`](docs/user-guide/storage.md#sparse-inputs) |
 | Solve an SPD system stored by diagonals | `BandedCholesky` |
 
-Dense storage and CSR/CSC views support `f32` and `f64`. Matrix multiplication
-and solvers use `f64`. For single-precision input, `blas::dot_f32` returns
-`f64` and `blas::widen_f32_to_f64` converts a slice. Only CSR accepts offsets
-relative to the first pointer. CSC column pointers must start at zero.
+Dense products and solvers use `f64`. For `f32` data, `blas::dot_f32`
+returns `f64` and `blas::widen_f32_to_f64` converts a slice. Dense storage
+and CSR/CSC views accept either precision. Sparse products can read `f32`
+matrix entries directly and use `f64` for the dense inputs and outputs.
+CSR accepts a nonzero first row pointer. CSC column pointers start at zero.
 
 ## Cargo features
 

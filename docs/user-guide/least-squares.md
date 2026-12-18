@@ -44,7 +44,15 @@ fn main() -> Result<()> {
 ```
 
 A tied pivot can select either column. Use `independent_columns()` to
-interpret the result. For the SVD, `None` uses a relative tolerance of
+interpret the result. If you need a unique coefficient vector, check
+`qr.rank() == a.ncols()`. A wide matrix can have `qr.is_full_rank() == true`
+and still have more columns than independent equations.
+
+Equilibrated QR estimates rank from the diagonal of R after scaling the
+columns. SVD uses the singular values of the supplied matrix. The two
+estimates can differ for nearly dependent or unevenly scaled columns.
+
+For the SVD, `None` uses a relative tolerance of
 `max(rows, columns) × f64::EPSILON`. Only singular values strictly above
 that fraction of the largest singular value contribute. An explicit
 `Some(tol)` should reflect the resolution of your inputs. Scaling columns

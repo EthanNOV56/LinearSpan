@@ -5,6 +5,9 @@ Use `gemm` for a new matrix or `gemm_into` to compute
 multiplies a matrix by its transpose. Add `linearspan-core` alongside
 `linearspan-blas` for the input types and workspace.
 
+The example targets 0.1. For a source checkout, point each
+dependency at the matching directory under `crates/`.
+
 ```toml
 [dependencies]
 linearspan-blas = "0.1"
@@ -28,7 +31,7 @@ fn main() -> Result<()> {
 Matrix kernels use `f64`. For `f32` vectors use `dot_f32` or
 `widen_f32_to_f64`. The default `simd` feature enables runtime dispatch
 on supported processors. Disable default features for scalar kernels.
-The optional `rayon` feature enables parallel GEMM.
+To enable parallel GEMM, add `features = ["rayon"]` to the `linearspan-blas` dependency.
 
 ## Repeat products in one batch
 

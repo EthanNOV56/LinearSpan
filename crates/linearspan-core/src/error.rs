@@ -31,7 +31,9 @@ pub enum Error {
     NonFiniteInput {
         /// Argument name.
         name: String,
-        /// Deterministic zero-based linear offset of the first non-finite entry.
+        /// Zero-based index of the first non-finite entry in the named input.
+        /// [Dense matrix validation](crate::validate_finite_mat) counts in
+        /// column-major order regardless of the storage layout.
         index: usize,
     },
     /// Matrix is singular or numerically rank-deficient for an operation requiring full rank.
@@ -41,9 +43,11 @@ pub enum Error {
     },
     /// Symmetric matrix failed strict positive-definiteness checks (e.g., Cholesky).
     NotPositiveDefinite {
-        /// Zero-based leading pivot index where positive definiteness failed.
+        /// Zero-based pivot index in factorization order. A diagonal check
+        /// reports the input diagonal index. PCG reports the zero-based
+        /// iteration index when it encounters nonpositive curvature.
         pivot_index: usize,
-        /// Observed non-positive or non-finite pivot value.
+        /// Failed diagonal, pivot or curvature value in the solver’s working units.
         pivot_value: f64,
     },
     /// Iterative solver (e.g., SVD, EVD, CG, Lyapunov/Sylvester) failed to converge.

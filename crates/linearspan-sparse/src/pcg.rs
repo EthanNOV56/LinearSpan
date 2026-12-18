@@ -33,8 +33,8 @@ fn within_tolerance(residual: f64, rhs: f64, tol: f64) -> bool {
 }
 
 /// Return the 64-byte aligned [`Workspace`] budget for [`solve_spd_cg_into`]
-/// on an `n`-row system. StatOxide can reserve this space once for a batch of
-/// sparse regressions. The five vectors occupy independent aligned slices.
+/// on an `n`-row system. Reserve this space once for repeated solves.
+/// The five vectors occupy independent aligned slices.
 ///
 /// # Errors
 ///
@@ -122,7 +122,9 @@ fn validate_symmetry(a: CscView<'_, f64>, cursor: &mut [usize]) -> Result<()> {
 /// - [`Error::InvalidInput`] if `tol` is not finite or `<= 0.0`, or the two triangles differ in value,
 /// - [`Error::NonFiniteInput`] if `b` or `x` contains `NaN` or infinite values,
 /// - [`Error::NotPositiveDefinite`] if any diagonal entry is `<= 0.0` (or missing) or if
-///   non-positive curvature `p^T A p <= 0.0` is observed,
+///   non-positive curvature `p^T A p <= 0.0` is observed. For a diagonal failure
+///   `pivot_index` identifies the row. For a curvature failure it identifies
+///   the zero-based iteration and `pivot_value` can be scaled.
 /// - [`Error::ConvergenceFailure`] if `max_iter` iterations elapse without reaching tolerance, or
 /// - [`Error::NumericalInstability`] if scaling loses input bits, an intermediate
 ///   overflows, or restoring a component to caller units flushes it to zero or

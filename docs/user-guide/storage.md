@@ -83,7 +83,9 @@ Pass its scoped token to the calls that accept it.
 - **CSC for SPD solves.** `SparseCholesky` reads only the lower triangle.
   Jacobi-PCG requires both triangles. For example, a lower-only CSC
   representation of the matrix above needs the entries (0,0), (1,0) and
-  (1,1). For PCG also store (0,1). See [both solves on the same matrix](../../crates/linearspan-sparse/README.md#solve-a-symmetric-positive-definite-system).
+  (1,1). For PCG also store (0,1) with the same value as (1,0).
+  To check a residual with `sparse::spmv_csc`, supply the full matrix.
+  See [both solves on the same matrix](../../crates/linearspan-sparse/README.md#solve-a-symmetric-positive-definite-system).
 - **Banded SPD.** Supply the main diagonal first and then each lower
   diagonal in turn. The compact bands of the same matrix are
   `[4., 3.]` and `[2.]`.

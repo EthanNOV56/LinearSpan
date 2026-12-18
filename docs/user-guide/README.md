@@ -18,14 +18,19 @@ dense factor when several right-hand sides are available as columns.
 | --- | --- | --- |
 | A is square and nonsingular | `Lu::factor` | Use `log_abs_det` for the determinant sign and logarithmic magnitude. |
 | A is symmetric positive definite (SPD) | `Cholesky::factor` | Supply the lower triangle. A nonpositive pivot fails. |
-| Columns may differ greatly in magnitude | `EquilibratedLu` or `EquilibratedCholesky` | Choose by the same matrix assumptions. Solve with the original right-hand side. |
+| A is square with widely varying row or column scales | `EquilibratedLu` or `EquilibratedCholesky` | Choose by the same matrix assumptions. Solve with the original right-hand side. |
 | You want a least-squares fit and independent columns | `ColPivQr::factor_equilibrated` | Inspect `rank` and `independent_columns`. Dependent coefficients are zero. |
 | The minimum-norm solution matters | `ThinSvd::factor_thin`, then `solve_ls` | Set the relative cutoff once for rank and solve. See [dependent columns](least-squares.md). |
 | A is sparse and SPD | `SparseCholesky` or `CscMat::solve_spd_cg_into` | Choose [lower or full CSC](storage.md#sparse-inputs) before building the matrix. |
 | A is SPD with a narrow band | `BandedCholesky::factor` | Supply the main diagonal followed by lower bands. Keep the factor for more solves. |
 
 For eigenvalues of a real symmetric matrix use `SymEig`. For `Av = λBv`
-with symmetric A and SPD B use `GenSymEig`. For a general real square matrix,
+with symmetric A and SPD B use `GenSymEig`. Fill **both triangles** of
+each input. These solvers average each off-diagonal pair. For example,
+the lower triangle of `[[4, 0], [2, 3]]` gives Cholesky an off-diagonal
+value of 2. The symmetric eigensolvers see (2 + 0) / 2 = 1.
+
+For a general real square matrix,
 `real_eigenvalues` returns complex roots. The columns of `RealSchur::z`
 form an orthogonal Schur basis and need not be individual eigenvectors.
 
@@ -36,6 +41,24 @@ right-hand side. Use an absolute residual for a zero right-hand side.
 A small residual can coexist with large errors in x when A is ill-conditioned.
 For least squares check [stationarity](least-squares.md#check-the-fit) instead.
 
+For a dense Cholesky solve with only the lower triangle filled, use
+`blas::symv_into` for the residual. It reads the same triangle as the
+factorization. A general matrix product uses every entry.
+
+```rust
+use linearspan::{Cholesky, ColRef, MatRef, Result, blas, l2_norm};
+
+fn main() -> Result<()> {
+    let a = MatRef::from_row_major_slice(&[4., 0., 2., 3.], 2, 2)?;
+    let b = [6., 5.];
+    let x = Cholesky::factor(a)?.solve(ColRef::from_slice(&b))?;
+    let mut residual = b;
+    blas::symv_into(-1., &mut residual, 1., a, x.as_slice())?;
+    assert!(l2_norm(&residual) / l2_norm(&b) < 1e-13);
+    Ok(())
+}
+```
+
 ## When a solve fails
 
 Match the [error variant](../../crates/linearspan-core/src/error.rs) to
@@ -44,10 +67,10 @@ Keep a copy if you will need to retry with the original input.
 
 | Error | Inspect |
 | --- | --- |
-| `InvalidInput` or `DimensionMismatch` | Dimensions, strides, element counts, nonempty requirements and tolerance. |
-| `NonFiniteInput` | The reported argument and offset. Resolve missing observations before arithmetic. |
+| `InvalidInput` or `DimensionMismatch` | Dimensions, strides, element counts, nonempty requirements and tolerance. PCG requires matching entries in both triangles. |
+| `NonFiniteInput` | The named input and its zero-based index. Dense matrix validation uses `column × nrows + row` even for row-major data. CSR and CSC views count from the start of their values slice. |
 | `SingularMatrix` | Whether your problem permits a rank-deficient solution. If so, specify which [least-squares solution](least-squares.md) you need. |
-| `NotPositiveDefinite` | The reported pivot, the stored triangle and the SPD assumption. Adding a diagonal term changes the problem. |
+| `NotPositiveDefinite` | Check the stored triangle and the SPD assumption. Cholesky reports a failed pivot. PCG can flag a diagonal entry or a step with nonpositive curvature. |
 | `ConvergenceFailure` | The algorithm, iteration count and residual. For iterative solves inspect conditioning and the requested tolerance. |
 | `NumericalInstability` | Units and representable range. Check whether scaling or a different basis is justified. |
 | `AllocationFailed` | Requested dimensions and storage. Reuse a [workspace](storage.md#reuse-storage) across calls. |

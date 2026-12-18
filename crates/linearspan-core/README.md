@@ -4,6 +4,9 @@ Borrow a matrix with `MatRef`, modify it through `MatMut` or own it with `Mat`.
 All three support `f32` and `f64`. A submatrix keeps the parent strides, so
 the selected elements can have gaps in physical storage.
 
+The example targets 0.1. For a source checkout, use a
+path dependency pointing to `crates/linearspan-core`.
+
 ```toml
 [dependencies]
 linearspan-core = "0.1"
