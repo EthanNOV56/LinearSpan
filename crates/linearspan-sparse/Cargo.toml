@@ -19,5 +19,9 @@ simd = ["linearspan-blas/simd"]
 linearspan-core.workspace = true
 linearspan-blas.workspace = true
 
+[[test]]
+name = "zero_alloc_sparse"
+harness = false
+
 [lints]
 workspace = true

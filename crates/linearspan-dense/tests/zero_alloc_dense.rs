@@ -1,6 +1,9 @@
 //! Integration test proving strictly `0` heap allocations, reallocations, and deallocations
 //! inside repeated `linearspan-dense` hot loops after `Workspace` warm-up, measured via a custom
 //! `#[global_allocator]`.
+//!
+//! Run as a standalone test executable. The allocator counts all threads, so a
+//! concurrent test harness could add channel allocations to a kernel measurement.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,8 +78,8 @@ fn snapshot() -> AllocSnapshot {
     }
 }
 
-#[test]
-fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
+#[cfg(test)]
+fn main() {
     const ITERS: usize = 8;
 
     // Small packed panels and the row-major Newton factor + solve.

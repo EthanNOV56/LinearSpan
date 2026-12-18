@@ -20,5 +20,9 @@ rayon = ["linearspan-core/rayon", "linearspan-blas/rayon"]
 linearspan-core.workspace = true
 linearspan-blas.workspace = true
 
+[[test]]
+name = "zero_alloc_dense"
+harness = false
+
 [lints]
 workspace = true

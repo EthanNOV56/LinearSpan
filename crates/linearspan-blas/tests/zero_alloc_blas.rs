@@ -1,6 +1,9 @@
 //! Integration test proving strictly `0` heap allocations, reallocations, and deallocations
 //! inside repeated BLAS-1/2/3, compact-WY Householder, and Givens hot loops after `Workspace`
 //! warm-up, measured via a custom `#[global_allocator]`.
+//!
+//! Run as a standalone test executable. The allocator counts all threads, so a
+//! concurrent test harness could add channel allocations to a kernel measurement.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,8 +84,8 @@ fn snapshot() -> AllocSnapshot {
     }
 }
 
-#[test]
-fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
+#[cfg(test)]
+fn main() {
     const ITERS: usize = if cfg!(miri) { 2 } else { 10 };
 
     // Use m = 72, k = 32, n = 48 (compact under Miri: 24 x 20 x 24) so BOTH blocked BLAS-3 TRSM

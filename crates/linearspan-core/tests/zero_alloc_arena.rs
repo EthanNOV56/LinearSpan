@@ -1,5 +1,8 @@
 //! Integration test proving strictly `0` heap allocations inside repeated `Workspace` and
 //! `AlignedVec` hot loops after initial warm-up, measured via a custom `#[global_allocator]`.
+//!
+//! Run as a standalone test executable. The allocator counts all threads, so a
+//! concurrent test harness could add channel allocations to a kernel measurement.
 
 #![allow(
     unused_crate_dependencies,
@@ -128,8 +131,8 @@ fn simulated_outer_solver_step(
     Ok(checksum)
 }
 
-#[test]
-fn workspace_and_aligned_vec_perform_zero_heap_allocations_after_warmup() {
+#[cfg(test)]
+fn main() {
     const HOT_ITERS: usize = if cfg!(miri) { 16 } else { 1_000 };
     const PRE_ITERS: usize = if cfg!(miri) { 8 } else { 250 };
 

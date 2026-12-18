@@ -1,6 +1,9 @@
 //! Integration test proving strictly 0 heap allocations inside hot-path `*_into` kernels
 //! (`BandedCholesky::solve_into`, `SparseCholesky::solve_into`, warm `solve_spd_cg_into`,
 //! `spmv_*_into`, and `spmm_csr_into`) under a process-wide `CountingAllocator`.
+//!
+//! Run as a standalone test executable. The allocator counts all threads, so a
+//! concurrent test harness could add channel allocations to a kernel measurement.
 
 #![allow(
     unsafe_code,
@@ -72,8 +75,8 @@ fn check_zero_allocs(label: &str, observed: usize) -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
+#[cfg(test)]
+fn main() -> Result<(), String> {
     // 1. Setup test fixtures (outside measured zero-alloc windows).
     let n = 64;
 

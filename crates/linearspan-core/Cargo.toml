@@ -22,5 +22,9 @@ serde = ["dep:serde"]
 rayon = { version = "1.10", optional = true }
 serde = { version = "1.0.219", optional = true, default-features = false, features = ["std"] }
 
+[[test]]
+name = "zero_alloc_arena"
+harness = false
+
 [lints]
 workspace = true

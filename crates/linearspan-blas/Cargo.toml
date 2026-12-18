@@ -19,5 +19,9 @@ rayon = ["linearspan-core/rayon"]
 [dependencies]
 linearspan-core.workspace = true
 
+[[test]]
+name = "zero_alloc_blas"
+harness = false
+
 [lints]
 workspace = true
