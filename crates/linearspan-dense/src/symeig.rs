@@ -10,7 +10,7 @@
 //!   eigenvalue overflows `f64::MAX`.
 //! - **Two-wave tridiagonal EVD (`n < 128` QR / `n >= 128` Cuppen D&C):** Reduces symmetric
 //!   matrices via blocked BLAS-2/3 Householder tridiagonalization (`dsytrd` + `dlatrd`, `nb = 32`)
-//!   and backward compact-WY orthogonal accumulation (`dorgtr`), then dispatches $n < 128$ to
+//!   and backward orthogonal accumulation (direct or compact-WY), then dispatches $n < 128$ to
 //!   implicit symmetric QR/QL with Wilkinson shifts (`tridiag_eig_qr`, `dsteqr`-equivalent) and
 //!   $n \ge 128$ to Cuppen Divide-and-Conquer with Gu–Eisenstat Löwner eigenvector reconstruction
 //!   and half-block BLAS-3 GEMM (`tridiag_eig_dc`, `dstedc`-equivalent).
@@ -344,21 +344,33 @@ impl SymEig {
             return Ok(());
         }
 
-        let mut min_exp = i32::MAX;
-        let mut max_exp = i32::MIN;
+        // Only the smallest nonzero and largest magnitudes determine the
+        // exponent window. Defer exponent extraction until after the scan.
+        let mut min_nonzero = f64::INFINITY;
         let mut max_abs = 0.0_f64;
-        for j in 0..n {
-            for i in 0..n {
-                let av = a[(i, j)].abs();
-                if av > 0.0 {
-                    max_abs = max_abs.max(av);
-                    let e = ilog2_floor_pos(av);
-                    min_exp = min_exp.min(e);
-                    max_exp = max_exp.max(e);
+        let mut inspect = |value: f64| {
+            let magnitude = value.abs();
+            if magnitude != 0.0 && magnitude < min_nonzero {
+                min_nonzero = magnitude;
+            }
+            if magnitude > max_abs {
+                max_abs = magnitude;
+            }
+        };
+        if let Some(packed) = a
+            .try_as_col_major_slice()
+            .or_else(|| a.try_as_row_major_slice())
+        {
+            for &x in packed {
+                inspect(x);
+            }
+        } else {
+            for j in 0..n {
+                for i in 0..n {
+                    inspect(a[(i, j)]);
                 }
             }
         }
-
         let reduced = n >= SYMEIG_DC_THRESHOLD;
         if reusable || max_abs != 0.0 {
             resize_mat(work, n, n)?;
@@ -373,7 +385,9 @@ impl SymEig {
                         wy.prepare(n - 1, n, SYMEIG_NB, par)?;
                     }
                 }
-            } else if reusable && n > 2 {
+            } else if reusable && n > SYMEIG_NB + 1 {
+                // A single unblocked tail and its packed direct basis use
+                // only the output buffers and bounded stack scratch.
                 let k = (n - 2).min(SYMEIG_NB);
                 let wy_bytes =
                     linearspan_blas::block_householder_workspace_bytes(n - 1, k, n, par)?;
@@ -390,18 +404,34 @@ impl SymEig {
             return Ok(());
         }
 
+        let min_exp = ilog2_floor_pos(min_nonzero);
+        let max_exp = ilog2_floor_pos(max_abs);
         let global_shift = centered_spectrum_shift(min_exp, max_exp);
         // Only the lower triangle participates in the reduction.
-        for j in 0..n {
-            work[(j, j)] = scale_by_pow2_exp(a[(j, j)], global_shift);
-            for i in (j + 1)..n {
-                work[(i, j)] = if global_shift > 0 {
-                    let aij = scale_by_pow2_exp(a[(i, j)], global_shift);
-                    let aji = scale_by_pow2_exp(a[(j, i)], global_shift);
-                    0.5 * (aij + aji)
-                } else {
-                    scale_by_pow2_exp(symmetric_avg(a[(i, j)], a[(j, i)]), global_shift)
-                };
+        if global_shift == 0
+            && let (Some(input), Some(work)) = (
+                a.try_as_col_major_slice(),
+                work.try_as_col_major_slice_mut(),
+            )
+        {
+            for (j, col) in work.chunks_exact_mut(n).enumerate() {
+                col[j] = input[j * n + j];
+                for i in j + 1..n {
+                    col[i] = symmetric_avg(input[j * n + i], input[i * n + j]);
+                }
+            }
+        } else {
+            for j in 0..n {
+                work[(j, j)] = scale_by_pow2_exp(a[(j, j)], global_shift);
+                for i in (j + 1)..n {
+                    work[(i, j)] = if global_shift > 0 {
+                        let aij = scale_by_pow2_exp(a[(i, j)], global_shift);
+                        let aji = scale_by_pow2_exp(a[(j, i)], global_shift);
+                        0.5 * (aij + aji)
+                    } else {
+                        scale_by_pow2_exp(symmetric_avg(a[(i, j)], a[(j, i)]), global_shift)
+                    };
+                }
             }
         }
 
@@ -1536,7 +1566,13 @@ mod tests {
 
     #[test]
     fn symeig_blocked_n80_matches_unblocked_and_satisfies_1e_13_accuracy_across_layouts() {
-        for &n in &[20_usize, SYMEIG_NB + 2, 80] {
+        for &n in &[
+            20_usize,
+            SYMEIG_NB + 2,
+            80,
+            3 * SYMEIG_NB,
+            3 * SYMEIG_NB + 1,
+        ] {
             let a_cm = Mat::from_fn(n, n, |i, j| {
                 let lo = i.min(j);
                 let hi = i.max(j);

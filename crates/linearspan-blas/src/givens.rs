@@ -3,6 +3,8 @@
 
 use linearspan_core::{Error, MatMut, Result, exact_pow2_scale, l2_norm};
 
+use crate::blas1::with_fma;
+
 const fn pow2_f64(exp: i32) -> f64 {
     f64::from_bits(((1023 + exp) as u64) << 52)
 }
@@ -25,6 +27,7 @@ const BOUNDARY_HI: f64 = pow2_f64(1020);
 /// - When `a == 0.0`, returns `(0.0, b.signum(), b.abs())`.
 /// - Otherwise `c >= 0.0` and `r` carries the sign of `a` (`r = copysign(hypot(a, b), a)`).
 #[must_use]
+#[inline(always)]
 pub fn givens_rotation(a: f64, b: f64) -> (f64, f64, f64) {
     if b == 0.0 {
         return (1.0, 0.0, a);
@@ -41,14 +44,18 @@ pub fn givens_rotation(a: f64, b: f64) -> (f64, f64, f64) {
     let scale = fa.max(fb);
 
     if (SAFE_LO..=SAFE_HI).contains(&scale) {
-        let d = a.mul_add(a, b * b).sqrt();
-        return if a >= 0.0 {
-            (a / d, b / d, d)
-        } else {
-            ((-a) / d, (-b) / d, -d)
-        };
+        // Both numerators have already passed the zero checks.
+        // Applying the sign to the common divisor leaves both rounded
+        // quotients unchanged and avoids a data-dependent sign branch.
+        let r = a.mul_add(a, b * b).sqrt().copysign(a);
+        return (a / r, b / r, r);
     }
 
+    scaled_rotation(a, b, scale)
+}
+
+#[cold]
+fn scaled_rotation(a: f64, b: f64, scale: f64) -> (f64, f64, f64) {
     // Exact power-of-two scale `u = 2^e` puts `max(|a / u|, |b / u|) in [1.0, 2.0)` for every
     // finite normal or subnormal `(a, b)` with zero mantissa rounding and without flushing
     // mismatched-scale ratios like `(1e150, 1e-150)`.
@@ -85,6 +92,7 @@ pub fn givens_rotation(a: f64, b: f64) -> (f64, f64, f64) {
 /// # Errors
 ///
 /// Returns [`Error::InvalidInput`] if `i >= a.nrows()`, `j >= a.nrows()`, or `i == j`.
+#[inline(always)]
 pub fn apply_givens_rows(mut a: MatMut<'_, f64>, i: usize, j: usize, c: f64, s: f64) -> Result<()> {
     let nrows = a.nrows();
     if i >= nrows || j >= nrows {
@@ -102,50 +110,62 @@ pub fn apply_givens_rows(mut a: MatMut<'_, f64>, i: usize, j: usize, c: f64, s: 
         return Ok(());
     }
 
-    if a.is_row_major() {
-        let (lo, hi, swapped) = if i < j { (i, j, false) } else { (j, i, true) };
-        let (top, bot) = a.split_at_row_mut(hi)?;
-        let mut lo_view = top.row_mut(lo)?;
-        let mut hi_view = bot.row_mut(0)?;
-        if let (Some(lo_slice), Some(hi_slice)) = (
-            lo_view.try_as_row_major_slice_mut(),
-            hi_view.try_as_row_major_slice_mut(),
-        ) {
-            let (row_i, row_j) = if swapped {
-                (hi_slice, lo_slice)
-            } else {
-                (lo_slice, hi_slice)
-            };
-            for (ai, aj) in row_i.iter_mut().zip(row_j.iter_mut()) {
-                let x = *ai;
-                let y = *aj;
-                *ai = c.mul_add(x, s * y);
-                *aj = c.mul_add(y, -s * x);
-            }
-            return Ok(());
-        }
-        // Strided 1-col fallback on the already-split views.
-        let (row_i, row_j) = if swapped {
-            (&mut hi_view, &mut lo_view)
-        } else {
-            (&mut lo_view, &mut hi_view)
-        };
-        for k in 0..ncols {
-            let x = row_i[(0, k)];
-            let y = row_j[(0, k)];
-            row_i[(0, k)] = c.mul_add(x, s * y);
-            row_j[(0, k)] = c.mul_add(y, -s * x);
-        }
+    let (lo, hi) = (i.min(j), i.max(j));
+    if let Some(data) = a.try_as_row_major_slice_mut() {
+        // Hot path for adjacent columns of a packed eigenvector or
+        // singular-vector matrix, viewed through its transpose.
+        let (top, bottom) = data.split_at_mut(hi * ncols);
+        let x = &mut top[lo * ncols..(lo + 1) * ncols];
+        let y = &mut bottom[..ncols];
+        rotate(x, y, i > j, c, s);
         return Ok(());
     }
+    rotate_strided(a, i, j, c, s)
+}
 
-    for k in 0..ncols {
-        let x = a[(i, k)];
-        let y = a[(j, k)];
-        a[(i, k)] = c.mul_add(x, s * y);
-        a[(j, k)] = c.mul_add(y, -s * x);
+fn rotate_strided(mut a: MatMut<'_, f64>, i: usize, j: usize, c: f64, s: f64) -> Result<()> {
+    let (lo, hi) = (i.min(j), i.max(j));
+    let ncols = a.ncols();
+    if a.is_row_major() {
+        let (mut top, mut bottom) = a.reborrow_mut().split_at_row_mut(hi)?;
+        if let (Some(x), Some(y)) = (
+            top.row_slice_mut(lo, 0, ncols),
+            bottom.row_slice_mut(0, 0, ncols),
+        ) {
+            rotate(x, y, i > j, c, s);
+            return Ok(());
+        }
     }
+
+    with_fma(
+        #[inline(always)]
+        move || {
+            for k in 0..ncols {
+                (a[(i, k)], a[(j, k)]) = rotated(c, s, a[(i, k)], a[(j, k)]);
+            }
+        },
+    );
     Ok(())
+}
+
+#[inline(always)]
+fn rotated(c: f64, s: f64, x: f64, y: f64) -> (f64, f64) {
+    (c.mul_add(x, s * y), c.mul_add(y, -s * x))
+}
+
+// Keep the two multiply-adds in scalar order, including when the
+// requested row order is reversed. Dispatch once for the whole pair.
+#[inline(always)]
+fn rotate(lo: &mut [f64], hi: &mut [f64], reversed: bool, c: f64, s: f64) {
+    let (row_i, row_j) = if reversed { (hi, lo) } else { (lo, hi) };
+    with_fma(
+        #[inline(always)]
+        move || {
+            for (ai, aj) in row_i.iter_mut().zip(row_j) {
+                (*ai, *aj) = rotated(c, s, *ai, *aj);
+            }
+        },
+    );
 }
 
 /// Apply Givens rotation $G^\top = \begin{bmatrix} c & -s \\ s & c \end{bmatrix}$ from the
@@ -164,6 +184,7 @@ pub fn apply_givens_rows(mut a: MatMut<'_, f64>, i: usize, j: usize, c: f64, s: 
 /// # Errors
 ///
 /// Returns [`Error::InvalidInput`] if `i >= a.ncols()`, `j >= a.ncols()`, or `i == j`.
+#[inline(always)]
 pub fn apply_givens_cols(a: MatMut<'_, f64>, i: usize, j: usize, c: f64, s: f64) -> Result<()> {
     let ncols = a.ncols();
     if i >= ncols || j >= ncols {
@@ -184,6 +205,50 @@ mod tests {
     use linearspan_core::{Error, Mat};
 
     use super::{apply_givens_cols, apply_givens_rows, givens_rotation};
+
+    #[test]
+    fn reversed_rotations_preserve_fma_order_and_padding() {
+        use linearspan_core::MatMut;
+        let (c, s, _) = givens_rotation(-3.0, 4.0);
+        let samples = [
+            0.0,
+            -0.0,
+            1.0,
+            -0.1,
+            f64::from_bits(1),
+            -1e-307,
+            1e300,
+            -2.0,
+        ];
+        for n in [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33] {
+            for (rs, cs) in [(n.max(1), 1), (n + 3, 1), (2 * n + 1, 2)] {
+                for (i, j) in [(1, 2), (3, 0)] {
+                    let mut expected = vec![73.0; 4 * rs + 2];
+                    for k in 0..n {
+                        expected[1 + i * rs + k * cs] = samples[k % 8];
+                        expected[1 + j * rs + k * cs] = samples[(3 * k + 1) % 8];
+                    }
+                    let mut rows = expected.clone();
+                    let mut cols = expected.clone();
+                    for k in 0..n {
+                        let (a, b) = (1 + i * rs + k * cs, 1 + j * rs + k * cs);
+                        let (x, y) = (expected[a], expected[b]);
+                        expected[a] = c.mul_add(x, s * y);
+                        expected[b] = c.mul_add(y, -s * x);
+                    }
+                    let a = MatMut::from_strided_slice_mut(&mut rows[1..], 4, n, rs, cs).unwrap();
+                    apply_givens_rows(a, i, j, c, s).unwrap();
+                    let a = MatMut::from_strided_slice_mut(&mut cols[1..], n, 4, cs, rs).unwrap();
+                    apply_givens_cols(a, i, j, c, s).unwrap();
+                    for actual in [&rows, &cols] {
+                        for (x, y) in actual.iter().zip(&expected) {
+                            assert_eq!(x.to_bits(), y.to_bits(), "n={n}, strides ({rs},{cs})");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn givens_rotation_covers_zeros_signs_extreme_scales_and_mismatched_exponents() {

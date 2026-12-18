@@ -18,10 +18,10 @@ use linearspan_core::{
     validate_square_mat,
 };
 
-use crate::blas1::transpose_tile_col_to_row;
+use crate::blas1::{transpose_tile_col_to_row, with_fma};
 use crate::blas2::gemv_t_into;
 use crate::blas3::gemm_workspace_bytes;
-use crate::simd::{axpy_dispatch, axpy_scalar_4way, gemm_dispatch_with_frame};
+use crate::simd::{axpy_scalar_4way, gemm_dispatch_with_frame};
 
 const fn pow2_f64(exp: i32) -> f64 {
     f64::from_bits(((1023 + exp) as u64) << 52)
@@ -248,10 +248,20 @@ pub fn build_block_householder_t(
             {
                 // Stream each prefix once. Each row accumulates the same FMA
                 // sequence, including signed zero and non-finite coefficients.
-                column.fill(0.0);
-                for (c, &zc) in z.iter().enumerate() {
-                    wy_axpy(zc, &cols[c * stride..c * stride + c + 1], &mut column[..=c]);
-                }
+                with_fma(
+                    #[inline(always)]
+                    || {
+                        column.fill(0.0);
+                        for (c, &zc) in z.iter().enumerate() {
+                            axpy_scalar_4way(
+                                zc,
+                                &cols[c * stride..c * stride + c + 1],
+                                &mut column[..=c],
+                            );
+                        }
+                    },
+                );
+
                 continue;
             }
         }
@@ -266,14 +276,34 @@ pub fn build_block_householder_t(
     Ok(())
 }
 
-// BLAS AXPY skips zero coefficients, but the triangular products must retain
-// mul_add semantics even for signed zero and non-finite intermediates.
-#[inline]
-fn wy_axpy(alpha: f64, src: &[f64], dst: &mut [f64]) {
-    if alpha == 0.0 {
-        axpy_scalar_4way(alpha, src, dst);
-    } else {
-        axpy_dispatch(alpha, src, dst);
+// Process four consecutive source rows per destination pass, keeping
+// each right-hand side in a register through the four ordered FMAs.
+// Zero coefficients still participate (signed zero, non-finite inputs).
+// The caller checks n > 0 and passes whole rows of width n.
+#[inline(always)]
+fn wy_rows(dst: &mut [f64], src: &[f64], coefficient: impl Fn(usize) -> f64) {
+    let n = dst.len();
+    let count = src.len() / n;
+    let mut p = 0;
+    while p + 4 <= count {
+        let rows = &src[p * n..(p + 4) * n];
+        let (a, rows) = rows.split_at(n);
+        let (b, rows) = rows.split_at(n);
+        let (c, d) = rows.split_at(n);
+        let w0 = coefficient(p);
+        let w1 = coefficient(p + 1);
+        let w2 = coefficient(p + 2);
+        let w3 = coefficient(p + 3);
+        for i in 0..n {
+            let x = w0.mul_add(a[i], dst[i]);
+            let y = w1.mul_add(b[i], x);
+            let z = w2.mul_add(c[i], y);
+            dst[i] = w3.mul_add(d[i], z);
+        }
+        p += 4;
+    }
+    for (idx, row) in src[p * n..].chunks_exact(n).enumerate() {
+        axpy_scalar_4way(coefficient(p + idx), row, dst);
     }
 }
 
@@ -388,14 +418,17 @@ fn apply_block_householder_left_impl(
         c.as_ref().subrows(0, k)?,
         MatMut::from_row_major_slice_mut(w, k, n)?,
     )?;
-    // W <- V1^T C1. Later rows still hold C1 when updating row r.
-    for r in 0..k {
-        let (head, tail) = w.split_at_mut((r + 1) * n);
-        let dst = &mut head[r * n..];
-        for (i, src) in tail.chunks_exact(n).enumerate() {
-            wy_axpy(v[(r + 1 + i, r)], src, dst);
-        }
-    }
+    with_fma(
+        #[inline(always)]
+        || {
+            // W <- V1^T C1. Later rows still hold C1 when updating row r.
+            for r in 0..k {
+                let (head, tail) = w.split_at_mut((r + 1) * n);
+                let dst = &mut head[r * n..];
+                wy_rows(dst, tail, |i| v[(r + 1 + i, r)]);
+            }
+        },
+    );
 
     // Keep the first GEMM's destination column-major. Reinterpret W as its
     // column-major transpose for the tiled layout conversion.
@@ -422,20 +455,21 @@ fn apply_block_householder_left_impl(
     // Reuse the packing buffer for the row accumulator. Visit output rows in
     // dependency order, always accumulating products in increasing p order.
     let tmp = &mut packed[..n];
-    for step in 0..k {
-        let r = if transpose_t { k - 1 - step } else { step };
-        tmp.fill(0.0);
-        if transpose_t {
-            for (p, src) in w[..(r + 1) * n].chunks_exact(n).enumerate() {
-                wy_axpy(t[(p, r)], src, tmp);
+    with_fma(
+        #[inline(always)]
+        || {
+            for step in 0..k {
+                let r = if transpose_t { k - 1 - step } else { step };
+                tmp.fill(0.0);
+                if transpose_t {
+                    wy_rows(tmp, &w[..(r + 1) * n], |p| t[(p, r)]);
+                } else {
+                    wy_rows(tmp, &w[r * n..], |p| t[(r, r + p)]);
+                }
+                w[r * n..(r + 1) * n].copy_from_slice(tmp);
             }
-        } else {
-            for (i, src) in w[r * n..].chunks_exact(n).enumerate() {
-                wy_axpy(t[(r, r + i)], src, tmp);
-            }
-        }
-        w[r * n..(r + 1) * n].copy_from_slice(tmp);
-    }
+        },
+    );
 
     // C2 <- C2 - V2 W before overwriting W with V1 W.
     if tail_rows > 0 {
@@ -445,13 +479,17 @@ fn apply_block_householder_left_impl(
         gemm_dispatch_with_frame(1.0, c2_mut, -1.0, v2, w_ref, par, rest_frame.reborrow())?;
     }
 
-    for r in (0..k).rev() {
-        let (head, tail) = w.split_at_mut(r * n);
-        let dst = &mut tail[..n];
-        for (p, src) in head.chunks_exact(n).enumerate() {
-            wy_axpy(v[(r, p)], src, dst);
-        }
-    }
+    with_fma(
+        #[inline(always)]
+        || {
+            for r in (0..k).rev() {
+                let (head, tail) = w.split_at_mut(r * n);
+                let dst = &mut tail[..n];
+                wy_rows(dst, head, |p| v[(r, p)]);
+            }
+        },
+    );
+
     if c.is_col_major() {
         transpose_tile_col_to_row(
             MatRef::from_col_major_slice(w, n, k)?,
@@ -875,7 +913,8 @@ mod tests {
     #[test]
     fn square_wy_preserves_fma_order_on_strided_rhs() {
         use linearspan_core::MatMut;
-        let k = 5;
+        const K: usize = 11;
+        let k = K;
         let v = Mat::from_fn(k, k, |r, p| {
             if r <= p {
                 f64::NAN
@@ -891,7 +930,7 @@ mod tests {
             }
         });
         let mut ws = Workspace::new();
-        for n in [0, 1, 17] {
+        for n in [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33] {
             for transpose in [false, true] {
                 let stride = 2 * k + 1;
                 let mut storage = vec![42.0; stride * n];
@@ -910,8 +949,8 @@ mod tests {
                 )
                 .unwrap();
                 for j in 0..n {
-                    let mut w = [0.0; 5];
-                    let mut y = [0.0; 5];
+                    let mut w = [0.0; K];
+                    let mut y = [0.0; K];
                     for r in 0..k {
                         w[r] = (r + 1..k).fold(input[(r, j)], |sum, p| {
                             v[(p, r)].mul_add(input[(p, j)], sum)

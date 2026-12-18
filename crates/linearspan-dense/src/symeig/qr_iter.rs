@@ -5,6 +5,7 @@
 //! leaf subproblems (`n < 128`) and run in-repo differential oracle checks directly against this
 //! solver.
 
+use linearspan_blas::blas1::with_fma;
 use linearspan_blas::{apply_givens_cols, givens_rotation};
 use linearspan_core::{Error, MatMut, Result, l2_norm, validate_finite_slice_named};
 
@@ -118,12 +119,19 @@ fn is_deflated_equilibrated(di: f64, ei: f64, di1: f64) -> bool {
     if aei == 0.0 {
         return true;
     }
+    // sqrt(a)*sqrt(b) <= max(a,b). Twice the maximum also bounds
+    // the rounded product. Skip both roots only for certain non-deflation,
+    // keeping the minimum subnormal floor even if eps*max underflows.
+    if aei > (2.0 * f64::EPSILON * di.abs().max(di1.abs())).max(f64::from_bits(1)) {
+        return false;
+    }
     let thr = (f64::EPSILON * (di.abs().sqrt() * di1.abs().sqrt())).max(f64::from_bits(1));
     aei <= thr
 }
 
 /// Execute one implicit symmetric QR bulge-chase step from `l` down to `m` (`m >= l + 2`) with
 /// Wilkinson shift taken from the trailing $2 \times 2$ block `(m - 1, m)`.
+#[inline(always)]
 fn qr_step_top_to_bottom(
     d: &mut [f64],
     e: &mut [f64],
@@ -170,6 +178,7 @@ fn qr_step_top_to_bottom(
 
 /// Execute one implicit symmetric QL bulge-chase step from `m` up to `l` (`m >= l + 2`) with
 /// Wilkinson shift taken from the leading $2 \times 2$ block `(l, l + 1)`.
+#[inline(always)]
 fn ql_step_bottom_to_top(
     d: &mut [f64],
     e: &mut [f64],
@@ -392,11 +401,16 @@ pub(crate) fn tridiag_eig_qr(d: &mut [f64], e: &mut [f64], mut q: MatMut<'_, f64
 
             // Choose QR (`cur_l -> cur_m`, shift at `cur_m`) vs QL (`cur_m -> cur_l`, shift at
             // `cur_l`) so the Wilkinson shift always forms at the smaller-magnitude diagonal end.
-            if d[cur_m].abs() <= d[cur_l].abs() {
-                qr_step_top_to_bottom(d, e, q.reborrow_mut(), cur_l, cur_m, want_q)?;
-            } else {
-                ql_step_bottom_to_top(d, e, q.reborrow_mut(), cur_l, cur_m, want_q)?;
-            }
+            with_fma(
+                #[inline(always)]
+                || {
+                    if d[cur_m].abs() <= d[cur_l].abs() {
+                        qr_step_top_to_bottom(d, e, q.reborrow_mut(), cur_l, cur_m, want_q)
+                    } else {
+                        ql_step_bottom_to_top(d, e, q.reborrow_mut(), cur_l, cur_m, want_q)
+                    }
+                },
+            )?;
         }
 
         if block_shift != 0 {

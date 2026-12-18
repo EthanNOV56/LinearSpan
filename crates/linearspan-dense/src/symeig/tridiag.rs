@@ -1,7 +1,8 @@
 //! Blocked (`dsytrd` + `dlatrd`) and unblocked (`dsytd2`) Householder reduction of a real
-//! symmetric matrix to tridiagonal form $Q^\top A Q = T$, plus backward compact-WY (`dorgtr`)
-//! accumulation of the orthogonal basis $Q$.
+//! symmetric matrix to tridiagonal form $Q^\top A Q = T$, plus backward accumulation of the
+//! orthogonal basis $Q$ using either individual reflectors or compact-WY blocks.
 
+use linearspan_blas::blas1::with_fma;
 use linearspan_blas::{
     apply_block_householder_left_in_place, axpy, blas3::syr2k_lower_into,
     build_block_householder_t, dot, gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
@@ -14,6 +15,11 @@ use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace};
 pub(crate) const SYMEIG_NB: usize = 32;
 #[cfg(miri)]
 pub(crate) const SYMEIG_NB: usize = 16;
+
+// Starting at the identity, a short sequence of reflectors needs no
+// triangular factors. Switch to compact-WY once the active square
+// exceeds three panels.
+const DIRECT_Q_LIMIT: usize = 3 * SYMEIG_NB;
 
 /// Unblocked lower-triangle Householder tridiagonalization (`LAPACK dsytd2`, `UPLO = 'L'`) on a
 /// column-major $m \times m$ trailing submatrix `a_sub`, writing:
@@ -77,21 +83,23 @@ pub(crate) fn tridiag_unblocked_col_major(
             axpy(alpha, v, p)?;
 
             // Symmetric rank-2 update of lower triangle: A_sub <- A_sub - v w^T - w v^T.
-            for c in 0..tail_len {
-                let vc = v[c];
-                let wc = p[c];
-                let mut col_c = trail_sq.reborrow_mut().col_mut(c)?;
-                if let Some(dst_col) = col_c.try_as_col_major_slice_mut() {
-                    for r in c..tail_len {
-                        dst_col[r] = (-v[r]).mul_add(wc, (-p[r]).mul_add(vc, dst_col[r]));
+            with_fma(
+                #[inline(always)]
+                || {
+                    for (c, (&vc, &wc)) in v.iter().zip(p.iter()).enumerate() {
+                        let dst = trail_sq.col_slice_mut(c, c, tail_len - c).ok_or_else(|| {
+                            Error::InvalidInput {
+                                detail: "tridiag_unblocked_col_major requires column-major storage"
+                                    .to_owned(),
+                            }
+                        })?;
+                        for ((value, &vr), &wr) in dst.iter_mut().zip(&v[c..]).zip(&p[c..]) {
+                            *value = (-vr).mul_add(wc, (-wr).mul_add(vc, *value));
+                        }
                     }
-                } else {
-                    for r in c..tail_len {
-                        let cur = trail_sq[(r, c)];
-                        trail_sq[(r, c)] = (-v[r]).mul_add(wc, (-p[r]).mul_add(vc, cur));
-                    }
-                }
-            }
+                    Ok(())
+                },
+            )?;
         }
     }
 
@@ -420,7 +428,7 @@ pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
         )?;
     }
 
-    // Backward compact-WY `dorgtr` accumulation directly into `q_buf` using `w_buf` as scratch.
+    // Initialize the basis for backward accumulation.
     q_buf.fill(0.0);
     for i in 0..n {
         q_buf[i * n + i] = 1.0;
@@ -429,6 +437,10 @@ pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
         return Ok(());
     }
 
+    if n <= DIRECT_Q_LIMIT {
+        accumulate_short(a_buf, taus, q_buf, n);
+        return Ok(());
+    }
     let mut t_tile = [0.0_f64; SYMEIG_NB * SYMEIG_NB];
     let k_trd = n - 2;
     let num_blocks = k_trd.div_ceil(SYMEIG_NB);
@@ -509,9 +521,52 @@ pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
     Ok(())
 }
 
+// Form Q^T from the identity, expanding the active square by one
+// row and column at each step. For v = [1; w], the new block is
+// diag(1,Z) (I - tau v v^T), i.e. [[1-tau,-tau w^T],[t,Z+t w^T]]
+// with t = -tau Z w. The new first column is also the scratch space.
+fn accumulate_short(a: &[f64], taus: &[f64], q: &mut [f64], n: usize) {
+    with_fma(
+        #[inline(always)]
+        move || {
+            for (j, &tau) in taus.iter().enumerate().rev() {
+                if tau == 0.0 {
+                    continue;
+                }
+                let r = j + 1;
+                let w = &a[j * n + r + 1..r * n];
+                let (prefix, trailing) = q.split_at_mut((r + 1) * n);
+                let lead = &mut prefix[r * n + r..];
+                lead[0] = 1.0 - tau;
+                let t = &mut lead[1..];
+                for (&wj, col) in w.iter().zip(trailing.chunks_exact(n)) {
+                    for (ti, &qij) in t.iter_mut().zip(&col[r + 1..]) {
+                        *ti = wj.mul_add(qij, *ti);
+                    }
+                }
+                for x in t.iter_mut() {
+                    *x *= -tau;
+                }
+                for (&wj, col) in w.iter().zip(trailing.chunks_exact_mut(n)) {
+                    col[r] = -tau * wj;
+                    for (qij, &ti) in col[r + 1..].iter_mut().zip(t.iter()) {
+                        *qij = wj.mul_add(ti, *qij);
+                    }
+                }
+            }
+            for j in 1..n {
+                for i in j + 1..n {
+                    q.swap(i + j * n, j + i * n);
+                }
+            }
+        },
+    );
+}
+
 /// Accumulate the orthogonal tridiagonalization basis
 /// $Q = H_0 H_1 \cdots H_{n-3} = \operatorname{diag}(1, Q_{\text{sub}}) \in \mathbb{R}^{n \times n}$
-/// into `q` in place via backward BLAS-3 compact-WY block application (`LAPACK dorgtr`, `UPLO = 'L'`).
+/// into `q` in place by backward accumulation. For larger matrices use
+/// BLAS-3 compact-WY blocks (`LAPACK dorgtr`, `UPLO = 'L'`).
 /// With `reduced` set, apply Q to the existing tridiagonal eigenvectors.
 /// Otherwise build Q from the identity, skipping columns that cannot change.
 pub(crate) fn accumulate_tridiag_q_in_place(
@@ -531,6 +586,17 @@ pub(crate) fn accumulate_tridiag_q_in_place(
         }
     }
     if n <= 2 {
+        return Ok(());
+    }
+
+    if !reduced
+        && n <= DIRECT_Q_LIMIT
+        && let (Some(a), Some(q)) = (
+            a_factors.try_as_col_major_slice(),
+            q.try_as_col_major_slice_mut(),
+        )
+    {
+        accumulate_short(a, taus, q, n);
         return Ok(());
     }
 
