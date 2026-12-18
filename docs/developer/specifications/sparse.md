@@ -22,7 +22,7 @@
 - For multi-output scoring in `arborsum`, `spmm_csr_view_into` computes $C = A B$ with independent dense `MatRef`/`MatMut` layouts. `spmm_csr_into` accepts packed row-major slices. Both reject invalid input before writing and allocate no memory on success.
 
 ### 1.3 Iterative Sparse SPD Solver (`pcg.rs`)
-- `CscMat::solve_spd_cg` and `solve_spd_cg_into` use Jacobi-preconditioned Conjugate Gradient with both triangles stored. Require zero heap allocations inside the iteration loop, true relative residual stopping $\|b - Ax\|_2 \le \text{tol} \cdot \|b\|_2$ and `Error::NotPositiveDefinite` for $p^\top A p \le 0$. The current reusable buffer is `PcgScratch`. The common `Workspace` requirement remains open.
+- `CscMat::solve_spd_cg` and `solve_spd_cg_into` use Jacobi-preconditioned Conjugate Gradient with both triangles stored. Require zero heap allocations inside the iteration loop, true relative residual stopping $\|b - Ax\|_2 \le \text{tol} \cdot \|b\|_2$ and `Error::NotPositiveDefinite` for $p^\top A p \le 0$. Use a shared `Workspace`, optionally sized by `pcg_workspace_bytes(n)`. If unscaling rounds the result, verify the residual of that stored result before reporting convergence.
 - Replaces `so-linalg/src/sparse.rs::SparseCsc::solve_spd_cg`.
 
 ### 1.4 AMD Fill-Reducing Ordering (`amd.rs`, `carbon-high`)
@@ -54,6 +54,7 @@
   - Replaces `so-linalg/src/sparse.rs::solve_banded_spd` (HP filter $n = 100{,}000, b = 2$ in `so-tsa`, Reinsch smoothing splines in `so-reg`).
 - `banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]) -> Result<f64>`:
   - Takahashi (1973) exact $O(n b^2)$ banded inverse recursion computing diagonal and band entries of $A^{-1}$ and $\operatorname{tr}(A^{-1} B)$ without forming $A^{-1}$.
+  - `banded_spd_trace_ainv_b_with_workspace` reuses a square ring buffer of width one plus the larger bandwidth.
   - Replaces handwritten `banded_pentadiag_trace_ainv_b` in `so-reg/src/nonparametric.rs`.
 
 ---

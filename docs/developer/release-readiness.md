@@ -34,7 +34,7 @@ passing tests on the release revision and measurements for its hot paths.
 | Least squares, inference and rolling fits | Dense `qr.rs`, `qr/solve.rs`, `qr_small.rs`, `zero_alloc_dense` | Exercise the fast path and forced pivoting. Check rank, tolerance, independent columns, zero dependent coefficients, `xtx_pinv`, leverage, inverse-transpose, bilinear and multi-contrast results. Compare Givens push and merge with batch fits. |
 | Linear systems, PCA, multivariate and time-series spectra | Dense `cholesky.rs`, `lu.rs`, `svd.rs`, `symeig.rs`, `schur.rs` | Check equilibrated multi-RHS solves, inverse, determinant sign and log magnitude, thin bases, minimum-norm SVD, PSD functions, generalized eigenvectors and complex companion spectra. Time factorization and reuse separately. |
 | State-space and distribution calculations | Dense `matrix_eq.rs` residual and fallback tests | Compare discrete Lyapunov and Sylvester solves, Woodbury updates, Kronecker and Khatri–Rao products with independent references. Include unstable inputs and the small Sylvester fallback. |
-| Sparse regression | Sparse `csc.rs`, `cholesky.rs`, `pcg.rs`, `zero_alloc_sparse` | Verify duplicate triplets and transpose products. Use lower storage for direct solves and full symmetric input for PCG. Check true residuals, nonpositive curvature and iteration limits. Reconcile `PcgScratch` with the specified `Workspace` contract. |
+| Sparse regression | Sparse `csc.rs`, `cholesky.rs`, `pcg.rs`, `zero_alloc_sparse` | Verify duplicate triplets and transpose products. Use lower storage for direct solves and full symmetric input for PCG. Check true residuals, nonpositive curvature and iteration limits. Check the residual after unscaling and verify `pcg_workspace_bytes` under the counting allocator. |
 | HP filtering and splines | Sparse `banded.rs` large HP and dense inverse tests | Verify compact and padded bands. Compare Takahashi traces with dense references at bandwidths 1, 2, 3 and 5 and with the existing pentadiagonal routine at bandwidth 2. |
 
 ### alfa.rs
@@ -44,7 +44,7 @@ passing tests on the release revision and measurements for its hot paths.
 | Risk covariance, attribution, spectral projection and style portfolios | BLAS `syrk_plus_diag_into`, `gemv_into`, `quad_form`, dense `SymEig` and `ThinSvd` tests | Compare native row-major `diag + scale × BᵀB`, low-rank products and both PSD certificate and clipping paths with the existing risk kernels. Check symmetry, extreme scales, spectral ranks and explicit zero truncation. |
 | Portfolio risk budgeting and strategy Gram statistics | `Cholesky::factor_in_place`, `solve_with_factor_into`, BLAS Gram tests | Time complete Newton linear steps with reused buffers and compare Gram updates with current accumulations. Test non-SPD failures and deterministic reductions. |
 | Expression regressions and neutralization | Dense `SmallQr`, `WeightedMgsBasis` and `weighted_mgs_project` | Compare row-major panels with the existing small QR and two-pass weighted MGS. Check the rank cutoff, retained columns, weighted orthogonality and repeated projection. Include 100,000–1,000,000 solves per panel. |
-| Book controls before KKT allocation | Sparse `amd.rs` block-arrow and triangle tests | **Open.** `estimated_lnz()` includes the diagonal for LinearSpan's permutation. Compare with `amd 0.2.2` on versioned local fixtures. Separately verify [Clarabel's actual ordering and memory bounds](specifications/sparse.md), including symbolic counts, byte limits and overflow. Keep Clarabel as the conic solver. |
+| Book controls before KKT allocation | Sparse `amd.rs` and independent [graph elimination tests](../../crates/linearspan-sparse/tests/amd_symbolic.rs) | **Open.** `estimated_lnz()` includes the diagonal for LinearSpan's permutation. Compare with `amd 0.2.2` on versioned local fixtures. Separately verify [Clarabel's actual ordering and memory bounds](specifications/sparse.md), including symbolic counts, byte limits and overflow. Keep Clarabel as the conic solver. |
 
 ## Performance decision
 
@@ -76,7 +76,7 @@ sample counts, medians, variability, allocation counts and peak memory in the
 1. **Accuracy.** Run `just bench --oracles` for NIST and faer. Run
    `just bench --scipy` with NumPy and SciPy available to `python3`.
    The [SciPy suite](../../tools/scipy_oracles.py) covers dense, spectral,
-   banded and sparse cases. Extend coverage to matrix equations and any
+   matrix equation, banded and sparse cases. Extend coverage for any remaining
    solvers without independent references. Require dense relative
    error ≤ `1e-12 × κ(A)`, sparse direct ≤ `1e-12`, PCG ≤ `1e-10` and banded
    ≤ `1e-11`. Compare clustered and repeated spectra against QR and LAPACK with
@@ -90,8 +90,8 @@ sample counts, medians, variability, allocation counts and peak memory in the
    symmetry and identical results at one and multiple threads. Extend the four
    `zero_alloc_*` suites to require **zero allocations per warmed iteration**
    for each hot path. Test factorization separately from reuse. Address missing
-   reusable factorization paths for `ColPivQr`, `ThinSvd` and `SymEig`, and
-   the Takahashi trace routine's scratch allocation.
+   reusable factorization paths for `ColPivQr`, `ThinSvd` and `SymEig`. Check PCG and Takahashi trace with
+   the same preallocated `Workspace`.
 3. **Repository checks.** Run the following sequentially with four build jobs.
    Verify isolated default, scalar, dense-only, sparse-only, Rayon and Serde
    builds as well. Review `--bench` rows against the targets above.

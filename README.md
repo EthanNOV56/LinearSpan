@@ -90,6 +90,7 @@ families with scalar BLAS. Ensure other dependencies do not enable `simd`.
 
 ## Documentation
 
+- [Numerical decisions, derivations and counterexamples](docs/NUMERICS.md)
 - [Architecture and memory model](docs/ARCHITECTURE.md)
 - [Measured performance and numerical accuracy](docs/benchmarks.md)
 - [Release criteria and caller coverage](docs/developer/release-readiness.md)

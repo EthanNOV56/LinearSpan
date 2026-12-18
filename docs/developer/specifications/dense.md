@@ -26,8 +26,8 @@
 
 ### 1.3 Rank-Revealing, Blocked, Small-Batch & Incremental QR (`qr.rs`)
 - **Blocked + Column-Pivoted QR (`ColPivQr`, `carbon-high`):**
-  - Attempts blocked BLAS-3 unpivoted QR (compact WY Householder) when $m \ge p$ and accepts iff all $|R_{ii}|$ are finite and $\min |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max |R_{ii}|$; otherwise runs full column-pivoted QR ($A \Pi = Q R$) with column-norm downdating + exact recomputation on cancellation (Drmač–Bujanović guard).
-  - Operations: `rank()`, `is_full_rank()`, `tolerance()`, `pivot_order()`, `independent_columns()`, `solve_ls` / `solve_ls_mat` (LINPACK `dqrdc2` / R `lm.fit` basic pivoted solution with dependent cols = `0.0`), `xtx_pinv` ($\Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ without forming $X^\top X$), `hat_diag` ($O(mr^2)$ via block Householder apply), `r_inv_transpose` ($R^{-\top}\Pi^\top$), `solve_xtx_inv_bilinear` (Neumaier-summed), `solve_x_xtx_inv_contrast`, `solve_x_xtx_inv_contrasts` (multi-RHS into `MatMut`).
+  - Attempts blocked BLAS-3 unpivoted QR (compact WY Householder) when $m \ge p$ and requires all $|R_{ii}|$ to be finite and $\min |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max |R_{ii}|$. At positive tolerance also check the [inverse row-norm bound](../../NUMERICS.md). If either test fails, run full column-pivoted QR ($A \Pi = Q R$) with column-norm downdating + exact recomputation on cancellation (Drmač–Bujanović guard).
+  - Operations: `rank()`, `is_full_rank()`, `tolerance()`, `pivot_order()`, `independent_columns()`, `solve_ls` / `solve_ls_mat` (LINPACK `dqrdc2` / R `lm.fit` basic pivoted solution with dependent cols = `0.0`), `xtx_pinv` ($\Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ without forming $X^\top X$, a basic generalized inverse with dependent coordinates zeroed), `hat_diag` ($O(mr^2)$ via block Householder apply), `r_inv_transpose` ($R^{-\top}\Pi^\top$), `solve_xtx_inv_bilinear` (Neumaier-summed), `solve_x_xtx_inv_contrast`, `solve_x_xtx_inv_contrasts` (multi-RHS into `MatMut`).
   - Optional power-of-two column equilibration (`factor_equilibrated`) eliminating 5× duplicated wrappers in `so-dev`.
 - **Small-Batch Zero-Alloc Householder QR (`SmallQr`):**
   - Dedicated zero-heap-allocation column-equilibrated Householder QR with strict fail-closed rank threshold (`|R[j,j]| <= tol * max_diag * sqrt(n)`) directly targeting `alfars-expr/src/numerics/qr.rs` ($10^5\text{--}10^6$ solves/panel) and `arborsum` linear leaves.
@@ -70,7 +70,7 @@
 
 ## 2. Verification & Accuracy Gates
 
-- Relative backward/forward residual `<= 1e-12 * kappa(A)` vs. SciPy/LAPACK (`scipy.linalg.{cholesky, lu, qr, svd, eigh, eig, solve_discrete_lyapunov, solve_discrete_sylvester}`).
+- Relative backward/forward residual `<= 1e-12 * kappa(A)` vs. SciPy/LAPACK (`scipy.linalg` factorizations and `solve_discrete_lyapunov`, plus an independent vectorized linear solve for discrete Sylvester).
 - Certified 10–12 digit agreement on NIST StRD datasets (`Longley`, `Filip`, `Wampler`, `Norris`, `Pontius`).
 - Extreme-scale tests across `1e-300..1e200` and subnormals (`f64::from_bits(1)`), rank-0 / exact-zero-column / all-identical / ill-conditioned Hilbert & Lauchli matrices.
 - Wave 2 D&C SymEig and D&C SVD verified against both Wave 1 QR and SciPy/LAPACK including clustered/repeated eigenvalues ($\|U^\top U - I\|_F \le 10^{-13}$, $\|A - U \Lambda U^\top\|_F / \|A\|_F \le 10^{-13}$).

@@ -4,6 +4,11 @@
 
 ### Numerical behavior
 
+- QR updates trailing column norms even when the reflector is the identity.
+  A column separation check guards the unpivoted path on ill-conditioned
+  triangular designs. See [numerical decisions](docs/NUMERICS.md).
+- Lyapunov symmetry testing preserves small asymmetric right-hand sides.
+  Jacobi-PCG verifies the returned solution when unscaling rounds it.
 - Equilibrated, full-column-rank QR can apply one residual correction to
   nearly consistent systems. It retains the scaled design when scaling is
   reversible and accepts a correction only when the residual norm decreases.
@@ -23,12 +28,19 @@
   `spmm_csr_view_into` accepts independent input and output strides.
 - `MatRef::as_storage_slice` exposes the physical span of a view, including
   interior gaps. `AlignedVec::pop` transfers ownership of the final element.
-- **Pre-release API change.** Replace `PcgScratch::with_capacity(n)` with
-  `PcgScratch::try_with_capacity(n)?`. Sparse output buffers report capacity
-  overflow as a typed error.
+- **Pre-release API change.** Pass a shared `Workspace` to `solve_spd_cg_into`
+  in place of `PcgScratch`. For preallocation use
+  `Workspace::with_capacity_bytes(pcg_workspace_bytes(n)?)?`.
+  The same arena can serve `banded_spd_trace_ainv_b_with_workspace`.
+  Sparse output buffers report capacity overflow as a typed error.
 
 ### Performance and verification
 
+- Compact WY updates process multiple right-hand sides together and use two
+  temporary panel buffers. The Lyapunov solver reuses GEMM scratch.
+- Sparse Cholesky shares row indices across groups of up to four columns.
+  Rounding can change in the last few bits. Sensitive pivots trigger a
+  second pass with fused updates.
 - Direct AVX2/FMA matrix products keep an 8-by-4 output tile in registers.
   Column-major Cholesky factors a tall panel in one pass.
 - Blocked LU stages the solved panel and updates the entire trailing matrix
