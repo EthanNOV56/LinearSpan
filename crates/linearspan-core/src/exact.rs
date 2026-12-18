@@ -484,6 +484,9 @@ fn shifted_magnitude<const F: usize, const N: usize, const LIMIT: i32>(
 #[inline]
 fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Option<f64> {
     let n = values.size_hint().1?;
+    if n == 1 {
+        return Some(peak);
+    }
     // Each floor plus one is at most (2^53 - 1)^2 + 1 < 2^106.
     // Even four times our upper bound fits in u128.
     if n > 1 << 20 {
@@ -547,22 +550,37 @@ fn bounded_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> Opti
 /// Correctly round the length of finite input with known maximum
 /// magnitude `peak > 0`. Resolve ambiguous intervals in absolute units.
 pub(crate) fn norm_from_squares(values: impl Iterator<Item = f64> + Clone, peak: f64) -> f64 {
-    bounded_squares(values.clone(), peak).unwrap_or_else(|| exact_square_root(values))
+    bounded_squares(values.clone(), peak).unwrap_or_else(|| exact_square_root(values, 1))
 }
 
-// Round sqrt(S) directly, where S is the integer sum of squares in
-// units of 2^-2148. A scaled floating-point square can lose a decisive
-// low bit, even for a norm whose largest component is f64::MAX.
+/// Round sqrt(S) directly, where S counts `copies` of each square in
+/// units of 2^-2148. Callers check finiteness and total length first.
+/// A scaled floating-point square can lose a decisive low bit even
+/// for a norm whose largest component is `f64::MAX`.
 #[cold]
-fn exact_square_root(values: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn exact_square_root(values: impl Iterator<Item = f64>, copies: usize) -> f64 {
     // At most 2^64 terms, each below 2^4196 in squared units.
     const WORDS: usize = (2 * 2098_usize + 64).div_ceil(64);
     let squares = values.map(|x| [x, x]);
-    let (mag, _, msb) = match product_magnitude::<2, WORDS>(squares) {
+    let (mut mag, _, mut msb) = match product_magnitude::<2, WORDS>(squares) {
         Ok(Some(sum)) => sum,
         Ok(None) => return 0.,
         Err(_) => return f64::NAN, // Callers have already checked finiteness.
     };
+    if copies > 1 {
+        // A zero stride repeats each entry equally often. Multiply the
+        // complete sum once. Converting the count to f64 could lose bits.
+        // A word times a 64-bit count plus the previous carry fits u128.
+        let mut carry = 0_u128;
+        for (i, word) in mag.iter_mut().enumerate() {
+            let acc = u128::from(*word) * copies as u128 + carry;
+            *word = acc as u64;
+            carry = acc >> 64;
+            if *word != 0 {
+                msb = i * 64 + 63 - word.leading_zeros() as usize;
+            }
+        }
+    }
     if msb / 2 >= 2098 {
         return f64::INFINITY;
     }
@@ -785,7 +803,7 @@ mod tests {
             for gap in [0, 1, 52, 53, 63, 64, 2046] {
                 let other = f64::from_bits((exp.saturating_sub(gap) << 52) + 1);
                 let data = [top, -other, other, -other];
-                let expected = super::exact_square_root(data.into_iter());
+                let expected = super::exact_square_root(data.into_iter(), 1);
                 assert_eq!(super::norm_from_squares(data.into_iter(), top), expected);
             }
         }

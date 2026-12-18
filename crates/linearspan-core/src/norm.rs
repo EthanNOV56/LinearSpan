@@ -1,7 +1,7 @@
 //! Overflow- and underflow-safe Euclidean/Frobenius norms and exact power-of-two scale extraction.
 
 use crate::error::{Error, Result};
-use crate::exact::norm_from_squares;
+use crate::exact::{exact_square_root, norm_from_squares};
 use crate::mat::MatRef;
 use crate::validate::validate_finite_mat_named;
 
@@ -351,10 +351,13 @@ fn dense_norm(values: &[f64]) -> f64 {
 ///
 /// Contiguous and strided views use the same extreme-scale rounding
 /// rules as [`l2_norm`], including subnormals and the overflow boundary.
+/// A broadcast row or column contributes once per logical occurrence,
+/// even though the input is scanned only once along a zero-stride axis.
 ///
 /// # Errors
 ///
-/// Returns [`Error::NonFiniteInput`] (at the deterministic earliest column-major linear index)
+/// Returns [`Error::InvalidInput`] if the logical element count overflows
+/// `usize`, [`Error::NonFiniteInput`] at the earliest column-major index
 /// if any entry of `a` is `NaN` or infinite, or [`Error::NumericalInstability`] if the
 /// norm rounds above `f64::MAX`.
 pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
@@ -399,10 +402,16 @@ pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
         return finite_frobenius(norm_from_slice(row_slice, max_abs));
     }
 
-    // General strided path: traverse in cache-friendly stride order, deferring to canonical
-    // column-major validation only on the cold error path.
-    let nrows = a.nrows();
-    let ncols = a.ncols();
+    // The physical span can be tiny even when the logical shape
+    // overflows. Check it before computing indices or visiting entries.
+    let len = a
+        .nrows()
+        .checked_mul(a.ncols())
+        .ok_or_else(|| Error::InvalidInput {
+            detail: "matrix element count overflows usize".to_owned(),
+        })?;
+    let nrows = if a.row_stride() == 0 { 1 } else { a.nrows() };
+    let ncols = if a.col_stride() == 0 { 1 } else { a.ncols() };
     let col_outer = a.row_stride() <= a.col_stride();
 
     let mut max_abs = 0.0_f64;
@@ -413,7 +422,7 @@ pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
                 if !v.is_finite() {
                     return Err(Error::NonFiniteInput {
                         name: "a".to_owned(),
-                        index: j * nrows + i,
+                        index: j * a.nrows() + i,
                     });
                 }
                 let abs_v = v.abs();
@@ -441,9 +450,15 @@ pub fn frobenius_norm(a: MatRef<'_, f64>) -> Result<f64> {
         return Ok(0.0);
     }
 
-    if max_abs <= LO_THRESH || max_abs >= HI_THRESH {
+    let stored = nrows * ncols;
+    if stored != len || max_abs <= LO_THRESH || max_abs >= HI_THRESH {
         let entries = (0..ncols).flat_map(move |j| (0..nrows).map(move |i| a[(i, j)]));
-        return finite_frobenius(norm_from_squares(entries, max_abs));
+        let norm = if stored == len {
+            norm_from_squares(entries.take(stored), max_abs)
+        } else {
+            exact_square_root(entries, len / stored)
+        };
+        return finite_frobenius(norm);
     }
 
     let mut sum = 0.0_f64;
@@ -808,6 +823,45 @@ mod tests {
         assert_eq!(l2_norm(&[1.0, f64::NEG_INFINITY]), f64::INFINITY);
         assert!(l2_norm(&[f64::NAN, f64::INFINITY]).is_nan());
         assert!(l2_norm(&[f64::INFINITY, f64::NAN]).is_nan());
+    }
+
+    #[test]
+    fn broadcast_frobenius_uses_logical_multiplicity_and_index() {
+        let invalid = MatRef::from_strided_slice(&[f64::NAN], usize::MAX, 2, 0, 0).unwrap();
+        assert!(matches!(
+            frobenius_norm(invalid),
+            Err(Error::InvalidInput { .. })
+        ));
+        let n = 1 << (usize::BITS - 2);
+        let a = MatRef::from_strided_slice(&[3., f64::NAN, -4.], 2, n, 2, 0).unwrap();
+        let expected = 5. * pow2_f64(usize::BITS as i32 / 2 - 1);
+        assert_eq!(frobenius_norm(a).unwrap(), expected);
+        assert_eq!(frobenius_norm(a.transpose()).unwrap(), expected);
+        let bad = MatRef::from_strided_slice(&[3., f64::INFINITY], n, 2, 0, 1).unwrap();
+        assert_eq!(
+            frobenius_norm(bad),
+            Err(Error::NonFiniteInput {
+                name: "a".to_owned(),
+                index: n
+            })
+        );
+        let huge = MatRef::from_strided_slice(&[f64::MAX], usize::MAX, 1, 0, 0).unwrap();
+        assert!(matches!(
+            frobenius_norm(huge),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn broadcast_count_keeps_the_low_bit_above_two_to_the_53() {
+        let h = 1_usize << 30;
+        let tiny = [f64::from_bits(1)];
+        for last in [0, 1] {
+            let copies = h * h + h + last;
+            let a = MatRef::from_strided_slice(&tiny, 1, copies, 0, 0).unwrap();
+            assert_eq!(frobenius_norm(a).unwrap().to_bits(), (h + last) as u64);
+        }
     }
 
     #[test]
