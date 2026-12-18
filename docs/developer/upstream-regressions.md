@@ -2,6 +2,50 @@
 
 `crates/linearspan/tests/upstream_regressions.rs` exercises the public Rust API. The cases were derived from mathematical properties in the installed source distributions below. All inputs and reference calculations are independent. No upstream code, fixtures, runtime dependencies or random generators are required. Paths are relative to the unpacked crate or Python distribution. Line numbers identify the inspected versions.
 
+## Inventory of linear algebra tests
+
+The [inventory tool](../../tools/upstream_linalg.py) reads source files in
+directories named `linalg`. Store the five checkouts separately from production
+code under an ignored source root. To regenerate the index, run the following
+from the workspace root.
+
+```sh
+python3 -B tools/upstream_linalg.py --root target/oss --out target/upstream-linalg
+```
+
+| Checkout | Source revision | Files with tests | Templates | Unique |
+| --- | --- | ---: | ---: | ---: |
+| faer-rs | `0ecd846` | 59 | 139 | 139 |
+| nalgebra | `3142794` | 33 | 190 | 190 |
+| ndarray | `53df84a` | 1 | 11 | 11 |
+| numpy | `df5ad65` | 3 | 133 | 133 |
+| scipy | `dcd1437` | 47 | 1,654 | 1,648 |
+| **Total** | | **143** | **2,127** | **2,121** |
+
+`all.csv` preserves every origin, `unique.csv` lists one representative per
+SHA-256 group and `summary.json` records revisions and the Python version.
+The index contains no upstream source. Use clean checkouts and the same
+Python version to compare fingerprints. The counts above used Python 3.14.
+Benchmark versions and the original four regression sources below come
+from separate pinned releases.
+
+This is a static count. It excludes doctests, nested Python helpers,
+placeholder bodies and SciPy's ignored Cython examples. The scanner retains
+test parameters, decorators, assertions and data literals. It removes names
+of test functions, formatting and comments. It does not expand macros,
+parameter sets, inherited methods or feature combinations. Semantically
+similar tests in different languages can have different hashes. A shared
+body may exercise multiple operations through class fixtures. For example,
+the same bad vector length checks in SciPy's `test_fblas.py` cover AXPY,
+copy and swap. Keep each operation when deriving a regression. Select cases
+for their mathematical content and Rust caller contracts. The index also
+contains wrapper, backend and expected-failure checks.
+
+In SciPy the dense directory has 1,286 distinct templates. The sparse
+directory has 363. Both include the same zero-matrix exponential test.
+Their union has 1,648. Tests outside the named directories, including
+matrix operations defined in array modules, are outside these counts.
+
 ## faer 0.23.2
 
 | Source and test | LinearSpan case and mathematical check | Benchmark suitability |
@@ -37,4 +81,34 @@ All three tests come from `numpy/linalg/tests/test_linalg.py`. The Rust cases us
 | Line 1755 • `test_reduced_rank` | `numpy_rank_drops_once_per_independent_column_relation` starts with orthogonal Walsh columns, replaces up to two with independent combinations of retained columns and checks both numerical ranks. | Sweep controlled rank loss and compare the two factorizations separately. |
 | Line 1741 • `TestMatrixRank.test_symmetric_rank` | `numpy_symmetric_rank_uses_a_strict_relative_cutoff` converts the absolute threshold idea to the relative ratio used by SVD and PSD pseudoinversion. Check the cutoff and both adjacent floats. SVD can report the rank even when retaining a mode would overflow its reciprocal. PSD pseudoinversion must return a typed error in that case. | Keep as a correctness gate. |
 
-These benchmark suggestions describe candidate workloads only. For a comparison, generate the same logical data, match factor outputs and threading, and separate setup and validation from timing. Unit test completion times are unsuitable for throughput claims.
+## SciPy 2.1.0.dev0
+
+The cases in `crates/linearspan/tests/scipy_regressions.rs` draw on SciPy commit `dcd143708cd1229024e659dad3e2f6449e9f20d9`. Paths are relative to the checkout root. Each case uses independently constructed real inputs and a mathematical reference.
+
+| Source and test | LinearSpan case and mathematical check | Benchmark suitability |
+| --- | --- | --- |
+| `scipy/linalg/tests/test_decomp.py:1079` • `TestEigh.test_field_view_strides` | `scipy_strided_eigh_recovers_path_modes` uses element strides 41 and 3 with NaN padding. Check the Dirichlet path spectrum and normalized sine modes up to sign. | Compare strided and contiguous views of the same matrix across sizes. |
+| `scipy/linalg/tests/test_decomp.py:1233` • `TestEigh.test_various_drivers_generalized` | `scipy_generalized_eigh_preserves_repeated_null_space` checks the type 1 pencil with A = e₀e₀ᵀ and B = I + 11ᵀ. Verify the sole nonzero root n/(n+1), the eigenvector equations and B-orthonormality across the repeated zero modes. | Keep as a correctness gate for rank deficiency. |
+| `scipy/linalg/tests/test_solvers.py:147` • `TestSolveLyapunov.test_cases` | `scipy_discrete_lyapunov_follows_a_nilpotent_shift` checks the exact finite sum for a stable shift with transient growth. Each term moves the forcing down and right and multiplies it by four. Also check bitwise symmetry for symmetric forcing. | Keep as a correctness gate since the powers vanish exactly. |
+| `scipy/linalg/tests/test_solvers.py:920` • `TestSolveSylvester.test_singular_warns` | `scipy_discrete_sylvester_rejects_resonance_for_both_rhs_classes` adapts continuous resonance to the discrete equation X − AXB = C. A reciprocal eigenvalue pair makes one output entry identically zero. Require a singularity error for both inconsistent and nonunique systems. | Error path only. |
+| `scipy/linalg/tests/test_basic.py:307` • `TestSolveHBanded.test_02_lower` | `scipy_pentadiagonal_solve_separates_low_and_high_frequencies` reuses one lower-band factor for the lowest and highest sine modes of the squared Dirichlet second difference. | Time solves separately from factorization and track conditioning as size grows. |
+| `scipy/sparse/linalg/_dsolve/tests/test_linsolve.py:580` • `TestSplu.test_splu_perm` | `scipy_sparse_permutation_restores_disconnected_paths` adapts the permutation check to symmetric sparse Cholesky. Verify inverse permutation and every scaled inverse column using the piecewise linear Green function of each relabeled path. | Time ordering, factorization and individual solves separately. Keep the full inverse check outside timing. |
+
+## Timed counterparts
+
+[The ecosystem schedule](../../tools/ecosystem_plan.py) rebuilds the following
+properties independently. Inputs and expected results are checked outside
+timing. A measured batch invokes a numeric operation only.
+
+| Source property | Workload | Extra check |
+| --- | --- | --- |
+| faer norms | Lengths 17 and 4,099 with four signed 3–4–5 pairs | Norm equals ten times a power of two within tolerance |
+| faer rank one | 27 × 6 and 6 × 27 thin SVD | Both bases are orthonormal, rank is one and the leading value is √162 |
+| ndarray strides | The same 4,099 × 17 Gram design packed, with skipped rows, and with skipped columns | Identical logical entries, retained padding in the input packet and a symmetric output |
+| nalgebra SPD system | Five responses and a separate inverse using a retained 35 × 35 Cholesky factor | Constant and centered modes, Sherman–Morrison inverse and identity residual |
+| NumPy rank loss | Thin SVD of 32 × 9 Walsh designs with zero, one and two dependent columns | Ranks 9, 8 and 7 |
+| NumPy rank cutoff | Symmetric spectrum with eight copies of a four-value block | Strict threshold at 2⁻²⁸ and both adjacent floats |
+
+A test may take microseconds to run while spending most of that time
+building inputs or checking results. Test runner durations are never
+used as throughput measurements.
