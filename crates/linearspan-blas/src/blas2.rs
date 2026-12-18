@@ -586,6 +586,69 @@ pub(crate) fn validate_triangular_pivots(tri: MatRef<'_, f64>, context: &str) ->
     Ok(())
 }
 
+// A column starts at j * ld, including a padded view. Solve four
+// entries in substitution order, then sweep their common tail once.
+// A zero entry skips its column, including any poisoned elements.
+fn solve_columns<const LOWER: bool>(data: &[f64], ld: usize, unit_diag: bool, b: &mut [f64]) {
+    crate::blas1::with_fma(
+        #[inline(always)]
+        || {
+            let n = b.len();
+            let index = |i| if LOWER { i } else { n - 1 - i };
+            let mut i = 0;
+            while i + 4 <= n {
+                let cols: [&[f64]; 4] = core::array::from_fn(|k| &data[index(i + k) * ld..][..n]);
+                let mut coeff = [0.0_f64; 4];
+                for k in 0..4 {
+                    let j = index(i + k);
+                    let mut v = b[j];
+                    for p in 0..k {
+                        if coeff[p] != 0.0 {
+                            v = coeff[p].mul_add(cols[p][j], v);
+                        }
+                    }
+                    if !unit_diag {
+                        v /= cols[k][j];
+                    }
+                    b[j] = v;
+                    coeff[k] = -v;
+                }
+                let tail = if LOWER { i + 4..n } else { 0..n - i - 4 };
+                let [c0, c1, c2, c3] = cols.map(|col| &col[tail.clone()]);
+                let out = &mut b[tail];
+                if coeff.iter().all(|&x| x != 0.0) {
+                    for (j, y) in out.iter_mut().enumerate() {
+                        let v = coeff[0].mul_add(c0[j], *y);
+                        let v = coeff[1].mul_add(c1[j], v);
+                        let v = coeff[2].mul_add(c2[j], v);
+                        *y = coeff[3].mul_add(c3[j], v);
+                    }
+                } else {
+                    for (x, col) in coeff.into_iter().zip([c0, c1, c2, c3]) {
+                        axpy_slice(x, col, out);
+                    }
+                }
+                i += 4;
+            }
+            // At most three entries remain. No column extends beyond them.
+            for k in i..n {
+                let j = index(k);
+                let col = &data[j * ld..][..n];
+                if !unit_diag {
+                    b[j] /= col[j];
+                }
+                let x = -b[j];
+                if x != 0.0 {
+                    let tail = if LOWER { j + 1..n } else { 0..j };
+                    for r in tail {
+                        b[r] = x.mul_add(col[r], b[r]);
+                    }
+                }
+            }
+        },
+    );
+}
+
 /// Internal forward substitution $L x = b$ (optionally unit-diagonal) assuming dimensions and
 /// pivots are already validated.
 pub(crate) fn trsv_lower_validated(
@@ -598,29 +661,8 @@ pub(crate) fn trsv_lower_validated(
         return Ok(());
     }
 
-    if l.is_col_major() {
-        for j in 0..n {
-            let col_view = l.col(j)?;
-            if let Some(col) = col_view.try_as_col_major_slice() {
-                if !unit_diag {
-                    b[j] /= col[j];
-                }
-                let xj = b[j];
-                if xj != 0.0 && j + 1 < n {
-                    axpy_slice(-xj, &col[j + 1..n], &mut b[j + 1..n]);
-                }
-            } else {
-                if !unit_diag {
-                    b[j] /= l[(j, j)];
-                }
-                let xj = b[j];
-                if xj != 0.0 {
-                    for i in (j + 1)..n {
-                        b[i] = (-xj).mul_add(l[(i, j)], b[i]);
-                    }
-                }
-            }
-        }
+    if let Some((data, ld)) = l.try_strided_col_major() {
+        solve_columns::<true>(data, ld, unit_diag, b);
         return Ok(());
     }
 
@@ -683,25 +725,8 @@ pub(crate) fn trsv_upper_validated(u: MatRef<'_, f64>, b: &mut [f64]) -> Result<
         return Ok(());
     }
 
-    if u.is_col_major() {
-        for j in (0..n).rev() {
-            let col_view = u.col(j)?;
-            if let Some(col) = col_view.try_as_col_major_slice() {
-                b[j] /= col[j];
-                let xj = b[j];
-                if xj != 0.0 && j > 0 {
-                    axpy_slice(-xj, &col[..j], &mut b[..j]);
-                }
-            } else {
-                b[j] /= u[(j, j)];
-                let xj = b[j];
-                if xj != 0.0 {
-                    for i in 0..j {
-                        b[i] = (-xj).mul_add(u[(i, j)], b[i]);
-                    }
-                }
-            }
-        }
+    if let Some((data, ld)) = u.try_strided_col_major() {
+        solve_columns::<false>(data, ld, false, b);
         return Ok(());
     }
 
@@ -1143,6 +1168,60 @@ mod tests {
                 assert!((cm[(i, j)] - want).abs() <= 1e-13);
                 assert!((rm[(i, j)] - want).abs() <= 1e-13);
                 assert!((sbuf[i * 12 + j * 2] - want).abs() <= 1e-13);
+            }
+        }
+    }
+
+    #[test]
+    fn trsv_column_blocks_preserve_fma_order_and_skip_zero_coefficients() {
+        for n in 1..=25 {
+            let ld = n + 3;
+            for (lower, unit) in [(true, true), (true, false), (false, false)] {
+                let index = |i| if lower { i } else { n - 1 - i };
+                let mut data = vec![f64::NAN; ld * n];
+                let mut rhs = vec![0.; n];
+                // The first two solved entries are signed zeros. Poison the
+                // corresponding columns, both within and beyond the block.
+                for k in 0..n {
+                    let j = index(k);
+                    rhs[j] = match k {
+                        0 => 0.0,
+                        1 => -0.0,
+                        _ => (j + 1) as f64 / 7.0,
+                    };
+                    if !unit {
+                        data[j * ld + j] = (k + 5) as f64 / 3.;
+                    }
+                    if k >= 2 {
+                        for r in k + 1..n {
+                            data[j * ld + index(r)] = (j + r) as f64 / 29. - 0.75;
+                        }
+                    }
+                }
+                let tri = MatRef::from_strided_slice(&data, n, n, 1, ld).unwrap();
+                let mut want = rhs.clone();
+                for k in 0..n {
+                    let j = index(k);
+                    if !unit {
+                        want[j] /= tri[(j, j)];
+                    }
+                    if want[j] != 0. {
+                        for r in k + 1..n {
+                            let i = index(r);
+                            want[i] = (-want[j]).mul_add(tri[(i, j)], want[i]);
+                        }
+                    }
+                }
+                if unit {
+                    trsv_unit_lower_in_place(tri, &mut rhs).unwrap();
+                } else if lower {
+                    trsv_lower_in_place(tri, &mut rhs).unwrap();
+                } else {
+                    trsv_upper_in_place(tri, &mut rhs).unwrap();
+                }
+                for (actual, expected) in rhs.iter().zip(want) {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
             }
         }
     }
