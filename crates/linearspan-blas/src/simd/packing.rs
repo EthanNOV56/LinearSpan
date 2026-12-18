@@ -51,6 +51,10 @@ const MIN_PAR_SLAB_FMAS: u128 = 420_000;
 #[cfg(all(feature = "rayon", miri))]
 const MIN_PAR_SLAB_FMAS: u128 = 1;
 
+/// Production crossover per worker for triangular and shallow products.
+/// Direct Gram uses this cutoff even when only one worker is available.
+pub(super) const SYRK_SLAB_FMAS: usize = 1_600_000;
+
 /// Maximum `m * n * k` work volume using the direct/stack small-matrix fast path without
 /// touching `Workspace` panel allocation.
 pub(crate) const SMALL_MNK_MAX: usize = 4_096;
@@ -230,7 +234,7 @@ pub(crate) fn resolve_blis_par_slabs(
     split_dim: usize,
 ) -> usize {
     let min_work = if !cfg!(miri) && (symmetric_lower || k < 96) {
-        1_600_000
+        SYRK_SLAB_FMAS as u128
     } else {
         MIN_PAR_SLAB_FMAS
     };

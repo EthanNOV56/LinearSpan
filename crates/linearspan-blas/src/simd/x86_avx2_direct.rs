@@ -5,7 +5,7 @@
     unsafe_code,
     reason = "Runtime-checked AVX2+FMA Gram/SYRK calls and unaligned loads and stores on fixed-size array references."
 )]
-use super::packing::MR;
+use super::packing::{KC, MR};
 use linearspan_core::{MatMut, MatRef, Par, Workspace};
 use std::arch::x86_64::{
     __m128d, __m256d, _mm_fmadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_set1_pd, _mm_setzero_pd,
@@ -214,9 +214,27 @@ pub(crate) fn try_overwrite(
         || beta != 0.0
         || !(1..=DIRECT_SMALL_DIM_MAX).contains(&m)
         || !(1..=DIRECT_SMALL_DIM_MAX).contains(&n)
-        || !(1..=DIRECT_SMALL_K_MAX).contains(&k)
+        || k == 0
         || c.nrows() != m
         || !super::x86_avx2::has_avx2_fma()
+    {
+        return false;
+    }
+    // The longer overwrite is only for complete symmetric products with
+    // short, disjoint rows of X = Aᵀ. Stop below two parallel SYRK slabs.
+    // With m in 1..=32 the triangular work bound also bounds the input bytes.
+    // gram_xtx_into enters here only at depths >= 256. It must never
+    // select the finiteness-only compact check.
+    const {
+        assert!(DIRECT_SMALL_K_MAX < 256);
+    }
+    let panels = k > DIRECT_SMALL_K_MAX;
+    if panels
+        && (b.is_some()
+            || m < MR
+            || k.saturating_mul(m * (m + 1) / 2) >= 2 * super::packing::SYRK_SLAB_FMAS
+            || !matches!(a.row_stride(), 1 | 2)
+            || a.col_stride() <= (m - 1) * a.row_stride())
     {
         return false;
     }
@@ -252,7 +270,7 @@ pub(crate) fn try_overwrite(
         }
         return false;
     }
-    if m != n || !(m == 4 || m.is_multiple_of(MR)) {
+    if m != n || !(panels || m == 4 || m.is_multiple_of(MR)) {
         return false;
     }
     // C is bitwise symmetric, so its storage can use either order.
@@ -264,10 +282,10 @@ pub(crate) fn try_overwrite(
     let Some(dst) = dst else {
         return false;
     };
-    if let Some(left) = a.try_as_col_major_slice() {
+    if panels || a.try_as_col_major_slice().is_some() {
         // SAFETY: AVX2+FMA were detected. The input slice is shared, dst
         // is exclusive and disjoint. All accesses are checked and unaligned.
-        return unsafe { checked_symmetric(dst, left, m, k) };
+        return unsafe { checked_symmetric(dst, a, panels) };
     }
     if let Some(left) = a.try_as_row_major_slice() {
         // SAFETY: AVX2+FMA were detected. Shared input, disjoint exclusive
@@ -432,7 +450,192 @@ fn transpose4(v: [__m256d; 4]) -> [__m256d; 4] {
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn checked_symmetric(c: &mut [f64], a: &[f64], n: usize, k: usize) -> bool {
+fn checked_symmetric(dst: &mut [f64], a: MatRef<'_, f64>, panels: bool) -> bool {
+    if !panels {
+        return checked_compact(dst, a.as_storage_slice(), a.nrows(), a.ncols());
+    }
+    if a.row_stride() == 1 {
+        gram_rows::<1>(dst, a.transpose())
+    } else {
+        gram_rows::<2>(dst, a.transpose())
+    }
+}
+
+/// Vector form of products::ordinary. Shift away the sign, subtract
+/// `2*FIRST` modulo `2^64`, then accept offsets below `2*(END-FIRST)` or
+/// either zero. The bound has 32 zero low bits, so maxima of the high
+/// u32 halves suffice. Index only live entries, even when S = 2.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn ordinary_rows<const S: usize>(data: &[f64], stride: usize, n: usize) -> bool {
+    use crate::products::{END, FIRST, ordinary};
+    use std::arch::x86_64::{
+        _mm256_andnot_si256, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmpeq_epi64,
+        _mm256_max_epu32, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_slli_epi64,
+        _mm256_sub_epi64,
+    };
+    let mut high = _mm256_setzero_si256();
+    let mut clean = true;
+    let mut scan = |v: [f64; 4]| {
+        let bits = _mm256_slli_epi64::<1>(_mm256_castpd_si256(loadu_pd4(&v)));
+        let zero = _mm256_cmpeq_epi64(bits, _mm256_setzero_si256());
+        let offset = _mm256_sub_epi64(bits, _mm256_set1_epi64x((2 * FIRST) as i64));
+        high = _mm256_max_epu32(high, _mm256_andnot_si256(zero, offset));
+    };
+    for row in data.chunks(stride) {
+        for i in (0..n / 16 * 16).step_by(16) {
+            let b = &row[i * S..=(i + 15) * S];
+            for t in 0..4 {
+                scan(std::array::from_fn(|l| b[(4 * t + l) * S]));
+            }
+        }
+        for i in (n / 16 * 16..n / 4 * 4).step_by(4) {
+            let b = &row[i * S..=(i + 3) * S];
+            scan(std::array::from_fn(|l| b[l * S]));
+        }
+        for i in n / 4 * 4..n {
+            clean &= ordinary(row[i * S]);
+        }
+    }
+    let mut maxima = [0.0; 4];
+    storeu_pd4(&mut maxima, _mm256_castsi256_pd(high));
+    clean && maxima.iter().all(|v| v.to_bits() < 2 * (END - FIRST))
+}
+
+/// An 8×4 panel. A diagonal panel also owns the lower 4×4 corner.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gram_row_tile<const S: usize, const DIAG: bool>(
+    c: &mut [f64],
+    x: &[f64],
+    stride: usize,
+    depth: usize,
+    n: usize,
+    i: usize,
+    j: usize,
+) {
+    let z = _mm256_setzero_pd();
+    let mut acc = [[z; 2]; 4];
+    let mut bottom = [z; 4];
+    for t in 0..depth {
+        let v = &x[t * stride + S * j..=t * stride + S * (j + 3)];
+        let y = &x[t * stride + S * i..=t * stride + S * (i + 7)];
+        let a: [f64; 8] = std::array::from_fn(|l| y[l * S]);
+        rank1_update_8x4!(acc, a, v[0], v[S], v[2 * S], v[3 * S]);
+        if DIAG {
+            let low = loadu_pd4(&a.as_chunks::<4>().0[1]);
+            for l in 0..4 {
+                bottom[l] = _mm256_fmadd_pd(low, _mm256_set1_pd(a[l + 4]), bottom[l]);
+            }
+        }
+    }
+    // The last tile may start up to four rows earlier. Only its fresh
+    // rows and the columns to the left of the diagonal tile are committed.
+    let skip = i.next_multiple_of(MR) - i;
+    let width = if DIAG { 4 } else { (i - j).min(4) };
+    for l in 0..width {
+        let mut add = [0.0; MR];
+        overwrite_col8(&mut add, acc[l]);
+        for r in skip..MR {
+            c[(j + l) * n + i + r] += add[r];
+        }
+        if DIAG {
+            let mut a = [0.0; 4];
+            storeu_pd4(&mut a, bottom[l]);
+            for r in 0..4 {
+                c[(j + 4 + l) * n + i + 4 + r] += a[r];
+            }
+        }
+    }
+}
+
+/// Broadcast a remaining feature against H groups of four earlier
+/// features. The first group also contributes the diagonal.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gram_row_tail<const S: usize, const H: usize>(
+    c: &mut [f64],
+    x: &[f64],
+    stride: usize,
+    depth: usize,
+    n: usize,
+    i: usize,
+    j: usize,
+) {
+    let mut acc = [_mm256_setzero_pd(); H];
+    let mut diag = 0.0;
+    for t in 0..depth {
+        let y = &x[t * stride + S * i..=t * stride + S * (i + 4 * H - 1)];
+        let b = x[t * stride + S * j];
+        let b1 = _mm256_set1_pd(b);
+        for l in 0..H {
+            let a: [f64; 4] = std::array::from_fn(|k| y[(l * 4 + k) * S]);
+            acc[l] = _mm256_fmadd_pd(loadu_pd4(&a), b1, acc[l]);
+        }
+        diag = b.mul_add(b, diag);
+    }
+    for l in 0..H {
+        let mut a = [0.0; 4];
+        storeu_pd4(&mut a, acc[l]);
+        for r in 0..4 {
+            c[(i + 4 * l + r) * n + j] += a[r];
+        }
+    }
+    if i == 0 {
+        c[j * n + j] += diag;
+    }
+}
+
+/// Keep the packed SYRK order: sequential FMAs inside each KC panel,
+/// then add panel sums in order. All validation precedes the first store.
+#[target_feature(enable = "avx2,fma")]
+fn gram_rows<const S: usize>(out: &mut [f64], x: MatRef<'_, f64>) -> bool {
+    let (k, n) = x.shape();
+    let stride = x.row_stride();
+    let data = x.as_storage_slice();
+    if !ordinary_rows::<S>(data, stride, n) {
+        return false;
+    }
+    out.fill(0.0);
+    // Shift the last 8-row tile back to cover a 4..7-row remainder.
+    // A shorter remainder uses one broadcast per remaining feature.
+    let end = if n % MR >= 4 { n } else { n / MR * MR };
+    for panel in (0..k).step_by(KC) {
+        let depth = (k - panel).min(KC);
+        let x = &data[panel * stride..];
+        for i in (0..end).step_by(MR) {
+            let i = i.min(n - MR);
+            gram_row_tile::<S, true>(out, x, stride, depth, n, i, i);
+            for j in (0..i).step_by(4) {
+                gram_row_tile::<S, false>(out, x, stride, depth, n, i, j);
+            }
+        }
+        for j in end..n {
+            for i in (0..end / 16 * 16).step_by(16) {
+                gram_row_tail::<S, 4>(out, x, stride, depth, n, i, j);
+            }
+            if !end.is_multiple_of(16) {
+                gram_row_tail::<S, 2>(out, x, stride, depth, n, end - 8, j);
+            }
+            for i in end..j {
+                let mut s = 0.0;
+                for t in 0..depth {
+                    s = x[t * stride + S * i].mul_add(x[t * stride + S * j], s);
+                }
+                out[i * n + j] += s;
+            }
+        }
+    }
+    for j in 0..n {
+        for i in j + 1..n {
+            out[i * n + j] = out[j * n + i];
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn checked_compact(c: &mut [f64], a: &[f64], n: usize, k: usize) -> bool {
     if !super::x86_avx2_blas12::finite_strips([a]) {
         return false;
     }
@@ -534,7 +737,7 @@ fn stage_symmetric<const N: usize>(c: &mut [f64], a: &[f64], m: usize, k: usize)
             dst[p * stride + j] = [a0[p], a1[p], a2[p], a3[p]];
         }
     }
-    checked_symmetric(c, &t[..a.len()], m, k)
+    checked_compact(c, &t[..a.len()], m, k)
 }
 
 /// Zero-pack direct `m x 4` column-major AVX2+FMA strip (`8x4` + `4x4` + `2x4` + `1x4`) loading
@@ -1318,6 +1521,112 @@ mod tests {
             got.as_ref().as_storage_slice(),
             expected.as_ref().as_storage_slice(),
         );
+    }
+
+    #[test]
+    fn gram_row_panels_match_ordered_scalar_fmas_on_strides_and_tails() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let k = 2 * super::KC + 3;
+        let widths = if cfg!(miri) {
+            &[9, 13][..]
+        } else {
+            &[
+                8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 23, 24, 26, 31, 32,
+            ][..]
+        };
+        for &n in widths {
+            for (pitch, step) in [(n, 1), (2 * n + 1, 1), (2 * n, 2)] {
+                let mut data = vec![f64::NAN; 1 + k * pitch];
+                for t in 0..k {
+                    for j in 0..n {
+                        data[1 + t * pitch + j * step] = ((t * 17 + j * 29) % 97) as f64 / 53. - 1.;
+                    }
+                }
+                data[1] = -0.;
+                let x = MatRef::from_strided_slice(&data[1..], k, n, pitch, step).unwrap();
+                let mut c = Mat::from_fn(n, n, |_, _| f64::NAN);
+                assert!(super::try_overwrite(
+                    0.,
+                    &mut c.as_mut(),
+                    1.,
+                    x.transpose(),
+                    None
+                ));
+                for j in 0..n {
+                    for i in j..n {
+                        let mut want = 0.0_f64;
+                        for first in (0..k).step_by(super::KC) {
+                            let mut part = 0.;
+                            for t in first..(first + super::KC).min(k) {
+                                part = x[(t, i)].mul_add(x[(t, j)], part);
+                            }
+                            want += part;
+                        }
+                        assert_eq!(want.to_bits(), c[(i, j)].to_bits());
+                        assert_eq!(want.to_bits(), c[(j, i)].to_bits());
+                    }
+                }
+                if !cfg!(miri) {
+                    let mut row = Mat::zeros_row_major(n, n);
+                    crate::gram_xtx_into(row.as_mut(), x, Par::Threads(4), &mut Workspace::new())
+                        .unwrap();
+                    assert_same_bits(
+                        row.as_ref().as_storage_slice(),
+                        c.as_ref().as_storage_slice(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gram_row_range_scan_rejects_extremes_before_writing() {
+        use crate::products::{END, FIRST, ordinary};
+        if !has_avx2_fma() {
+            return;
+        }
+        let (n, k) = (21, 2 * super::KC + 1);
+        let mut c = Mat::zeros(n, n);
+        for step in [1, 2] {
+            let pitch = n * step;
+            let mut data = vec![0.; k * pitch];
+            for (idx, bits) in [
+                0,
+                1,
+                FIRST - 1,
+                FIRST,
+                END - 1,
+                END,
+                f64::INFINITY.to_bits(),
+                f64::NAN.to_bits(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for j in [idx, 16 + idx % 4, n - 1] {
+                    let v = -f64::from_bits(bits);
+                    let offset = (k - 1) * pitch + j * step;
+                    data[offset] = v;
+                    c.as_mut().fill(42.);
+                    let x = MatRef::from_strided_slice(&data, k, n, pitch, step).unwrap();
+                    assert_eq!(
+                        ordinary(v),
+                        super::try_overwrite(0., &mut c.as_mut(), 1., x.transpose(), None)
+                    );
+                    if !ordinary(v) {
+                        assert!(
+                            c.as_ref()
+                                .as_storage_slice()
+                                .iter()
+                                .all(|&value| value == 42.)
+                        );
+                    }
+                    data[offset] = 0.;
+                }
+            }
+        }
     }
 
     #[test]

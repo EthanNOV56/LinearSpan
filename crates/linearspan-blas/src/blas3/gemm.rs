@@ -1052,7 +1052,7 @@ fn syrk_general(
 /// would overflow or a nonzero value would round to zero. On that error
 /// the output can be partially written.
 pub fn gram_xtx_into<'exec>(
-    out: MatMut<'_, f64>,
+    mut out: MatMut<'_, f64>,
     x: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
@@ -1066,6 +1066,11 @@ pub fn gram_xtx_into<'exec>(
         });
     }
     super::check_factor_size(x)?;
+    // Only the long symmetric overwrite checks the full product range.
+    // Leave compact calls on their usual validation and dispatch path.
+    if x.nrows() >= 256 && crate::simd::try_overwrite(0., &mut out, 1., x.transpose(), None) {
+        return Ok(());
+    }
     if !crate::products::ordinary_matrix("x", x, false)? {
         return crate::products::exact_gram(out, x, None);
     }
