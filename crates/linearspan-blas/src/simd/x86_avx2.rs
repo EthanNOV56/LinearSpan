@@ -33,9 +33,9 @@ use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::packing::{
     DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectColumns, KC, MC, MICRO_KC, MR, NC, NR,
-    blis_single_slab_scratch_elems, distribute_strips, is_small_gemm, is_small_symmetric,
-    mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel,
-    pack_b_weighted_micro_6, pack_b_weighted_panel, packed_a_elems, packed_b_elems,
+    blis_single_slab_scratch_elems, distribute_columns, distribute_strips, is_small_gemm,
+    is_small_symmetric, mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6,
+    pack_b_panel, pack_b_weighted_micro_6, pack_b_weighted_panel, packed_a_elems, packed_b_elems,
     run_symmetric_lower_packed, scale_or_zero_mat,
 };
 #[cfg(feature = "rayon")]
@@ -613,8 +613,7 @@ fn overwrite_columns<const PACKED: bool, const ENDS: bool>(
     first: bool,
     row: usize,
 ) {
-    // Share one pass over A across six columns. The 16-row kernel
-    // handles any remaining 1..5 columns without duplicating B values.
+    // Use six columns where possible, then the 16-row kernel for 1..5 columns.
     let mut start = 0;
     if !ENDS && (PACKED || panel.lda.is_multiple_of(MR)) {
         let a = a.as_chunks::<MR>().0;
@@ -671,16 +670,6 @@ fn overwrite_full_rows(
     let (a, lda) = (a.as_storage_slice(), a.col_stride());
     let (b, ldb) = (b.as_storage_slice(), b.col_stride());
 
-    // Round to whole microkernel widths and cap queue traffic for wide
-    // products. The validated output bounds m*cols since cols <= n.
-    let cols = if count == 1 {
-        n
-    } else {
-        // Use half strips if there are fewer than eight full tasks per worker.
-        let width = if n < 8 * NR * count { NR / 2 } else { NR };
-        n.div_ceil(count * 128).next_multiple_of(width)
-    };
-
     let make_panel = |rows, depth| StripPanel {
         rows,
         depth,
@@ -694,12 +683,19 @@ fn overwrite_full_rows(
     let addr = a.as_ptr().addr();
     let misaligned = n / 3 >= 32 && !addr.is_multiple_of(32);
     let ends = short && misaligned && addr.is_multiple_of(16) && k <= KC && lda * k <= MC * KC;
-    if short && (!misaligned || ends) {
-        distribute_strips(c, m * cols, par, count, |out, col| {
+    // Stream bounded panels directly when each worker has several
+    // strips to process. Larger leading dimensions benefit from packing.
+    let medium = count > 1
+        && (8 * NR * count..=3 * MC).contains(&n)
+        && k <= 2 * KC
+        && lda <= 3 * MC
+        && lda.is_multiple_of(MR);
+    if ends || ((short || medium) && !misaligned) {
+        distribute_columns(c, m, par, count, |out, col| {
             for p0 in (0..k).step_by(KC) {
                 let depth = (k - p0).min(KC);
                 let a = &a[p0 * lda..];
-                let b = &b[col * cols * ldb + p0..];
+                let b = &b[col * ldb + p0..];
                 let mut panel = make_panel(m, depth);
                 let mut row = 0;
                 if ends {
@@ -734,8 +730,8 @@ fn overwrite_full_rows(
                     lanes[depth + p] = col[1];
                 }
             });
-            distribute_strips(c, m * cols, par, count, |out, col| {
-                let b = &b[col * cols * ldb + p0..];
+            distribute_columns(c, m, par, count, |out, col| {
+                let b = &b[col * ldb + p0..];
                 let panel = make_panel(rows, depth);
                 overwrite_columns::<true, false>(packed, b, out, panel, p0 == 0, row);
             });
@@ -1620,6 +1616,9 @@ mod tests {
                 (304, 53, 129, 0, 0),
                 (320, 103, 2 * KC + 1, 3, 2),
                 (272, 197, KC + 3, 1, 1),
+                (272, 197, KC + 1, 8, 4),
+                (384, 383, 2 * KC, 0, 0),
+                (400, 200, KC + 7, 0, 0),
                 (288, 50, 2 * KC + 3, 1, 1),
                 (112, 95, 127, 8, 2),
                 (112, 96, 127, 8, 2),

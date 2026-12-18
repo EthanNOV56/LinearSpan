@@ -387,7 +387,48 @@ pub(super) fn distribute_strips<T: Send>(
     count: usize,
     job: impl Fn(&mut [T], usize) + Sync,
 ) {
-    let tasks = data.chunks_mut(width).enumerate();
+    share_tasks(data.chunks_mut(width).enumerate(), par, count, job);
+}
+
+/// Keep full strips for complete rounds. Split an incomplete final
+/// round into half strips, down to the three-column kernel width.
+/// The output has at least one full strip, so rows * width fits.
+pub(super) fn distribute_columns(
+    data: &mut [f64],
+    rows: usize,
+    par: Par,
+    count: usize,
+    job: impl Fn(&mut [f64], usize) + Sync,
+) {
+    if count == 1 {
+        return job(data, 0);
+    }
+    let n = data.len() / rows;
+    // Aim for at least eight strips per worker, capping queue traffic
+    // for wide products. A short strip uses the 16 x 3 kernel.
+    let half = NR / 2;
+    let unit = if n < 8 * NR * count { half } else { NR };
+    let width = n.div_ceil(count * 128).next_multiple_of(unit);
+    let boundary = n - n % (width * count);
+    let tail_width = (width / 2).max(half);
+    let (full, tail) = data.split_at_mut(boundary * rows);
+    let chunks = full
+        .chunks_mut(width * rows)
+        .enumerate()
+        .map(|(j, s)| (j * width, s));
+    let last = tail
+        .chunks_mut(tail_width * rows)
+        .enumerate()
+        .map(|(j, s)| (boundary + j * tail_width, s));
+    share_tasks(chunks.chain(last), par, count, job);
+}
+
+fn share_tasks<'a, T: Send + 'a>(
+    tasks: impl Iterator<Item = (usize, &'a mut [T])> + Send,
+    par: Par,
+    count: usize,
+    job: impl Fn(&mut [T], usize) + Sync,
+) {
     if count == 1 {
         for (i, part) in tasks {
             job(part, i);
@@ -1026,6 +1067,27 @@ mod tests {
         KC, MC, MR, NC, NR, blis_single_slab_scratch_elems, pack_a_panel, pack_b_panel,
         pack_b_weighted_panel, packed_a_elems, packed_b_elems,
     };
+
+    #[test]
+    fn column_queue_visits_each_column_once_across_rounds_and_tails() {
+        let rows = 3;
+        for n in [
+            17, 47, 48, 49, 191, 192, 193, 197, 383, 512, 769, 1024, 1643,
+        ] {
+            for workers in [1, 2, 3, 4, 6, 8] {
+                let mut data = vec![-1.; n * rows];
+                let par = linearspan_core::Par::Threads(workers);
+                super::distribute_columns(&mut data, rows, par, workers, |part, first| {
+                    assert_eq!(part.len() % rows, 0);
+                    for (i, cell) in part.iter_mut().enumerate() {
+                        assert_eq!(*cell, -1.);
+                        *cell = (first * rows + i) as f64;
+                    }
+                });
+                assert!(data.iter().enumerate().all(|(index, &v)| v == index as f64));
+            }
+        }
+    }
 
     #[test]
     #[cfg(feature = "rayon")]
