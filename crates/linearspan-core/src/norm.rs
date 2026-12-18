@@ -239,6 +239,52 @@ fn scaled_norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
 /// - Otherwise, any infinite component yields `f64::INFINITY`.
 #[must_use]
 pub fn l2_norm(values: &[f64]) -> f64 {
+    if values.len() >= 1024
+        && let Some(norm) = compact_norm(values)
+    {
+        return norm;
+    }
+    dense_norm(values)
+}
+
+// A zero square changes neither the running sum nor its compensation.
+// For long, mostly empty vectors, skip zero blocks and run the same norm
+// on the remaining entries in their original order. The striped path
+// certifies agreement with serial compensation for either length.
+#[inline(never)]
+fn compact_norm(values: &[f64]) -> Option<f64> {
+    const WIDTH: usize = 32;
+    fn zero(block: &[f64; WIDTH]) -> bool {
+        // Drop the sign bit after reduction. This skips both signed zeros
+        // but keeps subnormals, infinities and every NaN payload.
+        block.iter().fold(0_u64, |bits, x| bits | x.to_bits()) << 1 == 0
+    }
+    let (blocks, tail) = values.as_chunks::<WIDTH>();
+    // Bound the speculative work on dense inputs before compacting.
+    if !blocks.iter().take(4).any(zero) {
+        return None;
+    }
+    let mut active = [0.; 128];
+    let mut used = 0;
+    let mut collect = |chunk: &[f64]| -> Option<()> {
+        for &x in chunk {
+            if x != 0.0 {
+                *active.get_mut(used)? = x;
+                used += 1;
+            }
+        }
+        Some(())
+    };
+    for block in blocks {
+        if !zero(block) {
+            collect(block)?;
+        }
+    }
+    collect(tail)?;
+    Some(dense_norm(&active[..used]))
+}
+
+fn dense_norm(values: &[f64]) -> f64 {
     // Independent peak chains leave the order of every compensated sum unchanged.
     // Keep the short-vector path free of lane setup and horizontal reductions.
     let mut max_abs = 0.0_f64;
@@ -577,6 +623,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compact_norm_preserves_dense_rounding_overflow_and_nan_priority() {
+        let mut values = [-0.; 1027];
+        for i in [0, 1, 3, 7, 31, 64, 125, 126, 127, 128, 129] {
+            for j in 0..i {
+                values[j * 7 + 96] = if j == 0 { 1. } else { pow2_f64(-27) };
+            }
+            for len in [1024, 1025, 1026, 1027] {
+                let v = &values[..len];
+                assert_eq!(l2_norm(v).to_bits(), super::dense_norm(v).to_bits());
+                assert_eq!(super::compact_norm(v).is_some(), i <= 128);
+            }
+        }
+        assert!(super::compact_norm(&[1.; 1024]).is_none());
+        // The first 128 entries fit but the nonzero scalar tail does not.
+        values[128 * 7 + 96] = -0.;
+        values[1026] = 1.;
+        assert!(super::compact_norm(&values).is_none());
+        assert_eq!(
+            l2_norm(&values).to_bits(),
+            super::dense_norm(&values).to_bits()
+        );
+        for (x, y) in [
+            (3., -4.),
+            (f64::from_bits(1), -f64::from_bits(1)),
+            (f64::MAX, pow2_f64(997)),
+            (f64::MAX, pow2_f64(998)),
+            (f64::NEG_INFINITY, 0.),
+        ] {
+            values.fill(-0.);
+            values[31] = x;
+            values[1026] = y;
+            assert_eq!(
+                l2_norm(&values).to_bits(),
+                super::dense_norm(&values).to_bits()
+            );
+        }
+        values[1026] = f64::NAN;
+        assert!(l2_norm(&values).is_nan());
     }
 
     #[test]
