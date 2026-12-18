@@ -765,8 +765,63 @@ impl GramAvx2 {
     }
 }
 
+/// Four independent dots against three right-hand rows share each
+/// input load. Reduce each dot in exactly the same four-lane order as gram_tile.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gram_tile_4x3(a: &[f64], b: &[f64], stride: usize, depth: usize) -> [[f64; 4]; 3] {
+    use super::x86_avx2_blas12::hsum4_pd;
+    let x0 = a[..depth].as_chunks::<4>().0;
+    let x1 = a[stride..stride + depth].as_chunks::<4>().0;
+    let x2 = a[2 * stride..2 * stride + depth].as_chunks::<4>().0;
+    let x3 = a[3 * stride..3 * stride + depth].as_chunks::<4>().0;
+    let y0 = b[..depth].as_chunks::<4>().0;
+    let y1 = b[stride..stride + depth].as_chunks::<4>().0;
+    let y2 = b[2 * stride..2 * stride + depth].as_chunks::<4>().0;
+    let [
+        mut c00,
+        mut c01,
+        mut c02,
+        mut c10,
+        mut c11,
+        mut c12,
+        mut c20,
+        mut c21,
+        mut c22,
+        mut c30,
+        mut c31,
+        mut c32,
+    ] = [_mm256_setzero_pd(); 12];
+    for p in 0..x0.len() {
+        let b0 = loadu_pd4(&y0[p]);
+        let b1 = loadu_pd4(&y1[p]);
+        let b2 = loadu_pd4(&y2[p]);
+        let a0 = loadu_pd4(&x0[p]);
+        c00 = _mm256_fmadd_pd(a0, b0, c00);
+        c01 = _mm256_fmadd_pd(a0, b1, c01);
+        c02 = _mm256_fmadd_pd(a0, b2, c02);
+        let a1 = loadu_pd4(&x1[p]);
+        c10 = _mm256_fmadd_pd(a1, b0, c10);
+        c11 = _mm256_fmadd_pd(a1, b1, c11);
+        c12 = _mm256_fmadd_pd(a1, b2, c12);
+        let a2 = loadu_pd4(&x2[p]);
+        c20 = _mm256_fmadd_pd(a2, b0, c20);
+        c21 = _mm256_fmadd_pd(a2, b1, c21);
+        c22 = _mm256_fmadd_pd(a2, b2, c22);
+        let a3 = loadu_pd4(&x3[p]);
+        c30 = _mm256_fmadd_pd(a3, b0, c30);
+        c31 = _mm256_fmadd_pd(a3, b1, c31);
+        c32 = _mm256_fmadd_pd(a3, b2, c32);
+    }
+    [
+        hsum4_pd(c00, c10, c20, c30),
+        hsum4_pd(c01, c11, c21, c31),
+        hsum4_pd(c02, c12, c22, c32),
+    ]
+}
+
 /// Vectorize each dot over consecutive samples.
-/// Only the strip’s 4 x 4 diagonal tile also writes unused strict-upper values.
+/// Only the last four columns can write unused strict-upper entries.
 #[target_feature(enable = "avx2,fma")]
 fn row_gram_strip(
     _features: &GramAvx2,
@@ -778,7 +833,19 @@ fn row_gram_strip(
     i: usize,
 ) {
     let left = &a[i * stride..];
-    for j in (0..i + 4).step_by(2) {
+    let width = i + 4;
+    // Leave zero, one or two pairs so the main loop covers whole triples.
+    // Width is at least four, including on the first diagonal strip.
+    let triples_end = width - 2 * ((width * 2) % 3);
+    for j in (0..triples_end).step_by(3) {
+        let [lo, middle, hi] = gram_tile_4x3(left, &a[j * stride..], stride, depth);
+        for t in 0..4 {
+            c[t * n + j] = lo[t];
+            c[t * n + j + 1] = middle[t];
+            c[t * n + j + 2] = hi[t];
+        }
+    }
+    for j in (triples_end..width).step_by(2) {
         let [lo, hi] = gram_tile(left, &a[j * stride..], stride, depth, None);
         for t in 0..4 {
             c[t * n + j] = lo[t];
@@ -1071,7 +1138,7 @@ mod tests {
         let Some(gram) = super::GramAvx2::detect() else {
             return;
         };
-        let (n, k) = if cfg!(miri) { (8, 12) } else { (128, 800) };
+        let (n, k) = if cfg!(miri) { (12, 12) } else { (128, 800) };
         let x = Mat::from_fn_row_major(n, k + 3, |i, j| {
             if j == 0 || j > k {
                 f64::NAN

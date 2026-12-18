@@ -45,9 +45,10 @@ pub(crate) const DIRECT_SMALL_DIM_MAX: usize = 32;
 /// Maximum inner reduction dimension `k` for zero-pack direct register-tiled small GEMM / SYRK.
 pub(crate) const DIRECT_SMALL_K_MAX: usize = MICRO_KC;
 
-/// Minimum work per slab. Short trailing updates must amortize the Rayon barrier.
+/// Minimum FMA count per worker for a full-depth panel. Keep the
+/// larger wake-up allowance below for shallow and triangular updates.
 #[cfg(all(feature = "rayon", not(miri)))]
-const MIN_PAR_SLAB_FMAS: u128 = 650_000;
+const MIN_PAR_SLAB_FMAS: u128 = 420_000;
 #[cfg(all(feature = "rayon", miri))]
 const MIN_PAR_SLAB_FMAS: u128 = 1;
 

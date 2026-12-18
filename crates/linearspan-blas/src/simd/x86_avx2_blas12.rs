@@ -507,6 +507,88 @@ fn fused_dot_axpy_1col_avx2_fma(ax: f64, col: &[f64], x_tail: &[f64], y_tail: &m
     hsum_pd(dot0) + sum
 }
 
+/// Fuse four neighboring lower-column AXPYs and dot products over the common
+/// tail. Store each dot lane in physical row order and rotate back by the
+/// start of that column's dot before reducing. Start and end fragments keep
+/// the scalar four-way reduction tree, including the final scalar remainder.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn symv_lower_four(alpha: f64, y: &mut [f64], cols: [&[f64]; 4], x: &[f64], ax: [f64; 4]) {
+    // The caller first peels 0..3 columns, so the common tail ends
+    // at a four-row boundary. The last four rows finish each dot.
+    let last = x.len() / 4 - 1;
+    let mut seed = [[0.0; 4]; 4];
+    for c in 0..4 {
+        for i in c..4 {
+            y[i] = ax[c].mul_add(cols[c][i], y[i]);
+            if i > c {
+                seed[c][i] = cols[c][i].mul_add(x[i], 0.0);
+            }
+        }
+    }
+    let mut d0 = loadu_pd4(&seed[0]);
+    let mut d1 = loadu_pd4(&seed[1]);
+    let mut d2 = loadu_pd4(&seed[2]);
+    let mut d3 = _mm256_setzero_pd();
+    let s0 = _mm256_set1_pd(ax[0]);
+    let s1 = _mm256_set1_pd(ax[1]);
+    let s2 = _mm256_set1_pd(ax[2]);
+    let s3 = _mm256_set1_pd(ax[3]);
+    let x4 = x.as_chunks::<4>().0;
+    let y4 = y.as_chunks_mut::<4>().0;
+    let c0 = cols[0].as_chunks::<4>().0;
+    let c1 = cols[1].as_chunks::<4>().0;
+    let c2 = cols[2].as_chunks::<4>().0;
+    let c3 = cols[3].as_chunks::<4>().0;
+    for i in 1..last {
+        let xv = loadu_pd4(&x4[i]);
+        let mut yv = loadu_pd4(&y4[i]);
+        let a0 = loadu_pd4(&c0[i]);
+        let a1 = loadu_pd4(&c1[i]);
+        let a2 = loadu_pd4(&c2[i]);
+        let a3 = loadu_pd4(&c3[i]);
+        yv = _mm256_fmadd_pd(s0, a0, yv);
+        d0 = _mm256_fmadd_pd(a0, xv, d0);
+        yv = _mm256_fmadd_pd(s1, a1, yv);
+        d1 = _mm256_fmadd_pd(a1, xv, d1);
+        yv = _mm256_fmadd_pd(s2, a2, yv);
+        d2 = _mm256_fmadd_pd(a2, xv, d2);
+        yv = _mm256_fmadd_pd(s3, a3, yv);
+        d3 = _mm256_fmadd_pd(a3, xv, d3);
+        storeu_pd4(&mut y4[i], yv);
+    }
+
+    let mut yv = loadu_pd4(&y4[last]);
+    yv = _mm256_fmadd_pd(s0, loadu_pd4(&c0[last]), yv);
+    yv = _mm256_fmadd_pd(s1, loadu_pd4(&c1[last]), yv);
+    yv = _mm256_fmadd_pd(s2, loadu_pd4(&c2[last]), yv);
+    yv = _mm256_fmadd_pd(s3, loadu_pd4(&c3[last]), yv);
+    storeu_pd4(&mut y4[last], yv);
+    y[0] = alpha.mul_add(finish_dot::<0>(d0, &c0[last], &x4[last]), y[0]);
+    y[1] = alpha.mul_add(finish_dot::<1>(d1, &c1[last], &x4[last]), y[1]);
+    y[2] = alpha.mul_add(finish_dot::<2>(d2, &c2[last], &x4[last]), y[2]);
+    y[3] = alpha.mul_add(finish_dot::<3>(d3, &c3[last], &x4[last]), y[3]);
+}
+
+/// The dot for column C starts at row C+1. Its last complete group
+/// therefore includes rows 0..=C of the final four. Add all remaining
+/// entries as one scalar tail, exactly as in dot_scalar_4way.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn finish_dot<const C: usize>(acc: __m256d, a: &[f64; 4], x: &[f64; 4]) -> f64 {
+    let mut lanes = [0.0; 4];
+    storeu_pd4(&mut lanes, acc);
+    for i in 0..=C {
+        lanes[i] = a[i].mul_add(x[i], lanes[i]);
+    }
+    let mut rem = 0.0;
+    for i in C + 1..4 {
+        rem = a[i].mul_add(x[i], rem);
+    }
+    let sum = (lanes[(C + 1) % 4] + lanes[(C + 2) % 4]) + (lanes[(C + 3) % 4] + lanes[C]);
+    sum + rem
+}
+
 /// Column-major lower-triangle SYMV. Fuse the AXPY and dot over each complete
 /// column tail. Adding partial dots separately to the diagonal changes cancellation
 /// and can overflow even when the scalar result is finite.
@@ -529,7 +611,31 @@ fn symv_lower_col_avx2_fma(
         return;
     }
 
-    for j in 0..n {
+    let mut j = 0;
+    while j < n {
+        // Use a single column for short tails and for groups with zero
+        // coefficients. AXPY must skip those terms even when A has infinities.
+        if n - j >= 64 && (n - j).is_multiple_of(4) {
+            let ax = [
+                alpha * x[j],
+                alpha * x[j + 1],
+                alpha * x[j + 2],
+                alpha * x[j + 3],
+            ];
+            if ax.iter().all(|&v| v != 0.0) {
+                let col = |k: usize| &a_data[(j + k) * lda + j..(j + k) * lda + n];
+                symv_lower_four(
+                    alpha,
+                    &mut y[j..],
+                    [col(0), col(1), col(2), col(3)],
+                    &x[j..],
+                    ax,
+                );
+                j += 4;
+                continue;
+            }
+        }
+
         let col = &a_data[j * lda..j * lda + n];
         let axj = alpha * x[j];
         y[j] = axj.mul_add(col[j], y[j]);
@@ -538,6 +644,7 @@ fn symv_lower_col_avx2_fma(
             let d = fused_dot_axpy_1col_avx2_fma(axj, &col[j + 1..n], &x[j + 1..n], y_tail);
             y_head[j] = alpha.mul_add(d, y_head[j]);
         }
+        j += 1;
     }
 }
 
@@ -869,6 +976,72 @@ mod tests {
         try_symv_lower_avx2,
     };
     use crate::simd::{axpy_scalar_4way, dot_scalar_4way, scal_scalar_4way};
+
+    #[test]
+    fn symv_four_columns_preserve_each_dot_tree_on_strided_lower_triangles() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let sizes: &[usize] = if cfg!(miri) {
+            &[65]
+        } else {
+            &[63, 64, 65, 66, 67, 96, 129, 259]
+        };
+        for &n in sizes {
+            let values = Mat::from_fn(n + 3, n, |r, c| {
+                if r <= c {
+                    f64::NAN
+                } else {
+                    ((r * 83 + c * 57) % 113) as f64 / 53.0 - 1.0
+                }
+            });
+            let a = values.as_ref().subrows(1, n).unwrap();
+            let mut x: Vec<f64> = (0..n)
+                .map(|i| ((i * 37 + 17) % 101) as f64 / 47.0 - 0.125)
+                .collect();
+            x[n - 4] = -0.0;
+            x[n - 3] = f64::from_bits(1);
+            x[n - 2] = 0.0;
+            if n > 80 {
+                x[6] = -0.0;
+                x[10] = 0.0;
+            }
+            for special in [
+                0.75,
+                f64::MAX / 256.0,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                x[n - 1] = special;
+                let alpha = 0.875;
+                let mut expected = vec![-0.125; n];
+                let mut actual = expected.clone();
+                for j in 0..n {
+                    let col = a.col(j).unwrap().try_as_col_major_slice().unwrap();
+                    let coeff = alpha * x[j];
+                    expected[j] = coeff.mul_add(col[j], expected[j]);
+                    if j + 1 < n {
+                        if coeff != 0.0 {
+                            axpy_scalar_4way(coeff, &col[j + 1..], &mut expected[j + 1..]);
+                        }
+                        expected[j] =
+                            alpha.mul_add(dot_scalar_4way(&col[j + 1..], &x[j + 1..]), expected[j]);
+                    }
+                }
+                assert!(try_symv_lower_avx2(1.0, &mut actual, alpha, a, &x));
+                for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(
+                        got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                        "n={n} i={i} got={got:?}, want={want:?}"
+                    );
+                }
+                if cfg!(miri) {
+                    break;
+                }
+            }
+        }
+    }
 
     #[test]
     fn finite_scan_covers_unaligned_tails_padding_and_all_exponent_bits() {
