@@ -99,7 +99,7 @@ pub(crate) fn rhs_shift(
 // A normal binary64 power of two gives the same single rounding as
 // scale_by_pow2_exp, including when the result becomes subnormal.
 #[inline]
-fn copy_rhs_slice(src: &[f64], shift: i32, dst: &mut [f64]) {
+pub(crate) fn copy_rhs_slice(src: &[f64], shift: i32, dst: &mut [f64]) {
     if (-1022..=1023).contains(&shift) {
         let factor = crate::pow2_f64(shift);
         for (y, &x) in dst.iter_mut().zip(src) {

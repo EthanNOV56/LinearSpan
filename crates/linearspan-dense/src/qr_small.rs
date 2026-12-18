@@ -287,8 +287,7 @@ impl SmallQr {
         } else {
             ws.try_alloc::<f64>(m)?.0
         };
-        rhs.copy_from_slice(b.as_slice());
-        scaling::shift_column(rhs, shift);
+        crate::qr::copy_rhs_slice(b.as_slice(), shift, rhs);
 
         let qr_flat = self
             .qr
@@ -430,11 +429,22 @@ impl SmallQr {
                 (j, Scaled::new(scales[j], i64::from(col_exps_u32[j] as i32)))
             });
         }
+        // A contiguous response can be scaled as it is packed. Keep
+        // strided input in the original workspace-first order.
         for (j, rhs) in work_b.chunks_exact_mut(m).enumerate() {
-            scaling::copy_column(b, j, rhs);
-            let shift = rhs_shift(rhs.iter().copied(), true).unwrap_or(0);
+            let shift = if let Some((src, stride)) = b.try_strided_col_major() {
+                let start = j * stride;
+                let src = &src[start..start + m];
+                let shift = rhs_shift(src.iter().copied(), true).unwrap_or(0);
+                crate::qr::copy_rhs_slice(src, shift, rhs);
+                shift
+            } else {
+                scaling::copy_column(b, j, rhs);
+                let shift = rhs_shift(rhs.iter().copied(), true).unwrap_or(0);
+                scaling::shift_column(rhs, shift);
+                shift
+            };
             rhs_shifts_u32[j] = shift as u32;
-            scaling::shift_column(rhs, shift);
         }
 
         panel::factor(m, p, panel, None)?;
@@ -1013,6 +1023,78 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn packed_groups_match_strided_responses_across_extreme_shifts() {
+        let mut ws = Workspace::new();
+        for (m, p) in [(11, 8), (19, 9), (27, 14), (64, 31)] {
+            let rows = Mat::from_fn_row_major(m, p, |i, j| {
+                if i == j {
+                    1.
+                } else if i + 1 == j {
+                    -0.125
+                } else {
+                    -0.
+                }
+            });
+            let columns = Mat::from_fn(m, p, |i, j| rows[(i, j)]);
+            let mut rhs = Mat::from_fn(m + 2, 4, |i, j| {
+                if i == 0 || i == m + 1 {
+                    return f64::NAN;
+                }
+                let x = 1. + (i % 5) as f64;
+                match j {
+                    0 => x * crate::pow2_f64(1010),
+                    1 => x * f64::from_bits(1 << 18),
+                    2 => -0.,
+                    _ => -x,
+                }
+            });
+            let packed = rhs.as_ref().subrows(1, m).unwrap();
+            let strided = Mat::from_fn_row_major(m, 4, |i, j| packed[(i, j)]);
+            let mut expected = Mat::zeros(p, 4);
+            SmallQr::solve_ls_mat_into(
+                columns.as_ref(),
+                strided.as_ref(),
+                1e-12,
+                expected.as_mut(),
+                &mut ws,
+            )
+            .unwrap();
+            let mut actual = Mat::zeros_row_major(p, 4);
+            SmallQr::solve_ls_mat_into(rows.as_ref(), packed, 1e-12, actual.as_mut(), &mut ws)
+                .unwrap();
+            let factor = SmallQr::factor(rows.as_ref(), 1e-12).unwrap();
+            for j in 0..4 {
+                let y = Col::from_fn(m, |i| packed[(i, j)]);
+                let owned = factor.solve_ls(y.as_ref()).unwrap();
+                for i in 0..p {
+                    assert_eq!(expected[(i, j)].to_bits(), actual[(i, j)].to_bits());
+                    if j == 2 {
+                        // Solving from a factor short-circuits a zero response
+                        // to +0. The fused solve retains its sign on this R.
+                        assert_eq!(actual[(i, j)].to_bits(), (-0.0_f64).to_bits());
+                        assert_eq!(owned[i].to_bits(), 0);
+                    } else {
+                        assert_eq!(expected[(i, j)].to_bits(), owned[i].to_bits());
+                    }
+                }
+            }
+            rhs[(m, 1)] = f64::INFINITY;
+            rhs[(1, 2)] = f64::NAN;
+            let result = SmallQr::solve_ls_mat_into(
+                rows.as_ref(),
+                rhs.as_ref().subrows(1, m).unwrap(),
+                1e-12,
+                actual.as_mut(),
+                &mut ws,
+            );
+            assert!(matches!(
+                result,
+                Err(Error::NonFiniteInput { name, index }) if name == "b" && index == 2 * m - 1
+            ));
         }
     }
 

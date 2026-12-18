@@ -104,7 +104,12 @@ fn pack_group<const ROW: bool, const W: usize>(
 ) -> bool {
     let (m, p) = a.shape();
     let src = a.as_storage_slice();
-    let cols: [&[f64]; W] = std::array::from_fn(|k| &src[(start + k) * m..(start + k + 1) * m]);
+    // Avoid bounds checks for unused column slices on row-major input.
+    let cols: [&[f64]; W] = if ROW {
+        [&[]; W]
+    } else {
+        std::array::from_fn(|k| &src[(start + k) * m..(start + k + 1) * m])
+    };
     let mut sums = [0.; W];
     let mut errors = [0.; W];
     for i in 0..m {
@@ -131,6 +136,21 @@ fn pack_group<const ROW: bool, const W: usize>(
     for (k, &norm) in norms.iter().enumerate() {
         let exp = ilog2_floor_pos(norm);
         save(start + k, norm * pow2_f64(-exp), exp);
+    }
+    // A full row-major group supplies four adjacent entries
+    // at a time. Apply all four corrected divisions before scattering
+    // into the packed columns. The norm trees and quotients are the
+    // same as for a column-major design.
+    if ROW && W == 4 {
+        let (first, rest) = qr[start * m..(start + 4) * m].split_at_mut(m);
+        let (second, rest) = rest.split_at_mut(m);
+        let (third, fourth) = rest.split_at_mut(m);
+        for i in 0..m {
+            let row = &src[i * p + start..i * p + start + 4];
+            let z: [f64; 4] = std::array::from_fn(|k| corrected_div(row[k], norms[k], inv[k]));
+            [first[i], second[i], third[i], fourth[i]] = z;
+        }
+        return true;
     }
     for (k, dst) in qr[start * m..(start + W) * m]
         .chunks_exact_mut(m)
