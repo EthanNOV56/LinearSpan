@@ -1,17 +1,8 @@
-//! Assembled upper KKT patterns for the book controls in alfa.rs.
-//!
-//! AMD 0.2.2 uses the QDLDL dense threshold multiplier of 1.5 here.
-//! Its Info.lnz is an estimate. Independent elimination below computes
-//! the exact strict count for each permutation. The reported CSC sizes
-//! cover only the factor's three arrays, excluding the separate diagonal.
-#![allow(clippy::print_stdout, reason = "Benchmark CLI emits TSV on stdout")]
-
-use std::alloc::Layout;
-use std::hint::black_box;
+//! Compare symbolic fill for bipartite patterns against explicit graph elimination.
+//! The pinned AMD implementation chooses an independent elimination order.
+//! Its estimate may differ from the strict count for that permutation.
 
 use linearspan::{amd_order, strict_lnz_for_order};
-
-use crate::timing::measure;
 
 struct Pattern {
     name: &'static str,
@@ -24,18 +15,18 @@ struct Pattern {
 
 fn pattern(
     name: &'static str,
-    primal: usize,
-    dual: usize,
+    left: usize,
+    right: usize,
     edge: impl Fn(usize, usize) -> bool,
     reference: (usize, usize, usize),
 ) -> Pattern {
-    let n = primal + dual;
+    let n = left + right;
     let mut ptr = vec![0];
     let mut rows = Vec::new();
-    // All primal and dual diagonals are structurally present.
+    // Store the upper triangle and the full diagonal.
     for j in 0..n {
-        if j >= primal {
-            rows.extend((0..primal).filter(|&i| edge(i, j - primal)));
+        if j >= left {
+            rows.extend((0..left).filter(|&i| edge(i, j - left)));
         }
         rows.push(j);
         ptr.push(rows.len());
@@ -79,8 +70,7 @@ fn fixtures() -> [Pattern; 4] {
 
 impl Pattern {
     fn ordering(&self) -> Result<(Vec<usize>, Vec<usize>, amd::Info), String> {
-        let mut control = amd::Control::default();
-        control.dense *= 1.5;
+        let control = amd::Control::default();
         amd::order(self.n, &self.ptr, &self.rows, &control)
             .map_err(|err| format!("{} AMD {err:?}", self.name))
     }
@@ -134,15 +124,6 @@ impl Pattern {
     }
 }
 
-/// Bytes addressed by column pointers, row indices and values of strict L.
-/// Each array must satisfy the allocation layout limit independently.
-fn payload(n: usize, strict: usize) -> Option<usize> {
-    let ptr = Layout::array::<usize>(n.checked_add(1)?).ok()?.size();
-    let rows = Layout::array::<usize>(strict).ok()?.size();
-    let values = Layout::array::<f64>(strict).ok()?.size();
-    ptr.checked_add(rows)?.checked_add(values)
-}
-
 pub(crate) fn verify() -> Result<usize, String> {
     let cases = fixtures();
     for case in &cases {
@@ -151,68 +132,14 @@ pub(crate) fn verify() -> Result<usize, String> {
     Ok(cases.len())
 }
 
-pub(crate) fn benchmark() -> Result<(), String> {
-    println!(
-        "case\tn\tupper_nnz\tls_strict\tamd_strict\tamd_estimate\tamd_L_bytes\tls_order_exact_ns\tamd_order_estimate_ns\tls_count_amd_perm_ns"
-    );
-    for case in fixtures() {
-        case.verify()?;
-        let (perm, _, info) = case.ordering()?;
-        let owned = amd_order(case.n, &case.ptr, &case.rows).map_err(|e| e.to_string())?;
-        let strict = case.strict(&perm)?;
-        let bytes = payload(case.n, strict).ok_or("strict CSC layout overflow")?;
-        let iters = if case.n < 100 { 200 } else { 20 };
-        let ls = measure(2, 11, iters, || {
-            black_box(amd_order(case.n, &case.ptr, &case.rows).map_err(|e| e.to_string())?);
-            Ok(())
-        })?;
-        let reference = measure(2, 11, iters, || {
-            black_box(case.ordering()?);
-            Ok(())
-        })?;
-        let count = measure(2, 11, iters, || {
-            black_box(case.strict(&perm)?);
-            Ok(())
-        })?;
-        println!(
-            "{}\t{}\t{}\t{}\t{strict}\t{}\t{bytes}\t{}\t{}\t{}",
-            case.name,
-            case.n,
-            case.rows.len(),
-            owned.estimated_lnz() - case.n,
-            info.lnz,
-            ls.median_ns,
-            reference.median_ns,
-            count.median_ns
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{fixtures, payload, verify};
-
     #[test]
-    fn actual_amd_orders_and_factor_payload() {
-        assert_eq!(verify().unwrap(), 4);
-        let case = &fixtures()[2];
+    fn permutation_and_inverse_can_have_different_fill() {
+        assert_eq!(super::verify().unwrap(), 4);
+        let case = &super::fixtures()[2];
         let (perm, inv, _) = case.ordering().unwrap();
         assert_eq!(case.strict(&perm).unwrap(), 4062);
         assert_eq!(case.strict(&inv).unwrap(), 4241);
-        let need = payload(case.n, 4062).unwrap();
-        assert_eq!(need, 4195 * size_of::<usize>() + 4062 * size_of::<f64>());
-        if size_of::<usize>() == 8 {
-            assert_eq!(need, 66_056);
-            assert_eq!(
-                [66_055, 66_056, 66_057].map(|cap| need <= cap),
-                [false, true, true]
-            );
-        }
-        assert_eq!(payload(usize::MAX, 0), None);
-        assert_eq!(payload(0, usize::MAX), None);
-        let max_index = isize::MAX as usize / size_of::<usize>();
-        assert_eq!(payload(0, max_index + 1), None);
-        assert_eq!(payload(1, max_index), None);
     }
 }

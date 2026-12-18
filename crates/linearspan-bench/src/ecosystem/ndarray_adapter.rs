@@ -47,7 +47,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 Ok(())
             })
         }
-        Op::Gemm | Op::Gram | Op::Weighted | Op::Risk => {
+        Op::Gemm | Op::Gram | Op::Weighted | Op::SyrkDiag => {
             let mut out = if job.row_major_output() {
                 Array2::zeros((n, n))
             } else {
@@ -78,11 +78,15 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                         general_mat_mul(1., &x.t(), &wx, 0., &mut out);
                     }
                     _ => {
-                        let scale = if job.op == Op::Risk { job.scale() } else { 1. };
+                        let scale = if job.op == Op::SyrkDiag {
+                            job.scale()
+                        } else {
+                            1.
+                        };
                         general_mat_mul(scale, &x.t(), &x, 0., &mut out);
                     }
                 }
-                if job.op == Op::Risk {
+                if job.op == Op::SyrkDiag {
                     out.diag_mut().scaled_add(1., &black_box(y));
                 }
                 if job.op == Op::Weighted {

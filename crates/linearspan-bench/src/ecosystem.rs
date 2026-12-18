@@ -20,7 +20,7 @@ enum Op {
     Gemm,
     Gram,
     Weighted,
-    Risk,
+    SyrkDiag,
     Cholesky,
     CholRhs,
     CholInverse,
@@ -47,7 +47,7 @@ struct Job {
 
 impl Job {
     fn row_major_output(&self) -> bool {
-        matches!(self.op, Op::Risk | Op::Gemv)
+        matches!(self.op, Op::SyrkDiag | Op::Gemv)
     }
     fn scale(&self) -> f64 {
         1.0 / (self.m - 1) as f64
@@ -91,7 +91,7 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         Some("gemm") => Gemm,
         Some("gram" | "packed" | "skiprows" | "skipcols") => Gram,
         Some("weighted") => Weighted,
-        Some("risk") => Risk,
+        Some("syrk_diag") => SyrkDiag,
         Some("cholesky") => Cholesky,
         Some("cholrhs") => CholRhs,
         Some("cholinverse") => CholInverse,
@@ -143,14 +143,14 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
             GridDirect | GridCg => !(2..=256).contains(&m) || n != 1,
             Lyapunov => m != n || n > 128,
             LeastSquares => m < n,
-            Risk => m < 2,
+            SyrkDiag => m < 2,
             _ => false,
         }
     {
         return Err("invalid ecosystem shape, thread budget or kernel".into());
     }
     let strides = match command {
-        Some("gemv" | "risk" | "packed") => (n, 1),
+        Some("gemv" | "syrk_diag" | "packed") => (n, 1),
         Some("skiprows") => (2 * n, 1),
         Some("skipcols") => (2 * n, 2),
         _ => (1, m),
@@ -162,7 +162,7 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         Lyapunov => m * n,
         Dot | Weighted | Solve | LeastSquares => m,
         Gemm => m * n,
-        Risk | Gemv => n,
+        SyrkDiag | Gemv => n,
         _ => 0,
     };
     Ok((
@@ -303,7 +303,7 @@ mod tests {
             "linearspan skipcols 2147483649 1 1 4",
             "linearspan skiprows 4194304 1 1 1",
             "faer gemm 2 6 1 1",
-            "linearspan risk 1 5 1 2",
+            "linearspan syrk_diag 1 5 1 2",
             "ndarray svd 8 8 1 1",
             "nalgebra gemv 4 8 4 1",
             "ndarray gram 1 18446744073709551615 1 1",

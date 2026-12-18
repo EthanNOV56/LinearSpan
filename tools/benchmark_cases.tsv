@@ -25,7 +25,7 @@ full	2	1	Forced CPQR 50kx20 rank p-1 (Seq)	paired	required	faer
 full	2	1	Late CPQR 50kx20 rank p-1 (Seq)	paired	required	faer
 full	2	1	Ordered QR 50kx20 full rank (Seq)	paired	required	faer
 full	2	1	SYRK 252x1000 row-major (Seq)	paired	required	faer
-full	2	1	Risk diag + scaled BtB 252x1000 row-major (Seq)	paired	required	faer
+full	2	1	SYRK diag + scaled BtB 252x1000 row-major (Seq)	paired	required	faer
 full	2	1	Unpivoted QR 50kx20 (Seq)	baseline	observation	faer
 full	3	1	GEMM N=128	paired	required	faer
 full	3	1	Cholesky N=128	paired	required	faer
@@ -74,7 +74,7 @@ full	2	4	Forced CPQR 50kx20 rank p-1 (4T requested)	paired	required	faer
 full	2	4	Late CPQR 50kx20 rank p-1 (4T requested)	paired	required	faer
 full	2	4	Ordered QR 50kx20 full rank (4T requested)	paired	required	faer
 full	2	4	SYRK 252x1000 row-major (4T requested)	paired	required	faer
-full	2	4	Risk diag + scaled BtB 252x1000 row-major (4T requested)	paired	required	faer
+full	2	4	SYRK diag + scaled BtB 252x1000 row-major (4T requested)	paired	required	faer
 full	2	4	Unpivoted QR 50kx20 (4T requested)	baseline	observation	faer
 full	3	4	GEMM N=128	paired	required	faer
 full	3	4	Cholesky N=128	paired	required	faer
@@ -125,18 +125,3 @@ full	4	1	2D Grid 50x50 AMD order + strict fill	paired	required	amd+strict
 full	4	1	2D Grid 50x50 SparseChol+solve	paired	required	faer
 full	4	1	2D Grid 50x50 SparseChol solve only	paired	required	faer
 full	4	1	2D Grid 50x50 Jacobi-PCG	paired	required	jacobi-pcg-proxy
-full	5	1	Arbor tile 128x32 packed f32	paired	required	arbor-proxy
-full	5	1	Arbor tile 128x32 packed f32->f64	paired	required	arbor-proxy
-full	5	1	Arbor tile 1027x67 padded f32	paired	required	arbor-proxy
-full	5	1	Arbor tile 1027x67 padded f32->f64	paired	required	arbor-proxy
-full	5	1	Arbor dot_f32 n=31	paired	required	arbor-proxy
-full	5	1	Arbor dot_f32 n=4099	paired	required	arbor-proxy
-full	5	1	Arbor CSR 4099x257x7 packed	paired	required	arbor-proxy
-full	5	1	Arbor CSR 4099x257x7 strided	paired	required	arbor-proxy
-full	6	1	Alfa risk Newton 32 reuse	paired	required	alfa-proxy
-full	6	1	Alfa risk Newton 128 reuse	paired	required	alfa-proxy
-full	6	1	Alfa strategy Gram += XtX 63x32 reuse	paired	required	alfa-proxy
-full	6	1	Alfa MGS 16x3 rank3 build+project 100000 RHS	paired	required	alfa-proxy
-full	6	1	Alfa MGS 16x3 rank3 reuse 100000 RHS	paired	required	alfa-proxy
-full	6	1	Alfa MGS 16x4 rank3 build+project 100000 RHS	paired	required	alfa-proxy
-full	6	1	Alfa MGS 16x4 rank3 reuse 100000 RHS	paired	required	alfa-proxy

@@ -155,7 +155,7 @@ class NumericalTests(unittest.TestCase):
         for op in plan.BLAS + plan.SOLVERS:
             with self.subTest(op=op):
                 n = 1 if op in ("dot", "norm") else 8
-                m = 13 if op in ("gram", "weighted", "risk", "lstsq", "gemv") else 8
+                m = 13 if op in ("gram", "weighted", "syrk_diag", "lstsq", "gemv") else 8
                 case = plan.Case(op, m, n, 1, 1, 1)
                 x, y = self.api.fixture(case)
                 got = self.api.numpy_kernel(case, x, y)()

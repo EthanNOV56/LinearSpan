@@ -4,27 +4,22 @@
 //! - `cargo run --release -p linearspan-bench` (or `--smoke`): quick smoke check (< 1s)
 //! - `cargo run --release -p linearspan-bench -- --oracles`: full NIST StRD, `faer 0.23` and AMD oracle suite
 //! - `cargo run --release -p linearspan-bench -- --scipy`: independent NumPy/SciPy oracles
-//! - `--bench-kkt`: KKT symbolic ordering timings and strict factor storage
 //! - `cargo run --release -p linearspan-bench -- --bench-small`: small-batch timings only
-//! - `cargo run --release -p linearspan-bench -- --bench`: full 6-regime `--release` benchmark suite
+//! - `cargo run --release -p linearspan-bench -- --bench`: full four-regime `--release` benchmark suite
 //! - `--bench-tsv` / `--bench-small-tsv`: validated timings with per-sample nanoseconds
 //! - `cargo run --release -p linearspan-bench -- --all`: run both `--oracles` and `--bench`
 
 #![forbid(unsafe_code)]
 
-mod alfa_bench;
-mod alfa_reference;
-mod arbor_bench;
-mod arbor_reference;
 mod batch_qr;
 mod bench;
 mod data;
 mod ecosystem;
 mod grid_reference;
 mod hp_reference;
-mod kkt;
 mod nist;
 mod oracles;
+mod ordering;
 mod qr_cases;
 mod scipy;
 mod sparse_bench;
@@ -61,12 +56,12 @@ fn run_smoke() -> Result<bool, String> {
 fn run_oracles() -> Result<bool, String> {
     let nist_reports = nist::run_nist_suite()?;
     let faer_reports = oracles::run_faer_oracle_suite()?;
-    let kkt_checked = kkt::verify()?;
+    let ordering_checked = ordering::verify()?;
     let nist_pass = nist_reports.iter().filter(|r| r.passed).count();
     let faer_pass = faer_reports.iter().filter(|r| r.passed).count();
     let all_ok = nist_pass == nist_reports.len() && faer_pass == faer_reports.len();
     println!(
-        "\nOracle Summary: NIST StRD {nist_pass}/{}, faer 0.23 differential {faer_pass}/{}, AMD 0.2.2 {kkt_checked} patterns -> {}",
+        "\nOracle Summary: NIST StRD {nist_pass}/{}, faer 0.23 differential {faer_pass}/{}, AMD 0.2.2 {ordering_checked} patterns -> {}",
         nist_reports.len(),
         faer_reports.len(),
         if all_ok { "ALL PASS" } else { "FAILED" }
@@ -81,16 +76,15 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench-kkt | --bench[-tsv] | --bench-small[-tsv] | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
-        "  --oracles           : Full 6-dataset NIST StRD + 13 faer 0.23 checks + AMD/KKT patterns"
+        "  --oracles           : Full 6-dataset NIST StRD + 13 faer 0.23 checks + AMD symbolic fill"
     );
     println!(
         "  --scipy             : Independent differential checks (python3 with NumPy and SciPy)"
     );
-    println!("  --bench-kkt           Compare order and strict symbolic counts against AMD 0.2.2");
     println!("  --bench-small       : Small-batch timing comparison vs faer 0.23");
     println!("  --bench             : Full timings with faer, AMD and native references");
     println!(
@@ -122,7 +116,6 @@ fn main() -> ExitCode {
         "--oracles" => run_oracles(),
         "--scipy" => scipy::run(),
         "--ecosystem-worker" => ecosystem::worker().map(|()| true),
-        "--bench-kkt" => kkt::benchmark().map(|()| true),
         "--bench-small" | "--bench-small-tsv" => {
             bench::run_suite(true, mode.ends_with("-tsv")).map(|()| true)
         }

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-BLAS = ("dot", "gemv", "gemm", "gram", "weighted", "risk")
+BLAS = ("dot", "gemv", "gemm", "gram", "weighted", "syrk_diag")
 SOLVERS = ("cholesky", "solve", "lstsq", "eigh", "svd")
 # Freeze the seeds of the original random designs when adding new operations.
 SEED_ORDER = BLAS + SOLVERS + ("norm", "cholrhs", "cholinverse",
@@ -19,7 +19,7 @@ NAMES = {
     "gemm": "GEMM",
     "gram": "Gram XtX",
     "weighted": "Gram XtWX",
-    "risk": "Risk diag + scaled BtB",
+    "syrk_diag": "SYRK diag + scaled BtB",
     "cholesky": "Cholesky",
     "solve": "LU factor+solve",
     "lstsq": "Least squares",
@@ -55,7 +55,7 @@ class Case:
             return f"Grid {self.rows}x{self.rows} {method} (owned)"
         if self.op == "lyapunov":
             return f"Discrete Lyapunov nilpotent n={self.rows} F (owned)"
-        order = "C" if self.op in ("gemv", "risk") else "F"
+        order = "C" if self.op in ("gemv", "syrk_diag") else "F"
         if self.op == "dot":
             return f"Dot n={self.rows}"
         if self.op == "norm":
@@ -119,7 +119,7 @@ def cases(threads):
             yield Case("gemm", n, n, threads, inner, 9 if n <= 256 else 5)
     for op in ("gram", "weighted"):
         yield Case(op, 50_000, 20, threads, 2, 7)
-    yield Case("risk", 252, 1000, threads, 1, 7)
+    yield Case("syrk_diag", 252, 1000, threads, 1, 7)
     for op in ("cholesky", "solve", "eigh", "svd"):
         for n in (32, 128, 256, 512, 1024):
             if threads == 1 or n >= 128:

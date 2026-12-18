@@ -62,7 +62,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 Ok(())
             })
         }
-        Op::Gemm | Op::Gram | Op::Weighted | Op::Risk => {
+        Op::Gemm | Op::Gram | Op::Weighted | Op::SyrkDiag => {
             let mut ws = Workspace::new();
             let mut out = if job.row_major_output() {
                 Mat::zeros_row_major(n, n)

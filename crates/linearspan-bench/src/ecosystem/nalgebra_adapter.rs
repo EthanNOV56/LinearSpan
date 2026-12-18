@@ -85,7 +85,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 Ok(())
             })
         }
-        Op::Gemm | Op::Gram | Op::Weighted | Op::Risk => {
+        Op::Gemm | Op::Gram | Op::Weighted | Op::SyrkDiag => {
             let mut out = DMatrix::zeros(n, n);
             let mut wx = if job.op == Op::Weighted {
                 DMatrix::zeros(m, n)
@@ -114,9 +114,13 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                         }
                     }
                     _ => {
-                        let scale = if job.op == Op::Risk { job.scale() } else { 1. };
+                        let scale = if job.op == Op::SyrkDiag {
+                            job.scale()
+                        } else {
+                            1.
+                        };
                         out.gemm(scale, &black_box(xt), &a, 0.);
-                        if job.op == Op::Risk {
+                        if job.op == Op::SyrkDiag {
                             for (j, &d) in black_box(&job.y).iter().enumerate() {
                                 out[(j, j)] += d;
                             }

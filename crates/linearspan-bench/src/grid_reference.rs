@@ -1,5 +1,4 @@
-//! Regime 4 proxies for the full symmetric, ordinary-scale grid only.
-//! Original benchmark code under the workspace license. No downstream code.
+//! Reference ordering and Jacobi-PCG for a full symmetric grid at ordinary scales.
 //! AMD 0.2.2 uses its default dense multiplier (10, threshold 500 for n=2500).
 //! The only production symbolic routine below is an untimed cross-check.
 

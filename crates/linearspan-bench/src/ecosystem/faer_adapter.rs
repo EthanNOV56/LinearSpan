@@ -74,7 +74,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 Ok(())
             })
         }
-        Op::Gram | Op::Weighted | Op::Risk => {
+        Op::Gram | Op::Weighted | Op::SyrkDiag => {
             let mut out = vec![0.; n * n];
             let mut wx = if job.op == Op::Weighted {
                 Mat::zeros(m, n)
@@ -99,7 +99,11 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 } else {
                     faer::MatMut::from_column_major_slice_mut(&mut out, n, n)
                 };
-                let scale = if job.op == Op::Risk { job.scale() } else { 1. };
+                let scale = if job.op == Op::SyrkDiag {
+                    job.scale()
+                } else {
+                    1.
+                };
                 triangular::matmul(
                     result.as_mut(),
                     BlockStructure::TriangularLower,
@@ -116,7 +120,7 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                         result[(j, i)] = result[(i, j)];
                     }
                 }
-                if job.op == Op::Risk {
+                if job.op == Op::SyrkDiag {
                     for (j, &d) in black_box(&job.y).iter().enumerate() {
                         result[(j, j)] += d;
                     }

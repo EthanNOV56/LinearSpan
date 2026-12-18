@@ -81,7 +81,7 @@ pub(crate) fn pair(
     ))
 }
 
-/// Single-sided diagnostics, including KKT storage and the original
+/// Single-sided diagnostics, including the original
 /// unpivoted QR observation on each unmodified design.
 pub(crate) fn measure(
     warmups: usize,

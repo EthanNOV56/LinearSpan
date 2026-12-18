@@ -1,12 +1,10 @@
-//! Six-regime `--release` benchmark suite comparing `linearspan` against `faer 0.23`, AMD and independent Rust references.
+//! Four-regime `--release` benchmark suite comparing `linearspan` against `faer 0.23`, AMD and independent Rust references.
 //!
 //! Regimes:
 //! 1. Small-batch Cholesky, `SmallQr`, GEMM/SYRK and SymEig
 //! 2. Tall-skinny & row-major native (`50,000x20` Gram/weighted-Gram/QR, `252x1000` row-major SYRK)
 //! 3. Medium-large dense (`N = 128, 256, 512, 1024`, both `Par::Seq` and `Par::Threads(4)`)
 //! 4. Sparse and banded HP filter, Takahashi traces and grid Laplacian
-//! 5. ArborSum layout conversion, widening dot and multi-output scoring
-//! 6. alfa.rs Newton, strategy Gram and weighted MGS
 
 #![allow(
     clippy::print_stdout,
@@ -52,8 +50,6 @@ pub(crate) enum Baseline {
     PentaLdl,
     GridPcg,
     Amd,
-    Arbor,
-    Alfa,
 }
 
 impl Baseline {
@@ -62,8 +58,6 @@ impl Baseline {
             Self::Faer => ("faer", "0.23.2"),
             Self::PentaLdl => ("penta-ldl-proxy", "1"),
             Self::GridPcg => ("jacobi-pcg-proxy", "1"),
-            Self::Alfa => ("alfa-proxy", "1"),
-            Self::Arbor => ("arbor-proxy", "1"),
             Self::Amd => ("amd+strict", "0.2.2"),
         }
     }
@@ -638,11 +632,11 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
             Some(syrk_rm_flops),
         );
 
-        // Risk covariance uses observations in rows. This output has
-        // one row per asset, unlike the observation Gram above.
+        // Also form the matrix of column inner products with an added
+        // diagonal. The row product above has a different output shape.
         let diag: Vec<_> = (0..r_k).map(|j| (1 + j % 23) as f64 * 1e-4).collect();
         let scale = 1.0 / (r_m - 1) as f64;
-        let mut risk = Mat::<f64>::zeros_row_major(r_k, r_k);
+        let mut shifted = Mat::<f64>::zeros_row_major(r_k, r_k);
         let mut other = vec![0.; r_k * r_k];
         let (left, right) = pair(
             2,
@@ -650,7 +644,7 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
             1,
             || {
                 blas::syrk_plus_diag_into(
-                    risk.as_mut(),
+                    shifted.as_mut(),
                     &diag,
                     scale,
                     a_rm.as_ref(),
@@ -658,7 +652,7 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
                     &mut ws,
                 )
                 .map_err(|e| e.to_string())?;
-                black_box(&risk);
+                black_box(&shifted);
                 Ok(())
             },
             || {
@@ -685,7 +679,7 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
             },
         )?;
         let reference = faer::MatRef::from_row_major_slice(&other, r_k, r_k);
-        timing_checks::product("diag + scale B^T B", risk.as_ref(), reference, true)?;
+        timing_checks::product("diag + scale B^T B", shifted.as_ref(), reference, true)?;
         for j in 0..r_k {
             for i in [j, (j + 37) % r_k] {
                 let sum = (0..r_m)
@@ -693,17 +687,17 @@ fn bench_regime_2_tall_skinny_and_row_major(mut table: Table) -> Result<(), Stri
                     .map(|k| a_rm[(k, i)] * a_rm[(k, j)])
                     .sum::<f64>();
                 let expected = scale * sum + if i == j { diag[j] } else { 0. };
-                for observed in [risk[(i, j)], reference[(i, j)]] {
+                for observed in [shifted[(i, j)], reference[(i, j)]] {
                     if !observed.is_finite()
                         || (observed - expected).abs() > 1e-13 * (1. + expected.abs())
                     {
-                        return Err(format!("risk covariance mismatch at ({i}, {j})"));
+                        return Err(format!("diagonal update mismatch at ({i}, {j})"));
                     }
                 }
             }
         }
         table.row(
-            &format!("Risk diag + scaled BtB 252x1000 row-major ({tag})"),
+            &format!("SYRK diag + scaled BtB 252x1000 row-major ({tag})"),
             left,
             right,
             Some((r_k * r_k * r_m) as f64),
@@ -927,7 +921,5 @@ pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
     }
     bench_regime_2_tall_skinny_and_row_major(Table { regime: 2, ..table })?;
     bench_regime_3_medium_large_dense(Table { regime: 3, ..table })?;
-    crate::sparse_bench::run(Table { regime: 4, ..table })?;
-    crate::arbor_bench::run(Table { regime: 5, ..table })?;
-    crate::alfa_bench::run(Table { regime: 6, ..table })
+    crate::sparse_bench::run(Table { regime: 4, ..table })
 }

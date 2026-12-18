@@ -1199,22 +1199,21 @@ mod tests {
     }
 
     #[test]
-    fn amd_block_arrow_kkt_pattern_bounds_fill_cleanly() {
-        // Portfolio optimization KKT block-arrow pattern:
-        // 120 primal variables (diagonal block) coupled to 12 global factor/budget constraints
-        // at the front (indices 0..12), so natural ordering would densify all 120 variables!
+    fn amd_block_arrow_reduces_clique_fill() {
+        // Symmetric block-arrow graph of a saddle-point system.
+        // Eliminating the 12 leading vertices first connects all 120 leaves.
         let n_global = 12_usize;
-        let n_assets = 120_usize;
-        let dim = n_global + n_assets;
+        let n_leaves = 120_usize;
+        let dim = n_global + n_leaves;
 
         let mut triplets = Vec::new();
         for i in 0..dim {
             triplets.push((i, i, 10.0));
         }
         for g in 0..n_global {
-            for a in 0..n_assets {
+            for a in 0..n_leaves {
                 let col = n_global + a;
-                // Dense factor rows (g < 8) + sector-sparse rows (g >= 8)
+                // Eight dense rows followed by four disjoint supports.
                 if g < 8 || (a % 4 == g - 8) {
                     triplets.push((g, col, 0.2));
                     triplets.push((col, g, 0.2));
@@ -1234,7 +1233,7 @@ mod tests {
         assert!(natural_lnz > 7_000, "natural_lnz={natural_lnz}");
         assert!(
             ord.estimated_lnz() < 1_500,
-            "KKT AMD fill too high: {}",
+            "Block-arrow fill too high: {}",
             ord.estimated_lnz()
         );
     }
@@ -1254,7 +1253,7 @@ mod tests {
                         lower_triplets.push((row, col, val));
                     }
                     if row <= col {
-                        // Upper + diagonal (matching alfa.rs KKT preflight convention).
+                        // Store the upper triangle and the full diagonal.
                         upper_triplets.push((row, col, val));
                     }
                 }

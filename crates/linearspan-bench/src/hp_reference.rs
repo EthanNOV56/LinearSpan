@@ -1,7 +1,6 @@
-//! penta-ldl-proxy-v1 (MIT OR Apache-2.0). Independent regime 4 reference
-//! for the StatOxide HP workload in release-readiness.md. No caller code
-//! or timings. Assumes ordinary HP scales, without pivot certification
-//! or equilibration. Both compact and padded lower bands are accepted.
+//! Independent pentadiagonal LDLᵀ for I + λ DᵀD, with D the second difference.
+//! Assumes ordinary scales without pivot certification or equilibration.
+//! Both compact and padded lower bands are accepted.
 
 type Bands<'a> = [&'a [f64]; 3];
 

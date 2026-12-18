@@ -1,10 +1,16 @@
-//! Small, hand-checkable public API examples for the release caller contracts.
+//! End-to-end checks of storage, arithmetic and solver interfaces exposed by the facade.
+#![forbid(unsafe_code)]
 
-use linearspan::{CsrStorage, Error, MatMut, MatRef, blas};
-use linearspan_core::ExactAccumulator;
+use linearspan::{CsrStorage, Error, ExactAccumulator, MatMut, MatRef, blas};
+use linearspan_blas as _;
+use linearspan_core as _;
+#[cfg(feature = "dense")]
+use linearspan_dense as _;
+#[cfg(feature = "sparse")]
+use linearspan_sparse as _;
 
 #[test]
-fn arborsum_widens_a_padded_column_tile_without_losing_missing_values() {
+fn widened_tiles_preserve_padding_signed_zero_and_nonfinite_entries() {
     let data = [99., 2., -0., f32::NAN, 99., f32::INFINITY, 3., -4., 99.];
     let tile = MatRef::from_col_major_slice(&data[1..], 4, 2)
         .unwrap()
@@ -24,16 +30,16 @@ fn arborsum_widens_a_padded_column_tile_without_losing_missing_values() {
     assert_eq!(&rows[7..], &[-4., 77.]);
     // The product would overflow if computed before widening.
     assert_eq!(
-        linearspan_blas::dot_f32(&[f32::MAX], &[2.]).unwrap(),
+        blas::dot_f32(&[f32::MAX], &[2.]).unwrap(),
         2. * f64::from(f32::MAX)
     );
 }
 
 #[test]
-fn arborsum_routes_missing_rows_before_multi_output_scoring() {
+fn csr_subviews_validate_only_active_values_and_multiply_strided_rhs() {
     let nan = f32::from_bits(0x7fc0_1234);
     let values = [9., 1., nan, f32::NEG_INFINITY, 2., -1., 3.];
-    let dataset = CsrStorage::new(
+    let storage = CsrStorage::new(
         5,
         3,
         &[10, 11, 14, 16, 16, 17],
@@ -41,10 +47,10 @@ fn arborsum_routes_missing_rows_before_multi_output_scoring() {
         &values,
     )
     .unwrap();
-    let batch = dataset.slice_rows(1..5).unwrap();
-    assert_eq!(batch.values()[1].to_bits(), nan.to_bits());
-    assert_eq!(batch.values()[2], f32::NEG_INFINITY);
-    let finite = batch.slice_rows(1..4).unwrap();
+    let rows = storage.slice_rows(1..5).unwrap();
+    assert_eq!(rows.values()[1].to_bits(), nan.to_bits());
+    assert_eq!(rows.values()[2], f32::NEG_INFINITY);
+    let finite = rows.slice_rows(1..4).unwrap();
     assert_eq!(finite.base_offset(), 14);
     assert!(std::ptr::eq(finite.values(), &values[4..]));
     assert_eq!(finite.row_entries(1), Some((&[][..], &[][..])));
@@ -53,7 +59,7 @@ fn arborsum_routes_missing_rows_before_multi_output_scoring() {
     {
         use linearspan::CsrView;
         assert!(matches!(
-            CsrView::try_from(batch),
+            CsrView::try_from(rows),
             Err(Error::NonFiniteInput { name, index: 1 }) if name == "values"
         ));
         let x = CsrView::try_from(finite).unwrap();
@@ -61,31 +67,31 @@ fn arborsum_routes_missing_rows_before_multi_output_scoring() {
         assert!(std::ptr::eq(x.indptr(), finite.indptr()));
         assert!(std::ptr::eq(x.indices(), finite.indices()));
         assert!(std::ptr::eq(x.values(), finite.values()));
-        let empty = CsrView::try_from(batch.slice_rows(0..0).unwrap()).unwrap();
+        let empty = CsrView::try_from(rows.slice_rows(0..0).unwrap()).unwrap();
         assert_eq!((empty.nrows(), empty.ncols(), empty.nnz()), (0, 3, 0));
         assert_eq!(x.get_or_zero(0, 1), 0.);
-        let mut scores = [f64::NAN; 6];
-        linearspan_sparse::spmm_csr_into(x, &[1., 2., 3., 4., 5., 6.], 2, &mut scores).unwrap();
-        assert_eq!(scores, [-3., -2., 0., 0., 9., 12.]);
+        let mut product = [f64::NAN; 6];
+        linearspan::sparse::spmm_csr_into(x, &[1., 2., 3., 4., 5., 6.], 2, &mut product).unwrap();
+        assert_eq!(product, [-3., -2., 0., 0., 9., 12.]);
 
-        let weights = MatRef::from_col_major_slice(&[1., 3., 5., 2., 4., 6.], 3, 2).unwrap();
+        let rhs = MatRef::from_col_major_slice(&[1., 3., 5., 2., 4., 6.], 3, 2).unwrap();
         let mut padded = [77.; 9];
         let out = MatMut::from_strided_slice_mut(&mut padded, 3, 2, 3, 1).unwrap();
-        linearspan::sparse::spmm_csr_view_into(x, weights, out).unwrap();
+        linearspan::sparse::spmm_csr_view_into(x, rhs, out).unwrap();
         assert_eq!(padded, [-3., -2., 77., 0., 0., 77., 9., 12., 77.]);
     }
 }
 
 #[test]
-fn statoxide_group_totals_survive_cancellation_and_failed_updates() {
+fn exact_accumulator_rejects_nonfinite_slices_atomically() {
     let tiny = f64::from_bits(1);
     let mut sum = ExactAccumulator::new();
-    for (group, expected) in [
+    for (terms, expected) in [
         ([f64::MAX, tiny, -f64::MAX], tiny),
         ([1e100, -3., -1e100], -3.),
     ] {
         sum.reset();
-        sum.add_slice(&group).unwrap();
+        sum.add_slice(&terms).unwrap();
         assert!(matches!(
             sum.add_slice(&[7., f64::INFINITY, f64::NAN]),
             Err(Error::NonFiniteInput { index: 1, .. })
@@ -97,11 +103,10 @@ fn statoxide_group_totals_survive_cancellation_and_failed_updates() {
 #[cfg(feature = "dense")]
 mod dense {
     use super::{Error, MatMut, MatRef, blas};
-    use linearspan::{Cholesky, ColMut, ColRef, Mat, Par, SymEig, Workspace};
-    use linearspan_dense::ColPivQr;
+    use linearspan::{Cholesky, ColPivQr, ColRef, Mat, Par, SymEig, Workspace};
 
     #[test]
-    fn statoxide_equilibrated_regression_reports_original_units_and_leverage() {
+    fn equilibrated_qr_restores_units_and_projector_diagonal() {
         // Orthogonal columns 1 and 2^20 * (-1, 0, 1). The residual
         // (1, -2, 1) is orthogonal to both columns.
         let scale = 1_048_576.;
@@ -126,48 +131,22 @@ mod dense {
     }
 
     #[test]
-    fn alfa_covariance_projection_and_risk_budget_newton_step() {
+    fn diagonal_shift_moves_one_gram_eigenvalue_below_zero() {
+        // A rank-one Gram has eigenvectors (1, 1) and (1, -1).
+        // A negative diagonal shift makes the second mode indefinite.
         let mut ws = Workspace::new();
-        let mut data = [0.; 4];
-        let mut covariance = MatMut::from_row_major_slice_mut(&mut data, 2, 2).unwrap();
-        let loadings = MatRef::from_row_major_slice(&[1., 1.], 1, 2).unwrap();
-        blas::syrk_plus_diag_into(
-            covariance.reborrow_mut(),
-            &[1., 1.],
-            2.,
-            loadings,
-            Par::Seq,
-            &mut ws,
-        )
-        .unwrap();
-        let sigma = covariance.as_ref();
-        assert_eq!(sigma.as_storage_slice(), &[3., 2., 2., 3.]);
-        assert_eq!(blas::quad_form(&[1., -1.], sigma).unwrap(), 2.);
-        let mut hessian = SymEig::nearest_psd(sigma, 0.).unwrap();
-        // At x=(1,1), budgets (1,2), the Hessian is Sigma + diag(1,2)
-        // and the negative gradient is budgets - Sigma x = (-4,-3).
-        hessian[(0, 0)] += 1.;
-        hessian[(1, 1)] += 2.;
-        Cholesky::factor_in_place(hessian.as_mut(), Par::Seq, &mut ws).unwrap();
-        let mut step = [0.; 2];
-        Cholesky::solve_with_factor_into(
-            hessian.as_ref(),
-            ColRef::from_slice(&[-4., -3.]),
-            ColMut::from_slice_mut(&mut step),
-        )
-        .unwrap();
-        assert!((step[0] + 7. / 8.).abs() < 1e-12);
-        assert!((step[1] + 1. / 4.).abs() < 1e-12);
-
-        // Shift Sigma by -2I. Clipping eigenvalues (-1,3) leaves
-        // 3 times the projector onto the span of (1,1).
-        covariance[(0, 0)] -= 2.;
-        covariance[(1, 1)] -= 2.;
+        let mut data = [f64::NAN; 4];
+        let mut a = MatMut::from_row_major_slice_mut(&mut data, 2, 2).unwrap();
+        let x = MatRef::from_row_major_slice(&[1., 1.], 1, 2).unwrap();
+        blas::syrk_plus_diag_into(a.reborrow_mut(), &[-1., -1.], 2., x, Par::Seq, &mut ws).unwrap();
+        let a = a.as_ref();
+        assert_eq!(a.as_storage_slice(), &[1., 2., 2., 1.]);
+        assert_eq!(blas::quad_form(&[1., -1.], a).unwrap(), -2.);
         assert!(matches!(
-            Cholesky::factor(covariance.as_ref()),
+            Cholesky::factor(a),
             Err(Error::NotPositiveDefinite { .. })
         ));
-        let projected = SymEig::nearest_psd(covariance.as_ref(), 0.).unwrap();
+        let projected = SymEig::nearest_psd(a, 0.).unwrap();
         assert_eq!(projected[(0, 1)].to_bits(), projected[(1, 0)].to_bits());
         for value in projected.as_ref().as_storage_slice() {
             assert!((value - 1.5).abs() < 1e-12);

@@ -89,12 +89,12 @@ def fixture(case):
         x[:n].flat[::n + 1] += n + 1
     if op == "gemm":
         y = np.asfortranarray(rng.uniform(-1., 1., size=(n, n)))
-    elif op == "risk":
+    elif op == "syrk_diag":
         y = rng.uniform(0.0001, 0.0023, n)
     else:
         count = {"gemv": n, "dot": m, "weighted": m, "solve": m, "lstsq": m}.get(op, 0)
         y = rng.uniform(-1., 1., count)
-    order = "C" if op in ("gemv", "risk") else "F"
+    order = "C" if op in ("gemv", "syrk_diag") else "F"
     return np.asarray(x, order=order), y
 
 
@@ -110,7 +110,7 @@ def numpy_kernel(case, x, y):
         v = np.empty(case.rows)
         return lambda: np.matmul(x, y, out=v)
     if op in BLAS:
-        out = np.empty((n, n), order="C" if op == "risk" else "F")
+        out = np.empty((n, n), order="C" if op == "syrk_diag" else "F")
         if op == "gemm":
             return lambda: np.matmul(x, y, out=out)
         xt = x.T
@@ -142,13 +142,13 @@ def numpy_kernel(case, x, y):
         scale = 1. / (case.rows - 1)
         diagonal = np.diag_indices(n)
 
-        def risk():
+        def syrk_diag():
             np.matmul(xt, x, out=out)
             np.multiply(out, scale, out=out)
             out[diagonal] += y
             return out
 
-        return risk
+        return syrk_diag
     if op == "cholesky":
         return lambda: np.linalg.cholesky(x)
     if op == "solve":
@@ -260,7 +260,7 @@ def check(case, x, y, result):
     elif op == "gemv":
         reference = np.einsum("ij,j->i", x, y, optimize=False)
         error = relative(result, reference)
-    elif op in ("gemm", "gram", "weighted", "risk"):
+    elif op in ("gemm", "gram", "weighted", "syrk_diag"):
         if op == "gemm":
             reference = x @ y
         else:
@@ -268,7 +268,7 @@ def check(case, x, y, result):
                 raise ValueError(f"{case.name} is not bitwise symmetric")
             right = x * y[:, None] if op == "weighted" else x
             reference = x.T @ right
-            if op == "risk":
+            if op == "syrk_diag":
                 reference /= (case.rows-1)
                 reference.flat[::n+1] += y
         error = relative(result, reference)
@@ -276,9 +276,9 @@ def check(case, x, y, result):
         # both corners. NumPy itself is one of the competitors.
         for i, j in {(0, 0), (n-1, n-1), (0, n-1), (min(15, n-1), min(17, n-1))}:
             products = x[i] * y[:, j] if op == "gemm" else x[:, i] * right[:, j]
-            scale = 1. / (case.rows-1) if op == "risk" else 1.
+            scale = 1. / (case.rows-1) if op == "syrk_diag" else 1.
             s = scale * math.fsum(products)
-            if op == "risk" and i == j:
+            if op == "syrk_diag" and i == j:
                 s += y[i]
             error = max(error, abs(result[i, j]-s) / (1. + scale*math.fsum(np.abs(products))))
     elif op == "cholrhs":
