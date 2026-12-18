@@ -22,7 +22,7 @@
 //!    - Elimination tree (`etree`) via virtual path compression.
 //!    - Iterative topological DFS postordering (`postorder_etree`) preserving exact
 //!      fill-in while making every elimination subtree contiguous.
-//!    - Exact column nonzero counts (`col_counts`, including the diagonal) in
+//!    - Exact column nonzero counts (`col_counts`, excluding the diagonal) in
 //!      almost-linear $O(n + \text{nnz}(A) \, \alpha(n))$ time without materializing $L$.
 
 use linearspan_core::{Error, Result};
@@ -152,6 +152,60 @@ pub fn amd_order_csc(a: CscView<'_, f64>) -> Result<AmdOrder> {
     amd_order(a.nrows(), a.col_ptr(), a.row_idx())
 }
 
+/// Count exact symbolic strict-lower entries of L for a fixed elimination order.
+///
+/// `perm[k]` is the original variable eliminated at step `k`. As in [`amd_order`],
+/// either triangle contributes edges, duplicates count once and diagonals are ignored.
+/// For QDLDL admission in `alfars-book/src/controls.rs` (`docs/developer/specifications/sparse.md` §1.4), supply
+/// the solver's actual KKT pattern and permutation. Other orders can have more fill.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] for inconsistent CSC or permutation lengths,
+/// [`Error::InvalidInput`] for invalid CSC offsets, dimension overflow, out-of-range
+/// indices or repeated permutation entries, and [`Error::NumericalInstability`] for
+/// invalid or overflowing symbolic counts.
+pub fn strict_lnz_for_order(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    perm: &[usize],
+) -> Result<usize> {
+    validate_csc_pattern(n, col_ptr, row_idx)?;
+    let mut inv = inverse_order(n, perm)?;
+    let (ptr, rows, _) = upper_pattern(n, col_ptr, row_idx, PatternMode::SymmetrizeBoth);
+    let (_, counts) = postordered_counts(&ptr, &rows, &mut inv)?;
+    counts.into_iter().try_fold(0, add_count)
+}
+
+fn inverse_order(n: usize, perm: &[usize]) -> Result<Vec<usize>> {
+    if perm.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "elimination order length".to_owned(),
+            expected: n,
+            actual: perm.len(),
+        });
+    }
+    let mut inv = vec![NONE; n];
+    for (k, &orig) in perm.iter().enumerate() {
+        if orig >= n || inv[orig] != NONE {
+            return Err(Error::InvalidInput {
+                detail: format!("out-of-range or repeated index perm[{k}] = {orig} for n={n}"),
+            });
+        }
+        inv[orig] = k;
+    }
+    Ok(inv)
+}
+
+fn add_count(total: usize, count: usize) -> Result<usize> {
+    total
+        .checked_add(count)
+        .ok_or_else(|| Error::NumericalInstability {
+            detail: "symbolic factor nnz(L) overflowed usize".to_owned(),
+        })
+}
+
 /// Run full AMD ordering, elimination tree construction, DFS postordering, and exact
 /// column-count symbolic analysis using the specified [`PatternMode`].
 pub(crate) fn symbolic_analysis(
@@ -162,42 +216,47 @@ pub(crate) fn symbolic_analysis(
 ) -> Result<SymbolicCholesky> {
     validate_csc_pattern(n, col_ptr, row_idx)?;
 
-    if n == 0 {
-        return Ok(SymbolicCholesky {
-            perm: Vec::new(),
-            inv_perm: Vec::new(),
-            parent: Vec::new(),
-            l_col_ptr: vec![0],
-        });
+    let (ptr, rows, degrees) = upper_pattern(n, col_ptr, row_idx, mode);
+    let (adj_ptr, adj_idx) = symmetric_adjacency(&ptr, &rows, &degrees);
+    let mut perm = run_amd_quotient_graph(n, &adj_ptr, &adj_idx);
+    let mut inv_perm = inverse_order(n, &perm)?;
+    let (parent, counts) = postordered_counts(&ptr, &rows, &mut inv_perm)?;
+    for (orig, &k) in inv_perm.iter().enumerate() {
+        perm[k] = orig;
     }
 
-    // Build deduplicated, sorted strict-upper CSC `U` (col `v` holds `u < v` in increasing order)
-    // and symmetric adjacency `G = U + U^T` in O(n + nnz) time.
-    let (u_col_ptr, u_row_idx, adj_ptr, adj_idx) = build_symmetric_graph(n, col_ptr, row_idx, mode);
-
-    // 1. Quotient-graph AMD ordering on symmetric graph `G`.
-    let raw_perm = run_amd_quotient_graph(n, &adj_ptr, &adj_idx);
-    let mut raw_inv_perm = vec![0_usize; n];
-    for (k, &orig) in raw_perm.iter().enumerate() {
-        raw_inv_perm[orig] = k;
+    let mut l_col_ptr = Vec::with_capacity(n + 1);
+    let mut total = 0;
+    l_col_ptr.push(total);
+    for count in counts {
+        total = add_count(total, count + 1)?;
+        l_col_ptr.push(total);
     }
+    Ok(SymbolicCholesky {
+        perm,
+        inv_perm,
+        parent,
+        l_col_ptr,
+    })
+}
 
-    // 2. Permute undirected edges of `U` into strict-upper CSC of `P_raw A P_raw^T`
-    //    and compute its exact elimination tree.
-    let (raw_upper_ptr, raw_upper_idx) =
-        permute_edges_triangle(n, &u_col_ptr, &u_row_idx, &raw_inv_perm, true);
-    let raw_parent = etree(n, &raw_upper_ptr, &raw_upper_idx);
-
-    // 3. Postorder the elimination tree for contiguous subtree numbering and cache locality.
+/// A DFS postorder only reorders independent subtrees, preserving total fill.
+/// Compose it into the inverse order and return the relabeled tree and strict counts.
+fn postordered_counts(
+    u_col_ptr: &[usize],
+    u_row_idx: &[usize],
+    inv_perm: &mut [usize],
+) -> Result<(Vec<usize>, Vec<usize>)> {
+    let n = inv_perm.len();
+    let (ptr, rows) = permute_edges_triangle(n, u_col_ptr, u_row_idx, inv_perm, true);
+    let raw_parent = etree(n, &ptr, &rows);
     let post = postorder_etree(&raw_parent);
     let mut inv_post = vec![0_usize; n];
-    let mut perm = vec![0_usize; n];
-    let mut inv_perm = vec![0_usize; n];
     for (new_k, &raw_u) in post.iter().enumerate() {
         inv_post[raw_u] = new_k;
-        let orig = raw_perm[raw_u];
-        perm[new_k] = orig;
-        inv_perm[orig] = new_k;
+    }
+    for k in inv_perm.iter_mut() {
+        *k = inv_post[*k];
     }
 
     // Relabel elimination tree under topological postordering `post`.
@@ -208,29 +267,9 @@ pub(crate) fn symbolic_analysis(
         }
     }
 
-    // 4. Build strict-lower CSC of `P A P^T` and compute exact Gilbert-Ng-Peyton column counts.
-    let (lower_ptr, lower_idx) =
-        permute_edges_triangle(n, &u_col_ptr, &u_row_idx, &inv_perm, false);
-    let counts = col_counts(n, &lower_ptr, &lower_idx, &parent);
-
-    let mut l_col_ptr = Vec::with_capacity(n + 1);
-    l_col_ptr.push(0_usize);
-    let mut running = 0_usize;
-    for &c in &counts {
-        running = running
-            .checked_add(c)
-            .ok_or_else(|| Error::NumericalInstability {
-                detail: "symbolic Cholesky factor nnz(L) overflowed usize".to_owned(),
-            })?;
-        l_col_ptr.push(running);
-    }
-
-    Ok(SymbolicCholesky {
-        perm,
-        inv_perm,
-        parent,
-        l_col_ptr,
-    })
+    let (ptr, rows) = permute_edges_triangle(n, u_col_ptr, u_row_idx, inv_perm, false);
+    let counts = col_counts(n, &ptr, &rows, &parent)?;
+    Ok((parent, counts))
 }
 
 /// Validate structural CSC pattern invariants (`col_ptr` length/monotonicity and `row_idx` bounds).
@@ -284,19 +323,19 @@ fn validate_csc_pattern(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> Resul
     Ok(())
 }
 
-/// Build deduplicated, sorted strict-upper CSC `(u_col_ptr, u_row_idx)` and full symmetric
-/// off-diagonal adjacency `(adj_ptr, adj_idx)` in strictly $O(n + \text{nnz})$ time.
+/// Build deduplicated, sorted strict-upper CSC `(u_col_ptr, u_row_idx)` and vertex
+/// degrees in strictly $O(n + \text{nnz})$ time.
 ///
 /// Because canonical pairs `(u, v) = (min(r, c), max(r, c))` are bucketed by `u` and scanned
 /// in increasing order `u = 0..n`, every column `v` of `U` receives unique `u < v` in strictly
 /// increasing order regardless of whether the input was lower-only, upper-only, full symmetric,
 /// unsorted, or contained duplicate entries.
-fn build_symmetric_graph(
+fn upper_pattern(
     n: usize,
     col_ptr: &[usize],
     row_idx: &[usize],
     mode: PatternMode,
-) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     // Pass 1: Bucket raw canonical pairs (u < v) by `u`.
     let mut bucket_counts = vec![0_usize; n];
     for col in 0..n {
@@ -370,6 +409,15 @@ fn build_symmetric_graph(
         }
     }
 
+    (u_col_ptr, u_row_idx, deg)
+}
+
+fn symmetric_adjacency(
+    u_col_ptr: &[usize],
+    u_row_idx: &[usize],
+    deg: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let n = deg.len();
     // Pass 3: Materialize sorted symmetric adjacency `G = U + U^T` from sorted `U`.
     let mut adj_ptr = vec![0_usize; n + 1];
     for i in 0..n {
@@ -394,7 +442,7 @@ fn build_symmetric_graph(
         }
     }
 
-    (u_col_ptr, u_row_idx, adj_ptr, adj_idx)
+    (adj_ptr, adj_idx)
 }
 
 /// Permute undirected edges stored in strict-upper CSC `(u_col_ptr, u_row_idx)` into either
@@ -513,21 +561,17 @@ pub(crate) fn postorder_etree(parent: &[usize]) -> Vec<usize> {
     post
 }
 
-/// Compute exact symbolic Cholesky column nonzero counts (including the diagonal) for a
+/// Compute exact symbolic Cholesky column nonzero counts (excluding the diagonal) for a
 /// postordered symmetric $n \times n$ matrix given its strict-lower CSC pattern
 /// (`lower_row_idx` in column `j` contains unique `i > j`) and postordered `parent`.
 ///
 /// Implements Gilbert–Ng–Peyton (1994) / Davis CSparse `cs_counts` (Davis 2006 §4.6).
-pub(crate) fn col_counts(
+fn col_counts(
     n: usize,
     lower_col_ptr: &[usize],
     lower_row_idx: &[usize],
     parent: &[usize],
-) -> Vec<usize> {
-    if n == 0 {
-        return Vec::new();
-    }
-
+) -> Result<Vec<usize>> {
     // Smallest descendant `first[j]` in postordered elimination tree `T`:
     // subtree(j) occupies the contiguous interval `[first[j]..=j]`.
     let mut first = vec![NONE; n];
@@ -578,10 +622,13 @@ pub(crate) fn col_counts(
         }
     }
 
-    // `delta[j]` is the exact strict-lower nonzero count in column `j`; add 1 for diagonal.
     delta
         .into_iter()
-        .map(|off_diag| (1 + off_diag).max(1) as usize)
+        .map(|count| {
+            usize::try_from(count).map_err(|_| Error::NumericalInstability {
+                detail: "negative symbolic factor column count".to_owned(),
+            })
+        })
         .collect()
 }
 
@@ -1215,10 +1262,7 @@ fn run_amd_quotient_graph(n: usize, adj_ptr: &[usize], adj_idx: &[usize]) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AmdOrder, PatternMode, amd_order, amd_order_csc, build_symmetric_graph, col_counts, etree,
-        permute_edges_triangle, postorder_etree,
-    };
+    use super::{AmdOrder, amd_order, amd_order_csc, strict_lnz_for_order};
     use crate::csc::CscMat;
     use linearspan_core::Error;
 
@@ -1234,36 +1278,6 @@ mod tests {
             seen[orig] = true;
             assert_eq!(order.inv_perm()[orig], k);
         }
-    }
-
-    /// Compute exact symbolic `nnz(L)` (including diagonal) for an arbitrary given permutation `perm`.
-    fn exact_lnz_for_perm(n: usize, col_ptr: &[usize], row_idx: &[usize], perm: &[usize]) -> usize {
-        if n == 0 {
-            return 0;
-        }
-        let (u_ptr, u_idx, _, _) =
-            build_symmetric_graph(n, col_ptr, row_idx, PatternMode::SymmetrizeBoth);
-        let mut inv_perm = vec![0_usize; n];
-        for (k, &orig) in perm.iter().enumerate() {
-            inv_perm[orig] = k;
-        }
-        let (up_ptr, up_idx) = permute_edges_triangle(n, &u_ptr, &u_idx, &inv_perm, true);
-        let raw_parent = etree(n, &up_ptr, &up_idx);
-        let post = postorder_etree(&raw_parent);
-        let mut inv_post = vec![0_usize; n];
-        let mut composed_inv = vec![0_usize; n];
-        for (new_k, &raw_u) in post.iter().enumerate() {
-            inv_post[raw_u] = new_k;
-            composed_inv[perm[raw_u]] = new_k;
-        }
-        let mut parent = vec![super::NONE; n];
-        for (raw_u, &raw_p) in raw_parent.iter().enumerate() {
-            if raw_p != super::NONE {
-                parent[inv_post[raw_u]] = inv_post[raw_p];
-            }
-        }
-        let (lo_ptr, lo_idx) = permute_edges_triangle(n, &u_ptr, &u_idx, &composed_inv, false);
-        col_counts(n, &lo_ptr, &lo_idx, &parent).into_iter().sum()
     }
 
     /// Build 2D `gx x gy` 5-point Dirichlet grid Laplacian CSC (full symmetric).
@@ -1335,7 +1349,8 @@ mod tests {
             assert_valid_permutation(&ord, n);
 
             let natural: Vec<usize> = (0..n).collect();
-            let natural_lnz = exact_lnz_for_perm(n, mat.col_ptr(), mat.row_idx(), &natural);
+            let natural_lnz =
+                n + strict_lnz_for_order(n, mat.col_ptr(), mat.row_idx(), &natural).unwrap();
 
             assert!(
                 ord.estimated_lnz() < natural_lnz,
@@ -1388,7 +1403,8 @@ mod tests {
             }
 
             let natural: Vec<usize> = (0..n).collect();
-            let natural_lnz = exact_lnz_for_perm(n, mat.col_ptr(), mat.row_idx(), &natural);
+            let natural_lnz =
+                n + strict_lnz_for_order(n, mat.col_ptr(), mat.row_idx(), &natural).unwrap();
             assert_eq!(natural_lnz, n * (n + 1) / 2);
         }
     }
@@ -1421,7 +1437,8 @@ mod tests {
         assert_valid_permutation(&ord, dim);
 
         let natural: Vec<usize> = (0..dim).collect();
-        let natural_lnz = exact_lnz_for_perm(dim, mat.col_ptr(), mat.row_idx(), &natural);
+        let natural_lnz =
+            dim + strict_lnz_for_order(dim, mat.col_ptr(), mat.row_idx(), &natural).unwrap();
 
         // Natural ordering creates a dense 120x120 clique (> 7,000 nonzeros),
         // whereas AMD orders the 120 diagonal variables before the coupling constraints (< 1,500 nonzeros).
@@ -1464,6 +1481,14 @@ mod tests {
 
         assert_eq!(ord_full, ord_lower);
         assert_eq!(ord_full, ord_upper);
+    }
+
+    #[test]
+    fn symbolic_count_overflow_fails_closed() {
+        assert!(matches!(
+            super::add_count(usize::MAX, 1),
+            Err(Error::NumericalInstability { .. })
+        ));
     }
 
     #[test]

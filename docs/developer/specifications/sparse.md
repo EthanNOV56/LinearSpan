@@ -32,6 +32,12 @@
   entries **including the diagonal** for the returned permutation. Public
   `amd_order` symmetrizes the supplied pattern. `SparseCholesky` derives its
   pattern from the lower triangle. Compare counts on equivalent graphs.
+- `strict_lnz_for_order(n, col_ptr, row_idx, perm)` counts the strict triangle
+  for a specified permutation, where `perm[k]` is the original vertex
+  eliminated at step `k`. It validates the bijection and the CSC pattern.
+  Run `just bench --bench-kkt` to compare with AMD 0.2.2 using a dense
+  threshold multiplier of 1.5. [The fixtures](../../../crates/linearspan-bench/src/kkt.rs)
+  simulate fill explicitly and report strict CSC payload bytes.
 - **KKT memory admission in `alfars-book/src/controls.rs`.** A count for one
   permutation cannot bound fill for a different permutation. Before using
   this API for admission, reproduce the ordering actually used by Clarabel

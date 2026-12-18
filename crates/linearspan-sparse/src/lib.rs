@@ -23,7 +23,7 @@ mod equilibration;
 pub mod pcg;
 pub mod spmv;
 
-pub use amd::{AmdOrder, amd_order, amd_order_csc};
+pub use amd::{AmdOrder, amd_order, amd_order_csc, strict_lnz_for_order};
 pub use banded::{
     BandedCholesky, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
     solve_banded_spd,

@@ -78,4 +78,27 @@ a dense `MatRef<f64>` into a `MatMut<f64>`. Both dense views can use
 independent strides and padding. Use `spmm_csr_into` for packed row-major
 slices. Both calls validate input values before writing output.
 
+## Count fill for a given ordering
+
+The number of entries in a triangular factor depends on the elimination
+order. Use `strict_lnz_for_order` with the actual solver permutation. Store
+the original vertex eliminated at step `k` in `perm[k]`. For a star with
+three leaves, eliminating the center first joins every pair of leaves.
+
+```rust
+use linearspan_sparse::strict_lnz_for_order;
+
+fn main() -> linearspan_core::Result<()> {
+    let ptr = [0, 0, 1, 2, 3];
+    let rows = [0, 0, 0];
+    assert_eq!(strict_lnz_for_order(4, &ptr, &rows, &[0, 1, 2, 3])?, 6);
+    assert_eq!(strict_lnz_for_order(4, &ptr, &rows, &[1, 2, 3, 0])?, 3);
+    Ok(())
+}
+```
+
+For LinearSpan's own `amd_order`, `estimated_lnz()` includes the diagonal,
+so subtract the dimension for a strict count. Solver memory also includes
+the matrix, indices, permutations, work buffers and any separate diagonal.
+
 Licensed under MIT or Apache-2.0.

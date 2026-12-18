@@ -1,8 +1,8 @@
 //! Check AMD's symbolic count by eliminating vertices directly in the original graph.
 
 use linearspan_blas as _;
-use linearspan_core as _;
-use linearspan_sparse::{CscView, amd_order, amd_order_csc};
+use linearspan_core::Error;
+use linearspan_sparse::{CscView, amd_order, amd_order_csc, strict_lnz_for_order};
 
 type Graph = Vec<Vec<bool>>;
 
@@ -46,6 +46,7 @@ fn elimination_lnz(mut adj: Graph, perm: &[usize]) -> usize {
 )]
 fn check(label: &str, adj: Graph) {
     let n = adj.len();
+    let natural: Vec<_> = (0..n).collect();
     let mut first = None;
     for storage in ["lower", "upper", "full"] {
         let mut ptr = vec![0];
@@ -87,6 +88,13 @@ fn check(label: &str, adj: Graph) {
             elimination_lnz(adj.clone(), perm),
             "{label} {storage} perm={perm:?}"
         );
+        for order in [perm, natural.as_slice(), order.inv_perm()] {
+            assert_eq!(
+                strict_lnz_for_order(n, &ptr, &rows, order).expect("valid order"),
+                elimination_lnz(adj.clone(), order) - n,
+                "{label} {storage} order={order:?}"
+            );
+        }
         if let Some(previous) = &first {
             assert_eq!(previous, &order, "{label} lower vs {storage}");
         } else {
@@ -138,4 +146,44 @@ fn structured_patterns() {
             }
         }),
     );
+}
+
+#[test]
+fn directed_duplicates_and_inverse_order() {
+    // Star edges 0-1 and 0-3 appear below the diagonal, 0-2 and 0-4
+    // above, 0-5 on both sides. Include unsorted repeats and diagonals.
+    let ptr = [0, 5, 5, 7, 7, 8, 10];
+    let rows = [5, 3, 1, 0, 3, 0, 0, 0, 5, 0];
+    let star = graph(6, |i, _| i == 0);
+    let perm = [1, 2, 3, 4, 5, 0];
+    let inverse = [5, 0, 1, 2, 3, 4];
+    for (order, expected) in [(perm, 5), (inverse, 11), ([0, 1, 2, 3, 4, 5], 15)] {
+        assert_eq!(elimination_lnz(star.clone(), &order) - 6, expected);
+        assert_eq!(
+            strict_lnz_for_order(6, &ptr, &rows, &order).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn fixed_order_rejects_malformed_inputs() {
+    for result in [
+        strict_lnz_for_order(2, &[0, 0, 0], &[], &[0]),
+        strict_lnz_for_order(0, &[0], &[], &[0]),
+        strict_lnz_for_order(2, &[0, 0], &[], &[0, 1]),
+        strict_lnz_for_order(2, &[0, 0, 1], &[], &[0, 1]),
+    ] {
+        assert!(matches!(result, Err(Error::DimensionMismatch { .. })));
+    }
+    for result in [
+        strict_lnz_for_order(2, &[0, 0, 0], &[], &[1, 1]),
+        strict_lnz_for_order(2, &[0, 0, 0], &[], &[0, 2]),
+        strict_lnz_for_order(2, &[0, 1, 0], &[], &[0, 1]),
+        strict_lnz_for_order(2, &[1, 1, 1], &[0], &[0, 1]),
+        strict_lnz_for_order(2, &[0, 1, 1], &[2], &[0, 1]),
+        strict_lnz_for_order(usize::MAX, &[], &[], &[]),
+    ] {
+        assert!(matches!(result, Err(Error::InvalidInput { .. })));
+    }
 }
