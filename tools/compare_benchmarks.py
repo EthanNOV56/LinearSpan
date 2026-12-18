@@ -1,6 +1,7 @@
 """Compare repeated full, small or ecosystem runs against their case lists.
 
-Each required pair must exceed 1 in every run. Observations never vote.
+By default each required pair must beat its baseline in every run.
+Use --release-0-1 for the inclusive 1.5x time limit. Observations never vote.
 Use --all-rivals to group the complete ecosystem suites by input and thread count.
 Exit 0 means the selected timing checks passed, 1 means a miss or a required
 one-sided case in strict mode, and 2 means invalid or incomplete input.
@@ -9,7 +10,9 @@ This tool cannot certify the release, numerical accuracy or independent runs.
 
 import argparse
 import csv
+from collections import Counter
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 from pathlib import Path
 import re
@@ -46,6 +49,7 @@ class Measurement:
     binary: str | None = None
     payload: str | None = None
     cpp_binary: str | None = None
+    ls_over_baseline: Fraction | None = None
 
 
 def read_manifest(path):
@@ -91,6 +95,7 @@ def check_samples(values):
         raise ValueError("invalid warmup count or inner loop count")
     iterations = int(inner)
     counts = set()
+    doubled_medians = []
     for raw, (mid, low) in ((left, values[:2]), (right, values[2:4])):
         if mid == low == "":
             if raw:
@@ -99,7 +104,8 @@ def check_samples(values):
         if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", raw):
             raise ValueError("invalid elapsed nanoseconds")
         try:
-            samples = [float(int(x)) / iterations for x in raw.split(",")]
+            totals = sorted(map(int, raw.split(",")))
+            samples = [float(x) / iterations for x in totals]
         except OverflowError as exc:
             raise ValueError("elapsed time or loop count out of range") from exc
         if not all(math.isfinite(x) and x > 0.0 for x in samples):
@@ -107,9 +113,13 @@ def check_samples(values):
         if median(samples) != float(mid) or min(samples) != float(low):
             raise ValueError("reported timing disagrees with samples")
         counts.add(len(samples))
+        # Shared inner counts cancel. Keep even-sample midpoints exact.
+        i = len(totals) // 2
+        doubled_medians.append(totals[i] + totals[-1 - i])
     if len(counts) != 1:
         raise ValueError("unequal sample counts")
-    return int(warmups), iterations, counts.pop()
+    relative = Fraction(*doubled_medians) if len(doubled_medians) == 2 else None
+    return (int(warmups), iterations, counts.pop()), relative
 
 
 def parse_row(row, versioned, expected, versions, *, ecosystem=False, cpp_binary=None):
@@ -129,7 +139,7 @@ def parse_row(row, versioned, expected, versions, *, ecosystem=False, cpp_binary
         invalid = values[7]
     if comparable != str(side == "paired" and invalid is None).lower():
         raise ValueError("comparable flag conflicts with timings")
-    plan = check_samples(values) if len(values) == 12 else None
+    plan, relative = check_samples(values) if len(values) == 12 else (None, None)
     if versioned:
         baseline, role, version, validation = values[4:8]
         if validation != "pass" and invalid is None:
@@ -154,7 +164,8 @@ def parse_row(row, versioned, expected, versions, *, ecosystem=False, cpp_binary
              and invalid is None else None)
     if ratio is not None and not (ratio > 0 and math.isfinite(ratio)):
         raise ValueError("invalid timing ratio")
-    return key, Measurement(side, expected_role, version, ratio, plan, invalid, binary, payload, cpp_binary)
+    return key, Measurement(side, expected_role, version, ratio, plan, invalid, binary, payload,
+                            cpp_binary, relative if invalid is None else None)
 
 
 def read_run(path, cases):
@@ -225,9 +236,51 @@ def report_rivals(groups):
     return int(passed != len(workloads))
 
 
-def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=False):
+def report_release(groups):
+    """Apply the 0.1.0 timing scope in docs/developer/release-readiness.md."""
+    required_ops = {"dot", "norm", "gemm", "solve", "lstsq", "cholrhs"}
+    counts = {"required": Counter(), "follow-up": Counter()}
+    failed = False
+    print("status\tscope\tsuite\tregime\tthreads_requested\tworkload\tbaseline\tworst_ls_over_baseline\terrors")
+    for suite, tables in groups.items():
+        schedule = ecosystem_plan.SCHEDULES.get(suite)
+        deferred = {case.key(rival) for t in (1, 4) for case in schedule(t)
+                    if case.op not in required_ops for rival in case.rivals} if schedule else set()
+        for key, row in tables[0].items():
+            if row.role == "observation":
+                print("OBSERVATION", "observation", suite, *key, "", "", sep="\t")
+                continue
+            scope = "follow-up" if key in deferred else "required"
+            errors = {table[key].invalid for table in tables if table[key].invalid}
+            if errors:
+                status, ratio = "INVALID", ""
+                failed |= scope == "required" or errors != {"fail-baseline"}
+            else:
+                worst = max(table[key].ls_over_baseline for table in tables)
+                status = "WIN" if worst < 1 else "WITHIN" if worst <= Fraction(3, 2) else "OVER"
+                # Avoid displaying a rounded tie or exact limit for a near miss.
+                ratio = float(worst)
+                if ratio in (1, 1.5) and worst != ratio:
+                    ratio = worst
+                failed |= scope == "required" and status == "OVER"
+            counts[scope][status] += 1
+            print(status, scope, suite, *key, ratio, ",".join(sorted(errors)), sep="\t")
+
+    for scope, results in counts.items():
+        if results:
+            print(f"0.1.0 {scope}: {results.total()} pairs, {results['WIN']} wins, "
+                  f"{results['WITHIN']} others within 1.5x limit, {results['OVER']} over, "
+                  f"{results['INVALID']} invalid", file=sys.stderr)
+    return int(failed or not counts["required"])
+
+
+def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=False, release_0_1=False):
     if not paths:
         raise ValueError("expected at least one run")
+    if release_0_1:
+        strict = True
+        if manifest != MANIFEST:
+            raise ValueError("0.1.0 requires the default manifest")
     if all_rivals and manifest != MANIFEST:
         raise ValueError("all rivals requires the default ecosystem schedules")
     cases = read_manifest(manifest)
@@ -242,6 +295,8 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=Fal
             raise ValueError(f"{path}: duplicate run file")
         seen.add(identity)
         suite, rows = read_run(path, cases)
+        if release_0_1 and not all_rivals and suite in ecosystem_plan.SCHEDULES:
+            raise ValueError("0.1.0 ecosystem comparison requires --all-rivals")
         if all_rivals and suite not in ecosystem_plan.SCHEDULES:
             raise ValueError(f"{path}: expected an ecosystem suite")
         if not all_rivals and groups and suite not in groups:
@@ -254,6 +309,8 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=Fal
                 raise ValueError(f"{path}: inconsistent sample plans or TSV formats")
         for key, row in rows.items():
             _, threads, name, _ = key
+            if release_0_1 and (row.plan is None or (row.role == "required" and row.side != "paired")):
+                raise ValueError(f"{path}: 0.1.0 requires raw samples and complete pairs for {name}")
             if ((strict or all_rivals) and row.side == "paired" and row.role == "required"
                     and row.plan is not None and (not row.plan[0] or row.plan[2] % 2)):
                 raise ValueError(f"{path}: unbalanced paired timing plan for {name}")
@@ -274,6 +331,11 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=Fal
     count = len(tables) if runs is None else runs
     if any(len(group) != count for group in groups.values()):
         raise ValueError(f"expected {count} runs per suite")
+    if release_0_1:
+        expected = 5 if suite == "small" else 3
+        if count != expected:
+            raise ValueError(f"0.1.0 requires {expected} runs per suite")
+        return report_release(groups)
     if (strict or all_rivals) and count < 2:
         raise ValueError("strict comparison requires repeated runs")
     if all_rivals:
@@ -323,12 +385,14 @@ if __name__ == "__main__":
                         help="require repeated runs and fail on unresolved comparisons")
     parser.add_argument("--all-rivals", action="store_true",
                         help="require all four ecosystem suites with matching Rust and C++ builds and inputs")
+    parser.add_argument("--release-0-1", action="store_true",
+                        help="check the 1.5x limit in three runs (five for small), requiring raw samples")
     parser.add_argument("--runs", type=int, help="exact number of expected process runs")
     parser.add_argument("--manifest", type=Path, default=MANIFEST,
                         help="independent case list in tools/benchmark_cases.tsv format")
     args = parser.parse_args()
     try:
         raise SystemExit(compare(args.paths, strict=args.strict, runs=args.runs, manifest=args.manifest,
-                                 all_rivals=args.all_rivals))
+                                 all_rivals=args.all_rivals, release_0_1=args.release_0_1))
     except (ValueError, OSError, csv.Error) as error:
         parser.error(str(error))

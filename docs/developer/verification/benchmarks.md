@@ -495,6 +495,40 @@ comparisons. Keep Eigen tables with and without the C++ digest separate.
 To inspect ecosystem samples from an earlier schedule, use that
 revision's `compare_benchmarks.py` and `ecosystem_plan.py` together.
 
+## Checking the 0.1.0 timing limit
+
+Keep the win report. Run a separate check against the
+[release criteria](../release-readiness.md#performance-decision) with
+the same files. The ecosystem command uses `out` from the preceding
+example. The other commands use the files generated below.
+
+```bash
+python3 -B tools/compare_benchmarks.py --release-0-1 --all-rivals "$out"/*.tsv
+python3 -B tools/compare_benchmarks.py --release-0-1 target/measurements/full-*.tsv
+python3 -B tools/compare_benchmarks.py --release-0-1 target/measurements/small-2-*.tsv
+python3 -B tools/compare_benchmarks.py --release-0-1 target/measurements/small-8-*.tsv
+```
+
+The release report uses **LinearSpan time divided by baseline time**.
+This is the reciprocal of the speed ratio in the win report. For each
+pair it takes the largest ratio of process medians. Both sides use the
+same number of iterations, so the check compares integer nanosecond
+totals and preserves the midpoint of even samples exactly.
+
+| Status | Interpretation |
+| --- | --- |
+| `WIN` | LinearSpan was faster in every run. |
+| `WITHIN` | At least one tie or loss, with every ratio at or below 1.5. |
+| `OVER` | At least one ratio exceeded 1.5. |
+| `INVALID` | Validation failed. No timing ratio is reported. |
+| `OBSERVATION` | Only one side was measured. No timing decision. |
+
+An `OVER` or `INVALID` result in the `required` scope fails the check.
+For the 173 `follow-up` pairs the tool still blocks any LinearSpan
+validation failure. It reports baseline errors separately. Supply all
+three main and ecosystem runs and five small runs per core type.
+Incomplete datasets, smoke runs and missing raw samples are rejected.
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity

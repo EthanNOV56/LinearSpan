@@ -199,7 +199,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(errors, ["broken", 2e-17])
 
     @staticmethod
-    def table(suite="ecosystem", status="pass", *, tie=False, cpp=True):
+    def table(suite="ecosystem", status="pass", *, tie=False, cpp=True, elapsed=1):
         extra = ["c"*64] if suite == "eigen" and cpp else []
         rows = ["\t".join(compare.EIGEN_HEADER if extra else compare.ECOSYSTEM_HEADER)]
         plans = plan.sample_plans()
@@ -208,9 +208,10 @@ class ScheduleTests(unittest.TestCase):
             warm, inner, count = plans[key]
             flag = status if k == 0 else "pass"
             base = 1 if k == 0 and tie else 2
-            samples = [",".join([str(v * inner)] * count) for v in (1, base)]
+            ls = elapsed if k == 0 else 1
+            samples = [",".join([str(v * inner)] * count) for v in (ls, base)]
             rows.append("\t".join([suite, regime, t, name, str(flag == "pass").lower(),
-                                   "1", "1", str(base), str(base), rival, "required", "1.0", flag,
+                                   str(ls), str(ls), str(base), str(base), rival, "required", "1.0", flag,
                                    str(warm), str(inner), *samples, "a"*64, "b"*64, *extra]))
         return "\n".join(rows) + "\n"
 
@@ -321,6 +322,40 @@ class ScheduleTests(unittest.TestCase):
                     self.assertEqual(compare.compare(paths, all_rivals=True), 1)
                 self.assertEqual(log.getvalue().count("PASS\t"), 76)
                 self.assertIn(status+"\t1\tCholesky 128x128", log.getvalue())
+
+    def test_release_requires_all_schedules_and_separates_follow_up(self):
+        with tempfile.TemporaryDirectory() as root, redirect_stderr(StringIO()):
+            paths = []
+            for suite in plan.SCHEDULES:
+                for i in range(3):
+                    path = Path(root) / f"{suite}-{i}"
+                    path.write_text(self.table(suite))
+                    paths.append(path)
+            with self.assertRaisesRegex(ValueError, "--all-rivals"):
+                compare.compare(paths[:3], release_0_1=True)
+            for subset in (paths[:-3], paths[:-1], paths[::3]):
+                with self.assertRaises(ValueError):
+                    compare.compare(subset, release_0_1=True, all_rivals=True)
+            # The first ecosystem pair is dot, the first SciPy pair is Cholesky.
+            for suite, status, elapsed, result, label in [
+                    ("ecosystem", "pass", 3, 0, "WITHIN\trequired"),
+                    ("ecosystem", "pass", 4, 1, "OVER\trequired"),
+                    ("ecosystem", "fail-baseline", 1, 1, "INVALID\trequired"),
+                    ("scipy", "pass", 4, 0, "OVER\tfollow-up"),
+                    ("scipy", "fail-baseline", 1, 0, "INVALID\tfollow-up"),
+                    ("scipy", "fail-linearspan", 1, 1, "INVALID\tfollow-up"),
+                    ("scipy", "fail-linearspan-baseline", 1, 1, "INVALID\tfollow-up")]:
+                path = Path(root) / f"{suite}-2"
+                path.write_text(self.table(suite, status, elapsed=elapsed))
+                with redirect_stdout(StringIO()) as log:
+                    self.assertEqual(compare.compare(paths, all_rivals=True, release_0_1=True), result)
+                output = log.getvalue()
+                self.assertEqual(output.count("\trequired\t"), 98)
+                self.assertEqual(output.count("\tfollow-up\t"), 173)
+                self.assertIn(label, output)
+                if status != "pass":
+                    self.assertIn("\t\t" + status + "\n", output)
+                path.write_text(self.table(suite))
 
     def test_roles_and_reproducible_catalog(self):
         cases = [c for t in (1, 4) for c in plan.cases(t)]

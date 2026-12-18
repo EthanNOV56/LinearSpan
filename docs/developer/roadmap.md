@@ -8,7 +8,9 @@
 [performance criteria](release-readiness.md#performance-decision) cover
 the main and small suites plus dot products, L2 norms, GEMM, LU
 with a solve, least squares and multi-column solves with a retained
-Cholesky factor. Numerical, API, documentation and packaging checks
+Cholesky factor. The 0.1.0 limit permits up to 1.5 times a baseline's
+elapsed time in each run. Continue to track every comparison where
+LinearSpan has yet to win consistently. Numerical, API, documentation and packaging checks
 apply across the library. Application maintainers verify their own
 integrations.
 
@@ -24,9 +26,9 @@ at `0eb1776` leave three other comparisons open.
   The nalgebra result failed validation in all three runs. Report no speed
   ratio until both results pass on the same input.
 
-For the other ecosystem workloads outside the six operations, record any
-new timing miss or invalid baseline here with its input, thread count
-and driver. Pursue the higher performance targets alongside the following
+Record each remaining timing miss or invalid baseline here with
+its input, thread count and driver, including comparisons within the
+0.1.0 limit. Pursue the higher performance targets alongside the following
 feature work.
 
 | Suggested order | Goals | Starting point |

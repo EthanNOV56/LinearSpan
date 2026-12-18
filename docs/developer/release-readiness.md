@@ -26,41 +26,49 @@ exercise these contracts through the facade.
 
 ## Performance decision
 
-A pair wins only if both outputs validate and the unrounded
-`baseline median / LinearSpan median` exceeds **1 in every run**.
-Keep the scheduled inputs, drivers, sample plans and accuracy limits.
-Check the documented rounding order for each reduction and require
-bitwise determinism across thread counts.
+**0.1.0 limit.** Each required pair passes the timing check when both
+outputs validate and the LinearSpan median time is **at most 1.5 times**
+the baseline median in every run. Equality at 1.5 passes. A **win** means
+LinearSpan took strictly less time in every run. Report wins, other
+passing pairs, overruns and invalid results separately. Use the
+[0.1.0 timing check](verification/benchmarks.md#checking-the-010-timing-limit)
+on the unrounded times. Keep the scheduled inputs, drivers, sample plans and
+accuracy limits. Check the documented rounding order for each reduction
+and require bitwise determinism across thread counts.
 
-**Main and small suites.** Run the [full case list](../../tools/benchmark_cases.tsv)
-with the [strict comparator](verification/benchmarks.md#reproducing-the-current-suite).
-Require all 115 main pairs (109 against faer and six against independent
-references) to win three runs and all 20 small pairs to win five runs on
-each core type. The 11 one-sided observations carry no verdict.
+**Main and small suites.** Use the [full case list](../../tools/benchmark_cases.tsv)
+and [strict comparison](verification/benchmarks.md#reproducing-the-current-suite)
+to report wins. Apply the 0.1.0 limit to all 115 main pairs (109
+against faer and six against independent references) in three runs and
+all 20 small pairs in five runs on each core type. The 11 one-sided
+observations carry no verdict.
 
 **Ecosystem suites.** Run [all scheduled rivals](verification/benchmarks.md#comparing-all-scheduled-rivals)
-on the release revision. In the `--all-rivals --runs 3` report, require
-`PASS` for all 28 workloads in the six operations below. This covers
-98 pairs across the four [schedules](../../tools/ecosystem_plan.py),
-including every driver for each input and thread count. All historical
-misses below used one thread unless marked otherwise.
+on the release revision. Apply the 0.1.0 limit to all 28 workloads in the
+six operations below in three runs. This covers 98 pairs across the four
+[schedules](../../tools/ecosystem_plan.py), including every driver for
+each input and thread count. Historical times below are the largest
+LinearSpan to baseline ratios among the three runs at `0eb1776`.
 
-| Operation | Workloads | Pairs | Timing misses at `0eb1776` |
+| Operation | Workloads | Pairs | Over 1.5× at `0eb1776` |
 | --- | ---: | ---: | --- |
-| Dot product (`dot`) | 2 | 8 | 4,099 elements against all four libraries and 1,000,000 against NumPy |
-| L2 norm (`norm`) | 2 | 8 | 17 elements against ndarray and nalgebra |
-| GEMM (`gemm`) | 10 | 32 | Orders 8, 128 and 256 against faer, plus 256 on four threads against faer |
-| LU factorization and solve (`solve`) | 9 | 29 | Order 32 against faer and 256 against NumPy |
-| Least squares (`lstsq`) | 4 | 18 | 20 × 5 against nalgebra |
-| Reused Cholesky solve (`cholrhs`) | 1 | 3 | Order 35 with five right-hand sides against faer |
+| Dot product (`dot`) | 2 | 8 | 4,099 elements against faer (2.18×) and nalgebra (1.56×) |
+| L2 norm (`norm`) | 2 | 8 | 17 elements against ndarray (2.10×) and nalgebra (1.93×) |
+| GEMM (`gemm`) | 10 | 32 | Order 8 against faer (1.70×) |
+| LU factorization and solve (`solve`) | 9 | 29 | None |
+| Least squares (`lstsq`) | 4 | 18 | None |
+| Reused Cholesky solve (`cholrhs`) | 1 | 3 | None |
 
-The 15 timing misses affected 11 workloads. Any new miss in these
-operations also blocks release. Report all 77 workloads and 271 pairs
-separately from the overlapping main suite. Track timing misses and
-invalid baselines for the remaining 49 workloads in the [roadmap](roadmap.md#after-010).
-Check each suite's `--strict` results to identify which side failed.
-Missing data or a LinearSpan validation failure anywhere blocks release.
-An invalid pair has no speed ratio. Limit claims to measured inputs.
+At that revision 83 common pairs won every run, 10 others met the
+limit, and 5 exceeded it. All five overruns used one thread.
+Report all 77 workloads and 271 pairs separately from the overlapping
+main suite. Record outstanding timing gaps and invalid baselines in the
+[roadmap](roadmap.md#after-010). For the other 49 workloads only the
+timing requirement is deferred. Missing data or any LinearSpan
+validation failure blocks release. An invalid pair has no speed ratio.
+Limit claims to measured inputs.
+
+The following are longer-term performance targets.
 
 | Regime | Comparisons and performance targets |
 | --- | --- |

@@ -59,6 +59,51 @@ class BenchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             bench.compare([self.write(rows[:-1])])
 
+    def release_rows(self, suite, elapsed=2, baseline=4):
+        rows = []
+        for (regime, threads, name, rival), (side, role) in bench.read_manifest(bench.MANIFEST)[suite].items():
+            paired = side == "paired"
+            left = str(float(elapsed)) if paired else ""
+            right = str(float(baseline))
+            rows.append("\t".join([suite, regime, threads, name, str(paired).lower(), left, left,
+                                   right, right, rival, role, "1", "pass", "1", "1",
+                                   f"{elapsed},{elapsed}" if paired else "", f"{baseline},{baseline}"]))
+        return rows
+
+    def test_release_limit_every_run_from_exact_samples(self):
+        rows = self.release_rows("small")
+        paths = [self.write(rows, str(i), bench.SAMPLED_HEADER) for i in range(5)]
+        with self.assertRaisesRegex(ValueError, "5 runs"):
+            bench.compare(paths[:-1], release_0_1=True, runs=4)
+        unit = 2**54
+        for offset, result, status in [(0, 0, "WITHIN"), (1, 1, "OVER")]:
+            # Both inputs produce identical floating-point summaries.
+            last = self.release_rows("small", 3 * unit + offset, 2 * unit)
+            paths[-1] = self.write(last, "4", bench.SAMPLED_HEADER)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(bench.compare(paths, release_0_1=True), result)
+            self.assertEqual(out.getvalue().count(status + "\trequired"), 20)
+            self.assertEqual("\t1.5\t" in out.getvalue(), offset == 0)
+            self.assertEqual(bench.compare(paths, strict=True), 1)
+
+    def test_release_full_and_input_requirements(self):
+        rows = self.release_rows("full")
+        paths = [self.write(rows, str(i), bench.SAMPLED_HEADER) for i in range(3)]
+        self.assertEqual(bench.compare(paths, release_0_1=True), 0)
+        self.assertEqual(self.output.getvalue().count("WIN\trequired"), 115)
+        self.assertEqual(self.output.getvalue().count("OBSERVATION"), 11)
+        with self.assertRaisesRegex(ValueError, "default manifest"):
+            self.compare(*paths, release_0_1=True)
+        with self.assertRaisesRegex(ValueError, "3 runs"):
+            bench.compare(paths[:2], release_0_1=True)
+        for bad, error in [(rows[:-1], "missing"), ([rows[0].replace("pass", "fail"), *rows[1:]], "validation"),
+                           ([rows[0].replace("pass\t1", "pass\t0"), *rows[1:]], "unbalanced")]:
+            with self.assertRaisesRegex(ValueError, error):
+                bench.compare([self.write(bad, header=bench.SAMPLED_HEADER)], release_0_1=True)
+        old = [row.rsplit("\t", 4)[0] for row in rows]
+        with self.assertRaisesRegex(ValueError, "raw samples"):
+            bench.compare([self.write(old, header=bench.VERSIONED_HEADER)], release_0_1=True)
+
     def test_median_win_with_one_tie_still_fails(self):
         first = self.write(self.rows)
         self.rows[0] = self.rows[0].replace("2.5", "5")
