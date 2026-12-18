@@ -70,6 +70,13 @@ storage, including when a zero input is followed by a dense matrix.
 Changing shape or parallelism can grow storage. A parallel runtime may
 also allocate when accepting work from an external thread.
 
+For a series of parallel fits, enter `Par::with_batch` once. Pass its
+token to `ColPivQr::factor_into`, `ColPivQr::factor_equilibrated_into`,
+`SymEig::factor_into`, `ThinSvd::factor_thin_into`, `Lu::factor_in_place`
+or `Cholesky::factor_in_place` in the loop. The token supports repeated
+calls with the same partition budget. Use `Par::Seq` for fits inside
+an existing outer parallel loop.
+
 For spectral analysis use `ThinSvd`, `SymEig`, `GenSymEig` or `RealSchur`.
 The `matrix_eq` module includes discrete Lyapunov and Sylvester solvers.
 The default `simd` and optional `rayon` features forward to BLAS.

@@ -3,7 +3,7 @@
 //! compensated `trace`).
 
 use linearspan_core::{
-    Error, MatMut, MatRef, Par, Result, WorkspaceFrame, validate_finite_slice_named,
+    Error, Execution, MatMut, MatRef, Result, WorkspaceFrame, validate_finite_slice_named,
 };
 
 mod gemm;
@@ -101,17 +101,18 @@ fn validate_gemm(
 /// Checks the same active inputs and logical sizes as [`gemm_into`].
 /// Returns [`Error::DimensionMismatch`] on incompatible matrix dimensions or
 /// [`Error::AllocationFailed`] if the selected kernel cannot fit in `frame`.
-pub fn gemm_into_with_frame(
+pub fn gemm_into_with_frame<'exec>(
     beta: f64,
     c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
     validate_gemm(beta, c.as_ref(), alpha, a, b)?;
-    crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame)
+    par.into()
+        .run(|par| crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame))
 }
 
 #[cfg(test)]

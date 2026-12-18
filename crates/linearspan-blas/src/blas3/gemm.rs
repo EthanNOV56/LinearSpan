@@ -11,8 +11,8 @@
 use std::sync::Mutex;
 
 use linearspan_core::{
-    Error, ExactAccumulator, Mat, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame,
-    validate_finite_slice_named, validate_square_mat,
+    Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result, Workspace,
+    WorkspaceFrame, validate_finite_slice_named, validate_square_mat,
 };
 #[cfg(feature = "rayon")]
 use linearspan_core::{auto_gemm_par, execute_chunks, in_outer_rayon_worker};
@@ -162,13 +162,20 @@ fn resolve_par_slabs(m: usize, n: usize, k: usize, par: Par, split_dim: usize) -
 /// # Errors
 ///
 /// Returns [`Error::AllocationFailed`] if the byte budget overflows.
-pub fn gemm_workspace_bytes(m: usize, n: usize, k: usize, par: Par) -> Result<usize> {
+pub fn gemm_workspace_bytes<'exec>(
+    m: usize,
+    n: usize,
+    k: usize,
+    par: impl Into<Execution<'exec>>,
+) -> Result<usize> {
     if m == 0 || n == 0 || k == 0 {
         return Ok(0);
     }
-    let scalar = single_slab_scratch_elems(m, n, k) * resolve_par_slabs(m, n, k, par, m.max(n));
-    let simd = crate::simd::simd_scratch_elems(m, n, k, par, false);
-    Workspace::bytes_for::<f64>(scalar.max(simd))
+    par.into().run(|par| {
+        let scalar = single_slab_scratch_elems(m, n, k) * resolve_par_slabs(m, n, k, par, m.max(n));
+        let simd = crate::simd::simd_scratch_elems(m, n, k, par, false);
+        Workspace::bytes_for::<f64>(scalar.max(simd))
+    })
 }
 
 /// Sufficient aligned scratch for [`super::syrk_lower_into_with_frame`] for all
@@ -178,13 +185,19 @@ pub fn gemm_workspace_bytes(m: usize, n: usize, k: usize, par: Par) -> Result<us
 ///
 /// # Errors
 /// Returns [`Error::AllocationFailed`] if the byte budget overflows.
-pub fn syrk_lower_workspace_bytes(n: usize, k: usize, par: Par) -> Result<usize> {
+pub fn syrk_lower_workspace_bytes<'exec>(
+    n: usize,
+    k: usize,
+    par: impl Into<Execution<'exec>>,
+) -> Result<usize> {
     if n == 0 || k == 0 {
         return Ok(0);
     }
-    let scalar = single_slab_scratch_elems(n, n, k) * resolve_par_slabs(n, n, k, par, n);
-    let simd = crate::simd::simd_scratch_elems(n, n, k, par, true);
-    Workspace::bytes_for::<f64>(scalar.max(simd))
+    par.into().run(|par| {
+        let scalar = single_slab_scratch_elems(n, n, k) * resolve_par_slabs(n, n, k, par, n);
+        let simd = crate::simd::simd_scratch_elems(n, n, k, par, true);
+        Workspace::bytes_for::<f64>(scalar.max(simd))
+    })
 }
 
 /// Scale every element of `c` in place by `beta`, or overwrite with `0.0` when `beta == 0.0`
@@ -920,17 +933,18 @@ pub(crate) fn gram_xtwx_scalar_into(
 ///
 /// Returns [`Error::DimensionMismatch`] if `a.ncols() != b.nrows()`, `c.nrows() != a.nrows()`,
 /// or `c.ncols() != b.ncols()`, or [`Error::AllocationFailed`] if workspace growth fails.
-pub fn gemm_into(
+pub fn gemm_into<'exec>(
     beta: f64,
     c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     super::validate_gemm(beta, c.as_ref(), alpha, a, b)?;
-    gemm_dispatch(beta, c, alpha, a, b, par, ws)
+    par.into()
+        .run(|par| gemm_dispatch(beta, c, alpha, a, b, par, ws))
 }
 
 /// Compute the matrix product $C = A B$, returning a newly allocated 64-byte aligned
@@ -943,7 +957,11 @@ pub fn gemm_into(
 ///
 /// Returns [`Error::DimensionMismatch`] if `a.ncols() != b.nrows()`, or
 /// [`Error::InvalidInput`] / [`Error::AllocationFailed`] if allocation fails.
-pub fn gemm(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>> {
+pub fn gemm<'exec>(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: impl Into<Execution<'exec>>,
+) -> Result<Mat<f64>> {
     if a.ncols() != b.nrows() {
         return Err(Error::DimensionMismatch {
             context: "gemm inner dimension (a.ncols vs b.nrows)".to_owned(),
@@ -975,17 +993,18 @@ pub fn gemm(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>
 ///
 /// Returns [`Error::DimensionMismatch`] if `c` is not square or `a.nrows() != c.nrows()`, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn syrk_into(
+pub fn syrk_into<'exec>(
     beta: f64,
     c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     super::lower::validate_syrk(c.as_ref(), a)?;
     super::lower::validate_lower_inputs(beta, c.as_ref(), alpha, a, None)?;
-    syrk_dispatch(beta, c, alpha, a, par, ws)
+    par.into()
+        .run(|par| syrk_dispatch(beta, c, alpha, a, par, ws))
 }
 
 /// Compute the symmetric Gram matrix $\text{out} \leftarrow X^\top X$ in place with exact
@@ -1001,10 +1020,10 @@ pub fn syrk_into(
 /// Returns [`Error::NumericalInstability`] when an extreme-scale entry
 /// would overflow or a nonzero value would round to zero. On that error
 /// the output can be partially written.
-pub fn gram_xtx_into(
+pub fn gram_xtx_into<'exec>(
     out: MatMut<'_, f64>,
     x: MatRef<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     let p = validate_square_mat(out.as_ref())?;
@@ -1019,7 +1038,8 @@ pub fn gram_xtx_into(
     if !crate::products::ordinary_matrix("x", x, false)? {
         return crate::products::exact_gram(out, x, None);
     }
-    syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws)
+    par.into()
+        .run(|par| syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws))
 }
 
 /// Compute the symmetric low-rank-plus-diagonal covariance matrix
@@ -1035,12 +1055,12 @@ pub fn gram_xtx_into(
 ///
 /// Returns [`Error::DimensionMismatch`] if `out` is not square, `b.ncols() != out.nrows()`,
 /// or `diag.len() != out.nrows()`, or [`Error::AllocationFailed`] if workspace growth fails.
-pub fn syrk_plus_diag_into(
+pub fn syrk_plus_diag_into<'exec>(
     mut out: MatMut<'_, f64>,
     diag: &[f64],
     scale: f64,
     b: MatRef<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     let n = validate_square_mat(out.as_ref())?;
@@ -1067,7 +1087,8 @@ pub fn syrk_plus_diag_into(
     if n == 0 {
         return Ok(());
     }
-    syrk_dispatch(0.0, out.reborrow_mut(), scale, b.transpose(), par, ws)?;
+    par.into()
+        .run(|par| syrk_dispatch(0.0, out.reborrow_mut(), scale, b.transpose(), par, ws))?;
     for (i, &di) in diag.iter().enumerate() {
         out[(i, i)] += di;
     }
@@ -1091,11 +1112,11 @@ pub fn syrk_plus_diag_into(
 /// Returns [`Error::NumericalInstability`] when an extreme-scale entry
 /// would overflow or a nonzero value would round to zero. On that error
 /// the output can be partially written.
-pub fn gram_xtwx_into(
+pub fn gram_xtwx_into<'exec>(
     out: MatMut<'_, f64>,
     x: MatRef<'_, f64>,
     weights: &[f64],
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     let p = validate_square_mat(out.as_ref())?;
@@ -1119,7 +1140,8 @@ pub fn gram_xtwx_into(
     if !(ordinary_w && ordinary_x) {
         return crate::products::exact_gram(out, x, Some(weights));
     }
-    gram_xtwx_dispatch(out, x, weights, par, ws)
+    par.into()
+        .run(|par| gram_xtwx_dispatch(out, x, weights, par, ws))
 }
 
 /// Symmetrize a square matrix in place by averaging each off-diagonal pair `(m[(i, j)], m[(j, i)])`

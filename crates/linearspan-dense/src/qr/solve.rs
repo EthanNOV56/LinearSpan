@@ -8,8 +8,8 @@ use linearspan_blas::{
     trsv_upper_t_in_place,
 };
 use linearspan_core::{
-    Col, ColMut, ColRef, Error, ExactAccumulator, Mat, MatMut, MatRef, Par, Result, Workspace,
-    auto_gemm_par, two_prod, validate_finite_mat_named, validate_finite_slice_named,
+    Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
+    Workspace, auto_gemm_par, two_prod, validate_finite_mat_named, validate_finite_slice_named,
 };
 
 use super::{ColPivQr, QR_NB, apply_householder_to_slice};
@@ -1004,13 +1004,14 @@ impl ColPivQr {
     /// # Errors
     ///
     /// Same error conditions as [`Self::solve_x_xtx_inv_contrasts`].
-    pub fn solve_x_xtx_inv_contrasts_with_ws(
+    pub fn solve_x_xtx_inv_contrasts_with_ws<'exec>(
         &self,
         contrasts: MatRef<'_, f64>,
         mut out_z: MatMut<'_, f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
+        let par = par.into();
         let m = self.nrows;
         let p = self.ncols;
         let k = contrasts.ncols();
@@ -1066,7 +1067,7 @@ impl ColPivQr {
             }
         }
 
-        self.apply_q_blocks_in_place(p, out_z.reborrow_mut(), par, ws)?;
+        par.run(|par| self.apply_q_blocks_in_place(p, out_z.reborrow_mut(), par, ws))?;
 
         for col in 0..k {
             let shift = equilibrated_contrast_col_shift(contrasts, col, &self.col_exps);

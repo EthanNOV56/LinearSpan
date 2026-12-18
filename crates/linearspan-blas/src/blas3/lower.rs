@@ -1,8 +1,8 @@
 //! Lower-triangle updates for blocked dense factorizations.
 use crate::simd::{syr2k_lower_dispatch, syrk_lower_dispatch};
 use linearspan_core::{
-    Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, validate_finite_mat_named,
-    validate_finite_slice_named, validate_square_mat,
+    Error, Execution, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame,
+    validate_finite_mat_named, validate_finite_slice_named, validate_square_mat,
 };
 
 /// Obtain scratch only once the kernel has selected its packing strategy.
@@ -76,15 +76,16 @@ pub(super) fn validate_lower_inputs(
 /// Rejects logical size overflow and non-finite coefficients or active matrix entries
 /// before writing. Factors are ignored when `alpha == 0`.
 /// Returns an error if C is not square, row counts differ or workspace growth fails.
-pub fn syrk_lower_into(
+pub fn syrk_lower_into<'exec>(
     beta: f64,
     c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
-    checked_syrk_lower(beta, c, alpha, a, par, ws)
+    par.into()
+        .run(|par| checked_syrk_lower(beta, c, alpha, a, par, ws))
 }
 
 /// Perform [`syrk_lower_into`] within a fixed frame. StatOxide's blocked Cholesky
@@ -94,15 +95,16 @@ pub fn syrk_lower_into(
 /// # Errors
 /// Returns the input errors of [`syrk_lower_into`] or [`Error::AllocationFailed`]
 /// if the selected kernel cannot fit in the frame. Errors leave C untouched.
-pub fn syrk_lower_into_with_frame(
+pub fn syrk_lower_into_with_frame<'exec>(
     beta: f64,
     c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     mut scratch: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    checked_syrk_lower(beta, c, alpha, a, par, &mut scratch)
+    par.into()
+        .run(|par| checked_syrk_lower(beta, c, alpha, a, par, &mut scratch))
 }
 
 fn checked_syrk_lower(
@@ -126,13 +128,13 @@ fn checked_syrk_lower(
 /// before writing. Factors are ignored when `alpha == 0`.
 /// Returns an error if C is not square, row counts differ, A and B have different
 /// column counts or workspace growth fails.
-pub fn syr2k_lower_into(
+pub fn syr2k_lower_into<'exec>(
     beta: f64,
     c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_syrk(c.as_ref(), a)?;
@@ -149,7 +151,8 @@ pub fn syr2k_lower_into(
         }
     }
     validate_lower_inputs(beta, c.as_ref(), alpha, a, Some(b))?;
-    syr2k_lower_dispatch(beta, c, alpha, a, b, par, ws)
+    par.into()
+        .run(|par| syr2k_lower_dispatch(beta, c, alpha, a, b, par, ws))
 }
 
 /// Scale only the active triangle on zero-depth or zero-alpha updates.

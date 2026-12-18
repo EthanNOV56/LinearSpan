@@ -30,8 +30,9 @@ pub(crate) use qr_iter::bidiag_svd_qr;
 
 use linearspan_blas::{dot, gemv_into, gemv_t_into};
 use linearspan_core::{
-    Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_factor_par,
-    auto_gemm_par, l2_norm, validate_finite_mat_named, validate_finite_slice_named,
+    Col, ColMut, ColRef, Error, Execution, Mat, MatMut, MatRef, Par, Result, Workspace,
+    auto_factor_par, auto_gemm_par, l2_norm, validate_finite_mat_named,
+    validate_finite_slice_named,
 };
 
 use crate::{centered_rhs_shift, exceeds_rel_threshold, ilog2_floor_pos, scale_by_pow2_exp};
@@ -155,13 +156,13 @@ impl ThinSvd {
     /// # Errors
     ///
     /// Same errors as [`Self::factor_thin`]. After an error the buffer can be reused.
-    pub fn factor_thin_into<'a>(
+    pub fn factor_thin_into<'a, 'exec>(
         a: MatRef<'_, f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         out: &'a mut ThinSvdBuffer,
         ws: &mut Workspace,
     ) -> Result<&'a Self> {
-        out.compute(a, par, ws, true)?;
+        par.into().run(|par| out.compute(a, par, ws, true))?;
         Ok(&out.factor)
     }
 

@@ -14,7 +14,8 @@
 //!   already stores $R$ without copying.
 
 use linearspan_core::{
-    Error, MatMut, MatRef, Par, Result, Workspace, exact_pow2_scale, l2_norm, validate_square_mat,
+    Error, Execution, MatMut, MatRef, Par, Result, Workspace, exact_pow2_scale, l2_norm,
+    validate_square_mat,
 };
 
 use crate::blas1::transpose_tile_col_to_row;
@@ -274,7 +275,12 @@ fn wy_axpy(alpha: f64, src: &[f64], dst: &mut [f64]) {
 ///
 /// Returns [`Error::DimensionMismatch`] when `m < k` or
 /// [`Error::AllocationFailed`] if the byte count overflows.
-pub fn block_householder_workspace_bytes(m: usize, k: usize, n: usize, par: Par) -> Result<usize> {
+pub fn block_householder_workspace_bytes<'exec>(
+    m: usize,
+    k: usize,
+    n: usize,
+    par: impl Into<Execution<'exec>>,
+) -> Result<usize> {
     if m < k {
         return Err(Error::DimensionMismatch {
             context: "block Householder rows".to_owned(),
@@ -294,7 +300,7 @@ pub fn block_householder_workspace_bytes(m: usize, k: usize, n: usize, par: Par)
     if n == 0 {
         return Ok(build);
     }
-    Ok(build.max(apply_storage(m, k, n, par)?.1))
+    Ok(build.max(par.into().run(|par| apply_storage(m, k, n, par))?.1))
 }
 
 #[inline]
@@ -469,14 +475,15 @@ fn apply_block_householder_left_impl(
 ///
 /// Returns [`Error::DimensionMismatch`] if matrix shapes are incompatible, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn apply_block_householder_left_in_place(
+pub fn apply_block_householder_left_in_place<'exec>(
     v: MatRef<'_, f64>,
     t: MatRef<'_, f64>,
     c: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
-    apply_block_householder_left_impl(v, t, c, false, par, ws)
+    par.into()
+        .run(|par| apply_block_householder_left_impl(v, t, c, false, par, ws))
 }
 
 /// Apply the transposed compact-WY block Householder reflector from the left:
@@ -490,14 +497,15 @@ pub fn apply_block_householder_left_in_place(
 ///
 /// Returns [`Error::DimensionMismatch`] if matrix shapes are incompatible, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn apply_block_householder_transpose_left_in_place(
+pub fn apply_block_householder_transpose_left_in_place<'exec>(
     v: MatRef<'_, f64>,
     t: MatRef<'_, f64>,
     c: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
-    apply_block_householder_left_impl(v, t, c, true, par, ws)
+    par.into()
+        .run(|par| apply_block_householder_left_impl(v, t, c, true, par, ws))
 }
 
 #[cfg(test)]

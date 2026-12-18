@@ -15,7 +15,7 @@ use linearspan_blas::{
     gemm_into, symmetrize_in_place,
 };
 use linearspan_core::{
-    Col, Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_gemm_par,
+    Col, Error, Execution, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
     exact::{scaled_quadruple_sum, scaled_triple_sum},
     frobenius_norm, validate_finite_mat_named,
 };
@@ -326,13 +326,14 @@ fn validate_lyapunov_shape(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> Result<usi
 /// are incompatible or non-square, [`Error::NonFiniteInput`] if `a` or `q` contains non-finite
 /// values, [`Error::AllocationFailed`] if workspace growth fails, or
 /// [`Error::ConvergenceFailure`] if $\rho(A) \ge 1$ or Smith doubling does not converge.
-pub fn solve_discrete_lyapunov_into(
+pub fn solve_discrete_lyapunov_into<'exec>(
     a: MatRef<'_, f64>,
     q: MatRef<'_, f64>,
     mut out: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
+    let par = par.into();
     let n = validate_lyapunov_shape(a, q)?;
     if out.nrows() != n || out.ncols() != n {
         return Err(Error::DimensionMismatch {

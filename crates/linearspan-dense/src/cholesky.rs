@@ -21,8 +21,8 @@ use linearspan_blas::{
     trsv_lower_in_place, trsv_lower_t_in_place,
 };
 use linearspan_core::{
-    Col, ColMut, ColRef, Error, ExactAccumulator, Mat, MatMut, MatRef, Par, Result, Workspace,
-    WorkspaceFrame, auto_factor_par, auto_gemm_par, two_prod, validate_finite_mat_named,
+    Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
+    Workspace, WorkspaceFrame, auto_factor_par, auto_gemm_par, two_prod, validate_finite_mat_named,
     validate_finite_slice_named,
 };
 
@@ -327,21 +327,27 @@ impl Cholesky {
     /// [`Error::NotPositiveDefinite`] if any pivot is non-positive, or
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on workspace or overflow
     /// failure.
-    pub fn factor_in_place(mut a: MatMut<'_, f64>, par: Par, ws: &mut Workspace) -> Result<()> {
+    pub fn factor_in_place<'exec>(
+        mut a: MatMut<'_, f64>,
+        par: impl Into<Execution<'exec>>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
         validate_non_empty_square_mat("Cholesky::factor_in_place", a.as_ref())?;
         validate_cholesky_lower(a.as_ref())?;
         // This also gives the row-major case a contiguous column-major view.
         pivot::mirror_original(&mut a);
         let transposed = a.is_row_major() && !a.is_col_major();
-        if transposed {
-            Self::factor_in_place_validated(a.reborrow_mut().transpose_mut(), None, par, ws)?;
-            let mut t = a.reborrow_mut().transpose_mut();
-            pivot::mirror_original(&mut t);
-        } else {
-            Self::factor_in_place_validated(a.reborrow_mut(), None, par, ws)?;
-        }
-        zero_strict_upper(&mut a);
-        Ok(())
+        par.into().run(|par| {
+            if transposed {
+                Self::factor_in_place_validated(a.reborrow_mut().transpose_mut(), None, par, ws)?;
+                let mut t = a.reborrow_mut().transpose_mut();
+                pivot::mirror_original(&mut t);
+            } else {
+                Self::factor_in_place_validated(a.reborrow_mut(), None, par, ws)?;
+            }
+            zero_strict_upper(&mut a);
+            Ok(())
+        })
     }
 
     fn factor_in_place_validated(
@@ -491,13 +497,14 @@ impl Cholesky {
     /// Returns [`Error::DimensionMismatch`] on incompatible shapes, [`Error::NonFiniteInput`] if
     /// `b` contains non-finite values, or [`Error::AllocationFailed`] /
     /// [`Error::NumericalInstability`] on workspace or overflow failure.
-    pub fn solve_mat_into(
+    pub fn solve_mat_into<'exec>(
         &self,
         b: MatRef<'_, f64>,
         mut out: MatMut<'_, f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
+        let par = par.into();
         let n = self.dim();
         if b.nrows() != n {
             return Err(Error::DimensionMismatch {
@@ -1120,13 +1127,14 @@ impl EquilibratedCholesky {
     /// Returns [`Error::DimensionMismatch`] on incompatible shapes, [`Error::NonFiniteInput`] if
     /// `b` has non-finite entries, or [`Error::AllocationFailed`] /
     /// [`Error::NumericalInstability`] on workspace or overflow failure.
-    pub fn solve_mat_into(
+    pub fn solve_mat_into<'exec>(
         &self,
         b: MatRef<'_, f64>,
         mut out: MatMut<'_, f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
+        let par = par.into();
         let n = self.dim();
         let nrhs = b.ncols();
         if b.nrows() != n {

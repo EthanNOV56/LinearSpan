@@ -5,7 +5,9 @@
 //! arbitrary [`MatRef`]/[`MatMut`] layouts, and repeated calls perform strictly `0` heap
 //! allocations after [`Workspace`] warm-up.
 
-use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace, validate_square_mat};
+use linearspan_core::{
+    Error, Execution, MatMut, MatRef, Par, Result, Workspace, validate_square_mat,
+};
 
 use crate::blas2::{trsv_lower_validated, trsv_upper_validated, validate_triangular_pivots};
 use crate::simd::gemm_dispatch;
@@ -298,14 +300,15 @@ fn validate_trsm_right(tri: MatRef<'_, f64>, b: MatRef<'_, f64>, context: &str) 
 /// Returns [`Error::DimensionMismatch`] if `l` is not square or `b.nrows() != l.nrows()`,
 /// [`Error::SingularMatrix`] if any diagonal entry of `l` is zero or non-finite (without
 /// mutating `b`), or [`Error::AllocationFailed`] if workspace growth fails.
-pub fn trsm_lower_left_in_place(
+pub fn trsm_lower_left_in_place<'exec>(
     l: MatRef<'_, f64>,
     b: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_left(l, b.as_ref(), true, "trsm_lower_left")?;
-    trsm_lower_left_impl(l, false, b, par, ws)
+    par.into()
+        .run(|par| trsm_lower_left_impl(l, false, b, par, ws))
 }
 
 /// Solve the unit-lower-triangular matrix system $L X = B$ in place (implicit diagonal
@@ -316,14 +319,15 @@ pub fn trsm_lower_left_in_place(
 ///
 /// Returns [`Error::DimensionMismatch`] if `l` is not square or `b.nrows() != l.nrows()`, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn trsm_unit_lower_left_in_place(
+pub fn trsm_unit_lower_left_in_place<'exec>(
     l: MatRef<'_, f64>,
     b: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_left(l, b.as_ref(), false, "trsm_unit_lower_left")?;
-    trsm_lower_left_impl(l, true, b, par, ws)
+    par.into()
+        .run(|par| trsm_lower_left_impl(l, true, b, par, ws))
 }
 
 /// Solve the transposed lower-triangular matrix system $L^\top X = B$ in place (overwriting
@@ -334,14 +338,15 @@ pub fn trsm_unit_lower_left_in_place(
 /// Returns [`Error::DimensionMismatch`] if `l` is not square or `b.nrows() != l.nrows()`,
 /// [`Error::SingularMatrix`] if any diagonal entry of `l` is zero or non-finite, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn trsm_lower_t_left_in_place(
+pub fn trsm_lower_t_left_in_place<'exec>(
     l: MatRef<'_, f64>,
     b: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_left(l, b.as_ref(), true, "trsm_lower_t_left")?;
-    trsm_upper_left_impl(l.transpose(), b, par, ws)
+    par.into()
+        .run(|par| trsm_upper_left_impl(l.transpose(), b, par, ws))
 }
 
 /// Solve the upper-triangular matrix system $U X = B$ in place (overwriting `b` with $X$)
@@ -352,14 +357,14 @@ pub fn trsm_lower_t_left_in_place(
 /// Returns [`Error::DimensionMismatch`] if `u` is not square or `b.nrows() != u.nrows()`,
 /// [`Error::SingularMatrix`] if any diagonal entry of `u` is zero or non-finite, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn trsm_upper_left_in_place(
+pub fn trsm_upper_left_in_place<'exec>(
     u: MatRef<'_, f64>,
     b: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_left(u, b.as_ref(), true, "trsm_upper_left")?;
-    trsm_upper_left_impl(u, b, par, ws)
+    par.into().run(|par| trsm_upper_left_impl(u, b, par, ws))
 }
 
 /// Solve the transposed upper-triangular matrix system $U^\top X = B$ in place (overwriting
@@ -370,14 +375,15 @@ pub fn trsm_upper_left_in_place(
 /// Returns [`Error::DimensionMismatch`] if `u` is not square or `b.nrows() != u.nrows()`,
 /// [`Error::SingularMatrix`] if any diagonal entry of `u` is zero or non-finite, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn trsm_upper_t_left_in_place(
+pub fn trsm_upper_t_left_in_place<'exec>(
     u: MatRef<'_, f64>,
     b: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_left(u, b.as_ref(), true, "trsm_upper_t_left")?;
-    trsm_lower_left_impl(u.transpose(), false, b, par, ws)
+    par.into()
+        .run(|par| trsm_lower_left_impl(u.transpose(), false, b, par, ws))
 }
 
 /// Solve the right-side transposed lower-triangular system $X L^\top = B$ in place
@@ -391,14 +397,15 @@ pub fn trsm_upper_t_left_in_place(
 /// Returns [`Error::DimensionMismatch`] if `l` is not square or `b.ncols() != l.nrows()`,
 /// [`Error::SingularMatrix`] if any diagonal entry of `l` is zero or non-finite, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn trsm_lower_t_right_in_place(
+pub fn trsm_lower_t_right_in_place<'exec>(
     l: MatRef<'_, f64>,
     b: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_right(l, b.as_ref(), "trsm_lower_t_right")?;
-    trsm_lower_left_impl(l, false, b.transpose_mut(), par, ws)
+    par.into()
+        .run(|par| trsm_lower_left_impl(l, false, b.transpose_mut(), par, ws))
 }
 
 /// Solve the right-side upper-triangular system $X U = B$ in place (overwriting `b` with $X$)
@@ -412,14 +419,15 @@ pub fn trsm_lower_t_right_in_place(
 /// Returns [`Error::DimensionMismatch`] if `u` is not square or `b.ncols() != u.nrows()`,
 /// [`Error::SingularMatrix`] if any diagonal entry of `u` is zero or non-finite, or
 /// [`Error::AllocationFailed`] if workspace growth fails.
-pub fn trsm_upper_right_in_place(
+pub fn trsm_upper_right_in_place<'exec>(
     u: MatRef<'_, f64>,
     b: MatMut<'_, f64>,
-    par: Par,
+    par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_right(u, b.as_ref(), "trsm_upper_right")?;
-    trsm_lower_left_impl(u.transpose(), false, b.transpose_mut(), par, ws)
+    par.into()
+        .run(|par| trsm_lower_left_impl(u.transpose(), false, b.transpose_mut(), par, ws))
 }
 
 #[cfg(test)]

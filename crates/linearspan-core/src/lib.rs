@@ -36,7 +36,7 @@ pub use layout::Layout;
 pub use mat::{Mat, MatMut, MatRef};
 pub use norm::{exact_pow2_scale, frobenius_norm, l2_norm};
 pub use par::{
-    Par, ParallelExecutor, SeqExecutor, auto_factor_par, auto_gemm_par, execute_chunks,
+    Execution, Par, ParallelExecutor, SeqExecutor, auto_factor_par, auto_gemm_par, execute_chunks,
     in_outer_rayon_worker,
 };
 pub use scalar::{Complex64, Float};

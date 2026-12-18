@@ -28,7 +28,7 @@ pub(crate) use qr_iter::tridiag_eig_qr;
 
 use linearspan_blas::{axpy, dot, symmetrize_in_place, syrk_into};
 use linearspan_core::{
-    Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_factor_par, auto_gemm_par,
+    Error, Execution, Mat, MatMut, MatRef, Par, Result, Workspace, auto_factor_par, auto_gemm_par,
     validate_finite_mat_named,
 };
 
@@ -303,13 +303,13 @@ impl SymEig {
     /// # Errors
     ///
     /// Same as [`Self::factor`]. On error `out` can be used again.
-    pub fn factor_into<'a>(
+    pub fn factor_into<'a, 'exec>(
         a: MatRef<'_, f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         out: &'a mut SymEigBuffer,
         ws: &mut Workspace,
     ) -> Result<&'a Self> {
-        Self::compute(a, par, out, ws, true)?;
+        par.into().run(|par| Self::compute(a, par, out, ws, true))?;
         Ok(&out.output)
     }
 

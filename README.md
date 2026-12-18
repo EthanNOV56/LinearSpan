@@ -90,6 +90,11 @@ families with scalar BLAS. Ensure other dependencies do not enable `simd`.
 | `rayon` | Optional Rayon execution for supported operations such as parallel GEMM |
 | `serde` | Optional serialization of finite `Mat<f64>` values as `(rows, columns, row_major_data)` |
 
+For repeated products and dense factorizations, pass the token from
+[`Par::with_batch`](crates/linearspan-blas/README.md#repeat-products-in-one-batch)
+to the workspace-taking calls. This lets a parallel loop enter Rayon once.
+Use `Par::Seq` when a caller already parallelizes over panels or dates.
+
 ## Documentation
 
 - [Numerical decisions, derivations and counterexamples](docs/NUMERICS.md)

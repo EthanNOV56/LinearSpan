@@ -376,4 +376,58 @@ fn blas_and_householder_hot_loops_perform_zero_heap_allocations_after_warmup() {
         syrk_into(0.0, c_rm.as_mut(), 1.0, a_rm.as_ref(), Par::Seq, &mut ws).unwrap();
     }
     assert_eq!(snapshot(), before);
+
+    #[cfg(feature = "rayon")]
+    {
+        let (before, after, identical) = check_parallel_batch().unwrap();
+        assert_eq!(before, after, "warmed parallel batch allocated");
+        assert!(identical, "batch output differs from sequential bits");
+    }
+}
+
+// A single test owns the process-wide allocator. Cross several periods
+// of Rayon's external submission queue inside one worker entry.
+#[cfg(feature = "rayon")]
+fn check_parallel_batch() -> linearspan_core::Result<(AllocSnapshot, AllocSnapshot, bool)> {
+    use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
+    let n = 129;
+    let a = Mat::from_fn(n, n, |i, j| ((i * 89 + j * 13) % 257) as f64 / 64.0 - 2.0);
+    let mut expected = Mat::zeros(n, n);
+    let mut out = Mat::zeros(n, n);
+    let mut ws = Workspace::new();
+    gemm_into(
+        0.,
+        expected.as_mut(),
+        1.,
+        a.as_ref(),
+        a.as_ref(),
+        Par::Seq,
+        &mut ws,
+    )?;
+    let (before, after) = Par::Threads(4).with_batch(|batch| -> linearspan_core::Result<_> {
+        let bytes = gemm_workspace_bytes(n, n, n, batch)?;
+        let mut frame_ws = Workspace::with_capacity_bytes(bytes)?;
+        let mut run = || -> linearspan_core::Result<()> {
+            gemm_into(0., out.as_mut(), 1., a.as_ref(), a.as_ref(), batch, &mut ws)?;
+            gemm_into_with_frame(
+                0.,
+                out.as_mut(),
+                1.,
+                a.as_ref(),
+                a.as_ref(),
+                batch,
+                frame_ws.scope(),
+            )?;
+            Ok(())
+        };
+        run()?;
+        let before = snapshot();
+        for _ in 0..96 {
+            run()?;
+        }
+        Ok((before, snapshot()))
+    })?;
+    let identical =
+        (0..n).all(|j| (0..n).all(|i| out[(i, j)].to_bits() == expected[(i, j)].to_bits()));
+    Ok((before, after, identical))
 }

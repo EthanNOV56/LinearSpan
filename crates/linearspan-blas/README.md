@@ -30,4 +30,38 @@ Matrix kernels use `f64`. For `f32` vectors use `dot_f32` or
 on supported processors. Disable default features for scalar kernels.
 The optional `rayon` feature enables parallel GEMM.
 
+## Repeat products in one batch
+
+When a calling thread submits many parallel kernels, the runtime can
+allocate queue storage even after the matrix workspace is warm.
+`Par::with_batch` enters the pool once and supplies a token for the
+duration of the loop. Use that token both for sizing and for execution.
+
+```rust
+use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
+use linearspan_core::{Mat, Par, Result, Workspace};
+
+fn main() -> Result<()> {
+    let a = Mat::from_fn(128, 128, |i, j| if i == j { 2.0 } else { 0.0 });
+    let mut c = Mat::zeros(128, 128);
+    Par::Threads(4).with_batch(|batch| -> Result<()> {
+        let bytes = gemm_workspace_bytes(128, 128, 128, batch)?;
+        let mut ws = Workspace::with_capacity_bytes(bytes)?;
+        for scale in [0.5, 1.0, 2.0] {
+            gemm_into_with_frame(
+                0.0, c.as_mut(), scale, a.as_ref(), a.as_ref(), batch, ws.scope(),
+            )?;
+            assert_eq!(c[(0, 0)], scale * 4.0);
+        }
+        Ok(())
+    })
+}
+```
+
+The token is copyable within this closure and cannot cross threads.
+Without `rayon`, or when called from another Rayon worker, the batch
+runs sequentially. Initial pool entry, larger shapes, changed budgets
+and error reporting can allocate. The allocation tests cover successful
+warmed calls at a fixed shape and budget.
+
 Requires Rust 1.88 or later. Licensed under MIT or Apache-2.0 at your option.

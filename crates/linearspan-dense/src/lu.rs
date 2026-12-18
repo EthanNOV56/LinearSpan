@@ -18,8 +18,8 @@ use linearspan_blas::{
     trsm_upper_left_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
 };
 use linearspan_core::{
-    Col, ColMut, ColRef, Error, ExactAccumulator, Mat, MatMut, MatRef, Par, Result, Workspace,
-    auto_factor_par, auto_gemm_par, two_prod, validate_finite_mat_named,
+    Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
+    Workspace, auto_factor_par, auto_gemm_par, two_prod, validate_finite_mat_named,
     validate_finite_slice_named,
 };
 
@@ -399,10 +399,10 @@ impl Lu {
     /// not square or `row_perm.len() != a.nrows()`, [`Error::NonFiniteInput`] if any entry of `a`
     /// is non-finite, [`Error::SingularMatrix`] if `a` is numerically singular, or
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on workspace or overflow.
-    pub fn factor_in_place(
+    pub fn factor_in_place<'exec>(
         a: MatMut<'_, f64>,
         row_perm: &mut [usize],
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<f64> {
         let n = validate_non_empty_square_mat("Lu::factor_in_place", a.as_ref())?;
@@ -414,7 +414,8 @@ impl Lu {
             });
         }
         validate_finite_mat_named("a", a.as_ref())?;
-        lu_factor_in_place_validated(a, row_perm, par, ws)
+        par.into()
+            .run(|par| lu_factor_in_place_validated(a, row_perm, par, ws))
     }
 
     /// Solve $A x = b$ into `out` directly from a pre-factored packed `lu` matrix and `row_perm`
@@ -470,14 +471,15 @@ impl Lu {
     ///
     /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
     /// [`Error::SingularMatrix`], [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_mat_with_factor_into(
+    pub fn solve_mat_with_factor_into<'exec>(
         lu: MatRef<'_, f64>,
         row_perm: &[usize],
         b: MatRef<'_, f64>,
         mut out: MatMut<'_, f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
+        let par = par.into();
         let n = validate_non_empty_square_mat("Lu::solve_mat_with_factor_into", lu)?;
         validate_row_perm_indices(row_perm, n, "Lu::solve_mat_with_factor_into")?;
         if b.nrows() != n {
@@ -602,11 +604,11 @@ impl Lu {
     ///
     /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
     /// [`Error::SingularMatrix`], [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_mat_into(
+    pub fn solve_mat_into<'exec>(
         &self,
         b: MatRef<'_, f64>,
         out: MatMut<'_, f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
         Self::solve_mat_with_factor_into(self.lu.as_ref(), &self.row_perm_fwd, b, out, par, ws)
@@ -919,13 +921,14 @@ impl EquilibratedLu {
     ///
     /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
     /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_mat_into(
+    pub fn solve_mat_into<'exec>(
         &self,
         b: MatRef<'_, f64>,
         mut out: MatMut<'_, f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         ws: &mut Workspace,
     ) -> Result<()> {
+        let par = par.into();
         let n = self.dim();
         let nrhs = b.ncols();
         if b.nrows() != n {

@@ -45,6 +45,11 @@
 
 ### API
 
+- `Par::with_batch` enters Rayon once for repeated BLAS products
+  and dense factorizations. Pass the scoped `Execution` token where
+  the signature takes `impl Into<Execution>`. Existing `Par::Seq`,
+  `Par::Threads(n)` and `Par::Auto` arguments still work. Use
+  `Par::default()` if a bare `Default::default()` becomes ambiguous.
 - `syrk_lower_workspace_bytes` and `syrk_lower_into_with_frame` let
   Cholesky retain its pivot scratch across lower-triangle updates.
 

@@ -489,4 +489,71 @@ fn dense_solver_hot_loops_perform_zero_heap_allocations_after_warmup() {
         "warmed dense hot loop performed unexpected deallocations"
     );
     assert_eq!(after.bytes - before.bytes, 0);
+
+    #[cfg(feature = "rayon")]
+    {
+        let (before, after, identical) = check_parallel_factor_batch().unwrap();
+        assert_eq!(before, after, "warmed parallel batch allocated");
+        assert!(identical, "batch output differs from sequential bits");
+    }
+}
+
+#[cfg(feature = "rayon")]
+fn check_parallel_factor_batch() -> linearspan_core::Result<(AllocSnapshot, AllocSnapshot, bool)> {
+    let n = 257;
+    let a = Mat::from_fn(n, n, |i, j| {
+        if i == j {
+            4.0
+        } else {
+            ((i.min(j) * 41 + i.max(j) * 11 + i * j) % 997) as f64 / 131_072.
+        }
+    });
+    let mut ws = Workspace::new();
+    let mut qr = ColPivQrBuffer::default();
+    let mut eig = SymEigBuffer::default();
+    let mut svd = ThinSvdBuffer::default();
+    let mut work = Mat::zeros(n, n);
+    let mut perm = vec![0; n];
+
+    // Store bit patterns rather than comparing floating-point values so
+    // that a change in signed zeros also fails the determinism check.
+    let mut run =
+        |p: linearspan_core::Execution<'_>, bits: &mut Vec<u64>| -> linearspan_core::Result<()> {
+            bits.clear();
+            let mut save = |m: linearspan_core::MatRef<'_, f64>| {
+                for j in 0..m.ncols() {
+                    for i in 0..m.nrows() {
+                        bits.push(m[(i, j)].to_bits());
+                    }
+                }
+            };
+            let src = a.as_ref();
+            work.as_mut().copy_from(src)?;
+            Cholesky::factor_in_place(work.as_mut(), p, &mut ws)?;
+            save(work.as_ref());
+            work.as_mut().copy_from(src)?;
+            Lu::factor_in_place(work.as_mut(), &mut perm, p, &mut ws)?;
+            save(work.as_ref());
+            let q = ColPivQr::factor_into(src, None, p, &mut qr, &mut ws)?;
+            save(q.r_factor());
+            let e = SymEig::factor_into(src, p, &mut eig, &mut ws)?;
+            save(e.eigenvectors());
+            let s = ThinSvd::factor_thin_into(src, p, &mut svd, &mut ws)?;
+            save(s.u());
+            save(s.v());
+            bits.extend(perm.iter().map(|&i| i as u64));
+            bits.extend(e.eigenvalues().iter().map(|x| x.to_bits()));
+            bits.extend(s.singular_values().iter().map(|x| x.to_bits()));
+            Ok(())
+        };
+    let mut expected = Vec::new();
+    run(Par::Seq.into(), &mut expected)?;
+    let mut actual = Vec::with_capacity(expected.len());
+    let (before, after) = Par::Threads(4).with_batch(|batch| -> linearspan_core::Result<_> {
+        run(batch, &mut actual)?;
+        let before = snapshot();
+        run(batch, &mut actual)?;
+        Ok((before, snapshot()))
+    })?;
+    Ok((before, after, actual == expected))
 }

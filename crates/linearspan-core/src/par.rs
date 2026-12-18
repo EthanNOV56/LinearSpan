@@ -49,6 +49,125 @@ impl Par {
     }
 }
 
+/// Policy for one kernel call, optionally tied to the worker that is driving
+/// a batch. Pass a regular [`Par`] directly, or reuse the token supplied by
+/// [`Par::with_batch`] for StatOxide panel fits and repeated risk solves.
+///
+/// A token cannot escape its batch or travel to other threads.
+///
+/// ```compile_fail
+/// use linearspan_core::Par;
+/// let token = Par::Threads(4).with_batch(|batch| batch);
+/// ```
+///
+/// ```compile_fail
+/// use linearspan_core::Par;
+/// Par::Threads(4).with_batch(|batch| std::thread::scope(|s| {
+///     s.spawn(move || { let _copy = batch; });
+/// }));
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct Execution<'batch> {
+    par: Par,
+    #[cfg(feature = "rayon")]
+    root: bool,
+    // A shared reference to Cell is neither Send nor Sync.
+    local: std::marker::PhantomData<&'batch std::cell::Cell<()>>,
+}
+
+impl From<Par> for Execution<'_> {
+    #[inline]
+    fn from(par: Par) -> Self {
+        Self {
+            par,
+            #[cfg(feature = "rayon")]
+            root: false,
+            local: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+thread_local! {
+    // Enabled only inside a library kernel entered through a batch token.
+    // Clear before handing control to Rayon, including on the worker that
+    // invoked the kernel. Ordinary callers and nested tasks stay guarded.
+    static BATCH_ROOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "rayon")]
+struct BatchGuard(bool);
+
+#[cfg(feature = "rayon")]
+impl BatchGuard {
+    #[inline]
+    fn set(value: bool) -> Self {
+        Self(BATCH_ROOT.replace(value))
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for BatchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        BATCH_ROOT.set(self.0);
+    }
+}
+
+impl Execution<'_> {
+    /// Maximum number of partitions in this execution context, before a
+    /// kernel applies any size thresholds. Useful for sizing reusable scratch.
+    #[inline]
+    #[must_use]
+    pub fn partition_budget(self) -> usize {
+        self.run(Par::partition_budget)
+    }
+
+    // For BLAS and dense dispatch only. Nested kernel calls with a plain
+    // Par inherit the current kernel context. User code runs outside it.
+    #[doc(hidden)]
+    #[inline]
+    pub fn run<T>(self, kernel: impl FnOnce(Par) -> T) -> T {
+        #[cfg(feature = "rayon")]
+        let _guard = self.root.then(|| BatchGuard::set(true));
+        kernel(self.par)
+    }
+}
+
+impl Par {
+    /// Enter a parallel pool once for a sequence of reusable kernel calls.
+    ///
+    /// Pass the same [`Execution`] token to each call instead of `self`.
+    /// With Rayon enabled, a parallel request from outside the pool moves
+    /// the batch to a worker. This amortizes task submission and lets
+    /// warmed kernels avoid the external queue's periodic allocations.
+    /// Pool entry and scratch growth may allocate. A batch started inside
+    /// an existing worker runs sequentially, as do [`Par::Seq`], thread
+    /// budgets below two and builds without Rayon.
+    ///
+    /// ```
+    /// use linearspan_core::Par;
+    /// let budget = Par::Threads(4).with_batch(|batch| batch.partition_budget());
+    /// assert!((1..=4).contains(&budget));
+    /// ```
+    #[inline]
+    pub fn with_batch<T: Send>(self, f: impl for<'a> FnOnce(Execution<'a>) -> T + Send) -> T {
+        if matches!(self, Self::Seq | Self::Threads(0 | 1)) {
+            return f(Self::Seq.into());
+        }
+        #[cfg(feature = "rayon")]
+        if rayon::current_thread_index().is_none() {
+            return rayon::scope(|_| {
+                f(Execution {
+                    root: true,
+                    ..self.into()
+                })
+            });
+        }
+        f(Self::Seq.into())
+    }
+}
+
 /// Single-method pluggable execution hook allowing downstream runtimes with custom thread
 /// pools (without depending on `rayon`) to drive LinearSpan chunked kernels.
 ///
@@ -88,7 +207,7 @@ impl ParallelExecutor for SeqExecutor {
 pub fn in_outer_rayon_worker() -> bool {
     #[cfg(feature = "rayon")]
     {
-        rayon::current_thread_index().is_some()
+        rayon::current_thread_index().is_some() && !BATCH_ROOT.get()
     }
     #[cfg(not(feature = "rayon"))]
     {
@@ -158,18 +277,28 @@ pub fn auto_factor_par(m: usize, n: usize) -> Par {
 /// Dispatch `f(start, end)` across deterministic balanced chunks partitioning `0..total`
 /// according to `par`, without requiring downstream kernels to gate on `#[cfg(feature = "rayon")]`.
 ///
+/// [`Par::with_batch`] accepts a sequence of chunked operations. Pass the
+/// batch token to reuse its pool entry. The callback still runs under the
+/// outer-worker guard, including on the worker that entered the batch.
+///
 /// - When `total == 0`, returns immediately without calling `f`.
 /// - When `par` is [`Par::Seq`] or [`Par::Threads(0 | 1)`], when `total <= min_chunk.max(1)`,
 ///   when the `rayon` feature is disabled, or when called inside an outer Rayon worker thread,
 ///   executes `f(0, total)` sequentially on the calling thread.
 /// - Otherwise partitions `0..total` into `parts = min(threads, ceil(total / min_chunk.max(1)))`
 ///   balanced contiguous ranges and executes them via Rayon.
-pub fn execute_chunks(par: Par, total: usize, min_chunk: usize, f: impl Fn(usize, usize) + Sync) {
+pub fn execute_chunks<'exec>(
+    par: impl Into<Execution<'exec>>,
+    total: usize,
+    min_chunk: usize,
+    f: impl Fn(usize, usize) + Sync,
+) {
     if total == 0 {
         return;
     }
+    let par = par.into();
     let chunk = min_chunk.max(1);
-    if matches!(par, Par::Seq | Par::Threads(0 | 1)) || total <= chunk {
+    if matches!(par.par, Par::Seq | Par::Threads(0 | 1)) || total <= chunk {
         f(0, total);
         return;
     }
@@ -190,6 +319,7 @@ pub fn execute_chunks(par: Par, total: usize, min_chunk: usize, f: impl Fn(usize
         }
         let base = total / parts;
         let rem = total % parts;
+        let _guard = BatchGuard::set(false);
         (0..parts).into_par_iter().for_each(|idx| {
             let start = idx * base + idx.min(rem);
             let end = start + base + usize::from(idx < rem);
@@ -276,6 +406,76 @@ mod tests {
         assert_eq!(Par::Auto.partition_budget(), rayon::current_num_threads());
         #[cfg(not(feature = "rayon"))]
         assert_eq!(Par::Threads(7).partition_budget(), 1);
+    }
+
+    #[test]
+    fn batch_reuses_budget_with_sequential_fallback() {
+        for policy in [
+            Par::Seq,
+            Par::Threads(0),
+            Par::Threads(1),
+            Par::Auto,
+            Par::Threads(4),
+        ] {
+            let expected = policy.partition_budget();
+            let calls = AtomicUsize::new(0);
+            policy.with_batch(|batch| {
+                assert_eq!(batch.partition_budget(), expected);
+                execute_chunks(batch, 0, 1, |_, _| panic!("unexpected empty chunk"));
+                execute_chunks(batch, 17, 2, |start, end| {
+                    assert!(end > start && end <= 17);
+                    calls.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            assert_eq!(calls.load(Ordering::Relaxed), expected.min(9));
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn batch_guard_survives_user_tasks_nested_batches_and_unwinding() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        const POLICY: Par = Par::Threads(4);
+        fn guarded() {
+            assert!(in_outer_rayon_worker());
+            assert_eq!(POLICY.partition_budget(), 1);
+            assert_eq!(auto_gemm_par(512, 512, 512), Par::Seq);
+            assert_eq!(auto_factor_par(512, 512), Par::Seq);
+        }
+        rayon::join(
+            || {
+                POLICY.with_batch(|inner| {
+                    guarded();
+                    assert_eq!(inner.partition_budget(), 1);
+                })
+            },
+            guarded,
+        );
+        POLICY.with_batch(|batch| {
+            guarded();
+            rayon::join(guarded, guarded);
+            POLICY.with_batch(|inner| assert_eq!(inner.partition_budget(), 1));
+            assert!(catch_unwind(AssertUnwindSafe(|| batch.run(|_| panic!("kernel")))).is_err());
+            guarded();
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| batch.run(|p| {
+                    assert_eq!(p.partition_budget(), 4);
+                    execute_chunks(p, 16, 1, |i, j| {
+                        guarded();
+                        assert_eq!(j - i, 4);
+                        assert_ne!(i, 0, "worker");
+                    });
+                })))
+                .is_err()
+            );
+            guarded();
+            execute_chunks(batch, 16, 1, |i, j| {
+                guarded();
+                assert_eq!(j - i, 4);
+            });
+            guarded();
+            assert_eq!(batch.partition_budget(), 4);
+        });
     }
 
     #[test]

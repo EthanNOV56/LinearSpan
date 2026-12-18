@@ -10,7 +10,7 @@ mod solve;
 pub(crate) mod weighted;
 
 use linearspan_blas::{axpy, dot};
-use linearspan_core::{Mat, MatRef, Par, Result, Workspace, auto_factor_par};
+use linearspan_core::{Execution, Mat, MatRef, Par, Result, Workspace, auto_factor_par};
 
 /// Block size for BLAS-3 compact-WY Householder panels in [`ColPivQr`].
 #[cfg(not(miri))]
@@ -150,14 +150,15 @@ impl ColPivQr {
     ///
     /// Same errors as [`Self::factor_with_tol_and_par`]. On failure the caller
     /// can retry directly with the same buffer and workspace.
-    pub fn factor_into<'r>(
+    pub fn factor_into<'r, 'exec>(
         a: MatRef<'_, f64>,
         tol: Option<f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         out: &'r mut ColPivQrBuffer,
         ws: &mut Workspace,
     ) -> Result<&'r Self> {
-        out.compute(a, tol, par, false, ws, true)?;
+        par.into()
+            .run(|par| out.compute(a, tol, par, false, ws, true))?;
         Ok(&out.output)
     }
 
@@ -171,14 +172,15 @@ impl ColPivQr {
     ///
     /// Same errors as [`Self::factor_equilibrated_with_tol_and_par`]. Retry
     /// with the same buffer and workspace after any failure.
-    pub fn factor_equilibrated_into<'r>(
+    pub fn factor_equilibrated_into<'r, 'exec>(
         a: MatRef<'_, f64>,
         tol: Option<f64>,
-        par: Par,
+        par: impl Into<Execution<'exec>>,
         out: &'r mut ColPivQrBuffer,
         ws: &mut Workspace,
     ) -> Result<&'r Self> {
-        out.compute(a, tol, par, true, ws, true)?;
+        par.into()
+            .run(|par| out.compute(a, tol, par, true, ws, true))?;
         Ok(&out.output)
     }
 
