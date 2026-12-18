@@ -17,6 +17,9 @@ pub(crate) const BIDIAG_NB: usize = 32;
 #[cfg(miri)]
 pub(crate) const BIDIAG_NB: usize = 16;
 
+/// Partition the long output vectors of the blocked reduction.
+pub(super) const PAR_GEMV_MIN: usize = 320;
+
 /// Panel block size for tall-skinny compact-WY QR pre-reduction (`m >= 1.6 * n`).
 #[cfg(not(miri))]
 pub(crate) const SVD_QR_NB: usize = 48;
@@ -126,8 +129,8 @@ fn reduce_panel_dlabrd(
 ) -> Result<()> {
     let mr = m_mat.nrows();
     let nc = m_mat.ncols();
-    x_mat.fill(0.0);
-    y_mat.fill(0.0);
+    // Later products consume only rows strictly below the panel
+    // diagonal. Active reflectors overwrite these with beta = 0.
 
     for l in 0..nb {
         if l > 0 {
@@ -197,7 +200,7 @@ fn reduce_panel_dlabrd(
             let y_sub = &mut y_col_slice[l + 1..nc];
 
             let m_rect = m_ref.submatrix(l, l + 1, mr - l, nc - l - 1)?;
-            crate::spectral::parallel_segments(par, y_sub, 448, |offset, chunk| {
+            crate::spectral::parallel_segments(par, y_sub, PAR_GEMV_MIN, |offset, chunk| {
                 gemv_t_into(0.0, chunk, 1.0, m_rect.subcols(offset, chunk.len())?, v_l)
             })?;
 
@@ -214,6 +217,12 @@ fn reduce_panel_dlabrd(
             }
 
             scal(tu_val, y_sub);
+        } else {
+            y_mat
+                .reborrow_mut()
+                .col_mut(l)?
+                .subrows_mut(l + 1, nc - l - 1)?
+                .fill(0.0);
         }
 
         let rlen = nc - l - 1;
@@ -256,7 +265,7 @@ fn reduce_panel_dlabrd(
             let x_sub = &mut x_col_slice[l + 1..mr];
 
             let m_sub = m_ref.submatrix(l + 1, l + 1, mr - l - 1, rlen)?;
-            crate::spectral::parallel_segments(par, x_sub, 448, |offset, chunk| {
+            crate::spectral::parallel_segments(par, x_sub, PAR_GEMV_MIN, |offset, chunk| {
                 gemv_into(0.0, chunk, 1.0, m_sub.subrows(offset, chunk.len())?, rslice)
             })?;
 
@@ -273,6 +282,12 @@ fn reduce_panel_dlabrd(
             }
 
             scal(tv_val, x_sub);
+        } else {
+            x_mat
+                .reborrow_mut()
+                .col_mut(l)?
+                .subrows_mut(l + 1, mr - l - 1)?
+                .fill(0.0);
         }
     }
     // Restore the row reflectors once, in contiguous column slices. Within

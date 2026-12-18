@@ -7,10 +7,12 @@
 //! subproblems ($k \le 32$) to [`super::bidiag_svd_qr`].
 
 use linearspan_blas::{
-    apply_givens_cols, apply_givens_rows, blas3::gemm_into_with_frame, givens_rotation,
+    apply_givens_cols, apply_givens_rows, blas1::transpose_tile_col_to_row,
+    blas3::gemm_into_with_frame, givens_rotation,
 };
 use linearspan_core::{
-    Error, Mat, MatMut, Par, Result, Workspace, l2_norm, validate_finite_slice_named,
+    Error, Mat, MatMut, Par, Result, Workspace, WorkspaceFrame, l2_norm,
+    validate_finite_slice_named,
 };
 
 use super::qr_iter::bidiag_svd_qr;
@@ -105,10 +107,39 @@ struct PosPoleEntry {
     v_origin: VOrigin,
 }
 
+// Swap a pair as contiguous columns, including when a child basis
+// has the parent's leading dimension. For V use a transposed view.
+fn swap_basis(mut a: MatMut<'_, f64>, i: usize, j: usize) -> Result<()> {
+    let rows = a.nrows();
+    if rows == 0 {
+        return Ok(());
+    }
+    if a.is_col_major() {
+        let (mut left, mut right) = a.reborrow_mut().split_at_col_mut(j)?;
+        if let (Some(x), Some(y)) = (
+            left.col_slice_mut(0, i, rows),
+            right.col_slice_mut(0, 0, rows),
+        ) {
+            x.swap_with_slice(y);
+            return Ok(());
+        }
+    }
+    for r in 0..rows {
+        let tmp = a[(r, i)];
+        a[(r, i)] = a[(r, j)];
+        a[(r, j)] = tmp;
+    }
+    Ok(())
+}
+
 /// Canonicalize `-0.0 -> +0.0` and sort singular values `d` **descending**
 /// ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$), permuting columns of `u` and rows
 /// of `vt` in lockstep (`0` heap allocations).
-fn sort_svd_descending_in_place(d: &mut [f64], mut u: MatMut<'_, f64>, mut vt: MatMut<'_, f64>) {
+fn sort_svd_descending_in_place(
+    d: &mut [f64],
+    mut u: MatMut<'_, f64>,
+    mut vt: MatMut<'_, f64>,
+) -> Result<()> {
     let k = d.len();
     for val in d.iter_mut() {
         if *val == 0.0 {
@@ -116,13 +147,8 @@ fn sort_svd_descending_in_place(d: &mut [f64], mut u: MatMut<'_, f64>, mut vt: M
         }
     }
     if k <= 1 || d.windows(2).all(|w| w[0] >= w[1]) {
-        return;
+        return Ok(());
     }
-    let want_u = u.nrows() > 0;
-    let want_vt = vt.ncols() > 0;
-    let u_rows = u.nrows();
-    let vt_cols = vt.ncols();
-
     for i in 0..(k - 1) {
         let mut max_idx = i;
         let mut max_val = d[i];
@@ -134,27 +160,45 @@ fn sort_svd_descending_in_place(d: &mut [f64], mut u: MatMut<'_, f64>, mut vt: M
         }
         if max_idx != i {
             d.swap(i, max_idx);
-            if want_u {
-                for r in 0..u_rows {
-                    let tmp = u[(r, i)];
-                    u[(r, i)] = u[(r, max_idx)];
-                    u[(r, max_idx)] = tmp;
-                }
-            }
-            if want_vt {
-                for c in 0..vt_cols {
-                    let tmp = vt[(i, c)];
-                    vt[(i, c)] = vt[(max_idx, c)];
-                    vt[(max_idx, c)] = tmp;
-                }
-            }
+            swap_basis(u.reborrow_mut(), i, max_idx)?;
+            swap_basis(vt.reborrow_mut().transpose_mut(), i, max_idx)?;
         }
     }
+    Ok(())
+}
+
+// Fork once along each path. Larger merges distribute secular
+// columns and matrix products over the full thread budget.
+const FORK_MIN: usize = 224;
+const FORK_RANGE: core::ops::Range<usize> = FORK_MIN..2 * FORK_MIN;
+
+#[derive(Default)]
+pub(crate) struct DcScratch {
+    primary: BranchScratch,
+    sibling: BranchScratch,
+}
+
+impl DcScratch {
+    pub(super) fn prepare(&mut self, n: usize, par: Par) -> Result<()> {
+        if self.primary.rotations.len() < n {
+            self.primary.prepare(n)?;
+        }
+        // A forked right child has strictly fewer than FORK_MIN columns.
+        let width = (n / 2).min(FORK_MIN);
+        if parallel_children(n, par) && self.sibling.rotations.len() < width {
+            self.sibling.prepare(width)?;
+        }
+        Ok(())
+    }
+}
+
+fn parallel_children(n: usize, par: Par) -> bool {
+    cfg!(feature = "rayon") && n >= FORK_MIN && par.partition_budget() > 1
 }
 
 /// All children finish before their parent begins merging.
 #[derive(Default)]
-pub(crate) struct DcScratch {
+struct BranchScratch {
     rotations: Vec<(f64, f64)>,
     merge: MergeScratch,
 }
@@ -186,8 +230,8 @@ struct MergeScratch {
     z_hat: Vec<f64>,
 }
 
-impl DcScratch {
-    pub(super) fn prepare(&mut self, n: usize) -> Result<()> {
+impl BranchScratch {
+    fn prepare(&mut self, n: usize) -> Result<()> {
         use crate::reuse::{reserve, resize};
 
         let m = &mut self.merge;
@@ -232,14 +276,13 @@ fn bidiag_svd_dc_rec(
     mut u_out: MatMut<'_, f64>,
     mut vt_out: MatMut<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
+    mut frame: WorkspaceFrame<'_>,
     scratch: &mut MergeScratch,
     rotations: &mut [(f64, f64)],
+    mut sibling: Option<&mut BranchScratch>,
 ) -> Result<()> {
     let k = d.len();
     if use_qr_leaf(d, e) {
-        u_out.fill(0.0);
-        vt_out.fill(0.0);
         for i in 0..k {
             u_out[(i, i)] = 1.0;
             vt_out[(i, i)] = 1.0;
@@ -259,8 +302,8 @@ fn bidiag_svd_dc_rec(
 
     // 1. Reduce `n1 x (n1 + 1)` top block `B_top = [B_1, e_couple * e_{n1}]` to `[B_1_tilde, 0]`
     //    in `n1` right Givens rotations (`B_top * R_0 = [B_1_tilde, 0]`).
-    // Siblings are sequential. Keep parent rotations in the prefix
-    // across the left child. Along a path the prefixes total less than k.
+    // Keep parent rotations in the prefix across both children.
+    // Along a path the prefixes total less than k.
     let (r0_cs, tail) = rotations.split_at_mut(n1);
     r0_cs.fill((1.0, 0.0));
     {
@@ -282,39 +325,120 @@ fn bidiag_svd_dc_rec(
     }
 
     // 2. Recursively solve square `n1 x n1` `B_1_tilde` and `n2 x n2` `B_2`.
-    u_out.fill(0.0);
-    vt_out.fill(0.0);
-    bidiag_svd_dc_rec(
-        &mut d[0..n1],
-        &mut e[0..(n1 - 1)],
-        u_out.reborrow_mut().submatrix_mut(0, 1, n1, n1)?,
-        vt_out.reborrow_mut().submatrix_mut(1, 0, n1, n1)?,
-        par,
-        ws,
-        scratch,
-        tail,
-    )?;
+    // Both basis blocks were cleared at the root. The siblings write
+    // disjoint rectangles, leaving every other entry zero for this merge.
+    {
+        let (d1, drest) = d.split_at_mut(n1);
+        let d2 = &mut drest[1..];
+        let (e1, erest) = e.split_at_mut(n1 - 1);
+        let e2 = &mut erest[2..];
+
+        // Give independent children disjoint factor views and pieces of
+        // the square merge workspace which the parent has not yet used.
+        let split = if sibling.is_some()
+            && FORK_RANGE.contains(&k)
+            && u_out.is_col_major()
+            && vt_out.is_row_major()
+        {
+            let left = crate::spectral::merge_bytes(n1, n1, 2, Par::Seq)?;
+            let right = crate::spectral::merge_bytes(n2, n2, 2, Par::Seq)?;
+            (left.saturating_add(right) <= frame.remaining_bytes()).then_some(left)
+        } else {
+            None
+        };
+        if let (Some(bytes), Some(other)) = (split, sibling.as_deref_mut()) {
+            let (u_l, u_r) = u_out.reborrow_mut().split_at_col_mut(m + 1)?;
+            let u1 = u_l.submatrix_mut(0, 1, n1, n1)?;
+            let u2 = u_r.subrows_mut(m + 1, n2)?;
+            let (vt_l, vt_r) = vt_out.reborrow_mut().split_at_row_mut(m + 1)?;
+            let vt1 = vt_l.submatrix_mut(1, 0, n1, n1)?;
+            let vt2 = vt_r.subcols_mut(m + 1, n2)?;
+            let (f1, f2) = frame.reborrow().try_split_bytes(bytes)?;
+            let mut jobs = [
+                (d1, e1, u1, vt1, f1, &mut *scratch, tail),
+                (
+                    d2,
+                    e2,
+                    u2,
+                    vt2,
+                    f2,
+                    &mut other.merge,
+                    other.rotations.as_mut_slice(),
+                ),
+            ];
+            crate::spectral::parallel_segments(par, &mut jobs, 2, |_, group| {
+                for (d, e, u, v, f, m, r) in group {
+                    bidiag_svd_dc_rec(
+                        d,
+                        e,
+                        u.reborrow_mut(),
+                        v.reborrow_mut(),
+                        Par::Seq,
+                        f.reborrow(),
+                        m,
+                        r,
+                        None,
+                    )?;
+                }
+                Ok(())
+            })?;
+        } else {
+            bidiag_svd_dc_rec(
+                d1,
+                e1,
+                u_out.reborrow_mut().submatrix_mut(0, 1, n1, n1)?,
+                vt_out.reborrow_mut().submatrix_mut(1, 0, n1, n1)?,
+                par,
+                frame.reborrow(),
+                scratch,
+                tail,
+                sibling.as_deref_mut(),
+            )?;
+            bidiag_svd_dc_rec(
+                d2,
+                e2,
+                u_out.reborrow_mut().submatrix_mut(m + 1, m + 1, n2, n2)?,
+                vt_out.reborrow_mut().submatrix_mut(m + 1, m + 1, n2, n2)?,
+                par,
+                frame.reborrow(),
+                scratch,
+                tail,
+                sibling,
+            )?;
+        }
+    }
     vt_out[(0, n1)] = 1.0;
     {
         // Row 0 holds the null direction. Rotating columns commutes with
         // the row permutation that put the first child into rows 1..=n1.
-        let mut vt1 = vt_out.reborrow_mut().submatrix_mut(0, 0, n1 + 1, n1 + 1)?;
-        for (j, &(c, s)) in r0_cs.iter().enumerate() {
-            if c != 1.0 || s != 0.0 {
-                apply_givens_cols(vt1.reborrow_mut(), j, n1, c, -s)?;
+        let vt1 = vt_out.reborrow_mut().submatrix_mut(0, 0, n1 + 1, n1 + 1)?;
+        let rotate = |mut basis: MatMut<'_, f64>| -> Result<()> {
+            for (j, &(c, s)) in r0_cs.iter().enumerate() {
+                if c != 1.0 || s != 0.0 {
+                    apply_givens_cols(basis.reborrow_mut(), j, n1, c, -s)?;
+                }
             }
+            Ok(())
+        };
+        // Rotate contiguous columns in the idle merge buffer. Skip packing
+        // short or mostly inactive chains.
+        if n1 >= 96
+            && vt1.is_row_major()
+            && r0_cs.iter().filter(|&&(c, s)| c != 1.0 || s != 0.0).count() > n1 / 2
+        {
+            let side = n1 + 1;
+            let (packed, _) = frame.reborrow().try_alloc::<f64>(side * side)?;
+            let mut cols = MatMut::from_col_major_slice_mut(packed, side, side)?;
+            transpose_tile_col_to_row(
+                vt1.as_ref().transpose(),
+                cols.reborrow_mut().transpose_mut(),
+            )?;
+            rotate(cols.reborrow_mut())?;
+            transpose_tile_col_to_row(cols.as_ref(), vt1)?;
+        } else {
+            rotate(vt1)?;
         }
     }
-    bidiag_svd_dc_rec(
-        &mut d[(m + 1)..k],
-        &mut e[(m + 1)..(k - 1)],
-        u_out.reborrow_mut().submatrix_mut(m + 1, m + 1, n2, n2)?,
-        vt_out.reborrow_mut().submatrix_mut(m + 1, m + 1, n2, n2)?,
-        par,
-        ws,
-        scratch,
-        tail,
-    )?;
     let d_orig_arr = &mut scratch.d_orig_arr[..k];
     d_orig_arr[0] = 0.0;
     let z_orig_arr = &mut scratch.z_orig_arr[..k];
@@ -547,7 +671,7 @@ fn bidiag_svd_dc_rec(
         for (p_row, &act_idx) in v_perm_idx.iter().enumerate() {
             v_rows[act_idx] = p_row;
         }
-        let frame = ws.try_scope(crate::spectral::merge_bytes(k, p, 2, par)?)?;
+        let (frame, _) = frame.try_split_bytes(crate::spectral::merge_bytes(k, p, 2, par)?)?;
         let (su_storage, frame) = frame.try_alloc::<f64>(p * p)?;
         let (sv_storage, frame) = frame.try_alloc::<f64>(p * p)?;
         let (perm_storage, mut gemm_frame) = frame.try_alloc::<f64>(k * k)?;
@@ -699,11 +823,11 @@ fn bidiag_svd_dc_rec(
                     .submatrix_mut(start, p_col, end - start, 1)?
                     .copy_from(u_out.as_ref().submatrix(start, src_col, end - start, 1)?)?;
             }
-            if p < k {
+            for j in p..k {
                 u_out
                     .reborrow_mut()
-                    .subcols_mut(p, k - p)?
-                    .copy_from(u_perm.as_ref().subcols(p, k - p)?)?;
+                    .col_mut(j)?
+                    .copy_from(u_perm.as_ref().col(j)?)?;
             }
             if u_k_top_dense == 0 || u_k_top == p_pos {
                 u_out.reborrow_mut().subcols_mut(0, p)?.fill(0.0);
@@ -746,11 +870,11 @@ fn bidiag_svd_dc_rec(
                 .submatrix_mut(p_idx, start, 1, end - start)?
                 .copy_from(vt_out.as_ref().submatrix(src_row, start, 1, end - start)?)?;
         }
-        if p < k {
+        for j in p..k {
             vt_out
                 .reborrow_mut()
-                .subrows_mut(p, k - p)?
-                .copy_from(vt_perm.as_ref().subrows(p, k - p)?)?;
+                .row_mut(j)?
+                .copy_from(vt_perm.as_ref().row(j)?)?;
         }
         if v_k_top_dense == 0 || v_k_top == p {
             vt_out.reborrow_mut().subrows_mut(0, p)?.fill(0.0);
@@ -788,8 +912,7 @@ fn bidiag_svd_dc_rec(
         }
     }
 
-    sort_svd_descending_in_place(d, u_out, vt_out);
-    Ok(())
+    sort_svd_descending_in_place(d, u_out, vt_out)
 }
 
 /// Negate column `col` of `u` (`u.nrows() > 0`).
@@ -894,19 +1017,23 @@ pub(crate) fn bidiag_svd_dc(
             actual: vt.ncols(),
         });
     }
+    // D&C shifts the first child by one column (one row in VT).
+    // Clear each full basis once, then seed only the actual QR blocks.
     if want_u {
         u.fill(0.0);
-        for i in 0..k {
-            u[(i, i)] = 1.0;
-        }
     }
     if want_vt {
         vt.fill(0.0);
-        for i in 0..k {
-            vt[(i, i)] = 1.0;
-        }
     }
     if k <= DC_LEAF {
+        for i in 0..k {
+            if want_u {
+                u[(i, i)] = 1.0;
+            }
+            if want_vt {
+                vt[(i, i)] = 1.0;
+            }
+        }
         return bidiag_svd_qr(d, e, u, vt);
     }
 
@@ -919,6 +1046,16 @@ pub(crate) fn bidiag_svd_dc(
         }
         let b_len = hi - l + 1;
 
+        if b_len <= DC_LEAF {
+            for i in l..=hi {
+                if want_u {
+                    u[(i, i)] = 1.0;
+                }
+                if want_vt {
+                    vt[(i, i)] = 1.0;
+                }
+            }
+        }
         if b_len == 1 {
             if d[l] < 0.0 {
                 d[l] = -d[l];
@@ -990,9 +1127,9 @@ pub(crate) fn bidiag_svd_dc(
             }
         }
 
-        if scratch.rotations.len() < b_len {
-            scratch.prepare(b_len)?;
-        }
+        scratch.prepare(b_len, par)?;
+        let frame = ws.try_scope(crate::spectral::merge_bytes(b_len, b_len, 2, par)?)?;
+        let sibling = parallel_children(b_len, par).then_some(&mut scratch.sibling);
         if want_u && want_vt {
             bidiag_svd_dc_rec(
                 &mut d[l..=hi],
@@ -1000,9 +1137,10 @@ pub(crate) fn bidiag_svd_dc(
                 u.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?,
                 vt.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?,
                 par,
-                ws,
-                &mut scratch.merge,
-                &mut scratch.rotations,
+                frame,
+                &mut scratch.primary.merge,
+                &mut scratch.primary.rotations,
+                sibling,
             )?;
         } else {
             let mut u_blk = Mat::<f64>::try_zeros(b_len, b_len)?;
@@ -1013,9 +1151,10 @@ pub(crate) fn bidiag_svd_dc(
                 u_blk.as_mut(),
                 vt_blk.as_mut(),
                 par,
-                ws,
-                &mut scratch.merge,
-                &mut scratch.rotations,
+                frame,
+                &mut scratch.primary.merge,
+                &mut scratch.primary.rotations,
+                sibling,
             )?;
             if want_u {
                 u.reborrow_mut()
@@ -1044,8 +1183,7 @@ pub(crate) fn bidiag_svd_dc(
         l_end = hi + 1;
     }
 
-    sort_svd_descending_in_place(d, u, vt);
-    Ok(())
+    sort_svd_descending_in_place(d, u, vt)
 }
 
 #[cfg(test)]
@@ -1061,7 +1199,7 @@ mod tests {
             let mut e = vec![1.0; n - 1];
             let mut u = Mat::zeros(n, n);
             let mut vt = Mat::zeros(n, n);
-            let mut scratch = super::DcScratch::default();
+            let mut scratch = super::BranchScratch::default();
             scratch.prepare(n).unwrap();
             super::bidiag_svd_dc_rec(
                 &mut d,
@@ -1069,9 +1207,11 @@ mod tests {
                 u.as_mut(),
                 vt.as_mut(),
                 Par::Seq,
-                &mut ws,
+                ws.try_scope(crate::spectral::merge_bytes(n, n, 2, Par::Seq).unwrap())
+                    .unwrap(),
                 &mut scratch.merge,
                 &mut scratch.rotations,
+                None,
             )
             .unwrap();
             // |det B| = product(sigma_i) exactly for this triangular B.

@@ -126,7 +126,13 @@ impl ThinSvd {
     /// Same error conditions as [`Self::factor_thin`].
     pub fn factor_thin_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
         let mut out = ThinSvdBuffer::default();
-        out.compute(a, par, &mut Workspace::new(), false)?;
+        // Long panels submit two GEMVs per reflector pair. Enter the pool
+        // once, as callers of the reusable interface can do with with_batch.
+        if a.nrows().min(a.ncols()) >= bidiag::PAR_GEMV_MIN && par.partition_budget() > 1 {
+            par.with_batch(|batch| batch.run(|p| out.compute(a, p, &mut Workspace::new(), false)))?;
+        } else {
+            out.compute(a, par, &mut Workspace::new(), false)?;
+        }
         Ok(out.factor)
     }
 

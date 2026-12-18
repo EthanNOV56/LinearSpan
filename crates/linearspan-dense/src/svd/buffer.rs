@@ -94,7 +94,7 @@ impl Scratch {
             )?);
         }
         if n >= SVD_DC_THRESHOLD {
-            self.dc.prepare(n)?;
+            self.dc.prepare(n, inner)?;
             bytes = bytes.max(merge_bytes(n, n, 2, inner)?);
         }
         if n >= SVD_DC_THRESHOLD && slab_wy(n, inner) {
@@ -234,9 +234,20 @@ impl ThinSvdBuffer {
         let scratch = &mut self.scratch;
         let inner = scratch.prepare(tall.nrows(), k, par, ws)?;
         let shift = centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest));
-        for j in 0..k {
-            for i in 0..tall.nrows() {
-                scratch.work[(i, j)] = scale_by_pow2_exp(tall[(i, j)], shift);
+        if shift == 0 {
+            if tall.is_row_major() {
+                linearspan_blas::blas1::transpose_tile_col_to_row(
+                    tall.transpose(),
+                    scratch.work.as_mut().transpose_mut(),
+                )?;
+            } else {
+                scratch.work.as_mut().copy_from(tall)?;
+            }
+        } else {
+            for j in 0..k {
+                for i in 0..tall.nrows() {
+                    scratch.work[(i, j)] = scale_by_pow2_exp(tall[(i, j)], shift);
+                }
             }
         }
         scratch.factor(f, par, inner, ws)?;
@@ -329,6 +340,38 @@ mod tests {
             compare(a, par, &mut out, &mut ws);
             compare(zero.as_ref(), par, &mut out, &mut ws);
             assert_eq!(capacity, ws.capacity_bytes());
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn forked_children_reuse_dirty_workspace_and_preserve_both_bases() {
+        let n = crate::svd::bidiag::PAR_GEMV_MIN + 5;
+        let m = n + 3;
+        let par = Par::Threads(3);
+        let mut ws = Workspace::new();
+        let mut out = ThinSvdBuffer::default();
+        ThinSvd::factor_thin_into(Mat::zeros(m, n).as_ref(), par, &mut out, &mut ws).unwrap();
+        let bytes = ws.capacity_bytes();
+        let dense = Mat::from_fn_row_major(m, n, |i, j| {
+            (((i * 971 + j * 37 + i * j * 11) % 1009) as f64 - 504.0) / 509.
+        });
+        let split = Mat::from_fn(m, n, |i, j| if i == j && i % 3 != 0 { -1.0 } else { 0.0 });
+        for a in [&dense, &split, &dense] {
+            ws.try_alloc::<f64>(bytes / 8).unwrap().0.fill(f64::NAN);
+            let seq = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+            let threaded = ThinSvd::factor_thin_into(a.as_ref(), par, &mut out, &mut ws).unwrap();
+            assert_eq!(ws.capacity_bytes(), bytes);
+            for (x, y) in [
+                (seq.singular_values(), threaded.singular_values()),
+                (seq.u().as_storage_slice(), threaded.u().as_storage_slice()),
+                (seq.v().as_storage_slice(), threaded.v().as_storage_slice()),
+            ] {
+                assert_eq!(x.len(), y.len());
+                for (&lhs, &rhs) in x.iter().zip(y) {
+                    assert_eq!(lhs.to_bits(), rhs.to_bits());
+                }
+            }
         }
     }
 
