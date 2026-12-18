@@ -215,7 +215,8 @@ mod tests {
 
     #[test]
     fn scalar_rotation_fuses_only_the_cosine_product() {
-        let d = 2.0_f64.powi(-27);
+        // The cancellation residual relies on an exact power of two.
+        let d = super::pow2_f64(-27);
         let (x, y) = apply_givens_pair(1.0 - d, 1.0, 1.0 + d, -1.0);
         assert_eq!((x, y), (-d * d, -2.0));
         let (x, y) = apply_givens_pair(1.0, 0.0, -0.0, 0.0);
