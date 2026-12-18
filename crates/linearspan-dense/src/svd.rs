@@ -35,7 +35,7 @@ pub use buffer::ThinSvdBuffer;
 pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
 pub(crate) use qr_iter::bidiag_svd_qr;
 
-use linearspan_blas::{dot, gemv_into, gemv_t_into};
+use linearspan_blas::{blas1::ordered_dot, gemv_into, gemv_t_into};
 use linearspan_core::{
     Col, ColMut, ColRef, Error, Execution, Mat, MatMut, MatRef, Par, Result, Workspace,
     auto_factor_par, auto_gemm_par, validate_finite_mat_named, validate_finite_slice_named,
@@ -625,7 +625,7 @@ impl ThinSvd {
             let u_row = &ut_buf[j * r..(j + 1) * r];
             for i in 0..n {
                 let w_row = &wt_buf[i * r..(i + 1) * r];
-                let raw = dot(w_row, u_row)?;
+                let raw = ordered_dot(w_row, u_row)?;
                 let val = scale_by_pow2_i64(raw, total_unscale);
                 if !val.is_finite() {
                     return Err(Error::NumericalInstability {

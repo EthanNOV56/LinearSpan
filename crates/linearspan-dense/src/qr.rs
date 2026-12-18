@@ -14,7 +14,7 @@ pub(crate) mod weighted;
 
 use std::sync::OnceLock;
 
-use linearspan_blas::{axpy, dot};
+use linearspan_blas::{axpy, blas1::ordered_dot};
 use linearspan_core::{Execution, Mat, MatRef, Par, Result, Workspace, auto_factor_par};
 
 /// Maximum block size for BLAS-3 compact-WY Householder panels in [`ColPivQr`].
@@ -36,7 +36,7 @@ pub(crate) fn apply_householder_to_slice(tau: f64, v_tail: &[f64], x: &mut [f64]
     if tau == 0.0 || x.is_empty() {
         return Ok(());
     }
-    let dot_tail = dot(v_tail, &x[1..])?;
+    let dot_tail = ordered_dot(v_tail, &x[1..])?;
     apply_householder_with_dot(tau, v_tail, x, dot_tail)
 }
 

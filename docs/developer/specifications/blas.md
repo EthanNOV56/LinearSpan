@@ -10,7 +10,8 @@
 
 ### 1.1 BLAS-1 (`f64` first-class; `f32` + widening helpers for `arborsum`)
 - `dot(a: &[f64], b: &[f64]) -> Result<f64>` and `dot_f32(a: &[f32], b: &[f32]) -> Result<f64>` (widening `f32 -> f64` accumulation)
-  - `dot` keeps the four independent FMA chains, pairwise merge and separate scalar tail for finite results. On a non-finite reduction, it checks `a` then `b` for invalid inputs and retries finite products with a single final rounding. An unrepresentable retry is a numerical error.
+  - `dot` uses four independent FMA chains, a pairwise merge and a separate scalar tail for fewer than 512 terms. Longer inputs use [a fixed tree of 512-term blocks](../architecture/numerics.md#when-a-long-dot-product-needs-an-exact-sum), independent of alignment. The long path retries severe cancellation and uncertain scales exactly. At every length a non-finite reduction checks `a` then `b` for invalid inputs and retries finite products with a single final rounding. An unrepresentable retry is a numerical error.
+  - The internal `blas1::ordered_dot` keeps the four-chain order and exact non-finite retry for QR reflectors, projections, Gram inverses, symmetric tridiagonalization and spectral reconstructions.
   - The internal `blas1::dot_4way` contract serves the QR rank screen and Jacobi-PCG recurrence. It reports lost range as `None` so each caller can follow its own failure or fallback rule without allocating on a discarded trial.
 - `axpy(alpha: f64, x: &[f64], y: &mut [f64]) -> Result<()>`
 - `scal(alpha: f64, x: &mut [f64])`

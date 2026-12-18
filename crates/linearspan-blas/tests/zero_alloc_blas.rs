@@ -319,6 +319,13 @@ fn main() {
         // Individual products overflow, but the exact dot is one.
         let a = std::hint::black_box([f64::MAX, f64::MAX, 1.]);
         assert_eq!(linearspan_blas::dot(&a, &[2., -2., 1.]).unwrap(), 1.);
+        let mut v = [0.; 513];
+        v[0] = 2.0_f64.powi(60);
+        v[16] = 1.;
+        v[32] = -v[0];
+        let ones = std::hint::black_box([1.; 513]);
+        assert_eq!(linearspan_blas::dot(&v, &ones).unwrap(), 1.);
+        assert_eq!(linearspan_blas::dot(&ones, &ones).unwrap(), 513.);
         acc += run_all(&mut ws);
     }
     let after = snapshot();

@@ -4,7 +4,10 @@
 use crate::qr_small::validate_tolerance;
 use crate::reuse::reserve;
 use crate::scaled::{Expansion, Scaled, ScaledScratch, sum_products, with_scaled};
-use linearspan_blas::{axpy, blas1::with_fma, dot};
+use linearspan_blas::{
+    axpy,
+    blas1::{ordered_dot, with_fma},
+};
 use linearspan_core::{
     Col, Error, Mat, MatRef, Result, exact_pow2_scale, l2_norm, validate_finite_mat_named,
     validate_finite_slice_named, validate_non_empty_mat,
@@ -167,7 +170,7 @@ fn project_one<T: Into<Scaled> + Copy>(
 fn project_unweighted(cols: &[f64], y: &mut [f64]) -> Result<()> {
     for _ in 0..2 {
         for q in cols.chunks_exact(y.len()) {
-            let alpha = dot(q, y)?;
+            let alpha = ordered_dot(q, y)?;
             if !alpha.is_finite() {
                 return Err(invalid_coefficient());
             }

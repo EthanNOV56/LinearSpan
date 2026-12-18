@@ -3,11 +3,11 @@
 //! orthogonal basis $Q$ using either individual reflectors or compact-WY blocks.
 
 use crate::spectral::checked_reflector;
-use linearspan_blas::blas1::with_fma;
+use linearspan_blas::blas1::{ordered_dot, with_fma};
 use linearspan_blas::blas2::symv_lower_panel_into;
 use linearspan_blas::{
     apply_block_householder_left_in_place, axpy, blas3::syr2k_lower_into,
-    build_block_householder_t, dot, gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
+    build_block_householder_t, gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
 };
 use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace};
 
@@ -83,7 +83,7 @@ pub(crate) fn tridiag_unblocked_col_major(
             symv_into(0.0, p, tau, trail_sq.as_ref(), v)?;
 
             // w = p - 0.5 * tau * (p^T v) * v (overwriting `p`).
-            let pv = dot(p, v)?;
+            let pv = ordered_dot(p, v)?;
             let alpha = -0.5 * tau * pv;
             axpy(alpha, v, p)?;
 
@@ -296,7 +296,7 @@ fn reduce_panel_dlatrd(
         }
 
         scal(tau, w_sub);
-        let alpha = -0.5 * tau * dot(w_sub, v_l)?;
+        let alpha = -0.5 * tau * ordered_dot(w_sub, v_l)?;
         axpy(alpha, v_l, w_sub)?;
     }
 
@@ -523,7 +523,7 @@ pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
                 let g_r = b0 + r;
                 let v_r_at_j = a_buf[g_r * n + (g_col + 1)];
                 let v_r_tail = &a_buf[g_r * n + (g_col + 2)..(g_r + 1) * n];
-                let d_tail = dot(v_r_tail, v_j_tail)?;
+                let d_tail = ordered_dot(v_r_tail, v_j_tail)?;
                 *z_slot = -tau_j * (v_r_at_j + d_tail);
             }
             for r in 0..j_loc {
@@ -544,7 +544,7 @@ pub(crate) fn tridiag_reduce_and_accumulate_in_slices(
             for (loc_r, w_slot) in w_col.iter_mut().enumerate() {
                 let g_col = b0 + loc_r;
                 let v_tail = &a_buf[g_col * n + (g_col + 2)..(g_col + 1) * n];
-                let tail_dot = dot(v_tail, &q_col[loc_r + 1..])?;
+                let tail_dot = ordered_dot(v_tail, &q_col[loc_r + 1..])?;
                 *w_slot = q_col[loc_r] + tail_dot;
             }
             for loc_r in 0..kb {

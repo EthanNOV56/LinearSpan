@@ -34,15 +34,22 @@ pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
 
 /// Compute the inner product of two equal-length slices. Two empty slices give zero.
 ///
-/// Each group of four products updates four independent accumulators by fused
-/// multiply-add. The remaining zero to three products form a separate FMA sum.
-/// The result is `((s0 + s1) + (s2 + s3)) + tail`.
+/// Below 512 entries, each group of four products updates four independent
+/// fused multiply-add (FMA) accumulators. The remaining zero to three terms
+/// form a separate FMA sum. The result is `((s0 + s1) + (s2 + s3)) + tail`.
+/// A finite result is returned even if cancellation or underflow lost bits.
 ///
-/// A finite result is returned as computed, even if cancellation or underflow
-/// lost information. If an intermediate overflows on finite inputs, the retry
-/// sums the original products exactly and rounds once to binary64.
-/// For a single rounding even on finite results, pass triples `[x, y, 1.]`
+/// At 512 entries and above, each block of at most 512 terms uses 16 FMA
+/// chains. A fixed binary tree combines the blocks. The order is independent
+/// of slice alignment and SIMD support. Large cancellation triggers an exact
+/// retry, including whenever the sum of the absolute products is at least
+/// 65,536 times the absolute exact sum. Extreme scales can also trigger it.
+///
+/// For any length, a non-finite reduction on finite inputs retries exactly.
+/// A retry sums the original products and rounds once to binary64.
+/// To request a single rounding for every input, pass triples `[x, y, 1.]`
 /// to [`sum_triple_products`](linearspan_core::exact::sum_triple_products).
+/// The computation takes linear time and constant auxiliary space.
 ///
 /// # Examples
 ///
@@ -78,10 +85,159 @@ pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
 /// nonzero retry result rounds to zero.
 #[inline(always)]
 pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
+    if a.len() >= DOT_BLOCK && a.len() == b.len() {
+        return long_dot(a, b).map_or_else(|| recover_dot(a, b), Ok);
+    }
+    ordered_dot(a, b)
+}
+
+/// Internal reduction for Householder panels, projections, and spectral
+/// reconstructions that must match their four-chain reference order.
+/// Retry a non-finite sum exactly. Use `dot_4way` to handle lost range
+/// in the solver instead.
+#[doc(hidden)]
+#[inline(always)]
+pub fn ordered_dot(a: &[f64], b: &[f64]) -> Result<f64> {
     if let Some(sum) = dot_4way(a, b)? {
         return Ok(sum);
     }
     recover_dot(a, b)
+}
+
+// Bound each FMA chain to 32 terms. All block boundaries are relative
+// to the start of the slice, independent of its address or SIMD support.
+const DOT_BLOCK: usize = 512;
+const DOT_LANES: usize = 16;
+
+#[inline(always)]
+fn dot_block(a: &[f64], b: &[f64], magnitudes: &mut [f64; DOT_LANES]) -> f64 {
+    // Four groups per iteration expose independent loads and FMAs.
+    const STRIP: usize = 4 * DOT_LANES;
+    let mut sums = [0.; DOT_LANES];
+    let (x, rem_x) = a.as_chunks::<STRIP>();
+    let (y, rem_y) = b.as_chunks::<STRIP>();
+    for (x, y) in x.iter().zip(y) {
+        for j in 0..4 {
+            for i in 0..DOT_LANES {
+                let p = j * DOT_LANES + i;
+                sums[i] = x[p].mul_add(y[p], sums[i]);
+                magnitudes[i] += (x[p] * y[p]).abs();
+            }
+        }
+    }
+    let (x, tail_x) = rem_x.as_chunks::<DOT_LANES>();
+    let (y, tail_y) = rem_y.as_chunks::<DOT_LANES>();
+    for (x, y) in x.iter().zip(y) {
+        for i in 0..DOT_LANES {
+            sums[i] = x[i].mul_add(y[i], sums[i]);
+            magnitudes[i] += (x[i] * y[i]).abs();
+        }
+    }
+    for (i, (&x, &y)) in tail_x.iter().zip(tail_y).enumerate() {
+        sums[i] = x.mul_add(y, sums[i]);
+        magnitudes[i] += (x * y).abs();
+    }
+
+    reduce_dot_lanes(sums)
+}
+
+// A set bit at level i of count represents 2^i adjacent blocks.
+struct DotTree {
+    levels: [f64; usize::BITS as usize],
+    count: usize,
+}
+
+impl DotTree {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            levels: [0.; usize::BITS as usize],
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, mut value: f64) {
+        let level = self.count.trailing_ones() as usize;
+        for &left in &self.levels[..level] {
+            value += left;
+        }
+        self.levels[level] = value;
+        self.count += 1;
+    }
+
+    // The caller supplies at least one complete block. Merge the
+    // shortest remaining interval first, with no padding sums.
+    #[inline(always)]
+    fn finish(&self) -> f64 {
+        let mut n = self.count;
+        let mut value = self.levels[n.trailing_zeros() as usize];
+        n &= n - 1;
+        while n != 0 {
+            value += self.levels[n.trailing_zeros() as usize];
+            n &= n - 1;
+        }
+        value
+    }
+}
+
+#[inline(always)]
+fn reduce_dot_lanes(v: [f64; DOT_LANES]) -> f64 {
+    let mut lanes = [0.; 4];
+    for i in 0..4 {
+        lanes[i] = (v[i] + v[i + 4]) + (v[i + 8] + v[i + 12]);
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
+#[inline(always)]
+fn blocked_product(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let mut signed = DotTree::new();
+    let mut absolute = DotTree::new();
+
+    let (x, tail_x) = a.as_chunks::<DOT_BLOCK>();
+    let (y, tail_y) = b.as_chunks::<DOT_BLOCK>();
+    for (x, y) in x.iter().zip(y) {
+        let mut magnitudes = [0.; DOT_LANES];
+        signed.push(dot_block(x, y, &mut magnitudes));
+        absolute.push(reduce_dot_lanes(magnitudes));
+    }
+    if !tail_x.is_empty() {
+        let mut magnitudes = [0.; DOT_LANES];
+        signed.push(dot_block(tail_x, tail_y, &mut magnitudes));
+        absolute.push(reduce_dot_lanes(magnitudes));
+    }
+    (signed.finish(), absolute.finish())
+}
+
+fn long_dot(a: &[f64], b: &[f64]) -> Option<f64> {
+    let (sum, magnitude) = with_fma(
+        #[inline(always)]
+        || blocked_product(a, b),
+    );
+    // Allow for the rounding in both trees before accepting the sign
+    // and scale. Uncertain cases use the exact sum of original products.
+    const MIN: f64 = f64::from_bits((1023 - 900) << 52);
+    const MAX: f64 = f64::from_bits((1023 + 960) << 52);
+    if (MIN..=MAX).contains(&sum.abs()) && magnitude <= 65535.0 * sum.abs() {
+        return Some(sum);
+    }
+    // A zero rounded product can hide underflow. Check the operands
+    // themselves before returning zero for disjoint supports.
+    if sum == 0.0
+        && magnitude == 0.0
+        && with_fma(
+            #[inline(always)]
+            || {
+                a.iter()
+                    .zip(b)
+                    .fold(true, |ok, (&x, &y)| ok & ((x == 0.) | (y == 0.)))
+            },
+        )
+    {
+        return Some(0.0);
+    }
+    None
 }
 
 // No later FMA or addition can turn a non-finite operand back into
@@ -411,6 +567,137 @@ mod tests {
         axpy, dot, dot_f32, l1d_tile_row_stride, scal, transpose_tile_col_to_row,
         transpose_tile_col_to_row_widening, widen_f32_to_f64,
     };
+
+    #[test]
+    fn blocked_dot_preserves_lost_units_and_rounds_subnormal_products_once() {
+        let mut a = [0.; 513];
+        let mut b = [1.; 513];
+        a[0] = 2.0_f64.powi(60);
+        a[16] = 1.;
+        a[32] = -a[0];
+        // The first lane loses the unit before cancellation.
+        assert_eq!(dot(&a[..511], &b[..511]).unwrap(), 0.);
+        assert_eq!(super::ordered_dot(&a, &b).unwrap(), 0.);
+        assert_eq!(dot(&a[..512], &b[..512]).unwrap(), 1.);
+        assert_eq!(dot(&a, &b).unwrap(), 1.);
+        a.fill(0.);
+        let tiny = f64::from_bits(1);
+        a[0] = tiny;
+        b.fill(0.5);
+        assert!(matches!(
+            dot(&a, &b),
+            Err(Error::NumericalInstability { .. })
+        ));
+        a[512] = tiny;
+        assert_eq!(dot(&a, &b).unwrap().to_bits(), 1);
+        a[0] = f64::MAX;
+        b[0] = 2.;
+        assert!(matches!(
+            dot(&a, &b),
+            Err(Error::NumericalInstability { .. })
+        ));
+        a[511] = -a[0];
+        b[511] = 2.;
+        b[512] = 1.;
+        assert_eq!(dot(&a, &b).unwrap().to_bits(), 1);
+    }
+
+    #[test]
+    fn long_dot_checks_cancellation_threshold_zero_support_and_error_order() {
+        let mut a = [0.; 512];
+        let mut b = [1.; 512];
+        for (first, accepted) in [(32768., true), (32768.5, false)] {
+            a[0] = first;
+            a[4] = 1. - first;
+            assert_eq!(super::long_dot(&a, &b).is_some(), accepted);
+            assert_eq!(dot(&a, &b).unwrap(), 1.);
+        }
+        a[0] = 32769.;
+        a[4] = -32768.;
+        a[16] = 2.0_f64.powi(-40);
+        assert_eq!(dot(&a, &b).unwrap(), 1. + a[16]);
+        for i in 0..512 {
+            a[i] = if i % 2 == 0 { -0. } else { f64::MAX };
+            b[i] = if i % 2 == 0 { -1. } else { 0. };
+        }
+        assert_eq!(super::long_dot(&a, &b).unwrap().to_bits(), 0);
+        b[0] = f64::INFINITY;
+        a[511] = f64::NAN;
+        assert!(matches!(
+            dot(&a, &b[..511]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            dot(&a, &b), Err(Error::NonFiniteInput {name, index:511}) if name=="a"
+        ));
+        a[511] = 0.;
+        assert!(matches!(
+            dot(&a, &b), Err(Error::NonFiniteInput {name, index:0}) if name=="b"
+        ));
+    }
+
+    #[test]
+    fn long_dot_acceptance_window_is_inclusive() {
+        for exponent in [-900, 960] {
+            let edge = f64::from_bits(((exponent + 1023) as u64) << 52);
+            let mut a = [0.; 512];
+            a[0] = edge;
+            assert_eq!(super::long_dot(&a, &[1.; 512]), Some(edge));
+            a[0] = if exponent < 0 {
+                edge.next_down()
+            } else {
+                edge.next_up()
+            };
+            assert_eq!(super::long_dot(&a, &[1.; 512]), None);
+            assert_eq!(dot(&a, &[1.; 512]).unwrap(), a[0]);
+        }
+        let mut a = [0.; 512];
+        a[0] = f64::from_bits(2046 << 52);
+        a[1] = -a[0];
+        a[2] = 1.;
+        // Only the absolute sum overflows.
+        assert_eq!(dot(&a, &[1.; 512]).unwrap(), 1.);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn long_dot_matches_a_recursive_tree_across_block_edges_and_alignments() {
+        fn reference(x: &[f64], y: &[f64]) -> f64 {
+            if x.len() > 512 {
+                let mid = x.len().next_power_of_two() / 2;
+                return reference(&x[..mid], &y[..mid]) + reference(&x[mid..], &y[mid..]);
+            }
+            let mut lanes = [0.; 16];
+            for (i, (&a, &b)) in x.iter().zip(y).enumerate() {
+                lanes[i % 16] = a.mul_add(b, lanes[i % 16]);
+            }
+            for step in [4, 8] {
+                for i in (0..16).step_by(2 * step) {
+                    for j in i..i + 4 {
+                        lanes[j] += lanes[j + step];
+                    }
+                }
+            }
+            (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+        }
+
+        for blocks in [1, 2, 3, 4, 7, 8, 15] {
+            for tail in 0..=64 {
+                let n = blocks * 512 + tail;
+                let a: Vec<_> = (0..n).map(|i| (i % 71) as f64 / 23. - 1.).collect();
+                let b: Vec<_> = (0..n).map(|i| (i % 19) as f64 / 11. - 0.25).collect();
+                let expected = reference(&a, &b).to_bits();
+                let (ia, ib) = (tail % 8, (tail / 8) % 8);
+                let mut x = vec![f64::NAN; n + 8];
+                let mut y = x.clone();
+                x[ia..][..n].copy_from_slice(&a);
+                y[ib..][..n].copy_from_slice(&b);
+                for (x, y) in [(&a[..], &b[..]), (&x[ia..][..n], &y[ib..][..n])] {
+                    assert_eq!(dot(x, y).unwrap().to_bits(), expected, "n={n}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn solver_dispatch_is_single_call_and_preserves_fused_rounding() {

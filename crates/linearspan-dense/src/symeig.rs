@@ -30,7 +30,7 @@ mod tridiag;
 pub(crate) use dc::{SYMEIG_DC_THRESHOLD, tridiag_eig_dc};
 pub(crate) use qr_iter::tridiag_eig_qr;
 
-use linearspan_blas::{axpy, dot, symmetrize_in_place, syrk_into};
+use linearspan_blas::{axpy, blas1::ordered_dot, symmetrize_in_place, syrk_into};
 use linearspan_core::{
     Error, Execution, Mat, MatMut, MatRef, Par, Result, Workspace, auto_factor_par, auto_gemm_par,
     validate_finite_mat_named,
@@ -937,7 +937,7 @@ impl SymEig {
             let w_row_j = &work_buf[j * n..(j + 1) * n];
             for i in j..n {
                 let w_row_i = &work_buf[i * n..(i + 1) * n];
-                let raw = dot(w_row_i, w_row_j)?;
+                let raw = ordered_dot(w_row_i, w_row_j)?;
                 let val = scale_by_pow2_i64(raw, unscale_exp).clamp(-max_d, max_d);
                 if !val.is_finite() {
                     return Err(Error::NumericalInstability {
@@ -996,7 +996,7 @@ impl SymEig {
             let w_row_j = &wt_buf[j * n..(j + 1) * n];
             for i in j..n {
                 let w_row_i = &wt_buf[i * n..(i + 1) * n];
-                let raw = dot(w_row_i, w_row_j)?;
+                let raw = ordered_dot(w_row_i, w_row_j)?;
                 let val = scale_by_pow2_i64(raw, unscale_exp);
                 if !val.is_finite() {
                     return Err(Error::NumericalInstability {

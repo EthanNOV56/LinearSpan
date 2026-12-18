@@ -4,6 +4,11 @@
 
 ### Numerical behavior
 
+- `dot` uses a [fixed block reduction](docs/developer/architecture/numerics.md#when-a-long-dot-product-needs-an-exact-sum)
+  from 512 entries onward. The last bits can change. Large cancellation
+  triggers an exact retry, and a nonzero retry result too small to
+  represent returns `NumericalInstability`. Ordered solver reductions
+  retain their previous arithmetic.
 - Scalar and SIMD `gemm_into` round at the same depth boundaries.
   This preserves terms previously lost to cancellation on scalar builds
   and keeps the existing workspace budget.

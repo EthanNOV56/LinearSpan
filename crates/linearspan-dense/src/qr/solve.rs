@@ -4,7 +4,7 @@
 
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place, axpy,
-    dot, trsm_upper_left_in_place, trsm_upper_t_left_in_place, trsv_upper_in_place,
+    blas1::ordered_dot, trsm_upper_left_in_place, trsm_upper_t_left_in_place, trsv_upper_in_place,
     trsv_upper_t_in_place,
 };
 use linearspan_core::{
@@ -632,13 +632,13 @@ impl ColPivQr {
             }
         }
 
-        // Compute symmetric LAUUM product (Y^T Y)[i, j] = dot(Y[i..r, i], Y[i..r, j]) for i >= j,
+        // Compute symmetric LAUUM product (Y^T Y)[i, j] = ordered_dot(Y[i..r, i], Y[i..r, j]) for i >= j,
         // unscale by 2^{-(c_orig_i + c_orig_j)}, and scatter bitwise-symmetrically into `out`.
         for j in 0..r {
             let orig_j = self.col_perm[j];
             let exp_j = i64::from(self.col_exps[orig_j]);
             let y_jj_tail = &y_buf[j * r + j..(j + 1) * r];
-            let diag_piv = dot(y_jj_tail, y_jj_tail)?;
+            let diag_piv = ordered_dot(y_jj_tail, y_jj_tail)?;
             let diag_val = scale_by_pow2_i64(diag_piv, -2 * exp_j);
             if !diag_val.is_finite() || diag_val <= 0.0 {
                 return Err(Error::NumericalInstability {
@@ -654,7 +654,7 @@ impl ColPivQr {
                 let exp_i = i64::from(self.col_exps[orig_i]);
                 let y_col_i = &y_buf[i * r + i..(i + 1) * r];
                 let y_col_j = &y_buf[j * r + i..(j + 1) * r];
-                let prod_piv = dot(y_col_i, y_col_j)?;
+                let prod_piv = ordered_dot(y_col_i, y_col_j)?;
                 let val = scale_by_pow2_i64(prod_piv, -(exp_i + exp_j));
                 if !val.is_finite() {
                     return Err(Error::NumericalInstability {
@@ -788,7 +788,7 @@ impl ColPivQr {
                 for (loc_r, w_slot) in w_col.iter_mut().enumerate() {
                     let v_tail =
                         &qr_flat[(b0 + loc_r) * m + (b0 + loc_r + 1)..(b0 + loc_r + 1) * m];
-                    let tail_dot = dot(v_tail, &q_col[loc_r + 1..])?;
+                    let tail_dot = ordered_dot(v_tail, &q_col[loc_r + 1..])?;
                     *w_slot = q_col[loc_r] + tail_dot;
                 }
             }

@@ -4,8 +4,68 @@
 
 A numerical test should specify what quantity is bounded, in which coordinates,
 and what the routine returns when the bound fails. The examples below explain
-decisions in the [dense](../specifications/dense.md) and
+decisions in the [BLAS kernels](../specifications/blas.md), [dense](../specifications/dense.md) and
 [sparse](../specifications/sparse.md) solvers.
+
+## When a long dot product needs an exact sum
+
+The public [dot product](../../../crates/linearspan-blas/src/blas1.rs)
+uses four ordered FMA chains below 512 terms. For longer inputs, define
+
+$$
+S=\sum_i a_i b_i,\qquad M=\sum_i|a_i b_i|.
+$$
+
+A small $|S|$ compared with $M$ indicates cancellation. Estimate both in
+one pass. Within each block of up to 512 terms, term $i$ updates lane
+$i\bmod16$. The signed sum uses FMA. The magnitude sum adds the absolute
+value of each rounded product. For each $j=0,1,2,3$, form
+$t_j=(v_j+v_{j+4})+(v_{j+8}+v_{j+12})$, then add
+$(t_0+t_1)+(t_2+t_3)$. Reduce blocks in adjacent pairs, carrying an
+unpaired final block to the next level. The stack stores one completed
+subtree per set bit of the block count. The block boundaries depend
+only on the index in the slice.
+
+Assume round to nearest, ties to even, and gradual underflow. Let
+$u=2^{-53}$. A slice of binary64 numbers occupies at most
+`isize::MAX` bytes, so there are fewer than $2^{60}$ terms and at most
+$2^{51}$ blocks on 64-bit targets. A term participates in at most 32
+roundings within a lane, four in the lane merge and 51 in the block
+tree. The separate multiplication for $M$ counts because the first
+addition to zero is exact. For a finite reduction,
+$(1+u)^{87}-1<96u$. An addition of two binary64 values whose sum lies
+in the subnormal range is exact. Each multiplication or FMA can add
+an absolute underflow error of at most $2^{-1075}$. Propagated through
+the remaining additions, these errors sum to less than $2^{-1014}$.
+Consequently both $|\widehat S-S|$ and $|\widehat M-M|$ are bounded by
+
+$$
+96u M + 2^{-1014}.
+$$
+
+Accept a nonzero estimate only for $2^{-900}\le D=|\widehat S|\le 2^{960}$
+and $\widehat M\le\operatorname{RN}(65535D)$. The comparison itself
+stays in range. The two bounds imply
+
+$$
+\frac{M}{D}\le\frac{65535(1+u)+2^{-114}}{1-96u}<65535.5,\qquad
+\frac{|\widehat S-S|}{D}<2^{-30}.
+$$
+
+Thus $S\ne0$, $M/|S|<65536$, and substituting this last bound back into
+the error estimate gives $|\widehat S-S|/|S|<2^{-30}$. This conservative
+bound covers accepted long sums. It does not promise correct rounding.
+
+If both estimates vanish, check that every pair contains an actual
+zero. For instance, two products of $2^{-1074}$ by $1/2$ both round to
+zero individually but their exact sum is $2^{-1074}$. For any unresolved
+case, check the operands in argument order and sum the original products
+exactly before one final rounding. The retry reports a numerical error
+on overflow or if a nonzero exact sum rounds to zero.
+
+The ordered solver reductions keep their own four-chain arithmetic.
+In particular the result of a rank screen or a PCG step must not
+depend on whether the vector crosses the public block threshold.
 
 ## A rounding test for four independent norm accumulators
 
