@@ -48,6 +48,11 @@
 
 ### API
 
+- `ThinSvd::solve_ls_refined_into` can improve a full-column-rank fit
+  using the original design. Each accepted step reduces the squared
+  residual. Rank-deficient and wide designs keep the minimum-norm fit.
+- `ColMut::from` borrows a mutable slice. `CsrView::try_from` checks a
+  borrowed `CsrStorage` for non-finite values before arithmetic.
 - `Par::with_batch` enters Rayon once for repeated BLAS products
   and dense factorizations. Pass the scoped `Execution` token where
   the signature takes `impl Into<Execution>`. Existing `Par::Seq`,
@@ -76,6 +81,12 @@
 
 ### Performance and verification
 
+- The [user guide](docs/user-guide/README.md) explains solver choice,
+  rank-deficient fits, sparse triangles and storage reuse. The
+  [developer guide](docs/developer/README.md) covers verification and release.
+- `just bench-ecosystem` compares with faer, ndarray, nalgebra and NumPy.
+  Use `--scipy` for a separate solver comparison. See the
+  [benchmark report](docs/benchmarks.md) for validation failures and timings.
 - Tall QR panels share a transposed matrix-vector product across four
   columns. Unpivoted trials replay the input only when needed.
 - The Python oracle stream includes analytic roots, small inverse entries,

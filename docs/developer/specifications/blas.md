@@ -33,24 +33,38 @@
 - `householder_reflector(x: &mut [f64]) -> (f64, f64)` (overflow/underflow-safe via `l2_norm` / `exact_pow2_scale`, returning `(beta, tau)`)
 - `block_householder_workspace_bytes(m, k, n, par)` sizes scratch for the build and left application of an `m × k` reflector panel to `n` columns. Both phases reuse one arena, including strided reflector tails.
 - `build_block_householder_t(v: MatRef<'_, f64>, taus: &[f64], t_out: MatMut<'_, f64>, ws)` (compact WY representation $Q = I - V T V^\top$)
-- `apply_block_householder_left_in_place` and `apply_block_householder_transpose_left_in_place` (BLAS-3 GEMM/TRMM panel apply for `ColPivQrSolver`, `hat_diag`, and multi-RHS contrast projections)
+- `apply_block_householder_left_in_place` and `apply_block_householder_transpose_left_in_place` (BLAS-3 GEMM/TRMM panel apply for `ColPivQr`, `hat_diag`, and multi-RHS contrast projections)
 - `givens_rotation(a: f64, b: f64) -> (f64, f64, f64)` (`(c, s, r)` overflow-safe LAPACK `dlartg`-equivalent) and `apply_givens_rows` / `apply_givens_cols`
 
 ---
 
-## 2. BLIS / AVX2+FMA Microkernel Design (`carbon-high` Ownership)
+## 2. AVX2 and FMA dispatch
 
-- **Microkernel geometry (`x86_64` AVX2+FMA, 16 YMM registers):**
-  - `MR = 8` (2 YMM vectors per column), `NR = 6` -> `12` YMM accumulator registers (`2 × 6`) + `2` for streaming `A` panel + `2` for broadcasting `B` panel (`16/16` YMM utilization, zero spills).
-  - Cache-blocking parameters tuned for modern x86 L1d/L2/L3 (e.g., `MC = 96..128`, `KC = 256`, `NC = 1024..2048`), packed into `Workspace` 64B-aligned scratch panels (zero heap allocs after first call).
-- **Small-matrix fast path:** For `m * n * k <= 4096` (or `min(m, n, k) <= 16`), bypass L2/L3 packing and run register-blocked direct microkernels to beat `faer` by 2×–5× on small batches (`alfars-expr`, `alfars-book`, `so-tsa`, `arborsum` leaves).
-- **Dispatch slots:** Clean `simd::dispatch` module so future `aarch64` NEON (`MR = 8, NR = 4` / `MR = 4, NR = 8`) and `x86_64` AVX-512 (`MR = 16, NR = 8`) drop in without touching BLAS-2/3 callers.
+[Dispatch](../../../crates/linearspan-blas/src/simd.rs) checks CPU features at
+runtime. Unsupported targets and builds without `simd` use scalar routines.
 
----
+- The [packed kernels](../../../crates/linearspan-blas/src/simd/packing.rs)
+  use 8 × 6 register tiles and production panel limits `MC = 128`, `KC = 256`,
+  `NC = 1032`. Miri uses smaller panels to exercise the same boundaries.
+- Small GEMM uses direct registers or stack panels for work up to 4,096
+  multiply-adds or any dimension up to 16. For symmetric updates the
+  corresponding small tests use the work volume and the output dimension.
+  Other [direct kernels](../../../crates/linearspan-blas/src/simd/x86_avx2_direct.rs)
+  also depend on shape, strides and scalar coefficients.
+- An overwrite with `alpha = 1` and `beta = 0` can use 16 × 3 strips for
+  unit-stride columns. Misaligned panels may be packed for reuse. The
+  [overwrite path](../../../crates/linearspan-blas/src/simd/x86_avx2.rs)
+  preserves the reduction order across panel boundaries.
+- Row-major [GEMV](../../../crates/linearspan-blas/src/simd/x86_avx2_blas12.rs)
+  interleaves up to eight rows. Aligning long rows rotates then restores
+  the four independent FMA lanes before the final sum.
+
+These are implementation choices. Check the [performance targets](../release-readiness.md)
+on the caller's layouts and sizes before making speed claims.
 
 ## 3. Verification Requirements
 
 1. **Scalar oracle parity:** Every AVX2+FMA kernel tested against its pure-safe `f64::mul_add` scalar reference across dimensions `0..67` (all `MR`/`NR` remainders), row-major / col-major / transposed / strided views, and extreme magnitudes (`1e-200`, `1e200`, subnormals).
 2. **Miri gates:** `just miri` and `just miri-avx2` pass cleanly on all `unsafe` microkernel code (small-to-medium test dimensions exercising packing, full tiles, and remainder edge panels).
-3. **Pure-safe build:** `just lint-no-simd` and `cargo test -p linearspan-blas --no-default-features` pass 100%.
+3. Run `just lint-no-simd` and `cargo test -p linearspan-blas --no-default-features` for the scalar build.
 4. **Zero-alloc:** `CountingAllocator` tests verify `0` heap allocations for `gemm_into`, `syrk_into`, `gram_xtwx_into`, `trsm_*`, and `apply_block_householder_*` with a warmed `Workspace`.

@@ -7,9 +7,10 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 /// Structured error diagnostics returned by LinearSpan routines.
 ///
-/// Library routines reject invalid dimensions, non-finite inputs, rank deficiency,
-/// non-positive-definite pivots, and non-convergence explicitly rather than panicking
-/// or propagating silent `NaN`/`Inf` results.
+/// Match variants to distinguish invalid inputs, factorization failures and
+/// convergence limits. Rank deficiency is an error for operations that require
+/// full rank. Rank-revealing least-squares solvers can return a solution at the
+/// detected rank.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
     /// Invalid configuration, empty matrix where non-empty is required, or index overflow.

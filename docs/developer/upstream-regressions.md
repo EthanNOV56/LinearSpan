@@ -46,6 +46,10 @@ directory has 363. Both include the same zero-matrix exponential test.
 Their union has 1,648. Tests outside the named directories, including
 matrix operations defined in array modules, are outside these counts.
 
+The [roadmap](../ROADMAP.md) groups future work by mathematical operation
+across test suites and APIs. It also identifies selected sparse operations
+outside these directories. Those examples do not change the inventory.
+
 ## faer 0.23.2
 
 | Source and test | LinearSpan case and mathematical check | Benchmark suitability |
@@ -93,6 +97,30 @@ The cases in `crates/linearspan/tests/scipy_regressions.rs` draw on SciPy commit
 | `scipy/linalg/tests/test_solvers.py:920` • `TestSolveSylvester.test_singular_warns` | `scipy_discrete_sylvester_rejects_resonance_for_both_rhs_classes` adapts continuous resonance to the discrete equation X − AXB = C. A reciprocal eigenvalue pair makes one output entry identically zero. Require a singularity error for both inconsistent and nonunique systems. | Error path only. |
 | `scipy/linalg/tests/test_basic.py:307` • `TestSolveHBanded.test_02_lower` | `scipy_pentadiagonal_solve_separates_low_and_high_frequencies` reuses one lower-band factor for the lowest and highest sine modes of the squared Dirichlet second difference. | Time solves separately from factorization and track conditioning as size grows. |
 | `scipy/sparse/linalg/_dsolve/tests/test_linsolve.py:580` • `TestSplu.test_splu_perm` | `scipy_sparse_permutation_restores_disconnected_paths` adapts the permutation check to symmetric sparse Cholesky. Verify inverse permutation and every scaled inverse column using the piecewise linear Green function of each relabeled path. | Time ordering, factorization and individual solves separately. Keep the full inverse check outside timing. |
+
+## Solution spaces and spectral projectors
+
+[These tests](../../crates/linearspan/tests/spectral_regressions.rs) use the
+five-source inventory revisions. Each fixture has an analytic reference.
+
+| Upstream test origins | LinearSpan check |
+| --- | --- |
+| NumPy `numpy/linalg/tests/test_linalg.py:1096` and SciPy `scipy/linalg/tests/test_basic.py:2474` | `deficient_multi_rhs_separates_basic_and_minimum_norm_solutions` uses two column dependencies and known orthogonal noise. QR and SVD agree on fitted values and squared residuals 0, 12 and 3. QR drops coordinates and SVD returns the minimum-norm solution. |
+| SciPy `scipy/linalg/tests/test_basic.py:2760` and faer `faer/src/linalg/evd/mod.rs:1482` | `signed_and_positive_part_inverses_follow_distinct_spectral_sums` rotates the spectrum (2, −2, 8, 0) with a Walsh basis. Verify all four Penrose identities for the signed matrix and its positive part separately. |
+| faer `faer/src/linalg/evd/tridiag_evd.rs:795` and `faer/src/linalg/svd/bidiag_svd.rs:1847` | `weakly_joined_paths_preserve_pair_projectors_across_solver_crossover` couples two path Laplacians at strengths 0, 2ε and 2⁻²⁰. At orders 32 and 128, check paired eigenvalues, whole two-mode projectors and both SVD bases. The absolute Frobenius orthogonality error and relative reconstruction error must each stay within 1e-13. |
+
+## Sparse factor reconstruction
+
+The [sparse Cholesky test](../../crates/linearspan-sparse/src/cholesky.rs)
+`scaled_gram_reconstructs_with_symbolic_fill_after_cancellation` combines the
+Gram-plus-identity property from nalgebra-sparse
+`nalgebra-sparse/tests/unit_tests/cholesky.rs:12–37` and the lower-storage
+AMD case from faer `faer/src/sparse/linalg/amd.rs:1026`. The six-column
+design has a signed bipartite graph. Power-of-two scalings and a permutation
+that differs from its inverse exercise both coordinate transformations.
+An independent graph elimination checks every factor column, including
+a fill entry whose numerical updates cancel exactly. The numeric check
+reconstructs `P D A D Pᵀ = L Lᵀ`.
 
 ## Timed counterparts
 

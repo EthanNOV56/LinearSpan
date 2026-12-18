@@ -6,6 +6,15 @@ Run acceptance tests and benchmarks here. Each consumer schedules migration and
 application CI separately. This replaces the downstream prerequisites in
 [ADR-001](decisions/ADR-001-four-layer-pure-rust-architecture.md) and Waves 5–8.
 
+## Scope of 0.1.0
+
+Keep the first release focused on the caller contracts below. Fix incorrect
+results, performance gaps and API or documentation issues within that scope.
+Evaluate new functionality from other libraries in the
+[post-0.1.0 roadmap](../ROADMAP.md). Additional comparative tests can
+strengthen evidence for an existing requirement. Neither the inventory
+size nor universal coverage of every comparison library is a release target.
+
 ## Caller coverage
 
 Use the [core](specifications/core.md), [BLAS](specifications/blas.md),

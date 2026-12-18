@@ -1,0 +1,57 @@
+# Developer guide
+
+[Documentation](../README.md) · [User guide](../user-guide/README.md) · [Changelog](../../CHANGELOG.md)
+
+## Change the implementation
+
+Read the [architecture](../ARCHITECTURE.md) for dependency direction, layout
+and execution policy. [ADR-001](decisions/ADR-001-four-layer-pure-rust-architecture.md)
+records the original design. Use the [release criteria](release-readiness.md)
+for the current scope.
+
+| Working on | Contract | Code and examples |
+| --- | --- | --- |
+| Views, numerical primitives or scratch | [Core](specifications/core.md) | [linearspan-core](../../crates/linearspan-core/README.md) |
+| Products, triangular solves or SIMD | [BLAS](specifications/blas.md) | [linearspan-blas](../../crates/linearspan-blas/README.md) |
+| Dense factors, spectra or equations | [Dense](specifications/dense.md) | [linearspan-dense](../../crates/linearspan-dense/README.md) |
+| Compressed matrices, ordering or banded solves | [Sparse](specifications/sparse.md) | [linearspan-sparse](../../crates/linearspan-sparse/README.md) |
+| Imports and feature selection | [Facade](../../crates/linearspan/src/lib.rs) | [Caller examples](../../crates/linearspan/tests/caller_contracts.rs) |
+
+Start a numerical change with a failing property or measured workload.
+Keep test inputs independent of the implementation. Check the
+[numerical reasoning](../NUMERICS.md) for error bounds, counterexamples and
+cases that distinguish two mathematically different answers.
+
+## Verify a change
+
+Run the commands from the repository root, one at a time. The workspace
+uses Rust 2024, MSRV 1.88 and four build jobs. [The recipes](../../justfile)
+show the exact toolchains and flags.
+
+| Change | Local checks |
+| --- | --- |
+| Every change | `just ci` runs formatting, Clippy, policy, dependency audit, rustdoc, build, MSRV and tests. |
+| Features or dispatch | `just lint-no-simd`, `cargo test --no-default-features --features dense,sparse` and `cargo test --workspace --all-features` |
+| Audited low-level files | `just miri` and `just miri-avx2` with nightly Miri. Check the [allowlist](../../tools/policy.toml) first. |
+| Scratch or allocation behavior | Run the affected crate's `zero_alloc_*` integration test. Warm the operation at the measured shape and thread budget. |
+| Package contents | `just publish-check` lists the archives and builds their contents locally. |
+
+## Evaluate accuracy and speed
+
+- `just bench --oracles` checks NIST fits, faer comparisons and symbolic fill.
+- `just bench --scipy` checks numerical outputs using NumPy, SciPy and
+  independent rational or analytic references.
+- `just bench --bench-small` times small Rust kernels.
+  `just bench-ecosystem --smoke` checks the Rust and NumPy benchmark
+  adapters. `just bench-ecosystem --scipy` times the separate solver suite.
+  Follow the [measurement protocol](../benchmarks.md) for repeated runs.
+- [Upstream regressions](upstream-regressions.md) records where a test
+  property came from and how to reproduce the static inventory. The
+  application libraries and published crates need no Python installation.
+
+## Decide what ships
+
+Use the [0.1.0 checklist](release-readiness.md) for current caller needs,
+numerical thresholds, timing evidence and packaging. File new mathematical
+capabilities in the [post-0.1.0 roadmap](../ROADMAP.md). An item there
+does not enlarge the first release.

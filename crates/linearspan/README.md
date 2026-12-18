@@ -1,13 +1,16 @@
 # LinearSpan
 
 Use `linearspan` to access the matrix types, BLAS kernels and solvers through
-one dependency. For a symmetric positive definite matrix, factor once and
-call `solve` for each right-hand side.
+one dependency. The dependency below targets the 0.1 release. Before
+publication, use the path to `crates/linearspan` in a local checkout.
 
 ```toml
 [dependencies]
 linearspan = "0.1"
 ```
+
+For a symmetric positive definite matrix, factor once and call `solve`
+for each right-hand side.
 
 ```rust
 use linearspan::{Cholesky, Col, MatRef, Result};
@@ -23,9 +26,17 @@ fn main() -> Result<()> {
 }
 ```
 
-For general square systems use `Lu`. For least squares use `ColPivQr`.
-For sparse positive definite systems use `SparseCholesky` with `CscMat`.
-The solvers take `f64` inputs.
+## Choose a solver
+
+The solvers take `f64` inputs. For a nonsingular square system use `Lu`
+when you cannot assume symmetry and positive definiteness.
+
+- For least squares, `ColPivQr` selects independent columns and sets
+  dependent coefficients to zero. Use `ThinSvd` when you want the
+  smallest Euclidean norm among solutions at the chosen rank.
+- For sparse symmetric positive definite systems, store the lower triangle
+  in `CscMat` for `SparseCholesky`. Supply the full symmetric matrix for
+  `CscMat::solve_spd_cg_into`.
 
 ## Cargo features
 

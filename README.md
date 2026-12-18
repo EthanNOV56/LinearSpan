@@ -11,6 +11,11 @@ LinearSpan is a pure Rust linear algebra library for dense, sparse and banded
 systems. Borrow row-major or column-major buffers, multiply matrices and solve
 systems through the `linearspan` crate. Requires Rust 1.88 or later.
 
+[User guide](docs/user-guide/README.md) · [Documentation](docs/README.md) · [Developer guide](docs/developer/README.md)
+
+**Pre-release.** The examples below use a local checkout. See the
+[0.1.0 criteria](docs/developer/release-readiness.md) for current status.
+
 ## Solve a linear system
 
 To use a local checkout, adjust the dependency path below relative to your
@@ -64,10 +69,11 @@ fn main() -> Result<()> {
 | Multiply dense matrices | `blas::gemm` for an owned result or `blas::gemm_into` for reusable output and scratch |
 | Solve a general nonsingular square system | `Lu::factor`, then `solve` |
 | Fit a full-column-rank least-squares model | `ColPivQr::factor_equilibrated`, then `solve_ls` |
+| Fit dependent columns | [Basic QR or minimum-norm SVD](docs/user-guide/least-squares.md) |
 | Refit a changing design | [Reusable QR, SVD and eigenvalue buffers](crates/linearspan-dense/README.md#refit-a-changing-design) |
-| Count symbolic fill for an external elimination order | [`strict_lnz_for_order`](crates/linearspan-sparse/README.md#count-fill-for-a-given-order) |
+| Count symbolic fill for an external elimination order | [`strict_lnz_for_order`](crates/linearspan-sparse/README.md#count-fill-for-a-given-ordering) |
 | Compute singular values or symmetric eigenvalues | `ThinSvd` or `SymEig` |
-| Solve a sparse SPD system | `SparseCholesky` for CSC input or `solve_spd_cg_into` for iterative solution |
+| Solve a sparse SPD system | [Lower CSC for `SparseCholesky` or full CSC for `solve_spd_cg_into`](docs/user-guide/storage.md#sparse-inputs) |
 | Solve an SPD system stored by diagonals | `BandedCholesky` |
 
 Dense storage and CSR/CSC views support `f32` and `f64`. Matrix multiplication
@@ -97,28 +103,12 @@ Use `Par::Seq` when a caller already parallelizes over panels or dates.
 
 ## Documentation
 
-- [Numerical decisions, derivations and counterexamples](docs/NUMERICS.md)
-- [Architecture and memory model](docs/ARCHITECTURE.md)
-- [Measured performance and numerical accuracy](docs/benchmarks.md)
-- [Linear algebra regressions from faer, ndarray, nalgebra, NumPy and SciPy](docs/developer/upstream-regressions.md)
-- [Release criteria and caller coverage](docs/developer/release-readiness.md)
-- [Core types](crates/linearspan-core/README.md) and [BLAS kernels](crates/linearspan-blas/README.md)
-- [Dense solvers](crates/linearspan-dense/README.md) and [sparse solvers](crates/linearspan-sparse/README.md)
+The [documentation index](docs/README.md) gives separate paths for using,
+evaluating and contributing to LinearSpan.
 
-## Verification
-
-```bash
-just check      # fmt, clippy (-D warnings), policy guard, cargo-deny, rustdoc, cargo check
-just msrv       # verify Rust 1.88 MSRV across all publishable crates
-just test       # workspace unit, integration, and doc tests
-just miri       # Miri strict-provenance checks on L0/L1 crates
-just miri-avx2  # Miri strict-provenance + AVX2+FMA checks on L1 SIMD kernels
-just bench --oracles    # NIST StRD and faer differential checks
-just bench --scipy      # independent comparisons via python3 with NumPy and SciPy
-just bench --bench-small  # single-thread small matrix timings
-just bench-ecosystem --smoke  # quick four-library integration check, requires NumPy
-just bench-ecosystem --scipy  # dense, banded, sparse and matrix equation timings
-```
+- **Using the library** — [choose a solver](docs/user-guide/README.md#choose-a-solver), [borrow buffers and reuse storage](docs/user-guide/storage.md) or [interpret an error](docs/user-guide/README.md#when-a-solve-fails).
+- **Checking results** — read the [numerical derivations](docs/NUMERICS.md) and [benchmark results](docs/benchmarks.md).
+- **Contributing** — start with the [developer guide](docs/developer/README.md) for architecture, crate contracts and verification. The [roadmap](docs/ROADMAP.md) covers work after 0.1.0.
 
 ## License
 
