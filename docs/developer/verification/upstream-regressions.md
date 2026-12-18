@@ -1,10 +1,12 @@
 # Upstream regression provenance
 
+[Developer guide](../README.md) · [Benchmark protocol](benchmarks.md#current-comparison-protocol) · [Roadmap](../roadmap.md)
+
 `crates/linearspan/tests/upstream_regressions.rs` exercises the public Rust API. The cases were derived from mathematical properties in the installed source distributions below. All inputs and reference calculations are independent. No upstream code, fixtures, runtime dependencies or random generators are required. Paths are relative to the unpacked crate or Python distribution. Line numbers identify the inspected versions.
 
 ## Inventory of linear algebra tests
 
-The [inventory tool](../../tools/upstream_linalg.py) reads source files in
+The [inventory tool](../../../tools/upstream_linalg.py) reads source files in
 directories named `linalg`. Store the five checkouts separately from production
 code under an ignored source root. To regenerate the index, run the following
 from the workspace root.
@@ -46,7 +48,7 @@ directory has 363. Both include the same zero-matrix exponential test.
 Their union has 1,648. Tests outside the named directories, including
 matrix operations defined in array modules, are outside these counts.
 
-The [roadmap](../ROADMAP.md) groups future work by mathematical operation
+The [roadmap](../roadmap.md) groups future work by mathematical operation
 across test suites and APIs. It also identifies selected sparse operations
 outside these directories. Those examples do not change the inventory.
 
@@ -100,7 +102,7 @@ The cases in `crates/linearspan/tests/scipy_regressions.rs` draw on SciPy commit
 
 ## Solution spaces and spectral projectors
 
-[These tests](../../crates/linearspan/tests/spectral_regressions.rs) use the
+[These tests](../../../crates/linearspan/tests/spectral_regressions.rs) use the
 five-source inventory revisions. Each fixture has an analytic reference.
 
 | Upstream test origins | LinearSpan check |
@@ -111,7 +113,7 @@ five-source inventory revisions. Each fixture has an analytic reference.
 
 ## Sparse factor reconstruction
 
-The [sparse Cholesky test](../../crates/linearspan-sparse/src/cholesky.rs)
+The [sparse Cholesky test](../../../crates/linearspan-sparse/src/cholesky.rs)
 `scaled_gram_reconstructs_with_symbolic_fill_after_cancellation` combines the
 Gram-plus-identity property from nalgebra-sparse
 `nalgebra-sparse/tests/unit_tests/cholesky.rs:12–37` and the lower-storage
@@ -124,7 +126,7 @@ reconstructs `P D A D Pᵀ = L Lᵀ`.
 
 ## Timed counterparts
 
-[The ecosystem schedule](../../tools/ecosystem_plan.py) rebuilds the following
+[The ecosystem schedule](../../../tools/ecosystem_plan.py) rebuilds the following
 properties independently. Inputs and expected results are checked outside
 timing. A measured batch invokes a numeric operation only.
 

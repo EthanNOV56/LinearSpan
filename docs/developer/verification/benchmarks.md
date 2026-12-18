@@ -1,6 +1,6 @@
 # LinearSpan performance and numerical accuracy
 
-[Documentation](README.md) · [Reproduce the measurements](#reproducing-the-current-suite) · [0.1.0 criteria](developer/release-readiness.md)
+[Documentation](../../README.md) · [Reproduce the measurements](#reproducing-the-current-suite) · [0.1.0 criteria](../release-readiness.md)
 
 ## Measured on 2026-12-18
 
@@ -97,7 +97,7 @@ For the clustered 1,024-order SVD the relative reconstruction error was
 
 The certificate column caps reported digits at 15. The second column of
 results uses rational arithmetic without a display cap. On Filip,
-[centering before computing powers](NUMERICS.md#recovering-the-coefficients-of-the-original-polynomial)
+[centering before computing powers](../architecture/numerics.md#recovering-the-coefficients-of-the-original-polynomial)
 and converting back gave 13.88 certificate digits. That fit uses a different
 rounded design.
 
@@ -106,17 +106,17 @@ For the former 74-pair suite and its measurements, see
 
 ## Current comparison protocol
 
-The [case list](../tools/benchmark_cases.tsv) has 130 required pairs and 11
+The [case list](../../../tools/benchmark_cases.tsv) has 130 required pairs and 11
 one-sided observations in the full suite. The small suite has 20 pairs.
 Each pair uses the same input and iteration count on both sides.
-[Sample order](../crates/linearspan-bench/src/timing.rs) alternates between
+[Sample order](../../../crates/linearspan-bench/src/timing.rs) alternates between
 LinearSpan first and baseline first, including warm-up rounds. The TSV
 records the baseline and version, validation status, warm-up count,
 calls per batch and chronological integer nanoseconds for whole timed
 batches. The comparison tool recomputes per-call minima and medians and
 rejects mismatched versions or sample plans.
 
-- [QR](../crates/linearspan-bench/src/qr_cases.rs) uses four designs.
+- [QR](../../../crates/linearspan-bench/src/qr_cases.rs) uses four designs.
   The unmodified input compares adaptive factorization with faer CPQR.
   A zero first column triggers pivoting at the initial screen. A nonzero
   duplicate of the first column at the end also forces pivoting, after
@@ -126,43 +126,43 @@ rejects mismatched versions or sample plans.
   that the input order survives and compares with faer unpivoted QR.
   Each design checks the permutation, rank and Gram identity. The separate
   unpivoted timing on the unmodified design is a diagnostic.
-- [Grid](../crates/linearspan-bench/src/grid_reference.rs) ordering includes
+- [Grid](../../../crates/linearspan-bench/src/grid_reference.rs) ordering includes
   symbolic fill on both sides. Independent elimination-tree walks check the
   strict lower count for each permutation. The Jacobi-PCG proxy rebuilds
   the preconditioner and checks symmetry. Both solves start at zero, allow
   2,000 steps and must meet a recomputed relative residual of 1e-10.
-- [HP filtering](../crates/linearspan-bench/src/hp_reference.rs) uses a
+- [HP filtering](../../../crates/linearspan-bench/src/hp_reference.rs) uses a
   pentadiagonal LDLᵀ reference for factor-and-solve, repeated solve and
   two selected-inverse traces. The general CSC solve is an observation.
   The HP and PCG proxies are independent local algorithms for ordinary
   scales. Direct comparisons with application implementations remain open.
 
-- [Small QR](../crates/linearspan-bench/src/batch_qr.rs) includes 10,000
+- [Small QR](../../../crates/linearspan-bench/src/batch_qr.rs) includes 10,000
   distinct row-major 20 × 5 problems. Both implementations retain the
   coefficients. Validation includes the least-squares stationarity residual.
-- [ArborSum](../crates/linearspan-bench/src/arbor_bench.rs) covers packed
+- [ArborSum](../../../crates/linearspan-bench/src/arbor_bench.rs) covers packed
   and padded tiles with optional widening, short and long `f32` dot
   products, and packed and strided CSR scores with seven outputs.
-- [alfa.rs](../crates/linearspan-bench/src/alfa_bench.rs) compares the
+- [alfa.rs](../../../crates/linearspan-bench/src/alfa_bench.rs) compares the
   Newton step for 32 and 128 variables, accumulating a Gram matrix, and
   projecting 100,000 distinct responses with and without building the
   weighted basis each time. Both application suites use local proxies.
   The separate 252 × 1,000 risk fixture forms the full 1,000 × 1,000
   matrix `diag(d) + BᵀB / 251` from row-major data.
 
-[Output checks](../crates/linearspan-bench/src/timing_checks.rs) run outside
+[Output checks](../../../crates/linearspan-bench/src/timing_checks.rs) run outside
 the timers. Passing a validation check on one fixture says nothing about
-timing on other inputs. The [release criteria](developer/release-readiness.md)
+timing on other inputs. The [release criteria](../release-readiness.md)
 also require independent numerical, memory and caller evidence.
 
 ## Ecosystem comparisons
 
-The [separate catalog](../tools/ecosystem_plan.py) defines 206 required pairs,
-including 41 from [upstream properties](developer/upstream-regressions.md#timed-counterparts).
+The [separate catalog](../../../tools/ecosystem_plan.py) defines 206 required pairs,
+including 41 from [upstream properties](upstream-regressions.md#timed-counterparts).
 The unpublished `linearspan-bench` crate pins faer 0.23.2, nalgebra 0.34.2
 and ndarray 0.17.2. Its Python driver reports NumPy and the linked BLAS
 version. No published crate links any of them. The tests derived from
-[upstream properties](developer/upstream-regressions.md) run with the Rust
+[upstream properties](upstream-regressions.md) run with the Rust
 facade on its own.
 
 | Contract | Included baselines |
@@ -188,7 +188,7 @@ cases require a solution, allowing different algorithms. The NumPy path
 includes Python dispatch and records a separate no-op loop cost. A tiny
 matrix measures that public call path as well as arithmetic.
 
-The [driver](../tools/benchmark_ecosystem.py) generates each binary64
+The [driver](../../../tools/benchmark_ecosystem.py) generates each binary64
 fixture once from a fixed PCG64 seed. Rust workers receive its physical
 bytes. A separate NumPy process verifies regenerated bytes by SHA-256.
 On one thread the pair alternates after each timed batch. For four
@@ -199,7 +199,7 @@ Startup, data transfer and result extraction stay outside all timers.
 `--profile` additionally samples Linux scheduler time outside the timed
 runs. CPU time includes spinning and cannot establish useful scaling.
 
-The [untimed checks](../tools/ecosystem_validation.py) require finite
+The [untimed checks](../../../tools/ecosystem_validation.py) require finite
 results and normalized errors at most 1e-12 for dense comparisons. They check symmetry bit for
 bit and recompute selected dot products with `math.fsum`. Eigensystems
 and SVD must pass both relative Frobenius reconstruction and orthogonality
@@ -212,7 +212,7 @@ The driver finishes the suite and returns status 3 on numerical failures.
 `just bench-ecosystem --scipy` runs 30 separate pairs. The ordinary ecosystem
 suite requires only NumPy. The specialist suite imports SciPy in the Python
 workers and records its version, BLAS, LAPACK and NumPy in the TSV. The
-[adapters](../tools/scipy_benchmark.py) keep driver IDs separate. Two calls
+[adapters](../../../tools/scipy_benchmark.py) keep driver IDs separate. Two calls
 linked to the same library can share the underlying numerical code.
 
 | Problem | Driver or method | Matched result |
@@ -272,7 +272,7 @@ python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-
 python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-8-*.tsv
 ```
 
-The [comparison tool](../tools/compare_benchmarks.py) checks each run against
+The [comparison tool](../../../tools/compare_benchmarks.py) checks each run against
 its suite catalog. In strict mode, every required
 row must have a paired baseline and win in **every** run. Exit status 1
 flags a miss or an unresolved comparison. Status 2 flags malformed or

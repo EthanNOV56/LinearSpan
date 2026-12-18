@@ -9,7 +9,7 @@
   a dense cluster of 1,024 singular values.
 - Dense, sparse and banded Cholesky inspect sensitive pivots and the
   rest of each corrected column using original matrix minors. The
-  [numerical guide](docs/NUMERICS.md) describes the screening heuristic
+  [numerical guide](docs/developer/architecture/numerics.md) describes the screening heuristic
   and the bounded fallback for large components.
 - Real Schur retains coupled pairs across changes of scale. Request
   `real_eigenvalues` when only the roots are needed. A representable
@@ -31,7 +31,7 @@
 
 - QR updates trailing column norms even when the reflector is the identity.
   A column separation check guards the unpivoted path on ill-conditioned
-  triangular designs. See [numerical decisions](docs/NUMERICS.md).
+  triangular designs. See [numerical decisions](docs/developer/architecture/numerics.md).
 - Lyapunov symmetry testing preserves small asymmetric right-hand sides.
   Jacobi-PCG verifies the returned solution when unscaling rounds it.
 - Equilibrated, full-column-rank QR can apply one residual correction to
@@ -86,7 +86,7 @@
   [developer guide](docs/developer/README.md) covers verification and release.
 - `just bench-ecosystem` compares with faer, ndarray, nalgebra and NumPy.
   Use `--scipy` for a separate solver comparison. See the
-  [benchmark report](docs/benchmarks.md) for validation failures and timings.
+  [benchmark report](docs/developer/verification/benchmarks.md) for validation failures and timings.
 - Tall QR panels share a transposed matrix-vector product across four
   columns. Unpivoted trials replay the input only when needed.
 - The Python oracle stream includes analytic roots, small inverse entries,
@@ -115,5 +115,5 @@
   independent NumPy and SciPy checks.
 - Export unrounded median and minimum times with `--bench-tsv` or
   `--bench-small-tsv`. Compare repeated runs with `tools/compare_benchmarks.py`.
-- See [measurements](docs/benchmarks.md) and
+- See [measurements](docs/developer/verification/benchmarks.md) and
   [release criteria](docs/developer/release-readiness.md) for open work.

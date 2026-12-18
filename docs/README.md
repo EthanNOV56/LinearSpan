@@ -1,10 +1,11 @@
 # LinearSpan documentation
 
-## Use the library
+| Audience | Guide |
+| --- | --- |
+| Rust developers using LinearSpan in an application | [User guide](user-guide/README.md) |
+| Numerical reviewers, contributors and release maintainers | [Developer guide](developer/README.md) |
 
-Start with the [user guide](user-guide/README.md). The examples use the
-`linearspan` crate and return `Result` so input and numerical errors reach
-your application.
+## Use the library
 
 | I want to… | Start here |
 | --- | --- |
@@ -14,15 +15,12 @@ your application.
 | Borrow existing buffers or reduce allocations | [Layouts and reuse](user-guide/storage.md) |
 | Pick a triangle convention or handle a failed solve | [Sparse inputs](user-guide/storage.md#sparse-inputs) and [errors](user-guide/README.md#when-a-solve-fails) |
 
-## Develop or evaluate LinearSpan
-
-The [developer guide](developer/README.md) links the code, specifications
-and verification commands.
+## Evaluate or contribute to LinearSpan
 
 | I want to… | Start here |
 | --- | --- |
-| Check a mathematical assumption | [Numerical decisions, derivations and counterexamples](NUMERICS.md) |
-| Change a kernel or a solver | [Architecture](ARCHITECTURE.md) and [crate contracts](developer/README.md#change-the-implementation) |
-| Reproduce a correctness or speed claim | [Test origins](developer/upstream-regressions.md) and [measurements](benchmarks.md) |
+| Check a mathematical assumption | [Numerical decisions, derivations and counterexamples](developer/architecture/numerics.md) |
+| Change a kernel or a solver | [Architecture](developer/architecture/overview.md) and [crate contracts](developer/README.md#change-the-implementation) |
+| Reproduce a correctness or speed claim | [Test origins](developer/verification/upstream-regressions.md) and [measurements](developer/verification/benchmarks.md) |
 | Assess the first release | [0.1.0 acceptance criteria](developer/release-readiness.md) |
-| Explore later capabilities | [Post-0.1.0 roadmap](ROADMAP.md) |
+| Explore later capabilities | [Post-0.1.0 roadmap](developer/roadmap.md) |

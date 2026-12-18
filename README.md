@@ -107,8 +107,8 @@ The [documentation index](docs/README.md) gives separate paths for using,
 evaluating and contributing to LinearSpan.
 
 - **Using the library** — [choose a solver](docs/user-guide/README.md#choose-a-solver), [borrow buffers and reuse storage](docs/user-guide/storage.md) or [interpret an error](docs/user-guide/README.md#when-a-solve-fails).
-- **Checking results** — read the [numerical derivations](docs/NUMERICS.md) and [benchmark results](docs/benchmarks.md).
-- **Contributing** — start with the [developer guide](docs/developer/README.md) for architecture, crate contracts and verification. The [roadmap](docs/ROADMAP.md) covers work after 0.1.0.
+- **Checking results** — read the [numerical derivations](docs/developer/architecture/numerics.md) and [benchmark results](docs/developer/verification/benchmarks.md).
+- **Contributing** — start with the [developer guide](docs/developer/README.md) for architecture, crate contracts and verification. The [roadmap](docs/developer/roadmap.md) covers work after 0.1.0.
 
 ## License
 

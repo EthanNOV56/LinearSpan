@@ -1,14 +1,16 @@
 # Numerical decisions and their tests
 
+[Developer guide](../README.md) · [Architecture](overview.md) · [Accuracy measurements](../verification/benchmarks.md#numerical-checks)
+
 A numerical test should specify what quantity is bounded, in which coordinates,
 and what the routine returns when the bound fails. The examples below explain
-decisions in the [dense](developer/specifications/dense.md) and
-[sparse](developer/specifications/sparse.md) solvers.
+decisions in the [dense](../specifications/dense.md) and
+[sparse](../specifications/sparse.md) solvers.
 
 ## A rounding test for four independent norm accumulators
 
 A QR pivot may depend on the last bit of a column norm. For ordinary
-scales the [norm kernel](../crates/linearspan-core/src/norm.rs) forms
+scales the [norm kernel](../../../crates/linearspan-core/src/norm.rs) forms
 four compensated sums of squares. A rounding check decides whether to
 keep their merge or repeat the original serial sum.
 
@@ -64,7 +66,7 @@ $d_i\ge\|e_i^\top R^{-1}\|_2$ satisfying
 $\tau C\max_i d_i < 1$ suffice to keep every pivot above the relative
 cutoff $\tau$ in any order.
 
-[The fast path](../crates/linearspan-dense/src/qr/factor.rs) first checks
+[The fast path](../../../crates/linearspan-dense/src/qr/factor.rs) first checks
 the diagonal spread. For positive tolerance it then bounds row 1-norms
 by taking absolute values in $R R^{-1}=I$ and substituting backwards.
 
@@ -108,7 +110,7 @@ $(1,0,2)^\top$ and the leverage diagonal is $(1,1,0)^\top$.
 
 ### Pivoting with a deferred trailing update
 
-The [pivoted panel](../crates/linearspan-dense/src/qr/factor.rs) represents
+The [pivoted panel](../../../crates/linearspan-dense/src/qr/factor.rs) represents
 the active matrix as $C=A-VF^\top$. A pivot exchange must also exchange the
 corresponding rows of $F$. After bringing the chosen column up to date,
 form $H=I-\tau vv^\top$. Then
@@ -129,7 +131,7 @@ rounding an additional product before cancellation.
 ### What does `xtx_pinv` return?
 
 Let $S$ select the independent columns in their pivot order, $B=AS$,
-and $H=A^\top A$. [The QR solve](../crates/linearspan-dense/src/qr/solve.rs)
+and $H=A^\top A$. [The QR solve](../../../crates/linearspan-dense/src/qr/solve.rs)
 returns $G=S(B^\top B)^{-1}S^\top$. For an exactly rank-deficient design
 with $\operatorname{col}(A)=\operatorname{col}(B)$, $A G A^\top$ is the
 orthogonal projector onto that column space. Consequently $H G H=H$.
@@ -148,7 +150,7 @@ $$
 
 A perturbation in the powers of a Vandermonde design can change the fitted
 coefficients even if a solver returns the exact optimum for its input.
-The [Filip check](../tools/scipy_oracles.py) solves three rational problems
+The [Filip check](../../../tools/scipy_oracles.py) solves three rational problems
 using the short decimal observations, binary64 observations with exact
 powers, and the actual binary64 powers supplied to Rust. Rational arithmetic
 avoids rounding in the small normal equations. The check independently
@@ -172,7 +174,7 @@ $$
 q'_0=b_j-(\mu/s)q_0,\qquad q'_k=(q_{k-1}-\mu q_k)/s,\quad k>0.
 $$
 
-Update in descending order of $k$. The [Rust benchmark](../crates/linearspan-bench/src/nist.rs)
+Update in descending order of $k$. The [Rust benchmark](../../../crates/linearspan-bench/src/nist.rs)
 requires 12 certified digits for each transformed coefficient and the
 centered residual standard deviation. The rational check also requires
 14 digits against an independent binomial expansion of the *same* rounded
@@ -191,7 +193,7 @@ $(1,-1)^\top$ adds only $2h^2$ to that value, too little to change
 the rounded sum. A test comparing two binary64 costs can miss a
 whole unit of coefficient error.
 
-[Refined SVD](../crates/linearspan-dense/src/svd/refine.rs) starts from
+[Refined SVD](../../../crates/linearspan-dense/src/svd/refine.rs) starts from
 the usual solution. For full column rank the exact correction satisfies
 $A^\top A\,\delta=A^\top r$, where $r=b-Ax$. Compute the gradient from
 the input, then apply $V\Sigma^{-2}V^\top$ using the factor. Forming
@@ -213,9 +215,9 @@ high-part sum, with $u=2^{-53}$. It drops an optional step when product or
 scaling bounds cannot guarantee the precision needed. Four attempts bound
 the cost. A truncated or wide fit retains the original minimum-norm solution.
 
-The [regression](../crates/linearspan-dense/tests/spectral_regressions.rs)
+The [regression](../../../crates/linearspan-dense/tests/spectral_regressions.rs)
 varies $h$ and the scales of different right-hand sides. The
-[rational checker](../tools/scipy_oracles.py) requires a nonincreasing
+[rational checker](../../../tools/scipy_oracles.py) requires a nonincreasing
 exact squared residual and at least twelve coefficient digits against
 the exact minimum for all six rounded NIST designs. The decimal certificates
 remain a separate check.
@@ -229,7 +231,7 @@ is representable. A zero weight excludes a row from the fit while leaving
 its predicted value relevant. For $y=(0,2^{-52})^\top$ the residual is
 $(-2^{1023},0)^\top$.
 
-The [weighted basis](../crates/linearspan-dense/src/qr/weighted.rs) keeps
+The [weighted basis](../../../crates/linearspan-dense/src/qr/weighted.rs) keeps
 extreme products in binary exponent windows. For a single ray $q$, write
 $D=q^\top Wq$ and $S=q^\top Wy$. Form $(D y_i-S q_i)/D$ with the low
 parts of both inner products intact. Computing $S/D$ first can destroy
@@ -247,8 +249,8 @@ lowest bit is at least $-996$ and even $2^{64}$ terms have absolute sum
 below $2^{904}$. We keep the ordinary reduction for that range. This
 bound protects exponents and does not bound relative cancellation error.
 
-Outside that range the [product kernels](../crates/linearspan-blas/src/products.rs)
-use a fixed-size [integer sum](../crates/linearspan-core/src/exact.rs).
+Outside that range the [product kernels](../../../crates/linearspan-blas/src/products.rs)
+use a fixed-size [integer sum](../../../crates/linearspan-core/src/exact.rs).
 A binary64 value is an integer of fewer than $2^{2098}$ units of $2^{-1074}$.
 A triple product therefore takes at most $3\cdot2098$ bits in units of
 $2^{-3222}$. With 64 carry bits, 100 64-bit words per sign suffice.
@@ -281,7 +283,7 @@ g_i=\frac{\sqrt{A_{ii}}+\sum_{j<i}|L_{ij}|g_j}{L_{ii}}
 $$
 
 on short dependency chains. A large $g_i$ can be pessimistic. An inverse
-row solve can tighten it. The [probe](../crates/linearspan-core/src/minor.rs)
+row solve can tighten it. The [probe](../../../crates/linearspan-core/src/minor.rs)
 uses $2^{17}$ to request closer inspection. It is a heuristic and provides
 no general proof that every accepted floating-point matrix is SPD.
 
@@ -307,8 +309,8 @@ nonpositive upper bound proves failure. A positive restricted solution
 only suffices if every excluded coordinate has exactly zero gradient.
 The implementation tries supports through order four in this case and
 returns `NumericalInstability` when a required check remains unresolved.
-The [dense](../crates/linearspan-dense/src/cholesky/pivot_tests.rs) and
-[sparse](../crates/linearspan-sparse/tests/positive_definite.rs) tests
+The [dense](../../../crates/linearspan-dense/src/cholesky/pivot_tests.rs) and
+[sparse](../../../crates/linearspan-sparse/tests/positive_definite.rs) tests
 exercise these distinctions.
 
 ### A sufficient test before saving a second triangle
@@ -318,7 +320,7 @@ check a disputed pivot. A validated column-major lower triangle permits
 a cheaper test. Sum $r_i=\sum_{j\ne i}|a_{ij}|$ from both halves of
 the symmetric matrix by adding each stored off-diagonal to two rows.
 For the bounded scales and $n\le 2^{20}$ used by the
-[panel kernel](../crates/linearspan-dense/src/cholesky/panel.rs), the
+[panel kernel](../../../crates/linearspan-dense/src/cholesky/panel.rs), the
 positive summation has relative error below $2^{-32}$. Requiring every
 computed radius to be smaller than $(255/256)a_{ii}$ leaves a strict gap
 even after rounding. All Gershgorin intervals then lie in the positive
@@ -334,7 +336,7 @@ $A=[2]$ and $b=[3u]$. The mathematical solution $1.5u$ rounds to $2u$
 in binary64. Even if the scaled residual is zero, the returned residual
 ratio is $|3u-4u|/(3u)=1/3$.
 
-[Jacobi-PCG](../crates/linearspan-sparse/src/pcg.rs) measures the RHS norm
+[Jacobi-PCG](../../../crates/linearspan-sparse/src/pcg.rs) measures the RHS norm
 after scaling. If unscaling changes the iterate, it evaluates the residual
 again using the stored solution $\widehat x$ in scaled coordinates,
 
@@ -369,7 +371,7 @@ $$
 Thus $F_j X_j F_j^\top$ supplies exactly the next $2^j$ terms. Square $F_j$
 and add that update to $X_j$. For $\rho(A)<1$ the power tends to zero.
 A small update alone can also occur for $Q=0$ and an unstable $A$.
-[The solver](../crates/linearspan-dense/src/matrix_eq.rs) checks the power
+[The solver](../../../crates/linearspan-dense/src/matrix_eq.rs) checks the power
 and the update before writing output.
 
 For nonzero $Q$, the symmetry test divides each absolute off-diagonal
@@ -404,7 +406,7 @@ $$
 
 for severe cancellation. A four-factor integer sum preserves the
 numerator before division. For higher ranks the
-[update](../crates/linearspan-dense/src/matrix_eq/woodbury.rs) can recover
+[update](../../../crates/linearspan-dense/src/matrix_eq/woodbury.rs) can recover
 small rows and columns from $VX=DY$ and $XU=PD$ where $PK=H$.
 These tests address disappearing rows or columns. Individual entries
 can still lose relative accuracy. Ill-conditioned products can have large
@@ -418,7 +420,7 @@ The matrix with zero diagonal and off-diagonal entries $2^p$ and
 $-4\cdot 2^{-p}$ has characteristic polynomial $\lambda^2+4$.
 Deleting the small subdiagonal can give tiny normwise reconstruction
 error and still replace both eigenvalues by zero. The
-[real Schur solver](../crates/linearspan-dense/src/schur.rs) checks
+[real Schur solver](../../../crates/linearspan-dense/src/schur.rs) checks
 the product of the coupling terms before deflating a block. It uses the
 sign of $((a-d)/2)^2+bc$ to distinguish a real pair from a complex pair.
 
@@ -432,7 +434,7 @@ In that situation `real_eigenvalues` may succeed while `RealSchur::factor`
 returns `NumericalInstability`.
 
 Eigenvectors in a repeated eigenspace can rotate. Singular vectors can
-change signs in pairs. The [NumPy/SciPy checks](../tools/scipy_oracles.py)
+change signs in pairs. The [NumPy/SciPy checks](../../../tools/scipy_oracles.py)
 compare spectra, relative reconstruction error, and the absolute Frobenius
 norm of each orthogonality defect on repeated and clustered cases. For
 instance, dividing $\|Q^\top Q-I\|_F$ by $\|I\|_F=\sqrt n$ would relax a
@@ -463,10 +465,10 @@ $c\leftarrow(c-cx)+e$ and $m\leftarrow y$, with a common binary scale
 for both parts. Division and multiplication still round. When $G\ge B/2$,
 use $N/B$ directly to retain ratios close to zero.
 
-A [regression test](../crates/linearspan-dense/src/svd/secular.rs)
+A [regression test](../../../crates/linearspan-dense/src/svd/secular.rs)
 uses 256 factors $(1-2^{-56})^2$. Each rounds to one in isolation. For
 an initial weight of magnitude two, the final correctly rounded magnitude
-is $2(1-2^{-48})$. The [SciPy fixture](../crates/linearspan-bench/src/scipy.rs)
+is $2(1-2^{-48})$. The [SciPy fixture](../../../crates/linearspan-bench/src/scipy.rs)
 also checks a 1,024-dimensional cluster with spacing $10^{-11}$ and
 requires identical singular values and vectors for sequential and
 four-thread requests. Its orthogonality check uses the absolute Frobenius
@@ -478,7 +480,7 @@ For a nonsingular linear system, $\widehat x-x=A^{-1}(A\widehat x-b)$.
 This gives the forward error bound
 $\|\widehat x-x\|_2/\|x\|_2 \le \kappa_2(A)\|A\widehat x-b\|_2/\|b\|_2$
 for $b\ne0$. A small residual can coexist with inaccurate coefficients
-on ill-conditioned data. [NIST regression checks](../crates/linearspan-bench/src/nist.rs)
+on ill-conditioned data. [NIST regression checks](../../../crates/linearspan-bench/src/nist.rs)
 therefore score coefficients independently.
 
 ### How a nonzero scale can still lose a mode
@@ -494,7 +496,7 @@ applies to symmetric eigenvalues and spectral subproblems.
 A second failure can occur in the solve. With $A=I$ and
 $b=(\mathrm{MAX},2^{-1074})^\top$, the exact solution is $b$, yet a
 single centered shift can erase its second component. The
-[wide-range path](../crates/linearspan-dense/src/svd/range.rs) computes
+[wide-range path](../../../crates/linearspan-dense/src/svd/range.rs) computes
 
 $$
 u_j^\top b=m_j 2^{h_j},\quad \sigma_j=d_j2^{g_j},\quad
@@ -507,7 +509,7 @@ an integer accumulator and rounds once, including when subnormal. A
 nonzero rounded projection can have exponent from $-2148$ through $2112$
 for at most $2^{64}$ binary64 products. Subtracting the singular-value
 exponent extends this to $[-3171,3186]$. The
-[shifted triple sum](../crates/linearspan-core/src/exact.rs) allows
+[shifted triple sum](../../../crates/linearspan-core/src/exact.rs) allows
 $\pm3200$ and uses 200 64-bit words per sign. The divisions and computed
 singular vectors still carry floating-point error.
 
@@ -516,7 +518,7 @@ leave projection noise. Returning zero on the separate-exponent path
 requires the entire result to lie below half a subnormal ULP and each
 nonzero projection to be small relative to $\sum_i|u_{ij}b_i|$. A large
 unrelated entry of $b$ cannot mask genuine underflow of an isolated term.
-The [regression tests](../crates/linearspan-dense/tests/spectral_regressions.rs)
+The [regression tests](../../../crates/linearspan-dense/tests/spectral_regressions.rs)
 cover both outcomes. The rational oracle checks each component, since
 a normwise error would miss total loss of the smaller one.
 
@@ -534,7 +536,7 @@ diagonal to zero gives $(1-\sqrt{2})u$, which rounds to negative zero and
 can evade a check for negative eigenvalues.
 
 If a computed nonzero would become zero on restoring units, the
-[rank check](../crates/linearspan-dense/src/spectral_rank.rs) asks whether
+[rank check](../../../crates/linearspan-dense/src/spectral_rank.rs) asks whether
 the original binary64 matrix has rank above the surviving count $r$. Work
 with the integer matrix obtained by dividing by $u$, or the sum with its
 transpose for symmetric problems. A nonzero minor of order $r+1$ modulo
@@ -550,7 +552,7 @@ Eliminating vertex $v$ joins every pair of remaining neighbors. Its column
 contributes one diagonal plus the number of these neighbors to the symbolic
 Cholesky factor. In a six-vertex star, eliminating the center first produces
 $6+5+4+3+2+1=21$ entries. Eliminating the leaves first produces
-$5\cdot2+1=11$. The [independent graph test](../crates/linearspan-sparse/tests/amd_symbolic.rs)
+$5\cdot2+1=11$. The [independent graph test](../../../crates/linearspan-sparse/tests/amd_symbolic.rs)
 checks the count for the actual permutation against explicit elimination.
 A different solver's ordering requires its own bound.
 
@@ -558,7 +560,7 @@ For example, build an upper KKT pattern with $4k$ primal and $7k$ dual
 vertices and a full diagonal. The seven dual blocks use the primal-block
 bit masks `[3,15,15,12,7,3,12]`. Each set bit adds all $k^2$ edges between
 the two blocks. For $k=12$, the AMD 0.2.2 permutation in the
-[reference workload](../crates/linearspan-bench/src/kkt.rs) requires 4,062
+[reference workload](../../../crates/linearspan-bench/src/kkt.rs) requires 4,062
 strict entries. On the same input another order used 3,918 strict entries,
 or 4,050 with the diagonal. Even including that diagonal would underestimate
 the reference requirement. Applying the inverse permutation instead gives

@@ -1,13 +1,13 @@
 # LinearSpan roadmap
 
-[Documentation](README.md) · [Developer guide](developer/README.md) · [0.1.0 criteria](developer/release-readiness.md)
+[Documentation](../README.md) · [Developer guide](README.md) · [0.1.0 criteria](release-readiness.md)
 
 ## First release
 
-[0.1.0 remains pending](developer/release-readiness.md). Verify the workloads of
+[0.1.0 remains pending](release-readiness.md). Verify the workloads of
 ArborSum, statoxide and alfa.rs in LinearSpan, beat their current implementations
 and finish the API, documentation and packaging checks. Track timing gaps in the
-[benchmark report](benchmarks.md). Each application owns its migration.
+[benchmark report](verification/benchmarks.md). Each application owns its migration.
 
 ## After 0.1.0
 
@@ -24,10 +24,10 @@ and finish the API, documentation and packaging checks. Track timing gaps in the
 
 Start with operations that extend existing factors, views
 and workspaces. Add a public API only with a concrete caller or an accepted
-[specification](developer/specifications/dense.md). Each item needs an
+[specification](specifications/dense.md). Each item needs an
 independent numerical check before timing.
 
-The [five-source inventory](developer/upstream-regressions.md#inventory-of-linear-algebra-tests)
+The [five-source inventory](verification/upstream-regressions.md#inventory-of-linear-algebra-tests)
 records 2,121 distinct source templates. Here the unit is a mathematical
 contract. Merge names with the same inputs, outputs and failure modes, keep
 materially different contracts separate, and carry over useful edge cases.
@@ -64,7 +64,7 @@ bindings, application models and unrelated numerical domains stay outside it.
 
 ## Reuse dense factorizations
 
-Start with retained factors and the [existing solver contracts](developer/specifications/dense.md).
+Start with retained factors and the [existing solver contracts](specifications/dense.md).
 Use reconstruction and backward error in the original units. For nonunique
 factors, compare the induced action or invariant subspace.
 
@@ -93,11 +93,11 @@ factors, compare the induced action or invariant subspace.
 | General eigenvectors | `RealSchur` provides Schur vectors and roots. Add left and right eigenvectors and ordered real Schur blocks. | Verify both residuals, keep conjugate pairs together and handle defective inputs without assuming a full eigenbasis. | faer `test_eigen_real`, SciPy `TestSchur.test_sort` |
 | General matrix pencils | Add ordered generalized Schur (QZ) and deflating subspaces for pairs outside the SPD case. | Check `QᵀAZ = S`, `QᵀBZ = T` and `βAv = αBv`. Distinguish infinite from indeterminate eigenvalues. | faer `test_geigen_real`, SciPy `TestOrdQZ.test_lhp` |
 | Continuous matrix equations | Add Sylvester `AX + XB = C` and Lyapunov `AX + XAᵀ = Q` alongside the discrete equations. | Check scaled solves in original units, rectangular X, symmetry and resonance errors. | SciPy `TestSolveSylvester.test_trsyl_scale`, `TestSolveLyapunov.test_continuous_trsyl_scale` |
-| Discrete matrix equations | Replace the bounded Kronecker fallback for larger uniquely solvable noncontractive Sylvester systems. Preserve the stable Lyapunov entry point. | Check `X − AXB = C` beyond the direct size limit, with reciprocal eigenvalue pairs as negative controls. | SciPy `TestSolveLyapunov.test_discrete_mixed_dtypes`, LinearSpan [discrete equations](../crates/linearspan-dense/src/matrix_eq.rs) |
+| Discrete matrix equations | Replace the bounded Kronecker fallback for larger uniquely solvable noncontractive Sylvester systems. Preserve the stable Lyapunov entry point. | Check `X − AXB = C` beyond the direct size limit, with reciprocal eigenvalue pairs as negative controls. | SciPy `TestSolveLyapunov.test_discrete_mixed_dtypes`, LinearSpan [discrete equations](../../crates/linearspan-dense/src/matrix_eq.rs) |
 
 ## Sparse storage and direct solves
 
-First reuse the [existing CSC and CSR contracts](developer/specifications/sparse.md).
+First reuse the [existing CSC and CSR contracts](specifications/sparse.md).
 For fixed sparsity patterns, measure symbolic work, numeric refactorization
 and repeated solves separately.
 
@@ -147,8 +147,8 @@ Schur blocks. Reuse those building blocks across explicit and implicit inputs.
 ## Regression work on supported operations
 
 These checks require no new public operations. See the
-[spectral regressions](../crates/linearspan/tests/spectral_regressions.rs)
-and the [sparse reconstruction test](developer/upstream-regressions.md#sparse-factor-reconstruction).
+[spectral regressions](../../crates/linearspan/tests/spectral_regressions.rs)
+and the [sparse reconstruction test](verification/upstream-regressions.md#sparse-factor-reconstruction).
 
 - Compare fitted values and normal residuals from pivoted QR and SVD on
   the same deficient design with several right-hand sides. Check dropped
@@ -162,6 +162,6 @@ and the [sparse reconstruction test](developer/upstream-regressions.md#sparse-fa
   reconstruct the scaled matrix from the factor.
 
 Record derived fixtures and the properties they verify in
-[upstream regressions](developer/upstream-regressions.md). Promote a case to
-the [benchmark suite](benchmarks.md) only when both sides perform comparable
+[upstream regressions](verification/upstream-regressions.md). Promote a case to
+the [benchmark suite](verification/benchmarks.md) only when both sides perform comparable
 work and a reliable check can run outside the timer.

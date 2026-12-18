@@ -1,5 +1,7 @@
 # LinearSpan 0.1.0 release criteria
 
+[Developer guide](README.md) · [Measurements](verification/benchmarks.md) · [Later work](roadmap.md)
+
 **Release pending.** LinearSpan must verify all three caller contracts, beat
 the implementations they use today and pass the repository checks below.
 Run acceptance tests and benchmarks here. Each consumer schedules migration and
@@ -11,7 +13,7 @@ application CI separately. This replaces the downstream prerequisites in
 Keep the first release focused on the caller contracts below. Fix incorrect
 results, performance gaps and API or documentation issues within that scope.
 Evaluate new functionality from other libraries in the
-[post-0.1.0 roadmap](../ROADMAP.md). Additional comparative tests can
+[post-0.1.0 roadmap](roadmap.md). Additional comparative tests can
 strengthen evidence for an existing requirement. Neither the inventory
 size nor universal coverage of every comparison library is a release target.
 
@@ -59,7 +61,7 @@ passing tests on the release revision and measurements for its hot paths.
 
 Start with [the release harness](../../crates/linearspan-bench/src/bench.rs).
 It times paired faer, AMD and local reference cases and labels one-sided
-observations separately. See the [measurement protocol](../benchmarks.md). Keep third-party comparisons in `linearspan-bench`. For handwritten kernels,
+observations separately. See the [measurement protocol](verification/benchmarks.md). Keep third-party comparisons in `linearspan-bench`. For handwritten kernels,
 use versioned, equivalent local baselines with documented provenance. Compare
 the same inputs, layouts, outputs, accuracy, validation, thread budgets and
 allocation policies. Verify outputs outside timing. Split owned and warmed
@@ -78,7 +80,7 @@ separately. Missing, tied or inconclusive comparisons stay open. Repeat sequenti
 where supported. Profile shortfalls and rerun. Record
 revision, hardware, compiler flags, features, seeds, actual parallel execution,
 sample counts, medians, variability, allocation counts and peak memory in the
-[benchmark report](../benchmarks.md). Requested threads alone cannot prove scaling.
+[benchmark report](verification/benchmarks.md). Requested threads alone cannot prove scaling.
 
 ## Verification and release
 
@@ -95,7 +97,7 @@ sample counts, medians, variability, allocation counts and peak memory in the
    digits. The optional refined fit also checks all six exact binary64
    problems against rational oracles with a 12-digit minimum. On Filip the
    exact optimum of the rounded powers reaches only 7.63 certificate digits.
-   [Centering before forming powers](../NUMERICS.md#recovering-the-coefficients-of-the-original-polynomial)
+   [Centering before forming powers](architecture/numerics.md#recovering-the-coefficients-of-the-original-polynomial)
    is tested separately. Require 12 certified digits for all 11 coefficients
    returned to the original variable and for the residual standard deviation
    computed in the centered basis. Keep the raw-design result visible.

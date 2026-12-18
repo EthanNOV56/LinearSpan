@@ -66,4 +66,4 @@ For a full-rank design with noisy observations and near dependencies, see
 
 To form a Moore–Penrose pseudoinverse of A use `ThinSvd::pinv`. The QR
 method `xtx_pinv` works on the Gram matrix of the retained columns and
-places zeros in dropped coordinates. See [the derivation](../NUMERICS.md#what-does-xtx_pinv-return).
+places zeros in dropped coordinates. See [the derivation](../developer/architecture/numerics.md#what-does-xtx_pinv-return).

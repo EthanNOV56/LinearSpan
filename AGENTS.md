@@ -6,7 +6,7 @@ discipline, Swarm routing protocol, resource budgets, and verification gates for
 
 > **Scope separation:** This file governs engineering workflow and AI-agent/Swarm execution.
 > Architecture, ADRs, and Caller-First crate specifications live under
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and `docs/developer/`.
+> [architecture overview](docs/developer/architecture/overview.md) and `docs/developer/`.
 
 ---
 

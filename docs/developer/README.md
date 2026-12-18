@@ -4,7 +4,7 @@
 
 ## Change the implementation
 
-Read the [architecture](../ARCHITECTURE.md) for dependency direction, layout
+Read the [architecture](architecture/overview.md) for dependency direction, layout
 and execution policy. [ADR-001](decisions/ADR-001-four-layer-pure-rust-architecture.md)
 records the original design. Use the [release criteria](release-readiness.md)
 for the current scope.
@@ -19,7 +19,7 @@ for the current scope.
 
 Start a numerical change with a failing property or measured workload.
 Keep test inputs independent of the implementation. Check the
-[numerical reasoning](../NUMERICS.md) for error bounds, counterexamples and
+[numerical reasoning](architecture/numerics.md) for error bounds, counterexamples and
 cases that distinguish two mathematically different answers.
 
 ## Verify a change
@@ -44,8 +44,8 @@ show the exact toolchains and flags.
 - `just bench --bench-small` times small Rust kernels.
   `just bench-ecosystem --smoke` checks the Rust and NumPy benchmark
   adapters. `just bench-ecosystem --scipy` times the separate solver suite.
-  Follow the [measurement protocol](../benchmarks.md) for repeated runs.
-- [Upstream regressions](upstream-regressions.md) records where a test
+  Follow the [measurement protocol](verification/benchmarks.md) for repeated runs.
+- [Upstream regressions](verification/upstream-regressions.md) records where a test
   property came from and how to reproduce the static inventory. The
   application libraries and published crates need no Python installation.
 
@@ -53,5 +53,5 @@ show the exact toolchains and flags.
 
 Use the [0.1.0 checklist](release-readiness.md) for current caller needs,
 numerical thresholds, timing evidence and packaging. File new mathematical
-capabilities in the [post-0.1.0 roadmap](../ROADMAP.md). An item there
+capabilities in the [post-0.1.0 roadmap](roadmap.md). An item there
 does not enlarge the first release.

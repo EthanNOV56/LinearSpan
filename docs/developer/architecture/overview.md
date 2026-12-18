@@ -1,12 +1,11 @@
-# LinearSpan Architecture Overview
+# Workspace architecture
 
-This document describes the architecture, memory model, execution contracts, and ecosystem
-boundaries of **LinearSpan** (`linearspan`), designed to serve as the unified pure-Rust linear
-algebra foundation for `arborsum`, `statoxide` (`so-dev`), and `alfa.rs`, as well as general
-numerical Rust applications.
+[Developer guide](../README.md) · [Numerical decisions](numerics.md) · [Verification](../verification/benchmarks.md)
 
-For the rationale behind the layer boundaries, see
-[ADR-001](developer/decisions/ADR-001-four-layer-pure-rust-architecture.md).
+Use this overview to decide which crate owns a change, which data layouts
+it must accept and how it should reuse memory. For the rationale behind
+the layer boundaries, see
+[ADR-001](../decisions/ADR-001-four-layer-pure-rust-architecture.md).
 
 ---
 
@@ -126,27 +125,32 @@ behavior depends on the routine and available scratch capacity.
 
 ---
 
-## 4. Ecosystem Responsibility Boundary
+## 4. Responsibilities of the library and its callers
+
+The table assigns responsibilities for the three target applications.
+Each application manages its own integration. See the
+[caller contracts](../release-readiness.md#caller-coverage) for the checks
+performed in this workspace.
 
 The table maps intended applications to the code that provides each capability.
 Each application manages its own adoption. LinearSpan verifies the numerical
-and performance contracts [in this workspace](developer/release-readiness.md).
+and performance contracts [in this workspace](../release-readiness.md).
 
 | Capability Class | Owner | Rationale |
 | :--- | :--- | :--- |
 | Views, dual-layout `Mat`, `AlignedVec`/`Workspace`, `ExactAccumulator`, `two_sum`, `neumaier_sum`, `l2_norm`, `exact_pow2_scale` | `linearspan-core` | Shared foundational primitives across all 3 downstream repos |
-| BLAS-1/2/3, layout-aware SYRK/Gram, triangular solves (`L`/`L^T`/`U`/`U^T`), Householder/Givens, AVX2+FMA microkernels | `linearspan-blas` | Eliminates duplicated naive loops across `so-dev` & `alfa.rs` |
-| Cholesky, LU, column-pivoted/small/Givens QR, ThinSvd, SymEig, GenSymEig, Real Schur, Lyapunov/Sylvester/Woodbury/Kron/Khatri-Rao | `linearspan-dense` | Pure mathematical linear algebra replacing `faer` & handwritten solvers |
+| BLAS-1/2/3, layout-aware SYRK/Gram, triangular solves (`L`/`L^T`/`U`/`U^T`), Householder/Givens, AVX2+FMA microkernels | `linearspan-blas` | Shared kernels with scalar and SIMD implementations |
+| Cholesky, LU, column-pivoted/small/Givens QR, ThinSvd, SymEig, GenSymEig, Real Schur, Lyapunov/Sylvester/Woodbury/Kron/Khatri-Rao | `linearspan-dense` | Reusable dense factors and matrix equations |
 | Relative-offset CSR, zero-based CSC, SpMV/SpMM, Jacobi-PCG, AMD ordering, simplicial sparse Cholesky, banded SPD + Takahashi trace | `linearspan-sparse` | Finite sparse arithmetic and symbolic fill counts for the selected permutation. A different solver ordering requires its own memory bound. |
-| HDFE fixed-effects absorption, `group_sum_rows`, `accurate_mean`, `SoError` mapping | `so-linalg` (`statoxide`) | Statistical/econometric domain semantics built atop `linearspan` |
-| Conic IPM QP solver (`clarabel`), box-simplex projection, Barra/Ledoit-Wolf risk models | `alfars-book` / `alfars-risk` (`alfa.rs`) | Financial optimization & risk domain logic built atop `linearspan` |
-| Quantized histogram tables, GBDT/Forest/SHAP engines, custom L3 `ThreadPool` | `arborsum` | Tree-ensemble domain logic built atop `linearspan-core` / `linearspan-blas` |
+| HDFE fixed-effects absorption, `group_sum_rows`, `accurate_mean`, `SoError` mapping | `so-linalg` (`statoxide`) | Statistical models and application errors |
+| Conic IPM QP solver (`clarabel`), box-simplex projection, Barra/Ledoit-Wolf risk models | `alfars-book` / `alfars-risk` (`alfa.rs`) | Portfolio constraints and risk models |
+| Quantized histogram tables, GBDT/Forest/SHAP engines, custom L3 `ThreadPool` | `arborsum` | Tree ensembles and application scheduling |
 
 ---
 
 ## 5. Detailed Specifications
 
-- [Core Crate Specification (`linearspan-core`)](developer/specifications/core.md)
-- [BLAS & SIMD Specification (`linearspan-blas`)](developer/specifications/blas.md)
-- [Dense Solver Specification (`linearspan-dense`)](developer/specifications/dense.md)
-- [Sparse & Banded Specification (`linearspan-sparse`)](developer/specifications/sparse.md)
+- [Core Crate Specification (`linearspan-core`)](../specifications/core.md)
+- [BLAS & SIMD Specification (`linearspan-blas`)](../specifications/blas.md)
+- [Dense Solver Specification (`linearspan-dense`)](../specifications/dense.md)
+- [Sparse & Banded Specification (`linearspan-sparse`)](../specifications/sparse.md)

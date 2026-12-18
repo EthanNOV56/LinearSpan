@@ -561,7 +561,7 @@ pub(crate) fn factor_pivoted_columns(
 // The distance from column i to the span of *all* other columns equals
 // 1 / ||row_i(R^-1)||_2. A pivot chosen against any subset has at least
 // that distance. Bound the inverse row 1-norms by back substitution with
-// absolute coefficients. See docs/NUMERICS.md for the block inequality.
+// absolute coefficients. See docs/developer/architecture/numerics.md for the block inequality.
 fn separated_columns(qr: MatRef<'_, f64>, tol: f64, ws: &mut Workspace) -> Result<bool> {
     if tol == 0.0 {
         return Ok(true);
