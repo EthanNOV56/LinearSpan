@@ -257,10 +257,10 @@ pub(super) fn dominant(a: MatRef<'_, f64>, radii: &mut [f64]) -> bool {
 const ROWS: usize = 8;
 const COLS: usize = 4;
 const STRIP: usize = 24;
-const MIN_TRAIL: usize = 4 * CHOL_NB;
-pub(super) const PARALLEL_MIN: usize = 2 * MIN_TRAIL;
+const MIN_TRAIL: usize = 3 * CHOL_NB;
+pub(super) const PARALLEL_MIN: usize = 8 * CHOL_NB;
 const _: () =
-    assert!(CHOL_NB.is_multiple_of(ROWS) && STRIP.is_multiple_of(COLS) && ROWS == 2 * COLS);
+    assert!(CHOL_NB.is_multiple_of(2 * ROWS) && STRIP.is_multiple_of(COLS) && ROWS == 2 * COLS);
 type Rows = [f64; ROWS];
 type Panel = [Rows; CHOL_NB];
 
@@ -492,18 +492,34 @@ pub(super) fn update(
         .map_err(|e| update_error(e, offset, n))
 }
 
-/// Return the offset of the last solved panel. Keep the first solve and
-/// the short tail on the caller, with one pool entry for the intervening
-/// updates. An existing batch already supplies the active worker budget.
+/// Split the initial solve into independent row strips just like
+/// subsequent panels, omitting the update from a preceding panel.
+/// The first advance packs and checks all solved rows in column order.
+fn first_panel(mut panel: MatMut<'_, f64>, par: Par) -> Result<()> {
+    let n = panel.nrows();
+    let mut top = [[0.; CHOL_NB]; CHOL_NB];
+    if !start_rows(&mut panel, None, &mut top)? {
+        return cholesky_unblocked_in_place(panel, 0);
+    }
+    let mut views = [const { None }; CHOL_NB];
+    let solves = Solves::new(&top, panel, &mut views)?;
+    let workers = par.partition_budget().min(32).min(n / CHOL_NB);
+    execute_chunks(par, workers, 1, |_, _| solves.run(n, None));
+    Ok(())
+}
+
+/// Return the offset of the last solved panel. Keep the initial solve
+/// and all large updates in the same batch. An existing batch already
+/// supplies the active worker budget.
 pub(super) fn factor_prefix(
     mut a: MatMut<'_, f64>,
     par: Par,
     mut scratch: WorkspaceFrame<'_>,
 ) -> Result<usize> {
     let n = a.nrows();
-    factor_panel(a.reborrow_mut().subcols_mut(0, CHOL_NB)?, 0, None)?;
     par.with_batch(|batch| {
         batch.run(|_| {
+            first_panel(a.reborrow_mut().subcols_mut(0, CHOL_NB)?, par)?;
             let mut k = 0;
             while n - k >= CHOL_NB + MIN_TRAIL {
                 let rem = n - k - CHOL_NB;
@@ -522,7 +538,11 @@ type Square = [[f64; CHOL_NB]; CHOL_NB];
 /// Try just the next diagonal block in private storage. A disputed pivot
 /// or zero coefficient falls back to the existing column restart with
 /// the complete, untouched panel, preserving the first numerical error.
-fn start_rows(target: &mut MatMut<'_, f64>, data: &[Panel], top: &mut Square) -> Result<bool> {
+fn start_rows(
+    target: &mut MatMut<'_, f64>,
+    data: Option<&[Panel]>,
+    top: &mut Square,
+) -> Result<bool> {
     for (j, col) in top.iter_mut().enumerate() {
         col[j..].copy_from_slice(
             target
@@ -530,11 +550,13 @@ fn start_rows(target: &mut MatMut<'_, f64>, data: &[Panel], top: &mut Square) ->
                 .ok_or_else(column_error)?,
         );
     }
-    let dst = MatMut::from_col_major_slice_mut(top.as_flattened_mut(), CHOL_NB, CHOL_NB)?;
-    with_fma(
-        #[inline(always)]
-        || strip(dst, &data[..CHOL_NB / ROWS], 0),
-    )?;
+    if let Some(data) = data {
+        let dst = MatMut::from_col_major_slice_mut(top.as_flattened_mut(), CHOL_NB, CHOL_NB)?;
+        with_fma(
+            #[inline(always)]
+            || strip(dst, &data[..CHOL_NB / ROWS], 0),
+        )?;
+    }
     if super::tile::groups::<8>(None, top.as_flattened_mut(), CHOL_NB, CHOL_NB, 0) != CHOL_NB {
         return Ok(false);
     }
@@ -550,15 +572,18 @@ fn start_rows(target: &mut MatMut<'_, f64>, data: &[Panel], top: &mut Square) ->
 /// Below this diagonal block rows are independent. Each entry receives
 /// the same rounded rank update before its ordered triangular solve.
 #[inline(always)]
-fn update_rows(top: &Square, data: &[Panel], start: usize, mut cols: Segment<'_>) {
+fn update_rows(top: &Square, data: Option<&[Panel]>, start: usize, mut cols: Segment<'_>) {
     let mut block = [[0.; ROWS]; CHOL_NB];
     let n = cols[0].len();
     for i in (0..n).step_by(ROWS) {
         let width = (n - i).min(ROWS);
-        let left = &data[(start + i) / ROWS];
         for (q, columns) in cols.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
             let j = q * COLS;
-            let mut tile = product(left, &data[j / ROWS], j % ROWS / COLS);
+            let mut tile = if let Some(data) = data {
+                product(&data[(start + i) / ROWS], &data[j / ROWS], j % ROWS / COLS)
+            } else {
+                [[0.; ROWS]; COLS]
+            };
             for (dst, src) in tile.iter_mut().zip(&*columns) {
                 let mut x = [0.; ROWS];
                 if width == ROWS {
@@ -566,6 +591,9 @@ fn update_rows(top: &Square, data: &[Panel], start: usize, mut cols: Segment<'_>
                 } else {
                     x[..width].copy_from_slice(&src[i..i + width]);
                 }
+                // Keep one fixed-width subtraction for all lanes. In
+                // the first panel x - (+0) preserves every finite x,
+                // including either sign of zero.
                 for r in 0..ROWS {
                     dst[r] = x[r] - dst[r];
                 }
@@ -623,12 +651,28 @@ impl<'a> Solves<'a> {
         if rem == 0 {
             return None;
         }
+        // A short update would otherwise leave only one or two
+        // claims by the time the diagonal block becomes available.
+        let height = if n < 4 * CHOL_NB {
+            CHOL_NB / 2
+        } else {
+            CHOL_NB
+        };
         let part = std::array::from_fn(|j| {
-            let (chunk, rest) = std::mem::take(&mut rows[j]).split_at_mut(rem.min(CHOL_NB));
+            let (chunk, rest) = std::mem::take(&mut rows[j]).split_at_mut(rem.min(height));
             rows[j] = rest;
             chunk
         });
         Some((n - rem, part))
+    }
+
+    fn run(&self, n: usize, data: Option<&[Panel]>) {
+        while let Some((start, columns)) = self.take(n) {
+            with_fma(
+                #[inline(always)]
+                || update_rows(self.top, data, start, columns),
+            );
+        }
     }
 }
 
@@ -644,7 +688,9 @@ fn advance(
     offset: usize,
 ) -> Result<()> {
     let n = target.ncols();
-    let workers = par.partition_budget().min(32).min(n / CHOL_NB);
+    // Even the shortest update has at least four half-panel row
+    // groups. Keep a full team available for its remaining solve.
+    let workers = par.partition_budget().min(32).min((n / CHOL_NB).max(4));
     let (buf, _) = scratch.try_alloc::<f64>(n.next_multiple_of(ROWS) * CHOL_NB)?;
     let data = buf.as_chunks_mut::<ROWS>().0.as_chunks_mut::<CHOL_NB>().0;
     pack(left, data, offset)?;
@@ -671,12 +717,7 @@ fn advance(
         let mut pending = share;
         loop {
             if pending && let Some(solves) = ready.get() {
-                while let Some((start, columns)) = solves.take(n) {
-                    with_fma(
-                        #[inline(always)]
-                        || update_rows(solves.top, data, start, columns),
-                    );
-                }
+                solves.run(n, Some(data));
                 pending = false;
             }
             let (col, mut part, first) = {
@@ -688,7 +729,13 @@ fn advance(
                 let width = if col == 0 {
                     CHOL_NB
                 } else {
-                    let width = if n <= PARALLEL_MIN { 2 * ROWS } else { STRIP };
+                    let width = if n < 4 * CHOL_NB {
+                        ROWS
+                    } else if n <= PARALLEL_MIN {
+                        2 * ROWS
+                    } else {
+                        STRIP
+                    };
                     width.min(target.ncols())
                 };
                 let (part, rest) = target.split_at_col_mut(width)?;
@@ -698,7 +745,7 @@ fn advance(
                 (col, part, q.1.take())
             };
             if let Some((top, views)) = first
-                && start_rows(&mut part, data, top)?
+                && start_rows(&mut part, Some(data), top)?
             {
                 let solves = Solves::new(top, part, views)?;
                 ready.set(solves).map_err(|_| column_error())?;
@@ -785,7 +832,7 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn parallel_prefix_matches_serial_for_padded_columns_and_fringe() {
-        let n = 2 * super::MIN_TRAIL + 5;
+        let n = super::PARALLEL_MIN + 5;
         let ld = n + 3;
         let sentinel = f64::from_bits(f64::NAN.to_bits() | 13);
         let a = Mat::from_fn(n, n, |i, j| {
@@ -827,10 +874,10 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn panel_overflow_preserves_column_order_with_clean_trailing_strips() {
-        // The first panel is packed by advance. The last panel is packed
-        // by the serial tail. Other strips remain finite in both cases.
-        let n = 2 * super::MIN_TRAIL + 7;
-        for start in [CHOL_NB, super::MIN_TRAIL] {
+        // The initial and second panels are packed by advance, the last
+        // by the serial tail. Other strips stay finite in all three cases.
+        let n = super::PARALLEL_MIN + 7;
+        for start in [0, CHOL_NB, super::PARALLEL_MIN - super::MIN_TRAIL] {
             let mut a = Mat::identity(n, n);
             for j in start..start + CHOL_NB {
                 for i in j + 1..start + CHOL_NB {
@@ -863,7 +910,7 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn parallel_probe_reports_panel_failure_before_nonfinite_tail() {
-        let n = 2 * super::MIN_TRAIL + 3;
+        let n = super::PARALLEL_MIN + 3;
         let mut a = Mat::identity(n, n);
         // A large but finite solved entry overflows on squaring, outside
         // the next panel. The following SYRK must report its C index.
@@ -979,42 +1026,48 @@ mod tests {
         use super::{ROWS, Solves, start_rows, update_rows};
         use linearspan_blas::blas1::with_fma;
 
-        // Two complete claims and a one-row tail. The original upper
+        // Both claim sizes end in a one-row tail. The original upper
         // triangle is poisoned and must stay untouched, even on restart.
-        let n = 3 * CHOL_NB + 1;
-        let mut panel = Mat::from_fn(n, CHOL_NB, panel_entry);
-        let packed = vec![[[0.; ROWS]; CHOL_NB]; n.div_ceil(ROWS)];
-        let mut top = [[0.; CHOL_NB]; CHOL_NB];
-        let same = |a: &Mat<f64>, b: &Mat<f64>| {
-            for j in 0..CHOL_NB {
-                for i in 0..n {
-                    assert_eq!(a[(i, j)].to_bits(), b[(i, j)].to_bits());
+        for (n, height) in [(3 * CHOL_NB + 1, CHOL_NB / 2), (4 * CHOL_NB + 1, CHOL_NB)] {
+            let mut panel = Mat::from_fn(n, CHOL_NB, panel_entry);
+            panel[(CHOL_NB, 0)] = -0.;
+            panel[(n - 1, 0)] = f64::from_bits(3);
+            let packed = vec![[[0.; ROWS]; CHOL_NB]; n.div_ceil(ROWS)];
+            let mut top = [[0.; CHOL_NB]; CHOL_NB];
+            let same = |a: &Mat<f64>, b: &Mat<f64>| {
+                for j in 0..CHOL_NB {
+                    for i in 0..n {
+                        assert_eq!(a[(i, j)].to_bits(), b[(i, j)].to_bits());
+                    }
                 }
+            };
+            for (i, j, bad) in [(1, 0, -0.), (CHOL_NB - 1, CHOL_NB - 1, -1.)] {
+                let mut failed = panel.clone();
+                failed[(i, j)] = bad;
+                let old = failed.clone();
+                assert!(!start_rows(&mut failed.as_mut(), Some(&packed), &mut top).unwrap());
+                same(&failed, &old);
             }
-        };
-        for (i, j, bad) in [(1, 0, -0.), (CHOL_NB - 1, CHOL_NB - 1, -1.)] {
-            let mut failed = panel.clone();
-            failed[(i, j)] = bad;
-            let old = failed.clone();
-            assert!(!start_rows(&mut failed.as_mut(), &packed, &mut top).unwrap());
-            same(&failed, &old);
-        }
 
-        let mut expected = panel.clone();
-        factor_panel(expected.as_mut(), 0, None).unwrap();
-        assert!(start_rows(&mut panel.as_mut(), &packed, &mut top).unwrap());
-        let mut views = [const { None }; CHOL_NB];
-        let solves = Solves::new(&top, panel.as_mut(), &mut views).unwrap();
-        for i in 1..=3 {
-            let (start, rows) = solves.take(n).unwrap();
-            assert_eq!(start, i * CHOL_NB);
-            with_fma(
-                #[inline(always)]
-                || update_rows(solves.top, &packed, start, rows),
-            );
+            let mut expected = panel.clone();
+            factor_panel(expected.as_mut(), 0, None).unwrap();
+            let mut first = panel.clone();
+            super::first_panel(first.as_mut(), Par::Threads(4)).unwrap();
+            same(&first, &expected);
+            assert!(start_rows(&mut panel.as_mut(), Some(&packed), &mut top).unwrap());
+            let mut views = [const { None }; CHOL_NB];
+            let solves = Solves::new(&top, panel.as_mut(), &mut views).unwrap();
+            for expected_start in (CHOL_NB..n).step_by(height) {
+                let (start, rows) = solves.take(n).unwrap();
+                assert_eq!(start, expected_start);
+                with_fma(
+                    #[inline(always)]
+                    || update_rows(solves.top, Some(&packed), start, rows),
+                );
+            }
+            assert!(solves.take(n).is_none());
+            same(&panel, &expected);
         }
-        assert!(solves.take(n).is_none());
-        same(&panel, &expected);
     }
 
     #[test]

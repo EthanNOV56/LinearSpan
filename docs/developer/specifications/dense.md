@@ -9,7 +9,7 @@
 ## 1. Core Decompositions & Solvers
 
 ### 1.1 Cholesky (`cholesky.rs`) — SPD $A = L L^\top$
-- Read the lower triangle. Use tiled updates for compact factors and blocked triangular solves with symmetric rank updates on larger inputs. The owned factor allocates its output. Use `factor_in_place` and a warmed workspace for repeated calls.
+- Read the lower triangle. The parallel path checks and copies disjoint column ranges, solves independent strips below each diagonal block and checks completed panels in column order. Use tiled updates for compact factors and blocked triangular solves with symmetric rank updates on larger inputs. The owned factor allocates its output. Use `factor_in_place` and a warmed workspace for repeated calls.
 - Near the end of a parallel update, a worker may factor the next diagonal block privately while others update trailing columns. After the diagonal succeeds, workers can solve disjoint groups of rows. Each row completes the same rank update before the triangular solve. An inconclusive diagonal trial leaves the panel unchanged for the column-wise restart.
 - **Operations:**
   - `Cholesky::factor(a)` / `factor_with_par(a, par)` / `factor_in_place(a_mut, par, ws)`

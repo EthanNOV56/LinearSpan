@@ -60,6 +60,77 @@ fn disjoint_square_spans(a: MatRef<'_, f64>) -> bool {
     inner != 0 && outer > a.nrows().saturating_sub(1).saturating_mul(inner)
 }
 
+/// Share the first writes to the private factor. For cache-sized
+/// column-major factors, separate zeroing from the contiguous copy so
+/// neither inner loop has to branch at the diagonal. Larger factors
+/// benefit more from writing each element just once.
+fn parallel_lower(a: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    let n = a.nrows();
+    let invalid = AtomicBool::new(false);
+    const COPY_LIMIT: usize = 3 * 1024 * 1024 / size_of::<f64>();
+    let trial = if n.saturating_mul(n) <= COPY_LIMIT
+        && let Some((src, ld)) = a.try_strided_col_major()
+    {
+        Mat::try_from_fn_with_par(n, n, par, |_, _| 0.).and_then(|mut l| {
+            let dst = l
+                .try_as_col_major_slice_mut()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "expected a column-major Cholesky output".to_owned(),
+                })?;
+            let workers = par.partition_budget().min(32);
+            // Early columns are longer. Let each worker take several
+            // groups, releasing the lock before inspecting the inputs.
+            let width = n.div_ceil(4 * workers);
+            let groups = Mutex::new(dst.chunks_mut(width * n).enumerate());
+            let take = || groups.lock().unwrap_or_else(|e| e.into_inner()).next();
+            linearspan_core::execute_chunks(par, workers, 1, |_, _| {
+                while let Some((index, part)) = take() {
+                    let valid = linearspan_blas::blas1::with_fma(
+                        #[inline(always)]
+                        || {
+                            let mut valid = true;
+                            for (k, col) in part.chunks_exact_mut(n).enumerate() {
+                                let j = index * width + k;
+                                let input = &src[j * ld + j..j * ld + n];
+                                for (slot, &x) in col[j..].iter_mut().zip(input) {
+                                    valid &= x.is_finite();
+                                    *slot = x;
+                                }
+                            }
+                            valid
+                        },
+                    );
+                    if !valid {
+                        invalid.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+            Ok(l)
+        })
+    } else {
+        Mat::try_from_fn_with_par(n, n, par, |i, j| {
+            if i < j {
+                return 0.;
+            }
+            let value = a[(i, j)];
+            if !value.is_finite() {
+                invalid.store(true, Ordering::Relaxed);
+            }
+            value
+        })
+    };
+    // Replay only on failure to recover the canonical shape or first
+    // invalid lower entry, including when allocation failed.
+    if trial.is_err() || invalid.into_inner() {
+        validate_cholesky_lower(a)?;
+    }
+    trial
+}
+
 /// Check a whole column before branching so the common finite case can vectorize.
 /// The shared validator supplies the canonical column-major error index on failure.
 fn validate_cholesky_lower(a: MatRef<'_, f64>) -> Result<()> {
@@ -322,7 +393,10 @@ pub struct Cholesky {
 
 impl Cholesky {
     /// Factor a symmetric positive definite matrix $A = L L^\top$ using its lower triangle
-    /// ($i \ge j$) with automatic FLOP- and outer-Rayon-aware parallelism dispatch.
+    /// ($i \ge j$) with automatic parallelism.
+    ///
+    /// The upper triangle is ignored. Use [`linearspan_blas::symv_into`]
+    /// to check a residual from the same lower triangle.
     ///
     /// # Errors
     ///
@@ -349,28 +423,15 @@ impl Cholesky {
         let n = validate_non_empty_square_mat("Cholesky::factor", a)?;
         let init_parallel =
             n >= panel::PARALLEL_MIN && disjoint_square_spans(a) && par.partition_budget() > 1;
-        let mut l = if init_parallel {
-            use std::sync::atomic::{AtomicBool, Ordering};
-
-            // Share the first writes to the private factor across workers.
-            // Only an invalid value writes the flag. On failure, replay the
-            // canonical lower scan for shape and first-error precedence.
-            let invalid = AtomicBool::new(false);
-            let trial = Mat::try_from_fn_with_par(n, n, par, |i, j| {
-                if i < j {
-                    return 0.;
-                }
-                let value = a[(i, j)];
-                if !value.is_finite() {
-                    invalid.store(true, Ordering::Relaxed);
-                }
-                value
-            });
-            if trial.is_err() || invalid.into_inner() {
-                validate_cholesky_lower(a)?;
-            }
-            trial?
-        } else if let Some((src, ld)) = a.try_strided_col_major() {
+        let finish = |mut l: Mat<f64>| {
+            Self::factor_prepared(l.as_mut(), Some(a), false, par, &mut Workspace::new())?;
+            Ok(Self { l })
+        };
+        if init_parallel {
+            // Reuse one pool entry for initialization and all panel updates.
+            return par.with_batch(|batch| batch.run(|_| finish(parallel_lower(a, par)?)));
+        }
+        let l = if let Some((src, ld)) = a.try_strided_col_major() {
             // Unit-stride columns cannot be repeated. Copy only active
             // entries and check each one while writing the private factor.
             let mut l = match Mat::<f64>::try_zeros(n, n) {
@@ -412,9 +473,7 @@ impl Cholesky {
             }
             l
         };
-        let mut ws = Workspace::new();
-        Self::factor_prepared(l.as_mut(), Some(a), false, par, &mut ws)?;
-        Ok(Self { l })
+        finish(l)
     }
 
     /// Factor a symmetric positive definite matrix $A = L L^\top$ **in place** using a reusable
