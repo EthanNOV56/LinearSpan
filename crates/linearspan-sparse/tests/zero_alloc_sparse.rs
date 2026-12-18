@@ -146,7 +146,7 @@ fn hot_path_into_kernels_perform_zero_heap_allocations() -> Result<(), String> {
     let mut out = vec![0.0_f64; n];
     let mut work = vec![0.0_f64; n];
     let mut x = vec![0.0_f64; n];
-    let mut pcg_scratch = PcgScratch::with_capacity(n);
+    let mut pcg_scratch = PcgScratch::try_with_capacity(n).map_err(|e| e.to_string())?;
 
     let b_ncols = 4;
     let b_dense: Vec<f64> = (0..(n * b_ncols))

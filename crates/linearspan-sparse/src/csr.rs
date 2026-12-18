@@ -364,7 +364,8 @@ impl<T: Float> CsrMat<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `nrows + 1` overflows `usize`.
+    /// Returns [`Error::InvalidInput`] if `nrows + 1` overflows `usize`,
+    /// or [`Error::AllocationFailed`] if the pointer array cannot be allocated.
     pub fn zeros(nrows: usize, ncols: usize) -> Result<Self> {
         let len = nrows.checked_add(1).ok_or_else(|| Error::InvalidInput {
             detail: "CSR row count overflows usize when adding 1".to_owned(),
@@ -372,7 +373,7 @@ impl<T: Float> CsrMat<T> {
         Ok(Self {
             nrows,
             ncols,
-            indptr: vec![0; len],
+            indptr: crate::filled_vec(len, 0)?,
             indices: Vec::new(),
             values: Vec::new(),
         })

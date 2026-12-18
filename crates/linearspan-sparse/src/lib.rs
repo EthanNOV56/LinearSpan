@@ -1,12 +1,4 @@
-//! Layer-2 safe pure-Rust sparse CSC/CSR, AMD fill-reducing ordering, simplicial sparse
-//! Cholesky, Jacobi-PCG, and banded SPD solvers for LinearSpan.
-//!
-//! `linearspan-sparse` permanently enforces `#![forbid(unsafe_code)]` and is an independent
-//! sibling of `linearspan-dense`. See `docs/developer/specifications/sparse.md` for the
-//! Caller-First MVP specification covering relative-offset CSR/CSC views, SpMV/SpMM,
-//! Jacobi-PCG, AMD ordering, simplicial sparse Cholesky, banded SPD Cholesky, and
-//! Takahashi banded inverse trace.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -41,6 +33,27 @@ pub use spmv::{
     spmv_t_csr_into,
 };
 
+// A sparse matrix can have an arbitrarily large uncompressed dimension.
+// Even if the element count fits usize, its byte size may exceed isize::MAX.
+fn reserve_len<T>(buf: &mut Vec<T>, len: usize) -> linearspan_core::Result<()> {
+    if len > buf.capacity() {
+        buf.try_reserve_exact(len - buf.len()).map_err(|_| {
+            linearspan_core::Error::AllocationFailed {
+                bytes: len.saturating_mul(size_of::<T>()),
+                align: align_of::<T>(),
+            }
+        })?;
+    }
+    Ok(())
+}
+
+fn filled_vec<T: Copy>(len: usize, value: T) -> linearspan_core::Result<Vec<T>> {
+    let mut buf = Vec::new();
+    reserve_len(&mut buf, len)?;
+    buf.resize(len, value);
+    Ok(buf)
+}
+
 pub(crate) fn validate_finite_slice(values: &[f64], name: &str) -> linearspan_core::Result<()> {
     for (index, &val) in values.iter().enumerate() {
         if !val.is_finite() {
@@ -63,4 +76,51 @@ pub(crate) fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
         *comp += (term - t) + *sum;
     }
     *sum = t;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CscMat, CsrMat, PcgScratch, spmv_csc};
+    use linearspan_core::Error;
+
+    #[test]
+    fn oversized_sparse_buffers_return_allocation_errors() {
+        let n = usize::MAX - 1;
+        assert!(matches!(
+            CsrMat::<f64>::zeros(n, 1),
+            Err(Error::AllocationFailed { .. })
+        ));
+        assert!(matches!(
+            CscMat::zeros(1, n),
+            Err(Error::AllocationFailed { .. })
+        ));
+        assert!(matches!(
+            CscMat::from_triplets(1, n, &[(0, 0, 1.0)]),
+            Err(Error::AllocationFailed { .. })
+        ));
+        assert!(matches!(
+            PcgScratch::try_with_capacity(n),
+            Err(Error::AllocationFailed { .. })
+        ));
+    }
+
+    #[test]
+    #[allow(
+        clippy::expect_used,
+        reason = "a single empty CSC column has two offsets"
+    )]
+    fn tall_csc_checks_dense_output_size_and_solver_shape() {
+        let a = CscMat::zeros(usize::MAX, 1).expect("valid empty column");
+        for result in [
+            a.to_dense_row_major(),
+            a.to_dense_col_major(),
+            spmv_csc(a.as_view(), &[1.0]),
+        ] {
+            assert!(matches!(result, Err(Error::AllocationFailed { .. })));
+        }
+        assert!(matches!(
+            a.solve_spd_cg(&[], 1e-8, 1),
+            Err(Error::DimensionMismatch { .. })
+        ));
+    }
 }

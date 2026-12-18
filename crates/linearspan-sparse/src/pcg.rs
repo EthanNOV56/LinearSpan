@@ -15,7 +15,7 @@ const POW2_NEG_1000: f64 = f64::from_bits(((1023 - 1000) as u64) << 52);
 
 /// Reusable scratch buffers for zero-allocation Jacobi-PCG iterations.
 ///
-/// Pre-sizing with [`PcgScratch::with_capacity`] or reusing the same instance across
+/// Pre-sizing with [`PcgScratch::try_with_capacity`] or reusing the same instance across
 /// repeated [`solve_spd_cg_into`] calls eliminates heap allocations inside hot loops.
 #[derive(Debug, Clone, Default)]
 pub struct PcgScratch {
@@ -41,24 +41,57 @@ impl PcgScratch {
     }
 
     /// Create a scratch workspace pre-allocated for linear systems of dimension `n`.
-    #[must_use]
-    pub fn with_capacity(n: usize) -> Self {
-        Self {
-            inv_diag: Vec::with_capacity(n),
-            r: Vec::with_capacity(n),
-            z: Vec::with_capacity(n),
-            p: Vec::with_capacity(n),
-            ap: Vec::with_capacity(n),
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if any buffer cannot hold `n` elements.
+    pub fn try_with_capacity(n: usize) -> Result<Self> {
+        let mut scratch = Self::new();
+        scratch.reserve(n)?;
+        Ok(scratch)
     }
 
-    fn prepare(&mut self, n: usize) {
+    fn reserve(&mut self, n: usize) -> Result<()> {
+        for buf in [
+            &mut self.inv_diag,
+            &mut self.r,
+            &mut self.z,
+            &mut self.p,
+            &mut self.ap,
+        ] {
+            crate::reserve_len(buf, n)?;
+        }
+        Ok(())
+    }
+
+    fn prepare(&mut self, n: usize) -> Result<()> {
+        self.reserve(n)?;
         self.inv_diag.resize(n, 0.0);
         self.r.resize(n, 0.0);
         self.z.resize(n, 0.0);
         self.p.resize(n, 0.0);
         self.ap.resize(n, 0.0);
+        Ok(())
     }
+}
+
+fn validate_system(a: CscView<'_, f64>, b: &[f64]) -> Result<()> {
+    let n = a.nrows();
+    if a.ncols() != n {
+        return Err(Error::DimensionMismatch {
+            context: "PCG matrix must be square".to_owned(),
+            expected: n,
+            actual: a.ncols(),
+        });
+    }
+    if b.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "PCG right-hand side b".to_owned(),
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    Ok(())
 }
 
 /// Solve a symmetric positive definite sparse system `A x = b` using Jacobi-preconditioned
@@ -78,6 +111,7 @@ impl PcgScratch {
 ///
 /// Returns:
 /// - [`Error::DimensionMismatch`] if `a` is not square or `b.len()` / `x.len()` differ from `a.nrows()`,
+/// - [`Error::AllocationFailed`] if scratch storage cannot grow to the system size,
 /// - [`Error::InvalidInput`] if `tol` is not finite or `<= 0.0`,
 /// - [`Error::NonFiniteInput`] if `b` or `x` contains `NaN` or infinite values,
 /// - [`Error::NotPositiveDefinite`] if any diagonal entry is `<= 0.0` (or missing) or if
@@ -96,21 +130,8 @@ pub fn solve_spd_cg_into(
     max_iter: usize,
     scratch: &mut PcgScratch,
 ) -> Result<usize> {
+    validate_system(a, b)?;
     let n = a.nrows();
-    if a.ncols() != n {
-        return Err(Error::DimensionMismatch {
-            context: "PCG matrix must be square".to_owned(),
-            expected: n,
-            actual: a.ncols(),
-        });
-    }
-    if b.len() != n {
-        return Err(Error::DimensionMismatch {
-            context: "PCG right-hand side b".to_owned(),
-            expected: n,
-            actual: b.len(),
-        });
-    }
     if x.len() != n {
         return Err(Error::DimensionMismatch {
             context: "PCG solution buffer x".to_owned(),
@@ -130,7 +151,7 @@ pub fn solve_spd_cg_into(
         return Ok(0);
     }
 
-    scratch.prepare(n);
+    scratch.prepare(n)?;
     let inv_diag = &mut scratch.inv_diag[..n];
     let r = &mut scratch.r[..n];
     let z = &mut scratch.z[..n];
@@ -351,17 +372,20 @@ impl CscMat {
     ///
     /// # Errors
     ///
-    /// Propagates all validation, non-SPD, numerical, and convergence errors from
+    /// Returns [`Error::AllocationFailed`] if the solution or scratch buffers cannot be
+    /// allocated and propagates all validation, non-SPD, numerical, and convergence errors from
     /// [`solve_spd_cg_into`].
     pub fn solve_spd_cg(&self, b: &[f64], tol: f64, max_iter: usize) -> Result<Vec<f64>> {
-        let mut x = vec![0.0_f64; self.nrows()];
-        let mut scratch = PcgScratch::with_capacity(self.nrows());
+        validate_system(self.as_view(), b)?;
+        let mut x = crate::filled_vec(self.nrows(), 0.0_f64)?;
+        let mut scratch = PcgScratch::new();
         let _ = self.solve_spd_cg_into(b, &mut x, tol, max_iter, &mut scratch)?;
         Ok(x)
     }
 
     /// Solve `self * x = b` into a caller-supplied buffer `x` using reusable [`PcgScratch`].
     ///
+    /// Store both triangles of the symmetric matrix, even if you also use sparse Cholesky.
     /// Uses `x` as the initial guess (zero-fill for a cold start) and returns the number
     /// of iterations executed. Performs strictly zero heap allocations inside the CG loop.
     ///
@@ -449,7 +473,7 @@ mod tests {
         let x_true: Vec<f64> = (0..20).map(|i| (i as f64) * 0.25 - 2.0).collect();
         let b = spmv_csc(a.as_view(), &x_true).unwrap();
 
-        let mut scratch = PcgScratch::with_capacity(20);
+        let mut scratch = PcgScratch::try_with_capacity(20).unwrap();
         let mut x = vec![0.0; 20];
         let iters_cold = a
             .solve_spd_cg_into(&b, &mut x, 1e-13, 200, &mut scratch)

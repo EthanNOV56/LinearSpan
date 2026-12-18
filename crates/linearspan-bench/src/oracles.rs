@@ -33,6 +33,21 @@ pub(crate) struct OracleResult {
     pub(crate) passed: bool,
 }
 
+/// f64::max silently ignores a single NaN. Reject any invalid metric.
+fn max_error(errors: &[f64]) -> f64 {
+    if errors.iter().all(|e| e.is_finite()) {
+        errors.iter().copied().fold(0.0, f64::max)
+    } else {
+        f64::INFINITY
+    }
+}
+
+fn parallel_metric(comparison: Option<bool>) -> String {
+    comparison.map_or_else(String::new, |equal| {
+        format!(", Seq vs requested Threads(4) bitwise={equal}")
+    })
+}
+
 fn check_bitwise_sym(m: linearspan::MatRef<'_, f64>) -> bool {
     for j in 0..m.ncols() {
         for i in (j + 1)..m.nrows() {
@@ -66,10 +81,10 @@ fn check_bitwise_eq_slice(a: &[f64], b: &[f64]) -> bool {
 }
 
 fn oracle_gemm() -> Result<OracleResult, String> {
-    let a = gen_dense(64, 48, 101);
-    let b = gen_dense_row_major(48, 52, 102);
-    let mut c_seq = Mat::<f64>::zeros(64, 52);
-    let mut c_par = Mat::<f64>::zeros_row_major(64, 52);
+    let a = gen_dense(257, 273, 101);
+    let b = gen_dense_row_major(273, 263, 102);
+    let mut c_seq = Mat::<f64>::zeros(257, 263);
+    let mut c_par = Mat::<f64>::zeros_row_major(257, 263);
     let mut ws = Workspace::new();
     blas::gemm_into(
         0.0,
@@ -94,15 +109,15 @@ fn oracle_gemm() -> Result<OracleResult, String> {
 
     let a_f = ls_to_faer(a.as_ref());
     let b_f = ls_to_faer(b.as_ref());
-    let mut c_f = faer::Mat::<f64>::zeros(64, 52);
+    let mut c_f = faer::Mat::<f64>::zeros(257, 263);
     faer_matmul::matmul(&mut c_f, Accum::Replace, &a_f, &b_f, 1.0, faer::Par::Seq);
 
     let err_seq = rel_frob_diff_ls_vs_faer(c_seq.as_ref(), c_f.as_ref());
     let det_ok = check_bitwise_eq_mat(c_seq.as_ref(), c_par.as_ref());
     let tol = 1.0e-13;
     Ok(OracleResult {
-        name: "GEMM (64x48x52, col/row, 1T==4T)",
-        metric: format!("rel_frob={err_seq:.2e}, 1T==4T={det_ok}"),
+        name: "GEMM (257x273x263, col/row)",
+        metric: format!("rel_frob={err_seq:.2e}{}", parallel_metric(Some(det_ok))),
         max_err: err_seq,
         tol,
         passed: err_seq <= tol && det_ok,
@@ -150,7 +165,7 @@ fn oracle_syrk_and_gram() -> Result<OracleResult, String> {
     );
     let err_gram = rel_frob_diff_ls_vs_faer(g_ls.as_ref(), g_f.as_ref());
 
-    let max_err = err_syrk.max(err_gram);
+    let max_err = max_error(&[err_syrk, err_gram]);
     let tol = 1.0e-13;
     Ok(OracleResult {
         name: "SYRK (64x96 row) & gram_xtwx (200x16)",
@@ -190,8 +205,8 @@ fn oracle_cholesky() -> Result<OracleResult, String> {
 
     let err_x = rel_vec_diff(x_ls.as_slice(), &x_f_vec);
     let err_inv = rel_frob_diff_ls_vs_faer(inv_ls.as_ref(), inv_f.as_ref());
-    let err_ld = (logdet_ls - logdet_f).abs() / logdet_f.abs().max(1.0);
-    let max_err = err_x.max(err_inv).max(err_ld);
+    let err_ld = rel_vec_diff(&[logdet_ls], &[logdet_f]);
+    let max_err = max_error(&[err_x, err_inv, err_ld]);
     let tol = 1.0e-12;
     Ok(OracleResult {
         name: "Cholesky (n=96, solve/inv/log_det)",
@@ -247,9 +262,9 @@ fn oracle_lu() -> Result<OracleResult, String> {
     }
 
     let err_x = rel_vec_diff(x_ls.as_slice(), &x_f_vec);
-    let err_ld = (logabs_ls - logabs_f).abs() / logabs_f.abs().max(1.0);
+    let err_ld = rel_vec_diff(&[logabs_ls], &[logabs_f]);
     let sign_ok = (sign_ls - sign_f).abs() == 0.0;
-    let max_err = err_x.max(err_ld);
+    let max_err = max_error(&[err_x, err_ld]);
     let tol = 1.0e-12;
     Ok(OracleResult {
         name: "LU (n=96, solve + slogdet)",
@@ -295,7 +310,7 @@ fn oracle_colpiv_qr() -> Result<OracleResult, String> {
     let x_frob = frobenius_norm(x_def.as_ref()).map_err(|e| format!("frob: {e}"))?;
     let opt_err = l2_norm(xtr.as_slice()) / (x_frob * l2_norm(y.as_slice()));
 
-    let max_err = err_full.max(opt_err);
+    let max_err = max_error(&[err_full, opt_err]);
     let tol = 1.0e-12;
     Ok(OracleResult {
         name: "ColPivQr (120x40 full & rank-28)",
@@ -324,11 +339,13 @@ fn oracle_thin_svd_case(
     let det_ok = if check_par {
         let svd_par = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Threads(4))
             .map_err(|e| format!("svd par {m}x{n}: {e}"))?;
-        check_bitwise_eq_slice(svd_ls.singular_values(), svd_par.singular_values())
-            && check_bitwise_eq_mat(svd_ls.u(), svd_par.u())
-            && check_bitwise_eq_mat(svd_ls.v(), svd_par.v())
+        Some(
+            check_bitwise_eq_slice(svd_ls.singular_values(), svd_par.singular_values())
+                && check_bitwise_eq_mat(svd_ls.u(), svd_par.u())
+                && check_bitwise_eq_mat(svd_ls.v(), svd_par.v()),
+        )
     } else {
-        true
+        None
     };
 
     faer::set_global_parallelism(faer::Par::Seq);
@@ -348,17 +365,18 @@ fn oracle_thin_svd_case(
         .map_err(|e| format!("svd recon gemm: {e}"))?;
     let recon_err = rel_frob_diff_ls_vs_faer(recon.as_ref(), a_f.as_ref());
 
-    let max_err = sv_err.max(u_ortho).max(v_ortho).max(recon_err);
+    let max_err = max_error(&[sv_err, u_ortho, v_ortho, recon_err]);
     let tol = 1.0e-12;
     Ok(OracleResult {
         name,
         metric: format!(
-            "sv={sv_err:.2e}, recon={recon_err:.2e}, ortho={:.2e}, 1T==4T={det_ok}",
-            u_ortho.max(v_ortho)
+            "sv={sv_err:.2e}, recon={recon_err:.2e}, ortho={:.2e}{}",
+            max_error(&[u_ortho, v_ortho]),
+            parallel_metric(det_ok)
         ),
         max_err,
         tol,
-        passed: max_err <= tol && det_ok,
+        passed: max_err <= tol && det_ok != Some(false),
     })
 }
 
@@ -375,10 +393,12 @@ fn oracle_symeig_case(
     let det_ok = if check_par {
         let eig_par = SymEig::factor_with_par(a.as_ref(), Par::Threads(4))
             .map_err(|e| format!("symeig par {n}: {e}"))?;
-        check_bitwise_eq_slice(eig_ls.eigenvalues(), eig_par.eigenvalues())
-            && check_bitwise_eq_mat(eig_ls.eigenvectors(), eig_par.eigenvectors())
+        Some(
+            check_bitwise_eq_slice(eig_ls.eigenvalues(), eig_par.eigenvalues())
+                && check_bitwise_eq_mat(eig_ls.eigenvectors(), eig_par.eigenvectors()),
+        )
     } else {
-        true
+        None
     };
 
     faer::set_global_parallelism(faer::Par::Seq);
@@ -402,16 +422,17 @@ fn oracle_symeig_case(
     .map_err(|e| format!("symeig recon: {e}"))?;
     let recon_err = rel_frob_diff_ls_vs_faer(recon.as_ref(), a_f.as_ref());
 
-    let max_err = ev_err.max(q_ortho).max(recon_err);
+    let max_err = max_error(&[ev_err, q_ortho, recon_err]);
     let tol = 1.0e-12;
     Ok(OracleResult {
         name,
         metric: format!(
-            "ev={ev_err:.2e}, recon={recon_err:.2e}, ortho={q_ortho:.2e}, 1T==4T={det_ok}"
+            "ev={ev_err:.2e}, recon={recon_err:.2e}, ortho={q_ortho:.2e}{}",
+            parallel_metric(det_ok)
         ),
         max_err,
         tol,
-        passed: max_err <= tol && det_ok,
+        passed: max_err <= tol && det_ok != Some(false),
     })
 }
 
@@ -435,7 +456,7 @@ fn oracle_gensymeig() -> Result<OracleResult, String> {
         }
     }
     let a_frob = frobenius_norm(a.as_ref()).map_err(|e| format!("frob: {e}"))?;
-    let res_err = res_sq.sqrt() / a_frob.max(1.0);
+    let res_err = res_sq.sqrt() / a_frob;
 
     let vtbv = blas::gemm(ge.eigenvectors().transpose(), bv.as_ref(), Par::Seq)
         .map_err(|e| format!("ge vtbv: {e}"))?;
@@ -478,7 +499,7 @@ fn oracle_gensymeig() -> Result<OracleResult, String> {
     let ev_f: Vec<f64> = (0..n).map(|i| eig_m.S().column_vector()[i]).collect();
     let ev_err = rel_vec_diff(ge.eigenvalues(), &ev_f);
 
-    let max_err = ev_err.max(res_err).max(b_ortho);
+    let max_err = max_error(&[ev_err, res_err, b_ortho]);
     let tol = 1.0e-12;
     Ok(OracleResult {
         name: "GenSymEig (n=64, AV=BVL & faer ref)",
@@ -490,6 +511,14 @@ fn oracle_gensymeig() -> Result<OracleResult, String> {
 }
 
 fn match_complex_spectra(ls: &[Complex64], faer_ev: &[(f64, f64)]) -> f64 {
+    if ls.len() != faer_ev.len()
+        || ls.iter().any(|c| !c.re.is_finite() || !c.im.is_finite())
+        || faer_ev
+            .iter()
+            .any(|(re, im)| !re.is_finite() || !im.is_finite())
+    {
+        return f64::INFINITY;
+    }
     let mut used = vec![false; faer_ev.len()];
     let mut max_dist = 0.0_f64;
     for &c in ls {
@@ -504,6 +533,9 @@ fn match_complex_spectra(ls: &[Complex64], faer_ev: &[(f64, f64)]) -> f64 {
                 best_d = d;
                 best_idx = idx;
             }
+        }
+        if !best_d.is_finite() {
+            return f64::INFINITY;
         }
         used[best_idx] = true;
         if best_d > max_dist {
@@ -528,12 +560,10 @@ fn oracle_real_schur() -> Result<OracleResult, String> {
     faer::set_global_parallelism(faer::Par::Seq);
     let ev_f_raw = a_f.eigenvalues().map_err(|e| format!("faer evd: {e:?}"))?;
     let ev_f: Vec<(f64, f64)> = ev_f_raw.iter().map(|c| (c.re, c.im)).collect();
-    let scale = frobenius_norm(a.as_ref())
-        .map_err(|e| format!("frob: {e}"))?
-        .max(1.0);
+    let scale = frobenius_norm(a.as_ref()).map_err(|e| format!("frob: {e}"))?;
     let ev_err = match_complex_spectra(schur.eigenvalues(), &ev_f) / scale;
 
-    let max_err = z_ortho.max(recon_err).max(ev_err);
+    let max_err = max_error(&[z_ortho, recon_err, ev_err]);
     let tol = 1.0e-11;
     Ok(OracleResult {
         name: "RealSchur (n=48, ZTZ^T & faer evd)",
@@ -603,9 +633,9 @@ fn oracle_banded_spd() -> Result<OracleResult, String> {
             tr_ref += inv_a[(i, j)] * b_dense[(j, i)];
         }
     }
-    let err_tr = (tr_ls - tr_ref).abs() / tr_ref.abs().max(1.0);
+    let err_tr = rel_vec_diff(&[tr_ls], &[tr_ref]);
 
-    let max_err = err_x.max(err_tr);
+    let max_err = max_error(&[err_x, err_tr]);
     let tol = 1.0e-11;
     Ok(OracleResult {
         name: "Banded SPD (n=500 HP + n=120 Takahashi)",
@@ -628,7 +658,7 @@ fn oracle_sparse_cholesky_and_pcg() -> Result<OracleResult, String> {
         .map_err(|e| format!("sparse chol solve: {e}"))?;
 
     let mut x_pcg = vec![0.0_f64; n];
-    let mut scratch = PcgScratch::with_capacity(n);
+    let mut scratch = PcgScratch::try_with_capacity(n).map_err(|e| format!("PCG scratch: {e}"))?;
     let iters = solve_spd_cg_into(
         csc_ls.as_view(),
         rhs.as_slice(),
@@ -656,7 +686,7 @@ fn oracle_sparse_cholesky_and_pcg() -> Result<OracleResult, String> {
             "direct={err_direct:.2e} (nnz_L={}), pcg={err_pcg:.2e} ({iters} it)",
             sp_chol.nnz_l()
         ),
-        max_err: err_direct.max(err_pcg),
+        max_err: max_error(&[err_direct, err_pcg]),
         tol: 1.0e-10,
         passed,
     })
@@ -705,9 +735,9 @@ pub(crate) fn run_faer_oracle_suite() -> Result<Vec<OracleResult>, String> {
         oracle_lu()?,
         oracle_colpiv_qr()?,
         oracle_thin_svd_case("ThinSvd QR path (64x48)", 64, 48, 601, false)?,
-        oracle_thin_svd_case("ThinSvd D&C path (160x140, 1T==4T)", 160, 140, 602, true)?,
+        oracle_thin_svd_case("ThinSvd D&C path (160x140)", 160, 140, 602, true)?,
         oracle_symeig_case("SymEig QR path (n=64)", 64, 651, false)?,
-        oracle_symeig_case("SymEig Cuppen D&C (n=160, 1T==4T)", 160, 652, true)?,
+        oracle_symeig_case("SymEig Cuppen D&C (n=160)", 160, 652, true)?,
         oracle_gensymeig()?,
         oracle_real_schur()?,
         oracle_banded_spd()?,
@@ -718,7 +748,7 @@ pub(crate) fn run_faer_oracle_suite() -> Result<Vec<OracleResult>, String> {
     println!("{:<42} {:>6}  Metrics", "Test Case", "State");
     for r in &results {
         println!(
-            "{:<42} {:>6}  {} (max={:.2e} <= {:.0e})",
+            "{:<42} {:>6}  {} (max={:.2e}, tol={:.0e})",
             r.name,
             if r.passed { "PASS" } else { "FAIL" },
             r.metric,
@@ -729,4 +759,23 @@ pub(crate) fn run_faer_oracle_suite() -> Result<Vec<OracleResult>, String> {
     println!();
     probe_local_scipy();
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_metric_fails_aggregate() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(max_error(&[0.0, invalid, 0.0]).is_infinite());
+        }
+        assert_eq!(max_error(&[1.0, 3.0, 2.0]), 3.0);
+    }
+
+    #[test]
+    fn parallel_label_requires_comparison() {
+        assert!(parallel_metric(None).is_empty());
+        assert!(parallel_metric(Some(false)).contains("bitwise=false"));
+    }
 }

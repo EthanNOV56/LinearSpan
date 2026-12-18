@@ -182,28 +182,73 @@ pub(crate) fn build_grid_laplacian_2d(
     Ok((ls_mat, faer_mat))
 }
 
-pub(crate) fn rel_frob_diff_ls_vs_faer(a: MatRef<'_, f64>, b: faer::MatRef<'_, f64>) -> f64 {
-    let mut diff_sq = 0.0_f64;
-    let mut ref_sq = 0.0_f64;
-    for j in 0..a.ncols() {
-        for i in 0..a.nrows() {
-            let d = a[(i, j)] - b[(i, j)];
-            diff_sq += d * d;
-            ref_sq += b[(i, j)] * b[(i, j)];
+/// Sum of squares in units of the largest term, as in LAPACK xLASSQ.
+#[derive(Default)]
+struct ScaledNorm {
+    scale: f64,
+    squares: f64,
+}
+
+impl ScaledNorm {
+    fn add(&mut self, magnitude: f64, weight: f64) {
+        if magnitude > self.scale {
+            let ratio = self.scale / magnitude;
+            self.squares = self.squares * ratio * ratio + weight;
+            self.scale = magnitude;
+        } else if magnitude > 0.0 {
+            let ratio = magnitude / self.scale;
+            self.squares += weight * ratio * ratio;
         }
     }
-    diff_sq.sqrt() / ref_sq.sqrt().max(1.0)
+}
+
+/// Relative L2 error, or absolute L2 error for a zero reference.
+/// Invalid comparisons and unrepresentable nonzero errors fail every finite tolerance.
+fn relative_error(pairs: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let mut diff = ScaledNorm::default();
+    let mut reference = ScaledNorm::default();
+    for (x, y) in pairs {
+        if !x.is_finite() || !y.is_finite() {
+            return f64::INFINITY;
+        }
+        reference.add(y.abs(), 1.0);
+        let d = (x - y).abs();
+        if d.is_finite() {
+            diff.add(d, 1.0);
+        } else {
+            // Opposite signs near MAX. Halve before subtraction and restore in the weight.
+            diff.add((0.5 * x - 0.5 * y).abs(), 4.0);
+        }
+    }
+    if reference.scale == 0.0 || diff.scale == 0.0 {
+        return diff.scale * diff.squares.sqrt();
+    }
+    let factor = (diff.squares / reference.squares).sqrt();
+    let ratio = diff.scale / reference.scale;
+    // Shift by 64 bits when the intermediate ratio exceeds the normal range.
+    let shift = 2.0_f64.powi(64);
+    let error = if ratio.is_infinite() {
+        ((diff.scale / shift) / reference.scale * factor) * shift
+    } else if ratio < f64::MIN_POSITIVE {
+        ((diff.scale * shift) / reference.scale * factor) / shift
+    } else {
+        ratio * factor
+    };
+    if error == 0.0 { f64::INFINITY } else { error }
+}
+
+pub(crate) fn rel_frob_diff_ls_vs_faer(a: MatRef<'_, f64>, b: faer::MatRef<'_, f64>) -> f64 {
+    if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
+        return f64::INFINITY;
+    }
+    relative_error((0..a.ncols()).flat_map(|j| (0..a.nrows()).map(move |i| (a[(i, j)], b[(i, j)]))))
 }
 
 pub(crate) fn rel_vec_diff(a: &[f64], b: &[f64]) -> f64 {
-    let mut diff_sq = 0.0_f64;
-    let mut ref_sq = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let d = x - y;
-        diff_sq += d * d;
-        ref_sq += y * y;
+    if a.len() != b.len() {
+        return f64::INFINITY;
     }
-    diff_sq.sqrt() / ref_sq.sqrt().max(1.0)
+    relative_error(a.iter().copied().zip(b.iter().copied()))
 }
 
 pub(crate) fn ortho_err(q: MatRef<'_, f64>) -> Result<f64, String> {
@@ -219,4 +264,37 @@ pub(crate) fn ortho_err(q: MatRef<'_, f64>) -> Result<f64, String> {
         }
     }
     Ok(sum_sq.sqrt())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_comparisons() {
+        assert!(rel_vec_diff(&[1.0], &[1.0, 2.0]).is_infinite());
+        let a = Mat::<f64>::zeros(2, 1);
+        let b = faer::Mat::<f64>::zeros(1, 2);
+        assert!(rel_frob_diff_ls_vs_faer(a.as_ref(), b.as_ref()).is_infinite());
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(rel_vec_diff(&[invalid], &[1.0]).is_infinite());
+            assert!(rel_vec_diff(&[1.0], &[invalid]).is_infinite());
+            let b = faer::Mat::from_fn(2, 1, |_, _| invalid);
+            assert!(rel_frob_diff_ls_vs_faer(a.as_ref(), b.as_ref()).is_infinite());
+        }
+    }
+
+    #[test]
+    fn relative_error_survives_extreme_scales() {
+        for x in [f64::from_bits(1), 1e-250, 1e250, f64::MAX] {
+            assert_eq!(rel_vec_diff(&[-x, x], &[x, -x]), 2.0);
+            assert_eq!(rel_vec_diff(&[0.0], &[x]), 1.0);
+            let a = Mat::from_fn(2, 2, |_, _| -x);
+            let b = faer::Mat::from_fn(2, 2, |_, _| x);
+            assert_eq!(rel_frob_diff_ls_vs_faer(a.as_ref(), b.as_ref()), 2.0);
+        }
+        assert_eq!(rel_vec_diff(&[3.0, 4.0], &[0.0, 0.0]), 5.0);
+        assert_eq!(rel_vec_diff(&[1.0, 1e-250], &[1.0, 0.0]), 1e-250);
+        assert!(rel_vec_diff(&[f64::MAX, 1e-250], &[f64::MAX, 0.0]).is_infinite());
+    }
 }

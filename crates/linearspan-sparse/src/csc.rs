@@ -240,7 +240,8 @@ impl<'a, T: Float> CscView<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`.
+    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`,
+    /// or [`Error::AllocationFailed`] if the dense buffer cannot be allocated.
     pub fn to_dense_col_major(&self) -> Result<Vec<T>> {
         let len = self
             .nrows
@@ -251,7 +252,7 @@ impl<'a, T: Float> CscView<'a, T> {
                     self.nrows, self.ncols
                 ),
             })?;
-        let mut out = vec![T::ZERO; len];
+        let mut out = crate::filled_vec(len, T::ZERO)?;
         for col in 0..self.ncols {
             let col_offset = col * self.nrows;
             if let Some((rows, vals)) = self.col_entries(col) {
@@ -271,7 +272,8 @@ impl<'a, T: Float> CscView<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`.
+    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`,
+    /// or [`Error::AllocationFailed`] if the dense buffer cannot be allocated.
     pub fn to_dense_row_major(&self) -> Result<Vec<T>> {
         let len = self
             .nrows
@@ -282,7 +284,7 @@ impl<'a, T: Float> CscView<'a, T> {
                     self.nrows, self.ncols
                 ),
             })?;
-        let mut out = vec![T::ZERO; len];
+        let mut out = crate::filled_vec(len, T::ZERO)?;
         for col in 0..self.ncols {
             if let Some((rows, vals)) = self.col_entries(col) {
                 for (&row, &val) in rows.iter().zip(vals.iter()) {
@@ -333,7 +335,8 @@ impl CscMat {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `ncols + 1` overflows `usize`.
+    /// Returns [`Error::InvalidInput`] if `ncols + 1` overflows `usize`,
+    /// or [`Error::AllocationFailed`] if the pointer array cannot be allocated.
     pub fn zeros(nrows: usize, ncols: usize) -> Result<Self> {
         let len = ncols.checked_add(1).ok_or_else(|| Error::InvalidInput {
             detail: "CSC column count overflows usize when adding 1".to_owned(),
@@ -341,7 +344,7 @@ impl CscMat {
         Ok(Self {
             nrows,
             ncols,
-            col_ptr: vec![0; len],
+            col_ptr: crate::filled_vec(len, 0)?,
             row_idx: Vec::new(),
             values: Vec::new(),
         })
@@ -357,6 +360,7 @@ impl CscMat {
     ///
     /// Returns:
     /// - [`Error::InvalidInput`] if `ncols + 1` overflows or any triplet coordinate is out of bounds,
+    /// - [`Error::AllocationFailed`] if the column pointer array cannot be allocated,
     /// - [`Error::NonFiniteInput`] if any triplet value is `NaN` or infinite, or
     /// - [`Error::NumericalInstability`] if summing duplicate triplets overflows to a non-finite value.
     pub fn from_triplets(
@@ -364,6 +368,9 @@ impl CscMat {
         ncols: usize,
         triplets: &[(usize, usize, f64)],
     ) -> Result<Self> {
+        if triplets.is_empty() {
+            return Self::zeros(nrows, ncols);
+        }
         let ptr_len = ncols.checked_add(1).ok_or_else(|| Error::InvalidInput {
             detail: "CSC column count overflows usize when adding 1".to_owned(),
         })?;
@@ -384,21 +391,11 @@ impl CscMat {
             }
         }
 
-        if triplets.is_empty() {
-            return Ok(Self {
-                nrows,
-                ncols,
-                col_ptr: vec![0; ptr_len],
-                row_idx: Vec::new(),
-                values: Vec::new(),
-            });
-        }
-
+        let mut col_ptr = crate::filled_vec(ptr_len, 0_usize)?;
         let mut sorted = triplets.to_vec();
         // `sort_by_key` is guaranteed stable, preserving exact input order for duplicate keys.
         sorted.sort_by_key(|&(row, col, _)| (col, row));
 
-        let mut col_ptr = vec![0_usize; ptr_len];
         let mut row_idx = Vec::with_capacity(sorted.len());
         let mut values = Vec::with_capacity(sorted.len());
 
@@ -534,7 +531,8 @@ impl CscMat {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`.
+    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`,
+    /// or [`Error::AllocationFailed`] if the dense buffer cannot be allocated.
     pub fn to_dense_col_major(&self) -> Result<Vec<f64>> {
         self.as_view().to_dense_col_major()
     }
@@ -543,7 +541,8 @@ impl CscMat {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`.
+    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`,
+    /// or [`Error::AllocationFailed`] if the dense buffer cannot be allocated.
     pub fn to_dense_row_major(&self) -> Result<Vec<f64>> {
         self.as_view().to_dense_row_major()
     }

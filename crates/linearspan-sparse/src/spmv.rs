@@ -69,9 +69,10 @@ pub fn spmv_csc_into<T: Float>(a: CscView<'_, T>, x: &[f64], y: &mut [f64]) -> R
 ///
 /// # Errors
 ///
-/// Propagates all validation and numerical errors from [`spmv_csc_into`].
+/// Returns [`Error::AllocationFailed`] if the output cannot be allocated and
+/// propagates all validation and numerical errors from [`spmv_csc_into`].
 pub fn spmv_csc<T: Float>(a: CscView<'_, T>, x: &[f64]) -> Result<Vec<f64>> {
-    let mut y = vec![0.0_f64; a.nrows()];
+    let mut y = crate::filled_vec(a.nrows(), 0.0_f64)?;
     spmv_csc_into(a, x, &mut y)?;
     Ok(y)
 }
@@ -177,9 +178,10 @@ pub fn spmv_csr_into<T: Float>(a: CsrView<'_, T>, x: &[f64], y: &mut [f64]) -> R
 ///
 /// # Errors
 ///
-/// Propagates all validation and numerical errors from [`spmv_csr_into`].
+/// Returns [`Error::AllocationFailed`] if the output cannot be allocated and
+/// propagates all validation and numerical errors from [`spmv_csr_into`].
 pub fn spmv_csr<T: Float>(a: CsrView<'_, T>, x: &[f64]) -> Result<Vec<f64>> {
-    let mut y = vec![0.0_f64; a.nrows()];
+    let mut y = crate::filled_vec(a.nrows(), 0.0_f64)?;
     spmv_csr_into(a, x, &mut y)?;
     Ok(y)
 }

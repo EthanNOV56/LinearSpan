@@ -1,7 +1,7 @@
 //! 4-regime `--release` benchmark suite comparing `linearspan` against `faer 0.23`.
 //!
 //! Regimes:
-//! 1. Small-batch zero-alloc (`8x8`, `16x16`, `32x32` Cholesky, `SmallQr`, GEMM/SYRK)
+//! 1. Small-batch (`8x8`, `16x16`, `32x32` Cholesky, `SmallQr`, GEMM/SYRK)
 //! 2. Tall-skinny & row-major native (`50,000x20` Gram/weighted-Gram/QR, `252x1000` row-major SYRK)
 //! 3. Medium-large dense (`N = 128, 256, 512, 1024`, both `Par::Seq` and `Par::Threads(4)`)
 //! 4. Sparse & banded (`n = 100,000, b = 2` HP filter + Takahashi trace; `50x50` 2D grid Laplacian)
@@ -103,9 +103,20 @@ fn print_row(label: &str, ls: Timing, faer_t: Option<Timing>, flops: Option<f64>
             fmt_time(ls.median_ns),
             fmt_time(ls.min_ns),
             ls_gflops,
-            "(no direct faer equivalent)"
+            "-"
         );
     }
+}
+
+fn print_faer_only(label: &str, timing: Timing) {
+    println!(
+        "{:<38} | {:>35} | {:>10} ({:>10}) {:>11} |       -",
+        label,
+        "-",
+        fmt_time(timing.median_ns),
+        fmt_time(timing.min_ns),
+        "-"
+    );
 }
 
 fn print_header(title: &str) {
@@ -118,7 +129,7 @@ fn print_header(title: &str) {
 }
 
 fn bench_regime_1_small_batch() -> Result<(), String> {
-    print_header("Regime 1: Small-Batch Zero-Alloc (Par::Seq, warmed Workspace / MemBuffer)");
+    print_header("Regime 1: Small-Batch (Seq, owned or warmed buffers)");
     faer::set_global_parallelism(faer::Par::Seq);
 
     // 1a. Small Cholesky (8, 16, 32) — both in-place zero-alloc and allocating high-level API.
@@ -136,7 +147,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
                 .map_err(|e| format!("{e}"))?;
             Cholesky::factor_in_place(work_ls.as_mut(), Par::Seq, &mut ws)
                 .map_err(|e| format!("{e}"))?;
-            black_box(work_ls[(n - 1, n - 1)]);
+            black_box(&work_ls);
             Ok(())
         })?;
 
@@ -156,12 +167,12 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
                 faer::Spec::default(),
             )
             .map_err(|e| format!("{e:?}"))?;
-            black_box(work_f[(n - 1, n - 1)]);
+            black_box(&work_f);
             Ok(())
         })?;
         let flops = (n * n * n) as f64 / 3.0;
         print_row(
-            &format!("Cholesky in-place {n}x{n} (0-alloc)"),
+            &format!("Cholesky in-place {n}x{n} (reuse)"),
             t_ls,
             Some(t_f),
             Some(flops),
@@ -171,12 +182,12 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
         let t_ls_hi = measure(2, 7, inner, || {
             let f =
                 Cholesky::factor_with_par(a_src.as_ref(), Par::Seq).map_err(|e| format!("{e}"))?;
-            black_box(f.lower_factor()[(n - 1, n - 1)]);
+            black_box(&f);
             Ok(())
         })?;
         let t_f_hi = measure(2, 7, inner, || {
             let f = a_f_src.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
-            black_box(f.L()[(n - 1, n - 1)]);
+            black_box(&f);
             Ok(())
         })?;
         print_row(
@@ -196,7 +207,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
         let t_ls = measure(2, 9, inner, || {
             SmallQr::solve_ls_into(x.as_ref(), y.as_ref(), 1.0e-12, out.as_mut(), &mut ws)
                 .map_err(|e| format!("{e}"))?;
-            black_box(out[0]);
+            black_box(&out);
             Ok(())
         })?;
 
@@ -235,28 +246,43 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
                 faer::Par::Seq,
                 MemStack::new(&mut mem),
             );
-            black_box(rhs_buf[(0, 0)]);
+            black_box(&rhs_buf);
             Ok(())
         })?;
-        let flops = 2.0 * (m * p * p) as f64 - (2.0 / 3.0) * (p * p * p) as f64;
+        // Check the actual in-place solutions outside the timed loops.
+        for j in 0..p {
+            let expected = rhs_buf[(j, 0)];
+            if !out[j].is_finite()
+                || !expected.is_finite()
+                || (out[j] - expected).abs() > 1e-12 * (1.0 + expected.abs())
+            {
+                return Err(format!("SmallQr {m}x{p} solution mismatch at {j}"));
+            }
+        }
         print_row(
-            &format!("SmallQr solve_ls {m}x{p} (0-alloc)"),
+            &format!("SmallQr factor+solve {m}x{p} (reuse)"),
             t_ls,
             Some(t_f),
-            Some(flops),
+            None,
         );
 
-        // High-level SmallQr vs faer Mat::qr().solve_lstsq()
+        let t_ls_hi = measure(2, 7, inner, || {
+            let sol = SmallQr::factor(x.as_ref(), 1.0e-12)
+                .and_then(|qr| qr.solve_ls(y.as_ref()))
+                .map_err(|e| format!("{e}"))?;
+            black_box(&sol);
+            Ok(())
+        })?;
         let t_f_hi = measure(2, 7, inner, || {
             let sol = x_f.qr().solve_lstsq(&y_f);
-            black_box(sol[(0, 0)]);
+            black_box(&sol);
             Ok(())
         })?;
         print_row(
-            &format!("SmallQr {m}x{p} vs faer Mat::qr"),
-            t_ls,
+            &format!("SmallQr factor+solve {m}x{p} (owned)"),
+            t_ls_hi,
             Some(t_f_hi),
-            Some(flops),
+            None,
         );
     }
 
@@ -277,7 +303,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
                 &mut ws,
             )
             .map_err(|e| format!("{e}"))?;
-            black_box(c[(0, 0)]);
+            black_box(&c);
             Ok(())
         })?;
         let a_f = ls_to_faer(a.as_ref());
@@ -285,12 +311,12 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
         let mut c_f = faer::Mat::<f64>::zeros(n, n);
         let t_f_gemm = measure(2, 9, inner, || {
             faer_matmul::matmul(&mut c_f, Accum::Replace, &a_f, &b_f, 1.0, faer::Par::Seq);
-            black_box(c_f[(0, 0)]);
+            black_box(&c_f);
             Ok(())
         })?;
         let gemm_flops = 2.0 * (n * n * n) as f64;
         print_row(
-            &format!("GEMM {n}x{n} (0-alloc)"),
+            &format!("GEMM {n}x{n} (reuse)"),
             t_ls_gemm,
             Some(t_f_gemm),
             Some(gemm_flops),
@@ -299,7 +325,7 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
         let t_ls_syrk = measure(2, 9, inner, || {
             blas::syrk_into(0.0, c.as_mut(), 1.0, a.as_ref(), Par::Seq, &mut ws)
                 .map_err(|e| format!("{e}"))?;
-            black_box(c[(0, 0)]);
+            black_box(&c);
             Ok(())
         })?;
         let t_f_syrk = measure(2, 9, inner, || {
@@ -319,12 +345,12 @@ fn bench_regime_1_small_batch() -> Result<(), String> {
                     c_f[(j, i)] = c_f[(i, j)];
                 }
             }
-            black_box(c_f[(0, 0)]);
+            black_box(&c_f);
             Ok(())
         })?;
         let syrk_flops = (n * n * n) as f64;
         print_row(
-            &format!("SYRK {n}x{n} (0-alloc, full sym)"),
+            &format!("SYRK {n}x{n} (reuse, full sym)"),
             t_ls_syrk,
             Some(t_f_syrk),
             Some(syrk_flops),
@@ -343,8 +369,8 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
     let x_f = ls_to_faer(x.as_ref());
 
     for &(par_ls, par_f, tag) in &[
-        (Par::Seq, faer::Par::Seq, "1T"),
-        (Par::Threads(4), faer::Par::rayon(4), "4T"),
+        (Par::Seq, faer::Par::Seq, "Seq"),
+        (Par::Threads(4), faer::Par::rayon(4), "4T requested"),
     ] {
         faer::set_global_parallelism(par_f);
         let mut g_ls = Mat::<f64>::zeros(p, p);
@@ -356,7 +382,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
         let t_ls = measure(2, 7, 3, || {
             blas::gram_xtx_into(g_ls.as_mut(), x.as_ref(), par_ls, &mut ws)
                 .map_err(|e| format!("{e}"))?;
-            black_box(g_ls[(0, 0)]);
+            black_box(&g_ls);
             Ok(())
         })?;
         let t_f = measure(2, 7, 3, || {
@@ -376,7 +402,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
                     g_f[(j, i)] = g_f[(i, j)];
                 }
             }
-            black_box(g_f[(0, 0)]);
+            black_box(&g_f);
             Ok(())
         })?;
         print_row(
@@ -390,7 +416,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
         let t_ls_w = measure(2, 7, 3, || {
             blas::gram_xtwx_into(g_ls.as_mut(), x.as_ref(), w.as_slice(), par_ls, &mut ws)
                 .map_err(|e| format!("{e}"))?;
-            black_box(g_ls[(0, 0)]);
+            black_box(&g_ls);
             Ok(())
         })?;
         let mut wx_f = faer::Mat::<f64>::zeros(m, p);
@@ -416,7 +442,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
                     g_f[(j, i)] = g_f[(i, j)];
                 }
             }
-            black_box(g_f[(0, 0)]);
+            black_box(&g_f);
             Ok(())
         })?;
         print_row(
@@ -430,17 +456,17 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
         let qr_flops = 2.0 * (m * p * p) as f64 - (2.0 / 3.0) * (p * p * p) as f64;
         let t_ls_qr = measure(1, 5, 1, || {
             let qr = ColPivQr::factor_with_par(x.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-            black_box(qr.rank());
+            black_box(&qr);
             Ok(())
         })?;
         let t_f_cpqr = measure(1, 5, 1, || {
             let qr = x_f.col_piv_qr();
-            black_box(qr.thin_R()[(0, 0)]);
+            black_box(&qr);
             Ok(())
         })?;
         let t_f_qr = measure(1, 5, 1, || {
             let qr = x_f.qr();
-            black_box(qr.thin_R()[(0, 0)]);
+            black_box(&qr);
             Ok(())
         })?;
         print_row(
@@ -449,12 +475,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
             Some(t_f_cpqr),
             Some(qr_flops),
         );
-        print_row(
-            &format!("ColPivQr 50kx20 vs faer qr ({tag})"),
-            t_ls_qr,
-            Some(t_f_qr),
-            Some(qr_flops),
-        );
+        print_faer_only(&format!("Unpivoted QR 50kx20 ({tag})"), t_f_qr);
 
         // 252 x 1000 native row-major SYRK (A A^T)
         let r_m = 252;
@@ -470,7 +491,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
         let t_ls_rm = measure(2, 7, 2, || {
             blas::syrk_into(0.0, c_rm.as_mut(), 1.0, a_rm.as_ref(), par_ls, &mut ws)
                 .map_err(|e| format!("{e}"))?;
-            black_box(c_rm[(0, 0)]);
+            black_box(&c_rm);
             Ok(())
         })?;
         let t_f_rm = measure(2, 7, 2, || {
@@ -491,7 +512,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
                     c_view[(j, i)] = c_view[(i, j)];
                 }
             }
-            black_box(c_view[(0, 0)]);
+            black_box(&c_view);
             Ok(())
         })?;
         let syrk_rm_flops = (r_m * r_m * r_k) as f64;
@@ -508,7 +529,7 @@ fn bench_regime_2_tall_skinny_and_row_major() -> Result<(), String> {
 fn bench_regime_3_medium_large_dense() -> Result<(), String> {
     for &(par_ls, par_f, tag) in &[
         (Par::Seq, faer::Par::Seq, "Par::Seq (1T)"),
-        (Par::Threads(4), faer::Par::rayon(4), "Par::Threads(4) (4T)"),
+        (Par::Threads(4), faer::Par::rayon(4), "4T requested"),
     ] {
         print_header(&format!("Regime 3: Medium-Large Dense — {tag}"));
         faer::set_global_parallelism(par_f);
@@ -548,12 +569,12 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
                     &mut ws,
                 )
                 .map_err(|e| format!("{e}"))?;
-                black_box(c_ls[(0, 0)]);
+                black_box(&c_ls);
                 Ok(())
             })?;
             let t_f = measure(1, samples_fast, inner_fast, || {
                 faer_matmul::matmul(&mut c_f, Accum::Replace, &a_f, &b_f, 1.0, par_f);
-                black_box(c_f[(0, 0)]);
+                black_box(&c_f);
                 Ok(())
             })?;
             print_row(
@@ -567,12 +588,12 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
             let t_ls = measure(1, samples_fast, inner_fast, || {
                 let f =
                     Cholesky::factor_with_par(spd.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-                black_box(f.lower_factor()[(0, 0)]);
+                black_box(&f);
                 Ok(())
             })?;
             let t_f = measure(1, samples_fast, inner_fast, || {
                 let f = spd_f.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
-                black_box(f.L()[(0, 0)]);
+                black_box(&f);
                 Ok(())
             })?;
             print_row(
@@ -585,12 +606,12 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
             // LU
             let t_ls = measure(1, samples_fast, inner_fast, || {
                 let f = Lu::factor_with_par(inv_m.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-                black_box(f.factors()[(0, 0)]);
+                black_box(&f);
                 Ok(())
             })?;
             let t_f = measure(1, samples_fast, inner_fast, || {
                 let f = inv_f.partial_piv_lu();
-                black_box(f.U()[(0, 0)]);
+                black_box(&f);
                 Ok(())
             })?;
             print_row(
@@ -605,17 +626,17 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
             let t_ls_qr = measure(1, samples_slow, 1, || {
                 let f =
                     ColPivQr::factor_with_par(a.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-                black_box(f.rank());
+                black_box(&f);
                 Ok(())
             })?;
             let t_f_cpqr = measure(1, samples_slow, 1, || {
                 let f = a_f.col_piv_qr();
-                black_box(f.thin_R()[(0, 0)]);
+                black_box(&f);
                 Ok(())
             })?;
             let t_f_qr = measure(1, samples_slow, 1, || {
                 let f = a_f.qr();
-                black_box(f.thin_R()[(0, 0)]);
+                black_box(&f);
                 Ok(())
             })?;
             print_row(
@@ -624,42 +645,37 @@ fn bench_regime_3_medium_large_dense() -> Result<(), String> {
                 Some(t_f_cpqr),
                 Some(qr_flops),
             );
-            print_row(
-                &format!("ColPivQr N={n} vs faer qr"),
-                t_ls_qr,
-                Some(t_f_qr),
-                Some(qr_flops),
-            );
+            print_faer_only(&format!("Unpivoted QR N={n}"), t_f_qr);
 
             // SymEig (Cuppen D&C for n >= 128)
             let t_ls_ev = measure(1, samples_slow, 1, || {
                 let e =
                     SymEig::factor_with_par(sym.as_ref(), par_ls).map_err(|e| format!("{e}"))?;
-                black_box(e.eigenvalues()[0]);
+                black_box(&e);
                 Ok(())
             })?;
             let t_f_ev = measure(1, samples_slow, 1, || {
                 let e = sym_f
                     .self_adjoint_eigen(Side::Lower)
                     .map_err(|e| format!("{e:?}"))?;
-                black_box(e.S().column_vector()[0]);
+                black_box(&e);
                 Ok(())
             })?;
-            print_row(&format!("SymEig D&C N={n}"), t_ls_ev, Some(t_f_ev), None);
+            print_row(&format!("SymEig N={n}"), t_ls_ev, Some(t_f_ev), None);
 
             // ThinSvd (Bidiagonal D&C for n >= 128)
             let t_ls_svd = measure(1, samples_slow, 1, || {
                 let s = ThinSvd::factor_thin_with_par(a.as_ref(), par_ls)
                     .map_err(|e| format!("{e}"))?;
-                black_box(s.singular_values()[0]);
+                black_box(&s);
                 Ok(())
             })?;
             let t_f_svd = measure(1, samples_slow, 1, || {
                 let s = a_f.thin_svd().map_err(|e| format!("{e:?}"))?;
-                black_box(s.S().column_vector()[0]);
+                black_box(&s);
                 Ok(())
             })?;
-            print_row(&format!("ThinSvd D&C N={n}"), t_ls_svd, Some(t_f_svd), None);
+            print_row(&format!("ThinSvd N={n}"), t_ls_svd, Some(t_f_svd), None);
         }
     }
     Ok(())
@@ -676,29 +692,23 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
     let rhs_hp = gen_col(n_hp, 900);
     let rhs_hp_f = col_to_faer_mat(rhs_hp.as_slice());
     let hp_faer_sp = build_hp_filter_faer_sparse(n_hp, lambda)?;
-    let mut x_hp_out = vec![0.0_f64; n_hp];
 
     let t_ls_hp_fac = measure(1, 7, 1, || {
         let bc = BandedCholesky::factor(&[&d0, &d1, &d2]).map_err(|e| format!("{e}"))?;
-        bc.solve_into(rhs_hp.as_slice(), &mut x_hp_out)
-            .map_err(|e| format!("{e}"))?;
-        black_box(x_hp_out[0]);
+        let x_hp_out = bc.solve(rhs_hp.as_slice()).map_err(|e| format!("{e}"))?;
+        black_box(&x_hp_out);
         Ok(())
     })?;
-    let t_f_hp_sp = measure(1, 5, 1, || {
+    let t_f_hp_sp = measure(1, 7, 1, || {
         let chol = hp_faer_sp
             .sp_cholesky(Side::Lower)
             .map_err(|e| format!("{e:?}"))?;
         let sol = chol.solve(&rhs_hp_f);
-        black_box(sol[(0, 0)]);
+        black_box(&sol);
         Ok(())
     })?;
-    print_row(
-        "HP n=100k b=2 Banded vs faer sp_chol",
-        t_ls_hp_fac,
-        Some(t_f_hp_sp),
-        None,
-    );
+    print_row("HP n=100k b=2 BandedChol+solve", t_ls_hp_fac, None, None);
+    print_faer_only("HP n=100k CSC SparseChol+solve", t_f_hp_sp);
 
     let bc_hp = BandedCholesky::factor(&[&d0, &d1, &d2]).map_err(|e| format!("{e}"))?;
     let ones = vec![1.0_f64; n_hp];
@@ -720,7 +730,7 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
 
     let t_ls_amd = measure(1, 7, 1, || {
         let ord = amd_order_csc(csc_ls.as_view()).map_err(|e| format!("{e}"))?;
-        black_box(ord.perm()[0]);
+        black_box(&ord);
         Ok(())
     })?;
     print_row("2D Grid 50x50 AMD ordering only", t_ls_amd, None, None);
@@ -728,7 +738,7 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
     let t_ls_spchol = measure(1, 7, 1, || {
         let chol = SparseCholesky::factor(&csc_ls).map_err(|e| format!("{e}"))?;
         let sol = chol.solve(rhs_g.as_slice()).map_err(|e| format!("{e}"))?;
-        black_box(sol[0]);
+        black_box(&sol);
         Ok(())
     })?;
     let t_f_spchol = measure(1, 7, 1, || {
@@ -736,7 +746,7 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
             .sp_cholesky(Side::Lower)
             .map_err(|e| format!("{e:?}"))?;
         let sol = chol.solve(&rhs_g_f);
-        black_box(sol[(0, 0)]);
+        black_box(&sol);
         Ok(())
     })?;
     print_row(
@@ -757,12 +767,14 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
         chol_ls
             .solve_into(rhs_g.as_slice(), &mut sol_ls, &mut work_ls)
             .map_err(|e| format!("{e}"))?;
-        black_box(sol_ls[0]);
+        black_box(&sol_ls);
         Ok(())
     })?;
+    let mut sol = rhs_g_f.clone();
     let t_f_solve = measure(2, 9, 20, || {
-        let sol = chol_f.solve(&rhs_g_f);
-        black_box(sol[(0, 0)]);
+        sol.copy_from(&rhs_g_f);
+        chol_f.solve_in_place(&mut sol);
+        black_box(&sol);
         Ok(())
     })?;
     print_row(
@@ -772,9 +784,10 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
         None,
     );
 
-    // Jacobi-PCG (0-alloc warm scratch) on 50x50 grid
+    // Jacobi-PCG (reuse warm scratch) on 50x50 grid
     let mut x_pcg = vec![0.0_f64; n_grid];
-    let mut scratch = PcgScratch::with_capacity(n_grid);
+    let mut scratch =
+        PcgScratch::try_with_capacity(n_grid).map_err(|e| format!("PCG scratch: {e}"))?;
     let mut last_iters = 0usize;
     let t_ls_pcg = measure(1, 7, 1, || {
         x_pcg.fill(0.0);
@@ -787,13 +800,13 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
             &mut scratch,
         )
         .map_err(|e| format!("{e}"))?;
-        black_box(x_pcg[0]);
+        black_box(&x_pcg);
         Ok(())
     })?;
     print_row(
         &format!("2D Grid 50x50 Jacobi-PCG ({last_iters} it)"),
         t_ls_pcg,
-        Some(t_f_spchol),
+        None,
         None,
     );
 
@@ -805,7 +818,7 @@ fn bench_regime_4_sparse_and_banded() -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn run_bench_suite() -> Result<(), String> {
+pub(crate) fn run_small_suite() -> Result<(), String> {
     // Brief frequency warm-up so CPU turbo state settles before Regime 1 nanosecond timings.
     let w_a = gen_dense(128, 128, 1);
     let w_b = gen_dense(128, 128, 2);
@@ -823,12 +836,20 @@ pub(crate) fn run_bench_suite() -> Result<(), String> {
         )
         .map_err(|e| format!("warmup gemm: {e}"))?;
     }
-    black_box(w_c[(0, 0)]);
+    black_box(&w_c);
 
     println!(
         "LinearSpan vs faer 0.23 Benchmark Suite (ratios = faer_time / linearspan_time; >1.00x = linearspan faster)"
     );
-    bench_regime_1_small_batch()?;
+    bench_regime_1_small_batch()
+}
+
+pub(crate) fn run_bench_suite() -> Result<(), String> {
+    run_small_suite()?;
+    println!(
+        "Parallel tags show requested threads, not measured utilization. Shared Rayon pool size = {}.",
+        faer::Par::rayon(0).degree()
+    );
     bench_regime_2_tall_skinny_and_row_major()?;
     bench_regime_3_medium_large_dense()?;
     bench_regime_4_sparse_and_banded()?;

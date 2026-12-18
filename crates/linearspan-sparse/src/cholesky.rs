@@ -9,8 +9,8 @@
 //! Consequently:
 //! - Full symmetric CSC matrices and lower-triangular CSC matrices produce bitwise
 //!   identical factorizations, log-determinants, and solutions.
-//! - Upper-only CSC matrices (missing diagonal or lower entries) fail closed with
-//!   [`Error::NotPositiveDefinite`].
+//! - If only the diagonal and upper triangle are stored, the solver factors a diagonal
+//!   matrix. A missing or nonpositive diagonal entry yields [`Error::NotPositiveDefinite`].
 
 use linearspan_core::{Error, Result, exact_pow2_scale};
 

@@ -3,6 +3,7 @@
 //! Usage:
 //! - `cargo run --release -p linearspan-bench` (or `--smoke`): quick smoke check (< 1s)
 //! - `cargo run --release -p linearspan-bench -- --oracles`: full NIST StRD & `faer 0.23` oracle suite
+//! - `cargo run --release -p linearspan-bench -- --bench-small`: small-batch timings only
 //! - `cargo run --release -p linearspan-bench -- --bench`: full 4-regime `--release` benchmark suite
 //! - `cargo run --release -p linearspan-bench -- --all`: run both `--oracles` and `--bench`
 
@@ -27,10 +28,12 @@ fn run_smoke() -> Result<bool, String> {
     let b = [4.0_f64, 3.0];
     let norm = linearspan::l2_norm(&a);
     let dp = linearspan::blas::dot(&a, &b).map_err(|e| format!("dot failed: {e}"))?;
-    println!("  [PASS] Core/BLAS sanity: l2_norm={norm}, dot={dp}");
+    let sanity_ok = norm == 5.0 && dp == 0.0;
+    let status = if sanity_ok { "PASS" } else { "FAIL" };
+    println!("  [{status}] Core/BLAS sanity: l2_norm={norm}, dot={dp}");
     let nist_ok = nist::run_nist_smoke()?;
     let faer_ok = oracles::run_faer_smoke()?;
-    Ok(nist_ok && faer_ok)
+    Ok(sanity_ok && nist_ok && faer_ok)
 }
 
 #[allow(
@@ -59,11 +62,14 @@ fn run_oracles() -> Result<bool, String> {
     reason = "CLI benchmark harness writes human-readable diagnostics to stdout/stderr"
 )]
 fn print_usage() {
-    println!("Usage: linearspan-bench [--smoke | --oracles | --bench | --all | --help]");
+    println!(
+        "Usage: linearspan-bench [--smoke | --oracles | --bench | --bench-small | --all | --help]"
+    );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
         "  --oracles           : Full 6-dataset NIST StRD + 13 faer 0.23 differential oracles"
     );
+    println!("  --bench-small       : Small-batch timing comparison vs faer 0.23");
     println!("  --bench             : Full 4-regime timing & GFLOP/s comparison vs faer 0.23");
     println!("  --all               : Run --oracles followed by --bench");
 }
@@ -84,6 +90,7 @@ fn main() -> ExitCode {
         }
         "--smoke" => run_smoke(),
         "--oracles" => run_oracles(),
+        "--bench-small" => bench::run_small_suite().map(|()| true),
         "--bench" => bench::run_bench_suite().map(|()| true),
         "--all" => match run_oracles() {
             Ok(true) => bench::run_bench_suite().map(|()| true),
