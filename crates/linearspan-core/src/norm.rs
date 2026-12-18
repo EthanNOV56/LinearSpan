@@ -160,12 +160,16 @@ fn norm_from_slice(values: &[f64], max_abs: f64) -> f64 {
     if let Some(squares) = striped_squares(values) {
         return squares.sqrt();
     }
+    serial_squares(values).sqrt()
+}
+
+fn serial_squares(values: &[f64]) -> f64 {
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
     for &v in values {
         neumaier_add_nonneg(&mut sum, &mut comp, v * v);
     }
-    (sum + comp).sqrt()
+    sum + comp
 }
 
 /// Returns the Euclidean length ($\ell_2$ norm) of a real vector.
@@ -238,50 +242,73 @@ fn compact_norm(values: &[f64]) -> Option<f64> {
     Some(dense_norm(&active[..used]))
 }
 
-// For 8 to 64 quantized inputs, prove that every square and their sum
-// are exact in binary64 before using independent addition chains.
-fn exact_short_squares(values: &[f64]) -> Option<f64> {
+// Check whether LO_THRESH < max(abs(x)) < HI_THRESH without forming
+// the peak. For a signless bit pattern b, b + (SIGN - limit) has its
+// sign bit set exactly when b >= limit. Use the successor of LO_THRESH
+// for a strict lower test. Any infinity or NaN fails the upper test.
+fn ordinary_short_squares(values: &[f64]) -> Option<f64> {
+    const SIGN: u64 = 1 << 63;
+    let mut too_large = 0_u64;
+    let mut above_low = 0_u64;
+    for x in values {
+        let b = x.abs().to_bits();
+        too_large |= b.wrapping_add(SIGN - HI_THRESH.to_bits());
+        above_low |= b.wrapping_add(SIGN - LO_THRESH.to_bits() - 1);
+    }
+    (above_low & !too_large >= SIGN).then(|| serial_squares(values))
+}
+
+// Classify a short vector before squaring. When the exponent bounds
+// prove an ordinary range, even a failed exactness test saves a peak scan.
+fn short_squares(values: &[f64]) -> Option<f64> {
     const BLOCK: usize = 8;
     if !(BLOCK..=64).contains(&values.len()) {
         return None;
     }
-    // Each nonzero term must have at least 30 trailing significand
-    // zeros for the proof below. Reject full-precision blocks promptly.
-    let mut bits = 0_u64;
-    let mut neg = 0_u64;
-    let mut scan = |part: &[f64]| {
-        for x in part {
-            let b = x.abs().to_bits();
-            bits |= b;
-            neg |= b.wrapping_neg();
-        }
-        bits & ((1 << 30) - 1) == 0
-    };
+    // Reject the 23-bit proof early on a full-precision first term.
+    if values[0].to_bits() & ((1 << 30) - 1) != 0 {
+        return ordinary_short_squares(values);
+    }
+
+    // Combine four lanes before inspecting the masks. Only the low
+    // 63 bits matter, and subtracting one cannot bring the sign bit
+    // into that range. Both signed zeros give all ones in the AND.
     let (blocks, rest) = values.as_chunks::<BLOCK>();
+    let mut upper = [0_u64; 4];
+    let mut lower = [u64::MAX; 4];
     for block in blocks {
-        if !scan(block) {
-            return None;
+        for row in block.as_chunks::<4>().0 {
+            for i in 0..4 {
+                let b = row[i].to_bits();
+                upper[i] |= b;
+                lower[i] &= b.wrapping_sub(1);
+            }
         }
     }
-    if !scan(rest) {
-        return None;
+    let mut bits = upper.into_iter().fold(0, |a, b| a | b);
+    let mut floor = lower.into_iter().fold(u64::MAX, |a, b| a & b);
+    for x in rest {
+        let b = x.to_bits();
+        bits |= b;
+        floor &= b.wrapping_sub(1);
     }
+    bits &= i64::MAX as u64;
     if bits == 0 {
         return Some(0.);
     }
-    // An OR bounds every biased exponent from above, including
-    // non-finite values. !neg is the AND of b - 1 with wrapping
-    // subtraction, so zeros contribute all ones and every nonzero
-    // exponent is at least low. Replay outside the unscaled range.
+
+    // The OR gives an upper bound on all biased exponents. The AND of
+    // b - 1 gives a lower bound for every nonzero magnitude. Crossing
+    // a power of two can make either exponent bound too conservative.
     let high = bits >> 52;
-    let low = (!neg >> 52) & 0x7ff;
+    let low = (floor >> 52) & 0x7ff;
+    if low <= LO_THRESH.to_bits() >> 52 || high >= HI_THRESH.to_bits() >> 52 {
+        return ordinary_short_squares(values);
+    }
     // Include the implicit leading bit to bound the count by 52.
     let zeros = u64::from((bits | (1 << 52)).trailing_zeros());
-    if low <= LO_THRESH.to_bits() >> 52
-        || high >= HI_THRESH.to_bits() >> 52
-        || zeros + low < high + 30
-    {
-        return None;
+    if zeros + low < high + 30 {
+        return Some(serial_squares(values));
     }
     // In units of 2^(low - 1023 - 52 + zeros), every magnitude is
     // an integer < 2^(53 - zeros + high - low) <= 2^23. The sum of
@@ -305,7 +332,7 @@ fn exact_short_squares(values: &[f64]) -> Option<f64> {
 }
 
 fn dense_norm(values: &[f64]) -> f64 {
-    if let Some(squares) = exact_short_squares(values) {
+    if let Some(squares) = short_squares(values) {
         return squares.sqrt();
     }
     // Independent peak chains leave the order of every compensated sum unchanged.
@@ -709,7 +736,7 @@ mod tests {
             let mut a = [scale; 64];
             a[n - 1] = -0.0;
             let expected = (n - 1) as f64 * pow2_f64(-598);
-            assert_eq!(super::exact_short_squares(&a[..n]), Some(expected));
+            assert_eq!(super::short_squares(&a[..n]), Some(expected));
 
             let mut sum = 0_u64;
             for (i, slot) in a[..n].iter_mut().enumerate() {
@@ -718,13 +745,13 @@ mod tests {
                 sum += digit * digit;
             }
             let expected = sum as f64 * pow2_f64(-598);
-            assert_eq!(super::exact_short_squares(&a[..n]), Some(expected));
+            assert_eq!(super::short_squares(&a[..n]), Some(expected));
             assert_eq!(l2_norm(&a[..n]).to_bits(), expected.sqrt().to_bits());
         }
     }
 
     #[test]
-    fn short_square_proof_covers_the_last_exact_digit_and_rejects_wider_inputs() {
+    fn short_squares_cover_the_last_exact_digit_and_fall_back_for_wider_inputs() {
         const M: u64 = (1 << 23) - 1;
         for n in [8, 9, 15, 16, 17, 31, 32, 63, 64] {
             for shift in [-300, 0, 300] {
@@ -734,13 +761,13 @@ mod tests {
                 data[n - 1] = -x;
                 let input = &data[..n];
                 let exact = ((n as u64 - 1) * M * M) as f64 * pow2_f64(2 * shift);
-                assert_eq!(super::exact_short_squares(input), Some(exact));
+                assert_eq!(super::short_squares(input), Some(exact));
                 assert_eq!(l2_norm(input).to_bits(), exact.sqrt().to_bits());
             }
         }
-        assert_eq!(super::exact_short_squares(&[-0.; 64]), Some(0.));
-        assert!(super::exact_short_squares(&[1.; 7]).is_none());
-        assert!(super::exact_short_squares(&[1.; 65]).is_none());
+        assert_eq!(super::short_squares(&[-0.; 64]), Some(0.));
+        assert!(super::short_squares(&[1.; 7]).is_none());
+        assert!(super::short_squares(&[1.; 65]).is_none());
         for x in [
             (M + 2) as f64,
             pow2_f64(-30),
@@ -753,7 +780,60 @@ mod tests {
         ] {
             let mut data = [1.; 17];
             data[16] = x;
-            assert!(super::exact_short_squares(&data).is_none());
+            if x.is_finite() && x.abs() < super::HI_THRESH {
+                assert_eq!(
+                    super::short_squares(&data),
+                    Some(super::serial_squares(&data))
+                );
+            } else {
+                assert!(super::short_squares(&data).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn short_squares_preserve_serial_rounding_and_peak_boundaries() {
+        for n in 8..=64 {
+            for k in [0, 1, 2, n / 2, n - 1] {
+                let mut x = [-0.; 64];
+                x[k] = 1.;
+                x[(k + 1) % n] = pow2_f64(-27);
+                x[(k + 2) % n] = pow2_f64(-27);
+                // A third small square moves the rounded sum past the midpoint.
+                x[(k + 3) % n] = pow2_f64(-27);
+                assert_eq!(super::short_squares(&x[..n]), Some(1.0_f64.next_up()));
+                x[(k + 1) % n] = 2.0_f64.next_up();
+                let expected = super::serial_squares(&x[..n]);
+                assert_eq!(super::short_squares(&x[..n]), Some(expected));
+                assert_eq!(l2_norm(&x[..n]).to_bits(), expected.sqrt().to_bits());
+            }
+            for peak in [
+                super::LO_THRESH,
+                super::LO_THRESH.next_up(),
+                super::HI_THRESH.next_down(),
+                super::HI_THRESH,
+                f64::from_bits(1),
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ] {
+                let mut x = [-0.; 64];
+                x[n - 1] = peak;
+                if peak > super::LO_THRESH && peak < super::HI_THRESH {
+                    assert_eq!(super::short_squares(&x[..n]), Some(peak * peak));
+                } else {
+                    assert_eq!(super::short_squares(&x[..n]), None);
+                }
+            }
+            let mut x = [-0.; 64];
+            x[0] = f64::MAX;
+            x[n - 1] = pow2_f64(997);
+            assert_eq!(l2_norm(&x[..n]), f64::MAX);
+            x[n - 1] = pow2_f64(998);
+            assert_eq!(l2_norm(&x[..n]), f64::INFINITY);
+            x[0] = f64::NEG_INFINITY;
+            x[n - 1] = f64::NAN;
+            assert!(l2_norm(&x[..n]).is_nan());
         }
     }
 
