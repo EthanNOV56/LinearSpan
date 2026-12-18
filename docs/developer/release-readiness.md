@@ -84,9 +84,12 @@ sample counts, medians, variability, allocation counts and peak memory in the
    [NIST datasets](../../crates/linearspan-bench/src/nist.rs) against the
    10–12 digit target. The one-pass Filip and Wampler1 thresholds allow fewer
    digits. The optional refined fit also checks all six exact binary64
-   problems against rational oracles with a 12-digit minimum. Its original
-   Filip coefficients still fall short of the decimal certificate target.
-   Report original coefficients separately from centered residuals.
+   problems against rational oracles with a 12-digit minimum. On Filip the
+   exact optimum of the rounded powers reaches only 7.63 certificate digits.
+   [Centering before forming powers](../NUMERICS.md#recovering-the-coefficients-of-the-original-polynomial)
+   is tested separately. Require 12 certified digits for all 11 coefficients
+   returned to the original variable and for the residual standard deviation
+   computed in the centered basis. Keep the raw-design result visible.
 2. **Contracts.** Check typed errors for invalid shapes, overflow, non-finite
    numerical inputs, invalid pivots and non-convergence. Test subnormals through
    extreme finite scales, scalar and SIMD parity over tails and strides, bitwise

@@ -14,6 +14,17 @@ else:
 
 
 class FilipTests(unittest.TestCase):
+    def test_coefficient_tolerance_uses_every_coordinate_and_exact_boundary(self):
+        step = Fraction(1, 10**12)
+        reference = [0, -1, Fraction(1, 1000)]
+        oracle.require_digits("fit", [0, -1-step, (1-step)/1000], reference, 12)
+        with self.assertRaisesRegex(ArithmeticError, "coefficient 2"):
+            oracle.require_digits("fit", [0, -1, (1+step+step**2)/1000], reference, 12)
+        with self.assertRaisesRegex(ArithmeticError, "coefficient 0"):
+            oracle.require_digits("fit", [step, *reference[1:]], reference, 12)
+        with self.assertRaises(ValueError):
+            oracle.require_digits("fit", reference[:-1], reference, 12)
+
     def test_exact_fit_with_nonzero_residual(self):
         # [1, -2, 1] is orthogonal to both columns.
         x = [[Fraction(1), Fraction(i)] for i in range(3)]

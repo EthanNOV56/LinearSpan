@@ -156,6 +156,31 @@ requires every coordinate of $A^\top r$ to vanish exactly. Compare solver
 coefficients both to the certificate and to the last rational fit. Input
 and solver errors can partially cancel.
 
+### Recovering the coefficients of the original polynomial
+
+If the observations are available, form $z=(x-\mu)/s$ **before** taking
+powers. For Filip the resulting matrix has condition number $1.15\times
+10^4$, compared with $1.77\times10^{15}$ for the original powers.
+Solve in $z$ and evaluate predictions in that basis. The response and its
+residual standard deviation stay in the original units.
+
+To report the coefficients in $x$, start with $q=0$ and process the fitted
+coefficients $b_j$ from highest to lowest degree. The Horner step
+$q(x)\leftarrow b_j+(x-\mu)q(x)/s$ gives
+
+$$
+q'_0=b_j-(\mu/s)q_0,\qquad q'_k=(q_{k-1}-\mu q_k)/s,\quad k>0.
+$$
+
+Update in descending order of $k$. The [Rust benchmark](../crates/linearspan-bench/src/nist.rs)
+requires 12 certified digits for each transformed coefficient and the
+centered residual standard deviation. The rational check also requires
+14 digits against an independent binomial expansion of the *same* rounded
+$b_j,\mu,s$. The change of basis itself can amplify errors for other data.
+For Filip the Rust coefficients agree with the certificate to 13.88 digits.
+Solving the original rounded matrix exactly gives 7.63 certified digits.
+These figures quantify two different design matrices.
+
 ### A correction when the observation noise dominates
 
 Let $z=(-1,0,1)^\top$, $h=2^{-32}$, $A=[\mathbf{1},\mathbf{1}+hz]$

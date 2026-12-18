@@ -236,6 +236,12 @@ def min_lre(beta, reference):
     return -log10(worst) if worst else float("inf")
 
 
+def require_digits(name, beta, reference, digits):
+    for j, (a, b) in enumerate(zip(beta, reference, strict=True)):
+        if abs(a-b) * 10**digits > abs(b):
+            raise ArithmeticError(f"{name} coefficient {j} below {digits} digits")
+
+
 def nist():
     """Check all coefficients and residuals with the actual binary64 design."""
     cases = (("Norris", 36, 2), ("Pontius", 40, 3), ("Longley", 16, 7),
@@ -260,8 +266,7 @@ def nist():
               f"{min_lre(refined, actual):12.6f} {float(change):+15.6e}")
         if change > 0:
             raise ArithmeticError(f"{name} refinement increased the exact squared residual")
-        if any(abs(a-b) * 10**12 > abs(b) for a, b in zip(refined, actual, strict=True)):
-            raise ArithmeticError(f"{name} fewer than 12 digits against the exact binary64 fit")
+        require_digits(f"{name} exact binary64 fit", refined, actual, 12)
         if name == "Wampler1" and (refined != [1]*n or sse(refined)):
             raise ArithmeticError("Wampler1 failed to recover the exact fit")
         if name == "Filip":
@@ -272,6 +277,9 @@ def filip(design, response, cert, qr, svd, refined, faer, actual):
     n = len(cert)
     mean, sd = map(Fraction, read(2).tolist())
     centered = uncenter(list(map(Fraction, read(n).tolist())), mean, sd)
+    original = list(map(Fraction, read(n).tolist()))
+    require_digits("Filip Horner vs rational expansion", original, centered, 14)
+    require_digits("Filip centered QR vs certificate", original, cert, 12)
 
     # repr recovers this fixture's short decimal x,y, not arbitrary source text.
     def exact_powers(convert):
@@ -291,10 +299,12 @@ def filip(design, response, cert, qr, svd, refined, faer, actual):
         ("refined equilibrated SVD", refined),
         ("faer raw CPQR", faer),
         ("centered QR / exact back-transform", centered),
+        ("centered QR / Rust back-transform", original),
     ):
         print(f"{name:36} {min_lre(beta, cert):14.9f} {min_lre(beta, actual):17.9f}")
     print(f"Input rounding (binary vs decimal): {min_lre(binary, decimal):.9f} d")
     print(f"Power rounding (Rust X vs binary): {min_lre(actual, binary):.9f} d")
+    print(f"Back-transform (Rust vs rational): {min_lre(original, centered):.9f} d")
     print("Certificate agreement is not a solver accuracy ceiling. "
           "Centered QR uses a different rounded design.")
 

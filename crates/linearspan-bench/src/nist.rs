@@ -459,9 +459,30 @@ struct CenteredFit {
     mean: f64,
     sd: f64,
     beta: Col<f64>,
+    original_beta: Vec<f64>,
+    original_min_lre: f64,
     cond_z: f64,
     rstd_z: f64,
     rstd_z_lre: f64,
+}
+
+/// Substitute z = (x - mean) / sd in the small Filip polynomial by Horner's
+/// rule. Descending updates retain both old coefficients for each new power.
+fn original_coefficients(beta: &[f64], mean: f64, sd: f64) -> Result<Vec<f64>, String> {
+    if beta.is_empty() || !mean.is_finite() || !sd.is_finite() || sd <= 0.0 {
+        return Err("invalid centered polynomial or scale".into());
+    }
+    let mut q = vec![0.0; beta.len()];
+    for (degree, &b) in beta.iter().rev().enumerate() {
+        for k in (1..=degree).rev() {
+            q[k] = (-mean).mul_add(q[k], q[k - 1]) / sd;
+        }
+        q[0] = (-mean / sd).mul_add(q[0], b);
+    }
+    if q.iter().any(|v| !v.is_finite()) {
+        return Err("non-finite original polynomial coefficient".into());
+    }
+    Ok(q)
 }
 
 /// Centering changes the rounded design. Agreement with the certificate alone
@@ -485,10 +506,18 @@ fn fit_filip_centered(ds: &NistDataset) -> Result<CenteredFit, String> {
         .map_err(|e| format!("Filip centered solve failed: {e}"))?;
     let rstd_z = residual_std(&z_mat, &ds.y, &beta_z)?;
     let rstd_lre = lre_digits(rstd_z, ds.cert_rstd);
+    let original_beta = original_coefficients(beta_z.as_slice(), mean, sd)?;
+    let original_min_lre = original_beta
+        .iter()
+        .zip(ds.cert_beta)
+        .map(|(&value, &cert)| lre_digits(value, cert))
+        .fold(15.0, f64::min);
     Ok(CenteredFit {
         mean,
         sd,
         beta: beta_z,
+        original_beta,
+        original_min_lre,
         cond_z,
         rstd_z,
         rstd_z_lre: rstd_lre,
@@ -510,6 +539,7 @@ pub(crate) fn append_nist(fixtures: &mut crate::scipy::Fixtures) -> Result<(), S
     let centered = fit_filip_centered(&filip_dataset())?;
     fixtures.vector(&[centered.mean, centered.sd]);
     fixtures.vector(centered.beta.as_slice());
+    fixtures.vector(&centered.original_beta);
     Ok(())
 }
 
@@ -601,10 +631,45 @@ pub(crate) fn run_nist_suite() -> Result<Vec<NistReport>, String> {
         cond_z,
         rstd_z,
         rstd_z_lre,
+        original_min_lre,
         ..
     } = fit_filip_centered(&filip_dataset())?;
     println!(
-        "  Filip centered z=(x-mean)/sd diagnostic: kappa(Z)={cond_z:.2e}, rstd={rstd_z:.15e} ({rstd_z_lre:.2} certified digits)"
+        "  Filip centered QR z=(x-mean)/sd, kappa(Z)={cond_z:.2e}, original beta={original_min_lre:.2} d, centered rstd={rstd_z:.15e} ({rstd_z_lre:.2} d)"
     );
+    if original_min_lre < 12.0 || rstd_z_lre < 12.0 {
+        return Err("centered Filip fit below 12 certified digits".into());
+    }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_coordinates_preserve_every_power() {
+        // z = (x - 2) / 4, p(z) = 1 + 8z + 64z^3
+        let q = [1.0, 8.0, 0.0, 64.0];
+        assert_eq!(
+            original_coefficients(&q, 2.0, 4.0),
+            Ok(vec![-11.0, 14.0, -6.0, 1.0])
+        );
+        assert_eq!(original_coefficients(&[3.0], -1.0, 2.0), Ok(vec![3.0]));
+        for sd in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert!(original_coefficients(&q, -1.0, sd).is_err());
+        }
+        assert!(original_coefficients(&[], 0.0, 1.0).is_err());
+        assert!(original_coefficients(&[0.0, f64::MAX], 0.0, 0.5).is_err());
+        assert!(original_coefficients(&[f64::NAN], 0.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn centered_filip_returns_all_eleven_certified_coefficients() {
+        assert!(
+            fit_filip_centered(&filip_dataset()).is_ok_and(|fit| fit.original_beta.len() == 11
+                && fit.original_min_lre >= 12.0
+                && fit.rstd_z_lre >= 12.0)
+        );
+    }
 }
