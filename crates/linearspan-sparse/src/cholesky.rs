@@ -13,11 +13,12 @@
 //!   matrix. A missing or nonpositive diagonal entry yields [`Error::NotPositiveDefinite`].
 
 use crate::equilibration::{SCALE_EXP_THRESHOLD, SymmetricScale, checked_solution, needs_scaling};
+use linearspan_blas::blas1::with_fma;
 use linearspan_core::minor::{CertifiedColumn, PivotProbe};
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result};
 
-use crate::amd::{NONE, PatternMode, symbolic_analysis};
+use crate::amd::{NONE, SymbolicCholesky, lower_symbolic};
 use crate::csc::{CscMat, CscView};
 use crate::{filled_vec, neumaier_add, validate_finite_slice};
 
@@ -44,6 +45,14 @@ pub struct SparseCholesky {
     fused: bool,
     scale: SymmetricScale,
     log_det: f64,
+}
+
+// Accumulate the pivot and growth probe together while each solved edge
+// is live. The update order matches the topological reach.
+struct PivotRow<'a> {
+    diagonal: f64,
+    probe: PivotProbe,
+    previous: &'a [PivotProbe],
 }
 
 // In a panel, the first W-k entries of column k form the triangular diagonal block.
@@ -152,13 +161,14 @@ impl SparseCholesky {
         Panel { cols, rows }
     }
 
+    #[inline(always)]
     fn eliminate<const W: usize, const FUSED: bool>(
         &mut self,
         j: usize,
         k: usize,
         col_write: &mut [usize],
         x: &mut [f64],
-        d: &mut f64,
+        row: &mut PivotRow<'_>,
     ) -> Result<()> {
         let solved = self.panel::<W>(j, col_write[j]).forward::<FUSED>(x, j)?;
         for (offset, l_kj) in solved.into_iter().enumerate() {
@@ -171,12 +181,14 @@ impl SparseCholesky {
                 });
             }
             x[col] = 0.0;
-            *d = (-l_kj).mul_add(l_kj, *d);
+            row.diagonal = (-l_kj).mul_add(l_kj, row.diagonal);
             self.append(&mut col_write[col], k, l_kj);
+            row.probe.add(l_kj, row.previous[col]);
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn append(&mut self, pos: &mut usize, row: usize, value: f64) {
         self.l_row_idx[*pos] = row;
         self.l_values[*pos] = value;
@@ -219,7 +231,6 @@ impl SparseCholesky {
                 actual: a.ncols(),
             });
         }
-        validate_finite_slice(a.values(), "a.values")?;
 
         if n == 0 {
             return Ok(Self {
@@ -242,10 +253,20 @@ impl SparseCholesky {
 
         // SPD bounds each off-diagonal magnitude by the geometric mean
         // of its two diagonals, so only the latter determine the scale.
-        let diagonal = |col| a.get_or_zero(col, col);
+        // CscView guarantees finite values and canonical columns. Keep
+        // diagonal positions for both symbolic and numeric lower slices.
+        let mut offsets = Vec::with_capacity(n);
         let mut extreme = false;
         for col in 0..n {
-            let diag = diagonal(col);
+            let rows = &row_idx[col_ptr[col]..col_ptr[col + 1]];
+            let off = rows.partition_point(|&r| r < col);
+            let pos = col_ptr[col] + off;
+            let diag = if rows.get(off) == Some(&col) {
+                values[pos]
+            } else {
+                0.0
+            };
+            offsets.push(pos);
             if !diag.is_finite() || diag <= 0.0 {
                 return Err(Error::NotPositiveDefinite {
                     pivot_index: col,
@@ -255,24 +276,42 @@ impl SparseCholesky {
             extreme |= pow2_exponent(diag).abs() > SCALE_EXP_THRESHOLD;
         }
         let scale = if extreme {
-            SymmetricScale::from_diagonal(n, diagonal)?
+            SymmetricScale::from_diagonal(n, |j| values[offsets[j]])?
         } else {
             SymmetricScale::default()
         };
 
         // 1. AMD fill-reducing ordering + postordered etree + exact column counts
         //    strictly over the lower-triangle sparsity pattern (`row >= col`).
-        let sym = symbolic_analysis(n, col_ptr, row_idx, PatternMode::LowerOnly)?;
-        let perm = sym.perm;
-        let inv_perm = sym.inv_perm;
-        let parent = sym.parent;
-        let l_col_ptr = sym.l_col_ptr;
-        let lnz = l_col_ptr[n];
+        let sym = lower_symbolic(a, &offsets)?;
+        // 2. Scatter the lower triangle into the upper triangle of P D A D P^T.
+        let upper =
+            build_permuted_upper_csc(&offsets, col_ptr, row_idx, values, &sym.inv_perm, &scale)?;
+        offsets.fill(0);
+        with_fma(
+            #[inline(always)]
+            || Self::factor_numeric(sym, scale, upper, offsets),
+        )
+    }
 
-        // 2. Scatter lower triangle (`row >= col`) of `A` into upper triangle + diagonal
-        //    (`i <= k`) of permuted `C = P D A D P^T`.
-        let (c_col_ptr, c_row_idx, c_values) =
-            build_permuted_upper_csc(n, col_ptr, row_idx, values, &inv_perm, &scale)?;
+    // Keep mul_add on the diagonal updates and certified retries even
+    // when the runtime dispatch selects the scalar implementation.
+    #[inline(always)]
+    fn factor_numeric(
+        sym: SymbolicCholesky,
+        scale: SymmetricScale,
+        upper: (Vec<usize>, Vec<usize>, Vec<f64>),
+        mut visited: Vec<usize>,
+    ) -> Result<Self> {
+        let SymbolicCholesky {
+            perm,
+            inv_perm,
+            parent,
+            l_col_ptr,
+        } = sym;
+        let n = perm.len();
+        let lnz = l_col_ptr[n];
+        let (c_col_ptr, c_row_idx, c_values) = upper;
 
         // 3. Up-looking simplicial numeric Cholesky (`cs_chol` via `ereach` topological reach).
         // If j+1 is the parent, its column contains every off-diagonal row
@@ -302,9 +341,7 @@ impl SparseCholesky {
         };
 
         let mut x = vec![0.0_f64; n];
-        let mut visited = vec![0_usize; n];
         let mut reach_stack = vec![0_usize; n];
-        let mut path_buf = vec![0_usize; n];
 
         let mut sum_ln_diag = 0.0_f64;
         let mut comp_ln_diag = 0.0_f64;
@@ -338,16 +375,16 @@ impl SparseCholesky {
                     let mut path_len = 0_usize;
                     let mut r = i;
                     while r != NONE && visited[r] != tag {
-                        path_buf[path_len] = r;
+                        reach_stack[path_len] = r;
                         path_len += 1;
                         visited[r] = tag;
                         r = parent[r];
                     }
-                    while path_len > 0 {
-                        path_len -= 1;
-                        top -= 1;
-                        reach_stack[top] = path_buf[path_len];
-                    }
+                    // Newly visited nodes are disjoint from the saved suffix.
+                    // The temporary path fits in the free prefix. copy_within
+                    // also handles overlap as the suffix grows.
+                    top -= path_len;
+                    reach_stack.copy_within(..path_len, top);
                 }
             }
 
@@ -356,7 +393,11 @@ impl SparseCholesky {
             // combine consecutive columns in this row's topological reach.
             let diagonal_k = d;
             let roundoff = relative_roundoff * diagonal_k;
-            let mut state = PivotProbe::default();
+            let mut row = PivotRow {
+                diagonal: d,
+                probe: PivotProbe::default(),
+                previous: &probes,
+            };
             let mut reach = &reach_stack[top..];
             while let Some(&j) = reach.first() {
                 // Certified columns only exist on the fused singleton pass.
@@ -370,41 +411,40 @@ impl SparseCholesky {
                         x[r] = (-edge).mul_add(v, x[r]);
                     });
                     x[j] = 0.0;
-                    d = (-edge).mul_add(edge, d);
+                    row.diagonal = (-edge).mul_add(edge, row.diagonal);
                     chol.append(&mut col_write[j], k, edge);
-                    state.add(edge, probes[j]);
+                    row.probe.add(edge, probes[j]);
                     reach = &reach[1..];
                     continue;
                 }
                 let width = usize::from(widths[j]).min(reach.len());
                 let used = match width {
                     4 if reach[1] == j + 1 && reach[2] == j + 2 && reach[3] == j + 3 => {
-                        chol.eliminate::<4, false>(j, k, &mut col_write, &mut x, &mut d)?;
+                        chol.eliminate::<4, false>(j, k, &mut col_write, &mut x, &mut row)?;
                         4
                     }
                     3 if reach[1] == j + 1 && reach[2] == j + 2 => {
-                        chol.eliminate::<3, false>(j, k, &mut col_write, &mut x, &mut d)?;
+                        chol.eliminate::<3, false>(j, k, &mut col_write, &mut x, &mut row)?;
                         3
                     }
                     2 if reach[1] == j + 1 => {
-                        chol.eliminate::<2, false>(j, k, &mut col_write, &mut x, &mut d)?;
+                        chol.eliminate::<2, false>(j, k, &mut col_write, &mut x, &mut row)?;
                         2
                     }
                     _ => {
                         if chol.fused {
-                            chol.eliminate::<1, true>(j, k, &mut col_write, &mut x, &mut d)?;
+                            chol.eliminate::<1, true>(j, k, &mut col_write, &mut x, &mut row)?;
                         } else {
-                            chol.eliminate::<1, false>(j, k, &mut col_write, &mut x, &mut d)?;
+                            chol.eliminate::<1, false>(j, k, &mut col_write, &mut x, &mut row)?;
                         }
                         1
                     }
                 };
-                for &col in &reach[..used] {
-                    state.add(chol.l_values[col_write[col] - 1], probes[col]);
-                }
                 reach = &reach[used..];
             }
 
+            let d = row.diagonal;
+            let mut state = row.probe;
             // A small or negative pivot can be sensitive to roundoff in earlier
             // updates. Recompute once with fused products before deciding SPD.
             // Resetting the write cursors hides all previous factor entries.
@@ -567,7 +607,10 @@ impl SparseCholesky {
             });
         }
 
-        let extreme_rhs = needs_scaling(b);
+        let extreme_rhs = with_fma(
+            #[inline(always)]
+            || needs_scaling(b),
+        );
         if extreme_rhs {
             validate_finite_slice(b, "b")?;
         }
@@ -587,7 +630,10 @@ impl SparseCholesky {
         let out_scale = if self.fused || use_scaling {
             self.substitute::<true>(b, w, shift)?
         } else {
-            let magnitude = self.substitute::<false>(b, w, 0)?;
+            let magnitude = with_fma(
+                #[inline(always)]
+                || self.substitute::<false>(b, w, 0),
+            )?;
             if magnitude.is_finite() && magnitude != 0.0 {
                 magnitude
             } else {
@@ -639,6 +685,7 @@ impl SparseCholesky {
             .backward::<FUSED>(w, j)
     }
 
+    #[inline(always)]
     fn substitute<const FUSED: bool>(&self, b: &[f64], w: &mut [f64], shift: i32) -> Result<f64> {
         if !FUSED || (shift == 0 && !self.scale.is_active()) {
             for (slot, &orig) in w.iter_mut().zip(&self.perm) {
@@ -783,19 +830,18 @@ impl CscMat {
 /// Scatter strictly the lower triangle (`row >= col`) of `A` into the upper triangle + diagonal
 /// (`i <= k`) of permuted $C = P D A D P^\top$.
 fn build_permuted_upper_csc(
-    n: usize,
+    diagonal: &[usize],
     col_ptr: &[usize],
     row_idx: &[usize],
     values: &[f64],
     inv_perm: &[usize],
     scale: &SymmetricScale,
 ) -> Result<(Vec<usize>, Vec<usize>, Vec<f64>)> {
+    let n = diagonal.len();
     let mut counts = vec![0_usize; n];
     for orig_col in 0..n {
         let pcol = inv_perm[orig_col];
-        let rows = &row_idx[col_ptr[orig_col]..col_ptr[orig_col + 1]];
-        let start_off = rows.partition_point(|&r| r < orig_col);
-        for &orig_row in &rows[start_off..] {
+        for &orig_row in &row_idx[diagonal[orig_col]..col_ptr[orig_col + 1]] {
             let prow = inv_perm[orig_row];
             let hi = prow.max(pcol);
             counts[hi] += 1;
@@ -809,16 +855,16 @@ fn build_permuted_upper_csc(
     let total = c_col_ptr[n];
     let mut c_row_idx = vec![0_usize; total];
     let mut c_values = vec![0.0_f64; total];
-    let mut write = c_col_ptr[..n].to_vec();
+    let mut write = counts;
+    write.copy_from_slice(&c_col_ptr[..n]);
 
     for orig_col in 0..n {
         let pcol = inv_perm[orig_col];
-        let start = col_ptr[orig_col];
+        let start = diagonal[orig_col];
         let end = col_ptr[orig_col + 1];
         let rows = &row_idx[start..end];
         let vals = &values[start..end];
-        let start_off = rows.partition_point(|&r| r < orig_col);
-        for (&orig_row, &val) in rows[start_off..].iter().zip(vals[start_off..].iter()) {
+        for (&orig_row, &val) in rows.iter().zip(vals) {
             let prow = inv_perm[orig_row];
             let lo = prow.min(pcol);
             let hi = prow.max(pcol);
