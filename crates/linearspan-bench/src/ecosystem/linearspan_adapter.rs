@@ -13,6 +13,24 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
     } else {
         Par::Threads(job.threads)
     };
+    if matches!(job.op, Op::GridDirect | Op::GridCg) {
+        let (grid, _) = crate::data::build_grid_laplacian_2d(m, job.x[0])?;
+        return session.run(|save| {
+            let a = black_box(&grid);
+            let b = black_box(&job.y);
+            let sol = if job.op == Op::GridDirect {
+                linearspan::SparseCholesky::factor(a).and_then(|f| f.solve(b))
+            } else {
+                a.solve_spd_cg(b, 1e-10, 2_000)
+            }
+            .map_err(error)?;
+            black_box(&sol);
+            if let Some(dst) = save {
+                dst.extend_from_slice(&sol);
+            }
+            Ok(())
+        });
+    }
     let (rs, cs) = job.strides;
     let x = MatRef::from_strided_slice(&job.x, m, n, rs, cs).map_err(error)?;
     let y = &job.y;
@@ -154,5 +172,39 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
             }
             Ok(())
         }),
+        Op::Hp | Op::HpReuse => {
+            let bands = [&job.x[..m], &job.x[m..2 * m - 1], &job.x[2 * m..3 * m - 2]];
+            let retained = (job.op == Op::HpReuse)
+                .then(|| linearspan::BandedCholesky::factor(&bands))
+                .transpose()
+                .map_err(error)?;
+            session.run(|save| {
+                let rhs = black_box(y);
+                let sol = match &retained {
+                    Some(f) => black_box(f).solve(rhs),
+                    None => linearspan::BandedCholesky::factor(black_box(&bands))
+                        .and_then(|f| f.solve(rhs)),
+                }
+                .map_err(error)?;
+                black_box(&sol);
+                if let Some(dst) = save {
+                    dst.extend_from_slice(&sol);
+                }
+                Ok(())
+            })
+        }
+        Op::Lyapunov => {
+            let q = MatRef::from_col_major_slice(y, n, n).map_err(error)?;
+            session.run(|save| {
+                let sol = linearspan::dense::solve_discrete_lyapunov(black_box(x), black_box(q))
+                    .map_err(error)?;
+                black_box(&sol);
+                if let Some(dst) = save {
+                    matrix(dst, n, n, |i, j| sol[(i, j)]);
+                }
+                Ok(())
+            })
+        }
+        Op::GridDirect | Op::GridCg => Err("unexpected grid shape".into()),
     }
 }

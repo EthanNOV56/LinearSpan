@@ -96,12 +96,45 @@ Startup, data transfer and result extraction stay outside all timers.
 runs. CPU time includes spinning and cannot establish useful scaling.
 
 The [untimed checks](../tools/ecosystem_validation.py) require finite
-results and normalized errors at most 1e-12. They check symmetry bit for
+results and normalized errors at most 1e-12 for dense comparisons. They check symmetry bit for
 bit and recompute selected dot products with `math.fsum`. Eigensystems
 and SVD must pass both relative Frobenius reconstruction and orthogonality
 checks. An invalid result keeps both sample series and records the failing
 side. It contributes no speed ratio and prevents a passing comparison.
 The driver finishes the suite and returns status 3 on numerical failures.
+
+## SciPy solver comparisons
+
+`just bench-ecosystem --scipy` runs 30 separate pairs. The ordinary ecosystem
+suite requires only NumPy. The specialist suite imports SciPy in the Python
+workers and records its version, BLAS, LAPACK and NumPy in the TSV. The
+[adapters](../tools/scipy_benchmark.py) keep driver IDs separate. Two calls
+linked to the same library can share the underlying numerical code.
+
+| Problem | Driver or method | Matched result |
+| --- | --- | --- |
+| Cholesky at 128 and 512 | POTRF | Lower factor |
+| Symmetric eigenproblem at 128 and 512 | EVR and EVD | Eigenvalues and orthonormal basis |
+| Thin SVD at 128 and 512 | GESDD and GESVD | Both thin bases and singular values |
+| Least squares at 50,000 × 20 | GELSY and GELSD | Full-column-rank fit |
+| Five responses at order 35 | POTRS | Solve with a retained factor |
+| SPD banded system at order 100,000 | PBTRF with PBTRS and PBTRS alone | New solution with fresh and retained factors |
+| Shifted 50 × 50 grid | SuperLU and Jacobi-preconditioned CG | Direct and iterative solutions, separately |
+| Discrete Lyapunov equation | Bilinear transform | Symmetric solution for a nilpotent shift |
+
+The first four rows use both thread budgets. The remaining rows use one
+thread. The banded comparison stores the three lower bands of
+`I + 1600 DᵀD` in consecutive strips. Its independent check applies
+the second difference `D` and its transpose directly. The grid uses the
+undirected graph Laplacian plus `0.05 I`. Both workers build compressed
+columns from this rule before timing. The direct comparison includes
+factorization and solve. LinearSpan uses sparse Cholesky and SciPy uses
+general sparse LU. Both CG calls start at zero and build a Jacobi
+preconditioner within the timer. The iteration limit is 2,000. A separate
+stencil application checks the exact problem being solved. The relative
+residual limits are 1e-11 for banded SPD, 1e-12 for the direct sparse
+solve and 1e-10 for CG. The Lyapunov shift terminates after 32 powers,
+giving an independent finite sum for the solution.
 
 ## Historical results
 
@@ -158,6 +191,8 @@ for run in 1 2 3; do
     taskset -c 0-3 "$bin" --bench-tsv > "target/measurements/full-$run.tsv"
     taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --profile \
         > "target/measurements/eco-$run.tsv" 2> "target/measurements/eco-$run.jsonl"
+    taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --scipy --profile \
+        > "target/measurements/scipy-$run.tsv" 2> "target/measurements/scipy-$run.jsonl"
 done
 for cpu in 2 8; do
     for run in 1 2 3 4 5; do
@@ -166,6 +201,7 @@ for cpu in 2 8; do
 done
 python3 tools/compare_benchmarks.py --strict --runs 3 target/measurements/full-*.tsv
 python3 tools/compare_benchmarks.py --strict --runs 3 target/measurements/eco-*.tsv
+python3 tools/compare_benchmarks.py --strict --runs 3 target/measurements/scipy-*.tsv
 python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-2-*.tsv
 python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-8-*.tsv
 ```

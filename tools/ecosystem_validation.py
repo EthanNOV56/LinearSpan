@@ -27,6 +27,26 @@ def walsh(m, n, lost):
 
 def fixture(case):
     m, n, op = case.rows, case.cols, case.op
+    rng = np.random.Generator(np.random.PCG64(case.seed))
+    if op in ("hp", "hpreuse"):
+        # Three lower bands of I + lambda D.T @ D. D is a second difference.
+        w = 1600.
+        x = np.zeros((m, 3), order="F")
+        for i, coeff in enumerate((1., 4., 1.)):
+            x[i:i+m-2, 0] += w*coeff
+        x[:, 0] += 1.
+        x[:m-2, 1] -= 2.*w
+        x[1:m-1, 1] -= 2.*w
+        x[:m-2, 2] = w
+        return x, rng.uniform(-1., 1., m)
+    if op in ("gridcg", "griddirect"):
+        # The single physical coefficient specifies a shift for a deterministic
+        # undirected grid. Both workers build compressed columns before timing.
+        return np.array([.05]), rng.uniform(-1., 1., m*m)
+    if op == "lyapunov":
+        q = rng.uniform(-1., 1., size=(n, n))
+        a = np.diag(-.875*np.ones(n-1), -1)
+        return np.asfortranarray(a), np.asfortranarray(q + q.T)
     if op == "norm":
         x = np.zeros((m, 1))
         x[:4] = -3.*norm_scale(case)
@@ -46,7 +66,6 @@ def fixture(case):
     if case.variant == "cutoff":
         spectrum = np.tile([0., 2.**-28, 1., .25], n//4)
         return np.asfortranarray(np.diag(spectrum)), np.empty(0)
-    rng = np.random.Generator(np.random.PCG64(case.seed))
     x = rng.uniform(-1., 1., size=(m, n))
     if case.variant in PITCHED:
         parent = np.full((m, 2*n), 77.)
@@ -145,6 +164,10 @@ def numpy_kernel(case, x, y):
 
 def packet_size(case):
     n = case.cols
+    if case.op in ("gridcg", "griddirect"):
+        return case.rows**2
+    if case.op in ("hp", "hpreuse"):
+        return case.rows
     k = min(case.rows, n)
     return {"dot": 1, "norm": 1, "gemv": case.rows, "solve": n, "lstsq": n,
             "cholrhs": n*5, "eigh": n + n*n, "svd": k*(1+case.rows+n)}.get(case.op, n*n)
@@ -168,7 +191,7 @@ def unpack(case, packet):
         return packet[0]
     if case.op == "cholrhs":
         return packet.reshape(case.cols, 5, order="F")
-    if case.op in ("gemv", "solve", "lstsq"):
+    if case.op in ("gemv", "solve", "lstsq", "hp", "hpreuse", "griddirect", "gridcg"):
         return packet
     n = case.cols
 
@@ -202,7 +225,32 @@ def check(case, x, y, result):
         k = q.shape[1]
         return norm(q.T @ q - np.eye(k)) / math.sqrt(k)
 
-    if op == "norm":
+    if op in ("hp", "hpreuse"):
+        # Independently apply D and D.T, without reading back the three bands.
+        second = 1600.*np.diff(result, n=2)
+        applied = result.copy()
+        applied[:-2] += second
+        applied[1:-1] -= 2.*second
+        applied[2:] += second
+        error = relative(applied, y)
+    elif op in ("gridcg", "griddirect"):
+        z = result.reshape(case.rows, case.rows)
+        applied = x.item()*z
+        for axis in (0, 1):
+            diff = np.diff(z, axis=axis)
+            a = np.swapaxes(applied, 0, axis)
+            a[:-1] -= np.swapaxes(diff, 0, axis)
+            a[1:] += np.swapaxes(diff, 0, axis)
+        error = relative(applied.ravel(), y)
+    elif op == "lyapunov":
+        if not np.array_equal(result.view(np.uint64), result.T.view(np.uint64)):
+            raise ValueError(f"{case.name} is not bitwise symmetric")
+        # A is a nilpotent shift. Unroll the series one subdiagonal at a time.
+        reference = y.copy()
+        for i in range(1, n):
+            reference[i, 1:] += .875**2 * reference[i-1, :-1]
+        error = max(relative(result, reference), relative(result - x @ result @ x.T, y))
+    elif op == "norm":
         reference = 10.*norm_scale(case)
         error = abs(result-reference) / reference
     elif op == "dot":
@@ -277,6 +325,7 @@ def check(case, x, y, result):
                 error = max(error, abs(max(d)/math.sqrt(case.rows*n) - 1.))
     else:
         raise ValueError(f"unverified operation {op}")
-    if not math.isfinite(error) or error > 1e-12:
+    limit = {"hp": 1e-11, "hpreuse": 1e-11, "gridcg": 1e-10}.get(op, 1e-12)
+    if not math.isfinite(error) or error > limit:
         raise ValueError(f"{case.name} normalized error {error:.3e}")
     return float(error)

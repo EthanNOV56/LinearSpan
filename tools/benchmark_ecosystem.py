@@ -14,10 +14,10 @@ import time
 
 if __package__:
     from .compare_benchmarks import SAMPLED_HEADER
-    from .ecosystem_plan import PITCHED, cases
+    from .ecosystem_plan import PITCHED, cases, scipy_cases
 else:
     from compare_benchmarks import SAMPLED_HEADER
-    from ecosystem_plan import PITCHED, cases
+    from ecosystem_plan import PITCHED, cases, scipy_cases
 
 ROOT = Path(__file__).resolve().parents[1]
 THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
@@ -31,6 +31,18 @@ def rules():
     else:
         import ecosystem_validation as checks
     return checks
+
+
+def specialist():
+    if __package__:
+        from . import scipy_benchmark
+    else:
+        import scipy_benchmark
+    return scipy_benchmark
+
+
+def python_engine(engine):
+    return engine == "numpy" or engine.startswith("scipy-")
 
 
 def stats(raw, inner):
@@ -94,7 +106,7 @@ class Remote:
         self.sink = proc.stdin
         self.sink.write(f"{engine} {case.wire_op} {case.rows} {case.cols} "
                         f"{case.threads} {case.inner}\n".encode("ascii"))
-        if engine == "numpy":
+        if python_engine(engine):
             self.sink.write(hashlib.sha256(payload).digest())
         else:
             self.sink.write(payload)
@@ -129,13 +141,18 @@ def numpy_config():
     return (np.__version__, info.get("name", "unknown"), info.get("version", "unknown"))
 
 
-class NumPy:
-    def __init__(self, case, x, y):
-        checks = rules()
-        self.result = checks.numpy_kernel(case, x, y)
+class PythonWorker:
+    def __init__(self, case, engine, x, y):
         self.inner = case.inner
         self.pid = os.getpid()
-        self.version = "+".join(numpy_config())
+        if engine == "numpy":
+            self.result = rules().numpy_kernel(case, x, y)
+            self.version = "+".join(numpy_config())
+        elif engine.startswith("scipy-"):
+            self.result = specialist().scipy_kernel(case, engine, x, y)
+            self.version = specialist().version()
+        else:
+            raise ValueError(f"unknown Python engine {engine}")
 
     def sample(self):
         kernel = self.result
@@ -145,20 +162,22 @@ class NumPy:
         return time.perf_counter_ns() - start
 
 
-def numpy_worker():
+def python_worker():
     import numpy as np
     checks = rules()
     reader, writer = sys.stdin.buffer, sys.stdout.buffer
     fields = reader.readline(256).decode("ascii").split()
-    case = next((c for c in cases(4) if fields == [
-        "numpy", c.wire_op, str(c.rows), str(c.cols), str(c.threads), str(c.inner)]), None)
-    if case is None:
-        raise ValueError("invalid NumPy worker case")
+    engine = fields[0] if fields else ""
+    schedule = scipy_cases if engine.startswith("scipy-") else cases
+    case = next((c for c in schedule(4) if engine in c.rivals and fields == [
+        engine, c.wire_op, str(c.rows), str(c.cols), str(c.threads), str(c.inner)]), None)
+    if case is None or not python_engine(engine):
+        raise ValueError("invalid Python worker case")
     x, y = checks.fixture(case)
     if hashlib.sha256(wire_input(case, x, y)).digest() != reader.read(32):
-        raise ValueError("NumPy worker fixture mismatch")
+        raise ValueError("Python worker fixture mismatch")
     np.seterr(over="raise", invalid="raise", divide="raise")
-    runner = NumPy(case, x, y)
+    runner = PythonWorker(case, engine, x, y)
     writer.write((runner.version + "\n").encode("ascii"))
     writer.flush()
     while True:
@@ -172,7 +191,7 @@ def numpy_worker():
             writer.write(f"{len(packet)//8}\n".encode("ascii"))
             writer.write(packet)
         else:
-            raise ValueError("invalid NumPy sample command")
+            raise ValueError("invalid Python sample command")
         writer.flush()
 
 
@@ -189,10 +208,10 @@ def wire_input(case, x, y):
 
 @contextmanager
 def worker(binary, case, engine, x, y, payload):
-    if engine == "numpy" and case.threads == 1:
-        yield NumPy(case, x, y)
+    if python_engine(engine) and case.threads == 1:
+        yield PythonWorker(case, engine, x, y)
         return
-    args = ([sys.executable, "-B", __file__, "--numpy-worker"] if engine == "numpy"
+    args = ([sys.executable, "-B", __file__, "--python-worker"] if python_engine(engine)
             else [binary, "--ecosystem-worker"])
     env = dict(os.environ, **{k: str(case.threads) for k in THREAD_VARS})
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
@@ -293,7 +312,11 @@ def group(args):
           file=sys.stderr, flush=True)
     failures = 0
     seen = set()
-    for case in cases(args.group):
+    schedule = scipy_cases if args.scipy else cases
+    suite = "scipy" if args.scipy else "ecosystem"
+    if args.smoke:
+        suite = "scipy-smoke" if args.scipy else "eco-smoke"
+    for case in schedule(args.group):
         if args.smoke and not case.variant and case.op in seen:
             continue
         seen.add(case.op)
@@ -313,7 +336,7 @@ def group(args):
             print(json.dumps({"case": case.name, "rival": rival, "threads": args.group,
                               "seed": case.seed, "sha256": digest, "error": errors,
                               "scheduler": usage_pair, "validation": validation}), file=sys.stderr, flush=True)
-            output.writerow(["eco-smoke" if args.smoke else "ecosystem", 7,
+            output.writerow([suite, case.key(rival)[0],
                              case.threads, case.name, str(not bad).lower(), *stats(a, case.inner),
                              *stats(b, case.inner), rival, "required", version, validation,
                              warmups, case.inner, ",".join(map(str, a)), ",".join(map(str, b))])
@@ -328,11 +351,12 @@ def main():
     parser.add_argument("--binary", type=Path, default=target / "release" / exe)
     parser.add_argument("--smoke", action="store_true", help="one regular size per operation and all regression fixtures, no release vote")
     parser.add_argument("--profile", action="store_true", help="extra Linux scheduler measurements")
-    parser.add_argument("--numpy-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--scipy", action="store_true", help="specialist SciPy solver suite")
+    parser.add_argument("--python-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--group", type=int, choices=(1, 4), help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.numpy_worker:
-        return numpy_worker()
+    if args.python_worker:
+        return python_worker()
     args.binary = args.binary.resolve()
     if not args.binary.is_file():
         parser.error("build the release binary with cargo build --release -p linearspan-bench")
@@ -352,6 +376,8 @@ def main():
                "--binary", str(args.binary)]
         if args.smoke:
             cmd.append("--smoke")
+        if args.scipy:
+            cmd.append("--scipy")
         if args.profile:
             cmd.append("--profile")
         proc = subprocess.run(cmd, env=env, check=False)

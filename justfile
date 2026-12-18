@@ -77,7 +77,7 @@ ci: check msrv test
 bench *args:
     cargo run --release -p linearspan-bench -- {{args}}
 
-# Equal-input Rust and NumPy timings. The TSV goes to stdout, diagnostic JSON to stderr.
+# Equal-input Rust, NumPy and optional SciPy timings. The TSV goes to stdout, diagnostic JSON to stderr.
 bench-ecosystem *args:
     @cargo build --release -p linearspan-bench
     @{{python}} -B tools/benchmark_ecosystem.py {{args}}

@@ -1,6 +1,7 @@
 """Validate catalog coverage, comparison rules and numerical failure modes."""
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 from importlib.util import find_spec
@@ -70,6 +71,8 @@ class ScheduleTests(unittest.TestCase):
             rows = ["\t".join(compare.SAMPLED_HEADER)]
             for k, (key, (warm, inner, count)) in enumerate(plan.sample_plans().items()):
                 regime, t, name, rival = key
+                if regime != "7":
+                    continue
                 flag = status if k == 0 else "pass"
                 samples = [",".join([str(v * inner)] * count) for v in (1, 2)]
                 rows.append("\t".join(["ecosystem", regime, t, name, str(flag == "pass").lower(),
@@ -95,7 +98,9 @@ class ScheduleTests(unittest.TestCase):
         cases = [c for t in (1, 4) for c in plan.cases(t)]
         self.assertEqual(set(c.op for c in cases), set(plan.BLAS + plan.SOLVERS + plan.PREPARED))
         self.assertEqual(sum(len(c.rivals) for c in cases), len(plan.manifest()))
-        self.assertEqual(set(plan.manifest()), set(plan.sample_plans()))
+        scipy = plan.manifest(plan.scipy_cases)
+        self.assertEqual(set(plan.manifest()) | set(scipy), set(plan.sample_plans()))
+        self.assertFalse(set(scipy).intersection(plan.manifest()))
         seq = {c.name: c.seed for c in cases if c.threads == 1}
         for c in cases:
             self.assertEqual(seq[c.name], c.seed)
@@ -104,6 +109,20 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual("faer" in c.rivals, c.variant != "skipcols")
             self.assertEqual("numpy" in c.rivals, c.op not in plan.PREPARED)
         self.assertEqual(len(seq), sum(c.threads == 1 for c in cases))
+
+    def test_specialist_cases_use_distinct_versions_and_matching_rhs(self):
+        cases = list(plan.scipy_cases(1))
+        seeds = {case.op: case.seed for case in cases}
+        self.assertEqual(seeds["hp"], seeds["hpreuse"])
+        self.assertEqual(seeds["griddirect"], seeds["gridcg"])
+        for case in cases + list(plan.scipy_cases(4)):
+            self.assertTrue(all(run.python_engine(engine) for engine in case.rivals))
+            for name in case.rivals:
+                self.assertTrue(name.startswith("scipy-"))
+                self.assertIn(case.key(name), plan.manifest(plan.scipy_cases))
+                self.assertNotIn(case.key(name), plan.manifest())
+        self.assertTrue(run.python_engine("numpy"))
+        self.assertFalse(run.python_engine("linearspan"))
 
     def test_reject_partial_smoke_and_modified_plans(self):
         catalog = compare.read_manifest(compare.MANIFEST)
@@ -192,6 +211,40 @@ class NumericalTests(unittest.TestCase):
                         self.api.check(case, x, y, (u, d, vt))
         np.testing.assert_array_equal(gram["packed"], gram["skiprows"])
         np.testing.assert_array_equal(gram["packed"], gram["skipcols"])
+
+    @unittest.skipIf(find_spec("scipy") is None, "SciPy is optional")
+    def test_scipy_specialists_and_negative_controls(self):
+        import numpy as np
+        visited = set()
+        for spec in plan.scipy_cases(1):
+            if spec.op in visited:
+                continue
+            visited.add(spec.op)
+            case = spec
+            if spec.op in ("hp", "hpreuse"):
+                case = replace(spec, rows=127)
+            elif spec.op == "lstsq":
+                case = replace(spec, rows=67)
+            elif spec.op in ("griddirect", "gridcg"):
+                case = replace(spec, rows=7)
+            elif spec.op != "cholrhs":
+                case = replace(spec, rows=16, cols=16)
+            x, y = self.api.fixture(case)
+            original = run.wire_input(case, x, y)
+            for rival in case.rivals:
+                with self.subTest(case=case.name, rival=rival):
+                    runner = run.PythonWorker(case, rival, x, y)
+                    self.assertIn("numpy", runner.version)
+                    for _ in range(2):
+                        out = runner.result()
+                        self.assertEqual(original, run.wire_input(case, x, y))
+                        wire = self.api.pack(case, out)
+                        replay = self.api.unpack(case, np.frombuffer(wire, dtype="<f8"))
+                        self.assertLessEqual(self.api.check(case, x, y, replay), 1.e-10)
+                    damaged = np.frombuffer(wire, dtype="<f8").copy()
+                    damaged[0] += 1.
+                    with self.assertRaises(ValueError):
+                        self.api.check(case, x, y, self.api.unpack(case, damaged))
 
     def test_wire_order_and_truncation(self):
         import numpy as np

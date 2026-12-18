@@ -117,6 +117,7 @@ just bench --oracles    # NIST StRD and faer differential checks
 just bench --scipy      # independent comparisons via python3 with NumPy and SciPy
 just bench --bench-small  # single-thread small matrix timings
 just bench-ecosystem --smoke  # quick four-library integration check, requires NumPy
+just bench-ecosystem --scipy  # dense, banded, sparse and matrix equation timings
 ```
 
 ## License

@@ -199,5 +199,8 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
             }
             Ok(())
         }),
+        Op::Hp | Op::HpReuse | Op::GridDirect | Op::GridCg | Op::Lyapunov => {
+            Err("unsupported faer benchmark operation".into())
+        }
     }
 }

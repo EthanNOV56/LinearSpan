@@ -5,7 +5,8 @@ from dataclasses import dataclass
 BLAS = ("dot", "gemv", "gemm", "gram", "weighted", "risk")
 SOLVERS = ("cholesky", "solve", "lstsq", "eigh", "svd")
 # Freeze the seeds of the original random designs when adding new operations.
-SEED_ORDER = BLAS + SOLVERS + ("norm", "cholrhs", "cholinverse")
+SEED_ORDER = BLAS + SOLVERS + ("norm", "cholrhs", "cholinverse",
+                                 "hp", "hpreuse", "griddirect", "gridcg", "lyapunov")
 BLAS += ("norm",)
 PREPARED = ("cholrhs", "cholinverse")
 PITCHED = ("skiprows", "skipcols")
@@ -36,6 +37,7 @@ class Case:
     inner: int
     samples: int
     variant: str = ""
+    drivers: tuple[str, ...] = ()
 
     @property
     def wire_op(self):
@@ -45,6 +47,14 @@ class Case:
 
     @property
     def name(self):
+        if self.op in ("hp", "hpreuse"):
+            stage = "factor+solve" if self.op == "hp" else "reused solve"
+            return f"Banded SPD {stage} n={self.rows} b=2"
+        if self.op in ("griddirect", "gridcg"):
+            method = "direct SPD" if self.op == "griddirect" else "Jacobi-CG"
+            return f"Grid {self.rows}x{self.rows} {method} (owned)"
+        if self.op == "lyapunov":
+            return f"Discrete Lyapunov nilpotent n={self.rows} F (owned)"
         order = "C" if self.op in ("gemv", "risk") else "F"
         if self.op == "dot":
             return f"Dot n={self.rows}"
@@ -61,10 +71,13 @@ class Case:
     @property
     def seed(self):
         # Thread budgets and libraries change independently of the data.
-        return 31_000_000 * (1 + SEED_ORDER.index(self.op)) + 4096 * self.rows + self.cols
+        op = {"hpreuse": "hp", "gridcg": "griddirect"}.get(self.op, self.op)
+        return 31_000_000 * (1 + SEED_ORDER.index(op)) + 4096 * self.rows + self.cols
 
     @property
     def rivals(self):
+        if self.drivers:
+            return tuple(f"scipy-{name}" for name in self.drivers)
         if self.threads > 1:
             return ("faer", "numpy")
         if self.op in PREPARED:
@@ -78,7 +91,7 @@ class Case:
         return ("faer", "nalgebra", "numpy")
 
     def key(self, rival):
-        return "7", str(self.threads), self.name, rival
+        return "8" if self.drivers else "7", str(self.threads), self.name, rival
 
 
 def regressions():
@@ -120,11 +133,30 @@ def cases(threads):
         yield from regressions()
 
 
-def manifest():
+def scipy_cases(threads):
+    """Specialist comparisons, including driver choices within LAPACK."""
+    for n in (128, 512):
+        samples = 7 if n == 128 else 5
+        yield Case("cholesky", n, n, threads, 4 if n == 128 else 1, samples,
+                   drivers=("potrf",))
+        yield Case("eigh", n, n, threads, 1, samples, drivers=("evr", "evd"))
+        yield Case("svd", n, n, threads, 1, samples, drivers=("gesdd", "gesvd"))
+    yield Case("lstsq", 50_000, 20, threads, 1, 7, drivers=("gelsy", "gelsd"))
+    if threads == 1:
+        yield Case("cholrhs", 35, 35, 1, 64, 7, "2I+11T", ("potrs",))
+        yield Case("hp", 100_000, 3, 1, 1, 7, drivers=("pbtrf-pbtrs",))
+        yield Case("hpreuse", 100_000, 3, 1, 1, 7, drivers=("pbtrs",))
+        yield Case("griddirect", 50, 1, 1, 1, 7, drivers=("SuperLU",))
+        yield Case("gridcg", 50, 1, 1, 1, 7, drivers=("cg",))
+        yield Case("lyapunov", 32, 32, 1, 4, 7, drivers=("bilinear",))
+
+
+def manifest(schedule=cases):
     return {case.key(rival): ("paired", "required")
-            for t in (1, 4) for case in cases(t) for rival in case.rivals}
+            for t in (1, 4) for case in schedule(t) for rival in case.rivals}
 
 
 def sample_plans():
     return {case.key(rival): (2, case.inner, case.samples)
-            for t in (1, 4) for case in cases(t) for rival in case.rivals}
+            for schedule in (cases, scipy_cases) for t in (1, 4)
+            for case in schedule(t) for rival in case.rivals}

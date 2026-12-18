@@ -28,6 +28,11 @@ enum Op {
     LeastSquares,
     SymEig,
     Svd,
+    Hp,
+    HpReuse,
+    GridDirect,
+    GridCg,
+    Lyapunov,
 }
 
 struct Job {
@@ -94,6 +99,11 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         Some("lstsq") => LeastSquares,
         Some("eigh") => SymEig,
         Some("svd") => Svd,
+        Some("hp") => Hp,
+        Some("hpreuse") => HpReuse,
+        Some("griddirect") => GridDirect,
+        Some("gridcg") => GridCg,
+        Some("lyapunov") => Lyapunov,
         _ => return Err("unknown ecosystem operation".into()),
     };
     let mut field = || {
@@ -115,6 +125,8 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         || !matches!(threads, 1 | 4)
         || inner > 1_000_000
         || n > 2048
+        || (matches!(op, Hp | HpReuse | GridDirect | GridCg | Lyapunov)
+            && (engine != Engine::LinearSpan || threads != 1))
         || (engine == Engine::Faer && command == Some("skipcols"))
         || (threads != 1 && matches!(command, Some("packed" | "skiprows" | "skipcols")))
         || (matches!(engine, Engine::Ndarray | Engine::Nalgebra) && threads != 1)
@@ -127,6 +139,9 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
             Dot | Norm => n != 1,
             Gemm | Cholesky | CholRhs | CholInverse | Solve | SymEig => m != n,
             Svd => m > 2048,
+            Hp | HpReuse => m < 5 || n != 3,
+            GridDirect | GridCg => !(2..=256).contains(&m) || n != 1,
+            Lyapunov => m != n || n > 128,
             LeastSquares => m < n,
             Risk => m < 2,
             _ => false,
@@ -142,6 +157,9 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
     };
     let rhs = match op {
         CholRhs => 5 * n,
+        GridCg | GridDirect => m * m,
+        Hp | HpReuse => m,
+        Lyapunov => m * n,
         Dot | Weighted | Solve | LeastSquares => m,
         Gemm => m * n,
         Risk | Gemv => n,
@@ -155,7 +173,14 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
             n,
             threads,
             strides,
-            x: vec![0.; physical],
+            x: vec![
+                0.;
+                if matches!(op, GridCg | GridDirect) {
+                    1
+                } else {
+                    physical
+                }
+            ],
             y: vec![0.; rhs],
         },
         inner,
@@ -265,6 +290,12 @@ mod tests {
         for arg in [
             "unknown dot 9 1 1 1",
             "faer z 4 4 1 1",
+            "faer gridcg 50 1 1 1",
+            "linearspan griddirect 257 1 1 1",
+            "linearspan lyapunov 256 256 1 1",
+            "linearspan hp 10 2 1 1",
+            "linearspan hp 4 3 1 1",
+            "linearspan hpreuse 5000 3 4 1",
             "faer skipcols 17 3 1 4",
             "ndarray cholrhs 9 9 1 3",
             "faer svd 2049 6 1 2",
@@ -294,6 +325,14 @@ mod tests {
         }
         let (_, job, _) = parse("faer cholrhs 9 9 1 3").unwrap();
         assert_eq!(job.y.len(), 45);
+        for (op, m, n, xlen, ylen) in [
+            ("hp", 99, 3, 297, 99),
+            ("gridcg", 50, 1, 1, 2500),
+            ("lyapunov", 32, 32, 1024, 1024),
+        ] {
+            let (_, job, _) = parse(&format!("linearspan {op} {m} {n} 1 1")).unwrap();
+            assert_eq!((job.x.len(), job.y.len()), (xlen, ylen));
+        }
         assert!(parse("linearspan svd 6 27 1 2").is_ok());
     }
 
