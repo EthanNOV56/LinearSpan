@@ -25,12 +25,8 @@ pub(crate) const MC: usize = 128;
 #[cfg(miri)]
 pub(crate) const MC: usize = 16;
 
-/// L1d reduction depth per micro-panel (`8 * 256 * 8 = 16 KiB` for `A_ir`, `6 * 256 * 8 = 12 KiB`
-/// for `B_jr`, fitting jointly inside a 32 KiB L1d cache).
-#[cfg(not(miri))]
-pub(crate) const KC: usize = 256;
-#[cfg(miri)]
-pub(crate) const KC: usize = 16;
+// An 8-row and a 6-column strip of this depth take 28 KiB together.
+pub(crate) use super::PRODUCT_DEPTH as KC;
 
 /// L3 cache block width for `B` panels (`172 * NR = 1032 >= 1024`, an exact multiple of `NR = 6`
 /// so `N <= 1024` packs `A` strictly once without a trailing 4-column repack pass).

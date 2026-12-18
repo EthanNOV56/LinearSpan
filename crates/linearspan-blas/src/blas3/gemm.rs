@@ -17,7 +17,7 @@ use linearspan_core::{
 #[cfg(feature = "rayon")]
 use linearspan_core::{auto_gemm_par, execute_chunks, in_outer_rayon_worker};
 
-use crate::simd::{gemm_dispatch, gram_xtwx_dispatch, syrk_dispatch};
+use crate::simd::{PRODUCT_DEPTH, gemm_dispatch, gram_xtwx_dispatch, syrk_dispatch};
 
 /// Row/column/depth cache-blocking dimensions for the pure-safe `4 x 4` `f64::mul_add`
 /// scalar reference kernels (compact under Miri to keep test runs fast).
@@ -512,26 +512,48 @@ fn gemm_slab_seq(
         return;
     }
 
-    let max_mc = m.min(MC);
-    let max_nc = n.min(NC);
-    let max_kc = k.min(KC);
-    let pa_cap = round_up_4(max_mc) * max_kc;
-    let pb_cap = round_up_4(max_nc) * max_kc;
+    // Keep the same FMA chain as SIMD. Share the slab between the
+    // packed operands, in whole four-lane strips of this depth.
+    let depth = k.min(PRODUCT_DEPTH);
+    let width = (scratch.len() / depth) & !3;
+    if width < 8 {
+        // A pair of strips would exceed this small matrix's budget.
+        for j in 0..n {
+            for i in 0..m {
+                let slot = &mut c_slab[(i, j)];
+                for p0 in (0..k).step_by(PRODUCT_DEPTH) {
+                    let mut sum = 0.0;
+                    for p in p0..p0 + (k - p0).min(PRODUCT_DEPTH) {
+                        sum = a[(row_off + i, p)].mul_add(b[(p, col_off + j)], sum);
+                    }
+                    commit_entry(slot, sum, alpha, beta, p0 == 0);
+                }
+            }
+        }
+        return;
+    }
+    // Reserve half the strips for each factor, then lend unused
+    // space to the other. Both limits are positive since width >= 8.
+    let half = (width / 2) & !3;
+    let max_mc = m.min(MC).min(width - round_up_4(n.min(half)));
+    let max_nc = n.min(NC).min(width - round_up_4(max_mc));
+    let pa_cap = round_up_4(max_mc) * depth;
+    let pb_cap = round_up_4(max_nc) * depth;
     let (pack_a, rest) = scratch.split_at_mut(pa_cap);
     let pack_b = &mut rest[..pb_cap];
 
     let mut j0 = 0_usize;
     while j0 < n {
-        let nc = (n - j0).min(NC);
+        let nc = (n - j0).min(max_nc);
         let mut p0 = 0_usize;
         while p0 < k {
-            let kc = (k - p0).min(KC);
+            let kc = (k - p0).min(PRODUCT_DEPTH);
             let first_k = p0 == 0;
             pack_rows_4(b.transpose(), col_off + j0, nc, p0, kc, pack_b);
 
             let mut i0 = 0_usize;
             while i0 < m {
-                let mc = (m - i0).min(MC);
+                let mc = (m - i0).min(max_mc);
                 pack_rows_4(a, row_off + i0, mc, p0, kc, pack_a);
 
                 let mut jr = 0_usize;
@@ -1391,6 +1413,57 @@ mod tests {
                     a[(i, j)],
                     b[(i, j)]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn gemm_rounds_at_the_same_depth_with_packed_and_direct_inputs() {
+        let depth = crate::simd::PRODUCT_DEPTH;
+        let big = 2.0_f64.powi(60);
+        let mut ws = Workspace::new();
+        for (m, n) in [(1, 1), (13, 19)] {
+            for (cancel_at, expected) in [(depth / 4, 1.0_f64), (depth, 0.0)] {
+                // One FMA chain keeps the final unit. Starting a fresh
+                // chain at -big rounds away the unit before cancellation.
+                let k = cancel_at + 2;
+                let a = Mat::from_fn(m, k, |_, p| match p {
+                    0 => big,
+                    _ if p == cancel_at => -big,
+                    _ if p == cancel_at + 1 => 1.0,
+                    _ => 0.0,
+                });
+                let b = Mat::from_fn(k, n, |_, _| 1.0);
+                let mut c = Mat::from_fn(m, n, |_, _| f64::NAN);
+                let capacity = super::single_slab_scratch_elems(m, n, k) * size_of::<f64>();
+                super::gemm_scalar_into_with_frame(
+                    0.0,
+                    c.as_mut(),
+                    1.0,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    ws.try_scope(capacity).unwrap(),
+                )
+                .unwrap();
+                let check = |values: &Mat<f64>| {
+                    for x in values.as_ref().as_storage_slice() {
+                        assert_eq!(x.to_bits(), expected.to_bits(), "{m}x{n}x{k}");
+                    }
+                };
+                check(&c);
+                c.try_as_col_major_slice_mut().unwrap().fill(f64::NAN);
+                gemm_into(
+                    0.0,
+                    c.as_mut(),
+                    1.0,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                check(&c);
             }
         }
     }

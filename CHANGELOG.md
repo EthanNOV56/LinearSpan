@@ -4,6 +4,9 @@
 
 ### Numerical behavior
 
+- Scalar and SIMD `gemm_into` round at the same depth boundaries.
+  This preserves terms previously lost to cancellation on scalar builds
+  and keeps the existing workspace budget.
 - `l2_norm` and `frobenius_norm` round directly from the original
   squares at [extreme scales](docs/developer/architecture/numerics.md#rounding-norms-at-extreme-scales).
   This preserves subnormal lengths and distinguishes a finite maximum

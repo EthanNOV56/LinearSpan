@@ -37,6 +37,10 @@ use crate::blas3::{
     gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into, syrk_scalar_into,
 };
 
+/// Each GEMM depth panel starts at zero and is added to the output
+/// once. Scalar and SIMD kernels must agree on this rounding boundary.
+pub(crate) const PRODUCT_DEPTH: usize = if cfg!(miri) { 16 } else { 256 };
+
 /// The right-side triangular panel fits its 6-column coefficient strips
 /// on the stack up to this order.
 pub(crate) const TRSM_PANEL_MAX: usize = 64;

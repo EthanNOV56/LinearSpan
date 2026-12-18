@@ -51,6 +51,11 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
 - The [packed kernels](../../../crates/linearspan-blas/src/simd/packing.rs)
   use 8 × 6 register tiles and production panel limits `MC = 128`, `KC = 256`,
   `NC = 1032`. Miri uses smaller panels to exercise the same boundaries.
+  Scalar and SIMD GEMM start a new FMA chain at the same depth
+  boundaries (every 256 terms in production). Each panel contributes
+  once to the output. The scalar path fits that depth into its existing
+  scratch by packing fewer rows and columns or reading the views directly
+  when even two strips would exceed the budget.
 - Small GEMM uses direct registers or stack panels for work up to 4,096
   multiply-adds or any dimension up to 16. For symmetric updates the
   corresponding small tests use the work volume and the output dimension.
