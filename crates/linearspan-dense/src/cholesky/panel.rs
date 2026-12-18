@@ -227,30 +227,31 @@ fn pack(left: MatRef<'_, f64>, data: &mut [Panel], offset: usize) -> Result<()> 
         return Err(column_error());
     };
     let rows = left.nrows();
-    for (b, block) in data.iter_mut().enumerate() {
-        let r = b * ROWS;
-        if r + ROWS <= rows {
-            for (col, dst) in block.iter_mut().enumerate() {
-                let start = col * ld + r;
-                dst.copy_from_slice(&x[start..start + ROWS]);
-            }
-        } else {
-            for (col, dst) in block.iter_mut().enumerate() {
-                let start = col * ld + r;
-                dst[..rows - r].copy_from_slice(&x[start..start + rows - r]);
-                dst[rows - r..].fill(0.);
-            }
-        }
-    }
-    // On an overflow, identify the first failing division in the original
-    // column order before any task can write to the trailing matrix.
+    // Check each strip during packing. On overflow recover the first
+    // failing division in column order before updating the trailing block.
     if !with_fma(
         #[inline(always)]
         || {
-            data.as_flattened()
-                .as_flattened()
-                .iter()
-                .fold(true, |ok, x| ok & x.is_finite())
+            let mut valid = true;
+            for (b, block) in data.iter_mut().enumerate() {
+                let r = b * ROWS;
+                if r + ROWS <= rows {
+                    for (col, dst) in block.iter_mut().enumerate() {
+                        let start = col * ld + r;
+                        dst.copy_from_slice(&x[start..start + ROWS]);
+                        valid &= dst.iter().fold(true, |ok, x| ok & x.is_finite());
+                    }
+                } else {
+                    for (col, dst) in block.iter_mut().enumerate() {
+                        let start = col * ld + r;
+                        dst[..rows - r].copy_from_slice(&x[start..start + rows - r]);
+                        dst[rows - r..].fill(0.);
+                        valid &= dst.iter().fold(true, |ok, x| ok & x.is_finite());
+                    }
+                }
+            }
+
+            valid
         },
     ) {
         validate_finite_mat_named("a", left).map_err(|e| update_error(e, offset, rows))?;

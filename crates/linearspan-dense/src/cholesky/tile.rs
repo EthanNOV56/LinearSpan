@@ -38,6 +38,29 @@ fn updated(
     tile
 }
 
+/// Divide one four-row column and apply it to the unprocessed columns.
+#[inline(always)]
+fn solve_step<const K: usize>(tile: &mut Tile, top: Quad) {
+    for x in &mut tile[K] {
+        *x /= top[K];
+    }
+    for col in K + 1..4 {
+        for i in 0..4 {
+            tile[col][i] = (-top[col]).mul_add(tile[K][i], tile[col][i]);
+        }
+    }
+}
+
+#[inline(always)]
+fn finish_tile(block: &mut [f64], pitch: usize, row: usize, mut tile: Tile, top: &Tile) {
+    solve_step::<1>(&mut tile, top[1]);
+    solve_step::<2>(&mut tile, top[2]);
+    solve_step::<3>(&mut tile, top[3]);
+    for (j, values) in tile.into_iter().enumerate() {
+        block[j * pitch + row..].as_chunks_mut::<4>().0[0] = values;
+    }
+}
+
 /// Return false before changing the block if the columns must be
 /// evaluated individually. GEMV skips zero coefficients (significant for
 /// signed zero), and a bad pivot can follow an earlier overflowing division.
@@ -74,9 +97,13 @@ fn group(initial: Input<'_>, left: &[f64], block: &mut [f64], first: usize, pitc
     let l30 = r30 / p0;
     let p1 = (diagonal[1][1] + (-l10).mul_add(l10, s1)).sqrt();
     // The first tile below the diagonal depends only on the prefix.
-    // Issue its fused updates while the pivot chain is still in flight.
+    // Solve its first column as soon as p0 is available, retaining
+    // the entire tile locally until the pivot checks are complete.
     let mut next =
         (first + 4 < pitch).then(|| updated(initial, left, first, pitch, first + 4, block));
+    if let Some(tile) = next.as_mut() {
+        solve_step::<0>(tile, [p0, l10, l20, l30]);
+    }
     let l21 = (-l10).mul_add(l20, r21) / p1;
     let l31 = (-l10).mul_add(l30, r31) / p1;
     let p2 = (diagonal[2][2] + (-l21).mul_add(l21, (-l20).mul_add(l20, s2))).sqrt();
@@ -100,21 +127,13 @@ fn group(initial: Input<'_>, left: &[f64], block: &mut [f64], first: usize, pitc
         block[j * pitch + first..].as_chunks_mut::<4>().0[0][j..].copy_from_slice(&top[j][j..]);
     }
 
-    for row in (first + 4..pitch).step_by(4) {
-        let mut tile = next
-            .take()
-            .unwrap_or_else(|| updated(initial, left, first, pitch, row, block));
-        for j in 0..4 {
-            for k in 0..j {
-                for i in 0..4 {
-                    tile[j][i] = (-top[k][j]).mul_add(tile[k][i], tile[j][i]);
-                }
-            }
-            for v in &mut tile[j] {
-                *v /= top[j][j];
-            }
-            block[j * pitch + row..].as_chunks_mut::<4>().0[0] = tile[j];
-        }
+    if let Some(tile) = next {
+        finish_tile(block, pitch, first + 4, tile, &top);
+    }
+    for row in (first + 8..pitch).step_by(4) {
+        let mut tile = updated(initial, left, first, pitch, row, block);
+        solve_step::<0>(&mut tile, top[0]);
+        finish_tile(block, pitch, row, tile, &top);
     }
     true
 }
@@ -286,19 +305,33 @@ pub(super) fn staged(data: &mut [f64], n: usize) -> Result<()> {
     }
 
     // Keep each clear within the same bound as a short writeback.
-    // Flatten four adjacent arrays to keep a contiguous factor.
+    // Five contiguous arrays leave room for alignment padding while
+    // keeping each clear below the short-copy bound.
     #[inline(never)]
     fn large<const BLOCK: usize>(data: &mut [f64], n: usize) -> Result<()> {
         #[inline(never)]
         fn cleared<const LEN: usize>() -> [f64; LEN] {
             [0.; LEN]
         }
-        let mut buf = [cleared::<BLOCK>(), cleared(), cleared(), cleared()];
-        run(data, n, buf.as_flattened_mut())
+        let mut buf = [
+            cleared::<BLOCK>(),
+            cleared(),
+            cleared(),
+            cleared(),
+            cleared(),
+        ];
+        let buf = buf.as_flattened_mut();
+        // An implementation may decline to compute an alignment offset.
+        // In that case the ordinary array alignment suffices.
+        let offset = buf.as_ptr().align_offset(ALIGN);
+        let leading = if offset <= PAD { offset } else { 0 };
+        run(data, n, &mut buf[leading..])
     }
 
-    // Keep the cleared span within a factor of two beyond the
-    // initial 1 KiB, without changing the factorization kernel.
+    // Double capacity from the initial 1 KiB, allowing up to one
+    // four-value vector of padding for larger buffers.
+    const ALIGN: usize = size_of::<Quad>();
+    const PAD: usize = ALIGN / size_of::<f64>() - 1;
     const TINY: usize = 1024 / size_of::<f64>();
     const SMALL: usize = 2 * TINY;
     const MEDIUM: usize = 2 * SMALL;
@@ -308,8 +341,8 @@ pub(super) fn staged(data: &mut [f64], n: usize) -> Result<()> {
     } else if data.len() <= SMALL {
         short::<SMALL>(data, n)
     } else if data.len() <= MEDIUM {
-        large::<{ MEDIUM / 4 }>(data, n)
+        large::<{ (MEDIUM + PAD).div_ceil(5) }>(data, n)
     } else {
-        large::<{ FULL.div_ceil(4) }>(data, n)
+        large::<{ (FULL + PAD).div_ceil(5) }>(data, n)
     }
 }
