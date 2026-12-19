@@ -279,6 +279,28 @@ cargo test --release -p linearspan-blas --features rayon --test zero_alloc_blas 
 cargo test --release -p linearspan-blas --no-default-features --features rayon --test zero_alloc_blas -- --nocapture
 ```
 
+## Short dot product regression
+
+The [cross-crate test](../../../crates/linearspan-blas/tests/short_dot.rs)
+replays [issue #2](https://github.com/EthanNOV56/LinearSpan/issues/2).
+Ordinary tests check the result bits against four scalar FMA chains.
+The separate latency test reports the median of eleven batches of one
+million calls after two warm-ups. It checks the result outside the timer.
+
+On Linux x86-64 with AVX2 and FMA, choose an available CPU and run both
+builds on that CPU. The release profile uses thin LTO and one codegen unit.
+
+```sh
+export RUSTFLAGS="-C target-feature=+avx2,+fma"
+taskset -c 2 cargo test --release -p linearspan-blas --test short_dot -- --ignored --nocapture
+taskset -c 2 cargo test --release -p linearspan-blas --no-default-features --test short_dot -- --ignored --nocapture
+```
+
+Repeat six times, alternating build order, then compare the median of
+the six process medians at each length. Repeat after `unset RUSTFLAGS`
+to check portable dispatch. Use the same compiler, CPU and test source
+on both revisions. Shared CI runner timings are diagnostic only.
+
 ## Current comparison protocol
 
 The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 11

@@ -15,6 +15,12 @@ Prioritize **correctness, numerical accuracy, CPU performance, then composabilit
 2. **Replace, don't append (zero-legacy):** Never leave parallel legacy code paths, dead shims, `legacy` modules, or uncalled helpers behind after a refactor.
 3. **Strict honesty:** Never claim an unbuilt crate, unverified oracle parity, unexecuted Miri check, or unmeasured benchmark as complete. Always distinguish measured numbers from targets.
 4. **Explicit fail-closed semantics:** Reject invalid dimensions, `usize` overflows, non-finite inputs (`NaN`/`±Inf`), non-SPD pivots, singular/rank-deficient matrices, and non-convergence with typed [`Error`](crates/linearspan-core/src/error.rs) variants. Never panic or silently clamp/regularize.
+5. **Keep regression tests for every bug fix.** Preserve a minimal reproducer
+   in the test suite. Verify the failure on the old code and the fix on the
+   new code whenever possible. Check affected callers and neighboring cases
+   for correctness and performance regressions. For performance bugs, keep
+   a runnable benchmark and compare before and after on identical inputs,
+   build flags and hardware. Report any regressions or unverified cases.
 
 ---
 

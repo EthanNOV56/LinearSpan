@@ -28,6 +28,15 @@ Run the commands from the repository root, one at a time. The workspace
 uses Rust 2024, MSRV 1.88 and four build jobs. [The recipes](../../justfile)
 show the exact toolchains and flags.
 
+The [GitHub Actions workflow](../../.github/workflows/ci.yml) runs on pull
+requests, pushes to `main` and manual dispatch. One Linux runner runs
+`just ci` with NumPy and SciPy installed, then lints and tests the scalar
+build. On pull requests it checks the diff against the first parent of
+the merge commit. When AVX2 and FMA are available, it also checks the
+[short dot product regression](verification/benchmarks.md#short-dot-product-regression)
+in release mode with SIMD on and off. A separate Linux runner runs
+`just miri` followed by `just miri-avx2` with nightly Rust, Miri and `rust-src`.
+
 The [tools directory](../../tools/) is for maintainers. Use `just policy` to
 check the workspace and `just publish-check` to inspect the crates. The
 remaining Python code runs or validates comparisons, indexes upstream tests

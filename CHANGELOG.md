@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- [AlignedVec::try_resize](https://github.com/EthanNOV56/LinearSpan/issues/1)
+  fills new entries with a caller-supplied value, retains capacity on shrink
+  and leaves the vector unchanged if buffer allocation fails.
+- [Short f64 dot products](https://github.com/EthanNOV56/LinearSpan/issues/2)
+  can inline the SIMD kernel across crates when the build targets AVX2 and
+  FMA. Portable builds keep runtime dispatch and the same summation order.
+
 ## 0.1.0 — 2026-12-19
 
 ### Upgrading from 0.0.1

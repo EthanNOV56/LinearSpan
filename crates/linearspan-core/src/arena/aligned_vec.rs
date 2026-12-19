@@ -429,16 +429,24 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
                 self.try_reserve(1)?;
             }
         }
-        // SAFETY: For non-ZSTs, `self.len < self.cap` guarantees `self.len` is strictly within
-        // the allocated buffer; for ZSTs, byte offset is `0` on the aligned dangling pointer.
-        let dst = unsafe { self.ptr.as_ptr().add(self.len) };
-        // SAFETY: `dst` is non-null, aligned to `ALIGN >= align_of::<T>()`, within bounds, and
-        // points to an uninitialized slot so writing `value` leaks no prior value.
-        unsafe {
-            dst.write(value);
-        }
-        self.len += 1;
+        // SAFETY: Alignment is valid and the full-buffer case above either
+        // reserved at least one slot or returned an error.
+        unsafe { self.push_unchecked(value) };
         Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// The caller must validate `ALIGN` and ensure `self.len < self.cap`.
+    #[inline]
+    unsafe fn push_unchecked(&mut self, value: T) {
+        let dst = self.ptr.as_ptr().wrapping_add(self.len);
+        // SAFETY: The exclusive borrow owns the first spare slot. The caller's
+        // capacity check puts it within the aligned allocation, or at the
+        // aligned dangling pointer with zero byte offset for a ZST. Writing
+        // initializes it before publishing the new length. No ISA is required.
+        unsafe { dst.write(value) };
+        self.len += 1;
     }
 
     /// Removes and returns the last element, or returns `None` if empty.
@@ -523,6 +531,53 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
             out.try_push(item.clone())?;
         }
         Ok(out)
+    }
+
+    /// Resizes to `new_len`, preserving the prefix and filling new slots with `value`.
+    ///
+    /// Growth clones `value` for all but the last new slot, then moves it into that
+    /// slot. Shrinking drops excess elements and retains the buffer. See the aligned
+    /// lookup table contract in `docs/developer/specifications/core.md`.
+    ///
+    /// ```
+    /// use linearspan_core::AlignedVec;
+    ///
+    /// let mut table = AlignedVec::<u32, 64>::try_with_capacity(8)?;
+    /// table.try_push(0)?;
+    /// table.try_resize(8, u32::MAX)?;
+    /// assert_eq!(table[0], 0);
+    /// assert_eq!(&table[1..], &[u32::MAX; 7]);
+    /// # Ok::<(), linearspan_core::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] for invalid alignment or [`Error::AllocationFailed`]
+    /// if the buffer size overflows or allocation fails. Either error leaves the vector
+    /// unchanged.
+    ///
+    /// # Panics
+    ///
+    /// If `T::clone` panics, any successfully appended clones remain in the vector.
+    pub fn try_resize(&mut self, new_len: usize, value: T) -> Result<()>
+    where
+        T: Clone,
+    {
+        if new_len <= self.len {
+            Self::validate_align()?;
+            self.truncate(new_len);
+            return Ok(());
+        }
+
+        let additional = new_len - self.len;
+        self.try_reserve(additional)?;
+        for item in core::iter::repeat_n(value, additional) {
+            // SAFETY: try_reserve validated ALIGN and reserved all additional
+            // slots. repeat_n produces exactly that many items. Each write
+            // advances len once, even if a later clone unwinds.
+            unsafe { self.push_unchecked(item) };
+        }
+        Ok(())
     }
 
     /// Shortens the vector to `new_len` elements, dropping excess elements in place while
@@ -845,6 +900,71 @@ mod tests {
     }
 
     #[test]
+    fn resize_preserves_prefix_and_drops_only_removed_elements() {
+        let fill = Rc::new(7);
+        let mut v = AlignedVec::<Rc<u32>, 128>::try_with_capacity(1).unwrap();
+        v.try_push(Rc::new(0)).unwrap();
+        v.try_resize(4, Rc::clone(&fill)).unwrap();
+        assert_eq!(v.as_ptr().addr() % 128, 0);
+        assert_eq!(*v[0], 0);
+        assert_eq!(Rc::strong_count(&fill), 4);
+
+        let cap = v.capacity();
+        v.try_resize(2, Rc::clone(&fill)).unwrap();
+        assert_eq!(v.capacity(), cap);
+        assert_eq!(Rc::strong_count(&fill), 2);
+        v.try_resize(2, Rc::new(9)).unwrap();
+        assert!(Rc::ptr_eq(&v[1], &fill));
+        v.try_resize(0, Rc::clone(&fill)).unwrap();
+        assert_eq!(v.capacity(), cap);
+        assert_eq!(Rc::strong_count(&fill), 1);
+    }
+
+    #[test]
+    fn resize_publishes_only_completed_clones_on_unwind() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct Item(Rc<()>);
+        impl Clone for Item {
+            fn clone(&self) -> Self {
+                assert!(Rc::strong_count(&self.0) < 3, "second clone");
+                Self(Rc::clone(&self.0))
+            }
+        }
+
+        let shared = Rc::new(());
+        let mut v = AlignedVec::<Item>::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            v.try_resize(4, Item(Rc::clone(&shared)))
+        }));
+        assert!(result.is_err());
+        assert_eq!(v.len(), 1);
+        assert!(Rc::ptr_eq(&v[0].0, &shared));
+        drop(v);
+        assert_eq!(Rc::strong_count(&shared), 1);
+    }
+
+    #[test]
+    fn resize_rejects_invalid_alignment_and_overflow_before_mutation() {
+        let mut bad = AlignedVec::<u32, 3>::new();
+        for len in [0, 1] {
+            assert!(matches!(
+                bad.try_resize(len, 0),
+                Err(Error::InvalidInput { .. })
+            ));
+        }
+        let mut v = AlignedVec::<u32>::new();
+        v.try_push(42).unwrap();
+        let (ptr, cap) = (v.as_ptr(), v.capacity());
+        assert!(matches!(
+            v.try_resize(usize::MAX, 0),
+            Err(Error::AllocationFailed { align: 64, .. })
+        ));
+        assert_eq!((v.as_ptr(), v.capacity()), (ptr, cap));
+        assert_eq!(v.as_slice(), &[42]);
+    }
+
+    #[test]
     fn pop_moves_last_element_and_preserves_capacity() {
         let mut v = AlignedVec::<Rc<usize>>::new();
         assert!(v.pop().is_none());
@@ -866,10 +986,11 @@ mod tests {
     }
 
     #[test]
-    fn pop_transfers_zero_sized_destructor() {
+    fn resize_and_pop_transfer_zero_sized_destructors() {
         use core::sync::atomic::{AtomicUsize, Ordering};
 
         static DROPS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone)]
         #[repr(align(64))]
         struct Tag;
         impl Drop for Tag {
@@ -882,12 +1003,18 @@ mod tests {
         let mut v = AlignedVec::<Tag>::new();
         v.try_push(Tag).unwrap();
         v.try_push(Tag).unwrap();
-        let popped = v.pop().unwrap();
+        v.try_resize(4, Tag).unwrap();
+        assert_eq!(v.capacity(), usize::MAX);
         assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+        v.try_resize(2, Tag).unwrap();
+        // Two removed elements and the unused fill value.
+        assert_eq!(DROPS.load(Ordering::Relaxed), 3);
+        let popped = v.pop().unwrap();
+        assert_eq!(DROPS.load(Ordering::Relaxed), 3);
         drop(v);
-        assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 4);
         drop(popped);
-        assert_eq!(DROPS.load(Ordering::Relaxed), 2);
+        assert_eq!(DROPS.load(Ordering::Relaxed), 5);
     }
 
     #[test]

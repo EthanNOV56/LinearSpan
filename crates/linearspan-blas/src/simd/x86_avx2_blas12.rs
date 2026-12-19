@@ -163,6 +163,9 @@ pub(super) fn hsum4_pd(v0: __m256d, v1: __m256d, v2: __m256d, v3: __m256d) -> [f
 /// Use one register so each lane follows the scalar four-way FMA order.
 ///
 /// Caller must ensure `a.len() == b.len()`.
+// Let callers compiled with both features inline the short loop across crates.
+// Portable builds keep the runtime dispatch boundary.
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
 #[target_feature(enable = "avx2,fma")]
 fn dot_avx2_fma(a: &[f64], b: &[f64]) -> f64 {
     let (vecs_a, rem_a) = a.as_chunks::<4>();

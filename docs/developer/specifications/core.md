@@ -29,6 +29,16 @@
 | `exact::{two_sum, dd_add_with_err, neumaier_sum, ExactAccumulator}` | Knuth `two_sum`, 106-bit double-double add with error bound, fast Neumaier sum with automatic 2176-bit (34-limb/sign) fixed-point `ExactAccumulator` fallback on cancellation/overflow (single RNE round). | `so-linalg/src/group.rs`, `so-linalg/src/decomp.rs`, `so-infer`, `so-reg`, `so-stats`. |
 | `serde` (optional feature) | Encode `Mat<f64>` as `(nrows, ncols, row_major_data)` in either layout. Validate finiteness in both directions and check shape on input. | Matrix adapters across `so-reg`, `so-tsa`, `so-multivar`, `so-panel`, `so-survival`, `so-bayes`. |
 
+### Aligned lookup tables
+
+`AlignedVec::try_resize(&mut self, new_len: usize, value: T) -> Result<()>`
+for `T: Clone` preserves the common prefix. For example, a lookup table can
+keep zero as a valid index and fill new slots with `u32::MAX`. Growth within
+capacity reuses the buffer. Shrinking drops the removed elements and retains
+capacity. Invalid alignment returns `Error::InvalidInput`. Size overflow or
+buffer allocation failure returns `Error::AllocationFailed`. Both errors
+preserve the pointer, capacity, length and contents.
+
 ### ArborSum storage contracts
 
 These operations serve `arborsum-core` without requiring a solver crate, Rayon or Serde.

@@ -85,6 +85,17 @@ pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
 /// nonzero retry result rounds to zero.
 #[inline(always)]
 pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
+    // When the FMA loop can inline, branch on length alone so the short
+    // path checks equality only once, in dot_4way. Portable builds keep
+    // the combined guard ahead of runtime dispatch (issue #2).
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    if a.len() < DOT_BLOCK {
+        return ordered_dot(a, b);
+    }
     if a.len() >= DOT_BLOCK && a.len() == b.len() {
         return long_dot(a, b).map_or_else(|| recover_dot(a, b), Ok);
     }

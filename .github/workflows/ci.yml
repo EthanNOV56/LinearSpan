@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install stable Rust and the MSRV
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustup toolchain install 1.88 --profile minimal
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: just,cargo-deny
+      - name: Install numerical test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/numerics"
+          "$RUNNER_TEMP/numerics/bin/python" -m pip install numpy scipy
+          echo "$RUNNER_TEMP/numerics/bin" >> "$GITHUB_PATH"
+      - name: Check changes against the PR base
+        if: github.event_name == 'pull_request'
+        run: |
+          git rev-parse --verify HEAD^1
+          python3 tools/check_policy.py --diff --base HEAD^1
+      - run: just ci
+      - run: just lint-no-simd
+      - run: cargo test --no-default-features --features dense,sparse
+      - name: Check short dot products with compile-time AVX2 and FMA
+        env:
+          RUSTFLAGS: -C target-feature=+avx2,+fma
+        run: |
+          if grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo; then
+            cargo test --release -p linearspan-blas --test short_dot -- --include-ignored --nocapture
+            cargo test --release -p linearspan-blas --no-default-features --test short_dot -- --include-ignored --nocapture
+          else
+            echo "::notice::Skipping native dot tests because AVX2 or FMA is unavailable"
+          fi
+
+  miri:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: just
+      - run: just miri
+      - run: just miri-avx2

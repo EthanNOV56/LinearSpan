@@ -21,6 +21,7 @@ static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static FAIL_REALLOC_ADDR: AtomicUsize = AtomicUsize::new(0);
 
 #[global_allocator]
 static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
@@ -29,8 +30,8 @@ static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
     unsafe_code,
     reason = "GlobalAlloc implementation required to count heap allocations in zero-alloc tests."
 )]
-// SAFETY: Delegates every allocator operation directly to `std::alloc::System` while incrementing
-// lock-free atomic counters without re-entering the allocator.
+// SAFETY: Delegates to System except when simulating a failed realloc, which returns
+// null and leaves the old allocation untouched. Atomic bookkeeping never allocates.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -48,6 +49,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        if ptr.addr() == FAIL_REALLOC_ADDR.load(Ordering::Relaxed) {
+            return std::ptr::null_mut();
+        }
         ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
         // SAFETY: Caller upholds `GlobalAlloc::realloc` pointer and layout invariants for `System`.
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -208,4 +212,33 @@ fn main() {
     assert_eq!(pre_end.reallocs - pre_start.reallocs, 0);
     assert_eq!(pre_end.deallocs - pre_start.deallocs, 0);
     assert_eq!(pre_end.bytes - pre_start.bytes, 0);
+
+    // 5. Refill unused lookup entries without allocating or overwriting index zero.
+    let mut table = AlignedVec::<u32, 64>::try_with_capacity(8).unwrap();
+    let ptr = table.as_ptr();
+    let before_resize = snapshot();
+    table.try_resize(8, u32::MAX).unwrap();
+    assert_eq!(table.as_slice(), &[u32::MAX; 8]);
+    table[0] = 0;
+    for _ in 0..PRE_ITERS {
+        table[7] = 1;
+        table.try_resize(1, 0).unwrap();
+        table.try_resize(8, u32::MAX).unwrap();
+        assert_eq!(table[0], 0);
+        assert_eq!(&table[1..], &[u32::MAX; 7]);
+    }
+    assert_eq!(snapshot(), before_resize);
+
+    // 6. Reject a real growth request without invalidating the existing buffer.
+    FAIL_REALLOC_ADDR.store(ptr.addr(), Ordering::Relaxed);
+    let result = table.try_resize(9, 42);
+    FAIL_REALLOC_ADDR.store(0, Ordering::Relaxed);
+    assert!(matches!(
+        result,
+        Err(Error::AllocationFailed { align: 64, .. })
+    ));
+    assert_eq!(table.as_ptr(), ptr);
+    assert_eq!(table.capacity(), 8);
+    assert_eq!(table[0], 0);
+    assert_eq!(&table[1..], &[u32::MAX; 7]);
 }
