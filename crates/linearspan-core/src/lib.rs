@@ -31,7 +31,7 @@ pub mod vec;
 pub use arena::{AlignedVec, Workspace, WorkspaceFrame, WorkspaceScalar, Zeroable};
 pub use csr::CsrStorage;
 pub use error::{Error, Result};
-pub use exact::{ExactAccumulator, dd_add_with_err, neumaier_sum, two_prod, two_sum};
+pub use exact::{ExactAccumulator, NeumaierSum, dd_add_with_err, neumaier_sum, two_prod, two_sum};
 pub use layout::Layout;
 pub use mat::{Mat, MatMut, MatRef};
 pub use norm::{exact_pow2_scale, frobenius_norm, l2_norm};

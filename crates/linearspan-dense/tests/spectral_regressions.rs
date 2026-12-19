@@ -15,8 +15,33 @@ fn same_bits(a: MatRef<'_, f64>, b: MatRef<'_, f64>) {
     }
 }
 
+// Checked GEMM rejects entries below half the least subnormal. A norm
+// can still be measured in that case. Accumulate with an unrestricted
+// exponent, and round only for the norm. Never accept overflow.
+fn residual_product(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
+    let error = match gemm(a, b, Par::Seq) {
+        Err(e @ Error::NumericalInstability { .. }) => e,
+        result => return result,
+    };
+    let mut underflow = false;
+    let mut out = Mat::zeros(a.nrows(), b.ncols());
+    for j in 0..b.ncols() {
+        for i in 0..a.nrows() {
+            let (m, e) = linearspan_core::exact::scaled_triple_sum(
+                (0..a.ncols()).map(|k| [a[(i, k)], b[(k, j)], 1.]),
+            )?;
+            out[(i, j)] = scale_by_pow2_exp(m, e);
+            if !out[(i, j)].is_finite() {
+                return Err(error);
+            }
+            underflow |= m != 0. && out[(i, j)] == 0.;
+        }
+    }
+    if underflow { Ok(out) } else { Err(error) }
+}
+
 fn orthogonality_defect(q: MatRef<'_, f64>) -> Result<f64> {
-    let g = gemm(q.transpose(), q, Par::Seq)?;
+    let g = residual_product(q.transpose(), q)?;
     let err = Mat::from_fn(q.ncols(), q.ncols(), |i, j| g[(i, j)] - f64::from(i == j));
     frobenius_norm(err.as_ref())
 }
@@ -28,7 +53,7 @@ fn reconstruction_error(
     v: MatRef<'_, f64>,
 ) -> Result<f64> {
     let ud = Mat::from_fn(u.nrows(), u.ncols(), |i, j| u[(i, j)] * d[j]);
-    let reconstructed = gemm(ud.as_ref(), v.transpose(), Par::Seq)?;
+    let reconstructed = residual_product(ud.as_ref(), v.transpose())?;
     let err = Mat::from_fn(a.nrows(), a.ncols(), |i, j| {
         a[(i, j)] - reconstructed[(i, j)]
     });

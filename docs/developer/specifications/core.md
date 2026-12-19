@@ -29,6 +29,17 @@
 | `exact::{two_sum, dd_add_with_err, neumaier_sum, ExactAccumulator}` | Knuth `two_sum`, 106-bit double-double add with error bound, fast Neumaier sum with automatic 2176-bit (34-limb/sign) fixed-point `ExactAccumulator` fallback on cancellation/overflow (single RNE round). | `so-linalg/src/group.rs`, `so-linalg/src/decomp.rs`, `so-infer`, `so-reg`, `so-stats`. |
 | `serde` (optional feature) | Encode `Mat<f64>` as `(nrows, ncols, row_major_data)` in either layout. Validate finiteness in both directions and check shape on input. | Matrix adapters across `so-reg`, `so-tsa`, `so-multivar`, `so-panel`, `so-survival`, `so-bayes`. |
 
+### Interleaved group sums
+
+StatOxide covariance estimators can keep one `NeumaierSum` per group.
+`new` and `reset` produce a zero sum. `add(x)` processes one term in input
+order and returns a typed error without changing the state on a non-finite
+value or a count overflow. The index counts accepted terms in that group.
+`finish()` returns `Some(total)` or `None` using the same cancellation and
+overflow checks as `neumaier_sum`. Replay all terms of each flagged group
+through `ExactAccumulator`. Each operation takes constant time without
+heap allocation. The caller retains the terms and group labels.
+
 ### Aligned lookup tables
 
 `AlignedVec::try_resize(&mut self, new_len: usize, value: T) -> Result<()>`

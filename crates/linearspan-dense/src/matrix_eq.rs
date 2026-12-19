@@ -26,6 +26,33 @@ use crate::{ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat};
 const MAX_DOUBLING_ITER: usize = 100;
 const MAX_KRON_FALLBACK_DIM: usize = 512;
 
+// Every pair in a Kronecker block occurs in the output. Monotonic
+// rounding lets two endpoint products detect overflow and underflow
+// before the first write. Khatri–Rao pairs only matching columns.
+fn check_outer_range(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<()> {
+    fn bounds(x: MatRef<'_, f64>) -> (f64, f64) {
+        let (mut low, mut high) = (f64::MAX, 0.0_f64);
+        for j in 0..x.ncols() {
+            for i in 0..x.nrows() {
+                let v = x[(i, j)].abs();
+                if v != 0. {
+                    low = low.min(v);
+                    high = high.max(v);
+                }
+            }
+        }
+        (low, high)
+    }
+    let (amin, amax) = bounds(a);
+    let (bmin, bmax) = bounds(b);
+    if amax != 0. && bmax != 0. && (!(amax * bmax).is_finite() || amin * bmin == 0.) {
+        return Err(Error::NumericalInstability {
+            detail: "outer product outside the binary64 range".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Compute the Kronecker product $A \otimes B$ into `out` with strictly `0` heap allocations.
 ///
 /// For $A \in \mathbb{R}^{m_1 \times n_1}$ and $B \in \mathbb{R}^{m_2 \times n_2}$, writes the
@@ -33,6 +60,8 @@ const MAX_KRON_FALLBACK_DIM: usize = 512;
 ///
 /// # Errors
 ///
+/// Returns [`Error::NumericalInstability`] if a product overflows or a
+/// nonzero product rounds to zero. Validation precedes output writes.
 /// Returns [`Error::InvalidInput`] if output dimensions overflow `usize`,
 /// [`Error::DimensionMismatch`] if `out.shape() != (a.nrows() * b.nrows(), a.ncols() * b.ncols())`,
 /// or [`Error::NonFiniteInput`] if `a` or `b` contains non-finite values.
@@ -71,6 +100,7 @@ pub fn kronecker_into(
         return Ok(());
     }
 
+    check_outer_range(a, b)?;
     if out.row_stride() <= out.col_stride() {
         for j1 in 0..n1 {
             let col_base = j1 * n2;
@@ -108,6 +138,8 @@ pub fn kronecker_into(
 ///
 /// # Errors
 ///
+/// Returns [`Error::NumericalInstability`] if a product overflows or a
+/// nonzero product rounds to zero. Validation precedes output writes.
 /// Returns [`Error::InvalidInput`] if output dimensions overflow `usize`,
 /// [`Error::NonFiniteInput`] if `a` or `b` contains non-finite values, or
 /// [`Error::AllocationFailed`] on allocation failure.
@@ -145,6 +177,8 @@ pub fn kronecker(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
 ///
 /// # Errors
 ///
+/// Returns [`Error::NumericalInstability`] if a product overflows or a
+/// nonzero product rounds to zero. Validation precedes output writes.
 /// Returns [`Error::DimensionMismatch`] if `a.ncols() != b.ncols()` or `out` has the wrong shape,
 /// [`Error::InvalidInput`] if `a.nrows() * b.nrows()` overflows `usize`, or
 /// [`Error::NonFiniteInput`] if `a` or `b` contains non-finite values.
@@ -187,6 +221,9 @@ pub fn khatri_rao_into(
     }
 
     for j in 0..k {
+        check_outer_range(a.col(j)?, b.col(j)?)?;
+    }
+    for j in 0..k {
         for i1 in 0..m1 {
             let a_val = a[(i1, j)];
             let row_base = i1 * m2;
@@ -203,6 +240,8 @@ pub fn khatri_rao_into(
 ///
 /// # Errors
 ///
+/// Returns [`Error::NumericalInstability`] if a product overflows or a
+/// nonzero product rounds to zero. Validation precedes output writes.
 /// Returns [`Error::DimensionMismatch`] if `a.ncols() != b.ncols()`, [`Error::InvalidInput`] if
 /// `a.nrows() * b.nrows()` overflows `usize`, [`Error::NonFiniteInput`] if `a` or `b` contains
 /// non-finite values, or [`Error::AllocationFailed`] on allocation failure.
@@ -295,6 +334,57 @@ fn diagonal_sylvester(
         }
     }
     Ok(())
+}
+
+// Smith doubling repeatedly squares decaying powers. A working entry
+// can legitimately round to zero long before the other modes converge.
+// Below 2^-480 an input pair may have bits below 2^-1064. Keep the
+// exponent separate for those iterations. The buffers here are compact,
+// finite temporaries. A failed range check ends doubling in either solver.
+fn smith_product(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    mut out: MatMut<'_, f64>,
+    run: impl FnOnce(MatMut<'_, f64>) -> Result<()>,
+) -> Result<bool> {
+    let tiny = |m: MatRef<'_, f64>| {
+        m.as_storage_slice()
+            .iter()
+            .any(|v| *v != 0. && v.abs() < f64::from_bits((1023 - 480) << 52))
+    };
+    if tiny(a) || tiny(b) {
+        for j in 0..out.ncols() {
+            for i in 0..out.nrows() {
+                let terms = (0..a.ncols()).map(|k| [a[(i, k)], b[(k, j)], 1.]);
+                let (m, e) = scaled_triple_sum(terms.clone())?;
+                if e > 1023 {
+                    return Ok(false);
+                }
+                // A subnormal rounding can require more than 53 bits.
+                // Only an exact magnitude <= half a unit vanishes.
+                out[(i, j)] = if e == -1075 {
+                    // A mantissa rounded to 1 can hide a positive tail
+                    // above the halfway point. Compare to it exactly.
+                    let unit = f64::from_bits(1).copysign(m);
+                    let above = m.abs() > 1. || {
+                        let (tail, _) = scaled_triple_sum(terms.chain([[-unit, 0.5, 1.]]))?;
+                        tail != 0. && tail.is_sign_positive() == m.is_sign_positive()
+                    };
+                    if above { unit } else { 0.0_f64.copysign(m) }
+                } else if (-1074..-1022).contains(&e) {
+                    linearspan_core::exact::sum_triple_products(terms)?
+                } else {
+                    scale_by_pow2_exp(m, e)
+                };
+            }
+        }
+        return Ok(true);
+    }
+    match run(out) {
+        Ok(()) => Ok(true),
+        Err(Error::NumericalInstability { .. } | Error::NonFiniteInput { .. }) => Ok(false),
+        Err(other) => Err(other),
+    }
 }
 
 fn validate_lyapunov_shape(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> Result<usize> {
@@ -403,45 +493,32 @@ pub fn solve_discrete_lyapunov_into<'exec>(
             iterations: iter + 1,
             detail: "a matrix or its norm overflowed during doubling".to_owned(),
         };
+        let mut multiply = |dst: MatMut<'_, f64>, left: MatRef<'_, f64>, right: MatRef<'_, f64>| {
+            if smith_product(left, right, dst, |out| {
+                gemm_into_with_frame(0., out, 1., left, right, par, scratch.reborrow())
+            })? {
+                Ok(())
+            } else {
+                Err(diverged())
+            }
+        };
         let power = a_cur.as_ref();
-        gemm_into_with_frame(
-            0.0,
+        multiply(
             tmp.reborrow_mut(),
-            1.0,
             power,
             MatRef::from_col_major_slice(x_buf, n, n)?,
-            par,
-            scratch.reborrow(),
         )?;
-        gemm_into_with_frame(
-            0.0,
+        multiply(
             MatMut::from_col_major_slice_mut(delta_buf, n, n)?,
-            1.0,
             tmp.as_ref(),
             power.transpose(),
-            par,
-            scratch.reborrow(),
-        )
-        .map_err(|error| match error {
-            // The public inputs are finite. A non-finite intermediate
-            // product here means the doubling iteration diverged.
-            Error::NonFiniteInput { .. } => diverged(),
-            other => other,
-        })?;
+        )?;
         let mut finite = true;
         for (xv, &dv) in x_buf.iter_mut().zip(delta_buf.iter()) {
             *xv += dv;
             finite &= xv.is_finite();
         }
-        gemm_into_with_frame(
-            0.0,
-            a_next.reborrow_mut(),
-            1.0,
-            power,
-            power,
-            par,
-            scratch.reborrow(),
-        )?;
+        multiply(a_next.reborrow_mut(), power, power)?;
 
         if !finite {
             return Err(diverged());
@@ -638,30 +715,18 @@ pub fn solve_discrete_sylvester(
     if balance_sylvester_pair(&mut a_cur, &mut b_cur).is_ok() {
         for _ in 0..MAX_DOUBLING_ITER {
             iterations += 1;
-            gemm_into(
-                0.0,
-                tmp.as_mut(),
-                1.0,
-                a_cur.as_ref(),
-                x.as_ref(),
-                par,
-                &mut ws,
-            )?;
-            if let Err(error) = gemm_into(
-                0.0,
-                delta.as_mut(),
-                1.0,
-                tmp.as_ref(),
-                b_cur.as_ref(),
-                par,
-                &mut ws,
-            ) {
-                // A*X may overflow even though the original system has a
-                // finite solution. Let the Kronecker fallback try that case.
-                if matches!(error, Error::NonFiniteInput { .. }) {
-                    break;
-                }
-                return Err(error);
+            let mut multiply =
+                |dst: MatMut<'_, f64>, left: MatRef<'_, f64>, right: MatRef<'_, f64>| {
+                    smith_product(left, right, dst, |out| {
+                        gemm_into(0., out, 1., left, right, par, &mut ws)
+                    })
+                };
+            // Overflow in any temporary can coexist with an invertible
+            // original system. Let the Kronecker fallback decide.
+            if !multiply(tmp.as_mut(), a_cur.as_ref(), x.as_ref())?
+                || !multiply(delta.as_mut(), tmp.as_ref(), b_cur.as_ref())?
+            {
+                break;
             }
             if let (Some(xs), Some(ds)) = (
                 x.try_as_col_major_slice_mut(),
@@ -671,24 +736,11 @@ pub fn solve_discrete_sylvester(
                     *xv += dv;
                 }
             }
-            gemm_into(
-                0.0,
-                a_next.as_mut(),
-                1.0,
-                a_cur.as_ref(),
-                a_cur.as_ref(),
-                par,
-                &mut ws,
-            )?;
-            gemm_into(
-                0.0,
-                b_next.as_mut(),
-                1.0,
-                b_cur.as_ref(),
-                b_cur.as_ref(),
-                par,
-                &mut ws,
-            )?;
+            if !multiply(a_next.as_mut(), a_cur.as_ref(), a_cur.as_ref())?
+                || !multiply(b_next.as_mut(), b_cur.as_ref(), b_cur.as_ref())?
+            {
+                break;
+            }
 
             let (Ok(x_norm), Ok(delta_norm), Ok((na, nb))) = (
                 frobenius_norm(x.as_ref()),
@@ -895,6 +947,70 @@ mod tests {
         solve_discrete_lyapunov_into, solve_discrete_sylvester, woodbury_update,
     };
     use crate::lu::Lu;
+
+    #[test]
+    fn smith_powers_keep_the_bit_above_a_subnormal_midpoint() {
+        let u = f64::from_bits(1);
+        let left = Mat::from_row_major_slice(&[u, u], 1, 2).unwrap();
+        let right = Mat::from_col_major_slice(&[0.5, 0., 0.5, u, -0.5, -u, 1.5, 0.], 2, 4).unwrap();
+        let mut out = Mat::zeros(1, 4);
+        assert!(
+            super::smith_product(
+                left.as_ref(),
+                right.as_ref(),
+                out.as_mut(),
+                |_| unreachable!()
+            )
+            .unwrap()
+        );
+        assert_eq!(out.as_ref().as_storage_slice(), &[0., u, -u, 2. * u]);
+    }
+
+    #[test]
+    fn smith_doubling_distinguishes_decay_from_divergence() {
+        let a = Mat::from_row_major_slice(&[2., 1., 0., 2.], 2, 2).unwrap();
+        let b = Mat::identity(1, 1);
+        let q = Mat::identity(2, 2);
+        let c = Mat::from_col_major_slice(&[1., 0.], 2, 1).unwrap();
+        let x = solve_discrete_sylvester(a.as_ref(), b.as_ref(), c.as_ref()).unwrap();
+        assert_eq!([x[(0, 0)], x[(1, 0)]], [-1., 0.]);
+        assert!(matches!(
+            solve_discrete_lyapunov(a.as_ref(), q.as_ref()),
+            Err(Error::ConvergenceFailure { .. })
+        ));
+        let a = Mat::from_row_major_slice(&[0.5, 0.25, 0., 2.0_f64.powi(-20)], 2, 2).unwrap();
+        let x = solve_discrete_lyapunov(a.as_ref(), q.as_ref()).unwrap();
+        let ax = gemm(a.as_ref(), x.as_ref(), Par::Seq).unwrap();
+        let t = gemm(ax.as_ref(), a.as_ref().transpose(), Par::Seq).unwrap();
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!((x[(i, j)] - t[(i, j)] - q[(i, j)]).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn outer_products_check_only_paired_entries_before_writes() {
+        let a = Mat::from_row_major_slice(&[1., f64::MAX], 1, 2).unwrap();
+        let mut b = Mat::from_row_major_slice(&[2., 1.], 1, 2).unwrap();
+        let mut out = Mat::from_fn(1, 2, |_, _| 42.);
+        khatri_rao_into(a.as_ref(), b.as_ref(), out.as_mut()).unwrap();
+        assert_eq!(out.as_ref().as_storage_slice(), &[2., f64::MAX]);
+        b[(0, 1)] = 2.;
+        out.as_mut().fill(42.);
+        assert!(matches!(
+            khatri_rao_into(a.as_ref(), b.as_ref(), out.as_mut()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(out.as_ref().as_storage_slice(), &[42., 42.]);
+        let tiny = Mat::from_row_major_slice(&[1., f64::from_bits(1)], 1, 2).unwrap();
+        let half = Mat::from_fn(1, 1, |_, _| 0.5);
+        assert!(matches!(
+            kronecker_into(tiny.as_ref(), half.as_ref(), out.as_mut()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(out.as_ref().as_storage_slice(), &[42., 42.]);
+    }
 
     #[test]
     fn kronecker_and_khatri_rao_match_exact_definitions_across_layouts() {

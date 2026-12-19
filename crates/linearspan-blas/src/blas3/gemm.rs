@@ -978,7 +978,10 @@ pub(crate) fn gram_xtwx_scalar_into(
 /// `m × k`, `k × n` and `m × n`, respectively. Returns [`Error::InvalidInput`]
 /// if a logical factor byte count overflows `usize`, [`Error::NonFiniteInput`]
 /// for non-finite coefficients or active entries, or [`Error::AllocationFailed`]
-/// if workspace growth fails.
+/// if workspace growth fails. Extreme active inputs use exact accumulation
+/// of all products including `beta*C`. A nonzero result rounding to zero or
+/// a result rounding to infinity returns [`Error::NumericalInstability`]
+/// before any write to `c`.
 #[inline(always)]
 pub fn gemm_into<'exec>(
     beta: f64,
@@ -990,7 +993,7 @@ pub fn gemm_into<'exec>(
     ws: &mut Workspace,
 ) -> Result<()> {
     let par = par.into();
-    if crate::simd::try_overwrite(beta, &mut c, alpha, a, Some(b)) {
+    if super::try_gemm_overwrite(beta, &mut c, alpha, a, b) {
         return Ok(());
     }
     par.run(|par| gemm_general(beta, c, alpha, a, b, par, ws))
@@ -1011,9 +1014,11 @@ fn gemm_general(
 }
 
 /// Compute the matrix product $C = A B$, returning a newly allocated 64-byte aligned
-/// column-major [`Mat<f64>`].
+/// column-major [`Mat<f64>`]. Extreme inputs use the exact fallback in [`gemm_into`].
 ///
 /// # Errors
+///
+/// Returns [`Error::NumericalInstability`] for out-of-range results.
 ///
 /// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
 /// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.

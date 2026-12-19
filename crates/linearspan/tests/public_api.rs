@@ -232,3 +232,105 @@ mod dense {
         }
     }
 }
+
+#[test]
+fn gemm_recovers_cancellation_beyond_binary64() {
+    use linearspan::Par;
+    let a = MatRef::from_row_major_slice(&[f64::MAX, f64::MAX], 1, 2).unwrap();
+    let b = MatRef::from_col_major_slice(&[2., -2.], 2, 1).unwrap();
+    assert_eq!(blas::gemm(a, b, Par::Seq).unwrap()[(0, 0)], 0.);
+}
+
+#[test]
+fn products_reject_unrepresentable_results() {
+    let a = MatRef::from_col_major_slice(&[f64::MAX], 1, 1).unwrap();
+    let b = MatRef::from_col_major_slice(&[2.], 1, 1).unwrap();
+    let out_of_range = |r| matches!(r, Err(Error::NumericalInstability { .. }));
+    assert!(out_of_range(blas::gemm(a, b, linearspan::Par::Seq)));
+    #[cfg(feature = "dense")]
+    {
+        assert!(out_of_range(linearspan::dense::kronecker(a, b)));
+        assert!(out_of_range(linearspan::dense::khatri_rao(a, b)));
+    }
+}
+
+#[cfg(feature = "sparse")]
+#[test]
+fn constant_hp_series_has_zero_cycle() {
+    let bands: &[&[f64]] = &[
+        &[14401., 72001., 86401., 72001., 14401.],
+        &[-28800., -57600., -57600., -28800.],
+        &[14400.; 3],
+    ];
+    let factor = linearspan::BandedCholesky::factor(bands).unwrap();
+    let mut x = [0.; 5];
+    factor
+        .solve_refined_into(bands, &[10.; 5], &mut x, &mut linearspan::Workspace::new())
+        .unwrap();
+    assert_eq!(x, [10.; 5]);
+}
+
+#[test]
+fn interleaved_groups_replay_only_uncertain_totals() {
+    use linearspan::{NeumaierSum, neumaier_sum};
+    let codes = [0, 1, 0, 1, 0, 2, 2, 2];
+    let values = [1e100, 3., 1., 4., -1e100, f64::MAX, f64::MAX, -f64::MAX];
+    let mut groups = [NeumaierSum::new(); 3];
+    for (g, x) in codes.into_iter().zip(values) {
+        groups[g].add(x).unwrap();
+    }
+    let fast = groups.map(|s| s.finish());
+    assert_eq!(fast, [None, Some(7.), None]);
+    let mut exact = [ExactAccumulator::new(), ExactAccumulator::new()];
+    for (g, x) in codes.into_iter().zip(values) {
+        if fast[g].is_none() {
+            exact[g / 2].add(x);
+        }
+    }
+    let totals = [
+        exact[0].try_finalize().unwrap(),
+        fast[1].unwrap(),
+        exact[1].try_finalize().unwrap(),
+    ];
+    assert_eq!(totals, [1., 7., f64::MAX]);
+    for (g, sum) in groups.iter_mut().enumerate() {
+        let terms: Vec<_> = codes
+            .into_iter()
+            .zip(values)
+            .filter_map(|(c, v)| (c == g).then_some(v))
+            .collect();
+        assert_eq!(neumaier_sum(&terms), Ok(totals[g]));
+        sum.reset();
+        assert_eq!(sum.finish(), Some(0.));
+        sum.add(2.).unwrap();
+        for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(matches!(
+                sum.add(x),
+                Err(Error::NonFiniteInput { index: 1, .. })
+            ));
+            assert_eq!(sum.finish(), Some(2.));
+        }
+        sum.add(-2.).unwrap();
+        assert_eq!(sum.finish(), None);
+    }
+}
+
+#[cfg(feature = "dense")]
+#[test]
+fn lu_shares_the_exact_signed_result_across_readers_and_clones() {
+    use linearspan::{Lu, Mat};
+    let d = [1e-5, 1. + f64::EPSILON, -1e5];
+    let a = Mat::from_fn(3, 3, |i, j| if i == (j + 1) % 3 { d[j] } else { 0. });
+    let lu = Lu::factor(a.as_ref()).unwrap();
+    let mut logs = ExactAccumulator::new();
+    for x in d {
+        logs.add(f64::abs(x).ln());
+    }
+    let want = (-1., logs.try_finalize().unwrap());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| assert_eq!(lu.log_abs_det(), want));
+        }
+    });
+    assert_eq!(lu.clone().log_abs_det(), want);
+}

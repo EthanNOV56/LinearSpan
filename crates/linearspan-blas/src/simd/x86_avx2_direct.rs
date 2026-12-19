@@ -240,7 +240,7 @@ fn overwrite_col8(out: &mut [f64; MR], acc: [__m256d; 2]) {
 }
 
 /// Single-KC serial overwrite, after the common shape and coefficient checks.
-/// Unsupported layouts and nonfinite sums fall back to the usual validators.
+/// Unsupported layouts and wide factors fall back to the usual validators.
 #[inline(never)]
 pub(crate) fn try_checked_stream(
     c: &mut MatMut<'_, f64>,
@@ -286,7 +286,7 @@ pub(crate) fn try_checked_stream(
     // SAFETY: AVX2 and FMA are present. Both compact inputs are shared,
     // C is exclusive and disjoint. Slice indexing checks every access,
     // vector loads and stores support unaligned arrays, and the bounds
-    // above cap the staging buffer and cover every input row and column.
+    // above cover every input row and column.
     unsafe { super::stream::checked_stream(c, a, b, m, n, k) }
 }
 
@@ -320,7 +320,7 @@ pub(crate) fn try_overwrite(
     // short, disjoint rows of X = Aᵀ. Stop below two parallel SYRK slabs.
     // With m in 1..=32 the triangular work bound also bounds the input bytes.
     // gram_xtx_into enters here only at depths >= 256. It must never
-    // select the finiteness-only compact check.
+    // select the short symmetric kernel.
     const {
         assert!(DIRECT_SMALL_K_MAX < 256);
     }
@@ -356,7 +356,7 @@ pub(crate) fn try_overwrite(
                 m,
             )
         };
-        if ((rows == 4 && cols.is_multiple_of(4)) || rows.is_multiple_of(MR))
+        if ((rows == 4 && cols.is_multiple_of(4)) || (rows.is_multiple_of(MR) && rows <= 4 * MR))
             && let (Some(dst), Some(left), Some(right)) = (dst, left, right)
         {
             // SAFETY: AVX2+FMA were detected. Both inputs are shared, dst
@@ -392,86 +392,64 @@ pub(crate) fn try_overwrite(
 
 #[target_feature(enable = "avx2,fma")]
 fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> bool {
-    if m == 4 {
-        if !super::x86_avx2_blas12::finite_strips([a, b]) {
+    use super::x86_avx2_blas12::ordinary_strips;
+    // Expose the complete fixed tiles to the optimizer. This also
+    // unrolls both exponent scans in the common square cases.
+    if m == 8 && n == 8 && k == 8 {
+        if !ordinary_strips([&a[..64], &b[..64]]) {
             return false;
         }
-        overwrite_four(c, a, Some(b));
+        let left = &a.as_chunks::<8>().0[..8];
+        let out = &mut c.as_chunks_mut::<8>().0[..8];
+        let right = &b.as_chunks::<8>().0[..8];
+        for start in [0, 4] {
+            let mut acc = [[_mm256_setzero_pd(); 2]; 4];
+            for p in 0..8 {
+                rank1_update_8x4!(
+                    acc,
+                    left[p],
+                    right[start][p],
+                    right[start + 1][p],
+                    right[start + 2][p],
+                    right[start + 3][p]
+                );
+            }
+            for i in 0..4 {
+                overwrite_col8(&mut out[start + i], acc[i]);
+            }
+        }
         return true;
     }
-    // Leave only full groups after the leading strip. Eight rows use
-    // four columns at a time. Taller kernels accept any even width.
-    match m / MR {
-        1 => match n % 4 {
-            1 => checked_strip::<1, 1, 1>(c, a, b, k),
-            2 => checked_strip::<1, 1, 2>(c, a, b, k),
-            3 => checked_strip::<1, 1, 3>(c, a, b, k),
-            _ => checked_strip::<1, 1, 4>(c, a, b, k),
-        },
-        2 => check_pairs::<2, 2>(c, a, b, n, k),
-        3 => check_pairs::<3, 3>(c, a, b, n, k),
-        4 => check_pairs::<4, 2>(c, a, b, n, k),
-        _ => false,
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn check_pairs<const R: usize, const H: usize>(
-    c: &mut [f64],
-    a: &[f64],
-    b: &[f64],
-    n: usize,
-    k: usize,
-) -> bool {
-    // The 16-row and 32-row kernels can handle any even width directly.
-    // At depth one or two the first pair is at least as large as A.
-    if R != 3 && k <= 2 && n.is_multiple_of(2) {
-        if !super::x86_avx2_blas12::finite_strips([a, b]) {
+    if m == 4 && n == 4 && k == 4 {
+        let (a, b) = (&a[..16], &b[..16]);
+        if !ordinary_strips([a, b]) {
             return false;
         }
-        let left = a.as_chunks::<MR>().0;
-        let out = c.as_chunks_mut::<MR>().0;
-        overwrite_pairs::<R>(out, left, b, k);
+        overwrite_four(&mut c[..16], a, Some(b));
         return true;
     }
-    if n.is_multiple_of(2) {
-        checked_strip::<R, H, 2>(c, a, b, k)
-    } else {
-        checked_strip::<R, H, 1>(c, a, b, k)
-    }
-}
-
-/// Cover every row of A and the first W columns of B in one output strip.
-/// A nonfinite factor makes at least one of these sums nonfinite, including
-/// infinity times zero. If a sum overflows on finite inputs, keep that
-/// result after checking the original factors. Until then C is untouched.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn checked_strip<const R: usize, const H: usize, const W: usize>(
-    c: &mut [f64],
-    a: &[f64],
-    b: &[f64],
-    k: usize,
-) -> bool {
-    let left = &a.as_chunks::<MR>().0[..k * R];
-    let mut first = [[[0.; MR]; R]; W];
-    let tile = first.as_flattened_mut();
-    overwrite_columns::<R, H, W>(tile, left, b, k);
-    let rest = &b[W * k..];
-    if !super::stream::finite_product_strip::<R, W>(tile, rest)
-        && !super::x86_avx2_blas12::finite_strips([a, b])
-    {
+    // Checking a subset of output dots can miss overflow in another
+    // column. Certify both factors before the first store.
+    if !ordinary_strips([a, b]) {
         return false;
     }
-    let (head, tail) = c.as_chunks_mut::<MR>().0.split_at_mut(tile.len());
-    head.copy_from_slice(tile);
-    if R == 1 {
-        overwrite_columns::<1, 1, 4>(tail, left, rest, k);
-    } else if R == 3 {
-        overwrite_columns::<3, 3, 2>(tail, left, rest, k);
+    if m == 4 {
+        overwrite_four(c, a, Some(b));
     } else {
-        overwrite_pairs::<R>(tail, left, rest, k);
+        overwrite_full_strips(c, a, b, m, n, k);
+        if n.is_multiple_of(4) {
+            return true;
+        }
+        let start = n / 4 * 4;
+        let tail = c[start * m..].as_chunks_mut::<MR>().0;
+        let left = a.as_chunks::<MR>().0;
+        let right = &b[start * k..];
+        match m / MR {
+            1 => overwrite_columns::<1, 1, 1>(tail, left, right, k),
+            2 => overwrite_columns::<2, 2, 1>(tail, left, right, k),
+            3 => overwrite_columns::<3, 3, 1>(tail, left, right, k),
+            _ => overwrite_columns::<4, 2, 1>(tail, left, right, k),
+        }
     }
     true
 }
@@ -1594,7 +1572,7 @@ mod tests {
             let (i, p) = (index % m, index / m);
             *x = match (i + p) % 13 {
                 0 => -0.,
-                1 => f64::from_bits(3),
+                1 => f64::from_bits(crate::products::FIRST),
                 _ => ((7 * i + p) % 17) as f64 / 8. - 1.,
             };
         }
@@ -1664,7 +1642,7 @@ mod tests {
             assert!(!run(&mut c[1..=m * n], &a, &b));
             b[(p, j)] = old;
         }
-        // The first witness starts at the first aligned row.
+        // Overflow must reach the checked fallback even for aligned rows.
         a[(head, 0)] = f64::MAX;
         b[(0, 0)] = 2.;
         assert!(!run(&mut c[1..=m * n], &a, &b));
@@ -1679,8 +1657,8 @@ mod tests {
             Par::Seq,
             &mut Workspace::new(),
         )
-        .unwrap();
-        assert_eq!(out[(head, 0)], f64::INFINITY);
+        .unwrap_err();
+        assert_eq!(out, Mat::zeros(m, n));
     }
 
     #[test]
@@ -1696,9 +1674,19 @@ mod tests {
             let run = |c: &mut Mat<f64>, a: &Mat<f64>, b: &Mat<f64>| {
                 super::try_overwrite(0., &mut c.as_mut(), 1., a.as_ref(), Some(b.as_ref()))
             };
-            // Summing the remaining B columns can overflow even though
-            // every product and every requested output is exactly zero.
-            assert!(run(&mut c, &a, &b));
+            // Wide inputs require exact products even when A is zero.
+            assert!(!run(&mut c, &a, &b));
+            assert!(c.as_ref().as_storage_slice().iter().all(|&x| x == -1.));
+            crate::gemm_into(
+                0.,
+                c.as_mut(),
+                1.,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                &mut Workspace::new(),
+            )
+            .unwrap();
             assert_eq!(c, Mat::zeros(m, n));
             c.as_mut().fill(-1.);
             let before = c.clone();
@@ -1765,8 +1753,8 @@ mod tests {
             b[(4, n - 1)] = 1.;
             a[(0, 0)] = f64::MAX;
             b[(0, 0)] = 2.;
-            assert!(run(&mut c, &a, &b));
-            assert_eq!(c[(0, 0)], f64::INFINITY);
+            assert!(!run(&mut c, &a, &b));
+            assert_eq!(c, before);
         }
     }
 
@@ -1808,6 +1796,11 @@ mod tests {
                         MatMut::from_strided_slice_mut(&mut got[1..], n, n, cr, cc).unwrap();
                     let oracle =
                         MatMut::from_strided_slice_mut(&mut expected[1..], n, n, cr, cc).unwrap();
+                    if rhs.is_some() {
+                        assert!(!super::try_overwrite(-0., &mut c, 1., a, rhs));
+                        assert!(c.as_ref().as_storage_slice().iter().all(|x| x.is_nan()));
+                        continue;
+                    }
                     assert!(super::try_overwrite(-0., &mut c, 1., a, rhs));
                     gemm_scalar_into(
                         0.,

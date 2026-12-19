@@ -101,6 +101,12 @@ fn main() {
     let a_small = Mat::from_fn(12, 8, |i, j| ((i + j + 1) as f64) * 0.1 - 0.5);
     let b_small = Mat::from_fn(8, 10, |i, j| ((i * 2 + j + 1) as f64) * 0.08 - 0.4);
     let mut c_small = Mat::<f64>::zeros(12, 10);
+    let tiny = Mat::from_fn(3, 3, |i, j| (i + j + 1) as f64);
+    let mut tiny_out = Mat::<f64>::zeros(3, 3);
+    // The two overflowing products cancel, leaving the least subnormal.
+    let cancel_a = Mat::from_fn(1, 3, |_, j| [f64::MAX, f64::from_bits(1), -f64::MAX][j]);
+    let cancel_b = Mat::from_fn(3, 1, |i, _| [2.0, 1.0, 2.0][i]);
+    let mut cancel_out = Mat::<f64>::zeros(1, 1);
 
     let a = Mat::from_fn(m, k, |i, j| ((i * 3 + j + 1) as f64) * 0.05 - 0.7);
     let b = Mat::from_fn(k, n, |i, j| ((i + j * 2 + 1) as f64) * 0.04 - 0.5);
@@ -173,6 +179,28 @@ fn main() {
 
     // Closure executing every required kernel once.
     let mut run_all = |ws: &mut Workspace| -> f64 {
+        gemm_into(
+            0.0,
+            tiny_out.as_mut(),
+            1.0,
+            tiny.as_ref(),
+            tiny.as_ref(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        assert_eq!(tiny_out[(0, 0)], 14.0);
+        gemm_into(
+            0.0,
+            cancel_out.as_mut(),
+            1.0,
+            cancel_a.as_ref(),
+            cancel_b.as_ref(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        assert_eq!(cancel_out[(0, 0)].to_bits(), 1);
         gemm_into(
             0.0,
             c_small.as_mut(),

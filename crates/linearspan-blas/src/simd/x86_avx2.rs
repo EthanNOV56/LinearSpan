@@ -1607,7 +1607,10 @@ mod tests {
     #[test]
     fn overwrite_strips_match_ordered_fma_on_padded_panels_in_both_layouts() {
         use super::KC;
-        use crate::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
+        // Compare the raw kernel to the ordered FMA oracle, including subnormal
+        // operands. The public wrapper instead retries such operands exactly.
+        use crate::blas3::gemm_workspace_bytes;
+        use crate::simd::gemm_dispatch_with_frame;
         if !has_avx2_fma() {
             return;
         }
@@ -1689,7 +1692,7 @@ mod tests {
                         (a, b, out.as_mut())
                     };
                     let bytes = gemm_workspace_bytes(c.nrows(), c.ncols(), k, par).unwrap();
-                    gemm_into_with_frame(-0., c, 1., x, y, par, ws.try_scope(bytes).unwrap())
+                    gemm_dispatch_with_frame(-0., c, 1., x, y, par, ws.try_scope(bytes).unwrap())
                         .unwrap();
                     for j in 0..n {
                         for i in 0..m {

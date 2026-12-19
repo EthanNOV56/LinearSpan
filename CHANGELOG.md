@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.2 — 2026-12-19
+
+- [GEMM and tensor products](https://github.com/EthanNOV56/LinearSpan/issues/3)
+  report `Error::NumericalInstability` for results outside the binary64
+  range. GEMM retries extreme inputs with exact accumulation, so
+  overflowing terms that cancel can still yield a finite result.
+- [Interleaved sums](https://github.com/EthanNOV56/LinearSpan/issues/4)
+  can use `NeumaierSum` per group. A `None` result from `finish()` requests
+  replay of that group's terms through `ExactAccumulator`.
+- [LU factors](https://github.com/EthanNOV56/LinearSpan/issues/5) cache
+  the exact sum of pivot logarithms and determinant sign on first use.
+- [Banded Cholesky](https://github.com/EthanNOV56/LinearSpan/issues/6)
+  offers optional `solve_refined_into` with the original bands and
+  reusable scratch. Existing solves keep their cost and rounding order.
+  Pentadiagonal pivot checks now use the two adjacent factor entries.
+- [Small GEMM](https://github.com/EthanNOV56/LinearSpan/issues/7) uses
+  direct checked kernels for compact square overwrites of orders 1–3.
+  In [local measurements](docs/developer/verification/benchmarks.md#kernel-latency-in-012),
+  reused calls took 61–80% less time at these orders. With the additional
+  range checks, order 8 took 17% longer. The LU cache also adds 24 bytes
+  per factor on the measured target and makes the first read 7% slower.
+
 ## 0.1.1 — 2026-12-19
 
 - [AlignedVec::try_resize](https://github.com/EthanNOV56/LinearSpan/issues/1)

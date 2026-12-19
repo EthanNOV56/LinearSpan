@@ -336,6 +336,10 @@ fn main() {
     let mut lu_work = lu_src.clone();
     let mut lu_perm = vec![0_usize; n_blk];
     let lu_owned = Lu::factor_with_par(lu_src.as_ref(), Par::Seq).unwrap();
+    let before = snapshot();
+    let log_det = lu_owned.log_abs_det();
+    assert_eq!(snapshot(), before, "first Lu::log_abs_det");
+    assert!(log_det.0.abs() == 1.0 && log_det.1.is_finite());
     let eq_lu = EquilibratedLu::factor(lu_src.as_ref()).unwrap();
 
     // Both stack and factor-owned buffers must be allocation free.
@@ -536,6 +540,7 @@ fn main() {
         )
         .unwrap();
         acc += sign * sol_blk[0];
+        assert_eq!(lu_owned.log_abs_det(), log_det);
         lu_owned
             .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
             .unwrap();

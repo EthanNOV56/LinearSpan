@@ -67,12 +67,52 @@ pub(super) fn finite_strips<const N: usize>(inputs: [&[f64]; N]) -> bool {
     _mm256_testz_si256(bad, bad) != 0
 }
 
+// Shift the biased exponent interval [767, 1279) onto [0, 512).
+// Bits 9 and 10 of every shifted exponent must then be zero. The sign
+// cannot affect those bits. Zeros and the edges of the ordinary window
+// need the full check, as do all non-finite and out-of-range operands.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn ordinary_strips<const N: usize>(inputs: [&[f64]; N]) -> bool {
+    use std::arch::x86_64::{
+        _mm256_add_epi64, _mm256_castpd_si256, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_setzero_si256, _mm256_testz_si256,
+    };
+    let mut flags = [_mm256_setzero_si256(); 4];
+    for x in inputs {
+        let (blocks, tail) = x.as_chunks::<16>();
+        for block in blocks {
+            for (flag, lane) in flags.iter_mut().zip(block.as_chunks::<4>().0) {
+                let bits = _mm256_castpd_si256(loadu_pd4(lane));
+                let shifted = _mm256_add_epi64(bits, _mm256_set1_epi64x(-(767 << 52)));
+                *flag = _mm256_or_si256(*flag, shifted);
+            }
+        }
+        if !tail.iter().all(|&x| crate::products::ordinary(x)) {
+            return false;
+        }
+    }
+    let combined = _mm256_or_si256(
+        _mm256_or_si256(flags[0], flags[1]),
+        _mm256_or_si256(flags[2], flags[3]),
+    );
+    _mm256_testz_si256(combined, _mm256_set1_epi64x(0x600 << 52)) != 0
+        || inputs.into_iter().all(|x| full_range_check(x))
+}
+
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 fn clean_strip<const PRODUCTS: bool>(values: &[f64]) -> bool {
-    if !PRODUCTS {
-        return finite_strips([values]);
+    if PRODUCTS {
+        ordinary_strips([values])
+    } else {
+        finite_strips([values])
     }
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn full_range_check(values: &[f64]) -> bool {
     use crate::products::{END, FIRST};
     use std::arch::x86_64::{
         _mm256_and_si256, _mm256_castpd_si256, _mm256_cmpgt_epi64, _mm256_or_si256,

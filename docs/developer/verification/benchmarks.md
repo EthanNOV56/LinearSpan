@@ -301,6 +301,54 @@ the six process medians at each length. Repeat after `unset RUSTFLAGS`
 to check portable dispatch. Use the same compiler, CPU and test source
 on both revisions. Shared CI runner timings are diagnostic only.
 
+## Kernel latency in 0.1.2
+
+The [latency tests](../../../crates/linearspan/tests/kernel_latency.rs)
+cover issues #3–#7. These are Linux x86-64 measurements on an Intel Core
+Ultra 9 285H with Rust 1.100.0, thin LTO, one codegen unit, default SIMD,
+Serde and Rayon. Run the two commands below three times, alternating
+versions. For 0.1.1, copy the test file and omit `grouped_sums` and the
+refined solve in `hp_filter`, which call new APIs.
+
+```sh
+taskset -c 0 cargo test --release -p linearspan --features serde,rayon --test kernel_latency -- --ignored --skip concurrent --nocapture --test-threads=1
+taskset -c 0-3 cargo test --release -p linearspan --features serde,rayon --test kernel_latency -- --ignored concurrent --nocapture
+```
+
+Times below are nanoseconds per call. Each process takes the median
+of 15 batches after warm-up, or 25 batches of 64 untouched LU factors
+for the first read. The table reports the median of three processes.
+For concurrent reads it uses the median of all twelve thread results.
+
+| Operation | 0.1.1 | 0.1.2 |
+| --- | ---: | ---: |
+| Owned GEMM, orders 1 / 2 / 3 | 41.78 / 42.58 / 49.26 | 17.00 / 18.70 / 27.32 |
+| Reused GEMM, orders 1 / 2 / 3 | 27.22 / 31.96 / 39.03 | 5.50 / 9.33 / 15.16 |
+| Reused GEMM, orders 4 / 8 / 16 | 11.56 / 19.04 / 113.96 | 9.53 / 22.34 / 121.45 |
+| Reused GEMM, orders 32 / 64 | 881 / 7,579 | 904 / 7,593 |
+| Reused GEMM, orders 128 / 256 | 53,824 / 430,394 | 55,725 / 444,190 |
+| LU, order 100, factor only / factor and read | 27,465 / 28,078 | 27,692 / 28,338 |
+| First / repeated / concurrent log determinant | 610 / 579 / 578 | 652 / 0.25 / 0.20 |
+| HP factor, 250 rows, λ = 0 / 1,600 / 14,400 | 2,746 / 53,621 / 63,953 | 2,851 / 4,816 / 5,151 |
+| HP solve, same systems, reused factor | 2,531 / 627 / 626 | 2,531 / 627 / 627 |
+| HP solve with refinement, same systems | — | 4,107 / 5,549 / 5,549 |
+
+Checking all active GEMM inputs adds work. The largest slowdown above
+was 17% at order 8. Cached LU reads measure loop throughput, including
+the cache check. The LU object grew from 88 to 112 bytes on this target,
+and the first read took 7% longer.
+
+For 8,192 terms the slice and incremental sums took 5.90 and 5.91 µs.
+With 64 interleaved groups, independent states took 7.82 µs versus
+33.20 µs for packing into a reusable array and summing each slice.
+No group required exact replay in this timing case.
+
+For the 250-row HP input with λ = 14,400, the maximum absolute error
+against 85-digit elimination on the binary64 inputs fell from
+2.00 × 10⁻¹¹ to 8.85 × 10⁻¹⁶ with refinement. Refinement is opt-in and
+requires the original bands. The [allocation test](../../../crates/linearspan-sparse/tests/zero_alloc_sparse.rs)
+checks warmed solves on both a tridiagonal system and an HP system.
+
 ## Current comparison protocol
 
 The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 11

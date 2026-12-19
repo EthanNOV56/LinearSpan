@@ -93,7 +93,12 @@ fn main() -> Result<(), String> {
         d1[r + 1] -= 2.0 * lambda;
         d2[r] += lambda;
     }
-    let banded = BandedCholesky::factor(&[&d0, &d1, &d2]).map_err(|e| e.to_string())?;
+    let hp_bands: &[&[f64]] = &[&d0, &d1, &d2];
+    let banded = BandedCholesky::factor(hp_bands).map_err(|e| e.to_string())?;
+    let diagonal = vec![4.0; n];
+    let subdiagonal = vec![-1.0; n - 1];
+    let tri_bands: &[&[f64]] = &[&diagonal, &subdiagonal];
+    let tri = BandedCholesky::factor(tri_bands).map_err(|e| e.to_string())?;
 
     // Sparse SPD CSC matrix (tridiagonal + off-band links)
     let mut triplets = Vec::with_capacity(5 * n);
@@ -193,6 +198,22 @@ fn main() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     check_zero_allocs("BandedCholesky::solve_into", alloc_count())?;
+
+    for (label, factor, bands) in [
+        ("solve_refined_into (tridiagonal)", &tri, tri_bands),
+        ("solve_refined_into (HP)", &banded, hp_bands),
+    ] {
+        factor
+            .solve_refined_into(bands, &rhs, &mut out, &mut scratch)
+            .map_err(|e| e.to_string())?;
+        reset_alloc_count();
+        for _ in 0..8 {
+            factor
+                .solve_refined_into(bands, &rhs, &mut out, &mut scratch)
+                .map_err(|e| e.to_string())?;
+        }
+        check_zero_allocs(label, alloc_count())?;
+    }
 
     reset_alloc_count();
     for _ in 0..8 {

@@ -4,7 +4,7 @@
 
 Use the `linearspan` crate with Rust 1.88 or later. Start with
 [installation and a first solve](../../README.md#solve-a-linear-system)
-or browse the [API reference](https://docs.rs/linearspan/0.1.0/linearspan/).
+or browse the [API reference](https://docs.rs/linearspan/latest/linearspan/).
 The default build includes dense and sparse solvers and
 runtime SIMD dispatch. It needs no native BLAS installation. See the
 [feature table](../../README.md#cargo-features) to select a smaller build.
@@ -56,6 +56,31 @@ fn main() -> Result<()> {
     let mut residual = b;
     blas::symv_into(-1., &mut residual, 1., a, x.as_slice())?;
     assert!(l2_norm(&residual) / l2_norm(&b) < 1e-13);
+    Ok(())
+}
+```
+
+## When subtracting a fitted trend
+
+An HP filter computes the cycle by subtracting the fitted trend from
+the observations. Small errors in the trend can dominate this difference.
+Keep the original bands and use `solve_refined_into` for those solves.
+Reuse the factor, output and workspace across series with the same matrix.
+
+```rust
+use linearspan::{BandedCholesky, Result, Workspace};
+
+fn main() -> Result<()> {
+    let bands: &[&[f64]] = &[
+        &[14401., 72001., 86401., 72001., 14401.],
+        &[-28800., -57600., -57600., -28800.],
+        &[14400.; 3],
+    ];
+    let factor = BandedCholesky::factor(bands)?;
+    let mut trend = [0.; 5];
+    let mut ws = Workspace::new();
+    factor.solve_refined_into(bands, &[10.; 5], &mut trend, &mut ws)?;
+    assert_eq!(trend, [10.; 5]);
     Ok(())
 }
 ```

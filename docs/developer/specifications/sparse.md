@@ -59,6 +59,15 @@
 - `solve_banded_spd(lower_bands: &[&[f64]], b: &[f64]) -> Result<Vec<f64>>` (plus `BandedCholesky` reusable factor & `*_into` zero-alloc variant):
   - Exact $O(n b^2)$ time and $O(n b)$ memory accepting both compact (`n - k`) and SciPy/LAPACK padded (`n`) lower bands.
   - Replaces `so-linalg/src/sparse.rs::solve_banded_spd` (HP filter $n = 100{,}000, b = 2$ in `so-tsa`, Reinsch smoothing splines in `so-reg`).
+- `BandedCholesky::solve_refined_into(lower_bands, b, out, ws)` reuses a
+  factor for StatOxide's HP filter. Pass the original active bands in
+  compact or padded form. The caller ensures they match the factor.
+  Compute the residual with compensated products and sums, using exact
+  accumulation for wide exponents. Reuse two scratch vectors of length n.
+  Stop on zero residual or when the infinity norm of the correction is
+  at most one machine epsilon times the updated solution norm. Return
+  `Error::ConvergenceFailure` after four unsuccessful corrections.
+  `solve_into` and `solve_banded_spd` retain the unrefined path.
 - `banded_spd_trace_ainv_b(factor: &BandedCholesky, b_lower_bands: &[&[f64]]) -> Result<f64>`:
   - Takahashi (1973) exact $O(n b^2)$ banded inverse recursion computing diagonal and band entries of $A^{-1}$ and $\operatorname{tr}(A^{-1} B)$ without forming $A^{-1}$.
   - `banded_spd_trace_ainv_b_with_workspace` reuses a square ring buffer of width one plus the larger bandwidth.

@@ -65,19 +65,17 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
   corresponding small tests use the work volume and the output dimension.
   Other [direct kernels](../../../crates/linearspan-blas/src/simd/x86_avx2_direct.rs)
   also depend on shape, strides and scalar coefficients.
-  For compact overwrites a kernel can check the inputs by computing
-  part of the requested product in scratch. The selected tiles must
-  cover every row of the left factor and every column of the right
-  factor that is not checked directly. A non-finite operand cannot
-  produce a finite dot product. If any staged sum is non-finite,
-  leave the output untouched and check both factors to distinguish
-  arithmetic overflow from invalid input. With one eight-row strip,
-  four-row groups from the leading columns jointly cover every
-  left row and leading right column. A non-finite sum of those
-  groups and the remaining right columns also triggers this check.
-- For a single depth panel, the [streaming kernel](../../../crates/linearspan-blas/src/simd/stream.rs)
-  checks one 8 × 6 tile per complete group of six columns. It cycles
-  through the row blocks and checks any trailing columns directly.
+  For checked GEMM, inspect every active input before writing. Compact
+  square overwrites of orders 1–3 bypass packing. At order 1 check the
+  rounded product directly. At larger orders the ordinary kernels accept
+  zeros and magnitudes in [2⁻²⁸⁰, 2²⁸⁰). An AVX2 scan first checks a
+  narrower exponent window, then checks zeros and boundary values with
+  the full predicate. For wider finite inputs sum the exact triples
+  including the old output term when beta is nonzero. Reject overflow
+  and nonzero results rounding to zero before any write. Ignore the
+  previous output when beta is zero.
+- For a single depth panel the [streaming kernel](../../../crates/linearspan-blas/src/simd/stream.rs)
+  checks both compact factors before processing 8 × 6 tiles.
   When a column of the left factor starts `h` elements before a
   32-byte boundary, one block joins its first `h` and last `8 − h`
   rows. The interior blocks start on aligned addresses. Each row keeps

@@ -11,8 +11,20 @@ fn verify_schur_invariants(a: MatRef<'_, f64>, schur: &RealSchur, tol: f64) {
     let z = schur.z();
     let t = schur.t();
 
+    // Measure the residual independently of checked GEMM. Entries of
+    // Z^T Z off the diagonal can be smaller than the least subnormal.
+    // Keep the exponent through cancellation before rounding for the norm.
+    let product = |left: MatRef<'_, f64>, right: MatRef<'_, f64>| {
+        Mat::from_fn(n, n, |i, j| {
+            let (m, e) = linearspan_core::exact::scaled_triple_sum(
+                (0..n).map(|k| [left[(i, k)], right[(k, j)], 1.]),
+            )
+            .unwrap();
+            linearspan_core::norm::scale_by_pow2_exp(m, e)
+        })
+    };
     // 1. Orthogonality ||Z^T Z - I||_F <= tol.
-    let ztz = gemm(z.transpose(), z, Par::Seq).unwrap();
+    let ztz = product(z.transpose(), z);
     let mut ortho_diff = ztz;
     for i in 0..n {
         ortho_diff[(i, i)] -= 1.0;
@@ -45,8 +57,8 @@ fn verify_schur_invariants(a: MatRef<'_, f64>, schur: &RealSchur, tol: f64) {
     }
 
     // 3. Backward reconstruction ||A - Z T Z^T||_F / ||A||_F <= tol.
-    let zt = gemm(z, t, Par::Seq).unwrap();
-    let ztzt = gemm(zt.as_ref(), z.transpose(), Par::Seq).unwrap();
+    let zt = product(z, t);
+    let ztzt = product(zt.as_ref(), z.transpose());
     let diff = Mat::from_fn(n, n, |r, c| a[(r, c)] - ztzt[(r, c)]);
     let a_norm = frobenius_norm(a).unwrap();
     let rel_err = if a_norm > 0.0 {

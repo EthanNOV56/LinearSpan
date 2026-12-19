@@ -131,9 +131,9 @@ pub use linearspan_sparse as sparse;
 
 pub use linearspan_core::{
     AlignedVec, Col, ColMut, ColRef, Complex64, CsrStorage, Error, ExactAccumulator, Execution,
-    Float, Layout, Mat, MatMut, MatRef, Par, ParallelExecutor, Result, SeqExecutor, Workspace,
-    WorkspaceFrame, WorkspaceScalar, Zeroable, dd_add_with_err, exact_pow2_scale, frobenius_norm,
-    l2_norm, neumaier_sum, two_prod, two_sum,
+    Float, Layout, Mat, MatMut, MatRef, NeumaierSum, Par, ParallelExecutor, Result, SeqExecutor,
+    Workspace, WorkspaceFrame, WorkspaceScalar, Zeroable, dd_add_with_err, exact_pow2_scale,
+    frobenius_norm, l2_norm, neumaier_sum, two_prod, two_sum,
 };
 
 #[cfg(feature = "dense")]

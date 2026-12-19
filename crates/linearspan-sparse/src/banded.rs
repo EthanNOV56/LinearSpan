@@ -2,7 +2,7 @@
 //! and Takahashi (1973) exact `O(n b^2)` banded inverse trace `tr(A^{-1} B)`.
 
 use linearspan_blas::blas1::with_fma;
-use linearspan_core::minor::{CertifiedColumn, PivotProbe};
+use linearspan_core::minor::{CertifiedColumn, MAX_ORDER, PROBE_LIMIT, PivotProbe};
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result, Workspace, two_sum};
 
@@ -467,6 +467,77 @@ impl BandedCholesky {
         Ok(())
     }
 
+    /// Solve with up to four iterative corrections for StatOxide's HP filter.
+    ///
+    /// Supply the original matrix used by [`Self::factor`], in compact or
+    /// padded form. The factor retains no copy for a value-by-value check.
+    /// Each correction solves `A d = b - A x` with the stored factor. The
+    /// residual includes both product and addition errors, with an exact
+    /// fallback for wide exponents. Stop at zero residual or when the
+    /// correction is within one machine epsilon of the updated solution
+    /// in infinity norm. This is a normwise test, not a componentwise bound.
+    ///
+    /// Time is O(n (bandwidth + 1)) per step. After warming `ws` with
+    /// `Workspace::bytes_for::<f64>(2 * n)?` bytes, successful calls allocate
+    /// nothing. Use [`Self::solve_into`] to skip refinement.
+    ///
+    /// # Errors
+    ///
+    /// Returns shape, input and range errors as in [`Self::factor`] and
+    /// [`Self::solve_into`], [`Error::AllocationFailed`] for insufficient
+    /// scratch, [`Error::NumericalInstability`] for an out-of-range residual
+    /// or update, and [`Error::ConvergenceFailure`] if corrections persist.
+    pub fn solve_refined_into(
+        &self,
+        lower_bands: &[&[f64]],
+        b: &[f64],
+        out: &mut [f64],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let (_, width, narrow) = validate_lower_bands(lower_bands, Some(self.n), "lower_bands")?;
+        if width != self.bandwidth {
+            return Err(Error::DimensionMismatch {
+                context: "banded refinement bandwidth".to_owned(),
+                expected: self.bandwidth,
+                actual: width,
+            });
+        }
+        let len = self.n.checked_mul(2).ok_or_else(|| Error::InvalidInput {
+            detail: "banded refinement workspace length overflows usize".to_owned(),
+        })?;
+        let (scratch, _) = ws.try_alloc::<f64>(len)?;
+        let (residual, delta) = scratch.split_at_mut(self.n);
+        self.solve_into(b, out)?;
+        let narrow = narrow && !needs_scaling(b);
+        const STEPS: usize = 4;
+        for _ in 0..STEPS {
+            band_residual(lower_bands, b, out, narrow && !needs_scaling(out), residual)?;
+            if residual.iter().all(|&v| v == 0.) {
+                return Ok(());
+            }
+            self.solve_into(residual, delta)?;
+            let (mut step, mut size) = (0.0_f64, 0.0_f64);
+            for (x, &d) in out.iter_mut().zip(delta.iter()) {
+                *x += d;
+                if !x.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "banded refinement update overflowed".to_owned(),
+                    });
+                }
+                step = step.max(d.abs());
+                size = size.max(x.abs());
+            }
+            if step <= f64::EPSILON * size {
+                return Ok(());
+            }
+        }
+        Err(Error::ConvergenceFailure {
+            algorithm: "banded Cholesky iterative refinement".to_owned(),
+            iterations: STEPS,
+            detail: "correction still exceeds the rounding tolerance".to_owned(),
+        })
+    }
+
     /// Solve `A x = b`, returning a newly allocated `Vec<f64>`.
     ///
     /// # Errors
@@ -491,6 +562,45 @@ impl BandedCholesky {
         }
         2.0 * (sum + comp) + self.scale.log_det_correction()
     }
+}
+
+// In the narrow window every product has low bit >= -904 and magnitude
+// < 2^802. Even 2^64 terms leave headroom for error-free TwoProd and
+// TwoSum. Accumulate their tails separately so cancellation of the high
+// parts does not erase the residual. Otherwise round the full row once.
+fn band_residual(
+    bands: &[&[f64]],
+    b: &[f64],
+    x: &[f64],
+    narrow: bool,
+    residual: &mut [f64],
+) -> Result<()> {
+    use linearspan_core::{exact::sum_triple_products, two_prod};
+    with_fma(
+        #[inline(always)]
+        || {
+            let width = bands.len() - 1;
+            for (i, r) in residual.iter_mut().enumerate() {
+                let start = i.saturating_sub(width);
+                let end = i + bands.len().min(x.len() - i);
+                let terms = (start..end).map(|j| (-bands[i.abs_diff(j)][i.min(j)], x[j]));
+                *r = if narrow {
+                    let (mut hi, mut lo) = (b[i], 0.);
+                    for (a, v) in terms {
+                        let (p, e) = two_prod(a, v);
+                        let (sum, tail) = two_sum(hi, p);
+                        hi = sum;
+                        lo += tail + e;
+                    }
+                    hi + lo
+                } else {
+                    let rhs = std::iter::once([b[i], 1., 1.]);
+                    sum_triple_products(rhs.chain(terms.map(|(a, v)| [a, v, 1.])))?
+                };
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Solve a symmetric positive definite banded linear system `A x = b` in `O(n b^2)` time
@@ -700,6 +810,23 @@ fn in_window(x: f64) -> bool {
     (x.to_bits() >> 52).wrapping_sub(1023 - 128) < 256
 }
 
+// The register kernel has a nonzero first subdiagonal throughout this
+// prefix. Its leading block is connected, so the full inverse row used
+// by PivotProbe::verify can be computed directly without graph discovery.
+// For L^T z = e_j each row has at most two terms above the diagonal.
+// Preserve the same order and factor of two as the general probe.
+#[cold]
+fn penta_inverse_bound(diag: &[f64], columns: &[f64], root: f64) -> f64 {
+    let (mut z1, mut z2) = (root.recip(), 0.);
+    let mut bound = z1 * diag[columns.len() / 3].sqrt();
+    for (&[d, u, v], &original) in columns.as_chunks::<3>().0.iter().zip(diag).rev() {
+        let z = (-v).mul_add(z2, (-u).mul_add(z1, 0.)) / d;
+        bound += z.abs() * original.sqrt();
+        (z1, z2) = (z, z1);
+    }
+    2. * bound
+}
+
 // Leading 3x3 Schur front has rows [s,t,r], [t,a,b], [r,b,c].
 // Advance it with the outer product of (t,r) divided by s. The next
 // column needs only 1/s, so sqrt(s) leaves the elimination recurrence.
@@ -768,11 +895,22 @@ fn factor_penta(
                 if probe.multipliers().0.abs() > MAX_GROWTH {
                     return Ok(false);
                 }
-                if probe.suspect() && verify_pivot(&mut probe, j, root, get, 3, columns)?.is_some()
-                {
-                    return Ok(false);
+                let (p, mut q) = probe.multipliers();
+                if probe.suspect() {
+                    let bound = if j < MAX_ORDER && p.is_finite() {
+                        penta_inverse_bound(diagonal, columns, root)
+                    } else {
+                        f64::INFINITY
+                    };
+                    if bound < PROBE_LIMIT {
+                        q = bound;
+                    } else {
+                        if verify_pivot(&mut probe, j, root, get, 3, columns)?.is_some() {
+                            return Ok(false);
+                        }
+                        q = probe.multipliers().1;
+                    }
                 }
-                let (p, q) = probe.multipliers();
                 signed = far_signed + u * p;
                 absolute = far_absolute + u.abs() * q;
                 far_signed = v * p;
@@ -1019,6 +1157,114 @@ mod tests {
             }
         }
         y
+    }
+
+    #[test]
+    fn refined_hp_matches_high_precision_samples_and_ignores_padding() {
+        let n = 250;
+        let (diag, mut near, mut far) = hp_filter_bands(n, 14400.);
+        let bands: &[&[f64]] = &[&diag, &near, &far];
+        let factor = BandedCholesky::factor(bands).unwrap();
+        let y: Vec<_> = (0..n).map(|i| 10. + (i as f64 / 8.).sin()).collect();
+        let mut x = vec![0.; n];
+        let mut ws = Workspace::new();
+        factor
+            .solve_refined_into(bands, &y, &mut x, &mut ws)
+            .unwrap();
+        // Gaussian elimination at 85 decimal digits on I + 14400 D2^T D2
+        // with the binary64 RHS, sampling both ends and the probe boundary.
+        for (i, reference) in [
+            (0, 10.753167209585548),
+            (1, 10.73226676187535),
+            (20, 10.190065481964043),
+            (49, 9.933224073909953),
+            (63, 10.214078743967859),
+            (64, 10.212888720657721),
+            (124, 10.045870851075472),
+            (168, 10.182869174548891),
+            (212, 10.281407744861644),
+            (248, 9.12537574004659),
+            (249, 9.08957504514831),
+        ] {
+            assert!((x[i] - reference).abs() < 1e-13, "row {i}");
+        }
+        near.push(f64::NAN);
+        far.extend([f64::INFINITY, f64::NEG_INFINITY]);
+        let padded: &[&[f64]] = &[&diag, &near, &far];
+        let mut other = vec![f64::NAN; n];
+        factor
+            .solve_refined_into(padded, &y, &mut other, &mut ws)
+            .unwrap();
+        assert_eq!(x, other);
+        factor
+            .solve_refined_into(padded, &[10.; 250], &mut other, &mut ws)
+            .unwrap();
+        assert_eq!(other, [10.; 250]);
+    }
+
+    #[test]
+    fn penta_inverse_bound_agrees_with_the_full_triangular_probe() {
+        use linearspan_core::minor::{MAX_ORDER, PROBE_LIMIT, PivotProbe};
+        let (diag, near, far) = hp_filter_bands(MAX_ORDER, 1600.);
+        let bands: &[&[f64]] = &[&diag, &near, &far];
+        let factor = BandedCholesky::factor(bands).unwrap();
+        assert!(factor.penta);
+        for j in [0, 1, 2, 15, MAX_ORDER - 1] {
+            let root = factor.factor_entry(j, j);
+            let mut probe = PivotProbe::from_sums(0., PROBE_LIMIT * root, j);
+            probe.finish(diag[j], root);
+            assert!(probe.suspect());
+            let get = |i: usize, k: usize| bands.get(i - k).map_or(0., |b| b[k]);
+            assert!(
+                super::verify_pivot(&mut probe, j, root, get, 3, &factor.l_data)
+                    .unwrap()
+                    .is_none()
+            );
+            let actual = super::penta_inverse_bound(&diag, &factor.l_data[..3 * j], root);
+            assert_eq!(actual.to_bits(), probe.multipliers().1.to_bits());
+        }
+    }
+
+    #[test]
+    fn refinement_validates_the_original_bands_and_rejects_nonconvergence() {
+        let d = [4., 4.];
+        let bands: &[&[f64]] = &[&d, &[-1.]];
+        let factor = BandedCholesky::factor(bands).unwrap();
+        let mut ws = Workspace::new();
+        let mut out = [7.; 2];
+        for bad in [&[&d[..]][..], &[&d[..], &[][..]][..]] {
+            assert!(matches!(
+                factor.solve_refined_into(bad, &d, &mut out, &mut ws),
+                Err(Error::DimensionMismatch { .. })
+            ));
+        }
+        assert!(matches!(
+            factor.solve_refined_into(&[&d, &[f64::NAN]], &d, &mut out, &mut ws),
+            Err(Error::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            factor.solve_refined_into(bands, &[1.], &mut out, &mut ws),
+            Err(Error::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            factor.solve_refined_into(bands, &[1., f64::INFINITY], &mut out, &mut ws),
+            Err(Error::NonFiniteInput { .. })
+        ));
+        assert_eq!(out, [7.; 2]);
+        // A factor for I cannot contract corrections for 3I.
+        let unit = BandedCholesky::factor(&[&[1.; 2]]).unwrap();
+        assert!(matches!(
+            unit.solve_refined_into(&[&[3.; 2]], &d, &mut out, &mut ws),
+            Err(Error::ConvergenceFailure { .. })
+        ));
+        for scale in [2.0_f64.powi(800), 2.0_f64.powi(-800)] {
+            let diag = [scale; 2];
+            let scaled = BandedCholesky::factor(&[&diag]).unwrap();
+            scaled
+                .solve_refined_into(&[&diag], &diag, &mut out, &mut ws)
+                .unwrap();
+            assert_eq!(out, [1.; 2]);
+        }
     }
 
     #[test]

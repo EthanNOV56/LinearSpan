@@ -506,6 +506,7 @@ pub struct Lu {
     lu: Mat<f64>,
     row_perm_fwd: Vec<usize>,
     parity_sign: f64,
+    log_det: std::sync::OnceLock<(f64, f64)>,
 }
 
 impl Lu {
@@ -568,6 +569,7 @@ impl Lu {
                                 lu: trial,
                                 row_perm_fwd,
                                 parity_sign: sign,
+                                log_det: Default::default(),
                             });
                         }
                         // Re-run a disputed pivot or a non-finite update in
@@ -600,6 +602,7 @@ impl Lu {
                 lu,
                 row_perm_fwd,
                 parity_sign,
+                log_det: Default::default(),
             })
         };
         if n >= 4 * LU_NB {
@@ -879,19 +882,23 @@ impl Lu {
     /// `(sign, ln |det(A)|)`, matching `numpy.linalg.slogdet`.
     ///
     /// `sign` is `+1.0` or `-1.0`, and `log_abs` is $\sum_{i=0}^{n-1} \ln |U_{ii}|$ accumulated
-    /// with the 2176-bit [`ExactAccumulator`].
+    /// with the 2176-bit [`ExactAccumulator`]. The first read takes O(n)
+    /// time and no heap allocation. Concurrent readers share that result.
+    /// Subsequent reads take constant time.
     #[must_use]
     pub fn log_abs_det(&self) -> (f64, f64) {
-        let mut sign = self.parity_sign;
-        let mut acc = ExactAccumulator::new();
-        for i in 0..self.dim() {
-            let d = self.lu[(i, i)];
-            if d < 0.0 {
-                sign = -sign;
+        *self.log_det.get_or_init(|| {
+            let mut sign = self.parity_sign;
+            let mut acc = ExactAccumulator::new();
+            for i in 0..self.dim() {
+                let d = self.lu[(i, i)];
+                if d < 0.0 {
+                    sign = -sign;
+                }
+                acc.add(d.abs().ln());
             }
-            acc.add(d.abs().ln());
-        }
-        (sign, acc.finalize())
+            (sign, acc.finalize())
+        })
     }
 }
 

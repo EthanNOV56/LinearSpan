@@ -2,6 +2,7 @@
 //! zero-copy `gram_xtwx`, all-direction blocked `trsm`, `symmetrize_in_place`, and exact
 //! compensated `trace`).
 
+use crate::products::{ordinary, ordinary_matrix};
 use linearspan_core::{
     Error, Execution, MatMut, MatRef, Result, Workspace, WorkspaceFrame,
     validate_finite_slice_named,
@@ -131,7 +132,7 @@ fn clean_factors(
                 };
                 lo == hi
                     || x.subcols(lo, hi - lo)
-                        .is_ok_and(|v| crate::simd::scan_fast_path::<false>(v, false))
+                        .is_ok_and(|v| crate::simd::scan_fast_path::<true>(v, false))
             };
             if !part(a) || !part(b) {
                 clean.store(false, Ordering::Relaxed);
@@ -202,33 +203,157 @@ fn checked_gemm<'c>(
         }
         c
     };
-    if alpha != 0.0 && a.ncols() != 0 {
-        let validate = || {
-            validate_active("a", a)?;
-            validate_active("b", b)
-        };
-        #[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon"))]
-        if beta == 0.0 {
-            let count = scan_workers(a, b, par);
-            if count > 1 {
-                // One pool entry covers validation, packing and all KC
-                // updates. An existing batch keeps its original budget.
-                return par.with_batch(|batch| {
-                    batch.run(|_| {
-                        if !clean_factors(a, b, par, count) {
-                            validate()?;
-                        }
-                        dispatch(c)
-                    })
-                });
+    let active = alpha != 0.0 && a.ncols() != 0;
+    if !active && beta == 1. {
+        return validate_active("c", c.as_ref());
+    }
+    let finish = |checked: bool| {
+        if checked {
+            return dispatch(c);
+        }
+        let mut safe = true;
+        if active {
+            safe &= ordinary(alpha);
+            safe &= ordinary_matrix("a", a, false)?;
+            safe &= ordinary_matrix("b", b, false)?;
+        }
+        if beta != 0.0 {
+            safe &= ordinary(beta);
+            safe &= ordinary_matrix("c", c.as_ref(), false)?;
+        }
+        if safe {
+            dispatch(c)
+        } else {
+            exact_gemm(beta, c, alpha, a, b)
+        }
+    };
+    #[cfg(all(feature = "simd", target_arch = "x86_64", feature = "rayon"))]
+    if active && beta == 0.0 && ordinary(alpha) {
+        let count = scan_workers(a, b, par);
+        if count > 1 {
+            // One pool entry covers the scan and all subsequent packing.
+            return par.with_batch(|batch| batch.run(|_| finish(clean_factors(a, b, par, count))));
+        }
+    }
+    finish(false)
+}
+
+// Include beta*C in the same exact reduction. Even an overflowing
+// intermediate panel or an underflowing product can contribute to a
+// representable result. The first pass detects errors without mutating C.
+// Each dot reads only its own old C entry, so a second pass needs no copy.
+#[cold]
+fn exact_gemm(
+    beta: f64,
+    mut c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> Result<()> {
+    let k = if alpha == 0. { 0 } else { a.ncols() };
+    for commit in [false, true] {
+        for j in 0..c.ncols() {
+            for i in 0..c.nrows() {
+                // Scaling a zero preserves the IEEE sign of the product.
+                // An exact reduction would canonicalize it to positive zero.
+                if k == 0 && beta != 0. && c[(i, j)] == 0. {
+                    if commit {
+                        c[(i, j)] *= beta;
+                    }
+                    continue;
+                }
+                let old = (beta != 0.).then(|| [beta, c[(i, j)], 1.]);
+                let terms = (0..k).map(|p| [alpha, a[(i, p)], b[(p, j)]]);
+                let value = linearspan_core::exact::sum_triple_products(terms.chain(old))?;
+                if commit {
+                    c[(i, j)] = value;
+                }
             }
         }
-        validate()?;
     }
-    if beta != 0.0 {
-        validate_active("c", c.as_ref())?;
+    Ok(())
+}
+
+#[inline(always)]
+fn try_gemm_overwrite(
+    beta: f64,
+    c: &mut MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> bool {
+    let n = a.nrows();
+    if n > 3 {
+        return crate::simd::try_overwrite(beta, c, alpha, a, Some(b));
     }
-    dispatch(c)
+    if alpha != 1.
+        || beta != 0.
+        || n == 0
+        || a.ncols() != n
+        || b.shape() != (n, n)
+        || c.shape() != (n, n)
+    {
+        return false;
+    }
+    if n == 1 {
+        let (x, y) = (a[(0, 0)], b[(0, 0)]);
+        let v = x * y;
+        if !v.is_finite() || (v == 0. && x != 0. && y != 0.) {
+            return false;
+        }
+        c[(0, 0)] = v + 0.;
+        return true;
+    }
+    // For row-major output form C^T = B^T A^T in the same depth order.
+    let (out, left, right) = if c.row_stride() == 1 {
+        (
+            c.try_as_col_major_slice_mut(),
+            a.try_as_col_major_slice(),
+            b.try_as_col_major_slice(),
+        )
+    } else {
+        (
+            c.try_as_row_major_slice_mut(),
+            b.try_as_row_major_slice(),
+            a.try_as_row_major_slice(),
+        )
+    };
+    let (Some(out), Some(left), Some(right)) = (out, left, right) else {
+        return false;
+    };
+    if n == 2 {
+        tiny_square::<2>(out, left, right)
+    } else {
+        tiny_square::<3>(out, left, right)
+    }
+}
+
+#[inline(always)]
+fn tiny_square<const N: usize>(out: &mut [f64], a: &[f64], b: &[f64]) -> bool {
+    let (a, b, c) = (
+        &a.as_chunks::<N>().0[..N],
+        &b.as_chunks::<N>().0[..N],
+        &mut out.as_chunks_mut::<N>().0[..N],
+    );
+    crate::blas1::with_fma(
+        #[inline(always)]
+        || {
+            let mut safe = true;
+            for j in 0..N {
+                for i in 0..N {
+                    safe &= ordinary(a[j][i]) & ordinary(b[j][i]);
+                }
+            }
+            if safe {
+                for j in 0..N {
+                    for i in 0..N {
+                        c[j][i] = (0..N).fold(0., |s, p| a[p][i].mul_add(b[j][p], s));
+                    }
+                }
+            }
+            safe
+        },
+    )
 }
 
 /// Compute `C = beta * C + alpha * A * B` as in [`gemm_into`] using a caller-provided
@@ -251,7 +376,7 @@ pub fn gemm_into_with_frame<'exec>(
     frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
     par.into().run(|par| {
-        if crate::simd::try_overwrite(beta, &mut c, alpha, a, Some(b)) {
+        if try_gemm_overwrite(beta, &mut c, alpha, a, b) {
             return Ok(());
         }
         checked_gemm(beta, c, alpha, a, b, par, |c| {
@@ -265,6 +390,114 @@ mod tests {
     use linearspan_core::{Error, Mat, MatRef, Par, Workspace};
 
     use super::{gemm_into, gemm_into_with_frame, gemm_workspace_bytes};
+
+    #[test]
+    fn inactive_gemm_preserves_zero_signs_next_to_extreme_entries() {
+        let a = Mat::from_fn(2, 1, |_, _| f64::NAN);
+        let b = Mat::from_fn(1, 1, |_, _| f64::NAN);
+        let mut c = Mat::from_fn(2, 1, |i, _| [f64::MAX, -0.][i]);
+        let mut ws = Workspace::new();
+        for beta in [1., 0.5, -1.] {
+            let expected = [beta * c[(0, 0)], beta * c[(1, 0)]];
+            gemm_into(
+                beta,
+                c.as_mut(),
+                0.,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            for i in 0..2 {
+                assert_eq!(c[(i, 0)].to_bits(), expected[i].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn compact_squares_match_ordered_fma_and_validate_before_writes() {
+        for n in [1, 2, 3, 4, 8] {
+            let mut ws = Workspace::new();
+            let mut a = Mat::from_fn(n, n, |i, j| ((3 * i + 7 * j) as f64 - 1.) / 13.);
+            let mut b = Mat::from_fn(n, n, |i, j| ((11 * i + j) as f64 - 3.) / 7.);
+            let mut out = Mat::from_fn(n, n, |_, _| f64::NAN);
+            for row in [false, true] {
+                let (x, y, c) = if row {
+                    (
+                        b.as_ref().transpose(),
+                        a.as_ref().transpose(),
+                        out.as_mut().transpose_mut(),
+                    )
+                } else {
+                    (a.as_ref(), b.as_ref(), out.as_mut())
+                };
+                gemm_into(0., c, 1., x, y, Par::Seq, &mut ws).unwrap();
+                for j in 0..n {
+                    for i in 0..n {
+                        let want = (0..n).fold(0., |s, p| a[(i, p)].mul_add(b[(p, j)], s));
+                        assert_eq!(out[(i, j)].to_bits(), want.to_bits());
+                    }
+                }
+            }
+            let before = out.clone();
+            a[(n - 1, n - 1)] = f64::MAX;
+            b[(n - 1, n - 1)] = 2.;
+            assert!(matches!(
+                gemm_into(
+                    0.,
+                    out.as_mut(),
+                    1.,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws
+                ),
+                Err(Error::NumericalInstability { .. })
+            ));
+            assert_eq!(out, before);
+            b[(n - 1, n - 1)] = f64::NAN;
+            assert!(
+                matches!(gemm_into(0.,out.as_mut(),1.,a.as_ref(), b.as_ref(),Par::Seq,&mut ws),
+                Err(Error::NonFiniteInput{index,..}) if index==n*n-1)
+            );
+            let bad = b.as_ref().subcols(0, n - 1).unwrap();
+            assert!(matches!(
+                gemm_into(0., out.as_mut(), 1., a.as_ref(), bad, Par::Seq, &mut ws),
+                Err(Error::DimensionMismatch { .. })
+            ));
+            assert_eq!(out, before);
+        }
+    }
+
+    #[test]
+    fn gemm_exact_recovery_includes_coefficients_and_padding() {
+        let mut ws = Workspace::new();
+        let u = f64::from_bits(1);
+        let a = MatRef::from_col_major_slice(&[f64::MAX], 1, 1).unwrap();
+        let b = MatRef::from_col_major_slice(&[2.], 1, 1).unwrap();
+        let mut c = Mat::from_fn(1, 1, |_, _| f64::MAX);
+        gemm_into_with_frame(-2., c.as_mut(), 1., a, b, Par::Seq, ws.scope()).unwrap();
+        assert_eq!(c[(0, 0)].to_bits(), 0);
+        gemm_into(0., c.as_mut(), 0.5, a, b, Par::Seq, &mut ws).unwrap();
+        assert_eq!(c[(0, 0)], f64::MAX);
+        let unused = MatRef::from_col_major_slice(&[f64::NAN], 1, 1).unwrap();
+        assert!(matches!(
+            gemm_into(2., c.as_mut(), 0., unused, unused, Par::Seq, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(c[(0, 0)], f64::MAX);
+        let tiny = [u, f64::NAN, u];
+        let x = MatRef::from_strided_slice(&tiny, 1, 2, 1, 2).unwrap();
+        let y = MatRef::from_col_major_slice(&[0.5, 0.5], 2, 1).unwrap();
+        gemm_into(0., c.as_mut(), 1., x, y, Par::Threads(2), &mut ws).unwrap();
+        assert_eq!(c[(0, 0)], u);
+        assert!(matches!(
+            gemm_into(0., c.as_mut(), 0.5, x, y, Par::Seq, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(c[(0, 0)], u);
+    }
 
     #[test]
     fn checked_products_validate_active_operands_before_writing() {

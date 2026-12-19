@@ -783,6 +783,91 @@ fn has_any_bit_below(mag: &[u64], limit: usize) -> bool {
     b > 0 && (mag[w] & ((1_u64 << b) - 1)) != 0
 }
 
+/// Allocation-free first pass for interleaved groups in StatOxide covariance estimates.
+///
+/// Keep one state per group, preserving input order. Keep access to the terms
+/// until [`finish`](Self::finish) succeeds. Only groups returning `None`
+/// need replay through [`ExactAccumulator`]. The slice helper [`neumaier_sum`]
+/// uses this same decision and performs its own replay.
+///
+/// ```
+/// use linearspan_core::{ExactAccumulator, NeumaierSum};
+/// let terms = [1e100, 1., -1e100];
+/// let mut state = NeumaierSum::new();
+/// for x in terms { state.add(x)?; }
+/// let total = match state.finish() {
+///     Some(value) => value,
+///     None => {
+///         let mut exact = ExactAccumulator::new();
+///         exact.add_slice(&terms)?;
+///         exact.try_finalize()?
+///     }
+/// };
+/// assert_eq!(total, 1.);
+/// # Ok::<(), linearspan_core::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NeumaierSum {
+    sum: f64,
+    comp: f64,
+    abs_sum: f64,
+    count: usize,
+}
+
+impl NeumaierSum {
+    /// Start an empty group with total zero.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            sum: 0.,
+            comp: 0.,
+            abs_sum: 0.,
+            count: 0,
+        }
+    }
+
+    /// Discard all previous terms and any pending replay request.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Append one term in constant time. Arithmetic overflow requests
+    /// replay at finish, so later finite terms can still cancel it.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-finite term at its zero-based group index or a count
+    /// exceeding `usize::MAX`, leaving the previous state unchanged.
+    #[inline]
+    pub fn add(&mut self, x: f64) -> Result<()> {
+        if !x.is_finite() {
+            return Err(Error::NonFiniteInput {
+                name: "values".to_owned(),
+                index: self.count,
+            });
+        }
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidInput {
+                detail: "compensated sum term count overflows usize".to_owned(),
+            })?;
+        self.abs_sum += x.abs();
+        neumaier_add(&mut self.sum, &mut self.comp, x);
+        Ok(())
+    }
+
+    /// Return the finite fast total or `None` to replay **all** terms of
+    /// this group through [`ExactAccumulator`]. Takes constant time and
+    /// leaves the state intact.
+    #[inline]
+    #[must_use]
+    pub fn finish(&self) -> Option<f64> {
+        let total = self.sum + self.comp;
+        (!needs_exact_resum(total, self.abs_sum, self.count)).then_some(total)
+    }
+}
+
 /// Deterministically sum a finite `f64` slice using a fast Neumaier pass with automatic
 /// fallback to the exact 2176-bit [`ExactAccumulator`] under catastrophic cancellation or
 /// intermediate overflow.
@@ -793,21 +878,11 @@ fn has_any_bit_below(mag: &[u64], limit: usize) -> bool {
 /// earliest offending index), or [`Error::NumericalInstability`] if the exact sum overflows
 /// `f64::MAX`.
 pub fn neumaier_sum(values: &[f64]) -> Result<f64> {
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    let mut abs_sum = 0.0_f64;
-    for (index, &x) in values.iter().enumerate() {
-        if !x.is_finite() {
-            return Err(Error::NonFiniteInput {
-                name: "values".to_owned(),
-                index,
-            });
-        }
-        abs_sum += x.abs();
-        neumaier_add(&mut sum, &mut comp, x);
+    let mut state = NeumaierSum::new();
+    for &x in values {
+        state.add(x)?;
     }
-    let total = sum + comp;
-    if !needs_exact_resum(total, abs_sum, values.len()) {
+    if let Some(total) = state.finish() {
         return Ok(total);
     }
 

@@ -25,6 +25,10 @@
 - During a single-worker trial with predicted rows, a group of columns may wait until it is needed. Apply previous panels in increasing order and preserve the original solve and update order for each entry. Ordinary partial pivoting updates the whole trailing matrix before replaying the next swaps.
 - Once a column slab is updated, its owner may start the next panel. Record global pivot indices and replay swaps outside the panel only after all current updates succeed. Any current update error takes precedence over a later panel error.
 - Blocked LU uses partial row pivoting (`trsm` + `gemm`), the singularity threshold $\min |U_{ii}| \le n \varepsilon_{\text{mach}} \max |U_{ii}|$, exact permutation cycle parity and optional power-of-two row and column equilibration (`EquilibratedLu`).
+- The first `Lu::log_abs_det` call combines permutation parity, pivot
+  signs and the exact sum of the rounded pivot logarithms. Concurrent
+  and subsequent reads share the immutable result. Factorization alone
+  evaluates no logarithms.
 - **Operations:** `factor`, `factor_with_par`, `factor_in_place`, `solve`, `solve_mat`, `solve_into`, `inverse`, `det`, `log_abs_det` (`(sign, log_abs)` matching `numpy.linalg.slogdet`).
 - **Callers:** 10 `so-*` crates, `solve_discrete_sylvester` fallback, `woodbury_update`, `so-tsa`, `so-panel`.
 
@@ -101,6 +105,12 @@ a nonzero right-hand side whose whole solution rounds to zero returns
 
 ### 1.7 Matrix Equations & Products (`matrix_eq.rs`)
 - `kronecker(a, b)` ($A \otimes B$) and `khatri_rao(a, b)` ($A \odot B$)
+  check the smallest nonzero and largest magnitudes of paired factors
+  before writing. Khatri–Rao pairs entries only within matching columns.
+  Reject products rounding to infinity or nonzero products rounding to zero.
+- Smith doubling allows decaying internal powers to round to zero. An
+  overflowing iteration triggers the Sylvester fallback or a Lyapunov
+  convergence error.
 - `solve_discrete_lyapunov(a, q)` ($X = A X A^\top + Q$, Smith quadratic doubling, reusable output and scratch via `solve_discrete_lyapunov_into`, bitwise-symmetrized for symmetric $Q$)
 - `solve_discrete_sylvester(a, b, c)` ($X - A X B = C$, norm-balanced Smith doubling with Kronecker LU fallback for $mn \le 512$)
 - `woodbury_update(a_inv, u, c_inv, v)` ($(A + U C V)^{-1}$)
