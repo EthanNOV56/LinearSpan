@@ -16,12 +16,14 @@ won 91 of those pairs outright. The [roadmap](../roadmap.md#after-010)
 identifies every remaining timing miss and invalid comparison across
 all 271 pairs.
 
-To check the results without rerunning the benchmarks, download
-`linearspan-0.1.0-measurements.tar.gz` from the
-[0.1.0 release](https://github.com/EthanNOV56/LinearSpan/releases/tag/v0.1.0).
-It contains the raw samples, validation logs, benchmark lockfile and
-commands for the comparison tool. The archive's SHA-256 is
-`8fd15565ef4afbfb64ec15a78cdc7941c3321bee2e6c826e9953a6cead9360b5`.
+The [0.1.0 release](https://github.com/EthanNOV56/LinearSpan/releases/tag/v0.1.0)
+publishes summary results. The original samples, diagnostic logs and
+benchmark lockfile remain local. To collect your own samples, run the
+[main and small suites](#reproducing-the-current-suite) and the
+[ecosystem suites](#comparing-all-scheduled-rivals), then
+[check the timing limit](#checking-the-010-timing-limit).
+Fresh runs can resolve different transitive dependencies and give
+different timings.
 
 LinearSpan wins a pair when both outputs validate and its median time
 is strictly lower in every run. It wins a workload when it wins every
@@ -511,10 +513,8 @@ libraries. For example, the single-thread symmetric eigenproblem at order
 512 includes faer, nalgebra, NumPy, SciPy EVR and EVD, ndarray-linalg
 and Eigen. A win against one driver does not imply a win against another.
 
-From a new checkout, start with the benchmark lockfile from the
-measurement archive or run `cargo generate-lockfile`. The latter
-may select different transitive dependency versions. Build the C++
-worker first, then keep the same LAPACK-enabled Rust
+Keep the same `Cargo.lock` across all suites. Build the C++ worker
+first, then keep the same LAPACK-enabled Rust
 executable for all four suites. Use a fresh directory for each series.
 The example uses Bash and Linux CPU affinity. Choose an available
 core for single-thread comparisons and a four-core mask for the other
@@ -523,6 +523,7 @@ suites in a separate directory without `--single-cpu 2`.
 
 ```bash
 export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+[ -f Cargo.lock ] || cargo generate-lockfile
 just bench-eigen --smoke
 cargo build --release --locked -p linearspan-bench --features ndarray-linalg
 out=$(mktemp -d target/rivals.XXXXXX)
@@ -600,6 +601,7 @@ with their shared release executable separately.
 
 ```sh
 export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+[ -f Cargo.lock ] || cargo generate-lockfile
 cargo build --release --locked -p linearspan-bench
 bin=target/release/linearspan-bench
 "$bin" --oracles
