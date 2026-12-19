@@ -1,28 +1,50 @@
 <h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/dark/logo.svg">
-    <img src="assets/brand/light/logo.svg" width="460" alt="LinearSpan">
-  </picture>
+  <a href="https://linearspan.ethannov56.dev/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/dark/signature.svg">
+      <img src="assets/brand/light/signature.svg" width="500" alt="LinearSpan — A basis you can count on.">
+    </picture>
+  </a>
 </h1>
 
-<p align="center"><em>A basis you can count on.</em></p>
+<p align="center">
+  <strong>Dense, sparse and banded linear algebra in pure Rust.</strong><br>
+  Borrow your data, factor a matrix once and reuse it across solves.
+</p>
 
-LinearSpan is a pure Rust linear algebra library for dense, sparse and banded
-systems. Borrow row-major or column-major buffers, multiply matrices and solve
-systems through the `linearspan` crate. Requires Rust 1.88 or later.
+<p align="center">
+  <a href="https://crates.io/crates/linearspan"><img alt="crates.io version" src="https://img.shields.io/crates/v/linearspan?color=253DFA"></a>
+  <a href="https://docs.rs/linearspan/"><img alt="docs.rs build" src="https://img.shields.io/docsrs/linearspan?label=docs.rs"></a>
+  <a href="Cargo.toml"><img alt="Requires Rust 1.88 or later" src="https://img.shields.io/badge/Rust-1.88%2B-46506A"></a>
+</p>
 
-[User guide](docs/user-guide/README.md) · [Documentation](docs/README.md) · [Developer guide](docs/developer/README.md)
+<p align="center">
+  <a href="https://linearspan.ethannov56.dev/">Website</a> ·
+  <a href="#install">Install</a> ·
+  <a href="docs/user-guide/README.md">User guide</a> ·
+  <a href="https://docs.rs/linearspan/">API reference</a> ·
+  <a href="docs/developer/verification/benchmarks.md">Benchmarks</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-[crates.io](https://crates.io/crates/linearspan) · [API reference](https://docs.rs/linearspan/0.1.0/linearspan/) · [Changelog](CHANGELOG.md)
+## Install
 
-## Solve a linear system
+```sh
+cargo add linearspan@0.1
+```
 
-Add LinearSpan to your application's `Cargo.toml`.
+LinearSpan requires Rust 1.88 or later. The [default features](#cargo-features)
+include dense and sparse solvers and SIMD kernels. You need no third-party
+crates or native BLAS libraries.
+
+To edit `Cargo.toml` directly, add LinearSpan under `[dependencies]`.
 
 ```toml
 [dependencies]
 linearspan = "0.1"
 ```
+
+## Solve a linear system
 
 For a symmetric positive definite (SPD) matrix, use Cholesky. This example solves
 `4x + 2y = 6` and `2x + 3y = 5`. Keep the factor to solve for new right-hand sides.
@@ -62,12 +84,6 @@ fn main() -> Result<()> {
 
 ## Choose an API
 
-The examples in individual crates use direct dependencies. With the
-single `linearspan` dependency above, use `linearspan::core`,
-`linearspan::blas`, `linearspan::dense` and `linearspan::sparse`
-where those examples use `linearspan_core`, `linearspan_blas`,
-`linearspan_dense` and `linearspan_sparse`.
-
 | Task | Start with |
 | --- | --- |
 | Multiply dense matrices | `blas::gemm` for an owned result or `blas::gemm_into` for reusable output and scratch |
@@ -80,6 +96,12 @@ where those examples use `linearspan_core`, `linearspan_blas`,
 | Solve a sparse SPD system | [Lower CSC for `SparseCholesky` or full CSC for `solve_spd_cg_into`](docs/user-guide/storage.md#sparse-inputs) |
 | Solve an SPD system stored by diagonals | `BandedCholesky` |
 
+The examples in individual crates use direct dependencies. With the
+single `linearspan` dependency above, use `linearspan::core`,
+`linearspan::blas`, `linearspan::dense` and `linearspan::sparse`
+where those examples use `linearspan_core`, `linearspan_blas`,
+`linearspan_dense` and `linearspan_sparse`.
+
 Dense products and solvers use `f64`. For `f32` data, `blas::dot_f32`
 returns `f64` and `blas::widen_f32_to_f64` converts a slice. Dense storage
 and CSR/CSC views accept either precision. Sparse products can read `f32`
@@ -88,10 +110,10 @@ CSR accepts a nonzero first row pointer. CSC column pointers start at zero.
 
 ## Cargo features
 
-The defaults are `dense`, `sparse` and `simd`. They require no third-party crates
-or native BLAS libraries. With `default-features = false`, core types and scalar
-BLAS remain available. Add `features = ["dense", "sparse"]` to keep both solver
-families with scalar BLAS. Ensure other dependencies do not enable `simd`.
+The defaults are `dense`, `sparse` and `simd`. With `default-features = false`,
+core types and scalar BLAS remain available. Add `features = ["dense", "sparse"]`
+to keep both solver families with scalar BLAS. Ensure other dependencies do
+not enable `simd`.
 
 | Feature | What it enables |
 | --- | --- |
