@@ -185,18 +185,68 @@ class ScheduleTests(unittest.TestCase):
                 log[-1][1] += 1
                 return log[-1][1]
 
-            yield SimpleNamespace(sample=sample, version="1.0")
+            yield SimpleNamespace(sample=sample, version="1.0", pid=42)
             live.pop()
 
         args = SimpleNamespace(binary=None, profile=False, smoke=False)
+        diagnostics = {}
         with patch.object(run, "worker", worker), patch.object(
-                run, "inspect", side_effect=["broken", 2e-17, 3e-18, 4e-17]):
-            a, b, errors, _, _, warmups = run.measure(args, case, "faer", None, None, None)
+                run, "inspect", side_effect=["broken", 2e-17, 3e-18, 4e-17]), patch.object(
+                run, "block_snapshot") as probe:
+            a, b, errors, _, _, warmups = run.measure(
+                args, case, "faer", None, None, None, diagnostics=diagnostics)
+            probe.assert_not_called()
+            self.assertEqual(diagnostics, {})
         self.assertEqual(log, [[("linearspan", "faer")[i], k+1]
                                for i, k in run.blocks(case.samples)])
         self.assertEqual(a, b)
         self.assertEqual((len(a), warmups, min(a)), (case.samples, 2, 2))
         self.assertEqual(errors, ["broken", 2e-17])
+
+        boundaries = []
+
+        def snapshot(pid):
+            boundaries.append(log[-1][1])
+            return {}, set()
+
+        args.profile = True
+        with patch.object(run, "worker", worker), patch.object(run, "inspect", return_value=0.), \
+                patch.object(run, "block_snapshot", snapshot), patch.object(
+                    run, "usage", side_effect=[{"a": 1}, {"b": 2}]):
+            result = run.measure(args, case, "faer", None, None, None, diagnostics=diagnostics)
+        self.assertEqual(result[:2], (a, b))
+        self.assertEqual(result[3], [{"a": 1}, {"b": 2}])
+        self.assertEqual(boundaries, [0, case.samples // 2 + 1] * 4)
+        self.assertEqual(diagnostics["blocks"], [
+            {"side": side, "samples": case.samples // 2, "warmup_ns": 1, "cpus_allowed_list": []}
+            for side in ("linearspan", "baseline", "baseline", "linearspan")])
+
+    def test_block_counters_include_new_threads_and_tolerate_missing_proc(self):
+        with patch.object(Path, "iterdir", side_effect=PermissionError):
+            missing = run.block_snapshot(42)
+        with tempfile.TemporaryDirectory() as root:
+            tasks = Path(root)
+
+            def write(tid, mask, switches, cpu):
+                task = tasks / tid
+                task.mkdir(exist_ok=True)
+                (task / "status").write_text(
+                    f"Cpus_allowed_list:\t{mask}\nnonvoluntary_ctxt_switches:\t{switches}\n")
+                (task / "schedstat").write_text(f"{cpu} 0 0")
+
+            with patch.object(run, "Path", return_value=tasks):
+                write("42", "0-3", 5, 20)
+                before = run.block_snapshot(42)
+                write("42", "0-3", 7, 25)
+                write("43", "2", 1, 10)
+                after = run.block_snapshot(42)
+                write("43", "2", 1, "invalid")
+                partial = run.block_snapshot(42)
+        expected = {"cpus_allowed_list": ["0-3", "2"]}
+        self.assertEqual(run.block_delta(missing, after), expected)
+        expected["nonvoluntary_ctxt_switches"] = 3
+        self.assertEqual(run.block_delta(before, partial), expected)
+        self.assertEqual(run.block_delta(before, after), dict(expected, cpu_ns=15))
 
     @staticmethod
     def table(suite="ecosystem", status="pass", *, tie=False, cpp=True, elapsed=1):

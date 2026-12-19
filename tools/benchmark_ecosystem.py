@@ -73,17 +73,61 @@ def pair(left, right, warmups, samples):
     return a, b
 
 
+def task_cpu_ns(task):
+    return int((task / "schedstat").read_text().split()[0])
+
+
 def cpu_snapshot(pid):
     """Linux scheduler time in nanoseconds, including waiting workers that spin."""
     result = {}
     try:
         for task in Path(f"/proc/{pid}/task").iterdir():
             try:
-                result[task.name] = int((task / "schedstat").read_text().split()[0])
+                result[task.name] = task_cpu_ns(task)
             except (OSError, ValueError, IndexError):
                 continue
     except OSError:
         return {}
+    return result
+
+
+def block_snapshot(pid):
+    """Keep task IDs local to a pair of snapshots. Either counter may be unavailable."""
+    tasks, masks = {}, set()
+    try:
+        for task in Path(f"/proc/{pid}/task").iterdir():
+            counters = tasks[task.name] = {}
+            try:
+                for line in (task / "status").read_text(errors="replace").splitlines():
+                    if line.startswith("Cpus_allowed_list:"):
+                        masks.add(line.partition(":")[2].strip())
+                    elif line.startswith("nonvoluntary_ctxt_switches:"):
+                        counters["nonvoluntary_ctxt_switches"] = int(line.partition(":")[2])
+            except (OSError, ValueError):
+                pass
+            try:
+                counters["cpu_ns"] = task_cpu_ns(task)
+            except (OSError, ValueError, IndexError):
+                pass
+    except OSError:
+        return {}, set()
+    return tasks, masks
+
+
+def block_delta(before, after):
+    start, end = before[0], after[0]
+    result = {"cpus_allowed_list": sorted(before[1] | after[1])}
+    # Newly created threads start at zero. Missing endpoints or exited threads
+    # make a total unknowable, so omit it instead of reporting a partial count.
+    if start and start.keys() <= end.keys():
+        for key in ("nonvoluntary_ctxt_switches", "cpu_ns"):
+            try:
+                changes = [row[key] - (start[tid][key] if tid in start else 0)
+                           for tid, row in end.items()]
+            except KeyError:
+                continue
+            if min(changes) >= 0:
+                result[key] = sum(changes)
     return result
 
 
@@ -276,7 +320,7 @@ def blocks(samples):
         yield 0, second
 
 
-def measure(args, case, rival, x, y, payload):
+def measure(args, case, rival, x, y, payload, *, diagnostics=None):
     if not args.smoke and (case.samples <= 0 or case.samples % 2):
         raise ValueError("paired timing requires a positive even sample count")
     samples = 1 if args.smoke else case.samples
@@ -298,14 +342,23 @@ def measure(args, case, rival, x, y, payload):
         engines = ("linearspan", rival)
         values = ([], [])
         version = None
+        profile_blocks = args.profile and case.threads == 4 and diagnostics is not None
+        if profile_blocks:
+            diagnostics["blocks"] = []
         for i, count in blocks(samples):
             with worker(args.binary, case, engines[i], x, y, payload) as runner:
                 if i == 1:
                     if version is not None and runner.version != version:
                         raise ValueError("changed backend version between blocks")
                     version = runner.version
-                runner.sample()
+                if profile_blocks:
+                    before = block_snapshot(runner.pid)
+                warmup_ns = runner.sample()
                 values[i].extend(runner.sample() for _ in range(count))
+                if profile_blocks:
+                    diagnostics["blocks"].append({
+                        "side": ("linearspan", "baseline")[i], "samples": count,
+                        "warmup_ns": warmup_ns, **block_delta(before, block_snapshot(runner.pid))})
                 error = inspect(case, x, y, runner)
                 if isinstance(error, str):
                     errors[i] = error
@@ -350,8 +403,9 @@ def group(args):
         digest = hashlib.sha256(payload).hexdigest()
         for rival in case.rivals:
             try:
+                diagnostics = {}
                 a, b, errors, usage_pair, version, warmups = measure(
-                    args, case, rival, x, y, payload)
+                    args, case, rival, x, y, payload, diagnostics=diagnostics)
                 bad = [name for name, err in zip(("linearspan", "baseline"), errors)
                        if isinstance(err, str)]
                 validation = "fail-" + "-".join(bad) if bad else "pass"
@@ -360,7 +414,8 @@ def group(args):
                 raise ValueError(f"{case.name}, {rival}, {args.group}T: {exc}") from exc
             print(json.dumps({"case": case.name, "rival": rival, "threads": args.group,
                               "seed": case.seed, "sha256": digest, "error": errors,
-                              "scheduler": usage_pair, "validation": validation}), file=sys.stderr, flush=True)
+                              "scheduler": usage_pair, "validation": validation, **diagnostics}),
+                  file=sys.stderr, flush=True)
             output.writerow([suite, case.key(rival)[0],
                              case.threads, case.name, str(not bad).lower(), *stats(a, case.inner),
                              *stats(b, case.inner), rival, "required", version + backend, validation,

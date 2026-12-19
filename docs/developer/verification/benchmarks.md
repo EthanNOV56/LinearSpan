@@ -355,16 +355,29 @@ NumPy and SciPy run directly in the Python coordinator for that group.
 For four requested threads, each side runs in a separate process that
 exits before the next one starts. Python workers regenerate the input
 and verify its SHA-256 digest. Four equal blocks run in the order
-A, B, B, A. Each block warms
-once, avoiding a competing thread pool that spins after a BLAS call.
+LinearSpan, baseline, baseline, LinearSpan. Each block starts a fresh
+process and warms up once. This keeps an idle thread pool from spinning
+on the other implementation's time.
 Each worker gives its thread budget to the runtime it uses. LinearSpan
 and faer use Rayon with BLAS limited to one thread. NumPy, SciPy and
 ndarray-linalg get the requested BLAS budget with Rayon limited to one.
 This matters when the optional OpenBLAS library starts worker threads as
 soon as the executable loads. Startup, data transfer and result extraction
 stay outside all timers.
-`--profile` additionally samples Linux scheduler time outside the timed
-runs. CPU time includes spinning and cannot establish useful scaling.
+
+With `--profile`, the JSON log separates two observations.
+
+- `blocks` records each four-thread process's warm-up time and sample
+  count. On Linux the coordinator reads the worker's thread counters
+  before warm-up and after the last timed call. When available, the log
+  gives the observed CPU masks, aggregate CPU time and involuntary
+  context switches over that interval. This includes warm-up and
+  communication. A short-lived thread can escape both snapshots.
+- `scheduler` describes a separate set of calls after validation,
+  once per side. It cannot explain a delay in an earlier timed call.
+
+CPU time includes spinning. Neither observation measures useful work
+or changes the timing decision. Keep every sample from both sides.
 
 On Linux, `--single-cpu 2` pins both workers and their coordinator to
 CPU 2 for one-thread comparisons. Choose a CPU in the current affinity
