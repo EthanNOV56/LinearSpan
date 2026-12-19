@@ -8,8 +8,9 @@ use super::{LU_NB, PanelPivots, column_error, factor_panel};
 use linearspan_blas::{
     axpy,
     blas1::with_fma,
+    blas2::gemv_panel_into,
     blas3::{gemm_into_with_frame, gemm_workspace_bytes},
-    gemm_into, gemv_into, transpose_tile_col_to_row, trsv_unit_lower_in_place,
+    gemm_into, transpose_tile_col_to_row, trsv_unit_lower_in_place,
 };
 use linearspan_core::{
     Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, execute_chunks,
@@ -65,7 +66,7 @@ fn solve_rows<const FUSED_FIRST: bool>(
             if FUSED_FIRST && i == 1 {
                 axpy(-coeffs[0], prior, &mut rest[..rem])?;
             } else {
-                gemv_into(1.0, &mut rest[..rem], -1.0, left, &coeffs[..i])?;
+                gemv_panel_into(1.0, &mut rest[..rem], -1.0, left, &coeffs[..i])?;
             }
         }
     }
@@ -480,7 +481,7 @@ fn update_group_inner(l: MatRef<'_, f64>, mut right: MatMut<'_, f64>) -> Result<
         } else {
             trsv_unit_lower_in_place(l11, head)?;
         }
-        gemv_into(1.0, tail, -1.0, l21, head)?;
+        gemv_panel_into(1.0, tail, -1.0, l21, head)?;
     }
     Ok(())
 }

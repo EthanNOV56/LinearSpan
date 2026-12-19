@@ -876,3 +876,83 @@ fn refined_svd_propagates_input_and_ordinary_solve_errors() {
         ));
     }
 }
+
+#[test]
+fn projections_keep_representable_solutions_after_intermediate_underflow() {
+    let p = |e| scale_by_pow2_exp(1., e);
+    // With an 830-bit RHS spread, even a normal scaled input may
+    // underflow after multiplication by a tiny entry of U.
+    let a = Mat::from_col_major_slice(&[p(-215), p(-915), 0.], 3, 1).unwrap();
+    let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+    let rhs = Col::from_slice(&[0., p(-415), p(415)]);
+    let x = svd.solve_ls(rhs.as_ref(), None).unwrap();
+    assert_eq!(x.as_slice(), &[p(-900)]);
+
+    let a = Mat::from_col_major_slice(&[p(-200), p(-800), 0.], 3, 1).unwrap();
+    let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+    let rhs = Col::from_slice(&[0., p(-600), p(600)]);
+    let x = svd.solve_ls(rhs.as_ref(), None).unwrap();
+    assert_eq!(x.as_slice(), &[p(-1000)]);
+    let a = Mat::from_row_major_slice(&[p(-200), 0., 0., 0., p(-200), p(-800)], 2, 3).unwrap();
+    let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+    let rhs = Col::from_slice(&[p(600), p(-600)]);
+    let x = svd.solve_ls(rhs.as_ref(), None).unwrap();
+    assert_eq!(x.as_slice(), &[p(800), p(-400), p(-1000)]);
+}
+
+#[test]
+fn small_panel_terms_may_round_to_zero_before_the_diagonal_update() {
+    let t = scale_by_pow2_exp(1., -600);
+    let a = Mat::from_fn(65, 2, |i, j| match (i, j) {
+        (0, _) | (1, 1) => 1.,
+        (2, _) => t,
+        _ => 0.,
+    });
+    assert_eq!(ColPivQr::factor(a.as_ref()).unwrap().rank(), 2);
+    let a = Mat::from_fn(65, 2, |i, j| {
+        if i == j {
+            1.
+        } else if i == 2 {
+            scale_by_pow2_exp(1., -800)
+        } else {
+            0.
+        }
+    });
+    let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+    assert_eq!(svd.singular_values(), &[1., 1.]);
+    let mut a = Mat::from_fn(4, 3, |i, j| {
+        if i == j {
+            1.
+        } else if i == 2 && j == 0 {
+            t
+        } else {
+            0.
+        }
+    });
+    let view = a.as_mut().submatrix_mut(0, 0, 3, 3).unwrap();
+    linearspan_dense::Cholesky::factor_in_place(view, Par::Seq, &mut Workspace::new()).unwrap();
+    assert_eq!(a[(2, 2)], 1.);
+    assert_eq!(a[(2, 0)], t);
+}
+
+#[test]
+fn projection_preserves_small_terms_on_both_sides_of_cancellation() {
+    let a = Mat::from_col_major_slice(&[1., 1., 1., 0., 1.], 5, 1).unwrap();
+    let svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+    for exp in [60, 600, 1000] {
+        let large = scale_by_pow2_exp(1., exp);
+        let rhs = Mat::from_fn(5, 2, |i, j| [large, 1., -large, 0., j as f64][i]);
+        let x = svd.solve_ls_mat(rhs.as_ref(), None).unwrap();
+        assert_eq!(x.as_ref().as_storage_slice(), &[0.25, 0.5]);
+    }
+}
+
+#[test]
+fn exact_cancellation_does_not_hide_a_surviving_tiny_projection() {
+    let svd = ThinSvd::factor_thin(Mat::from_fn(4, 1, |_, _| 2.).as_ref()).unwrap();
+    let rhs = Col::from_slice(&[1., -1., f64::from_bits(1), 0.]);
+    assert!(matches!(
+        svd.solve_ls(rhs.as_ref(), None),
+        Err(Error::NumericalInstability { .. })
+    ));
+}

@@ -1,10 +1,66 @@
 //! Level-2 BLAS matrix-vector kernels with layout-aware unit-stride dispatch, zero-allocation
 //! `*_into` / `*_in_place` entry points, and fail-closed validation.
 
-use linearspan_core::{Col, Error, MatMut, MatRef, Result, validate_square_mat};
+use linearspan_core::{
+    Col, Error, MatMut, MatRef, Result, exact::sum_triple_products, validate_finite_slice_named,
+    validate_square_mat,
+};
 
 use crate::blas1::{axpy_slice, scal};
+use crate::products::{ordinary, ordinary_matrix, ordinary_slice};
 use crate::simd::dot_dispatch;
+
+#[inline]
+fn check_gemv<const T: bool>(a: MatRef<'_, f64>, x_len: usize, y_len: Option<usize>) -> Result<()> {
+    let (m, n) = if T { (a.ncols(), a.nrows()) } else { a.shape() };
+    if x_len != n {
+        return Err(Error::DimensionMismatch {
+            context: if T {
+                "gemv_t x length"
+            } else {
+                "gemv x length"
+            }
+            .to_owned(),
+            expected: n,
+            actual: x_len,
+        });
+    }
+    if let Some(len) = y_len
+        && len != m
+    {
+        return Err(Error::DimensionMismatch {
+            context: if T {
+                "gemv_t y length"
+            } else {
+                "gemv y length"
+            }
+            .to_owned(),
+            expected: m,
+            actual: len,
+        });
+    }
+    crate::blas3::check_factor_size(a)
+}
+
+/// Internal GEMV for validated solver panels. Intermediates may round to
+/// zero before the solver adds a pivot or the head of a reflector.
+/// The caller is responsible for the range of the completed operation.
+///
+/// # Errors
+///
+/// Returns a shape error on mismatched dimensions or logical size overflow.
+#[doc(hidden)]
+#[inline]
+pub fn gemv_panel_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    op: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    check_gemv::<false>(op, x.len(), Some(y.len()))?;
+    gemv_impl(beta, y, alpha, op, x)
+}
 
 /// Internal `y <- beta * y + alpha * A * x` assuming dimensions are already validated.
 fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]) -> Result<()> {
@@ -97,7 +153,12 @@ fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]
     }
 
     // General strided fallback: traverse in cache-friendly stride order.
-    if a.row_stride() <= a.col_stride() {
+    gemv_strided(y, alpha, a, x, a.row_stride() <= a.col_stride());
+    Ok(())
+}
+
+fn gemv_strided(y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64], by_column: bool) {
+    if by_column {
         for (j, &xj) in x.iter().enumerate() {
             let axj = alpha * xj;
             if axj != 0.0 {
@@ -110,9 +171,131 @@ fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]
         for (i, yi) in y.iter_mut().enumerate() {
             let mut sum = 0.0_f64;
             for (j, &xj) in x.iter().enumerate() {
-                sum = a[(i, j)].mul_add(xj, sum);
+                if xj != 0.0 {
+                    sum = a[(i, j)].mul_add(xj, sum);
+                }
             }
             *yi = alpha.mul_add(sum, *yi);
+        }
+    }
+}
+
+// Scan the original view so even transposed calls report the caller's
+// column-major index. Only an exact zero in x can mask a poisoned entry.
+fn gemv_matrix<const T: bool>(a: MatRef<'_, f64>, x: &[f64]) -> Result<bool> {
+    if !x.contains(&0.0) {
+        return ordinary_matrix("a", a, false);
+    }
+    if crate::simd::scan_fast_path::<true>(a, false) {
+        return Ok(true);
+    }
+    let mut clean = true;
+    for j in 0..a.ncols() {
+        for i in 0..a.nrows() {
+            let v = a[(i, j)];
+            if x[if T { i } else { j }] == 0.0 {
+                clean &= v.is_finite();
+                continue;
+            }
+            if !v.is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: "a".to_owned(),
+                    index: j * a.nrows() + i,
+                });
+            }
+            clean &= ordinary(v);
+        }
+    }
+    Ok(clean)
+}
+
+fn gemv_checked<const T: bool>(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    validate_finite_slice_named("alpha", &[alpha])?;
+    validate_finite_slice_named("beta", &[beta])?;
+    let op = if T { a.transpose() } else { a };
+    if y.is_empty() || x.is_empty() || alpha == 0.0 {
+        if beta != 0.0 {
+            validate_finite_slice_named("y", y)?;
+            if beta != 1.0 {
+                for &v in y.iter() {
+                    let z = beta * v;
+                    if !z.is_finite() || (v != 0.0 && z == 0.0) {
+                        return Err(Error::NumericalInstability {
+                            detail: "GEMV scaled entry outside f64 range".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        return gemv_impl(beta, y, alpha, op, x);
+    }
+
+    // Three ordinary factors have no product bits below 2^-996.
+    let common = ordinary_slice("x", x)? && ordinary(alpha) && ordinary(beta);
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if common && crate::simd::try_checked_gemv(beta, y, alpha, op, x) {
+        return Ok(());
+    }
+    let matrix = gemv_matrix::<T>(a, x)?;
+    let output = beta == 0.0 || ordinary_slice("y", y)?;
+    if common && matrix && output {
+        return gemv_impl(beta, y, alpha, op, x);
+    }
+
+    // Preflight only exceptional rows. Recompute them on commit so a late
+    // range error leaves y intact without allocating a temporary vector.
+    let exceptional = |i: usize, old: f64| {
+        let safe = |(j, &v): (usize, &f64)| v == 0.0 || ordinary(op[(i, j)]);
+        if common && ordinary(old) && (matrix || x.iter().enumerate().all(safe)) {
+            return None;
+        }
+        let terms = x
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v != 0.0)
+            .map(|(j, &v)| [op[(i, j)], v, alpha]);
+        Some(sum_triple_products(
+            terms.chain((beta != 0.0).then_some([beta, old, 1.0])),
+        ))
+    };
+    for (i, v) in y.iter().enumerate() {
+        if let Some(value) = exceptional(i, if beta == 0.0 { 0.0 } else { *v }) {
+            value?;
+        }
+    }
+    // A single-row subview may acquire a new layout. Keep the original
+    // dispatch so another row cannot change this row's FMA order.
+    let by_column = op.is_col_major() || op.row_stride() <= op.col_stride();
+    for (i, v) in y.iter_mut().enumerate() {
+        let old = if beta == 0.0 { 0.0 } else { *v };
+        if let Some(value) = exceptional(i, old) {
+            *v = value?;
+        } else if op.is_row_major() {
+            // Preserve the lane positions when a zero in x masks a
+            // non-finite entry. A packed dot would evaluate 0 * NaN.
+            let mut lanes = [0.; 5];
+            let end = x.len() / 4 * 4;
+            for (j, &xj) in x.iter().enumerate() {
+                if xj != 0. {
+                    let lane = if j < end { j % 4 } else { 4 };
+                    lanes[lane] = op[(i, j)].mul_add(xj, lanes[lane]);
+                }
+            }
+            let sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + lanes[4];
+            *v = if beta == 0. {
+                alpha * sum
+            } else {
+                alpha.mul_add(sum, beta * old)
+            };
+        } else {
+            *v = if beta == 0.0 { 0.0 } else { beta * old };
+            gemv_strided(std::slice::from_mut(v), alpha, op.row(i)?, x, by_column);
         }
     }
     Ok(())
@@ -127,6 +310,9 @@ fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]
 /// # Errors
 ///
 /// Returns [`Error::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
+/// Returns [`Error::InvalidInput`] on logical size overflow, [`Error::NonFiniteInput`] for
+/// non-finite active inputs, or [`Error::NumericalInstability`] on an out-of-range result.
+/// Zero entries of `x` mask the corresponding matrix terms. Errors leave `y` unchanged.
 pub fn gemv_into(
     beta: f64,
     y: &mut [f64],
@@ -134,21 +320,8 @@ pub fn gemv_into(
     a: MatRef<'_, f64>,
     x: &[f64],
 ) -> Result<()> {
-    if x.len() != a.ncols() {
-        return Err(Error::DimensionMismatch {
-            context: "gemv x length".to_owned(),
-            expected: a.ncols(),
-            actual: x.len(),
-        });
-    }
-    if y.len() != a.nrows() {
-        return Err(Error::DimensionMismatch {
-            context: "gemv y length".to_owned(),
-            expected: a.nrows(),
-            actual: y.len(),
-        });
-    }
-    gemv_impl(beta, y, alpha, a, x)
+    check_gemv::<false>(a, x.len(), Some(y.len()))?;
+    gemv_checked::<false>(beta, y, alpha, a, x)
 }
 
 /// Compute $y = A x$, returning a newly allocated 64-byte aligned [`Col<f64>`].
@@ -157,16 +330,12 @@ pub fn gemv_into(
 ///
 /// Returns [`Error::DimensionMismatch`] if `x.len() != a.ncols()` or
 /// [`Error::AllocationFailed`] if allocation fails.
+/// Returns [`Error::InvalidInput`] on logical size overflow, [`Error::NonFiniteInput`] for
+/// non-finite active inputs, or [`Error::NumericalInstability`] on an out-of-range result.
 pub fn gemv(a: MatRef<'_, f64>, x: &[f64]) -> Result<Col<f64>> {
-    if x.len() != a.ncols() {
-        return Err(Error::DimensionMismatch {
-            context: "gemv x length".to_owned(),
-            expected: a.ncols(),
-            actual: x.len(),
-        });
-    }
+    check_gemv::<false>(a, x.len(), None)?;
     let mut y = Col::<f64>::try_zeros(a.nrows())?;
-    gemv_impl(0.0, y.as_mut_slice(), 1.0, a, x)?;
+    gemv_checked::<false>(0.0, y.as_mut_slice(), 1.0, a, x)?;
     Ok(y)
 }
 
@@ -179,6 +348,9 @@ pub fn gemv(a: MatRef<'_, f64>, x: &[f64]) -> Result<Col<f64>> {
 /// # Errors
 ///
 /// Returns [`Error::DimensionMismatch`] if `x.len() != a.nrows()` or `y.len() != a.ncols()`.
+/// Returns [`Error::InvalidInput`] on logical size overflow, [`Error::NonFiniteInput`] for
+/// non-finite active inputs, or [`Error::NumericalInstability`] on an out-of-range result.
+/// Zero entries of `x` mask the corresponding matrix terms. Errors leave `y` unchanged.
 pub fn gemv_t_into(
     beta: f64,
     y: &mut [f64],
@@ -186,21 +358,8 @@ pub fn gemv_t_into(
     a: MatRef<'_, f64>,
     x: &[f64],
 ) -> Result<()> {
-    if x.len() != a.nrows() {
-        return Err(Error::DimensionMismatch {
-            context: "gemv_t x length".to_owned(),
-            expected: a.nrows(),
-            actual: x.len(),
-        });
-    }
-    if y.len() != a.ncols() {
-        return Err(Error::DimensionMismatch {
-            context: "gemv_t y length".to_owned(),
-            expected: a.ncols(),
-            actual: y.len(),
-        });
-    }
-    gemv_impl(beta, y, alpha, a.transpose(), x)
+    check_gemv::<true>(a, x.len(), Some(y.len()))?;
+    gemv_checked::<true>(beta, y, alpha, a, x)
 }
 
 /// Compute $y = A^\top x$, returning a newly allocated 64-byte aligned [`Col<f64>`].
@@ -209,16 +368,12 @@ pub fn gemv_t_into(
 ///
 /// Returns [`Error::DimensionMismatch`] if `x.len() != a.nrows()` or
 /// [`Error::AllocationFailed`] if allocation fails.
+/// Returns [`Error::InvalidInput`] on logical size overflow, [`Error::NonFiniteInput`] for
+/// non-finite active inputs, or [`Error::NumericalInstability`] on an out-of-range result.
 pub fn gemv_t(a: MatRef<'_, f64>, x: &[f64]) -> Result<Col<f64>> {
-    if x.len() != a.nrows() {
-        return Err(Error::DimensionMismatch {
-            context: "gemv_t x length".to_owned(),
-            expected: a.nrows(),
-            actual: x.len(),
-        });
-    }
+    check_gemv::<true>(a, x.len(), None)?;
     let mut y = Col::<f64>::try_zeros(a.ncols())?;
-    gemv_impl(0.0, y.as_mut_slice(), 1.0, a.transpose(), x)?;
+    gemv_checked::<true>(0.0, y.as_mut_slice(), 1.0, a, x)?;
     Ok(y)
 }
 
@@ -906,7 +1061,7 @@ mod tests {
             assert_eq!(y, [-3.0; 5]);
         }
 
-        // Column updates skip zero coefficients, including underflow in alpha*x.
+        // GEMV skips exact zeros only. GER still skips underflowed coefficients.
         // Cover both the four-column block and the remaining column.
         let a = Mat::from_fn(5, 5, |_, j| match j {
             1 => f64::NAN,
@@ -915,7 +1070,16 @@ mod tests {
         });
         let x = [1.0, -0.0, 1.0, 1.0, f64::from_bits(1)];
         let mut y = [f64::NAN; 5];
-        gemv_into(0.0, &mut y, 0.5, a.as_ref(), &x).unwrap();
+        assert_eq!(
+            gemv_into(0.0, &mut y, 0.5, a.as_ref(), &x),
+            Err(Error::NonFiniteInput {
+                name: "a".to_owned(),
+                index: 20
+            })
+        );
+        let mut masked = x;
+        masked[4] = 0.0;
+        gemv_into(0.0, &mut y, 0.5, a.as_ref(), &masked).unwrap();
         assert_eq!(y, [3.0; 5]);
 
         let mut cm = Mat::from_fn(5, 5, |_, _| -0.0);
@@ -927,6 +1091,80 @@ mod tests {
                 assert_eq!(cm[(i, j)].to_bits(), (-0.0_f64).to_bits());
                 assert_eq!(rm[(j, i)].to_bits(), (-0.0_f64).to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn gemv_checks_the_last_tile_before_publishing_any_rows() {
+        let mut a = Mat::from_fn_row_major(16, 67, |_, _| 1.);
+        let x = [1.; 67];
+        let mut y = [3.; 16];
+        a[(15, 60)] = -0.;
+        gemv_into(2., &mut y, -1., a.as_ref(), &x).unwrap();
+        assert_eq!(y[..15], [-61.; 15]);
+        assert_eq!(y[15], -60.);
+        a[(15, 60)] = f64::INFINITY;
+        let old = y;
+        assert!(matches!(
+            gemv_into(2., &mut y, -1., a.as_ref(), &x),
+            Err(Error::NonFiniteInput { index: 975, .. })
+        ));
+        assert_eq!(y, old);
+    }
+
+    #[test]
+    fn gemv_masking_does_not_reorder_the_remaining_terms() {
+        let big = 2.0_f64.powi(60);
+        let x = [1., 1., 1., -0.];
+        for masked in [0., f64::MAX, f64::NAN, f64::NEG_INFINITY] {
+            let a = Mat::from_fn(3, 4, |_, j| [big, 1., -big, masked][j]);
+            for matrix in [&a, &a.to_row_major()] {
+                assert_eq!(gemv(matrix.as_ref(), &x).unwrap().as_slice(), &[0.; 3]);
+                assert_eq!(
+                    gemv_t(matrix.as_ref().transpose(), &x).unwrap().as_slice(),
+                    &[0.; 3]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gemv_recovers_underflow_and_checks_the_final_range_before_writes() {
+        let p = |e| linearspan_core::norm::scale_by_pow2_exp(1., e);
+        let d = Mat::from_fn(2, 2, |i, j| match (i, j) {
+            (0, 0) => p(1023),
+            (1, 1) => 1.,
+            _ => 0.,
+        });
+        for a in [d.as_ref(), d.as_ref().transpose()] {
+            let mut y = [f64::NAN; 2];
+            gemv_into(0., &mut y, p(-600), a, &[p(-600), 0.]).unwrap();
+            assert_eq!(y, [p(-177), 0.]);
+        }
+
+        let t = f64::from_bits(1);
+        let a = Mat::from_fn(3, 2, |_, j| if j == 0 { 2.0 } else { f64::NAN });
+        let mut y = [f64::NAN; 3];
+        gemv_into(0.0, &mut y, 0.5, a.as_ref(), &[t, -0.0]).unwrap();
+        assert_eq!(y, [t; 3]);
+        gemv_t_into(0.5, &mut y, 0.25, a.as_ref().transpose(), &[t, 0.0]).unwrap();
+        assert_eq!(y, [t; 3]);
+
+        for (alpha, last) in [(0.5, t), (2.0, f64::MAX)] {
+            let mut scaled = [1., last];
+            assert!(matches!(
+                gemv_into(alpha, &mut scaled, 0., d.as_ref(), &[f64::NAN; 2]),
+                Err(Error::NumericalInstability { .. })
+            ));
+            assert_eq!(scaled, [1., last]);
+            let a = Mat::from_fn(3, 1, |i, _| if i == 2 { last } else { 1.0 });
+            y = [f64::NAN, -0.0, 7.0];
+            let old = y.map(f64::to_bits);
+            assert!(matches!(
+                gemv_into(0.0, &mut y, alpha, a.as_ref(), &[1.0]),
+                Err(Error::NumericalInstability { .. })
+            ));
+            assert_eq!(y.map(f64::to_bits), old);
         }
     }
 

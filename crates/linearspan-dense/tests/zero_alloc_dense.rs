@@ -463,6 +463,11 @@ fn main() {
     let wide_b = Col::from_slice(&[1e308, 1e-308]);
     let mut wide_sol = Col::<f64>::zeros(2);
     let mut wide_pinv = Mat::<f64>::zeros(2, 2);
+    let p = |e| linearspan_core::norm::scale_by_pow2_exp(1., e);
+    let narrow = Mat::from_col_major_slice(&[p(-200), p(-800), 0.], 3, 1).unwrap();
+    let narrow_svd = ThinSvd::factor_thin(narrow.as_ref()).unwrap();
+    let narrow_b = Col::from_slice(&[0., p(-600), p(600)]);
+    let mut narrow_sol = Col::<f64>::zeros(1);
 
     // The last four rows form 4 I - 11ᵀ with a single ULP added to
     // A[3,3]. The positive last pivot needs the modular minor check.
@@ -676,6 +681,10 @@ fn main() {
             .pinv_into(Some(0.), wide_pinv.as_mut(), Par::Seq, ws)
             .unwrap();
         acc += wide_sol[1] + wide_pinv[(0, 0)] * 1e308;
+        narrow_svd
+            .solve_ls_into(narrow_b.as_ref(), None, narrow_sol.as_mut(), ws)
+            .unwrap();
+        assert_eq!(narrow_sol[0], p(-1000));
 
         acc
     };

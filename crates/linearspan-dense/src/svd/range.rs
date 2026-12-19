@@ -3,10 +3,31 @@
 
 use linearspan_core::{
     MatMut, MatRef, Result,
-    exact::{scaled_triple_sum, sum_scaled_triple_products},
+    exact::{scaled_triple_sum, sum_scaled_triple_products, sum_triple_products},
 };
 
 use super::{ThinSvd, ilog2_floor_pos, scale_by_pow2_exp};
+
+// Both U^T and V have row norms at most one up to roundoff. Thus
+// sum |a_ij x_j| <= ||a_i||_2 sqrt(n) max |x_j|. Screen for a result
+// near the rounding noise of n FMAs, then retry just that row. The
+// projection window ensures even exact cancellation leaves either
+// zero or a representable result. A rounded nonzero can lose terms too.
+pub(super) fn project(a: MatRef<'_, f64>, x: &[f64], y: &mut [f64]) -> Result<()> {
+    linearspan_blas::blas2::gemv_panel_into(0., y, 1., a, x)?;
+    let peak = x.iter().fold(0.0_f64, |p, v| p.max(v.abs()));
+    let n = x.len() as f64;
+    let guard = 8. * f64::EPSILON * n * n.sqrt() * peak;
+    for (i, value) in y.iter_mut().enumerate() {
+        if value.abs() <= guard {
+            *value = sum_triple_products(x.iter().enumerate().filter_map(|(j, &v)| {
+                let u = a[(i, j)];
+                (v != 0. && u != 0.).then_some([u, v, 1.])
+            }))?;
+        }
+    }
+    Ok(())
+}
 
 impl ThinSvd {
     // Splitting the reciprocal between U and V can leave fewer than the
@@ -49,11 +70,20 @@ impl ThinSvd {
                 // |V_ij| <= 2, |q| < 2. Bound every row by 4 r 2^max(e).
                 null_noise = ey - es + rank_bits <= -1077;
                 if null_noise {
-                    let (total, et) = scaled_triple_sum(
-                        (0..self.nrows).map(|i| [self.u[(i, j)].abs(), b[(i, col)].abs(), 1.0]),
-                    )?;
+                    // Large terms can cancel *exactly*, leaving a small
+                    // isolated product. A bound based on their total
+                    // would incorrectly discard that contribution.
                     let noise = (8.0 * self.nrows as f64 * f64::EPSILON).min(0.25);
-                    null_noise = scale_by_pow2_exp(y.abs(), ey - et) <= noise * total;
+                    null_noise = (0..self.nrows).all(|i| {
+                        let u = self.u[(i, j)].abs();
+                        let v = b[(i, col)].abs();
+                        if u == 0. || v == 0. {
+                            return true;
+                        }
+                        // A lower bound on the size of each active product.
+                        let floor = ilog2_floor_pos(u) + ilog2_floor_pos(v);
+                        scale_by_pow2_exp(y.abs(), ey - floor) <= noise
+                    });
                 }
             }
         }
@@ -185,4 +215,35 @@ fn extreme_root(entries: [f64; 3], shift: i32, larger: bool) -> Result<f64> {
         }
     }
     Ok(f64::from_bits(lo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThinSvd;
+    use linearspan_core::{Col, Mat, norm::scale_by_pow2_exp};
+
+    #[test]
+    fn right_basis_projection_checks_nonzero_cancellation_too() {
+        // A valid SVD with a dyadic orthogonal right basis. Holding the
+        // factors fixed isolates the final product from factorization error.
+        let svd = ThinSvd {
+            nrows: 4,
+            ncols: 4,
+            u: Mat::from_fn(4, 4, |i, j| f64::from(i == j)),
+            v: Mat::from_fn(4, 4, |i, j| {
+                if (i & j).count_ones().is_multiple_of(2) {
+                    0.5
+                } else {
+                    -0.5
+                }
+            }),
+            s: vec![1.; 4],
+        };
+        for e in [60, 600, 1000] {
+            let large = scale_by_pow2_exp(1., e);
+            let b = Col::from_slice(&[large, 1., -large, 1.]);
+            let x = svd.solve_ls(b.as_ref(), None).unwrap();
+            assert_eq!(x.as_slice(), &[1., -1., large, large]);
+        }
+    }
 }

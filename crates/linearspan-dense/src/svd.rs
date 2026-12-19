@@ -35,7 +35,7 @@ pub use buffer::ThinSvdBuffer;
 pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
 pub(crate) use qr_iter::bidiag_svd_qr;
 
-use linearspan_blas::{blas1::ordered_dot, gemv_into, gemv_t_into};
+use linearspan_blas::blas1::ordered_dot;
 use linearspan_core::{
     Col, ColMut, ColRef, Error, Execution, Mat, MatMut, MatRef, Par, Result, Workspace,
     auto_factor_par, auto_gemm_par, validate_finite_mat_named, validate_finite_slice_named,
@@ -77,6 +77,12 @@ fn resolve_opt_rel_tol(name: &str, tol: Option<f64>, nrows: usize, ncols: usize)
     }
 }
 
+// Two binary64 factors with exponents >= -459 lie on a grid of step
+// 2^-511 or coarser. Products and any cancellation thus retain at least
+// the normal-range grid 2^-1022. The upper bound also leaves room to
+// accumulate every term of an addressable column without overflow.
+const PROJECTION_LIMIT: i32 = 459;
+
 /// Keep all nonzero RHS entries normal, with room for a column dot
 /// product. A wider column uses independent exponents for the modes.
 #[inline]
@@ -94,7 +100,7 @@ fn rhs_col_shift(b: MatRef<'_, f64>, col: usize) -> Option<i32> {
     if max_e == i32::MIN {
         return Some(0);
     }
-    let (lo, hi) = (-980 - min_e, 980 - max_e);
+    let (lo, hi) = (-PROJECTION_LIMIT - min_e, PROJECTION_LIMIT - max_e);
     (lo <= hi).then(|| centered_rhs_shift(min_e, max_e).clamp(lo, hi))
 }
 
@@ -420,7 +426,16 @@ impl ThinSvd {
         let u_r = self.u.as_ref().subcols(0, r)?;
         let v_r = self.v.as_ref().subcols(0, r)?;
 
-        let wide = self.needs_split_exponents(r);
+        // The two bases are owned, packed columns. Only retained directions
+        // can shrink either projection below the normal range. A nonzero
+        // component lost in U^T b could grow back after division by sigma.
+        let tiny = |basis: MatRef<'_, f64>| {
+            const MIN: u64 = ((1023 - PROJECTION_LIMIT) as u64) << 52;
+            basis.as_storage_slice().iter().fold(false, |found, &v| {
+                found | (v.abs().to_bits().wrapping_sub(1) < MIN - 1)
+            })
+        };
+        let wide = self.needs_split_exponents(r) || tiny(u_r) || tiny(v_r);
         'columns: for col in 0..nrhs {
             let Some(b_shift) = rhs_col_shift(b, col).filter(|_| !wide) else {
                 self.solve_separate_exponents(b, col, &mut y_buf[..r], b_buf, &mut out)?;
@@ -437,7 +452,7 @@ impl ThinSvd {
             }
 
             let y_r = &mut y_buf[..r];
-            gemv_t_into(0.0, y_r, 1.0, u_r, b_buf)?;
+            range::project(u_r.transpose(), b_buf, y_r)?;
 
             let mut min_z_exp = i64::MAX;
             let mut max_z_exp = i64::MIN;
@@ -466,8 +481,8 @@ impl ThinSvd {
             }
 
             let ideal_z_shift = -((min_z_exp + max_z_exp) / 2);
-            let hi_z_cap = 980 - max_z_exp;
-            let lo_z_cap = -980 - min_z_exp;
+            let hi_z_cap = i64::from(PROJECTION_LIMIT) - max_z_exp;
+            let lo_z_cap = -i64::from(PROJECTION_LIMIT) - min_z_exp;
             if lo_z_cap > hi_z_cap {
                 self.solve_separate_exponents(b, col, y_r, b_buf, &mut out)?;
                 continue;
@@ -481,7 +496,7 @@ impl ThinSvd {
                 }
             }
 
-            gemv_into(0.0, x_buf, 1.0, v_r, y_r)?;
+            range::project(v_r, y_r, x_buf)?;
 
             let total_unscale = -z_shift - i64::from(b_shift);
             let mut any_nonzero_x = false;

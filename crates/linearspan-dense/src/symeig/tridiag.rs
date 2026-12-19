@@ -6,8 +6,8 @@ use crate::spectral::checked_reflector;
 use linearspan_blas::blas1::{ordered_dot, with_fma};
 use linearspan_blas::blas2::symv_lower_panel_into;
 use linearspan_blas::{
-    apply_block_householder_left_in_place, axpy, blas3::syr2k_lower_into,
-    build_block_householder_t, gemv_into, gemv_t_into, householder_reflector, scal, symv_into,
+    apply_block_householder_left_in_place, axpy, blas2::gemv_panel_into, blas3::syr2k_lower_into,
+    build_block_householder_t, householder_reflector, scal, symv_into,
 };
 use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace};
 
@@ -143,8 +143,8 @@ fn panel_product(
     if n < PARALLEL_SYMV_MIN {
         symv_into(0.0, y, 1.0, a, x)?;
         if w.0.ncols() != 0 {
-            gemv_t_into(0.0, w.1, 1.0, w.0, x)?;
-            gemv_t_into(0.0, v.1, 1.0, v.0, x)?;
+            gemv_panel_into(0.0, w.1, 1.0, w.0.transpose(), x)?;
+            gemv_panel_into(0.0, v.1, 1.0, v.0.transpose(), x)?;
         }
         return Ok(());
     }
@@ -165,7 +165,7 @@ fn panel_product(
             if let Some((cols, dots)) = projection
                 && !dots.is_empty()
             {
-                gemv_t_into(0.0, dots, 1.0, *cols, x)?;
+                gemv_panel_into(0.0, dots, 1.0, cols.transpose(), x)?;
             }
         }
         Ok(())
@@ -215,7 +215,7 @@ fn reduce_panel_dlatrd(
                         .ok_or_else(|| Error::InvalidInput {
                             detail: "reduce_panel_dlatrd requires column-major storage".to_owned(),
                         })?;
-                gemv_into(1.0, &mut col_l[l..m], -1.0, v_prev, &z_buf[..l])?;
+                gemv_panel_into(1.0, &mut col_l[l..m], -1.0, v_prev, &z_buf[..l])?;
             }
 
             for p in 0..l {
@@ -230,7 +230,7 @@ fn reduce_panel_dlatrd(
                         .ok_or_else(|| Error::InvalidInput {
                             detail: "reduce_panel_dlatrd requires column-major storage".to_owned(),
                         })?;
-                gemv_into(1.0, &mut col_l[l..m], -1.0, w_prev, &z_buf[..l])?;
+                gemv_panel_into(1.0, &mut col_l[l..m], -1.0, w_prev, &z_buf[..l])?;
             }
         }
 
@@ -291,8 +291,8 @@ fn reduce_panel_dlatrd(
             });
         }
         if l > 0 {
-            gemv_into(1.0, w_sub, -1.0, v_sub_prev, &z_buf[..l])?;
-            gemv_into(1.0, w_sub, -1.0, w_sub_prev, &v_dot[..l])?;
+            gemv_panel_into(1.0, w_sub, -1.0, v_sub_prev, &z_buf[..l])?;
+            gemv_panel_into(1.0, w_sub, -1.0, w_sub_prev, &v_dot[..l])?;
         }
 
         scal(tau, w_sub);

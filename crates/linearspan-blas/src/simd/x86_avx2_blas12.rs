@@ -398,8 +398,17 @@ const GEMV_LONG_ROW: usize = 256;
 
 /// Row-major (or transposed column-major) AVX2+FMA GEMV. Interleave independent
 /// rows to hide FMA latency without splitting any of a dot's four ordered lanes.
+/// Return the number of rows committed. The first failed tile and every
+/// later row are untouched so a checked trial can resume at that tile.
 #[target_feature(enable = "avx2,fma")]
-fn gemv_row_avx2_fma(beta: f64, y: &mut [f64], alpha: f64, a_data: &[f64], lda: usize, x: &[f64]) {
+fn gemv_row_avx2_fma<const CHECK: bool>(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a_data: &[f64],
+    lda: usize,
+    x: &[f64],
+) -> usize {
     let n = x.len();
     if n == 0 || alpha == 0.0 {
         if beta == 0.0 {
@@ -407,7 +416,7 @@ fn gemv_row_avx2_fma(beta: f64, y: &mut [f64], alpha: f64, a_data: &[f64], lda: 
         } else if beta != 1.0 {
             scal_avx2_fma(beta, y);
         }
-        return;
+        return y.len();
     }
 
     let mut i = 0;
@@ -415,25 +424,35 @@ fn gemv_row_avx2_fma(beta: f64, y: &mut [f64], alpha: f64, a_data: &[f64], lda: 
     // rows amortize aligning the tile and unrolling two vectors at a time.
     if n >= GEMV_LONG_ROW {
         while i + 8 <= y.len() {
-            gemv_rows::<8, 8>(beta, &mut y[i..i + 8], alpha, a_data, i, lda, x);
+            if !gemv_rows::<8, 8, CHECK>(beta, &mut y[i..i + 8], alpha, a_data, i, lda, x) {
+                return i;
+            }
             i += 8;
         }
     } else {
         while i + 8 <= y.len() {
-            gemv_rows::<8, 4>(beta, &mut y[i..i + 8], alpha, a_data, i, lda, x);
+            if !gemv_rows::<8, 4, CHECK>(beta, &mut y[i..i + 8], alpha, a_data, i, lda, x) {
+                return i;
+            }
             i += 8;
         }
     }
     if i + 4 <= y.len() {
-        gemv_rows::<4, 4>(beta, &mut y[i..i + 4], alpha, a_data, i, lda, x);
+        if !gemv_rows::<4, 4, CHECK>(beta, &mut y[i..i + 4], alpha, a_data, i, lda, x) {
+            return i;
+        }
         i += 4;
     }
     while i < y.len() {
         let row = &a_data[i * lda..i * lda + n];
+        if CHECK && !clean_strip::<true>(row) {
+            return i;
+        }
         let s = dot_avx2_fma(row, x);
         super::x86_avx2_direct::commit_scalar_entry(&mut y[i], s, alpha, beta, true);
         i += 1;
     }
+    i
 }
 
 #[inline]
@@ -452,7 +471,7 @@ fn rotate_left(v: __m256d, shift: usize) -> __m256d {
 /// process a single vector per step without peeling for alignment.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn gemv_rows<const ROWS: usize, const WIDTH: usize>(
+fn gemv_rows<const ROWS: usize, const WIDTH: usize, const CHECK: bool>(
     beta: f64,
     y: &mut [f64],
     alpha: f64,
@@ -460,10 +479,11 @@ fn gemv_rows<const ROWS: usize, const WIDTH: usize>(
     i: usize,
     lda: usize,
     x: &[f64],
-) {
+) -> bool {
     use std::arch::x86_64::{
-        _mm256_and_pd, _mm256_andnot_pd, _mm256_blendv_pd, _mm256_castsi256_pd, _mm256_cmpgt_epi64,
-        _mm256_set1_epi64x, _mm256_setr_epi64x,
+        _mm256_add_epi64, _mm256_and_pd, _mm256_andnot_pd, _mm256_blendv_pd, _mm256_castpd_si256,
+        _mm256_castsi256_pd, _mm256_cmpgt_epi64, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_setr_epi64x, _mm256_setzero_si256, _mm256_testz_si256,
     };
     let rows: [_; ROWS] = std::array::from_fn(|r| {
         let start = (i + r) * lda;
@@ -495,13 +515,40 @@ fn gemv_rows<const ROWS: usize, const WIDTH: usize>(
 
     let (blocks, rest) = x[lead..end].as_chunks::<WIDTH>();
     let strips = rows.map(|row| row[lead..end].as_chunks::<WIDTH>());
+    // Subtract the biased exponent of 2^-256. Exponent bits 9 and 10
+    // are both clear exactly in [2^-256, 2^256) in magnitude. The sign
+    // bit is irrelevant. Zero also asks for the ordinary range scan.
+    const FIRST: i64 = (1023 - 256) << 52;
+    const _: () = assert!(
+        FIRST as u64 >= crate::products::FIRST && ((1023 + 256) << 52) <= crate::products::END
+    );
+    let mut flags = _mm256_setzero_si256();
     for (j, block) in blocks.iter().enumerate() {
         for (p, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             let xv = loadu_pd4(chunk);
             for r in 0..ROWS {
                 let a = loadu_pd4(&strips[r].0[j].as_chunks::<4>().0[p]);
+                if CHECK {
+                    let shifted =
+                        _mm256_add_epi64(_mm256_castpd_si256(a), _mm256_set1_epi64x(-FIRST));
+                    flags = _mm256_or_si256(flags, shifted);
+                }
                 acc[r] = _mm256_fmadd_pd(a, xv, acc[r]);
             }
+        }
+    }
+    if CHECK {
+        // Only full blocks participated. Inspect the original entries
+        // outside them, including the partial vectors at both ends.
+        if _mm256_testz_si256(flags, _mm256_set1_epi64x(0x600 << 52)) == 0
+            || rows.iter().any(|row| {
+                row[..lead]
+                    .iter()
+                    .chain(&row[end - rest.len()..])
+                    .any(|&v| !crate::products::ordinary(v))
+            })
+        {
+            return false;
         }
     }
     if let Some(chunk) = rest.first_chunk::<4>() {
@@ -547,6 +594,7 @@ fn gemv_rows<const ROWS: usize, const WIDTH: usize>(
         };
         storeu_pd4(dst, value);
     }
+    true
 }
 
 /// Fused single-pass 1-column AVX2+FMA `y_tail += ax * col` AND `return dot(col, x_tail)`.
@@ -972,6 +1020,58 @@ pub(crate) fn scal_avx2(alpha: f64, x: &mut [f64]) {
     unsafe { scal_avx2_fma(alpha, x) }
 }
 
+/// Certify the matrix while computing into a bounded temporary. If a
+/// check fails the original validator still controls all error reporting.
+pub(crate) fn try_checked_gemv(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> bool {
+    // Limit stack use to 8 KiB and skip trials when zeroing that
+    // scratch costs more traffic than the matrix scan we could save.
+    const CAPACITY: usize = 1024;
+    let Some((data, lda)) = a.try_strided_row_major() else {
+        return false;
+    };
+    if !has_avx2_fma()
+        || !(4..=CAPACITY).contains(&y.len())
+        || x.len() < 4
+        || y.len().saturating_mul(x.len()) < CAPACITY
+        || (beta != 0.0 && y.iter().any(|&v| !crate::products::ordinary(v)))
+    {
+        return false;
+    }
+    let mut scratch = [0.; CAPACITY];
+    let staged = &mut scratch[..y.len()];
+    if beta != 0.0 {
+        staged.copy_from_slice(y);
+    }
+    // SAFETY: Both target features checked above. Matrix row spans and x
+    // are dimension-checked shared slices, staged is exclusive and disjoint.
+    // All vector loads/stores use checked, possibly unaligned array references.
+    let done = unsafe { gemv_row_avx2_fma::<true>(beta, staged, alpha, data, lda, x) };
+    if done == 0 {
+        return false;
+    }
+    if done < staged.len() {
+        // A late zero can fail the conservative test. Keep the prefix
+        // private and validate the suffix before completing that product.
+        // Genuine exceptions return to the original view for error indices.
+        let Ok(tail) = a.subrows(done, staged.len() - done) else {
+            return false;
+        };
+        if !scan_fast_path::<true>(tail, false)
+            || !try_gemv_avx2(beta, &mut staged[done..], alpha, tail, x)
+        {
+            return false;
+        }
+    }
+    y.copy_from_slice(staged);
+    true
+}
+
 /// Dispatch entry for `gemv` when AVX2+FMA is available at runtime, returning `true` if `a` had
 /// unit-strided rows or columns and was handled directly in AVX2+FMA.
 #[inline]
@@ -989,7 +1089,7 @@ pub(crate) fn try_gemv_avx2(
         // SAFETY: AVX2+FMA checked above. The view validates each row span,
         // x has one entry per column, and y is exclusive. All vector loads
         // and stores use checked array references and permit unaligned data.
-        unsafe { gemv_row_avx2_fma(beta, y, alpha, a_data, lda, x) };
+        unsafe { gemv_row_avx2_fma::<false>(beta, y, alpha, a_data, lda, x) };
         return true;
     }
     if let Some((a_data, lda)) = a.try_strided_col_major() {

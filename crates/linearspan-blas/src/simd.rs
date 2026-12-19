@@ -27,7 +27,9 @@ pub(crate) const fn has_avx2_fma() -> bool {
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_blas12::with_fma;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-pub(crate) use x86_avx2_blas12::{try_gemv_avx2, try_ger_avx2, try_symv_lower_avx2};
+pub(crate) use x86_avx2_blas12::{
+    try_checked_gemv, try_gemv_avx2, try_ger_avx2, try_symv_lower_avx2,
+};
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_direct::{try_checked_stream, try_overwrite};
 

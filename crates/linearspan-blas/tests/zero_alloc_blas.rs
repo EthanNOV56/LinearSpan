@@ -96,6 +96,8 @@ fn main() {
     } else {
         (72, 32, 48)
     };
+    let mut rows = Mat::from_fn_row_major(16, 67, |_, _| 1.);
+    rows[(15, 60)] = -0.;
     let a_small = Mat::from_fn(12, 8, |i, j| ((i + j + 1) as f64) * 0.1 - 0.5);
     let b_small = Mat::from_fn(8, 10, |i, j| ((i * 2 + j + 1) as f64) * 0.08 - 0.4);
     let mut c_small = Mat::<f64>::zeros(12, 10);
@@ -265,6 +267,13 @@ fn main() {
         )
         .unwrap();
 
+        let mut staged = [3.; 16];
+        gemv_into(2., &mut staged, -1., rows.as_ref(), &[1.; 67]).unwrap();
+        assert_eq!(staged[15], -60.);
+        let mut scaled = [f64::NAN; 2];
+        gemv_into(0.0, &mut scaled, 1.0, extreme.as_ref(), &[1.0 / big; 2]).unwrap();
+        gemv_t_into(1.0, &mut scaled, 1.0, extreme.as_ref(), &[1.0 / big; 2]).unwrap();
+        assert_eq!(scaled, [2.0; 2]);
         gemv_into(0.0, &mut y_m, 1.0, a.as_ref(), &x_vec).unwrap();
         gemv_t_into(0.0, &mut y_k, 1.0, a.as_ref(), &y_m).unwrap();
         symv_into(0.0, &mut y_k, 1.0, sym_mat.as_ref(), &x_vec).unwrap();

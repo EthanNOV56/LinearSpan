@@ -3,8 +3,8 @@
 
 use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
 use linearspan_blas::{
-    apply_block_householder_transpose_left_in_place, block_householder_workspace_bytes,
-    build_block_householder_t, gemv_into, gemv_t_into, ger_into, householder_reflector,
+    apply_block_householder_transpose_left_in_place, blas2::gemv_panel_into,
+    block_householder_workspace_bytes, build_block_householder_t, ger_into, householder_reflector,
 };
 use linearspan_core::{
     Error, Mat, MatMut, MatRef, Par, Result, Workspace, l2_norm, validate_finite_mat_named,
@@ -180,11 +180,14 @@ fn update_columns(
                 .reborrow_mut()
                 .submatrix_mut(j, c, v_tail.len() + 1, size)?;
             let dots = &mut dots[..size];
-            gemv_t_into(
+            gemv_panel_into(
                 0.,
                 dots,
                 1.,
-                group.as_ref().submatrix(1, 0, v_tail.len(), size)?,
+                group
+                    .as_ref()
+                    .submatrix(1, 0, v_tail.len(), size)?
+                    .transpose(),
                 v_tail,
             )?;
             for (off, co) in dots.iter_mut().enumerate() {
@@ -358,18 +361,18 @@ fn expose_row(
         new.fill(0.0);
     } else {
         column_jobs(par, rest, new, |a, out| {
-            gemv_t_into(0., out, tau, a.as_ref(), v)
+            gemv_panel_into(0., out, tau, a.as_ref().transpose(), v)
         })?;
         if b != 0 {
-            gemv_t_into(0., tmp, -tau, previous, v)?;
-            gemv_into(1., new, 1., f, tmp)?;
+            gemv_panel_into(0., tmp, -tau, previous.transpose(), v)?;
+            gemv_panel_into(1., new, 1., f, tmp)?;
         }
     }
     if b != 0 {
         for (i, value) in tmp.iter_mut().enumerate() {
             *value = previous[(0, i)];
         }
-        gemv_into(1., row, -1., f, tmp)?;
+        gemv_panel_into(1., row, -1., f, tmp)?;
     }
     for (value, &co) in row.iter_mut().zip(new.iter()) {
         *value -= co;
@@ -470,7 +473,7 @@ pub(crate) fn factor_pivoted_columns(
             for (dst, c) in coeff[..b].iter_mut().zip(f.chunks_exact(p)) {
                 *dst = c[j];
             }
-            gemv_into(1., current, -1., v, &coeff[..b])?;
+            gemv_panel_into(1., current, -1., v, &coeff[..b])?;
         }
         let (beta, tau) = householder_reflector(current);
         if !beta.is_finite() || !tau.is_finite() {

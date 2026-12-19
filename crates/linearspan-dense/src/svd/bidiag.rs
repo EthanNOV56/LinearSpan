@@ -6,7 +6,7 @@
 use crate::spectral::checked_reflector;
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
-    build_block_householder_t, gemm_into, gemv_into, gemv_t_into, ger_into, householder_reflector,
+    blas2::gemv_panel_into, build_block_householder_t, gemm_into, ger_into, householder_reflector,
     scal,
 };
 use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace, two_prod, two_sum};
@@ -353,7 +353,7 @@ pub(crate) fn bidiag_unblocked_col_major(
             let u_vec = &u_full[j..m];
             let mut a_trail = right_cols.subrows_mut(j, m - j)?;
             let w = &mut work[..n - j - 1];
-            gemv_t_into(0.0, w, 1.0, a_trail.as_ref(), u_vec)?;
+            gemv_panel_into(0.0, w, 1.0, a_trail.as_ref().transpose(), u_vec)?;
             ger_into(-tu_j, u_vec, w, a_trail.reborrow_mut())?;
         }
 
@@ -380,7 +380,7 @@ pub(crate) fn bidiag_unblocked_col_major(
                         a.reborrow_mut()
                             .submatrix_mut(j + 1, j + 1, m - j - 1, rlen)?;
                     let w = &mut work[..m - j - 1];
-                    gemv_into(0.0, w, 1.0, a_bot_right.as_ref(), rslice)?;
+                    gemv_panel_into(0.0, w, 1.0, a_bot_right.as_ref(), rslice)?;
                     ger_into(-tv_j, w, rslice, a_bot_right.reborrow_mut())?;
                 }
             }
@@ -430,7 +430,7 @@ fn reduce_panel_dlabrd(
                         .ok_or_else(|| Error::InvalidInput {
                             detail: "reduce_panel_dlabrd requires column-major storage".to_owned(),
                         })?;
-                gemv_into(1.0, &mut col_slice[l..mr], -1.0, v_prev, &z_buf[..l])?;
+                gemv_panel_into(1.0, &mut col_slice[l..mr], -1.0, v_prev, &z_buf[..l])?;
             }
 
             for p in 0..l {
@@ -445,7 +445,7 @@ fn reduce_panel_dlabrd(
                         .ok_or_else(|| Error::InvalidInput {
                             detail: "reduce_panel_dlabrd requires column-major storage".to_owned(),
                         })?;
-                gemv_into(1.0, &mut col_slice[l..mr], -1.0, x_prev, &z_buf[..l])?;
+                gemv_panel_into(1.0, &mut col_slice[l..mr], -1.0, x_prev, &z_buf[..l])?;
             }
         }
 
@@ -484,19 +484,25 @@ fn reduce_panel_dlabrd(
 
             let m_rect = m_ref.submatrix(l, l + 1, mr - l, nc - l - 1)?;
             crate::spectral::parallel_segments(par, y_sub, PAR_GEMV_MIN, |offset, chunk| {
-                gemv_t_into(0.0, chunk, 1.0, m_rect.subcols(offset, chunk.len())?, v_l)
+                gemv_panel_into(
+                    0.0,
+                    chunk,
+                    1.0,
+                    m_rect.subcols(offset, chunk.len())?.transpose(),
+                    v_l,
+                )
             })?;
 
             if l > 0 {
                 let v_prev = m_ref.submatrix(l, 0, mr - l, l)?;
                 let y_prev = y_prev_cols.as_ref().submatrix(l + 1, 0, nc - l - 1, l)?;
-                gemv_t_into(0.0, &mut z_buf[..l], 1.0, v_prev, v_l)?;
-                gemv_into(1.0, y_sub, -1.0, y_prev, &z_buf[..l])?;
+                gemv_panel_into(0.0, &mut z_buf[..l], 1.0, v_prev.transpose(), v_l)?;
+                gemv_panel_into(1.0, y_sub, -1.0, y_prev, &z_buf[..l])?;
 
                 let x_prev = x_mat.as_ref().submatrix(l, 0, mr - l, l)?;
                 let u_prev_t = right.as_ref().submatrix(0, l + 1, l, nc - l - 1)?;
-                gemv_t_into(0.0, &mut z_buf[..l], 1.0, x_prev, v_l)?;
-                gemv_t_into(1.0, y_sub, -1.0, u_prev_t, &z_buf[..l])?;
+                gemv_panel_into(0.0, &mut z_buf[..l], 1.0, x_prev.transpose(), v_l)?;
+                gemv_panel_into(1.0, y_sub, -1.0, u_prev_t.transpose(), &z_buf[..l])?;
             }
 
             scal(tu_val, y_sub);
@@ -518,14 +524,14 @@ fn reduce_panel_dlabrd(
         }
         {
             let y_inc = y_mat.as_ref().submatrix(l + 1, 0, rlen, l + 1)?;
-            gemv_into(1.0, rslice, -1.0, y_inc, &z_buf[..=l])?;
+            gemv_panel_into(1.0, rslice, -1.0, y_inc, &z_buf[..=l])?;
         }
         if l > 0 {
             for p in 0..l {
                 z_buf[p] = x_mat[(l, p)];
             }
             let u_prev_t = right.as_ref().submatrix(0, l + 1, l, rlen)?;
-            gemv_t_into(1.0, rslice, -1.0, u_prev_t, &z_buf[..l])?;
+            gemv_panel_into(1.0, rslice, -1.0, u_prev_t.transpose(), &z_buf[..l])?;
         }
 
         let (e_val, tv_val) = checked_reflector(householder_reflector(rslice))?;
@@ -549,19 +555,19 @@ fn reduce_panel_dlabrd(
 
             let m_sub = m_ref.submatrix(l + 1, l + 1, mr - l - 1, rlen)?;
             crate::spectral::parallel_segments(par, x_sub, PAR_GEMV_MIN, |offset, chunk| {
-                gemv_into(0.0, chunk, 1.0, m_sub.subrows(offset, chunk.len())?, rslice)
+                gemv_panel_into(0.0, chunk, 1.0, m_sub.subrows(offset, chunk.len())?, rslice)
             })?;
 
             let y_inc = y_mat.as_ref().submatrix(l + 1, 0, rlen, l + 1)?;
             let v_inc = m_ref.submatrix(l + 1, 0, mr - l - 1, l + 1)?;
-            gemv_t_into(0.0, &mut z_buf[..=l], 1.0, y_inc, rslice)?;
-            gemv_into(1.0, x_sub, -1.0, v_inc, &z_buf[..=l])?;
+            gemv_panel_into(0.0, &mut z_buf[..=l], 1.0, y_inc.transpose(), rslice)?;
+            gemv_panel_into(1.0, x_sub, -1.0, v_inc, &z_buf[..=l])?;
 
             if l > 0 {
                 let u_prev_t = right.as_ref().submatrix(0, l + 1, l, rlen)?;
                 let x_prev = x_prev_cols.as_ref().submatrix(l + 1, 0, mr - l - 1, l)?;
-                gemv_into(0.0, &mut z_buf[..l], 1.0, u_prev_t, rslice)?;
-                gemv_into(1.0, x_sub, -1.0, x_prev, &z_buf[..l])?;
+                gemv_panel_into(0.0, &mut z_buf[..l], 1.0, u_prev_t, rslice)?;
+                gemv_panel_into(1.0, x_sub, -1.0, x_prev, &z_buf[..l])?;
             }
 
             scal(tv_val, x_sub);
@@ -852,7 +858,7 @@ pub(crate) fn blocked_qr_prereduce(
                 let v_vec = &v_full[j..m];
                 let mut panel_rem = right.submatrix_mut(j, 0, m - j, rem_panel)?;
                 let w = &mut work[..rem_panel];
-                gemv_t_into(0.0, w, 1.0, panel_rem.as_ref(), v_vec)?;
+                gemv_panel_into(0.0, w, 1.0, panel_rem.as_ref().transpose(), v_vec)?;
                 ger_into(-tau, v_vec, w, panel_rem.reborrow_mut())?;
             }
 

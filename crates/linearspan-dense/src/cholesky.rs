@@ -19,9 +19,10 @@
 
 use linearspan_blas::{
     axpy,
+    blas2::gemv_panel_into,
     blas3::{syrk_lower_into_with_frame, trsm_llt_left_in_place},
-    gemv_into, gram_xtx_into, trsm_lower_left_in_place, trsm_lower_t_left_in_place,
-    trsv_lower_in_place, trsv_lower_t_in_place,
+    gram_xtx_into, trsm_lower_left_in_place, trsm_lower_t_left_in_place, trsv_lower_in_place,
+    trsv_lower_t_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
@@ -213,7 +214,7 @@ fn factor_panel_column(
                 *coeff = left[k * ld + j];
             }
             let panel = MatRef::from_strided_slice(&left[j..], n - j, j, 1, ld)?;
-            gemv_into(1.0, active, -1.0, panel, coeffs)?;
+            gemv_panel_into(1.0, active, -1.0, panel, coeffs)?;
         }
         diag += active[0];
     }

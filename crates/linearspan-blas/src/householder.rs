@@ -19,7 +19,7 @@ use linearspan_core::{
 };
 
 use crate::blas1::{transpose_tile_col_to_row, with_fma};
-use crate::blas2::gemv_t_into;
+use crate::blas2::gemv_panel_into;
 use crate::blas3::gemm_workspace_bytes;
 use crate::simd::{axpy_scalar_4way, gemm_dispatch_with_frame};
 
@@ -230,13 +230,13 @@ pub fn build_block_householder_t(
             let v_bot_left = v.submatrix(j + 1, 0, tail_len, j)?;
             let v_tail_view = v.submatrix(j + 1, j, tail_len, 1)?;
             if let Some(v_tail_slice) = v_tail_view.try_as_col_major_slice() {
-                gemv_t_into(1.0, z, -tau_j, v_bot_left, v_tail_slice)?;
+                gemv_panel_into(1.0, z, -tau_j, v_bot_left.transpose(), v_tail_slice)?;
             } else {
                 let scratch_tail = &mut v_tail_buf[..tail_len];
                 for (idx, slot) in scratch_tail.iter_mut().enumerate() {
                     *slot = v[(j + 1 + idx, j)];
                 }
-                gemv_t_into(1.0, z, -tau_j, v_bot_left, scratch_tail)?;
+                gemv_panel_into(1.0, z, -tau_j, v_bot_left.transpose(), scratch_tail)?;
             }
         }
 
