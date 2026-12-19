@@ -20,6 +20,9 @@
 
 ### 1.2 BLAS-2 (`f64`, layout-aware unit-stride row/col dispatch, `*_into` zero-alloc)
 - `gemv_into(beta, y, alpha, a, x)` and `gemv_t_into(beta, y, alpha, a, x)` (plus allocating `gemv`, `gemv_t`) — eliminates 6× duplicated `mat_vec_mul` / `mat_t_vec_mul` in `so-dev` & `alfa.rs`
+  - Validate the shape, logical size and finite coefficients before modifying `y`. Zero `alpha` ignores the product. Zero `beta` ignores the old output. Only an exact zero of `x` masks its corresponding matrix terms. A rounded `alpha * x[j]` may underflow while the full product is representable. Report non-finite matrix entries by column-major index in the original input, even for the transpose.
+  - Preserve the layout's FMA order for ordinary rows. For products outside the safe exponent window, retry the whole affected output using exact triple products including the old output term. Reject an out-of-range retry with `NumericalInstability`. Preflight those rows before writing any result.
+  - The internal `blas2::gemv_panel_into` takes the already oriented view for QR, SVD, SymEig, LU, Cholesky and compact Householder updates. It checks the shape and keeps the ordered kernel for solver intermediates. The calling solver validates its inputs and controls the range of the completed operation. For instance, a tiny reflector tail may round to zero before the solver adds the head. The [SVD solve](../architecture/numerics.md#how-a-nonzero-scale-can-still-lose-a-mode) protects projections that can grow after scaling.
 - `symv_into(beta, y, alpha, a_sym, x)` and `quad_form(v, m)` ($v^\top M v$) — `alfars-risk/src/attribution.rs`, `alfars-book/src/erc.rs`, `so-reg`, `so-panel`, `so-tsa`
   - The internal `blas2::symv_lower_panel_into(y, panel, x)` supports SymEig tridiagonalization in `linearspan-dense`. It overwrites y with both symmetric contributions from the first k lower columns of an n × n matrix. The panel must be column-major with n rows and k ≤ n columns. Each dot includes the full column tail. SymEig combines the panel outputs in fixed column order for every worker count.
 - `ger_into(alpha, x, y, a)` (rank-1 outer product update) — `so-linalg/src/view.rs`
@@ -68,7 +71,10 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
   factor that is not checked directly. A non-finite operand cannot
   produce a finite dot product. If any staged sum is non-finite,
   leave the output untouched and check both factors to distinguish
-  arithmetic overflow from invalid input.
+  arithmetic overflow from invalid input. With one eight-row strip,
+  four-row groups from the leading columns jointly cover every
+  left row and leading right column. A non-finite sum of those
+  groups and the remaining right columns also triggers this check.
 - For a single depth panel, the [streaming kernel](../../../crates/linearspan-blas/src/simd/stream.rs)
   checks one 8 × 6 tile per complete group of six columns. It cycles
   through the row blocks and checks any trailing columns directly.
@@ -91,7 +97,15 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
   This hint never enables an instruction set or changes thread affinity.
 - Row-major [GEMV](../../../crates/linearspan-blas/src/simd/x86_avx2_blas12.rs)
   interleaves up to eight rows. Aligning long rows rotates then restores
-  the four independent FMA lanes before the final sum.
+  the four independent FMA lanes before the final sum. Public calls
+  can stage up to 1,024 outputs on the stack. During the matrix loads,
+  subtracting the biased exponent of $2^{-256}$ from each encoding
+  leaves exponent bits 9 and 10 clear exactly for magnitudes in
+  $[2^{-256},2^{256})$. Combine the flags by bitwise OR. Check the
+  remaining entries separately, including the peeled ends. A zero can
+  fail this conservative test. Keep completed rows private and check
+  the remaining rows with the ordinary range scan before copying to
+  `y`. A genuine exception returns to the validator on the original view.
 
 These are implementation choices. Check the [performance targets](../release-readiness.md)
 on the caller's layouts and sizes before making speed claims.

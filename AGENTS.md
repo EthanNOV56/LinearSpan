@@ -34,7 +34,7 @@ Mechanically enforced by [tools/policy.toml](tools/policy.toml),
   `lapack-src`, `openblas-src`, `lapack-sys`, `lax`, `num-complex`,
   `statrs` and `thiserror`. Only the private `linearspan-bench` crate may
   depend on benchmark libraries, including the optional
-  [ndarray-linalg adapter](docs/developer/verification/benchmarks.md#optional-native-comparisons).
+  [ndarray-linalg adapter](docs/developer/verification/benchmarks.md#native-benchmark-suites).
 - **Optional features default OFF for external deps:** `rayon` and `serde` must remain optional and **off by default** so `arborsum` and lean Rust consumers pay zero external dependencies. `simd` is enabled by default and disabling it must compile a 100% pure-safe scalar fallback.
 - **Edition, MSRV & License:** Rust `edition = "2024"`, `resolver = "3"`, `rust-version = "1.88"`, `MIT OR Apache-2.0`. Never use post-1.88 `std` APIs in production crates (mechanically verified by `just msrv`).
 - **Structural hygiene:** Zero `mod.rs`, zero `#[path = ...]`, zero production `pub use *`, zero single-file subdirectories, and every production source file strictly bounded to `<= 1,550` LOC.

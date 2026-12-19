@@ -48,7 +48,7 @@ licenses for specific package versions. [The policy check](../../../tools/check_
 rejects those packages anywhere in the publishable graph, including build,
 development and platform-specific dependencies with all features enabled.
 Review these exceptions when versions change. Eigen and CHOLMOD run in a
-[separate executable](../verification/benchmarks.md#optional-native-comparisons).
+[separate executable](../verification/benchmarks.md#native-benchmark-suites).
 
 ---
 

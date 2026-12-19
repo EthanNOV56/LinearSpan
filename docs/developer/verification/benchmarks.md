@@ -259,6 +259,12 @@ With odd counts one side gets an extra consecutive batch, which can
 change the median for cache-sensitive operations. Strict comparisons
 reject unbalanced sampled pairs.
 
+Use `cargo build --release -p linearspan-bench` for timings. The CLI
+rejects timing modes and the ecosystem worker when Rust debug assertions
+are enabled. This catches accidental development builds, including renamed
+executables. Record the build command and binary digest too. A custom
+profile can disable assertions without enabling optimization.
+
 The TSV records the baseline and version, validation status, warm-up
 count, calls per batch and the elapsed time of each batch in integer
 nanoseconds, in measurement order. The comparison tool recomputes
@@ -410,10 +416,11 @@ residual limits are 1e-11 for banded SPD, 1e-12 for the direct sparse
 solve and 1e-10 for CG. The Lyapunov shift terminates after 32 powers,
 giving an independent finite sum for the solution.
 
-## Optional native comparisons
+## Native benchmark suites
 
 The following suites reuse the [same fixtures and sample counts](../../../tools/ecosystem_plan.py).
-They have separate reports and do not change the 0.1.0 workload list.
+Both are part of the [0.1.0 comparison](../release-readiness.md#performance-decision).
+Their native dependencies are only needed to run these benchmarks.
 Both compare Cholesky, LU with a solve, symmetric eigenpairs and thin SVD at
 orders 128 and 512, plus a 50,000 × 20 least-squares fit. Single-thread
 runs also cover two rectangular rank-one SVDs and a spectral cutoff.

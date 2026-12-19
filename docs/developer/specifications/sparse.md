@@ -68,7 +68,8 @@
 
 ## 2. Verification & Accuracy Gates
 
-- `SparseCholesky` and `solve_spd_cg` verified against dense `Cholesky` and SciPy (`scipy.sparse.linalg.spsolve` / CHOLMOD reference) on banded, 2D-grid Laplacian, block-arrow, and random diagonally-dominant SPD sparse graphs (`<= 1e-12` direct, `<= 1e-10` PCG).
+- Compare [sparse Cholesky](../../../crates/linearspan-sparse/src/cholesky.rs) with a dense reference on banded, grid, block-arrow and random SPD matrices. Check [Jacobi-PCG](../../../crates/linearspan-sparse/src/pcg.rs) against known solutions on grids and tridiagonal systems.
+- For the [10 × 10 shifted grid](../../../crates/linearspan-bench/src/scipy.rs), check both the solution against [SciPy `spsolve`](../../../tools/scipy_oracles.py) and the relative residual. Require at most `1e-12` for the direct solve and `1e-10` for PCG. The [50 × 50 grid benchmark](../verification/benchmarks.md#native-benchmark-suites) separately compares the direct solve with Eigen and CHOLMOD.
 - `amd_order` fill-in (`nnz(L)`) must beat natural ordering on 2D grid Laplacians and arrow graphs. Check prescribed permutations against explicit elimination on bipartite graphs, including degree ties and dense rows.
-- `solve_banded_spd` and `banded_spd_trace_ainv_b` verified against exact dense `Cholesky::inverse` on $b \in \{1, 2, 3, 5\}$ (`<= 1e-11`), plus $n = 100{,}000$ HP-filter scale test.
+- Check [banded solves and Takahashi traces](../../../crates/linearspan-sparse/src/banded.rs) against dense Cholesky solves and an explicit inverse at bandwidths 1, 2, 3 and 5 with tolerance `1e-11`. Check the residual and preservation of a linear trend for a 100,000-row bandwidth-2 system.
 - Verify `CsrView::slice_rows` preserves the core relative-offset invariants and the numerical constructor rejects the same non-finite payloads that core storage accepts.

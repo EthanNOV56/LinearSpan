@@ -91,16 +91,43 @@ That covers the uncertainty of both orders. A possible tie replays the
 serial calculation. This preserves the serial result at ordinary scales.
 Rounding the individual squares can still change the last bit of the norm.
 
-For 8 to 64 inputs, a short integer proof can justify adding squares in
-independent groups. Subtract one from each input bit pattern and take
-the bitwise AND, ignoring the sign. Both signed zeros contribute 63
-ones. Let $L$ be the resulting biased exponent and $t$ the number of
-trailing ones in the 52 fraction bits. For each nonzero input the
-original exponent is at least $L$ and the significand has at least $t$
-trailing zeros. Thus when $573<L<2047$ every finite nonzero input is
-normal and a multiple of $U=2^{L+t-1075}$. Its square cannot underflow.
+### Grouping short sums without moving the last bit
 
-Accept the grouped result $Y$ only if $Y<2^{900}$ and
+For 8 to 64 inputs, skip leading signed zeros and try two independent
+sums of squares. Either of two tests can show that their combination
+agrees bit for bit with the serial compensated sum.
+
+**An upper bound from the bits.** Round the first nonzero biased exponent
+down to a multiple $M$ of 64. Take the bitwise OR of the input encodings.
+Its exponent $E$ bounds every biased exponent from above. Its fraction
+has $t$ trailing zeros, shared by every significand, with $0\le t\le52$.
+This test requires $576\le M<1472$ and $E+30\le M+t$.
+
+Then $E\le M+22$, so the high five exponent bits match those of $M$.
+An input missing any of these set bits has exponent at most $E-64\le M-42$.
+All remaining terms, including the first, have exponents in $[M,M+22]$.
+They are integer multiples of $U=2^{M+t-1075}$, with coefficients smaller
+in magnitude than $2^{53-t+E-M}\le2^{23}$. Even 64 squared coefficients
+sum to less than $2^{52}$ and $U^2\ge2^{-938}$. Every sum of these
+larger squares is exact.
+
+Each smaller square rounds to at most $T=2^{2M-2128}$. By monotonicity
+a group of $k$ such terms sums to at most $kT$, an exact bound. The first
+large square is at least $2^{82}T$, so even $64T$ cannot change the
+rounded sum once a large square is present. The serial method starts
+with a large square. Only small squares enter its correction, which is
+also bounded by $64T$. Thus the two orders agree before the square root.
+
+**A lower bound from the bits.** Subtract one from each bit pattern
+and take their AND, ignoring the sign. Both signed zeros contribute
+63 ones. This is also the complement of the OR of the wrapping negatives.
+Let $L$ be the resulting biased exponent and $t$ the number of trailing
+ones in the 52 fraction bits. The original exponent of each nonzero
+input is at least $L$ and its significand has at least $t$ trailing
+zeros. For $573<L<2047$ every finite nonzero input is normal and a
+multiple of $U=2^{L+t-1075}$. Its square cannot underflow.
+
+Accept the grouped result $Y$ in this test only if $Y<2^{900}$ and
 $Y<2^{53} U^2$. In units of $U^2$, every integer below $2^{53}$ is
 exactly representable in the admitted range. A first product or sum
 reaching the boundary cannot round below that power of two. No later
@@ -1057,11 +1084,38 @@ exponent extends this to $[-3171,3186]$. The
 $\pm3200$ and uses 200 64-bit words per sign. The divisions and computed
 singular vectors still carry floating-point error.
 
+The common window must protect both projections. For example, take
+$A=(2^{-200},2^{-800},0)^\top$ and $b=(0,2^{-600},2^{600})^\top$.
+The leading left vector has second component about $2^{-600}$.
+Its dot product with $b$ rounds to zero at the original scale, although
+division by the singular value gives a representable $2^{-1000}$.
+Keeping the RHS alone in range would not suffice.
+
+On the shared path, nonzero entries of the retained bases and both
+scaled vectors have exponents at least $-459$. Each is a multiple of
+$2^{-511}$, so any product and any cancellation live on a grid no
+finer than $2^{-1022}$. Scaled vector exponents are at most $459$,
+leaving headroom for every term in an addressable vector. Otherwise the
+solve uses separate exponents.
+
+A representable product can still disappear before cancellation. For
+$A=(1,1,1,0,1)^\top$ and $b=(2^{60},1,-2^{60},0,t)^\top$, the answer is
+$(1+t)/4$. Adding the first two terms before cancellation can leave only
+$t/4$. Test both $t=0$ and $t=1$. For a row $a$ of $U^\top$ or $V$,
+$\sum_j |a_j x_j| \le \|a\|_2 \sqrt n \max_j|x_j|$ with row norm at most
+one up to roundoff. The solve retries just the rows whose computed
+magnitude is within $8\varepsilon n\sqrt n \max_j|x_j|$ of zero, using
+an exact sum of the products. Errors in the computed singular vectors
+remain outside this screening test.
+
 One subtlety is $b\in\mathrm{Null}(A^\top)$. The computed left basis can
 leave projection noise. Returning zero on the separate-exponent path
 requires the entire result to lie below half a subnormal ULP and each
-nonzero projection to be small relative to $\sum_i|u_{ij}b_i|$. A large
-unrelated entry of $b$ cannot mask genuine underflow of an isolated term.
+nonzero projection to be small relative to **every active product**.
+Two large terms can cancel exactly, leaving a genuine small term. For
+$A=(2,2,2,2)^\top$ and $b=(1,-1,2^{-1074},0)^\top$, the true solution
+$2^{-1077}$ is outside the output range. Comparing only with the sum of
+absolute products could mistake this underflow for projection noise.
 The [regression tests](../../../crates/linearspan-dense/tests/spectral_regressions.rs)
 cover both outcomes. The rational oracle checks each component, since
 a normwise error would miss total loss of the smaller one.

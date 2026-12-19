@@ -39,7 +39,7 @@ and tests the tools themselves. No published crate requires Python.
 | Features or dispatch | `just lint-no-simd`, `cargo test --no-default-features --features dense,sparse` and `cargo test --workspace --all-features` |
 | Audited low-level files | `just miri` and `just miri-avx2` with nightly Miri. Check the [allowlist](../../tools/policy.toml) first. |
 | Scratch or allocation behavior | Run the affected crate's `zero_alloc_*` integration test. Warm the operation at the measured shape and thread budget. |
-| Package contents | `just publish-check` lists the five archives and compiles them against a fresh local registry. It saves verified `.crate` files under Cargo’s `target/package/` directory. |
+| Package contents | `just publish-check` lists and compiles the five packages against a fresh local registry, then compares the license texts in each archive with the workspace copies. It saves verified `.crate` files under Cargo’s `target/package/` directory. |
 
 ## Evaluate accuracy and speed
 
@@ -49,7 +49,7 @@ and tests the tools themselves. No published crate requires Python.
 - `just bench --bench-small` times small Rust kernels.
   `just bench-ecosystem --smoke` checks the Rust and NumPy benchmark
   adapters. `just bench-ecosystem --scipy` times the separate solver suite.
-  For [optional native comparisons](verification/benchmarks.md#optional-native-comparisons),
+  For the [native benchmark suites](verification/benchmarks.md#native-benchmark-suites),
   run `just bench-ndarray-linalg` or `just bench-eigen`.
   Use [compare_benchmarks.py](../../tools/compare_benchmarks.py) to score
   repeated runs as described in the [measurement protocol](verification/benchmarks.md).

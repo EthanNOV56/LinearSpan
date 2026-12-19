@@ -26,7 +26,7 @@ The top-level [logo](logo.svg), [signature](signature.svg), [mark](mark.svg) and
 
 ## Construction
 
-The grid uses the basis (1, 0) and (3/8, 1) in Cartesian coordinates. The upper diagonal edge of the teal strip runs 32 units across and 24 down. Its length is 40. At eight drawing units per step, that gives the 3–4–5 triangle from the [Quickstart](../../README.md#quickstart) example, `l2_norm(&[3.0, -4.0]) == 5.0`. The [construction drawing](construction.svg) shows the geometry. The favicon uses wider gaps for small screens.
+The grid uses the basis (1, 0) and (3/8, 1) in Cartesian coordinates. The upper diagonal edge of the teal strip runs 32 units across and 24 down. Its length is 40. At eight drawing units per step, that gives the 3–4–5 triangle from the [crate-level example](../../crates/linearspan/src/lib.rs), `l2_norm(&[3.0, -4.0]) == 5.0`. The [construction drawing](construction.svg) shows the geometry. The favicon uses wider gaps for small screens.
 
 | Theme | Ink | Blue | Teal | Background | Slogan |
 | --- | --- | --- | --- | --- | --- |
