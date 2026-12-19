@@ -219,6 +219,12 @@ pub fn l2_norm(values: &[f64]) -> f64 {
     dense_norm(values)
 }
 
+fn zero_block<const N: usize>(block: &[f64; N]) -> bool {
+    // Drop the sign bit after reduction. This skips both signed zeros
+    // but keeps subnormals, infinities and every NaN payload.
+    block.iter().fold(0_u64, |bits, x| bits | x.to_bits()) << 1 == 0
+}
+
 // A zero square changes neither the running sum nor its compensation.
 // For long, mostly empty vectors, skip zero blocks and run the same norm
 // on the remaining entries in their original order. The striped path
@@ -227,14 +233,9 @@ pub fn l2_norm(values: &[f64]) -> f64 {
 fn compact_norm(values: &[f64]) -> Option<f64> {
     const GROUP: usize = 8;
     const WIDTH: usize = 4 * GROUP;
-    fn zero<const N: usize>(block: &[f64; N]) -> bool {
-        // Drop the sign bit after reduction. This skips both signed zeros
-        // but keeps subnormals, infinities and every NaN payload.
-        block.iter().fold(0_u64, |bits, x| bits | x.to_bits()) << 1 == 0
-    }
     let (blocks, tail) = values.as_chunks::<WIDTH>();
     // Bound the speculative work on dense inputs before compacting.
-    if !blocks.iter().take(4).any(zero) {
+    if !blocks.iter().take(4).any(zero_block) {
         return None;
     }
     let mut active = [0.; 128];
@@ -253,14 +254,14 @@ fn compact_norm(values: &[f64]) -> Option<f64> {
     #[inline(never)]
     fn gather(block: &[f64; WIDTH], collect: &mut impl FnMut(&[f64]) -> Option<()>) -> Option<()> {
         for group in block.as_chunks::<GROUP>().0 {
-            if !zero(group) {
+            if !zero_block(group) {
                 collect(group)?;
             }
         }
         Some(())
     }
     for block in blocks {
-        if !zero(block) {
+        if !zero_block(block) {
             gather(block, &mut collect)?;
         }
     }
@@ -282,15 +283,91 @@ fn ordinary_short_squares(values: &[f64], lower_known: bool) -> Option<f64> {
         .then_some(sum + correction)
 }
 
-// Use independent sums only when their final exponent proves that
-// all the squares and all the additions were exact. Otherwise retain
-// the serial compensation or let the caller handle extreme scales.
-fn short_squares(values: &[f64]) -> Option<f64> {
-    const BLOCK: usize = 8;
+const SHORT_BLOCK: usize = 8;
+
+// Accumulate the same two trial sums for both proofs. OR of the raw
+// bits gives an upper exponent bound. OR of their wrapping negatives
+// complements the AND of their predecessors, giving a lower bound.
+// Either signed zero is neutral in the low 63 bits of both ORs.
+#[inline(always)]
+fn short_trial<const DIRECT: bool>(values: &[f64]) -> (u64, f64) {
+    let bits = |x: f64| {
+        if DIRECT {
+            x.to_bits()
+        } else {
+            x.to_bits().wrapping_neg()
+        }
+    };
+    let mut sums = [0.; 2];
+    let mut masks = [0u64; 2];
+    let mut rest = values;
+    while let Some((block, tail)) = rest.split_first_chunk::<SHORT_BLOCK>() {
+        for i in 0..2 {
+            let [a, b, c, d] = [block[i], block[i + 2], block[i + 4], block[i + 6]];
+            masks[i] |= (bits(a) | bits(b)) | (bits(c) | bits(d));
+            sums[i] += (a * a + b * b) + (c * c + d * d);
+        }
+        rest = tail;
+    }
+    if let Some((block, tail)) = rest.split_first_chunk::<4>() {
+        for i in 0..2 {
+            let [a, b] = [block[i], block[i + 2]];
+            masks[i] |= bits(a) | bits(b);
+            sums[i] += a * a + b * b;
+        }
+        rest = tail;
+    }
+    if let Some((block, tail)) = rest.split_first_chunk::<2>() {
+        for i in 0..2 {
+            let a = block[i];
+            masks[i] |= bits(a);
+            sums[i] += a * a;
+        }
+        rest = tail;
+    }
+    let mut total = sums[0] + sums[1];
+    let mut mask = masks[0] | masks[1];
+    if let Some(&x) = rest.first() {
+        mask |= bits(x);
+        total += x * x;
+    }
+    (mask, total)
+}
+
+// At most 23 coefficient bits leave room for 64 exact squares.
+// Enlarging the OR can only increase the exponent and decrease
+// the count of common trailing fraction zeros.
+#[inline]
+fn short_grid_fits(bits: u64, bucket: u64) -> bool {
+    let upper = (bits >> 52) & 0x7ff;
+    let trailing = u64::from((bits | (1_u64 << 52)).trailing_zeros());
+    upper + 30 <= bucket + trailing
+}
+
+// Use the trial only if it agrees bit for bit with the compensated
+// sum. A failed proof replays that sum or requests the full peak scan.
+fn short_squares(mut values: &[f64]) -> Option<f64> {
     const LOW_BITS: u64 = (1 << 26) - 1;
     const SQUARE_LIMIT: u64 = (HI_THRESH * HI_THRESH).to_bits() >> 52;
-    if !(BLOCK..=64).contains(&values.len()) {
+    if !(SHORT_BLOCK..=64).contains(&values.len()) {
         return None;
+    }
+    // A leading run of signed zeros contributes neither a square nor a
+    // correction. Avoid setting up the trial sum for a zero vector.
+    if values[0].to_bits() << 1 == 0 {
+        while let Some((block, tail)) = values.split_first_chunk::<SHORT_BLOCK>()
+            && zero_block(block)
+        {
+            values = tail;
+        }
+        while let Some((&x, tail)) = values.split_first()
+            && x.to_bits() << 1 == 0
+        {
+            values = tail;
+        }
+        if values.is_empty() {
+            return Some(0.);
+        }
     }
     // A normal number with fewer than 26 trailing fraction zeros
     // needs at least 28 bits. Its squared integer cannot fit in 53.
@@ -305,63 +382,59 @@ fn short_squares(values: &[f64]) -> Option<f64> {
         return ordinary_short_squares(values, true);
     }
 
-    let (blocks, rest) = values.as_chunks::<BLOCK>();
-    // Subtraction never moves the sign into the magnitude bits.
-    // Either signed zero contributes 63 ones. For other values the
-    // biased exponent can only decrease, and each trailing zero in
-    // the original fraction becomes a trailing one.
-    let mut lower = [u64::MAX; 4];
-    for block in blocks {
-        for row in block.as_chunks::<4>().0 {
-            for i in 0..4 {
-                lower[i] &= row[i].to_bits().wrapping_sub(1);
-            }
+    // Let M be the first exponent rounded down to a multiple of 64.
+    // With at most 52 trailing zeros we need an offset <= 22.
+    // Even at offset zero we still need at least 30 trailing zeros.
+    // These cheap checks can rule out the direct proof up front.
+    let first = values[0].to_bits();
+    let bucket = (first >> 52) & 0x7c0;
+    let (mask, total) = if (576..1472).contains(&bucket)
+        && (first >> 52) & 63 <= 22
+        && first & ((1 << 30) - 1) == 0
+    {
+        let (union, squares) = short_trial::<true>(values);
+        // OR contains the bits of every exponent. With upper <= M+22,
+        // its high five bits match M. Every exponent is then in
+        // [M, M+22] or at most M-42, since dropping a high bit costs
+        // at least 64. The first value supplies a large term. M and
+        // M+22 are strictly inside the ordinary range.
+        //
+        // Large terms in units of 2^(M+trailing-1075) have fewer
+        // than 2^(53-trailing+upper-M) <= 2^23 units in magnitude.
+        // Their squares and all sums of at most 64 are exact.
+        // Each small square is at most T = 2^(2M-2128), while each
+        // large square is at least 2^82 T. Any small subtree is at
+        // most 64 T and is absorbed. The serial sum starts with a
+        // large term, so only small squares enter the correction.
+        // Even 64 T cannot reach a midpoint at least 2^(82-54) T away.
+        if short_grid_fits(union, bucket) {
+            return Some(squares);
         }
-    }
-
-    let mut floor = lower.into_iter().fold(u64::MAX, |a, b| a & b);
-    for x in rest {
-        floor &= x.to_bits().wrapping_sub(1);
-    }
-
-    let low = (floor >> 52) & 0x7ff;
-    if !(1 + (LO_THRESH.to_bits() >> 52)..0x7ff).contains(&low) {
-        if floor & (i64::MAX as u64) == i64::MAX as u64 {
-            return Some(0.);
+        // Reuse the sums. A full-precision term already rules out
+        // the lower-bound proof, so avoid rescanning in that case.
+        if union & LOW_BITS != 0 {
+            // The first term's bucket supplies the lower bound.
+            return ordinary_short_squares(values, true);
         }
-        return ordinary_short_squares(values, false);
-    }
-    if floor & LOW_BITS != LOW_BITS {
-        return ordinary_short_squares(values, true);
-    }
-    let mut left = [0.; 2];
-    let mut right = [0.; 2];
-    for block in blocks {
-        for k in 0..2 {
-            let [a, b, c, d] = [block[k], block[k + 2], block[k + 4], block[k + 6]];
-            left[k] += a * a + b * b;
-            right[k] += c * c + d * d;
+        let mut mask = 0u64;
+        for &x in values {
+            mask |= x.to_bits().wrapping_neg();
         }
-    }
-    let mut sums = [left[0] + right[0], left[1] + right[1]];
-    let (pairs, tail) = rest.as_chunks::<2>();
-    for &[a, b] in pairs {
-        sums[0] += a * a;
-        sums[1] += b * b;
-    }
-    let sum = sums[0] + sums[1];
-    let total = tail.iter().fold(sum, |sum, &x| sum + x * x);
-
+        (mask, squares)
+    } else {
+        short_trial::<false>(values)
+    };
+    let low = (!mask >> 52) & 0x7ff;
     // A high or non-finite trial total cannot certify the range.
     let exponent = total.to_bits() >> 52;
-    if exponent >= SQUARE_LIMIT {
+    if low <= LO_THRESH.to_bits() >> 52 || exponent >= SQUARE_LIMIT {
         return ordinary_short_squares(values, false);
     }
     // Each input is an integer multiple of U = 2^(low + zeros - 1075).
     // The first result reaching 2^53 U^2 cannot round below that power
     // of two, nor can nonnegative additions lower it. A strict bound
     // on the rounded total therefore certifies every partial sum.
-    let zeros = u64::from((floor & ((1_u64 << 52) - 1)).trailing_ones());
+    let zeros = u64::from((mask | (1_u64 << 52)).trailing_zeros());
     if exponent >= 2 * (low + zeros) - 1074 {
         return Some(serial_squares(values));
     }
@@ -848,6 +921,100 @@ mod tests {
             } else {
                 assert!(super::short_squares(&data).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn short_grid_checks_exponent_and_fraction_boundaries() {
+        for bucket in [576_u64, 1408] {
+            let large = f64::from_bits(bucket << 52);
+            let upper = bucket + 22;
+            // The closest possible missing high bit is 64 for the
+            // first bucket and 128 for the second.
+            let gap = if bucket == 576 { 64 } else { 128 };
+            for (bits, accepted) in [
+                (upper << 52, true),
+                ((upper - gap) << 52, true),
+                ((upper - 64) << 52, bucket == 576),
+                (1 << 30, true),
+                (1 << 29, false),
+                ((bucket + 23) << 52, false),
+            ] {
+                let mut values = [-f64::from_bits(bits); 64];
+                values[0] = large;
+                let (union, squares) = super::short_trial::<true>(&values);
+                assert_eq!(super::short_grid_fits(union, bucket), accepted);
+                let expected = super::serial_squares(&values);
+                if accepted {
+                    assert_eq!(squares, expected);
+                }
+                assert_eq!(super::short_squares(&values), Some(expected));
+                assert_eq!(l2_norm(&values), expected.sqrt());
+            }
+        }
+        // A grid alone cannot establish that magnitudes are ordinary.
+        let mut values = [pow2_f64(449); 8];
+        values[7] = pow2_f64(450);
+        assert_eq!(super::short_squares(&values), None);
+    }
+
+    #[test]
+    fn short_norm_absorbs_separated_scales_even_with_serial_corrections() {
+        // The largest permitted exponent for a small term, and
+        // the smallest large term, in three exponent ranges.
+        for biased in [576, 1088, 1344] {
+            let large = pow2_f64(biased - 1023);
+            let small = -pow2_f64(biased - 1023 - 42);
+            for n in 8..=64 {
+                let mut values = [small; 64];
+                let data = &mut values[..n];
+                for position in [0, n / 2, n - 1] {
+                    data[position] = large;
+                    let expected = large * large;
+                    assert_eq!(super::serial_squares(data), expected);
+                    assert_eq!(super::short_squares(data), Some(expected));
+                    assert_eq!(l2_norm(data), large);
+                    data[position] = small;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_norm_replays_inexact_trial_with_matching_exponents() {
+        // Identical exponents alone do not certify the sums. With
+        // 25-bit coefficients the two-lane trial misses by one ULP.
+        let mut data = [0.; 64];
+        let mut exact = 0_u64;
+        for (i, x) in data.iter_mut().enumerate() {
+            let coefficient = (1_u64 << 25) - 1 - (i % 5) as u64;
+            *x = coefficient as f64 * pow2_f64(-23);
+            exact += coefficient * coefficient;
+        }
+        let expected = exact as f64 * pow2_f64(-46);
+        assert_ne!(super::short_trial::<true>(&data).1, expected);
+        assert_eq!(super::serial_squares(&data), expected);
+        assert_eq!(super::short_squares(&data), Some(expected));
+        assert_eq!(l2_norm(&data), expected.sqrt());
+    }
+
+    #[test]
+    fn short_norm_skips_signed_zeros_before_every_tail() {
+        for start in 0..64 {
+            let mut data = [-0.; 64];
+            for (i, slot) in data[start..].iter_mut().enumerate() {
+                *slot = if i % 4 == 0 { -1. } else { pow2_f64(-27) };
+            }
+            for first in [1., 1.0_f64.next_up()] {
+                data[start] = first;
+                let expected = super::serial_squares(&data);
+                assert_eq!(super::short_squares(&data), Some(expected));
+                assert_eq!(l2_norm(&data).to_bits(), expected.sqrt().to_bits());
+            }
+            // The first nonzero value may itself need the exact path.
+            data.fill(-0.);
+            data[start] = -f64::from_bits(1);
+            assert_eq!(l2_norm(&data).to_bits(), 1);
         }
     }
 
