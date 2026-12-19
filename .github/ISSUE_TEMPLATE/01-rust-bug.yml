@@ -1,0 +1,36 @@
+name: "🐞 Rust bug"
+description: Report a build failure, panic or unexpected API behavior. For incorrect results, choose Numerical bug.
+title: "[bug] "
+labels: [bug]
+body:
+  - type: input
+    id: component
+    attributes:
+      label: Affected crate or API
+      placeholder: "linearspan-core, MatRef::subcols"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include a minimal Rust example or the failing Cargo command. Remove secrets and private paths.
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: What did you expect to happen? Include the exact error or panic message if available.
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the LinearSpan version or commit, rustc version, OS, target and Cargo features.
+    validations:
+      required: true

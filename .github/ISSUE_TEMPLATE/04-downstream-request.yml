@@ -1,0 +1,27 @@
+name: "✨ Feature or downstream API request"
+description: Propose a new operation, an API change or an integration with a downstream project.
+title: "[request] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: workload
+    attributes:
+      label: Caller and use case
+      description: Describe the consuming code or link to a LinearSpan specification. What is difficult with the current API?
+      placeholder: "A regression solver reuses one factorization for many right-hand sides stored in a row-major buffer."
+    validations:
+      required: true
+
+  - type: textarea
+    id: contract
+    attributes:
+      label: Desired behavior
+      description: Describe the inputs, outputs and failure cases. Include any constraints on layout, allocations or determinism.
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Example call or acceptance test
+      description: Show how you would use the API or verify its result against a reference implementation.

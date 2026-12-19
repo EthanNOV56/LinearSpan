@@ -1,0 +1,38 @@
+name: "⏱️ Performance regression"
+description: Report a slowdown, increased memory use or unexpected allocations in a hot loop.
+title: "[perf] "
+labels: [bug]
+body:
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload
+      description: Describe the operation, matrix shape, layout, sparsity and whether you reuse the workspace or factorization.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Benchmark command or minimal example
+      description: Include the build profile, feature flags, thread count and any CPU pinning. Use synthetic inputs.
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measurements and baseline
+      description: Compare the current and baseline versions using the same input. Include units, run counts and how you checked the output.
+      placeholder: |
+        Version or commit | Median time per solve | Allocations per solve
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the CPU model, OS, rustc version and any custom RUSTFLAGS.
+    validations:
+      required: true

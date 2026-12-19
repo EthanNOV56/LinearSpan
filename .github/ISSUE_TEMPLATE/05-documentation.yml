@@ -1,0 +1,21 @@
+name: "📖 Documentation improvement"
+description: Report an unclear explanation, a missing example or an error in the guides or API reference.
+title: "[docs] "
+labels: [documentation]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Page, API or topic
+      description: Give a link, file path or the name of the topic you looked for.
+      placeholder: "docs/user-guide/README.md"
+    validations:
+      required: true
+
+  - type: textarea
+    id: improvement
+    attributes:
+      label: What should change?
+      description: Describe what was unclear or missing. Suggest wording or an example if you have one.
+    validations:
+      required: true

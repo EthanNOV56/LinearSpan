@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "📚 User guide"
+    url: https://github.com/EthanNOV56/LinearSpan/blob/main/docs/user-guide/README.md
+    about: Find examples for matrix views, factorizations and solvers.
+  - name: "📋 Developer guide"
+    url: https://github.com/EthanNOV56/LinearSpan/blob/main/docs/developer/README.md
+    about: Check API contracts, crate boundaries and verification procedures.
+  - name: "📊 Benchmarks"
+    url: https://github.com/EthanNOV56/LinearSpan/blob/main/docs/developer/verification/benchmarks.md
+    about: Reproduce the published measurements and compare results.

@@ -1,0 +1,44 @@
+name: "📐 Numerical bug"
+description: Report inaccurate results, unexpected convergence or validation behavior, or differences across kernels or thread counts.
+title: "[numerical] "
+labels: [bug]
+body:
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Rust example
+      description: Include the operation, matrix dimensions and layout, input values or generator seed, and solver settings. Use synthetic data.
+      render: rust
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed result
+      description: Give the returned values or error. Include residuals, iteration counts or differing bits where relevant.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result and reference
+      description: Give the expected value, tolerance, invariant or Error variant. If comparing with another library, include its version and settings.
+      placeholder: "For a symmetric output, mirrored entries should have identical to_bits() values."
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the LinearSpan version or commit, rustc version, OS, CPU, Cargo features and thread count.
+    validations:
+      required: true
+
+  - type: textarea
+    id: comparisons
+    attributes:
+      label: Additional comparisons
+      description: If tested, how does the result change with SIMD disabled or with Par::Seq?
