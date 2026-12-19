@@ -13,17 +13,15 @@ systems through the `linearspan` crate. Requires Rust 1.88 or later.
 
 [User guide](docs/user-guide/README.md) · [Documentation](docs/README.md) · [Developer guide](docs/developer/README.md)
 
-**Pre-release.** The examples below use a local checkout. See the
-[0.1.0 criteria](docs/developer/release-readiness.md) for current status.
+[crates.io](https://crates.io/crates/linearspan) · [API reference](https://docs.rs/linearspan/0.1.0/linearspan/) · [Changelog](CHANGELOG.md)
 
 ## Solve a linear system
 
-To use a local checkout, adjust the dependency path below relative to your
-application’s `Cargo.toml`.
+Add LinearSpan to your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-linearspan = { path = "crates/linearspan" }
+linearspan = "0.1"
 ```
 
 For a symmetric positive definite (SPD) matrix, use Cholesky. This example solves

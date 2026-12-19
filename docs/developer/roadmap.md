@@ -2,34 +2,62 @@
 
 [Documentation](../README.md) · [Developer guide](README.md) · [0.1.0 criteria](release-readiness.md)
 
-## First release
+## Scope
 
-[0.1.0 remains pending](release-readiness.md). The
-[performance criteria](release-readiness.md#performance-decision) cover
-the main and small suites plus dot products, L2 norms, GEMM, LU
-with a solve, least squares and multi-column solves with a retained
-Cholesky factor. The 0.1.0 limit permits up to 1.5 times a baseline's
-elapsed time in each run. Continue to track every comparison where
-LinearSpan has yet to win consistently. Numerical, API, documentation and packaging checks
-apply across the library. Application maintainers verify their own
+[0.1.0](release-readiness.md) covers the existing linear algebra
+operations. Focus next on reproducible performance gaps and the
+mathematical contracts below. Application maintainers test their own
 integrations.
 
 ## After 0.1.0
 
-The [ecosystem measurements](verification/benchmarks.md#external-comparisons)
-at `0eb1776` leave three other comparisons open.
+The 0.1.0 [ecosystem recheck](verification/benchmarks.md#external-comparisons)
+at `3b5149c` left 8 of 271 pairs without a win in every run. Across
+the first series, its scheduling diagnostic and the recheck, 19
+pairs need follow-up. All three series used the same executables.
+The main and small suites had no timing misses.
 
-- Improve four-thread `SymEig` at order 512 against SciPy EVD.
-- Improve single-thread `SymEig` on the order-32 cutoff input against
-  ndarray-linalg.
-- Investigate the single-thread `ThinSvd` comparison at order 1,024.
-  The nalgebra result failed validation in all three runs. Report no speed
-  ratio until both results pass on the same input.
+Each entry shows the largest LinearSpan time divided by the baseline
+time across three paired runs. **Win** means the ratio was below one
+every time. **Invalid** means the baseline failed numerical validation.
+The first series and recheck used CPU 2 for one thread. The diagnostic
+allowed the scheduler to choose within CPUs 0–3. All four-thread jobs
+used CPUs 0–3. `F` is column-major and `C` is row-major.
 
-Record each remaining timing miss or invalid baseline here with
-its input, thread count and driver, including comparisons within the
-0.1.0 limit. Pursue the higher performance targets alongside the following
-feature work.
+| Workload | Threads | Baseline | First | Diagnostic | Recheck | Recheck wins |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Dot n=4099 | 1 | faer | Win | 1.1099× | 1.0161× | 1 / 3 |
+| Dot n=1000000 | 1 | numpy | 1.0251× | 1.0253× | 1.0495× | 0 / 3 |
+| GEMM 8x8 F (reuse) | 1 | faer | Win | 1.4267× | Win | 3 / 3 |
+| GEMM 32x32 F (reuse) | 1 | ndarray | Win | 1.0510× | Win | 3 / 3 |
+| GEMM 256x256 F (reuse) | 1 | faer | 1.0042× | Win | 1.0123× | 1 / 3 |
+| LU factor+solve 32x32 F (owned) | 1 | faer | Win | 1.1416× | Win | 3 / 3 |
+| LU factor+solve 128x128 F (owned) | 1 | numpy | Win | 1.0482× | Win | 3 / 3 |
+| SymEig 32x32 F (owned) | 1 | nalgebra | Win | 1.0226× | Win | 3 / 3 |
+| ThinSvd 1024x1024 F (owned) | 1 | nalgebra | Invalid | Invalid | Invalid | — |
+| L2 norm n=17 (tiny pairs) | 1 | ndarray | 1.0070× | 1.0968× | 1.0550× | 1 / 3 |
+| L2 norm n=17 (tiny pairs) | 1 | nalgebra | 1.3040× | 4.6567× | 1.3203× | 0 / 3 |
+| L2 norm n=4099 (large pairs) | 1 | nalgebra | Win | 1.4460× | Win | 3 / 3 |
+| ThinSvd 32x9 F (owned) [Walsh loss 1] | 1 | nalgebra | Win | 1.0418× | Win | 3 / 3 |
+| GEMM 256x256 F (reuse) | 4 | faer | 1.0979× | Win | Win | 3 / 3 |
+| GEMM 512x512 F (reuse) | 4 | faer | Win | Win | 1.0009× | 2 / 3 |
+| GEMM 1024x1024 F (reuse) | 4 | numpy | Win | 1.0140× | Win | 3 / 3 |
+| LU factor+solve 256x256 F (owned) | 4 | numpy | 1.0212× | Win | Win | 3 / 3 |
+| LU factor+solve 512x512 F (owned) | 4 | ndarray-linalg | 6.2409× | Win | Win | 3 / 3 |
+| LU factor+solve 1024x1024 F (owned) | 4 | numpy | Win | Win | 1.0276× | 2 / 3 |
+
+Investigate the [four-thread LU timing outlier](verification/benchmarks.md#first-run-and-recheck)
+at order 512 against ndarray-linalg. Measure the
+[17-element norm against nalgebra](verification/benchmarks.md#scheduling-diagnostic)
+when a one-thread job can move among cores. Recheck close timings across
+independent processes and machines. Preserve the existing validation and
+allocation contracts.
+
+For the nalgebra thin SVD at order 1,024, investigate reconstruction
+and orthogonality on the saved seed before comparing speed. The
+baseline failed validation in all three series.
+
+## Linear algebra backlog
 
 | Suggested order | Goals | Starting point |
 | --- | ---: | --- |

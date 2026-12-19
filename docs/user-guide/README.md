@@ -2,9 +2,10 @@
 
 [Documentation](../README.md) · [Layouts and reuse](storage.md) · [Least squares](least-squares.md)
 
-Use the `linearspan` crate with Rust 1.88 or later. See the
-[local dependency and first solve](../../README.md#solve-a-linear-system)
-for a checkout. The default build includes dense and sparse solvers and
+Use the `linearspan` crate with Rust 1.88 or later. Start with
+[installation and a first solve](../../README.md#solve-a-linear-system)
+or browse the [API reference](https://docs.rs/linearspan/0.1.0/linearspan/).
+The default build includes dense and sparse solvers and
 runtime SIMD dispatch. It needs no native BLAS installation. See the
 [feature table](../../README.md#cargo-features) to select a smaller build.
 

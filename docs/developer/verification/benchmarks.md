@@ -2,14 +2,26 @@
 
 [Documentation](../../README.md) · [Reproduce the measurements](#reproducing-the-current-suite) · [0.1.0 criteria](../release-readiness.md)
 
-## Measurements on 2026-12-19
+## 0.1.0 measurements on 2026-12-19
 
-**Release pending.** At `0eb1776`, LinearSpan won 115 of 115 main
-comparisons and beat every scheduled rival on 63 of 77 ecosystem
-workloads. The main suite includes 109 comparisons against faer and six
-against independent references. The ecosystem report groups 271 pairs
-by workload, including the thread count. The suites overlap and their
-totals cannot be added.
+At [`3b5149c`](https://github.com/EthanNOV56/LinearSpan/commit/3b5149ca005fb43bccb20feb5eafd5ab0ab4e1a4),
+LinearSpan won 115 of 115 main comparisons and beat every scheduled
+rival on 70 of 77 ecosystem workloads. A workload includes its thread
+count. The two suites overlap. These are the results of the complete
+[recheck](#first-run-and-recheck) after one pair missed the initial gate.
+
+All 98 ecosystem pairs in the [0.1.0 timing check](#checking-the-010-timing-limit)
+met the limit of 1.5 times the baseline median in every run. LinearSpan
+won 91 of those pairs outright. The [roadmap](../roadmap.md#after-010)
+identifies every remaining timing miss and invalid comparison across
+all 271 pairs.
+
+To check the results without rerunning the benchmarks, download
+`linearspan-0.1.0-measurements.tar.gz` from the
+[0.1.0 release](https://github.com/EthanNOV56/LinearSpan/releases/tag/v0.1.0).
+It contains the raw samples, validation logs, benchmark lockfile and
+commands for the comparison tool. The archive's SHA-256 is
+`8fd15565ef4afbfb64ec15a78cdc7941c3321bee2e6c826e9953a6cead9360b5`.
 
 LinearSpan wins a pair when both outputs validate and its median time
 is strictly lower in every run. It wins a workload when it wins every
@@ -20,18 +32,24 @@ scheduled pair for that input and thread count.
 | Main Rust suite | 3 | 115 / 115 | 0 | 0 |
 | Small, performance core | 5 | 20 / 20 | 0 | 0 |
 | Small, efficiency core | 5 | 20 / 20 | 0 | 0 |
-| faer, ndarray, nalgebra and NumPy | 3 | 190 / 206 | 15 | 1 |
-| SciPy solvers | 3 | 29 / 30 | 1 | 0 |
-| ndarray-linalg | 3 | 20 / 21 | 1 | 0 |
+| faer, ndarray, nalgebra and NumPy | 3 | 198 / 206 | 7 | 1 |
+| SciPy solvers | 3 | 30 / 30 | 0 | 0 |
+| ndarray-linalg | 3 | 21 / 21 | 0 | 0 |
 | Eigen and CHOLMOD | 3 | 14 / 14 | 0 | 0 |
 
 - **Machine.** Intel Core Ultra 9 285H on Linux x86-64 with AVX2 and FMA.
-  The main and ecosystem suites used CPUs 0–3. Small runs used CPU 2 and
-  CPU 8 separately. Other cores could be active. These observations cover
-  one machine. The ranges below show variation across runs.
-- **Build.** Rust 1.100.0, release profile, thin LTO, one code generation
-  unit, benchmark crate with Rayon. The main and small suites used the
-  default benchmark features. All four ecosystem suites used a single
+  The main suite used CPUs 0–3. Small runs used CPU 2 and CPU 8 separately.
+  In all four ecosystem suites both sides used CPU 2 for one thread
+  and CPUs 0–3 for four threads. A [separate repeat](#scheduling-diagnostic)
+  allowed one-thread runs to move within CPUs 0–3. Other cores could be
+  active. The measurements cover one machine.
+- **Build.** Rust 1.100.0, `cargo build --release --locked`, optimization
+  level 3, thin LTO, one code generation unit, debug assertions off.
+  Both Rust executables used LLD 21.1.8 (`-C link-arg=-fuse-ld=lld`)
+  without a native CPU target. The C++ worker used GCC 15.2.0 with
+  `-O3 -DNDEBUG -march=native`. The benchmark crate enables Rayon.
+  The main and small suites used the default benchmark features.
+  All four ecosystem suites used a single
   Rust executable with the `ndarray-linalg` feature and system OpenBLAS
   0.3.32. External drivers used Python 3.14.0, NumPy 2.5.5 with
   scipy-openblas 0.3.34.237.2, SciPy 1.18.1 with scipy-openblas 0.3.31.dev,
@@ -41,13 +59,19 @@ scheduled pair for that input and thread count.
   integration. The full numerical check and the timing suites use
   different inputs.
 
+| Executable | SHA-256 for these runs |
+| --- | --- |
+| Main and small | `8ddc377cec2673b488320514688ea6a3a6e7649cba287305f7a90489dff4f0ad` |
+| All four ecosystem suites | `34f34e161f82615e8d75a02ca95aff594ad720b352e5ba6bda4c95cc7fdd68b6` |
+| Eigen and CHOLMOD worker | `56f2e360169c8ecc9c9d52c13927e9b6c5c53db6531efc5d6a16f056466a8865` |
+
 ### Main suite and small problems
 
-LinearSpan won all 115 required comparisons in three independent
-processes. The closest result was GEMM at order 512. The smallest
-throughput advantages over faer were 0.66% on four threads and 1.10%
-on one. Those margins are small enough to warrant a repeat before
-release. All 20 small cases passed in five processes on each core type.
+The main suite has 109 pairs against faer and six against independent
+references. The small suite ran in five processes on each core type.
+The closest main comparison was single-thread GEMM at order 512.
+The narrowest lead over faer was 0.25%, small enough to change
+with machine load.
 
 Each time is the median of process medians, in time per call. The first
 row reports **one fit** from a batch of 10,000 QR problems. For each run
@@ -56,132 +80,142 @@ range of those ratios. We use unrounded values to decide each comparison.
 
 | Workload | Threads | Baseline | LinearSpan | Baseline time | Ratio (range) | Always faster |
 | --- | ---: | --- | ---: | ---: | ---: | --- |
-| QR, 10,000 distinct 20 × 5 matrices | 1 | faer | 333.57 ns | 2.03 µs | 6.095 (5.919–6.140) | Yes |
-| Weighted Gram, 50,000 × 20 | 1 | faer | 667.51 µs | 1.715 ms | 2.565 (2.547–2.607) | Yes |
-| Diagonal plus BᵀB/251, 252 × 1,000 | 1 | faer | 3.974 ms | 4.103 ms | 1.036 (1.032–1.036) | Yes |
-| Weighted Gram, 50,000 × 20 | 4 | faer | 688.49 µs | 2.098 ms | 3.047 (2.837–3.643) | Yes |
-| Diagonal plus BᵀB/251, 252 × 1,000 | 4 | faer | 1.141 ms | 1.325 ms | 1.161 (1.157–1.220) | Yes |
-| GEMM, 128 | 1 | faer | 53.86 µs | 56.32 µs | 1.043 (1.039–1.046) | Yes |
-| GEMM, 256 | 1 | faer | 433.84 µs | 452.11 µs | 1.046 (1.038–1.062) | Yes |
-| GEMM, 512 | 1 | faer | 3.618 ms | 3.696 ms | 1.015 (1.011–1.024) | Yes |
-| Cholesky, 512 | 1 | faer | 842.19 µs | 1.053 ms | 1.251 (1.245–1.263) | Yes |
-| SymEig, 512 | 1 | faer | 14.961 ms | 22.457 ms | 1.496 (1.483–1.501) | Yes |
-| GEMM, 1,024 | 1 | faer | 29.229 ms | 30.506 ms | 1.039 (1.037–1.051) | Yes |
-| LU, 1,024 | 1 | faer | 12.178 ms | 13.638 ms | 1.111 (1.078–1.121) | Yes |
-| SymEig, 1,024 | 1 | faer | 101.421 ms | 131.721 ms | 1.297 (1.295–1.302) | Yes |
-| Thin SVD, 1,024 | 1 | faer | 266.579 ms | 321.056 ms | 1.208 (1.198–1.210) | Yes |
-| GEMM, 128 | 4 | faer | 19.69 µs | 24.76 µs | 1.255 (1.230–1.258) | Yes |
-| GEMM, 256 | 4 | faer | 122.62 µs | 134.70 µs | 1.098 (1.092–1.132) | Yes |
-| GEMM, 512 | 4 | faer | 950.45 µs | 974.69 µs | 1.014 (1.007–1.026) | Yes |
-| Cholesky, 512 | 4 | faer | 375.39 µs | 692.73 µs | 1.853 (1.780–1.867) | Yes |
-| SymEig, 512 | 4 | faer | 8.373 ms | 16.812 ms | 1.919 (1.396–2.026) | Yes |
-| GEMM, 1,024 | 4 | faer | 7.734 ms | 8.057 ms | 1.039 (1.033–1.047) | Yes |
-| LU, 1,024 | 4 | faer | 4.241 ms | 7.359 ms | 1.756 (1.735–2.475) | Yes |
-| SymEig, 1,024 | 4 | faer | 47.740 ms | 70.666 ms | 1.480 (1.435–1.546) | Yes |
-| Thin SVD, 1,024 | 4 | faer | 119.324 ms | 159.638 ms | 1.341 (1.299–1.355) | Yes |
-| Banded factor and solve, 100,000 | 1 | penta-ldl-proxy | 981.69 µs | 1.164 ms | 1.186 (1.181–1.187) | Yes |
-| 50 × 50 grid, Jacobi-PCG | 1 | jacobi-pcg-proxy | 1.561 ms | 1.711 ms | 1.104 (1.096–1.104) | Yes |
+| QR, 10,000 distinct 20 × 5 matrices | 1 | faer | 330.15 ns | 2.00 µs | 6.063 (5.905–6.102) | Yes |
+| Weighted Gram, 50,000 × 20 | 1 | faer | 654.36 µs | 1.672 ms | 2.552 (2.535–2.560) | Yes |
+| Diagonal plus BᵀB/251, 252 × 1,000 | 1 | faer | 3.781 ms | 3.884 ms | 1.026 (1.025–1.032) | Yes |
+| Weighted Gram, 50,000 × 20 | 4 | faer | 646.39 µs | 2.067 ms | 3.199 (2.861–3.319) | Yes |
+| Diagonal plus BᵀB/251, 252 × 1,000 | 4 | faer | 1.117 ms | 1.331 ms | 1.198 (1.154–1.210) | Yes |
+| GEMM, 128 | 1 | faer | 53.90 µs | 56.27 µs | 1.044 (1.023–1.047) | Yes |
+| GEMM, 256 | 1 | faer | 434.65 µs | 457.29 µs | 1.049 (1.038–1.058) | Yes |
+| GEMM, 512 | 1 | faer | 3.668 ms | 3.696 ms | 1.012 (1.002–1.022) | Yes |
+| Cholesky, 512 | 1 | faer | 819.08 µs | 1.035 ms | 1.261 (1.258–1.268) | Yes |
+| SymEig, 512 | 1 | faer | 14.863 ms | 22.304 ms | 1.491 (1.467–1.501) | Yes |
+| GEMM, 1,024 | 1 | faer | 29.471 ms | 30.464 ms | 1.038 (1.034–1.040) | Yes |
+| LU, 1,024 | 1 | faer | 12.286 ms | 13.419 ms | 1.094 (1.091–1.106) | Yes |
+| SymEig, 1,024 | 1 | faer | 101.497 ms | 130.684 ms | 1.287 (1.286–1.295) | Yes |
+| Thin SVD, 1,024 | 1 | faer | 264.311 ms | 320.461 ms | 1.206 (1.205–1.212) | Yes |
+| GEMM, 128 | 4 | faer | 19.62 µs | 24.77 µs | 1.271 (1.190–1.304) | Yes |
+| GEMM, 256 | 4 | faer | 121.70 µs | 132.17 µs | 1.093 (1.070–1.110) | Yes |
+| GEMM, 512 | 4 | faer | 955.26 µs | 961.15 µs | 1.004 (1.004–1.019) | Yes |
+| Cholesky, 512 | 4 | faer | 370.40 µs | 696.05 µs | 1.831 (1.782–1.895) | Yes |
+| SymEig, 512 | 4 | faer | 10.175 ms | 16.639 ms | 1.606 (1.591–1.902) | Yes |
+| GEMM, 1,024 | 4 | faer | 7.561 ms | 7.888 ms | 1.045 (1.040–1.048) | Yes |
+| LU, 1,024 | 4 | faer | 4.149 ms | 7.188 ms | 1.732 (1.717–1.796) | Yes |
+| SymEig, 1,024 | 4 | faer | 43.237 ms | 67.378 ms | 1.526 (1.421–1.635) | Yes |
+| Thin SVD, 1,024 | 4 | faer | 116.054 ms | 154.200 ms | 1.291 (1.234–1.329) | Yes |
+| Banded factor and solve, 100,000 | 1 | penta-ldl-proxy | 981.78 µs | 1.168 ms | 1.185 (1.159–1.201) | Yes |
+| 50 × 50 grid, Jacobi-PCG | 1 | jacobi-pcg-proxy | 1.500 ms | 1.668 ms | 1.109 (1.106–1.112) | Yes |
 
 ### External comparisons
 
-Across four suites, 253 of 271 pairs won all three runs. Of the 77
-workloads, 59 of the 73 with multiple baselines and all four with one
-baseline passed [the combined comparison](#comparing-all-scheduled-rivals).
-Thirteen workloads missed at least one timing and one lacked a valid
-baseline. Each driver counts separately, even when drivers share a
-numerical backend.
+Across all four suites, LinearSpan won 263 of 271 pairs. Each driver
+counts separately, even when drivers share a numerical backend.
+[Group by workload](#comparing-all-scheduled-rivals) to check whether a
+result held against every scheduled driver for the same input.
 
 | Baseline | Always faster | Tied or slower at least once | Failed validation |
 | --- | ---: | ---: | ---: |
-| faer | 64 / 71 | 7 | 0 |
-| ndarray | 15 / 17 | 2 | 0 |
-| nalgebra | 44 / 48 | 3 | 1 |
-| NumPy | 67 / 70 | 3 | 0 |
-| SciPy drivers | 29 / 30 | 1 | 0 |
-| ndarray-linalg | 20 / 21 | 1 | 0 |
+| faer | 68 / 71 | 3 | 0 |
+| ndarray | 16 / 17 | 1 | 0 |
+| nalgebra | 46 / 48 | 1 | 1 |
+| NumPy | 68 / 70 | 2 | 0 |
+| SciPy drivers | 30 / 30 | 0 | 0 |
+| ndarray-linalg | 21 / 21 | 0 | 0 |
 | Eigen | 13 / 13 | 0 | 0 |
 | CHOLMOD | 1 / 1 | 0 | 0 |
-
-Nine pairs lost all three runs. These were the 4,099-element dot
-product against all four vector libraries, the 17-element norm against
-ndarray and nalgebra, and GEMM at orders 8 and 128 and LU with a solve
-at order 32 against faer. All nine were on one thread. Of the eight
-other timing misses, five won once and three won twice. For example,
-one-thread GEMM at order 256 missed faer by 11 ns in the second run
-and 4.06 µs in the third. Both count as misses.
 
 The nalgebra thin SVD at order 1,024 failed the normalized error limit of
 1e-12 in all three runs (seed `345195328`, measured 1.125e-10,
 LinearSpan 2.751e-15). That comparison has no speed ratio. This result
 applies to one input, version and driver configuration.
 
-The NumPy timer includes Python calls, NumPy dispatch and result
-handling. An empty Python function in the same loop took 9.82–9.91 ns
-per call on one thread. This measures loop and call overhead only.
-No costs are subtracted. Both GEMM implementations reuse output storage.
+LinearSpan won 45 of 46 one-thread pairs against NumPy and
+23 of 24 four-thread pairs. The NumPy timer includes Python calls,
+NumPy dispatch and result handling. An empty Python function in the same
+loop took 9.67–10.75 ns per call on one thread. We subtract no overhead.
+Both GEMM implementations reuse output storage.
 
-Against NumPy, LinearSpan won 43 of 46 one-thread comparisons and
-all 24 four-thread comparisons in every run. The table includes every
-miss and selected wins. Each time is the median of three process medians.
-The two time columns are summarized independently. Wins count paired
-runs, so the faster column need not win two out of three times.
+The table shows every NumPy timing miss and selected wins. Each time
+is the median of three run medians. The two time columns are
+summarized independently. Wins count paired runs.
 
 | Workload | Threads | LinearSpan | NumPy | Runs won |
 | --- | ---: | ---: | ---: | ---: |
-| Dot, 4,099 elements | 1 | 756.28 ns | 607.56 ns | 0 / 3 |
-| Dot, 1,000,000 elements | 1 | 349.97 µs | 347.01 µs | 2 / 3 |
-| GEMM, 8 | 1 | 46.91 ns | 472.14 ns | 3 / 3 |
-| GEMM, 1,024 | 1 | 29.144 ms | 30.493 ms | 3 / 3 |
-| LU and one solve, 256 | 1 | 323.42 µs | 305.39 µs | 1 / 3 |
-| LU and one solve, 1,024 | 1 | 12.695 ms | 13.304 ms | 3 / 3 |
-| GEMM, 1,024 | 4 | 7.664 ms | 7.810 ms | 3 / 3 |
-| LU and one solve, 1,024 | 4 | 4.354 ms | 5.015 ms | 3 / 3 |
+| Dot, 4,099 elements | 1 | 354.29 ns | 600.93 ns | 3 / 3 |
+| Dot, 1,000,000 elements | 1 | 353.29 µs | 346.73 µs | 0 / 3 |
+| GEMV, 252 × 1,000 | 1 | 15.79 µs | 17.19 µs | 3 / 3 |
+| GEMM, 8 | 1 | 20.20 ns | 471.85 ns | 3 / 3 |
+| GEMM, 1,024 | 1 | 29.997 ms | 31.092 ms | 3 / 3 |
+| LU and one solve, 256 | 1 | 252.06 µs | 304.85 µs | 3 / 3 |
+| LU and one solve, 1,024 | 1 | 12.776 ms | 13.219 ms | 3 / 3 |
+| L2 norm, 17 elements | 1 | 2.81 ns | 477.03 ns | 3 / 3 |
+| GEMM, 1,024 | 4 | 7.580 ms | 7.730 ms | 3 / 3 |
+| LU and one solve, 256 | 4 | 203.18 µs | 257.44 µs | 3 / 3 |
+| LU and one solve, 1,024 | 4 | 4.320 ms | 5.020 ms | 2 / 3 |
 
 The LU comparison permutes the input rows to exercise pivot selection.
 The main suite times factorization alone on a different matrix.
 
-One outlying NumPy block illustrates the limits of a timing ratio.
-For four-thread GEMM at order 512, the first three NumPy samples took
-6.00, 10.00 and 10.00 ms in run one. The second block took 1.01–1.02 ms.
-Keeping all six samples gave a 3.62× ratio in that run. The next two
-runs gave 1.04× and 1.01×. A separate CPU-time measurement cannot
-explain delays in an earlier timed block.
+### First run and recheck
 
-LinearSpan won all four SciPy EVR comparisons and three of four EVD
-comparisons. For four-thread EVD at order 512, LinearSpan took 8.36,
-11.56 and 8.26 ms, against 9.62, 9.66 and 9.80 ms. Thin SVD won all
-eight comparisons against GESDD and GESVD. The cutoff eigensystem at
-order 32 missed ndarray-linalg once, taking 2.51 µs against 2.19 µs.
-On the 50 × 50 grid the direct solve beat SuperLU, Eigen SimplicialLLT
-and CHOLMOD in all three runs.
+The first series at `87dfc5e` passed 97 of the 98 required ecosystem
+pairs. LinearSpan won all 115 main pairs and all 20 small pairs on
+both core types. Across the ecosystem schedules it won 263 of 271
+pairs and 70 of 77 workloads.
 
-### Single-core diagnostic
+One four-thread comparison blocked release. For LU with one solve at
+order 512 against ndarray-linalg, LinearSpan's time divided by baseline
+time was 0.363×, 6.241×, 0.362× in successive runs. In the middle run,
+the first LinearSpan process took 25.15, 28.74 and 22.15 ms.
+The second took 1.04, 0.69 and 0.67 ms. The relative residual was
+1.04e-15. NumPy also had a slow block in another comparison. In the
+first run of four-thread GEMM at order 128, its two process medians
+differed by a factor of 231. We retained both sets of samples.
 
-A separate three-run repeat used the same executables, seeds and input
-hashes. For one-thread comparisons we pinned workers and coordinator
-to CPU 2 (`--single-cpu 2`). The four-thread mask stayed at CPUs 0–3.
-The repeat passed 258 of 271 pairs and 69 of 77 workloads. The same
-nalgebra SVD failed validation. These results do not replace the runs
-above.
+The original scheduler measurements came from later calls. They
+cannot identify the cause of either delay. We added observations
+around each four-thread block, outside the timers. In 32 diagnostic
+repeats of the LU comparison with the same input and executables,
+the median time ratio was 0.365× and the largest was 0.425×.
+These repeats contribute no votes.
 
-For each implementation in the 201 valid one-thread pairs, divide
-the median absolute deviation of its three process medians by their
-median. The median of these 402 relative deviations fell from 0.80% to
-0.28%. Seven pairs changed from a miss to a win and two went the other
-way. One-thread wins rose from 186 to 191. Four-thread wins stayed at
-67 of 69, though the missed GEMM size against faer changed from 256 to
-512. The four-thread EVD at order 512 missed SciPy in both suites.
+We then ran one complete recheck at `3b5149c` with the same executable
+digests, inputs, sample counts, ordering and CPU masks. The LU ratios
+were 0.366×, 0.363× and 0.368×. The recheck met the release limit
+using its own samples. The solver code was unchanged and the cause
+of the original delay remains unknown.
+
+### Scheduling diagnostic
+
+Before the recheck, we also repeated all four ecosystem suites at
+`87dfc5e` with the same builds, seeds and input hashes.
+We removed `--single-cpu 2` so the scheduler could move one-thread jobs
+among CPUs 0–3. Four-thread jobs kept the same mask. This repeat won
+258 of 271 pairs and 65 of 77 workloads. It stays separate from
+the initial series and the recheck.
+
+For each side of each of the 201 valid one-thread comparisons, divide
+the median absolute deviation of the three process medians by their
+median. The median of these 402 relative deviations was
+0.25% with one core selected and 0.79% with four available.
+One-thread wins changed from 197 to 190 and four-thread wins
+from 66 to 68. Small differences can change sign across
+independent runs even with the same mask. For the 17-element norm
+against nalgebra, the three ratios with the wider mask were
+4.657×, 0.830×, 1.244×. On CPU 2 they were
+1.304×, 1.303×, 1.293× in the initial series.
 
 ### What the Python call costs
 
-A separate diagnostic on CPU 2 used the same 4,099-element fixture and
+Before the [long-dot reduction changed](../architecture/numerics.md#when-a-long-dot-product-needs-an-exact-sum),
+a separate diagnostic on CPU 2 used the same 4,099-element fixture and
 the OpenBLAS `ddot` entry point loaded by NumPy. A native loop called
 `ddot` on the same two arrays as the Python calls. All input buffers were
 64-byte aligned. We measured four paths in shuffled order and immediately
 repeated each group in reverse. After four warm-up groups, each process
 recorded 31 such pairs of groups with 256 calls per batch.
 
-Across seven processes, median times were 751 ns for LinearSpan, 599 ns
+Across seven processes, median times were 751 ns for the earlier dot, 599 ns
 for `np.dot(x, y)`, 520 ns for `x.dot(y)` and 324 ns for direct `ddot`.
 The median paired difference between `np.dot` and `ddot` was 276 ns.
 It includes Python dispatch, result handling and differences between the
@@ -192,7 +226,7 @@ comparison table.
 
 ### Numerical checks
 
-The run at `0eb1776` passed 6 NIST datasets, 13 faer differential cases,
+The run at `3b5149c` passed 6 NIST datasets, 13 faer differential cases,
 4 AMD patterns, 37 NumPy/SciPy comparisons and 19 analytic checks.
 For the clustered 1,024-order SVD the relative reconstruction error was
 3.24e-15. Absolute Frobenius orthogonality errors were 7.34e-14 and
@@ -219,7 +253,7 @@ For the former 74-pair suite and its measurements, see
 ## Weighted Gram memory
 
 The [allocation test](../../../crates/linearspan-blas/tests/zero_alloc_blas.rs)
-at `0eb1776` uses the 50,000 × 20 column-major design and signed weights
+at `3b5149c` uses the 50,000 × 20 column-major design and signed weights
 from the timing suite. The logical payload of `X`, the weights and the
 20 × 20 output totals 8,403,200 bytes. Storing a separate `WX` would add
 at least 8,000,000 bytes.
@@ -249,7 +283,6 @@ The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 1
 one-sided observations in the full suite. The small suite has 20 pairs.
 Before either suite starts, LinearSpan and faer each run 20 untimed
 128 × 128 matrix multiplications, alternating which library goes first.
-The earlier measurements above used 40 untimed calls to LinearSpan alone.
 Each pair uses the same input and iteration count on both sides.
 [Sample order](../../../crates/linearspan-bench/src/timing.rs) alternates between
 LinearSpan first and baseline first, including warm-up rounds. Each
@@ -478,13 +511,20 @@ libraries. For example, the single-thread symmetric eigenproblem at order
 512 includes faer, nalgebra, NumPy, SciPy EVR and EVD, ndarray-linalg
 and Eigen. A win against one driver does not imply a win against another.
 
-Build the C++ worker first, then keep the same LAPACK-enabled Rust
+From a new checkout, start with the benchmark lockfile from the
+measurement archive or run `cargo generate-lockfile`. The latter
+may select different transitive dependency versions. Build the C++
+worker first, then keep the same LAPACK-enabled Rust
 executable for all four suites. Use a fresh directory for each series.
-The example uses Bash and Linux CPU affinity.
+The example uses Bash and Linux CPU affinity. Choose an available
+core for single-thread comparisons and a four-core mask for the other
+comparisons. To reproduce the scheduling diagnostic, repeat all four
+suites in a separate directory without `--single-cpu 2`.
 
 ```bash
+export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 just bench-eigen --smoke
-cargo build --release -p linearspan-bench --features ndarray-linalg
+cargo build --release --locked -p linearspan-bench --features ndarray-linalg
 out=$(mktemp -d target/rivals.XXXXXX)
 for suite in ecosystem scipy ndarray-linalg eigen; do
     flags=()
@@ -492,7 +532,7 @@ for suite in ecosystem scipy ndarray-linalg eigen; do
     for run in 1 2 3; do
         stem="$out/$suite-$run"
         rc=0
-        taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --profile "${flags[@]}" \
+        taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --single-cpu 2 --profile "${flags[@]}" \
             > "$stem.tsv" 2> "$stem.jsonl" || rc=$?
         if (( rc != 0 && rc != 3 )); then exit "$rc"; fi
     done
@@ -552,22 +592,21 @@ Incomplete datasets, smoke runs and missing raw samples are rejected.
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity
-mask for the host. The SciPy command requires a `python3` environment with
-NumPy and SciPy. The ecosystem suite needs NumPy and the release binary.
+mask for the host. Start with the same `Cargo.lock` as the ecosystem
+comparison. The SciPy command requires a `python3` environment with
+NumPy and SciPy. These commands cover the numerical checks and the main
+and small suites. Run the [four ecosystem suites](#comparing-all-scheduled-rivals)
+with their shared release executable separately.
 
 ```sh
 export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
-cargo build --release -p linearspan-bench
+cargo build --release --locked -p linearspan-bench
 bin=target/release/linearspan-bench
 "$bin" --oracles
 "$bin" --scipy
 mkdir -p target/measurements
 for run in 1 2 3; do
     taskset -c 0-3 "$bin" --bench-tsv > "target/measurements/full-$run.tsv"
-    taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --profile \
-        > "target/measurements/eco-$run.tsv" 2> "target/measurements/eco-$run.jsonl"
-    taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --scipy --profile \
-        > "target/measurements/scipy-$run.tsv" 2> "target/measurements/scipy-$run.jsonl"
 done
 for cpu in 2 8; do
     for run in 1 2 3 4 5; do
@@ -575,8 +614,6 @@ for cpu in 2 8; do
     done
 done
 python3 tools/compare_benchmarks.py --strict --runs 3 target/measurements/full-*.tsv
-python3 tools/compare_benchmarks.py --strict --runs 3 target/measurements/eco-*.tsv
-python3 tools/compare_benchmarks.py --strict --runs 3 target/measurements/scipy-*.tsv
 python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-2-*.tsv
 python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-8-*.tsv
 ```

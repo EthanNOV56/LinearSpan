@@ -2,9 +2,10 @@
 
 [Developer guide](README.md) · [Measurements](verification/benchmarks.md) · [Later work](roadmap.md)
 
-**Release pending.** Verify numerical accuracy, performance, the public
-API, documentation and packaging on the release revision. The
-[benchmark report](verification/benchmarks.md) records earlier measurements.
+The [0.1.0 measurements](verification/benchmarks.md) cover the library
+and benchmark sources at `3b5149c`. All required timing pairs met
+the release limit. The [roadmap](roadmap.md#after-010) tracks the
+remaining gaps against individual drivers.
 
 Application maintainers test their integrations independently. If a library
 operation fails or runs slowly, please [open an issue](https://github.com/EthanNOV56/LinearSpan/issues) with a minimal
@@ -47,20 +48,27 @@ observations carry no verdict.
 on the release revision. Apply the 0.1.0 limit to all 28 workloads in the
 six operations below in three runs. This covers 98 pairs across the four
 [schedules](../../tools/ecosystem_plan.py), including every driver for
-each input and thread count. Historical times below are the largest
-LinearSpan to baseline ratios among the three runs at `0eb1776`.
+each input and thread count. At `3b5149c` one-thread comparisons used
+CPU 2 on both sides and four-thread comparisons used CPUs 0–3.
+The last column reports the largest LinearSpan time divided by
+baseline time across all pairs and runs for that operation.
 
-| Operation | Workloads | Pairs | Over 1.5× at `0eb1776` |
-| --- | ---: | ---: | --- |
-| Dot product (`dot`) | 2 | 8 | 4,099 elements against faer (2.18×) and nalgebra (1.56×) |
-| L2 norm (`norm`) | 2 | 8 | 17 elements against ndarray (2.10×) and nalgebra (1.93×) |
-| GEMM (`gemm`) | 10 | 32 | Order 8 against faer (1.70×) |
-| LU factorization and solve (`solve`) | 9 | 29 | None |
-| Least squares (`lstsq`) | 4 | 18 | None |
-| Reused Cholesky solve (`cholrhs`) | 1 | 3 | None |
+| Operation | Workloads | Pairs | Strict wins | Worst time ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Dot product (`dot`) | 2 | 8 | 6 | 1.0495× |
+| L2 norm (`norm`) | 2 | 8 | 6 | 1.3203× |
+| GEMM (`gemm`) | 10 | 32 | 30 | 1.0123× |
+| LU factorization and solve (`solve`) | 9 | 29 | 28 | 1.0276× |
+| Least squares (`lstsq`) | 4 | 18 | 18 | 0.8211× |
+| Reused Cholesky solve (`cholrhs`) | 1 | 3 | 3 | 0.8621× |
 
-At that revision 83 common pairs won every run, 10 others met the
-limit, and 5 exceeded it. All five overruns used one thread.
+Of the 98 required ecosystem pairs, 91 won every run and
+7 others met the release limit. At `0eb1776`, five pairs exceeded
+1.5× on the 4,099-element dot, the 17-element norm and GEMM of order 8.
+The earlier run allowed CPU migration on one thread. See the
+[scheduling diagnostic](verification/benchmarks.md#scheduling-diagnostic)
+for a repeat under that policy on the new code.
+
 Report all 77 workloads and 271 pairs separately from the overlapping
 main suite. Record outstanding timing gaps and invalid baselines in the
 [roadmap](roadmap.md#after-010). For the other 49 workloads only the

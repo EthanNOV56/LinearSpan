@@ -9,7 +9,7 @@
 
 | I want to… | Start here |
 | --- | --- |
-| Solve my first system | [Local setup and a two-variable solve](../README.md#solve-a-linear-system) |
+| Solve my first system | [Installation and a two-variable solve](../README.md#solve-a-linear-system) |
 | Choose between LU, Cholesky, QR and SVD | [Choose a solver](user-guide/README.md#choose-a-solver) |
 | Decide what a rank-deficient fit should return | [Least squares with dependent columns](user-guide/least-squares.md) |
 | Borrow existing buffers or reduce allocations | [Layouts and reuse](user-guide/storage.md) |
