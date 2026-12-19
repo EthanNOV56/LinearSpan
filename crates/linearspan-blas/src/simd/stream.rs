@@ -140,3 +140,51 @@ fn overwrite_six<const HEAD: usize>(
         }
     }
 }
+
+/// A nonfinite factor propagates through its entire output row or column.
+/// For a single eight-row strip, alternate four-row halves across the
+/// leading columns. Inspect both halves when there is only one column.
+/// Add these entries and the remaining B columns. A nonfinite term
+/// cannot yield a finite sum. Any overflow triggers a full input scan.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn finite_product_strip<const R: usize, const W: usize>(
+    tile: &[[f64; MR]],
+    rest: &[f64],
+) -> bool {
+    const { assert!(W > 0 && W <= 4) };
+    debug_assert_eq!(tile.len(), R * W);
+    if R != 1 {
+        return finite_strips([tile.as_flattened(), rest]);
+    }
+    let v = tile.as_flattened().as_chunks::<4>().0;
+    let check = match W {
+        4 => [v[1], v[2], v[5], v[6]],
+        3 => [v[1], v[2], v[3], v[4]],
+        2 => [v[1], v[2], [0.; 4], [0.; 4]],
+        _ => [v[0], v[1], [0.; 4], [0.; 4]],
+    };
+    use super::x86_avx2_direct::loadu_pd4;
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_castpd_si256, _mm256_sub_pd, _mm256_testz_si256,
+    };
+    let mut sums = std::array::from_fn::<_, 4, _>(|i| loadu_pd4(&check[i]));
+    let (blocks, tail) = rest.as_chunks::<16>();
+    for block in blocks {
+        for (v, y) in sums.iter_mut().zip(block.as_chunks::<4>().0) {
+            *v = _mm256_add_pd(*v, loadu_pd4(y));
+        }
+    }
+    // The first W columns leave a multiple of four columns of B.
+    debug_assert!(tail.len().is_multiple_of(4));
+    for (v, y) in sums.iter_mut().zip(tail.as_chunks::<4>().0) {
+        *v = _mm256_add_pd(*v, loadu_pd4(y));
+    }
+    let s = _mm256_add_pd(
+        _mm256_add_pd(sums[0], sums[1]),
+        _mm256_add_pd(sums[2], sums[3]),
+    );
+    // Subtraction from itself yields zero for finite lanes and NaN otherwise.
+    let bits = _mm256_castpd_si256(_mm256_sub_pd(s, s));
+    _mm256_testz_si256(bits, bits) != 0
+}

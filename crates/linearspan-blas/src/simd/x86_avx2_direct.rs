@@ -459,7 +459,7 @@ fn checked_strip<const R: usize, const H: usize, const W: usize>(
     let tile = first.as_flattened_mut();
     overwrite_columns::<R, H, W>(tile, left, b, k);
     let rest = &b[W * k..];
-    if !super::x86_avx2_blas12::finite_strips([tile.as_flattened(), rest])
+    if !super::stream::finite_product_strip::<R, W>(tile, rest)
         && !super::x86_avx2_blas12::finite_strips([a, b])
     {
         return false;
@@ -1681,6 +1681,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out[(head, 0)], f64::INFINITY);
+    }
+
+    #[test]
+    fn compact_strip_covers_each_input_and_rechecks_overflow() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let (m, k) = (super::MR, 5);
+        for n in 1..=8 {
+            let mut a = Mat::zeros(m, k);
+            let mut b = Mat::from_fn(k, n, |_, _| f64::MAX);
+            let mut c = Mat::from_fn(m, n, |_, _| -1.);
+            let run = |c: &mut Mat<f64>, a: &Mat<f64>, b: &Mat<f64>| {
+                super::try_overwrite(0., &mut c.as_mut(), 1., a.as_ref(), Some(b.as_ref()))
+            };
+            // Summing the remaining B columns can overflow even though
+            // every product and every requested output is exactly zero.
+            assert!(run(&mut c, &a, &b));
+            assert_eq!(c, Mat::zeros(m, n));
+            c.as_mut().fill(-1.);
+            let before = c.clone();
+            b.as_mut().fill(1.);
+            for j in 0..n {
+                b[(k - 1, j)] = f64::INFINITY;
+                assert!(!run(&mut c, &a, &b));
+                assert_eq!(c, before);
+                b[(k - 1, j)] = 1.;
+            }
+            for i in 0..m {
+                a[(i, 0)] = f64::NAN;
+                assert!(!run(&mut c, &a, &b));
+                assert_eq!(c, before);
+                a[(i, 0)] = 0.;
+            }
+        }
     }
 
     #[test]
