@@ -17,7 +17,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
@@ -28,11 +28,11 @@ categories = ["mathematics", "science", "algorithms"]
 
 [workspace.dependencies]
 # Internal workspace crates
-linearspan-core = { path = "crates/linearspan-core", version = "0.1.0" }
-linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.0", default-features = false }
-linearspan-dense = { path = "crates/linearspan-dense", version = "0.1.0", default-features = false }
-linearspan-sparse = { path = "crates/linearspan-sparse", version = "0.1.0", default-features = false }
-linearspan = { path = "crates/linearspan", version = "0.1.0" }
+linearspan-core = { path = "crates/linearspan-core", version = "0.1.1" }
+linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.1", default-features = false }
+linearspan-dense = { path = "crates/linearspan-dense", version = "0.1.1", default-features = false }
+linearspan-sparse = { path = "crates/linearspan-sparse", version = "0.1.1", default-features = false }
+linearspan = { path = "crates/linearspan", version = "0.1.1" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -31,11 +31,11 @@ allow = [
 # Build tools for the unpublished OpenBLAS benchmark only. Recheck
 # the licenses before accepting different versions of these packages.
 [[licenses.exceptions]]
-crate = "option-ext@=0.2.0"
+crate = "option-ext@0.2.0"
 allow = ["MPL-2.0"]
 
 [[licenses.exceptions]]
-crate = "webpki-roots@=1.0.12"
+crate = "webpki-roots@1.0.12"
 allow = ["CDLA-Permissive-2.0"]
 
 [bans]

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — 2026-12-19
 
 - [AlignedVec::try_resize](https://github.com/EthanNOV56/LinearSpan/issues/1)
   fills new entries with a caller-supplied value, retains capacity on shrink
@@ -8,6 +8,8 @@
 - [Short f64 dot products](https://github.com/EthanNOV56/LinearSpan/issues/2)
   can inline the SIMD kernel across crates when the build targets AVX2 and
   FMA. Portable builds keep runtime dispatch and the same summation order.
+- [GitHub Actions](.github/workflows/ci.yml) runs the workspace checks,
+  scalar tests, short dot regression on supported CPUs and both Miri suites.
 
 ## 0.1.0 — 2026-12-19
 

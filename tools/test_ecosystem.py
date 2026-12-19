@@ -24,8 +24,8 @@ else:
 class BenchmarkLicenseTests(unittest.TestCase):
     libraries = ("linearspan", "linearspan-core", "linearspan-blas",
                  "linearspan-dense", "linearspan-sparse")
-    exceptions = {"option-ext@=0.2.0": "MPL-2.0",
-                  "webpki-roots@=1.0.12": "CDLA-Permissive-2.0"}
+    exceptions = {"option-ext@0.2.0": "MPL-2.0",
+                  "webpki-roots@1.0.12": "CDLA-Permissive-2.0"}
 
     def test_only_exact_benchmark_exceptions(self):
         licenses = check_policy.load_config(check_policy.REPO_ROOT / "deny.toml")["licenses"]
@@ -59,7 +59,7 @@ class BenchmarkLicenseTests(unittest.TestCase):
         result = self.check_tree(self.libraries)
         self.assertTrue(result.passed, result.findings)
         for spec in self.exceptions:
-            name, version = spec.split("@=")
+            name, version = spec.split("@")
             with self.subTest(package=name):
                 # Only the resolved tree reveals this transitive dependency.
                 result = self.check_tree([*self.libraries, "helper v1.0.0", f"{name} v{version} (*)"])
