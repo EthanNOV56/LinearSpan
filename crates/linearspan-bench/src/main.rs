@@ -107,6 +107,25 @@ fn main() -> ExitCode {
     }
     let mode = args.first().map(String::as_str).unwrap_or("--smoke");
 
+    // Fail before the first timing or TSV header, including when the
+    // Python driver was given a renamed development binary.
+    if cfg!(debug_assertions)
+        && matches!(
+            mode,
+            "--bench"
+                | "--bench-tsv"
+                | "--bench-small"
+                | "--bench-small-tsv"
+                | "--ecosystem-worker"
+                | "--all"
+        )
+    {
+        eprintln!(
+            "Timing disabled with debug assertions. Build with cargo build --release -p linearspan-bench."
+        );
+        return ExitCode::FAILURE;
+    }
+
     let outcome = match mode {
         "--help" | "-h" => {
             print_usage();

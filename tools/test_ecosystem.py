@@ -411,11 +411,17 @@ class ScheduleTests(unittest.TestCase):
             p = Path(root) / "partial.tsv"
             case = next(plan.cases(1))
             r, t, name, rival = case.key("numpy")
-            raw = ",".join([str(case.inner)] * case.samples)
-            for suite, warmups, problem in [("eco-smoke", 2, "unknown"), ("ecosystem", 1, "plan"),
-                                             ("ecosystem", 2, "missing")]:
+            # Scaling both elapsed times and batch length keeps every
+            # per-call statistic unchanged. The schedule must still reject it.
+            for suite, warmups, inner, problem in [
+                ("eco-smoke", 2, case.inner, "unknown"),
+                ("ecosystem", 1, case.inner, "plan"),
+                ("ecosystem", 2, case.inner * 2, "plan"),
+                ("ecosystem", 2, case.inner, "missing"),
+            ]:
+                raw = ",".join([str(inner)] * case.samples)
                 row = [suite, r, t, name, "true", "1", "1", "1", "1", rival, "required",
-                       "1.0", "pass", str(warmups), str(case.inner), raw, raw]
+                       "1.0", "pass", str(warmups), str(inner), raw, raw]
                 p.write_text("\t".join(compare.SAMPLED_HEADER) + "\n" + "\t".join(row) + "\n")
                 with self.assertRaisesRegex(ValueError, problem):
                     compare.read_run(p, catalog)
