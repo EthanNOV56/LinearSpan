@@ -871,7 +871,7 @@ mod tests {
                 let mut u_blk = Mat::<f64>::zeros(n, n);
                 let mut v_blk = Mat::<f64>::zeros(n, n);
                 accumulate_bidiag_uv(
-                    a_blk.as_ref(),
+                    a_blk.as_mut(),
                     &tu_blk,
                     &tv_blk,
                     u_blk.as_mut(),
@@ -908,7 +908,7 @@ mod tests {
                 let mut u_un = Mat::<f64>::zeros(n, n);
                 let mut v_un = Mat::<f64>::zeros(n, n);
                 accumulate_bidiag_uv(
-                    a_un.as_ref(),
+                    a_un.as_mut(),
                     &tu_un,
                     &tv_un,
                     u_un.as_mut(),

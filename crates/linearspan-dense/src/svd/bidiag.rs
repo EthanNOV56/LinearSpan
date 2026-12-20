@@ -21,11 +21,11 @@ pub(crate) const BIDIAG_NB: usize = 16;
 // Near the end of DGEBRD the trailing matrix fits in cache. The extra
 // passes in DGEBD2 cost less than building and correcting both panel
 // products. Keep the crossover independent of the thread budget.
-pub(super) const UNBLOCKED_COLS: usize = 144;
+pub(super) const UNBLOCKED_COLS: usize = 128;
 const _: () = assert!(UNBLOCKED_COLS > BIDIAG_NB);
 
 /// Partition the long output vectors of the blocked reduction.
-pub(super) const PAR_GEMV_MIN: usize = 320;
+pub(super) const PAR_GEMV_MIN: usize = 256;
 
 /// Panel block size for tall-skinny compact-WY QR pre-reduction (`m >= 1.6 * n`).
 #[cfg(not(miri))]
@@ -390,6 +390,132 @@ pub(crate) fn bidiag_unblocked_col_major(
     Ok(())
 }
 
+/// Compute `y_sub = m_rect^T * v_l` across contiguous column slabs, optionally overlapping
+/// `zv = v_prev^T * v_l` and `zx = x_prev^T * v_l` on workers inside the same pool launch.
+/// Each output entry is an independent column dot product (`0`-ULP `1T == NT`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Overlapped dlabrd left-panel product accepts disjoint output slices."
+)]
+fn dlabrd_y_product(
+    par: Par,
+    y_sub: &mut [f64],
+    m_rect: MatRef<'_, f64>,
+    v_l: &[f64],
+    v_prev: Option<(MatRef<'_, f64>, &mut [f64])>,
+    x_prev: Option<(MatRef<'_, f64>, &mut [f64])>,
+) -> Result<()> {
+    let rlen = y_sub.len();
+    if rlen < PAR_GEMV_MIN || !cfg!(feature = "rayon") || par.partition_budget() < 2 {
+        gemv_panel_into(0.0, y_sub, 1.0, m_rect.transpose(), v_l)?;
+        if let Some((vp, zv)) = v_prev {
+            gemv_panel_into(0.0, zv, 1.0, vp.transpose(), v_l)?;
+        }
+        if let Some((xp, zx)) = x_prev {
+            gemv_panel_into(0.0, zx, 1.0, xp.transpose(), v_l)?;
+        }
+        return Ok(());
+    }
+    let c1 = (rlen / 4).next_multiple_of(8).min(rlen);
+    let c2 = (rlen / 2).next_multiple_of(8).min(rlen);
+    let c3 = (3 * rlen / 4).next_multiple_of(8).min(rlen);
+    let (y0, rest) = y_sub.split_at_mut(c1);
+    let (y1, rest) = rest.split_at_mut(c2 - c1);
+    let (y2, y3) = rest.split_at_mut(c3 - c2);
+    let mut jobs = [
+        (0, y0, None),
+        (c1, y1, v_prev),
+        (c2, y2, x_prev),
+        (c3, y3, None),
+    ];
+    crate::spectral::parallel_segments(par, &mut jobs, 2, |_, group| {
+        for (start, chunk, proj) in group {
+            if !chunk.is_empty() {
+                gemv_panel_into(
+                    0.0,
+                    chunk,
+                    1.0,
+                    m_rect.subcols(*start, chunk.len())?.transpose(),
+                    v_l,
+                )?;
+            }
+            if let Some((cols, dots)) = proj
+                && !dots.is_empty()
+            {
+                gemv_panel_into(0.0, dots, 1.0, cols.transpose(), v_l)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Compute `x_sub = m_sub * rslice` over contiguous column blocks with a fixed 4-way
+/// reduction tree (`0`-ULP identical between `Par::Seq` and `Par::Threads(t)`), overlapping
+/// `zy = y_inc^T * rslice` and `zu = u_prev_t * rslice` onto workers inside the same launch.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Overlapped dlabrd right-panel product accepts disjoint output slices and scratch."
+)]
+fn dlabrd_x_product(
+    par: Par,
+    x_sub: &mut [f64],
+    m_sub: MatRef<'_, f64>,
+    rslice: &[f64],
+    scratch: &mut [f64],
+    y_proj: (MatRef<'_, f64>, &mut [f64]),
+    u_proj: Option<(MatRef<'_, f64>, &mut [f64])>,
+) -> Result<()> {
+    let h = x_sub.len();
+    let rlen = rslice.len();
+    if rlen < PAR_GEMV_MIN {
+        gemv_panel_into(0.0, x_sub, 1.0, m_sub, rslice)?;
+        gemv_panel_into(0.0, y_proj.1, 1.0, y_proj.0, rslice)?;
+        if let Some((up, zu)) = u_proj {
+            gemv_panel_into(0.0, zu, 1.0, up, rslice)?;
+        }
+        return Ok(());
+    }
+    let c1 = (rlen / 4).next_multiple_of(4).min(rlen);
+    let c2 = (rlen / 2).next_multiple_of(4).min(rlen);
+    let c3 = (3 * rlen / 4).next_multiple_of(4).min(rlen);
+    let (t1, rest) = scratch.split_at_mut(h);
+    let (t2, rest) = rest.split_at_mut(h);
+    let t3 = &mut rest[..h];
+    let mut jobs = [
+        (0, c1, x_sub, None),
+        (c1, c2, t1, Some(y_proj)),
+        (c2, c3, t2, u_proj),
+        (c3, rlen, t3, None),
+    ];
+    crate::spectral::parallel_segments(par, &mut jobs, 2, |_, group| {
+        for (start, end, out, proj) in group {
+            let width = *end - *start;
+            if width > 0 {
+                gemv_panel_into(
+                    0.0,
+                    out,
+                    1.0,
+                    m_sub.subcols(*start, width)?,
+                    &rslice[*start..*end],
+                )?;
+            } else {
+                out.fill(0.0);
+            }
+            if let Some((mat, dots)) = proj
+                && !dots.is_empty()
+            {
+                gemv_panel_into(0.0, dots, 1.0, *mat, rslice)?;
+            }
+        }
+        Ok(())
+    })?;
+    let [(_, _, out, _), (_, _, p1, _), (_, _, p2, _), (_, _, p3, _)] = jobs;
+    for (dst, ((&a, &b), &c)) in out.iter_mut().zip(p1.iter().zip(p2.iter()).zip(p3.iter())) {
+        *dst = (*dst + a) + (b + c);
+    }
+    Ok(())
+}
+
 /// Reduce a panel of `nb` rows and columns of an $m_r \times n_c$ ($m_r \ge n_c \ge \text{nb} + 2$)
 /// column-major matrix `m_mat` to upper bidiagonal form (`LAPACK dlabrd`).
 #[allow(
@@ -409,9 +535,11 @@ fn reduce_panel_dlabrd(
     tau_v_panel: &mut [f64],
     z_buf: &mut [f64],
     row_buf: &mut [f64],
+    scratch: &mut [f64],
 ) -> Result<()> {
     let mr = m_mat.nrows();
     let nc = m_mat.ncols();
+    let mut z_aux = [0.0_f64; BIDIAG_NB + 1];
     // Later products consume only rows strictly below the panel
     // diagonal. Active reflectors overwrite these with beta = 0.
 
@@ -483,26 +611,29 @@ fn reduce_panel_dlabrd(
             let y_sub = &mut y_col_slice[l + 1..nc];
 
             let m_rect = m_ref.submatrix(l, l + 1, mr - l, nc - l - 1)?;
-            crate::spectral::parallel_segments(par, y_sub, PAR_GEMV_MIN, |offset, chunk| {
-                gemv_panel_into(
-                    0.0,
-                    chunk,
-                    1.0,
-                    m_rect.subcols(offset, chunk.len())?.transpose(),
-                    v_l,
-                )
-            })?;
+            let v_proj = if l > 0 {
+                Some((m_ref.submatrix(l, 0, mr - l, l)?, &mut z_buf[..l]))
+            } else {
+                None
+            };
+            let x_proj = if l > 0 {
+                Some((x_mat.as_ref().submatrix(l, 0, mr - l, l)?, &mut z_aux[..l]))
+            } else {
+                None
+            };
+            dlabrd_y_product(par, y_sub, m_rect, v_l, v_proj, x_proj)?;
+            if !y_sub.iter().fold(true, |ok, x| ok & x.is_finite()) {
+                return Err(Error::NumericalInstability {
+                    detail: "bidiagonal left panel product lost range".to_owned(),
+                });
+            }
 
             if l > 0 {
-                let v_prev = m_ref.submatrix(l, 0, mr - l, l)?;
                 let y_prev = y_prev_cols.as_ref().submatrix(l + 1, 0, nc - l - 1, l)?;
-                gemv_panel_into(0.0, &mut z_buf[..l], 1.0, v_prev.transpose(), v_l)?;
                 gemv_panel_into(1.0, y_sub, -1.0, y_prev, &z_buf[..l])?;
 
-                let x_prev = x_mat.as_ref().submatrix(l, 0, mr - l, l)?;
                 let u_prev_t = right.as_ref().submatrix(0, l + 1, l, nc - l - 1)?;
-                gemv_panel_into(0.0, &mut z_buf[..l], 1.0, x_prev.transpose(), v_l)?;
-                gemv_panel_into(1.0, y_sub, -1.0, u_prev_t.transpose(), &z_buf[..l])?;
+                gemv_panel_into(1.0, y_sub, -1.0, u_prev_t.transpose(), &z_aux[..l])?;
             }
 
             scal(tu_val, y_sub);
@@ -554,20 +685,34 @@ fn reduce_panel_dlabrd(
             let x_sub = &mut x_col_slice[l + 1..mr];
 
             let m_sub = m_ref.submatrix(l + 1, l + 1, mr - l - 1, rlen)?;
-            crate::spectral::parallel_segments(par, x_sub, PAR_GEMV_MIN, |offset, chunk| {
-                gemv_panel_into(0.0, chunk, 1.0, m_sub.subrows(offset, chunk.len())?, rslice)
-            })?;
-
             let y_inc = y_mat.as_ref().submatrix(l + 1, 0, rlen, l + 1)?;
+            let u_proj = if l > 0 {
+                let u_prev_t = right.as_ref().submatrix(0, l + 1, l, rlen)?;
+                Some((u_prev_t, &mut z_aux[..l]))
+            } else {
+                None
+            };
+            dlabrd_x_product(
+                par,
+                x_sub,
+                m_sub,
+                rslice,
+                scratch,
+                (y_inc.transpose(), &mut z_buf[..=l]),
+                u_proj,
+            )?;
+            if !x_sub.iter().fold(true, |ok, x| ok & x.is_finite()) {
+                return Err(Error::NumericalInstability {
+                    detail: "bidiagonal right panel product lost range".to_owned(),
+                });
+            }
+
             let v_inc = m_ref.submatrix(l + 1, 0, mr - l - 1, l + 1)?;
-            gemv_panel_into(0.0, &mut z_buf[..=l], 1.0, y_inc.transpose(), rslice)?;
             gemv_panel_into(1.0, x_sub, -1.0, v_inc, &z_buf[..=l])?;
 
             if l > 0 {
-                let u_prev_t = right.as_ref().submatrix(0, l + 1, l, rlen)?;
                 let x_prev = x_prev_cols.as_ref().submatrix(l + 1, 0, mr - l - 1, l)?;
-                gemv_panel_into(0.0, &mut z_buf[..l], 1.0, u_prev_t, rslice)?;
-                gemv_panel_into(1.0, x_sub, -1.0, x_prev, &z_buf[..l])?;
+                gemv_panel_into(1.0, x_sub, -1.0, x_prev, &z_aux[..l])?;
             }
 
             scal(tv_val, x_sub);
@@ -595,7 +740,8 @@ fn reduce_panel_dlabrd(
 pub(super) struct PanelScratch {
     work_buf: Vec<f64>,
     row_buf: Vec<f64>,
-    x_store: Mat<f64>,
+    yu_buf: Vec<f64>,
+    vx_store: Mat<f64>,
     y_store: Mat<f64>,
 }
 
@@ -612,20 +758,23 @@ impl PanelScratch {
 
     pub(super) fn prepare(&mut self, m: usize, n: usize) -> Result<()> {
         use crate::reuse::{resize, resize_mat};
+        let overflow = || Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        };
         // The final unblocked step needs a length-m vector. Earlier steps
         // reuse that allocation for a compact block of right reflectors.
         let panel_len = if n > UNBLOCKED_COLS {
-            BIDIAG_NB.checked_mul(n).ok_or(Error::AllocationFailed {
-                bytes: usize::MAX,
-                align: 64,
-            })?
+            BIDIAG_NB.checked_mul(n).ok_or_else(overflow)?
         } else {
             0
         };
         resize(&mut self.work_buf, panel_len.max(m), 0.0)?;
         resize(&mut self.row_buf, n, 0.0)?;
         if n > UNBLOCKED_COLS {
-            resize_mat(&mut self.x_store, m, BIDIAG_NB)?;
+            let yu_len = panel_len.checked_mul(2).ok_or_else(overflow)?;
+            resize(&mut self.yu_buf, yu_len, 0.0)?;
+            resize_mat(&mut self.vx_store, m, 2 * BIDIAG_NB)?;
             resize_mat(&mut self.y_store, n, BIDIAG_NB)?;
         }
         Ok(())
@@ -659,7 +808,8 @@ pub(super) fn bidiag_reduce_in_place(
     let PanelScratch {
         work_buf,
         row_buf,
-        x_store,
+        yu_buf,
+        vx_store,
         y_store,
     } = panel;
     let mut k0 = 0_usize;
@@ -671,40 +821,69 @@ pub(super) fn bidiag_reduce_in_place(
         let rem_c = nc - nb;
 
         let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, mr, nc)?;
-        let mut x_mat = x_store.as_mut().subrows_mut(0, mr)?;
+        let (mut v_store_sub, mut x_store_sub) = vx_store.as_mut().split_at_col_mut(nb)?;
+        let mut x_mat = x_store_sub.reborrow_mut().subrows_mut(0, mr)?;
         let mut y_mat = y_store.as_mut().subrows_mut(0, nc)?;
         // GEMVs repeatedly consume these rows. Use stride nb instead of m.
         let mut packed = MatMut::from_col_major_slice_mut(&mut work_buf[..nb * nc], nb, nc)?;
 
-        reduce_panel_dlabrd(
-            par,
-            sub.reborrow_mut(),
-            nb,
-            x_mat.reborrow_mut(),
-            y_mat.reborrow_mut(),
-            packed.reborrow_mut(),
-            &mut d[k0..k0 + nb],
-            &mut e[k0..k0 + nb],
-            &mut tau_u[k0..k0 + nb],
-            &mut tau_v[k0..k0 + nb],
-            &mut z_buf[..=nb],
-            &mut row_buf[..nc],
-        )?;
-
-        let (left_panel, mut right_panel) = sub.split_at_col_mut(nb)?;
-        let v_trail = left_panel.as_ref().subrows(nb, rem_r)?;
-        let x_trail = x_mat.as_ref().subrows(nb, rem_r)?;
-
         {
-            let y_trail = y_mat.as_ref().subrows(nb, rem_c)?;
-            let m_trail = right_panel.reborrow_mut().subrows_mut(nb, rem_r)?;
-            gemm_into(1.0, m_trail, -1.0, v_trail, y_trail.transpose(), par, ws)?;
+            let scratch = if nc > PAR_GEMV_MIN {
+                ws.try_alloc::<f64>(3 * mr)?.0
+            } else {
+                &mut []
+            };
+            reduce_panel_dlabrd(
+                par,
+                sub.reborrow_mut(),
+                nb,
+                x_mat.reborrow_mut(),
+                y_mat.reborrow_mut(),
+                packed.reborrow_mut(),
+                &mut d[k0..k0 + nb],
+                &mut e[k0..k0 + nb],
+                &mut tau_u[k0..k0 + nb],
+                &mut tau_v[k0..k0 + nb],
+                &mut z_buf[..=nb],
+                &mut row_buf[..nc],
+                scratch,
+            )?;
         }
 
-        // The right panel is already in GEMM order. No transpose via Y.
-        let u_trail_t = packed.as_ref().subcols(nb, rem_c)?;
+        // Fuse `m_trail -= v_trail * y_trail^T + x_trail * u_trail_t` into one BLAS-3 GEMM
+        // of depth `2 * nb`, halving load/store traffic on `m_trail`.
+        let (left_panel, right_panel) = sub.split_at_col_mut(nb)?;
+        let v_trail = left_panel.as_ref().subrows(nb, rem_r)?;
+        v_store_sub
+            .reborrow_mut()
+            .subrows_mut(nb, rem_r)?
+            .copy_from(v_trail)?;
+
+        let yu_cols = &mut yu_buf[..2 * nb * rem_c];
+        let y_trail = y_mat.as_ref().subrows(nb, rem_c)?;
+        for (c, col_dst) in yu_cols.chunks_exact_mut(2 * nb).enumerate() {
+            let u_src = &work_buf[(nb + c) * nb..(nb + c + 1) * nb];
+            col_dst[nb..2 * nb].copy_from_slice(u_src);
+        }
+        if let Some((y_data, y_ld)) = y_trail.try_strided_col_major() {
+            for p in 0..nb {
+                let y_col = &y_data[p * y_ld..p * y_ld + rem_c];
+                for (c, &val) in y_col.iter().enumerate() {
+                    yu_cols[c * (2 * nb) + p] = val;
+                }
+            }
+        } else {
+            for (c, col_dst) in yu_cols.chunks_exact_mut(2 * nb).enumerate() {
+                for (p, slot) in col_dst[..nb].iter_mut().enumerate() {
+                    *slot = y_trail[(c, p)];
+                }
+            }
+        }
+
+        let vx_trail = vx_store.as_ref().subrows(nb, rem_r)?;
+        let yu_trail = MatRef::from_col_major_slice(yu_cols, 2 * nb, rem_c)?;
         let m_trail = right_panel.subrows_mut(nb, rem_r)?;
-        gemm_into(1.0, m_trail, -1.0, x_trail, u_trail_t, par, ws)?;
+        gemm_into(1.0, m_trail, -1.0, vx_trail, yu_trail, par, ws)?;
 
         k0 += nb;
     }
@@ -729,17 +908,65 @@ pub(super) fn bidiag_reduce_in_place(
     )
 }
 
+/// Cache-tiled in-place mirror of the strict upper triangle (`r < c`) of `a[0..n, 0..n]`
+/// onto its strict lower triangle (`r > c`) so right Householder reflectors become contiguous
+/// column-major columns after left basis accumulation finishes.
+fn mirror_upper_to_lower_tiled(mut a: MatMut<'_, f64>, n: usize) -> Result<()> {
+    const TILE: usize = 32;
+    if n <= 1 {
+        return Ok(());
+    }
+    let mut tile = [0.0_f64; TILE * TILE];
+    for bj in (0..n).step_by(TILE) {
+        let jw = (n - bj).min(TILE);
+        for c in 0..jw {
+            let col = bj + c;
+            for r in (c + 1)..jw {
+                let row = bj + r;
+                a[(row, col)] = a[(col, row)];
+            }
+        }
+        for bi in (bj + TILE..n).step_by(TILE) {
+            let iw = (n - bi).min(TILE);
+            for r in 0..iw {
+                let src = a
+                    .col_slice_mut(bj, bi + r, jw)
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "mirror_upper_to_lower_tiled requires column-major storage"
+                            .to_owned(),
+                    })?;
+                for c in 0..jw {
+                    tile[c * TILE + r] = src[c];
+                }
+            }
+            for c in 0..jw {
+                let dst = a
+                    .col_slice_mut(bi, bj + c, iw)
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "mirror_upper_to_lower_tiled requires column-major storage"
+                            .to_owned(),
+                    })?;
+                dst.copy_from_slice(&tile[c * TILE..c * TILE + iw]);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Accumulate thin left bidiagonal basis $U_B = H_0 \cdots H_{n-1} [I_n; 0] \in \mathbb{R}^{m \times n}$
 /// and right bidiagonal basis $V_B = G_0 \cdots G_{n-3} = \operatorname{diag}(1, Q_V) \in \mathbb{R}^{n \times n}$
 /// via backward BLAS-3 compact-WY block application (`LAPACK dorgbr`).
 /// When `reduced` is set, apply the reflectors to every column of the
 /// existing bidiagonal singular vectors. Otherwise start from the identity.
+///
+/// Mirrors the strict upper triangle of `a_factors[0..n, 0..n]` into its lower triangle after
+/// applying `U_B` so `V_B` consumes contiguous column-major reflectors.
 #[allow(
     clippy::too_many_arguments,
     reason = "The left and right reflectors, outputs and execution policy are distinct borrows."
 )]
 pub(crate) fn accumulate_bidiag_uv(
-    a_factors: MatRef<'_, f64>,
+    mut a_factors: MatMut<'_, f64>,
     tau_u: &[f64],
     tau_v: &[f64],
     mut u_out: MatMut<'_, f64>,
@@ -761,15 +988,19 @@ pub(crate) fn accumulate_bidiag_uv(
     }
 
     if reduced && crate::spectral::slab_wy(n, par) {
-        scratch.apply(a_factors, tau_u, u_out, BIDIAG_NB, par, ws)?;
-        return scratch.apply(
-            a_factors.transpose().subrows(1, n - 1)?,
-            tau_v,
-            v_out.subrows_mut(1, n - 1)?,
-            BIDIAG_NB,
-            par,
-            ws,
-        );
+        scratch.apply(a_factors.as_ref(), tau_u, u_out, BIDIAG_NB, par, ws)?;
+        if n > 2 {
+            mirror_upper_to_lower_tiled(a_factors.reborrow_mut(), n)?;
+            scratch.apply(
+                a_factors.as_ref().submatrix(1, 0, n - 1, n - 2)?,
+                tau_v,
+                v_out.subrows_mut(1, n - 1)?,
+                BIDIAG_NB,
+                par,
+                ws,
+            )?;
+        }
+        return Ok(());
     }
     let mut t_buf = [0.0_f64; BIDIAG_NB * BIDIAG_NB];
 
@@ -777,7 +1008,7 @@ pub(crate) fn accumulate_bidiag_uv(
     for blk_idx in (0..num_u_blocks).rev() {
         let b0 = blk_idx * BIDIAG_NB;
         let kb = (n - b0).min(BIDIAG_NB);
-        let v_blk = a_factors.submatrix(b0, b0, m - b0, kb)?;
+        let v_blk = a_factors.as_ref().submatrix(b0, b0, m - b0, kb)?;
         let mut t_mat = MatMut::from_col_major_slice_mut(&mut t_buf[..kb * kb], kb, kb)?;
         build_block_householder_t(v_blk, &tau_u[b0..b0 + kb], t_mat.reborrow_mut(), ws)?;
         let u_sub = u_out.reborrow_mut().submatrix_mut(
@@ -790,16 +1021,17 @@ pub(crate) fn accumulate_bidiag_uv(
     }
 
     if n > 2 {
+        mirror_upper_to_lower_tiled(a_factors.reborrow_mut(), n)?;
         let k_v = n - 2;
         let sub_dim = n - 1;
-        let a_t = a_factors.transpose();
+        let v_factors = a_factors.as_ref();
         let num_v_blocks = k_v.div_ceil(BIDIAG_NB);
         for blk_idx in (0..num_v_blocks).rev() {
             let b0 = blk_idx * BIDIAG_NB;
             let kb = (k_v - b0).min(BIDIAG_NB);
             let rows = sub_dim - b0;
 
-            let v_blk = a_t.submatrix(1 + b0, b0, rows, kb)?;
+            let v_blk = v_factors.submatrix(1 + b0, b0, rows, kb)?;
             let mut t_mat = MatMut::from_col_major_slice_mut(&mut t_buf[..kb * kb], kb, kb)?;
             build_block_householder_t(v_blk, &tau_v[b0..b0 + kb], t_mat.reborrow_mut(), ws)?;
             let v_sub = v_out.reborrow_mut().submatrix_mut(
@@ -903,10 +1135,15 @@ pub(crate) fn apply_qr_prereduce_q(
     mut u_full: MatMut<'_, f64>,
     par: Par,
     ws: &mut Workspace,
+    scratch: &mut crate::spectral::WyScratch,
 ) -> Result<()> {
     let m = qr.nrows();
     let n = qr.ncols();
     u_full.reborrow_mut().subrows_mut(n, m - n)?.fill(0.0);
+
+    if crate::spectral::slab_wy(n, par) {
+        return scratch.apply_precomputed(qr, t_factors, u_full, SVD_QR_NB, par);
+    }
 
     let num_blocks = n.div_ceil(SVD_QR_NB);
     for blk_idx in (0..num_blocks).rev() {
@@ -948,6 +1185,7 @@ mod tests {
                 &mut [0.0; 4],
                 &mut [0.0; 5],
                 &mut vec![0.0; n],
+                &mut vec![f64::NAN; 3 * m],
             )
             .unwrap();
             [x, y]
@@ -974,6 +1212,183 @@ mod tests {
             let a = [z, z.next_up(), z.next_down(), z];
             assert_eq!(a[0] * a[3], a[1] * a[2]);
             assert_eq!(super::outer_pivot(&a, 2), None);
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn overflowing_bidiag_panel_fails_identically_across_partitions() {
+        let n = super::PAR_GEMV_MIN + 5;
+        let run = |par| {
+            let mut a = linearspan_core::Mat::zeros(n, n);
+            a[(0, 0)] = 1.0;
+            a[(1, 0)] = 1.0;
+            a[(0, 1)] = f64::MAX;
+            a[(1, 1)] = f64::MAX;
+            let mut x = linearspan_core::Mat::zeros(n, 1);
+            let mut y = linearspan_core::Mat::zeros(n, 1);
+            reduce_panel_dlabrd(
+                par,
+                a.as_mut(),
+                1,
+                x.as_mut(),
+                y.as_mut(),
+                linearspan_core::Mat::zeros(1, n).as_mut(),
+                &mut [0.0],
+                &mut [0.0],
+                &mut [0.0],
+                &mut [0.0],
+                &mut [0.0; 2],
+                &mut vec![0.0; n],
+                &mut vec![f64::NAN; 3 * n],
+            )
+        };
+        let expected = run(Par::Seq);
+        assert!(matches!(
+            expected,
+            Err(super::Error::NumericalInstability { .. })
+        ));
+        assert_eq!(run(Par::Threads(4)), expected);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn thin_svd_and_symeig_are_bit_identical_across_threads_and_accurate() {
+        use crate::{SymEig, ThinSvd, ThinSvdBuffer};
+        use linearspan_blas::gemm;
+        use linearspan_core::{Mat, Workspace};
+
+        let check_svd = |a: &Mat<f64>| {
+            let (m, n) = a.shape();
+            let k = m.min(n);
+            let seq = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+            let mut buf = ThinSvdBuffer::default();
+            let mut ws = Workspace::new();
+            for threads in [2, 3, 4] {
+                let par =
+                    ThinSvd::factor_thin_into(a.as_ref(), Par::Threads(threads), &mut buf, &mut ws)
+                        .unwrap();
+                for (lhs, rhs) in seq.singular_values().iter().zip(par.singular_values()) {
+                    assert_eq!(
+                        lhs.to_bits(),
+                        rhs.to_bits(),
+                        "s mismatch {m}x{n} t={threads}"
+                    );
+                }
+                for (&lhs, &rhs) in seq
+                    .u()
+                    .as_storage_slice()
+                    .iter()
+                    .zip(par.u().as_storage_slice())
+                {
+                    assert_eq!(
+                        lhs.to_bits(),
+                        rhs.to_bits(),
+                        "U mismatch {m}x{n} t={threads}"
+                    );
+                }
+                for (&lhs, &rhs) in seq
+                    .v()
+                    .as_storage_slice()
+                    .iter()
+                    .zip(par.v().as_storage_slice())
+                {
+                    assert_eq!(
+                        lhs.to_bits(),
+                        rhs.to_bits(),
+                        "V mismatch {m}x{n} t={threads}"
+                    );
+                }
+            }
+            // Verify reconstruction ||A - U S V^T||_F / ||A||_F and orthogonality <= 1e-12.
+            let mut us = Mat::zeros(m, k);
+            for j in 0..k {
+                let sj = seq.singular_values()[j];
+                for i in 0..m {
+                    us[(i, j)] = seq.u()[(i, j)] * sj;
+                }
+            }
+            let recon = gemm(us.as_ref(), seq.v().transpose(), Par::Seq).unwrap();
+            let diff_mat = Mat::from_fn(m, n, |i, j| a[(i, j)] - recon[(i, j)]);
+            let rel_err = linearspan_core::frobenius_norm(diff_mat.as_ref()).unwrap()
+                / linearspan_core::frobenius_norm(a.as_ref()).unwrap();
+            assert!(rel_err <= 1e-12, "recon err {m}x{n}: {rel_err:.3e}");
+            let utu = gemm(seq.u().transpose(), seq.u(), Par::Seq).unwrap();
+            let vtv = gemm(seq.v().transpose(), seq.v(), Par::Seq).unwrap();
+            let mut u_orth = 0.0;
+            let mut v_orth = 0.0;
+            for j in 0..k {
+                for i in 0..k {
+                    let du = utu[(i, j)] - f64::from(i == j);
+                    let dv = vtv[(i, j)] - f64::from(i == j);
+                    u_orth += du * du;
+                    v_orth += dv * dv;
+                }
+            }
+            assert!(u_orth.sqrt() <= 1e-12, "U orth {m}x{n}: {}", u_orth.sqrt());
+            assert!(v_orth.sqrt() <= 1e-12, "V orth {m}x{n}: {}", v_orth.sqrt());
+        };
+
+        // Non-divisible square, moderate tall, QR-prereduced tall, and wide QR-prereduced.
+        for &(m, n) in &[(261_usize, 261_usize), (341, 261), (451, 261), (261, 451)] {
+            let a = Mat::from_fn(m, n, |i, j| {
+                let v = (((i * 971 + j * 37 + i * j * 11) % 1009) as f64 - 504.0) / 509.0;
+                if i == j { v + 2.0 } else { v }
+            });
+            check_svd(&a);
+        }
+
+        // Grcar nonsymmetric + extreme scales (subnormal & near-overflow) + rank-deficient Walsh.
+        let grcar = Mat::from_fn(261, 261, |i, j| {
+            if i == j + 1 {
+                -1.0
+            } else if j >= i && j <= i + 3 {
+                1.0
+            } else {
+                0.0
+            }
+        });
+        check_svd(&grcar);
+
+        let scaled_hi = Mat::from_fn(261, 261, |i, j| grcar[(i, j)] * 1e295);
+        check_svd(&scaled_hi);
+
+        let scaled_lo = Mat::from_fn(261, 261, |i, j| grcar[(i, j)] * 1e-295);
+        check_svd(&scaled_lo);
+
+        // Rank-deficient Walsh-like block matrix (exact rank 16 in 261x261).
+        let walsh = Mat::from_fn(261, 261, |i, j| {
+            let r = i % 16;
+            let c = j % 16;
+            if (r & c).count_ones() % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        });
+        let svd_w = ThinSvd::factor_thin_with_par(walsh.as_ref(), Par::Threads(4)).unwrap();
+        assert_eq!(svd_w.rank(None).unwrap(), 16);
+
+        // SymEig 0-ULP determinism across PARALLEL_SYMV_MIN = 256 boundary.
+        let sym = Mat::from_fn(261, 261, |i, j| {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            (((lo * 73 + hi * 19 + lo * hi * 5) % 1009) as f64 - 504.0) / 512.0
+        });
+        let e_seq = SymEig::factor_with_par(sym.as_ref(), Par::Seq).unwrap();
+        for threads in [2, 3, 4] {
+            let e_par = SymEig::factor_with_par(sym.as_ref(), Par::Threads(threads)).unwrap();
+            for (x, y) in e_seq.eigenvalues().iter().zip(e_par.eigenvalues()) {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+            for (&x, &y) in e_seq
+                .eigenvectors()
+                .as_storage_slice()
+                .iter()
+                .zip(e_par.eigenvectors().as_storage_slice())
+            {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
         }
     }
 }

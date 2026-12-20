@@ -24,7 +24,7 @@ pub(crate) const SYMEIG_NB: usize = 16;
 const DIRECT_Q_LIMIT: usize = 3 * SYMEIG_NB;
 
 // Long tails amortize three extra output vectors and the final sum.
-pub(super) const PARALLEL_SYMV_MIN: usize = 384;
+pub(super) const PARALLEL_SYMV_MIN: usize = 256;
 
 /// Unblocked lower-triangle Householder tridiagonalization (`LAPACK dsytd2`, `UPLO = 'L'`) on a
 /// column-major $m \times m$ trailing submatrix `a_sub`, writing:

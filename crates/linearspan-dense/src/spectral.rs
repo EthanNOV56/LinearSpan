@@ -300,6 +300,59 @@ impl WyScratch {
             build_block_householder_t(v, &taus[start..start + kb], t, &mut self.0[0])?;
         }
         let triangular = triangular.as_ref();
+        self.apply_precomputed_with_workers(
+            factors,
+            triangular,
+            taus.len(),
+            basis,
+            nb,
+            nworkers,
+            par,
+        )
+    }
+
+    /// Apply a sequence of already-built compact-WY triangular blocks (`triangular` of shape
+    /// `nb x k`, where `k = triangular.ncols()`) to `basis` in cache-hot column slabs.
+    pub(crate) fn apply_precomputed(
+        &mut self,
+        factors: MatRef<'_, f64>,
+        triangular: MatRef<'_, f64>,
+        basis: MatMut<'_, f64>,
+        nb: usize,
+        par: Par,
+    ) -> Result<()> {
+        let rows = basis.nrows();
+        let n = basis.ncols();
+        let k = triangular.ncols();
+        if nb == 0 {
+            return Err(Error::InvalidInput {
+                detail: "compact-WY block width must be positive".to_owned(),
+            });
+        }
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        let nworkers = self.prepare(rows, n, nb, par)?;
+        self.apply_precomputed_with_workers(factors, triangular, k, basis, nb, nworkers, par)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Shared internal slab runner takes precomputed factors, basis, and worker count."
+    )]
+    fn apply_precomputed_with_workers(
+        &mut self,
+        factors: MatRef<'_, f64>,
+        triangular: MatRef<'_, f64>,
+        k: usize,
+        basis: MatMut<'_, f64>,
+        nb: usize,
+        nworkers: usize,
+        par: Par,
+    ) -> Result<()> {
+        let rows = basis.nrows();
+        let n = basis.ncols();
+        let blocks = k.div_ceil(nb);
         let mut splits = [const { None }; MAX_PARTS];
         let mut remaining = basis;
         for (idx, (slot, worker)) in splits[..nworkers]
@@ -319,7 +372,7 @@ impl WyScratch {
                     let mut tile = part.reborrow_mut().subcols_mut(col, width)?;
                     for idx in (0..blocks).rev() {
                         let start = idx * nb;
-                        let kb = nb.min(taus.len() - start);
+                        let kb = nb.min(k - start);
                         let v = factors.submatrix(start, start, rows - start, kb)?;
                         let t = triangular.submatrix(0, start, kb, kb)?;
                         let slab = tile.reborrow_mut().subrows_mut(start, rows - start)?;

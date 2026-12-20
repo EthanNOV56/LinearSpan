@@ -5,8 +5,8 @@ use linearspan_core::{
 };
 
 use super::bidiag::{
-    BIDIAG_NB, PanelScratch, SVD_QR_NB, UNBLOCKED_COLS, accumulate_bidiag_uv, apply_qr_prereduce_q,
-    bidiag_reduce_in_place, blocked_qr_prereduce,
+    BIDIAG_NB, PAR_GEMV_MIN, PanelScratch, SVD_QR_NB, UNBLOCKED_COLS, accumulate_bidiag_uv,
+    apply_qr_prereduce_q, bidiag_reduce_in_place, blocked_qr_prereduce,
 };
 use super::{
     SVD_DC_THRESHOLD, ThinSvd, bidiag_svd_dc, bidiag_svd_qr, dc::DcScratch, should_qr_prereduce,
@@ -107,6 +107,9 @@ impl Scratch {
             resize_mat(&mut self.t, nb, n)?;
             resize_mat(&mut self.r, n, n)?;
             bytes = block_householder_workspace_bytes(m, nb, n, par)?;
+            if slab_wy(n, par) {
+                self.wy.prepare(m, n, SVD_QR_NB, par)?;
+            }
             (
                 n,
                 match par {
@@ -123,9 +126,17 @@ impl Scratch {
             bytes = bytes.max(gemm_workspace_bytes(
                 rows - BIDIAG_NB,
                 n - BIDIAG_NB,
-                BIDIAG_NB,
+                2 * BIDIAG_NB,
                 inner,
             )?);
+        }
+        if n > PAR_GEMV_MIN {
+            bytes = bytes.max(Workspace::bytes_for::<f64>(rows.checked_mul(3).ok_or(
+                Error::AllocationFailed {
+                    bytes: usize::MAX,
+                    align: 64,
+                },
+            )?)?);
         }
         if n >= SVD_DC_THRESHOLD {
             self.dc.prepare(n, inner)?;
@@ -246,7 +257,7 @@ impl Scratch {
             }
         }
         accumulate_bidiag_uv(
-            work.as_ref(),
+            work.as_mut(),
             &self.tau_u,
             &self.tau_v,
             left.reborrow_mut(),
@@ -260,7 +271,14 @@ impl Scratch {
             bidiag_svd_qr(&mut f.s, &mut self.e, left, v.transpose_mut(), shift)?;
         }
         if qr {
-            apply_qr_prereduce_q(self.work.as_ref(), self.t.as_ref(), u, par, ws)?;
+            apply_qr_prereduce_q(
+                self.work.as_ref(),
+                self.t.as_ref(),
+                u,
+                par,
+                ws,
+                &mut self.wy,
+            )?;
         }
         Ok(rank)
     }

@@ -958,6 +958,82 @@ fn main() {
         assert_eq!(durb_ws.capacity_bytes(), durb_cap);
     }
 
+    // Verify zero-alloc reuse from Mat::zeros warm-up across PAR_GEMV_MIN / PARALLEL_SYMV_MIN
+    // and tall QR-prereduced slab WY paths (both Seq and batched 4T).
+    {
+        let mut eig_buf = SymEigBuffer::default();
+        let mut svd_buf = ThinSvdBuffer::default();
+        let n_sym = 260;
+        let zero_sym = Mat::zeros(n_sym, n_sym);
+        let dense_sym = Mat::from_fn(n_sym, n_sym, |i, j| {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            (((lo * 73 + hi * 19 + lo * hi * 5) % 1009) as f64 - 504.0) / 1024.0
+        });
+        let mut ws_sym = Workspace::new();
+        SymEig::factor_into(zero_sym.as_ref(), Par::Seq, &mut eig_buf, &mut ws_sym).unwrap();
+        let cap_sym = ws_sym.capacity_bytes();
+        let before = snapshot();
+        let f =
+            SymEig::factor_into(dense_sym.as_ref(), Par::Seq, &mut eig_buf, &mut ws_sym).unwrap();
+        assert_eq!(snapshot(), before, "SymEig n={n_sym} Seq");
+        assert_eq!(ws_sym.capacity_bytes(), cap_sym);
+        assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+
+        for (m, n) in [(260, 260), (430, 260)] {
+            let zero = Mat::zeros(m, n);
+            let dense = Mat::from_fn(m, n, |i, j| {
+                let x = ((i * 211 + j * 37 + i * j * 11) % 1013) as f64 / 4096.0;
+                if i == j { x + 3.0 } else { x }
+            });
+            let mut ws_svd = Workspace::new();
+            ThinSvd::factor_thin_into(zero.as_ref(), Par::Seq, &mut svd_buf, &mut ws_svd).unwrap();
+            let cap_svd = ws_svd.capacity_bytes();
+            let before = snapshot();
+            let f = ThinSvd::factor_thin_into(dense.as_ref(), Par::Seq, &mut svd_buf, &mut ws_svd)
+                .unwrap();
+            assert_eq!(snapshot(), before, "ThinSvd {m}x{n} Seq");
+            assert_eq!(ws_svd.capacity_bytes(), cap_svd);
+            assert!(f.singular_values().iter().all(|v| v.is_finite()));
+        }
+
+        #[cfg(feature = "rayon")]
+        Par::Threads(4)
+            .with_batch(|batch| -> linearspan_core::Result<()> {
+                let mut ws_sym = Workspace::new();
+                SymEig::factor_into(zero_sym.as_ref(), batch, &mut eig_buf, &mut ws_sym)?;
+                let cap_sym = ws_sym.capacity_bytes();
+                let before = snapshot();
+                let f = SymEig::factor_into(dense_sym.as_ref(), batch, &mut eig_buf, &mut ws_sym)?;
+                assert_eq!(snapshot(), before, "SymEig n={n_sym} 4T");
+                assert_eq!(ws_sym.capacity_bytes(), cap_sym);
+                assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+
+                for (m, n) in [(260, 260), (430, 260)] {
+                    let zero = Mat::zeros(m, n);
+                    let dense = Mat::from_fn(m, n, |i, j| {
+                        let x = ((i * 211 + j * 37 + i * j * 11) % 1013) as f64 / 4096.0;
+                        if i == j { x + 3.0 } else { x }
+                    });
+                    let mut ws_svd = Workspace::new();
+                    ThinSvd::factor_thin_into(zero.as_ref(), batch, &mut svd_buf, &mut ws_svd)?;
+                    let cap_svd = ws_svd.capacity_bytes();
+                    let before = snapshot();
+                    let f = ThinSvd::factor_thin_into(
+                        dense.as_ref(),
+                        batch,
+                        &mut svd_buf,
+                        &mut ws_svd,
+                    )?;
+                    assert_eq!(snapshot(), before, "ThinSvd {m}x{n} 4T");
+                    assert_eq!(ws_svd.capacity_bytes(), cap_svd);
+                    assert!(f.singular_values().iter().all(|v| v.is_finite()));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[cfg(feature = "rayon")]
     {
         let (before, after, identical) = check_parallel_factor_batch().unwrap();
