@@ -648,8 +648,8 @@ pub(crate) fn exact_square_root(values: impl Iterator<Item = f64>, copies: usize
 }
 
 /// Sum `x*y*z` exactly, rounding once to the nearest binary64 value
-/// (ties to even). Used by the risk quadratic form in alfa.rs and
-/// StatOxide's weighted Gram when an intermediate product can lose range.
+/// (ties to even). Used by weighted Gram matrices and symmetric quadratic
+/// forms when an intermediate product can lose range.
 /// Accepts up to `usize::MAX` triples, with no heap allocation on success.
 ///
 /// # Errors
@@ -666,9 +666,9 @@ pub fn sum_triple_products(terms: impl IntoIterator<Item = [f64; 3]>) -> Result<
 /// binary64, ties to even. Zero cancellation returns positive zero.
 /// Uses fixed stack storage and accepts up to `usize::MAX` terms.
 ///
-/// StatOxide and alfa.rs use this through thin SVD when a single scaling
-/// would lose a retained mode. The exponent limit covers the entire
-/// binary64 range of a dot product divided by a positive singular value.
+/// Used by thin SVD when a single scaling would lose a retained mode.
+/// The exponent limit covers the entire binary64 range of a dot product
+/// divided by a positive singular value.
 /// A dot of at most 2^64 terms has exponent in [-2148, 2112] when nonzero.
 /// Removing a singular value's exponent extends this to [-3171, 3186].
 ///
@@ -706,7 +706,7 @@ fn checked_product_sum<const N: usize>(
 /// Sum `x*y*z` exactly and return a rounded mantissa `m` and binary
 /// exponent `e` for `m * 2^e`, without limiting the exponent to binary64.
 /// The mantissa is zero or has magnitude in `[1, 2)`. This preserves
-/// determinant signs and lets risk solvers take a ratio of two sums even
+/// determinant signs and lets callers take a ratio of two sums even
 /// if either sum alone would overflow. Accepts up to `usize::MAX` terms.
 ///
 /// # Errors
@@ -721,9 +721,9 @@ pub fn scaled_triple_sum(terms: impl IntoIterator<Item = [f64; 3]>) -> Result<(f
 
 /// Sum products of four finite values exactly, returning a rounded
 /// mantissa and unbounded binary exponent as in [`scaled_triple_sum`].
-/// StatOxide's rank-one Woodbury update needs the sign and magnitude of
-/// a bordered determinant when the leading terms cancel. Accepts up to
-/// `usize::MAX` terms with fixed stack space.
+/// Rank-one Woodbury updates need the sign and magnitude of a bordered
+/// determinant when the leading terms cancel. Accepts up to `usize::MAX`
+/// terms with fixed stack space.
 ///
 /// # Errors
 ///
@@ -783,7 +783,7 @@ fn has_any_bit_below(mag: &[u64], limit: usize) -> bool {
     b > 0 && (mag[w] & ((1_u64 << b) - 1)) != 0
 }
 
-/// Allocation-free first pass for interleaved groups in StatOxide covariance estimates.
+/// Allocation-free compensated first pass for interleaved group sums.
 ///
 /// Keep one state per group, preserving input order. Keep access to the terms
 /// until [`finish`](Self::finish) succeeds. Only groups returning `None`
@@ -836,8 +836,10 @@ impl NeumaierSum {
     ///
     /// # Errors
     ///
-    /// Rejects a non-finite term at its zero-based group index or a count
-    /// exceeding `usize::MAX`, leaving the previous state unchanged.
+    /// Returns [`Error::NonFiniteInput`] (with `name == "values"` and `index`
+    /// set to the zero-based term count in this group) for a non-finite term,
+    /// or [`Error::InvalidInput`] if the term count exceeds `usize::MAX`,
+    /// leaving the previous state unchanged.
     #[inline]
     pub fn add(&mut self, x: f64) -> Result<()> {
         if !x.is_finite() {

@@ -17,22 +17,23 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
 authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/EthanNOV56/LinearSpan"
+homepage = "https://linearspan.ethannov56.dev/"
 keywords = ["linear-algebra", "matrix", "blas", "lapack", "numerics"]
 categories = ["mathematics", "science", "algorithms"]
 
 [workspace.dependencies]
 # Internal workspace crates
-linearspan-core = { path = "crates/linearspan-core", version = "0.1.2" }
-linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.2", default-features = false }
-linearspan-dense = { path = "crates/linearspan-dense", version = "0.1.2", default-features = false }
-linearspan-sparse = { path = "crates/linearspan-sparse", version = "0.1.2", default-features = false }
-linearspan = { path = "crates/linearspan", version = "0.1.2" }
+linearspan-core = { path = "crates/linearspan-core", version = "0.1.3" }
+linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.3", default-features = false }
+linearspan-dense = { path = "crates/linearspan-dense", version = "0.1.3", default-features = false }
+linearspan-sparse = { path = "crates/linearspan-sparse", version = "0.1.3", default-features = false }
+linearspan = { path = "crates/linearspan", version = "0.1.3" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

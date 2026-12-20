@@ -31,16 +31,23 @@ use linearspan_core::{
 };
 
 use crate::{
-    equilibration::{Solve, SolveRange, scaling_lost_bits},
+    equilibration::{Solve, SolveRange, TriSolveKind, scaling_lost_bits},
     ilog2_floor_pos, scale_by_pow2_exp, validate_finite_lower_mat_named,
     validate_non_empty_square_mat,
 };
 
+mod packed;
 mod panel;
 mod pivot;
 #[cfg(test)]
 mod pivot_tests;
+mod refine;
 mod tile;
+
+pub use packed::{
+    cholesky_packed_lower_in_place, packed_lower_len, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place,
+};
 
 /// Dimension threshold at or below which Cholesky uses the unblocked fast path directly.
 const CHOL_SMALL_THRESHOLD: usize = 32;
@@ -730,7 +737,7 @@ impl Cholesky {
         Ok(())
     }
 
-    /// Solve the lower-triangular system $L x = b$ (e.g., whitening $L^{-1} v$).
+    /// Solve the lower-triangular system $L x = b$.
     ///
     /// # Errors
     ///
@@ -1343,6 +1350,111 @@ impl EquilibratedCholesky {
         }
 
         self.solver().matrix(b, out, par, ws)
+    }
+
+    /// Solve the unscaled lower-triangular system $L x = b$ ($L = D^{-1} L_C$) via $L_C x = D b$
+    /// without materializing $L$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_lower(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
+        self.solver().tri_vec_alloc(TriSolveKind::Lower, b)
+    }
+
+    /// Solve the unscaled lower-triangular system $L x = b$ ($L = D^{-1} L_C$) into `out` with
+    /// zero heap allocations and without materializing $L$. Errors leave `out` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], or
+    /// [`Error::NumericalInstability`].
+    pub fn solve_lower_into(&self, b: ColRef<'_, f64>, out: ColMut<'_, f64>) -> Result<()> {
+        self.solver().tri_column_into(TriSolveKind::Lower, b, out)
+    }
+
+    /// Solve the unscaled lower-triangular matrix system $L X = B$ ($L = D^{-1} L_C$) via
+    /// $L_C X = D B$ without materializing $L$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_lower_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
+        self.solver().tri_mat_alloc(TriSolveKind::Lower, b)
+    }
+
+    /// Solve the unscaled lower-triangular matrix system $L X = B$ ($L = D^{-1} L_C$) into `out`
+    /// using a reusable [`Workspace`] (`0` heap allocations after warm-up) without materializing
+    /// $L$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_lower_mat_into<'exec>(
+        &self,
+        b: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        par: impl Into<Execution<'exec>>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        self.solver()
+            .tri_matrix_into(TriSolveKind::Lower, b, out, par.into(), ws)
+    }
+
+    /// Solve the unscaled transposed lower-triangular system $L^\top x = b$ ($L = D^{-1} L_C$)
+    /// via $L_C^\top y = b, \; x = D y$ without materializing $L$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_upper_t(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
+        self.solver().tri_vec_alloc(TriSolveKind::UpperT, b)
+    }
+
+    /// Solve the unscaled transposed lower-triangular system $L^\top x = b$ ($L = D^{-1} L_C$)
+    /// into `out` with zero heap allocations and without materializing $L$. Errors leave `out`
+    /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], or
+    /// [`Error::NumericalInstability`].
+    pub fn solve_upper_t_into(&self, b: ColRef<'_, f64>, out: ColMut<'_, f64>) -> Result<()> {
+        self.solver().tri_column_into(TriSolveKind::UpperT, b, out)
+    }
+
+    /// Solve the unscaled transposed lower-triangular matrix system $L^\top X = B$
+    /// ($L = D^{-1} L_C$) via $L_C^\top Y = B, \; X = D Y$ without materializing $L$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_upper_t_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
+        self.solver().tri_mat_alloc(TriSolveKind::UpperT, b)
+    }
+
+    /// Solve the unscaled transposed lower-triangular matrix system $L^\top X = B$
+    /// ($L = D^{-1} L_C$) into `out` using a reusable [`Workspace`] (`0` heap allocations after
+    /// warm-up) without materializing $L$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn solve_upper_t_mat_into<'exec>(
+        &self,
+        b: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        par: impl Into<Execution<'exec>>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        self.solver()
+            .tri_matrix_into(TriSolveKind::UpperT, b, out, par.into(), ws)
     }
 
     /// Exact exponent-compensated log-determinant

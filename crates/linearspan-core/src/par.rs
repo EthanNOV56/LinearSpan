@@ -23,11 +23,11 @@ pub enum Par {
 impl Par {
     /// Upper bound on partitions for [`execute_chunks`] in the current context.
     ///
-    /// StatOxide's dense solvers reserve panel scratch using the same budget
-    /// that runs a kernel. [`Par::Auto`] queries the active Rayon pool, which
-    /// can be smaller than the available hardware. Explicit budgets count
-    /// logical partitions. Worker nesting and builds without Rayon give one.
-    /// Kernels may further limit this by problem size.
+    /// Dense solvers reserve panel scratch using the same budget that runs a
+    /// kernel. [`Par::Auto`] queries the active Rayon pool, which can be
+    /// smaller than the available hardware. Explicit budgets count logical
+    /// partitions. Worker nesting and builds without Rayon give one. Kernels
+    /// may further limit this by problem size.
     #[inline]
     #[must_use]
     pub fn partition_budget(self) -> usize {
@@ -51,7 +51,7 @@ impl Par {
 
 /// Policy for one kernel call, optionally tied to the worker that is driving
 /// a batch. Pass a regular [`Par`] directly, or reuse the token supplied by
-/// [`Par::with_batch`] for StatOxide panel fits and repeated risk solves.
+/// [`Par::with_batch`] for repeated panel fits and risk solves.
 ///
 /// A token cannot escape its batch or travel to other threads.
 ///
@@ -168,8 +168,13 @@ impl Par {
     }
 }
 
-/// Single-method pluggable execution hook allowing downstream runtimes with custom thread
-/// pools (without depending on `rayon`) to drive LinearSpan chunked kernels.
+/// Single-method standalone callback interface for partitioning an index range
+/// `0..total` across a custom thread pool without depending on `rayon`.
+///
+/// Note that LinearSpan's built-in BLAS and solver entry points currently
+/// dispatch via [`Par`] / [`Execution`] rather than taking `&dyn ParallelExecutor`.
+/// Applications using a custom pool can implement this trait and invoke
+/// [`Self::par_for_each_chunk`] directly around [`Par::Seq`] inner kernels.
 ///
 /// Implementations must partition `0..total` into disjoint contiguous non-empty half-open
 /// ranges `[start, end)` whose union equals `0..total` and must never invoke `f` when
@@ -182,6 +187,9 @@ pub trait ParallelExecutor: Sync {
 
 /// Strictly single-threaded [`ParallelExecutor`] executing `f(0, total)` inline with zero
 /// synchronization overhead.
+///
+/// Like [`ParallelExecutor`], this is a standalone callback interface; LinearSpan
+/// kernels themselves dispatch via [`Par`] / [`Execution`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SeqExecutor;
 

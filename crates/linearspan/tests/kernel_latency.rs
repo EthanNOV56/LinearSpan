@@ -201,3 +201,245 @@ fn grouped_sums() {
     time("pack_and_sum", 200, &mut pack_and_sum);
     assert_eq!(interleaved(), pack_and_sum());
 }
+
+#[cfg(feature = "dense")]
+#[test]
+#[ignore = "pinned release measurements for #10"]
+fn packed_cholesky_vs_dense() {
+    use linearspan::{
+        Cholesky, Col, cholesky_packed_lower_in_place, packed_lower_len,
+        trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+    };
+
+    for n in [4, 8, 16] {
+        let len = packed_lower_len(n).unwrap();
+        let mut packed_src = vec![0.0_f64; len];
+        let dense_src = Mat::from_fn(n, n, |i, j| {
+            let v = if i == j {
+                (n as f64) + 2.0
+            } else {
+                (((i.min(j) * 7 + i.max(j) * 13 + 1) % 19) as f64 - 9.0) * 0.05
+            };
+            if i >= j {
+                packed_src[i * (i + 1) / 2 + j] = v;
+            }
+            v
+        });
+        let rhs_src: Vec<f64> = (0..n).map(|i| (i as f64 + 1.0) * 0.25).collect();
+        let rhs_col = Col::from_slice(&rhs_src);
+        let mut packed_work = packed_src.clone();
+        let mut packed_rhs = rhs_src.clone();
+        let mut dense_work = dense_src.clone();
+        let mut dense_out = Col::zeros(n);
+        let mut ws = Workspace::new();
+        let calls = if n <= 8 { 50_000 } else { 10_000 };
+
+        time(&format!("packed_chol_solve_{n}"), calls, || {
+            packed_work.copy_from_slice(&packed_src);
+            packed_rhs.copy_from_slice(&rhs_src);
+            cholesky_packed_lower_in_place(n, bb(&mut packed_work)).unwrap();
+            trsv_packed_lower_in_place(n, &packed_work, &mut packed_rhs).unwrap();
+            trsv_packed_lower_t_in_place(n, &packed_work, &mut packed_rhs).unwrap();
+            packed_rhs[0]
+        });
+        time(&format!("dense_chol_solve_{n}"), calls, || {
+            dense_work.as_mut().copy_from(dense_src.as_ref()).unwrap();
+            Cholesky::factor_in_place(bb(dense_work.as_mut()), Par::Seq, &mut ws).unwrap();
+            Cholesky::solve_with_factor_into(
+                dense_work.as_ref(),
+                rhs_col.as_ref(),
+                dense_out.as_mut(),
+            )
+            .unwrap();
+            dense_out[0]
+        });
+        for i in 0..n {
+            assert!((packed_rhs[i] - dense_out[i]).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+#[ignore = "pinned release measurements for #12"]
+fn compensated_dot_vs_dot() {
+    for len in [8, 64, 4096] {
+        let a: Vec<f64> = (0..len)
+            .map(|i| ((i * 37 + 5) % 97) as f64 / 48.0 - 1.0)
+            .collect();
+        let b: Vec<f64> = (0..len)
+            .map(|i| ((i * 53 + 11) % 89) as f64 / 44.0 - 1.0)
+            .collect();
+        let calls = if len <= 64 { 200_000 } else { 5_000 };
+        time(&format!("dot_{len}"), calls, || {
+            blas::dot(bb(&a), bb(&b)).unwrap()
+        });
+        time(&format!("compensated_dot_{len}"), calls, || {
+            blas::compensated_dot(bb(&a), bb(&b)).unwrap()
+        });
+        let d0 = blas::dot(&a, &b).unwrap();
+        let d1 = blas::compensated_dot(&a, &b).unwrap();
+        assert!((d0 - d1).abs() <= 1e-11 * (len as f64));
+    }
+}
+
+#[test]
+#[ignore = "pinned release measurements for #13"]
+fn lower_trmm_vs_gemm() {
+    for n in [16, 64] {
+        let l = Mat::from_fn(n, n, |i, j| {
+            if i >= j {
+                (((i * 11 + j * 7 + 3) % 23) as f64 - 11.0) * 0.1 + if i == j { 2.0 } else { 0.0 }
+            } else {
+                0.0
+            }
+        });
+        let z = Mat::from_fn(n, n, |i, j| {
+            (((i * 17 + j * 5 + 1) % 29) as f64 - 14.0) * 0.1
+        });
+        let mut out_trmm = Mat::zeros(n, n);
+        let mut out_gemm = Mat::zeros(n, n);
+        let mut ws = Workspace::with_capacity_bytes(
+            blas::trmm_workspace_bytes(n, n, Par::Seq)
+                .unwrap()
+                .max(64 * 1024),
+        )
+        .unwrap();
+        let calls = if n == 16 { 5_000 } else { 200 };
+
+        time(&format!("trmm_lower_left_{n}"), calls, || {
+            blas::trmm_lower_left_into(
+                bb(out_trmm.as_mut()),
+                bb(l.as_ref()),
+                bb(z.as_ref()),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            out_trmm[(0, 0)]
+        });
+        time(&format!("gemm_lower_left_{n}"), calls, || {
+            blas::gemm_into(
+                0.0,
+                bb(out_gemm.as_mut()),
+                1.0,
+                bb(l.as_ref()),
+                bb(z.as_ref()),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            out_gemm[(0, 0)]
+        });
+        assert!((out_trmm[(n - 1, n - 1)] - out_gemm[(n - 1, n - 1)]).abs() < 1e-11);
+
+        time(&format!("trmm_lower_t_right_{n}"), calls, || {
+            blas::trmm_lower_t_right_into(
+                bb(out_trmm.as_mut()),
+                bb(z.as_ref()),
+                bb(l.as_ref()),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            out_trmm[(0, 0)]
+        });
+        time(&format!("gemm_lower_t_right_{n}"), calls, || {
+            blas::gemm_into(
+                0.0,
+                bb(out_gemm.as_mut()),
+                1.0,
+                bb(z.as_ref()),
+                bb(l.as_ref().transpose()),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            out_gemm[(0, 0)]
+        });
+        assert!((out_trmm[(n - 1, n - 1)] - out_gemm[(n - 1, n - 1)]).abs() < 1e-11);
+
+        time(&format!("trmm_lower_lower_{n}"), calls, || {
+            blas::trmm_lower_lower_into(
+                bb(out_trmm.as_mut()),
+                bb(l.as_ref()),
+                bb(l.as_ref()),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            out_trmm[(n - 1, 0)]
+        });
+        time(&format!("gemm_lower_lower_{n}"), calls, || {
+            blas::gemm_into(
+                0.0,
+                bb(out_gemm.as_mut()),
+                1.0,
+                bb(l.as_ref()),
+                bb(l.as_ref()),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            out_gemm[(n - 1, 0)]
+        });
+        assert!((out_trmm[(n - 1, 0)] - out_gemm[(n - 1, 0)]).abs() < 1e-11);
+    }
+}
+
+#[test]
+#[ignore = "pinned release measurements for #14b"]
+fn low_rank_plus_diag_vs_dense() {
+    use linearspan::LowRankPlusDiag;
+
+    let t = 16;
+    let n = 256;
+    let b = Mat::from_fn(t, n, |i, j| {
+        (((i * 31 + j * 13 + 7) % 53) as f64 - 26.0) * 0.05
+    });
+    let diag: Vec<f64> = (0..n).map(|j| 0.5 + ((j % 11) as f64) * 0.1).collect();
+    let v: Vec<f64> = (0..n)
+        .map(|j| (((j * 19 + 3) % 41) as f64 - 20.0) * 0.1)
+        .collect();
+    let op = LowRankPlusDiag::with_diag(1.5, b.as_ref(), &diag).unwrap();
+
+    let mut dense = Mat::zeros(n, n);
+    let mut ws = Workspace::new();
+    let mut out_lr = vec![0.0_f64; n];
+    let mut out_dense = vec![0.0_f64; n];
+    let mut lr_ws = Workspace::with_capacity_bytes(op.workspace_bytes()).unwrap();
+
+    blas::syrk_plus_diag_into(dense.as_mut(), &diag, 1.5, b.as_ref(), Par::Seq, &mut ws).unwrap();
+
+    time("low_rank_matvec_16x256", 20_000, || {
+        op.matvec_into(bb(&v), bb(&mut out_lr), &mut lr_ws).unwrap();
+        out_lr[0]
+    });
+    time("dense_syrk_and_gemv_16x256", 500, || {
+        blas::syrk_plus_diag_into(
+            bb(dense.as_mut()),
+            &diag,
+            1.5,
+            bb(b.as_ref()),
+            Par::Seq,
+            &mut ws,
+        )
+        .unwrap();
+        blas::gemv_into(0.0, bb(&mut out_dense), 1.0, dense.as_ref(), bb(&v)).unwrap();
+        out_dense[0]
+    });
+    for i in 0..n {
+        assert!((out_lr[i] - out_dense[i]).abs() < 1e-11);
+    }
+
+    let mut q_lr = 0.0;
+    let mut q_dense = 0.0;
+    time("low_rank_quad_form_16x256", 20_000, || {
+        q_lr = op.quad_form_with_workspace(bb(&v), &mut lr_ws).unwrap();
+        q_lr
+    });
+    time("dense_quad_form_16x256", 5_000, || {
+        q_dense = blas::quad_form(bb(&v), bb(dense.as_ref())).unwrap();
+        q_dense
+    });
+    assert!((q_lr - q_dense).abs() < 1e-10);
+}

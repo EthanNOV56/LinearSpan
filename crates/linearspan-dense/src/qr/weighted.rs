@@ -1,5 +1,4 @@
-//! Reusable weighted projections for `alfars-expr` cross-sectional neutralization
-//! (`FwlRowBasis` and `cs_neutralize_f64`, dense specification §1.3).
+//! Reusable two-pass weighted Modified Gram-Schmidt (MGS2) orthonormal bases and projections.
 
 use crate::qr_small::validate_tolerance;
 use crate::reuse::reserve;
@@ -315,6 +314,15 @@ fn invalid_norm(j: usize) -> Error {
     }
 }
 
+#[cold]
+fn rank_deficient_column(j: usize, ncols: usize, active: usize, rel_tol: f64) -> Error {
+    Error::SingularMatrix {
+        detail: format!(
+            "WeightedMgsBasis::build_full_rank rejected column {j} of {ncols} as zero-norm or linearly dependent (active_support={active}, rel_tol={rel_tol:.3e})"
+        ),
+    }
+}
+
 // The returned flag indicates that this normalized column requires wide
 // arithmetic in subsequent steps. None denotes a rejected column.
 fn factor_column(
@@ -371,9 +379,8 @@ fn factor_column(
 /// Reusable two-pass weighted Modified Gram-Schmidt (MGS2) orthonormal basis $Q \in \mathbb{R}^{m \times r}$
 /// satisfying $Q^\top W Q = I_r$ ($W = \operatorname{diag}(w)$ or $I_m$).
 ///
-/// Built once from covariate columns and weights, then reused across arbitrarily many target
-/// vectors via zero-allocation [`Self::project_residual_in_place`] (e.g., cross-sectional FWL
-/// factor neutralization in `alfars-expr`).
+/// Built once from input columns and optional diagonal weights, then reused across arbitrarily
+/// many target vectors via zero-allocation [`Self::project_residual_in_place`].
 ///
 /// For `m > 128` and `1 < rank < m`, construction reserves one scaled value
 /// per row (16 bytes on 64-bit targets). Extreme-range projections on the
@@ -383,9 +390,9 @@ fn factor_column(
 pub struct WeightedMgsBasis {
     /// Column-major `m x rank` matrix of $W$-orthonormal basis columns ($Q^\top W Q = I_r$).
     basis: Mat<f64>,
-    /// Optional non-negative observation weights (length `m`).
+    /// Optional non-negative row weights (length `m`).
     weights: Option<Vec<f64>>,
-    /// Original covariate column count `k`.
+    /// Original input column count `k`.
     input_ncols: usize,
     /// Indices of linearly independent input columns retained in `basis`.
     kept_columns: Vec<usize>,
@@ -403,8 +410,8 @@ impl WeightedMgsBasis {
     /// Default relative residual norm cutoff (`1e-9`, corresponding to `norm2 > 1e-18 * orig_norm2`).
     pub const DEFAULT_REL_TOL: f64 = 1e-9;
 
-    /// Build a reusable two-pass weighted MGS basis from covariate matrix `x` ($m \times k$) and
-    /// optional non-negative observation weights `weights`.
+    /// Build a reusable two-pass weighted MGS basis from matrix `x` ($m \times k$) and
+    /// optional non-negative row weights `weights`.
     ///
     /// Zero or collinear columns (residual $W$-norm $\le \text{rel\_tol} \cdot \text{orig\_norm}$)
     /// are skipped gracefully and excluded from [`Self::kept_columns`].
@@ -417,6 +424,47 @@ impl WeightedMgsBasis {
     /// [`Error::AllocationFailed`] on allocation failure or [`Error::NumericalInstability`] for
     /// a nonzero retained basis component outside the representable range.
     pub fn build(x: MatRef<'_, f64>, weights: Option<&[f64]>, rel_tol: f64) -> Result<Self> {
+        Self::build_inner(x, weights, rel_tol, false)
+    }
+
+    /// Build a reusable two-pass weighted MGS basis from matrix `x` ($m \times k$) and
+    /// optional non-negative row weights `weights`, requiring full column rank ($r = k$).
+    ///
+    /// Uses the same two-pass weighted Modified Gram-Schmidt factorization and exponent-aware
+    /// scaling as [`Self::build`], but fails closed on the first zero-norm or numerically
+    /// dependent column (residual $W$-norm $\le \text{rel\_tol} \cdot \text{orig\_norm}$,
+    /// including columns that vanish on the positive-weight support or when fewer than $k$
+    /// strictly positive weights are present).
+    ///
+    /// When this constructor succeeds, [`Self::rank`] equals `x.ncols()` and
+    /// [`Self::kept_columns`] is `0..x.ncols()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`Error::InvalidInput`] if `x` is empty, `rel_tol < 0.0`, or any weight is negative,
+    /// - [`Error::DimensionMismatch`] if `weights.len() != x.nrows()`,
+    /// - [`Error::NonFiniteInput`] if `x`, `weights`, or `rel_tol` contains non-finite values,
+    /// - [`Error::SingularMatrix`] if any column has zero weighted norm or residual weighted
+    ///   norm $\le \text{rel\_tol} \cdot \text{orig\_norm}$ (including zero-weight degeneracy or
+    ///   having fewer than `x.ncols()` positive-weight rows),
+    /// - [`Error::AllocationFailed`] on allocation failure, or
+    /// - [`Error::NumericalInstability`] if a nonzero retained basis component is outside the
+    ///   representable range.
+    pub fn build_full_rank(
+        x: MatRef<'_, f64>,
+        weights: Option<&[f64]>,
+        rel_tol: f64,
+    ) -> Result<Self> {
+        Self::build_inner(x, weights, rel_tol, true)
+    }
+
+    fn build_inner(
+        x: MatRef<'_, f64>,
+        weights: Option<&[f64]>,
+        rel_tol: f64,
+        require_full_rank: bool,
+    ) -> Result<Self> {
         validate_non_empty_mat(x)?;
         // A packed range scan validates all entries, including columns
         // after the numerical rank limit. Fall back to canonical diagnostics
@@ -432,6 +480,11 @@ impl WeightedMgsBasis {
 
         let m = x.nrows();
         let k = x.ncols();
+        let caller = if require_full_rank {
+            "WeightedMgsBasis::build_full_rank"
+        } else {
+            "WeightedMgsBasis::build"
+        };
         // Use the eventual weights allocation for sqrt(w) during construction.
         let mut storage = Vec::new();
         let mut active = m;
@@ -439,7 +492,7 @@ impl WeightedMgsBasis {
         let roots = if let Some(w) = weights {
             if w.len() != m {
                 return Err(Error::DimensionMismatch {
-                    context: "WeightedMgsBasis::build weights length".to_owned(),
+                    context: format!("{caller} weights length"),
                     expected: m,
                     actual: w.len(),
                 });
@@ -457,7 +510,7 @@ impl WeightedMgsBasis {
                     if wi < 0.0 {
                         return Err(Error::InvalidInput {
                             detail: format!(
-                                "WeightedMgsBasis::build requires non-negative weights, got {wi} at index {idx}"
+                                "{caller} requires non-negative weights, got {wi} at index {idx}"
                             ),
                         });
                     }
@@ -489,6 +542,9 @@ impl WeightedMgsBasis {
 
         for j in 0..k {
             if kept_columns.len() == max_rank || rel_tol >= 1.0 {
+                if require_full_rank {
+                    return Err(rank_deficient_column(j, k, active, rel_tol));
+                }
                 break;
             }
             let start = cols_q.len();
@@ -505,6 +561,8 @@ impl WeightedMgsBasis {
                 if wide_build(weights, v, cols, first.as_deref(), rel_tol)? {
                     wide = true;
                     kept_columns.push(j);
+                } else if require_full_rank {
+                    return Err(rank_deficient_column(j, k, active, rel_tol));
                 } else {
                     cols_q.truncate(start);
                 }
@@ -513,6 +571,8 @@ impl WeightedMgsBasis {
             if let Some(leaves_range) = factor_column(weights, roots, cols, v, rel_tol, j)? {
                 wide |= leaves_range;
                 kept_columns.push(j);
+            } else if require_full_rank {
+                return Err(rank_deficient_column(j, k, active, rel_tol));
             } else {
                 cols_q.truncate(start);
             }
@@ -566,14 +626,14 @@ impl WeightedMgsBasis {
         })
     }
 
-    /// Number of observations $m$.
+    /// Number of rows $m$.
     #[inline]
     #[must_use]
     pub const fn nrows(&self) -> usize {
         self.basis.nrows()
     }
 
-    /// Number of input covariate columns $k$.
+    /// Number of input columns $k$.
     #[inline]
     #[must_use]
     pub const fn input_ncols(&self) -> usize {
@@ -594,7 +654,7 @@ impl WeightedMgsBasis {
         self.basis.as_ref()
     }
 
-    /// Original indices of the covariate columns retained in [`Self::basis`].
+    /// Original indices of the input columns retained in [`Self::basis`].
     #[inline]
     #[must_use]
     pub fn kept_columns(&self) -> &[usize] {
@@ -740,9 +800,9 @@ impl WeightedMgsBasis {
 
 /// Convenience one-shot two-pass weighted Modified Gram-Schmidt residual projection
 /// $e = (I - Q Q^\top W) y$ of `y` orthogonal to the columns of `x` under optional non-negative
-/// observation weights `weights`.
+/// row weights `weights`.
 ///
-/// For repeated projections against the same design matrix `x` and weights, prefer constructing
+/// For repeated projections against the same matrix `x` and weights, prefer constructing
 /// [`WeightedMgsBasis::build`] once and calling [`WeightedMgsBasis::project_residual_in_place`].
 ///
 /// # Errors
@@ -977,5 +1037,269 @@ mod tests {
                 assert_eq!(out, [42.0; 4]);
             }
         }
+    }
+
+    #[test]
+    fn build_full_rank_matches_build_on_ordinary_and_wide_scales() {
+        // Ordinary scale: both unweighted and weighted (including an inactive zero-weight row).
+        let x = Mat::from_row_major_slice(
+            &[
+                1.0, 0.0, 1.0, // row 0
+                1.0, 1.0, 0.0, // row 1
+                1.0, 2.0, 4.0, // row 2
+                1.0, 3.0, 9.0, // row 3
+                1.0, 4.0, 16.0, // row 4 (zero weight in weighted case)
+            ],
+            5,
+            3,
+        )
+        .unwrap();
+        let y = [2.5, -1.0, 3.25, 0.75, -4.0];
+        let w = [1.0, 0.5, 2.0, 1.5, 0.0];
+
+        for weights in [None, Some(w.as_slice())] {
+            let expected =
+                WeightedMgsBasis::build(x.as_ref(), weights, WeightedMgsBasis::DEFAULT_REL_TOL)
+                    .unwrap();
+            let got = WeightedMgsBasis::build_full_rank(
+                x.as_ref(),
+                weights,
+                WeightedMgsBasis::DEFAULT_REL_TOL,
+            )
+            .unwrap();
+            assert_eq!(got.rank(), 3);
+            assert_eq!(got.kept_columns(), &[0, 1, 2]);
+            assert_eq!(
+                got.basis()
+                    .as_storage_slice()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .basis()
+                    .as_storage_slice()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                got.project_residual(&y)
+                    .unwrap()
+                    .as_slice()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .project_residual(&y)
+                    .unwrap()
+                    .as_slice()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Wide scales (both extreme exponents in weights and extreme entries in x).
+        let x_wide = Mat::from_row_major_slice(
+            &[p(200), 1.0, 1.0, p(-200), -1.0, 0.5, p(100), -p(100), 2.0],
+            3,
+            3,
+        )
+        .unwrap();
+        for exp in [-900, 900] {
+            let w_wide = [p(exp), p(exp), p(exp)];
+            let expected = WeightedMgsBasis::build(
+                x_wide.as_ref(),
+                Some(&w_wide),
+                WeightedMgsBasis::DEFAULT_REL_TOL,
+            )
+            .unwrap();
+            let got = WeightedMgsBasis::build_full_rank(
+                x_wide.as_ref(),
+                Some(&w_wide),
+                WeightedMgsBasis::DEFAULT_REL_TOL,
+            )
+            .unwrap();
+            assert_eq!(got.rank(), 3);
+            assert_eq!(got.kept_columns(), &[0, 1, 2]);
+            assert_eq!(
+                got.basis()
+                    .as_storage_slice()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .basis()
+                    .as_storage_slice()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn build_full_rank_rejects_dependent_zero_and_weight_degenerate_columns() {
+        let tol = WeightedMgsBasis::DEFAULT_REL_TOL;
+
+        // Duplicate column (col 1 == col 0) and linear combination (col 2 == 2*col0 - 3*col1).
+        let x_dup = Mat::from_row_major_slice(&[1.0, 1.0, 2.0, 2.0, 3.0, 3.0], 3, 2).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_dup.as_ref(), None, tol),
+            Err(Error::SingularMatrix { .. })
+        ));
+        let x_comb = Mat::from_row_major_slice(
+            &[
+                1.0, 0.0, 2.0, // row 0
+                0.0, 1.0, -3.0, // row 1
+                1.0, 1.0, -1.0, // row 2
+                2.0, -1.0, 7.0, // row 3
+            ],
+            4,
+            3,
+        )
+        .unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_comb.as_ref(), Some(&[1.0, 2.0, 0.5, 1.5]), tol),
+            Err(Error::SingularMatrix { .. })
+        ));
+
+        // Zero column (both first column and trailing column).
+        let x_zero0 = Mat::from_row_major_slice(&[0.0, 1.0, 0.0, 2.0, 0.0, 3.0], 3, 2).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_zero0.as_ref(), None, tol),
+            Err(Error::SingularMatrix { .. })
+        ));
+        let x_zero1 = Mat::from_row_major_slice(&[1.0, 0.0, 2.0, 0.0, 3.0, 0.0], 3, 2).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_zero1.as_ref(), None, tol),
+            Err(Error::SingularMatrix { .. })
+        ));
+
+        // Zero-weight-degenerate columns across ordinary and wide scales.
+        let x_ord = Mat::from_row_major_slice(&[5.0, 0.0, 0.0, 1.0, 0.0, 2.0], 3, 2).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_ord.as_ref(), Some(&[0.0, 1.0, 1.0]), tol),
+            Err(Error::SingularMatrix { .. })
+        ));
+        let x_wide_deg =
+            Mat::from_row_major_slice(&[p(1023), 0.0, 0.0, 1.0, 0.0, p(-600)], 3, 2).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_wide_deg.as_ref(), Some(&[0.0; 3]), tol),
+            Err(Error::SingularMatrix { .. })
+        ));
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_wide_deg.as_ref(), Some(&[0.0, p(900), 1.0]), tol),
+            Err(Error::SingularMatrix { .. })
+        ));
+
+        // Fewer positive-weight rows than columns (active < k), including with rel_tol = 0.0.
+        let x_3cols = Mat::from_row_major_slice(
+            &[
+                1.0, 0.0, 1.0, // row 0
+                0.0, 1.0, 1.0, // row 1
+                0.0, 0.0, 1.0, // row 2 (zero weight)
+                0.0, 0.0, 2.0, // row 3 (zero weight)
+            ],
+            4,
+            3,
+        )
+        .unwrap();
+        for t in [0.0, tol] {
+            assert!(matches!(
+                WeightedMgsBasis::build_full_rank(x_3cols.as_ref(), Some(&[1.0, 1.0, 0.0, 0.0]), t),
+                Err(Error::SingularMatrix { .. })
+            ));
+        }
+
+        // Wide matrix m < k and rel_tol >= 1.0.
+        let x_short = Mat::from_row_major_slice(&[1.0, 0.0, 1.0, 0.0, 1.0, 1.0], 2, 3).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_short.as_ref(), None, tol),
+            Err(Error::SingularMatrix { .. })
+        ));
+        let x_eye = Mat::from_row_major_slice(&[1.0, 0.0, 0.0, 1.0], 2, 2).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_eye.as_ref(), None, 1.0),
+            Err(Error::SingularMatrix { .. })
+        ));
+
+        // Near-collinear threshold parity across ordinary and wide weight exponents.
+        let a = Mat::from_row_major_slice(&[1.0, 1.0, 0.0, p(-40), 0.0, 0.0], 3, 2).unwrap();
+        for exp in [-900, 0, 900] {
+            assert!(matches!(
+                WeightedMgsBasis::build_full_rank(a.as_ref(), Some(&[p(exp); 3]), p(-39)),
+                Err(Error::SingularMatrix { .. })
+            ));
+            let ok =
+                WeightedMgsBasis::build_full_rank(a.as_ref(), Some(&[p(exp); 3]), p(-41)).unwrap();
+            assert_eq!(ok.rank(), 2);
+            assert_eq!(ok.kept_columns(), &[0, 1]);
+        }
+    }
+
+    #[test]
+    fn build_full_rank_fails_closed_on_invalid_inputs() {
+        let tol = WeightedMgsBasis::DEFAULT_REL_TOL;
+
+        // Empty matrices.
+        let empty_rows = super::MatRef::from_row_major_slice(&[], 0, 2).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(empty_rows, None, tol),
+            Err(Error::InvalidInput { .. })
+        ));
+        let empty_cols = super::MatRef::from_row_major_slice(&[], 2, 0).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(empty_cols, None, tol),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let x = Mat::from_row_major_slice(&[1.0, 0.0, 0.0, 1.0], 2, 2).unwrap();
+
+        // Invalid tolerances.
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x.as_ref(), None, -1e-9),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x.as_ref(), None, f64::NAN),
+            Err(Error::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x.as_ref(), None, f64::INFINITY),
+            Err(Error::NonFiniteInput { .. })
+        ));
+
+        // Weight length mismatch, negative weights, and non-finite weights.
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x.as_ref(), Some(&[1.0]), tol),
+            Err(Error::DimensionMismatch {
+                expected: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x.as_ref(), Some(&[1.0, -0.5]), tol),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x.as_ref(), Some(&[1.0, f64::NAN]), tol),
+            Err(Error::NonFiniteInput { name, index: 1 }) if name == "weights"
+        ));
+
+        // Non-finite x fails with NonFiniteInput even when earlier columns are collinear.
+        let x_nan = Mat::from_row_major_slice(&[1.0, 1.0, f64::NAN, 2.0, 2.0, 1.0], 2, 3).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_nan.as_ref(), None, tol),
+            Err(Error::NonFiniteInput { name, .. }) if name == "x"
+        ));
+
+        // Genuine normalization overflow stays NumericalInstability (not SingularMatrix).
+        let x_ovf = Mat::from_row_major_slice(&[1e308, 1e-250], 2, 1).unwrap();
+        assert!(matches!(
+            WeightedMgsBasis::build_full_rank(x_ovf.as_ref(), Some(&[0.0, 1.0]), tol),
+            Err(Error::NumericalInstability { .. })
+        ));
     }
 }

@@ -58,7 +58,11 @@ pub struct Mat<T: Float> {
 
 impl<T: Float> Mat<T> {
     fn alloc_zeroed_storage(nrows: usize, ncols: usize) -> MatStorage<T> {
-        let len = nrows.saturating_mul(ncols);
+        assert!(
+            nrows.checked_mul(ncols).is_some(),
+            "matrix dimensions ({nrows} x {ncols}) overflow usize"
+        );
+        let len = nrows * ncols;
         match AlignedVec::<T, 64>::try_zeroed(len) {
             Ok(buf) => MatStorage::Aligned(buf),
             Err(_) => MatStorage::Vec(vec![T::ZERO; len]),
@@ -76,6 +80,11 @@ impl<T: Float> Mat<T> {
     }
 
     /// Allocates a 64-byte aligned zero-initialized column-major `nrows x ncols` matrix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nrows * ncols` overflows `usize` or if memory allocation fails.
+    /// Use [`Self::try_zeros`] for fallible allocation.
     #[must_use]
     pub fn zeros(nrows: usize, ncols: usize) -> Self {
         Self {
@@ -102,6 +111,11 @@ impl<T: Float> Mat<T> {
     }
 
     /// Allocates a 64-byte aligned zero-initialized row-major `nrows x ncols` matrix.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nrows * ncols` overflows `usize` or if memory allocation fails.
+    /// Use [`Self::try_zeros_row_major`] for fallible allocation.
     #[must_use]
     pub fn zeros_row_major(nrows: usize, ncols: usize) -> Self {
         Self {
@@ -166,6 +180,11 @@ impl<T: Float> Mat<T> {
     }
 
     /// Creates a 64-byte aligned column-major `nrows x ncols` matrix populated by `f(i, j)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nrows * ncols` overflows `usize` or if memory allocation fails.
+    /// Use [`Self::try_from_fn_with_par`] for fallible allocation.
     #[must_use]
     pub fn from_fn(nrows: usize, ncols: usize, mut f: impl FnMut(usize, usize) -> T) -> Self {
         let mut out = Self::zeros(nrows, ncols);
@@ -180,6 +199,10 @@ impl<T: Float> Mat<T> {
     }
 
     /// Creates a 64-byte aligned row-major `nrows x ncols` matrix populated by `f(i, j)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nrows * ncols` overflows `usize` or if memory allocation fails.
     #[must_use]
     pub fn from_fn_row_major(
         nrows: usize,
@@ -199,6 +222,10 @@ impl<T: Float> Mat<T> {
 
     /// Creates a 64-byte aligned column-major `nrows x ncols` identity matrix (`1.0` on diagonal,
     /// `0.0` elsewhere).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nrows * ncols` overflows `usize` or if memory allocation fails.
     #[must_use]
     pub fn identity(nrows: usize, ncols: usize) -> Self {
         let mut out = Self::zeros(nrows, ncols);
@@ -696,6 +723,18 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    #[should_panic(expected = "overflow usize")]
+    fn zeros_panics_cleanly_on_dimension_overflow() {
+        let _ = Mat::<f64>::zeros(usize::MAX, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflow usize")]
+    fn zeros_row_major_panics_cleanly_on_dimension_overflow() {
+        let _ = Mat::<f64>::zeros_row_major(usize::MAX, 2);
     }
 
     #[cfg(feature = "serde")]

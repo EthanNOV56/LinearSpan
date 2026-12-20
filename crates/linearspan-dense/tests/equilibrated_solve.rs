@@ -1,9 +1,9 @@
 //! Regressions for the row and column exponents used by equilibrated solves.
 
-use linearspan_blas::gemm;
+use linearspan_blas::{gemm, gemv};
 use linearspan_core::{Col, Error, Mat, Par, Workspace};
 use linearspan_dense::{
-    CholeskyJitterPolicy, ColPivQr, EquilibratedCholesky, EquilibratedLu, SmallQr,
+    Cholesky, CholeskyJitterPolicy, ColPivQr, EquilibratedCholesky, EquilibratedLu, SmallQr,
 };
 
 #[test]
@@ -595,4 +595,596 @@ fn equilibrated_qr_uses_active_columns_in_pivot_order() {
     assert_eq!(qr.rank(), 2);
     let b = Col::from_slice(&[h, 2. * t]);
     assert_eq!(qr.solve_ls(b.as_ref()).unwrap().as_slice(), &[1., 1., 0.]);
+}
+
+#[test]
+fn equilibrated_cholesky_diagonal_triangular_solves_span_extreme_exponents() {
+    let mut ws = Workspace::new();
+
+    // Exact issue #11 example: A = diag(2^-600, 2^600), B = diag(2^-300, 2^300) -> I_2 in both directions.
+    let a =
+        Mat::from_row_major_slice(&[2_f64.powi(-600), 0.0, 0.0, 2_f64.powi(600)], 2, 2).unwrap();
+    let b =
+        Mat::from_row_major_slice(&[2_f64.powi(-300), 0.0, 0.0, 2_f64.powi(300)], 2, 2).unwrap();
+    let eq = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+    let ident = Mat::<f64>::identity(2, 2);
+
+    assert_eq!(eq.solve_lower_mat(b.as_ref()).unwrap(), ident);
+    assert_eq!(eq.solve_upper_t_mat(b.as_ref()).unwrap(), ident);
+
+    let mut out_l = Mat::from_fn_row_major(2, 2, |_, _| f64::NAN);
+    let mut out_u = Mat::from_fn(2, 2, |_, _| f64::INFINITY);
+    eq.solve_lower_mat_into(b.as_ref(), out_l.as_mut(), Par::Seq, &mut ws)
+        .unwrap();
+    eq.solve_upper_t_mat_into(b.as_ref(), out_u.as_mut(), Par::Seq, &mut ws)
+        .unwrap();
+    assert_eq!(out_l, ident.to_row_major());
+    assert_eq!(out_u, ident);
+
+    for j in 0..2 {
+        let col = Col::from_fn(2, |i| b[(i, j)]);
+        let want = [f64::from(j == 0), f64::from(j == 1)];
+        assert_eq!(eq.solve_lower(col.as_ref()).unwrap().as_slice(), &want);
+        assert_eq!(eq.solve_upper_t(col.as_ref()).unwrap().as_slice(), &want);
+        let mut v_out = Col::from_slice(&[f64::NAN, f64::NAN]);
+        eq.solve_lower_into(col.as_ref(), v_out.as_mut()).unwrap();
+        assert_eq!(v_out.as_slice(), &want);
+        v_out.as_mut_slice().fill(f64::NAN);
+        eq.solve_upper_t_into(col.as_ref(), v_out.as_mut()).unwrap();
+        assert_eq!(v_out.as_slice(), &want);
+    }
+
+    // Odd and subnormal binary exponents (2^-1074 and 2^-1073) normalized through Scaled::sqrt.
+    let sub_even = f64::from_bits(1); // 2^-1074 -> sqrt = 2^-537
+    let sub_odd = f64::from_bits(2); // 2^-1073 -> sqrt = sqrt(2) * 2^-537
+    let a_sub = Mat::from_row_major_slice(&[sub_even, 0.0, 0.0, sub_odd], 2, 2).unwrap();
+    let eq_sub = EquilibratedCholesky::factor(a_sub.as_ref()).unwrap();
+    let rhs_sub = Col::from_slice(&[2_f64.powi(-537), 2_f64.sqrt() * 2_f64.powi(-537)]);
+    let x_l = eq_sub.solve_lower(rhs_sub.as_ref()).unwrap();
+    let x_u = eq_sub.solve_upper_t(rhs_sub.as_ref()).unwrap();
+    assert_eq!(x_l[0], 1.0);
+    assert_eq!(x_u[0], 1.0);
+    assert!((x_l[1] - 1.0).abs() <= 2.0 * f64::EPSILON);
+    assert!((x_u[1] - 1.0).abs() <= 2.0 * f64::EPSILON);
+}
+
+#[test]
+fn equilibrated_cholesky_triangular_solves_match_dense_and_compose_to_full_solve() {
+    let mut ws = Workspace::new();
+
+    // 1. Non-diagonal SPD parity vs dense Cholesky across small, blocked, and >128 sizes.
+    for n in [3_usize, 17, 65, 131] {
+        let g = Mat::from_fn(n, n, |i, j| {
+            (((i * 7 + j * 13 + 3) % 29) as f64 - 14.0) * 0.03
+        });
+        let mut a = gemm(g.as_ref(), g.as_ref().transpose(), Par::Seq).unwrap();
+        for i in 0..n {
+            a[(i, i)] += (n as f64) * 0.2 + 2.0;
+        }
+
+        let dense = Cholesky::factor(a.as_ref()).unwrap();
+        let eq = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+
+        let b_vec = Col::from_fn(n, |i| ((i as f64) * 0.41).cos() - 0.3);
+        let want_l = dense.solve_lower(b_vec.as_ref()).unwrap();
+        let want_u = dense.solve_upper_t(b_vec.as_ref()).unwrap();
+        let got_l = eq.solve_lower(b_vec.as_ref()).unwrap();
+        let got_u = eq.solve_upper_t(b_vec.as_ref()).unwrap();
+
+        let mut into_l = Col::from_fn(n, |_| f64::NAN);
+        let mut into_u = Col::from_fn(n, |_| f64::NAN);
+        eq.solve_lower_into(b_vec.as_ref(), into_l.as_mut())
+            .unwrap();
+        eq.solve_upper_t_into(b_vec.as_ref(), into_u.as_mut())
+            .unwrap();
+
+        for i in 0..n {
+            assert!((got_l[i] - want_l[i]).abs() <= 1e-13);
+            assert!((got_u[i] - want_u[i]).abs() <= 1e-13);
+            assert_eq!(got_l[i].to_bits(), into_l[i].to_bits());
+            assert_eq!(got_u[i].to_bits(), into_u[i].to_bits());
+        }
+
+        // Composition solve_upper_t(solve_lower(b)) == solve(b).
+        let composed = eq.solve_upper_t(got_l.as_ref()).unwrap();
+        let full = eq.solve(b_vec.as_ref()).unwrap();
+        for i in 0..n {
+            assert!((composed[i] - full[i]).abs() <= 1e-13);
+        }
+
+        // Rectangular (nrhs = 5 and nrhs = 2) and padded strided submatrix RHS & output views.
+        for nrhs in [2_usize, 5] {
+            let mut b_pad = Mat::from_fn_row_major(n + 2, nrhs + 2, |_, _| f64::NAN);
+            for j in 0..nrhs {
+                for i in 0..n {
+                    b_pad[(i + 1, j + 1)] = ((i + 2 * j + 1) as f64 * 0.17).sin();
+                }
+            }
+            let b_sub = b_pad.as_ref().submatrix(1, 1, n, nrhs).unwrap();
+            let want_lm = dense.solve_lower_mat(b_sub).unwrap();
+            let want_um = dense.solve_upper_t_mat(b_sub).unwrap();
+
+            let got_lm = eq.solve_lower_mat(b_sub).unwrap();
+            let got_um = eq.solve_upper_t_mat(b_sub).unwrap();
+
+            let mut out_pad_rm = Mat::from_fn_row_major(n + 2, nrhs + 2, |_, _| 42.0);
+            {
+                let sub_out = out_pad_rm.as_mut().submatrix_mut(1, 1, n, nrhs).unwrap();
+                eq.solve_lower_mat_into(b_sub, sub_out, Par::Seq, &mut ws)
+                    .unwrap();
+            }
+            let mut out_pad_cm = Mat::from_fn(n + 2, nrhs + 2, |_, _| -42.0);
+            {
+                let sub_out = out_pad_cm.as_mut().submatrix_mut(1, 1, n, nrhs).unwrap();
+                eq.solve_upper_t_mat_into(b_sub, sub_out, Par::Seq, &mut ws)
+                    .unwrap();
+            }
+
+            let comp_mat = eq.solve_upper_t_mat(got_lm.as_ref()).unwrap();
+            let full_mat = eq.solve_mat(b_sub).unwrap();
+            for j in 0..nrhs {
+                for i in 0..n {
+                    assert!((got_lm[(i, j)] - want_lm[(i, j)]).abs() <= 1e-13);
+                    assert!((got_um[(i, j)] - want_um[(i, j)]).abs() <= 1e-13);
+                    assert!((out_pad_rm[(i + 1, j + 1)] - want_lm[(i, j)]).abs() <= 1e-13);
+                    assert!((out_pad_cm[(i + 1, j + 1)] - want_um[(i, j)]).abs() <= 1e-13);
+                    assert!((comp_mat[(i, j)] - full_mat[(i, j)]).abs() <= 1e-13);
+                }
+            }
+            assert_eq!(out_pad_rm[(0, 0)], 42.0);
+            assert_eq!(out_pad_cm[(0, 0)], -42.0);
+        }
+
+        // Empty RHS columns (n x 0).
+        let empty_rhs = Mat::<f64>::zeros(n, 0);
+        let mut empty_out = Mat::<f64>::zeros(n, 0);
+        assert_eq!(
+            eq.solve_lower_mat(empty_rhs.as_ref()).unwrap().shape(),
+            (n, 0)
+        );
+        assert_eq!(
+            eq.solve_upper_t_mat(empty_rhs.as_ref()).unwrap().shape(),
+            (n, 0)
+        );
+        eq.solve_lower_mat_into(empty_rhs.as_ref(), empty_out.as_mut(), Par::Seq, &mut ws)
+            .unwrap();
+        eq.solve_upper_t_mat_into(empty_rhs.as_ref(), empty_out.as_mut(), Par::Seq, &mut ws)
+            .unwrap();
+    }
+
+    // 2. Extreme mixed-scale non-diagonal SPD (600+ decades across rows) + wide multi-column RHS.
+    // C = [[4, 1, 0], [1, 4, 1], [0, 1, 4]], D^-1 = diag(2^-500, 1, 2^500).
+    let d_inv = [2_f64.powi(-500), 1.0, 2_f64.powi(500)];
+    let c_base = [[4.0, 1.0, 0.0], [1.0, 4.0, 1.0], [0.0, 1.0, 4.0]];
+    let a_ext = Mat::from_fn(3, 3, |i, j| d_inv[i] * c_base[i][j] * d_inv[j]);
+    let eq_ext = EquilibratedCholesky::factor(a_ext.as_ref()).unwrap();
+    let l_explicit = eq_ext.lower_factor().unwrap();
+
+    // Multi-RHS columns spanning [2^-250, 0.0, 2^250] plus asymmetric scaling checks.
+    let b_ext = Mat::from_fn_row_major(3, 3, |i, j| match j {
+        0 => d_inv[i] * (i as f64 + 1.0) * 2_f64.powi(-200),
+        1 => 0.0,
+        _ => d_inv[i] * (3.0 - i as f64) * 2_f64.powi(200),
+    });
+    let z_ext = eq_ext.solve_lower_mat(b_ext.as_ref()).unwrap();
+    let x_comp = eq_ext.solve_upper_t_mat(z_ext.as_ref()).unwrap();
+    let x_full = eq_ext.solve_mat(b_ext.as_ref()).unwrap();
+    let b_recon = gemm(l_explicit.as_ref(), z_ext.as_ref(), Par::Seq).unwrap();
+
+    for j in 0..3 {
+        for i in 0..3 {
+            let b_scale = b_ext[(i, j)].abs().max(1e-300);
+            if b_ext[(i, j)] == 0.0 {
+                assert_eq!(z_ext[(i, j)], 0.0);
+                assert_eq!(x_comp[(i, j)], 0.0);
+            } else {
+                assert!((b_recon[(i, j)] - b_ext[(i, j)]).abs() <= 1e-13 * b_scale);
+            }
+            let x_scale = x_full[(i, j)].abs().max(1e-300);
+            if x_full[(i, j)] == 0.0 {
+                assert_eq!(x_comp[(i, j)], 0.0);
+            } else {
+                assert!((x_comp[(i, j)] - x_full[(i, j)]).abs() <= 1e-13 * x_scale);
+            }
+        }
+    }
+
+    // Exercise wide path on n = 131 > 128 (`ScaledScratch` path) for both orientations.
+    let n_wide = 131;
+    let a_wide = Mat::from_fn(n_wide, n_wide, |i, j| match i.abs_diff(j) {
+        0 => 4.0,
+        1 => 1.0,
+        _ => 0.0,
+    });
+    let eq_wide = EquilibratedCholesky::factor(a_wide.as_ref()).unwrap();
+    let b_wide = Mat::from_fn_row_major(n_wide, 2, |i, j| {
+        if j == 0 {
+            if i == 0 {
+                2_f64.powi(900)
+            } else if i == 1 {
+                2_f64.powi(-900)
+            } else {
+                0.0
+            }
+        } else {
+            (i % 7 + 1) as f64
+        }
+    });
+    let mut z_wide = Mat::from_fn_row_major(n_wide, 2, |_, _| f64::NAN);
+    eq_wide
+        .solve_lower_mat_into(b_wide.as_ref(), z_wide.as_mut(), Par::Seq, &mut ws)
+        .unwrap();
+    let mut x_wide = Mat::from_fn_row_major(n_wide, 2, |_, _| f64::NAN);
+    eq_wide
+        .solve_upper_t_mat_into(z_wide.as_ref(), x_wide.as_mut(), Par::Seq, &mut ws)
+        .unwrap();
+    let want_wide = eq_wide.solve_mat(b_wide.as_ref()).unwrap();
+    for j in 0..2 {
+        for i in 0..n_wide {
+            let s = want_wide[(i, j)].abs().max(1e-300);
+            assert!((x_wide[(i, j)] - want_wide[(i, j)]).abs() <= 1e-12 * s);
+        }
+    }
+}
+
+#[test]
+fn equilibrated_cholesky_jittered_and_fail_closed_triangular_solves_preserve_outputs() {
+    let mut ws = Workspace::new();
+
+    // 1. Jittered factor on singular diagonal and rank-deficient matrices.
+    let a_sing = Mat::from_row_major_slice(&[1.0, f64::NAN, 0.0, 0.0], 2, 2).unwrap();
+    let f_jit = EquilibratedCholesky::factor_with_policy(
+        a_sing.as_ref(),
+        CholeskyJitterPolicy::AdaptiveRelative {
+            initial_jitter: 0.25,
+            growth: 2.0,
+            max_retries: 2,
+        },
+    )
+    .unwrap();
+    // Uniform jitter 0.25 shifts C = diag(1.0, 0.0) to diag(1.25, 0.25) -> L = diag(sqrt(1.25), 0.5).
+    let b_jit = Col::from_slice(&[3.0, 1.0]);
+    let y_jit = f_jit.solve_lower(b_jit.as_ref()).unwrap();
+    assert_eq!(y_jit.as_slice(), &[3.0 / 1.25_f64.sqrt(), 2.0]);
+    let x_jit = f_jit.solve_upper_t(y_jit.as_ref()).unwrap();
+    assert_eq!(x_jit.as_slice(), &[3.0 / 1.25, 4.0]);
+    assert_eq!(x_jit, f_jit.solve(b_jit.as_ref()).unwrap());
+
+    let semi = Mat::from_row_major_slice(&[4e-200, 2.0, 2.0, 1e200], 2, 2).unwrap();
+    let f_semi = EquilibratedCholesky::factor_with_policy(
+        semi.as_ref(),
+        CholeskyJitterPolicy::default_adaptive(),
+    )
+    .unwrap();
+    assert!(f_semi.applied_jitter() > 0.0);
+    let l_semi = f_semi.lower_factor().unwrap();
+    let rhs_semi = Col::from_slice(&[2e-100, 3e100]);
+    let z_semi = f_semi.solve_lower(rhs_semi.as_ref()).unwrap();
+    let recon_l = gemv(l_semi.as_ref(), z_semi.as_slice()).unwrap();
+    assert!((recon_l[0] - rhs_semi[0]).abs() <= 1e-13 * rhs_semi[0].abs());
+    assert!((recon_l[1] - rhs_semi[1]).abs() <= 1e-13 * rhs_semi[1].abs());
+    let x_semi = f_semi.solve_upper_t(z_semi.as_ref()).unwrap();
+    let want_x_semi = f_semi.solve(rhs_semi.as_ref()).unwrap();
+    assert!((x_semi[0] - want_x_semi[0]).abs() <= 1e-13 * want_x_semi[0].abs());
+    assert!((x_semi[1] - want_x_semi[1]).abs() <= 1e-13 * want_x_semi[1].abs());
+    let u_true = Col::from_slice(&[3e100, 2e-100]);
+    let rhs_u = gemv(l_semi.as_ref().transpose(), u_true.as_slice()).unwrap();
+    let u_semi = f_semi.solve_upper_t(rhs_u.as_ref()).unwrap();
+    assert!((u_semi[0] - u_true[0]).abs() <= 1e-13 * u_true[0].abs());
+    assert!((u_semi[1] - u_true[1]).abs() <= 1e-13 * u_true[1].abs());
+    let recon_u = gemv(l_semi.as_ref().transpose(), u_semi.as_slice()).unwrap();
+    assert!((recon_u[0] - rhs_u[0]).abs() <= 1e-13 * rhs_u[0].abs());
+    assert!((recon_u[1] - rhs_u[1]).abs() <= 1e-13 * rhs_u[1].abs());
+
+    // 2. Dimension mismatches and non-finite RHS leave destination buffers unmodified.
+    let a2 = Mat::from_row_major_slice(&[4.0, 1.0, 1.0, 3.0], 2, 2).unwrap();
+    let eq2 = EquilibratedCholesky::factor(a2.as_ref()).unwrap();
+    let mut v_out = Col::from_slice(&[99.0, -99.0]);
+    let mut m_out = Mat::from_fn_row_major(2, 2, |_, _| 77.0);
+    let m_saved = m_out.clone();
+
+    let bad_col = Col::from_slice(&[1.0, 2.0, 3.0]);
+    let mut short_out = Col::from_slice(&[55.0]);
+    assert!(matches!(
+        eq2.solve_lower(bad_col.as_ref()),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        })
+    ));
+    assert!(matches!(
+        eq2.solve_upper_t(bad_col.as_ref()),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        })
+    ));
+    assert!(matches!(
+        eq2.solve_lower_into(bad_col.as_ref(), v_out.as_mut()),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        })
+    ));
+    assert!(matches!(
+        eq2.solve_upper_t_into(bad_col.as_ref(), v_out.as_mut()),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        })
+    ));
+    assert!(matches!(
+        eq2.solve_lower_into(Col::from_slice(&[1.0, 2.0]).as_ref(), short_out.as_mut()),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        eq2.solve_upper_t_into(Col::from_slice(&[1.0, 2.0]).as_ref(), short_out.as_mut()),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 1,
+            ..
+        })
+    ));
+
+    let bad_rows = Mat::<f64>::zeros(3, 2);
+    let bad_out_rows = Mat::<f64>::zeros(3, 2);
+    let bad_out_cols = Mat::<f64>::zeros(2, 3);
+    let good_b = Mat::<f64>::identity(2, 2);
+    assert!(matches!(
+        eq2.solve_lower_mat(bad_rows.as_ref()),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        })
+    ));
+    assert!(matches!(
+        eq2.solve_upper_t_mat(bad_rows.as_ref()),
+        Err(Error::DimensionMismatch {
+            expected: 2,
+            actual: 3,
+            ..
+        })
+    ));
+    for res in [
+        eq2.solve_lower_mat_into(bad_rows.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+        eq2.solve_upper_t_mat_into(bad_rows.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+        eq2.solve_lower_mat_into(
+            good_b.as_ref(),
+            bad_out_rows.clone().as_mut(),
+            Par::Seq,
+            &mut ws,
+        ),
+        eq2.solve_upper_t_mat_into(
+            good_b.as_ref(),
+            bad_out_cols.clone().as_mut(),
+            Par::Seq,
+            &mut ws,
+        ),
+    ] {
+        assert!(matches!(res, Err(Error::DimensionMismatch { .. })));
+    }
+
+    for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let nan_col = Col::from_slice(&[1.0, bad_val]);
+        let nan_mat = Mat::from_row_major_slice(&[1.0, 2.0, bad_val, 4.0], 2, 2).unwrap();
+        assert_eq!(
+            eq2.solve_lower_into(nan_col.as_ref(), v_out.as_mut()),
+            Err(Error::NonFiniteInput {
+                name: "b".into(),
+                index: 1
+            })
+        );
+        assert_eq!(
+            eq2.solve_upper_t_into(nan_col.as_ref(), v_out.as_mut()),
+            Err(Error::NonFiniteInput {
+                name: "b".into(),
+                index: 1
+            })
+        );
+        assert_eq!(
+            eq2.solve_lower_mat_into(nan_mat.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+            Err(Error::NonFiniteInput {
+                name: "b".into(),
+                index: 1
+            })
+        );
+        assert_eq!(
+            eq2.solve_upper_t_mat_into(nan_mat.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+            Err(Error::NonFiniteInput {
+                name: "b".into(),
+                index: 1
+            })
+        );
+    }
+    assert_eq!(v_out.as_slice(), &[99.0, -99.0]);
+    assert_eq!(m_out, m_saved);
+
+    // 3. Genuine overflow and full-vector underflow fail closed with NumericalInstability
+    //    across BOTH Diagonal and Factored regimes (including multi-column RHS where col 0 is valid)
+    //    while preserving `out` completely!
+    let a_tiny_diag = Mat::from_row_major_slice(&[2_f64.powi(-600), 0.0, 0.0, 1.0], 2, 2).unwrap();
+    let a_tiny_fact = Mat::from_row_major_slice(
+        &[
+            4.0 * 2_f64.powi(-600),
+            2_f64.powi(-300),
+            2_f64.powi(-300),
+            3.0,
+        ],
+        2,
+        2,
+    )
+    .unwrap();
+    let a_huge_diag =
+        Mat::from_row_major_slice(&[2_f64.powi(800), 0.0, 0.0, 2_f64.powi(800)], 2, 2).unwrap();
+    let a_huge_fact = Mat::from_row_major_slice(
+        &[
+            4.0 * 2_f64.powi(800),
+            2_f64.powi(800),
+            2_f64.powi(800),
+            3.0 * 2_f64.powi(800),
+        ],
+        2,
+        2,
+    )
+    .unwrap();
+
+    let b_ovf_col = Col::from_slice(&[2_f64.powi(800), 1.0]);
+    let b_ovf_mat = Mat::from_row_major_slice(&[1.0, 2_f64.powi(800), 1.0, 1.0], 2, 2).unwrap();
+    for eq in [
+        EquilibratedCholesky::factor(a_tiny_diag.as_ref()).unwrap(),
+        EquilibratedCholesky::factor(a_tiny_fact.as_ref()).unwrap(),
+    ] {
+        assert!(matches!(
+            eq.solve_lower_into(b_ovf_col.as_ref(), v_out.as_mut()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            eq.solve_upper_t_into(b_ovf_col.as_ref(), v_out.as_mut()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            eq.solve_lower_mat_into(b_ovf_mat.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            eq.solve_upper_t_mat_into(b_ovf_mat.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(v_out.as_slice(), &[99.0, -99.0]);
+        assert_eq!(m_out, m_saved);
+    }
+
+    let b_udf_col = Col::from_slice(&[2_f64.powi(-800), -2_f64.powi(-800)]);
+    let b_udf_mat = Mat::from_row_major_slice(
+        &[2_f64.powi(400), 2_f64.powi(-800), 0.0, -2_f64.powi(-800)],
+        2,
+        2,
+    )
+    .unwrap();
+    for eq in [
+        EquilibratedCholesky::factor(a_huge_diag.as_ref()).unwrap(),
+        EquilibratedCholesky::factor(a_huge_fact.as_ref()).unwrap(),
+    ] {
+        assert!(matches!(
+            eq.solve_lower_into(b_udf_col.as_ref(), v_out.as_mut()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            eq.solve_upper_t_into(b_udf_col.as_ref(), v_out.as_mut()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            eq.solve_lower_mat_into(b_udf_mat.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            eq.solve_upper_t_mat_into(b_udf_mat.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(v_out.as_slice(), &[99.0, -99.0]);
+        assert_eq!(m_out, m_saved);
+    }
+}
+
+#[test]
+fn equilibrated_cholesky_bidiagonal_amplification_overflow_preserves_outputs() {
+    // Regression for bidiagonal SPD factor L_C with ordinary-range entries
+    // (`L_C[0,0] = 1`, `L_C[i, i-1] = -1`, `L_C[i, i] = 2^-25` for `1 <= i < 20`,
+    // `L_C[i, i] = 1` for `i >= 20`) whose `A = L_C * L_C^T` has `diag_exps == [0; n]`
+    // and `wide_coefficients == false`, yet `||L_C^{-1}||_inf ~ 2^475`.
+    // With `b = [2^570, 0, ...]` (`shift = -570`), forward/backward substitution
+    // reaches `2^1045 > f64::MAX` and must fail closed without clobbering `out`.
+    let mut ws = Workspace::new();
+    let p = 2_f64.powi(-25);
+
+    for n in [20_usize, 130] {
+        let a = Mat::from_fn(n, n, |i, j| {
+            let (r, c) = (i.max(j), i.min(j));
+            if r == c {
+                if r == 0 || r >= 20 { 1.0 } else { 1.0 + p * p }
+            } else if r == c + 1 && r < 20 {
+                if c == 0 { -1.0 } else { -p }
+            } else {
+                0.0
+            }
+        });
+        let eq = EquilibratedCholesky::factor(a.as_ref()).unwrap();
+
+        let b_low = Col::from_fn(n, |i| if i == 0 { 2_f64.powi(570) } else { 0.0 });
+        let b_up = Col::from_fn(n, |i| if i == 19 { 2_f64.powi(570) } else { 0.0 });
+
+        let mut v_out = Col::from_fn(n, |_| 777.0);
+        assert!(matches!(
+            eq.solve_lower_into(b_low.as_ref(), v_out.as_mut()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        for &val in v_out.iter() {
+            assert_eq!(val.to_bits(), 777.0_f64.to_bits());
+        }
+        assert!(matches!(
+            eq.solve_upper_t_into(b_up.as_ref(), v_out.as_mut()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        for &val in v_out.iter() {
+            assert_eq!(val.to_bits(), 777.0_f64.to_bits());
+        }
+
+        let b_low_mat = Mat::from_fn_row_major(n, 2, |i, j| {
+            if j == 0 {
+                f64::from(i == n - 1)
+            } else if i == 0 {
+                2_f64.powi(570)
+            } else {
+                0.0
+            }
+        });
+        let b_up_mat = Mat::from_fn_row_major(n, 2, |i, j| {
+            if j == 0 {
+                f64::from(i == 0)
+            } else if i == 19 {
+                2_f64.powi(570)
+            } else {
+                0.0
+            }
+        });
+        for row_major_out in [false, true] {
+            let mut m_out = if row_major_out {
+                Mat::from_fn_row_major(n, 2, |_, _| 777.0)
+            } else {
+                Mat::from_fn(n, 2, |_, _| 777.0)
+            };
+            assert!(matches!(
+                eq.solve_lower_mat_into(b_low_mat.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+                Err(Error::NumericalInstability { .. })
+            ));
+            for j in 0..2 {
+                for i in 0..n {
+                    assert_eq!(m_out[(i, j)].to_bits(), 777.0_f64.to_bits());
+                }
+            }
+            assert!(matches!(
+                eq.solve_upper_t_mat_into(b_up_mat.as_ref(), m_out.as_mut(), Par::Seq, &mut ws),
+                Err(Error::NumericalInstability { .. })
+            ));
+            for j in 0..2 {
+                for i in 0..n {
+                    assert_eq!(m_out[(i, j)].to_bits(), 777.0_f64.to_bits());
+                }
+            }
+        }
+
+        // Meanwhile a unit RHS on the exact same ill-conditioned factor succeeds accurately (`2^475 < f64::MAX`).
+        let e0 = Col::from_fn(n, |i| f64::from(i == 0));
+        let y_ok = eq.solve_lower(e0.as_ref()).unwrap();
+        assert_eq!(y_ok[19], 2_f64.powi(475));
+    }
 }

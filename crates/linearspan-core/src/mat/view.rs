@@ -494,7 +494,7 @@ impl<'a, T: Float> MatRef<'a, T> {
     /// Returns the physical span from the first through the last element of this
     /// view, or an empty slice for an empty view. Excludes any trailing padding.
     ///
-    /// ArborSum's `arborsum-core` dataset views can index this slice at
+    /// Strided dataset views can index this slice at
     /// `row * row_stride + col * col_stride`. Interior gaps can contain padding
     /// or elements of the parent matrix outside the logical submatrix.
     /// Use [`Self::try_as_row_major_slice`] or [`Self::try_as_col_major_slice`]
@@ -515,20 +515,22 @@ impl<'a, T: Float> MatRef<'a, T> {
     /// packed without padding in column-major order.
     #[inline]
     #[must_use]
-    pub fn try_as_col_major_slice(self) -> Option<&'a [T]> {
-        let len =
-            contiguous_col_major_len(self.nrows, self.ncols, self.row_stride, self.col_stride)?;
-        self.data.get(..len)
+    pub const fn try_as_col_major_slice(self) -> Option<&'a [T]> {
+        match contiguous_col_major_len(self.nrows, self.ncols, self.row_stride, self.col_stride) {
+            Some(len) if len <= self.data.len() => Some(self.data.split_at(len).0),
+            _ => None,
+        }
     }
 
     /// Returns a contiguous flat row-major slice of length `nrows * ncols` if this view is
     /// packed without padding in row-major order.
     #[inline]
     #[must_use]
-    pub fn try_as_row_major_slice(self) -> Option<&'a [T]> {
-        let len =
-            contiguous_row_major_len(self.nrows, self.ncols, self.row_stride, self.col_stride)?;
-        self.data.get(..len)
+    pub const fn try_as_row_major_slice(self) -> Option<&'a [T]> {
+        match contiguous_row_major_len(self.nrows, self.ncols, self.row_stride, self.col_stride) {
+            Some(len) if len <= self.data.len() => Some(self.data.split_at(len).0),
+            _ => None,
+        }
     }
 
     /// Returns `(backing_slice, col_stride)` when columns are unit-strided and non-overlapping
@@ -536,7 +538,7 @@ impl<'a, T: Float> MatRef<'a, T> {
     /// column `j` (`0..nrows`) resides at `&backing_slice[j * col_stride .. j * col_stride + nrows]`.
     #[inline]
     #[must_use]
-    pub fn try_strided_col_major(self) -> Option<(&'a [T], usize)> {
+    pub const fn try_strided_col_major(self) -> Option<(&'a [T], usize)> {
         if self.is_empty() {
             Some((&[], 0))
         } else if self.is_col_major() {
@@ -551,7 +553,7 @@ impl<'a, T: Float> MatRef<'a, T> {
     /// row `i` (`0..ncols`) resides at `&backing_slice[i * row_stride .. i * row_stride + ncols]`.
     #[inline]
     #[must_use]
-    pub fn try_strided_row_major(self) -> Option<(&'a [T], usize)> {
+    pub const fn try_strided_row_major(self) -> Option<(&'a [T], usize)> {
         if self.is_empty() {
             Some((&[], 0))
         } else if self.is_row_major() {
@@ -1026,6 +1028,7 @@ impl<'a, T: Float> MatMut<'a, T> {
 
     /// Borrows `4` disjoint contiguous column segments `row_start..row_start + len` for columns
     /// `col_start..col_start + 4` simultaneously on any column-major (packed or strided) view.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
     pub fn col_slices_4_mut(
@@ -1057,6 +1060,7 @@ impl<'a, T: Float> MatMut<'a, T> {
 
     /// Borrows `6` disjoint contiguous column segments `row_start..row_start + len` for columns
     /// `col_start..col_start + 6` simultaneously on any column-major (packed or strided) view.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
     pub fn col_slices_6_mut(
@@ -1097,6 +1101,7 @@ impl<'a, T: Float> MatMut<'a, T> {
 
     /// Borrows `4` disjoint contiguous row segments `col_start..col_start + len` for rows
     /// `row_start..row_start + 4` simultaneously on any row-major (packed or strided) view.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
     pub fn row_slices_4_mut(
@@ -1128,6 +1133,7 @@ impl<'a, T: Float> MatMut<'a, T> {
 
     /// Borrows `8` disjoint contiguous row segments `col_start..col_start + len` for rows
     /// `row_start..row_start + 8` simultaneously on any row-major (packed or strided) view.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
     pub fn row_slices_8_mut(

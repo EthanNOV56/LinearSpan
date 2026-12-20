@@ -241,4 +241,74 @@ fn main() {
     assert_eq!(table.capacity(), 8);
     assert_eq!(table[0], 0);
     assert_eq!(&table[1..], &[u32::MAX; 7]);
+
+    // 7. `try_resize_with` within pre-allocated capacity performs zero allocations, and
+    //    `try_shrink_to_fit` handles failed realloc, non-empty shrink, tight no-op, and
+    //    shrink-to-zero deallocation cleanly with 128B alignment preserved throughout.
+    let mut seq = AlignedVec::<u64, 128>::try_with_capacity(16).unwrap();
+    assert_eq!(seq.as_ptr().addr() % 128, 0);
+    let before_resize_with = snapshot();
+    for iter in 0..PRE_ITERS {
+        let mut next = iter as u64;
+        seq.try_resize_with(1, || 0).unwrap();
+        seq[0] = next;
+        seq.try_resize_with(16, || {
+            next += 3;
+            next
+        })
+        .unwrap();
+        assert_eq!(seq[0], iter as u64);
+        assert_eq!(seq[15], iter as u64 + 45);
+        seq.try_shrink_to_fit().unwrap();
+    }
+    assert_eq!(snapshot(), before_resize_with);
+
+    seq.truncate(5);
+    let pre_shrink_ptr = seq.as_ptr();
+    FAIL_REALLOC_ADDR.store(pre_shrink_ptr.addr(), Ordering::Relaxed);
+    let failed_shrink = seq.try_shrink_to_fit();
+    FAIL_REALLOC_ADDR.store(0, Ordering::Relaxed);
+    assert!(matches!(
+        failed_shrink,
+        Err(Error::AllocationFailed { align: 128, .. })
+    ));
+    assert_eq!(seq.as_ptr(), pre_shrink_ptr);
+    assert_eq!(seq.capacity(), 16);
+    assert_eq!(seq.len(), 5);
+
+    let before_mid_shrink = snapshot();
+    seq.try_shrink_to_fit().unwrap();
+    let after_mid_shrink = snapshot();
+    assert_eq!(after_mid_shrink.allocs, before_mid_shrink.allocs);
+    assert_eq!(after_mid_shrink.reallocs, before_mid_shrink.reallocs + 1);
+    assert_eq!(after_mid_shrink.deallocs, before_mid_shrink.deallocs);
+    assert_eq!(seq.capacity(), 5);
+    assert_eq!(seq.len(), 5);
+    assert_eq!(seq.as_ptr().addr() % 128, 0);
+    let last_base = (PRE_ITERS - 1) as u64;
+    assert_eq!(
+        seq.as_slice(),
+        &[
+            last_base,
+            last_base + 3,
+            last_base + 6,
+            last_base + 9,
+            last_base + 12
+        ]
+    );
+
+    let before_tight_noop = snapshot();
+    seq.try_shrink_to_fit().unwrap();
+    assert_eq!(snapshot(), before_tight_noop);
+
+    seq.clear();
+    let before_zero_shrink = snapshot();
+    seq.try_shrink_to_fit().unwrap();
+    let after_zero_shrink = snapshot();
+    assert_eq!(after_zero_shrink.allocs, before_zero_shrink.allocs);
+    assert_eq!(after_zero_shrink.reallocs, before_zero_shrink.reallocs);
+    assert_eq!(after_zero_shrink.deallocs, before_zero_shrink.deallocs + 1);
+    assert_eq!(seq.capacity(), 0);
+    assert_eq!(seq.len(), 0);
+    assert_eq!(seq.as_ptr().addr() % 128, 0);
 }

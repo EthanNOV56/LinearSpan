@@ -41,13 +41,18 @@ pub enum Error {
         /// Diagnostic detail (e.g., pivot magnitude or rank vs. required rank).
         detail: String,
     },
-    /// Symmetric matrix failed strict positive-definiteness checks (e.g., Cholesky).
+    /// Symmetric matrix failed strict positive-definiteness checks (e.g., Cholesky or PCG).
+    ///
+    /// Note: [`fmt::Display`] formats this variant as
+    /// `matrix is not symmetric positive definite (pivot <pivot_value> at index <pivot_index>)`
+    /// for both Cholesky pivot failures and PCG non-positive curvature failures.
     NotPositiveDefinite {
         /// Zero-based pivot index in factorization order. A diagonal check
         /// reports the input diagonal index. PCG reports the zero-based
-        /// iteration index when it encounters nonpositive curvature.
+        /// iteration index when it encounters nonpositive curvature `p^T A p <= 0`.
         pivot_index: usize,
-        /// Failed diagonal, pivot or curvature value in the solver’s working units.
+        /// Failed diagonal, pivot, or PCG curvature value `p^T A p` in the
+        /// solver’s working units.
         pivot_value: f64,
     },
     /// Iterative solver (e.g., SVD, EVD, CG, Lyapunov/Sylvester) failed to converge.

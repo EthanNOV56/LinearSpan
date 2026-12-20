@@ -226,9 +226,8 @@ impl<'a, T: Float> ColMut<'a, T> {
     }
 }
 
-/// Borrow an existing output slice for StatOxide regression coefficients or
-/// an alfa.rs Newton step. Like [`ColRef`] for inputs, this conversion copies
-/// no values and leaves ownership with the caller.
+/// Borrow an existing output slice as a mutable column view without copying
+/// values or taking ownership.
 impl<'a, T: Float> From<&'a mut [T]> for ColMut<'a, T> {
     #[inline]
     fn from(data: &'a mut [T]) -> Self {
@@ -315,6 +314,11 @@ pub struct Col<T: Float> {
 
 impl<T: Float> Col<T> {
     /// Allocates a 64-byte aligned zero-initialized column vector of length `len`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if memory allocation fails or `len * size_of::<T>()` exceeds `isize::MAX`.
+    /// Use [`Self::try_zeros`] for fallible allocation.
     #[must_use]
     pub fn zeros(len: usize) -> Self {
         match AlignedVec::<T, 64>::try_zeroed(len) {
@@ -340,6 +344,10 @@ impl<T: Float> Col<T> {
     }
 
     /// Creates a 64-byte aligned column vector of length `len` populated by `f(i)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if memory allocation fails or `len * size_of::<T>()` exceeds `isize::MAX`.
     #[must_use]
     pub fn from_fn(len: usize, mut f: impl FnMut(usize) -> T) -> Self {
         let mut col = Self::zeros(len);
@@ -350,6 +358,10 @@ impl<T: Float> Col<T> {
     }
 
     /// Copies `data` into a 64-byte aligned owned column vector.
+    ///
+    /// # Panics
+    ///
+    /// Panics if memory allocation fails.
     #[must_use]
     pub fn from_slice(data: &[T]) -> Self {
         let mut col = Self::zeros(data.len());

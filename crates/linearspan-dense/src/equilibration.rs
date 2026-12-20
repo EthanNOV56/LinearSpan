@@ -7,7 +7,10 @@ use linearspan_blas::{
     trsm_upper_left_in_place, trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place,
     trsv_upper_in_place,
 };
-use linearspan_core::{Error, Execution, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par};
+use linearspan_core::{
+    Col, ColMut, ColRef, Error, Execution, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
+    validate_finite_mat_named, validate_finite_slice_named,
+};
 
 /// Check the finite result of applying a power of two to a matrix entry.
 /// A rounded subnormal can carry into the smallest normal, so include the boundary.
@@ -37,8 +40,77 @@ pub(crate) enum SolveRange {
     Diagonal(Vec<f64>),
     Factored {
         wide_coefficients: bool,
+        wide_lower: bool,
         scratch: Option<ScaledScratch>,
     },
+}
+
+/// Conservative M-matrix inverse row-sum ceiling (`2^350`) for in-place single-triangle solves.
+///
+/// With centered scaled RHS entries `< 2^28` and `|col_exp(i) - shift| <= 574`, certifying
+/// `||M(L_C)^{-1}||_inf < 2^350` and `||M(L_C)^{-T}||_inf < 2^350` guarantees every intermediate
+/// stays `< 2^378 < 2^448` and every unscaled result stays `< 2^952 < f64::MAX` with dominant
+/// magnitude `> 2^-857 > f64::MIN_POSITIVE`, so an in-place fast solve can never fail after
+/// writing to `out`.
+const MAX_SAFE_INV_GROWTH: f64 = pow2_f64(350);
+
+fn lower_inverse_growth_exceeds(
+    factor: MatRef<'_, f64>,
+    scratch: Option<&ScaledScratch>,
+) -> Result<bool> {
+    let n = factor.nrows();
+    with_scaled(n, scratch, |v| {
+        for slot in &mut v[..n] {
+            slot.mant = 1.0;
+        }
+        for j in 0..n {
+            let diag = factor[(j, j)].abs();
+            if !diag.is_finite() || diag <= 0.0 {
+                return Ok(true);
+            }
+            let uj = v[j].mant / diag;
+            if !uj.is_finite() || uj >= MAX_SAFE_INV_GROWTH {
+                return Ok(true);
+            }
+            v[j].mant = uj;
+            if let Ok(col_view) = factor.col(j)
+                && let Some(col) = col_view.try_as_col_major_slice()
+            {
+                for (slot, &lij) in v[j + 1..n].iter_mut().zip(&col[j + 1..n]) {
+                    slot.mant = lij.abs().mul_add(uj, slot.mant);
+                }
+            } else {
+                for (i, slot) in v.iter_mut().enumerate().take(n).skip(j + 1) {
+                    slot.mant = factor[(i, j)].abs().mul_add(uj, slot.mant);
+                }
+            }
+        }
+
+        for j in (0..n).rev() {
+            let diag = factor[(j, j)].abs();
+            if !diag.is_finite() || diag <= 0.0 {
+                return Ok(true);
+            }
+            let mut sum = 1.0_f64;
+            if let Ok(col_view) = factor.col(j)
+                && let Some(col) = col_view.try_as_col_major_slice()
+            {
+                for (&lij, slot) in col[j + 1..n].iter().zip(&v[j + 1..n]) {
+                    sum = lij.abs().mul_add(slot.mant, sum);
+                }
+            } else {
+                for (i, slot) in v.iter().enumerate().take(n).skip(j + 1) {
+                    sum = factor[(i, j)].abs().mul_add(slot.mant, sum);
+                }
+            }
+            let wj = sum / diag;
+            if !wj.is_finite() || wj >= MAX_SAFE_INV_GROWTH {
+                return Ok(true);
+            }
+            v[j].mant = wj;
+        }
+        Ok(false)
+    })
 }
 
 impl SolveRange {
@@ -60,9 +132,13 @@ impl SolveRange {
             .as_storage_slice()
             .iter()
             .any(|&x| x != 0. && !(pow2_f64(-224)..pow2_f64(224)).contains(&x.abs()));
+        let scratch = ScaledScratch::for_rows(factor.nrows())?;
+        let wide_lower =
+            wide_coefficients || lower_inverse_growth_exceeds(factor, scratch.as_ref())?;
         Ok(Self::Factored {
             wide_coefficients,
-            scratch: ScaledScratch::for_rows(factor.nrows())?,
+            wide_lower,
+            scratch,
         })
     }
 }
@@ -84,8 +160,85 @@ fn diagonal(d: &[f64], b: impl Fn(usize) -> f64, mut set: impl FnMut(usize, f64)
 // RHS entry before two larger terms cancel.
 const SIGNIFICAND: i32 = f64::MANTISSA_DIGITS as i32;
 
+/// Stack staging ceiling for zero-allocation single-column triangular solves.
+const STACK_STAGE_LEN: usize = 128;
+
+/// Unscaling exponent ceiling guaranteeing `|y_i| in [2^-448, 2^448)` stays normal and finite.
+const SAFE_UNSCALE_EXP: i64 = 574;
+
 fn outside(x: f64) -> bool {
     x != 0. && !(pow2_f64(-448)..pow2_f64(448)).contains(&x.abs())
+}
+
+/// Orientation for single-triangle solves on `EquilibratedCholesky` (`C = D A D = L_C L_C^T`,
+/// unscaled factor `L = D^{-1} L_C`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TriSolveKind {
+    /// Solve `L X = B` via `L_C X = D B`.
+    Lower,
+    /// Solve `L^T X = B` via `L_C^T Y = B`, `X = D Y`.
+    UpperT,
+}
+
+impl TriSolveKind {
+    const fn label(self, suffix: &str) -> (&'static str, &str) {
+        let base = match self {
+            Self::Lower => "EquilibratedCholesky::solve_lower",
+            Self::UpperT => "EquilibratedCholesky::solve_upper_t",
+        };
+        (base, suffix)
+    }
+}
+
+#[inline]
+fn diag_sqrt_quotient(rhs: f64, diag: f64) -> Result<f64> {
+    if rhs == 0.0 {
+        return Ok(0.0);
+    }
+    let q = Scaled::from(rhs).div(Scaled::from(diag).sqrt());
+    checked(q.restore(0))
+}
+
+fn diagonal_sqrt_column(d: &[f64], b: impl Fn(usize) -> f64, dst: &mut [f64]) -> Result<()> {
+    for commit in [false, true] {
+        let mut active = false;
+        let mut nonzero = false;
+        for (i, &diag) in d.iter().enumerate() {
+            let rhs = b(i);
+            let value = diag_sqrt_quotient(rhs, diag)?;
+            if commit {
+                dst[i] = value;
+            }
+            active |= rhs != 0.0;
+            nonzero |= value != 0.0;
+        }
+        if !commit {
+            check_nonzero(!active || nonzero)?;
+        }
+    }
+    Ok(())
+}
+
+fn diagonal_sqrt_matrix(d: &[f64], b: MatRef<'_, f64>, mut out: MatMut<'_, f64>) -> Result<()> {
+    for commit in [false, true] {
+        for j in 0..b.ncols() {
+            let mut active = false;
+            let mut nonzero = false;
+            for (i, &diag) in d.iter().enumerate() {
+                let rhs = b[(i, j)];
+                let value = diag_sqrt_quotient(rhs, diag)?;
+                if commit {
+                    out[(i, j)] = value;
+                }
+                active |= rhs != 0.0;
+                nonzero |= value != 0.0;
+            }
+            if !commit {
+                check_nonzero(!active || nonzero)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The two factorizations differ in permutation, diagonal and upper triangle.
@@ -109,6 +262,7 @@ impl Solve<'_> {
             SolveRange::Factored {
                 wide_coefficients,
                 scratch,
+                ..
             } => (*wide_coefficients, scratch.as_ref()),
         };
         let Some((lo, hi)) = range(self.rows.iter().enumerate().map(|(i, &e)| (b(i), e))) else {
@@ -335,6 +489,406 @@ impl Solve<'_> {
                 nonzero |= *x != 0.;
             }
             check_nonzero(nonzero)
+        })
+    }
+
+    #[inline]
+    fn tri_row_exp(&self, kind: TriSolveKind, i: usize) -> i32 {
+        match kind {
+            TriSolveKind::Lower => self.rows[i],
+            TriSolveKind::UpperT => 0,
+        }
+    }
+
+    #[inline]
+    fn tri_col_exp(&self, kind: TriSolveKind, i: usize) -> i32 {
+        match kind {
+            TriSolveKind::Lower => 0,
+            TriSolveKind::UpperT => self.cols[i],
+        }
+    }
+
+    #[inline]
+    fn tri_safe_unscale(&self, kind: TriSolveKind, shift: i32) -> bool {
+        match kind {
+            TriSolveKind::Lower => {
+                (-SAFE_UNSCALE_EXP..=SAFE_UNSCALE_EXP).contains(&(-i64::from(shift)))
+            }
+            TriSolveKind::UpperT => self.cols.iter().all(|&e| {
+                (-SAFE_UNSCALE_EXP..=SAFE_UNSCALE_EXP).contains(&(i64::from(e) - i64::from(shift)))
+            }),
+        }
+    }
+
+    pub(crate) fn tri_vec_alloc(&self, kind: TriSolveKind, b: ColRef<'_, f64>) -> Result<Col<f64>> {
+        let n = self.rows.len();
+        if b.len() != n {
+            let (base, suffix) = kind.label("rhs length");
+            return Err(Error::DimensionMismatch {
+                context: format!("{base} {suffix}"),
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        validate_finite_slice_named("b", b.as_slice())?;
+        let mut out = Col::<f64>::try_zeros(n)?;
+        self.tri_column(kind, |i| b[i], out.as_mut_slice())?;
+        Ok(out)
+    }
+
+    pub(crate) fn tri_column_into(
+        &self,
+        kind: TriSolveKind,
+        b: ColRef<'_, f64>,
+        mut out: ColMut<'_, f64>,
+    ) -> Result<()> {
+        let n = self.rows.len();
+        if b.len() != n {
+            let (base, suffix) = kind.label("_into rhs length");
+            return Err(Error::DimensionMismatch {
+                context: format!("{base}{suffix}"),
+                expected: n,
+                actual: b.len(),
+            });
+        }
+        if out.len() != n {
+            let (base, suffix) = kind.label("_into out length");
+            return Err(Error::DimensionMismatch {
+                context: format!("{base}{suffix}"),
+                expected: n,
+                actual: out.len(),
+            });
+        }
+        validate_finite_slice_named("b", b.as_slice())?;
+        self.tri_column(kind, |i| b[i], out.as_mut_slice())
+    }
+
+    pub(crate) fn tri_mat_alloc(&self, kind: TriSolveKind, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
+        let n = self.rows.len();
+        if b.nrows() != n {
+            let (base, suffix) = kind.label("_mat rhs rows");
+            return Err(Error::DimensionMismatch {
+                context: format!("{base}{suffix}"),
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        validate_finite_mat_named("b", b)?;
+        let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
+        if b.ncols() == 0 {
+            return Ok(out);
+        }
+        let par = auto_gemm_par(n, b.ncols(), n);
+        let mut ws = Workspace::new();
+        self.tri_matrix(kind, b, out.as_mut(), par.into(), &mut ws)?;
+        Ok(out)
+    }
+
+    pub(crate) fn tri_matrix_into(
+        &self,
+        kind: TriSolveKind,
+        b: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        par: Execution<'_>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let n = self.rows.len();
+        let nrhs = b.ncols();
+        if b.nrows() != n {
+            let (base, suffix) = kind.label("_mat_into rhs rows");
+            return Err(Error::DimensionMismatch {
+                context: format!("{base}{suffix}"),
+                expected: n,
+                actual: b.nrows(),
+            });
+        }
+        if out.nrows() != n {
+            let (base, suffix) = kind.label("_mat_into out rows");
+            return Err(Error::DimensionMismatch {
+                context: format!("{base}{suffix}"),
+                expected: n,
+                actual: out.nrows(),
+            });
+        }
+        if out.ncols() != nrhs {
+            let (base, suffix) = kind.label("_mat_into out cols");
+            return Err(Error::DimensionMismatch {
+                context: format!("{base}{suffix}"),
+                expected: nrhs,
+                actual: out.ncols(),
+            });
+        }
+        validate_finite_mat_named("b", b)?;
+        if nrhs == 0 {
+            return Ok(());
+        }
+        self.tri_matrix(kind, b, out, par, ws)
+    }
+
+    fn tri_column(
+        &self,
+        kind: TriSolveKind,
+        b: impl Fn(usize) -> f64,
+        dst: &mut [f64],
+    ) -> Result<()> {
+        self.tri_column_opt(kind, b, Some(dst))
+    }
+
+    fn tri_column_opt(
+        &self,
+        kind: TriSolveKind,
+        b: impl Fn(usize) -> f64,
+        dst: Option<&mut [f64]>,
+    ) -> Result<()> {
+        let n = self.rows.len();
+        let (wide, scratch) = match self.limits {
+            SolveRange::Diagonal(d) => {
+                return match dst {
+                    Some(dst) => diagonal_sqrt_column(d, b, dst),
+                    None => {
+                        let mut active = false;
+                        let mut nonzero = false;
+                        for (i, &diag) in d.iter().enumerate() {
+                            let rhs = b(i);
+                            let val = diag_sqrt_quotient(rhs, diag)?;
+                            active |= rhs != 0.0;
+                            nonzero |= val != 0.0;
+                        }
+                        check_nonzero(!active || nonzero)
+                    }
+                };
+            }
+            SolveRange::Factored {
+                wide_coefficients,
+                wide_lower,
+                scratch,
+            } => (*wide_coefficients || *wide_lower, scratch.as_ref()),
+        };
+
+        let Some((lo, hi)) = range((0..n).map(|i| (b(i), self.tri_row_exp(kind, i)))) else {
+            if let Some(dst) = dst {
+                dst.fill(0.0);
+            }
+            return Ok(());
+        };
+        let shift = centered_rhs_shift(lo, hi);
+        if hi - lo >= SIGNIFICAND || wide || !self.tri_safe_unscale(kind, shift) {
+            return self.tri_wide(kind, b, dst, scratch);
+        }
+
+        if n <= STACK_STAGE_LEN {
+            let mut stage = [0.0_f64; STACK_STAGE_LEN];
+            let buf = &mut stage[..n];
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let bi = b(i);
+                *slot = if bi == 0.0 {
+                    0.0
+                } else {
+                    scale_by_pow2_exp(bi, self.tri_row_exp(kind, i) + shift)
+                };
+            }
+            match kind {
+                TriSolveKind::Lower => trsv_lower_in_place(self.factor, buf)?,
+                TriSolveKind::UpperT => trsv_lower_t_in_place(self.factor, buf)?,
+            }
+            if buf.iter().copied().any(outside) {
+                return self.tri_wide(kind, b, dst, scratch);
+            }
+            let mut nonzero = false;
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = checked(scale_by_pow2_exp(*slot, self.tri_col_exp(kind, i) - shift))?;
+                nonzero |= *slot != 0.0;
+            }
+            check_nonzero(nonzero)?;
+            if let Some(dst) = dst {
+                dst.copy_from_slice(buf);
+            }
+            return Ok(());
+        }
+
+        let Some(dst) = dst else {
+            return self.tri_wide(kind, b, None, scratch);
+        };
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let bi = b(i);
+            *slot = if bi == 0.0 {
+                0.0
+            } else {
+                scale_by_pow2_exp(bi, self.tri_row_exp(kind, i) + shift)
+            };
+        }
+        match kind {
+            TriSolveKind::Lower => trsv_lower_in_place(self.factor, dst)?,
+            TriSolveKind::UpperT => trsv_lower_t_in_place(self.factor, dst)?,
+        }
+        if dst.iter().copied().any(outside) {
+            return self.tri_wide(kind, b, Some(dst), scratch);
+        }
+        let mut nonzero = false;
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = checked(scale_by_pow2_exp(*slot, self.tri_col_exp(kind, i) - shift))?;
+            nonzero |= *slot != 0.0;
+        }
+        check_nonzero(nonzero)
+    }
+
+    fn tri_matrix(
+        &self,
+        kind: TriSolveKind,
+        b: MatRef<'_, f64>,
+        mut out: MatMut<'_, f64>,
+        par: Execution<'_>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let wide = match self.limits {
+            SolveRange::Diagonal(d) => return diagonal_sqrt_matrix(d, b, out),
+            SolveRange::Factored {
+                wide_coefficients,
+                wide_lower,
+                ..
+            } => *wide_coefficients || *wide_lower,
+        };
+        let n = b.nrows();
+        let Some((lo, hi)) = range(
+            (0..b.ncols())
+                .flat_map(|j| (0..n).map(move |i| (b[(i, j)], self.tri_row_exp(kind, i)))),
+        ) else {
+            out.fill(0.0);
+            return Ok(());
+        };
+        let shift = centered_rhs_shift(lo, hi);
+        if hi - lo >= SIGNIFICAND || wide || !self.tri_safe_unscale(kind, shift) {
+            return self.tri_by_column(kind, b, out, ws);
+        }
+
+        if n > 32 {
+            ws.preallocate(linearspan_blas::blas3::gemm_workspace_bytes(
+                n,
+                b.ncols(),
+                n,
+                par,
+            )?)?;
+        }
+
+        for j in 0..b.ncols() {
+            for i in 0..n {
+                let bij = b[(i, j)];
+                out[(i, j)] = if bij == 0.0 {
+                    0.0
+                } else {
+                    scale_by_pow2_exp(bij, self.tri_row_exp(kind, i) + shift)
+                };
+            }
+        }
+        match kind {
+            TriSolveKind::Lower => {
+                trsm_lower_left_in_place(self.factor, out.reborrow_mut(), par, ws)?
+            }
+            TriSolveKind::UpperT => {
+                trsm_lower_t_left_in_place(self.factor, out.reborrow_mut(), par, ws)?
+            }
+        }
+        let within_range = (0..out.ncols()).all(|j| (0..n).all(|i| !outside(out[(i, j)])));
+        if !within_range {
+            return self.tri_by_column(kind, b, out, ws);
+        }
+        for j in 0..b.ncols() {
+            let mut nonzero = false;
+            for i in 0..n {
+                out[(i, j)] = checked(scale_by_pow2_exp(
+                    out[(i, j)],
+                    self.tri_col_exp(kind, i) - shift,
+                ))?;
+                nonzero |= out[(i, j)] != 0.0;
+            }
+            check_nonzero(nonzero || (0..n).all(|i| b[(i, j)] == 0.0))?;
+        }
+        Ok(())
+    }
+
+    fn tri_by_column(
+        &self,
+        kind: TriSolveKind,
+        b: MatRef<'_, f64>,
+        mut out: MatMut<'_, f64>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let n = b.nrows();
+        let nrhs = b.ncols();
+        if nrhs > 1 {
+            for j in 0..nrhs {
+                self.tri_column_opt(kind, |i| b[(i, j)], None)?;
+            }
+        }
+        if let Some(data) = out.try_as_col_major_slice_mut() {
+            for (j, dst) in data.chunks_exact_mut(n).enumerate() {
+                self.tri_column(kind, |i| b[(i, j)], dst)?;
+            }
+            return Ok(());
+        }
+        if n <= STACK_STAGE_LEN {
+            let mut stage = [0.0_f64; STACK_STAGE_LEN];
+            let buf = &mut stage[..n];
+            for j in 0..nrhs {
+                self.tri_column(kind, |i| b[(i, j)], buf)?;
+                for (i, &val) in buf.iter().enumerate() {
+                    out[(i, j)] = val;
+                }
+            }
+            return Ok(());
+        }
+        let frame = ws.try_scope(Workspace::bytes_for::<f64>(n)?)?;
+        let (buf, _) = frame.try_alloc::<f64>(n)?;
+        for j in 0..nrhs {
+            self.tri_column(kind, |i| b[(i, j)], buf)?;
+            for (i, &val) in buf.iter().enumerate() {
+                out[(i, j)] = val;
+            }
+        }
+        Ok(())
+    }
+
+    fn tri_wide(
+        &self,
+        kind: TriSolveKind,
+        b: impl Fn(usize) -> f64,
+        dst: Option<&mut [f64]>,
+        scratch: Option<&ScaledScratch>,
+    ) -> Result<()> {
+        let n = self.rows.len();
+        let l = self.factor;
+        with_scaled(n, scratch, |v| {
+            match kind {
+                TriSolveKind::Lower => {
+                    for i in 0..n {
+                        let rhs = Scaled::new(b(i), i64::from(self.rows[i]));
+                        let t = residual(rhs, l, i, 0..i, v);
+                        v[i] = t.div(l[(i, i)].into());
+                    }
+                }
+                TriSolveKind::UpperT => {
+                    let u = l.transpose();
+                    for i in (0..n).rev() {
+                        let rhs = Scaled::new(b(i), 0);
+                        let t = residual(rhs, u, i, i + 1..n, v);
+                        v[i] = t.div(u[(i, i)].into());
+                    }
+                }
+            }
+            let mut active = false;
+            let mut nonzero = false;
+            for (i, &y) in v.iter().enumerate() {
+                active |= y.mant != 0.0;
+                let val = checked(y.restore(self.tri_col_exp(kind, i)))?;
+                nonzero |= val != 0.0;
+            }
+            check_nonzero(!active || nonzero)?;
+            if let Some(dst) = dst {
+                for (i, (slot, &y)) in dst.iter_mut().zip(v.iter()).enumerate() {
+                    *slot = y.restore(self.tri_col_exp(kind, i));
+                }
+            }
+            Ok(())
         })
     }
 }

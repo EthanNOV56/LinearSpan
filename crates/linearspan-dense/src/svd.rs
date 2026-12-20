@@ -340,6 +340,8 @@ impl ThinSvd {
     /// Zero-allocation [`Workspace`] variant of [`Self::solve_ls_mat`] (`0` heap allocations after
     /// warm-up).
     ///
+    /// Note: `_par` is currently ignored and the computation executes sequentially.
+    ///
     /// # Errors
     ///
     /// Same error conditions as [`Self::solve_ls_mat`], plus [`Error::DimensionMismatch`] if
@@ -542,6 +544,8 @@ impl ThinSvd {
 
     /// Compute $A^+ = V_r \Sigma_r^{-1} U_r^\top$ into `out` ($n \times m$) using a reusable
     /// [`Workspace`] (`0` heap allocations after warm-up).
+    ///
+    /// Note: `_par` is currently ignored and the computation executes sequentially.
     ///
     /// # Errors
     ///

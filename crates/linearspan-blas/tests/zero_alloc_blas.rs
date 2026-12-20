@@ -10,15 +10,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use linearspan_blas::blas3::{syr2k_lower_into, syrk_lower_into};
 use linearspan_blas::{
-    apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
-    apply_givens_cols, apply_givens_rows, build_block_householder_t, gemm_into, gemv_into,
-    gemv_t_into, ger_into, givens_rotation, gram_xtwx_into, gram_xtx_into, householder_reflector,
-    l1d_tile_row_stride, quad_form, symmetrize_in_place, symv_into, syrk_into, syrk_plus_diag_into,
-    trace, transpose_tile_col_to_row, transpose_tile_col_to_row_widening, trsm_lower_left_in_place,
+    LowRankPlusDiag, apply_block_householder_left_in_place,
+    apply_block_householder_transpose_left_in_place, apply_givens_cols, apply_givens_rows,
+    argmax_abs, build_block_householder_t, compensated_dot, compensated_gemv_into,
+    compensated_gemv_t_into, frobenius_inner, gemm_into, gemv_into, gemv_t_into, ger_into,
+    givens_rotation, gram_xtwx_into, gram_xtx_into, hadamard_mul_into, householder_reflector,
+    l1d_tile_row_stride, mat_add_into, mat_axpy_in_place, mirror_lower_to_upper_in_place,
+    quad_form, scale_into, symmetrize_in_place, symv_into, syr_into, syr2_into, syrk_into,
+    syrk_plus_diag_into, trace, transpose_tile_col_to_row, transpose_tile_col_to_row_widening,
+    trmm_lower_left_in_place, trmm_lower_left_into, trmm_lower_lower_in_place,
+    trmm_lower_lower_into, trmm_lower_t_right_in_place, trmm_lower_t_right_into,
+    trmm_workspace_bytes, trmv_lower_in_place, trmv_lower_t_in_place, trsm_lower_left_in_place,
     trsm_lower_t_left_in_place, trsm_lower_t_right_in_place, trsm_unit_lower_left_in_place,
     trsm_upper_left_in_place, trsm_upper_right_in_place, trsm_upper_t_left_in_place,
     trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
-    trsv_upper_t_in_place,
+    trsv_upper_t_in_place, vec_add_in_place, vec_sub_into, weighted_dot, xpby,
 };
 use linearspan_core::{Mat, MatMut, Par, Workspace};
 
@@ -363,6 +369,14 @@ fn main() {
         let ones = std::hint::black_box([1.; 513]);
         assert_eq!(linearspan_blas::dot(&v, &ones).unwrap(), 1.);
         assert_eq!(linearspan_blas::dot(&ones, &ones).unwrap(), 513.);
+        // Compensated dot: ordinary Dot2 fast path and exact-replay cancellation/overflow paths.
+        assert_eq!(compensated_dot(&ones, &ones).unwrap(), 513.);
+        let cancel_short = std::hint::black_box([1e20, 1.0, -1e20]);
+        assert_eq!(
+            compensated_dot(&cancel_short, &[1.0, 1.0, 1.0]).unwrap(),
+            1.0
+        );
+        assert_eq!(compensated_dot(&a, &[2., -2., 1.]).unwrap(), 1.0);
         acc += run_all(&mut ws);
     }
     let after = snapshot();
@@ -434,6 +448,260 @@ fn main() {
         syrk_into(0.0, c_rm.as_mut(), 1.0, a_rm.as_ref(), Par::Seq, &mut ws).unwrap();
     }
     assert_eq!(snapshot(), before);
+
+    // 6. All six blocked lower TRMM routines perform zero heap allocations with
+    //    `trmm_workspace_bytes`-sized scratch (covering both rectangular and square blocks).
+    {
+        let (mt, nt) = if cfg!(miri) { (20, 18) } else { (40, 36) };
+        let l_left = Mat::from_fn(mt, mt, |i, j| {
+            if i < j {
+                f64::NAN
+            } else if i == j {
+                2.0 + (i % 5) as f64 * 0.1
+            } else {
+                ((i + j) % 7) as f64 * 0.01 - 0.03
+            }
+        });
+        let l_right = Mat::from_fn(nt, nt, |i, j| {
+            if i < j {
+                f64::NAN
+            } else if i == j {
+                1.5 + (i % 4) as f64 * 0.1
+            } else {
+                ((i * 3 + j) % 7) as f64 * 0.01 - 0.03
+            }
+        });
+        let z_orig = Mat::from_fn(mt, nt, |i, j| ((i + j * 2 + 1) % 13) as f64 * 0.05 - 0.3);
+        let mut z_out = Mat::<f64>::zeros(mt, nt);
+        let mut z_ip = z_orig.clone();
+        let mut ll_out = Mat::<f64>::zeros(mt, mt);
+        let mut ll_ip = l_left.clone();
+
+        let rect_bytes = trmm_workspace_bytes(mt, nt, Par::Seq).unwrap();
+        let sq_bytes = trmm_workspace_bytes(mt, mt, Par::Seq).unwrap();
+        let mut rect_ws = Workspace::with_capacity_bytes(rect_bytes).unwrap();
+        let mut sq_ws = Workspace::with_capacity_bytes(sq_bytes).unwrap();
+        let rect_cap = rect_ws.capacity_bytes();
+        let sq_cap = sq_ws.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            trmm_lower_left_into(
+                z_out.as_mut(),
+                l_left.as_ref(),
+                z_orig.as_ref(),
+                Par::Seq,
+                &mut rect_ws,
+            )
+            .unwrap();
+            z_ip.as_mut().copy_from(z_orig.as_ref()).unwrap();
+            trmm_lower_left_in_place(l_left.as_ref(), z_ip.as_mut(), Par::Seq, &mut rect_ws)
+                .unwrap();
+
+            trmm_lower_t_right_into(
+                z_out.as_mut(),
+                z_orig.as_ref(),
+                l_right.as_ref(),
+                Par::Seq,
+                &mut rect_ws,
+            )
+            .unwrap();
+            z_ip.as_mut().copy_from(z_orig.as_ref()).unwrap();
+            trmm_lower_t_right_in_place(l_right.as_ref(), z_ip.as_mut(), Par::Seq, &mut rect_ws)
+                .unwrap();
+
+            trmm_lower_lower_into(
+                ll_out.as_mut(),
+                l_left.as_ref(),
+                l_left.as_ref(),
+                Par::Seq,
+                &mut sq_ws,
+            )
+            .unwrap();
+            ll_ip.as_mut().copy_from(l_left.as_ref()).unwrap();
+            trmm_lower_lower_in_place(l_left.as_ref(), ll_ip.as_mut(), Par::Seq, &mut sq_ws)
+                .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "blocked TRMM routines allocated with pre-sized Workspace"
+        );
+        assert_eq!(rect_ws.capacity_bytes(), rect_cap);
+        assert_eq!(sq_ws.capacity_bytes(), sq_cap);
+    }
+
+    // 7. `LowRankPlusDiag` matvec and quad_form (scalar & vector diag, fast & exact-cancellation
+    //    paths) perform zero heap allocations with `op.workspace_bytes()`-sized scratch.
+    {
+        let (t_rows, n_cols) = if cfg!(miri) { (20, 12) } else { (72, 24) };
+        let b_mat = Mat::from_fn(t_rows, n_cols, |i, j| {
+            ((i * 5 + j + 1) % 19) as f64 * 0.05 - 0.4
+        });
+        let d_vec: Vec<f64> = (0..n_cols).map(|i| 0.25 + i as f64 * 0.1).collect();
+        let v_vec: Vec<f64> = (0..n_cols).map(|i| (i as f64) * 0.15 - 0.8).collect();
+        let mut out_vec = vec![0.0_f64; n_cols];
+
+        let op_scalar = LowRankPlusDiag::with_scalar_diag(0.75, b_mat.as_ref(), 0.5).unwrap();
+        let op_vec = LowRankPlusDiag::with_diag(0.75, b_mat.as_ref(), &d_vec).unwrap();
+        let mut lr_ws = Workspace::with_capacity_bytes(op_vec.workspace_bytes()).unwrap();
+        let lr_cap = lr_ws.capacity_bytes();
+
+        // Heavy mixed-sign outer cancellation AND intra-row cancellation inside `B * v`,
+        // plus `T = 65 > 64` ultra-wide (> 1023-binade) `matvec_into` scratch certification.
+        let scale = 1.0e10_f64;
+        let b_cancel = Mat::from_fn(2, 2, |i, j| if i == 0 && j == 0 { scale } else { 0.0 });
+        let d_cancel = [-scale * scale, 1.0];
+        let v_cancel = [1.0, 1.0];
+        let op_cancel = LowRankPlusDiag::with_diag(1.0, b_cancel.as_ref(), &d_cancel).unwrap();
+        let mut cancel_ws = Workspace::with_capacity_bytes(op_cancel.workspace_bytes()).unwrap();
+        let cancel_cap = cancel_ws.capacity_bytes();
+
+        let p80 = f64::from_bits((1023 + 80) << 52);
+        let b_intra = Mat::from_fn_row_major(1, 3, |_, j| [p80, 1.0e6, -p80][j]);
+        let op_intra = LowRankPlusDiag::with_scalar_diag(1.0, b_intra.as_ref(), 1.0).unwrap();
+        let mut intra_ws = Workspace::with_capacity_bytes(op_intra.workspace_bytes()).unwrap();
+        let intra_cap = intra_ws.capacity_bytes();
+
+        let p300 = f64::from_bits((1023 + 300) << 52);
+        let m300 = f64::from_bits((1023 - 300) << 52);
+        let p900 = f64::from_bits((1023 + 900) << 52);
+        let m900 = f64::from_bits((1023 - 900) << 52);
+        let b_wide65 = Mat::from_fn(65, 2, |k, j| {
+            if k == 0 && j == 0 {
+                p300
+            } else if k == 1 && j == 1 {
+                m300
+            } else {
+                0.0
+            }
+        });
+        let op_wide65 = LowRankPlusDiag::with_scalar_diag(1.0, b_wide65.as_ref(), 0.0).unwrap();
+        let mut wide65_ws = Workspace::with_capacity_bytes(op_wide65.workspace_bytes()).unwrap();
+        let wide65_cap = wide65_ws.capacity_bytes();
+        let mut out_wide65 = [0.0_f64; 2];
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            op_scalar
+                .matvec_into(&v_vec, &mut out_vec, &mut lr_ws)
+                .unwrap();
+            let q_s = op_scalar
+                .quad_form_with_workspace(&v_vec, &mut lr_ws)
+                .unwrap();
+            op_vec
+                .matvec_into(&v_vec, &mut out_vec, &mut lr_ws)
+                .unwrap();
+            let q_v = op_vec.quad_form_with_workspace(&v_vec, &mut lr_ws).unwrap();
+            let q_c = op_cancel
+                .quad_form_with_workspace(&v_cancel, &mut cancel_ws)
+                .unwrap();
+            let q_intra = op_intra
+                .quad_form_with_workspace(&[1.0, 1.0, 1.0], &mut intra_ws)
+                .unwrap();
+            op_wide65
+                .matvec_into(&[p300, m300], &mut out_wide65, &mut wide65_ws)
+                .unwrap();
+            assert!(q_s.is_finite() && q_v.is_finite());
+            assert_eq!(q_c, 1.0);
+            assert_eq!(q_intra, 1_000_000_000_003.0);
+            assert_eq!(out_wide65, [p900, m900]);
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "LowRankPlusDiag allocated with pre-sized Workspace"
+        );
+        assert_eq!(lr_ws.capacity_bytes(), lr_cap);
+        assert_eq!(cancel_ws.capacity_bytes(), cancel_cap);
+        assert_eq!(intra_ws.capacity_bytes(), intra_cap);
+        assert_eq!(wide65_ws.capacity_bytes(), wide65_cap);
+    }
+
+    // 8. Checked BLAS-1, matrix elementwise/mirroring/Frobenius, and BLAS-2 syr/syr2/trmv/
+    //    compensated_gemv routines perform strictly zero heap allocations (including exact replay).
+    {
+        let nv = if cfg!(miri) { 12 } else { 32 };
+        let vx: Vec<f64> = (0..nv).map(|i| (i as f64) * 0.25 - 2.0).collect();
+        let vy: Vec<f64> = (0..nv).map(|i| ((i * 3) % 11) as f64 * 0.1 - 0.5).collect();
+        let vw: Vec<f64> = (0..nv).map(|i| 1.0 + (i % 5) as f64 * 0.2).collect();
+        let mut vdst = vec![0.0_f64; nv];
+        let mut vacc = vx.clone();
+        let w_cancel_x = [1e20, 1.0, -1e20];
+        let w_cancel_y = [1.0, 1.0, 1.0];
+        let w_cancel_w = [1.0, 1.0, 1.0];
+
+        let nm = if cfg!(miri) { 8 } else { 16 };
+        let ma = Mat::from_fn(nm, nm, |i, j| ((i + j * 2 + 1) % 13) as f64 * 0.1 - 0.6);
+        let mb = Mat::from_fn(nm, nm, |i, j| ((i * 3 + j + 1) % 11) as f64 * 0.1 - 0.5);
+        let mut mdst = Mat::<f64>::zeros(nm, nm);
+        let mut msym = ma.clone();
+        let mut ltri = Mat::from_fn(nm, nm, |i, j| {
+            if i < j {
+                f64::NAN
+            } else if i == j {
+                2.0
+            } else {
+                0.05 * ((i + j) % 5) as f64
+            }
+        });
+        let f_cancel_a = Mat::from_row_major_slice(&[f64::MAX, 1.0, -f64::MAX, 0.0], 2, 2).unwrap();
+        let f_cancel_b = Mat::from_row_major_slice(&[2.0, 3.0, 2.0, 1.0], 2, 2).unwrap();
+
+        let sx: Vec<f64> = (0..nm).map(|i| (i as f64) * 0.1 - 0.4).collect();
+        let sy: Vec<f64> = (0..nm).map(|i| ((i * 5) % 9) as f64 * 0.1 - 0.3).collect();
+        let mut tvec = sx.clone();
+        let mut cgemv_y = vec![0.0_f64; nm];
+        let cgemv_a = Mat::from_row_major_slice(&[1e20, 1.0, -1e20], 1, 3).unwrap();
+        let mut cgemv_cancel_y = [0.0_f64; 1];
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            vacc.copy_from_slice(&vx);
+            vec_add_in_place(&mut vacc, &vy).unwrap();
+            vec_sub_into(&mut vdst, &vx, &vy).unwrap();
+            scale_into(&mut vdst, 0.5, &vx).unwrap();
+            hadamard_mul_into(&mut vdst, &vx, &vy).unwrap();
+            assert!(argmax_abs(&vx).unwrap().is_some());
+            xpby(&vx, 0.25, &mut vacc).unwrap();
+            let wd = weighted_dot(&vx, &vy, &vw).unwrap();
+            let wd_c = weighted_dot(&w_cancel_x, &w_cancel_y, &w_cancel_w).unwrap();
+            assert!(wd.is_finite() && wd_c == 1.0);
+
+            mat_add_into(mdst.as_mut(), ma.as_ref(), mb.as_ref()).unwrap();
+            mat_axpy_in_place(0.5, ma.as_ref(), mdst.as_mut()).unwrap();
+            msym[(0, nm - 1)] = f64::NAN;
+            mirror_lower_to_upper_in_place(msym.as_mut()).unwrap();
+            let fi = frobenius_inner(ma.as_ref(), mb.as_ref()).unwrap();
+            let fi_c = frobenius_inner(f_cancel_a.as_ref(), f_cancel_b.as_ref()).unwrap();
+            assert!(fi.is_finite() && fi_c == 3.0);
+
+            syr_into(0.5, msym.as_mut(), 0.25, &sx).unwrap();
+            syr2_into(0.5, msym.as_mut(), 0.25, &sx, &sy).unwrap();
+            tvec.copy_from_slice(&sx);
+            trmv_lower_in_place(ltri.as_ref(), &mut tvec).unwrap();
+            tvec.copy_from_slice(&sx);
+            trmv_lower_t_in_place(ltri.as_ref(), &mut tvec).unwrap();
+            compensated_gemv_into(0.0, &mut cgemv_y, 1.0, ma.as_ref(), &sx).unwrap();
+            compensated_gemv_t_into(0.5, &mut cgemv_y, 1.0, ma.as_ref(), &sy).unwrap();
+            compensated_gemv_into(
+                0.0,
+                &mut cgemv_cancel_y,
+                1.0,
+                cgemv_a.as_ref(),
+                &[1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            assert_eq!(cgemv_cancel_y[0], 1.0);
+            // Keep lower matrix non-mutated reference live.
+            ltri[(0, nm - 1)] = f64::NAN;
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "checked BLAS-1/2/mat_ops routines performed unexpected heap allocations"
+        );
+    }
 
     // Start Rayon before allocating the fixtures so lazy worker initialization
     // does not overlap the process-wide allocation measurements.

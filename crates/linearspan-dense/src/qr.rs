@@ -8,8 +8,10 @@ mod factor;
 pub(crate) use factor::{factor_pivoted_columns, scale_design};
 mod refine;
 mod solve;
+mod unpivoted;
 pub(crate) mod wide;
 pub(crate) use solve::{copy_rhs_slice, rhs_shift};
+pub use unpivoted::{UnpivotedQr, UnpivotedQrBuffer};
 pub(crate) mod weighted;
 
 use std::sync::OnceLock;
@@ -120,21 +122,30 @@ impl Design {
     }
 }
 
-/// Reusable factor and staging storage for StatOxide's
-/// `so-reg::linear::solve_rolling_qr_block` and similar rolling regressions.
+/// Reusable factor and staging storage for repeated [`ColPivQr`] factorizations
+/// of matrices with the same shape.
 ///
-/// Start with [`Default::default`]. Only a successful [`ColPivQr::factor_into`] or
-/// [`ColPivQr::factor_equilibrated_into`] exposes a factor. Clone that factor
-/// explicitly if it must survive the next window.
+/// Start with [`Self::new`] or [`Default::default`]. Only a successful [`ColPivQr::factor_into`]
+/// or [`ColPivQr::factor_equilibrated_into`] exposes a factor. Clone that factor
+/// explicitly if it must survive the next factorization.
 ///
 /// To avoid allocation in a loop, warm up the operations you plan to use.
 /// A single panel can solve a vector from its reflectors alone. The first
 /// block operation, such as [`ColPivQr::hat_diag`], may allocate compact-WY
-/// factors. The buffer reuses that allocation on later windows of the same shape.
+/// factors. The buffer reuses that allocation on later factorizations of the same shape.
 pub struct ColPivQrBuffer {
     output: ColPivQr,
     // On reuse, reclaim the previous design matrix before preparing the next one.
     spare: Mat<f64>,
+}
+
+impl ColPivQrBuffer {
+    /// Creates an empty reusable buffer with no initial heap allocation.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 impl core::fmt::Debug for ColPivQrBuffer {
@@ -166,14 +177,15 @@ impl Default for ColPivQrBuffer {
 }
 
 impl ColPivQr {
-    /// Factor an already scaled or unscaled design without column equilibration.
-    /// StatOxide's `so-reg::linear::solve_rolling_qr_block` can pass its original
-    /// observation-based relative tolerance when factoring a triangular summary.
-    /// `None` uses `max(m, p) * f64::EPSILON` for the supplied matrix.
+    /// Factor an already scaled or unscaled matrix without column equilibration.
+    /// Pass `Some(tol)` for an explicit relative rank tolerance (for example,
+    /// when factoring an already reduced triangular factor), or `None` for the
+    /// default `max(m, p) * f64::EPSILON`.
     ///
-    /// Reuse the same buffer and workspace across windows. With [`Par::Seq`],
-    /// one successful call (even on zeros) prepares all factorization paths
-    /// for that shape. The workspace is immediately available for solves.
+    /// Reuse the same buffer and workspace across repeated factorizations.
+    /// With [`Par::Seq`], one successful call (even on zeros) prepares all
+    /// factorization paths for that shape. The workspace is immediately
+    /// available for solves.
     ///
     /// # Errors
     ///
@@ -191,11 +203,10 @@ impl ColPivQr {
         Ok(&out.output)
     }
 
-    /// Factor with column equilibration and the tolerance convention of
-    /// [`Self::factor_into`]. Use this for raw rolling designs. StatOxide's
-    /// `so-reg::linear::solve_rolling_qr_block` already scales its columns
-    /// and should use [`Self::factor_into`] to avoid double equilibration.
-    /// Both variants share buffer and workspace capacity.
+    /// Factor with power-of-two column equilibration and the tolerance convention
+    /// of [`Self::factor_into`]. Use this for unscaled matrices; callers whose
+    /// columns are already scaled can use [`Self::factor_into`] to avoid
+    /// redundant equilibration. Both variants share buffer and workspace capacity.
     ///
     /// # Errors
     ///
@@ -329,6 +340,19 @@ impl ColPivQr {
             tol_rel,
             auto_factor_par(a.nrows(), a.ncols()),
         )
+    }
+
+    /// Factor `a` ($m \times p$) with power-of-two column equilibration, default relative rank
+    /// tolerance $\max(m, p) \cdot \varepsilon_{\text{mach}}$, and explicit parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`linearspan_core::Error::InvalidInput`] if `a` is empty,
+    /// [`linearspan_core::Error::NonFiniteInput`] if `a` contains non-finite values, or
+    /// [`linearspan_core::Error::AllocationFailed`] / [`linearspan_core::Error::NumericalInstability`].
+    pub fn factor_equilibrated_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
+        let tol_rel = default_rel_tol(a.nrows(), a.ncols());
+        Self::factor_equilibrated_with_tol_and_par(a, tol_rel, par)
     }
 
     /// Factor `a` ($m \times p$) with power-of-two column equilibration, explicit relative
@@ -886,5 +910,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn buffer_new_and_factor_equilibrated_with_par_match_default_entry_points() {
+        let a = Mat::from_row_major_slice(&[1.0, 1e6, 2.0, 3e6, 3.0, 4e6], 3, 2).unwrap();
+        let b = Col::from_slice(&[1e6 + 1.0, 3e6 + 2.0, 4e6 + 3.0]);
+        let qr_par = ColPivQr::factor_equilibrated_with_par(a.as_ref(), Par::Seq).unwrap();
+        let qr_def = ColPivQr::factor_equilibrated(a.as_ref()).unwrap();
+        assert_eq!(qr_par.rank(), qr_def.rank());
+        assert_eq!(qr_par.pivot_order(), qr_def.pivot_order());
+        assert_eq!(qr_par.col_scale_exponents(), qr_def.col_scale_exponents());
+        assert_eq!(
+            qr_par.solve_ls(b.as_ref()).unwrap().as_slice(),
+            qr_def.solve_ls(b.as_ref()).unwrap().as_slice()
+        );
+
+        let mut buf = super::ColPivQrBuffer::new();
+        let mut ws = Workspace::new();
+        let qr_buf =
+            ColPivQr::factor_equilibrated_into(a.as_ref(), None, Par::Seq, &mut buf, &mut ws)
+                .unwrap();
+        assert_eq!(qr_buf.rank(), qr_par.rank());
+        assert_eq!(
+            qr_buf.solve_ls(b.as_ref()).unwrap().as_slice(),
+            qr_par.solve_ls(b.as_ref()).unwrap().as_slice()
+        );
     }
 }

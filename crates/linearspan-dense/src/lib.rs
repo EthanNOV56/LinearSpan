@@ -27,20 +27,30 @@ mod spectral;
 mod spectral_rank;
 pub mod svd;
 pub mod symeig;
+pub mod toeplitz;
 
-pub use cholesky::{Cholesky, CholeskyJitterPolicy, EquilibratedCholesky};
+pub use cholesky::{
+    Cholesky, CholeskyJitterPolicy, EquilibratedCholesky, cholesky_packed_lower_in_place,
+    packed_lower_len, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+};
 pub use lu::{EquilibratedLu, Lu};
 pub use matrix_eq::{
     khatri_rao, khatri_rao_into, kronecker, kronecker_into, solve_discrete_lyapunov,
     solve_discrete_lyapunov_into, solve_discrete_sylvester, woodbury_update,
 };
-pub use qr::{ColPivQr, ColPivQrBuffer};
+pub use qr::{ColPivQr, ColPivQrBuffer, UnpivotedQr, UnpivotedQrBuffer};
 pub use qr_small::{
-    GivensQrState, SmallQr, WeightedMgsBasis, orthonormal_basis, weighted_mgs_project,
+    GivensQrState, SmallQr, WeightedMgsBasis, givens_qr_merge_in_place,
+    givens_qr_update_row_in_place, orthonormal_basis, scale_upper_col_pow2_in_place,
+    weighted_mgs_project,
 };
 pub use schur::{RealSchur, real_eigenvalues};
 pub use svd::{ThinSvd, ThinSvdBuffer};
 pub use symeig::{GenSymEig, SymEig, SymEigBuffer};
+pub use toeplitz::{
+    durbin_toeplitz_into, durbin_toeplitz_workspace_bytes, solve_symmetric_toeplitz,
+    solve_symmetric_toeplitz_into, symmetric_toeplitz_workspace_bytes,
+};
 
 use linearspan_core::{Error, MatRef, Result};
 

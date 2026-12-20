@@ -9,9 +9,10 @@
 //!    upper-only, and full symmetric CSC patterns produce identical orderings.
 //! 2. **Quotient-graph AMD** (Amestoy, Davis & Duff, *SIAM J. Matrix Anal. Appl.*
 //!    17(4):886–905, 1996; ACM TOMS Algorithm 837, 2004):
-//!    - Dense-vertex deferral ($\tau_{\text{dense}} = \max(16, 10 \lfloor \sqrt{n} \rfloor)$)
-//!      so star/arrow and KKT coupling rows are ordered last without creating premature
-//!      giant cliques.
+//!    - Configurable dense-vertex deferral
+//!      ($\tau_{\text{dense}} = \min(n, \max(16, \lfloor \alpha \sqrt{n} \rfloor))$, default
+//!      $\alpha = 10.0$) so star/arrow and high-degree saddle-point coupling rows are ordered last
+//!      without creating premature giant cliques.
 //!    - Element absorption ($\mathcal{E}_p \to p$) and aggressive absorption
 //!      ($|\mathcal{L}_e \setminus \mathcal{L}_p| = 0$).
 //!    - Approximate external degree upper bounds $\bar{d}_i$ computed in a single
@@ -34,6 +35,38 @@ use crate::csc::CscView;
 
 /// Sentinel index representing no parent / empty list head.
 pub(crate) const NONE: usize = usize::MAX;
+
+/// Default SuiteSparse `AMD_DENSE` multiplier ($\alpha = 10.0$).
+const DEFAULT_AMD_DENSE_FACTOR: f64 = 10.0;
+
+/// Minimum SuiteSparse `AMD_DENSE` off-diagonal degree threshold (`16`).
+const MIN_AMD_DENSE_THRESHOLD: usize = 16;
+
+/// Validate `dense_factor` and compute the SuiteSparse `AMD_DENSE` off-diagonal degree threshold
+/// $\tau_{\text{dense}} = \min(n, \max(16, \lfloor \alpha \sqrt{n} \rfloor))$ (or `n` when
+/// $\alpha = +\infty$, disabling dense-vertex deferral).
+#[inline]
+fn resolve_dense_threshold(n: usize, dense_factor: f64) -> Result<usize> {
+    if dense_factor.is_nan() {
+        return Err(Error::NonFiniteInput {
+            name: "dense_factor".to_owned(),
+            index: 0,
+        });
+    }
+    if dense_factor < 0.0 {
+        return Err(Error::InvalidInput {
+            detail: format!("AMD dense_factor must be non-negative (or +inf), got {dense_factor}"),
+        });
+    }
+    if !dense_factor.is_finite() {
+        return Ok(n);
+    }
+    let scaled = (dense_factor * (n as f64).sqrt()).floor();
+    if !scaled.is_finite() || scaled >= n as f64 {
+        return Ok(n);
+    }
+    Ok((scaled as usize).max(MIN_AMD_DENSE_THRESHOLD).min(n))
+}
 
 /// Shared symbolic Cholesky factorization metadata for $P A P^\top = L L^\top$.
 #[derive(Debug, Clone)]
@@ -104,7 +137,8 @@ impl AmdOrder {
 }
 
 /// Compute an Approximate Minimum Degree (AMD) fill-reducing ordering and exact symbolic
-/// Cholesky nonzero count for an $n \times n$ CSC sparsity pattern `(col_ptr, row_idx)`.
+/// Cholesky nonzero count for an $n \times n$ CSC sparsity pattern `(col_ptr, row_idx)` using the
+/// default dense-vertex multiplier (`dense_factor = 10.0`).
 ///
 /// The input pattern is symmetrized as $\text{pattern}(A + A^\top) \setminus \text{diag}$,
 /// stripping diagonal entries and duplicate off-diagonal entries so lower-triangular,
@@ -115,17 +149,53 @@ impl AmdOrder {
 /// Returns:
 /// - [`Error::InvalidInput`] if `n + 1` overflows, `col_ptr[0] != 0`, `col_ptr` is not
 ///   monotonically non-decreasing, or any row index in `row_idx` is `>= n`,
-/// - [`Error::DimensionMismatch`] if `col_ptr.len() != n + 1` or `row_idx.len() != col_ptr[n]`, or
+/// - [`Error::DimensionMismatch`] if `col_ptr.len() != n + 1` or `row_idx.len() != col_ptr[n]`,
+/// - [`Error::AllocationFailed`] if scratch allocation fails, or
 /// - [`Error::NumericalInstability`] if the symbolic factor nonzero count overflows `usize`.
 pub fn amd_order(n: usize, col_ptr: &[usize], row_idx: &[usize]) -> Result<AmdOrder> {
-    validate_csc_pattern(n, col_ptr, row_idx)?;
-    let (ptr, rows) = canonical_graph(n, col_ptr, row_idx)?;
-    order_graph(&ptr, &rows)
+    amd_order_with_dense_factor(n, col_ptr, row_idx, DEFAULT_AMD_DENSE_FACTOR)
 }
 
-fn order_graph(ptr: &[usize], rows: &[usize]) -> Result<AmdOrder> {
+/// Compute an Approximate Minimum Degree (AMD) fill-reducing ordering and exact symbolic
+/// Cholesky nonzero count for an $n \times n$ CSC sparsity pattern `(col_ptr, row_idx)` with a
+/// configurable SuiteSparse `AMD_DENSE` dense-vertex threshold multiplier `dense_factor`
+/// ($\alpha \ge 0$).
+///
+/// Vertices whose strict off-diagonal degree in $\text{pattern}(A + A^\top) \setminus \text{diag}$
+/// strictly exceeds
+///
+/// $$\tau_{\text{dense}} = \min\!\left(n,\, \max\!\left(16,\, \lfloor \alpha \sqrt{n} \rfloor\right)\right)$$
+///
+/// are removed from the quotient graph and ordered after all sparse vertices:
+/// - `dense_factor == 10.0`: matches [`amd_order`] identically.
+/// - `dense_factor == 0.0` (including `-0.0`): sets $\tau_{\text{dense}} = \min(n, 16)$, deferring
+///   every vertex with off-diagonal degree $> 16$.
+/// - `dense_factor == f64::INFINITY` (or any finite $\alpha$ with $\lfloor \alpha \sqrt{n} \rfloor \ge n$):
+///   sets $\tau_{\text{dense}} = n$, disabling dense-vertex deferral completely (since every
+///   vertex in a simple $n$-vertex graph has off-diagonal degree at most $n - 1$).
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] if `dense_factor` is `NaN`, [`Error::InvalidInput`] if
+/// `dense_factor < 0.0` (including `-f64::INFINITY`) or the CSC pattern is malformed,
+/// [`Error::DimensionMismatch`] if `col_ptr` or `row_idx` lengths mismatch,
+/// [`Error::AllocationFailed`] if scratch allocation fails, or [`Error::NumericalInstability`] if
+/// the symbolic factor nonzero count overflows `usize`.
+pub fn amd_order_with_dense_factor(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    dense_factor: f64,
+) -> Result<AmdOrder> {
+    validate_csc_pattern(n, col_ptr, row_idx)?;
+    let dense_threshold = resolve_dense_threshold(n, dense_factor)?;
+    let (ptr, rows) = canonical_graph(n, col_ptr, row_idx)?;
+    order_graph(&ptr, &rows, dense_threshold)
+}
+
+fn order_graph(ptr: &[usize], rows: &[usize], dense_threshold: usize) -> Result<AmdOrder> {
     let n = ptr.len() - 1;
-    let sym = symbolic_analysis(ptr, rows)?;
+    let sym = symbolic_analysis(ptr, rows, dense_threshold)?;
     let estimated_lnz = sym.l_col_ptr[n];
     Ok(AmdOrder {
         perm: sym.perm,
@@ -135,13 +205,32 @@ fn order_graph(ptr: &[usize], rows: &[usize]) -> Result<AmdOrder> {
 }
 
 /// Compute an Approximate Minimum Degree (AMD) fill-reducing ordering from a validated
-/// square [`CscView`].
+/// square [`CscView`] using the default dense-vertex multiplier (`dense_factor = 10.0`).
 ///
 /// # Errors
 ///
-/// Returns [`Error::DimensionMismatch`] if `a` is not square, or propagates any symbolic
-/// overflow error from [`amd_order`].
+/// Returns [`Error::DimensionMismatch`] if `a` is not square, or propagates any allocation or
+/// symbolic overflow error from [`amd_order`].
 pub fn amd_order_csc(a: CscView<'_, f64>) -> Result<AmdOrder> {
+    amd_order_csc_with_dense_factor(a, DEFAULT_AMD_DENSE_FACTOR)
+}
+
+/// Compute an Approximate Minimum Degree (AMD) fill-reducing ordering from a validated square
+/// [`CscView`] using a configurable SuiteSparse `AMD_DENSE` dense-vertex threshold multiplier
+/// `dense_factor` ($\alpha \ge 0$).
+///
+/// Uses the same threshold formula
+/// $\tau_{\text{dense}} = \min(n, \max(16, \lfloor \alpha \sqrt{n} \rfloor))$ (with
+/// $\tau_{\text{dense}} = n$ when `dense_factor == f64::INFINITY`) as
+/// [`amd_order_with_dense_factor`].
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `a` is not square, [`Error::NonFiniteInput`] if
+/// `dense_factor` is `NaN`, [`Error::InvalidInput`] if `dense_factor < 0.0` (including
+/// `-f64::INFINITY`), [`Error::AllocationFailed`] if scratch allocation fails, or
+/// [`Error::NumericalInstability`] if the symbolic factor nonzero count overflows `usize`.
+pub fn amd_order_csc_with_dense_factor(a: CscView<'_, f64>, dense_factor: f64) -> Result<AmdOrder> {
     if a.nrows() != a.ncols() {
         return Err(Error::DimensionMismatch {
             context: "amd_order_csc matrix must be square".to_owned(),
@@ -149,20 +238,21 @@ pub fn amd_order_csc(a: CscView<'_, f64>) -> Result<AmdOrder> {
             actual: a.ncols(),
         });
     }
+    let dense_threshold = resolve_dense_threshold(a.nrows(), dense_factor)?;
     let (ptr, rows) = if let Some(graph) = full_pattern(a) {
         graph
     } else {
         canonical_graph(a.nrows(), a.col_ptr(), a.row_idx())?
     };
-    order_graph(&ptr, &rows)
+    order_graph(&ptr, &rows, dense_threshold)
 }
 
 /// Count exact symbolic strict-lower entries of L for a fixed elimination order.
 ///
 /// `perm[k]` is the original variable eliminated at step `k`. As in [`amd_order`],
 /// either triangle contributes edges, duplicates count once and diagonals are ignored.
-/// For QDLDL admission in `alfars-book/src/controls.rs` (`docs/developer/specifications/sparse.md` §1.4), supply
-/// the solver's actual KKT pattern and permutation. Other orders can have more fill.
+/// For sparse factorization memory admission checks, supply the solver's actual
+/// sparsity pattern and permutation. Other orders can have more fill.
 ///
 /// # Errors
 ///
@@ -252,20 +342,25 @@ fn full_pattern(a: CscView<'_, f64>) -> Option<(Vec<usize>, Vec<usize>)> {
 
 /// The factorization has validated the diagonal in each sorted column.
 pub(crate) fn lower_symbolic(a: CscView<'_, f64>, diagonal: &[usize]) -> Result<SymbolicCholesky> {
+    let dense_threshold = resolve_dense_threshold(a.ncols(), DEFAULT_AMD_DENSE_FACTOR)?;
     let (ptr, rows) = symmetric_adjacency(a.ncols(), |j| {
         &a.row_idx()[diagonal[j] + 1..a.col_ptr()[j + 1]]
     })?;
-    symbolic_analysis(&ptr, &rows)
+    symbolic_analysis(&ptr, &rows, dense_threshold)
 }
 
-fn symbolic_analysis(ptr: &[usize], rows: &[usize]) -> Result<SymbolicCholesky> {
+fn symbolic_analysis(
+    ptr: &[usize],
+    rows: &[usize],
+    dense_threshold: usize,
+) -> Result<SymbolicCholesky> {
     let n = ptr.len() - 1;
     let QuotientOrder {
         mut perm,
         mut inv_perm,
         parent_by_vertex,
         exact,
-    } = run_amd_quotient_graph(n, ptr, rows)?;
+    } = run_amd_quotient_graph(n, ptr, rows, dense_threshold)?;
     let parent = postorder_etree(&parent_by_vertex, &mut perm, &mut inv_perm);
 
     // A deferred dense vertex is missing from the quotient graph. Count on
@@ -795,7 +890,12 @@ struct QuotientOrder {
 ///
 /// Also recover the elimination tree and exact strict column counts when
 /// every vertex participates in the quotient graph.
-fn run_amd_quotient_graph(n: usize, adj_ptr: &[usize], adj_idx: &[usize]) -> Result<QuotientOrder> {
+fn run_amd_quotient_graph(
+    n: usize,
+    adj_ptr: &[usize],
+    adj_idx: &[usize],
+    dense_threshold: usize,
+) -> Result<QuotientOrder> {
     if adj_idx.is_empty() {
         return Ok(QuotientOrder {
             perm: (0..n).collect(),
@@ -805,8 +905,6 @@ fn run_amd_quotient_graph(n: usize, adj_ptr: &[usize], adj_idx: &[usize]) -> Res
         });
     }
 
-    // Preserve the AMD dense-vertex threshold: max(16, 10 * floor(sqrt(n))).
-    let dense_threshold = 16_usize.max(10_usize.saturating_mul(n.isqrt()));
     let mut is_dense = vec![false; n];
     let mut dense_nodes = Vec::new();
     for v in 0..n {
@@ -1118,7 +1216,11 @@ fn run_amd_quotient_graph(n: usize, adj_ptr: &[usize], adj_idx: &[usize]) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{AmdOrder, amd_order, amd_order_csc, strict_lnz_for_order};
+    use super::{
+        AmdOrder, DEFAULT_AMD_DENSE_FACTOR, amd_order, amd_order_csc,
+        amd_order_csc_with_dense_factor, amd_order_with_dense_factor, resolve_dense_threshold,
+        strict_lnz_for_order,
+    };
     use crate::csc::CscMat;
     use linearspan_core::Error;
 
@@ -1356,7 +1458,8 @@ mod tests {
             build_grid_laplacian(1, 257),
         ] {
             let (ptr, rows) = super::full_pattern(matrix.as_view()).unwrap();
-            let sym = super::symbolic_analysis(&ptr, &rows).unwrap();
+            let thresh = resolve_dense_threshold(matrix.nrows(), DEFAULT_AMD_DENSE_FACTOR).unwrap();
+            let sym = super::symbolic_analysis(&ptr, &rows, thresh).unwrap();
             let counts =
                 super::col_counts(&ptr, &rows, &sym.perm, &sym.inv_perm, &sym.parent).unwrap();
             for (column, expected) in sym.l_col_ptr.windows(2).zip(counts) {
@@ -1381,7 +1484,8 @@ mod tests {
             })
             .collect();
         let (ptr, rows) = super::canonical_graph(n, &ptr, &rows).unwrap();
-        let order = super::run_amd_quotient_graph(n, &ptr, &rows).unwrap();
+        let thresh = resolve_dense_threshold(n, DEFAULT_AMD_DENSE_FACTOR).unwrap();
+        let order = super::run_amd_quotient_graph(n, &ptr, &rows, thresh).unwrap();
         assert!(order.exact.is_some());
         assert_eq!(
             order.parent_by_vertex,
@@ -1444,5 +1548,138 @@ mod tests {
             amd_order_csc(rect.as_view()),
             Err(Error::DimensionMismatch { .. })
         ));
+        assert!(matches!(
+            amd_order_csc_with_dense_factor(rect.as_view(), 10.0),
+            Err(Error::DimensionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn amd_dense_factor_threshold_formula_parity_shift_and_validation() {
+        // 1. Threshold formula boundaries across small, square, large, and usize::MAX dimensions.
+        for factor in [0.0, -0.0, 1.0, 10.0, 15.0, 1e300, f64::MAX, f64::INFINITY] {
+            assert_eq!(resolve_dense_threshold(0, factor).unwrap(), 0);
+            assert_eq!(resolve_dense_threshold(10, factor).unwrap(), 10);
+        }
+        assert_eq!(resolve_dense_threshold(100, 0.0).unwrap(), 16);
+        assert_eq!(resolve_dense_threshold(100, -0.0).unwrap(), 16);
+        assert_eq!(resolve_dense_threshold(100, 1.0).unwrap(), 16);
+        assert_eq!(resolve_dense_threshold(100, 2.5).unwrap(), 25);
+        assert_eq!(resolve_dense_threshold(100, 10.0).unwrap(), 100);
+        assert_eq!(resolve_dense_threshold(400, 0.0).unwrap(), 16);
+        assert_eq!(resolve_dense_threshold(400, 1.0).unwrap(), 20);
+        assert_eq!(resolve_dense_threshold(400, 10.0).unwrap(), 200);
+        assert_eq!(resolve_dense_threshold(400, 15.0).unwrap(), 300);
+        assert_eq!(resolve_dense_threshold(400, 1e300).unwrap(), 400);
+        assert_eq!(resolve_dense_threshold(400, f64::MAX).unwrap(), 400);
+        assert_eq!(resolve_dense_threshold(400, f64::INFINITY).unwrap(), 400);
+        assert_eq!(resolve_dense_threshold(usize::MAX, 0.0).unwrap(), 16);
+        assert_eq!(
+            resolve_dense_threshold(usize::MAX, 1e300).unwrap(),
+            usize::MAX
+        );
+        assert_eq!(
+            resolve_dense_threshold(usize::MAX, f64::MAX).unwrap(),
+            usize::MAX
+        );
+        assert_eq!(
+            resolve_dense_threshold(usize::MAX, f64::INFINITY).unwrap(),
+            usize::MAX
+        );
+
+        // 2. Exact bitwise parity for dense_factor == 10.0 (and -0.0 == +0.0) across graphs.
+        let empty_csc = CscMat::zeros(0, 0).unwrap();
+        let grid = build_grid_laplacian(12, 12);
+        for mat in [&empty_csc, &grid] {
+            let n = mat.nrows();
+            let base_raw = amd_order(n, mat.col_ptr(), mat.row_idx()).unwrap();
+            let base_csc = amd_order_csc(mat.as_view()).unwrap();
+            assert_eq!(base_raw, base_csc);
+            assert_eq!(
+                amd_order_with_dense_factor(n, mat.col_ptr(), mat.row_idx(), 10.0).unwrap(),
+                base_raw
+            );
+            assert_eq!(
+                amd_order_csc_with_dense_factor(mat.as_view(), 10.0).unwrap(),
+                base_csc
+            );
+            let ord_pos_zero =
+                amd_order_with_dense_factor(n, mat.col_ptr(), mat.row_idx(), 0.0).unwrap();
+            let ord_neg_zero =
+                amd_order_with_dense_factor(n, mat.col_ptr(), mat.row_idx(), -0.0).unwrap();
+            assert_eq!(ord_pos_zero, ord_neg_zero);
+            assert_eq!(
+                amd_order_csc_with_dense_factor(mat.as_view(), -0.0).unwrap(),
+                ord_pos_zero
+            );
+        }
+
+        // 3. Observable dense-deferral shift at n = 144 (sqrt(144) = 12):
+        //    - Star hub 0 connected to leaves 1..=125 (degree 125).
+        //    - Independent K_18 clique on 126..144 (each vertex degree 17).
+        //    At dense_factor = 10.0 (tau = 120 < 125), hub 0 is deferred after K_18 (`perm[143] == 0`);
+        //    at dense_factor = 15.0 (tau = 180 >= 125) and +Inf (tau = 144), hub 0 stays in the
+        //    quotient graph and is eliminated with its star before K_18 (`inv_perm[0] <= 125`).
+        let n = 144_usize;
+        let mut triplets = Vec::new();
+        for i in 0..n {
+            triplets.push((i, i, 20.0));
+        }
+        for leaf in 1..=125 {
+            triplets.push((0, leaf, -0.1));
+            triplets.push((leaf, 0, -0.1));
+        }
+        for j in 126..n {
+            for i in (j + 1)..n {
+                triplets.push((i, j, -0.1));
+                triplets.push((j, i, -0.1));
+            }
+        }
+        let hub_and_clique = CscMat::from_triplets(n, n, &triplets).unwrap();
+        let ord_10 = amd_order_csc_with_dense_factor(hub_and_clique.as_view(), 10.0).unwrap();
+        let ord_15 = amd_order_csc_with_dense_factor(hub_and_clique.as_view(), 15.0).unwrap();
+        let ord_inf =
+            amd_order_csc_with_dense_factor(hub_and_clique.as_view(), f64::INFINITY).unwrap();
+        let ord_0 = amd_order_csc_with_dense_factor(hub_and_clique.as_view(), 0.0).unwrap();
+
+        for ord in [&ord_0, &ord_10, &ord_15, &ord_inf] {
+            assert_valid_permutation(ord, n);
+            let exact_lnz = n + strict_lnz_for_order(
+                n,
+                hub_and_clique.col_ptr(),
+                hub_and_clique.row_idx(),
+                ord.perm(),
+            )
+            .unwrap();
+            assert_eq!(ord.estimated_lnz(), exact_lnz);
+        }
+        assert_eq!(ord_10, amd_order_csc(hub_and_clique.as_view()).unwrap());
+        assert_eq!(ord_10.perm()[n - 1], 0);
+        assert!(ord_15.inv_perm()[0] <= 125);
+        assert_eq!(ord_15, ord_inf);
+        assert_ne!(ord_10, ord_15);
+
+        // 4. Fail-closed validation on NaN and negative dense_factor (including 0x0 and non-empty).
+        for mat in [&empty_csc, &hub_and_clique] {
+            let dim = mat.nrows();
+            assert!(matches!(
+                amd_order_with_dense_factor(dim, mat.col_ptr(), mat.row_idx(), f64::NAN),
+                Err(Error::NonFiniteInput { name, index: 0 }) if name == "dense_factor"
+            ));
+            assert!(matches!(
+                amd_order_csc_with_dense_factor(mat.as_view(), f64::NAN),
+                Err(Error::NonFiniteInput { name, index: 0 }) if name == "dense_factor"
+            ));
+            for neg in [-1.0, -1e-300, -f64::from_bits(1), f64::NEG_INFINITY] {
+                assert!(matches!(
+                    amd_order_with_dense_factor(dim, mat.col_ptr(), mat.row_idx(), neg),
+                    Err(Error::InvalidInput { .. })
+                ));
+                assert!(matches!(
+                    amd_order_csc_with_dense_factor(mat.as_view(), neg),
+                    Err(Error::InvalidInput { .. })
+                ));
+            }
+        }
     }
 }

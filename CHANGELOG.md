@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.1.3 — 2026-12-20
+
+### Core (`linearspan-core`)
+
+- Added fallible `AlignedVec::try_resize_with` and `AlignedVec::try_shrink_to_fit`
+  preserving alignment, strict provenance, and unwind safety (#16).
+- Made `MatRef::{try_as_col_major_slice, try_as_row_major_slice, try_strided_col_major,
+  try_strided_row_major}` and `CsrStorage::base_offset` `const fn`; added `MatRef::rows_iter` /
+  `cols_iter` (`RowIter`, `ColIter`), `CsrStorage::{is_empty, row_range, get,
+  to_dense_row_major_f64_into}`, and `validate_finite_slice_f32` /
+  `validate_finite_slice_f32_named` (#16).
+- Added streaming `L2NormAccumulator` (LAPACK `dlassq`-style scaled double-double sum of
+  squares with associative `merge`), total `inf_norm` and `l1_norm`, and fail-closed
+  `l2_diff_norm`, `linf_diff_norm`, `weighted_l2_norm`, `mat_max_abs`, and
+  `max_asymmetry` (#19, #17).
+- Hardened `Mat::zeros` / `zeros_row_major` dimension-overflow panics with explicit
+  checked multiplication and `# Panics` documentation; hid internal `MatMut` microkernel
+  slice helpers and `CsrBuffers` from public docs.
+
+### BLAS (`linearspan-blas`)
+
+- Added zero-allocation `compensated_dot` (4-lane Ogita–Rump–Oishi `Dot2` with exact
+  cancellation/overflow/subnormal replay) (#12).
+- Added blocked lower-triangular matrix products `trmm_lower_left_{into,in_place}`,
+  `trmm_lower_t_right_{into,in_place}`, `trmm_lower_lower_{into,in_place}`, and
+  `trmm_workspace_bytes`, strictly ignoring poisoned strict-upper entries (#13).
+- Added matrix-free symmetric `LowRankPlusDiag` (`alpha * B^T * B + diag(d)`) with
+  zero-allocation `matvec_into`, `matvec`, `quad_form_with_workspace`, and `quad_form`
+  (#14).
+- Added checked zero-allocation BLAS-1 helpers (`vec_add_{in_place,into}`,
+  `vec_sub_{in_place,into}`, `scale_into`, `hadamard_mul_into`, `argmax_abs`, `xpby`,
+  `weighted_dot`) and reverse-orientation blocked tile transposes
+  `transpose_tile_row_to_col[_widening]` (#17, #20).
+- Added checked matrix elementwise ops (`mat_add[_into]`, `mat_sub[_into]`,
+  `mat_axpy_in_place`, `mat_scal_in_place`), triangle mirroring
+  (`mirror_lower_to_upper_in_place`, `mirror_upper_to_lower_in_place`), `frobenius_inner`,
+  bitwise-symmetric `syr_into` / `syr2_into`, in-place `trmv_lower[_t]_in_place`, and
+  `compensated_gemv[_t]_into` (#20).
+
+### Dense solvers (`linearspan-dense`)
+
+- Added unpivoted blocked Householder QR (`UnpivotedQr`, `UnpivotedQrBuffer`) with
+  arbitrary column-range extraction `q_cols` / `q_cols_into` and orthogonal actions
+  `apply_q_left_in_place` / `apply_q_transpose_left_in_place` without materializing
+  full `Q` (#8).
+- Added caller-owned upper-triangular Givens QR primitives
+  `givens_qr_update_row_in_place`, `givens_qr_merge_in_place`, and
+  `scale_upper_col_pow2_in_place`, plus `GivensQrState::{augmented_factor, rhs_projection}`
+  (#9).
+- Added zero-allocation row-packed lower Cholesky and triangular solves
+  (`packed_lower_len`, `cholesky_packed_lower_in_place`, `trsv_packed_lower_in_place`,
+  `trsv_packed_lower_t_in_place`) (#10).
+- Added single-triangle solves on `EquilibratedCholesky` (`solve_lower*`,
+  `solve_upper_t*`) without materializing `L` (#11).
+- Added `SymEig::condition_number` (true symmetric 2-norm condition number matching
+  `ThinSvd::condition_number`), `WeightedMgsBasis::build_full_rank`, and relative-floor
+  PSD projection `SymEig::nearest_psd_with_rel_floor[_in_place]` (#14, #18).
+- Added dense SPD iterative refinement `Cholesky::solve_refined_into` and
+  `EquilibratedCholesky::solve_refined_into` (with `solve_refined_workspace_bytes`), plus
+  panel-streamed `Cholesky::row_quad_form_inv_into` (with
+  `row_quad_form_inv_workspace_bytes`) (#21).
+- Added $O(n^2)$ SPD symmetric Toeplitz and Levinson–Durbin solvers
+  `solve_symmetric_toeplitz[_into]`, `durbin_toeplitz_into`, and workspace sizing helpers
+  (#22).
+- Added `new()` constructors on `ColPivQrBuffer`, `ThinSvdBuffer`, and `SymEigBuffer`,
+  plus `ColPivQr::factor_equilibrated_with_par`.
+
+### Sparse solvers (`linearspan-sparse`)
+
+- Added `CscMat::from_symmetric_block_2x2_upper` for symmetric 2×2 block upper-triangle
+  CSC assembly (#14) and zero-copy `CscMat::into_parts` (#18).
+- Added configurable dense-vertex threshold AMD ordering
+  `amd_order_with_dense_factor` and `amd_order_csc_with_dense_factor` (#18).
+- Added matrix-free SPD conjugate gradients `solve_spd_cg_op_into`,
+  `solve_spd_cg_op_unpreconditioned_into`, and `pcg_op_workspace_bytes` (#23).
+
+### Facade, packaging & documentation
+
+- Re-exported all new v0.1.3 public items plus previously omitted `matrix_eq`, `spmv`,
+  `orthonormal_basis`, and `weighted_mgs_project` helpers at the `linearspan` crate root.
+- Configured `[package.metadata.docs.rs]` (`all-features = true` and per-crate KaTeX
+  `--html-in-header`), `homepage`, and explicit `readme` across all five publishable
+  crates.
+
 ## 0.1.2 — 2026-12-19
 
 - [GEMM and tensor products](https://github.com/EthanNOV56/LinearSpan/issues/3)

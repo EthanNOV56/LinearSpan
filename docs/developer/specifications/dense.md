@@ -17,7 +17,10 @@
   - `solve_lower(b)` / `solve_lower_mat(b)` ($L X = B$)
   - `solve_upper_t(b)` / `solve_upper_t_mat(b)` ($L^\top X = B$ — eliminates handwritten loops in `so-multivar` & `so-tsa`)
   - `inverse()` (bitwise-symmetrized), `log_det()` ($2 \sum \ln L_{ii}$), `lower_factor()`
-  - `EquilibratedCholesky::factor(a)` forms $C = D A D$ with powers of two. Only an explicit jitter policy may change the system to $C + \delta I$.
+  - `EquilibratedCholesky::factor(a)` forms $C = D A D$ with powers of two. Only an explicit jitter policy may change the system to $C + \delta I$. Single-triangle solves `solve_lower*` ($L X = B$ via $L_C X = D B$) and `solve_upper_t*` ($L^\top X = B$ via $L_C^\top Y = B, \, X = D Y$) operate directly on the equilibrated factor without materializing $L$, with zero-allocation `*_into` entry points and exact diagonal/wide scaling.
+  - Iterative refinement (`Cholesky::solve_refined_into`, `EquilibratedCholesky::solve_refined_into`, sized by `solve_refined_workspace_bytes`): refines an SPD solve against `original_a` (reading only the lower triangle $i \ge j$) using compensated/exact residual $r = b - A x$ for up to 4 monotonic steps with zero heap allocations and atomic error preservation.
+  - Panel-streamed inverse quadratic forms (`Cholesky::row_quad_form_inv_into`, sized by `row_quad_form_inv_workspace_bytes`): evaluates $\operatorname{diag}(A M^{-1} A^\top)_i = \|L^{-1} a_i\|_2^2$ across bounded row panels in $O(n)$ scratch space (independent of row count $m$) with zero heap allocations.
+  - Row-packed lower-triangular Cholesky and triangular solves (`packed_lower_len`, `cholesky_packed_lower_in_place`, `trsv_packed_lower_in_place`, `trsv_packed_lower_t_in_place`; LAPACK `dpptrf`/`dtpsv`) operate strictly in place with zero heap allocations on compact lower storage of length $n(n+1)/2$.
 - **Callers:** 14 `so-*` crates, `alfars-risk/src/spectral.rs` (SPD fast path), `alfars-book/src/erc.rs` (Spinu Newton), future `arborsum` linear leaves.
 
 ### 1.2 Partial-Pivoting LU (`lu.rs`) — $P A = L U$
@@ -43,16 +46,20 @@ a nonzero right-hand side whose whole solution rounds to zero returns
   - A single panel stores the reflectors needed for a vector solve. Build the compact-WY blocks on the first operation that needs them. Concurrent readers share the installed blocks. On buffer reuse, refresh these blocks from the new reflectors even if the numerical rank changes.
   - Attempts blocked BLAS-3 unpivoted QR (compact WY Householder) when $m \ge p$ and requires all $|R_{ii}|$ to be finite and $\min |R_{ii}| > \max(10^{-8}, 10 \tau_{\text{rel}}) \max |R_{ii}|$. At positive tolerance also check the [inverse row-norm bound](../architecture/numerics.md). If either test fails, run full column-pivoted QR ($A \Pi = Q R$) with column-norm downdating + exact recomputation on cancellation (Drmač–Bujanović guard).
   - Operations: `rank()`, `is_full_rank()`, `tolerance()`, `pivot_order()`, `independent_columns()`, `solve_ls` / `solve_ls_mat` (LINPACK `dqrdc2` / R `lm.fit` basic pivoted solution with dependent cols = `0.0`), `xtx_pinv` ($\Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ without forming $X^\top X$, a basic generalized inverse with dependent coordinates zeroed), `hat_diag` ($O(mr^2)$ via block Householder apply), `r_inv_transpose` ($R^{-\top}\Pi^\top$), `solve_xtx_inv_bilinear` (Neumaier-summed), `solve_x_xtx_inv_contrast`, `solve_x_xtx_inv_contrasts` (multi-RHS into `MatMut`).
-  - Optional power-of-two column equilibration (`factor_equilibrated`) eliminating 5× duplicated wrappers in `so-dev`.
+  - Optional power-of-two column equilibration (`factor_equilibrated`, `factor_equilibrated_with_par`) eliminating 5× duplicated wrappers in `statoxide`.
+- **Unpivoted Blocked Householder QR (`UnpivotedQr`, `UnpivotedQrBuffer`):**
+  - LAPACK `dgeqrf`/`dorgqr`/`dormqr` preserving input column order (no column pivoting) and full $m \times m$ orthogonal $Q$ action across tall, square, wide, and rank-deficient matrices with exact power-of-two per-column scaling.
+  - Operations: `factor`, `factor_with_par`, `factor_into`, `r_factor`, `r_diag_abs`, `q_cols`, `q_cols_into` (extracts any column slice `range: Range<usize>` without materializing full $m \times m$ $Q$), `q_cols_workspace_bytes`, `apply_q_left_in_place`, and `apply_q_transpose_left_in_place`.
 - **Small-Batch Zero-Alloc Householder QR (`SmallQr`):**
   - Dedicated zero-heap-allocation column-equilibrated Householder QR with strict fail-closed rank threshold (`|R[j,j]| <= tol * max_diag * sqrt(n)`) directly targeting `alfars-expr/src/numerics/qr.rs` ($10^5\text{--}10^6$ solves/panel) and `arborsum` linear leaves.
 - Both equilibrated QR solvers [project the original columns](../architecture/numerics.md#when-column-scaling-erases-an-equation) if a nonzero entry reaches the smallest normal number or below. The numerical rank and active columns still come from the scaled factor. A solve that cannot resolve an exponent or converge returns `Error::NumericalInstability`.
 - StatOxide rolling fits use `ColPivQr::factor_into` with an explicit tolerance on already scaled windows. Use `factor_equilibrated_into` for raw designs. Both accept `ColPivQrBuffer` and a separate workspace that can be used for the solve immediately.
-- **Thin Orthonormal Basis & Two-Pass Weighted MGS (`orthonormal_basis`, `weighted_mgs_project`):**
-  - Replaces `so-multivar/src/utils.rs::orthonormal_basis` (randomized PCA) and `alfars-expr/src/kernels/cs/neutralize.rs::FwlRowBasis` / `cs_neutralize_f64`.
-  - A zero observation weight removes that row's contribution to the inner product. Its fitted value is still evaluated. Use exponent-aware products when raw scaling could destroy a retained direction. Large multi-column bases reserve one mantissa and exponent per observation for extreme projections.
-- **Incremental Givens-QR Row Push (`GivensQrState`):**
-  - $O(p^2)$ in-place row update and two-stack $R$-merge replacing `so-reg/src/linear.rs` rolling/recursive OLS helpers.
+- **Thin Orthonormal Basis & Two-Pass Weighted MGS (`orthonormal_basis`, `WeightedMgsBasis`, `weighted_mgs_project`):**
+  - `WeightedMgsBasis::build` skips dependent/zero-norm columns; `WeightedMgsBasis::build_full_rank` shares the exact same ordinary/wide MGS2 factorization and fails closed with `Error::SingularMatrix` on the first zero-norm or numerically dependent column (including zero-weight degeneracy and `active < ncols`).
+  - A zero row weight removes that row's contribution to the inner product. Its fitted value is still evaluated. Use exponent-aware products when raw scaling could destroy a retained direction. Large multi-column bases reserve one mantissa and exponent per row for extreme projections.
+- **Incremental & Caller-Owned Upper-Triangular Givens QR (`GivensQrState`, `givens_qr_update_row_in_place`, `givens_qr_merge_in_place`, `scale_upper_col_pow2_in_place`):**
+  - Zero-allocation $O(k^2)$ upper-triangular row update, associative triangular merge (ignoring strict lower entries of inputs and zeroing strict lower entries of output), and exact power-of-two upper-column scaling with atomic overflow/subnormal-loss rollback on caller-owned `MatMut`/`MatRef` buffers.
+  - `GivensQrState` delegates to these primitives and exposes zero-copy `augmented_factor()` and `rhs_projection()` views.
 
 ### 1.4 Thin & Divide-and-Conquer SVD (`svd.rs`) — $A = U \Sigma V^\top$
 - **Extreme-scale equilibration.** Choose a common power of two with enough headroom for the largest entry while preserving every significand. A span covering both ends of binary64 can require a zero shift. Rescaled singular values must be finite. When a shared scale cannot protect the input and both projections, use [separate exponents](../architecture/numerics.md#how-a-nonzero-scale-can-still-lose-a-mode) for the projected components and round each output sum directly to binary64. On the shared path, recompute rows at risk of severe cancellation with an exact product sum.
@@ -92,8 +99,8 @@ a nonzero right-hand side whose whole solution rounds to zero returns
   - For [two-by-two inputs](../architecture/numerics.md#certifying-two-symmetric-eigenvalues), keep both triangles when averaging could hide a small mode or change rounding at zero or overflow.
 - `SymEig::factor_into` with `SymEigBuffer` reuses the tridiagonalization scratch and all divide-and-conquer merge vectors. The output and workspace have independent lifetimes. On failure neither this buffer nor the QR and SVD buffers expose partial results.
 - **Spectral utilities:**
-  - `nearest_psd(min_eig)` with fast $O(n^3/6)$ Gershgorin + Cholesky SPD certificate shortcut (replaces `alfars-risk/src/spectral.rs::project_psd_in_place`!),
-  - `sqrt_psd()` ($A^{1/2}$), `inv_sqrt_psd(tol)` ($A^{-1/2}$ / $(I - H_{gg})^{+1/2}$), `psd_pinv_with_rank(tol)`, `effective_rank()` (Roy–Vetterli entropy) and `participation_ratio()`.
+  - `nearest_psd(min_eig)` with fast $O(n^3/6)$ Gershgorin + Cholesky SPD certificate shortcut (replaces `alfars-risk/src/spectral.rs::project_psd_in_place`!), and relative-floor spectral projection `nearest_psd_with_rel_floor(a, abs_floor, rel_floor)` / `nearest_psd_with_rel_floor_in_place(a_mut, abs_floor, rel_floor, ws)` lifting modes to $\tau = \max(\text{abs\_floor},\, \text{rel\_floor} \cdot \max(\lambda_{\max}, 0))$ with exact bitwise symmetry and atomic error preservation,
+  - `sqrt_psd()` ($A^{1/2}$), `inv_sqrt_psd(tol)` ($A^{-1/2}$ / $(I - H_{gg})^{+1/2}$), `psd_pinv_with_rank(tol)`, `condition_number()` (true symmetric 2-norm $\kappa_2(A) = \max_i |\lambda_i| / \min_i |\lambda_i|$ via exact dyadic scaling, matching `ThinSvd::condition_number` on all symmetric matrices including indefinite invertible inputs, returning `f64::INFINITY` iff singular or ratio overflows), `effective_rank()` (Roy–Vetterli entropy), and `participation_ratio()`. `SymEigBuffer::new()` constructs an empty reusable buffer.
 - **Generalized Symmetric-Definite EVD (`GenSymEig::factor(a, b)` for $A v = \lambda B v$, $B \succ 0$):**
   - Use both triangles of each matrix and [combine averaging with equilibration](../architecture/numerics.md#averaging-before-a-generalized-eigensolve). If both symmetric parts are diagonal, check every pivot of $B$ and divide the corresponding entries once.
   - For difficult two-by-two problems, check the pivot and root rounding against the original entries. If the stored columns lose independence in the $B$ inner product, return `Error::NumericalInstability`.
@@ -115,6 +122,11 @@ a nonzero right-hand side whose whole solution rounds to zero returns
 - `solve_discrete_sylvester(a, b, c)` ($X - A X B = C$, norm-balanced Smith doubling with Kronecker LU fallback for $mn \le 512$)
 - `woodbury_update(a_inv, u, c_inv, v)` ($(A + U C V)^{-1}$)
 - **Callers:** `so-linalg/src/matrix_eq.rs`, `so-tsa/src/{statespace,arima,var}.rs`, `so-dist/src/multivariate.rs`, `so-py/src/linalg.rs`.
+
+### 1.8 SPD Symmetric Toeplitz & Levinson–Durbin Solvers (`toeplitz.rs`)
+- `solve_symmetric_toeplitz` / `solve_symmetric_toeplitz_into` (sized by `symmetric_toeplitz_workspace_bytes`) solve $T x = b$ for symmetric positive definite Toeplitz matrices $T_{ij} = \text{first\_col}[|i - j|]$ in $O(n^2)$ time and $O(n)$ scratch space.
+- `durbin_toeplitz_into` (sized by `durbin_toeplitz_workspace_bytes`) solves $T_p x = [r_1, \dots, r_p]^\top$ in $O(p^2)$ time, optionally writes the $p$ reflection scalars $k_1, \dots, k_p$, and returns the positive Schur complement residual $e_p = r_0 \prod_{m=1}^p (1 - k_m^2)$.
+- Both routines use exact power-of-two scaling, compensated reflection/Levinson inner products, full leading-order SPD certification (`Error::NotPositiveDefinite`), atomic output preservation on error, and strictly zero heap allocations on pre-sized `Workspace`.
 
 ---
 

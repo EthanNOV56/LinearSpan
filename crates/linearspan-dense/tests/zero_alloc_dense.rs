@@ -12,8 +12,12 @@ use linearspan_blas::gemm;
 use linearspan_core::{Col, Mat, Par, Workspace};
 use linearspan_dense::{
     Cholesky, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu,
-    SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, WeightedMgsBasis, khatri_rao_into,
-    kronecker_into, solve_discrete_lyapunov_into,
+    SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer,
+    WeightedMgsBasis, cholesky_packed_lower_in_place, durbin_toeplitz_into,
+    durbin_toeplitz_workspace_bytes, givens_qr_merge_in_place, givens_qr_update_row_in_place,
+    khatri_rao_into, kronecker_into, packed_lower_len, scale_upper_col_pow2_in_place,
+    solve_discrete_lyapunov_into, solve_symmetric_toeplitz_into,
+    symmetric_toeplitz_workspace_bytes, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
 };
 
 struct CountingAllocator;
@@ -404,11 +408,69 @@ fn main() {
     .unwrap();
     let mut mgs_y: Vec<f64> = qr_b.as_slice().to_vec();
 
-    // 5. GivensQrState push_row + merge_in_place + solve_ls_into.
+    // 5. GivensQrState push_row + merge_in_place + solve_ls_into, plus caller-owned
+    //    upper-triangular Givens primitives and pow2 column scaling.
     let mut givens_a = GivensQrState::new(p_qr).unwrap();
     let mut givens_b = GivensQrState::new(p_qr).unwrap();
     let mut givens_row = vec![0.0_f64; p_qr];
     let mut givens_sol = Col::<f64>::zeros(p_qr);
+    let tri_k = 8;
+    let mut tri_r_a = Mat::zeros(tri_k, tri_k);
+    let mut tri_r_b = Mat::zeros(tri_k, tri_k);
+    let tri_row: Vec<f64> = (0..tri_k).map(|j| ((j + 1) as f64) * 0.5).collect();
+    let mut tri_scratch = vec![0.0_f64; tri_k];
+
+    // 5b. UnpivotedQr factor_into + pre-sized Workspace q_cols_into / apply_q_*_in_place.
+    let uqr_a = Mat::from_fn(42, 18, |i, j| {
+        if i == j {
+            3.0
+        } else {
+            (((i * 19 + j * 7 + 5) % 29) as f64 - 14.0) * 0.05
+        }
+    });
+    let mut uqr_buf = UnpivotedQrBuffer::new();
+    let mut uqr_ws = Workspace::new();
+    let uqr_owned = UnpivotedQr::factor(uqr_a.as_ref()).unwrap();
+    let mut uqr_q_slice = Mat::zeros(42, 10);
+    let mut uqr_rhs = Mat::from_fn(42, 6, |i, j| ((i + 3 * j + 1) as f64) * 0.125);
+    let mut uqr_q_ws =
+        Workspace::with_capacity_bytes(uqr_owned.q_cols_workspace_bytes(10).unwrap()).unwrap();
+    let uqr_q_cap = uqr_q_ws.capacity_bytes();
+    {
+        let before = snapshot();
+        uqr_owned
+            .q_cols_into(4..14, uqr_q_slice.as_mut(), &mut uqr_q_ws)
+            .unwrap();
+        uqr_owned
+            .apply_q_left_in_place(uqr_rhs.as_mut(), &mut uqr_q_ws)
+            .unwrap();
+        uqr_owned
+            .apply_q_transpose_left_in_place(uqr_rhs.as_mut(), &mut uqr_q_ws)
+            .unwrap();
+        assert_eq!(
+            snapshot(),
+            before,
+            "first-call UnpivotedQr q_cols_into / apply_q_* allocated"
+        );
+        assert_eq!(uqr_q_ws.capacity_bytes(), uqr_q_cap);
+    }
+
+    // 5c. Row-packed lower Cholesky and packed triangular solves.
+    let packed_n = 16;
+    let packed_len = packed_lower_len(packed_n).unwrap();
+    let mut packed_src = vec![0.0_f64; packed_len];
+    for i in 0..packed_n {
+        let row_off = i * (i + 1) / 2;
+        for j in 0..=i {
+            packed_src[row_off + j] = if i == j {
+                6.0
+            } else {
+                (((i * 7 + j * 13 + 1) % 17) as f64 - 8.0) * 0.04
+            };
+        }
+    }
+    let mut packed_work = packed_src.clone();
+    let mut packed_rhs: Vec<f64> = (0..packed_n).map(|i| (i as f64 + 1.0) * 0.25).collect();
 
     // 6. Kronecker, Khatri-Rao, and discrete Lyapunov.
     let k_a = Mat::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0], 2, 2).unwrap();
@@ -511,8 +573,32 @@ fn main() {
             .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
             .unwrap();
         acc += sol_blk[2];
+        eq_chol
+            .solve_lower_into(rhs_blk.as_ref(), sol_blk.as_mut())
+            .unwrap();
+        acc += sol_blk[3];
+        eq_chol
+            .solve_upper_t_into(rhs_blk.as_ref(), sol_blk.as_mut())
+            .unwrap();
+        acc += sol_blk[4];
+        eq_chol
+            .solve_lower_mat_into(rhs_mat_blk.as_ref(), sol_mat_blk.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += sol_mat_blk[(0, 1)];
+        eq_chol
+            .solve_upper_t_mat_into(rhs_mat_blk.as_ref(), sol_mat_blk.as_mut(), Par::Seq, ws)
+            .unwrap();
+        acc += sol_mat_blk[(0, 2)];
         big_chol
             .solve_into(big_rhs.as_ref(), big_out.as_mut())
+            .unwrap();
+        assert_eq!(big_out[128], big_rhs[128]);
+        big_chol
+            .solve_lower_into(big_rhs.as_ref(), big_out.as_mut())
+            .unwrap();
+        assert_eq!(big_out[128], big_rhs[128]);
+        big_chol
+            .solve_upper_t_into(big_rhs.as_ref(), big_out.as_mut())
             .unwrap();
         assert_eq!(big_out[128], big_rhs[128]);
         big_lu
@@ -633,6 +719,36 @@ fn main() {
         givens_a.solve_ls_into(1e-12, givens_sol.as_mut()).unwrap();
         acc += givens_sol[0];
 
+        // Caller-owned upper-triangular Givens update, merge, and pow2 column scaling.
+        tri_r_a.as_mut().fill(0.0);
+        tri_r_b.as_mut().fill(0.0);
+        givens_qr_update_row_in_place(tri_r_a.as_mut(), &tri_row, &mut tri_scratch).unwrap();
+        givens_qr_update_row_in_place(tri_r_b.as_mut(), &tri_row, &mut tri_scratch).unwrap();
+        scale_upper_col_pow2_in_place(tri_r_b.as_mut(), 0, 1).unwrap();
+        givens_qr_merge_in_place(tri_r_a.as_mut(), tri_r_b.as_ref(), &mut tri_scratch).unwrap();
+        acc += tri_r_a[(0, 0)];
+
+        // UnpivotedQr factor_into + q_cols_into + apply_q_left_in_place + apply_q_transpose_left_in_place.
+        let uqr =
+            UnpivotedQr::factor_into(uqr_a.as_ref(), Par::Seq, &mut uqr_buf, &mut uqr_ws).unwrap();
+        uqr.q_cols_into(4..14, uqr_q_slice.as_mut(), &mut uqr_q_ws)
+            .unwrap();
+        uqr.apply_q_left_in_place(uqr_rhs.as_mut(), &mut uqr_q_ws)
+            .unwrap();
+        uqr.apply_q_transpose_left_in_place(uqr_rhs.as_mut(), &mut uqr_q_ws)
+            .unwrap();
+        acc += uqr_q_slice[(0, 0)] + uqr_rhs[(0, 0)];
+
+        // Row-packed lower Cholesky + packed triangular solves.
+        packed_work.copy_from_slice(&packed_src);
+        cholesky_packed_lower_in_place(packed_n, &mut packed_work).unwrap();
+        for (i, slot) in packed_rhs.iter_mut().enumerate() {
+            *slot = (i as f64 + 1.0) * 0.25;
+        }
+        trsv_packed_lower_in_place(packed_n, &packed_work, &mut packed_rhs).unwrap();
+        trsv_packed_lower_t_in_place(packed_n, &packed_work, &mut packed_rhs).unwrap();
+        acc += packed_rhs[0];
+
         // Kronecker, Khatri-Rao, and zero-alloc Smith doubling Lyapunov.
         kronecker_into(k_a.as_ref(), k_b.as_ref(), kron_out.as_mut()).unwrap();
         khatri_rao_into(k_a.as_ref(), k_b.as_ref(), kr_out.as_mut()).unwrap();
@@ -727,6 +843,120 @@ fn main() {
         "warmed dense hot loop performed unexpected deallocations"
     );
     assert_eq!(after.bytes - before.bytes, 0);
+
+    // Batch 2 dedicated zero-alloc checks with isolated workspaces (no shared scratch hiding).
+    {
+        // 1. SymEig::nearest_psd_with_rel_floor_in_place (both rel_floor == 0 and rel_floor > 0).
+        let psd_n = 12;
+        let psd_src = Mat::from_fn(psd_n, psd_n, |i, j| {
+            if i == j {
+                if i == 0 {
+                    10.0
+                } else if i == 1 {
+                    -0.5
+                } else {
+                    1e-4
+                }
+            } else {
+                0.02 * ((i + j) % 5) as f64
+            }
+        });
+        let mut psd_work = psd_src.clone();
+        let mut psd_ws = Workspace::new();
+        SymEig::nearest_psd_with_rel_floor_in_place(psd_work.as_mut(), 1e-6, 0.05, &mut psd_ws)
+            .unwrap();
+        let psd_cap = psd_ws.capacity_bytes();
+
+        // 2. Cholesky & EquilibratedCholesky solve_refined_into + Cholesky::row_quad_form_inv_into.
+        let cn = 16;
+        let chol_a = Mat::from_fn(cn, cn, |i, j| {
+            if i == j {
+                6.0 + (i % 4) as f64 * 0.25
+            } else {
+                0.05 / (1.0 + i.abs_diff(j) as f64)
+            }
+        });
+        let chol = Cholesky::factor(chol_a.as_ref()).unwrap();
+        let eq_chol = EquilibratedCholesky::factor(chol_a.as_ref()).unwrap();
+        let chol_b = Col::from_fn(cn, |i| (i as f64 + 1.0) * 0.3 - 1.5);
+        let mut chol_x = Col::zeros(cn);
+        let mut ref_ws =
+            Workspace::with_capacity_bytes(chol.solve_refined_workspace_bytes().unwrap()).unwrap();
+        let mut eq_ref_ws =
+            Workspace::with_capacity_bytes(eq_chol.solve_refined_workspace_bytes().unwrap())
+                .unwrap();
+        let ref_cap = ref_ws.capacity_bytes();
+        let eq_ref_cap = eq_ref_ws.capacity_bytes();
+
+        let qf_rows = 130;
+        let qf_a = Mat::from_fn_row_major(qf_rows, cn, |i, j| ((i + j * 3) % 17) as f64 * 0.05);
+        let mut qf_out = vec![0.0_f64; qf_rows];
+        let mut qf_ws =
+            Workspace::with_capacity_bytes(chol.row_quad_form_inv_workspace_bytes().unwrap())
+                .unwrap();
+        let qf_cap = qf_ws.capacity_bytes();
+
+        // 3. SPD symmetric Toeplitz & Levinson-Durbin solvers.
+        let tp = 24;
+        let first_col: Vec<f64> = (0..=tp).map(|k| 0.7_f64.powi(k as i32)).collect();
+        let t_rhs: Vec<f64> = (0..tp).map(|i| (i as f64 + 1.0) * 0.1 - 0.5).collect();
+        let mut t_sol = vec![0.0_f64; tp];
+        let mut t_refl = vec![0.0_f64; tp];
+        let mut toep_ws =
+            Workspace::with_capacity_bytes(symmetric_toeplitz_workspace_bytes(tp).unwrap())
+                .unwrap();
+        let mut durb_ws =
+            Workspace::with_capacity_bytes(durbin_toeplitz_workspace_bytes(tp).unwrap()).unwrap();
+        let toep_cap = toep_ws.capacity_bytes();
+        let durb_cap = durb_ws.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            psd_work.as_mut().copy_from(psd_src.as_ref()).unwrap();
+            SymEig::nearest_psd_with_rel_floor_in_place(psd_work.as_mut(), 1e-6, 0.0, &mut psd_ws)
+                .unwrap();
+            psd_work.as_mut().copy_from(psd_src.as_ref()).unwrap();
+            SymEig::nearest_psd_with_rel_floor_in_place(psd_work.as_mut(), 1e-6, 0.05, &mut psd_ws)
+                .unwrap();
+
+            chol.solve_refined_into(
+                chol_a.as_ref(),
+                chol_b.as_ref(),
+                chol_x.as_mut(),
+                &mut ref_ws,
+            )
+            .unwrap();
+            eq_chol
+                .solve_refined_into(
+                    chol_a.as_ref(),
+                    chol_b.as_ref(),
+                    chol_x.as_mut(),
+                    &mut eq_ref_ws,
+                )
+                .unwrap();
+            chol.row_quad_form_inv_into(qf_a.as_ref(), &mut qf_out, &mut qf_ws)
+                .unwrap();
+
+            solve_symmetric_toeplitz_into(&first_col[..tp], &t_rhs, &mut t_sol, &mut toep_ws)
+                .unwrap();
+            let e_some =
+                durbin_toeplitz_into(&first_col, &mut t_sol, Some(&mut t_refl), &mut durb_ws)
+                    .unwrap();
+            let e_none = durbin_toeplitz_into(&first_col, &mut t_sol, None, &mut durb_ws).unwrap();
+            assert!(e_some > 0.0 && e_some.to_bits() == e_none.to_bits());
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "Batch 2 dense routines performed unexpected heap allocations"
+        );
+        assert_eq!(psd_ws.capacity_bytes(), psd_cap);
+        assert_eq!(ref_ws.capacity_bytes(), ref_cap);
+        assert_eq!(eq_ref_ws.capacity_bytes(), eq_ref_cap);
+        assert_eq!(qf_ws.capacity_bytes(), qf_cap);
+        assert_eq!(toep_ws.capacity_bytes(), toep_cap);
+        assert_eq!(durb_ws.capacity_bytes(), durb_cap);
+    }
 
     #[cfg(feature = "rayon")]
     {

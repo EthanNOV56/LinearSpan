@@ -22,8 +22,8 @@ mod sealed {
 /// initialized value and no destructor (`Drop`) glue exists.
 ///
 /// Enables safe zero-page allocation via [`AlignedVec::try_zeroed`] and fast `memset` clearing
-/// via [`AlignedVec::zero_fill`], while allowing downstream crates (such as `arborsum-core`
-/// histogram bins and cache-aligned POD wrappers) to opt in via `unsafe impl Zeroable`.
+/// via [`AlignedVec::zero_fill`], while allowing downstream crates (such as histogram bins and
+/// cache-aligned POD wrappers) to opt in via `unsafe impl Zeroable`.
 ///
 /// # Safety
 ///
@@ -386,15 +386,16 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
 
     fn realloc_to_layout(&mut self, new_cap: usize, new_layout: Layout) -> Result<()> {
         let raw = if self.cap == 0 {
-            // SAFETY: `new_layout.size() > 0` because `new_cap >= required > self.cap == 0`
-            // and valid ZSTs never enter `realloc_to_layout` (`self.cap == usize::MAX`).
+            // SAFETY: `new_layout.size() > 0` because callers only enter with `new_cap > 0` and
+            // non-ZST `T` (valid ZSTs keep `self.cap == usize::MAX`).
             unsafe { std::alloc::alloc(new_layout) }
         } else {
             let old_layout = Self::array_layout(self.cap)?;
             let old_ptr = self.ptr.as_ptr().cast::<u8>();
             // SAFETY: `old_ptr` was allocated with `std::alloc` using `old_layout` (which shares
-            // alignment `ALIGN` with `new_layout`), and `new_layout.size() > 0` does not exceed
-            // `isize::MAX` when rounded up to `ALIGN`.
+            // alignment `ALIGN` with `new_layout`), and `new_layout` was validated by
+            // `Self::array_layout` with `new_cap > 0` and `size_of::<T>() > 0`, so
+            // `new_layout.size() > 0` and rounding up to `ALIGN` does not exceed `isize::MAX`.
             unsafe { std::alloc::realloc(old_ptr, old_layout, new_layout.size()) }
         };
         let ptr = NonNull::new(raw.cast::<T>()).ok_or(Error::AllocationFailed {
@@ -451,7 +452,7 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
 
     /// Removes and returns the last element, or returns `None` if empty.
     ///
-    /// ArborSum's `arborsum-core` arena can reuse the allocation after a pop.
+    /// Capacity and alignment are retained so callers can reuse the allocation after a pop.
     /// The caller takes ownership of the returned value, including its destructor.
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
@@ -536,8 +537,7 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
     /// Resizes to `new_len`, preserving the prefix and filling new slots with `value`.
     ///
     /// Growth clones `value` for all but the last new slot, then moves it into that
-    /// slot. Shrinking drops excess elements and retains the buffer. See the aligned
-    /// lookup table contract in `docs/developer/specifications/core.md`.
+    /// slot. Shrinking drops excess elements and retains capacity and alignment.
     ///
     /// ```
     /// use linearspan_core::AlignedVec;
@@ -578,6 +578,109 @@ impl<T, const ALIGN: usize> AlignedVec<T, ALIGN> {
             unsafe { self.push_unchecked(item) };
         }
         Ok(())
+    }
+
+    /// Resizes to `new_len`, preserving the prefix and filling new slots by calling `f`.
+    ///
+    /// When growing, `f` is invoked in index order once for each newly appended slot after
+    /// reserving capacity up front. When shrinking or keeping the same length, `f` is never
+    /// called; excess elements are dropped in place while capacity and alignment are retained.
+    ///
+    /// ```
+    /// use linearspan_core::AlignedVec;
+    ///
+    /// let mut seq = AlignedVec::<usize, 64>::try_with_capacity(4)?;
+    /// seq.try_push(10)?;
+    /// let mut next = 20_usize;
+    /// seq.try_resize_with(4, || {
+    ///     let out = next;
+    ///     next += 10;
+    ///     out
+    /// })?;
+    /// assert_eq!(seq.as_slice(), &[10, 20, 30, 40]);
+    /// # Ok::<(), linearspan_core::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] for invalid alignment or [`Error::AllocationFailed`]
+    /// if the buffer size overflows or allocation fails. Either error leaves the vector
+    /// unchanged without calling `f`.
+    ///
+    /// # Panics
+    ///
+    /// If `f` panics after producing `k` elements, `self.len()` reflects the `old_len + k`
+    /// initialized elements so unwinding drops every initialized element without touching
+    /// uninitialized capacity.
+    pub fn try_resize_with<F: FnMut() -> T>(&mut self, new_len: usize, mut f: F) -> Result<()> {
+        if new_len <= self.len {
+            Self::validate_align()?;
+            self.truncate(new_len);
+            return Ok(());
+        }
+
+        let additional = new_len - self.len;
+        self.try_reserve(additional)?;
+        for _ in 0..additional {
+            let item = f();
+            // SAFETY: `try_reserve(additional)` validated `ALIGN` and reserved all `additional`
+            // slots. Evaluating `f()` before `push_unchecked` ensures `self.len` always equals
+            // the initialized prefix if `f()` unwinds, and `self.len < self.cap` holds at each
+            // write.
+            unsafe { self.push_unchecked(item) };
+        }
+        Ok(())
+    }
+
+    /// Shrinks allocated capacity to match `self.len()` while preserving `ALIGN` alignment.
+    ///
+    /// If `self.is_empty()` on a non-zero-sized element type with spare capacity, the backing
+    /// buffer is deallocated and `self.capacity()` becomes `0` with a dangling `ALIGN`-aligned
+    /// pointer. Zero-sized element types and already-tight buffers (`capacity == len`) succeed
+    /// without touching the allocator.
+    ///
+    /// ```
+    /// use linearspan_core::AlignedVec;
+    ///
+    /// let mut buf = AlignedVec::<f64, 128>::try_with_capacity(32)?;
+    /// buf.try_resize(4, 1.5)?;
+    /// buf.try_shrink_to_fit()?;
+    /// assert_eq!(buf.capacity(), 4);
+    /// assert_eq!(buf.as_ptr() as usize % 128, 0);
+    ///
+    /// buf.clear();
+    /// buf.try_shrink_to_fit()?;
+    /// assert_eq!(buf.capacity(), 0);
+    /// assert_eq!(buf.as_ptr() as usize % 128, 0);
+    /// # Ok::<(), linearspan_core::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] for invalid alignment or [`Error::AllocationFailed`]
+    /// if the allocator fails to shrink a non-empty buffer, leaving the existing buffer,
+    /// capacity, alignment, and elements intact.
+    pub fn try_shrink_to_fit(&mut self) -> Result<()> {
+        Self::validate_align()?;
+        if core::mem::size_of::<T>() == 0 || self.cap <= self.len {
+            return Ok(());
+        }
+        if self.len == 0 {
+            let old_layout = Self::array_layout(self.cap)?;
+            let old_ptr = self.ptr.as_ptr().cast::<u8>();
+            self.ptr = Self::dangling();
+            self.cap = 0;
+            // SAFETY: `size_of::<T>() > 0` and `self.cap > 0` guarantee `old_ptr` owns a live
+            // `std::alloc` buffer allocated with `old_layout`, and `self.len == 0` guarantees
+            // no initialized elements remain. Resetting `self.ptr` and `self.cap` first prevents
+            // double-free.
+            unsafe {
+                std::alloc::dealloc(old_ptr, old_layout);
+            }
+            return Ok(());
+        }
+        let new_layout = Self::array_layout(self.len)?;
+        self.realloc_to_layout(self.len, new_layout)
     }
 
     /// Shortens the vector to `new_len` elements, dropping excess elements in place while
@@ -1193,5 +1296,341 @@ mod tests {
         }));
         assert!(drop_res.is_err());
         assert_eq!(drop_count.get(), 2);
+    }
+
+    #[test]
+    fn resize_with_grows_shrinks_noops_and_handles_zst_and_custom_alignments() {
+        #[derive(Debug)]
+        struct NonCloneTracked<'a> {
+            value: usize,
+            drops: &'a Cell<usize>,
+        }
+
+        impl Drop for NonCloneTracked<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let drops = Cell::new(0);
+        let calls = Cell::new(0);
+        {
+            // Grow from empty with 128B alignment on a non-Clone Drop type.
+            let mut v = AlignedVec::<NonCloneTracked<'_>, 128>::new();
+            v.try_resize_with(3, || {
+                let c = calls.get();
+                calls.set(c + 1);
+                NonCloneTracked {
+                    value: 10 + c,
+                    drops: &drops,
+                }
+            })
+            .unwrap();
+            assert_eq!(v.len(), 3);
+            assert_eq!(calls.get(), 3);
+            assert_eq!(v.as_ptr().addr() % 128, 0);
+            assert_eq!(
+                [v[0].value, v[1].value, v[2].value],
+                [10_usize, 11_usize, 12_usize]
+            );
+
+            // Grow from non-empty forcing reallocation while preserving prefix & 128B alignment.
+            v.try_resize_with(9, || {
+                let c = calls.get();
+                calls.set(c + 1);
+                NonCloneTracked {
+                    value: 100 + c,
+                    drops: &drops,
+                }
+            })
+            .unwrap();
+            assert_eq!(v.len(), 9);
+            assert_eq!(calls.get(), 9);
+            assert_eq!(v.as_ptr().addr() % 128, 0);
+            assert_eq!(v[0].value, 10);
+            assert_eq!(v[2].value, 12);
+            assert_eq!(v[3].value, 103);
+            assert_eq!(v[8].value, 108);
+            assert_eq!(drops.get(), 0);
+
+            // Same-length resize is a no-op and never invokes `f`.
+            let cap_before = v.capacity();
+            v.try_resize_with(9, || {
+                calls.set(calls.get() + 1);
+                NonCloneTracked {
+                    value: 999,
+                    drops: &drops,
+                }
+            })
+            .unwrap();
+            assert_eq!(calls.get(), 9);
+            assert_eq!(v.capacity(), cap_before);
+            assert_eq!(drops.get(), 0);
+
+            // Shrinking drops exact removed elements, retains capacity, and never invokes `f`.
+            v.try_resize_with(4, || {
+                calls.set(calls.get() + 1);
+                NonCloneTracked {
+                    value: 999,
+                    drops: &drops,
+                }
+            })
+            .unwrap();
+            assert_eq!(calls.get(), 9);
+            assert_eq!(v.len(), 4);
+            assert_eq!(v.capacity(), cap_before);
+            assert_eq!(v.as_ptr().addr() % 128, 0);
+            assert_eq!(drops.get(), 5);
+            assert_eq!(
+                [v[0].value, v[1].value, v[2].value, v[3].value],
+                [10, 11, 12, 103]
+            );
+        }
+        // Remaining 4 elements dropped cleanly when `v` goes out of scope.
+        assert_eq!(drops.get(), 9);
+
+        // Over-aligned droppable ZST under 64B alignment.
+        std::thread_local! {
+            static RESIZE_ZST_DROPS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[repr(align(64))]
+        #[derive(Debug)]
+        struct AlignedZst;
+
+        impl Drop for AlignedZst {
+            fn drop(&mut self) {
+                RESIZE_ZST_DROPS.with(|d| d.set(d.get() + 1));
+            }
+        }
+
+        assert_eq!(core::mem::size_of::<AlignedZst>(), 0);
+        assert_eq!(core::mem::align_of::<AlignedZst>(), 64);
+        RESIZE_ZST_DROPS.with(|d| d.set(0));
+        let zst_calls = Cell::new(0);
+        {
+            let mut z = AlignedVec::<AlignedZst, 64>::new();
+            z.try_resize_with(5, || {
+                zst_calls.set(zst_calls.get() + 1);
+                AlignedZst
+            })
+            .unwrap();
+            assert_eq!(z.len(), 5);
+            assert_eq!(z.capacity(), usize::MAX);
+            assert_eq!(z.as_ptr().addr() % 64, 0);
+            assert_eq!(zst_calls.get(), 5);
+            assert_eq!(RESIZE_ZST_DROPS.with(Cell::get), 0);
+
+            z.try_resize_with(2, || {
+                zst_calls.set(zst_calls.get() + 1);
+                AlignedZst
+            })
+            .unwrap();
+            assert_eq!(z.len(), 2);
+            assert_eq!(zst_calls.get(), 5);
+            assert_eq!(RESIZE_ZST_DROPS.with(Cell::get), 3);
+        }
+        assert_eq!(RESIZE_ZST_DROPS.with(Cell::get), 5);
+    }
+
+    #[test]
+    fn resize_with_unwind_and_overflow_preserve_initialized_prefix_with_zero_leaks() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        #[derive(Debug)]
+        struct Tracked<'a> {
+            id: usize,
+            drops: &'a Cell<usize>,
+        }
+
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let drops = Cell::new(0);
+        {
+            let mut v = AlignedVec::<Tracked<'_>, 64>::try_with_capacity(2).unwrap();
+            v.try_push(Tracked {
+                id: 0,
+                drops: &drops,
+            })
+            .unwrap();
+            v.try_push(Tracked {
+                id: 1,
+                drops: &drops,
+            })
+            .unwrap();
+
+            // Overflow `usize::MAX` fails closed before invoking `f` and preserves prefix & buffer.
+            let mut overflow_called = false;
+            let (orig_ptr, orig_cap) = (v.as_ptr(), v.capacity());
+            assert!(matches!(
+                v.try_resize_with(usize::MAX, || {
+                    overflow_called = true;
+                    Tracked {
+                        id: 99,
+                        drops: &drops,
+                    }
+                }),
+                Err(Error::AllocationFailed { align: 64, .. })
+            ));
+            assert!(!overflow_called);
+            assert_eq!((v.as_ptr(), v.capacity()), (orig_ptr, orig_cap));
+            assert_eq!(v.len(), 2);
+
+            // Panic on the 4th generated element (k = 3, after appending ids 2, 3, 4).
+            let mut step = 0_usize;
+            let unwind_res = catch_unwind(AssertUnwindSafe(|| {
+                v.try_resize_with(8, || {
+                    let cur = step;
+                    step += 1;
+                    assert!(cur < 3, "simulated panic in resize_with closure at step 3");
+                    Tracked {
+                        id: 2 + cur,
+                        drops: &drops,
+                    }
+                })
+            }));
+            assert!(unwind_res.is_err());
+            assert_eq!(v.len(), 5);
+            assert!(v.capacity() >= 8);
+            assert_eq!(v.as_ptr().addr() % 64, 0);
+            assert_eq!(
+                [v[0].id, v[1].id, v[2].id, v[3].id, v[4].id],
+                [0, 1, 2, 3, 4]
+            );
+            assert_eq!(drops.get(), 0);
+        }
+        // Exactly the 5 initialized elements (2 original + 3 appended before unwind) are dropped.
+        assert_eq!(drops.get(), 5);
+
+        // Invalid alignment rejects all lengths without calling `f`.
+        let mut bad_align = AlignedVec::<f64, 4>::new();
+        let mut bad_called = false;
+        for target_len in [0, 2] {
+            assert!(matches!(
+                bad_align.try_resize_with(target_len, || {
+                    bad_called = true;
+                    1.0
+                }),
+                Err(Error::InvalidInput { .. })
+            ));
+        }
+        assert!(!bad_called);
+    }
+
+    #[test]
+    fn shrink_to_fit_handles_middle_zero_tight_zst_and_drop_elements() {
+        #[derive(Debug)]
+        struct BoxedItem<'a> {
+            payload: String,
+            drops: &'a Cell<usize>,
+        }
+
+        impl Drop for BoxedItem<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        // Empty cold vector is a no-op preserving alignment.
+        let mut empty = AlignedVec::<f64, 128>::new();
+        empty.try_shrink_to_fit().unwrap();
+        assert_eq!(empty.capacity(), 0);
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.as_ptr().addr() % 128, 0);
+
+        // Invalid alignment fails closed.
+        let mut bad = AlignedVec::<f64, 3>::new();
+        assert!(matches!(
+            bad.try_shrink_to_fit(),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        // ZST vector keeps `usize::MAX` capacity and alignment untouched.
+        std::thread_local! {
+            static SHRINK_ZST_DROPS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[repr(align(64))]
+        #[derive(Debug)]
+        struct ZstItem;
+
+        impl Drop for ZstItem {
+            fn drop(&mut self) {
+                SHRINK_ZST_DROPS.with(|d| d.set(d.get() + 1));
+            }
+        }
+
+        assert_eq!(core::mem::size_of::<ZstItem>(), 0);
+        assert_eq!(core::mem::align_of::<ZstItem>(), 64);
+        SHRINK_ZST_DROPS.with(|d| d.set(0));
+        {
+            let mut zv = AlignedVec::<ZstItem, 64>::new();
+            zv.try_resize_with(3, || ZstItem).unwrap();
+            zv.try_shrink_to_fit().unwrap();
+            assert_eq!(zv.len(), 3);
+            assert_eq!(zv.capacity(), usize::MAX);
+            assert_eq!(zv.as_ptr().addr() % 64, 0);
+            assert_eq!(SHRINK_ZST_DROPS.with(Cell::get), 0);
+        }
+        assert_eq!(SHRINK_ZST_DROPS.with(Cell::get), 3);
+
+        // Non-Copy Drop elements: shrink to middle length, tight no-op, shrink to 0, then reuse.
+        let drops = Cell::new(0);
+        {
+            let mut v = AlignedVec::<BoxedItem<'_>, 128>::try_with_capacity(16).unwrap();
+            for i in 0..10_usize {
+                v.try_push(BoxedItem {
+                    payload: format!("elem-{i}"),
+                    drops: &drops,
+                })
+                .unwrap();
+            }
+            v.truncate(4);
+            assert_eq!(drops.get(), 6);
+            assert_eq!(v.capacity(), 16);
+
+            // Shrink to middle length (`4 < 16`) preserves elements and 128B alignment.
+            v.try_shrink_to_fit().unwrap();
+            assert_eq!(v.len(), 4);
+            assert_eq!(v.capacity(), 4);
+            assert_eq!(v.as_ptr().addr() % 128, 0);
+            assert_eq!(drops.get(), 6);
+            for (i, item) in v.iter().enumerate() {
+                assert_eq!(item.payload, format!("elem-{i}"));
+            }
+
+            // Already-tight (`len == cap == 4`) is a no-op keeping pointer and capacity intact.
+            let tight_ptr = v.as_ptr();
+            v.try_shrink_to_fit().unwrap();
+            assert_eq!(v.as_ptr(), tight_ptr);
+            assert_eq!(v.capacity(), 4);
+            assert_eq!(drops.get(), 6);
+
+            // Clear and shrink to 0 deallocates buffer and restores 128B-aligned dangling pointer.
+            v.clear();
+            assert_eq!(drops.get(), 10);
+            assert_eq!(v.capacity(), 4);
+            v.try_shrink_to_fit().unwrap();
+            assert_eq!(v.len(), 0);
+            assert_eq!(v.capacity(), 0);
+            assert_eq!(v.as_ptr().addr() % 128, 0);
+
+            // Reuse after shrink-to-0 works cleanly.
+            v.try_resize_with(2, || BoxedItem {
+                payload: String::from("reused"),
+                drops: &drops,
+            })
+            .unwrap();
+            assert_eq!(v.len(), 2);
+            assert!(v.capacity() >= 2);
+            assert_eq!(v.as_ptr().addr() % 128, 0);
+            assert_eq!(v[0].payload, "reused");
+            assert_eq!(v[1].payload, "reused");
+        }
+        assert_eq!(drops.get(), 12);
     }
 }

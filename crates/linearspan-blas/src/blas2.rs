@@ -1,6 +1,12 @@
 //! Level-2 BLAS matrix-vector kernels with layout-aware unit-stride dispatch, zero-allocation
 //! `*_into` / `*_in_place` entry points, and fail-closed validation.
 
+mod comp_gemv;
+mod syr_trmv;
+
+pub use comp_gemv::{compensated_gemv_into, compensated_gemv_t_into};
+pub use syr_trmv::{syr_into, syr2_into, trmv_lower_in_place, trmv_lower_t_in_place};
+
 use linearspan_core::{
     Col, Error, MatMut, MatRef, Result, exact::sum_triple_products, validate_finite_slice_named,
     validate_square_mat,

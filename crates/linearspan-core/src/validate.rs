@@ -41,6 +41,42 @@ fn all_finite(values: &[f64]) -> bool {
     values.iter().fold(true, |ok, x| ok & x.is_finite())
 }
 
+/// Validate that every `f32` element in `values` is finite (`!is_nan() && !is_infinite()`).
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the earliest zero-based offending index.
+#[inline]
+pub fn validate_finite_slice_f32(values: &[f32]) -> Result<()> {
+    validate_finite_slice_f32_named("values", values)
+}
+
+/// Validate that every `f32` element in `values` is finite, tagging any diagnostic with `name`.
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the earliest zero-based offending index.
+#[inline]
+pub fn validate_finite_slice_f32_named(name: &str, values: &[f32]) -> Result<()> {
+    if all_finite_f32(values) {
+        return Ok(());
+    }
+    for (index, &val) in values.iter().enumerate() {
+        if !val.is_finite() {
+            return Err(Error::NonFiniteInput {
+                name: name.to_owned(),
+                index,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn all_finite_f32(values: &[f32]) -> bool {
+    values.iter().fold(true, |ok, x| ok & x.is_finite())
+}
+
 /// Validate that every element of matrix `a` is finite (`!is_nan() && !is_infinite()`).
 ///
 /// Reports the deterministic earliest zero-based **column-major** linear offset
@@ -182,7 +218,8 @@ pub fn check_slice_shape(len: usize, nrows: usize, ncols: usize) -> Result<usize
 mod tests {
     use super::{
         check_slice_shape, validate_finite_mat, validate_finite_mat_named, validate_finite_slice,
-        validate_finite_slice_named, validate_non_empty_mat, validate_square_mat,
+        validate_finite_slice_f32, validate_finite_slice_f32_named, validate_finite_slice_named,
+        validate_non_empty_mat, validate_square_mat,
     };
     use crate::{Error, MatRef};
 
@@ -202,6 +239,36 @@ mod tests {
             Err(Error::NonFiniteInput {
                 name: "weights".to_owned(),
                 index: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn finite_slice_f32_validation_reports_earliest_index() {
+        assert!(validate_finite_slice_f32(&[]).is_ok());
+        assert!(
+            validate_finite_slice_f32(&[0.0_f32, -0.0_f32, f32::MAX, f32::MIN, f32::from_bits(1),])
+                .is_ok()
+        );
+        assert_eq!(
+            validate_finite_slice_f32(&[1.0_f32, f32::NAN, f32::INFINITY]),
+            Err(Error::NonFiniteInput {
+                name: "values".to_owned(),
+                index: 1,
+            })
+        );
+        assert_eq!(
+            validate_finite_slice_f32_named("weights", &[1.0_f32, 2.0, f32::INFINITY, f32::NAN]),
+            Err(Error::NonFiniteInput {
+                name: "weights".to_owned(),
+                index: 2,
+            })
+        );
+        assert_eq!(
+            validate_finite_slice_f32_named("scores", &[f32::NEG_INFINITY, 0.0]),
+            Err(Error::NonFiniteInput {
+                name: "scores".to_owned(),
+                index: 0,
             })
         );
     }

@@ -6,7 +6,9 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 documentation = "https://docs.rs/linearspan-core"
+readme = "README.md"
 description = "Core matrix vocabulary, zero-copy strided views, aligned scratch arenas, and exact scalar numerics for LinearSpan"
 keywords.workspace = true
 categories.workspace = true
@@ -28,3 +30,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--html-in-header", "katex-header.html"]

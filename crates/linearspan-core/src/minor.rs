@@ -60,7 +60,7 @@ static FIRST_PRIMES: [u32; 512] = {
     primes
 };
 
-/// A proven 31-bit prime shared by the StatOxide spectral rank check and
+/// A proven 31-bit prime shared by spectral rank checks and
 /// Cholesky certification. Private construction keeps products within u64.
 #[derive(Clone, Copy, Debug)]
 pub struct Prime31(u64);
@@ -393,7 +393,7 @@ fn schur_ratio(n: usize, last: usize, get: &impl Fn(usize, usize) -> f64) -> Res
     }
 }
 
-/// Cold fallback for StatOxide and arborsum dense, banded and sparse SPD solves.
+/// Cold fallback for dense, banded, and sparse SPD solves.
 ///
 /// For `1 <= n <= MAX_ORDER`, let `k = n - 1`. With `edge = None` certify the
 /// sign of pivot k and estimate L(k,k). With `Some(L(k,k))`, return L(n,k)
@@ -401,9 +401,14 @@ fn schur_ratio(n: usize, last: usize, get: &impl Fn(usize, usize) -> f64) -> Res
 /// `get` must consistently return finite entries of the original lower triangle
 /// through row k (through row n including its diagonal for an extra row).
 ///
-/// `Ok(None)` means SPD failed. Invalid order, invalid edge and unrepresentable
-/// nonzero results are errors. The determinant sign is exact, the quotient
+/// `Ok(None)` means SPD failed. The determinant sign is exact; the quotient
 /// and square root are floating-point approximations.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] if `n` is outside `1..=MAX_ORDER` or `edge`
+/// is non-finite or non-positive, or [`Error::NumericalInstability`] if a
+/// nonzero result is outside the representable `f64` range.
 pub fn cholesky_entry(
     n: usize,
     edge: Option<f64>,
@@ -538,9 +543,9 @@ fn crt_ratio(n: usize, last: usize, get: &impl Fn(usize, usize) -> f64) -> Resul
     ratio((a, ea), (b, eb), low[n - 1] - scale[n - 1] - scale[last])
 }
 
-/// Screening level for the normalized inverse triangular row. StatOxide's
-/// dense, sparse and banded Cholesky solvers share this trigger. It is not
-/// a numerical rank threshold. Only the cold path decides a disputed sign.
+/// Screening level for the normalized inverse triangular row. Dense, sparse,
+/// and banded Cholesky solvers share this trigger. It is not a numerical rank
+/// threshold. Only the cold path decides a disputed sign.
 pub const PROBE_LIMIT: f64 = 131_072.0;
 
 /// Accumulate a signed triangular solve and a bound that ignores cancellation.
@@ -555,9 +560,9 @@ pub struct PivotProbe {
 }
 
 impl PivotProbe {
-    /// Form the probe from pending column-oriented updates. StatOxide's
-    /// dense kernel maintains two contiguous work vectors. A chain of
-    /// consecutive nonzero subdiagonals bounds the component size below.
+    /// Form the probe from pending column-oriented updates. Dense Cholesky
+    /// maintains two contiguous work vectors. A chain of consecutive nonzero
+    /// subdiagonals bounds the component size below.
     #[inline]
     #[must_use]
     pub fn from_sums(signed: f64, absolute: f64, preceding: usize) -> Self {
@@ -578,7 +583,7 @@ impl PivotProbe {
     }
 
     /// Add a nonzero factor entry of the row being tested and the finalized
-    /// probe for its column. Called by the StatOxide CSC and banded kernels.
+    /// probe for its column. Called by the CSC and banded Cholesky kernels.
     #[inline]
     pub fn add(&mut self, value: f64, previous: Self) {
         if value != 0.0 {
@@ -664,7 +669,7 @@ impl PivotProbe {
 }
 
 /// A bounded set of original indices sufficient for a disputed Cholesky
-/// column. StatOxide's sparse solver can revisit this column in later rows.
+/// column. The sparse solver can revisit this column in later rows.
 /// Only the signs are exact. The factor itself is rounded to binary64.
 #[derive(Clone, Copy, Debug)]
 pub struct CertifiedColumn {

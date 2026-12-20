@@ -3,7 +3,10 @@
 //! Use [`MatRef`] to borrow existing data and [`Mat`] to own a matrix.
 //! [`core`] and [`blas`] are always available. The default features also
 //! provide `dense` and `sparse` solvers and enable `simd` dispatch.
-//! Enable `rayon` for parallel GEMM or `serde` for `Mat<f64>` serialization.
+//! Enable `rayon` for parallel execution across GEMM, SYRK, weighted Gram,
+//! `Cholesky`, `Lu`, `ColPivQr`, `UnpivotedQr`, `SymEig`, `ThinSvd`,
+//! `GenSymEig`, `solve_discrete_lyapunov_into`, and `Mat::try_from_fn_with_par`,
+//! or `serde` for `Mat<f64>` serialization.
 //!
 //! Dense products and solvers use `f64`. Dense and sparse views accept
 //! `f32` or `f64` entries. Sparse products can multiply an `f32` matrix
@@ -129,23 +132,37 @@ pub use linearspan_dense as dense;
 #[cfg(feature = "sparse")]
 pub use linearspan_sparse as sparse;
 
+pub use linearspan_blas::LowRankPlusDiag;
+
 pub use linearspan_core::{
-    AlignedVec, Col, ColMut, ColRef, Complex64, CsrStorage, Error, ExactAccumulator, Execution,
-    Float, Layout, Mat, MatMut, MatRef, NeumaierSum, Par, ParallelExecutor, Result, SeqExecutor,
-    Workspace, WorkspaceFrame, WorkspaceScalar, Zeroable, dd_add_with_err, exact_pow2_scale,
-    frobenius_norm, l2_norm, neumaier_sum, two_prod, two_sum,
+    AlignedVec, Col, ColIter, ColMut, ColRef, Complex64, CsrStorage, Error, ExactAccumulator,
+    Execution, Float, L2NormAccumulator, Layout, Mat, MatMut, MatRef, NeumaierSum, Par,
+    ParallelExecutor, Result, RowIter, SeqExecutor, Workspace, WorkspaceFrame, WorkspaceScalar,
+    Zeroable, dd_add_with_err, exact_pow2_scale, frobenius_norm, inf_norm, l1_norm, l2_diff_norm,
+    l2_norm, linf_diff_norm, mat_max_abs, max_asymmetry, neumaier_sum, two_prod, two_sum,
+    validate_finite_slice_f32, validate_finite_slice_f32_named, weighted_l2_norm,
 };
 
 #[cfg(feature = "dense")]
 pub use linearspan_dense::{
     Cholesky, CholeskyJitterPolicy, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu,
     GenSymEig, GivensQrState, Lu, RealSchur, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer,
-    WeightedMgsBasis, real_eigenvalues,
+    UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis, cholesky_packed_lower_in_place,
+    durbin_toeplitz_into, durbin_toeplitz_workspace_bytes, givens_qr_merge_in_place,
+    givens_qr_update_row_in_place, khatri_rao, khatri_rao_into, kronecker, kronecker_into,
+    orthonormal_basis, packed_lower_len, real_eigenvalues, scale_upper_col_pow2_in_place,
+    solve_discrete_lyapunov, solve_discrete_lyapunov_into, solve_discrete_sylvester,
+    solve_symmetric_toeplitz, solve_symmetric_toeplitz_into, symmetric_toeplitz_workspace_bytes,
+    trsv_packed_lower_in_place, trsv_packed_lower_t_in_place, weighted_mgs_project,
+    woodbury_update,
 };
 
 #[cfg(feature = "sparse")]
 pub use linearspan_sparse::{
     AmdOrder, BandedCholesky, CscMat, CscView, CsrMat, CsrView, SparseCholesky, amd_order,
-    amd_order_csc, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
-    pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into, strict_lnz_for_order,
+    amd_order_csc, amd_order_csc_with_dense_factor, amd_order_with_dense_factor,
+    banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace, pcg_op_workspace_bytes,
+    pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into, solve_spd_cg_op_into,
+    solve_spd_cg_op_unpreconditioned_into, spmm_csr_into, spmm_csr_view_into, spmv_csc,
+    spmv_csc_into, spmv_csr, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into, strict_lnz_for_order,
 };

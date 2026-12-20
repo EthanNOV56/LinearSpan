@@ -334,3 +334,551 @@ fn lu_shares_the_exact_signed_result_across_readers_and_clones() {
     });
     assert_eq!(lu.clone().log_abs_det(), want);
 }
+
+#[test]
+fn facade_v013_core_and_blas_primitives() {
+    use linearspan::{LowRankPlusDiag, Mat, Par, Workspace};
+
+    // CsrStorage::is_empty
+    let empty_csr = CsrStorage::new(0, 3, &[0], &[], &[] as &[f64]).unwrap();
+    assert!(empty_csr.is_empty());
+    let non_empty_csr = CsrStorage::new(1, 2, &[0, 1], &[1], &[3.5_f64]).unwrap();
+    assert!(!non_empty_csr.is_empty());
+
+    // #12: compensated_dot recovers catastrophic cancellation
+    assert_eq!(
+        blas::compensated_dot(&[1e20, 1.0, -1e20], &[1.0, 1.0, 1.0]).unwrap(),
+        1.0
+    );
+
+    // #13: blocked lower TRMM (L * Z, Z * L^T, L1 * L2)
+    let l = MatRef::from_row_major_slice(&[2.0, f64::NAN, 3.0, 4.0], 2, 2).unwrap();
+    let z = MatRef::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0], 2, 2).unwrap();
+    let mut ws =
+        Workspace::with_capacity_bytes(blas::trmm_workspace_bytes(2, 2, Par::Seq).unwrap())
+            .unwrap();
+    let mut out = Mat::zeros(2, 2);
+    blas::trmm_lower_left_into(out.as_mut(), l, z, Par::Seq, &mut ws).unwrap();
+    assert_eq!(
+        (out[(0, 0)], out[(0, 1)], out[(1, 0)], out[(1, 1)]),
+        (2.0, 4.0, 15.0, 22.0)
+    );
+    let mut z_ip = Mat::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0], 2, 2).unwrap();
+    blas::trmm_lower_left_in_place(l, z_ip.as_mut(), Par::Seq, &mut ws).unwrap();
+    assert_eq!(z_ip, out);
+
+    let mut rt = Mat::zeros(2, 2);
+    blas::trmm_lower_t_right_into(rt.as_mut(), out.as_ref(), l, Par::Seq, &mut ws).unwrap();
+    let mut rt_ip = out.clone();
+    blas::trmm_lower_t_right_in_place(l, rt_ip.as_mut(), Par::Seq, &mut ws).unwrap();
+    assert_eq!(rt_ip, rt);
+    assert_eq!(
+        (rt[(0, 0)], rt[(0, 1)], rt[(1, 0)], rt[(1, 1)]),
+        (4.0, 22.0, 30.0, 133.0)
+    );
+
+    let mut ll = Mat::zeros(2, 2);
+    blas::trmm_lower_lower_into(ll.as_mut(), l, l, Par::Seq, &mut ws).unwrap();
+    assert_eq!(
+        (ll[(0, 0)], ll[(0, 1)], ll[(1, 0)], ll[(1, 1)]),
+        (4.0, 0.0, 18.0, 16.0)
+    );
+    let mut ll_ip = Mat::from_row_major_slice(&[2.0, f64::NAN, 3.0, 4.0], 2, 2).unwrap();
+    blas::trmm_lower_lower_in_place(l, ll_ip.as_mut(), Par::Seq, &mut ws).unwrap();
+    assert_eq!(ll_ip, ll);
+
+    // #14b: LowRankPlusDiag root & blas re-export
+    let b = MatRef::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0], 2, 2).unwrap();
+    let op_scalar = LowRankPlusDiag::with_scalar_diag(2.0, b, 0.5).unwrap();
+    let op_vec = LowRankPlusDiag::with_diag(2.0, b, &[0.5, 1.5]).unwrap();
+    let v = [1.0, -1.0];
+    let mv_s = op_scalar.matvec(&v).unwrap();
+    let mut mv_v = [0.0; 2];
+    let mut lr_ws = Workspace::with_capacity_bytes(op_vec.workspace_bytes()).unwrap();
+    op_vec.matvec_into(&v, &mut mv_v, &mut lr_ws).unwrap();
+    assert_eq!(mv_s.as_slice(), &[-7.5, -12.5]);
+    assert_eq!(mv_v, [-7.5, -13.5]);
+    assert_eq!(op_scalar.quad_form(&v).unwrap(), 5.0);
+    assert_eq!(
+        op_vec.quad_form_with_workspace(&v, &mut lr_ws).unwrap(),
+        6.0
+    );
+}
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_v013_dense_solvers_and_root_reexports() {
+    use linearspan::{
+        Col, ColPivQr, ColPivQrBuffer, ColRef, EquilibratedCholesky, GivensQrState, Mat, Par,
+        SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer,
+        WeightedMgsBasis, Workspace, cholesky_packed_lower_in_place, givens_qr_merge_in_place,
+        givens_qr_update_row_in_place, khatri_rao, khatri_rao_into, kronecker, kronecker_into,
+        orthonormal_basis, packed_lower_len, scale_upper_col_pow2_in_place,
+        solve_discrete_lyapunov, solve_discrete_lyapunov_into, solve_discrete_sylvester,
+        trsv_packed_lower_in_place, trsv_packed_lower_t_in_place, weighted_mgs_project,
+        woodbury_update,
+    };
+
+    // #8: UnpivotedQr + UnpivotedQrBuffer::new
+    let a = MatRef::from_row_major_slice(&[1.0, 0.0, 0.0, 1.0, 1.0, 1.0], 3, 2).unwrap();
+    let mut uqr_buf = UnpivotedQrBuffer::new();
+    let mut ws = Workspace::new();
+    let uqr = UnpivotedQr::factor_into(a, Par::Seq, &mut uqr_buf, &mut ws).unwrap();
+    assert_eq!(uqr.r_diag_abs().len(), 2);
+    let q_null = uqr.q_cols(2..3).unwrap();
+    assert!((q_null[(0, 0)] + q_null[(2, 0)]).abs() < 1e-14);
+    assert!((q_null[(1, 0)] + q_null[(2, 0)]).abs() < 1e-14);
+    let mut q_slice = Mat::zeros(3, 1);
+    let mut q_ws = Workspace::with_capacity_bytes(uqr.q_cols_workspace_bytes(1).unwrap()).unwrap();
+    uqr.q_cols_into(2..3, q_slice.as_mut(), &mut q_ws).unwrap();
+    assert_eq!(q_slice, q_null);
+    let mut rhs_q = Mat::from_row_major_slice(&[1.0, 2.0, 3.0], 3, 1).unwrap();
+    uqr.apply_q_left_in_place(rhs_q.as_mut(), &mut q_ws)
+        .unwrap();
+    uqr.apply_q_transpose_left_in_place(rhs_q.as_mut(), &mut q_ws)
+        .unwrap();
+    for (i, want) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+        assert!((rhs_q[(i, 0)] - want).abs() < 1e-13);
+    }
+
+    // #9: caller-owned triangular Givens update/merge/pow2 scaling + GivensQrState accessors
+    let mut r1 = Mat::zeros(2, 2);
+    let mut r2 = Mat::zeros(2, 2);
+    let mut scratch = [0.0; 2];
+    givens_qr_update_row_in_place(r1.as_mut(), &[3.0, 1.0], &mut scratch).unwrap();
+    givens_qr_update_row_in_place(r2.as_mut(), &[4.0, 2.0], &mut scratch).unwrap();
+    scale_upper_col_pow2_in_place(r2.as_mut(), 1, 1).unwrap();
+    givens_qr_merge_in_place(r1.as_mut(), r2.as_ref(), &mut scratch).unwrap();
+    assert!((r1[(0, 0)].abs() - 5.0).abs() < 1e-13);
+    let mut gs = GivensQrState::new(2).unwrap();
+    gs.push_row(&[1.0, 0.0], 2.0).unwrap();
+    gs.push_row(&[0.0, 1.0], 3.0).unwrap();
+    assert_eq!(gs.augmented_factor().shape(), (3, 3));
+    assert_eq!(gs.rhs_projection().shape(), (2, 1));
+
+    // #10: row-packed lower Cholesky and packed triangular solves
+    assert_eq!(packed_lower_len(2).unwrap(), 3);
+    let mut packed = [4.0, 2.0, 5.0];
+    cholesky_packed_lower_in_place(2, &mut packed).unwrap();
+    assert_eq!(packed, [2.0, 1.0, 2.0]);
+    let mut rhs_p = [2.0, 5.0];
+    trsv_packed_lower_in_place(2, &packed, &mut rhs_p).unwrap();
+    assert_eq!(rhs_p, [1.0, 2.0]);
+    trsv_packed_lower_t_in_place(2, &packed, &mut rhs_p).unwrap();
+    assert_eq!(rhs_p, [0.0, 1.0]);
+
+    // #11: EquilibratedCholesky single-triangle solves
+    let spd = MatRef::from_row_major_slice(&[4.0, 2.0, 2.0, 5.0], 2, 2).unwrap();
+    let eq_chol = EquilibratedCholesky::factor(spd).unwrap();
+    let b_col = ColRef::from_slice(&[2.0, 5.0]);
+    let y_col = eq_chol.solve_lower(b_col).unwrap();
+    let x_col = eq_chol.solve_upper_t(y_col.as_ref()).unwrap();
+    assert!((x_col[0] - 0.0).abs() < 1e-14);
+    assert!((x_col[1] - 1.0).abs() < 1e-14);
+    let mut tmp = Col::zeros(2);
+    eq_chol.solve_lower_into(b_col, tmp.as_mut()).unwrap();
+    let mut out_col = Col::zeros(2);
+    eq_chol
+        .solve_upper_t_into(tmp.as_ref(), out_col.as_mut())
+        .unwrap();
+    assert!((out_col[1] - 1.0).abs() < 1e-14);
+    let b_mat = MatRef::from_row_major_slice(&[2.0, 4.0, 5.0, 10.0], 2, 2).unwrap();
+    let y_mat = eq_chol.solve_lower_mat(b_mat).unwrap();
+    let x_mat = eq_chol.solve_upper_t_mat(y_mat.as_ref()).unwrap();
+    let mut y_mat_out = Mat::zeros(2, 2);
+    let mut x_mat_out = Mat::zeros(2, 2);
+    eq_chol
+        .solve_lower_mat_into(b_mat, y_mat_out.as_mut(), Par::Seq, &mut ws)
+        .unwrap();
+    eq_chol
+        .solve_upper_t_mat_into(y_mat_out.as_ref(), x_mat_out.as_mut(), Par::Seq, &mut ws)
+        .unwrap();
+    assert_eq!(x_mat, x_mat_out);
+
+    // #14a: SymEig::condition_number + SymEigBuffer::new
+    let indef = MatRef::from_row_major_slice(&[-2.0, 0.0, 0.0, 3.0], 2, 2).unwrap();
+    let mut eig_buf = SymEigBuffer::new();
+    let eig = SymEig::factor_into(indef, Par::Seq, &mut eig_buf, &mut ws).unwrap();
+    assert!((eig.condition_number() - 1.5).abs() < 1e-14);
+    let singular = MatRef::from_row_major_slice(&[0.0, 0.0, 0.0, 5.0], 2, 2).unwrap();
+    assert!(
+        SymEig::factor(singular)
+            .unwrap()
+            .condition_number()
+            .is_infinite()
+    );
+
+    // #14d: WeightedMgsBasis::build_full_rank + root weighted_mgs_project / orthonormal_basis
+    let mgs = WeightedMgsBasis::build_full_rank(a, Some(&[1.0, 2.0, 1.0]), 1e-9).unwrap();
+    assert_eq!(mgs.rank(), 2);
+    let dup = MatRef::from_row_major_slice(&[1.0, 1.0, 2.0, 2.0], 2, 2).unwrap();
+    assert!(matches!(
+        WeightedMgsBasis::build_full_rank(dup, None, 1e-9),
+        Err(Error::SingularMatrix { .. })
+    ));
+    assert_eq!(orthonormal_basis(a, 1e-12).unwrap().ncols(), 2);
+    assert_eq!(
+        weighted_mgs_project(a, None, &[1.0, 1.0, 2.0], 1e-9)
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Wave A/B ergonomic additions & root matrix_eq re-exports
+    let mut qr_buf = ColPivQrBuffer::new();
+    let qr_eq = ColPivQr::factor_equilibrated_with_par(a, Par::Seq).unwrap();
+    assert_eq!(qr_eq.rank(), 2);
+    let _ = ColPivQr::factor_into(a, None, Par::Seq, &mut qr_buf, &mut ws).unwrap();
+    let mut svd_buf = ThinSvdBuffer::new();
+    let _ = ThinSvd::factor_thin_into(a, Par::Seq, &mut svd_buf, &mut ws).unwrap();
+
+    let m2 = MatRef::from_row_major_slice(&[0.5, 0.0, 0.0, 0.5], 2, 2).unwrap();
+    let eye2 = Mat::identity(2, 2);
+    let k = kronecker(m2, eye2.as_ref()).unwrap();
+    let mut k_into = Mat::zeros(4, 4);
+    kronecker_into(m2, eye2.as_ref(), k_into.as_mut()).unwrap();
+    assert_eq!(k, k_into);
+    let kr = khatri_rao(m2, eye2.as_ref()).unwrap();
+    let mut kr_into = Mat::zeros(4, 2);
+    khatri_rao_into(m2, eye2.as_ref(), kr_into.as_mut()).unwrap();
+    assert_eq!(kr, kr_into);
+    let lyap = solve_discrete_lyapunov(m2, eye2.as_ref()).unwrap();
+    let mut lyap_into = Mat::zeros(2, 2);
+    solve_discrete_lyapunov_into(m2, eye2.as_ref(), lyap_into.as_mut(), Par::Seq, &mut ws).unwrap();
+    assert!((lyap[(0, 0)] - 4.0 / 3.0).abs() < 1e-13);
+    assert_eq!(lyap, lyap_into);
+    let sylv = solve_discrete_sylvester(m2, m2, eye2.as_ref()).unwrap();
+    assert!((sylv[(0, 0)] - 4.0 / 3.0).abs() < 1e-13);
+    let u = MatRef::from_row_major_slice(&[1.0, 0.0], 2, 1).unwrap();
+    let v = MatRef::from_row_major_slice(&[1.0, 0.0], 1, 2).unwrap();
+    let c_inv = MatRef::from_row_major_slice(&[1.0], 1, 1).unwrap();
+    let wb = woodbury_update(eye2.as_ref(), u, c_inv, v).unwrap();
+    assert!((wb[(0, 0)] - 0.5).abs() < 1e-14);
+}
+
+#[cfg(feature = "sparse")]
+#[test]
+fn facade_v013_sparse_block_2x2_and_root_spmv_reexports() {
+    use linearspan::{
+        CscMat, CsrMat, amd_order_csc, spmm_csr_into, spmm_csr_view_into, spmv_csc, spmv_csc_into,
+        spmv_csr, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into, strict_lnz_for_order,
+    };
+
+    // #14c: CscMat::from_symmetric_block_2x2_upper (both None and Some)
+    let a_up = CscMat::from_triplets(2, 2, &[(0, 0, 2.0), (0, 1, -0.5), (1, 1, 3.0)]).unwrap();
+    let b = CscMat::from_triplets(2, 2, &[(0, 0, 1.0), (1, 0, 2.0), (1, 1, -1.0)]).unwrap();
+    let c_up = CscMat::from_triplets(2, 2, &[(0, 0, -0.5), (0, 1, 0.25), (1, 1, -1.0)]).unwrap();
+    let saddle = CscMat::from_symmetric_block_2x2_upper(a_up.as_view(), b.as_view(), None).unwrap();
+    let coupled =
+        CscMat::from_symmetric_block_2x2_upper(a_up.as_view(), b.as_view(), Some(c_up.as_view()))
+            .unwrap();
+    let ord_s = amd_order_csc(saddle.as_view()).unwrap();
+    let ord_c = amd_order_csc(coupled.as_view()).unwrap();
+    assert_eq!(
+        strict_lnz_for_order(4, saddle.col_ptr(), saddle.row_idx(), ord_s.perm()).unwrap() + 4,
+        ord_s.estimated_lnz()
+    );
+    assert_eq!(
+        strict_lnz_for_order(4, coupled.col_ptr(), coupled.row_idx(), ord_c.perm()).unwrap() + 4,
+        ord_c.estimated_lnz()
+    );
+
+    // Wave B root spmv_* / spmm_* re-exports
+    let y_csc = spmv_csc(b.as_view(), &[1.0, 2.0]).unwrap();
+    assert_eq!(y_csc, vec![1.0, 0.0]);
+    let mut y_buf = [0.0; 2];
+    spmv_csc_into(b.as_view(), &[1.0, 2.0], &mut y_buf).unwrap();
+    assert_eq!(y_buf, [1.0, 0.0]);
+    let mut yt_buf = [0.0; 2];
+    spmv_t_csc_into(b.as_view(), &[1.0, 2.0], &mut yt_buf).unwrap();
+    assert_eq!(yt_buf, [5.0, -2.0]);
+
+    let csr = CsrMat::new(2, 2, vec![0, 1, 3], vec![0, 0, 1], vec![1.0, 2.0, -1.0]).unwrap();
+    assert_eq!(
+        spmv_csr(csr.as_view(), &[1.0, 2.0]).unwrap(),
+        vec![1.0, 0.0]
+    );
+    spmv_csr_into(csr.as_view(), &[1.0, 2.0], &mut y_buf).unwrap();
+    assert_eq!(y_buf, [1.0, 0.0]);
+    spmv_t_csr_into(csr.as_view(), &[1.0, 2.0], &mut yt_buf).unwrap();
+    assert_eq!(yt_buf, [5.0, -2.0]);
+    let mut mm_out = [0.0; 4];
+    spmm_csr_into(csr.as_view(), &[1.0, 0.0, 0.0, 1.0], 2, &mut mm_out).unwrap();
+    assert_eq!(mm_out, [1.0, 0.0, 2.0, -1.0]);
+    let eye = MatRef::from_row_major_slice(&[1.0, 0.0, 0.0, 1.0], 2, 2).unwrap();
+    let mut mm_view = [0.0; 4];
+    spmm_csr_view_into(
+        csr.as_view(),
+        eye,
+        MatMut::from_row_major_slice_mut(&mut mm_view, 2, 2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mm_view, mm_out);
+}
+
+#[test]
+fn facade_v013_batch2_core_and_blas_surfaces() {
+    use linearspan::{
+        AlignedVec, ColIter, L2NormAccumulator, Mat, RowIter, inf_norm, l1_norm, l2_diff_norm,
+        linf_diff_norm, mat_max_abs, max_asymmetry, validate_finite_slice_f32,
+        validate_finite_slice_f32_named, weighted_l2_norm,
+    };
+
+    // #16a: AlignedVec::{try_resize_with, try_shrink_to_fit}
+    let mut av = AlignedVec::<u32, 64>::try_with_capacity(16).unwrap();
+    let mut next_id = 10_u32;
+    av.try_resize_with(4, || {
+        let cur = next_id;
+        next_id += 1;
+        cur
+    })
+    .unwrap();
+    assert_eq!(av.as_slice(), &[10, 11, 12, 13]);
+    av.try_shrink_to_fit().unwrap();
+    assert_eq!(av.capacity(), 4);
+
+    // #16b: const MatRef slice accessors, rows_iter/cols_iter, CsrStorage helpers
+    let buf = [1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let mat = MatRef::from_row_major_slice(&buf, 2, 3).unwrap();
+    let mut rows: RowIter<'_, f64> = mat.rows_iter();
+    let cols: ColIter<'_, f64> = mat.cols_iter();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(cols.len(), 3);
+    assert_eq!(rows.next_back().unwrap()[(0, 2)], 6.0);
+
+    let csr = CsrStorage::new(2, 3, &[5, 6, 8], &[1, 0, 2], &[2.0_f32, -1.0, 4.0]).unwrap();
+    assert_eq!(csr.base_offset(), 5);
+    assert_eq!(csr.row_range(1), Some(1..3));
+    assert_eq!(csr.get(1, 2), Some(4.0_f32));
+    assert_eq!(csr.get(0, 0), None);
+    let mut dense_out = [99.0_f64; 6];
+    csr.to_dense_row_major_f64_into(&mut dense_out).unwrap();
+    assert_eq!(dense_out, [0.0, 2.0, 0.0, -1.0, 0.0, 4.0]);
+
+    // #16c: validate_finite_slice_f32[_named]
+    validate_finite_slice_f32(&[1.0_f32, -0.0, f32::MIN_POSITIVE]).unwrap();
+    assert!(matches!(
+        validate_finite_slice_f32_named("scores", &[1.0_f32, f32::NAN]),
+        Err(Error::NonFiniteInput { name, index: 1 }) if name == "scores"
+    ));
+
+    // #19 / #17.3: L2NormAccumulator and vector/matrix norms
+    let mut acc_a = L2NormAccumulator::new();
+    acc_a.add(3e200);
+    let mut acc_b = L2NormAccumulator::new();
+    acc_b.add_slice(&[4e200]);
+    acc_a.merge(acc_b);
+    assert!((acc_a.finish() / 5e200 - 1.0).abs() <= 2.0 * f64::EPSILON);
+    assert_eq!(inf_norm(&[-3.0, 2.0, 1.0]), 3.0);
+    assert_eq!(l1_norm(&[-3.0, 2.0, 1.0]), 6.0);
+    assert_eq!(l2_diff_norm(&[1.0, 2.0], &[4.0, 6.0]).unwrap(), 5.0);
+    assert_eq!(linf_diff_norm(&[1.0, 2.0], &[4.0, 6.0]).unwrap(), 4.0);
+    assert_eq!(weighted_l2_norm(&[3.0, 4.0], &[1.0, 1.0]).unwrap(), 5.0);
+    let sq = MatRef::from_row_major_slice(&[1.0, 3.0, -1.0, 2.0], 2, 2).unwrap();
+    assert_eq!(mat_max_abs(sq).unwrap(), 3.0);
+    assert_eq!(max_asymmetry(sq).unwrap(), 4.0);
+
+    // #17 & #20: checked BLAS-1, tile row->col transpose, mat_ops, and BLAS-2 syr/syr2/trmv/comp_gemv
+    let mut v = [1.0, 2.0, 3.0];
+    let mut out = [0.0; 3];
+    blas::vec_add_in_place(&mut v, &[4.0, 5.0, 6.0]).unwrap();
+    assert_eq!(v, [5.0, 7.0, 9.0]);
+    blas::vec_sub_in_place(&mut v, &[1.0, 1.0, 1.0]).unwrap();
+    assert_eq!(v, [4.0, 6.0, 8.0]);
+    blas::vec_add_into(&mut out, &[1.0, 2.0, 3.0], &[3.0, 2.0, 1.0]).unwrap();
+    assert_eq!(out, [4.0, 4.0, 4.0]);
+    blas::vec_sub_into(&mut out, &[5.0, 4.0, 3.0], &[1.0, 2.0, 3.0]).unwrap();
+    assert_eq!(out, [4.0, 2.0, 0.0]);
+    blas::scale_into(&mut out, 2.0, &[1.0, -2.0, 3.0]).unwrap();
+    assert_eq!(out, [2.0, -4.0, 6.0]);
+    blas::hadamard_mul_into(&mut out, &[2.0, 3.0, 4.0], &[5.0, -1.0, 0.5]).unwrap();
+    assert_eq!(out, [10.0, -3.0, 2.0]);
+    assert_eq!(blas::argmax_abs(&[1.0, -5.0, 5.0]).unwrap(), Some(1));
+    blas::xpby(&[1.0, 2.0, 3.0], 2.0, &mut out).unwrap();
+    assert_eq!(out, [21.0, -4.0, 7.0]);
+    assert_eq!(
+        blas::weighted_dot(&[1e20, 1.0, -1e20], &[1.0, 1.0, 1.0], &[1.0, 1.0, 1.0]).unwrap(),
+        1.0
+    );
+
+    let src_rm = Mat::from_row_major_slice(&[1.0_f32, 2.0, 3.0, 4.0], 2, 2).unwrap();
+    let mut dst_cm_f32 = Mat::<f32>::zeros(2, 2);
+    let mut dst_cm_f64 = Mat::<f64>::zeros(2, 2);
+    blas::transpose_tile_row_to_col(src_rm.as_ref(), dst_cm_f32.as_mut()).unwrap();
+    blas::transpose_tile_row_to_col_widening(src_rm.as_ref(), dst_cm_f64.as_mut()).unwrap();
+    assert_eq!(dst_cm_f32[(0, 1)], 2.0_f32);
+    assert_eq!(dst_cm_f64[(1, 0)], 3.0_f64);
+
+    let a2 = Mat::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0], 2, 2).unwrap();
+    let b2 = Mat::from_row_major_slice(&[5.0, 6.0, 7.0, 8.0], 2, 2).unwrap();
+    let mut c2 = Mat::zeros(2, 2);
+    blas::mat_add_into(c2.as_mut(), a2.as_ref(), b2.as_ref()).unwrap();
+    assert_eq!(c2, blas::mat_add(a2.as_ref(), b2.as_ref()).unwrap());
+    blas::mat_sub_into(c2.as_mut(), b2.as_ref(), a2.as_ref()).unwrap();
+    assert_eq!(c2, blas::mat_sub(b2.as_ref(), a2.as_ref()).unwrap());
+    blas::mat_axpy_in_place(2.0, a2.as_ref(), c2.as_mut()).unwrap();
+    blas::mat_scal_in_place(0.5, c2.as_mut()).unwrap();
+    assert_eq!(c2[(0, 0)], 3.0);
+    c2[(0, 1)] = f64::NAN;
+    blas::mirror_lower_to_upper_in_place(c2.as_mut()).unwrap();
+    assert_eq!(c2[(0, 1)].to_bits(), c2[(1, 0)].to_bits());
+    c2[(1, 0)] = f64::NAN;
+    blas::mirror_upper_to_lower_in_place(c2.as_mut()).unwrap();
+    assert_eq!(c2[(1, 0)].to_bits(), c2[(0, 1)].to_bits());
+    assert_eq!(
+        blas::frobenius_inner(a2.as_ref(), b2.as_ref()).unwrap(),
+        70.0
+    );
+
+    let mut sym = Mat::identity(2, 2);
+    blas::syr_into(1.0, sym.as_mut(), 2.0, &[1.0, 3.0]).unwrap();
+    assert_eq!(sym[(0, 1)].to_bits(), sym[(1, 0)].to_bits());
+    blas::syr2_into(1.0, sym.as_mut(), -1.0, &[1.0, 0.0], &[0.0, 2.0]).unwrap();
+    assert_eq!(sym[(0, 1)].to_bits(), sym[(1, 0)].to_bits());
+    let l_mat = MatRef::from_row_major_slice(&[2.0, f64::NAN, 3.0, 4.0], 2, 2).unwrap();
+    let mut tx = [1.0, 2.0];
+    blas::trmv_lower_in_place(l_mat, &mut tx).unwrap();
+    assert_eq!(tx, [2.0, 11.0]);
+    let mut tx_t = [1.0, 2.0];
+    blas::trmv_lower_t_in_place(l_mat, &mut tx_t).unwrap();
+    assert_eq!(tx_t, [8.0, 8.0]);
+    let mut cy = [0.0];
+    let ca = MatRef::from_row_major_slice(&[1e20, 1.0, -1e20], 1, 3).unwrap();
+    blas::compensated_gemv_into(0.0, &mut cy, 1.0, ca, &[1.0, 1.0, 1.0]).unwrap();
+    assert_eq!(cy, [1.0]);
+    let mut cyt = [0.0; 3];
+    blas::compensated_gemv_t_into(0.0, &mut cyt, 1.0, ca, &[1.0]).unwrap();
+    assert_eq!(cyt, [1e20, 1.0, -1e20]);
+}
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_v013_batch2_dense_psd_refine_quad_and_toeplitz() {
+    use linearspan::{
+        Cholesky, Col, ColRef, EquilibratedCholesky, SymEig, Workspace, durbin_toeplitz_into,
+        durbin_toeplitz_workspace_bytes, solve_symmetric_toeplitz, solve_symmetric_toeplitz_into,
+        symmetric_toeplitz_workspace_bytes,
+    };
+
+    // #18a: relative-floor PSD projection
+    let a = MatRef::from_row_major_slice(&[10.0, 0.0, 0.0, -1.0], 2, 2).unwrap();
+    let proj = SymEig::nearest_psd_with_rel_floor(a, 1e-6, 0.1).unwrap();
+    assert!((proj[(1, 1)] - 1.0).abs() < 1e-13);
+    assert_eq!(proj[(0, 1)].to_bits(), proj[(1, 0)].to_bits());
+    let mut proj_ip = a.to_owned_mat();
+    let mut ws = Workspace::new();
+    SymEig::nearest_psd_with_rel_floor_in_place(proj_ip.as_mut(), 1e-6, 0.1, &mut ws).unwrap();
+    assert_eq!(proj_ip, proj);
+
+    // #21a & #21c: Cholesky / EquilibratedCholesky iterative refinement & row_quad_form_inv_into
+    let spd = MatRef::from_row_major_slice(&[4.0, 2.0, 2.0, 3.0], 2, 2).unwrap();
+    let chol = Cholesky::factor(spd).unwrap();
+    let eq_chol = EquilibratedCholesky::factor(spd).unwrap();
+    let b = ColRef::from_slice(&[6.0, 5.0]);
+    let mut x = Col::zeros(2);
+    let mut ref_ws =
+        Workspace::with_capacity_bytes(chol.solve_refined_workspace_bytes().unwrap()).unwrap();
+    chol.solve_refined_into(spd, b, x.as_mut(), &mut ref_ws)
+        .unwrap();
+    assert!((x[0] - 1.0).abs() < 1e-14 && (x[1] - 1.0).abs() < 1e-14);
+    eq_chol
+        .solve_refined_into(spd, b, x.as_mut(), &mut ref_ws)
+        .unwrap();
+    assert!((x[0] - 1.0).abs() < 1e-14 && (x[1] - 1.0).abs() < 1e-14);
+
+    let rows = MatRef::from_row_major_slice(&[1.0, 0.0, 0.0, 1.0], 2, 2).unwrap();
+    let mut qf = [0.0; 2];
+    let mut qf_ws =
+        Workspace::with_capacity_bytes(chol.row_quad_form_inv_workspace_bytes().unwrap()).unwrap();
+    chol.row_quad_form_inv_into(rows, &mut qf, &mut qf_ws)
+        .unwrap();
+    assert!((qf[0] - 0.375).abs() < 1e-14 && (qf[1] - 0.5).abs() < 1e-14);
+
+    // #22: SPD symmetric Toeplitz & Levinson-Durbin
+    let sol = solve_symmetric_toeplitz(&[1.0, 0.5, 0.25], &[0.5, 0.25, 0.125]).unwrap();
+    assert!((sol[0] - 0.5).abs() < 1e-14 && sol[1].abs() < 1e-14 && sol[2].abs() < 1e-14);
+    let mut sol_into = [0.0; 3];
+    let mut toep_ws =
+        Workspace::with_capacity_bytes(symmetric_toeplitz_workspace_bytes(3).unwrap()).unwrap();
+    solve_symmetric_toeplitz_into(
+        &[1.0, 0.5, 0.25],
+        &[0.5, 0.25, 0.125],
+        &mut sol_into,
+        &mut toep_ws,
+    )
+    .unwrap();
+    assert_eq!(sol.as_slice(), &sol_into);
+
+    let mut refl = [0.0; 3];
+    let mut durb_ws =
+        Workspace::with_capacity_bytes(durbin_toeplitz_workspace_bytes(3).unwrap()).unwrap();
+    let err = durbin_toeplitz_into(
+        &[1.0, 0.5, 0.25, 0.125],
+        &mut sol_into,
+        Some(&mut refl),
+        &mut durb_ws,
+    )
+    .unwrap();
+    assert!((sol_into[0] - 0.5).abs() < 1e-14);
+    assert!((refl[0] - 0.5).abs() < 1e-14 && refl[1].abs() < 1e-14 && refl[2].abs() < 1e-14);
+    assert!((err - 0.75).abs() < 1e-14);
+}
+
+#[cfg(feature = "sparse")]
+#[test]
+fn facade_v013_batch2_sparse_into_parts_amd_dense_factor_and_matrix_free_pcg() {
+    use linearspan::{
+        CscMat, Workspace, amd_order_csc_with_dense_factor, amd_order_with_dense_factor,
+        pcg_op_workspace_bytes, solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into,
+        spmv_csc_into,
+    };
+
+    // #18b: CscMat::into_parts
+    let a = CscMat::from_triplets(
+        2,
+        2,
+        &[(0, 0, 4.0), (1, 0, -1.0), (0, 1, -1.0), (1, 1, 3.0)],
+    )
+    .unwrap();
+    let (nr, nc, cp, ri, vals) = a.clone().into_parts();
+    assert_eq!(CscMat::new(nr, nc, cp, ri, vals).unwrap(), a);
+
+    // #18c: configurable AMD dense-row factor
+    let ord_raw = amd_order_with_dense_factor(2, a.col_ptr(), a.row_idx(), f64::INFINITY).unwrap();
+    let ord_csc = amd_order_csc_with_dense_factor(a.as_view(), f64::INFINITY).unwrap();
+    assert_eq!(ord_raw, ord_csc);
+
+    // #23: matrix-free SPD PCG (preconditioned & unpreconditioned)
+    let mut ws = Workspace::with_capacity_bytes(pcg_op_workspace_bytes(2).unwrap()).unwrap();
+    let mut x = [0.0; 2];
+    let iters = solve_spd_cg_op_into(
+        2,
+        |v, out| spmv_csc_into(a.as_view(), v, out),
+        |r, z| {
+            z[0] = r[0] / 4.0;
+            z[1] = r[1] / 3.0;
+            Ok(())
+        },
+        &[2.0, 5.0],
+        &mut x,
+        1e-12,
+        10,
+        &mut ws,
+    )
+    .unwrap();
+    assert!(iters <= 2);
+    assert!((x[0] - 1.0).abs() < 1e-12 && (x[1] - 2.0).abs() < 1e-12);
+
+    let mut x_unp = [0.0; 2];
+    solve_spd_cg_op_unpreconditioned_into(
+        2,
+        |v, out| spmv_csc_into(a.as_view(), v, out),
+        &[2.0, 5.0],
+        &mut x_unp,
+        1e-12,
+        10,
+        &mut ws,
+    )
+    .unwrap();
+    assert!((x_unp[0] - 1.0).abs() < 1e-12 && (x_unp[1] - 2.0).abs() < 1e-12);
+}

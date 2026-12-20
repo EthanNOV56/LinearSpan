@@ -1,12 +1,19 @@
 //! Small-batch zero-allocation Householder QR ([`SmallQr`]), thin orthonormal column-space
 //! bases ([`orthonormal_basis`]), two-pass weighted Modified Gram-Schmidt projection
-//! ([`WeightedMgsBasis`], [`weighted_mgs_project`]), and incremental/mergeable Givens QR
-//! ([`GivensQrState`]).
+//! ([`WeightedMgsBasis`], [`weighted_mgs_project`]), and caller-owned / incremental Givens QR
+//! ([`GivensQrState`], [`givens_qr_update_row_in_place`], [`givens_qr_merge_in_place`],
+//! [`scale_upper_col_pow2_in_place`]).
 //!
 //! All hot-path routines (`SmallQr::solve_ls_into`, `WeightedMgsBasis::project_residual_in_place`,
+//! `givens_qr_update_row_in_place`, `givens_qr_merge_in_place`, `scale_upper_col_pow2_in_place`,
 //! `GivensQrState::push_row`, `GivensQrState::merge_in_place`, and `GivensQrState::solve_ls_into`)
 //! perform strictly `0` heap allocations after warm-up and are 100% pure safe Rust.
 
+mod givens;
+pub use givens::{
+    GivensQrState, givens_qr_merge_in_place, givens_qr_update_row_in_place,
+    scale_upper_col_pow2_in_place,
+};
 mod panel;
 pub(crate) use panel::{
     apply as apply_short, factor_packed, project_packed, reflector as short_reflector,
@@ -15,11 +22,7 @@ pub(crate) use panel::{
 mod scaling;
 pub(crate) use scaling::ordinary_design;
 
-use linearspan_blas::givens::apply_givens_pair;
-use linearspan_blas::{
-    apply_block_householder_left_in_place, build_block_householder_t, givens_rotation,
-    trsv_upper_in_place,
-};
+use linearspan_blas::{apply_block_householder_left_in_place, build_block_householder_t};
 use linearspan_core::{
     Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
     validate_finite_mat_named, validate_finite_slice_named, validate_non_empty_mat,
@@ -539,364 +542,12 @@ pub fn orthonormal_basis(a: MatRef<'_, f64>, tol: f64) -> Result<Mat<f64>> {
     Ok(q)
 }
 
-/// Incremental Givens-QR least-squares state maintaining a row-major $(p + 1) \times (p + 1)$
-/// upper-triangular augmented factor $R_{\text{aug}} = \begin{pmatrix} R & z \\ 0 & \rho \end{pmatrix}$
-/// for stacked observations $[X, y]$.
-///
-/// Supports:
-/// - $O(p^2)$ in-place row updates via [`Self::push_row`] and [`Self::push_weighted_row`] with
-///   strictly `0` heap allocations;
-/// - associative, subtraction-free $\approx \frac{2}{3} p^3$ merging of two upper-triangular
-///   states via [`Self::merge_in_place`] / [`Self::merge`] (enabling sliding-window two-stack
-///   rolling OLS and parallel chunk reduction);
-/// - strictly `0`-allocation triangular back-substitution via [`Self::solve_ls_into`].
-#[derive(Debug, Clone)]
-pub struct GivensQrState {
-    /// Row-major `(p + 1) x (p + 1)` upper-triangular augmented QR factor `[R, z; 0, rho]`.
-    r_aug: Vec<f64>,
-    /// Reusable length-`(p + 1)` row scratch buffer for zero-allocation `push_row` / `merge_in_place`.
-    scratch: Vec<f64>,
-    /// Number of predictor columns `p`.
-    ncols: usize,
-    /// Number of pushed/merged rows.
-    n_obs: usize,
-}
-
-impl GivensQrState {
-    /// Create an empty incremental Givens-QR state for `ncols` predictors ($p \ge 1$).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidInput`] if `ncols == 0` or `(ncols + 1)^2` overflows `usize`.
-    pub fn new(ncols: usize) -> Result<Self> {
-        if ncols == 0 {
-            return Err(Error::InvalidInput {
-                detail: "GivensQrState::new requires ncols >= 1".to_owned(),
-            });
-        }
-        let d = ncols.checked_add(1).ok_or_else(|| Error::InvalidInput {
-            detail: format!("GivensQrState ncols ({ncols}) + 1 overflows usize"),
-        })?;
-        let r_len = d.checked_mul(d).ok_or_else(|| Error::InvalidInput {
-            detail: format!("GivensQrState augmented dimension ({d} x {d}) overflows usize"),
-        })?;
-        Ok(Self {
-            r_aug: vec![0.0_f64; r_len],
-            scratch: vec![0.0_f64; d],
-            ncols,
-            n_obs: 0,
-        })
-    }
-
-    /// Reset the state to zero observations while retaining allocated buffers (`0` allocations).
-    #[inline]
-    pub fn reset(&mut self) {
-        self.r_aug.fill(0.0);
-        self.n_obs = 0;
-    }
-
-    /// Number of predictor columns $p$.
-    #[inline]
-    #[must_use]
-    pub const fn ncols(&self) -> usize {
-        self.ncols
-    }
-
-    /// Total number of observation rows absorbed via pushes and merges.
-    #[inline]
-    #[must_use]
-    pub const fn n_obs(&self) -> usize {
-        self.n_obs
-    }
-
-    /// Zero-copy view of the $p \times p$ upper-triangular factor $R$.
-    #[inline]
-    #[must_use]
-    pub fn r_factor(&self) -> MatRef<'_, f64> {
-        let p = self.ncols;
-        let d = p + 1;
-        match MatRef::from_strided_slice(&self.r_aug, p, p, d, 1) {
-            Ok(v) => v,
-            Err(_) => MatRef::from_strided_slice(&[], 0, 0, 1, 1)
-                .unwrap_or_else(|_| ColRef::from_slice(&[]).as_mat()),
-        }
-    }
-
-    /// Residual Euclidean norm $|\rho| = \|y - X \hat{\beta}\|_2$ when full-rank.
-    #[inline]
-    #[must_use]
-    pub fn residual_norm(&self) -> f64 {
-        let p = self.ncols;
-        let d = p + 1;
-        self.r_aug[p * d + p].abs()
-    }
-
-    /// Residual sum of squares $\text{RSS} = \rho^2 = \|y - X \hat{\beta}\|_2^2$.
-    #[inline]
-    #[must_use]
-    pub fn rss(&self) -> f64 {
-        let rho = self.residual_norm();
-        rho * rho
-    }
-
-    /// Rotate `self.scratch[start_col..d]` into `self.r_aug` in place using overflow-safe Givens
-    /// rotations.
-    fn rotate_scratch_in_place(&mut self, start_col: usize) {
-        let d = self.ncols + 1;
-        for k in start_col..d {
-            let vk = self.scratch[k];
-            if vk == 0.0 {
-                continue;
-            }
-            let row_k = &mut self.r_aug[k * d..(k + 1) * d];
-            let (c, s, r_kk) = givens_rotation(row_k[k], vk);
-            row_k[k] = r_kk;
-            for j in (k + 1)..d {
-                (row_k[j], self.scratch[j]) = apply_givens_pair(c, s, row_k[j], self.scratch[j]);
-            }
-        }
-    }
-
-    /// Push a single unweighted observation row `(x_row, y)` into the upper-triangular factor in
-    /// $O(p^2)$ time with strictly `0` heap allocations.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `x_row.len() != self.ncols()`, or
-    /// [`Error::NonFiniteInput`] if `x_row` or `y` contains non-finite values.
-    pub fn push_row(&mut self, x_row: &[f64], y: f64) -> Result<()> {
-        let p = self.ncols;
-        if x_row.len() != p {
-            return Err(Error::DimensionMismatch {
-                context: "GivensQrState::push_row x_row length".to_owned(),
-                expected: p,
-                actual: x_row.len(),
-            });
-        }
-        validate_finite_slice_named("x_row", x_row)?;
-        if !y.is_finite() {
-            return Err(Error::NonFiniteInput {
-                name: "y".to_owned(),
-                index: 0,
-            });
-        }
-        self.scratch[..p].copy_from_slice(x_row);
-        self.scratch[p] = y;
-        self.rotate_scratch_in_place(0);
-        self.n_obs += 1;
-        Ok(())
-    }
-
-    /// Push a single weighted observation row `(sqrt(w) * x_row, sqrt(w) * y)` with $w \ge 0$ in
-    /// $O(p^2)$ time with strictly `0` heap allocations.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `x_row.len() != self.ncols()`,
-    /// [`Error::InvalidInput`] if `weight < 0.0`, or [`Error::NonFiniteInput`] if `x_row`, `y`,
-    /// or `weight` is non-finite.
-    pub fn push_weighted_row(&mut self, x_row: &[f64], y: f64, weight: f64) -> Result<()> {
-        let p = self.ncols;
-        if x_row.len() != p {
-            return Err(Error::DimensionMismatch {
-                context: "GivensQrState::push_weighted_row x_row length".to_owned(),
-                expected: p,
-                actual: x_row.len(),
-            });
-        }
-        validate_finite_slice_named("x_row", x_row)?;
-        if !y.is_finite() {
-            return Err(Error::NonFiniteInput {
-                name: "y".to_owned(),
-                index: 0,
-            });
-        }
-        if !weight.is_finite() {
-            return Err(Error::NonFiniteInput {
-                name: "weight".to_owned(),
-                index: 0,
-            });
-        }
-        if weight < 0.0 {
-            return Err(Error::InvalidInput {
-                detail: format!(
-                    "GivensQrState::push_weighted_row weight must be >= 0, got {weight}"
-                ),
-            });
-        }
-        if weight == 0.0 {
-            return Ok(());
-        }
-        let sw = weight.sqrt();
-        for (dst, &xi) in self.scratch[..p].iter_mut().zip(x_row.iter()) {
-            let scaled = sw * xi;
-            if !scaled.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "GivensQrState::push_weighted_row scaled x_row overflowed f64"
-                        .to_owned(),
-                });
-            }
-            *dst = scaled;
-        }
-        let sy = sw * y;
-        if !sy.is_finite() {
-            return Err(Error::NumericalInstability {
-                detail: "GivensQrState::push_weighted_row scaled y overflowed f64".to_owned(),
-            });
-        }
-        self.scratch[p] = sy;
-        self.rotate_scratch_in_place(0);
-        self.n_obs += 1;
-        Ok(())
-    }
-
-    /// Associatively merge `other`'s upper-triangular augmented factor into `self` in place via
-    /// band-aware Givens rotations ($\approx \frac{2}{3} p^3$ flops, strictly `0` heap
-    /// allocations).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `self.ncols() != other.ncols()`.
-    pub fn merge_in_place(&mut self, other: &Self) -> Result<()> {
-        if self.ncols != other.ncols {
-            return Err(Error::DimensionMismatch {
-                context: "GivensQrState::merge_in_place ncols".to_owned(),
-                expected: self.ncols,
-                actual: other.ncols,
-            });
-        }
-        if other.n_obs == 0 {
-            return Ok(());
-        }
-        let d = self.ncols + 1;
-        for r in 0..d {
-            let row_start = r * d;
-            let mut any_nz = false;
-            for j in r..d {
-                let val = other.r_aug[row_start + j];
-                self.scratch[j] = val;
-                if val != 0.0 {
-                    any_nz = true;
-                }
-            }
-            if any_nz {
-                self.rotate_scratch_in_place(r);
-            }
-        }
-        self.n_obs = self.n_obs.saturating_add(other.n_obs);
-        Ok(())
-    }
-
-    /// Return a new [`GivensQrState`] equal to the associative merge of `self` and `other`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `self.ncols() != other.ncols()`.
-    pub fn merge(&self, other: &Self) -> Result<Self> {
-        let mut merged = self.clone();
-        merged.merge_in_place(other)?;
-        Ok(merged)
-    }
-
-    /// Solve $R \beta = z$ into `out` with strictly `0` heap allocations.
-    ///
-    /// Fails closed with [`Error::SingularMatrix`] if fewer than `p` observations have been
-    /// absorbed or if any diagonal entry satisfies $|R_{jj}| \le \text{tol} \cdot \max_k |R_{kk}|$.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidInput`] if `tol < 0.0`, [`Error::NonFiniteInput`] if `tol` is
-    /// non-finite, [`Error::DimensionMismatch`] if `out.len() != self.ncols()`,
-    /// [`Error::SingularMatrix`] if rank-deficient, or [`Error::NumericalInstability`] on
-    /// overflow.
-    pub fn solve_ls_into(&self, tol: f64, mut out: ColMut<'_, f64>) -> Result<()> {
-        validate_tolerance("tol", tol)?;
-        let p = self.ncols;
-        let d = p + 1;
-        if out.len() != p {
-            return Err(Error::DimensionMismatch {
-                context: "GivensQrState::solve_ls_into out length".to_owned(),
-                expected: p,
-                actual: out.len(),
-            });
-        }
-        if self.n_obs < p {
-            return Err(Error::SingularMatrix {
-                detail: format!(
-                    "GivensQrState has only {} observation(s), fewer than ncols={p}",
-                    self.n_obs
-                ),
-            });
-        }
-
-        let mut max_diag = 0.0_f64;
-        for j in 0..p {
-            let diag = self.r_aug[j * d + j].abs();
-            if !diag.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("GivensQrState diagonal R[{j},{j}] is non-finite"),
-                });
-            }
-            if diag > max_diag {
-                max_diag = diag;
-            }
-        }
-        if max_diag <= 0.0 {
-            return Err(Error::SingularMatrix {
-                detail: "GivensQrState R diagonal is identically zero".to_owned(),
-            });
-        }
-        let thresh = tol * max_diag;
-        for j in 0..p {
-            let diag = self.r_aug[j * d + j].abs();
-            if diag <= thresh {
-                return Err(Error::SingularMatrix {
-                    detail: format!(
-                        "GivensQrState rank-deficient at column {j}: |R[{j},{j}]| = {diag:.3e} <= {thresh:.3e}"
-                    ),
-                });
-            }
-        }
-
-        let out_slice = out.as_mut_slice();
-        for (i, slot) in out_slice.iter_mut().enumerate() {
-            *slot = self.r_aug[i * d + p];
-        }
-        let had_nonzero_z = out_slice.iter().any(|&v| v != 0.0);
-        trsv_upper_in_place(self.r_factor(), out_slice)?;
-        if out_slice.iter().any(|v| !v.is_finite()) {
-            return Err(Error::NumericalInstability {
-                detail: "GivensQrState::solve_ls_into produced non-finite solution".to_owned(),
-            });
-        }
-        if had_nonzero_z && !out_slice.iter().any(|&v| v != 0.0) {
-            return Err(Error::NumericalInstability {
-                detail: "GivensQrState::solve_ls_into underflowed to zero".to_owned(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Solve $R \beta = z$ and return a newly allocated 64-byte aligned [`Col<f64>`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates errors from [`Self::solve_ls_into`] or [`Error::AllocationFailed`].
-    pub fn solve_ls(&self, tol: f64) -> Result<Col<f64>> {
-        let mut out = Col::<f64>::try_zeros(self.ncols)?;
-        self.solve_ls_into(tol, out.as_mut())?;
-        Ok(out)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use linearspan_blas::{gemm, gemv};
     use linearspan_core::{Col, Error, Mat, Par, Workspace, frobenius_norm, l2_norm};
 
-    use super::{
-        GivensQrState, SmallQr, WeightedMgsBasis, orthonormal_basis, weighted_mgs_project,
-    };
+    use super::{SmallQr, WeightedMgsBasis, orthonormal_basis, weighted_mgs_project};
 
     #[test]
     fn small_qr_recovers_exact_ols_handles_column_scaling_and_rejects_rank_deficiency() {
@@ -1324,90 +975,6 @@ mod tests {
     }
 
     #[test]
-    fn givens_qr_push_and_merge_match_batch_qr_to_1e_12() {
-        let m = 80;
-        let p = 6;
-        let a = Mat::from_fn(m, p, |i, j| {
-            if j == 0 {
-                1.0
-            } else {
-                let t = ((i as f64) - 40.0) / 40.0;
-                t.powi(j as i32) + 0.15 * ((i * (j + 1)) as f64).sin()
-            }
-        });
-        let beta_true = Col::from_slice(&[1.2, -0.8, 0.45, -0.3, 0.2, 0.1]);
-        let noise: Vec<f64> = (0..m).map(|i| 0.05 * ((i * 11 + 3) as f64).cos()).collect();
-        let y_clean = gemv(a.as_ref(), beta_true.as_slice()).unwrap();
-        let y = Col::from_fn(m, |i| y_clean[i] + noise[i]);
-
-        // Batch reference via SmallQr.
-        let mut ws = Workspace::new();
-        let mut beta_batch = Col::<f64>::zeros(p);
-        SmallQr::solve_ls_into(
-            a.as_ref(),
-            y.as_ref(),
-            SmallQr::DEFAULT_RANK_TOL,
-            beta_batch.as_mut(),
-            &mut ws,
-        )
-        .unwrap();
-        let fitted = gemv(a.as_ref(), beta_batch.as_slice()).unwrap();
-        let true_resid: Vec<f64> = (0..m).map(|i| y[i] - fitted[i]).collect();
-        let batch_rss = l2_norm(&true_resid).powi(2);
-
-        // 1. Sequential push_row over all m rows.
-        let mut seq_state = GivensQrState::new(p).unwrap();
-        let mut row = vec![0.0_f64; p];
-        for i in 0..m {
-            for (j, slot) in row.iter_mut().enumerate() {
-                *slot = a[(i, j)];
-            }
-            seq_state.push_row(&row, y[i]).unwrap();
-        }
-        assert_eq!(seq_state.n_obs(), m);
-        let beta_seq = seq_state.solve_ls(1e-12).unwrap();
-        for j in 0..p {
-            assert!(
-                (beta_seq[j] - beta_batch[j]).abs() <= 1e-12,
-                "seq push mismatch at {j}: {} vs {}",
-                beta_seq[j],
-                beta_batch[j]
-            );
-        }
-        assert!((seq_state.rss() - batch_rss).abs() <= 1e-12);
-
-        // 2. Two-stack split & associative merge across 3 disjoint chunks.
-        let mut s1 = GivensQrState::new(p).unwrap();
-        let mut s2 = GivensQrState::new(p).unwrap();
-        let mut s3 = GivensQrState::new(p).unwrap();
-        for i in 0..m {
-            for (j, slot) in row.iter_mut().enumerate() {
-                *slot = a[(i, j)];
-            }
-            if i < 23 {
-                s1.push_row(&row, y[i]).unwrap();
-            } else if i < 57 {
-                s2.push_row(&row, y[i]).unwrap();
-            } else {
-                s3.push_row(&row, y[i]).unwrap();
-            }
-        }
-        let mut merged = s1.merge(&s2).unwrap();
-        merged.merge_in_place(&s3).unwrap();
-        assert_eq!(merged.n_obs(), m);
-        let beta_merged = merged.solve_ls(1e-12).unwrap();
-        for j in 0..p {
-            assert!(
-                (beta_merged[j] - beta_batch[j]).abs() <= 1e-12,
-                "merged mismatch at {j}: {} vs {}",
-                beta_merged[j],
-                beta_batch[j]
-            );
-        }
-        assert!((merged.rss() - batch_rss).abs() <= 1e-12);
-    }
-
-    #[test]
     fn qr_small_extreme_scales_subnormals_and_fail_closed_underflow() {
         // 1. Near-f64::MAX well-conditioned rank-2 matrix (`1e308` columns).
         let a_max = Mat::from_row_major_slice(
@@ -1515,22 +1082,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_max.as_slice(), &[0.0, 0.0]);
-
-        // 3. `GivensQrState::push_weighted_row` overflow fails closed atomically without mutating
-        // state, and `solve_ls_into` fails closed on unrepresentable underflow.
-        let mut g_ovf = GivensQrState::new(2).unwrap();
-        assert!(matches!(
-            g_ovf.push_weighted_row(&[1e200, 1.0], 1.0, 1e300),
-            Err(Error::NumericalInstability { .. })
-        ));
-        assert_eq!(g_ovf.n_obs(), 0);
-
-        let mut g_udf = GivensQrState::new(2).unwrap();
-        g_udf.push_row(&[1e300, 0.0], 1e-300).unwrap();
-        g_udf.push_row(&[0.0, 1e300], -1e-300).unwrap();
-        assert!(matches!(
-            g_udf.solve_ls(1e-12),
-            Err(Error::NumericalInstability { .. })
-        ));
     }
 }

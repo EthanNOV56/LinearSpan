@@ -378,6 +378,8 @@ impl ColPivQr {
     /// Solve $\min_X \|A X - B\|_F$ into `out` using a reusable [`Workspace`] (`0` heap allocations
     /// after warm-up).
     ///
+    /// Note: `_par` is currently ignored and columns are solved sequentially.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
@@ -572,6 +574,8 @@ impl ColPivQr {
     /// $\tilde{R}_{11}^{-1} \tilde{R}_{11}^{-\top} = Y^\top Y$ in $\frac{2}{3} r^3$ FLOPs),
     /// guaranteeing exact bitwise symmetry.
     ///
+    /// Note: `_par` is currently ignored and the computation executes sequentially.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::DimensionMismatch`] if `out` is not $p \times p$,
@@ -722,6 +726,8 @@ impl ColPivQr {
 
     /// Compute the leverage diagonal $h_{ii} = \|Q_{i, 0..r}\|_2^2$ into `out` in $O(m r^2)$
     /// compact-WY time using a reusable [`Workspace`] (`0` heap allocations after warm-up).
+    ///
+    /// Note: `_par` is currently ignored and the computation executes sequentially.
     ///
     /// # Errors
     ///

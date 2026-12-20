@@ -31,7 +31,15 @@ fn main() -> Result<()> {
 Matrix kernels use `f64`. For `f32` vectors use `dot_f32` or
 `widen_f32_to_f64`. The default `simd` feature enables runtime dispatch
 on supported processors. Disable default features for scalar kernels.
-To enable parallel GEMM, add `features = ["rayon"]` to the `linearspan-blas` dependency.
+To enable parallel execution across supported BLAS-3 kernels (such as
+GEMM, SYRK, and weighted Gram), add `features = ["rayon"]` to the
+`linearspan-blas` dependency.
+
+In-place accumulation kernels (`gemv_into`, `gemv_t_into`, `symv_into`,
+`gemm_into`, `syrk_into`) place `(beta, dst, alpha, ...)` first, matching
+the `dst = beta * dst + alpha * op(...)` form. Rank-1 outer updates
+(`ger_into(alpha, x, y, a)`) and BLAS-1 helpers (`axpy`, `widen_f32_to_f64`,
+`transpose_tile_col_to_row`) place the destination last.
 
 ## Repeat products in one batch
 

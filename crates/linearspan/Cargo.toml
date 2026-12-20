@@ -6,6 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 documentation = "https://docs.rs/linearspan"
 readme = "README.md"
 description = "Pure-Rust numerical linear algebra workspace with zero-copy dual-layout views, BLAS, dense/sparse solvers, and exact scalar numerics"
@@ -28,3 +29,7 @@ linearspan-sparse = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--html-in-header", "katex-header.html"]

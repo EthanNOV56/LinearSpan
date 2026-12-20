@@ -1,4 +1,16 @@
 #![doc = include_str!("../README.md")]
+//!
+//! ## Additional sparse operations
+//!
+//! - **Zero-copy ownership transfer:** [`CscMat::into_parts`] decomposes an owned CSC
+//!   matrix into `(nrows, ncols, col_ptr, row_idx, values)` in `O(1)` without copying.
+//! - **Configurable AMD dense-row threshold:** [`amd_order_with_dense_factor`] and
+//!   [`amd_order_csc_with_dense_factor`] expose the dense-vertex deferral factor
+//!   (default `10.0`, `f64::INFINITY` to disable deferral).
+//! - **Matrix-free SPD conjugate gradients:** [`solve_spd_cg_op_into`] and
+//!   [`solve_spd_cg_op_unpreconditioned_into`] solve symmetric positive definite systems
+//!   from operator and optional preconditioner callbacks using a reusable [`linearspan_core::Workspace`]
+//!   sized by [`pcg_op_workspace_bytes`].
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -23,7 +35,10 @@ mod equilibration;
 pub mod pcg;
 pub mod spmv;
 
-pub use amd::{AmdOrder, amd_order, amd_order_csc, strict_lnz_for_order};
+pub use amd::{
+    AmdOrder, amd_order, amd_order_csc, amd_order_csc_with_dense_factor,
+    amd_order_with_dense_factor, strict_lnz_for_order,
+};
 pub use banded::{
     BandedCholesky, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
     solve_banded_spd,
@@ -31,7 +46,10 @@ pub use banded::{
 pub use cholesky::SparseCholesky;
 pub use csc::{CscMat, CscView};
 pub use csr::{CsrMat, CsrView};
-pub use pcg::{pcg_workspace_bytes, solve_spd_cg_into};
+pub use pcg::{
+    pcg_op_workspace_bytes, pcg_workspace_bytes, solve_spd_cg_into, solve_spd_cg_op_into,
+    solve_spd_cg_op_unpreconditioned_into,
+};
 pub use spmv::{
     spmm_csr_into, spmm_csr_view_into, spmv_csc, spmv_csc_into, spmv_csr, spmv_csr_into,
     spmv_t_csc_into, spmv_t_csr_into,

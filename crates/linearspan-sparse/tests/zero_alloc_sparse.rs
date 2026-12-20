@@ -18,6 +18,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use linearspan_core::{MatMut, MatRef, Workspace};
+use linearspan_sparse::pcg::{
+    pcg_op_workspace_bytes, solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into,
+};
 use linearspan_sparse::{
     BandedCholesky, CscMat, CsrMat, SparseCholesky, banded_spd_trace_ainv_b_with_workspace,
     pcg_workspace_bytes, solve_spd_cg_into, spmm_csr_into, spmm_csr_view_into, spmv_csc_into,
@@ -158,6 +161,9 @@ fn main() -> Result<(), String> {
     let mut x = vec![0.0_f64; n];
     let bytes = pcg_workspace_bytes(n).map_err(|e| e.to_string())?;
     let mut scratch = Workspace::with_capacity_bytes(bytes).map_err(|e| e.to_string())?;
+    let op_bytes = pcg_op_workspace_bytes(n).map_err(|e| e.to_string())?;
+    let mut op_ws = Workspace::with_capacity_bytes(op_bytes).map_err(|e| e.to_string())?;
+    let inv_diag: Vec<f64> = (0..n).map(|i| 1.0 / (6.0 + 0.1 * (i as f64))).collect();
 
     let b_ncols = 4;
     let b_dense: Vec<f64> = (0..(n * b_ncols))
@@ -261,6 +267,68 @@ fn main() -> Result<(), String> {
     check_zero_allocs("CscMat::solve_spd_cg_into", alloc_count())?;
     if total_method_iters == 0 {
         return Err("CscMat::solve_spd_cg_into unexpectedly executed 0 iterations".to_owned());
+    }
+
+    // Matrix-free PCG (`solve_spd_cg_op_into` and `solve_spd_cg_op_unpreconditioned_into`) must
+    // perform 0 heap allocations starting from the very first call on a pre-sized `op_ws`.
+    reset_alloc_count();
+    let mut total_op_iters = 0_usize;
+    let csc_view = csc.as_view();
+    for _ in 0..5 {
+        x.fill(0.0);
+        total_op_iters += solve_spd_cg_op_into(
+            n,
+            |p, ap| spmv_csc_into(csc_view, p, ap),
+            |r, z| {
+                for ((zi, &ri), &di) in z.iter_mut().zip(r.iter()).zip(inv_diag.iter()) {
+                    *zi = ri * di;
+                }
+                Ok(())
+            },
+            &rhs,
+            &mut x,
+            1e-12,
+            500,
+            &mut op_ws,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("solve_spd_cg_op_into", alloc_count())?;
+    if total_op_iters == 0 || op_ws.capacity_bytes() != op_bytes {
+        return Err(format!(
+            "solve_spd_cg_op_into unexpected iters={total_op_iters} or capacity={} != {op_bytes}",
+            op_ws.capacity_bytes()
+        ));
+    }
+
+    reset_alloc_count();
+    let mut total_unpre_iters = 0_usize;
+    for _ in 0..5 {
+        x.fill(0.0);
+        total_unpre_iters += solve_spd_cg_op_unpreconditioned_into(
+            n,
+            |v, av| {
+                for i in 0..v.len() {
+                    let left = if i > 0 { v[i - 1] } else { 0.0 };
+                    let right = if i + 1 < v.len() { v[i + 1] } else { 0.0 };
+                    av[i] = 4.0 * v[i] - left - right;
+                }
+                Ok(())
+            },
+            &rhs,
+            &mut x,
+            1e-12,
+            500,
+            &mut op_ws,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("solve_spd_cg_op_unpreconditioned_into", alloc_count())?;
+    if total_unpre_iters == 0 || op_ws.capacity_bytes() != op_bytes {
+        return Err(format!(
+            "solve_spd_cg_op_unpreconditioned_into unexpected iters={total_unpre_iters} or capacity={} != {op_bytes}",
+            op_ws.capacity_bytes()
+        ));
     }
 
     reset_alloc_count();

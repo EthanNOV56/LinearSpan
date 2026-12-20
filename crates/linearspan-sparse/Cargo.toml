@@ -6,7 +6,9 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 documentation = "https://docs.rs/linearspan-sparse"
+readme = "README.md"
 description = "Safe pure-Rust sparse CSC/CSR, AMD ordering, sparse Cholesky, PCG, and banded SPD solvers for LinearSpan"
 keywords.workspace = true
 categories.workspace = true
@@ -25,3 +27,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--html-in-header", "katex-header.html"]

@@ -26,6 +26,14 @@ pub struct ThinSvdBuffer {
     scratch: Scratch,
 }
 
+impl ThinSvdBuffer {
+    /// Creates an empty reusable buffer with no initial heap allocation.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 impl Default for ThinSvdBuffer {
     fn default() -> Self {
         Self {
@@ -974,7 +982,7 @@ mod tests {
 
     #[test]
     fn retry_after_invalid_input_overflow_and_unrepresentable_mode() {
-        let mut out = ThinSvdBuffer::default();
+        let mut out = ThinSvdBuffer::new();
         let mut ws = Workspace::new();
         let valid = Mat::identity(2, 3);
         for values in [
