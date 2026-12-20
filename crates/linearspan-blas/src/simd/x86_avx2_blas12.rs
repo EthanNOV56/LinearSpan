@@ -289,15 +289,33 @@ fn scal_avx2_fma(alpha: f64, x: &mut [f64]) {
     }
 }
 
+/// Exponent offset for the fast `[2^-256, 2^256)` range filter used inside
+/// checked AVX2 GEMV loops. Subtracting this biased exponent leaves exponent
+/// bits 9 and 10 clear iff `|v| in [2^-256, 2^256)`.
+const GEMV_CHECK_FIRST: i64 = (1023 - 256) << 52;
+const _: () = assert!(
+    GEMV_CHECK_FIRST as u64 >= crate::products::FIRST
+        && ((1023 + 256) << 52) <= crate::products::END
+);
+
+/// Cold exact `ordinary` verification for a row or column tile whose fast
+/// exponent filter tripped (e.g., on exact `0.0` or edge-of-range ordinary values).
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn all_ordinary_slices<const K: usize>(slices: [&[f64]; K]) -> bool {
+    slices.into_iter().all(|s| full_range_check(s))
+}
+
 /// 4-column fused AVX2+FMA `y <- y + ax0 * c0 + ax1 * c1 + ax2 * c2 + ax3 * c3` reducing `y`
-/// load/store bandwidth by 4x.
+/// load/store bandwidth by 4x. When `CHECK` is true, certifies all four columns are `ordinary`.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 #[allow(
     clippy::too_many_arguments,
     reason = "Internal 4-column fused AXPY primitive passes 4 column slices and scalars directly."
 )]
-fn axpy4_cols_avx2_fma(
+fn axpy4_cols_avx2_fma<const CHECK: bool>(
     y: &mut [f64],
     c0: &[f64],
     c1: &[f64],
@@ -307,11 +325,18 @@ fn axpy4_cols_avx2_fma(
     ax1: f64,
     ax2: f64,
     ax3: f64,
-) {
+) -> bool {
+    use std::arch::x86_64::{
+        _mm256_add_epi64, _mm256_castpd_si256, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_setzero_si256, _mm256_testz_si256,
+    };
     let v_ax0 = _mm256_set1_pd(ax0);
     let v_ax1 = _mm256_set1_pd(ax1);
     let v_ax2 = _mm256_set1_pd(ax2);
     let v_ax3 = _mm256_set1_pd(ax3);
+    let neg_first = _mm256_set1_epi64x(-GEMV_CHECK_FIRST);
+    let mut f0 = _mm256_setzero_si256();
+    let mut f1 = _mm256_setzero_si256();
 
     let (y8, y_tail) = y.as_chunks_mut::<8>();
     let (c0_8, c0_t) = c0.as_chunks::<8>();
@@ -334,14 +359,16 @@ fn axpy4_cols_avx2_fma(
 
         let mut yv0 = loadu_pd4(&yc[0]);
         let mut yv1 = loadu_pd4(&yc[1]);
-        yv0 = _mm256_fmadd_pd(v_ax0, loadu_pd4(&a0[0]), yv0);
-        yv1 = _mm256_fmadd_pd(v_ax0, loadu_pd4(&a0[1]), yv1);
-        yv0 = _mm256_fmadd_pd(v_ax1, loadu_pd4(&a1[0]), yv0);
-        yv1 = _mm256_fmadd_pd(v_ax1, loadu_pd4(&a1[1]), yv1);
-        yv0 = _mm256_fmadd_pd(v_ax2, loadu_pd4(&a2[0]), yv0);
-        yv1 = _mm256_fmadd_pd(v_ax2, loadu_pd4(&a2[1]), yv1);
-        yv0 = _mm256_fmadd_pd(v_ax3, loadu_pd4(&a3[0]), yv0);
-        yv1 = _mm256_fmadd_pd(v_ax3, loadu_pd4(&a3[1]), yv1);
+        for (v_ax, col) in [(v_ax0, a0), (v_ax1, a1), (v_ax2, a2), (v_ax3, a3)] {
+            let x0 = loadu_pd4(&col[0]);
+            let x1 = loadu_pd4(&col[1]);
+            yv0 = _mm256_fmadd_pd(v_ax, x0, yv0);
+            yv1 = _mm256_fmadd_pd(v_ax, x1, yv1);
+            if CHECK {
+                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(x0), neg_first));
+                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(x1), neg_first));
+            }
+        }
         storeu_pd4(&mut yc[0], yv0);
         storeu_pd4(&mut yc[1], yv1);
     }
@@ -360,11 +387,26 @@ fn axpy4_cols_avx2_fma(
         .zip(c3_4.iter())
     {
         let mut yv = loadu_pd4(yv_dst);
-        yv = _mm256_fmadd_pd(v_ax0, loadu_pd4(v0), yv);
-        yv = _mm256_fmadd_pd(v_ax1, loadu_pd4(v1), yv);
-        yv = _mm256_fmadd_pd(v_ax2, loadu_pd4(v2), yv);
-        yv = _mm256_fmadd_pd(v_ax3, loadu_pd4(v3), yv);
+        for (v_ax, col) in [(v_ax0, v0), (v_ax1, v1), (v_ax2, v2), (v_ax3, v3)] {
+            let xv = loadu_pd4(col);
+            yv = _mm256_fmadd_pd(v_ax, xv, yv);
+            if CHECK {
+                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(xv), neg_first));
+            }
+        }
         storeu_pd4(yv_dst, yv);
+    }
+
+    if CHECK {
+        let fast_ok =
+            _mm256_testz_si256(_mm256_or_si256(f0, f1), _mm256_set1_epi64x(0x600 << 52)) != 0;
+        let rem_ok = y_rem.is_empty()
+            || [c0_r, c1_r, c2_r, c3_r]
+                .into_iter()
+                .all(|s| s.iter().all(|&v| crate::products::ordinary(v)));
+        if !rem_ok || (!fast_ok && !all_ordinary_slices([c0, c1, c2, c3])) {
+            return false;
+        }
     }
 
     for (i, yv) in y_rem.iter_mut().enumerate() {
@@ -375,6 +417,61 @@ fn axpy4_cols_avx2_fma(
         acc = ax3.mul_add(c3_r[i], acc);
         *yv = acc;
     }
+    true
+}
+
+/// Inner column-major 4-column blocked loop shared by unchecked and checked GEMV.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gemv_col_body<const CHECK: bool>(
+    y: &mut [f64],
+    alpha: f64,
+    a_data: &[f64],
+    lda: usize,
+    m: usize,
+    x: &[f64],
+) -> bool {
+    let n = x.len();
+    let mut j = 0_usize;
+    while j + 4 <= n {
+        let ax0 = alpha * x[j];
+        let ax1 = alpha * x[j + 1];
+        let ax2 = alpha * x[j + 2];
+        let ax3 = alpha * x[j + 3];
+        let c0 = &a_data[j * lda..j * lda + m];
+        let c1 = &a_data[(j + 1) * lda..(j + 1) * lda + m];
+        let c2 = &a_data[(j + 2) * lda..(j + 2) * lda + m];
+        let c3 = &a_data[(j + 3) * lda..(j + 3) * lda + m];
+
+        if ax0 != 0.0 && ax1 != 0.0 && ax2 != 0.0 && ax3 != 0.0 {
+            if !axpy4_cols_avx2_fma::<CHECK>(y, c0, c1, c2, c3, ax0, ax1, ax2, ax3) {
+                return false;
+            }
+        } else {
+            for (axk, ck) in [(ax0, c0), (ax1, c1), (ax2, c2), (ax3, c3)] {
+                if axk != 0.0 {
+                    if CHECK && !clean_strip::<true>(ck) {
+                        return false;
+                    }
+                    axpy_avx2_fma(axk, ck, y);
+                }
+            }
+        }
+        j += 4;
+    }
+
+    while j < n {
+        let axj = alpha * x[j];
+        if axj != 0.0 {
+            let col = &a_data[j * lda..j * lda + m];
+            if CHECK && !clean_strip::<true>(col) {
+                return false;
+            }
+            axpy_avx2_fma(axj, col, y);
+        }
+        j += 1;
+    }
+    true
 }
 
 /// Column-major 4-column register-blocked AVX2+FMA `y <- beta * y + alpha * A * x`.
@@ -396,62 +493,337 @@ fn gemv_col_avx2_fma(
     if alpha == 0.0 || x.is_empty() || m == 0 {
         return;
     }
-
-    let n = x.len();
-    let mut j = 0_usize;
-    while j + 4 <= n {
-        let ax0 = alpha * x[j];
-        let ax1 = alpha * x[j + 1];
-        let ax2 = alpha * x[j + 2];
-        let ax3 = alpha * x[j + 3];
-        let c0 = &a_data[j * lda..j * lda + m];
-        let c1 = &a_data[(j + 1) * lda..(j + 1) * lda + m];
-        let c2 = &a_data[(j + 2) * lda..(j + 2) * lda + m];
-        let c3 = &a_data[(j + 3) * lda..(j + 3) * lda + m];
-
-        if ax0 != 0.0 && ax1 != 0.0 && ax2 != 0.0 && ax3 != 0.0 {
-            axpy4_cols_avx2_fma(y, c0, c1, c2, c3, ax0, ax1, ax2, ax3);
-        } else {
-            if ax0 != 0.0 {
-                axpy_avx2_fma(ax0, c0, y);
-            }
-            if ax1 != 0.0 {
-                axpy_avx2_fma(ax1, c1, y);
-            }
-            if ax2 != 0.0 {
-                axpy_avx2_fma(ax2, c2, y);
-            }
-            if ax3 != 0.0 {
-                axpy_avx2_fma(ax3, c3, y);
-            }
-        }
-        j += 4;
-    }
-
-    while j < n {
-        let axj = alpha * x[j];
-        if axj != 0.0 {
-            axpy_avx2_fma(axj, &a_data[j * lda..j * lda + m], y);
-        }
-        j += 1;
-    }
+    let _ = gemv_col_body::<false>(y, alpha, a_data, lda, m, x);
 }
 
-const GEMV_LONG_ROW: usize = 256;
-
-/// Row-major (or transposed column-major) AVX2+FMA GEMV. Interleave independent
-/// rows to hide FMA latency without splitting any of a dot's four ordered lanes.
-/// Return the number of rows committed. The first failed tile and every
-/// later row are untouched so a checked trial can resume at that tile.
+/// Checked single-pass column-major AVX2+FMA GEMV staging only `staged[..m]`.
+/// Skips columns where `x[j] == 0.0` (matching masked-zero semantics) and
+/// returns `true` iff `x`, active `y_in`, and all active columns are `ordinary`.
 #[target_feature(enable = "avx2,fma")]
-fn gemv_row_avx2_fma<const CHECK: bool>(
+fn gemv_col_checked_avx2_fma(
     beta: f64,
-    y: &mut [f64],
+    y_in: &[f64],
+    staged: &mut [std::mem::MaybeUninit<f64>],
     alpha: f64,
     a_data: &[f64],
     lda: usize,
     x: &[f64],
-) -> usize {
+) -> bool {
+    let inputs_ok = if beta == 0.0 {
+        ordinary_strips([x])
+    } else {
+        ordinary_strips([x, y_in])
+    };
+    if !inputs_ok {
+        return false;
+    }
+
+    let m = y_in.len();
+    if beta == 0.0 {
+        for slot in staged.iter_mut() {
+            slot.write(0.0);
+        }
+    } else if beta == 1.0 {
+        for (slot, &v) in staged.iter_mut().zip(y_in.iter()) {
+            slot.write(v);
+        }
+    } else {
+        for (slot, &v) in staged.iter_mut().zip(y_in.iter()) {
+            slot.write(beta * v);
+        }
+    }
+    let ptr = staged.as_mut_ptr().cast::<f64>();
+    // SAFETY: Every element of `staged[..m]` was initialized above,
+    // `MaybeUninit<f64>` is `#[repr(transparent)]` over `f64`, `ptr` preserves
+    // `staged`'s exclusive mutable provenance for `m` elements, and `staged`
+    // is not accessed while `y_buf` is live.
+    let y_buf = unsafe { std::slice::from_raw_parts_mut(ptr, m) };
+    gemv_col_body::<true>(y_buf, alpha, a_data, lda, m, x)
+}
+
+const GEMV_LONG_ROW: usize = 256;
+
+/// Eight-row AVX2+FMA inner loop unrolled by `8` columns (`2` YMM vectors of `x`
+/// reused across `8` rows per iteration). `8` independent FMA accumulators
+/// saturate dual-issue 4-cycle FMA pipes while `2` independent flag accumulators
+/// break the serial `vpor` chain without spilling any YMM registers.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gemv_block8_w8<const CHECK: bool>(
+    x: &[[f64; 8]],
+    rows: [&[[f64; 8]]; 8],
+    acc: &mut [__m256d; 8],
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::{
+        _mm256_add_epi64, _mm256_castpd_si256, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_setzero_si256,
+    };
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+    let neg_first = _mm256_set1_epi64x(-GEMV_CHECK_FIRST);
+    let [
+        mut a0,
+        mut a1,
+        mut a2,
+        mut a3,
+        mut a4,
+        mut a5,
+        mut a6,
+        mut a7,
+    ] = *acc;
+    let mut f0 = _mm256_setzero_si256();
+    let mut f1 = _mm256_setzero_si256();
+
+    for ((((((((xb, b0), b1), b2), b3), b4), b5), b6), b7) in x
+        .iter()
+        .zip(r0.iter())
+        .zip(r1.iter())
+        .zip(r2.iter())
+        .zip(r3.iter())
+        .zip(r4.iter())
+        .zip(r5.iter())
+        .zip(r6.iter())
+        .zip(r7.iter())
+    {
+        let xc = xb.as_chunks::<4>().0;
+        let cols = [b0, b1, b2, b3, b4, b5, b6, b7].map(|b| b.as_chunks::<4>().0);
+        for p in 0..2 {
+            let xv = loadu_pd4(&xc[p]);
+            let v0 = loadu_pd4(&cols[0][p]);
+            a0 = _mm256_fmadd_pd(v0, xv, a0);
+            if CHECK {
+                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v0), neg_first));
+            }
+            let v1 = loadu_pd4(&cols[1][p]);
+            a1 = _mm256_fmadd_pd(v1, xv, a1);
+            if CHECK {
+                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v1), neg_first));
+            }
+            let v2 = loadu_pd4(&cols[2][p]);
+            a2 = _mm256_fmadd_pd(v2, xv, a2);
+            if CHECK {
+                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v2), neg_first));
+            }
+            let v3 = loadu_pd4(&cols[3][p]);
+            a3 = _mm256_fmadd_pd(v3, xv, a3);
+            if CHECK {
+                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v3), neg_first));
+            }
+            let v4 = loadu_pd4(&cols[4][p]);
+            a4 = _mm256_fmadd_pd(v4, xv, a4);
+            if CHECK {
+                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v4), neg_first));
+            }
+            let v5 = loadu_pd4(&cols[5][p]);
+            a5 = _mm256_fmadd_pd(v5, xv, a5);
+            if CHECK {
+                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v5), neg_first));
+            }
+            let v6 = loadu_pd4(&cols[6][p]);
+            a6 = _mm256_fmadd_pd(v6, xv, a6);
+            if CHECK {
+                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v6), neg_first));
+            }
+            let v7 = loadu_pd4(&cols[7][p]);
+            a7 = _mm256_fmadd_pd(v7, xv, a7);
+            if CHECK {
+                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v7), neg_first));
+            }
+        }
+    }
+
+    *acc = [a0, a1, a2, a3, a4, a5, a6, a7];
+    if CHECK {
+        _mm256_or_si256(f0, f1)
+    } else {
+        _mm256_setzero_si256()
+    }
+}
+
+/// Four-row AVX2+FMA inner loop unrolled by `8` columns (`2` YMM vectors of `x`
+/// reused across `4` rows per iteration) with `4` independent flag lanes.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gemv_block4_w8<const CHECK: bool>(
+    x: &[[f64; 8]],
+    rows: [&[[f64; 8]]; 4],
+    acc: &mut [__m256d; 4],
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::{
+        _mm256_add_epi64, _mm256_castpd_si256, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_setzero_si256,
+    };
+    let [r0, r1, r2, r3] = rows;
+    let neg_first = _mm256_set1_epi64x(-GEMV_CHECK_FIRST);
+    let [mut a0, mut a1, mut a2, mut a3] = *acc;
+    let mut f0 = _mm256_setzero_si256();
+    let mut f1 = _mm256_setzero_si256();
+    let mut f2 = _mm256_setzero_si256();
+    let mut f3 = _mm256_setzero_si256();
+
+    for ((((xb, b0), b1), b2), b3) in x
+        .iter()
+        .zip(r0.iter())
+        .zip(r1.iter())
+        .zip(r2.iter())
+        .zip(r3.iter())
+    {
+        let xc = xb.as_chunks::<4>().0;
+        let cols = [b0, b1, b2, b3].map(|b| b.as_chunks::<4>().0);
+        for p in 0..2 {
+            let xv = loadu_pd4(&xc[p]);
+            let v0 = loadu_pd4(&cols[0][p]);
+            let v1 = loadu_pd4(&cols[1][p]);
+            let v2 = loadu_pd4(&cols[2][p]);
+            let v3 = loadu_pd4(&cols[3][p]);
+            a0 = _mm256_fmadd_pd(v0, xv, a0);
+            a1 = _mm256_fmadd_pd(v1, xv, a1);
+            a2 = _mm256_fmadd_pd(v2, xv, a2);
+            a3 = _mm256_fmadd_pd(v3, xv, a3);
+            if CHECK {
+                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v0), neg_first));
+                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v1), neg_first));
+                f2 = _mm256_or_si256(f2, _mm256_add_epi64(_mm256_castpd_si256(v2), neg_first));
+                f3 = _mm256_or_si256(f3, _mm256_add_epi64(_mm256_castpd_si256(v3), neg_first));
+            }
+        }
+    }
+
+    *acc = [a0, a1, a2, a3];
+    if CHECK {
+        _mm256_or_si256(_mm256_or_si256(f0, f1), _mm256_or_si256(f2, f3))
+    } else {
+        _mm256_setzero_si256()
+    }
+}
+
+/// Shared row-tile dot-product driver for `ROWS` (`4` or `8`) consecutive rows,
+/// preserving exact `dot_scalar_4way` reduction order across alignment peeling
+/// and tail lengths. When `CHECK` is true, certifies every entry in all `ROWS`
+/// rows is `ordinary`, returning `None` otherwise.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gemv_dots<const ROWS: usize, const CHECK: bool>(
+    data: &[f64],
+    i: usize,
+    lda: usize,
+    x: &[f64],
+    lead: usize,
+    block_loop: impl FnOnce(
+        &[[f64; 8]],
+        [&[[f64; 8]]; ROWS],
+        &mut [__m256d; ROWS],
+    ) -> std::arch::x86_64::__m256i,
+) -> Option<[f64; ROWS]> {
+    use std::arch::x86_64::{
+        _mm256_add_epi64, _mm256_and_pd, _mm256_andnot_pd, _mm256_blendv_pd, _mm256_castpd_si256,
+        _mm256_castsi256_pd, _mm256_cmpgt_epi64, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_setr_epi64x, _mm256_testz_si256,
+    };
+    let n = x.len();
+    let rows: [&[f64]; ROWS] = std::array::from_fn(|r| {
+        let start = (i + r) * lda;
+        &data[start..start + n]
+    });
+    let full = n / 4 * 4;
+    let mut acc = [_mm256_setzero_pd(); ROWS];
+    let end = full - (4 - lead) % 4;
+    let mask = if lead != 0 {
+        let m = _mm256_castsi256_pd(_mm256_cmpgt_epi64(
+            _mm256_set1_epi64x(lead as i64),
+            _mm256_setr_epi64x(0, 1, 2, 3),
+        ));
+        let xv = _mm256_and_pd(m, loadu_pd4(&x.as_chunks::<4>().0[0]));
+        for r in 0..ROWS {
+            let a = _mm256_and_pd(m, loadu_pd4(&rows[r].as_chunks::<4>().0[0]));
+            acc[r] = rotate_left(_mm256_fmadd_pd(a, xv, _mm256_setzero_pd()), lead);
+        }
+        m
+    } else {
+        _mm256_setzero_pd()
+    };
+
+    let (blocks, rest) = x[lead..end].as_chunks::<8>();
+    let strips = rows.map(|row| row[lead..end].as_chunks::<8>());
+    let mut flags = block_loop(blocks, strips.map(|s| s.0), &mut acc);
+
+    if let Some(chunk) = rest.first_chunk::<4>() {
+        let xv = loadu_pd4(chunk);
+        let neg_first = _mm256_set1_epi64x(-GEMV_CHECK_FIRST);
+        for (a_slot, (_, rr)) in acc.iter_mut().zip(strips) {
+            let v = loadu_pd4(&rr.as_chunks::<4>().0[0]);
+            if CHECK {
+                flags = _mm256_or_si256(flags, _mm256_add_epi64(_mm256_castpd_si256(v), neg_first));
+            }
+            *a_slot = _mm256_fmadd_pd(v, xv, *a_slot);
+        }
+    }
+
+    if CHECK {
+        let fast_ok = _mm256_testz_si256(flags, _mm256_set1_epi64x(0x600 << 52)) != 0;
+        let ends_ok = (lead == 0 && end == n)
+            || rows.iter().all(|row| {
+                row[..lead]
+                    .iter()
+                    .chain(&row[end..])
+                    .all(|&v| crate::products::ordinary(v))
+            });
+        if !ends_ok || (!fast_ok && !all_ordinary_slices(rows)) {
+            return None;
+        }
+    }
+
+    if lead != 0 {
+        let last = full / 4 - 1;
+        let xv = _mm256_andnot_pd(mask, loadu_pd4(&x.as_chunks::<4>().0[last]));
+        for r in 0..ROWS {
+            let a = _mm256_andnot_pd(mask, loadu_pd4(&rows[r].as_chunks::<4>().0[last]));
+            let prior = rotate_left(acc[r], 4 - lead);
+            acc[r] = _mm256_blendv_pd(_mm256_fmadd_pd(a, xv, prior), prior, mask);
+        }
+    }
+
+    let mut tails = [0.0; ROWS];
+    for (p, &xv) in x[full..].iter().enumerate() {
+        for r in 0..ROWS {
+            tails[r] = rows[r][full + p].mul_add(xv, tails[r]);
+        }
+    }
+    let mut out = [0.0; ROWS];
+    for (k, (dst, tail)) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(tails.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let t = k * 4;
+        let sums = hsum4_pd(acc[t], acc[t + 1], acc[t + 2], acc[t + 3]);
+        storeu_pd4(dst, _mm256_add_pd(loadu_pd4(&sums), loadu_pd4(tail)));
+    }
+    Some(out)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn scale_dots4(dots: &[f64; 4], y_old: Option<&[f64; 4]>, alpha: f64, beta: f64) -> __m256d {
+    let av = _mm256_set1_pd(alpha);
+    let dv = loadu_pd4(dots);
+    if beta == 0.0 {
+        _mm256_mul_pd(av, dv)
+    } else if let Some(prev) = y_old {
+        if beta == 1.0 {
+            _mm256_fmadd_pd(av, dv, loadu_pd4(prev))
+        } else {
+            _mm256_fmadd_pd(av, dv, _mm256_mul_pd(_mm256_set1_pd(beta), loadu_pd4(prev)))
+        }
+    } else {
+        _mm256_mul_pd(av, dv)
+    }
+}
+
+/// Row-major (or transposed column-major) unchecked AVX2+FMA GEMV.
+#[target_feature(enable = "avx2,fma")]
+fn gemv_row_avx2_fma(beta: f64, y: &mut [f64], alpha: f64, a_data: &[f64], lda: usize, x: &[f64]) {
     let n = x.len();
     if n == 0 || alpha == 0.0 {
         if beta == 0.0 {
@@ -459,43 +831,133 @@ fn gemv_row_avx2_fma<const CHECK: bool>(
         } else if beta != 1.0 {
             scal_avx2_fma(beta, y);
         }
-        return y.len();
+        return;
     }
 
-    let mut i = 0;
-    // Eight independent YMM accumulators share each load of x. Only long
-    // rows amortize aligning the tile and unrolling two vectors at a time.
-    if n >= GEMV_LONG_ROW {
-        while i + 8 <= y.len() {
-            if !gemv_rows::<8, 8, CHECK>(beta, &mut y[i..i + 8], alpha, a_data, i, lda, x) {
-                return i;
-            }
-            i += 8;
-        }
+    let lead = if n >= GEMV_LONG_ROW && lda.is_multiple_of(4) {
+        a_data.as_ptr().align_offset(32) % 4
     } else {
-        while i + 8 <= y.len() {
-            if !gemv_rows::<8, 4, CHECK>(beta, &mut y[i..i + 8], alpha, a_data, i, lda, x) {
-                return i;
-            }
-            i += 8;
+        0
+    };
+    let mut i = 0;
+    while i + 8 <= y.len() {
+        let Some(dots) = gemv_dots::<8, false>(a_data, i, lda, x, lead, |bx, br, acc| {
+            gemv_block8_w8::<false>(bx, br, acc)
+        }) else {
+            return;
+        };
+        let d = dots.as_chunks::<4>().0;
+        let dsts = y[i..i + 8].as_chunks_mut::<4>().0;
+        for k in 0..2 {
+            let v = scale_dots4(&d[k], (beta != 0.0).then_some(&dsts[k]), alpha, beta);
+            storeu_pd4(&mut dsts[k], v);
         }
+        i += 8;
     }
     if i + 4 <= y.len() {
-        if !gemv_rows::<4, 4, CHECK>(beta, &mut y[i..i + 4], alpha, a_data, i, lda, x) {
-            return i;
-        }
+        let Some(dots) = gemv_dots::<4, false>(a_data, i, lda, x, lead, |bx, br, acc| {
+            gemv_block4_w8::<false>(bx, br, acc)
+        }) else {
+            return;
+        };
+        let dst = &mut y[i..i + 4].as_chunks_mut::<4>().0[0];
+        let v = scale_dots4(&dots, (beta != 0.0).then_some(&*dst), alpha, beta);
+        storeu_pd4(dst, v);
         i += 4;
     }
     while i < y.len() {
         let row = &a_data[i * lda..i * lda + n];
-        if CHECK && !clean_strip::<true>(row) {
-            return i;
-        }
         let s = dot_avx2_fma(row, x);
         super::x86_avx2_direct::commit_scalar_entry(&mut y[i], s, alpha, beta, true);
         i += 1;
     }
-    i
+}
+
+/// Checked single-pass row-major AVX2+FMA GEMV writing into uninitialized
+/// stack storage `staged` while reading `y_in` only when `beta != 0.0`.
+/// Returns `true` iff `x`, active `y_in`, and all rows of `a_data` are
+/// `ordinary`, in which case every slot of `staged` is initialized.
+#[target_feature(enable = "avx2,fma")]
+fn gemv_row_checked_avx2_fma(
+    beta: f64,
+    y_in: &[f64],
+    staged: &mut [std::mem::MaybeUninit<f64>],
+    alpha: f64,
+    a_data: &[f64],
+    lda: usize,
+    x: &[f64],
+) -> bool {
+    let inputs_ok = if beta == 0.0 {
+        ordinary_strips([x])
+    } else {
+        ordinary_strips([x, y_in])
+    };
+    if !inputs_ok {
+        return false;
+    }
+
+    let n = x.len();
+    let lead = if n >= GEMV_LONG_ROW && lda.is_multiple_of(4) {
+        a_data.as_ptr().align_offset(32) % 4
+    } else {
+        0
+    };
+    let mut i = 0;
+    while i + 8 <= y_in.len() {
+        let Some(dots) = gemv_dots::<8, true>(a_data, i, lda, x, lead, |bx, br, acc| {
+            gemv_block8_w8::<true>(bx, br, acc)
+        }) else {
+            return false;
+        };
+        let d = dots.as_chunks::<4>().0;
+        let prevs = y_in[i..i + 8].as_chunks::<4>().0;
+        for (k, dst_chunk) in staged[i..i + 8]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let v = scale_dots4(&d[k], (beta != 0.0).then_some(&prevs[k]), alpha, beta);
+            let mut tmp = [0.0_f64; 4];
+            storeu_pd4(&mut tmp, v);
+            for (slot, val) in dst_chunk.iter_mut().zip(tmp) {
+                slot.write(val);
+            }
+        }
+        i += 8;
+    }
+    if i + 4 <= y_in.len() {
+        let Some(dots) = gemv_dots::<4, true>(a_data, i, lda, x, lead, |bx, br, acc| {
+            gemv_block4_w8::<true>(bx, br, acc)
+        }) else {
+            return false;
+        };
+        let prev = (beta != 0.0).then(|| &y_in[i..i + 4].as_chunks::<4>().0[0]);
+        let v = scale_dots4(&dots, prev, alpha, beta);
+        let mut tmp = [0.0_f64; 4];
+        storeu_pd4(&mut tmp, v);
+        for (slot, val) in staged[i..i + 4].iter_mut().zip(tmp) {
+            slot.write(val);
+        }
+        i += 4;
+    }
+    while i < y_in.len() {
+        let row = &a_data[i * lda..i * lda + n];
+        if !clean_strip::<true>(row) {
+            return false;
+        }
+        let s = dot_avx2_fma(row, x);
+        let val = if beta == 0.0 {
+            alpha * s
+        } else if beta == 1.0 {
+            alpha.mul_add(s, y_in[i])
+        } else {
+            alpha.mul_add(s, beta * y_in[i])
+        };
+        staged[i].write(val);
+        i += 1;
+    }
+    true
 }
 
 #[inline]
@@ -508,136 +970,6 @@ fn rotate_left(v: __m256d, shift: usize) -> __m256d {
         3 => _mm256_permute4x64_pd::<0b10_01_00_11>(v),
         _ => v,
     }
-}
-
-/// WIDTH = 8 handles long rows. Short rows and the four-row cleanup
-/// process a single vector per step without peeling for alignment.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn gemv_rows<const ROWS: usize, const WIDTH: usize, const CHECK: bool>(
-    beta: f64,
-    y: &mut [f64],
-    alpha: f64,
-    data: &[f64],
-    i: usize,
-    lda: usize,
-    x: &[f64],
-) -> bool {
-    use std::arch::x86_64::{
-        _mm256_add_epi64, _mm256_and_pd, _mm256_andnot_pd, _mm256_blendv_pd, _mm256_castpd_si256,
-        _mm256_castsi256_pd, _mm256_cmpgt_epi64, _mm256_or_si256, _mm256_set1_epi64x,
-        _mm256_setr_epi64x, _mm256_setzero_si256, _mm256_testz_si256,
-    };
-    let rows: [_; ROWS] = std::array::from_fn(|r| {
-        let start = (i + r) * lda;
-        &data[start..start + x.len()]
-    });
-    let full = x.len() / 4 * 4;
-    let mut acc = [_mm256_setzero_pd(); ROWS];
-
-    // For rows with a common misalignment, peel one partial vector at
-    // each end. Column j now belongs to lane (j - lead) mod 4. Mask both
-    // operands so inactive lanes never multiply a zero by an infinity.
-    let lead = if WIDTH == 8 && x.len() >= GEMV_LONG_ROW && lda.is_multiple_of(4) {
-        data.as_ptr().align_offset(32) % 4
-    } else {
-        0
-    };
-    let end = full - (4 - lead) % 4;
-    let mask = _mm256_castsi256_pd(_mm256_cmpgt_epi64(
-        _mm256_set1_epi64x(lead as i64),
-        _mm256_setr_epi64x(0, 1, 2, 3),
-    ));
-    if lead != 0 {
-        let xv = _mm256_and_pd(mask, loadu_pd4(&x.as_chunks::<4>().0[0]));
-        for r in 0..ROWS {
-            let a = _mm256_and_pd(mask, loadu_pd4(&rows[r].as_chunks::<4>().0[0]));
-            acc[r] = rotate_left(_mm256_fmadd_pd(a, xv, _mm256_setzero_pd()), lead);
-        }
-    }
-
-    let (blocks, rest) = x[lead..end].as_chunks::<WIDTH>();
-    let strips = rows.map(|row| row[lead..end].as_chunks::<WIDTH>());
-    // Subtract the biased exponent of 2^-256. Exponent bits 9 and 10
-    // are both clear exactly in [2^-256, 2^256) in magnitude. The sign
-    // bit is irrelevant. Zero also asks for the ordinary range scan.
-    const FIRST: i64 = (1023 - 256) << 52;
-    const _: () = assert!(
-        FIRST as u64 >= crate::products::FIRST && ((1023 + 256) << 52) <= crate::products::END
-    );
-    let mut flags = _mm256_setzero_si256();
-    for (j, block) in blocks.iter().enumerate() {
-        for (p, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            let xv = loadu_pd4(chunk);
-            for r in 0..ROWS {
-                let a = loadu_pd4(&strips[r].0[j].as_chunks::<4>().0[p]);
-                if CHECK {
-                    let shifted =
-                        _mm256_add_epi64(_mm256_castpd_si256(a), _mm256_set1_epi64x(-FIRST));
-                    flags = _mm256_or_si256(flags, shifted);
-                }
-                acc[r] = _mm256_fmadd_pd(a, xv, acc[r]);
-            }
-        }
-    }
-    if CHECK {
-        // Only full blocks participated. Inspect the original entries
-        // outside them, including the partial vectors at both ends.
-        if _mm256_testz_si256(flags, _mm256_set1_epi64x(0x600 << 52)) == 0
-            || rows.iter().any(|row| {
-                row[..lead]
-                    .iter()
-                    .chain(&row[end - rest.len()..])
-                    .any(|&v| !crate::products::ordinary(v))
-            })
-        {
-            return false;
-        }
-    }
-    if let Some(chunk) = rest.first_chunk::<4>() {
-        let xv = loadu_pd4(chunk);
-        for r in 0..ROWS {
-            let a = loadu_pd4(&strips[r].1.as_chunks::<4>().0[0]);
-            acc[r] = _mm256_fmadd_pd(a, xv, acc[r]);
-        }
-    }
-
-    // Restore the original lane order. Only the high 4 - lead lanes have
-    // one FMA left. Select the low lanes unchanged, including signed zero.
-    if lead != 0 {
-        let last = full / 4 - 1;
-        let xv = _mm256_andnot_pd(mask, loadu_pd4(&x.as_chunks::<4>().0[last]));
-        for r in 0..ROWS {
-            let a = _mm256_andnot_pd(mask, loadu_pd4(&rows[r].as_chunks::<4>().0[last]));
-            let prior = rotate_left(acc[r], 4 - lead);
-            acc[r] = _mm256_blendv_pd(_mm256_fmadd_pd(a, xv, prior), prior, mask);
-        }
-    }
-    let mut tails = [0.0; ROWS];
-    for (p, &xv) in x[full..].iter().enumerate() {
-        for r in 0..ROWS {
-            tails[r] = rows[r][full + p].mul_add(xv, tails[r]);
-        }
-    }
-    for (k, dst) in y.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let t = k * 4;
-        let sums = hsum4_pd(acc[t], acc[t + 1], acc[t + 2], acc[t + 3]);
-        let dots = _mm256_add_pd(loadu_pd4(&sums), loadu_pd4(&tails.as_chunks::<4>().0[k]));
-        let av = _mm256_set1_pd(alpha);
-        let value = if beta == 0.0 {
-            _mm256_mul_pd(av, dots)
-        } else if beta == 1.0 {
-            _mm256_fmadd_pd(av, dots, loadu_pd4(dst))
-        } else {
-            _mm256_fmadd_pd(
-                av,
-                dots,
-                _mm256_mul_pd(_mm256_set1_pd(beta), loadu_pd4(dst)),
-            )
-        };
-        storeu_pd4(dst, value);
-    }
-    true
 }
 
 /// Fused single-pass 1-column AVX2+FMA `y_tail += ax * col` AND `return dot(col, x_tail)`.
@@ -1063,8 +1395,10 @@ pub(crate) fn scal_avx2(alpha: f64, x: &mut [f64]) {
     unsafe { scal_avx2_fma(alpha, x) }
 }
 
-/// Certify the matrix while computing into a bounded temporary. If a
-/// check fails the original validator still controls all error reporting.
+/// Certify the matrix while computing into a bounded uninitialized stack
+/// buffer (for both unit-strided row-major and column-major views). On any
+/// non-ordinary input, `y` remains unmodified and the caller falls back to the
+/// canonical validator for exact error reporting.
 pub(crate) fn try_checked_gemv(
     beta: f64,
     y: &mut [f64],
@@ -1072,46 +1406,34 @@ pub(crate) fn try_checked_gemv(
     a: MatRef<'_, f64>,
     x: &[f64],
 ) -> bool {
-    // Limit stack use to 8 KiB and skip trials when zeroing that
-    // scratch costs more traffic than the matrix scan we could save.
+    // Limit stack staging to 8 KiB without zero-initializing unused capacity.
     const CAPACITY: usize = 1024;
-    let Some((data, lda)) = a.try_strided_row_major() else {
+    if !has_avx2_fma() || !(1..=CAPACITY).contains(&y.len()) || x.len() < 4 {
+        return false;
+    }
+    let mut scratch = [std::mem::MaybeUninit::<f64>::uninit(); CAPACITY];
+    let staged = &mut scratch[..y.len()];
+    let ok = if let Some((data, lda)) = a.try_strided_row_major() {
+        // SAFETY: AVX2+FMA checked above. Row spans, `x`, and `y` are
+        // dimension-checked shared slices; `staged` is exclusive stack storage
+        // disjoint from `y`. All vector loads/stores use checked array refs.
+        unsafe { gemv_row_checked_avx2_fma(beta, y, staged, alpha, data, lda, x) }
+    } else if let Some((data, lda)) = a.try_strided_col_major() {
+        // SAFETY: AVX2+FMA checked above. Column spans, `x`, and `y` are
+        // dimension-checked shared slices; `staged` is exclusive stack storage
+        // disjoint from `y`. All vector loads/stores use checked array refs.
+        unsafe { gemv_col_checked_avx2_fma(beta, y, staged, alpha, data, lda, x) }
+    } else {
         return false;
     };
-    if !has_avx2_fma()
-        || !(4..=CAPACITY).contains(&y.len())
-        || x.len() < 4
-        || y.len().saturating_mul(x.len()) < CAPACITY
-        || (beta != 0.0 && y.iter().any(|&v| !crate::products::ordinary(v)))
-    {
+    if !ok {
         return false;
     }
-    let mut scratch = [0.; CAPACITY];
-    let staged = &mut scratch[..y.len()];
-    if beta != 0.0 {
-        staged.copy_from_slice(y);
+    for (dst, src) in y.iter_mut().zip(staged.iter()) {
+        // SAFETY: The checked kernel returned `true`, which only happens after
+        // initializing every slot in `staged[..y.len()]`.
+        *dst = unsafe { src.assume_init() };
     }
-    // SAFETY: Both target features checked above. Matrix row spans and x
-    // are dimension-checked shared slices, staged is exclusive and disjoint.
-    // All vector loads/stores use checked, possibly unaligned array references.
-    let done = unsafe { gemv_row_avx2_fma::<true>(beta, staged, alpha, data, lda, x) };
-    if done == 0 {
-        return false;
-    }
-    if done < staged.len() {
-        // A late zero can fail the conservative test. Keep the prefix
-        // private and validate the suffix before completing that product.
-        // Genuine exceptions return to the original view for error indices.
-        let Ok(tail) = a.subrows(done, staged.len() - done) else {
-            return false;
-        };
-        if !scan_fast_path::<true>(tail, false)
-            || !try_gemv_avx2(beta, &mut staged[done..], alpha, tail, x)
-        {
-            return false;
-        }
-    }
-    y.copy_from_slice(staged);
     true
 }
 
@@ -1132,7 +1454,7 @@ pub(crate) fn try_gemv_avx2(
         // SAFETY: AVX2+FMA checked above. The view validates each row span,
         // x has one entry per column, and y is exclusive. All vector loads
         // and stores use checked array references and permit unaligned data.
-        unsafe { gemv_row_avx2_fma::<false>(beta, y, alpha, a_data, lda, x) };
+        unsafe { gemv_row_avx2_fma(beta, y, alpha, a_data, lda, x) };
         return true;
     }
     if let Some((a_data, lda)) = a.try_strided_col_major() {
@@ -1188,8 +1510,8 @@ mod tests {
     use linearspan_core::{Mat, MatMut};
 
     use super::{
-        axpy_avx2, dot_avx2, has_avx2_fma, scal_avx2, try_gemv_avx2, try_ger_avx2,
-        try_symv_lower_avx2,
+        axpy_avx2, dot_avx2, has_avx2_fma, scal_avx2, try_checked_gemv, try_gemv_avx2,
+        try_ger_avx2, try_symv_lower_avx2,
     };
     use crate::simd::{axpy_scalar_4way, dot_scalar_4way, scal_scalar_4way};
 
@@ -1606,6 +1928,87 @@ mod tests {
                     non_unit.as_ref(),
                     &sx
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn try_checked_gemv_row_and_col_staging_and_fail_closed() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let poison = f64::from_bits(0x7ff8_0000_0000_00cd);
+        let shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(3, 5), (9, 12)]
+        } else {
+            &[(1, 4), (3, 5), (7, 12), (9, 13), (15, 252)]
+        };
+        for &(m, n) in shapes {
+            let mut a_cm = Mat::from_fn(m + 2, n + 1, |i, j| {
+                if (i + j) % 11 == 0 {
+                    0.0
+                } else {
+                    ((i * 13 + j * 7 + 1) % 53) as f64 * 0.125 - 1.5
+                }
+            });
+            let mut a_rm = a_cm.to_row_major();
+            let x: Vec<f64> = (0..n).map(|j| (j as f64) * 0.25 + 0.5).collect();
+
+            for beta in [0.0, 1.0, -0.75] {
+                let y_init: Vec<f64> = (0..m)
+                    .map(|i| {
+                        if beta == 0.0 {
+                            poison
+                        } else {
+                            (i as f64) * 0.5 - 1.0
+                        }
+                    })
+                    .collect();
+
+                for is_row in [true, false] {
+                    let view = if is_row {
+                        a_rm.as_ref().submatrix(1, 0, m, n).unwrap()
+                    } else {
+                        a_cm.as_ref().submatrix(1, 0, m, n).unwrap()
+                    };
+                    let mut got = y_init.clone();
+                    let mut want = y_init.clone();
+                    assert!(try_checked_gemv(beta, &mut got, -1.25, view, &x));
+                    assert!(try_gemv_avx2(beta, &mut want, -1.25, view, &x));
+                    for i in 0..m {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            want[i].to_bits(),
+                            "m={m} n={n} is_row={is_row} beta={beta} i={i}"
+                        );
+                    }
+
+                    // Active non-finite entry in matrix leaves `y` untouched bitwise.
+                    let saved = if is_row {
+                        let old = a_rm[(m, n - 1)];
+                        a_rm[(m, n - 1)] = poison;
+                        old
+                    } else {
+                        let old = a_cm[(m, n - 1)];
+                        a_cm[(m, n - 1)] = poison;
+                        old
+                    };
+                    let bad_view = if is_row {
+                        a_rm.as_ref().submatrix(1, 0, m, n).unwrap()
+                    } else {
+                        a_cm.as_ref().submatrix(1, 0, m, n).unwrap()
+                    };
+                    let mut untouched = y_init.clone();
+                    assert!(!try_checked_gemv(beta, &mut untouched, -1.25, bad_view, &x));
+                    for i in 0..m {
+                        assert_eq!(untouched[i].to_bits(), y_init[i].to_bits());
+                    }
+                    if is_row {
+                        a_rm[(m, n - 1)] = saved;
+                    } else {
+                        a_cm[(m, n - 1)] = saved;
+                    }
+                }
             }
         }
     }

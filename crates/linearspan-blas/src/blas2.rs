@@ -243,11 +243,12 @@ fn gemv_checked<const T: bool>(
     }
 
     // Three ordinary factors have no product bits below 2^-996.
-    let common = ordinary_slice("x", x)? && ordinary(alpha) && ordinary(beta);
+    let ordinary_scalars = ordinary(alpha) && ordinary(beta);
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if common && crate::simd::try_checked_gemv(beta, y, alpha, op, x) {
+    if ordinary_scalars && crate::simd::try_checked_gemv(beta, y, alpha, op, x) {
         return Ok(());
     }
+    let common = ordinary_slice("x", x)? && ordinary_scalars;
     let matrix = gemv_matrix::<T>(a, x)?;
     let output = beta == 0.0 || ordinary_slice("y", y)?;
     if common && matrix && output {
