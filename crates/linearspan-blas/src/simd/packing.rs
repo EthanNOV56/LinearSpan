@@ -24,7 +24,9 @@ pub(crate) const NR: usize = 6;
 pub(crate) use super::PRODUCT_DEPTH as KC;
 
 /// Portable L2/L3 cache byte defaults used when runtime cache topology is unavailable.
+#[cfg(not(miri))]
 const DEFAULT_L2_BYTES: usize = 512 * 1024;
+#[cfg(not(miri))]
 const DEFAULT_L3_BYTES: usize = 8 * 1024 * 1024;
 
 /// Analytical bounds for cache-derived L2 panel height `MC` (multiple of `2 * MR = 16`)
@@ -45,10 +47,8 @@ pub(crate) const NC_MAX: usize = 1536;
 #[cfg(miri)]
 pub(crate) const MC_MIN: usize = 16;
 #[cfg(miri)]
-pub(crate) const MC_MAX: usize = 16;
-#[cfg(miri)]
 pub(crate) const NC_MIN: usize = 24;
-#[cfg(miri)]
+#[cfg(all(miri, feature = "rayon"))]
 pub(crate) const NC_MAX: usize = 24;
 
 /// Maximum leading dimension / outer extent for unpacked compact streaming kernels
@@ -65,14 +65,12 @@ pub(crate) const STREAM_DIM_MAX: usize = 32;
 ///   multiple of `2 * MR = 16` and clamped to `[MC_MIN, MC_MAX]`.
 /// - Packed `B` (`KC * NC * 8` bytes) targets ~25% of shared L3, rounded down to a
 ///   multiple of `NR = 6` and clamped to `[NC_MIN, NC_MAX]`.
+#[cfg(not(miri))]
 #[must_use]
 pub(crate) const fn derive_blocking(
     l2_bytes: Option<usize>,
     l3_bytes: Option<usize>,
 ) -> (usize, usize) {
-    if cfg!(miri) {
-        return (MC_MIN, NC_MIN);
-    }
     let elem_col_bytes = KC * size_of::<f64>();
     let l2 = match l2_bytes {
         Some(v) if v > 0 => v,
@@ -1209,38 +1207,42 @@ mod tests {
     use linearspan_core::{Mat, MatRef};
 
     use super::{
-        KC, MC_MAX, MC_MIN, MR, NC_MAX, NC_MIN, NR, blis_single_slab_scratch_elems, cache_blocking,
-        derive_blocking, pack_a_panel, pack_b_panel, pack_b_weighted_panel, packed_a_elems,
-        packed_b_elems,
+        KC, MC_MIN, MR, NC_MIN, NR, blis_single_slab_scratch_elems, cache_blocking, pack_a_panel,
+        pack_b_panel, pack_b_weighted_panel, packed_a_elems, packed_b_elems,
     };
+    #[cfg(not(miri))]
+    use super::{MC_MAX, NC_MAX, derive_blocking};
 
     #[test]
     fn cache_derived_blocking_respects_bounds_alignment_and_monotonicity() {
         let (mc, nc) = cache_blocking();
-        assert!((MC_MIN..=MC_MAX).contains(&mc));
-        assert!((NC_MIN..=NC_MAX).contains(&nc));
         assert_eq!(mc % (2 * MR), 0);
         assert_eq!(nc % NR, 0);
         assert!(mc <= nc);
+        #[cfg(miri)]
+        assert_eq!((mc, nc), (MC_MIN, NC_MIN));
 
-        let fallback = derive_blocking(None, None);
-        assert_eq!(fallback, derive_blocking(Some(0), Some(0)));
-        assert!((MC_MIN..=MC_MAX).contains(&fallback.0));
-        assert!((NC_MIN..=NC_MAX).contains(&fallback.1));
-        assert_eq!(fallback.0 % (2 * MR), 0);
-        assert_eq!(fallback.1 % NR, 0);
-
-        // Monotonic with cache sizes and clamped cleanly at both ends.
-        let tiny = derive_blocking(Some(64 * 1024), Some(1024 * 1024));
-        let small_l2 = derive_blocking(Some(256 * 1024), Some(4 * 1024 * 1024));
-        let mid = derive_blocking(Some(512 * 1024), Some(8 * 1024 * 1024));
-        let large = derive_blocking(Some(4 * 1024 * 1024), Some(64 * 1024 * 1024));
-        assert_eq!(tiny, (MC_MIN, NC_MIN));
-        assert!(tiny.0 <= small_l2.0 && small_l2.0 <= mid.0 && mid.0 <= large.0);
-        assert!(tiny.1 <= small_l2.1 && small_l2.1 <= mid.1 && mid.1 <= large.1);
-        assert_eq!(large, (MC_MAX, NC_MAX));
         #[cfg(not(miri))]
         {
+            assert!((MC_MIN..=MC_MAX).contains(&mc));
+            assert!((NC_MIN..=NC_MAX).contains(&nc));
+
+            let fallback = derive_blocking(None, None);
+            assert_eq!(fallback, derive_blocking(Some(0), Some(0)));
+            assert!((MC_MIN..=MC_MAX).contains(&fallback.0));
+            assert!((NC_MIN..=NC_MAX).contains(&fallback.1));
+            assert_eq!(fallback.0 % (2 * MR), 0);
+            assert_eq!(fallback.1 % NR, 0);
+
+            // Monotonic with cache sizes and clamped cleanly at both ends.
+            let tiny = derive_blocking(Some(64 * 1024), Some(1024 * 1024));
+            let small_l2 = derive_blocking(Some(256 * 1024), Some(4 * 1024 * 1024));
+            let mid = derive_blocking(Some(512 * 1024), Some(8 * 1024 * 1024));
+            let large = derive_blocking(Some(4 * 1024 * 1024), Some(64 * 1024 * 1024));
+            assert_eq!(tiny, (MC_MIN, NC_MIN));
+            assert!(tiny.0 <= small_l2.0 && small_l2.0 <= mid.0 && mid.0 <= large.0);
+            assert!(tiny.1 <= small_l2.1 && small_l2.1 <= mid.1 && mid.1 <= large.1);
+            assert_eq!(large, (MC_MAX, NC_MAX));
             assert_eq!(small_l2, (64, 510));
             assert_eq!(mid, (128, 1020));
             assert_eq!(fallback, (128, 1020));

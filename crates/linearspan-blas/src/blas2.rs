@@ -8,8 +8,8 @@ pub use comp_gemv::{compensated_gemv_into, compensated_gemv_t_into};
 pub use syr_trmv::{syr_into, syr2_into, trmv_lower_in_place, trmv_lower_t_in_place};
 
 use linearspan_core::{
-    Col, Error, MatMut, MatRef, Result, exact::sum_triple_products, validate_finite_slice_named,
-    validate_square_mat,
+    Col, Error, MatMut, MatRef, Result, exact::sum_triple_products, validate_finite_mat_named,
+    validate_finite_slice_named, validate_square_mat,
 };
 
 use crate::blas1::{axpy_slice, scal};
@@ -384,17 +384,73 @@ pub fn gemv_t(a: MatRef<'_, f64>, x: &[f64]) -> Result<Col<f64>> {
     Ok(y)
 }
 
+#[inline]
+fn validate_finite_full_mat(name: &str, a: MatRef<'_, f64>) -> Result<()> {
+    if a.is_empty() || crate::simd::scan_fast_path::<false>(a, false) {
+        return Ok(());
+    }
+    validate_finite_mat_named(name, a)
+}
+
+#[inline]
+fn validate_finite_lower_mat(name: &str, a: MatRef<'_, f64>) -> Result<()> {
+    if a.is_empty() || crate::simd::scan_fast_path::<false>(a, true) {
+        return Ok(());
+    }
+    let n = a.nrows();
+    if let Some((data, ld)) = a.try_strided_col_major() {
+        for j in 0..n {
+            let start = j * ld + j;
+            validate_finite_slice_named(name, &data[start..start + (n - j)]).map_err(|err| {
+                match err {
+                    Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
+                        name,
+                        index: j * n + j + index,
+                    },
+                    other => other,
+                }
+            })?;
+        }
+        return Ok(());
+    }
+    if let Some((data, rs)) = a.try_strided_row_major() {
+        let clean = (0..n).all(|i| {
+            data[i * rs..=i * rs + i]
+                .iter()
+                .fold(true, |ok, v| ok & v.is_finite())
+        });
+        if clean {
+            return Ok(());
+        }
+    }
+    for j in 0..n {
+        for i in j..n {
+            if !a[(i, j)].is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: name.to_owned(),
+                    index: j * n + i,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compute symmetric matrix-vector product $y \leftarrow \beta y + \alpha A x$ in place with
 /// strictly zero heap allocations.
 ///
 /// Reads **only the lower triangle** ($i \ge j$) of `a_sym` so both lower-triangular-only and
 /// fully populated symmetric matrices produce identical results without touching the strict
-/// upper triangle. When `beta == 0.0`, pre-existing values in `y` are overwritten cleanly.
+/// upper triangle. When `beta == 0.0`, pre-existing values in `y` (including `NaN` or `±Inf`)
+/// are overwritten cleanly without multiplying by `0.0`.
 ///
 /// # Errors
 ///
 /// Returns [`Error::DimensionMismatch`] if `a_sym` is not square or `x.len()` / `y.len()`
-/// do not match `a_sym.nrows()`.
+/// do not match `a_sym.nrows()`, [`Error::InvalidInput`] on logical size overflow, or
+/// [`Error::NonFiniteInput`] if `alpha`, `beta`, active `x`, the active lower triangle of
+/// `a_sym` (when `alpha != 0.0`), or `y` (when `beta != 0.0`) contains `NaN` or `±Inf`.
+/// Errors leave `y` unchanged.
 pub fn symv_into(
     beta: f64,
     y: &mut [f64],
@@ -402,7 +458,34 @@ pub fn symv_into(
     a_sym: MatRef<'_, f64>,
     x: &[f64],
 ) -> Result<()> {
-    validate_square_mat(a_sym)?;
+    let n = validate_square_mat(a_sym)?;
+    if x.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "symv x length".to_owned(),
+            expected: n,
+            actual: x.len(),
+        });
+    }
+    if y.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "symv y length".to_owned(),
+            expected: n,
+            actual: y.len(),
+        });
+    }
+    crate::blas3::check_factor_size(a_sym)?;
+    validate_finite_slice_named("alpha", &[alpha])?;
+    validate_finite_slice_named("beta", &[beta])?;
+    if n == 0 {
+        return Ok(());
+    }
+    if alpha != 0.0 {
+        validate_finite_slice_named("x", x)?;
+        validate_finite_lower_mat("a_sym", a_sym)?;
+    }
+    if beta != 0.0 {
+        validate_finite_slice_named("y", y)?;
+    }
     symv_impl(beta, y, alpha, a_sym, x)
 }
 
@@ -625,7 +708,10 @@ pub fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> Result<f64> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::DimensionMismatch`] if `x.len() != a.nrows()` or `y.len() != a.ncols()`.
+/// Returns [`Error::DimensionMismatch`] if `x.len() != a.nrows()` or `y.len() != a.ncols()`,
+/// [`Error::InvalidInput`] on logical size overflow, or [`Error::NonFiniteInput`] if `alpha`,
+/// active `x` / `y` (when `alpha != 0.0`), or `a` contains `NaN` or `±Inf`. Errors leave `a`
+/// unchanged.
 pub fn ger_into(alpha: f64, x: &[f64], y: &[f64], mut a: MatMut<'_, f64>) -> Result<()> {
     let m = a.nrows();
     let n = a.ncols();
@@ -643,7 +729,17 @@ pub fn ger_into(alpha: f64, x: &[f64], y: &[f64], mut a: MatMut<'_, f64>) -> Res
             actual: y.len(),
         });
     }
-    if m == 0 || n == 0 || alpha == 0.0 {
+    crate::blas3::check_factor_size(a.as_ref())?;
+    validate_finite_slice_named("alpha", &[alpha])?;
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if alpha != 0.0 {
+        validate_finite_slice_named("x", x)?;
+        validate_finite_slice_named("y", y)?;
+    }
+    validate_finite_full_mat("a", a.as_ref())?;
+    if alpha == 0.0 {
         return Ok(());
     }
 
@@ -1091,8 +1187,26 @@ mod tests {
 
         let mut cm = Mat::from_fn(5, 5, |_, _| -0.0);
         let mut rm = cm.to_row_major();
-        ger_into(0.5, &[f64::INFINITY; 5], &x, cm.as_mut()).unwrap();
-        ger_into(0.5, &x, &[f64::INFINITY; 5], rm.as_mut()).unwrap();
+        assert_eq!(
+            ger_into(0.5, &[f64::INFINITY; 5], &x, cm.as_mut()),
+            Err(Error::NonFiniteInput {
+                name: "x".to_owned(),
+                index: 0,
+            })
+        );
+        assert_eq!(
+            ger_into(0.5, &x, &[f64::INFINITY; 5], rm.as_mut()),
+            Err(Error::NonFiniteInput {
+                name: "y".to_owned(),
+                index: 0,
+            })
+        );
+        // Zero alpha skips inactive x/y when destination A is finite, preserving -0.0 bits.
+        ger_into(0.0, &[f64::INFINITY; 5], &[f64::NAN; 5], cm.as_mut()).unwrap();
+        ger_into(0.0, &[f64::NAN; 5], &[f64::INFINITY; 5], rm.as_mut()).unwrap();
+        // Underflowed coefficients (`0.5 * f64::from_bits(1) == 0.0`) still skip column/row updates.
+        ger_into(0.5, &[1.0; 5], &x, cm.as_mut()).unwrap();
+        ger_into(0.5, &x, &[1.0; 5], rm.as_mut()).unwrap();
         for j in [1, 4] {
             for i in 0..5 {
                 assert_eq!(cm[(i, j)].to_bits(), (-0.0_f64).to_bits());
@@ -1237,7 +1351,16 @@ mod tests {
     fn symv_does_not_scale_empty_partial_sums_by_infinity() {
         let a = Mat::from_fn(5, 5, |_, _| 1.0);
         let mut y = [f64::NAN; 5];
-        symv_into(0.0, &mut y, f64::INFINITY, a.as_ref(), &[1.0; 5]).unwrap();
+        let old = y.map(f64::to_bits);
+        assert_eq!(
+            symv_into(0.0, &mut y, f64::INFINITY, a.as_ref(), &[1.0; 5]),
+            Err(Error::NonFiniteInput {
+                name: "alpha".to_owned(),
+                index: 0,
+            })
+        );
+        assert_eq!(y.map(f64::to_bits), old);
+        super::symv_impl(0.0, &mut y, f64::INFINITY, a.as_ref(), &[1.0; 5]).unwrap();
         assert_eq!(y, [f64::INFINITY; 5]);
     }
 

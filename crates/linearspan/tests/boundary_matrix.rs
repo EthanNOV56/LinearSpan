@@ -338,9 +338,31 @@ fn blas_nonfinite_injection_and_destination_atomicity() {
                 blas::mat_sub_into(dst_sub.as_mut(), a.as_ref(), ones_mat.as_ref()).unwrap_err();
             assert!(matches!(err, Error::NonFiniteInput { .. }));
             assert_mat_bits_eq(dst_sub.as_ref(), &sentinel_mat_bits, "mat_sub_into");
+
+            // ger_into rejects non-finite destination `a` (both alpha != 0 and alpha == 0)
+            // across column-major and row-major layouts while leaving `a` bitwise unchanged.
+            let a_bits = mat_bits(a.as_ref());
+            for &alpha in &[1.0, 0.0] {
+                let mut a_cm = a.clone();
+                let err = blas::ger_into(alpha, &ones, &ones, a_cm.as_mut()).unwrap_err();
+                assert!(
+                    matches!(err, Error::NonFiniteInput { index, .. } if index == expected_idx),
+                    "ger_into(cm, alpha={alpha}) expected NonFiniteInput at {expected_idx}, got {err:?}"
+                );
+                assert_mat_bits_eq(a_cm.as_ref(), &a_bits, "ger_into(cm)");
+
+                let mut a_rm = a.to_row_major();
+                let err = blas::ger_into(alpha, &ones, &ones, a_rm.as_mut()).unwrap_err();
+                assert!(
+                    matches!(err, Error::NonFiniteInput { index, .. } if index == expected_idx),
+                    "ger_into(rm, alpha={alpha}) expected NonFiniteInput at {expected_idx}, got {err:?}"
+                );
+                assert_mat_bits_eq(a_rm.as_ref(), &a_bits, "ger_into(rm)");
+            }
         }
 
         for &(r, c) in &lower_positions {
+            let expected_idx = c * 4 + r;
             let mut l = Mat::<f64>::from_fn(4, 4, |i, j| if i >= j { 2.0 } else { 0.0 });
             l[(r, c)] = bad;
 
@@ -355,11 +377,26 @@ fn blas_nonfinite_injection_and_destination_atomicity() {
             .unwrap_err();
             assert!(matches!(err, Error::NonFiniteInput { .. }));
             assert_mat_bits_eq(dst_trmm.as_ref(), &sentinel_mat_bits, "trmm_lower_left");
+
+            // symv_into rejects non-finite entries in the active lower triangle across
+            // column-major and row-major layouts while leaving `y` bitwise unchanged.
+            let l_rm = l.to_row_major();
+            for &beta in &[0.0, 1.0] {
+                for (layout, view) in [("cm", l.as_ref()), ("rm", l_rm.as_ref())] {
+                    let mut y = sentinel_vec;
+                    let err = blas::symv_into(beta, &mut y, 1.0, view, &ones).unwrap_err();
+                    assert!(
+                        matches!(err, Error::NonFiniteInput { index, .. } if index == expected_idx),
+                        "symv_into({layout}, beta={beta}) expected NonFiniteInput at {expected_idx}, got {err:?}"
+                    );
+                    assert_slice_bits_eq(&y, &sentinel_vec_bits, "symv_into lower");
+                }
+            }
         }
 
-        // Vector positions: first, middle, last (note: v0.1.4 `ger_into`/`symv_into` only
-        // validate dimensions, while `syr_into` and `trmv_lower_in_place` fail closed on
-        // non-finite inputs while leaving destinations bitwise untouched).
+        // Vector and scalar positions: first, middle, last across `ger_into`, `symv_into`,
+        // `syr_into`, and `trmv_lower_in_place` — all fail closed on non-finite inputs while
+        // leaving destinations bitwise untouched.
         let valid_l = Mat::<f64>::from_fn(4, 4, |i, j| if i >= j { 2.0 } else { 0.0 });
         for pos in [0_usize, 2, 3] {
             let mut bad_x = [1.0_f64; 4];
@@ -372,6 +409,43 @@ fn blas_nonfinite_injection_and_destination_atomicity() {
             );
             assert_mat_bits_eq(dst_syr.as_ref(), &sentinel_mat_bits, "syr_into");
 
+            let mut dst_ger_x = sentinel_mat.clone();
+            let err = blas::ger_into(1.0, &bad_x, &ones, dst_ger_x.as_mut()).unwrap_err();
+            assert!(
+                matches!(err, Error::NonFiniteInput { index, .. } if index == pos),
+                "ger_into(x) expected NonFiniteInput at {pos}, got {err:?}"
+            );
+            assert_mat_bits_eq(dst_ger_x.as_ref(), &sentinel_mat_bits, "ger_into(x)");
+
+            let mut dst_ger_y = sentinel_mat.clone();
+            let err = blas::ger_into(1.0, &ones, &bad_x, dst_ger_y.as_mut()).unwrap_err();
+            assert!(
+                matches!(err, Error::NonFiniteInput { index, .. } if index == pos),
+                "ger_into(y) expected NonFiniteInput at {pos}, got {err:?}"
+            );
+            assert_mat_bits_eq(dst_ger_y.as_ref(), &sentinel_mat_bits, "ger_into(y)");
+
+            let mut symv_y = sentinel_vec;
+            let err = blas::symv_into(1.0, &mut symv_y, 1.0, valid_l.as_ref(), &bad_x).unwrap_err();
+            assert!(
+                matches!(err, Error::NonFiniteInput { index, .. } if index == pos),
+                "symv_into(x) expected NonFiniteInput at {pos}, got {err:?}"
+            );
+            assert_slice_bits_eq(&symv_y, &sentinel_vec_bits, "symv_into(x)");
+
+            for &alpha in &[1.0, 0.0] {
+                let mut bad_y = sentinel_vec;
+                bad_y[pos] = bad;
+                let before_y: Vec<u64> = bad_y.iter().map(|v| v.to_bits()).collect();
+                let err =
+                    blas::symv_into(1.5, &mut bad_y, alpha, valid_l.as_ref(), &ones).unwrap_err();
+                assert!(
+                    matches!(err, Error::NonFiniteInput { index, .. } if index == pos),
+                    "symv_into(y, alpha={alpha}) expected NonFiniteInput at {pos}, got {err:?}"
+                );
+                assert_slice_bits_eq(&bad_y, &before_y, "symv_into(y)");
+            }
+
             let mut trmv_x = bad_x;
             let before: Vec<u64> = trmv_x.iter().map(|v| v.to_bits()).collect();
             let err = blas::trmv_lower_in_place(valid_l.as_ref(), &mut trmv_x).unwrap_err();
@@ -381,6 +455,70 @@ fn blas_nonfinite_injection_and_destination_atomicity() {
             );
             assert_slice_bits_eq(&trmv_x, &before, "trmv_lower_in_place");
         }
+
+        // Non-finite scalars in `ger_into` and `symv_into`.
+        let mut dst_ger_alpha = sentinel_mat.clone();
+        let err = blas::ger_into(bad, &ones, &ones, dst_ger_alpha.as_mut()).unwrap_err();
+        assert!(matches!(err, Error::NonFiniteInput { index: 0, .. }));
+        assert_mat_bits_eq(
+            dst_ger_alpha.as_ref(),
+            &sentinel_mat_bits,
+            "ger_into(alpha)",
+        );
+
+        let mut symv_y_alpha = sentinel_vec;
+        let err =
+            blas::symv_into(1.0, &mut symv_y_alpha, bad, valid_l.as_ref(), &ones).unwrap_err();
+        assert!(matches!(err, Error::NonFiniteInput { index: 0, .. }));
+        assert_slice_bits_eq(&symv_y_alpha, &sentinel_vec_bits, "symv_into(alpha)");
+
+        let mut symv_y_beta = sentinel_vec;
+        let err = blas::symv_into(bad, &mut symv_y_beta, 1.0, valid_l.as_ref(), &ones).unwrap_err();
+        assert!(matches!(err, Error::NonFiniteInput { index: 0, .. }));
+        assert_slice_bits_eq(&symv_y_beta, &sentinel_vec_bits, "symv_into(beta)");
+
+        // `symv_into` must still tolerate non-finite entries in the unread strict upper triangle
+        // and overwrite non-finite pre-existing `y` entries cleanly when `beta == 0.0`.
+        let upper_poison_cm = Mat::<f64>::from_fn(4, 4, |i, j| if i < j { bad } else { 2.0 });
+        let upper_poison_rm = upper_poison_cm.to_row_major();
+        for view in [upper_poison_cm.as_ref(), upper_poison_rm.as_ref()] {
+            let mut y_overwrite = [bad; 4];
+            blas::symv_into(0.0, &mut y_overwrite, 1.0, view, &ones).unwrap();
+            assert_eq!(y_overwrite, [8.0; 4]);
+        }
+
+        // Also exercise the `>= 64`-element AVX2 scan fast path (`10x10`) for both `symv_into`
+        // (unread upper-triangle poison vs. active lower-triangle poison) and `ger_into`.
+        let ones10 = [1.0_f64; 10];
+        let mut sym10_cm = Mat::<f64>::from_fn(10, 10, |i, j| if i < j { bad } else { 1.0 });
+        let sym10_rm = sym10_cm.to_row_major();
+        for view in [sym10_cm.as_ref(), sym10_rm.as_ref()] {
+            let mut y10 = [bad; 10];
+            blas::symv_into(0.0, &mut y10, 1.0, view, &ones10).unwrap();
+            assert_eq!(y10, [10.0; 10]);
+        }
+        sym10_cm[(9, 5)] = bad;
+        let sym10_bad_rm = sym10_cm.to_row_major();
+        let y10_init = [3.5_f64; 10];
+        let y10_bits: Vec<u64> = y10_init.iter().map(|v| v.to_bits()).collect();
+        for view in [sym10_cm.as_ref(), sym10_bad_rm.as_ref()] {
+            let mut y10 = y10_init;
+            let err = blas::symv_into(1.0, &mut y10, 1.0, view, &ones10).unwrap_err();
+            assert!(
+                matches!(err, Error::NonFiniteInput { index: 59, .. }),
+                "10x10 symv_into expected NonFiniteInput at 59, got {err:?}"
+            );
+            assert_slice_bits_eq(&y10, &y10_bits, "10x10 symv_into");
+        }
+        let mut ger10 = Mat::<f64>::from_fn(10, 10, |_, _| 1.0);
+        ger10[(9, 5)] = bad;
+        let ger10_bits = mat_bits(ger10.as_ref());
+        let err = blas::ger_into(1.0, &ones10, &ones10, ger10.as_mut()).unwrap_err();
+        assert!(
+            matches!(err, Error::NonFiniteInput { index: 59, .. }),
+            "10x10 ger_into expected NonFiniteInput at 59, got {err:?}"
+        );
+        assert_mat_bits_eq(ger10.as_ref(), &ger10_bits, "10x10 ger_into");
     }
 }
 
