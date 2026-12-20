@@ -18,22 +18,117 @@ pub(crate) const MR: usize = 8;
 /// Microkernel column register tile (`6` broadcast `f64` columns -> `2 x 6 = 12` YMM accumulators).
 pub(crate) const NR: usize = 6;
 
-/// L2 cache block height for `A` panels (`16 * MR = 128`; `128 * 256 * 8 = 256 KiB` resident in L2,
-/// dividing power-of-two matrix sizes `128, 256, 512, 1024` evenly with zero remainder blocks).
-#[cfg(not(miri))]
-pub(crate) const MC: usize = 128;
-#[cfg(miri)]
-pub(crate) const MC: usize = 16;
-
 // An 8-row and a 6-column strip of this depth take 28 KiB together.
+// Kept fixed as a compile-time reduction constant so Par::Seq, 1T == NT,
+// and scalar vs SIMD remain 0-ULP bit-identical across all machines.
 pub(crate) use super::PRODUCT_DEPTH as KC;
 
-/// L3 cache block width for `B` panels (`172 * NR = 1032 >= 1024`, an exact multiple of `NR = 6`
-/// so `N <= 1024` packs `A` strictly once without a trailing 4-column repack pass).
+/// Portable L2/L3 cache byte defaults used when runtime cache topology is unavailable.
+const DEFAULT_L2_BYTES: usize = 512 * 1024;
+const DEFAULT_L3_BYTES: usize = 8 * 1024 * 1024;
+
+/// Analytical bounds for cache-derived L2 panel height `MC` (multiple of `2 * MR = 16`)
+/// and L3 panel width `NC` (multiple of `NR = 6`).
+///
+/// Per Goto & van de Geijn (2008) and BLIS (Low et al., 2016), the packed `A` panel
+/// (`MC * KC * sizeof(f64)`) must fit within BOTH ~50% of per-thread L2 cache AND the
+/// L1 data TLB working set (~64 4 KiB pages = 256 KiB, capping `MC` at `128` for `KC = 256`).
 #[cfg(not(miri))]
-pub(crate) const NC: usize = 1032;
+pub(crate) const MC_MIN: usize = 64;
+#[cfg(not(miri))]
+pub(crate) const MC_MAX: usize = 128;
+#[cfg(not(miri))]
+pub(crate) const NC_MIN: usize = 384;
+#[cfg(not(miri))]
+pub(crate) const NC_MAX: usize = 1536;
+
 #[cfg(miri)]
-pub(crate) const NC: usize = 24;
+pub(crate) const MC_MIN: usize = 16;
+#[cfg(miri)]
+pub(crate) const MC_MAX: usize = 16;
+#[cfg(miri)]
+pub(crate) const NC_MIN: usize = 24;
+#[cfg(miri)]
+pub(crate) const NC_MAX: usize = 24;
+
+/// Maximum leading dimension / outer extent for unpacked compact streaming kernels
+/// (bounded to limit L1d/TLB stride conflict misses independently of L2 capacity).
+#[cfg(not(miri))]
+pub(crate) const STREAM_DIM_MAX: usize = 256;
+#[cfg(miri)]
+pub(crate) const STREAM_DIM_MAX: usize = 32;
+
+/// Derive BLIS cache-blocking `(MC, NC)` from per-thread L2 and shared L3 capacities for
+/// the fixed reduction depth [`KC`].
+///
+/// - Packed `A` (`MC * KC * 8` bytes) targets ~50% of per-thread L2, rounded down to a
+///   multiple of `2 * MR = 16` and clamped to `[MC_MIN, MC_MAX]`.
+/// - Packed `B` (`KC * NC * 8` bytes) targets ~25% of shared L3, rounded down to a
+///   multiple of `NR = 6` and clamped to `[NC_MIN, NC_MAX]`.
+#[must_use]
+pub(crate) const fn derive_blocking(
+    l2_bytes: Option<usize>,
+    l3_bytes: Option<usize>,
+) -> (usize, usize) {
+    if cfg!(miri) {
+        return (MC_MIN, NC_MIN);
+    }
+    let elem_col_bytes = KC * size_of::<f64>();
+    let l2 = match l2_bytes {
+        Some(v) if v > 0 => v,
+        _ => DEFAULT_L2_BYTES,
+    };
+    let l3 = match l3_bytes {
+        Some(v) if v > 0 => v,
+        _ => DEFAULT_L3_BYTES,
+    };
+    let mc_unit = 2 * MR;
+    let mc_raw = (l2 / 2) / elem_col_bytes;
+    let mc_aligned = (mc_raw / mc_unit) * mc_unit;
+    let mc = if mc_aligned < MC_MIN {
+        MC_MIN
+    } else if mc_aligned > MC_MAX {
+        MC_MAX
+    } else {
+        mc_aligned
+    };
+
+    let nc_raw = (l3 / 4) / elem_col_bytes;
+    let nc_aligned = (nc_raw / NR) * NR;
+    let nc = if nc_aligned < NC_MIN {
+        NC_MIN
+    } else if nc_aligned > NC_MAX {
+        NC_MAX
+    } else {
+        nc_aligned
+    };
+    (mc, nc)
+}
+
+/// Process-wide cached `(MC, NC)` blocking derived from architectural cache capacities.
+#[inline]
+#[must_use]
+pub(crate) fn cache_blocking() -> (usize, usize) {
+    #[cfg(miri)]
+    {
+        (MC_MIN, NC_MIN)
+    }
+    #[cfg(not(miri))]
+    {
+        static BLOCKING: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+        *BLOCKING.get_or_init(|| {
+            let (l2, l3) = super::x86_avx2_direct::detect_cache_sizes();
+            derive_blocking(l2, l3)
+        })
+    }
+}
+
+/// Active cache-derived L2 panel height `MC`.
+#[inline]
+#[must_use]
+pub(crate) fn mc() -> usize {
+    cache_blocking().0
+}
 
 /// Maximum outer dimension for zero-pack direct register-tiled small GEMM / SYRK.
 pub(crate) const DIRECT_SMALL_DIM_MAX: usize = 32;
@@ -121,13 +216,14 @@ pub(crate) const fn packed_b_elems(nc: usize, kc: usize) -> usize {
 /// Elements of `f64` scratch required by a single sequential BLIS slab of shape `(m, n, k)`.
 #[inline]
 #[must_use]
-pub(crate) const fn blis_single_slab_scratch_elems(m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn blis_single_slab_scratch_elems(m: usize, n: usize, k: usize) -> usize {
     if m == 0 || n == 0 || k == 0 {
         return 0;
     }
-    let mc = if m < MC { m } else { MC };
-    let nc = if n < NC { n } else { NC };
-    let kc = if k < KC { k } else { KC };
+    let (mc_cap, nc_cap) = cache_blocking();
+    let mc = m.min(mc_cap);
+    let nc = n.min(nc_cap);
+    let kc = k.min(KC);
     // Every slab starts at a fresh cache line even with odd reduction depths.
     (packed_a_elems(mc, kc) + packed_b_elems(nc, kc)).next_multiple_of(8)
 }
@@ -392,42 +488,6 @@ pub(super) fn distribute_strips<T: Send>(
     );
 }
 
-/// Store each 16-row strip as two contiguous MR-row micro-panels. On
-/// one worker, visit a short band of columns across the whole panel
-/// to keep the number of source pages in flight small for tall matrices.
-pub(super) fn pack_overwrite_strips(
-    packed: &mut [f64],
-    a: &[f64],
-    lda: usize,
-    depth: usize,
-    par: Par,
-    count: usize,
-) {
-    let fill = |out: &mut [f64], strip: usize, range: std::ops::Range<usize>| {
-        let lanes = out.as_chunks_mut::<MR>().0;
-        for p in range {
-            let start = p * lda + strip * 16;
-            let col = a[start..start + 16].as_chunks::<MR>().0;
-            lanes[p] = col[0];
-            lanes[depth + p] = col[1];
-        }
-    };
-    let span = 16 * depth;
-    if count == 1 {
-        const WIDTH: usize = 32;
-        for head in (0..depth).step_by(WIDTH) {
-            let end = (head + WIDTH).min(depth);
-            for (strip, out) in packed.chunks_exact_mut(span).enumerate() {
-                fill(out, strip, head..end);
-            }
-        }
-    } else {
-        distribute_strips(packed, span, par, count, |out, strip| {
-            fill(out, strip, 0..depth)
-        });
-    }
-}
-
 /// Keep full strips for complete rounds. Split an incomplete final
 /// round into half strips, down to the three-column kernel width.
 /// The output has at least one full strip, so rows * width fits.
@@ -511,9 +571,11 @@ pub(super) fn run_syrk_packed(
     #[cfg(feature = "rayon")]
     let mut out = out;
     #[cfg(feature = "rayon")]
+    let (mc_cap, nc_cap) = cache_blocking();
+    #[cfg(feature = "rayon")]
     if mirror_upper
         && overwrite
-        && (2 * MC..=NC).contains(&a.nrows())
+        && (mc_cap.max(2 * MC_MIN)..=nc_cap).contains(&a.nrows())
         && k <= KC
         && let Some(flat) = out.try_as_col_major_slice_mut()
     {
@@ -590,8 +652,8 @@ fn shared_syrk(
 /// destination order to process the longest columns first.
 #[cfg(feature = "rayon")]
 fn mirror_columns(flat: &mut [f64], n: usize, par: Par, workers: usize) {
-    let mut lower = [&[][..]; NC];
-    let mut upper: [&mut [f64]; NC] = std::array::from_fn(|_| &mut [][..]);
+    let mut lower = [&[][..]; NC_MAX];
+    let mut upper: [&mut [f64]; NC_MAX] = std::array::from_fn(|_| &mut [][..]);
     for (i, col) in flat.chunks_exact_mut(n).enumerate() {
         let (dst, src) = col.split_at_mut(i);
         lower[i] = src;
@@ -683,8 +745,9 @@ impl<'a> DirectColumns<'a> {
         a: MatRef<'a, f64>,
         b: MatRef<'a, f64>,
     ) -> Option<Self> {
+        let (mc_cap, nc_cap) = cache_blocking();
         let (right, stride) = b.try_strided_col_major()?;
-        if a.nrows() > MC && stride.saturating_mul(b.ncols().min(NC)) > NC * KC {
+        if a.nrows() > mc_cap && stride.saturating_mul(b.ncols().min(nc_cap)) > nc_cap * KC {
             return None;
         }
         // A direct strip has no padded bottom lanes. A column split
@@ -693,7 +756,7 @@ impl<'a> DirectColumns<'a> {
             (c.is_col_major()
                 && a.nrows().is_multiple_of(MR)
                 && lda.is_multiple_of(MR)
-                && lda <= 2 * MC)
+                && lda <= 2 * mc_cap)
                 .then_some((data.as_chunks::<MR>().0, lda / MR))
         });
         Some(Self {
@@ -703,6 +766,7 @@ impl<'a> DirectColumns<'a> {
         })
     }
 
+    #[inline]
     pub(super) fn columns(
         self,
         start: usize,
@@ -1110,9 +1174,47 @@ mod tests {
     use linearspan_core::{Mat, MatRef};
 
     use super::{
-        KC, MC, MR, NC, NR, blis_single_slab_scratch_elems, pack_a_panel, pack_b_panel,
-        pack_b_weighted_panel, packed_a_elems, packed_b_elems,
+        KC, MC_MAX, MC_MIN, MR, NC_MAX, NC_MIN, NR, blis_single_slab_scratch_elems, cache_blocking,
+        derive_blocking, pack_a_panel, pack_b_panel, pack_b_weighted_panel, packed_a_elems,
+        packed_b_elems,
     };
+
+    #[test]
+    fn cache_derived_blocking_respects_bounds_alignment_and_monotonicity() {
+        let (mc, nc) = cache_blocking();
+        assert!((MC_MIN..=MC_MAX).contains(&mc));
+        assert!((NC_MIN..=NC_MAX).contains(&nc));
+        assert_eq!(mc % (2 * MR), 0);
+        assert_eq!(nc % NR, 0);
+        assert!(mc <= nc);
+
+        let fallback = derive_blocking(None, None);
+        assert_eq!(fallback, derive_blocking(Some(0), Some(0)));
+        assert!((MC_MIN..=MC_MAX).contains(&fallback.0));
+        assert!((NC_MIN..=NC_MAX).contains(&fallback.1));
+        assert_eq!(fallback.0 % (2 * MR), 0);
+        assert_eq!(fallback.1 % NR, 0);
+
+        // Monotonic with cache sizes and clamped cleanly at both ends.
+        let tiny = derive_blocking(Some(64 * 1024), Some(1024 * 1024));
+        let small_l2 = derive_blocking(Some(256 * 1024), Some(4 * 1024 * 1024));
+        let mid = derive_blocking(Some(512 * 1024), Some(8 * 1024 * 1024));
+        let large = derive_blocking(Some(4 * 1024 * 1024), Some(64 * 1024 * 1024));
+        assert_eq!(tiny, (MC_MIN, NC_MIN));
+        assert!(tiny.0 <= small_l2.0 && small_l2.0 <= mid.0 && mid.0 <= large.0);
+        assert!(tiny.1 <= small_l2.1 && small_l2.1 <= mid.1 && mid.1 <= large.1);
+        assert_eq!(large, (MC_MAX, NC_MAX));
+        #[cfg(not(miri))]
+        {
+            assert_eq!(small_l2, (64, 510));
+            assert_eq!(mid, (128, 1020));
+            assert_eq!(fallback, (128, 1020));
+            assert_eq!(
+                derive_blocking(Some(3 * 1024 * 1024), Some(24 * 1024 * 1024)),
+                (128, 1536)
+            );
+        }
+    }
 
     #[test]
     fn column_queue_visits_each_column_once_across_rounds_and_tails() {
@@ -1190,8 +1292,10 @@ mod tests {
 
     #[test]
     fn scratch_stride_keeps_every_slab_cache_line_aligned() {
+        let (mc_cap, nc_cap) = cache_blocking();
         for (m, n, k) in [(23, 17, 21), (257, 131, 17), (1024, 1024, 257)] {
-            let raw = packed_a_elems(m.min(MC), k.min(KC)) + packed_b_elems(n.min(NC), k.min(KC));
+            let raw =
+                packed_a_elems(m.min(mc_cap), k.min(KC)) + packed_b_elems(n.min(nc_cap), k.min(KC));
             let stride = blis_single_slab_scratch_elems(m, n, k);
             assert_eq!(stride % 8, 0);
             assert!((raw..raw + 8).contains(&stride));
@@ -1312,11 +1416,13 @@ mod tests {
             }
         }
 
+        let (mc_cap, nc_cap) = cache_blocking();
         assert_eq!(blis_single_slab_scratch_elems(0, 10, 10), 0);
         assert_eq!(
             blis_single_slab_scratch_elems(19, 16, 13),
-            (packed_a_elems(19.min(MC), 13.min(KC)) + packed_b_elems(16.min(NC), 13.min(KC)))
-                .next_multiple_of(8)
+            (packed_a_elems(19.min(mc_cap), 13.min(KC))
+                + packed_b_elems(16.min(nc_cap), 13.min(KC)))
+            .next_multiple_of(8)
         );
     }
 }

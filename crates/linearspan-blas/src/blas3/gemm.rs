@@ -1008,7 +1008,7 @@ fn gemm_general(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
-    super::checked_gemm(beta, c, alpha, a, b, par, |c| {
+    super::checked_gemm(beta, c, alpha, a, b, par, ws, |c, ws| {
         gemm_dispatch(beta, c, alpha, a, b, par, ws)
     })
 }

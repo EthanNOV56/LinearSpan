@@ -6,12 +6,76 @@
     reason = "CPUID for tile selection, runtime-checked AVX2+FMA kernels, cache hints and unaligned loads and stores on fixed-size array references."
 )]
 use super::packing::{KC, MR, NR};
+pub(super) use super::stream::commit_scalar_entry;
+use super::stream::{commit_col2_avx2, commit_col4_avx2, commit_col8_avx2, transpose4};
 use linearspan_core::{MatMut, MatRef, Par, Workspace};
 use std::arch::x86_64::{
-    __m128d, __m256d, _mm_fmadd_pd, _mm_loadu_pd, _mm_mul_pd, _mm_set1_pd, _mm_setzero_pd,
-    _mm_storeu_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
-    _mm256_setzero_pd, _mm256_storeu_pd,
+    __m128d, __m256d, _mm_fmadd_pd, _mm_loadu_pd, _mm_set1_pd, _mm_setzero_pd, _mm_storeu_pd,
+    _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
+    _mm256_storeu_pd,
 };
+
+/// Query architectural x86_64 cache sizes via CPUID leaves `0x8000_001D` (AMD
+/// cache properties), `0x04` (Intel deterministic cache parameters), or fallback
+/// `0x8000_0006`. Returns `(l2_per_thread_bytes, l3_total_bytes)` without any
+/// CPU-model or vendor-specific hardcoding.
+#[cfg(not(miri))]
+pub(super) fn detect_cache_sizes() -> (Option<usize>, Option<usize>) {
+    if cfg!(target_env = "sgx") {
+        return (None, None);
+    }
+    #[allow(unused_unsafe, reason = "__cpuid is unsafe on the 1.88 MSRV")]
+    // SAFETY: x86_64 supports CPUID and SGX/Miri are excluded above; register-only.
+    let cpuid = |id| unsafe { std::arch::x86_64::__cpuid(id) };
+    #[allow(unused_unsafe, reason = "__cpuid_count is unsafe on the 1.88 MSRV")]
+    // SAFETY: x86_64 supports CPUID and SGX/Miri are excluded above; register-only.
+    let cpuid_count = |id, sub| unsafe { std::arch::x86_64::__cpuid_count(id, sub) };
+    let max_ext = cpuid(0x8000_0000).eax;
+    let leaf = if max_ext >= 0x8000_001d && (cpuid(0x8000_0001).ecx & (1 << 22)) != 0 {
+        Some(0x8000_001d)
+    } else if cpuid(0).eax >= 4 {
+        Some(0x04)
+    } else {
+        None
+    };
+    let (mut l2, mut l3) = (None, None);
+    if let Some(id) = leaf {
+        for sub in 0..32_u32 {
+            let r = cpuid_count(id, sub);
+            let kind = r.eax & 0x1f;
+            if kind == 0 {
+                break;
+            }
+            if kind == 2 {
+                continue;
+            }
+            let level = (r.eax >> 5) & 0x7;
+            let ways = ((r.ebx >> 22) & 0x3ff) as usize + 1;
+            let parts = ((r.ebx >> 12) & 0x3ff) as usize + 1;
+            let line = (r.ebx & 0xfff) as usize + 1;
+            let sets = r.ecx as usize + 1;
+            let sharing = ((r.eax >> 14) & 0xfff) as usize + 1;
+            let bytes = ways
+                .saturating_mul(parts)
+                .saturating_mul(line)
+                .saturating_mul(sets);
+            if level == 2 && bytes > 0 {
+                l2 = Some(bytes / sharing.max(1));
+            } else if level == 3 && bytes > 0 {
+                l3 = Some(bytes);
+            }
+        }
+        return (l2, l3);
+    }
+    if max_ext >= 0x8000_0006 {
+        let r = cpuid(0x8000_0006);
+        let l2_kb = (r.ecx >> 16) as usize;
+        let l3_512kb = (r.edx >> 18) as usize;
+        l2 = (l2_kb > 0).then(|| l2_kb.saturating_mul(1024));
+        l3 = (l3_512kb > 0).then(|| l3_512kb.saturating_mul(512 * 1024));
+    }
+    (l2, l3)
+}
 
 /// Hybrid x86 processors can trade broadcast throughput against panel traffic differently.
 /// Query the worker's core type as a scheduling hint only. Both shapes use identical FMAs.
@@ -102,104 +166,6 @@ pub(super) fn storeu_pd2(dst: &mut [f64; 2], vals: __m128d) {
     unsafe { _mm_storeu_pd(ptr, vals) }
 }
 
-/// Vectorized column-major writeback of `8` contiguous rows `(top, bot)` into `col_slice`.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-pub(super) fn commit_col8_avx2(
-    col_slice: &mut [f64],
-    top: __m256d,
-    bot: __m256d,
-    alpha_v: __m256d,
-    beta_v: __m256d,
-    beta: f64,
-    first_k: bool,
-) {
-    let (chunks, _) = col_slice[..MR].as_chunks_mut::<4>();
-    if first_k && beta == 0.0 {
-        storeu_pd4(&mut chunks[0], _mm256_mul_pd(alpha_v, top));
-        storeu_pd4(&mut chunks[1], _mm256_mul_pd(alpha_v, bot));
-    } else if first_k && beta != 1.0 {
-        let old0 = loadu_pd4(&chunks[0]);
-        let old1 = loadu_pd4(&chunks[1]);
-        storeu_pd4(
-            &mut chunks[0],
-            _mm256_fmadd_pd(alpha_v, top, _mm256_mul_pd(beta_v, old0)),
-        );
-        storeu_pd4(
-            &mut chunks[1],
-            _mm256_fmadd_pd(alpha_v, bot, _mm256_mul_pd(beta_v, old1)),
-        );
-    } else {
-        let old0 = loadu_pd4(&chunks[0]);
-        let old1 = loadu_pd4(&chunks[1]);
-        storeu_pd4(&mut chunks[0], _mm256_fmadd_pd(alpha_v, top, old0));
-        storeu_pd4(&mut chunks[1], _mm256_fmadd_pd(alpha_v, bot, old1));
-    }
-}
-
-/// Vectorized column-major writeback of `4` contiguous rows into `col_slice[..4]`.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn commit_col4_avx2(
-    col_slice: &mut [f64],
-    vals: __m256d,
-    alpha_v: __m256d,
-    beta_v: __m256d,
-    beta: f64,
-) {
-    let (chunks, _) = col_slice[..4].as_chunks_mut::<4>();
-    if beta == 0.0 {
-        storeu_pd4(&mut chunks[0], _mm256_mul_pd(alpha_v, vals));
-    } else if beta == 1.0 {
-        let old = loadu_pd4(&chunks[0]);
-        storeu_pd4(&mut chunks[0], _mm256_fmadd_pd(alpha_v, vals, old));
-    } else {
-        let old = loadu_pd4(&chunks[0]);
-        storeu_pd4(
-            &mut chunks[0],
-            _mm256_fmadd_pd(alpha_v, vals, _mm256_mul_pd(beta_v, old)),
-        );
-    }
-}
-
-/// Vectorized column-major writeback of `2` contiguous rows into `col_slice[..2]`.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn commit_col2_avx2(
-    col_slice: &mut [f64],
-    vals: __m128d,
-    alpha_v: __m128d,
-    beta_v: __m128d,
-    beta: f64,
-) {
-    let (chunks, _) = col_slice[..2].as_chunks_mut::<2>();
-    if beta == 0.0 {
-        storeu_pd2(&mut chunks[0], _mm_mul_pd(alpha_v, vals));
-    } else if beta == 1.0 {
-        let old = loadu_pd2(&chunks[0]);
-        storeu_pd2(&mut chunks[0], _mm_fmadd_pd(alpha_v, vals, old));
-    } else {
-        let old = loadu_pd2(&chunks[0]);
-        storeu_pd2(
-            &mut chunks[0],
-            _mm_fmadd_pd(alpha_v, vals, _mm_mul_pd(beta_v, old)),
-        );
-    }
-}
-
-/// Scalar single-element FMA commit matching `blas3::gemm::commit_entry` bit-for-bit.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-pub(super) fn commit_scalar_entry(slot: &mut f64, val: f64, alpha: f64, beta: f64, first_k: bool) {
-    if first_k && beta == 0.0 {
-        *slot = alpha * val;
-    } else if first_k && beta != 1.0 {
-        *slot = alpha.mul_add(val, beta * *slot);
-    } else {
-        *slot = alpha.mul_add(val, *slot);
-    }
-}
-
 /// A slice spanning just the active rows of one column. All columns of the same
 /// matrix have the same span, including for the strided right operand of SYRK.
 #[inline(always)]
@@ -247,17 +213,17 @@ pub(crate) fn try_checked_stream(
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
 ) -> bool {
-    use super::packing::MC;
+    use super::packing::STREAM_DIM_MAX;
     let (left, right) = if c.is_row_major() {
         (b.transpose(), a.transpose())
     } else {
         (a, b)
     };
     let (m, n, k) = (left.nrows(), right.ncols(), left.ncols());
-    let (min_dim, min_depth) = if cfg!(miri) { (17, 9) } else { (48, 96) };
+    let (min_dim, min_depth) = if cfg!(miri) { (17, 9) } else { (48, 64) };
     if m.min(n) < min_dim
-        || m > 2 * MC
-        || n > 2 * MC
+        || m > STREAM_DIM_MAX
+        || n > STREAM_DIM_MAX
         || !(min_depth..=KC).contains(&k)
         || !m.is_multiple_of(16)
         || n / NR < m / MR
@@ -577,22 +543,6 @@ fn overwrite_columns<const R: usize, const H: usize, const W: usize>(
             }
         }
     }
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn transpose4(v: [__m256d; 4]) -> [__m256d; 4] {
-    use std::arch::x86_64::{_mm256_permute2f128_pd, _mm256_unpackhi_pd, _mm256_unpacklo_pd};
-    let t0 = _mm256_unpacklo_pd(v[0], v[1]);
-    let t1 = _mm256_unpackhi_pd(v[0], v[1]);
-    let t2 = _mm256_unpacklo_pd(v[2], v[3]);
-    let t3 = _mm256_unpackhi_pd(v[2], v[3]);
-    [
-        _mm256_permute2f128_pd::<0x20>(t0, t2),
-        _mm256_permute2f128_pd::<0x20>(t1, t3),
-        _mm256_permute2f128_pd::<0x31>(t0, t2),
-        _mm256_permute2f128_pd::<0x31>(t1, t3),
-    ]
 }
 
 #[target_feature(enable = "avx2,fma")]

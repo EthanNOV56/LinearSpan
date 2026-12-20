@@ -158,14 +158,19 @@ fn clean_factors(
 }
 
 #[inline]
-fn checked_gemm<'c>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal GEMM validation driver keeps operands, workspace, and dispatch closure in registers."
+)]
+fn checked_gemm<'c, S: PackingScratch + Send>(
     beta: f64,
     c: MatMut<'c, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: linearspan_core::Par,
-    dispatch: impl FnOnce(MatMut<'c, f64>) -> Result<()> + Send,
+    ws: &mut S,
+    dispatch: impl FnOnce(MatMut<'c, f64>, &mut S) -> Result<()> + Send,
 ) -> Result<()> {
     if a.ncols() != b.nrows() {
         return Err(Error::DimensionMismatch {
@@ -195,27 +200,32 @@ fn checked_gemm<'c>(
     if c.is_empty() {
         return Ok(());
     }
-    #[cfg(not(all(feature = "simd", target_arch = "x86_64", feature = "rayon")))]
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
     let _ = par;
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    let c = {
-        let mut c = c;
-        if par == linearspan_core::Par::Seq
-            && alpha == 1.
-            && beta == 0.
-            && crate::simd::try_checked_stream(&mut c, a, b)
-        {
-            return Ok(());
-        }
-        c
-    };
     let active = alpha != 0.0 && a.ncols() != 0;
     if !active && beta == 1. {
         return validate_active("c", c.as_ref());
     }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    let c = {
+        let mut c = c;
+        if active && ordinary(alpha) && (beta == 0.0 || ordinary(beta)) {
+            if crate::simd::try_gemm_fused_checked(beta, &mut c, alpha, a, b, par, ws) {
+                return Ok(());
+            }
+            if par == linearspan_core::Par::Seq
+                && alpha == 1.
+                && beta == 0.
+                && crate::simd::try_checked_stream(&mut c, a, b)
+            {
+                return Ok(());
+            }
+        }
+        c
+    };
     let finish = |checked: bool| {
         if checked {
-            return dispatch(c);
+            return dispatch(c, ws);
         }
         let mut safe = true;
         if active {
@@ -228,7 +238,7 @@ fn checked_gemm<'c>(
             safe &= ordinary_matrix("c", c.as_ref(), false)?;
         }
         if safe {
-            dispatch(c)
+            dispatch(c, ws)
         } else {
             exact_gemm(beta, c, alpha, a, b)
         }
@@ -379,14 +389,14 @@ pub fn gemm_into_with_frame<'exec>(
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
-    frame: WorkspaceFrame<'_>,
+    mut frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
     par.into().run(|par| {
         if try_gemm_overwrite(beta, &mut c, alpha, a, b) {
             return Ok(());
         }
-        checked_gemm(beta, c, alpha, a, b, par, |c| {
-            crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame)
+        checked_gemm(beta, c, alpha, a, b, par, &mut frame, |c, frame| {
+            crate::simd::gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame.reborrow())
         })
     })
 }
@@ -755,6 +765,160 @@ mod tests {
             )
             .unwrap();
             assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn fused_gemm_fails_closed_non_destructively_and_matches_across_threads() {
+        let mut ws = Workspace::new();
+        let cases: &[(usize, usize, usize)] = if cfg!(miri) {
+            &[(24, 24, 20), (32, 24, 20)]
+        } else {
+            &[
+                (64, 64, 64),
+                (128, 128, 128),
+                (256, 256, 256),
+                (144, 130, 257),
+                (300, 140, 260),
+            ]
+        };
+
+        for &(m, n, k) in cases {
+            let mut a = Mat::from_fn(m, k, |i, p| match (i + 5 * p) % 19 {
+                0 => -0.0,
+                1 => f64::from_bits(crate::products::FIRST),
+                _ => (((i * 7 + p * 3) % 29) as f64 - 14.0) * 0.0625,
+            });
+            let mut b = Mat::from_fn(k, n, |p, j| match (3 * p + j) % 23 {
+                0 => 0.0,
+                1 => f64::from_bits(crate::products::END - 1),
+                _ => (((p * 11 + j * 5) % 31) as f64 - 15.0) * 0.03125,
+            });
+
+            // 1. Ordinary inputs (including +-0.0 and inclusive window edges) match scalar & 4T 0-ULP.
+            for (alpha, beta) in [(1.0, 0.0), (-0.75, 0.5)] {
+                let mut c_seq = Mat::from_fn(m, n, |i, j| ((i + j) % 11) as f64 * 0.125);
+                let mut c_par = c_seq.clone();
+                let mut c_ref = c_seq.clone();
+                gemm_into(
+                    beta,
+                    c_seq.as_mut(),
+                    alpha,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                gemm_into(
+                    beta,
+                    c_par.as_mut(),
+                    alpha,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Threads(4),
+                    &mut ws,
+                )
+                .unwrap();
+                super::gemm_scalar_into(
+                    beta,
+                    c_ref.as_mut(),
+                    alpha,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                for j in 0..n {
+                    for i in 0..m {
+                        assert_eq!(
+                            c_seq[(i, j)].to_bits(),
+                            c_par[(i, j)].to_bits(),
+                            "1T != 4T at ({i},{j}) for ({m},{n},{k}) alpha={alpha} beta={beta}"
+                        );
+                        assert_eq!(
+                            c_seq[(i, j)].to_bits(),
+                            c_ref[(i, j)].to_bits(),
+                            "SIMD != scalar at ({i},{j}) for ({m},{n},{k}) alpha={alpha} beta={beta}"
+                        );
+                    }
+                }
+            }
+
+            // 2. Non-finite entries in first panel, later row panel, later KC panel, and B
+            //    must leave C completely untouched and report the earliest canonical index.
+            let mut c = Mat::from_fn(m, n, |i, j| ((i * 3 + j) % 17) as f64 - 8.0);
+            let saved = c.clone();
+            let a_last = (m - 1, k - 1);
+            let b_last = (k - 1, n - 1);
+            let saved_a = a[a_last];
+            let saved_b = b[b_last];
+            a[a_last] = f64::NAN;
+            b[b_last] = f64::INFINITY;
+            for par in [Par::Seq, Par::Threads(4)] {
+                let err = gemm_into(0.0, c.as_mut(), 1.0, a.as_ref(), b.as_ref(), par, &mut ws)
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    Error::NonFiniteInput {
+                        name: "a".to_owned(),
+                        index: (k - 1) * m + (m - 1),
+                    }
+                );
+                assert_eq!(c, saved);
+            }
+            a[a_last] = saved_a;
+            for par in [Par::Seq, Par::Threads(4)] {
+                let err = gemm_into(0.0, c.as_mut(), 1.0, a.as_ref(), b.as_ref(), par, &mut ws)
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    Error::NonFiniteInput {
+                        name: "b".to_owned(),
+                        index: (n - 1) * k + (k - 1),
+                    }
+                );
+                assert_eq!(c, saved);
+            }
+            // Undersized frame must still report NonFiniteInput before AllocationFailed.
+            let mut empty_ws = Workspace::new();
+            let err = gemm_into_with_frame(
+                0.0,
+                c.as_mut(),
+                1.0,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                empty_ws.scope(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                Error::NonFiniteInput {
+                    name: "b".to_owned(),
+                    index: (n - 1) * k + (k - 1),
+                }
+            );
+            assert_eq!(c, saved);
+
+            // Extreme finite overflow triggers exact fallback and fails closed without mutating C.
+            a[a_last] = f64::MAX;
+            b[b_last] = 2.0;
+            let err = gemm_into(
+                0.0,
+                c.as_mut(),
+                1.0,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::NumericalInstability { .. }));
+            assert_eq!(c, saved);
+            a[a_last] = saved_a;
+            b[b_last] = saved_b;
         }
     }
 }

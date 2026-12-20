@@ -18,26 +18,28 @@
 )]
 
 use std::arch::x86_64::{
-    __m128d, __m256d, _mm_fmadd_pd, _mm_mul_pd, _mm_set1_pd, _mm256_castpd128_pd256,
-    _mm256_castpd256_pd128, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_insertf128_pd,
-    _mm256_mul_pd, _mm256_permute2f128_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_unpackhi_pd,
-    _mm256_unpacklo_pd,
+    __m256d, _mm256_castpd128_pd256, _mm256_castpd256_pd128, _mm256_extractf128_pd,
+    _mm256_fmadd_pd, _mm256_insertf128_pd, _mm256_set1_pd, _mm256_setzero_pd,
 };
 
-use super::stream::StripPanel;
+use super::stream::{
+    StripPanel, commit_tile_lower_8x6, commit_tile_rect_8x6, gemm_slab_packed_checked_avx2,
+    overwrite_full_rows_packed_checked_avx2, pack_a_panel_avx2, pack_b_panel_avx2,
+    pack_overwrite_strips_avx2,
+};
 use super::x86_avx2_direct::{
-    commit_col8_avx2, commit_scalar_entry, loadu_pd2, loadu_pd4, prefetch_tile, storeu_pd2,
-    storeu_pd4, try_gemm_direct_small_avx2_fma, try_syrk_lower_direct_small_avx2_fma,
+    loadu_pd2, loadu_pd4, prefetch_tile, storeu_pd2, storeu_pd4, try_gemm_direct_small_avx2_fma,
+    try_syrk_lower_direct_small_avx2_fma,
 };
 use crate::blas3::scale_or_zero_symmetric;
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::packing::{
-    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectColumns, KC, MC, MICRO_KC, MR, NC, NR,
-    blis_single_slab_scratch_elems, distribute_columns, is_small_gemm, is_small_symmetric,
-    mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel,
-    pack_b_weighted_micro_6, pack_b_weighted_panel, pack_overwrite_strips, packed_a_elems,
-    packed_b_elems, run_symmetric_lower_packed, scale_or_zero_mat,
+    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectColumns, KC, MICRO_KC, MR, NR, STREAM_DIM_MAX,
+    blis_single_slab_scratch_elems, cache_blocking, distribute_columns, is_small_gemm,
+    is_small_symmetric, mc, mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6,
+    pack_b_panel, pack_b_weighted_micro_6, pack_b_weighted_panel, packed_a_elems, packed_b_elems,
+    run_symmetric_lower_packed, scale_or_zero_mat,
 };
 #[cfg(feature = "rayon")]
 use super::packing::{resolve_blis_par_slabs, run_blis_par_slabs};
@@ -52,24 +54,24 @@ pub(crate) fn has_avx2_fma() -> bool {
 /// `12`-YMM register accumulator tile representing an `8 x 6` column-major block of `f64`s.
 #[derive(Clone, Copy)]
 pub(super) struct Acc8x6 {
-    c00: __m256d,
-    c10: __m256d,
-    c01: __m256d,
-    c11: __m256d,
-    c02: __m256d,
-    c12: __m256d,
-    c03: __m256d,
-    c13: __m256d,
-    c04: __m256d,
-    c14: __m256d,
-    c05: __m256d,
-    c15: __m256d,
+    pub(super) c00: __m256d,
+    pub(super) c10: __m256d,
+    pub(super) c01: __m256d,
+    pub(super) c11: __m256d,
+    pub(super) c02: __m256d,
+    pub(super) c12: __m256d,
+    pub(super) c03: __m256d,
+    pub(super) c13: __m256d,
+    pub(super) c04: __m256d,
+    pub(super) c14: __m256d,
+    pub(super) c05: __m256d,
+    pub(super) c15: __m256d,
 }
 
 impl Acc8x6 {
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    fn zero() -> Self {
+    pub(super) fn zero() -> Self {
         let z = _mm256_setzero_pd();
         Self {
             c00: z,
@@ -146,7 +148,7 @@ macro_rules! rank1_update_8x6 {
 /// register spills of a longer loop while preserving increasing FMA order.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn accumulate_8x6_packed(mut acc: Acc8x6, pa: &[f64], pb: &[f64]) -> Acc8x6 {
+pub(super) fn accumulate_8x6_packed(mut acc: Acc8x6, pa: &[f64], pb: &[f64]) -> Acc8x6 {
     let (a, _) = pa.as_chunks::<MR>();
     let (b, _) = pb.as_chunks::<NR>();
     let (a_pairs, a_tail) = a.as_chunks::<2>();
@@ -182,7 +184,11 @@ pub(super) fn stream_tile<const P: bool>(
 /// Six unit-stride B columns. P pairs the top FMAs on packed overwrites.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn accumulate_8x6_columns<const P: bool>(a: &[[f64; MR]], step: usize, b: [&[f64]; NR]) -> Acc8x6 {
+pub(super) fn accumulate_8x6_columns<const P: bool>(
+    a: &[[f64; MR]],
+    step: usize,
+    b: [&[f64]; NR],
+) -> Acc8x6 {
     let [b0, b1, b2, b3, b4, b5] = b;
     let mut acc = Acc8x6::zero();
     for p in 0..b0.len() {
@@ -190,264 +196,6 @@ fn accumulate_8x6_columns<const P: bool>(a: &[[f64; MR]], step: usize, b: [&[f64
         rank1_update_8x6!(acc, left, [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]], P);
     }
     acc
-}
-
-/// In-register transpose of `6` column vectors (`4` rows each) into `4` contiguous `6`-element
-/// row pairs `(__m256d, __m128d)`.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn transpose_4x6_half(
-    col0: __m256d,
-    col1: __m256d,
-    col2: __m256d,
-    col3: __m256d,
-    col4: __m256d,
-    col5: __m256d,
-) -> [(__m256d, __m128d); 4] {
-    let t0 = _mm256_unpacklo_pd(col0, col1);
-    let t1 = _mm256_unpackhi_pd(col0, col1);
-    let t2 = _mm256_unpacklo_pd(col2, col3);
-    let t3 = _mm256_unpackhi_pd(col2, col3);
-
-    let r0_4 = _mm256_permute2f128_pd::<0x20>(t0, t2);
-    let r1_4 = _mm256_permute2f128_pd::<0x20>(t1, t3);
-    let r2_4 = _mm256_permute2f128_pd::<0x31>(t0, t2);
-    let r3_4 = _mm256_permute2f128_pd::<0x31>(t1, t3);
-
-    let u0 = _mm256_unpacklo_pd(col4, col5);
-    let u1 = _mm256_unpackhi_pd(col4, col5);
-
-    let r0_2 = _mm256_castpd256_pd128(u0);
-    let r1_2 = _mm256_castpd256_pd128(u1);
-    let r2_2 = _mm256_extractf128_pd::<1>(u0);
-    let r3_2 = _mm256_extractf128_pd::<1>(u1);
-
-    [(r0_4, r0_2), (r1_4, r1_2), (r2_4, r2_2), (r3_4, r3_2)]
-}
-
-/// Vectorized row-major writeback of a single `6`-column row `(left4, right2)` into `row_slice`.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal register-level vector epilogue keeps broadcast constants in registers."
-)]
-fn commit_row6_avx2(
-    row_slice: &mut [f64],
-    left4: __m256d,
-    right2: __m128d,
-    alpha_v4: __m256d,
-    beta_v4: __m256d,
-    alpha_v2: __m128d,
-    beta_v2: __m128d,
-    beta: f64,
-    first_k: bool,
-) {
-    let (head, tail) = row_slice[..NR].split_at_mut(4);
-    let (c4, _) = head.as_chunks_mut::<4>();
-    let (c2, _) = tail.as_chunks_mut::<2>();
-    if first_k && beta == 0.0 {
-        storeu_pd4(&mut c4[0], _mm256_mul_pd(alpha_v4, left4));
-        storeu_pd2(&mut c2[0], _mm_mul_pd(alpha_v2, right2));
-    } else if first_k && beta != 1.0 {
-        let old4 = loadu_pd4(&c4[0]);
-        let old2 = loadu_pd2(&c2[0]);
-        storeu_pd4(
-            &mut c4[0],
-            _mm256_fmadd_pd(alpha_v4, left4, _mm256_mul_pd(beta_v4, old4)),
-        );
-        storeu_pd2(
-            &mut c2[0],
-            _mm_fmadd_pd(alpha_v2, right2, _mm_mul_pd(beta_v2, old2)),
-        );
-    } else {
-        let old4 = loadu_pd4(&c4[0]);
-        let old2 = loadu_pd2(&c2[0]);
-        storeu_pd4(&mut c4[0], _mm256_fmadd_pd(alpha_v4, left4, old4));
-        storeu_pd2(&mut c2[0], _mm_fmadd_pd(alpha_v2, right2, old2));
-    }
-}
-
-/// Commit a `(mr_tile x nr_tile)` (`<= 8 x 6`) accumulator tile into `c[i_base.., j_base..]`
-/// with zero `submatrix_mut` overhead on both packed and strided column-major / row-major views.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal microkernel epilogue avoids extra struct indirection in hot loops."
-)]
-fn commit_tile_rect_8x6(
-    c: &mut MatMut<'_, f64>,
-    i_base: usize,
-    j_base: usize,
-    mr_tile: usize,
-    nr_tile: usize,
-    acc: Acc8x6,
-    alpha: f64,
-    beta: f64,
-    first_k: bool,
-) {
-    if mr_tile == MR {
-        let alpha_v4 = _mm256_set1_pd(alpha);
-        let beta_v4 = _mm256_set1_pd(beta);
-        let cols_ymm = [
-            (acc.c00, acc.c10),
-            (acc.c01, acc.c11),
-            (acc.c02, acc.c12),
-            (acc.c03, acc.c13),
-            (acc.c04, acc.c14),
-            (acc.c05, acc.c15),
-        ];
-
-        // Unified Fast Path 1: Packed OR strided column-major C (`0` submatrix_mut calls!).
-        if nr_tile == NR {
-            if let Some(cols6) = c.col_slices_6_mut(i_base, j_base, MR) {
-                for (col_s, &(top, bot)) in cols6.into_iter().zip(cols_ymm.iter()) {
-                    commit_col8_avx2(col_s, top, bot, alpha_v4, beta_v4, beta, first_k);
-                }
-                return;
-            }
-            // Unified Fast Path 2: Packed OR strided row-major C via 8-row slice borrow.
-            if let Some(rows8) = c.row_slices_8_mut(i_base, j_base, NR) {
-                let alpha_v2 = _mm_set1_pd(alpha);
-                let beta_v2 = _mm_set1_pd(beta);
-                let top_rows =
-                    transpose_4x6_half(acc.c00, acc.c01, acc.c02, acc.c03, acc.c04, acc.c05);
-                let bot_rows =
-                    transpose_4x6_half(acc.c10, acc.c11, acc.c12, acc.c13, acc.c14, acc.c15);
-                for (row_s, &(l4, r2)) in rows8
-                    .into_iter()
-                    .zip(top_rows.iter().chain(bot_rows.iter()))
-                {
-                    commit_row6_avx2(
-                        row_s, l4, r2, alpha_v4, beta_v4, alpha_v2, beta_v2, beta, first_k,
-                    );
-                }
-                return;
-            }
-        } else if c.is_col_major() && c.row_stride() == 1 {
-            // Vectorize full-height right-edge column remainders (`nr_tile` in `1..=5`).
-            let mut all_ok = true;
-            for (dj, &(top, bot)) in cols_ymm.iter().enumerate().take(nr_tile) {
-                if let Some(col_s) = c.col_slice_mut(i_base, j_base + dj, MR) {
-                    commit_col8_avx2(col_s, top, bot, alpha_v4, beta_v4, beta, first_k);
-                } else {
-                    all_ok = false;
-                    break;
-                }
-            }
-            if all_ok {
-                return;
-            }
-        }
-    }
-
-    // Bottom-edge row remainder (`mr_tile < 8`) or arbitrary non-unit-strided fallback.
-    let cols = acc.to_cols();
-    if c.is_col_major() && (c.row_stride() == 1 || mr_tile == 1) {
-        for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
-            if let Some(col_s) = c.col_slice_mut(i_base, j_base + dj, mr_tile) {
-                for (slot, &val) in col_s.iter_mut().zip(col_vals.iter()) {
-                    commit_scalar_entry(slot, val, alpha, beta, first_k);
-                }
-            } else {
-                for (di, &val) in col_vals.iter().enumerate().take(mr_tile) {
-                    commit_scalar_entry(
-                        &mut c[(i_base + di, j_base + dj)],
-                        val,
-                        alpha,
-                        beta,
-                        first_k,
-                    );
-                }
-            }
-        }
-        return;
-    }
-
-    for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
-        for (di, &val) in col_vals.iter().enumerate().take(mr_tile) {
-            commit_scalar_entry(
-                &mut c[(i_base + di, j_base + dj)],
-                val,
-                alpha,
-                beta,
-                first_k,
-            );
-        }
-    }
-}
-
-/// Commit only the lower-triangle (`global_i >= global_j`) entries of an `8 x 6` accumulator
-/// tile into `c[i_base.., j_base..]`. Strictly-below-diagonal tiles delegate directly to
-/// [`commit_tile_rect_8x6`] for full vectorized writeback.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal lower-triangle microkernel epilogue avoids extra struct allocation."
-)]
-fn commit_tile_lower_8x6(
-    c: &mut MatMut<'_, f64>,
-    i_base: usize,
-    j_base: usize,
-    row_offset: usize,
-    col_offset: usize,
-    mr_tile: usize,
-    nr_tile: usize,
-    acc: Acc8x6,
-    alpha: f64,
-    beta: f64,
-    first_k: bool,
-) {
-    let gi0 = row_offset + i_base;
-    let gj0 = col_offset + j_base;
-    if gi0 >= gj0 + nr_tile - 1 {
-        commit_tile_rect_8x6(
-            c, i_base, j_base, mr_tile, nr_tile, acc, alpha, beta, first_k,
-        );
-        return;
-    }
-    let cols = acc.to_cols();
-    if c.is_col_major() && (c.row_stride() == 1 || mr_tile == 1) {
-        for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
-            let gj = gj0 + dj;
-            if let Some(col_s) = c.col_slice_mut(i_base, j_base + dj, mr_tile) {
-                for (di, (slot, &val)) in col_s.iter_mut().zip(col_vals.iter()).enumerate() {
-                    if gi0 + di >= gj {
-                        commit_scalar_entry(slot, val, alpha, beta, first_k);
-                    }
-                }
-                continue;
-            }
-            for (di, &val) in col_vals.iter().enumerate().take(mr_tile) {
-                if gi0 + di >= gj {
-                    commit_scalar_entry(
-                        &mut c[(i_base + di, j_base + dj)],
-                        val,
-                        alpha,
-                        beta,
-                        first_k,
-                    );
-                }
-            }
-        }
-        return;
-    }
-    for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
-        let gj = gj0 + dj;
-        for (di, &val) in col_vals.iter().enumerate().take(mr_tile) {
-            if gi0 + di >= gj {
-                commit_scalar_entry(
-                    &mut c[(i_base + di, j_base + dj)],
-                    val,
-                    alpha,
-                    beta,
-                    first_k,
-                );
-            }
-        }
-    }
 }
 
 /// Small-matrix direct/stack-micro-tiled AVX2+FMA GEMM kernel over an output slab `c_slab`,
@@ -652,10 +400,29 @@ pub(super) fn overwrite_columns<
                 } else {
                     accumulate_8x6_columns::<false>(&a[i..], panel.lda / MR, cols)
                 };
-                for (j, col) in acc.to_cols().iter().enumerate() {
-                    let p = j * (panel.ldc / MR) + i;
-                    for (slot, &v) in out[p].iter_mut().zip(col) {
-                        commit_scalar_entry(slot, v, 1., 0., first);
+                let cols_ymm = [
+                    (acc.c00, acc.c10),
+                    (acc.c01, acc.c11),
+                    (acc.c02, acc.c12),
+                    (acc.c03, acc.c13),
+                    (acc.c04, acc.c14),
+                    (acc.c05, acc.c15),
+                ];
+                let col_stride = panel.ldc / MR;
+                if first {
+                    for (j, &(top, bot)) in cols_ymm.iter().enumerate() {
+                        let dst = out[j * col_stride + i].as_chunks_mut::<4>().0;
+                        storeu_pd4(&mut dst[0], top);
+                        storeu_pd4(&mut dst[1], bot);
+                    }
+                } else {
+                    let one = _mm256_set1_pd(1.0);
+                    for (j, &(top, bot)) in cols_ymm.iter().enumerate() {
+                        let dst = out[j * col_stride + i].as_chunks_mut::<4>().0;
+                        let prev0 = loadu_pd4(&dst[0]);
+                        let prev1 = loadu_pd4(&dst[1]);
+                        storeu_pd4(&mut dst[0], _mm256_fmadd_pd(one, top, prev0));
+                        storeu_pd4(&mut dst[1], _mm256_fmadd_pd(one, bot, prev1));
                     }
                 }
             }
@@ -702,16 +469,21 @@ fn overwrite_full_rows(
         serial: count == 1,
     };
     // Join the two ends at a 16-byte offset so the middle can use 32-byte aligned loads.
-    let short = lda <= 2 * MC && lda.is_multiple_of(4);
+    let mc_cap = mc();
+    let short = lda <= STREAM_DIM_MAX && lda.is_multiple_of(4);
     let addr = a.as_ptr().addr();
     let misaligned = n / 3 >= 32 && !addr.is_multiple_of(32);
-    let ends = short && misaligned && addr.is_multiple_of(16) && k <= KC && lda * k <= MC * KC;
+    let ends = short
+        && misaligned
+        && addr.is_multiple_of(16)
+        && k <= KC
+        && lda * k <= (STREAM_DIM_MAX / 2) * KC;
     // Stream bounded panels directly when each worker has several
     // strips to process. Larger leading dimensions benefit from packing.
     let medium = count > 1
-        && (8 * NR * count..=3 * MC).contains(&n)
+        && (8 * NR * count..=3 * (STREAM_DIM_MAX / 2)).contains(&n)
         && k <= 2 * KC
-        && lda <= 3 * MC
+        && lda <= 3 * (STREAM_DIM_MAX / 2)
         && lda.is_multiple_of(MR);
     let shape = || count == 1 || !super::x86_avx2_direct::prefer_tall_tile();
     if ends || ((short || medium) && !misaligned) {
@@ -740,7 +512,7 @@ fn overwrite_full_rows(
         return Ok(());
     }
     // Balance row blocks to avoid a final pass of tiny tasks.
-    let limit = MC * count.min(4);
+    let limit = mc_cap * count.min(4);
     let block = m.div_ceil(m.div_ceil(limit)).next_multiple_of(16);
     let capacity = block * k.min(KC);
     let (packed, _) = ws.packing_frame(capacity)?.try_alloc::<f64>(capacity)?;
@@ -749,7 +521,14 @@ fn overwrite_full_rows(
         for row in (0..m).step_by(block) {
             let rows = (m - row).min(block);
             let packed = &mut packed[..rows * depth];
-            pack_overwrite_strips(packed, &a[p0 * lda + row..], lda, depth, par, count);
+            pack_overwrite_strips_avx2::<false>(
+                packed,
+                &a[p0 * lda + row..],
+                lda,
+                depth,
+                par,
+                count,
+            );
             distribute_columns(c, m, par, count, shape, |out, col, wide| {
                 let b = &b[col * ldb + p0..];
                 let panel = make_panel(rows, depth, wide);
@@ -786,9 +565,10 @@ fn gemm_slab_packed_avx2_fma(
         return;
     }
 
+    let (mc_cap, nc_cap) = cache_blocking();
     // LU, pivoted QR and bidiagonalization subtract a shallow product.
     // Reuse one packed B strip across all rows. Stream A only if aligned
-    // and within four MC x KC panels (1 MiB), limiting cache misses.
+    // and within four MC x KC panels, limiting cache misses.
     if alpha == -1.
         && beta == 1.
         && k <= MICRO_KC
@@ -796,7 +576,7 @@ fn gemm_slab_packed_avx2_fma(
         && b.is_row_major()
         && c_slab.is_col_major()
         && let Some((data, lda)) = a.try_strided_col_major()
-        && lda.saturating_mul(k) <= 4 * MC * KC
+        && lda.saturating_mul(k) <= 4 * mc_cap * KC
         && data[row_off..].as_ptr().addr().is_multiple_of(32)
         && m.is_multiple_of(MR)
         && lda.is_multiple_of(MR)
@@ -827,26 +607,26 @@ fn gemm_slab_packed_avx2_fma(
     }
 
     let left = direct.and_then(|d| d.left);
-    let max_mc = if left.is_none() { m.min(MC) } else { 0 };
-    let max_nc = if direct.is_none() { n.min(NC) } else { 0 };
+    let max_mc = if left.is_none() { m.min(mc_cap) } else { 0 };
+    let max_nc = if direct.is_none() { n.min(nc_cap) } else { 0 };
     let max_kc = k.min(KC);
     let (pack_a, rest) = scratch.split_at_mut(packed_a_elems(max_mc, max_kc));
     let pack_b = &mut rest[..packed_b_elems(max_nc, max_kc)];
 
     let mut j0 = 0_usize;
     while j0 < n {
-        let nc = (n - j0).min(NC);
+        let nc = (n - j0).min(nc_cap);
         let mut p0 = 0_usize;
         while p0 < k {
             let kc = (k - p0).min(KC);
             let first_k = p0 == 0;
             if direct.is_none() {
-                pack_b_panel(b, p0, kc, col_off + j0, nc, pack_b);
+                pack_b_panel_avx2::<false>(b, p0, kc, col_off + j0, nc, pack_b);
             }
 
             let mut i0 = 0_usize;
             while i0 < m {
-                let mc = (m - i0).min(MC);
+                let mc = (m - i0).min(mc_cap);
                 let pa_used = if left.is_some() {
                     0
                 } else {
@@ -854,7 +634,7 @@ fn gemm_slab_packed_avx2_fma(
                 };
                 let pack_a_mc = &mut pack_a[..pa_used];
                 if left.is_none() {
-                    pack_a_panel(a, row_off + i0, mc, p0, kc, pack_a_mc);
+                    pack_a_panel_avx2::<false>(a, row_off + i0, mc, p0, kc, pack_a_mc);
                 }
 
                 let b_step = NR * kc;
@@ -987,8 +767,9 @@ fn symmetric_lower_slab_packed_avx2_fma(
         return;
     }
 
-    let max_mc = if shared.is_some() { 0 } else { m.min(MC) };
-    let max_nc = n.min(NC);
+    let (mc_cap, nc_cap) = cache_blocking();
+    let max_mc = if shared.is_some() { 0 } else { m.min(mc_cap) };
+    let max_nc = n.min(nc_cap);
     let max_kc = k.min(KC);
     let pa_cap = packed_a_elems(max_mc, max_kc);
     let pb_cap = packed_b_elems(max_nc, max_kc);
@@ -997,7 +778,7 @@ fn symmetric_lower_slab_packed_avx2_fma(
 
     let mut j0 = 0_usize;
     while j0 < n {
-        let nc = (n - j0).min(NC);
+        let nc = (n - j0).min(nc_cap);
         let gj_block_start = col_off + j0;
         if row_off + m <= gj_block_start {
             break;
@@ -1013,7 +794,7 @@ fn symmetric_lower_slab_packed_avx2_fma(
             let a_step = MR * kc;
             let mut i0 = 0_usize;
             while i0 < m {
-                let mc = (m - i0).min(MC);
+                let mc = (m - i0).min(mc_cap);
                 let gi_block_end = row_off + i0 + mc;
                 if gi_block_end <= gj_block_start {
                     i0 += mc;
@@ -1070,6 +851,131 @@ fn symmetric_lower_slab_packed_avx2_fma(
         }
         j0 += nc;
     }
+}
+
+/// Attempt fused pack+check+compute GEMM without a separate upfront scan of packed panels.
+/// Returns `true` when completed cleanly, or `false` leaving `c` strictly untouched so the
+/// caller runs canonical validation (`NonFiniteInput` precedence / `exact_gemm` / `AllocationFailed`).
+pub(crate) fn try_gemm_fused_checked(
+    beta: f64,
+    c: &mut MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut dyn crate::blas3::PackingScratch,
+) -> bool {
+    if !has_avx2_fma() {
+        return false;
+    }
+    let (m, n, k) = (c.nrows(), c.ncols(), a.ncols());
+    if is_small_gemm(m, n, k)
+        || (m <= DIRECT_SMALL_DIM_MAX && n <= DIRECT_SMALL_DIM_MAX && k <= DIRECT_SMALL_K_MAX)
+    {
+        return false;
+    }
+    let mc_cap = mc();
+    let min_dim = if cfg!(miri) { 17 } else { 48 };
+    let min_depth = if cfg!(miri) { 17 } else { 96 };
+
+    // 1. Compact `alpha = 1, beta = 0` overwrites (`m % 16 == 0`, col-major A and B):
+    if alpha == 1.0 && beta == 0.0 && m.min(n) >= min_dim && k >= min_depth {
+        let (left, right, storage) = if c.is_row_major() {
+            (b.transpose(), a.transpose(), c.try_as_row_major_slice_mut())
+        } else {
+            (a, b, c.try_as_col_major_slice_mut())
+        };
+        if left.nrows().is_multiple_of(16)
+            && left.is_col_major()
+            && right.is_col_major()
+            && let Some(out) = storage
+        {
+            let (lm, ln) = (left.nrows(), right.ncols());
+            #[cfg(feature = "rayon")]
+            let count = resolve_blis_par_slabs(lm, ln, k, false, par, ln);
+            #[cfg(not(feature = "rayon"))]
+            let count = 1;
+            let lda = left.col_stride();
+            let addr = left.as_storage_slice().as_ptr().addr();
+            let short = lda <= STREAM_DIM_MAX && lda.is_multiple_of(4);
+            let misaligned = ln / 3 >= 32 && !addr.is_multiple_of(32);
+            let ends = short
+                && misaligned
+                && addr.is_multiple_of(16)
+                && k <= KC
+                && lda * k <= (STREAM_DIM_MAX / 2) * KC;
+            let medium = count > 1
+                && (8 * NR * count..=3 * (STREAM_DIM_MAX / 2)).contains(&ln)
+                && k <= 2 * KC
+                && lda <= 3 * (STREAM_DIM_MAX / 2)
+                && lda.is_multiple_of(MR);
+            // For 1T single-KC or packed overwrite_full_rows, fuse ordinary checking into A
+            // packing (zero extra A scan, L1-dTLB-friendly `mc` panels, direct B streaming).
+            // For multi-thread short/medium panels that stream A directly, avoid extra barriers.
+            let use_fused_pack =
+                (count == 1 && k <= KC) || !(ends || ((short || medium) && !misaligned));
+            if use_fused_pack {
+                let limit = mc_cap * count.min(4);
+                let block = lm.div_ceil(lm.div_ceil(limit)).next_multiple_of(16);
+                let budget = blis_single_slab_scratch_elems(lm, ln, k);
+                let capacity = if count == 1 && k <= KC && lm.saturating_mul(k) <= budget {
+                    lm * k
+                } else {
+                    block * k.min(KC)
+                };
+                if let Ok(frame) = ws.packing_frame(capacity)
+                    && let Ok((packed, _)) = frame.try_alloc::<f64>(capacity)
+                {
+                    let shape = || count == 1 || !super::x86_avx2_direct::prefer_tall_tile();
+                    // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+                    return unsafe {
+                        overwrite_full_rows_packed_checked_avx2(
+                            out, left, right, packed, block, par, count, shape,
+                        )
+                    };
+                }
+            }
+            return false;
+        }
+    }
+
+    // 2. General sequential packed BLIS GEMM with fused pack+check on panel (0, 0).
+    //    Keep small L1/L2-resident `<= 64` compact overwrites on zero-pack streaming.
+    if !cfg!(miri) && alpha == 1.0 && beta == 0.0 && m <= 64 && n <= 64 && k <= 64 {
+        return false;
+    }
+    #[cfg(feature = "rayon")]
+    {
+        let split_dim = if c.is_col_major() {
+            n
+        } else if c.is_row_major() {
+            m
+        } else {
+            0
+        };
+        if resolve_blis_par_slabs(m, n, k, false, par, split_dim) > 1 {
+            return false;
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
+    let _ = par;
+
+    let direct = DirectColumns::select(c, a, b);
+    let needed = if direct.is_some_and(|d| d.left.is_some()) {
+        0
+    } else if direct.is_some() {
+        packed_a_elems(m.min(mc_cap), k.min(KC))
+    } else {
+        blis_single_slab_scratch_elems(m, n, k)
+    };
+    let Ok(frame) = ws.packing_frame(needed) else {
+        return false;
+    };
+    let Ok((scratch, _)) = frame.try_alloc::<f64>(needed) else {
+        return false;
+    };
+    // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+    unsafe { gemm_slab_packed_checked_avx2(beta, c.reborrow_mut(), alpha, a, b, scratch, direct) }
 }
 
 /// Dispatch entry for `gemm_dispatch_with_frame` when AVX2+FMA is available at runtime.
@@ -1137,11 +1043,12 @@ pub(crate) fn gemm_avx2(
 
     let use_small = is_small_gemm(m, n, k);
     let direct = DirectColumns::select(&c, a, b);
+    let mc_cap = mc();
     let scratch_len = |width: usize| {
         if use_small || direct.is_some_and(|d| d.left.is_some()) {
             0
         } else if direct.is_some() {
-            packed_a_elems(m.min(MC), k.min(KC))
+            packed_a_elems(m.min(mc_cap), k.min(KC))
         } else {
             blis_single_slab_scratch_elems(m, width, k)
         }
@@ -1274,7 +1181,7 @@ fn syrk_avx2_impl(
     let min_depth = if cfg!(miri) { 17 } else { 96 };
     let c = if mirror_upper
         && beta == 0.
-        && n >= MC
+        && n >= mc()
         && k >= min_depth
         && c.try_as_row_major_slice_mut().is_some()
     {
@@ -1727,14 +1634,17 @@ mod tests {
                 (first_depth, tail, !start_wide),
             ] {
                 let mut packed = vec![0.; rows * depth];
-                super::pack_overwrite_strips(
-                    &mut packed,
-                    &a.as_ref().as_storage_slice()[p * rows..],
-                    rows,
-                    depth,
-                    Par::Seq,
-                    1,
-                );
+                // SAFETY: AVX2+FMA were checked at test entry; slices have exact panel extents.
+                unsafe {
+                    super::pack_overwrite_strips_avx2::<false>(
+                        &mut packed,
+                        &a.as_ref().as_storage_slice()[p * rows..],
+                        rows,
+                        depth,
+                        Par::Seq,
+                        1,
+                    );
+                }
                 let panel = super::StripPanel {
                     rows,
                     depth,
@@ -1932,14 +1842,15 @@ mod tests {
 
     #[test]
     fn gemm_streams_padded_columns_and_packs_only_incomplete_left_strips() {
-        use super::{KC, MC, MR, packed_a_elems};
+        use super::{KC, MR, mc, packed_a_elems};
         if !has_avx2_fma() {
             return;
         }
+        let mc_cap = mc();
         let (height, n, k) = if cfg!(miri) {
             (24, 17, 19)
         } else {
-            (MC + MR, 71, 2 * KC + 3)
+            (mc_cap + MR, 71, 2 * KC + 3)
         };
         for m in [height, height + 1] {
             let mut lhs = Mat::from_fn(height + MR, k, |_, _| f64::NAN);
@@ -1961,7 +1872,7 @@ mod tests {
             let scratch = if m == height {
                 0
             } else {
-                packed_a_elems(m.min(MC), k.min(KC)) * size_of::<f64>()
+                packed_a_elems(m.min(mc_cap), k.min(KC)) * size_of::<f64>()
             };
             assert_eq!(ws.capacity_bytes(), scratch);
             let mut threaded = initial.clone();
@@ -2542,6 +2453,160 @@ mod tests {
             for j in 0..k {
                 assert_eq!(gw_seq[(i, j)].to_bits(), gw_t4[(i, j)].to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn avx2_fused_packers_match_scalar_oracle_and_detect_non_ordinary_values() {
+        use crate::products::{END, FIRST};
+        use crate::simd::packing::{pack_a_panel, pack_b_panel, packed_a_elems, packed_b_elems};
+        use crate::simd::stream::{
+            pack_a_panel_avx2, pack_b_panel_avx2, pack_overwrite_strips_avx2,
+        };
+        if !has_avx2_fma() {
+            return;
+        }
+        let (m, k, n) = (19, 15, 16);
+        let a_cm = Mat::from_fn(m, k, |i, p| match (i + 3 * p) % 13 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => f64::from_bits(FIRST),
+            3 => f64::from_bits(END - 1),
+            _ => ((i * 7 + p * 5) as f64) * 0.125 - 1.5,
+        });
+        let a_rm = a_cm.to_row_major();
+        let mut a_strided_buf = vec![f64::NAN; 2 * m * 2 * k];
+        for p in 0..k {
+            for i in 0..m {
+                a_strided_buf[i * 2 + p * (2 * m)] = a_cm[(i, p)];
+            }
+        }
+        let a_strided = MatRef::from_strided_slice(&a_strided_buf, m, k, 2, 2 * m).unwrap();
+
+        let mut ref_a = vec![f64::NAN; packed_a_elems(m, k)];
+        let mut got_a = vec![f64::NAN; packed_a_elems(m, k)];
+        pack_a_panel(a_cm.as_ref(), 0, m, 0, k, &mut ref_a);
+        for av in [a_cm.as_ref(), a_rm.as_ref(), a_strided] {
+            got_a.fill(f64::NAN);
+            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+            let ok = unsafe { pack_a_panel_avx2::<true>(av, 0, m, 0, k, &mut got_a) };
+            assert!(ok);
+            for (g, r) in got_a.iter().zip(&ref_a) {
+                assert_eq!(g.to_bits(), r.to_bits());
+            }
+        }
+        for bad in [
+            f64::from_bits(1),
+            f64::from_bits(FIRST - 1),
+            f64::from_bits(END),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            for pos in [(0, 0), (7, 3), (m - 1, k - 1)] {
+                let mut a_bad = a_cm.clone();
+                a_bad[pos] = bad;
+                // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+                assert!(!unsafe {
+                    pack_a_panel_avx2::<true>(a_bad.as_ref(), 0, m, 0, k, &mut got_a)
+                });
+                let a_bad_rm = a_bad.to_row_major();
+                // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+                assert!(!unsafe {
+                    pack_a_panel_avx2::<true>(a_bad_rm.as_ref(), 0, m, 0, k, &mut got_a)
+                });
+            }
+        }
+
+        let b_cm = Mat::from_fn(k, n, |p, j| match (5 * p + j) % 13 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => f64::from_bits(FIRST),
+            3 => f64::from_bits(END - 1),
+            _ => ((p * 3 + j * 9) as f64) * 0.0625 - 1.0,
+        });
+        let b_rm = b_cm.to_row_major();
+        let mut b_strided_buf = vec![f64::NAN; 2 * k * 2 * n];
+        for j in 0..n {
+            for p in 0..k {
+                b_strided_buf[p * 2 + j * (2 * k)] = b_cm[(p, j)];
+            }
+        }
+        let b_strided = MatRef::from_strided_slice(&b_strided_buf, k, n, 2, 2 * k).unwrap();
+
+        let mut ref_b = vec![f64::NAN; packed_b_elems(n, k)];
+        let mut got_b = vec![f64::NAN; packed_b_elems(n, k)];
+        pack_b_panel(b_cm.as_ref(), 0, k, 0, n, &mut ref_b);
+        for bv in [b_cm.as_ref(), b_rm.as_ref(), b_strided] {
+            got_b.fill(f64::NAN);
+            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+            let ok = unsafe { pack_b_panel_avx2::<true>(bv, 0, k, 0, n, &mut got_b) };
+            assert!(ok);
+            for (g, r) in got_b.iter().zip(&ref_b) {
+                assert_eq!(g.to_bits(), r.to_bits());
+            }
+        }
+        for bad in [
+            f64::from_bits(1),
+            f64::from_bits(FIRST - 1),
+            f64::from_bits(END),
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            for pos in [(0, 0), (3, 5), (k - 1, n - 1)] {
+                let mut b_bad = b_cm.clone();
+                b_bad[pos] = bad;
+                // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+                assert!(!unsafe {
+                    pack_b_panel_avx2::<true>(b_bad.as_ref(), 0, k, 0, n, &mut got_b)
+                });
+                let b_bad_rm = b_bad.to_row_major();
+                // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+                assert!(!unsafe {
+                    pack_b_panel_avx2::<true>(b_bad_rm.as_ref(), 0, k, 0, n, &mut got_b)
+                });
+            }
+        }
+
+        // Verify 16-row overwrite strip fused packer across 1T and 2T.
+        let mut ov = Mat::from_fn(32, 13, |i, p| ((i * 5 + p * 7) % 29) as f64 * 0.1 - 1.0);
+        let mut packed = vec![0.0; 32 * 13];
+        for count in [1, 2] {
+            let par = if count == 1 {
+                Par::Seq
+            } else {
+                Par::Threads(2)
+            };
+            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+            assert!(unsafe {
+                pack_overwrite_strips_avx2::<true>(
+                    &mut packed,
+                    ov.as_ref().as_storage_slice(),
+                    32,
+                    13,
+                    par,
+                    count,
+                )
+            });
+        }
+        ov[(31, 12)] = f64::NAN;
+        for count in [1, 2] {
+            let par = if count == 1 {
+                Par::Seq
+            } else {
+                Par::Threads(2)
+            };
+            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+            assert!(!unsafe {
+                pack_overwrite_strips_avx2::<true>(
+                    &mut packed,
+                    ov.as_ref().as_storage_slice(),
+                    32,
+                    13,
+                    par,
+                    count,
+                )
+            });
         }
     }
 }
