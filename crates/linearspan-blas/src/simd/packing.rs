@@ -488,6 +488,41 @@ pub(super) fn distribute_strips<T: Send>(
     );
 }
 
+/// Pack 16-row strips into two contiguous 8-row micro-panels (`[0..depth]` then `[depth..2*depth]`).
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(super) fn pack_overwrite_strips(
+    packed: &mut [f64],
+    a: &[f64],
+    lda: usize,
+    depth: usize,
+    par: Par,
+    count: usize,
+) {
+    let fill = |out: &mut [f64], strip: usize, range: std::ops::Range<usize>| {
+        let lanes = out.as_chunks_mut::<MR>().0;
+        for p in range {
+            let start = p * lda + strip * 16;
+            let col = a[start..start + 16].as_chunks::<MR>().0;
+            lanes[p] = col[0];
+            lanes[depth + p] = col[1];
+        }
+    };
+    let span = 16 * depth;
+    if count == 1 {
+        const WIDTH: usize = 32;
+        for head in (0..depth).step_by(WIDTH) {
+            let end = (head + WIDTH).min(depth);
+            for (strip, out) in packed.chunks_exact_mut(span).enumerate() {
+                fill(out, strip, head..end);
+            }
+        }
+    } else {
+        distribute_strips(packed, span, par, count, |out, strip| {
+            fill(out, strip, 0..depth);
+        });
+    }
+}
+
 /// Keep full strips for complete rounds. Split an incomplete final
 /// round into half strips, down to the three-column kernel width.
 /// The output has at least one full strip, so rows * width fits.

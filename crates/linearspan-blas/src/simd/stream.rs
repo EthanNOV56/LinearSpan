@@ -10,12 +10,9 @@ use std::arch::x86_64::{
     _mm256_unpackhi_pd, _mm256_unpacklo_pd,
 };
 
-use linearspan_core::{MatMut, MatRef, Par};
+use linearspan_core::{MatMut, MatRef};
 
-use super::packing::{
-    DirectColumns, KC, MR, NR, cache_blocking, distribute_columns, distribute_strips,
-    packed_a_elems, packed_b_elems,
-};
+use super::packing::{DirectColumns, KC, MR, NR, cache_blocking, packed_a_elems, packed_b_elems};
 use super::x86_avx2::{
     Acc8x6, accumulate_8x6_columns, accumulate_8x6_packed, overwrite_columns, stream_tile,
 };
@@ -798,95 +795,50 @@ pub(super) fn pack_b_panel_avx2<const CHECK: bool>(
     scalar_ok && check_flag_or_packed(_mm256_or_si256(flag0, flag1), &dst[..total])
 }
 
-/// AVX2 16-row strip packing matching `packing::pack_overwrite_strips`, with optional fused
-/// ordinary-range check. Both sequential and parallel modes use identical strip layouts.
+/// Sequential AVX2 16-row strip packing matching `packing::pack_overwrite_strips`, fused with
+/// an ordinary-range check over all packed entries.
 #[target_feature(enable = "avx2,fma")]
-pub(super) fn pack_overwrite_strips_avx2<const CHECK: bool>(
+pub(super) fn pack_overwrite_strips_checked_avx2(
     packed: &mut [f64],
     a: &[f64],
     lda: usize,
     depth: usize,
-    par: Par,
-    count: usize,
 ) -> bool {
     let span = 16 * depth;
-    if count == 1 {
-        let mut flag0 = _mm256_setzero_si256();
-        let mut flag1 = _mm256_setzero_si256();
-        const WIDTH: usize = 32;
-        for head in (0..depth).step_by(WIDTH) {
-            let end = (head + WIDTH).min(depth);
-            for (strip, out) in packed.chunks_exact_mut(span).enumerate() {
-                let lanes = out.as_chunks_mut::<MR>().0;
-                for p in head..end {
-                    let start = p * lda + strip * 16;
-                    let col = a[start..start + 16].as_chunks::<4>().0;
-                    let v0 = loadu_pd4(&col[0]);
-                    let v1 = loadu_pd4(&col[1]);
-                    let v2 = loadu_pd4(&col[2]);
-                    let v3 = loadu_pd4(&col[3]);
-                    if CHECK {
-                        flag0 = accum_ordinary(flag0, v0);
-                        flag1 = accum_ordinary(flag1, v1);
-                        flag0 = accum_ordinary(flag0, v2);
-                        flag1 = accum_ordinary(flag1, v3);
-                    }
-                    let dst0 = lanes[p].as_chunks_mut::<4>().0;
-                    storeu_pd4(&mut dst0[0], v0);
-                    storeu_pd4(&mut dst0[1], v1);
-                    let dst1 = lanes[depth + p].as_chunks_mut::<4>().0;
-                    storeu_pd4(&mut dst1[0], v2);
-                    storeu_pd4(&mut dst1[1], v3);
-                }
-            }
-        }
-        return !CHECK || check_flag_or_packed(_mm256_or_si256(flag0, flag1), packed);
-    }
-
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let clean = AtomicBool::new(true);
-    distribute_strips(packed, span, par, count, |out, strip| {
-        let ok = pack_one_overwrite_strip::<CHECK>(out, a, lda, depth, strip);
-        if CHECK && !ok {
-            clean.store(false, Ordering::Relaxed);
-        }
-    });
-    !CHECK || clean.load(Ordering::Relaxed)
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn pack_one_overwrite_strip<const CHECK: bool>(
-    out: &mut [f64],
-    a: &[f64],
-    lda: usize,
-    depth: usize,
-    strip: usize,
-) -> bool {
     let mut flag0 = _mm256_setzero_si256();
     let mut flag1 = _mm256_setzero_si256();
-    let lanes = out.as_chunks_mut::<MR>().0;
-    for p in 0..depth {
-        let start = p * lda + strip * 16;
-        let col = a[start..start + 16].as_chunks::<4>().0;
-        let v0 = loadu_pd4(&col[0]);
-        let v1 = loadu_pd4(&col[1]);
-        let v2 = loadu_pd4(&col[2]);
-        let v3 = loadu_pd4(&col[3]);
-        if CHECK {
-            flag0 = accum_ordinary(flag0, v0);
-            flag1 = accum_ordinary(flag1, v1);
-            flag0 = accum_ordinary(flag0, v2);
-            flag1 = accum_ordinary(flag1, v3);
+    // Keep active source pages within half the 64-entry L1 dTLB (<= 32 4 KiB pages = 128 KiB):
+    // compact panels pack in a single pass; taller panels band 32 columns at a time.
+    let width = if lda.saturating_mul(depth) <= 16_384 {
+        depth
+    } else {
+        32
+    };
+    for head in (0..depth).step_by(width) {
+        let end = (head + width).min(depth);
+        for (strip, out) in packed.chunks_exact_mut(span).enumerate() {
+            let lanes = out.as_chunks_mut::<MR>().0;
+            for p in head..end {
+                let start = p * lda + strip * 16;
+                let col = a[start..start + 16].as_chunks::<4>().0;
+                let v0 = loadu_pd4(&col[0]);
+                let v1 = loadu_pd4(&col[1]);
+                let v2 = loadu_pd4(&col[2]);
+                let v3 = loadu_pd4(&col[3]);
+                flag0 = accum_ordinary(flag0, v0);
+                flag1 = accum_ordinary(flag1, v1);
+                flag0 = accum_ordinary(flag0, v2);
+                flag1 = accum_ordinary(flag1, v3);
+                let dst0 = lanes[p].as_chunks_mut::<4>().0;
+                storeu_pd4(&mut dst0[0], v0);
+                storeu_pd4(&mut dst0[1], v1);
+                let dst1 = lanes[depth + p].as_chunks_mut::<4>().0;
+                storeu_pd4(&mut dst1[0], v2);
+                storeu_pd4(&mut dst1[1], v3);
+            }
         }
-        let dst0 = lanes[p].as_chunks_mut::<4>().0;
-        storeu_pd4(&mut dst0[0], v0);
-        storeu_pd4(&mut dst0[1], v1);
-        let dst1 = lanes[depth + p].as_chunks_mut::<4>().0;
-        storeu_pd4(&mut dst1[0], v2);
-        storeu_pd4(&mut dst1[1], v3);
     }
-    !CHECK || check_flag_or_packed(_mm256_or_si256(flag0, flag1), out)
+    check_flag_or_packed(_mm256_or_si256(flag0, flag1), packed)
 }
 
 /// Fast ordinary-range check for a matrix view, including thin remainder panels (`< 64`
@@ -910,47 +862,6 @@ pub(super) fn is_ordinary_mat_fast(a: MatRef<'_, f64>) -> bool {
         return true;
     }
     false
-}
-
-/// Parallel ordinary-range check over up to three remaining un-packed matrix regions in ONE
-/// barrier pass (eliminating per-region barrier overhead on multi-thread GEMM).
-#[cfg(feature = "rayon")]
-fn are_ordinary_regions_par(regions: &[MatRef<'_, f64>], par: Par, count: usize) -> bool {
-    let total: usize = regions
-        .iter()
-        .map(|r| r.nrows().saturating_mul(r.ncols()))
-        .sum();
-    if total == 0 {
-        return true;
-    }
-    if count <= 1 || total < 16_384 {
-        return regions.iter().all(|&r| is_ordinary_mat_fast(r));
-    }
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let clean = AtomicBool::new(true);
-    linearspan_core::execute_chunks(par, count, 1, |start, end| {
-        for &mat in regions {
-            if mat.is_empty() {
-                continue;
-            }
-            let x = if mat.is_row_major() {
-                mat.transpose()
-            } else {
-                mat
-            };
-            let ncols = x.ncols();
-            let width = ncols / count;
-            let extra = ncols % count;
-            let offset = |i: usize| width * i + i.min(extra);
-            let lo = offset(start);
-            let hi = offset(end);
-            if lo < hi && !x.subcols(lo, hi - lo).is_ok_and(is_ordinary_mat_fast) {
-                clean.store(false, Ordering::Relaxed);
-                return;
-            }
-        }
-    });
-    clean.load(Ordering::Relaxed)
 }
 
 /// Sequential BLIS packed GEMM with fused pack+check on the first `A` and `B` panels.
@@ -1098,145 +1009,6 @@ pub(super) fn gemm_slab_packed_checked_avx2(
         j0 += nc;
     }
     true
-}
-
-/// Fused pack+check driver for packed `overwrite_full_rows` (`alpha == 1, beta == 0`,
-/// `m % 16 == 0`, col-major `A` and `B`, contiguous `C`). Packs panel `(p0 = 0, row = 0)`
-/// of `A` with fused ordinary checking and verifies any remaining `A` + `B` before writing `C`.
-#[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal overwrite driver keeps hot parameters in registers with zero allocation."
-)]
-pub(super) fn overwrite_full_rows_packed_checked_avx2(
-    c: &mut [f64],
-    a: MatRef<'_, f64>,
-    b: MatRef<'_, f64>,
-    packed: &mut [f64],
-    block: usize,
-    par: Par,
-    count: usize,
-    shape: impl Fn() -> bool + Sync,
-) -> bool {
-    let (m, k) = (a.nrows(), a.ncols());
-    let (a_data, lda) = (a.as_storage_slice(), a.col_stride());
-    let (b_data, ldb) = (b.as_storage_slice(), b.col_stride());
-    let depth0 = k.min(KC);
-    let pack_all_single_kc = count == 1 && k <= KC && packed.len() >= m * k;
-    let rows0 = if pack_all_single_kc { m } else { m.min(block) };
-
-    let mut run = |par: Par| -> bool {
-        if pack_all_single_kc {
-            // Check B first, then pack+verify A blocks in reverse order so row = 0 stays
-            // hottest in L1/L2 when compute begins immediately after.
-            if !is_ordinary_mat_fast(b) {
-                return false;
-            }
-            let num_blocks = m.div_ceil(block);
-            for blk in (0..num_blocks).rev() {
-                let row = blk * block;
-                let rows = (m - row).min(block);
-                if !pack_overwrite_strips_avx2::<true>(
-                    &mut packed[row * k..(row + rows) * k],
-                    &a_data[row..],
-                    lda,
-                    k,
-                    par,
-                    1,
-                ) {
-                    return false;
-                }
-            }
-        } else {
-            // 1. Pack and verify panel (p0 = 0, row = 0) of A.
-            if !pack_overwrite_strips_avx2::<true>(
-                &mut packed[..rows0 * depth0],
-                a_data,
-                lda,
-                depth0,
-                par,
-                count,
-            ) {
-                return false;
-            }
-            // 2. Verify remaining un-packed regions of A and all of B in one pass before writing C.
-            let Ok(rem_rows) = a.submatrix(rows0, 0, m - rows0, depth0) else {
-                return false;
-            };
-            let Ok(rem_depth) = a.submatrix(0, depth0, m, k - depth0) else {
-                return false;
-            };
-            let regions = [rem_rows, rem_depth, b];
-            #[cfg(feature = "rayon")]
-            let rest_ok = are_ordinary_regions_par(&regions, par, count);
-            #[cfg(not(feature = "rayon"))]
-            let rest_ok = {
-                let _ = par;
-                regions.iter().all(|&r| is_ordinary_mat_fast(r))
-            };
-            if !rest_ok {
-                return false;
-            }
-        }
-        // 3. All active entries are verified ordinary; execute panel (0, 0) and remainder.
-        let make_panel = |rows, depth, wide| StripPanel {
-            rows,
-            depth,
-            lda,
-            ldb,
-            ldc: m,
-            wide,
-            serial: count == 1,
-        };
-        if pack_all_single_kc {
-            let wide = shape();
-            for row in (0..m).step_by(block) {
-                let rows = (m - row).min(block);
-                let panel_buf = &packed[row * k..(row + rows) * k];
-                let panel = make_panel(rows, k, wide);
-                overwrite_columns::<true, false, false, false>(
-                    panel_buf, b_data, c, panel, true, row,
-                );
-            }
-            return true;
-        }
-        for p0 in (0..k).step_by(KC) {
-            let depth = (k - p0).min(KC);
-            for row in (0..m).step_by(block) {
-                let rows = (m - row).min(block);
-                let panel_buf = &mut packed[..rows * depth];
-                if !(p0 == 0 && row == 0) {
-                    pack_overwrite_strips_avx2::<false>(
-                        panel_buf,
-                        &a_data[p0 * lda + row..],
-                        lda,
-                        depth,
-                        par,
-                        count,
-                    );
-                }
-                distribute_columns(c, m, par, count, &shape, |out, col, wide| {
-                    let rhs = &b_data[col * ldb + p0..];
-                    let panel = make_panel(rows, depth, wide);
-                    overwrite_columns::<true, false, false, false>(
-                        panel_buf,
-                        rhs,
-                        out,
-                        panel,
-                        p0 == 0,
-                        row,
-                    );
-                });
-            }
-        }
-        true
-    };
-
-    #[cfg(feature = "rayon")]
-    if count > 1 {
-        return par.with_batch(|batch| batch.run(|_| run(par)));
-    }
-    run(par)
 }
 
 /// Decline wide or non-finite operands before writing any output.

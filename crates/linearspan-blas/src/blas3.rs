@@ -209,7 +209,11 @@ fn checked_gemm<'c, S: PackingScratch + Send>(
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     let c = {
         let mut c = c;
-        if active && ordinary(alpha) && (beta == 0.0 || ordinary(beta)) {
+        if active
+            && ordinary(alpha)
+            && (beta == 0.0 || ordinary(beta))
+            && !matches!(par, linearspan_core::Par::Threads(t) if t > 1)
+        {
             if crate::simd::try_gemm_fused_checked(beta, &mut c, alpha, a, b, par, ws) {
                 return Ok(());
             }
