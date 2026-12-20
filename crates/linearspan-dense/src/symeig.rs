@@ -251,7 +251,7 @@ impl SymEig {
         let mut compute = |policy| Self::compute(a, policy, &mut out, &mut Workspace::new(), false);
         // Every long reflector tail launches a parallel SYMV. Enter the
         // pool once for the factorization instead of once per column.
-        if a.nrows() >= tridiag::PARALLEL_SYMV_MIN && a.nrows() == a.ncols() {
+        if a.nrows() > tridiag::PARALLEL_SYMV_MIN && a.nrows() == a.ncols() {
             par.with_batch(|batch| batch.run(compute))?;
         } else {
             compute(par)?;

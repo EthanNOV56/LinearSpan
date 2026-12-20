@@ -1380,7 +1380,7 @@ mod tests {
         let svd_w = ThinSvd::factor_thin_with_par(walsh.as_ref(), Par::Threads(4)).unwrap();
         assert_eq!(svd_w.rank(None).unwrap(), 16);
 
-        // SymEig 0-ULP determinism across PARALLEL_SYMV_MIN = 256 boundary.
+        // SymEig 0-ULP determinism on 261x261 across thread counts (D&C + WY slabs).
         let sym = Mat::from_fn(261, 261, |i, j| {
             let lo = i.min(j);
             let hi = i.max(j);

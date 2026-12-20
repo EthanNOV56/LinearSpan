@@ -963,22 +963,29 @@ fn main() {
     {
         let mut eig_buf = SymEigBuffer::default();
         let mut svd_buf = ThinSvdBuffer::default();
-        let n_sym = 260;
-        let zero_sym = Mat::zeros(n_sym, n_sym);
-        let dense_sym = Mat::from_fn(n_sym, n_sym, |i, j| {
-            let lo = i.min(j);
-            let hi = i.max(j);
-            (((lo * 73 + hi * 19 + lo * hi * 5) % 1009) as f64 - 504.0) / 1024.0
-        });
-        let mut ws_sym = Workspace::new();
-        SymEig::factor_into(zero_sym.as_ref(), Par::Seq, &mut eig_buf, &mut ws_sym).unwrap();
-        let cap_sym = ws_sym.capacity_bytes();
-        let before = snapshot();
-        let f =
-            SymEig::factor_into(dense_sym.as_ref(), Par::Seq, &mut eig_buf, &mut ws_sym).unwrap();
-        assert_eq!(snapshot(), before, "SymEig n={n_sym} Seq");
-        assert_eq!(ws_sym.capacity_bytes(), cap_sym);
-        assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+        let sym_cases: Vec<(usize, Mat<f64>, Mat<f64>)> = [260, 388]
+            .into_iter()
+            .map(|n_sym| {
+                let zero_sym = Mat::zeros(n_sym, n_sym);
+                let dense_sym = Mat::from_fn(n_sym, n_sym, |i, j| {
+                    let lo = i.min(j);
+                    let hi = i.max(j);
+                    (((lo * 73 + hi * 19 + lo * hi * 5) % 1009) as f64 - 504.0) / 1024.0
+                });
+                (n_sym, zero_sym, dense_sym)
+            })
+            .collect();
+        for (n_sym, zero_sym, dense_sym) in &sym_cases {
+            let mut ws_sym = Workspace::new();
+            SymEig::factor_into(zero_sym.as_ref(), Par::Seq, &mut eig_buf, &mut ws_sym).unwrap();
+            let cap_sym = ws_sym.capacity_bytes();
+            let before = snapshot();
+            let f = SymEig::factor_into(dense_sym.as_ref(), Par::Seq, &mut eig_buf, &mut ws_sym)
+                .unwrap();
+            assert_eq!(snapshot(), before, "SymEig n={n_sym} Seq");
+            assert_eq!(ws_sym.capacity_bytes(), cap_sym);
+            assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+        }
 
         for (m, n) in [(260, 260), (430, 260)] {
             let zero = Mat::zeros(m, n);
@@ -1000,14 +1007,17 @@ fn main() {
         #[cfg(feature = "rayon")]
         Par::Threads(4)
             .with_batch(|batch| -> linearspan_core::Result<()> {
-                let mut ws_sym = Workspace::new();
-                SymEig::factor_into(zero_sym.as_ref(), batch, &mut eig_buf, &mut ws_sym)?;
-                let cap_sym = ws_sym.capacity_bytes();
-                let before = snapshot();
-                let f = SymEig::factor_into(dense_sym.as_ref(), batch, &mut eig_buf, &mut ws_sym)?;
-                assert_eq!(snapshot(), before, "SymEig n={n_sym} 4T");
-                assert_eq!(ws_sym.capacity_bytes(), cap_sym);
-                assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+                for (n_sym, zero_sym, dense_sym) in &sym_cases {
+                    let mut ws_sym = Workspace::new();
+                    SymEig::factor_into(zero_sym.as_ref(), batch, &mut eig_buf, &mut ws_sym)?;
+                    let cap_sym = ws_sym.capacity_bytes();
+                    let before = snapshot();
+                    let f =
+                        SymEig::factor_into(dense_sym.as_ref(), batch, &mut eig_buf, &mut ws_sym)?;
+                    assert_eq!(snapshot(), before, "SymEig n={n_sym} 4T");
+                    assert_eq!(ws_sym.capacity_bytes(), cap_sym);
+                    assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+                }
 
                 for (m, n) in [(260, 260), (430, 260)] {
                     let zero = Mat::zeros(m, n);
