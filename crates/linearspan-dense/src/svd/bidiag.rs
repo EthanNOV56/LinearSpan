@@ -4,12 +4,12 @@
 //! $U_B \in \mathbb{R}^{m \times n}$ and $V_B \in \mathbb{R}^{n \times n}$.
 
 use crate::spectral::checked_reflector;
+use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
-    blas2::gemv_panel_into, build_block_householder_t, gemm_into, ger_into, householder_reflector,
-    scal,
+    blas2::gemv_panel_into, build_block_householder_t, ger_into, householder_reflector, scal,
 };
-use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace, two_prod, two_sum};
+use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace, two_prod, two_sum};
 
 /// Panel block size for `dgebrd`/`dlabrd` blocked Golub–Kahan bidiagonalization and `dorgbr`
 /// compact-WY accumulation.
@@ -740,9 +740,6 @@ fn reduce_panel_dlabrd(
 pub(super) struct PanelScratch {
     work_buf: Vec<f64>,
     row_buf: Vec<f64>,
-    yu_buf: Vec<f64>,
-    vx_store: Mat<f64>,
-    y_store: Mat<f64>,
 }
 
 impl PanelScratch {
@@ -757,28 +754,39 @@ impl PanelScratch {
     }
 
     pub(super) fn prepare(&mut self, m: usize, n: usize) -> Result<()> {
-        use crate::reuse::{resize, resize_mat};
-        let overflow = || Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        };
-        // The final unblocked step needs a length-m vector. Earlier steps
-        // reuse that allocation for a compact block of right reflectors.
-        let panel_len = if n > UNBLOCKED_COLS {
-            BIDIAG_NB.checked_mul(n).ok_or_else(overflow)?
-        } else {
-            0
-        };
-        resize(&mut self.work_buf, panel_len.max(m), 0.0)?;
+        use crate::reuse::resize;
+        resize(&mut self.work_buf, m, 0.0)?;
         resize(&mut self.row_buf, n, 0.0)?;
-        if n > UNBLOCKED_COLS {
-            let yu_len = panel_len.checked_mul(2).ok_or_else(overflow)?;
-            resize(&mut self.yu_buf, yu_len, 0.0)?;
-            resize_mat(&mut self.vx_store, m, 2 * BIDIAG_NB)?;
-            resize_mat(&mut self.y_store, n, BIDIAG_NB)?;
-        }
         Ok(())
     }
+}
+
+/// Workspace bytes required by [`bidiag_reduce_in_place`] for an `m x n` ($m \ge n$) matrix.
+pub(super) fn bidiag_workspace_bytes(m: usize, n: usize, par: Par) -> Result<usize> {
+    if n <= UNBLOCKED_COLS {
+        return Ok(0);
+    }
+    let overflow = || Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    };
+    let nb = BIDIAG_NB;
+    let vx_bytes = Workspace::bytes_for::<f64>(m.checked_mul(2 * nb).ok_or_else(overflow)?)?;
+    let y_bytes = Workspace::bytes_for::<f64>(n.checked_mul(nb).ok_or_else(overflow)?)?;
+    let packed_bytes = Workspace::bytes_for::<f64>(nb.checked_mul(n).ok_or_else(overflow)?)?;
+    let dlabrd_bytes = if n > PAR_GEMV_MIN {
+        Workspace::bytes_for::<f64>(m.checked_mul(3).ok_or_else(overflow)?)?
+    } else {
+        0
+    };
+    let yu_bytes = Workspace::bytes_for::<f64>((2 * nb).checked_mul(n - nb).ok_or_else(overflow)?)?;
+    let gemm_bytes = gemm_workspace_bytes(m - nb, n - nb, 2 * nb, par)?;
+    let tail_bytes = dlabrd_bytes.max(yu_bytes.checked_add(gemm_bytes).ok_or_else(overflow)?);
+    vx_bytes
+        .checked_add(y_bytes)
+        .and_then(|v| v.checked_add(packed_bytes))
+        .and_then(|v| v.checked_add(tail_bytes))
+        .ok_or_else(overflow)
 }
 
 /// Reduce a column-major matrix `a` ($m \times n$, $m \ge n \ge 1$) to upper bidiagonal form
@@ -805,87 +813,90 @@ pub(super) fn bidiag_reduce_in_place(
     }
     let mut z_buf = [0.0; BIDIAG_NB + 1];
     panel.prepare(m, n)?;
-    let PanelScratch {
-        work_buf,
-        row_buf,
-        yu_buf,
-        vx_store,
-        y_store,
-    } = panel;
+    let PanelScratch { work_buf, row_buf } = panel;
     let mut k0 = 0_usize;
-    while n - k0 > UNBLOCKED_COLS {
-        let mr = m - k0;
-        let nc = n - k0;
+    if n > UNBLOCKED_COLS {
         let nb = BIDIAG_NB;
-        let rem_r = mr - nb;
-        let rem_c = nc - nb;
+        let needed = bidiag_workspace_bytes(m, n, par)?;
+        let frame = ws.try_scope(needed)?;
+        let (vx_buf, frame) = frame.try_alloc::<f64>(m * 2 * nb)?;
+        let (y_buf, frame) = frame.try_alloc::<f64>(n * nb)?;
+        let (packed_buf, mut tail_frame) = frame.try_alloc::<f64>(nb * n)?;
 
-        let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, mr, nc)?;
-        let (mut v_store_sub, mut x_store_sub) = vx_store.as_mut().split_at_col_mut(nb)?;
-        let mut x_mat = x_store_sub.reborrow_mut().subrows_mut(0, mr)?;
-        let mut y_mat = y_store.as_mut().subrows_mut(0, nc)?;
-        // GEMVs repeatedly consume these rows. Use stride nb instead of m.
-        let mut packed = MatMut::from_col_major_slice_mut(&mut work_buf[..nb * nc], nb, nc)?;
+        while n - k0 > UNBLOCKED_COLS {
+            let mr = m - k0;
+            let nc = n - k0;
+            let rem_r = mr - nb;
+            let rem_c = nc - nb;
 
-        {
-            let scratch = if nc > PAR_GEMV_MIN {
-                ws.try_alloc::<f64>(3 * mr)?.0
-            } else {
-                &mut []
-            };
-            reduce_panel_dlabrd(
-                par,
-                sub.reborrow_mut(),
-                nb,
-                x_mat.reborrow_mut(),
-                y_mat.reborrow_mut(),
-                packed.reborrow_mut(),
-                &mut d[k0..k0 + nb],
-                &mut e[k0..k0 + nb],
-                &mut tau_u[k0..k0 + nb],
-                &mut tau_v[k0..k0 + nb],
-                &mut z_buf[..=nb],
-                &mut row_buf[..nc],
-                scratch,
-            )?;
-        }
+            let mut sub = a.reborrow_mut().submatrix_mut(k0, k0, mr, nc)?;
+            let mut vx_mat =
+                MatMut::from_col_major_slice_mut(&mut vx_buf[..mr * 2 * nb], mr, 2 * nb)?;
+            let (mut v_store_sub, mut x_mat) = vx_mat.reborrow_mut().split_at_col_mut(nb)?;
+            let mut y_mat = MatMut::from_col_major_slice_mut(&mut y_buf[..nc * nb], nc, nb)?;
+            // GEMVs repeatedly consume these rows. Use stride nb instead of m.
+            let mut packed = MatMut::from_col_major_slice_mut(&mut packed_buf[..nb * nc], nb, nc)?;
 
-        // Fuse `m_trail -= v_trail * y_trail^T + x_trail * u_trail_t` into one BLAS-3 GEMM
-        // of depth `2 * nb`, halving load/store traffic on `m_trail`.
-        let (left_panel, right_panel) = sub.split_at_col_mut(nb)?;
-        let v_trail = left_panel.as_ref().subrows(nb, rem_r)?;
-        v_store_sub
-            .reborrow_mut()
-            .subrows_mut(nb, rem_r)?
-            .copy_from(v_trail)?;
-
-        let yu_cols = &mut yu_buf[..2 * nb * rem_c];
-        let y_trail = y_mat.as_ref().subrows(nb, rem_c)?;
-        for (c, col_dst) in yu_cols.chunks_exact_mut(2 * nb).enumerate() {
-            let u_src = &work_buf[(nb + c) * nb..(nb + c + 1) * nb];
-            col_dst[nb..2 * nb].copy_from_slice(u_src);
-        }
-        if let Some((y_data, y_ld)) = y_trail.try_strided_col_major() {
-            for p in 0..nb {
-                let y_col = &y_data[p * y_ld..p * y_ld + rem_c];
-                for (c, &val) in y_col.iter().enumerate() {
-                    yu_cols[c * (2 * nb) + p] = val;
-                }
+            {
+                let scratch = if nc > PAR_GEMV_MIN {
+                    tail_frame.reborrow().try_alloc::<f64>(3 * mr)?.0
+                } else {
+                    &mut []
+                };
+                reduce_panel_dlabrd(
+                    par,
+                    sub.reborrow_mut(),
+                    nb,
+                    x_mat.reborrow_mut(),
+                    y_mat.reborrow_mut(),
+                    packed.reborrow_mut(),
+                    &mut d[k0..k0 + nb],
+                    &mut e[k0..k0 + nb],
+                    &mut tau_u[k0..k0 + nb],
+                    &mut tau_v[k0..k0 + nb],
+                    &mut z_buf[..=nb],
+                    &mut row_buf[..nc],
+                    scratch,
+                )?;
             }
-        } else {
+
+            // Fuse `m_trail -= v_trail * y_trail^T + x_trail * u_trail_t` into one BLAS-3 GEMM
+            // of depth `2 * nb`, halving load/store traffic on `m_trail`.
+            let (left_panel, right_panel) = sub.split_at_col_mut(nb)?;
+            let v_trail = left_panel.as_ref().subrows(nb, rem_r)?;
+            v_store_sub
+                .reborrow_mut()
+                .subrows_mut(nb, rem_r)?
+                .copy_from(v_trail)?;
+
+            let (yu_cols, gemm_frame) = tail_frame.reborrow().try_alloc::<f64>(2 * nb * rem_c)?;
+            let y_trail = y_mat.as_ref().subrows(nb, rem_c)?;
             for (c, col_dst) in yu_cols.chunks_exact_mut(2 * nb).enumerate() {
-                for (p, slot) in col_dst[..nb].iter_mut().enumerate() {
-                    *slot = y_trail[(c, p)];
+                let u_src = &packed_buf[(nb + c) * nb..(nb + c + 1) * nb];
+                col_dst[nb..2 * nb].copy_from_slice(u_src);
+            }
+            if let Some((y_data, y_ld)) = y_trail.try_strided_col_major() {
+                for p in 0..nb {
+                    let y_col = &y_data[p * y_ld..p * y_ld + rem_c];
+                    for (c, &val) in y_col.iter().enumerate() {
+                        yu_cols[c * (2 * nb) + p] = val;
+                    }
+                }
+            } else {
+                for (c, col_dst) in yu_cols.chunks_exact_mut(2 * nb).enumerate() {
+                    for (p, slot) in col_dst[..nb].iter_mut().enumerate() {
+                        *slot = y_trail[(c, p)];
+                    }
                 }
             }
+
+            let vx_trail = vx_mat.as_ref().subrows(nb, rem_r)?;
+            let yu_trail = MatRef::from_col_major_slice(yu_cols, 2 * nb, rem_c)?;
+            let m_trail = right_panel.subrows_mut(nb, rem_r)?;
+            gemm_into_with_frame(1.0, m_trail, -1.0, vx_trail, yu_trail, par, gemm_frame)?;
+
+            k0 += nb;
         }
-
-        let vx_trail = vx_store.as_ref().subrows(nb, rem_r)?;
-        let yu_trail = MatRef::from_col_major_slice(yu_cols, 2 * nb, rem_c)?;
-        let m_trail = right_panel.subrows_mut(nb, rem_r)?;
-        gemm_into(1.0, m_trail, -1.0, vx_trail, yu_trail, par, ws)?;
-
-        k0 += nb;
     }
 
     let rem_r = m - k0;

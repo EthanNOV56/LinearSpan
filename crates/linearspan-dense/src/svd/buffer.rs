@@ -1,12 +1,12 @@
 //! Thin SVD storage and dispatch. All work is oriented tall, including wide inputs.
-use linearspan_blas::{blas3::gemm_workspace_bytes, block_householder_workspace_bytes};
+use linearspan_blas::block_householder_workspace_bytes;
 use linearspan_core::{
     Error, Mat, MatRef, Par, Result, Workspace, auto_factor_par, validate_finite_mat_named,
 };
 
 use super::bidiag::{
-    BIDIAG_NB, PAR_GEMV_MIN, PanelScratch, SVD_QR_NB, UNBLOCKED_COLS, accumulate_bidiag_uv,
-    apply_qr_prereduce_q, bidiag_reduce_in_place, blocked_qr_prereduce,
+    BIDIAG_NB, PanelScratch, SVD_QR_NB, accumulate_bidiag_uv, apply_qr_prereduce_q,
+    bidiag_reduce_in_place, bidiag_workspace_bytes, blocked_qr_prereduce,
 };
 use super::{
     SVD_DC_THRESHOLD, ThinSvd, bidiag_svd_dc, bidiag_svd_qr, dc::DcScratch, should_qr_prereduce,
@@ -122,22 +122,7 @@ impl Scratch {
             (m, par)
         };
         self.panel.prepare(rows, n)?;
-        if n > UNBLOCKED_COLS {
-            bytes = bytes.max(gemm_workspace_bytes(
-                rows - BIDIAG_NB,
-                n - BIDIAG_NB,
-                2 * BIDIAG_NB,
-                inner,
-            )?);
-        }
-        if n > PAR_GEMV_MIN {
-            bytes = bytes.max(Workspace::bytes_for::<f64>(rows.checked_mul(3).ok_or(
-                Error::AllocationFailed {
-                    bytes: usize::MAX,
-                    align: 64,
-                },
-            )?)?);
-        }
+        bytes = bytes.max(bidiag_workspace_bytes(rows, n, inner)?);
         if n >= SVD_DC_THRESHOLD {
             self.dc.prepare(n, inner)?;
             bytes = bytes.max(merge_bytes(n, n, 2, inner)?);
