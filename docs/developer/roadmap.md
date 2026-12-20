@@ -80,6 +80,62 @@ For the nalgebra thin SVD at order 1,024, investigate reconstruction
 and orthogonality on the saved seed before comparing speed. The
 baseline failed validation in all three series.
 
+### Post-0.1.4 expanded benchmark findings
+
+The single-run (`runs=1`) eight-stack diagnostic sweep on `HEAD =
+5934e73` ([post-0.1.4 expanded suite baseline](verification/benchmarks.md#post-014-expanded-suite-baseline-on-2026-12-20))
+kept 124 / 125 wins in Main Regimes 1–4 (including 10 / 10 newly paired
+`Unpivoted QR`), 21 / 21 vs `ndarray-linalg` + OpenBLAS 0.3.32, 31 / 36
+vs Eigen 3.4 + CHOLMOD 5.3.4 (1 / 1 vs CHOLMOD, 13 / 13 vs 4T Eigen),
+and 199 / 205 in the ordinary ecosystem, while exposing 8 concrete
+measured performance targets across the newly benchmarked `v0.1.4` APIs,
+sweeps and expanded SciPy/Eigen schedules:
+
+1. **`RealSchur` (`10.28×` vs `faer`, `16.10×` vs `scipy-schur`, `3.64×`
+   vs `Eigen 3.4` at `N=256`; `2.65×` / `8.20×` / `9.91×` at `N=64`):**
+   Replace unblocked Hessenberg reduction and single-bulge QR with
+   blocked BLAS-3 panel WY Hessenberg reduction (`dgehrd`-style) and
+   small-bulge multi-shift Francis QR with Aggressive Early Deflation
+   (AED).
+2. **Level-3 triangular BLAS (`trsm_lower_t_right` `2.72×–7.11×`,
+   `trsm_lower_left` `1.44×–1.95×`, `trmm_*` `1.73×–2.54×` vs `faer`)
+   and `GenSymEig` (`1.44×–1.88×` vs `scipy-eigh-gen`, `1.24×–1.30×` vs
+   `Eigen 3.4`):** Refactor `trsm` and `trmm` onto recursive/blocked
+   GEMM panels with fused diagonal triangular microkernels to lift both
+   standalone triangular BLAS and `GenSymEig` reduction/backtransform.
+3. **Symmetric Toeplitz & Durbin Levinson solvers (`2.87×–5.13×` vs
+   `scipy-toeplitz*`; `1.54×–2.06×` vs `faer` dense LLT at `N=100,
+   300`):** Vectorize the inner $O(n)$ reflection dot/update pair with
+   an ordinary-range AVX2 FMA fast path.
+4. **Compensated / refined arithmetic (`Cholesky::solve_refined_into`
+   `4.49 ms` at `N=512`, `93.8×–111.0×` vs unrefined `faer::llt.solve`;
+   `compensated_dot` `8.57×` vs uncompensated `faer` dot):** Vectorize
+   AVX2 FMA `TwoProd`/`TwoSum` (Ogita–Rump–Oishi) for `compensated_dot`
+   and `compensated_gemv`.
+5. **GEMM remainder cliffs (`N=12, 31, 33, 63, 65`: `1.13×–1.45×` vs
+   `faer`) and `N=64` mixed C/F layout overhead (`FCC`/`FCF`
+   `1.18×–1.20×`, `+23.1%` vs `FFF`):** Add masked/padded AVX2
+   `MR=8, NR=6` tail microkernels and eliminate extra packing/fallback
+   overhead across `STREAM_DIM_MAX=32` and `N=64` mixed layouts.
+6. **2D elementwise BLAS (`mat_add_into` and `mat_axpy_in_place`
+   `1.83×–2.11×` vs `faer` at `N=256, 1024`):** Fuse finite-input
+   validation into the single AVX2 streaming pass to cut DRAM traffic in
+   half.
+7. **Sparse Cholesky supernodal factor & multi-RHS `solve(K)` plus CSR
+   SpMV/SpMM & `Jacobi-CG` (`1.11×` total factor and `1.51×`
+   `solve(K=16)` at 3D Poisson `N=4096`; `1.13×–1.24×` vs SciPy
+   `spmv`/`spmm`; `1.12×` vs `Eigen 3.4` on 1T `Grid 50×50 Jacobi-CG`):**
+   Block `SparseCholesky::solve_mat` across multiple RHS columns,
+   tighten CSR SpMV and CG vector updates, and advance `#26` relaxed
+   supernodal BLAS-3 fronts for 3D meshes where LinearSpan already wins
+   ordering (`0.63×`), symbolic analysis (`0.17×`) and fill (`−28.2%`).
+8. **Indefinite `SymEig::nearest_psd` (`1.37×` vs `faer`, `1.58×` vs
+   `scipy-eigh-psd` at `N=256`; `7.40 ms` vs SPD `sqrt_psd` `3.52 ms`),
+   4T `SymEig 512` (`1.34×` vs `scipy-evd`), and 4T `Unpivoted QR
+   50kx20` self-scaling (`6.04 ms` 4T vs `4.88 ms` 1T):** Audit why
+   indefinite `N=256` takes 2.1× SPD `N=256` in `SymEig` and tighten 4T
+   thread-spawn thresholds on tall-skinny unpivoted QR.
+
 ### Tracked architectural issues
 
 | Issue | Scope |
@@ -593,14 +649,14 @@ and the [sparse reconstruction test](verification/upstream-regressions.md#sparse
 - Exercise AMD and sparse Cholesky on permuted and scaled sparse Gram
   matrices plus identity. Check fill for the actual permutation and
   reconstruct the scaled matrix from the factor.
-- Wire `v0.1.3` additions (`UnpivotedQr`, row-packed lower Cholesky/TRSV,
-  SPD Toeplitz/Durbin, `LowRankPlusDiag`, lower `trmm`, `compensated_dot`/
-  `compensated_gemv`, `Cholesky::solve_refined_into`/`row_quad_form_inv_into`,
-  `solve_spd_cg_op_into`, `nearest_psd_with_rel_floor`) into
-  `linearspan-bench --oracles` and `--scipy` differential suites.
-- Assert `0`-ULP `1T == NT` determinism systematically for `UnpivotedQr`,
-  `GenSymEig`, `solve_discrete_lyapunov_into` and
-  `Mat::try_from_fn_with_par`.
+
+The two `v0.1.3` follow-ups formerly tracked here—wiring the `v0.1.3`/
+`v0.1.4` additions into `linearspan-bench --scipy` (now 60/60
+NumPy/SciPy + 24/24 analytic/exact checks) and systematic `0`-ULP
+`1T == NT` determinism assertions (`UnpivotedQr`, `GenSymEig`,
+`solve_discrete_lyapunov_into`, `Mat::try_from_fn_with_par`)—landed in
+`962a8e4` and are documented in
+[post-0.1.4 coverage and verification](verification/upstream-regressions.md#post-014-coverage-and-verification-upgrade).
 
 Record derived fixtures and the properties they verify in
 [upstream regressions](verification/upstream-regressions.md). Promote a case to

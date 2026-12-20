@@ -161,3 +161,54 @@ timing. A measured batch invokes a numeric operation only.
 A test may take microseconds to run while spending most of that time
 building inputs or checking results. Test runner durations are never
 used as throughput measurements.
+
+## Post-0.1.4 coverage and verification upgrade
+
+Commits `962a8e4` and `5934e73` upgraded the upstream inventory scanner,
+added six standalone adversarial/boundary verification suites, wired all
+12 `v0.1.4` differential oracle families, and tightened local CI gates.
+
+### Extended upstream scanner (`tools/upstream_linalg.py`)
+
+The [inventory tool](../../../tools/upstream_linalg.py) now supports
+`--scope linalg|extended` (default `extended`) and optional
+`--extra-repos` (`sprs`, `kryst`, `scikit-sparse`, `pyamg`):
+
+- `--scope linalg` reproduces the narrow six-source `"linalg"` directory
+  baseline above (`ndarray-linalg` retains its explicit
+  `ndarray-linalg/{src,tests}` and `lax/src` allowlist).
+- `--scope extended` closes the `"linalg" in rel.parts` blind spot via
+  per-repo directory and file allowlists (`EXTENDED_DIRS`,
+  `EXTENDED_FILES`): `faer-rs` (`operator`, `sparse`, `mat`, `col`,
+  `row`, `diag`, `perm`, `stats`), `nalgebra` (`nalgebra-sparse`,
+  `nalgebra-lapack`, `src/sparse`, `tests/{sparse,core}`), `ndarray`
+  (`crates/{blas-tests,blas-mock-tests,numeric-tests}`), `scipy`
+  (`scipy/sparse/{tests,csgraph/tests}`), and `numpy`
+  (`test_einsum.py`, `test_twodim_base.py`, `test_shape_base.py`).
+- Python tests decorated with `@pytest.mark.parametrize` are tagged with
+  `macro = "parametrize"` in the generated CSV index so parametrized
+  templates are distinguishable from plain functions.
+- Scanner behavior and CLI flags are unit-tested in
+  [`tools/test_upstream_linalg.py`](../../../tools/test_upstream_linalg.py)
+  (part of the 56/56 `unittest` suite under `tools/`).
+
+```sh
+# Extended 6-repo scan plus optional sparse/iterative repositories
+python3 -B tools/upstream_linalg.py --scope extended --extra-repos sprs kryst scikit-sparse pyamg \
+    --root target/oss --out target/upstream-linalg
+```
+
+### Expanded verification suites and CI gates (`962a8e4`, `5934e73`)
+
+| Suite / gate | Scope and verified properties |
+| --- | --- |
+| [`lapack_matgen.rs`](../../../crates/linearspan/tests/lapack_matgen.rs) | Pure-Rust LAPACK `MATGEN` (`latms`, `latmr`, `latme`, `dlatb4`) and normalized residual / orthogonality ratio checks (`dget01`–`03`, `dpot01`, `dpbt01`, `dget07`, `dqrt01`/`11`/`16`, `dsyt21`, `dget51`–`52`, `dbdt01`, `dhst01`) sweeping dense and banded solvers across SIMD/D&C boundary sizes `[1, 2, 7, 8, 9, 16, 17, 32, 33, 64, 65, 127, 128, 129]` and rectangular shapes. |
+| [`boundary_matrix.rs`](../../../crates/linearspan/tests/boundary_matrix.rs) | Empty/degenerate dimensions (`0×0`, `0×n`, `m×0`, `1×1`, `1×n`, `n×1`), rank-0 matrices, defective Jordan blocks in `RealSchur`, signed-zero hygiene, and non-finite input destination atomicity (including the `5934e73` `ger_into` / `symv_into` finite-validation regression tests). |
+| [`serde_hygiene.rs`](../../../crates/linearspan-core/tests/serde_hygiene.rs) | Canonical `Mat<f64>` serde round-trips and fail-closed deserialization rejection of malformed wire payloads using an in-memory test serializer/deserializer with zero extra dev-dependencies. |
+| [`salt_and_strides.rs`](../../../crates/linearspan-blas/tests/salt_and_strides.rs) | BLIS-style `NaN`/`±Inf` output salting across `(alpha, beta)` combinations and C/F layouts, unread-triangle poisoning on `trsv`/`trsm`/`trmm`, and padded `MatMut` sentinel preservation (`codeberg_305`). |
+| [`workspace_poison.rs`](../../../crates/linearspan-dense/tests/workspace_poison.rs) | `[0x00, 0x3F, 0xFF]` byte-pattern `Workspace` poisoning (`codeberg_326`) and padded `MatMut` sentinel preservation across dense `*_into` and `*_in_place` entry points. |
+| [`spmv_adversarial.rs`](../../../crates/linearspan-sparse/tests/spmv_adversarial.rs) | 9-family `f32`/`f64` CSR/CSC SpMV and SpMM salt stress, canonicalization and malformed-pointer rejection, `CsrStorage::slice_rows` with nonzero offsets, 52-node clique/bridge AMD (`gh_258`-class), graded and disconnected `SparseCholesky`, unread-triangle/padded `BandedCholesky`, and adversarial matrix-free/CSC PCG cases. |
+| [`zero_alloc_blas.rs`](../../../crates/linearspan-blas/tests/zero_alloc_blas.rs) & [`zero_alloc_dense.rs`](../../../crates/linearspan-dense/tests/zero_alloc_dense.rs) | Expanded `CountingAllocator` zero-allocation checks (`SmallQr`, `WeightedMgsBasis`) and systematic `0`-ULP `1T == NT` parallel determinism assertions (`ColPivQr` pivoted fallback, `UnpivotedQr`, `GenSymEig`, `solve_discrete_lyapunov_into`, `Mat::try_from_fn_with_par`). |
+| [`upstream_regressions.rs`](../../../crates/linearspan/tests/upstream_regressions.rs) | 12 new closed-form/analytic `v0.1.4` cases (`LowRankPlusDiag`, lower `trmm`, `compensated_dot`/`compensated_gemv`, `UnpivotedQr`, packed Cholesky/TRSV, Toeplitz/Durbin KMS inverse, `row_quad_form_inv_into`, refined Cholesky on Hilbert, `nearest_psd_with_rel_floor`, `WeightedMgsBasis`, `ColPivQr` OLS helpers, and matrix-free PCG). |
+| [`scipy.rs`](../../../crates/linearspan-bench/src/scipy.rs) & [`scipy_oracles.py`](../../../tools/scipy_oracles.py) | Wired all 12 `v0.1.4` differential oracle families (10 SciPy + 2 exact `Fraction` rational checks for compensated BLAS and iterative refinement), expanding `linearspan-bench --scipy` from `37/37 + 19/19` to **60/60 NumPy/SciPy + 24/24 analytic/exact** (unit-tested in [`test_scipy_oracles.py`](../../../tools/test_scipy_oracles.py)). |
+| Hardened [`justfile`](../../../justfile) CI gates | `just ci` now runs `just test-no-simd` (runtime pure-safe scalar fallback tests) and `just test-serde` (`linearspan-core --features serde`); `just miri` now executes `linearspan-core --lib --test zero_alloc_arena` alongside `linearspan-blas --lib` under `-Zmiri-strict-provenance` (paired with `just miri-avx2` and `5934e73` Miri-safe packing helper gating). |

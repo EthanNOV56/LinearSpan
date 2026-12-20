@@ -403,6 +403,191 @@ batch guard, verified by interleaved four-thread ecosystem runs on CPUs
 - **4T `SymEig 512 × 512` (F, owned):** `7,894–7,978 µs` at `9fd3305`
   (`min 7,453 µs`, `0.481×` vs faer, `0.631×` vs NumPy).
 
+## Post-0.1.4 expanded suite baseline on 2026-12-20
+
+Following the `0.1.4` release (`7eec374`), commits `c6637cb`, `962a8e4`
+and `5934e73` expanded the benchmark harness to eight comparison stacks:
+paired `Unpivoted QR` in Regimes 2–3, a 46-pair Regime 5 suite for
+newly shipped `v0.1.4` APIs (`--bench-v014-tsv`), 1T GFLOP/s crossover,
+layout, aspect-ratio and 3D Poisson stage sweeps (`--sweeps-tsv`), plus
+expanded SciPy (51 pairs) and Eigen 3.4 + CHOLMOD 5.3.4 (36 pairs, 1T
+and 4T) ecosystem schedules. All measurements below were collected on
+clean `HEAD = 5934e73`.
+
+- **Machine & OS.** Intel Core Ultra 9 285H (16 cores / 16 threads,
+  AVX2 + FMA, no AVX-512; L1d 480 KiB / 12, L1i 768 KiB / 12, L2 28 MiB
+  / 9, L3 24 MiB shared) on Linux `7.0.0-48-generic` `x86_64`.
+- **Compilers & libraries.** `rustc 1.100.0 (0ef1bc386 2026-11-09)`,
+  `faer 0.23.2`, `nalgebra 0.34.2`, `ndarray 0.17.2`, `amd 0.2.2`,
+  `ndarray-linalg 0.18.1` (linked against system `OpenBLAS 0.3.32`),
+  Python `3.14.0`, `NumPy 2.5.5` (`scipy-openblas 0.3.34.237.2`),
+  `SciPy 1.18.1`, `Eigen 3.4.0` + OpenMP (`g++ 15.2.0` with
+  `-std=c++20 -O3 -DNDEBUG -march=native -fopenmp`) and `SuiteSparse
+  CHOLMOD 5.3.4`.
+- **Single-run disclosure (`runs=1`) & caveats.** Every suite in this
+  baseline ran **once** (`runs=1`, 4–10 samples per pair; `taskset -c 0-3`
+  for multi-thread / main isolation and `--single-cpu 2` or `taskset -c 2`
+  for 1T pinning). This is a **single-run diagnostic sweep**, not a
+  formal 3-run release vote; ratios within roughly 2–5% of `1.00×` lie
+  within single-run thermal and turbo variance. Two 4T baseline medians
+  also experienced runtime stalls and are reported alongside min-to-min
+  ratios:
+  - *4T `GEMM 512 × 512` vs Eigen 3.4 + OpenMP:* 5 of 6 Eigen samples
+    hit `libgomp` barrier/spin outliers (`15.8–28.5 ms`, inflating the
+    median to `18.94 ms`, `0.051×` median ratio); fastest samples give
+    `960.5 µs` vs `1,243.3 µs` (**`0.772×`** min-to-min, still a
+    LinearSpan win). Eigen 3.4 also runs `LLT`, `PartialPivLU`,
+    `SelfAdjointEigenSolver`, `ColPivHouseholderQR` and `rankUpdate`
+    effectively single-threaded under OpenMP.
+  - *4T `Least squares 50,000 × 20` vs `ndarray-linalg` + OpenBLAS
+    0.3.32:* 5 of 8 OpenBLAS samples stalled at `33.4–48.0 ms` (median
+    `40.48 ms`, `0.088×` median ratio); fastest samples give `2,717.2 µs`
+    vs `4,655.5 µs` (**`0.584×`** min-to-min, still a LinearSpan win).
+  - *1T `ThinSvd 1,024 × 1,024` vs `nalgebra 0.34.2`:* baseline failed
+    numerical validation (`fail-baseline`, normalized error `1.125e-10`
+    vs LinearSpan `2.305e-15`) and is excluded from comparable pairs.
+- **Verification on `5934e73`.** `just ci` (`fmt`, `clippy -D warnings`,
+  `policy`, `deny`, `doc-check`, `check`, `msrv 1.88`, `test`,
+  `test-no-simd`, `test-serde`), `just lint-no-simd`, `just miri` (92
+  core + `zero_alloc_arena` + 126 BLAS), `just miri-avx2` (126 BLAS),
+  `unittest` (56/56), `linearspan-bench --oracles` (NIST StRD 6/6,
+  `faer 0.23` 13/13, AMD 4 patterns) and `linearspan-bench --scipy`
+  (NumPy/SciPy 60/60, analytic/exact 24/24) all passed with zero
+  LinearSpan validation failures across all benchmark suites.
+
+| Executable | SHA-256 on `5934e73` |
+| --- | --- |
+| `linearspan-bench` (default features: main, v0.1.4, sweeps, ordinary & SciPy ecosystem) | `6b1f6dafef0dd88c398411deb4a05d7b290ae6318755b6d4aad2ee7c4a23e8ee` |
+| `linearspan-bench` (`--features ndarray-linalg`: Eigen/CHOLMOD & `ndarray-linalg` suites) | `56d8e1d9f18bc2949a11f5e24748fd225497dc4ccf3d34d64ae022e9cffe8e3b` |
+| `linearspan-eigen` (`eigen.cpp`, `g++ 15.2.0` `-O3 -march=native -fopenmp`) | `bf7aca42e51c65bf5134d4b75b9e439f5c989179585d54e7b5d4dec98daf99b6` |
+
+### Eight-stack summary (`runs=1`, `HEAD = 5934e73`)
+
+Convention in this section: **ratio = `LinearSpan median / baseline
+median`** (`< 1.000×` = LinearSpan faster [Win]; `>= 1.000×` = slower
+or tied [Loss/Tie]).
+
+| Suite | Comparable valid pairs | Wins (`< 1.0×`) | Losses / ties (`>= 1.0×`) | Geomean (`ls / base`) | Validation failures |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Main Rust suite — Regimes 1–4 *(incl. 10/10 newly paired `Unpivoted QR`)* | 125 *(+1 one-sided)* | 124 | 1 | 0.441× | 0 |
+| Regime 5 `v0.1.4` APIs (`--bench-v014-tsv`, 1T) | 46 | 12 | 34 | 1.615× *(1.622× embedded)* | 0 |
+| Main Rust suite — All (Regimes 1–5) | 171 *(+1 one-sided)* | 136 | 35 | 0.626× | 0 |
+| High-signal sweeps (`--sweeps-tsv`, 1T) | 63 *(+2 numeric-only ref)* | 44 | 19 | — | 0 |
+| Ordinary ecosystem (`faer`, `nalgebra`, `ndarray`, `NumPy`, 1T & 4T) | 205 *(+1 `nalgebra` invalid)* | 199 | 6 | 0.460× | 1 (`nalgebra` `fail-baseline`) |
+| SciPy ecosystem (`--scipy`, 1T & 4T) | 51 | 36 | 15 | 0.805× | 0 |
+| `ndarray-linalg` + OpenBLAS 0.3.32 (`--ndarray-linalg`, 1T & 4T) | 21 | 21 | 0 | 0.342× *(min 0.365×)* | 0 |
+| Eigen 3.4.0 + CHOLMOD 5.3.4 (`--eigen`, 1T & 4T) | 36 | 31 | 5 | 0.580× *(min 0.618×)* | 0 |
+
+Breakdown of the Eigen + CHOLMOD suite: **CHOLMOD 5.3.4 (1T)** won
+**1 / 1** (`Grid 50×50 direct SPD`: `833.1 µs` vs `958.1 µs`, `0.870×`),
+**Eigen 4T** won **13 / 13** (geomean `0.352×` median / `0.425×`
+min-to-min), and **Eigen 1T** won **17 / 22** (5 losses; geomean
+`0.765×` median / `0.760×` min-to-min; `Grid 50×50 direct SPD` `0.914×`
+vs `SimplicialLLT`, BLAS-3 GEMM/Gram/SYRK `0.685×–0.951×`).
+
+In Main Regimes 1–4, LinearSpan won **10 / 10** newly paired `Unpivoted
+QR` cases against `faer 0.23.2` (`0.624×` 1T and `0.449×` 4T on
+`50,000 × 20`; `0.603×`, `0.674×`, `0.937×`, `0.996×` 1T and `0.177×`,
+`0.273×`, `0.479×`, `0.965×` 4T on `N = 128..1024`), with one R1–R4
+miss: 1T `GEMM N=128` (`55.38 µs` vs `54.78 µs`, `1.011×`). Note on
+self-scaling: 4T `Unpivoted QR 50kx20` (`6.04 ms`) is currently slower
+than 1T (`4.88 ms`) even though it beats `faer` (`13.44 ms`).
+
+In the Ordinary Ecosystem suite, the 6 misses (`>= 1.0×`) were 1T
+`L2 norm n=17` vs `nalgebra` (`1.307×`, `2.82 ns` vs `2.16 ns`) and
+`ndarray` (`1.005×`), 1T `Dot n=4099` vs `faer` (`1.069×`), 1T `GEMM
+128×128 F` vs `faer` (`1.017×`), 1T `Dot n=1000000` vs `NumPy`
+(`1.003×`) and 4T `GEMM 256×256 F` vs `faer` (`1.002×`).
+
+### Key measured losses and sweep cliffs (`5934e73`)
+
+| Category | Workload | Baseline | LinearSpan | Baseline time | Ratio (`ls / base`) | Diagnosis / caveat |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| Non-symmetric Schur | `RealSchur 256×256` (1T) | `scipy-schur` / `faer` / `Eigen` | 260.1–277.4 ms | 17.23 / 25.30 / 74.24 ms | **16.100×** / **10.278×** / **3.640×** | Unblocked Hessenberg + single-bulge QR; largest algorithmic gap |
+| Non-symmetric Schur | `RealSchur 64×64` (1T) | `Eigen` / `scipy-schur` / `faer` | 4.65–5.19 ms | 0.51 / 0.63 / 1.76 ms | **9.908×** / **8.203×** / **2.649×** | Same `RealSchur` bottleneck at smaller `N` |
+| Level-3 `trsm` / `trmm` | `trsm_lower_t_right` `N=128 / 256 / 512` (1T) | `faer` | 302.8 / 1,437 / 7,442 µs | 42.6 / 304.8 / 2,734 µs | **7.105×** / **4.715×** / **2.722×** | Severe right-transpose TRSM bottleneck |
+| Level-3 `trsm` / `trmm` | `trsm_lower_left` `N=256 / 512` & `trmm_*` `N=128..512` (1T) | `faer` | 68.5–6,696 µs | 38.2–2,662 µs | **1.442×–2.540×** | Leaves GEMM throughput unused in triangular panel updates |
+| Generalized SymEig | `GenSymEig 128 / 256` (1T) | `scipy-eigh-gen` / `Eigen` | 1.30 / 8.00 ms | 0.90–0.99 / 4.23–6.45 ms | **1.439×–1.880×** / **1.300×–1.239×** | Parity vs `faer` at `256` (`1.004×`), held back by triangular transforms |
+| Toeplitz & Durbin | `Toeplitz solve` & `Durbin` `n=100 / 300 / 1000` (1T) | `scipy-toeplitz*` | 48.5–4,304 µs | 16.9–838.4 µs | **2.865×–5.134×** | Scalar Levinson inner loop; loses to `faer` dense LLT at `n=100, 300` (`1.54×–2.06×`), wins at `n=1000` (`0.626×` / `0.712×`) |
+| Compensated / EFT | `Cholesky solve_refined_into` `N=128 / 512` (1T) | `faer` *(unrefined)* | 304.6 µs / 4.49 ms | 3.25 µs / 40.40 µs | **93.780×** / **111.031×** | Baseline is unrefined `llt.solve`; 4.5 ms reflects unvectorized EFT residual |
+| Compensated / EFT | `compensated_dot n=4099` (1T) | `faer` *(uncompensated)* | 3.02 µs | 0.35 µs | **8.573×** | Baseline is plain dot; scalar EFT loop |
+| 2D elementwise BLAS | `mat_add_into` / `mat_axpy_in_place` `N=256, 1024` (1T) | `faer` | 36.4–1,586 µs | 19.1–764.7 µs | **1.829×–2.113×** | Separate finite check doubles DRAM bandwidth on streaming 2D ops |
+| Indefinite & 4T `SymEig` | `SymEig nearest_psd 256` (1T) / `SymEig 512` (4T) | `scipy-eigh-psd` / `faer` / `scipy-evd` | 7.40–7.55 ms / 13.55 ms | 4.78 / 5.40 / 10.13 ms | **1.580×** / **1.371×** / **1.338×** | Indefinite `256` (`7.40 ms`) takes 2.1× SPD `sqrt_psd 256` (`3.52 ms`) |
+| Sparse iterative & CSR | `Grid 50×50 Jacobi-CG` (1T) & `spmv`/`spmm_csr` (1T) | `Eigen` / `scipy-spmv`/`spmm` | 1,040 µs / 22.8–177.9 µs | 930.0 µs / 18.8–143.1 µs | **1.119×** / **1.133×–1.244×** | Identical CG residual (`9.124e-11`); CSR inner-loop gap vs Eigen & SciPy (`spmm` beats `faer` `0.440×–0.484×`) |
+
+#### High-signal sweep cliffs (`--sweeps-tsv`, 1T pinned CPU 2)
+
+- **GEMM remainder tails (`N = 4..65`):** `Cholesky in-place` wins
+  **13 / 13** (`2.8×–11.7×` faster than `faer`, peaking at `26.98
+  GFLOP/s` at `N=64`), whereas `GEMM` wins **7 / 13** and drops sharply
+  off `MR=8, NR=6` tile multiples and at the `STREAM_DIM_MAX=32`
+  compact-to-packed crossover:
+
+| `N` | LinearSpan (µs) | LS GFLOP/s | `faer` (µs) | `faer` GFLOP/s | Ratio (`ls / faer`) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 | 0.108 | 32.04 | 0.074 | 46.48 | **1.451×** |
+| 31 | 1.386 | 42.99 | 0.987 | 60.34 | **1.403×** |
+| 33 | 1.584 | 45.37 | 1.225 | 58.68 | **1.293×** |
+| 63 | 8.186 | 61.09 | 7.218 | 69.28 | **1.134×** |
+| 65 | 9.297 | 59.08 | 8.249 | 66.59 | **1.127×** |
+
+- **All-8 C/F layout triples (`GEMM N=64` & `N=256`):** At `N=64`,
+  homogeneous `FFF` (`72.42 GFLOP/s`) and `CCC` (`72.25 GFLOP/s`) beat
+  `faer`, but **all 6 mixed C/F triples lose** (`1.018×–1.201×`), with
+  worst-case `FCC` (`8.91 µs`, `58.85 GFLOP/s` vs `faer` `7.42 µs`,
+  **`+23.1%`** latency vs `FFF`). At `N=256`, packed panels amortize the
+  overhead to `+6.9%` worst-case (`70.60–75.50 GFLOP/s`), winning 7 / 8
+  triples (`CFC` tie at `1.001×`).
+- **Rectangular aspect ratios (8W / 3L):** Wins on `ColPivQr`,
+  `ThinSvd`, `UnpivotedQr` (tall-skinny) and `GEMM (10000×16)*(16×16)`
+  (`0.209×–0.905×`); losses on `GEMM (4096×32)*(32×32)` (`1.179×`),
+  `GEMM (100×500)*(500×100)` (`1.085×`) and `UnpivotedQr 100×500`
+  (`1.051×`).
+- **3D 7-point Poisson sparse Cholesky (`n=16, N=4096`):**
+
+| Stage (`N=4096`) | LinearSpan | Baseline | Ratio (`ls / base`) |
+| --- | ---: | ---: | ---: |
+| `[1/6]` AMD ordering (vs `amd 0.2.2`) | 983.9 µs | 1,560.8 µs | **0.630×** |
+| `[2/6]` Symbolic analysis (vs `faer`) | 340.3 µs | 1,951.3 µs | **0.174×** |
+| `[3/6]` Total factor (vs `faer` total; numeric-only `3,431.4 µs`) | 6,280.5 µs | 5,653.6 µs | **1.111×** |
+| `[4/6]` Single-RHS `solve(1)` (vs `faer`) | 112.2 µs (10.10 GF/s) | 217.9 µs (5.20 GF/s) | **0.515×** |
+| `[5/6]` Multi-RHS `solve(K=16)` (vs `faer`) | 1,757.0 µs (10.32 GF/s) | 1,161.4 µs (15.62 GF/s) | **1.513×** |
+| Factor fill `nnz(L)` | 283,385 | 394,709 (`faer`) | **−28.2%** |
+
+At `N=4096`, LinearSpan wins ordering, symbolic analysis, single-RHS
+solve and fill, while simplicial CSC loses numeric-factor throughput on
+wider 3D fronts and unblocked `solve(K=16)` stays flat near `10.3 GF/s`
+instead of blocking across RHS columns.
+
+### Reproducing the expanded post-0.1.4 suites
+
+```sh
+export CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+cargo build --release --locked -p linearspan-bench
+bin=target/release/linearspan-bench
+
+# Extended oracle gates (60/60 NumPy/SciPy + 24/24 analytic/exact)
+"$bin" --oracles
+"$bin" --scipy
+
+# Regime 5 v0.1.4 suite, high-signal sweeps, and expanded main suite
+taskset -c 0-3 "$bin" --bench-v014-tsv > target/v014_bench.tsv
+taskset -c 2 "$bin" --sweeps-tsv > target/sweeps.tsv
+taskset -c 0-3 "$bin" --bench-tsv > target/main_bench.tsv
+
+# Expanded SciPy ecosystem (51 pairs)
+taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --single-cpu 2 --scipy \
+    > target/ecosystem_scipy.tsv 2> target/ecosystem_scipy.jsonl
+
+# Native Eigen 3.4 + CHOLMOD 5.3.4 (36 pairs) and ndarray-linalg + OpenBLAS (21 pairs)
+just bench-eigen --smoke
+cargo build --release --locked -p linearspan-bench --features ndarray-linalg
+taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --single-cpu 2 --eigen \
+    > target/ecosystem_eigen.tsv 2> target/ecosystem_eigen.jsonl
+taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --single-cpu 2 --ndarray-linalg \
+    > target/ecosystem_ndarray_linalg.tsv 2> target/ecosystem_ndarray_linalg.jsonl
+```
+
 ## Current comparison protocol
 
 The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 11
