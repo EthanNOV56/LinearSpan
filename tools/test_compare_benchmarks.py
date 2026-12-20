@@ -90,8 +90,8 @@ class BenchTests(unittest.TestCase):
         rows = self.release_rows("full")
         paths = [self.write(rows, str(i), bench.SAMPLED_HEADER) for i in range(3)]
         self.assertEqual(bench.compare(paths, release_0_1=True), 0)
-        self.assertEqual(self.output.getvalue().count("WIN\trequired"), 115)
-        self.assertEqual(self.output.getvalue().count("OBSERVATION"), 11)
+        self.assertEqual(self.output.getvalue().count("WIN\trequired"), 171)
+        self.assertEqual(self.output.getvalue().count("OBSERVATION"), 1)
         with self.assertRaisesRegex(ValueError, "default manifest"):
             self.compare(*paths, release_0_1=True)
         with self.assertRaisesRegex(ValueError, "3 runs"):
@@ -232,3 +232,16 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(self.compare(self.write(self.full[-1:])), 1)
         self.assertIn("0 required pairs, 0 tied or slower, 0 failed validation, 0 required but unpaired",
                       self.summary.getvalue())
+
+    def test_v014_regime5_and_paired_unpivoted_qr_in_default_manifest(self):
+        manifest = bench.read_manifest(bench.MANIFEST)["full"]
+        # All 10 Unpivoted QR cases (50kx20 + N=128..1024, 1T & 4T) are paired required.
+        unpivoted = [k for k in manifest if k[2].startswith("Unpivoted QR ")]
+        self.assertEqual(len(unpivoted), 10)
+        for k in unpivoted:
+            self.assertEqual(manifest[k], ("paired", "required"))
+        # Regime 5 covers all 46 extended v0.1.4 BLAS/dense/sparse pairs.
+        regime5 = [k for k in manifest if k[0] == "5"]
+        self.assertEqual(len(regime5), 46)
+        for k in regime5:
+            self.assertEqual(manifest[k], ("paired", "required"))

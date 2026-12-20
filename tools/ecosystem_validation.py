@@ -47,14 +47,46 @@ def fixture(case):
         x[1:m-1, 1] -= 2.*w
         x[:m-2, 2] = w
         return x, rng.uniform(-1., 1., m)
-    if op in ("gridcg", "griddirect"):
+    if op in ("gridcg", "gridcg_op", "griddirect", "spmv_csr"):
         # The single physical coefficient specifies a shift for a deterministic
         # undirected grid. Both workers build compressed columns before timing.
         return np.array([.05]), rng.uniform(-1., 1., m*m)
+    if op == "spmm_csr":
+        return np.array([.05]), np.ascontiguousarray(rng.uniform(-1., 1., size=(m*m, n)))
     if op == "lyapunov":
         q = rng.uniform(-1., 1., size=(n, n))
         a = np.diag(-.875*np.ones(n-1), -1)
         return np.asfortranarray(a), np.asfortranarray(q + q.T)
+    if op == "sylvester":
+        scale = 0.12 / math.sqrt(n)
+        a = np.eye(n) * 0.30 + rng.uniform(-scale, scale, size=(n, n))
+        b = np.eye(n) * 0.30 + rng.uniform(-scale, scale, size=(n, n))
+        c = rng.uniform(-1., 1., size=(n, n))
+        y = np.concatenate([np.asfortranarray(b).ravel(order="F"),
+                            np.asfortranarray(c).ravel(order="F")])
+        return np.asfortranarray(a), y
+    if op == "gensymeig":
+        a = rng.uniform(-1., 1., size=(n, n))
+        a = (a + a.T) / (2 * math.sqrt(n))
+        b = rng.uniform(-1., 1., size=(n, n))
+        b = (b + b.T) / (4 * n)
+        b.flat[::n + 1] += 1.
+        return np.asfortranarray(a), np.asfortranarray(b)
+    if op == "schur":
+        return np.asfortranarray(rng.uniform(-1., 1., size=(n, n))), np.empty(0)
+    if op == "toeplitz":
+        return (0.85 ** np.arange(m)).reshape(m, 1), rng.uniform(-1., 1., m)
+    if op == "durbin":
+        return (0.85 ** np.arange(m + 1)).reshape(m + 1, 1), np.empty(0)
+    if op == "nearest_psd":
+        a = rng.uniform(-1., 1., size=(n, n))
+        a = (a + a.T) / (2 * math.sqrt(n))
+        return np.asfortranarray(a), np.empty(0)
+    if op == "sqrt_psd":
+        a = rng.uniform(-1., 1., size=(n, n))
+        a = (a + a.T) / (4 * n)
+        a.flat[::n + 1] += 1.
+        return np.asfortranarray(a), np.empty(0)
     if op in ("dot", "norm"):
         x = aligned_vector(m).reshape(m, 1)
         if op == "norm":
@@ -178,20 +210,23 @@ def numpy_kernel(case, x, y):
 
 def packet_size(case):
     n = case.cols
-    if case.op in ("gridcg", "griddirect"):
+    if case.op in ("gridcg", "gridcg_op", "griddirect", "spmv_csr"):
         return case.rows**2
-    if case.op in ("hp", "hpreuse"):
+    if case.op == "spmm_csr":
+        return (case.rows**2) * n
+    if case.op in ("hp", "hpreuse", "toeplitz", "durbin"):
         return case.rows
     k = min(case.rows, n)
     return {"dot": 1, "norm": 1, "gemv": case.rows, "solve": n, "lstsq": n,
-            "cholrhs": n*5, "eigh": n + n*n, "svd": k*(1+case.rows+n)}.get(case.op, n*n)
+            "cholrhs": n*5, "eigh": n + n*n, "gensymeig": n + n*n,
+            "schur": 2*n*n, "svd": k*(1+case.rows+n)}.get(case.op, n*n)
 
 
 def pack(case, result):
     if case.op == "svd":
         u, d, vt = result
         parts = (d, u, vt.T)
-    elif case.op == "eigh":
+    elif case.op in ("eigh", "gensymeig", "schur"):
         parts = result
     else:
         parts = (result,)
@@ -205,15 +240,20 @@ def unpack(case, packet):
         return packet[0]
     if case.op == "cholrhs":
         return packet.reshape(case.cols, 5, order="F")
-    if case.op in ("gemv", "solve", "lstsq", "hp", "hpreuse", "griddirect", "gridcg"):
+    if case.op == "spmm_csr":
+        return packet.reshape(case.rows**2, case.cols, order="F")
+    if case.op in ("gemv", "solve", "lstsq", "hp", "hpreuse",
+                   "griddirect", "gridcg", "gridcg_op", "spmv_csr", "toeplitz", "durbin"):
         return packet
     n = case.cols
 
     def square(values):
         return values.reshape(n, n, order="F")
 
-    if case.op == "eigh":
+    if case.op in ("eigh", "gensymeig"):
         return packet[:n], square(packet[n:])
+    if case.op == "schur":
+        return square(packet[:n*n]), square(packet[n*n:])
     if case.op == "svd":
         m, k = case.rows, min(case.rows, n)
         u = packet[k:k+m*k].reshape(m, k, order="F")
@@ -222,10 +262,21 @@ def unpack(case, packet):
     return square(packet)
 
 
+def apply_grid_2d(side, shift, vec):
+    z = vec.reshape(side, side)
+    applied = shift * z
+    for axis in (0, 1):
+        diff = np.diff(z, axis=axis)
+        a = np.swapaxes(applied, 0, axis)
+        a[:-1] -= np.swapaxes(diff, 0, axis)
+        a[1:] += np.swapaxes(diff, 0, axis)
+    return applied.ravel()
+
+
 def check(case, x, y, result):
     """Report a normalized error, rejecting invalid outputs before any timing can vote."""
     op, n = case.op, case.cols
-    parts = result if op in ("eigh", "svd") else (result,)
+    parts = result if op in ("eigh", "gensymeig", "schur", "svd") else (result,)
     if any(not np.isfinite(part).all() for part in parts):
         raise ValueError(f"{case.name} non-finite output")
     norm = np.linalg.norm
@@ -247,15 +298,15 @@ def check(case, x, y, result):
         applied[1:-1] -= 2.*second
         applied[2:] += second
         error = relative(applied, y)
-    elif op in ("gridcg", "griddirect"):
-        z = result.reshape(case.rows, case.rows)
-        applied = x.item()*z
-        for axis in (0, 1):
-            diff = np.diff(z, axis=axis)
-            a = np.swapaxes(applied, 0, axis)
-            a[:-1] -= np.swapaxes(diff, 0, axis)
-            a[1:] += np.swapaxes(diff, 0, axis)
-        error = relative(applied.ravel(), y)
+    elif op in ("gridcg", "gridcg_op", "griddirect"):
+        error = relative(apply_grid_2d(case.rows, x.item(), result), y)
+    elif op == "spmv_csr":
+        error = relative(result, apply_grid_2d(case.rows, x.item(), y))
+    elif op == "spmm_csr":
+        expected = np.column_stack([
+            apply_grid_2d(case.rows, x.item(), y[:, k]) for k in range(n)
+        ])
+        error = relative(result, expected)
     elif op == "lyapunov":
         if not np.array_equal(result.view(np.uint64), result.T.view(np.uint64)):
             raise ValueError(f"{case.name} is not bitwise symmetric")
@@ -264,6 +315,46 @@ def check(case, x, y, result):
         for i in range(1, n):
             reference[i, 1:] += .875**2 * reference[i-1, :-1]
         error = max(relative(result, reference), relative(result - x @ result @ x.T, y))
+    elif op == "sylvester":
+        b = y[:n*n].reshape(n, n, order="F")
+        c = y[n*n:].reshape(n, n, order="F")
+        error = relative(result - x @ result @ b, c)
+    elif op == "gensymeig":
+        d, v = result
+        if d.shape != (n,) or v.shape != (n, n):
+            raise ValueError("incorrect generalized eigensystem shapes")
+        residual = relative(x @ v, (y @ v) * d)
+        b_ortho = norm(v.T @ y @ v - np.eye(n)) / math.sqrt(n)
+        error = max(residual, b_ortho)
+    elif op == "schur":
+        t, z = result
+        if t.shape != (n, n) or z.shape != (n, n):
+            raise ValueError("incorrect RealSchur shapes")
+        if np.any(np.tril(t, -2) != 0):
+            raise ValueError("RealSchur T is not quasi-upper-triangular")
+        sub = np.diag(t, -1)
+        if np.any((sub[:-1] != 0) & (sub[1:] != 0)):
+            raise ValueError("RealSchur T has adjacent nonzero subdiagonals")
+        error = max(relative(z @ t @ z.T, x), orthogonal(z))
+    elif op == "toeplitz":
+        c = x[:, 0]
+        idx = np.abs(np.arange(case.rows)[:, None] - np.arange(case.rows)[None, :])
+        error = relative(c[idx] @ result, y)
+    elif op == "durbin":
+        c = x[:, 0]
+        idx = np.abs(np.arange(case.rows)[:, None] - np.arange(case.rows)[None, :])
+        error = relative(c[idx] @ result, c[1:])
+    elif op in ("nearest_psd", "sqrt_psd"):
+        if not np.array_equal(result.view(np.uint64), result.T.view(np.uint64)):
+            raise ValueError(f"{case.name} is not bitwise symmetric")
+        if np.min(np.linalg.eigvalsh(result)) < -1e-12 * max(norm(x), 1.):
+            raise ValueError(f"{case.name} output is not positive semidefinite")
+        if op == "nearest_psd":
+            w, q = np.linalg.eigh(x)
+            ref = (q * np.maximum(w, 0.0)) @ q.T
+            error = relative(result, ref)
+        else:
+            error = relative(result @ result, x)
     elif op == "norm":
         reference = 10.*norm_scale(case)
         error = abs(result-reference) / reference
@@ -341,7 +432,7 @@ def check(case, x, y, result):
                 error = max(error, abs(max(d)/math.sqrt(case.rows*n) - 1.))
     else:
         raise ValueError(f"unverified operation {op}")
-    limit = {"hp": 1e-11, "hpreuse": 1e-11, "gridcg": 1e-10}.get(op, 1e-12)
+    limit = {"hp": 1e-11, "hpreuse": 1e-11, "gridcg": 1e-10, "gridcg_op": 1e-10}.get(op, 1e-12)
     if not math.isfinite(error) or error > limit:
         raise ValueError(f"{case.name} normalized error {error:.3e}")
     return float(error)

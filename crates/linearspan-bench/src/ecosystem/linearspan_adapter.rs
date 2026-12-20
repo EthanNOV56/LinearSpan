@@ -1,7 +1,9 @@
 use std::hint::black_box;
 
 use linearspan::{
-    Cholesky, ColPivQr, ColRef, Lu, Mat, MatRef, Par, SymEig, ThinSvd, Workspace, blas,
+    Cholesky, ColPivQr, ColRef, GenSymEig, Lu, Mat, MatRef, Par, RealSchur, SymEig, ThinSvd,
+    Workspace, blas, durbin_toeplitz_into, solve_discrete_sylvester, solve_spd_cg_op_into,
+    solve_symmetric_toeplitz_into, spmm_csr_into, spmv_csr_into,
 };
 
 use super::{Job, Op, Session, error, matrix};
@@ -28,6 +30,89 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
             black_box(&sol);
             if let Some(dst) = save {
                 dst.extend_from_slice(&sol);
+            }
+            Ok(())
+        });
+    }
+    if matches!(job.op, Op::GridCgMatrixFree | Op::SpmvCsr | Op::SpmmCsr) {
+        let (csr, _) = crate::data::build_grid_laplacian_2d_csr(m, job.x[0])?;
+        let n_grid = csr.nrows();
+        return match job.op {
+            Op::GridCgMatrixFree => {
+                let inv_diag: Vec<f64> =
+                    (0..n_grid).map(|i| csr.get_or_zero(i, i).recip()).collect();
+                let mut x_buf = vec![0.0_f64; n_grid];
+                let mut ws = Workspace::new();
+                session.run(|save| {
+                    x_buf.fill(0.0);
+                    let a = black_box(&csr);
+                    let b = black_box(y);
+                    let iters = solve_spd_cg_op_into(
+                        n_grid,
+                        |v, out| spmv_csr_into(a.as_view(), v, out),
+                        |r, z| {
+                            for ((dst, &ri), &di) in z.iter_mut().zip(r.iter()).zip(inv_diag.iter())
+                            {
+                                *dst = di * ri;
+                            }
+                            Ok(())
+                        },
+                        b,
+                        &mut x_buf,
+                        1e-10,
+                        2_000,
+                        &mut ws,
+                    )
+                    .map_err(error)?;
+                    black_box((iters, &x_buf));
+                    if let Some(dst) = save {
+                        dst.extend_from_slice(&x_buf);
+                    }
+                    Ok(())
+                })
+            }
+            Op::SpmvCsr => {
+                let mut out = vec![0.0_f64; n_grid];
+                session.run(|save| {
+                    spmv_csr_into(black_box(csr.as_view()), black_box(y), &mut out)
+                        .map_err(error)?;
+                    black_box(&out);
+                    if let Some(dst) = save {
+                        dst.extend_from_slice(&out);
+                    }
+                    Ok(())
+                })
+            }
+            Op::SpmmCsr => {
+                let mut out = vec![0.0_f64; n_grid * n];
+                session.run(|save| {
+                    spmm_csr_into(black_box(csr.as_view()), black_box(y), n, &mut out)
+                        .map_err(error)?;
+                    black_box(&out);
+                    if let Some(dst) = save {
+                        matrix(dst, n_grid, n, |i, j| out[i * n + j]);
+                    }
+                    Ok(())
+                })
+            }
+            _ => Err("unexpected sparse op".into()),
+        };
+    }
+    if matches!(job.op, Op::Toeplitz | Op::Durbin) {
+        let mut out = vec![0.0_f64; m];
+        let mut ws = Workspace::new();
+        return session.run(|save| {
+            if job.op == Op::Toeplitz {
+                solve_symmetric_toeplitz_into(black_box(values), black_box(y), &mut out, &mut ws)
+                    .map_err(error)?;
+            } else {
+                let res = durbin_toeplitz_into(black_box(values), &mut out, None, &mut ws)
+                    .map_err(error)?;
+                black_box(res);
+            }
+            black_box(&out);
+            if let Some(dst) = save {
+                dst.extend_from_slice(&out);
             }
             Ok(())
         });
@@ -205,6 +290,68 @@ pub(super) fn run(session: &mut Session, job: &Job) -> Result<(), String> {
                 Ok(())
             })
         }
-        Op::GridDirect | Op::GridCg => Err("unexpected grid shape".into()),
+        Op::Sylvester => {
+            let nn = n * n;
+            let b = MatRef::from_col_major_slice(&y[..nn], n, n).map_err(error)?;
+            let c = MatRef::from_col_major_slice(&y[nn..], n, n).map_err(error)?;
+            session.run(|save| {
+                let sol = solve_discrete_sylvester(black_box(x), black_box(b), black_box(c))
+                    .map_err(error)?;
+                black_box(&sol);
+                if let Some(dst) = save {
+                    matrix(dst, n, n, |i, j| sol[(i, j)]);
+                }
+                Ok(())
+            })
+        }
+        Op::GenSymEig => {
+            let b = MatRef::from_col_major_slice(y, n, n).map_err(error)?;
+            session.run(|save| {
+                let f =
+                    GenSymEig::factor_with_par(black_box(x), black_box(b), par).map_err(error)?;
+                black_box(&f);
+                if let Some(dst) = save {
+                    dst.extend_from_slice(f.eigenvalues());
+                    let v = f.eigenvectors();
+                    matrix(dst, n, n, |i, j| v[(i, j)]);
+                }
+                Ok(())
+            })
+        }
+        Op::RealSchur => session.run(|save| {
+            let f = RealSchur::factor(black_box(x)).map_err(error)?;
+            black_box(&f);
+            if let Some(dst) = save {
+                let (t, z) = (f.t(), f.z());
+                matrix(dst, n, n, |i, j| t[(i, j)]);
+                matrix(dst, n, n, |i, j| z[(i, j)]);
+            }
+            Ok(())
+        }),
+        Op::NearestPsd => session.run(|save| {
+            let p = SymEig::nearest_psd(black_box(x), 0.0).map_err(error)?;
+            black_box(&p);
+            if let Some(dst) = save {
+                matrix(dst, n, n, |i, j| p[(i, j)]);
+            }
+            Ok(())
+        }),
+        Op::SqrtPsd => session.run(|save| {
+            let s = SymEig::factor_with_par(black_box(x), par)
+                .and_then(|e| e.sqrt_psd())
+                .map_err(error)?;
+            black_box(&s);
+            if let Some(dst) = save {
+                matrix(dst, n, n, |i, j| s[(i, j)]);
+            }
+            Ok(())
+        }),
+        Op::GridDirect
+        | Op::GridCg
+        | Op::GridCgMatrixFree
+        | Op::SpmvCsr
+        | Op::SpmmCsr
+        | Op::Toeplitz
+        | Op::Durbin => Err("unexpected specialist op dispatch".into()),
     }
 }

@@ -34,7 +34,17 @@ enum Op {
     HpReuse,
     GridDirect,
     GridCg,
+    GridCgMatrixFree,
+    SpmvCsr,
+    SpmmCsr,
     Lyapunov,
+    Sylvester,
+    GenSymEig,
+    RealSchur,
+    Toeplitz,
+    Durbin,
+    NearestPsd,
+    SqrtPsd,
 }
 
 // Use the same cache-line alignment for vector kernels across all engines.
@@ -153,7 +163,17 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         Some("hpreuse") => HpReuse,
         Some("griddirect") => GridDirect,
         Some("gridcg") => GridCg,
+        Some("gridcg_op") => GridCgMatrixFree,
+        Some("spmv_csr") => SpmvCsr,
+        Some("spmm_csr") => SpmmCsr,
         Some("lyapunov") => Lyapunov,
+        Some("sylvester") => Sylvester,
+        Some("gensymeig") => GenSymEig,
+        Some("schur") => RealSchur,
+        Some("toeplitz") => Toeplitz,
+        Some("durbin") => Durbin,
+        Some("nearest_psd") => NearestPsd,
+        Some("sqrt_psd") => SqrtPsd,
         _ => return Err("unknown ecosystem operation".into()),
     };
     let mut field = || {
@@ -181,8 +201,23 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         || !matches!(threads, 1 | 4)
         || inner > 1_000_000
         || n > 2048
-        || (matches!(op, Hp | HpReuse | GridDirect | GridCg | Lyapunov)
-            && (engine != Engine::LinearSpan || threads != 1))
+        || (matches!(
+            op,
+            Hp | HpReuse
+                | GridDirect
+                | GridCg
+                | GridCgMatrixFree
+                | SpmvCsr
+                | SpmmCsr
+                | Lyapunov
+                | Sylvester
+                | GenSymEig
+                | RealSchur
+                | Toeplitz
+                | Durbin
+                | NearestPsd
+                | SqrtPsd
+        ) && (engine != Engine::LinearSpan || threads != 1))
         || (engine == Engine::Faer && command == Some("skipcols"))
         || (threads != 1 && matches!(command, Some("packed" | "skiprows" | "skipcols")))
         || (matches!(engine, Engine::Ndarray | Engine::Nalgebra) && threads != 1)
@@ -193,11 +228,15 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
         ) && engine == Engine::Ndarray)
         || match op {
             Dot | Norm => n != 1,
-            Gemm | Cholesky | CholRhs | CholInverse | Solve | SymEig => m != n,
+            Toeplitz | Durbin => n != 1 || m > 4096,
+            Gemm | Cholesky | CholRhs | CholInverse | Solve | SymEig | GenSymEig => m != n,
+            RealSchur => m != n || n > 512,
+            NearestPsd | SqrtPsd => m != n || n > 1024,
             Svd => m > 2048,
             Hp | HpReuse => m < 5 || n != 3,
-            GridDirect | GridCg => !(2..=256).contains(&m) || n != 1,
-            Lyapunov => m != n || n > 128,
+            GridDirect | GridCg | GridCgMatrixFree | SpmvCsr => !(2..=256).contains(&m) || n != 1,
+            SpmmCsr => !(2..=256).contains(&m) || !(1..=64).contains(&n),
+            Lyapunov | Sylvester => m != n || n > 128,
             LeastSquares => m < n,
             SyrkDiag => m < 2,
             _ => false,
@@ -213,13 +252,25 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
     };
     let rhs = match op {
         CholRhs => 5 * n,
-        GridCg | GridDirect => m * m,
-        Hp | HpReuse => m,
-        Lyapunov => m * n,
+        GridCg | GridCgMatrixFree | GridDirect | SpmvCsr => m * m,
+        SpmmCsr => m * m * n,
+        Hp | HpReuse | Toeplitz => m,
+        Lyapunov | GenSymEig => m * n,
+        Sylvester => 2 * m * n,
         Dot | Weighted | Solve | LeastSquares => m,
         Gemm => m * n,
         SyrkDiag | Gemv => n,
         _ => 0,
+    };
+    let x_len = if matches!(
+        op,
+        GridCg | GridCgMatrixFree | GridDirect | SpmvCsr | SpmmCsr
+    ) {
+        1
+    } else if op == Durbin {
+        m + 1
+    } else {
+        physical
     };
     Ok((
         engine,
@@ -229,14 +280,7 @@ fn parse(header: &str) -> Result<(Engine, Job, usize), String> {
             n,
             threads,
             strides,
-            x: Input::new(
-                op,
-                if matches!(op, GridCg | GridDirect) {
-                    1
-                } else {
-                    physical
-                },
-            )?,
+            x: Input::new(op, x_len)?,
             y: Input::new(op, rhs)?,
         },
         inner,
@@ -386,7 +430,17 @@ mod tests {
         for (op, m, n, xlen, ylen) in [
             ("hp", 99, 3, 297, 99),
             ("gridcg", 50, 1, 1, 2500),
+            ("gridcg_op", 50, 1, 1, 2500),
+            ("spmv_csr", 50, 1, 1, 2500),
+            ("spmm_csr", 50, 16, 1, 40_000),
             ("lyapunov", 32, 32, 1024, 1024),
+            ("sylvester", 32, 32, 1024, 2048),
+            ("gensymeig", 64, 64, 4096, 4096),
+            ("schur", 64, 64, 4096, 0),
+            ("toeplitz", 100, 1, 100, 100),
+            ("durbin", 100, 1, 101, 0),
+            ("nearest_psd", 64, 64, 4096, 0),
+            ("sqrt_psd", 64, 64, 4096, 0),
         ] {
             let (_, job, _) = parse(&format!("linearspan {op} {m} {n} 1 1")).unwrap();
             assert_eq!((job.x.len(), job.y.len()), (xlen, ylen));

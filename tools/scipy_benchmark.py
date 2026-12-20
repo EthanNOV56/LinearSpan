@@ -60,7 +60,7 @@ def scipy_kernel(case, rival, x, y):
             return la.cho_solve_banded((factor, True), y)
 
         return factor_and_solve
-    if op in ("gridcg", "griddirect"):
+    if op in ("gridcg", "gridcg_op", "griddirect"):
         a = grid_matrix(case.rows, x.item())
         if op == "griddirect":
             return lambda: spla.spsolve(a, y, use_umfpack=False)
@@ -74,6 +74,9 @@ def scipy_kernel(case, rival, x, y):
             return result
 
         return pcg
+    if op in ("spmv_csr", "spmm_csr"):
+        a_csr = grid_matrix(case.rows, x.item()).tocsr()
+        return lambda: a_csr.dot(y)
     if op == "lyapunov":
         j, i = np.triu_indices(case.cols, 1)
 
@@ -83,4 +86,41 @@ def scipy_kernel(case, rival, x, y):
             return z
 
         return lyapunov
+    if op == "sylvester":
+        n = case.cols
+        b = y[:n*n].reshape(n, n, order="F")
+        c = y[n*n:].reshape(n, n, order="F")
+
+        def sylvester():
+            lu = la.lu_factor(x)
+            a_inv = la.lu_solve(lu, np.eye(n))
+            rhs_c = la.lu_solve(lu, c)
+            return la.solve_sylvester(a_inv, -b, rhs_c)
+
+        return sylvester
+    if op == "gensymeig":
+        return lambda: la.eigh(x, y, lower=True)
+    if op == "schur":
+        return lambda: la.schur(x, output="real")
+    if op == "toeplitz":
+        c = x[:, 0]
+        return lambda: la.solve_toeplitz(c, y)
+    if op == "durbin":
+        c = x[:-1, 0]
+        rhs = x[1:, 0]
+        return lambda: la.solve_toeplitz(c, rhs)
+    if op in ("nearest_psd", "sqrt_psd"):
+        j, i = np.triu_indices(case.cols, 1)
+        take_sqrt = op == "sqrt_psd"
+
+        def psd_map():
+            w, q = la.eigh(x, lower=True)
+            w = np.maximum(w, 0.0)
+            if take_sqrt:
+                w = np.sqrt(w)
+            out = (q * w) @ q.T
+            out[j, i] = out[i, j]
+            return out
+
+        return psd_map
     raise ValueError(f"unhandled SciPy operation {op}")

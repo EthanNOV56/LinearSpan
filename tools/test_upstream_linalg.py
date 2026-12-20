@@ -108,6 +108,8 @@ class Base:
         self.assertEqual([t["name"] for t in tests],
                          ["test_a", "test_b", "test_c", "test_d", "test_e", "testF"])
         self.assertEqual(tests[-1]["suite"], "Base")
+        self.assertEqual([t["macro"] for t in tests],
+                         ["", "", "parametrize", "parametrize", "", ""])
         self.assertEqual(tests[0]["sha256"], tests[1]["sha256"])
         self.assertEqual(len({t["sha256"] for t in tests}), 5)
 
@@ -163,6 +165,109 @@ class Base:
         with self.assertRaisesRegex(ValueError, "ndarray/linalg/math.rs"):
             index.write_inventory(self.root, self.out)
         self.assertEqual((self.out / "all.csv").read_bytes(), before[self.out / "all.csv"])
+
+    def test_extended_scope_allowlists_vs_narrow_linalg_scope(self):
+        self.make_repos()
+        # Non-linalg high-value suites captured in extended scope, ignored in linalg scope.
+        extended_rust = [
+            "faer-rs/faer/src/operator/cg.rs",
+            "faer-rs/faer/src/sparse/ops.rs",
+            "faer-rs/faer/src/mat.rs",
+            "faer-rs/faer/src/col.rs",
+            "faer-rs/faer/src/row.rs",
+            "faer-rs/faer/src/diag.rs",
+            "faer-rs/faer/src/perm.rs",
+            "faer-rs/faer/src/stats/cov.rs",
+            "nalgebra/nalgebra-sparse/tests/unit.rs",
+            "nalgebra/nalgebra-sparse/src/proptest.rs",
+            "nalgebra/tests/core/blas.rs",
+            "nalgebra/nalgebra-lapack/src/colpiv_qr/test.rs",
+            "ndarray/crates/blas-tests/tests/blas.rs",
+            "ndarray/crates/blas-mock-tests/tests/mock.rs",
+            "ndarray/crates/numeric-tests/tests/accuracy.rs",
+        ]
+        for idx, rel in enumerate(extended_rust):
+            self.source(rel, f"#[test] fn ext_{idx}() {{ verify({idx}); }}\n")
+
+        extended_py = [
+            "scipy/scipy/sparse/tests/test_base.py",
+            "scipy/scipy/sparse/csgraph/tests/test_reordering.py",
+            "numpy/numpy/_core/tests/test_einsum.py",
+            "numpy/numpy/lib/tests/test_twodim_base.py",
+            "numpy/numpy/lib/tests/test_shape_base.py",
+        ]
+        for idx, rel in enumerate(extended_py):
+            self.source(rel, f"def test_ext_{idx}(): assert check({idx})\n")
+
+        # Unrelated or benchmark/example files must stay excluded even in extended scope.
+        for ignored in (
+            "faer-rs/faer/src/unrelated/bad.rs",
+            "faer-rs/faer/src/operator/benches/bad.rs",
+            "nalgebra/nalgebra-sparse/benches/bad.rs",
+            "ndarray/crates/blas-tests/examples/bad.rs",
+            "numpy/numpy/_core/tests/test_unrelated.py",
+            "scipy/scipy/sparse/benchmarks/test_bench.py",
+        ):
+            self.source(ignored, "broken(")
+
+        narrow = json.loads(index.write_inventory(self.root, self.out, scope="linalg"))
+        self.assertEqual(narrow["scope"], "linalg")
+        self.assertEqual(narrow["total"], dict(raw=9, unique=8, files=9))
+
+        extended = json.loads(index.write_inventory(self.root, self.out, scope="extended"))
+        self.assertEqual(extended["scope"], "extended")
+        expected_added = len(extended_rust) + len(extended_py)
+        self.assertEqual(
+            extended["total"],
+            dict(raw=9 + expected_added, unique=8 + expected_added, files=9 + expected_added),
+        )
+        self.assertEqual(extended["linalg"]["faer-rs"]["files"], 1 + 8)
+        self.assertEqual(extended["linalg"]["nalgebra"]["files"], 1 + 4)
+        self.assertEqual(extended["linalg"]["ndarray"]["files"], 1 + 3)
+        self.assertEqual(extended["linalg"]["scipy"]["files"], 1 + 2)
+        self.assertEqual(extended["linalg"]["numpy"]["files"], 2 + 3)
+
+        # Default scope is extended and deterministic across repeated runs.
+        default_report = json.loads(index.write_inventory(self.root, self.out))
+        self.assertEqual(default_report, extended)
+
+    def test_extra_repos_and_cli_options(self):
+        self.make_repos()
+        extras = {
+            "sprs": ("sprs/src/csmat.rs", "#[test] fn sprs_t() { check_sprs(); }\n"),
+            "kryst": ("tests/spmv.rs", "#[test] fn kryst_t() { check_kryst(); }\n"),
+            "scikit-sparse": ("sksparse/tests/test_cholmod.py", "def test_c(): assert 1\n"),
+            "pyamg": ("pyamg/tests/test_amg.py", "def test_a(): assert 2\n"),
+        }
+        for idx, (repo, (rel, body)) in enumerate(extras.items(), start=6):
+            self.source(f"{repo}/.git/HEAD", f"{idx:x}" * 40)
+            self.source(f"{repo}/{rel}", body)
+            self.source(f"{repo}/benchmarks/test_ignore.py", "broken(")
+            self.source(f"{repo}/benches/ignore.rs", "broken(")
+
+        report = json.loads(
+            index.write_inventory(
+                self.root,
+                self.out,
+                scope="linalg",
+                extra_repos=("sprs", "kryst", "scikit-sparse", "pyamg", "sprs"),
+            )
+        )
+        for repo in extras:
+            self.assertEqual(report["linalg"][repo], dict(raw=1, unique=1, files=1))
+        self.assertEqual(report["total"], dict(raw=13, unique=12, files=13))
+
+        with self.assertRaisesRegex(ValueError, "unsupported scope"):
+            index.inventory(self.root, scope="invalid")
+        with self.assertRaisesRegex(ValueError, "unsupported extra repo"):
+            index.inventory(self.root, extra_repos=("unknown-repo",))
+
+        _, args = index.parse_args(
+            ["--root", str(self.root), "--out", str(self.out),
+             "--scope", "linalg", "--extra-repos", "sprs", "pyamg"]
+        )
+        self.assertEqual(args.scope, "linalg")
+        self.assertEqual(args.extra_repos, ["sprs", "pyamg"])
 
 
 if __name__ == "__main__":

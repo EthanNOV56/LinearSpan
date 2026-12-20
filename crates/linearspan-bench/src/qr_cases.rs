@@ -1,6 +1,6 @@
 //! Checked inputs for the owned QR factorization timings.
 use crate::data::{ls_to_faer, rel_vec_diff};
-use linearspan::{Col, ColPivQr, Mat, Par};
+use linearspan::{Col, ColPivQr, Mat, Par, UnpivotedQr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QrCase {
@@ -78,8 +78,15 @@ impl QrCase {
         }
         let gram = f.transpose() * f;
         if self == Self::Adaptive {
-            // The original-order faer timing on this same unmodified input
-            // remains a separate diagnostic. Validate its R before timing.
+            // Pair LinearSpan's UnpivotedQr directly against faer's unpivoted QR
+            // on the unmodified full-rank design. Validate both R factors before timing.
+            let uqr = UnpivotedQr::factor_with_par(a.as_ref(), par).map_err(|e| e.to_string())?;
+            if uqr.nrows() != m || uqr.ncols() != p {
+                return Err("LinearSpan UnpivotedQr shape mismatch".into());
+            }
+            let uqr_r = ls_to_faer(uqr.r_factor());
+            check_factor(&gram, uqr_r.as_ref(), &identity, m, rank)
+                .map_err(|e| format!("LinearSpan unpivoted {e}"))?;
             check_factor(&gram, f.qr().thin_R(), &identity, m, rank)
                 .map_err(|e| format!("faer original order {e}"))?;
         }

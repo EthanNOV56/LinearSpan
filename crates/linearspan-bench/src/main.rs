@@ -23,8 +23,10 @@ mod ordering;
 mod qr_cases;
 mod scipy;
 mod sparse_bench;
+mod sweeps;
 mod timing;
 mod timing_checks;
+mod v014_bench;
 
 use std::env;
 use std::process::ExitCode;
@@ -76,7 +78,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --sweeps[-tsv|-smoke] | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -89,6 +91,10 @@ fn print_usage() {
     println!("  --bench             : Full timings with faer, AMD and native references");
     println!(
         "  --bench-tsv / --bench-small-tsv : Paired timings, reference versions and raw samples"
+    );
+    println!("  --bench-v014[-tsv]  : Regime 5 extended v0.1.4 BLAS/dense/sparse benchmarks");
+    println!(
+        "  --sweeps[-tsv|-smoke] : Tiny/boundary, all-8 layout, rectangular & 3D Poisson sweeps (GFLOP/s)"
     );
     println!("  --all               : Run --oracles followed by --bench");
 }
@@ -116,6 +122,11 @@ fn main() -> ExitCode {
                 | "--bench-tsv"
                 | "--bench-small"
                 | "--bench-small-tsv"
+                | "--bench-v014"
+                | "--bench-v014-tsv"
+                | "--sweeps"
+                | "--sweeps-tsv"
+                | "--sweeps-smoke"
                 | "--ecosystem-worker"
                 | "--all"
         )
@@ -139,6 +150,11 @@ fn main() -> ExitCode {
             bench::run_suite(true, mode.ends_with("-tsv")).map(|()| true)
         }
         "--bench" | "--bench-tsv" => bench::run_suite(false, mode.ends_with("-tsv")).map(|()| true),
+        "--bench-v014" | "--bench-v014-tsv" => {
+            bench::run_v014(mode.ends_with("-tsv")).map(|()| true)
+        }
+        "--sweeps" | "--sweeps-tsv" => sweeps::run(mode.ends_with("-tsv"), false).map(|()| true),
+        "--sweeps-smoke" => sweeps::run(false, true).map(|()| true),
         "--all" => match run_oracles() {
             Ok(true) => bench::run_suite(false, false).map(|()| true),
             Ok(false) => Ok(false),

@@ -437,7 +437,7 @@ def main():
     suites = parser.add_mutually_exclusive_group()
     for name, help_text in (("scipy", "SciPy solver drivers"),
                             ("ndarray-linalg", "ndarray-linalg with system OpenBLAS"),
-                            ("eigen", "Eigen and CHOLMOD, single thread")):
+                            ("eigen", "Eigen (1T/4T with OpenMP) and CHOLMOD")):
         suites.add_argument("--" + name, action="store_const", const=name, dest="suite", help=help_text)
     parser.set_defaults(suite="ecosystem")
     parser.add_argument("--python-worker", action="store_true", help=argparse.SUPPRESS)

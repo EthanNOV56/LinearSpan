@@ -416,6 +416,313 @@ def analytic():
         yield f"Mixed exponents {label}", 0, metrics
 
 
+def v014_scipy():
+    # 1. UnpivotedQr: tall, square, wide, and rank-deficient.
+    for label, m, n, rank_def in (
+        ("tall", 48, 20, False),
+        ("square", 32, 32, False),
+        ("wide", 18, 30, False),
+        ("rank_def", 30, 12, True),
+    ):
+        k = min(m, n)
+        s0 = k // 2
+        a = read(m, n)
+        rhs = read(m, 5)
+        r = read(k, n)
+        q_full = read(m, m)
+        q_slice = read(m, m - s0)
+        q_rhs = read(m, 5)
+        qt_rhs = read(m, 5)
+        q_ref, r_ref = la.qr(a, mode="economic", pivoting=False)
+        metrics = dict(
+            reconstruction=relative(q_full[:, :k] @ r, a),
+            lower_zero=la.norm(np.tril(r, -1), "fro") / max(la.norm(a, "fro"), 1.0),
+            orthogonality=relative(q_full.T @ q_full, np.eye(m)),
+            q_slice=relative(q_slice, q_full[:, s0:m]),
+            apply_q=relative(q_rhs, q_full @ rhs),
+            apply_qt=relative(qt_rhs, q_full.T @ rhs),
+            r_svals=relative(la.svdvals(r), la.svdvals(r_ref)),
+        )
+        if not rank_def:
+            metrics["r_diag"] = relative(np.abs(np.diag(r)), np.abs(np.diag(r_ref)))
+            if m >= n:
+                metrics["projector"] = relative(
+                    q_full[:, :k] @ q_full[:, :k].T, q_ref @ q_ref.T
+                )
+        yield f"UnpivotedQr {label}", 1e-12, metrics
+
+    # 2. Packed lower Cholesky + triangular solves.
+    for n in (1, 2, 17, 64):
+        a = read(n, n).reshape(n, n)
+        b = read(n)
+        packed = read(n * (n + 1) // 2)
+        y = read(n)
+        x = read(n)
+        l_ref = la.cholesky(a, lower=True)
+        packed_ref = l_ref[np.tril_indices(n)]
+        y_ref = la.solve_triangular(l_ref, b, lower=True)
+        x_ref = la.solve_triangular(l_ref, y_ref, lower=True, trans="T")
+        yield f"PackedCholesky {n}", 1e-12, dict(
+            factor=relative(packed, packed_ref),
+            trsv=relative(y, y_ref),
+            trsv_t=relative(x, x_ref),
+        )
+
+    # 3. Symmetric Toeplitz Levinson & Durbin.
+    for label, n, tol in (("well", 32, 1e-12), ("ill", 24, 1e-8)):
+        first_col = read(n)
+        rhs = read(n)
+        x = read(n)
+        x_into = read(n)
+        y_durbin = read(n - 1)
+        refl = read(n - 1)
+        schur_res = read(1)[0]
+        t_mat = la.toeplitz(first_col)
+        x_ref = la.solve_toeplitz(first_col, rhs)
+        durbin_ref = la.solve_toeplitz(first_col[:-1], first_col[1:])
+        e_ref = float(first_col[0] - np.dot(first_col[1:], durbin_ref))
+        e_prod = float(first_col[0] * np.prod(1.0 - refl**2))
+        yield f"Toeplitz {label}", tol, dict(
+            solve=relative(x, x_ref),
+            solve_into=relative(x_into, x_ref),
+            residual=relative(t_mat @ x, rhs),
+            durbin=relative(y_durbin, durbin_ref),
+            schur_res=relative(schur_res, e_ref),
+            schur_prod=relative(schur_res, e_prod),
+            refl_bound=float(np.max(np.abs(refl)) >= 1.0),
+        )
+
+    # 4. LowRankPlusDiag (vector diagonal and negative-alpha scalar diagonal).
+    for label, k, n in (("diag", 8, 36), ("scalar_neg", 6, 24)):
+        alpha = read(1)[0]
+        b = read(k, n)
+        d = read(n)
+        v = read(n)
+        mv = read(n)
+        qf = read(1)[0]
+        dense_op = alpha * (b.T @ b) + np.diag(d)
+        mv_ref = dense_op @ v
+        qf_ref = float(v @ mv_ref)
+        yield f"LowRankPlusDiag {label}", 1e-12, dict(
+            matvec=relative(mv, mv_ref),
+            quad_form=relative(qf, qf_ref),
+        )
+
+    # 5. Blocked lower TRMM (left, t_right, lower; _into and _in_place).
+    m, n = 72, 28
+    l1 = read(m, m)
+    l2 = read(m, m)
+    z_left = read(m, n)
+    z_right = read(n, m)
+    out_left, ip_left = read(m, n), read(m, n)
+    out_right, ip_right = read(n, m), read(n, m)
+    out_ll, ip_ll = read(m, m), read(m, m)
+    ref_left = la.blas.dtrmm(1.0, l1, z_left, side=0, lower=1, trans_a=0)
+    ref_right = la.blas.dtrmm(1.0, l1, z_right, side=1, lower=1, trans_a=1)
+    ref_ll = la.blas.dtrmm(1.0, l1, l2, side=0, lower=1, trans_a=0)
+    yield "TRMM lower 72x28", 1e-13, dict(
+        left_into=relative(out_left, ref_left),
+        left_ip=relative(ip_left, ref_left),
+        t_right_into=relative(out_right, ref_right),
+        t_right_ip=relative(ip_right, ref_right),
+        ll_into=relative(out_ll, ref_ll),
+        ll_ip=relative(ip_ll, ref_ll),
+        upper_zero_into=float(np.max(np.abs(np.triu(out_ll, 1)))),
+        upper_zero_ip=float(np.max(np.abs(np.triu(ip_ll, 1)))),
+    )
+
+    # 6. Cholesky::row_quad_form_inv_into.
+    m, n = 200, 32
+    m_spd = read(n, n)
+    x = read(m, n)
+    diag = read(m)
+    m_inv = la.cho_solve(la.cho_factor(m_spd), np.eye(n))
+    ref = np.einsum("ij,jk,ik->i", x, m_inv, x)
+    yield "Cholesky row_quad 200x32", 1e-12, dict(quad_form=relative(diag, ref))
+
+    # 7. Matrix-free solve_spd_cg_op[_unpreconditioned]_into.
+    n = 100
+    a = csc_matrix(read(n * n).reshape(n, n))
+    rhs = read(n)
+    ref = spsolve(a, rhs)
+    for label in ("precond", "unprecond"):
+        x_cg = read(n)
+        yield f"CG-Op {label} 100", 1e-10, dict(
+            solve=relative(x_cg, ref),
+            residual=relative(a @ x_cg, rhs),
+        )
+
+    # 8. SymEig::nearest_psd_with_rel_floor.
+    n = 32
+    for label in ("indef", "spd_floor", "spd_fast"):
+        a = read(n, n)
+        abs_floor, rel_floor = read(2).tolist()
+        proj = read(n, n)
+        w, q = la.eigh(a)
+        tau = max(abs_floor, rel_floor * max(float(w[-1]), 0.0))
+        w_clamped = np.maximum(w, tau)
+        ref = (q * w_clamped) @ q.T
+        yield f"nearest_psd {label}", 1e-12, dict(
+            proj=relative(proj, ref),
+            eigs=relative(la.eigvalsh(proj), w_clamped),
+            bitwise_symmetry=float(not np.array_equal(proj.view("u8"), proj.T.view("u8"))),
+        )
+
+    # 9. WeightedMgsBasis::build_full_rank.
+    m, k = 48, 12
+    for label in ("moderate", "pow2"):
+        x = read(m, k)
+        w = read(m)
+        y = read(m)
+        q = read(m, k)
+        resid = read(m)
+        sw = np.sqrt(w)
+        sw_q = sw[:, None] * q
+        q_ref, _ = la.qr(sw[:, None] * x, mode="economic")
+        sw_y = sw * y
+        sw_resid_ref = sw_y - q_ref @ (q_ref.T @ sw_y)
+        yield f"WeightedMgs {label}", 1e-12, dict(
+            orthonormality=relative(sw_q.T @ sw_q, np.eye(k)),
+            projector=relative(sw_q @ sw_q.T, q_ref @ q_ref.T),
+            residual=relative(sw * resid, sw_resid_ref),
+            orth_resid=la.norm(sw_q.T @ (sw * resid)) / la.norm(sw_y),
+        )
+
+    # 10. ColPivQr OLS inference helpers (full-rank and rank-deficient).
+    m, p, nc = 48, 12, 4
+    x = read(m, p)
+    left = read(p)
+    right = read(p)
+    contrasts = read(p, nc)
+    xtx_pinv = read(p, p)
+    hat = read(m)
+    bilin = read(1)[0]
+    contrast = read(m)
+    contrasts_out = read(m, nc)
+    q_ref, r_ref = la.qr(x, mode="economic")
+    r_inv = la.solve_triangular(r_ref, np.eye(p), lower=False)
+    xtx_inv_ref = r_inv @ r_inv.T
+    hat_ref = np.sum(q_ref**2, axis=1)
+    yield "ColPivQr OLS full", 1e-12, dict(
+        xtx_pinv=relative(xtx_pinv, xtx_inv_ref),
+        bitwise_symmetry=float(
+            not np.array_equal(xtx_pinv.view("u8"), xtx_pinv.T.view("u8"))
+        ),
+        hat=relative(hat, hat_ref),
+        hat_bounds=float(np.any(hat < -1e-12) or np.any(hat > 1.0 + 1e-12)),
+        bilinear=relative(bilin, float(left @ (xtx_inv_ref @ right))),
+        contrast=relative(contrast, x @ (xtx_inv_ref @ left)),
+        contrasts=relative(contrasts_out, x @ (xtx_inv_ref @ contrasts)),
+    )
+
+    m, p = 40, 10
+    x_rd = read(m, p)
+    xtx_pinv_rd = read(p, p)
+    hat_rd = read(m)
+    u_ref, _, _ = la.svd(x_rd, full_matrices=False)
+    u_r = u_ref[:, :8]
+    hat_rd_ref = np.sum(u_r**2, axis=1)
+    gram = x_rd.T @ x_rd
+    yield "ColPivQr OLS rank_def", 1e-12, dict(
+        g1=relative(gram @ xtx_pinv_rd @ gram, gram),
+        g2=relative(xtx_pinv_rd @ gram @ xtx_pinv_rd, xtx_pinv_rd),
+        projector=relative(x_rd @ xtx_pinv_rd @ x_rd.T, u_r @ u_r.T),
+        hat=relative(hat_rd, hat_rd_ref),
+        hat_bounds=float(np.any(hat_rd < -1e-12) or np.any(hat_rd > 1.0 + 1e-12)),
+        bitwise_symmetry=float(
+            not np.array_equal(xtx_pinv_rd.view("u8"), xtx_pinv_rd.T.view("u8"))
+        ),
+    )
+
+
+def exact_solve(a, b):
+    """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""
+    n = len(b)
+    if len(a) != n or any(len(row) != n for row in a):
+        raise ValueError("exact_solve requires a square matrix matching b")
+    work = [[Fraction(v) for v in row] + [Fraction(bi)] for row, bi in zip(a, b, strict=True)]
+    for i in range(n):
+        pivot_row = max(range(i, n), key=lambda r: abs(work[r][i]))
+        pivot = work[pivot_row][i]
+        if pivot == 0:
+            raise ArithmeticError(f"singular matrix in exact_solve at column {i}")
+        if pivot_row != i:
+            work[i], work[pivot_row] = work[pivot_row], work[i]
+        row_i = [v / pivot for v in work[i]]
+        work[i] = row_i
+        for j in range(n):
+            if j != i and work[j][i] != 0:
+                factor = work[j][i]
+                work[j] = [v - factor * u for v, u in zip(work[j], row_i, strict=True)]
+    x = [row[-1] for row in work]
+    for i in range(n):
+        lhs = sum(Fraction(a[i][j]) * x[j] for j in range(n))
+        if lhs != Fraction(b[i]):
+            raise ArithmeticError(f"nonzero exact residual at row {i}")
+    return x
+
+
+def fraction_rel_error(actual, expected):
+    """Max coordinatewise relative error against exact Fraction values."""
+    worst = 0.0
+    for got, want in zip(actual, expected, strict=True):
+        diff = abs(Fraction(got) - want)
+        if want == 0:
+            err = float(diff)
+        else:
+            err = float(diff / abs(want))
+        worst = max(worst, err)
+    return worst
+
+
+def v014_exact():
+    # 11. Compensated dot and compensated GEMV / GEMV_T vs exact Fraction arithmetic.
+    for label, length in (("k60", 8), ("k80", 6)):
+        a = read(length).tolist()
+        b = read(length).tolist()
+        got = read(1).tolist()
+        exact = [sum(Fraction(u) * Fraction(v) for u, v in zip(a, b, strict=True))]
+        yield f"compensated_dot {label}", 1e-14, dict(
+            exact_rel=fraction_rel_error(got, exact),
+        )
+
+    alpha, beta = map(Fraction, read(2).tolist())
+    a = read(4, 6).tolist()
+    x = read(6).tolist()
+    y_init = read(4).tolist()
+    y_gemv = read(4).tolist()
+    a_t = read(6, 4).tolist()
+    y_gemv_t = read(4).tolist()
+    exact_gemv = [
+        beta * Fraction(yi)
+        + alpha * sum(Fraction(aij) * Fraction(xj) for aij, xj in zip(row, x, strict=True))
+        for row, yi in zip(a, y_init, strict=True)
+    ]
+    exact_gemv_t = [
+        beta * Fraction(y_init[j])
+        + alpha * sum(Fraction(a_t[i][j]) * Fraction(x[i]) for i in range(6))
+        for j in range(4)
+    ]
+    yield "compensated_gemv", 1e-14, dict(
+        gemv=fraction_rel_error(y_gemv, exact_gemv),
+        gemv_t=fraction_rel_error(y_gemv_t, exact_gemv_t),
+    )
+
+    # 12. Cholesky & EquilibratedCholesky solve_refined_into vs exact Fraction solve.
+    for label in ("Cholesky H10", "EquilChol H10"):
+        a = read(10, 10).tolist()
+        b = read(10).tolist()
+        x_unref = read(10).tolist()
+        x_ref = read(10).tolist()
+        x_exact = exact_solve(a, b)
+        unref_err = fraction_rel_error(x_unref, x_exact)
+        ref_err = fraction_rel_error(x_ref, x_exact)
+        yield f"refine {label}", 1e-12, dict(
+            refined=ref_err,
+            improved=float(ref_err > unref_err),
+        )
+
+
 def report(*suites):
     passed = total = 0
     for suite in suites:
@@ -432,10 +739,10 @@ def main():
     np.seterr(over="raise", invalid="raise", divide="raise")
     print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
     print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Errors (relative unless marked _abs)")
-    passed, total = report(dense, spectra, matrix_equations, structured)
+    passed, total = report(dense, spectra, matrix_equations, structured, v014_scipy)
     nist()
     print("=== Analytic and rational checks ===")
-    exact_passed, exact_total = report(analytic)
+    exact_passed, exact_total = report(analytic, v014_exact)
     if sys.stdin.buffer.read(1):
         raise ValueError("unexpected trailing fixture data")
     print(f"NumPy/SciPy passed {passed}/{total}")

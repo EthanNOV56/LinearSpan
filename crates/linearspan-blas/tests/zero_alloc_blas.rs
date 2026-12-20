@@ -15,16 +15,18 @@ use linearspan_blas::{
     argmax_abs, build_block_householder_t, compensated_dot, compensated_gemv_into,
     compensated_gemv_t_into, frobenius_inner, gemm_into, gemv_into, gemv_t_into, ger_into,
     givens_rotation, gram_xtwx_into, gram_xtx_into, hadamard_mul_into, householder_reflector,
-    l1d_tile_row_stride, mat_add_into, mat_axpy_in_place, mirror_lower_to_upper_in_place,
-    quad_form, scale_into, symmetrize_in_place, symv_into, syr_into, syr2_into, syrk_into,
-    syrk_plus_diag_into, trace, transpose_tile_col_to_row, transpose_tile_col_to_row_widening,
-    trmm_lower_left_in_place, trmm_lower_left_into, trmm_lower_lower_in_place,
-    trmm_lower_lower_into, trmm_lower_t_right_in_place, trmm_lower_t_right_into,
-    trmm_workspace_bytes, trmv_lower_in_place, trmv_lower_t_in_place, trsm_lower_left_in_place,
-    trsm_lower_t_left_in_place, trsm_lower_t_right_in_place, trsm_unit_lower_left_in_place,
-    trsm_upper_left_in_place, trsm_upper_right_in_place, trsm_upper_t_left_in_place,
-    trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
-    trsv_upper_t_in_place, vec_add_in_place, vec_sub_into, weighted_dot, xpby,
+    l1d_tile_row_stride, mat_add_into, mat_axpy_in_place, mat_scal_in_place, mat_sub_into,
+    mirror_lower_to_upper_in_place, mirror_upper_to_lower_in_place, quad_form, scale_into,
+    symmetrize_in_place, symv_into, syr_into, syr2_into, syrk_into, syrk_plus_diag_into, trace,
+    transpose_tile_col_to_row, transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
+    transpose_tile_row_to_col_widening, trmm_lower_left_in_place, trmm_lower_left_into,
+    trmm_lower_lower_in_place, trmm_lower_lower_into, trmm_lower_t_right_in_place,
+    trmm_lower_t_right_into, trmm_workspace_bytes, trmv_lower_in_place, trmv_lower_t_in_place,
+    trsm_lower_left_in_place, trsm_lower_t_left_in_place, trsm_lower_t_right_in_place,
+    trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsm_upper_right_in_place,
+    trsm_upper_t_left_in_place, trsv_lower_in_place, trsv_lower_t_in_place,
+    trsv_unit_lower_in_place, trsv_upper_in_place, trsv_upper_t_in_place, vec_add_in_place,
+    vec_add_into, vec_sub_in_place, vec_sub_into, weighted_dot, xpby,
 };
 use linearspan_core::{Mat, MatMut, Par, Workspace};
 
@@ -180,6 +182,10 @@ fn main() {
     let stride = l1d_tile_row_stride(8);
     let mut tile_f32 = vec![0.0_f32; 16 * stride];
     let mut tile_f64 = vec![0.0_f64; 16 * stride];
+    let src_rm_f32 = Mat::<f32>::from_fn_row_major(8, 16, |i, j| (i * 16 + j) as f32);
+    let col_stride = l1d_tile_row_stride(8);
+    let mut col_tile_f32 = vec![0.0_f32; 16 * col_stride];
+    let mut col_tile_f64 = vec![0.0_f64; 16 * col_stride];
 
     let mut ws = Workspace::new();
 
@@ -329,6 +335,14 @@ fn main() {
         transpose_tile_col_to_row(src_f32.as_ref(), dst32).unwrap();
         let dst64 = MatMut::from_strided_slice_mut(&mut tile_f64, 16, 8, stride, 1).unwrap();
         transpose_tile_col_to_row_widening(src_f32.as_ref(), dst64).unwrap();
+        let dst_col32 =
+            MatMut::from_strided_slice_mut(&mut col_tile_f32, 8, 16, 1, col_stride).unwrap();
+        transpose_tile_row_to_col(src_rm_f32.as_ref(), dst_col32).unwrap();
+        let dst_col64 =
+            MatMut::from_strided_slice_mut(&mut col_tile_f64, 8, 16, 1, col_stride).unwrap();
+        transpose_tile_row_to_col_widening(src_rm_f32.as_ref(), dst_col64).unwrap();
+        assert_eq!(col_tile_f32[col_stride + 1], 17.0_f32);
+        assert_eq!(col_tile_f64[col_stride + 1], 17.0_f64);
 
         // Keep RHS magnitudes bounded across repeated inverse solves.
         rhs_left_cm.as_mut().fill(0.25);
@@ -659,6 +673,8 @@ fn main() {
         for _ in 0..ITERS {
             vacc.copy_from_slice(&vx);
             vec_add_in_place(&mut vacc, &vy).unwrap();
+            vec_sub_in_place(&mut vacc, &vy).unwrap();
+            vec_add_into(&mut vdst, &vx, &vy).unwrap();
             vec_sub_into(&mut vdst, &vx, &vy).unwrap();
             scale_into(&mut vdst, 0.5, &vx).unwrap();
             hadamard_mul_into(&mut vdst, &vx, &vy).unwrap();
@@ -669,9 +685,14 @@ fn main() {
             assert!(wd.is_finite() && wd_c == 1.0);
 
             mat_add_into(mdst.as_mut(), ma.as_ref(), mb.as_ref()).unwrap();
+            mat_sub_into(mdst.as_mut(), ma.as_ref(), mb.as_ref()).unwrap();
+            mat_scal_in_place(0.5, mdst.as_mut()).unwrap();
             mat_axpy_in_place(0.5, ma.as_ref(), mdst.as_mut()).unwrap();
             msym[(0, nm - 1)] = f64::NAN;
             mirror_lower_to_upper_in_place(msym.as_mut()).unwrap();
+            msym[(nm - 1, 0)] = f64::NAN;
+            mirror_upper_to_lower_in_place(msym.as_mut()).unwrap();
+            assert_eq!(msym[(nm - 1, 0)].to_bits(), msym[(0, nm - 1)].to_bits());
             let fi = frobenius_inner(ma.as_ref(), mb.as_ref()).unwrap();
             let fi_c = frobenius_inner(f_cancel_a.as_ref(), f_cancel_b.as_ref()).unwrap();
             assert!(fi.is_finite() && fi_c == 3.0);

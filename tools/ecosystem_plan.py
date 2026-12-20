@@ -5,8 +5,12 @@ from dataclasses import dataclass, replace
 BLAS = ("dot", "gemv", "gemm", "gram", "weighted", "syrk_diag")
 SOLVERS = ("cholesky", "solve", "lstsq", "eigh", "svd")
 # Freeze the seeds of the original random designs when adding new operations.
-SEED_ORDER = BLAS + SOLVERS + ("norm", "cholrhs", "cholinverse",
-                                 "hp", "hpreuse", "griddirect", "gridcg", "lyapunov")
+SEED_ORDER = BLAS + SOLVERS + (
+    "norm", "cholrhs", "cholinverse",
+    "hp", "hpreuse", "griddirect", "gridcg", "lyapunov",
+    "gensymeig", "schur", "toeplitz", "durbin", "sylvester",
+    "nearest_psd", "sqrt_psd", "spmv_csr", "spmm_csr", "gridcg_op",
+)
 BLAS += ("norm",)
 PREPARED = ("cholrhs", "cholinverse")
 PITCHED = ("skiprows", "skipcols")
@@ -53,8 +57,28 @@ class Case:
         if self.op in ("griddirect", "gridcg"):
             method = "direct SPD" if self.op == "griddirect" else "Jacobi-CG"
             return f"Grid {self.rows}x{self.rows} {method} (owned)"
+        if self.op == "gridcg_op":
+            return f"Grid {self.rows}x{self.rows} matrix-free Jacobi-CG (reuse)"
+        if self.op == "spmv_csr":
+            return f"Grid {self.rows}x{self.rows} spmv_csr (reuse)"
+        if self.op == "spmm_csr":
+            return f"Grid {self.rows}x{self.rows} spmm_csr K={self.cols} (reuse)"
         if self.op == "lyapunov":
             return f"Discrete Lyapunov nilpotent n={self.rows} F (owned)"
+        if self.op == "sylvester":
+            return f"Discrete Sylvester n={self.rows} F (owned)"
+        if self.op == "gensymeig":
+            return f"GenSymEig {self.rows}x{self.cols} F (owned)"
+        if self.op == "schur":
+            return f"RealSchur {self.rows}x{self.cols} F (owned)"
+        if self.op == "toeplitz":
+            return f"Symmetric Toeplitz solve n={self.rows} (reuse)"
+        if self.op == "durbin":
+            return f"Durbin Toeplitz n={self.rows} (reuse)"
+        if self.op == "nearest_psd":
+            return f"SymEig nearest_psd {self.rows}x{self.cols} F (owned)"
+        if self.op == "sqrt_psd":
+            return f"SymEig sqrt_psd {self.rows}x{self.cols} F (owned)"
         order = "C" if self.op in ("gemv", "syrk_diag") else "F"
         if self.op == "dot":
             return f"Dot n={self.rows}"
@@ -71,7 +95,11 @@ class Case:
     @property
     def seed(self):
         # Thread budgets and libraries change independently of the data.
-        op = {"hpreuse": "hp", "gridcg": "griddirect"}.get(self.op, self.op)
+        op = {
+            "hpreuse": "hp",
+            "gridcg": "griddirect",
+            "gridcg_op": "griddirect",
+        }.get(self.op, self.op)
         return 31_000_000 * (1 + SEED_ORDER.index(op)) + 4096 * self.rows + self.cols
 
     @property
@@ -151,7 +179,25 @@ def scipy_cases(threads):
         yield Case("hpreuse", 100_000, 3, 1, 1, 8, drivers=("scipy-pbtrs",))
         yield Case("griddirect", 50, 1, 1, 1, 8, drivers=("scipy-SuperLU",))
         yield Case("gridcg", 50, 1, 1, 1, 8, drivers=("scipy-cg",))
+        yield Case("gridcg_op", 50, 1, 1, 1, 8, drivers=("scipy-cg",))
         yield Case("lyapunov", 32, 32, 1, 4, 8, drivers=("scipy-bilinear",))
+        for n, inner, samples in ((32, 4, 8), (64, 2, 6)):
+            yield Case("sylvester", n, n, 1, inner, samples, drivers=("scipy-sylvester",))
+        for n, samples in ((128, 6), (256, 4)):
+            yield Case("gensymeig", n, n, 1, 1, samples, drivers=("scipy-eigh-gen",))
+        for n, samples in ((64, 6), (256, 4)):
+            yield Case("schur", n, n, 1, 1, samples, drivers=("scipy-schur",))
+            yield Case("nearest_psd", n, n, 1, 1, samples, drivers=("scipy-eigh-psd",))
+            yield Case("sqrt_psd", n, n, 1, 1, samples, drivers=("scipy-eigh-sqrt",))
+        for n, inner, samples in ((100, 8, 8), (300, 2, 6), (1000, 1, 4)):
+            yield Case("toeplitz", n, 1, 1, inner, samples, drivers=("scipy-toeplitz",))
+            yield Case("durbin", n, 1, 1, inner, samples, drivers=("scipy-toeplitz-durbin",))
+        for side, inner_mv, samples_mv, inner_mm, samples_mm in (
+            (50, 64, 10, 16, 8),
+            (100, 16, 8, 4, 6),
+        ):
+            yield Case("spmv_csr", side, 1, 1, inner_mv, samples_mv, drivers=("scipy-spmv",))
+            yield Case("spmm_csr", side, 16, 1, inner_mm, samples_mm, drivers=("scipy-spmm",))
 
 
 def solver_cases(threads, engine):
@@ -167,10 +213,18 @@ def ndarray_linalg_cases(threads):
 
 
 def eigen_cases(threads):
+    yield from solver_cases(threads, "eigen")
+    for case in cases(threads):
+        if (case.op == "gemm" and case.rows in (128, 512)) or (
+            case.op == "gram" and not case.variant
+        ) or case.op == "syrk_diag":
+            yield replace(case, drivers=("eigen",))
     if threads == 1:
-        yield from solver_cases(threads, "eigen")
-        grid = next(c for c in scipy_cases(1) if c.op == "griddirect")
-        yield replace(grid, drivers=("eigen", "cholmod"))
+        for case in scipy_cases(1):
+            if case.op == "griddirect":
+                yield replace(case, drivers=("eigen", "cholmod"))
+            elif case.op in ("gridcg", "gensymeig", "schur"):
+                yield replace(case, drivers=("eigen",))
 
 
 SCHEDULES = {"ecosystem": cases, "scipy": scipy_cases,

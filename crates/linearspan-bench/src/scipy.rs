@@ -7,9 +7,13 @@ use linearspan::dense::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
 };
 use linearspan::{
-    BandedCholesky, Cholesky, ColPivQr, Complex64, GenSymEig, Lu, Mat, MatRef, Par, RealSchur,
-    SparseCholesky, SymEig, ThinSvd, Workspace, banded_spd_trace_ainv_b, blas, real_eigenvalues,
-    solve_spd_cg_into,
+    BandedCholesky, Cholesky, Col, ColPivQr, Complex64, EquilibratedCholesky, GenSymEig,
+    LowRankPlusDiag, Lu, Mat, MatRef, Par, RealSchur, SparseCholesky, SymEig, ThinSvd, UnpivotedQr,
+    WeightedMgsBasis, Workspace, banded_spd_trace_ainv_b, blas, cholesky_packed_lower_in_place,
+    durbin_toeplitz_into, packed_lower_len, real_eigenvalues, solve_spd_cg_into,
+    solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into, solve_symmetric_toeplitz,
+    solve_symmetric_toeplitz_into, spmv_csc_into, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place,
 };
 
 use crate::data::{
@@ -379,6 +383,453 @@ impl Fixtures {
         self.vector(&x);
         Ok(())
     }
+
+    fn v014_scipy(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let mut ws = Workspace::new();
+
+        // 1. UnpivotedQr: tall, square, wide, and rank-deficient.
+        for (idx, (m, n, rank_def)) in [
+            (48_usize, 20_usize, false),
+            (32, 32, false),
+            (18, 30, false),
+            (30, 12, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut a = gen_dense(m, n, 1001 + idx as u64);
+            if rank_def {
+                for i in 0..m {
+                    a[(i, 10)] = a[(i, 0)] + 2.0 * a[(i, 1)];
+                    a[(i, 11)] = -0.5 * a[(i, 3)];
+                }
+            }
+            let rhs = gen_dense(m, 5, 1011 + idx as u64);
+            let qr = UnpivotedQr::factor(a.as_ref())?;
+            let k = m.min(n);
+            let s0 = k / 2;
+            let q_full = qr.q_cols(0..m)?;
+            let q_slice = qr.q_cols(s0..m)?;
+            let mut q_rhs = rhs.clone();
+            qr.apply_q_left_in_place(q_rhs.as_mut(), &mut ws)?;
+            let mut qt_rhs = rhs.clone();
+            qr.apply_q_transpose_left_in_place(qt_rhs.as_mut(), &mut ws)?;
+
+            self.matrix(a.as_ref());
+            self.matrix(rhs.as_ref());
+            self.matrix(qr.r_factor());
+            self.matrix(q_full.as_ref());
+            self.matrix(q_slice.as_ref());
+            self.matrix(q_rhs.as_ref());
+            self.matrix(qt_rhs.as_ref());
+        }
+
+        // 2. Packed lower Cholesky + triangular solves across tail and blocked sizes.
+        for n in [1_usize, 2, 17, 64] {
+            let a = gen_spd(n, 1100 + n as u64);
+            let b = gen_col(n, 1200 + n as u64);
+            let mut packed = Vec::with_capacity(packed_lower_len(n)?);
+            for i in 0..n {
+                for j in 0..=i {
+                    packed.push(a[(i, j)]);
+                }
+            }
+            cholesky_packed_lower_in_place(n, &mut packed)?;
+            let mut y = b.as_slice().to_vec();
+            trsv_packed_lower_in_place(n, &packed, &mut y)?;
+            let mut x = y.clone();
+            trsv_packed_lower_t_in_place(n, &packed, &mut x)?;
+
+            self.matrix(a.as_ref());
+            self.vector(b.as_slice());
+            self.vector(&packed);
+            self.vector(&y);
+            self.vector(&x);
+        }
+
+        // 3. Symmetric Toeplitz Levinson & Durbin (well-conditioned + ill-conditioned).
+        let well_col: Vec<f64> = (0..32).map(|k| 0.7_f64.powi(k)).collect();
+        let ill_col: Vec<f64> = (0..24)
+            .map(|k| (-0.08 * (k as f64).powi(2)).exp() + if k == 0 { 1e-7 } else { 0.0 })
+            .collect();
+        for (idx, first_col) in [&well_col, &ill_col].into_iter().enumerate() {
+            let n = first_col.len();
+            let rhs = gen_col(n, 1301 + idx as u64);
+            let x = solve_symmetric_toeplitz(first_col, rhs.as_slice())?;
+            let mut x_into = vec![0.0; n];
+            solve_symmetric_toeplitz_into(first_col, rhs.as_slice(), &mut x_into, &mut ws)?;
+            let mut y_durbin = vec![0.0; n - 1];
+            let mut refl = vec![0.0; n - 1];
+            let schur_res =
+                durbin_toeplitz_into(first_col, &mut y_durbin, Some(&mut refl), &mut ws)?;
+
+            self.vector(first_col);
+            self.vector(rhs.as_slice());
+            self.vector(x.as_slice());
+            self.vector(&x_into);
+            self.vector(&y_durbin);
+            self.vector(&refl);
+            self.vector(&[schur_res]);
+        }
+
+        // 4. LowRankPlusDiag (vector diagonal and negative-alpha scalar diagonal).
+        {
+            let (k, n) = (8_usize, 36_usize);
+            let alpha = 1.75_f64;
+            let b = gen_dense(k, n, 1401);
+            let d: Vec<f64> = (0..n).map(|i| 1.5 + 0.1 * i as f64).collect();
+            let v = gen_col(n, 1402);
+            let op = LowRankPlusDiag::with_diag(alpha, b.as_ref(), &d)?;
+            let mv = op.matvec(v.as_slice())?;
+            let qf = op.quad_form(v.as_slice())?;
+            self.vector(&[alpha]);
+            self.matrix(b.as_ref());
+            self.vector(&d);
+            self.vector(v.as_slice());
+            self.vector(mv.as_slice());
+            self.vector(&[qf]);
+        }
+        {
+            let (k, n) = (6_usize, 24_usize);
+            let alpha = -0.5_f64;
+            let scalar_d = 12.0_f64;
+            let b = gen_dense(k, n, 1403);
+            let d = vec![scalar_d; n];
+            let v = gen_col(n, 1404);
+            let op = LowRankPlusDiag::with_scalar_diag(alpha, b.as_ref(), scalar_d)?;
+            let mv = op.matvec(v.as_slice())?;
+            let qf = op.quad_form(v.as_slice())?;
+            self.vector(&[alpha]);
+            self.matrix(b.as_ref());
+            self.vector(&d);
+            self.vector(v.as_slice());
+            self.vector(mv.as_slice());
+            self.vector(&[qf]);
+        }
+
+        // 5. Blocked lower TRMM (left, t_right, lower; both _into and _in_place).
+        {
+            let (m, n) = (72_usize, 28_usize);
+            let raw1 = gen_dense(m, m, 1451);
+            let raw2 = gen_dense(m, m, 1452);
+            let l1_clean = Mat::from_fn(m, m, |i, j| match i.cmp(&j) {
+                std::cmp::Ordering::Less => 0.0,
+                std::cmp::Ordering::Equal => raw1[(i, j)] + 2.0,
+                std::cmp::Ordering::Greater => raw1[(i, j)],
+            });
+            let l2_clean = Mat::from_fn(m, m, |i, j| match i.cmp(&j) {
+                std::cmp::Ordering::Less => 0.0,
+                std::cmp::Ordering::Equal => raw2[(i, j)] + 2.0,
+                std::cmp::Ordering::Greater => raw2[(i, j)],
+            });
+            // Poison strict upper triangles passed to LinearSpan to confirm they are unread.
+            let l1_nan = Mat::from_fn(m, m, |i, j| if i < j { f64::NAN } else { l1_clean[(i, j)] });
+            let l2_nan = Mat::from_fn(m, m, |i, j| if i < j { f64::NAN } else { l2_clean[(i, j)] });
+            let z_left = gen_dense(m, n, 1453);
+            let z_right = gen_dense(n, m, 1454);
+
+            let mut out_left = Mat::zeros(m, n);
+            blas::trmm_lower_left_into(
+                out_left.as_mut(),
+                l1_nan.as_ref(),
+                z_left.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )?;
+            let mut ip_left = z_left.clone();
+            blas::trmm_lower_left_in_place(l1_nan.as_ref(), ip_left.as_mut(), Par::Seq, &mut ws)?;
+
+            let mut out_right = Mat::zeros(n, m);
+            blas::trmm_lower_t_right_into(
+                out_right.as_mut(),
+                z_right.as_ref(),
+                l1_nan.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )?;
+            let mut ip_right = z_right.clone();
+            blas::trmm_lower_t_right_in_place(
+                l1_nan.as_ref(),
+                ip_right.as_mut(),
+                Par::Seq,
+                &mut ws,
+            )?;
+
+            let mut out_ll = Mat::zeros(m, m);
+            blas::trmm_lower_lower_into(
+                out_ll.as_mut(),
+                l1_nan.as_ref(),
+                l2_nan.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )?;
+            let mut ip_ll = l2_nan.clone();
+            blas::trmm_lower_lower_in_place(l1_nan.as_ref(), ip_ll.as_mut(), Par::Seq, &mut ws)?;
+
+            self.matrix(l1_clean.as_ref());
+            self.matrix(l2_clean.as_ref());
+            self.matrix(z_left.as_ref());
+            self.matrix(z_right.as_ref());
+            self.matrix(out_left.as_ref());
+            self.matrix(ip_left.as_ref());
+            self.matrix(out_right.as_ref());
+            self.matrix(ip_right.as_ref());
+            self.matrix(out_ll.as_ref());
+            self.matrix(ip_ll.as_ref());
+        }
+
+        // 6. Cholesky::row_quad_form_inv_into across multiple row panels.
+        {
+            let (m, n) = (200_usize, 32_usize);
+            let m_spd = gen_spd(n, 1501);
+            let x = gen_dense(m, n, 1502);
+            let chol = Cholesky::factor(m_spd.as_ref())?;
+            let mut diag = vec![0.0; m];
+            chol.row_quad_form_inv_into(x.as_ref(), &mut diag, &mut ws)?;
+            self.matrix(m_spd.as_ref());
+            self.matrix(x.as_ref());
+            self.vector(&diag);
+        }
+
+        // 7. Matrix-free solve_spd_cg_op[_unpreconditioned]_into on 2D grid Laplacian.
+        {
+            let n = 100_usize;
+            let (grid, _) = build_grid_laplacian_2d(10, 0.05)?;
+            let dense = grid.to_dense_row_major()?;
+            let inv_diag: Vec<f64> = (0..n).map(|i| 1.0 / dense[i * n + i]).collect();
+            let rhs = gen_col(n, 1601);
+            let mut x_pre = vec![0.0; n];
+            let _ = solve_spd_cg_op_into(
+                n,
+                |v, out| spmv_csc_into(grid.as_view(), v, out),
+                |r, z| {
+                    for ((zi, &ri), &id) in z.iter_mut().zip(r.iter()).zip(inv_diag.iter()) {
+                        *zi = ri * id;
+                    }
+                    Ok(())
+                },
+                rhs.as_slice(),
+                &mut x_pre,
+                1e-12,
+                2000,
+                &mut ws,
+            )?;
+            let mut x_unpre = vec![0.0; n];
+            let _ = solve_spd_cg_op_unpreconditioned_into(
+                n,
+                |v, out| spmv_csc_into(grid.as_view(), v, out),
+                rhs.as_slice(),
+                &mut x_unpre,
+                1e-12,
+                2000,
+                &mut ws,
+            )?;
+            self.vector(&dense);
+            self.vector(rhs.as_slice());
+            self.vector(&x_pre);
+            self.vector(&x_unpre);
+        }
+
+        // 8. SymEig::nearest_psd_with_rel_floor (indefinite, relative-clipped SPD, fast-path SPD).
+        {
+            let indef = gen_symmetric(32, 1701);
+            let spd = gen_spd(32, 1702);
+            for (a, abs_floor, rel_floor) in [
+                (&indef, 1e-6_f64, 1e-3_f64),
+                (&spd, 1e-6_f64, 0.25_f64),
+                (&spd, 1e-6_f64, 0.0_f64),
+            ] {
+                let proj = SymEig::nearest_psd_with_rel_floor(a.as_ref(), abs_floor, rel_floor)?;
+                self.matrix(a.as_ref());
+                self.vector(&[abs_floor, rel_floor]);
+                self.matrix(proj.as_ref());
+            }
+        }
+
+        // 9. WeightedMgsBasis::build_full_rank (moderate and wide power-of-two weights).
+        {
+            let (m, k) = (48_usize, 12_usize);
+            let w_mod: Vec<f64> = (0..m).map(|i| 0.1 + (i % 7) as f64 * 0.5).collect();
+            let w_pow2: Vec<f64> = (0..m)
+                .map(|i| 2.0_f64.powi(-12 + 2 * (i % 13) as i32))
+                .collect();
+            for (idx, w) in [&w_mod, &w_pow2].into_iter().enumerate() {
+                let x = gen_dense(m, k, 1751 + idx as u64 * 2);
+                let y = gen_col(m, 1752 + idx as u64 * 2);
+                let basis = WeightedMgsBasis::build_full_rank(x.as_ref(), Some(w), 1e-12)?;
+                let resid = basis.project_residual(y.as_slice())?;
+                self.matrix(x.as_ref());
+                self.vector(w);
+                self.vector(y.as_slice());
+                self.matrix(basis.basis());
+                self.vector(resid.as_slice());
+            }
+        }
+
+        // 10. ColPivQr OLS inference helpers (full-rank and rank-deficient designs).
+        {
+            let (m, p, nc) = (48_usize, 12_usize, 4_usize);
+            let x = gen_dense(m, p, 1801);
+            let left = gen_col(p, 1802);
+            let right = gen_col(p, 1803);
+            let contrasts = gen_dense(p, nc, 1804);
+            let qr = ColPivQr::factor_equilibrated(x.as_ref())?;
+            let xtx_pinv = qr.xtx_pinv()?;
+            let hat = qr.hat_diag()?;
+            let bilin = qr.solve_xtx_inv_bilinear(left.as_slice(), right.as_slice())?;
+            let contrast = qr.solve_x_xtx_inv_contrast(left.as_slice())?;
+            let mut contrasts_out = Mat::zeros(m, nc);
+            qr.solve_x_xtx_inv_contrasts(contrasts.as_ref(), contrasts_out.as_mut())?;
+
+            self.matrix(x.as_ref());
+            self.vector(left.as_slice());
+            self.vector(right.as_slice());
+            self.matrix(contrasts.as_ref());
+            self.matrix(xtx_pinv.as_ref());
+            self.vector(&hat);
+            self.vector(&[bilin]);
+            self.vector(&contrast);
+            self.matrix(contrasts_out.as_ref());
+        }
+        {
+            let (m, p) = (40_usize, 10_usize);
+            let mut x_rd = gen_dense(m, p, 1810);
+            for i in 0..m {
+                x_rd[(i, 8)] = 2.0 * x_rd[(i, 0)] - x_rd[(i, 1)];
+                x_rd[(i, 9)] = x_rd[(i, 2)] + 0.5 * x_rd[(i, 3)];
+            }
+            let qr_rd = ColPivQr::factor_equilibrated(x_rd.as_ref())?;
+            let xtx_pinv_rd = qr_rd.xtx_pinv()?;
+            let hat_rd = qr_rd.hat_diag()?;
+            self.matrix(x_rd.as_ref());
+            self.matrix(xtx_pinv_rd.as_ref());
+            self.vector(&hat_rd);
+        }
+
+        Ok(())
+    }
+
+    fn v014_exact(&mut self) -> Result<(), String> {
+        let mut ws = Workspace::new();
+
+        // 11. Compensated dot and compensated GEMV / GEMV_T under catastrophic cancellation.
+        let a1 = [
+            2.0_f64.powi(60),
+            1.25,
+            -2.0_f64.powi(60),
+            2.0_f64.powi(58),
+            -2.0_f64.powi(58),
+            0.375,
+            2.0_f64.powi(-10),
+            -2.0_f64.powi(-12),
+        ];
+        let b1 = [1.0, 1.5, 1.0, 1.25, 1.25, -2.0, 1.0, 2.0];
+        let dot1 =
+            blas::compensated_dot(&a1, &b1).map_err(|e| format!("compensated_dot 1: {e}"))?;
+
+        let a2 = [
+            2.0_f64.powi(80),
+            1.0,
+            -2.0_f64.powi(80),
+            2.0_f64.powi(40),
+            0.25,
+            -2.0_f64.powi(40),
+        ];
+        let b2 = [1.0, 3.0, 1.0, 1.0, 4.0, 1.0];
+        let dot2 =
+            blas::compensated_dot(&a2, &b2).map_err(|e| format!("compensated_dot 2: {e}"))?;
+
+        self.vector(&a1);
+        self.vector(&b1);
+        self.vector(&[dot1]);
+        self.vector(&a2);
+        self.vector(&b2);
+        self.vector(&[dot2]);
+
+        let alpha = 1.0_f64;
+        let beta = -1.0_f64;
+        let rows = [
+            [
+                2.0_f64.powi(60),
+                1.0,
+                -2.0_f64.powi(60),
+                2.0_f64.powi(40),
+                0.5,
+                -2.0_f64.powi(40),
+            ],
+            [2.0_f64.powi(80), 0.0, 0.0, 0.0, 2.5, 0.0],
+            [
+                2.0_f64.powi(55),
+                -2.0_f64.powi(55),
+                2.0_f64.powi(-20),
+                1.0,
+                -1.0,
+                3.25,
+            ],
+            [-2.0_f64.powi(70), 2.0_f64.powi(70), 0.125, -0.25, 0.5, 1.0],
+        ];
+        let a = Mat::from_fn(4, 6, |i, j| rows[i][j]);
+        let a_t = Mat::from_fn(6, 4, |i, j| rows[j][i]);
+        let x = [1.0_f64; 6];
+        let y_init = [0.25, 2.0_f64.powi(80), 0.0, 0.375];
+        let mut y_gemv = y_init;
+        blas::compensated_gemv_into(beta, &mut y_gemv, alpha, a.as_ref(), &x)
+            .map_err(|e| format!("compensated_gemv_into: {e}"))?;
+        let mut y_gemv_t = y_init;
+        blas::compensated_gemv_t_into(beta, &mut y_gemv_t, alpha, a_t.as_ref(), &x)
+            .map_err(|e| format!("compensated_gemv_t_into: {e}"))?;
+
+        self.vector(&[alpha, beta]);
+        self.matrix(a.as_ref());
+        self.vector(&x);
+        self.vector(&y_init);
+        self.vector(&y_gemv);
+        self.matrix(a_t.as_ref());
+        self.vector(&y_gemv_t);
+
+        // 12. Cholesky & EquilibratedCholesky iterative refinement on exact-integer H_10.
+        let n = 10_usize;
+        let scale = 232_792_560.0_f64; // lcm(1..=19), exact binary64 integers
+        let a_hilb = Mat::from_fn(n, n, |i, j| scale / ((i + j + 1) as f64));
+        let x_true = [1.0, -2.0, 3.0, -1.0, 2.0, -3.0, 1.0, 0.5, -0.5, 1.0];
+        let b_hilb = Col::from_fn(n, |i| {
+            (0..n).map(|j| a_hilb[(i, j)] * x_true[j]).sum::<f64>()
+        });
+
+        let chol = Cholesky::factor(a_hilb.as_ref()).map_err(|e| format!("H10 Cholesky: {e}"))?;
+        let x_unref = chol
+            .solve(b_hilb.as_ref())
+            .map_err(|e| format!("H10 solve: {e}"))?;
+        let mut x_ref = Col::zeros(n);
+        chol.solve_refined_into(a_hilb.as_ref(), b_hilb.as_ref(), x_ref.as_mut(), &mut ws)
+            .map_err(|e| format!("H10 solve_refined_into: {e}"))?;
+
+        let exps = [-20_i32, -16, -12, -8, -4, 0, 4, 8, 12, 16];
+        let a_eq = Mat::from_fn(n, n, |i, j| {
+            a_hilb[(i, j)] * 2.0_f64.powi(exps[i] + exps[j])
+        });
+        let b_eq = Col::from_fn(n, |i| b_hilb[i] * 2.0_f64.powi(exps[i]));
+        let eq_chol = EquilibratedCholesky::factor(a_eq.as_ref())
+            .map_err(|e| format!("graded H10 EquilibratedCholesky: {e}"))?;
+        let x_eq_unref = eq_chol
+            .solve(b_eq.as_ref())
+            .map_err(|e| format!("graded H10 solve: {e}"))?;
+        let mut x_eq_ref = Col::zeros(n);
+        eq_chol
+            .solve_refined_into(a_eq.as_ref(), b_eq.as_ref(), x_eq_ref.as_mut(), &mut ws)
+            .map_err(|e| format!("graded H10 solve_refined_into: {e}"))?;
+
+        self.matrix(a_hilb.as_ref());
+        self.vector(b_hilb.as_slice());
+        self.vector(x_unref.as_slice());
+        self.vector(x_ref.as_slice());
+        self.matrix(a_eq.as_ref());
+        self.vector(b_eq.as_slice());
+        self.vector(x_eq_unref.as_slice());
+        self.vector(x_eq_ref.as_slice());
+
+        Ok(())
+    }
 }
 
 pub(crate) fn run() -> Result<bool, String> {
@@ -396,9 +847,13 @@ pub(crate) fn run() -> Result<bool, String> {
     fixtures
         .structured()
         .map_err(|e| format!("structured fixtures: {e}"))?;
+    fixtures
+        .v014_scipy()
+        .map_err(|e| format!("v0.1.4 scipy fixtures: {e}"))?;
 
     crate::nist::append_nist(&mut fixtures)?;
     fixtures.analytic()?;
+    fixtures.v014_exact()?;
 
     let mut child = Command::new("python3")
         .args(["-c", include_str!("../../../tools/scipy_oracles.py")])

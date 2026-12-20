@@ -19,7 +19,7 @@ use crate::data::{
 };
 use crate::{
     qr_cases::QrCase,
-    timing::{Timing, measure, pair},
+    timing::{Timing, pair},
     timing_checks,
 };
 use faer::dyn_stack::{MemBuffer, MemStack};
@@ -29,10 +29,10 @@ use faer::linalg::matmul::{self as faer_matmul};
 use faer::linalg::solvers::SolveLstsq;
 use faer::{Accum, Side};
 use linearspan::{
-    Cholesky, Col, ColPivQr, Lu, Mat, Par, SmallQr, SymEig, ThinSvd, Workspace, blas,
+    Cholesky, Col, ColPivQr, Lu, Mat, Par, SmallQr, SymEig, ThinSvd, UnpivotedQr, Workspace, blas,
 };
 
-fn fmt_time(ns: f64) -> String {
+pub(crate) fn fmt_time(ns: f64) -> String {
     if ns < 1_000.0 {
         format!("{ns:7.1} ns")
     } else if ns < 1_000_000.0 {
@@ -217,13 +217,29 @@ fn measure_qr(
         };
         table.row(&label, ls, other, (!kind.deficient()).then_some(flops));
         if kind == QrCase::Adaptive {
-            // The original random design has its own diagnostic. The new
-            // ordered pair uses a distinct input with a certified path.
-            let observation = measure(1, samples, 1, || {
-                black_box(f.qr());
-                Ok(())
-            })?;
-            table.faer_only(&format!("Unpivoted QR {shape}{suffix}"), observation);
+            // Pair LinearSpan UnpivotedQr directly against faer's unpivoted QR
+            // on the unmodified full-rank design.
+            let (ls_uqr, f_uqr) = pair(
+                1,
+                samples,
+                1,
+                || {
+                    let qr =
+                        UnpivotedQr::factor_with_par(a.as_ref(), par).map_err(|e| e.to_string())?;
+                    black_box(&qr);
+                    Ok(())
+                },
+                || {
+                    black_box(f.qr());
+                    Ok(())
+                },
+            )?;
+            table.row(
+                &format!("Unpivoted QR {shape}{suffix}"),
+                ls_uqr,
+                f_uqr,
+                Some(flops),
+            );
         }
     }
     Ok(())
@@ -940,5 +956,21 @@ pub(crate) fn run_suite(small_only: bool, tsv: bool) -> Result<(), String> {
     }
     bench_regime_2_tall_skinny_and_row_major(Table { regime: 2, ..table })?;
     bench_regime_3_medium_large_dense(Table { regime: 3, ..table })?;
-    crate::sparse_bench::run(Table { regime: 4, ..table })
+    crate::sparse_bench::run(Table { regime: 4, ..table })?;
+    crate::v014_bench::run(Table { regime: 5, ..table })
+}
+
+pub(crate) fn run_v014(tsv: bool) -> Result<(), String> {
+    warm_up_gemm()?;
+    let table = Table {
+        tsv_suite: tsv.then_some("v014"),
+        regime: 5,
+        threads: 1,
+    };
+    if tsv {
+        println!("{HEADER}");
+    } else {
+        println!("Reference median divided by LinearSpan median. Ratios over 1 favor LinearSpan.");
+    }
+    crate::v014_bench::run(table)
 }

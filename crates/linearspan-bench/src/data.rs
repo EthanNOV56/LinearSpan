@@ -1,7 +1,7 @@
 //! Deterministic matrix and sparse-graph generators plus `linearspan` <-> `faer` adapters.
 
 use faer::sparse::{SparseColMat, Triplet};
-use linearspan::{Col, CscMat, Mat, MatRef};
+use linearspan::{Col, CscMat, CsrMat, Mat, MatRef};
 
 /// Deterministic SplitMix64 PRNG (zero external dependencies).
 pub(crate) struct Rng {
@@ -82,6 +82,28 @@ pub(crate) fn gen_invertible(n: usize, seed: u64) -> Mat<f64> {
         a[(i, i)] += shift;
     }
     a
+}
+
+/// Generate a contractive, well-conditioned invertible matrix (`||A||_2 < 0.5`, `kappa(A) < 4`)
+/// for discrete Sylvester benchmarks (`X - A X B = C`).
+pub(crate) fn gen_contractive(n: usize, seed: u64) -> Mat<f64> {
+    let scale = 0.12 / (n as f64).sqrt();
+    let mut rng = Rng::new(seed);
+    Mat::from_fn(n, n, |i, j| {
+        let diag = if i == j { 0.30 } else { 0.0 };
+        diag + scale * rng.next_sym()
+    })
+}
+
+/// Generate a strictly SPD Kac-Murdock-Szego Toeplitz first column `r_k = rho^k`.
+pub(crate) fn gen_spd_toeplitz_first_col(len: usize, rho: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(len);
+    let mut val = 1.0_f64;
+    for _ in 0..len {
+        out.push(val);
+        val *= rho;
+    }
+    out
 }
 
 pub(crate) fn ls_to_faer(a: MatRef<'_, f64>) -> faer::Mat<f64> {
@@ -182,6 +204,112 @@ pub(crate) fn build_grid_laplacian_2d(
     Ok((ls_mat, faer_mat))
 }
 
+/// Build an SPD 2D `grid x grid` 5-point Laplacian (`L + diag_shift * I`) in both LinearSpan
+/// `CsrMat<f64>` (strictly increasing column indices per row) and `faer::sparse::SparseColMat`.
+pub(crate) fn build_grid_laplacian_2d_csr(
+    grid: usize,
+    diag_shift: f64,
+) -> Result<(CsrMat<f64>, SparseColMat<usize, f64>), String> {
+    let n = grid * grid;
+    let mut indptr = Vec::with_capacity(n + 1);
+    let mut indices = Vec::with_capacity(5 * n);
+    let mut values = Vec::with_capacity(5 * n);
+    let mut faer_triplets = Vec::with_capacity(5 * n);
+    indptr.push(0);
+    for r in 0..grid {
+        for c in 0..grid {
+            let idx = r * grid + c;
+            let deg = f64::from(r > 0)
+                + f64::from(r + 1 < grid)
+                + f64::from(c > 0)
+                + f64::from(c + 1 < grid);
+            if r > 0 {
+                let nb = (r - 1) * grid + c;
+                indices.push(nb as u32);
+                values.push(-1.0);
+                faer_triplets.push(Triplet::new(idx, nb, -1.0));
+            }
+            if c > 0 {
+                let nb = r * grid + (c - 1);
+                indices.push(nb as u32);
+                values.push(-1.0);
+                faer_triplets.push(Triplet::new(idx, nb, -1.0));
+            }
+            indices.push(idx as u32);
+            values.push(deg + diag_shift);
+            faer_triplets.push(Triplet::new(idx, idx, deg + diag_shift));
+            if c + 1 < grid {
+                let nb = r * grid + (c + 1);
+                indices.push(nb as u32);
+                values.push(-1.0);
+                faer_triplets.push(Triplet::new(idx, nb, -1.0));
+            }
+            if r + 1 < grid {
+                let nb = (r + 1) * grid + c;
+                indices.push(nb as u32);
+                values.push(-1.0);
+                faer_triplets.push(Triplet::new(idx, nb, -1.0));
+            }
+            indptr.push(indices.len());
+        }
+    }
+    let csr = CsrMat::new(n, n, indptr, indices, values)
+        .map_err(|e| format!("linearspan CsrMat failed: {e}"))?;
+    let faer_mat = SparseColMat::try_new_from_triplets(n, n, &faer_triplets)
+        .map_err(|e| format!("faer SparseColMat failed: {e:?}"))?;
+    Ok((csr, faer_mat))
+}
+
+/// Build an SPD 3D `side x side x side` 7-point Poisson Laplacian (`L + diag_shift * I`) in both
+/// LinearSpan `CscMat` and `faer::sparse::SparseColMat<usize, f64>`.
+pub(crate) fn build_grid_laplacian_3d(
+    side: usize,
+    diag_shift: f64,
+) -> Result<(CscMat, SparseColMat<usize, f64>), String> {
+    let plane = side * side;
+    let n = plane * side;
+    let mut ls_triplets = Vec::with_capacity(7 * n);
+    let mut faer_triplets = Vec::with_capacity(7 * n);
+    for z in 0..side {
+        for y in 0..side {
+            for x in 0..side {
+                let idx = z * plane + y * side + x;
+                let mut deg = 0.0_f64;
+                let mut push_nb = |nb: usize| {
+                    ls_triplets.push((nb, idx, -1.0));
+                    faer_triplets.push(Triplet::new(nb, idx, -1.0));
+                    deg += 1.0;
+                };
+                if z > 0 {
+                    push_nb(idx - plane);
+                }
+                if z + 1 < side {
+                    push_nb(idx + plane);
+                }
+                if y > 0 {
+                    push_nb(idx - side);
+                }
+                if y + 1 < side {
+                    push_nb(idx + side);
+                }
+                if x > 0 {
+                    push_nb(idx - 1);
+                }
+                if x + 1 < side {
+                    push_nb(idx + 1);
+                }
+                ls_triplets.push((idx, idx, deg + diag_shift));
+                faer_triplets.push(Triplet::new(idx, idx, deg + diag_shift));
+            }
+        }
+    }
+    let ls_mat = CscMat::from_triplets(n, n, &ls_triplets)
+        .map_err(|e| format!("linearspan 3D CscMat failed: {e}"))?;
+    let faer_mat = SparseColMat::try_new_from_triplets(n, n, &faer_triplets)
+        .map_err(|e| format!("faer 3D SparseColMat failed: {e:?}"))?;
+    Ok((ls_mat, faer_mat))
+}
+
 /// Sum of squares in units of the largest term, as in LAPACK xLASSQ.
 #[derive(Default)]
 struct ScaledNorm {
@@ -244,6 +372,13 @@ pub(crate) fn rel_frob_diff_ls_vs_faer(a: MatRef<'_, f64>, b: faer::MatRef<'_, f
     relative_error((0..a.ncols()).flat_map(|j| (0..a.nrows()).map(move |i| (a[(i, j)], b[(i, j)]))))
 }
 
+pub(crate) fn rel_frob_diff_ls(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> f64 {
+    if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
+        return f64::INFINITY;
+    }
+    relative_error((0..a.ncols()).flat_map(|j| (0..a.nrows()).map(move |i| (a[(i, j)], b[(i, j)]))))
+}
+
 pub(crate) fn rel_vec_diff(a: &[f64], b: &[f64]) -> f64 {
     if a.len() != b.len() {
         return f64::INFINITY;
@@ -296,5 +431,20 @@ mod tests {
         assert_eq!(rel_vec_diff(&[3.0, 4.0], &[0.0, 0.0]), 5.0);
         assert_eq!(rel_vec_diff(&[1.0, 1e-250], &[1.0, 0.0]), 1e-250);
         assert!(rel_vec_diff(&[f64::MAX, 1e-250], &[f64::MAX, 0.0]).is_infinite());
+    }
+
+    #[test]
+    fn sparse_csr_and_3d_generators_are_canonical() {
+        let (csr, csc_f) = build_grid_laplacian_2d_csr(4, 0.01).unwrap();
+        assert_eq!((csr.nrows(), csr.ncols()), (16, 16));
+        assert_eq!(csr.nnz(), csc_f.compute_nnz());
+        let (csc3, csc3_f) = build_grid_laplacian_3d(4, 0.01).unwrap();
+        assert_eq!((csc3.nrows(), csc3.ncols()), (64, 64));
+        assert_eq!(csc3.nnz(), csc3_f.compute_nnz());
+        let r = gen_spd_toeplitz_first_col(5, 0.85);
+        assert_eq!(r.len(), 5);
+        assert_eq!(r[0], 1.0);
+        let c = gen_contractive(4, 7);
+        assert_eq!(rel_frob_diff_ls(c.as_ref(), c.as_ref()), 0.0);
     }
 }

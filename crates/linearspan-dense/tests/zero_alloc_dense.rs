@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use linearspan_blas::gemm;
 use linearspan_core::{Col, Mat, Par, Workspace};
 use linearspan_dense::{
-    Cholesky, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu, GivensQrState, Lu,
-    SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer,
-    WeightedMgsBasis, cholesky_packed_lower_in_place, durbin_toeplitz_into,
+    Cholesky, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu, GenSymEig,
+    GivensQrState, Lu, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr,
+    UnpivotedQrBuffer, WeightedMgsBasis, cholesky_packed_lower_in_place, durbin_toeplitz_into,
     durbin_toeplitz_workspace_bytes, givens_qr_merge_in_place, givens_qr_update_row_in_place,
     khatri_rao_into, kronecker_into, packed_lower_len, scale_upper_col_pow2_in_place,
     solve_discrete_lyapunov_into, solve_symmetric_toeplitz_into,
@@ -407,6 +407,7 @@ fn main() {
     )
     .unwrap();
     let mut mgs_y: Vec<f64> = qr_b.as_slice().to_vec();
+    let mut mgs_out = vec![0.0_f64; m_qr];
 
     // 5. GivensQrState push_row + merge_in_place + solve_ls_into, plus caller-owned
     //    upper-triangular Givens primitives and pow2 column scaling.
@@ -626,6 +627,16 @@ fn main() {
         )
         .unwrap();
         acc += sign * sol_blk[0];
+        Lu::solve_mat_with_factor_into(
+            lu_work.as_ref(),
+            &lu_perm,
+            rhs_mat_blk.as_ref(),
+            sol_mat_blk.as_mut(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        acc += sol_mat_blk[(0, 2)];
         assert_eq!(lu_owned.log_abs_det(), log_det);
         lu_owned
             .solve_into(rhs_blk.as_ref(), sol_blk.as_mut())
@@ -640,7 +651,7 @@ fn main() {
             .unwrap();
         acc += sol_blk[3];
 
-        // SmallQr zero-alloc solve_ls_into + solve_ls_into_from_factor.
+        // SmallQr zero-alloc solve_ls_into + solve_ls_mat_into + solve_ls_into_from_factor.
         SmallQr::solve_ls_into(
             qr_a.as_ref(),
             qr_b.as_ref(),
@@ -650,6 +661,15 @@ fn main() {
         )
         .unwrap();
         acc += qr_out[0];
+        SmallQr::solve_ls_mat_into(
+            qr_a.as_ref(),
+            qr_b_mat.as_ref(),
+            SmallQr::DEFAULT_RANK_TOL,
+            qr_out_mat.as_mut(),
+            ws,
+        )
+        .unwrap();
+        acc += qr_out_mat[(0, 1)];
         small_qr_owned
             .solve_ls_into_from_factor(qr_b.as_ref(), qr_out.as_mut(), ws)
             .unwrap();
@@ -695,10 +715,14 @@ fn main() {
             .unwrap();
         acc += qr_contrasts_out[(0, 0)];
 
-        // WeightedMgsBasis zero-alloc in-place residual projection.
+        // WeightedMgsBasis zero-alloc in-place and out-of-place residual projection.
         mgs_y.copy_from_slice(qr_b.as_slice());
         mgs_basis.project_residual_in_place(&mut mgs_y).unwrap();
-        acc += mgs_y[0];
+        mgs_basis
+            .project_residual_into(qr_b.as_slice(), &mut mgs_out)
+            .unwrap();
+        assert_eq!(mgs_out[0].to_bits(), mgs_y[0].to_bits());
+        acc += mgs_y[0] + mgs_out[0];
 
         // GivensQrState zero-alloc push_row + push_weighted_row + merge_in_place + solve_ls_into.
         givens_a.reset();
@@ -1049,6 +1073,231 @@ fn main() {
         let (before, after, identical) = check_parallel_factor_batch().unwrap();
         assert_eq!(before, after, "warmed parallel batch allocated");
         assert!(identical, "batch output differs from sequential bits");
+    }
+
+    check_parallel_determinism();
+}
+
+#[cfg(test)]
+fn check_parallel_determinism() {
+    let assert_mat_bits = |got: linearspan_core::MatRef<'_, f64>,
+                           want: linearspan_core::MatRef<'_, f64>,
+                           label: &str| {
+        assert_eq!(got.shape(), want.shape(), "{label}: shape mismatch");
+        for j in 0..got.ncols() {
+            for i in 0..got.nrows() {
+                assert_eq!(
+                    got[(i, j)].to_bits(),
+                    want[(i, j)].to_bits(),
+                    "{label}: Par::Seq vs Par::Threads(4) bit mismatch at ({i}, {j})"
+                );
+            }
+        }
+    };
+
+    // 1. ColPivQr pivoted fallback: tiny/dependent leading columns force column pivoting.
+    {
+        let (m, p) = (140, 68);
+        let a_piv = Mat::from_fn(m, p, |i, j| {
+            if j == 0 || j == 1 {
+                1e-13 * (i as f64 + 1.0)
+            } else {
+                let scale = 1.0 + ((p - j) % 7) as f64 * 0.5;
+                scale * ((((i * 17 + j * 31 + 5) % 97) as f64 - 48.0) / 64.0)
+                    + if i == j { 2.5 } else { 0.0 }
+            }
+        });
+        let b_piv = Col::from_fn(m, |i| ((i * 7 + 3) % 23) as f64 * 0.25 - 2.0);
+        let mut ws_seq = Workspace::new();
+        let mut ws_par = Workspace::new();
+        let mut buf_seq = ColPivQrBuffer::default();
+        let mut buf_par = ColPivQrBuffer::default();
+        let q_seq =
+            ColPivQr::factor_into(a_piv.as_ref(), None, Par::Seq, &mut buf_seq, &mut ws_seq)
+                .unwrap();
+        let q_par = ColPivQr::factor_into(
+            a_piv.as_ref(),
+            None,
+            Par::Threads(4),
+            &mut buf_par,
+            &mut ws_par,
+        )
+        .unwrap();
+        let identity_perm: Vec<usize> = (0..p).collect();
+        assert_ne!(
+            q_seq.pivot_order(),
+            identity_perm.as_slice(),
+            "ColPivQr fixture must exercise pivoted fallback"
+        );
+        assert_eq!(q_par.rank(), q_seq.rank());
+        assert_eq!(q_par.pivot_order(), q_seq.pivot_order());
+        assert_mat_bits(q_par.r_factor(), q_seq.r_factor(), "ColPivQr pivoted R");
+        let mut x_seq = Col::zeros(p);
+        let mut x_par = Col::zeros(p);
+        q_seq
+            .solve_ls_into(b_piv.as_ref(), x_seq.as_mut(), &mut ws_seq)
+            .unwrap();
+        q_par
+            .solve_ls_into(b_piv.as_ref(), x_par.as_mut(), &mut ws_par)
+            .unwrap();
+        assert_eq!(
+            x_par
+                .as_slice()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            x_seq
+                .as_slice()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "ColPivQr pivoted solve_ls_into bit mismatch"
+        );
+    }
+
+    // 2. UnpivotedQr (multi-block NB = 48 + parallel trailing column updates).
+    {
+        let (m, n) = (192, 72);
+        let a_uqr = Mat::from_fn(m, n, |i, j| {
+            if i == j {
+                3.25
+            } else {
+                (((i * 23 + j * 13 + 7) % 89) as f64 - 44.0) / 128.0
+            }
+        });
+        let mut ws_seq = Workspace::new();
+        let mut ws_par = Workspace::new();
+        let mut buf_seq = UnpivotedQrBuffer::new();
+        let mut buf_par = UnpivotedQrBuffer::new();
+        let u_seq =
+            UnpivotedQr::factor_into(a_uqr.as_ref(), Par::Seq, &mut buf_seq, &mut ws_seq).unwrap();
+        let u_par =
+            UnpivotedQr::factor_into(a_uqr.as_ref(), Par::Threads(4), &mut buf_par, &mut ws_par)
+                .unwrap();
+        assert_mat_bits(u_par.r_factor(), u_seq.r_factor(), "UnpivotedQr R");
+        assert_eq!(
+            u_par
+                .r_diag_abs()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            u_seq
+                .r_diag_abs()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "UnpivotedQr r_diag_abs bit mismatch"
+        );
+        let mut q_seq = Mat::zeros(m, 16);
+        let mut q_par = Mat::zeros(m, 16);
+        u_seq
+            .q_cols_into(0..16, q_seq.as_mut(), &mut ws_seq)
+            .unwrap();
+        u_par
+            .q_cols_into(0..16, q_par.as_mut(), &mut ws_par)
+            .unwrap();
+        assert_mat_bits(q_par.as_ref(), q_seq.as_ref(), "UnpivotedQr q_cols");
+    }
+
+    // 3. GenSymEig (symmetric A, SPD B).
+    {
+        let n = 64;
+        let a_sym = Mat::from_fn(n, n, |i, j| {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            (((lo * 37 + hi * 17 + 3) % 101) as f64 - 50.0) / 64.0
+        });
+        let b_spd = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                8.0 + (i % 5) as f64 * 0.25
+            } else {
+                let lo = i.min(j);
+                let hi = i.max(j);
+                (((lo * 19 + hi * 11 + 1) % 29) as f64 - 14.0) / 256.0
+            }
+        });
+        let g_seq = GenSymEig::factor_with_par(a_sym.as_ref(), b_spd.as_ref(), Par::Seq).unwrap();
+        let g_par =
+            GenSymEig::factor_with_par(a_sym.as_ref(), b_spd.as_ref(), Par::Threads(4)).unwrap();
+        assert_eq!(
+            g_par
+                .eigenvalues()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            g_seq
+                .eigenvalues()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "GenSymEig eigenvalues bit mismatch"
+        );
+        assert_mat_bits(
+            g_par.eigenvectors(),
+            g_seq.eigenvectors(),
+            "GenSymEig eigenvectors",
+        );
+    }
+
+    // 4. solve_discrete_lyapunov_into (64x64 stable A, SPD Q).
+    {
+        let n = 64;
+        let a = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                0.4 + (i % 4) as f64 * 0.03
+            } else {
+                (((i * 11 + j * 7 + 1) % 17) as f64 - 8.0) / (16.0 * n as f64)
+            }
+        });
+        let q = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                4.0
+            } else {
+                let lo = i.min(j);
+                let hi = i.max(j);
+                (((lo * 13 + hi * 5) % 23) as f64 - 11.0) / 128.0
+            }
+        });
+        let mut out_seq = Mat::zeros(n, n);
+        let mut out_par = Mat::zeros(n, n);
+        let mut ws_seq = Workspace::new();
+        let mut ws_par = Workspace::new();
+        solve_discrete_lyapunov_into(
+            a.as_ref(),
+            q.as_ref(),
+            out_seq.as_mut(),
+            Par::Seq,
+            &mut ws_seq,
+        )
+        .unwrap();
+        solve_discrete_lyapunov_into(
+            a.as_ref(),
+            q.as_ref(),
+            out_par.as_mut(),
+            Par::Threads(4),
+            &mut ws_par,
+        )
+        .unwrap();
+        assert_mat_bits(
+            out_par.as_ref(),
+            out_seq.as_ref(),
+            "solve_discrete_lyapunov_into",
+        );
+    }
+
+    // 5. Mat::try_from_fn_with_par (including signed zero preservation).
+    {
+        let (m, n) = (129, 65);
+        let init = |i: usize, j: usize| {
+            if i == 7 && j == 13 {
+                -0.0
+            } else {
+                ((i * 19 + j * 37 + 1) % 251) as f64 / 32.0 - 4.0
+            }
+        };
+        let m_seq = Mat::try_from_fn_with_par(m, n, Par::Seq, init).unwrap();
+        let m_par = Mat::try_from_fn_with_par(m, n, Par::Threads(4), init).unwrap();
+        assert_mat_bits(m_par.as_ref(), m_seq.as_ref(), "Mat::try_from_fn_with_par");
     }
 }
 

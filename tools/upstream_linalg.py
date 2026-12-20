@@ -20,6 +20,99 @@ import sys
 import tempfile
 
 REPOS = ("faer-rs", "nalgebra", "ndarray", "numpy", "scipy", "ndarray-linalg")
+EXTRA_REPOS = ("sprs", "kryst", "scikit-sparse", "pyamg")
+SCOPES = ("linalg", "extended")
+PYTHON_REPOS = frozenset({"numpy", "scipy", "scikit-sparse", "pyamg"})
+SKIP_DIRS = frozenset({
+    ".git",
+    "target",
+    "benches",
+    "benchmarks",
+    "examples",
+    "_cython_examples",
+    "__pycache__",
+    "build",
+    "dist",
+})
+
+# Explicit directory allowlists for crates whose tests are not nested under a
+# literal `linalg/` directory.
+LINALG_DIRS = {
+    "ndarray-linalg": (
+        ("ndarray-linalg", "src"),
+        ("ndarray-linalg", "tests"),
+        ("lax", "src"),
+    ),
+}
+
+# Additional per-repo subtrees enabled under `--scope extended` (the default)
+# and for optional `--extra-repos` checkouts.
+EXTENDED_DIRS = {
+    "faer-rs": (
+        ("faer", "src", "operator"),
+        ("faer", "src", "sparse"),
+        ("faer", "src", "mat"),
+        ("faer", "src", "col"),
+        ("faer", "src", "row"),
+        ("faer", "src", "diag"),
+        ("faer", "src", "perm"),
+        ("faer", "src", "stats"),
+    ),
+    "nalgebra": (
+        ("nalgebra-sparse", "tests"),
+        ("nalgebra-sparse", "src"),
+        ("src", "sparse"),
+        ("tests", "sparse"),
+        ("tests", "core"),
+        ("nalgebra-lapack", "src"),
+    ),
+    "ndarray": (
+        ("crates", "blas-tests"),
+        ("crates", "blas-mock-tests"),
+        ("crates", "numeric-tests"),
+    ),
+    "scipy": (
+        ("scipy", "sparse", "tests"),
+        ("scipy", "sparse", "csgraph", "tests"),
+    ),
+    "sprs": (
+        ("sprs", "src"),
+        ("sprs", "tests"),
+        ("src",),
+        ("tests",),
+    ),
+    "kryst": (
+        ("src",),
+        ("tests",),
+    ),
+    "scikit-sparse": (
+        ("sksparse", "tests"),
+        ("tests",),
+    ),
+    "pyamg": (
+        ("pyamg",),
+    ),
+}
+
+# Single-file test modules enabled under `--scope extended`.
+EXTENDED_FILES = {
+    "faer-rs": frozenset({
+        ("faer", "src", "operator.rs"),
+        ("faer", "src", "sparse.rs"),
+        ("faer", "src", "mat.rs"),
+        ("faer", "src", "col.rs"),
+        ("faer", "src", "row.rs"),
+        ("faer", "src", "diag.rs"),
+        ("faer", "src", "perm.rs"),
+        ("faer", "src", "stats.rs"),
+    }),
+    "numpy": frozenset({
+        ("numpy", "_core", "tests", "test_einsum.py"),
+        ("numpy", "core", "tests", "test_einsum.py"),
+        ("numpy", "lib", "tests", "test_twodim_base.py"),
+        ("numpy", "lib", "tests", "test_shape_base.py"),
+    }),
+}
 
 
 def digest(value):
@@ -27,9 +120,17 @@ def digest(value):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def is_fixture(decorator):
+def decorator_tail(decorator):
     func = decorator.func if isinstance(decorator, ast.Call) else decorator
-    return ast.unparse(func).split(".")[-1] == "fixture"
+    return ast.unparse(func).split(".")[-1]
+
+
+def is_fixture(decorator):
+    return decorator_tail(decorator) == "fixture"
+
+
+def is_parametrize(decorator):
+    return decorator_tail(decorator) == "parametrize"
 
 
 def python_tests(path):
@@ -49,12 +150,14 @@ def python_tests(path):
                     item.body.pop(0)
                 if all(placeholder(stmt) for stmt in item.body):
                     continue
-                decorators = [ast.dump(d) for obj in classes + [item]
-                              for d in obj.decorator_list]
+                raw_decorators = [d for obj in classes + [item]
+                                  for d in obj.decorator_list]
+                decorators = [ast.dump(d) for d in raw_decorators]
+                macro = "parametrize" if any(is_parametrize(d) for d in raw_decorators) else ""
                 name, item.name, item.decorator_list = item.name, "_", []
                 yield dict(line=item.lineno, end=item.end_lineno, name=name,
                            suite=".".join(cls.name for cls in classes),
-                           kind="method" if classes else "function", macro="",
+                           kind="method" if classes else "function", macro=macro,
                            sha256=digest([decorators, ast.dump(item)]))
 
     yield from visit(tree, [])
@@ -208,27 +311,45 @@ def fail(error):
     raise error
 
 
-def sources(base, python):
-    start = base / base.name if python else base
+def _prefix_match(parts, prefixes):
+    return any(parts[:len(prefix)] == prefix for prefix in prefixes)
+
+
+def _include_file(repo, rel, scope):
+    file_parts = rel.parts
+    if any(part in SKIP_DIRS for part in file_parts):
+        return False
+    dir_parts = rel.parent.parts
+    if repo in LINALG_DIRS:
+        return _prefix_match(dir_parts, LINALG_DIRS[repo])
+    if repo in EXTRA_REPOS:
+        return "linalg" in dir_parts or _prefix_match(dir_parts, EXTENDED_DIRS.get(repo, ()))
+    if "linalg" in dir_parts:
+        return True
+    if scope == "linalg":
+        return False
+    return (
+        _prefix_match(dir_parts, EXTENDED_DIRS.get(repo, ()))
+        or file_parts in EXTENDED_FILES.get(repo, frozenset())
+    )
+
+
+def sources(base, python, *, scope="extended"):
+    if scope not in SCOPES:
+        raise ValueError(f"unsupported scope {scope!r}; expected one of {SCOPES}")
+    start = base / base.name if base.name in ("numpy", "scipy") else base
     for directory, dirs, files in os.walk(start, onerror=fail):
-        dirs[:] = sorted(d for d in dirs if d not in (".git", "target"))
-        rel = Path(directory).relative_to(base)
-        if base.name == "ndarray-linalg":
-            if rel.parts[:2] not in (("ndarray-linalg", "src"), ("ndarray-linalg", "tests"),
-                                     ("lax", "src")):
-                continue
-        elif "linalg" not in rel.parts:
-            continue
-        # Excluded by SciPy's collect_ignore.
-        if rel.parts[:4] == ("scipy", "linalg", "tests", "_cython_examples"):
-            continue
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        rel_dir = Path(directory).relative_to(base)
         for name in sorted(files):
             if python:
                 if not name.endswith(".py") or not (name.startswith("test_") or name.endswith("_test.py")):
                     continue
             elif not name.endswith(".rs"):
                 continue
-            yield rel / name
+            rel_file = rel_dir / name
+            if _include_file(base.name, rel_file, scope):
+                yield rel_file
 
 
 def counts(rows):
@@ -236,15 +357,29 @@ def counts(rows):
                 files=len({(r["repo"], r["file"]) for r in rows}))
 
 
-def inventory(root):
+def _resolve_repos(extra_repos):
+    repos = list(REPOS)
+    seen = set(repos)
+    for repo in extra_repos:
+        if repo not in EXTRA_REPOS:
+            raise ValueError(f"unsupported extra repo {repo!r}; expected one of {EXTRA_REPOS}")
+        if repo not in seen:
+            repos.append(repo)
+            seen.add(repo)
+    return tuple(repos)
+
+
+def inventory(root, *, scope="extended", extra_repos=()):
+    if scope not in SCOPES:
+        raise ValueError(f"unsupported scope {scope!r}; expected one of {SCOPES}")
     rows, revisions, stats = [], {}, {}
-    for repo in REPOS:
+    for repo in _resolve_repos(extra_repos):
         base = root / repo
         revisions[repo] = revision(base)
-        python = repo in ("numpy", "scipy")
+        python = repo in PYTHON_REPOS
         scan = python_tests if python else rust_tests
         items = []
-        for rel in sources(base, python):
+        for rel in sources(base, python, scope=scope):
             try:
                 items.extend(dict(repo=repo, file=rel.as_posix(), **test)
                              for test in scan(base / rel))
@@ -262,15 +397,15 @@ def inventory(root):
         first = unique.setdefault(key, row)
         row["group_size"] = sizes[key]
         row["representative"] = f"{first['repo']}/{first['file']}:{first['line']}"
-    summary = dict(python=sys.version.split()[0], revisions=revisions,
+    summary = dict(python=sys.version.split()[0], scope=scope, revisions=revisions,
                    linalg=stats, total=counts(rows))
     return rows, list(unique.values()), summary
 
 
-def write_inventory(root, out):
+def write_inventory(root, out, *, scope="extended", extra_repos=()):
     if out.resolve().is_relative_to(root.resolve()):
         raise ValueError("output must be outside the source root")
-    rows, unique, summary = inventory(root)
+    rows, unique, summary = inventory(root, scope=scope, extra_repos=extra_repos)
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         for name, records in (("all.csv", rows), ("unique.csv", unique)):
@@ -285,12 +420,21 @@ def write_inventory(root, out):
     return report
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("target/oss"))
     parser.add_argument("--out", type=Path, default=Path("target/upstream-linalg"))
-    args = parser.parse_args()
+    parser.add_argument("--scope", choices=SCOPES, default="extended",
+                        help="Path allowlist scope: narrow 'linalg' baseline or 'extended' (default).")
+    parser.add_argument("--extra-repos", nargs="*", default=(), choices=EXTRA_REPOS,
+                        help="Additional optional upstream checkouts to index.")
+    return parser, parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    parser, args = parse_args()
     try:
-        print(write_inventory(args.root, args.out), end="")
+        print(write_inventory(args.root, args.out, scope=args.scope,
+                              extra_repos=args.extra_repos), end="")
     except (OSError, SyntaxError, ValueError) as error:
         parser.error(str(error))

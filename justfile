@@ -53,13 +53,21 @@ test:
     cargo test --doc --workspace
     {{python}} -B -m unittest discover -s tools
 
+# Run publishable workspace tests with SIMD disabled (verifies pure-safe scalar fallback at runtime)
+test-no-simd:
+    cargo test --no-default-features --features dense,sparse
+
+# Run linearspan-core tests with the optional serde feature enabled
+test-serde:
+    cargo test -p linearspan-core --features serde
+
 # Run unit tests for a single crate (e.g., `just test-crate linearspan-core`)
 test-crate crate:
     cargo test -p {{crate}}
 
-# Run Miri with strict provenance across L0/L1 crates
+# Run Miri with strict provenance across L0/L1 crates and L0 zero-alloc harness
 miri:
-    MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib
+    MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib --test zero_alloc_arena
     MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
 
 # Run Miri with strict provenance and AVX2+FMA enabled across L1 SIMD kernels
@@ -70,8 +78,8 @@ miri-avx2:
 check: fmt lint policy deny doc-check
     cargo check --workspace --all-targets
 
-# Run full local CI (static checks + MSRV + tests)
-ci: check msrv test
+# Run full local CI (static checks + MSRV + tests + scalar fallback + serde)
+ci: check msrv test test-no-simd test-serde
 
 # Run release smoke / benchmark CLI
 bench *args:
@@ -90,7 +98,7 @@ bench-ndarray-linalg *args:
 # Run Eigen and SuiteSparse CHOLMOD in a separate process (C++20, pkg-config)
 bench-eigen *args:
     @cargo build --release -p linearspan-bench
-    @{{env_var_or_default("CXX", "c++")}} -std=c++20 -O3 -DNDEBUG -march=native crates/linearspan-bench/eigen.cpp $(pkg-config --cflags --libs eigen3 CHOLMOD) -o "{{env_var_or_default("CARGO_TARGET_DIR", "target")}}/release/linearspan-eigen"
+    @{{env_var_or_default("CXX", "c++")}} -std=c++20 -O3 -DNDEBUG -march=native -fopenmp crates/linearspan-bench/eigen.cpp $(pkg-config --cflags --libs eigen3 CHOLMOD) -o "{{env_var_or_default("CARGO_TARGET_DIR", "target")}}/release/linearspan-eigen"
     @{{python}} -B tools/benchmark_ecosystem.py --eigen {{args}}
 
 # List and build archives for all five publishable crates without uploading

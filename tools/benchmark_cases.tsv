@@ -26,7 +26,7 @@ full	2	1	Late CPQR 50kx20 rank p-1 (Seq)	paired	required	faer
 full	2	1	Ordered QR 50kx20 full rank (Seq)	paired	required	faer
 full	2	1	SYRK 252x1000 row-major (Seq)	paired	required	faer
 full	2	1	SYRK diag + scaled BtB 252x1000 row-major (Seq)	paired	required	faer
-full	2	1	Unpivoted QR 50kx20 (Seq)	baseline	observation	faer
+full	2	1	Unpivoted QR 50kx20 (Seq)	paired	required	faer
 full	3	1	GEMM N=128	paired	required	faer
 full	3	1	Cholesky N=128	paired	required	faer
 full	3	1	LU N=128	paired	required	faer
@@ -36,7 +36,7 @@ full	3	1	ColPivQr N=128 vs faer cpqr	paired	required	faer
 full	3	1	Forced CPQR N=128 rank p-1	paired	required	faer
 full	3	1	Late CPQR N=128 rank p-1	paired	required	faer
 full	3	1	Ordered QR N=128 full rank	paired	required	faer
-full	3	1	Unpivoted QR N=128	baseline	observation	faer
+full	3	1	Unpivoted QR N=128	paired	required	faer
 full	3	1	GEMM N=256	paired	required	faer
 full	3	1	Cholesky N=256	paired	required	faer
 full	3	1	LU N=256	paired	required	faer
@@ -46,7 +46,7 @@ full	3	1	ColPivQr N=256 vs faer cpqr	paired	required	faer
 full	3	1	Forced CPQR N=256 rank p-1	paired	required	faer
 full	3	1	Late CPQR N=256 rank p-1	paired	required	faer
 full	3	1	Ordered QR N=256 full rank	paired	required	faer
-full	3	1	Unpivoted QR N=256	baseline	observation	faer
+full	3	1	Unpivoted QR N=256	paired	required	faer
 full	3	1	GEMM N=512	paired	required	faer
 full	3	1	Cholesky N=512	paired	required	faer
 full	3	1	LU N=512	paired	required	faer
@@ -56,7 +56,7 @@ full	3	1	ColPivQr N=512 vs faer cpqr	paired	required	faer
 full	3	1	Forced CPQR N=512 rank p-1	paired	required	faer
 full	3	1	Late CPQR N=512 rank p-1	paired	required	faer
 full	3	1	Ordered QR N=512 full rank	paired	required	faer
-full	3	1	Unpivoted QR N=512	baseline	observation	faer
+full	3	1	Unpivoted QR N=512	paired	required	faer
 full	3	1	GEMM N=1024	paired	required	faer
 full	3	1	Cholesky N=1024	paired	required	faer
 full	3	1	LU N=1024	paired	required	faer
@@ -66,7 +66,7 @@ full	3	1	ColPivQr N=1024 vs faer cpqr	paired	required	faer
 full	3	1	Forced CPQR N=1024 rank p-1	paired	required	faer
 full	3	1	Late CPQR N=1024 rank p-1	paired	required	faer
 full	3	1	Ordered QR N=1024 full rank	paired	required	faer
-full	3	1	Unpivoted QR N=1024	baseline	observation	faer
+full	3	1	Unpivoted QR N=1024	paired	required	faer
 full	2	4	gram_xtx 50kx20 (4T requested)	paired	required	faer
 full	2	4	gram_xtwx 50kx20 fused (4T requested)	paired	required	faer
 full	2	4	ColPivQr 50kx20 vs faer cpqr (4T requested)	paired	required	faer
@@ -75,7 +75,7 @@ full	2	4	Late CPQR 50kx20 rank p-1 (4T requested)	paired	required	faer
 full	2	4	Ordered QR 50kx20 full rank (4T requested)	paired	required	faer
 full	2	4	SYRK 252x1000 row-major (4T requested)	paired	required	faer
 full	2	4	SYRK diag + scaled BtB 252x1000 row-major (4T requested)	paired	required	faer
-full	2	4	Unpivoted QR 50kx20 (4T requested)	baseline	observation	faer
+full	2	4	Unpivoted QR 50kx20 (4T requested)	paired	required	faer
 full	3	4	GEMM N=128	paired	required	faer
 full	3	4	Cholesky N=128	paired	required	faer
 full	3	4	LU N=128	paired	required	faer
@@ -85,7 +85,7 @@ full	3	4	ColPivQr N=128 vs faer cpqr	paired	required	faer
 full	3	4	Forced CPQR N=128 rank p-1	paired	required	faer
 full	3	4	Late CPQR N=128 rank p-1	paired	required	faer
 full	3	4	Ordered QR N=128 full rank	paired	required	faer
-full	3	4	Unpivoted QR N=128	baseline	observation	faer
+full	3	4	Unpivoted QR N=128	paired	required	faer
 full	3	4	GEMM N=256	paired	required	faer
 full	3	4	Cholesky N=256	paired	required	faer
 full	3	4	LU N=256	paired	required	faer
@@ -95,7 +95,7 @@ full	3	4	ColPivQr N=256 vs faer cpqr	paired	required	faer
 full	3	4	Forced CPQR N=256 rank p-1	paired	required	faer
 full	3	4	Late CPQR N=256 rank p-1	paired	required	faer
 full	3	4	Ordered QR N=256 full rank	paired	required	faer
-full	3	4	Unpivoted QR N=256	baseline	observation	faer
+full	3	4	Unpivoted QR N=256	paired	required	faer
 full	3	4	GEMM N=512	paired	required	faer
 full	3	4	Cholesky N=512	paired	required	faer
 full	3	4	LU N=512	paired	required	faer
@@ -105,7 +105,7 @@ full	3	4	ColPivQr N=512 vs faer cpqr	paired	required	faer
 full	3	4	Forced CPQR N=512 rank p-1	paired	required	faer
 full	3	4	Late CPQR N=512 rank p-1	paired	required	faer
 full	3	4	Ordered QR N=512 full rank	paired	required	faer
-full	3	4	Unpivoted QR N=512	baseline	observation	faer
+full	3	4	Unpivoted QR N=512	paired	required	faer
 full	3	4	GEMM N=1024	paired	required	faer
 full	3	4	Cholesky N=1024	paired	required	faer
 full	3	4	LU N=1024	paired	required	faer
@@ -115,7 +115,7 @@ full	3	4	ColPivQr N=1024 vs faer cpqr	paired	required	faer
 full	3	4	Forced CPQR N=1024 rank p-1	paired	required	faer
 full	3	4	Late CPQR N=1024 rank p-1	paired	required	faer
 full	3	4	Ordered QR N=1024 full rank	paired	required	faer
-full	3	4	Unpivoted QR N=1024	baseline	observation	faer
+full	3	4	Unpivoted QR N=1024	paired	required	faer
 full	4	1	HP n=100k b=2 BandedChol+solve	paired	required	penta-ldl-proxy
 full	4	1	HP n=100k CSC SparseChol+solve	baseline	observation	faer
 full	4	1	HP n=100k b=2 Takahashi trace(A^-1) (reuse)	paired	required	penta-ldl-proxy
@@ -125,3 +125,49 @@ full	4	1	2D Grid 50x50 AMD order + strict fill	paired	required	amd+strict
 full	4	1	2D Grid 50x50 SparseChol+solve	paired	required	faer
 full	4	1	2D Grid 50x50 SparseChol solve only	paired	required	faer
 full	4	1	2D Grid 50x50 Jacobi-PCG	paired	required	jacobi-pcg-proxy
+full	5	1	trmm_lower_left N=128 (reuse)	paired	required	faer
+full	5	1	trmm_lower_t_right N=128 (reuse)	paired	required	faer
+full	5	1	trsm_lower_left N=128 (reuse)	paired	required	faer
+full	5	1	trsm_lower_t_right N=128 (reuse)	paired	required	faer
+full	5	1	trmm_lower_left N=256 (reuse)	paired	required	faer
+full	5	1	trmm_lower_t_right N=256 (reuse)	paired	required	faer
+full	5	1	trsm_lower_left N=256 (reuse)	paired	required	faer
+full	5	1	trsm_lower_t_right N=256 (reuse)	paired	required	faer
+full	5	1	trmm_lower_left N=512 (reuse)	paired	required	faer
+full	5	1	trmm_lower_t_right N=512 (reuse)	paired	required	faer
+full	5	1	trsm_lower_left N=512 (reuse)	paired	required	faer
+full	5	1	trsm_lower_t_right N=512 (reuse)	paired	required	faer
+full	5	1	mat_add_into N=256 (reuse)	paired	required	faer
+full	5	1	mat_axpy_in_place N=256 (reuse)	paired	required	faer
+full	5	1	mat_add_into N=1024 (reuse)	paired	required	faer
+full	5	1	mat_axpy_in_place N=1024 (reuse)	paired	required	faer
+full	5	1	LowRankPlusDiag matvec N=1024 T=16 (reuse)	paired	required	faer
+full	5	1	LowRankPlusDiag quad_form N=1024 T=16 (reuse)	paired	required	faer
+full	5	1	compensated_dot n=4099	paired	required	faer
+full	5	1	EquilibratedCholesky N=128	paired	required	faer
+full	5	1	Cholesky solve_refined_into N=128 (reuse)	paired	required	faer
+full	5	1	EquilibratedCholesky N=512	paired	required	faer
+full	5	1	Cholesky solve_refined_into N=512 (reuse)	paired	required	faer
+full	5	1	Packed Cholesky+TRSV N=32 (reuse)	paired	required	faer
+full	5	1	Packed Cholesky+TRSV N=128 (reuse)	paired	required	faer
+full	5	1	GenSymEig N=128	paired	required	faer
+full	5	1	GenSymEig N=256	paired	required	faer
+full	5	1	RealSchur N=64	paired	required	faer
+full	5	1	RealSchur N=256	paired	required	faer
+full	5	1	Toeplitz solve N=100 (reuse)	paired	required	faer
+full	5	1	Durbin Toeplitz N=100 (reuse)	paired	required	faer
+full	5	1	Toeplitz solve N=300 (reuse)	paired	required	faer
+full	5	1	Durbin Toeplitz N=300 (reuse)	paired	required	faer
+full	5	1	Toeplitz solve N=1000 (reuse)	paired	required	faer
+full	5	1	Durbin Toeplitz N=1000 (reuse)	paired	required	faer
+full	5	1	SymEig nearest_psd N=64	paired	required	faer
+full	5	1	SymEig sqrt_psd N=64	paired	required	faer
+full	5	1	SymEig nearest_psd N=256	paired	required	faer
+full	5	1	SymEig sqrt_psd N=256	paired	required	faer
+full	5	1	Discrete Sylvester N=32	paired	required	faer
+full	5	1	Discrete Sylvester N=64	paired	required	faer
+full	5	1	2D Grid 50x50 spmv_csr (reuse)	paired	required	faer
+full	5	1	2D Grid 50x50 spmm_csr K=16 (reuse)	paired	required	faer
+full	5	1	2D Grid 100x100 spmv_csr (reuse)	paired	required	faer
+full	5	1	2D Grid 100x100 spmm_csr K=16 (reuse)	paired	required	faer
+full	5	1	2D Grid 50x50 matrix-free PCG	paired	required	jacobi-pcg-proxy

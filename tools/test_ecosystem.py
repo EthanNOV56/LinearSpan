@@ -350,7 +350,7 @@ class ScheduleTests(unittest.TestCase):
                     paths.append(path)
             with redirect_stdout(StringIO()) as log:
                 self.assertEqual(compare.compare(paths, all_rivals=True), 0)
-            self.assertEqual(log.getvalue().count("PASS\t"), 77)
+            self.assertEqual(log.getvalue().count("PASS\t"), 98)
             eigen = [path for path in paths if path.stem.startswith("eigen-")]
             for path in eigen:
                 path.write_text(self.table("eigen", cpp=False))
@@ -370,7 +370,7 @@ class ScheduleTests(unittest.TestCase):
                 path.write_text(self.table("scipy", **args))
                 with redirect_stdout(StringIO()) as log:
                     self.assertEqual(compare.compare(paths, all_rivals=True), 1)
-                self.assertEqual(log.getvalue().count("PASS\t"), 76)
+                self.assertEqual(log.getvalue().count("PASS\t"), 97)
                 self.assertIn(status+"\t1\tCholesky 128x128", log.getvalue())
 
     def test_release_requires_all_schedules_and_separates_follow_up(self):
@@ -400,8 +400,8 @@ class ScheduleTests(unittest.TestCase):
                 with redirect_stdout(StringIO()) as log:
                     self.assertEqual(compare.compare(paths, all_rivals=True, release_0_1=True), result)
                 output = log.getvalue()
-                self.assertEqual(output.count("\trequired\t"), 98)
-                self.assertEqual(output.count("\tfollow-up\t"), 173)
+                self.assertEqual(output.count("\trequired\t"), 105)
+                self.assertEqual(output.count("\tfollow-up\t"), 209)
                 self.assertIn(label, output)
                 if status != "pass":
                     self.assertIn("\t\t" + status + "\n", output)
@@ -413,7 +413,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(sum(len(c.rivals) for c in cases), len(plan.manifest()))
         suites = {name: plan.manifest(schedule) for name, schedule in plan.SCHEDULES.items()}
         self.assertEqual({k: len(v) for k, v in suites.items()},
-                         {"ecosystem": 206, "scipy": 30, "ndarray-linalg": 21, "eigen": 14})
+                         {"ecosystem": 206, "scipy": 51, "ndarray-linalg": 21, "eigen": 36})
         self.assertEqual(sum(map(len, suites.values())), len(plan.sample_plans()))
         self.assertEqual(set().union(*suites.values()), set(plan.sample_plans()))
         seq = {c.name: c.seed for c in cases if c.threads == 1}
@@ -426,13 +426,20 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(len(seq), sum(c.threads == 1 for c in cases))
 
     def test_optional_rivals_reuse_the_original_inputs_and_sample_budgets(self):
-        self.assertEqual(list(plan.eigen_cases(4)), [])
+        self.assertEqual(len(list(plan.eigen_cases(4))), 13)
         for t in (1, 4):
             original = {c.name: c for c in plan.cases(t)}
+            specialists = {c.name: c for c in plan.scipy_cases(t)}
             for c in (*plan.ndarray_linalg_cases(t), *plan.eigen_cases(t)):
                 if c.op == "griddirect":
-                    other = next(s for s in plan.scipy_cases(t) if s.op == c.op)
+                    other = specialists[c.name]
                     self.assertEqual(c.rivals, ("eigen", "cholmod"))
+                elif c.op in ("gridcg", "gensymeig", "schur"):
+                    other = specialists[c.name]
+                    self.assertEqual(c.rivals, ("eigen",))
+                elif c.op in ("gemm", "gram", "syrk_diag"):
+                    other = original[c.name]
+                    self.assertEqual(c.rivals, ("eigen",))
                 else:
                     other = original[c.name]
                     self.assertIn(c.op, plan.SOLVERS)
@@ -446,6 +453,10 @@ class ScheduleTests(unittest.TestCase):
         seeds = {case.op: case.seed for case in cases}
         self.assertEqual(seeds["hp"], seeds["hpreuse"])
         self.assertEqual(seeds["griddirect"], seeds["gridcg"])
+        self.assertEqual(seeds["griddirect"], seeds["gridcg_op"])
+        for expected_op in ("gensymeig", "schur", "toeplitz", "durbin", "sylvester",
+                            "nearest_psd", "sqrt_psd", "spmv_csr", "spmm_csr", "gridcg_op"):
+            self.assertIn(expected_op, seeds)
         for case in cases + list(plan.scipy_cases(4)):
             self.assertTrue(all(run.python_engine(engine) for engine in case.rivals))
             for name in case.rivals:
@@ -588,8 +599,12 @@ class NumericalTests(unittest.TestCase):
                 case = replace(spec, rows=127)
             elif spec.op == "lstsq":
                 case = replace(spec, rows=67)
-            elif spec.op in ("griddirect", "gridcg"):
+            elif spec.op in ("griddirect", "gridcg", "gridcg_op", "spmv_csr"):
                 case = replace(spec, rows=7)
+            elif spec.op == "spmm_csr":
+                case = replace(spec, rows=7, cols=4)
+            elif spec.op in ("toeplitz", "durbin"):
+                case = replace(spec, rows=16, cols=1)
             elif spec.op != "cholrhs":
                 case = replace(spec, rows=16, cols=16)
             x, y = self.api.fixture(case)
