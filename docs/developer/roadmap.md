@@ -57,6 +57,15 @@ For the nalgebra thin SVD at order 1,024, investigate reconstruction
 and orthogonality on the saved seed before comparing speed. The
 baseline failed validation in all three series.
 
+### Tracked architectural issues
+
+| Issue | Scope |
+| --- | --- |
+| [#24](https://github.com/EthanNOV56/LinearSpan/issues/24) | AVX-512 and `aarch64` NEON SIMD microkernel backends preserving scalar parity and `0`-ULP `1T == NT` determinism. |
+| [#25](https://github.com/EthanNOV56/LinearSpan/issues/25) | 4T+ Cholesky and LU look-ahead tile DAG scheduling. |
+| [#26](https://github.com/EthanNOV56/LinearSpan/issues/26) | Relaxed supernodal BLAS-3 sparse Cholesky factorization. |
+| [#27](https://github.com/EthanNOV56/LinearSpan/issues/27) | 2-stage Successive Band Reduction (SBR) for values-only and DRAM-bound ($N \ge 4096$) `SymEig` and `ThinSvd`. |
+
 ## Linear algebra backlog
 
 | Suggested order | Goals | Starting point |

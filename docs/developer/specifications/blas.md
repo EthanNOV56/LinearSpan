@@ -65,13 +65,20 @@
 runtime. Unsupported targets and builds without `simd` use scalar routines.
 
 - The [packed kernels](../../../crates/linearspan-blas/src/simd/packing.rs)
-  use 8 × 6 register tiles and production panel limits `MC = 128`, `KC = 256`,
-  `NC = 1032`. Miri uses smaller panels to exercise the same boundaries.
-  Scalar and SIMD GEMM start a new FMA chain at the same depth
-  boundaries (every 256 terms in production). Each panel contributes
-  once to the output. The scalar path fits that depth into its existing
-  scratch by packing fewer rows and columns or reading the views directly
-  when even two strips would exceed the budget.
+  use 8 × 6 register tiles with a fixed reduction depth `KC = 256` and
+  cache-derived panel bounds `MC ∈ [64, 128]` (multiple of 16, targeting
+  ~50% of per-thread L2 and the L1 data TLB working set) and
+  `NC ∈ [384, 1536]` (multiple of 6, targeting ~25% of shared L3),
+  queried once per process from architectural x86-64 CPUID cache leaves
+  (portable fallback `MC = 128`, `NC = 1020`). Miri uses smaller panels
+  (`MC = 16`, `NC = 24`) to exercise the same boundaries.
+  Keeping `KC` fixed means scalar and SIMD GEMM, `Par::Seq`, and
+  multi-threaded runs start a new FMA chain at the same depth
+  boundaries (every 256 terms in production) with 0-ULP output parity
+  across machines. Each panel contributes once to the output. The scalar
+  path fits that depth into its existing scratch by packing fewer rows
+  and columns or reading the views directly when even two strips would
+  exceed the budget.
 - Small GEMM uses direct registers or stack panels for work up to 4,096
   multiply-adds or any dimension up to 16. For symmetric updates the
   corresponding small tests use the work volume and the output dimension.
@@ -95,8 +102,14 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
 - An overwrite with `alpha = 1` and `beta = 0` can use 16 × 3 strips for
   unit-stride columns. Misaligned panels may be packed for reuse. The
   [overwrite path](../../../crates/linearspan-blas/src/simd/x86_avx2.rs)
-  preserves the reduction order across panel boundaries. Workers
-  processing direct or packed panels may choose 8 × 6 or 16 × 3 using the
+  preserves the reduction order across panel boundaries. For single-`KC`
+  sequential overwrites whose `A` panel fits the workspace budget,
+  `overwrite_full_rows` can validate `B` and fuse the ordinary-range check
+  into AVX2 `A`-strip packing before the first write to `C`, returning
+  without modifying `C` on any non-ordinary entry; multi-`KC` and
+  multi-threaded overwrites keep upfront input validation and parallel
+  packing. Workers processing direct or packed panels may choose 8 × 6
+  or 16 × 3 using the
   [Intel hybrid core type](https://www.intel.com/content/www/us/en/developer/articles/guide/12th-gen-intel-core-processor-gamedev-guide.html).
   For a serial overwrite with an aligned left operand, the same hint
   can select separate input validation or the checked stream. When
@@ -106,16 +119,20 @@ runtime. Unsupported targets and builds without `simd` use scalar routines.
   neither output bits nor the required workspace for these kernels.
   This hint never enables an instruction set or changes thread affinity.
 - Row-major [GEMV](../../../crates/linearspan-blas/src/simd/x86_avx2_blas12.rs)
-  interleaves up to eight rows. Aligning long rows rotates then restores
-  the four independent FMA lanes before the final sum. Public calls
-  can stage up to 1,024 outputs on the stack. During the matrix loads,
-  subtracting the biased exponent of $2^{-256}$ from each encoding
-  leaves exponent bits 9 and 10 clear exactly for magnitudes in
-  $[2^{-256},2^{256})$. Combine the flags by bitwise OR. Check the
-  remaining entries separately, including the peeled ends. A zero can
-  fail this conservative test. Keep completed rows private and check
-  the remaining rows with the ordinary range scan before copying to
-  `y`. A genuine exception returns to the validator on the original view.
+  interleaves up to eight rows (and four-row remainders). Aligning long
+  rows rotates then restores the four independent FMA lanes before the
+  final sum. Public calls validate `x` and `y` up front and stage up to
+  1,024 outputs in `MaybeUninit` stack storage without zero-initializing
+  unused lanes. During the matrix loads, subtracting the biased exponent
+  of $2^{-256}$ from each encoding leaves exponent bits 9 and 10 clear
+  exactly for magnitudes in $[2^{-256},2^{256})$. Combine the flags by
+  bitwise OR across 8-row and 4-row tiles. Check the remaining entries
+  separately, including the peeled ends. A zero can fail this
+  conservative test. Keep completed rows private and check flagged rows
+  with the ordinary range scan before copying to `y`. Column-major
+  checked AVX2 GEMV runs a single-pass column accumulation into staged
+  storage with the same deferred commit to `y`. A genuine exception
+  returns to the validator on the original view without mutating `y`.
 
 These are implementation choices. Check the [performance targets](../release-readiness.md)
 on the caller's layouts and sizes before making speed claims.

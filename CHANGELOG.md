@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.1.4 — 2026-12-20
+
+### BLAS (`linearspan-blas`)
+
+- Optimized checked AVX2+FMA `gemv_into` and `gemv_t_into`: replaced zero-initialized
+  stack staging with `MaybeUninit` (avoiding 8 KiB stack zeroing per call), moved AVX2
+  input range validation before staging, combined 8-row and 4-row multi-row flagging,
+  and added a single-pass checked column-major AVX2 fast path while preserving
+  fail-closed non-destructive output semantics.
+- Fused single-`KC` GEMM input range validation into AVX2 panel packing inside
+  `overwrite_full_rows` (leaving `C` untouched on non-ordinary inputs while keeping
+  multi-`KC` and multi-threaded hot loops unchanged).
+- Derived BLIS cache-blocking `MC` (`[64, 128]`, multiple of 16) and `NC` (`[384, 1536]`,
+  multiple of 6) at runtime from architectural CPUID per-thread L2 and shared L3 cache
+  capacities, while keeping reduction depth `KC = 256` fixed for `0`-ULP cross-machine
+  and `1T == NT` determinism.
+
+### Dense solvers (`linearspan-dense`)
+
+- Optimized 1-stage `ThinSvd` Golub–Kahan bidiagonalization (`dgebrd` / `dlabrd`) and
+  spectral back-transforms: 4-way fixed column-partitioned `dlabrd_x_product` with
+  overlapped projections preserving `0`-ULP `1T == NT` determinism, depth-64 fused
+  trailing GEMM updates, in-place cache-tiled `V_B` transpose, slabbed QR-prereduced `Q`
+  back-transform, and `WorkspaceFrame` panel buffer staging eliminating owned `128 KiB+`
+  `mmap` churn.
+- Tuned bidiagonalization dispatch thresholds (`UNBLOCKED_COLS = 128`, `PAR_GEMV_MIN = 256`)
+  and kept `SymEig` `PARALLEL_SYMV_MIN = 384` with a strict `>` batch guard to avoid
+  multi-thread barrier contention at order 256.
+
+See [0.1.4 improvements](docs/developer/verification/benchmarks.md#014-improvements-on-2026-12-20)
+for verified before/after timings and numerical checks.
+
 ## 0.1.3 — 2026-12-20
 
 ### Core (`linearspan-core`)

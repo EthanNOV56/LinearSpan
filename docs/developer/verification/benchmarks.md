@@ -349,6 +349,60 @@ against 85-digit elimination on the binary64 inputs fell from
 requires the original bands. The [allocation test](../../../crates/linearspan-sparse/tests/zero_alloc_sparse.rs)
 checks warmed solves on both a tridiagonal system and an HP system.
 
+## 0.1.4 improvements on 2026-12-20
+
+The 0.1.4 optimization cycle landed on `main` across checked AVX2 GEMV
+(`21957d0`), fused single-`KC` GEMM pack+check and CPUID cache-derived
+`MC`/`NC` blocking (`d432e68`, `8ccaf06`), and 1-stage `ThinSvd`
+bidiagonalization and `WorkspaceFrame` panel staging (`c488d09`,
+`44185b6`), followed by the `SymEig` threshold fix (`9fd3305`).
+
+- **Machine & build.** Same Linux x86-64 Intel Core Ultra 9 285H host
+  with AVX2 and FMA, Rust 1.100.0, `cargo build --release --locked -p
+  linearspan-bench --features ndarray-linalg` (opt-level 3, thin LTO, 1
+  CGU), CPU 2 for one-thread ecosystem runs and CPUs 0–3 for four-thread
+  runs, with NumPy 2.5.5, SciPy 1.18.1, Eigen 3.4.0 and CHOLMOD 5.3.4.
+- **Verification at `8ccaf06`.** `just ci`, `just lint-no-simd`, `just
+  miri` (92 core + 126 BLAS tests), `just miri-avx2` (126 BLAS tests),
+  and the release oracle suites all passed (NIST StRD 6/6, faer 0.23
+  13/13, AMD 4/4, NumPy/SciPy 37/37, analytic 19/19).
+- **Full 4-suite ecosystem check (`v0.1.3` vs `8ccaf06`, 3 runs).**
+  `compare_benchmarks.py --release-0-1 --all-rivals` passed with exit
+  code 0, 0 `OVER`, and 0 LinearSpan validation failures (89/98 required
+  wins with 9 `WITHIN`, and 167/173 follow-up wins with 5 `WITHIN` and
+  1 invalid baseline [nalgebra `ThinSvd 1024`]).
+
+Selected side-by-side 3-run ecosystem medians (`v0.1.3` vs `8ccaf06`):
+
+| Workload | Threads | Baseline | `v0.1.3` | `8ccaf06` | Change | Ratio vs baseline |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| GEMV, 252 × 1,000 (C) | 1 | NumPy | 16.97 µs | 15.06 µs | −11.3% | 0.741× (loss → win) |
+| GEMV, 252 × 1,000 (C) | 1 | faer | 16.92 µs | 15.08 µs | −10.9% | 0.599× |
+| GEMM, 256 × 256 (F) | 1 | faer | 458.30 µs | 453.04 µs | −1.15% | 0.992× (loss → win) |
+| Thin SVD, 128 × 128 (F) | 1 | faer | 1,132.7 µs | 1,111.3 µs | −1.89% | 0.659× |
+| Thin SVD, 256 × 256 (F) | 1 | faer | 5,613.4 µs | 5,460.1 µs | −2.73% | 0.656× |
+| Thin SVD, 512 × 512 (F) | 1 | faer | 31,879.3 µs | 31,536.4 µs | −1.08% | 0.702× |
+| Thin SVD, 1,024 × 1,024 (F) | 1 | faer | 263.28 ms | 257.37 ms | −2.25% | 0.792× |
+| Thin SVD, 256 × 256 (F) | 4 | faer | 5,166.3 µs | 4,582.8 µs | −11.30% | 0.567× |
+| Thin SVD, 512 × 512 (F) | 4 | faer | 21,872.6 µs | 18,779.0 µs | −14.14% | 0.558× |
+| Thin SVD, 1,024 × 1,024 (F) | 4 | faer | 122.59 ms | 114.57 ms | −6.54% | 0.721× |
+
+The `8ccaf06` full 4-suite check flagged one regression: four-thread
+`SymEig 256 × 256` slowed from 2,077.6 µs (0.528× vs faer) to 3,862.8 µs
+(worst 1.239× vs faer, 1.387× vs NumPy) because `c488d09` lowered
+`tridiag::PARALLEL_SYMV_MIN` from 384 to 256 and relaxed the batch guard
+in `symeig.rs` from `>` to `>=`, launching three tiny parallel barriers
+even though `tridiag.rs` still ran zero parallel SYMVs at order 256.
+Commit `9fd3305` restored `PARALLEL_SYMV_MIN = 384` and the strict `>`
+batch guard, verified by interleaved four-thread ecosystem runs on CPUs
+0–3 (targeted re-measurement rather than a second full 4-suite rerun):
+
+- **4T `SymEig 256 × 256` (F, owned):** `2,431–2,712 µs` at `8ccaf06` →
+  `2,163–2,206 µs` at `9fd3305` (`min 2,103 µs`, `0.577×` vs faer,
+  `0.763×` vs NumPy; bimodal spikes eliminated).
+- **4T `SymEig 512 × 512` (F, owned):** `7,894–7,978 µs` at `9fd3305`
+  (`min 7,453 µs`, `0.481×` vs faer, `0.631×` vs NumPy).
+
 ## Current comparison protocol
 
 The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 11
