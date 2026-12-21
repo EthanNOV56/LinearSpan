@@ -37,9 +37,28 @@ fn short_blocks(h: &Mat<f64>, lo: usize, hi: usize) -> bool {
         && (lo + 2..hi).all(|i| h[(i, i - 1)] == 0.0 || h[(i - 1, i - 2)] == 0.0)
 }
 
-pub(super) struct Balance {
+pub(crate) struct Balance {
     pub(super) perm: Vec<usize>,
     pub(super) powers: Vec<i32>,
+}
+
+impl Balance {
+    pub(crate) fn new() -> Self {
+        Self {
+            perm: Vec::new(),
+            powers: Vec::new(),
+        }
+    }
+
+    pub(super) fn reset(&mut self, n: usize) -> linearspan_core::Result<()> {
+        crate::reuse::resize(&mut self.perm, n, 0)?;
+        for (idx, slot) in self.perm.iter_mut().enumerate() {
+            *slot = idx;
+        }
+        crate::reuse::resize(&mut self.powers, n, 0)?;
+        self.powers.fill(0);
+        Ok(())
+    }
 }
 
 /// Isolate zero-off-diagonal rows/columns via permutation similarity and balance the irreducible

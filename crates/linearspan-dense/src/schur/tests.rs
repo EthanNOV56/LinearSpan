@@ -573,3 +573,414 @@ fn isolated_large_value_keeps_subnormal_pair_in_its_own_units() {
     );
     assert_eq!(real_eigenvalues(a.as_ref()).unwrap(), expected);
 }
+
+#[test]
+fn blocked_hessenberg_matches_similarity_across_panel_cutoffs_and_subranges() {
+    use super::hessenberg::{hessenberg_workspace_bytes, reduce_to_hessenberg_in_frame};
+    use linearspan_core::Workspace;
+
+    for n in [3_usize, 7, 13, 23, 31, 33, 42, 63, 64, 65, 97] {
+        let mut s = 0x517C_C1B7_2722_0A95_u64 ^ (n as u64);
+        let a = Mat::from_fn(n, n, |_, _| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s as f64 / u64::MAX as f64) - 0.5
+        });
+
+        let mut h = a.clone();
+        let mut z = Mat::<f64>::zeros(n, n);
+        let bytes = hessenberg_workspace_bytes(n, true, Par::Seq).unwrap();
+        let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+        let cap = ws.capacity_bytes();
+
+        reduce_to_hessenberg_in_frame(&mut h, 0, n, true, Some(&mut z), Par::Seq, ws.scope())
+            .unwrap();
+        assert_eq!(ws.capacity_bytes(), cap);
+
+        // Strict upper-Hessenberg zeroing check.
+        for c in 0..n {
+            for r in (c + 2)..n {
+                assert_eq!(
+                    h[(r, c)],
+                    0.0,
+                    "nonzero below Hessenberg subdiagonal at ({r},{c})"
+                );
+            }
+        }
+        // Orthogonality ||Z^T Z - I||_F and similarity ||A - Z H Z^T||_F / ||A||_F.
+        let mut ztz = gemm(z.as_ref().transpose(), z.as_ref(), Par::Seq).unwrap();
+        for i in 0..n {
+            ztz[(i, i)] -= 1.0;
+        }
+        assert!(frobenius_norm(ztz.as_ref()).unwrap() <= 1e-13);
+
+        let zh = gemm(z.as_ref(), h.as_ref(), Par::Seq).unwrap();
+        let zhzt = gemm(zh.as_ref(), z.as_ref().transpose(), Par::Seq).unwrap();
+        let diff = Mat::from_fn(n, n, |r, c| a[(r, c)] - zhzt[(r, c)]);
+        let rel = frobenius_norm(diff.as_ref()).unwrap() / frobenius_norm(a.as_ref()).unwrap();
+        assert!(
+            rel <= 1e-13,
+            "Hessenberg reconstruction error {rel:e} at n={n}"
+        );
+    }
+}
+
+#[test]
+fn workspace_reuse_holds_zero_growth_under_nan_poisoning_across_regimes() {
+    use super::{
+        balance::Balance, factor_schur_with_workspace, real_eigenvalues_with_workspace,
+        schur_workspace_bytes,
+    };
+    use linearspan_core::Workspace;
+
+    let max_n = 160_usize;
+    let bytes_full = schur_workspace_bytes(max_n, true, Par::Seq).unwrap();
+    let bytes_vals = schur_workspace_bytes(max_n, false, Par::Seq).unwrap();
+    assert!(bytes_vals <= bytes_full);
+    assert!(
+        schur_workspace_bytes(256, false, Par::Seq).unwrap()
+            < schur_workspace_bytes(256, true, Par::Seq).unwrap()
+    );
+
+    let mut ws_full = Workspace::with_capacity_bytes(bytes_full).unwrap();
+    let mut ws_vals = Workspace::with_capacity_bytes(bytes_vals).unwrap();
+    let cap_full = ws_full.capacity_bytes();
+    let cap_vals = ws_vals.capacity_bytes();
+
+    let mut t = Mat::<f64>::zeros(max_n, max_n);
+    let mut z = Mat::<f64>::zeros(max_n, max_n);
+    let mut h_work = Mat::<f64>::zeros(max_n, max_n);
+    let mut eigs_full = Vec::with_capacity(max_n);
+    let mut eigs_vals = Vec::with_capacity(max_n);
+    let mut balance = Balance::new();
+    balance.reset(max_n).unwrap();
+    let eigs_full_cap = eigs_full.capacity();
+    let eigs_vals_cap = eigs_vals.capacity();
+
+    for &n in &[1_usize, 2, 15, 33, 41, 64, 65, 128, 160, 63] {
+        let mut s = 0x1234_5678_9ABC_DEF0_u64 + n as u64;
+        let a = Mat::from_fn(n, n, |_, _| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s as f64 / u64::MAX as f64) - 0.5
+        });
+
+        // Resize t/z/h_work once per distinct shape; verify repeated runs at the same shape
+        // neither grow Workspace nor reallocate output buffers even when scratch is NaN-poisoned!
+        for pass in 0..2 {
+            ws_full
+                .try_alloc::<f64>(cap_full / 8)
+                .unwrap()
+                .0
+                .fill(f64::NAN);
+            ws_vals
+                .try_alloc::<f64>(cap_vals / 8)
+                .unwrap()
+                .0
+                .fill(f64::NAN);
+
+            let t_ptr = t.as_ref().try_as_col_major_slice().map(|s| s.as_ptr());
+            let z_ptr = z.as_ref().try_as_col_major_slice().map(|s| s.as_ptr());
+            let h_ptr = h_work.as_ref().try_as_col_major_slice().map(|s| s.as_ptr());
+
+            factor_schur_with_workspace(
+                a.as_ref(),
+                &mut t,
+                &mut z,
+                &mut eigs_full,
+                &mut balance,
+                Par::Seq,
+                &mut ws_full,
+            )
+            .unwrap();
+            real_eigenvalues_with_workspace(
+                a.as_ref(),
+                &mut h_work,
+                &mut eigs_vals,
+                Par::Seq,
+                &mut ws_vals,
+            )
+            .unwrap();
+
+            assert_eq!(ws_full.capacity_bytes(), cap_full, "ws_full grew at n={n}");
+            assert_eq!(ws_vals.capacity_bytes(), cap_vals, "ws_vals grew at n={n}");
+            assert_eq!(eigs_full.capacity(), eigs_full_cap);
+            assert_eq!(eigs_vals.capacity(), eigs_vals_cap);
+            if pass == 1 {
+                assert_eq!(
+                    t.as_ref().try_as_col_major_slice().map(|s| s.as_ptr()),
+                    t_ptr
+                );
+                assert_eq!(
+                    z.as_ref().try_as_col_major_slice().map(|s| s.as_ptr()),
+                    z_ptr
+                );
+                assert_eq!(
+                    h_work.as_ref().try_as_col_major_slice().map(|s| s.as_ptr()),
+                    h_ptr
+                );
+            }
+
+            let a_norm = frobenius_norm(a.as_ref()).unwrap().max(1.0);
+            assert_eigs_multiset_close(&eigs_full, &eigs_vals, 1e-11 * a_norm);
+        }
+    }
+}
+
+#[test]
+fn dlaexc_swaps_all_four_block_combinations_preserving_similarity_and_orthogonality() {
+    use super::aed::dlaexc_swap;
+
+    // 5x5 block upper-triangular Schur matrix with:
+    //   [0..1]: 1x1 real eigenvalue 4.0
+    //   [1..3]: 2x2 conjugate pair 1.0 +- 2.0i
+    //   [3..5]: 2x2 conjugate pair -2.0 +- 1.5i
+    let mut t0 = Mat::<f64>::zeros(5, 5);
+    t0[(0, 0)] = 4.0;
+    t0[(0, 1)] = 0.7;
+    t0[(0, 2)] = -0.3;
+    t0[(0, 3)] = 0.5;
+    t0[(0, 4)] = -0.2;
+
+    t0[(1, 1)] = 1.0;
+    t0[(1, 2)] = 2.0;
+    t0[(2, 1)] = -2.0;
+    t0[(2, 2)] = 1.0;
+    t0[(1, 3)] = -0.4;
+    t0[(1, 4)] = 0.9;
+    t0[(2, 3)] = 0.6;
+    t0[(2, 4)] = -0.8;
+
+    t0[(3, 3)] = -2.0;
+    t0[(3, 4)] = 1.5;
+    t0[(4, 3)] = -1.5;
+    t0[(4, 4)] = -2.0;
+
+    let mut t = t0.clone();
+    let mut v = Mat::<f64>::zeros(5, 5);
+    for i in 0..5 {
+        v[(i, i)] = 1.0;
+    }
+
+    // 1x1 <-> 2x2 at j1 = 0 -> [0..2] becomes 1 +- 2i, [2..3] becomes 4.0
+    assert!(dlaexc_swap(t.as_mut(), v.as_mut(), 0, 1, 2));
+    assert!((t[(0, 0)] - 1.0).abs() <= 1e-13 && (t[(2, 2)] - 4.0).abs() <= 1e-13);
+
+    // 1x1 <-> 2x2 at j1 = 2 -> [2..4] becomes -2 +- 1.5i, [4..5] becomes 4.0
+    assert!(dlaexc_swap(t.as_mut(), v.as_mut(), 2, 1, 2));
+    assert!((t[(4, 4)] - 4.0).abs() <= 1e-13);
+
+    // 2x2 <-> 2x2 at j1 = 0 -> [0..2] becomes -2 +- 1.5i, [2..4] becomes 1 +- 2i
+    assert!(dlaexc_swap(t.as_mut(), v.as_mut(), 0, 2, 2));
+    assert!((t[(0, 0)] - (-2.0)).abs() <= 1e-13 && (t[(2, 2)] - 1.0).abs() <= 1e-13);
+
+    // 2x2 <-> 1x1 at j1 = 2 -> [2..3] becomes 4.0, [3..5] becomes 1 +- 2i
+    assert!(dlaexc_swap(t.as_mut(), v.as_mut(), 2, 2, 1));
+    assert!((t[(2, 2)] - 4.0).abs() <= 1e-13 && (t[(3, 3)] - 1.0).abs() <= 1e-13);
+
+    // 1x1 <-> 1x1 check on trailing real blocks after appending a 1x1 test matrix.
+    let mut t11 = Mat::from_row_major_slice(&[3.0, 1.25, 0.0, -5.0], 2, 2).unwrap();
+    let mut v11 = Mat::from_row_major_slice(&[1.0, 0.0, 0.0, 1.0], 2, 2).unwrap();
+    assert!(dlaexc_swap(t11.as_mut(), v11.as_mut(), 0, 1, 1));
+    assert!((t11[(0, 0)] - (-5.0)).abs() <= 1e-13 && (t11[(1, 1)] - 3.0).abs() <= 1e-13);
+    assert_eq!(t11[(1, 0)], 0.0);
+
+    // Verify full orthogonality V^T V = I and exact similarity V T V^T = T0.
+    let mut vtv = gemm(v.as_ref().transpose(), v.as_ref(), Par::Seq).unwrap();
+    for i in 0..5 {
+        vtv[(i, i)] -= 1.0;
+    }
+    assert!(frobenius_norm(vtv.as_ref()).unwrap() <= 1e-14);
+    let vt = gemm(v.as_ref(), t.as_ref(), Par::Seq).unwrap();
+    let vtvt = gemm(vt.as_ref(), v.as_ref().transpose(), Par::Seq).unwrap();
+    let diff = Mat::from_fn(5, 5, |r, c| t0[(r, c)] - vtvt[(r, c)]);
+    assert!(frobenius_norm(diff.as_ref()).unwrap() <= 1e-13);
+}
+
+#[test]
+fn stagnation_fallback_small_n_hessenberg_and_nested_aed_n600_zero_growth() {
+    use super::{
+        balance::Balance,
+        dlahqr::converge_block_in_place_fallback,
+        factor_schur_with_workspace,
+        hessenberg::{hessenberg_workspace_bytes, reduce_to_hessenberg_in_frame},
+        real_eigenvalues_with_workspace, schur_workspace_bytes,
+    };
+    use linearspan_core::Workspace;
+
+    // 1. Exact workspace sizing for all small `n < HESS_NB_MAX` with `want_z = false` and `want_z = true`.
+    for n in [3_usize, 5, 11, 12, 17, 23, 25, 31] {
+        let mut s = 0xCAFE_BABE_u64 + n as u64;
+        let a = Mat::from_fn(n, n, |_, _| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s as f64 / u64::MAX as f64) - 0.5
+        });
+        for want_z in [false, true] {
+            let bytes = hessenberg_workspace_bytes(n, want_z, Par::Seq).unwrap();
+            let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+            let cap = ws.capacity_bytes();
+            let mut h = a.clone();
+            let mut z = Mat::<f64>::zeros(n, n);
+            reduce_to_hessenberg_in_frame(
+                &mut h,
+                0,
+                n,
+                want_z,
+                want_z.then_some(&mut z),
+                Par::Seq,
+                ws.scope(),
+            )
+            .unwrap();
+            assert_eq!(
+                ws.capacity_bytes(),
+                cap,
+                "hessenberg grew at n={n}, want_z={want_z}"
+            );
+        }
+    }
+
+    // 2. Stagnation fallback `converge_block_in_place_fallback` on `m > DLAHQR_CROSSOVER` (`m = 122`)
+    //    with interior `[lo..hi) = [3..125)` inside `n = 128`, requiring strictly `0` workspace bytes!
+    let n_fb = 128_usize;
+    let lo_fb = 3_usize;
+    let hi_fb = 125_usize;
+    let mut s = 0xDEAD_BEEF_1234_u64;
+    let mut a_fb = Mat::<f64>::zeros(n_fb, n_fb);
+    // Block upper-triangular around `[lo_fb..hi_fb)` with upper-Hessenberg interior and dense off-diagonal couplings.
+    for c in 0..n_fb {
+        let r_max = if (lo_fb..hi_fb).contains(&c) {
+            (c + 1).min(hi_fb - 1)
+        } else {
+            c
+        };
+        for r in 0..=r_max {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            a_fb[(r, c)] = (s as f64 / u64::MAX as f64) - 0.5;
+        }
+    }
+    let mut h_fb = a_fb.clone();
+    let mut z_fb = Mat::<f64>::zeros(n_fb, n_fb);
+    for i in 0..n_fb {
+        z_fb[(i, i)] = 1.0;
+    }
+    converge_block_in_place_fallback(h_fb.as_mut(), Some(z_fb.as_mut()), lo_fb, hi_fb, true)
+        .unwrap();
+    let mut ztz = gemm(z_fb.as_ref().transpose(), z_fb.as_ref(), Par::Seq).unwrap();
+    for i in 0..n_fb {
+        ztz[(i, i)] -= 1.0;
+    }
+    assert!(frobenius_norm(ztz.as_ref()).unwrap() <= 1e-12);
+    let zh = gemm(z_fb.as_ref(), h_fb.as_ref(), Par::Seq).unwrap();
+    let recon = gemm(zh.as_ref(), z_fb.as_ref().transpose(), Par::Seq).unwrap();
+    let diff = Mat::from_fn(n_fb, n_fb, |r, c| a_fb[(r, c)] - recon[(r, c)]);
+    assert!(
+        frobenius_norm(diff.as_ref()).unwrap() / frobenius_norm(a_fb.as_ref()).unwrap() <= 1e-12
+    );
+
+    // 3. Large `n = 592` (`>= 590`, so `nw = 96 > DLAHQR_CROSSOVER = 75`) exercising recursive
+    //    zero-alloc nested AED (`schur_qr_driver_in_frame` on `96 x 96` inside `WorkspaceFrame`)
+    //    plus `592 x 96` off-diagonal GEMM flushes while running in < 0.5s in debug scalar builds!
+    let n_big = 592_usize;
+    let a_big = Mat::from_fn(n_big, n_big, |r, c| {
+        if r > c + 1 {
+            0.0
+        } else if r == c + 1 {
+            if c >= 500 { 0.5 } else { 1e-3 }
+        } else if r == c {
+            (r as f64) * 2.0 + 1.0
+        } else if c <= r + 3 {
+            (((3 * r + 5 * c + 1) % 19) as f64 - 9.0) * 0.05
+        } else {
+            0.0
+        }
+    });
+    let bytes_big_full = schur_workspace_bytes(n_big, true, Par::Auto).unwrap();
+    let bytes_big_vals = schur_workspace_bytes(n_big, false, Par::Auto).unwrap();
+    let mut ws_big_full = Workspace::with_capacity_bytes(bytes_big_full).unwrap();
+    let mut ws_big_vals = Workspace::with_capacity_bytes(bytes_big_vals).unwrap();
+    let cap_big_full = ws_big_full.capacity_bytes();
+    let cap_big_vals = ws_big_vals.capacity_bytes();
+
+    let mut t_big = Mat::<f64>::zeros(n_big, n_big);
+    let mut z_big = Mat::<f64>::zeros(n_big, n_big);
+    let mut h_big = Mat::<f64>::zeros(n_big, n_big);
+    let mut eigs_big_full = Vec::with_capacity(n_big);
+    let mut eigs_big_vals = Vec::with_capacity(n_big);
+    let mut bal_big = Balance::new();
+    bal_big.reset(n_big).unwrap();
+
+    factor_schur_with_workspace(
+        a_big.as_ref(),
+        &mut t_big,
+        &mut z_big,
+        &mut eigs_big_full,
+        &mut bal_big,
+        Par::Auto,
+        &mut ws_big_full,
+    )
+    .unwrap();
+    real_eigenvalues_with_workspace(
+        a_big.as_ref(),
+        &mut h_big,
+        &mut eigs_big_vals,
+        Par::Auto,
+        &mut ws_big_vals,
+    )
+    .unwrap();
+    assert_eq!(ws_big_full.capacity_bytes(), cap_big_full);
+    assert_eq!(ws_big_vals.capacity_bytes(), cap_big_vals);
+
+    // Use `panel_gemm_with_frame` (rather than checked `gemm`, which rejects `< 2^-1075` off-diagonal
+    // inner products of exponentially localized banded Schur vectors) to verify orthogonality and
+    // similarity residual `||A Z - Z T||_F / ||A||_F <= 1e-12`.
+    let mut check_ws = Workspace::with_capacity_bytes(
+        linearspan_blas::blas3::gemm_workspace_bytes(n_big, n_big, n_big, Par::Seq).unwrap(),
+    )
+    .unwrap();
+    let mut ztz_big = Mat::<f64>::zeros(n_big, n_big);
+    super::panel_gemm_with_frame(
+        0.0,
+        ztz_big.as_mut(),
+        1.0,
+        z_big.as_ref().transpose(),
+        z_big.as_ref(),
+        Par::Seq,
+        check_ws.scope(),
+    )
+    .unwrap();
+    for i in 0..n_big {
+        ztz_big[(i, i)] -= 1.0;
+    }
+    assert!(frobenius_norm(ztz_big.as_ref()).unwrap() <= 1e-12);
+
+    let mut az_big = Mat::<f64>::zeros(n_big, n_big);
+    super::panel_gemm_with_frame(
+        0.0,
+        az_big.as_mut(),
+        1.0,
+        a_big.as_ref(),
+        z_big.as_ref(),
+        Par::Seq,
+        check_ws.scope(),
+    )
+    .unwrap();
+    super::panel_gemm_with_frame(
+        1.0,
+        az_big.as_mut(),
+        -1.0,
+        z_big.as_ref(),
+        t_big.as_ref(),
+        Par::Seq,
+        check_ws.scope(),
+    )
+    .unwrap();
+    let norm_big = frobenius_norm(a_big.as_ref()).unwrap();
+    assert!(frobenius_norm(az_big.as_ref()).unwrap() / norm_big <= 1e-12);
+    assert_eigs_multiset_close(&eigs_big_full, &eigs_big_vals, 1e-10 * norm_big);
+}
