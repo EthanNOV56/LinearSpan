@@ -61,6 +61,23 @@ fn use_wy_slabs(n: usize, par: Par) -> bool {
     crate::spectral::slab_wy(n, par) || parallel_basis(n, par)
 }
 
+/// Resolve [`Par::Auto`] once against the whole $n \times n$ factorization work threshold so
+/// inner panel updates (`syr2k_lower_into`) and Cuppen D&C half-block GEMMs (`dlaed3`) are not
+/// re-gated against the rectangular standalone `32M`-FMA GEMM cutoff.
+#[inline]
+fn resolve_symeig_par(n: usize, par: Par) -> Par {
+    let effective = match par {
+        Par::Auto => auto_factor_par(n, n),
+        other => other,
+    };
+    let budget = effective.partition_budget();
+    if budget <= 1 {
+        Par::Seq
+    } else {
+        Par::Threads(budget)
+    }
+}
+
 /// Scale `v` by $2^{\text{exp}}$ for an arbitrary `i64` shift without `i32` wraparound.
 #[inline]
 fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
@@ -154,55 +171,150 @@ fn is_diagonal(a: MatRef<'_, f64>) -> bool {
     (0..n).all(|j| (0..n).all(|i| i == j || a[(i, j)] == 0.))
 }
 
-// Scan the columns in the same pool as the subsequent reduction. Each
-// band computes its own extrema on validated input. Keep the canonical
-// column-major index even when two workers find invalid entries.
-fn check_input(a: MatRef<'_, f64>, par: Par) -> Result<Option<(f64, f64)>> {
-    let n = a.nrows();
-    if n < tridiag::PARALLEL_SYMV_MIN
-        || a.try_as_col_major_slice().is_none()
-        || par.partition_budget() == 1
-    {
-        validate_finite_mat_named("a", a)?;
-        return Ok(None);
-    }
-    let mut parts = [(f64::INFINITY, 0.0); 4];
-    crate::spectral::parallel_segments(par, &mut parts, 2, |start, group| {
-        for (i, bounds) in (start..).zip(group) {
-            let lo = i * n / 4;
-            let block = a.subcols(lo, (i + 1) * n / 4 - lo)?;
-            validate_finite_mat_named("a", block).map_err(|error| match error {
-                Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
-                    name,
-                    index: lo * n + index,
-                },
-                other => other,
-            })?;
-            *bounds = crate::spectral::magnitude_bounds(block);
+#[inline]
+fn scan_slice_bounds(slice: &[f64]) -> Option<(f64, f64)> {
+    let mut ok = true;
+    let mut lo = [f64::INFINITY; 8];
+    let mut hi = [0.0_f64; 8];
+    let (chunks, tail) = slice.as_chunks::<8>();
+    for chunk in chunks {
+        for k in 0..8 {
+            let v = chunk[k];
+            ok &= v.is_finite();
+            let mag = v.abs();
+            if (mag != 0.0) & (mag < lo[k]) {
+                lo[k] = mag;
+            }
+            if mag > hi[k] {
+                hi[k] = mag;
+            }
         }
-        Ok(())
-    })?;
-    Ok(parts
-        .into_iter()
-        .reduce(|(lo, hi), (x, y)| (lo.min(x), hi.max(y))))
+    }
+    let mut min_nz = lo.into_iter().fold(f64::INFINITY, f64::min);
+    let mut max_abs = hi.into_iter().fold(0.0_f64, f64::max);
+    for &v in tail {
+        ok &= v.is_finite();
+        let mag = v.abs();
+        if (mag != 0.0) & (mag < min_nz) {
+            min_nz = mag;
+        }
+        if mag > max_abs {
+            max_abs = mag;
+        }
+    }
+    ok.then_some((min_nz, max_abs))
 }
 
-// Keep transposed reads within a stripe. Independent bands of output
-// columns can be filled in parallel without changing the rounding of
-// symmetric_avg. Split by triangular area for long columns.
-fn copy_lower(input: &[f64], work: &mut [f64], n: usize, par: Par) -> Result<()> {
+fn scan_strided_row_bounds(block: MatRef<'_, f64>) -> Option<(f64, f64)> {
+    if let Some(flat) = block.try_as_row_major_slice() {
+        return scan_slice_bounds(flat);
+    }
+    let (data, stride) = block.try_strided_row_major()?;
+    let (nrows, ncols) = block.shape();
+    let mut min_nz = f64::INFINITY;
+    let mut max_abs = 0.0_f64;
+    for r in 0..nrows {
+        let (lo, hi) = scan_slice_bounds(&data[r * stride..r * stride + ncols])?;
+        min_nz = min_nz.min(lo);
+        max_abs = max_abs.max(hi);
+    }
+    Some((min_nz, max_abs))
+}
+
+// Scan columns (or contiguous row strips for RowMajor views) in the same pool
+// as the subsequent reduction. Each band computes its own extrema on validated
+// input. Keep the canonical column-major index even when two workers find
+// invalid entries.
+fn check_input(a: MatRef<'_, f64>, par: Par) -> Result<Option<(f64, f64)>> {
+    let n = a.nrows();
+    if n > tridiag::PARALLEL_SYMV_MIN && par.partition_budget() > 1 {
+        if a.is_col_major() {
+            let mut parts = [(f64::INFINITY, 0.0); 4];
+            crate::spectral::parallel_segments(par, &mut parts, 2, |start, group| {
+                for (i, bounds) in (start..).zip(group) {
+                    let lo = i * n / 4;
+                    let block = a.subcols(lo, (i + 1) * n / 4 - lo)?;
+                    validate_finite_mat_named("a", block).map_err(|error| match error {
+                        Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
+                            name,
+                            index: lo * n + index,
+                        },
+                        other => other,
+                    })?;
+                    *bounds = crate::spectral::magnitude_bounds(block);
+                }
+                Ok(())
+            })?;
+            return Ok(parts
+                .into_iter()
+                .reduce(|(lo, hi), (x, y)| (lo.min(x), hi.max(y))));
+        }
+        if a.is_row_major() {
+            let mut parts = [None; 4];
+            crate::spectral::parallel_segments(par, &mut parts, 2, |start, group| {
+                for (i, slot) in (start..).zip(group) {
+                    let lo = i * n / 4;
+                    let block = a.subrows(lo, (i + 1) * n / 4 - lo)?;
+                    *slot = scan_strided_row_bounds(block);
+                }
+                Ok(())
+            })?;
+            let mut min_nz = f64::INFINITY;
+            let mut max_abs = 0.0_f64;
+            for part in parts {
+                let Some((lo, hi)) = part else {
+                    validate_finite_mat_named("a", a)?;
+                    return Ok(None);
+                };
+                min_nz = min_nz.min(lo);
+                max_abs = max_abs.max(hi);
+            }
+            return Ok(Some((min_nz, max_abs)));
+        }
+    }
+
+    if let Some(flat) = a.try_as_col_major_slice() {
+        if let Some(bounds) = scan_slice_bounds(flat) {
+            return Ok(Some(bounds));
+        }
+    } else if a.is_row_major()
+        && let Some(bounds) = scan_strided_row_bounds(a)
+    {
+        return Ok(Some(bounds));
+    }
+    validate_finite_mat_named("a", a)?;
+    Ok(None)
+}
+
+// Keep transposed reads within a 32x32 L1-resident stripe. Independent bands
+// of output columns can be filled in parallel without changing the rounding of
+// symmetric_avg, preserving 0-ULP parity between ColMajor and RowMajor layouts
+// (including asymmetric signed zeros) and leaving the strict upper triangle of
+// `work` untouched.
+fn copy_lower_strided<const ROW_MAJOR: bool>(
+    input: &[f64],
+    ld: usize,
+    work: &mut [f64],
+    n: usize,
+    par: Par,
+) -> Result<()> {
     let copy = |lo: usize, batch: &mut [f64]| {
         const STRIPE: usize = 32;
         for start in (lo..n).step_by(STRIPE) {
             let end = n.min(start + STRIPE);
             for (j, col) in (lo..end).zip(batch.chunks_exact_mut(n)) {
                 for i in start.max(j)..end {
-                    col[i] = symmetric_avg(input[j * n + i], input[i * n + j]);
+                    let (aij, aji) = if ROW_MAJOR {
+                        (input[i * ld + j], input[j * ld + i])
+                    } else {
+                        (input[j * ld + i], input[i * ld + j])
+                    };
+                    col[i] = symmetric_avg(aij, aji);
                 }
             }
         }
     };
-    if n < tridiag::PARALLEL_SYMV_MIN || par.partition_budget() < 2 {
+    if n <= tridiag::PARALLEL_SYMV_MIN || par.partition_budget() < 2 {
         copy(0, work);
         return Ok(());
     }
@@ -237,7 +349,7 @@ impl SymEig {
     /// [`Error::ConvergenceFailure`] if tridiagonal QR fails to converge, or
     /// [`Error::AllocationFailed`] on allocation failure.
     pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
-        Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+        Self::factor_with_par(a, Par::Auto)
     }
 
     /// Compute the symmetric eigendecomposition $A = Q \Lambda Q^\top$ of `a` using an explicit
@@ -248,13 +360,18 @@ impl SymEig {
     /// Same error conditions as [`Self::factor`].
     pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
         let mut out = SymEigBuffer::new();
-        let mut compute = |policy| Self::compute(a, policy, &mut out, &mut Workspace::new(), false);
-        // Every long reflector tail launches a parallel SYMV. Enter the
-        // pool once for the factorization instead of once per column.
-        if a.nrows() > tridiag::PARALLEL_SYMV_MIN && a.nrows() == a.ncols() {
-            par.with_batch(|batch| batch.run(compute))?;
+        let resolved = if a.nrows() == a.ncols() {
+            resolve_symeig_par(a.nrows(), par)
         } else {
-            compute(par)?;
+            Par::Seq
+        };
+        let mut compute = |policy| Self::compute(a, policy, &mut out, &mut Workspace::new(), false);
+        // Enter the pool once for the entire D&C factorization (input scan/copy,
+        // panel reductions, syr2k trailing updates, D&C tree/merges, and WY slabs).
+        if resolved.partition_budget() > 1 && a.nrows() >= SYMEIG_DC_THRESHOLD {
+            resolved.with_batch(|batch| batch.run(compute))?;
+        } else {
+            compute(resolved)?;
         }
         Ok(out.output)
     }
@@ -288,6 +405,7 @@ impl SymEig {
         use crate::reuse::{resize, resize_mat};
 
         let n = validate_non_empty_square_mat("SymEig::factor", a)?;
+        let par = resolve_symeig_par(n, par);
         let bounds = check_input(a, par)?;
         let SymEigBuffer {
             output:
@@ -356,23 +474,37 @@ impl SymEig {
         let reduced = reduced && !scaling.use_qr();
         // Only the lower triangle participates in the reduction.
         if global_shift == 0
-            && let (Some(input), Some(work)) = (
-                a.try_as_col_major_slice(),
-                work.try_as_col_major_slice_mut(),
-            )
+            && let Some(work_slice) = work.try_as_col_major_slice_mut()
         {
-            copy_lower(input, work, n, par)?;
+            if let Some((input, ld)) = a.try_strided_col_major() {
+                copy_lower_strided::<false>(input, ld, work_slice, n, par)?;
+            } else if let Some((input, ld)) = a.try_strided_row_major() {
+                copy_lower_strided::<true>(input, ld, work_slice, n, par)?;
+            } else {
+                for j in 0..n {
+                    work[(j, j)] = a[(j, j)];
+                    for i in (j + 1)..n {
+                        work[(i, j)] = symmetric_avg(a[(i, j)], a[(j, i)]);
+                    }
+                }
+            }
         } else {
-            for j in 0..n {
-                work[(j, j)] = scale_by_pow2_exp(a[(j, j)], global_shift);
-                for i in (j + 1)..n {
-                    work[(i, j)] = if global_shift > 0 {
-                        let aij = scale_by_pow2_exp(a[(i, j)], global_shift);
-                        let aji = scale_by_pow2_exp(a[(j, i)], global_shift);
-                        0.5 * (aij + aji)
-                    } else {
-                        scale_by_pow2_exp(symmetric_avg(a[(i, j)], a[(j, i)]), global_shift)
-                    };
+            const STRIPE: usize = 32;
+            for start in (0..n).step_by(STRIPE) {
+                let end = n.min(start + STRIPE);
+                for j in 0..end {
+                    if j >= start {
+                        work[(j, j)] = scale_by_pow2_exp(a[(j, j)], global_shift);
+                    }
+                    for i in start.max(j + 1)..end {
+                        work[(i, j)] = if global_shift > 0 {
+                            let aij = scale_by_pow2_exp(a[(i, j)], global_shift);
+                            let aji = scale_by_pow2_exp(a[(j, i)], global_shift);
+                            0.5 * (aij + aji)
+                        } else {
+                            scale_by_pow2_exp(symmetric_avg(a[(i, j)], a[(j, i)]), global_shift)
+                        };
+                    }
                 }
             }
         }
@@ -970,37 +1102,48 @@ mod tests {
         a[(2, n / 2)] = -f64::MAX;
         a[(8, 6)] = -0.0;
         a[(6, 8)] = 0.0;
-        let input = a.try_as_col_major_slice().unwrap();
+        let a_rm = a.to_row_major();
+        let input_cm = a.try_as_col_major_slice().unwrap();
+        let input_rm = a_rm.try_as_row_major_slice().unwrap();
         for workers in [2, 3, 4, 8] {
             let par = Par::Threads(workers);
             assert_eq!(
                 super::check_input(a.as_ref(), par).unwrap(),
                 Some((f64::from_bits(1), f64::MAX))
             );
-            let mut out = vec![f64::NAN; n * n];
-            super::copy_lower(input, &mut out, n, par).unwrap();
+            assert_eq!(
+                super::check_input(a_rm.as_ref(), par).unwrap(),
+                Some((f64::from_bits(1), f64::MAX))
+            );
+            let mut out_cm = vec![f64::NAN; n * n];
+            let mut out_rm = vec![f64::NAN; n * n];
+            super::copy_lower_strided::<false>(input_cm, n, &mut out_cm, n, par).unwrap();
+            super::copy_lower_strided::<true>(input_rm, n, &mut out_rm, n, par).unwrap();
             for j in 0..n {
                 for i in 0..j {
-                    assert!(out[j * n + i].is_nan());
+                    assert!(out_cm[j * n + i].is_nan());
+                    assert!(out_rm[j * n + i].is_nan());
                 }
                 for i in j..n {
-                    assert_eq!(
-                        out[j * n + i].to_bits(),
-                        super::symmetric_avg(a[(i, j)], a[(j, i)]).to_bits()
-                    );
+                    let want = super::symmetric_avg(a[(i, j)], a[(j, i)]).to_bits();
+                    assert_eq!(out_cm[j * n + i].to_bits(), want);
+                    assert_eq!(out_rm[j * n + i].to_bits(), want);
                 }
             }
         }
         let j = n / 2 + 3;
         a[(n - 1, j)] = f64::INFINITY;
         a[(0, n - 1)] = f64::NAN;
-        assert_eq!(
-            super::check_input(a.as_ref(), Par::Threads(4)),
-            Err(Error::NonFiniteInput {
-                name: "a".to_owned(),
-                index: j * n + n - 1
-            })
-        );
+        let a_rm_bad = a.to_row_major();
+        for bad in [a.as_ref(), a_rm_bad.as_ref()] {
+            assert_eq!(
+                super::check_input(bad, Par::Threads(4)),
+                Err(Error::NonFiniteInput {
+                    name: "a".to_owned(),
+                    index: j * n + n - 1
+                })
+            );
+        }
     }
 
     #[cfg(feature = "rayon")]

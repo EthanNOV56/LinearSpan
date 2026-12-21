@@ -981,3 +981,279 @@ fn exact_cancellation_does_not_hide_a_surviving_tiny_projection() {
         Err(Error::NumericalInstability { .. })
     ));
 }
+
+#[test]
+fn symeig_1t_vs_4t_auto_and_row_major_preserve_zero_ulp_parity_and_canonical_nan_offsets() {
+    // Cover even, odd, prime-adjacent, and threshold-crossing orders across D&C 4-way fork
+    // and parallel SYMV boundaries (`N = 256, 383, 512` plus `255, 257`).
+    for &n in &[255_usize, 256, 257, 383, 512] {
+        let mut a_cm = Mat::from_fn(n, n, |i, j| {
+            // Deliberately asymmetric input so `(A + A^T) / 2` averaging is exercised in both layouts.
+            let base = (((i * 131 + j * 59 + i * j * 17 + 7) % 1009) as f64 - 504.0) / 256.0;
+            if i == j {
+                base + ((i % 11) as f64 - 5.0) * 0.375
+            } else {
+                base
+            }
+        });
+        // Include asymmetric signed zeros (`a[(8, 6)] = -0.0`, `a[(6, 8)] = +0.0`) to verify
+        // `symmetric_avg(a[(i, j)], a[(j, i)])` preserves identical sign bits across layouts.
+        a_cm[(8, 6)] = -0.0;
+        a_cm[(6, 8)] = 0.0;
+
+        let a_rm = a_cm.to_row_major();
+        let seq_cm = SymEig::factor_with_par(a_cm.as_ref(), Par::Seq).unwrap();
+
+        let a_sym = Mat::from_fn(n, n, |i, j| 0.5 * (a_cm[(i, j)] + a_cm[(j, i)]));
+        assert!(orthogonality_defect(seq_cm.eigenvectors()).unwrap() < 1e-12);
+        assert!(
+            reconstruction_error(
+                a_sym.as_ref(),
+                seq_cm.eigenvectors(),
+                seq_cm.eigenvalues(),
+                seq_cm.eigenvectors(),
+            )
+            .unwrap()
+                < 1e-12
+        );
+
+        let mut buf = SymEigBuffer::new();
+        let mut ws = Workspace::new();
+        SymEig::factor_into(
+            Mat::zeros(n, n).as_ref(),
+            Par::Threads(4),
+            &mut buf,
+            &mut ws,
+        )
+        .unwrap();
+        let warmed_cap_4t = ws.capacity_bytes();
+
+        let mut buf_auto = SymEigBuffer::new();
+        let mut ws_auto = Workspace::new();
+        SymEig::factor_into(
+            Mat::zeros(n, n).as_ref(),
+            Par::Auto,
+            &mut buf_auto,
+            &mut ws_auto,
+        )
+        .unwrap();
+        let warmed_cap_auto = ws_auto.capacity_bytes();
+
+        for (layout_label, view) in [("col-major", a_cm.as_ref()), ("row-major", a_rm.as_ref())] {
+            let auto_owned = SymEig::factor(view).unwrap();
+            for (k, (&got, &want)) in auto_owned
+                .eigenvalues()
+                .iter()
+                .zip(seq_cm.eigenvalues())
+                .enumerate()
+            {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "n={n} {layout_label} factor(Auto) eigenvalue[{k}] mismatch"
+                );
+            }
+            same_bits(auto_owned.eigenvectors(), seq_cm.eigenvectors());
+
+            ws_auto.reset();
+            let reused_auto =
+                SymEig::factor_into(view, Par::Auto, &mut buf_auto, &mut ws_auto).unwrap();
+            assert_eq!(
+                ws_auto.capacity_bytes(),
+                warmed_cap_auto,
+                "n={n} {layout_label} Auto grew warmed Workspace"
+            );
+            for (&got, &want) in reused_auto.eigenvalues().iter().zip(seq_cm.eigenvalues()) {
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+            same_bits(reused_auto.eigenvectors(), seq_cm.eigenvectors());
+
+            for par in [Par::Seq, Par::Threads(2), Par::Threads(3), Par::Threads(4)] {
+                let par_owned = SymEig::factor_with_par(view, par).unwrap();
+                for (k, (&got, &want)) in par_owned
+                    .eigenvalues()
+                    .iter()
+                    .zip(seq_cm.eigenvalues())
+                    .enumerate()
+                {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "n={n} {layout_label} {par:?} eigenvalue[{k}] mismatch"
+                    );
+                }
+                same_bits(par_owned.eigenvectors(), seq_cm.eigenvectors());
+
+                ws.reset();
+                let reused = SymEig::factor_into(view, par, &mut buf, &mut ws).unwrap();
+                assert_eq!(
+                    ws.capacity_bytes(),
+                    warmed_cap_4t,
+                    "n={n} {layout_label} {par:?} grew warmed Workspace"
+                );
+                for (&got, &want) in reused.eigenvalues().iter().zip(seq_cm.eigenvalues()) {
+                    assert_eq!(got.to_bits(), want.to_bits());
+                }
+                same_bits(reused.eigenvectors(), seq_cm.eigenvectors());
+            }
+        }
+    }
+
+    // Strided RowMajor and ColMajor subviews surrounded by NaN padding + canonical error offsets.
+    let n = 263_usize;
+    let pad = 5_usize;
+    let mut padded_rm = Mat::from_fn_row_major(n + pad, n + pad, |_, _| f64::NAN);
+    let mut padded_cm = Mat::from_fn(n + pad, n + pad, |_, _| f64::NAN);
+    for i in 0..n {
+        for j in 0..n {
+            let v = (((i * 73 + j * 41 + 11) % 509) as f64 - 254.0) / 128.0;
+            padded_rm[(i + 2, j + 3)] = v;
+            padded_cm[(i + 2, j + 3)] = v;
+        }
+    }
+    let sub_rm = padded_rm.as_ref().submatrix(2, 3, n, n).unwrap();
+    let sub_cm = padded_cm.as_ref().submatrix(2, 3, n, n).unwrap();
+    let eig_sub_cm = SymEig::factor_with_par(sub_cm, Par::Seq).unwrap();
+    let eig_sub_rm = SymEig::factor_with_par(sub_rm, Par::Threads(4)).unwrap();
+    for (&got, &want) in eig_sub_rm
+        .eigenvalues()
+        .iter()
+        .zip(eig_sub_cm.eigenvalues())
+    {
+        assert_eq!(got.to_bits(), want.to_bits());
+    }
+    same_bits(eig_sub_rm.eigenvectors(), eig_sub_cm.eigenvectors());
+
+    // Place two non-finite values in different row strips: `(row = 240, col = 10)` comes BEFORE
+    // `(row = 5, col = 200)` in canonical column-major order (`10 * n + 240 < 200 * n + 5`),
+    // even though `row = 5` is scanned by worker 0 in row-strip order!
+    padded_rm[(2 + 5, 3 + 200)] = f64::NAN;
+    padded_rm[(2 + 240, 3 + 10)] = f64::NEG_INFINITY;
+    let bad_rm = padded_rm.as_ref().submatrix(2, 3, n, n).unwrap();
+    for par in [Par::Seq, Par::Auto, Par::Threads(4)] {
+        assert_eq!(
+            SymEig::factor_with_par(bad_rm, par).unwrap_err(),
+            Error::NonFiniteInput {
+                name: "a".to_owned(),
+                index: 10 * n + 240,
+            }
+        );
+    }
+}
+
+#[test]
+fn indefinite_dc_tiny_split_diagonal_and_nearest_psd_256_preserve_accuracy_symmetry_and_workspace()
+{
+    // 1. Indefinite tridiagonal matrix with tiny split diagonal `d[n1 - 1] = 1e-40` alongside
+    //    `O(1)` coupling `e[n1 - 1] = 1.0`: regression guard against Dongarra-Sorensen `theta`
+    //    blowing up `|beta| / theta = 1e20` and destroying 53-bit eigenvalue accuracy.
+    for &n in &[128_usize, 256] {
+        let n1 = n / 2;
+        let a_trid = Mat::from_fn(n, n, |i, j| match i.abs_diff(j) {
+            0 if i == n1 - 1 => 1.0e-40,
+            0 => (((i * 29 + 7) % 19) as f64 - 9.0) * 0.25,
+            1 => 1.0,
+            _ => 0.0,
+        });
+        for par in [Par::Seq, Par::Threads(4)] {
+            let eig = SymEig::factor_with_par(a_trid.as_ref(), par).unwrap();
+            assert!(orthogonality_defect(eig.eigenvectors()).unwrap() < 1e-12);
+            assert!(
+                reconstruction_error(
+                    a_trid.as_ref(),
+                    eig.eigenvectors(),
+                    eig.eigenvalues(),
+                    eig.eigenvectors(),
+                )
+                .unwrap()
+                    < 1e-12,
+                "n={n} {par:?} indefinite tiny-split-diagonal lost reconstruction accuracy"
+            );
+        }
+    }
+
+    // 2. Indefinite `nearest_psd` & `nearest_psd_in_place` at D&C sizes (`N = 128, 255, 256, 257`),
+    //    verifying parity with `SymEig::factor` + `project_psd`, bitwise symmetry, RowMajor parity,
+    //    and constant warmed Workspace capacity across SPD-fast-path -> indefinite-D&C transitions.
+    for &n in &[128_usize, 255, 256, 257] {
+        let indef_cm = Mat::from_fn(n, n, |i, j| {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            (((lo * 97 + hi * 53 + lo * hi * 13 + 3) % 1021) as f64 - 510.0) / 512.0
+        });
+        let indef_rm = indef_cm.to_row_major();
+        let expected = SymEig::factor_with_par(indef_cm.as_ref(), Par::Seq)
+            .unwrap()
+            .project_psd(0.0)
+            .unwrap();
+        let exp_norm = frobenius_norm(expected.as_ref()).unwrap();
+
+        let got_cm = SymEig::nearest_psd(indef_cm.as_ref(), 0.0).unwrap();
+        let got_rm = SymEig::nearest_psd(indef_rm.as_ref(), 0.0).unwrap();
+        same_bits(got_cm.as_ref(), got_cm.as_ref().transpose());
+        same_bits(got_cm.as_ref(), got_rm.as_ref());
+
+        let diff = Mat::from_fn(n, n, |i, j| got_cm[(i, j)] - expected[(i, j)]);
+        let rel_err = frobenius_norm(diff.as_ref()).unwrap() / exp_norm;
+        assert!(
+            rel_err < 1e-12,
+            "n={n}: nearest_psd vs project_psd rel_err = {rel_err:e}"
+        );
+
+        // Warm Workspace on a strictly diagonally dominant SPD matrix (Gershgorin/Cholesky shortcut),
+        // poison Workspace with NaNs, then run indefinite D&C EVD clipping without growing capacity.
+        let spd = Mat::from_fn(n, n, |i, j| if i == j { (n as f64) + 4.0 } else { 0.125 });
+        let mut ws = Workspace::new();
+        let mut work = spd.clone();
+        SymEig::nearest_psd_in_place(work.as_mut(), 0.0, &mut ws).unwrap();
+        let warmed_cap = ws.capacity_bytes();
+        ws.try_alloc::<f64>(warmed_cap / 8)
+            .unwrap()
+            .0
+            .fill(f64::NAN);
+        ws.reset();
+
+        work.as_mut().copy_from(indef_cm.as_ref()).unwrap();
+        SymEig::nearest_psd_in_place(work.as_mut(), 0.0, &mut ws).unwrap();
+        assert_eq!(
+            ws.capacity_bytes(),
+            warmed_cap,
+            "n={n}: nearest_psd_in_place grew Workspace on SPD -> indefinite D&C transition"
+        );
+        same_bits(work.as_ref(), got_cm.as_ref());
+
+        ws.reset();
+        let mut work_rm = indef_rm.clone();
+        SymEig::nearest_psd_in_place(work_rm.as_mut(), 0.0, &mut ws).unwrap();
+        assert_eq!(ws.capacity_bytes(), warmed_cap);
+        same_bits(work_rm.as_ref(), got_cm.as_ref());
+
+        ws.reset();
+        let mut work_rel = indef_cm.clone();
+        SymEig::nearest_psd_with_rel_floor_in_place(work_rel.as_mut(), 1e-6, 1e-2, &mut ws)
+            .unwrap();
+        assert_eq!(ws.capacity_bytes(), warmed_cap);
+        same_bits(work_rel.as_ref(), work_rel.as_ref().transpose());
+    }
+
+    // 3. >610-decade indefinite spectrum `diag(-1.0, 1e308, f64::from_bits(1))`: verifies the
+    //    subnormal positive mode `2^-1074` survives without underflowing in `syrk_lower`.
+    let min_sub = f64::from_bits(1);
+    let ultra_wide = Mat::from_row_major_slice(
+        &[-1.0, 0.0, 0.0, 0.0, 1.0e308, 0.0, 0.0, 0.0, min_sub],
+        3,
+        3,
+    )
+    .unwrap();
+    let psd_ultra = SymEig::nearest_psd(ultra_wide.as_ref(), 0.0).unwrap();
+    same_bits(psd_ultra.as_ref(), psd_ultra.as_ref().transpose());
+    assert_eq!(psd_ultra[(0, 0)].to_bits(), 0.0_f64.to_bits());
+    assert!(((psd_ultra[(1, 1)] - 1.0e308) / 1.0e308).abs() <= 1e-13);
+    assert_eq!(psd_ultra[(2, 2)].to_bits(), min_sub.to_bits());
+
+    let proj_ultra = SymEig::factor(ultra_wide.as_ref())
+        .unwrap()
+        .project_psd(0.0)
+        .unwrap();
+    same_bits(proj_ultra.as_ref(), psd_ultra.as_ref());
+}

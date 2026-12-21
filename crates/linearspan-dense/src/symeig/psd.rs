@@ -2,12 +2,17 @@
 //! `nearest_psd_with_rel_floor*`) and matrix functions (`sqrt_psd`, `inv_sqrt_psd`,
 //! `psd_pinv_with_rank`) on [`SymEig`].
 
+use linearspan_blas::blas3::{syrk_lower_into_with_frame, syrk_lower_workspace_bytes};
 use linearspan_blas::{axpy, blas1::ordered_dot, syrk_into};
 use linearspan_core::{
-    Error, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par, validate_finite_mat_named,
+    Error, Mat, MatMut, MatRef, Par, Result, Workspace, auto_gemm_par, validate_finite_mat_named,
 };
 
-use super::tridiag::{SYMEIG_NB, tridiag_reduce_and_accumulate_in_slices};
+use super::dc::{SYMEIG_DC_THRESHOLD, merge_view_bytes, tridiag_eig_dc_with_frame};
+use super::tridiag::{
+    SYMEIG_NB, accumulate_q_frame_bytes, accumulate_tridiag_q_with_frame,
+    tridiag_reduce_frame_bytes, tridiag_reduce_with_frame,
+};
 use super::{SymEig, scale_by_pow2_i64, sturm, symmetric_avg, tridiag_eig_qr};
 use crate::spectral::internal_error;
 use crate::{
@@ -89,10 +94,11 @@ fn effective_psd_floor(
 }
 
 /// Compute exponent-centered square-root weights `out_roots[k] = sqrt(diag[k]) * 2^{half_shift}`
-/// for non-negative `diag`, returning `unscale_exp = -2 * i64::from(half_shift)` so `W * W^T`
-/// stays inside normal `f64` across `> 600`-decade spectra (`diag(1e300, 1e-300)` or
-/// `sqrt_psd` on `diag(1e308, f64::from_bits(1))`) without premature subnormal flushing.
-fn fill_centered_sqrt_weights(diag: &[f64], out_roots: &mut [f64]) -> i64 {
+/// for non-negative `diag`, returning `(unscale_exp, all_normal)` where
+/// `unscale_exp = -2 * i64::from(half_shift)` and `all_normal` indicates whether every positive
+/// squared product stays strictly inside normal `f64` (`[2^-1016, 2^1012]`, `<= 610`-decade spread)
+/// so BLAS-3 `syrk_lower` can run without subnormal underflow.
+fn fill_centered_sqrt_weights(diag: &[f64], out_roots: &mut [f64]) -> (i64, bool) {
     let mut min_half = i32::MAX;
     let mut max_half = i32::MIN;
     for &dk in diag {
@@ -104,13 +110,14 @@ fn fill_centered_sqrt_weights(diag: &[f64], out_roots: &mut [f64]) -> i64 {
     }
     if max_half == i32::MIN {
         out_roots.fill(0.0);
-        return 0;
+        return (0, true);
     }
 
     let ideal_shift = -((min_half + max_half) / 2);
     let hi_cap = 505 - max_half;
     let lo_cap = -508 - min_half;
-    let half_shift = if lo_cap <= hi_cap {
+    let all_normal = lo_cap <= hi_cap;
+    let half_shift = if all_normal {
         ideal_shift.clamp(lo_cap, hi_cap)
     } else {
         hi_cap
@@ -131,7 +138,7 @@ fn fill_centered_sqrt_weights(diag: &[f64], out_roots: &mut [f64]) -> i64 {
             *slot = 0.0;
         }
     }
-    -2 * i64::from(half_shift)
+    (-2 * i64::from(half_shift), all_normal)
 }
 
 /// Symmetrize `m` in place using overflow-safe off-diagonal averaging with `+0.0` normalization
@@ -203,33 +210,64 @@ fn certify_spd_col_major_in_place(a_col_major: &mut [f64], n: usize) -> Result<b
 }
 
 /// Exact [`Workspace`] byte footprint required by [`SymEig::nearest_psd_in_place`] and
-/// [`SymEig::nearest_psd_with_rel_floor_in_place`] for an $n \times n$ matrix across both the
-/// Cholesky SPD shortcut and the full tridiagonal EVD fallback.
+/// [`SymEig::nearest_psd_with_rel_floor_in_place`] for an $n \times n$ matrix across the
+/// Cholesky SPD shortcut, blocked BLAS-3 tridiagonalization, Cuppen D&C / Wilkinson QR, and
+/// BLAS-3 `syrk_lower` reconstruction.
 fn nearest_psd_workspace_bytes(n: usize) -> Result<usize> {
-    let nn = n.checked_mul(n).ok_or(Error::AllocationFailed {
+    let overflow = || Error::AllocationFailed {
         bytes: usize::MAX,
         align: 64,
-    })?;
-    let panel_elems = n
-        .checked_mul(SYMEIG_NB.max(n))
-        .ok_or(Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        })?;
+    };
+    let nn = n.checked_mul(n).ok_or_else(overflow)?;
+    let panel_elems = n.checked_mul(SYMEIG_NB).ok_or_else(overflow)?;
     let mat_bytes = Workspace::bytes_for::<f64>(nn)?;
-    let panel_bytes = Workspace::bytes_for::<f64>(panel_elems)?;
+    let w_panel_bytes = Workspace::bytes_for::<f64>(panel_elems)?;
     let vec_bytes = Workspace::bytes_for::<f64>(n)?;
 
-    // 3 `n x n` buffers (`sym_buf`, `work_buf`, `q_buf`) + 1 `n x max(n, SYMEIG_NB)` panel buffer
-    // + 4 length-`n` vectors (`d`, `e`, `taus`, `p`).
-    mat_bytes
-        .checked_mul(3)
-        .and_then(|b| b.checked_add(panel_bytes))
+    // Persistent across EVD + reconstruction: `work_buf` (n*n), `q_buf` (n*n), and 4 vectors (`d`, `e`, `taus`, `p`).
+    let persistent = mat_bytes
+        .checked_mul(2)
         .and_then(|b| b.checked_add(vec_bytes.checked_mul(4)?))
-        .ok_or(Error::AllocationFailed {
-            bytes: usize::MAX,
-            align: 64,
-        })
+        .ok_or_else(overflow)?;
+
+    // Transient `scratch` high-water mark across disjoint sub-phases:
+    // 1) Symmetrization staging: `sym_buf` (n*n).
+    // 2) Blocked tridiagonalization: `w_panel` (n * SYMEIG_NB) + `tridiag_reduce_frame_bytes(n)`.
+    let tridiag_transient = w_panel_bytes
+        .checked_add(tridiag_reduce_frame_bytes(n)?)
+        .ok_or_else(overflow)?;
+    // 3) Cuppen D&C (`n >= SYMEIG_DC_THRESHOLD`): `merge_view_bytes(n) + merge_bytes(n, n, 1, Seq)`.
+    let dc_transient = if n >= SYMEIG_DC_THRESHOLD {
+        merge_view_bytes(n)?
+            .checked_add(crate::spectral::merge_bytes(n, n, 1, Par::Seq)?)
+            .ok_or_else(overflow)?
+    } else {
+        0
+    };
+    // 4) Compact-WY Q accumulation (`reduced = true` or graded QR fallback `reduced = false`).
+    let wy_transient = accumulate_q_frame_bytes(n, true)?.max(accumulate_q_frame_bytes(n, false)?);
+    // 5) Exact Sturm leading-minor certification when `n >= 128` (`3 * words(n)` i64s).
+    let sturm_transient = if n >= SYMEIG_DC_THRESHOLD {
+        let words = n
+            .checked_mul(2101)
+            .map(|bits| bits.div_ceil(30) + 4)
+            .and_then(|w| w.checked_mul(3))
+            .ok_or_else(overflow)?;
+        Workspace::bytes_for::<i64>(words)?
+    } else {
+        0
+    };
+    // 6) BLAS-3 `syrk_lower_into_with_frame` reconstruction.
+    let syrk_transient = syrk_lower_workspace_bytes(n, n, Par::Seq)?;
+
+    let peak_transient = mat_bytes
+        .max(tridiag_transient)
+        .max(dc_transient)
+        .max(wy_transient)
+        .max(sturm_transient)
+        .max(syrk_transient);
+
+    persistent.checked_add(peak_transient).ok_or_else(overflow)
 }
 
 /// Shared zero-allocation in-place PSD cone projection onto
@@ -258,7 +296,6 @@ fn nearest_psd_core_in_place(
     let total_ws_bytes = nearest_psd_workspace_bytes(n)?;
     let frame = ws.try_scope(total_ws_bytes)?;
     let nn = n * n;
-    let panel_elems = n * SYMEIG_NB.max(n);
     let (work_buf, f1) = frame.try_alloc::<f64>(nn)?;
     let (q_buf, f2) = f1.try_alloc::<f64>(nn)?;
     let (d_buf, f3) = f2.try_alloc::<f64>(n)?;
@@ -267,135 +304,185 @@ fn nearest_psd_core_in_place(
     let (p_buf, mut scratch) = f5.try_alloc::<f64>(n)?;
 
     let (scaling, global_shift) = {
-        // The symmetric copy and reduction panel are dead by the time exact
-        // leading minors may need their storage in `scratch`.
-        let (sym_buf, f6) = scratch.reborrow().try_alloc::<f64>(nn)?;
-        let (panel_buf, _) = f6.try_alloc::<f64>(panel_elems)?;
+        let scaling = {
+            let (sym_buf, _) = scratch.reborrow().try_alloc::<f64>(nn)?;
 
-        // Step 1: Build bitwise-symmetric average in `sym_buf` without mutating `a_mut` yet.
-        let mut max_abs = 0.0_f64;
-        let mut min_diag = f64::INFINITY;
-        let mut min_exp = i32::MAX;
-        let mut max_exp = i32::MIN;
-        for j in 0..n {
-            let djj = clean_zero(a_mut[(j, j)]);
-            min_diag = min_diag.min(djj);
-            let adjj = djj.abs();
-            if adjj > 0.0 {
-                max_abs = max_abs.max(adjj);
-                let e = ilog2_floor_pos(adjj);
-                min_exp = min_exp.min(e);
-                max_exp = max_exp.max(e);
-            }
-            sym_buf[j * n + j] = djj;
-            for i in (j + 1)..n {
-                let v = clean_zero(symmetric_avg(a_mut[(i, j)], a_mut[(j, i)]));
-                let av = v.abs();
-                if av > 0.0 {
-                    max_abs = max_abs.max(av);
-                    let e = ilog2_floor_pos(av);
-                    min_exp = min_exp.min(e);
-                    max_exp = max_exp.max(e);
-                }
-                sym_buf[j * n + i] = v;
-                sym_buf[i * n + j] = v;
-            }
-        }
-
-        if max_abs == 0.0 {
-            a_mut.fill(0.0);
-            if abs_floor > 0.0 {
-                for i in 0..n {
-                    a_mut[(i, i)] = abs_floor;
+            // Step 1: Build bitwise-symmetric average in `sym_buf` in L1-friendly 32x32 tiles
+            // without mutating `a_mut` yet. Defer exponent extraction until after the scan.
+            let mut max_abs = 0.0_f64;
+            let mut min_nonzero = f64::INFINITY;
+            let mut min_diag = f64::INFINITY;
+            const STRIPE: usize = 32;
+            for start in (0..n).step_by(STRIPE) {
+                let end = n.min(start + STRIPE);
+                for j in 0..end {
+                    if j >= start {
+                        let djj = clean_zero(a_mut[(j, j)]);
+                        min_diag = min_diag.min(djj);
+                        let adjj = djj.abs();
+                        if (adjj != 0.0) & (adjj < min_nonzero) {
+                            min_nonzero = adjj;
+                        }
+                        if adjj > max_abs {
+                            max_abs = adjj;
+                        }
+                        sym_buf[j * n + j] = djj;
+                    }
+                    for i in start.max(j + 1)..end {
+                        let v = clean_zero(symmetric_avg(a_mut[(i, j)], a_mut[(j, i)]));
+                        let av = v.abs();
+                        if (av != 0.0) & (av < min_nonzero) {
+                            min_nonzero = av;
+                        }
+                        if av > max_abs {
+                            max_abs = av;
+                        }
+                        sym_buf[j * n + i] = v;
+                        sym_buf[i * n + j] = v;
+                    }
                 }
             }
-            return Ok(());
-        }
 
-        // Step 2: Fast Gershgorin + O(n^3 / 6) shifted Cholesky SPD certificate when `rel_floor == 0.0`.
-        // When `rel_floor > 0.0`, `tau` depends on `lambda_max`, so full EVD runs directly.
-        if rel_floor == 0.0 && min_diag > abs_floor {
-            let eq_shift = -ilog2_floor_pos(max_abs);
-            if min_exp + eq_shift >= -960 {
-                let mu_eq = scale_by_pow2_exp(abs_floor, eq_shift);
-                if mu_eq.is_finite() {
-                    let nf_eps = (n as f64) * f64::EPSILON;
-                    let mut gershgorin_certified = true;
-                    let mut norm_inf_eq = 0.0_f64;
+            if max_abs == 0.0 {
+                a_mut.fill(0.0);
+                if abs_floor > 0.0 {
                     for i in 0..n {
-                        let dii = scale_by_pow2_exp(sym_buf[i * n + i], eq_shift);
-                        let mut off_sum = 0.0_f64;
-                        for j in 0..n {
-                            if j != i {
-                                off_sum += scale_by_pow2_exp(sym_buf[j * n + i].abs(), eq_shift);
-                            }
-                        }
-                        let row_norm = dii.abs() + off_sum;
-                        norm_inf_eq = norm_inf_eq.max(row_norm);
-                        let gersh_lo = dii - (1.0 + nf_eps) * off_sum;
-                        let gersh_req = mu_eq + 2.0 * nf_eps * row_norm;
-                        if !gersh_lo.is_finite() || !gersh_req.is_finite() || gersh_lo <= gersh_req
-                        {
-                            gershgorin_certified = false;
-                        }
+                        a_mut[(i, i)] = abs_floor;
                     }
-                    if gershgorin_certified {
-                        commit_col_major_to_mat(sym_buf, n, a_mut);
-                        return Ok(());
-                    }
+                }
+                return Ok(());
+            }
 
-                    // Shifted Cholesky SPD certificate on `\tilde{A} - (\tilde{\mu} + \delta) I`,
-                    // where `\delta = 8 n eps ||\tilde{A}||_\infty` dominates Wilkinson's backward
-                    // error bound so Cholesky success certifies `\lambda_{\min}(A) > abs_floor`.
-                    let margin = 8.0 * nf_eps * norm_inf_eq;
-                    let total_shift = mu_eq + margin;
-                    if total_shift.is_finite() {
-                        let mut diag_ok = true;
-                        for j in 0..n {
-                            let d_shifted =
-                                scale_by_pow2_exp(sym_buf[j * n + j], eq_shift) - total_shift;
-                            if d_shifted <= 0.0 {
-                                diag_ok = false;
-                                break;
+            let min_exp = ilog2_floor_pos(min_nonzero);
+            let max_exp = ilog2_floor_pos(max_abs);
+
+            // Step 2: Fast Gershgorin + O(n^3 / 6) shifted Cholesky SPD certificate when `rel_floor == 0.0`.
+            // When `rel_floor > 0.0`, `tau` depends on `lambda_max`, so full EVD runs directly.
+            if rel_floor == 0.0 && min_diag > abs_floor {
+                let eq_shift = -ilog2_floor_pos(max_abs);
+                if min_exp + eq_shift >= -960 {
+                    let mu_eq = scale_by_pow2_exp(abs_floor, eq_shift);
+                    if mu_eq.is_finite() {
+                        let nf_eps = (n as f64) * f64::EPSILON;
+                        let mut gershgorin_certified = true;
+                        let mut norm_inf_eq = 0.0_f64;
+                        for i in 0..n {
+                            let dii = scale_by_pow2_exp(sym_buf[i * n + i], eq_shift);
+                            let mut off_sum = 0.0_f64;
+                            for j in 0..n {
+                                if j != i {
+                                    off_sum +=
+                                        scale_by_pow2_exp(sym_buf[j * n + i].abs(), eq_shift);
+                                }
                             }
-                            work_buf[j * n + j] = d_shifted;
-                            for i in (j + 1)..n {
-                                work_buf[j * n + i] =
-                                    scale_by_pow2_exp(sym_buf[j * n + i], eq_shift);
+                            let row_norm = dii.abs() + off_sum;
+                            norm_inf_eq = norm_inf_eq.max(row_norm);
+                            let gersh_lo = dii - (1.0 + nf_eps) * off_sum;
+                            let gersh_req = mu_eq + 2.0 * nf_eps * row_norm;
+                            if !gersh_lo.is_finite()
+                                || !gersh_req.is_finite()
+                                || gersh_lo <= gersh_req
+                            {
+                                gershgorin_certified = false;
                             }
                         }
-                        if diag_ok && certify_spd_col_major_in_place(work_buf, n)? {
+                        if gershgorin_certified {
                             commit_col_major_to_mat(sym_buf, n, a_mut);
                             return Ok(());
                         }
+
+                        // Shifted Cholesky SPD certificate on `\tilde{A} - (\tilde{\mu} + \delta) I`,
+                        // where `\delta = 8 n eps ||\tilde{A}||_\infty` dominates Wilkinson's backward
+                        // error bound so Cholesky success certifies `\lambda_{\min}(A) > abs_floor`.
+                        let margin = 8.0 * nf_eps * norm_inf_eq;
+                        let total_shift = mu_eq + margin;
+                        if total_shift.is_finite() {
+                            let mut diag_ok = true;
+                            for j in 0..n {
+                                let d_shifted =
+                                    scale_by_pow2_exp(sym_buf[j * n + j], eq_shift) - total_shift;
+                                if d_shifted <= 0.0 {
+                                    diag_ok = false;
+                                    break;
+                                }
+                                work_buf[j * n + j] = d_shifted;
+                                for i in (j + 1)..n {
+                                    work_buf[j * n + i] =
+                                        scale_by_pow2_exp(sym_buf[j * n + i], eq_shift);
+                                }
+                            }
+                            if diag_ok && certify_spd_col_major_in_place(work_buf, n)? {
+                                commit_col_major_to_mat(sym_buf, n, a_mut);
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        // Step 3: Zero-allocation in-place tridiagonalization + Wilkinson QR inside `ws`.
-        let scaling = sturm::Scaling::new(a_mut.as_ref(), min_exp, max_exp);
-        let init_shift = scaling.shift();
-
-        for j in 0..n {
-            for i in j..n {
-                work_buf[j * n + i] = scale_by_pow2_exp(sym_buf[j * n + i], init_shift);
+            let scaling = sturm::Scaling::new(a_mut.as_ref(), min_exp, max_exp);
+            let shift = scaling.shift();
+            if shift == 0 {
+                for j in 0..n {
+                    work_buf[j * n + j..j * n + n].copy_from_slice(&sym_buf[j * n + j..j * n + n]);
+                }
+            } else {
+                for j in 0..n {
+                    for i in j..n {
+                        work_buf[j * n + i] = scale_by_pow2_exp(sym_buf[j * n + i], shift);
+                    }
+                }
             }
-        }
+            scaling
+        };
 
+        // Step 3: Zero-allocation BLAS-3 tridiagonalization + Cuppen D&C (`n >= 128`) or
+        // Wilkinson QR (`n < 128`) + BLAS-3 compact-WY basis accumulation inside `scratch`.
+        let use_dc = n >= SYMEIG_DC_THRESHOLD && !scaling.use_qr();
         let e_slice = &mut e_buf[..n - 1];
         let taus_slice = &mut taus_buf[..n.saturating_sub(2)];
-        tridiag_reduce_and_accumulate_in_slices(
-            work_buf, q_buf, n, d_buf, e_slice, taus_slice, panel_buf, p_buf,
-        )
-        .map_err(internal_error)?;
+
+        {
+            let (w_panel, tridiag_frame) = scratch.reborrow().try_alloc::<f64>(n * SYMEIG_NB)?;
+            let work_mat = MatMut::from_col_major_slice_mut(work_buf, n, n)?;
+            tridiag_reduce_with_frame(
+                work_mat,
+                d_buf,
+                e_slice,
+                taus_slice,
+                w_panel,
+                p_buf,
+                tridiag_frame,
+            )
+            .map_err(internal_error)?;
+        }
+
         let global_shift = scaling.restore_pairs(d_buf, e_slice, taus_slice);
-        let q_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
-        tridiag_eig_qr(d_buf, e_slice, q_mat).map_err(internal_error)?;
+        if use_dc {
+            let q_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
+            tridiag_eig_dc_with_frame(d_buf, e_slice, q_mat, scratch.reborrow())
+                .map_err(internal_error)?;
+        }
+        {
+            let work_ref = MatRef::from_col_major_slice(work_buf, n, n)?;
+            let q_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
+            accumulate_tridiag_q_with_frame(
+                work_ref,
+                taus_slice,
+                q_mat,
+                use_dc,
+                scratch.reborrow(),
+            )
+            .map_err(internal_error)?;
+        }
+        if !use_dc {
+            let q_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
+            tridiag_eig_qr(d_buf, e_slice, q_mat).map_err(internal_error)?;
+        }
         (scaling, global_shift)
     };
 
-    if scaling.restore(d_buf, global_shift, scratch)? {
+    if scaling.restore(d_buf, global_shift, scratch.reborrow())? {
         let retained = d_buf.iter().filter(|&&x| x != 0.0).count();
         if retained < n {
             crate::spectral_rank::check_rank(a_mut.as_ref(), true, retained, work_buf, p_buf)?;
@@ -421,32 +508,66 @@ fn nearest_psd_core_in_place(
         return Ok(());
     }
 
-    // Store `W^T` in `work_buf` (`W^T[k, i] = root_k * Q[i, k]`) with exponent-centered
-    // square-root weights in `p_buf` so `600`-decade spectra retain every positive mode and
-    // each row `i` of `W` hits contiguous `dot` (`1/2 n^3` FLOPs, 0 allocations).
-    let unscale_exp = fill_centered_sqrt_weights(d_buf, p_buf);
-    for (k, &root) in p_buf.iter().enumerate() {
-        let q_col_off = k * n;
-        for i in 0..n {
-            work_buf[i * n + k] = q_buf[q_col_off + i] * root;
-        }
-    }
-
-    // Stage reconstructed entries into `q_buf` first so `a_mut` stays untouched on any overflow.
-    for j in 0..n {
-        let w_row_j = &work_buf[j * n..(j + 1) * n];
-        for i in j..n {
-            let w_row_i = &work_buf[i * n..(i + 1) * n];
-            let raw = ordered_dot(w_row_i, w_row_j)?;
-            let val = scale_by_pow2_i64(raw, unscale_exp).clamp(-max_d, max_d);
-            if !val.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("{context} reconstruction overflowed finite f64"),
-                });
+    let (unscale_exp, all_normal) = fill_centered_sqrt_weights(d_buf, p_buf);
+    if all_normal {
+        // Pack only the `r_pos` strictly positive clipped columns (`root > 0.0`) contiguously into
+        // `work_buf` (`n x r_pos`) and reconstruct the lower triangle into `q_buf` via BLAS-3
+        // `syrk_lower_into_with_frame` (halving FLOPs again when negative modes clip to `0.0`).
+        let mut r_pos = 0_usize;
+        for (k, &root) in p_buf.iter().enumerate() {
+            if root > 0.0 {
+                let src_off = k * n;
+                let dst_off = r_pos * n;
+                for i in 0..n {
+                    work_buf[dst_off + i] = q_buf[src_off + i] * root;
+                }
+                r_pos += 1;
             }
-            let clean = clean_zero(val);
-            q_buf[j * n + i] = clean;
-            q_buf[i * n + j] = clean;
+        }
+        let w_pos = MatRef::from_col_major_slice(&work_buf[..n * r_pos], n, r_pos)?;
+        let out_mat = MatMut::from_col_major_slice_mut(q_buf, n, n)?;
+        syrk_lower_into_with_frame(0.0, out_mat, 1.0, w_pos, Par::Seq, scratch)?;
+
+        for j in 0..n {
+            for i in j..n {
+                let val = scale_by_pow2_i64(q_buf[j * n + i], unscale_exp).clamp(-max_d, max_d);
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!("{context} reconstruction overflowed finite f64"),
+                    });
+                }
+                let clean = clean_zero(val);
+                q_buf[j * n + i] = clean;
+                q_buf[i * n + j] = clean;
+            }
+        }
+    } else {
+        // Cold >610-decade spectrum (`lo_cap > hi_cap`): use exact `scaled_triple_sum` so
+        // subnormal positive modes coexist accurately alongside near-`f64::MAX` modes.
+        for (k, &root) in p_buf.iter().enumerate() {
+            let q_col_off = k * n;
+            for i in 0..n {
+                work_buf[i * n + k] = q_buf[q_col_off + i] * root;
+            }
+        }
+        for j in 0..n {
+            let w_row_j = &work_buf[j * n..(j + 1) * n];
+            for i in j..n {
+                let w_row_i = &work_buf[i * n..(i + 1) * n];
+                let (mant, exp) = linearspan_core::exact::scaled_triple_sum(
+                    w_row_i.iter().zip(w_row_j).map(|(&a, &b)| [a, b, 1.0]),
+                )?;
+                let val =
+                    scale_by_pow2_i64(mant, i64::from(exp) + unscale_exp).clamp(-max_d, max_d);
+                if !val.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!("{context} reconstruction overflowed finite f64"),
+                    });
+                }
+                let clean = clean_zero(val);
+                q_buf[j * n + i] = clean;
+                q_buf[i * n + j] = clean;
+            }
         }
     }
     commit_col_major_to_mat(q_buf, n, a_mut);
@@ -473,31 +594,70 @@ impl SymEig {
         }
 
         let mut roots = vec![0.0_f64; n];
-        let unscale_exp = fill_centered_sqrt_weights(diag, &mut roots);
-        let par = auto_gemm_par(n, n, n);
-        let mut ws = Workspace::new();
-        let mut w = Mat::<f64>::try_zeros(n, n)?;
-        for (j, &root) in roots.iter().enumerate() {
-            if root > 0.0 {
-                for i in 0..n {
-                    w[(i, j)] = self.eigenvectors[(i, j)] * root;
+        let (unscale_exp, all_normal) = fill_centered_sqrt_weights(diag, &mut roots);
+        let r_pos = roots.iter().filter(|&&r| r > 0.0).count();
+        if r_pos == 0 {
+            return Ok(out);
+        }
+        if all_normal {
+            let par = auto_gemm_par(n, r_pos, n);
+            let mut ws = Workspace::new();
+            let mut w = Mat::<f64>::try_zeros(n, r_pos)?;
+            let mut col = 0_usize;
+            for (j, &root) in roots.iter().enumerate() {
+                if root > 0.0 {
+                    for i in 0..n {
+                        w[(i, col)] = self.eigenvectors[(i, j)] * root;
+                    }
+                    col += 1;
                 }
             }
-        }
-        syrk_into(0.0, out.as_mut(), 1.0, w.as_ref(), par, &mut ws)?;
+            syrk_into(0.0, out.as_mut(), 1.0, w.as_ref(), par, &mut ws)?;
 
-        for j in 0..n {
-            for i in j..n {
-                let val = scale_by_pow2_i64(out[(i, j)], unscale_exp).clamp(-max_d, max_d);
-                if !val.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "SymEig spectral reconstruction overflowed finite f64 range"
-                            .to_owned(),
-                    });
+            for j in 0..n {
+                for i in j..n {
+                    let val = scale_by_pow2_i64(out[(i, j)], unscale_exp).clamp(-max_d, max_d);
+                    if !val.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: "SymEig spectral reconstruction overflowed finite f64 range"
+                                .to_owned(),
+                        });
+                    }
+                    let clean = clean_zero(val);
+                    out[(i, j)] = clean;
+                    out[(j, i)] = clean;
                 }
-                let clean = clean_zero(val);
-                out[(i, j)] = clean;
-                out[(j, i)] = clean;
+            }
+        } else {
+            let mut wt_buf = vec![0.0_f64; n * r_pos];
+            let mut col = 0_usize;
+            for (j, &root) in roots.iter().enumerate() {
+                if root > 0.0 {
+                    for i in 0..n {
+                        wt_buf[i * r_pos + col] = self.eigenvectors[(i, j)] * root;
+                    }
+                    col += 1;
+                }
+            }
+            for j in 0..n {
+                let w_row_j = &wt_buf[j * r_pos..(j + 1) * r_pos];
+                for i in j..n {
+                    let w_row_i = &wt_buf[i * r_pos..(i + 1) * r_pos];
+                    let (mant, exp) = linearspan_core::exact::scaled_triple_sum(
+                        w_row_i.iter().zip(w_row_j).map(|(&a, &b)| [a, b, 1.0]),
+                    )?;
+                    let val =
+                        scale_by_pow2_i64(mant, i64::from(exp) + unscale_exp).clamp(-max_d, max_d);
+                    if !val.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: "SymEig spectral reconstruction overflowed finite f64 range"
+                                .to_owned(),
+                        });
+                    }
+                    let clean = clean_zero(val);
+                    out[(i, j)] = clean;
+                    out[(j, i)] = clean;
+                }
             }
         }
         Ok(out)
@@ -560,9 +720,10 @@ impl SymEig {
     ///    [`crate::Cholesky`] SPD certificate on an equilibrated workspace copy of
     ///    $A - (\mu + \delta) I$. When certified, commits the exact symmetrized entries to `a_mut`
     ///    without eigenvector reconstruction roundoff.
-    /// 3. Otherwise executes zero-allocation in-place tridiagonalization + Wilkinson QR inside
-    ///    `ws`, commits the exact symmetrized entries if $\lambda_{\min} \ge \mu$, or reconstructs
-    ///    $Q \operatorname{diag}(\max(\lambda_i, \mu)) Q^\top$ with exact bitwise symmetry.
+    /// 3. Otherwise executes zero-allocation BLAS-3 tridiagonalization + Cuppen D&C (`n >= 128`)
+    ///    or Wilkinson QR (`n < 128`) inside `ws`, commits the exact symmetrized entries if
+    ///    $\lambda_{\min} \ge \mu$, or reconstructs $Q \operatorname{diag}(\max(\lambda_i, \mu)) Q^\top$
+    ///    via compact-support BLAS-3 `syrk_lower` with exact bitwise symmetry.
     ///
     /// # Errors
     ///
