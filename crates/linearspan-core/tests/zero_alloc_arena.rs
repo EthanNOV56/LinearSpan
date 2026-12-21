@@ -135,6 +135,57 @@ fn simulated_outer_solver_step(
     Ok(checksum)
 }
 
+fn simulated_mixed_integer_step(
+    n: usize,
+    iter: usize,
+    ws: &mut Workspace,
+) -> linearspan_core::Result<u64> {
+    ws.reset();
+    let total_budget = Workspace::bytes_for::<u8>(n + 1)?
+        + Workspace::bytes_for::<u16>(n + 1)?
+        + Workspace::bytes_for::<i32>(n + 1)?
+        + Workspace::bytes_for::<u64>(n + 1)?
+        + Workspace::bytes_for::<f64>(n)?;
+
+    let frame = ws.try_scope(total_budget)?;
+    let (flags, frame) = frame.try_alloc_zeroed::<u8>(n + 1)?;
+    let (bins, frame) = frame.try_alloc::<u16>(n + 1)?;
+    let (signed, frame) = frame.try_alloc_zeroed::<i32>(n + 1)?;
+    let (keys, mut frame) = frame.try_alloc::<u64>(n + 1)?;
+
+    if (flags.as_ptr().addr() & 63 != 0)
+        || (bins.as_ptr().addr() & 63 != 0)
+        || (signed.as_ptr().addr() & 63 != 0)
+        || (keys.as_ptr().addr() & 63 != 0)
+    {
+        return Err(Error::InvalidInput {
+            detail: String::from("integer scratch slice not 64B aligned"),
+        });
+    }
+
+    let mut acc = 0_u64;
+    for i in 0..=n {
+        flags[i] = ((i + iter) & 0xFF) as u8;
+        bins[i] = ((i.wrapping_mul(13) + iter) & 0xFFFF) as u16;
+        signed[i] = (i as i32) - ((iter & 31) as i32);
+        keys[i] = ((bins[i] as u64) << 32) ^ ((signed[i] as u32) as u64) ^ (flags[i] as u64);
+    }
+
+    for _ in 0..2 {
+        let (vals, _) = frame.reborrow().try_alloc_zeroed::<f64>(n)?;
+        if vals.as_ptr().addr() & 63 != 0 {
+            return Err(Error::InvalidInput {
+                detail: String::from("nested f64 slice not 64B aligned"),
+            });
+        }
+        for i in 0..n {
+            vals[i] = f64::from(signed[i]) + f64::from(flags[i]);
+            acc = acc.wrapping_add(keys[i] ^ vals[i].to_bits());
+        }
+    }
+    Ok(acc.wrapping_add(keys[n]))
+}
+
 #[cfg(test)]
 fn main() {
     const HOT_ITERS: usize = if cfg!(miri) { 16 } else { 1_000 };
@@ -311,4 +362,58 @@ fn main() {
     assert_eq!(seq.capacity(), 0);
     assert_eq!(seq.len(), 0);
     assert_eq!(seq.as_ptr().addr() % 128, 0);
+
+    // 8. Mixed-type `Workspace` hot loop covering `u8`, `u16`, `i32`, `u64`, and `f64`
+    //    with odd/boundary lengths (`64 + 1`), nested `reborrow()`, and `reset()` performs
+    //    strictly zero heap allocations after warm-up.
+    let mut mixed_ws = Workspace::new();
+    let warm_mixed = simulated_mixed_integer_step(64, 0, &mut mixed_ws).unwrap();
+    assert_ne!(warm_mixed, 0);
+    let mixed_cap = mixed_ws.capacity_bytes();
+    assert!(mixed_cap > 0);
+    assert_eq!(mixed_cap % 64, 0);
+
+    let mixed_start = snapshot();
+    let mut mixed_acc = warm_mixed;
+    for iter in 1..=HOT_ITERS {
+        let step_n = match iter % 4 {
+            0 => 64,
+            1 => 63,
+            2 => 32,
+            _ => 17,
+        };
+        mixed_acc ^= simulated_mixed_integer_step(step_n, iter, &mut mixed_ws).unwrap();
+        let (tail_u8, rest) = mixed_ws.try_alloc_zeroed::<u8>(65).unwrap();
+        let (tail_u16, rest) = rest.try_alloc::<u16>(33).unwrap();
+        let (tail_i32, rest) = rest.try_alloc_zeroed::<i32>(17).unwrap();
+        let (tail_u64, _) = rest.try_alloc::<u64>(9).unwrap();
+        assert_eq!(tail_u8.as_ptr().addr() & 63, 0);
+        assert_eq!(tail_u16.as_ptr().addr() & 63, 0);
+        assert_eq!(tail_i32.as_ptr().addr() & 63, 0);
+        assert_eq!(tail_u64.as_ptr().addr() & 63, 0);
+        tail_u8[64] = (iter & 0xFF) as u8;
+        tail_u16[32] = (iter & 0xFFFF) as u16;
+        tail_i32[16] = -(iter as i32);
+        tail_u64[8] = u64::from(tail_u8[64]) ^ u64::from(tail_u16[32]) ^ (tail_i32[16] as u64);
+        mixed_acc = mixed_acc.wrapping_add(tail_u64[8]);
+    }
+    let mixed_end = snapshot();
+    assert_ne!(mixed_acc, 0);
+    assert_eq!(mixed_ws.capacity_bytes(), mixed_cap);
+    assert_eq!(
+        mixed_end.allocs - mixed_start.allocs,
+        0,
+        "mixed-integer Workspace hot loop performed unexpected heap allocations"
+    );
+    assert_eq!(
+        mixed_end.reallocs - mixed_start.reallocs,
+        0,
+        "mixed-integer Workspace hot loop performed unexpected reallocations"
+    );
+    assert_eq!(
+        mixed_end.deallocs - mixed_start.deallocs,
+        0,
+        "mixed-integer Workspace hot loop performed unexpected deallocations"
+    );
+    assert_eq!(mixed_end.bytes - mixed_start.bytes, 0);
 }

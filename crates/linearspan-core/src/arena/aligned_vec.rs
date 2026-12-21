@@ -58,7 +58,7 @@ unsafe impl Zeroable for Complex64 {}
 unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
 
 /// Sealed trait for primitive scalar and index types supported by [`Workspace`](super::Workspace)
-/// scoped bump checkouts (`f64`, `f32`, `i64`, `usize`, and `u32`).
+/// scoped bump checkouts (`f64`, `f32`, `i64`, `i32`, `usize`, `u64`, `u32`, `u16`, and `u8`).
 ///
 /// Every implementing type is a zero-padding [`Zeroable`] scalar with `align_of::<Self>() <= 64`
 /// for which any initialized byte sequence forms a valid value.
@@ -67,30 +67,32 @@ pub trait WorkspaceScalar: Zeroable + sealed::WorkspaceScalarSealed {
     const ZERO: Self;
 }
 
-impl sealed::WorkspaceScalarSealed for f64 {}
-impl WorkspaceScalar for f64 {
-    const ZERO: Self = 0.0;
+macro_rules! impl_workspace_scalar {
+    ($(($ty:ty, $zero:expr)),* $(,)?) => {
+        $(
+            const _: () = assert!(
+                core::mem::size_of::<$ty>() > 0 && core::mem::align_of::<$ty>() <= 64
+            );
+
+            impl sealed::WorkspaceScalarSealed for $ty {}
+            impl WorkspaceScalar for $ty {
+                const ZERO: Self = $zero;
+            }
+        )*
+    };
 }
 
-impl sealed::WorkspaceScalarSealed for f32 {}
-impl WorkspaceScalar for f32 {
-    const ZERO: Self = 0.0;
-}
-
-impl sealed::WorkspaceScalarSealed for i64 {}
-impl WorkspaceScalar for i64 {
-    const ZERO: Self = 0;
-}
-
-impl sealed::WorkspaceScalarSealed for usize {}
-impl WorkspaceScalar for usize {
-    const ZERO: Self = 0;
-}
-
-impl sealed::WorkspaceScalarSealed for u32 {}
-impl WorkspaceScalar for u32 {
-    const ZERO: Self = 0;
-}
+impl_workspace_scalar!(
+    (f64, 0.0),
+    (f32, 0.0),
+    (i64, 0),
+    (i32, 0),
+    (usize, 0),
+    (u64, 0),
+    (u32, 0),
+    (u16, 0),
+    (u8, 0),
+);
 
 /// Internal 64-byte aligned, 64-byte sized POD cache-line block backing [`Workspace`](super::Workspace).
 #[repr(C, align(64))]
@@ -126,7 +128,8 @@ pub(super) fn slice_blocks_as_mut<T: WorkspaceScalar>(
     // SAFETY:
     // 1. Alignment & non-null: `blocks` is a valid mutable slice of `CacheLine64`
     //    (`#[repr(C, align(64))]`), so `ptr` is non-null and 64-byte aligned, satisfying
-    //    `64 >= align_of::<T>()` for all sealed `T: WorkspaceScalar` (`f64`, `f32`, `i64`, `usize`, `u32`).
+    //    `64 >= align_of::<T>()` for all sealed `T: WorkspaceScalar`
+    //    (`f64`, `f32`, `i64`, `i32`, `usize`, `u64`, `u32`, `u16`, `u8`).
     // 2. Bounds & provenance: `byte_need = len * size_of::<T>() <= blocks.len() * 64`, so all
     //    `len` elements reside strictly within the single allocated object and exclusive mutable
     //    provenance of `blocks`.

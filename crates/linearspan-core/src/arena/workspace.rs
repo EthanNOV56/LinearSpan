@@ -46,9 +46,10 @@ fn blocks_for_elements<T: WorkspaceScalar>(len: usize) -> Result<usize> {
 /// `Workspace` owns a single contiguous 64-byte aligned backing buffer that grows on demand to its
 /// high-water mark during warm-up and performs strictly `0` heap allocations on subsequent calls.
 ///
-/// Typed mutable slices (`f64`, `f32`, `i64`, `usize`, `u32`) are checked out through scoped
-/// [`WorkspaceFrame`] borrows using safe non-overlapping splits (`split_at_mut_checked`) and
-/// lexical [`WorkspaceFrame::reborrow`] scopes, making aliasing statically impossible.
+/// Typed mutable slices (`f64`, `f32`, `i64`, `i32`, `usize`, `u64`, `u32`, `u16`, `u8`) are
+/// checked out through scoped [`WorkspaceFrame`] borrows using safe non-overlapping splits
+/// (`split_at_mut_checked`) and lexical [`WorkspaceFrame::reborrow`] scopes, making aliasing
+/// statically impossible.
 pub struct Workspace {
     blocks: AlignedVec<CacheLine64, CACHE_LINE_BYTES>,
 }
@@ -451,6 +452,200 @@ mod tests {
                 workspace.scope().try_split_bytes(bytes),
                 Err(Error::AllocationFailed { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn workspace_extended_scalars_rounding_zero_len_and_overflow() {
+        // Exact 64-byte cache-line rounding boundaries for u8, u16, i32, u64.
+        assert_eq!(Workspace::bytes_for::<u8>(0).unwrap(), 0);
+        assert_eq!(Workspace::bytes_for::<u8>(1).unwrap(), 64);
+        assert_eq!(Workspace::bytes_for::<u8>(64).unwrap(), 64);
+        assert_eq!(Workspace::bytes_for::<u8>(65).unwrap(), 128);
+
+        assert_eq!(Workspace::bytes_for::<u16>(0).unwrap(), 0);
+        assert_eq!(Workspace::bytes_for::<u16>(1).unwrap(), 64);
+        assert_eq!(Workspace::bytes_for::<u16>(32).unwrap(), 64);
+        assert_eq!(Workspace::bytes_for::<u16>(33).unwrap(), 128);
+
+        assert_eq!(Workspace::bytes_for::<i32>(0).unwrap(), 0);
+        assert_eq!(Workspace::bytes_for::<i32>(1).unwrap(), 64);
+        assert_eq!(Workspace::bytes_for::<i32>(16).unwrap(), 64);
+        assert_eq!(Workspace::bytes_for::<i32>(17).unwrap(), 128);
+
+        assert_eq!(Workspace::bytes_for::<u64>(0).unwrap(), 0);
+        assert_eq!(Workspace::bytes_for::<u64>(1).unwrap(), 64);
+        assert_eq!(Workspace::bytes_for::<u64>(8).unwrap(), 64);
+        assert_eq!(Workspace::bytes_for::<u64>(9).unwrap(), 128);
+
+        // Overflow and > isize::MAX rounding boundaries fail closed with AllocationFailed.
+        for bad_u8 in [usize::MAX, isize::MAX as usize, (isize::MAX as usize) - 62] {
+            assert!(matches!(
+                Workspace::bytes_for::<u8>(bad_u8),
+                Err(Error::AllocationFailed { align: 64, .. })
+            ));
+        }
+        for bad_u16 in [usize::MAX, (isize::MAX as usize) / 2 + 1] {
+            assert!(matches!(
+                Workspace::bytes_for::<u16>(bad_u16),
+                Err(Error::AllocationFailed { align: 64, .. })
+            ));
+        }
+        for bad_i32 in [usize::MAX, (isize::MAX as usize) / 4 + 1] {
+            assert!(matches!(
+                Workspace::bytes_for::<i32>(bad_i32),
+                Err(Error::AllocationFailed { align: 64, .. })
+            ));
+        }
+        for bad_u64 in [usize::MAX, (isize::MAX as usize) / 8 + 1] {
+            assert!(matches!(
+                Workspace::bytes_for::<u64>(bad_u64),
+                Err(Error::AllocationFailed { align: 64, .. })
+            ));
+        }
+
+        // Zero-length checkouts on a cold workspace perform zero allocations and stay 64B aligned.
+        let mut ws = Workspace::new();
+        {
+            let frame = ws.scope();
+            let (z_u8, frame) = frame.try_alloc_zeroed::<u8>(0).unwrap();
+            let (z_u16, frame) = frame.try_alloc::<u16>(0).unwrap();
+            let (z_i32, frame) = frame.try_alloc_zeroed::<i32>(0).unwrap();
+            let (z_u64, rest) = frame.try_alloc::<u64>(0).unwrap();
+            assert!(z_u8.is_empty() && z_u8.as_ptr().addr() % 64 == 0);
+            assert!(z_u16.is_empty() && z_u16.as_ptr().addr() % 64 == 0);
+            assert!(z_i32.is_empty() && z_i32.as_ptr().addr() % 64 == 0);
+            assert!(z_u64.is_empty() && z_u64.as_ptr().addr() % 64 == 0);
+            assert_eq!(rest.remaining_bytes(), 0);
+        }
+        assert_eq!(ws.capacity_bytes(), 0);
+    }
+
+    #[test]
+    fn workspace_mixed_u8_u16_i32_u64_f64_alignment_disjointness_and_reborrow() {
+        let outer_budget = Workspace::bytes_for::<u8>(65).unwrap()
+            + Workspace::bytes_for::<u16>(33).unwrap()
+            + Workspace::bytes_for::<i32>(17).unwrap()
+            + Workspace::bytes_for::<u64>(9).unwrap()
+            + Workspace::bytes_for::<f64>(13).unwrap();
+        let inner_budget = Workspace::bytes_for::<u64>(5).unwrap()
+            + Workspace::bytes_for::<i32>(19).unwrap()
+            + Workspace::bytes_for::<u16>(3).unwrap()
+            + Workspace::bytes_for::<u8>(7).unwrap();
+        let total_budget = outer_budget + inner_budget;
+
+        let mut ws = Workspace::with_capacity_bytes(total_budget).unwrap();
+        assert_eq!(ws.capacity_bytes(), total_budget);
+
+        // Pass 1: dirty every byte with non-zero bits across the full arena.
+        {
+            let (dirty, rest) = ws.scope().try_alloc::<u8>(total_budget).unwrap();
+            assert_eq!(rest.remaining_bytes(), 0);
+            dirty.fill(0xA5);
+        }
+
+        // Pass 2: mixed-type bump allocations with odd/boundary counts and nested reborrows.
+        {
+            let frame = ws.scope();
+            let (flags, frame) = frame.try_alloc_zeroed::<u8>(65).unwrap();
+            let (bins, frame) = frame.try_alloc_zeroed::<u16>(33).unwrap();
+            let (signed, frame) = frame.try_alloc_zeroed::<i32>(17).unwrap();
+            let (keys, frame) = frame.try_alloc_zeroed::<u64>(9).unwrap();
+            let (vals, mut frame) = frame.try_alloc_zeroed::<f64>(13).unwrap();
+
+            assert_eq!(flags.as_ptr().addr() % 64, 0);
+            assert_eq!(bins.as_ptr().addr() % 64, 0);
+            assert_eq!(signed.as_ptr().addr() % 64, 0);
+            assert_eq!(keys.as_ptr().addr() % 64, 0);
+            assert_eq!(vals.as_ptr().addr() % 64, 0);
+
+            assert!(flags.iter().all(|&x| x == 0));
+            assert!(bins.iter().all(|&x| x == 0));
+            assert!(signed.iter().all(|&x| x == 0));
+            assert!(keys.iter().all(|&x| x == 0));
+            assert!(vals.iter().all(|&x| x == 0.0));
+
+            for (i, slot) in flags.iter_mut().enumerate() {
+                *slot = (i as u8).wrapping_mul(3).wrapping_add(1);
+            }
+            for (i, slot) in bins.iter_mut().enumerate() {
+                *slot = 0x1000_u16 + (i as u16) * 17;
+            }
+            for (i, slot) in signed.iter_mut().enumerate() {
+                *slot = if i % 2 == 0 {
+                    i32::MIN + i as i32
+                } else {
+                    i32::MAX - i as i32
+                };
+            }
+            for (i, slot) in keys.iter_mut().enumerate() {
+                *slot = 0xDEAD_BEEF_0000_0000_u64 | (i as u64);
+            }
+            for (i, slot) in vals.iter_mut().enumerate() {
+                *slot = -1.25 * (i as f64) + 0.5;
+            }
+
+            assert_eq!(frame.remaining_bytes(), inner_budget);
+            for round in 0..3_u64 {
+                let child = frame.reborrow();
+                let (c_u64, child) = child.try_alloc::<u64>(5).unwrap();
+                let (c_i32, child) = child.try_alloc_zeroed::<i32>(19).unwrap();
+                let (c_u16, child) = child.try_alloc::<u16>(3).unwrap();
+                let (c_u8, rest) = child.try_alloc_zeroed::<u8>(7).unwrap();
+
+                assert_eq!(c_u64.as_ptr().addr() % 64, 0);
+                assert_eq!(c_i32.as_ptr().addr() % 64, 0);
+                assert_eq!(c_u16.as_ptr().addr() % 64, 0);
+                assert_eq!(c_u8.as_ptr().addr() % 64, 0);
+                assert_eq!(rest.remaining_bytes(), 0);
+                assert!(matches!(
+                    rest.try_alloc::<u8>(1),
+                    Err(Error::AllocationFailed { align: 64, .. })
+                ));
+
+                c_u64.fill(round ^ 0xFFFF_0000_FFFF_0000);
+                c_i32[18] = -(round as i32) - 1;
+                c_u16.fill(u16::MAX);
+                c_u8[6] = 0xFE;
+                assert_eq!(frame.remaining_bytes(), inner_budget);
+            }
+
+            // Verify outer slices were never clobbered by each other or by child reborrows.
+            assert_eq!(flags[0], 1);
+            assert_eq!(flags[64], (64_u8).wrapping_mul(3).wrapping_add(1));
+            assert_eq!(bins[0], 0x1000);
+            assert_eq!(bins[32], 0x1000 + 32 * 17);
+            assert_eq!(signed[0], i32::MIN);
+            assert_eq!(signed[1], i32::MAX - 1);
+            assert_eq!(signed[16], i32::MIN + 16);
+            assert_eq!(keys[0], 0xDEAD_BEEF_0000_0000);
+            assert_eq!(keys[8], 0xDEAD_BEEF_0000_0008);
+            assert_eq!(vals[0], 0.5);
+            assert_eq!(vals[12], -14.5);
+        }
+
+        // Pass 3: reinterpret exact same underlying bytes across all four new scalar types.
+        {
+            let (raw_u64, _) = ws.scope().try_alloc::<u64>(2).unwrap();
+            raw_u64[0] = 0x0102_0304_0506_0708_u64;
+            raw_u64[1] = u64::MAX;
+        }
+        {
+            let (as_u8, _) = ws.scope().try_alloc::<u8>(16).unwrap();
+            assert_eq!(as_u8[..8], 0x0102_0304_0506_0708_u64.to_ne_bytes());
+            assert_eq!(&as_u8[8..16], &[0xFF; 8]);
+        }
+        {
+            let (as_u16, _) = ws.scope().try_alloc::<u16>(8).unwrap();
+            assert_eq!(&as_u16[4..8], &[u16::MAX; 4]);
+        }
+        {
+            let (as_i32, _) = ws.scope().try_alloc::<i32>(4).unwrap();
+            assert_eq!(&as_i32[2..4], &[-1_i32; 2]);
+        }
+        {
+            let (zero_i32, _) = ws.scope().try_alloc_zeroed::<i32>(4).unwrap();
+            assert_eq!(zero_i32, &[0_i32; 4]);
         }
     }
 }

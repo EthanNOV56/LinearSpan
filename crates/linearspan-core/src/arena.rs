@@ -4,8 +4,9 @@
 //!   compile-time power-of-two byte boundary (`64` bytes by default for AVX2 / AVX-512 / NEON
 //!   and cache-line alignment).
 //! - [`Workspace`] and [`WorkspaceFrame`] provide a safe, 64-byte aligned scoped linear bump
-//!   arena for `f64`, `f32`, `i64`, `usize`, and `u32` temporary slices that grows to high-water mark
-//!   during warm-up and performs strictly `0` heap allocations inside hot loops.
+//!   arena for `f64`, `f32`, `i64`, `i32`, `usize`, `u64`, `u32`, `u16`, and `u8` temporary
+//!   slices that grows to high-water mark during warm-up and performs strictly `0` heap
+//!   allocations inside hot loops.
 
 mod aligned_vec;
 mod workspace;
