@@ -679,17 +679,13 @@ fn bench_dense(table: Table) -> Result<(), String> {
 
         let faer_gen = || -> Result<(Vec<f64>, faer::Mat<f64>), String> {
             let llt_b = b_f.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
-            let mut l_inv = faer::Mat::<f64>::identity(n, n);
-            solve_lower_triangular_in_place(llt_b.L(), l_inv.as_mut(), faer::Par::Seq);
-            let mut tmp = faer::Mat::<f64>::zeros(n, n);
-            faer_matmul::matmul(&mut tmp, Accum::Replace, &l_inv, &a_f, 1.0, faer::Par::Seq);
-            let mut m_f = faer::Mat::<f64>::zeros(n, n);
-            faer_matmul::matmul(
-                &mut m_f,
-                Accum::Replace,
-                &tmp,
-                l_inv.transpose(),
-                1.0,
+            // Standard congruence reduction M = L_B^{-1} A L_B^{-T} via two triangular
+            // solves (2 n^3 FLOPs, no explicit L_B^{-1} matrix or full GEMMs).
+            let mut m_f = a_f.clone();
+            solve_lower_triangular_in_place(llt_b.L(), m_f.as_mut(), faer::Par::Seq);
+            solve_lower_triangular_in_place(
+                llt_b.L(),
+                m_f.as_mut().transpose_mut(),
                 faer::Par::Seq,
             );
             let eig = m_f

@@ -7,13 +7,13 @@ use linearspan::dense::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
 };
 use linearspan::{
-    BandedCholesky, Cholesky, Col, ColPivQr, Complex64, EquilibratedCholesky, GenSymEig,
-    LowRankPlusDiag, Lu, Mat, MatRef, Par, RealSchur, SparseCholesky, SymEig, ThinSvd, UnpivotedQr,
-    WeightedMgsBasis, Workspace, banded_spd_trace_ainv_b, blas, cholesky_packed_lower_in_place,
-    durbin_toeplitz_into, packed_lower_len, real_eigenvalues, solve_spd_cg_into,
-    solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into, solve_symmetric_toeplitz,
-    solve_symmetric_toeplitz_into, spmv_csc_into, trsv_packed_lower_in_place,
-    trsv_packed_lower_t_in_place,
+    BandedCholesky, Cholesky, Col, ColPivQr, Complex64, EquilibratedCholesky, EquilibratedLu,
+    GenSymEig, GivensQrState, LowRankPlusDiag, Lu, Mat, MatRef, Par, RealSchur, SparseCholesky,
+    SymEig, ThinSvd, UnpivotedQr, WeightedMgsBasis, Workspace, banded_spd_trace_ainv_b, blas,
+    cholesky_packed_lower_in_place, durbin_toeplitz_into, packed_lower_len, real_eigenvalues,
+    solve_spd_cg_into, solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into,
+    solve_symmetric_toeplitz, solve_symmetric_toeplitz_into, spmv_csc_into,
+    trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
 };
 
 use crate::data::{
@@ -830,6 +830,98 @@ impl Fixtures {
 
         Ok(())
     }
+
+    fn extended_scipy(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let mut ws = Workspace::new();
+
+        // 1. EquilibratedLu on a strongly row/col graded invertible matrix.
+        {
+            let n = 20_usize;
+            let raw = gen_invertible(n, 1901);
+            let rs: Vec<f64> = (0..n)
+                .map(|i| 2.0_f64.powi(((i % 10) as i32 - 5) * 10))
+                .collect();
+            let cs: Vec<f64> = (0..n)
+                .map(|j| 2.0_f64.powi(((j % 10) as i32 - 5) * 10))
+                .collect();
+            let a = Mat::from_fn(n, n, |i, j| raw[(i, j)] * rs[i] * cs[j]);
+            let x_unit = gen_col(n, 1902);
+            let raw_b = blas::gemv(raw.as_ref(), x_unit.as_slice())?;
+            let b = Col::from_fn(n, |i| raw_b[i] * rs[i]);
+            let lu = EquilibratedLu::factor(a.as_ref())?;
+            let x = lu.solve(b.as_ref())?;
+            let inv = lu.inverse()?;
+            let (sgn, ld) = lu.log_abs_det();
+            self.matrix(a.as_ref());
+            self.vector(&rs);
+            self.vector(&cs);
+            self.vector(x_unit.as_slice());
+            self.vector(b.as_slice());
+            self.vector(x.as_slice());
+            self.matrix(inv.as_ref());
+            self.vector(&[sgn, ld]);
+        }
+
+        // 2. GivensQrState streaming & merge least squares.
+        {
+            let (m, p) = (40_usize, 8_usize);
+            let x = gen_dense(m, p, 1911);
+            let y = gen_col(m, 1912);
+            let mut s1 = GivensQrState::new(p)?;
+            let mut s2 = GivensQrState::new(p)?;
+            let mut row = vec![0.0; p];
+            for i in 0..m / 2 {
+                for j in 0..p {
+                    row[j] = x[(i, j)];
+                }
+                s1.push_row(&row, y[i])?;
+            }
+            for i in m / 2..m {
+                for j in 0..p {
+                    row[j] = x[(i, j)];
+                }
+                s2.push_row(&row, y[i])?;
+            }
+            s1.merge_in_place(&s2)?;
+            let beta = s1.solve_ls(1e-12)?;
+            self.matrix(x.as_ref());
+            self.vector(y.as_slice());
+            self.vector(beta.as_slice());
+        }
+
+        // 3. SymEig::{inv_sqrt_psd, psd_pinv_with_rank} on rank-deficient PSD.
+        {
+            let n = 16_usize;
+            let raw = gen_dense(n, 12, 1921);
+            let psd = blas::gemm(raw.as_ref(), raw.as_ref().transpose(), Par::Seq)?;
+            let eig = SymEig::factor(psd.as_ref())?;
+            let inv_sqrt = eig.inv_sqrt_psd(Some(1e-10))?;
+            let (pinv, rank) = eig.psd_pinv_with_rank(Some(1e-10))?;
+            self.matrix(psd.as_ref());
+            self.matrix(inv_sqrt.as_ref());
+            self.matrix(pinv.as_ref());
+            self.vector(&[rank as f64]);
+        }
+
+        // 4. BandedCholesky::solve_refined_into on stiff HP filter (lambda=14400).
+        {
+            let n = 80_usize;
+            let (d0, d1, d2) = build_hp_filter_bands(n, 14_400.0);
+            let bands: [&[f64]; 3] = [&d0, &d1, &d2];
+            let rhs = gen_col(n, 1931);
+            let chol = BandedCholesky::factor(&bands)?;
+            let mut x_ref = vec![0.0; n];
+            chol.solve_refined_into(&bands, rhs.as_slice(), &mut x_ref, &mut ws)?;
+            self.vector(&d0);
+            self.vector(&d1);
+            self.vector(&d2);
+            self.vector(rhs.as_slice());
+            self.vector(&x_ref);
+            self.vector(&[chol.log_det()]);
+        }
+
+        Ok(())
+    }
 }
 
 pub(crate) fn run() -> Result<bool, String> {
@@ -850,12 +942,24 @@ pub(crate) fn run() -> Result<bool, String> {
     fixtures
         .v014_scipy()
         .map_err(|e| format!("v0.1.4 scipy fixtures: {e}"))?;
+    fixtures
+        .extended_scipy()
+        .map_err(|e| format!("extended scipy fixtures: {e}"))?;
 
     crate::nist::append_nist(&mut fixtures)?;
     fixtures.analytic()?;
     fixtures.v014_exact()?;
 
-    let mut child = Command::new("python3")
+    let mut cmd = if std::path::Path::new("crates/linearspan-bench/.venv/bin/python3").is_file() {
+        Command::new("crates/linearspan-bench/.venv/bin/python3")
+    } else if std::path::Path::new("crates/linearspan-bench/.venv/Scripts/python.exe").is_file() {
+        Command::new("crates/linearspan-bench/.venv/Scripts/python.exe")
+    } else if std::path::Path::new(".venv/bin/python3").is_file() {
+        Command::new(".venv/bin/python3")
+    } else {
+        Command::new("python3")
+    };
+    let mut child = cmd
         .args(["-c", include_str!("../../../tools/scipy_oracles.py")])
         .stdin(Stdio::piped())
         .spawn()

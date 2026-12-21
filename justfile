@@ -5,7 +5,7 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 export CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "4")
 export RAYON_NUM_THREADS := env_var_or_default("RAYON_NUM_THREADS", "4")
 
-python := if os_family() == "windows" { "python" } else { "python3" }
+python := env_var_or_default("LINEARSPAN_PYTHON", "uv run --project crates/linearspan-bench python")
 
 # Show all available recipes
 default:

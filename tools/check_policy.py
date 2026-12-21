@@ -12,6 +12,7 @@ provide out of the box:
                            subdirs, `max_prod_loc <= 1550`
   5. diff-guard          - Block newly added panics/unwraps/unsafe and bare `#[allow(...)]`
   6. hygiene             - OSS desensitization, secrets guard, and relative markdown link integrity
+  7. api-coverage        - Monotonic oracle & benchmark coverage ratchet over public numerical APIs
 
 Usage:
     python3 tools/check_policy.py
@@ -31,6 +32,11 @@ import tomllib
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from . import api_coverage
+else:
+    import api_coverage
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / "tools" / "policy.toml"
@@ -746,6 +752,46 @@ def check_hygiene(repo_root: Path = REPO_ROOT) -> CheckResult:
     )
 
 
+def check_api_coverage(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
+    t0 = time.monotonic()
+    ac = cfg.get("api_coverage", {})
+    manifest_rel = ac.get("manifest")
+    if not manifest_rel:
+        return CheckResult(
+            "api-coverage",
+            False,
+            time.monotonic() - t0,
+            "missing [api_coverage].manifest in tools/policy.toml",
+            ["tools/policy.toml: missing `[api_coverage].manifest`"],
+        )
+    manifest_path = repo_root / manifest_rel
+    if not manifest_path.is_file():
+        return CheckResult(
+            "api-coverage",
+            False,
+            time.monotonic() - t0,
+            f"missing manifest {manifest_rel}",
+            [f"missing api_coverage manifest: {manifest_rel}"],
+        )
+    manifest = api_coverage.load_manifest(manifest_path)
+    rep = api_coverage.evaluate_api_coverage(manifest, repo_root)
+    summary = (
+        f"ratcheted {rep.tracked_numerical} numerical APIs "
+        f"(oracle {len(rep.oracle_covered)}/{rep.tracked_numerical}, "
+        f"bench {len(rep.bench_covered)}/{rep.tracked_numerical}, "
+        f"{rep.exempt_count} exempt)"
+        if not rep.findings
+        else f"{len(rep.findings)} api-coverage ratchet violation(s)"
+    )
+    return CheckResult(
+        "api-coverage",
+        not rep.findings,
+        rep.duration_s,
+        summary,
+        rep.findings,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Workspace policy guard for LinearSpan.")
     parser.add_argument("--diff", action="store_true", help="Run only git diff-guard")
@@ -763,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
             check_structural_hygiene(cfg, REPO_ROOT),
             check_diff_guard(cfg, REPO_ROOT, args.base),
             check_hygiene(REPO_ROOT),
+            check_api_coverage(cfg, REPO_ROOT),
         ]
     )
 

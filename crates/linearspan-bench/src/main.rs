@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod api_coverage;
 mod batch_qr;
 mod bench;
 mod data;
@@ -58,14 +59,30 @@ fn run_smoke() -> Result<bool, String> {
 fn run_oracles() -> Result<bool, String> {
     let nist_reports = nist::run_nist_suite()?;
     let faer_reports = oracles::run_faer_oracle_suite()?;
+    let cov_reports = api_coverage::run_oracles()?;
     let ordering_checked = ordering::verify()?;
     let nist_pass = nist_reports.iter().filter(|r| r.passed).count();
     let faer_pass = faer_reports.iter().filter(|r| r.passed).count();
-    let all_ok = nist_pass == nist_reports.len() && faer_pass == faer_reports.len();
+    let cov_pass = cov_reports.iter().filter(|r| r.passed).count();
+    println!("=== Full Public Numerical API Differential Oracles ===");
+    for r in &cov_reports {
+        println!(
+            "{:<42} {:>6}  {} (max={:.2e}, tol={:.0e})",
+            r.name,
+            if r.passed { "PASS" } else { "FAIL" },
+            r.metric,
+            r.max_err,
+            r.tol
+        );
+    }
+    let all_ok = nist_pass == nist_reports.len()
+        && faer_pass == faer_reports.len()
+        && cov_pass == cov_reports.len();
     println!(
-        "\nOracle Summary: NIST StRD {nist_pass}/{}, faer 0.23 differential {faer_pass}/{}, AMD 0.2.2 {ordering_checked} patterns -> {}",
+        "\nOracle Summary: NIST StRD {nist_pass}/{}, faer 0.23 differential {faer_pass}/{}, API coverage {cov_pass}/{}, AMD 0.2.2 {ordering_checked} patterns -> {}",
         nist_reports.len(),
         faer_reports.len(),
+        cov_reports.len(),
         if all_ok { "ALL PASS" } else { "FAILED" }
     );
     Ok(all_ok)
@@ -78,7 +95,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --sweeps[-tsv|-smoke] | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -124,6 +141,8 @@ fn main() -> ExitCode {
                 | "--bench-small-tsv"
                 | "--bench-v014"
                 | "--bench-v014-tsv"
+                | "--bench-coverage"
+                | "--bench-coverage-tsv"
                 | "--sweeps"
                 | "--sweeps-tsv"
                 | "--sweeps-smoke"
@@ -152,6 +171,9 @@ fn main() -> ExitCode {
         "--bench" | "--bench-tsv" => bench::run_suite(false, mode.ends_with("-tsv")).map(|()| true),
         "--bench-v014" | "--bench-v014-tsv" => {
             bench::run_v014(mode.ends_with("-tsv")).map(|()| true)
+        }
+        "--bench-coverage" | "--bench-coverage-tsv" => {
+            bench::run_coverage(mode.ends_with("-tsv")).map(|()| true)
         }
         "--sweeps" | "--sweeps-tsv" => sweeps::run(mode.ends_with("-tsv"), false).map(|()| true),
         "--sweeps-smoke" => sweeps::run(false, true).map(|()| true),

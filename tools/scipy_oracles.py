@@ -635,6 +635,64 @@ def v014_scipy():
     )
 
 
+def extended_scipy():
+    # 1. EquilibratedLu on a strongly row/col graded invertible matrix.
+    n = 20
+    a, rs, cs, x_unit, b, x, inv, det = (
+        read(n, n), read(n), read(n), read(n), read(n), read(n), read(n, n), read(2)
+    )
+    a_unscaled = (a / rs[:, None]) / cs[None, :]
+    sign, logabs = np.linalg.slogdet(a_unscaled)
+    logabs += float(np.sum(np.log(rs)) + np.sum(np.log(cs)))
+    inv_unscaled = (cs[:, None] * inv) * rs[None, :]
+    yield "EquilibratedLu graded", 1e-12, dict(
+        solve=relative(x * cs, x_unit),
+        residual=relative((a @ x) / rs, b / rs),
+        left_inv=relative(inv_unscaled @ a_unscaled, np.eye(n)),
+        sign=relative(det[0], sign),
+        logabs=relative(det[1], logabs),
+    )
+
+    # 2. GivensQrState streaming + merge least squares.
+    m, p = 40, 8
+    x_mat, y_vec, beta = read(m, p), read(m), read(p)
+    beta_ref = la.lstsq(x_mat, y_vec, lapack_driver="gelsy")[0]
+    yield "GivensQrState 40x8", 1e-12, dict(solve=relative(beta, beta_ref))
+
+    # 3. SymEig::{inv_sqrt_psd, psd_pinv_with_rank} on rank-12 16x16 PSD.
+    n = 16
+    psd, inv_sqrt, pinv, rank_arr = read(n, n), read(n, n), read(n, n), read(1)
+    w, q = la.eigh(psd)
+    mask = w > 1e-10 * np.max(w)
+    inv_sqrt_ref = (q[:, mask] * (1.0 / np.sqrt(w[mask]))) @ q[:, mask].T
+    pinv_ref = (q[:, mask] * (1.0 / w[mask])) @ q[:, mask].T
+    yield "SymEig PSD inv_sqrt/pinv", 1e-12, dict(
+        inv_sqrt=relative(inv_sqrt, inv_sqrt_ref),
+        pinv=relative(pinv, pinv_ref),
+        rank=abs(rank_arr[0] - float(np.sum(mask))),
+        bit_sym=float(
+            not np.array_equal(inv_sqrt.view("u8"), inv_sqrt.T.view("u8"))
+            or not np.array_equal(pinv.view("u8"), pinv.T.view("u8"))
+        ),
+    )
+
+    # 4. BandedCholesky::solve_refined_into & log_det on stiff HP filter (lambda=14400).
+    n = 80
+    bands = np.zeros((3, n))
+    for k in range(3):
+        bands[k, : n - k] = read(n - k)
+    rhs, x_ref, ld = read(n), read(n), read(1)
+    full_hp = np.diag(bands[0]) + np.diag(bands[1, : n - 1], -1) + np.diag(bands[1, : n - 1], 1)
+    full_hp += np.diag(bands[2, : n - 2], -2) + np.diag(bands[2, : n - 2], 2)
+    sol_ref = la.solveh_banded(bands, rhs, lower=True)
+    bwd = float(la.norm(full_hp @ x_ref - rhs) / (la.norm(full_hp, "fro") * la.norm(x_ref)))
+    yield "BandedChol refined 80", 1e-11, dict(
+        solve=relative(x_ref, sol_ref),
+        bwd_err=bwd,
+        logdet=relative(ld[0], np.linalg.slogdet(full_hp)[1]),
+    )
+
+
 def exact_solve(a, b):
     """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""
     n = len(b)
@@ -739,7 +797,7 @@ def main():
     np.seterr(over="raise", invalid="raise", divide="raise")
     print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
     print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Errors (relative unless marked _abs)")
-    passed, total = report(dense, spectra, matrix_equations, structured, v014_scipy)
+    passed, total = report(dense, spectra, matrix_equations, structured, v014_scipy, extended_scipy)
     nist()
     print("=== Analytic and rational checks ===")
     exact_passed, exact_total = report(analytic, v014_exact)

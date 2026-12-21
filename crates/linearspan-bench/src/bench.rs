@@ -974,3 +974,18 @@ pub(crate) fn run_v014(tsv: bool) -> Result<(), String> {
     }
     crate::v014_bench::run(table)
 }
+
+pub(crate) fn run_coverage(tsv: bool) -> Result<(), String> {
+    warm_up_gemm()?;
+    let table = Table {
+        tsv_suite: tsv.then_some("coverage"),
+        regime: 6,
+        threads: 1,
+    };
+    if tsv {
+        println!("{HEADER}");
+    } else {
+        println!("Reference median divided by LinearSpan median. Ratios over 1 favor LinearSpan.");
+    }
+    crate::api_coverage::run_benchmarks(table)
+}

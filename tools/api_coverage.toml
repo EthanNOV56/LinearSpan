@@ -1,0 +1,187 @@
+# Mechanical oracle & benchmark coverage ratchet for `tools/api_coverage.py`.
+# Enforced via `just policy` (`tools/check_policy.py`).
+#
+# Rules:
+#   - Every non-exempt public numerical API MUST have both live differential
+#     oracle coverage and paired benchmark coverage.
+#   - Adding any new public numerical API without live oracle & benchmark
+#     coverage fails `just policy`.
+
+crates = [
+    "linearspan-core",
+    "linearspan-blas",
+    "linearspan-dense",
+    "linearspan-sparse",
+]
+
+oracle_files = [
+    "crates/linearspan-bench/src/oracles.rs",
+    "crates/linearspan-bench/src/ordering.rs",
+    "crates/linearspan-bench/src/scipy.rs",
+    "crates/linearspan-bench/src/nist.rs",
+    "crates/linearspan-bench/src/timing_checks.rs",
+    "crates/linearspan-bench/src/batch_qr.rs",
+    "crates/linearspan-bench/src/v014_bench.rs",
+    "crates/linearspan-bench/src/sparse_bench.rs",
+    "crates/linearspan-bench/src/sweeps.rs",
+    "crates/linearspan-bench/src/ecosystem/linearspan_adapter.rs",
+    "crates/linearspan-bench/src/api_coverage/core_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/blas_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/dense_factor_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/dense_qr_spec_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/sparse_cov.rs",
+]
+
+bench_files = [
+    "crates/linearspan-bench/src/bench.rs",
+    "crates/linearspan-bench/src/batch_qr.rs",
+    "crates/linearspan-bench/src/sparse_bench.rs",
+    "crates/linearspan-bench/src/v014_bench.rs",
+    "crates/linearspan-bench/src/sweeps.rs",
+    "crates/linearspan-bench/src/ecosystem/linearspan_adapter.rs",
+    "crates/linearspan-bench/src/api_coverage/core_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/blas_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/dense_factor_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/dense_qr_spec_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/sparse_cov.rs",
+    "crates/linearspan/tests/kernel_latency.rs",
+]
+
+# Files whose primary function is a single timed benchmark helper module.
+whole_file_bench = [
+    "crates/linearspan-bench/src/batch_qr.rs",
+]
+
+# Pure vocabulary, storage-view, scratch-buffer, and configuration types.
+exempt_types = [
+    "AlignedVec",
+    "AmdOrder",
+    "CholeskyJitterPolicy",
+    "Col",
+    "ColIter",
+    "ColMut",
+    "ColPivQrBuffer",
+    "ColRef",
+    "Complex64",
+    "CscView",
+    "CsrBuffers",
+    "CsrStorage",
+    "CsrView",
+    "Error",
+    "Execution",
+    "Layout",
+    "Mat",
+    "MatMut",
+    "MatRef",
+    "Par",
+    "RowIter",
+    "SeqExecutor",
+    "SymEigBuffer",
+    "ThinSvdBuffer",
+    "UnpivotedQrBuffer",
+    "Workspace",
+    "WorkspaceFrame",
+]
+
+# Pure constructors, metadata accessors, and structural getters.
+exempt_method_names = [
+    "alpha",
+    "applied_jitter",
+    "as_view",
+    "augmented_factor",
+    "bandwidth",
+    "base_offset",
+    "basis",
+    "col_entries",
+    "col_exponents",
+    "col_ptr",
+    "col_scale_exponents",
+    "diag_exponents",
+    "dim",
+    "eigenvalues",
+    "eigenvectors",
+    "equilibrated_factor",
+    "estimated_lnz",
+    "factor_entry",
+    "factors",
+    "from_triplets",
+    "get",
+    "get_or_zero",
+    "has_non_finite",
+    "independent_columns",
+    "indices",
+    "indptr",
+    "input_ncols",
+    "into_parts",
+    "inv_perm",
+    "is_empty",
+    "is_equilibrated",
+    "is_full_rank",
+    "kept_columns",
+    "len",
+    "lower_factor",
+    "n_obs",
+    "ncols",
+    "new",
+    "nnz",
+    "nnz_l",
+    "nrows",
+    "parity_sign",
+    "perm",
+    "pivot_order",
+    "r_diag_abs",
+    "r_factor",
+    "rank",
+    "rank_dim",
+    "reset",
+    "residual_norm",
+    "rhs_projection",
+    "row_entries",
+    "row_exponents",
+    "row_idx",
+    "row_permutation",
+    "rss",
+    "singular_values",
+    "slice_rows",
+    "t",
+    "to_dense_col_major",
+    "to_dense_row_major",
+    "to_dense_row_major_f64_into",
+    "to_owned_mat",
+    "tolerance",
+    "u",
+    "v",
+    "values",
+    "z",
+    "zeros",
+]
+
+exempt_fn_prefixes = [
+    "validate_",
+]
+exempt_fn_suffixes = [
+    "_workspace_bytes",
+]
+
+# Non-algorithmic sizing, execution-plumbing, or type-specific getter items.
+exempt_items = [
+    "linearspan-blas::LowRankPlusDiag::factor",
+    "linearspan-blas::LowRankPlusDiag::workspace_bytes",
+    "linearspan-blas::l1d_tile_row_stride",
+    "linearspan-core::auto_factor_par",
+    "linearspan-core::auto_gemm_par",
+    "linearspan-core::check_slice_shape",
+    "linearspan-core::execute_chunks",
+    "linearspan-core::in_outer_rayon_worker",
+    "linearspan-dense::packed_lower_len",
+]
+
+# Items invoked inside oracle files solely as validation/residual helpers
+# rather than as the numerical subject under test.
+oracle_helper_only = []
+
+# Monotonic ratchet: ZERO tracked oracle gaps (100% live oracle coverage).
+tracked_oracle_gaps = []
+
+# Monotonic ratchet: ZERO tracked benchmark gaps (100% benchmark coverage).
+tracked_bench_gaps = []

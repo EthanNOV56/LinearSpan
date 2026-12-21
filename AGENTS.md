@@ -21,6 +21,24 @@ Prioritize **correctness, numerical accuracy, CPU performance, then composabilit
    for correctness and performance regressions. For performance bugs, keep
    a runnable benchmark and compare before and after on identical inputs,
    build flags and hardware. Report any regressions or unverified cases.
+6. **No local-machine performance hacking.** Performance gains must come from
+   portable algorithmic, cache-hierarchy, SIMD-dispatch, or zero-allocation
+   improvements—never from overfitting the local developer machine or gaming
+   comparisons:
+   - Never add `-C target-cpu=native` or host-specific target features to
+     workspace profiles, `.cargo/config.toml`, or publishable crates; keep
+     runtime ISA detection and portable fallback builds intact.
+   - Never hardcode one machine's cache sizes, core topology, turbo window, or
+     magic dispatch cutoffs tuned to benchmark-suite matrix orders (`N = 128`,
+     `256`, `512`, `1024`, `50000x20`, etc.) or fixed RNG seeds. Cache blocking
+     must derive from portable bounds or runtime cache discovery (e.g. CPUID)
+     and hold across neighboring/odd sizes (`N-1`, `N+1`, general aspect ratios
+     and strides).
+   - Never handicap rival baselines or distort timing harnesses: use each
+     rival's idiomatic, competitive API (cross-checked against upstream
+     implementations), enforce identical inputs/tolerances/symmetric warmups/
+     out-of-timer validation, and never drop outlier samples, weaken checks, or
+     cherry-pick fixtures to manufacture wins.
 
 ---
 
@@ -64,7 +82,7 @@ Mechanically enforced by [tools/policy.toml](tools/policy.toml),
 1. **Extreme-scale robustness:** `l2_norm`, `exact_pow2_scale`, SVD, SymEig, and equilibrated solvers must handle the full finite `f64` range (`1e-308` subnormals to `1e308`) via exact power-of-two scaling with zero mantissa distortion, failing explicitly on genuine overflow or unrepresentable underflow.
 2. **Bitwise symmetry:** Symmetric outputs (`syrk`, `gram_xtx`, `gram_xtwx`, `xtx_pinv`, `Cholesky::inverse`, `nearest_psd`, `sqrt_psd`, symmetric Lyapunov) must satisfy `out[(i, j)] == out[(j, i)]` bitwise.
 3. **Determinism contract:** `Par::Seq` is strictly deterministic. Parallel reductions (`Par::Auto` / `Par::Threads` / pluggable `Executor`) must use fixed block-reduction trees so deterministic mode yields `0`-ULP identical results across `1T == NT`.
-4. **Authoritative oracles:** Every solver must be verified against independent reference implementations (NumPy/SciPy LAPACK, NIST StRD `Longley`/`Filip`/`Wampler`/`Norris`/`Pontius`, and `faer 0.23` in `linearspan-bench`), with relative residual / accuracy `<= 1e-12 * kappa(A)` on dense decompositions, `<= 1e-11` on banded SPD, and `<= 1e-10` on sparse PCG.
+4. **Authoritative oracles & mechanical coverage gate:** Every solver must be verified against independent reference implementations (NumPy/SciPy LAPACK, NIST StRD `Longley`/`Filip`/`Wampler`/`Norris`/`Pontius`, and `faer 0.23` in `linearspan-bench`), with relative residual / accuracy `<= 1e-12 * kappa(A)` on dense decompositions, `<= 1e-11` on banded SPD, and `<= 1e-10` on sparse PCG. Public numerical API coverage against live oracles and benchmarks is mechanically ratcheted by `[api_coverage]` in [tools/policy.toml](tools/policy.toml) via `just policy`: newly added public numerical APIs must ship with live oracle and benchmark coverage rather than expanding tracked gap lists.
 
 ---
 

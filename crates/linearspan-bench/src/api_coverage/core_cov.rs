@@ -1,0 +1,349 @@
+//! Oracle and benchmark coverage for all `linearspan-core` numerical primitives.
+
+use std::hint::black_box;
+
+use linearspan::core::exact::{
+    scaled_quadruple_sum, scaled_triple_sum, sum_scaled_triple_products, sum_triple_products,
+};
+use linearspan::core::norm::{pow2_exponent, scale_by_pow2_exp};
+use linearspan::{
+    ExactAccumulator, L2NormAccumulator, NeumaierSum, dd_add_with_err, exact_pow2_scale,
+    frobenius_norm, inf_norm, l1_norm, l2_diff_norm, l2_norm, linf_diff_norm, mat_max_abs,
+    max_asymmetry, neumaier_sum, two_prod, two_sum, weighted_l2_norm,
+};
+
+use crate::bench::Baseline;
+use crate::data::{gen_col, gen_dense, ls_to_faer};
+use crate::timing::pair;
+
+use super::{CovRunner, DENSE_TOL, check_tol, rel_scalar};
+
+fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
+    // 1. two_sum, two_prod, dd_add_with_err: exact algebraic identities.
+    let (a, b) = (1.0e16_f64, 1.375_f64);
+    let (s_hi, s_lo) = two_sum(a, b);
+    let (p_hi, p_lo) = two_prod(1.0 + 2.0_f64.powi(-26), 1.0 + 2.0_f64.powi(-27));
+    let ((dd_hi, dd_lo), dd_err) =
+        dd_add_with_err(s_hi, s_lo, p_hi, p_lo).map_err(|e| format!("dd_add_with_err: {e}"))?;
+    let exact_p_lo = 2.0_f64.powi(-53);
+    let err_eft = ((s_hi - a) + s_lo - b)
+        .abs()
+        .max((p_lo - exact_p_lo).abs())
+        .max(
+            if dd_hi.is_finite() && dd_lo.is_finite() && dd_err.is_finite() {
+                0.0
+            } else {
+                f64::INFINITY
+            },
+        );
+    check_tol("core EFT", err_eft, 1e-15)?;
+
+    // 2. ExactAccumulator & NeumaierSum under catastrophic cancellation.
+    let cancel = [
+        2.0_f64.powi(60),
+        1.25,
+        -2.0_f64.powi(60),
+        2.0_f64.powi(40),
+        -2.0_f64.powi(40),
+        0.75,
+    ];
+    let mut acc = ExactAccumulator::new();
+    acc.add(cancel[0]);
+    acc.try_add(cancel[1]).map_err(|e| e.to_string())?;
+    acc.add_slice(&cancel[2..]).map_err(|e| e.to_string())?;
+    let exact_fin = acc.finalize();
+    let exact_chk = acc
+        .finalize_checked()
+        .ok_or("ExactAccumulator::finalize_checked returned None")?;
+    let exact_try = acc.try_finalize().map_err(|e| e.to_string())?;
+    let err_acc = rel_scalar(exact_fin, 2.0)
+        .max(rel_scalar(exact_chk, 2.0))
+        .max(rel_scalar(exact_try, 2.0));
+
+    let moderate = [1.25_f64, 0.5, 0.125, 0.125];
+    let mut ns = NeumaierSum::new();
+    for &v in &moderate {
+        ns.add(v).map_err(|e| e.to_string())?;
+    }
+    let ns_fin = ns.finish().ok_or("NeumaierSum::finish returned None")?;
+    let ns_slice = neumaier_sum(&cancel).map_err(|e| e.to_string())?;
+    let err_ns = rel_scalar(ns_fin, 2.0).max(rel_scalar(ns_slice, 2.0));
+
+    // 3. Exact triple & quadruple product sums.
+    let triples = [
+        [2.0_f64.powi(30), 2.0_f64.powi(30), 1.0],
+        [-2.0_f64.powi(30), 2.0_f64.powi(30), 1.0],
+        [1.5, 2.0, 0.5],
+    ];
+    let stp = sum_triple_products(triples).map_err(|e| e.to_string())?;
+    let scaled_triples = [
+        ([2.0_f64.powi(30), 2.0_f64.powi(30), 1.0], 0),
+        ([-2.0_f64.powi(30), 2.0_f64.powi(30), 1.0], 0),
+        ([1.5, 2.0, 0.5], 2),
+    ];
+    let sstp = sum_scaled_triple_products(scaled_triples).map_err(|e| e.to_string())?;
+    let (st_val, st_exp) = scaled_triple_sum(triples).map_err(|e| e.to_string())?;
+    let st_rec = scale_by_pow2_exp(st_val, st_exp);
+    let quads = [
+        [2.0_f64.powi(20), 2.0_f64.powi(20), 2.0_f64.powi(20), 1.0],
+        [-2.0_f64.powi(20), 2.0_f64.powi(20), 2.0_f64.powi(20), 1.0],
+        [1.5, 2.0, 0.5, 4.0],
+    ];
+    let (sq_val, sq_exp) = scaled_quadruple_sum(quads).map_err(|e| e.to_string())?;
+    let sq_rec = scale_by_pow2_exp(sq_val, sq_exp);
+    let err_multi = rel_scalar(stp, 1.5)
+        .max(rel_scalar(sstp, 6.0))
+        .max(rel_scalar(st_rec, 1.5))
+        .max(rel_scalar(sq_rec, 6.0));
+
+    let max_err = err_eft.max(err_acc).max(err_ns).max(err_multi);
+    runner.record_oracle(
+        "Core EFT, ExactAccumulator & multi-prod",
+        format!("eft={err_eft:.2e}, acc={err_acc:.2e}, ns={err_ns:.2e}, multi={err_multi:.2e}"),
+        max_err,
+        1e-14,
+        true,
+    );
+
+    if runner.bench_enabled() {
+        let v = gen_col(2048, 7001);
+        let vs = v.as_slice();
+        let (t_ls, t_ref) = pair(
+            1,
+            6,
+            64,
+            || {
+                let (s, e) = two_sum(black_box(a), black_box(b));
+                let (p, pe) = two_prod(black_box(1.125), black_box(2.375));
+                let dd = dd_add_with_err(s, e, p, pe).map_err(|er| er.to_string())?;
+                black_box(dd);
+                Ok(())
+            },
+            || {
+                let s = black_box(a) + black_box(b);
+                let p = black_box(1.125_f64).mul_add(black_box(2.375_f64), s);
+                black_box(p);
+                Ok(())
+            },
+        )?;
+        runner.record_bench("core two_sum+two_prod+dd_add", t_ls, t_ref, Baseline::Faer);
+
+        let (t_ls, t_ref) = pair(
+            1,
+            6,
+            16,
+            || {
+                let mut a_acc = ExactAccumulator::new();
+                a_acc.add(black_box(vs[0]));
+                a_acc.try_add(black_box(vs[1])).map_err(|e| e.to_string())?;
+                a_acc
+                    .add_slice(black_box(&vs[2..]))
+                    .map_err(|e| e.to_string())?;
+                let r1 = a_acc.finalize();
+                let r2 = a_acc.finalize_checked().ok_or("none")?;
+                let r3 = a_acc.try_finalize().map_err(|e| e.to_string())?;
+                black_box((r1, r2, r3));
+                Ok(())
+            },
+            || {
+                let s: f64 = black_box(vs).iter().copied().sum();
+                black_box(s);
+                Ok(())
+            },
+        )?;
+        runner.record_bench("core ExactAccumulator n=2048", t_ls, t_ref, Baseline::Faer);
+
+        let triple_vec: Vec<[f64; 3]> = (0..128)
+            .map(|i| [vs[i], vs[i + 128], vs[i + 256]])
+            .collect();
+        let scaled_vec: Vec<([f64; 3], i32)> = triple_vec.iter().map(|&t| (t, 1)).collect();
+        let quad_vec: Vec<[f64; 4]> = (0..128)
+            .map(|i| [vs[i], vs[i + 128], vs[i + 256], vs[i + 384]])
+            .collect();
+        let (t_ls, t_ref) = pair(
+            1,
+            6,
+            8,
+            || {
+                let a1 = sum_triple_products(black_box(triple_vec.iter().copied()))
+                    .map_err(|e| e.to_string())?;
+                let a2 = sum_scaled_triple_products(black_box(scaled_vec.iter().copied()))
+                    .map_err(|e| e.to_string())?;
+                let a3 = scaled_triple_sum(black_box(triple_vec.iter().copied()))
+                    .map_err(|e| e.to_string())?;
+                let a4 = scaled_quadruple_sum(black_box(quad_vec.iter().copied()))
+                    .map_err(|e| e.to_string())?;
+                black_box((a1, a2, a3, a4));
+                Ok(())
+            },
+            || {
+                let s: f64 = black_box(&triple_vec)
+                    .iter()
+                    .map(|t| t[0] * t[1] * t[2])
+                    .sum();
+                black_box(s);
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "core exact triple/quad sums n=128",
+            t_ls,
+            t_ref,
+            Baseline::Faer,
+        );
+    }
+    Ok(())
+}
+
+fn run_norms_and_scaling(runner: &mut CovRunner) -> Result<(), String> {
+    let n = 512;
+    let a = gen_col(n, 7010);
+    let b = gen_col(n, 7011);
+    let w: Vec<f64> = (0..n).map(|i| 0.5 + (i % 7) as f64 * 0.25).collect();
+    let mat = gen_dense(64, 64, 7012);
+    let mat_f = ls_to_faer(mat.as_ref());
+
+    // Exact power-of-two scaling checks.
+    let exp = pow2_exponent(3.5);
+    let scaled = scale_by_pow2_exp(3.5, -exp);
+    let p2_scale = exact_pow2_scale(16.0);
+    let err_pow2 = if exp == 1 && (scaled - 1.75).abs() == 0.0 && (p2_scale - 16.0).abs() == 0.0 {
+        0.0
+    } else {
+        f64::INFINITY
+    };
+
+    // L2NormAccumulator merge parity vs l2_norm.
+    let mut acc1 = L2NormAccumulator::new();
+    acc1.add(a[0]);
+    acc1.add_slice(&a.as_slice()[1..n / 2]);
+    let mut acc2 = L2NormAccumulator::new();
+    acc2.add_slice(&a.as_slice()[n / 2..]);
+    acc1.merge(acc2);
+    let n_acc = acc1.finish();
+    let n_ref = l2_norm(a.as_slice());
+    let err_l2acc = rel_scalar(n_acc, n_ref);
+
+    // Norms vs independent faer / direct formulas.
+    let a_f = faer::Mat::from_fn(n, 1, |i, _| a[i]);
+    let b_f = faer::Mat::from_fn(n, 1, |i, _| b[i]);
+    let diff_f = &a_f - &b_f;
+    let err_inf = rel_scalar(inf_norm(a.as_slice()), a_f.norm_max());
+    let err_l1 = rel_scalar(l1_norm(a.as_slice()), a_f.norm_l1());
+    let err_l2d = rel_scalar(
+        l2_diff_norm(a.as_slice(), b.as_slice()).map_err(|e| e.to_string())?,
+        diff_f.norm_l2(),
+    );
+    let err_linfd = rel_scalar(
+        linf_diff_norm(a.as_slice(), b.as_slice()).map_err(|e| e.to_string())?,
+        diff_f.norm_max(),
+    );
+    let w_ref = a
+        .as_slice()
+        .iter()
+        .zip(w.iter())
+        .map(|(&x, &wi)| wi * x * x)
+        .sum::<f64>()
+        .sqrt();
+    let err_wl2 = rel_scalar(
+        weighted_l2_norm(a.as_slice(), &w).map_err(|e| e.to_string())?,
+        w_ref,
+    );
+    let err_mmax = rel_scalar(
+        mat_max_abs(mat.as_ref()).map_err(|e| e.to_string())?,
+        mat_f.norm_max(),
+    );
+    let asym_f = (&mat_f - mat_f.transpose()).norm_max();
+    let err_asym = rel_scalar(
+        max_asymmetry(mat.as_ref()).map_err(|e| e.to_string())?,
+        asym_f,
+    );
+    let err_frob = rel_scalar(
+        frobenius_norm(mat.as_ref()).map_err(|e| e.to_string())?,
+        mat_f.norm_l2(),
+    );
+
+    let max_err = err_pow2
+        .max(err_l2acc)
+        .max(err_inf)
+        .max(err_l1)
+        .max(err_l2d)
+        .max(err_linfd)
+        .max(err_wl2)
+        .max(err_mmax)
+        .max(err_asym)
+        .max(err_frob);
+    runner.record_oracle(
+        "Core norms, L2NormAccumulator & pow2",
+        format!("max_err={max_err:.2e}"),
+        max_err,
+        DENSE_TOL,
+        true,
+    );
+
+    if runner.bench_enabled() {
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            32,
+            || {
+                let mut l1 = L2NormAccumulator::new();
+                l1.add(black_box(a[0]));
+                l1.add_slice(black_box(&a.as_slice()[1..n / 2]));
+                let mut l2 = L2NormAccumulator::new();
+                l2.add_slice(black_box(&a.as_slice()[n / 2..]));
+                l1.merge(l2);
+                let r0 = l1.finish();
+                let r1 = inf_norm(black_box(a.as_slice()));
+                let r2 = l1_norm(black_box(a.as_slice()));
+                let r3 = l2_diff_norm(black_box(a.as_slice()), black_box(b.as_slice()))
+                    .map_err(|e| e.to_string())?;
+                let r4 = linf_diff_norm(black_box(a.as_slice()), black_box(b.as_slice()))
+                    .map_err(|e| e.to_string())?;
+                let r5 = weighted_l2_norm(black_box(a.as_slice()), black_box(&w))
+                    .map_err(|e| e.to_string())?;
+                let e = pow2_exponent(black_box(r0));
+                let s1 = scale_by_pow2_exp(black_box(r0), -e);
+                let s2 = exact_pow2_scale(black_box(r0));
+                black_box((r0, r1, r2, r3, r4, r5, s1, s2));
+                Ok(())
+            },
+            || {
+                let r0 = black_box(&a_f).norm_l2();
+                let r1 = black_box(&a_f).norm_max();
+                let r2 = black_box(&a_f).norm_l1();
+                let d = black_box(&a_f) - black_box(&b_f);
+                black_box((r0, r1, r2, d.norm_l2(), d.norm_max()));
+                Ok(())
+            },
+        )?;
+        runner.record_bench("core vector norms & pow2 n=512", t_ls, t_f, Baseline::Faer);
+
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            32,
+            || {
+                let m1 = mat_max_abs(black_box(mat.as_ref())).map_err(|e| e.to_string())?;
+                let m2 = max_asymmetry(black_box(mat.as_ref())).map_err(|e| e.to_string())?;
+                let m3 = frobenius_norm(black_box(mat.as_ref())).map_err(|e| e.to_string())?;
+                black_box((m1, m2, m3));
+                Ok(())
+            },
+            || {
+                let m1 = black_box(&mat_f).norm_max();
+                let m2 = (black_box(&mat_f) - mat_f.transpose()).norm_max();
+                let m3 = black_box(&mat_f).norm_l2();
+                black_box((m1, m2, m3));
+                Ok(())
+            },
+        )?;
+        runner.record_bench("core matrix norms 64x64", t_ls, t_f, Baseline::Faer);
+    }
+    Ok(())
+}
+
+pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
+    run_eft_and_accumulators(runner)?;
+    run_norms_and_scaling(runner)
+}

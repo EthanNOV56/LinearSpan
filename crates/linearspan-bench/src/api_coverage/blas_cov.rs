@@ -1,0 +1,833 @@
+//! Oracle and benchmark coverage for all remaining `linearspan-blas` APIs.
+
+use std::hint::black_box;
+
+use faer::Accum;
+use faer::linalg::matmul::{self as faer_matmul, triangular as faer_tri};
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_unit_lower_triangular_in_place,
+    solve_upper_triangular_in_place,
+};
+use linearspan::blas::blas3::{
+    gemm_into_with_frame, gemm_workspace_bytes, syr2k_lower_into, syrk_lower_into,
+    syrk_lower_into_with_frame, syrk_lower_workspace_bytes,
+};
+use linearspan::blas::givens::apply_givens_pair;
+use linearspan::{LowRankPlusDiag, Mat, Par, Workspace, blas};
+
+use crate::bench::Baseline;
+use crate::data::{
+    col_to_faer_mat, gen_col, gen_dense, gen_spd, gen_symmetric, ls_to_faer, rel_frob_diff_ls,
+    rel_frob_diff_ls_vs_faer, rel_vec_diff,
+};
+use crate::timing::pair;
+
+use super::{CovRunner, DENSE_TOL, check_sym, check_tol, col_from_faer, rel_scalar};
+
+fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
+    let n = 512;
+    let x = gen_col(n, 7101);
+    let y = gen_col(n, 7102);
+    let w = gen_col(n, 7103);
+    let xf32: Vec<f32> = x.as_slice().iter().map(|&v| v as f32).collect();
+    let yf32: Vec<f32> = y.as_slice().iter().map(|&v| v as f32).collect();
+
+    let wd =
+        blas::weighted_dot(x.as_slice(), y.as_slice(), w.as_slice()).map_err(|e| e.to_string())?;
+    let wd_ref: f64 = x
+        .as_slice()
+        .iter()
+        .zip(y.as_slice())
+        .zip(w.as_slice())
+        .map(|((&a, &b), &c)| a * b * c)
+        .sum();
+    let df32 = blas::dot_f32(&xf32, &yf32).map_err(|e| e.to_string())?;
+    let df32_ref: f64 = xf32
+        .iter()
+        .zip(yf32.iter())
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum();
+
+    let mut y_axpy = y.as_slice().to_vec();
+    blas::axpy(2.25, x.as_slice(), &mut y_axpy).map_err(|e| e.to_string())?;
+    let y_axpy_ref: Vec<f64> = x
+        .as_slice()
+        .iter()
+        .zip(y.as_slice())
+        .map(|(&a, &b)| 2.25 * a + b)
+        .collect();
+
+    let mut x_scal = x.as_slice().to_vec();
+    blas::scal(-1.5, &mut x_scal);
+    let mut dst = vec![0.0; n];
+    blas::scale_into(&mut dst, -1.5, x.as_slice()).map_err(|e| e.to_string())?;
+
+    let mut va_ip = x.as_slice().to_vec();
+    blas::vec_add_in_place(&mut va_ip, y.as_slice()).map_err(|e| e.to_string())?;
+    let mut va_in = vec![0.0; n];
+    blas::vec_add_into(&mut va_in, x.as_slice(), y.as_slice()).map_err(|e| e.to_string())?;
+    let mut vs_ip = x.as_slice().to_vec();
+    blas::vec_sub_in_place(&mut vs_ip, y.as_slice()).map_err(|e| e.to_string())?;
+    let mut vs_in = vec![0.0; n];
+    blas::vec_sub_into(&mut vs_in, x.as_slice(), y.as_slice()).map_err(|e| e.to_string())?;
+    let mut had = vec![0.0; n];
+    blas::hadamard_mul_into(&mut had, x.as_slice(), y.as_slice()).map_err(|e| e.to_string())?;
+    let amax = blas::argmax_abs(x.as_slice())
+        .map_err(|e| e.to_string())?
+        .ok_or("argmax_abs returned None")?;
+    let amax_ref = x
+        .as_slice()
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        .map(|(i, _)| i)
+        .ok_or("empty x")?;
+    let mut y_xpby = y.as_slice().to_vec();
+    blas::xpby(x.as_slice(), -0.5, &mut y_xpby).map_err(|e| e.to_string())?;
+    let xpby_ref: Vec<f64> = x
+        .as_slice()
+        .iter()
+        .zip(y.as_slice())
+        .map(|(&a, &b)| a - 0.5 * b)
+        .collect();
+    let mut widened = vec![0.0_f64; n];
+    blas::widen_f32_to_f64(&xf32, &mut widened).map_err(|e| e.to_string())?;
+    let wid_ref: Vec<f64> = xf32.iter().map(|&v| f64::from(v)).collect();
+
+    // Tile transposes (same logical shape 17x13, changing col-major <-> row-major layout).
+    let src_cm = gen_dense(17, 13, 7104);
+    let mut dst_rm = Mat::<f64>::zeros_row_major(17, 13);
+    blas::transpose_tile_col_to_row(src_cm.as_ref(), dst_rm.as_mut()).map_err(|e| e.to_string())?;
+    let mut dst_cm = Mat::<f64>::zeros(17, 13);
+    blas::transpose_tile_row_to_col(dst_rm.as_ref(), dst_cm.as_mut()).map_err(|e| e.to_string())?;
+    let src_f32_cm = Mat::from_fn(17, 13, |i, j| src_cm[(i, j)] as f32);
+    let mut dst_w_rm = Mat::<f64>::zeros_row_major(17, 13);
+    blas::transpose_tile_col_to_row_widening(src_f32_cm.as_ref(), dst_w_rm.as_mut())
+        .map_err(|e| e.to_string())?;
+    let src_f32_rm = Mat::from_fn_row_major(17, 13, |i, j| src_cm[(i, j)] as f32);
+    let mut dst_w_cm = Mat::<f64>::zeros(17, 13);
+    blas::transpose_tile_row_to_col_widening(src_f32_rm.as_ref(), dst_w_cm.as_mut())
+        .map_err(|e| e.to_string())?;
+    let expected_w = Mat::from_fn(17, 13, |i, j| f64::from(src_cm[(i, j)] as f32));
+
+    let e_b1 = rel_scalar(wd, wd_ref)
+        .max(rel_scalar(df32, df32_ref))
+        .max(rel_vec_diff(&y_axpy, &y_axpy_ref))
+        .max(rel_vec_diff(&x_scal, &dst))
+        .max(rel_vec_diff(&va_ip, &va_in))
+        .max(rel_vec_diff(&vs_ip, &vs_in))
+        .max(rel_vec_diff(
+            &had,
+            &x.as_slice()
+                .iter()
+                .zip(y.as_slice())
+                .map(|(&a, &b)| a * b)
+                .collect::<Vec<_>>(),
+        ))
+        .max(rel_vec_diff(&y_xpby, &xpby_ref))
+        .max(rel_vec_diff(&widened, &wid_ref))
+        .max(rel_frob_diff_ls(dst_cm.as_ref(), src_cm.as_ref()))
+        .max(rel_frob_diff_ls(dst_w_cm.as_ref(), expected_w.as_ref()))
+        .max(rel_frob_diff_ls(dst_w_rm.as_ref(), expected_w.as_ref()));
+
+    check_tol("BLAS-1 & tile transposes", e_b1, DENSE_TOL)?;
+    runner.record_oracle(
+        "BLAS-1 vector ops & tile transposes",
+        format!("max_err={e_b1:.2e}, argmax_ok={}", amax == amax_ref),
+        e_b1,
+        DENSE_TOL,
+        amax == amax_ref,
+    );
+
+    if runner.bench_enabled() {
+        let x_f = col_to_faer_mat(x.as_slice());
+        let y_f = col_to_faer_mat(y.as_slice());
+        let mut out_f = faer::Mat::<f64>::zeros(n, 1);
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            32,
+            || {
+                let r1 = blas::weighted_dot(x.as_slice(), y.as_slice(), w.as_slice())
+                    .map_err(|e| e.to_string())?;
+                let r2 = blas::dot_f32(&xf32, &yf32).map_err(|e| e.to_string())?;
+                y_axpy.copy_from_slice(y.as_slice());
+                blas::axpy(2.25, x.as_slice(), &mut y_axpy).map_err(|e| e.to_string())?;
+                blas::scal(-1.5, &mut y_axpy);
+                blas::vec_add_in_place(&mut va_ip, y.as_slice()).map_err(|e| e.to_string())?;
+                blas::vec_sub_in_place(&mut vs_ip, y.as_slice()).map_err(|e| e.to_string())?;
+                blas::vec_add_into(&mut va_in, x.as_slice(), y.as_slice())
+                    .map_err(|e| e.to_string())?;
+                blas::vec_sub_into(&mut vs_in, x.as_slice(), y.as_slice())
+                    .map_err(|e| e.to_string())?;
+                blas::scale_into(&mut dst, -1.5, x.as_slice()).map_err(|e| e.to_string())?;
+                blas::hadamard_mul_into(&mut had, x.as_slice(), y.as_slice())
+                    .map_err(|e| e.to_string())?;
+                let am = blas::argmax_abs(x.as_slice()).map_err(|e| e.to_string())?;
+                blas::xpby(x.as_slice(), -0.5, &mut y_xpby).map_err(|e| e.to_string())?;
+                blas::widen_f32_to_f64(&xf32, &mut widened).map_err(|e| e.to_string())?;
+                blas::transpose_tile_col_to_row(src_cm.as_ref(), dst_rm.as_mut())
+                    .map_err(|e| e.to_string())?;
+                blas::transpose_tile_row_to_col(dst_rm.as_ref(), dst_cm.as_mut())
+                    .map_err(|e| e.to_string())?;
+                blas::transpose_tile_col_to_row_widening(src_f32_cm.as_ref(), dst_w_rm.as_mut())
+                    .map_err(|e| e.to_string())?;
+                blas::transpose_tile_row_to_col_widening(src_f32_rm.as_ref(), dst_w_cm.as_mut())
+                    .map_err(|e| e.to_string())?;
+                black_box((
+                    r1, r2, am, &y_axpy, &dst, &had, &widened, &dst_cm, &dst_w_cm,
+                ));
+                Ok(())
+            },
+            || {
+                faer::zip!(&mut out_f, &x_f, &y_f)
+                    .for_each(|faer::unzip!(d, a, b)| *d = 2.25 * *a + *b);
+                let s = x_f.col(0).transpose() * y_f.col(0);
+                black_box((s, &out_f));
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "blas BLAS-1 & tile transposes n=512",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+    }
+    Ok(())
+}
+
+fn run_blas2_and_low_rank(runner: &mut CovRunner) -> Result<(), String> {
+    let n = 48;
+    let m = 56;
+    let a = gen_dense(m, n, 7110);
+    let sym = gen_symmetric(n, 7111);
+    let spd = gen_spd(n, 7112);
+    let chol = linearspan::Cholesky::factor(spd.as_ref()).map_err(|e| e.to_string())?;
+    let l = chol.lower_factor();
+    let u = Mat::from_fn(n, n, |i, j| if i <= j { l[(j, i)] } else { 0.0 });
+    let l_unit = Mat::from_fn(n, n, |i, j| {
+        if i == j {
+            1.0
+        } else if i > j {
+            l[(i, j)]
+        } else {
+            0.0
+        }
+    });
+    let x = gen_col(n, 7113);
+    let y_m = gen_col(m, 7114);
+    let y_n = gen_col(n, 7115);
+
+    let a_f = ls_to_faer(a.as_ref());
+    let sym_f = ls_to_faer(sym.as_ref());
+    let l_f = ls_to_faer(l);
+    let u_f = ls_to_faer(u.as_ref());
+    let lu_f = ls_to_faer(l_unit.as_ref());
+    let x_f = col_to_faer_mat(x.as_slice());
+    let ym_f = col_to_faer_mat(y_m.as_slice());
+    let yn_f = col_to_faer_mat(y_n.as_slice());
+
+    // gemv, gemv_t, gemv_t_into, compensated_gemv[_t]_into.
+    let g1 = blas::gemv(a.as_ref(), x.as_slice()).map_err(|e| e.to_string())?;
+    let gt1 = blas::gemv_t(a.as_ref(), y_m.as_slice()).map_err(|e| e.to_string())?;
+    let mut gt2 = vec![0.0; n];
+    blas::gemv_t_into(0.0, &mut gt2, 1.0, a.as_ref(), y_m.as_slice()).map_err(|e| e.to_string())?;
+    let mut cg1 = vec![0.0; m];
+    blas::compensated_gemv_into(0.0, &mut cg1, 1.0, a.as_ref(), x.as_slice())
+        .map_err(|e| e.to_string())?;
+    let mut cgt1 = vec![0.0; n];
+    blas::compensated_gemv_t_into(0.0, &mut cgt1, 1.0, a.as_ref(), y_m.as_slice())
+        .map_err(|e| e.to_string())?;
+    let ref_ax = col_from_faer(&(&a_f * &x_f));
+    let ref_aty = col_from_faer(&(a_f.transpose() * &ym_f));
+
+    // symv_into, ger_into, syr_into, syr2_into.
+    let mut sy = vec![0.0; n];
+    blas::symv_into(0.0, &mut sy, 1.0, sym.as_ref(), x.as_slice()).map_err(|e| e.to_string())?;
+    let ref_symv = col_from_faer(&(&sym_f * &x_f));
+
+    let mut gmat = a.clone();
+    blas::ger_into(0.5, y_m.as_slice(), x.as_slice(), gmat.as_mut()).map_err(|e| e.to_string())?;
+    let ref_ger = &a_f + faer::Scale(0.5) * (&ym_f * x_f.transpose());
+
+    let mut s1 = sym.clone();
+    blas::syr_into(1.0, s1.as_mut(), 0.5, x.as_slice()).map_err(|e| e.to_string())?;
+    let ref_syr = &sym_f + faer::Scale(0.5) * (&x_f * x_f.transpose());
+    let mut s2 = sym.clone();
+    blas::syr2_into(1.0, s2.as_mut(), 0.25, x.as_slice(), y_n.as_slice())
+        .map_err(|e| e.to_string())?;
+    let ref_syr2 = &sym_f + faer::Scale(0.25) * (&x_f * yn_f.transpose() + &yn_f * x_f.transpose());
+
+    // trmv_lower[_t]_in_place & all 5 trsv_*_in_place.
+    let mut tm1 = x.as_slice().to_vec();
+    blas::trmv_lower_in_place(l, &mut tm1).map_err(|e| e.to_string())?;
+    let ref_tm1 = col_from_faer(&(&l_f * &x_f));
+    let mut tm2 = x.as_slice().to_vec();
+    blas::trmv_lower_t_in_place(l, &mut tm2).map_err(|e| e.to_string())?;
+    let ref_tm2 = col_from_faer(&(l_f.transpose() * &x_f));
+
+    let mut ts_l = x.as_slice().to_vec();
+    blas::trsv_lower_in_place(l, &mut ts_l).map_err(|e| e.to_string())?;
+    let mut ts_lf = x_f.clone();
+    solve_lower_triangular_in_place(l_f.as_ref(), ts_lf.as_mut(), faer::Par::Seq);
+
+    let mut ts_ul = x.as_slice().to_vec();
+    blas::trsv_unit_lower_in_place(l_unit.as_ref(), &mut ts_ul).map_err(|e| e.to_string())?;
+    let mut ts_ulf = x_f.clone();
+    solve_unit_lower_triangular_in_place(lu_f.as_ref(), ts_ulf.as_mut(), faer::Par::Seq);
+
+    let mut ts_lt = x.as_slice().to_vec();
+    blas::trsv_lower_t_in_place(l, &mut ts_lt).map_err(|e| e.to_string())?;
+    let mut ts_ltf = x_f.clone();
+    solve_upper_triangular_in_place(l_f.as_ref().transpose(), ts_ltf.as_mut(), faer::Par::Seq);
+
+    let mut ts_u = x.as_slice().to_vec();
+    blas::trsv_upper_in_place(u.as_ref(), &mut ts_u).map_err(|e| e.to_string())?;
+    let mut ts_uf = x_f.clone();
+    solve_upper_triangular_in_place(u_f.as_ref(), ts_uf.as_mut(), faer::Par::Seq);
+
+    let mut ts_ut = x.as_slice().to_vec();
+    blas::trsv_upper_t_in_place(u.as_ref(), &mut ts_ut).map_err(|e| e.to_string())?;
+    let mut ts_utf = x_f.clone();
+    solve_lower_triangular_in_place(u_f.as_ref().transpose(), ts_utf.as_mut(), faer::Par::Seq);
+
+    // Compare lower triangle for syr/syr2 (syr_into updates lower triangle and mirrors).
+    let lower_diff = |ls: &Mat<f64>, rf: &faer::Mat<f64>| -> f64 {
+        let mut e2 = 0.0;
+        let mut n2 = 0.0;
+        for j in 0..n {
+            for i in j..n {
+                let d = ls[(i, j)] - rf[(i, j)];
+                e2 += d * d;
+                n2 += rf[(i, j)] * rf[(i, j)];
+            }
+        }
+        (e2 / n2).sqrt()
+    };
+
+    let e_b2 = rel_vec_diff(g1.as_slice(), &ref_ax)
+        .max(rel_vec_diff(&cg1, &ref_ax))
+        .max(rel_vec_diff(gt1.as_slice(), &ref_aty))
+        .max(rel_vec_diff(&gt2, &ref_aty))
+        .max(rel_vec_diff(&cgt1, &ref_aty))
+        .max(rel_vec_diff(&sy, &ref_symv))
+        .max(rel_frob_diff_ls_vs_faer(gmat.as_ref(), ref_ger.as_ref()))
+        .max(lower_diff(&s1, &ref_syr))
+        .max(lower_diff(&s2, &ref_syr2))
+        .max(rel_vec_diff(&tm1, &ref_tm1))
+        .max(rel_vec_diff(&tm2, &ref_tm2))
+        .max(rel_vec_diff(&ts_l, &col_from_faer(&ts_lf)))
+        .max(rel_vec_diff(&ts_ul, &col_from_faer(&ts_ulf)))
+        .max(rel_vec_diff(&ts_lt, &col_from_faer(&ts_ltf)))
+        .max(rel_vec_diff(&ts_u, &col_from_faer(&ts_uf)))
+        .max(rel_vec_diff(&ts_ut, &col_from_faer(&ts_utf)));
+
+    check_tol("BLAS-2 all kernels", e_b2, DENSE_TOL)?;
+    runner.record_oracle(
+        "BLAS-2 gemv/symv/ger/syr/trmv/trsv",
+        format!("max_err={e_b2:.2e}"),
+        e_b2,
+        DENSE_TOL,
+        true,
+    );
+
+    if runner.bench_enabled() {
+        let diag_v: Vec<f64> = (0..n).map(|i| 1.5 + i as f64 * 0.05).collect();
+        let lr_b = gen_dense(8, n, 7119);
+        let mut y_out_f = faer::Mat::<f64>::zeros(m, 1);
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            8,
+            || {
+                let r1 = blas::gemv(a.as_ref(), x.as_slice()).map_err(|e| e.to_string())?;
+                let r2 = blas::gemv_t(a.as_ref(), y_m.as_slice()).map_err(|e| e.to_string())?;
+                blas::gemv_t_into(0.0, &mut gt2, 1.0, a.as_ref(), y_m.as_slice())
+                    .map_err(|e| e.to_string())?;
+                blas::compensated_gemv_into(0.0, &mut cg1, 1.0, a.as_ref(), x.as_slice())
+                    .map_err(|e| e.to_string())?;
+                blas::compensated_gemv_t_into(0.0, &mut cgt1, 1.0, a.as_ref(), y_m.as_slice())
+                    .map_err(|e| e.to_string())?;
+                blas::symv_into(0.0, &mut sy, 1.0, sym.as_ref(), x.as_slice())
+                    .map_err(|e| e.to_string())?;
+                gmat.as_mut()
+                    .copy_from(a.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::ger_into(0.5, y_m.as_slice(), x.as_slice(), gmat.as_mut())
+                    .map_err(|e| e.to_string())?;
+                s1.as_mut()
+                    .copy_from(sym.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::syr_into(1.0, s1.as_mut(), 0.5, x.as_slice()).map_err(|e| e.to_string())?;
+                s2.as_mut()
+                    .copy_from(sym.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::syr2_into(1.0, s2.as_mut(), 0.25, x.as_slice(), y_n.as_slice())
+                    .map_err(|e| e.to_string())?;
+                tm1.copy_from_slice(x.as_slice());
+                blas::trmv_lower_in_place(l, &mut tm1).map_err(|e| e.to_string())?;
+                tm2.copy_from_slice(x.as_slice());
+                blas::trmv_lower_t_in_place(l, &mut tm2).map_err(|e| e.to_string())?;
+                ts_l.copy_from_slice(x.as_slice());
+                blas::trsv_lower_in_place(l, &mut ts_l).map_err(|e| e.to_string())?;
+                ts_ul.copy_from_slice(x.as_slice());
+                blas::trsv_unit_lower_in_place(l_unit.as_ref(), &mut ts_ul)
+                    .map_err(|e| e.to_string())?;
+                ts_lt.copy_from_slice(x.as_slice());
+                blas::trsv_lower_t_in_place(l, &mut ts_lt).map_err(|e| e.to_string())?;
+                ts_u.copy_from_slice(x.as_slice());
+                blas::trsv_upper_in_place(u.as_ref(), &mut ts_u).map_err(|e| e.to_string())?;
+                ts_ut.copy_from_slice(x.as_slice());
+                blas::trsv_upper_t_in_place(u.as_ref(), &mut ts_ut).map_err(|e| e.to_string())?;
+                let op1 = LowRankPlusDiag::with_diag(0.5, lr_b.as_ref(), &diag_v)
+                    .map_err(|e| e.to_string())?;
+                let op2 = LowRankPlusDiag::with_scalar_diag(0.5, lr_b.as_ref(), 2.0)
+                    .map_err(|e| e.to_string())?;
+                let lm = op1.matvec(x.as_slice()).map_err(|e| e.to_string())?;
+                let lq = op2.quad_form(x.as_slice()).map_err(|e| e.to_string())?;
+                black_box((r1, r2, lm, lq, &gt2, &cg1, &sy, &gmat, &s1, &s2, &ts_ut));
+                Ok(())
+            },
+            || {
+                faer_matmul::matmul(
+                    &mut y_out_f,
+                    Accum::Replace,
+                    &a_f,
+                    &x_f,
+                    1.0,
+                    faer::Par::Seq,
+                );
+                ts_lf.copy_from(&x_f);
+                solve_lower_triangular_in_place(l_f.as_ref(), ts_lf.as_mut(), faer::Par::Seq);
+                black_box((&y_out_f, &ts_lf));
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "blas BLAS-2 & LowRankPlusDiag n=48",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+    }
+    Ok(())
+}
+
+fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String> {
+    let n = 48;
+    let k = 12;
+    let a = gen_dense(n, n, 7120);
+    let b = gen_dense(n, n, 7121);
+    let spd = gen_spd(n, 7122);
+    let chol = linearspan::Cholesky::factor(spd.as_ref()).map_err(|e| e.to_string())?;
+    let l = chol.lower_factor();
+    let u = Mat::from_fn(n, n, |i, j| if i <= j { l[(j, i)] } else { 0.0 });
+    let l_unit = Mat::from_fn(n, n, |i, j| {
+        if i == j {
+            1.0
+        } else if i > j {
+            l[(i, j)]
+        } else {
+            0.0
+        }
+    });
+    let rhs = gen_dense(n, k, 7123);
+    let rhs_r = gen_dense(k, n, 7124);
+
+    let a_f = ls_to_faer(a.as_ref());
+    let b_f = ls_to_faer(b.as_ref());
+    let l_f = ls_to_faer(l);
+    let u_f = ls_to_faer(u.as_ref());
+    let lu_f = ls_to_faer(l_unit.as_ref());
+    let rhs_f = ls_to_faer(rhs.as_ref());
+    let rhs_rf = ls_to_faer(rhs_r.as_ref());
+
+    let mut ws = Workspace::new();
+
+    // gemm_into_with_frame, syrk_lower_into[_with_frame], syr2k_lower_into, symmetrize_in_place, trace.
+    let gbytes = gemm_workspace_bytes(n, n, n, Par::Seq).map_err(|e| e.to_string())?;
+    let mut c_frame = Mat::zeros(n, n);
+    {
+        let frame = ws.try_scope(gbytes).map_err(|e| e.to_string())?;
+        gemm_into_with_frame(
+            0.0,
+            c_frame.as_mut(),
+            1.0,
+            a.as_ref(),
+            b.as_ref(),
+            Par::Seq,
+            frame,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let ab_f = &a_f * &b_f;
+
+    let mut sl1 = Mat::zeros(n, n);
+    syrk_lower_into(0.0, sl1.as_mut(), 1.0, a.as_ref(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let sl_bytes = syrk_lower_workspace_bytes(n, n, Par::Seq).map_err(|e| e.to_string())?;
+    let mut sl2 = Mat::zeros(n, n);
+    {
+        let frame = ws.try_scope(sl_bytes).map_err(|e| e.to_string())?;
+        syrk_lower_into_with_frame(0.0, sl2.as_mut(), 1.0, a.as_ref(), Par::Seq, frame)
+            .map_err(|e| e.to_string())?;
+    }
+    blas::mirror_lower_to_upper_in_place(sl1.as_mut()).map_err(|e| e.to_string())?;
+    blas::mirror_lower_to_upper_in_place(sl2.as_mut()).map_err(|e| e.to_string())?;
+    let aat_f = &a_f * a_f.transpose();
+
+    let mut s2k = Mat::zeros(n, n);
+    syr2k_lower_into(
+        0.0,
+        s2k.as_mut(),
+        1.0,
+        a.as_ref(),
+        b.as_ref(),
+        Par::Seq,
+        &mut ws,
+    )
+    .map_err(|e| e.to_string())?;
+    blas::mirror_lower_to_upper_in_place(s2k.as_mut()).map_err(|e| e.to_string())?;
+    let s2k_ref = &a_f * b_f.transpose() + &b_f * a_f.transpose();
+
+    let mut sym_m = a.clone();
+    blas::symmetrize_in_place(sym_m.as_mut()).map_err(|e| e.to_string())?;
+    check_sym("symmetrize_in_place", sym_m.as_ref())?;
+    let sym_ref = faer::Scale(0.5) * (&a_f + a_f.transpose());
+
+    let tr_ls = blas::trace(a.as_ref()).map_err(|e| e.to_string())?;
+    let tr_ref: f64 = (0..n).map(|i| a[(i, i)]).sum();
+
+    // TRMM in-place variants & remaining 5 TRSM variants.
+    let mut tm_l = rhs.clone();
+    blas::trmm_lower_left_in_place(l, tm_l.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut tm_r = rhs_r.clone();
+    blas::trmm_lower_t_right_in_place(l, tm_r.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut tm_ll = Mat::from_fn(n, n, |i, j| if i >= j { l[(i, j)] } else { 0.0 });
+    blas::trmm_lower_lower_in_place(l, tm_ll.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let mut tr_ul = rhs.clone();
+    blas::trsm_unit_lower_left_in_place(l_unit.as_ref(), tr_ul.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut tr_ul_f = rhs_f.clone();
+    solve_unit_lower_triangular_in_place(lu_f.as_ref(), tr_ul_f.as_mut(), faer::Par::Seq);
+
+    let mut tr_lt = rhs.clone();
+    blas::trsm_lower_t_left_in_place(l, tr_lt.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut tr_lt_f = rhs_f.clone();
+    solve_upper_triangular_in_place(l_f.as_ref().transpose(), tr_lt_f.as_mut(), faer::Par::Seq);
+
+    let mut tr_u = rhs.clone();
+    blas::trsm_upper_left_in_place(u.as_ref(), tr_u.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut tr_u_f = rhs_f.clone();
+    solve_upper_triangular_in_place(u_f.as_ref(), tr_u_f.as_mut(), faer::Par::Seq);
+
+    let mut tr_ut = rhs.clone();
+    blas::trsm_upper_t_left_in_place(u.as_ref(), tr_ut.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut tr_ut_f = rhs_f.clone();
+    solve_lower_triangular_in_place(u_f.as_ref().transpose(), tr_ut_f.as_mut(), faer::Par::Seq);
+
+    let mut tr_ur = rhs_r.clone();
+    blas::trsm_upper_right_in_place(u.as_ref(), tr_ur.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut tr_ur_f = rhs_rf.clone();
+    solve_lower_triangular_in_place(
+        u_f.as_ref().transpose(),
+        tr_ur_f.as_mut().transpose_mut(),
+        faer::Par::Seq,
+    );
+
+    // Givens & Householder primitives.
+    let (cg, sg, rg) = blas::givens_rotation(3.0, 4.0);
+    let (gx, gy) = apply_givens_pair(cg, sg, 3.0, 4.0);
+    let mut gmat = a.clone();
+    blas::apply_givens_rows(gmat.as_mut(), 0, 1, cg, sg).map_err(|e| e.to_string())?;
+    blas::apply_givens_rows(gmat.as_mut(), 0, 1, cg, -sg).map_err(|e| e.to_string())?;
+    blas::apply_givens_cols(gmat.as_mut(), 0, 1, cg, sg).map_err(|e| e.to_string())?;
+    blas::apply_givens_cols(gmat.as_mut(), 0, 1, cg, -sg).map_err(|e| e.to_string())?;
+
+    let mut hcol = vec![3.0, 4.0, 0.0, 0.0];
+    let (h_beta, h_tau) = blas::householder_reflector(&mut hcol);
+    let mut v_blk = Mat::zeros(16, 4);
+    let mut taus = vec![0.0; 4];
+    for j in 0..4 {
+        let mut col: Vec<f64> = (j..16).map(|i| a[(i, j)]).collect();
+        let (_, tau) = blas::householder_reflector(&mut col);
+        taus[j] = tau;
+        v_blk[(j, j)] = 1.0;
+        for i in (j + 1)..16 {
+            v_blk[(i, j)] = col[i - j];
+        }
+    }
+    let mut t_blk = Mat::zeros(4, 4);
+    blas::build_block_householder_t(v_blk.as_ref(), &taus, t_blk.as_mut(), &mut ws)
+        .map_err(|e| e.to_string())?;
+    let c_orig = gen_dense(16, 8, 7129);
+    let mut c_hh = c_orig.clone();
+    blas::apply_block_householder_left_in_place(
+        v_blk.as_ref(),
+        t_blk.as_ref(),
+        c_hh.as_mut(),
+        Par::Seq,
+        &mut ws,
+    )
+    .map_err(|e| e.to_string())?;
+    blas::apply_block_householder_transpose_left_in_place(
+        v_blk.as_ref(),
+        t_blk.as_ref(),
+        c_hh.as_mut(),
+        Par::Seq,
+        &mut ws,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // mat_ops: mat_add, mat_sub[_into], mat_scal_in_place, mirror_upper_to_lower, frobenius_inner.
+    let m_add = blas::mat_add(a.as_ref(), b.as_ref()).map_err(|e| e.to_string())?;
+    let m_sub = blas::mat_sub(a.as_ref(), b.as_ref()).map_err(|e| e.to_string())?;
+    let mut m_sub_in = Mat::zeros(n, n);
+    blas::mat_sub_into(m_sub_in.as_mut(), a.as_ref(), b.as_ref()).map_err(|e| e.to_string())?;
+    let mut m_sc = a.clone();
+    blas::mat_scal_in_place(2.5, m_sc.as_mut()).map_err(|e| e.to_string())?;
+    let mut mir_u = u.clone();
+    blas::mirror_upper_to_lower_in_place(mir_u.as_mut()).map_err(|e| e.to_string())?;
+    check_sym("mirror_upper_to_lower_in_place", mir_u.as_ref())?;
+    let finn = blas::frobenius_inner(a.as_ref(), b.as_ref()).map_err(|e| e.to_string())?;
+    let (a_ref, b_ref) = (a.as_ref(), b.as_ref());
+    let finn_ref: f64 = (0..n)
+        .flat_map(|j| (0..n).map(move |i| a_ref[(i, j)] * b_ref[(i, j)]))
+        .sum();
+
+    let e_b3 = rel_frob_diff_ls_vs_faer(c_frame.as_ref(), ab_f.as_ref())
+        .max(rel_frob_diff_ls_vs_faer(sl1.as_ref(), aat_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(sl2.as_ref(), aat_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(s2k.as_ref(), s2k_ref.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(sym_m.as_ref(), sym_ref.as_ref()))
+        .max(rel_scalar(tr_ls, tr_ref))
+        .max(rel_frob_diff_ls_vs_faer(
+            tm_l.as_ref(),
+            (&l_f * &rhs_f).as_ref(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            tm_r.as_ref(),
+            (&rhs_rf * l_f.transpose()).as_ref(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            tm_ll.as_ref(),
+            (&l_f * &l_f).as_ref(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(tr_ul.as_ref(), tr_ul_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(tr_lt.as_ref(), tr_lt_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(tr_u.as_ref(), tr_u_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(tr_ut.as_ref(), tr_ut_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(tr_ur.as_ref(), tr_ur_f.as_ref()))
+        .max((rg - 5.0).abs())
+        .max((gx - 5.0).abs())
+        .max(gy.abs())
+        .max((h_beta.abs() - 5.0).abs())
+        .max(if h_tau > 0.0 && h_tau <= 2.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        })
+        .max(rel_frob_diff_ls(gmat.as_ref(), a.as_ref()))
+        .max(rel_frob_diff_ls(c_hh.as_ref(), c_orig.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(
+            m_add.as_ref(),
+            (&a_f + &b_f).as_ref(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            m_sub.as_ref(),
+            (&a_f - &b_f).as_ref(),
+        ))
+        .max(rel_frob_diff_ls(m_sub_in.as_ref(), m_sub.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(
+            m_sc.as_ref(),
+            (faer::Scale(2.5) * &a_f).as_ref(),
+        ))
+        .max(rel_scalar(finn, finn_ref));
+
+    check_tol("BLAS-3/Givens/Householder/mat_ops", e_b3, DENSE_TOL)?;
+    runner.record_oracle(
+        "BLAS-3, Givens, Householder & mat_ops",
+        format!("max_err={e_b3:.2e}"),
+        e_b3,
+        DENSE_TOL,
+        true,
+    );
+
+    if runner.bench_enabled() {
+        let mut c_out_f = faer::Mat::<f64>::zeros(n, n);
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            4,
+            || {
+                {
+                    let frame = ws.try_scope(gbytes).map_err(|e| e.to_string())?;
+                    gemm_into_with_frame(
+                        0.0,
+                        c_frame.as_mut(),
+                        1.0,
+                        a.as_ref(),
+                        b.as_ref(),
+                        Par::Seq,
+                        frame,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                syrk_lower_into(0.0, sl1.as_mut(), 1.0, a.as_ref(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                {
+                    let frame = ws.try_scope(sl_bytes).map_err(|e| e.to_string())?;
+                    syrk_lower_into_with_frame(0.0, sl2.as_mut(), 1.0, a.as_ref(), Par::Seq, frame)
+                        .map_err(|e| e.to_string())?;
+                }
+                syr2k_lower_into(
+                    0.0,
+                    s2k.as_mut(),
+                    1.0,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                sym_m
+                    .as_mut()
+                    .copy_from(a.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::symmetrize_in_place(sym_m.as_mut()).map_err(|e| e.to_string())?;
+                let tr = blas::trace(a.as_ref()).map_err(|e| e.to_string())?;
+                tm_l.as_mut()
+                    .copy_from(rhs.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::trmm_lower_left_in_place(l, tm_l.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                tm_r.as_mut()
+                    .copy_from(rhs_r.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::trmm_lower_t_right_in_place(l, tm_r.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                tm_ll.as_mut().copy_from(l).map_err(|e| e.to_string())?;
+                blas::trmm_lower_lower_in_place(l, tm_ll.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                tr_ul
+                    .as_mut()
+                    .copy_from(rhs.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::trsm_unit_lower_left_in_place(
+                    l_unit.as_ref(),
+                    tr_ul.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                tr_lt
+                    .as_mut()
+                    .copy_from(rhs.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::trsm_lower_t_left_in_place(l, tr_lt.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                tr_u.as_mut()
+                    .copy_from(rhs.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::trsm_upper_left_in_place(u.as_ref(), tr_u.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                tr_ut
+                    .as_mut()
+                    .copy_from(rhs.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::trsm_upper_t_left_in_place(u.as_ref(), tr_ut.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                tr_ur
+                    .as_mut()
+                    .copy_from(rhs_r.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::trsm_upper_right_in_place(u.as_ref(), tr_ur.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                let gr = blas::givens_rotation(black_box(3.0), black_box(4.0));
+                let gp = apply_givens_pair(gr.0, gr.1, 3.0, 4.0);
+                blas::apply_givens_rows(gmat.as_mut(), 0, 1, gr.0, gr.1)
+                    .map_err(|e| e.to_string())?;
+                blas::apply_givens_cols(gmat.as_mut(), 0, 1, gr.0, gr.1)
+                    .map_err(|e| e.to_string())?;
+                hcol.copy_from_slice(&[3.0, 4.0, 0.0, 0.0]);
+                let hr = blas::householder_reflector(&mut hcol);
+                blas::build_block_householder_t(v_blk.as_ref(), &taus, t_blk.as_mut(), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                blas::apply_block_householder_left_in_place(
+                    v_blk.as_ref(),
+                    t_blk.as_ref(),
+                    c_hh.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                blas::apply_block_householder_transpose_left_in_place(
+                    v_blk.as_ref(),
+                    t_blk.as_ref(),
+                    c_hh.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                let ma = blas::mat_add(a.as_ref(), b.as_ref()).map_err(|e| e.to_string())?;
+                let ms = blas::mat_sub(a.as_ref(), b.as_ref()).map_err(|e| e.to_string())?;
+                blas::mat_sub_into(m_sub_in.as_mut(), a.as_ref(), b.as_ref())
+                    .map_err(|e| e.to_string())?;
+                blas::mat_scal_in_place(1.0, m_sc.as_mut()).map_err(|e| e.to_string())?;
+                blas::mirror_lower_to_upper_in_place(sl1.as_mut()).map_err(|e| e.to_string())?;
+                blas::mirror_upper_to_lower_in_place(mir_u.as_mut()).map_err(|e| e.to_string())?;
+                let fi =
+                    blas::frobenius_inner(a.as_ref(), b.as_ref()).map_err(|e| e.to_string())?;
+                black_box((
+                    tr, gp, hr, ma, ms, fi, &c_frame, &s2k, &tm_ll, &tr_ur, &c_hh,
+                ));
+                Ok(())
+            },
+            || {
+                faer_matmul::matmul(
+                    &mut c_out_f,
+                    Accum::Replace,
+                    &a_f,
+                    &b_f,
+                    1.0,
+                    faer::Par::Seq,
+                );
+                faer_tri::matmul(
+                    &mut c_out_f,
+                    faer_tri::BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    &a_f,
+                    faer_tri::BlockStructure::Rectangular,
+                    a_f.transpose(),
+                    faer_tri::BlockStructure::Rectangular,
+                    1.0,
+                    faer::Par::Seq,
+                );
+                black_box(&c_out_f);
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "blas BLAS-3, Givens, Householder & mat_ops n=48",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
+    run_blas1_and_tiles(runner)?;
+    run_blas2_and_low_rank(runner)?;
+    run_blas3_transforms_and_matops(runner)
+}

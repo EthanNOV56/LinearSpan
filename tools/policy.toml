@@ -102,3 +102,8 @@ crates = [
 # zero `mod.rs`, zero `#[path = ...]`, zero production `pub use *`,
 # zero single-file subdirectories, and bounded production LOC per file.
 max_prod_loc = 1550
+
+[api_coverage]
+# Mechanical oracle & benchmark coverage ratchet over all non-exempt public
+# numerical APIs in the publishable crates.
+manifest = "tools/api_coverage.toml"
