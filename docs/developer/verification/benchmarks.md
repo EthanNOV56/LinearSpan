@@ -953,6 +953,64 @@ governor, and thread-budget compatibility, printing `WARNING:` notices to
 speedup ratios, percentage deltas, baseline ratios, and regressions
 (default threshold `1.05×`, configurable via `--regression-threshold`).
 
+## Post-0.1.4 Wave 1 (`7602988`) Snapshot
+
+Archived OSS-clean quiet-machine snapshot:
+[summary.md](snapshots/2026-12-21_7602988a8813_x86_64/summary.md)
+([metadata.json](snapshots/2026-12-21_7602988a8813_x86_64/metadata.json),
+[v014.tsv](snapshots/2026-12-21_7602988a8813_x86_64/v014.tsv),
+[coverage.tsv](snapshots/2026-12-21_7602988a8813_x86_64/coverage.tsv),
+[sweeps.tsv](snapshots/2026-12-21_7602988a8813_x86_64/sweeps.tsv),
+[scipy_ecosystem.tsv](snapshots/2026-12-21_7602988a8813_x86_64/scipy_ecosystem.tsv)).
+
+Measured on `Intel(R) Core(TM) Ultra 9 285H` (`x86_64`, AVX2+FMA,
+`RAYON_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=1`, pinned via `taskset -c 0-3`
+and `taskset -c 2`), comparing pre-Wave-1 (`bf7bb75c6fda`) against
+post-Wave-1 (`7602988a8813`) via `tools/compare_benchmarks.py --diff`:
+
+- **Oracles & coverage:** `tools/check_policy.py` PASS `7/7` (`311/311` live
+  oracle and `311/311` benchmark coverage, `0` tracked gaps, max prod LOC
+  `1507 <= 1550`); `--oracles` ALL PASS (NIST StRD `6/6`, `faer 0.23.2`
+  `13/13`, API coverage `13/13`, AMD `0.2.2` `4/4`); `--scipy` ALL PASS
+  (NumPy/SciPy `65/65`, Analytic `24/24`); L0/L1 `just miri` and
+  `just miri-avx2` PASS on `f53e61b` (`7602988` touches only
+  `#![forbid(unsafe_code)]` L2 `linearspan-dense`).
+- **Aggregate `--diff` (`bf7bb75c6fda` -> `7602988a8813`):**
+  - `v014.tsv`: `46` matched, `43` faster, `3` unchanged, **`0` regressions**,
+    geometric mean speedup **`1.6049×`**.
+  - `sweeps.tsv`: `63` matched, `57` faster, `6` unchanged, **`0` regressions**,
+    `2` added (`[3b/6 numeric-only]` `refactor_into`), geometric mean speedup
+    **`1.1809×`**.
+
+| Workload | Baseline | Before (`bf7bb75`) | After (`7602988`) | Speedup | Ratio (`base/ls`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `RealSchur N=64` | `faer 0.23.2` | `5.203 ms` | `0.502 ms` | **`10.36×`** | `0.37×` -> **`3.42×`** |
+| `RealSchur N=256` | `faer 0.23.2` | `292.22 ms` | `20.66 ms` | **`14.15×`** | `0.09×` -> **`1.20×`** |
+| `trsm_lower_t_right N=128` | `faer 0.23.2` | `327.46 us` | `37.47 us` | **`8.74×`** | `0.14×` -> **`1.08×`** |
+| `trsm_lower_t_right N=256` | `faer 0.23.2` | `1.570 ms` | `272.05 us` | **`5.77×`** | `0.22×` -> **`1.12×`** |
+| `trsm_lower_t_right N=512` | `faer 0.23.2` | `8.407 ms` | `2.052 ms` | **`4.10×`** | `0.38×` -> **`1.32×`** |
+| `trmm_lower_t_right N=512` | `faer 0.23.2` | `7.259 ms` | `2.134 ms` | **`3.40×`** | `0.46×` -> **`1.24×`** |
+| `trsm_lower_left N=512` | `faer 0.23.2` | `4.215 ms` | `2.278 ms` | **`1.85×`** | `0.68×` -> **`1.09×`** |
+| `trmm_lower_left N=512` | `faer 0.23.2` | `5.850 ms` | `2.232 ms` | **`2.62×`** | `0.45×` -> **`0.93×`** |
+| `GenSymEig N=256` | `faer 0.23.2` | `7.272 ms` | `5.042 ms` | **`1.44×`** | `0.88×` -> **`1.12×`** |
+| `SymEig nearest_psd N=256` | `faer 0.23.2` | `8.418 ms` | `3.535 ms` | **`2.38×`** | `0.72×` -> **`1.50×`** |
+| `3D Poisson N=1000 solve(K=16)` | `faer 0.23.2` | `291.83 us` | `95.12 us` | **`3.07×`** | `0.75×` -> **`2.10×`** |
+| `3D Poisson N=4096 solve(K=16)` | `faer 0.23.2` | `2.088 ms` | `742.06 us` | **`2.81×`** | `0.67×` -> **`1.75×`** |
+
+- **New sparse primitives & Regime 6 (`coverage.tsv`):** 3-phase
+  `refactor_into` (`[3b/6 numeric-only]`) measures `355.16 us` vs `faer`
+  `592.73 us` (**`1.67×` faster**) on 3D Poisson `N=1000` (`4.764 ms` on
+  `N=4096`, `1.46×` faster than one-shot `factor`); Takahashi `SelInv` 4-op
+  bundle on a `12×12` 2D grid measures `66.93 us` vs `faer` single dense LLT
+  inverse `119.01 us` (**`1.78×` faster**); all `25` Regime 6 coverage
+  workloads pass validation.
+- **SciPy ecosystem diagnostic (`scipy_ecosystem.tsv`, 1 run):** `39/51`
+  wins, `0` validation failures — including `SymEig 512x512` 4T `7.60 ms`
+  (**`2.28×`** vs `scipy-evr`) / `7.86 ms` (**`1.26×`** vs `scipy-evd`),
+  `SymEig nearest_psd 256x256` `3.59 ms` (**`1.30×`** vs `scipy-eigh-psd`),
+  and `RealSchur 64x64` `531 us` (**`1.19×`** vs `scipy-schur`; `256x256`
+  `20.84 ms` = `0.82×` vs `scipy-schur`).
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity

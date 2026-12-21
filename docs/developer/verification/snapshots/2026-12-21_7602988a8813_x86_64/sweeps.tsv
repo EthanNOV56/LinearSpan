@@ -1,0 +1,80 @@
+# git_sha=7602988a8813
+# git_dirty=false
+# git_commit_date=2026-12-21T16:01:47+08:00
+# crate_version=0.1.4
+# cpu_model=Intel(R) Core(TM) Ultra 9 285H
+# arch=x86_64
+# os_kernel=Linux 7.0.0-48-generic x86_64
+# logical_cpus=16
+# cpu_affinity=2
+# scaling_governor=powersave
+# isa_features=sse4.2,avx,avx2,fma,f16c,bmi2
+# rustc_version=rustc 1.100.0 (0ef1bc386 2026-11-09)
+# rayon_num_threads=4
+# openblas_num_threads=1
+suite	sweep	workload	ls_median_ns	ls_min_ns	ls_gflops	baseline_median_ns	baseline_min_ns	baseline_gflops	flops	baseline	validation	notes
+sweeps	tiny-boundary	GEMM N=4 (1T, reuse)	8.534375	8.50625	14.9982	22.19875	22.14125	5.7661	128	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=4 (1T, reuse)	43.9675	42.6575	0.4852	430.391875	423.75	0.0496	21	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=8 (1T, reuse)	20.11	18.98625	50.9199	29.631875	28.135	34.5574	1024	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=8 (1T, reuse)	78.96125	73.2975	2.1614	894.5606250000001	864.93	0.1908	171	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=12 (1T, reuse)	109.75	106.276	31.4897	77.552	74.636	44.5636	3456	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=12 (1T, reuse)	109.594	108.964	5.2558	1342.292	1314.676	0.4291	576	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=16 (1T, reuse)	119.95400000000001	117.808	68.2928	142.62	134.364	57.4393	8192	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=16 (1T, reuse)	152.012	144	8.9817	1802.634	1747.496	0.7574	1365	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=17 (1T, reuse)	256.068	254.808	38.3726	321.044	320.276	30.6064	9826	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=17 (1T, reuse)	188.82600000000002	176.452	8.6729	2166.55	2044.48	0.7559	1638	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=24 (1T, reuse)	388.075	366.48333333333335	71.2440	506.7166666666667	482.18333333333334	54.5630	27648	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=24 (1T, reuse)	301.9	289.73333333333335	15.2633	3017.8583333333336	2918.8166666666666	1.5269	4608	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=31 (1T, reuse)	1396.0333333333333	1389.1166666666666	42.6795	986.9166666666667	985.25	60.3719	59582	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=31 (1T, reuse)	527.7666666666667	525.45	18.8158	4023.5	3940.3333333333335	2.4681	9930	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=32 (1T, reuse)	902.7666666666667	899.9166666666666	72.5946	1025.4583333333333	1024.4666666666667	63.9090	65536	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=32 (1T, reuse)	484.35	483.8666666666667	22.5512	4076.1916666666666	3904.4333333333334	2.6796	10923	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=33 (1T, reuse)	1578.0666666666666	1573.3666666666666	45.5456	1228.5833333333335	1224.1166666666666	58.5015	71874	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=33 (1T, reuse)	702.075	698.55	17.0623	4783.741666666667	4746.466666666666	2.5041	11979	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=48 (1T, reuse)	3142.03125	3100.4375	70.3952	3082.78125	3071.5	71.7482	221184	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=48 (1T, reuse)	1475.84375	1467.9375	24.9783	7038.0625	6979.875	5.2378	36864	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=63 (1T, reuse)	8132.40625	8065.375	61.4940	7288.03125	7218.625	68.6185	500094	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=63 (1T, reuse)	3825.9375	3816.875	21.7852	11180.34375	11101.625	7.4550	83349	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=64 (1T, reuse)	7255.75	7235.3125	72.2583	7405.09375	7400.4375	70.8010	524288	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=64 (1T, reuse)	3238.75	3232.3125	26.9800	10817.5	10734.0625	8.0778	87381	faer 0.23.2	pass	
+sweeps	tiny-boundary	GEMM N=65 (1T, reuse)	9202.25	9167	59.6865	8098.90625	8057.3125	67.8178	549250	faer 0.23.2	pass	
+sweeps	tiny-boundary	Cholesky in-place N=65 (1T, reuse)	4292.625	4267.25	21.3253	12028.3125	11895.375	7.6105	91542	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM CCC N=64 (reuse)	7228.2	7215.85	72.5337	7459.049999999999	7445.5	70.2888	524288	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM CCF N=64 (reuse)	8666.3	8646.9	60.4973	7869.6	7862.65	66.6219	524288	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM CFC N=64 (reuse)	8532.925	8521.1	61.4429	7902.05	7886.95	66.3484	524288	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM CFF N=64 (reuse)	8042.924999999999	8020.1	65.1862	7886	7879.05	66.4834	524288	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM FCC N=64 (reuse)	8917.55	8862.4	58.7928	7466.175	7454	70.2218	524288	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM FCF N=64 (reuse)	8684.025	8662.5	60.3738	7420.375	7411	70.6552	524288	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM FFC N=64 (reuse)	8552.925	8528.55	61.2993	7890.825	7866.6	66.4427	524288	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM FFF N=64 (reuse)	7219.075	7204.25	72.6254	7437.85	7424.7	70.4892	524288	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM CCC N=256 (reuse)	448282.5	444431.5	74.8511	451383	448960	74.3369	33554432	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM CCF N=256 (reuse)	474156.5	469847	70.7666	589841.75	588641.5	56.8872	33554432	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM CFC N=256 (reuse)	462648.5	460590.5	72.5268	460334	457698.5	72.8915	33554432	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM CFF N=256 (reuse)	456117	454990	73.5654	460960.75	458078	72.7924	33554432	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM FCC N=256 (reuse)	475807.75	473336.5	70.5210	582070.75	579979	57.6467	33554432	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM FCF N=256 (reuse)	472081	470699.5	71.0777	581274.25	578962.5	57.7256	33554432	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM FFC N=256 (reuse)	462612	461136.5	72.5326	590558	588299.5	56.8182	33554432	faer 0.23.2	pass	
+sweeps	layout-triple	GEMM FFF N=256 (reuse)	446793.5	444405.5	75.1005	451731.25	448078	74.2796	33554432	faer 0.23.2	pass	
+sweeps	aspect-ratio	UnpivotedQr 10000x16	636388	633516	8.0411	1083305	1080778	4.7238	5117269	faer 0.23.2	pass	
+sweeps	aspect-ratio	ColPivQr 10000x16	458520.5	453308	11.1604	2239752	2235254	2.2847	5117269	faer 0.23.2	pass	
+sweeps	aspect-ratio	ThinSvd 10000x16	1887490.5	1872188		2072743	1731184			faer 0.23.2	pass	
+sweeps	aspect-ratio	GEMM (10000x16)*(16x16) (reuse)	82920.5	77900.5	61.7459	105001.25	99286	48.7613	5120000	faer 0.23.2	pass	
+sweeps	aspect-ratio	UnpivotedQr 4096x32	635342.5	630651	13.1689	1021077	1017626	8.1941	8366763	faer 0.23.2	pass	
+sweeps	aspect-ratio	ColPivQr 4096x32	634443.5	628078	13.1876	2004829.5	1988973	4.1733	8366763	faer 0.23.2	pass	
+sweeps	aspect-ratio	ThinSvd 4096x32	1304682.5	1294012		1442667.5	1438229			faer 0.23.2	pass	
+sweeps	aspect-ratio	GEMM (4096x32)*(32x32) (reuse)	152246.5	149465	55.0989	128126.25	124343	65.4714	8388608	faer 0.23.2	pass	
+sweeps	aspect-ratio	UnpivotedQr 100x500	390436.5	388928	23.9049	372346.5	369592	25.0663	9333333	faer 0.23.2	pass	
+sweeps	aspect-ratio	ThinSvd 100x500	1776035.5	1771312		1998077.5	1991215			faer 0.23.2	pass	
+sweeps	aspect-ratio	GEMM (100x500)*(500x100) (reuse)	154784.75	150469.5	64.6058	139376.75	136544.5	71.7480	10000000	faer 0.23.2	pass	
+sweeps	poisson3d	3D Poisson n=10 (N=1000) [1/6 ordering]	253652.5	245253		374397.5	367074			amd+strict 0.2.2	pass	strict_ls=32664;strict_amd=31190;natural=90909
+sweeps	poisson3d	3D Poisson n=10 (N=1000) [2/6 symbolic]	89181	83150		484387	481705			faer 0.23.2	pass	nnz_l_ls=33664;nnz_l_faer=32190
+sweeps	poisson3d	3D Poisson n=10 (N=1000) [3/6 factor]	796832	790241		1117375.5	1107172			faer 0.23.2	pass	nnz_l_ls=33664;nnz_l_faer=32190
+sweeps	poisson3d	3D Poisson n=10 (N=1000) [3b/6 numeric-only]	355164	349222		592727.5	589727			faer 0.23.2	pass	nnz_l_ls=33664;nnz_l_faer=32190
+sweeps	poisson3d	3D Poisson n=10 (N=1000) [4/6 solve(1)]	16198.974999999999	16087.3	8.3126	23616.25	23511.8	5.7018	134656	faer 0.23.2	pass	nnz_l_ls=33664;nnz_l_faer=32190
+sweeps	poisson3d	3D Poisson n=10 (N=1000) [5/6 solve(K=16)]	95120.25	94079.25	22.6502	199406.125	198665.5	10.8046	2154496	faer 0.23.2	pass	nnz_l_ls=33664;nnz_l_faer=32190
+sweeps	poisson3d	3D Poisson n=16 (N=4096) [1/6 ordering]	996387.5	992889		1558526.5	1553821			amd+strict 0.2.2	pass	strict_ls=279289;strict_amd=276918;natural=986895
+sweeps	poisson3d	3D Poisson n=16 (N=4096) [2/6 symbolic]	352852.5	341088		1942913.5	1938912			faer 0.23.2	pass	nnz_l_ls=283385;nnz_l_faer=394709
+sweeps	poisson3d	3D Poisson n=16 (N=4096) [3/6 factor]	6975024	6952114		5620870	5588429			faer 0.23.2	pass	nnz_l_ls=283385;nnz_l_faer=394709
+sweeps	poisson3d	3D Poisson n=16 (N=4096) [3b/6 numeric-only]	4764358	4746274		3464321.5	3440489			faer 0.23.2	pass	nnz_l_ls=283385;nnz_l_faer=394709
+sweeps	poisson3d	3D Poisson n=16 (N=4096) [4/6 solve(1)]	114813.25	109670.75	9.8729	222139.625	219537.5	5.1028	1133540	faer 0.23.2	pass	nnz_l_ls=283385;nnz_l_faer=394709
+sweeps	poisson3d	3D Poisson n=16 (N=4096) [5/6 solve(K=16)]	742063.5	739670	24.4408	1296631	1288330	13.9875	18136640	faer 0.23.2	pass	nnz_l_ls=283385;nnz_l_faer=394709

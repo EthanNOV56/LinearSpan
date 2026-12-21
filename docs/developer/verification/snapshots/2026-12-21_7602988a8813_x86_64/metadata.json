@@ -1,0 +1,19 @@
+{
+  "git_sha": "7602988a8813",
+  "git_dirty": "false",
+  "git_commit_date": "2026-12-21T16:01:47+08:00",
+  "cpu_model": "Intel(R) Core(TM) Ultra 9 285H",
+  "arch": "x86_64",
+  "os_kernel": "Linux 7.0.0-48-generic x86_64",
+  "logical_cpus": "16",
+  "cpu_affinity": "0-3",
+  "scaling_governor": "powersave",
+  "isa_features": "sse4.2,avx,avx2,fma,f16c,bmi2",
+  "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "rayon_num_threads": "4",
+  "openblas_num_threads": "1",
+  "python_version": "3.14.0",
+  "numpy_version": "2.5.5",
+  "scipy_version": "1.18.1",
+  "openblas_info": "scipy-openblas 0.3.34.237.2 (OpenBLAS 0.3.34.237.2 USE64BITINT DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=64)"
+}
