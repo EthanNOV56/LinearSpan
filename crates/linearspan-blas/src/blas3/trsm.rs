@@ -1,139 +1,204 @@
-//! Blocked Level-3 BLAS triangular matrix equation solves (`trsm_*_in_place`) in all seven
-//! left and right orientations needed by blocked Cholesky, LU, and QR factorizations.
+//! Recursive and panel-blocked Level-3 BLAS triangular matrix equation solves
+//! (`trsm_*_in_place`) in all seven left and right orientations needed by blocked Cholesky,
+//! LU, QR, and generalized symmetric-definite eigensolvers.
 //!
-//! All diagonal pivots are validated up front before mutating `b`, every routine supports
-//! arbitrary [`MatRef`]/[`MatMut`] layouts, and repeated calls perform strictly `0` heap
-//! allocations after [`Workspace`] warm-up.
+//! Large problems divide recursively across the full RHS matrix so off-diagonal updates invoke
+//! cache-blocked BLIS `gemm` microkernels across all RHS columns/rows at once, paired with
+//! register-tiled `with_fma` / AVX2 diagonal triangular leaf kernels. All diagonal pivots are
+//! validated up front before mutating `b`, unread opposite-triangle entries (`NaN` / `±Inf`) are
+//! strictly untouched, every routine supports arbitrary [`MatRef`]/[`MatMut`] layouts, and
+//! repeated calls perform strictly `0` heap allocations after [`Workspace`] warm-up.
 
 use linearspan_core::{
-    Error, Execution, MatMut, MatRef, Par, Result, Workspace, validate_square_mat,
+    Error, Execution, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, validate_square_mat,
 };
 
-use crate::blas2::{trsv_lower_validated, trsv_upper_validated, validate_triangular_pivots};
-use crate::simd::gemm_dispatch;
+use crate::blas2::validate_triangular_pivots;
+use crate::simd::{gemm_dispatch, gemm_dispatch_with_frame};
 
-/// Panel block size for blocked BLAS-3 triangular solves (`trsm_*`).
+use super::gemm_workspace_bytes;
+pub(super) use super::trsm_micro::TRSM_NB;
+use super::trsm_micro::{
+    RIGHT_DIRECT_MAX, RIGHT_PANEL_LEAF, solve_right_lower_t_panel, trsm_lower_diag_in_place,
+    trsm_upper_diag_in_place,
+};
+
+/// Maximum RHS width using stack-fused `compact::solve` for single-pass left solves (`<= 128` rows).
+/// Wider RHS matrices dispatch directly to recursive BLIS `gemm` + 8-wide leaf kernels (`0`-ULP
+/// identical arithmetic with full `8 × 6` AVX2 off-diagonal throughput).
+const COMPACT_SINGLE_MAX_COLS: usize = 16;
+
+/// Maximum RHS width using stack-fused `compact::solve` for paired $L L^\top X = B$ solves.
+const COMPACT_PAIRED_MAX_COLS: usize = 32;
+
+/// Maximum column span staged per in-place left-TRSM GEMM update on non-row-major `b`.
 #[cfg(not(miri))]
-pub(super) const TRSM_NB: usize = 32;
+const TRSM_PANEL_COLS: usize = 512;
 #[cfg(miri)]
-pub(super) const TRSM_NB: usize = 16;
+const TRSM_PANEL_COLS: usize = 32;
 
-/// Apply a column-wise triangular solver `col_solve` across every column of a column-major
-/// `MatMut`, returning `Ok(true)` if `b` was handled as column-major and `Ok(false)` otherwise.
-fn try_solve_col_major_cols(
-    mut b: MatMut<'_, f64>,
-    col_solve: impl Fn(&mut [f64]) -> Result<()>,
-) -> Result<bool> {
-    if !b.is_col_major() {
-        return Ok(false);
-    }
-    let m = b.nrows();
-    let n = b.ncols();
-    if let Some(flat) = b.try_as_col_major_slice_mut() {
-        for col in flat.chunks_exact_mut(m) {
-            col_solve(col)?;
-        }
-        return Ok(true);
-    }
-    if b.row_stride() != 1 && m > 1 {
-        return Ok(false);
-    }
-    let mut rem = b;
-    for _ in 0..n {
-        let (mut col_view, next) = rem.split_at_col_mut(1)?;
-        rem = next;
-        if let Some(col) = col_view.try_as_col_major_slice_mut() {
-            col_solve(col)?;
-        } else {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+/// Stack staging capacity in `f64` elements (`1024 = 8 KiB` in release/test, `256 = 2 KiB` under
+/// Miri) so small and narrow left-TRSM calls require zero [`Workspace`] bytes.
+#[cfg(not(miri))]
+const STACK_STAGE_ELEMS: usize = 1024;
+#[cfg(miri)]
+const STACK_STAGE_ELEMS: usize = 256;
+
+#[inline]
+fn add_workspace_bytes(a: usize, b: usize) -> Result<usize> {
+    a.checked_add(b)
+        .filter(|&sum| sum <= isize::MAX as usize)
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })
 }
 
-/// Copy `b[k0..k0+kb, j0..j0+nb]` into a contiguous column-major stack tile, solve each column
-/// with `col_solve`, and copy the solved block back into `b`.
+/// Recursive bisection split for left-side `TRSM` (`m > TRSM_NB`), dividing near `m / 2` along
+/// `TRSM_NB = 32` (`4 * MR`) boundaries so off-diagonal updates concentrate work into large BLIS
+/// `gemm` panels ($O(m n \log(m / \text{NB}))$ trailing-matrix memory traffic) while matching
+/// `compact::solve`'s `TRSM_NB` boundary bit-for-bit across `m <= 2 * TRSM_NB`.
+#[inline]
+const fn left_split(m: usize) -> usize {
+    (m.div_ceil(TRSM_NB) / 2) * TRSM_NB
+}
+
+/// Split dimension for recursive column-major right-side `TRSM` (`n > RIGHT_PANEL_LEAF`).
+///
+/// Splits near `n / 2` on an exact multiple of `NR = 6` (preferring `24 = lcm(MR=8, NR=6)` when
+/// `n >= 96`) so interior leaves and off-diagonal GEMM column panels hit `8 × 6` AVX2 tiles with
+/// zero column remainder across even, odd, and neighboring (`N - 1`, `N + 1`) orders.
+#[inline]
+const fn right_col_major_split(n: usize) -> usize {
+    let half = n / 2;
+    if !cfg!(miri) && half >= 48 {
+        (half / 24) * 24
+    } else if half >= 6 {
+        (half / 6) * 6
+    } else {
+        half
+    }
+}
+
+/// Dispatch `C <- beta * C + alpha * A * B`, using the zero-copy transpose identity
+/// $C^\top \leftarrow \beta C^\top + \alpha B^\top A^\top$ when `c` is row-major so column-major
+/// BLIS microkernels write unit-strided output columns with `0`-ULP identical rounding.
+#[inline]
+fn gemm_auto_layout(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    if c.is_row_major() && !c.is_col_major() {
+        gemm_dispatch(
+            beta,
+            c.transpose_mut(),
+            alpha,
+            b.transpose(),
+            a.transpose(),
+            par,
+            ws,
+        )
+    } else {
+        gemm_dispatch(beta, c, alpha, a, b, par, ws)
+    }
+}
+
+#[inline]
+fn gemm_frame_auto_layout(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    if c.is_row_major() && !c.is_col_major() {
+        gemm_dispatch_with_frame(
+            beta,
+            c.transpose_mut(),
+            alpha,
+            b.transpose(),
+            a.transpose(),
+            par,
+            frame,
+        )
+    } else {
+        gemm_dispatch_with_frame(beta, c, alpha, a, b, par, frame)
+    }
+}
+
+#[inline]
+fn gemm_auto_bytes(m: usize, n: usize, k: usize, par: Par) -> Result<usize> {
+    Ok(gemm_workspace_bytes(m, n, k, par)?.max(gemm_workspace_bytes(n, m, k, par)?))
+}
+
+#[inline]
+fn copy_to_col_major_slice(dst: &mut [f64], src: MatRef<'_, f64>) {
+    let (rows, cols) = src.shape();
+    if let Some((data, cs)) = src.try_strided_col_major() {
+        for (j, col_dst) in dst.chunks_exact_mut(rows).take(cols).enumerate() {
+            col_dst.copy_from_slice(&data[j * cs..j * cs + rows]);
+        }
+        return;
+    }
+    for (j, col_dst) in dst.chunks_exact_mut(rows).take(cols).enumerate() {
+        for (i, slot) in col_dst.iter_mut().enumerate() {
+            *slot = src[(i, j)];
+        }
+    }
+}
+
+/// Subtract `a_off * b[src_row..src_row+k, 0..n]` from `b[dst_row..dst_row+rows, 0..n]` in place
+/// on non-row-major `b`, staging `b[src_row..src_row+k, j0..j0+nb]` into contiguous column-major
+/// memory so BLIS `DirectColumns` streams the solved block without re-packing `B`.
 #[allow(
     clippy::too_many_arguments,
-    reason = "Internal stack-tile TRSM helper avoids heap allocation."
+    reason = "Internal left-TRSM panel update helper keeps subview coordinates in registers."
 )]
-fn solve_diagonal_tile_in_stack(
+fn subtract_left_off_diag_staged(
     b: &mut MatMut<'_, f64>,
-    k0: usize,
-    j0: usize,
-    kb: usize,
-    nb: usize,
-    tile: &mut [f64],
-    col_solve: impl Fn(&mut [f64]) -> Result<()>,
+    src_row: usize,
+    k: usize,
+    dst_row: usize,
+    rows: usize,
+    a_off: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
 ) -> Result<()> {
-    for lj in 0..nb {
-        let col_off = lj * kb;
-        for li in 0..kb {
-            tile[col_off + li] = b[(k0 + li, j0 + lj)];
-        }
-    }
-    for col in tile.chunks_exact_mut(kb) {
-        col_solve(col)?;
-    }
-    for lj in 0..nb {
-        let col_off = lj * kb;
-        for li in 0..kb {
-            b[(k0 + li, j0 + lj)] = tile[col_off + li];
-        }
-    }
-    Ok(())
-}
-
-/// Solve a small diagonal lower-triangular block `l_blk * x_blk = b_blk` in place.
-fn trsm_lower_unblocked(l: MatRef<'_, f64>, unit_diag: bool, mut b: MatMut<'_, f64>) -> Result<()> {
-    let m = b.nrows();
     let n = b.ncols();
-    if m == 0 || n == 0 {
-        return Ok(());
-    }
-    if try_solve_col_major_cols(b.reborrow_mut(), |col| {
-        trsv_lower_validated(l, unit_diag, col)
-    })? {
-        return Ok(());
-    }
-    for i in 0..m {
-        let diag = if unit_diag { 1.0 } else { l[(i, i)] };
-        for j in 0..n {
-            let mut sum = 0.0_f64;
-            for p in 0..i {
-                sum = l[(i, p)].mul_add(b[(p, j)], sum);
-            }
-            let val = b[(i, j)] - sum;
-            b[(i, j)] = if unit_diag { val } else { val / diag };
+    let mut stack_buf = [0.0_f64; STACK_STAGE_ELEMS];
+    for j0 in (0..n).step_by(TRSM_PANEL_COLS) {
+        let nb = (n - j0).min(TRSM_PANEL_COLS);
+        let elems = k * nb;
+        if elems <= STACK_STAGE_ELEMS {
+            let stage_slice = &mut stack_buf[..elems];
+            copy_to_col_major_slice(stage_slice, b.as_ref().submatrix(src_row, j0, k, nb)?);
+            let x_ref = MatRef::from_col_major_slice(stage_slice, k, nb)?;
+            let dst = b.reborrow_mut().submatrix_mut(dst_row, j0, rows, nb)?;
+            gemm_auto_layout(1.0, dst, -1.0, a_off, x_ref, par, ws)?;
+        } else {
+            let need = add_workspace_bytes(
+                Workspace::bytes_for::<f64>(elems)?,
+                gemm_auto_bytes(rows, nb, k, par)?,
+            )?;
+            let frame = ws.try_scope(need)?;
+            let (stage_slice, gemm_frame) = frame.try_alloc::<f64>(elems)?;
+            copy_to_col_major_slice(stage_slice, b.as_ref().submatrix(src_row, j0, k, nb)?);
+            let x_ref = MatRef::from_col_major_slice(stage_slice, k, nb)?;
+            let dst = b.reborrow_mut().submatrix_mut(dst_row, j0, rows, nb)?;
+            gemm_frame_auto_layout(1.0, dst, -1.0, a_off, x_ref, par, gemm_frame)?;
         }
     }
     Ok(())
 }
 
-/// Solve a small diagonal upper-triangular block `u_blk * x_blk = b_blk` in place.
-fn trsm_upper_unblocked(u: MatRef<'_, f64>, mut b: MatMut<'_, f64>) -> Result<()> {
-    let m = b.nrows();
-    let n = b.ncols();
-    if m == 0 || n == 0 {
-        return Ok(());
-    }
-    if try_solve_col_major_cols(b.reborrow_mut(), |col| trsv_upper_validated(u, col))? {
-        return Ok(());
-    }
-    for i in (0..m).rev() {
-        let diag = u[(i, i)];
-        for j in 0..n {
-            let mut sum = 0.0_f64;
-            for p in (i + 1)..m {
-                sum = u[(i, p)].mul_add(b[(p, j)], sum);
-            }
-            b[(i, j)] = (b[(i, j)] - sum) / diag;
-        }
-    }
-    Ok(())
-}
-
-/// Internal blocked BLAS-3 left lower-triangular solve $L X = B$ (with optional unit diagonal)
+/// Recursive blocked BLAS-3 left lower-triangular solve $L X = B$ (with optional unit diagonal)
 /// assuming dimensions and pivots are already validated.
 fn trsm_lower_left_impl(
     l: MatRef<'_, f64>,
@@ -148,55 +213,50 @@ fn trsm_lower_left_impl(
         return Ok(());
     }
     if m <= TRSM_NB {
-        return trsm_lower_unblocked(l, unit_diag, b);
+        return trsm_lower_diag_in_place(l, unit_diag, b);
     }
 
+    let h = left_split(m);
+    let bot = m - h;
     if b.is_row_major() {
-        let mut k0 = 0_usize;
-        let mut b_rem = b;
-        while k0 < m {
-            let kb = (m - k0).min(TRSM_NB);
-            let (mut b1, mut b2) = b_rem.split_at_row_mut(kb)?;
-            let l11 = l.submatrix(k0, k0, kb, kb)?;
-            trsm_lower_unblocked(l11, unit_diag, b1.reborrow_mut())?;
-            let k1 = k0 + kb;
-            if k1 < m {
-                let l21 = l.submatrix(k1, k0, m - k1, kb)?;
-                gemm_dispatch(1.0, b2.reborrow_mut(), -1.0, l21, b1.as_ref(), par, ws)?;
-            }
-            b_rem = b2;
-            k0 = k1;
-        }
-        return Ok(());
+        let (mut b1, mut b2) = b.split_at_row_mut(h)?;
+        trsm_lower_left_impl(
+            l.submatrix(0, 0, h, h)?,
+            unit_diag,
+            b1.reborrow_mut(),
+            par,
+            ws,
+        )?;
+        gemm_auto_layout(
+            1.0,
+            b2.reborrow_mut(),
+            -1.0,
+            l.submatrix(h, 0, bot, h)?,
+            b1.as_ref(),
+            par,
+            ws,
+        )?;
+        return trsm_lower_left_impl(l.submatrix(h, h, bot, bot)?, unit_diag, b2, par, ws);
     }
 
-    let mut x1_buf = [0.0_f64; TRSM_NB * TRSM_NB];
-    let mut j0 = 0_usize;
-    while j0 < n {
-        let nb = (n - j0).min(TRSM_NB);
-        let mut k0 = 0_usize;
-        while k0 < m {
-            let kb = (m - k0).min(TRSM_NB);
-            let k1 = k0 + kb;
-            let l11 = l.submatrix(k0, k0, kb, kb)?;
-            let tile = &mut x1_buf[..kb * nb];
-            solve_diagonal_tile_in_stack(&mut b, k0, j0, kb, nb, tile, |col| {
-                trsv_lower_validated(l11, unit_diag, col)
-            })?;
-            if k1 < m {
-                let x1_ref = MatRef::from_col_major_slice(tile, kb, nb)?;
-                let l21 = l.submatrix(k1, k0, m - k1, kb)?;
-                let b2 = b.reborrow_mut().submatrix_mut(k1, j0, m - k1, nb)?;
-                gemm_dispatch(1.0, b2, -1.0, l21, x1_ref, par, ws)?;
-            }
-            k0 = k1;
-        }
-        j0 += nb;
-    }
-    Ok(())
+    trsm_lower_left_impl(
+        l.submatrix(0, 0, h, h)?,
+        unit_diag,
+        b.reborrow_mut().subrows_mut(0, h)?,
+        par,
+        ws,
+    )?;
+    subtract_left_off_diag_staged(&mut b, 0, h, h, bot, l.submatrix(h, 0, bot, h)?, par, ws)?;
+    trsm_lower_left_impl(
+        l.submatrix(h, h, bot, bot)?,
+        unit_diag,
+        b.subrows_mut(h, bot)?,
+        par,
+        ws,
+    )
 }
 
-/// Internal blocked BLAS-3 left upper-triangular solve $U X = B$ assuming dimensions and
+/// Recursive blocked BLAS-3 left upper-triangular solve $U X = B$ assuming dimensions and
 /// pivots are already validated.
 fn trsm_upper_left_impl(
     u: MatRef<'_, f64>,
@@ -210,52 +270,82 @@ fn trsm_upper_left_impl(
         return Ok(());
     }
     if m <= TRSM_NB {
-        return trsm_upper_unblocked(u, b);
+        return trsm_upper_diag_in_place(u, b);
     }
 
+    let bot = left_split(m);
+    let top = m - bot;
     if b.is_row_major() {
-        let mut k1 = m;
-        let mut b_rem = b;
-        while k1 > 0 {
-            let kb = k1.min(TRSM_NB);
-            let k0 = k1 - kb;
-            let (mut b1, mut b2) = b_rem.split_at_row_mut(k0)?;
-            let u22 = u.submatrix(k0, k0, kb, kb)?;
-            trsm_upper_unblocked(u22, b2.reborrow_mut())?;
-            if k0 > 0 {
-                let u12 = u.submatrix(0, k0, k0, kb)?;
-                gemm_dispatch(1.0, b1.reborrow_mut(), -1.0, u12, b2.as_ref(), par, ws)?;
-            }
-            b_rem = b1;
-            k1 = k0;
-        }
+        let (mut b1, mut b2) = b.split_at_row_mut(top)?;
+        trsm_upper_left_impl(u.submatrix(top, top, bot, bot)?, b2.reborrow_mut(), par, ws)?;
+        gemm_auto_layout(
+            1.0,
+            b1.reborrow_mut(),
+            -1.0,
+            u.submatrix(0, top, top, bot)?,
+            b2.as_ref(),
+            par,
+            ws,
+        )?;
+        return trsm_upper_left_impl(u.submatrix(0, 0, top, top)?, b1, par, ws);
+    }
+
+    trsm_upper_left_impl(
+        u.submatrix(top, top, bot, bot)?,
+        b.reborrow_mut().subrows_mut(top, bot)?,
+        par,
+        ws,
+    )?;
+    subtract_left_off_diag_staged(
+        &mut b,
+        top,
+        bot,
+        0,
+        top,
+        u.submatrix(0, top, top, bot)?,
+        par,
+        ws,
+    )?;
+    trsm_upper_left_impl(
+        u.submatrix(0, 0, top, top)?,
+        b.subrows_mut(0, top)?,
+        par,
+        ws,
+    )
+}
+
+/// Recursive blocked BLAS-3 right transposed-lower solve $X L^\top = B$ on column-major `b`,
+/// keeping `X_1` and `B_2` in their native unit-stride column-major layout and solving `<= 48`-col
+/// leaves in registers via [`solve_right_lower_t_panel`].
+fn trsm_right_lower_t_col_major(
+    l: MatRef<'_, f64>,
+    b: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let m = b.nrows();
+    let n = b.ncols();
+    if m == 0 || n == 0 {
         return Ok(());
     }
-
-    let mut x2_buf = [0.0_f64; TRSM_NB * TRSM_NB];
-    let mut j0 = 0_usize;
-    while j0 < n {
-        let nb = (n - j0).min(TRSM_NB);
-        let mut k1 = m;
-        while k1 > 0 {
-            let kb = k1.min(TRSM_NB);
-            let k0 = k1 - kb;
-            let u22 = u.submatrix(k0, k0, kb, kb)?;
-            let tile = &mut x2_buf[..kb * nb];
-            solve_diagonal_tile_in_stack(&mut b, k0, j0, kb, nb, tile, |col| {
-                trsv_upper_validated(u22, col)
-            })?;
-            if k0 > 0 {
-                let x2_ref = MatRef::from_col_major_slice(tile, kb, nb)?;
-                let u12 = u.submatrix(0, k0, k0, kb)?;
-                let b1 = b.reborrow_mut().submatrix_mut(0, j0, k0, nb)?;
-                gemm_dispatch(1.0, b1, -1.0, u12, x2_ref, par, ws)?;
-            }
-            k1 = k0;
-        }
-        j0 += nb;
+    if n <= RIGHT_PANEL_LEAF {
+        return solve_right_lower_t_panel(l, b);
     }
-    Ok(())
+
+    let h = right_col_major_split(n);
+    let bot = n - h;
+    let (mut b1, mut b2) = b.split_at_col_mut(h)?;
+    trsm_right_lower_t_col_major(l.submatrix(0, 0, h, h)?, b1.reborrow_mut(), par, ws)?;
+    gemm_dispatch(
+        1.0,
+        b2.reborrow_mut(),
+        -1.0,
+        b1.as_ref(),
+        l.submatrix(h, 0, bot, h)?.transpose(),
+        par,
+        ws,
+    )?;
+    trsm_right_lower_t_col_major(l.submatrix(h, h, bot, bot)?, b2, par, ws)
 }
 
 #[inline]
@@ -292,16 +382,23 @@ fn validate_trsm_right(tri: MatRef<'_, f64>, b: MatRef<'_, f64>, context: &str) 
     validate_triangular_pivots(tri, context)
 }
 
-/// Apply L^-1, L^-T or both to a validated RHS. The packed form keeps
-/// the forward result in the same strip for the backward substitution.
+/// Apply L^-1, L^-T or both to a validated RHS. For narrow column-major RHS matrices up to
+/// `4 * TRSM_NB`, the stack-packed strip solver fuses forward and backward substitution without
+/// touching [`Workspace`]; wider RHS matrices use recursive BLIS `gemm` blocking with `0`-ULP
+/// identical arithmetic.
 fn solve_lower<const FORWARD: bool, const BACKWARD: bool>(
     l: MatRef<'_, f64>,
     mut b: MatMut<'_, f64>,
     par: Par,
     ws: &mut Workspace,
 ) -> Result<()> {
-    if b.ncols() >= 2
-        && (8..=4 * TRSM_NB).contains(&b.nrows())
+    let max_compact_cols = if FORWARD && BACKWARD {
+        COMPACT_PAIRED_MAX_COLS
+    } else {
+        COMPACT_SINGLE_MAX_COLS
+    };
+    if (2..=max_compact_cols).contains(&b.ncols())
+        && (8..=2 * TRSM_NB).contains(&b.nrows())
         && b.is_col_major()
         // Extra lanes in a short strip cost full scalar FMA calls without SIMD.
         && crate::simd::has_avx2_fma()
@@ -439,26 +536,11 @@ pub fn trsm_upper_t_left_in_place<'exec>(
         .run(|par| solve_lower::<true, false>(u.transpose(), b, par, ws))
 }
 
-/// Finish the bottom and right fringes of a panel. With no vector tiles
-/// this is the complete scalar oracle, including for general strides.
-#[inline]
-fn solve_right_panel(l: MatRef<'_, f64>, mut b: MatMut<'_, f64>, (rows, cols): (usize, usize)) {
-    for j in 0..b.ncols() {
-        let first = if j < cols { rows } else { 0 };
-        for i in first..b.nrows() {
-            let mut x = b[(i, j)];
-            for p in 0..j {
-                x = (-l[(j, p)]).mul_add(b[(i, p)], x);
-            }
-            b[(i, j)] = x / l[(j, j)];
-        }
-    }
-}
-
 /// Solve the right-side transposed lower-triangular system $X L^\top = B$ in place
 /// (overwriting `b` with $X$). Orders through 64 use a direct, scratch-free
-/// solve with ordered fused subtractions. Larger problems use the zero-copy
-/// transpose equivalence $L X^\top = B^\top$ and blocked left solves.
+/// solve with ordered fused subtractions. Larger column-major problems divide
+/// recursively across `NR = 6`-aligned column panels backed by BLIS `gemm`, while
+/// row-major and strided views use the zero-copy transpose equivalence $L X^\top = B^\top$.
 ///
 /// Performs strictly `0` heap allocations after [`Workspace`] warm-up. Used directly by
 /// right-looking blocked Cholesky factorizations.
@@ -475,27 +557,24 @@ pub fn trsm_lower_t_right_in_place<'exec>(
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_right(l, b.as_ref(), "trsm_lower_t_right")?;
-    if b.ncols() <= crate::simd::TRSM_PANEL_MAX {
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        let (b, solved) = {
-            let mut b = b;
-            let solved = crate::simd::try_trsm_panel(l, b.reborrow_mut())?;
-            (b, solved)
-        };
-        #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-        let solved = (0, 0);
-        solve_right_panel(l, b, solved);
-        return Ok(());
+    if b.ncols() <= RIGHT_DIRECT_MAX {
+        return solve_right_lower_t_panel(l, b);
     }
-    par.into()
-        .run(|par| trsm_lower_left_impl(l, false, b.transpose_mut(), par, ws))
+    par.into().run(|par| {
+        if b.is_col_major() {
+            trsm_right_lower_t_col_major(l, b, par, ws)
+        } else {
+            trsm_lower_left_impl(l, false, b.transpose_mut(), par, ws)
+        }
+    })
 }
 
-/// Solve the right-side upper-triangular system $X U = B$ in place (overwriting `b` with $X$)
-/// via the zero-copy transpose equivalence $U^\top X^\top = B^\top$.
+/// Solve the right-side upper-triangular system $X U = B$ in place (overwriting `b` with $X$).
 ///
-/// Performs strictly `0` heap allocations after [`Workspace`] warm-up. Used directly by
-/// blocked LU and QR panel updates.
+/// Column-major operands divide recursively across `NR = 6`-aligned column panels via
+/// $X (U^\top)^\top = B$; row-major and strided views use the zero-copy transpose equivalence
+/// $U^\top X^\top = B^\top$. Performs strictly `0` heap allocations after [`Workspace`] warm-up.
+/// Used directly by blocked LU and QR panel updates.
 ///
 /// # Errors
 ///
@@ -509,8 +588,16 @@ pub fn trsm_upper_right_in_place<'exec>(
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_right(u, b.as_ref(), "trsm_upper_right")?;
-    par.into()
-        .run(|par| trsm_lower_left_impl(u.transpose(), false, b.transpose_mut(), par, ws))
+    if b.ncols() <= RIGHT_PANEL_LEAF {
+        return solve_right_lower_t_panel(u.transpose(), b);
+    }
+    par.into().run(|par| {
+        if b.is_col_major() {
+            trsm_right_lower_t_col_major(u.transpose(), b, par, ws)
+        } else {
+            trsm_lower_left_impl(u.transpose(), false, b.transpose_mut(), par, ws)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -523,6 +610,7 @@ mod tests {
         trsm_upper_t_left_in_place,
     };
     use crate::blas3::gemm;
+    use crate::blas3::trsm_micro::solve_right_panel_fringe;
 
     #[test]
     fn right_panel_matches_ordered_subtractions_on_padded_and_special_inputs() {
@@ -585,7 +673,7 @@ mod tests {
                         buf[1 + j * ld + i] = reference[(i, j)];
                     }
                 }
-                super::solve_right_panel(l.as_ref(), reference.as_mut(), (0, 0));
+                solve_right_panel_fringe(l.as_ref(), reference.as_mut(), (0, 0));
                 let b = MatMut::from_strided_slice_mut(&mut buf[1..], rows, width, 1, ld).unwrap();
                 let mut ws = Workspace::new();
                 trsm_lower_t_right_in_place(l.as_ref(), b, Par::Threads(4), &mut ws).unwrap();
@@ -644,7 +732,7 @@ mod tests {
                     (((i * 7 + j * 3) % 17) as f64 - 8.) / 64.
                 }
             });
-            for n in [2, 5, 8, 11, 16, 17] {
+            for n in [2, 5, 8, 11, 16, 17, 33] {
                 let ld = m + 3;
                 let mut buf = vec![poison; 1 + ld * n];
                 let mut reference = Mat::from_fn(m, n, |i, j| {
@@ -730,7 +818,20 @@ mod tests {
     #[test]
     fn trsm_all_seven_variants_blocked_and_unblocked_across_layouts() {
         let mut ws = Workspace::new();
-        for &(m, nrhs) in &[(7_usize, 5_usize), (37_usize, 19_usize)] {
+        let cases: &[(usize, usize)] = if cfg!(miri) {
+            &[(7, 5), (37, 19)]
+        } else {
+            &[
+                (7, 5),
+                (37, 19),
+                (63, 35),
+                (65, 33),
+                (127, 45),
+                (129, 67),
+                (163, 53),
+            ]
+        };
+        for &(m, nrhs) in cases {
             let l_full = Mat::from_fn(m, m, |i, j| {
                 if i < j {
                     0.0
@@ -749,17 +850,40 @@ mod tests {
             let x_left = Mat::from_fn(m, nrhs, |i, j| ((i * 3 + j) as f64) * 0.1 - 1.0);
             let x_right = Mat::from_fn(nrhs, m, |i, j| ((i + j * 2) as f64) * 0.1 - 0.5);
 
-            // 1. L X = B
+            // Poison opposite triangles to verify unread-triangle isolation across all recursion levels.
+            let mut l_poison = l_full.clone();
+            let mut u_poison = u_full.clone();
+            for i in 0..m {
+                for j in (i + 1)..m {
+                    l_poison[(i, j)] = f64::NAN;
+                    u_poison[(j, i)] = f64::NEG_INFINITY;
+                }
+            }
+
+            // 1. L X = B (+ 1T == 4T bitwise determinism)
             let b_l = gemm(l_full.as_ref(), x_left.as_ref(), Par::Seq).unwrap();
             let mut s_cm = b_l.clone();
+            let mut s_cm_par = b_l.clone();
             let mut s_rm = b_l.to_row_major();
-            trsm_lower_left_in_place(l_full.as_ref(), s_cm.as_mut(), Par::Seq, &mut ws).unwrap();
-            trsm_lower_left_in_place(l_full.as_ref(), s_rm.as_mut(), Par::Seq, &mut ws).unwrap();
+            trsm_lower_left_in_place(l_poison.as_ref(), s_cm.as_mut(), Par::Seq, &mut ws).unwrap();
+            trsm_lower_left_in_place(
+                l_poison.as_ref(),
+                s_cm_par.as_mut(),
+                Par::Threads(4),
+                &mut ws,
+            )
+            .unwrap();
+            trsm_lower_left_in_place(l_poison.as_ref(), s_rm.as_mut(), Par::Seq, &mut ws).unwrap();
             assert_mat_close(s_cm.as_ref(), x_left.as_ref(), 1e-11);
             assert_mat_close(s_rm.as_ref(), x_left.as_ref(), 1e-11);
+            for j in 0..nrhs {
+                for i in 0..m {
+                    assert_eq!(s_cm[(i, j)].to_bits(), s_cm_par[(i, j)].to_bits());
+                }
+            }
 
-            // 2. Unit L X = B (poisoned diagonal)
-            let mut l_unit_poison = l_unit.clone();
+            // 2. Unit L X = B (poisoned diagonal + upper)
+            let mut l_unit_poison = l_poison.clone();
             for i in 0..m {
                 l_unit_poison[(i, i)] = f64::NAN;
             }
@@ -787,9 +911,9 @@ mod tests {
             let b_lt = gemm(l_full.as_ref().transpose(), x_left.as_ref(), Par::Seq).unwrap();
             let mut s_lt_cm = b_lt.clone();
             let mut s_lt_rm = b_lt.to_row_major();
-            trsm_lower_t_left_in_place(l_full.as_ref(), s_lt_cm.as_mut(), Par::Seq, &mut ws)
+            trsm_lower_t_left_in_place(l_poison.as_ref(), s_lt_cm.as_mut(), Par::Seq, &mut ws)
                 .unwrap();
-            trsm_lower_t_left_in_place(l_full.as_ref(), s_lt_rm.as_mut(), Par::Seq, &mut ws)
+            trsm_lower_t_left_in_place(l_poison.as_ref(), s_lt_rm.as_mut(), Par::Seq, &mut ws)
                 .unwrap();
             assert_mat_close(s_lt_cm.as_ref(), x_left.as_ref(), 1e-11);
             assert_mat_close(s_lt_rm.as_ref(), x_left.as_ref(), 1e-11);
@@ -798,8 +922,10 @@ mod tests {
             let b_u = gemm(u_full.as_ref(), x_left.as_ref(), Par::Seq).unwrap();
             let mut s_u_cm = b_u.clone();
             let mut s_u_rm = b_u.to_row_major();
-            trsm_upper_left_in_place(u_full.as_ref(), s_u_cm.as_mut(), Par::Seq, &mut ws).unwrap();
-            trsm_upper_left_in_place(u_full.as_ref(), s_u_rm.as_mut(), Par::Seq, &mut ws).unwrap();
+            trsm_upper_left_in_place(u_poison.as_ref(), s_u_cm.as_mut(), Par::Seq, &mut ws)
+                .unwrap();
+            trsm_upper_left_in_place(u_poison.as_ref(), s_u_rm.as_mut(), Par::Seq, &mut ws)
+                .unwrap();
             assert_mat_close(s_u_cm.as_ref(), x_left.as_ref(), 1e-11);
             assert_mat_close(s_u_rm.as_ref(), x_left.as_ref(), 1e-11);
 
@@ -807,34 +933,60 @@ mod tests {
             let b_ut = gemm(u_full.as_ref().transpose(), x_left.as_ref(), Par::Seq).unwrap();
             let mut s_ut_cm = b_ut.clone();
             let mut s_ut_rm = b_ut.to_row_major();
-            trsm_upper_t_left_in_place(u_full.as_ref(), s_ut_cm.as_mut(), Par::Seq, &mut ws)
+            trsm_upper_t_left_in_place(u_poison.as_ref(), s_ut_cm.as_mut(), Par::Seq, &mut ws)
                 .unwrap();
-            trsm_upper_t_left_in_place(u_full.as_ref(), s_ut_rm.as_mut(), Par::Seq, &mut ws)
+            trsm_upper_t_left_in_place(u_poison.as_ref(), s_ut_rm.as_mut(), Par::Seq, &mut ws)
                 .unwrap();
             assert_mat_close(s_ut_cm.as_ref(), x_left.as_ref(), 1e-11);
             assert_mat_close(s_ut_rm.as_ref(), x_left.as_ref(), 1e-11);
 
-            // 6. X L^T = B
+            // 6. X L^T = B (+ 1T == 4T bitwise determinism)
             let b_rlt = gemm(x_right.as_ref(), l_full.as_ref().transpose(), Par::Seq).unwrap();
             let mut s_rlt_cm = b_rlt.clone();
+            let mut s_rlt_par = b_rlt.clone();
             let mut s_rlt_rm = b_rlt.to_row_major();
-            trsm_lower_t_right_in_place(l_full.as_ref(), s_rlt_cm.as_mut(), Par::Seq, &mut ws)
+            trsm_lower_t_right_in_place(l_poison.as_ref(), s_rlt_cm.as_mut(), Par::Seq, &mut ws)
                 .unwrap();
-            trsm_lower_t_right_in_place(l_full.as_ref(), s_rlt_rm.as_mut(), Par::Seq, &mut ws)
+            trsm_lower_t_right_in_place(
+                l_poison.as_ref(),
+                s_rlt_par.as_mut(),
+                Par::Threads(4),
+                &mut ws,
+            )
+            .unwrap();
+            trsm_lower_t_right_in_place(l_poison.as_ref(), s_rlt_rm.as_mut(), Par::Seq, &mut ws)
                 .unwrap();
             assert_mat_close(s_rlt_cm.as_ref(), x_right.as_ref(), 1e-11);
             assert_mat_close(s_rlt_rm.as_ref(), x_right.as_ref(), 1e-11);
+            for j in 0..m {
+                for i in 0..nrhs {
+                    assert_eq!(s_rlt_cm[(i, j)].to_bits(), s_rlt_par[(i, j)].to_bits());
+                }
+            }
 
-            // 7. X U = B
+            // 7. X U = B (+ 1T == 4T bitwise determinism)
             let b_ru = gemm(x_right.as_ref(), u_full.as_ref(), Par::Seq).unwrap();
             let mut s_ru_cm = b_ru.clone();
+            let mut s_ru_par = b_ru.clone();
             let mut s_ru_rm = b_ru.to_row_major();
-            trsm_upper_right_in_place(u_full.as_ref(), s_ru_cm.as_mut(), Par::Seq, &mut ws)
+            trsm_upper_right_in_place(u_poison.as_ref(), s_ru_cm.as_mut(), Par::Seq, &mut ws)
                 .unwrap();
-            trsm_upper_right_in_place(u_full.as_ref(), s_ru_rm.as_mut(), Par::Seq, &mut ws)
+            trsm_upper_right_in_place(
+                u_poison.as_ref(),
+                s_ru_par.as_mut(),
+                Par::Threads(4),
+                &mut ws,
+            )
+            .unwrap();
+            trsm_upper_right_in_place(u_poison.as_ref(), s_ru_rm.as_mut(), Par::Seq, &mut ws)
                 .unwrap();
             assert_mat_close(s_ru_cm.as_ref(), x_right.as_ref(), 1e-11);
             assert_mat_close(s_ru_rm.as_ref(), x_right.as_ref(), 1e-11);
+            for j in 0..m {
+                for i in 0..nrhs {
+                    assert_eq!(s_ru_cm[(i, j)].to_bits(), s_ru_par[(i, j)].to_bits());
+                }
+            }
         }
 
         // Singular pivot fails closed without mutating B.

@@ -435,10 +435,14 @@ fn blis_salt_sweep_syrk_gram_and_syrk_plus_diag() {
 #[test]
 fn blis_salt_sweep_trmm_lower_all_layouts_strides_and_empty_dims() {
     let mut ws = Workspace::new();
-    // Covers unblocked (<= 32), blocked (> TRMM_NB = 32), and empty dimensions.
-    let shapes = [(5, 6), (36, 7), (5, 0), (0, 5), (0, 0)];
+    // Covers unblocked (<= 16), multi-level recursive (> TRMM_NB = 16, incl. N-1/N+1), and empty dimensions.
+    let shapes: &[(usize, usize)] = if cfg!(miri) {
+        &[(5, 6), (35, 7), (5, 0), (0, 5), (0, 0)]
+    } else {
+        &[(5, 6), (36, 7), (65, 19), (5, 0), (0, 5), (0, 0)]
+    };
 
-    for &(m, n) in &shapes {
+    for &(m, n) in shapes {
         let l_left_clean = make_lower_tri(m, 1, false, false);
         let l_left_poison = make_lower_tri(m, 1, true, false);
         let l_right_clean = make_lower_tri(n, 2, false, false);
@@ -684,10 +688,15 @@ fn check_trsm_case(
 #[test]
 fn trsm_ignores_unread_triangle_nan_and_infinities_and_preserves_sentinels() {
     let mut ws = Workspace::new();
-    // Covers unblocked (7), blocked > TRSM_NB=32 (40), and > TRSM_PANEL_MAX=64 (68).
-    let cases = [(7, 5), (40, 10), (68, 6)];
+    // Covers unblocked (7), blocked > TRSM_NB=32 (40), > TRSM_PANEL_MAX=64 (68), and multi-level
+    // recursive N-1 / N+1 boundaries (127, 129) across all 4 layout pairs.
+    let cases: &[(usize, usize)] = if cfg!(miri) {
+        &[(7, 5), (35, 9)]
+    } else {
+        &[(7, 5), (40, 10), (68, 6), (127, 19), (129, 35)]
+    };
 
-    for &(n, nrhs) in &cases {
+    for &(n, nrhs) in cases {
         let l_clean = make_lower_tri(n, 21, false, false);
         let l_poison = make_lower_tri(n, 21, true, false);
         let l_unit_poison = make_lower_tri(n, 21, true, true);

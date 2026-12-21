@@ -12,7 +12,9 @@ mod compact;
 mod gemm;
 mod lower;
 mod trmm;
+mod trmm_micro;
 mod trsm;
+mod trsm_micro;
 
 pub(crate) use lower::scale_or_zero_symmetric;
 pub use lower::{syr2k_lower_into, syrk_lower_into, syrk_lower_into_with_frame};

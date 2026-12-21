@@ -1,4 +1,4 @@
-//! Blocked Level-3 BLAS triangular matrix-matrix products (`trmm_*`) for lower-triangular
+//! Recursive Level-3 BLAS triangular matrix-matrix products (`trmm_*`) for lower-triangular
 //! factors with dense or lower-triangular operands:
 //!
 //! - Left lower product: $C \leftarrow L Z$ ([`trmm_lower_left_into`]) and in-place
@@ -9,136 +9,29 @@
 //!   $L_2 \leftarrow L_1 L_2$ ([`trmm_lower_lower_in_place`]), exploiting both lower triangles
 //!   and zeroing the strict upper triangle of the destination.
 //!
-//! All routines strictly ignore the strict upper triangle ($i < j$) of every lower-triangular
-//! factor, validate dimensions and accessed finite entries before mutating the destination, fall
-//! back to exact triple-product accumulation without mutating the destination on range errors,
-//! support arbitrary borrowed strided views ([`MatRef`] / [`MatMut`]), and perform strictly `0`
-//! heap allocations when [`Workspace`] is pre-sized via [`trmm_workspace_bytes`] or warmed up.
+//! Every routine divides dimensions `> TRMM_NB` recursively into `2 × 2` quadrants along
+//! `TRMM_NB = 16` (`2 * MR`) boundaries so off-diagonal blocks dispatch directly to full BLIS
+//! cache-blocked `gemm` microkernels (`0` staging copies even for in-place evaluation), strictly
+//! ignores the strict upper triangle ($i < j$) of every lower-triangular factor, validates
+//! dimensions and accessed finite entries before mutating the destination, falls back to exact
+//! triple-product accumulation without mutating the destination on range errors, supports
+//! arbitrary strided views ([`MatRef`] / [`MatMut`]), and performs strictly `0` heap allocations
+//! when [`Workspace`] is pre-sized via [`trmm_workspace_bytes`] or warmed up.
 
 use linearspan_core::{
     Error, Execution, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame,
     exact::sum_triple_products, validate_square_mat,
 };
 
-use crate::blas1::with_fma;
-use crate::products::{ordinary, ordinary_matrix};
+use crate::products::ordinary_matrix;
 use crate::simd::gemm_dispatch_with_frame;
 
+use super::trmm_micro::{
+    TRMM_NB, trmm_lower_left_unblocked_acc, trmm_lower_left_unblocked_in_place,
+    trmm_lower_lower_unblocked_in_place, trmm_lower_lower_unblocked_into,
+    trmm_lower_right_unblocked_acc,
+};
 use super::{check_factor_size, gemm_workspace_bytes};
-
-/// Diagonal triangular block size (`16`), an exact multiple of AVX2 `MR = 8` and scalar `4 × 4`
-/// register tiles so off-diagonal panels hit zero-remainder SIMD tiles while diagonal `16 × 16`
-/// blocks (`2 KiB`) stay in L1d and skip all strict-upper `4 × 4` sub-tiles.
-const TRMM_NB: usize = 16;
-
-/// Number of 4-lane vector strips in [`TRMM_NB`].
-const NB_STRIPS: usize = TRMM_NB / 4;
-
-/// Maximum cross-dimension chunked into an in-place panel staging tile (`16 × 1024 × 8 = 128 KiB`),
-/// bounding scratch memory on very wide or tall operands while spanning a full BLIS panel.
-#[cfg(not(miri))]
-const TRMM_PANEL_SPAN: usize = 1024;
-#[cfg(miri)]
-const TRMM_PANEL_SPAN: usize = 32;
-
-/// Stack staging capacity in `f64` elements (`16 × 64 = 8 KiB` in release/test, `2 KiB` under
-/// Miri) so small and medium in-place calls (`n <= 64`) require zero [`Workspace`] bytes.
-#[cfg(not(miri))]
-const STACK_TILE_ELEMS: usize = TRMM_NB * 64;
-#[cfg(miri)]
-const STACK_TILE_ELEMS: usize = TRMM_NB * 16;
-
-#[inline(always)]
-fn slice_all_ordinary(s: &[f64]) -> bool {
-    let (chunks, tail) = s.as_chunks::<4>();
-    let mut ok = true;
-    for c in chunks {
-        ok &= ordinary(c[0]) & ordinary(c[1]) & ordinary(c[2]) & ordinary(c[3]);
-    }
-    for &v in tail {
-        ok &= ordinary(v);
-    }
-    ok
-}
-
-/// Single-pass branchless `with_fma` range scan over the active lower triangle ($i \ge j$) of `a`.
-#[inline]
-fn fast_ordinary_lower(a: MatRef<'_, f64>) -> bool {
-    let n = a.nrows();
-    if let Some((data, cs)) = a.try_strided_col_major() {
-        return with_fma(
-            #[inline(always)]
-            || {
-                (0..n).fold(true, |ok, j| {
-                    ok & slice_all_ordinary(&data[j * cs + j..j * cs + n])
-                })
-            },
-        );
-    }
-    if let Some((data, rs)) = a.try_strided_row_major() {
-        return with_fma(
-            #[inline(always)]
-            || {
-                (0..n).fold(true, |ok, i| {
-                    ok & slice_all_ordinary(&data[i * rs..i * rs + i + 1])
-                })
-            },
-        );
-    }
-    false
-}
-
-/// Single-pass branchless `with_fma` range scan over all logical entries of `a`.
-#[inline]
-fn fast_ordinary_dense(a: MatRef<'_, f64>) -> bool {
-    if let Some(flat) = a
-        .try_as_col_major_slice()
-        .or_else(|| a.try_as_row_major_slice())
-    {
-        return with_fma(
-            #[inline(always)]
-            || slice_all_ordinary(flat),
-        );
-    }
-    let (m, n) = a.shape();
-    if let Some((data, cs)) = a.try_strided_col_major() {
-        return with_fma(
-            #[inline(always)]
-            || {
-                (0..n).fold(true, |ok, j| {
-                    ok & slice_all_ordinary(&data[j * cs..j * cs + m])
-                })
-            },
-        );
-    }
-    if let Some((data, rs)) = a.try_strided_row_major() {
-        return with_fma(
-            #[inline(always)]
-            || {
-                (0..m).fold(true, |ok, i| {
-                    ok & slice_all_ordinary(&data[i * rs..i * rs + n])
-                })
-            },
-        );
-    }
-    false
-}
-
-#[inline]
-fn check_ordinary_lower(name: &str, a: MatRef<'_, f64>) -> Result<bool> {
-    if a.is_empty() || fast_ordinary_lower(a) {
-        return Ok(true);
-    }
-    ordinary_matrix(name, a, true)
-}
-
-#[inline]
-fn check_ordinary_dense(name: &str, a: MatRef<'_, f64>) -> Result<bool> {
-    if a.is_empty() || fast_ordinary_dense(a) {
-        return Ok(true);
-    }
-    ordinary_matrix(name, a, false)
-}
 
 #[inline]
 fn same_view(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> bool {
@@ -164,6 +57,21 @@ fn check_dim(context: &'static str, expected: usize, actual: usize) -> Result<()
     }
 }
 
+/// Maximum cross-dimension chunked into an in-place panel staging tile (`512` columns in
+/// release/test, `32` under Miri) so non-row-major in-place calls bound scratch memory on wide
+/// matrices while giving BLIS `gemm` full multi-panel width.
+#[cfg(not(miri))]
+const TRMM_PANEL_COLS: usize = 512;
+#[cfg(miri)]
+const TRMM_PANEL_COLS: usize = 32;
+
+/// Stack staging capacity in `f64` elements (`1024 = 8 KiB` in release/test, `256 = 2 KiB` under
+/// Miri) so small in-place calls require zero [`Workspace`] bytes.
+#[cfg(not(miri))]
+const STACK_STAGE_ELEMS: usize = 1024;
+#[cfg(miri)]
+const STACK_STAGE_ELEMS: usize = 256;
+
 #[inline]
 fn add_workspace_bytes(a: usize, b: usize) -> Result<usize> {
     a.checked_add(b)
@@ -175,12 +83,35 @@ fn add_workspace_bytes(a: usize, b: usize) -> Result<usize> {
 }
 
 #[inline]
-fn staging_tile_bytes(tile_elems: usize) -> Result<usize> {
-    if tile_elems <= STACK_TILE_ELEMS {
+fn stage_bytes(elems: usize) -> Result<usize> {
+    if elems <= STACK_STAGE_ELEMS {
         Ok(0)
     } else {
-        Workspace::bytes_for::<f64>(tile_elems)
+        Workspace::bytes_for::<f64>(elems)
     }
+}
+
+#[inline]
+fn copy_to_col_major_slice(dst: &mut [f64], src: MatRef<'_, f64>) {
+    let (rows, cols) = src.shape();
+    if let Some((data, cs)) = src.try_strided_col_major() {
+        for (j, col_dst) in dst.chunks_exact_mut(rows).take(cols).enumerate() {
+            col_dst.copy_from_slice(&data[j * cs..j * cs + rows]);
+        }
+        return;
+    }
+    for (j, col_dst) in dst.chunks_exact_mut(rows).take(cols).enumerate() {
+        for (i, slot) in col_dst.iter_mut().enumerate() {
+            *slot = src[(i, j)];
+        }
+    }
+}
+
+/// Split `dim > TRMM_NB` near `dim / 2` on an exact multiple of [`TRMM_NB`] (`16 = 2 * MR`).
+#[inline]
+const fn split_trmm_dim(dim: usize) -> (usize, usize) {
+    let h = (dim.div_ceil(TRMM_NB) / 2) * TRMM_NB;
+    (h, dim - h)
 }
 
 #[inline]
@@ -188,10 +119,10 @@ fn left_gemm_bytes(m: usize, n: usize, par: Par) -> Result<usize> {
     if m <= TRMM_NB || n == 0 {
         return Ok(0);
     }
-    let n_eff = n.min(TRMM_PANEL_SPAN);
-    let k_max = m - 1;
-    let col_major = gemm_workspace_bytes(TRMM_NB, n_eff, k_max, par)?;
-    let row_major = gemm_workspace_bytes(n_eff, TRMM_NB, k_max, par)?;
+    let (h, bot) = split_trmm_dim(m);
+    let max_rows = h.max(bot);
+    let col_major = gemm_workspace_bytes(max_rows, n, h, par)?;
+    let row_major = gemm_workspace_bytes(n, max_rows, h, par)?;
     Ok(col_major.max(row_major))
 }
 
@@ -200,11 +131,17 @@ fn left_in_place_bytes(m: usize, n: usize, par: Par) -> Result<usize> {
     if m <= TRMM_NB || n == 0 {
         return Ok(0);
     }
-    let panel_cols = n.min(TRMM_PANEL_SPAN);
-    add_workspace_bytes(
-        staging_tile_bytes(TRMM_NB * panel_cols)?,
-        left_gemm_bytes(m, panel_cols, par)?,
-    )
+    let (h, _) = split_trmm_dim(m);
+    let nb = n.min(TRMM_PANEL_COLS);
+    let left_need = add_workspace_bytes(stage_bytes(h * nb)?, left_gemm_bytes(m, nb, par)?)?;
+    if m == n && h > TRMM_NB {
+        let (h1, h2) = split_trmm_dim(h);
+        let ll_right_need =
+            add_workspace_bytes(stage_bytes(h1 * h2)?, left_gemm_bytes(m, h1.max(h2), par)?)?;
+        Ok(left_need.max(ll_right_need))
+    } else {
+        Ok(left_need)
+    }
 }
 
 #[inline]
@@ -217,23 +154,10 @@ fn trmm_workspace_bytes_par(m: usize, n: usize, par: Par) -> Result<usize> {
     Ok(left.max(right))
 }
 
-#[inline]
-fn tile_mat_mut(
-    buf: &mut [f64],
-    rows: usize,
-    cols: usize,
-    row_major: bool,
-) -> Result<MatMut<'_, f64>> {
-    if row_major {
-        MatMut::from_row_major_slice_mut(buf, rows, cols)
-    } else {
-        MatMut::from_col_major_slice_mut(buf, rows, cols)
-    }
-}
-
 /// Dispatch `C <- beta * C + alpha * A * B` within `frame`, automatically using the zero-copy
 /// transpose identity $C^\top \leftarrow \beta C^\top + \alpha B^\top A^\top$ when `c` is
-/// row-major so column-major SIMD and scalar microkernels stream unit-strided output columns.
+/// row-major so column-major SIMD and scalar microkernels stream unit-strided output columns
+/// with `0`-ULP parity across layouts.
 #[inline]
 fn gemm_frame_auto_layout(
     beta: f64,
@@ -259,577 +183,9 @@ fn gemm_frame_auto_layout(
     }
 }
 
-#[inline(always)]
-fn fma4_col(acc: &mut [f64; 4], lv: [f64; 4], b: f64) {
-    for (a, &l) in acc.iter_mut().zip(lv.iter()) {
-        *a = l.mul_add(b, *a);
-    }
-}
-
-#[inline(always)]
-fn fma8_axpy(acc: &mut [f64; 8], scale: f64, vec: &[f64; 8]) {
-    for (a, &v) in acc.iter_mut().zip(vec.iter()) {
-        *a = scale.mul_add(v, *a);
-    }
-}
-
-/// Pack ONLY the lower triangle ($r \ge p$) of an `m × m` (`m <= TRMM_NB`) matrix `l` into 4-row
-/// strips `l_packed[rs][p] = [L[4*rs, p], ..., L[4*rs+3, p]]` (zero-padded where `r < p` or
-/// `r >= m`), strictly ignoring the strict upper triangle of `l`.
-#[inline(always)]
-fn pack_lower_left_strips(l: MatRef<'_, f64>) -> [[[f64; 4]; TRMM_NB]; NB_STRIPS] {
-    let m = l.nrows();
-    let row_strips = m.div_ceil(4);
-    let mut packed = [[[0.0_f64; 4]; TRMM_NB]; NB_STRIPS];
-    for (rs, strip) in packed[..row_strips].iter_mut().enumerate() {
-        let r_base = rs * 4;
-        let r_rem = (m - r_base).min(4);
-        let p_end = r_base + r_rem;
-        for (p, slot) in strip[..p_end].iter_mut().enumerate() {
-            for (lane, dst) in slot[..r_rem].iter_mut().enumerate() {
-                let r = r_base + lane;
-                if r >= p {
-                    *dst = l[(r, p)];
-                }
-            }
-        }
-    }
-    packed
-}
-
-/// Pack ONLY the lower triangle ($p \ge j$) of a `k × k` (`k <= TRMM_NB`) matrix `l` into 4-column
-/// strips `l_packed[cs][p] = [L[p, 4*cs], ..., L[p, 4*cs+3]]` (zero-padded where `p < j` or
-/// `j >= k`), strictly ignoring the strict upper triangle of `l`.
-#[inline(always)]
-fn pack_lower_right_strips(l: MatRef<'_, f64>) -> [[[f64; 4]; TRMM_NB]; NB_STRIPS] {
-    let k = l.nrows();
-    let col_strips = k.div_ceil(4);
-    let mut packed = [[[0.0_f64; 4]; TRMM_NB]; NB_STRIPS];
-    for (cs, strip) in packed[..col_strips].iter_mut().enumerate() {
-        let j_base = cs * 4;
-        let j_rem = (k - j_base).min(4);
-        for (off, slot) in strip[j_base..k].iter_mut().enumerate() {
-            let p = j_base + off;
-            for (lane, dst) in slot[..j_rem].iter_mut().enumerate() {
-                let j = j_base + lane;
-                if p >= j {
-                    *dst = l[(p, j)];
-                }
-            }
-        }
-    }
-    packed
-}
-
-#[inline(always)]
-fn eval_left_cols_small<const W: usize>(
-    accumulate: bool,
-    m: usize,
-    l_packed: &[[[f64; 4]; TRMM_NB]; NB_STRIPS],
-    z_cols: [&[f64]; W],
-    mut cols: [&mut [f64]; W],
-) {
-    let row_strips = m.div_ceil(4);
-    for (rs, strip) in l_packed[..row_strips].iter().enumerate() {
-        let r_base = rs * 4;
-        let r_rem = (m - r_base).min(4);
-        let p_end = r_base + r_rem;
-        let mut acc = [[0.0_f64; 4]; W];
-        if accumulate {
-            for (a, col) in acc.iter_mut().zip(cols.iter()) {
-                a[..r_rem].copy_from_slice(&col[r_base..r_base + r_rem]);
-            }
-        }
-        for (p, &lv) in strip[..p_end].iter().enumerate() {
-            for (a, zc) in acc.iter_mut().zip(z_cols.iter()) {
-                fma4_col(a, lv, zc[p]);
-            }
-        }
-        for (col, a) in cols.iter_mut().zip(acc.iter()) {
-            col[r_base..r_base + r_rem].copy_from_slice(&a[..r_rem]);
-        }
-    }
-}
-
-#[inline(always)]
-fn axpy_strips_8wide<const R: usize>(
-    accumulate: bool,
-    mut dst: [&mut [f64]; R],
-    depth: usize,
-    coeff_at: impl Fn(usize) -> [f64; R],
-    src_data: &[f64],
-    src_stride: usize,
-    p_start: usize,
-) {
-    let len = dst[0].len();
-    let mut c0 = 0_usize;
-    while c0 + 8 <= len {
-        let mut acc = [[0.0_f64; 8]; R];
-        if accumulate {
-            for (a, d) in acc.iter_mut().zip(dst.iter()) {
-                a.copy_from_slice(&d[c0..c0 + 8]);
-            }
-        }
-        for off in 0..depth {
-            let lv = coeff_at(off);
-            if let Some(sp) = src_data[(p_start + off) * src_stride + c0..].first_chunk::<8>() {
-                for (a, &s) in acc.iter_mut().zip(lv.iter()) {
-                    fma8_axpy(a, s, sp);
-                }
-            }
-        }
-        for (d, a) in dst.iter_mut().zip(acc.iter()) {
-            d[c0..c0 + 8].copy_from_slice(a);
-        }
-        c0 += 8;
-    }
-    if c0 < len {
-        let rem = len - c0;
-        let mut acc = [[0.0_f64; 8]; R];
-        if accumulate {
-            for (a, d) in acc.iter_mut().zip(dst.iter()) {
-                a[..rem].copy_from_slice(&d[c0..len]);
-            }
-        }
-        let mut sp_pad = [0.0_f64; 8];
-        for off in 0..depth {
-            let base = (p_start + off) * src_stride;
-            sp_pad[..rem].copy_from_slice(&src_data[base + c0..base + len]);
-            let lv = coeff_at(off);
-            for (a, &s) in acc.iter_mut().zip(lv.iter()) {
-                fma8_axpy(a, s, &sp_pad);
-            }
-        }
-        for (d, a) in dst.iter_mut().zip(acc.iter()) {
-            d[c0..len].copy_from_slice(&a[..rem]);
-        }
-    }
-}
-
-/// Unblocked left lower-triangular product (`out <- (accumulate ? out : 0) + L * Z`), strictly
-/// ignoring the strict upper triangle ($i < j$) of `l`.
-fn trmm_lower_left_unblocked_acc(
-    accumulate: bool,
-    mut out: MatMut<'_, f64>,
-    l: MatRef<'_, f64>,
-    z: MatRef<'_, f64>,
-) {
-    let (m, n) = out.shape();
-    if m == 0 || n == 0 {
-        return;
-    }
-
-    with_fma(
-        #[inline(always)]
-        || {
-            if m <= TRMM_NB {
-                if out.is_col_major()
-                    && let Some((z_data, z_cs)) = z.try_strided_col_major()
-                {
-                    let l_packed = pack_lower_left_strips(l);
-                    let mut j0 = 0_usize;
-                    while let Some(cols) = out.col_slices_4_mut(0, j0, m) {
-                        let z_cols = [
-                            &z_data[j0 * z_cs..j0 * z_cs + m],
-                            &z_data[(j0 + 1) * z_cs..(j0 + 1) * z_cs + m],
-                            &z_data[(j0 + 2) * z_cs..(j0 + 2) * z_cs + m],
-                            &z_data[(j0 + 3) * z_cs..(j0 + 3) * z_cs + m],
-                        ];
-                        eval_left_cols_small(accumulate, m, &l_packed, z_cols, cols);
-                        j0 += 4;
-                    }
-                    for j in j0..n {
-                        if let Some(col) = out.col_slice_mut(0, j, m) {
-                            let zc = &z_data[j * z_cs..j * z_cs + m];
-                            eval_left_cols_small(accumulate, m, &l_packed, [zc], [col]);
-                        }
-                    }
-                    return;
-                }
-
-                if out.is_row_major()
-                    && let Some((z_data, z_rs)) = z.try_strided_row_major()
-                {
-                    let l_packed = pack_lower_left_strips(l);
-                    let full_strips = m / 4;
-                    for (rs, strip) in l_packed[..full_strips].iter().enumerate() {
-                        let r_base = rs * 4;
-                        if let Some(rows) = out.row_slices_4_mut(r_base, 0, n) {
-                            axpy_strips_8wide(
-                                accumulate,
-                                rows,
-                                r_base + 4,
-                                |p| strip[p],
-                                z_data,
-                                z_rs,
-                                0,
-                            );
-                        }
-                    }
-                    for i in (full_strips * 4)..m {
-                        let rs = i / 4;
-                        let lane = i % 4;
-                        let p_end = (rs * 4 + 4).min(m);
-                        if let Some(row_dst) = out.row_slice_mut(i, 0, n) {
-                            axpy_strips_8wide(
-                                accumulate,
-                                [row_dst],
-                                p_end,
-                                |p| [l_packed[rs][p][lane]],
-                                z_data,
-                                z_rs,
-                                0,
-                            );
-                        }
-                    }
-                    return;
-                }
-            }
-
-            for j in 0..n {
-                for i in 0..m {
-                    let mut sum = if accumulate { out[(i, j)] } else { 0.0 };
-                    for p in 0..=i {
-                        sum = l[(i, p)].mul_add(z[(p, j)], sum);
-                    }
-                    out[(i, j)] = sum;
-                }
-            }
-        },
-    );
-}
-
-/// Unblocked in-place left lower-triangular product $Z \leftarrow L Z$, staging `<= TRMM_NB`
-/// strips on the stack (or traversing rows bottom-to-top) and ignoring the strict upper of `l`.
-fn trmm_lower_left_unblocked_in_place(l: MatRef<'_, f64>, mut z: MatMut<'_, f64>) {
-    let (m, n) = z.shape();
-    if m == 0 || n == 0 {
-        return;
-    }
-
-    with_fma(
-        #[inline(always)]
-        || {
-            if m <= TRMM_NB {
-                if z.is_col_major() {
-                    let l_packed = pack_lower_left_strips(l);
-                    let mut j0 = 0_usize;
-                    let mut orig4 = [[0.0_f64; TRMM_NB]; 4];
-                    while let Some(mut cols) = z.col_slices_4_mut(0, j0, m) {
-                        for (buf, col) in orig4.iter_mut().zip(cols.iter_mut()) {
-                            buf[..m].copy_from_slice(col);
-                        }
-                        let z_cols = [
-                            &orig4[0][..m],
-                            &orig4[1][..m],
-                            &orig4[2][..m],
-                            &orig4[3][..m],
-                        ];
-                        eval_left_cols_small(false, m, &l_packed, z_cols, cols);
-                        j0 += 4;
-                    }
-                    let mut orig1 = [0.0_f64; TRMM_NB];
-                    for j in j0..n {
-                        if let Some(col) = z.col_slice_mut(0, j, m) {
-                            orig1[..m].copy_from_slice(col);
-                            eval_left_cols_small(false, m, &l_packed, [&orig1[..m]], [col]);
-                        }
-                    }
-                    return;
-                }
-
-                if z.is_row_major() {
-                    let l_packed = pack_lower_left_strips(l);
-                    let full_strips = m / 4;
-                    let mut orig = [0.0_f64; TRMM_NB * 8];
-                    for c0 in (0..n).step_by(8) {
-                        let cb = (n - c0).min(8);
-                        for i in 0..m {
-                            let row_buf = &mut orig[i * 8..(i + 1) * 8];
-                            if let Some(src) = z.row_slice_mut(i, c0, cb) {
-                                row_buf[..cb].copy_from_slice(src);
-                            }
-                            if cb < 8 {
-                                row_buf[cb..].fill(0.0);
-                            }
-                        }
-                        for (rs, strip) in l_packed[..full_strips].iter().enumerate() {
-                            let r_base = rs * 4;
-                            if let Some(rows) = z.row_slices_4_mut(r_base, c0, cb) {
-                                axpy_strips_8wide(
-                                    false,
-                                    rows,
-                                    r_base + 4,
-                                    |p| strip[p],
-                                    &orig,
-                                    8,
-                                    0,
-                                );
-                            }
-                        }
-                        for i in (full_strips * 4)..m {
-                            let rs = i / 4;
-                            let lane = i % 4;
-                            let p_end = (rs * 4 + 4).min(m);
-                            if let Some(row_dst) = z.row_slice_mut(i, c0, cb) {
-                                axpy_strips_8wide(
-                                    false,
-                                    [row_dst],
-                                    p_end,
-                                    |p| [l_packed[rs][p][lane]],
-                                    &orig,
-                                    8,
-                                    0,
-                                );
-                            }
-                        }
-                    }
-                    return;
-                }
-            }
-
-            for j in 0..n {
-                for i in (0..m).rev() {
-                    let mut sum = 0.0_f64;
-                    for p in 0..=i {
-                        sum = l[(i, p)].mul_add(z[(p, j)], sum);
-                    }
-                    z[(i, j)] = sum;
-                }
-            }
-        },
-    );
-}
-
-/// Unblocked right lower-triangular product (`out <- (accumulate ? out : 0) + A * L`, where `A`
-/// is `m × k` dense and `L` is `k × k` lower triangular), strictly ignoring `p < j` of `l`.
-fn trmm_lower_right_unblocked_acc(
-    accumulate: bool,
-    mut out: MatMut<'_, f64>,
-    a: MatRef<'_, f64>,
-    l: MatRef<'_, f64>,
-) {
-    let (m, k) = out.shape();
-    if m == 0 || k == 0 {
-        return;
-    }
-
-    with_fma(
-        #[inline(always)]
-        || {
-            if k <= TRMM_NB
-                && out.is_col_major()
-                && let Some((a_data, a_cs)) = a.try_strided_col_major()
-            {
-                let l_packed = pack_lower_right_strips(l);
-                let full_strips = k / 4;
-                for (cs, strip) in l_packed[..full_strips].iter().enumerate() {
-                    let j_base = cs * 4;
-                    if let Some(cols) = out.col_slices_4_mut(0, j_base, m) {
-                        axpy_strips_8wide(
-                            accumulate,
-                            cols,
-                            k - j_base,
-                            |off| strip[j_base + off],
-                            a_data,
-                            a_cs,
-                            j_base,
-                        );
-                    }
-                }
-                for j in (full_strips * 4)..k {
-                    let cs = j / 4;
-                    let j_base = cs * 4;
-                    let lane = j % 4;
-                    if let Some(col_dst) = out.col_slice_mut(0, j, m) {
-                        axpy_strips_8wide(
-                            accumulate,
-                            [col_dst],
-                            k - j_base,
-                            |off| [l_packed[cs][j_base + off][lane]],
-                            a_data,
-                            a_cs,
-                            j_base,
-                        );
-                    }
-                }
-                return;
-            }
-
-            if k <= TRMM_NB
-                && out.is_row_major()
-                && let Some((a_data, a_rs)) = a.try_strided_row_major()
-            {
-                let l_packed = pack_lower_right_strips(l);
-                let col_strips = k.div_ceil(4);
-                for i in 0..m {
-                    let a_row = &a_data[i * a_rs..i * a_rs + k];
-                    if let Some(out_row) = out.row_slice_mut(i, 0, k) {
-                        for (cs, strip) in l_packed[..col_strips].iter().enumerate() {
-                            let j_base = cs * 4;
-                            let j_rem = (k - j_base).min(4);
-                            let mut acc = [0.0_f64; 4];
-                            if accumulate {
-                                acc[..j_rem].copy_from_slice(&out_row[j_base..j_base + j_rem]);
-                            }
-                            for (off, &lv) in strip[j_base..k].iter().enumerate() {
-                                fma4_col(&mut acc, lv, a_row[j_base + off]);
-                            }
-                            out_row[j_base..j_base + j_rem].copy_from_slice(&acc[..j_rem]);
-                        }
-                    }
-                }
-                return;
-            }
-
-            for j in 0..k {
-                for i in 0..m {
-                    let mut sum = if accumulate { out[(i, j)] } else { 0.0 };
-                    for p in j..k {
-                        sum = a[(i, p)].mul_add(l[(p, j)], sum);
-                    }
-                    out[(i, j)] = sum;
-                }
-            }
-        },
-    );
-}
-
-/// Core `4 × 4` YMM register-tiled `n × n` (`n <= TRMM_NB`) lower × lower product exploiting
-/// BOTH triangles (`20` of `64` tiles at `n = 16`), reading strictly `i >= j` from `l1` and `l2`
-/// and returning column-major `[col][row]` storage with `0.0` in the strict upper triangle.
-#[inline(always)]
-fn eval_lower_lower_small_cols(
-    n: usize,
-    l1: MatRef<'_, f64>,
-    l2: MatRef<'_, f64>,
-) -> [[f64; TRMM_NB]; TRMM_NB] {
-    let l1_packed = pack_lower_left_strips(l1);
-    let mut l2_cols = [[0.0_f64; TRMM_NB]; TRMM_NB];
-    for (j, col) in l2_cols[..n].iter_mut().enumerate() {
-        for (off, slot) in col[j..n].iter_mut().enumerate() {
-            *slot = l2[(j + off, j)];
-        }
-    }
-
-    let mut out_cols = [[0.0_f64; TRMM_NB]; TRMM_NB];
-    let strips = n.div_ceil(4);
-    let full_col_strips = n / 4;
-
-    for cs in 0..full_col_strips {
-        let j_base = cs * 4;
-        if let Some(z_cols) = l2_cols[j_base..].first_chunk::<4>()
-            && let Some(cols) = out_cols[j_base..].first_chunk_mut::<4>()
-        {
-            for (rs_off, strip) in l1_packed[cs..strips].iter().enumerate() {
-                let r_base = (cs + rs_off) * 4;
-                let r_rem = (n - r_base).min(4);
-                let mut acc = [[0.0_f64; 4]; 4];
-                for (off, &lv) in strip[j_base..r_base + r_rem].iter().enumerate() {
-                    let p = j_base + off;
-                    for (a, zc) in acc.iter_mut().zip(z_cols.iter()) {
-                        fma4_col(a, lv, zc[p]);
-                    }
-                }
-                for (col, a) in cols.iter_mut().zip(acc.iter()) {
-                    col[r_base..r_base + r_rem].copy_from_slice(&a[..r_rem]);
-                }
-            }
-            for (lane, col) in cols.iter_mut().enumerate().skip(1) {
-                col[j_base..j_base + lane].fill(0.0);
-            }
-        }
-    }
-
-    for j in (full_col_strips * 4)..n {
-        let cs = j / 4;
-        let zc = l2_cols[j];
-        let col = &mut out_cols[j];
-        for (rs_off, strip) in l1_packed[cs..strips].iter().enumerate() {
-            let r_base = (cs + rs_off) * 4;
-            let r_rem = (n - r_base).min(4);
-            let mut acc0 = [0.0_f64; 4];
-            for (off, &lv) in strip[j..r_base + r_rem].iter().enumerate() {
-                fma4_col(&mut acc0, lv, zc[j + off]);
-            }
-            col[r_base..r_base + r_rem].copy_from_slice(&acc0[..r_rem]);
-        }
-        col[cs * 4..j].fill(0.0);
-    }
-
-    out_cols
-}
-
-#[inline(always)]
-fn store_small_square_cols(mut dst: MatMut<'_, f64>, n: usize, cols: &[[f64; TRMM_NB]; TRMM_NB]) {
-    if dst.is_col_major() {
-        for (j, src_col) in cols[..n].iter().enumerate() {
-            if let Some(col_dst) = dst.col_slice_mut(0, j, n) {
-                col_dst.copy_from_slice(&src_col[..n]);
-            }
-        }
-        return;
-    }
-    for j in 0..n {
-        for (i, &val) in cols[j][..n].iter().enumerate() {
-            dst[(i, j)] = val;
-        }
-    }
-}
-
-/// Unblocked lower × lower product $C \leftarrow L_1 L_2$ (`n × n`), writing `0.0` to the strict
-/// upper triangle ($i < j$) and ignoring the strict upper triangles of `l1` and `l2`.
-fn trmm_lower_lower_unblocked_into(
-    mut out: MatMut<'_, f64>,
-    l1: MatRef<'_, f64>,
-    l2: MatRef<'_, f64>,
-) {
-    let n = out.nrows();
-    if n == 0 {
-        return;
-    }
-    with_fma(
-        #[inline(always)]
-        || {
-            if n <= TRMM_NB {
-                let cols = eval_lower_lower_small_cols(n, l1, l2);
-                store_small_square_cols(out, n, &cols);
-                return;
-            }
-            for j in 0..n {
-                for i in 0..j {
-                    out[(i, j)] = 0.0;
-                }
-                for i in j..n {
-                    let mut sum = 0.0_f64;
-                    for p in j..=i {
-                        sum = l1[(i, p)].mul_add(l2[(p, j)], sum);
-                    }
-                    out[(i, j)] = sum;
-                }
-            }
-        },
-    );
-}
-
-/// Unblocked in-place lower × lower product $L_2 \leftarrow L_1 L_2$ (`n <= TRMM_NB`).
-#[inline]
-fn trmm_lower_lower_unblocked_in_place(l1: MatRef<'_, f64>, l2: MatMut<'_, f64>) {
-    let n = l2.nrows();
-    if n == 0 {
-        return;
-    }
-    with_fma(
-        #[inline(always)]
-        || {
-            let cols = eval_lower_lower_small_cols(n, l1, l2.as_ref());
-            store_small_square_cols(l2, n, &cols);
-        },
-    );
-}
-
-/// Internal blocked out-of-place left lower-triangular product $C \leftarrow L Z$ on validated
-/// ordinary-range operands.
+/// Recursive `2 × 2` blocked out-of-place left lower-triangular product $C \leftarrow L Z$ on
+/// validated ordinary-range operands, ordered bottom-to-top to match [`trmm_lower_left_in_place_impl`]
+/// bit-for-bit while overwriting uninitialized (`NaN`) output leaves before accumulating.
 fn trmm_lower_left_into_impl(
     mut out: MatMut<'_, f64>,
     l: MatRef<'_, f64>,
@@ -846,45 +202,48 @@ fn trmm_lower_left_into_impl(
         return Ok(());
     }
 
-    let num_blocks = m.div_ceil(TRMM_NB);
-    for b in (0..num_blocks).rev() {
-        let k0 = b * TRMM_NB;
-        let kb = (m - k0).min(TRMM_NB);
-        let l_diag = l.submatrix(k0, k0, kb, kb)?;
-        let mut out_blk = out.reborrow_mut().subrows_mut(k0, kb)?;
-        if k0 == 0 {
-            let z_diag = z.subrows(0, kb)?;
-            trmm_lower_left_unblocked_acc(false, out_blk, l_diag, z_diag);
-        } else {
-            let l_off = l.submatrix(k0, 0, kb, k0)?;
-            for j0 in (0..n).step_by(TRMM_PANEL_SPAN) {
-                let nb = (n - j0).min(TRMM_PANEL_SPAN);
-                let z_top = z.submatrix(0, j0, k0, nb)?;
-                let z_diag = z.submatrix(k0, j0, kb, nb)?;
-                let mut out_panel = out_blk.reborrow_mut().subcols_mut(j0, nb)?;
-                gemm_frame_auto_layout(
-                    0.0,
-                    out_panel.reborrow_mut(),
-                    1.0,
-                    l_off,
-                    z_top,
-                    par,
-                    frame.reborrow(),
-                )?;
-                trmm_lower_left_unblocked_acc(true, out_panel, l_diag, z_diag);
-            }
-        }
-    }
-    Ok(())
+    let (h, bot) = split_trmm_dim(m);
+    let z_top = z.subrows(0, h)?;
+    let z_bot = z.subrows(h, bot)?;
+
+    // 1. Bottom half diagonal contribution: C_2 <- L_22 * Z_2 (overwrites C_2 without reading it).
+    trmm_lower_left_into_impl(
+        out.reborrow_mut().subrows_mut(h, bot)?,
+        l.submatrix(h, h, bot, bot)?,
+        z_bot,
+        par,
+        frame.reborrow(),
+    )?;
+
+    // 2. Bottom half rectangular BLIS GEMM: C_2 <- C_2 + L_21 * Z_1.
+    gemm_frame_auto_layout(
+        1.0,
+        out.reborrow_mut().subrows_mut(h, bot)?,
+        1.0,
+        l.submatrix(h, 0, bot, h)?,
+        z_top,
+        par,
+        frame.reborrow(),
+    )?;
+
+    // 3. Top half recursive product: C_1 <- L_11 * Z_1.
+    trmm_lower_left_into_impl(
+        out.subrows_mut(0, h)?,
+        l.submatrix(0, 0, h, h)?,
+        z_top,
+        par,
+        frame,
+    )
 }
 
-/// Internal blocked in-place left lower-triangular product $Z \leftarrow L Z$ on validated
-/// ordinary-range operands, traversing block-rows from bottom to top.
+/// Recursive `2 × 2` blocked in-place left lower-triangular product $Z \leftarrow L Z$ on
+/// validated ordinary-range operands, traversing bottom-to-top (`0` staging copies on row-major
+/// `z`, contiguous column-major panel staging on column-major / strided `z`).
 fn trmm_lower_left_in_place_impl(
     l: MatRef<'_, f64>,
     mut z: MatMut<'_, f64>,
     par: Par,
-    frame: WorkspaceFrame<'_>,
+    mut frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
     let (m, n) = z.shape();
     if m == 0 || n == 0 {
@@ -895,55 +254,44 @@ fn trmm_lower_left_in_place_impl(
         return Ok(());
     }
 
-    let use_row_major_tile = z.is_row_major();
-    let panel_cols = n.min(TRMM_PANEL_SPAN);
-    let max_tile_elems = TRMM_NB * panel_cols;
-    let mut stack_tile = [0.0_f64; STACK_TILE_ELEMS];
-    let (tile_storage, mut gemm_frame) = if max_tile_elems <= STACK_TILE_ELEMS {
-        (&mut stack_tile[..max_tile_elems], frame)
-    } else {
-        frame.try_alloc::<f64>(max_tile_elems)?
-    };
+    let (h, bot) = split_trmm_dim(m);
 
-    let num_blocks = m.div_ceil(TRMM_NB);
-    for b in (0..num_blocks).rev() {
-        let k0 = b * TRMM_NB;
-        let kb = (m - k0).min(TRMM_NB);
-        let l_diag = l.submatrix(k0, k0, kb, kb)?;
-        if k0 == 0 {
-            let z_0 = z.reborrow_mut().subrows_mut(0, kb)?;
-            trmm_lower_left_unblocked_in_place(l_diag, z_0);
-        } else {
-            let l_off = l.submatrix(k0, 0, kb, k0)?;
-            for j0 in (0..n).step_by(TRMM_PANEL_SPAN) {
-                let nb = (n - j0).min(TRMM_PANEL_SPAN);
-                let mut tmp =
-                    tile_mat_mut(&mut tile_storage[..kb * nb], kb, nb, use_row_major_tile)?;
-                {
-                    let z_ref = z.as_ref();
-                    let z_top = z_ref.submatrix(0, j0, k0, nb)?;
-                    let z_diag = z_ref.submatrix(k0, j0, kb, nb)?;
-                    gemm_frame_auto_layout(
-                        0.0,
-                        tmp.reborrow_mut(),
-                        1.0,
-                        l_off,
-                        z_top,
-                        par,
-                        gemm_frame.reborrow(),
-                    )?;
-                    trmm_lower_left_unblocked_acc(true, tmp.reborrow_mut(), l_diag, z_diag);
-                }
-                let mut dst = z.reborrow_mut().submatrix_mut(k0, j0, kb, nb)?;
-                dst.copy_from(tmp.as_ref())?;
-            }
+    // 1. Bottom half in place: Z_2 <- L_22 * Z_2 (leaves Z_1 completely untouched).
+    trmm_lower_left_in_place_impl(
+        l.submatrix(h, h, bot, bot)?,
+        z.reborrow_mut().subrows_mut(h, bot)?,
+        par,
+        frame.reborrow(),
+    )?;
+
+    // 2. Bottom half rectangular BLIS GEMM: Z_2 <- Z_2 + L_21 * Z_1.
+    let l_21 = l.submatrix(h, 0, bot, h)?;
+    if z.is_row_major() {
+        let (z_top, z_bot) = z.reborrow_mut().split_at_row_mut(h)?;
+        gemm_frame_auto_layout(1.0, z_bot, 1.0, l_21, z_top.as_ref(), par, frame.reborrow())?;
+    } else {
+        let mut stack_buf = [0.0_f64; STACK_STAGE_ELEMS];
+        for j0 in (0..n).step_by(TRMM_PANEL_COLS) {
+            let nb = (n - j0).min(TRMM_PANEL_COLS);
+            let elems = h * nb;
+            let (stage_slice, sub_frame) = if elems <= STACK_STAGE_ELEMS {
+                (&mut stack_buf[..elems], frame.reborrow())
+            } else {
+                frame.reborrow().try_alloc::<f64>(elems)?
+            };
+            copy_to_col_major_slice(stage_slice, z.as_ref().submatrix(0, j0, h, nb)?);
+            let z_top_ref = MatRef::from_col_major_slice(stage_slice, h, nb)?;
+            let z_bot_panel = z.reborrow_mut().submatrix_mut(h, j0, bot, nb)?;
+            gemm_frame_auto_layout(1.0, z_bot_panel, 1.0, l_21, z_top_ref, par, sub_frame)?;
         }
     }
-    Ok(())
+
+    // 3. Top half in place: Z_1 <- L_11 * Z_1.
+    trmm_lower_left_in_place_impl(l.submatrix(0, 0, h, h)?, z.subrows_mut(0, h)?, par, frame)
 }
 
-/// Accumulate $D \leftarrow D + A L$ where $A$ is `m × h` dense and $L$ is `h × h` lower
-/// triangular, ignoring the strict upper triangle of $L$.
+/// Recursive `2 × 2` accumulate $D \leftarrow D + A L$ where $A$ is `m × h` dense and $L$ is
+/// `h × h` lower triangular, strictly ignoring the strict upper triangle of $L$.
 fn trmm_lower_right_add_into_impl(
     mut out: MatMut<'_, f64>,
     a: MatRef<'_, f64>,
@@ -955,91 +303,101 @@ fn trmm_lower_right_add_into_impl(
     if m == 0 || h == 0 {
         return Ok(());
     }
-
-    for j0 in (0..h).step_by(TRMM_NB) {
-        let kb = (h - j0).min(TRMM_NB);
-        let j1 = j0 + kb;
-        let l_jj = l.submatrix(j0, j0, kb, kb)?;
-        for r0 in (0..m).step_by(TRMM_PANEL_SPAN) {
-            let rb = (m - r0).min(TRMM_PANEL_SPAN);
-            let a_j = a.submatrix(r0, j0, rb, kb)?;
-            let mut out_chunk = out.reborrow_mut().submatrix_mut(r0, j0, rb, kb)?;
-            trmm_lower_right_unblocked_acc(true, out_chunk.reborrow_mut(), a_j, l_jj);
-            if j1 < h {
-                let a_right = a.submatrix(r0, j1, rb, h - j1)?;
-                let l_below = l.submatrix(j1, j0, h - j1, kb)?;
-                gemm_frame_auto_layout(
-                    1.0,
-                    out_chunk,
-                    1.0,
-                    a_right,
-                    l_below,
-                    par,
-                    frame.reborrow(),
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Accumulate $L_{2,21} \leftarrow L_{2,21} + A \cdot L_{2,11}$ inside `l2` (`n × n`), where
-/// `L_{2,11}` is `l2[0..h, 0..h]` (lower triangular) and `L_{2,21}` is `l2[h..n, 0..h]`,
-/// matching [`trmm_lower_right_add_into_impl`] bit-for-bit without aliasing borrows.
-fn trmm_lower_right_add_in_place_l2(
-    l2: &mut MatMut<'_, f64>,
-    h: usize,
-    a: MatRef<'_, f64>,
-    par: Par,
-    frame: WorkspaceFrame<'_>,
-) -> Result<()> {
-    let m = a.nrows();
-    if m == 0 || h == 0 {
+    if h <= TRMM_NB {
+        trmm_lower_right_unblocked_acc(true, out, a, l);
         return Ok(());
     }
 
-    let use_row_major_tile = l2.is_row_major();
-    let panel_rows = m.min(TRMM_PANEL_SPAN);
-    let max_tile_elems = panel_rows * h.min(TRMM_NB);
-    let mut stack_tile = [0.0_f64; STACK_TILE_ELEMS];
-    let (tile_storage, mut gemm_frame) = if max_tile_elems <= STACK_TILE_ELEMS {
-        (&mut stack_tile[..max_tile_elems], frame)
-    } else {
-        frame.try_alloc::<f64>(max_tile_elems)?
-    };
+    let (h1, h2) = split_trmm_dim(h);
+    let a_left = a.subcols(0, h1)?;
+    let a_right = a.subcols(h1, h2)?;
 
-    for j0 in (0..h).step_by(TRMM_NB) {
-        let kb = (h - j0).min(TRMM_NB);
-        let j1 = j0 + kb;
-        for r0 in (0..m).step_by(TRMM_PANEL_SPAN) {
-            let rb = (m - r0).min(TRMM_PANEL_SPAN);
-            let mut tmp = tile_mat_mut(&mut tile_storage[..rb * kb], rb, kb, use_row_major_tile)?;
-            {
-                let l2_ref = l2.as_ref();
-                let dst_prev = l2_ref.submatrix(h + r0, j0, rb, kb)?;
-                tmp.copy_from(dst_prev)?;
-                let a_j = a.submatrix(r0, j0, rb, kb)?;
-                let l_jj = l2_ref.submatrix(j0, j0, kb, kb)?;
-                trmm_lower_right_unblocked_acc(true, tmp.reborrow_mut(), a_j, l_jj);
-                if j1 < h {
-                    let a_right = a.submatrix(r0, j1, rb, h - j1)?;
-                    let l_below = l2_ref.submatrix(j1, j0, h - j1, kb)?;
-                    gemm_frame_auto_layout(
-                        1.0,
-                        tmp.reborrow_mut(),
-                        1.0,
-                        a_right,
-                        l_below,
-                        par,
-                        gemm_frame.reborrow(),
-                    )?;
+    // 1. Left columns diagonal contribution: D_1 <- D_1 + A_1 * L_11.
+    trmm_lower_right_add_into_impl(
+        out.reborrow_mut().subcols_mut(0, h1)?,
+        a_left,
+        l.submatrix(0, 0, h1, h1)?,
+        par,
+        frame.reborrow(),
+    )?;
+
+    // 2. Left columns rectangular BLIS GEMM: D_1 <- D_1 + A_2 * L_21.
+    gemm_frame_auto_layout(
+        1.0,
+        out.reborrow_mut().subcols_mut(0, h1)?,
+        1.0,
+        a_right,
+        l.submatrix(h1, 0, h2, h1)?,
+        par,
+        frame.reborrow(),
+    )?;
+
+    // 3. Right columns recursive contribution: D_2 <- D_2 + A_2 * L_22.
+    trmm_lower_right_add_into_impl(
+        out.subcols_mut(h1, h2)?,
+        a_right,
+        l.submatrix(h1, h1, h2, h2)?,
+        par,
+        frame,
+    )
+}
+
+/// Recursive `2 × 2` in-place accumulate `l2[row_off..row_off+m, col_off..col_off+h] += a * L`
+/// where `L` is `l2[col_off..col_off+h, col_off..col_off+h]` (`row_off >= col_off + h`), strictly
+/// ignoring the strict upper triangle of `L` and matching [`trmm_lower_right_add_into_impl`] `0`-ULP.
+fn trmm_lower_right_add_in_place_l2(
+    l2: &mut MatMut<'_, f64>,
+    row_off: usize,
+    col_off: usize,
+    a: MatRef<'_, f64>,
+    par: Par,
+    mut frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (m, h) = a.shape();
+    if m == 0 || h == 0 {
+        return Ok(());
+    }
+    if h <= TRMM_NB {
+        let mut l_diag_buf = [0.0_f64; TRMM_NB * TRMM_NB];
+        {
+            let l2_ref = l2.as_ref();
+            for c in 0..h {
+                for r in c..h {
+                    l_diag_buf[c * h + r] = l2_ref[(col_off + r, col_off + c)];
                 }
             }
-            let mut dst = l2.reborrow_mut().submatrix_mut(h + r0, j0, rb, kb)?;
-            dst.copy_from(tmp.as_ref())?;
         }
+        let l_diag_ref = MatRef::from_col_major_slice(&l_diag_buf[..h * h], h, h)?;
+        let dst = l2.reborrow_mut().submatrix_mut(row_off, col_off, m, h)?;
+        trmm_lower_right_unblocked_acc(true, dst, a, l_diag_ref);
+        return Ok(());
     }
-    Ok(())
+
+    let (h1, h2) = split_trmm_dim(h);
+    let a_left = a.subcols(0, h1)?;
+    let a_right = a.subcols(h1, h2)?;
+
+    // 1. Left columns diagonal contribution: D_1 <- D_1 + A_1 * L_11.
+    trmm_lower_right_add_in_place_l2(l2, row_off, col_off, a_left, par, frame.reborrow())?;
+
+    // 2. Left columns rectangular BLIS GEMM: D_1 <- D_1 + A_2 * L_21 (L_21 is strictly lower!).
+    let elems = h2 * h1;
+    let mut stack_buf = [0.0_f64; STACK_STAGE_ELEMS];
+    let (stage_slice, sub_frame) = if elems <= STACK_STAGE_ELEMS {
+        (&mut stack_buf[..elems], frame.reborrow())
+    } else {
+        frame.reborrow().try_alloc::<f64>(elems)?
+    };
+    copy_to_col_major_slice(
+        stage_slice,
+        l2.as_ref().submatrix(col_off + h1, col_off, h2, h1)?,
+    );
+    let l21_ref = MatRef::from_col_major_slice(stage_slice, h2, h1)?;
+    let dst_left = l2.reborrow_mut().submatrix_mut(row_off, col_off, m, h1)?;
+    gemm_frame_auto_layout(1.0, dst_left, 1.0, a_right, l21_ref, par, sub_frame)?;
+
+    // 3. Right columns recursive contribution: D_2 <- D_2 + A_2 * L_22.
+    trmm_lower_right_add_in_place_l2(l2, row_off, col_off + h1, a_right, par, frame)
 }
 
 /// Recursive `2 × 2` blocked out-of-place lower × lower product $C \leftarrow L_1 L_2$
@@ -1060,10 +418,9 @@ fn trmm_lower_lower_into_impl(
         return Ok(());
     }
 
-    let h = (n.div_ceil(TRMM_NB) / 2) * TRMM_NB;
-    let bot = n - h;
+    let (h, bot) = split_trmm_dim(n);
 
-    // 1. Bottom-right lower × lower: C_22 <- L1_22 * L2_22
+    // 1. Bottom-right lower × lower: C_22 <- L1_22 * L2_22.
     trmm_lower_lower_into_impl(
         out.reborrow_mut().submatrix_mut(h, h, bot, bot)?,
         l1.submatrix(h, h, bot, bot)?,
@@ -1072,10 +429,10 @@ fn trmm_lower_lower_into_impl(
         frame.reborrow(),
     )?;
 
-    // 2. Strict upper quadrant: C_12 <- 0
+    // 2. Strict upper quadrant: C_12 <- 0.
     out.reborrow_mut().submatrix_mut(0, h, h, bot)?.fill(0.0);
 
-    // 3. Bottom-left rectangular quadrant: C_21 <- L1_22 * L2_21 + L1_21 * L2_11
+    // 3. Bottom-left rectangular quadrant: C_21 <- L1_22 * L2_21 + L1_21 * L2_11.
     trmm_lower_left_into_impl(
         out.reborrow_mut().submatrix_mut(h, 0, bot, h)?,
         l1.submatrix(h, h, bot, bot)?,
@@ -1091,7 +448,7 @@ fn trmm_lower_lower_into_impl(
         frame.reborrow(),
     )?;
 
-    // 4. Top-left lower × lower: C_11 <- L1_11 * L2_11
+    // 4. Top-left lower × lower: C_11 <- L1_11 * L2_11.
     trmm_lower_lower_into_impl(
         out.submatrix_mut(0, 0, h, h)?,
         l1.submatrix(0, 0, h, h)?,
@@ -1119,8 +476,7 @@ fn trmm_lower_lower_in_place_impl(
         return Ok(());
     }
 
-    let h = (n.div_ceil(TRMM_NB) / 2) * TRMM_NB;
-    let bot = n - h;
+    let (h, bot) = split_trmm_dim(n);
 
     // 1. Bottom-right lower × lower: L2_22 <- L1_22 * L2_22 (leaves L2_21 and L2_11 untouched).
     trmm_lower_lower_in_place_impl(
@@ -1133,20 +489,32 @@ fn trmm_lower_lower_in_place_impl(
     // 2. Strict upper quadrant: L2_12 <- 0 without reading prior entries.
     l2.reborrow_mut().submatrix_mut(0, h, h, bot)?.fill(0.0);
 
-    // 3. Bottom-left quadrant: L2_21 <- L1_22 * L2_21 + L1_21 * L2_11 (leaves L2_11 untouched).
+    // 3. Bottom-left quadrant: L2_21 <- L1_22 * L2_21 + L1_21 * L2_11.
     trmm_lower_left_in_place_impl(
         l1.submatrix(h, h, bot, bot)?,
         l2.reborrow_mut().submatrix_mut(h, 0, bot, h)?,
         par,
         frame.reborrow(),
     )?;
-    trmm_lower_right_add_in_place_l2(
-        &mut l2,
-        h,
-        l1.submatrix(h, 0, bot, h)?,
-        par,
-        frame.reborrow(),
-    )?;
+    if l2.is_row_major() {
+        let (l2_top, l2_bot) = l2.reborrow_mut().split_at_row_mut(h)?;
+        trmm_lower_right_add_into_impl(
+            l2_bot.subcols_mut(0, h)?,
+            l1.submatrix(h, 0, bot, h)?,
+            l2_top.as_ref().subcols(0, h)?,
+            par,
+            frame.reborrow(),
+        )?;
+    } else {
+        trmm_lower_right_add_in_place_l2(
+            &mut l2,
+            h,
+            0,
+            l1.submatrix(h, 0, bot, h)?,
+            par,
+            frame.reborrow(),
+        )?;
+    }
 
     // 4. Top-left lower × lower: L2_11 <- L1_11 * L2_11.
     trmm_lower_lower_in_place_impl(
@@ -1268,8 +636,8 @@ pub fn trmm_lower_left_into<'exec>(
     )?;
     check_factor_size(l)?;
     check_factor_size(z)?;
-    let ordinary_l = check_ordinary_lower("l", l)?;
-    let ordinary_z = check_ordinary_dense("z", z)?;
+    let ordinary_l = ordinary_matrix("l", l, true)?;
+    let ordinary_z = ordinary_matrix("z", z, false)?;
     if out.is_empty() {
         return Ok(());
     }
@@ -1307,8 +675,8 @@ pub fn trmm_lower_left_in_place<'exec>(
     check_dim("trmm_lower_left z.nrows vs l.ncols", m, z.nrows())?;
     check_factor_size(l)?;
     check_factor_size(z.as_ref())?;
-    let ordinary_l = check_ordinary_lower("l", l)?;
-    let ordinary_z = check_ordinary_dense("z", z.as_ref())?;
+    let ordinary_l = ordinary_matrix("l", l, true)?;
+    let ordinary_z = ordinary_matrix("z", z.as_ref(), false)?;
     if z.is_empty() {
         return Ok(());
     }
@@ -1353,8 +721,8 @@ pub fn trmm_lower_t_right_into<'exec>(
     check_dim("trmm_lower_t_right out.ncols vs l.ncols", n, out.ncols())?;
     check_factor_size(z)?;
     check_factor_size(l)?;
-    let ordinary_z = check_ordinary_dense("z", z)?;
-    let ordinary_l = check_ordinary_lower("l", l)?;
+    let ordinary_z = ordinary_matrix("z", z, false)?;
+    let ordinary_l = ordinary_matrix("l", l, true)?;
     if out.is_empty() {
         return Ok(());
     }
@@ -1408,8 +776,8 @@ pub fn trmm_lower_t_right_in_place<'exec>(
     check_dim("trmm_lower_t_right z.ncols vs l.nrows", n, z.ncols())?;
     check_factor_size(l)?;
     check_factor_size(z.as_ref())?;
-    let ordinary_l = check_ordinary_lower("l", l)?;
-    let ordinary_z = check_ordinary_dense("z", z.as_ref())?;
+    let ordinary_l = ordinary_matrix("l", l, true)?;
+    let ordinary_z = ordinary_matrix("z", z.as_ref(), false)?;
     if z.is_empty() {
         return Ok(());
     }
@@ -1473,11 +841,11 @@ pub fn trmm_lower_lower_into<'exec>(
     )?;
     check_factor_size(l1)?;
     check_factor_size(l2)?;
-    let ordinary_l1 = check_ordinary_lower("l1", l1)?;
+    let ordinary_l1 = ordinary_matrix("l1", l1, true)?;
     let ordinary_l2 = if same_view(l1, l2) {
         ordinary_l1
     } else {
-        check_ordinary_lower("l2", l2)?
+        ordinary_matrix("l2", l2, true)?
     };
     if n == 0 {
         return Ok(());
@@ -1519,8 +887,8 @@ pub fn trmm_lower_lower_in_place<'exec>(
     )?;
     check_factor_size(l1)?;
     check_factor_size(l2.as_ref())?;
-    let ordinary_l1 = check_ordinary_lower("l1", l1)?;
-    let ordinary_l2 = check_ordinary_lower("l2", l2.as_ref())?;
+    let ordinary_l1 = ordinary_matrix("l1", l1, true)?;
+    let ordinary_l2 = ordinary_matrix("l2", l2.as_ref(), true)?;
     if n == 0 {
         return Ok(());
     }
@@ -1687,7 +1055,7 @@ mod tests {
         let sizes: &[usize] = if cfg!(miri) {
             &[1, 2, 16, 17, 35]
         } else {
-            &[1, 2, 7, 16, 17, 32, 33, 64, 71]
+            &[1, 2, 7, 16, 17, 32, 33, 64, 71, 127, 128, 129]
         };
         let poisons = [
             f64::NAN,
@@ -2043,10 +1411,10 @@ mod tests {
             assert_mat_bits_eq(got_left.as_ref(), got_left_par.as_ref());
             assert_mat_bits_eq(got_left.as_ref(), ip_left_cm.as_ref());
             assert_mat_bits_eq(got_left.as_ref(), ip_left_rm.as_ref());
-            if s <= crate::simd::PRODUCT_DEPTH {
+            if s <= TRMM_NB {
                 assert_mat_bits_eq(got_left.as_ref(), oracle_left.as_ref());
             } else {
-                assert_mat_close(got_left.as_ref(), oracle_left.as_ref(), 1e-12);
+                assert_mat_close(got_left.as_ref(), oracle_left.as_ref(), 1e-13);
             }
 
             // 2. Right transposed lower: Z (other × s) * L^T (s × s)
@@ -2094,10 +1462,10 @@ mod tests {
             assert_mat_bits_eq(got_right.as_ref(), got_right_rm.as_ref());
             assert_mat_bits_eq(got_right.as_ref(), ip_right_cm.as_ref());
             assert_mat_bits_eq(got_right.as_ref(), ip_right_rm.as_ref());
-            if s <= crate::simd::PRODUCT_DEPTH {
+            if s <= TRMM_NB {
                 assert_mat_bits_eq(got_right.as_ref(), oracle_right.as_ref());
             } else {
-                assert_mat_close(got_right.as_ref(), oracle_right.as_ref(), 1e-12);
+                assert_mat_close(got_right.as_ref(), oracle_right.as_ref(), 1e-13);
             }
 
             // 3. Lower × lower: L1 (s × s) * L2 (s × s)
@@ -2142,7 +1510,7 @@ mod tests {
             if s <= TRMM_NB {
                 assert_mat_bits_eq(got_ll.as_ref(), oracle_ll.as_ref());
             } else {
-                assert_mat_close(got_ll.as_ref(), oracle_ll.as_ref(), 1e-12);
+                assert_mat_close(got_ll.as_ref(), oracle_ll.as_ref(), 1e-13);
                 for j in 0..s {
                     for i in 0..j {
                         assert_eq!(got_ll[(i, j)].to_bits(), 0);
@@ -2195,6 +1563,9 @@ mod tests {
                 (33, 33),
                 (64, 64),
                 (79, 79),
+                (127, 127),
+                (128, 128),
+                (129, 129),
                 (37, 69),
                 (69, 37),
             ]
@@ -2411,7 +1782,6 @@ mod tests {
 
         // 1. Dimension mismatches leave destination untouched.
         for res in [
-            // Non-square L
             trmm_lower_left_into(
                 out_2x3.as_mut(),
                 rect_2x3.as_ref(),
@@ -2420,7 +1790,6 @@ mod tests {
                 &mut ws,
             ),
             trmm_lower_left_in_place(rect_2x3.as_ref(), out_2x3.as_mut(), Par::Seq, &mut ws),
-            // Inner mismatch
             trmm_lower_left_into(
                 out_2x3.as_mut(),
                 l3.as_ref(),
@@ -2429,7 +1798,6 @@ mod tests {
                 &mut ws,
             ),
             trmm_lower_left_in_place(l3.as_ref(), out_2x3.as_mut(), Par::Seq, &mut ws),
-            // Output row/col mismatch
             trmm_lower_left_into(
                 out_2x2.as_mut(),
                 l2.as_ref(),
@@ -2444,7 +1812,6 @@ mod tests {
                 Par::Seq,
                 &mut ws,
             ),
-            // Right transposed mismatches
             trmm_lower_t_right_into(
                 out_2x3.as_mut(),
                 rect_2x3.as_ref(),
@@ -2474,7 +1841,6 @@ mod tests {
                 &mut ws,
             ),
             trmm_lower_t_right_in_place(l2.as_ref(), out_2x3.as_mut(), Par::Seq, &mut ws),
-            // Lower × lower mismatches
             trmm_lower_lower_into(
                 out_2x2.as_mut(),
                 rect_2x3.as_ref(),
@@ -2521,7 +1887,6 @@ mod tests {
         // 2. Non-finite lower triangle or Z entries report canonical column-major index in both
         //    column-major and row-major storage without mutating destination!
         let mut l_bad_cm = make_lower(3, f64::NAN, 5);
-        // Entry (2, 1) is in the lower triangle; canonical col-major index = 1 * 3 + 2 = 5.
         l_bad_cm[(2, 1)] = f64::NEG_INFINITY;
         let l_bad_rm = l_bad_cm.to_row_major();
         let mut z_3x2 = make_dense(3, 2, 6);
@@ -2548,7 +1913,6 @@ mod tests {
             assert_mat_bits_eq(z_3x2.as_ref(), z_3x2_saved.as_ref());
         }
 
-        // Non-finite entry in Z for right-transposed TRMM: Z is 2 × 3, put NaN at (0, 2) -> index = 2 * 2 + 0 = 4.
         let mut z_2x3_bad_cm = make_dense(2, 3, 7);
         z_2x3_bad_cm[(0, 2)] = f64::NAN;
         let mut z_2x3_bad_rm = z_2x3_bad_cm.to_row_major();
@@ -2572,7 +1936,6 @@ mod tests {
         );
         assert_mat_bits_eq(z_2x3_bad_rm.as_ref(), z_2x3_bad_saved.as_ref());
 
-        // Non-finite entry on diagonal of L2 in lower × lower: (1, 1) in 3 × 3 -> index = 1 * 3 + 1 = 4.
         let mut l2_bad = make_lower(3, f64::NAN, 8);
         l2_bad[(1, 1)] = f64::INFINITY;
         let l2_bad_saved = l2_bad.clone();

@@ -28,7 +28,7 @@ use linearspan_blas::{
     trsv_unit_lower_in_place, trsv_upper_in_place, trsv_upper_t_in_place, vec_add_in_place,
     vec_add_into, vec_sub_in_place, vec_sub_into, weighted_dot, xpby,
 };
-use linearspan_core::{Mat, MatMut, Par, Workspace};
+use linearspan_core::{Execution, Mat, MatMut, Par, Workspace};
 
 struct CountingAllocator;
 
@@ -834,6 +834,147 @@ fn main() {
         let (before, after, identical) = check_parallel_batch(n, repeats).unwrap();
         assert_eq!(before, after, "warmed parallel batch allocated");
         assert!(identical, "batch output differs from sequential bits");
+    }
+
+    // 9. Multi-level recursive TRSM (> 4 * TRSM_NB, N-1 / N+1 odd sizes, and tall rectangular
+    //    right-side solves) and recursive TRMM perform strictly 0 allocations after warm-up and
+    //    maintain 0-ULP 1T == 4T determinism.
+    {
+        let (n_rec, nrhs_rec, tall_rows) = if cfg!(miri) {
+            (35, 19, 37)
+        } else {
+            (129, 67, 257)
+        };
+        let l_rec = Mat::from_fn(n_rec, n_rec, |i, j| {
+            if i < j {
+                f64::NAN
+            } else if i == j {
+                3.5 + (i % 5) as f64 * 0.25
+            } else {
+                (((i * 7 + j * 11) % 13) as f64 - 6.0) * 0.01
+            }
+        });
+        let u_rec = Mat::from_fn(n_rec, n_rec, |i, j| {
+            if i > j {
+                f64::NEG_INFINITY
+            } else {
+                l_rec[(j, i)]
+            }
+        });
+        let b_left_orig = Mat::from_fn(n_rec, nrhs_rec, |i, j| {
+            (((i * 5 + j * 3) % 17) as f64 - 8.0) * 0.1
+        });
+        let b_right_orig = Mat::from_fn(tall_rows, n_rec, |i, j| {
+            (((i * 3 + j * 7) % 19) as f64 - 9.0) * 0.1
+        });
+        let mut b_left_work = b_left_orig.clone();
+        let mut b_right_work = b_right_orig.clone();
+        let mut trmm_out = Mat::<f64>::zeros(n_rec, nrhs_rec);
+        let mut rec_ws = Workspace::new();
+
+        let run_rec = |trmm_out: &mut Mat<f64>,
+                       b_left_work: &mut Mat<f64>,
+                       b_right_work: &mut Mat<f64>,
+                       par: Execution<'_>,
+                       ws: &mut Workspace| {
+            trmm_lower_left_into(
+                trmm_out.as_mut(),
+                l_rec.as_ref(),
+                b_left_orig.as_ref(),
+                par,
+                ws,
+            )
+            .unwrap();
+            b_left_work
+                .as_mut()
+                .copy_from(b_left_orig.as_ref())
+                .unwrap();
+            trsm_lower_left_in_place(l_rec.as_ref(), b_left_work.as_mut(), par, ws).unwrap();
+            trsm_upper_left_in_place(u_rec.as_ref(), b_left_work.as_mut(), par, ws).unwrap();
+            b_right_work
+                .as_mut()
+                .copy_from(b_right_orig.as_ref())
+                .unwrap();
+            trsm_lower_t_right_in_place(l_rec.as_ref(), b_right_work.as_mut(), par, ws).unwrap();
+            trsm_upper_right_in_place(u_rec.as_ref(), b_right_work.as_mut(), par, ws).unwrap();
+        };
+
+        run_rec(
+            &mut trmm_out,
+            &mut b_left_work,
+            &mut b_right_work,
+            Par::Seq.into(),
+            &mut rec_ws,
+        );
+        let expected_left = b_left_work.clone();
+        let expected_right = b_right_work.clone();
+        let expected_trmm = trmm_out.clone();
+        let warm_cap = rec_ws.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            run_rec(
+                &mut trmm_out,
+                &mut b_left_work,
+                &mut b_right_work,
+                Par::Seq.into(),
+                &mut rec_ws,
+            );
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "warmed multi-level recursive TRSM/TRMM allocated"
+        );
+        assert_eq!(rec_ws.capacity_bytes(), warm_cap);
+
+        #[cfg(feature = "rayon")]
+        Par::Threads(4).with_batch(|batch| {
+            let mut par_ws = Workspace::new();
+            run_rec(
+                &mut trmm_out,
+                &mut b_left_work,
+                &mut b_right_work,
+                batch,
+                &mut par_ws,
+            );
+            let par_cap = par_ws.capacity_bytes();
+            let before_par = snapshot();
+            for _ in 0..3 {
+                run_rec(
+                    &mut trmm_out,
+                    &mut b_left_work,
+                    &mut b_right_work,
+                    batch,
+                    &mut par_ws,
+                );
+            }
+            assert_eq!(
+                snapshot(),
+                before_par,
+                "warmed 4T recursive TRSM/TRMM allocated"
+            );
+            assert_eq!(par_ws.capacity_bytes(), par_cap);
+            for j in 0..nrhs_rec {
+                for i in 0..n_rec {
+                    assert_eq!(
+                        b_left_work[(i, j)].to_bits(),
+                        expected_left[(i, j)].to_bits()
+                    );
+                    assert_eq!(trmm_out[(i, j)].to_bits(), expected_trmm[(i, j)].to_bits());
+                }
+            }
+            for j in 0..n_rec {
+                for i in 0..tall_rows {
+                    assert_eq!(
+                        b_right_work[(i, j)].to_bits(),
+                        expected_right[(i, j)].to_bits()
+                    );
+                }
+            }
+        });
+        #[cfg(not(feature = "rayon"))]
+        let _ = (&expected_left, &expected_right, &expected_trmm);
     }
 }
 
