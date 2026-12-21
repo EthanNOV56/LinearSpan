@@ -692,6 +692,32 @@ def extended_scipy():
         logdet=relative(ld[0], np.linalg.slogdet(full_hp)[1]),
     )
 
+    # 5. 3-phase SparseCholesky, multi-RHS solve_mat_into, and Takahashi SelInv (grid+arrow+disconn).
+    n, k_rhs = 36, 11
+    a_sp = read(n, n)
+    rhs_sp = read(n, k_rhs)
+    sol_mat = read(n, k_rhs)
+    sol_mat_in = read(n, k_rhs)
+    sel_dense = read(n, n)
+    sel_mask = read(n, n)
+    inv_diag = read(n)
+    b_dense = read(n, n)
+    meta = read(2)
+    cf = la.cho_factor(a_sp, lower=True)
+    sol_sp_ref = la.cho_solve(cf, rhs_sp)
+    inv_sp_ref = la.cho_solve(cf, np.eye(n))
+    ld_sp_ref = float(np.linalg.slogdet(a_sp)[1])
+    tr_sp_ref = float(np.trace(inv_sp_ref @ b_dense))
+    yield "SparseChol 3ph+SelInv", 1e-12, dict(
+        solve_mat=relative(sol_mat, sol_sp_ref),
+        solve_mat_in=relative(sol_mat_in, sol_sp_ref),
+        logdet=relative(meta[0], ld_sp_ref),
+        selinv=relative(sel_dense, inv_sp_ref * sel_mask),
+        inv_diag=relative(inv_diag, np.diag(inv_sp_ref)),
+        trace_ainv_b=relative(meta[1], tr_sp_ref),
+        bit_sym=float(not np.array_equal(sel_dense.view("u8"), sel_dense.T.view("u8"))),
+    )
+
 
 def exact_solve(a, b):
     """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""

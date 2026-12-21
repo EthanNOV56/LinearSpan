@@ -159,10 +159,11 @@ pub use linearspan_dense::{
 
 #[cfg(feature = "sparse")]
 pub use linearspan_sparse::{
-    AmdOrder, BandedCholesky, CscMat, CscView, CsrMat, CsrView, SparseCholesky, amd_order,
-    amd_order_csc, amd_order_csc_with_dense_factor, amd_order_with_dense_factor,
-    banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace, pcg_op_workspace_bytes,
-    pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into, solve_spd_cg_op_into,
-    solve_spd_cg_op_unpreconditioned_into, spmm_csr_into, spmm_csr_view_into, spmv_csc,
+    AmdOrder, BandedCholesky, CscMat, CscView, CsrMat, CsrView, SparseCholesky, SparseSelInv,
+    SymbolicSparseCholesky, amd_order, amd_order_csc, amd_order_csc_with_dense_factor,
+    amd_order_with_dense_factor, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
+    pcg_op_workspace_bytes, pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into,
+    solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into, sparse_spd_trace_ainv_b,
+    sparse_spd_trace_ainv_b_with_workspace, spmm_csr_into, spmm_csr_view_into, spmv_csc,
     spmv_csc_into, spmv_csr, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into, strict_lnz_for_order,
 };

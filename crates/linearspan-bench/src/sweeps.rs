@@ -28,7 +28,7 @@ use crate::data::{
     ls_to_faer,
 };
 use crate::grid_reference as grid;
-use crate::timing::{Timing, measure, pair};
+use crate::timing::{Timing, pair};
 use crate::timing_checks;
 
 const SWEEP_HEADER: &str = concat!(
@@ -107,26 +107,6 @@ impl SweepReporter {
             fmt_time(other.min_ns),
             rate(other),
             other.median_ns / ls.median_ns,
-            if notes.is_empty() { baseline } else { notes },
-        );
-    }
-
-    fn baseline_only(self, sweep: &str, label: &str, other: &Timing, baseline: &str, notes: &str) {
-        if self.tsv {
-            let suite = if self.smoke { "sweeps-smoke" } else { "sweeps" };
-            println!(
-                "{suite}\t{sweep}\t{label}\t\t\t\t{}\t{}\t\t\t{baseline}\tpass\t{notes}",
-                other.median_ns, other.min_ns
-            );
-            return;
-        }
-        println!(
-            "{:<48} | {:>35} | {:>10} ({:>10}) {:>11} |       - | {}",
-            label,
-            "-",
-            fmt_time(other.median_ns),
-            fmt_time(other.min_ns),
-            "-",
             if notes.is_empty() { baseline } else { notes },
         );
     }
@@ -822,32 +802,59 @@ fn sweep_3d_poisson_sparse(rep: SweepReporter) -> Result<(), String> {
             notes: &nnz_note,
         });
 
+        let mut chol_refac = chol.clone();
+        let mut ws_chol = Workspace::with_capacity_bytes(
+            chol_refac
+                .refactor_workspace_bytes()
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         let mut l_vals = vec![0.0_f64; faer_nnz];
         let mut mem = MemBuffer::new(
             sym_f.factorize_numeric_llt_scratch::<f64>(faer::Par::Seq, Default::default()),
         );
-        let t_f_num = measure(1, samples, 1, || {
-            let llt = sym_f
-                .factorize_numeric_llt(
-                    &mut l_vals,
-                    csc_f.as_ref(),
-                    Side::Lower,
-                    Default::default(),
-                    faer::Par::Seq,
-                    MemStack::new(&mut mem),
-                    Default::default(),
-                )
-                .map_err(|e| format!("{e:?}"))?;
-            black_box(&llt);
-            Ok(())
-        })?;
-        rep.baseline_only(
-            "poisson3d",
-            &format!("3D Poisson n={side} (N={n}) [3b/6 numeric-only]"),
-            &t_f_num,
-            "faer 0.23.2",
-            &nnz_note,
-        );
+        let (t_ls_num, t_f_num) = pair(
+            1,
+            samples,
+            1,
+            || {
+                chol_refac
+                    .refactor_into(a, &mut ws_chol)
+                    .map_err(|e| e.to_string())?;
+                black_box(&chol_refac);
+                Ok(())
+            },
+            || {
+                let llt = sym_f
+                    .factorize_numeric_llt(
+                        &mut l_vals,
+                        csc_f.as_ref(),
+                        Side::Lower,
+                        Default::default(),
+                        faer::Par::Seq,
+                        MemStack::new(&mut mem),
+                        Default::default(),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                black_box(&llt);
+                Ok(())
+            },
+        )?;
+        grid::check_residual(
+            a,
+            b1,
+            &chol_refac.solve(b1).map_err(|e| e.to_string())?,
+            1e-12,
+        )?;
+        rep.row(SweepRow {
+            sweep: "poisson3d",
+            label: &format!("3D Poisson n={side} (N={n}) [3b/6 numeric-only]"),
+            ls: &t_ls_num,
+            other: &t_f_num,
+            flops: None,
+            baseline: "faer 0.23.2",
+            notes: &nnz_note,
+        });
 
         // Stage 4: solve(1)
         let mut x1 = vec![0.0_f64; n];
@@ -893,8 +900,14 @@ fn sweep_3d_poisson_sparse(rep: SweepReporter) -> Result<(), String> {
                     .to_vec()
             })
             .collect();
+        let b16_ls = Mat::from_fn(n, k_rhs, |i, j| rhs_cols[j][i]);
         let bf16 = faer::Mat::from_fn(n, k_rhs, |i, j| rhs_cols[j][i]);
-        let mut x16_ls: Vec<Vec<f64>> = vec![vec![0.0_f64; n]; k_rhs];
+        let mut x16_ls = Mat::zeros(n, k_rhs);
+        let mut ws_solve16 = Workspace::with_capacity_bytes(
+            chol.solve_mat_workspace_bytes(k_rhs)
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         let mut xf16 = bf16.clone();
         let inner_s16 = if side == 10 { 4 } else { 1 };
         let (t_ls, t_f) = pair(
@@ -902,10 +915,8 @@ fn sweep_3d_poisson_sparse(rep: SweepReporter) -> Result<(), String> {
             samples,
             inner_s16,
             || {
-                for (rhs, dst) in rhs_cols.iter().zip(x16_ls.iter_mut()) {
-                    chol.solve_into(rhs, dst, &mut work)
-                        .map_err(|e| e.to_string())?;
-                }
+                chol.solve_mat_into(b16_ls.as_ref(), x16_ls.as_mut(), &mut ws_solve16)
+                    .map_err(|e| e.to_string())?;
                 black_box(&x16_ls);
                 Ok(())
             },
@@ -916,8 +927,9 @@ fn sweep_3d_poisson_sparse(rep: SweepReporter) -> Result<(), String> {
                 Ok(())
             },
         )?;
-        for (k, (rhs, sol)) in rhs_cols.iter().zip(x16_ls.iter()).enumerate() {
-            grid::check_residual(a, rhs, sol, 1e-12)?;
+        for (k, rhs) in rhs_cols.iter().enumerate() {
+            let sol_ls: Vec<f64> = (0..n).map(|i| x16_ls[(i, k)]).collect();
+            grid::check_residual(a, rhs, &sol_ls, 1e-12)?;
             let col_f: Vec<f64> = (0..n).map(|i| xf16[(i, k)]).collect();
             grid::check_residual(a, rhs, &col_f, 1e-12)?;
         }

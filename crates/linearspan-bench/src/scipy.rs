@@ -7,13 +7,14 @@ use linearspan::dense::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
 };
 use linearspan::{
-    BandedCholesky, Cholesky, Col, ColPivQr, Complex64, EquilibratedCholesky, EquilibratedLu,
-    GenSymEig, GivensQrState, LowRankPlusDiag, Lu, Mat, MatRef, Par, RealSchur, SparseCholesky,
-    SymEig, ThinSvd, UnpivotedQr, WeightedMgsBasis, Workspace, banded_spd_trace_ainv_b, blas,
-    cholesky_packed_lower_in_place, durbin_toeplitz_into, packed_lower_len, real_eigenvalues,
-    solve_spd_cg_into, solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into,
-    solve_symmetric_toeplitz, solve_symmetric_toeplitz_into, spmv_csc_into,
-    trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+    BandedCholesky, Cholesky, Col, ColPivQr, Complex64, CscMat, EquilibratedCholesky,
+    EquilibratedLu, GenSymEig, GivensQrState, LowRankPlusDiag, Lu, Mat, MatRef, Par, RealSchur,
+    SparseCholesky, SymEig, SymbolicSparseCholesky, ThinSvd, UnpivotedQr, WeightedMgsBasis,
+    Workspace, banded_spd_trace_ainv_b, blas, cholesky_packed_lower_in_place, durbin_toeplitz_into,
+    packed_lower_len, real_eigenvalues, solve_spd_cg_into, solve_spd_cg_op_into,
+    solve_spd_cg_op_unpreconditioned_into, solve_symmetric_toeplitz, solve_symmetric_toeplitz_into,
+    sparse_spd_trace_ainv_b_with_workspace, spmv_csc_into, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place,
 };
 
 use crate::data::{
@@ -918,6 +919,101 @@ impl Fixtures {
             self.vector(rhs.as_slice());
             self.vector(&x_ref);
             self.vector(&[chol.log_det()]);
+        }
+
+        // 5. 3-phase SparseCholesky, blocked multi-RHS solve_mat_into, and Takahashi SelInv
+        //    on a composite 36x36 graph (5x5 2D grid + 8-node arrowhead + 3-node disconnected block).
+        {
+            let n = 36_usize;
+            let build_composite =
+                |diag_shift: f64, edge_scale: f64| -> Result<CscMat, linearspan::Error> {
+                    let mut t = Vec::new();
+                    // Component 1: 5x5 2D grid (0..25)
+                    for y in 0..5_usize {
+                        for x in 0..5_usize {
+                            let u = y * 5 + x;
+                            t.push((u, u, 4.3 + diag_shift + 0.02 * (u as f64)));
+                            if x + 1 < 5 {
+                                t.push((u + 1, u, -0.95 * edge_scale));
+                                t.push((u, u + 1, -0.95 * edge_scale));
+                            }
+                            if y + 1 < 5 {
+                                t.push((u + 5, u, -0.9 * edge_scale));
+                                t.push((u, u + 5, -0.9 * edge_scale));
+                            }
+                        }
+                    }
+                    // Component 2: 8-node arrowhead (hub at 25, leaves 26..33)
+                    t.push((25, 25, 12.0 + diag_shift));
+                    for leaf in 26..33_usize {
+                        let w = -0.45 * edge_scale * (1.0 + 0.05 * ((leaf - 26) as f64));
+                        t.push((leaf, leaf, 3.2 + diag_shift + 0.03 * (leaf as f64)));
+                        t.push((leaf, 25, w));
+                        t.push((25, leaf, w));
+                    }
+                    // Component 3: Disconnected 3x3 dense SPD block (33..36)
+                    for j in 33..36_usize {
+                        t.push((j, j, 5.0 + diag_shift));
+                        for i in (j + 1)..36_usize {
+                            t.push((i, j, 0.6 * edge_scale));
+                            t.push((j, i, 0.6 * edge_scale));
+                        }
+                    }
+                    CscMat::from_triplets(n, n, &t)
+                };
+
+            let a_init = build_composite(0.0, 1.0)?;
+            let a_refac = build_composite(0.25, 0.92)?;
+            let sym = SymbolicSparseCholesky::analyze(a_init.as_view())?;
+            let mut chol = SparseCholesky::factor_with_symbolic(&sym, a_init.as_view(), &mut ws)?;
+            chol.refactor_into(a_refac.as_view(), &mut ws)?;
+
+            let k_rhs = 11_usize;
+            let rhs = gen_dense(n, k_rhs, 1941);
+            let sol_mat = chol.solve_mat(rhs.as_ref())?;
+            let mut sol_mat_in = Mat::zeros(n, k_rhs);
+            chol.solve_mat_into(rhs.as_ref(), sol_mat_in.as_mut(), &mut ws)?;
+
+            let mut sel = chol.selected_inverse()?;
+            chol.selected_inverse_into(&mut sel, &mut ws)?;
+            let inv_diag = chol.inverse_diag()?;
+
+            let mut b_triplets = Vec::new();
+            let mut mask = Mat::zeros(n, n);
+            for col in 0..n {
+                if let Some((rows, _)) = sel.col_entries(col) {
+                    for &row in rows {
+                        mask[(row, col)] = 1.0;
+                        if row >= col {
+                            let val = ((row * 7 + col * 13 + 5) as f64 * 0.29).sin();
+                            b_triplets.push((row, col, val));
+                            if row != col {
+                                b_triplets.push((col, row, val));
+                            }
+                        }
+                    }
+                }
+            }
+            let b_csc = CscMat::from_triplets(n, n, &b_triplets)?;
+            let tr_ab = sparse_spd_trace_ainv_b_with_workspace(&chol, b_csc.as_view(), &mut ws)?;
+
+            let a_dense_vec = a_refac.to_dense_row_major()?;
+            let a_dense = Mat::from_fn(n, n, |i, j| a_dense_vec[i * n + j]);
+            let sel_csc = sel.into_csc()?;
+            let sel_dense_vec = sel_csc.to_dense_row_major()?;
+            let sel_dense = Mat::from_fn(n, n, |i, j| sel_dense_vec[i * n + j]);
+            let b_dense_vec = b_csc.to_dense_row_major()?;
+            let b_dense = Mat::from_fn(n, n, |i, j| b_dense_vec[i * n + j]);
+
+            self.matrix(a_dense.as_ref());
+            self.matrix(rhs.as_ref());
+            self.matrix(sol_mat.as_ref());
+            self.matrix(sol_mat_in.as_ref());
+            self.matrix(sel_dense.as_ref());
+            self.matrix(mask.as_ref());
+            self.vector(&inv_diag);
+            self.matrix(b_dense.as_ref());
+            self.vector(&[chol.log_det(), tr_ab]);
         }
 
         Ok(())

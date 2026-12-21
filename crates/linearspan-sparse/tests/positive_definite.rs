@@ -5,8 +5,10 @@
 )]
 
 use linearspan_blas as _;
-use linearspan_core::{Error, Result};
-use linearspan_sparse::{BandedCholesky, CscMat, SparseCholesky};
+use linearspan_core::{Error, Mat, Result, Workspace};
+use linearspan_sparse::{
+    BandedCholesky, CscMat, SparseCholesky, SymbolicSparseCholesky, sparse_spd_trace_ainv_b,
+};
 
 fn factors(bands: &[&[f64]]) -> (Result<BandedCholesky>, Result<SparseCholesky>) {
     let n = bands[0].len();
@@ -110,4 +112,44 @@ fn tiny_positive_minor_has_exactly_zero_mixed_edge() {
     assert!((solution[p[0]] + 1.).abs() < 1e-14);
     assert_eq!(solution[p[1]], 0.);
     assert!((solution[p[2]] - 1.).abs() < 1e-14);
+
+    // 3-phase refactorization, multi-RHS solve_mat, and Takahashi SelInv on the certified factor:
+    let sym = SymbolicSparseCholesky::analyze(a.as_view()).unwrap();
+    let mut ws = Workspace::new();
+    let mut three_phase = SparseCholesky::factor_with_symbolic(&sym, a.as_view(), &mut ws).unwrap();
+    three_phase.refactor_into(a.as_view(), &mut ws).unwrap();
+    assert_eq!(three_phase.log_det().to_bits(), aligned.log_det().to_bits());
+
+    let rhs_mat = Mat::from_fn(3, 2, |i, j| if j == 0 { rhs[i] } else { 2.0 * rhs[i] });
+    let sol_mat = three_phase.solve_mat(rhs_mat.as_ref()).unwrap();
+    for i in 0..3 {
+        assert!((sol_mat[(i, 0)] - solution[i]).abs() < 1e-14);
+        assert!((sol_mat[(i, 1)] - 2.0 * solution[i]).abs() < 1e-14);
+    }
+
+    let sel = three_phase.selected_inverse().unwrap();
+    for i in 0..3 {
+        for j in 0..3 {
+            assert_eq!(
+                sel.get(i, j).unwrap().to_bits(),
+                sel.get(j, i).unwrap().to_bits()
+            );
+        }
+    }
+    // Analytic closed-form entries of A^-1 at kappa(A) ~ 10^32 (where CertifiedColumn certified L_21 = 0):
+    let inv_22 = 1.0 / (2.0 - x);
+    let inv_11 = x / (eps * eps);
+    let inv_10 = -z / (eps * eps);
+    let inv_00 = y / (eps * eps) + inv_22;
+    assert!((sel.get(p[2], p[2]).unwrap() / inv_22 - 1.0).abs() < 1e-14);
+    assert!((sel.get(p[2], p[0]).unwrap() / (-inv_22) - 1.0).abs() < 1e-14);
+    assert_eq!(sel.get(p[2], p[1]).unwrap(), 0.0);
+    assert!((sel.get(p[1], p[1]).unwrap() / inv_11 - 1.0).abs() < 1e-13);
+    assert!((sel.get(p[1], p[0]).unwrap() / inv_10 - 1.0).abs() < 1e-13);
+    assert!((sel.get(p[0], p[0]).unwrap() / inv_00 - 1.0).abs() < 1e-13);
+
+    let eye3 = CscMat::from_triplets(3, 3, &[(0, 0, 1.0), (1, 1, 1.0), (2, 2, 1.0)]).unwrap();
+    let tr_inv = sparse_spd_trace_ainv_b(&three_phase, eye3.as_view()).unwrap();
+    let want_tr_inv = inv_00 + inv_11 + inv_22;
+    assert!((tr_inv / want_tr_inv - 1.0).abs() < 1e-13);
 }

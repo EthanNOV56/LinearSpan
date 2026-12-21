@@ -37,7 +37,7 @@ use crate::csc::CscView;
 pub(crate) const NONE: usize = usize::MAX;
 
 /// Default SuiteSparse `AMD_DENSE` multiplier ($\alpha = 10.0$).
-const DEFAULT_AMD_DENSE_FACTOR: f64 = 10.0;
+pub(crate) const DEFAULT_AMD_DENSE_FACTOR: f64 = 10.0;
 
 /// Minimum SuiteSparse `AMD_DENSE` off-diagonal degree threshold (`16`).
 const MIN_AMD_DENSE_THRESHOLD: usize = 16;
@@ -46,7 +46,7 @@ const MIN_AMD_DENSE_THRESHOLD: usize = 16;
 /// $\tau_{\text{dense}} = \min(n, \max(16, \lfloor \alpha \sqrt{n} \rfloor))$ (or `n` when
 /// $\alpha = +\infty$, disabling dense-vertex deferral).
 #[inline]
-fn resolve_dense_threshold(n: usize, dense_factor: f64) -> Result<usize> {
+pub(crate) fn resolve_dense_threshold(n: usize, dense_factor: f64) -> Result<usize> {
     if dense_factor.is_nan() {
         return Err(Error::NonFiniteInput {
             name: "dense_factor".to_owned(),
@@ -340,12 +340,13 @@ fn full_pattern(a: CscView<'_, f64>) -> Option<(Vec<usize>, Vec<usize>)> {
     Some((starts, out))
 }
 
-/// The factorization has validated the diagonal in each sorted column.
-pub(crate) fn lower_symbolic(a: CscView<'_, f64>, diagonal: &[usize]) -> Result<SymbolicCholesky> {
-    let dense_threshold = resolve_dense_threshold(a.ncols(), DEFAULT_AMD_DENSE_FACTOR)?;
-    let (ptr, rows) = symmetric_adjacency(a.ncols(), |j| {
-        &a.row_idx()[diagonal[j] + 1..a.col_ptr()[j + 1]]
-    })?;
+/// Build symbolic Cholesky metadata from validated per-column strict-lower row lists (`row > col`).
+pub(crate) fn lower_symbolic_with_dense_factor<'a>(
+    n: usize,
+    strict_lower: impl Fn(usize) -> &'a [usize],
+    dense_threshold: usize,
+) -> Result<SymbolicCholesky> {
+    let (ptr, rows) = symmetric_adjacency(n, strict_lower)?;
     symbolic_analysis(&ptr, &rows, dense_threshold)
 }
 

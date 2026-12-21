@@ -3,12 +3,15 @@
 use std::hint::black_box;
 
 use faer::Side;
+use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::solvers::{DenseSolveCore, Solve};
+use faer::sparse::linalg::cholesky::{SymmetricOrdering, factorize_symbolic_cholesky};
 use faer::sparse::linalg::matmul::sparse_dense_matmul;
 use linearspan::{
-    BandedCholesky, CscMat, CsrMat, Mat, SparseCholesky, Workspace, amd_order,
-    amd_order_csc_with_dense_factor, amd_order_with_dense_factor, banded_spd_trace_ainv_b,
-    solve_banded_spd, solve_spd_cg_op_unpreconditioned_into, spmm_csr_view_into, spmv_csc,
+    BandedCholesky, CscMat, CsrMat, Mat, SparseCholesky, SymbolicSparseCholesky, Workspace,
+    amd_order, amd_order_csc_with_dense_factor, amd_order_with_dense_factor,
+    banded_spd_trace_ainv_b, solve_banded_spd, solve_spd_cg_op_unpreconditioned_into,
+    sparse_spd_trace_ainv_b, sparse_spd_trace_ainv_b_with_workspace, spmm_csr_view_into, spmv_csc,
     spmv_csc_into, spmv_csr, spmv_t_csc_into, spmv_t_csr_into,
 };
 
@@ -446,5 +449,226 @@ fn run_csc_csr_and_pcg(runner: &mut CovRunner) -> Result<(), String> {
 
 pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
     run_banded_and_amd(runner)?;
-    run_csc_csr_and_pcg(runner)
+    run_csc_csr_and_pcg(runner)?;
+    run_three_phase_cholesky_and_selinv(runner)
+}
+
+fn run_three_phase_cholesky_and_selinv(runner: &mut CovRunner) -> Result<(), String> {
+    let side = 12;
+    let (csc0, _) = build_grid_laplacian_2d(side, 0.03)?;
+    let (csc, csc_f) = build_grid_laplacian_2d(side, 0.09)?;
+    let n = csc.ncols();
+    let k_rhs = 12;
+    let rhs_mat = gen_dense(n, k_rhs, 7421);
+    let rhs_f = ls_to_faer(rhs_mat.as_ref());
+
+    let sym = SymbolicSparseCholesky::analyze(csc0.as_view()).map_err(|e| e.to_string())?;
+    let sym_df = SymbolicSparseCholesky::analyze_with_dense_factor(csc0.as_view(), 10.0)
+        .map_err(|e| e.to_string())?;
+    if sym.nnz_l() != sym_df.nnz_l() {
+        return Err("SymbolicSparseCholesky default vs dense_factor=10.0 mismatch".to_owned());
+    }
+
+    let mut ws = Workspace::new();
+    let mut sc = SparseCholesky::factor_with_symbolic(&sym, csc0.as_view(), &mut ws)
+        .map_err(|e| e.to_string())?;
+    sc.refactor_into(csc.as_view(), &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let sol_mat = sc.solve_mat(rhs_mat.as_ref()).map_err(|e| e.to_string())?;
+    let mut sol_mat_in = Mat::zeros(n, k_rhs);
+    sc.solve_mat_into(rhs_mat.as_ref(), sol_mat_in.as_mut(), &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let mut selinv = sc.selected_inverse().map_err(|e| e.to_string())?;
+    sc.selected_inverse_into(&mut selinv, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let diag_owned = sc.inverse_diag().map_err(|e| e.to_string())?;
+    let mut diag_in = vec![0.0_f64; n];
+    sc.inverse_diag_into(&mut diag_in, &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let tr_one = sparse_spd_trace_ainv_b(&sc, csc.as_view()).map_err(|e| e.to_string())?;
+    let tr_ws = sparse_spd_trace_ainv_b_with_workspace(&sc, csc0.as_view(), &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    // Independent faer sparse + dense references.
+    let chol_f = csc_f
+        .sp_cholesky(Side::Lower)
+        .map_err(|e| format!("faer 3-phase spchol: {e:?}"))?;
+    let sol_f = chol_f.solve(&rhs_f);
+
+    let dense_row = csc.to_dense_row_major().map_err(|e| e.to_string())?;
+    let dense_f = faer::Mat::from_fn(n, n, |i, j| dense_row[i * n + j]);
+    let llt_f = dense_f
+        .llt(Side::Lower)
+        .map_err(|e| format!("dense 12x12 llt: {e:?}"))?;
+    let inv_f = llt_f.inverse();
+    let ref_diag: Vec<f64> = (0..n).map(|i| inv_f[(i, i)]).collect();
+
+    let dense0_row = csc0.to_dense_row_major().map_err(|e| e.to_string())?;
+    let mut tr_ref = 0.0_f64;
+    for i in 0..n {
+        for j in 0..n {
+            tr_ref += inv_f[(i, j)] * dense0_row[j * n + i];
+        }
+    }
+
+    let mut max_sel_err = 0.0_f64;
+    let mut max_inv_mag = 0.0_f64;
+    for i in 0..n {
+        max_inv_mag = max_inv_mag.max(inv_f[(i, i)].abs());
+    }
+    for j in 0..n {
+        let (rows, vals) = selinv.col_entries(j).ok_or("missing selinv column")?;
+        for (&i, &v) in rows.iter().zip(vals) {
+            let mirror = selinv.get(j, i).ok_or("missing symmetric selinv entry")?;
+            if v.to_bits() != mirror.to_bits() {
+                return Err(format!("SelInv bitwise asymmetry at ({i}, {j})"));
+            }
+            let diff = (v - inv_f[(i, j)]).abs() / max_inv_mag.max(1.0);
+            max_sel_err = max_sel_err.max(diff);
+        }
+    }
+
+    let e_mat = rel_frob_diff_ls_vs_faer(sol_mat.as_ref(), sol_f.as_ref()).max(
+        rel_frob_diff_ls_vs_faer(sol_mat_in.as_ref(), sol_f.as_ref()),
+    );
+    let e_diag = rel_vec_diff(&diag_owned, &ref_diag).max(rel_vec_diff(&diag_in, &ref_diag));
+    let e_tr = rel_scalar(tr_one, n as f64).max(rel_scalar(tr_ws, tr_ref));
+    let max_err = e_mat.max(max_sel_err).max(e_diag).max(e_tr);
+
+    check_tol(
+        "sparse 3-phase Cholesky + solve_mat + SelInv",
+        max_err,
+        DENSE_TOL,
+    )?;
+    runner.record_oracle(
+        "Sparse 3-phase Cholesky, solve_mat & SelInv",
+        format!(
+            "solve_mat={e_mat:.2e}, selinv={max_sel_err:.2e}, diag={e_diag:.2e}, tr={e_tr:.2e}"
+        ),
+        max_err,
+        DENSE_TOL,
+        true,
+    );
+
+    if runner.bench_enabled() {
+        let sym_f = factorize_symbolic_cholesky(
+            csc_f.symbolic(),
+            Side::Lower,
+            SymmetricOrdering::Amd,
+            Default::default(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let mut l_vals = vec![0.0_f64; sym_f.len_val()];
+        let mut mem = MemBuffer::new(
+            sym_f.factorize_numeric_llt_scratch::<f64>(faer::Par::Seq, Default::default()),
+        );
+        let mut xf_in = rhs_f.clone();
+
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            2,
+            || {
+                let s1 = SymbolicSparseCholesky::analyze(black_box(csc0.as_view()))
+                    .map_err(|e| e.to_string())?;
+                let s2 = SymbolicSparseCholesky::analyze_with_dense_factor(
+                    black_box(csc0.as_view()),
+                    10.0,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut f =
+                    SparseCholesky::factor_with_symbolic(&s1, black_box(csc0.as_view()), &mut ws)
+                        .map_err(|e| e.to_string())?;
+                f.refactor_into(black_box(csc.as_view()), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                let xm = f
+                    .solve_mat(black_box(rhs_mat.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                f.solve_mat_into(black_box(rhs_mat.as_ref()), sol_mat_in.as_mut(), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                black_box((s2, xm, &sol_mat_in));
+                Ok(())
+            },
+            || {
+                let sf = factorize_symbolic_cholesky(
+                    csc_f.symbolic(),
+                    Side::Lower,
+                    SymmetricOrdering::Amd,
+                    Default::default(),
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                let llt = sf
+                    .factorize_numeric_llt(
+                        &mut l_vals,
+                        csc_f.as_ref(),
+                        Side::Lower,
+                        Default::default(),
+                        faer::Par::Seq,
+                        MemStack::new(&mut mem),
+                        Default::default(),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                xf_in.copy_from(&rhs_f);
+                llt.solve_in_place_with_conj(
+                    faer::Conj::No,
+                    xf_in.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut mem),
+                );
+                black_box(&xf_in);
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "sparse 3-phase Cholesky + solve_mat 12x12",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            2,
+            || {
+                let si = black_box(&sc)
+                    .selected_inverse()
+                    .map_err(|e| e.to_string())?;
+                black_box(&sc)
+                    .selected_inverse_into(&mut selinv, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                let d1 = black_box(&sc).inverse_diag().map_err(|e| e.to_string())?;
+                black_box(&sc)
+                    .inverse_diag_into(&mut diag_in, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                let t1 = sparse_spd_trace_ainv_b(black_box(&sc), black_box(csc.as_view()))
+                    .map_err(|e| e.to_string())?;
+                let t2 = sparse_spd_trace_ainv_b_with_workspace(
+                    black_box(&sc),
+                    black_box(csc0.as_view()),
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                black_box((si, &selinv, d1, &diag_in, t1, t2));
+                Ok(())
+            },
+            || {
+                let llt = dense_f.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
+                let inv = llt.inverse();
+                black_box(inv);
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "sparse SelInv + inverse_diag + trace 12x12",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+    }
+
+    Ok(())
 }

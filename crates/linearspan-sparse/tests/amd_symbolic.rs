@@ -716,6 +716,18 @@ fn dense_factor_controls_deferral_preserves_exact_elimination_lnz_and_fails_clos
         amd_order_csc_with_dense_factor(blk.as_view(), f64::NAN),
         Err(Error::NonFiniteInput { name, index: 0 }) if name == "dense_factor"
     ));
+    let mut bc_triplets = Vec::new();
+    for (i, row) in bridge_cliques.iter().enumerate() {
+        bc_triplets.push((i, i, 4.0));
+        for (j, &edge) in row[..i].iter().enumerate() {
+            if edge {
+                bc_triplets.push((i, j, -0.1));
+            }
+        }
+    }
+    let bridge_csc =
+        CscMat::from_triplets(bridge_cliques.len(), bridge_cliques.len(), &bc_triplets).unwrap();
+
     for bad in [-1.0, -1.0e-15, f64::NEG_INFINITY] {
         assert!(matches!(
             amd_order_with_dense_factor(2, &[0, 0, 0], &[], bad),
@@ -725,5 +737,26 @@ fn dense_factor_controls_deferral_preserves_exact_elimination_lnz_and_fails_clos
             amd_order_csc_with_dense_factor(blk.as_view(), bad),
             Err(Error::InvalidInput { .. })
         ));
+        assert!(matches!(
+            linearspan_sparse::SymbolicSparseCholesky::analyze_with_dense_factor(
+                bridge_csc.as_view(),
+                bad
+            ),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
+
+    // 6. SymbolicSparseCholesky::analyze_with_dense_factor matches amd_order_csc_with_dense_factor
+    //    on lower-stored graphs across all dense_factor regimes.
+    for &f in &factors {
+        let sym = linearspan_sparse::SymbolicSparseCholesky::analyze_with_dense_factor(
+            bridge_csc.as_view(),
+            f,
+        )
+        .unwrap();
+        let ord = amd_order_csc_with_dense_factor(bridge_csc.as_view(), f).unwrap();
+        assert_eq!(sym.perm(), ord.perm());
+        assert_eq!(sym.inv_perm(), ord.inv_perm());
+        assert_eq!(sym.nnz_l(), ord.estimated_lnz());
     }
 }

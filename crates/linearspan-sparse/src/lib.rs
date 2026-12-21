@@ -11,6 +11,15 @@
 //!   [`solve_spd_cg_op_unpreconditioned_into`] solve symmetric positive definite systems
 //!   from operator and optional preconditioner callbacks using a reusable [`linearspan_core::Workspace`]
 //!   sized by [`pcg_op_workspace_bytes`].
+//! - **Three-phase sparse Cholesky, blocked multi-RHS solves, and selected inversion:**
+//!   [`SymbolicSparseCholesky`] separates fill-reducing symbolic analysis from zero-allocation
+//!   numeric refactorization ([`SparseCholesky::factor_with_symbolic`],
+//!   [`SparseCholesky::refactor_into`]), cache-line blocked multi-RHS triangular solves
+//!   ([`SparseCholesky::solve_mat`], [`SparseCholesky::solve_mat_into`]), and general sparse
+//!   Takahashi selected inversion ([`SparseSelInv`], [`SparseCholesky::selected_inverse`],
+//!   [`SparseCholesky::selected_inverse_into`], [`SparseCholesky::inverse_diag`],
+//!   [`SparseCholesky::inverse_diag_into`], [`sparse_spd_trace_ainv_b`], and
+//!   [`sparse_spd_trace_ainv_b_with_workspace`]).
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -43,7 +52,10 @@ pub use banded::{
     BandedCholesky, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
     solve_banded_spd,
 };
-pub use cholesky::SparseCholesky;
+pub use cholesky::{
+    SparseCholesky, SparseSelInv, SymbolicSparseCholesky, sparse_spd_trace_ainv_b,
+    sparse_spd_trace_ainv_b_with_workspace,
+};
 pub use csc::{CscMat, CscView};
 pub use csr::{CsrMat, CsrView};
 pub use pcg::{

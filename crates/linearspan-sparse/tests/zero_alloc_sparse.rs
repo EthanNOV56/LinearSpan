@@ -22,8 +22,9 @@ use linearspan_sparse::pcg::{
     pcg_op_workspace_bytes, solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into,
 };
 use linearspan_sparse::{
-    BandedCholesky, CscMat, CsrMat, SparseCholesky, banded_spd_trace_ainv_b_with_workspace,
-    pcg_workspace_bytes, solve_spd_cg_into, spmm_csr_into, spmm_csr_view_into, spmv_csc_into,
+    BandedCholesky, CscMat, CsrMat, SparseCholesky, SymbolicSparseCholesky,
+    banded_spd_trace_ainv_b_with_workspace, pcg_workspace_bytes, solve_spd_cg_into,
+    sparse_spd_trace_ainv_b_with_workspace, spmm_csr_into, spmm_csr_view_into, spmv_csc_into,
     spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
 };
 
@@ -231,6 +232,98 @@ fn main() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     check_zero_allocs("SparseCholesky::solve_into", alloc_count())?;
+
+    // 3-phase refactor_into, solve_mat_into, selected_inverse_into, inverse_diag_into, and
+    // sparse_spd_trace_ainv_b_with_workspace (including ordinary <-> extreme 1e-300 transitions).
+    let sym_chol = SymbolicSparseCholesky::analyze(csc.as_view()).map_err(|e| e.to_string())?;
+    let chol_ws_bytes = sym_chol
+        .factor_workspace_bytes()
+        .map_err(|e| e.to_string())?
+        .max(
+            sparse_chol
+                .solve_mat_workspace_bytes(b_ncols)
+                .map_err(|e| e.to_string())?,
+        )
+        .max(
+            sparse_chol
+                .selinv_workspace_bytes()
+                .map_err(|e| e.to_string())?,
+        );
+    let mut chol_ws = Workspace::with_capacity_bytes(chol_ws_bytes).map_err(|e| e.to_string())?;
+    let mut reusable_chol =
+        SparseCholesky::factor_with_symbolic(&sym_chol, csc.as_view(), &mut chol_ws)
+            .map_err(|e| e.to_string())?;
+    let mut selinv_out = reusable_chol
+        .selected_inverse()
+        .map_err(|e| e.to_string())?;
+    let mut inv_diag_out = vec![0.0_f64; n];
+    let b_extreme_dense: Vec<f64> = b_dense.iter().map(|&v| v * 1e-300).collect();
+    let b_extreme_view =
+        MatRef::from_col_major_slice(&b_extreme_dense, n, b_ncols).map_err(|e| e.to_string())?;
+    let mut x_mat_buf = vec![0.0_f64; n * b_ncols];
+
+    reset_alloc_count();
+    for _ in 0..6 {
+        reusable_chol
+            .refactor_into(csc.as_view(), &mut chol_ws)
+            .map_err(|e| e.to_string())?;
+        {
+            let x_mat = MatMut::from_col_major_slice_mut(&mut x_mat_buf, n, b_ncols)
+                .map_err(|e| e.to_string())?;
+            reusable_chol
+                .solve_mat_into(b_view, x_mat, &mut chol_ws)
+                .map_err(|e| e.to_string())?;
+        }
+        reusable_chol
+            .selected_inverse_into(&mut selinv_out, &mut chol_ws)
+            .map_err(|e| e.to_string())?;
+        reusable_chol
+            .inverse_diag_into(&mut inv_diag_out, &mut chol_ws)
+            .map_err(|e| e.to_string())?;
+        let tr =
+            sparse_spd_trace_ainv_b_with_workspace(&reusable_chol, csc.as_view(), &mut chol_ws)
+                .map_err(|e| e.to_string())?;
+        if (tr - n as f64).abs() > 1e-10 {
+            return Err(format!("unexpected sparse trace {tr}"));
+        }
+
+        // Transition into extreme 1e-300 scale and back with strictly 0 heap allocations.
+        reusable_chol
+            .refactor_into(csc_extreme.as_view(), &mut chol_ws)
+            .map_err(|e| e.to_string())?;
+        {
+            let x_mat = MatMut::from_col_major_slice_mut(&mut x_mat_buf, n, b_ncols)
+                .map_err(|e| e.to_string())?;
+            reusable_chol
+                .solve_mat_into(b_extreme_view, x_mat, &mut chol_ws)
+                .map_err(|e| e.to_string())?;
+        }
+        reusable_chol
+            .selected_inverse_into(&mut selinv_out, &mut chol_ws)
+            .map_err(|e| e.to_string())?;
+        reusable_chol
+            .inverse_diag_into(&mut inv_diag_out, &mut chol_ws)
+            .map_err(|e| e.to_string())?;
+        let tr_ext = sparse_spd_trace_ainv_b_with_workspace(
+            &reusable_chol,
+            csc_extreme.as_view(),
+            &mut chol_ws,
+        )
+        .map_err(|e| e.to_string())?;
+        if (tr_ext - n as f64).abs() > 1e-10 {
+            return Err(format!("unexpected extreme sparse trace {tr_ext}"));
+        }
+    }
+    check_zero_allocs(
+        "SparseCholesky::{refactor_into, solve_mat_into, selected_inverse_into, inverse_diag_into} & sparse_spd_trace_ainv_b_with_workspace",
+        alloc_count(),
+    )?;
+    if chol_ws.capacity_bytes() != chol_ws_bytes {
+        return Err(format!(
+            "chol_ws unexpectedly grew from {chol_ws_bytes} to {}",
+            chol_ws.capacity_bytes()
+        ));
+    }
 
     reset_alloc_count();
     for _ in 0..8 {
