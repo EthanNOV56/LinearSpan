@@ -13,6 +13,7 @@ import csv
 from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
+import json
 import math
 from pathlib import Path
 import re
@@ -20,9 +21,10 @@ from statistics import median
 import sys
 
 if __package__:
-    from . import ecosystem_plan
+    from . import ecosystem_plan, provenance
 else:
     import ecosystem_plan
+    import provenance
 
 MANIFEST = Path(__file__).with_name("benchmark_cases.tsv")
 CASE_HEADER = "suite regime threads_requested workload side role baseline".split()
@@ -36,6 +38,23 @@ SAMPLED_HEADER = VERSIONED_HEADER + (
 ).split()
 ECOSYSTEM_HEADER = SAMPLED_HEADER + ["binary_sha256", "input_sha256"]
 EIGEN_HEADER = ECOSYSTEM_HEADER + ["cpp_binary_sha256"]
+SWEEP_HEADER = (
+    "suite sweep workload ls_median_ns ls_min_ns ls_gflops "
+    "baseline_median_ns baseline_min_ns baseline_gflops flops baseline validation notes"
+).split()
+
+COMPATIBILITY_KEYS = (
+    "cpu_model",
+    "arch",
+    "isa_features",
+    "logical_cpus",
+    "cpu_affinity",
+    "single_cpu",
+    "scaling_governor",
+    "rayon_num_threads",
+    "openblas_num_threads",
+    "os_kernel",
+)
 
 
 @dataclass(frozen=True)
@@ -52,27 +71,43 @@ class Measurement:
     ls_over_baseline: Fraction | None = None
 
 
+def read_tsv_lines(path):
+    """Read a TSV file, separating `# key=value` comment headers from data rows."""
+    metadata = {}
+    rows = []
+    with path.open(encoding="utf-8", newline="") as stream:
+        for line_num, raw in enumerate(stream, 1):
+            stripped = raw.lstrip()
+            if stripped.startswith("#"):
+                parsed, _ = provenance.parse_comment_header([raw])
+                metadata.update(parsed)
+                continue
+            parsed_rows = list(csv.reader([raw], delimiter="\t", strict=True))
+            if parsed_rows:
+                rows.append((line_num, parsed_rows[0]))
+    return metadata, rows
+
+
 def read_manifest(path):
     cases = {"small": {}, "full": {}}
-    with path.open(encoding="utf-8", newline="") as stream:
-        reader = csv.reader(stream, delimiter="\t", strict=True)
-        if next(reader, None) != CASE_HEADER:
-            raise ValueError(f"{path}: incorrect manifest header")
-        for row in reader:
-            where = f"{path}:{reader.line_num}"
-            if len(row) != len(CASE_HEADER) or any(not cell.strip() for cell in row):
-                raise ValueError(f"{where}: incomplete case")
-            suite, regime, threads, name, side, role, baseline = row
-            if (suite not in ("small", "full", "both")
-                    or side not in ("paired", "ls", "baseline")
-                    or (side == "ls") != (baseline == "-")
-                    or role not in ("required", "observation")):
-                raise ValueError(f"{where}: invalid suite, side, role or baseline")
-            key = regime, threads, name, baseline
-            for target in cases.values() if suite == "both" else (cases[suite],):
-                if key in target:
-                    raise ValueError(f"{where}: duplicate case {key}")
-                target[key] = side, role
+    _, tsv_rows = read_tsv_lines(path)
+    if not tsv_rows or tsv_rows[0][1] != CASE_HEADER:
+        raise ValueError(f"{path}: incorrect manifest header")
+    for line_num, row in tsv_rows[1:]:
+        where = f"{path}:{line_num}"
+        if len(row) != len(CASE_HEADER) or any(not cell.strip() for cell in row):
+            raise ValueError(f"{where}: incomplete case")
+        suite, regime, threads, name, side, role, baseline = row
+        if (suite not in ("small", "full", "both")
+                or side not in ("paired", "ls", "baseline")
+                or (side == "ls") != (baseline == "-")
+                or role not in ("required", "observation")):
+            raise ValueError(f"{where}: invalid suite, side, role or baseline")
+        key = regime, threads, name, baseline
+        for target in cases.values() if suite == "both" else (cases[suite],):
+            if key in target:
+                raise ValueError(f"{where}: duplicate case {key}")
+            target[key] = side, role
     if path == MANIFEST:
         for suite, schedule in ecosystem_plan.SCHEDULES.items():
             cases[suite] = ecosystem_plan.manifest(schedule)
@@ -168,45 +203,50 @@ def parse_row(row, versioned, expected, versions, *, ecosystem=False, cpp_binary
                             cpp_binary, relative if invalid is None else None)
 
 
-def read_run(path, cases):
+def read_run_with_metadata(path, cases):
     rows = {}
     plans = ecosystem_plan.sample_plans()
     versions = {}
     suite = None
     cpp_binary = None
-    with path.open(encoding="utf-8", newline="") as stream:
-        reader = csv.reader(stream, delimiter="\t", strict=True)
-        header = next(reader, None)
-        if header not in (HEADER, VERSIONED_HEADER, SAMPLED_HEADER, ECOSYSTEM_HEADER, EIGEN_HEADER):
-            raise ValueError(f"{path}: empty file or incorrect TSV header")
-        for row in reader:
-            try:
-                if len(row) != len(header):
-                    raise ValueError("wrong column count")
-                if row[0] not in cases or (suite is not None and suite != row[0]):
-                    raise ValueError("mixed or unknown suites")
-                suite = row[0]
-                if header == EIGEN_HEADER:
-                    digest = row.pop()
-                    if suite != "eigen" or not re.fullmatch("[0-9a-f]{64}", digest):
-                        raise ValueError("unexpected or invalid C++ worker SHA-256")
-                    if cpp_binary is not None and cpp_binary != digest:
-                        raise ValueError("inconsistent C++ worker SHA-256")
-                    cpp_binary = digest
-                key, measurement = parse_row(row[1:], header != HEADER, cases[suite], versions,
-                                             ecosystem=suite in ecosystem_plan.SCHEDULES, cpp_binary=cpp_binary)
-                if suite in ecosystem_plan.SCHEDULES and measurement.plan != plans.get(key):
-                    raise ValueError(f"unexpected ecosystem sample plan for {key}")
-                if key in rows:
-                    raise ValueError(f"duplicate {key}")
-                rows[key] = measurement
-            except ValueError as exc:
-                raise ValueError(f"{path}:{reader.line_num}: {exc}") from exc
+    metadata, tsv_rows = read_tsv_lines(path)
+    header = tsv_rows[0][1] if tsv_rows else None
+    if header not in (HEADER, VERSIONED_HEADER, SAMPLED_HEADER, ECOSYSTEM_HEADER, EIGEN_HEADER):
+        raise ValueError(f"{path}: empty file or incorrect TSV header")
+    for line_num, raw_row in tsv_rows[1:]:
+        row = list(raw_row)
+        try:
+            if len(row) != len(header):
+                raise ValueError("wrong column count")
+            if row[0] not in cases or (suite is not None and suite != row[0]):
+                raise ValueError("mixed or unknown suites")
+            suite = row[0]
+            if header == EIGEN_HEADER:
+                digest = row.pop()
+                if suite != "eigen" or not re.fullmatch("[0-9a-f]{64}", digest):
+                    raise ValueError("unexpected or invalid C++ worker SHA-256")
+                if cpp_binary is not None and cpp_binary != digest:
+                    raise ValueError("inconsistent C++ worker SHA-256")
+                cpp_binary = digest
+            key, measurement = parse_row(row[1:], header != HEADER, cases[suite], versions,
+                                         ecosystem=suite in ecosystem_plan.SCHEDULES, cpp_binary=cpp_binary)
+            if suite in ecosystem_plan.SCHEDULES and measurement.plan != plans.get(key):
+                raise ValueError(f"unexpected ecosystem sample plan for {key}")
+            if key in rows:
+                raise ValueError(f"duplicate {key}")
+            rows[key] = measurement
+        except ValueError as exc:
+            raise ValueError(f"{path}:{line_num}: {exc}") from exc
     if not rows:
         raise ValueError(f"{path}: empty table")
     missing = cases[suite].keys() - rows.keys()
     if missing:
         raise ValueError(f"{path}: missing {sorted(missing)}")
+    return suite, rows, metadata
+
+
+def read_run(path, cases):
+    suite, rows, _ = read_run_with_metadata(path, cases)
     return suite, rows
 
 
@@ -378,9 +418,230 @@ def compare(paths, *, strict=False, runs=None, manifest=MANIFEST, all_rivals=Fal
     return int(not paired or failed > 0 or invalid > 0 or (strict and unresolved > 0))
 
 
+def _parse_diff_file(path):
+    """Parse any LinearSpan benchmark or sweep TSV for cross-commit diffing."""
+    metadata, tsv_rows = read_tsv_lines(path)
+    if not tsv_rows:
+        raise ValueError(f"{path}: empty TSV file")
+    header = tsv_rows[0][1]
+    records = {}
+    if header in (HEADER, VERSIONED_HEADER, SAMPLED_HEADER, ECOSYSTEM_HEADER, EIGEN_HEADER):
+        versioned = header != HEADER
+        for line_num, row in tsv_rows[1:]:
+            if len(row) != len(header):
+                raise ValueError(f"{path}:{line_num}: wrong column count")
+            suite, regime, threads, name = row[0], row[1], row[2], row[3]
+            ls_ns = timing(row[5], row[6])
+            base_ns = timing(row[7], row[8])
+            if ls_ns is None:
+                continue
+            if versioned:
+                baseline = row[9]
+                validation = row[12]
+                if validation != "pass":
+                    continue
+            else:
+                name = re.sub(r"^(2D Grid 50x50 Jacobi-PCG) \([1-9][0-9]* it\)\Z", r"\1", name)
+                baseline = "-" if base_ns is None else "faer"
+            key = (suite, regime, threads, name, baseline)
+            if key in records:
+                raise ValueError(f"{path}:{line_num}: duplicate kernel {key}")
+            records[key] = (ls_ns, base_ns)
+    elif header == SWEEP_HEADER:
+        for line_num, row in tsv_rows[1:]:
+            if len(row) != len(header):
+                raise ValueError(f"{path}:{line_num}: wrong column count")
+            suite, sweep, name = row[0], row[1], row[2]
+            ls_ns = timing(row[3], row[4])
+            base_ns = timing(row[6], row[7])
+            baseline = row[10] or "-"
+            validation = row[11]
+            if ls_ns is None or validation != "pass":
+                continue
+            key = (suite, sweep, "-", name, baseline)
+            if key in records:
+                raise ValueError(f"{path}:{line_num}: duplicate kernel {key}")
+            records[key] = (ls_ns, base_ns)
+    else:
+        raise ValueError(f"{path}: unrecognized TSV header for --diff")
+    return metadata, records
+
+
+def load_diff_dataset(path):
+    """Load timings and provenance from a single TSV file or a snapshot/run directory."""
+    if not path.exists():
+        raise ValueError(f"{path}: does not exist")
+    metadata = {}
+    warnings = []
+    if path.is_dir():
+        meta_file = path / "metadata.json"
+        if meta_file.is_file():
+            try:
+                loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    metadata.update({str(k): str(v) for k, v in loaded.items()})
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"{meta_file}: invalid metadata JSON: {exc}") from exc
+        tsv_files = sorted(p for p in path.glob("*.tsv") if p.is_file())
+        if not tsv_files:
+            raise ValueError(f"{path}: directory contains no .tsv files")
+    else:
+        tsv_files = [path]
+
+    ls_samples = {}
+    base_samples = {}
+    seen_meta_values = {}
+    for file_path in tsv_files:
+        file_meta, file_records = _parse_diff_file(file_path)
+        for key, value in file_meta.items():
+            prev = seen_meta_values.setdefault(key, value)
+            if prev != value and key in COMPATIBILITY_KEYS:
+                warnings.append(
+                    f"inconsistent {key} within {path.name}: {prev!r} vs {value!r} ({file_path.name})"
+                )
+            metadata.setdefault(key, value)
+        for key, (ls_ns, base_ns) in file_records.items():
+            ls_samples.setdefault(key, []).append(ls_ns)
+            if base_ns is not None:
+                base_samples.setdefault(key, []).append(base_ns)
+
+    aggregated = {}
+    for key, values in ls_samples.items():
+        base_vals = base_samples.get(key)
+        aggregated[key] = (
+            median(values),
+            median(base_vals) if base_vals else None,
+        )
+    if not aggregated:
+        raise ValueError(f"{path}: no valid LinearSpan timings found")
+    return metadata, aggregated, warnings
+
+
+def check_provenance_compatibility(old_meta, new_meta):
+    """Return compatibility warning messages comparing two provenance dicts."""
+    warnings = []
+    if not old_meta:
+        warnings.append("old input has no provenance metadata")
+    if not new_meta:
+        warnings.append("new input has no provenance metadata")
+    if old_meta.get("git_dirty") == "true":
+        warnings.append("old input was recorded on a dirty working tree (git_dirty=true)")
+    if new_meta.get("git_dirty") == "true":
+        warnings.append("new input was recorded on a dirty working tree (git_dirty=true)")
+    if old_meta and new_meta:
+        for key in COMPATIBILITY_KEYS:
+            old_val = old_meta.get(key)
+            new_val = new_meta.get(key)
+            if old_val is None and new_val is None:
+                continue
+            if old_val != new_val:
+                warnings.append(
+                    f"provenance mismatch for {key}: old={old_val or 'missing'!r} vs new={new_val or 'missing'!r}"
+                )
+    return warnings
+
+
+def diff_benchmarks(old_path, new_path, *, regression_threshold=1.05):
+    """Compare two benchmark TSVs or snapshot directories with provenance checks."""
+    if not (math.isfinite(regression_threshold) and regression_threshold >= 1.0):
+        raise ValueError("regression_threshold must be finite and >= 1.0")
+    old_meta, old_rows, old_warnings = load_diff_dataset(old_path)
+    new_meta, new_rows, new_warnings = load_diff_dataset(new_path)
+
+    matched_keys = [key for key in old_rows if key in new_rows]
+    if not matched_keys:
+        raise ValueError("no overlapping kernels between old and new inputs")
+    added = len(new_rows.keys() - old_rows.keys())
+    removed = len(old_rows.keys() - new_rows.keys())
+
+    warnings = [*old_warnings, *new_warnings, *check_provenance_compatibility(old_meta, new_meta)]
+
+    print(
+        "status\tsuite\tregime\tthreads_requested\tworkload\tbaseline\t"
+        "old_ls_ns\tnew_ls_ns\tspeedup\tdelta_pct\told_vs_base\tnew_vs_base"
+    )
+    faster = unchanged = regressions = 0
+    log_speedups = []
+    worst_regression = None
+    best_speedup = None
+    for key in matched_keys:
+        old_ls, old_base = old_rows[key]
+        new_ls, new_base = new_rows[key]
+        speedup = old_ls / new_ls
+        slowdown = new_ls / old_ls
+        delta_pct = ((new_ls - old_ls) / old_ls) * 100.0
+        log_speedups.append(math.log(speedup))
+        if slowdown > regression_threshold:
+            status = "REGRESSION"
+            regressions += 1
+        elif speedup > regression_threshold:
+            status = "FASTER"
+            faster += 1
+        else:
+            status = "UNCHANGED"
+            unchanged += 1
+        if worst_regression is None or speedup < worst_regression[0]:
+            worst_regression = (speedup, key)
+        if best_speedup is None or speedup > best_speedup[0]:
+            best_speedup = (speedup, key)
+        old_vs = f"{old_base / old_ls:.4f}" if old_base is not None else ""
+        new_vs = f"{new_base / new_ls:.4f}" if new_base is not None else ""
+        print(
+            status,
+            *key,
+            f"{old_ls:.3f}",
+            f"{new_ls:.3f}",
+            f"{speedup:.4f}",
+            f"{delta_pct:+.2f}%",
+            old_vs,
+            new_vs,
+            sep="\t",
+        )
+
+    geomean = math.exp(sum(log_speedups) / len(log_speedups))
+    old_sha = old_meta.get("git_sha", "unknown")
+    new_sha = new_meta.get("git_sha", "unknown")
+    print(
+        f"diff: old={old_sha} vs new={new_sha} (regression_threshold={regression_threshold:.2f}x)",
+        file=sys.stderr,
+    )
+    for warning in warnings:
+        print(f"WARNING: {warning}", file=sys.stderr)
+    print(
+        f"diff summary: {len(matched_keys)} matched, {faster} faster, {unchanged} unchanged, "
+        f"{regressions} regressions, {added} added, {removed} removed, "
+        f"geomean_speedup={geomean:.4f}x",
+        file=sys.stderr,
+    )
+    if best_speedup is not None:
+        print(
+            f"  best speedup: {best_speedup[0]:.4f}x ({best_speedup[1][3]} [{best_speedup[1][4]}])",
+            file=sys.stderr,
+        )
+    if worst_regression is not None and worst_regression[0] < 1.0:
+        print(
+            f"  worst slowdown: {worst_regression[0]:.4f}x ({worst_regression[1][3]} [{worst_regression[1][4]}])",
+            file=sys.stderr,
+        )
+    return int(regressions > 0)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="+", type=Path)
+    parser.add_argument("paths", nargs="*", type=Path)
+    parser.add_argument(
+        "--diff",
+        nargs=2,
+        metavar=("OLD", "NEW"),
+        type=Path,
+        help="compare two benchmark TSVs or snapshot directories with provenance checks",
+    )
+    parser.add_argument(
+        "--regression-threshold",
+        type=float,
+        default=1.05,
+        help="slowdown ratio threshold for --diff REGRESSION status (default: 1.05)",
+    )
     parser.add_argument("--strict", action="store_true",
                         help="require repeated runs and fail on unresolved comparisons")
     parser.add_argument("--all-rivals", action="store_true",
@@ -392,6 +653,20 @@ if __name__ == "__main__":
                         help="independent case list in tools/benchmark_cases.tsv format")
     args = parser.parse_args()
     try:
+        if args.diff is not None:
+            if args.paths:
+                parser.error("--diff does not accept extra positional paths")
+            if args.strict or args.all_rivals or args.release_0_1 or args.runs is not None:
+                parser.error("--diff cannot be combined with --strict, --all-rivals, --release-0-1, or --runs")
+            raise SystemExit(
+                diff_benchmarks(
+                    args.diff[0],
+                    args.diff[1],
+                    regression_threshold=args.regression_threshold,
+                )
+            )
+        if not args.paths:
+            parser.error("expected at least one run or --diff OLD NEW")
         raise SystemExit(compare(args.paths, strict=args.strict, runs=args.runs, manifest=args.manifest,
                                  all_rivals=args.all_rivals, release_0_1=args.release_0_1))
     except (ValueError, OSError, csv.Error) as error:

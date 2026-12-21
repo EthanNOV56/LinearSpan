@@ -13,9 +13,11 @@ import sys
 import time
 
 if __package__:
+    from . import provenance
     from .compare_benchmarks import ECOSYSTEM_HEADER, EIGEN_HEADER
     from .ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 else:
+    import provenance
     from compare_benchmarks import ECOSYSTEM_HEADER, EIGEN_HEADER
     from ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 
@@ -434,6 +436,8 @@ def main():
     parser.add_argument("--profile", action="store_true", help="extra Linux scheduler measurements")
     parser.add_argument("--single-cpu", type=int, metavar="CPU",
                         help="pin both sides of one-thread comparisons to one allowed Linux CPU")
+    parser.add_argument("--metadata-json", type=Path, metavar="PATH",
+                        help="write OSS-clean runtime provenance metadata JSON to PATH")
     suites = parser.add_mutually_exclusive_group()
     for name, help_text in (("scipy", "SciPy solver drivers"),
                             ("ndarray-linalg", "ndarray-linalg with system OpenBLAS"),
@@ -466,6 +470,15 @@ def main():
         if any(os.environ.get(k) != "1" for k in THREAD_VARS):
             parser.error("launch the driver without --group to configure all thread budgets")
         return 3 if group(args) else 0
+    extra_meta = {"suite": args.suite}
+    if args.single_cpu is not None:
+        extra_meta["single_cpu"] = str(args.single_cpu)
+    if args.smoke:
+        extra_meta["smoke"] = "true"
+    meta = provenance.collect_provenance(allow_numpy_import=False, extra=extra_meta)
+    if args.metadata_json is not None:
+        provenance.write_metadata_json(args.metadata_json, meta)
+    sys.stdout.write(provenance.format_comment_header(meta))
     print("\t".join(EIGEN_HEADER if args.suite == "eigen" else ECOSYSTEM_HEADER), flush=True)
     # NumPy's linked BLAS can read its budget at import time. Import it only
     # in fresh children after setting all thread variables.

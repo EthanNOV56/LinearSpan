@@ -7,6 +7,7 @@
 //! - `cargo run --release -p linearspan-bench -- --bench-small`: small-batch timings only
 //! - `cargo run --release -p linearspan-bench -- --bench`: full four-regime `--release` benchmark suite
 //! - `--bench-tsv` / `--bench-small-tsv`: validated timings with per-sample nanoseconds
+//! - `--provenance-json`: print OSS-clean runtime hardware and git provenance as JSON
 //! - `cargo run --release -p linearspan-bench -- --all`: run both `--oracles` and `--bench`
 
 #![forbid(unsafe_code)]
@@ -21,6 +22,7 @@ mod hp_reference;
 mod nist;
 mod oracles;
 mod ordering;
+mod provenance;
 mod qr_cases;
 mod scipy;
 mod sparse_bench;
@@ -95,7 +97,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -113,6 +115,7 @@ fn print_usage() {
     println!(
         "  --sweeps[-tsv|-smoke] : Tiny/boundary, all-8 layout, rectangular & 3D Poisson sweeps (GFLOP/s)"
     );
+    println!("  --provenance-json   : Print OSS-clean runtime hardware & git provenance JSON");
     println!("  --all               : Run --oracles followed by --bench");
 }
 
@@ -161,27 +164,64 @@ fn main() -> ExitCode {
             print_usage();
             Ok(true)
         }
+        "--provenance-json" => {
+            println!("{}", provenance::Provenance::collect().to_json());
+            Ok(true)
+        }
         "--smoke" => run_smoke(),
-        "--oracles" => run_oracles(),
-        "--scipy" => scipy::run(),
+        "--oracles" => {
+            provenance::Provenance::collect().print_comment_header();
+            run_oracles()
+        }
+        "--scipy" => {
+            provenance::Provenance::collect().print_comment_header();
+            scipy::run()
+        }
         "--ecosystem-worker" => ecosystem::worker().map(|()| true),
         "--bench-small" | "--bench-small-tsv" => {
-            bench::run_suite(true, mode.ends_with("-tsv")).map(|()| true)
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            bench::run_suite(true, tsv).map(|()| true)
         }
-        "--bench" | "--bench-tsv" => bench::run_suite(false, mode.ends_with("-tsv")).map(|()| true),
+        "--bench" | "--bench-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            bench::run_suite(false, tsv).map(|()| true)
+        }
         "--bench-v014" | "--bench-v014-tsv" => {
-            bench::run_v014(mode.ends_with("-tsv")).map(|()| true)
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            bench::run_v014(tsv).map(|()| true)
         }
         "--bench-coverage" | "--bench-coverage-tsv" => {
-            bench::run_coverage(mode.ends_with("-tsv")).map(|()| true)
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            bench::run_coverage(tsv).map(|()| true)
         }
-        "--sweeps" | "--sweeps-tsv" => sweeps::run(mode.ends_with("-tsv"), false).map(|()| true),
+        "--sweeps" | "--sweeps-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            sweeps::run(tsv, false).map(|()| true)
+        }
         "--sweeps-smoke" => sweeps::run(false, true).map(|()| true),
-        "--all" => match run_oracles() {
-            Ok(true) => bench::run_suite(false, false).map(|()| true),
-            Ok(false) => Ok(false),
-            Err(err) => Err(err),
-        },
+        "--all" => {
+            provenance::Provenance::collect().print_comment_header();
+            match run_oracles() {
+                Ok(true) => bench::run_suite(false, false).map(|()| true),
+                Ok(false) => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
         other => {
             eprintln!("Unknown argument: {other}");
             print_usage();

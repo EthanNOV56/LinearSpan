@@ -325,7 +325,10 @@ class ScheduleTests(unittest.TestCase):
             with (patch.object(run.sys, "argv", argv), redirect_stdout(StringIO()) as out,
                   patch.object(run.subprocess, "run", return_value=SimpleNamespace(returncode=0))):
                 self.assertEqual(run.main(), 0)
-            self.assertEqual(out.getvalue().strip().split("\t"), compare.EIGEN_HEADER)
+            lines = out.getvalue().splitlines()
+            non_comment = [line for line in lines if not line.startswith("#")]
+            self.assertTrue(any(line.startswith("# git_sha=") for line in lines))
+            self.assertEqual(non_comment, ["\t".join(compare.EIGEN_HEADER)])
             args = SimpleNamespace(suite="eigen", group=1, binary=binary, smoke=False)
             api = SimpleNamespace(fixture=lambda case: (None, None))
             with (patch.dict(run.sys.modules, {"numpy": SimpleNamespace(seterr=lambda **kw: None)}),

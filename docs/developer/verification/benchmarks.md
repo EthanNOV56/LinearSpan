@@ -742,7 +742,7 @@ leave an incomplete table. Neither outcome counts as a win.
 
 ## SciPy solver comparisons
 
-`just bench-ecosystem --scipy` runs 30 separate pairs. The ordinary ecosystem
+`just bench-ecosystem --scipy` runs 51 separate pairs. The ordinary ecosystem
 suite requires only NumPy. The specialist suite imports SciPy in the Python
 workers and records its version, BLAS, LAPACK and NumPy in the TSV. The
 [adapters](../../../tools/scipy_benchmark.py) keep driver IDs separate. Two calls
@@ -756,8 +756,10 @@ linked to the same library can share the underlying numerical code.
 | Least squares at 50,000 × 20 | GELSY and GELSD | Full-column-rank fit |
 | Five responses at order 35 | POTRS | Solve with a retained factor |
 | SPD banded system at order 100,000 | PBTRF with PBTRS and PBTRS alone | New solution with fresh and retained factors |
-| Shifted 50 × 50 grid | SuperLU and Jacobi-preconditioned CG | Direct and iterative solutions, separately |
-| Discrete Lyapunov equation | Bilinear transform | Symmetric solution for a nilpotent shift |
+| Shifted 50 × 50 grid | SuperLU and Jacobi-preconditioned CG (CSR and matrix-free) | Direct and iterative solutions, separately |
+| Discrete Lyapunov & Sylvester equations | Bilinear transform & Bartels-Stewart | Symmetric / general solutions |
+| Generalized symmetric eigenproblem, RealSchur, `nearest_psd`, `sqrt_psd` | `eigh(A, B)`, `schur`, spectral projections | Generalized eigenpairs, Schur factors, PSD projections |
+| Symmetric Toeplitz & Durbin solves, CSR `spmv`/`spmm` | `solve_toeplitz`, `csr_matrix` products | Exact Toeplitz solutions and sparse matrix products |
 
 The first four rows use both thread budgets. The remaining rows use one
 thread. The banded comparison stores the three lower bands of
@@ -787,7 +789,7 @@ outside the timer. All inputs use the same column-major binary64 payload.
 | Command | Requirements in addition to NumPy | Pairs |
 | --- | --- | ---: |
 | `just bench-ndarray-linalg` | System OpenBLAS development files and `pkg-config` | 12 single-thread and 9 four-thread |
-| `just bench-eigen` | A C++20 GCC or Clang toolchain, Eigen, SuiteSparse CHOLMOD 5 and their `pkg-config` files | 13 Eigen and 1 CHOLMOD, all single-thread |
+| `just bench-eigen` | A C++20 GCC or Clang toolchain, Eigen, SuiteSparse CHOLMOD 5 and their `pkg-config` files | 22 single-thread Eigen, 1 single-thread CHOLMOD, and 13 four-thread Eigen (36 total) |
 
 The [ndarray-linalg adapter](../../../crates/linearspan-bench/src/ecosystem/ndarray_linalg_adapter.rs)
 uses the [Rust LAPACK interface](https://docs.rs/ndarray-linalg/0.18.1/ndarray_linalg/)
@@ -814,13 +816,15 @@ The same strict comparator accepts each suite separately.
 
 ## Comparing all scheduled rivals
 
-The four ecosystem suites share 77 workloads defined by operation,
+The four ecosystem suites share 98 workloads defined by operation,
 shape, layout, fixture, ownership and requested threads. They contain
-271 pairs. Of the 77 workloads, 73 have multiple baselines and four have
-only a SciPy reference. The largest field has seven drivers from six
-libraries. For example, the single-thread symmetric eigenproblem at order
-512 includes faer, nalgebra, NumPy, SciPy EVR and EVD, ndarray-linalg
-and Eigen. A win against one driver does not imply a win against another.
+314 pairs (`206` ordinary ecosystem, `51` SciPy, `21` `ndarray-linalg`,
+and `36` Eigen/CHOLMOD). Of the 98 workloads, 78 have multiple baselines
+and 20 have only a SciPy reference. The largest field has seven drivers
+from six libraries. For example, the single-thread symmetric eigenproblem
+at order 512 includes faer, nalgebra, NumPy, SciPy EVR and EVD,
+ndarray-linalg and Eigen. A win against one driver does not imply a win
+against another.
 
 Keep the same `Cargo.lock` across all suites. Build the C++ worker
 first, then keep the same LAPACK-enabled Rust
@@ -894,10 +898,60 @@ totals and preserves the midpoint of even samples exactly.
 | `OBSERVATION` | Only one side was measured. No timing decision. |
 
 An `OVER` or `INVALID` result in the `required` scope fails the check.
-For the 173 `follow-up` pairs the tool still blocks any LinearSpan
+For the 209 `follow-up` pairs (out of 314 total pairs; 105 `required`),
+the tool still blocks any LinearSpan
 validation failure. It reports baseline errors separately. Supply all
 three main and ecosystem runs and five small runs per core type.
 Incomplete datasets, smoke runs and missing raw samples are rejected.
+
+## Runtime provenance, snapshots, and cross-commit diffing
+
+Every benchmark and oracle output records OSS-clean runtime provenance
+without using `build.rs` or any extra crate dependencies (enforced by
+`tools/check_policy.py` and `#![forbid(unsafe_code)]`).
+
+- **Rust CLI (`linearspan-bench`)**: `--bench-tsv`, `--bench-small-tsv`,
+  `--bench-v014-tsv`, `--bench-coverage-tsv`, `--sweeps-tsv`, `--oracles`,
+  and `--scipy` prepend `# key=value` provenance lines collected at runtime
+  by [provenance.rs](../../../crates/linearspan-bench/src/provenance.rs).
+  Run `cargo run -p linearspan-bench -- --provenance-json` to print the
+  same metadata as JSON.
+- **Python ecosystem driver (`tools/benchmark_ecosystem.py`)**: emits
+  `# key=value` provenance headers ahead of the TSV header (including
+  `python_version`, `numpy_version`, `scipy_version`, and path-free
+  `openblas_info`) and optionally writes `--metadata-json PATH`.
+- **OSS-cleanliness guarantee**: hostnames, usernames, local absolute
+  paths (`/home/...`, `/Users/...`, `C:\Users\...`, `/opt/...`),
+  emails, private/loopback IPv4 addresses, MAC addresses, machine
+  serials, and secrets are never collected and are rejected by both
+  Rust and Python sanitizers (`tools/provenance.py --check <files...>`).
+- **Snapshot archiving**: use [provenance.py](../../../tools/provenance.py)
+  to archive verified OSS-clean TSV and oracle artifacts alongside
+  `metadata.json` into
+  `docs/developer/verification/snapshots/<YYYY-MM-DD>_<short-sha>_<arch>/`:
+
+```bash
+uv run --project crates/linearspan-bench python tools/provenance.py \
+    --snapshot target/measurements/full-1.tsv target/measurements/ecosystem-1.tsv
+```
+
+- **Cross-commit benchmark diffing**:
+  [compare_benchmarks.py](../../../tools/compare_benchmarks.py) tolerates
+  `#` comment headers in TSVs and supports `--diff <old_tsv_or_dir> <new_tsv_or_dir>`
+  for single TSV files (standard, ecosystem, or sweep schemas) or snapshot
+  directories (aggregating repeated runs by median):
+
+```bash
+uv run --project crates/linearspan-bench python tools/compare_benchmarks.py \
+    --diff docs/developer/verification/snapshots/2026-12-20_oldsha_x86_64 \
+           docs/developer/verification/snapshots/2026-12-21_newsha_x86_64
+```
+
+`--diff` checks hardware, ISA, affinity (`cpu_affinity` / `single_cpu`),
+governor, and thread-budget compatibility, printing `WARNING:` notices to
+`stderr` on any mismatch or dirty working tree, and reports per-kernel
+speedup ratios, percentage deltas, baseline ratios, and regressions
+(default threshold `1.05×`, configurable via `--regression-threshold`).
 
 ## Reproducing the current suite
 
