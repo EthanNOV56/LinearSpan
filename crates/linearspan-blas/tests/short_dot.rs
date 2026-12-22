@@ -32,15 +32,28 @@ fn fixed_arrays_match_the_four_way_fma_order() {
             Err(Error::DimensionMismatch { expected, actual, .. }) if expected == N && actual == N - 1
         ));
     }
+    assert_eq!(
+        dot(black_box(&[]), black_box(&[])).unwrap().to_bits(),
+        0.0_f64.to_bits()
+    );
     check::<1>();
     check::<2>();
+    check::<3>();
     check::<4>();
+    check::<5>();
     check::<6>();
+    check::<7>();
     check::<8>();
+    check::<9>();
+    check::<15>();
     check::<16>();
+    check::<17>();
     check::<31>();
     check::<32>();
     check::<33>();
+    check::<63>();
+    check::<64>();
+    check::<65>();
 }
 
 #[test]

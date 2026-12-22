@@ -53,6 +53,44 @@ jobs:
             echo "::notice::Skipping native dot tests because AVX2 or FMA is unavailable"
           fi
 
+  verify-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install stable Rust and the MSRV
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustup toolchain install 1.88 --profile minimal
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: just
+      - name: Install numerical test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/numerics"
+          "$RUNNER_TEMP/numerics/bin/python" -m pip install numpy scipy
+          echo "$RUNNER_TEMP/numerics/bin" >> "$GITHUB_PATH"
+          echo "LINEARSPAN_PYTHON=$RUNNER_TEMP/numerics/bin/python" >> "$GITHUB_ENV"
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: just lint-no-simd
+      - run: just msrv
+      - run: cargo test --workspace
+      - run: cargo test --no-default-features --features dense,sparse
+      - name: Check zero-allocation BLAS hot loops on aarch64
+        run: |
+          cargo test -p linearspan-blas --test zero_alloc_blas
+          cargo test -p linearspan-blas --no-default-features --test zero_alloc_blas
+      - name: Check SIMD-vs-scalar differential parity on aarch64
+        run: |
+          cargo test -p linearspan-blas --test simd_parity
+          cargo test -p linearspan-blas --no-default-features --test simd_parity
+      - name: Check short dot products on aarch64
+        run: |
+          cargo test --release -p linearspan-blas --test short_dot -- --include-ignored --nocapture
+          cargo test --release -p linearspan-blas --no-default-features --test short_dot -- --include-ignored --nocapture
+
   miri:
     runs-on: ubuntu-24.04
     steps:
