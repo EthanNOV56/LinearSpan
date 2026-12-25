@@ -1713,9 +1713,9 @@ fn gensymeig_blocked_dsygst_1t_to_8t_zero_ulp_layouts_and_multiscale_equilibrate
 #[test]
 fn wave4b_symeig_and_values_only_1t_to_8t_zero_ulp_layouts_and_zero_alloc() {
     let orders: &[usize] = if cfg!(debug_assertions) {
-        &[128, 255, 256, 257, 512]
+        &[127, 128, 129, 255, 256, 257, 384, 511, 512, 513]
     } else {
-        &[128, 255, 256, 257, 512, 1024]
+        &[127, 128, 129, 255, 256, 257, 384, 511, 512, 513, 1024]
     };
 
     for &n in orders {
@@ -1811,8 +1811,9 @@ fn wave4b_symeig_and_values_only_1t_to_8t_zero_ulp_layouts_and_zero_alloc() {
     }
 
     // 3. Zero-allocation hot loops (`SymEig::factor_into` and `eigenvalues_only_into_with_par`)
-    //    plus `GenSymEig` strict-upper-triangle (`i < j`) stashed-U_B isolation at `N = 256, 512`.
-    for &n in &[256_usize, 512] {
+    //    plus `GenSymEig` strict-upper-triangle (`i < j`) stashed-U_B isolation across
+    //    neighboring / boundary orders (`128, 256, 291, 511, 512, 513`).
+    for &n in &[128_usize, 256, 291, 511, 512, 513] {
         let zero = Mat::zeros(n, n);
         let a = Mat::from_fn(n, n, |i, j| {
             (((i * 73 + j * 31 + i * j * 7 + 3) % 1009) as f64 - 504.0) / 256.0
@@ -1887,6 +1888,83 @@ fn wave4b_symeig_and_values_only_1t_to_8t_zero_ulp_layouts_and_zero_alloc() {
                 assert_eq!(x.to_bits(), y.to_bits(), "GenSymEig n={n} {threads}T[{k}]");
             }
             same_bits(g_par.eigenvectors(), g_seq.eigenvectors());
+        }
+    }
+
+    // Regression for odd `N = 129, 257, 513` where 1 pole deflates to `k = N - 1` (`128, 256, 512`,
+    // a multiple of 64 where `S` adds an 8-row cache-line stride pad): `dc_merge_bytes` must remain
+    // monotone non-decreasing across all deflated `k <= m` and thread counts.
+    for &n_odd in &[129_usize, 257, 513] {
+        let mut t_def = Mat::zeros(n_odd, n_odd);
+        t_def[(0, 0)] = 5.0;
+        for i in 1..n_odd {
+            t_def[(i, i)] = 2.0 + (i % 5) as f64 * 0.05;
+            if i + 1 < n_odd {
+                t_def[(i + 1, i)] = 1.0;
+                t_def[(i, i + 1)] = 1.0;
+            }
+        }
+        let ref_odd = SymEig::factor_with_par(t_def.as_ref(), Par::Seq).unwrap();
+        for threads in [2, 4, 8] {
+            let par_odd = SymEig::factor_with_par(t_def.as_ref(), Par::Threads(threads)).unwrap();
+            assert_eq!(par_odd.eigenvalues(), ref_odd.eigenvalues());
+            same_bits(par_odd.eigenvectors(), ref_odd.eigenvectors());
+        }
+    }
+
+    // 4. Wave 5b regression: owned thread-local scratch reuse across mixed descending/ascending
+    //    orders (`513 -> 128 -> 512 -> 384 -> 127`), post-error `NonFiniteInput` recovery with
+    //    exact canonical column-major `index` at `n > PARALLEL_COPY_MIN` (`n = 384, 512`, `4T`)
+    //    across both `ColMajor` and `RowMajor` views, and 0-ULP parity against fresh `factor_into`.
+    for &n_chk in &[513_usize, 128, 512, 384, 127] {
+        let a_cm = Mat::from_fn(n_chk, n_chk, |i, j| {
+            (((i * 113 + j * 47 + i * j * 13 + 11) % 997) as f64 - 498.0) / 128.0
+        });
+        let a_rm = a_cm.to_row_major();
+        if n_chk >= 384 {
+            let (bad_i, bad_j) = (17_usize, n_chk - 19);
+            let want_idx = bad_j * n_chk + bad_i;
+            let mut bad_cm = a_cm.clone();
+            bad_cm[(bad_i, bad_j)] = f64::NAN;
+            let mut bad_rm = a_rm.clone();
+            bad_rm[(bad_i, bad_j)] = f64::NEG_INFINITY;
+            for bad_view in [bad_cm.as_ref(), bad_rm.as_ref()] {
+                assert_eq!(
+                    SymEig::factor_with_par(bad_view, Par::Threads(4)).unwrap_err(),
+                    Error::NonFiniteInput {
+                        name: "a".to_owned(),
+                        index: want_idx,
+                    }
+                );
+            }
+        }
+        let mut fresh_buf = SymEigBuffer::new();
+        let mut fresh_ws = Workspace::new();
+        let fresh_ref =
+            SymEig::factor_into(a_cm.as_ref(), Par::Seq, &mut fresh_buf, &mut fresh_ws).unwrap();
+        for view in [a_cm.as_ref(), a_rm.as_ref()] {
+            for par in [
+                Par::Seq,
+                Par::Auto,
+                Par::Threads(2),
+                Par::Threads(4),
+                Par::Threads(8),
+            ] {
+                let owned = SymEig::factor_with_par(view, par).unwrap();
+                for (k, (&got, &want)) in owned
+                    .eigenvalues()
+                    .iter()
+                    .zip(fresh_ref.eigenvalues())
+                    .enumerate()
+                {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "wave5b owned n={n_chk} {par:?}[{k}]"
+                    );
+                }
+                same_bits(owned.eigenvectors(), fresh_ref.eigenvectors());
+            }
         }
     }
 }

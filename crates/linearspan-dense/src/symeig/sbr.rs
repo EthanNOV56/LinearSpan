@@ -13,9 +13,12 @@
 //!   $m_b = 8$ ($\le \text{SMALL\_DIM\_MAX} = 16$) hoisting $(U_{\text{tile}} = V_{\text{tile}} T_{\text{tile}}, V_{\text{tile}}^\top)$
 //!   outside the `WY_SLAB` loop and fused with Stage-1 `WY1` in a single parallel column-slab pass.
 //! - **Values-only fast path (`symeig_values_only_into`):** Skips Stage-2 reflector storage and
-//!   `WY1`/`WY2` completely, activating 2-stage SBR at $N \ge 512$ while preserving extreme-scale
+//!   `WY1`/`WY2` completely, activating 2-stage SBR at $N \ge 768$ while preserving extreme-scale
 //!   power-of-two equilibration, $2 \times 2$ hidden-low-part certification, Sturm leading-minor
 //!   certification, and modular prime rank witnesses.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::reuse::resize;
 use crate::spectral::{checked_reflector, parallel_segments};
@@ -23,26 +26,55 @@ use linearspan_blas::blas1::{ordered_dot, with_fma};
 use linearspan_blas::blas2::{gemv_panel_into, symv_lower_panel_into};
 use linearspan_blas::blas3::gemm_workspace_bytes;
 use linearspan_blas::{axpy, householder_reflector};
-use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
+use linearspan_core::{
+    Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, execute_chunks,
+};
 
 pub(super) use super::sbr_stage1::{dc_values_only_frame_bytes, tridiag_eig_dc_values_only};
 pub(crate) use super::sbr_stage1::{sy2sb_frame_bytes, sy2sb_with_frame};
-use super::tridiag::{ger_panel_col_major, sbr_gemm_with_frame as gemm_into_with_frame};
-use super::tridiag_eig_qr;
+use super::tridiag::sbr_gemm_with_frame as gemm_into_with_frame;
+use super::{SymEigBuffer, tridiag_eig_qr};
+
+const MAX_OWNED_SCRATCH_BYTES: usize = 48 * 1024 * 1024;
+
+pub(super) fn with_owned_symeig_scratch<R>(
+    f: impl FnOnce(&mut SymEigBuffer, &mut Workspace) -> Result<R>,
+) -> Result<R> {
+    std::thread_local! {
+        static CACHE: core::cell::RefCell<(SymEigBuffer, Workspace)> =
+            core::cell::RefCell::new((SymEigBuffer::new(), Workspace::new()));
+    }
+    struct Reset<'a>(&'a mut SymEigBuffer, &'a mut Workspace);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.trim_owned_scratch(self.1, MAX_OWNED_SCRATCH_BYTES);
+        }
+    }
+    CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let (buf, ws) = &mut *guard;
+            ws.reset();
+            let clean = Reset(buf, ws);
+            f(clean.0, clean.1)
+        } else {
+            f(&mut SymEigBuffer::new(), &mut Workspace::new())
+        }
+    })
+}
 
 /// Strict dimension-only crossover gating full-eigenvector 2-stage SBR ($N \ge 4096$, where the
 /// $64\text{ MiB}$ symmetric lower triangle spills L3 cache). Strictly independent of [`Par`] so
 /// `1T == NT` remains `0`-ULP identical and $N \le 2048$ incurs zero regression.
 pub(crate) const SYMEIG_SBR_FULL_THRESHOLD: usize = 4096;
 
-/// Dimension-only crossover gating values-only 2-stage SBR ($c_{\text{wy}} = 0$, $N \ge 512$).
-/// Below $N = 512$, the symmetric lower triangle ($\le 1\text{ MiB}$) fits inside L2/L3 cache so
-/// 1-stage `dsytrd` avoids Stage-2's $6 b N^2$ bulge-chasing overhead.
+/// Dimension-only crossover gating values-only 2-stage SBR ($c_{\text{wy}} = 0$, $N \ge 768$).
+/// Below $N = 768$, the symmetric lower triangle ($\le 2.25\text{ MiB}$) fits inside per-core L2/L3
+/// slice cache so 1-stage `dsytrd` avoids Stage-2's $6 b N^2$ bulge-chasing overhead.
 #[allow(
     dead_code,
     reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
 )]
-pub(crate) const SYMEIG_SBR_VALUES_THRESHOLD: usize = 512;
+pub(crate) const SYMEIG_SBR_VALUES_THRESHOLD: usize = 768;
 
 /// Semi-bandwidth $b$ for large-$N$ ($N \ge 1024$) Stage-1 band reduction (`ldab = 2 * b = 64`,
 /// giving odd skew-band column stride `63` free of cache-set aliasing).
@@ -87,6 +119,489 @@ const WY_SLAB: usize = 192;
 
 /// Maximum worker partitions for fused `WY2` + `WY1` slab execution.
 const MAX_WY_WORKERS: usize = 8;
+
+/// Build the upper-triangular $k \times k$ compact-WY factor $T$ (`dlarft`, column-major) for a
+/// column-major unit-lower-trapezoidal reflector panel `v` ($m \times k$, $k \le 64$) using stack
+/// scratch only (`0` workspace bytes).
+pub(crate) fn build_panel_wy_t(
+    v: MatRef<'_, f64>,
+    taus: &[f64],
+    t_col_major: &mut [f64],
+) -> Result<()> {
+    let m = v.nrows();
+    let k = taus.len();
+    t_col_major[..k * k].fill(0.0);
+    let mut z = [0.0_f64; 64];
+    for j in 0..k {
+        let tau_j = taus[j];
+        t_col_major[j * k + j] = tau_j;
+        if j == 0 || tau_j == 0.0 {
+            continue;
+        }
+        for (r, slot) in z.iter_mut().enumerate().take(j) {
+            *slot = -tau_j * v[(j, r)];
+        }
+        if j + 1 < m {
+            let v_bot_left = v.submatrix(j + 1, 0, m - j - 1, j)?;
+            let v_col = v.col(j)?;
+            let v_slice = v_col
+                .try_as_col_major_slice()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "build_panel_wy_t requires column-major panel".to_owned(),
+                })?;
+            gemv_panel_into(
+                1.0,
+                &mut z[..j],
+                -tau_j,
+                v_bot_left.transpose(),
+                &v_slice[j + 1..m],
+            )?;
+        }
+        with_fma(
+            #[inline(always)]
+            || {
+                for (c, &zc) in z.iter().enumerate().take(j) {
+                    for r in 0..=c {
+                        t_col_major[j * k + r] =
+                            zc.mul_add(t_col_major[c * k + r], t_col_major[j * k + r]);
+                    }
+                }
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Rank-1 column-major panel update $A \leftarrow A + \alpha x y^\top$ without per-call full-view
+/// finiteness scans on skew-band strided submatrices.
+#[inline]
+pub(crate) fn ger_panel_col_major(
+    alpha: f64,
+    x: &[f64],
+    y: &[f64],
+    mut a: MatMut<'_, f64>,
+) -> Result<()> {
+    let (m, n) = a.shape();
+    if alpha == 0.0 || m == 0 || n == 0 {
+        return Ok(());
+    }
+    with_fma(
+        #[inline(always)]
+        || {
+            let mut j = 0_usize;
+            while j + 4 <= n {
+                if let Some([c0, c1, c2, c3]) = a.col_slices_4_mut(0, j, m) {
+                    let (a0, a1, a2, a3) = (
+                        alpha * y[j],
+                        alpha * y[j + 1],
+                        alpha * y[j + 2],
+                        alpha * y[j + 3],
+                    );
+                    for ((((d0, d1), d2), d3), &xi) in c0
+                        .iter_mut()
+                        .zip(c1.iter_mut())
+                        .zip(c2.iter_mut())
+                        .zip(c3.iter_mut())
+                        .zip(x.iter())
+                    {
+                        *d0 = a0.mul_add(xi, *d0);
+                        *d1 = a1.mul_add(xi, *d1);
+                        *d2 = a2.mul_add(xi, *d2);
+                        *d3 = a3.mul_add(xi, *d3);
+                    }
+                    j += 4;
+                } else {
+                    break;
+                }
+            }
+            while j < n {
+                let aj = alpha * y[j];
+                if aj != 0.0 {
+                    let col = a
+                        .col_slice_mut(0, j, m)
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "ger_panel_col_major requires unit-row-stride view".to_owned(),
+                        })?;
+                    for (d, &xi) in col.iter_mut().zip(x.iter()) {
+                        *d = aj.mul_add(xi, *d);
+                    }
+                }
+                j += 1;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Maximum safeguarded rational secular iterations per eigenvalue before failing closed.
+const MAX_SECULAR_ITERS: usize = 120;
+const MAX_ROOT_WORKERS: usize = 8;
+const MAX_ROOT_STRIPS: usize = 128;
+
+/// Shifted secular root $\hat{\lambda}_j = \delta_{\text{origin\_idx}} + \tau_j$ preserving full
+/// 53-bit relative accuracy on $\hat{\lambda}_j - \delta_i = (\delta_{\text{origin\_idx}} - \delta_i) + \tau_j$.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SecularRoot {
+    pub(super) origin_idx: usize,
+    pub(super) tau: f64,
+    pub(super) lam: f64,
+}
+
+#[inline]
+fn secular_side_origin(poles: &[f64], weights: &[f64], pole_orig: f64, tau: f64) -> (f64, f64) {
+    let weights = &weights[..poles.len()];
+    with_fma(
+        #[inline(always)]
+        || {
+            let (p_chunks, p_tail) = poles.as_chunks::<4>();
+            let (w_chunks, w_tail) = weights.as_chunks::<4>();
+            let mut value = [0.0_f64; 4];
+            let mut derivative = [0.0_f64; 4];
+            for (pc, wc) in p_chunks.iter().zip(w_chunks) {
+                for l in 0..4 {
+                    let ratio = wc[l] / ((pc[l] - pole_orig) - tau);
+                    value[l] = ratio.mul_add(wc[l], value[l]);
+                    derivative[l] = ratio.mul_add(ratio, derivative[l]);
+                }
+            }
+            let sum = |a: [f64; 4]| (a[0] + a[1]) + (a[2] + a[3]);
+            let (mut value, mut derivative) = (sum(value), sum(derivative));
+            for (&p, &w) in p_tail.iter().zip(w_tail) {
+                let ratio = w / ((p - pole_orig) - tau);
+                value = ratio.mul_add(w, value);
+                derivative = ratio.mul_add(ratio, derivative);
+            }
+            (value, derivative)
+        },
+    )
+}
+
+#[inline]
+fn eval_secular_origin(
+    poles: &[f64],
+    z: &[f64],
+    pole_orig: f64,
+    rho_inv: f64,
+    j: usize,
+    tau: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let mid = j + 1;
+    let (psi, dpsi) = secular_side_origin(&poles[..mid], &z[..mid], pole_orig, tau);
+    let (phi, dphi) = secular_side_origin(&poles[mid..], &z[mid..], pole_orig, tau);
+
+    let pos = rho_inv + phi;
+    let f = pos + psi;
+    let f_prime = dpsi + dphi;
+    let err_f = f64::EPSILON * (8.0 * (pos - psi) + tau.abs() * f_prime);
+    (f, psi, phi, dpsi, dphi, err_f)
+}
+
+#[inline]
+fn interior_rational_step(f: f64, dpsi: f64, dphi: f64, dj: f64, dj1: f64) -> f64 {
+    let prod = dj * dj1;
+    let b = f * prod;
+    let a = (dj + dj1).mul_add(f, -prod * (dpsi + dphi));
+    let c = f - dj.mul_add(dpsi, dj1 * dphi);
+    let disc = (a * a - 4.0 * b * c).max(0.0).sqrt();
+
+    if a >= 0.0 {
+        let denom = a + disc;
+        if denom == 0.0 { 0.0 } else { (2.0 * b) / denom }
+    } else if c != 0.0 {
+        (a - disc) / (2.0 * c)
+    } else {
+        -f / (dpsi + dphi)
+    }
+}
+
+#[inline]
+fn exterior_rational_step(f: f64, dpsi_total: f64, z_last: f64, dr: f64) -> f64 {
+    let z2_last = z_last * z_last;
+    let dpsi_last = z2_last / (dr * dr);
+    let h1 = (dpsi_total - dpsi_last).max(0.0);
+    if h1 == 0.0 {
+        let c1 = f - dr * dpsi_total;
+        return if c1 > 0.0 {
+            (f * dr) / c1
+        } else {
+            -f / dpsi_total
+        };
+    }
+
+    let h0 = f - z2_last / dr;
+    let b_ext = h0 - h1 * dr;
+    let c_ext = f * dr;
+    let disc = (b_ext * b_ext - 4.0 * h1 * c_ext).max(0.0).sqrt();
+
+    if b_ext >= 0.0 {
+        let denom = b_ext + disc;
+        if denom == 0.0 {
+            0.0
+        } else {
+            (-2.0 * c_ext) / denom
+        }
+    } else {
+        (-b_ext + disc) / (2.0 * h1)
+    }
+}
+
+#[inline]
+fn safeguarded_bisect(tau_lo: f64, tau_hi: f64) -> f64 {
+    if tau_lo > 0.0 && tau_hi > 64.0 * tau_lo {
+        (tau_lo * tau_hi).sqrt()
+    } else if tau_hi < 0.0 && tau_lo < 64.0 * tau_hi {
+        -((tau_lo * tau_hi).sqrt())
+    } else {
+        0.5 * (tau_lo + tau_hi)
+    }
+}
+
+/// Solve the $j$-th root ($0 \le j < k$) of $1 + \rho \sum_{i=0}^{k-1} \frac{z_i^2}{\delta_i - \lambda} = 0$
+/// (`LAPACK dlaed4`), where `poles` is strictly ascending, `rho > 0`, and $\|z\|_2 = 1$.
+pub(super) fn solve_secular_dlaed4(
+    poles: &[f64],
+    z: &[f64],
+    rho: f64,
+    j: usize,
+) -> Result<SecularRoot> {
+    let k = poles.len();
+    if k == 1 {
+        let tau = rho * z[0] * z[0];
+        return Ok(SecularRoot {
+            origin_idx: 0,
+            tau,
+            lam: poles[0] + tau,
+        });
+    }
+
+    let rho_inv = 1.0 / rho;
+    let (origin_idx, pole_orig, mut tau_lo, mut tau_hi, mut tau) = if j + 1 < k {
+        let pj = poles[j];
+        let pj1 = poles[j + 1];
+        let h = pj1 - pj;
+        let tau_mid = 0.5 * h;
+        let (f_mid, psi_mid, phi_mid, dpsi_mid, dphi_mid, err_mid) =
+            eval_secular_origin(poles, z, pj, rho_inv, j, tau_mid);
+        if f_mid.abs() <= err_mid {
+            return Ok(SecularRoot {
+                origin_idx: j,
+                tau: tau_mid,
+                lam: pj + tau_mid,
+            });
+        }
+
+        if f_mid > 0.0 {
+            let hi = tau_mid;
+            let lo = (0.5 * (z[j] * z[j]) / (rho_inv + phi_mid))
+                .min(0.5 * hi)
+                .max(f64::MIN_POSITIVE);
+            let eta = interior_rational_step(f_mid, dpsi_mid, dphi_mid, -tau_mid, h - tau_mid);
+            let cand = tau_mid + eta;
+            let init = if cand > lo && cand < hi {
+                cand
+            } else {
+                safeguarded_bisect(lo, hi)
+            };
+            (j, pj, lo, hi, init)
+        } else {
+            let orig = j + 1;
+            let lo = -0.5 * h;
+            let abs_psi = (-psi_mid).max(rho_inv);
+            let hi = (-0.5 * (z[orig] * z[orig]) / abs_psi)
+                .max(0.5 * lo)
+                .min(-f64::MIN_POSITIVE);
+            let eta = interior_rational_step(f_mid, dpsi_mid, dphi_mid, -0.5 * h, 0.5 * h);
+            let cand = lo + eta;
+            let init = if cand > lo && cand < hi {
+                cand
+            } else {
+                safeguarded_bisect(lo, hi)
+            };
+            (orig, pj1, lo, hi, init)
+        }
+    } else {
+        let orig = k - 1;
+        let p_last = poles[orig];
+        let upper = rho * (1.0 + 16.0 * f64::EPSILON);
+        let tau_mid = 0.5 * upper;
+        let (f_mid, _psi_mid, _phi_mid, dpsi_mid, _dphi_mid, err_mid) =
+            eval_secular_origin(poles, z, p_last, rho_inv, orig, tau_mid);
+        if f_mid.abs() <= err_mid {
+            return Ok(SecularRoot {
+                origin_idx: orig,
+                tau: tau_mid,
+                lam: p_last + tau_mid,
+            });
+        }
+
+        let (lo, hi) = if f_mid > 0.0 {
+            let hi = tau_mid;
+            let lo = (0.5 * rho * z[orig] * z[orig])
+                .min(0.5 * hi)
+                .max(f64::MIN_POSITIVE);
+            (lo, hi)
+        } else {
+            (tau_mid, upper)
+        };
+        let eta = exterior_rational_step(f_mid, dpsi_mid, z[orig], -tau_mid);
+        let cand = tau_mid + eta;
+        let init = if cand > lo && cand < hi {
+            cand
+        } else {
+            safeguarded_bisect(lo, hi)
+        };
+        (orig, p_last, lo, hi, init)
+    };
+
+    let mut prev_abs_f = f64::INFINITY;
+    let mut slow_steps = 0_u32;
+
+    for _iter in 0..MAX_SECULAR_ITERS {
+        let (f, _psi, _phi, dpsi, dphi, err_f) =
+            eval_secular_origin(poles, z, pole_orig, rho_inv, j, tau);
+
+        if f < 0.0 {
+            tau_lo = tau_lo.max(tau);
+        } else if f > 0.0 {
+            tau_hi = tau_hi.min(tau);
+        } else {
+            return Ok(SecularRoot {
+                origin_idx,
+                tau,
+                lam: pole_orig + tau,
+            });
+        }
+
+        let scale_tau = tau_lo.abs().max(tau_hi.abs());
+        if f.abs() <= err_f || (tau_hi - tau_lo) <= 2.0 * f64::EPSILON * scale_tau {
+            return Ok(SecularRoot {
+                origin_idx,
+                tau,
+                lam: pole_orig + tau,
+            });
+        }
+
+        if f.abs() > 0.5 * prev_abs_f {
+            slow_steps += 1;
+        } else {
+            slow_steps = 0;
+        }
+        prev_abs_f = f.abs();
+
+        let eta = if j + 1 < k {
+            interior_rational_step(
+                f,
+                dpsi,
+                dphi,
+                (poles[j] - pole_orig) - tau,
+                (poles[j + 1] - pole_orig) - tau,
+            )
+        } else {
+            exterior_rational_step(f, dpsi, z[k - 1], (poles[k - 1] - pole_orig) - tau)
+        };
+
+        let cand = tau + eta;
+        tau = if slow_steps < 2 && cand > tau_lo && cand < tau_hi {
+            cand
+        } else {
+            slow_steps = 0;
+            safeguarded_bisect(tau_lo, tau_hi)
+        };
+    }
+
+    Err(Error::ConvergenceFailure {
+        algorithm: "tridiag_eig_dc::dlaed4".to_owned(),
+        iterations: MAX_SECULAR_ITERS,
+        detail: format!(
+            "secular root j={j}/{k} failed to converge in bracket [{tau_lo:.3e}, {tau_hi:.3e}]"
+        ),
+    })
+}
+
+/// Solve all `k` secular roots via `dlaed4` using dynamic 8-root work-stealing chunks so variable
+/// root iteration counts and heterogeneous P/E cores finish simultaneously (`0`-ULP `1T == NT`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared dynamic secular root solver borrows pre-split pole, weight, output, and scratch slices."
+)]
+pub(super) fn solve_secular_roots_dynamic(
+    poles: &[f64],
+    z_act: &[f64],
+    rho_eff: f64,
+    par: Par,
+    min_cols: usize,
+    roots_origin: &mut [usize],
+    roots_tau_lam: &mut [f64],
+) -> Result<()> {
+    let k = poles.len();
+    let r_parts = if cfg!(feature = "rayon") && k >= min_cols {
+        par.partition_budget().min(MAX_ROOT_WORKERS)
+    } else {
+        1
+    };
+    if r_parts <= 1 {
+        for (j, (os, [ts, ls])) in roots_origin
+            .iter_mut()
+            .zip(roots_tau_lam.as_chunks_mut::<2>().0)
+            .enumerate()
+        {
+            let r = solve_secular_dlaed4(poles, z_act, rho_eff, j)?;
+            (*os, *ts, *ls) = (r.origin_idx, r.tau, r.lam);
+        }
+        return Ok(());
+    }
+    let cw = 8 * k.div_ceil(8 * MAX_ROOT_STRIPS).max(1);
+    let nchunks = k.div_ceil(cw);
+    type RootChunk<'a> = (usize, &'a mut [usize], &'a mut [f64]);
+    let mut c_slots: [Mutex<Option<RootChunk<'_>>>; MAX_ROOT_STRIPS] =
+        [const { Mutex::new(None) }; MAX_ROOT_STRIPS];
+    let (mut ro_rem, mut rtl_rem) = (roots_origin, roots_tau_lam);
+    for (c, slot) in c_slots.iter_mut().enumerate().take(nchunks) {
+        let st = c * cw;
+        let w = (k - st).min(cw);
+        let (ro_c, ro_n) = ro_rem.split_at_mut(w);
+        let (rtl_c, rtl_n) = rtl_rem.split_at_mut(2 * w);
+        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((st, ro_c, rtl_c));
+        (ro_rem, rtl_rem) = (ro_n, rtl_n);
+    }
+    let w_errs: [Mutex<Result<()>>; MAX_ROOT_WORKERS] =
+        [const { Mutex::new(Ok(())) }; MAX_ROOT_WORKERS];
+    let next_c = AtomicUsize::new(0);
+    execute_chunks(par, r_parts, 1, |ws, we| {
+        for err_slot in &w_errs[ws..we] {
+            loop {
+                let ci = next_c.fetch_add(1, Ordering::Relaxed);
+                if ci >= nchunks {
+                    break;
+                }
+                let Some((st, ro_c, rtl_c)) =
+                    c_slots[ci].lock().unwrap_or_else(|e| e.into_inner()).take()
+                else {
+                    continue;
+                };
+                let res = (|| -> Result<()> {
+                    for (loc, (os, [ts, ls])) in ro_c
+                        .iter_mut()
+                        .zip(rtl_c.as_chunks_mut::<2>().0)
+                        .enumerate()
+                    {
+                        let r = solve_secular_dlaed4(poles, z_act, rho_eff, st + loc)?;
+                        (*os, *ts, *ls) = (r.origin_idx, r.tau, r.lam);
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Err(err);
+                    break;
+                }
+            }
+        }
+    });
+    for slot in w_errs.into_iter().take(r_parts) {
+        slot.into_inner().unwrap_or_else(|e| e.into_inner())?;
+    }
+    Ok(())
+}
 
 #[inline]
 const fn alloc_overflow() -> Error {
@@ -1264,7 +1779,7 @@ mod tests {
 
     #[test]
     fn values_only_preserves_600_decade_scales_sturm_rank_witness_and_zero_workspace_growth() {
-        let orders: &[usize] = if cfg!(miri) { &[33] } else { &[261, 517] };
+        let orders: &[usize] = if cfg!(miri) { &[33] } else { &[261, 517, 773] };
         for &n in orders {
             let mut ws = Workspace::new();
             let mut out = vec![0.0; n];
@@ -1435,7 +1950,7 @@ mod tests {
         let orders: &[(usize, Option<usize>)] = if cfg!(miri) {
             &[(15, Some(8))]
         } else {
-            &[(33, Some(8)), (516, None)]
+            &[(33, Some(8)), (516, None), (771, None)]
         };
 
         for &(n, forced_band) in orders {

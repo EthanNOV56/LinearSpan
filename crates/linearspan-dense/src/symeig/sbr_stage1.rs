@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::spectral::{checked_reflector, parallel_segments};
+use linearspan_blas::blas1::with_fma;
 use linearspan_blas::blas2::gemv_panel_into;
 use linearspan_blas::blas3::{gemm_workspace_bytes, gemmt_workspace_bytes};
 use linearspan_blas::{apply_givens_cols, givens_rotation, householder_reflector};
@@ -19,7 +20,7 @@ use linearspan_core::{
     validate_finite_slice_named,
 };
 
-use super::sbr::{SBR_B_LARGE, panel_gemm_par};
+use super::sbr::{SBR_B_LARGE, panel_gemm_par, solve_secular_roots_dynamic};
 use super::tridiag::{
     build_panel_wy_t, ger_panel_col_major, sbr_gemm_with_frame as gemm_into_with_frame,
     sbr_gemmt_lower_with_frame,
@@ -541,183 +542,206 @@ const VALS_MERGE_USIZE_MULT: usize = 4;
 const PROD_RENORM_LO: f64 = crate::pow2_f64(-256);
 const PROD_RENORM_HI: f64 = crate::pow2_f64(256);
 
-/// Solve all `k` secular roots via `dlaed4` using dynamic 8-root work-stealing chunks so variable
-/// root iteration counts and heterogeneous P/E cores finish simultaneously (`0`-ULP `1T == NT`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Shared dynamic secular root solver borrows pre-split pole, weight, output, and scratch slices."
-)]
-pub(super) fn solve_secular_roots_dynamic(
-    poles: &[f64],
-    z_act: &[f64],
-    rho_eff: f64,
-    par: Par,
-    min_cols: usize,
-    roots_origin: &mut [usize],
-    roots_tau_lam: &mut [f64],
-    scratch_pool: &mut [f64],
-) -> Result<()> {
-    let k = poles.len();
-    let r_parts = if cfg!(feature = "rayon") && k >= min_cols {
-        par.partition_budget()
-            .min(MAX_SYMM_WORKERS)
-            .min(scratch_pool.len() / k)
-    } else {
-        1
-    };
-    if r_parts <= 1 {
-        let sp = &mut scratch_pool[..k];
-        for (j, (os, [ts, ls])) in roots_origin
-            .iter_mut()
-            .zip(roots_tau_lam.as_chunks_mut::<2>().0)
-            .enumerate()
-        {
-            let r = super::dc::solve_secular_dlaed4(poles, z_act, rho_eff, j, sp)?;
-            (*os, *ts, *ls) = (r.origin_idx, r.tau, r.lam);
-        }
-        return Ok(());
-    }
-    let cw = 8 * k.div_ceil(8 * MAX_SYMM_STRIPS).max(1);
-    let nchunks = k.div_ceil(cw);
-    type RootChunk<'a> = (usize, &'a mut [usize], &'a mut [f64]);
-    let mut c_slots: [Mutex<Option<RootChunk<'_>>>; MAX_SYMM_STRIPS] =
-        [const { Mutex::new(None) }; MAX_SYMM_STRIPS];
-    let (mut ro_rem, mut rtl_rem) = (roots_origin, roots_tau_lam);
-    for (c, slot) in c_slots.iter_mut().enumerate().take(nchunks) {
-        let st = c * cw;
-        let w = (k - st).min(cw);
-        let (ro_c, ro_n) = ro_rem.split_at_mut(w);
-        let (rtl_c, rtl_n) = rtl_rem.split_at_mut(2 * w);
-        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((st, ro_c, rtl_c));
-        (ro_rem, rtl_rem) = (ro_n, rtl_n);
-    }
-    let mut w_sc: [Mutex<Option<&mut [f64]>>; MAX_SYMM_WORKERS] =
-        [const { Mutex::new(None) }; MAX_SYMM_WORKERS];
-    let w_errs: [Mutex<Result<()>>; MAX_SYMM_WORKERS] =
-        [const { Mutex::new(Ok(())) }; MAX_SYMM_WORKERS];
-    let mut sc_rem = &mut scratch_pool[..r_parts * k];
-    for slot in w_sc.iter_mut().take(r_parts) {
-        let (sp, tail) = sc_rem.split_at_mut(k);
-        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(sp);
-        sc_rem = tail;
-    }
-    let next_c = AtomicUsize::new(0);
-    execute_chunks(par, r_parts, 1, |ws, we| {
-        for wi in ws..we {
-            let Some(sp) = w_sc[wi].lock().unwrap_or_else(|e| e.into_inner()).take() else {
-                continue;
-            };
-            loop {
-                let ci = next_c.fetch_add(1, Ordering::Relaxed);
-                if ci >= nchunks {
-                    break;
-                }
-                let Some((st, ro_c, rtl_c)) =
-                    c_slots[ci].lock().unwrap_or_else(|e| e.into_inner()).take()
-                else {
-                    continue;
-                };
-                let res = (|| -> Result<()> {
-                    for (loc, (os, [ts, ls])) in ro_c
-                        .iter_mut()
-                        .zip(rtl_c.as_chunks_mut::<2>().0)
-                        .enumerate()
-                    {
-                        let r =
-                            super::dc::solve_secular_dlaed4(poles, z_act, rho_eff, st + loc, sp)?;
-                        (*os, *ts, *ls) = (r.origin_idx, r.tau, r.lam);
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = res {
-                    *w_errs[wi].lock().unwrap_or_else(|e| e.into_inner()) = Err(err);
-                    break;
-                }
-            }
-        }
-    });
-    for slot in w_errs.into_iter().take(r_parts) {
-        slot.into_inner().unwrap_or_else(|e| e.into_inner())?;
-    }
-    Ok(())
-}
-
 #[inline]
 fn renorm_mant(v: &mut f64, exp_acc: &mut i64, sign: i64) {
-    if *v > 0.0 && *v < PROD_RENORM_LO {
+    while *v > 0.0 && *v < PROD_RENORM_LO {
         *v = scale_by_pow2_exp(*v, 256);
         *exp_acc -= 256 * sign;
-    } else if *v > PROD_RENORM_HI {
+    }
+    while *v > PROD_RENORM_HI && v.is_finite() {
         *v = scale_by_pow2_exp(*v, -256);
         *exp_acc += 256 * sign;
     }
 }
 
 /// Recompute the exact Gu–Eisenstat (1994) Löwner rank-1 vector $\hat{z} \in \mathbb{R}^k$ using
-/// multiply-accumulated numerator/denominator mantissas (`1` division per row on well-separated
-/// poles) and an integer binary-exponent accumulator so intermediate products never overflow or
-/// underflow `f64` at any matrix dimension $k$.
+/// 4-lane multiply-accumulated numerator/denominator mantissas (`1` division per row on
+/// well-separated poles), precomputed contiguous `(root_p_orig, root_tau)` slices, and an integer
+/// binary-exponent accumulator so intermediate products never overflow or underflow `f64`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal Gu-Eisenstat driver populates caller-provided contiguous pole/tau scratch."
+)]
 pub(super) fn reconstruct_gu_eisenstat_z(
     poles: &[f64],
     orig_z: &[f64],
     roots_origin: &[usize],
     roots_tau_lam: &[f64],
     rho: f64,
+    root_p_orig: &mut [f64],
+    root_tau: &mut [f64],
     z_hat: &mut [f64],
     par: Par,
 ) -> Result<()> {
     let k = poles.len();
-    let (last_orig, last_tau) = (roots_origin[k - 1], roots_tau_lam[2 * (k - 1)]);
-    parallel_segments(par, z_hat, 384, |start, values| {
-        for (local, slot) in values.iter_mut().enumerate() {
-            let i = start + local;
-            let di = poles[i];
-            let mut mant = super::dc::diff_from_pole(poles, last_orig, last_tau, i) / rho;
-            let mut exp_acc = 0_i64;
-            while mant > 0.0 && mant < PROD_RENORM_LO {
-                mant = scale_by_pow2_exp(mant, 256);
-                exp_acc -= 256;
-            }
-            let (mut num_m, mut den_m) = (1.0_f64, 1.0_f64);
-            let mut step = |num: f64, den: f64| {
-                if num >= 1.0e-60 && den >= 1.0e-60 {
-                    num_m *= num;
-                    den_m *= den;
-                    renorm_mant(&mut num_m, &mut exp_acc, 1);
-                    renorm_mant(&mut den_m, &mut exp_acc, -1);
-                } else {
-                    mant *= num / den;
-                    renorm_mant(&mut mant, &mut exp_acc, 1);
-                }
-            };
-            for (m, &orig_m) in roots_origin.iter().enumerate().take(i) {
-                step(
-                    -super::dc::diff_from_pole(poles, orig_m, roots_tau_lam[2 * m], i),
-                    di - poles[m],
-                );
-            }
-            for (m, &orig_m) in roots_origin.iter().enumerate().take(k - 1).skip(i) {
-                step(
-                    super::dc::diff_from_pole(poles, orig_m, roots_tau_lam[2 * m], i),
-                    poles[m + 1] - di,
-                );
-            }
-            mant = (mant / den_m) * num_m;
-            let mag = if mant <= 0.0 {
-                0.0
-            } else {
-                let half_exp = exp_acc.div_euclid(2);
-                let odd_scale = if exp_acc.rem_euclid(2) == 1 {
-                    core::f64::consts::SQRT_2
-                } else {
-                    1.0
+    for ((po, rt), (&orig_m, [tau_m, _])) in root_p_orig
+        .iter_mut()
+        .zip(root_tau.iter_mut())
+        .zip(roots_origin.iter().zip(roots_tau_lam.as_chunks::<2>().0))
+    {
+        *po = poles[orig_m];
+        *rt = *tau_m;
+    }
+    let root_po_ref = &*root_p_orig;
+    let root_tau_ref = &*root_tau;
+    let (last_po, last_tau) = (root_po_ref[k - 1], root_tau_ref[k - 1]);
+
+    let compute_chunk = |start: usize, values: &mut [f64]| {
+        with_fma(
+            #[inline(always)]
+            || {
+                let step = |num: f64,
+                            den: f64,
+                            num_m: &mut f64,
+                            den_m: &mut f64,
+                            mant: &mut f64,
+                            exp_acc: &mut i64| {
+                    if num >= 1.0e-60 && den >= 1.0e-60 {
+                        *num_m *= num;
+                        *den_m *= den;
+                        renorm_mant(num_m, exp_acc, 1);
+                        renorm_mant(den_m, exp_acc, -1);
+                    } else {
+                        *mant *= num / den;
+                        renorm_mant(mant, exp_acc, 1);
+                    }
                 };
-                scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
-            };
-            *slot = mag.copysign(orig_z[i]);
+                for (local, slot) in values.iter_mut().enumerate() {
+                    let i = start + local;
+                    let di = poles[i];
+                    let mut mant = ((last_po - di) + last_tau) / rho;
+                    let mut exp_acc = 0_i64;
+                    renorm_mant(&mut mant, &mut exp_acc, 1);
+                    let (mut num_m, mut den_m) = (1.0_f64, 1.0_f64);
+
+                    let mut accum_range = |po_s: &[f64],
+                                           rt_s: &[f64],
+                                           pl_s: &[f64],
+                                           negate: bool| {
+                        let (po_c, po_t) = po_s.as_chunks::<4>();
+                        let (rt_c, rt_t) = rt_s.as_chunks::<4>();
+                        let (pl_c, pl_t) = pl_s.as_chunks::<4>();
+                        for ((po, rt), pl) in po_c.iter().zip(rt_c).zip(pl_c) {
+                            let (n0, n1, n2, n3, d0, d1, d2, d3) = if negate {
+                                (
+                                    -((po[0] - di) + rt[0]),
+                                    -((po[1] - di) + rt[1]),
+                                    -((po[2] - di) + rt[2]),
+                                    -((po[3] - di) + rt[3]),
+                                    di - pl[0],
+                                    di - pl[1],
+                                    di - pl[2],
+                                    di - pl[3],
+                                )
+                            } else {
+                                (
+                                    (po[0] - di) + rt[0],
+                                    (po[1] - di) + rt[1],
+                                    (po[2] - di) + rt[2],
+                                    (po[3] - di) + rt[3],
+                                    pl[0] - di,
+                                    pl[1] - di,
+                                    pl[2] - di,
+                                    pl[3] - di,
+                                )
+                            };
+                            if n0 >= 1.0e-35
+                                && n1 >= 1.0e-35
+                                && n2 >= 1.0e-35
+                                && n3 >= 1.0e-35
+                                && d0 >= 1.0e-35
+                                && d1 >= 1.0e-35
+                                && d2 >= 1.0e-35
+                                && d3 >= 1.0e-35
+                            {
+                                num_m *= (n0 * n1) * (n2 * n3);
+                                den_m *= (d0 * d1) * (d2 * d3);
+                                if !(PROD_RENORM_LO..=PROD_RENORM_HI).contains(&num_m) {
+                                    renorm_mant(&mut num_m, &mut exp_acc, 1);
+                                }
+                                if !(PROD_RENORM_LO..=PROD_RENORM_HI).contains(&den_m) {
+                                    renorm_mant(&mut den_m, &mut exp_acc, -1);
+                                }
+                            } else {
+                                for (&nv, &dv) in [n0, n1, n2, n3].iter().zip(&[d0, d1, d2, d3]) {
+                                    step(nv, dv, &mut num_m, &mut den_m, &mut mant, &mut exp_acc);
+                                }
+                            }
+                        }
+                        for ((&po, &rt), &pl) in po_t.iter().zip(rt_t).zip(pl_t) {
+                            let (nv, dv) = if negate {
+                                (-((po - di) + rt), di - pl)
+                            } else {
+                                ((po - di) + rt, pl - di)
+                            };
+                            step(nv, dv, &mut num_m, &mut den_m, &mut mant, &mut exp_acc);
+                        }
+                    };
+                    accum_range(&root_po_ref[..i], &root_tau_ref[..i], &poles[..i], true);
+                    accum_range(
+                        &root_po_ref[i..k - 1],
+                        &root_tau_ref[i..k - 1],
+                        &poles[i + 1..k],
+                        false,
+                    );
+
+                    mant = (mant / den_m) * num_m;
+                    let mag = if mant <= 0.0 {
+                        0.0
+                    } else {
+                        let half_exp = exp_acc.div_euclid(2);
+                        let odd_scale = if exp_acc.rem_euclid(2) == 1 {
+                            core::f64::consts::SQRT_2
+                        } else {
+                            1.0
+                        };
+                        scale_by_pow2_exp(
+                            mant.sqrt() * odd_scale,
+                            half_exp.clamp(-3000, 3000) as i32,
+                        )
+                    };
+                    *slot = mag.copysign(orig_z[i]);
+                }
+            },
+        );
+    };
+
+    let min_cols = if cfg!(miri) { 1 } else { 320 };
+    let nworkers = if cfg!(feature = "rayon") && k >= min_cols {
+        par.partition_budget().min(MAX_SYMM_WORKERS)
+    } else {
+        1
+    };
+    if nworkers <= 1 {
+        compute_chunk(0, z_hat);
+        return Ok(());
+    }
+    let cw = 16 * k.div_ceil(16 * MAX_SYMM_STRIPS).max(1);
+    let nchunks = k.div_ceil(cw);
+    type ZHatChunk<'a> = (usize, &'a mut [f64]);
+    let mut slots: [Mutex<Option<ZHatChunk<'_>>>; MAX_SYMM_STRIPS] =
+        [const { Mutex::new(None) }; MAX_SYMM_STRIPS];
+    let mut rem_z = z_hat;
+    for (c, slot) in slots.iter_mut().enumerate().take(nchunks) {
+        let st = c * cw;
+        let w = (k - st).min(cw);
+        let (chunk, next) = rem_z.split_at_mut(w);
+        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((st, chunk));
+        rem_z = next;
+    }
+    let next_c = AtomicUsize::new(0);
+    execute_chunks(par, nworkers, 1, |_, _| {
+        loop {
+            let ci = next_c.fetch_add(1, Ordering::Relaxed);
+            if ci >= nchunks {
+                break;
+            }
+            if let Some((st, chunk)) = slots[ci].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                compute_chunk(st, chunk);
+            }
         }
-        Ok(())
-    })
+    });
+    Ok(())
 }
 
 struct ValuesMergeView<'a> {
@@ -1030,7 +1054,6 @@ fn merge_dc_values_halves(
             vals_min_cols,
             roots_origin,
             roots_tau_lam,
-            &mut buf.work_scratch[..MAX_SYMM_WORKERS * k],
         )?;
 
         if b_out.is_none() {
@@ -1043,12 +1066,16 @@ fn merge_dc_values_halves(
 
         if let Some(mut b_dst) = b_out {
             let z_hat = &mut buf.z_hat[..k];
+            let root_p_orig = &mut buf.merged_d[..k];
+            let root_tau = &mut buf.active_d[..k];
             reconstruct_gu_eisenstat_z(
                 poles,
                 z_act,
                 roots_origin,
                 roots_tau_lam,
                 rho_eff,
+                root_p_orig,
+                root_tau,
                 z_hat,
                 par,
             )?;
@@ -1060,9 +1087,20 @@ fn merge_dc_values_halves(
                 b_perm_slice[2 * (k + off) + 1] = b_dst[(1, sc)];
             }
 
-            let b_ref = b_dst.as_ref();
-            let active_col_ref = &buf.active_col[..k];
-            let roots_origin_ref = &*roots_origin;
+            let b0_act = &mut buf.merged_z[..k];
+            let b1_act = &mut buf.active_z[..k];
+            for ((s0, s1), &sc) in b0_act
+                .iter_mut()
+                .zip(b1_act.iter_mut())
+                .zip(&buf.active_col[..k])
+            {
+                *s0 = b_dst[(0, sc)];
+                *s1 = b_dst[(1, sc)];
+            }
+            let b0_ref = &*b0_act;
+            let b1_ref = &*b1_act;
+            let root_po_ref = &*root_p_orig;
+            let root_tau_ref = &*root_tau;
             let roots_tau_lam_ref = &*roots_tau_lam;
             crate::spectral::secular_columns(
                 par,
@@ -1073,59 +1111,63 @@ fn merge_dc_values_halves(
                 &mut buf.work_scratch[..MAX_SYMM_WORKERS * k],
                 |start, d_part, b_part, scratch| {
                     let col_vec = &mut scratch[..k];
-                    for (local, (d_slot, [b0_slot, b1_slot])) in d_part
-                        .iter_mut()
-                        .zip(b_part.as_chunks_mut::<2>().0)
-                        .enumerate()
-                    {
-                        let g_j = start + local;
-                        let p_orig = poles[roots_origin_ref[g_j]];
-                        let tau_j = roots_tau_lam_ref[2 * g_j];
-                        let lam_j = roots_tau_lam_ref[2 * g_j + 1];
-                        let mut sq = 0.0_f64;
-                        for (cv, (&zi, &pi)) in
-                            col_vec[..k].iter_mut().zip(z_hat.iter().zip(poles.iter()))
-                        {
-                            let v = -zi / ((p_orig - pi) + tau_j);
-                            *cv = v;
-                            sq = v.mul_add(v, sq);
-                        }
-                        let nrm = if sq > 1.0e-200 && sq < 1.0e200 {
-                            sq.sqrt()
-                        } else {
-                            l2_norm(&col_vec[..k])
-                        };
-                        if nrm == 0.0 || !nrm.is_finite() {
-                            return Err(Error::NumericalInstability {
-                                detail:
-                                    "tridiag_eig_dc_values_only secular vector normalization failed"
-                                        .to_owned(),
-                            });
-                        }
-                        let inv_nrm = 1.0 / nrm;
-                        let use_mul = inv_nrm.is_finite() && inv_nrm > f64::MIN_POSITIVE * 4.0;
-                        let mut r_top = 0.0_f64;
-                        let mut r_bot = 0.0_f64;
-                        if use_mul {
-                            for (i, &cv) in col_vec.iter().enumerate() {
-                                let s_ij = cv * inv_nrm;
-                                let sc = active_col_ref[i];
-                                r_top = b_ref[(0, sc)].mul_add(s_ij, r_top);
-                                r_bot = b_ref[(1, sc)].mul_add(s_ij, r_bot);
+                    with_fma(
+                        #[inline(always)]
+                        || {
+                            for (local, (d_slot, [b0_slot, b1_slot])) in d_part
+                                .iter_mut()
+                                .zip(b_part.as_chunks_mut::<2>().0)
+                                .enumerate()
+                            {
+                                let g_j = start + local;
+                                let p_orig = root_po_ref[g_j];
+                                let tau_j = root_tau_ref[g_j];
+                                let lam_j = roots_tau_lam_ref[2 * g_j + 1];
+                                let (mut sq, mut raw_top, mut raw_bot) =
+                                    (0.0_f64, 0.0_f64, 0.0_f64);
+                                for (((cv, (&zi, &pi)), &b0i), &b1i) in col_vec[..k]
+                                    .iter_mut()
+                                    .zip(z_hat.iter().zip(poles.iter()))
+                                    .zip(b0_ref.iter())
+                                    .zip(b1_ref.iter())
+                                {
+                                    let v = -zi / ((p_orig - pi) + tau_j);
+                                    *cv = v;
+                                    sq = v.mul_add(v, sq);
+                                    raw_top = b0i.mul_add(v, raw_top);
+                                    raw_bot = b1i.mul_add(v, raw_bot);
+                                }
+                                if sq > 1.0e-200
+                                    && sq < 1.0e200
+                                    && raw_top.is_finite()
+                                    && raw_bot.is_finite()
+                                {
+                                    let inv_nrm = 1.0 / sq.sqrt();
+                                    *b0_slot = raw_top * inv_nrm;
+                                    *b1_slot = raw_bot * inv_nrm;
+                                } else {
+                                    let nrm = l2_norm(&col_vec[..k]);
+                                    if nrm == 0.0 || !nrm.is_finite() {
+                                        return Err(Error::NumericalInstability {
+                                            detail: "tridiag_eig_dc_values_only secular vector normalization failed".to_owned(),
+                                        });
+                                    }
+                                    let (mut r_top, mut r_bot) = (0.0_f64, 0.0_f64);
+                                    for ((&cv, &b0i), &b1i) in
+                                        col_vec.iter().zip(b0_ref.iter()).zip(b1_ref.iter())
+                                    {
+                                        let s_ij = cv / nrm;
+                                        r_top = b0i.mul_add(s_ij, r_top);
+                                        r_bot = b1i.mul_add(s_ij, r_bot);
+                                    }
+                                    *b0_slot = r_top;
+                                    *b1_slot = r_bot;
+                                }
+                                *d_slot = scale_by_pow2_exp(lam_j, -scale_shift);
                             }
-                        } else {
-                            for (i, &cv) in col_vec.iter().enumerate() {
-                                let s_ij = cv / nrm;
-                                let sc = active_col_ref[i];
-                                r_top = b_ref[(0, sc)].mul_add(s_ij, r_top);
-                                r_bot = b_ref[(1, sc)].mul_add(s_ij, r_bot);
-                            }
-                        }
-                        *b0_slot = r_top;
-                        *b1_slot = r_bot;
-                        *d_slot = scale_by_pow2_exp(lam_j, -scale_shift);
-                    }
-                    Ok(())
+                            Ok(())
+                        },
+                    )
                 },
             )?;
 

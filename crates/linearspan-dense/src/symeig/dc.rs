@@ -6,19 +6,24 @@
 //! The default for [`super::SymEig`] at $n \ge 128$, delegating leaf subproblems
 //! ($m \le 32$) to [`super::tridiag_eig_qr`].
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use linearspan_blas::{
     apply_givens_cols,
+    blas1::with_fma,
     blas3::{gemm_into_with_frame, gemm_workspace_bytes},
     givens_rotation,
 };
 use linearspan_core::{
-    Error, Mat, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, l2_norm,
+    Error, Mat, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, execute_chunks, l2_norm,
     validate_finite_slice_named,
 };
 
 use super::PARALLEL_BASIS_MIN;
 use super::qr_iter::{is_deflated_scale_free, sort_eigenpairs_in_place, tridiag_eig_qr};
-use super::sbr_stage1::{reconstruct_gu_eisenstat_z, solve_secular_roots_dynamic};
+use super::sbr::solve_secular_roots_dynamic;
+use super::sbr_stage1::reconstruct_gu_eisenstat_z;
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Default order threshold for Cuppen divide and conquer.
@@ -27,8 +32,8 @@ pub(crate) const SYMEIG_DC_THRESHOLD: usize = 128;
 /// Keep isolated blocks and graded recursive subproblems on QR up to this size.
 pub(super) const DC_LEAF: usize = 32;
 
-// Small balanced blocks benefit from further splitting. Keep graded blocks
-// on QR to preserve small scales through the last levels of the tree.
+// Small balanced blocks benefit from further splitting down to 8x8 register GEMM tiles.
+// Keep graded blocks up to `DC_LEAF = 32` on QR to preserve small scales.
 pub(super) fn use_qr_leaf(d: &[f64], e: &[f64]) -> bool {
     d.len() <= 8
         || d.len() <= DC_LEAF && {
@@ -38,18 +43,67 @@ pub(super) fn use_qr_leaf(d: &[f64], e: &[f64]) -> bool {
         }
 }
 
-/// Maximum safeguarded rational secular iterations per eigenvalue before failing closed.
-const MAX_SECULAR_ITERS: usize = 120;
+// Root solves and reconstruction products partition by independent outputs
+// once the secular dimension amortizes a 4-worker dispatch (`MIN_SECULAR_COLS = 192`).
+pub(super) fn parallel_columns_min(_par: Par) -> usize {
+    crate::spectral::MIN_SECULAR_COLS
+}
 
-// Root solves, reconstruction products and normalized columns all
-// partition by independent outputs with the same reduction order.
-pub(super) fn parallel_columns_min(par: Par) -> usize {
-    let min = crate::spectral::MIN_SECULAR_COLS;
-    if par.partition_budget() >= 4 {
-        min / 2
-    } else {
-        min
+/// Internal SBR/QR panel BLAS-3 GEMM over a [`WorkspaceFrame`] with cold ordered-FMA subnormal
+/// fallback when orthogonal elimination residuals decay below $2^{-480}$.
+#[inline]
+pub(crate) fn sbr_gemm_with_frame(
+    beta: f64,
+    mut c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    match gemm_into_with_frame(beta, c.reborrow_mut(), alpha, a, b, par, frame) {
+        Ok(()) => Ok(()),
+        Err(Error::NumericalInstability { .. }) => {
+            sbr_gemm_subnormal_fallback(beta, c, alpha, a, b)
+        }
+        Err(err) => Err(err),
     }
+}
+
+#[cold]
+fn sbr_gemm_subnormal_fallback(
+    beta: f64,
+    mut c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> Result<()> {
+    let (m, n, k_dim) = (c.nrows(), c.ncols(), a.ncols());
+    with_fma(
+        #[inline(always)]
+        || {
+            for j in 0..n {
+                for i in 0..m {
+                    let mut sum = 0.0_f64;
+                    for p in 0..k_dim {
+                        sum = a[(i, p)].mul_add(b[(p, j)], sum);
+                    }
+                    let val = if beta == 0.0 {
+                        alpha * sum
+                    } else {
+                        alpha.mul_add(sum, beta * c[(i, j)])
+                    };
+                    if !val.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: "SBR panel GEMM overflowed finite f64 range".to_owned(),
+                        });
+                    }
+                    c[(i, j)] = val;
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Sparsity support of a basis column inside a merged $\operatorname{diag}(Q_1, Q_2)$ block
@@ -93,277 +147,6 @@ impl ColOrigin {
     }
 }
 
-/// Shifted secular root $\hat{\lambda}_j = \delta_{\text{origin\_idx}} + \tau_j$ preserving full
-/// 53-bit relative accuracy on $\hat{\lambda}_j - \delta_i = (\delta_{\text{origin\_idx}} - \delta_i) + \tau_j$.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SecularRoot {
-    pub(super) origin_idx: usize,
-    pub(super) tau: f64,
-    pub(super) lam: f64,
-}
-
-#[inline]
-pub(super) fn diff_from_pole(poles: &[f64], origin_idx: usize, tau: f64, i: usize) -> f64 {
-    (poles[origin_idx] - poles[i]) + tau
-}
-
-/// Evaluate the shifted secular function
-/// $f(\tau) = \rho^{-1} + \sum_{i=0}^{j} \frac{z_i^2}{d'_i - \tau} + \sum_{i=j+1}^{k-1} \frac{z_i^2}{d'_i - \tau}$
-/// together with split derivatives $(\psi', \phi')$ and floating-point stopping floor `err_f`.
-#[inline]
-fn eval_secular_shifted(
-    shifted_poles: &[f64],
-    z: &[f64],
-    rho_inv: f64,
-    j: usize,
-    tau: f64,
-) -> (f64, f64, f64, f64, f64, f64) {
-    let mid = j + 1;
-    let (psi, dpsi) = crate::spectral::secular_terms(&shifted_poles[..mid], &z[..mid], tau, None);
-    let (phi, dphi) = crate::spectral::secular_terms(&shifted_poles[mid..], &z[mid..], tau, None);
-
-    let pos = rho_inv + phi;
-    let f = pos + psi;
-    let f_prime = dpsi + dphi;
-    let err_f = f64::EPSILON * (8.0 * (pos - psi) + tau.abs() * f_prime);
-    (f, psi, phi, dpsi, dphi, err_f)
-}
-
-/// Two-pole Borges–Gragg rational step $\eta \in (\Delta_j, \Delta_{j+1})$ for an interior root
-/// ($0 \le j < k - 1$, where $\Delta_j < 0 < \Delta_{j+1}$).
-#[inline]
-fn interior_rational_step(f: f64, dpsi: f64, dphi: f64, dj: f64, dj1: f64) -> f64 {
-    let prod = dj * dj1;
-    let b = f * prod;
-    let a = (dj + dj1).mul_add(f, -prod * (dpsi + dphi));
-    let c = f - dj.mul_add(dpsi, dj1 * dphi);
-    let disc = (a * a - 4.0 * b * c).max(0.0).sqrt();
-
-    if a >= 0.0 {
-        let denom = a + disc;
-        if denom == 0.0 { 0.0 } else { (2.0 * b) / denom }
-    } else if c != 0.0 {
-        (a - disc) / (2.0 * c)
-    } else {
-        -f / (dpsi + dphi)
-    }
-}
-
-/// Exact-pole + linear Bunch–Nielsen–Sorensen rational step $\eta \in (\Delta_{k-1}, +\infty)$
-/// for the exterior root $j = k - 1$ ($k \ge 2$, where $\Delta_{k-1} < 0$).
-#[inline]
-fn exterior_rational_step(f: f64, dpsi_total: f64, z_last: f64, dr: f64) -> f64 {
-    let z2_last = z_last * z_last;
-    let dpsi_last = z2_last / (dr * dr);
-    let h1 = (dpsi_total - dpsi_last).max(0.0);
-    if h1 == 0.0 {
-        let c1 = f - dr * dpsi_total;
-        return if c1 > 0.0 {
-            (f * dr) / c1
-        } else {
-            -f / dpsi_total
-        };
-    }
-
-    let h0 = f - z2_last / dr;
-    let b_ext = h0 - h1 * dr;
-    let c_ext = f * dr;
-    let disc = (b_ext * b_ext - 4.0 * h1 * c_ext).max(0.0).sqrt();
-
-    if b_ext >= 0.0 {
-        let denom = b_ext + disc;
-        if denom == 0.0 {
-            0.0
-        } else {
-            (-2.0 * c_ext) / denom
-        }
-    } else {
-        (-b_ext + disc) / (2.0 * h1)
-    }
-}
-
-/// Safeguarded midpoint between `tau_lo` and `tau_hi` (`tau_lo < tau_hi`, same non-zero sign),
-/// switching to geometric mean when the bracket spans more than 6 octaves near a tiny-weight pole.
-#[inline]
-fn safeguarded_bisect(tau_lo: f64, tau_hi: f64) -> f64 {
-    if tau_lo > 0.0 && tau_hi > 64.0 * tau_lo {
-        (tau_lo * tau_hi).sqrt()
-    } else if tau_hi < 0.0 && tau_lo < 64.0 * tau_hi {
-        -((tau_lo * tau_hi).sqrt())
-    } else {
-        0.5 * (tau_lo + tau_hi)
-    }
-}
-
-/// Solve the $j$-th root ($0 \le j < k$) of $1 + \rho \sum_{i=0}^{k-1} \frac{z_i^2}{\delta_i - \lambda} = 0$
-/// (`LAPACK dlaed4`), where `poles` is strictly ascending, `rho > 0`, and $\|z\|_2 = 1$.
-pub(super) fn solve_secular_dlaed4(
-    poles: &[f64],
-    z: &[f64],
-    rho: f64,
-    j: usize,
-    shifted_poles: &mut [f64],
-) -> Result<SecularRoot> {
-    let k = poles.len();
-    if k == 1 {
-        let tau = rho * z[0] * z[0];
-        return Ok(SecularRoot {
-            origin_idx: 0,
-            tau,
-            lam: poles[0] + tau,
-        });
-    }
-
-    let rho_inv = 1.0 / rho;
-    let (origin_idx, mut tau_lo, mut tau_hi, mut tau) = if j + 1 < k {
-        let h = poles[j + 1] - poles[j];
-        for i in 0..k {
-            shifted_poles[i] = poles[i] - poles[j];
-        }
-        let tau_mid = 0.5 * h;
-        let (f_mid, psi_mid, phi_mid, dpsi_mid, dphi_mid, err_mid) =
-            eval_secular_shifted(shifted_poles, z, rho_inv, j, tau_mid);
-        if f_mid.abs() <= err_mid {
-            return Ok(SecularRoot {
-                origin_idx: j,
-                tau: tau_mid,
-                lam: poles[j] + tau_mid,
-            });
-        }
-
-        if f_mid > 0.0 {
-            let hi = tau_mid;
-            let lo = (0.5 * (z[j] * z[j]) / (rho_inv + phi_mid))
-                .min(0.5 * hi)
-                .max(f64::MIN_POSITIVE);
-            let eta = interior_rational_step(f_mid, dpsi_mid, dphi_mid, -tau_mid, h - tau_mid);
-            let cand = tau_mid + eta;
-            let init = if cand > lo && cand < hi {
-                cand
-            } else {
-                safeguarded_bisect(lo, hi)
-            };
-            (j, lo, hi, init)
-        } else {
-            let orig = j + 1;
-            for i in 0..k {
-                shifted_poles[i] = poles[i] - poles[orig];
-            }
-            let lo = -0.5 * h;
-            let abs_psi = (-psi_mid).max(rho_inv);
-            let hi = (-0.5 * (z[orig] * z[orig]) / abs_psi)
-                .max(0.5 * lo)
-                .min(-f64::MIN_POSITIVE);
-            let eta = interior_rational_step(f_mid, dpsi_mid, dphi_mid, -0.5 * h, 0.5 * h);
-            let cand = lo + eta;
-            let init = if cand > lo && cand < hi {
-                cand
-            } else {
-                safeguarded_bisect(lo, hi)
-            };
-            (orig, lo, hi, init)
-        }
-    } else {
-        let orig = k - 1;
-        for i in 0..k {
-            shifted_poles[i] = poles[i] - poles[orig];
-        }
-        let upper = rho * (1.0 + 16.0 * f64::EPSILON);
-        let tau_mid = 0.5 * upper;
-        let (f_mid, _psi_mid, _phi_mid, dpsi_mid, _dphi_mid, err_mid) =
-            eval_secular_shifted(shifted_poles, z, rho_inv, orig, tau_mid);
-        if f_mid.abs() <= err_mid {
-            return Ok(SecularRoot {
-                origin_idx: orig,
-                tau: tau_mid,
-                lam: poles[orig] + tau_mid,
-            });
-        }
-
-        let (lo, hi) = if f_mid > 0.0 {
-            let hi = tau_mid;
-            let lo = (0.5 * rho * z[orig] * z[orig])
-                .min(0.5 * hi)
-                .max(f64::MIN_POSITIVE);
-            (lo, hi)
-        } else {
-            (tau_mid, upper)
-        };
-        let eta = exterior_rational_step(f_mid, dpsi_mid, z[orig], -tau_mid);
-        let cand = tau_mid + eta;
-        let init = if cand > lo && cand < hi {
-            cand
-        } else {
-            safeguarded_bisect(lo, hi)
-        };
-        (orig, lo, hi, init)
-    };
-
-    let mut prev_abs_f = f64::INFINITY;
-    let mut slow_steps = 0_u32;
-
-    for _iter in 0..MAX_SECULAR_ITERS {
-        let (f, _psi, _phi, dpsi, dphi, err_f) =
-            eval_secular_shifted(shifted_poles, z, rho_inv, j, tau);
-
-        if f < 0.0 {
-            tau_lo = tau_lo.max(tau);
-        } else if f > 0.0 {
-            tau_hi = tau_hi.min(tau);
-        } else {
-            return Ok(SecularRoot {
-                origin_idx,
-                tau,
-                lam: poles[origin_idx] + tau,
-            });
-        }
-
-        let scale_tau = tau_lo.abs().max(tau_hi.abs());
-        if f.abs() <= err_f || (tau_hi - tau_lo) <= 2.0 * f64::EPSILON * scale_tau {
-            return Ok(SecularRoot {
-                origin_idx,
-                tau,
-                lam: poles[origin_idx] + tau,
-            });
-        }
-
-        if f.abs() > 0.5 * prev_abs_f {
-            slow_steps += 1;
-        } else {
-            slow_steps = 0;
-        }
-        prev_abs_f = f.abs();
-
-        let eta = if j + 1 < k {
-            interior_rational_step(
-                f,
-                dpsi,
-                dphi,
-                shifted_poles[j] - tau,
-                shifted_poles[j + 1] - tau,
-            )
-        } else {
-            exterior_rational_step(f, dpsi, z[k - 1], shifted_poles[k - 1] - tau)
-        };
-
-        let cand = tau + eta;
-        tau = if slow_steps < 2 && cand > tau_lo && cand < tau_hi {
-            cand
-        } else {
-            slow_steps = 0;
-            safeguarded_bisect(tau_lo, tau_hi)
-        };
-    }
-
-    Err(Error::ConvergenceFailure {
-        algorithm: "tridiag_eig_dc::dlaed4".to_owned(),
-        iterations: MAX_SECULAR_ITERS,
-        detail: format!(
-            "secular root j={j}/{k} failed to converge in bracket [{tau_lo:.3e}, {tau_hi:.3e}]"
-        ),
-    })
-}
-
 // Two-way child forks handle 2-3 worker pools up to `FORK_LIMIT`.
 // Four-or-more worker pools fork 4 grandchildren simultaneously up to
 // `FORK_4WAY_LIMIT` (`896`) and run the two half-merges across all workers,
@@ -371,24 +154,110 @@ pub(super) fn solve_secular_dlaed4(
 const FORK_LIMIT: usize = 2 * PARALLEL_BASIS_MIN;
 const FORK_4WAY_LIMIT: usize = 4 * PARALLEL_BASIS_MIN;
 
+const MAX_DC_WORKERS: usize = 8;
+const MAX_DC_CHUNKS: usize = 32;
+
 const MERGE_F64_MULTIPLIER: usize = 12;
 const MERGE_USIZE_MULTIPLIER: usize = 5;
 const MERGE_U32_MULTIPLIER: usize = 2;
 
-/// Exact [`Workspace`] byte footprint for one symmetric Cuppen D&C merge (`n1.max(n2) = m.div_ceil(2)`,
-/// avoiding the `+1` row overshoot past `MC = 128` multiples on even powers of two).
+#[inline]
+const fn secular_matrix_ld(active: usize) -> usize {
+    if !cfg!(miri) && active >= 128 && active.is_multiple_of(64) {
+        active + 8
+    } else {
+        active
+    }
+}
+
+#[inline]
+const fn secular_matrix_ld_cap(active: usize) -> usize {
+    if !cfg!(miri) && active >= 128 {
+        active + 8
+    } else {
+        active
+    }
+}
+
+#[inline]
+const fn dc_slab_width(active: usize, nw: usize) -> usize {
+    if nw <= 1 {
+        active
+    } else {
+        let raw = active.div_ceil(3 * nw).next_multiple_of(6);
+        let w = if raw < 36 { 36 } else { raw };
+        if w < active { w } else { active }
+    }
+}
+
+#[inline]
+const fn half_basis_elems(m: usize) -> Option<usize> {
+    let n1 = m / 2;
+    let n2 = m - n1;
+    let Some(a) = n1.checked_mul(n1) else {
+        return None;
+    };
+    let Some(b) = n2.checked_mul(n2) else {
+        return None;
+    };
+    a.checked_add(b)
+}
+
+#[inline]
+fn dc_gemm_workers(active: usize, par: Par) -> usize {
+    if !cfg!(feature = "rayon") || active < 68 {
+        return 1;
+    }
+    par.partition_budget()
+        .min(MAX_DC_WORKERS)
+        .min(active.div_ceil(18))
+        .max(1)
+}
+
+/// Monotone [`Workspace`] byte footprint for one symmetric Cuppen D&C merge (`n1.max(n2) = m.div_ceil(2)`,
+/// compact `n1^2 + n2^2` half-height basis staging with in-place deflated-column compaction, padding
+/// `S` by one cache line on multiples of 64 floats, and taking the monotone envelope across per-worker
+/// `NR = 6`-aligned `(S_slab + GEMM)` frames).
 pub(super) fn dc_merge_bytes(m: usize, active: usize, par: Par) -> Result<usize> {
+    dc_merge_bytes_mode(m, active, par, true)
+}
+
+fn dc_merge_bytes_mode(m: usize, active: usize, par: Par, pad_s: bool) -> Result<usize> {
     let overflow = || Error::AllocationFailed {
         bytes: usize::MAX,
         align: 64,
     };
-    let perm = Workspace::bytes_for::<f64>(m.checked_mul(m).ok_or_else(overflow)?)?;
-    let secular = Workspace::bytes_for::<f64>(active.checked_mul(active).ok_or_else(overflow)?)?;
-    let gemm = gemm_workspace_bytes(m.div_ceil(2), active, active, par)?;
-    secular
-        .checked_add(perm)
-        .and_then(|b| b.checked_add(gemm))
-        .ok_or_else(overflow)
+    let q_elems = half_basis_elems(m).ok_or_else(overflow)?;
+    let perm = Workspace::bytes_for::<f64>(q_elems)?;
+    if active == 0 {
+        return Ok(perm);
+    }
+    let s_ld = if pad_s {
+        secular_matrix_ld_cap(active)
+    } else {
+        active
+    };
+    let nw_max = if cfg!(feature = "rayon") && active >= 68 {
+        par.partition_budget().clamp(1, MAX_DC_WORKERS)
+    } else {
+        1
+    };
+    let m_half = m.div_ceil(2);
+    let k_half = active.min(m_half);
+    let mut max_work = 0_usize;
+    for w in 1..=nw_max {
+        let cw = dc_slab_width(active, w);
+        let s_per_w = Workspace::bytes_for::<f64>(s_ld.checked_mul(cw).ok_or_else(overflow)?)?;
+        let g_per_w = gemm_workspace_bytes(m_half, cw, k_half, Par::Seq)?;
+        let need = s_per_w
+            .checked_add(g_per_w)
+            .and_then(|b| b.checked_mul(w))
+            .ok_or_else(overflow)?;
+        if need > max_work {
+            max_work = need;
+        }
+    }
+    perm.checked_add(max_work).ok_or_else(overflow)
 }
 
 /// Exact [`Workspace`] byte footprint for one [`MergeView`] of capacity `cap`.
@@ -741,17 +610,127 @@ fn merge_dc_halves(
         k += 1;
     }
 
-    let (frame, _) = frame.try_split_bytes(dc_merge_bytes(m, k, par)?)?;
-    let (q_storage, frame) = frame.try_alloc::<f64>(m * m)?;
-    let (s_storage, mut gemm_frame) = frame.try_alloc::<f64>(k * k)?;
-    let mut q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
-    // Preserve deflated columns before either half-block GEMM writes z_out.
-    for off in 0..def_len {
-        d[k + off] = buf.deflated_d[off];
-        q_perm
-            .reborrow_mut()
-            .col_mut(k + off)?
-            .copy_from(z_out.as_ref().col(buf.deflated_col[off])?)?;
+    // Partition active indices by `ColOrigin` (`Top`, `Dense`, `Bot`) up front so `q_storage`
+    // (`m * m` floats) splits into compact half-height `q_top` (`n1 x k_top_dense`), `q_bot`
+    // (`n2 x k_dense_bot`), and `q_def` (`m x def_len`) matrices (`n1 * k_top_dense +
+    // n2 * k_dense_bot + m * def_len <= m * m` identically), activating `DirectLeft` zero-pack
+    // AVX2 streaming in BLIS `gemm`!
+    let active_origin = &buf.active_origin[..k];
+    let perm_act = &mut buf.perm_act[..k];
+    let mut p_len = 0_usize;
+    for (idx, &code) in active_origin.iter().enumerate() {
+        if ColOrigin::from_u32(code) == ColOrigin::Top {
+            perm_act[p_len] = idx;
+            p_len += 1;
+        }
+    }
+    let k_top = p_len;
+    for (idx, &code) in active_origin.iter().enumerate() {
+        if ColOrigin::from_u32(code) == ColOrigin::Dense {
+            perm_act[p_len] = idx;
+            p_len += 1;
+        }
+    }
+    let k_top_dense = p_len;
+    for (idx, &code) in active_origin.iter().enumerate() {
+        if ColOrigin::from_u32(code) == ColOrigin::Bot {
+            perm_act[p_len] = idx;
+            p_len += 1;
+        }
+    }
+    let k_dense_bot = k - k_top;
+
+    let padded_bytes = dc_merge_bytes_mode(m, k, par, true)?;
+    let (s_ld, need_bytes) = if frame.remaining_bytes() >= padded_bytes {
+        (secular_matrix_ld(k), padded_bytes)
+    } else {
+        (k, dc_merge_bytes_mode(m, k, par, false)?)
+    };
+    let (frame, _) = frame.try_split_bytes(need_bytes)?;
+    let q_elems = n1 * n1 + n2 * n2;
+    let (q_storage, mut work_frame) = frame.try_alloc::<f64>(q_elems)?;
+    let (q_top_buf, q_rest) = q_storage.split_at_mut(n1 * k_top_dense);
+    let q_bot_buf = &mut q_rest[..n2 * k_dense_bot];
+
+    if k > 0 {
+        // Gather compact `q_top_buf` (`n1 x k_top_dense`) and `q_bot_buf` (`n2 x k_dense_bot`)
+        // before compacting deflated columns into `z_out[:, k..m]`.
+        let perm_act_ref = &*perm_act;
+        let active_col_ref = &buf.active_col[..k];
+        let src = z_out.as_ref();
+        if let Some(flat) = src.try_as_col_major_slice() {
+            if par.partition_budget() > 1 && k >= crate::spectral::MIN_SECULAR_COLS {
+                let (kt_mid, kb_mid) = (k_top_dense / 2, k_dense_bot / 2);
+                let (qt0, qt1) = q_top_buf.split_at_mut(kt_mid * n1);
+                let (qb0, qb1) = q_bot_buf.split_at_mut(kb_mid * n2);
+                let mut jobs = [
+                    (0, n1, 0, qt0),
+                    (0, n1, kt_mid, qt1),
+                    (n1, n2, k_top, qb0),
+                    (n1, n2, k_top + kb_mid, qb1),
+                ];
+                crate::spectral::parallel_segments(par, &mut jobs, 2, |_, grp| {
+                    for (r_off, rows, p_off, dst_buf) in grp {
+                        if *rows > 0 {
+                            for (j, dst) in dst_buf.chunks_exact_mut(*rows).enumerate() {
+                                let sc = active_col_ref[perm_act_ref[*p_off + j]];
+                                dst.copy_from_slice(
+                                    &flat[sc * m + *r_off..sc * m + *r_off + *rows],
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for (g_j, dst) in q_top_buf.chunks_exact_mut(n1).enumerate() {
+                    let sc = active_col_ref[perm_act_ref[g_j]];
+                    dst.copy_from_slice(&flat[sc * m..sc * m + n1]);
+                }
+                for (b_j, dst) in q_bot_buf.chunks_exact_mut(n2).enumerate() {
+                    let sc = active_col_ref[perm_act_ref[k_top + b_j]];
+                    dst.copy_from_slice(&flat[sc * m + n1..sc * m + m]);
+                }
+            }
+        } else {
+            for (g_j, dst) in q_top_buf.chunks_exact_mut(n1).enumerate() {
+                let sc = active_col_ref[perm_act_ref[g_j]];
+                MatMut::from_col_major_slice_mut(dst, n1, 1)?
+                    .copy_from(src.submatrix(0, sc, n1, 1)?)?;
+            }
+            for (b_j, dst) in q_bot_buf.chunks_exact_mut(n2).enumerate() {
+                let sc = active_col_ref[perm_act_ref[k_top + b_j]];
+                MatMut::from_col_major_slice_mut(dst, n2, 1)?
+                    .copy_from(src.submatrix(n1, sc, n2, 1)?)?;
+            }
+        }
+    }
+
+    if def_len > 0 {
+        // Sort deflated pairs ascending by source column `c_0 < ... < c_{def_len-1} < m`, so
+        // `c_off <= k + off` for every `off` and reverse compaction into `z_out[:, k..m]` is
+        // strictly collision-free with zero extra scratch.
+        for i in 1..def_len {
+            let key_c = buf.deflated_col[i];
+            let key_d = buf.deflated_d[i];
+            let mut j = i;
+            while j > 0 && buf.deflated_col[j - 1] > key_c {
+                buf.deflated_col[j] = buf.deflated_col[j - 1];
+                buf.deflated_d[j] = buf.deflated_d[j - 1];
+                j -= 1;
+            }
+            buf.deflated_col[j] = key_c;
+            buf.deflated_d[j] = key_d;
+        }
+        for off in (0..def_len).rev() {
+            let src_c = buf.deflated_col[off];
+            let dst_c = k + off;
+            d[dst_c] = buf.deflated_d[off];
+            if dst_c != src_c {
+                let (left, right) = z_out.reborrow_mut().split_at_col_mut(dst_c)?;
+                right.col_mut(0)?.copy_from(left.as_ref().col(src_c)?)?;
+            }
+        }
     }
 
     if k > 0 {
@@ -760,13 +739,13 @@ fn merge_dc_halves(
         poles.copy_from_slice(&buf.active_d[..k]);
         z_act.copy_from_slice(&buf.active_z[..k]);
 
-        // Renormalize `z_act` after Type-1 deflation so `||z_act||_2 == 1` exactly for `dlaed4`.
         let z_act_norm = l2_norm(z_act);
         let rho_eff = rho_scaled * (z_act_norm * z_act_norm);
         for zv in z_act.iter_mut() {
             *zv /= z_act_norm;
         }
 
+        let min_cols = parallel_columns_min(par);
         let roots_origin = &mut buf.roots_origin[..k];
         let roots_tau_lam = &mut buf.roots_tau_lam[..2 * k];
         solve_secular_roots_dynamic(
@@ -774,243 +753,250 @@ fn merge_dc_halves(
             z_act,
             rho_eff,
             par,
-            parallel_columns_min(par),
+            min_cols,
             roots_origin,
             roots_tau_lam,
-            s_storage,
         )?;
 
-        // Gu–Eisenstat (1994) Löwner reconstruction of `z_hat` and normalized secular matrix `S`.
         let z_hat = &mut buf.z_hat[..k];
+        let root_p_orig = &mut buf.merged_d[..k];
+        let root_tau = &mut buf.active_d[..k];
         reconstruct_gu_eisenstat_z(
             poles,
             z_act,
             roots_origin,
             roots_tau_lam,
             rho_eff,
+            root_p_orig,
+            root_tau,
             z_hat,
             par,
         )?;
 
-        // Partition active indices by `ColOrigin` (`Top`, `Dense`, `Bot`) so `Q_perm * S_perm`
-        // executes via two half-height BLAS-3 GEMMs (`0..n1` and `n1..m`) in 1/2 the FLOPs!
-        let active_origin = &buf.active_origin[..k];
-        let perm_act = &mut buf.perm_act[..k];
-        let mut p_len = 0_usize;
-        for (idx, &code) in active_origin.iter().enumerate() {
-            if ColOrigin::from_u32(code) == ColOrigin::Top {
-                perm_act[p_len] = idx;
-                p_len += 1;
-            }
+        // Pre-permute `(z_hat, poles)` once in O(k) so secular matrix `S` builds directly in
+        // contiguous column-major order with zero `col_vec` scratch and zero O(k^2) gathers.
+        let z_perm = &mut buf.active_z[..k];
+        let p_perm = &mut buf.merged_z[..k];
+        for ((zp, pp), &orig_i) in z_perm
+            .iter_mut()
+            .zip(p_perm.iter_mut())
+            .zip(perm_act.iter())
+        {
+            *zp = z_hat[orig_i];
+            *pp = poles[orig_i];
         }
-        let k_top = p_len;
-        for (idx, &code) in active_origin.iter().enumerate() {
-            if ColOrigin::from_u32(code) == ColOrigin::Dense {
-                perm_act[p_len] = idx;
-                p_len += 1;
-            }
-        }
-        let k_top_dense = p_len;
-        for (idx, &code) in active_origin.iter().enumerate() {
-            if ColOrigin::from_u32(code) == ColOrigin::Bot {
-                perm_act[p_len] = idx;
-                p_len += 1;
-            }
-        }
-
-        let roots_origin_ref = &*roots_origin;
+        let z_perm_ref = &*z_perm;
+        let p_perm_ref = &*p_perm;
+        let root_po_ref = &*root_p_orig;
+        let root_tau_ref = &*root_tau;
         let roots_tau_lam_ref = &*roots_tau_lam;
-        let perm_act_ref = &*perm_act;
-        let src = z_out.as_ref();
-        let src_cm = src.try_as_col_major_slice();
-        let active_col_ref = &buf.active_col[..k];
-        let min_cols = parallel_columns_min(par);
-        let max_by_frame = gemm_frame.remaining_bytes() / Workspace::bytes_for::<f64>(k)?.max(1);
-        let parts = if cfg!(feature = "rayon") && k >= min_cols && max_by_frame >= 2 {
-            par.partition_budget().min(8).min(max_by_frame)
-        } else {
-            1
-        };
-        let gather_and_normalize = |start: usize,
-                                    d_part: &mut [f64],
-                                    s_part: &mut [f64],
-                                    q_part: &mut [f64],
-                                    col_vec: &mut [f64]|
+
+        let q_top_ref = MatRef::from_col_major_slice(q_top_buf, n1, k_top_dense)?;
+        let q_bot_ref = MatRef::from_col_major_slice(q_bot_buf, n2, k_dense_bot)?;
+        let build_and_multiply_chunk = |col_lo: usize,
+                                        d_part: &mut [f64],
+                                        s_part: &mut [f64],
+                                        mut z_part: MatMut<'_, f64>,
+                                        mut g_f: WorkspaceFrame<'_>|
          -> Result<()> {
-            for ((j, (slot, s_col)), q_col) in d_part
-                .iter_mut()
-                .zip(s_part.chunks_exact_mut(k))
-                .enumerate()
-                .zip(q_part.chunks_exact_mut(m))
-            {
-                let g_j = start + j;
-                let p_orig = poles[roots_origin_ref[g_j]];
-                let tau_j = roots_tau_lam_ref[2 * g_j];
-                let lam_j = roots_tau_lam_ref[2 * g_j + 1];
-                let mut sq = 0.0_f64;
-                for (cv, (&zi, &pi)) in col_vec[..k].iter_mut().zip(z_hat.iter().zip(poles.iter()))
-                {
-                    let v = -zi / ((p_orig - pi) + tau_j);
-                    *cv = v;
-                    sq = v.mul_add(v, sq);
-                }
-                let nrm = if sq > 1.0e-200 && sq < 1.0e200 {
-                    sq.sqrt()
-                } else {
-                    l2_norm(&col_vec[..k])
-                };
-                if nrm == 0.0 || !nrm.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "tridiag_eig_dc secular eigenvector normalization failed"
-                            .to_owned(),
-                    });
-                }
-                let inv_nrm = 1.0 / nrm;
-                if inv_nrm.is_finite() && inv_nrm > 1.0e-200 {
-                    for (dst, &i) in s_col.iter_mut().zip(perm_act_ref.iter()) {
-                        *dst = col_vec[i] * inv_nrm;
+            let width = d_part.len();
+            with_fma(
+                #[inline(always)]
+                || -> Result<()> {
+                    for ((j, slot), s_col_raw) in d_part
+                        .iter_mut()
+                        .enumerate()
+                        .zip(s_part.chunks_exact_mut(s_ld))
+                    {
+                        let s_col = &mut s_col_raw[..k];
+                        let g_j = col_lo + j;
+                        let p_orig = root_po_ref[g_j];
+                        let tau_j = root_tau_ref[g_j];
+                        let lam_j = roots_tau_lam_ref[2 * g_j + 1];
+                        let (s_chunks, s_tail) = s_col.as_chunks_mut::<4>();
+                        let (z_chunks, z_tail) = z_perm_ref.as_chunks::<4>();
+                        let (p_chunks, p_tail) = p_perm_ref.as_chunks::<4>();
+                        let mut sq4 = [0.0_f64; 4];
+                        for ((dst, zc), pc) in s_chunks.iter_mut().zip(z_chunks).zip(p_chunks) {
+                            for lane in 0..4 {
+                                let v = -zc[lane] / ((p_orig - pc[lane]) + tau_j);
+                                dst[lane] = v;
+                                sq4[lane] = v.mul_add(v, sq4[lane]);
+                            }
+                        }
+                        let mut sq = (sq4[0] + sq4[1]) + (sq4[2] + sq4[3]);
+                        for (dst, (&zi, &pi)) in
+                            s_tail.iter_mut().zip(z_tail.iter().zip(p_tail.iter()))
+                        {
+                            let v = -zi / ((p_orig - pi) + tau_j);
+                            *dst = v;
+                            sq = v.mul_add(v, sq);
+                        }
+                        let nrm = if sq > 1.0e-200 && sq < 1.0e200 {
+                            sq.sqrt()
+                        } else {
+                            l2_norm(s_col)
+                        };
+                        if nrm == 0.0 || !nrm.is_finite() {
+                            return Err(Error::NumericalInstability {
+                                detail: "tridiag_eig_dc secular eigenvector normalization failed"
+                                    .to_owned(),
+                            });
+                        }
+                        let inv_nrm = 1.0 / nrm;
+                        if inv_nrm.is_finite() && inv_nrm > 1.0e-200 {
+                            for dst in s_col.iter_mut() {
+                                *dst *= inv_nrm;
+                            }
+                        } else {
+                            for dst in s_col.iter_mut() {
+                                *dst /= nrm;
+                            }
+                        }
+                        *slot = scale_by_pow2_exp(lam_j, -scale_shift);
                     }
-                } else {
-                    for (dst, &i) in s_col.iter_mut().zip(perm_act_ref.iter()) {
-                        *dst = col_vec[i] / nrm;
-                    }
-                }
-                *slot = scale_by_pow2_exp(lam_j, -scale_shift);
-
-                let src_col = active_col_ref[perm_act_ref[g_j]];
-                let lo = if g_j < k_top_dense { 0 } else { n1 };
-                let hi = if g_j < k_top { n1 } else { m };
-                if let Some(flat) = src_cm {
-                    q_col[lo..hi].copy_from_slice(&flat[src_col * m + lo..src_col * m + hi]);
-                } else {
-                    MatMut::from_col_major_slice_mut(&mut q_col[lo..hi], hi - lo, 1)?
-                        .copy_from(src.submatrix(lo, src_col, hi - lo, 1)?)?;
-                }
-            }
-            Ok(())
-        };
-
-        if parts <= 1 {
-            gather_and_normalize(
-                0,
-                &mut d[..k],
-                &mut s_storage[..k * k],
-                &mut q_storage[..m * k],
-                &mut buf.merged_d[..k],
+                    Ok(())
+                },
             )?;
-        } else {
-            type GatherJob<'a> = (
-                usize,
-                &'a mut [f64],
-                &'a mut [f64],
-                &'a mut [f64],
-                &'a mut [f64],
-            );
-            let tmp_all = gemm_frame.reborrow().try_alloc::<f64>(parts * k)?.0;
-            let mut jobs: [Option<GatherJob<'_>>; 8] = [const { None }; 8];
-            let mut rem_d = &mut d[..k];
-            let mut rem_s = &mut s_storage[..k * k];
-            let mut rem_q = &mut q_storage[..m * k];
-            let mut rem_t = tmp_all;
-            let mut c_start = 0_usize;
-            for (idx, job) in jobs[..parts].iter_mut().enumerate() {
-                let w = k / parts + usize::from(idx < k % parts);
-                let (d_p, next_d) = rem_d.split_at_mut(w);
-                let (s_p, next_s) = rem_s.split_at_mut(w * k);
-                let (q_p, next_q) = rem_q.split_at_mut(w * m);
-                let (t_p, next_t) = rem_t.split_at_mut(k);
-                *job = Some((c_start, d_p, s_p, q_p, t_p));
-                (rem_d, rem_s, rem_q, rem_t) = (next_d, next_s, next_q, next_t);
-                c_start += w;
-            }
-            crate::spectral::parallel_segments(par, &mut jobs[..parts], 2, |_, group| {
-                for item in group.iter_mut() {
-                    if let Some((st, d_p, s_p, q_p, t_p)) = item.take() {
-                        gather_and_normalize(st, d_p, s_p, q_p, t_p)?;
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        let s_perm_ref = MatRef::from_col_major_slice(&s_storage[..k * k], k, k)?;
-        let q_perm_ref = MatRef::from_col_major_slice(&q_storage[..m * m], m, m)?;
-        let k_dense_bot = k - k_top;
-        let run_half_gemms = |mut z_part: MatMut<'_, f64>,
-                              col_lo: usize,
-                              width: usize,
-                              g_par: Par,
-                              mut w_f: WorkspaceFrame<'_>|
-         -> Result<()> {
+
+            let s_chunk_ref = MatRef::from_strided_slice(s_part, k, width, 1, s_ld)?;
             if k_top_dense == 0 || k_top == k {
                 z_part.fill(0.0);
             }
             if k_top_dense > 0 {
-                let q_top = q_perm_ref.submatrix(0, 0, n1, k_top_dense)?;
-                let s_top = s_perm_ref.submatrix(0, col_lo, k_top_dense, width)?;
+                let s_top = s_chunk_ref.subrows(0, k_top_dense)?;
                 let out_top = z_part.reborrow_mut().subrows_mut(0, n1)?;
-                gemm_into_with_frame(0.0, out_top, 1.0, q_top, s_top, g_par, w_f.reborrow())?;
+                gemm_into_with_frame(
+                    0.0,
+                    out_top,
+                    1.0,
+                    q_top_ref,
+                    s_top,
+                    Par::Seq,
+                    g_f.reborrow(),
+                )?;
             }
             if k_dense_bot > 0 {
-                let q_bot = q_perm_ref.submatrix(n1, k_top, n2, k_dense_bot)?;
-                let s_bot = s_perm_ref.submatrix(k_top, col_lo, k_dense_bot, width)?;
+                let s_bot = s_chunk_ref.subrows(k_top, k_dense_bot)?;
                 let out_bot = z_part.subrows_mut(n1, n2)?;
-                gemm_into_with_frame(0.0, out_bot, 1.0, q_bot, s_bot, g_par, w_f)?;
+                gemm_into_with_frame(0.0, out_bot, 1.0, q_bot_ref, s_bot, Par::Seq, g_f)?;
             }
             Ok(())
         };
 
-        // Fuse `out_top` + `out_bot` across disjoint column slabs in one parallel launch.
-        let mut nw = if cfg!(feature = "rayon") && k >= 68 {
-            par.partition_budget().min(8).min(k / 17)
+        let m_half = n1.max(n2);
+        let k_half = k.min(m_half);
+        let nw = dc_gemm_workers(k, par);
+        let cw = if nw <= 1 {
+            let full_1t = Workspace::bytes_for::<f64>(s_ld * k)?
+                .saturating_add(gemm_workspace_bytes(m_half, k, k_half, Par::Seq)?);
+            if work_frame.remaining_bytes() >= full_1t {
+                k
+            } else {
+                k.min(258)
+            }
         } else {
-            1
+            dc_slab_width(k, nw)
         };
-        let mut per_w = 0_usize;
-        while nw > 1 {
-            let need = gemm_workspace_bytes(n1.max(n2), k.div_ceil(nw), k, Par::Seq)?;
-            if need.saturating_mul(nw) <= gemm_frame.remaining_bytes() {
-                per_w = need;
-                break;
-            }
-            nw -= 1;
-        }
-        if nw > 1 {
-            type HalfGemmJob<'a, 'f> = (usize, usize, MatMut<'a, f64>, WorkspaceFrame<'f>);
-            let mut jobs: [Option<HalfGemmJob<'_, '_>>; 8] = [const { None }; 8];
+        let nchunks = k.div_ceil(cw);
+        if nw <= 1 || nchunks <= 1 {
+            let (s_buf, mut g_frame) = work_frame.reborrow().try_alloc::<f64>(s_ld * cw)?;
+            let mut rem_d = &mut d[..k];
             let mut rem_z = z_out.reborrow_mut().subcols_mut(0, k)?;
-            let mut rem_f = gemm_frame.reborrow();
-            let mut c_off = 0_usize;
-            for (idx, slot) in jobs[..nw].iter_mut().enumerate() {
-                let w = k / nw + usize::from(idx < k % nw);
-                let (z_part, next_z) = rem_z.split_at_col_mut(w)?;
-                let (w_f, next_f) = rem_f.try_split_bytes(per_w)?;
-                *slot = Some((c_off, w, z_part, w_f));
-                (rem_z, rem_f) = (next_z, next_f);
-                c_off += w;
+            for c_idx in 0..nchunks {
+                let col_lo = c_idx * cw;
+                let width = (k - col_lo).min(cw);
+                let (d_part, next_d) = rem_d.split_at_mut(width);
+                let (z_part, next_z) = rem_z.split_at_col_mut(width)?;
+                build_and_multiply_chunk(
+                    col_lo,
+                    d_part,
+                    &mut s_buf[..width * s_ld],
+                    z_part,
+                    g_frame.reborrow(),
+                )?;
+                (rem_d, rem_z) = (next_d, next_z);
             }
-            crate::spectral::parallel_segments(par, &mut jobs[..nw], 2, |_, group| {
-                for item in group.iter_mut() {
-                    if let Some((col_lo, width, z_part, w_f)) = item.take() {
-                        run_half_gemms(z_part, col_lo, width, Par::Seq, w_f)?;
+        } else {
+            let nw_eff = nw.min(nchunks);
+            let s_per_w = Workspace::bytes_for::<f64>(s_ld * cw)?;
+            let g_per_w = gemm_workspace_bytes(m_half, cw, k_half, Par::Seq)?;
+            let per_w = s_per_w
+                .checked_add(g_per_w)
+                .ok_or(Error::AllocationFailed {
+                    bytes: usize::MAX,
+                    align: 64,
+                })?;
+            type FusedChunk<'a> = (usize, &'a mut [f64], MatMut<'a, f64>);
+            let mut g_slots: [Mutex<Option<FusedChunk<'_>>>; MAX_DC_CHUNKS] =
+                [const { Mutex::new(None) }; MAX_DC_CHUNKS];
+            let mut rem_d = &mut d[..k];
+            let mut rem_z = z_out.reborrow_mut().subcols_mut(0, k)?;
+            for (c_idx, slot) in g_slots.iter_mut().enumerate().take(nchunks) {
+                let col_lo = c_idx * cw;
+                let width = (k - col_lo).min(cw);
+                let (d_part, next_d) = rem_d.split_at_mut(width);
+                let (z_part, next_z) = rem_z.split_at_col_mut(width)?;
+                *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((col_lo, d_part, z_part));
+                (rem_d, rem_z) = (next_d, next_z);
+            }
+            let mut w_frames: [Mutex<Option<WorkspaceFrame<'_>>>; MAX_DC_WORKERS] =
+                [const { Mutex::new(None) }; MAX_DC_WORKERS];
+            let mut rem_f = work_frame.reborrow();
+            for slot in w_frames.iter_mut().take(nw_eff) {
+                let (w_f, next_f) = rem_f.try_split_bytes(per_w)?;
+                *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(w_f);
+                rem_f = next_f;
+            }
+            let w_errs: [Mutex<Result<()>>; MAX_DC_WORKERS] =
+                [const { Mutex::new(Ok(())) }; MAX_DC_WORKERS];
+            let next_gc = AtomicUsize::new(0);
+            execute_chunks(par, nw_eff, 1, |w_start, w_end| {
+                for w_idx in w_start..w_end {
+                    let Some(w_f) = w_frames[w_idx]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        continue;
+                    };
+                    let (s_buf, mut g_f) = match w_f.try_alloc::<f64>(s_ld * cw) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            *w_errs[w_idx].lock().unwrap_or_else(|e| e.into_inner()) = Err(err);
+                            continue;
+                        }
+                    };
+                    loop {
+                        let ci = next_gc.fetch_add(1, Ordering::Relaxed);
+                        if ci >= nchunks {
+                            break;
+                        }
+                        let Some((col_lo, d_part, z_part)) =
+                            g_slots[ci].lock().unwrap_or_else(|e| e.into_inner()).take()
+                        else {
+                            continue;
+                        };
+                        let width = d_part.len();
+                        if let Err(err) = build_and_multiply_chunk(
+                            col_lo,
+                            d_part,
+                            &mut s_buf[..width * s_ld],
+                            z_part,
+                            g_f.reborrow(),
+                        ) {
+                            *w_errs[w_idx].lock().unwrap_or_else(|e| e.into_inner()) = Err(err);
+                            break;
+                        }
                     }
                 }
-                Ok(())
-            })?;
-        } else {
-            let z_act = z_out.reborrow_mut().subcols_mut(0, k)?;
-            run_half_gemms(z_act, 0, k, par, gemm_frame.reborrow())?;
+            });
+            for slot in w_errs.into_iter().take(nw_eff) {
+                slot.into_inner().unwrap_or_else(|e| e.into_inner())?;
+            }
         }
     }
 
-    if k < m {
-        let q_perm = MatRef::from_col_major_slice(&q_storage[..m * m], m, m)?;
-        for col in k..m {
-            z_out
-                .reborrow_mut()
-                .col_mut(col)?
-                .copy_from(q_perm.col(col)?)?;
-        }
-    }
     sort_eigenpairs_in_place(d, z_out)
 }
 
@@ -1051,7 +1037,7 @@ fn cuppen_dc_rec(
         // and both level-1 merges then utilize the full worker pool (`0`-ULP identical to Seq).
         let fork_4way = if views.len() >= 4
             && par.partition_budget() >= 4
-            && m < FORK_4WAY_LIMIT
+            && (crate::spectral::MIN_SECULAR_COLS..FORK_4WAY_LIMIT).contains(&m)
             && super::parallel_basis(m, par)
             && !use_qr_leaf(d1, e1)
             && !use_qr_leaf(d2, e2)
@@ -1123,26 +1109,55 @@ fn cuppen_dc_rec(
                 })?;
             }
 
-            merge_dc_halves(
-                d1,
-                z1,
-                n11,
-                beta1,
-                theta1,
-                par,
-                frame.reborrow(),
-                &mut views[0],
-            )?;
-            merge_dc_halves(
-                d2,
-                z2,
-                n21,
-                beta2,
-                theta2,
-                par,
-                frame.reborrow(),
-                &mut views[0],
-            )?;
+            let bm1 = dc_merge_bytes(n1, n1, Par::Seq)?;
+            let bm2 = dc_merge_bytes(n2, n2, Par::Seq)?;
+            if n2 <= crate::spectral::MIN_SECULAR_COLS
+                && views.len() >= 2
+                && bm1.saturating_add(bm2) <= frame.remaining_bytes()
+            {
+                let (fm1, fm2) = frame.reborrow().try_split_bytes(bm1)?;
+                let (vm1, vm2) = views[..2].split_at_mut(1);
+                let mut m_jobs = [
+                    (d1, z1, n11, beta1, theta1, fm1, vm1),
+                    (d2, z2, n21, beta2, theta2, fm2, vm2),
+                ];
+                crate::spectral::parallel_segments(par, &mut m_jobs, 2, |_, group| {
+                    for (d_h, z_h, nh, bh, th, fh, vh) in group {
+                        merge_dc_halves(
+                            d_h,
+                            z_h.reborrow_mut(),
+                            *nh,
+                            *bh,
+                            *th,
+                            Par::Seq,
+                            fh.reborrow(),
+                            &mut vh[0],
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                merge_dc_halves(
+                    d1,
+                    z1,
+                    n11,
+                    beta1,
+                    theta1,
+                    par,
+                    frame.reborrow(),
+                    &mut views[0],
+                )?;
+                merge_dc_halves(
+                    d2,
+                    z2,
+                    n21,
+                    beta2,
+                    theta2,
+                    par,
+                    frame.reborrow(),
+                    &mut views[0],
+                )?;
+            }
         } else {
             let split_2way = if views.len() > 1 && m < FORK_LIMIT && super::parallel_basis(m, par) {
                 let left = dc_merge_bytes(n1, n1, Par::Seq)?;
@@ -1184,10 +1199,27 @@ enum DcArena<'a> {
 }
 
 impl DcArena<'_> {
-    fn try_scope(&mut self, bytes: usize) -> Result<WorkspaceFrame<'_>> {
+    fn try_scope_merge(&mut self, b_len: usize, par: Par) -> Result<WorkspaceFrame<'_>> {
+        let padded = dc_merge_bytes_mode(b_len, b_len, par, true)?;
+        let unpadded = dc_merge_bytes_mode(b_len, b_len, par, false)?;
         match self {
-            Self::Ws(ws) => ws.try_scope(bytes),
-            Self::Frame(frame) => Ok(frame.reborrow().try_split_bytes(bytes)?.0),
+            Self::Ws(ws) => {
+                let cap = ws.capacity_bytes();
+                let need = if cap >= unpadded && cap < padded {
+                    unpadded
+                } else {
+                    padded
+                };
+                ws.try_scope(need)
+            }
+            Self::Frame(frame) => {
+                let need = if frame.remaining_bytes() >= padded {
+                    padded
+                } else {
+                    unpadded
+                };
+                Ok(frame.reborrow().try_split_bytes(need)?.0)
+            }
         }
     }
 }
@@ -1450,7 +1482,7 @@ fn tridiag_eig_dc_core(
             }
         }
 
-        let frame = arena.try_scope(dc_merge_bytes(b_len, b_len, par)?)?;
+        let frame = arena.try_scope_merge(b_len, par)?;
         if want_q {
             let z_blk = q.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?;
             cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk, par, frame, views)?;
@@ -1481,6 +1513,14 @@ fn tridiag_eig_dc_core(
         l_end = m + 1;
     }
 
+    if d.windows(2).all(|w| w[0] <= w[1]) {
+        for v in d.iter_mut() {
+            if *v == 0.0 {
+                *v = 0.0;
+            }
+        }
+        return Ok(());
+    }
     sort_eigenpairs_in_place(d, q)
 }
 
