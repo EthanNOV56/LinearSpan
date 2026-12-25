@@ -53,7 +53,6 @@ struct Schur2x2 {
     cs: f64,
     sn: f64,
     eig1: Complex64,
-    eig2: Complex64,
 }
 
 fn checked_scale(x: f64, k: i32) -> Result<f64> {
@@ -102,6 +101,22 @@ fn can_deflate_subdiag(
     if is_isolated_pair || sub_abs > f64::EPSILON * a.abs() + f64::EPSILON * d.abs() {
         return Ok(false);
     }
+    let min_ord = crate::pow2_f64(-400);
+    let max_ord = crate::pow2_f64(400);
+    let peak = a.abs().max(d.abs()).max(b_abs);
+    if peak <= max_ord {
+        let prod = b_abs * sub_abs;
+        let rhs = (f64::EPSILON * d.abs()) * (a - d).abs();
+        if prod >= min_ord || rhs >= min_ord {
+            let margin = 16.0 * f64::EPSILON * (prod + rhs);
+            if prod + margin < rhs {
+                return Ok(true);
+            }
+            if prod > rhs + margin {
+                return Ok(false);
+            }
+        }
+    }
     let signed_eps = if a >= d { f64::EPSILON } else { -f64::EPSILON };
     Ok(scaled_triple_sum([
         [b_abs, sub_abs, 1.0],
@@ -109,6 +124,102 @@ fn can_deflate_subdiag(
         [d.abs(), d, signed_eps],
     ])?
     .0 <= 0.0)
+}
+
+/// Copy an $m \times n$ matrix view `src` into a contiguous column-major slice `dst[..m * n]`
+/// using per-column `copy_from_slice` whenever `src` has unit row stride.
+#[inline]
+pub(super) fn copy_view_to_col_major_slice(src: MatRef<'_, f64>, dst: &mut [f64]) {
+    let (m, n) = src.shape();
+    if m == 0 || n == 0 {
+        return;
+    }
+    if let Some(flat) = src.try_as_col_major_slice() {
+        dst[..m * n].copy_from_slice(flat);
+    } else if let Some((data, cs)) = src.try_strided_col_major() {
+        for (c, chunk) in dst[..m * n].chunks_exact_mut(m).enumerate() {
+            chunk.copy_from_slice(&data[c * cs..c * cs + m]);
+        }
+    } else {
+        for c in 0..n {
+            for r in 0..m {
+                dst[c * m + r] = src[(r, c)];
+            }
+        }
+    }
+}
+
+/// Write a contiguous column-major slice `src[..m * n]` back into an $m \times n$ matrix view `dst`
+/// using per-column `copy_from_slice` whenever `dst` has unit row stride.
+#[inline]
+pub(super) fn copy_col_major_slice_to_view(src: &[f64], mut dst: MatMut<'_, f64>) {
+    let (m, n) = dst.shape();
+    if m == 0 || n == 0 {
+        return;
+    }
+    if let Some(flat) = dst.try_as_col_major_slice_mut() {
+        flat.copy_from_slice(&src[..m * n]);
+    } else {
+        for (c, chunk) in src[..m * n].chunks_exact(m).enumerate() {
+            if let Some(col) = dst.col_slice_mut(0, c, m) {
+                col.copy_from_slice(chunk);
+            } else {
+                for (r, &v) in chunk.iter().enumerate() {
+                    dst[(r, c)] = v;
+                }
+            }
+        }
+    }
+}
+
+/// Update `dst <- dst * u` in place (`dst` is $m \times k$, `u` is $k \times k$), packing `dst`
+/// once into 64-byte-aligned contiguous `tmp_buf[..m * k]` and writing BLAS-3 GEMM output directly
+/// into `dst` (avoiding a second strided writeback copy).
+#[inline]
+pub(super) fn gemm_right_in_place(
+    mut dst: MatMut<'_, f64>,
+    u: MatRef<'_, f64>,
+    tmp_buf: &mut [f64],
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (m, k) = dst.shape();
+    if m == 0 || k == 0 {
+        return Ok(());
+    }
+    let buf = &mut tmp_buf[..m * k];
+    copy_view_to_col_major_slice(dst.as_ref(), buf);
+    let tmp_ref = MatRef::from_col_major_slice(buf, m, k)?;
+    panel_gemm_with_frame(0.0, dst.reborrow_mut(), 1.0, tmp_ref, u, par, frame)
+}
+
+/// Update `dst <- u^T * dst` in place (`u` is $k \times k$, `dst` is $k \times n$), packing `dst`
+/// once into 64-byte-aligned contiguous `tmp_buf[..k * n]` and writing BLAS-3 GEMM output directly
+/// into `dst`.
+#[inline]
+pub(super) fn gemm_left_t_in_place(
+    u: MatRef<'_, f64>,
+    mut dst: MatMut<'_, f64>,
+    tmp_buf: &mut [f64],
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (k, n) = dst.shape();
+    if k == 0 || n == 0 {
+        return Ok(());
+    }
+    let buf = &mut tmp_buf[..k * n];
+    copy_view_to_col_major_slice(dst.as_ref(), buf);
+    let tmp_ref = MatRef::from_col_major_slice(buf, k, n)?;
+    panel_gemm_with_frame(
+        0.0,
+        dst.reborrow_mut(),
+        1.0,
+        u.transpose(),
+        tmp_ref,
+        par,
+        frame,
+    )
 }
 
 /// Internal panel BLAS-3 GEMM wrapper over a [`WorkspaceFrame`]: executes the full SIMD/parallel
@@ -176,11 +287,187 @@ fn panel_gemm_subnormal_fallback(
     )
 }
 
+/// Fast, overflow/underflow-immune $2 \times 2$ eigenvalue shift extractor `(r1_re, r1_im, r2_re, r2_im)`
+/// for Francis QR origin shifts (`dlahqr`, `dlaqr0` exceptional shifts, and `dlaqr3` AED shifts).
+///
+/// Normalizes `[a, b, c, d]` by an exact power of two (`ilog2_floor_pos` + `scale_by_pow2_exp`)
+/// so inputs across the entire finite `f64` range (`2^-1074 .. f64::MAX`) never overflow or flush
+/// to zero while avoiding 2176-bit superaccumulator overhead on every QR iteration.
+#[inline(always)]
+pub(super) fn fast_shift_2x2(a: f64, b: f64, c: f64, d: f64) -> Result<(f64, f64, f64, f64)> {
+    if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+        return Err(Error::NumericalInstability {
+            detail: "RealSchur encountered a non-finite shift block".to_owned(),
+        });
+    }
+    if c == 0.0 || b == 0.0 {
+        return Ok((a, 0.0, d, 0.0));
+    }
+    let peak = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+    if peak == 0.0 {
+        return Ok((0.0, 0.0, 0.0, 0.0));
+    }
+    let (sa, sb, sc, sd, e) = if (crate::pow2_f64(-400)..=crate::pow2_f64(400)).contains(&peak) {
+        (a, b, c, d, 0)
+    } else {
+        let exp = ilog2_floor_pos(peak);
+        (
+            scale_by_pow2_exp(a, -exp),
+            scale_by_pow2_exp(b, -exp),
+            scale_by_pow2_exp(c, -exp),
+            scale_by_pow2_exp(d, -exp),
+            exp,
+        )
+    };
+    let mean = 0.5 * (sa + sd);
+    let p = 0.5 * (sa - sd);
+    let disc = p.mul_add(p, sb * sc);
+    if disc >= 0.0 {
+        let r = disc.sqrt();
+        let r1 = mean + r.copysign(mean);
+        let r2 = if r1 == 0.0 {
+            0.0
+        } else {
+            sa.mul_add(sd, -(sb * sc)) / r1
+        };
+        if e == 0 {
+            Ok((r1, 0.0, r2, 0.0))
+        } else {
+            Ok((scale_by_pow2_exp(r1, e), 0.0, scale_by_pow2_exp(r2, e), 0.0))
+        }
+    } else {
+        let im = (-disc).sqrt();
+        if e == 0 {
+            Ok((mean, im, mean, -im))
+        } else {
+            let re_out = scale_by_pow2_exp(mean, e);
+            let im_out = scale_by_pow2_exp(im, e);
+            Ok((re_out, im_out, re_out, -im_out))
+        }
+    }
+}
+
+#[inline(always)]
+fn try_solve_2x2_fast_ord(a: f64, b: f64, c: f64, d: f64, orthogonal: bool) -> Option<Schur2x2> {
+    let min_ord = crate::pow2_f64(-400);
+    let max_ord = crate::pow2_f64(400);
+    let in_ord = |x: f64| x == 0.0 || (x.abs() >= min_ord && x.abs() <= max_ord);
+    if !(in_ord(a) && in_ord(b) && in_ord(c) && in_ord(d)) {
+        return None;
+    }
+    let real = |a, b, d, cs, sn| Schur2x2 {
+        a,
+        b,
+        c: 0.0,
+        d,
+        cs,
+        sn,
+        eig1: Complex64::from_real(a),
+    };
+    let mean = a.midpoint(d);
+    let (p_hi, p_lo) = linearspan_core::two_sum(0.5 * a, -0.5 * d);
+    let (s_hi, s_lo) = linearspan_core::two_prod(p_hi, p_hi);
+    let (bc_hi, bc_lo) = linearspan_core::two_prod(b, c);
+    let (d1_hi, d1_lo) = linearspan_core::two_sum(s_hi, bc_hi);
+    let cross = (2.0 * p_hi).mul_add(p_lo, p_lo * p_lo);
+    let (delta_hi, delta_lo) = linearspan_core::two_sum(d1_hi, ((s_lo + bc_lo) + d1_lo) + cross);
+    let disc_mag = s_hi + bc_hi.abs();
+    if delta_hi.abs() <= 4096.0 * f64::EPSILON * disc_mag {
+        return None;
+    }
+    if delta_hi > 0.0 {
+        let tau = (delta_hi + delta_lo).sqrt();
+        let large = mean + tau.copysign(mean);
+        let (ad_hi, ad_lo) = linearspan_core::two_prod(a, d);
+        let (det1_hi, det1_lo) = linearspan_core::two_sum(ad_hi, -bc_hi);
+        let (det_hi, det_lo) = linearspan_core::two_sum(det1_hi, (ad_lo - bc_lo) + det1_lo);
+        if large.abs() < min_ord
+            || det_hi.abs() <= 4096.0 * f64::EPSILON * (ad_hi.abs() + bc_hi.abs())
+        {
+            return None;
+        }
+        let q0 = det_hi / large;
+        let rem = large.mul_add(-q0, det_hi) + det_lo;
+        let small = q0 + rem / large;
+        if small != 0.0 && small.abs() < min_ord {
+            return None;
+        }
+        let p = a.midpoint(-d);
+        let (aa, dd) = if p.is_sign_negative() == mean.is_sign_negative() {
+            (large, small)
+        } else {
+            (small, large)
+        };
+        if !orthogonal {
+            return Some(real(aa, 0.0, dd, 1.0, 0.0));
+        }
+        let z = p + tau.copysign(p);
+        let (cs, sn, _) = givens_rotation(z, c);
+        Some(real(aa, b - c, dd, cs, sn))
+    } else {
+        if !((mean == 0.0 && a == -d) || mean.abs() >= min_ord) {
+            return None;
+        }
+        let abs_hi = -delta_hi;
+        let abs_lo = -delta_lo;
+        let tau = (abs_hi + abs_lo).sqrt();
+        if !orthogonal {
+            return Some(Schur2x2 {
+                a: mean,
+                b: tau,
+                c: -tau,
+                d: mean,
+                cs: 1.0,
+                sn: 0.0,
+                eig1: Complex64::new(mean, tau),
+            });
+        }
+        if a == d {
+            return Some(Schur2x2 {
+                a: mean,
+                b,
+                c,
+                d: mean,
+                cs: 1.0,
+                sn: 0.0,
+                eig1: Complex64::new(mean, tau),
+            });
+        }
+        let sigma = b + c;
+        let diff = a - d;
+        let (cos2, sin2, r) = givens_rotation(sigma, diff);
+        let cs = (0.5 * (1.0 + cos2)).sqrt();
+        let sn = -0.5 * sin2 / cs;
+        let big = 0.5 * (b.abs() + c.abs() + r.abs());
+        let q0 = abs_hi / big;
+        let rem = big.mul_add(-q0, abs_hi) + abs_lo;
+        let little = (q0 + rem / big).abs();
+        if little < min_ord {
+            return None;
+        }
+        let (x, y) = if (sigma >= 0.0) == (b > 0.0) {
+            (big, little)
+        } else {
+            (little, big)
+        };
+        Some(Schur2x2 {
+            a: mean,
+            b: x.copysign(b),
+            c: y.copysign(c),
+            d: mean,
+            cs,
+            sn,
+            eig1: Complex64::new(mean, tau),
+        })
+    }
+}
+
 /// Use the trace, determinant and discriminant instead of reading roots
 /// from rounded rotations. Only a caller accumulating Z needs an
 /// orthogonal transformation preserving the skew component b-c. For
 /// shifts and eigenvalues alone, return the real diagonal or a balanced
 /// conjugate pair even if the orthogonal block would be unrepresentable.
+#[inline]
 fn solve_2x2(a: f64, b: f64, c: f64, d: f64, orthogonal: bool) -> Result<Schur2x2> {
     if ![a, b, c, d].iter().all(|x| x.is_finite()) {
         return Err(Error::NumericalInstability {
@@ -195,13 +482,21 @@ fn solve_2x2(a: f64, b: f64, c: f64, d: f64, orthogonal: bool) -> Result<Schur2x
         cs,
         sn,
         eig1: Complex64::from_real(a),
-        eig2: Complex64::from_real(d),
     };
     if c == 0.0 {
         return Ok(real(a, b, d, 1.0, 0.0));
     }
     if b == 0.0 {
         return Ok(real(d, -c, a, 0.0, 1.0));
+    }
+
+    // Execute the 106-bit double-double fast path inside `with_fma` so `two_prod` and `mul_add`
+    // use single-instruction hardware FMA instead of software `libm::fma`.
+    if let Some(fast) = with_fma(
+        #[inline(always)]
+        || try_solve_2x2_fast_ord(a, b, c, d, orthogonal),
+    ) {
+        return Ok(fast);
     }
 
     let delta = if a == d {
@@ -292,7 +587,6 @@ fn solve_2x2(a: f64, b: f64, c: f64, d: f64, orthogonal: bool) -> Result<Schur2x
         cs,
         sn,
         eig1: Complex64::new(mean, tau),
-        eig2: Complex64::new(mean, -tau),
     })
 }
 
@@ -499,12 +793,37 @@ pub(crate) fn factor_schur_with_workspace(
     t.as_mut().copy_from(a)?;
     balance.reset(n)?;
 
-    let bytes = schur_workspace_bytes(n, true, par)?;
-    let mut frame = ws.try_scope(bytes)?;
-
     let (ilo, ihi) = osborne_balance_in_place(t, Some(balance));
     let balanced = balance.powers.iter().any(|&p| p != 0);
     let (lo, hi) = if balanced { (ilo, ihi) } else { (0, n) };
+    let has_perm = !balanced && balance.perm.iter().enumerate().any(|(i, &j)| i != j);
+
+    // Request only the workspace bytes actually needed for this matrix's balance/range regime.
+    // Callers who pre-warmed `ws` with `schur_workspace_bytes(n, true, par)` satisfy all regimes
+    // with `0` heap allocations, while owned `RealSchur::factor` avoids allocating and zeroing
+    // the `n * n` balancing-restoration buffer when `balanced == false` (and the `3 * n * n`
+    // small-block window buffer when `n <= DLAHQR_CROSSOVER && lo == 0 && hi == n`).
+    let needed_bytes = if balanced {
+        schur_workspace_bytes(n, true, par)?
+    } else {
+        let hess = hessenberg_workspace_bytes(n, true, par)?;
+        let qr = if hi - lo <= dlahqr::DLAHQR_CROSSOVER && lo == 0 && hi == n {
+            0
+        } else {
+            qr_multishift_workspace_bytes(n, par)?
+        };
+        let perm = if has_perm {
+            Workspace::bytes_for::<f64>(n)?
+        } else {
+            0
+        };
+        hess.max(qr).max(perm)
+    };
+    if ws.capacity_bytes() == 0 && needed_bytes > 0 {
+        *ws = Workspace::with_capacity_bytes(needed_bytes)?;
+    }
+    let mut frame = ws.try_scope(needed_bytes)?;
+
     if balanced {
         for j in 0..n {
             for i in 0..n {
@@ -547,15 +866,59 @@ pub(crate) fn factor_schur_with_workspace(
         global_shift
     };
 
-    for j in 0..n {
-        for i in 0..n {
-            t[(i, j)] = checked_scale(t[(i, j)], -global_shift)?;
-            if !z[(i, j)].is_finite() {
+    if global_shift == 0 {
+        if let Some(t_flat) = t.as_ref().try_as_col_major_slice() {
+            if !t_flat.iter().all(|x| x.is_finite()) {
+                return Err(Error::NumericalInstability {
+                    detail: "RealSchur::factor Schur matrix T entry is non-finite".to_owned(),
+                });
+            }
+        } else {
+            for j in 0..n {
+                for i in 0..n {
+                    if !t[(i, j)].is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: "RealSchur::factor Schur matrix T entry is non-finite"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(z_flat) = z.as_ref().try_as_col_major_slice() {
+            if let Some(idx) = z_flat.iter().position(|x| !x.is_finite()) {
+                let i = idx % n;
+                let j = idx / n;
                 return Err(Error::NumericalInstability {
                     detail: format!(
                         "RealSchur::factor orthogonal basis entry ({i}, {j}) is non-finite"
                     ),
                 });
+            }
+        } else {
+            for j in 0..n {
+                for i in 0..n {
+                    if !z[(i, j)].is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: format!(
+                                "RealSchur::factor orthogonal basis entry ({i}, {j}) is non-finite"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    } else {
+        for j in 0..n {
+            for i in 0..n {
+                t[(i, j)] = checked_scale(t[(i, j)], -global_shift)?;
+                if !z[(i, j)].is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: format!(
+                            "RealSchur::factor orthogonal basis entry ({i}, {j}) is non-finite"
+                        ),
+                    });
+                }
             }
         }
     }
@@ -584,12 +947,20 @@ pub(crate) fn real_eigenvalues_with_workspace(
     reuse::resize_mat(h_work, n, n)?;
     h_work.as_mut().copy_from(a)?;
 
-    let bytes = schur_workspace_bytes(n, false, par)?;
-    let mut frame = ws.try_scope(bytes)?;
-
     let (ilo, ihi) = osborne_balance_in_place(h_work, None);
     let global_shift = prescale(h_work, ilo, ihi);
     if ihi > ilo + 1 {
+        let hess = hessenberg_workspace_bytes(n, false, par)?;
+        let qr = if ihi - ilo <= dlahqr::DLAHQR_CROSSOVER && ilo == 0 && ihi == n {
+            0
+        } else {
+            qr_multishift_workspace_bytes(n, par)?
+        };
+        let needed_bytes = hess.max(qr);
+        if ws.capacity_bytes() == 0 && needed_bytes > 0 {
+            *ws = Workspace::with_capacity_bytes(needed_bytes)?;
+        }
+        let mut frame = ws.try_scope(needed_bytes)?;
         reduce_to_hessenberg_in_frame(h_work, ilo, ihi, false, None, par, frame.reborrow())?;
         schur_qr_driver_in_frame(h_work.as_mut(), None, ilo, ihi, false, par, frame)?;
     }
@@ -631,7 +1002,7 @@ impl RealSchur {
         let mut eigs = Vec::new();
         reuse::reserve(&mut eigs, n)?;
         let mut balance = Balance::new();
-        let mut ws = Workspace::with_capacity_bytes(schur_workspace_bytes(n, true, Par::Auto)?)?;
+        let mut ws = Workspace::new();
         factor_schur_with_workspace(
             a,
             &mut t,
@@ -696,7 +1067,7 @@ pub fn real_eigenvalues(a: MatRef<'_, f64>) -> Result<Vec<Complex64>> {
     let mut h_work = Mat::<f64>::try_zeros(n, n)?;
     let mut eigs = Vec::new();
     reuse::reserve(&mut eigs, n)?;
-    let mut ws = Workspace::with_capacity_bytes(schur_workspace_bytes(n, false, Par::Auto)?)?;
+    let mut ws = Workspace::new();
     real_eigenvalues_with_workspace(a, &mut h_work, &mut eigs, Par::Auto, &mut ws)?;
     Ok(eigs)
 }

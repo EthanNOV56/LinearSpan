@@ -1,12 +1,15 @@
 //! Aggressive Early Deflation (`AED`, Braman–Byers–Mathias 2002 Part I / LAPACK `dlaqr3`)
 //! and Bai–Demmel adjacent Real Schur block swapping (`dlaexc` + `dlasy2` + `dtrexc`).
 
-use linearspan_blas::{blas1::with_fma, householder_reflector};
+use linearspan_blas::{blas1::with_fma, givens_rotation, householder_reflector};
 use linearspan_core::{MatMut, MatRef, Par, Result, WorkspaceFrame, l2_norm};
 
 use super::{
-    dlahqr::{DLAHQR_CROSSOVER, dlahqr_slice},
-    panel_gemm_with_frame,
+    copy_col_major_slice_to_view, copy_view_to_col_major_slice,
+    dlahqr::{
+        DLAHQR_CROSSOVER, dlahqr_slice, fast_reflector_2, fast_reflector_3, fast_reflector_4,
+    },
+    fast_shift_2x2, gemm_left_t_in_place, gemm_right_in_place,
     qr_multishift::schur_qr_driver_in_frame,
     solve_2x2,
 };
@@ -14,9 +17,14 @@ use super::{
 /// Stability factor for accepting an adjacent Real Schur block swap (`LAPACK dlaexc`).
 const SWAP_STABILITY_FACTOR: f64 = 20.0;
 
+/// Ordinary magnitude thresholds for inline Frobenius norm inside `dlaexc_swap`.
+const NORM_LO: f64 = crate::pow2_f64(-400);
+const NORM_HI: f64 = crate::pow2_f64(400);
+
 /// Solve the tiny $n_1 \times n_2$ ($n_1, n_2 \in \{1, 2\}$) continuous Sylvester equation
 /// $T_{11} X - X T_{22} = \gamma T_{12}$ via Gaussian elimination with complete pivoting and
 /// overflow scaling (`LAPACK dlasy2`).
+#[inline(always)]
 fn solve_tiny_sylvester(
     t11: &[f64; 4],
     n1: usize,
@@ -133,6 +141,74 @@ fn solve_tiny_sylvester(
     (x_out, gamma)
 }
 
+/// Right-multiply contiguous column slice `cols[0..rows, 0..d]` (leading dimension `ld`,
+/// `rows <= ld`, `d in {2, 3, 4}`) by `q_loc[0..d, 0..d]` (stride 4) in place.
+///
+/// Must be called inside `with_fma` so each specialized `d` branch auto-vectorizes across `0..rows`.
+#[inline(always)]
+fn right_apply_q_loc_col_major(
+    cols: &mut [f64],
+    ld: usize,
+    rows: usize,
+    q_loc: &[f64; 16],
+    d: usize,
+) {
+    match d {
+        2 => {
+            let (c0_all, rest) = cols.split_at_mut(ld);
+            let c0 = &mut c0_all[..rows];
+            let c1 = &mut rest[..rows];
+            let (q00, q10, q01, q11) = (q_loc[0], q_loc[1], q_loc[4], q_loc[5]);
+            for (x0, x1) in c0.iter_mut().zip(c1.iter_mut()) {
+                let (v0, v1) = (*x0, *x1);
+                *x0 = v1.mul_add(q10, v0 * q00);
+                *x1 = v1.mul_add(q11, v0 * q01);
+            }
+        }
+        3 => {
+            let (c0_all, rest) = cols.split_at_mut(ld);
+            let (c1_all, rest) = rest.split_at_mut(ld);
+            let c0 = &mut c0_all[..rows];
+            let c1 = &mut c1_all[..rows];
+            let c2 = &mut rest[..rows];
+            let (q00, q10, q20) = (q_loc[0], q_loc[1], q_loc[2]);
+            let (q01, q11, q21) = (q_loc[4], q_loc[5], q_loc[6]);
+            let (q02, q12, q22) = (q_loc[8], q_loc[9], q_loc[10]);
+            for ((x0, x1), x2) in c0.iter_mut().zip(c1.iter_mut()).zip(c2.iter_mut()) {
+                let (v0, v1, v2) = (*x0, *x1, *x2);
+                *x0 = v2.mul_add(q20, v1.mul_add(q10, v0 * q00));
+                *x1 = v2.mul_add(q21, v1.mul_add(q11, v0 * q01));
+                *x2 = v2.mul_add(q22, v1.mul_add(q12, v0 * q02));
+            }
+        }
+        _ => {
+            let (c0_all, rest) = cols.split_at_mut(ld);
+            let (c1_all, rest) = rest.split_at_mut(ld);
+            let (c2_all, rest) = rest.split_at_mut(ld);
+            let c0 = &mut c0_all[..rows];
+            let c1 = &mut c1_all[..rows];
+            let c2 = &mut c2_all[..rows];
+            let c3 = &mut rest[..rows];
+            let (q00, q10, q20, q30) = (q_loc[0], q_loc[1], q_loc[2], q_loc[3]);
+            let (q01, q11, q21, q31) = (q_loc[4], q_loc[5], q_loc[6], q_loc[7]);
+            let (q02, q12, q22, q32) = (q_loc[8], q_loc[9], q_loc[10], q_loc[11]);
+            let (q03, q13, q23, q33) = (q_loc[12], q_loc[13], q_loc[14], q_loc[15]);
+            for (((x0, x1), x2), x3) in c0
+                .iter_mut()
+                .zip(c1.iter_mut())
+                .zip(c2.iter_mut())
+                .zip(c3.iter_mut())
+            {
+                let (v0, v1, v2, v3) = (*x0, *x1, *x2, *x3);
+                *x0 = v3.mul_add(q30, v2.mul_add(q20, v1.mul_add(q10, v0 * q00)));
+                *x1 = v3.mul_add(q31, v2.mul_add(q21, v1.mul_add(q11, v0 * q01)));
+                *x2 = v3.mul_add(q32, v2.mul_add(q22, v1.mul_add(q12, v0 * q02)));
+                *x3 = v3.mul_add(q33, v2.mul_add(q23, v1.mul_add(q13, v0 * q03)));
+            }
+        }
+    }
+}
+
 /// Attempt to swap adjacent diagonal Real Schur blocks at `j1` (size `n1 in {1, 2}`) and
 /// `j1 + n1` (size `n2 in {1, 2}`) inside $n_w \times n_w$ `(t_win, v_win)` (`LAPACK dlaexc`).
 ///
@@ -151,241 +227,372 @@ pub(super) fn dlaexc_swap(
         return false;
     }
 
-    // Extract d x d local block `t_loc` (column-major stride 4).
-    let mut t_loc = [0.0_f64; 16];
-    let mut flat_for_norm = [0.0_f64; 16];
-    for c in 0..d {
-        for r in 0..d {
-            let val = t_win[(j1 + r, j1 + c)];
-            t_loc[c * 4 + r] = val;
-            flat_for_norm[c * d + r] = val;
-        }
-    }
-    let norm_t = l2_norm(&flat_for_norm[..d * d]);
-    if !norm_t.is_finite() {
-        return false;
-    }
-
-    let mut t11 = [0.0_f64; 4];
-    let mut t22 = [0.0_f64; 4];
-    let mut t12 = [0.0_f64; 4];
-    for c in 0..n1 {
-        for r in 0..n1 {
-            t11[c * 2 + r] = t_loc[c * 4 + r];
-        }
-    }
-    for c in 0..n2 {
-        for r in 0..n2 {
-            t22[c * 2 + r] = t_loc[(n1 + c) * 4 + (n1 + r)];
-        }
-        for r in 0..n1 {
-            t12[c * 2 + r] = t_loc[(n1 + c) * 4 + r];
-        }
-    }
-
-    let (x_mat, gamma) = solve_tiny_sylvester(&t11, n1, &t22, n2, &t12);
-
-    // Build d x d orthogonal Q_loc from QR of W = [-X; gamma * I_{n2}] (d x n2).
-    let mut w_cols = [[0.0_f64; 4]; 2];
-    for c in 0..n2 {
-        for r in 0..n1 {
-            w_cols[c][r] = -x_mat[c * 2 + r];
-        }
-        w_cols[c][n1 + c] = gamma;
-    }
-
-    let mut q_loc = [0.0_f64; 16];
-    for i in 0..d {
-        q_loc[i * 4 + i] = 1.0;
-    }
-
-    // Reflector 0 on w_cols[0][0..d].
-    let (_, tau0) = householder_reflector(&mut w_cols[0][..d]);
-    if !tau0.is_finite() {
-        return false;
-    }
-    if tau0 != 0.0 {
-        // Right-apply H0 to q_loc (which is I_d -> H0).
-        for r in 0..d {
-            let mut dot = 0.0_f64;
-            for k in 0..d {
-                dot = q_loc[k * 4 + r].mul_add(w_cols[0][k], dot);
-            }
-            let f = tau0 * dot;
-            for k in 0..d {
-                q_loc[k * 4 + r] = (-f).mul_add(w_cols[0][k], q_loc[k * 4 + r]);
-            }
-        }
-        if n2 == 2 {
-            // Left-apply H0 to w_cols[1][0..d].
-            let mut dot = 0.0_f64;
-            for k in 0..d {
-                dot = w_cols[0][k].mul_add(w_cols[1][k], dot);
-            }
-            let f = tau0 * dot;
-            for k in 0..d {
-                w_cols[1][k] = (-f).mul_add(w_cols[0][k], w_cols[1][k]);
-            }
-        }
-    }
-
-    if n2 == 2 {
-        // Reflector 1 on w_cols[1][1..d].
-        let (_, tau1) = householder_reflector(&mut w_cols[1][1..d]);
-        if !tau1.is_finite() {
-            return false;
-        }
-        if tau1 != 0.0 {
-            for r in 0..d {
-                let mut dot = 0.0_f64;
-                for k in 1..d {
-                    dot = q_loc[k * 4 + r].mul_add(w_cols[1][k], dot);
-                }
-                let f = tau1 * dot;
-                for k in 1..d {
-                    q_loc[k * 4 + r] = (-f).mul_add(w_cols[1][k], q_loc[k * 4 + r]);
-                }
-            }
-        }
-    }
-
-    // Form t_new = Q_loc^T * t_loc * Q_loc.
-    let mut tq = [0.0_f64; 16];
-    let mut t_new = [0.0_f64; 16];
-    for c in 0..d {
-        for r in 0..d {
-            let mut s = 0.0_f64;
-            for k in 0..d {
-                s = t_loc[k * 4 + r].mul_add(q_loc[c * 4 + k], s);
-            }
-            tq[c * 4 + r] = s;
-        }
-    }
-    for c in 0..d {
-        for r in 0..d {
-            let mut s = 0.0_f64;
-            for k in 0..d {
-                s = q_loc[r * 4 + k].mul_add(tq[c * 4 + k], s);
-            }
-            if !s.is_finite() {
-                return false;
-            }
-            t_new[c * 4 + r] = s;
-        }
-    }
-
-    // Bai–Demmel backward-error test on bottom-left n1 x n2 block.
-    let thresh = (SWAP_STABILITY_FACTOR * f64::EPSILON * norm_t).max(f64::MIN_POSITIVE);
-    for c in 0..n2 {
-        for r in n2..d {
-            if t_new[c * 4 + r].abs() > thresh {
-                return false;
-            }
-            t_new[c * 4 + r] = 0.0;
-        }
-    }
-
-    // Standardize top 2x2 block (if n2 == 2) into canonical Real Schur form.
-    if n2 == 2 {
-        let Ok(s2) = solve_2x2(t_new[0], t_new[4], t_new[1], t_new[5], true) else {
-            return false;
-        };
-        t_new[0] = s2.a;
-        t_new[4] = s2.b;
-        t_new[1] = s2.c;
-        t_new[5] = s2.d;
-        if s2.cs != 1.0 || s2.sn != 0.0 {
-            for c in 2..d {
-                let x = t_new[c * 4];
-                let y = t_new[c * 4 + 1];
-                t_new[c * 4] = s2.cs.mul_add(x, s2.sn * y);
-                t_new[c * 4 + 1] = s2.cs.mul_add(y, -s2.sn * x);
-            }
-            for r in 0..d {
-                let x = q_loc[r];
-                let y = q_loc[4 + r];
-                q_loc[r] = s2.cs.mul_add(x, s2.sn * y);
-                q_loc[4 + r] = s2.cs.mul_add(y, -s2.sn * x);
-            }
-        }
-    }
-
-    // Standardize bottom 2x2 block (if n1 == 2) into canonical Real Schur form.
-    if n1 == 2 {
-        let o = n2;
-        let Ok(s2) = solve_2x2(
-            t_new[o * 4 + o],
-            t_new[(o + 1) * 4 + o],
-            t_new[o * 4 + o + 1],
-            t_new[(o + 1) * 4 + o + 1],
-            true,
-        ) else {
-            return false;
-        };
-        t_new[o * 4 + o] = s2.a;
-        t_new[(o + 1) * 4 + o] = s2.b;
-        t_new[o * 4 + o + 1] = s2.c;
-        t_new[(o + 1) * 4 + o + 1] = s2.d;
-        if s2.cs != 1.0 || s2.sn != 0.0 {
-            for r in 0..o {
-                let x = t_new[o * 4 + r];
-                let y = t_new[(o + 1) * 4 + r];
-                t_new[o * 4 + r] = s2.cs.mul_add(x, s2.sn * y);
-                t_new[(o + 1) * 4 + r] = s2.cs.mul_add(y, -s2.sn * x);
-            }
-            for r in 0..d {
-                let x = q_loc[o * 4 + r];
-                let y = q_loc[(o + 1) * 4 + r];
-                q_loc[o * 4 + r] = s2.cs.mul_add(x, s2.sn * y);
-                q_loc[(o + 1) * 4 + r] = s2.cs.mul_add(y, -s2.sn * x);
-            }
-        }
-    }
-
-    // Commit swap to t_win and v_win.
-    for c in 0..d {
-        for r in 0..d {
-            t_win[(j1 + r, j1 + c)] = t_new[c * 4 + r];
-        }
-    }
-
     with_fma(
         #[inline(always)]
         || {
-            // Left-update t_win[j1..j1+d, j1+d..nw] <- Q_loc^T * t_win[...]
-            for col in (j1 + d)..nw {
-                let mut old = [0.0_f64; 4];
-                for r in 0..d {
-                    old[r] = t_win[(j1 + r, col)];
-                }
-                for r in 0..d {
-                    let mut acc = 0.0_f64;
-                    for k in 0..d {
-                        acc = q_loc[r * 4 + k].mul_add(old[k], acc);
+            // Fast closed-form 1x1 <-> 1x1 Givens swap (`LAPACK dlaexc` N1=1, N2=1).
+            if d == 2 {
+                let t11 = t_win[(j1, j1)];
+                let t12 = t_win[(j1, j1 + 1)];
+                let t22 = t_win[(j1 + 1, j1 + 1)];
+                let diff = t22 - t11;
+                if diff.is_finite() && t11.is_finite() && t12.is_finite() && t22.is_finite() {
+                    let (cq, sq, _) = givens_rotation(t12, diff);
+                    let peak = t11.abs().max(t12.abs()).max(t22.abs());
+                    let thresh =
+                        (SWAP_STABILITY_FACTOR * f64::EPSILON * peak).max(f64::MIN_POSITIVE);
+                    let err = (-sq).mul_add(cq.mul_add(t11, sq * t12), cq * (sq * t22));
+                    if !err.is_finite() || err.abs() > thresh {
+                        return false;
                     }
-                    t_win[(j1 + r, col)] = acc;
+                    let q_loc = [
+                        cq, sq, 0.0, 0.0, -sq, cq, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    ];
+                    if let Some(t_data) = t_win.try_as_col_major_slice_mut() {
+                        t_data[j1 * nw + j1] = t22;
+                        t_data[j1 * nw + j1 + 1] = 0.0;
+                        t_data[(j1 + 1) * nw + j1] = t12;
+                        t_data[(j1 + 1) * nw + j1 + 1] = t11;
+                        for col in (j1 + 2)..nw {
+                            let idx = col * nw + j1;
+                            let (x, y) = (t_data[idx], t_data[idx + 1]);
+                            t_data[idx] = cq.mul_add(x, sq * y);
+                            t_data[idx + 1] = cq.mul_add(y, -sq * x);
+                        }
+                        if j1 > 0 {
+                            right_apply_q_loc_col_major(
+                                &mut t_data[j1 * nw..(j1 + 2) * nw],
+                                nw,
+                                j1,
+                                &q_loc,
+                                2,
+                            );
+                        }
+                    } else {
+                        t_win[(j1, j1)] = t22;
+                        t_win[(j1 + 1, j1)] = 0.0;
+                        t_win[(j1, j1 + 1)] = t12;
+                        t_win[(j1 + 1, j1 + 1)] = t11;
+                        for col in (j1 + 2)..nw {
+                            let (x, y) = (t_win[(j1, col)], t_win[(j1 + 1, col)]);
+                            t_win[(j1, col)] = cq.mul_add(x, sq * y);
+                            t_win[(j1 + 1, col)] = cq.mul_add(y, -sq * x);
+                        }
+                        for row in 0..j1 {
+                            let (x, y) = (t_win[(row, j1)], t_win[(row, j1 + 1)]);
+                            t_win[(row, j1)] = cq.mul_add(x, sq * y);
+                            t_win[(row, j1 + 1)] = cq.mul_add(y, -sq * x);
+                        }
+                    }
+                    if let Some(v_data) = v_win.try_as_col_major_slice_mut() {
+                        right_apply_q_loc_col_major(
+                            &mut v_data[j1 * nw..(j1 + 2) * nw],
+                            nw,
+                            nw,
+                            &q_loc,
+                            2,
+                        );
+                    } else {
+                        for row in 0..nw {
+                            let (x, y) = (v_win[(row, j1)], v_win[(row, j1 + 1)]);
+                            v_win[(row, j1)] = cq.mul_add(x, sq * y);
+                            v_win[(row, j1 + 1)] = cq.mul_add(y, -sq * x);
+                        }
+                    }
+                    return true;
                 }
             }
 
-            // Right-update t_win[0..j1, j1..j1+d] <- t_win[...] * Q_loc
-            if j1 > 0
-                && let Some(t_data) = t_win.try_as_col_major_slice_mut()
-            {
-                let nw_ld = nw;
-                for row in 0..j1 {
-                    let mut old = [0.0_f64; 4];
-                    for c in 0..d {
-                        old[c] = t_data[(j1 + c) * nw_ld + row];
-                    }
-                    for c in 0..d {
-                        let mut acc = 0.0_f64;
-                        for k in 0..d {
-                            acc = old[k].mul_add(q_loc[c * 4 + k], acc);
-                        }
-                        t_data[(j1 + c) * nw_ld + row] = acc;
+            // Extract d x d local block `t_loc` (column-major stride 4).
+            let mut t_loc = [0.0_f64; 16];
+            let mut flat_for_norm = [0.0_f64; 16];
+            let mut peak = 0.0_f64;
+            for c in 0..d {
+                for r in 0..d {
+                    let val = t_win[(j1 + r, j1 + c)];
+                    t_loc[c * 4 + r] = val;
+                    flat_for_norm[c * d + r] = val;
+                    peak = peak.max(val.abs());
+                }
+            }
+            if !peak.is_finite() {
+                return false;
+            }
+            let norm_t = if peak == 0.0 {
+                0.0
+            } else if (NORM_LO..=NORM_HI).contains(&peak) {
+                let mut sq = 0.0_f64;
+                for &v in &flat_for_norm[..d * d] {
+                    sq = v.mul_add(v, sq);
+                }
+                sq.sqrt()
+            } else {
+                l2_norm(&flat_for_norm[..d * d])
+            };
+            if !norm_t.is_finite() {
+                return false;
+            }
+
+            let mut t11 = [0.0_f64; 4];
+            let mut t22 = [0.0_f64; 4];
+            let mut t12 = [0.0_f64; 4];
+            for c in 0..n1 {
+                for r in 0..n1 {
+                    t11[c * 2 + r] = t_loc[c * 4 + r];
+                }
+            }
+            for c in 0..n2 {
+                for r in 0..n2 {
+                    t22[c * 2 + r] = t_loc[(n1 + c) * 4 + (n1 + r)];
+                }
+                for r in 0..n1 {
+                    t12[c * 2 + r] = t_loc[(n1 + c) * 4 + r];
+                }
+            }
+
+            let (x_mat, gamma) = solve_tiny_sylvester(&t11, n1, &t22, n2, &t12);
+
+            // Build d x d orthogonal Q_loc from QR of W = [-X; gamma * I_{n2}] (d x n2).
+            let mut w_cols = [[0.0_f64; 4]; 2];
+            for c in 0..n2 {
+                for r in 0..n1 {
+                    w_cols[c][r] = -x_mat[c * 2 + r];
+                }
+                w_cols[c][n1 + c] = gamma;
+            }
+
+            let mut q_loc = [0.0_f64; 16];
+            for i in 0..d {
+                q_loc[i * 4 + i] = 1.0;
+            }
+
+            // Reflector 0 on w_cols[0][0..d] using inline fast reflectors.
+            let tau0 = match d {
+                2 => {
+                    let Ok((_, tau, v1)) = fast_reflector_2(w_cols[0][0], w_cols[0][1]) else {
+                        return false;
+                    };
+                    w_cols[0][0] = 1.0;
+                    w_cols[0][1] = v1;
+                    tau
+                }
+                3 => {
+                    let Ok((_, tau, v1, v2)) =
+                        fast_reflector_3(w_cols[0][0], w_cols[0][1], w_cols[0][2])
+                    else {
+                        return false;
+                    };
+                    w_cols[0][0] = 1.0;
+                    w_cols[0][1] = v1;
+                    w_cols[0][2] = v2;
+                    tau
+                }
+                _ => {
+                    let Ok((_, tau, v1, v2, v3)) =
+                        fast_reflector_4(w_cols[0][0], w_cols[0][1], w_cols[0][2], w_cols[0][3])
+                    else {
+                        return false;
+                    };
+                    w_cols[0][0] = 1.0;
+                    w_cols[0][1] = v1;
+                    w_cols[0][2] = v2;
+                    w_cols[0][3] = v3;
+                    tau
+                }
+            };
+            if tau0 != 0.0 {
+                // Q_loc = I_d - tau0 * v0 * v0^T directly.
+                for c in 0..d {
+                    let f = -tau0 * w_cols[0][c];
+                    for r in 0..d {
+                        q_loc[c * 4 + r] = f.mul_add(w_cols[0][r], q_loc[c * 4 + r]);
                     }
                 }
+                if n2 == 2 {
+                    let mut dot = 0.0_f64;
+                    for k in 0..d {
+                        dot = w_cols[0][k].mul_add(w_cols[1][k], dot);
+                    }
+                    let nf = -tau0 * dot;
+                    for k in 0..d {
+                        w_cols[1][k] = nf.mul_add(w_cols[0][k], w_cols[1][k]);
+                    }
+                }
+            }
+
+            if n2 == 2 {
+                let tau1 = if d == 3 {
+                    let Ok((_, tau, v1)) = fast_reflector_2(w_cols[1][1], w_cols[1][2]) else {
+                        return false;
+                    };
+                    w_cols[1][1] = 1.0;
+                    w_cols[1][2] = v1;
+                    tau
+                } else {
+                    let Ok((_, tau, v1, v2)) =
+                        fast_reflector_3(w_cols[1][1], w_cols[1][2], w_cols[1][3])
+                    else {
+                        return false;
+                    };
+                    w_cols[1][1] = 1.0;
+                    w_cols[1][2] = v1;
+                    w_cols[1][3] = v2;
+                    tau
+                };
+                if tau1 != 0.0 {
+                    for r in 0..d {
+                        let mut dot = 0.0_f64;
+                        for k in 1..d {
+                            dot = q_loc[k * 4 + r].mul_add(w_cols[1][k], dot);
+                        }
+                        let nf = -tau1 * dot;
+                        for k in 1..d {
+                            q_loc[k * 4 + r] = nf.mul_add(w_cols[1][k], q_loc[k * 4 + r]);
+                        }
+                    }
+                }
+            }
+
+            // Form t_new = Q_loc^T * t_loc * Q_loc.
+            let mut tq = [0.0_f64; 16];
+            let mut t_new = [0.0_f64; 16];
+            for c in 0..d {
+                for r in 0..d {
+                    let mut s = 0.0_f64;
+                    for k in 0..d {
+                        s = t_loc[k * 4 + r].mul_add(q_loc[c * 4 + k], s);
+                    }
+                    tq[c * 4 + r] = s;
+                }
+            }
+            for c in 0..d {
+                for r in 0..d {
+                    let mut s = 0.0_f64;
+                    for k in 0..d {
+                        s = q_loc[r * 4 + k].mul_add(tq[c * 4 + k], s);
+                    }
+                    if !s.is_finite() {
+                        return false;
+                    }
+                    t_new[c * 4 + r] = s;
+                }
+            }
+
+            // Bai–Demmel backward-error test on bottom-left n1 x n2 block.
+            let thresh = (SWAP_STABILITY_FACTOR * f64::EPSILON * norm_t).max(f64::MIN_POSITIVE);
+            for c in 0..n2 {
+                for r in n2..d {
+                    if t_new[c * 4 + r].abs() > thresh {
+                        return false;
+                    }
+                    t_new[c * 4 + r] = 0.0;
+                }
+            }
+
+            // Standardize top 2x2 block (if n2 == 2) into canonical Real Schur form.
+            if n2 == 2 {
+                let Ok(s2) = solve_2x2(t_new[0], t_new[4], t_new[1], t_new[5], true) else {
+                    return false;
+                };
+                t_new[0] = s2.a;
+                t_new[4] = s2.b;
+                t_new[1] = s2.c;
+                t_new[5] = s2.d;
+                if s2.cs != 1.0 || s2.sn != 0.0 {
+                    for c in 2..d {
+                        let x = t_new[c * 4];
+                        let y = t_new[c * 4 + 1];
+                        t_new[c * 4] = s2.cs.mul_add(x, s2.sn * y);
+                        t_new[c * 4 + 1] = s2.cs.mul_add(y, -s2.sn * x);
+                    }
+                    for r in 0..d {
+                        let x = q_loc[r];
+                        let y = q_loc[4 + r];
+                        q_loc[r] = s2.cs.mul_add(x, s2.sn * y);
+                        q_loc[4 + r] = s2.cs.mul_add(y, -s2.sn * x);
+                    }
+                }
+            }
+
+            // Standardize bottom 2x2 block (if n1 == 2) into canonical Real Schur form.
+            if n1 == 2 {
+                let o = n2;
+                let Ok(s2) = solve_2x2(
+                    t_new[o * 4 + o],
+                    t_new[(o + 1) * 4 + o],
+                    t_new[o * 4 + o + 1],
+                    t_new[(o + 1) * 4 + o + 1],
+                    true,
+                ) else {
+                    return false;
+                };
+                t_new[o * 4 + o] = s2.a;
+                t_new[(o + 1) * 4 + o] = s2.b;
+                t_new[o * 4 + o + 1] = s2.c;
+                t_new[(o + 1) * 4 + o + 1] = s2.d;
+                if s2.cs != 1.0 || s2.sn != 0.0 {
+                    for r in 0..o {
+                        let x = t_new[o * 4 + r];
+                        let y = t_new[(o + 1) * 4 + r];
+                        t_new[o * 4 + r] = s2.cs.mul_add(x, s2.sn * y);
+                        t_new[(o + 1) * 4 + r] = s2.cs.mul_add(y, -s2.sn * x);
+                    }
+                    for r in 0..d {
+                        let x = q_loc[o * 4 + r];
+                        let y = q_loc[(o + 1) * 4 + r];
+                        q_loc[o * 4 + r] = s2.cs.mul_add(x, s2.sn * y);
+                        q_loc[(o + 1) * 4 + r] = s2.cs.mul_add(y, -s2.sn * x);
+                    }
+                }
+            }
+
+            // Commit swap to t_win and v_win.
+            if let Some(t_data) = t_win.try_as_col_major_slice_mut() {
+                for c in 0..d {
+                    for r in 0..d {
+                        t_data[(j1 + c) * nw + (j1 + r)] = t_new[c * 4 + r];
+                    }
+                }
+                for col in (j1 + d)..nw {
+                    let col_off = col * nw + j1;
+                    let mut old = [0.0_f64; 4];
+                    old[..d].copy_from_slice(&t_data[col_off..col_off + d]);
+                    for r in 0..d {
+                        let mut acc = 0.0_f64;
+                        for k in 0..d {
+                            acc = q_loc[r * 4 + k].mul_add(old[k], acc);
+                        }
+                        t_data[col_off + r] = acc;
+                    }
+                }
+                if j1 > 0 {
+                    right_apply_q_loc_col_major(
+                        &mut t_data[j1 * nw..(j1 + d) * nw],
+                        nw,
+                        j1,
+                        &q_loc,
+                        d,
+                    );
+                }
             } else {
+                for c in 0..d {
+                    for r in 0..d {
+                        t_win[(j1 + r, j1 + c)] = t_new[c * 4 + r];
+                    }
+                }
+                for col in (j1 + d)..nw {
+                    let mut old = [0.0_f64; 4];
+                    for r in 0..d {
+                        old[r] = t_win[(j1 + r, col)];
+                    }
+                    for r in 0..d {
+                        let mut acc = 0.0_f64;
+                        for k in 0..d {
+                            acc = q_loc[r * 4 + k].mul_add(old[k], acc);
+                        }
+                        t_win[(j1 + r, col)] = acc;
+                    }
+                }
                 for row in 0..j1 {
                     let mut old = [0.0_f64; 4];
                     for c in 0..d {
@@ -401,22 +608,8 @@ pub(super) fn dlaexc_swap(
                 }
             }
 
-            // Right-update v_win[0..nw, j1..j1+d] <- v_win[...] * Q_loc using contiguous column slices.
             if let Some(v_data) = v_win.try_as_col_major_slice_mut() {
-                let nw_ld = nw;
-                for row in 0..nw_ld {
-                    let mut old = [0.0_f64; 4];
-                    for c in 0..d {
-                        old[c] = v_data[(j1 + c) * nw_ld + row];
-                    }
-                    for c in 0..d {
-                        let mut acc = 0.0_f64;
-                        for k in 0..d {
-                            acc = old[k].mul_add(q_loc[c * 4 + k], acc);
-                        }
-                        v_data[(j1 + c) * nw_ld + row] = acc;
-                    }
-                }
+                right_apply_q_loc_col_major(&mut v_data[j1 * nw..(j1 + d) * nw], nw, nw, &q_loc, d);
             } else {
                 for row in 0..nw {
                     let mut old = [0.0_f64; 4];
@@ -432,10 +625,10 @@ pub(super) fn dlaexc_swap(
                     }
                 }
             }
-        },
-    );
 
-    true
+            true
+        },
+    )
 }
 
 /// Move a $1 \times 1$ block starting at `pos` upward toward `target` (`target <= pos`),
@@ -513,13 +706,13 @@ fn extract_window_shifts(
             let b = t_win[(i, i + 1)];
             let c = t_win[(i + 1, i)];
             let d = t_win[(i + 1, i + 1)];
-            if let Ok(s2) = solve_2x2(a, b, c, d, false)
+            if let Ok((r1, i1, r2, i2)) = fast_shift_2x2(a, b, c, d)
                 && out + 1 < shifts_re.len()
             {
-                shifts_re[out] = s2.eig1.re;
-                shifts_im[out] = s2.eig1.im;
-                shifts_re[out + 1] = s2.eig2.re;
-                shifts_im[out + 1] = s2.eig2.im;
+                shifts_re[out] = r1;
+                shifts_im[out] = i1;
+                shifts_re[out + 1] = r2;
+                shifts_im[out + 1] = i2;
                 out += 2;
             } else {
                 let im = b.abs().sqrt() * c.abs().sqrt();
@@ -593,11 +786,9 @@ pub(super) fn aggressive_early_deflation(
     // Allocate nw x nw `t_win` and `v_win` in workspace frame.
     let (t_slice, frame) = frame.try_alloc::<f64>(nw * nw)?;
     let (v_slice, mut rest_frame) = frame.try_alloc_zeroed::<f64>(nw * nw)?;
+    copy_view_to_col_major_slice(h.as_ref().submatrix(kwtop, kwtop, nw, nw)?, t_slice);
     for c in 0..nw {
         v_slice[c * nw + c] = 1.0;
-        for r in 0..nw {
-            t_slice[c * nw + r] = h[(kwtop + r, kwtop + c)];
-        }
     }
 
     // Compute Real Schur decomposition T_win = V_win^T * H_win * V_win directly inside `WorkspaceFrame`
@@ -712,43 +903,62 @@ pub(super) fn aggressive_early_deflation(
         }
 
         if tau0 != 0.0 {
-            // Left-apply P_0 to t_win[0..k_bot, 0..nw].
-            for col in 0..nw {
-                let col_slice = &mut t_slice[col * nw..col * nw + k_bot];
-                let mut dot = col_slice[0];
-                for r in 1..k_bot {
-                    dot = spike_vec[r].mul_add(col_slice[r], dot);
-                }
-                let f = tau0 * dot;
-                col_slice[0] -= f;
-                for r in 1..k_bot {
-                    col_slice[r] = (-f).mul_add(spike_vec[r], col_slice[r]);
-                }
-            }
-            // Right-apply P_0 to t_win[0..k_bot, 0..k_bot].
-            for row in 0..k_bot {
-                let mut dot = t_slice[row];
-                for c in 1..k_bot {
-                    dot = t_slice[c * nw + row].mul_add(spike_vec[c], dot);
-                }
-                let f = tau0 * dot;
-                t_slice[row] -= f;
-                for c in 1..k_bot {
-                    t_slice[c * nw + row] = (-f).mul_add(spike_vec[c], t_slice[c * nw + row]);
-                }
-            }
-            // Right-apply P_0 to v_win[0..nw, 0..k_bot].
-            for row in 0..nw {
-                let mut dot = v_slice[row];
-                for c in 1..k_bot {
-                    dot = v_slice[c * nw + row].mul_add(spike_vec[c], dot);
-                }
-                let f = tau0 * dot;
-                v_slice[row] -= f;
-                for c in 1..k_bot {
-                    v_slice[c * nw + row] = (-f).mul_add(spike_vec[c], v_slice[c * nw + row]);
-                }
-            }
+            let (work_p0, _) = hess_frame.reborrow().try_alloc::<f64>(nw)?;
+            with_fma(
+                #[inline(always)]
+                || {
+                    // Left-apply P_0 to t_win[0..k_bot, 0..nw] (unit-stride along columns).
+                    let ntau0 = -tau0;
+                    for col in 0..nw {
+                        let col_slice = &mut t_slice[col * nw..col * nw + k_bot];
+                        let mut dot = col_slice[0];
+                        for r in 1..k_bot {
+                            dot = spike_vec[r].mul_add(col_slice[r], dot);
+                        }
+                        let nf = ntau0 * dot;
+                        col_slice[0] += nf;
+                        for r in 1..k_bot {
+                            col_slice[r] = nf.mul_add(spike_vec[r], col_slice[r]);
+                        }
+                    }
+                    // Right-apply P_0 to t_win[0..k_bot, 0..k_bot] via unit-stride column AXPY + GER.
+                    work_p0[..k_bot].copy_from_slice(&t_slice[..k_bot]);
+                    for (c, &vc) in spike_vec.iter().enumerate().take(k_bot).skip(1) {
+                        let col_slice = &t_slice[c * nw..c * nw + k_bot];
+                        for (w, &x) in work_p0[..k_bot].iter_mut().zip(col_slice) {
+                            *w = vc.mul_add(x, *w);
+                        }
+                    }
+                    for (w, slot) in work_p0[..k_bot].iter_mut().zip(&mut t_slice[..k_bot]) {
+                        *w *= ntau0;
+                        *slot += *w;
+                    }
+                    for (c, &vc) in spike_vec.iter().enumerate().take(k_bot).skip(1) {
+                        let col_slice = &mut t_slice[c * nw..c * nw + k_bot];
+                        for (slot, &w) in col_slice.iter_mut().zip(&work_p0[..k_bot]) {
+                            *slot = vc.mul_add(w, *slot);
+                        }
+                    }
+                    // Right-apply P_0 to v_win[0..nw, 0..k_bot] via unit-stride column AXPY + GER.
+                    work_p0[..nw].copy_from_slice(&v_slice[..nw]);
+                    for (c, &vc) in spike_vec.iter().enumerate().take(k_bot).skip(1) {
+                        let col_slice = &v_slice[c * nw..(c + 1) * nw];
+                        for (w, &x) in work_p0[..nw].iter_mut().zip(col_slice) {
+                            *w = vc.mul_add(x, *w);
+                        }
+                    }
+                    for (w, slot) in work_p0[..nw].iter_mut().zip(&mut v_slice[..nw]) {
+                        *w *= ntau0;
+                        *slot += *w;
+                    }
+                    for (c, &vc) in spike_vec.iter().enumerate().take(k_bot).skip(1) {
+                        let col_slice = &mut v_slice[c * nw..(c + 1) * nw];
+                        for (slot, &w) in col_slice.iter_mut().zip(&work_p0[..nw]) {
+                            *slot = vc.mul_add(w, *slot);
+                        }
+                    }
+                },
+            );
         }
 
         // 2. Reduce `t_win[0..k_bot, 0..k_bot]` back to upper Hessenberg form fixing index 0!
@@ -761,11 +971,10 @@ pub(super) fn aggressive_early_deflation(
     };
 
     // Write restored `t_win` back to `H[kwtop..hi, kwtop..hi]` and `new_spike` to `H[kwtop, kwtop - 1]`.
-    for c in 0..nw {
-        for r in 0..nw {
-            h[(kwtop + r, kwtop + c)] = t_slice[c * nw + r];
-        }
-    }
+    copy_col_major_slice_to_view(
+        t_slice,
+        h.reborrow_mut().submatrix_mut(kwtop, kwtop, nw, nw)?,
+    );
     h[(kwtop, kwtop - 1)] = new_spike;
 
     // Apply `V_win` to off-diagonal blocks of `H` and `Z` via BLAS-3 GEMM!
@@ -779,58 +988,23 @@ pub(super) fn aggressive_early_deflation(
         // 1. Top off-diagonal block H[row_min..kwtop, kwtop..hi] <- H[...] * V_win
         let top_rows = kwtop - row_min;
         if top_rows > 0 {
-            let mut tmp_mat =
-                MatMut::from_col_major_slice_mut(&mut tmp_buf[..top_rows * nw], top_rows, nw)?;
-            let h_top = h.as_ref().submatrix(row_min, kwtop, top_rows, nw)?;
-            panel_gemm_with_frame(
-                0.0,
-                tmp_mat.reborrow_mut(),
-                1.0,
-                h_top,
-                v_ref,
-                par,
-                gemm_frame.reborrow(),
-            )?;
-            let mut h_dst = h
+            let h_dst = h
                 .reborrow_mut()
                 .submatrix_mut(row_min, kwtop, top_rows, nw)?;
-            h_dst.copy_from(tmp_mat.as_ref())?;
+            gemm_right_in_place(h_dst, v_ref, tmp_buf, par, gemm_frame.reborrow())?;
         }
 
         // 2. Right off-diagonal block H[kwtop..hi, hi..col_max] <- V_win^T * H[...]
         let right_cols = col_max - hi;
         if right_cols > 0 {
-            let mut tmp_mat =
-                MatMut::from_col_major_slice_mut(&mut tmp_buf[..nw * right_cols], nw, right_cols)?;
-            let h_right = h.as_ref().submatrix(kwtop, hi, nw, right_cols)?;
-            panel_gemm_with_frame(
-                0.0,
-                tmp_mat.reborrow_mut(),
-                1.0,
-                v_ref.transpose(),
-                h_right,
-                par,
-                gemm_frame.reborrow(),
-            )?;
-            let mut h_dst = h.reborrow_mut().submatrix_mut(kwtop, hi, nw, right_cols)?;
-            h_dst.copy_from(tmp_mat.as_ref())?;
+            let h_dst = h.reborrow_mut().submatrix_mut(kwtop, hi, nw, right_cols)?;
+            gemm_left_t_in_place(v_ref, h_dst, tmp_buf, par, gemm_frame.reborrow())?;
         }
 
         // 3. Orthogonal basis Z[0..n, kwtop..hi] <- Z[...] * V_win
         if let Some(z_mat) = z {
-            let mut tmp_mat = MatMut::from_col_major_slice_mut(&mut tmp_buf[..n * nw], n, nw)?;
-            let z_sub = z_mat.as_ref().submatrix(0, kwtop, n, nw)?;
-            panel_gemm_with_frame(
-                0.0,
-                tmp_mat.reborrow_mut(),
-                1.0,
-                z_sub,
-                v_ref,
-                par,
-                gemm_frame,
-            )?;
-            let mut z_dst = z_mat.submatrix_mut(0, kwtop, n, nw)?;
-            z_dst.copy_from(tmp_mat.as_ref())?;
+            let z_dst = z_mat.submatrix_mut(0, kwtop, n, nw)?;
+            gemm_right_in_place(z_dst, v_ref, tmp_buf, par, gemm_frame)?;
         }
     }
 
@@ -848,66 +1022,84 @@ fn restore_small_window_hessenberg(
     k_bot: usize,
     frame: &mut WorkspaceFrame<'_>,
 ) -> Result<()> {
+    // Note: caller (`aggressive_early_deflation`) already allocated `spike_vec` of length `k_bot <= nw`
+    // and budgeted `2 * nw` elements (`aed_hess_restore`) in `qr_multishift_workspace_bytes`;
+    // check out a single `nw`-element `work` buffer here and store the reflector tail directly in
+    // `t_slice[k * nw + (k + 2) .. k * nw + k_bot]` until applied, then zero it!
     let (work, _) = frame.reborrow().try_alloc::<f64>(nw)?;
-    let (v_buf, _) = (work, ());
 
     with_fma(
         #[inline(always)]
         || -> Result<()> {
             for k in 0..(k_bot - 2) {
                 let len = k_bot - (k + 1);
-                v_buf[..len].copy_from_slice(&t_slice[k * nw + (k + 1)..k * nw + k_bot]);
-                let (beta, tau) =
-                    crate::spectral::checked_reflector(householder_reflector(&mut v_buf[..len]))?;
+                let (beta, tau) = {
+                    let v_col = &mut t_slice[k * nw + (k + 1)..k * nw + k_bot];
+                    crate::spectral::checked_reflector(householder_reflector(v_col))?
+                };
+                if tau != 0.0 {
+                    let ntau = -tau;
+                    // Split `t_slice` at column `k + 1` so `v_col` (`t_slice[k*nw+k+1 .. k*nw+k_bot]`)
+                    // is borrowed immutably while columns `k + 1 .. nw` are updated in unit-stride!
+                    let (left_t, right_t) = t_slice.split_at_mut((k + 1) * nw);
+                    let v_tail = &left_t[k * nw + (k + 2)..k * nw + k_bot];
+
+                    // 1. Left-apply (I - tau v v^T) to t_slice[k+1..k_bot, k+1..nw].
+                    for col_chunk in right_t[..(nw - (k + 1)) * nw].chunks_exact_mut(nw) {
+                        let col_data = &mut col_chunk[(k + 1)..k_bot];
+                        let mut dot = col_data[0];
+                        for (&vr, &cr) in v_tail.iter().zip(&col_data[1..]) {
+                            dot = vr.mul_add(cr, dot);
+                        }
+                        let nf = ntau * dot;
+                        col_data[0] += nf;
+                        for (&vr, cr) in v_tail.iter().zip(&mut col_data[1..]) {
+                            *cr = nf.mul_add(vr, *cr);
+                        }
+                    }
+
+                    // 2. Right-apply (I - tau v v^T) to t_slice[0..k_bot, k+1..k_bot] (unit-stride!).
+                    work[..k_bot].copy_from_slice(&right_t[..k_bot]);
+                    for (c_off, &vc) in v_tail.iter().enumerate() {
+                        let col_slice = &right_t[(c_off + 1) * nw..(c_off + 1) * nw + k_bot];
+                        for (w, &x) in work[..k_bot].iter_mut().zip(col_slice) {
+                            *w = vc.mul_add(x, *w);
+                        }
+                    }
+                    for (w, slot) in work[..k_bot].iter_mut().zip(&mut right_t[..k_bot]) {
+                        *w *= ntau;
+                        *slot += *w;
+                    }
+                    for (c_off, &vc) in v_tail.iter().enumerate() {
+                        let col_slice = &mut right_t[(c_off + 1) * nw..(c_off + 1) * nw + k_bot];
+                        for (slot, &w) in col_slice.iter_mut().zip(&work[..k_bot]) {
+                            *slot = vc.mul_add(w, *slot);
+                        }
+                    }
+
+                    // 3. Right-apply (I - tau v v^T) to v_slice[0..nw, k+1..k_bot] (unit-stride!).
+                    let v_right = &mut v_slice[(k + 1) * nw..k_bot * nw];
+                    work[..nw].copy_from_slice(&v_right[..nw]);
+                    for (c_off, &vc) in v_tail.iter().enumerate() {
+                        let col_slice = &v_right[(c_off + 1) * nw..(c_off + 2) * nw];
+                        for (w, &x) in work[..nw].iter_mut().zip(col_slice) {
+                            *w = vc.mul_add(x, *w);
+                        }
+                    }
+                    for (w, slot) in work[..nw].iter_mut().zip(&mut v_right[..nw]) {
+                        *w *= ntau;
+                        *slot += *w;
+                    }
+                    for (c_off, &vc) in v_tail.iter().enumerate() {
+                        let col_slice = &mut v_right[(c_off + 1) * nw..(c_off + 2) * nw];
+                        for (slot, &w) in col_slice.iter_mut().zip(&work[..nw]) {
+                            *slot = vc.mul_add(w, *slot);
+                        }
+                    }
+                    let _ = len;
+                }
                 t_slice[k * nw + k + 1] = beta;
-                for r in (k + 2)..k_bot {
-                    t_slice[k * nw + r] = 0.0;
-                }
-                if tau == 0.0 {
-                    continue;
-                }
-
-                // Left-apply (I - tau v v^T) to t_slice[k+1..k_bot, k+1..nw].
-                for col in (k + 1)..nw {
-                    let col_data = &mut t_slice[col * nw + (k + 1)..col * nw + k_bot];
-                    let mut dot = col_data[0];
-                    for r in 1..len {
-                        dot = v_buf[r].mul_add(col_data[r], dot);
-                    }
-                    let f = tau * dot;
-                    col_data[0] -= f;
-                    for r in 1..len {
-                        col_data[r] = (-f).mul_add(v_buf[r], col_data[r]);
-                    }
-                }
-
-                // Right-apply (I - tau v v^T) to t_slice[0..k_bot, k+1..k_bot].
-                for row in 0..k_bot {
-                    let mut dot = t_slice[(k + 1) * nw + row];
-                    for (c, &vc) in v_buf.iter().enumerate().take(len).skip(1) {
-                        dot = t_slice[(k + 1 + c) * nw + row].mul_add(vc, dot);
-                    }
-                    let f = tau * dot;
-                    t_slice[(k + 1) * nw + row] -= f;
-                    for (c, &vc) in v_buf.iter().enumerate().take(len).skip(1) {
-                        let idx = (k + 1 + c) * nw + row;
-                        t_slice[idx] = (-f).mul_add(vc, t_slice[idx]);
-                    }
-                }
-
-                // Right-apply (I - tau v v^T) to v_slice[0..nw, k+1..k_bot].
-                for row in 0..nw {
-                    let mut dot = v_slice[(k + 1) * nw + row];
-                    for (c, &vc) in v_buf.iter().enumerate().take(len).skip(1) {
-                        dot = v_slice[(k + 1 + c) * nw + row].mul_add(vc, dot);
-                    }
-                    let f = tau * dot;
-                    v_slice[(k + 1) * nw + row] -= f;
-                    for (c, &vc) in v_buf.iter().enumerate().take(len).skip(1) {
-                        let idx = (k + 1 + c) * nw + row;
-                        v_slice[idx] = (-f).mul_add(vc, v_slice[idx]);
-                    }
-                }
+                t_slice[k * nw + (k + 2)..k * nw + k_bot].fill(0.0);
             }
             Ok(())
         },

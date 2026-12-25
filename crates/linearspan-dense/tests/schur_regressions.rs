@@ -1,6 +1,8 @@
-//! Adversarial, odd-size, extreme-scale, defective/clustered, and determinism regressions for
-//! [`RealSchur`] and [`real_eigenvalues`].
+//! Adversarial, odd-size, extreme-scale, Wilkinson, graded, defective/clustered, zero-realloc,
+//! and `0`-ULP determinism regressions for [`RealSchur`] and [`real_eigenvalues`].
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -9,6 +11,94 @@ use linearspan_core::{
     Complex64, Error, Mat, MatRef, Result, frobenius_norm, norm::scale_by_pow2_exp,
 };
 use linearspan_dense::{RealSchur, real_eigenvalues};
+
+struct ThreadCountingAllocator;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ThreadAllocStats {
+    counting: bool,
+    allocs: usize,
+    reallocs: usize,
+}
+
+thread_local! {
+    static THREAD_ALLOC: Cell<ThreadAllocStats> = const {
+        Cell::new(ThreadAllocStats {
+            counting: false,
+            allocs: 0,
+            reallocs: 0,
+        })
+    };
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: ThreadCountingAllocator = ThreadCountingAllocator;
+
+#[allow(
+    unsafe_code,
+    reason = "GlobalAlloc implementation required to verify bounded upfront buffers and strictly 0 internal reallocations/AED heap allocations in RealSchur."
+)]
+// SAFETY: Delegates all allocation operations directly to `std::alloc::System` while updating
+// per-thread `Cell` counters without allocating or re-entering the allocator.
+unsafe impl GlobalAlloc for ThreadCountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = THREAD_ALLOC.try_with(|c| {
+            let mut s = c.get();
+            if s.counting {
+                s.allocs += 1;
+                c.set(s);
+            }
+        });
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` layout invariants for `System`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let _ = THREAD_ALLOC.try_with(|c| {
+            let mut s = c.get();
+            if s.counting {
+                s.allocs += 1;
+                c.set(s);
+            }
+        });
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout invariants for `System`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _ = THREAD_ALLOC.try_with(|c| {
+            let mut s = c.get();
+            if s.counting {
+                s.reallocs += 1;
+                c.set(s);
+            }
+        });
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` pointer and layout invariants for `System`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` pointer and layout invariants for `System`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn measure_thread_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    THREAD_ALLOC.with(|c| {
+        c.set(ThreadAllocStats {
+            counting: true,
+            allocs: 0,
+            reallocs: 0,
+        });
+    });
+    let out = f();
+    let stats = THREAD_ALLOC.with(|c| {
+        let s = c.get();
+        c.set(ThreadAllocStats::default());
+        s
+    });
+    (out, stats.allocs, stats.reallocs)
+}
 
 fn exact_product(left: MatRef<'_, f64>, right: MatRef<'_, f64>) -> Result<Mat<f64>> {
     let m = left.nrows();
@@ -365,6 +455,112 @@ fn extreme_scales_across_multishift_and_aed_regimes() {
         real_eigenvalues(bad.as_ref()),
         Err(Error::NonFiniteInput { .. })
     ));
+}
+
+#[test]
+fn wilkinson_graded_extreme_200_and_zero_internal_aed_heap_allocs() {
+    // 1. Nonsymmetric Wilkinson matrices across direct (64) and multishift+AED (128, 255, 256, 257) sizes,
+    //    simultaneously verifying 0 internal Workspace reallocations and 0 heap allocs inside AED/dlaqr5!
+    //    Warm Rayon global pool once (when `rayon` feature is active) before counting thread allocations.
+    let warm = gen_xorshift_dense(16, 17);
+    let _ = RealSchur::factor(warm.as_ref()).unwrap();
+
+    for n in [64_usize, 128, 255, 256, 257] {
+        let mid = (n as f64 - 1.0) * 0.5;
+        let wilk = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                (i as f64 - mid).abs()
+            } else if i == j + 1 {
+                1.0
+            } else if j == i + 1 {
+                -0.85
+            } else if j == i + 2 {
+                0.25
+            } else {
+                0.0
+            }
+        });
+        let (schur_res, allocs, reallocs) =
+            measure_thread_allocs(|| RealSchur::factor(wilk.as_ref()));
+        let schur = schur_res.unwrap();
+        // `RealSchur::factor` allocates at most 6 upfront buffers (`t`, `z`, `eigs`, `perm`, `powers`, `ws`)
+        // and performs strictly `0` `realloc`s and `0` internal allocations across all Hessenberg panels,
+        // `dlaqr3` AED rounds, `dlaexc` swaps, and `dlaqr5` bulge sweeps!
+        assert_eq!(reallocs, 0, "Workspace or Vec reallocated at n={n}");
+        assert!(
+            allocs <= 6,
+            "unexpected internal heap allocations ({allocs} > 6) at n={n}"
+        );
+        assert_quasi_triangular(&schur, n);
+        let (ortho, recon) = schur_ortho_and_recon_errors(wilk.as_ref(), &schur).unwrap();
+        assert!(
+            ortho <= 1e-12 && recon <= 1e-12,
+            "Wilkinson n={n}: ortho={ortho:e}, recon={recon:e}"
+        );
+
+        let (vals_res, v_allocs, v_reallocs) =
+            measure_thread_allocs(|| real_eigenvalues(wilk.as_ref()));
+        let vals = vals_res.unwrap();
+        assert_eq!(v_reallocs, 0, "real_eigenvalues reallocated at n={n}");
+        assert!(
+            v_allocs <= 3,
+            "unexpected real_eigenvalues allocations ({v_allocs} > 3) at n={n}"
+        );
+        let w_norm = frobenius_norm(wilk.as_ref()).unwrap();
+        assert_spectra_close(schur.eigenvalues(), &vals, 1e-11 * w_norm);
+    }
+
+    // 2. Exponentially graded matrices (both mild row/col grading and wide diagonal similarity
+    //    `D * B * D^{-1}` triggering Osborne balancing + `restore_orthogonal_in_frame`).
+    for n in [63_usize, 64, 128, 160] {
+        let base = gen_xorshift_dense(n, 0xA5A5_5A5A + n as u64);
+        let graded = Mat::from_fn(n, n, |i, j| {
+            let s_i = 2.0_f64.powi(((i as i32) * 16) / (n as i32) - 8);
+            let s_j = 2.0_f64.powi(((j as i32) * 16) / (n as i32) - 8);
+            base[(i, j)] * s_i * s_j
+        });
+        let schur_g = RealSchur::factor(graded.as_ref()).unwrap();
+        assert_quasi_triangular(&schur_g, n);
+        let (ortho_g, recon_g) = schur_ortho_and_recon_errors(graded.as_ref(), &schur_g).unwrap();
+        assert!(
+            ortho_g <= 1e-12 && recon_g <= 1e-12,
+            "graded n={n}: ortho={ortho_g:e}, recon={recon_g:e}"
+        );
+    }
+
+    for n in [33_usize, 80] {
+        let mut tri = Mat::<f64>::zeros(n, n);
+        for i in 0..n {
+            tri[(i, i)] = (i as f64) * 0.75 - 10.0;
+            if i + 1 < n {
+                let p = if i % 2 == 0 { 30 } else { -30 };
+                tri[(i, i + 1)] = 2.0_f64.powi(p);
+                tri[(i + 1, i)] = -0.25 * 2.0_f64.powi(-p);
+            }
+        }
+        let schur_bal = RealSchur::factor(tri.as_ref()).unwrap();
+        assert_quasi_triangular(&schur_bal, n);
+        let (ortho_b, recon_b) = schur_ortho_and_recon_errors(tri.as_ref(), &schur_bal).unwrap();
+        assert!(ortho_b <= 1e-12 && recon_b <= 1e-12);
+    }
+
+    // 3. Extreme scales `1e-200` and `1e200` at larger multi-shift + AED sizes (`N = 128, 255`).
+    for scale in [1e-200_f64, 1e200] {
+        for n in [128_usize, 255] {
+            let base = gen_xorshift_dense(n, 0x3141_5926 + n as u64);
+            let scaled = Mat::from_fn(n, n, |i, j| base[(i, j)] * scale);
+            let schur = RealSchur::factor(scaled.as_ref()).unwrap();
+            assert_quasi_triangular(&schur, n);
+            let (ortho, recon) = schur_ortho_and_recon_errors(scaled.as_ref(), &schur).unwrap();
+            assert!(
+                ortho <= 1e-12 && recon <= 1e-12,
+                "scale={scale:e} n={n}: ortho={ortho:e}, recon={recon:e}"
+            );
+            let vals = real_eigenvalues(scaled.as_ref()).unwrap();
+            let norm_s = frobenius_norm(scaled.as_ref()).unwrap();
+            assert_spectra_close(schur.eigenvalues(), &vals, 1e-10 * norm_s);
+        }
+    }
 }
 
 #[test]

@@ -11,16 +11,17 @@ use crate::scale_by_pow2_exp;
 use super::{
     EXCEPTIONAL_DAT1, EXCEPTIONAL_DAT2,
     aed::aggressive_early_deflation,
-    can_deflate_subdiag, checked_scale,
+    can_deflate_subdiag, checked_scale, copy_col_major_slice_to_view, copy_view_to_col_major_slice,
     dlahqr::{
         DLAHQR_CROSSOVER, MAX_ITERS_PER_EIG, apply_bulge_slice, converge_block_in_place_fallback,
         converge_small_block_windowed, fast_reflector_2, fast_reflector_3,
     },
-    panel_gemm_with_frame, solve_2x2, verify_imaginary_part,
+    fast_shift_2x2, gemm_left_t_in_place, gemm_right_in_place, solve_2x2, verify_imaginary_part,
 };
 
 /// Maximum sliding diagonal window width `w` in `multishift_qr_sweep` (`dlaqr5`).
-const BULGE_WIN_MAX: usize = 80;
+/// `W = 6 * MAX_PACKET_BULGES = 96` minimizes `W^2 / (W - 3 * b)` off-diagonal GEMM FLOPs per step.
+const BULGE_WIN_MAX: usize = 96;
 
 /// Maximum bulges per packet in `multishift_qr_sweep` (`b <= 16` -> up to `32` shifts in a single
 /// packet, spanning `3*(b - 1) + 4 <= 49` rows inside `BULGE_WIN_MAX = 80`).
@@ -33,8 +34,9 @@ const AED_NIBBLE_PERCENT: usize = 14;
 /// Stagnant multi-shift sweep interval for Wilkinson exceptional shifts (`LAPACK KEXSH = 6`).
 const EXCEPTIONAL_SWEEP_PERIOD: usize = 6;
 
-/// Target `(num_shifts, aed_window)` schedule as a smooth portable function of active dimension `m`
-/// (following Braman–Byers–Mathias 2002 / LAPACK `ilaenv` `ISPEC = 14, 15`).
+/// Target `(num_shifts, aed_window)` schedule as a smooth, strictly monotone portable function of
+/// active dimension `m` (matching `MAX_PACKET_BULGES = 16` packet capacity and keeping `nw <= 75`
+/// in L1-resident `dlahqr_slice` up to `m < 590`).
 #[inline]
 pub(super) const fn shift_and_aed_schedule(m: usize) -> (usize, usize) {
     if m <= DLAHQR_CROSSOVER {
@@ -253,21 +255,13 @@ fn chase_bulge_packet(
         let mut col_min_row = [0_usize; BULGE_WIN_MAX];
         let mut col_max_row = [0_usize; BULGE_WIN_MAX];
 
+        copy_view_to_col_major_slice(h.as_ref().submatrix(w_lo, w_lo, w, w)?, &mut h_win[..w * w]);
         if need_u {
+            u_win[..w * w].fill(0.0);
             for c in 0..w {
                 col_min_row[c] = c;
                 col_max_row[c] = c + 1;
-                for r in 0..w {
-                    h_win[c * w + r] = h[(w_lo + r, w_lo + c)];
-                    u_win[c * w + r] = 0.0;
-                }
                 u_win[c * w + c] = 1.0;
-            }
-        } else {
-            for c in 0..w {
-                for r in 0..w {
-                    h_win[c * w + r] = h[(w_lo + r, w_lo + c)];
-                }
             }
         }
 
@@ -389,11 +383,10 @@ fn chase_bulge_packet(
             },
         )?;
 
-        for c in 0..w {
-            for r in 0..w {
-                h[(w_lo + r, w_lo + c)] = h_win[c * w + r];
-            }
-        }
+        copy_col_major_slice_to_view(
+            &h_win[..w * w],
+            h.reborrow_mut().submatrix_mut(w_lo, w_lo, w, w)?,
+        );
 
         let u_dim = u_max_touched.saturating_sub(u_off);
         if need_u && u_dim > 0 {
@@ -403,65 +396,23 @@ fn chase_bulge_packet(
 
             let top_rows = w_lo - row_min;
             if top_rows > 0 {
-                let mut tmp_mat = MatMut::from_col_major_slice_mut(
-                    &mut tmp_buf[..top_rows * u_dim],
-                    top_rows,
-                    u_dim,
-                )?;
-                let h_top = h.as_ref().submatrix(row_min, g_u_lo, top_rows, u_dim)?;
-                panel_gemm_with_frame(
-                    0.0,
-                    tmp_mat.reborrow_mut(),
-                    1.0,
-                    h_top,
-                    u_act,
-                    par,
-                    gemm_frame.reborrow(),
-                )?;
-                h.reborrow_mut()
-                    .submatrix_mut(row_min, g_u_lo, top_rows, u_dim)?
-                    .copy_from(tmp_mat.as_ref())?;
+                let h_top_mut = h
+                    .reborrow_mut()
+                    .submatrix_mut(row_min, g_u_lo, top_rows, u_dim)?;
+                gemm_right_in_place(h_top_mut, u_act, tmp_buf, par, gemm_frame.reborrow())?;
             }
 
             let right_cols = col_max - w_hi;
             if right_cols > 0 {
-                let mut tmp_mat = MatMut::from_col_major_slice_mut(
-                    &mut tmp_buf[..u_dim * right_cols],
-                    u_dim,
-                    right_cols,
-                )?;
-                let h_right = h.as_ref().submatrix(g_u_lo, w_hi, u_dim, right_cols)?;
-                panel_gemm_with_frame(
-                    0.0,
-                    tmp_mat.reborrow_mut(),
-                    1.0,
-                    u_act.transpose(),
-                    h_right,
-                    par,
-                    gemm_frame.reborrow(),
-                )?;
-                h.reborrow_mut()
-                    .submatrix_mut(g_u_lo, w_hi, u_dim, right_cols)?
-                    .copy_from(tmp_mat.as_ref())?;
+                let h_right_mut = h
+                    .reborrow_mut()
+                    .submatrix_mut(g_u_lo, w_hi, u_dim, right_cols)?;
+                gemm_left_t_in_place(u_act, h_right_mut, tmp_buf, par, gemm_frame.reborrow())?;
             }
 
             if let Some(z_mat) = z.as_mut() {
-                let mut tmp_mat =
-                    MatMut::from_col_major_slice_mut(&mut tmp_buf[..n * u_dim], n, u_dim)?;
-                let z_sub = z_mat.as_ref().submatrix(0, g_u_lo, n, u_dim)?;
-                panel_gemm_with_frame(
-                    0.0,
-                    tmp_mat.reborrow_mut(),
-                    1.0,
-                    z_sub,
-                    u_act,
-                    par,
-                    gemm_frame.reborrow(),
-                )?;
-                z_mat
-                    .reborrow_mut()
-                    .submatrix_mut(0, g_u_lo, n, u_dim)?
-                    .copy_from(tmp_mat.as_ref())?;
+                let z_sub_mut = z_mat.reborrow_mut().submatrix_mut(0, g_u_lo, n, u_dim)?;
+                gemm_right_in_place(z_sub_mut, u_act, tmp_buf, par, gemm_frame.reborrow())?;
             }
         }
 
@@ -553,22 +504,22 @@ fn fill_exceptional_shifts(
         let s = h[(i, i - 1)].abs() + h[(i - 1, i - 2)].abs();
         let a = EXCEPTIONAL_DAT1.mul_add(s, h[(i, i)]);
         let b = EXCEPTIONAL_DAT2 * s;
-        let s2 = solve_2x2(a, b, s, a, false)?;
-        shifts_re[count] = s2.eig1.re;
-        shifts_im[count] = s2.eig1.im;
-        shifts_re[count + 1] = s2.eig2.re;
-        shifts_im[count + 1] = s2.eig2.im;
+        let (r1, i1, r2, i2) = fast_shift_2x2(a, b, s, a)?;
+        shifts_re[count] = r1;
+        shifts_im[count] = i1;
+        shifts_re[count + 1] = r2;
+        shifts_im[count + 1] = i2;
         count += 2;
         i = i.saturating_sub(2);
     }
     if count == 0 && hi >= lo + 2 {
         let m1 = hi - 2;
         let m2 = hi - 1;
-        let s2 = solve_2x2(h[(m1, m1)], h[(m1, m2)], h[(m2, m1)], h[(m2, m2)], false)?;
-        shifts_re[0] = s2.eig1.re;
-        shifts_im[0] = s2.eig1.im;
-        shifts_re[1] = s2.eig2.re;
-        shifts_im[1] = s2.eig2.im;
+        let (r1, i1, r2, i2) = fast_shift_2x2(h[(m1, m1)], h[(m1, m2)], h[(m2, m1)], h[(m2, m2)])?;
+        shifts_re[0] = r1;
+        shifts_im[0] = i1;
+        shifts_re[1] = r2;
+        shifts_im[1] = i2;
         count = 2;
     }
     Ok(count)
@@ -613,13 +564,15 @@ pub(super) fn schur_qr_driver_in_frame(
             if sub == 0.0 {
                 break;
             }
-            let pair = lo + 1 == hi && (lo == base_lo + 1 || h[(lo - 1, lo - 2)] == 0.0);
             let a = h[(lo - 1, lo - 1)];
             let d = h[(lo, lo)];
-            let b = h[(lo - 1, lo)].abs();
-            if can_deflate_subdiag(a, b, sub, d, pair)? {
-                h[(lo, lo - 1)] = 0.0;
-                break;
+            if sub <= f64::EPSILON * a.abs() + f64::EPSILON * d.abs() {
+                let pair = lo + 1 == hi && (lo == base_lo + 1 || h[(lo - 1, lo - 2)] == 0.0);
+                let b = h[(lo - 1, lo)].abs();
+                if can_deflate_subdiag(a, b, sub, d, pair)? {
+                    h[(lo, lo - 1)] = 0.0;
+                    break;
+                }
             }
             lo -= 1;
         }

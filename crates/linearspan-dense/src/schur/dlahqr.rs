@@ -7,8 +7,9 @@ use linearspan_core::{Error, MatMut, MatRef, Par, Result, WorkspaceFrame};
 use crate::{pow2_f64, scale_by_pow2_exp};
 
 use super::{
-    EXCEPTIONAL_DAT1, EXCEPTIONAL_DAT2, can_deflate_subdiag, checked_scale, panel_gemm_with_frame,
-    solve_2x2, verify_imaginary_part,
+    EXCEPTIONAL_DAT1, EXCEPTIONAL_DAT2, can_deflate_subdiag, checked_scale,
+    copy_col_major_slice_to_view, copy_view_to_col_major_slice, fast_shift_2x2,
+    gemm_left_t_in_place, gemm_right_in_place, solve_2x2, verify_imaginary_part,
 };
 
 /// Active block crossover at or below which L1-windowed direct double-shift Francis QR (`dlahqr`)
@@ -73,6 +74,37 @@ pub(super) fn fast_reflector_3(x0: f64, x1: f64, x2: f64) -> Result<(f64, f64, f
     Ok((beta, tau, v[1], v[2]))
 }
 
+/// Inline fast-path length-4 Householder reflector `(beta, tau, v1, v2, v3)` for $2 \times 2$
+/// Schur block swaps (`dlaexc`), with exact fallback to [`householder_reflector`] on extreme scales.
+#[inline(always)]
+pub(super) fn fast_reflector_4(
+    x0: f64,
+    x1: f64,
+    x2: f64,
+    x3: f64,
+) -> Result<(f64, f64, f64, f64, f64)> {
+    if x1 == 0.0 && x2 == 0.0 && x3 == 0.0 && x0.is_finite() {
+        return Ok((x0, 0.0, 0.0, 0.0, 0.0));
+    }
+    let scale = x0.abs().max(x1.abs()).max(x2.abs()).max(x3.abs());
+    if (REFL_LO..=REFL_HI).contains(&scale) {
+        let tail_sq = x1.mul_add(x1, x2.mul_add(x2, x3 * x3));
+        let norm = x0.mul_add(x0, tail_sq).sqrt();
+        let beta = -norm.copysign(x0);
+        let tau = (beta - x0) / beta;
+        let inv = 1.0 / (x0 - beta);
+        return Ok((beta, tau, x1 * inv, x2 * inv, x3 * inv));
+    }
+    let mut v = [x0, x1, x2, x3];
+    let (beta, tau) = householder_reflector(&mut v);
+    if !beta.is_finite() || !tau.is_finite() {
+        return Err(Error::NumericalInstability {
+            detail: "RealSchur 4x4 block-swap reflector overflowed".to_owned(),
+        });
+    }
+    Ok((beta, tau, v[1], v[2], v[3]))
+}
+
 /// Apply a length-2 (`nr == 2`) or length-3 (`nr == 3`) Householder similarity step on rows/cols
 /// `k .. k + nr` of a contiguous column-major `m x m` slice `h_loc` (and optionally right-update
 /// rows `u_r0 .. u_r1` of column-major `u_loc` with stride `u_ld`).
@@ -100,6 +132,7 @@ pub(super) fn apply_bulge_slice(
     if tau == 0.0 {
         return;
     }
+    let ntau = -tau;
     if nr == 3 {
         let left_slice = &mut h_loc[col_start * m..col_end * m];
         let n_cols = col_end - col_start;
@@ -114,36 +147,36 @@ pub(super) fn apply_bulge_slice(
             let s2 = &mut q2[k..k + 3];
             let s3 = &mut q3[k..k + 3];
 
-            let f0 = tau * v2.mul_add(s0[2], v1.mul_add(s0[1], s0[0]));
-            let f1 = tau * v2.mul_add(s1[2], v1.mul_add(s1[1], s1[0]));
-            let f2 = tau * v2.mul_add(s2[2], v1.mul_add(s2[1], s2[0]));
-            let f3 = tau * v2.mul_add(s3[2], v1.mul_add(s3[1], s3[0]));
+            let nf0 = ntau * v2.mul_add(s0[2], v1.mul_add(s0[1], s0[0]));
+            let nf1 = ntau * v2.mul_add(s1[2], v1.mul_add(s1[1], s1[0]));
+            let nf2 = ntau * v2.mul_add(s2[2], v1.mul_add(s2[1], s2[0]));
+            let nf3 = ntau * v2.mul_add(s3[2], v1.mul_add(s3[1], s3[0]));
 
-            s0[0] -= f0;
-            s0[1] = (-f0).mul_add(v1, s0[1]);
-            s0[2] = (-f0).mul_add(v2, s0[2]);
+            s0[0] += nf0;
+            s0[1] = nf0.mul_add(v1, s0[1]);
+            s0[2] = nf0.mul_add(v2, s0[2]);
 
-            s1[0] -= f1;
-            s1[1] = (-f1).mul_add(v1, s1[1]);
-            s1[2] = (-f1).mul_add(v2, s1[2]);
+            s1[0] += nf1;
+            s1[1] = nf1.mul_add(v1, s1[1]);
+            s1[2] = nf1.mul_add(v2, s1[2]);
 
-            s2[0] -= f2;
-            s2[1] = (-f2).mul_add(v1, s2[1]);
-            s2[2] = (-f2).mul_add(v2, s2[2]);
+            s2[0] += nf2;
+            s2[1] = nf2.mul_add(v1, s2[1]);
+            s2[2] = nf2.mul_add(v2, s2[2]);
 
-            s3[0] -= f3;
-            s3[1] = (-f3).mul_add(v1, s3[1]);
-            s3[2] = (-f3).mul_add(v2, s3[2]);
+            s3[0] += nf3;
+            s3[1] = nf3.mul_add(v1, s3[1]);
+            s3[2] = nf3.mul_add(v2, s3[2]);
         }
         for col in rem_cols.chunks_exact_mut(m) {
             let sub = &mut col[k..k + 3];
             let h0 = sub[0];
             let h1 = sub[1];
             let h2 = sub[2];
-            let f = tau * v2.mul_add(h2, v1.mul_add(h1, h0));
-            sub[0] = h0 - f;
-            sub[1] = (-f).mul_add(v1, h1);
-            sub[2] = (-f).mul_add(v2, h2);
+            let nf = ntau * v2.mul_add(h2, v1.mul_add(h1, h0));
+            sub[0] = h0 + nf;
+            sub[1] = nf.mul_add(v1, h1);
+            sub[2] = nf.mul_add(v2, h2);
         }
         {
             let (_, rest) = h_loc.split_at_mut(k * m);
@@ -157,10 +190,10 @@ pub(super) fn apply_bulge_slice(
                 let h0 = *x0;
                 let h1 = *x1;
                 let h2 = *x2;
-                let f = tau * v2.mul_add(h2, v1.mul_add(h1, h0));
-                *x0 = h0 - f;
-                *x1 = (-f).mul_add(v1, h1);
-                *x2 = (-f).mul_add(v2, h2);
+                let nf = ntau * v2.mul_add(h2, v1.mul_add(h1, h0));
+                *x0 = h0 + nf;
+                *x1 = nf.mul_add(v1, h1);
+                *x2 = nf.mul_add(v2, h2);
             }
         }
         if let Some((u_slice, u_ld, u_r0, u_r1)) = u_loc {
@@ -175,20 +208,47 @@ pub(super) fn apply_bulge_slice(
                 let a0 = *z0;
                 let a1 = *z1;
                 let a2 = *z2;
-                let f = tau * v2.mul_add(a2, v1.mul_add(a1, a0));
-                *z0 = a0 - f;
-                *z1 = (-f).mul_add(v1, a1);
-                *z2 = (-f).mul_add(v2, a2);
+                let nf = ntau * v2.mul_add(a2, v1.mul_add(a1, a0));
+                *z0 = a0 + nf;
+                *z1 = nf.mul_add(v1, a1);
+                *z2 = nf.mul_add(v2, a2);
             }
         }
     } else {
-        for col in h_loc[col_start * m..col_end * m].chunks_exact_mut(m) {
+        let left_slice = &mut h_loc[col_start * m..col_end * m];
+        let n_cols = col_end - col_start;
+        let groups = n_cols / 4;
+        let (quads, rem_cols) = left_slice.split_at_mut(groups * 4 * m);
+        for quad in quads.chunks_exact_mut(4 * m) {
+            let (q0, rest) = quad.split_at_mut(m);
+            let (q1, rest) = rest.split_at_mut(m);
+            let (q2, q3) = rest.split_at_mut(m);
+            let s0 = &mut q0[k..k + 2];
+            let s1 = &mut q1[k..k + 2];
+            let s2 = &mut q2[k..k + 2];
+            let s3 = &mut q3[k..k + 2];
+
+            let nf0 = ntau * v1.mul_add(s0[1], s0[0]);
+            let nf1 = ntau * v1.mul_add(s1[1], s1[0]);
+            let nf2 = ntau * v1.mul_add(s2[1], s2[0]);
+            let nf3 = ntau * v1.mul_add(s3[1], s3[0]);
+
+            s0[0] += nf0;
+            s0[1] = nf0.mul_add(v1, s0[1]);
+            s1[0] += nf1;
+            s1[1] = nf1.mul_add(v1, s1[1]);
+            s2[0] += nf2;
+            s2[1] = nf2.mul_add(v1, s2[1]);
+            s3[0] += nf3;
+            s3[1] = nf3.mul_add(v1, s3[1]);
+        }
+        for col in rem_cols.chunks_exact_mut(m) {
             let sub = &mut col[k..k + 2];
             let h0 = sub[0];
             let h1 = sub[1];
-            let f = tau * v1.mul_add(h1, h0);
-            sub[0] = h0 - f;
-            sub[1] = (-f).mul_add(v1, h1);
+            let nf = ntau * v1.mul_add(h1, h0);
+            sub[0] = h0 + nf;
+            sub[1] = nf.mul_add(v1, h1);
         }
         {
             let (_, rest) = h_loc.split_at_mut(k * m);
@@ -199,9 +259,9 @@ pub(super) fn apply_bulge_slice(
             for (x0, x1) in c0.iter_mut().zip(c1.iter_mut()) {
                 let h0 = *x0;
                 let h1 = *x1;
-                let f = tau * v1.mul_add(h1, h0);
-                *x0 = h0 - f;
-                *x1 = (-f).mul_add(v1, h1);
+                let nf = ntau * v1.mul_add(h1, h0);
+                *x0 = h0 + nf;
+                *x1 = nf.mul_add(v1, h1);
             }
         }
         if let Some((u_slice, u_ld, u_r0, u_r1)) = u_loc {
@@ -213,9 +273,9 @@ pub(super) fn apply_bulge_slice(
             for (z0, z1) in c0.iter_mut().zip(c1.iter_mut()) {
                 let a0 = *z0;
                 let a1 = *z1;
-                let f = tau * v1.mul_add(a1, a0);
-                *z0 = a0 - f;
-                *z1 = (-f).mul_add(v1, a1);
+                let nf = ntau * v1.mul_add(a1, a0);
+                *z0 = a0 + nf;
+                *z1 = nf.mul_add(v1, a1);
             }
         }
     }
@@ -279,144 +339,142 @@ pub(super) fn dlahqr_slice(
     let mut total_iters = 0_usize;
     let mut stag_iters = 0_usize;
 
-    while hi > base_lo {
-        let mut lo = hi - 1;
-        while lo > base_lo {
-            let sub = h_loc[(lo - 1) * m + lo].abs();
-            if sub == 0.0 {
-                break;
-            }
-            let pair = lo + 1 == hi && (lo == base_lo + 1 || h_loc[(lo - 2) * m + (lo - 1)] == 0.0);
-            let a = h_loc[(lo - 1) * m + (lo - 1)];
-            let d = h_loc[lo * m + lo];
-            let b = h_loc[lo * m + (lo - 1)].abs();
-            if can_deflate_subdiag(a, b, sub, d, pair)? {
-                h_loc[(lo - 1) * m + lo] = 0.0;
-                break;
-            }
-            lo -= 1;
-        }
-
-        let block_size = hi - lo;
-        if block_size == 1 {
-            hi = lo;
-            stag_iters = 0;
-            continue;
-        }
-        if block_size == 2 {
-            let i0 = lo;
-            let i1 = lo + 1;
-            let entries = [
-                h_loc[i0 * m + i0],
-                h_loc[i1 * m + i0],
-                h_loc[i0 * m + i1],
-                h_loc[i1 * m + i1],
-            ];
-            let shift = if entries.iter().all(|x| x.abs() <= f64::MIN_POSITIVE) {
-                1022
-            } else {
-                0
-            };
-            let [a, b, c, d] = entries.map(|x| scale_by_pow2_exp(x, shift));
-            let s2 = solve_2x2(a, b, c, d, orthogonal)?;
-            h_loc[i0 * m + i0] = checked_scale(s2.a, -shift)?;
-            h_loc[i1 * m + i0] = checked_scale(s2.b, -shift)?;
-            h_loc[i0 * m + i1] = checked_scale(s2.c, -shift)?;
-            h_loc[i1 * m + i1] = checked_scale(s2.d, -shift)?;
-            if shift != 0 && s2.eig1.im != 0.0 {
-                verify_imaginary_part(
-                    h_loc[i1 * m + i0],
-                    h_loc[i0 * m + i1],
-                    checked_scale(s2.eig1.im, -shift)?,
-                )?;
-            }
-            if orthogonal && (s2.cs != 1.0 || s2.sn != 0.0) {
-                with_fma(
-                    #[inline(always)]
-                    || apply_givens_2x2_slice(h_loc, u_loc.as_deref_mut(), m, i0, s2.cs, s2.sn),
-                );
-            }
-            hi = lo;
-            stag_iters = 0;
-            continue;
-        }
-
-        total_iters += 1;
-        stag_iters += 1;
-        if total_iters > max_total_iters {
-            return Err(Error::ConvergenceFailure {
-                algorithm: "Francis double-shift Real Schur QR".to_owned(),
-                iterations: total_iters,
-                detail: format!("failed to converge active Hessenberg block [{lo}..{hi})"),
-            });
-        }
-
-        let shift_block = if stag_iters == 10 || stag_iters == 30 {
-            let s = h_loc[(hi - 2) * m + (hi - 1)].abs() + h_loc[(hi - 3) * m + (hi - 2)].abs();
-            let a_ad = EXCEPTIONAL_DAT1.mul_add(s, h_loc[(hi - 1) * m + (hi - 1)]);
-            let b_ad = EXCEPTIONAL_DAT2 * s;
-            solve_2x2(a_ad, b_ad, s, a_ad, false)?
-        } else if stag_iters.is_multiple_of(10) {
-            let s = h_loc[lo * m + (lo + 1)].abs() + h_loc[(lo + 1) * m + (lo + 2)].abs();
-            let a_ad = EXCEPTIONAL_DAT1.mul_add(s, h_loc[lo * m + lo]);
-            let b_ad = EXCEPTIONAL_DAT2 * s;
-            solve_2x2(a_ad, b_ad, s, a_ad, false)?
-        } else {
-            let m1 = hi - 2;
-            let m2 = hi - 1;
-            solve_2x2(
-                h_loc[m1 * m + m1],
-                h_loc[m2 * m + m1],
-                h_loc[m1 * m + m2],
-                h_loc[m2 * m + m2],
-                false,
-            )?
-        };
-        let rt1r = shift_block.eig1.re;
-        let rt1i = shift_block.eig1.im;
-        let rt2r = shift_block.eig2.re;
-        let rt2i = shift_block.eig2.im;
-
-        let mut start_m = lo;
-        let mut v_init = [0.0_f64; 3];
-        for p in (lo..=(hi - 3)).rev() {
-            let h_mm = h_loc[p * m + p];
-            let h_m1m1 = h_loc[(p + 1) * m + (p + 1)];
-            let h_m1m = h_loc[p * m + (p + 1)];
-            let s = (h_mm - rt2r).abs() + rt2i.abs() + h_m1m.abs();
-            if s == 0.0 {
-                v_init = [0.0, 0.0, 0.0];
-            } else {
-                let h21s = h_m1m / s;
-                let mut v0 = h21s * h_loc[(p + 1) * m + p] + (h_mm - rt1r) * ((h_mm - rt2r) / s)
-                    - rt1i * (rt2i / s);
-                let mut v1 = h21s * (h_mm + h_m1m1 - rt1r - rt2r);
-                let mut v2 = h21s * h_loc[(p + 1) * m + (p + 2)];
-                let s_norm = v0.abs() + v1.abs() + v2.abs();
-                if s_norm > 0.0 {
-                    v0 /= s_norm;
-                    v1 /= s_norm;
-                    v2 /= s_norm;
+    with_fma(
+        #[inline(always)]
+        || -> Result<()> {
+            while hi > base_lo {
+                let mut lo = hi - 1;
+                while lo > base_lo {
+                    let sub = h_loc[(lo - 1) * m + lo].abs();
+                    if sub == 0.0 {
+                        break;
+                    }
+                    let a = h_loc[(lo - 1) * m + (lo - 1)];
+                    let d = h_loc[lo * m + lo];
+                    if sub <= f64::EPSILON * a.abs() + f64::EPSILON * d.abs() {
+                        let pair = lo + 1 == hi
+                            && (lo == base_lo + 1 || h_loc[(lo - 2) * m + (lo - 1)] == 0.0);
+                        let b = h_loc[lo * m + (lo - 1)].abs();
+                        if can_deflate_subdiag(a, b, sub, d, pair)? {
+                            h_loc[(lo - 1) * m + lo] = 0.0;
+                            break;
+                        }
+                    }
+                    lo -= 1;
                 }
-                v_init = [v0, v1, v2];
-            }
-            start_m = p;
-            if p == lo {
-                break;
-            }
-            let lhs = h_loc[(p - 1) * m + p].abs() * (v_init[1].abs() + v_init[2].abs());
-            let diag_scale = h_loc[(p - 1) * m + (p - 1)].abs() + h_mm.abs() + h_m1m1.abs();
-            if lhs <= f64::EPSILON * v_init[0].abs() * diag_scale {
-                break;
-            }
-        }
 
-        let col_end = if orthogonal { m } else { hi };
-        let row_start = if orthogonal { 0 } else { lo };
+                let block_size = hi - lo;
+                if block_size == 1 {
+                    hi = lo;
+                    stag_iters = 0;
+                    continue;
+                }
+                if block_size == 2 {
+                    let i0 = lo;
+                    let i1 = lo + 1;
+                    let entries = [
+                        h_loc[i0 * m + i0],
+                        h_loc[i1 * m + i0],
+                        h_loc[i0 * m + i1],
+                        h_loc[i1 * m + i1],
+                    ];
+                    let shift = if entries.iter().all(|x| x.abs() <= f64::MIN_POSITIVE) {
+                        1022
+                    } else {
+                        0
+                    };
+                    let [a, b, c, d] = entries.map(|x| scale_by_pow2_exp(x, shift));
+                    let s2 = solve_2x2(a, b, c, d, orthogonal)?;
+                    h_loc[i0 * m + i0] = checked_scale(s2.a, -shift)?;
+                    h_loc[i1 * m + i0] = checked_scale(s2.b, -shift)?;
+                    h_loc[i0 * m + i1] = checked_scale(s2.c, -shift)?;
+                    h_loc[i1 * m + i1] = checked_scale(s2.d, -shift)?;
+                    if shift != 0 && s2.eig1.im != 0.0 {
+                        verify_imaginary_part(
+                            h_loc[i1 * m + i0],
+                            h_loc[i0 * m + i1],
+                            checked_scale(s2.eig1.im, -shift)?,
+                        )?;
+                    }
+                    if orthogonal && (s2.cs != 1.0 || s2.sn != 0.0) {
+                        apply_givens_2x2_slice(h_loc, u_loc.as_deref_mut(), m, i0, s2.cs, s2.sn);
+                    }
+                    hi = lo;
+                    stag_iters = 0;
+                    continue;
+                }
 
-        with_fma(
-            #[inline(always)]
-            || -> Result<()> {
+                total_iters += 1;
+                stag_iters += 1;
+                if total_iters > max_total_iters {
+                    return Err(Error::ConvergenceFailure {
+                        algorithm: "Francis double-shift Real Schur QR".to_owned(),
+                        iterations: total_iters,
+                        detail: format!("failed to converge active Hessenberg block [{lo}..{hi})"),
+                    });
+                }
+
+                let (rt1r, rt1i, rt2r, rt2i) = if stag_iters == 10 || stag_iters == 30 {
+                    let s =
+                        h_loc[(hi - 2) * m + (hi - 1)].abs() + h_loc[(hi - 3) * m + (hi - 2)].abs();
+                    let a_ad = EXCEPTIONAL_DAT1.mul_add(s, h_loc[(hi - 1) * m + (hi - 1)]);
+                    let b_ad = EXCEPTIONAL_DAT2 * s;
+                    fast_shift_2x2(a_ad, b_ad, s, a_ad)?
+                } else if stag_iters.is_multiple_of(10) {
+                    let s = h_loc[lo * m + (lo + 1)].abs() + h_loc[(lo + 1) * m + (lo + 2)].abs();
+                    let a_ad = EXCEPTIONAL_DAT1.mul_add(s, h_loc[lo * m + lo]);
+                    let b_ad = EXCEPTIONAL_DAT2 * s;
+                    fast_shift_2x2(a_ad, b_ad, s, a_ad)?
+                } else {
+                    let m1 = hi - 2;
+                    let m2 = hi - 1;
+                    fast_shift_2x2(
+                        h_loc[m1 * m + m1],
+                        h_loc[m2 * m + m1],
+                        h_loc[m1 * m + m2],
+                        h_loc[m2 * m + m2],
+                    )?
+                };
+
+                let mut start_m = lo;
+                let mut v_init = [0.0_f64; 3];
+                for p in (lo..=(hi - 3)).rev() {
+                    let h_mm = h_loc[p * m + p];
+                    let h_m1m1 = h_loc[(p + 1) * m + (p + 1)];
+                    let h_m1m = h_loc[p * m + (p + 1)];
+                    let s = (h_mm - rt2r).abs() + rt2i.abs() + h_m1m.abs();
+                    if s == 0.0 {
+                        v_init = [0.0, 0.0, 0.0];
+                    } else {
+                        let h21s = h_m1m / s;
+                        let mut v0 = h21s * h_loc[(p + 1) * m + p]
+                            + (h_mm - rt1r) * ((h_mm - rt2r) / s)
+                            - rt1i * (rt2i / s);
+                        let mut v1 = h21s * (h_mm + h_m1m1 - rt1r - rt2r);
+                        let mut v2 = h21s * h_loc[(p + 1) * m + (p + 2)];
+                        let s_norm = v0.abs() + v1.abs() + v2.abs();
+                        if s_norm > 0.0 {
+                            let inv_s = 1.0 / s_norm;
+                            v0 *= inv_s;
+                            v1 *= inv_s;
+                            v2 *= inv_s;
+                        }
+                        v_init = [v0, v1, v2];
+                    }
+                    start_m = p;
+                    if p == lo {
+                        break;
+                    }
+                    let lhs = h_loc[(p - 1) * m + p].abs() * (v_init[1].abs() + v_init[2].abs());
+                    let diag_scale = h_loc[(p - 1) * m + (p - 1)].abs() + h_mm.abs() + h_m1m1.abs();
+                    if lhs <= f64::EPSILON * v_init[0].abs() * diag_scale {
+                        break;
+                    }
+                }
+
+                let col_end = if orthogonal { m } else { hi };
+                let row_start = if orthogonal { 0 } else { lo };
+
                 for k in start_m..(hi - 1) {
                     let nr = (hi - k).min(3);
                     let (beta, tau, v1, v2) = if nr == 3 {
@@ -465,12 +523,10 @@ pub(super) fn dlahqr_slice(
                         row_end,
                     );
                 }
-                Ok(())
-            },
-        )?;
-    }
-
-    Ok(())
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Converge an active subblock `H[block_lo..block_hi, block_lo..block_hi]` of arbitrary size
@@ -538,34 +594,26 @@ pub(super) fn converge_small_block_windowed(
 
     if !want_t && !want_z {
         let (h_loc, _) = frame.try_alloc::<f64>(m * m)?;
-        for c in 0..m {
-            for r in 0..m {
-                h_loc[c * m + r] = h[(block_lo + r, block_lo + c)];
-            }
-        }
+        copy_view_to_col_major_slice(h.as_ref().submatrix(block_lo, block_lo, m, m)?, h_loc);
         dlahqr_slice(h_loc, None, m, 0, m, false)?;
-        for c in 0..m {
-            for r in 0..m {
-                h[(block_lo + r, block_lo + c)] = h_loc[c * m + r];
-            }
-        }
+        copy_col_major_slice_to_view(
+            h_loc,
+            h.reborrow_mut().submatrix_mut(block_lo, block_lo, m, m)?,
+        );
         return Ok(());
     }
 
     let (h_loc, frame) = frame.try_alloc::<f64>(m * m)?;
     let (u_loc, rest_frame) = frame.try_alloc_zeroed::<f64>(m * m)?;
+    copy_view_to_col_major_slice(h.as_ref().submatrix(block_lo, block_lo, m, m)?, h_loc);
     for c in 0..m {
         u_loc[c * m + c] = 1.0;
-        for r in 0..m {
-            h_loc[c * m + r] = h[(block_lo + r, block_lo + c)];
-        }
     }
     dlahqr_slice(h_loc, Some(u_loc), m, 0, m, true)?;
-    for c in 0..m {
-        for r in 0..m {
-            h[(block_lo + r, block_lo + c)] = h_loc[c * m + r];
-        }
-    }
+    copy_col_major_slice_to_view(
+        h_loc,
+        h.reborrow_mut().submatrix_mut(block_lo, block_lo, m, m)?,
+    );
 
     let max_rows = block_lo.max(n - block_hi).max(if want_z { n } else { 0 });
     if max_rows > 0 {
@@ -573,55 +621,19 @@ pub(super) fn converge_small_block_windowed(
         let u_ref = MatRef::from_col_major_slice(u_loc, m, m)?;
 
         if block_lo > 0 {
-            let mut tmp_mat =
-                MatMut::from_col_major_slice_mut(&mut tmp_buf[..block_lo * m], block_lo, m)?;
-            let h_top = h.as_ref().submatrix(0, block_lo, block_lo, m)?;
-            panel_gemm_with_frame(
-                0.0,
-                tmp_mat.reborrow_mut(),
-                1.0,
-                h_top,
-                u_ref,
-                par,
-                gemm_frame.reborrow(),
-            )?;
-            h.reborrow_mut()
-                .submatrix_mut(0, block_lo, block_lo, m)?
-                .copy_from(tmp_mat.as_ref())?;
+            let h_top_mut = h.reborrow_mut().submatrix_mut(0, block_lo, block_lo, m)?;
+            gemm_right_in_place(h_top_mut, u_ref, tmp_buf, par, gemm_frame.reborrow())?;
         }
         let right_cols = n - block_hi;
         if right_cols > 0 {
-            let mut tmp_mat =
-                MatMut::from_col_major_slice_mut(&mut tmp_buf[..m * right_cols], m, right_cols)?;
-            let h_right = h.as_ref().submatrix(block_lo, block_hi, m, right_cols)?;
-            panel_gemm_with_frame(
-                0.0,
-                tmp_mat.reborrow_mut(),
-                1.0,
-                u_ref.transpose(),
-                h_right,
-                par,
-                gemm_frame.reborrow(),
-            )?;
-            h.reborrow_mut()
-                .submatrix_mut(block_lo, block_hi, m, right_cols)?
-                .copy_from(tmp_mat.as_ref())?;
+            let h_right_mut = h
+                .reborrow_mut()
+                .submatrix_mut(block_lo, block_hi, m, right_cols)?;
+            gemm_left_t_in_place(u_ref, h_right_mut, tmp_buf, par, gemm_frame.reborrow())?;
         }
         if let Some(z_mat) = z {
-            let mut tmp_mat = MatMut::from_col_major_slice_mut(&mut tmp_buf[..n * m], n, m)?;
-            let z_sub = z_mat.as_ref().submatrix(0, block_lo, n, m)?;
-            panel_gemm_with_frame(
-                0.0,
-                tmp_mat.reborrow_mut(),
-                1.0,
-                z_sub,
-                u_ref,
-                par,
-                gemm_frame,
-            )?;
-            z_mat
-                .submatrix_mut(0, block_lo, n, m)?
-                .copy_from(tmp_mat.as_ref())?;
+            let z_sub_mut = z_mat.submatrix_mut(0, block_lo, n, m)?;
+            gemm_right_in_place(z_sub_mut, u_ref, tmp_buf, par, gemm_frame)?;
         }
     }
 

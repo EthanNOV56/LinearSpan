@@ -3,7 +3,7 @@
 
 use linearspan_blas::{
     axpy, blas1::with_fma, blas2::gemv_panel_into, blas3::gemm_workspace_bytes,
-    householder_reflector,
+    householder_reflector, transpose_tile_col_to_row,
 };
 use linearspan_core::{Error, Mat, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
@@ -40,7 +40,9 @@ pub(super) fn hessenberg_workspace_bytes(n: usize, want_z: bool, par: Par) -> Re
     } else {
         Workspace::bytes_for::<f64>(nb * nb)?
     };
-    let wy_w_bytes = Workspace::bytes_for::<f64>(panel_elems)?.max(Workspace::bytes_for::<f64>(n)?);
+    let wy_w_bytes = Workspace::bytes_for::<f64>(panel_elems)?
+        .checked_add(Workspace::bytes_for::<f64>(n)?)
+        .ok_or_else(overflow)?;
     let gemm_bytes = gemm_workspace_bytes(n, n, nb, par)?.max(gemm_workspace_bytes(nb, n, n, par)?);
     taus_bytes
         .checked_add(y_bytes)
@@ -66,8 +68,51 @@ const fn choose_panel_nb(rem: usize) -> usize {
     }
 }
 
+/// Four-way row-major FMA update `dst[0..n] += sum_p coeff(p) * src[p * n .. (p + 1) * n]`.
+/// Must be called inside `with_fma` so LLVM vectorizes across all `n` right-hand-side columns.
+#[inline(always)]
+fn wy_rows_4way(dst: &mut [f64], src: &[f64], coeff: impl Fn(usize) -> f64) {
+    let n = dst.len();
+    if n == 0 {
+        return;
+    }
+    let count = src.len() / n;
+    let mut p = 0_usize;
+    while p + 4 <= count {
+        let rows = &src[p * n..(p + 4) * n];
+        let (r0, rows) = rows.split_at(n);
+        let (r1, rows) = rows.split_at(n);
+        let (r2, r3) = rows.split_at(n);
+        let w0 = coeff(p);
+        let w1 = coeff(p + 1);
+        let w2 = coeff(p + 2);
+        let w3 = coeff(p + 3);
+        for ((((d, &a0), &a1), &a2), &a3) in dst
+            .iter_mut()
+            .zip(r0.iter())
+            .zip(r1.iter())
+            .zip(r2.iter())
+            .zip(r3.iter())
+        {
+            let x = w0.mul_add(a0, *d);
+            let y = w1.mul_add(a1, x);
+            let z = w2.mul_add(a2, y);
+            *d = w3.mul_add(a3, z);
+        }
+        p += 4;
+    }
+    for (idx, row) in src[p * n..].chunks_exact(n).enumerate() {
+        let w = coeff(p + idx);
+        for (d, &a) in dst.iter_mut().zip(row.iter()) {
+            *d = w.mul_add(a, *d);
+        }
+    }
+}
+
 /// Apply compact-WY block reflector $(I_m - V \operatorname{op}(T) V^\top)$ from the left to
-/// column-major $m \times n_c$ matrix `c` in place using `frame`, with zero tile transposes.
+/// $m \times n_c$ matrix `c` in place using `frame`, storing $W$ ($k \times n_c$) in row-major
+/// layout so all triangular steps vectorize across `n_c` columns while BLAS-3 GEMM operates
+/// directly on row-major $W$ with zero intermediate tile transposes.
 ///
 /// - `v` ($m \times k$, $m \ge k$) is unit lower trapezoidal (strict upper triangle and diagonal
 ///   are ignored; implicit `1.0` on diagonal and `0.0` above diagonal).
@@ -88,33 +133,31 @@ fn apply_wy_left_with_frame(
         return Ok(());
     }
     let tail_rows = m - k;
-    let (w_buf, mut rest_frame) = frame.try_alloc::<f64>(k * n_c)?;
+    let (w_buf, frame) = frame.try_alloc::<f64>(k * n_c)?;
+    let (tmp_row, mut rest_frame) = frame.try_alloc::<f64>(n_c)?;
 
-    // 1. Copy C1 = C[0..k, 0..n_c] into column-major W (k x n_c) and apply W <- V1^T * C1 in place.
+    // 1. Copy C1 = C[0..k, 0..n_c] into row-major W (k x n_c) and apply W <- V1^T * C1 in place.
+    transpose_tile_col_to_row(
+        c.as_ref().subrows(0, k)?,
+        MatMut::from_row_major_slice_mut(w_buf, k, n_c)?,
+    )
+    .map_err(internal_error)?;
     with_fma(
         #[inline(always)]
         || {
-            for j in 0..n_c {
-                let w_col = &mut w_buf[j * k..(j + 1) * k];
-                for (r, slot) in w_col.iter_mut().enumerate() {
-                    *slot = c[(r, j)];
-                }
-                for r in 0..k {
-                    let mut acc = w_col[r];
-                    for (p, &wp) in w_col.iter().enumerate().skip(r + 1) {
-                        acc = v[(p, r)].mul_add(wp, acc);
-                    }
-                    w_col[r] = acc;
-                }
+            for r in 0..k {
+                let (head, tail) = w_buf.split_at_mut((r + 1) * n_c);
+                let dst = &mut head[r * n_c..];
+                wy_rows_4way(dst, tail, |i| v[(r + 1 + i, r)]);
             }
         },
     );
 
-    // 2. W <- W + V2^T * C2 via BLAS-3 GEMM.
+    // 2. W <- W + V2^T * C2 via BLAS-3 GEMM directly into row-major W.
     if tail_rows > 0 {
         let v2 = v.subrows(k, tail_rows)?;
         let c2 = c.as_ref().subrows(k, tail_rows)?;
-        let w_mat = MatMut::from_col_major_slice_mut(w_buf, k, n_c)?;
+        let w_mat = MatMut::from_row_major_slice_mut(w_buf, k, n_c)?;
         panel_gemm_with_frame(
             1.0,
             w_mat,
@@ -126,40 +169,27 @@ fn apply_wy_left_with_frame(
         )?;
     }
 
-    // 3. W <- op(T) * W in place (reverse rows for T^T lower-triangular, forward for T upper).
+    // 3. W <- op(T) * W in place across contiguous length-`n_c` rows.
     with_fma(
         #[inline(always)]
         || {
-            if transpose_t {
-                for j in 0..n_c {
-                    let w_col = &mut w_buf[j * k..(j + 1) * k];
-                    for r in (0..k).rev() {
-                        let mut acc = t[(r, r)] * w_col[r];
-                        for (p, &wp) in w_col.iter().enumerate().take(r) {
-                            acc = t[(p, r)].mul_add(wp, acc);
-                        }
-                        w_col[r] = acc;
-                    }
+            for step in 0..k {
+                let r = if transpose_t { k - 1 - step } else { step };
+                tmp_row.fill(0.0);
+                if transpose_t {
+                    wy_rows_4way(tmp_row, &w_buf[..(r + 1) * n_c], |p| t[(p, r)]);
+                } else {
+                    wy_rows_4way(tmp_row, &w_buf[r * n_c..], |p| t[(r, r + p)]);
                 }
-            } else {
-                for j in 0..n_c {
-                    let w_col = &mut w_buf[j * k..(j + 1) * k];
-                    for r in 0..k {
-                        let mut acc = t[(r, r)] * w_col[r];
-                        for (p, &wp) in w_col.iter().enumerate().skip(r + 1) {
-                            acc = t[(r, p)].mul_add(wp, acc);
-                        }
-                        w_col[r] = acc;
-                    }
-                }
+                w_buf[r * n_c..(r + 1) * n_c].copy_from_slice(tmp_row);
             }
         },
     );
 
-    // 4. C2 <- C2 - V2 * W via BLAS-3 GEMM before overwriting W with V1 * W.
+    // 4. C2 <- C2 - V2 * W via BLAS-3 GEMM directly from row-major W.
     if tail_rows > 0 {
         let v2 = v.subrows(k, tail_rows)?;
-        let w_ref = MatRef::from_col_major_slice(w_buf, k, n_c)?;
+        let w_ref = MatRef::from_row_major_slice(w_buf, k, n_c)?;
         let c2_mut = c.reborrow_mut().subrows_mut(k, tail_rows)?;
         panel_gemm_with_frame(1.0, c2_mut, -1.0, v2, w_ref, par, rest_frame)?;
     }
@@ -168,14 +198,136 @@ fn apply_wy_left_with_frame(
     with_fma(
         #[inline(always)]
         || {
-            for j in 0..n_c {
-                let w_col = &mut w_buf[j * k..(j + 1) * k];
+            for r in (0..k).rev() {
+                let (head, tail) = w_buf.split_at_mut(r * n_c);
+                let dst = &mut tail[..n_c];
+                wy_rows_4way(dst, head, |p| v[(r, p)]);
+            }
+            for (r, row_src) in w_buf.chunks_exact(n_c).enumerate() {
+                for (j, &val) in row_src.iter().enumerate() {
+                    c[(r, j)] -= val;
+                }
+            }
+        },
+    );
+
+    Ok(())
+}
+
+/// Apply compact-WY block reflector $(I_m - V T V^\top)$ during backward `dorghr` orthogonal basis
+/// accumulation to $Z_{\text{sub}} = \begin{bmatrix} I_k & 0 \\ 0 & Q_{22} \end{bmatrix}$ ($m \times m$),
+/// exploiting the exact zero off-diagonal and leading $I_k$ structure to skip $k$ columns in both
+/// BLAS-3 GEMMs and all $V_1^\top C_1$ work.
+fn apply_wy_dorghr_block(
+    v: MatRef<'_, f64>,
+    t: MatRef<'_, f64>,
+    mut z_sub: MatMut<'_, f64>,
+    par: Par,
+    mut frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let m = v.nrows();
+    let k = v.ncols();
+    if k == 0 {
+        return Ok(());
+    }
+    let tail = m - k;
+
+    // 1. Right `tail` columns `[0; Q_22]` (width `tail = m - k`):
+    //    W_R = T * (V_2^T * Q_22), Q_22 <- Q_22 - V_2 * W_R, Z_12 <- -V_1 * W_R.
+    if tail > 0 {
+        let (w_r, sub_frame) = frame.reborrow().try_alloc::<f64>(k * tail)?;
+        let (tmp_row, mut gemm_frame) = sub_frame.try_alloc::<f64>(tail)?;
+
+        let v2 = v.subrows(k, tail)?;
+        {
+            let q22 = z_sub.as_ref().submatrix(k, k, tail, tail)?;
+            let w_mat = MatMut::from_row_major_slice_mut(w_r, k, tail)?;
+            panel_gemm_with_frame(
+                0.0,
+                w_mat,
+                1.0,
+                v2.transpose(),
+                q22,
+                par,
+                gemm_frame.reborrow(),
+            )?;
+        }
+
+        with_fma(
+            #[inline(always)]
+            || {
+                for r in 0..k {
+                    tmp_row.fill(0.0);
+                    wy_rows_4way(tmp_row, &w_r[r * tail..], |p| t[(r, r + p)]);
+                    w_r[r * tail..(r + 1) * tail].copy_from_slice(tmp_row);
+                }
+            },
+        );
+
+        {
+            let w_ref = MatRef::from_row_major_slice(w_r, k, tail)?;
+            let q22_mut = z_sub.reborrow_mut().submatrix_mut(k, k, tail, tail)?;
+            panel_gemm_with_frame(1.0, q22_mut, -1.0, v2, w_ref, par, gemm_frame)?;
+        }
+
+        with_fma(
+            #[inline(always)]
+            || {
                 for r in (0..k).rev() {
-                    let mut acc = w_col[r];
-                    for (p, &wp) in w_col.iter().enumerate().take(r) {
-                        acc = v[(r, p)].mul_add(wp, acc);
+                    let (head, tail_rows) = w_r.split_at_mut(r * tail);
+                    let dst = &mut tail_rows[..tail];
+                    wy_rows_4way(dst, head, |p| v[(r, p)]);
+                }
+                for (r, row_src) in w_r.chunks_exact(tail).enumerate() {
+                    for (j, &val) in row_src.iter().enumerate() {
+                        z_sub[(r, k + j)] = -val;
                     }
-                    c[(r, j)] -= acc;
+                }
+            },
+        );
+    }
+
+    // 2. Left `k` columns `[I_k; 0]`:
+    //    M = T * V_1^T (k x k upper-triangular product, strict lower explicitly zeroed for NaN-clean GEMM),
+    //    Z_21 = -V_2 * M, Z_11 = I_k - V_1 * M.
+    let (m_buf, gemm_frame) = frame.try_alloc::<f64>(k * k)?;
+    with_fma(
+        #[inline(always)]
+        || {
+            for c in 0..k {
+                let col_off = c * k;
+                for r in 0..=c {
+                    let mut sum = t[(r, c)];
+                    for p in r..c {
+                        sum = t[(r, p)].mul_add(v[(c, p)], sum);
+                    }
+                    m_buf[col_off + r] = sum;
+                }
+                m_buf[col_off + c + 1..col_off + k].fill(0.0);
+            }
+        },
+    );
+
+    if tail > 0 {
+        let v2 = v.subrows(k, tail)?;
+        let m_ref = MatRef::from_col_major_slice(m_buf, k, k)?;
+        let z21_mut = z_sub.reborrow_mut().submatrix_mut(k, 0, tail, k)?;
+        panel_gemm_with_frame(0.0, z21_mut, -1.0, v2, m_ref, par, gemm_frame)?;
+    }
+
+    with_fma(
+        #[inline(always)]
+        || {
+            for c in 0..k {
+                let m_col = &m_buf[c * k..(c + 1) * k];
+                for r in 0..k {
+                    let mut sum = if r <= c { m_col[r] } else { 0.0 };
+                    let p_lim = if r <= c { r } else { c + 1 };
+                    for (p, &mp) in m_col.iter().enumerate().take(p_lim) {
+                        sum = v[(r, p)].mul_add(mp, sum);
+                    }
+                    let diag = if r == c { 1.0 } else { 0.0 };
+                    z_sub[(r, c)] = diag - sum;
                 }
             }
         },
@@ -233,13 +385,18 @@ fn reduce_panel_dlahr2(
 
             // Left update of H[k0 + 1 .. ihi, k] by (I_m - V_l * T_l^T * V_l^T):
             // 1) w = V_l^T * c, split into top l x l unit-lower V_{l,1} and dense (m - l) x l V_{l,2}.
-            for p in 0..l {
-                let mut sum = h[(k0 + 1 + p, k)];
-                for r in (p + 1)..l {
-                    sum = h[(k0 + 1 + r, k0 + p)].mul_add(h[(k0 + 1 + r, k)], sum);
-                }
-                w_small[p] = sum;
-            }
+            with_fma(
+                #[inline(always)]
+                || {
+                    for p in 0..l {
+                        let mut sum = h[(k0 + 1 + p, k)];
+                        for r in (p + 1)..l {
+                            sum = h[(k0 + 1 + r, k0 + p)].mul_add(h[(k0 + 1 + r, k)], sum);
+                        }
+                        w_small[p] = sum;
+                    }
+                },
+            );
             let tail_len = m - l;
             {
                 let h_ref = h.as_ref();
@@ -256,13 +413,18 @@ fn reduce_panel_dlahr2(
             }
 
             // 2) w <- T_l^T * w (in-place reverse loop).
-            for r in (0..l).rev() {
-                let mut acc = t_mat[(r, r)] * w_small[r];
-                for p in 0..r {
-                    acc = t_mat[(p, r)].mul_add(w_small[p], acc);
-                }
-                w_small[r] = acc;
-            }
+            with_fma(
+                #[inline(always)]
+                || {
+                    for r in (0..l).rev() {
+                        let mut acc = t_mat[(r, r)] * w_small[r];
+                        for p in 0..r {
+                            acc = t_mat[(p, r)].mul_add(w_small[p], acc);
+                        }
+                        w_small[r] = acc;
+                    }
+                },
+            );
 
             // 3) c <- c - V_l * w.
             {
@@ -275,13 +437,18 @@ fn reduce_panel_dlahr2(
                     })?;
                 gemv_panel_into(1.0, c_tail, -1.0, v_l2, &w_small[..l]).map_err(internal_error)?;
             }
-            for r in 0..l {
-                let mut sum = w_small[r];
-                for (p, &wp) in w_small.iter().enumerate().take(r) {
-                    sum = h[(k0 + 1 + r, k0 + p)].mul_add(wp, sum);
-                }
-                h[(k0 + 1 + r, k)] -= sum;
-            }
+            with_fma(
+                #[inline(always)]
+                || {
+                    for r in 0..l {
+                        let mut sum = w_small[r];
+                        for (p, &wp) in w_small.iter().enumerate().take(r) {
+                            sum = h[(k0 + 1 + r, k0 + p)].mul_add(wp, sum);
+                        }
+                        h[(k0 + 1 + r, k)] -= sum;
+                    }
+                },
+            );
         }
 
         // Generate Householder reflector on H[k + 1 .. ihi, k] (length m - l >= 2).
@@ -348,13 +515,18 @@ fn reduce_panel_dlahr2(
                 .map_err(internal_error)?;
 
                 // T[0..l, l] = T[0..l, 0..l] * (-tau * z), where w_small = -tau * z.
-                for r in 0..l {
-                    let mut sum = 0.0_f64;
-                    for (c, &wc) in w_small.iter().enumerate().take(l).skip(r) {
-                        sum = t_mat[(r, c)].mul_add(wc, sum);
-                    }
-                    t_mat[(r, l)] = sum;
-                }
+                with_fma(
+                    #[inline(always)]
+                    || {
+                        for r in 0..l {
+                            let mut sum = 0.0_f64;
+                            for (c, &wc) in w_small.iter().enumerate().take(l).skip(r) {
+                                sum = t_mat[(r, c)].mul_add(wc, sum);
+                            }
+                            t_mat[(r, l)] = sum;
+                        }
+                    },
+                );
 
                 // Y[:, l] += (H^(0) V_l T_l) * (-tau * V_l^T v_l) = Y[:, 0..l] * w_small[0..l].
                 let (y_prev, mut y_cur) = y_mat.reborrow_mut().split_at_col_mut(l)?;
@@ -695,14 +867,7 @@ pub(super) fn reduce_to_hessenberg_in_frame(
                     .submatrix_mut(0, tail_rel, tail_kb, tail_kb)?;
                 build_small_wy_t(v_tail, &taus[tail_rel..k_total], t_tail.reborrow_mut());
                 let z_sub = z.as_mut().submatrix_mut(k0 + 1, k0 + 1, m_tail, m_tail)?;
-                apply_wy_left_with_frame(
-                    v_tail,
-                    t_tail.as_ref(),
-                    z_sub,
-                    false,
-                    par,
-                    accum_frame.reborrow(),
-                )?;
+                apply_wy_dorghr_block(v_tail, t_tail.as_ref(), z_sub, par, accum_frame.reborrow())?;
             }
 
             // Collect blocked panel starts (at most `n / 8` panels).
@@ -724,7 +889,7 @@ pub(super) fn reduce_to_hessenberg_in_frame(
                 let v_blk = h.as_ref().submatrix(p_k0 + 1, p_k0, m_blk, last_nb)?;
                 let t_blk = t_all.as_ref().submatrix(0, last_rel, last_nb, last_nb)?;
                 let z_sub = z.as_mut().submatrix_mut(p_k0 + 1, p_k0 + 1, m_blk, m_blk)?;
-                apply_wy_left_with_frame(v_blk, t_blk, z_sub, false, par, accum_frame.reborrow())?;
+                apply_wy_dorghr_block(v_blk, t_blk, z_sub, par, accum_frame.reborrow())?;
                 panels_end = last_rel;
             }
             let _ = cur;

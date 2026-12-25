@@ -133,35 +133,80 @@ pub(super) fn osborne_balance_in_place(
     for _ in 0..MAX_OSBORNE_SWEEPS {
         let mut changed = false;
         for i in ilo..ihi {
-            let range_and_norm = |row: bool| {
-                let value = |k: usize| {
-                    if row {
-                        h[(i, k)].abs()
-                    } else {
-                        h[(k, i)].abs()
-                    }
-                };
-                let mut lo = i32::MAX;
-                let mut hi = i32::MIN;
-                for k in ilo..ihi {
-                    if i != k && value(k) != 0.0 {
-                        let e = ilog2_floor_pos(value(k));
+            let (col_stats, row_stats) = if let Some(flat) = h.as_ref().try_as_col_major_slice() {
+                let accum = |mut lo: i32, mut hi: i32, mut norm: f64, v: f64| {
+                    let a = v.abs();
+                    if a != 0.0 {
+                        let e = ilog2_floor_pos(a);
                         lo = lo.min(e);
-                        hi = hi.max(e);
+                        if hi == i32::MIN {
+                            hi = e;
+                            norm = scale_by_pow2_exp(a, -e);
+                        } else if e <= hi {
+                            norm += scale_by_pow2_exp(a, -hi);
+                        } else {
+                            norm = scale_by_pow2_exp(norm, hi - e) + scale_by_pow2_exp(a, -e);
+                            hi = e;
+                        }
+                    }
+                    (lo, hi, norm)
+                };
+                let col_slice = &flat[i * n + ilo..i * n + ihi];
+                let mut cl = i32::MAX;
+                let mut ch = i32::MIN;
+                let mut cn = 0.0_f64;
+                for (off, &v) in col_slice.iter().enumerate() {
+                    if ilo + off != i {
+                        (cl, ch, cn) = accum(cl, ch, cn, v);
                     }
                 }
-                if hi == i32::MIN {
-                    return None;
+                let mut rl = i32::MAX;
+                let mut rh = i32::MIN;
+                let mut rn = 0.0_f64;
+                if ch != i32::MIN {
+                    for k in ilo..ihi {
+                        if k != i {
+                            (rl, rh, rn) = accum(rl, rh, rn, flat[k * n + i]);
+                        }
+                    }
                 }
-                let norm: f64 = (ilo..ihi)
-                    .filter(|&k| k != i)
-                    .map(|k| scale_by_pow2_exp(value(k), -hi))
-                    .sum();
-                Some((lo, hi, norm))
-            };
-            let (Some((cl, ch, cn)), Some((rl, rh, rn))) =
+                (
+                    (ch != i32::MIN).then_some((cl, ch, cn)),
+                    (rh != i32::MIN).then_some((rl, rh, rn)),
+                )
+            } else {
+                let range_and_norm = |row: bool| {
+                    let mut lo = i32::MAX;
+                    let mut hi = i32::MIN;
+                    let mut norm = 0.0_f64;
+                    for k in ilo..ihi {
+                        if i == k {
+                            continue;
+                        }
+                        let a = if row {
+                            h[(i, k)].abs()
+                        } else {
+                            h[(k, i)].abs()
+                        };
+                        if a != 0.0 {
+                            let e = ilog2_floor_pos(a);
+                            lo = lo.min(e);
+                            if hi == i32::MIN {
+                                hi = e;
+                                norm = scale_by_pow2_exp(a, -e);
+                            } else if e <= hi {
+                                norm += scale_by_pow2_exp(a, -hi);
+                            } else {
+                                norm = scale_by_pow2_exp(norm, hi - e) + scale_by_pow2_exp(a, -e);
+                                hi = e;
+                            }
+                        }
+                    }
+                    (hi != i32::MIN).then_some((lo, hi, norm))
+                };
                 (range_and_norm(false), range_and_norm(true))
-            else {
+            };
+            let (Some((cl, ch, cn)), Some((rl, rh, rn))) = (col_stats, row_stats) else {
                 continue;
             };
             // Keep every finite nonzero exactly representable. A subnormal
@@ -201,20 +246,36 @@ pub(super) fn osborne_balance_in_place(
 /// Center the nonzero spectrum without losing any input bits, even
 /// when the data include both f64::MAX and the least subnormal.
 pub(super) fn prescale(h: &mut Mat<f64>, lo: usize, hi: usize) -> i32 {
-    let mut min = i32::MAX;
-    let mut max = i32::MIN;
-    for j in lo..hi {
-        for i in lo..hi {
-            if h[(i, j)] != 0.0 {
-                let e = ilog2_floor_pos(h[(i, j)]);
-                min = min.min(e);
-                max = max.max(e);
+    const ABS_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+    let mut min_bits = u64::MAX;
+    let mut max_bits = 0_u64;
+    let n = h.nrows();
+    if let Some(flat) = h.as_ref().try_as_col_major_slice() {
+        for j in lo..hi {
+            for &v in &flat[j * n + lo..j * n + hi] {
+                let b = v.to_bits() & ABS_MASK;
+                if b != 0 {
+                    min_bits = min_bits.min(b);
+                    max_bits = max_bits.max(b);
+                }
+            }
+        }
+    } else {
+        for j in lo..hi {
+            for i in lo..hi {
+                let b = h[(i, j)].to_bits() & ABS_MASK;
+                if b != 0 {
+                    min_bits = min_bits.min(b);
+                    max_bits = max_bits.max(b);
+                }
             }
         }
     }
-    if max == i32::MIN {
+    if max_bits == 0 {
         return 0;
     }
+    let min = ilog2_floor_pos(f64::from_bits(min_bits));
+    let max = ilog2_floor_pos(f64::from_bits(max_bits));
     let shift = centered_spectrum_shift(min, max);
     // The direct 1x1 and 2x2 solvers already handle large exponents.
     // Shifting them down could erase a small, representable root from
@@ -223,9 +284,17 @@ pub(super) fn prescale(h: &mut Mat<f64>, lo: usize, hi: usize) -> i32 {
         return 0;
     }
     if shift != 0 {
-        for j in lo..hi {
-            for i in lo..hi {
-                h[(i, j)] = scale_by_pow2_exp(h[(i, j)], shift);
+        if let Some(flat) = h.as_mut().try_as_col_major_slice_mut() {
+            for j in lo..hi {
+                for slot in &mut flat[j * n + lo..j * n + hi] {
+                    *slot = scale_by_pow2_exp(*slot, shift);
+                }
+            }
+        } else {
+            for j in lo..hi {
+                for i in lo..hi {
+                    h[(i, j)] = scale_by_pow2_exp(h[(i, j)], shift);
+                }
             }
         }
     }
