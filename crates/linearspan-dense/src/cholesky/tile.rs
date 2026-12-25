@@ -1,7 +1,7 @@
 //! Ordered four-column updates for packed Cholesky panels.
 //! Each of four columns holds four or eight rows.
 use linearspan_blas::{blas1::with_fma, blas3::syrk_lower_into};
-use linearspan_core::{MatMut, MatRef, Par, Result, Workspace};
+use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace};
 
 type Quad = [f64; 4];
 type Tile<const H: usize = 4> = [[f64; H]; 4];
@@ -389,4 +389,239 @@ pub(super) fn staged(data: &mut [f64], n: usize) -> Result<()> {
     } else {
         large::<{ (FULL + PAD).div_ceil(5) }>(data, n)
     }
+}
+
+pub(super) const PACK_ROWS: usize = 8;
+pub(super) const NR_TILE: usize = 6;
+pub(super) const RHS_GROUPS: usize = 8;
+pub(super) type PackedRows = [f64; PACK_ROWS];
+pub(super) type PackedPanel = [PackedRows; super::CHOL_NB];
+
+#[cold]
+fn tile_column_error() -> Error {
+    Error::InvalidInput {
+        detail: "expected contiguous Cholesky panel columns".into(),
+    }
+}
+
+/// 12-accumulator `8 x 6` microkernel matching BLIS register blocking (`MR = 8, NR = 6`).
+/// Starts each dot at `+0.0`, fuses in increasing panel-column order `0..CHOL_NB`, and
+/// rounds once before subtracting from `C` (`0`-ULP identical to `syrk_lower_into`).
+#[inline(always)]
+pub(super) fn product_6(
+    left: &PackedPanel,
+    rhs: &[[f64; NR_TILE]; super::CHOL_NB],
+) -> [PackedRows; NR_TILE] {
+    let mut tile = [[0.; PACK_ROWS]; NR_TILE];
+    for p in 0..super::CHOL_NB {
+        let l = &left[p];
+        let r = &rhs[p];
+        for c in 0..NR_TILE {
+            let rc = r[c];
+            for i in 0..PACK_ROWS {
+                tile[c][i] = l[i].mul_add(rc, tile[c][i]);
+            }
+        }
+    }
+    tile
+}
+
+#[inline(always)]
+pub(super) fn gather_rhs_6(
+    data: &[PackedPanel],
+    local_col: usize,
+    cols_here: usize,
+) -> [[f64; NR_TILE]; super::CHOL_NB] {
+    let mut rhs = [[0.; NR_TILE]; super::CHOL_NB];
+    if cols_here == NR_TILE && local_col % PACK_ROWS <= PACK_ROWS - NR_TILE {
+        let src = &data[local_col / PACK_ROWS];
+        let lane = local_col % PACK_ROWS;
+        for (dst_p, src_p) in rhs.iter_mut().zip(src.iter()) {
+            dst_p.copy_from_slice(&src_p[lane..lane + NR_TILE]);
+        }
+    } else {
+        for c in 0..cols_here {
+            let col = local_col + c;
+            let src = &data[col / PACK_ROWS];
+            let lane = col % PACK_ROWS;
+            for (dst_p, src_p) in rhs.iter_mut().zip(src.iter()) {
+                dst_p[c] = src_p[lane];
+            }
+        }
+    }
+    rhs
+}
+
+/// Apply pre-gathered `all_rhs` (`groups` `6`-column strips starting at `j_chunk`) across
+/// `data[b_lo..b_end]` into `target`.
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal register-blocked tile update keeps bounds and pre-gathered RHS in registers."
+)]
+pub(super) fn apply_pregathered_chunk(
+    target: &mut MatMut<'_, f64>,
+    data: &[PackedPanel],
+    all_rhs: &[[[f64; NR_TILE]; super::CHOL_NB]; RHS_GROUPS],
+    groups: usize,
+    j_chunk: usize,
+    r_base: usize,
+    col_start: usize,
+    b_lo: usize,
+    b_hi: usize,
+) -> Result<()> {
+    debug_assert!(groups <= RHS_GROUPS);
+    let total_rows = target.nrows();
+    let wb = target.ncols();
+    let b_end = b_hi.min(data.len());
+    let first_b = b_lo.max((col_start + j_chunk) / PACK_ROWS);
+    if first_b >= b_end {
+        return Ok(());
+    }
+    for (b, left) in data.iter().enumerate().take(b_end).skip(first_b) {
+        let local_row = b * PACK_ROWS;
+        let t_row = r_base + local_row;
+        let full_row = t_row + PACK_ROWS <= total_rows;
+        for (g, rhs) in all_rhs.iter().enumerate().take(groups) {
+            let j = j_chunk + g * NR_TILE;
+            let local_col = col_start + j;
+            if local_row + PACK_ROWS <= local_col {
+                continue;
+            }
+            let cols_here = (wb - j).min(NR_TILE);
+            if full_row && cols_here == NR_TILE && local_row >= local_col + (NR_TILE - 1) {
+                let dst = target
+                    .col_slices_6_mut(t_row, j, PACK_ROWS)
+                    .ok_or_else(tile_column_error)?;
+                let block = product_6(left, rhs);
+                for (column, values) in dst.into_iter().zip(block) {
+                    let y = &mut column.as_chunks_mut::<PACK_ROWS>().0[0];
+                    for i in 0..PACK_ROWS {
+                        y[i] -= values[i];
+                    }
+                }
+            } else {
+                let block = product_6(left, rhs);
+                let rows_here = (total_rows - t_row).min(PACK_ROWS);
+                for (c, values) in block.iter().enumerate().take(cols_here) {
+                    let i0 = (local_col + c).saturating_sub(local_row);
+                    if i0 < rows_here {
+                        let dst = target
+                            .col_slice_mut(t_row + i0, j + c, rows_here - i0)
+                            .ok_or_else(tile_column_error)?;
+                        for (y, &v) in dst.iter_mut().zip(&values[i0..rows_here]) {
+                            *y -= v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Update `target` across all rows from one packed panel `data`, gathering each `6`-column
+/// `rhs` strip once per `48`-column chunk and streaming `data` linearly once.
+#[inline(always)]
+pub(super) fn strip_panel(
+    target: &mut MatMut<'_, f64>,
+    data: &[PackedPanel],
+    r_base: usize,
+    col_start: usize,
+) -> Result<()> {
+    let wb = target.ncols();
+    if data.is_empty() || wb == 0 {
+        return Ok(());
+    }
+    const CHUNK_COLS: usize = RHS_GROUPS * NR_TILE;
+    for j_chunk in (0..wb).step_by(CHUNK_COLS) {
+        let chunk_w = (wb - j_chunk).min(CHUNK_COLS);
+        let groups = chunk_w.div_ceil(NR_TILE);
+        let all_rhs: [[[f64; NR_TILE]; super::CHOL_NB]; RHS_GROUPS] = std::array::from_fn(|g| {
+            if g < groups {
+                let j = j_chunk + g * NR_TILE;
+                gather_rhs_6(data, col_start + j, (wb - j).min(NR_TILE))
+            } else {
+                [[0.; NR_TILE]; super::CHOL_NB]
+            }
+        });
+        apply_pregathered_chunk(
+            target,
+            data,
+            &all_rhs,
+            groups,
+            j_chunk,
+            r_base,
+            col_start,
+            (col_start + j_chunk) / PACK_ROWS,
+            data.len(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Fuse `2..=MAX_FUSE` packed panel updates (`panels[..batch_cnt]`, starting at step `s`)
+/// across `row_tile_strips`-strip L2 row blocks, chunking `target` in `48`-column slabs
+/// (`RHS_GROUPS * NR_TILE`) so wide tail slabs (`wb > 48`, e.g. `N >= 5377`) are updated
+/// completely with `0`-ULP parity against sequential `strip_panel`.
+#[inline(always)]
+pub(super) fn apply_fused_l2_panels<const MAX_FUSE: usize>(
+    target: &mut MatMut<'_, f64>,
+    panels: &[&[PackedPanel]; MAX_FUSE],
+    batch_cnt: usize,
+    s: usize,
+    col_off: usize,
+    total_strips: usize,
+    row_tile_strips: usize,
+) -> Result<()> {
+    debug_assert!(batch_cnt <= MAX_FUSE);
+    let wb = target.ncols();
+    if wb == 0 || batch_cnt == 0 {
+        return Ok(());
+    }
+    const CHUNK_COLS: usize = RHS_GROUPS * NR_TILE;
+    let str_per_nb = super::CHOL_NB / PACK_ROWS;
+
+    for j_chunk in (0..wb).step_by(CHUNK_COLS) {
+        let chunk_w = (wb - j_chunk).min(CHUNK_COLS);
+        let chunk_groups = chunk_w.div_ceil(NR_TILE);
+        let mut batch_rhs = [[[[0.; NR_TILE]; super::CHOL_NB]; RHS_GROUPS]; MAX_FUSE];
+        for idx in 0..batch_cnt {
+            let step_id = s + idx;
+            let col_start = (col_off + j_chunk) - (step_id + 1) * super::CHOL_NB;
+            let d_slice = panels[idx];
+            for (grp, slot) in batch_rhs[idx].iter_mut().enumerate().take(chunk_groups) {
+                let j_local = grp * NR_TILE;
+                *slot = gather_rhs_6(
+                    d_slice,
+                    col_start + j_local,
+                    (chunk_w - j_local).min(NR_TILE),
+                );
+            }
+        }
+
+        let first_g_strip = (col_off + j_chunk) / PACK_ROWS;
+        for g_blk in (first_g_strip..total_strips).step_by(row_tile_strips) {
+            let g_hi = (g_blk + row_tile_strips).min(total_strips);
+            for (idx, rhs_panel) in batch_rhs.iter().enumerate().take(batch_cnt) {
+                let step_id = s + idx;
+                let r_base = (step_id + 1) * super::CHOL_NB;
+                let g_base = (step_id + 1) * str_per_nb;
+                let b_lo = g_blk.saturating_sub(g_base);
+                let b_hi = g_hi.saturating_sub(g_base);
+                apply_pregathered_chunk(
+                    target,
+                    panels[idx],
+                    rhs_panel,
+                    chunk_groups,
+                    j_chunk,
+                    r_base,
+                    col_off - r_base,
+                    b_lo,
+                    b_hi,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -1075,6 +1075,7 @@ fn main() {
         let (before, after, identical) = check_parallel_factor_batch().unwrap();
         assert_eq!(before, after, "warmed parallel batch allocated");
         assert!(identical, "batch output differs from sequential bits");
+        check_wave3a_lookahead_dag_zero_alloc();
     }
 
     check_parallel_determinism();
@@ -1555,4 +1556,88 @@ fn check_parallel_factor_batch() -> linearspan_core::Result<(AllocSnapshot, Allo
         Ok((before, snapshot()))
     })?;
     Ok((before, after, actual == expected))
+}
+
+#[cfg(test)]
+#[cfg(feature = "rayon")]
+fn check_wave3a_lookahead_dag_zero_alloc() {
+    let n = 531; // 11 panels + fringe: exercises multi-panel look-ahead ring, CoopQueue, and deferred LU swaps!
+    let chol_src = Mat::from_fn(n, n, |i, j| {
+        if i == j {
+            3.25 + (i % 7) as f64 * 0.05
+        } else {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            (((lo * 37 + hi * 19 + 5) % 127) as f64 - 63.0) / 2_048.0
+        }
+    });
+    let lu_src = Mat::from_fn(n, n, |i, j| {
+        let target_r = (j * 5 + n / 3 + 7) % n;
+        let base = (((i * 23 + j * 13 + 3) % 97) as f64 - 48.0) / 1_024.0;
+        if i == target_r { base + 5.5 } else { base }
+    });
+
+    let mut chol_seq = chol_src.clone();
+    let mut lu_seq = lu_src.clone();
+    let mut perm_seq = vec![0_usize; n];
+    let mut ws_seq = Workspace::new();
+    Cholesky::factor_in_place(chol_seq.as_mut(), Par::Seq, &mut ws_seq).unwrap();
+    let sign_seq =
+        Lu::factor_in_place(lu_seq.as_mut(), &mut perm_seq, Par::Seq, &mut ws_seq).unwrap();
+
+    for par in [Par::Threads(4), Par::Threads(8)] {
+        let mut chol_work = Mat::zeros(n, n);
+        let mut lu_work = Mat::zeros(n, n);
+        let mut perm = vec![0_usize; n];
+        let mut ws_chol = Workspace::new();
+        let mut ws_lu = Workspace::new();
+
+        par.with_batch(|batch| -> linearspan_core::Result<()> {
+            // Warm up once inside the thread pool batch.
+            chol_work.as_mut().copy_from(chol_src.as_ref())?;
+            Cholesky::factor_in_place(chol_work.as_mut(), batch, &mut ws_chol)?;
+            lu_work.as_mut().copy_from(lu_src.as_ref())?;
+            Lu::factor_in_place(lu_work.as_mut(), &mut perm, batch, &mut ws_lu)?;
+
+            let cap_chol = ws_chol.capacity_bytes();
+            let cap_lu = ws_lu.capacity_bytes();
+
+            let before = snapshot();
+            for _ in 0..3 {
+                ws_chol.reset();
+                chol_work.as_mut().copy_from(chol_src.as_ref())?;
+                Cholesky::factor_in_place(chol_work.as_mut(), batch, &mut ws_chol)?;
+
+                ws_lu.reset();
+                lu_work.as_mut().copy_from(lu_src.as_ref())?;
+                let sign = Lu::factor_in_place(lu_work.as_mut(), &mut perm, batch, &mut ws_lu)?;
+                assert_eq!(sign.to_bits(), sign_seq.to_bits());
+            }
+            let after = snapshot();
+            assert_eq!(
+                after, before,
+                "Wave 3a look-ahead DAG allocated during warmed {par:?} factor_in_place"
+            );
+            assert_eq!(ws_chol.capacity_bytes(), cap_chol);
+            assert_eq!(ws_lu.capacity_bytes(), cap_lu);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(perm, perm_seq);
+        for j in 0..n {
+            for i in 0..n {
+                assert_eq!(
+                    chol_work[(i, j)].to_bits(),
+                    chol_seq[(i, j)].to_bits(),
+                    "Cholesky zero-alloc {par:?} bit mismatch at ({i}, {j})"
+                );
+                assert_eq!(
+                    lu_work[(i, j)].to_bits(),
+                    lu_seq[(i, j)].to_bits(),
+                    "LU zero-alloc {par:?} bit mismatch at ({i}, {j})"
+                );
+            }
+        }
+    }
 }

@@ -35,7 +35,7 @@ mod update;
 #[cfg(test)]
 mod update_tests;
 
-use update::{panel_width, update_group, update_trailing};
+use update::{dag_workers, factor_col_major_dag, panel_width, update_group, update_trailing};
 
 /// Panel block size for right-looking blocked BLAS-3 LU (compact under Miri).
 #[cfg(not(miri))]
@@ -402,6 +402,16 @@ fn lu_factor_in_place_validated<const VERIFY: bool>(
             *slot = i;
         }
     }
+    let workers = if a.is_col_major() {
+        dag_workers(n, par)
+    } else {
+        1
+    };
+    if workers > 1 {
+        let parity_sign =
+            factor_col_major_dag::<VERIFY>(a.reborrow_mut(), row_perm, workers, par, ws)?;
+        return check_lu_singularity(a.as_ref(), parity_sign);
+    }
     let mut parity_sign = 1.0_f64;
     let mut next_panel = None;
 
@@ -455,7 +465,12 @@ fn lu_factor_in_place_validated<const VERIFY: bool>(
         k = k1;
     }
 
-    // Fail-closed singularity guard: min |U_ii| <= n * eps * max |U_ii|.
+    check_lu_singularity(a.as_ref(), parity_sign)
+}
+
+/// Fail-closed singularity guard: `min |U_ii| <= n * eps * max |U_ii|`.
+fn check_lu_singularity(a: MatRef<'_, f64>, parity_sign: f64) -> Result<f64> {
+    let n = a.nrows();
     let mut max_diag = 0.0_f64;
     let mut min_diag = f64::INFINITY;
     for i in 0..n {
@@ -583,12 +598,17 @@ impl Lu {
                         .copy_from_slice(src);
                     trial
                 } else {
-                    let copy = Mat::try_from_fn_with_par(n, n, copy_par, |i, j| src[j * n + i])?;
-                    let data = copy.try_as_col_major_slice().ok_or_else(column_error)?;
-                    with_fma(
-                        #[inline(always)]
-                        || validate_finite_slice_named("a", data),
-                    )?;
+                    let invalid = std::sync::atomic::AtomicBool::new(false);
+                    let copy = Mat::try_from_fn_with_par(n, n, copy_par, |i, j| {
+                        let v = src[j * n + i];
+                        if !v.is_finite() {
+                            invalid.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        v
+                    })?;
+                    if invalid.into_inner() {
+                        validate_finite_slice_named("a", src)?;
+                    }
                     copy
                 }
             } else {
@@ -1548,5 +1568,37 @@ mod tests {
             .unwrap();
         assert_eq!(partial[0], 0.0);
         assert_eq!(partial[1], 1.0);
+    }
+
+    #[test]
+    fn dag_same_step_multi_slab_nonfinite_c_reports_earliest_column_offset() {
+        let n = 384;
+        // Pre-seed two distinct trailing slabs (`col 110` in slab 2 and `col 310` in slab 6)
+        // with `INFINITY` below row 48 so both fail `gemm` input validation at step `s = 0`
+        // (`(0, 2, rel_col)`) and verify `rel_col = 110 - 48` wins across all thread counts.
+        let mut base = Mat::<f64>::identity(n, n);
+        base[(100, 110)] = f64::INFINITY;
+        base[(60, 310)] = f64::INFINITY;
+        let rem0 = n - 48;
+        let want_err = Error::NonFiniteInput {
+            name: "c".to_owned(),
+            index: (110 - 48) * rem0 + (100 - 48),
+        };
+
+        for par in [Par::Threads(2), Par::Threads(4), Par::Threads(8)] {
+            let mut work = base.clone();
+            let mut perm: Vec<usize> = (0..n).collect();
+            let mut ws = Workspace::new();
+            let workers = par.partition_budget().max(2);
+            let err = super::update::factor_col_major_dag::<false>(
+                work.as_mut(),
+                &mut perm,
+                workers,
+                par,
+                &mut ws,
+            )
+            .unwrap_err();
+            assert_eq!(err, want_err, "mismatch for {par:?}");
+        }
     }
 }

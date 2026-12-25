@@ -1,7 +1,7 @@
 //! Contiguous triangular solves and trailing updates for blocked partial-pivoting LU.
 use std::sync::{
-    Mutex,
-    atomic::{AtomicUsize, Ordering},
+    Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use super::{LU_NB, PanelPivots, column_error, factor_panel};
@@ -55,6 +55,23 @@ fn solve_rows<const FUSED_FIRST: bool>(
     // skipping zero coefficients is significant for signed zeros.
     if kb.is_multiple_of(4) && rem.is_multiple_of(8) && nonzero_multipliers(a, kb) {
         solve_tiles::<FUSED_FIRST>(a, kb, rem, u);
+    } else if rem == 1 {
+        // Preserve column-major AXPY rounding on a single-column fringe slab
+        // (`from_col_major_slice(prior, 1, i)` would otherwise satisfy `is_row_major()`).
+        for i in 1..kb {
+            let mut acc = u[i];
+            if !FUSED_FIRST && i == 1 {
+                acc -= a[(1, 0)] * u[0] + 0.0;
+            } else {
+                for p in 0..i {
+                    let c = a[(i, p)];
+                    if c != 0.0 {
+                        acc = (-c).mul_add(u[p], acc);
+                    }
+                }
+            }
+            u[i] = acc;
+        }
     } else {
         let mut coeffs = [0.0; LU_NB];
         for i in 1..kb {
@@ -163,31 +180,48 @@ fn update_panel(
 
 /// Each task owns all rows of its columns. Its solved U block is both
 /// written back and consumed by the corresponding Schur update while hot.
-fn update_columns(
+/// Returns the failure sub-stage (`1` for triangular solve, `2` for GEMM) on error
+/// so parallel look-ahead preserves full-width serial error precedence.
+fn update_columns_staged(
     left: MatRef<'_, f64>,
     mut target: MatMut<'_, f64>,
     frame: WorkspaceFrame<'_>,
-) -> Result<()> {
+) -> std::result::Result<(), (u8, Error)> {
     let kb = left.ncols();
     let rem = left.nrows() - kb;
     let width = target.ncols();
-    let (u, pack) = frame.try_alloc::<f64>(kb * width)?;
-    solve_panel_rows::<false>(left, target.as_ref().subrows(0, kb)?, u)?;
-    let u12 = MatRef::from_row_major_slice(u, kb, width)?;
+    let (u, pack) = frame.try_alloc::<f64>(kb * width).map_err(|e| (1, e))?;
+    solve_panel_rows::<false>(left, target.as_ref().subrows(0, kb).map_err(|e| (1, e))?, u)
+        .map_err(|e| (1, e))?;
+    let u12 = MatRef::from_row_major_slice(u, kb, width).map_err(|e| (1, e))?;
     transpose_tile_col_to_row(
         u12.transpose(),
-        target.reborrow_mut().subrows_mut(0, kb)?.transpose_mut(),
-    )?;
-    let l21 = left.subrows(kb, rem)?;
+        target
+            .reborrow_mut()
+            .subrows_mut(0, kb)
+            .map_err(|e| (1, e))?
+            .transpose_mut(),
+    )
+    .map_err(|e| (1, e))?;
+    let l21 = left.subrows(kb, rem).map_err(|e| (2, e))?;
     gemm_into_with_frame(
         1.0,
-        target.subrows_mut(kb, rem)?,
+        target.subrows_mut(kb, rem).map_err(|e| (2, e))?,
         -1.0,
         l21,
         u12,
         Par::Seq,
         pack,
     )
+    .map_err(|e| (2, e))
+}
+
+fn update_columns(
+    left: MatRef<'_, f64>,
+    target: MatMut<'_, f64>,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    update_columns_staged(left, target, frame).map_err(|(_, e)| e)
 }
 
 pub(super) fn column_bytes(rem: usize, width: usize, kb: usize) -> Result<usize> {
@@ -217,8 +251,523 @@ pub(super) fn update_range(
     update_columns(l, target, ws.try_scope(bytes)?)
 }
 
-/// Slabs are independent. They keep identical increasing reduction order
-/// and disjoint scratch, and the internal GEMM always runs sequentially.
+const MAX_WORKERS: usize = 32;
+const MAX_DAG_SLABS: usize = 96;
+const SLAB_TILE: usize = 24;
+const MIN_SLAB_WORK: usize = 350_000;
+const MIN_DAG_FMAS_PER_WORKER: u128 = if cfg!(miri) { 1 } else { 8_500_000 };
+
+/// Resolve worker count for the multi-panel column-major look-ahead DAG.
+#[inline]
+pub(super) fn dag_workers(n: usize, par: Par) -> usize {
+    if n <= 2 * LU_NB {
+        return 1;
+    }
+    let budget = par.partition_budget().min(MAX_WORKERS);
+    if budget <= 1 {
+        return 1;
+    }
+    let panels = n.div_ceil(LU_NB);
+    let total_fmas = (n as u128)
+        .saturating_mul(n as u128)
+        .saturating_mul(n as u128)
+        / 3;
+    let floor = if n >= 4 * LU_NB { 2 } else { 1 };
+    let by_fmas =
+        ((total_fmas / MIN_DAG_FMAS_PER_WORKER).min(MAX_WORKERS as u128) as usize).max(floor);
+    budget.min(panels.saturating_sub(1)).min(by_fmas).max(1)
+}
+
+struct PublishedLuPanel<'a> {
+    mat: MatMut<'a, f64>,
+    pivots: PanelPivots,
+    kb: usize,
+    has_swaps: bool,
+}
+
+#[inline]
+fn apply_panel_swaps_to_slab(
+    slab: &mut MatMut<'_, f64>,
+    k_s: usize,
+    pivots: &[usize],
+) -> Result<()> {
+    let rem_rows = slab.nrows() - k_s;
+    for c in 0..slab.ncols() {
+        let col = slab
+            .col_slice_mut(k_s, c, rem_rows)
+            .ok_or_else(column_error)?;
+        for (j, &global_row) in pivots.iter().enumerate() {
+            if k_s + j != global_row {
+                col.swap(j, global_row - k_s);
+            }
+        }
+    }
+    Ok(())
+}
+
+type LuFailureSlot = Mutex<Option<((usize, u8, usize), Error)>>;
+type LuDagSlab<'a> = Mutex<Option<(usize, usize, MatMut<'a, f64>)>>;
+type LeftPanelSlot<'a> = Mutex<Option<(usize, MatMut<'a, f64>)>>;
+
+#[inline]
+fn record_lu_failure(
+    failure: &LuFailureSlot,
+    min_fail_step: &AtomicUsize,
+    key: (usize, u8, usize),
+    err: Error,
+) {
+    // A panel failure (`key.1 == 0`) blocks step `key.0` and drains steps `< key.0`.
+    // A slab update failure (`key.1 > 0`, TRSM/GEMM at step `s = key.0`) must let all
+    // remaining slabs finish step `s` (`cutoff = s + 1`) so same-step `(s, stage, rel_col)`
+    // priority (`TRSM < GEMM`, then smallest column offset) matches `Par::Seq` deterministically,
+    // while blocking panel `s + 1` promotion and all steps `>= s + 1`.
+    let cutoff = if key.1 == 0 {
+        key.0
+    } else {
+        key.0.saturating_add(1)
+    };
+    min_fail_step.fetch_min(cutoff, Ordering::AcqRel);
+    let mut guard = failure.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|(prev, _)| key < *prev) {
+        *guard = Some((key, err));
+    }
+}
+
+/// Asynchronous multi-panel look-ahead slab DAG with deferred left-panel swaps.
+///
+/// Each disjoint column slab advances through ready panel steps in strictly increasing
+/// order while resident in L2 cache, applying panel row swaps locally before `TRSM` + `GEMM`.
+/// Factored panels freeze into `OnceLock` immediately without waiting for global barriers;
+/// left `L` columns receive subsequent row swaps once in an L1d-resident parallel pass at the end.
+pub(super) fn factor_col_major_dag<const VERIFY: bool>(
+    mut a: MatMut<'_, f64>,
+    row_perm: &mut [usize],
+    workers: usize,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<f64> {
+    let n = a.nrows();
+    let total_panels = n.div_ceil(LU_NB);
+    let first_rem_panels = total_panels;
+    let max_slab_width = if first_rem_panels <= MAX_DAG_SLABS {
+        LU_NB
+    } else {
+        let active = MAX_DAG_SLABS / 2;
+        let tail_cols = n - active * LU_NB;
+        let tail_slabs = MAX_DAG_SLABS - active;
+        tail_cols
+            .div_ceil(tail_slabs)
+            .next_multiple_of(SLAB_TILE)
+            .max(LU_NB)
+    };
+    let overflow = || Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    };
+    let per_worker = column_bytes(n - LU_NB, max_slab_width, LU_NB)?;
+    let panels_bytes = Workspace::bytes_for::<usize>(total_panels + 1)?;
+    let meta_bytes = Workspace::bytes_for::<usize>(n)?
+        .checked_add(Workspace::bytes_for::<usize>(2 * n)?)
+        .and_then(|b| b.checked_add(panels_bytes))
+        .ok_or_else(overflow)?;
+    let worker_bytes = per_worker.checked_mul(workers).ok_or_else(overflow)?;
+    let total_bytes = meta_bytes.checked_add(worker_bytes).ok_or_else(overflow)?;
+
+    let frame = ws.try_scope(total_bytes)?;
+    let (all_pivots, frame) = frame.try_alloc::<usize>(n)?;
+    let (swaps_flat, frame) = frame.try_alloc::<usize>(2 * n)?;
+    let (panel_swap_start, mut frame) = frame.try_alloc::<usize>(total_panels + 1)?;
+
+    par.with_batch(|batch| {
+        batch.run(|_| {
+            let mut win_k = 0_usize;
+            while win_k < n {
+                let rem_n = n - win_k;
+                let rem_panels = rem_n.div_ceil(LU_NB);
+                if rem_panels == 1 {
+                    let kb = rem_n;
+                    let pivots = factor_panel::<VERIFY>(
+                        a.reborrow_mut().submatrix_mut(win_k, win_k, kb, kb)?,
+                        win_k,
+                    )?;
+                    if !VERIFY {
+                        all_pivots[win_k..win_k + kb].copy_from_slice(&pivots[..kb]);
+                    }
+                    break;
+                }
+
+                let (active_panels, num_slabs) = if rem_panels <= MAX_DAG_SLABS {
+                    (rem_panels, rem_panels)
+                } else {
+                    (MAX_DAG_SLABS / 2, MAX_DAG_SLABS)
+                };
+
+                let sub = a.reborrow_mut().subcols_mut(win_k, rem_n)?;
+                let kb0 = LU_NB.min(rem_n);
+                let (mut col0, mut rest_cols) = sub.split_at_col_mut(kb0)?;
+                let pivots0 =
+                    factor_panel::<VERIFY>(col0.reborrow_mut().subrows_mut(win_k, rem_n)?, win_k)?;
+                let has_swaps0 = !VERIFY
+                    && pivots0[..kb0]
+                        .iter()
+                        .enumerate()
+                        .any(|(j, &r)| win_k + j != r);
+                if !VERIFY {
+                    all_pivots[win_k..win_k + kb0].copy_from_slice(&pivots0[..kb0]);
+                }
+
+                let published: [OnceLock<PublishedLuPanel<'_>>; MAX_DAG_SLABS] =
+                    std::array::from_fn(|_| OnceLock::new());
+                let _ = published[0].set(PublishedLuPanel {
+                    mat: col0,
+                    pivots: pivots0,
+                    kb: kb0,
+                    has_swaps: has_swaps0,
+                });
+
+                let slabs: [LuDagSlab<'_>; MAX_DAG_SLABS] =
+                    std::array::from_fn(|_| Mutex::new(None));
+                let slab_step: [AtomicUsize; MAX_DAG_SLABS] =
+                    std::array::from_fn(|_| AtomicUsize::new(usize::MAX));
+
+                let tail_slabs = num_slabs - active_panels;
+                let tail_total_cols = if tail_slabs > 0 {
+                    rem_n - active_panels * LU_NB
+                } else {
+                    0
+                };
+                let mut col_cursor = win_k + kb0;
+                for idx in 1..num_slabs {
+                    let rem_cols = rest_cols.ncols();
+                    let width = if idx < active_panels {
+                        if idx + 1 == rem_panels {
+                            rem_cols
+                        } else {
+                            LU_NB
+                        }
+                    } else {
+                        let t_idx = idx - active_panels;
+                        if t_idx + 1 == tail_slabs {
+                            rem_cols
+                        } else {
+                            let tiles = tail_total_cols / SLAB_TILE;
+                            (tiles / tail_slabs + usize::from(t_idx < tiles % tail_slabs))
+                                * SLAB_TILE
+                        }
+                    };
+                    let (part, next_rest) = rest_cols.split_at_col_mut(width)?;
+                    rest_cols = next_rest;
+                    *slabs[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((0, col_cursor, part));
+                    slab_step[idx].store(0, Ordering::Relaxed);
+                    col_cursor += width;
+                }
+
+                let mut w_frames: [Mutex<Option<WorkspaceFrame<'_>>>; MAX_WORKERS] =
+                    std::array::from_fn(|_| Mutex::new(None));
+                let active_workers = workers.min(num_slabs - 1).max(1);
+                let mut frame_iter = frame.reborrow();
+                for slot in &mut w_frames[..active_workers] {
+                    let (mem, tail_frame) = frame_iter.try_split_bytes(per_worker)?;
+                    frame_iter = tail_frame;
+                    *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(mem);
+                }
+
+                let ready_count = AtomicUsize::new(1);
+                let in_flight = AtomicUsize::new(0);
+                let min_fail_step = AtomicUsize::new(usize::MAX);
+                let failure: LuFailureSlot = Mutex::new(None);
+                let crit_busy = AtomicBool::new(false);
+
+                execute_chunks(par, active_workers, 1, |w_idx, _| {
+                    let Some(mut mem) = w_frames[w_idx]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    else {
+                        return;
+                    };
+
+                    let mut idle_spins = 0_u32;
+                    loop {
+                        let ready = ready_count.load(Ordering::Acquire);
+                        let fail = min_fail_step.load(Ordering::Acquire);
+                        let eff = ready.min(fail);
+
+                        // Select the earliest runnable slab >= 1 so imminent critical-path
+                        // panels (`c == ready`, `ready + 1`, ...) stay completely caught up.
+                        let mut claimed = None;
+                        for c in 1..num_slabs {
+                            let target_eff = eff.min(c);
+                            if slab_step[c].load(Ordering::Acquire) >= target_eff {
+                                continue;
+                            }
+                            let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some((s, col_off, mat)) = guard.take() {
+                                if s < target_eff {
+                                    in_flight.fetch_add(1, Ordering::AcqRel);
+                                    if c == ready {
+                                        crit_busy.store(true, Ordering::Release);
+                                    }
+                                    claimed = Some((c, s, col_off, mat));
+                                    break;
+                                }
+                                *guard = Some((s, col_off, mat));
+                            }
+                        }
+
+                        let Some((c, mut s, col_off, mut col_mat)) = claimed else {
+                            if in_flight.load(Ordering::Acquire) == 0 {
+                                let r2 = ready_count.load(Ordering::Acquire);
+                                let f2 = min_fail_step.load(Ordering::Acquire);
+                                let eff2 = r2.min(f2);
+                                let all_quiescent = (1..num_slabs)
+                                    .all(|c| slab_step[c].load(Ordering::Acquire) >= eff2.min(c));
+                                if all_quiescent && in_flight.load(Ordering::Acquire) == 0 {
+                                    break;
+                                }
+                            }
+                            idle_spins = idle_spins.saturating_add(1);
+                            if idle_spins <= 64 {
+                                std::hint::spin_loop();
+                            } else {
+                                std::thread::yield_now();
+                            }
+                            continue;
+                        };
+                        idle_spins = 0;
+
+                        // Fuse up to 4 ready steps while `col_mat` stays hot in L2 cache,
+                        // yielding early on bulk slabs only if the critical-path panel is waiting.
+                        let mut steps_done = 0_usize;
+                        let mut slab_failed = false;
+                        loop {
+                            let cur_ready = ready_count.load(Ordering::Acquire);
+                            let cur_fail = min_fail_step.load(Ordering::Acquire);
+                            let limit = cur_ready.min(cur_fail).min(c);
+                            if s >= limit {
+                                break;
+                            }
+                            if c > cur_ready
+                                && steps_done >= 1
+                                && cur_ready < active_panels
+                                && cur_ready < cur_fail
+                                && !crit_busy.load(Ordering::Acquire)
+                                && slab_step[cur_ready].load(Ordering::Acquire) < cur_ready
+                            {
+                                break;
+                            }
+
+                            let Some(panel_s) = published[s].get() else {
+                                break;
+                            };
+                            let k_s = win_k + s * LU_NB;
+                            let kb_s = panel_s.kb;
+                            let rem_s = n - (k_s + kb_s);
+                            if panel_s.has_swaps
+                                && let Err(e) = apply_panel_swaps_to_slab(
+                                    &mut col_mat,
+                                    k_s,
+                                    &panel_s.pivots[..kb_s],
+                                )
+                            {
+                                record_lu_failure(
+                                    &failure,
+                                    &min_fail_step,
+                                    (s, 1, col_off - (k_s + kb_s)),
+                                    e,
+                                );
+                                slab_failed = true;
+                                break;
+                            }
+                            let res = panel_s
+                                .mat
+                                .as_ref()
+                                .subrows(k_s, n - k_s)
+                                .map_err(|e| (1_u8, e))
+                                .and_then(|left| {
+                                    col_mat
+                                        .reborrow_mut()
+                                        .subrows_mut(k_s, n - k_s)
+                                        .map_err(|e| (1_u8, e))
+                                        .and_then(|tgt| {
+                                            update_columns_staged(left, tgt, mem.reborrow())
+                                        })
+                                });
+                            if let Err((stage, mut err)) = res {
+                                let rel_col = col_off - (k_s + kb_s);
+                                if let Error::NonFiniteInput { index, .. } = &mut err {
+                                    *index += rel_col * rem_s;
+                                }
+                                record_lu_failure(
+                                    &failure,
+                                    &min_fail_step,
+                                    (s, stage, rel_col),
+                                    err,
+                                );
+                                slab_failed = true;
+                                break;
+                            }
+                            s += 1;
+                            steps_done += 1;
+                            if c > cur_ready + 2 && steps_done >= 4 {
+                                break;
+                            }
+                        }
+
+                        if slab_failed {
+                            if c == ready_count.load(Ordering::Acquire) {
+                                crit_busy.store(false, Ordering::Release);
+                            }
+                            slab_step[c].store(usize::MAX, Ordering::Release);
+                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+
+                        // Zero-handoff promotion: if `c` has completed `0..c` and is an active
+                        // panel (`c < active_panels`), factor and publish it immediately in L2!
+                        if c < active_panels && s == c && c < min_fail_step.load(Ordering::Acquire)
+                        {
+                            let k_c = win_k + c * LU_NB;
+                            let kb_c = col_mat.ncols();
+                            let fac = col_mat
+                                .reborrow_mut()
+                                .subrows_mut(k_c, n - k_c)
+                                .and_then(|sub_c| factor_panel::<VERIFY>(sub_c, k_c));
+                            match fac {
+                                Ok(pivs) => {
+                                    let swaps = !VERIFY
+                                        && pivs[..kb_c]
+                                            .iter()
+                                            .enumerate()
+                                            .any(|(j, &r)| k_c + j != r);
+                                    let _ = published[c].set(PublishedLuPanel {
+                                        mat: col_mat,
+                                        pivots: pivs,
+                                        kb: kb_c,
+                                        has_swaps: swaps,
+                                    });
+                                    slab_step[c].store(usize::MAX, Ordering::Release);
+                                    crit_busy.store(false, Ordering::Release);
+                                    ready_count.store(c + 1, Ordering::Release);
+                                }
+                                Err(err) => {
+                                    slab_step[c].store(usize::MAX, Ordering::Release);
+                                    crit_busy.store(false, Ordering::Release);
+                                    record_lu_failure(&failure, &min_fail_step, (c, 0, 0), err);
+                                }
+                            }
+                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                        } else {
+                            let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
+                            slab_step[c].store(s, Ordering::Release);
+                            *guard = Some((s, col_off, col_mat));
+                            if c == ready_count.load(Ordering::Acquire) {
+                                crit_busy.store(false, Ordering::Release);
+                            }
+                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                });
+
+                if let Some((_, err)) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+
+                if !VERIFY {
+                    for (s, pub_slot) in published.iter().enumerate().take(active_panels).skip(1) {
+                        let p = pub_slot.get().ok_or_else(column_error)?;
+                        let k_s = win_k + s * LU_NB;
+                        all_pivots[k_s..k_s + p.kb].copy_from_slice(&p.pivots[..p.kb]);
+                    }
+                }
+                win_k += active_panels * LU_NB;
+            }
+
+            if VERIFY {
+                return Ok(1.0);
+            }
+
+            // Build `row_perm`, `parity_sign`, and compact non-trivial swap table.
+            let mut swap_count = 0_usize;
+            panel_swap_start[0] = 0;
+            for (col, &row) in all_pivots.iter().enumerate() {
+                if col != row {
+                    row_perm.swap(col, row);
+                    swaps_flat[2 * swap_count] = col;
+                    swaps_flat[2 * swap_count + 1] = row;
+                    swap_count += 1;
+                }
+                if (col + 1).is_multiple_of(LU_NB) {
+                    panel_swap_start[(col + 1) / LU_NB] = swap_count;
+                }
+            }
+            panel_swap_start[total_panels] = swap_count;
+            let parity_sign = if swap_count.is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+
+            // Back-permute left `L` panels (`0 .. total_panels - 1`) in L1d cache.
+            if swap_count > 0 && total_panels > 1 {
+                let left_panels = total_panels - 1;
+                let left_cols = left_panels * LU_NB;
+                let mut left_view = a.subcols_mut(0, left_cols)?;
+                let mut p_idx = 0_usize;
+                while p_idx < left_panels {
+                    let batch_len = (left_panels - p_idx).min(MAX_DAG_SLABS);
+                    let p_slots: [LeftPanelSlot<'_>; MAX_DAG_SLABS] =
+                        std::array::from_fn(|_| Mutex::new(None));
+                    for (local_i, slot) in p_slots.iter().enumerate().take(batch_len) {
+                        let (part, next_left) = left_view.split_at_col_mut(LU_NB)?;
+                        left_view = next_left;
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((p_idx + local_i, part));
+                    }
+                    let cursor = AtomicUsize::new(0);
+                    let bp_workers = workers.min(batch_len).max(1);
+                    let bp_err = Mutex::new(Ok(()));
+                    execute_chunks(par, bp_workers, 1, |_, _| {
+                        loop {
+                            let i = cursor.fetch_add(1, Ordering::Relaxed);
+                            if i >= batch_len {
+                                break;
+                            }
+                            let Some((panel_id, mut p_mat)) =
+                                p_slots[i].lock().unwrap_or_else(|e| e.into_inner()).take()
+                            else {
+                                continue;
+                            };
+                            let s_begin = panel_swap_start[panel_id + 1];
+                            if s_begin >= swap_count {
+                                continue;
+                            }
+                            let active_swaps = &swaps_flat[2 * s_begin..2 * swap_count];
+                            for c in 0..LU_NB {
+                                let Some(col) = p_mat.col_slice_mut(0, c, n) else {
+                                    *bp_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Err(column_error());
+                                    return;
+                                };
+                                for &[r1, r2] in active_swaps.as_chunks::<2>().0 {
+                                    col.swap(r1, r2);
+                                }
+                            }
+                        }
+                    });
+                    bp_err.into_inner().unwrap_or_else(|e| e.into_inner())?;
+                    p_idx += batch_len;
+                }
+            }
+
+            Ok(parity_sign)
+        })
+    })
+}
+
+/// Single-step column-major slab update used when `update_trailing` is invoked directly
+/// on short problems or single-step tests.
 fn update_column_major<const VERIFY: bool>(
     a: MatMut<'_, f64>,
     kb: usize,
@@ -226,32 +775,23 @@ fn update_column_major<const VERIFY: bool>(
     par: Par,
     ws: &mut Workspace,
 ) -> Result<Option<PanelPivots>> {
-    const MAX_SLABS: usize = 32;
-    // Include enough work per slab for the handoff and panel packing.
-    const MIN_WORK: usize = 350_000;
-    // Complete both eight-column solves and six-column GEMM tiles.
-    const TILE: usize = 24;
     let rem = a.nrows() - kb;
     let work = rem.saturating_mul(rem).saturating_mul(kb);
     let workers = par
         .partition_budget()
-        .min(MAX_SLABS)
-        .min(rem / TILE)
-        .min(work / MIN_WORK)
+        .min(MAX_WORKERS)
+        .min(rem / SLAB_TILE)
+        .min(work / MIN_SLAB_WORK)
         .max(1);
-    // Aim for two tiles per task. A full slab then covers the next
-    // panel and its scratch fits the same budget as later slabs.
     let slabs = if workers == 1 {
         1
     } else {
-        rem.div_ceil(2 * TILE).clamp(workers, MAX_SLABS)
+        rem.div_ceil(2 * SLAB_TILE).clamp(workers, MAX_WORKERS)
     };
-    // Each worker gets a whole number of tiles. The last one can
-    // absorb a short tail without exceeding this common budget.
     let max_width = if workers == 1 {
         rem
     } else {
-        rem.div_ceil(slabs).next_multiple_of(TILE)
+        rem.div_ceil(slabs).next_multiple_of(SLAB_TILE)
     };
     let overflow = || Error::AllocationFailed {
         bytes: usize::MAX,
@@ -264,35 +804,26 @@ fn update_column_major<const VERIFY: bool>(
     if workers == 1 {
         return update_columns(l, right, frame).map(|()| None);
     }
-    // A worker uses only one slab at a time. Keep that slab's scratch
-    // through the entire queue to avoid allocating it for waiting tasks.
-    let mut buffers: [Mutex<Option<_>>; MAX_SLABS] = [const { Mutex::new(None) }; MAX_SLABS];
+    let mut buffers: [Mutex<Option<_>>; MAX_WORKERS] = [const { Mutex::new(None) }; MAX_WORKERS];
     for cell in &mut buffers[..workers] {
         let (memory, rest) = frame.try_split_bytes(per)?;
         *cell.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(memory);
         frame = rest;
     }
-    let mut jobs: [Mutex<Option<_>>; MAX_SLABS] = [const { Mutex::new(None) }; MAX_SLABS];
+    let mut jobs: [Mutex<Option<_>>; MAX_WORKERS] = [const { Mutex::new(None) }; MAX_WORKERS];
     for (i, slot) in jobs[..slabs].iter_mut().enumerate() {
         let cols = right.ncols();
         let width = if i + 1 == slabs {
             cols
         } else {
-            let tiles = rem / TILE;
-            (tiles / slabs + usize::from(i < tiles % slabs)) * TILE
+            let tiles = rem / SLAB_TILE;
+            (tiles / slabs + usize::from(i < tiles % slabs)) * SLAB_TILE
         };
         let (target, other) = right.split_at_col_mut(width)?;
         *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((rem - cols, target));
         right = other;
     }
-    // When the first slab covers a full panel, its owner may factor
-    // that panel while other workers finish disjoint Schur updates.
-    // Replay the pivots only after all updates succeed. Their errors
-    // take precedence over any error from the next panel.
-    let next = Mutex::new(None);
     let failure = Mutex::new(None);
-    // The cursor assigns unique columns. Each worker reuses only its
-    // own scratch, so scheduling cannot change reduction order.
     let cursor = AtomicUsize::new(0);
     execute_chunks(par, workers, 1, |start, _| {
         let Some(mut memory) = buffers[start]
@@ -307,32 +838,24 @@ fn update_column_major<const VERIFY: bool>(
             let Some((col, mut target)) = item else {
                 continue;
             };
-            if let Err(mut error) = update_columns(l, target.reborrow_mut(), memory.reborrow()) {
-                // Match the full-width solve's error priority. L21 and U12
-                // were already checked, so GEMM can only reject the old A22.
-                let mut priority = (0, col);
+            if let Err((stage, mut error)) =
+                update_columns_staged(l, target.reborrow_mut(), memory.reborrow())
+            {
                 if let Error::NonFiniteInput { index, .. } = &mut error {
                     *index += col * rem;
-                    priority.0 = 1;
                 }
+                let priority = (stage, col);
                 let mut first = failure.lock().unwrap_or_else(|e| e.into_inner());
                 if first.as_ref().is_none_or(|(key, _)| priority < *key) {
                     *first = Some((priority, error));
                 }
-            } else if col == 0 && slabs > workers && target.ncols() >= LU_NB {
-                let panel = target
-                    .submatrix_mut(kb, 0, rem, LU_NB)
-                    .and_then(|a| factor_panel::<VERIFY>(a, offset));
-                *next.lock().unwrap_or_else(|e| e.into_inner()) = Some(panel);
             }
         }
     });
+    let _ = offset;
     match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
         Some((_, e)) => Err(e),
-        None => next
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-            .transpose(),
+        None => Ok(None),
     }
 }
 

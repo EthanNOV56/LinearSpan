@@ -89,7 +89,7 @@ fn parallel_lower(a: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>> {
                 .ok_or_else(|| Error::InvalidInput {
                     detail: "expected a column-major Cholesky output".to_owned(),
                 })?;
-            let workers = par.partition_budget().min(32);
+            let workers = panel::dag_workers(n, true, par);
             // Early columns are longer. Let each worker take several
             // groups, releasing the lock before inspecting the inputs.
             let width = n.div_ceil(4 * workers);
@@ -305,8 +305,35 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
 
 /// Zero out the strict upper triangle (`i < j`) of a square matrix in place.
 #[inline]
-fn zero_strict_upper(a: &mut MatMut<'_, f64>) {
+fn zero_strict_upper(a: &mut MatMut<'_, f64>, par: Par) {
     let n = a.nrows();
+    // Parallelize only when the matrix exceeds L2/L3 cache (`n >= 2048`, `>= 32 MiB`)
+    // so cache-resident `factor_in_place` loops avoid cross-core RFO invalidations.
+    let workers = if n >= 2048 {
+        panel::dag_workers(n, a.is_col_major(), par)
+    } else {
+        1
+    };
+    if workers > 1
+        && let Some(data) = a.try_as_col_major_slice_mut()
+    {
+        let width = n.div_ceil(4 * workers).max(1);
+        let groups = std::sync::Mutex::new(data.chunks_mut(width * n).enumerate());
+        let take = || groups.lock().unwrap_or_else(|e| e.into_inner()).next();
+        par.with_batch(|batch| {
+            batch.run(|_| {
+                linearspan_core::execute_chunks(par, workers, 1, |_, _| {
+                    while let Some((index, part)) = take() {
+                        for (k, col) in part.chunks_exact_mut(n).enumerate() {
+                            let j = index * width + k;
+                            col[..j].fill(0.0);
+                        }
+                    }
+                });
+            });
+        });
+        return;
+    }
     if a.is_row_major() && !a.is_col_major() {
         for i in 0..n {
             if let Some(upper) = a.row_slice_mut(i, i + 1, n - i - 1) {
@@ -429,8 +456,7 @@ impl Cholesky {
     /// failure.
     pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Self> {
         let n = validate_non_empty_square_mat("Cholesky::factor", a)?;
-        let init_parallel =
-            n >= panel::PARALLEL_MIN && disjoint_square_spans(a) && par.partition_budget() > 1;
+        let init_parallel = disjoint_square_spans(a) && panel::dag_workers(n, true, par) > 1;
         let finish = |mut l: Mat<f64>| {
             Self::factor_prepared(l.as_mut(), Some(a), false, par, &mut Workspace::new())?;
             Ok(Self { l })
@@ -525,7 +551,7 @@ impl Cholesky {
             } else {
                 Self::factor_prepared(a.reborrow_mut(), None, false, par, ws)?;
             }
-            zero_strict_upper(&mut a);
+            zero_strict_upper(&mut a, par);
             Ok(())
         })
     }

@@ -1,9 +1,13 @@
-//! Tall Cholesky panels, parallel Schur updates and the diagonal dominance certificate.
+//! Tall Cholesky panels, asynchronous look-ahead tile/slab updates and the diagonal dominance certificate.
 use std::sync::{
-    Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    Mutex, RwLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use super::tile::{
+    NR_TILE as NR, PACK_ROWS as ROWS, PackedPanel as Panel, PackedRows as Rows,
+    apply_fused_l2_panels, strip_panel,
+};
 use super::{CHOL_NB, cholesky_unblocked_in_place};
 use linearspan_blas::{
     blas1::with_fma,
@@ -21,7 +25,49 @@ fn column_error() -> Error {
     }
 }
 
-/// Reserve all vectors, packing space and any detached panel before
+const MAX_WORKERS: usize = 32;
+const MAX_LOOKAHEAD: usize = 8;
+const MAX_FUSE_STEPS: usize = 4;
+const COOP_CHUNK_STRIPS: usize = CHOL_NB / ROWS;
+const MAX_DAG_SLABS: usize = 112;
+const MIN_CHOL_FMAS_PER_WORKER: u128 = if cfg!(miri) { 1 } else { 2_200_000 };
+
+/// Bound $|L_{ip}| \le 2^{480}$ guaranteeing $48 \cdot (2^{480})^2 < 2^{966} < 2^{970} = \operatorname{ulp}(\text{f64::MAX})/2$,
+/// so subtracting any rank-`CHOL_NB` dot product from any finite `f64` entry is provably finite.
+const SAFE_PACK_BOUND: f64 = crate::pow2_f64(480);
+
+#[inline]
+pub(super) fn dag_workers(n: usize, col_major: bool, par: Par) -> usize {
+    if !col_major || n < PARALLEL_MIN {
+        return 1;
+    }
+    let budget = par.partition_budget().min(MAX_WORKERS);
+    if budget <= 1 {
+        return 1;
+    }
+    let total_fmas = (n as u128)
+        .saturating_mul(n as u128)
+        .saturating_mul(n as u128)
+        / 6;
+    let by_fmas =
+        ((total_fmas / MIN_CHOL_FMAS_PER_WORKER).min(MAX_WORKERS as u128) as usize).max(2);
+    let by_slabs = ((n - MIN_TRAIL) / STRIP).max(2);
+    budget.min(by_slabs).min(by_fmas).max(1)
+}
+
+#[inline]
+fn lookahead_slots(n: usize, workers: usize) -> usize {
+    let steps = (n.saturating_sub(MIN_TRAIL)) / CHOL_NB;
+    let coop_span = 4 * workers.saturating_sub(1).max(1) * CHOL_NB;
+    let desired = if n <= coop_span {
+        3
+    } else {
+        (workers + 2).clamp(3, MAX_LOOKAHEAD)
+    };
+    desired.min(steps.max(1))
+}
+
+/// Reserve all vectors, look-ahead packing slots and any detached panel before
 /// altering the matrix.
 pub(super) fn scratch(
     ws: &mut Workspace,
@@ -30,11 +76,19 @@ pub(super) fn scratch(
     par: Par,
 ) -> Result<(&mut [f64], WorkspaceFrame<'_>, bool)> {
     let vectors = Workspace::bytes_for::<f64>(3 * n)?;
-    let pipeline = n >= PARALLEL_MIN && col_major && par.partition_budget() > 1;
+    let workers = dag_workers(n, col_major, par);
+    let pipeline = workers > 1;
     let rem = n.saturating_sub(CHOL_NB);
-    // The shared pack and the BLAS scratch for the short tail never overlap.
+    // The look-ahead ring buffer and the BLAS scratch for the short tail never overlap.
     let packing = if pipeline {
-        let packed = Workspace::bytes_for::<f64>(rem.next_multiple_of(ROWS) * CHOL_NB)?;
+        let slots = lookahead_slots(n, workers);
+        let per_slot = rem.next_multiple_of(ROWS) * CHOL_NB;
+        let packed = Workspace::bytes_for::<f64>(slots.checked_mul(per_slot).ok_or(
+            Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            },
+        )?)?;
         packed.max(syrk_lower_workspace_bytes(MIN_TRAIL, CHOL_NB, Par::Seq)?)
     } else {
         syrk_lower_workspace_bytes(rem, CHOL_NB, par)?
@@ -63,25 +117,26 @@ pub(super) fn factor_panel(
     offset: usize,
     scratch: Option<WorkspaceFrame<'_>>,
 ) -> Result<()> {
-    factor_and_pack(panel, offset, scratch, None)
+    factor_and_pack(panel, offset, scratch, None).map(|_| ())
 }
 
-/// Only a complete panel followed by a short sequential update
-/// supplies a pack. On a column restart, pack the solved rows afterwards.
+/// Factor a panel and optionally pack its solved lower rows.
+/// Returns `Ok(true)` when every packed entry satisfies `|x| <= 2^480` (certifying
+/// closure over finite `f64` updates), or `Ok(false)` when finite entries exceed `2^480`.
 fn factor_and_pack(
     mut panel: MatMut<'_, f64>,
     offset: usize,
     scratch: Option<WorkspaceFrame<'_>>,
     packed: Option<&mut [Panel]>,
-) -> Result<()> {
+) -> Result<bool> {
     let width = panel.ncols();
     let rem = panel.nrows() - width;
-    let unblocked = |mut panel: MatMut<'_, f64>, packed: Option<&mut [Panel]>| -> Result<()> {
+    let unblocked = |mut panel: MatMut<'_, f64>, packed: Option<&mut [Panel]>| -> Result<bool> {
         cholesky_unblocked_in_place(panel.reborrow_mut(), offset)?;
         if let Some(data) = packed {
-            pack(panel.as_ref().subrows(width, rem)?, data, offset)?;
+            return pack(panel.as_ref().subrows(width, rem)?, data, offset);
         }
-        Ok(())
+        Ok(true)
     };
     // A short contiguous rectangle already supports the four-column
     // kernel. A strided one benefits from packing even for a single strip.
@@ -124,7 +179,7 @@ fn factor_and_pack(
             .copy_from_slice(&col[j..]);
     }
     if rem == 0 {
-        return Ok(());
+        return Ok(true);
     }
     let rhs = panel.subrows_mut(width, rem)?;
     if let Some(data) = packed {
@@ -138,7 +193,7 @@ fn factor_and_pack(
         solve_packed(top, rhs, data, offset)
     } else {
         let top = MatRef::from_col_major_slice(tile, width, width)?;
-        solve_rows(top, rhs)
+        solve_rows(top, rhs).map(|()| true)
     }
 }
 
@@ -254,28 +309,33 @@ pub(super) fn dominant(a: MatRef<'_, f64>, radii: &mut [f64]) -> bool {
 
 // Both the first task (one panel) and later strips start on whole
 // groups of four columns. Only the last strip can have a fringe.
-const ROWS: usize = 8;
 const COLS: usize = 4;
+const ROW_TILE_STRIPS: usize = 32;
+const L2_FUSE_ROW_CUTOFF: usize = 1024;
 const STRIP: usize = 24;
 const MIN_TRAIL: usize = 3 * CHOL_NB;
 pub(super) const PARALLEL_MIN: usize = 8 * CHOL_NB;
-const _: () =
-    assert!(CHOL_NB.is_multiple_of(2 * ROWS) && STRIP.is_multiple_of(COLS) && ROWS == 2 * COLS);
-type Rows = [f64; ROWS];
-type Panel = [Rows; CHOL_NB];
+const _: () = assert!(
+    CHOL_NB.is_multiple_of(2 * ROWS)
+        && STRIP.is_multiple_of(COLS)
+        && STRIP.is_multiple_of(NR)
+        && ROWS == 2 * COLS
+);
 
-/// For a short sequential update, solve directly into the shared pack.
-/// Write the already solved rectangle back once, validating L21 before C.
+/// Solve directly into a pack buffer, writing back the solved rectangle once and
+/// validating `L21` before `C`. Returns `Ok(true)` if all entries satisfy `|x| <= 2^480`.
 fn solve_packed(
     diagonal: &[[f64; CHOL_NB]; CHOL_NB],
     mut rhs: MatMut<'_, f64>,
     data: &mut [Panel],
     offset: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let n = rhs.nrows();
-    let clean = with_fma(
+    let active_strips = n.div_ceil(ROWS);
+    let data = &mut data[..active_strips];
+    let (clean, bounded) = with_fma(
         #[inline(always)]
-        || -> Result<bool> {
+        || -> Result<(bool, bool)> {
             for j in (0..CHOL_NB).step_by(COLS) {
                 let cols = rhs.col_slices_4_mut(0, j, n).ok_or_else(column_error)?;
                 let [a, b, c, d] = cols.map(|col| col.as_chunks_mut::<ROWS>().0);
@@ -286,8 +346,6 @@ fn solve_packed(
                         super::tile::solve_strip(diagonal, block, j, [*v, *w, *x, *y]);
                 }
             }
-            // Only the last strip may need private zero padding. Its
-            // inactive lanes stay zero under finite solves.
             if !n.is_multiple_of(ROWS) {
                 let start = n / ROWS * ROWS;
                 for j in (0..CHOL_NB).step_by(COLS) {
@@ -304,63 +362,72 @@ fn solve_packed(
                     }
                 }
             }
-            // Scan the contiguous pack once. Only a failure needs the
-            // column-major traversal to report the first overflowing column.
-            Ok(data
-                .as_flattened()
-                .as_flattened()
+            let flat = data.as_flattened().as_flattened();
+            let bounded = flat
                 .iter()
-                .fold(true, |ok, x| ok & x.is_finite()))
+                .fold(true, |ok, x| ok & (x.abs() <= SAFE_PACK_BOUND));
+            if bounded {
+                return Ok((true, true));
+            }
+            let finite = flat.iter().fold(true, |ok, x| ok & x.is_finite());
+            Ok((finite, false))
         },
     )?;
     if !clean {
         validate_finite_mat_named("a", rhs.as_ref()).map_err(|e| update_error(e, offset, n))?;
     }
-    Ok(())
+    Ok(bounded)
 }
 
 /// Store each eight-row strip in increasing panel-column order. Zero
 /// padding is private to this pack and never reads matrix padding.
-fn pack(left: MatRef<'_, f64>, data: &mut [Panel], offset: usize) -> Result<()> {
+/// Returns `Ok(true)` if all packed entries satisfy `|x| <= 2^480`.
+fn pack(left: MatRef<'_, f64>, data: &mut [Panel], offset: usize) -> Result<bool> {
     let Some((x, ld)) = left.try_strided_col_major() else {
         return Err(column_error());
     };
     let rows = left.nrows();
-    // Check each strip during packing. On overflow recover the first
-    // failing division in column order before updating the trailing block.
-    if !with_fma(
+    let data = &mut data[..rows.div_ceil(ROWS)];
+    let (valid, bounded) = with_fma(
         #[inline(always)]
         || {
             let mut valid = true;
+            let mut bounded = true;
             for (b, block) in data.iter_mut().enumerate() {
                 let r = b * ROWS;
                 if r + ROWS <= rows {
                     for (col, dst) in block.iter_mut().enumerate() {
                         let start = col * ld + r;
                         dst.copy_from_slice(&x[start..start + ROWS]);
-                        valid &= dst.iter().fold(true, |ok, x| ok & x.is_finite());
+                        for &v in dst.iter() {
+                            let ok_b = v.abs() <= SAFE_PACK_BOUND;
+                            bounded &= ok_b;
+                            valid &= ok_b | v.is_finite();
+                        }
                     }
                 } else {
                     for (col, dst) in block.iter_mut().enumerate() {
                         let start = col * ld + r;
                         dst[..rows - r].copy_from_slice(&x[start..start + rows - r]);
                         dst[rows - r..].fill(0.);
-                        valid &= dst.iter().fold(true, |ok, x| ok & x.is_finite());
+                        for &v in dst.iter() {
+                            let ok_b = v.abs() <= SAFE_PACK_BOUND;
+                            bounded &= ok_b;
+                            valid &= ok_b | v.is_finite();
+                        }
                     }
                 }
             }
-
-            valid
+            (valid, bounded)
         },
-    ) {
+    );
+    if !valid {
         validate_finite_mat_named("a", left).map_err(|e| update_error(e, offset, rows))?;
     }
-    Ok(())
+    Ok(bounded)
 }
 
-/// Use the same packed rows on both sides. Like the full rank update, start
-/// each dot at positive zero, fuse in column order and round once before
-/// subtracting from the old entry. This includes the sign of an exact zero.
+/// 4-column `8 x 4` dot product used by cooperative row-wise panel updates.
 #[inline(always)]
 fn product(left: &Panel, right: &Panel, part: usize) -> [Rows; COLS] {
     let mut tile = [[0.; ROWS]; COLS];
@@ -375,77 +442,9 @@ fn product(left: &Panel, right: &Panel, part: usize) -> [Rows; COLS] {
     tile
 }
 
-/// A full diagonal tile starts at either half of an eight-row strip.
-/// Only these active suffixes are written, leaving the upper half alone.
 #[inline(always)]
-fn store_diagonal<const START: usize>(cols: [&mut [f64]; COLS], block: [Rows; COLS]) {
-    for (j, (column, values)) in cols.into_iter().zip(block).enumerate() {
-        let y = &mut column.as_chunks_mut::<ROWS>().0[0];
-        for i in START + j..ROWS {
-            y[i] -= values[i];
-        }
-    }
-}
-
-/// Update only active cells. Interior tiles are contiguous, and diagonal
-/// tiles, the last rows and the last columns use the same dots with a mask.
-#[inline(always)]
-fn strip(mut target: MatMut<'_, f64>, data: &[Panel], start: usize) -> Result<bool> {
-    let n = target.nrows();
-    for j in (0..target.ncols()).step_by(COLS) {
-        let col = start + j;
-        let right = &data[col / ROWS];
-        let part = col % ROWS / COLS;
-        let full = target.ncols() - j >= COLS;
-        for (idx, left) in data.iter().enumerate().skip(col / ROWS) {
-            let row = idx * ROWS;
-            if full && row + ROWS <= n {
-                let dst = target
-                    .col_slices_4_mut(row, j, ROWS)
-                    .ok_or_else(column_error)?;
-                // Share the full products across masks. Apply the triangular
-                // restriction only when writing back active entries.
-                let block = product(left, right, part);
-                if row > col {
-                    for (column, values) in dst.into_iter().zip(block) {
-                        let y = &mut column.as_chunks_mut::<ROWS>().0[0];
-                        for i in 0..ROWS {
-                            y[i] -= values[i];
-                        }
-                    }
-                } else if row == col {
-                    store_diagonal::<0>(dst, block);
-                } else {
-                    store_diagonal::<COLS>(dst, block);
-                }
-            } else {
-                let block = product(left, right, part);
-                for (c, values) in block.iter().take(target.ncols() - j).enumerate() {
-                    for (i, &v) in values
-                        .iter()
-                        .take(n - row)
-                        .enumerate()
-                        .skip((col + c).saturating_sub(row))
-                    {
-                        target[(row + i, j + c)] -= v;
-                    }
-                }
-            }
-        }
-    }
-    // The first strip feeds factor_panel immediately. Check all other
-    // columns here while hot, before they become C in the next rank update.
-    if start == 0 {
-        return Ok(true);
-    }
-    let Some((src, ld)) = target.as_ref().try_strided_col_major() else {
-        return Err(column_error());
-    };
-    Ok((0..target.ncols()).all(|j| {
-        src[j * ld + start + j..j * ld + n]
-            .iter()
-            .fold(true, |ok, x| ok & x.is_finite())
-    }))
+fn strip(mut target: MatMut<'_, f64>, data: &[Panel], start: usize) -> Result<()> {
+    strip_panel(&mut target, data, 0, start)
 }
 
 /// The parallel prefix may already have solved this panel. Otherwise
@@ -492,61 +491,192 @@ pub(super) fn update(
         .map_err(|e| update_error(e, offset, n))
 }
 
-/// Split the initial solve into independent row strips just like
-/// subsequent panels, omitting the update from a preceding panel.
-/// The first advance packs and checks all solved rows in column order.
-fn first_panel(mut panel: MatMut<'_, f64>, par: Par) -> Result<()> {
-    let n = panel.nrows();
-    let mut top = [[0.; CHOL_NB]; CHOL_NB];
-    if !start_rows(&mut panel, None, &mut top)? {
-        return cholesky_unblocked_in_place(panel, 0);
-    }
-    let mut views = [const { None }; CHOL_NB];
-    let solves = Solves::new(&top, panel, &mut views)?;
-    let workers = par.partition_budget().min(32).min(n / CHOL_NB);
-    execute_chunks(par, workers, 1, |_, _| solves.run(n, None));
-    Ok(())
+struct PackSlot<'a> {
+    step: usize,
+    active_len: usize,
+    data: &'a mut [Panel],
 }
 
-/// Return the offset of the last solved panel. Keep the initial solve
-/// and all large updates in the same batch. An existing batch already
-/// supplies the active worker budget.
-pub(super) fn factor_prefix(
-    mut a: MatMut<'_, f64>,
-    par: Par,
-    mut scratch: WorkspaceFrame<'_>,
-) -> Result<usize> {
-    let n = a.nrows();
-    par.with_batch(|batch| {
-        batch.run(|_| {
-            first_panel(a.reborrow_mut().subcols_mut(0, CHOL_NB)?, par)?;
-            let mut k = 0;
-            while n - k >= CHOL_NB + MIN_TRAIL {
-                let rem = n - k - CHOL_NB;
-                let block = a.reborrow_mut().submatrix_mut(k + CHOL_NB, k, rem, n - k)?;
-                let (left, trail) = block.split_at_col_mut(CHOL_NB)?;
-                advance(trail, left.as_ref(), par, scratch.reborrow(), k)?;
-                k += CHOL_NB;
-            }
-            Ok(k)
+struct CoopQueue<'a> {
+    step: usize,
+    top: Square,
+    with_prev: bool,
+    rem_total: usize,
+    chunk_unit: usize,
+    next_row: usize,
+    cols: [Option<MatMut<'a, f64>>; CHOL_NB],
+}
+
+#[inline]
+fn coop_chunk_unit(rem_total: usize, active_workers: usize) -> usize {
+    let target_chunks = 2 * active_workers.max(1);
+    let strips_per_chunk = rem_total
+        .div_ceil(ROWS)
+        .div_ceil(target_chunks)
+        .clamp(1, COOP_CHUNK_STRIPS);
+    strips_per_chunk * ROWS
+}
+
+type CoopChunk<'a> = (
+    usize,
+    Square,
+    bool,
+    usize,
+    usize,
+    [Option<MatMut<'a, f64>>; CHOL_NB],
+);
+type CholDagSlab<'a> = Mutex<Option<(usize, usize, MatMut<'a, f64>)>>;
+
+impl<'a> CoopQueue<'a> {
+    fn from_panel(
+        step: usize,
+        top: Square,
+        with_prev: bool,
+        mut panel: MatMut<'a, f64>,
+        row_skip: usize,
+        rem_total: usize,
+        chunk_unit: usize,
+    ) -> Result<Self> {
+        let mut cols: [Option<MatMut<'a, f64>>; CHOL_NB] = [const { None }; CHOL_NB];
+        for slot in &mut cols {
+            let (col, rest) = panel.split_at_col_mut(1)?;
+            panel = rest;
+            let (_, suffix) = col.split_at_row_mut(row_skip)?;
+            let (active, _) = suffix.split_at_row_mut(rem_total)?;
+            *slot = Some(active);
+        }
+        Ok(Self {
+            step,
+            top,
+            with_prev,
+            rem_total,
+            chunk_unit,
+            next_row: 0,
+            cols,
         })
-    })
+    }
+
+    fn pop_chunk(&mut self, active_step: &AtomicUsize) -> Option<CoopChunk<'a>> {
+        let rem = self.rem_total.saturating_sub(self.next_row);
+        if rem == 0 {
+            active_step.store(usize::MAX, Ordering::Release);
+            return None;
+        }
+        let chunk_h = rem.min(self.chunk_unit);
+        let row_start = self.next_row;
+        self.next_row += chunk_h;
+        if self.next_row >= self.rem_total {
+            active_step.store(usize::MAX, Ordering::Release);
+        }
+        let mut out_cols: [Option<MatMut<'a, f64>>; CHOL_NB] = [const { None }; CHOL_NB];
+        for (dst, src_opt) in out_cols.iter_mut().zip(self.cols.iter_mut()) {
+            if let Some(col) = src_opt.take()
+                && let Ok((head, tail)) = col.split_at_row_mut(chunk_h)
+            {
+                *dst = Some(head);
+                if !tail.is_empty() {
+                    *src_opt = Some(tail);
+                }
+            }
+        }
+        Some((
+            self.step,
+            self.top,
+            self.with_prev,
+            row_start,
+            chunk_h,
+            out_cols,
+        ))
+    }
 }
 
-type Square = [[f64; CHOL_NB]; CHOL_NB];
+/// Cooperative `update_rows` + direct `Panel` packing for one `<= CHOL_NB`-row chunk.
+/// Returns `(all_bounded_480, first_nonfinite_col_or_max)`.
+#[inline(always)]
+fn coop_solve_and_pack_chunk(
+    top: &Square,
+    prev_data: Option<&[Panel]>,
+    prev_row_offset: usize,
+    chunk_h: usize,
+    chunk_cols: &mut [Option<MatMut<'_, f64>>; CHOL_NB],
+    pack_out: &mut [Panel; COOP_CHUNK_STRIPS],
+) -> Result<(bool, usize)> {
+    let mut slices: [&mut [f64]; CHOL_NB] = std::array::from_fn(|_| &mut [][..]);
+    for (dst, src_opt) in slices.iter_mut().zip(chunk_cols.iter_mut()) {
+        let col_mat = src_opt.as_mut().ok_or_else(column_error)?;
+        *dst = col_mat
+            .try_as_col_major_slice_mut()
+            .ok_or_else(column_error)?;
+    }
+    let strips = chunk_h.div_ceil(ROWS);
+    for (strip_idx, pack_block) in pack_out.iter_mut().enumerate().take(strips) {
+        let i = strip_idx * ROWS;
+        let width = (chunk_h - i).min(ROWS);
+        for (q, columns) in slices.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
+            let j = q * COLS;
+            let mut tile = [[0.; ROWS]; COLS];
+            if let Some(data) = prev_data {
+                tile = product(
+                    &data[(prev_row_offset + i) / ROWS],
+                    &data[j / ROWS],
+                    j % ROWS / COLS,
+                );
+                for (dst, src) in tile.iter_mut().zip(&*columns) {
+                    let mut x = [0.; ROWS];
+                    if width == ROWS {
+                        x = src.as_chunks::<ROWS>().0[strip_idx];
+                    } else {
+                        x[..width].copy_from_slice(&src[i..i + width]);
+                    }
+                    for r in 0..ROWS {
+                        dst[r] = x[r] - dst[r];
+                    }
+                }
+            } else {
+                for (dst, src) in tile.iter_mut().zip(&*columns) {
+                    if width == ROWS {
+                        *dst = src.as_chunks::<ROWS>().0[strip_idx];
+                    } else {
+                        dst[..width].copy_from_slice(&src[i..i + width]);
+                    }
+                }
+            }
+            let solved = super::tile::solve_strip(top, pack_block, j, tile);
+            for (dst, src) in columns.iter_mut().zip(solved) {
+                if width == ROWS {
+                    dst.as_chunks_mut::<ROWS>().0[strip_idx] = src;
+                } else {
+                    dst[i..i + width].copy_from_slice(&src[..width]);
+                }
+            }
+        }
+    }
+    let flat = pack_out[..strips].as_flattened().as_flattened();
+    let bounded = flat
+        .iter()
+        .fold(true, |ok, x| ok & (x.abs() <= SAFE_PACK_BOUND));
+    if bounded {
+        return Ok((true, usize::MAX));
+    }
+    for (j, col_slice) in slices.iter().enumerate() {
+        if !col_slice.iter().fold(true, |ok, x| ok & x.is_finite()) {
+            return Ok((false, j));
+        }
+    }
+    Ok((false, usize::MAX))
+}
 
-/// Try just the next diagonal block in private storage. A disputed pivot
-/// or zero coefficient falls back to the existing column restart with
-/// the complete, untouched panel, preserving the first numerical error.
-fn start_rows(
+#[inline]
+fn start_rows_at(
     target: &mut MatMut<'_, f64>,
+    row_off: usize,
     data: Option<&[Panel]>,
     top: &mut Square,
 ) -> Result<bool> {
     for (j, col) in top.iter_mut().enumerate() {
         col[j..].copy_from_slice(
             target
-                .col_slice_mut(j, j, CHOL_NB - j)
+                .col_slice_mut(row_off + j, j, CHOL_NB - j)
                 .ok_or_else(column_error)?,
         );
     }
@@ -562,228 +692,759 @@ fn start_rows(
     }
     for (j, col) in top.iter().enumerate() {
         target
-            .col_slice_mut(j, j, CHOL_NB - j)
+            .col_slice_mut(row_off + j, j, CHOL_NB - j)
             .ok_or_else(column_error)?
             .copy_from_slice(&col[j..]);
     }
     Ok(true)
 }
 
-/// Below this diagonal block rows are independent. Each entry receives
-/// the same rounded rank update before its ordered triangular solve.
-#[inline(always)]
-fn update_rows(top: &Square, data: Option<&[Panel]>, start: usize, mut cols: Segment<'_>) {
-    let mut block = [[0.; ROWS]; CHOL_NB];
-    let n = cols[0].len();
-    for i in (0..n).step_by(ROWS) {
-        let width = (n - i).min(ROWS);
-        for (q, columns) in cols.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
-            let j = q * COLS;
-            let mut tile = if let Some(data) = data {
-                product(&data[(start + i) / ROWS], &data[j / ROWS], j % ROWS / COLS)
-            } else {
-                [[0.; ROWS]; COLS]
-            };
-            for (dst, src) in tile.iter_mut().zip(&*columns) {
-                let mut x = [0.; ROWS];
-                if width == ROWS {
-                    x = src.as_chunks::<ROWS>().0[i / ROWS];
-                } else {
-                    x[..width].copy_from_slice(&src[i..i + width]);
-                }
-                // Keep one fixed-width subtraction for all lanes. In
-                // the first panel x - (+0) preserves every finite x,
-                // including either sign of zero.
-                for r in 0..ROWS {
-                    dst[r] = x[r] - dst[r];
-                }
-            }
-            let solved = super::tile::solve_strip(top, &mut block, j, tile);
-            for (dst, src) in columns.iter_mut().zip(solved) {
-                if width == ROWS {
-                    dst.as_chunks_mut::<ROWS>().0[i / ROWS] = src;
-                } else {
-                    dst[i..i + width].copy_from_slice(&src[..width]);
-                }
-            }
-        }
+#[inline]
+fn record_chol_failure(
+    failure: &Mutex<Option<(usize, Error)>>,
+    min_fail_step: &AtomicUsize,
+    step: usize,
+    err: Error,
+) {
+    min_fail_step.fetch_min(step, Ordering::AcqRel);
+    let mut guard = failure.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|(prev, _)| step < *prev) {
+        *guard = Some((step, err));
     }
 }
 
-type Segment<'a> = [&'a mut [f64]; CHOL_NB];
-
-struct Solves<'a> {
-    top: &'a Square,
-    rows: Mutex<Segment<'a>>,
-}
-
-impl<'a> Solves<'a> {
-    /// Each column has its own disjoint storage span. Borrow the active
-    /// suffix of each one, even for a padded or transposed view.
-    fn new<'m>(
-        top: &'a Square,
-        mut panel: MatMut<'m, f64>,
-        views: &'a mut [Option<MatMut<'m, f64>>; CHOL_NB],
-    ) -> Result<Self> {
-        let rem = panel.nrows() - CHOL_NB;
-        for entry in &mut *views {
-            let (col, rest) = panel.split_at_col_mut(1)?;
-            *entry = Some(col);
-            panel = rest;
-        }
-        let mut rows: Segment<'_> = std::array::from_fn(|_| &mut [][..]);
-        for (dst, src) in rows.iter_mut().zip(views.iter_mut().flatten()) {
-            *dst = src
-                .col_slice_mut(CHOL_NB, 0, rem)
-                .ok_or_else(column_error)?;
-        }
-        Ok(Self {
-            top,
-            rows: Mutex::new(rows),
-        })
-    }
-
-    /// Give each worker a different group of complete row strips.
-    /// Only the final group can end in a partial strip.
-    fn take(&self, n: usize) -> Option<(usize, Segment<'a>)> {
-        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        let rem = rows[0].len();
-        if rem == 0 {
-            return None;
-        }
-        // A short update would otherwise leave only one or two
-        // claims by the time the diagonal block becomes available.
-        let height = if n < 4 * CHOL_NB {
-            CHOL_NB / 2
-        } else {
-            CHOL_NB
-        };
-        let part = std::array::from_fn(|j| {
-            let (chunk, rest) = std::mem::take(&mut rows[j]).split_at_mut(rem.min(height));
-            rows[j] = rest;
-            chunk
-        });
-        Some((n - rem, part))
-    }
-
-    fn run(&self, n: usize, data: Option<&[Panel]>) {
-        while let Some((start, columns)) = self.take(n) {
-            with_fma(
-                #[inline(always)]
-                || update_rows(self.top, data, start, columns),
-            );
-        }
-    }
-}
-
-/// The first worker starts the next panel. While it factors that
-/// diagonal block, other workers update trailing columns. For shorter
-/// updates they help finish the panel as soon as its diagonal is ready.
-/// No worker waits for publication or shares writable output.
-fn advance(
-    mut target: MatMut<'_, f64>,
-    left: MatRef<'_, f64>,
+/// Asynchronous multi-panel look-ahead slab/tile DAG with cooperative panel transition.
+///
+/// - In the look-ahead regime ($R > 4 (W - 1) \text{CHOL\_NB}$), a bounded ring buffer of
+///   `depth <= 8` `RwLock<PackSlot>` slots lets critical-path panels race ahead asynchronously
+///   without per-panel barriers while trailing workers fuse `2..=4` ready updates in L2 cache.
+/// - On `panel0` and in the cooperative-panel regime ($R \le 4 (W - 1) \text{CHOL\_NB}$),
+///   critical-path panels publish `48`-row chunks via `CoopQueue` as soon as their `48 x 48`
+///   diagonal block finishes so all available workers parallelize `update_rows + TRSM + pack`.
+pub(super) fn factor_prefix(
+    mut a: MatMut<'_, f64>,
     par: Par,
-    scratch: WorkspaceFrame<'_>,
-    offset: usize,
-) -> Result<()> {
-    let n = target.ncols();
-    // Even the shortest update has at least four half-panel row
-    // groups. Keep a full team available for its remaining solve.
-    let workers = par.partition_budget().min(32).min((n / CHOL_NB).max(4));
-    let (buf, _) = scratch.try_alloc::<f64>(n.next_multiple_of(ROWS) * CHOL_NB)?;
-    let data = buf.as_chunks_mut::<ROWS>().0.as_chunks_mut::<CHOL_NB>().0;
-    pack(left, data, offset)?;
-    let next = offset + CHOL_NB;
-    // The first CHOL_NB columns need both an update and a solve,
-    // about three panel widths of work at the average column cost.
-    // Zeros in the leading column often trigger the column restart on
-    // banded matrices. Avoid speculatively updating the diagonal twice.
-    let share = n <= (3 * workers - 1) * CHOL_NB
-        && !target
-            .col_slice_mut(1, 0, CHOL_NB - 1)
-            .ok_or_else(column_error)?
-            .contains(&0.);
-    let mut top = [[0.; CHOL_NB]; CHOL_NB];
-    let mut views = [const { None }; CHOL_NB];
-    let ready = OnceLock::<Solves<'_>>::new();
-    let queue = Mutex::new((
-        Some(target.reborrow_mut()),
-        share.then_some((&mut top, &mut views)),
-    ));
-    let result = Mutex::new(Ok(()));
-    let finite = AtomicBool::new(true);
-    let work = || -> Result<()> {
-        let mut pending = share;
-        loop {
-            if pending && let Some(solves) = ready.get() {
-                solves.run(n, Some(data));
-                pending = false;
-            }
-            let (col, mut part, first) = {
-                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(target) = q.0.take() else {
-                    return Ok(());
-                };
-                let col = n - target.ncols();
-                let width = if col == 0 {
-                    CHOL_NB
-                } else {
-                    let width = if n < 4 * CHOL_NB {
-                        ROWS
-                    } else if n <= PARALLEL_MIN {
-                        2 * ROWS
-                    } else {
-                        STRIP
-                    };
-                    width.min(target.ncols())
-                };
-                let (part, rest) = target.split_at_col_mut(width)?;
-                if !rest.is_empty() {
-                    q.0 = Some(rest);
-                }
-                (col, part, q.1.take())
-            };
-            if let Some((top, views)) = first
-                && start_rows(&mut part, Some(data), top)?
-            {
-                let solves = Solves::new(top, part, views)?;
-                ready.set(solves).map_err(|_| column_error())?;
-                continue;
-            }
-            let clean = with_fma(
-                #[inline(always)]
-                || strip(part.reborrow_mut(), data, col),
-            )?;
-            if col == 0 {
-                // Only this task can encounter a numerical failure. Finish
-                // the rank update even if its subsequent panel solve fails.
-                if let Err(e) = factor_panel(part, next, None) {
-                    *result.lock().unwrap_or_else(|e| e.into_inner()) = Err(e);
-                }
-            } else if !clean {
-                finite.store(false, Ordering::Relaxed);
-            }
-        }
-    };
-    execute_chunks(par, workers, 1, |_, _| {
-        if let Err(e) = work() {
-            *result.lock().unwrap_or_else(|e| e.into_inner()) = Err(e);
-        }
-    });
-    // The first update sees the caller-validated lower triangle. Every
-    // subsequent update sees a checked tail. If the new tail is nonfinite,
-    // preserve the serial order of failures across the panel, solved L21 and C.
-    result.into_inner().unwrap_or_else(|e| e.into_inner())?;
-    if !finite.into_inner() {
-        let rem = n - CHOL_NB;
-        let tail = target.as_ref().subrows(CHOL_NB, rem)?;
-        let (solved, c) = tail.split_at_col(CHOL_NB)?;
-        validate_finite_mat_named("a", solved).map_err(|e| update_error(e, next, rem))?;
-        crate::validate_finite_lower_mat_named("c", c)?;
+    mut scratch: WorkspaceFrame<'_>,
+) -> Result<usize> {
+    let n = a.nrows();
+    let workers = dag_workers(n, true, par);
+    if workers <= 1 {
+        return Ok(0);
     }
-    Ok(())
+    let depth = lookahead_slots(n, workers);
+    let total_steps = (n - MIN_TRAIL) / CHOL_NB;
+
+    par.with_batch(|batch| {
+        batch.run(|_| {
+            let mut win_s = 0_usize;
+            let mut panel0_presolved = false;
+
+            while win_s < total_steps {
+                let win_k = win_s * CHOL_NB;
+                let sub_n = n - win_k;
+                let rem_steps = total_steps - win_s;
+
+                let max_panel_steps = MAX_DAG_SLABS - 17;
+                let win_steps = rem_steps.min(max_panel_steps);
+                let is_final_window = win_s + win_steps == total_steps;
+                let tail_cols = sub_n - (win_steps + 1) * CHOL_NB;
+                let tail_budget = MAX_DAG_SLABS - (win_steps + 1);
+                let tail_slab_w = if tail_cols == 0 {
+                    STRIP
+                } else {
+                    tail_cols
+                        .div_ceil(tail_budget)
+                        .next_multiple_of(NR)
+                        .max(STRIP)
+                };
+
+                let sub = a.reborrow_mut().submatrix_mut(win_k, win_k, sub_n, sub_n)?;
+                let (mut panel0, mut rest_cols) = sub.split_at_col_mut(CHOL_NB)?;
+
+                let per_slot_strips = (sub_n - CHOL_NB).div_ceil(ROWS);
+                let win_depth = depth.min(win_steps).max(1);
+                let (raw_pack, _) = scratch
+                    .reborrow()
+                    .try_alloc::<f64>(win_depth * per_slot_strips * ROWS * CHOL_NB)?;
+                let mut all_panels = raw_pack
+                    .as_chunks_mut::<ROWS>()
+                    .0
+                    .as_chunks_mut::<CHOL_NB>()
+                    .0;
+
+                let (slot0_buf, rem_panels) = all_panels.split_at_mut(per_slot_strips);
+                all_panels = rem_panels;
+
+                // Partition remaining columns into `win_steps` 48-col panels (`1..=win_steps`)
+                // followed by `24`-col tail slabs (`win_steps + 1 .. num_slabs`).
+                let slabs: [CholDagSlab<'_>; MAX_DAG_SLABS] =
+                    std::array::from_fn(|_| Mutex::new(None));
+                let slab_step: [AtomicUsize; MAX_DAG_SLABS] =
+                    std::array::from_fn(|_| AtomicUsize::new(usize::MAX));
+                let mut num_slabs = 1_usize;
+                let mut col_cursor = CHOL_NB;
+
+                for idx in 1..=win_steps {
+                    let (part, next_rest) = rest_cols.split_at_col_mut(CHOL_NB)?;
+                    rest_cols = next_rest;
+                    *slabs[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((0, col_cursor, part));
+                    slab_step[idx].store(0, Ordering::Relaxed);
+                    col_cursor += CHOL_NB;
+                    num_slabs = idx + 1;
+                }
+                while !rest_cols.is_empty() {
+                    let width = if num_slabs + 1 == MAX_DAG_SLABS {
+                        rest_cols.ncols()
+                    } else {
+                        tail_slab_w.min(rest_cols.ncols())
+                    };
+                    let (part, next_rest) = rest_cols.split_at_col_mut(width)?;
+                    rest_cols = next_rest;
+                    *slabs[num_slabs].lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((0, col_cursor, part));
+                    slab_step[num_slabs].store(0, Ordering::Relaxed);
+                    col_cursor += width;
+                    num_slabs += 1;
+                }
+
+                let active_workers = workers.min(num_slabs - 1).max(1);
+
+                // Set up `panel0` either for parallel cooperative `TRSM + pack` inside
+                // `execute_chunks` (common path!) or synchronous fallback on disputed pivots.
+                let coop_queue: Mutex<Option<CoopQueue<'_>>> = Mutex::new(None);
+                let coop_active_step = AtomicUsize::new(usize::MAX);
+                let coop_pending = AtomicUsize::new(0);
+                let coop_bad_col = AtomicUsize::new(usize::MAX);
+                let coop_bounded = AtomicBool::new(true);
+
+                let mut top0 = [[0.; CHOL_NB]; CHOL_NB];
+                let (initial_ready, p0_bounded) = if panel0_presolved {
+                    let b = pack(
+                        panel0.as_ref().subrows(CHOL_NB, sub_n - CHOL_NB)?,
+                        slot0_buf,
+                        win_k,
+                    )?;
+                    (1_usize, b)
+                } else if start_rows_at(&mut panel0, 0, None, &mut top0)? {
+                    let rem0 = sub_n - CHOL_NB;
+                    let unit0 = coop_chunk_unit(rem0, active_workers);
+                    let chunks0 = rem0.div_ceil(unit0);
+                    let q0 = CoopQueue::from_panel(0, top0, false, panel0, CHOL_NB, rem0, unit0)?;
+                    *coop_queue.lock().unwrap_or_else(|e| e.into_inner()) = Some(q0);
+                    coop_pending.store(chunks0, Ordering::Relaxed);
+                    coop_active_step.store(0, Ordering::Relaxed);
+                    (0_usize, true)
+                } else {
+                    let b = factor_and_pack(panel0, win_k, None, Some(slot0_buf))?;
+                    (1_usize, b)
+                };
+
+                let mut ring_opts: [Option<RwLock<PackSlot<'_>>>; MAX_LOOKAHEAD] =
+                    std::array::from_fn(|_| None);
+                ring_opts[0] = Some(RwLock::new(PackSlot {
+                    step: if initial_ready == 1 { 0 } else { usize::MAX },
+                    active_len: per_slot_strips,
+                    data: slot0_buf,
+                }));
+                for slot_opt in ring_opts.iter_mut().take(win_depth).skip(1) {
+                    let (buf, tail_p) = all_panels.split_at_mut(per_slot_strips);
+                    all_panels = tail_p;
+                    *slot_opt = Some(RwLock::new(PackSlot {
+                        step: usize::MAX,
+                        active_len: 0,
+                        data: buf,
+                    }));
+                }
+
+                let consumers_left: [AtomicUsize; MAX_LOOKAHEAD] =
+                    std::array::from_fn(|_| AtomicUsize::new(0));
+                if initial_ready == 1 {
+                    consumers_left[0].store(num_slabs - 1, Ordering::Relaxed);
+                }
+
+                let guarded_step = AtomicUsize::new(if p0_bounded { usize::MAX } else { 0 });
+                let ready_panels = AtomicUsize::new(initial_ready);
+                let in_flight = AtomicUsize::new(0);
+                let min_fail_step = AtomicUsize::new(usize::MAX);
+                let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
+                let crit_busy = AtomicBool::new(initial_ready == 0);
+                let coop_row_threshold = 4 * active_workers.saturating_sub(1).max(1) * CHOL_NB;
+
+                execute_chunks(par, active_workers, 1, |_, _| {
+                    let total_strips = sub_n.div_ceil(ROWS);
+                    let mut idle_spins = 0_u32;
+
+                    loop {
+                        // Priority 0: help drain active cooperative critical-path panel chunks!
+                        if coop_active_step.load(Ordering::Acquire) != usize::MAX {
+                            let popped = {
+                                let mut qg = coop_queue.lock().unwrap_or_else(|e| e.into_inner());
+                                let item = qg.as_mut().and_then(|q| q.pop_chunk(&coop_active_step));
+                                if item.is_some() {
+                                    in_flight.fetch_add(1, Ordering::AcqRel);
+                                }
+                                item
+                            };
+                            if let Some((
+                                c_step,
+                                top_c,
+                                with_prev,
+                                row_start,
+                                chunk_h,
+                                mut chunk_cols,
+                            )) = popped
+                            {
+                                idle_spins = 0;
+                                let mut local_pack = [[[0.; ROWS]; CHOL_NB]; COOP_CHUNK_STRIPS];
+                                let chunk_res = with_fma(
+                                    #[inline(always)]
+                                    || -> Result<(bool, usize)> {
+                                        if with_prev {
+                                            let Some(prev_rw) =
+                                                &ring_opts[(c_step - 1) % win_depth]
+                                            else {
+                                                return Err(column_error());
+                                            };
+                                            let prev_g =
+                                                prev_rw.read().unwrap_or_else(|e| e.into_inner());
+                                            if prev_g.step != c_step - 1 {
+                                                return Err(column_error());
+                                            }
+                                            coop_solve_and_pack_chunk(
+                                                &top_c,
+                                                Some(&prev_g.data[..prev_g.active_len]),
+                                                CHOL_NB + row_start,
+                                                chunk_h,
+                                                &mut chunk_cols,
+                                                &mut local_pack,
+                                            )
+                                        } else {
+                                            coop_solve_and_pack_chunk(
+                                                &top_c,
+                                                None,
+                                                row_start,
+                                                chunk_h,
+                                                &mut chunk_cols,
+                                                &mut local_pack,
+                                            )
+                                        }
+                                    },
+                                );
+
+                                match chunk_res {
+                                    Ok((bounded, bad_col)) => {
+                                        if !bounded {
+                                            coop_bounded.store(false, Ordering::Release);
+                                        }
+                                        if bad_col < CHOL_NB {
+                                            coop_bad_col.fetch_min(bad_col, Ordering::AcqRel);
+                                        } else if let Some(dst_rw) = &ring_opts[c_step % win_depth]
+                                        {
+                                            let strips = chunk_h.div_ceil(ROWS);
+                                            let dst_off = row_start / ROWS;
+                                            let mut w_slot =
+                                                dst_rw.write().unwrap_or_else(|e| e.into_inner());
+                                            w_slot.data[dst_off..dst_off + strips]
+                                                .copy_from_slice(&local_pack[..strips]);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        record_chol_failure(&failure, &min_fail_step, c_step, err);
+                                    }
+                                }
+
+                                if coop_pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                    if with_prev {
+                                        consumers_left[(c_step - 1) % win_depth]
+                                            .fetch_sub(1, Ordering::AcqRel);
+                                    }
+                                    let bad_col = coop_bad_col.load(Ordering::Acquire);
+                                    if bad_col < CHOL_NB {
+                                        record_chol_failure(
+                                            &failure,
+                                            &min_fail_step,
+                                            c_step,
+                                            super::column_overflow(
+                                                win_k + c_step * CHOL_NB + bad_col,
+                                            ),
+                                        );
+                                        if c_step > 0 {
+                                            slab_step[c_step].store(usize::MAX, Ordering::Release);
+                                        }
+                                        crit_busy.store(false, Ordering::Release);
+                                    } else if let Some(dst_rw) = &ring_opts[c_step % win_depth] {
+                                        if !coop_bounded.load(Ordering::Acquire) {
+                                            guarded_step.fetch_min(c_step, Ordering::AcqRel);
+                                        }
+                                        {
+                                            let mut w_slot =
+                                                dst_rw.write().unwrap_or_else(|e| e.into_inner());
+                                            w_slot.step = c_step;
+                                        }
+                                        consumers_left[c_step % win_depth]
+                                            .store(num_slabs - 1 - c_step, Ordering::Release);
+                                        if c_step > 0 {
+                                            slab_step[c_step].store(usize::MAX, Ordering::Release);
+                                        }
+                                        crit_busy.store(false, Ordering::Release);
+                                        ready_panels.store(c_step + 1, Ordering::Release);
+                                    }
+                                }
+                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                        }
+
+                        let ready = ready_panels.load(Ordering::Acquire);
+                        let fail = min_fail_step.load(Ordering::Acquire);
+                        let guard_s = guarded_step.load(Ordering::Acquire);
+                        let max_step = ready
+                            .min(fail)
+                            .min(guard_s.saturating_add(1))
+                            .min(win_steps);
+
+                        let mut claimed = None;
+                        if max_step > 0 {
+                            for c in 1..num_slabs {
+                                let target_eff = max_step.min(c);
+                                let cur_st = slab_step[c].load(Ordering::Acquire);
+                                let ready_to_factor = c <= win_steps
+                                    && cur_st == c
+                                    && c < fail
+                                    && c <= guard_s.saturating_add(1)
+                                    && (c == win_steps
+                                        || consumers_left[c % win_depth].load(Ordering::Acquire)
+                                            == 0);
+                                if cur_st >= target_eff && !ready_to_factor {
+                                    continue;
+                                }
+                                let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some((s, col_off, mat)) = guard.take() {
+                                    let can_factor = c <= win_steps
+                                        && s == c
+                                        && c < fail
+                                        && c <= guard_s.saturating_add(1)
+                                        && (c == win_steps
+                                            || consumers_left[c % win_depth]
+                                                .load(Ordering::Acquire)
+                                                == 0);
+                                    if s < target_eff || can_factor {
+                                        in_flight.fetch_add(1, Ordering::AcqRel);
+                                        if c == ready {
+                                            crit_busy.store(true, Ordering::Release);
+                                        }
+                                        claimed = Some((c, s, col_off, mat));
+                                        break;
+                                    }
+                                    *guard = Some((s, col_off, mat));
+                                }
+                            }
+                        }
+
+                        let Some((c, mut s, col_off, mut col_mat)) = claimed else {
+                            if coop_active_step.load(Ordering::Acquire) == usize::MAX
+                                && in_flight.load(Ordering::Acquire) == 0
+                            {
+                                let r2 = ready_panels.load(Ordering::Acquire);
+                                let f2 = min_fail_step.load(Ordering::Acquire);
+                                let g2 = guarded_step.load(Ordering::Acquire);
+                                let max2 = r2.min(f2).min(g2.saturating_add(1)).min(win_steps);
+                                let all_quiescent = (r2 > 0 || f2 == 0)
+                                    && (1..num_slabs).all(|c| {
+                                        let st = slab_step[c].load(Ordering::Acquire);
+                                        let factorable = c <= win_steps
+                                            && st == c
+                                            && c < f2
+                                            && c <= g2.saturating_add(1)
+                                            && (c == win_steps
+                                                || consumers_left[c % win_depth]
+                                                    .load(Ordering::Acquire)
+                                                    == 0);
+                                        st >= max2.min(c) && !factorable
+                                    });
+                                if all_quiescent
+                                    && coop_active_step.load(Ordering::Acquire) == usize::MAX
+                                    && in_flight.load(Ordering::Acquire) == 0
+                                {
+                                    break;
+                                }
+                            }
+                            idle_spins = idle_spins.saturating_add(1);
+                            if idle_spins <= 64 {
+                                std::hint::spin_loop();
+                            } else {
+                                std::thread::yield_now();
+                            }
+                            continue;
+                        };
+                        idle_spins = 0;
+
+                        let panel_rows_c = sub_n.saturating_sub(c * CHOL_NB);
+                        let want_coop = c < win_steps && panel_rows_c <= coop_row_threshold;
+                        let step_cap = if want_coop { c - 1 } else { c };
+
+                        let mut slab_failed = false;
+                        loop {
+                            let cur_ready = ready_panels.load(Ordering::Acquire);
+                            let cur_fail = min_fail_step.load(Ordering::Acquire);
+                            let cur_guard = guarded_step.load(Ordering::Acquire);
+                            let limit = cur_ready
+                                .min(cur_fail)
+                                .min(cur_guard.saturating_add(1))
+                                .min(win_steps)
+                                .min(step_cap);
+                            if s >= limit {
+                                break;
+                            }
+                            let max_fuse = (limit - s).min(MAX_FUSE_STEPS);
+                            let batch_end = s + max_fuse;
+                            let batch_cnt = batch_end - s;
+
+                            let step_res = with_fma(
+                                #[inline(always)]
+                                || -> Result<()> {
+                                    let mut guards = [const { None }; MAX_FUSE_STEPS];
+                                    for (idx, step_id) in (s..batch_end).enumerate() {
+                                        let Some(rw) = &ring_opts[step_id % win_depth] else {
+                                            return Err(column_error());
+                                        };
+                                        let g = rw.read().unwrap_or_else(|e| e.into_inner());
+                                        if g.step != step_id {
+                                            return Err(column_error());
+                                        }
+                                        guards[idx] = Some(g);
+                                    }
+
+                                    // When `sub_n <= L2_FUSE_ROW_CUTOFF` or `batch_cnt == 1`, `col_mat`
+                                    // already fits in per-core L2: sweep each panel once with zero sub-tile overhead.
+                                    if batch_cnt == 1 || sub_n <= L2_FUSE_ROW_CUTOFF {
+                                        for (idx, step_id) in (s..batch_end).enumerate() {
+                                            let Some(g) = &guards[idx] else {
+                                                return Err(column_error());
+                                            };
+                                            let r_base = (step_id + 1) * CHOL_NB;
+                                            strip_panel(
+                                                &mut col_mat,
+                                                &g.data[..g.active_len],
+                                                r_base,
+                                                col_off - r_base,
+                                            )?;
+                                        }
+                                        return Ok(());
+                                    }
+
+                                    // For large trailing matrices (`sub_n > 1024`) with `2..=4` ready panels,
+                                    // pre-gather `rhs` per `48`-col chunk and fuse updates across `256`-row L2 blocks!
+                                    let mut panel_slices: [&[Panel]; MAX_FUSE_STEPS] =
+                                        [&[]; MAX_FUSE_STEPS];
+                                    for (idx, g_opt) in guards.iter().enumerate().take(batch_cnt) {
+                                        let Some(g) = g_opt else {
+                                            return Err(column_error());
+                                        };
+                                        panel_slices[idx] = &g.data[..g.active_len];
+                                    }
+                                    apply_fused_l2_panels(
+                                        &mut col_mat,
+                                        &panel_slices,
+                                        batch_cnt,
+                                        s,
+                                        col_off,
+                                        total_strips,
+                                        ROW_TILE_STRIPS,
+                                    )
+                                },
+                            );
+
+                            for step_id in s..batch_end {
+                                consumers_left[step_id % win_depth].fetch_sub(1, Ordering::AcqRel);
+                            }
+
+                            if let Err(err) = step_res {
+                                record_chol_failure(&failure, &min_fail_step, s, err);
+                                slab_failed = true;
+                                break;
+                            }
+                            s = batch_end;
+
+                            let nr = ready_panels.load(Ordering::Acquire);
+                            if c > nr
+                                && (coop_active_step.load(Ordering::Acquire) != usize::MAX
+                                    || (nr <= win_steps
+                                        && nr < min_fail_step.load(Ordering::Acquire)
+                                        && !crit_busy.load(Ordering::Acquire)
+                                        && slab_step[nr].load(Ordering::Acquire) <= nr))
+                            {
+                                break;
+                            }
+                        }
+
+                        if slab_failed {
+                            if c == ready_panels.load(Ordering::Acquire) {
+                                crit_busy.store(false, Ordering::Release);
+                            }
+                            slab_step[c].store(usize::MAX, Ordering::Release);
+                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+
+                        // Cooperative Critical-Path Fast Path ($R \le 4 (W - 1) \text{CHOL\_NB}$):
+                        // Now that `Col[c]` (`1 <= c < win_steps`) has caught up to `s == c - 1`,
+                        // solve its `48 x 48` diagonal block immediately and publish adaptive row
+                        // chunks to `coop_queue` so all workers parallelize `update_rows + TRSM + pack`!
+                        let cur_ready_c = ready_panels.load(Ordering::Acquire);
+                        let cur_fail_c = min_fail_step.load(Ordering::Acquire);
+                        let cur_guard_c = guarded_step.load(Ordering::Acquire);
+                        let max_now_c = cur_ready_c
+                            .min(cur_fail_c)
+                            .min(cur_guard_c.saturating_add(1))
+                            .min(win_steps);
+                        if want_coop && s + 1 == c && c <= max_now_c {
+                            if c != cur_guard_c.saturating_add(1)
+                                && c < cur_fail_c
+                                && coop_active_step.load(Ordering::Acquire) == usize::MAX
+                                && consumers_left[c % win_depth].load(Ordering::Acquire) == 0
+                                && col_mat
+                                    .col_slice_mut(c * CHOL_NB + 1, 0, CHOL_NB - 1)
+                                    .is_some_and(|sl| !sl.contains(&0.))
+                            {
+                                let mut top_c = [[0.; CHOL_NB]; CHOL_NB];
+                                let top_ok = if let Some(prev_rw) = &ring_opts[(c - 1) % win_depth]
+                                {
+                                    let prev_g = prev_rw.read().unwrap_or_else(|e| e.into_inner());
+                                    if prev_g.step == c - 1 {
+                                        start_rows_at(
+                                            &mut col_mat,
+                                            c * CHOL_NB,
+                                            Some(&prev_g.data[..prev_g.active_len]),
+                                            &mut top_c,
+                                        )
+                                    } else {
+                                        Ok(false)
+                                    }
+                                } else {
+                                    Ok(false)
+                                };
+                                match top_ok {
+                                    Ok(true) => {
+                                        let rem_c = panel_rows_c - CHOL_NB;
+                                        let active_len_c = rem_c.div_ceil(ROWS);
+                                        if let Some(dst_rw) = &ring_opts[c % win_depth] {
+                                            let mut w_slot =
+                                                dst_rw.write().unwrap_or_else(|e| e.into_inner());
+                                            w_slot.step = usize::MAX;
+                                            w_slot.active_len = active_len_c;
+                                        }
+                                        let unit_c = coop_chunk_unit(rem_c, active_workers);
+                                        let chunks_c = rem_c.div_ceil(unit_c);
+                                        match CoopQueue::from_panel(
+                                            c,
+                                            top_c,
+                                            true,
+                                            col_mat,
+                                            (c + 1) * CHOL_NB,
+                                            rem_c,
+                                            unit_c,
+                                        ) {
+                                            Ok(qc) => {
+                                                coop_bad_col.store(usize::MAX, Ordering::Release);
+                                                coop_bounded.store(true, Ordering::Release);
+                                                coop_pending.store(chunks_c, Ordering::Release);
+                                                *coop_queue
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner()) = Some(qc);
+                                                coop_active_step.store(c, Ordering::Release);
+                                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                                continue;
+                                            }
+                                            Err(err) => {
+                                                record_chol_failure(
+                                                    &failure,
+                                                    &min_fail_step,
+                                                    c,
+                                                    err,
+                                                );
+                                                slab_step[c].store(usize::MAX, Ordering::Release);
+                                                crit_busy.store(false, Ordering::Release);
+                                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        record_chol_failure(&failure, &min_fail_step, c, err);
+                                        slab_step[c].store(usize::MAX, Ordering::Release);
+                                        crit_busy.store(false, Ordering::Release);
+                                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            // Fallback when cooperative queue is busy, ring slot is still draining,
+                            // or `start_rows_at` deferred a disputed/zero pivot: complete step `c - 1`
+                            // via `strip_panel` so `s` advances monotonically to `c`.
+                            let last_res = with_fma(
+                                #[inline(always)]
+                                || -> Result<()> {
+                                    let Some(rw) = &ring_opts[(c - 1) % win_depth] else {
+                                        return Err(column_error());
+                                    };
+                                    let g = rw.read().unwrap_or_else(|e| e.into_inner());
+                                    if g.step != c - 1 {
+                                        return Err(column_error());
+                                    }
+                                    let r_base = c * CHOL_NB;
+                                    strip_panel(
+                                        &mut col_mat,
+                                        &g.data[..g.active_len],
+                                        r_base,
+                                        col_off - r_base,
+                                    )
+                                },
+                            );
+                            consumers_left[(c - 1) % win_depth].fetch_sub(1, Ordering::AcqRel);
+                            if let Err(err) = last_res {
+                                record_chol_failure(&failure, &min_fail_step, c - 1, err);
+                                if c == ready_panels.load(Ordering::Acquire) {
+                                    crit_busy.store(false, Ordering::Release);
+                                }
+                                slab_step[c].store(usize::MAX, Ordering::Release);
+                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            s = c;
+                        }
+
+                        let cur_fail = min_fail_step.load(Ordering::Acquire);
+                        let cur_guard = guarded_step.load(Ordering::Acquire);
+
+                        // Promote panel `c` (`1 <= c <= win_steps`) directly to factor + pack!
+                        if c <= win_steps
+                            && s == c
+                            && c < cur_fail
+                            && c <= cur_guard.saturating_add(1)
+                        {
+                            let global_offset = win_k + c * CHOL_NB;
+                            let local_row_off = c * CHOL_NB;
+                            let panel_rows = sub_n - local_row_off;
+
+                            if c == win_steps || c == cur_guard.saturating_add(1) {
+                                // Final solved panel of this window (or guarded checkpoint):
+                                // solve `Col[c]` in place without overwriting a ring slot!
+                                let solve_res =
+                                    if c == cur_guard.saturating_add(1) || is_final_window {
+                                        col_mat
+                                            .reborrow_mut()
+                                            .subrows_mut(local_row_off, panel_rows)
+                                            .and_then(|p| factor_panel(p, global_offset, None))
+                                    } else {
+                                        // Non-final window boundary (`N > 4608`): next window solves `panel0`.
+                                        Ok(())
+                                    };
+                                match solve_res {
+                                    Ok(()) => {
+                                        slab_step[c].store(usize::MAX, Ordering::Release);
+                                        crit_busy.store(false, Ordering::Release);
+                                        ready_panels.store(c + 1, Ordering::Release);
+                                    }
+                                    Err(err) => {
+                                        slab_step[c].store(usize::MAX, Ordering::Release);
+                                        crit_busy.store(false, Ordering::Release);
+                                        record_chol_failure(&failure, &min_fail_step, c, err);
+                                    }
+                                }
+                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+
+                            let slot_idx = c % win_depth;
+                            if consumers_left[slot_idx].load(Ordering::Acquire) == 0
+                                && let Some(rw) = &ring_opts[slot_idx]
+                            {
+                                let mut w_slot = rw.write().unwrap_or_else(|e| e.into_inner());
+                                let rem_after_c = panel_rows - CHOL_NB;
+                                let active_len = rem_after_c.div_ceil(ROWS);
+                                let res = col_mat
+                                    .reborrow_mut()
+                                    .subrows_mut(local_row_off, panel_rows)
+                                    .and_then(|p| {
+                                        factor_and_pack(
+                                            p,
+                                            global_offset,
+                                            None,
+                                            Some(&mut w_slot.data[..active_len]),
+                                        )
+                                    });
+                                match res {
+                                    Ok(bounded) => {
+                                        w_slot.step = c;
+                                        w_slot.active_len = active_len;
+                                        drop(w_slot);
+                                        if !bounded {
+                                            guarded_step.fetch_min(c, Ordering::AcqRel);
+                                        }
+                                        consumers_left[slot_idx]
+                                            .store(num_slabs - 1 - c, Ordering::Release);
+                                        slab_step[c].store(usize::MAX, Ordering::Release);
+                                        crit_busy.store(false, Ordering::Release);
+                                        ready_panels.store(c + 1, Ordering::Release);
+                                    }
+                                    Err(err) => {
+                                        drop(w_slot);
+                                        slab_step[c].store(usize::MAX, Ordering::Release);
+                                        crit_busy.store(false, Ordering::Release);
+                                        record_chol_failure(&failure, &min_fail_step, c, err);
+                                    }
+                                }
+                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                        }
+
+                        let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
+                        slab_step[c].store(s, Ordering::Release);
+                        *guard = Some((s, col_off, col_mat));
+                        if c == ready_panels.load(Ordering::Acquire) {
+                            crit_busy.store(false, Ordering::Release);
+                        }
+                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                    }
+                });
+
+                if let Some((_, err)) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+
+                let guard_s = guarded_step.load(Ordering::Relaxed);
+                if guard_s < win_steps {
+                    // Panel `guard_s + 1` succeeded on its diagonal block! Validate its solved
+                    // `L21` rows in column order before validating `C^{(guard_s + 1)}`.
+                    let solved_s = guard_s + 1;
+                    let l21_col = win_k + solved_s * CHOL_NB;
+                    let c_off = l21_col + CHOL_NB;
+                    if c_off < n {
+                        let rem_s = n - c_off;
+                        let l21 = a.as_ref().submatrix(c_off, l21_col, rem_s, CHOL_NB)?;
+                        validate_finite_mat_named("a", l21)
+                            .map_err(|e| update_error(e, l21_col, rem_s))?;
+                        let c_mat = a.as_ref().submatrix(c_off, c_off, rem_s, rem_s)?;
+                        crate::validate_finite_lower_mat_named("c", c_mat)?;
+                    }
+                    win_s += solved_s;
+                    panel0_presolved = true;
+                } else {
+                    win_s += win_steps;
+                    panel0_presolved = false;
+                }
+            }
+            Ok(total_steps * CHOL_NB)
+        })
+    })
 }
+
+type Square = [[f64; CHOL_NB]; CHOL_NB];
 
 #[cfg(test)]
 mod tests {
@@ -1023,12 +1684,16 @@ mod tests {
 
     #[test]
     fn shared_panel_keeps_the_diagonal_private_until_all_groups_finish() {
-        use super::{ROWS, Solves, start_rows, update_rows};
+        use super::{COOP_CHUNK_STRIPS, CoopQueue, ROWS, coop_solve_and_pack_chunk, start_rows_at};
         use linearspan_blas::blas1::with_fma;
+        use std::sync::atomic::AtomicUsize;
 
         // Both claim sizes end in a one-row tail. The original upper
         // triangle is poisoned and must stay untouched, even on restart.
-        for (n, height) in [(3 * CHOL_NB + 1, CHOL_NB / 2), (4 * CHOL_NB + 1, CHOL_NB)] {
+        for (n, height) in [
+            (3 * CHOL_NB + 1, (CHOL_NB / 2).max(ROWS)),
+            (4 * CHOL_NB + 1, CHOL_NB),
+        ] {
             let mut panel = Mat::from_fn(n, CHOL_NB, panel_entry);
             panel[(CHOL_NB, 0)] = -0.;
             panel[(n - 1, 0)] = f64::from_bits(3);
@@ -1045,27 +1710,43 @@ mod tests {
                 let mut failed = panel.clone();
                 failed[(i, j)] = bad;
                 let old = failed.clone();
-                assert!(!start_rows(&mut failed.as_mut(), Some(&packed), &mut top).unwrap());
+                assert!(!start_rows_at(&mut failed.as_mut(), 0, Some(&packed), &mut top).unwrap());
                 same(&failed, &old);
             }
 
             let mut expected = panel.clone();
             factor_panel(expected.as_mut(), 0, None).unwrap();
-            let mut first = panel.clone();
-            super::first_panel(first.as_mut(), Par::Threads(4)).unwrap();
-            same(&first, &expected);
-            assert!(start_rows(&mut panel.as_mut(), Some(&packed), &mut top).unwrap());
-            let mut views = [const { None }; CHOL_NB];
-            let solves = Solves::new(&top, panel.as_mut(), &mut views).unwrap();
-            for expected_start in (CHOL_NB..n).step_by(height) {
-                let (start, rows) = solves.take(n).unwrap();
-                assert_eq!(start, expected_start);
-                with_fma(
-                    #[inline(always)]
-                    || update_rows(solves.top, Some(&packed), start, rows),
-                );
+
+            assert!(start_rows_at(&mut panel.as_mut(), 0, Some(&packed), &mut top).unwrap());
+            let rem = n - CHOL_NB;
+            let active = AtomicUsize::new(0);
+            let mut local_pack = [[[0.; ROWS]; CHOL_NB]; COOP_CHUNK_STRIPS];
+            {
+                let mut queue =
+                    CoopQueue::from_panel(0, top, true, panel.as_mut(), CHOL_NB, rem, height)
+                        .unwrap();
+                for expected_start in (0..rem).step_by(height) {
+                    let (_, top_c, _, row_start, chunk_h, mut chunk_cols) =
+                        queue.pop_chunk(&active).unwrap();
+                    assert_eq!(row_start, expected_start);
+                    let (bounded, bad_col) = with_fma(
+                        #[inline(always)]
+                        || {
+                            coop_solve_and_pack_chunk(
+                                &top_c,
+                                Some(&packed),
+                                CHOL_NB + row_start,
+                                chunk_h,
+                                &mut chunk_cols,
+                                &mut local_pack,
+                            )
+                        },
+                    )
+                    .unwrap();
+                    assert!(bounded && bad_col == usize::MAX);
+                }
+                assert!(queue.pop_chunk(&active).is_none());
             }
-            assert!(solves.take(n).is_none());
             same(&panel, &expected);
         }
     }
@@ -1526,6 +2207,88 @@ mod tests {
                     );
                 }
                 assert!(r[n..].iter().all(|v| v.to_bits() == marker.to_bits()));
+            }
+        }
+    }
+
+    #[test]
+    fn fused_l2_panels_handles_wide_tail_slabs_beyond_48_columns() {
+        // Regression test for `wb > 48` (which occurs in `factor_prefix` for `N >= 5377`):
+        // verify 3 fused panel updates (`s = 0..3`) across a `1157 x 113` wide tail slab
+        // (`wb = 113 = 48 + 48 + 17`, `19 > RHS_GROUPS = 8` groups) match sequential
+        // `strip_panel` bitwise (`0` ULP) across all `113` columns, including `48..113`.
+        let sub_n: usize = 1157;
+        let wb: usize = 113;
+        let col_off = 3 * CHOL_NB; // `col_off >= 3 * 48` so steps `0, 1, 2` update this slab
+        let total_strips = sub_n.div_ceil(super::ROWS);
+
+        let mut packs: Vec<Vec<super::Panel>> = (0..3)
+            .map(|step_id| {
+                let rows = sub_n - (step_id + 1) * CHOL_NB;
+                let left = Mat::from_fn(rows, CHOL_NB, |i, j| {
+                    (((i * 31 + j * 17 + step_id * 53 + 7) % 251) as f64 - 125.0) / 256.0
+                });
+                let mut buf = vec![[[0.0; super::ROWS]; CHOL_NB]; rows.div_ceil(super::ROWS)];
+                super::pack(left.as_ref(), &mut buf, 0).unwrap();
+                buf
+            })
+            .collect();
+
+        let init = Mat::from_fn(sub_n, wb, |i, j| {
+            let g_col = col_off + j;
+            if i < g_col {
+                f64::NAN // strict upper entries above diagonal must never be touched!
+            } else if i == g_col {
+                16.0 + (j % 11) as f64 * 0.25
+            } else {
+                (((i * 19 + j * 43 + 3) % 199) as f64 - 99.0) / 128.0
+            }
+        });
+        let mut want = init.clone();
+        let mut got = init.clone();
+
+        super::with_fma(|| {
+            for (step_id, p_vec) in packs.iter().enumerate() {
+                let r_base = (step_id + 1) * CHOL_NB;
+                super::strip_panel(&mut want.as_mut(), p_vec, r_base, col_off - r_base).unwrap();
+            }
+            let slices: [&[super::Panel]; super::MAX_FUSE_STEPS] = [
+                packs[0].as_slice(),
+                packs[1].as_slice(),
+                packs[2].as_slice(),
+                &[],
+            ];
+            super::apply_fused_l2_panels(
+                &mut got.as_mut(),
+                &slices,
+                3,
+                0,
+                col_off,
+                total_strips,
+                super::ROW_TILE_STRIPS,
+            )
+            .unwrap();
+        });
+        packs.clear();
+
+        for j in 0..wb {
+            let g_col = col_off + j;
+            // Confirm columns `48..113` actually changed from `init`!
+            assert_ne!(
+                want[(g_col, j)].to_bits(),
+                init[(g_col, j)].to_bits(),
+                "fixture must modify column {j}"
+            );
+            for i in 0..sub_n {
+                if i < g_col {
+                    assert!(got[(i, j)].is_nan(), "strict upper touched at ({i}, {j})");
+                } else {
+                    assert_eq!(
+                        got[(i, j)].to_bits(),
+                        want[(i, j)].to_bits(),
+                        "wide fused L2 mismatch at ({i}, {j}) (wb={wb})"
+                    );
+                }
             }
         }
     }
