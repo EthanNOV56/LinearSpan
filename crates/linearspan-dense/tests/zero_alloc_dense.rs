@@ -1205,22 +1205,35 @@ fn check_wave2_tsqr_merge_and_colpiv_q_zero_alloc() {
         assert_eq!(ws_panel.capacity_bytes(), cap_p);
     }
 
-    // 3. ColPivQr compact-WY Q actions: first-call zero-alloc on both uncached single-panel (40x12)
-    //    and cached multi-panel (80x56).
-    for (m, p) in [(40, 12), (80, 56)] {
+    // 3. ColPivQr compact-WY Q actions: first-call AND cached-reuse zero-alloc across single-panel
+    //    neighboring widths (`k = 8, 12, 16, 24, 32, 33, 48`, incl. `2048x32x8`) and multi-panel
+    //    (`k = 56, 64`).
+    for (m, p, nrhs) in [
+        (40, 8, 5),
+        (40, 12, 5),
+        (64, 16, 8),
+        (64, 24, 8),
+        (2048, 32, 8),
+        (80, 33, 8),
+        (80, 48, 8),
+        (80, 56, 8),
+        (96, 64, 8),
+    ] {
         let a = Mat::from_fn(m, p, |i, j| {
             let v = (((i * 17 + j * 29 + 3) % 83) as f64 - 41.0) * 0.05;
             if i == j { v + 3.0 } else { v }
         });
         let qr = ColPivQr::factor_with_par(a.as_ref(), Par::Seq).unwrap();
         let mut q_out = Mat::zeros(m, 8);
-        let rhs = Mat::from_fn(m, 5, |i, j| ((i + 3 * j + 1) % 23) as f64 * 0.25);
-        let mut q_rhs = Mat::zeros(m, 5);
-        let mut qt_rhs = Mat::zeros(m, 5);
+        let rhs = Mat::from_fn(m, nrhs, |i, j| ((i + 3 * j + 1) % 23) as f64 * 0.25);
+        let mut q_rhs = Mat::zeros(m, nrhs);
+        let mut qt_rhs = Mat::zeros(m, nrhs);
         let mut ws_cp =
-            Workspace::with_capacity_bytes(qr.q_cols_workspace_bytes(8).unwrap()).unwrap();
+            Workspace::with_capacity_bytes(qr.q_cols_workspace_bytes(nrhs.max(8)).unwrap())
+                .unwrap();
         let cap_cp = ws_cp.capacity_bytes();
 
+        // Uncached very first call + repeated calls must perform strictly 0 heap allocations.
         let before = snapshot();
         for _ in 0..ITERS {
             qr.q_cols_into(2..10, q_out.as_mut(), &mut ws_cp).unwrap();
@@ -1232,9 +1245,32 @@ fn check_wave2_tsqr_merge_and_colpiv_q_zero_alloc() {
         assert_eq!(
             snapshot(),
             before,
-            "ColPivQr {m}x{p} first-call q_cols_into / apply_q_*_into allocated"
+            "ColPivQr {m}x{p}x{nrhs} first-call uncached q_cols_into / apply_q_*_into allocated"
         );
         assert_eq!(ws_cp.capacity_bytes(), cap_cp);
+
+        // Warm up cached single-block `t_factors` via `q_cols(0..1)`, then verify cached reuse
+        // path performs strictly 0 heap allocations as well.
+        let _ = qr.q_cols(0..1).unwrap();
+        let mut ws_cached =
+            Workspace::with_capacity_bytes(qr.q_cols_workspace_bytes(nrhs.max(8)).unwrap())
+                .unwrap();
+        let cap_cached = ws_cached.capacity_bytes();
+        let before_cached = snapshot();
+        for _ in 0..ITERS {
+            qr.q_cols_into(2..10, q_out.as_mut(), &mut ws_cached)
+                .unwrap();
+            qr.apply_q_left_into(rhs.as_ref(), q_rhs.as_mut(), &mut ws_cached)
+                .unwrap();
+            qr.apply_q_transpose_left_into(q_rhs.as_ref(), qt_rhs.as_mut(), &mut ws_cached)
+                .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before_cached,
+            "ColPivQr {m}x{p}x{nrhs} cached-reuse q_cols_into / apply_q_*_into allocated"
+        );
+        assert_eq!(ws_cached.capacity_bytes(), cap_cached);
     }
 }
 
