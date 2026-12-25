@@ -225,7 +225,7 @@ fn check_zero_alloc_hot_loops() -> Result<()> {
             )?;
         }
 
-        for ncols in [0_usize, 1, 7] {
+        for ncols in [0_usize, 1, 2, 3, 4, 5, 6, 7, 16, 17] {
             let rhs_cm = Mat::from_fn(n, ncols, |i, j| ((i * 11 + j * 5 + 1) as f64).cos());
             let rhs_rm = rhs_cm.to_row_major();
             let mut out_cm = Mat::<f64>::zeros(n, ncols);
@@ -592,6 +592,79 @@ fn check_edge_cases_and_strided_views() -> Result<()> {
             "strided padding overwritten",
         )?;
     }
+
+    // Regression test for strided column-major `u` (`u_ld > n`) in `factor_general` across
+    // `r % 6 == 0` (`r = 6, 12, 18, 60`) and neighboring `(n, r)` submatrix shapes with
+    // NaN-poisoned padding rows/columns, plus 1T vs 4T strided parity.
+    let u_big = Mat::<f64>::zeros(20, 6);
+    let u_min = u_big.as_ref().submatrix(0, 0, 12, 6)?;
+    let m_id6 = Mat::identity(6, 6);
+    let wb_min = LowRankWoodbury::factor_general(&[2.0; 12], u_min, m_id6.as_ref())?;
+    check(
+        (wb_min.log_det() - 12.0 * 2.0_f64.ln()).abs() <= 1e-14,
+        "minimal reproducer strided u (n=12, u_ld=20, r=6) log_det",
+    )?;
+
+    for &(n_s, r_s) in &[
+        (1_usize, 6_usize),
+        (7, 6),
+        (12, 6),
+        (12, 12),
+        (19, 18),
+        (19, 7),
+    ] {
+        let diag_u: Vec<f64> = (0..n_s).map(|i| 1.2 + 0.15 * (i % 11) as f64).collect();
+        let mut u_pad = Mat::from_fn(n_s + 8, r_s + 3, |_, _| f64::NAN);
+        for j in 0..r_s {
+            for i in 0..n_s {
+                u_pad[(i + 2, j + 1)] = ((i * 5 + j * 3 + 1) as f64 * 0.27).sin() * 0.2;
+            }
+        }
+        let u_sub = u_pad.as_ref().submatrix(2, 1, n_s, r_s)?;
+        let u_owned = u_sub.to_owned_mat();
+        let mut m_pad = Mat::from_fn(r_s + 4, r_s + 4, |_, _| f64::NAN);
+        let m_core = rng.spd(r_s, 0.8, 0.4)?;
+        for j in 0..r_s {
+            for i in 0..r_s {
+                m_pad[(i + 1, j + 2)] = m_core[(i, j)];
+            }
+        }
+        let m_sub = m_pad.as_ref().submatrix(1, 2, r_s, r_s)?;
+
+        let wb_strided = LowRankWoodbury::factor_general(&diag_u, u_sub, m_sub)?;
+        let wb_owned = LowRankWoodbury::factor_general(&diag_u, u_owned.as_ref(), m_core.as_ref())?;
+        check(
+            wb_strided.log_det().to_bits() == wb_owned.log_det().to_bits(),
+            format!("strided vs owned factor_general log_det (n={n_s}, r={r_s})"),
+        )?;
+
+        let rhs_u = rng.mat(n_s, 5, 1.0);
+        let got_u = wb_strided.solve_mat(rhs_u.as_ref())?;
+        let want_u = wb_owned.solve_mat(rhs_u.as_ref())?;
+        for j in 0..5 {
+            for i in 0..n_s {
+                check(
+                    got_u[(i, j)].to_bits() == want_u[(i, j)].to_bits(),
+                    format!("strided vs owned factor_general solve_mat (n={n_s}, r={r_s})"),
+                )?;
+            }
+        }
+    }
+
+    // Parallel 4T strided `u` (`u_ld > n`, `r = 60`, `n * r^2 = 8,100,000 >= PAR_FACTOR_WORK_MIN`).
+    let (n_p, r_p) = (2250_usize, 60_usize);
+    let diag_p: Vec<f64> = (0..n_p).map(|i| 1.0 + 0.04 * (i % 23) as f64).collect();
+    let u_pad_p = rng.mat(n_p + 17, r_p, 0.02);
+    let u_sub_p = u_pad_p.as_ref().submatrix(5, 0, n_p, r_p)?;
+    let m_p = rng.spd(r_p, 1.0, 0.3)?;
+    let wb_p_seq =
+        LowRankWoodbury::factor_general_with_par(&diag_p, u_sub_p, m_p.as_ref(), Par::Seq)?;
+    let wb_p_4t =
+        LowRankWoodbury::factor_general_with_par(&diag_p, u_sub_p, m_p.as_ref(), Par::Threads(4))?;
+    check(
+        wb_p_seq.log_det().to_bits() == wb_p_4t.log_det().to_bits(),
+        "parallel 4T strided u (r=60) 0-ULP log_det parity",
+    )?;
     Ok(())
 }
 
@@ -775,61 +848,202 @@ fn check_exactness_grid_vs_dense_cholesky() -> Result<()> {
 
 fn check_parallel_determinism() -> Result<()> {
     let mut rng = Rng(0x9a4_de7);
-    let n = 180;
-    let r = 24;
-    let rhs: Vec<f64> = (0..n).map(|_| rng.next_f64()).collect();
-    let rhs_mat = rng.mat(n, 5, 1.0);
 
-    for kappa in [4.0_f64, 1e8] {
-        let diag: Vec<f64> = (0..n)
-            .map(|i| kappa.powf((i as f64) / ((n - 1) as f64)))
-            .collect();
-        let b = rng.mat(r, n, 0.1);
-        let u = rng.mat(n, r, 0.1);
-        let m = rng.spd(r, 1.0, 0.4)?;
+    // Exercise both sub-threshold `(180, 24)` and multi-worker capacitance/QR regimes above
+    // `PAR_FACTOR_WORK_MIN = 8_000_000`, including odd/unaligned `(2113, 63)` tail strips across
+    // `TRANSPOSE_JB = 16`, `STRIP_W = 6`, and `CAP_GRAM_SAMPLE_KC = 512`.
+    for &(n, r, kappas) in &[
+        (180_usize, 24_usize, &[4.0_f64, 1e8][..]),
+        (2113, 63, &[4.0_f64][..]),
+    ] {
+        let rhs: Vec<f64> = (0..n).map(|_| rng.next_f64()).collect();
+        let rhs_mat = rng.mat(n, 5, 1.0);
+        let scale = 1.0 / (n as f64).sqrt();
 
-        let f_seq =
-            LowRankWoodbury::factor_low_rank_plus_diag_with_par(1.3, b.as_ref(), &diag, Par::Seq)?;
-        let f_4t = LowRankWoodbury::factor_low_rank_plus_diag_with_par(
-            1.3,
-            b.as_ref(),
-            &diag,
-            Par::Threads(4),
-        )?;
-        check(
-            f_seq.log_det().to_bits() == f_4t.log_det().to_bits(),
-            "Form A 1T vs 4T log_det",
-        )?;
-        let s_seq = f_seq.solve(&rhs)?;
-        let s_4t = f_4t.solve(&rhs)?;
-        for (a, b_v) in s_seq.as_slice().iter().zip(s_4t.as_slice()) {
-            check(a.to_bits() == b_v.to_bits(), "Form A 1T vs 4T solve")?;
-        }
+        for &kappa in kappas {
+            let diag: Vec<f64> = (0..n)
+                .map(|i| kappa.powf((i as f64) / ((n - 1) as f64)))
+                .collect();
+            let b = rng.mat(r, n, scale);
+            let u = rng.mat(n, r, scale);
+            let m = rng.spd(r, 1.0, 0.4)?;
 
-        let g_seq =
-            LowRankWoodbury::factor_general_with_par(&diag, u.as_ref(), m.as_ref(), Par::Seq)?;
-        let g_4t = LowRankWoodbury::factor_general_with_par(
-            &diag,
-            u.as_ref(),
-            m.as_ref(),
-            Par::Threads(4),
-        )?;
-        check(
-            g_seq.log_det().to_bits() == g_4t.log_det().to_bits(),
-            "Form B 1T vs 4T log_det",
-        )?;
-        let m_seq = g_seq.solve_mat(rhs_mat.as_ref())?;
-        let m_4t = g_4t.solve_mat(rhs_mat.as_ref())?;
-        for j in 0..5 {
-            for i in 0..n {
+            let f_seq = LowRankWoodbury::factor_low_rank_plus_diag_with_par(
+                1.3,
+                b.as_ref(),
+                &diag,
+                Par::Seq,
+            )?;
+            let f_4t = LowRankWoodbury::factor_low_rank_plus_diag_with_par(
+                1.3,
+                b.as_ref(),
+                &diag,
+                Par::Threads(4),
+            )?;
+            check(
+                f_seq.log_det().to_bits() == f_4t.log_det().to_bits(),
+                format!("Form A 1T vs 4T log_det (N={n}, r={r}, kappa={kappa})"),
+            )?;
+            let s_seq = f_seq.solve(&rhs)?;
+            let s_4t = f_4t.solve(&rhs)?;
+            for (a, b_v) in s_seq.as_slice().iter().zip(s_4t.as_slice()) {
                 check(
-                    m_seq[(i, j)].to_bits() == m_4t[(i, j)].to_bits(),
-                    "Form B 1T vs 4T solve_mat",
+                    a.to_bits() == b_v.to_bits(),
+                    format!("Form A 1T vs 4T solve (N={n}, r={r}, kappa={kappa})"),
                 )?;
+            }
+
+            let g_seq =
+                LowRankWoodbury::factor_general_with_par(&diag, u.as_ref(), m.as_ref(), Par::Seq)?;
+            let g_4t = LowRankWoodbury::factor_general_with_par(
+                &diag,
+                u.as_ref(),
+                m.as_ref(),
+                Par::Threads(4),
+            )?;
+            check(
+                g_seq.log_det().to_bits() == g_4t.log_det().to_bits(),
+                format!("Form B 1T vs 4T log_det (N={n}, r={r}, kappa={kappa})"),
+            )?;
+            let m_seq = g_seq.solve_mat(rhs_mat.as_ref())?;
+            let m_4t = g_seq.solve_mat(rhs_mat.as_ref())?;
+            let m_4t_actual = g_4t.solve_mat(rhs_mat.as_ref())?;
+            check(
+                m_seq == m_4t,
+                "solve_mat deterministic across repeated calls",
+            )?;
+            for j in 0..5 {
+                for i in 0..n {
+                    check(
+                        m_seq[(i, j)].to_bits() == m_4t_actual[(i, j)].to_bits(),
+                        format!("Form B 1T vs 4T solve_mat (N={n}, r={r}, kappa={kappa})"),
+                    )?;
+                }
             }
         }
     }
     Ok(())
+}
+
+fn check_multi_rhs_tails_and_overflow_fallbacks() -> Result<()> {
+    let mut rng = Rng(0x51a1_2026);
+
+    // 1. Odd / neighboring N, r, and ncols exercising every 8-row W panel tail, 128-row L1d block
+    //    boundary, 64-depth FUSED_OUT_KC split (`r = 65 > 64`), and `6/4/2/1` RHS strip tails.
+    for &(n, r) in &[
+        (19_usize, 1_usize),
+        (127, 5),
+        (129, 7),
+        (257, 31),
+        (257, 33),
+        (259, 65),
+    ] {
+        let diag: Vec<f64> = (0..n).map(|i| 0.8 + 0.03 * (i % 29) as f64).collect();
+        let scale = 1.0 / (n as f64).sqrt();
+        let u = rng.mat(n, r, scale);
+        let m = rng.spd(r, 0.9, 0.35)?;
+        let wb = LowRankWoodbury::factor_general(&diag, u.as_ref(), m.as_ref())?;
+        let mut ws = Workspace::with_capacity_bytes(wb.solve_mat_workspace_bytes(19)?)?;
+
+        for &ncols in &[1_usize, 2, 3, 4, 5, 6, 7, 11, 16, 17, 19] {
+            let rhs = rng.mat(n, ncols, 1.0);
+            let mut out = Mat::from_fn(n, ncols, |_, _| f64::NAN);
+            wb.solve_mat_into(rhs.as_ref(), out.as_mut(), &mut ws)?;
+
+            // Cross-check against independent per-column single-RHS solves and row-major layout.
+            for j in 0..ncols {
+                let col_rhs: Vec<f64> = (0..n).map(|i| rhs[(i, j)]).collect();
+                let want = wb.solve(&col_rhs)?;
+                let got: Vec<f64> = (0..n).map(|i| out[(i, j)]).collect();
+                check(
+                    rel_vec_err(&got, want.as_slice())? <= 1e-13,
+                    format!("multi-RHS tail mismatch (N={n}, r={r}, ncols={ncols}, col={j})"),
+                )?;
+            }
+
+            let rhs_rm = rhs.to_row_major();
+            let mut out_rm = Mat::from_fn_row_major(n, ncols, |_, _| f64::NAN);
+            wb.solve_mat_into(rhs_rm.as_ref(), out_rm.as_mut(), &mut ws)?;
+            check(
+                rel_mat_err(out.as_ref(), out_rm.as_ref())? <= 1e-14,
+                format!(
+                    "col-major vs row-major solve_mat_into mismatch (N={n}, r={r}, ncols={ncols})"
+                ),
+            )?;
+        }
+    }
+
+    // 2. Huge finite `|rhs| >= 2^300` (~1e105) seamlessly falls back from the fast window while
+    //    genuine `f64::MAX` overflow fails closed with `Error::NumericalInstability`.
+    let n = 140;
+    let r = 9;
+    let diag: Vec<f64> = (0..n).map(|i| 0.5 + 0.02 * (i % 17) as f64).collect();
+    let b = rng.mat(r, n, 0.08);
+    let wb = LowRankWoodbury::factor_low_rank_plus_diag(1.2, b.as_ref(), &diag)?;
+
+    let rhs_huge = Mat::from_fn(n, 5, |i, j| ((i * 3 + j + 1) as f64).sin() * 1e105);
+    let got_huge = wb.solve_mat(rhs_huge.as_ref())?;
+    for j in 0..5 {
+        let col_rhs: Vec<f64> = (0..n).map(|i| rhs_huge[(i, j)]).collect();
+        let want = wb.solve(&col_rhs)?;
+        let got: Vec<f64> = (0..n).map(|i| got_huge[(i, j)]).collect();
+        check(
+            rel_vec_err(&got, want.as_slice())? <= 1e-13,
+            "huge finite |rhs| >= 2^300 fallback mismatch",
+        )?;
+    }
+
+    let rhs_ovf = Mat::from_fn(n, 3, |_, _| 1e308);
+    let mut out_ovf = Mat::zeros(n, 3);
+    let mut ws_ovf = Workspace::with_capacity_bytes(wb.solve_mat_workspace_bytes(3)?)?;
+    check(
+        matches!(
+            wb.solve_mat_into(rhs_ovf.as_ref(), out_ovf.as_mut(), &mut ws_ovf),
+            Err(Error::NumericalInstability { .. })
+        ),
+        "expected NumericalInstability on genuine solve_mat_into overflow",
+    )?;
+
+    // 3. Trailing-block NaN in `rhs` (`row >= 128`, after panel `0..128` has already accumulated
+    //    into `t_buf`) reports the exact canonical column-major index, leaves `out` 100%
+    //    untouched, and `solve_mat_workspace_bytes(usize::MAX)` fails closed with
+    //    `AllocationFailed`.
+    let mut rhs_late_nan = rng.mat(n, 8, 1.0);
+    rhs_late_nan[(135, 6)] = f64::NAN;
+    let mut out_guard = Mat::from_fn(n, 8, |i, j| (i * 100 + j + 7) as f64);
+    let out_before = out_guard.clone();
+    let mut ws_guard = Workspace::with_capacity_bytes(wb.solve_mat_workspace_bytes(8)?)?;
+    check(
+        matches!(
+            wb.solve_mat_into(rhs_late_nan.as_ref(), out_guard.as_mut(), &mut ws_guard),
+            Err(Error::NonFiniteInput { name, index }) if name == "rhs" && index == 6 * n + 135
+        ),
+        "expected NonFiniteInput with exact canonical index on trailing-panel NaN",
+    )?;
+    check(
+        out_guard == out_before,
+        "out mutated on trailing-panel NonFiniteInput",
+    )?;
+    check(
+        matches!(
+            wb.solve_mat_workspace_bytes(usize::MAX),
+            Err(Error::AllocationFailed { .. })
+        ),
+        "expected AllocationFailed on overflowing solve_mat_workspace_bytes",
+    )?;
+
+    // 4. `NonFiniteInput` on `u` takes precedence over `NotPositiveDefinite` on `m` in
+    //    `factor_general`.
+    let mut u_nan = rng.mat(12, 3, 0.2);
+    u_nan[(9, 2)] = f64::NEG_INFINITY;
+    let m_indef = Mat::from_row_major_slice(&[1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 1.0], 3, 3)?;
+    check(
+        matches!(
+            LowRankWoodbury::factor_general(&[1.5; 12], u_nan.as_ref(), m_indef.as_ref()),
+            Err(Error::NonFiniteInput { name, .. }) if name == "u"
+        ),
+        "expected NonFiniteInput on u before NotPositiveDefinite on m",
+    )
 }
 
 fn check_permuted_extreme_scale_stabilized_qr() -> Result<()> {
@@ -918,5 +1132,6 @@ fn woodbury_comprehensive_and_zero_alloc_suite() -> Result<()> {
     check_matrix_determinant_lemma_non_unit_det_m()?;
     check_exactness_grid_vs_dense_cholesky()?;
     check_parallel_determinism()?;
+    check_multi_rhs_tails_and_overflow_fallbacks()?;
     check_permuted_extreme_scale_stabilized_qr()
 }
