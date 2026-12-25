@@ -17,25 +17,58 @@
 //!   matrix. A missing or nonpositive diagonal entry yields [`Error::NotPositiveDefinite`].
 
 mod selinv;
+mod simplicial;
 mod solve_mat;
 mod supernodal;
 mod symbolic;
 
 pub use selinv::{SparseSelInv, sparse_spd_trace_ainv_b, sparse_spd_trace_ainv_b_with_workspace};
-use symbolic::SymbolicInner;
 pub use symbolic::SymbolicSparseCholesky;
+use symbolic::lower_offset;
 
 use crate::csc::{CscMat, CscView};
 use crate::equilibration::{
     SCALE_EXP_THRESHOLD, checked_scale, checked_solution, common_shift, needs_scaling,
 };
-use crate::{filled_vec, neumaier_add, reserve_len, validate_finite_slice};
+use crate::{filled_vec, reserve_len, validate_finite_slice};
 use linearspan_blas::blas1::with_fma;
-use linearspan_core::minor::{CertifiedColumn, PivotProbe};
+use linearspan_core::minor::PivotProbe;
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result, Workspace};
 
-/// Reusable up-looking simplicial sparse Cholesky factorization $P D A D P^\top = L L^\top$.
+/// Maximum retained thread-local [`Workspace`] bytes for owned [`SparseCholesky::factor`] and
+/// [`SparseCholesky::solve`] calls (`32 MiB`, keeping owned 2D and 3D grid factorizations free of
+/// repeated kernel minor page faults while capping resident memory).
+const MAX_OWNED_CHOL_WS_BYTES: usize = 32 * 1024 * 1024;
+
+fn with_owned_chol_workspace<R>(f: impl FnOnce(&mut Workspace) -> Result<R>) -> Result<R> {
+    std::thread_local! {
+        static CACHE: core::cell::RefCell<Workspace> =
+            const { core::cell::RefCell::new(Workspace::new()) };
+    }
+    struct Reset<'a>(&'a mut Workspace);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            if self.0.capacity_bytes() > MAX_OWNED_CHOL_WS_BYTES {
+                *self.0 = Workspace::new();
+            } else {
+                self.0.reset();
+            }
+        }
+    }
+    CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            guard.reset();
+            let clean = Reset(&mut guard);
+            f(clean.0)
+        } else {
+            let mut ws = Workspace::new();
+            f(&mut ws)
+        }
+    })
+}
+
+/// Reusable sparse Cholesky factorization $P D A D P^\top = L L^\top$.
 ///
 /// Here $D$ is a diagonal power-of-two equilibration (identity for ordinary scales).
 /// Each column of $L$ stores its positive diagonal first, followed by entries
@@ -55,15 +88,6 @@ pub struct SparseCholesky {
     pub(crate) log_det: f64,
     pub(crate) valid: bool,
     probes_buf: Vec<PivotProbe>,
-    certified_buf: Vec<(usize, CertifiedColumn)>,
-}
-
-// Accumulate the pivot and growth probe together while each solved edge
-// is live. The update order matches the topological reach.
-struct PivotRow<'a> {
-    diagonal: f64,
-    probe: PivotProbe,
-    previous: &'a [PivotProbe],
 }
 
 // In a panel, the first W-k entries of column k form the triangular diagonal block.
@@ -71,7 +95,7 @@ struct PivotRow<'a> {
 // keeping the block's unknowns in registers and leaving the CSC values in place.
 pub(crate) struct Panel<'a, const W: usize> {
     pub(crate) cols: [&'a [f64]; W],
-    pub(crate) rows: &'a [usize],
+    pub(crate) rows: &'a [u32],
 }
 
 #[inline(always)]
@@ -102,11 +126,11 @@ impl<const W: usize> Panel<'_, W> {
             let (values, last_values) = self.cols[0][1..].as_chunks::<4>();
             for (indices, vals) in rows.iter().zip(values) {
                 for i in 0..4 {
-                    apply(indices[i], [vals[i]; W]);
+                    apply(indices[i] as usize, [vals[i]; W]);
                 }
             }
             for (&row, &value) in last_rows.iter().zip(last_values) {
-                apply(row, [value; W]);
+                apply(row as usize, [value; W]);
             }
         } else {
             let tails = self.tails();
@@ -114,12 +138,18 @@ impl<const W: usize> Panel<'_, W> {
             for (chunk_idx, indices) in row_chunks.iter().enumerate() {
                 let base = chunk_idx * 4;
                 for u in 0..4 {
-                    apply(indices[u], std::array::from_fn(|k| tails[k][base + u]));
+                    apply(
+                        indices[u] as usize,
+                        std::array::from_fn(|k| tails[k][base + u]),
+                    );
                 }
             }
             let rem_base = row_chunks.len() * 4;
             for (u, &row) in rem_rows.iter().enumerate() {
-                apply(row, std::array::from_fn(|k| tails[k][rem_base + u]));
+                apply(
+                    row as usize,
+                    std::array::from_fn(|k| tails[k][rem_base + u]),
+                );
             }
         }
     }
@@ -142,11 +172,10 @@ impl<const W: usize> Panel<'_, W> {
         }
         // Sorted distinct endpoints prove a contiguous destination. The
         // vectorizable loop keeps the original update order within each row.
-        if W >= 2
-            && self.rows.len() >= 8
-            && self.rows[self.rows.len() - 1] - self.rows[0] + 1 == self.rows.len()
-        {
-            let dest = &mut x[self.rows[0]..self.rows[0] + self.rows.len()];
+        let n_rows = self.rows.len();
+        if W >= 2 && n_rows >= 8 && (self.rows[n_rows - 1] - self.rows[0]) as usize + 1 == n_rows {
+            let r0 = self.rows[0] as usize;
+            let dest = &mut x[r0..r0 + n_rows];
             let tails = self.tails();
             for (i, dst) in dest.iter_mut().enumerate() {
                 let mut acc = *dst;
@@ -228,14 +257,14 @@ impl SparseCholesky {
     }
 
     #[inline(always)]
-    pub(crate) fn rows(&self, j: usize, end: usize) -> &[usize] {
+    pub(crate) fn rows(&self, j: usize, end: usize) -> &[u32] {
         let sym = &*self.symbolic.inner;
         let start = sym.row_starts[j];
         &sym.l_row_idx[start..start + (end - sym.l_col_ptr[j])]
     }
 
     #[inline(always)]
-    pub(crate) fn col_rows(&self, j: usize) -> &[usize] {
+    pub(crate) fn col_rows(&self, j: usize) -> &[u32] {
         let sym = &*self.symbolic.inner;
         let start = sym.row_starts[j];
         let len = sym.l_col_ptr[j + 1] - sym.l_col_ptr[j];
@@ -293,19 +322,17 @@ impl SparseCholesky {
             });
         }
 
-        // Fast upfront O(n) positive-diagonal gate before running AMD ordering.
+        // Fast upfront O(n) positive-diagonal & binary-exponent gate before running AMD ordering.
         let col_ptr = a.col_ptr();
         let row_idx = a.row_idx();
         let values = a.values();
+        let mut extreme = false;
         for col in 0..n {
-            let rows = &row_idx[col_ptr[col]..col_ptr[col + 1]];
-            let off = if rows.first() == Some(&col) {
-                0
-            } else {
-                rows.partition_point(|&r| r < col)
-            };
+            let start = col_ptr[col];
+            let rows = &row_idx[start..col_ptr[col + 1]];
+            let off = lower_offset(rows, col);
             let diag = if rows.get(off) == Some(&col) {
-                values[col_ptr[col] + off]
+                values[start + off]
             } else {
                 0.0
             };
@@ -315,11 +342,11 @@ impl SparseCholesky {
                     pivot_value: diag,
                 });
             }
+            extreme |= pow2_exponent(diag).abs() > SCALE_EXP_THRESHOLD;
         }
 
         let sym = SymbolicSparseCholesky::analyze(a)?;
-        let mut ws = Workspace::new();
-        Self::factor_with_symbolic_inner(&sym, a, &mut ws, true)
+        with_owned_chol_workspace(|ws| Self::factor_with_symbolic_inner(&sym, a, ws, Some(extreme)))
     }
 
     /// Factorize a symmetric positive definite [`CscView`] reusing a precomputed
@@ -343,14 +370,14 @@ impl SparseCholesky {
         a: CscView<'_, f64>,
         ws: &mut Workspace,
     ) -> Result<Self> {
-        Self::factor_with_symbolic_inner(symbolic, a, ws, false)
+        Self::factor_with_symbolic_inner(symbolic, a, ws, None)
     }
 
     fn factor_with_symbolic_inner(
         symbolic: &SymbolicSparseCholesky,
         a: CscView<'_, f64>,
         ws: &mut Workspace,
-        pattern_prechecked: bool,
+        prechecked_extreme: Option<bool>,
     ) -> Result<Self> {
         let n = symbolic.len();
         if a.nrows() != n {
@@ -367,18 +394,21 @@ impl SparseCholesky {
                 actual: a.ncols(),
             });
         }
+        let mut scale_exps = Vec::new();
+        reserve_len(&mut scale_exps, n)?;
+        let mut probes_buf = Vec::new();
+        reserve_len(&mut probes_buf, n)?;
         let mut chol = Self {
             symbolic: symbolic.clone(),
             l_values: filled_vec(symbolic.nnz_l(), 0.0)?,
             fused: false,
             scaled: false,
-            scale_exps: filled_vec(n, 0_i32)?,
+            scale_exps,
             log_det: 0.0,
             valid: false,
-            probes_buf: filled_vec(n, PivotProbe::default())?,
-            certified_buf: Vec::new(),
+            probes_buf,
         };
-        chol.refactor_into_inner(a, ws, pattern_prechecked)?;
+        chol.refactor_into_inner(a, ws, prechecked_extreme)?;
         Ok(chol)
     }
 
@@ -420,14 +450,14 @@ impl SparseCholesky {
     /// - [`Error::AllocationFailed`] if `ws` must grow and allocation fails, or
     /// - [`Error::NumericalInstability`] if scaling or arithmetic overflows/underflows.
     pub fn refactor_into(&mut self, a: CscView<'_, f64>, ws: &mut Workspace) -> Result<()> {
-        self.refactor_into_inner(a, ws, false)
+        self.refactor_into_inner(a, ws, None)
     }
 
     fn refactor_into_inner(
         &mut self,
         a: CscView<'_, f64>,
         ws: &mut Workspace,
-        pattern_prechecked: bool,
+        prechecked_extreme: Option<bool>,
     ) -> Result<()> {
         let n = self.symbolic.inner.n;
         if a.nrows() != n {
@@ -450,30 +480,31 @@ impl SparseCholesky {
         let values = a.values();
 
         // Phase 1: Validate lower-triangle (`row >= col`) pattern match and positive diagonals
-        // before mutating `self` or `ws`.
-        let mut extreme = false;
-        {
+        // before mutating `self` or `ws` (already verified when called directly from `factor_view`).
+        let extreme = if let Some(ext) = prechecked_extreme {
+            ext
+        } else {
+            let mut ext = false;
             let sym = &*self.symbolic.inner;
             for col in 0..n {
                 let start = col_ptr[col];
                 let end = col_ptr[col + 1];
                 let rows = &row_idx[start..end];
-                let off = if rows.first() == Some(&col) {
-                    0
-                } else {
-                    rows.partition_point(|&r| r < col)
-                };
+                let off = lower_offset(rows, col);
                 let got_lower = &rows[off..];
-                if !pattern_prechecked {
-                    let exp_lower =
-                        &sym.lower_row_idx[sym.lower_col_ptr[col]..sym.lower_col_ptr[col + 1]];
-                    if got_lower != exp_lower {
-                        return Err(Error::InvalidInput {
-                            detail: format!(
-                                "SparseCholesky refactor_into lower-triangle sparsity pattern mismatch at column {col}"
-                            ),
-                        });
-                    }
+                let exp_lower =
+                    &sym.lower_row_idx[sym.lower_col_ptr[col]..sym.lower_col_ptr[col + 1]];
+                if got_lower.len() != exp_lower.len()
+                    || !got_lower
+                        .iter()
+                        .zip(exp_lower)
+                        .all(|(&g, &e)| g == e as usize)
+                {
+                    return Err(Error::InvalidInput {
+                        detail: format!(
+                            "SparseCholesky refactor_into lower-triangle sparsity pattern mismatch at column {col}"
+                        ),
+                    });
                 }
                 let diag = if got_lower.first() == Some(&col) {
                     values[start + off]
@@ -486,9 +517,10 @@ impl SparseCholesky {
                         pivot_value: diag,
                     });
                 }
-                extreme |= pow2_exponent(diag).abs() > SCALE_EXP_THRESHOLD;
+                ext |= pow2_exponent(diag).abs() > SCALE_EXP_THRESHOLD;
             }
-        }
+            ext
+        };
 
         let lower_nnz = self.symbolic.inner.lower_row_idx.len();
         let req = self.symbolic.factor_workspace_bytes()?;
@@ -520,67 +552,23 @@ impl SparseCholesky {
             let (desc_meta, frame) = frame.try_alloc::<u32>(n_super.saturating_mul(3))?;
             let (temp_exps, blas_frame) = frame.try_alloc::<u32>(n)?;
 
-            // Phase 2 (supernodal): Compute optional binary equilibration and stage scaled entries
-            // into `c_values` and `orig_diag` before mutating `self`.
-            {
-                let sym = &*self.symbolic.inner;
-                if extreme {
-                    for (col, slot) in temp_exps.iter_mut().enumerate() {
-                        let start = col_ptr[col];
-                        let rows = &row_idx[start..col_ptr[col + 1]];
-                        let off = if rows.first() == Some(&col) {
-                            0
-                        } else {
-                            rows.partition_point(|&r| r < col)
-                        };
-                        let d = values[start + off];
-                        *slot = (-pow2_exponent(d).div_euclid(2)) as u32;
-                    }
-                }
-                for orig_col in 0..n {
-                    let start = col_ptr[orig_col];
-                    let end = col_ptr[orig_col + 1];
-                    let rows = &row_idx[start..end];
-                    let off = if rows.first() == Some(&orig_col) {
-                        0
-                    } else {
-                        rows.partition_point(|&r| r < orig_col)
-                    };
-                    let vals = &values[start + off..end];
-                    let sym_base = sym.lower_col_ptr[orig_col];
-                    let lower_rows = &sym.lower_row_idx[sym_base..sym.lower_col_ptr[orig_col + 1]];
-                    let e_col = if extreme {
-                        temp_exps[orig_col] as i32
-                    } else {
-                        0
-                    };
-                    let pcol = sym.inv_perm[orig_col];
-                    for (idx, (&orig_row, &val)) in lower_rows.iter().zip(vals).enumerate() {
-                        let scaled_val = if extreme {
-                            checked_scale(val, (temp_exps[orig_row] as i32) + e_col)?
-                        } else {
-                            val
-                        };
-                        c_values[sym.c_map[sym_base + idx]] = scaled_val;
-                        if orig_row == orig_col {
-                            orig_diag[pcol] = scaled_val;
-                        }
-                    }
-                }
-            }
+            Self::stage_permuted_c_values(
+                &self.symbolic.inner,
+                col_ptr,
+                values,
+                extreme,
+                temp_exps,
+                c_values,
+                orig_diag,
+            )?;
 
-            // Phase 3 (supernodal): Commit scaling state and execute left-looking BLAS-3 supernodal
-            // Cholesky with L2/L3-hot `front_buf`, compact multifrontal `l21_buf` stack, and
-            // immediate per-supernode exact-CSC extraction into `self.l_values`.
             self.valid = false;
             self.fused = false;
             self.scaled = extreme;
             if extreme {
-                for (dst, &src) in self.scale_exps.iter_mut().zip(temp_exps.iter()) {
-                    *dst = src as i32;
-                }
+                self.scale_exps.clear();
+                self.scale_exps.extend(temp_exps.iter().map(|&e| e as i32));
             }
-            self.certified_buf.clear();
 
             let sym_arc = self.symbolic.inner.clone();
             let Some(ref sn) = sym_arc.supernodal else {
@@ -628,91 +616,45 @@ impl SparseCholesky {
         }
 
         let (c_values, frame) = frame.try_alloc::<f64>(lower_nnz)?;
-        let (x, frame) = frame.try_alloc_zeroed::<f64>(n)?;
-        let (col_write, frame) = frame.try_alloc::<usize>(n)?;
+        let (orig_diag, frame) = frame.try_alloc::<f64>(n)?;
+        let (work_flat, frame) = frame.try_alloc_zeroed::<f64>(4 * n)?;
+        let (meta, frame) = frame.try_alloc::<u32>(3 * n)?;
         let (temp_exps, _) = frame.try_alloc::<u32>(n)?;
 
-        // Phase 2: Compute optional binary diagonal equilibration and scatter scaled lower-triangle
-        // entries into `c_values` before mutating `self`.
-        {
-            let sym = &*self.symbolic.inner;
-            if extreme {
-                for (col, slot) in temp_exps.iter_mut().enumerate() {
-                    let start = col_ptr[col];
-                    let rows = &row_idx[start..col_ptr[col + 1]];
-                    let off = if rows.first() == Some(&col) {
-                        0
-                    } else {
-                        rows.partition_point(|&r| r < col)
-                    };
-                    let d = values[start + off];
-                    *slot = (-pow2_exponent(d).div_euclid(2)) as u32;
-                }
-            }
+        Self::stage_permuted_c_values(
+            &self.symbolic.inner,
+            col_ptr,
+            values,
+            extreme,
+            temp_exps,
+            c_values,
+            orig_diag,
+        )?;
 
-            for orig_col in 0..n {
-                let start = col_ptr[orig_col];
-                let end = col_ptr[orig_col + 1];
-                let rows = &row_idx[start..end];
-                let off = if rows.first() == Some(&orig_col) {
-                    0
-                } else {
-                    rows.partition_point(|&r| r < orig_col)
-                };
-                let vals = &values[start + off..end];
-                let sym_base = sym.lower_col_ptr[orig_col];
-                let lower_rows = &sym.lower_row_idx[sym_base..sym.lower_col_ptr[orig_col + 1]];
-                let e_col = if extreme {
-                    temp_exps[orig_col] as i32
-                } else {
-                    0
-                };
-                for (idx, (&orig_row, &val)) in lower_rows.iter().zip(vals).enumerate() {
-                    let scaled_val = if extreme {
-                        checked_scale(val, (temp_exps[orig_row] as i32) + e_col)?
-                    } else {
-                        val
-                    };
-                    c_values[sym.c_map[sym_base + idx]] = scaled_val;
-                }
-            }
-        }
-
-        // Phase 3: Commit scaling state and execute up-looking numeric Cholesky in place.
         self.valid = false;
         self.fused = false;
         self.scaled = extreme;
         if extreme {
-            for (dst, &src) in self.scale_exps.iter_mut().zip(temp_exps.iter()) {
-                *dst = src as i32;
-            }
+            self.scale_exps.clear();
+            self.scale_exps.extend(temp_exps.iter().map(|&e| e as i32));
         }
-        self.probes_buf.fill(PivotProbe::default());
-        self.certified_buf.clear();
 
         let mut probes = std::mem::take(&mut self.probes_buf);
-        let mut certified = std::mem::take(&mut self.certified_buf);
         let sym_arc = self.symbolic.inner.clone();
 
-        let result = with_fma(
-            #[inline(always)]
-            || {
-                Self::factor_numeric_kernel(
-                    &sym_arc,
-                    &mut self.l_values,
-                    &mut self.fused,
-                    self.scaled,
-                    &self.scale_exps,
-                    &mut probes,
-                    &mut certified,
-                    c_values,
-                    x,
-                    col_write,
-                )
-            },
+        let result = simplicial::factor_simplicial(
+            &sym_arc,
+            &mut self.l_values,
+            &mut self.fused,
+            self.scaled,
+            &self.scale_exps,
+            &mut probes,
+            c_values,
+            orig_diag,
+            work_flat,
+            meta,
         );
         self.probes_buf = probes;
-        self.certified_buf = certified;
         match result {
             Ok(log_det) => {
                 self.log_det = log_det;
@@ -727,246 +669,57 @@ impl SparseCholesky {
     }
 
     #[inline(always)]
-    fn eliminate_slice<const W: usize, const FUSED: bool>(
-        sym: &SymbolicInner,
-        l_values: &mut [f64],
-        j: usize,
-        k: usize,
-        col_write: &mut [usize],
-        x: &mut [f64],
-        row: &mut PivotRow<'_>,
+    fn stage_permuted_c_values(
+        sym: &symbolic::SymbolicInner,
+        col_ptr: &[usize],
+        values: &[f64],
+        extreme: bool,
+        temp_exps: &mut [u32],
+        c_values: &mut [f64],
+        orig_diag: &mut [f64],
     ) -> Result<()> {
-        let cols = &mut col_write[j..j + W];
-        let end = cols[0];
-        let r_start = sym.row_starts[j];
-        let rows = &sym.l_row_idx[r_start + W..r_start + (end - sym.l_col_ptr[j])];
-        let mut panel_cols = [&[][..]; W];
-        for (idx, &start) in sym.l_col_ptr[j..j + W].iter().enumerate() {
-            panel_cols[idx] = &l_values[start..start + (W - idx) + rows.len()];
-        }
-        let solved = (Panel {
-            cols: panel_cols,
-            rows,
-        })
-        .forward::<FUSED>(x, j)?;
-        let previous = &row.previous[j..j + W];
-        x[j..j + W].fill(0.0);
-        for (offset, l_kj) in solved.into_iter().enumerate() {
-            let col = j + offset;
-            if !l_kj.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "non-finite off-diagonal Cholesky factor entry at ({k}, {col})"
-                    ),
-                });
+        let n = sym.n;
+        if !extreme {
+            // Fast O(n + lower_nnz) value scatter: validated sorted columns store their `lower_len`
+            // lower-triangle entries (`row >= orig_col`, starting with the diagonal) as a suffix!
+            for orig_col in 0..n {
+                let sym_base = sym.lower_col_ptr[orig_col];
+                let sym_end = sym.lower_col_ptr[orig_col + 1];
+                let lower_len = sym_end - sym_base;
+                let end = col_ptr[orig_col + 1];
+                let vals = &values[end - lower_len..end];
+                orig_diag[sym.inv_perm[orig_col]] = vals[0];
+                for (&dst, &val) in sym.c_map[sym_base..sym_end].iter().zip(vals) {
+                    c_values[dst as usize] = val;
+                }
             }
-            row.diagonal = (-l_kj).mul_add(l_kj, row.diagonal);
-            l_values[cols[offset]] = l_kj;
-            cols[offset] += 1;
-            row.probe.add(l_kj, previous[offset]);
+            return Ok(());
+        }
+
+        for (col, slot) in temp_exps.iter_mut().enumerate() {
+            let lower_len = sym.lower_col_ptr[col + 1] - sym.lower_col_ptr[col];
+            let d = values[col_ptr[col + 1] - lower_len];
+            *slot = (-pow2_exponent(d).div_euclid(2)) as u32;
+        }
+        for orig_col in 0..n {
+            let sym_base = sym.lower_col_ptr[orig_col];
+            let sym_end = sym.lower_col_ptr[orig_col + 1];
+            let lower_len = sym_end - sym_base;
+            let end = col_ptr[orig_col + 1];
+            let vals = &values[end - lower_len..end];
+            let lower_rows = &sym.lower_row_idx[sym_base..sym_end];
+            let e_col = temp_exps[orig_col] as i32;
+            let pcol = sym.inv_perm[orig_col];
+            for (idx, (&orig_row_u32, &val)) in lower_rows.iter().zip(vals).enumerate() {
+                let orig_row = orig_row_u32 as usize;
+                let scaled_val = checked_scale(val, (temp_exps[orig_row] as i32) + e_col)?;
+                c_values[sym.c_map[sym_base + idx] as usize] = scaled_val;
+                if orig_row == orig_col {
+                    orig_diag[pcol] = scaled_val;
+                }
+            }
         }
         Ok(())
-    }
-
-    // Keep mul_add on the diagonal updates and certified retries even
-    // when the runtime dispatch selects the scalar implementation.
-    #[inline(always)]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "inlined numeric kernel borrows disjoint factor and workspace buffers directly inside run_fma"
-    )]
-    fn factor_numeric_kernel(
-        sym: &SymbolicInner,
-        l_values: &mut [f64],
-        fused: &mut bool,
-        scaled: bool,
-        scale_exps: &[i32],
-        probes: &mut [PivotProbe],
-        certified: &mut Vec<(usize, CertifiedColumn)>,
-        c_values: &[f64],
-        x: &mut [f64],
-        col_write: &mut [usize],
-    ) -> Result<f64> {
-        let n = sym.n;
-        col_write.copy_from_slice(&sym.l_col_ptr[..n]);
-
-        let mut sum_ln_diag = 0.0_f64;
-        let mut comp_ln_diag = 0.0_f64;
-
-        // Permutation scatters C into unsorted columns. Only the cold
-        // verification path needs random access to these original entries.
-        let get = |i: usize, j: usize| {
-            (sym.c_col_ptr[i]..sym.c_col_ptr[i + 1])
-                .find(|&pos| sym.c_row_idx[pos] == j)
-                .map_or(0.0, |pos| c_values[pos])
-        };
-
-        let relative_roundoff = n.max(4) as f64 * f64::EPSILON;
-        let mut k = 0_usize;
-        while k < n {
-            let mut d = 0.0_f64;
-            for pos in sym.c_col_ptr[k]..sym.c_col_ptr[k + 1] {
-                let i = sym.c_row_idx[pos];
-                let val = c_values[pos];
-                if i == k {
-                    d = val;
-                } else {
-                    x[i] = val;
-                }
-            }
-
-            // Up-looking sparse triangular solve `L_{0..k, 0..k} l_k = C_{0..k, k}` over the
-            // precomputed topological panel schedule `row_panels[row_panel_ptr[k]..row_panel_ptr[k+1]]`.
-            let diagonal_k = d;
-            let roundoff = relative_roundoff * diagonal_k;
-            let mut row = PivotRow {
-                diagonal: d,
-                probe: PivotProbe::default(),
-                previous: probes,
-            };
-            let tokens = &sym.row_panels[sym.row_panel_ptr[k]..sym.row_panel_ptr[k + 1]];
-            if !*fused {
-                for &tok in tokens {
-                    let j = tok >> 2;
-                    match tok & 3 {
-                        3 => Self::eliminate_slice::<4, false>(
-                            sym, l_values, j, k, col_write, x, &mut row,
-                        ),
-                        2 => Self::eliminate_slice::<3, false>(
-                            sym, l_values, j, k, col_write, x, &mut row,
-                        ),
-                        1 => Self::eliminate_slice::<2, false>(
-                            sym, l_values, j, k, col_write, x, &mut row,
-                        ),
-                        _ => Self::eliminate_slice::<1, false>(
-                            sym, l_values, j, k, col_write, x, &mut row,
-                        ),
-                    }?;
-                }
-            } else {
-                for &tok in tokens {
-                    let base_j = tok >> 2;
-                    let used = (tok & 3) + 1;
-                    for j in base_j..base_j + used {
-                        if !certified.is_empty()
-                            && let Ok(at) = certified.binary_search_by_key(&j, |&(col, _)| col)
-                        {
-                            let edge = certified[at].1.edge(k, get)?;
-                            let pos = col_write[j];
-                            let start_j = sym.l_col_ptr[j];
-                            let r_start = sym.row_starts[j];
-                            let len_j = pos - start_j;
-                            let rows_j = &sym.l_row_idx[r_start + 1..r_start + len_j];
-                            let vals_j = &l_values[start_j + 1..pos];
-                            for (&r, &v) in rows_j.iter().zip(vals_j) {
-                                x[r] = (-edge).mul_add(v, x[r]);
-                            }
-                            x[j] = 0.0;
-                            row.diagonal = (-edge).mul_add(edge, row.diagonal);
-                            l_values[pos] = edge;
-                            col_write[j] += 1;
-                            row.probe.add(edge, probes[j]);
-                        } else {
-                            Self::eliminate_slice::<1, true>(
-                                sym, l_values, j, k, col_write, x, &mut row,
-                            )?;
-                        }
-                    }
-                }
-            }
-
-            let d = row.diagonal;
-            let mut state = row.probe;
-            let mut l_kk = if d > 0.0 { d.sqrt() } else { 0.0 };
-            state.finish(diagonal_k, l_kk);
-            if !*fused && d <= roundoff {
-                *fused = true;
-                col_write.copy_from_slice(&sym.l_col_ptr[..n]);
-                x.fill(0.0);
-                sum_ln_diag = 0.0;
-                comp_ln_diag = 0.0;
-                k = 0;
-                continue;
-            }
-
-            if !d.is_finite() {
-                if d.is_sign_negative() {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: k,
-                        pivot_value: d,
-                    });
-                }
-                return Err(Error::NumericalInstability {
-                    detail: format!("Cholesky pivot overflowed or became NaN at step {k}"),
-                });
-            }
-            if state.suspect() {
-                let factor = |i: usize, j: usize| {
-                    let start = sym.l_col_ptr[j];
-                    let r_start = sym.row_starts[j];
-                    let rows = &sym.l_row_idx[r_start..r_start + (col_write[j] - start)];
-                    rows.binary_search(&i)
-                        .map_or(0.0, |pos| l_values[start + pos])
-                };
-                if let Some(col) = state.verify(k, l_kk, get, factor).map_err(|err| {
-                    if d < 0.0 && matches!(err, Error::NotPositiveDefinite { .. }) {
-                        let exp_orig = if scaled {
-                            scale_exps.get(sym.perm[k]).copied().unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        let unscaled = scale_by_pow2_exp(d, -2 * exp_orig);
-                        Error::NotPositiveDefinite {
-                            pivot_index: k,
-                            pivot_value: if unscaled.is_finite() && unscaled < 0.0 {
-                                unscaled
-                            } else {
-                                d
-                            },
-                        }
-                    } else {
-                        err
-                    }
-                })? {
-                    if !*fused {
-                        *fused = true;
-                    }
-                    l_kk = col.diagonal();
-                    if col_write[k] + 1 < sym.l_col_ptr[k + 1] {
-                        let len = certified.len() + 1;
-                        reserve_len(certified, len)?;
-                        certified.push((k, col));
-                    }
-                }
-            }
-            probes[k] = state;
-            neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
-
-            let k_start = col_write[k];
-            l_values[k_start] = l_kk;
-            col_write[k] = k_start + 1;
-            k += 1;
-        }
-
-        for (j, &written) in col_write.iter().enumerate() {
-            if written != sym.l_col_ptr[j + 1] {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "symbolic/numeric Cholesky column count mismatch at column {j}: expected {}, wrote {}",
-                        sym.l_col_ptr[j + 1] - sym.l_col_ptr[j],
-                        written - sym.l_col_ptr[j]
-                    ),
-                });
-            }
-        }
-
-        let scale_log_shift = if scaled {
-            let sum: f64 = scale_exps.iter().map(|&e| f64::from(e)).sum();
-            -2.0 * core::f64::consts::LN_2 * sum
-        } else {
-            0.0
-        };
-        Ok(2.0 * (sum_ln_diag + comp_ln_diag) + scale_log_shift)
     }
 
     /// Solve $A x = b$ using the precomputed sparse Cholesky factorization, returning $x$.
@@ -984,10 +737,11 @@ impl SparseCholesky {
                 actual: b.len(),
             });
         }
-        validate_finite_slice(b, "b")?;
-        let mut x = vec![0.0_f64; n];
-        let mut work = vec![0.0_f64; n];
-        self.solve_into(b, &mut x, &mut work)?;
+        let mut x = filled_vec(n, 0.0_f64)?;
+        with_owned_chol_workspace(|ws| {
+            let (work, _) = ws.try_alloc::<f64>(n)?;
+            self.solve_into(b, &mut x, work)
+        })?;
         Ok(x)
     }
 
@@ -1232,7 +986,7 @@ mod tests {
             .collect();
         let a = CscMat::from_triplets(20, 20, &lower).unwrap();
         let f = SparseCholesky::factor(&a).unwrap();
-        assert_eq!(f.symbolic.inner.l_row_idx, (0..20).collect::<Vec<_>>());
+        assert_eq!(f.symbolic.inner.l_row_idx, (0..20_u32).collect::<Vec<_>>());
         assert_eq!(f.nnz_l(), 210);
         let x = f.solve(&[21.0; 20]).unwrap();
         assert!(x.iter().all(|v| (v - 1.0).abs() < 1e-13));
@@ -1288,14 +1042,15 @@ mod tests {
         let mut l = [[0.0; 6]; 6];
         let mut nnz = 0;
         for (k, col_ptr) in chol.symbolic.col_ptr().windows(2).enumerate() {
-            let rows: Vec<_> = (k..6).filter(|&i| graph[k][i]).collect();
+            let rows: Vec<_> = (k..6).filter(|&i| graph[k][i]).map(|i| i as u32).collect();
             let col = col_ptr[0]..col_ptr[1];
             assert_eq!(chol.rows(k, col.end), rows);
             nnz += rows.len();
             for (&i, &v) in rows.iter().zip(&chol.l_values[col]) {
-                l[i][k] = v;
+                let iu = i as usize;
+                l[iu][k] = v;
                 for &j in &rows {
-                    graph[i][j] = true;
+                    graph[iu][j as usize] = true;
                 }
             }
         }

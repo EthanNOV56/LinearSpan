@@ -82,6 +82,93 @@ pub(crate) fn should_use_supernodal(nnz_l: usize, sum_col_sq: u128) -> bool {
         && sum_col_sq >= MIN_FLOPS_PER_NNZ.saturating_mul(nnz_l as u128)
 }
 
+/// Maximum retained thread-local symbolic scratch capacity (`8 MiB`).
+const MAX_SYM_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct SymbolicScratch {
+    lower_starts: Vec<usize>,
+    fund_bounds: Vec<usize>,
+    col_to_fund: Vec<u32>,
+    child_head: Vec<u32>,
+    child_next: Vec<u32>,
+    stamp: Vec<u32>,
+    stamp_tag: u32,
+}
+
+impl SymbolicScratch {
+    fn capacity_bytes(&self) -> usize {
+        (self.lower_starts.capacity() + self.fund_bounds.capacity()) * size_of::<usize>()
+            + (self.col_to_fund.capacity()
+                + self.child_head.capacity()
+                + self.child_next.capacity()
+                + self.stamp.capacity())
+                * size_of::<u32>()
+    }
+
+    #[inline]
+    fn next_stamp(&mut self) -> u32 {
+        if self.stamp_tag == u32::MAX {
+            self.stamp.fill(0);
+            self.stamp_tag = 1;
+        } else {
+            self.stamp_tag += 1;
+        }
+        self.stamp_tag
+    }
+}
+
+fn with_symbolic_scratch<R>(f: impl FnOnce(&mut SymbolicScratch) -> Result<R>) -> Result<R> {
+    std::thread_local! {
+        static CACHE: core::cell::RefCell<SymbolicScratch> =
+            core::cell::RefCell::new(SymbolicScratch::default());
+    }
+    struct Trim<'a>(&'a mut SymbolicScratch);
+    impl Drop for Trim<'_> {
+        fn drop(&mut self) {
+            if self.0.capacity_bytes() > MAX_SYM_SCRATCH_BYTES {
+                *self.0 = SymbolicScratch::default();
+            }
+        }
+    }
+    CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let clean = Trim(&mut guard);
+            f(clean.0)
+        } else {
+            let mut tmp = SymbolicScratch::default();
+            f(&mut tmp)
+        }
+    })
+}
+
+/// Fast index of the first entry `>= col` in a sorted CSC column row list.
+#[inline(always)]
+pub(crate) fn lower_offset(rows: &[usize], col: usize) -> usize {
+    if rows.len() <= 8 {
+        let mut off = 0;
+        while off < rows.len() && rows[off] < col {
+            off += 1;
+        }
+        off
+    } else {
+        rows.partition_point(|&r| r < col)
+    }
+}
+
+#[inline(always)]
+fn lower_offset_u32(rows: &[u32], col: u32) -> usize {
+    if rows.len() <= 8 {
+        let mut off = 0;
+        while off < rows.len() && rows[off] < col {
+            off += 1;
+        }
+        off
+    } else {
+        rows.partition_point(|&r| r < col)
+    }
+}
+
 /// Borrow the exact sorted off-diagonal row list $\mathcal{R}_S = \mathcal{L}_{s_1 - 1} \setminus \{s_1 - 1\}$
 /// of a connected-subtree supernode $S = [s_0, s_1)$ directly from compressed `l_row_idx` with
 /// zero duplicate row storage.
@@ -90,9 +177,9 @@ pub(crate) fn should_use_supernodal(nnz_l: usize, sum_col_sq: u128) -> bool {
 pub(crate) fn sn_off_rows<'a>(
     row_starts: &[usize],
     l_col_ptr: &[usize],
-    l_row_idx: &'a [usize],
+    l_row_idx: &'a [u32],
     s1: usize,
-) -> &'a [usize] {
+) -> &'a [u32] {
     let root = s1 - 1;
     let m_s = (l_col_ptr[root + 1] - l_col_ptr[root]).saturating_sub(1);
     let r_start = row_starts[root] + 1;
@@ -212,10 +299,10 @@ impl SupernodalSymbolic {
         parent: &[usize],
         l_col_ptr: &[usize],
         row_starts: &[usize],
-        l_row_idx: &[usize],
+        l_row_idx: &[u32],
         fund_bounds_usize: &[usize],
         c_col_ptr: &[usize],
-        c_row_idx: &[usize],
+        c_row_idx: &[u32],
         row_map_scratch: &mut [usize],
     ) -> Result<Self> {
         let n_fund = fund_bounds_usize.len().saturating_sub(1);
@@ -336,7 +423,7 @@ impl SupernodalSymbolic {
                     });
                 }
                 l21_len[s] = elems;
-                let last_anc = col_to_sn[r_s[m_s - 1]] as usize;
+                let last_anc = col_to_sn[r_s[m_s - 1] as usize] as usize;
                 die_next[s] = die_head[last_anc];
                 die_head[last_anc] = s as u32;
             }
@@ -437,12 +524,12 @@ impl SupernodalSymbolic {
             let m_s = r_s.len();
 
             for (idx, &r) in r_s.iter().enumerate() {
-                row_map_scratch[r] = idx;
+                row_map_scratch[r as usize] = idx;
             }
             for lo in s0..s1 {
                 let loc_c = lo - s0;
                 for pos in c_col_ptr[lo]..c_col_ptr[lo + 1] {
-                    let hi = c_row_idx[pos];
+                    let hi = c_row_idx[pos] as usize;
                     sn_init_off[pos] = if hi < s1 {
                         (loc_c * n_s + (hi - s0)) as u32
                     } else {
@@ -471,13 +558,14 @@ impl SupernodalSymbolic {
                     reserve_len(&mut extract_rel_rows, target_len)?;
                     let f_off_rows = &l_row_idx
                         [row_starts[f0_orig] + w_f_orig..row_starts[f0_orig] + col_len_f0];
-                    for &r in f_off_rows {
+                    for &r_u32 in f_off_rows {
+                        let r = r_u32 as usize;
                         let local_r = if r < s1 {
                             in_diag_len += 1;
                             r - s0
                         } else {
                             let idx = row_map_scratch[r];
-                            if r_s.get(idx) != Some(&r) {
+                            if r_s.get(idx) != Some(&r_u32) {
                                 return Err(Error::NumericalInstability {
                                     detail: format!(
                                         "missing exact off-diagonal row {r} in relaxed supernode {s}"
@@ -555,16 +643,14 @@ pub(crate) struct SymbolicInner {
     pub(crate) parent: Vec<usize>,
     pub(crate) l_col_ptr: Vec<usize>,
     pub(crate) row_starts: Vec<usize>,
-    pub(crate) l_row_idx: Vec<usize>,
+    pub(crate) l_row_idx: Vec<u32>,
     pub(crate) base_widths: Vec<u8>,
     pub(crate) panels: Vec<usize>,
-    pub(crate) row_panel_ptr: Vec<usize>,
-    pub(crate) row_panels: Vec<usize>,
     pub(crate) lower_col_ptr: Vec<usize>,
-    pub(crate) lower_row_idx: Vec<usize>,
+    pub(crate) lower_row_idx: Vec<u32>,
     pub(crate) c_col_ptr: Vec<usize>,
-    pub(crate) c_row_idx: Vec<usize>,
-    pub(crate) c_map: Vec<usize>,
+    pub(crate) c_row_idx: Vec<u32>,
+    pub(crate) c_map: Vec<u32>,
     pub(crate) supernodal: Option<SupernodalSymbolic>,
 }
 
@@ -583,7 +669,7 @@ pub(crate) fn lookup_exact_l_entry(
     let col_len = sym.l_col_ptr[j + 1] - sym.l_col_ptr[j];
     let r_start = sym.row_starts[j];
     let rows = &sym.l_row_idx[r_start..r_start + col_len];
-    let Ok(off) = rows.binary_search(&i) else {
+    let Ok(off) = rows.binary_search(&(i as u32)) else {
         return 0.0;
     };
     l_values[sym.l_col_ptr[j] + off]
@@ -595,7 +681,7 @@ pub(crate) fn lookup_exact_l_entry(
 pub(crate) fn certify_scaled_diag_dominant(
     n: usize,
     c_col_ptr: &[usize],
-    c_row_idx: &[usize],
+    c_row_idx: &[u32],
     c_values: &[f64],
     orig_diag: &[f64],
     radii: &mut [f64],
@@ -615,7 +701,7 @@ pub(crate) fn certify_scaled_diag_dominant(
     radii[..n].fill(0.0);
     for col in 0..n {
         for pos in c_col_ptr[col]..c_col_ptr[col + 1] {
-            let row = c_row_idx[pos];
+            let row = c_row_idx[pos] as usize;
             if row != col {
                 let v = c_values[pos].abs();
                 if v != 0.0 && !(min_off..=max_val).contains(&v) {
@@ -687,7 +773,8 @@ fn certify_indefinite_witness(
             return false;
         }
         let mut sum = 0.0_f64;
-        for (&r, &l_rj) in rows[1..].iter().zip(&vals[1..]) {
+        for (&r_u32, &l_rj) in rows[1..].iter().zip(&vals[1..]) {
+            let r = r_u32 as usize;
             if r > k {
                 break;
             }
@@ -712,7 +799,7 @@ fn certify_indefinite_witness(
             continue;
         }
         for pos in sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1] {
-            let hi = sym.c_row_idx[pos];
+            let hi = sym.c_row_idx[pos] as usize;
             if hi > k {
                 continue;
             }
@@ -736,6 +823,49 @@ fn certify_indefinite_witness(
     q.is_finite() && err_bound.is_finite() && q < -err_bound
 }
 
+/// Cold certification handler when a simplicial left-looking pivot triggers `PivotProbe::suspect()`.
+#[cold]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold minor-certification helper inspects original CSC and completed left-looking columns"
+)]
+pub(crate) fn verify_suspect_simplicial_pivot(
+    sym: &SymbolicInner,
+    l_values_before: &[f64],
+    k: usize,
+    d: f64,
+    diag_k: f64,
+    l_kk: f64,
+    check_pivot: f64,
+    scaled: bool,
+    scale_exps: &[i32],
+    c_values: &[f64],
+    base_probe: PivotProbe,
+    state: &mut PivotProbe,
+) -> Result<Option<CertifiedColumn>> {
+    verify_suspect_supernode_pivot(
+        sym,
+        l_values_before,
+        &[],
+        &[],
+        k,
+        k + 1,
+        1,
+        0,
+        &[],
+        k,
+        d,
+        diag_k,
+        l_kk,
+        check_pivot,
+        scaled,
+        scale_exps,
+        c_values,
+        base_probe,
+        state,
+    )
+}
+
 /// Cold certification handler when a supernodal pivot triggers `PivotProbe::suspect()`.
 #[cold]
 #[allow(
@@ -751,7 +881,7 @@ pub(crate) fn verify_suspect_supernode_pivot(
     s1: usize,
     n_s: usize,
     m_s: usize,
-    r_s_slice: &[usize],
+    r_s_slice: &[u32],
     k: usize,
     d: f64,
     diag_k: f64,
@@ -765,8 +895,9 @@ pub(crate) fn verify_suspect_supernode_pivot(
 ) -> Result<Option<CertifiedColumn>> {
     let get = |i: usize, j: usize| {
         let (hi, lo) = (i.max(j), i.min(j));
+        let target = hi as u32;
         (sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1])
-            .find(|&pos| sym.c_row_idx[pos] == hi)
+            .find(|&pos| sym.c_row_idx[pos] == target)
             .map_or(0.0, |pos| c_values[pos])
     };
     let factor_lookup = |ri: usize, cj: usize| -> f64 {
@@ -777,7 +908,7 @@ pub(crate) fn verify_suspect_supernode_pivot(
             if ri < s1 {
                 l11[loc_c * n_s + (ri - s0)]
             } else {
-                let Ok(off) = r_s_slice.binary_search(&ri) else {
+                let Ok(off) = r_s_slice.binary_search(&(ri as u32)) else {
                     return 0.0;
                 };
                 l21[loc_c * m_s + off]
@@ -945,7 +1076,7 @@ impl SymbolicSparseCholesky {
                 actual: pattern.ncols(),
             });
         }
-        if n > (usize::MAX >> 2) {
+        if n > (usize::MAX >> 2) || n >= (u32::MAX as usize) {
             return Err(Error::AllocationFailed {
                 bytes: usize::MAX,
                 align: align_of::<usize>(),
@@ -953,241 +1084,229 @@ impl SymbolicSparseCholesky {
         }
         let dense_threshold = resolve_dense_threshold(n, dense_factor)?;
 
-        let col_ptr = pattern.col_ptr();
-        let row_idx = pattern.row_idx();
+        with_symbolic_scratch(|scratch| {
+            let col_ptr = pattern.col_ptr();
+            let row_idx = pattern.row_idx();
 
-        let mut lower_col_ptr = filled_vec(n + 1, 0_usize)?;
-        let mut lower_starts = filled_vec(n, 0_usize)?;
-        let mut lower_nnz = 0_usize;
-        for col in 0..n {
-            let start = col_ptr[col];
-            let end = col_ptr[col + 1];
-            let rows = &row_idx[start..end];
-            let off = if rows.first() == Some(&col) {
-                0
-            } else {
-                rows.partition_point(|&r| r < col)
-            };
-            let lower_start = start + off;
-            lower_starts[col] = lower_start;
-            lower_nnz = lower_nnz.checked_add(end - lower_start).ok_or_else(|| {
-                Error::NumericalInstability {
-                    detail: "lower-triangle nnz overflowed usize".to_owned(),
-                }
-            })?;
-            lower_col_ptr[col + 1] = lower_nnz;
-        }
-
-        let mut lower_row_idx = filled_vec(lower_nnz, 0_usize)?;
-        for col in 0..n {
-            let src = &row_idx[lower_starts[col]..col_ptr[col + 1]];
-            let dst = &mut lower_row_idx[lower_col_ptr[col]..lower_col_ptr[col + 1]];
-            dst.copy_from_slice(src);
-        }
-
-        let SymbolicCholesky {
-            perm,
-            inv_perm,
-            parent,
-            l_col_ptr,
-        } = lower_symbolic_with_dense_factor(
-            n,
-            |col| {
-                let rows = &lower_row_idx[lower_col_ptr[col]..lower_col_ptr[col + 1]];
-                &rows[usize::from(rows.first() == Some(&col))..]
-            },
-            dense_threshold,
-        )?;
-
-        let mut base_widths = filled_vec(n, 1_u8)?;
-        for j in (0..n.saturating_sub(1)).rev() {
-            if parent[j] == j + 1
-                && l_col_ptr[j + 1] - l_col_ptr[j] == (l_col_ptr[j + 2] - l_col_ptr[j + 1]) + 1
-            {
-                base_widths[j] = (base_widths[j + 1] + 1).min(4);
+            let mut lower_col_ptr = filled_vec(n + 1, 0_usize)?;
+            scratch.lower_starts.clear();
+            reserve_len(&mut scratch.lower_starts, n)?;
+            let mut lower_nnz = 0_usize;
+            for col in 0..n {
+                let start = col_ptr[col];
+                let end = col_ptr[col + 1];
+                let off = lower_offset(&row_idx[start..end], col);
+                let lower_start = start + off;
+                scratch.lower_starts.push(lower_start);
+                lower_nnz = lower_nnz.checked_add(end - lower_start).ok_or_else(|| {
+                    Error::NumericalInstability {
+                        detail: "lower-triangle nnz overflowed usize".to_owned(),
+                    }
+                })?;
+                lower_col_ptr[col + 1] = lower_nnz;
             }
-        }
+            let _ = u32::try_from(lower_nnz).map_err(|_| Error::NumericalInstability {
+                detail: "lower-triangle nnz exceeded u32::MAX".to_owned(),
+            })?;
 
-        let mut row_starts = Vec::new();
-        reserve_len(&mut row_starts, n)?;
-        let mut unique = 0_usize;
-        let mut sum_col_sq = 0_u128;
-        for (&width, col) in base_widths.iter().zip(l_col_ptr.windows(2)) {
-            let col_len = col[1] - col[0];
-            row_starts.push(unique);
-            unique += if width > 1 { 1 } else { col_len };
-            let c = col_len as u128;
-            sum_col_sq += c * c;
-        }
+            let mut lower_row_idx = Vec::new();
+            reserve_len(&mut lower_row_idx, lower_nnz)?;
+            for col in 0..n {
+                for &r in &row_idx[scratch.lower_starts[col]..col_ptr[col + 1]] {
+                    lower_row_idx.push(r as u32);
+                }
+            }
 
-        let nnz_l = l_col_ptr[n];
-        let use_supernodal = match policy {
-            SupernodalPolicy::Auto => should_use_supernodal(nnz_l, sum_col_sq),
-            #[cfg(test)]
-            SupernodalPolicy::ForceSupernodal => true,
-            #[cfg(test)]
-            SupernodalPolicy::ForceSimplicial => false,
-        };
+            let SymbolicCholesky {
+                perm,
+                inv_perm,
+                parent,
+                l_col_ptr,
+            } = lower_symbolic_with_dense_factor(
+                n,
+                |col| {
+                    let rows = &lower_row_idx[lower_col_ptr[col]..lower_col_ptr[col + 1]];
+                    let col32 = col as u32;
+                    &rows[usize::from(rows.first() == Some(&col32))..]
+                },
+                dense_threshold,
+            )?;
 
-        // Permute input lower triangle into lower-CSC (`lo -> hi`, supernodal) or upper-CSC
-        // (`hi -> lo`, up-looking simplicial) in a single pass with zero extra transposes.
-        let mut counts = lower_starts;
-        counts.fill(0);
-        if use_supernodal {
+            let mut base_widths = filled_vec(n, 1_u8)?;
+            for j in (0..n.saturating_sub(1)).rev() {
+                if parent[j] == j + 1
+                    && l_col_ptr[j + 1] - l_col_ptr[j] == (l_col_ptr[j + 2] - l_col_ptr[j + 1]) + 1
+                {
+                    base_widths[j] = (base_widths[j + 1] + 1).min(4);
+                }
+            }
+
+            let mut row_starts = Vec::new();
+            reserve_len(&mut row_starts, n)?;
+            scratch.fund_bounds.clear();
+            reserve_len(&mut scratch.fund_bounds, n + 1)?;
+            scratch.fund_bounds.push(0);
+            let mut unique = 0_usize;
+            let mut sum_col_sq = 0_u128;
+            for (j, (&width, col)) in base_widths.iter().zip(l_col_ptr.windows(2)).enumerate() {
+                let col_len = col[1] - col[0];
+                row_starts.push(unique);
+                if width > 1 {
+                    unique += 1;
+                } else {
+                    unique += col_len;
+                    scratch.fund_bounds.push(j + 1);
+                }
+                let c = col_len as u128;
+                sum_col_sq += c * c;
+            }
+
+            let nnz_l = l_col_ptr[n];
+            let use_supernodal = match policy {
+                SupernodalPolicy::Auto => should_use_supernodal(nnz_l, sum_col_sq),
+                #[cfg(test)]
+                SupernodalPolicy::ForceSupernodal => true,
+                #[cfg(test)]
+                SupernodalPolicy::ForceSimplicial => false,
+            };
+
+            // Permute input lower triangle into lower-CSC (`lo -> hi`) in one unified pass for both
+            // left-looking simplicial 4-column panels and relaxed supernodal BLAS-3 panels.
+            let counts = &mut scratch.lower_starts[..n];
+            counts.fill(0);
             for orig_col in 0..n {
                 let pcol = inv_perm[orig_col];
                 for &orig_row in
                     &lower_row_idx[lower_col_ptr[orig_col]..lower_col_ptr[orig_col + 1]]
                 {
-                    let prow = inv_perm[orig_row];
+                    let prow = inv_perm[orig_row as usize];
                     counts[prow.min(pcol)] += 1;
                 }
             }
-        } else {
-            for orig_col in 0..n {
-                let pcol = inv_perm[orig_col];
-                for &orig_row in
-                    &lower_row_idx[lower_col_ptr[orig_col]..lower_col_ptr[orig_col + 1]]
-                {
-                    let prow = inv_perm[orig_row];
-                    counts[prow.max(pcol)] += 1;
-                }
+
+            let mut c_col_ptr = filled_vec(n + 1, 0_usize)?;
+            for k in 0..n {
+                c_col_ptr[k + 1] = c_col_ptr[k] + counts[k];
             }
-        }
+            let mut c_row_idx = filled_vec(lower_nnz, 0_u32)?;
+            let mut c_map = filled_vec(lower_nnz, 0_u32)?;
+            counts.copy_from_slice(&c_col_ptr[..n]);
 
-        let mut c_col_ptr = filled_vec(n + 1, 0_usize)?;
-        for k in 0..n {
-            c_col_ptr[k + 1] = c_col_ptr[k] + counts[k];
-        }
-        let mut c_row_idx = filled_vec(lower_nnz, 0_usize)?;
-        let mut c_map = filled_vec(lower_nnz, 0_usize)?;
-        let mut write = counts;
-        write.copy_from_slice(&c_col_ptr[..n]);
-
-        if use_supernodal {
             for orig_col in 0..n {
                 let pcol = inv_perm[orig_col];
                 let start = lower_col_ptr[orig_col];
                 let end = lower_col_ptr[orig_col + 1];
                 for (idx, &orig_row) in lower_row_idx[start..end].iter().enumerate() {
-                    let prow = inv_perm[orig_row];
+                    let prow = inv_perm[orig_row as usize];
                     let lo = prow.min(pcol);
                     let hi = prow.max(pcol);
-                    let pos = write[lo];
-                    c_row_idx[pos] = hi;
-                    c_map[start + idx] = pos;
-                    write[lo] = pos + 1;
+                    let pos = counts[lo];
+                    c_row_idx[pos] = hi as u32;
+                    c_map[start + idx] = pos as u32;
+                    counts[lo] = pos + 1;
                 }
             }
-        } else {
-            for orig_col in 0..n {
-                let pcol = inv_perm[orig_col];
-                let start = lower_col_ptr[orig_col];
-                let end = lower_col_ptr[orig_col + 1];
-                for (idx, &orig_row) in lower_row_idx[start..end].iter().enumerate() {
-                    let prow = inv_perm[orig_row];
-                    let lo = prow.min(pcol);
-                    let hi = prow.max(pcol);
-                    let pos = write[hi];
-                    c_row_idx[pos] = lo;
-                    c_map[start + idx] = pos;
-                    write[hi] = pos + 1;
-                }
-            }
-        }
 
-        let mut l_row_idx = filled_vec(unique, 0_usize)?;
-
-        let (row_panel_ptr, row_panels, supernodal) = if use_supernodal {
-            let mut fund_bounds = Vec::new();
-            reserve_len(&mut fund_bounds, n + 1)?;
-            fund_bounds.push(0);
-            for (j, &w) in base_widths.iter().enumerate() {
-                if w == 1 {
-                    fund_bounds.push(j + 1);
-                }
-            }
-            let n_fund = fund_bounds.len() - 1;
-            let mut col_to_fund = filled_vec(n, 0_u32)?;
+            // Build compressed `l_row_idx` bottom-up over fundamental supernodes `0..n_fund`
+            // (copying the first child's already-sorted suffix via `copy_within` and stamping only
+            // additional children + original entries).
+            let mut l_row_idx = filled_vec(unique, 0_u32)?;
+            let n_fund = scratch.fund_bounds.len() - 1;
+            scratch.col_to_fund.clear();
+            reserve_len(&mut scratch.col_to_fund, n)?;
+            scratch.col_to_fund.resize(n, 0);
             for f in 0..n_fund {
-                let f_u32 = u32::try_from(f).map_err(|_| Error::NumericalInstability {
-                    detail: "fundamental supernode count exceeded u32::MAX".to_owned(),
-                })?;
-                for slot in &mut col_to_fund[fund_bounds[f]..fund_bounds[f + 1]] {
+                let f_u32 = f as u32;
+                for slot in
+                    &mut scratch.col_to_fund[scratch.fund_bounds[f]..scratch.fund_bounds[f + 1]]
+                {
                     *slot = f_u32;
                 }
             }
 
-            let mut child_head = filled_vec(n_fund, u32::MAX)?;
-            let mut child_next = filled_vec(n_fund, u32::MAX)?;
+            scratch.child_head.clear();
+            reserve_len(&mut scratch.child_head, n_fund)?;
+            scratch.child_head.resize(n_fund, u32::MAX);
+            scratch.child_next.clear();
+            reserve_len(&mut scratch.child_next, n_fund)?;
+            scratch.child_next.resize(n_fund, u32::MAX);
             for f in 0..n_fund {
-                let root = fund_bounds[f + 1] - 1;
+                let root = scratch.fund_bounds[f + 1] - 1;
                 let p = parent[root];
                 if p != NONE {
-                    let pf = col_to_fund[p] as usize;
-                    child_next[f] = child_head[pf];
-                    child_head[pf] = f as u32;
+                    let pf = scratch.col_to_fund[p] as usize;
+                    scratch.child_next[f] = scratch.child_head[pf];
+                    scratch.child_head[pf] = f as u32;
                 }
             }
 
-            let mut scratch_n = write;
-            scratch_n.fill(0);
+            if scratch.stamp.len() < n {
+                reserve_len(&mut scratch.stamp, n)?;
+                scratch.stamp.resize(n, 0);
+            }
             for f in 0..n_fund {
-                let tag = f + 1;
-                let f0 = fund_bounds[f];
-                let f1 = fund_bounds[f + 1];
+                let tag = scratch.next_stamp();
+                let f0 = scratch.fund_bounds[f];
+                let f1 = scratch.fund_bounds[f + 1];
+                let f1_u32 = f1 as u32;
                 let w_f = f1 - f0;
                 let col_len_f0 = l_col_ptr[f0 + 1] - l_col_ptr[f0];
                 let r_base = row_starts[f0];
                 for k in 0..w_f {
-                    l_row_idx[r_base + k] = f0 + k;
+                    l_row_idx[r_base + k] = (f0 + k) as u32;
                 }
                 let mut cursor = r_base + w_f;
-                let mut ch = child_head[f];
-                // Seed from the first child's already-sorted suffix (>= f1) first so single-child
-                // and absorbed-clique supernodes remain sorted without triggering pdqsort!
+                let mut ch = scratch.child_head[f];
+                let mut first_copy_len = 0_usize;
                 if ch != u32::MAX {
                     let c = ch as usize;
-                    let c0 = fund_bounds[c];
-                    let w_c = fund_bounds[c + 1] - c0;
+                    let c0 = scratch.fund_bounds[c];
+                    let w_c = scratch.fund_bounds[c + 1] - c0;
                     let c_end = row_starts[c0] + (l_col_ptr[c0 + 1] - l_col_ptr[c0]);
                     let c_off = &l_row_idx[row_starts[c0] + w_c..c_end];
-                    let start_ge = row_starts[c0] + w_c + c_off.partition_point(|&r| r < f1);
+                    let start_ge = row_starts[c0] + w_c + lower_offset_u32(c_off, f1_u32);
                     let copy_len = c_end - start_ge;
                     if copy_len > 0 {
                         l_row_idx.copy_within(start_ge..c_end, cursor);
-                        for &r in &l_row_idx[cursor..cursor + copy_len] {
-                            scratch_n[r] = tag;
+                        first_copy_len = copy_len;
+                        if scratch.child_next[c] != u32::MAX || c_col_ptr[f1] > c_col_ptr[f0] {
+                            for &r in &l_row_idx[cursor..cursor + copy_len] {
+                                scratch.stamp[r as usize] = tag;
+                            }
                         }
                         cursor += copy_len;
                     }
-                    ch = child_next[c];
+                    ch = scratch.child_next[c];
                 }
                 while ch != u32::MAX {
                     let c = ch as usize;
-                    let c0 = fund_bounds[c];
-                    let w_c = fund_bounds[c + 1] - c0;
+                    let c0 = scratch.fund_bounds[c];
+                    let w_c = scratch.fund_bounds[c + 1] - c0;
                     let c_end = row_starts[c0] + (l_col_ptr[c0 + 1] - l_col_ptr[c0]);
                     let start_ge = {
                         let c_off = &l_row_idx[row_starts[c0] + w_c..c_end];
-                        row_starts[c0] + w_c + c_off.partition_point(|&r| r < f1)
+                        row_starts[c0] + w_c + lower_offset_u32(c_off, f1_u32)
                     };
                     for pos in start_ge..c_end {
                         let r = l_row_idx[pos];
-                        if scratch_n[r] != tag {
-                            scratch_n[r] = tag;
+                        let ru = r as usize;
+                        if scratch.stamp[ru] != tag {
+                            scratch.stamp[ru] = tag;
                             l_row_idx[cursor] = r;
                             cursor += 1;
                         }
                     }
-                    ch = child_next[c];
+                    ch = scratch.child_next[c];
                 }
                 for lo in f0..f1 {
                     for &hi in &c_row_idx[c_col_ptr[lo]..c_col_ptr[lo + 1]] {
-                        if hi >= f1 && scratch_n[hi] != tag {
-                            scratch_n[hi] = tag;
-                            l_row_idx[cursor] = hi;
-                            cursor += 1;
+                        if hi >= f1_u32 {
+                            let hiu = hi as usize;
+                            if scratch.stamp[hiu] != tag {
+                                scratch.stamp[hiu] = tag;
+                                l_row_idx[cursor] = hi;
+                                cursor += 1;
+                            }
                         }
                     }
                 }
@@ -1200,120 +1319,58 @@ impl SymbolicSparseCholesky {
                         ),
                     });
                 }
-                let off_slice = &mut l_row_idx[r_base + w_f..cursor];
-                if !off_slice.is_sorted() {
-                    off_slice.sort_unstable();
-                }
-            }
-
-            let sn = SupernodalSymbolic::build(
-                n,
-                &parent,
-                &l_col_ptr,
-                &row_starts,
-                &l_row_idx,
-                &fund_bounds,
-                &c_col_ptr,
-                &c_row_idx,
-                &mut scratch_n,
-            )?;
-            (Vec::new(), Vec::new(), Some(sn))
-        } else {
-            let mut col_write = write;
-            col_write.copy_from_slice(&l_col_ptr[..n]);
-            let mut visited = filled_vec(n, 0_usize)?;
-            let mut reach_stack = filled_vec(n, 0_usize)?;
-            let strict_lnz = nnz_l.saturating_sub(n);
-            let mut row_panel_ptr = filled_vec(n + 1, 0_usize)?;
-            let mut row_panels = Vec::new();
-            reserve_len(&mut row_panels, strict_lnz)?;
-
-            for k in 0..n {
-                let tag = k + 1;
-                visited[k] = tag;
-                let mut top = n;
-                for &i in &c_row_idx[c_col_ptr[k]..c_col_ptr[k + 1]] {
-                    if i != k {
-                        let mut path_len = 0_usize;
-                        let mut r = i;
-                        while r != NONE && visited[r] != tag {
-                            reach_stack[path_len] = r;
-                            path_len += 1;
-                            visited[r] = tag;
-                            r = parent[r];
-                        }
-                        top -= path_len;
-                        reach_stack.copy_within(..path_len, top);
+                if cursor > r_base + w_f + first_copy_len {
+                    let off_slice = &mut l_row_idx[r_base + w_f..cursor];
+                    if !off_slice.is_sorted() {
+                        off_slice.sort_unstable();
                     }
                 }
-                let mut reach = &reach_stack[top..];
-                while let Some(&j) = reach.first() {
-                    let width = usize::from(base_widths[j]).min(reach.len());
-                    let used = match width {
-                        4 if reach[1] == j + 1 && reach[2] == j + 2 && reach[3] == j + 3 => 4,
-                        3 if reach[1] == j + 1 && reach[2] == j + 2 => 3,
-                        2 if reach[1] == j + 1 => 2,
-                        _ => 1,
-                    };
-                    row_panels.push((j << 2) | (used - 1));
-                    for offset in 0..used {
-                        let col = j + offset;
-                        let pos = col_write[col];
-                        l_row_idx[row_starts[col] + (pos - l_col_ptr[col])] = k;
-                        col_write[col] = pos + 1;
-                    }
-                    reach = &reach[used..];
-                }
-                row_panel_ptr[k + 1] = row_panels.len();
-                let k_pos = col_write[k];
-                l_row_idx[row_starts[k] + (k_pos - l_col_ptr[k])] = k;
-                col_write[k] = k_pos + 1;
             }
-            row_panels.shrink_to_fit();
 
-            for (j, &written) in col_write.iter().enumerate() {
-                if written != l_col_ptr[j + 1] {
-                    return Err(Error::NumericalInstability {
-                        detail: format!(
-                            "symbolic Cholesky column count mismatch at column {j}: expected {}, wrote {}",
-                            l_col_ptr[j + 1] - l_col_ptr[j],
-                            written - l_col_ptr[j]
-                        ),
-                    });
-                }
+            let supernodal = if use_supernodal {
+                Some(SupernodalSymbolic::build(
+                    n,
+                    &parent,
+                    &l_col_ptr,
+                    &row_starts,
+                    &l_row_idx,
+                    &scratch.fund_bounds,
+                    &c_col_ptr,
+                    &c_row_idx,
+                    &mut scratch.lower_starts[..n],
+                )?)
+            } else {
+                None
+            };
+
+            let mut panels = Vec::new();
+            reserve_len(&mut panels, n + 1)?;
+            let mut first = 0_usize;
+            while first < n {
+                panels.push(first);
+                first += usize::from(base_widths[first]);
             }
-            (row_panel_ptr, row_panels, None)
-        };
+            panels.push(n);
 
-        let mut panels = Vec::new();
-        reserve_len(&mut panels, n + 1)?;
-        let mut first = 0_usize;
-        while first < n {
-            panels.push(first);
-            first += usize::from(base_widths[first]);
-        }
-        panels.push(n);
-
-        Ok(Self {
-            inner: Arc::new(SymbolicInner {
-                n,
-                perm,
-                inv_perm,
-                parent,
-                l_col_ptr,
-                row_starts,
-                l_row_idx,
-                base_widths,
-                panels,
-                row_panel_ptr,
-                row_panels,
-                lower_col_ptr,
-                lower_row_idx,
-                c_col_ptr,
-                c_row_idx,
-                c_map,
-                supernodal,
-            }),
+            Ok(Self {
+                inner: Arc::new(SymbolicInner {
+                    n,
+                    perm,
+                    inv_perm,
+                    parent,
+                    l_col_ptr,
+                    row_starts,
+                    l_row_idx,
+                    base_widths,
+                    panels,
+                    lower_col_ptr,
+                    lower_row_idx,
+                    c_col_ptr,
+                    c_row_idx,
+                    c_map,
+                    supernodal,
+                }),
+            })
         })
     }
 
@@ -1331,17 +1388,22 @@ impl SymbolicSparseCholesky {
             return sn.factor_workspace_bytes(n, lower_nnz);
         }
         let b_cvals = Workspace::bytes_for::<f64>(lower_nnz)?;
-        let b_x = Workspace::bytes_for::<f64>(n)?;
-        let b_usize = Workspace::bytes_for::<usize>(n)?;
-        let b_exps = Workspace::bytes_for::<u32>(n)?;
-        b_cvals
-            .checked_add(b_x)
-            .and_then(|s| s.checked_add(b_usize))
-            .and_then(|s| s.checked_add(b_exps))
-            .ok_or(Error::AllocationFailed {
+        let b_diag = Workspace::bytes_for::<f64>(n)?;
+        let b_work =
+            Workspace::bytes_for::<f64>(n.checked_mul(4).ok_or(Error::AllocationFailed {
                 bytes: usize::MAX,
                 align: 64,
-            })
+            })?)?;
+        let b_meta =
+            Workspace::bytes_for::<u32>(n.checked_mul(3).ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })?)?;
+        let b_exps = Workspace::bytes_for::<u32>(n)?;
+        let mut total = add_ws_bytes(b_cvals, b_diag)?;
+        total = add_ws_bytes(total, b_work)?;
+        total = add_ws_bytes(total, b_meta)?;
+        add_ws_bytes(total, b_exps)
     }
 
     /// Matrix dimension `n`.

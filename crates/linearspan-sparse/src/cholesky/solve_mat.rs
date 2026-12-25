@@ -58,7 +58,7 @@ impl<const W: usize> Panel<'_, W> {
             let (val_chunks, rem_vals) = vals0.as_chunks::<4>();
             for (r_idx, v_blk) in row_chunks.iter().zip(val_chunks) {
                 for u in 0..4 {
-                    let dst = &mut x[r_idx[u]];
+                    let dst = &mut x[r_idx[u] as usize];
                     let v0 = v_blk[u];
                     for r in 0..R {
                         dst[r] = subtract_product::<FUSED>(dst[r], v0, y0[r]);
@@ -66,7 +66,7 @@ impl<const W: usize> Panel<'_, W> {
                 }
             }
             for (&row, &v0) in rem_rows.iter().zip(rem_vals) {
-                let dst = &mut x[row];
+                let dst = &mut x[row as usize];
                 for r in 0..R {
                     dst[r] = subtract_product::<FUSED>(dst[r], v0, y0[r]);
                 }
@@ -74,8 +74,9 @@ impl<const W: usize> Panel<'_, W> {
             return Ok(());
         }
 
-        if W >= 3 && n_rows >= 8 && self.rows[n_rows - 1] - self.rows[0] + 1 == n_rows {
-            let dest = &mut x[self.rows[0]..self.rows[0] + n_rows];
+        if W >= 3 && n_rows >= 8 && (self.rows[n_rows - 1] - self.rows[0]) as usize + 1 == n_rows {
+            let r0 = self.rows[0] as usize;
+            let dest = &mut x[r0..r0 + n_rows];
             for (i, dst) in dest.iter_mut().enumerate() {
                 let mut acc = *dst;
                 for k in 0..W {
@@ -90,7 +91,7 @@ impl<const W: usize> Panel<'_, W> {
         }
 
         for (i, &row) in self.rows.iter().enumerate() {
-            let dst = &mut x[row];
+            let dst = &mut x[row as usize];
             let mut acc = *dst;
             for k in 0..W {
                 let v = tails[k][i];
@@ -122,7 +123,7 @@ impl<const W: usize> Panel<'_, W> {
                 let (val_chunks, rem_vals) = vals0.as_chunks::<4>();
                 for (r_idx, v_blk) in row_chunks.iter().zip(val_chunks) {
                     for u in 0..4 {
-                        let x_row = x[r_idx[u]];
+                        let x_row = x[r_idx[u] as usize];
                         let v0 = v_blk[u];
                         for r in 0..R {
                             y0[r] = subtract_product::<FUSED>(y0[r], v0, x_row[r]);
@@ -130,14 +131,18 @@ impl<const W: usize> Panel<'_, W> {
                     }
                 }
                 for (&row, &v0) in rem_rows.iter().zip(rem_vals) {
-                    let x_row = x[row];
+                    let x_row = x[row as usize];
                     for r in 0..R {
                         y0[r] = subtract_product::<FUSED>(y0[r], v0, x_row[r]);
                     }
                 }
                 y[0] = y0;
-            } else if W >= 3 && n_rows >= 8 && self.rows[n_rows - 1] - self.rows[0] + 1 == n_rows {
-                let src = &x[self.rows[0]..self.rows[0] + n_rows];
+            } else if W >= 3
+                && n_rows >= 8
+                && (self.rows[n_rows - 1] - self.rows[0]) as usize + 1 == n_rows
+            {
+                let r0 = self.rows[0] as usize;
+                let src = &x[r0..r0 + n_rows];
                 for (i, x_row) in src.iter().enumerate() {
                     for k in 0..W {
                         let v = tails[k][i];
@@ -148,7 +153,7 @@ impl<const W: usize> Panel<'_, W> {
                 }
             } else {
                 for (i, &row) in self.rows.iter().enumerate() {
-                    let x_row = x[row];
+                    let x_row = x[row as usize];
                     for k in 0..W {
                         let v = tails[k][i];
                         for r in 0..R {
@@ -377,107 +382,101 @@ impl SparseCholesky {
         }
 
         // Solve strips into `w_all` and restore equilibration in scratch before touching `out`.
-        with_fma(
-            #[inline(always)]
-            || -> Result<()> {
-                let mut col_off = 0_usize;
-                while nrhs - col_off >= 16 {
-                    let strip_slice = &mut w_all[col_off * n..(col_off + 16) * n];
-                    self.solve_rhs_strip::<16>(
-                        rhs,
-                        col_off,
-                        strip_slice,
-                        retry_buf,
-                        use_scaling,
-                        &col_shifts[col_off..col_off + 16],
-                        &col_nonzero[col_off..col_off + 16],
-                    )?;
-                    col_off += 16;
-                }
-                if nrhs - col_off >= 8 {
-                    let strip_slice = &mut w_all[col_off * n..(col_off + 8) * n];
-                    self.solve_rhs_strip::<8>(
-                        rhs,
-                        col_off,
-                        strip_slice,
-                        retry_buf,
-                        use_scaling,
-                        &col_shifts[col_off..col_off + 8],
-                        &col_nonzero[col_off..col_off + 8],
-                    )?;
-                    col_off += 8;
-                }
-                if nrhs - col_off >= 4 {
-                    let strip_slice = &mut w_all[col_off * n..(col_off + 4) * n];
-                    self.solve_rhs_strip::<4>(
-                        rhs,
-                        col_off,
-                        strip_slice,
-                        retry_buf,
-                        use_scaling,
-                        &col_shifts[col_off..col_off + 4],
-                        &col_nonzero[col_off..col_off + 4],
-                    )?;
-                    col_off += 4;
-                }
-                if nrhs - col_off >= 2 {
-                    let strip_slice = &mut w_all[col_off * n..(col_off + 2) * n];
-                    self.solve_rhs_strip::<2>(
-                        rhs,
-                        col_off,
-                        strip_slice,
-                        retry_buf,
-                        use_scaling,
-                        &col_shifts[col_off..col_off + 2],
-                        &col_nonzero[col_off..col_off + 2],
-                    )?;
-                    col_off += 2;
-                }
-                if nrhs - col_off == 1 {
-                    let strip_slice = &mut w_all[col_off * n..(col_off + 1) * n];
-                    self.solve_rhs_strip::<1>(
-                        rhs,
-                        col_off,
-                        strip_slice,
-                        retry_buf,
-                        use_scaling,
-                        &col_shifts[col_off..col_off + 1],
-                        &col_nonzero[col_off..col_off + 1],
-                    )?;
-                }
+        let mut col_off = 0_usize;
+        while nrhs - col_off >= 16 {
+            let strip_slice = &mut w_all[col_off * n..(col_off + 16) * n];
+            self.solve_rhs_strip::<16>(
+                rhs,
+                col_off,
+                strip_slice,
+                retry_buf,
+                use_scaling,
+                &col_shifts[col_off..col_off + 16],
+                &col_nonzero[col_off..col_off + 16],
+            )?;
+            col_off += 16;
+        }
+        if nrhs - col_off >= 8 {
+            let strip_slice = &mut w_all[col_off * n..(col_off + 8) * n];
+            self.solve_rhs_strip::<8>(
+                rhs,
+                col_off,
+                strip_slice,
+                retry_buf,
+                use_scaling,
+                &col_shifts[col_off..col_off + 8],
+                &col_nonzero[col_off..col_off + 8],
+            )?;
+            col_off += 8;
+        }
+        if nrhs - col_off >= 4 {
+            let strip_slice = &mut w_all[col_off * n..(col_off + 4) * n];
+            self.solve_rhs_strip::<4>(
+                rhs,
+                col_off,
+                strip_slice,
+                retry_buf,
+                use_scaling,
+                &col_shifts[col_off..col_off + 4],
+                &col_nonzero[col_off..col_off + 4],
+            )?;
+            col_off += 4;
+        }
+        if nrhs - col_off >= 2 {
+            let strip_slice = &mut w_all[col_off * n..(col_off + 2) * n];
+            self.solve_rhs_strip::<2>(
+                rhs,
+                col_off,
+                strip_slice,
+                retry_buf,
+                use_scaling,
+                &col_shifts[col_off..col_off + 2],
+                &col_nonzero[col_off..col_off + 2],
+            )?;
+            col_off += 2;
+        }
+        if nrhs - col_off == 1 {
+            let strip_slice = &mut w_all[col_off * n..(col_off + 1) * n];
+            self.solve_rhs_strip::<1>(
+                rhs,
+                col_off,
+                strip_slice,
+                retry_buf,
+                use_scaling,
+                &col_shifts[col_off..col_off + 1],
+                &col_nonzero[col_off..col_off + 1],
+            )?;
+        }
 
-                // All strips succeeded and passed restoration checks; commit unpermuted results to `out`.
-                let mut commit_off = 0_usize;
-                while nrhs - commit_off >= 16 {
-                    let strip_slice = &w_all[commit_off * n..(commit_off + 16) * n];
-                    self.commit_rhs_strip::<16>(strip_slice, &mut out, commit_off);
-                    commit_off += 16;
-                }
-                if nrhs - commit_off >= 8 {
-                    let strip_slice = &w_all[commit_off * n..(commit_off + 8) * n];
-                    self.commit_rhs_strip::<8>(strip_slice, &mut out, commit_off);
-                    commit_off += 8;
-                }
-                if nrhs - commit_off >= 4 {
-                    let strip_slice = &w_all[commit_off * n..(commit_off + 4) * n];
-                    self.commit_rhs_strip::<4>(strip_slice, &mut out, commit_off);
-                    commit_off += 4;
-                }
-                if nrhs - commit_off >= 2 {
-                    let strip_slice = &w_all[commit_off * n..(commit_off + 2) * n];
-                    self.commit_rhs_strip::<2>(strip_slice, &mut out, commit_off);
-                    commit_off += 2;
-                }
-                if nrhs - commit_off == 1 {
-                    let strip_slice = &w_all[commit_off * n..(commit_off + 1) * n];
-                    self.commit_rhs_strip::<1>(strip_slice, &mut out, commit_off);
-                }
-                Ok(())
-            },
-        )
+        // All strips succeeded and passed restoration checks; commit unpermuted results to `out`.
+        let mut commit_off = 0_usize;
+        while nrhs - commit_off >= 16 {
+            let strip_slice = &w_all[commit_off * n..(commit_off + 16) * n];
+            self.commit_rhs_strip::<16>(strip_slice, &mut out, commit_off);
+            commit_off += 16;
+        }
+        if nrhs - commit_off >= 8 {
+            let strip_slice = &w_all[commit_off * n..(commit_off + 8) * n];
+            self.commit_rhs_strip::<8>(strip_slice, &mut out, commit_off);
+            commit_off += 8;
+        }
+        if nrhs - commit_off >= 4 {
+            let strip_slice = &w_all[commit_off * n..(commit_off + 4) * n];
+            self.commit_rhs_strip::<4>(strip_slice, &mut out, commit_off);
+            commit_off += 4;
+        }
+        if nrhs - commit_off >= 2 {
+            let strip_slice = &w_all[commit_off * n..(commit_off + 2) * n];
+            self.commit_rhs_strip::<2>(strip_slice, &mut out, commit_off);
+            commit_off += 2;
+        }
+        if nrhs - commit_off == 1 {
+            let strip_slice = &w_all[commit_off * n..(commit_off + 1) * n];
+            self.commit_rhs_strip::<1>(strip_slice, &mut out, commit_off);
+        }
+        Ok(())
     }
 
-    #[inline(always)]
     #[allow(
         clippy::too_many_arguments,
         reason = "internal strip solver passes pre-checked workspace slices without heap wrappers"
@@ -499,7 +498,10 @@ impl SparseCholesky {
         self.load_permuted_strip::<R>(rhs, col_off, w, use_scaling, shifts_u32);
 
         if self.fused || use_scaling {
-            self.substitute_strip_in_place::<R, true>(w)?;
+            with_fma(
+                #[inline(always)]
+                || self.substitute_strip_in_place::<R, true>(w),
+            )?;
             let scales = col_magnitude_scales(w);
             for r in 0..R {
                 if nonzero_u32[r] == 0 {
@@ -528,7 +530,10 @@ impl SparseCholesky {
                 }
             }
         } else {
-            self.substitute_strip_in_place::<R, false>(w)?;
+            with_fma(
+                #[inline(always)]
+                || self.substitute_strip_in_place::<R, false>(w),
+            )?;
             let scales = col_magnitude_scales(w);
             for r in 0..R {
                 if !scales[r].is_finite() || scales[r] == 0.0 {

@@ -36,6 +36,12 @@ use crate::csc::CscView;
 /// Sentinel index representing no parent / empty list head.
 pub(crate) const NONE: usize = usize::MAX;
 
+/// Compact 32-bit sentinel index inside the quotient-graph AMD solver (`n < u32::MAX`).
+const NONE32: u32 = u32::MAX;
+
+/// Maximum retained thread-local AMD working-set capacity (`8 MiB`).
+const MAX_AMD_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+
 /// Default SuiteSparse `AMD_DENSE` multiplier ($\alpha = 10.0$).
 pub(crate) const DEFAULT_AMD_DENSE_FACTOR: f64 = 10.0;
 
@@ -193,17 +199,6 @@ pub fn amd_order_with_dense_factor(
     order_graph(&ptr, &rows, dense_threshold)
 }
 
-fn order_graph(ptr: &[usize], rows: &[usize], dense_threshold: usize) -> Result<AmdOrder> {
-    let n = ptr.len() - 1;
-    let sym = symbolic_analysis(ptr, rows, dense_threshold)?;
-    let estimated_lnz = sym.l_col_ptr[n];
-    Ok(AmdOrder {
-        perm: sym.perm,
-        inv_perm: sym.inv_perm,
-        estimated_lnz,
-    })
-}
-
 /// Compute an Approximate Minimum Degree (AMD) fill-reducing ordering from a validated
 /// square [`CscView`] using the default dense-vertex multiplier (`dense_factor = 10.0`).
 ///
@@ -239,11 +234,10 @@ pub fn amd_order_csc_with_dense_factor(a: CscView<'_, f64>, dense_factor: f64) -
         });
     }
     let dense_threshold = resolve_dense_threshold(a.nrows(), dense_factor)?;
-    let (ptr, rows) = if let Some(graph) = full_pattern(a) {
-        graph
-    } else {
-        canonical_graph(a.nrows(), a.col_ptr(), a.row_idx())?
-    };
+    if let Some(res) = try_order_full_pattern(a, dense_threshold) {
+        return res;
+    }
+    let (ptr, rows) = canonical_graph(a.nrows(), a.col_ptr(), a.row_idx())?;
     order_graph(&ptr, &rows, dense_threshold)
 }
 
@@ -297,6 +291,16 @@ fn inverse_order(n: usize, perm: &[usize], mut inv: Vec<usize>) -> Result<Vec<us
     Ok(inv)
 }
 
+#[inline]
+fn ensure_u32_dim(n: usize) -> Result<()> {
+    if n >= NONE32 as usize {
+        return Err(Error::NumericalInstability {
+            detail: "AMD matrix dimension exceeded u32::MAX - 1".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn add_count(total: usize, count: usize) -> Result<usize> {
     total
         .checked_add(count)
@@ -305,55 +309,177 @@ fn add_count(total: usize, count: usize) -> Result<usize> {
         })
 }
 
-/// Check both directions simultaneously in sorted, duplicate-free columns.
-/// Cursor i consumes the strict upper entries in column i while visiting
-/// their transposes. An unconsumed upper entry or a missing mirror needs
-/// canonical symmetrization instead.
-fn full_pattern(a: CscView<'_, f64>) -> Option<(Vec<usize>, Vec<usize>)> {
+/// Fast zero-copy path for symmetric, sorted, duplicate-free [`CscView`] patterns without dense
+/// deferred vertices: streams strict off-diagonal edges directly into `scratch.iw`.
+fn try_order_full_pattern(a: CscView<'_, f64>, dense_threshold: usize) -> Option<Result<AmdOrder>> {
     let ptr = a.col_ptr();
     let rows = a.row_idx();
     let n = a.ncols();
-    let mut next = ptr[..n].to_vec();
-    let mut out = Vec::with_capacity(rows.len());
-    let mut starts = Vec::with_capacity(n + 1);
-    for j in 0..n {
-        starts.push(out.len());
-        let mid = next[j];
-        let tail = &rows[mid..ptr[j + 1]];
-        if tail.first().is_some_and(|&i| i < j) {
-            return None;
-        }
-        let lower = &tail[usize::from(tail.first() == Some(&j))..];
-        for &i in &rows[ptr[j]..mid] {
-            out.push(i);
-        }
-        for &i in lower {
-            let pos = next[i];
-            if pos == ptr[i + 1] || rows[pos] != j {
-                return None;
+    if n >= NONE32 as usize {
+        return None;
+    }
+    let init_iw_cap = rows.len() + (rows.len() / 5) + (2 * n) + 16;
+    if init_iw_cap >= NONE32 as usize {
+        return None;
+    }
+    with_amd_scratch(|scratch| {
+        scratch.write_ptr.clear();
+        scratch.write_ptr.extend_from_slice(&ptr[..n]);
+        scratch.adj_ptr.clear();
+        crate::reserve_len(&mut scratch.adj_ptr, n + 1)?;
+        scratch.iw.clear();
+        crate::reserve_len(&mut scratch.iw, init_iw_cap)?;
+        for j in 0..n {
+            let start_iw = scratch.iw.len();
+            scratch.adj_ptr.push(start_iw);
+            let mid = scratch.write_ptr[j];
+            let tail = &rows[mid..ptr[j + 1]];
+            if tail.first().is_some_and(|&i| i < j) {
+                return Ok(None);
             }
-            next[i] += 1;
-            out.push(i);
+            let lower = &tail[usize::from(tail.first() == Some(&j))..];
+            if (mid - ptr[j]) + lower.len() > dense_threshold {
+                return Ok(None);
+            }
+            for &i in &rows[ptr[j]..mid] {
+                scratch.iw.push(i as u32);
+            }
+            for &i in lower {
+                let pos = scratch.write_ptr[i];
+                if pos == ptr[i + 1] || rows[pos] != j {
+                    return Ok(None);
+                }
+                scratch.write_ptr[i] = pos + 1;
+                scratch.iw.push(i as u32);
+            }
+        }
+        scratch.adj_ptr.push(scratch.iw.len());
+        let sym = symbolic_analysis_from_preloaded_iw(n, dense_threshold, scratch)?;
+        let estimated_lnz = sym.l_col_ptr[n];
+        Ok(Some(AmdOrder {
+            perm: sym.perm,
+            inv_perm: sym.inv_perm,
+            estimated_lnz,
+        }))
+    })
+    .transpose()
+}
+
+#[inline]
+fn scatter_sym_adj<'a>(
+    n: usize,
+    adj_ptr: &[usize],
+    write_ptr: &mut Vec<usize>,
+    dst: &mut [u32],
+    strict_lower: &impl Fn(usize) -> &'a [u32],
+) {
+    write_ptr.clear();
+    write_ptr.extend_from_slice(&adj_ptr[..n]);
+    for j in 0..n {
+        let rows = strict_lower(j);
+        let pos = write_ptr[j];
+        dst[pos..pos + rows.len()].copy_from_slice(rows);
+        write_ptr[j] = pos + rows.len();
+        let j32 = j as u32;
+        for &i in rows {
+            let wi = &mut write_ptr[i as usize];
+            dst[*wi] = j32;
+            *wi += 1;
         }
     }
-    starts.push(out.len());
-    Some((starts, out))
 }
 
 /// Build symbolic Cholesky metadata from validated per-column strict-lower row lists (`row > col`).
 pub(crate) fn lower_symbolic_with_dense_factor<'a>(
     n: usize,
-    strict_lower: impl Fn(usize) -> &'a [usize],
+    strict_lower: impl Fn(usize) -> &'a [u32],
     dense_threshold: usize,
 ) -> Result<SymbolicCholesky> {
-    let (ptr, rows) = symmetric_adjacency(n, strict_lower)?;
-    symbolic_analysis(&ptr, &rows, dense_threshold)
+    ensure_u32_dim(n)?;
+    with_amd_scratch(|scratch| {
+        scratch.adj_ptr.clear();
+        scratch.adj_ptr.resize(n + 1, 0);
+        for j in 0..n {
+            let rows = strict_lower(j);
+            scratch.adj_ptr[j + 1] += rows.len();
+            for &i in rows {
+                scratch.adj_ptr[(i as usize) + 1] += 1;
+            }
+        }
+        let mut has_dense = false;
+        for j in 0..n {
+            let deg = scratch.adj_ptr[j + 1];
+            has_dense |= deg > dense_threshold;
+            scratch.adj_ptr[j + 1] = scratch.adj_ptr[j] + deg;
+        }
+        let total_edges = scratch.adj_ptr[n];
+        if total_edges == 0 {
+            let mut l_col_ptr = Vec::with_capacity(n + 1);
+            l_col_ptr.extend(0..=n);
+            return Ok(SymbolicCholesky {
+                perm: (0..n).collect(),
+                inv_perm: (0..n).collect(),
+                parent: vec![NONE; n],
+                l_col_ptr,
+            });
+        }
+        if !has_dense {
+            let init_iw_cap = total_edges + (total_edges / 5) + (2 * n) + 16;
+            if init_iw_cap >= NONE32 as usize {
+                return Err(Error::NumericalInstability {
+                    detail: "AMD quotient-graph workspace exceeded u32::MAX".to_owned(),
+                });
+            }
+            scratch.iw.clear();
+            crate::reserve_len(&mut scratch.iw, init_iw_cap)?;
+            scratch.iw.resize(total_edges, 0);
+            scatter_sym_adj(
+                n,
+                &scratch.adj_ptr,
+                &mut scratch.write_ptr,
+                &mut scratch.iw[..total_edges],
+                &strict_lower,
+            );
+            return symbolic_analysis_from_preloaded_iw(n, dense_threshold, scratch);
+        }
+
+        let mut idx = crate::filled_vec(total_edges, 0_u32)?;
+        scatter_sym_adj(
+            n,
+            &scratch.adj_ptr,
+            &mut scratch.write_ptr,
+            &mut idx,
+            &strict_lower,
+        );
+        let ptr = scratch.adj_ptr.clone();
+        symbolic_analysis_with_scratch(&ptr, &idx, dense_threshold, scratch)
+    })
+}
+
+fn order_graph(ptr: &[usize], rows: &[u32], dense_threshold: usize) -> Result<AmdOrder> {
+    let n = ptr.len() - 1;
+    let sym = symbolic_analysis(ptr, rows, dense_threshold)?;
+    let estimated_lnz = sym.l_col_ptr[n];
+    Ok(AmdOrder {
+        perm: sym.perm,
+        inv_perm: sym.inv_perm,
+        estimated_lnz,
+    })
 }
 
 fn symbolic_analysis(
     ptr: &[usize],
-    rows: &[usize],
+    rows: &[u32],
     dense_threshold: usize,
+) -> Result<SymbolicCholesky> {
+    with_amd_scratch(|scratch| symbolic_analysis_with_scratch(ptr, rows, dense_threshold, scratch))
+}
+
+fn symbolic_analysis_with_scratch(
+    ptr: &[usize],
+    rows: &[u32],
+    dense_threshold: usize,
+    scratch: &mut AmdScratch,
 ) -> Result<SymbolicCholesky> {
     let n = ptr.len() - 1;
     let QuotientOrder {
@@ -361,30 +487,69 @@ fn symbolic_analysis(
         mut inv_perm,
         parent_by_vertex,
         exact,
-    } = run_amd_quotient_graph(n, ptr, rows, dense_threshold)?;
-    let parent = postorder_etree(&parent_by_vertex, &mut perm, &mut inv_perm);
+    } = run_amd_quotient_graph_with_scratch(n, ptr, rows, dense_threshold, false, scratch)?;
+    finish_symbolic_cholesky(
+        n,
+        Some((ptr, rows)),
+        &mut perm,
+        &mut inv_perm,
+        &parent_by_vertex,
+        exact.as_deref(),
+        scratch,
+    )
+}
 
-    // A deferred dense vertex is missing from the quotient graph. Count on
-    // the original graph in that case, just as for a caller-supplied order.
+fn symbolic_analysis_from_preloaded_iw(
+    n: usize,
+    dense_threshold: usize,
+    scratch: &mut AmdScratch,
+) -> Result<SymbolicCholesky> {
+    let QuotientOrder {
+        mut perm,
+        mut inv_perm,
+        parent_by_vertex,
+        exact,
+    } = run_amd_quotient_graph_preloaded(n, dense_threshold, scratch)?;
+    finish_symbolic_cholesky(
+        n,
+        None,
+        &mut perm,
+        &mut inv_perm,
+        &parent_by_vertex,
+        exact.as_deref(),
+        scratch,
+    )
+}
+
+fn finish_symbolic_cholesky(
+    n: usize,
+    graph: Option<(&[usize], &[u32])>,
+    perm: &mut Vec<usize>,
+    inv_perm: &mut Vec<usize>,
+    parent_by_vertex: &[usize],
+    exact: Option<&[u32]>,
+    scratch: &mut AmdScratch,
+) -> Result<SymbolicCholesky> {
+    let parent =
+        postorder_etree_with_scratch(parent_by_vertex, perm, inv_perm, &mut scratch.write_ptr);
+
     let mut l_col_ptr = Vec::with_capacity(n + 1);
     let mut total = 0;
     l_col_ptr.push(total);
-    // DFS postorder swaps only independent subtrees, preserving each
-    // original vertex's later neighbors and hence its column length.
     if let Some(degree) = exact {
-        for &i in &perm {
-            total = add_count(total, degree[i] + 1)?;
+        for &i in perm.iter() {
+            total = add_count(total, (degree[i] as usize) + 1)?;
             l_col_ptr.push(total);
         }
-    } else {
-        for count in col_counts(ptr, rows, &perm, &inv_perm, &parent)? {
+    } else if let Some((ptr, rows)) = graph {
+        for count in col_counts(ptr, rows, perm, inv_perm, &parent)? {
             total = add_count(total, count + 1)?;
             l_col_ptr.push(total);
         }
     }
     Ok(SymbolicCholesky {
-        perm,
-        inv_perm,
+        perm: core::mem::take(perm),
+        inv_perm: core::mem::take(inv_perm),
         parent,
         l_col_ptr,
     })
@@ -452,7 +617,8 @@ fn canonical_graph(
     n: usize,
     col_ptr: &[usize],
     row_idx: &[usize],
-) -> Result<(Vec<usize>, Vec<usize>)> {
+) -> Result<(Vec<usize>, Vec<u32>)> {
+    ensure_u32_dim(n)?;
     // Pass 1: Bucket raw canonical pairs (u < v) by `u`.
     let mut bucket_counts = vec![0_usize; n];
     for col in 0..n {
@@ -469,7 +635,7 @@ fn canonical_graph(
     for i in 0..n {
         bucket_ptr[i + 1] = bucket_ptr[i] + bucket_counts[i];
     }
-    let mut raw_v = vec![0_usize; bucket_ptr[n]];
+    let mut raw_v = vec![0_u32; bucket_ptr[n]];
     let mut write_cursor = bucket_counts;
     write_cursor.copy_from_slice(&bucket_ptr[..n]);
     for col in 0..n {
@@ -480,7 +646,7 @@ fn canonical_graph(
             let u = row.min(col);
             let v = row.max(col);
             let pos = write_cursor[u];
-            raw_v[pos] = v;
+            raw_v[pos] = v as u32;
             write_cursor[u] = pos + 1;
         }
     }
@@ -491,7 +657,8 @@ fn canonical_graph(
     let mut u_counts = vec![0_usize; n];
     for u in 0..n {
         let tag = u + 1;
-        for &v in &raw_v[bucket_ptr[u]..bucket_ptr[u + 1]] {
+        for &v_u32 in &raw_v[bucket_ptr[u]..bucket_ptr[u + 1]] {
+            let v = v_u32 as usize;
             if stamp[v] != tag {
                 stamp[v] = tag;
                 u_counts[v] += 1;
@@ -503,18 +670,20 @@ fn canonical_graph(
     for v in 0..n {
         u_col_ptr[v + 1] = u_col_ptr[v] + u_counts[v];
     }
-    let mut u_row_idx = vec![0_usize; u_col_ptr[n]];
+    let mut u_row_idx = vec![0_u32; u_col_ptr[n]];
     let mut u_write = u_counts;
     u_write.copy_from_slice(&u_col_ptr[..n]);
 
     stamp.fill(0);
     for u in 0..n {
         let tag = u + 1;
-        for &v in &raw_v[bucket_ptr[u]..bucket_ptr[u + 1]] {
+        let u32_id = u as u32;
+        for &v_u32 in &raw_v[bucket_ptr[u]..bucket_ptr[u + 1]] {
+            let v = v_u32 as usize;
             if stamp[v] != tag {
                 stamp[v] = tag;
                 let pos = u_write[v];
-                u_row_idx[pos] = u;
+                u_row_idx[pos] = u32_id;
                 u_write[v] = pos + 1;
             }
         }
@@ -527,29 +696,31 @@ fn canonical_graph(
 // transposed entries on the correct side of each sorted source column.
 fn symmetric_adjacency<'a>(
     n: usize,
-    column: impl Fn(usize) -> &'a [usize],
-) -> Result<(Vec<usize>, Vec<usize>)> {
+    column: impl Fn(usize) -> &'a [u32],
+) -> Result<(Vec<usize>, Vec<u32>)> {
     let mut ptr = vec![0; n + 1];
     for j in 0..n {
         let rows = column(j);
         ptr[j + 1] += rows.len();
         for &i in rows {
-            ptr[i + 1] += 1;
+            ptr[(i as usize) + 1] += 1;
         }
     }
     for j in 0..n {
         ptr[j + 1] += ptr[j];
     }
-    let mut idx = crate::filled_vec(ptr[n], 0)?;
+    let mut idx = crate::filled_vec(ptr[n], 0_u32)?;
     let mut write = ptr[..n].to_vec();
     for j in 0..n {
         let rows = column(j);
         let pos = write[j];
         idx[pos..pos + rows.len()].copy_from_slice(rows);
         write[j] += rows.len();
+        let j32 = j as u32;
         for &i in rows {
-            idx[write[i]] = j;
-            write[i] += 1;
+            let iu = i as usize;
+            idx[write[iu]] = j32;
+            write[iu] += 1;
         }
     }
     Ok((ptr, idx))
@@ -558,13 +729,13 @@ fn symmetric_adjacency<'a>(
 /// Liu's virtual path compression on the permuted strict upper triangle.
 /// Read the original symmetric adjacency directly in elimination order.
 /// Return parent links in original vertex IDs, as for the quotient graph.
-fn etree(ptr: &[usize], rows: &[usize], perm: &[usize], inv: &[usize]) -> Vec<usize> {
+fn etree(ptr: &[usize], rows: &[u32], perm: &[usize], inv: &[usize]) -> Vec<usize> {
     let n = perm.len();
     let mut parent = vec![NONE; n];
     let mut ancestor = vec![NONE; n];
     for (k, &v) in perm.iter().enumerate() {
         for &i in &rows[ptr[v]..ptr[v + 1]] {
-            let mut r = inv[i];
+            let mut r = inv[i as usize];
             while r < k {
                 let next = ancestor[r];
                 ancestor[r] = k;
@@ -584,17 +755,27 @@ fn etree(ptr: &[usize], rows: &[usize], perm: &[usize], inv: &[usize]) -> Vec<us
 /// sizes and the reverse scan assigns child intervals from right to left.
 /// This visits roots and siblings in increasing index order without a stack.
 fn postorder_etree(raw: &[usize], perm: &mut [usize], inv: &mut [usize]) -> Vec<usize> {
+    let mut scratch = Vec::new();
+    postorder_etree_with_scratch(raw, perm, inv, &mut scratch)
+}
+
+fn postorder_etree_with_scratch(
+    raw: &[usize],
+    perm: &mut [usize],
+    inv: &mut [usize],
+    end: &mut Vec<usize>,
+) -> Vec<usize> {
     let n = perm.len();
-    let mut size = vec![1_usize; n + 1];
+    end.clear();
+    end.resize(n + 1, 1_usize);
     for &j in perm.iter() {
         let p = raw[j];
         if p != NONE {
-            size[p] += size[j];
+            end[p] += end[j];
         }
     }
     // On entry j still holds its size, while its parent holds the first
     // position beyond the remaining child intervals.
-    let mut end = size;
     end[n] = n; // virtual parent of all roots
     let mut parent = vec![NONE; n];
     for &j in perm.iter().rev() {
@@ -619,7 +800,7 @@ fn postorder_etree(raw: &[usize], perm: &mut [usize], inv: &mut [usize]) -> Vec<
 /// Implements Gilbert–Ng–Peyton (1994) / Davis CSparse `cs_counts` (Davis 2006 §4.6).
 fn col_counts(
     ptr: &[usize],
-    rows: &[usize],
+    rows: &[u32],
     perm: &[usize],
     inv: &[usize],
     parent: &[usize],
@@ -645,7 +826,7 @@ fn col_counts(
         let fj = first[j];
         let v = perm[j];
         for &u in &rows[ptr[v]..ptr[v + 1]] {
-            let i = inv[u];
+            let i = inv[u as usize];
             if i <= j {
                 continue;
             }
@@ -707,36 +888,91 @@ fn union_find_root(mut u: usize, ancestor: &mut [usize]) -> usize {
 // ---------------------------------------------------------------------------
 
 // Keep adjacency, active weight, degree key and its bucket links together.
-// A principal vertex has nonzero weight. When it becomes a clique element
-// its weight is zero and its row lists surviving neighbors. Merged vertices
-// and absorbed elements have no live entries. A retired element awaiting
-// its parent keeps the clique length in `elements`, the last eliminated
-// member in `prev` and a link to the next pending element in `next`.
+// Compact `u32` fields (`32` bytes = 2 rows per cache line) halve L1/L2 cache
+// traffic and working-set footprint during quotient-graph elimination.
 #[derive(Clone, Copy, Default)]
 struct Row {
-    start: usize,
-    len: usize,
-    elements: usize,
-    weight: usize,
-    degree: usize,
+    start: u32,
+    len: u32,
+    elements: u32,
+    weight: u32,
+    degree: u32,
     // A clique element is never in a degree bucket. After elimination
     // these slots hold the pivot stamp, total mass and external mass.
-    reached: usize,
-    prev: usize,
-    next: usize,
+    reached: u32,
+    prev: u32,
+    next: u32,
 }
 
-/// SplitMix64 finalizer used for order-independent 64-bit supervariable set hashing.
-#[inline]
-const fn mix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
+#[derive(Default)]
+struct AmdScratch {
+    adj_ptr: Vec<usize>,
+    write_ptr: Vec<usize>,
+    iw: Vec<u32>,
+    iw_scratch: Vec<u32>,
+    rows: Vec<Row>,
+    bucket_head: Vec<u32>,
+    member_next: Vec<u32>,
+    member_tail: Vec<u32>,
+    lp: Vec<u32>,
+    mark: Vec<u32>,
+    mark_tag: u32,
+    hash_head: Vec<(u32, u32)>,
+    hash_tag: u32,
+    degrees_out: Vec<u32>,
 }
 
-/// Advance a `u32` stamp counter, clearing `marks` on wrap-around so overflow is impossible.
-#[inline]
+impl AmdScratch {
+    fn capacity_bytes(&self) -> usize {
+        (self.adj_ptr.capacity() + self.write_ptr.capacity()) * size_of::<usize>()
+            + (self.iw.capacity()
+                + self.iw_scratch.capacity()
+                + self.bucket_head.capacity()
+                + self.member_next.capacity()
+                + self.member_tail.capacity()
+                + self.lp.capacity()
+                + self.mark.capacity()
+                + self.degrees_out.capacity())
+                * size_of::<u32>()
+            + self.rows.capacity() * size_of::<Row>()
+            + self.hash_head.capacity() * size_of::<(u32, u32)>()
+    }
+}
+
+fn with_amd_scratch<R>(f: impl FnOnce(&mut AmdScratch) -> Result<R>) -> Result<R> {
+    std::thread_local! {
+        static CACHE: core::cell::RefCell<AmdScratch> =
+            core::cell::RefCell::new(AmdScratch::default());
+    }
+    struct Trim<'a>(&'a mut AmdScratch);
+    impl Drop for Trim<'_> {
+        fn drop(&mut self) {
+            if self.0.capacity_bytes() > MAX_AMD_SCRATCH_BYTES {
+                *self.0 = AmdScratch::default();
+            }
+        }
+    }
+    CACHE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let clean = Trim(&mut guard);
+            f(clean.0)
+        } else {
+            let mut tmp = AmdScratch::default();
+            f(&mut tmp)
+        }
+    })
+}
+
+/// Fast 32-bit multiplicative avalanche hash for order-independent supervariable set hashing.
+/// Exact set equality is verified by [`indistinguishable`], so supervariable merges are exact.
+#[inline(always)]
+const fn hash_id(x: u32) -> u32 {
+    let h = x.wrapping_mul(0x9E37_79B9);
+    h ^ (h >> 16)
+}
+
+/// Advance a `u32` stamp counter, clearing the full `marks` buffer on wrap-around.
+#[inline(always)]
 fn next_stamp(tag: &mut u32, marks: &mut [u32]) -> u32 {
     if *tag == u32::MAX {
         marks.fill(0);
@@ -747,51 +983,62 @@ fn next_stamp(tag: &mut u32, marks: &mut [u32]) -> u32 {
     *tag
 }
 
+/// Advance a `u32` hash-epoch counter, clearing the full `table` on wrap-around.
+#[inline(always)]
+fn next_hash_epoch(tag: &mut u32, table: &mut [(u32, u32)]) -> u32 {
+    if *tag == u32::MAX {
+        table.fill((0, 0));
+        *tag = 1;
+    } else {
+        *tag += 1;
+    }
+    *tag
+}
+
 /// Degree-bucket doubly linked list for $O(1)$ minimum-degree pivot selection and updates.
-struct DegreeBuckets {
-    head: Vec<usize>,
+struct DegreeBuckets<'a> {
+    head: &'a mut [u32],
     min_deg: usize,
 }
 
-impl DegreeBuckets {
-    fn new(n: usize) -> Self {
-        Self {
-            head: vec![NONE; n],
-            min_deg: 0,
-        }
+impl<'a> DegreeBuckets<'a> {
+    fn new(head: &'a mut [u32]) -> Self {
+        head.fill(NONE32);
+        Self { head, min_deg: 0 }
     }
 
-    #[inline]
-    fn insert(&mut self, rows: &mut [Row], v: usize) {
-        let bucket = rows[v].degree;
+    #[inline(always)]
+    fn insert(&mut self, rows: &mut [Row], v: u32) {
+        let vu = v as usize;
+        let bucket = rows[vu].degree as usize;
         let old_head = self.head[bucket];
-        rows[v].prev = NONE;
-        rows[v].next = old_head;
-        if old_head != NONE {
-            rows[old_head].prev = v;
+        rows[vu].prev = NONE32;
+        rows[vu].next = old_head;
+        if old_head != NONE32 {
+            rows[old_head as usize].prev = v;
         }
         self.head[bucket] = v;
         self.min_deg = self.min_deg.min(bucket);
     }
 
-    #[inline]
-    fn remove(&mut self, rows: &mut [Row], v: usize) {
+    #[inline(always)]
+    fn remove(&mut self, rows: &mut [Row], v: u32) {
         let Row {
             prev, next, degree, ..
-        } = rows[v];
-        if prev == NONE {
-            self.head[degree] = next;
+        } = rows[v as usize];
+        if prev == NONE32 {
+            self.head[degree as usize] = next;
         } else {
-            rows[prev].next = next;
+            rows[prev as usize].next = next;
         }
-        if next != NONE {
-            rows[next].prev = prev;
+        if next != NONE32 {
+            rows[next as usize].prev = prev;
         }
     }
 
-    #[inline]
-    fn pop_min(&mut self, rows: &mut [Row]) -> Option<usize> {
-        while self.min_deg < self.head.len() && self.head[self.min_deg] == NONE {
+    #[inline(always)]
+    fn pop_min(&mut self, rows: &mut [Row]) -> Option<u32> {
+        while self.min_deg < self.head.len() && self.head[self.min_deg] == NONE32 {
             self.min_deg += 1;
         }
         let &v = self.head.get(self.min_deg)?;
@@ -805,15 +1052,16 @@ impl DegreeBuckets {
 /// element. An aggressively absorbed element was outside this union, so
 /// retaining its row cannot exceed the original adjacency length.
 #[cold]
-fn compact_iw(rows: &mut [Row], iw: &mut Vec<usize>, scratch: &mut Vec<usize>) -> Result<()> {
+fn compact_iw(rows: &mut [Row], iw: &mut Vec<u32>, scratch: &mut Vec<u32>) -> Result<()> {
     scratch.clear();
     crate::reserve_len(scratch, iw.capacity())?;
     for row in rows {
-        let start = scratch.len();
+        let start = scratch.len() as u32;
         // Only a pending parent has zero live length but a saved clique.
-        let len = row.len.max(row.elements);
+        let len = row.len.max(row.elements) as usize;
         if len != 0 {
-            scratch.extend_from_slice(&iw[row.start..row.start + len]);
+            let rs = row.start as usize;
+            scratch.extend_from_slice(&iw[rs..rs + len]);
         }
         row.start = start;
     }
@@ -823,24 +1071,32 @@ fn compact_iw(rows: &mut [Row], iw: &mut Vec<usize>, scratch: &mut Vec<usize>) -
 
 /// The elements of a row are appended in elimination order. The remaining
 /// adjacent vertices may be rotated, so compare those as unordered sets.
-#[inline]
-fn indistinguishable(a: &Row, b: &Row, iw: &[usize], mark: &mut [u32], mark_tag: &mut u32) -> bool {
+#[inline(always)]
+fn indistinguishable(a: &Row, b: &Row, iw: &[u32], mark: &mut [u32], mark_tag: &mut u32) -> bool {
     if a.len != b.len || a.elements != b.elements {
         return false;
     }
-    let (ae, av) = iw[a.start..a.start + a.len].split_at(a.elements);
-    let (be, bv) = iw[b.start..b.start + b.len].split_at(b.elements);
+    let a_start = a.start as usize;
+    let b_start = b.start as usize;
+    let len = a.len as usize;
+    let ne = a.elements as usize;
+    let (ae, av) = iw[a_start..a_start + len].split_at(ne);
+    let (be, bv) = iw[b_start..b_start + len].split_at(ne);
     if ae != be {
         return false;
     }
-    if av.len() <= 1 {
-        return av == bv;
+    match av.len() {
+        0 => true,
+        1 => av[0] == bv[0],
+        2 => (av[0] == bv[0] && av[1] == bv[1]) || (av[0] == bv[1] && av[1] == bv[0]),
+        _ => {
+            let tag = next_stamp(mark_tag, mark);
+            for &v in av {
+                mark[v as usize] = tag;
+            }
+            bv.iter().all(|&v| mark[v as usize] == tag)
+        }
     }
-    let tag = next_stamp(mark_tag, mark);
-    for &v in av {
-        mark[v] = tag;
-    }
-    bv.iter().all(|&v| mark[v] == tag)
 }
 
 // A reached vertex leaves its degree bucket until its external degree
@@ -848,31 +1104,29 @@ fn indistinguishable(a: &Row, b: &Row, iw: &[usize], mark: &mut [u32], mark_tag:
 #[inline(always)]
 fn visit(
     rows: &mut [Row],
-    iw: &[usize],
-    buckets: &mut DegreeBuckets,
-    lp: &mut Vec<usize>,
-    lp_mass: &mut usize,
-    p: usize,
-    j: usize,
+    iw: &[u32],
+    buckets: &mut DegreeBuckets<'_>,
+    lp: &mut Vec<u32>,
+    lp_mass: &mut u32,
+    p: u32,
+    j: u32,
 ) {
-    if rows[j].weight != 0 && rows[j].reached != p {
-        rows[j].reached = p;
-        *lp_mass += rows[j].weight;
+    let ju = j as usize;
+    let row = rows[ju];
+    if row.weight != 0 && row.reached != p {
+        rows[ju].reached = p;
+        *lp_mass += row.weight;
         buckets.remove(rows, j);
-        let row = rows[j];
-        for &e in &iw[row.start..row.start + row.elements] {
-            if rows[e].len != 0 {
-                let Row {
-                    reached,
-                    prev: mass,
-                    next: external,
-                    ..
-                } = &mut rows[e];
-                if *reached != p {
-                    *reached = p;
-                    *external = *mass;
+        let rs = row.start as usize;
+        let ne = row.elements as usize;
+        for &e in &iw[rs..rs + ne] {
+            let erow = &mut rows[e as usize];
+            if erow.len != 0 {
+                if erow.reached != p {
+                    erow.reached = p;
+                    erow.next = erow.prev;
                 }
-                *external -= row.weight;
+                erow.next -= row.weight;
             }
         }
         lp.push(j);
@@ -884,20 +1138,35 @@ struct QuotientOrder {
     inv_perm: Vec<usize>,
     // Before postordering both endpoints are original vertex IDs.
     parent_by_vertex: Vec<usize>,
-    exact: Option<Vec<usize>>,
+    exact: Option<Vec<u32>>,
+}
+
+fn run_amd_quotient_graph_preloaded(
+    n: usize,
+    dense_threshold: usize,
+    scratch: &mut AmdScratch,
+) -> Result<QuotientOrder> {
+    let adj_ptr = core::mem::take(&mut scratch.adj_ptr);
+    let res = run_amd_quotient_graph_with_scratch(n, &adj_ptr, &[], dense_threshold, true, scratch);
+    scratch.adj_ptr = adj_ptr;
+    res
 }
 
 /// Run Amestoy–Davis–Duff quotient-graph AMD on clean symmetric adjacency `(adj_ptr, adj_idx)`.
 ///
 /// Also recover the elimination tree and exact strict column counts when
 /// every vertex participates in the quotient graph.
-fn run_amd_quotient_graph(
+fn run_amd_quotient_graph_with_scratch(
     n: usize,
     adj_ptr: &[usize],
-    adj_idx: &[usize],
+    adj_idx: &[u32],
     dense_threshold: usize,
+    iw_preloaded: bool,
+    scratch: &mut AmdScratch,
 ) -> Result<QuotientOrder> {
-    if adj_idx.is_empty() {
+    ensure_u32_dim(n)?;
+    let total_edges = adj_ptr[n];
+    if total_edges == 0 {
         return Ok(QuotientOrder {
             perm: (0..n).collect(),
             inv_perm: (0..n).collect(),
@@ -906,92 +1175,140 @@ fn run_amd_quotient_graph(
         });
     }
 
-    let mut is_dense = vec![false; n];
+    let has_dense = !iw_preloaded && (0..n).any(|v| adj_ptr[v + 1] - adj_ptr[v] > dense_threshold);
+    let mut is_dense = Vec::new();
     let mut dense_nodes = Vec::new();
-    for v in 0..n {
-        if adj_ptr[v + 1] - adj_ptr[v] > dense_threshold {
-            is_dense[v] = true;
-            dense_nodes.push(v);
+    if has_dense {
+        is_dense.resize(n, false);
+        for v in 0..n {
+            if adj_ptr[v + 1] - adj_ptr[v] > dense_threshold {
+                is_dense[v] = true;
+                dense_nodes.push(v);
+            }
         }
     }
 
-    // Allocate the two permutation buffers before the transient graph.
-    // Reuse the member-list tails for the inverse once all groups retire.
     let mut raw_perm = Vec::with_capacity(n);
-    let mut member_tail: Vec<usize> = (0..n).collect();
-    let total_edges = adj_ptr[n];
-    let init_iw_cap = total_edges + (total_edges / 5) + (2 * n) + 16;
-    let mut iw = Vec::new();
-    crate::reserve_len(&mut iw, init_iw_cap)?;
-    if dense_nodes.is_empty() {
-        iw.extend_from_slice(adj_idx);
-    }
-    let mut iw_scratch = Vec::new();
-    let mut rows = crate::filled_vec(n, Row::default())?;
+    scratch.member_tail.clear();
+    crate::reserve_len(&mut scratch.member_tail, n)?;
+    scratch.member_tail.extend(0..n as u32);
 
-    // A merged group forms a clique eliminated in list order. Each member
-    // except the last therefore has its successor as its tree parent.
-    let mut member_next = vec![NONE; n];
-    let mut pending = NONE;
-
-    let mut buckets = DegreeBuckets::new(n);
-    let mut n_active = 0_usize;
-
-    // Populate initial quotient graph with non-dense edges; eliminate degree-0 vertices upfront.
-    for v in 0..n {
-        if is_dense[v] {
-            continue;
+    if !iw_preloaded {
+        let init_iw_cap = total_edges + (total_edges / 5) + (2 * n) + 16;
+        if init_iw_cap >= NONE32 as usize {
+            return Err(Error::NumericalInstability {
+                detail: "AMD quotient-graph workspace exceeded u32::MAX".to_owned(),
+            });
         }
-        let (start, d) = if dense_nodes.is_empty() {
-            (adj_ptr[v], adj_ptr[v + 1] - adj_ptr[v])
-        } else {
-            let start = iw.len();
+        scratch.iw.clear();
+        crate::reserve_len(&mut scratch.iw, init_iw_cap)?;
+        if !has_dense {
+            scratch.iw.extend_from_slice(adj_idx);
+        }
+    }
+
+    scratch.rows.clear();
+    crate::reserve_len(&mut scratch.rows, n)?;
+    scratch.rows.resize(n, Row::default());
+
+    scratch.member_next.clear();
+    crate::reserve_len(&mut scratch.member_next, n)?;
+    scratch.member_next.resize(n, NONE32);
+    let mut pending = NONE32;
+
+    scratch.bucket_head.clear();
+    crate::reserve_len(&mut scratch.bucket_head, n)?;
+    scratch.bucket_head.resize(n, NONE32);
+    let mut buckets = DegreeBuckets::new(&mut scratch.bucket_head[..n]);
+    let mut n_active = 0_u32;
+
+    if !has_dense {
+        for v in 0..n {
+            let start = adj_ptr[v];
+            let d = adj_ptr[v + 1] - start;
+            if d == 0 {
+                raw_perm.push(v);
+            } else {
+                scratch.rows[v] = Row {
+                    start: start as u32,
+                    len: d as u32,
+                    elements: 0,
+                    weight: 1,
+                    degree: d as u32,
+                    reached: NONE32,
+                    prev: NONE32,
+                    next: NONE32,
+                };
+                buckets.insert(&mut scratch.rows, v as u32);
+                n_active += 1;
+            }
+        }
+    } else {
+        for v in 0..n {
+            if is_dense[v] {
+                continue;
+            }
+            let start = scratch.iw.len();
             for &u in &adj_idx[adj_ptr[v]..adj_ptr[v + 1]] {
-                if !is_dense[u] {
-                    iw.push(u);
+                if !is_dense[u as usize] {
+                    scratch.iw.push(u);
                 }
             }
-            (start, iw.len() - start)
-        };
-        if d == 0 {
-            // Isolated in the non-dense subgraph: eliminate immediately with zero fill.
-            raw_perm.push(v);
-        } else {
-            rows[v] = Row {
-                start,
-                len: d,
-                elements: 0,
-                weight: 1,
-                degree: d,
-                reached: NONE,
-                prev: NONE,
-                next: NONE,
-            };
-            buckets.insert(&mut rows, v);
-            n_active += 1;
+            let d = scratch.iw.len() - start;
+            if d == 0 {
+                raw_perm.push(v);
+            } else {
+                scratch.rows[v] = Row {
+                    start: start as u32,
+                    len: d as u32,
+                    elements: 0,
+                    weight: 1,
+                    degree: d as u32,
+                    reached: NONE32,
+                    prev: NONE32,
+                    next: NONE32,
+                };
+                buckets.insert(&mut scratch.rows, v as u32);
+                n_active += 1;
+            }
         }
     }
 
-    let mut mark = vec![0_u32; n];
-    let mut mark_tag = 0_u32;
-    // Only the current pivot's reach enters the table. Keep fewer
-    // heads than vertices and compare each colliding pair exactly.
-    let hash_mask = n.div_ceil(4).next_power_of_two() - 1;
-    let mut hash_head = crate::filled_vec(hash_mask + 1, (0, 0))?;
-    // A live vertex and an element cannot have the same ID. Reuse
-    // one key per original ID across every update and both roles.
-    let mut keys = Vec::new();
-    crate::reserve_len(&mut keys, n)?;
-    keys.extend((0..n as u64).map(mix64));
-    let mut lp = Vec::with_capacity(n);
+    if scratch.mark.len() < n {
+        crate::reserve_len(&mut scratch.mark, n)?;
+        scratch.mark.resize(n, 0);
+    }
+    let hash_len = n.div_ceil(4).next_power_of_two();
+    let hash_mask = hash_len - 1;
+    if scratch.hash_head.len() < hash_len {
+        crate::reserve_len(&mut scratch.hash_head, hash_len)?;
+        scratch.hash_head.resize(hash_len, (0, 0));
+    }
+    scratch.lp.clear();
+    crate::reserve_len(&mut scratch.lp, n)?;
 
-    let mut nel = 0_usize;
+    let AmdScratch {
+        iw,
+        iw_scratch,
+        rows,
+        member_next,
+        member_tail,
+        lp,
+        mark,
+        mark_tag,
+        hash_head,
+        hash_tag,
+        ..
+    } = scratch;
+
+    let mut nel = 0_u32;
     while nel < n_active {
         let p = buckets
-            .pop_min(&mut rows)
+            .pop_min(rows)
             .ok_or_else(|| Error::NumericalInstability {
                 detail: "AMD lost an active principal vertex".to_owned(),
             })?;
+        let pu = p as usize;
 
         let Row {
             start,
@@ -999,169 +1316,167 @@ fn run_amd_quotient_graph(
             elements: ne,
             weight: nv_p,
             ..
-        } = rows[p];
+        } = rows[pu];
         nel += nv_p;
-        rows[p].weight = 0;
-        rows[p].len = 0;
-        rows[p].elements = 0;
+        rows[pu].weight = 0;
+        rows[pu].len = 0;
+        rows[pu].elements = 0;
+
+        let start_u = start as usize;
+        let ne_u = ne as usize;
+        let len_u = len as usize;
 
         // Form the exact reach and absorb incident elements. Keep the
         // largest released segment for possible reuse by the new clique.
         lp.clear();
-        let mut lp_mass = 0_usize;
-        let mut released = (len, start);
-        for &e in &iw[start..start + ne] {
-            let row = rows[e];
-            if row.len > released.0 {
-                released = (row.len, row.start);
+        let mut lp_mass = 0_u32;
+        let mut released = (len_u, start_u);
+        for &e in &iw[start_u..start_u + ne_u] {
+            let eu = e as usize;
+            let row = rows[eu];
+            let rlen = row.len as usize;
+            let rstart = row.start as usize;
+            if rlen > released.0 {
+                released = (rlen, rstart);
             }
-            if row.len != 0 {
-                for &j in &iw[row.start..row.start + row.len] {
-                    visit(&mut rows, &iw, &mut buckets, &mut lp, &mut lp_mass, p, j);
+            if rlen != 0 {
+                for &j in &iw[rstart..rstart + rlen] {
+                    visit(rows, iw, &mut buckets, lp, &mut lp_mass, p, j);
                 }
-                rows[e].len = 0;
+                rows[eu].len = 0;
                 // The first pivot incident to this clique is the first
                 // later neighbor of its final member.
-                member_next[member_tail[e]] = p;
+                member_next[member_tail[eu] as usize] = p;
             }
         }
-        for &j in &iw[start + ne..start + len] {
-            visit(&mut rows, &iw, &mut buckets, &mut lp, &mut lp_mass, p, j);
+        for &j in &iw[start_u + ne_u..start_u + len_u] {
+            visit(rows, iw, &mut buckets, lp, &mut lp_mass, p, j);
         }
 
-        // L_p is the exact later neighborhood in the active graph. An
-        // absorbed element is covered by the new clique, and merging only
-        // combines members with identical external sets. A successive member
-        // sees that whole union and the remaining members of its own clique.
-        // Save these strict counts in the retired degree slots.
         let mut member = p;
         let mut count = lp_mass + nv_p;
-        while member != NONE {
-            raw_perm.push(member);
+        while member != NONE32 {
+            let mu = member as usize;
+            raw_perm.push(mu);
             count -= 1;
-            rows[member].degree = count;
-            member = member_next[member];
+            rows[mu].degree = count;
+            member = member_next[mu];
         }
 
         if lp.is_empty() {
             continue;
         }
 
-        // Update approximate external degrees after aggressive absorption.
         let rem_active = n_active - nel;
-        // Visit in reverse reach order. The last member of a class is its
-        // principal and indistinguishable members are appended in reverse
-        // order, exactly as with head insertion into a separate bucket list.
-        // Write only principal vertices into the processed suffix. It
-        // cannot overtake q since each iteration emits at most one vertex.
+        let h_epoch = next_hash_epoch(hash_tag, hash_head);
         let mut first_live = lp.len();
         for q in (0..lp.len()).rev() {
             let i = lp[q];
+            let iu = i as usize;
             let Row {
                 start: base,
                 elements: cur_ei,
                 len: cur_pi,
                 weight: nvi,
                 ..
-            } = rows[i];
+            } = rows[iu];
             let lp_minus_i = lp_mass - nvi;
-            let indices = &mut iw[base..base + cur_pi];
+            let base_u = base as usize;
+            let ei_u = cur_ei as usize;
+            let pi_u = cur_pi as usize;
+            let indices = &mut iw[base_u..base_u + pi_u];
 
             let mut w_e = 0_usize;
             let mut ext_deg = lp_minus_i;
-            let mut h = 0_u64;
+            let mut h = 0_u32;
 
-            for idx in 0..cur_ei {
+            for idx in 0..ei_u {
                 let e = indices[idx];
-                if rows[e].len != 0 {
-                    let rem = rows[e].next; // external mass
+                let eu = e as usize;
+                if rows[eu].len != 0 {
+                    let rem = rows[eu].next; // external mass
                     if rem == 0 {
-                        // Aggressive absorption: L_e \subseteq L_p, but p is
-                        // outside L_e. Retire the element and save its clique
-                        // until we know which member is eliminated first.
-                        rows[e].elements = rows[e].len;
-                        rows[e].len = 0;
-                        rows[e].next = pending;
-                        rows[e].prev = member_tail[e];
+                        rows[eu].elements = rows[eu].len;
+                        rows[eu].len = 0;
+                        rows[eu].next = pending;
+                        rows[eu].prev = member_tail[eu];
                         pending = e;
                     } else {
                         indices[w_e] = e;
                         w_e += 1;
                         ext_deg = ext_deg.saturating_add(rem);
-                        h = h.wrapping_add(keys[e]);
+                        h = h.wrapping_add(hash_id(e));
                     }
                 }
             }
 
             let mut w_v = w_e;
-            for idx in cur_ei..cur_pi {
+            for idx in ei_u..pi_u {
                 let v = indices[idx];
-                if rows[v].weight == 0 || rows[v].reached == p {
+                let r_v = rows[v as usize];
+                if r_v.weight == 0 || r_v.reached == p {
                     continue;
                 }
                 indices[w_v] = v;
                 w_v += 1;
-                ext_deg = ext_deg.saturating_add(rows[v].weight);
-                h = h.wrapping_add(keys[v]);
+                ext_deg = ext_deg.saturating_add(r_v.weight);
+                h = h.wrapping_add(hash_id(v));
             }
 
-            rows[i].elements = w_e;
-            rows[i].len = w_v;
+            rows[iu].elements = w_e as u32;
+            rows[iu].len = w_v as u32;
 
             let max_deg = rem_active - nvi;
-            let prev_bound = rows[i].degree.saturating_sub(nv_p) + lp_minus_i;
-            rows[i].degree = ext_deg.min(prev_bound).min(max_deg);
+            let prev_bound = rows[iu].degree.saturating_sub(nv_p) + lp_minus_i;
+            rows[iu].degree = ext_deg.min(prev_bound).min(max_deg);
 
-            // The bucket holds only already-processed principal rows.
-            // Tags allow lazy clearing without scanning a touched-bucket list.
             let bucket = h as usize & hash_mask;
-            let (pivot, head) = hash_head[bucket];
-            let mut j = if pivot == p + 1 { head } else { NONE };
-            // Reuse the degree link while this vertex is out of its bucket.
-            rows[i].next = j;
-            while j != NONE {
-                if indistinguishable(&rows[i], &rows[j], &iw, &mut mark, &mut mark_tag) {
-                    member_next[member_tail[j]] = i;
-                    member_tail[j] = member_tail[i];
-                    rows[j].weight += nvi;
-                    rows[j].degree = rows[j].degree.saturating_sub(nvi);
-                    rows[i].weight = 0;
-                    rows[i].len = 0;
-                    rows[i].elements = 0;
+            let (epoch, head) = hash_head[bucket];
+            let mut j = if epoch == h_epoch { head } else { NONE32 };
+            rows[iu].next = j;
+            while j != NONE32 {
+                let ju = j as usize;
+                if indistinguishable(&rows[iu], &rows[ju], iw, mark, mark_tag) {
+                    member_next[member_tail[ju] as usize] = i;
+                    member_tail[ju] = member_tail[iu];
+                    rows[ju].weight += nvi;
+                    rows[ju].degree = rows[ju].degree.saturating_sub(nvi);
+                    rows[iu].weight = 0;
+                    rows[iu].len = 0;
+                    rows[iu].elements = 0;
                     break;
                 }
-                j = rows[j].next;
+                j = rows[ju].next;
             }
-            if j == NONE {
-                hash_head[bucket] = (p + 1, i);
+            if j == NONE32 {
+                hash_head[bucket] = (h_epoch, i);
                 first_live -= 1;
                 lp[first_live] = i;
             }
         }
 
-        // Compacting into the suffix preserves the original insertion order.
         let survivors = &lp[first_live..];
         if survivors.len() <= 1 {
-            // A singleton clique adds zero external edges.
             if let Some(&only) = survivors.first() {
-                member_next[member_tail[p]] = only;
-                buckets.insert(&mut rows, only);
+                member_next[member_tail[pu] as usize] = only;
+                buckets.insert(rows, only);
             }
             continue;
         }
 
         for &i in survivors {
-            // Replacing p or an incident absorbed element releases at least
-            // one slot in each surviving quotient row, including after GC.
-            let row = &mut rows[i];
-            let edge = row.start + row.elements;
-            if row.len > row.elements {
-                iw[row.start + row.len] = iw[edge];
+            let row = &mut rows[i as usize];
+            let r_start = row.start as usize;
+            let r_el = row.elements as usize;
+            let r_len = row.len as usize;
+            let edge = r_start + r_el;
+            if r_len > r_el {
+                iw[r_start + r_len] = iw[edge];
             }
             iw[edge] = p;
             row.elements += 1;
             row.len += 1;
-            buckets.insert(&mut rows, i);
+            buckets.insert(rows, i);
         }
 
         let pos = if survivors.len() <= released.0 {
@@ -1169,41 +1484,46 @@ fn run_amd_quotient_graph(
             released.1
         } else {
             if iw.capacity() - iw.len() < survivors.len() {
-                compact_iw(&mut rows, &mut iw, &mut iw_scratch)?;
+                compact_iw(rows, iw, iw_scratch)?;
             }
             let pos = iw.len();
             iw.extend_from_slice(survivors);
             pos
         };
-        rows[p].start = pos;
-        rows[p].len = survivors.len();
-        rows[p].prev = lp_mass;
-        rows[p].reached = NONE; // initialize external mass lazily at the next visit
+        rows[pu].start = pos as u32;
+        rows[pu].len = survivors.len() as u32;
+        rows[pu].prev = lp_mass;
+        rows[pu].reached = NONE32;
     }
 
-    // Order deferred dense vertices last.
     raw_perm.extend_from_slice(&dense_nodes);
-    let inv_perm = inverse_order(n, &raw_perm, member_tail)?;
+    let inv_perm = inverse_order(n, &raw_perm, Vec::with_capacity(n))?;
     let (parent_by_vertex, exact) = if dense_nodes.is_empty() {
-        // Merges append to a surviving principal, so the earliest
-        // candidate is still one of the saved IDs, even after later merges.
-        while pending != NONE {
-            let row = rows[pending];
-            let clique = &iw[row.start..row.start + row.elements];
-            let last_member = row.prev;
-            member_next[last_member] = clique
+        while pending != NONE32 {
+            let row = rows[pending as usize];
+            let rs = row.start as usize;
+            let clique = &iw[rs..rs + (row.elements as usize)];
+            let last_member = row.prev as usize;
+            let earliest = clique
                 .iter()
                 .copied()
-                .min_by_key(|&v| inv_perm[v])
+                .min_by_key(|&v| inv_perm[v as usize])
                 .ok_or_else(|| Error::NumericalInstability {
                     detail: "AMD lost a pending clique".to_owned(),
                 })?;
+            member_next[last_member] = earliest;
             pending = row.next;
         }
-        (
-            member_next,
-            Some(rows.into_iter().map(|r| r.degree).collect()),
-        )
+        let parent_vec: Vec<usize> = member_next[..n]
+            .iter()
+            .map(|&p| if p == NONE32 { NONE } else { p as usize })
+            .collect();
+        scratch.degrees_out.clear();
+        crate::reserve_len(&mut scratch.degrees_out, n)?;
+        scratch
+            .degrees_out
+            .extend(scratch.rows[..n].iter().map(|r| r.degree));
+        (parent_vec, Some(core::mem::take(&mut scratch.degrees_out)))
     } else {
         (etree(adj_ptr, adj_idx, &raw_perm, &inv_perm), None)
     };
@@ -1218,12 +1538,64 @@ fn run_amd_quotient_graph(
 #[cfg(test)]
 mod tests {
     use super::{
-        AmdOrder, DEFAULT_AMD_DENSE_FACTOR, amd_order, amd_order_csc,
+        AmdOrder, DEFAULT_AMD_DENSE_FACTOR, NONE32, QuotientOrder, amd_order, amd_order_csc,
         amd_order_csc_with_dense_factor, amd_order_with_dense_factor, resolve_dense_threshold,
-        strict_lnz_for_order,
+        run_amd_quotient_graph_with_scratch, strict_lnz_for_order, with_amd_scratch,
     };
-    use crate::csc::CscMat;
-    use linearspan_core::Error;
+    use crate::csc::{CscMat, CscView};
+    use linearspan_core::{Error, Result};
+
+    fn full_pattern(a: CscView<'_, f64>) -> Option<(Vec<usize>, Vec<u32>)> {
+        let ptr = a.col_ptr();
+        let rows = a.row_idx();
+        let n = a.ncols();
+        if n >= NONE32 as usize {
+            return None;
+        }
+        let mut next = ptr[..n].to_vec();
+        let mut out = Vec::with_capacity(rows.len());
+        let mut starts = Vec::with_capacity(n + 1);
+        for j in 0..n {
+            starts.push(out.len());
+            let mid = next[j];
+            let tail = &rows[mid..ptr[j + 1]];
+            if tail.first().is_some_and(|&i| i < j) {
+                return None;
+            }
+            let lower = &tail[usize::from(tail.first() == Some(&j))..];
+            for &i in &rows[ptr[j]..mid] {
+                out.push(i as u32);
+            }
+            for &i in lower {
+                let pos = next[i];
+                if pos == ptr[i + 1] || rows[pos] != j {
+                    return None;
+                }
+                next[i] += 1;
+                out.push(i as u32);
+            }
+        }
+        starts.push(out.len());
+        Some((starts, out))
+    }
+
+    fn run_amd_quotient_graph(
+        n: usize,
+        adj_ptr: &[usize],
+        adj_idx: &[u32],
+        dense_threshold: usize,
+    ) -> Result<QuotientOrder> {
+        with_amd_scratch(|scratch| {
+            run_amd_quotient_graph_with_scratch(
+                n,
+                adj_ptr,
+                adj_idx,
+                dense_threshold,
+                false,
+                scratch,
+            )
+        })
+    }
 
     fn assert_valid_permutation(order: &AmdOrder, n: usize) {
         assert_eq!(order.len(), n);
@@ -1458,7 +1830,7 @@ mod tests {
             build_grid_laplacian(13, 17),
             build_grid_laplacian(1, 257),
         ] {
-            let (ptr, rows) = super::full_pattern(matrix.as_view()).unwrap();
+            let (ptr, rows) = full_pattern(matrix.as_view()).unwrap();
             let thresh = resolve_dense_threshold(matrix.nrows(), DEFAULT_AMD_DENSE_FACTOR).unwrap();
             let sym = super::symbolic_analysis(&ptr, &rows, thresh).unwrap();
             let counts =
@@ -1486,7 +1858,7 @@ mod tests {
             .collect();
         let (ptr, rows) = super::canonical_graph(n, &ptr, &rows).unwrap();
         let thresh = resolve_dense_threshold(n, DEFAULT_AMD_DENSE_FACTOR).unwrap();
-        let order = super::run_amd_quotient_graph(n, &ptr, &rows, thresh).unwrap();
+        let order = run_amd_quotient_graph(n, &ptr, &rows, thresh).unwrap();
         assert!(order.exact.is_some());
         assert_eq!(
             order.parent_by_vertex,

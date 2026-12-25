@@ -120,6 +120,15 @@ fn main() -> Result<(), String> {
     let csc = CscMat::from_triplets(n, n, &triplets).map_err(|e| e.to_string())?;
     let sparse_chol = SparseCholesky::factor(&csc).map_err(|e| e.to_string())?;
 
+    // Same simplicial sparsity pattern without strict Gershgorin margin (`diag == 2.50001`,
+    // interior off-diagonal sum `== 2.5`) so `refactor_into` transitions from `diag_dominant`
+    // 4-column panels to the `PivotProbe` left-looking simplicial path with 0 allocations.
+    let nondom_triplets: Vec<(usize, usize, f64)> = triplets
+        .iter()
+        .map(|&(r, c, v)| (r, c, if r == c { 2.500_01 } else { v }))
+        .collect();
+    let csc_nondom = CscMat::from_triplets(n, n, &nondom_triplets).map_err(|e| e.to_string())?;
+
     let scaled_triplets: Vec<(usize, usize, f64)> = triplets
         .iter()
         .map(|&(r, c, v)| (r, c, v * 1e-300))
@@ -286,6 +295,14 @@ fn main() -> Result<(), String> {
         if (tr - n as f64).abs() > 1e-10 {
             return Err(format!("unexpected sparse trace {tr}"));
         }
+
+        // Transition into non-dominant PivotProbe simplicial path with strictly 0 heap allocations.
+        reusable_chol
+            .refactor_into(csc_nondom.as_view(), &mut chol_ws)
+            .map_err(|e| e.to_string())?;
+        reusable_chol
+            .solve_into(&rhs, &mut out, &mut work)
+            .map_err(|e| e.to_string())?;
 
         // Transition into extreme 1e-300 scale and back with strictly 0 heap allocations.
         reusable_chol

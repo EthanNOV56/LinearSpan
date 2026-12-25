@@ -823,7 +823,7 @@ pub(crate) fn factor_supernodal(
     fused: &mut bool,
     scaled: bool,
     scale_exps: &[i32],
-    probes: &mut [PivotProbe],
+    probes: &mut Vec<PivotProbe>,
     c_values: &[f64],
     orig_diag: &[f64],
     front_buf: &mut [f64],
@@ -860,7 +860,8 @@ pub(crate) fn factor_supernodal(
         &mut l_values[..n],
     );
     if !diag_dominant {
-        probes.fill(PivotProbe::default());
+        probes.clear();
+        probes.resize(n, PivotProbe::default());
     }
 
     for s in 0..n_super {
@@ -905,8 +906,9 @@ pub(crate) fn factor_supernodal(
 
         let mut d_cur = desc_head[s];
         if d_cur != u32::MAX {
-            let rs_global_contig = m_s > 0 && (r_s_slice[m_s - 1] - r_s_slice[0] + 1 == m_s);
-            let rs_first = if m_s > 0 { r_s_slice[0] } else { 0 };
+            let rs_global_contig =
+                m_s > 0 && ((r_s_slice[m_s - 1] - r_s_slice[0]) as usize + 1 == m_s);
+            let rs_first = if m_s > 0 { r_s_slice[0] as usize } else { 0 };
             let mut row_map_ready = false;
 
             while d_cur != u32::MAX {
@@ -920,18 +922,19 @@ pub(crate) fn factor_supernodal(
 
                 let k1 = next_row_pos[d] as usize;
                 let mut k2 = k1 + 1;
-                while k2 < m_d && r_d_slice[k2] < s1 {
+                let s1_u32 = s1 as u32;
+                while k2 < m_d && r_d_slice[k2] < s1_u32 {
                     k2 += 1;
                 }
                 let p1 = k2 - k1;
                 let p2 = m_d - k2;
                 let p = p1 + p2;
 
-                let contig_c0 = if r_d_slice[k2 - 1] - r_d_slice[k1] + 1 == p1 {
-                    Some(r_d_slice[k1] - s0)
+                let contig_c0 = if (r_d_slice[k2 - 1] - r_d_slice[k1]) as usize + 1 == p1 {
+                    Some((r_d_slice[k1] as usize) - s0)
                 } else {
                     for (i, &r) in r_d_slice[k1..k2].iter().enumerate() {
-                        rel_rows[i] = (r - s0) as u32;
+                        rel_rows[i] = r - (s0 as u32);
                     }
                     None
                 };
@@ -939,8 +942,8 @@ pub(crate) fn factor_supernodal(
                 let bot_contig_r0 = if p2 == 0 {
                     None
                 } else if rs_global_contig {
-                    if r_d_slice[m_d - 1] - r_d_slice[k2] + 1 == p2 {
-                        let r0 = r_d_slice[k2] - rs_first;
+                    if (r_d_slice[m_d - 1] - r_d_slice[k2]) as usize + 1 == p2 {
+                        let r0 = (r_d_slice[k2] as usize) - rs_first;
                         if contig_c0.is_none() {
                             for i in 0..p2 {
                                 rel_rows[p1 + i] = (r0 + i) as u32;
@@ -949,19 +952,19 @@ pub(crate) fn factor_supernodal(
                         Some(r0)
                     } else {
                         for (i, &r) in r_d_slice[k2..m_d].iter().enumerate() {
-                            rel_rows[p1 + i] = (r - rs_first) as u32;
+                            rel_rows[p1 + i] = r - (rs_first as u32);
                         }
                         None
                     }
                 } else {
                     if !row_map_ready {
                         for (idx, &r) in r_s_slice.iter().enumerate() {
-                            row_map[r] = idx as u32;
+                            row_map[r as usize] = idx as u32;
                         }
                         row_map_ready = true;
                     }
                     for (i, &r) in r_d_slice[k2..m_d].iter().enumerate() {
-                        rel_rows[p1 + i] = row_map[r];
+                        rel_rows[p1 + i] = row_map[r as usize];
                     }
                     let r0 = rel_rows[p1] as usize;
                     if (rel_rows[p - 1] as usize) - r0 + 1 == p2 {
@@ -996,7 +999,7 @@ pub(crate) fn factor_supernodal(
 
                 next_row_pos[d] = k2 as u32;
                 if k2 < m_d {
-                    let next_s = sn.col_to_sn[r_d_slice[k2]] as usize;
+                    let next_s = sn.col_to_sn[r_d_slice[k2] as usize] as usize;
                     desc_next[d] = desc_head[next_s];
                     desc_head[next_s] = d as u32;
                 }
@@ -1168,15 +1171,16 @@ pub(crate) fn factor_supernodal(
                         l11[col * n_s + col] = l_kk;
                         let get = |i: usize, j: usize| {
                             let (hi, lo) = (i.max(j), i.min(j));
+                            let target = hi as u32;
                             (sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1])
-                                .find(|&pos| sym.c_row_idx[pos] == hi)
+                                .find(|&pos| sym.c_row_idx[pos] == target)
                                 .map_or(0.0, |pos| c_values[pos])
                         };
                         for r in (col + 1)..n_s {
                             l11[col * n_s + r] = cert_col.edge(s0 + r, get)?;
                         }
                         for (off, &g_row) in r_s_slice.iter().enumerate() {
-                            l21[col * m_s + off] = cert_col.edge(g_row, get)?;
+                            l21[col * m_s + off] = cert_col.edge(g_row as usize, get)?;
                         }
                     } else {
                         l11[col * n_s + col] = l_kk;
@@ -1300,7 +1304,7 @@ pub(crate) fn factor_supernodal(
                                         ),
                                     });
                                 }
-                                probes[g_row].add(val, pk);
+                                probes[g_row as usize].add(val, pk);
                             }
                         }
                     }
@@ -1371,7 +1375,7 @@ pub(crate) fn factor_supernodal(
 
         // `L_21^{(s)}` is already in place inside `l21_buf[l21_s_base..]`; link directly!
         if m_s > 0 {
-            let first_target = sn.col_to_sn[r_s_slice[0]] as usize;
+            let first_target = sn.col_to_sn[r_s_slice[0] as usize] as usize;
             desc_next[s] = desc_head[first_target];
             desc_head[first_target] = s as u32;
         }

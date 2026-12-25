@@ -119,7 +119,7 @@ impl SparseSelInv {
             let r_start = sym.row_starts[lo];
             let len = sym.l_col_ptr[lo + 1] - sym.l_col_ptr[lo];
             for &hi in &sym.l_row_idx[r_start + 1..r_start + len] {
-                let u_hi = sym.perm[hi];
+                let u_hi = sym.perm[hi as usize];
                 row_counts[u_lo] += 1;
                 row_counts[u_hi] += 1;
             }
@@ -151,7 +151,7 @@ impl SparseSelInv {
             cursor[u_lo] = p_diag + 1;
 
             for (off, &hi) in sym.l_row_idx[r_start + 1..r_start + len].iter().enumerate() {
-                let u_hi = sym.perm[hi];
+                let u_hi = sym.perm[hi as usize];
                 let z_idx = base + 1 + off;
 
                 // Entry at row = u_hi, col = u_lo
@@ -411,7 +411,7 @@ impl SparseCholesky {
                 let r_start = sym.row_starts[lo];
                 let len = sym.l_col_ptr[lo + 1] - base;
                 for (off, &hi) in sym.l_row_idx[r_start + 1..r_start + len].iter().enumerate() {
-                    let u_hi = sym.perm[hi];
+                    let u_hi = sym.perm[hi as usize];
                     let idx = base + 1 + off;
                     let v = checked_solution(z_values[idx], e_lo + self.exp_at(u_hi))?;
                     restored[idx] = if v == 0.0 { 0.0 } else { v };
@@ -563,7 +563,7 @@ impl SparseCholesky {
         // Step 1: Accumulate Y = Z_{R, R} * L_{R, B} exploiting symmetry of Z_{R, R} and
         // chordal supernode contiguity (`len_c == d - b`).
         for b in 0..d {
-            let c = rows[b];
+            let c = rows[b] as usize;
             let m = d - b;
             let z_c_start = sym.l_col_ptr[c] - panel_end_ptr;
             let z_c_end = sym.l_col_ptr[c + 1] - panel_end_ptr;
@@ -815,7 +815,11 @@ pub fn sparse_spd_trace_ainv_b_with_workspace(
             let p = sym.inv_perm[u];
             let lo = p.min(q);
             let hi = p.max(q);
-            if lo != hi && factor.col_rows(lo)[1..].binary_search(&hi).is_err() {
+            if lo != hi
+                && factor.col_rows(lo)[1..]
+                    .binary_search(&(hi as u32))
+                    .is_err()
+            {
                 return Err(Error::InvalidInput {
                     detail: format!(
                         "sparse_spd_trace_ainv_b entry ({u}, {v}) lies outside filled Cholesky pattern"
@@ -865,7 +869,7 @@ pub fn sparse_spd_trace_ainv_b_with_workspace(
                 z_values[sym.l_col_ptr[lo]]
             } else {
                 let rel = factor.col_rows(lo)[1..]
-                    .binary_search(&hi)
+                    .binary_search(&(hi as u32))
                     .map_err(|_| Error::InvalidInput {
                         detail: format!(
                             "sparse_spd_trace_ainv_b entry ({u}, {v}) lies outside filled Cholesky pattern"

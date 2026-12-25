@@ -231,3 +231,73 @@ fn supernodal_3d_grid_certifies_nondominant_spd_and_fails_closed_on_indefinite_r
         assert_eq!(chol.log_det().to_bits(), fresh.log_det().to_bits());
     }
 }
+
+#[test]
+fn simplicial_2d_neighboring_grids_certify_dominant_nondominant_and_reject_indefinite() {
+    for side in [39_usize, 40, 49, 50, 51] {
+        let n = side * side;
+        let build_2d_dirichlet = |diag_val: f64| -> CscMat {
+            let mut triplets = Vec::with_capacity(3 * n);
+            for r in 0..side {
+                for c in 0..side {
+                    let u = r * side + c;
+                    triplets.push((u, u, diag_val));
+                    if c + 1 < side {
+                        triplets.push((u + 1, u, -1.0));
+                    }
+                    if r + 1 < side {
+                        triplets.push((u + side, u, -1.0));
+                    }
+                }
+            }
+            CscMat::from_triplets(n, n, &triplets).unwrap()
+        };
+
+        let rhs: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).cos() + 0.25).collect();
+        // `4.05` has strict Gershgorin margin (4-column dominant panel path); `4.0` has zero
+        // interior Gershgorin margin (SPD via Dirichlet boundary, exercising `PivotProbe` path).
+        let spd_dom = build_2d_dirichlet(4.05);
+        let spd_nondom = build_2d_dirichlet(4.0);
+        let sym = SymbolicSparseCholesky::analyze(spd_dom.as_view()).unwrap();
+        let mut ws = Workspace::new();
+
+        for mat in [&spd_dom, &spd_nondom] {
+            let fresh = SparseCholesky::factor(mat).unwrap();
+            let mut three_phase =
+                SparseCholesky::factor_with_symbolic(&sym, mat.as_view(), &mut ws).unwrap();
+            assert_eq!(fresh.log_det().to_bits(), three_phase.log_det().to_bits());
+            let sol = fresh.solve(&rhs).unwrap();
+            let sol_3p = three_phase.solve(&rhs).unwrap();
+            assert_eq!(sol, sol_3p);
+
+            let mut ax = vec![0.0_f64; n];
+            for c in 0..n {
+                if let Some((rows, vals)) = mat.col_entries(c) {
+                    for (&r, &v) in rows.iter().zip(vals) {
+                        ax[r] += v * sol[c];
+                        if r != c {
+                            ax[c] += v * sol[r];
+                        }
+                    }
+                }
+            }
+            let res_sq: f64 = ax.iter().zip(&rhs).map(|(a, b)| (a - b) * (a - b)).sum();
+            let rhs_sq: f64 = rhs.iter().map(|b| b * b).sum();
+            assert!((res_sq / rhs_sq).sqrt() <= 1e-12);
+
+            // Positive-diagonal indefinite shift (`diag = 3.5 > 0`, fails mid-elimination Schur
+            // complement): must reject with `NotPositiveDefinite` and recover on valid `refactor_into`.
+            let indef = build_2d_dirichlet(3.5);
+            assert!(matches!(
+                three_phase.refactor_into(indef.as_view(), &mut ws),
+                Err(Error::NotPositiveDefinite { .. })
+            ));
+            assert!(matches!(
+                three_phase.solve(&rhs),
+                Err(Error::InvalidInput { .. })
+            ));
+            three_phase.refactor_into(mat.as_view(), &mut ws).unwrap();
+            assert_eq!(three_phase.log_det().to_bits(), fresh.log_det().to_bits());
+        }
+    }
+}
