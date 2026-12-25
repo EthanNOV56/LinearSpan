@@ -211,15 +211,11 @@ fn scale_or_zero_mat(mut c: MatMut<'_, f64>, beta: f64) {
         return;
     }
     if let Some(flat) = c.try_as_col_major_slice_mut() {
-        for v in flat {
-            *v *= beta;
-        }
+        crate::simd::scal_dispatch(beta, flat);
         return;
     }
     if let Some(flat) = c.try_as_row_major_slice_mut() {
-        for v in flat {
-            *v *= beta;
-        }
+        crate::simd::scal_dispatch(beta, flat);
         return;
     }
     let nrows = c.nrows();

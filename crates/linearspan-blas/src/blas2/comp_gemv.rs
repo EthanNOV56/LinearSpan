@@ -239,6 +239,12 @@ fn compensated_gemv_checked<const TRANS: bool>(
         return Ok(());
     }
 
+    if crate::simd::try_compensated_gemv_avx2(op, alpha, x, beta, y, |i, old| {
+        eval_row_exact(op, i, alpha, x, beta, old)
+    })? {
+        return Ok(());
+    }
+
     let row_major = op.try_strided_row_major();
     for (i, yi) in y.iter_mut().enumerate() {
         let old = if beta == 0.0 { 0.0 } else { *yi };

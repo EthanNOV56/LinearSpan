@@ -14,17 +14,28 @@ use linearspan_core::{
 
 use crate::blas1::with_fma;
 use crate::blas3::check_factor_size;
-use crate::simd::{axpy_dispatch, scal_dispatch};
+use crate::simd::{
+    add_slices_dispatch, axpy_dispatch, mirror_lower_to_upper_fast, scal_dispatch, scan_fast_path,
+    sub_slices_dispatch, try_axpy_mixed_avx2, try_commit_binary_mixed_avx2,
+    try_dot2_accum_chunks_avx2, try_fused_binary_alloc_avx2, try_slice_exp_lt_avx2,
+    try_slices_exp_lt2_avx2,
+};
 
 /// Mask clearing the IEEE-754 binary64 sign bit.
 const ABS_MASK: u64 = 0x7fff_ffff_ffff_ffff;
 
-/// Magnitude bits of $2^{1022}$ (`0.5 * 2^1023`): any two values within this bound are
-/// finite and their sum or difference cannot overflow `f64::MAX`.
-const HALF_MAX_BITS: u64 = 0x7fd0_0000_0000_0000;
+/// Biased exponent ceiling `2046` (`|v| < 2^1023 <= 0.5 * f64::MAX`): any two operands below this
+/// exponent ceiling are finite and their sum or difference cannot overflow `f64::MAX`.
+const ADD_SAFE_EXP: u32 = 2046;
 
-/// Magnitude bits of $2^{510}$: for $|\alpha| \le 2^{510}$, $|x| \le 2^{510}$, and
-/// $|y| \le 2^{1022}$, $|\alpha x + y| \le 2^{1020} + 2^{1022} < \text{f64::MAX}$.
+/// Biased exponent ceiling `2045` (`|v| < 2^1022 <= 0.25 * f64::MAX`).
+const QUARTER_MAX_EXP: u32 = 2045;
+
+/// Biased exponent ceiling `1534` (`|v| < 2^511`).
+const MUL_SAFE_EXP: u32 = 1534;
+
+/// Magnitude bits of $2^{510}$: for $|\alpha| \le 2^{510}$, $|x| < 2^{511}$, and
+/// $|y| < 2^{1022}$, $|\alpha x + y| < 2^{1021} + 2^{1022} < \text{f64::MAX}$.
 const SQRT_HALF_MAX_BITS: u64 = 0x5fd0_0000_0000_0000;
 
 /// Magnitude bits of $1.0$ (`2^0`).
@@ -43,6 +54,11 @@ impl BinaryOp {
             Self::Add => a + b,
             Self::Sub => a - b,
         }
+    }
+
+    #[inline(always)]
+    const fn is_sub(self) -> bool {
+        matches!(self, Self::Sub)
     }
 
     #[inline(always)]
@@ -80,42 +96,59 @@ fn validate_same_shape(
 }
 
 #[inline]
-fn slice_within_bits(values: &[f64], max_abs_bits: u64) -> bool {
-    values.iter().fold(true, |ok, &v| {
-        ok & ((v.to_bits() & ABS_MASK) <= max_abs_bits)
+fn slice_exp_lt(values: &[f64], exp_limit: u32) -> bool {
+    if let Some(ok) = try_slice_exp_lt_avx2(values, exp_limit) {
+        return ok;
+    }
+    let max_bits = u64::from(exp_limit) << 52;
+    values
+        .iter()
+        .fold(true, |ok, &v| ok & ((v.to_bits() & ABS_MASK) < max_bits))
+}
+
+#[inline]
+fn slices_exp_lt2(a: &[f64], exp_a: u32, b: &[f64], exp_b: u32) -> bool {
+    if let Some(ok) = try_slices_exp_lt2_avx2(a, exp_a, b, exp_b) {
+        return ok;
+    }
+    let lim_a = u64::from(exp_a) << 52;
+    let lim_b = u64::from(exp_b) << 52;
+    a.iter().zip(b).fold(true, |ok, (&va, &vb)| {
+        ok & ((va.to_bits() & ABS_MASK) < lim_a) & ((vb.to_bits() & ABS_MASK) < lim_b)
     })
 }
 
-/// Returns `true` when every entry of `a` is finite and has `|v| <= f64::from_bits(max_abs_bits)`.
-///
-/// Since `max_abs_bits <= f64::MAX.to_bits() < f64::INFINITY.to_bits()`, any `NaN` or `±Inf`
-/// has masked bits `>= 0x7ff0_0000_0000_0000 > max_abs_bits` and returns `false`.
+/// Returns `true` when every entry of `a` has biased exponent strictly `< exp_limit` (`<= 2047`).
+/// Scans backwards so leading columns/rows stay cache-warm for the subsequent forward commit.
 #[inline]
-fn mat_within_bits(a: MatRef<'_, f64>, max_abs_bits: u64) -> bool {
+fn mat_exp_lt(a: MatRef<'_, f64>, exp_limit: u32) -> bool {
     if a.is_empty() {
         return true;
     }
     if let Some(flat) = a.try_as_col_major_slice() {
-        return slice_within_bits(flat, max_abs_bits);
+        return slice_exp_lt(flat, exp_limit);
     }
     if let Some(flat) = a.try_as_row_major_slice() {
-        return slice_within_bits(flat, max_abs_bits);
+        return slice_exp_lt(flat, exp_limit);
     }
     if let Some((data, cs)) = a.try_strided_col_major() {
         let nrows = a.nrows();
         return (0..a.ncols())
-            .all(|j| slice_within_bits(&data[j * cs..j * cs + nrows], max_abs_bits));
+            .rev()
+            .all(|j| slice_exp_lt(&data[j * cs..j * cs + nrows], exp_limit));
     }
     if let Some((data, rs)) = a.try_strided_row_major() {
         let ncols = a.ncols();
         return (0..a.nrows())
-            .all(|i| slice_within_bits(&data[i * rs..i * rs + ncols], max_abs_bits));
+            .rev()
+            .all(|i| slice_exp_lt(&data[i * rs..i * rs + ncols], exp_limit));
     }
+    let max_bits = u64::from(exp_limit) << 52;
     let cols = if a.col_stride() == 0 { 1 } else { a.ncols() };
     let rows = if a.row_stride() == 0 { 1 } else { a.nrows() };
     for j in 0..cols {
         for i in 0..rows {
-            if (a[(i, j)].to_bits() & ABS_MASK) > max_abs_bits {
+            if (a[(i, j)].to_bits() & ABS_MASK) >= max_bits {
                 return false;
             }
         }
@@ -123,10 +156,49 @@ fn mat_within_bits(a: MatRef<'_, f64>, max_abs_bits: u64) -> bool {
     true
 }
 
-fn preflight_binary(a: MatRef<'_, f64>, b: MatRef<'_, f64>, op: BinaryOp) -> Result<()> {
-    if mat_within_bits(a, HALF_MAX_BITS) && mat_within_bits(b, HALF_MAX_BITS) {
-        return Ok(());
+/// Zipped backward dual-matrix exponent check keeping the head of BOTH `a` and `b` hot in L1/L2/L3.
+#[inline]
+fn mats_exp_lt2(a: MatRef<'_, f64>, exp_a: u32, b: MatRef<'_, f64>, exp_b: u32) -> bool {
+    if a.is_empty() {
+        return true;
     }
+    if let (Some(sa), Some(sb)) = (a.try_as_col_major_slice(), b.try_as_col_major_slice()) {
+        return slices_exp_lt2(sa, exp_a, sb, exp_b);
+    }
+    if let (Some(sa), Some(sb)) = (a.try_as_row_major_slice(), b.try_as_row_major_slice()) {
+        return slices_exp_lt2(sa, exp_a, sb, exp_b);
+    }
+    if let (Some((da, csa)), Some((db, csb))) =
+        (a.try_strided_col_major(), b.try_strided_col_major())
+    {
+        let nrows = a.nrows();
+        return (0..a.ncols()).rev().all(|j| {
+            slices_exp_lt2(
+                &da[j * csa..j * csa + nrows],
+                exp_a,
+                &db[j * csb..j * csb + nrows],
+                exp_b,
+            )
+        });
+    }
+    if let (Some((da, rsa)), Some((db, rsb))) =
+        (a.try_strided_row_major(), b.try_strided_row_major())
+    {
+        let ncols = a.ncols();
+        return (0..a.nrows()).rev().all(|i| {
+            slices_exp_lt2(
+                &da[i * rsa..i * rsa + ncols],
+                exp_a,
+                &db[i * rsb..i * rsb + ncols],
+                exp_b,
+            )
+        });
+    }
+    mat_exp_lt(a, exp_a) && mat_exp_lt(b, exp_b)
+}
+
+#[cold]
+fn preflight_binary_slow(a: MatRef<'_, f64>, b: MatRef<'_, f64>, op: BinaryOp) -> Result<()> {
     validate_finite_mat_named("a", a)?;
     validate_finite_mat_named("b", b)?;
     let cols = if a.col_stride() == 0 && b.col_stride() == 0 {
@@ -152,33 +224,18 @@ fn preflight_binary(a: MatRef<'_, f64>, b: MatRef<'_, f64>, op: BinaryOp) -> Res
 }
 
 #[inline]
+fn preflight_binary(a: MatRef<'_, f64>, b: MatRef<'_, f64>, op: BinaryOp) -> Result<()> {
+    if mats_exp_lt2(a, ADD_SAFE_EXP, b, ADD_SAFE_EXP) {
+        return Ok(());
+    }
+    preflight_binary_slow(a, b, op)
+}
+
+#[inline]
 fn commit_binary_slices(dst: &mut [f64], a: &[f64], b: &[f64], op: BinaryOp) {
-    let (cd, rd) = dst.as_chunks_mut::<4>();
-    let (ca, ra) = a.as_chunks::<4>();
-    let (cb, rb) = b.as_chunks::<4>();
     match op {
-        BinaryOp::Add => {
-            for ((d, x), y) in cd.iter_mut().zip(ca).zip(cb) {
-                d[0] = x[0] + y[0];
-                d[1] = x[1] + y[1];
-                d[2] = x[2] + y[2];
-                d[3] = x[3] + y[3];
-            }
-            for ((d, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
-                *d = x + y;
-            }
-        }
-        BinaryOp::Sub => {
-            for ((d, x), y) in cd.iter_mut().zip(ca).zip(cb) {
-                d[0] = x[0] - y[0];
-                d[1] = x[1] - y[1];
-                d[2] = x[2] - y[2];
-                d[3] = x[3] - y[3];
-            }
-            for ((d, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
-                *d = x - y;
-            }
-        }
+        BinaryOp::Add => add_slices_dispatch(dst, a, b),
+        BinaryOp::Sub => sub_slices_dispatch(dst, a, b),
     }
 }
 
@@ -237,6 +294,9 @@ fn commit_binary(mut dst: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64
         }
         return;
     }
+    if try_commit_binary_mixed_avx2(&mut dst, a, b, op.is_sub()) {
+        return;
+    }
     if dst.row_stride() <= dst.col_stride() {
         for j in 0..ncols {
             for i in 0..nrows {
@@ -250,6 +310,29 @@ fn commit_binary(mut dst: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64
             }
         }
     }
+}
+
+fn mat_binary_alloc(a: MatRef<'_, f64>, b: MatRef<'_, f64>, op: BinaryOp) -> Result<Mat<f64>> {
+    validate_same_shape(op.name(), "a", a.shape(), "b", b.shape())?;
+    check_factor_size(a)?;
+    if a.is_empty() {
+        return Mat::<f64>::try_zeros(a.nrows(), a.ncols());
+    }
+    if let (Some(sa), Some(sb)) = (a.try_as_col_major_slice(), b.try_as_col_major_slice()) {
+        let mut out = Mat::<f64>::try_zeros(a.nrows(), a.ncols())?;
+        if let Some(d) = out.try_as_col_major_slice_mut()
+            && try_fused_binary_alloc_avx2(d, sa, sb, op.is_sub())
+        {
+            return Ok(out);
+        }
+        preflight_binary_slow(a, b, op)?;
+        commit_binary(out.as_mut(), a, b, op);
+        return Ok(out);
+    }
+    preflight_binary(a, b, op)?;
+    let mut out = Mat::<f64>::try_zeros(a.nrows(), a.ncols())?;
+    commit_binary(out.as_mut(), a, b, op);
+    Ok(out)
 }
 
 /// Compute the checked elementwise matrix sum $D \leftarrow A + B$ into `dst` with
@@ -322,14 +405,7 @@ pub fn mat_add_into(dst: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>
 /// [`Error::NumericalInstability`] if any entry overflows `f64::MAX`, or
 /// [`Error::AllocationFailed`] if output allocation fails.
 pub fn mat_add(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-    validate_same_shape("mat_add", "a", a.shape(), "b", b.shape())?;
-    check_factor_size(a)?;
-    if !a.is_empty() {
-        preflight_binary(a, b, BinaryOp::Add)?;
-    }
-    let mut out = Mat::<f64>::try_zeros(a.nrows(), a.ncols())?;
-    commit_binary(out.as_mut(), a, b, BinaryOp::Add);
-    Ok(out)
+    mat_binary_alloc(a, b, BinaryOp::Add)
 }
 
 /// Compute the checked elementwise matrix difference $D \leftarrow A - B$ into `dst` with
@@ -397,14 +473,7 @@ pub fn mat_sub_into(dst: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>
 /// [`Error::NumericalInstability`] if any entry overflows `f64::MAX`, or
 /// [`Error::AllocationFailed`] if output allocation fails.
 pub fn mat_sub(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-    validate_same_shape("mat_sub", "a", a.shape(), "b", b.shape())?;
-    check_factor_size(a)?;
-    if !a.is_empty() {
-        preflight_binary(a, b, BinaryOp::Sub)?;
-    }
-    let mut out = Mat::<f64>::try_zeros(a.nrows(), a.ncols())?;
-    commit_binary(out.as_mut(), a, b, BinaryOp::Sub);
-    Ok(out)
+    mat_binary_alloc(a, b, BinaryOp::Sub)
 }
 
 /// Update `y` in place via $Y \leftarrow \alpha X + Y$ using fused multiply-add with
@@ -443,9 +512,14 @@ pub fn mat_axpy_in_place(alpha: f64, x: MatRef<'_, f64>, mut y: MatMut<'_, f64>)
         return Ok(());
     }
 
-    let safe_fast = (alpha.to_bits() & ABS_MASK) <= SQRT_HALF_MAX_BITS
-        && mat_within_bits(x, SQRT_HALF_MAX_BITS)
-        && mat_within_bits(y.as_ref(), HALF_MAX_BITS);
+    let alpha_abs_bits = alpha.to_bits() & ABS_MASK;
+    let safe_fast = if alpha_abs_bits <= ONE_BITS {
+        mats_exp_lt2(x, QUARTER_MAX_EXP, y.as_ref(), QUARTER_MAX_EXP)
+    } else if alpha_abs_bits <= SQRT_HALF_MAX_BITS {
+        mats_exp_lt2(x, MUL_SAFE_EXP, y.as_ref(), QUARTER_MAX_EXP)
+    } else {
+        false
+    };
     if !safe_fast {
         validate_finite_mat_named("x", x)?;
         validate_finite_mat_named("y", y.as_ref())?;
@@ -516,6 +590,9 @@ pub fn mat_axpy_in_place(alpha: f64, x: MatRef<'_, f64>, mut y: MatMut<'_, f64>)
         }
         return Ok(());
     }
+    if try_axpy_mixed_avx2(alpha, x, &mut y) {
+        return Ok(());
+    }
     let col_order = y.row_stride() <= y.col_stride();
     with_fma(|| {
         if col_order {
@@ -567,15 +644,15 @@ pub fn mat_scal_in_place(alpha: f64, mut a: MatMut<'_, f64>) -> Result<()> {
     }
 
     let alpha_abs_bits = alpha.to_bits() & ABS_MASK;
-    let safe_a_bits = if alpha_abs_bits <= ONE_BITS {
-        f64::MAX.to_bits()
+    let safe_a_exp = if alpha_abs_bits <= ONE_BITS {
+        2047_u32
     } else {
         // alpha_biased is in 1023..=2046, so |alpha| < 2^(alpha_biased - 1022).
-        // Requiring |a| <= 2^(2045 - alpha_biased) (biased exponent 3068 - alpha_biased >= 1022)
+        // Requiring biased exponent < (3068 - alpha_biased) (|a| < 2^(2045 - alpha_biased))
         // guarantees |alpha * a| < 2^1023 < f64::MAX.
-        (3068 - (alpha_abs_bits >> 52)) << 52
+        (3068 - (alpha_abs_bits >> 52)) as u32
     };
-    if !mat_within_bits(a.as_ref(), safe_a_bits) {
+    if !mat_exp_lt(a.as_ref(), safe_a_exp) {
         let a_ref = a.as_ref();
         validate_finite_mat_named("a", a_ref)?;
         for j in 0..a_ref.ncols() {
@@ -675,22 +752,19 @@ pub fn mirror_lower_to_upper_in_place(mut a: MatMut<'_, f64>) -> Result<()> {
     let n = validate_square_mat(a.as_ref())?;
     check_factor_size(a.as_ref())?;
     let a_ref = a.as_ref();
-    for j in 0..n {
-        let col_tail = a_ref.submatrix(j, j, n - j, 1)?;
-        validate_finite_mat_named("a", col_tail).map_err(|err| match err {
-            Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
-                name,
-                index: j * n + j + index,
-            },
-            other => other,
-        })?;
-    }
-    for j in 0..n {
-        for i in (j + 1)..n {
-            let v = a[(i, j)];
-            a[(j, i)] = v;
+    if !scan_fast_path::<false>(a_ref, true) {
+        for j in 0..n {
+            let col_tail = a_ref.submatrix(j, j, n - j, 1)?;
+            validate_finite_mat_named("a", col_tail).map_err(|err| match err {
+                Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
+                    name,
+                    index: j * n + j + index,
+                },
+                other => other,
+            })?;
         }
     }
+    mirror_lower_to_upper_fast(&mut a);
     Ok(())
 }
 
@@ -724,26 +798,24 @@ pub fn mirror_lower_to_upper_in_place(mut a: MatMut<'_, f64>) -> Result<()> {
 /// [`Error::InvalidInput`] if the logical byte count overflows `usize`, or
 /// [`Error::NonFiniteInput`] at the earliest canonical column-major offset `j * n + i`
 /// in the upper triangle ($i \le j$) that is `NaN` or infinite.
-pub fn mirror_upper_to_lower_in_place(mut a: MatMut<'_, f64>) -> Result<()> {
+pub fn mirror_upper_to_lower_in_place(a: MatMut<'_, f64>) -> Result<()> {
     let n = validate_square_mat(a.as_ref())?;
     check_factor_size(a.as_ref())?;
     let a_ref = a.as_ref();
-    for j in 0..n {
-        let col_head = a_ref.submatrix(0, j, j + 1, 1)?;
-        validate_finite_mat_named("a", col_head).map_err(|err| match err {
-            Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
-                name,
-                index: j * n + index,
-            },
-            other => other,
-        })?;
-    }
-    for j in 0..n {
-        for i in 0..j {
-            let v = a[(i, j)];
-            a[(j, i)] = v;
+    if !scan_fast_path::<false>(a_ref.transpose(), true) {
+        for j in 0..n {
+            let col_head = a_ref.submatrix(0, j, j + 1, 1)?;
+            validate_finite_mat_named("a", col_head).map_err(|err| match err {
+                Error::NonFiniteInput { name, index } => Error::NonFiniteInput {
+                    name,
+                    index: j * n + index,
+                },
+                other => other,
+            })?;
         }
     }
+    let mut at = a.transpose_mut();
+    mirror_lower_to_upper_fast(&mut at);
     Ok(())
 }
 
@@ -789,9 +861,11 @@ impl Dot2Accum {
     fn add_slices(&mut self, a: &[f64], b: &[f64]) {
         let (chunks_a, rem_a) = a.as_chunks::<4>();
         let (chunks_b, rem_b) = b.as_chunks::<4>();
-        for (ca, cb) in chunks_a.iter().zip(chunks_b) {
-            for k in 0..4 {
-                dot2_step(&mut self.s[k], &mut self.c[k], &mut self.m[k], ca[k], cb[k]);
+        if !try_dot2_accum_chunks_avx2(&mut self.s, &mut self.c, &mut self.m, chunks_a, chunks_b) {
+            for (ca, cb) in chunks_a.iter().zip(chunks_b) {
+                for k in 0..4 {
+                    dot2_step(&mut self.s[k], &mut self.c[k], &mut self.m[k], ca[k], cb[k]);
+                }
             }
         }
         for (&x, &y) in rem_a.iter().zip(rem_b) {

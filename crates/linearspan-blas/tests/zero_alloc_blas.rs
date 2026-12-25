@@ -647,9 +647,29 @@ fn main() {
 
         let nm = if cfg!(miri) { 8 } else { 16 };
         let ma = Mat::from_fn(nm, nm, |i, j| ((i + j * 2 + 1) % 13) as f64 * 0.1 - 0.6);
+        let ma_rm = ma.to_row_major();
         let mb = Mat::from_fn(nm, nm, |i, j| ((i * 3 + j + 1) % 11) as f64 * 0.1 - 0.5);
+        let mb_rm = mb.to_row_major();
         let mut mdst = Mat::<f64>::zeros(nm, nm);
+        let mut mdst_rm = Mat::<f64>::zeros_row_major(nm, nm);
         let mut msym = ma.clone();
+        let n_rem = if cfg!(miri) { 12 } else { 31 };
+        let a_rem_rm =
+            Mat::from_fn_row_major(n_rem, n_rem, |i, j| ((i * 3 + j + 1) % 17) as f64 * 0.05);
+        let b_rem_cm = Mat::from_fn(n_rem, n_rem, |i, j| ((i + j * 5 + 1) % 19) as f64 * 0.04);
+        let mut c_rem_rm = Mat::<f64>::zeros_row_major(n_rem, n_rem);
+        let mut rem_ws = Workspace::new();
+        gemm_into(
+            0.0,
+            c_rem_rm.as_mut(),
+            1.0,
+            a_rem_rm.as_ref(),
+            b_rem_cm.as_ref(),
+            Par::Seq,
+            &mut rem_ws,
+        )
+        .unwrap();
+        let rem_ws_cap = rem_ws.capacity_bytes();
         let mut ltri = Mat::from_fn(nm, nm, |i, j| {
             if i < j {
                 f64::NAN
@@ -685,9 +705,23 @@ fn main() {
             assert!(wd.is_finite() && wd_c == 1.0);
 
             mat_add_into(mdst.as_mut(), ma.as_ref(), mb.as_ref()).unwrap();
+            mat_add_into(mdst.as_mut(), ma_rm.as_ref(), mb.as_ref()).unwrap();
             mat_sub_into(mdst.as_mut(), ma.as_ref(), mb.as_ref()).unwrap();
+            mat_sub_into(mdst_rm.as_mut(), ma.as_ref(), mb_rm.as_ref()).unwrap();
             mat_scal_in_place(0.5, mdst.as_mut()).unwrap();
             mat_axpy_in_place(0.5, ma.as_ref(), mdst.as_mut()).unwrap();
+            mat_axpy_in_place(0.25, ma_rm.as_ref(), mdst.as_mut()).unwrap();
+            gemm_into(
+                0.25,
+                c_rem_rm.as_mut(),
+                1.0,
+                a_rem_rm.as_ref(),
+                b_rem_cm.as_ref(),
+                Par::Seq,
+                &mut rem_ws,
+            )
+            .unwrap();
+            assert_eq!(rem_ws.capacity_bytes(), rem_ws_cap);
             msym[(0, nm - 1)] = f64::NAN;
             mirror_lower_to_upper_in_place(msym.as_mut()).unwrap();
             msym[(nm - 1, 0)] = f64::NAN;
@@ -704,7 +738,9 @@ fn main() {
             tvec.copy_from_slice(&sx);
             trmv_lower_t_in_place(ltri.as_ref(), &mut tvec).unwrap();
             compensated_gemv_into(0.0, &mut cgemv_y, 1.0, ma.as_ref(), &sx).unwrap();
+            compensated_gemv_into(0.25, &mut cgemv_y, 0.75, ma_rm.as_ref(), &sx).unwrap();
             compensated_gemv_t_into(0.5, &mut cgemv_y, 1.0, ma.as_ref(), &sy).unwrap();
+            compensated_gemv_t_into(0.25, &mut cgemv_y, -0.5, ma_rm.as_ref(), &sy).unwrap();
             compensated_gemv_into(
                 0.0,
                 &mut cgemv_cancel_y,

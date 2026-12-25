@@ -3,21 +3,25 @@
 #![forbid(unsafe_code)]
 
 use std::arch::x86_64::{
-    __m128d, __m256d, __m256i, _mm_fmadd_pd, _mm_mul_pd, _mm_set1_pd, _mm256_add_epi64,
-    _mm256_and_si256, _mm256_castpd_si256, _mm256_castpd256_pd128, _mm256_cmpgt_epi64,
-    _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_mul_pd, _mm256_or_si256, _mm256_permute2f128_pd,
-    _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_si256, _mm256_testz_si256,
-    _mm256_unpackhi_pd, _mm256_unpacklo_pd,
+    __m128d, __m256d, __m256i, _mm_cvtsd_f64, _mm_fmadd_pd, _mm_mul_pd, _mm_set1_pd,
+    _mm256_add_epi64, _mm256_and_si256, _mm256_castpd_si256, _mm256_castpd256_pd128,
+    _mm256_cmpgt_epi64, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_mul_pd, _mm256_or_si256,
+    _mm256_permute2f128_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_si256,
+    _mm256_testz_si256, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
 };
 
 use linearspan_core::{MatMut, MatRef};
 
-use super::packing::{DirectColumns, KC, MR, NR, cache_blocking, packed_a_elems, packed_b_elems};
-use super::x86_avx2::{
-    Acc8x6, accumulate_8x6_columns, accumulate_8x6_packed, overwrite_columns, stream_tile,
+use super::packing::{
+    DirectPlan, KC, MICRO_KC, MR, NR, TALL_L1_B_COLS_MAX, cache_blocking, packed_a_elems,
+    packed_b_elems, round_up_mr,
 };
-use super::x86_avx2_blas12::ordinary_strips;
-use super::x86_avx2_direct::{loadu_pd2, loadu_pd4, storeu_pd2, storeu_pd4};
+use super::x86_avx2::{Acc8x6, accumulate_8x6_packed, overwrite_columns, stream_tile};
+use super::x86_avx2_blas12::{ordinary_strips, scan_fast_path};
+use super::x86_avx2_direct::{
+    accumulate_8x6_columns, loadu_pd2, loadu_pd4, storeu_pd2, storeu_pd4,
+};
+use super::x86_avx2_small::{LeftPanel, RightPanel, gemm_tile_colmajor_avx2};
 use crate::products::{END, FIRST, ordinary};
 
 /// With 16-row strips, 12 accumulators leave room for three broadcasts and one A vector.
@@ -179,6 +183,63 @@ pub(super) fn commit_scalar_entry(slot: &mut f64, val: f64, alpha: f64, beta: f6
     }
 }
 
+/// Vectorized column-major writeback of `mr_tile` (`1..=7`) contiguous rows from `(top, bot)`
+/// registers into `col_slice[..mr_tile]` with zero `[[f64; 8]; 6]` stack spill.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn commit_col_rem_avx2(
+    col_slice: &mut [f64],
+    top: __m256d,
+    bot: __m256d,
+    mr_tile: usize,
+    alpha: f64,
+    beta: f64,
+    first_k: bool,
+) {
+    let eff_beta = if first_k { beta } else { 1.0 };
+    let (rem_vec, mut off) = if mr_tile >= 4 {
+        commit_col4_avx2(
+            &mut col_slice[..4],
+            top,
+            _mm256_set1_pd(alpha),
+            _mm256_set1_pd(eff_beta),
+            eff_beta,
+        );
+        (bot, 4_usize)
+    } else {
+        (top, 0_usize)
+    };
+    let lo2 = _mm256_castpd256_pd128(rem_vec);
+    if (mr_tile & 2) != 0 {
+        commit_col2_avx2(
+            &mut col_slice[off..off + 2],
+            lo2,
+            _mm_set1_pd(alpha),
+            _mm_set1_pd(eff_beta),
+            eff_beta,
+        );
+        off += 2;
+        if (mr_tile & 1) != 0 {
+            let hi2 = _mm256_extractf128_pd::<1>(rem_vec);
+            commit_scalar_entry(
+                &mut col_slice[off],
+                _mm_cvtsd_f64(hi2),
+                alpha,
+                beta,
+                first_k,
+            );
+        }
+    } else if (mr_tile & 1) != 0 {
+        commit_scalar_entry(
+            &mut col_slice[off],
+            _mm_cvtsd_f64(lo2),
+            alpha,
+            beta,
+            first_k,
+        );
+    }
+}
+
 /// Vectorized row-major writeback of a single `6`-column row `(left4, right2)` into `row_slice`.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
@@ -329,28 +390,31 @@ fn commit_tile_rect_8x6_slow(
         }
     }
 
-    // Bottom-edge row remainder (`mr_tile < 8`) or arbitrary non-unit-strided fallback.
-    let cols = acc.to_cols();
+    // Bottom-edge row remainder (`mr_tile < 8`) on unit-stride column-major output.
     if c.is_col_major() && (c.row_stride() == 1 || mr_tile == 1) {
-        for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
+        let cols_ymm = [
+            (acc.c00, acc.c10),
+            (acc.c01, acc.c11),
+            (acc.c02, acc.c12),
+            (acc.c03, acc.c13),
+            (acc.c04, acc.c14),
+            (acc.c05, acc.c15),
+        ];
+        let mut all_ok = true;
+        for (dj, &(top, bot)) in cols_ymm.iter().enumerate().take(nr_tile) {
             if let Some(col_s) = c.col_slice_mut(i_base, j_base + dj, mr_tile) {
-                for (slot, &val) in col_s.iter_mut().zip(col_vals.iter()) {
-                    commit_scalar_entry(slot, val, alpha, beta, first_k);
-                }
+                commit_col_rem_avx2(col_s, top, bot, mr_tile, alpha, beta, first_k);
             } else {
-                for (di, &val) in col_vals.iter().enumerate().take(mr_tile) {
-                    commit_scalar_entry(
-                        &mut c[(i_base + di, j_base + dj)],
-                        val,
-                        alpha,
-                        beta,
-                        first_k,
-                    );
-                }
+                all_ok = false;
+                break;
             }
         }
-        return;
+        if all_ok {
+            return;
+        }
     }
+
+    let cols = acc.to_cols();
 
     for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
         for (di, &val) in col_vals.iter().enumerate().take(mr_tile) {
@@ -841,14 +905,14 @@ pub(super) fn pack_overwrite_strips_checked_avx2(
     check_flag_or_packed(_mm256_or_si256(flag0, flag1), packed)
 }
 
-/// Fast ordinary-range check for a matrix view, including thin remainder panels (`< 64`
-/// entries) that fall below `scan_fast_path`'s size threshold.
+/// Fast ordinary-range check for a matrix view, running AVX2 directly on unit-strided views of
+/// all sizes (including `< 64` remainder panels).
 #[inline]
 pub(super) fn is_ordinary_mat_fast(a: MatRef<'_, f64>) -> bool {
     if a.is_empty() {
         return true;
     }
-    if crate::simd::scan_fast_path::<true>(a, false) {
+    if scan_fast_path::<true>(a, false) {
         return true;
     }
     if a.nrows().saturating_mul(a.ncols()) < 64 {
@@ -864,7 +928,134 @@ pub(super) fn is_ordinary_mat_fast(a: MatRef<'_, f64>) -> bool {
     false
 }
 
-/// Sequential BLIS packed GEMM with fused pack+check on the first `A` and `B` panels.
+/// Outlined stack-packed `B` (`n <= 48, k <= MICRO_KC`) driver for tall column-major `A`
+/// (`lda > 2 * mc_cap`, e.g. `(4096 x 32) * (32 x 32)`): packs `B` once into L1d (`<= 24 KiB`)
+/// and iterates `ir` outer, `jr` inner so every `8 x k` slice of `A` (`<= 4 KiB`) stays hot in
+/// L1d and L1 dTLB across all `jr` strips with zero `Workspace` allocation and zero `A` packing.
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Outlined stack-buffered L1-resident B driver isolates 24 KiB stack frame from hot paths."
+)]
+pub(super) fn gemm_tall_l1_b_avx2<const CHECK: bool>(
+    beta: f64,
+    c: &mut MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    a_data: &[f64],
+    lda: usize,
+    row_off: usize,
+    col_off: usize,
+) -> bool {
+    let (m, n, k) = (c.nrows(), c.ncols(), a.ncols());
+    let mut pack_b = [0.0_f64; TALL_L1_B_COLS_MAX * MICRO_KC];
+    let pb_len = packed_b_elems(n, k);
+    let pb_buf = &mut pack_b[..pb_len];
+
+    if CHECK {
+        if !pack_b_panel_avx2::<true>(b, 0, k, col_off, n, pb_buf) {
+            return false;
+        }
+        if !is_ordinary_mat_fast(a) || (beta != 0.0 && !is_ordinary_mat_fast(c.as_ref())) {
+            return false;
+        }
+    } else {
+        pack_b_panel_avx2::<false>(b, 0, k, col_off, n, pb_buf);
+    }
+
+    let aligned_a = m.is_multiple_of(MR) && lda.is_multiple_of(MR) && row_off.is_multiple_of(MR);
+    let a_chunks = a_data.as_chunks::<MR>().0;
+    let a_step = lda / MR;
+    let full_jr = n / NR * NR;
+
+    for ir in (0..m).step_by(MR) {
+        let mr_tile = (m - ir).min(MR);
+        if aligned_a {
+            let a_row_chunks = &a_chunks[(row_off + ir) / MR..];
+            for jr in (0..full_jr).step_by(NR) {
+                let pb = pb_buf[jr * k..jr * k + NR * k].as_chunks::<NR>().0;
+                let acc =
+                    super::x86_avx2_small::accum_8x_w_packed_b::<6>(a_row_chunks, a_step, pb, k);
+                commit_tile_rect_8x6(c, ir, jr, MR, NR, acc, alpha, beta, true);
+            }
+            if full_jr < n {
+                let pb = &pb_buf[full_jr * k..full_jr * k + NR * k];
+                gemm_tile_colmajor_avx2(
+                    c,
+                    ir,
+                    full_jr,
+                    MR,
+                    n - full_jr,
+                    k,
+                    LeftPanel::ColMajor {
+                        data: a_data,
+                        lda,
+                        row0: row_off + ir,
+                        col0: 0,
+                    },
+                    RightPanel::Packed(pb),
+                    alpha,
+                    beta,
+                    true,
+                );
+            }
+        } else {
+            let lp = LeftPanel::ColMajor {
+                data: a_data,
+                lda,
+                row0: row_off + ir,
+                col0: 0,
+            };
+            for jr in (0..n).step_by(NR) {
+                let nr_tile = (n - jr).min(NR);
+                let pb = &pb_buf[jr * k..jr * k + NR * k];
+                gemm_tile_colmajor_avx2(
+                    c,
+                    ir,
+                    jr,
+                    mr_tile,
+                    nr_tile,
+                    k,
+                    lp,
+                    RightPanel::Packed(pb),
+                    alpha,
+                    beta,
+                    true,
+                );
+            }
+        }
+    }
+    true
+}
+
+/// Compute effective `(max_mc, max_nc)` panel caps fitting strictly within `scratch.len()`
+/// (guaranteeing transposed row-major `C` calls never exceed caller `WorkspaceFrame` budgets).
+#[inline]
+pub(super) fn effective_panel_caps(
+    m: usize,
+    n: usize,
+    max_kc: usize,
+    scratch_len: usize,
+    plan: DirectPlan<'_>,
+) -> (usize, usize) {
+    let (mc_cap, nc_cap) = cache_blocking();
+    let max_mc = if plan.left.is_none() {
+        m.min(mc_cap)
+    } else {
+        0
+    };
+    if plan.right.is_some() {
+        return (max_mc, n.min(nc_cap));
+    }
+    let avail_strips = scratch_len / max_kc.max(1);
+    let b_strips_cap = avail_strips.saturating_sub(round_up_mr(max_mc)) / NR * NR;
+    let eff_nc_cap = nc_cap.min(b_strips_cap.max(NR));
+    (max_mc, n.min(eff_nc_cap))
+}
+
+/// Sequential BLIS packed/direct GEMM with fused pack+check on the first `A` and `B` panels.
 /// Certifies 100% of `A`, `B`, and active `C` BEFORE the very first write to `C`.
 /// Returns `false` (leaving `C` untouched) if any entry is non-ordinary or unsupported.
 #[target_feature(enable = "avx2,fma")]
@@ -879,24 +1070,37 @@ pub(super) fn gemm_slab_packed_checked_avx2(
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     scratch: &mut [f64],
-    direct: Option<DirectColumns<'_>>,
+    plan: DirectPlan<'_>,
 ) -> bool {
+    if let Some(dl) = plan.left
+        && dl.tall_l1_b
+    {
+        return gemm_tall_l1_b_avx2::<true>(beta, &mut c, alpha, a, b, dl.data, dl.stride, 0, 0);
+    }
+
     let (m, n, k) = (c.nrows(), c.ncols(), a.ncols());
-    let (mc_cap, nc_cap) = cache_blocking();
-    let left = direct.and_then(|d| d.left);
-    let max_mc = if left.is_none() { m.min(mc_cap) } else { 0 };
-    let max_nc = if direct.is_none() { n.min(nc_cap) } else { 0 };
+    let mc_cap = cache_blocking().0;
     let max_kc = k.min(KC);
-    let (pack_a, rest) = scratch.split_at_mut(packed_a_elems(max_mc, max_kc));
-    let pack_b = &mut rest[..packed_b_elems(max_nc, max_kc)];
+    let (max_mc, max_nc) = effective_panel_caps(m, n, max_kc, scratch.len(), plan);
+    let pa_cap = packed_a_elems(max_mc, max_kc);
+    let pb_cap = if plan.right.is_none() {
+        packed_b_elems(max_nc, max_kc)
+    } else {
+        0
+    };
+    if pa_cap + pb_cap > scratch.len() {
+        return false;
+    }
+    let (pack_a, rest) = scratch.split_at_mut(pa_cap);
+    let pack_b = &mut rest[..pb_cap];
 
     // 1. Pack & verify panel (0, 0) of B and A, then verify any remaining regions + active C
     //    strictly BEFORE any write to C.
-    let nc0 = n.min(nc_cap);
-    let kc0 = k.min(KC);
+    let nc0 = max_nc;
+    let kc0 = max_kc;
     let mc0 = m.min(mc_cap);
 
-    if direct.is_none() {
+    if plan.right.is_none() {
         if !pack_b_panel_avx2::<true>(b, 0, kc0, 0, nc0, pack_b) {
             return false;
         }
@@ -918,7 +1122,7 @@ pub(super) fn gemm_slab_packed_checked_avx2(
         return false;
     }
 
-    if left.is_none() {
+    if plan.left.is_none() {
         let pa_used = packed_a_elems(mc0, kc0);
         if !pack_a_panel_avx2::<true>(a, 0, mc0, 0, kc0, &mut pack_a[..pa_used]) {
             return false;
@@ -945,28 +1149,32 @@ pub(super) fn gemm_slab_packed_checked_avx2(
         return false;
     }
 
-    // 2. All active operands are certified ordinary; panel (0, 0) of A and B is already packed.
+    // 2. All active operands are certified ordinary; panel (0, 0) of packed A / B is ready.
+    let col_c = c.is_col_major() && (m <= 1 || c.row_stride() == 1);
+    let left_chunks = plan
+        .left
+        .map(|dl| (dl.data.as_chunks::<MR>().0, dl.stride / MR));
     let mut j0 = 0_usize;
     while j0 < n {
-        let nc = (n - j0).min(nc_cap);
+        let nc = (n - j0).min(max_nc.max(1));
         let mut p0 = 0_usize;
         while p0 < k {
             let kc = (k - p0).min(KC);
             let first_k = p0 == 0;
-            if direct.is_none() && !(j0 == 0 && p0 == 0) {
+            if plan.right.is_none() && !(j0 == 0 && p0 == 0) {
                 pack_b_panel_avx2::<false>(b, p0, kc, j0, nc, pack_b);
             }
 
             let mut i0 = 0_usize;
             while i0 < m {
                 let mc = (m - i0).min(mc_cap);
-                let pa_used = if left.is_some() {
+                let pa_used = if plan.left.is_some() {
                     0
                 } else {
                     packed_a_elems(mc, kc)
                 };
                 let pack_a_mc = &mut pack_a[..pa_used];
-                if left.is_none() && !(j0 == 0 && p0 == 0 && i0 == 0) {
+                if plan.left.is_none() && !(j0 == 0 && p0 == 0 && i0 == 0) {
                     pack_a_panel_avx2::<false>(a, i0, mc, p0, kc, pack_a_mc);
                 }
 
@@ -974,16 +1182,58 @@ pub(super) fn gemm_slab_packed_checked_avx2(
                 let a_step = MR * kc;
                 for jr in (0..nc).step_by(NR) {
                     let nr_tile = (nc - jr).min(NR);
-                    let cols = direct.map(|d| d.columns(j0 + jr, nr_tile, p0, kc));
+                    if col_c && nr_tile < NR {
+                        let rp = match plan.right {
+                            Some(dr) => RightPanel::ColMajor {
+                                data: dr.data,
+                                ldb: dr.stride,
+                                row0: p0,
+                                col0: j0 + jr,
+                            },
+                            None => RightPanel::Packed(&pack_b[jr * kc..jr * kc + b_step]),
+                        };
+                        for ir in (0..mc).step_by(MR) {
+                            let mr_tile = (mc - ir).min(MR);
+                            let lp = match plan.left {
+                                Some(dl) => LeftPanel::ColMajor {
+                                    data: dl.data,
+                                    lda: dl.stride,
+                                    row0: i0 + ir,
+                                    col0: p0,
+                                },
+                                None => LeftPanel::Packed(&pack_a_mc[ir * kc..ir * kc + a_step]),
+                            };
+                            gemm_tile_colmajor_avx2(
+                                &mut c,
+                                i0 + ir,
+                                j0 + jr,
+                                mr_tile,
+                                nr_tile,
+                                kc,
+                                lp,
+                                rp,
+                                alpha,
+                                beta,
+                                first_k,
+                            );
+                        }
+                        continue;
+                    }
+
+                    let cols = plan.right.map(|dr| dr.columns(j0 + jr, nr_tile, p0, kc));
                     for ir in (0..mc).step_by(MR) {
                         let mr_tile = (mc - ir).min(MR);
                         let acc = if let Some(columns) = cols {
-                            let (rows, step) = if let Some((data, step)) = left {
+                            let (rows, step) = if let Some((data, step)) = left_chunks {
                                 (&data[p0 * step + (i0 + ir) / MR..], step)
                             } else {
                                 (pack_a_mc[ir * kc..].as_chunks::<MR>().0, 1)
                             };
                             accumulate_8x6_columns::<false>(rows, step, columns)
+                        } else if let Some((data, step)) = left_chunks {
+                            let rows = &data[p0 * step + (i0 + ir) / MR..];
+                            let pb = pack_b[jr * kc..jr * kc + b_step].as_chunks::<NR>().0;
+                            super::x86_avx2_small::accum_8x_w_packed_b::<6>(rows, step, pb, kc)
                         } else {
                             let pa = &pack_a_mc[ir * kc..ir * kc + a_step];
                             let pb = &pack_b[jr * kc..jr * kc + b_step];

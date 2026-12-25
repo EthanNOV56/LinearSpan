@@ -17,25 +17,25 @@
     reason = "Runtime-checked calls to AVX2+FMA microkernels."
 )]
 
-use std::arch::x86_64::{
-    __m256d, _mm256_castpd128_pd256, _mm256_castpd256_pd128, _mm256_extractf128_pd,
-    _mm256_fmadd_pd, _mm256_insertf128_pd, _mm256_set1_pd, _mm256_setzero_pd,
-};
+use std::arch::x86_64::{__m256d, _mm256_fmadd_pd, _mm256_set1_pd, _mm256_setzero_pd};
 
 use super::stream::{
     StripPanel, commit_scalar_entry, commit_tile_lower_8x6, commit_tile_rect_8x6,
-    gemm_slab_packed_checked_avx2, is_ordinary_mat_fast, pack_a_panel_avx2, pack_b_panel_avx2,
-    pack_overwrite_strips_checked_avx2,
+    effective_panel_caps, gemm_slab_packed_checked_avx2, gemm_tall_l1_b_avx2, is_ordinary_mat_fast,
+    pack_a_panel_avx2, pack_b_panel_avx2, pack_overwrite_strips_checked_avx2,
 };
 use super::x86_avx2_direct::{
-    loadu_pd2, loadu_pd4, prefetch_tile, storeu_pd2, storeu_pd4, try_gemm_direct_small_avx2_fma,
-    try_syrk_lower_direct_small_avx2_fma,
+    accumulate_8x6_columns, loadu_pd4, overwrite_strips, prefetch_tile, storeu_pd4,
+    try_checked_stream, try_syrk_lower_direct_small_avx2_fma,
+};
+use super::x86_avx2_small::{
+    LeftPanel, RightPanel, gemm_tile_colmajor_avx2, try_gemm_direct_small_avx2_fma,
 };
 use crate::blas3::scale_or_zero_symmetric;
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::packing::{
-    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectColumns, KC, MICRO_KC, MR, NR, STREAM_DIM_MAX,
+    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectPlan, KC, MICRO_KC, MR, NR, STREAM_DIM_MAX,
     blis_single_slab_scratch_elems, cache_blocking, distribute_columns, is_small_gemm,
     is_small_symmetric, mc, mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6,
     pack_b_panel, pack_b_weighted_micro_6, pack_b_weighted_panel, pack_overwrite_strips,
@@ -143,6 +143,7 @@ macro_rules! rank1_update_8x6 {
         pair!(c04, c05, c14, c15, {});
     }};
 }
+pub(super) use rank1_update_8x6;
 
 /// The packed streams are contiguous. Unroll twice to avoid the extra
 /// register spills of a longer loop while preserving increasing FMA order.
@@ -176,23 +177,6 @@ pub(super) fn stream_tile<const P: bool>(
     let mut acc = Acc8x6::zero();
     for (p, col) in a.chunks(step).enumerate() {
         let left = take(col);
-        rank1_update_8x6!(acc, left, [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]], P);
-    }
-    acc
-}
-
-/// Six unit-stride B columns. P pairs the top FMAs on packed overwrites.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-pub(super) fn accumulate_8x6_columns<const P: bool>(
-    a: &[[f64; MR]],
-    step: usize,
-    b: [&[f64]; NR],
-) -> Acc8x6 {
-    let [b0, b1, b2, b3, b4, b5] = b;
-    let mut acc = Acc8x6::zero();
-    for p in 0..b0.len() {
-        let left = &a[p * step];
         rank1_update_8x6!(acc, left, [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]], P);
     }
     acc
@@ -287,83 +271,6 @@ fn gemm_slab_small_avx2_fma(
             jr += NR;
         }
         p0 += kc;
-    }
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn overwrite_strips<
-    const WIDTH: usize,
-    const PACKED: bool,
-    const ENDS: bool,
-    const SINGLE: bool,
->(
-    a: &[f64],
-    b: &[f64],
-    c: &mut [f64],
-    panel: StripPanel,
-    first: bool,
-) {
-    let (rows, depth, ldc) = (panel.rows, panel.depth, panel.ldc);
-    let a = a.as_chunks::<4>().0;
-    let c = c.as_chunks_mut::<4>().0;
-    debug_assert!(!ENDS || (first && rows == 16 && !PACKED));
-    let step = panel.lda / 4;
-    let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| &b[j * panel.ldb..j * panel.ldb + depth]);
-    let zero = _mm256_setzero_pd();
-    for strip in 0..rows / 16 {
-        let i = 4 * strip;
-        let data = &a[if PACKED { i * depth } else { i }..];
-        let mut acc = [[zero; 4]; WIDTH];
-        for p in 0..depth {
-            let v = cols.map(|col| _mm256_set1_pd(col[p]));
-            for r in 0..4 {
-                let x = if PACKED {
-                    // The two eight-row halves each contain one vector pair per depth.
-                    let half = &data.as_chunks::<2>().0[r / 2 * depth..][..depth];
-                    loadu_pd4(&half[p][r % 2])
-                } else if ENDS {
-                    let vals = data[p * step..p * step + 4].as_flattened();
-                    if r == 0 {
-                        let tail = &data[p * step + ldc / 4 - 1];
-                        let head = _mm256_castpd128_pd256(loadu_pd2(&vals.as_chunks::<2>().0[0]));
-                        _mm256_insertf128_pd::<1>(head, loadu_pd2(&tail.as_chunks::<2>().0[1]))
-                    } else {
-                        loadu_pd4(&vals[2..14].as_chunks::<4>().0[r - 1])
-                    }
-                } else {
-                    loadu_pd4(&data[p * step + r])
-                };
-                for j in 0..WIDTH {
-                    acc[j][r] = _mm256_fmadd_pd(x, v[j], acc[j][r]);
-                }
-            }
-        }
-        // Match the packed kernel's KC boundaries. Only the first
-        // block overwrites C without reading it (alpha=1, beta=0).
-        for (j, result) in acc.iter().enumerate() {
-            if ENDS {
-                let col = &mut c[j * (ldc / 4)..(j + 1) * (ldc / 4)];
-                let flat = col.as_flattened_mut();
-                let pairs = flat.as_chunks_mut::<2>().0;
-                storeu_pd2(&mut pairs[0], _mm256_castpd256_pd128(result[0]));
-                let tail = _mm256_extractf128_pd::<1>(result[0]);
-                storeu_pd2(&mut pairs[ldc / 2 - 1], tail);
-                let middle = flat[2..14].as_chunks_mut::<4>().0;
-                for (dst, &val) in middle.iter_mut().zip(&result[1..]) {
-                    storeu_pd4(dst, val);
-                }
-                continue;
-            }
-            let dst = j * (ldc / 16) + strip;
-            for (slot, &value) in c.as_chunks_mut::<4>().0[dst].iter_mut().zip(result) {
-                let y = if SINGLE || first {
-                    value
-                } else {
-                    _mm256_fmadd_pd(_mm256_set1_pd(1.), value, loadu_pd4(slot))
-                };
-                storeu_pd4(slot, y);
-            }
-        }
     }
 }
 
@@ -603,7 +510,7 @@ fn gemm_slab_packed_avx2_fma(
     row_off: usize,
     col_off: usize,
     scratch: &mut [f64],
-    direct: Option<DirectColumns<'_>>,
+    plan: DirectPlan<'_>,
 ) {
     let (m, n, k) = (c_slab.nrows(), c_slab.ncols(), a.ncols());
     if m == 0 || n == 0 {
@@ -614,14 +521,31 @@ fn gemm_slab_packed_avx2_fma(
         return;
     }
 
-    let (mc_cap, nc_cap) = cache_blocking();
+    if let Some(dl) = plan.left
+        && dl.tall_l1_b
+    {
+        gemm_tall_l1_b_avx2::<false>(
+            beta,
+            &mut c_slab,
+            alpha,
+            a,
+            b,
+            dl.data,
+            dl.stride,
+            row_off,
+            col_off,
+        );
+        return;
+    }
+
+    let mc_cap = cache_blocking().0;
     // LU, pivoted QR and bidiagonalization subtract a shallow product.
     // Reuse one packed B strip across all rows. Stream A only if aligned
     // and within four MC x KC panels, limiting cache misses.
     if alpha == -1.
         && beta == 1.
         && k <= MICRO_KC
-        && direct.is_none()
+        && plan.right.is_none()
         && b.is_row_major()
         && c_slab.is_col_major()
         && let Some((data, lda)) = a.try_strided_col_major()
@@ -655,34 +579,42 @@ fn gemm_slab_packed_avx2_fma(
         return;
     }
 
-    let left = direct.and_then(|d| d.left);
-    let max_mc = if left.is_none() { m.min(mc_cap) } else { 0 };
-    let max_nc = if direct.is_none() { n.min(nc_cap) } else { 0 };
     let max_kc = k.min(KC);
-    let (pack_a, rest) = scratch.split_at_mut(packed_a_elems(max_mc, max_kc));
-    let pack_b = &mut rest[..packed_b_elems(max_nc, max_kc)];
+    let (max_mc, max_nc) = effective_panel_caps(m, n, max_kc, scratch.len(), plan);
+    let pa_cap = packed_a_elems(max_mc, max_kc);
+    let pb_cap = if plan.right.is_none() {
+        packed_b_elems(max_nc, max_kc)
+    } else {
+        0
+    };
+    let (pack_a, rest) = scratch.split_at_mut(pa_cap);
+    let pack_b = &mut rest[..pb_cap];
 
+    let col_c = c_slab.is_col_major() && (m <= 1 || c_slab.row_stride() == 1);
+    let left_chunks = plan
+        .left
+        .map(|dl| (dl.data.as_chunks::<MR>().0, dl.stride / MR));
     let mut j0 = 0_usize;
     while j0 < n {
-        let nc = (n - j0).min(nc_cap);
+        let nc = (n - j0).min(max_nc.max(1));
         let mut p0 = 0_usize;
         while p0 < k {
             let kc = (k - p0).min(KC);
             let first_k = p0 == 0;
-            if direct.is_none() {
+            if plan.right.is_none() {
                 pack_b_panel_avx2::<false>(b, p0, kc, col_off + j0, nc, pack_b);
             }
 
             let mut i0 = 0_usize;
             while i0 < m {
                 let mc = (m - i0).min(mc_cap);
-                let pa_used = if left.is_some() {
+                let pa_used = if plan.left.is_some() {
                     0
                 } else {
                     packed_a_elems(mc, kc)
                 };
                 let pack_a_mc = &mut pack_a[..pa_used];
-                if left.is_none() {
+                if plan.left.is_none() {
                     pack_a_panel_avx2::<false>(a, row_off + i0, mc, p0, kc, pack_a_mc);
                 }
 
@@ -690,16 +622,60 @@ fn gemm_slab_packed_avx2_fma(
                 let a_step = MR * kc;
                 for jr in (0..nc).step_by(NR) {
                     let nr_tile = (nc - jr).min(NR);
-                    let cols = direct.map(|d| d.columns(col_off + j0 + jr, nr_tile, p0, kc));
+                    if col_c && nr_tile < NR {
+                        let rp = match plan.right {
+                            Some(dr) => RightPanel::ColMajor {
+                                data: dr.data,
+                                ldb: dr.stride,
+                                row0: p0,
+                                col0: col_off + j0 + jr,
+                            },
+                            None => RightPanel::Packed(&pack_b[jr * kc..jr * kc + b_step]),
+                        };
+                        for ir in (0..mc).step_by(MR) {
+                            let mr_tile = (mc - ir).min(MR);
+                            let lp = match plan.left {
+                                Some(dl) => LeftPanel::ColMajor {
+                                    data: dl.data,
+                                    lda: dl.stride,
+                                    row0: row_off + i0 + ir,
+                                    col0: p0,
+                                },
+                                None => LeftPanel::Packed(&pack_a_mc[ir * kc..ir * kc + a_step]),
+                            };
+                            gemm_tile_colmajor_avx2(
+                                &mut c_slab,
+                                i0 + ir,
+                                j0 + jr,
+                                mr_tile,
+                                nr_tile,
+                                kc,
+                                lp,
+                                rp,
+                                alpha,
+                                beta,
+                                first_k,
+                            );
+                        }
+                        continue;
+                    }
+
+                    let cols = plan
+                        .right
+                        .map(|dr| dr.columns(col_off + j0 + jr, nr_tile, p0, kc));
                     for ir in (0..mc).step_by(MR) {
                         let mr_tile = (mc - ir).min(MR);
                         let acc = if let Some(columns) = cols {
-                            let (rows, step) = if let Some((data, step)) = left {
-                                (&data[p0 * step + (i0 + ir) / MR..], step)
+                            let (rows, step) = if let Some((data, step)) = left_chunks {
+                                (&data[p0 * step + (row_off + i0 + ir) / MR..], step)
                             } else {
                                 (pack_a_mc[ir * kc..].as_chunks::<MR>().0, 1)
                             };
                             accumulate_8x6_columns::<false>(rows, step, columns)
+                        } else if let Some((data, step)) = left_chunks {
+                            let rows = &data[p0 * step + (row_off + i0 + ir) / MR..];
+                            let pb = pack_b[jr * kc..jr * kc + b_step].as_chunks::<NR>().0;
+                            super::x86_avx2_small::accum_8x_w_packed_b::<6>(rows, step, pb, kc)
                         } else {
                             let pa = &pack_a_mc[ir * kc..ir * kc + a_step];
                             let pb = &pack_b[jr * kc..jr * kc + b_step];
@@ -917,66 +893,81 @@ pub(crate) fn try_gemm_fused_checked(
     if !has_avx2_fma() {
         return false;
     }
-    let (m, n, k) = (c.nrows(), c.ncols(), a.ncols());
-    if is_small_gemm(m, n, k)
-        || (m <= DIRECT_SMALL_DIM_MAX && n <= DIRECT_SMALL_DIM_MAX && k <= DIRECT_SMALL_K_MAX)
+    let (orig_m, orig_n, k) = (c.nrows(), c.ncols(), a.ncols());
+    if is_small_gemm(orig_m, orig_n, k)
+        || (orig_m <= DIRECT_SMALL_DIM_MAX
+            && orig_n <= DIRECT_SMALL_DIM_MAX
+            && k <= DIRECT_SMALL_K_MAX)
     {
         return false;
     }
-    let mc_cap = mc();
+
+    // Preserve the alignment-peeled scratch-free stream for compact `m % 16 == 0` FFF/CCC panels.
+    if par == Par::Seq && alpha == 1.0 && beta == 0.0 && try_checked_stream(c, a, b) {
+        return true;
+    }
+
+    let orig_budget = blis_single_slab_scratch_elems(orig_m, orig_n, k);
+    let (mut c_view, a, b) = if !c.is_col_major() && c.is_row_major() {
+        (
+            c.reborrow_mut().transpose_mut(),
+            b.transpose(),
+            a.transpose(),
+        )
+    } else {
+        (c.reborrow_mut(), a, b)
+    };
+    let (m, n) = (c_view.nrows(), c_view.ncols());
+
     let min_dim = if cfg!(miri) { 17 } else { 48 };
     let min_depth = if cfg!(miri) { 17 } else { 96 };
 
     // 1. Single-KC sequential compact `alpha = 1, beta = 0` overwrites (`m % 16 == 0`,
-    //    col-major A and B): packing A in L1-dTLB-friendly `mc` panels verifies 100% of A
-    //    in one pass with zero strided remainder scans and zero parallel barrier overhead.
-    //    Multi-KC (`k > KC`) and parallel overwrites keep the flat single-pass `clean_factors` /
-    //    `ordinary_matrix` + `overwrite_full_rows` path.
-    if alpha == 1.0 && beta == 0.0 && m.min(n) >= min_dim && k >= min_depth {
-        let (left, right, storage) = if c.is_row_major() {
-            (b.transpose(), a.transpose(), c.try_as_row_major_slice_mut())
-        } else {
-            (a, b, c.try_as_col_major_slice_mut())
-        };
-        if left.nrows().is_multiple_of(16)
-            && left.is_col_major()
-            && right.is_col_major()
-            && let Some(out) = storage
-        {
-            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
-            return unsafe { overwrite_full_rows(out, left, right, par, ws, true) }
-                .unwrap_or(false);
-        }
+    //    col-major A and B).
+    if alpha == 1.0
+        && beta == 0.0
+        && m.min(n) >= min_dim
+        && k >= min_depth
+        && m.is_multiple_of(16)
+        && a.is_col_major()
+        && b.is_col_major()
+        && m.saturating_mul(k) <= orig_budget
+        && let Some(out) = c_view.try_as_col_major_slice_mut()
+    {
+        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+        return unsafe { overwrite_full_rows(out, a, b, par, ws, true) }.unwrap_or(false);
     }
 
-    // 2. General sequential packed BLIS GEMM with fused pack+check on panel (0, 0).
-    //    Keep small L1/L2-resident `<= 64` compact overwrites on zero-pack streaming.
-    if !cfg!(miri) && alpha == 1.0 && beta == 0.0 && m <= 64 && n <= 64 && k <= 64 {
-        return false;
-    }
+    // 2. General sequential packed/direct BLIS GEMM with fused pack+check on panel (0, 0).
     #[cfg(feature = "rayon")]
     {
-        let split_dim = if c.is_col_major() {
+        let split_dim = if c_view.is_col_major() {
             n
-        } else if c.is_row_major() {
+        } else if c_view.is_row_major() {
             m
         } else {
             0
         };
-        if resolve_blis_par_slabs(m, n, k, false, par, split_dim) > 1 {
+        if resolve_blis_par_slabs(orig_m, orig_n, k, false, par, split_dim) > 1 {
             return false;
         }
     }
     #[cfg(not(feature = "rayon"))]
     let _ = par;
 
-    let direct = DirectColumns::select(c, a, b);
-    let needed = if direct.is_some_and(|d| d.left.is_some()) {
+    let (mc_cap, nc_cap) = cache_blocking();
+    let plan = DirectPlan::select(&c_view, a, b);
+    let needed = if plan
+        .left
+        .is_some_and(|l| l.tall_l1_b || plan.right.is_some())
+    {
         0
-    } else if direct.is_some() {
-        packed_a_elems(m.min(mc_cap), k.min(KC))
+    } else if plan.right.is_some() {
+        packed_a_elems(m.min(mc_cap), k.min(KC)).min(orig_budget)
+    } else if plan.left.is_some() {
+        packed_b_elems(n.min(nc_cap), k.min(KC)).min(orig_budget)
     } else {
-        blis_single_slab_scratch_elems(m, n, k)
+        blis_single_slab_scratch_elems(m, n, k).min(orig_budget)
     };
     let Ok(frame) = ws.packing_frame(needed) else {
         return false;
@@ -985,7 +976,7 @@ pub(crate) fn try_gemm_fused_checked(
         return false;
     };
     // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
-    unsafe { gemm_slab_packed_checked_avx2(beta, c.reborrow_mut(), alpha, a, b, scratch, direct) }
+    unsafe { gemm_slab_packed_checked_avx2(beta, c_view, alpha, a, b, scratch, plan) }
 }
 
 /// Dispatch entry for `gemm_dispatch_with_frame` when AVX2+FMA is available at runtime.
@@ -1004,7 +995,7 @@ pub(crate) fn gemm_avx2_with_frame(
 /// Dispatch entry for `gemm_dispatch` when AVX2+FMA is available at runtime.
 pub(crate) fn gemm_avx2(
     beta: f64,
-    mut c: MatMut<'_, f64>,
+    c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
@@ -1012,14 +1003,22 @@ pub(crate) fn gemm_avx2(
     ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     debug_assert!(has_avx2_fma());
-    let (m, n, k) = (c.nrows(), c.ncols(), a.ncols());
-    if m == 0 || n == 0 {
+    let (orig_m, orig_n, k) = (c.nrows(), c.ncols(), a.ncols());
+    if orig_m == 0 || orig_n == 0 {
         return Ok(());
     }
     if k == 0 || alpha == 0.0 {
         scale_or_zero_mat(c, beta);
         return Ok(());
     }
+
+    let orig_slab_budget = blis_single_slab_scratch_elems(orig_m, orig_n, k);
+    let (mut c, a, b) = if !c.is_col_major() && c.is_row_major() {
+        (c.transpose_mut(), b.transpose(), a.transpose())
+    } else {
+        (c, a, b)
+    };
+    let (m, n) = (c.nrows(), c.ncols());
 
     if m <= DIRECT_SMALL_DIM_MAX && n <= DIRECT_SMALL_DIM_MAX && k <= DIRECT_SMALL_K_MAX {
         // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
@@ -1031,36 +1030,44 @@ pub(crate) fn gemm_avx2(
 
     let min_dim = if cfg!(miri) { 17 } else { 48 };
     let min_depth = if cfg!(miri) { 17 } else { 96 };
-    if alpha == 1.0 && beta == 0.0 && m.min(n) >= min_dim && k >= min_depth {
-        // Cᵀ = Bᵀ Aᵀ reuses the same streams for row-major products.
-        let (left, right, storage) = if c.is_row_major() {
-            (b.transpose(), a.transpose(), c.try_as_row_major_slice_mut())
-        } else {
-            (a, b, c.try_as_col_major_slice_mut())
-        };
-        if left.nrows().is_multiple_of(16)
-            && left.is_col_major()
-            && right.is_col_major()
-            && let Some(out) = storage
-        {
-            // SAFETY: AVX2 and FMA were checked at dispatch. Inputs are
-            // shared views with validated dimensions. The exclusive output
-            // and workspace are split into disjoint checked slices and all
-            // vector loads and stores accept unaligned four-value arrays.
-            return unsafe { overwrite_full_rows(out, left, right, par, ws, false) }.map(|_| ());
+    if alpha == 1.0
+        && beta == 0.0
+        && m.min(n) >= min_dim
+        && k >= min_depth
+        && m.is_multiple_of(16)
+        && a.is_col_major()
+        && b.is_col_major()
+        && let Some(out) = c.try_as_col_major_slice_mut()
+    {
+        // Check that `overwrite_full_rows` panel budget fits caller `gemm_workspace_bytes(orig_m, orig_n, k, par)`.
+        #[cfg(feature = "rayon")]
+        let count = resolve_blis_par_slabs(orig_m, orig_n, k, false, par, n);
+        #[cfg(not(feature = "rayon"))]
+        let count = 1;
+        let limit = mc() * count.min(4);
+        let block = m.div_ceil(m.div_ceil(limit)).next_multiple_of(16);
+        if block * k.min(KC) <= orig_slab_budget * count {
+            // SAFETY: AVX2 and FMA were checked at dispatch; inputs are shared and `out` is exclusive.
+            return unsafe { overwrite_full_rows(out, a, b, par, ws, false) }.map(|_| ());
         }
     }
 
-    let use_small = is_small_gemm(m, n, k);
-    let direct = DirectColumns::select(&c, a, b);
-    let mc_cap = mc();
+    let use_small = is_small_gemm(orig_m, orig_n, k);
+    let plan = DirectPlan::select(&c, a, b);
+    let (mc_cap, nc_cap) = cache_blocking();
     let scratch_len = |width: usize| {
-        if use_small || direct.is_some_and(|d| d.left.is_some()) {
+        if use_small
+            || plan
+                .left
+                .is_some_and(|l| l.tall_l1_b || plan.right.is_some())
+        {
             0
-        } else if direct.is_some() {
-            packed_a_elems(m.min(mc_cap), k.min(KC))
+        } else if plan.right.is_some() {
+            packed_a_elems(m.min(mc_cap), k.min(KC)).min(orig_slab_budget)
+        } else if plan.left.is_some() {
+            packed_b_elems(width.min(nc_cap), k.min(KC)).min(orig_slab_budget)
         } else {
-            blis_single_slab_scratch_elems(m, width, k)
+            blis_single_slab_scratch_elems(m, width, k).min(orig_slab_budget)
         }
     };
 
@@ -1075,10 +1082,8 @@ pub(crate) fn gemm_avx2(
         } else {
             0
         };
-        let num_slabs = resolve_blis_par_slabs(m, n, k, false, par, split_dim);
+        let num_slabs = resolve_blis_par_slabs(orig_m, orig_n, k, false, par, split_dim);
         if num_slabs > 1 {
-            // Each boundary rounds to the nearest NR columns, so two
-            // endpoint errors together can add at most NR columns.
             let width = if split_cols {
                 n.div_ceil(num_slabs).saturating_add(NR).min(n)
             } else {
@@ -1102,7 +1107,7 @@ pub(crate) fn gemm_avx2(
                         // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
                         unsafe {
                             gemm_slab_packed_avx2_fma(
-                                beta, c_part, alpha, a, b, r_off, c_off, s, direct,
+                                beta, c_part, alpha, a, b, r_off, c_off, s, plan,
                             );
                         }
                     }
@@ -1127,7 +1132,7 @@ pub(crate) fn gemm_avx2(
     let (scratch, _) = frame.try_alloc::<f64>(per_slab)?;
     // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
     unsafe {
-        gemm_slab_packed_avx2_fma(beta, c, alpha, a, b, 0, 0, scratch, direct);
+        gemm_slab_packed_avx2_fma(beta, c, alpha, a, b, 0, 0, scratch, plan);
     }
     Ok(())
 }
@@ -1361,108 +1366,6 @@ pub(crate) fn gram_xtwx_avx2(
             );
         }
     })
-}
-
-/// The caller checks a square factor, matching RHS width, and every
-/// diagonal. Report the complete rectangle, leaving either fringe to the
-/// same scalar recurrence as on machines without AVX2.
-pub(crate) fn try_trsm_panel(l: MatRef<'_, f64>, b: MatMut<'_, f64>) -> Result<(usize, usize)> {
-    if !has_avx2_fma() || b.is_empty() || !b.is_col_major() || b.ncols() > super::TRSM_PANEL_MAX {
-        return Ok((0, 0));
-    }
-    // SAFETY: AVX2 and FMA are checked above. Checked matrix splits
-    // separate prior columns from each exclusive output tile. Unaligned
-    // loads and stores take only bounded, initialized array references.
-    unsafe { trsm_panel_avx2(l, b) }
-}
-
-/// For X L^T = B, update six columns together using each eight-row
-/// strip of X once. Finish the small triangular solve in registers.
-/// Each lane subtracts products in increasing index order and divides
-/// by the original diagonal, including for subnormal pivots.
-#[target_feature(enable = "avx2,fma")]
-fn trsm_panel_avx2(l: MatRef<'_, f64>, mut b: MatMut<'_, f64>) -> Result<(usize, usize)> {
-    use std::arch::x86_64::_mm256_div_pd;
-    let full = b.ncols() / NR * NR;
-    let rows = b.nrows() / MR * MR;
-    let mut coeffs = [[0.; NR]; super::TRSM_PANEL_MAX];
-    for j in (0..full).step_by(NR) {
-        // Store -L for the FMA updates. Only the lower triangle is read.
-        for (p, line) in coeffs[..j + NR].iter_mut().enumerate() {
-            for (r, v) in line.iter_mut().enumerate().skip(p.saturating_sub(j)) {
-                *v = -l[(j + r, p)];
-            }
-        }
-        let (prior, mut rhs) = b.reborrow_mut().split_at_col_mut(j)?;
-        let ld = prior.col_stride();
-        let x = prior.as_ref().as_storage_slice();
-        for i in (0..rows).step_by(MR) {
-            let cols = rhs.col_slices_6_mut(i, 0, MR).ok_or_else(|| {
-                linearspan_core::Error::InvalidInput {
-                    detail: "expected six contiguous TRSM column strips".to_owned(),
-                }
-            })?;
-            let mut a = Acc8x6::zero();
-            macro_rules! load {
-                ($u:ident, $v:ident, $col:literal) => {{
-                    let c = cols[$col].as_chunks::<4>().0;
-                    a.$u = loadu_pd4(&c[0]);
-                    a.$v = loadu_pd4(&c[1]);
-                }};
-            }
-            load!(c00, c10, 0);
-            load!(c01, c11, 1);
-            load!(c02, c12, 2);
-            load!(c03, c13, 3);
-            load!(c04, c14, 4);
-            load!(c05, c15, 5);
-            for (p, line) in coeffs[..j].iter().enumerate() {
-                let base = i + p * ld;
-                rank1_update_8x6!(a, x[base..base + MR], line);
-            }
-            // Divide and commit one column, then apply it to every later
-            // column in this tile before solving the next one.
-            macro_rules! solve {
-                ($u:ident, $v:ident, $col:literal $(, ($tu:ident, $tv:ident, $r:literal))*) => {{
-                    let d = _mm256_set1_pd(-coeffs[j + $col][$col]);
-                    let lo = _mm256_div_pd(a.$u, d);
-                    let hi = _mm256_div_pd(a.$v, d);
-                    let c = cols[$col].as_chunks_mut::<4>().0;
-                    storeu_pd4(&mut c[0], lo);
-                    storeu_pd4(&mut c[1], hi);
-                    $(
-                        let t = _mm256_set1_pd(coeffs[j + $col][$r]);
-                        a.$tu = _mm256_fmadd_pd(lo, t, a.$tu);
-                        a.$tv = _mm256_fmadd_pd(hi, t, a.$tv);
-                    )*
-                }};
-            }
-            solve!(
-                c00,
-                c10,
-                0,
-                (c01, c11, 1),
-                (c02, c12, 2),
-                (c03, c13, 3),
-                (c04, c14, 4),
-                (c05, c15, 5)
-            );
-            solve!(
-                c01,
-                c11,
-                1,
-                (c02, c12, 2),
-                (c03, c13, 3),
-                (c04, c14, 4),
-                (c05, c15, 5)
-            );
-            solve!(c02, c12, 2, (c03, c13, 3), (c04, c14, 4), (c05, c15, 5));
-            solve!(c03, c13, 3, (c04, c14, 4), (c05, c15, 5));
-            solve!(c04, c14, 4, (c05, c15, 5));
-            solve!(c05, c15, 5);
-        }
-    }
-    Ok((rows, full))
 }
 
 #[cfg(test)]
@@ -1966,7 +1869,10 @@ mod tests {
                     r,
                     s,
                     &mut scratch,
-                    None,
+                    super::DirectPlan {
+                        left: None,
+                        right: None,
+                    },
                 );
             }
             for j in 0..n {
@@ -2109,7 +2015,10 @@ mod tests {
                             0,
                             0,
                             &mut scratch,
-                            None,
+                            super::DirectPlan {
+                                left: None,
+                                right: None,
+                            },
                         );
                     }
                     for i in 0..m {

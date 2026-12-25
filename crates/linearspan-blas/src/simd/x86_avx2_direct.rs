@@ -1,18 +1,25 @@
-//! Direct GEMM/SYRK kernels, direct Gram and weighted Gram reductions,
-//! and vector loads and stores shared with packed tiles. Gram dispatch checks
-//! AVX2+FMA at runtime before distributing disjoint output slices to workers.
+//! CPUID cache/hybrid discovery, prefetch hints, single-panel streaming GEMM dispatch,
+//! direct Gram and weighted Gram reductions, and vector loads and stores shared across AVX2 tiles.
+//! Direct small-matrix and remainder-tile GEMM/SYRK microkernels live in `x86_avx2_small`.
 #![allow(
     unsafe_code,
     reason = "CPUID for tile selection, runtime-checked AVX2+FMA kernels, cache hints and unaligned loads and stores on fixed-size array references."
 )]
-use super::packing::{KC, MR, NR};
+use super::packing::{DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, KC, MR, NR};
 pub(super) use super::stream::commit_scalar_entry;
-use super::stream::{commit_col2_avx2, commit_col4_avx2, commit_col8_avx2, transpose4};
-use linearspan_core::{MatMut, MatRef, Par, Workspace};
+use super::stream::{StripPanel, transpose4};
+use super::x86_avx2::{Acc8x6, has_avx2_fma, rank1_update_8x6};
+use super::x86_avx2_blas12::finite_strips;
+use super::x86_avx2_small::{
+    LeftPanel, RightPanel, gemm_tile_colmajor_avx2, overwrite_col8, overwrite_four,
+    shift_right_panel,
+};
+use crate::products::{END, FIRST, ordinary};
+use linearspan_core::{MatMut, MatRef, Par, Result, Workspace};
 use std::arch::x86_64::{
-    __m128d, __m256d, _mm_fmadd_pd, _mm_loadu_pd, _mm_set1_pd, _mm_setzero_pd, _mm_storeu_pd,
-    _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
-    _mm256_storeu_pd,
+    __m128d, __m256d, _mm_loadu_pd, _mm_storeu_pd, _mm256_castpd128_pd256, _mm256_castpd256_pd128,
+    _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_insertf128_pd, _mm256_loadu_pd, _mm256_mul_pd,
+    _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
 };
 
 /// Query architectural x86_64 cache sizes via CPUID leaves `0x8000_001D` (AMD
@@ -166,45 +173,6 @@ pub(super) fn storeu_pd2(dst: &mut [f64; 2], vals: __m128d) {
     unsafe { _mm_storeu_pd(ptr, vals) }
 }
 
-/// A slice spanning just the active rows of one column. All columns of the same
-/// matrix have the same span, including for the strided right operand of SYRK.
-#[inline(always)]
-fn rhs_col(b: MatRef<'_, f64>, col: usize) -> &[f64] {
-    let base = col * b.col_stride();
-    let len = (b.nrows() - 1) * b.row_stride() + 1;
-    &b.as_storage_slice()[base..base + len]
-}
-
-/// One outer product on eight independent FMA chains. The two B broadcasts
-/// alternate, leaving room for eight accumulators and two contiguous A vectors.
-macro_rules! rank1_update_8x4 {
-    ($acc:ident, $a:expr, $b0:expr, $b1:expr, $b2:expr, $b3:expr) => {{
-        let (ac, _) = $a.as_chunks::<4>();
-        let a0 = loadu_pd4(&ac[0]);
-        let a1 = loadu_pd4(&ac[1]);
-        let v0 = _mm256_set1_pd($b0);
-        let v1 = _mm256_set1_pd($b1);
-        $acc[0][0] = _mm256_fmadd_pd(a0, v0, $acc[0][0]);
-        $acc[0][1] = _mm256_fmadd_pd(a1, v0, $acc[0][1]);
-        let v2 = _mm256_set1_pd($b2);
-        $acc[1][0] = _mm256_fmadd_pd(a0, v1, $acc[1][0]);
-        $acc[1][1] = _mm256_fmadd_pd(a1, v1, $acc[1][1]);
-        let v3 = _mm256_set1_pd($b3);
-        $acc[2][0] = _mm256_fmadd_pd(a0, v2, $acc[2][0]);
-        $acc[2][1] = _mm256_fmadd_pd(a1, v2, $acc[2][1]);
-        $acc[3][0] = _mm256_fmadd_pd(a0, v3, $acc[3][0]);
-        $acc[3][1] = _mm256_fmadd_pd(a1, v3, $acc[3][1]);
-    }};
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn overwrite_col8(out: &mut [f64; MR], acc: [__m256d; 2]) {
-    let (chunks, _) = out.as_chunks_mut::<4>();
-    storeu_pd4(&mut chunks[0], acc[0]);
-    storeu_pd4(&mut chunks[1], acc[1]);
-}
-
 /// Single-KC serial overwrite, after the common shape and coefficient checks.
 /// Unsupported layouts and wide factors fall back to the usual validators.
 #[inline(never)]
@@ -254,916 +222,6 @@ pub(crate) fn try_checked_stream(
     // vector loads and stores support unaligned arrays, and the bounds
     // above cover every input row and column.
     unsafe { super::stream::checked_stream(c, a, b, m, n, k) }
-}
-
-/// Try a complete overwrite before the generic strided dispatch. A failure
-/// leaves C untouched so the public validator can report the original name
-/// and column-major index, including for row-major views.
-#[inline(always)]
-pub(crate) fn try_overwrite(
-    beta: f64,
-    c: &mut MatMut<'_, f64>,
-    alpha: f64,
-    a: MatRef<'_, f64>,
-    b: Option<MatRef<'_, f64>>,
-) -> bool {
-    use super::packing::{DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX};
-    let (m, k) = a.shape();
-    let n = c.ncols();
-    // These limits bound every factor's logical byte count. Beta zero
-    // makes C inactive, so only A and (for GEMM) B must be checked.
-    if alpha != 1.0
-        || beta != 0.0
-        || !(1..=DIRECT_SMALL_DIM_MAX).contains(&m)
-        || !(1..=DIRECT_SMALL_DIM_MAX).contains(&n)
-        || k == 0
-        || c.nrows() != m
-        || !super::x86_avx2::has_avx2_fma()
-    {
-        return false;
-    }
-    // The longer overwrite is only for complete symmetric products with
-    // short, disjoint rows of X = Aᵀ. Stop below two parallel SYRK slabs.
-    // With m in 1..=32 the triangular work bound also bounds the input bytes.
-    // gram_xtx_into enters here only at depths >= 256. It must never
-    // select the short symmetric kernel.
-    const {
-        assert!(DIRECT_SMALL_K_MAX < 256);
-    }
-    let panels = k > DIRECT_SMALL_K_MAX;
-    if panels
-        && (b.is_some()
-            || m < MR
-            || k.saturating_mul(m * (m + 1) / 2) >= 2 * super::packing::SYRK_SLAB_FMAS
-            || !matches!(a.row_stride(), 1 | 2)
-            || a.col_stride() <= (m - 1) * a.row_stride())
-    {
-        return false;
-    }
-    // Row-major GEMM stores Cᵀ = Bᵀ Aᵀ. Each FMA still visits p in order.
-    if let Some(b) = b {
-        if b.shape() != (k, n) {
-            return false;
-        }
-        let (dst, left, right, rows, cols) = if c.row_stride() == 1 {
-            (
-                c.try_as_col_major_slice_mut(),
-                a.try_as_col_major_slice(),
-                b.try_as_col_major_slice(),
-                m,
-                n,
-            )
-        } else {
-            (
-                c.try_as_row_major_slice_mut(),
-                b.try_as_row_major_slice(),
-                a.try_as_row_major_slice(),
-                n,
-                m,
-            )
-        };
-        if ((rows == 4 && cols.is_multiple_of(4)) || (rows.is_multiple_of(MR) && rows <= 4 * MR))
-            && let (Some(dst), Some(left), Some(right)) = (dst, left, right)
-        {
-            // SAFETY: AVX2+FMA were detected. Both inputs are shared, dst
-            // is exclusive and disjoint. All accesses are checked and unaligned.
-            return unsafe { checked_product(dst, left, right, rows, cols, k) };
-        }
-        return false;
-    }
-    if m != n || !(panels || m == 4 || m.is_multiple_of(MR)) {
-        return false;
-    }
-    // C is bitwise symmetric, so its storage can use either order.
-    let dst = if c.row_stride() == 1 {
-        c.try_as_col_major_slice_mut()
-    } else {
-        c.try_as_row_major_slice_mut()
-    };
-    let Some(dst) = dst else {
-        return false;
-    };
-    if panels || a.try_as_col_major_slice().is_some() {
-        // SAFETY: AVX2+FMA were detected. The input slice is shared, dst
-        // is exclusive and disjoint. All accesses are checked and unaligned.
-        return unsafe { checked_symmetric(dst, a, panels) };
-    }
-    if let Some(left) = a.try_as_row_major_slice() {
-        // SAFETY: AVX2+FMA were detected. Shared input, disjoint exclusive
-        // output and private stack storage use checked, unaligned accesses.
-        return unsafe { checked_symmetric_row(dst, left, m, k) };
-    }
-    false
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> bool {
-    use super::x86_avx2_blas12::ordinary_strips;
-    // Expose the complete fixed tiles to the optimizer. This also
-    // unrolls both exponent scans in the common square cases.
-    if m == 8 && n == 8 && k == 8 {
-        if !ordinary_strips([&a[..64], &b[..64]]) {
-            return false;
-        }
-        let left = &a.as_chunks::<8>().0[..8];
-        let out = &mut c.as_chunks_mut::<8>().0[..8];
-        let right = &b.as_chunks::<8>().0[..8];
-        for start in [0, 4] {
-            let mut acc = [[_mm256_setzero_pd(); 2]; 4];
-            for p in 0..8 {
-                rank1_update_8x4!(
-                    acc,
-                    left[p],
-                    right[start][p],
-                    right[start + 1][p],
-                    right[start + 2][p],
-                    right[start + 3][p]
-                );
-            }
-            for i in 0..4 {
-                overwrite_col8(&mut out[start + i], acc[i]);
-            }
-        }
-        return true;
-    }
-    if m == 4 && n == 4 && k == 4 {
-        let (a, b) = (&a[..16], &b[..16]);
-        if !ordinary_strips([a, b]) {
-            return false;
-        }
-        overwrite_four(&mut c[..16], a, Some(b));
-        return true;
-    }
-    // Checking a subset of output dots can miss overflow in another
-    // column. Certify both factors before the first store.
-    if !ordinary_strips([a, b]) {
-        return false;
-    }
-    if m == 4 {
-        overwrite_four(c, a, Some(b));
-    } else {
-        overwrite_full_strips(c, a, b, m, n, k);
-        if n.is_multiple_of(4) {
-            return true;
-        }
-        let start = n / 4 * 4;
-        let tail = c[start * m..].as_chunks_mut::<MR>().0;
-        let left = a.as_chunks::<MR>().0;
-        let right = &b[start * k..];
-        match m / MR {
-            1 => overwrite_columns::<1, 1, 1>(tail, left, right, k),
-            2 => overwrite_columns::<2, 2, 1>(tail, left, right, k),
-            3 => overwrite_columns::<3, 3, 1>(tail, left, right, k),
-            _ => overwrite_columns::<4, 2, 1>(tail, left, right, k),
-        }
-    }
-    true
-}
-
-/// A single four-lane strip does not fill an MR tile. For SYRK the
-/// right operand is the current strip itself, with no second load.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn overwrite_four(c: &mut [f64], a: &[f64], b: Option<&[f64]>) {
-    let left = a.as_chunks::<4>().0;
-    for (j, out) in c
-        .as_chunks_mut::<4>()
-        .0
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        let mut acc = [_mm256_setzero_pd(); 4];
-        for (p, x) in left.iter().enumerate() {
-            let v = loadu_pd4(x);
-            for col in 0..4 {
-                let right = if let Some(b) = b {
-                    b[(4 * j + col) * left.len() + p]
-                } else {
-                    x[col]
-                };
-                acc[col] = _mm256_fmadd_pd(v, _mm256_set1_pd(right), acc[col]);
-            }
-        }
-        for col in 0..4 {
-            storeu_pd4(&mut out[col], acc[col]);
-        }
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn overwrite_full_strips(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) {
-    let (a, _) = a.as_chunks::<MR>();
-    let (c, _) = c.as_chunks_mut::<MR>();
-    let c = &mut c[..(n / 4 * 4) * (m / MR)];
-    // Small products use a fixed column height in MR units. A thin B
-    // can also reach this kernel with more than four strips of A.
-    match m / MR {
-        1 => overwrite_columns::<1, 1, 4>(c, a, b, k),
-        2 => overwrite_pairs::<2>(c, a, b, k),
-        3 => overwrite_columns::<3, 3, 2>(c, a, b, k),
-        4 => overwrite_pairs::<4>(c, a, b, k),
-        rows => {
-            for strip in 0..n / 4 {
-                let (b0, rest) = b[4 * strip * k..].split_at(k);
-                let (b1, rest) = rest.split_at(k);
-                let (b2, rest) = rest.split_at(k);
-                let b3 = &rest[..k];
-                let out = &mut c[4 * strip * rows..4 * (strip + 1) * rows];
-                for ir in 0..rows {
-                    let mut acc = [[_mm256_setzero_pd(); 2]; 4];
-                    for p in 0..k {
-                        rank1_update_8x4!(acc, a[p * rows + ir], b0[p], b1[p], b2[p], b3[p]);
-                    }
-                    overwrite_col8(&mut out[ir], acc[0]);
-                    overwrite_col8(&mut out[rows + ir], acc[1]);
-                    overwrite_col8(&mut out[2 * rows + ir], acc[2]);
-                    overwrite_col8(&mut out[3 * rows + ir], acc[3]);
-                }
-            }
-        }
-    }
-}
-
-/// Keep twelve independent YMM accumulators for a 16x3 tile. Use
-/// groups of six columns so the remainder takes only 16x2 tiles.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn overwrite_pairs<const R: usize>(c: &mut [[f64; MR]], a: &[[f64; MR]], b: &[f64], k: usize) {
-    let cols = c.len() / R / 6 * 6;
-    let (left, right) = c.split_at_mut(cols * R);
-    overwrite_columns::<R, 2, 3>(left, a, b, k);
-    overwrite_columns::<R, 2, 2>(right, a, &b[cols * k..], k);
-}
-
-/// R is the number of eight-row strips per column. A tile covers H
-/// such strips by W columns. Broadcast B once for all H strips, then
-/// stream one four-row vector of A at a time across the accumulators.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn overwrite_columns<const R: usize, const H: usize, const W: usize>(
-    c: &mut [[f64; MR]],
-    a: &[[f64; MR]],
-    mut b: &[f64],
-    k: usize,
-) {
-    debug_assert!(R.is_multiple_of(H) && c.len().is_multiple_of(R * W));
-    let a = &a.as_chunks::<R>().0[..k];
-    let c = c.as_chunks_mut::<R>().0.as_chunks_mut::<W>().0;
-    for out in c {
-        let mut cols = [&[][..]; W];
-        for col in &mut cols {
-            let (head, tail) = b.split_at(k);
-            *col = head;
-            b = tail;
-        }
-        for ir in (0..R).step_by(H) {
-            let z = _mm256_setzero_pd();
-            let mut acc = [[[z; 2]; H]; W];
-            for p in 0..k {
-                let mut v = [z; W];
-                for j in 0..W {
-                    v[j] = _mm256_set1_pd(cols[j][p]);
-                }
-                for i in 0..H {
-                    for (half, lanes) in a[p][ir + i].as_chunks::<4>().0.iter().enumerate() {
-                        let left = loadu_pd4(lanes);
-                        for j in 0..W {
-                            acc[j][i][half] = _mm256_fmadd_pd(left, v[j], acc[j][i][half]);
-                        }
-                    }
-                }
-            }
-            for j in 0..W {
-                for i in 0..H {
-                    overwrite_col8(&mut out[j][ir + i], acc[j][i]);
-                }
-            }
-        }
-    }
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn checked_symmetric(dst: &mut [f64], a: MatRef<'_, f64>, panels: bool) -> bool {
-    if !panels {
-        return checked_compact(dst, a.as_storage_slice(), a.nrows(), a.ncols());
-    }
-    if a.row_stride() == 1 {
-        gram_rows::<1>(dst, a.transpose())
-    } else {
-        gram_rows::<2>(dst, a.transpose())
-    }
-}
-
-/// Vector form of products::ordinary. Shift away the sign, subtract
-/// `2*FIRST` modulo `2^64`, then accept offsets below `2*(END-FIRST)` or
-/// either zero. The bound has 32 zero low bits, so maxima of the high
-/// u32 halves suffice. Index only live entries, even when S = 2.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn ordinary_rows<const S: usize>(data: &[f64], stride: usize, n: usize) -> bool {
-    use crate::products::{END, FIRST, ordinary};
-    use std::arch::x86_64::{
-        _mm256_andnot_si256, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmpeq_epi64,
-        _mm256_max_epu32, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_slli_epi64,
-        _mm256_sub_epi64,
-    };
-    let mut high = _mm256_setzero_si256();
-    let mut clean = true;
-    let mut scan = |v: [f64; 4]| {
-        let bits = _mm256_slli_epi64::<1>(_mm256_castpd_si256(loadu_pd4(&v)));
-        let zero = _mm256_cmpeq_epi64(bits, _mm256_setzero_si256());
-        let offset = _mm256_sub_epi64(bits, _mm256_set1_epi64x((2 * FIRST) as i64));
-        high = _mm256_max_epu32(high, _mm256_andnot_si256(zero, offset));
-    };
-    for row in data.chunks(stride) {
-        for i in (0..n / 16 * 16).step_by(16) {
-            let b = &row[i * S..=(i + 15) * S];
-            for t in 0..4 {
-                scan(std::array::from_fn(|l| b[(4 * t + l) * S]));
-            }
-        }
-        for i in (n / 16 * 16..n / 4 * 4).step_by(4) {
-            let b = &row[i * S..=(i + 3) * S];
-            scan(std::array::from_fn(|l| b[l * S]));
-        }
-        for i in n / 4 * 4..n {
-            clean &= ordinary(row[i * S]);
-        }
-    }
-    let mut maxima = [0.0; 4];
-    storeu_pd4(&mut maxima, _mm256_castsi256_pd(high));
-    clean && maxima.iter().all(|v| v.to_bits() < 2 * (END - FIRST))
-}
-
-/// An 8×4 panel. A diagonal panel also owns the lower 4×4 corner.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn gram_row_tile<const S: usize, const DIAG: bool>(
-    c: &mut [f64],
-    x: &[f64],
-    stride: usize,
-    depth: usize,
-    n: usize,
-    i: usize,
-    j: usize,
-) {
-    let z = _mm256_setzero_pd();
-    let mut acc = [[z; 2]; 4];
-    let mut bottom = [z; 4];
-    for t in 0..depth {
-        let v = &x[t * stride + S * j..=t * stride + S * (j + 3)];
-        let y = &x[t * stride + S * i..=t * stride + S * (i + 7)];
-        let a: [f64; 8] = std::array::from_fn(|l| y[l * S]);
-        rank1_update_8x4!(acc, a, v[0], v[S], v[2 * S], v[3 * S]);
-        if DIAG {
-            let low = loadu_pd4(&a.as_chunks::<4>().0[1]);
-            for l in 0..4 {
-                bottom[l] = _mm256_fmadd_pd(low, _mm256_set1_pd(a[l + 4]), bottom[l]);
-            }
-        }
-    }
-    // The last tile may start up to four rows earlier. Only its fresh
-    // rows and the columns to the left of the diagonal tile are committed.
-    let skip = i.next_multiple_of(MR) - i;
-    let width = if DIAG { 4 } else { (i - j).min(4) };
-    for l in 0..width {
-        let mut add = [0.0; MR];
-        overwrite_col8(&mut add, acc[l]);
-        for r in skip..MR {
-            c[(j + l) * n + i + r] += add[r];
-        }
-        if DIAG {
-            let mut a = [0.0; 4];
-            storeu_pd4(&mut a, bottom[l]);
-            for r in 0..4 {
-                c[(j + 4 + l) * n + i + 4 + r] += a[r];
-            }
-        }
-    }
-}
-
-/// Broadcast a remaining feature against H groups of four earlier
-/// features. The first group also contributes the diagonal.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn gram_row_tail<const S: usize, const H: usize>(
-    c: &mut [f64],
-    x: &[f64],
-    stride: usize,
-    depth: usize,
-    n: usize,
-    i: usize,
-    j: usize,
-) {
-    let mut acc = [_mm256_setzero_pd(); H];
-    let mut diag = 0.0;
-    for t in 0..depth {
-        let y = &x[t * stride + S * i..=t * stride + S * (i + 4 * H - 1)];
-        let b = x[t * stride + S * j];
-        let b1 = _mm256_set1_pd(b);
-        for l in 0..H {
-            let a: [f64; 4] = std::array::from_fn(|k| y[(l * 4 + k) * S]);
-            acc[l] = _mm256_fmadd_pd(loadu_pd4(&a), b1, acc[l]);
-        }
-        diag = b.mul_add(b, diag);
-    }
-    for l in 0..H {
-        let mut a = [0.0; 4];
-        storeu_pd4(&mut a, acc[l]);
-        for r in 0..4 {
-            c[(i + 4 * l + r) * n + j] += a[r];
-        }
-    }
-    if i == 0 {
-        c[j * n + j] += diag;
-    }
-}
-
-/// Keep the packed SYRK order: sequential FMAs inside each KC panel,
-/// then add panel sums in order. All validation precedes the first store.
-#[target_feature(enable = "avx2,fma")]
-fn gram_rows<const S: usize>(out: &mut [f64], x: MatRef<'_, f64>) -> bool {
-    let (k, n) = x.shape();
-    let stride = x.row_stride();
-    let data = x.as_storage_slice();
-    if !ordinary_rows::<S>(data, stride, n) {
-        return false;
-    }
-    out.fill(0.0);
-    // Shift the last 8-row tile back to cover a 4..7-row remainder.
-    // A shorter remainder uses one broadcast per remaining feature.
-    let end = if n % MR >= 4 { n } else { n / MR * MR };
-    for panel in (0..k).step_by(KC) {
-        let depth = (k - panel).min(KC);
-        let x = &data[panel * stride..];
-        for i in (0..end).step_by(MR) {
-            let i = i.min(n - MR);
-            gram_row_tile::<S, true>(out, x, stride, depth, n, i, i);
-            for j in (0..i).step_by(4) {
-                gram_row_tile::<S, false>(out, x, stride, depth, n, i, j);
-            }
-        }
-        for j in end..n {
-            for i in (0..end / 16 * 16).step_by(16) {
-                gram_row_tail::<S, 4>(out, x, stride, depth, n, i, j);
-            }
-            if !end.is_multiple_of(16) {
-                gram_row_tail::<S, 2>(out, x, stride, depth, n, end - 8, j);
-            }
-            for i in end..j {
-                let mut s = 0.0;
-                for t in 0..depth {
-                    s = x[t * stride + S * i].mul_add(x[t * stride + S * j], s);
-                }
-                out[i * n + j] += s;
-            }
-        }
-    }
-    for j in 0..n {
-        for i in j + 1..n {
-            out[i * n + j] = out[j * n + i];
-        }
-    }
-    true
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn checked_compact(c: &mut [f64], a: &[f64], n: usize, k: usize) -> bool {
-    if !super::x86_avx2_blas12::finite_strips([a]) {
-        return false;
-    }
-    if n == 4 {
-        overwrite_four(c, a, None);
-        return true;
-    }
-    let a = a.as_chunks::<MR>().0;
-    let c = c.as_chunks_mut::<MR>().0;
-    let rows = n / MR;
-    let z = _mm256_setzero_pd();
-    for j in 0..rows {
-        // One diagonal 8x8 tile comprises an 8x4 panel and a 4x4
-        // corner. Each 4x4 diagonal is symmetric by construction:
-        // swapping two finite multiplicands leaves each ordered FMA
-        // unchanged, including signed zeros and finite-input overflow.
-        let mut acc = [[z; 2]; 4];
-        let mut bottom = [z; 4];
-        for p in 0..k {
-            let v = &a[p * rows + j];
-            // Interleave each panel column with its corner column so the
-            // twelve accumulators and broadcasts fit in the YMM registers.
-            let (halves, _) = v.as_chunks::<4>();
-            let top = loadu_pd4(&halves[0]);
-            let low = loadu_pd4(&halves[1]);
-            for l in 0..4 {
-                let b = _mm256_set1_pd(v[l]);
-                acc[l][0] = _mm256_fmadd_pd(top, b, acc[l][0]);
-                acc[l][1] = _mm256_fmadd_pd(low, b, acc[l][1]);
-                bottom[l] = _mm256_fmadd_pd(low, _mm256_set1_pd(v[l + 4]), bottom[l]);
-            }
-        }
-        let upper = transpose4([acc[0][1], acc[1][1], acc[2][1], acc[3][1]]);
-        let diag = &mut c[j * MR * rows..(j + 1) * MR * rows];
-        for l in 0..4 {
-            overwrite_col8(&mut diag[l * rows + j], acc[l]);
-            overwrite_col8(&mut diag[(l + 4) * rows + j], [upper[l], bottom[l]]);
-        }
-        // Store each below-diagonal panel and its exact transpose
-        // together, avoiding a separate traversal of the output.
-        for i in j + 1..rows {
-            for h in [0, 4] {
-                let mut acc = [[z; 2]; 4];
-                for p in 0..k {
-                    let v = &a[p * rows + j];
-                    rank1_update_8x4!(acc, a[p * rows + i], v[h], v[h + 1], v[h + 2], v[h + 3]);
-                }
-                let upper0 = transpose4([acc[0][0], acc[1][0], acc[2][0], acc[3][0]]);
-                let upper1 = transpose4([acc[0][1], acc[1][1], acc[2][1], acc[3][1]]);
-                for l in 0..4 {
-                    overwrite_col8(&mut c[(j * MR + h + l) * rows + i], acc[l]);
-                    storeu_pd4(
-                        &mut c[(i * MR + l) * rows + j].as_chunks_mut::<4>().0[h / 4],
-                        upper0[l],
-                    );
-                    storeu_pd4(
-                        &mut c[(i * MR + l + 4) * rows + j].as_chunks_mut::<4>().0[h / 4],
-                        upper1[l],
-                    );
-                }
-            }
-        }
-    }
-    true
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn checked_symmetric_row(c: &mut [f64], a: &[f64], m: usize, k: usize) -> bool {
-    use super::packing::{DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX};
-    if a.len() <= 256 {
-        stage_symmetric::<256>(c, a, m, k)
-    } else if a.len() <= 1024 {
-        stage_symmetric::<1024>(c, a, m, k)
-    } else {
-        stage_symmetric::<{ DIRECT_SMALL_DIM_MAX * DIRECT_SMALL_K_MAX }>(c, a, m, k)
-    }
-}
-
-/// Transpose a row-major input once for all panels. Isolate the bounded
-/// stack frame (2 KiB for short inputs, at most 16 KiB otherwise) from
-/// the column-major path. Only the active prefix reaches the scan.
-#[inline(never)]
-#[target_feature(enable = "avx2,fma")]
-fn stage_symmetric<const N: usize>(c: &mut [f64], a: &[f64], m: usize, k: usize) -> bool {
-    let mut t = [0.0_f64; N];
-    let dst = t[..a.len()].as_chunks_mut::<4>().0;
-    let stride = m / 4;
-    for j in 0..stride {
-        let (a0, rest) = a[4 * j * k..].split_at(k);
-        let (a1, rest) = rest.split_at(k);
-        let (a2, rest) = rest.split_at(k);
-        let a3 = &rest[..k];
-        for p in 0..k / 4 {
-            let v = transpose4([
-                loadu_pd4(&a0.as_chunks::<4>().0[p]),
-                loadu_pd4(&a1.as_chunks::<4>().0[p]),
-                loadu_pd4(&a2.as_chunks::<4>().0[p]),
-                loadu_pd4(&a3.as_chunks::<4>().0[p]),
-            ]);
-            for l in 0..4 {
-                storeu_pd4(&mut dst[(p * 4 + l) * stride + j], v[l]);
-            }
-        }
-        for p in k / 4 * 4..k {
-            dst[p * stride + j] = [a0[p], a1[p], a2[p], a3[p]];
-        }
-    }
-    checked_compact(c, &t[..a.len()], m, k)
-}
-
-/// Zero-pack direct `m x 4` column-major AVX2+FMA strip (`8x4` + `4x4` + `2x4` + `1x4`) loading
-/// strictly active lanes (`0` stack zeroing, `0` padded-lane `0 * Inf` bleed).
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn direct_col_strip4_avx2_fma(
-    cols: [&mut [f64]; 4],
-    alpha: f64,
-    beta: f64,
-    a_data: &[f64],
-    lda: usize,
-    b: MatRef<'_, f64>,
-    j_base: usize,
-) {
-    let [c0, c1, c2, c3] = cols;
-    let m = c0.len();
-    let k = b.nrows();
-    let alpha_v4 = _mm256_set1_pd(alpha);
-    let beta_v4 = _mm256_set1_pd(beta);
-    let alpha_v2 = _mm_set1_pd(alpha);
-    let beta_v2 = _mm_set1_pd(beta);
-
-    // Resolve the four column bases once. A single offset advances all streams,
-    // including a transposed operand. Keep the broadcasts in the FMA loop so no
-    // call crosses a live YMM accumulator (an out-of-line closure spills all eight).
-    let b0 = rhs_col(b, j_base);
-    let b1 = rhs_col(b, j_base + 1);
-    let b2 = rhs_col(b, j_base + 2);
-    let b3 = rhs_col(b, j_base + 3);
-    let rs = b.row_stride();
-
-    let mut ir = 0_usize;
-    while ir + 8 <= m {
-        let mut acc = [[_mm256_setzero_pd(); 2]; 4];
-        // Unroll in increasing depth order, without reassociating the dot products.
-        macro_rules! step {
-            ($p:expr) => {{
-                let p = $p;
-                let off = p * lda + ir;
-                let t = p * rs;
-                rank1_update_8x4!(acc, a_data[off..off + 8], b0[t], b1[t], b2[t], b3[t]);
-            }};
-        }
-        let mut p = 0;
-        while p + 2 <= k {
-            step!(p);
-            step!(p + 1);
-            p += 2;
-        }
-        if p < k {
-            step!(p);
-        }
-        macro_rules! commit {
-            ($c:ident, $j:literal) => {
-                commit_col8_avx2(
-                    &mut $c[ir..ir + 8],
-                    acc[$j][0],
-                    acc[$j][1],
-                    alpha_v4,
-                    beta_v4,
-                    beta,
-                    true,
-                )
-            };
-        }
-        commit!(c0, 0);
-        commit!(c1, 1);
-        commit!(c2, 2);
-        commit!(c3, 3);
-        ir += 8;
-    }
-
-    if ir + 4 <= m {
-        let z = _mm256_setzero_pd();
-        let (mut acc0, mut acc1, mut acc2, mut acc3) = (z, z, z, z);
-        for p in 0..k {
-            let a_off = p * lda + ir;
-            let (ac, _) = a_data[a_off..a_off + 4].as_chunks::<4>();
-            let a0 = loadu_pd4(&ac[0]);
-            let t = p * rs;
-            acc0 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b0[t]), acc0);
-            acc1 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b1[t]), acc1);
-            acc2 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b2[t]), acc2);
-            acc3 = _mm256_fmadd_pd(a0, _mm256_set1_pd(b3[t]), acc3);
-        }
-        commit_col4_avx2(&mut c0[ir..ir + 4], acc0, alpha_v4, beta_v4, beta);
-        commit_col4_avx2(&mut c1[ir..ir + 4], acc1, alpha_v4, beta_v4, beta);
-        commit_col4_avx2(&mut c2[ir..ir + 4], acc2, alpha_v4, beta_v4, beta);
-        commit_col4_avx2(&mut c3[ir..ir + 4], acc3, alpha_v4, beta_v4, beta);
-        ir += 4;
-    }
-
-    if ir + 2 <= m {
-        let z = _mm_setzero_pd();
-        let (mut acc0, mut acc1, mut acc2, mut acc3) = (z, z, z, z);
-        for p in 0..k {
-            let a_off = p * lda + ir;
-            let (ac, _) = a_data[a_off..a_off + 2].as_chunks::<2>();
-            let a0 = loadu_pd2(&ac[0]);
-            let t = p * rs;
-            acc0 = _mm_fmadd_pd(a0, _mm_set1_pd(b0[t]), acc0);
-            acc1 = _mm_fmadd_pd(a0, _mm_set1_pd(b1[t]), acc1);
-            acc2 = _mm_fmadd_pd(a0, _mm_set1_pd(b2[t]), acc2);
-            acc3 = _mm_fmadd_pd(a0, _mm_set1_pd(b3[t]), acc3);
-        }
-        commit_col2_avx2(&mut c0[ir..ir + 2], acc0, alpha_v2, beta_v2, beta);
-        commit_col2_avx2(&mut c1[ir..ir + 2], acc1, alpha_v2, beta_v2, beta);
-        commit_col2_avx2(&mut c2[ir..ir + 2], acc2, alpha_v2, beta_v2, beta);
-        commit_col2_avx2(&mut c3[ir..ir + 2], acc3, alpha_v2, beta_v2, beta);
-        ir += 2;
-    }
-
-    if ir < m {
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-        for p in 0..k {
-            let av = a_data[p * lda + ir];
-            let t = p * rs;
-            s0 = av.mul_add(b0[t], s0);
-            s1 = av.mul_add(b1[t], s1);
-            s2 = av.mul_add(b2[t], s2);
-            s3 = av.mul_add(b3[t], s3);
-        }
-        commit_scalar_entry(&mut c0[ir], s0, alpha, beta, true);
-        commit_scalar_entry(&mut c1[ir], s1, alpha, beta, true);
-        commit_scalar_entry(&mut c2[ir], s2, alpha, beta, true);
-        commit_scalar_entry(&mut c3[ir], s3, alpha, beta, true);
-    }
-}
-
-/// Zero-pack direct `m x 1` column-major AVX2+FMA strip for `1..3` trailing columns.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn direct_col_strip1_avx2_fma(
-    col: &mut [f64],
-    alpha: f64,
-    beta: f64,
-    a_data: &[f64],
-    lda: usize,
-    b: MatRef<'_, f64>,
-    j_col: usize,
-) {
-    let m = col.len();
-    let k = b.nrows();
-    let alpha_v4 = _mm256_set1_pd(alpha);
-    let beta_v4 = _mm256_set1_pd(beta);
-    let alpha_v2 = _mm_set1_pd(alpha);
-    let beta_v2 = _mm_set1_pd(beta);
-    let b0 = rhs_col(b, j_col);
-    let rs = b.row_stride();
-
-    let mut ir = 0_usize;
-    while ir + 8 <= m {
-        let mut acc0 = _mm256_setzero_pd();
-        let mut acc1 = _mm256_setzero_pd();
-        for p in 0..k {
-            let a_off = p * lda + ir;
-            let (ac, _) = a_data[a_off..a_off + 8].as_chunks::<4>();
-            let bv = _mm256_set1_pd(b0[p * rs]);
-            acc0 = _mm256_fmadd_pd(loadu_pd4(&ac[0]), bv, acc0);
-            acc1 = _mm256_fmadd_pd(loadu_pd4(&ac[1]), bv, acc1);
-        }
-        commit_col8_avx2(
-            &mut col[ir..ir + 8],
-            acc0,
-            acc1,
-            alpha_v4,
-            beta_v4,
-            beta,
-            true,
-        );
-        ir += 8;
-    }
-    if ir + 4 <= m {
-        let mut acc0 = _mm256_setzero_pd();
-        for p in 0..k {
-            let a_off = p * lda + ir;
-            let (ac, _) = a_data[a_off..a_off + 4].as_chunks::<4>();
-            acc0 = _mm256_fmadd_pd(loadu_pd4(&ac[0]), _mm256_set1_pd(b0[p * rs]), acc0);
-        }
-        commit_col4_avx2(&mut col[ir..ir + 4], acc0, alpha_v4, beta_v4, beta);
-        ir += 4;
-    }
-    if ir + 2 <= m {
-        let mut acc0 = _mm_setzero_pd();
-        for p in 0..k {
-            let a_off = p * lda + ir;
-            let (ac, _) = a_data[a_off..a_off + 2].as_chunks::<2>();
-            acc0 = _mm_fmadd_pd(loadu_pd2(&ac[0]), _mm_set1_pd(b0[p * rs]), acc0);
-        }
-        commit_col2_avx2(&mut col[ir..ir + 2], acc0, alpha_v2, beta_v2, beta);
-        ir += 2;
-    }
-    if ir < m {
-        let mut s0 = 0.0_f64;
-        for p in 0..k {
-            s0 = a_data[p * lda + ir].mul_add(b0[p * rs], s0);
-        }
-        commit_scalar_entry(&mut col[ir], s0, alpha, beta, true);
-    }
-}
-
-/// Attempt zero-pack direct register-tiled AVX2+FMA GEMM on small column-major `C` when `A` has
-/// unit-strided columns. The right-hand operand can use any valid stride pair.
-#[target_feature(enable = "avx2,fma")]
-pub(super) fn try_gemm_direct_small_avx2_fma(
-    beta: f64,
-    c: &mut MatMut<'_, f64>,
-    alpha: f64,
-    a: MatRef<'_, f64>,
-    b: MatRef<'_, f64>,
-) -> bool {
-    let m = c.nrows();
-    let n = c.ncols();
-    if !c.is_col_major() || (m > 1 && c.row_stride() != 1) {
-        return false;
-    }
-    let Some((a_data, lda)) = a.try_strided_col_major() else {
-        return false;
-    };
-    let mut jr = 0_usize;
-    if m.is_multiple_of(MR)
-        && n >= 4
-        && alpha == 1.0
-        && beta == 0.0
-        && lda == m
-        && let Some(b_data) = b.try_as_col_major_slice()
-        && let Some(out) = c.try_as_col_major_slice_mut()
-    {
-        overwrite_full_strips(out, a_data, b_data, m, n, a.ncols());
-        jr = n / 4 * 4;
-    }
-    while jr + 4 <= n {
-        let Some(cols4) = c.col_slices_4_mut(0, jr, m) else {
-            return false;
-        };
-        direct_col_strip4_avx2_fma(cols4, alpha, beta, a_data, lda, b, jr);
-        jr += 4;
-    }
-    while jr < n {
-        let Some(col1) = c.col_slice_mut(0, jr, m) else {
-            return false;
-        };
-        direct_col_strip1_avx2_fma(col1, alpha, beta, a_data, lda, b, jr);
-        jr += 1;
-    }
-    true
-}
-
-/// Attempt zero-pack direct register-tiled AVX2+FMA lower-triangle SYRK ($C \leftarrow \beta C + \alpha A A^\top$,
-/// writing strictly `i >= j`) on small `n <= 32, k <= 64` matrices without stack packing.
-#[target_feature(enable = "avx2,fma")]
-pub(super) fn try_syrk_lower_direct_small_avx2_fma(
-    beta: f64,
-    c: &mut MatMut<'_, f64>,
-    alpha: f64,
-    a: MatRef<'_, f64>,
-) -> bool {
-    let n = c.nrows();
-    let k = a.ncols();
-    if !c.is_col_major() || (n > 1 && c.row_stride() != 1) {
-        return false;
-    }
-    let Some((a_data, lda)) = a.try_strided_col_major() else {
-        return false;
-    };
-
-    let mut jr = 0_usize;
-    while jr + 4 <= n {
-        // 1. Diagonal 4x4 lower-triangular block `jr..jr+4, jr..jr+4` in 4 YMM accumulators.
-        let z = _mm256_setzero_pd();
-        let (mut d0, mut d1, mut d2, mut d3) = (z, z, z, z);
-        for p in 0..k {
-            let off = p * lda + jr;
-            let (ac, _) = a_data[off..off + 4].as_chunks::<4>();
-            let av = loadu_pd4(&ac[0]);
-            d0 = _mm256_fmadd_pd(av, _mm256_set1_pd(ac[0][0]), d0);
-            d1 = _mm256_fmadd_pd(av, _mm256_set1_pd(ac[0][1]), d1);
-            d2 = _mm256_fmadd_pd(av, _mm256_set1_pd(ac[0][2]), d2);
-            d3 = _mm256_fmadd_pd(av, _mm256_set1_pd(ac[0][3]), d3);
-        }
-        let mut diag_cols = [[0.0_f64; 4]; 4];
-        storeu_pd4(&mut diag_cols[0], d0);
-        storeu_pd4(&mut diag_cols[1], d1);
-        storeu_pd4(&mut diag_cols[2], d2);
-        storeu_pd4(&mut diag_cols[3], d3);
-
-        let Some(cols_diag) = c.col_slices_4_mut(jr, jr, 4) else {
-            return false;
-        };
-        for (dj, col_dst) in cols_diag.into_iter().enumerate() {
-            for di in dj..4 {
-                commit_scalar_entry(&mut col_dst[di], diag_cols[dj][di], alpha, beta, true);
-            }
-        }
-
-        // 2. Strictly-below-diagonal `(n - jr - 4) x 4` block via direct 4-column AVX2 GEMM!
-        let rem = n - (jr + 4);
-        if rem > 0 {
-            let Some(cols_sub) = c.col_slices_4_mut(jr + 4, jr, rem) else {
-                return false;
-            };
-            direct_col_strip4_avx2_fma(
-                cols_sub,
-                alpha,
-                beta,
-                &a_data[jr + 4..],
-                lda,
-                a.transpose(),
-                jr,
-            );
-        }
-        jr += 4;
-    }
-
-    while jr < n {
-        let rem_inc = n - jr;
-        let Some(col_dst) = c.col_slice_mut(jr, jr, rem_inc) else {
-            return false;
-        };
-        direct_col_strip1_avx2_fma(col_dst, alpha, beta, &a_data[jr..], lda, a.transpose(), jr);
-        jr += 1;
-    }
-    true
 }
 
 /// A 4 x 2 tile of four-lane dot products on contiguous sample ranges.
@@ -1474,10 +532,669 @@ fn row_gram_strip(
     }
 }
 
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn overwrite_strips<
+    const WIDTH: usize,
+    const PACKED: bool,
+    const ENDS: bool,
+    const SINGLE: bool,
+>(
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+    panel: StripPanel,
+    first: bool,
+) {
+    let (rows, depth, ldc) = (panel.rows, panel.depth, panel.ldc);
+    let a = a.as_chunks::<4>().0;
+    let c = c.as_chunks_mut::<4>().0;
+    debug_assert!(!ENDS || (first && rows == 16 && !PACKED));
+    let step = panel.lda / 4;
+    let cols: [&[f64]; WIDTH] = std::array::from_fn(|j| &b[j * panel.ldb..j * panel.ldb + depth]);
+    let zero = _mm256_setzero_pd();
+    for strip in 0..rows / 16 {
+        let i = 4 * strip;
+        let data = &a[if PACKED { i * depth } else { i }..];
+        let mut acc = [[zero; 4]; WIDTH];
+        for p in 0..depth {
+            let v = cols.map(|col| _mm256_set1_pd(col[p]));
+            for r in 0..4 {
+                let x = if PACKED {
+                    let half = &data.as_chunks::<2>().0[r / 2 * depth..][..depth];
+                    loadu_pd4(&half[p][r % 2])
+                } else if ENDS {
+                    let vals = data[p * step..p * step + 4].as_flattened();
+                    if r == 0 {
+                        let tail = &data[p * step + ldc / 4 - 1];
+                        let head = _mm256_castpd128_pd256(loadu_pd2(&vals.as_chunks::<2>().0[0]));
+                        _mm256_insertf128_pd::<1>(head, loadu_pd2(&tail.as_chunks::<2>().0[1]))
+                    } else {
+                        loadu_pd4(&vals[2..14].as_chunks::<4>().0[r - 1])
+                    }
+                } else {
+                    loadu_pd4(&data[p * step + r])
+                };
+                for j in 0..WIDTH {
+                    acc[j][r] = _mm256_fmadd_pd(x, v[j], acc[j][r]);
+                }
+            }
+        }
+        for (j, result) in acc.iter().enumerate() {
+            if ENDS {
+                let col = &mut c[j * (ldc / 4)..(j + 1) * (ldc / 4)];
+                let flat = col.as_flattened_mut();
+                let pairs = flat.as_chunks_mut::<2>().0;
+                storeu_pd2(&mut pairs[0], _mm256_castpd256_pd128(result[0]));
+                let tail = _mm256_extractf128_pd::<1>(result[0]);
+                storeu_pd2(&mut pairs[ldc / 2 - 1], tail);
+                let middle = flat[2..14].as_chunks_mut::<4>().0;
+                for (dst, &val) in middle.iter_mut().zip(&result[1..]) {
+                    storeu_pd4(dst, val);
+                }
+                continue;
+            }
+            let dst = j * (ldc / 16) + strip;
+            for (slot, &value) in c.as_chunks_mut::<4>().0[dst].iter_mut().zip(result) {
+                let y = if SINGLE || first {
+                    value
+                } else {
+                    _mm256_fmadd_pd(_mm256_set1_pd(1.), value, loadu_pd4(slot))
+                };
+                storeu_pd4(slot, y);
+            }
+        }
+    }
+}
+
+macro_rules! rank1_update_8x4_sym {
+    ($acc:ident, $a:expr, $b0:expr, $b1:expr, $b2:expr, $b3:expr) => {{
+        let (ac, _) = $a.as_chunks::<4>();
+        let a0 = loadu_pd4(&ac[0]);
+        let a1 = loadu_pd4(&ac[1]);
+        let v0 = _mm256_set1_pd($b0);
+        let v1 = _mm256_set1_pd($b1);
+        $acc[0][0] = _mm256_fmadd_pd(a0, v0, $acc[0][0]);
+        $acc[0][1] = _mm256_fmadd_pd(a1, v0, $acc[0][1]);
+        let v2 = _mm256_set1_pd($b2);
+        $acc[1][0] = _mm256_fmadd_pd(a0, v1, $acc[1][0]);
+        $acc[1][1] = _mm256_fmadd_pd(a1, v1, $acc[1][1]);
+        let v3 = _mm256_set1_pd($b3);
+        $acc[2][0] = _mm256_fmadd_pd(a0, v2, $acc[2][0]);
+        $acc[2][1] = _mm256_fmadd_pd(a1, v2, $acc[2][1]);
+        $acc[3][0] = _mm256_fmadd_pd(a0, v3, $acc[3][0]);
+        $acc[3][1] = _mm256_fmadd_pd(a1, v3, $acc[3][1]);
+    }};
+}
+
+/// Attempt zero-pack direct register-tiled AVX2+FMA lower-triangle SYRK ($C \leftarrow \beta C + \alpha A A^\top$,
+/// writing strictly `i >= j`) on small `n <= 32, k <= 64` matrices without stack packing.
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn try_syrk_lower_direct_small_avx2_fma(
+    beta: f64,
+    c: &mut MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+) -> bool {
+    let n = c.nrows();
+    let k = a.ncols();
+    if !c.is_col_major() || (n > 1 && c.row_stride() != 1) {
+        return false;
+    }
+    let Some((a_data, lda)) = a.try_strided_col_major() else {
+        return false;
+    };
+    let right_at = RightPanel::RowMajor {
+        data: a_data,
+        ldb: lda,
+        row0: 0,
+        col0: 0,
+    };
+
+    let mut jr = 0_usize;
+    while jr + 4 <= n {
+        let z = _mm256_setzero_pd();
+        let (mut d0, mut d1, mut d2, mut d3) = (z, z, z, z);
+        for p in 0..k {
+            let off = p * lda + jr;
+            let (ac, _) = a_data[off..off + 4].as_chunks::<4>();
+            let av = loadu_pd4(&ac[0]);
+            d0 = _mm256_fmadd_pd(av, _mm256_set1_pd(ac[0][0]), d0);
+            d1 = _mm256_fmadd_pd(av, _mm256_set1_pd(ac[0][1]), d1);
+            d2 = _mm256_fmadd_pd(av, _mm256_set1_pd(ac[0][2]), d2);
+            d3 = _mm256_fmadd_pd(av, _mm256_set1_pd(ac[0][3]), d3);
+        }
+        let mut diag_cols = [[0.0_f64; 4]; 4];
+        storeu_pd4(&mut diag_cols[0], d0);
+        storeu_pd4(&mut diag_cols[1], d1);
+        storeu_pd4(&mut diag_cols[2], d2);
+        storeu_pd4(&mut diag_cols[3], d3);
+
+        let Some(cols_diag) = c.col_slices_4_mut(jr, jr, 4) else {
+            return false;
+        };
+        for (dj, col_dst) in cols_diag.into_iter().enumerate() {
+            for di in dj..4 {
+                commit_scalar_entry(&mut col_dst[di], diag_cols[dj][di], alpha, beta, true);
+            }
+        }
+
+        let rem = n - (jr + 4);
+        if rem > 0 {
+            let rr = shift_right_panel(right_at, jr);
+            let mut ir = jr + 4;
+            while ir < n {
+                let mr_tile = (n - ir).min(MR);
+                let lp = LeftPanel::ColMajor {
+                    data: a_data,
+                    lda,
+                    row0: ir,
+                    col0: 0,
+                };
+                if !gemm_tile_colmajor_avx2(c, ir, jr, mr_tile, 4, k, lp, rr, alpha, beta, true) {
+                    return false;
+                }
+                ir += MR;
+            }
+        }
+        jr += 4;
+    }
+
+    while jr < n {
+        let rr = shift_right_panel(right_at, jr);
+        let mut ir = jr;
+        while ir < n {
+            let mr_tile = (n - ir).min(MR);
+            let lp = LeftPanel::ColMajor {
+                data: a_data,
+                lda,
+                row0: ir,
+                col0: 0,
+            };
+            if !gemm_tile_colmajor_avx2(c, ir, jr, mr_tile, 1, k, lp, rr, alpha, beta, true) {
+                return false;
+            }
+            ir += MR;
+        }
+        jr += 1;
+    }
+    true
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn checked_symmetric(dst: &mut [f64], a: MatRef<'_, f64>, panels: bool) -> bool {
+    if !panels {
+        return checked_compact(dst, a.as_storage_slice(), a.nrows(), a.ncols());
+    }
+    if a.row_stride() == 1 {
+        gram_rows::<1>(dst, a.transpose())
+    } else {
+        gram_rows::<2>(dst, a.transpose())
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn ordinary_rows<const S: usize>(data: &[f64], stride: usize, n: usize) -> bool {
+    use std::arch::x86_64::{
+        _mm256_andnot_si256, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmpeq_epi64,
+        _mm256_max_epu32, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_slli_epi64,
+        _mm256_sub_epi64,
+    };
+    let mut high = _mm256_setzero_si256();
+    let mut clean = true;
+    let mut scan = |v: [f64; 4]| {
+        let bits = _mm256_slli_epi64::<1>(_mm256_castpd_si256(loadu_pd4(&v)));
+        let zero = _mm256_cmpeq_epi64(bits, _mm256_setzero_si256());
+        let offset = _mm256_sub_epi64(bits, _mm256_set1_epi64x((2 * FIRST) as i64));
+        high = _mm256_max_epu32(high, _mm256_andnot_si256(zero, offset));
+    };
+    for row in data.chunks(stride) {
+        for i in (0..n / 16 * 16).step_by(16) {
+            let b = &row[i * S..=(i + 15) * S];
+            for t in 0..4 {
+                scan(std::array::from_fn(|l| b[(4 * t + l) * S]));
+            }
+        }
+        for i in (n / 16 * 16..n / 4 * 4).step_by(4) {
+            let b = &row[i * S..=(i + 3) * S];
+            scan(std::array::from_fn(|l| b[l * S]));
+        }
+        for i in n / 4 * 4..n {
+            clean &= ordinary(row[i * S]);
+        }
+    }
+    let mut maxima = [0.0; 4];
+    storeu_pd4(&mut maxima, _mm256_castsi256_pd(high));
+    clean && maxima.iter().all(|v| v.to_bits() < 2 * (END - FIRST))
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gram_row_tile<const S: usize, const DIAG: bool>(
+    c: &mut [f64],
+    x: &[f64],
+    stride: usize,
+    depth: usize,
+    n: usize,
+    i: usize,
+    j: usize,
+) {
+    let z = _mm256_setzero_pd();
+    let mut acc = [[z; 2]; 4];
+    let mut bottom = [z; 4];
+    for t in 0..depth {
+        let v = &x[t * stride + S * j..=t * stride + S * (j + 3)];
+        let y = &x[t * stride + S * i..=t * stride + S * (i + 7)];
+        let a: [f64; 8] = std::array::from_fn(|l| y[l * S]);
+        rank1_update_8x4_sym!(acc, a, v[0], v[S], v[2 * S], v[3 * S]);
+        if DIAG {
+            let low = loadu_pd4(&a.as_chunks::<4>().0[1]);
+            for l in 0..4 {
+                bottom[l] = _mm256_fmadd_pd(low, _mm256_set1_pd(a[l + 4]), bottom[l]);
+            }
+        }
+    }
+    let skip = i.next_multiple_of(MR) - i;
+    let width = if DIAG { 4 } else { (i - j).min(4) };
+    for l in 0..width {
+        let mut add = [0.0; MR];
+        overwrite_col8(&mut add, acc[l]);
+        for r in skip..MR {
+            c[(j + l) * n + i + r] += add[r];
+        }
+        if DIAG {
+            let mut a = [0.0; 4];
+            storeu_pd4(&mut a, bottom[l]);
+            for r in 0..4 {
+                c[(j + 4 + l) * n + i + 4 + r] += a[r];
+            }
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gram_row_tail<const S: usize, const H: usize>(
+    c: &mut [f64],
+    x: &[f64],
+    stride: usize,
+    depth: usize,
+    n: usize,
+    i: usize,
+    j: usize,
+) {
+    let mut acc = [_mm256_setzero_pd(); H];
+    let mut diag = 0.0;
+    for t in 0..depth {
+        let y = &x[t * stride + S * i..=t * stride + S * (i + 4 * H - 1)];
+        let b = x[t * stride + S * j];
+        let b1 = _mm256_set1_pd(b);
+        for l in 0..H {
+            let a: [f64; 4] = std::array::from_fn(|k| y[(l * 4 + k) * S]);
+            acc[l] = _mm256_fmadd_pd(loadu_pd4(&a), b1, acc[l]);
+        }
+        diag = b.mul_add(b, diag);
+    }
+    for l in 0..H {
+        let mut a = [0.0; 4];
+        storeu_pd4(&mut a, acc[l]);
+        for r in 0..4 {
+            c[(i + 4 * l + r) * n + j] += a[r];
+        }
+    }
+    if i == 0 {
+        c[j * n + j] += diag;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn gram_rows<const S: usize>(out: &mut [f64], x: MatRef<'_, f64>) -> bool {
+    let (k, n) = x.shape();
+    let stride = x.row_stride();
+    let data = x.as_storage_slice();
+    if !ordinary_rows::<S>(data, stride, n) {
+        return false;
+    }
+    out.fill(0.0);
+    let end = if n % MR >= 4 { n } else { n / MR * MR };
+    for panel in (0..k).step_by(KC) {
+        let depth = (k - panel).min(KC);
+        let x = &data[panel * stride..];
+        for i in (0..end).step_by(MR) {
+            let i = i.min(n - MR);
+            gram_row_tile::<S, true>(out, x, stride, depth, n, i, i);
+            for j in (0..i).step_by(4) {
+                gram_row_tile::<S, false>(out, x, stride, depth, n, i, j);
+            }
+        }
+        for j in end..n {
+            for i in (0..end / 16 * 16).step_by(16) {
+                gram_row_tail::<S, 4>(out, x, stride, depth, n, i, j);
+            }
+            if !end.is_multiple_of(16) {
+                gram_row_tail::<S, 2>(out, x, stride, depth, n, end - 8, j);
+            }
+            for i in end..j {
+                let mut s = 0.0;
+                for t in 0..depth {
+                    s = x[t * stride + S * i].mul_add(x[t * stride + S * j], s);
+                }
+                out[i * n + j] += s;
+            }
+        }
+    }
+    for j in 0..n {
+        for i in j + 1..n {
+            out[i * n + j] = out[j * n + i];
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn checked_compact(c: &mut [f64], a: &[f64], n: usize, k: usize) -> bool {
+    if !finite_strips([a]) {
+        return false;
+    }
+    if n == 4 {
+        overwrite_four(c, a, None);
+        return true;
+    }
+    let a = a.as_chunks::<MR>().0;
+    let c = c.as_chunks_mut::<MR>().0;
+    let rows = n / MR;
+    let z = _mm256_setzero_pd();
+    for j in 0..rows {
+        let mut acc = [[z; 2]; 4];
+        let mut bottom = [z; 4];
+        for p in 0..k {
+            let v = &a[p * rows + j];
+            let (halves, _) = v.as_chunks::<4>();
+            let top = loadu_pd4(&halves[0]);
+            let low = loadu_pd4(&halves[1]);
+            for l in 0..4 {
+                let b = _mm256_set1_pd(v[l]);
+                acc[l][0] = _mm256_fmadd_pd(top, b, acc[l][0]);
+                acc[l][1] = _mm256_fmadd_pd(low, b, acc[l][1]);
+                bottom[l] = _mm256_fmadd_pd(low, _mm256_set1_pd(v[l + 4]), bottom[l]);
+            }
+        }
+        let upper = transpose4([acc[0][1], acc[1][1], acc[2][1], acc[3][1]]);
+        let diag = &mut c[j * MR * rows..(j + 1) * MR * rows];
+        for l in 0..4 {
+            overwrite_col8(&mut diag[l * rows + j], acc[l]);
+            overwrite_col8(&mut diag[(l + 4) * rows + j], [upper[l], bottom[l]]);
+        }
+        for i in j + 1..rows {
+            for h in [0, 4] {
+                let mut acc = [[z; 2]; 4];
+                for p in 0..k {
+                    let v = &a[p * rows + j];
+                    rank1_update_8x4_sym!(acc, a[p * rows + i], v[h], v[h + 1], v[h + 2], v[h + 3]);
+                }
+                let upper0 = transpose4([acc[0][0], acc[1][0], acc[2][0], acc[3][0]]);
+                let upper1 = transpose4([acc[0][1], acc[1][1], acc[2][1], acc[3][1]]);
+                for l in 0..4 {
+                    overwrite_col8(&mut c[(j * MR + h + l) * rows + i], acc[l]);
+                    storeu_pd4(
+                        &mut c[(i * MR + l) * rows + j].as_chunks_mut::<4>().0[h / 4],
+                        upper0[l],
+                    );
+                    storeu_pd4(
+                        &mut c[(i * MR + l + 4) * rows + j].as_chunks_mut::<4>().0[h / 4],
+                        upper1[l],
+                    );
+                }
+            }
+        }
+    }
+    true
+}
+
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn checked_symmetric_row(c: &mut [f64], a: &[f64], m: usize, k: usize) -> bool {
+    if a.len() <= 256 {
+        stage_symmetric::<256>(c, a, m, k)
+    } else if a.len() <= 1024 {
+        stage_symmetric::<1024>(c, a, m, k)
+    } else {
+        stage_symmetric::<{ DIRECT_SMALL_DIM_MAX * DIRECT_SMALL_K_MAX }>(c, a, m, k)
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn stage_symmetric<const N: usize>(c: &mut [f64], a: &[f64], m: usize, k: usize) -> bool {
+    let mut t = [0.0_f64; N];
+    let dst = t[..a.len()].as_chunks_mut::<4>().0;
+    let stride = m / 4;
+    for j in 0..stride {
+        let (a0, rest) = a[4 * j * k..].split_at(k);
+        let (a1, rest) = rest.split_at(k);
+        let (a2, rest) = rest.split_at(k);
+        let a3 = &rest[..k];
+        for p in 0..k / 4 {
+            let v = transpose4([
+                loadu_pd4(&a0.as_chunks::<4>().0[p]),
+                loadu_pd4(&a1.as_chunks::<4>().0[p]),
+                loadu_pd4(&a2.as_chunks::<4>().0[p]),
+                loadu_pd4(&a3.as_chunks::<4>().0[p]),
+            ]);
+            for l in 0..4 {
+                storeu_pd4(&mut dst[(p * 4 + l) * stride + j], v[l]);
+            }
+        }
+        for p in k / 4 * 4..k {
+            dst[p * stride + j] = [a0[p], a1[p], a2[p], a3[p]];
+        }
+    }
+    checked_compact(c, &t[..a.len()], m, k)
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn accum_8x6_cols_step1<const P: bool>(a: &[[f64; MR]], b: &[&[f64]; NR]) -> Acc8x6 {
+    let kc = b[0].len();
+    let a_s = &a[..kc];
+    let (b0, b1, b2, b3, b4, b5) = (
+        &b[0][..kc],
+        &b[1][..kc],
+        &b[2][..kc],
+        &b[3][..kc],
+        &b[4][..kc],
+        &b[5][..kc],
+    );
+    let mut acc = Acc8x6::zero();
+    let mut p = 0_usize;
+    while p + 2 <= kc {
+        rank1_update_8x6!(acc, a_s[p], [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]], P);
+        let p1 = p + 1;
+        rank1_update_8x6!(
+            acc,
+            a_s[p1],
+            [b0[p1], b1[p1], b2[p1], b3[p1], b4[p1], b5[p1]],
+            P
+        );
+        p += 2;
+    }
+    if p < kc {
+        rank1_update_8x6!(acc, a_s[p], [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]], P);
+    }
+    acc
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn accum_8x6_cols_strided<const P: bool>(a: &[[f64; MR]], step: usize, b: &[&[f64]; NR]) -> Acc8x6 {
+    let kc = b[0].len();
+    let mut acc = Acc8x6::zero();
+    if kc == 0 {
+        return acc;
+    }
+    let a_s = &a[..(kc - 1) * step + 1];
+    let (b0, b1, b2, b3, b4, b5) = (
+        &b[0][..kc],
+        &b[1][..kc],
+        &b[2][..kc],
+        &b[3][..kc],
+        &b[4][..kc],
+        &b[5][..kc],
+    );
+    let mut a_idx = 0_usize;
+    let mut p = 0_usize;
+    while p + 2 <= kc {
+        rank1_update_8x6!(
+            acc,
+            a_s[a_idx],
+            [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]],
+            P
+        );
+        let p1 = p + 1;
+        rank1_update_8x6!(
+            acc,
+            a_s[a_idx + step],
+            [b0[p1], b1[p1], b2[p1], b3[p1], b4[p1], b5[p1]],
+            P
+        );
+        a_idx += 2 * step;
+        p += 2;
+    }
+    if p < kc {
+        rank1_update_8x6!(
+            acc,
+            a_s[a_idx],
+            [b0[p], b1[p], b2[p], b3[p], b4[p], b5[p]],
+            P
+        );
+    }
+    acc
+}
+
+/// Six unit-stride B columns (`#[inline(never)]` kernels keep GPR usage `<= 10`, preventing spills).
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn accumulate_8x6_columns<const P: bool>(
+    a: &[[f64; MR]],
+    step: usize,
+    b: [&[f64]; NR],
+) -> Acc8x6 {
+    if step == 1 {
+        accum_8x6_cols_step1::<P>(a, &b)
+    } else {
+        accum_8x6_cols_strided::<P>(a, step, &b)
+    }
+}
+
+/// The caller checks a square factor, matching RHS width, and every
+/// diagonal. Report the complete rectangle, leaving either fringe to the
+/// same scalar recurrence as on machines without AVX2.
+pub(crate) fn try_trsm_panel(l: MatRef<'_, f64>, b: MatMut<'_, f64>) -> Result<(usize, usize)> {
+    if !has_avx2_fma() || b.is_empty() || !b.is_col_major() || b.ncols() > super::TRSM_PANEL_MAX {
+        return Ok((0, 0));
+    }
+    // SAFETY: AVX2 and FMA are checked above. Checked matrix splits
+    // separate prior columns from each exclusive output tile. Unaligned
+    // loads and stores take only bounded, initialized array references.
+    unsafe { trsm_panel_avx2(l, b) }
+}
+
+/// For X L^T = B, update six columns together using each eight-row
+/// strip of X once. Finish the small triangular solve in registers.
+/// Each lane subtracts products in increasing index order and divides
+/// by the original diagonal, including for subnormal pivots.
+#[target_feature(enable = "avx2,fma")]
+fn trsm_panel_avx2(l: MatRef<'_, f64>, mut b: MatMut<'_, f64>) -> Result<(usize, usize)> {
+    use std::arch::x86_64::_mm256_div_pd;
+    let full = b.ncols() / NR * NR;
+    let rows = b.nrows() / MR * MR;
+    let mut coeffs = [[0.; NR]; super::TRSM_PANEL_MAX];
+    for j in (0..full).step_by(NR) {
+        // Store -L for the FMA updates. Only the lower triangle is read.
+        for (p, line) in coeffs[..j + NR].iter_mut().enumerate() {
+            for (r, v) in line.iter_mut().enumerate().skip(p.saturating_sub(j)) {
+                *v = -l[(j + r, p)];
+            }
+        }
+        let (prior, mut rhs) = b.reborrow_mut().split_at_col_mut(j)?;
+        let ld = prior.col_stride();
+        let x = prior.as_ref().as_storage_slice();
+        for i in (0..rows).step_by(MR) {
+            let cols = rhs.col_slices_6_mut(i, 0, MR).ok_or_else(|| {
+                linearspan_core::Error::InvalidInput {
+                    detail: "expected six contiguous TRSM column strips".to_owned(),
+                }
+            })?;
+            let mut a = Acc8x6::zero();
+            macro_rules! load {
+                ($u:ident, $v:ident, $col:literal) => {{
+                    let c = cols[$col].as_chunks::<4>().0;
+                    a.$u = loadu_pd4(&c[0]);
+                    a.$v = loadu_pd4(&c[1]);
+                }};
+            }
+            load!(c00, c10, 0);
+            load!(c01, c11, 1);
+            load!(c02, c12, 2);
+            load!(c03, c13, 3);
+            load!(c04, c14, 4);
+            load!(c05, c15, 5);
+            for (p, line) in coeffs[..j].iter().enumerate() {
+                let base = i + p * ld;
+                rank1_update_8x6!(a, x[base..base + MR], line);
+            }
+            // Divide and commit one column, then apply it to every later
+            // column in this tile before solving the next one.
+            macro_rules! solve {
+                ($u:ident, $v:ident, $col:literal $(, ($tu:ident, $tv:ident, $r:literal))*) => {{
+                    let d = _mm256_set1_pd(-coeffs[j + $col][$col]);
+                    let lo = _mm256_div_pd(a.$u, d);
+                    let hi = _mm256_div_pd(a.$v, d);
+                    let c = cols[$col].as_chunks_mut::<4>().0;
+                    storeu_pd4(&mut c[0], lo);
+                    storeu_pd4(&mut c[1], hi);
+                    $(
+                        let t = _mm256_set1_pd(coeffs[j + $col][$r]);
+                        a.$tu = _mm256_fmadd_pd(lo, t, a.$tu);
+                        a.$tv = _mm256_fmadd_pd(hi, t, a.$tv);
+                    )*
+                }};
+            }
+            solve!(
+                c00,
+                c10,
+                0,
+                (c01, c11, 1),
+                (c02, c12, 2),
+                (c03, c13, 3),
+                (c04, c14, 4),
+                (c05, c15, 5)
+            );
+            solve!(
+                c01,
+                c11,
+                1,
+                (c02, c12, 2),
+                (c03, c13, 3),
+                (c04, c14, 4),
+                (c05, c15, 5)
+            );
+            solve!(c02, c12, 2, (c03, c13, 3), (c04, c14, 4), (c05, c15, 5));
+            solve!(c03, c13, 3, (c04, c14, 4), (c05, c15, 5));
+            solve!(c04, c14, 4, (c05, c15, 5));
+            solve!(c05, c15, 5);
+        }
+    }
+    Ok((rows, full))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::blas3::{gemm_scalar_into, syrk_lower_into, syrk_lower_scalar_into};
-    use crate::simd::{gemm_dispatch, packing::DIRECT_SMALL_K_MAX, x86_avx2::has_avx2_fma};
+    use crate::simd::{
+        gemm_dispatch, packing::DIRECT_SMALL_K_MAX, x86_avx2::has_avx2_fma,
+        x86_avx2_small::try_overwrite,
+    };
     use linearspan_core::{Mat, MatMut, MatRef, Par, Workspace};
 
     fn assert_same_bits(got: &[f64], expected: &[f64]) {
@@ -1622,7 +1339,7 @@ mod tests {
             let mut b = Mat::from_fn(k, n, |_, _| f64::MAX);
             let mut c = Mat::from_fn(m, n, |_, _| -1.);
             let run = |c: &mut Mat<f64>, a: &Mat<f64>, b: &Mat<f64>| {
-                super::try_overwrite(0., &mut c.as_mut(), 1., a.as_ref(), Some(b.as_ref()))
+                try_overwrite(0., &mut c.as_mut(), 1., a.as_ref(), Some(b.as_ref()))
             };
             // Wide inputs require exact products even when A is zero.
             assert!(!run(&mut c, &a, &b));
@@ -1678,7 +1395,7 @@ mod tests {
             .unwrap();
             let mut c = Mat::zeros(m, n);
             let run = |c: &mut Mat<f64>, a: &Mat<f64>, b: &Mat<f64>| {
-                super::try_overwrite(0., &mut c.as_mut(), 1., a.as_ref(), Some(b.as_ref()))
+                try_overwrite(0., &mut c.as_mut(), 1., a.as_ref(), Some(b.as_ref()))
             };
             assert!(run(&mut c, &a, &b));
             assert_same_bits(
@@ -1747,11 +1464,11 @@ mod tests {
                     let oracle =
                         MatMut::from_strided_slice_mut(&mut expected[1..], n, n, cr, cc).unwrap();
                     if rhs.is_some() {
-                        assert!(!super::try_overwrite(-0., &mut c, 1., a, rhs));
+                        assert!(!try_overwrite(-0., &mut c, 1., a, rhs));
                         assert!(c.as_ref().as_storage_slice().iter().all(|x| x.is_nan()));
                         continue;
                     }
-                    assert!(super::try_overwrite(-0., &mut c, 1., a, rhs));
+                    assert!(try_overwrite(-0., &mut c, 1., a, rhs));
                     gemm_scalar_into(
                         0.,
                         oracle,
@@ -1871,13 +1588,7 @@ mod tests {
                 data[1] = -0.;
                 let x = MatRef::from_strided_slice(&data[1..], k, n, pitch, step).unwrap();
                 let mut c = Mat::from_fn(n, n, |_, _| f64::NAN);
-                assert!(super::try_overwrite(
-                    0.,
-                    &mut c.as_mut(),
-                    1.,
-                    x.transpose(),
-                    None
-                ));
+                assert!(try_overwrite(0., &mut c.as_mut(), 1., x.transpose(), None));
                 for j in 0..n {
                     for i in j..n {
                         let mut want = 0.0_f64;
@@ -1937,7 +1648,7 @@ mod tests {
                     let x = MatRef::from_strided_slice(&data, k, n, pitch, step).unwrap();
                     assert_eq!(
                         ordinary(v),
-                        super::try_overwrite(0., &mut c.as_mut(), 1., x.transpose(), None)
+                        try_overwrite(0., &mut c.as_mut(), 1., x.transpose(), None)
                     );
                     if !ordinary(v) {
                         assert!(

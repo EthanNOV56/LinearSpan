@@ -762,43 +762,88 @@ pub(crate) fn run_symmetric_lower_packed(
     Ok(())
 }
 
-/// A compact right panel can be streamed one column at a time instead
-/// of transposing it into NR-wide strips. A single MC block never reuses
-/// B across row blocks. Otherwise bound its address span by one NC×KC panel.
+/// Maximum column width `n` for L1d-resident stack-packed `B` (`n <= 48, k <= MICRO_KC`),
+/// allowing tall column-major `A` (`lda > 2 * mc_cap`) to stream directly without packing `A`.
+#[cfg(not(miri))]
+pub(super) const TALL_L1_B_COLS_MAX: usize = 48;
+#[cfg(miri)]
+pub(super) const TALL_L1_B_COLS_MAX: usize = 24;
+
+/// Direct right-hand (`B`) column-major streaming descriptor when `B` does not require `NR = 6`
+/// panel packing. Row-major `B` uses fused single-pass AVX2 `pack_b_panel_avx2` instead.
 #[derive(Clone, Copy)]
-pub(super) struct DirectColumns<'a> {
-    right: &'a [f64],
-    stride: usize,
-    pub(super) left: Option<(&'a [[f64; MR]], usize)>,
+pub(super) struct DirectRight<'a> {
+    pub(super) data: &'a [f64],
+    pub(super) stride: usize,
 }
 
-impl<'a> DirectColumns<'a> {
-    pub(super) fn select(
-        c: &MatMut<'_, f64>,
-        a: MatRef<'a, f64>,
-        b: MatRef<'a, f64>,
-    ) -> Option<Self> {
-        let (mc_cap, nc_cap) = cache_blocking();
-        let (right, stride) = b.try_strided_col_major()?;
-        if a.nrows() > mc_cap && stride.saturating_mul(b.ncols().min(nc_cap)) > nc_cap * KC {
-            return None;
-        }
-        // A direct strip has no padded bottom lanes. A column split
-        // preserves the full height, and a short stride limits cache misses.
-        let left = a.try_strided_col_major().and_then(|(data, lda)| {
-            (c.is_col_major()
-                && a.nrows().is_multiple_of(MR)
-                && lda.is_multiple_of(MR)
-                && lda <= 2 * mc_cap)
-                .then_some((data.as_chunks::<MR>().0, lda / MR))
-        });
-        Some(Self {
-            right,
-            stride,
-            left,
-        })
-    }
+/// Direct left-hand (`A`) streaming descriptor when `A` has unit-stride columns (`row_stride == 1`)
+/// and `C` is column-major (`row_stride == 1`).
+#[derive(Clone, Copy)]
+pub(super) struct DirectLeft<'a> {
+    pub(super) data: &'a [f64],
+    pub(super) stride: usize,
+    pub(super) tall_l1_b: bool,
+}
 
+/// Layout-aware packing-elimination plan for column-major `C` (after transposing row-major `C` via
+/// $C^\top \leftarrow \beta C^\top + \alpha B^\top A^\top$).
+#[derive(Clone, Copy)]
+pub(super) struct DirectPlan<'a> {
+    pub(super) left: Option<DirectLeft<'a>>,
+    pub(super) right: Option<DirectRight<'a>>,
+}
+
+impl<'a> DirectPlan<'a> {
+    pub(super) fn select(c: &MatMut<'_, f64>, a: MatRef<'a, f64>, b: MatRef<'a, f64>) -> Self {
+        let (mc_cap, nc_cap) = cache_blocking();
+        let col_c = c.is_col_major() && (c.nrows() <= 1 || c.row_stride() == 1);
+
+        let left = if col_c {
+            a.try_strided_col_major().and_then(|(data, lda)| {
+                if a.nrows().is_multiple_of(MR) && lda.is_multiple_of(MR) && lda <= 2 * mc_cap {
+                    Some(DirectLeft {
+                        data,
+                        stride: lda,
+                        tall_l1_b: false,
+                    })
+                } else if lda > 2 * mc_cap
+                    && b.ncols() <= TALL_L1_B_COLS_MAX
+                    && a.ncols() <= MICRO_KC
+                {
+                    Some(DirectLeft {
+                        data,
+                        stride: lda,
+                        tall_l1_b: true,
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        // When `tall_l1_b` is active (`lda > 2 * mc_cap`, e.g. `(4096x32)*(32x32)`), `B` (`<= 64x48`)
+        // is packed once into a compact L1d stack buffer so `jr` can run as the inner loop.
+        if left.is_some_and(|l| l.tall_l1_b) {
+            return Self { left, right: None };
+        }
+
+        let right = if col_c {
+            b.try_strided_col_major().and_then(|(data, ldb)| {
+                (a.nrows() <= mc_cap || ldb.saturating_mul(b.ncols().min(nc_cap)) <= nc_cap * KC)
+                    .then_some(DirectRight { data, stride: ldb })
+            })
+        } else {
+            None
+        };
+
+        Self { left, right }
+    }
+}
+
+impl<'a> DirectRight<'a> {
     #[inline]
     pub(super) fn columns(
         self,
@@ -807,11 +852,9 @@ impl<'a> DirectColumns<'a> {
         p0: usize,
         kc: usize,
     ) -> [&'a [f64]; NR] {
-        // Replicate the last active column in unused lanes. The epilogue
-        // only writes width columns and no padding is ever read.
         std::array::from_fn(|j| {
             let offset = (start + j.min(width - 1)) * self.stride + p0;
-            &self.right[offset..offset + kc]
+            &self.data[offset..offset + kc]
         })
     }
 }

@@ -448,10 +448,13 @@ fn dot2_weighted_4way(x: &[f64], y: &[f64], w: &[f64]) -> (f64, f64, bool) {
 }
 
 fn weighted_dot_fast(x: &[f64], y: &[f64], w: &[f64]) -> Option<f64> {
-    let (total, mag, all_ord) = with_fma(
-        #[inline(always)]
-        || dot2_weighted_4way(x, y, w),
-    );
+    let (total, mag, all_ord) =
+        crate::simd::try_dot2_weighted_4way_avx2(x, y, w).unwrap_or_else(|| {
+            with_fma(
+                #[inline(always)]
+                || dot2_weighted_4way(x, y, w),
+            )
+        });
     const MIN: f64 = f64::from_bits((1023 - 900) << 52);
     const MAX: f64 = f64::from_bits((1023 + 960) << 52);
     const COND_SCALE: f64 = f64::from_bits((1023 + 42) << 52);
@@ -527,10 +530,12 @@ fn dot2_4way(a: &[f64], b: &[f64]) -> (f64, f64) {
 }
 
 fn compensated_dot_fast(a: &[f64], b: &[f64]) -> Option<f64> {
-    let (total, mag) = with_fma(
-        #[inline(always)]
-        || dot2_4way(a, b),
-    );
+    let (total, mag) = crate::simd::try_dot2_4way_avx2(a, b).unwrap_or_else(|| {
+        with_fma(
+            #[inline(always)]
+            || dot2_4way(a, b),
+        )
+    });
     // Keep |total| >= 2^-900 so cumulative subnormal two_prod rounding (< n * 2^-1075)
     // stays below 2^-115 * |total|, and cap (n/4 + 4)^2 * mag <= 2^44 * |total| so
     // the second-order Dot2 error stays below 2^-7 ULP before the final rounding.
@@ -758,6 +763,15 @@ fn preflight_binary(
     Ok(())
 }
 
+#[inline]
+fn slices_add_safe(a: &[f64], b: &[f64]) -> bool {
+    crate::simd::try_slices_exp_lt2_avx2(a, 2046, b, 2046).unwrap_or_else(|| {
+        a.iter()
+            .zip(b)
+            .fold(true, |ok, (&u, &v)| ok & add_safe(u) & add_safe(v))
+    })
+}
+
 /// Add `rhs` into `dst` elementwise in place (`dst[i] += rhs[i]`) using exact IEEE-754 addition.
 ///
 /// Performs pure IEEE-754 addition without FMA contraction so scalar and SIMD builds agree to
@@ -771,11 +785,7 @@ fn preflight_binary(
 /// or [`Error::NumericalInstability`] if any `dst[i] + rhs[i]` overflows `f64::MAX`.
 pub fn vec_add_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
     check_len2(dst.len(), rhs.len(), "vec_add_in_place slice length")?;
-    if !dst
-        .iter()
-        .zip(rhs)
-        .fold(true, |ok, (&d, &r)| ok & add_safe(d) & add_safe(r))
-    {
+    if !slices_add_safe(dst, rhs) {
         preflight_binary(
             "dst",
             dst,
@@ -785,17 +795,7 @@ pub fn vec_add_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
             |d, r| d + r,
         )?;
     }
-    let (cd, rd) = dst.as_chunks_mut::<4>();
-    let (cr, rr) = rhs.as_chunks::<4>();
-    for (d, r) in cd.iter_mut().zip(cr) {
-        d[0] += r[0];
-        d[1] += r[1];
-        d[2] += r[2];
-        d[3] += r[3];
-    }
-    for (d, &r) in rd.iter_mut().zip(rr) {
-        *d += r;
-    }
+    crate::simd::add_sub_in_place_dispatch::<false>(dst, rhs);
     Ok(())
 }
 
@@ -813,11 +813,7 @@ pub fn vec_add_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
 /// or [`Error::NumericalInstability`] if any `dst[i] - rhs[i]` overflows `f64::MAX`.
 pub fn vec_sub_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
     check_len2(dst.len(), rhs.len(), "vec_sub_in_place slice length")?;
-    if !dst
-        .iter()
-        .zip(rhs)
-        .fold(true, |ok, (&d, &r)| ok & add_safe(d) & add_safe(r))
-    {
+    if !slices_add_safe(dst, rhs) {
         preflight_binary(
             "dst",
             dst,
@@ -827,17 +823,7 @@ pub fn vec_sub_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
             |d, r| d - r,
         )?;
     }
-    let (cd, rd) = dst.as_chunks_mut::<4>();
-    let (cr, rr) = rhs.as_chunks::<4>();
-    for (d, r) in cd.iter_mut().zip(cr) {
-        d[0] -= r[0];
-        d[1] -= r[1];
-        d[2] -= r[2];
-        d[3] -= r[3];
-    }
-    for (d, &r) in rd.iter_mut().zip(rr) {
-        *d -= r;
-    }
+    crate::simd::add_sub_in_place_dispatch::<true>(dst, rhs);
     Ok(())
 }
 
@@ -853,11 +839,7 @@ pub fn vec_sub_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
 /// or [`Error::NumericalInstability`] if any `a[i] + b[i]` overflows `f64::MAX`.
 pub fn vec_add_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
     check_len3(dst.len(), a.len(), b.len(), "vec_add_into")?;
-    if !a
-        .iter()
-        .zip(b)
-        .fold(true, |ok, (&u, &v)| ok & add_safe(u) & add_safe(v))
-    {
+    if !slices_add_safe(a, b) {
         preflight_binary(
             "a",
             a,
@@ -867,18 +849,7 @@ pub fn vec_add_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
             |u, v| u + v,
         )?;
     }
-    let (cd, rd) = dst.as_chunks_mut::<4>();
-    let (ca, ra) = a.as_chunks::<4>();
-    let (cb, rb) = b.as_chunks::<4>();
-    for ((d, ua), vb) in cd.iter_mut().zip(ca).zip(cb) {
-        d[0] = ua[0] + vb[0];
-        d[1] = ua[1] + vb[1];
-        d[2] = ua[2] + vb[2];
-        d[3] = ua[3] + vb[3];
-    }
-    for ((d, &u), &v) in rd.iter_mut().zip(ra).zip(rb) {
-        *d = u + v;
-    }
+    crate::simd::add_slices_dispatch(dst, a, b);
     Ok(())
 }
 
@@ -894,11 +865,7 @@ pub fn vec_add_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
 /// or [`Error::NumericalInstability`] if any `a[i] - b[i]` overflows `f64::MAX`.
 pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
     check_len3(dst.len(), a.len(), b.len(), "vec_sub_into")?;
-    if !a
-        .iter()
-        .zip(b)
-        .fold(true, |ok, (&u, &v)| ok & add_safe(u) & add_safe(v))
-    {
+    if !slices_add_safe(a, b) {
         preflight_binary(
             "a",
             a,
@@ -908,18 +875,7 @@ pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
             |u, v| u - v,
         )?;
     }
-    let (cd, rd) = dst.as_chunks_mut::<4>();
-    let (ca, ra) = a.as_chunks::<4>();
-    let (cb, rb) = b.as_chunks::<4>();
-    for ((d, ua), vb) in cd.iter_mut().zip(ca).zip(cb) {
-        d[0] = ua[0] - vb[0];
-        d[1] = ua[1] - vb[1];
-        d[2] = ua[2] - vb[2];
-        d[3] = ua[3] - vb[3];
-    }
-    for ((d, &u), &v) in rd.iter_mut().zip(ra).zip(rb) {
-        *d = u - v;
-    }
+    crate::simd::sub_slices_dispatch(dst, a, b);
     Ok(())
 }
 

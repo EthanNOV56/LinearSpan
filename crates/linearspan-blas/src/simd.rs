@@ -18,7 +18,11 @@ mod x86_avx2_blas12;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod x86_avx2_direct;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-pub(crate) use x86_avx2::{has_avx2_fma, try_gemm_fused_checked, try_trsm_panel};
+mod x86_avx2_eft;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod x86_avx2_small;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2::{has_avx2_fma, try_gemm_fused_checked};
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
 pub(crate) const fn has_avx2_fma() -> bool {
     false
@@ -31,7 +35,16 @@ pub(crate) use x86_avx2_blas12::{
     try_checked_gemv, try_gemv_avx2, try_ger_avx2, try_symv_lower_avx2,
 };
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-pub(crate) use x86_avx2_direct::{try_checked_stream, try_overwrite};
+pub(crate) use x86_avx2_direct::{try_checked_stream, try_trsm_panel};
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2_eft::{
+    add_slices_dispatch, add_sub_in_place_dispatch, sub_slices_dispatch, try_axpy_mixed_avx2,
+    try_commit_binary_mixed_avx2, try_compensated_gemv_avx2, try_dot2_4way_avx2,
+    try_dot2_accum_chunks_avx2, try_dot2_weighted_4way_avx2, try_fused_binary_alloc_avx2,
+    try_slice_exp_lt_avx2, try_slices_exp_lt2_avx2,
+};
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx2_small::try_overwrite;
 
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
@@ -58,6 +71,161 @@ pub(crate) fn try_overwrite(
     _: Option<MatRef<'_, f64>>,
 ) -> bool {
     false
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_dot2_4way_avx2(_: &[f64], _: &[f64]) -> Option<(f64, f64)> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_dot2_accum_chunks_avx2(
+    _: &mut [f64; 4],
+    _: &mut [f64; 4],
+    _: &mut [f64; 4],
+    _: &[[f64; 4]],
+    _: &[[f64; 4]],
+) -> bool {
+    false
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_dot2_weighted_4way_avx2(
+    _: &[f64],
+    _: &[f64],
+    _: &[f64],
+) -> Option<(f64, f64, bool)> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_compensated_gemv_avx2(
+    _: MatRef<'_, f64>,
+    _: f64,
+    _: &[f64],
+    _: f64,
+    _: &mut [f64],
+    _: impl Fn(usize, f64) -> Result<f64>,
+) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_slice_exp_lt_avx2(_: &[f64], _: u32) -> Option<bool> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_slices_exp_lt2_avx2(_: &[f64], _: u32, _: &[f64], _: u32) -> Option<bool> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn add_slices_dispatch(dst: &mut [f64], a: &[f64], b: &[f64]) {
+    let (cd, rd) = dst.as_chunks_mut::<4>();
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for ((d, x), y) in cd.iter_mut().zip(ca).zip(cb) {
+        d[0] = x[0] + y[0];
+        d[1] = x[1] + y[1];
+        d[2] = x[2] + y[2];
+        d[3] = x[3] + y[3];
+    }
+    for ((d, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
+        *d = x + y;
+    }
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn sub_slices_dispatch(dst: &mut [f64], a: &[f64], b: &[f64]) {
+    let (cd, rd) = dst.as_chunks_mut::<4>();
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for ((d, x), y) in cd.iter_mut().zip(ca).zip(cb) {
+        d[0] = x[0] - y[0];
+        d[1] = x[1] - y[1];
+        d[2] = x[2] - y[2];
+        d[3] = x[3] - y[3];
+    }
+    for ((d, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
+        *d = x - y;
+    }
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn add_sub_in_place_dispatch<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) {
+    let (cd, rd) = dst.as_chunks_mut::<4>();
+    let (cr, rr) = rhs.as_chunks::<4>();
+    for (d, r) in cd.iter_mut().zip(cr) {
+        if SUB {
+            d[0] -= r[0];
+            d[1] -= r[1];
+            d[2] -= r[2];
+            d[3] -= r[3];
+        } else {
+            d[0] += r[0];
+            d[1] += r[1];
+            d[2] += r[2];
+            d[3] += r[3];
+        }
+    }
+    for (d, &r) in rd.iter_mut().zip(rr) {
+        if SUB {
+            *d -= r;
+        } else {
+            *d += r;
+        }
+    }
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_fused_binary_alloc_avx2(_: &mut [f64], _: &[f64], _: &[f64], _: bool) -> bool {
+    false
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_commit_binary_mixed_avx2(
+    _: &mut MatMut<'_, f64>,
+    _: MatRef<'_, f64>,
+    _: MatRef<'_, f64>,
+    _: bool,
+) -> bool {
+    false
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_axpy_mixed_avx2(_: f64, _: MatRef<'_, f64>, _: &mut MatMut<'_, f64>) -> bool {
+    false
+}
+
+#[inline]
+pub(crate) fn mirror_lower_to_upper_fast(m: &mut MatMut<'_, f64>) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        packing::mirror_lower_to_upper(m);
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    {
+        let n = m.nrows();
+        for j in 0..n {
+            for i in (j + 1)..n {
+                let v = m[(i, j)];
+                m[(j, i)] = v;
+            }
+        }
+    }
 }
 
 /// A positive result certifies finite active entries. An unsupported layout
