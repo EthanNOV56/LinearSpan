@@ -11,7 +11,7 @@ use linearspan_core::{Error, Result, Workspace, exact_pow2_scale, l2_norm};
 
 use crate::csc::{CscMat, CscView};
 use crate::equilibration::{checked_scale, checked_solution, common_shift};
-use crate::spmv::gather_csc;
+use crate::spmv::{gather_csc, gather_csc_and_dot};
 use crate::validate_finite_slice;
 
 const EXTREME_HI: f64 = 1e100;
@@ -88,32 +88,61 @@ fn validate_system(a: CscView<'_, f64>, b: &[f64]) -> Result<()> {
     Ok(())
 }
 
-// For each successive column j, row i requires the next nonzero in column i
-// to be its transpose. Sorted CSC indices let us check both triangles in
-// O(n + nnz) time, treating explicitly stored signed zeros as implicit zeros.
-fn validate_symmetry(a: CscView<'_, f64>, cursor: &mut [usize]) -> Result<()> {
+// Single-pass diagonal extraction and symmetry check.
+// Sorted CSC indices let us check both triangles in O(n + nnz) time while
+// extracting the diagonal entries and tracking whether equilibration is needed.
+// Any missing or non-positive diagonal takes error precedence over asymmetry,
+// leaving `x` untouched on failure.
+fn validate_diag_and_symmetry(
+    a: CscView<'_, f64>,
+    jacobi: &mut [f64],
+    cursor: &mut [usize],
+) -> Result<bool> {
+    const LIMIT: f64 = (1_u64 << 32) as f64;
+    let n = a.ncols();
     let ptr = a.col_ptr();
-    cursor.copy_from_slice(&ptr[..a.ncols()]);
-    for j in 0..a.ncols() {
+    let rows = a.row_idx();
+    let vals = a.values();
+    cursor.copy_from_slice(&ptr[..n]);
+
+    let mut wide = false;
+    let mut asym: Option<(usize, usize)> = None;
+    for (j, slot) in jacobi.iter_mut().enumerate() {
+        let mut d = 0.0_f64;
         for k in ptr[j]..ptr[j + 1] {
-            let v = a.values()[k];
-            if v == 0.0 {
+            let i = rows[k];
+            let v = vals[k];
+            if i == j {
+                d = v;
+            }
+            if v == 0.0 || asym.is_some() {
                 continue;
             }
-            let i = a.row_idx()[k];
             let pos = &mut cursor[i];
-            while *pos < ptr[i + 1] && a.values()[*pos] == 0.0 {
+            while *pos < ptr[i + 1] && vals[*pos] == 0.0 {
                 *pos += 1;
             }
-            if *pos == ptr[i + 1] || a.row_idx()[*pos] != j || a.values()[*pos] != v {
-                return Err(Error::InvalidInput {
-                    detail: format!("PCG matrix is asymmetric at ({i}, {j})"),
-                });
+            if *pos == ptr[i + 1] || rows[*pos] != j || vals[*pos] != v {
+                asym = Some((i, j));
+            } else {
+                *pos += 1;
             }
-            *pos += 1;
         }
+        if !d.is_finite() || d <= 0.0 {
+            return Err(Error::NotPositiveDefinite {
+                pivot_index: j,
+                pivot_value: d,
+            });
+        }
+        *slot = d;
+        wide |= !(1.0 / LIMIT..=LIMIT).contains(&d);
     }
-    Ok(())
+    if let Some((i, j)) = asym {
+        return Err(Error::InvalidInput {
+            detail: format!("PCG matrix is asymmetric at ({i}, {j})"),
+        });
+    }
+    Ok(wide)
 }
 
 /// Solve a symmetric positive definite sparse system `A x = b` using Jacobi-preconditioned
@@ -191,21 +220,7 @@ pub fn solve_spd_cg_into(
     let (p, frame) = frame.try_alloc::<f64>(n)?;
     let (ap, _) = frame.try_alloc::<f64>(n)?;
 
-    let mut wide = false;
-    for (j, slot) in jacobi.iter_mut().enumerate() {
-        let d = a.get_or_zero(j, j);
-        if !d.is_finite() || d <= 0.0 {
-            return Err(Error::NotPositiveDefinite {
-                pivot_index: j,
-                pivot_value: d,
-            });
-        }
-        *slot = d;
-        // Stay on the ordinary inverse-Jacobi path for moderate scales.
-        const LIMIT: f64 = (1_u64 << 32) as f64;
-        wide |= !(1.0 / LIMIT..=LIMIT).contains(&d);
-    }
-    validate_symmetry(a, exps)?;
+    let wide = validate_diag_and_symmetry(a, jacobi, exps)?;
     let max_b = b.iter().fold(0.0_f64, |m, bi| m.max(bi.abs()));
     if max_b == 0.0 {
         x.fill(0.0);
@@ -331,44 +346,81 @@ impl Inner {
     }
 }
 
-// In ordinary coordinates Ap dies after r -= alpha Ap. Write z = D^-1 r
-// in its place and compute both rᵀr and rᵀz in one pass. Keep exactly the
-// four-lane reduction and separate tail of the BLAS dot kernel. The first
-// value only screens for convergence, the second drives the recurrence.
-fn update_residual(
+#[inline(always)]
+fn update_x_and_residual_inner(
+    alpha: f64,
     neg_alpha: f64,
+    direction: &[f64],
+    solution: &mut [f64],
     residual: &mut [f64],
     product: &mut [f64],
     inv_diag: &[f64],
 ) -> (f64, Inner) {
+    let mut rr = [0.0; 4];
+    let mut rz = [0.0; 4];
+    let (ps, p_tail) = direction.as_chunks::<4>();
+    let (xs, x_tail) = solution.as_chunks_mut::<4>();
+    let (rows, r_tail) = residual.as_chunks_mut::<4>();
+    let (products, ap_tail) = product.as_chunks_mut::<4>();
+    let (weights, d_tail) = inv_diag.as_chunks::<4>();
+    for ((((p, x), r), ap), d) in ps.iter().zip(xs).zip(rows).zip(products).zip(weights) {
+        let pv = *p;
+        let mut xv = *x;
+        let apv = *ap;
+        let rv = *r;
+        let dv = *d;
+        let mut v = [0.0; 4];
+        let mut z = [0.0; 4];
+        for j in 0..4 {
+            xv[j] = alpha.mul_add(pv[j], xv[j]);
+            v[j] = neg_alpha.mul_add(apv[j], rv[j]);
+            z[j] = v[j] * dv[j];
+            rr[j] = v[j].mul_add(v[j], rr[j]);
+            rz[j] = v[j].mul_add(z[j], rz[j]);
+        }
+        *x = xv;
+        *r = v;
+        *ap = z;
+    }
+    let mut rr_tail = 0.0;
+    let mut rz_tail = 0.0;
+    for ((((&p, x), r), ap), &d) in p_tail
+        .iter()
+        .zip(x_tail)
+        .zip(r_tail)
+        .zip(ap_tail)
+        .zip(d_tail)
+    {
+        *x = alpha.mul_add(p, *x);
+        *r = neg_alpha.mul_add(*ap, *r);
+        *ap = *r * d;
+        rr_tail = r.mul_add(*r, rr_tail);
+        rz_tail = r.mul_add(*ap, rz_tail);
+    }
+    let sum = |v: [f64; 4]| (v[0] + v[1]) + (v[2] + v[3]);
+    (sum(rr) + rr_tail, Inner(sum(rz) + rz_tail, 0))
+}
+
+// In ordinary coordinates Ap dies after `r -= alpha Ap`. Fuse `x += alpha p`,
+// `r -= alpha Ap`, `z = D^-1 r` (written in place of Ap), `rᵀr`, and `rᵀz`
+// into one cache-resident streaming pass. Keep exactly the four-lane reduction
+// and separate tail of the BLAS dot kernel. The first value screens for
+// convergence; the second drives the recurrence.
+fn update_x_and_residual(
+    alpha: f64,
+    direction: &[f64],
+    solution: &mut [f64],
+    residual: &mut [f64],
+    product: &mut [f64],
+    inv_diag: &[f64],
+) -> (f64, Inner) {
+    let neg_alpha = -alpha;
     with_fma(
         #[inline(always)]
-        || {
-            let mut rr = [0.0; 4];
-            let mut rz = [0.0; 4];
-            let (rows, r_tail) = residual.as_chunks_mut::<4>();
-            let (products, ap_tail) = product.as_chunks_mut::<4>();
-            let (weights, d_tail) = inv_diag.as_chunks::<4>();
-            for ((r, ap), d) in rows.iter_mut().zip(products).zip(weights) {
-                for j in 0..4 {
-                    let v = neg_alpha.mul_add(ap[j], r[j]);
-                    let z = v * d[j];
-                    r[j] = v;
-                    ap[j] = z;
-                    rr[j] = v.mul_add(v, rr[j]);
-                    rz[j] = v.mul_add(z, rz[j]);
-                }
-            }
-            let mut rr_tail = 0.0;
-            let mut rz_tail = 0.0;
-            for ((r, ap), &d) in r_tail.iter_mut().zip(ap_tail).zip(d_tail) {
-                *r = neg_alpha.mul_add(*ap, *r);
-                *ap = *r * d;
-                rr_tail = r.mul_add(*r, rr_tail);
-                rz_tail = r.mul_add(*ap, rz_tail);
-            }
-            let sum = |v: [f64; 4]| (v[0] + v[1]) + (v[2] + v[3]);
-            (sum(rr) + rr_tail, Inner(sum(rz) + rz_tail, 0))
+        move || {
+            update_x_and_residual_inner(
+                alpha, neg_alpha, direction, solution, residual, product, inv_diag,
+            )
         },
     )
 }
@@ -523,10 +575,18 @@ impl Coordinates<'_> {
     }
 
     fn precondition<const EQ: bool>(&self, r: &[f64], z: &mut [f64]) -> Result<Inner> {
-        for ((zi, &d), &ri) in z.iter_mut().zip(self.jacobi.iter()).zip(r) {
-            *zi = if EQ { ri / d } else { d * ri };
+        if !EQ {
+            let jacobi: &[f64] = self.jacobi;
+            let rz = with_fma(
+                #[inline(always)]
+                move || precondition_ordinary_inner(r, jacobi, z),
+            );
+            return Inner(rz, 0).positive_rz();
         }
-        Inner::of::<EQ>(r, z)?.positive_rz()
+        for ((zi, &d), &ri) in z.iter_mut().zip(self.jacobi.iter()).zip(r) {
+            *zi = ri / d;
+        }
+        Inner::of::<true>(r, z)?.positive_rz()
     }
 
     fn iterate<'a, const EQ: bool>(
@@ -553,8 +613,12 @@ impl Coordinates<'_> {
         let check_level = if EQ { self.tol * l2_norm(r) } else { 0.0 };
         let mut rz = self.precondition::<EQ>(r, p)?;
         for iter in 1..=self.max_iter {
-            self.mul::<EQ>(p, ap)?;
-            let pap = Inner::of::<EQ>(p, ap)?;
+            let pap = if EQ {
+                self.mul::<true>(p, ap)?;
+                Inner::of::<true>(p, ap)?
+            } else {
+                Inner(gather_csc_and_dot(self.a, p, ap), 0)
+            };
             if !pap.0.is_finite() {
                 return Err(unstable("PCG non-finite curvature"));
             }
@@ -568,13 +632,13 @@ impl Coordinates<'_> {
             if !alpha.is_finite() || alpha <= 0.0 {
                 return Err(unstable("PCG invalid step"));
             }
-            axpy(alpha, p, x)?;
             let mut next = Inner(0.0, 0);
             norm = if EQ {
+                axpy(alpha, p, x)?;
                 axpy(-alpha, ap, r)?;
                 self.norm::<true>(r, ap)
             } else {
-                let (square, rho) = update_residual(-alpha, r, ap, self.jacobi);
+                let (square, rho) = update_x_and_residual(alpha, p, x, r, ap, self.jacobi);
                 next = rho;
                 // Use the scaled, compensated norm near the stopping boundary
                 // and whenever squaring may have lost the residual's scale.
@@ -684,10 +748,8 @@ impl CscMat {
 struct DyadicInner(f64, i32);
 
 impl DyadicInner {
-    fn of(u: &[f64], v: &[f64]) -> Result<Self> {
-        if let Some(sum) = dot_4way(u, v)? {
-            return Ok(Self(sum, 0));
-        }
+    #[cold]
+    fn of_fallback(u: &[f64], v: &[f64]) -> Result<Self> {
         if let Ok(exact) = linearspan_core::exact::sum_triple_products(
             u.iter().zip(v.iter()).map(|(&x, &y)| [x, y, 1.0]),
         ) {
@@ -715,6 +777,28 @@ impl DyadicInner {
         Ok(Self(s + c, exp))
     }
 
+    fn of(u: &[f64], v: &[f64]) -> Result<Self> {
+        if let Some(sum) = dot_4way(u, v)? {
+            return Ok(Self(sum, 0));
+        }
+        Self::of_fallback(u, v)
+    }
+
+    // Fuse callback output finiteness verification with `dot_4way(u, v)`:
+    // Because `u` is already finite and IEEE-754 FMA maps both `0.0 * ±Inf`
+    // and `x * NaN` to `NaN` (which is absorbing under `+`), a finite `dot_4way`
+    // result mathematically proves every entry of `v` is finite without an extra scan.
+    #[inline]
+    fn of_checked_rhs(u: &[f64], v: &[f64], non_finite_msg: &str) -> Result<Self> {
+        if let Some(sum) = dot_4way(u, v)? {
+            return Ok(Self(sum, 0));
+        }
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(unstable(non_finite_msg));
+        }
+        Self::of_fallback(u, v)
+    }
+
     #[inline]
     fn as_f64(self) -> f64 {
         scale_by_pow2_exp(self.0, self.1)
@@ -726,6 +810,119 @@ impl DyadicInner {
         let exp_diff = i64::from(self.1) - i64::from(den.1);
         scale_by_pow2_exp(q, exp_diff.clamp(-3000, 3000) as i32)
     }
+}
+
+#[inline(always)]
+fn precondition_ordinary_inner(r: &[f64], jacobi: &[f64], z: &mut [f64]) -> f64 {
+    let mut acc = [0.0_f64; 4];
+    let (rc, rt) = r.as_chunks::<4>();
+    let (dc, dt) = jacobi.as_chunks::<4>();
+    let (zc, zt) = z.as_chunks_mut::<4>();
+    for ((r4, d4), z4) in rc.iter().zip(dc).zip(zc) {
+        let rv = *r4;
+        let dv = *d4;
+        let mut zv = [0.0_f64; 4];
+        for j in 0..4 {
+            let v = rv[j] * dv[j];
+            zv[j] = v;
+            acc[j] = rv[j].mul_add(v, acc[j]);
+        }
+        *z4 = zv;
+    }
+    let mut tail = 0.0_f64;
+    for ((&ri, &di), zi) in rt.iter().zip(dt).zip(zt) {
+        let v = ri * di;
+        *zi = v;
+        tail = ri.mul_add(v, tail);
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + tail
+}
+
+#[inline(always)]
+fn update_op_x_and_r_inner(
+    alpha: f64,
+    neg_alpha: f64,
+    p: &[f64],
+    x: &mut [f64],
+    ap: &[f64],
+    r: &mut [f64],
+) -> (f64, bool) {
+    let mut rr = [0.0_f64; 4];
+    let mut x_chk = [0.0_f64; 4];
+    let (pc, pt) = p.as_chunks::<4>();
+    let (xc, xt) = x.as_chunks_mut::<4>();
+    let (apc, apt) = ap.as_chunks::<4>();
+    let (rc, rt) = r.as_chunks_mut::<4>();
+    for (((p4, x4), ap4), r4) in pc.iter().zip(xc).zip(apc).zip(rc) {
+        let pv = *p4;
+        let mut xv = *x4;
+        let apv = *ap4;
+        let mut rv = *r4;
+        for j in 0..4 {
+            let xnew = alpha.mul_add(pv[j], xv[j]);
+            xv[j] = xnew;
+            x_chk[j] += xnew * 0.0;
+            let rnew = neg_alpha.mul_add(apv[j], rv[j]);
+            rv[j] = rnew;
+            rr[j] = rnew.mul_add(rnew, rr[j]);
+        }
+        *x4 = xv;
+        *r4 = rv;
+    }
+    let mut rr_tail = 0.0_f64;
+    let mut x_tail = 0.0_f64;
+    for (((&pv, xv), &apv), rv) in pt.iter().zip(xt).zip(apt).zip(rt) {
+        let xnew = alpha.mul_add(pv, *xv);
+        *xv = xnew;
+        x_tail += xnew * 0.0;
+        let rnew = neg_alpha.mul_add(apv, *rv);
+        *rv = rnew;
+        rr_tail = rnew.mul_add(rnew, rr_tail);
+    }
+    let x_finite = ((x_chk[0] + x_chk[1]) + (x_chk[2] + x_chk[3]) + x_tail).is_finite();
+    let square = ((rr[0] + rr[1]) + (rr[2] + rr[3])) + rr_tail;
+    (square, x_finite)
+}
+
+// Single streaming pass for matrix-free PCG: updates `x += alpha * p` (tracking
+// finiteness in registers via `x - x`), updates `r -= alpha * ap`, and computes
+// the exact 4-lane BLAS dot sum `rᵀr`.
+fn update_op_x_and_r(
+    alpha: f64,
+    p: &[f64],
+    x: &mut [f64],
+    ap: &[f64],
+    r: &mut [f64],
+) -> (f64, bool) {
+    let neg_alpha = -alpha;
+    with_fma(
+        #[inline(always)]
+        move || update_op_x_and_r_inner(alpha, neg_alpha, p, x, ap, r),
+    )
+}
+
+#[inline(always)]
+fn update_op_direction_unprecond_inner(beta: f64, r: &[f64], p: &mut [f64]) {
+    let (rc, rt) = r.as_chunks::<4>();
+    let (pc, pt) = p.as_chunks_mut::<4>();
+    for (r4, p4) in rc.iter().zip(pc) {
+        let rv = *r4;
+        let mut pv = *p4;
+        for j in 0..4 {
+            pv[j] = beta.mul_add(pv[j], rv[j]);
+        }
+        *p4 = pv;
+    }
+    for (&rv, pv) in rt.iter().zip(pt) {
+        *pv = beta.mul_add(*pv, rv);
+    }
+}
+
+fn update_op_direction_unprecond(beta: f64, r: &[f64], p: &mut [f64]) {
+    with_fma(
+        #[inline(always)]
+        move || update_op_direction_unprecond_inner(beta, r, p),
+    );
 }
 
 #[inline]
@@ -873,6 +1070,27 @@ where
 )]
 pub fn solve_spd_cg_op_into<FA, FM>(
     n: usize,
+    apply_a: FA,
+    apply_precond: FM,
+    b: &[f64],
+    x: &mut [f64],
+    tol: f64,
+    max_iter: usize,
+    ws: &mut Workspace,
+) -> Result<usize>
+where
+    FA: FnMut(&[f64], &mut [f64]) -> Result<()>,
+    FM: FnMut(&[f64], &mut [f64]) -> Result<()>,
+{
+    solve_spd_cg_op_core::<false, FA, FM>(n, apply_a, apply_precond, b, x, tol, max_iter, ws)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal matrix-free PCG driver takes explicit order, callbacks, RHS, iterate, tolerance, iteration cap, and workspace."
+)]
+fn solve_spd_cg_op_core<const UNPRECOND: bool, FA, FM>(
+    n: usize,
     mut apply_a: FA,
     mut apply_precond: FM,
     b: &[f64],
@@ -913,8 +1131,8 @@ where
 
     let frame = ws.try_scope(pcg_op_workspace_bytes(n)?)?;
     let (r, frame) = frame.try_alloc::<f64>(n)?;
-    let (z, frame) = frame.try_alloc::<f64>(n)?;
-    let (p, frame) = frame.try_alloc::<f64>(n)?;
+    let (mut z, frame) = frame.try_alloc::<f64>(n)?;
+    let (mut p, frame) = frame.try_alloc::<f64>(n)?;
     let (ap, _) = frame.try_alloc::<f64>(n)?;
 
     let max_b = b.iter().fold(0.0_f64, |m, bi| m.max(bi.abs()));
@@ -1011,29 +1229,30 @@ where
         });
     }
 
-    apply_checked_op(
-        &mut apply_precond,
-        r,
-        z,
-        "PCG preconditioner callback produced non-finite output",
-    )?;
-    let mut rz = DyadicInner::of(r, z)?;
+    let mut rz = if UNPRECOND {
+        p.copy_from_slice(r);
+        DyadicInner::of(r, r)?
+    } else {
+        apply_precond(r, z)?;
+        let init_rz = DyadicInner::of_checked_rhs(
+            r,
+            z,
+            "PCG preconditioner callback produced non-finite output",
+        )?;
+        p.copy_from_slice(z);
+        init_rz
+    };
     if !rz.0.is_finite() || rz.0 <= 0.0 {
         return Err(Error::NotPositiveDefinite {
             pivot_index: 0,
             pivot_value: rz.as_f64(),
         });
     }
-    p.copy_from_slice(z);
 
     for iter in 1..=max_iter {
-        apply_checked_op(
-            &mut apply_a,
-            p,
-            ap,
-            "PCG operator callback produced non-finite output",
-        )?;
-        let pap = DyadicInner::of(p, ap)?;
+        apply_a(p, ap)?;
+        let pap =
+            DyadicInner::of_checked_rhs(p, ap, "PCG operator callback produced non-finite output")?;
         if !pap.0.is_finite() || pap.0 <= 0.0 {
             return Err(Error::NotPositiveDefinite {
                 pivot_index: iter - 1,
@@ -1045,12 +1264,16 @@ where
             return Err(unstable("PCG invalid step"));
         }
 
-        axpy(alpha, p, x)?;
-        if x.iter().any(|v| !v.is_finite()) {
+        let (square, x_finite) = update_op_x_and_r(alpha, p, x, ap, r);
+        if !x_finite {
             return Err(unstable("PCG iterate overflowed finite f64"));
         }
-        axpy(-alpha, ap, r)?;
-        let rec_norm = l2_norm(r);
+        let estimate = square.sqrt();
+        let rec_norm = if square.is_normal() && estimate > 2.0 * (tol * norm_b) {
+            estimate
+        } else {
+            l2_norm(r)
+        };
         if !rec_norm.is_finite() {
             return Err(unstable("PCG invalid recursive residual norm"));
         }
@@ -1088,30 +1311,42 @@ where
             if iter == max_iter {
                 break;
             }
-            apply_checked_op(
-                &mut apply_precond,
-                r,
-                z,
-                "PCG preconditioner callback produced non-finite output",
-            )?;
-            rz = DyadicInner::of(r, z)?;
+            rz = if UNPRECOND {
+                p.copy_from_slice(r);
+                DyadicInner::of(r, r)?
+            } else {
+                apply_precond(r, z)?;
+                let restart_rz = DyadicInner::of_checked_rhs(
+                    r,
+                    z,
+                    "PCG preconditioner callback produced non-finite output",
+                )?;
+                p.copy_from_slice(z);
+                restart_rz
+            };
             if !rz.0.is_finite() || rz.0 <= 0.0 {
                 return Err(Error::NotPositiveDefinite {
                     pivot_index: iter,
                     pivot_value: rz.as_f64(),
                 });
             }
-            p.copy_from_slice(z);
             continue;
         }
 
-        apply_checked_op(
-            &mut apply_precond,
-            r,
-            z,
-            "PCG preconditioner callback produced non-finite output",
-        )?;
-        let next_rz = DyadicInner::of(r, z)?;
+        let next_rz = if UNPRECOND {
+            if square.is_finite() {
+                DyadicInner(square, 0)
+            } else {
+                DyadicInner::of(r, r)?
+            }
+        } else {
+            apply_precond(r, z)?;
+            DyadicInner::of_checked_rhs(
+                r,
+                z,
+                "PCG preconditioner callback produced non-finite output",
+            )?
+        };
         if !next_rz.0.is_finite() || next_rz.0 <= 0.0 {
             return Err(Error::NotPositiveDefinite {
                 pivot_index: iter,
@@ -1122,14 +1357,12 @@ where
         if !beta.is_finite() {
             return Err(unstable("PCG non-finite direction update"));
         }
-        with_fma(
-            #[inline(always)]
-            || {
-                for (pi, &zi) in p.iter_mut().zip(z.iter()) {
-                    *pi = beta.mul_add(*pi, zi);
-                }
-            },
-        );
+        if UNPRECOND {
+            update_op_direction_unprecond(beta, r, p);
+        } else {
+            axpy(beta, p, z)?;
+            std::mem::swap(&mut p, &mut z);
+        }
         rz = next_rz;
     }
 
@@ -1163,19 +1396,7 @@ pub fn solve_spd_cg_op_unpreconditioned_into<FA>(
 where
     FA: FnMut(&[f64], &mut [f64]) -> Result<()>,
 {
-    solve_spd_cg_op_into(
-        n,
-        apply_a,
-        |r, z| {
-            z.copy_from_slice(r);
-            Ok(())
-        },
-        b,
-        x,
-        tol,
-        max_iter,
-        ws,
-    )
+    solve_spd_cg_op_core::<true, FA, _>(n, apply_a, |_, _| Ok(()), b, x, tol, max_iter, ws)
 }
 
 #[cfg(test)]
@@ -1225,22 +1446,39 @@ mod tests {
             (1e-6, -3e-3, 0.125),
         ];
         for n in 0..=67 {
+            let mut x = vec![5.0; n + 2];
             let mut r = vec![7.0; n + 2];
             let mut ap = vec![11.0; n + 2];
+            let mut p = Vec::new();
             let mut d = Vec::new();
+            let mut ref_x = Vec::new();
             let mut reference = Vec::new();
             let mut z = Vec::new();
-            let step = 1.0 + e;
+            let alpha = -(1.0 + e);
+            let neg_alpha = -alpha;
             for (i, &(ri, ai, di)) in inputs.iter().cycle().take(n).enumerate() {
+                let xi = ri * 0.5 - ai * 0.25;
+                let pi = ai + di * 0.125;
+                x[i + 1] = xi;
+                p.push(pi);
                 r[i + 1] = ri;
                 ap[i + 1] = ai;
                 d.push(di);
-                let v = step.mul_add(ai, ri);
+                ref_x.push(alpha.mul_add(pi, xi));
+                let v = neg_alpha.mul_add(ai, ri);
                 reference.push(v);
                 z.push(di * v);
             }
-            let (square, rho) = super::update_residual(step, &mut r[1..=n], &mut ap[1..=n], &d);
+            let (square, rho) = super::update_x_and_residual(
+                alpha,
+                &p,
+                &mut x[1..=n],
+                &mut r[1..=n],
+                &mut ap[1..=n],
+                &d,
+            );
             let bits = |x: &[f64]| x.iter().copied().map(f64::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(&x[1..=n]), bits(&ref_x));
             assert_eq!(bits(&r[1..=n]), bits(&reference));
             assert_eq!(bits(&ap[1..=n]), bits(&z));
             assert_eq!(
@@ -1253,7 +1491,10 @@ mod tests {
                 rho.0.to_bits(),
                 linearspan_blas::dot(&reference, &z).unwrap().to_bits()
             );
-            assert_eq!((r[0], r[n + 1], ap[0], ap[n + 1]), (7., 7., 11., 11.));
+            assert_eq!(
+                (x[0], x[n + 1], r[0], r[n + 1], ap[0], ap[n + 1]),
+                (5., 5., 7., 7., 11., 11.)
+            );
         }
     }
 

@@ -11,6 +11,7 @@ use crate::csc::CscView;
 use crate::csr::CsrView;
 use crate::validate_finite_slice;
 
+#[cold]
 fn verify_finite_output(values: &[f64], context: &str) -> Result<()> {
     for (index, &val) in values.iter().enumerate() {
         if !val.is_finite() {
@@ -22,52 +23,260 @@ fn verify_finite_output(values: &[f64], context: &str) -> Result<()> {
     Ok(())
 }
 
-// One ordered FMA chain per output for CSC transpose and CSR. Both views
-// validate that indices fit usize and the input dimension. A CSR row slice
-// retains the absolute pointer at its first row, so subtract it exactly once.
-fn gather<T: Float, I: Copy>(
+// Branchless IEEE-754 finiteness probe for use inside `with_fma`:
+// `v * 0.0` is `±0.0` for every finite binary64 value (including subnormals and
+// `±f64::MAX`) and `NaN` for `±Inf`/`NaN`, and `NaN` is absorbing under `+`.
+#[inline(always)]
+fn finite_probe(v: f64) -> f64 {
+    v * 0.0
+}
+
+// Two independent 4-wide (`ymm`) accumulators vectorize cleanly without SLP
+// lane shuffling or register spilling.
+#[inline(always)]
+fn all_finite_slice_fast(values: &[f64]) -> bool {
+    let mut c0 = [0.0_f64; 4];
+    let mut c1 = [0.0_f64; 4];
+    let (chunks, rem) = values.as_chunks::<8>();
+    for chunk in chunks {
+        for k in 0..4 {
+            c0[k] += finite_probe(chunk[k]);
+            c1[k] += finite_probe(chunk[k + 4]);
+        }
+    }
+    let mut tail = 0.0_f64;
+    for &v in rem {
+        tail += finite_probe(v);
+    }
+    let s0 = (c0[0] + c0[1]) + (c0[2] + c0[3]);
+    let s1 = (c1[0] + c1[1]) + (c1[2] + c1[3]);
+    ((s0 + s1) + tail).is_finite()
+}
+
+#[inline(always)]
+fn accumulate_finite_check<const W: usize>(sums: &[f64; W], chk: &mut [f64; 4]) {
+    if W >= 4 {
+        let (chunks, rem) = sums.as_chunks::<4>();
+        for c in chunks {
+            for k in 0..4 {
+                chk[k] += finite_probe(c[k]);
+            }
+        }
+        for &v in rem {
+            chk[0] += finite_probe(v);
+        }
+    } else {
+        for &v in sums {
+            chk[0] += finite_probe(v);
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum CheckedKernelStatus {
+    Ok,
+    NonFiniteInput,
+    NonFiniteOutput,
+}
+
+// Register-lean ordered FMA gather for CSR and CSC-transpose.
+// Keeps every row strictly in its original sequential FMA order
+// `acc = v.to_f64().mul_add(x[idx], acc)` from `0.0` with zero stack spills
+// so the out-of-order engine overlaps independent rows automatically.
+// When `CHECK_FINITE` is true, output finiteness is tracked in a single FP
+// register via `acc - acc`, eliminating the second full pass over `y`.
+#[inline(always)]
+fn gather_rows<T: Float, I: Copy, const CHECK_FINITE: bool>(
     ptr: &[usize],
     indices: &[I],
     values: &[T],
     index: impl Fn(I) -> usize,
     x: &[f64],
     y: &mut [f64],
-) {
+) -> bool {
+    let nnz = values.len().min(indices.len());
+    let values = &values[..nnz];
+    let indices = &indices[..nnz];
     let base = ptr[0];
-    with_fma(
+    let mut p0 = 0_usize;
+    let mut chk = 0.0_f64;
+
+    if base == 0 {
+        for (slot, &p1) in y.iter_mut().zip(&ptr[1..]) {
+            let mut acc = 0.0_f64;
+            for (&v, &i) in values[p0..p1].iter().zip(&indices[p0..p1]) {
+                acc = v.to_f64().mul_add(x[index(i)], acc);
+            }
+            *slot = acc;
+            if CHECK_FINITE {
+                chk += finite_probe(acc);
+            }
+            p0 = p1;
+        }
+    } else {
+        for (slot, &end_raw) in y.iter_mut().zip(&ptr[1..]) {
+            let p1 = end_raw - base;
+            let mut acc = 0.0_f64;
+            for (&v, &i) in values[p0..p1].iter().zip(&indices[p0..p1]) {
+                acc = v.to_f64().mul_add(x[index(i)], acc);
+            }
+            *slot = acc;
+            if CHECK_FINITE {
+                chk += finite_probe(acc);
+            }
+            p0 = p1;
+        }
+    }
+
+    if CHECK_FINITE { chk.is_finite() } else { true }
+}
+
+fn gather_checked<T: Float, I: Copy>(
+    ptr: &[usize],
+    indices: &[I],
+    values: &[T],
+    index: impl Fn(I) -> usize,
+    x: &[f64],
+    y: &mut [f64],
+    context: &str,
+) -> Result<()> {
+    let y_ref = &mut *y;
+    let status = with_fma(
         #[inline(always)]
-        || {
-            for (slot, pair) in y.iter_mut().zip(ptr.windows(2)) {
-                let range = pair[0] - base..pair[1] - base;
-                let mut acc = 0.0;
-                for (&v, &i) in values[range.clone()].iter().zip(&indices[range]) {
-                    acc = v.to_f64().mul_add(x[index(i)], acc);
-                }
-                *slot = acc;
+        move || {
+            if !all_finite_slice_fast(x) {
+                return CheckedKernelStatus::NonFiniteInput;
+            }
+            if y_ref.is_empty() {
+                return CheckedKernelStatus::Ok;
+            }
+            if gather_rows::<T, I, true>(ptr, indices, values, index, x, y_ref) {
+                CheckedKernelStatus::Ok
+            } else {
+                CheckedKernelStatus::NonFiniteOutput
             }
         },
     );
+    match status {
+        CheckedKernelStatus::Ok => Ok(()),
+        CheckedKernelStatus::NonFiniteInput => validate_finite_slice(x, "x"),
+        CheckedKernelStatus::NonFiniteOutput => verify_finite_output(y, context),
+    }
 }
 
 // PCG checks dimensions once and checks curvature or the residual immediately
 // after applying the matrix. Its validated symmetric CSC also represents Aᵀ.
 pub(crate) fn gather_csc<T: Float>(a: CscView<'_, T>, x: &[f64], y: &mut [f64]) {
-    gather(a.col_ptr(), a.row_idx(), a.values(), |i| i, x, y);
+    if y.is_empty() {
+        return;
+    }
+    with_fma(
+        #[inline(always)]
+        move || {
+            let _ =
+                gather_rows::<T, usize, false>(a.col_ptr(), a.row_idx(), a.values(), |i| i, x, y);
+        },
+    );
 }
 
-fn scatter<T: Float, I: Copy>(
+#[inline(always)]
+fn dot_csc_row(vals: &[f64], rows: &[usize], x: &[f64]) -> f64 {
+    let mut acc = 0.0_f64;
+    for (&v, &i) in vals.iter().zip(rows) {
+        acc = v.mul_add(x[i], acc);
+    }
+    acc
+}
+
+// Fused symmetric CSC SpMV (`y = A * x`) + 4-way dot product `x^T y` for
+// ordinary-scale PCG iterations. Matches `gather_csc` followed by `dot_4way`
+// bitwise (exact sequential FMA per row and exact 4-lane + tail reduction)
+// while keeping only one row live in registers at a time (zero stack spills).
+pub(crate) fn gather_csc_and_dot(a: CscView<'_, f64>, x: &[f64], y: &mut [f64]) -> f64 {
+    if y.is_empty() {
+        return 0.0;
+    }
+    let ptr = a.col_ptr();
+    let indices = a.row_idx();
+    let values = a.values();
+    let nnz = values.len().min(indices.len());
+    let values = &values[..nnz];
+    let indices = &indices[..nnz];
+
+    with_fma(
+        #[inline(always)]
+        move || gather_csc_and_dot_inner(ptr, indices, values, x, y),
+    )
+}
+
+#[inline(always)]
+fn gather_csc_and_dot_inner(
+    ptr: &[usize],
+    indices: &[usize],
+    values: &[f64],
+    x: &[f64],
+    y: &mut [f64],
+) -> f64 {
+    let mut p0 = ptr[0];
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+
+    let (y_chunks, y_rem) = y.as_chunks_mut::<4>();
+    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let (ptr_chunks, ptr_rem) = ptr[1..].as_chunks::<4>();
+    for ((y4, x4), p4) in y_chunks.iter_mut().zip(x_chunks).zip(ptr_chunks) {
+        let p1 = p4[0];
+        let a0 = dot_csc_row(&values[p0..p1], &indices[p0..p1], x);
+        y4[0] = a0;
+        s0 = x4[0].mul_add(a0, s0);
+
+        let p2 = p4[1];
+        let a1 = dot_csc_row(&values[p1..p2], &indices[p1..p2], x);
+        y4[1] = a1;
+        s1 = x4[1].mul_add(a1, s1);
+
+        let p3 = p4[2];
+        let a2 = dot_csc_row(&values[p2..p3], &indices[p2..p3], x);
+        y4[2] = a2;
+        s2 = x4[2].mul_add(a2, s2);
+
+        let p4_end = p4[3];
+        let a3 = dot_csc_row(&values[p3..p4_end], &indices[p3..p4_end], x);
+        y4[3] = a3;
+        s3 = x4[3].mul_add(a3, s3);
+
+        p0 = p4_end;
+    }
+
+    let mut rem = 0.0_f64;
+    for ((slot, &xi), &p1) in y_rem.iter_mut().zip(x_rem).zip(ptr_rem) {
+        let acc = dot_csc_row(&values[p0..p1], &indices[p0..p1], x);
+        *slot = acc;
+        rem = xi.mul_add(acc, rem);
+        p0 = p1;
+    }
+    ((s0 + s1) + (s2 + s3)) + rem
+}
+
+fn scatter_checked<T: Float, I: Copy>(
     ptr: &[usize],
     indices: &[I],
     values: &[T],
     index: impl Fn(I) -> usize,
     x: &[f64],
     y: &mut [f64],
-) {
-    y.fill(0.0);
-    let base = ptr[0];
-    with_fma(
+    context: &str,
+) -> Result<()> {
+    let status = with_fma(
         #[inline(always)]
         || {
+            if !all_finite_slice_fast(x) {
+                return CheckedKernelStatus::NonFiniteInput;
+            }
+            y.fill(0.0);
+            let base = ptr[0];
             for (&xj, pair) in x.iter().zip(ptr.windows(2)) {
                 if xj != 0.0 {
                     let range = pair[0] - base..pair[1] - base;
@@ -77,8 +286,18 @@ fn scatter<T: Float, I: Copy>(
                     }
                 }
             }
+            if all_finite_slice_fast(y) {
+                CheckedKernelStatus::Ok
+            } else {
+                CheckedKernelStatus::NonFiniteOutput
+            }
         },
     );
+    match status {
+        CheckedKernelStatus::Ok => Ok(()),
+        CheckedKernelStatus::NonFiniteInput => validate_finite_slice(x, "x"),
+        CheckedKernelStatus::NonFiniteOutput => verify_finite_output(y, context),
+    }
 }
 
 /// Compute `y = A * x` for a CSC sparse matrix view into a pre-allocated output slice.
@@ -106,9 +325,15 @@ pub fn spmv_csc_into<T: Float>(a: CscView<'_, T>, x: &[f64], y: &mut [f64]) -> R
             actual: y.len(),
         });
     }
-    validate_finite_slice(x, "x")?;
-    scatter(a.col_ptr(), a.row_idx(), a.values(), |i| i, x, y);
-    verify_finite_output(y, "spmv_csc")
+    scatter_checked(
+        a.col_ptr(),
+        a.row_idx(),
+        a.values(),
+        |i| i,
+        x,
+        y,
+        "spmv_csc",
+    )
 }
 
 /// Compute `y = A * x` for a CSC sparse matrix view, returning a newly allocated `Vec<f64>`.
@@ -148,9 +373,15 @@ pub fn spmv_t_csc_into<T: Float>(a: CscView<'_, T>, x: &[f64], y: &mut [f64]) ->
             actual: y.len(),
         });
     }
-    validate_finite_slice(x, "x")?;
-    gather_csc(a, x, y);
-    verify_finite_output(y, "spmv_t_csc")
+    gather_checked(
+        a.col_ptr(),
+        a.row_idx(),
+        a.values(),
+        |i| i,
+        x,
+        y,
+        "spmv_t_csc",
+    )
 }
 
 /// Compute `y = A * x` for a CSR sparse matrix view into a pre-allocated output slice.
@@ -178,9 +409,15 @@ pub fn spmv_csr_into<T: Float>(a: CsrView<'_, T>, x: &[f64], y: &mut [f64]) -> R
             actual: y.len(),
         });
     }
-    validate_finite_slice(x, "x")?;
-    gather(a.indptr(), a.indices(), a.values(), |i| i as usize, x, y);
-    verify_finite_output(y, "spmv_csr")
+    gather_checked(
+        a.indptr(),
+        a.indices(),
+        a.values(),
+        |i| i as usize,
+        x,
+        y,
+        "spmv_csr",
+    )
 }
 
 /// Compute `y = A * x` for a CSR sparse matrix view, returning a newly allocated `Vec<f64>`.
@@ -220,9 +457,15 @@ pub fn spmv_t_csr_into<T: Float>(a: CsrView<'_, T>, x: &[f64], y: &mut [f64]) ->
             actual: y.len(),
         });
     }
-    validate_finite_slice(x, "x")?;
-    scatter(a.indptr(), a.indices(), a.values(), |i| i as usize, x, y);
-    verify_finite_output(y, "spmv_t_csr")
+    scatter_checked(
+        a.indptr(),
+        a.indices(),
+        a.values(),
+        |i| i as usize,
+        x,
+        y,
+        "spmv_t_csr",
+    )
 }
 
 /// Compute `C = A * B` where `A` is CSR (`m x k`), `B` is flat row-major (`k x n`),
@@ -270,11 +513,28 @@ pub fn spmm_csr_into<T: Float>(
             actual: out_row_major.len(),
         });
     }
-    validate_finite_slice(b_row_major, "b_row_major")?;
-
-    let b = MatRef::from_row_major_slice(b_row_major, a.ncols(), b_ncols)?;
-    let out = MatMut::from_row_major_slice_mut(out_row_major, a.nrows(), b_ncols)?;
-    spmm_validated(a, b, out)
+    let out_ref = &mut *out_row_major;
+    let status = with_fma(
+        #[inline(always)]
+        move || {
+            if !all_finite_slice_fast(b_row_major) {
+                return CheckedKernelStatus::NonFiniteInput;
+            }
+            if out_ref.is_empty() {
+                return CheckedKernelStatus::Ok;
+            }
+            if spmm_packed_rows(a, b_row_major, b_ncols, b_ncols, out_ref) {
+                CheckedKernelStatus::Ok
+            } else {
+                CheckedKernelStatus::NonFiniteOutput
+            }
+        },
+    );
+    match status {
+        CheckedKernelStatus::Ok => Ok(()),
+        CheckedKernelStatus::NonFiniteInput => validate_finite_slice(b_row_major, "b_row_major"),
+        CheckedKernelStatus::NonFiniteOutput => verify_finite_output(out_row_major, "spmm_csr"),
+    }
 }
 
 /// Compute `out = A B` for ArborSum multi-output scoring (sparse specification §1.2).
@@ -314,45 +574,234 @@ pub fn spmm_csr_view_into<T: Float>(
             detail: "spmm_csr matrix size overflows usize".to_owned(),
         });
     }
-    validate_finite_mat_named("b", b)?;
+    let fast_b_finite = if let Some(flat) = b
+        .try_as_row_major_slice()
+        .or_else(|| b.try_as_col_major_slice())
+    {
+        with_fma(
+            #[inline(always)]
+            || all_finite_slice_fast(flat),
+        )
+    } else {
+        false
+    };
+    if !fast_b_finite {
+        validate_finite_mat_named("b", b)?;
+    }
     spmm_validated(a, b, out)
 }
 
-// Each lane owns one right-hand side. Keeping the partial sums local avoids a
-// separate zero fill and repeated stores between nonzeros. CSR entries retain
-// their original order, including for empty rows and views with a nonzero base.
+// Register-striped accumulation for a contiguous row of `B` (`b.col_stride() == 1`).
+// Each lane retains exact sequential CSR FMA order from `0.0`.
 #[inline(always)]
-fn score_block<T: Float, const W: usize>(
+fn score_strip_unit<T: Float, const W: usize>(
     cols: &[u32],
     vals: &[T],
-    b: MatRef<'_, f64>,
+    b_data: &[f64],
+    b_rs: usize,
+    first: usize,
+    dst: &mut [f64],
+    chk: &mut [f64; 4],
+) {
+    let mut sums = [0.0_f64; W];
+    for (&col, &value) in cols.iter().zip(vals) {
+        let v = value.to_f64();
+        let start = col as usize * b_rs + first;
+        let weights = &b_data[start..start + W];
+        for (sum, &weight) in sums.iter_mut().zip(weights) {
+            *sum = v.mul_add(weight, *sum);
+        }
+    }
+    dst.copy_from_slice(&sums);
+    accumulate_finite_check(&sums, chk);
+}
+
+#[inline(always)]
+fn score_row_unit_slices<T: Float>(
+    cols: &[u32],
+    vals: &[T],
+    b_data: &[f64],
+    b_rs: usize,
+    ncols: usize,
+    dst_row: &mut [f64],
+    chk: &mut [f64; 4],
+) {
+    let mut j = 0;
+    while ncols - j >= 16 {
+        score_strip_unit::<T, 16>(cols, vals, b_data, b_rs, j, &mut dst_row[j..j + 16], chk);
+        j += 16;
+    }
+    let rem = ncols - j;
+    if rem == 0 {
+        return;
+    }
+    if rem >= 8 {
+        score_strip_unit::<T, 8>(cols, vals, b_data, b_rs, j, &mut dst_row[j..j + 8], chk);
+        j += 8;
+    }
+    if ncols - j >= 4 {
+        score_strip_unit::<T, 4>(cols, vals, b_data, b_rs, j, &mut dst_row[j..j + 4], chk);
+        j += 4;
+    }
+    if ncols - j >= 2 {
+        score_strip_unit::<T, 2>(cols, vals, b_data, b_rs, j, &mut dst_row[j..j + 2], chk);
+        j += 2;
+    }
+    if ncols - j == 1 {
+        score_strip_unit::<T, 1>(cols, vals, b_data, b_rs, j, &mut dst_row[j..j + 1], chk);
+    }
+}
+
+#[inline(always)]
+fn spmm_packed_rows<T: Float>(
+    a: CsrView<'_, T>,
+    b_data: &[f64],
+    b_rs: usize,
+    ncols: usize,
+    out_flat: &mut [f64],
+) -> bool {
+    let ptr = a.indptr();
+    let indices = a.indices();
+    let values = a.values();
+    let nnz = values.len().min(indices.len());
+    let indices = &indices[..nnz];
+    let values = &values[..nnz];
+    let base = ptr[0];
+    let mut p0 = 0_usize;
+    let mut chk = [0.0_f64; 4];
+
+    for (out_row, &end_raw) in out_flat.chunks_exact_mut(ncols).zip(&ptr[1..]) {
+        let p1 = end_raw - base;
+        let cols = &indices[p0..p1];
+        let vals = &values[p0..p1];
+        score_row_unit_slices(cols, vals, b_data, b_rs, ncols, out_row, &mut chk);
+        p0 = p1;
+    }
+    ((chk[0] + chk[1]) + (chk[2] + chk[3])).is_finite()
+}
+
+// Layout-specialized strip kernel for strided `B` and/or strided `out`.
+// `B_UNIT_COL` and `OUT_UNIT_COL` are hoisted outside the entire CSR row loop.
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal register-striped kernel takes hoisted strides and buffers explicitly to keep branches outside the CSR row loop."
+)]
+fn score_strip_strided<
+    T: Float,
+    const W: usize,
+    const B_UNIT_COL: bool,
+    const OUT_UNIT_COL: bool,
+>(
+    cols: &[u32],
+    vals: &[T],
+    b_data: &[f64],
+    b_rs: usize,
+    b_cs: usize,
     out: &mut MatMut<'_, f64>,
     row: usize,
     first: usize,
+    chk: &mut [f64; 4],
 ) {
-    let mut sums = [0.0; W];
-    let data = b.as_storage_slice();
+    let mut sums = [0.0_f64; W];
     for (&col, &value) in cols.iter().zip(vals) {
         let v = value.to_f64();
-        let start = col as usize * b.row_stride() + first * b.col_stride();
-        if b.col_stride() == 1 {
-            let weights = &data[start..start + W];
+        let start = col as usize * b_rs + first * b_cs;
+        if B_UNIT_COL {
+            let weights = &b_data[start..start + W];
             for (sum, &weight) in sums.iter_mut().zip(weights) {
                 *sum = v.mul_add(weight, *sum);
             }
         } else {
             for (j, sum) in sums.iter_mut().enumerate() {
-                *sum = v.mul_add(data[start + j * b.col_stride()], *sum);
+                *sum = v.mul_add(b_data[start + j * b_cs], *sum);
             }
         }
     }
-    if let Some(dst) = out.row_slice_mut(row, first, W) {
-        dst.copy_from_slice(&sums);
+    if OUT_UNIT_COL {
+        if let Some(dst) = out.row_slice_mut(row, first, W) {
+            dst.copy_from_slice(&sums);
+        } else {
+            for (j, sum) in sums.into_iter().enumerate() {
+                out[(row, first + j)] = sum;
+            }
+        }
     } else {
         for (j, sum) in sums.into_iter().enumerate() {
             out[(row, first + j)] = sum;
         }
     }
+    accumulate_finite_check(&sums, chk);
+}
+
+#[inline(always)]
+fn spmm_strided_rows<T: Float, const B_UNIT_COL: bool, const OUT_UNIT_COL: bool>(
+    a: CsrView<'_, T>,
+    b: MatRef<'_, f64>,
+    out: &mut MatMut<'_, f64>,
+) -> bool {
+    let ptr = a.indptr();
+    let indices = a.indices();
+    let values = a.values();
+    let nnz = values.len().min(indices.len());
+    let indices = &indices[..nnz];
+    let values = &values[..nnz];
+    let base = ptr[0];
+    let b_data = b.as_storage_slice();
+    let b_rs = b.row_stride();
+    let b_cs = b.col_stride();
+    let ncols = b.ncols();
+    let mut p0 = 0_usize;
+    let mut chk = [0.0_f64; 4];
+
+    for (row, &end_raw) in ptr[1..].iter().enumerate() {
+        let p1 = end_raw - base;
+        let cols = &indices[p0..p1];
+        let vals = &values[p0..p1];
+        if B_UNIT_COL
+            && OUT_UNIT_COL
+            && let Some(dst_row) = out.row_slice_mut(row, 0, ncols)
+        {
+            score_row_unit_slices(cols, vals, b_data, b_rs, ncols, dst_row, &mut chk);
+            p0 = p1;
+            continue;
+        }
+        let mut j = 0;
+        while ncols - j >= 16 {
+            score_strip_strided::<T, 16, B_UNIT_COL, OUT_UNIT_COL>(
+                cols, vals, b_data, b_rs, b_cs, out, row, j, &mut chk,
+            );
+            j += 16;
+        }
+        let rem = ncols - j;
+        if rem != 0 {
+            if rem >= 8 {
+                score_strip_strided::<T, 8, B_UNIT_COL, OUT_UNIT_COL>(
+                    cols, vals, b_data, b_rs, b_cs, out, row, j, &mut chk,
+                );
+                j += 8;
+            }
+            if ncols - j >= 4 {
+                score_strip_strided::<T, 4, B_UNIT_COL, OUT_UNIT_COL>(
+                    cols, vals, b_data, b_rs, b_cs, out, row, j, &mut chk,
+                );
+                j += 4;
+            }
+            if ncols - j >= 2 {
+                score_strip_strided::<T, 2, B_UNIT_COL, OUT_UNIT_COL>(
+                    cols, vals, b_data, b_rs, b_cs, out, row, j, &mut chk,
+                );
+                j += 2;
+            }
+            if ncols - j == 1 {
+                score_strip_strided::<T, 1, B_UNIT_COL, OUT_UNIT_COL>(
+                    cols, vals, b_data, b_rs, b_cs, out, row, j, &mut chk,
+                );
+            }
+        }
+        p0 = p1;
+    }
+    ((chk[0] + chk[1]) + (chk[2] + chk[3])).is_finite()
 }
 
 fn spmm_validated<T: Float>(
@@ -363,33 +812,31 @@ fn spmm_validated<T: Float>(
     if out.is_empty() {
         return Ok(());
     }
-    with_fma(
+    let b_unit_col = b.col_stride() == 1;
+    let out_unit_col = out.col_stride() == 1;
+    let all_finite = with_fma(
         #[inline(always)]
         || {
-            let ptr = a.indptr();
-            let base = ptr[0];
-            for (row, bounds) in ptr.windows(2).enumerate() {
-                let span = bounds[0] - base..bounds[1] - base;
-                let cols = &a.indices()[span.clone()];
-                let vals = &a.values()[span];
-                let mut j = 0;
-                while b.ncols() - j >= 8 {
-                    score_block::<_, 8>(cols, vals, b, &mut out, row, j);
-                    j += 8;
-                }
-                match b.ncols() - j {
-                    1 => score_block::<_, 1>(cols, vals, b, &mut out, row, j),
-                    2 => score_block::<_, 2>(cols, vals, b, &mut out, row, j),
-                    3 => score_block::<_, 3>(cols, vals, b, &mut out, row, j),
-                    4 => score_block::<_, 4>(cols, vals, b, &mut out, row, j),
-                    5 => score_block::<_, 5>(cols, vals, b, &mut out, row, j),
-                    6 => score_block::<_, 6>(cols, vals, b, &mut out, row, j),
-                    7 => score_block::<_, 7>(cols, vals, b, &mut out, row, j),
-                    _ => {}
-                }
+            if b_unit_col && let Some(out_flat) = out.try_as_row_major_slice_mut() {
+                return spmm_packed_rows(
+                    a,
+                    b.as_storage_slice(),
+                    b.row_stride(),
+                    b.ncols(),
+                    out_flat,
+                );
+            }
+            match (b_unit_col, out_unit_col) {
+                (true, true) => spmm_strided_rows::<T, true, true>(a, b, &mut out),
+                (true, false) => spmm_strided_rows::<T, true, false>(a, b, &mut out),
+                (false, true) => spmm_strided_rows::<T, false, true>(a, b, &mut out),
+                (false, false) => spmm_strided_rows::<T, false, false>(a, b, &mut out),
             }
         },
     );
+    if all_finite {
+        return Ok(());
+    }
     if let Some(packed) = out.try_as_row_major_slice() {
         return verify_finite_output(packed, "spmm_csr");
     }

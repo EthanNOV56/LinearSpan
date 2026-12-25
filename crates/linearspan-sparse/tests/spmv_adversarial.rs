@@ -1319,3 +1319,255 @@ fn pcg_edge_cases_exact_x0_indefinite_precond_max_iter_and_1x1_poison() {
         assert_eq!(x1_op[0].to_bits(), 3.0_f64.to_bits());
     }
 }
+
+#[test]
+fn spmm_odd_widths_strided_layouts_nonfinite_and_extreme_scales() {
+    use linearspan_core::MatRef;
+
+    // Sparse CSR with empty row, hub row, and rebased slice_rows offset.
+    let indptr = vec![0, 3, 3, 8, 9, 13, 15];
+    let indices: Vec<u32> = vec![0, 2, 5, 0, 1, 2, 3, 4, 3, 1, 2, 4, 5, 0, 5];
+    let eps = f64::EPSILON;
+    let vals_f64 = vec![
+        -1.0,
+        1.0 + eps,
+        0.5,
+        2.0,
+        -0.75,
+        1.25,
+        -3.5,
+        0.25,
+        f64::from_bits(1),
+        -1.5,
+        2.5,
+        -0.125,
+        4.0,
+        0.75,
+        -2.0,
+    ];
+    let vals_f32: Vec<f32> = vals_f64.iter().map(|&v| v as f32).collect();
+    let csr_f64 = CsrMat::new(6, 6, indptr.clone(), indices.clone(), vals_f64).unwrap();
+    let csr_f32 = CsrMat::new(6, 6, indptr, indices, vals_f32).unwrap();
+    let sub_f64 = csr_f64.slice_rows(1..6).unwrap();
+    let sub_f32 = csr_f32.slice_rows(1..6).unwrap();
+    assert!(sub_f64.base_offset() > 0);
+
+    let sentinel = f64::from_bits(SENTINEL_BITS);
+
+    for k in [1_usize, 3, 7, 8, 9, 15, 16, 17, 24, 33] {
+        let m_full = csr_f64.nrows();
+        let n = csr_f64.ncols();
+        let b_rm: Vec<f64> = (0..n * k)
+            .map(|idx| match idx % 7 {
+                0 => 1.0,
+                1 => 1.0 - eps,
+                2 => -1.0,
+                _ => ((idx * 13 + 5) % 23) as f64 * 0.125 - 1.25,
+            })
+            .collect();
+
+        // Exact bitwise sequential-FMA reference for full f64 CSR.
+        let mut want_full_f64 = vec![0.0_f64; m_full * k];
+        for i in 0..m_full {
+            let (cols, vals) = csr_f64.row_entries(i).unwrap();
+            for j in 0..k {
+                want_full_f64[i * k + j] = cols
+                    .iter()
+                    .zip(vals)
+                    .fold(0.0, |s, (&c, &v)| v.mul_add(b_rm[c as usize * k + j], s));
+            }
+        }
+
+        // Packed flat spmm_csr_into (f64 and f32) with pre-salted NaN output.
+        let mut out_rm = vec![f64::NAN; m_full * k];
+        spmm_csr_into(csr_f64.as_view(), &b_rm, k, &mut out_rm).unwrap();
+        for (idx, (&g, &w)) in out_rm.iter().zip(&want_full_f64).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "packed f64 K={k} idx={idx}");
+        }
+
+        let mut want_full_f32 = vec![0.0_f64; m_full * k];
+        for i in 0..m_full {
+            let (cols, vals) = csr_f32.row_entries(i).unwrap();
+            for j in 0..k {
+                want_full_f32[i * k + j] = cols.iter().zip(vals).fold(0.0, |s, (&c, &v)| {
+                    f64::from(v).mul_add(b_rm[c as usize * k + j], s)
+                });
+            }
+        }
+        out_rm.fill(f64::NEG_INFINITY);
+        spmm_csr_into(csr_f32.as_view(), &b_rm, k, &mut out_rm).unwrap();
+        for (idx, (&g, &w)) in out_rm.iter().zip(&want_full_f32).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "packed f32 K={k} idx={idx}");
+        }
+
+        // Rebased slice_rows across all 4 hoisted (B_UNIT_COL, OUT_UNIT_COL) layout combinations.
+        let m_sub = sub_f64.nrows();
+        let want_sub_f64 = &want_full_f64[k..];
+        let want_sub_f32 = &want_full_f32[k..];
+
+        let b_layouts = [
+            (k, 1_usize),   // packed row-major
+            (k + 3, 1),     // padded row-major (B_UNIT_COL = true)
+            (1, n + 2),     // padded col-major (B_UNIT_COL = false)
+            (2 * k + 5, 2), // general strided (B_UNIT_COL = false)
+        ];
+        let out_layouts = [
+            (k, 1_usize),   // packed row-major
+            (k + 4, 1),     // padded row-major (OUT_UNIT_COL = true)
+            (1, m_sub + 2), // padded col-major (OUT_UNIT_COL = false)
+            (2 * k + 3, 2), // general strided (OUT_UNIT_COL = false)
+        ];
+
+        for (brs, bcs) in b_layouts {
+            let b_len = (n - 1) * brs + (k - 1) * bcs + 1;
+            let mut b_buf = vec![f64::NAN; b_len];
+            for r in 0..n {
+                for c in 0..k {
+                    b_buf[r * brs + c * bcs] = b_rm[r * k + c];
+                }
+            }
+            let b_view = MatRef::from_strided_slice(&b_buf, n, k, brs, bcs).unwrap();
+
+            for (ors, ocs) in out_layouts {
+                let o_len = (m_sub - 1) * ors + (k - 1) * ocs + 1;
+                let mut o_buf = vec![sentinel; o_len + 2];
+                for r in 0..m_sub {
+                    for c in 0..k {
+                        o_buf[1 + r * ors + c * ocs] = f64::NAN;
+                    }
+                }
+                {
+                    let o_view =
+                        MatMut::from_strided_slice_mut(&mut o_buf[1..=o_len], m_sub, k, ors, ocs)
+                            .unwrap();
+                    spmm_csr_view_into(sub_f64, b_view, o_view).unwrap();
+                }
+                let mut expected_buf = vec![sentinel; o_len + 2];
+                for r in 0..m_sub {
+                    for c in 0..k {
+                        expected_buf[1 + r * ors + c * ocs] = want_sub_f64[r * k + c];
+                    }
+                }
+                for (pos, (&g, &w)) in o_buf.iter().zip(&expected_buf).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "strided f64 K={k} B=({brs},{bcs}) O=({ors},{ocs}) pos={pos}"
+                    );
+                }
+
+                // Also verify f32 CSR on the same strided combination.
+                for r in 0..m_sub {
+                    for c in 0..k {
+                        o_buf[1 + r * ors + c * ocs] = f64::INFINITY;
+                    }
+                }
+                {
+                    let o_view =
+                        MatMut::from_strided_slice_mut(&mut o_buf[1..=o_len], m_sub, k, ors, ocs)
+                            .unwrap();
+                    spmm_csr_view_into(sub_f32, b_view, o_view).unwrap();
+                }
+                for r in 0..m_sub {
+                    for c in 0..k {
+                        expected_buf[1 + r * ors + c * ocs] = want_sub_f32[r * k + c];
+                    }
+                }
+                for (pos, (&g, &w)) in o_buf.iter().zip(&expected_buf).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "strided f32 K={k} B=({brs},{bcs}) O=({ors},{ocs}) pos={pos}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Fail-closed non-finite checks in A, x (at chunk/tail offsets & empty columns), and B,
+    // leaving output buffers completely untouched.
+    for bad in SALTS {
+        assert!(matches!(
+            CsrView::new(2, 2, &[0, 1, 2], &[0, 1], &[1.0_f64, bad]),
+            Err(Error::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            CscView::new(2, 2, &[0, 1, 2], &[0, 1], &[bad, 1.0_f64]),
+            Err(Error::NonFiniteInput { index: 0, .. })
+        ));
+    }
+
+    // 19-column CSR where column 17 is empty so a NaN at x[17] is never touched by gather.
+    let sparse_19 = CsrMat::new(
+        3,
+        19,
+        vec![0, 2, 2, 4],
+        vec![0, 5, 2, 18],
+        vec![1.0_f64, -2.0, 3.0, 0.5],
+    )
+    .unwrap();
+    for bad_idx in [0_usize, 7, 8, 15, 16, 17, 18] {
+        for bad in SALTS {
+            let mut x = vec![1.0_f64; 19];
+            x[bad_idx] = bad;
+            let mut y = [42.0_f64; 3];
+            assert!(matches!(
+                spmv_csr_into(sparse_19.as_view(), &x, &mut y),
+                Err(Error::NonFiniteInput { index, .. }) if index == bad_idx
+            ));
+            assert_eq!(y, [42.0; 3]);
+        }
+    }
+
+    // Non-finite B in spmm_csr_into (at chunk/tail offsets) leaves out untouched.
+    let k_bad = 17;
+    for bad_idx in [0_usize, 7, 8, 15, 16, 19 * k_bad - 1] {
+        for bad in SALTS {
+            let mut b = vec![1.0_f64; 19 * k_bad];
+            b[bad_idx] = bad;
+            let mut out = vec![99.0_f64; 3 * k_bad];
+            assert!(matches!(
+                spmm_csr_into(sparse_19.as_view(), &b, k_bad, &mut out),
+                Err(Error::NonFiniteInput { index, .. }) if index == bad_idx
+            ));
+            assert!(out.iter().all(|&v| v == 99.0));
+        }
+    }
+
+    // Arithmetic overflow detected by fused `v - v` tracking across all strip widths (0, 7, 15, 16).
+    let huge_csr = CsrMat::new(2, 2, vec![0, 1, 2], vec![0, 1], vec![f64::MAX, 1.0]).unwrap();
+    let mut y_ov = [0.0_f64; 2];
+    assert!(matches!(
+        spmv_csr_into(huge_csr.as_view(), &[2.0, 1.0], &mut y_ov),
+        Err(Error::NumericalInstability { .. })
+    ));
+    for ov_col in [0_usize, 7, 15, 16] {
+        let mut b = vec![1.0_f64; 2 * 17];
+        b[ov_col] = 2.0;
+        let mut out = vec![0.0_f64; 2 * 17];
+        assert!(matches!(
+            spmm_csr_into(huge_csr.as_view(), &b, 17, &mut out),
+            Err(Error::NumericalInstability { .. })
+        ));
+    }
+
+    // Extreme finite scales (subnormal, 1e-300, 1e300) pass without false positives.
+    let tiny_sub = f64::from_bits(1);
+    for scale in [tiny_sub, 1e-300, 1e300] {
+        let a_ext = CsrMat::new(2, 2, vec![0, 1, 2], vec![0, 1], vec![1.0_f64, 1.0]).unwrap();
+        let x_ext = [scale, -scale];
+        let mut y_ext = [f64::NAN; 2];
+        spmv_csr_into(a_ext.as_view(), &x_ext, &mut y_ext).unwrap();
+        assert_eq!(y_ext[0].to_bits(), scale.to_bits());
+        assert_eq!(y_ext[1].to_bits(), (-scale).to_bits());
+
+        let b_ext: Vec<f64> = (0..2 * 17)
+            .map(|idx| if idx % 2 == 0 { scale } else { -scale })
+            .collect();
+        let mut out_ext = vec![f64::NAN; 2 * 17];
+        spmm_csr_into(a_ext.as_view(), &b_ext, 17, &mut out_ext).unwrap();
+        for (&g, &w) in out_ext.iter().zip(&b_ext) {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+    }
+}

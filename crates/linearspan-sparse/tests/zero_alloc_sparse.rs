@@ -461,6 +461,114 @@ fn main() -> Result<(), String> {
     }
     check_zero_allocs("spmm_csr_view_into", alloc_count())?;
 
+    // Verify 0-alloc reuse across W=16 and odd K=17 register-striped SpMM paths,
+    // rebased CSR slice_rows SpMV, and odd-size (n=67) fused PCG (CSC + matrix-free).
+    for k_wide in [16_usize, 17] {
+        let b_wide: Vec<f64> = (0..(n * k_wide))
+            .map(|idx| ((idx as f64) * 0.13).sin())
+            .collect();
+        let mut c_wide = vec![0.0_f64; n * k_wide];
+        let b_wide_view =
+            MatRef::from_row_major_slice(&b_wide, n, k_wide).map_err(|e| e.to_string())?;
+        let mut padded_wide = vec![0.0_f64; n * (k_wide + 2)];
+        let mut c_wide_view =
+            MatMut::from_strided_slice_mut(&mut padded_wide, n, k_wide, k_wide + 2, 1)
+                .map_err(|e| e.to_string())?;
+
+        spmm_csr_into(csr.as_view(), &b_wide, k_wide, &mut c_wide).map_err(|e| e.to_string())?;
+        spmm_csr_view_into(csr.as_view(), b_wide_view, c_wide_view.reborrow_mut())
+            .map_err(|e| e.to_string())?;
+
+        reset_alloc_count();
+        for _ in 0..6 {
+            spmm_csr_into(csr.as_view(), &b_wide, k_wide, &mut c_wide)
+                .map_err(|e| e.to_string())?;
+            spmm_csr_view_into(csr.as_view(), b_wide_view, c_wide_view.reborrow_mut())
+                .map_err(|e| e.to_string())?;
+        }
+        check_zero_allocs("spmm_csr_{into,view_into} K=16/17", alloc_count())?;
+    }
+
+    let csr_sub = csr.slice_rows(7..n).map_err(|e| e.to_string())?;
+    let mut y_sub = vec![0.0_f64; csr_sub.nrows()];
+    spmv_csr_into(csr_sub, &rhs, &mut y_sub).map_err(|e| e.to_string())?;
+    reset_alloc_count();
+    for _ in 0..8 {
+        spmv_csr_into(csr_sub, &rhs, &mut y_sub).map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs("spmv_csr_into (rebased slice_rows)", alloc_count())?;
+
+    let n_odd = 67_usize;
+    let mut odd_trip = Vec::with_capacity(3 * n_odd);
+    for i in 0..n_odd {
+        odd_trip.push((i, i, 5.0 + 0.05 * (i as f64)));
+        if i + 1 < n_odd {
+            odd_trip.push((i, i + 1, -1.0));
+            odd_trip.push((i + 1, i, -1.0));
+        }
+    }
+    let csc_odd = CscMat::from_triplets(n_odd, n_odd, &odd_trip).map_err(|e| e.to_string())?;
+    let inv_diag_odd: Vec<f64> = (0..n_odd)
+        .map(|i| 1.0 / (5.0 + 0.05 * (i as f64)))
+        .collect();
+    let rhs_odd: Vec<f64> = (0..n_odd)
+        .map(|i| ((i as f64) * 0.31).cos() + 0.5)
+        .collect();
+    let mut x_odd = vec![0.0_f64; n_odd];
+    let mut odd_ws = Workspace::with_capacity_bytes(
+        pcg_workspace_bytes(n_odd)
+            .map_err(|e| e.to_string())?
+            .max(pcg_op_workspace_bytes(n_odd).map_err(|e| e.to_string())?),
+    )
+    .map_err(|e| e.to_string())?;
+
+    reset_alloc_count();
+    for _ in 0..4 {
+        x_odd.fill(0.0);
+        let it_csc = solve_spd_cg_into(
+            csc_odd.as_view(),
+            &rhs_odd,
+            &mut x_odd,
+            1e-12,
+            500,
+            &mut odd_ws,
+        )
+        .map_err(|e| e.to_string())?;
+        x_odd.fill(0.0);
+        let odd_view = csc_odd.as_view();
+        let it_op = solve_spd_cg_op_into(
+            n_odd,
+            |v, out_v| spmv_csc_into(odd_view, v, out_v),
+            |r_v, z_v| {
+                for ((zi, &ri), &di) in z_v.iter_mut().zip(r_v.iter()).zip(inv_diag_odd.iter()) {
+                    *zi = ri * di;
+                }
+                Ok(())
+            },
+            &rhs_odd,
+            &mut x_odd,
+            1e-12,
+            500,
+            &mut odd_ws,
+        )
+        .map_err(|e| e.to_string())?;
+        x_odd.fill(0.0);
+        let it_unpre = solve_spd_cg_op_unpreconditioned_into(
+            n_odd,
+            |v, out_v| spmv_csc_into(odd_view, v, out_v),
+            &rhs_odd,
+            &mut x_odd,
+            1e-12,
+            500,
+            &mut odd_ws,
+        )
+        .map_err(|e| e.to_string())?;
+        if it_csc == 0 || it_op == 0 || it_unpre == 0 {
+            return Err("odd-size PCG unexpectedly executed 0 iterations".to_owned());
+        }
+    }
+    check_zero_allocs("odd-size n=67 fused PCG (CSC + matrix-free)", alloc_count())?;
+
     // Keep all process-wide counting windows in a single test.
     let large = f64::from_bits((1023 + 1000) << 52);
     let tiny = 1.0 / large;
