@@ -136,6 +136,17 @@ a nonzero right-hand side whose whole solution rounds to zero returns
 - `durbin_toeplitz_into` (sized by `durbin_toeplitz_workspace_bytes`) solves $T_p x = [r_1, \dots, r_p]^\top$ in $O(p^2)$ time, optionally writes the $p$ reflection scalars $k_1, \dots, k_p$, and returns the positive Schur complement residual $e_p = r_0 \prod_{m=1}^p (1 - k_m^2)$.
 - Both routines use exact power-of-two scaling, compensated reflection/Levinson inner products, full leading-order SPD certification (`Error::NotPositiveDefinite`), atomic output preservation on error, and strictly zero heap allocations on pre-sized `Workspace`.
 
+### 1.9 Reusable Factored Low-Rank-Plus-Diagonal Woodbury Solver (`woodbury.rs`)
+- `LowRankWoodbury` factors structured $N \times N$ symmetric positive-definite matrices in $O(N r^2 + r^3)$ time and $O(N r + r^2)$ storage without materializing the dense $N \times N$ operator:
+  - `factor_low_rank_plus_diag` / `factor_low_rank_plus_diag_with_par` for $H = D + \alpha B^\top B$ ($d_i > 0$, $\alpha \ge 0$, $B \in \mathbb{R}^{r \times N}$).
+  - `factor_general` / `factor_general_with_par` for $H = D + U M U^\top$ ($d_i > 0$, $U \in \mathbb{R}^{N \times r}$, $M \in \mathbb{R}^{r \times r}$ SPD), reducing $M = L_M L_M^\top$ via `Cholesky` and forming $V = L_M^\top U^\top \in \mathbb{R}^{r \times N}$ without inverting $M$ so $H = D + V^\top V$ and $S = I_r + V D^{-1} V^\top \succeq I_r$.
+- **Dual-regime accuracy and throughput:**
+  - On well-scaled diagonals ($\kappa(D) \le 1024$ and $\max_k S_{kk} \le 1024$ in ordinary binary64 range), builds $S = I_r + \alpha B D^{-1} B^\top$ directly via fused BLAS-3 `gram_xtwx_into` (avoiding explicit $V D^{-1/2}$ square-root rounding and temporary $N \times r$ allocation), factors $S = L_S L_S^\top$, and solves $H x = y$ in $O(N r + r^2)$ time via $W = D^{-1} B^\top$.
+  - On high-contrast diagonals ($\kappa(D)$ up to $10^8$) or extreme scales, swaps the $\min(r, N)$ smallest diagonal entries into the leading Householder pivot positions and factors the $(N + r) \times r$ augmented matrix $[D_P^{-1/2} V_P^\top; I_r] = Q R$ ($Q = I - Y T Y^\top$), recovering $x = D^{-1/2} e_{\text{top}}$ from the orthogonal least-squares residual without $O(\kappa(D))$ capacitance subtraction cancellation.
+- **Matrix Determinant Lemma & zero-allocation solves:**
+  - `log_det()` evaluates $\ln \det(H) = \sum_{i=0}^{N-1} \ln d_i + \ln \det(S)$ in a single 2176-bit `ExactAccumulator` (never adding a redundant $+\ln\det(M)$, since $\det(M)$ is absorbed into $V = L_M^\top U^\top$).
+  - `solve`, `solve_in_place` (sized by `workspace_bytes()`, $O(r)$ scratch), `solve_mat`, and `solve_mat_into` (sized by `solve_mat_workspace_bytes(ncols)`, $O(r \cdot \text{ncols})$ scratch) perform strictly `0` heap allocations on pre-sized `Workspace` buffers, handle $N = 0$, $r = 0$, $\alpha = 0$, $r > N$, and rank-deficient $B$/$U$ cleanly, and fail closed on non-finite inputs, shape mismatches, $\alpha < 0$, $d_i \le 0$, or non-SPD $M$.
+
 ---
 
 ## 2. Verification & Accuracy Gates

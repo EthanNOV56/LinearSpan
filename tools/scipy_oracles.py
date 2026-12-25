@@ -833,6 +833,74 @@ def extended_scipy():
     )
 
 
+def wave4_scipy():
+    # 1. LowRankWoodbury::factor_low_rank_plus_diag (D + alpha * B^T * B).
+    for label, n, r, k_rhs, tol in (
+        ("cap 64x12", 64, 12, 5, 1e-12),
+        ("qr 80x16 k1e8", 80, 16, 4, 1e-11),
+        ("rank_def 48x10", 48, 10, 3, 1e-12),
+        ("r_gt_n 6x10", 6, 10, 3, 1e-11),
+    ):
+        alpha = read(1)[0]
+        diag = read(n)
+        b = read(r, n)
+        rhs = read(n)
+        rhs_mat = read(n, k_rhs)
+        sol = read(n)
+        sol_ip = read(n)
+        sol_mat = read(n, k_rhs)
+        sol_mat_in = read(n, k_rhs)
+        ld = read(1)[0]
+
+        h_dense = np.diag(diag) + alpha * (b.T @ b)
+        cf = la.cho_factor(h_dense, lower=True)
+        sol_ref = la.cho_solve(cf, rhs)
+        sol_mat_ref = la.cho_solve(cf, rhs_mat)
+        ld_ref = float(np.linalg.slogdet(h_dense)[1])
+        ld_err = abs(ld - ld_ref) / max(1.0, abs(ld_ref))
+        yield f"Woodbury aB'B {label}", tol, dict(
+            solve=relative(sol, sol_ref),
+            solve_ip=relative(sol_ip, sol_ref),
+            solve_mat=relative(sol_mat, sol_mat_ref),
+            solve_mat_in=relative(sol_mat_in, sol_mat_ref),
+            resid=relative(h_dense @ sol, rhs),
+            resid_mat=relative(h_dense @ sol_mat, rhs_mat),
+            logdet=ld_err,
+        )
+
+    # 2. LowRankWoodbury::factor_general (D + U * M * U^T) with det(M) != 1.
+    for label, n, r, k_rhs, tol in (
+        ("cap 64x10", 64, 10, 4, 1e-12),
+        ("qr 80x14 k1e8", 80, 14, 4, 1e-11),
+    ):
+        diag = read(n)
+        u = read(n, r)
+        m = read(r, r)
+        rhs = read(n)
+        rhs_mat = read(n, k_rhs)
+        sol = read(n)
+        sol_ip = read(n)
+        sol_mat = read(n, k_rhs)
+        sol_mat_in = read(n, k_rhs)
+        ld = read(1)[0]
+
+        h_dense = np.diag(diag) + u @ m @ u.T
+        cf = la.cho_factor(h_dense, lower=True)
+        sol_ref = la.cho_solve(cf, rhs)
+        sol_mat_ref = la.cho_solve(cf, rhs_mat)
+        ld_ref = float(np.linalg.slogdet(h_dense)[1])
+        ld_err = abs(ld - ld_ref) / max(1.0, abs(ld_ref))
+        yield f"Woodbury UMU' {label}", tol, dict(
+            solve=relative(sol, sol_ref),
+            solve_ip=relative(sol_ip, sol_ref),
+            solve_mat=relative(sol_mat, sol_mat_ref),
+            solve_mat_in=relative(sol_mat_in, sol_mat_ref),
+            resid=relative(h_dense @ sol, rhs),
+            resid_mat=relative(h_dense @ sol_mat, rhs_mat),
+            logdet=ld_err,
+        )
+
+
 def exact_solve(a, b):
     """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""
     n = len(b)
@@ -956,7 +1024,9 @@ def main():
     np.seterr(over="raise", invalid="raise", divide="raise")
     print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
     print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Errors (relative unless marked _abs)")
-    passed, total = report(dense, spectra, matrix_equations, structured, v014_scipy, extended_scipy)
+    passed, total = report(
+        dense, spectra, matrix_equations, structured, v014_scipy, extended_scipy, wave4_scipy
+    )
     nist()
     print("=== Analytic and rational checks ===")
     exact_passed, exact_total = report(analytic, v014_exact, wave3_exact)

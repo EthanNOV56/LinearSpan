@@ -28,6 +28,7 @@ mod spectral_rank;
 pub mod svd;
 pub mod symeig;
 pub mod toeplitz;
+pub mod woodbury;
 
 pub use cholesky::{
     Cholesky, CholeskyJitterPolicy, EquilibratedCholesky, cholesky_packed_lower_in_place,
@@ -55,6 +56,7 @@ pub use toeplitz::{
     durbin_toeplitz_into, durbin_toeplitz_workspace_bytes, solve_symmetric_toeplitz,
     solve_symmetric_toeplitz_into, symmetric_toeplitz_workspace_bytes,
 };
+pub use woodbury::LowRankWoodbury;
 
 use linearspan_core::{Error, MatRef, Result};
 

@@ -9,8 +9,8 @@ use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
 use linearspan::{
-    Cholesky, CholeskyJitterPolicy, Col, EquilibratedCholesky, EquilibratedLu, Lu, Mat, Par,
-    Workspace, blas,
+    Cholesky, CholeskyJitterPolicy, Col, EquilibratedCholesky, EquilibratedLu, LowRankWoodbury, Lu,
+    Mat, Par, Workspace, blas,
 };
 
 use crate::bench::Baseline;
@@ -507,5 +507,189 @@ fn run_lu_variants(runner: &mut CovRunner) -> Result<(), String> {
 
 pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
     run_cholesky_variants(runner)?;
-    run_lu_variants(runner)
+    run_lu_variants(runner)?;
+    run_woodbury_variants(runner)
+}
+
+fn run_woodbury_variants(runner: &mut CovRunner) -> Result<(), String> {
+    let n = 64;
+    let r = 8;
+    let k = 5;
+    let alpha = 1.75;
+    let diag: Vec<f64> = (0..n).map(|i| 0.8 + 0.15 * (i as f64)).collect();
+    let b = gen_dense(r, n, 7230);
+    let u = gen_dense(n, r, 7231);
+    let m_spd = gen_spd(r, 7232);
+    let rhs = gen_col(n, 7233);
+    let rhs_mat = gen_dense(n, k, 7234);
+
+    // Build dense references for faer 0.23.2 Cholesky.
+    let mut h_a =
+        blas::gemm(b.as_ref().transpose(), b.as_ref(), Par::Seq).map_err(|e| e.to_string())?;
+    blas::mat_scal_in_place(alpha, h_a.as_mut()).map_err(|e| e.to_string())?;
+    for (i, &di) in diag.iter().enumerate() {
+        h_a[(i, i)] += di;
+    }
+    let um = blas::gemm(u.as_ref(), m_spd.as_ref(), Par::Seq).map_err(|e| e.to_string())?;
+    let mut h_b =
+        blas::gemm(um.as_ref(), u.as_ref().transpose(), Par::Seq).map_err(|e| e.to_string())?;
+    for (i, &di) in diag.iter().enumerate() {
+        h_b[(i, i)] += di;
+    }
+
+    let ha_f = ls_to_faer(h_a.as_ref());
+    let hb_f = ls_to_faer(h_b.as_ref());
+    let rhs_f = col_to_faer_mat(rhs.as_slice());
+    let rhs_mat_f = ls_to_faer(rhs_mat.as_ref());
+
+    let llt_a = ha_f
+        .llt(Side::Lower)
+        .map_err(|e| format!("faer llt H_a: {e:?}"))?;
+    let llt_b = hb_f
+        .llt(Side::Lower)
+        .map_err(|e| format!("faer llt H_b: {e:?}"))?;
+    let xa_f = col_from_faer(&llt_a.solve(&rhs_f));
+    let xma_f = llt_a.solve(&rhs_mat_f);
+    let lda_f: f64 = (0..n).map(|i| 2.0 * llt_a.L()[(i, i)].ln()).sum();
+    let xb_f = col_from_faer(&llt_b.solve(&rhs_f));
+    let xmb_f = llt_b.solve(&rhs_mat_f);
+    let ldb_f: f64 = (0..n).map(|i| 2.0 * llt_b.L()[(i, i)].ln()).sum();
+
+    let wb_a = LowRankWoodbury::factor_low_rank_plus_diag(alpha, b.as_ref(), &diag)
+        .map_err(|e| e.to_string())?;
+    let wb_ap =
+        LowRankWoodbury::factor_low_rank_plus_diag_with_par(alpha, b.as_ref(), &diag, Par::Seq)
+            .map_err(|e| e.to_string())?;
+    let wb_b = LowRankWoodbury::factor_general(&diag, u.as_ref(), m_spd.as_ref())
+        .map_err(|e| e.to_string())?;
+    let wb_bp =
+        LowRankWoodbury::factor_general_with_par(&diag, u.as_ref(), m_spd.as_ref(), Par::Seq)
+            .map_err(|e| e.to_string())?;
+
+    let mut ws = Workspace::with_capacity_bytes(
+        wb_a.workspace_bytes()
+            .max(
+                wb_a.solve_mat_workspace_bytes(k)
+                    .map_err(|e| e.to_string())?,
+            )
+            .max(
+                wb_b.solve_mat_workspace_bytes(k)
+                    .map_err(|e| e.to_string())?,
+            ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let xa = wb_a.solve(rhs.as_slice()).map_err(|e| e.to_string())?;
+    let mut xa_ip = rhs.as_slice().to_vec();
+    wb_ap
+        .solve_in_place(&mut xa_ip, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let xma = wb_a
+        .solve_mat(rhs_mat.as_ref())
+        .map_err(|e| e.to_string())?;
+    let mut xma_in = Mat::zeros(n, k);
+    wb_ap
+        .solve_mat_into(rhs_mat.as_ref(), xma_in.as_mut(), &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let xb = wb_b.solve(rhs.as_slice()).map_err(|e| e.to_string())?;
+    let mut xb_ip = rhs.as_slice().to_vec();
+    wb_bp
+        .solve_in_place(&mut xb_ip, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let xmb = wb_b
+        .solve_mat(rhs_mat.as_ref())
+        .map_err(|e| e.to_string())?;
+    let mut xmb_in = Mat::zeros(n, k);
+    wb_bp
+        .solve_mat_into(rhs_mat.as_ref(), xmb_in.as_mut(), &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let err_a = rel_vec_diff(xa.as_slice(), &xa_f)
+        .max(rel_vec_diff(&xa_ip, &xa_f))
+        .max(rel_frob_diff_ls_vs_faer(xma.as_ref(), xma_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(xma_in.as_ref(), xma_f.as_ref()))
+        .max(rel_scalar(wb_a.log_det(), lda_f))
+        .max(rel_scalar(wb_ap.log_det(), lda_f));
+    let err_b = rel_vec_diff(xb.as_slice(), &xb_f)
+        .max(rel_vec_diff(&xb_ip, &xb_f))
+        .max(rel_frob_diff_ls_vs_faer(xmb.as_ref(), xmb_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(xmb_in.as_ref(), xmb_f.as_ref()))
+        .max(rel_scalar(wb_b.log_det(), ldb_f))
+        .max(rel_scalar(wb_bp.log_det(), ldb_f));
+    let max_err = err_a.max(err_b);
+    check_tol("LowRankWoodbury all", max_err, DENSE_TOL)?;
+
+    runner.record_oracle(
+        "Dense LowRankWoodbury all",
+        format!("lr_diag={err_a:.2e}, general={err_b:.2e}"),
+        max_err,
+        DENSE_TOL,
+        true,
+    );
+
+    if runner.bench_enabled() {
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            6,
+            || {
+                let f1 = LowRankWoodbury::factor_low_rank_plus_diag(
+                    black_box(alpha),
+                    black_box(b.as_ref()),
+                    black_box(&diag),
+                )
+                .map_err(|e| e.to_string())?;
+                let f2 = LowRankWoodbury::factor_low_rank_plus_diag_with_par(
+                    black_box(alpha),
+                    black_box(b.as_ref()),
+                    black_box(&diag),
+                    Par::Seq,
+                )
+                .map_err(|e| e.to_string())?;
+                let f3 = LowRankWoodbury::factor_general(
+                    black_box(&diag),
+                    black_box(u.as_ref()),
+                    black_box(m_spd.as_ref()),
+                )
+                .map_err(|e| e.to_string())?;
+                let f4 = LowRankWoodbury::factor_general_with_par(
+                    black_box(&diag),
+                    black_box(u.as_ref()),
+                    black_box(m_spd.as_ref()),
+                    Par::Seq,
+                )
+                .map_err(|e| e.to_string())?;
+                let ld = f1.log_det() + f4.log_det();
+                let s1 = f1
+                    .solve(black_box(rhs.as_slice()))
+                    .map_err(|e| e.to_string())?;
+                xa_ip.copy_from_slice(rhs.as_slice());
+                f2.solve_in_place(&mut xa_ip, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                let sm = f3
+                    .solve_mat(black_box(rhs_mat.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                f4.solve_mat_into(black_box(rhs_mat.as_ref()), xmb_in.as_mut(), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                black_box((ld, s1, sm, &xa_ip, &xmb_in));
+                Ok(())
+            },
+            || {
+                let fa = ha_f.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
+                let fb = hb_f.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
+                let sa = fa.solve(&rhs_mat_f);
+                let sb = fb.solve(&rhs_mat_f);
+                black_box((sa, sb));
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "dense LowRankWoodbury methods n=64 r=8",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+    }
+    Ok(())
 }

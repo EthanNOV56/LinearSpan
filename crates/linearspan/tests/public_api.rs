@@ -1134,3 +1134,81 @@ fn facade_wave3b_values_only_eigenvalues_and_singular_values() {
         ));
     }
 }
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_wave4_low_rank_woodbury_reexport_and_contracts() {
+    use linearspan::{Cholesky, ColRef, LowRankWoodbury, Mat, Par, Workspace};
+
+    let diag = [1.5, 2.5, 3.5, 4.5];
+    let b = Mat::from_row_major_slice(
+        &[
+            1.0, -0.5, 0.25, 1.5, //
+            -0.25, 1.25, -0.75, 0.5,
+        ],
+        2,
+        4,
+    )
+    .unwrap();
+    let wb1 = LowRankWoodbury::factor_low_rank_plus_diag(1.25, b.as_ref(), &diag).unwrap();
+    let wb1_par = linearspan::dense::LowRankWoodbury::factor_low_rank_plus_diag_with_par(
+        1.25,
+        b.as_ref(),
+        &diag,
+        Par::Seq,
+    )
+    .unwrap();
+    assert_eq!((wb1.dim(), wb1.rank_dim()), (4, 2));
+    assert_eq!(wb1.log_det().to_bits(), wb1_par.log_det().to_bits());
+
+    let mut h1 = blas::gemm(b.as_ref().transpose(), b.as_ref(), Par::Seq).unwrap();
+    blas::mat_scal_in_place(1.25, h1.as_mut()).unwrap();
+    for (i, &di) in diag.iter().enumerate() {
+        h1[(i, i)] += di;
+    }
+    let chol1 = Cholesky::factor(h1.as_ref()).unwrap();
+    assert!((wb1.log_det() - chol1.log_det()).abs() <= 1e-13);
+
+    let rhs = [2.0, -1.0, 3.0, 0.5];
+    let x1 = wb1.solve(&rhs).unwrap();
+    let mut x1_ip = rhs;
+    let mut ws = Workspace::with_capacity_bytes(wb1.workspace_bytes()).unwrap();
+    wb1.solve_in_place(&mut x1_ip, &mut ws).unwrap();
+    let x1_ref = chol1.solve(ColRef::from_slice(&rhs)).unwrap();
+    for i in 0..4 {
+        assert!((x1[i] - x1_ref[i]).abs() <= 1e-13);
+        assert_eq!(x1[i].to_bits(), x1_ip[i].to_bits());
+    }
+
+    // General U M U^T + D with det(M) = 11 != 1 (verifies no spurious + log_det(M)).
+    let u = b.as_ref().transpose().to_owned_mat();
+    let m = Mat::from_row_major_slice(&[4.0, 1.0, 1.0, 3.0], 2, 2).unwrap();
+    let wb2 = LowRankWoodbury::factor_general(&diag, u.as_ref(), m.as_ref()).unwrap();
+    let wb2_par =
+        LowRankWoodbury::factor_general_with_par(&diag, u.as_ref(), m.as_ref(), Par::Seq).unwrap();
+    assert_eq!(wb2.log_det().to_bits(), wb2_par.log_det().to_bits());
+
+    let um = blas::gemm(u.as_ref(), m.as_ref(), Par::Seq).unwrap();
+    let mut h2 = blas::gemm(um.as_ref(), u.as_ref().transpose(), Par::Seq).unwrap();
+    for (i, &di) in diag.iter().enumerate() {
+        h2[(i, i)] += di;
+    }
+    let chol2 = Cholesky::factor(h2.as_ref()).unwrap();
+    assert!((wb2.log_det() - chol2.log_det()).abs() <= 1e-13);
+
+    let rhs_mat =
+        Mat::from_row_major_slice(&[2.0, 0.5, -1.0, 1.5, 3.0, -2.0, 0.5, 1.0], 4, 2).unwrap();
+    let xm = wb2.solve_mat(rhs_mat.as_ref()).unwrap();
+    let mut xm_into = Mat::zeros(4, 2);
+    let mut ws_mat =
+        Workspace::with_capacity_bytes(wb2.solve_mat_workspace_bytes(2).unwrap()).unwrap();
+    wb2.solve_mat_into(rhs_mat.as_ref(), xm_into.as_mut(), &mut ws_mat)
+        .unwrap();
+    let xm_ref = chol2.solve_mat(rhs_mat.as_ref()).unwrap();
+    for j in 0..2 {
+        for i in 0..4 {
+            assert!((xm[(i, j)] - xm_ref[(i, j)]).abs() <= 1e-13);
+            assert_eq!(xm[(i, j)].to_bits(), xm_into[(i, j)].to_bits());
+        }
+    }
+}
