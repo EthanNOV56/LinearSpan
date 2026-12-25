@@ -8,7 +8,7 @@ use linearspan_blas::gemm;
 use linearspan_core::{
     Col, Error, Mat, MatRef, Par, Result, Workspace, frobenius_norm, norm::scale_by_pow2_exp,
 };
-use linearspan_dense::{ColPivQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer};
+use linearspan_dense::{ColPivQr, GenSymEig, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer};
 
 struct ThreadCountingAllocator;
 
@@ -1546,4 +1546,164 @@ fn adversarial_spectra_1t_to_8t_bitwise_parity_and_counting_allocator_zero_alloc
             same_bits(par_f.v(), v_ref.as_ref());
         }
     }
+}
+
+#[test]
+fn gensymeig_blocked_dsygst_1t_to_8t_zero_ulp_layouts_and_multiscale_equilibrated_pencils() {
+    // 1. Ordinary-range asymmetric inputs across unblocked, panel-boundary, QR->D&C crossover,
+    //    and multi-block D&C sizes (`N = 47, 48, 49, 64, 127, 128, 129, 255, 256, 257`),
+    //    verifying B-orthonormality, pencil residual, ColMajor == RowMajor, and 0-ULP 1T..8T.
+    for &n in &[47_usize, 48, 49, 64, 127, 128, 129, 255, 256, 257] {
+        let mut a_cm = Mat::from_fn(n, n, |i, j| {
+            let v = (((i * 131 + j * 59 + i * j * 17 + 7) % 1009) as f64 - 504.0) / 256.0;
+            if i == j {
+                v + ((i % 9) as f64 - 4.0) * 0.25
+            } else {
+                v
+            }
+        });
+        let mut b_cm = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                2.25 + ((i % 7) as f64) * 0.125
+            } else {
+                (((i * 37 + j * 71 + 11) % 257) as f64 - 128.0) / (128.0 * n as f64)
+            }
+        });
+        if n > 8 {
+            a_cm[(8, 3)] = -0.0;
+            a_cm[(3, 8)] = 0.0;
+            b_cm[(7, 2)] = -0.0;
+            b_cm[(2, 7)] = 0.0;
+        }
+        let a_rm = a_cm.to_row_major();
+        let b_rm = b_cm.to_row_major();
+
+        let seq = GenSymEig::factor_with_par(a_cm.as_ref(), b_cm.as_ref(), Par::Seq).unwrap();
+        let a_sym = Mat::from_fn(n, n, |i, j| 0.5 * (a_cm[(i, j)] + a_cm[(j, i)]));
+        let b_sym = Mat::from_fn(n, n, |i, j| 0.5 * (b_cm[(i, j)] + b_cm[(j, i)]));
+        let v = seq.eigenvectors();
+        let bv = gemm(b_sym.as_ref(), v, Par::Seq).unwrap();
+        let vtbv = gemm(v.transpose(), bv.as_ref(), Par::Seq).unwrap();
+        let ortho_err =
+            frobenius_norm(Mat::from_fn(n, n, |i, j| vtbv[(i, j)] - f64::from(i == j)).as_ref())
+                .unwrap();
+        assert!(ortho_err < 1.0e-12, "n={n} B-orthogonality={ortho_err:e}");
+
+        let av = gemm(a_sym.as_ref(), v, Par::Seq).unwrap();
+        let resid = Mat::from_fn(n, n, |i, j| av[(i, j)] - bv[(i, j)] * seq.eigenvalues()[j]);
+        let rel_res =
+            frobenius_norm(resid.as_ref()).unwrap() / frobenius_norm(a_sym.as_ref()).unwrap();
+        assert!(rel_res < 1.0e-12, "n={n} pencil residual={rel_res:e}");
+
+        for (a_view, b_view) in [
+            (a_cm.as_ref(), b_cm.as_ref()),
+            (a_rm.as_ref(), b_rm.as_ref()),
+            (a_cm.as_ref(), b_rm.as_ref()),
+        ] {
+            for par in [Par::Auto, Par::Threads(2), Par::Threads(4), Par::Threads(8)] {
+                let got = GenSymEig::factor_with_par(a_view, b_view, par).unwrap();
+                for (k, (&x, &y)) in got.eigenvalues().iter().zip(seq.eigenvalues()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "n={n} {par:?} eval[{k}]");
+                }
+                same_bits(got.eigenvectors(), v);
+            }
+        }
+    }
+
+    // 2. Padded strided subviews with NaN borders and canonical NonFiniteInput precedence ("a" then "b").
+    let n_sub = 53_usize;
+    let mut pad_a = Mat::from_fn_row_major(n_sub + 4, n_sub + 4, |_, _| f64::NAN);
+    let mut pad_b = Mat::from_fn(n_sub + 4, n_sub + 4, |_, _| f64::NAN);
+    for i in 0..n_sub {
+        for j in 0..n_sub {
+            pad_a[(i + 1, j + 2)] = (((i * 29 + j * 43 + 5) % 199) as f64 - 99.0) / 64.0;
+            pad_b[(i + 1, j + 2)] = if i == j {
+                3.0
+            } else {
+                (((i + j) % 17) as f64 - 8.0) / (8.0 * n_sub as f64)
+            };
+        }
+    }
+    let sub_a = pad_a.as_ref().submatrix(1, 2, n_sub, n_sub).unwrap();
+    let sub_b = pad_b.as_ref().submatrix(1, 2, n_sub, n_sub).unwrap();
+    let sub_seq = GenSymEig::factor_with_par(sub_a, sub_b, Par::Seq).unwrap();
+    let sub_4t = GenSymEig::factor_with_par(sub_a, sub_b, Par::Threads(4)).unwrap();
+    for (&x, &y) in sub_seq.eigenvalues().iter().zip(sub_4t.eigenvalues()) {
+        assert_eq!(x.to_bits(), y.to_bits());
+    }
+    same_bits(sub_seq.eigenvectors(), sub_4t.eigenvectors());
+
+    pad_a[(1 + 7, 2 + 3)] = f64::NEG_INFINITY;
+    pad_b[(1, 2)] = f64::NAN;
+    let bad_a = pad_a.as_ref().submatrix(1, 2, n_sub, n_sub).unwrap();
+    let bad_b = pad_b.as_ref().submatrix(1, 2, n_sub, n_sub).unwrap();
+    assert_eq!(
+        GenSymEig::factor(bad_a, bad_b).unwrap_err(),
+        Error::NonFiniteInput {
+            name: "a".to_owned(),
+            index: 3 * n_sub + 7,
+        }
+    );
+    pad_a[(1 + 7, 2 + 3)] = 0.5;
+    let ok_a = pad_a.as_ref().submatrix(1, 2, n_sub, n_sub).unwrap();
+    assert_eq!(
+        GenSymEig::factor(ok_a, bad_b).unwrap_err(),
+        Error::NonFiniteInput {
+            name: "b".to_owned(),
+            index: 0,
+        }
+    );
+
+    // 3. Multi-panel 300-decade diagonally graded pencil (`N = 65 > DSYGST_NB = 48`):
+    //    `A = D^{-1} A_0 D^{-1}`, `B = D^{-1} B_0 D^{-1}` with `D_ii = 2^{e_i}`, `e_i in [-250, 250]`,
+    //    exercising blocked `dsygst` inside `reduce_equilibrated` and recovering the exact spectrum
+    //    of `(A_0, B_0)`!
+    let n_eq = 65_usize;
+    let a0 = Mat::from_fn(n_eq, n_eq, |i, j| {
+        let lo = i.min(j);
+        let hi = i.max(j);
+        (((lo * 23 + hi * 41 + 9) % 251) as f64 - 125.0) / 64.0
+    });
+    let b0 = Mat::from_fn(n_eq, n_eq, |i, j| {
+        let lo = i.min(j);
+        let hi = i.max(j);
+        if i == j {
+            2.5
+        } else {
+            (((lo * 13 + hi * 17 + 1) % 31) as f64 - 15.0) / (16.0 * n_eq as f64)
+        }
+    });
+    let ref_eq = GenSymEig::factor_with_par(a0.as_ref(), b0.as_ref(), Par::Seq).unwrap();
+    let exps: Vec<i32> = (0..n_eq)
+        .map(|i| -250 + ((i * 500) / (n_eq - 1)) as i32)
+        .collect();
+    let a_graded = Mat::from_fn(n_eq, n_eq, |i, j| {
+        scale_by_pow2_exp(a0[(i, j)], -exps[i] - exps[j])
+    });
+    let b_graded = Mat::from_fn(n_eq, n_eq, |i, j| {
+        scale_by_pow2_exp(b0[(i, j)], -exps[i] - exps[j])
+    });
+    let got_eq =
+        GenSymEig::factor_with_par(a_graded.as_ref(), b_graded.as_ref(), Par::Threads(4)).unwrap();
+    for (k, (&got, &want)) in got_eq
+        .eigenvalues()
+        .iter()
+        .zip(ref_eq.eigenvalues())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() <= 1.0e-12 * (1.0 + want.abs()),
+            "graded n={n_eq} eval[{k}]: got {got}, want {want}"
+        );
+    }
+    let v_scaled = Mat::from_fn(n_eq, n_eq, |i, j| {
+        scale_by_pow2_exp(got_eq.eigenvectors()[(i, j)], -exps[i])
+    });
+    let b0_v = gemm(b0.as_ref(), v_scaled.as_ref(), Par::Seq).unwrap();
+    let vt_b0_v = gemm(v_scaled.as_ref().transpose(), b0_v.as_ref(), Par::Seq).unwrap();
+    let graded_ortho = frobenius_norm(
+        Mat::from_fn(n_eq, n_eq, |i, j| vt_b0_v[(i, j)] - f64::from(i == j)).as_ref(),
+    )
+    .unwrap();
+    assert!(graded_ortho < 1.0e-12, "graded B-ortho={graded_ortho:e}");
 }

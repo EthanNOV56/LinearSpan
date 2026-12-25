@@ -22,6 +22,7 @@
 //! certificates. A matrix that passes needs no spectral reconstruction.
 
 mod dc;
+mod dsygst;
 mod pencil;
 mod psd;
 mod qr_iter;
@@ -32,7 +33,6 @@ pub(crate) mod tridiag;
 pub(crate) use dc::{SYMEIG_DC_THRESHOLD, tridiag_eig_dc};
 pub(crate) use qr_iter::tridiag_eig_qr;
 
-use linearspan_blas::symmetrize_in_place;
 use linearspan_core::{
     Error, Execution, Mat, MatRef, Par, Result, Workspace, auto_factor_par,
     validate_finite_mat_named,
@@ -40,10 +40,7 @@ use linearspan_core::{
 
 use self::tridiag::{SYMEIG_NB, accumulate_tridiag_q_in_place, tridiag_reduce_in_place};
 use crate::spectral::internal_error;
-use crate::{
-    CholeskyJitterPolicy, EquilibratedCholesky, ilog2_floor_pos, scale_by_pow2_exp,
-    validate_non_empty_square_mat,
-};
+use crate::{ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat};
 
 // A smaller pool needs more reflector panels to amortize pool entry
 // and packing. At four workers the two child solves, secular columns
@@ -690,6 +687,96 @@ impl SymEig {
         Ok(())
     }
 
+    /// Solve the symmetric eigenproblem directly from an already-populated, unscaled,
+    /// certificate-free lower triangle in `out.work` (`n > 2`, `min_exp >= -250`, `max_exp <= 250`),
+    /// avoiding a duplicate $n \times n$ matrix allocation, upper-triangle mirror, and lower copy
+    /// inside [`GenSymEig`].
+    pub(super) fn solve_unscaled_work(
+        out: &mut SymEigBuffer,
+        par: Par,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let SymEigBuffer {
+            output:
+                Self {
+                    eigenvalues: d,
+                    eigenvectors: q,
+                },
+            work,
+            off_diag,
+            taus,
+            merge,
+            wy,
+            sbr,
+        } = out;
+        let n = work.nrows();
+        let reduced = n >= SYMEIG_DC_THRESHOLD;
+        let use_sbr = n >= sbr::SYMEIG_SBR_FULL_THRESHOLD;
+        let e = &mut off_diag[..n - 1];
+        let taus_active = &mut taus[..n - 2];
+        if use_sbr && reduced {
+            sbr::factor_symeig_sbr_equilibrated(
+                work.as_mut(),
+                d,
+                e,
+                q.as_mut(),
+                sbr::SBR_B_LARGE,
+                par,
+                ws,
+                sbr,
+                merge,
+                |_, _| 0,
+            )
+            .map_err(internal_error)?;
+        } else {
+            tridiag_reduce_in_place(work.as_mut(), d, e, taus_active, par, ws, q.as_mut())
+                .map_err(internal_error)?;
+            if reduced {
+                tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge).map_err(internal_error)?;
+            }
+            accumulate_tridiag_q_in_place(
+                work.as_ref(),
+                taus_active,
+                q.as_mut(),
+                reduced,
+                par,
+                ws,
+                wy,
+            )
+            .map_err(internal_error)?;
+            if !reduced {
+                tridiag_eig_qr(d, e, q.as_mut()).map_err(internal_error)?;
+            }
+        }
+
+        let mut finite_d = true;
+        for val in d.iter_mut() {
+            finite_d &= val.is_finite();
+            if *val == 0.0 {
+                *val = 0.0;
+            }
+        }
+        if !finite_d {
+            return Err(Error::NumericalInstability {
+                detail: "SymEig::factor produced non-finite eigenvalue entries".to_owned(),
+            });
+        }
+        let q_slice = q
+            .try_as_col_major_slice_mut()
+            .ok_or_else(|| Error::InvalidInput {
+                detail: "SymEig requires column-major output".to_owned(),
+            })?;
+        crate::spectral::parallel_segments(
+            par,
+            q_slice,
+            tridiag::PARALLEL_SYMV_MIN.pow(2),
+            |_, part| linearspan_core::validate_finite_slice_named("eigenvectors", part),
+        )
+        .map_err(|_| Error::NumericalInstability {
+            detail: "SymEig::factor produced non-finite eigenvector entries".to_owned(),
+        })
+    }
+
     /// Eigenvalues in non-decreasing (ascending) order ($\lambda_0 \le \dots \le \lambda_{n-1}$).
     #[inline]
     #[must_use]
@@ -837,9 +924,11 @@ impl GenSymEig {
     /// off-diagonal pair before the reduction. If both symmetric parts
     /// are diagonal, it divides corresponding entries directly.
     ///
-    /// Otherwise it uses [`EquilibratedCholesky`] congruence reduction ($C_B = D_B B D_B = L_C L_C^\top$,
-    /// $M = L_C^{-1} (D_B A D_B) L_C^{-\top}$) followed by [`SymEig`] and triangular
-    /// back-transformation $V = D_B L_C^{-\top} U$ using the same worker budget.
+    /// Otherwise it reduces $M = L^{-1} \operatorname{sym}(A) L^{-\top}$ via blocked
+    /// lower-triangle `dsygst` congruence (directly from [`crate::Cholesky`] on well-scaled
+    /// ordinary-range pencils, or with [`crate::EquilibratedCholesky`] dyadic equilibration
+    /// $C_B = D_B B D_B = L_C L_C^\top$ across extreme exponent spans), followed by [`SymEig`]
+    /// and triangular back-transformation $V = D_B L_C^{-\top} U$ using the same worker budget.
     /// For a nearly singular two-by-two `b` or a spectrum near a range
     /// boundary, the solver checks the original entries and verifies
     /// the stored columns in the inner product defined by `b`.
@@ -872,8 +961,8 @@ impl GenSymEig {
                 actual: nb,
             });
         }
-        validate_finite_mat_named("a", a)?;
-        validate_finite_mat_named("b", b)?;
+        let ord_a = dsygst::check_ordinary_or_validate_finite("a", a)?;
+        let ord_b = dsygst::check_ordinary_or_validate_finite("b", b)?;
 
         // Opposite entries cancel exactly even at the ends of the f64 range.
         let diagonal =
@@ -882,7 +971,7 @@ impl GenSymEig {
             return Self::diagonal(a, b);
         }
 
-        let trial = Self::reduce(a, b, par);
+        let trial = Self::reduce(a, b, ord_a, ord_b, par);
         if n == 2 {
             pencil::finish(a, b, trial)
         } else {
@@ -890,135 +979,14 @@ impl GenSymEig {
         }
     }
 
-    fn reduce(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: Par) -> Result<Self> {
-        let n = a.nrows();
-        let eq_chol_b = EquilibratedCholesky::factor_validated(
-            b,
-            par,
-            CholeskyJitterPolicy::Strict,
-            |i, j| symmetric_parts(b[(i, j)], b[(j, i)]),
-        )?;
-        let diag_exps = eq_chol_b.diag_exponents();
-        let chol_c = eq_chol_b.equilibrated_factor();
-
-        // Work in units of D sym(A) D. The exponents lie in [-2097, 2097].
-        let entry = |i, j| {
-            let (value, adjust) = symmetric_parts(a[(i, j)], a[(j, i)]);
-            (value, diag_exps[i] + diag_exps[j] + adjust)
-        };
-        let mut lo = i32::MAX;
-        let mut hi = i32::MIN;
-        for j in 0..n {
-            for i in j..n {
-                let (value, shift) = entry(i, j);
-                if value != 0.0 {
-                    let e = ilog2_floor_pos(value) + shift;
-                    lo = lo.min(e);
-                    hi = hi.max(e);
-                }
-            }
-        }
-        let a_shift = if lo > hi {
-            0
-        } else {
-            // Reserve 48 bits for the triangular solves when possible.
-            // For wider inputs, trade headroom for a lossless shift.
-            let shift = crate::centered_spectrum_shift(lo, hi).min(975 - hi);
-            shift.max(-1022 - lo).min(1023 - hi)
-        };
-        let mut a_tilde = Mat::<f64>::try_zeros(n, n)?;
-        for j in 0..n {
-            for i in j..n {
-                let (value, shift) = entry(i, j);
-                let shift = shift + a_shift;
-                let scaled = scale_by_pow2_exp(value, shift);
-                if crate::equilibration::scaling_lost_bits(value, scaled, shift) {
-                    return Err(Error::NumericalInstability {
-                        detail: "GenSymEig congruence would discard input bits".to_owned(),
-                    });
-                }
-                a_tilde[(i, j)] = scaled;
-                a_tilde[(j, i)] = scaled;
-            }
-        }
-
-        // Reuse one column-major matrix for both lower solves. Transposing
-        // X = L_C^-1 A_tilde in place makes the second solve L_C^-1 X^T
-        // and preserves the same arithmetic order for every RHS.
-        let l = chol_c.lower_factor();
-        let mut ws = Workspace::new();
-        for transpose in [false, true] {
-            if transpose {
-                for j in 1..n {
-                    for i in 0..j {
-                        (a_tilde[(i, j)], a_tilde[(j, i)]) = (a_tilde[(j, i)], a_tilde[(i, j)]);
-                    }
-                }
-            }
-            linearspan_blas::trsm_lower_left_in_place(l, a_tilde.as_mut(), par, &mut ws)?;
-            validate_finite_mat_named("out", a_tilde.as_ref()).map_err(|_| {
-                Error::NumericalInstability {
-                    detail: "GenSymEig congruence produced non-finite values".to_owned(),
-                }
-            })?;
-        }
-        symmetrize_in_place(a_tilde.as_mut())?;
-        let SymEig {
-            mut eigenvalues,
-            eigenvectors: mut v,
-        } = SymEig::factor_with_par(a_tilde.as_ref(), par)?;
-        drop(a_tilde);
-
-        let mut lost_mode = false;
-        for lam_m in &mut eigenvalues {
-            let lam = scale_by_pow2_exp(*lam_m, -a_shift);
-            if !lam.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "GenSymEig::factor generalized eigenvalue overflowed finite f64 range"
-                        .to_owned(),
-                });
-            }
-            let clean = if lam == 0.0 { 0.0 } else { lam };
-            lost_mode |= *lam_m != 0.0 && clean == 0.0;
-            *lam_m = clean;
-        }
-        if lost_mode {
-            // Invertible congruence preserves the exact rank of sym(A).
-            // Use the original data, before rounding in the two triangular solves.
-            crate::spectral_rank::check_unscaled_spectrum(a, true, &eigenvalues, &mut ws)?;
-        }
-
-        // Back-transform B-orthonormal eigenvectors: V = D_B * L_C^{-\top} * U.
-        linearspan_blas::trsm_lower_t_left_in_place(l, v.as_mut(), par, &mut ws)?;
-        for col in 0..n {
-            let mut any_nonzero = false;
-            for (row, &ei) in diag_exps.iter().enumerate() {
-                let val = scale_by_pow2_exp(v[(row, col)], ei);
-                if !val.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail:
-                            "GenSymEig::factor generalized eigenvector overflowed finite f64 range"
-                                .to_owned(),
-                    });
-                }
-                if val != 0.0 {
-                    any_nonzero = true;
-                }
-                v[(row, col)] = val;
-            }
-            if !any_nonzero {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "GenSymEig::factor generalized eigenvector {col} underflowed to zero"
-                    ),
-                });
-            }
-        }
-
-        Ok(Self {
-            eigenvalues,
-            eigenvectors: v,
-        })
+    fn reduce(
+        a: MatRef<'_, f64>,
+        b: MatRef<'_, f64>,
+        ord_a: bool,
+        ord_b: bool,
+        par: Par,
+    ) -> Result<Self> {
+        dsygst::reduce_gen_sym_eig(a, b, ord_a, ord_b, par)
     }
 
     // A single division rounds each root once. Two solves with sqrt(B_ii)
