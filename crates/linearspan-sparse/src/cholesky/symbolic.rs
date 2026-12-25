@@ -7,6 +7,8 @@ use std::sync::Arc;
 use linearspan_blas::blas3::{
     gemm_workspace_bytes, gemmt_workspace_bytes, syrk_lower_workspace_bytes,
 };
+use linearspan_core::minor::{CertifiedColumn, PivotProbe};
+use linearspan_core::norm::scale_by_pow2_exp;
 use linearspan_core::{Error, Par, Result, Workspace};
 
 use crate::amd::{
@@ -14,16 +16,51 @@ use crate::amd::{
     resolve_dense_threshold,
 };
 use crate::csc::CscView;
-use crate::{filled_vec, reserve_len};
+use crate::{filled_vec, neumaier_add, reserve_len};
 
-/// Maximum columns per relaxed supernode (`256`), keeping 3D separators wide enough for peak
-/// AVX2+FMA BLAS-3 throughput (`32 × MR`) while bounding the active `front_buf` (`<= 3.3 MiB` at
-/// $32^3$, L3-resident) and `Workspace` `mmap` page-fault footprint.
+/// Maximum columns per relaxed supernode (`256`), keeping each `n_s × n_s` diagonal block `L_11`
+/// strictly L2-cache resident (`<= 512 KiB`) while preserving wide AVX2+FMA BLAS-3 panels (`32 × MR`)
+/// and bounded `Workspace` `mmap` footprint.
 pub(crate) const MAX_SUPER_COLS: usize = 256;
 
-/// Strip width for non-contiguous frontal Schur-complement assembly (`contrib_buf <= m_d * 64`,
-/// keeping `contrib_buf` L2-cache resident at every matrix order).
-pub(crate) const CONTRIB_STRIP_NB: usize = 64;
+/// Strip width for non-contiguous frontal Schur-complement assembly (`72 = 12 * NR`, an exact
+/// multiple of the 6-column AVX2 GEMM microkernel that keeps `contrib_buf <= m_d * 72` L2-resident
+/// alongside packed `A`/`B` panels while cutting workspace page-fault footprint).
+pub(crate) const CONTRIB_STRIP_NB: usize = 72;
+
+/// High-bit tag in `sn_init_off` distinguishing off-diagonal `L_21` entries (`loc_c * m_s + off_r`)
+/// assembled directly inside `l21_buf` from diagonal-block `L_11` entries (`loc_c * n_s + loc_r`).
+pub(crate) const L21_INIT_TAG: u32 = 0x8000_0000;
+
+/// Maximum run descriptors cached on the stack (`64 * 8 = 512` bytes) for AVX2 slice-vectorized
+/// `L_21` row-run subtraction across 3D separator subfaces.
+pub(crate) const MAX_STACK_RUNS: usize = 64;
+
+/// Compress strictly increasing local row indices `rel` into `(dst_start, run_len)` contiguous
+/// spans if `rel` decomposes into at most `MAX_STACK_RUNS` intervals.
+#[inline(always)]
+pub(crate) fn encode_row_runs(
+    rel: &[u32],
+    runs: &mut [(u32, u32); MAX_STACK_RUNS],
+) -> Option<usize> {
+    let len = rel.len();
+    let mut n_runs = 0_usize;
+    let mut i = 0_usize;
+    while i < len {
+        if n_runs == MAX_STACK_RUNS {
+            return None;
+        }
+        let r0 = rel[i];
+        let mut end = i + 1;
+        while end < len && rel[end] == r0 + (end - i) as u32 {
+            end += 1;
+        }
+        runs[n_runs] = (r0, (end - i) as u32);
+        n_runs += 1;
+        i = end;
+    }
+    Some(n_runs)
+}
 
 /// Minimum expectation-weighted column height ($\sum_j c_j^2 / \operatorname{nnz}(L)$) where
 /// dense frontal BLAS-3 panels outperform 4-column simplicial elimination (`>= 72` keeps 1D/2D
@@ -78,6 +115,7 @@ pub(crate) struct ExtractRun {
     pub(crate) f_start: u32,
     pub(crate) f_end: u32,
     pub(crate) rel_offset: u32,
+    pub(crate) in_diag_len: u32,
     pub(crate) rel_len: u32,
     pub(crate) tail_contiguous: bool,
 }
@@ -128,12 +166,12 @@ fn should_merge_supernodes(a_start: usize, b_end: usize, l_col_ptr: &[usize]) ->
     }
     let zeros = (stored_lower - true_nnz) as u128;
     let stored = stored_lower as u128;
-    if n_ab <= 4 {
-        zeros * 5 <= stored * 4 // <= 80% zeros for 2..4 SIMD register panels
+    if n_ab <= 8 {
+        zeros * 4 <= stored * 3 // <= 75% zeros across full 8-row AVX2 register panels (2x2x2 3D leaf cells)
     } else if n_ab <= 16 {
-        zeros * 5 <= stored * 2 // <= 40% zeros for 8..16 microkernel tiles
+        zeros * 5 <= stored * 2 // <= 40% zeros for 9..16 microkernel tiles
     } else if n_ab <= 48 {
-        zeros * 5 <= stored // <= 20% zeros for <= 48 panels
+        zeros * 5 <= stored // <= 20% zeros up to 48-column right-TRSM leaf panels
     } else {
         zeros * 10 <= stored // <= 10% zeros for 49..256 wide fronts
     }
@@ -272,14 +310,14 @@ impl SupernodalSymbolic {
                 .ok_or_else(|| Error::NumericalInstability {
                     detail: "supernode panel height overflowed usize".to_owned(),
                 })?;
-            let panel_elems = h_s
+            let diag_elems = n_s
                 .checked_mul(n_s)
                 .ok_or_else(|| Error::NumericalInstability {
-                    detail: "supernode dense panel size overflowed usize".to_owned(),
+                    detail: "supernode diagonal block size overflowed usize".to_owned(),
                 })?;
-            let _ = Workspace::bytes_for::<f64>(panel_elems)?;
+            let _ = Workspace::bytes_for::<f64>(diag_elems)?;
 
-            max_front_elems = max_front_elems.max(panel_elems);
+            max_front_elems = max_front_elems.max(diag_elems);
             max_front_height = max_front_height.max(h_s);
             max_front_width = max_front_width.max(n_s);
             max_off_rows = max_off_rows.max(m_s);
@@ -292,6 +330,11 @@ impl SupernodalSymbolic {
                     .ok_or_else(|| Error::NumericalInstability {
                         detail: "supernode off-diagonal block size overflowed usize".to_owned(),
                     })?;
+                if elems >= (L21_INIT_TAG as usize) {
+                    return Err(Error::NumericalInstability {
+                        detail: "supernode off-diagonal block exceeded L21_INIT_TAG".to_owned(),
+                    });
+                }
                 l21_len[s] = elems;
                 let last_anc = col_to_sn[r_s[m_s - 1]] as usize;
                 die_next[s] = die_head[last_anc];
@@ -305,38 +348,10 @@ impl SupernodalSymbolic {
         let mut peak_l21_elems = 0_usize;
 
         for s in 0..n_super {
-            // Reclaim all descendants `d < s` whose final update completed during `s`'s assembly.
-            let mut d_die = die_head[s];
-            while d_die != u32::MAX {
-                let d = d_die as usize;
-                d_die = die_next[d];
-                let mut start = sn_l21_offset[d];
-                let mut len = l21_len[d];
-                let idx = free_spans.partition_point(|&(st, _)| st < start);
-                // Coalesce with right neighbor if contiguous.
-                if idx < free_spans.len() && start + len == free_spans[idx].0 {
-                    len += free_spans[idx].1;
-                    free_spans.remove(idx);
-                }
-                // Coalesce with left neighbor if contiguous, else insert at `idx`.
-                if idx > 0 && free_spans[idx - 1].0 + free_spans[idx - 1].1 == start {
-                    free_spans[idx - 1].1 += len;
-                    start = free_spans[idx - 1].0;
-                    len = free_spans[idx - 1].1;
-                    if start + len == l21_top {
-                        l21_top = start;
-                        free_spans.pop();
-                    }
-                } else if start + len == l21_top {
-                    l21_top = start;
-                } else {
-                    free_spans.insert(idx, (start, len));
-                }
-            }
-
+            // Allocate `s`'s `L_21^{(s)}` slot BEFORE reclaiming descendants dying at `s` so
+            // `l21_buf[sn_l21_offset[s]..]` is strictly disjoint from all live descendants `d < s`.
             let need = l21_len[s];
             if need > 0 {
-                // Best-fit search across active coalesced free intervals (`free_spans` stays tiny).
                 let mut best: Option<(usize, usize)> = None;
                 for (i, &(_, len)) in free_spans.iter().enumerate() {
                     if len >= need && best.is_none_or(|(_, b_len)| len < b_len) {
@@ -365,95 +380,111 @@ impl SupernodalSymbolic {
                     peak_l21_elems = peak_l21_elems.max(l21_top);
                 }
             }
+
+            // Reclaim all descendants `d < s` whose final update completed during `s`'s assembly.
+            let mut d_die = die_head[s];
+            while d_die != u32::MAX {
+                let d = d_die as usize;
+                d_die = die_next[d];
+                let mut start = sn_l21_offset[d];
+                let mut len = l21_len[d];
+                let idx = free_spans.partition_point(|&(st, _)| st < start);
+                if idx < free_spans.len() && start + len == free_spans[idx].0 {
+                    len += free_spans[idx].1;
+                    free_spans.remove(idx);
+                }
+                if idx > 0 && free_spans[idx - 1].0 + free_spans[idx - 1].1 == start {
+                    free_spans[idx - 1].1 += len;
+                    start = free_spans[idx - 1].0;
+                    len = free_spans[idx - 1].1;
+                    if start + len == l21_top {
+                        l21_top = start;
+                        free_spans.pop();
+                    }
+                } else if start + len == l21_top {
+                    l21_top = start;
+                } else {
+                    free_spans.insert(idx, (start, len));
+                }
+            }
         }
         let _ = Workspace::bytes_for::<f64>(peak_l21_elems)?;
         let max_contrib_w = max_desc_m.min(max_front_width).min(CONTRIB_STRIP_NB);
         let max_contrib_elems = max_desc_m.saturating_mul(max_contrib_w);
         let _ = Workspace::bytes_for::<f64>(max_contrib_elems)?;
 
-        // 3. Direct sequential input scatter offset table `sn_init_off` aligned 1:1 with lower-CSC
-        //    `c_col_ptr[s0]..c_col_ptr[s1]` (`c_row_idx[pos] = hi >= lo`).
+        // 3 & 4. Combined per-supernode pass building `sn_init_off` and exact-CSC `extract_runs`
+        //        so `row_map_scratch` is populated once per supernode and reused in O(1) per row.
         let lower_nnz = c_row_idx.len();
-        let _ = u32::try_from(max_front_elems).map_err(|_| Error::NumericalInstability {
-            detail: "supernode panel size exceeded u32::MAX".to_owned(),
-        })?;
-        let mut sn_init_off = filled_vec(lower_nnz, 0_u32)?;
-        for s in 0..n_super {
-            let s0 = sn_col_ptr[s];
-            let s1 = sn_col_ptr[s + 1];
-            let n_s = s1 - s0;
-            let r_s = sn_off_rows(row_starts, l_col_ptr, l_row_idx, s1);
-            let h_s = n_s + r_s.len();
-
-            for (idx, &r) in r_s.iter().enumerate() {
-                row_map_scratch[r] = n_s + idx;
-            }
-            for lo in s0..s1 {
-                let loc_c = lo - s0;
-                for pos in c_col_ptr[lo]..c_col_ptr[lo + 1] {
-                    let hi = c_row_idx[pos];
-                    let loc_r = if hi < s1 {
-                        hi - s0
-                    } else {
-                        row_map_scratch[hi]
-                    };
-                    sn_init_off[pos] = (loc_c * h_s + loc_r) as u32;
-                }
-            }
+        if max_front_elems >= (L21_INIT_TAG as usize) {
+            return Err(Error::NumericalInstability {
+                detail: "supernode diagonal block exceeded L21_INIT_TAG".to_owned(),
+            });
         }
-
-        // 4. Per-supernode exact-CSC extraction descriptors (`sn_extract_ptr[s]..sn_extract_ptr[s+1]`)
-        //    so each supernode extracts directly from L1/L2-hot `front_buf` into `l_values`.
+        let mut sn_init_off = filled_vec(lower_nnz, 0_u32)?;
         let mut sn_extract_ptr = filled_vec(n_super + 1, 0_u32)?;
         let mut extract_runs = Vec::new();
         reserve_len(&mut extract_runs, n_fund + n / MAX_SUPER_COLS + 1)?;
         let mut extract_rel_rows: Vec<u32> = Vec::new();
 
-        for f in 0..n_fund {
-            let f0_orig = fund_bounds_usize[f];
-            let f1_orig = fund_bounds_usize[f + 1];
-            let w_f_orig = f1_orig - f0_orig;
-            let col_len_f0 = l_col_ptr[f0_orig + 1] - l_col_ptr[f0_orig];
-            let m_f_orig = col_len_f0 - w_f_orig;
+        let mut f_idx = 0_usize;
+        let mut seg_start = fund_bounds_usize[0];
+        for s in 0..n_super {
+            let s0 = sn_col_ptr[s];
+            let s1 = sn_col_ptr[s + 1];
+            let n_s = s1 - s0;
+            let r_s = sn_off_rows(row_starts, l_col_ptr, l_row_idx, s1);
+            let m_s = r_s.len();
 
-            let mut seg_start = f0_orig;
-            while seg_start < f1_orig {
-                let s = col_to_sn[seg_start] as usize;
-                let s0 = sn_col_ptr[s];
-                let s1 = sn_col_ptr[s + 1];
+            for (idx, &r) in r_s.iter().enumerate() {
+                row_map_scratch[r] = idx;
+            }
+            for lo in s0..s1 {
+                let loc_c = lo - s0;
+                for pos in c_col_ptr[lo]..c_col_ptr[lo + 1] {
+                    let hi = c_row_idx[pos];
+                    sn_init_off[pos] = if hi < s1 {
+                        (loc_c * n_s + (hi - s0)) as u32
+                    } else {
+                        ((loc_c * m_s + row_map_scratch[hi]) as u32) | L21_INIT_TAG
+                    };
+                }
+            }
+
+            while f_idx < n_fund && seg_start < s1 {
+                let f0_orig = fund_bounds_usize[f_idx];
+                let f1_orig = fund_bounds_usize[f_idx + 1];
                 let seg_end = f1_orig.min(s1);
-                let n_s = s1 - s0;
                 let tail_contiguous = seg_end == s1;
+                let w_f_orig = f1_orig - f0_orig;
+                let col_len_f0 = l_col_ptr[f0_orig + 1] - l_col_ptr[f0_orig];
+                let m_f_orig = col_len_f0 - w_f_orig;
                 let rel_offset = u32::try_from(extract_rel_rows.len()).map_err(|_| {
                     Error::NumericalInstability {
                         detail: "extract_rel_rows offset exceeded u32::MAX".to_owned(),
                     }
                 })?;
+                let mut in_diag_len = 0_u32;
 
                 if !tail_contiguous && m_f_orig > 0 {
                     let target_len = extract_rel_rows.len() + m_f_orig;
                     reserve_len(&mut extract_rel_rows, target_len)?;
                     let f_off_rows = &l_row_idx
                         [row_starts[f0_orig] + w_f_orig..row_starts[f0_orig] + col_len_f0];
-                    let s_off_rows = sn_off_rows(row_starts, l_col_ptr, l_row_idx, s1);
-                    let mut s_cursor = 0_usize;
                     for &r in f_off_rows {
                         let local_r = if r < s1 {
+                            in_diag_len += 1;
                             r - s0
                         } else {
-                            while s_cursor < s_off_rows.len() && s_off_rows[s_cursor] < r {
-                                s_cursor += 1;
-                            }
-                            if s_off_rows.get(s_cursor) != Some(&r) {
+                            let idx = row_map_scratch[r];
+                            if r_s.get(idx) != Some(&r) {
                                 return Err(Error::NumericalInstability {
                                     detail: format!(
                                         "missing exact off-diagonal row {r} in relaxed supernode {s}"
                                     ),
                                 });
                             }
-                            let pos = n_s + s_cursor;
-                            s_cursor += 1;
-                            pos
+                            idx
                         };
                         extract_rel_rows.push(local_r as u32);
                     }
@@ -463,20 +494,21 @@ impl SupernodalSymbolic {
                     f_start: seg_start as u32,
                     f_end: seg_end as u32,
                     rel_offset,
+                    in_diag_len,
                     rel_len: if tail_contiguous { 0 } else { m_f_orig as u32 },
                     tail_contiguous,
                 });
-                sn_extract_ptr[s + 1] =
-                    u32::try_from(extract_runs.len()).map_err(|_| Error::NumericalInstability {
-                        detail: "extract_runs length exceeded u32::MAX".to_owned(),
-                    })?;
-                seg_start = seg_end;
+                if seg_end == f1_orig {
+                    f_idx += 1;
+                    seg_start = fund_bounds_usize[f_idx];
+                } else {
+                    seg_start = seg_end;
+                }
             }
-        }
-        for s in 0..n_super {
-            if sn_extract_ptr[s + 1] < sn_extract_ptr[s] {
-                sn_extract_ptr[s + 1] = sn_extract_ptr[s];
-            }
+            sn_extract_ptr[s + 1] =
+                u32::try_from(extract_runs.len()).map_err(|_| Error::NumericalInstability {
+                    detail: "extract_runs length exceeded u32::MAX".to_owned(),
+                })?;
         }
 
         // 5. Tight monotonic BLAS-3 scratch byte budgets for numeric factorization & multi-RHS solve.
@@ -485,12 +517,15 @@ impl SupernodalSymbolic {
         let ws_desc_gemm = gemm_workspace_bytes(max_desc_m, max_p1, max_desc_n, Par::Seq)?;
         let ws_pan_gemmt = gemmt_workspace_bytes(max_front_width, max_front_width, Par::Seq)?;
         let ws_pan_syrk = syrk_lower_workspace_bytes(max_front_width, max_front_width, Par::Seq)?;
+        let ws_diag_gemm =
+            gemm_workspace_bytes(max_front_width, max_front_width, max_front_width, Par::Seq)?;
         let ws_pan_gemm =
             gemm_workspace_bytes(max_off_rows, max_front_width, max_front_width, Par::Seq)?;
         let blas_factor_ws_bytes = ws_desc_gemmt
             .max(ws_desc_gemm)
             .max(ws_pan_gemmt)
             .max(ws_pan_syrk)
+            .max(ws_diag_gemm)
             .max(ws_pan_gemm);
 
         Ok(Self {
@@ -531,6 +566,322 @@ pub(crate) struct SymbolicInner {
     pub(crate) c_row_idx: Vec<usize>,
     pub(crate) c_map: Vec<usize>,
     pub(crate) supernodal: Option<SupernodalSymbolic>,
+}
+
+/// Look up an already-extracted exact CSC factor entry $L_{i, j}$ (`i >= j, j < s0`) from
+/// `l_values` on the cold `PivotProbe::verify` certification path.
+#[cold]
+pub(crate) fn lookup_exact_l_entry(
+    sym: &SymbolicInner,
+    l_values: &[f64],
+    i: usize,
+    j: usize,
+) -> f64 {
+    if i < j {
+        return 0.0;
+    }
+    let col_len = sym.l_col_ptr[j + 1] - sym.l_col_ptr[j];
+    let r_start = sym.row_starts[j];
+    let rows = &sym.l_row_idx[r_start..r_start + col_len];
+    let Ok(off) = rows.binary_search(&i) else {
+        return 0.0;
+    };
+    l_values[sym.l_col_ptr[j] + off]
+}
+
+/// Certify strict diagonal dominance of the scaled symmetric matrix $C = P D A D P^\top$ from its
+/// lower-triangle entries in $O(n + \operatorname{nnz}(A))$ time using `radii` scratch.
+#[inline]
+pub(crate) fn certify_scaled_diag_dominant(
+    n: usize,
+    c_col_ptr: &[usize],
+    c_row_idx: &[usize],
+    c_values: &[f64],
+    orig_diag: &[f64],
+    radii: &mut [f64],
+) -> bool {
+    if n > (1 << 20) {
+        return false;
+    }
+    let min_diag = scale_by_pow2_exp(1.0, -128);
+    let max_val = scale_by_pow2_exp(1.0, 128);
+    let min_off = scale_by_pow2_exp(1.0, -256);
+
+    for &d in &orig_diag[..n] {
+        if !(min_diag..=max_val).contains(&d) {
+            return false;
+        }
+    }
+    radii[..n].fill(0.0);
+    for col in 0..n {
+        for pos in c_col_ptr[col]..c_col_ptr[col + 1] {
+            let row = c_row_idx[pos];
+            if row != col {
+                let v = c_values[pos].abs();
+                if v != 0.0 && !(min_off..=max_val).contains(&v) {
+                    return false;
+                }
+                radii[col] += v;
+                radii[row] += v;
+            }
+        }
+    }
+    let margin = 1.0 - (1.0 / 65_536.0);
+    for k in 0..n {
+        let bound = orig_diag[k] * margin;
+        if !radii[k].is_finite() || radii[k] > bound {
+            return false;
+        }
+    }
+    true
+}
+
+/// Construct a concrete witness vector $v \in \mathbb{R}^{k+1}$ ($v_k = 1$) via backward
+/// substitution $\tilde{L}_{0..k, 0..k}^\top v_{0..k} = -\tilde{L}_{k, 0..k}^\top$ and certify
+/// $v^\top C_{0..=k, 0..=k} v < 0$ directly on the original scaled matrix $C$ with a rigorous
+/// Higham §3.1 floating-point rounding bound when a large (`> MAX_ORDER`) connected component
+/// exceeds the CRT minor budget.
+#[cold]
+fn certify_indefinite_witness(
+    sym: &SymbolicInner,
+    l_values_before: &[f64],
+    l11: &[f64],
+    s0: usize,
+    n_s: usize,
+    k: usize,
+    c_values: &[f64],
+) -> bool {
+    let Ok(mut v) = filled_vec(k + 1, 0.0_f64) else {
+        return false;
+    };
+    v[k] = 1.0;
+
+    let col_k = k - s0;
+    for c in (0..col_k).rev() {
+        let j = s0 + c;
+        let col_slice = &l11[c * n_s..(c + 1) * n_s];
+        let l_jj = col_slice[c];
+        if !l_jj.is_finite() || l_jj <= 0.0 {
+            return false;
+        }
+        let mut sum = 0.0_f64;
+        for r in (c + 1)..=col_k {
+            sum = col_slice[r].mul_add(v[s0 + r], sum);
+        }
+        if !sum.is_finite() {
+            return false;
+        }
+        v[j] = -sum / l_jj;
+        if !v[j].is_finite() {
+            return false;
+        }
+    }
+
+    for j in (0..s0).rev() {
+        let start = sym.l_col_ptr[j];
+        let col_len = sym.l_col_ptr[j + 1] - start;
+        let vals = &l_values_before[start..start + col_len];
+        let rows = &sym.l_row_idx[sym.row_starts[j]..sym.row_starts[j] + col_len];
+        let l_jj = vals[0];
+        if !l_jj.is_finite() || l_jj <= 0.0 {
+            return false;
+        }
+        let mut sum = 0.0_f64;
+        for (&r, &l_rj) in rows[1..].iter().zip(&vals[1..]) {
+            if r > k {
+                break;
+            }
+            sum = l_rj.mul_add(v[r], sum);
+        }
+        if !sum.is_finite() {
+            return false;
+        }
+        v[j] = -sum / l_jj;
+        if !v[j].is_finite() {
+            return false;
+        }
+    }
+
+    let mut sum_q = 0.0_f64;
+    let mut comp_q = 0.0_f64;
+    let mut abs_sum = 0.0_f64;
+    let mut terms = 0_usize;
+    for lo in 0..=k {
+        let v_lo = v[lo];
+        if v_lo == 0.0 {
+            continue;
+        }
+        for pos in sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1] {
+            let hi = sym.c_row_idx[pos];
+            if hi > k {
+                continue;
+            }
+            let v_hi = v[hi];
+            if v_hi == 0.0 {
+                continue;
+            }
+            let coeff = if hi == lo {
+                c_values[pos]
+            } else {
+                2.0 * c_values[pos]
+            };
+            let term = coeff * (v_lo * v_hi);
+            neumaier_add(&mut sum_q, &mut comp_q, term);
+            abs_sum += term.abs();
+            terms += 1;
+        }
+    }
+    let q = sum_q + comp_q;
+    let err_bound = (terms.saturating_add(4) as f64) * f64::EPSILON * abs_sum;
+    q.is_finite() && err_bound.is_finite() && q < -err_bound
+}
+
+/// Cold certification handler when a supernodal pivot triggers `PivotProbe::suspect()`.
+#[cold]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold minor-certification helper inspects original CSC and partial supernodal buffers"
+)]
+pub(crate) fn verify_suspect_supernode_pivot(
+    sym: &SymbolicInner,
+    l_values_before: &[f64],
+    l11: &[f64],
+    l21: &[f64],
+    s0: usize,
+    s1: usize,
+    n_s: usize,
+    m_s: usize,
+    r_s_slice: &[usize],
+    k: usize,
+    d: f64,
+    diag_k: f64,
+    l_kk: f64,
+    check_pivot: f64,
+    scaled: bool,
+    scale_exps: &[i32],
+    c_values: &[f64],
+    base_probe: PivotProbe,
+    state: &mut PivotProbe,
+) -> Result<Option<CertifiedColumn>> {
+    let get = |i: usize, j: usize| {
+        let (hi, lo) = (i.max(j), i.min(j));
+        (sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1])
+            .find(|&pos| sym.c_row_idx[pos] == hi)
+            .map_or(0.0, |pos| c_values[pos])
+    };
+    let factor_lookup = |ri: usize, cj: usize| -> f64 {
+        if cj < s0 {
+            lookup_exact_l_entry(sym, l_values_before, ri, cj)
+        } else {
+            let loc_c = cj - s0;
+            if ri < s1 {
+                l11[loc_c * n_s + (ri - s0)]
+            } else {
+                let Ok(off) = r_s_slice.binary_search(&ri) else {
+                    return 0.0;
+                };
+                l21[loc_c * m_s + off]
+            }
+        }
+    };
+    let unscale_neg_pivot = || {
+        let exp_orig = if scaled {
+            scale_exps.get(sym.perm[k]).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let unscaled = scale_by_pow2_exp(d, -2 * exp_orig);
+        if unscaled.is_finite() && unscaled <= 0.0 {
+            unscaled
+        } else {
+            d.min(0.0)
+        }
+    };
+    let cert = state.verify(k, l_kk, get, factor_lookup).map_err(|err| {
+        if (d < 0.0 && matches!(err, Error::NotPositiveDefinite { .. }))
+            || (d <= 0.0
+                && matches!(err, Error::NumericalInstability { .. })
+                && certify_indefinite_witness(sym, l_values_before, l11, s0, n_s, k, c_values))
+        {
+            Error::NotPositiveDefinite {
+                pivot_index: k,
+                pivot_value: unscale_neg_pivot(),
+            }
+        } else {
+            err
+        }
+    })?;
+    if cert.is_none() && d > 0.0 && check_pivot == 0.0 {
+        *state = base_probe;
+        state.finish(diag_k, l_kk);
+    }
+    Ok(cert)
+}
+
+/// Extract exact structural Cholesky entries of supernode `s` directly from L1/L2-hot `l11` and
+/// `l21` into `l_values` with branch-free inner loops.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "exact-CSC extraction borrows split L11/L21 slices and precomputed run descriptors"
+)]
+#[inline(always)]
+pub(crate) fn extract_supernode_to_exact_csc(
+    sym: &SymbolicInner,
+    runs: &[ExtractRun],
+    extract_rel_rows: &[u32],
+    s0: usize,
+    n_s: usize,
+    m_s: usize,
+    l11: &[f64],
+    l21: &[f64],
+    l_values: &mut [f64],
+) {
+    for run in runs {
+        let f0 = run.f_start as usize;
+        let f1 = run.f_end as usize;
+        if run.tail_contiguous {
+            for (off, &dst_start) in sym.l_col_ptr[f0..f1].iter().enumerate() {
+                let loc_c = (f0 - s0) + off;
+                let diag_len = n_s - loc_c;
+                l_values[dst_start..dst_start + diag_len]
+                    .copy_from_slice(&l11[loc_c * n_s + loc_c..(loc_c + 1) * n_s]);
+                if m_s > 0 {
+                    l_values[dst_start + diag_len..dst_start + diag_len + m_s]
+                        .copy_from_slice(&l21[loc_c * m_s..(loc_c + 1) * m_s]);
+                }
+            }
+        } else {
+            let rel_off = run.rel_offset as usize;
+            let in_diag = run.in_diag_len as usize;
+            let rel_len = run.rel_len as usize;
+            let rel_in_11 = &extract_rel_rows[rel_off..rel_off + in_diag];
+            let rel_in_21 = &extract_rel_rows[rel_off + in_diag..rel_off + rel_len];
+            for j in f0..f1 {
+                let loc_c = j - s0;
+                let l11_col = &l11[loc_c * n_s..(loc_c + 1) * n_s];
+                let dst_start = sym.l_col_ptr[j];
+                let diag_band = f1 - j;
+                l_values[dst_start..dst_start + diag_band]
+                    .copy_from_slice(&l11_col[loc_c..loc_c + diag_band]);
+                let mid = dst_start + diag_band + in_diag;
+                for (dst, &r_loc) in l_values[dst_start + diag_band..mid]
+                    .iter_mut()
+                    .zip(rel_in_11)
+                {
+                    *dst = l11_col[r_loc as usize];
+                }
+                if !rel_in_21.is_empty() {
+                    let l21_col = &l21[loc_c * m_s..(loc_c + 1) * m_s];
+                    for (dst, &r_off) in l_values[mid..sym.l_col_ptr[j + 1]]
+                        .iter_mut()
+                        .zip(rel_in_21)
+                    {
+                        *dst = l21_col[r_off as usize];
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Reusable symbolic analysis for sparse Cholesky factorization ($P D A D P^\top = L L^\top$).
@@ -792,27 +1143,36 @@ impl SymbolicSparseCholesky {
                     l_row_idx[r_base + k] = f0 + k;
                 }
                 let mut cursor = r_base + w_f;
-                for lo in f0..f1 {
-                    for &hi in &c_row_idx[c_col_ptr[lo]..c_col_ptr[lo + 1]] {
-                        if hi >= f1 && scratch_n[hi] != tag {
-                            scratch_n[hi] = tag;
-                            l_row_idx[cursor] = hi;
-                            cursor += 1;
-                        }
-                    }
-                }
                 let mut ch = child_head[f];
+                // Seed from the first child's already-sorted suffix (>= f1) first so single-child
+                // and absorbed-clique supernodes remain sorted without triggering pdqsort!
+                if ch != u32::MAX {
+                    let c = ch as usize;
+                    let c0 = fund_bounds[c];
+                    let w_c = fund_bounds[c + 1] - c0;
+                    let c_end = row_starts[c0] + (l_col_ptr[c0 + 1] - l_col_ptr[c0]);
+                    let c_off = &l_row_idx[row_starts[c0] + w_c..c_end];
+                    let start_ge = row_starts[c0] + w_c + c_off.partition_point(|&r| r < f1);
+                    let copy_len = c_end - start_ge;
+                    if copy_len > 0 {
+                        l_row_idx.copy_within(start_ge..c_end, cursor);
+                        for &r in &l_row_idx[cursor..cursor + copy_len] {
+                            scratch_n[r] = tag;
+                        }
+                        cursor += copy_len;
+                    }
+                    ch = child_next[c];
+                }
                 while ch != u32::MAX {
                     let c = ch as usize;
                     let c0 = fund_bounds[c];
-                    let c1 = fund_bounds[c + 1];
-                    let w_c = c1 - c0;
-                    let col_len_c0 = l_col_ptr[c0 + 1] - l_col_ptr[c0];
+                    let w_c = fund_bounds[c + 1] - c0;
+                    let c_end = row_starts[c0] + (l_col_ptr[c0 + 1] - l_col_ptr[c0]);
                     let start_ge = {
-                        let c_off = &l_row_idx[row_starts[c0] + w_c..row_starts[c0] + col_len_c0];
-                        c_off.partition_point(|&r| r < f1)
+                        let c_off = &l_row_idx[row_starts[c0] + w_c..c_end];
+                        row_starts[c0] + w_c + c_off.partition_point(|&r| r < f1)
                     };
-                    for pos in (row_starts[c0] + w_c + start_ge)..(row_starts[c0] + col_len_c0) {
+                    for pos in start_ge..c_end {
                         let r = l_row_idx[pos];
                         if scratch_n[r] != tag {
                             scratch_n[r] = tag;
@@ -821,6 +1181,15 @@ impl SymbolicSparseCholesky {
                         }
                     }
                     ch = child_next[c];
+                }
+                for lo in f0..f1 {
+                    for &hi in &c_row_idx[c_col_ptr[lo]..c_col_ptr[lo + 1]] {
+                        if hi >= f1 && scratch_n[hi] != tag {
+                            scratch_n[hi] = tag;
+                            l_row_idx[cursor] = hi;
+                            cursor += 1;
+                        }
+                    }
                 }
                 if cursor != r_base + col_len_f0 {
                     return Err(Error::NumericalInstability {

@@ -1,109 +1,442 @@
-//! Left-looking dense frontal BLAS-3 numeric factorization, recursive diagonally-dominant
-//! trapezoidal Cholesky, `PivotProbe` / CRT minor certification, and exact-CSC extraction for
-//! relaxed supernodal [`super::SparseCholesky`].
+//! Left-looking dense frontal BLAS-3 numeric factorization with split L1/L2-resident `L_11`
+//! diagonal blocks and zero-copy in-place `L_21` multifrontal panels, recursive diagonally-dominant
+//! Cholesky, `PivotProbe` / CRT minor certification, and exact-CSC extraction for relaxed
+//! supernodal [`super::SparseCholesky`].
 
 use linearspan_blas::blas3::{
     gemm_into_with_frame, gemmt_lower_into_with_frame, syrk_lower_into_with_frame,
     trsm_lower_t_right_in_place,
 };
-use linearspan_core::minor::{CertifiedColumn, PivotProbe};
-use linearspan_core::norm::scale_by_pow2_exp;
+use linearspan_core::minor::PivotProbe;
 use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use crate::neumaier_add;
 
 use super::symbolic::{
-    CONTRIB_STRIP_NB, ExtractRun, SupernodalSymbolic, SymbolicInner, sn_off_rows,
+    CONTRIB_STRIP_NB, L21_INIT_TAG, MAX_STACK_RUNS, SupernodalSymbolic, SymbolicInner,
+    certify_scaled_diag_dominant, encode_row_runs, extract_supernode_to_exact_csc, sn_off_rows,
+    verify_suspect_supernode_pivot,
 };
 
-/// Leaf threshold for recursive trapezoidal Cholesky on strictly diagonally dominant wide
-/// supernodes (`32 <= 64`, so leaf `trsm_lower_t_right_in_place` uses 0 workspace bytes).
-const DOM_LEAF_NB: usize = 32;
-
-/// Panel block width inside general (non-diagonally-dominant) wide supernodes (`48 <= 64`).
+/// Panel block width inside supernodes (`48 <= 64`, `2 * lcm(MR=8, NR=6)`).
 const SUPER_NB: usize = 48;
 
-/// Minimum FMA work `p * p_1 * n_d` before dispatching a `n_d >= 5` frontal Schur update to BLAS-3.
-const BLAS3_UPDATE_MIN_FMAS: usize = 512;
+/// Minimum FMA work `p * p_1 * n_d` before dispatching a contiguous-column `n_d >= 5` update to BLAS-3.
+const BLAS3_CONTIG_MIN_FMAS: usize = 1024;
 
-/// Scatter-subtract `contrib_slice` (`p × p1` column-major) into `l_s` (`h_s`-strided columns at
-/// strictly increasing local column indices `rel_rows[0..p1]`), unrolling 4 disjoint target columns
-/// at a time via `split_at_mut` so `rel_rows` is loaded once per 4 columns in `#![forbid(unsafe_code)]`.
-#[inline]
-fn scatter_subtract_contrib(
-    l_s: &mut [f64],
-    h_s: usize,
-    rel_rows: &[u32],
-    p1: usize,
-    p: usize,
-    contrib_slice: &[f64],
+/// Minimum FMA work `p * p_1 * n_d` before dispatching a non-contiguous `n_d >= 5` update to
+/// BLAS-3 + `contrib_buf` scatter rather than direct L1-resident 4-column FMA updates.
+const BLAS3_NONCONTIG_MIN_FMAS: usize = 2560;
+
+#[inline(always)]
+fn subtract_runs_in_col(dst_col: &mut [f64], src_col: &[f64], runs: &[(u32, u32)]) {
+    let mut src_off = 0_usize;
+    for &(r0_u32, rlen_u32) in runs {
+        let (r0, rlen) = (r0_u32 as usize, rlen_u32 as usize);
+        for (d, &s) in dst_col[r0..r0 + rlen]
+            .iter_mut()
+            .zip(&src_col[src_off..src_off + rlen])
+        {
+            *d -= s;
+        }
+        src_off += rlen;
+    }
+}
+
+/// Borrow disjoint descendant `d` (`&[f64]`) and ancestor `s` (`&mut [f64]`) slices simultaneously
+/// from `l21_buf` in `#![forbid(unsafe_code)]`.
+#[inline(always)]
+fn borrow_l21_pair_mut(
+    l21_buf: &mut [f64],
+    d_off: usize,
+    d_len: usize,
+    s_off: usize,
+    s_len: usize,
+) -> Result<(&[f64], &mut [f64])> {
+    if s_len == 0 {
+        return Ok((&l21_buf[d_off..d_off + d_len], &mut []));
+    }
+    if d_off + d_len <= s_off {
+        let (left, right) = l21_buf.split_at_mut(s_off);
+        Ok((&left[d_off..d_off + d_len], &mut right[..s_len]))
+    } else if s_off + s_len <= d_off {
+        let (left, right) = l21_buf.split_at_mut(d_off);
+        Ok((&right[..d_len], &mut left[s_off..s_off + s_len]))
+    } else {
+        Err(Error::NumericalInstability {
+            detail: "overlapping supernodal L21 intervals".to_owned(),
+        })
+    }
+}
+
+/// Scatter-subtract `W` contiguous `m_s`-strided columns from `contrib` into `dst_cols` at `bot_rel`.
+#[inline(always)]
+fn scatter_contig_chunk<const W: usize>(
+    dst_cols: &mut [f64],
+    m_s: usize,
+    bot_rel: &[u32],
+    p2: usize,
+    contrib: &[f64],
 ) {
     let mut cj = 0_usize;
-    while cj + 4 <= p1 {
-        let c0 = rel_rows[cj] as usize;
-        let c1 = rel_rows[cj + 1] as usize;
-        let c2 = rel_rows[cj + 2] as usize;
-        let c3 = rel_rows[cj + 3] as usize;
-
-        let (part0, rest1) = l_s.split_at_mut(c1 * h_s);
-        let (part1, rest2) = rest1.split_at_mut((c2 - c1) * h_s);
-        let (part2, rest3) = rest2.split_at_mut((c3 - c2) * h_s);
-
-        let d0 = &mut part0[c0 * h_s..(c0 + 1) * h_s];
-        let d1 = &mut part1[..h_s];
-        let d2 = &mut part2[..h_s];
-        let d3 = &mut rest3[..h_s];
-
-        let s0 = &contrib_slice[cj * p..(cj + 1) * p];
-        let s1 = &contrib_slice[(cj + 1) * p..(cj + 2) * p];
-        let s2 = &contrib_slice[(cj + 2) * p..(cj + 3) * p];
-        let s3 = &contrib_slice[(cj + 3) * p..(cj + 4) * p];
-
-        // Triangular top 4 rows `cj .. cj + 4`:
-        d0[rel_rows[cj] as usize] -= s0[cj];
-        let r1 = rel_rows[cj + 1] as usize;
-        d0[r1] -= s0[cj + 1];
-        d1[r1] -= s1[cj + 1];
-        let r2 = rel_rows[cj + 2] as usize;
-        d0[r2] -= s0[cj + 2];
-        d1[r2] -= s1[cj + 2];
-        d2[r2] -= s2[cj + 2];
-        let r3 = rel_rows[cj + 3] as usize;
-        d0[r3] -= s0[cj + 3];
-        d1[r3] -= s1[cj + 3];
-        d2[r3] -= s2[cj + 3];
-        d3[r3] -= s3[cj + 3];
-
-        // Shared rectangular body `cj + 4 .. p`: one `rel_rows[i]` load updates all 4 columns!
-        for i in (cj + 4)..p {
-            let r_loc = rel_rows[i] as usize;
-            d0[r_loc] -= s0[i];
-            d1[r_loc] -= s1[i];
-            d2[r_loc] -= s2[i];
-            d3[r_loc] -= s3[i];
+    for blk in dst_cols.chunks_exact_mut(W * m_s) {
+        let srcs: [&[f64]; W] = std::array::from_fn(|k| &contrib[(cj + k) * p2..(cj + k + 1) * p2]);
+        for (i, &r_u32) in bot_rel[..p2].iter().enumerate() {
+            let r = r_u32 as usize;
+            for (k, &s) in srcs.iter().enumerate() {
+                blk[k * m_s + r] -= s[i];
+            }
         }
-        cj += 4;
+        cj += W;
+    }
+}
+
+/// Scatter-subtract `contrib` (`p2 × cb` column-major, `p2 = bot_rel.len()`) into `dst_window`
+/// (`cb` contiguous `m_s`-strided columns of `l21`) at local row indices `bot_rel`.
+#[inline(always)]
+fn scatter_subtract_contig_cols(
+    dst_window: &mut [f64],
+    m_s: usize,
+    bot_rel: &[u32],
+    runs_opt: Option<&[(u32, u32)]>,
+    contrib: &[f64],
+) {
+    let p2 = bot_rel.len();
+    let cb = dst_window.len() / m_s;
+    if let Some(runs) = runs_opt {
+        for (cj, col_dst) in dst_window.chunks_exact_mut(m_s).enumerate() {
+            subtract_runs_in_col(col_dst, &contrib[cj * p2..(cj + 1) * p2], runs);
+        }
+        return;
+    }
+    let n4 = (cb / 4) * 4;
+    if n4 > 0 {
+        scatter_contig_chunk::<4>(
+            &mut dst_window[..n4 * m_s],
+            m_s,
+            bot_rel,
+            p2,
+            &contrib[..n4 * p2],
+        );
+    }
+    if n4 < cb {
+        scatter_contig_chunk::<1>(
+            &mut dst_window[n4 * m_s..],
+            m_s,
+            bot_rel,
+            p2,
+            &contrib[n4 * p2..],
+        );
+    }
+}
+
+/// Update `L_21[bot_rel, c0 .. c0 + p1] -= u2 * u1^T` for contiguous target columns `c0 .. c0 + p1`,
+/// executing direct in-place `gemm_into_with_frame` when `bot_rel` decomposes into `<= 4` runs and
+/// AVX2 slice-vectorized run subtraction across `CONTRIB_STRIP_NB` strips otherwise.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal L21 assembly helper borrows disjoint matrix views and workspace scratch"
+)]
+#[inline(always)]
+fn update_l21_contig_cols(
+    u2: MatRef<'_, f64>,
+    u1: MatRef<'_, f64>,
+    l21: &mut [f64],
+    m_s: usize,
+    n_s: usize,
+    c0: usize,
+    p1: usize,
+    bot_rel: &[u32],
+    bot_contig_r0: Option<usize>,
+    contrib_buf: &mut [f64],
+    mut blas_frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let p2 = u2.nrows();
+    if p2 == 0 {
+        return Ok(());
+    }
+    if let Some(r0) = bot_contig_r0 {
+        let l21_mat = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
+        return gemm_into_with_frame(
+            1.0,
+            l21_mat.submatrix_mut(r0, c0, p2, p1)?,
+            -1.0,
+            u2,
+            u1.transpose(),
+            Par::Seq,
+            blas_frame,
+        );
     }
 
-    while cj < p1 {
-        let c_loc = rel_rows[cj] as usize;
-        let dst_col = &mut l_s[c_loc * h_s..(c_loc + 1) * h_s];
-        let src_col = &contrib_slice[cj * p..(cj + 1) * p];
-        for (&r_loc, &val) in rel_rows[cj..p].iter().zip(&src_col[cj..p]) {
-            dst_col[r_loc as usize] -= val;
+    let mut run_buf = [(0_u32, 0_u32); MAX_STACK_RUNS];
+    let runs_count = encode_row_runs(&bot_rel[..p2], &mut run_buf);
+    if let Some(nr) = runs_count.filter(|&nr| nr <= 4 && p1 >= 12 && p2 >= 8 * nr) {
+        let mut src_off = 0_usize;
+        for &(r0_u32, rlen_u32) in &run_buf[..nr] {
+            let (r0, rlen) = (r0_u32 as usize, rlen_u32 as usize);
+            let l21_mat = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
+            gemm_into_with_frame(
+                1.0,
+                l21_mat.submatrix_mut(r0, c0, rlen, p1)?,
+                -1.0,
+                u2.subrows(src_off, rlen)?,
+                u1.transpose(),
+                Par::Seq,
+                blas_frame.reborrow(),
+            )?;
+            src_off += rlen;
         }
-        cj += 1;
+        return Ok(());
+    }
+    let runs_slice = runs_count.map(|nr| &run_buf[..nr]);
+
+    let mut c_off = 0_usize;
+    while c_off < p1 {
+        let cb = (p1 - c_off).min(CONTRIB_STRIP_NB);
+        let u1_strip = u1.subrows(c_off, cb)?;
+        let contrib_slice = &mut contrib_buf[..p2 * cb];
+        {
+            let c21_tmp = MatMut::from_col_major_slice_mut(contrib_slice, p2, cb)?;
+            gemm_into_with_frame(
+                0.0,
+                c21_tmp,
+                1.0,
+                u2,
+                u1_strip.transpose(),
+                Par::Seq,
+                blas_frame.reborrow(),
+            )?;
+        }
+        let col_start = c0 + c_off;
+        scatter_subtract_contig_cols(
+            &mut l21[col_start * m_s..(col_start + cb) * m_s],
+            m_s,
+            &bot_rel[..p2],
+            runs_slice,
+            contrib_slice,
+        );
+        c_off += cb;
+    }
+    Ok(())
+}
+
+/// Scatter-subtract `contrib_slice` (`p_rem × cb` column-major, `p_rem = top_rem + p2`) into split
+/// `(l11, l21)` at strictly increasing column/row indices `rel_top[0..top_rem]` (`< n_s`) and
+/// `rel_bot[0..p2]` (`< m_s`), unrolling 4 disjoint columns at a time.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "split L11/L21 4-column scatter helper keeps slice bounds and strides in registers"
+)]
+#[inline(always)]
+fn scatter_subtract_split(
+    l11: &mut [f64],
+    n_s: usize,
+    l21: &mut [f64],
+    m_s: usize,
+    rel_top: &[u32],
+    rel_bot: &[u32],
+    cb: usize,
+    contrib_slice: &[f64],
+) {
+    let top_rem = rel_top.len();
+    let p2 = rel_bot.len();
+    let p_rem = top_rem + p2;
+    let mut bot_run_buf = [(0_u32, 0_u32); MAX_STACK_RUNS];
+    let bot_runs = if p2 > 0 {
+        encode_row_runs(rel_bot, &mut bot_run_buf)
+    } else {
+        None
+    };
+
+    if let Some(nr) = bot_runs {
+        for (cj, &c_u32) in rel_top[..cb].iter().enumerate() {
+            let c_loc = c_u32 as usize;
+            let src_col = &contrib_slice[cj * p_rem..(cj + 1) * p_rem];
+            let dst11 = &mut l11[c_loc * n_s..(c_loc + 1) * n_s];
+            for (&r_loc, &val) in rel_top[cj..top_rem].iter().zip(&src_col[cj..top_rem]) {
+                dst11[r_loc as usize] -= val;
+            }
+            subtract_runs_in_col(
+                &mut l21[c_loc * m_s..(c_loc + 1) * m_s],
+                &src_col[top_rem..p_rem],
+                &bot_run_buf[..nr],
+            );
+        }
+        return;
+    }
+
+    for (cj, &c_u32) in rel_top[..cb].iter().enumerate() {
+        let c_loc = c_u32 as usize;
+        let src_col = &contrib_slice[cj * p_rem..(cj + 1) * p_rem];
+        let dst11 = &mut l11[c_loc * n_s..(c_loc + 1) * n_s];
+        for (&r_loc, &val) in rel_top[cj..top_rem].iter().zip(&src_col[cj..top_rem]) {
+            dst11[r_loc as usize] -= val;
+        }
+        if p2 > 0 {
+            let dst21 = &mut l21[c_loc * m_s..(c_loc + 1) * m_s];
+            for (&r_loc, &val) in rel_bot.iter().zip(&src_col[top_rem..p_rem]) {
+                dst21[r_loc as usize] -= val;
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "const-generic K-column FMA kernel keeps split L11/L21 slices and offsets unboxed"
+)]
+#[inline(always)]
+fn small_desc_chunk<const K: usize>(
+    u_cols: [&[f64]; K],
+    p1: usize,
+    p2: usize,
+    l11: &mut [f64],
+    n_s: usize,
+    l21: &mut [f64],
+    m_s: usize,
+    contig_c0: Option<usize>,
+    bot_contig_r0: Option<usize>,
+    rel_top: &[u32],
+    rel_bot: &[u32],
+) {
+    for cj in 0..p1 {
+        let uj: [f64; K] = std::array::from_fn(|k| u_cols[k][cj]);
+        if K <= 2 && uj.iter().all(|&v| v == 0.0) {
+            continue;
+        }
+        let c_loc = contig_c0.map_or_else(|| rel_top[cj] as usize, |c0| c0 + cj);
+
+        if contig_c0.is_some() {
+            let dst11 = &mut l11[c_loc * n_s + c_loc..c_loc * n_s + c_loc + (p1 - cj)];
+            for (off, slot) in dst11.iter_mut().enumerate() {
+                let i = cj + off;
+                let mut acc = *slot;
+                for k in 0..K {
+                    acc = (-u_cols[k][i]).mul_add(uj[k], acc);
+                }
+                *slot = acc;
+            }
+        } else {
+            let dst11 = &mut l11[c_loc * n_s..(c_loc + 1) * n_s];
+            for i in cj..p1 {
+                let slot = &mut dst11[rel_top[i] as usize];
+                let mut acc = *slot;
+                for k in 0..K {
+                    acc = (-u_cols[k][i]).mul_add(uj[k], acc);
+                }
+                *slot = acc;
+            }
+        }
+
+        if p2 > 0 {
+            if let Some(r0) = bot_contig_r0 {
+                let dst21 = &mut l21[c_loc * m_s + r0..c_loc * m_s + r0 + p2];
+                for (off, slot) in dst21.iter_mut().enumerate() {
+                    let i = p1 + off;
+                    let mut acc = *slot;
+                    for k in 0..K {
+                        acc = (-u_cols[k][i]).mul_add(uj[k], acc);
+                    }
+                    *slot = acc;
+                }
+            } else {
+                let dst21 = &mut l21[c_loc * m_s..(c_loc + 1) * m_s];
+                for (off, &r_u32) in rel_bot.iter().enumerate() {
+                    let i = p1 + off;
+                    let slot = &mut dst21[r_u32 as usize];
+                    let mut acc = *slot;
+                    for k in 0..K {
+                        acc = (-u_cols[k][i]).mul_add(uj[k], acc);
+                    }
+                    *slot = acc;
+                }
+            }
+        }
+    }
+}
+
+/// Direct L1-cache FMA update for narrow descendants (`n_d <= 4` or `< BLAS3_UPDATE_MIN_FMAS`),
+/// batching 4 descendant columns per pass and exploiting contiguous `L_11` / `L_21` spans.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "small-update microkernel borrows split L11/L21 buffers and optional contiguity offsets"
+)]
+#[inline(always)]
+fn apply_small_descendant_update(
+    u_col_base: &[f64],
+    m_d: usize,
+    n_d: usize,
+    k1: usize,
+    p1: usize,
+    p2: usize,
+    l11: &mut [f64],
+    n_s: usize,
+    l21: &mut [f64],
+    m_s: usize,
+    contig_c0: Option<usize>,
+    bot_contig_r0: Option<usize>,
+    rel_top: &[u32],
+    rel_bot: &[u32],
+) {
+    let p = p1 + p2;
+    let col_slice = |cd: usize| &u_col_base[cd * m_d + k1..cd * m_d + k1 + p];
+    let mut col_d = 0_usize;
+    while col_d + 4 <= n_d {
+        small_desc_chunk::<4>(
+            std::array::from_fn(|k| col_slice(col_d + k)),
+            p1,
+            p2,
+            l11,
+            n_s,
+            l21,
+            m_s,
+            contig_c0,
+            bot_contig_r0,
+            rel_top,
+            rel_bot,
+        );
+        col_d += 4;
+    }
+    if col_d + 2 <= n_d {
+        small_desc_chunk::<2>(
+            std::array::from_fn(|k| col_slice(col_d + k)),
+            p1,
+            p2,
+            l11,
+            n_s,
+            l21,
+            m_s,
+            contig_c0,
+            bot_contig_r0,
+            rel_top,
+            rel_bot,
+        );
+        col_d += 2;
+    }
+    if col_d < n_d {
+        small_desc_chunk::<1>(
+            [col_slice(col_d)],
+            p1,
+            p2,
+            l11,
+            n_s,
+            l21,
+            m_s,
+            contig_c0,
+            bot_contig_r0,
+            rel_top,
+            rel_bot,
+        );
     }
 }
 
 /// Apply descendant supernode `d`'s compact `m_d × n_d` off-diagonal Schur-complement update to
-/// ancestor supernode `s`'s panel `l_s`, strip-mining non-contiguous contributions in
-/// `CONTRIB_STRIP_NB = 64` column strips so `contrib_buf` remains L2-cache resident.
+/// ancestor supernode `s`'s split `(l11, l21)` panels.
 #[allow(
     clippy::too_many_arguments,
     reason = "hot frontal assembly helper borrows disjoint supernode slices and pre-allocated workspace buffers"
 )]
-#[inline]
+#[inline(always)]
 fn apply_descendant_update(
     u_col_base: &[f64],
     m_d: usize,
@@ -111,117 +444,50 @@ fn apply_descendant_update(
     k1: usize,
     p1: usize,
     p2: usize,
-    l_s: &mut [f64],
-    h_s: usize,
-    rel_rows: &[u32],
+    l11: &mut [f64],
+    n_s: usize,
+    l21: &mut [f64],
+    m_s: usize,
+    contig_c0: Option<usize>,
+    bot_contig_r0: Option<usize>,
+    rel_top: &[u32],
+    rel_bot: &[u32],
     contrib_buf: &mut [f64],
     mut blas_frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
     let p = p1 + p2;
-
-    if n_d == 1 {
-        let u_col = &u_col_base[k1..k1 + p];
-        for cj in 0..p1 {
-            let u_j = u_col[cj];
-            if u_j == 0.0 {
-                continue;
-            }
-            let c_loc = rel_rows[cj] as usize;
-            let dst_col = &mut l_s[c_loc * h_s..(c_loc + 1) * h_s];
-            for (&r_loc, &u_i) in rel_rows[cj..p].iter().zip(&u_col[cj..p]) {
-                let slot = &mut dst_col[r_loc as usize];
-                *slot = (-u_i).mul_add(u_j, *slot);
-            }
-        }
-        return Ok(());
-    }
-    if n_d == 2 {
-        let u_c0 = &u_col_base[k1..k1 + p];
-        let u_c1 = &u_col_base[m_d + k1..m_d + k1 + p];
-        for cj in 0..p1 {
-            let (u_j0, u_j1) = (u_c0[cj], u_c1[cj]);
-            if u_j0 == 0.0 && u_j1 == 0.0 {
-                continue;
-            }
-            let c_loc = rel_rows[cj] as usize;
-            let dst_col = &mut l_s[c_loc * h_s..(c_loc + 1) * h_s];
-            for ((&r_loc, &u_i0), &u_i1) in
-                rel_rows[cj..p].iter().zip(&u_c0[cj..p]).zip(&u_c1[cj..p])
-            {
-                let slot = &mut dst_col[r_loc as usize];
-                let t = (-u_i0).mul_add(u_j0, *slot);
-                *slot = (-u_i1).mul_add(u_j1, t);
-            }
-        }
-        return Ok(());
-    }
-    if n_d == 3 {
-        let u_c0 = &u_col_base[k1..k1 + p];
-        let u_c1 = &u_col_base[m_d + k1..m_d + k1 + p];
-        let u_c2 = &u_col_base[2 * m_d + k1..2 * m_d + k1 + p];
-        for cj in 0..p1 {
-            let (u_j0, u_j1, u_j2) = (u_c0[cj], u_c1[cj], u_c2[cj]);
-            if u_j0 == 0.0 && u_j1 == 0.0 && u_j2 == 0.0 {
-                continue;
-            }
-            let c_loc = rel_rows[cj] as usize;
-            let dst_col = &mut l_s[c_loc * h_s..(c_loc + 1) * h_s];
-            for i in cj..p {
-                let slot = &mut dst_col[rel_rows[i] as usize];
-                let t0 = (-u_c0[i]).mul_add(u_j0, *slot);
-                let t1 = (-u_c1[i]).mul_add(u_j1, t0);
-                *slot = (-u_c2[i]).mul_add(u_j2, t1);
-            }
-        }
-        return Ok(());
-    }
-    if n_d == 4 {
-        let u_c0 = &u_col_base[k1..k1 + p];
-        let u_c1 = &u_col_base[m_d + k1..m_d + k1 + p];
-        let u_c2 = &u_col_base[2 * m_d + k1..2 * m_d + k1 + p];
-        let u_c3 = &u_col_base[3 * m_d + k1..3 * m_d + k1 + p];
-        for cj in 0..p1 {
-            let (u_j0, u_j1, u_j2, u_j3) = (u_c0[cj], u_c1[cj], u_c2[cj], u_c3[cj]);
-            let c_loc = rel_rows[cj] as usize;
-            let dst_col = &mut l_s[c_loc * h_s..(c_loc + 1) * h_s];
-            for i in cj..p {
-                let slot = &mut dst_col[rel_rows[i] as usize];
-                let t0 = (-u_c0[i]).mul_add(u_j0, *slot);
-                let t1 = (-u_c1[i]).mul_add(u_j1, t0);
-                let t2 = (-u_c2[i]).mul_add(u_j2, t1);
-                *slot = (-u_c3[i]).mul_add(u_j3, t2);
-            }
-        }
-        return Ok(());
-    }
-    if p.saturating_mul(p1).saturating_mul(n_d) < BLAS3_UPDATE_MIN_FMAS {
-        for col_d in 0..n_d {
-            let u_col = &u_col_base[col_d * m_d + k1..col_d * m_d + k1 + p];
-            for cj in 0..p1 {
-                let u_j = u_col[cj];
-                if u_j == 0.0 {
-                    continue;
-                }
-                let c_loc = rel_rows[cj] as usize;
-                let dst_col = &mut l_s[c_loc * h_s..(c_loc + 1) * h_s];
-                for (&r_loc, &u_i) in rel_rows[cj..p].iter().zip(&u_col[cj..p]) {
-                    let slot = &mut dst_col[r_loc as usize];
-                    *slot = (-u_i).mul_add(u_j, *slot);
-                }
-            }
-        }
+    let min_fmas = if contig_c0.is_some() {
+        BLAS3_CONTIG_MIN_FMAS
+    } else {
+        BLAS3_NONCONTIG_MIN_FMAS
+    };
+    if n_d <= 4 || p.saturating_mul(p1).saturating_mul(n_d) < min_fmas {
+        apply_small_descendant_update(
+            u_col_base,
+            m_d,
+            n_d,
+            k1,
+            p1,
+            p2,
+            l11,
+            n_s,
+            l21,
+            m_s,
+            contig_c0,
+            bot_contig_r0,
+            rel_top,
+            rel_bot,
+        );
         return Ok(());
     }
 
     let u_full = MatRef::from_strided_slice(&u_col_base[k1..], p, n_d, 1, m_d)?;
     let u1 = u_full.subrows(0, p1)?;
 
-    let c0 = rel_rows[0] as usize;
-    let cols_contiguous = (rel_rows[p1 - 1] as usize) - c0 + 1 == p1;
-    if cols_contiguous {
+    if let Some(c0) = contig_c0 {
         {
-            let mut l_s_mat = MatMut::from_col_major_slice_mut(l_s, h_s, l_s.len() / h_s)?;
-            let c11_dst = l_s_mat.reborrow_mut().submatrix_mut(c0, c0, p1, p1)?;
+            let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+            let c11_dst = l11_mat.submatrix_mut(c0, c0, p1, p1)?;
             gemmt_lower_into_with_frame(
                 1.0,
                 c11_dst,
@@ -231,56 +497,103 @@ fn apply_descendant_update(
                 Par::Seq,
                 blas_frame.reborrow(),
             )?;
-
-            if p2 == 0 {
-                return Ok(());
-            }
-            let r0 = rel_rows[p1] as usize;
-            let bot_contiguous = (rel_rows[p - 1] as usize) - r0 + 1 == p2;
-            if bot_contiguous {
-                let u2 = u_full.subrows(p1, p2)?;
-                let c21_dst = l_s_mat.submatrix_mut(r0, c0, p2, p1)?;
-                return gemm_into_with_frame(
-                    1.0,
-                    c21_dst,
-                    -1.0,
-                    u2,
-                    u1.transpose(),
-                    Par::Seq,
-                    blas_frame,
-                );
-            }
         }
-
+        if p2 == 0 {
+            return Ok(());
+        }
         let u2 = u_full.subrows(p1, p2)?;
-        let bot_rel = &rel_rows[p1..p];
-        let mut c_off = 0_usize;
-        while c_off < p1 {
-            let cb = (p1 - c_off).min(CONTRIB_STRIP_NB);
-            let u1_strip = u1.subrows(c_off, cb)?;
-            let contrib_slice = &mut contrib_buf[..p2 * cb];
+        return update_l21_contig_cols(
+            u2,
+            u1,
+            l21,
+            m_s,
+            n_s,
+            c0,
+            p1,
+            rel_bot,
+            bot_contig_r0,
+            contrib_buf,
+            blas_frame,
+        );
+    }
+
+    // Two-run in-place BLAS-3 decomposition when `rel_top` splits into exactly two wide intervals!
+    let c_a = rel_top[0] as usize;
+    let mut split = 1_usize;
+    while split < p1 && (rel_top[split] as usize) == c_a + split {
+        split += 1;
+    }
+    let len_b = p1 - split;
+    if split >= 8 && len_b >= 8 {
+        let c_b = rel_top[split] as usize;
+        if (rel_top[p1 - 1] as usize) - c_b + 1 == len_b {
+            let ua = u1.subrows(0, split)?;
+            let ub = u1.subrows(split, len_b)?;
             {
-                let c21_tmp = MatMut::from_col_major_slice_mut(contrib_slice, p2, cb)?;
-                gemm_into_with_frame(
-                    0.0,
-                    c21_tmp,
+                let mut l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+                gemmt_lower_into_with_frame(
                     1.0,
-                    u2,
-                    u1_strip.transpose(),
+                    l11_mat
+                        .reborrow_mut()
+                        .submatrix_mut(c_a, c_a, split, split)?,
+                    -1.0,
+                    ua,
+                    ua.transpose(),
+                    Par::Seq,
+                    blas_frame.reborrow(),
+                )?;
+                gemm_into_with_frame(
+                    1.0,
+                    l11_mat
+                        .reborrow_mut()
+                        .submatrix_mut(c_b, c_a, len_b, split)?,
+                    -1.0,
+                    ub,
+                    ua.transpose(),
+                    Par::Seq,
+                    blas_frame.reborrow(),
+                )?;
+                gemmt_lower_into_with_frame(
+                    1.0,
+                    l11_mat.submatrix_mut(c_b, c_b, len_b, len_b)?,
+                    -1.0,
+                    ub,
+                    ub.transpose(),
                     Par::Seq,
                     blas_frame.reborrow(),
                 )?;
             }
-            for cj in 0..cb {
-                let dst_col = &mut l_s[(c0 + c_off + cj) * h_s..(c0 + c_off + cj + 1) * h_s];
-                let src_col = &contrib_slice[cj * p2..(cj + 1) * p2];
-                for (&r_loc, &val) in bot_rel.iter().zip(src_col) {
-                    dst_col[r_loc as usize] -= val;
-                }
+            if p2 > 0 {
+                let u2 = u_full.subrows(p1, p2)?;
+                update_l21_contig_cols(
+                    u2,
+                    ua,
+                    l21,
+                    m_s,
+                    n_s,
+                    c_a,
+                    split,
+                    rel_bot,
+                    bot_contig_r0,
+                    contrib_buf,
+                    blas_frame.reborrow(),
+                )?;
+                update_l21_contig_cols(
+                    u2,
+                    ub,
+                    l21,
+                    m_s,
+                    n_s,
+                    c_b,
+                    len_b,
+                    rel_bot,
+                    bot_contig_r0,
+                    contrib_buf,
+                    blas_frame,
+                )?;
             }
-            c_off += cb;
+            return Ok(());
         }
-        return Ok(());
     }
 
     let mut c_off = 0_usize;
@@ -292,7 +605,7 @@ fn apply_descendant_update(
         let u1_strip = u_rem.subrows(0, cb)?;
         let contrib_slice = &mut contrib_buf[..p_rem * cb];
 
-        if cb < SUPER_NB && p2_rem > 0 {
+        if cb < 32 && p2_rem > 0 {
             let contrib_mat = MatMut::from_col_major_slice_mut(contrib_slice, p_rem, cb)?;
             gemm_into_with_frame(
                 0.0,
@@ -330,440 +643,179 @@ fn apply_descendant_update(
             }
         }
 
-        scatter_subtract_contrib(l_s, h_s, &rel_rows[c_off..p], cb, p_rem, contrib_slice);
+        scatter_subtract_split(
+            l11,
+            n_s,
+            l21,
+            m_s,
+            &rel_top[c_off..p1],
+            rel_bot,
+            cb,
+            contrib_slice,
+        );
         c_off += cb;
     }
     Ok(())
 }
 
-/// Look up an already-extracted exact CSC factor entry $L_{i, j}$ (`i >= j, j < s0`) from
-/// `l_values` on the cold `PivotProbe::verify` certification path.
-#[cold]
-fn lookup_exact_l_entry(sym: &SymbolicInner, l_values: &[f64], i: usize, j: usize) -> f64 {
-    if i < j {
-        return 0.0;
+/// Zero-allocation right-transposed lower triangular solve $B \leftarrow B L^{-\top}$ using
+/// `48`-column (`2 * lcm(8, 6)`) direct AVX2 microkernel leaves (`<= 64` -> `0` workspace bytes)
+/// and recursive `gemm_into_with_frame` off-diagonal updates for `> 48` columns.
+fn trsm_right_lower_t_with_frame(
+    l: MatRef<'_, f64>,
+    b: MatMut<'_, f64>,
+    mut blas_frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let n = b.ncols();
+    if b.nrows() == 0 || n == 0 {
+        return Ok(());
     }
-    let col_len = sym.l_col_ptr[j + 1] - sym.l_col_ptr[j];
-    let r_start = sym.row_starts[j];
-    let rows = &sym.l_row_idx[r_start..r_start + col_len];
-    let Ok(off) = rows.binary_search(&i) else {
-        return 0.0;
-    };
-    l_values[sym.l_col_ptr[j] + off]
+    if n <= SUPER_NB || (n <= 64 && b.nrows() < 64) {
+        return trsm_lower_t_right_in_place(l, b, Par::Seq, &mut Workspace::new());
+    }
+    let blocks = n.div_ceil(SUPER_NB);
+    let n1 = (blocks / 2) * SUPER_NB;
+    let n2 = n - n1;
+    let (mut b1, mut b2) = b.split_at_col_mut(n1)?;
+    trsm_right_lower_t_with_frame(
+        l.submatrix(0, 0, n1, n1)?,
+        b1.reborrow_mut(),
+        blas_frame.reborrow(),
+    )?;
+    gemm_into_with_frame(
+        1.0,
+        b2.reborrow_mut(),
+        -1.0,
+        b1.as_ref(),
+        l.submatrix(n1, 0, n2, n1)?.transpose(),
+        Par::Seq,
+        blas_frame.reborrow(),
+    )?;
+    trsm_right_lower_t_with_frame(l.submatrix(n1, n1, n2, n2)?, b2, blas_frame)
 }
 
-/// Certify strict diagonal dominance of the scaled symmetric matrix $C = P D A D P^\top$ from its
-/// lower-triangle entries in $O(n + \operatorname{nnz}(A))$ time using `radii` scratch.
-pub(crate) fn certify_scaled_diag_dominant(
-    n: usize,
-    c_col_ptr: &[usize],
-    c_row_idx: &[usize],
-    c_values: &[f64],
-    orig_diag: &[f64],
-    radii: &mut [f64],
-) -> bool {
-    if n > (1 << 20) {
-        return false;
-    }
-    let min_diag = scale_by_pow2_exp(1.0, -128);
-    let max_val = scale_by_pow2_exp(1.0, 128);
-    let min_off = scale_by_pow2_exp(1.0, -256);
-
-    for &d in &orig_diag[..n] {
-        if !(min_diag..=max_val).contains(&d) {
-            return false;
-        }
-    }
-    radii[..n].fill(0.0);
-    for col in 0..n {
-        for pos in c_col_ptr[col]..c_col_ptr[col + 1] {
-            let row = c_row_idx[pos];
-            if row != col {
-                let v = c_values[pos].abs();
-                if v != 0.0 && !(min_off..=max_val).contains(&v) {
-                    return false;
-                }
-                radii[col] += v;
-                radii[row] += v;
-            }
-        }
-    }
-    let margin = 1.0 - (1.0 / 65_536.0);
-    for k in 0..n {
-        let bound = orig_diag[k] * margin;
-        if !radii[k].is_finite() || radii[k] > bound {
-            return false;
-        }
-    }
-    true
-}
-
-/// Recursive cache-oblivious BLAS-3 trapezoidal Cholesky on a strictly diagonally dominant wide
-/// supernode panel (`h × w`, `h >= w`, column-major with leading dimension `ld`).
+/// Blocked BLAS-3 Cholesky factorization on an L1/L2-resident `n_s × n_s` square diagonal block
+/// `l11` (`SUPER_NB = 48` right-looking panels, copying only active lower-triangle entries into
+/// `diag_tile` when `j1 < n_s` with zero strict-upper `.fill(0.0)`).
 #[allow(
     clippy::too_many_arguments,
-    reason = "recursive trapezoidal Cholesky carries column-major base slice, leading dimension, and subpanel offsets"
+    reason = "right-looking panel Cholesky borrows L11 slice, stack tile, and workspace frame"
 )]
-fn factor_dom_trapezoid_recursive(
-    l_s: &mut [f64],
-    ld: usize,
-    row_off: usize,
-    col_off: usize,
-    h: usize,
-    w: usize,
+#[inline(always)]
+fn factor_dom_square(
+    l11: &mut [f64],
+    n_s: usize,
     s0_col: usize,
+    diag_tile: &mut [f64; SUPER_NB * SUPER_NB],
+    empty_ws: &mut Workspace,
     sum_ln_diag: &mut f64,
     comp_ln_diag: &mut f64,
     mut blas_frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    if w == 0 {
-        return Ok(());
-    }
-    if w <= DOM_LEAF_NB {
-        let mut diag_tile = [0.0_f64; DOM_LEAF_NB * DOM_LEAF_NB];
-        let sub_data = &mut l_s[col_off * ld..];
-        for c in 0..w {
-            for prev in 0..c {
-                let l_cp = sub_data[prev * ld + row_off + c];
-                if l_cp != 0.0 {
-                    let (left_p, right_p) = sub_data.split_at_mut(c * ld);
-                    let src_prev = &left_p[prev * ld + row_off + c..prev * ld + row_off + w];
-                    let dst_cur = &mut right_p[row_off + c..row_off + w];
-                    for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
-                        *dst = (-l_cp).mul_add(src, *dst);
+    let mut j0 = 0_usize;
+    while j0 < n_s {
+        let nb = (n_s - j0).min(SUPER_NB);
+        let j1 = j0 + nb;
+        for c in 0..nb {
+            let col = j0 + c;
+            {
+                let (left_p, right_p) = l11.split_at_mut(col * n_s);
+                let dst_cur = &mut right_p[col..j1];
+                let mut prev = j0;
+                while prev + 4 <= col {
+                    let c0 = left_p[prev * n_s + col];
+                    let c1 = left_p[(prev + 1) * n_s + col];
+                    let c2 = left_p[(prev + 2) * n_s + col];
+                    let c3 = left_p[(prev + 3) * n_s + col];
+                    let s0 = &left_p[prev * n_s + col..prev * n_s + j1];
+                    let s1 = &left_p[(prev + 1) * n_s + col..(prev + 1) * n_s + j1];
+                    let s2 = &left_p[(prev + 2) * n_s + col..(prev + 2) * n_s + j1];
+                    let s3 = &left_p[(prev + 3) * n_s + col..(prev + 3) * n_s + j1];
+                    for (r, dst) in dst_cur.iter_mut().enumerate() {
+                        let t0 = (-c0).mul_add(s0[r], *dst);
+                        let t1 = (-c1).mul_add(s1[r], t0);
+                        let t2 = (-c2).mul_add(s2[r], t1);
+                        *dst = (-c3).mul_add(s3[r], t2);
                     }
+                    prev += 4;
+                }
+                while prev < col {
+                    let l_cp = left_p[prev * n_s + col];
+                    if l_cp != 0.0 {
+                        let src_prev = &left_p[prev * n_s + col..prev * n_s + j1];
+                        for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
+                            *dst = (-l_cp).mul_add(src, *dst);
+                        }
+                    }
+                    prev += 1;
                 }
             }
-            let d = sub_data[c * ld + row_off + c];
+            let d = l11[col * n_s + col];
             if !(d > 0.0 && d.is_finite()) {
                 return Err(Error::NotPositiveDefinite {
-                    pivot_index: s0_col + c,
+                    pivot_index: s0_col + col,
                     pivot_value: d,
                 });
             }
             let l_kk = d.sqrt();
-            sub_data[c * ld + row_off + c] = l_kk;
+            l11[col * n_s + col] = l_kk;
             let inv = 1.0 / l_kk;
-            for val in &mut sub_data[c * ld + row_off + c + 1..c * ld + row_off + w] {
+            for val in &mut l11[col * n_s + col + 1..col * n_s + j1] {
                 *val *= inv;
             }
             neumaier_add(sum_ln_diag, comp_ln_diag, l_kk.ln());
-            diag_tile[c * w..c * w + c].fill(0.0);
-            diag_tile[c * w + c..(c + 1) * w]
-                .copy_from_slice(&sub_data[c * ld + row_off + c..c * ld + row_off + w]);
         }
-        if h > w {
-            let l_diag = MatRef::from_col_major_slice(&diag_tile[..w * w], w, w)?;
-            let l_below =
-                MatMut::from_strided_slice_mut(&mut sub_data[row_off + w..], h - w, w, 1, ld)?;
-            trsm_lower_t_right_in_place(l_diag, l_below, Par::Seq, &mut Workspace::new())?;
-        }
-        return Ok(());
-    }
-
-    let half = w / 2;
-    let n1 = if half >= 24 {
-        (half / 24) * 24
-    } else {
-        (half / 8).max(1) * 8
-    };
-    let n2 = w - n1;
-    let m_off = h - w;
-
-    factor_dom_trapezoid_recursive(
-        l_s,
-        ld,
-        row_off,
-        col_off,
-        h,
-        n1,
-        s0_col,
-        sum_ln_diag,
-        comp_ln_diag,
-        blas_frame.reborrow(),
-    )?;
-
-    {
-        let (left_slice, right_slice) = l_s.split_at_mut((col_off + n1) * ld);
-        let left_base = &left_slice[col_off * ld..];
-        let l21 = MatRef::from_strided_slice(&left_base[row_off + n1..], n2, n1, 1, ld)?;
-        let a22 = MatMut::from_strided_slice_mut(&mut right_slice[row_off + n1..], n2, n2, 1, ld)?;
-        if n2 <= 72 {
-            gemmt_lower_into_with_frame(
-                1.0,
-                a22,
-                -1.0,
-                l21,
-                l21.transpose(),
+        if j1 < n_s {
+            let trail_n = n_s - j1;
+            for c in 0..nb {
+                diag_tile[c * nb + c..(c + 1) * nb]
+                    .copy_from_slice(&l11[(j0 + c) * n_s + j0 + c..(j0 + c) * n_s + j1]);
+            }
+            let l_diag_nb = MatRef::from_col_major_slice(&diag_tile[..nb * nb], nb, nb)?;
+            let mut l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+            trsm_lower_t_right_in_place(
+                l_diag_nb,
+                l11_mat.reborrow_mut().submatrix_mut(j1, j0, trail_n, nb)?,
                 Par::Seq,
-                blas_frame.reborrow(),
+                empty_ws,
             )?;
-        } else {
-            syrk_lower_into_with_frame(1.0, a22, -1.0, l21, Par::Seq, blas_frame.reborrow())?;
-        }
-        if m_off > 0 {
-            let l31 = MatRef::from_strided_slice(&left_base[row_off + w..], m_off, n1, 1, ld)?;
-            let a32 =
-                MatMut::from_strided_slice_mut(&mut right_slice[row_off + w..], m_off, n2, 1, ld)?;
-            gemm_into_with_frame(
-                1.0,
-                a32,
-                -1.0,
-                l31,
-                l21.transpose(),
-                Par::Seq,
-                blas_frame.reborrow(),
-            )?;
-        }
-    }
-
-    factor_dom_trapezoid_recursive(
-        l_s,
-        ld,
-        row_off + n1,
-        col_off + n1,
-        n2 + m_off,
-        n2,
-        s0_col + n1,
-        sum_ln_diag,
-        comp_ln_diag,
-        blas_frame,
-    )
-}
-
-/// Construct a concrete witness vector $v \in \mathbb{R}^{k+1}$ ($v_k = 1$) via backward
-/// substitution $\tilde{L}_{0..k, 0..k}^\top v_{0..k} = -\tilde{L}_{k, 0..k}^\top$ and certify
-/// $v^\top C_{0..=k, 0..=k} v < 0$ directly on the original scaled matrix $C$ with a rigorous
-/// Higham §3.1 floating-point rounding bound when a large (`> MAX_ORDER`) connected component
-/// exceeds the CRT minor budget.
-#[cold]
-fn certify_indefinite_witness(
-    sym: &SymbolicInner,
-    l_values_before: &[f64],
-    l_s: &[f64],
-    s0: usize,
-    h_s: usize,
-    k: usize,
-    c_values: &[f64],
-) -> bool {
-    let Ok(mut v) = crate::filled_vec(k + 1, 0.0_f64) else {
-        return false;
-    };
-    v[k] = 1.0;
-
-    let col_k = k - s0;
-    for c in (0..col_k).rev() {
-        let j = s0 + c;
-        let col_slice = &l_s[c * h_s..(c + 1) * h_s];
-        let l_jj = col_slice[c];
-        if !l_jj.is_finite() || l_jj <= 0.0 {
-            return false;
-        }
-        let mut sum = 0.0_f64;
-        for r in (c + 1)..=col_k {
-            sum = col_slice[r].mul_add(v[s0 + r], sum);
-        }
-        if !sum.is_finite() {
-            return false;
-        }
-        v[j] = -sum / l_jj;
-        if !v[j].is_finite() {
-            return false;
-        }
-    }
-
-    for j in (0..s0).rev() {
-        let start = sym.l_col_ptr[j];
-        let col_len = sym.l_col_ptr[j + 1] - start;
-        let vals = &l_values_before[start..start + col_len];
-        let rows = &sym.l_row_idx[sym.row_starts[j]..sym.row_starts[j] + col_len];
-        let l_jj = vals[0];
-        if !l_jj.is_finite() || l_jj <= 0.0 {
-            return false;
-        }
-        let mut sum = 0.0_f64;
-        for (&r, &l_rj) in rows[1..].iter().zip(&vals[1..]) {
-            if r > k {
-                break;
-            }
-            sum = l_rj.mul_add(v[r], sum);
-        }
-        if !sum.is_finite() {
-            return false;
-        }
-        v[j] = -sum / l_jj;
-        if !v[j].is_finite() {
-            return false;
-        }
-    }
-
-    let mut sum_q = 0.0_f64;
-    let mut comp_q = 0.0_f64;
-    let mut abs_sum = 0.0_f64;
-    let mut terms = 0_usize;
-    for lo in 0..=k {
-        let v_lo = v[lo];
-        if v_lo == 0.0 {
-            continue;
-        }
-        for pos in sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1] {
-            let hi = sym.c_row_idx[pos];
-            if hi > k {
-                continue;
-            }
-            let v_hi = v[hi];
-            if v_hi == 0.0 {
-                continue;
-            }
-            let coeff = if hi == lo {
-                c_values[pos]
+            let (left_11, right_11) = l11_mat.split_at_col_mut(j1)?;
+            let l_sub = left_11.as_ref().submatrix(j1, j0, trail_n, nb)?;
+            let l_trail = right_11.subrows_mut(j1, trail_n)?;
+            if trail_n <= 96 {
+                gemmt_lower_into_with_frame(
+                    1.0,
+                    l_trail,
+                    -1.0,
+                    l_sub,
+                    l_sub.transpose(),
+                    Par::Seq,
+                    blas_frame.reborrow(),
+                )?;
             } else {
-                2.0 * c_values[pos]
-            };
-            let term = coeff * (v_lo * v_hi);
-            neumaier_add(&mut sum_q, &mut comp_q, term);
-            abs_sum += term.abs();
-            terms += 1;
-        }
-    }
-    let q = sum_q + comp_q;
-    let err_bound = (terms.saturating_add(4) as f64) * f64::EPSILON * abs_sum;
-    q.is_finite() && err_bound.is_finite() && q < -err_bound
-}
-
-/// Cold certification handler when a pivot triggers `PivotProbe::suspect()`.
-#[cold]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "cold minor-certification helper inspects original CSC and partial supernodal buffers"
-)]
-fn verify_suspect_supernode_pivot(
-    sym: &SymbolicInner,
-    l_values_before: &[f64],
-    l_s: &[f64],
-    s0: usize,
-    s1: usize,
-    n_s: usize,
-    h_s: usize,
-    r_s_slice: &[usize],
-    k: usize,
-    d: f64,
-    diag_k: f64,
-    l_kk: f64,
-    check_pivot: f64,
-    scaled: bool,
-    scale_exps: &[i32],
-    c_values: &[f64],
-    base_probe: PivotProbe,
-    state: &mut PivotProbe,
-) -> Result<Option<CertifiedColumn>> {
-    let get = |i: usize, j: usize| {
-        let (hi, lo) = (i.max(j), i.min(j));
-        (sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1])
-            .find(|&pos| sym.c_row_idx[pos] == hi)
-            .map_or(0.0, |pos| c_values[pos])
-    };
-    let factor_lookup = |ri: usize, cj: usize| -> f64 {
-        if cj < s0 {
-            lookup_exact_l_entry(sym, l_values_before, ri, cj)
-        } else {
-            let loc_c = cj - s0;
-            let loc_r = if ri < s1 {
-                ri - s0
-            } else {
-                let Ok(off) = r_s_slice.binary_search(&ri) else {
-                    return 0.0;
-                };
-                n_s + off
-            };
-            l_s[loc_c * h_s + loc_r]
-        }
-    };
-    let unscale_neg_pivot = || {
-        let exp_orig = if scaled {
-            scale_exps.get(sym.perm[k]).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        let unscaled = scale_by_pow2_exp(d, -2 * exp_orig);
-        if unscaled.is_finite() && unscaled <= 0.0 {
-            unscaled
-        } else {
-            d.min(0.0)
-        }
-    };
-    let cert = state.verify(k, l_kk, get, factor_lookup).map_err(|err| {
-        if (d < 0.0 && matches!(err, Error::NotPositiveDefinite { .. }))
-            || (d <= 0.0
-                && matches!(err, Error::NumericalInstability { .. })
-                && certify_indefinite_witness(sym, l_values_before, l_s, s0, h_s, k, c_values))
-        {
-            Error::NotPositiveDefinite {
-                pivot_index: k,
-                pivot_value: unscale_neg_pivot(),
-            }
-        } else {
-            err
-        }
-    })?;
-    if cert.is_none() && d > 0.0 && check_pivot == 0.0 {
-        *state = base_probe;
-        state.finish(diag_k, l_kk);
-    }
-    Ok(cert)
-}
-
-/// Extract exact structural Cholesky entries of supernode `s` directly from L1/L2-hot `l_s` into
-/// `l_values`.
-#[inline]
-fn extract_supernode_to_exact_csc(
-    sym: &SymbolicInner,
-    runs: &[ExtractRun],
-    extract_rel_rows: &[u32],
-    s0: usize,
-    h_s: usize,
-    l_s: &[f64],
-    l_values: &mut [f64],
-) {
-    for run in runs {
-        let f0 = run.f_start as usize;
-        let f1 = run.f_end as usize;
-
-        if run.tail_contiguous {
-            for j in f0..f1 {
-                let loc_c = j - s0;
-                let col_len = sym.l_col_ptr[j + 1] - sym.l_col_ptr[j];
-                let src_start = loc_c * h_s + loc_c;
-                l_values[sym.l_col_ptr[j]..sym.l_col_ptr[j + 1]]
-                    .copy_from_slice(&l_s[src_start..src_start + col_len]);
-            }
-        } else {
-            let rel_off = run.rel_offset as usize;
-            let rel_len = run.rel_len as usize;
-            let rel_slice = &extract_rel_rows[rel_off..rel_off + rel_len];
-            for j in f0..f1 {
-                let loc_c = j - s0;
-                let sn_col = &l_s[loc_c * h_s..(loc_c + 1) * h_s];
-                let dst_start = sym.l_col_ptr[j];
-                let diag_band = f1 - j;
-                l_values[dst_start..dst_start + diag_band]
-                    .copy_from_slice(&sn_col[loc_c..loc_c + diag_band]);
-                let dst_tail = &mut l_values[dst_start + diag_band..sym.l_col_ptr[j + 1]];
-                for (dst, &r_loc) in dst_tail.iter_mut().zip(rel_slice) {
-                    *dst = sn_col[r_loc as usize];
-                }
+                syrk_lower_into_with_frame(
+                    1.0,
+                    l_trail,
+                    -1.0,
+                    l_sub,
+                    Par::Seq,
+                    blas_frame.reborrow(),
+                )?;
             }
         }
+        j0 = j1;
     }
+    Ok(())
 }
 
-/// Execute left-looking supernodal BLAS-3 numeric Cholesky factorization using an L2/L3-hot
-/// `front_buf`, a compact multifrontal `l21_buf` stack, and immediate per-supernode extraction
-/// into exact `l_values` with strictly zero heap allocations.
+/// Execute left-looking supernodal BLAS-3 numeric Cholesky factorization using an L1/L2-hot
+/// `front_buf` (`L_11`, `<= 512 KiB`), zero-copy in-place assembly inside `l21_buf` (`L_21`), and
+/// immediate per-supernode extraction into exact `l_values` with strictly zero heap allocations.
 #[allow(
     clippy::too_many_arguments,
     reason = "numeric supernodal driver borrows disjoint factor and pre-allocated workspace slices directly inside with_fma"
 )]
+#[inline(always)]
 pub(crate) fn factor_supernodal(
     sym: &SymbolicInner,
     sn: &SupernodalSymbolic,
@@ -817,24 +869,46 @@ pub(crate) fn factor_supernodal(
         let n_s = s1 - s0;
         let r_s_slice = sn_off_rows(&sym.row_starts, &sym.l_col_ptr, &sym.l_row_idx, s1);
         let m_s = r_s_slice.len();
-        let h_s = n_s + m_s;
+        let l21_s_base = sn.sn_l21_offset[s];
+        let l21_s_len = m_s * n_s;
 
-        let l_s = &mut front_buf[..h_s * n_s];
-        l_s.fill(0.0);
+        let l11 = &mut front_buf[..n_s * n_s];
+        if n_s <= 32 {
+            l11.fill(0.0);
+        } else {
+            for c in 0..n_s {
+                l11[c * n_s + c..(c + 1) * n_s].fill(0.0);
+            }
+        }
+        if l21_s_len > 0 {
+            l21_buf[l21_s_base..l21_s_base + l21_s_len].fill(0.0);
+        }
 
         let c_range = sym.c_col_ptr[s0]..sym.c_col_ptr[s1];
-        for (&dst_off, &val) in sn.sn_init_off[c_range.clone()]
-            .iter()
-            .zip(&c_values[c_range])
         {
-            l_s[dst_off as usize] = val;
+            let l21_init = if l21_s_len > 0 {
+                &mut l21_buf[l21_s_base..l21_s_base + l21_s_len]
+            } else {
+                &mut []
+            };
+            for (&dst_off, &val) in sn.sn_init_off[c_range.clone()]
+                .iter()
+                .zip(&c_values[c_range])
+            {
+                if (dst_off & L21_INIT_TAG) == 0 {
+                    l11[dst_off as usize] = val;
+                } else {
+                    l21_init[(dst_off & !L21_INIT_TAG) as usize] = val;
+                }
+            }
         }
 
         let mut d_cur = desc_head[s];
         if d_cur != u32::MAX {
-            for (idx, &r) in r_s_slice.iter().enumerate() {
-                row_map[r] = (n_s + idx) as u32;
-            }
+            let rs_global_contig = m_s > 0 && (r_s_slice[m_s - 1] - r_s_slice[0] + 1 == m_s);
+            let rs_first = if m_s > 0 { r_s_slice[0] } else { 0 };
+            let mut row_map_ready = false;
+
             while d_cur != u32::MAX {
                 let d = d_cur as usize;
                 let next_d = desc_next[d];
@@ -853,15 +927,54 @@ pub(crate) fn factor_supernodal(
                 let p2 = m_d - k2;
                 let p = p1 + p2;
 
-                for (i, &r) in r_d_slice[k1..k2].iter().enumerate() {
-                    rel_rows[i] = (r - s0) as u32;
-                }
-                for (i, &r) in r_d_slice[k2..m_d].iter().enumerate() {
-                    rel_rows[p1 + i] = row_map[r];
-                }
+                let contig_c0 = if r_d_slice[k2 - 1] - r_d_slice[k1] + 1 == p1 {
+                    Some(r_d_slice[k1] - s0)
+                } else {
+                    for (i, &r) in r_d_slice[k1..k2].iter().enumerate() {
+                        rel_rows[i] = (r - s0) as u32;
+                    }
+                    None
+                };
 
-                let l21_base = sn.sn_l21_offset[d];
-                let u_col_base = &l21_buf[l21_base..l21_base + m_d * n_d];
+                let bot_contig_r0 = if p2 == 0 {
+                    None
+                } else if rs_global_contig {
+                    if r_d_slice[m_d - 1] - r_d_slice[k2] + 1 == p2 {
+                        let r0 = r_d_slice[k2] - rs_first;
+                        if contig_c0.is_none() {
+                            for i in 0..p2 {
+                                rel_rows[p1 + i] = (r0 + i) as u32;
+                            }
+                        }
+                        Some(r0)
+                    } else {
+                        for (i, &r) in r_d_slice[k2..m_d].iter().enumerate() {
+                            rel_rows[p1 + i] = (r - rs_first) as u32;
+                        }
+                        None
+                    }
+                } else {
+                    if !row_map_ready {
+                        for (idx, &r) in r_s_slice.iter().enumerate() {
+                            row_map[r] = idx as u32;
+                        }
+                        row_map_ready = true;
+                    }
+                    for (i, &r) in r_d_slice[k2..m_d].iter().enumerate() {
+                        rel_rows[p1 + i] = row_map[r];
+                    }
+                    let r0 = rel_rows[p1] as usize;
+                    if (rel_rows[p - 1] as usize) - r0 + 1 == p2 {
+                        Some(r0)
+                    } else {
+                        None
+                    }
+                };
+
+                let (rel_top, rel_bot) = rel_rows[..p].split_at(p1);
+                let l21_d_base = sn.sn_l21_offset[d];
+                let (u_col_base, l21_s) =
+                    borrow_l21_pair_mut(l21_buf, l21_d_base, m_d * n_d, l21_s_base, l21_s_len)?;
                 apply_descendant_update(
                     u_col_base,
                     m_d,
@@ -869,9 +982,14 @@ pub(crate) fn factor_supernodal(
                     k1,
                     p1,
                     p2,
-                    l_s,
-                    h_s,
-                    &rel_rows[..p],
+                    l11,
+                    n_s,
+                    l21_s,
+                    m_s,
+                    contig_c0,
+                    bot_contig_r0,
+                    rel_top,
+                    rel_bot,
                     contrib_buf,
                     blas_frame.reborrow(),
                 )?;
@@ -886,20 +1004,26 @@ pub(crate) fn factor_supernodal(
             }
         }
 
+        let l21 = if l21_s_len > 0 {
+            &mut l21_buf[l21_s_base..l21_s_base + l21_s_len]
+        } else {
+            &mut []
+        };
+
         if diag_dominant && n_s <= 8 {
             for col in 0..n_s {
                 for prev in 0..col {
-                    let l_cp = l_s[prev * h_s + col];
+                    let l_cp = l11[prev * n_s + col];
                     if l_cp != 0.0 {
-                        let (left_part, right_part) = l_s.split_at_mut(col * h_s);
-                        let src_prev = &left_part[prev * h_s + col..prev * h_s + h_s];
-                        let dst_cur = &mut right_part[col..h_s];
+                        let (left_part, right_part) = l11.split_at_mut(col * n_s);
+                        let src_prev = &left_part[prev * n_s + col..(prev + 1) * n_s];
+                        let dst_cur = &mut right_part[col..n_s];
                         for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
                             *dst = (-l_cp).mul_add(src, *dst);
                         }
                     }
                 }
-                let d = l_s[col * h_s + col];
+                let d = l11[col * n_s + col];
                 if !(d > 0.0 && d.is_finite()) {
                     return Err(Error::NotPositiveDefinite {
                         pivot_index: s0 + col,
@@ -907,136 +1031,63 @@ pub(crate) fn factor_supernodal(
                     });
                 }
                 let l_kk = d.sqrt();
-                l_s[col * h_s + col] = l_kk;
+                l11[col * n_s + col] = l_kk;
                 let inv = 1.0 / l_kk;
-                for val in &mut l_s[col * h_s + col + 1..(col + 1) * h_s] {
+                for val in &mut l11[col * n_s + col + 1..(col + 1) * n_s] {
                     *val *= inv;
+                }
+                if m_s > 0 {
+                    let (prev_21, cur_21_rest) = l21.split_at_mut(col * m_s);
+                    let dst_21 = &mut cur_21_rest[..m_s];
+                    let mut p = 0_usize;
+                    while p + 4 <= col {
+                        let c0 = l11[p * n_s + col];
+                        let c1 = l11[(p + 1) * n_s + col];
+                        let c2 = l11[(p + 2) * n_s + col];
+                        let c3 = l11[(p + 3) * n_s + col];
+                        let s0_21 = &prev_21[p * m_s..(p + 1) * m_s];
+                        let s1_21 = &prev_21[(p + 1) * m_s..(p + 2) * m_s];
+                        let s2_21 = &prev_21[(p + 2) * m_s..(p + 3) * m_s];
+                        let s3_21 = &prev_21[(p + 3) * m_s..(p + 4) * m_s];
+                        for (r, dst) in dst_21.iter_mut().enumerate() {
+                            let t0 = (-c0).mul_add(s0_21[r], *dst);
+                            let t1 = (-c1).mul_add(s1_21[r], t0);
+                            let t2 = (-c2).mul_add(s2_21[r], t1);
+                            *dst = (-c3).mul_add(s3_21[r], t2);
+                        }
+                        p += 4;
+                    }
+                    while p < col {
+                        let cp = l11[p * n_s + col];
+                        if cp != 0.0 {
+                            let sp_21 = &prev_21[p * m_s..(p + 1) * m_s];
+                            for (dst, &src) in dst_21.iter_mut().zip(sp_21) {
+                                *dst = (-cp).mul_add(src, *dst);
+                            }
+                        }
+                        p += 1;
+                    }
+                    for val in dst_21 {
+                        *val *= inv;
+                    }
                 }
                 neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
             }
         } else if diag_dominant {
-            factor_dom_trapezoid_recursive(
-                l_s,
-                h_s,
-                0,
-                0,
-                h_s,
+            factor_dom_square(
+                l11,
                 n_s,
                 s0,
+                &mut diag_tile,
+                &mut empty_ws,
                 &mut sum_ln_diag,
                 &mut comp_ln_diag,
                 blas_frame.reborrow(),
             )?;
-        } else if n_s <= 8 {
-            for col in 0..n_s {
-                let k = s0 + col;
-                for prev in 0..col {
-                    let l_cp = l_s[prev * h_s + col];
-                    let prev_probe = probes[s0 + prev];
-                    probes[k].add(l_cp, prev_probe);
-                    if l_cp != 0.0 {
-                        let (left_part, right_part) = l_s.split_at_mut(col * h_s);
-                        let src_prev = &left_part[prev * h_s + col..prev * h_s + h_s];
-                        let dst_cur = &mut right_part[col..h_s];
-                        for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
-                            *dst = (-l_cp).mul_add(src, *dst);
-                        }
-                    }
-                }
-
-                let d = l_s[col * h_s + col];
-                if !d.is_finite() {
-                    if d.is_sign_negative() {
-                        return Err(Error::NotPositiveDefinite {
-                            pivot_index: k,
-                            pivot_value: d,
-                        });
-                    }
-                    return Err(Error::NumericalInstability {
-                        detail: format!("Cholesky pivot overflowed or became NaN at step {k}"),
-                    });
-                }
-
-                let diag_k = orig_diag[k];
-                let roundoff = relative_roundoff * diag_k;
-                let mut l_kk = if d > 0.0 { d.sqrt() } else { 0.0 };
-                let base_probe = probes[k];
-                let mut state = base_probe;
-                let check_pivot = if d <= roundoff { 0.0 } else { l_kk };
-                state.finish(diag_k, check_pivot);
-
-                let col_certified = if state.suspect() {
-                    verify_suspect_supernode_pivot(
-                        sym,
-                        &l_values[..sym.l_col_ptr[s0]],
-                        l_s,
-                        s0,
-                        s1,
-                        n_s,
-                        h_s,
-                        r_s_slice,
-                        k,
-                        d,
-                        diag_k,
-                        l_kk,
-                        check_pivot,
-                        scaled,
-                        scale_exps,
-                        c_values,
-                        base_probe,
-                        &mut state,
-                    )?
-                } else {
-                    None
-                };
-
-                probes[k] = state;
-                if let Some(cert_col) = col_certified {
-                    *fused = true;
-                    l_kk = cert_col.diagonal();
-                    l_s[col * h_s + col] = l_kk;
-                    let get = |i: usize, j: usize| {
-                        let (hi, lo) = (i.max(j), i.min(j));
-                        (sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1])
-                            .find(|&pos| sym.c_row_idx[pos] == hi)
-                            .map_or(0.0, |pos| c_values[pos])
-                    };
-                    for r in (col + 1)..h_s {
-                        let g_row = if r < n_s { s0 + r } else { r_s_slice[r - n_s] };
-                        let edge = cert_col.edge(g_row, get)?;
-                        l_s[col * h_s + r] = edge;
-                        if r >= n_s {
-                            probes[g_row].add(edge, state);
-                        }
-                    }
-                } else {
-                    l_s[col * h_s + col] = l_kk;
-                    let col_slice = &mut l_s[col * h_s..(col + 1) * h_s];
-                    for val in &mut col_slice[col + 1..n_s] {
-                        let quot = *val / l_kk;
-                        if !quot.is_finite() {
-                            return Err(Error::NumericalInstability {
-                                detail: format!(
-                                    "non-finite off-diagonal Cholesky factor entry at col {k}"
-                                ),
-                            });
-                        }
-                        *val = quot;
-                    }
-                    for (&g_row, val) in r_s_slice.iter().zip(&mut col_slice[n_s..h_s]) {
-                        let quot = *val / l_kk;
-                        if !quot.is_finite() {
-                            return Err(Error::NumericalInstability {
-                                detail: format!(
-                                    "non-finite off-diagonal Cholesky factor entry at ({g_row}, {k})"
-                                ),
-                            });
-                        }
-                        *val = quot;
-                        probes[g_row].add(quot, state);
-                    }
-                }
-                neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
+            if m_s > 0 {
+                let l11_ref = MatRef::from_col_major_slice(l11, n_s, n_s)?;
+                let l21_mut = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
+                trsm_right_lower_t_with_frame(l11_ref, l21_mut, blas_frame.reborrow())?;
             }
         } else {
             let mut j0 = 0_usize;
@@ -1050,12 +1101,12 @@ pub(crate) fn factor_supernodal(
                     let k = s0 + col;
 
                     for prev in j0..col {
-                        let l_cp = l_s[prev * h_s + col];
+                        let l_cp = l11[prev * n_s + col];
                         let prev_probe = probes[s0 + prev];
                         probes[k].add(l_cp, prev_probe);
                         if l_cp != 0.0 {
-                            let (left_part, right_part) = l_s.split_at_mut(col * h_s);
-                            let src_prev = &left_part[prev * h_s + col..prev * h_s + j1];
+                            let (left_part, right_part) = l11.split_at_mut(col * n_s);
+                            let src_prev = &left_part[prev * n_s + col..prev * n_s + j1];
                             let dst_cur = &mut right_part[col..j1];
                             for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
                                 *dst = (-l_cp).mul_add(src, *dst);
@@ -1063,7 +1114,7 @@ pub(crate) fn factor_supernodal(
                         }
                     }
 
-                    let d = l_s[col * h_s + col];
+                    let d = l11[col * n_s + col];
                     if !d.is_finite() {
                         if d.is_sign_negative() {
                             return Err(Error::NotPositiveDefinite {
@@ -1088,11 +1139,12 @@ pub(crate) fn factor_supernodal(
                         verify_suspect_supernode_pivot(
                             sym,
                             &l_values[..sym.l_col_ptr[s0]],
-                            l_s,
+                            l11,
+                            l21,
                             s0,
                             s1,
                             n_s,
-                            h_s,
+                            m_s,
                             r_s_slice,
                             k,
                             d,
@@ -1113,21 +1165,23 @@ pub(crate) fn factor_supernodal(
                         *fused = true;
                         certified_mask |= 1_u64 << c;
                         l_kk = cert_col.diagonal();
-                        l_s[col * h_s + col] = l_kk;
+                        l11[col * n_s + col] = l_kk;
                         let get = |i: usize, j: usize| {
                             let (hi, lo) = (i.max(j), i.min(j));
                             (sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1])
                                 .find(|&pos| sym.c_row_idx[pos] == hi)
                                 .map_or(0.0, |pos| c_values[pos])
                         };
-                        for r in (col + 1)..h_s {
-                            let g_row = if r < n_s { s0 + r } else { r_s_slice[r - n_s] };
-                            l_s[col * h_s + r] = cert_col.edge(g_row, get)?;
+                        for r in (col + 1)..n_s {
+                            l11[col * n_s + r] = cert_col.edge(s0 + r, get)?;
+                        }
+                        for (off, &g_row) in r_s_slice.iter().enumerate() {
+                            l21[col * m_s + off] = cert_col.edge(g_row, get)?;
                         }
                     } else {
-                        l_s[col * h_s + col] = l_kk;
+                        l11[col * n_s + col] = l_kk;
                         for r in (col + 1)..j1 {
-                            let quot = l_s[col * h_s + r] / l_kk;
+                            let quot = l11[col * n_s + r] / l_kk;
                             if !quot.is_finite() {
                                 return Err(Error::NumericalInstability {
                                     detail: format!(
@@ -1136,7 +1190,7 @@ pub(crate) fn factor_supernodal(
                                     ),
                                 });
                             }
-                            l_s[col * h_s + r] = quot;
+                            l11[col * n_s + r] = quot;
                         }
                     }
 
@@ -1144,41 +1198,58 @@ pub(crate) fn factor_supernodal(
                     neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
                 }
 
-                if j1 < h_s {
+                if j1 < n_s || m_s > 0 {
                     if certified_mask == 0 {
-                        for c in 0..nb {
-                            diag_tile[c * nb..c * nb + c].fill(0.0);
-                            diag_tile[c * nb + c..(c + 1) * nb].copy_from_slice(
-                                &l_s[(j0 + c) * h_s + j0 + c..(j0 + c) * h_s + j1],
-                            );
+                        if j1 < n_s {
+                            for c in 0..nb {
+                                diag_tile[c * nb + c..(c + 1) * nb].copy_from_slice(
+                                    &l11[(j0 + c) * n_s + j0 + c..(j0 + c) * n_s + j1],
+                                );
+                            }
+                            let l_diag_nb =
+                                MatRef::from_col_major_slice(&diag_tile[..nb * nb], nb, nb)?;
+                            let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+                            let l_below_11 = l11_mat.submatrix_mut(j1, j0, n_s - j1, nb)?;
+                            trsm_lower_t_right_in_place(
+                                l_diag_nb,
+                                l_below_11,
+                                Par::Seq,
+                                &mut empty_ws,
+                            )?;
                         }
-                        let l_diag_nb =
-                            MatRef::from_col_major_slice(&diag_tile[..nb * nb], nb, nb)?;
-                        let panel_mat = MatMut::from_col_major_slice_mut(l_s, h_s, n_s)?;
-                        let l_below_nb = panel_mat.submatrix_mut(j1, j0, h_s - j1, nb)?;
-                        trsm_lower_t_right_in_place(
-                            l_diag_nb,
-                            l_below_nb,
-                            Par::Seq,
-                            &mut empty_ws,
-                        )?;
+                        if m_s > 0 {
+                            let l11_ref = MatRef::from_col_major_slice(l11, n_s, n_s)?;
+                            let l_diag_nb = l11_ref.submatrix(j0, j0, nb, nb)?;
+                            let l21_mat = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
+                            let l_below_21 = l21_mat.subcols_mut(j0, nb)?;
+                            trsm_lower_t_right_in_place(
+                                l_diag_nb,
+                                l_below_21,
+                                Par::Seq,
+                                &mut empty_ws,
+                            )?;
+                        }
                     } else {
                         for c in 0..nb {
                             let col = j0 + c;
                             let k = s0 + col;
-                            let l_kk = l_s[col * h_s + col];
+                            let l_kk = l11[col * n_s + col];
                             if (certified_mask & (1_u64 << c)) == 0 {
                                 for prev in j0..col {
-                                    let l_cp = l_s[prev * h_s + col];
+                                    let l_cp = l11[prev * n_s + col];
                                     if l_cp != 0.0 {
-                                        for r in j1..h_s {
-                                            l_s[col * h_s + r] = (-l_cp)
-                                                .mul_add(l_s[prev * h_s + r], l_s[col * h_s + r]);
+                                        for r in j1..n_s {
+                                            l11[col * n_s + r] = (-l_cp)
+                                                .mul_add(l11[prev * n_s + r], l11[col * n_s + r]);
+                                        }
+                                        for r in 0..m_s {
+                                            l21[col * m_s + r] = (-l_cp)
+                                                .mul_add(l21[prev * m_s + r], l21[col * m_s + r]);
                                         }
                                     }
                                 }
-                                for r in j1..h_s {
-                                    let quot = l_s[col * h_s + r] / l_kk;
+                                for r in j1..n_s {
+                                    let quot = l11[col * n_s + r] / l_kk;
                                     if !quot.is_finite() {
                                         return Err(Error::NumericalInstability {
                                             detail: format!(
@@ -1186,7 +1257,18 @@ pub(crate) fn factor_supernodal(
                                             ),
                                         });
                                     }
-                                    l_s[col * h_s + r] = quot;
+                                    l11[col * n_s + r] = quot;
+                                }
+                                for r in 0..m_s {
+                                    let quot = l21[col * m_s + r] / l_kk;
+                                    if !quot.is_finite() {
+                                        return Err(Error::NumericalInstability {
+                                            detail: format!(
+                                                "non-finite off-diagonal Cholesky factor entry at col {k}"
+                                            ),
+                                        });
+                                    }
+                                    l21[col * m_s + r] = quot;
                                 }
                             }
                         }
@@ -1196,8 +1278,8 @@ pub(crate) fn factor_supernodal(
                         let col = j0 + c;
                         let k = s0 + col;
                         let pk = probes[k];
-                        let col_slice = &l_s[col * h_s..(col + 1) * h_s];
-                        for (r_off, &val) in col_slice[j1..n_s].iter().enumerate() {
+                        let col_11 = &l11[col * n_s..(col + 1) * n_s];
+                        for (r_off, &val) in col_11[j1..n_s].iter().enumerate() {
                             if !val.is_finite() {
                                 return Err(Error::NumericalInstability {
                                     detail: format!(
@@ -1208,25 +1290,28 @@ pub(crate) fn factor_supernodal(
                             }
                             probes[s0 + j1 + r_off].add(val, pk);
                         }
-                        for (&g_row, &val) in r_s_slice.iter().zip(&col_slice[n_s..h_s]) {
-                            if !val.is_finite() {
-                                return Err(Error::NumericalInstability {
-                                    detail: format!(
-                                        "non-finite off-diagonal Cholesky factor entry at ({g_row}, {k})"
-                                    ),
-                                });
+                        if m_s > 0 {
+                            let col_21 = &l21[col * m_s..(col + 1) * m_s];
+                            for (&g_row, &val) in r_s_slice.iter().zip(col_21) {
+                                if !val.is_finite() {
+                                    return Err(Error::NumericalInstability {
+                                        detail: format!(
+                                            "non-finite off-diagonal Cholesky factor entry at ({g_row}, {k})"
+                                        ),
+                                    });
+                                }
+                                probes[g_row].add(val, pk);
                             }
-                            probes[g_row].add(val, pk);
                         }
                     }
                 }
 
                 if j1 < n_s {
                     let trail_n = n_s - j1;
-                    let panel_mat = MatMut::from_col_major_slice_mut(l_s, h_s, n_s)?;
-                    let (left_cols, mut right_cols) = panel_mat.split_at_col_mut(j1)?;
-                    let l_sub_diag = left_cols.as_ref().submatrix(j1, j0, trail_n, nb)?;
-                    let l_trail_diag = right_cols.reborrow_mut().subrows_mut(j1, trail_n)?;
+                    let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+                    let (left_11, right_11) = l11_mat.split_at_col_mut(j1)?;
+                    let l_sub_diag = left_11.as_ref().submatrix(j1, j0, trail_n, nb)?;
+                    let l_trail_diag = right_11.subrows_mut(j1, trail_n)?;
 
                     if trail_n <= 96 {
                         gemmt_lower_into_with_frame(
@@ -1250,11 +1335,12 @@ pub(crate) fn factor_supernodal(
                     }
 
                     if m_s > 0 {
-                        let l_off_pan = left_cols.as_ref().submatrix(n_s, j0, m_s, nb)?;
-                        let l_trail_off = right_cols.subrows_mut(n_s, m_s)?;
+                        let l21_mat = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
+                        let (left_21, right_21) = l21_mat.split_at_col_mut(j1)?;
+                        let l_off_pan = left_21.as_ref().subcols(j0, nb)?;
                         gemm_into_with_frame(
                             1.0,
-                            l_trail_off,
+                            right_21,
                             -1.0,
                             l_off_pan,
                             l_sub_diag.transpose(),
@@ -1268,7 +1354,7 @@ pub(crate) fn factor_supernodal(
             }
         }
 
-        // Immediately extract exact structural nonzeros of `s` while `l_s` is hot in L1/L2 cache!
+        // Immediately extract exact structural nonzeros of `s` while `l11` and `l21` are hot!
         let ext_start = sn.sn_extract_ptr[s] as usize;
         let ext_end = sn.sn_extract_ptr[s + 1] as usize;
         extract_supernode_to_exact_csc(
@@ -1276,18 +1362,15 @@ pub(crate) fn factor_supernodal(
             &sn.extract_runs[ext_start..ext_end],
             &sn.extract_rel_rows,
             s0,
-            h_s,
-            l_s,
+            n_s,
+            m_s,
+            l11,
+            l21,
             l_values,
         );
 
-        // Push compact `m_s × n_s` off-diagonal block `L_21^{(s)}` onto the multifrontal stack.
+        // `L_21^{(s)}` is already in place inside `l21_buf[l21_s_base..]`; link directly!
         if m_s > 0 {
-            let l21_base = sn.sn_l21_offset[s];
-            for col in 0..n_s {
-                l21_buf[l21_base + col * m_s..l21_base + (col + 1) * m_s]
-                    .copy_from_slice(&l_s[col * h_s + n_s..(col + 1) * h_s]);
-            }
             let first_target = sn.col_to_sn[r_s_slice[0]] as usize;
             desc_next[s] = desc_head[first_target];
             desc_head[first_target] = s as u32;
@@ -1699,6 +1782,17 @@ mod tests {
     }
 
     #[test]
+    fn relaxed_supernodal_3d_neighboring_cubes_match_simplicial() {
+        // Odd (7^3 = 343) and even (8^3 = 512) 3D cubes exercise 8-wide leaf amalgamation,
+        // zero-copy L21_INIT_TAG assembly inside l21_buf, multi-run L21 subtraction, and
+        // SUPER_NB = 48 panel boundaries against exact 4-column simplicial elimination.
+        for side in [7_usize, 8] {
+            let g = build_3d_grid(side, true);
+            assert_supernodal_matches_simplicial(&format!("grid3d_{side}cube"), &g, 1e-12);
+        }
+    }
+
+    #[test]
     #[ignore = "manual release profiling breakdown for 3D Poisson supernodal stages"]
     #[allow(
         clippy::print_stdout,
@@ -1706,6 +1800,35 @@ mod tests {
     )]
     fn profile_3d_poisson_breakdown() {
         use std::time::Instant;
+
+        let build_bench_3d = |side: usize| -> CscMat {
+            let plane = side * side;
+            let n = plane * side;
+            let mut triplets = Vec::with_capacity(7 * n);
+            for z in 0..side {
+                for y in 0..side {
+                    for x in 0..side {
+                        let idx = z * plane + y * side + x;
+                        let mut deg = 0.0_f64;
+                        for (cond, nb) in [
+                            (z > 0, idx.wrapping_sub(plane)),
+                            (z + 1 < side, idx + plane),
+                            (y > 0, idx.wrapping_sub(side)),
+                            (y + 1 < side, idx + side),
+                            (x > 0, idx.wrapping_sub(1)),
+                            (x + 1 < side, idx + 1),
+                        ] {
+                            if cond {
+                                triplets.push((nb, idx, -1.0));
+                                deg += 1.0;
+                            }
+                        }
+                        triplets.push((idx, idx, deg + 0.01));
+                    }
+                }
+            }
+            CscMat::from_triplets(n, n, &triplets).unwrap()
+        };
 
         let g2 = build_2d_grid(50);
         {
@@ -1731,10 +1854,11 @@ mod tests {
             );
         }
 
-        for side in [10_usize, 15, 16, 17, 24, 32] {
-            let a = build_3d_grid(side, false);
+        for side in [10_usize, 15, 16, 17, 23, 24, 25, 32] {
+            let a = build_bench_3d(side);
             let view = a.as_view();
             let n = a.nrows();
+            let rhs: Vec<f64> = (0..n).map(|i| (i as f64 * 0.17).sin()).collect();
 
             let samples = if side >= 32 { 3 } else { 5 };
             let mut t_sym = Vec::new();
@@ -1769,39 +1893,60 @@ mod tests {
             let mut t_full = Vec::new();
             for _ in 0..samples {
                 let t0 = Instant::now();
-                let f = SparseCholesky::factor(&a).unwrap();
-                std::hint::black_box(&f);
+                let x = SparseCholesky::factor(&a)
+                    .and_then(|f| f.solve(&rhs))
+                    .unwrap();
+                std::hint::black_box(&x);
                 t_full.push(t0.elapsed().as_secs_f64() * 1e6);
             }
             t_full.sort_by(f64::total_cmp);
 
             let mut sn_flops = 0_u128;
+            let mut stored_lower_sum = 0_usize;
+            let mut hist = [0_usize; 6];
             for s in 0..sn.n_super {
                 let s1 = sn.sn_col_ptr[s + 1];
-                let n_s = (s1 - sn.sn_col_ptr[s]) as u128;
+                let n_s = s1 - sn.sn_col_ptr[s];
                 let m_s = sn_off_rows(
                     &sym.inner.row_starts,
                     &sym.inner.l_col_ptr,
                     &sym.inner.l_row_idx,
                     s1,
                 )
-                .len() as u128;
-                sn_flops += (n_s * n_s * n_s) / 3 + m_s * n_s * n_s + m_s * m_s * n_s;
+                .len();
+                stored_lower_sum += n_s * (n_s + 1) / 2 + m_s * n_s;
+                let (ns128, ms128) = (n_s as u128, m_s as u128);
+                sn_flops +=
+                    (ns128 * ns128 * ns128) / 3 + ms128 * ns128 * ns128 + ms128 * ms128 * ns128;
+                let b = match n_s {
+                    1..=4 => 0,
+                    5..=8 => 1,
+                    9..=32 => 2,
+                    33..=64 => 3,
+                    65..=128 => 4,
+                    _ => 5,
+                };
+                hist[b] += 1;
             }
 
             println!(
-                "3D side={side} (N={n}): exact_nnz={}, sn_flops={:.1}M ({:.2}GF/s), front_kb={}, peak_l21_kb={}, n_super={}, max_w={}, ws_kb={} | analyze_med={:.0} us, refactor_med={:.0} us, auto_full_med={:.0} us",
+                "3D side={side} (N={n}): exact_nnz={}, pad_nnz={} ({:.1}%), l_row_idx={}, ext_runs={}, ext_rel={}, sn_flops={:.1}M ({:.2}GF/s), front_kb={}, peak_l21_kb={}, n_super={}, ws_kb={} | analyze={:.0} us, refactor={:.0} us, full+solve={:.0} us (min={:.0} us) | hist={hist:?}",
                 sym.nnz_l(),
+                stored_lower_sum,
+                100.0 * (stored_lower_sum as f64 / sym.nnz_l() as f64 - 1.0),
+                sym.inner.l_row_idx.len(),
+                sn.extract_runs.len(),
+                sn.extract_rel_rows.len(),
                 sn_flops as f64 / 1e6,
                 (sn_flops as f64 / 1e9) / (t_refac[samples / 2] * 1e-6),
                 (sn.max_front_elems * 8) / 1024,
                 (sn.peak_l21_elems * 8) / 1024,
                 sn.n_super,
-                sn.max_front_width,
                 ws_bytes / 1024,
                 t_sym[samples / 2],
                 t_refac[samples / 2],
                 t_full[samples / 2],
+                t_full[0],
             );
         }
     }

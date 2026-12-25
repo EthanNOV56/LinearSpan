@@ -597,11 +597,11 @@ fn main() -> Result<(), String> {
     }
     check_zero_allocs("mixed scale solve_spd_cg_into", alloc_count())?;
 
-    // Relaxed supernodal BLAS-3 SparseCholesky (3D 12x12x12 grid, N = 1,728): verify strictly 0
-    // heap allocations across diagonally-dominant recursive BLAS-3 refactor_into, non-dominant
+    // Relaxed supernodal BLAS-3 SparseCholesky (odd 3D 13x13x13 grid, N = 2,197): verify strictly 0
+    // heap allocations across diagonally-dominant blocked BLAS-3 refactor_into, non-dominant
     // PivotProbe BLAS-3 refactor_into, ordinary <-> 1e-300 extreme-scale transitions, solve_into,
     // solve_mat_into (K = 17), selected_inverse_into, inverse_diag_into, and trace(A^-1 B).
-    let side_3d = 12_usize;
+    let side_3d = 13_usize;
     let n_3d = side_3d * side_3d * side_3d;
     let mut trip_3d = Vec::with_capacity(4 * n_3d);
     let mut trip_3d_nondom = Vec::with_capacity(4 * n_3d);
