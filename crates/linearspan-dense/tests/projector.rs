@@ -1251,7 +1251,349 @@ fn check_extreme_scales_and_compensated_cancellation() -> Result<()> {
         )?;
     }
 
+    // 4. Multi-RHS 4-column SIMD + remainder compensated block-mean cancellation (`[1e15, 1, -1e15]`)
+    let ids_2blk = [0_usize, 0, 0, 1, 1, 1];
+    let p_part6 = WeightedOrthogonalProjector::build(
+        6,
+        IndicatorSubspace::Partition {
+            block_ids: &ids_2blk,
+            num_blocks: 2,
+        },
+        None,
+        Mat::zeros(6, 0).as_ref(),
+        None,
+    )?;
+    let y_cancel_mat = Mat::from_fn(6, 7, |i, c| {
+        let scale = (c + 1) as f64;
+        match i % 3 {
+            0 => 1e15 * scale,
+            1 => scale,
+            _ => -1e15 * scale,
+        }
+    });
+    let mut out_cancel_mat = Mat::from_fn(6, 7, |_, _| f64::NAN);
+    let mut ws_cancel = Workspace::with_capacity_bytes(p_part6.project_mat_workspace_bytes(7)?)?;
+    p_part6.project_mat_into(
+        y_cancel_mat.as_ref(),
+        out_cancel_mat.as_mut(),
+        &mut ws_cancel,
+    )?;
+    for c in 0..7 {
+        let want = (2.0 / 3.0) * ((c + 1) as f64);
+        for &r_idx in &[1_usize, 4] {
+            check(
+                (out_cancel_mat[(r_idx, c)] - want).abs() <= 1e-13 * ((c + 1) as f64),
+                format!(
+                    "multi-RHS 1e15 block-mean cancellation failed at ({r_idx}, {c}): got {}, want {want}",
+                    out_cancel_mat[(r_idx, c)]
+                ),
+            )?;
+        }
+    }
+
     Ok(())
+}
+
+fn check_kahan_parlett_near_subspace_and_large_regimes() -> Result<()> {
+    let mut rng = Rng(0x2026_0536);
+
+    // 1. Odd dimensions `m = 257, B = 23, k = 13, ncols = 19`, kappa(X) = 1e8, kappa(W) = 1e6:
+    // explicitly verifies Kahan-Parlett Pass-2 re-orthogonalization on near-subspace columns
+    // (where single-pass projection without Pass 2 loses ~8 digits of orthogonality relative to
+    // ||y_perp||_W), mixed sparse/majority/all cancellation batches, strided NaN-padded views,
+    // row-major views, and `CountingAllocator == 0`.
+    let m = 257_usize;
+    let num_blocks = 23_usize;
+    let k = 13_usize;
+    let ncols = 19_usize;
+
+    let block_ids: Vec<usize> = (0..m)
+        .map(|i| match i {
+            0 => 4,  // singleton
+            1 => 17, // singleton
+            _ => {
+                // Leave block 11 empty; distribute remaining rows across 20 multi-row blocks.
+                let b = (i * 7 + 3) % 20;
+                match b {
+                    0..=3 => b,
+                    4..=9 => b + 1,   // skip 4
+                    10..=14 => b + 2, // skip 11
+                    _ => b + 3,       // skip 17
+                }
+            }
+        })
+        .collect();
+    let weights: Vec<f64> = (0..m)
+        .map(|i| {
+            let t = ((i * 29 + 11) % m) as f64 / ((m - 1) as f64);
+            1e6_f64.powf(t - 0.5)
+        })
+        .collect();
+    let ind = IndicatorSubspace::Partition {
+        block_ids: &block_ids,
+        num_blocks,
+    };
+
+    let u_orth = ThinSvd::factor_thin(rng.mat(m, k, 1.0).as_ref())?
+        .u()
+        .to_owned_mat();
+    let v_orth = ThinSvd::factor_thin(rng.mat(k, k, 1.0).as_ref())?
+        .u()
+        .to_owned_mat();
+    let svals: Vec<f64> = (0..k)
+        .map(|j| 1e8_f64.powf(-(j as f64) / ((k - 1) as f64)))
+        .collect();
+    let x = Mat::from_fn(m, k, |i, j| {
+        let mut s = 0.0_f64;
+        for l in 0..k {
+            s += u_orth[(i, l)] * svals[l] * v_orth[(j, l)];
+        }
+        s / weights[i].sqrt() + 0.75 * (block_ids[i] as f64)
+    });
+
+    let proj = WeightedOrthogonalProjector::build(m, ind, Some(&weights), x.as_ref(), None)?;
+    check(proj.basis_rank() == k, "expected full basis_rank == 13")?;
+
+    // Build unit-W-norm `z_perp` strictly in (E + span(X))^{\perp_W} and unit-W-norm `u_par`
+    // strictly in span((I - P_E^W) X).
+    let z_raw = rng.vec(m, 1.0);
+    let z_proj = proj.project(&z_raw)?;
+    let zn = w_norm(z_proj.as_slice(), Some(&weights))?;
+    let z_perp: Vec<f64> = z_proj.as_slice().iter().map(|&v| v / zn).collect();
+
+    let p_ind_only = WeightedOrthogonalProjector::build(
+        m,
+        ind,
+        Some(&weights),
+        Mat::zeros(m, 0).as_ref(),
+        None,
+    )?;
+    let coeff_x = rng.vec(k, 1.0);
+    let x_comb: Vec<f64> = (0..m)
+        .map(|i| (0..k).map(|j| x[(i, j)] * coeff_x[j]).sum())
+        .collect();
+    let u_par_step1 = p_ind_only.project(&x_comb)?;
+    let u_par_perp = proj.project(u_par_step1.as_slice())?;
+    let u_par_diff: Vec<f64> = u_par_step1
+        .as_slice()
+        .iter()
+        .zip(u_par_perp.as_slice())
+        .map(|(&a, &b)| a - b)
+        .collect();
+    let u_par_raw = p_ind_only.project(&u_par_diff)?;
+    let un = w_norm(u_par_raw.as_slice(), Some(&weights))?;
+    let u_par: Vec<f64> = u_par_raw.as_slice().iter().map(|&v| v / un).collect();
+
+    let eps_list = [1e-1, 1e-2, 1e-4, 1e-6, 1e-8, 1e-10, 1e-12, 1e-14, 0.0];
+
+    // Mixed batch: non-cancelling, threshold-straddling (0.20 vs 0.30), multi-decade cancellation,
+    // exact zero column, and ordinary random columns.
+    let y_mixed = Mat::from_fn(m, ncols, |i, c| match c {
+        0 => z_perp[i],
+        1 => 0.20_f64.sqrt() * u_par[i] + 0.80_f64.sqrt() * z_perp[i],
+        2 => 0.30_f64.sqrt() * u_par[i] + 0.70_f64.sqrt() * z_perp[i],
+        3..=11 => {
+            let eps = eps_list[c - 3];
+            50.0 * (block_ids[i] as f64 + 1.0) + u_par[i] + eps * z_perp[i]
+        }
+        12 => 0.0,
+        _ => ((i * 17 + c * 31 + 5) as f64 * 0.23).sin(),
+    });
+    // Sparse-cancellation batch (only 2 of 19 columns cancel -> per-column gemv Pass 2 path).
+    let y_sparse = Mat::from_fn(m, ncols, |i, c| match c {
+        5 => 25.0 * (block_ids[i] as f64) + u_par[i] + 1e-8 * z_perp[i],
+        14 => u_par[i] + 1e-11 * z_perp[i],
+        _ => z_perp[i] * ((c + 1) as f64) + 0.1 * u_par[i],
+    });
+    // All-cancelling batch (all 19 columns cancel -> full-panel Pass 2 path).
+    let y_all_cancel = Mat::from_fn(m, ncols, |i, c| {
+        u_par[i] * ((c + 1) as f64) + 1e-8 * ((c + 1) as f64) * z_perp[i]
+    });
+
+    let mut ws_mat = Workspace::with_capacity_bytes(proj.project_mat_workspace_bytes(ncols)?)?;
+    let mut ws_vec = Workspace::with_capacity_bytes(proj.workspace_bytes())?;
+    let mut out_cm = Mat::from_fn(m, ncols, |_, _| f64::NAN);
+    let mut out_rm = Mat::from_fn_row_major(m, ncols, |_, _| f64::NAN);
+    let stride_pad = m + 5;
+    let mut pad_buf = vec![f64::NAN; stride_pad * ncols];
+
+    for (batch_name, y_batch) in [
+        ("mixed_cancel", &y_mixed),
+        ("sparse_cancel", &y_sparse),
+        ("all_cancel", &y_all_cancel),
+    ] {
+        let y_rm = y_batch.to_row_major();
+        let before = snapshot();
+        proj.project_mat_into(y_batch.as_ref(), out_cm.as_mut(), &mut ws_mat)?;
+        proj.project_mat_into(y_rm.as_ref(), out_rm.as_mut(), &mut ws_mat)?;
+        {
+            let out_strided =
+                MatMut::from_strided_slice_mut(&mut pad_buf[2..], m, ncols, 1, stride_pad)?;
+            proj.project_mat_into(y_batch.as_ref(), out_strided, &mut ws_mat)?;
+        }
+        let after = snapshot();
+        check(
+            after == before,
+            format!(
+                "CountingAllocator != 0 on Kahan-Parlett batch {batch_name}: {before:?} -> {after:?}"
+            ),
+        )?;
+
+        let cm_rm_diff = Mat::from_fn(m, ncols, |i, j| out_cm[(i, j)] - out_rm[(i, j)]);
+        let y_frob = frobenius_norm(y_batch.as_ref())?.max(1.0);
+        check(
+            frobenius_norm(cm_rm_diff.as_ref())? <= 1e-14 * y_frob,
+            format!("col-major vs row-major mismatch on {batch_name}"),
+        )?;
+
+        for c in 0..ncols {
+            let y_col: Vec<f64> = (0..m).map(|i| y_batch[(i, c)]).collect();
+            let got_col: Vec<f64> = (0..m).map(|i| out_cm[(i, c)]).collect();
+            let strided_col: Vec<f64> = (0..m).map(|i| pad_buf[c * stride_pad + 2 + i]).collect();
+            check(
+                got_col == strided_col,
+                format!("strided NaN-padded output mismatch on {batch_name} col {c}"),
+            )?;
+
+            let mut y_ip = y_col.clone();
+            let before_v = snapshot();
+            proj.project_in_place(&mut y_ip, &mut ws_vec)?;
+            let after_v = snapshot();
+            check(
+                after_v == before_v,
+                "CountingAllocator != 0 in KP project_in_place",
+            )?;
+
+            // Strict 1e-14 W-orthogonality against both E and all ill-conditioned X columns!
+            let y_inf = inf_norm(&y_col);
+            for b in 0..num_blocks {
+                let (mut sb, mut bsum, mut cnt) = (0.0_f64, 0.0_f64, 0_usize);
+                for (i, &bid) in block_ids.iter().enumerate() {
+                    if bid == b {
+                        sb += weights[i];
+                        bsum += weights[i] * got_col[i];
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    check(
+                        bsum.abs() <= 5e-14 * sb * y_inf.max(1e-300),
+                        format!("{batch_name} col {c} block {b} orth: {:e}", bsum.abs()),
+                    )?;
+                }
+            }
+            let y_wn = w_norm(&y_col, Some(&weights))?;
+            for j in 0..k {
+                let x_j: Vec<f64> = (0..m).map(|i| x[(i, j)]).collect();
+                let x_wn = w_norm(&x_j, Some(&weights))?;
+                let inner: f64 = (0..m).map(|i| weights[i] * got_col[i] * x_j[i]).sum();
+                check(
+                    inner.abs() <= (5e-14 * y_wn * x_wn).max(1e-300),
+                    format!(
+                        "{batch_name} col {c} basis {j} W-orth {:e} > {:e}",
+                        inner.abs(),
+                        5e-14 * y_wn * x_wn
+                    ),
+                )?;
+            }
+        }
+    }
+
+    // On near-subspace columns with eps in [1e-8, 1e-1], verify post-cancellation orthogonality
+    // relative to the residual norm ||y_perp||_W itself (`|<y_perp, u_par>_W| <= 1e-13 * ||y_perp||_W`)!
+    for (idx_e, &eps) in eps_list.iter().take(5).enumerate() {
+        let c = 3 + idx_e;
+        let got_col: Vec<f64> = (0..m).map(|i| out_cm[(i, c)]).collect();
+        let perp_wn = w_norm(&got_col, Some(&weights))?;
+        let par_inner: f64 = (0..m).map(|i| weights[i] * got_col[i] * u_par[i]).sum();
+        check(
+            par_inner.abs() <= 1e-14 * perp_wn,
+            format!(
+                "Kahan-Parlett Pass 2 failed to restore residual orthogonality at eps={eps:e}: |<y_perp, u_par>_W| / ||y_perp||_W = {:e}",
+                par_inner.abs() / perp_wn
+            ),
+        )?;
+    }
+
+    // 2. Large partition (`num_multi = 270 > L1_BLOCK_ACC_CAP = 256` -> CsrPartition) and large
+    // basis rank (`k = 37 > DIRECT_PANEL_MAX_RANK = 32` -> BLAS-3 gemm_into_with_frame + KP),
+    // plus dense block IDs `num_blocks = 600 > 512` with `num_multi = 40 <= 256`.
+    let m_big = 605_usize;
+    let nb_csr = 275_usize;
+    let ids_csr: Vec<usize> = (0..m_big)
+        .map(|i| if i < 5 { 270 + i } else { (i - 5) % 270 })
+        .collect();
+    let w_big: Vec<f64> = (0..m_big).map(|i| 0.5 + 0.1 * (i % 17) as f64).collect();
+    let x_big = rng.mat(m_big, 37, 1.0);
+    let proj_csr = WeightedOrthogonalProjector::build(
+        m_big,
+        IndicatorSubspace::Partition {
+            block_ids: &ids_csr,
+            num_blocks: nb_csr,
+        },
+        Some(&w_big),
+        x_big.as_ref(),
+        None,
+    )?;
+    check(
+        (proj_csr.indicator_rank(), proj_csr.basis_rank()) == (275, 37),
+        "CsrPartition + k=37 ranks",
+    )?;
+    let y_big = Mat::from_fn(m_big, 9, |i, c| {
+        if c == 3 {
+            x_big[(i, 0)] - 2.0 * x_big[(i, 17)] + 1e-7 * ((i + 1) as f64).sin()
+        } else {
+            ((i * 11 + c * 7 + 3) as f64 * 0.19).cos()
+        }
+    });
+    let mut out_big = Mat::zeros(m_big, 9);
+    let mut ws_big = Workspace::with_capacity_bytes(proj_csr.project_mat_workspace_bytes(9)?)?;
+    let b0 = snapshot();
+    proj_csr.project_mat_into(y_big.as_ref(), out_big.as_mut(), &mut ws_big)?;
+    let b1 = snapshot();
+    check(b1 == b0, "CountingAllocator != 0 on CsrPartition + k=37")?;
+    for c in [0_usize, 3, 8] {
+        let yc: Vec<f64> = (0..m_big).map(|i| y_big[(i, c)]).collect();
+        let gc: Vec<f64> = (0..m_big).map(|i| out_big[(i, c)]).collect();
+        check_orthogonality_bounds(
+            IndicatorSubspace::Partition {
+                block_ids: &ids_csr,
+                num_blocks: nb_csr,
+            },
+            Some(&w_big),
+            x_big.as_ref(),
+            &yc,
+            &gc,
+        )?;
+    }
+
+    let ids_dense600: Vec<usize> = (0..200).map(|i| (i % 40) * 13 + 7).collect();
+    let proj_d600 = WeightedOrthogonalProjector::build(
+        200,
+        IndicatorSubspace::Partition {
+            block_ids: &ids_dense600,
+            num_blocks: 600,
+        },
+        Some(&w_big[..200]),
+        x_big.as_ref().submatrix(0, 0, 200, 6)?,
+        None,
+    )?;
+    check(
+        (proj_d600.indicator_rank(), proj_d600.basis_rank()) == (40, 6),
+        "dense num_blocks=600 -> CompactPartition ranks",
+    )?;
+    let y200 = rng.vec(200, 1.0);
+    let p200 = proj_d600.project(&y200)?;
+    check_orthogonality_bounds(
+        IndicatorSubspace::Partition {
+            block_ids: &ids_dense600,
+            num_blocks: 600,
+        },
+        Some(&w_big[..200]),
+        x_big.as_ref().submatrix(0, 0, 200, 6)?,
+        &y200,
+        p200.as_slice(),
+    )
 }
 
 #[test]
@@ -1260,5 +1602,6 @@ fn weighted_orthogonal_projector_full_suite() -> Result<()> {
     check_validation_and_atomic_fail_closed()?;
     check_structural_edge_cases()?;
     check_ill_conditioned_and_dense_qr_parity()?;
-    check_extreme_scales_and_compensated_cancellation()
+    check_extreme_scales_and_compensated_cancellation()?;
+    check_kahan_parlett_near_subspace_and_large_regimes()
 }
