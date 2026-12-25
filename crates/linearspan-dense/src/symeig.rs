@@ -27,6 +27,7 @@ mod pencil;
 mod psd;
 mod qr_iter;
 pub(crate) mod sbr;
+mod sbr_stage1;
 mod sturm;
 pub(crate) mod tridiag;
 
@@ -47,6 +48,14 @@ use crate::{ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat};
 // and WY slabs can share the pool from the first D&C size.
 const PARALLEL_BASIS_MIN: usize = 224;
 
+/// Minimum matrix order for multi-threaded `SymEig` dispatch (`2 * 192^2 * 8 B = 576 KiB`,
+/// exceeding per-core 512 KiB L2 cache; smaller matrices complete in `< 1 ms` sequentially where
+/// multi-phase pool barriers have negative ROI).
+#[cfg(not(miri))]
+const SYMEIG_PAR_MIN: usize = 192;
+#[cfg(miri)]
+const SYMEIG_PAR_MIN: usize = 1;
+
 fn parallel_basis(n: usize, par: Par) -> bool {
     if !cfg!(feature = "rayon") || n < SYMEIG_DC_THRESHOLD {
         return false;
@@ -55,15 +64,15 @@ fn parallel_basis(n: usize, par: Par) -> bool {
     workers >= 4 || (workers >= 2 && n >= PARALLEL_BASIS_MIN)
 }
 
-fn use_wy_slabs(n: usize, par: Par) -> bool {
-    crate::spectral::slab_wy(n, par) || parallel_basis(n, par)
-}
-
-/// Resolve [`Par::Auto`] once against the whole $n \times n$ factorization work threshold so
+/// Resolve [`Par::Auto`] and sub-L2 matrix orders once against the whole $n \times n$
+/// factorization work threshold so sub-millisecond solves avoid multi-barrier pool overhead while
 /// inner panel updates (`syr2k_lower_into`) and Cuppen D&C half-block GEMMs (`dlaed3`) are not
 /// re-gated against the rectangular standalone `32M`-FMA GEMM cutoff.
 #[inline]
 pub(super) fn resolve_symeig_par(n: usize, par: Par) -> Par {
+    if n < SYMEIG_PAR_MIN {
+        return Par::Seq;
+    }
     let effective = match par {
         Par::Auto => auto_factor_par(n, n),
         other => other,
@@ -298,11 +307,11 @@ pub(super) fn copy_lower_strided<const ROW_MAJOR: bool>(
     n: usize,
     par: Par,
 ) -> Result<()> {
-    let copy = |lo: usize, batch: &mut [f64]| {
+    let copy = |lo: usize, batch: &mut [f64], ld_out: usize| {
         const STRIPE: usize = 32;
         for start in (lo..n).step_by(STRIPE) {
             let end = n.min(start + STRIPE);
-            for (j, col) in (lo..end).zip(batch.chunks_exact_mut(n)) {
+            for (j, col) in (lo..end).zip(batch.chunks_exact_mut(ld_out)) {
                 for i in start.max(j)..end {
                     let (aij, aji) = if ROW_MAJOR {
                         (input[i * ld + j], input[j * ld + i])
@@ -314,18 +323,19 @@ pub(super) fn copy_lower_strided<const ROW_MAJOR: bool>(
             }
         }
     };
-    if n <= tridiag::PARALLEL_SYMV_MIN || par.partition_budget() < 2 {
-        copy(0, work);
+    let ld_out = work.len() / n.max(1);
+    if n <= tridiag::PARALLEL_COPY_MIN || par.partition_budget() < 2 {
+        copy(0, work, ld_out);
         return Ok(());
     }
     let [i, j, k] = tridiag::lower_cuts(n);
-    let (a, rest) = work.split_at_mut(i * n);
-    let (b, rest) = rest.split_at_mut((j - i) * n);
-    let (c, d) = rest.split_at_mut((k - j) * n);
+    let (a, rest) = work.split_at_mut(i * ld_out);
+    let (b, rest) = rest.split_at_mut((j - i) * ld_out);
+    let (c, d) = rest.split_at_mut((k - j) * ld_out);
     let mut jobs = [(0, a), (i, b), (j, c), (k, d)];
     crate::spectral::parallel_segments(par, &mut jobs, 2, |_, group| {
         for (start, cols) in group {
-            copy(*start, cols);
+            copy(*start, cols, ld_out);
         }
         Ok(())
     })
@@ -540,19 +550,23 @@ impl SymEig {
             resize(off_diag, n, 0.0)?;
             resize(taus, n - 2, 0.0)?;
             if reduced {
-                let mut needed = crate::spectral::merge_bytes(n, n, 1, par)?;
+                let mut needed = if reusable || use_sbr {
+                    crate::spectral::merge_bytes(n, n, 1, par)?
+                } else {
+                    dc::dc_ws_only_bytes(n, par)?
+                };
                 if use_sbr {
                     needed = needed
                         .max(sbr::sy2sb_frame_bytes(n, sbr::SBR_B_LARGE, par)?)
                         .max(sbr::wy2_wy1_workspace_bytes(n, sbr::SBR_B_LARGE, par)?);
+                } else {
+                    needed = needed.max(tridiag::accumulate_tridiag_q_ws_bytes(n, par)?);
                 }
                 ws.preallocate(needed)?;
                 if reusable {
                     merge.reserve(n, par)?;
                     if use_sbr {
                         sbr.prepare(n, sbr::SBR_B_LARGE)?;
-                    } else if use_wy_slabs(n, par) {
-                        wy.prepare(n - 1, n, SYMEIG_NB, par)?;
                     }
                 }
             } else if reusable && n > SYMEIG_NB + 1 {
@@ -624,7 +638,7 @@ impl SymEig {
         let global_shift = if use_sbr && reduced {
             let tridiagonal_input = work
                 .try_as_col_major_slice()
-                .is_some_and(|s| is_tridiagonal_lower(s, n));
+                .is_some_and(|s| is_tridiagonal_lower(s, n, n));
             sbr::factor_symeig_sbr_equilibrated(
                 work.as_mut(),
                 d,
@@ -651,7 +665,12 @@ impl SymEig {
                 .map_err(internal_error)?;
             let global_shift = scaling.restore_pairs(d, e, taus);
             if reduced {
-                tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge).map_err(internal_error)?;
+                if reusable {
+                    tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge).map_err(internal_error)?;
+                } else {
+                    dc::tridiag_eig_dc_ws_only(d, e, q.as_mut(), par, ws)
+                        .map_err(internal_error)?;
+                }
             }
             accumulate_tridiag_q_in_place(work.as_ref(), taus, q.as_mut(), reduced, par, ws, wy)
                 .map_err(internal_error)?;
@@ -1131,14 +1150,26 @@ fn solve_symmetric_pair_values_only(a: MatRef<'_, f64>, roots: &mut [f64]) -> Re
     Ok(())
 }
 
-/// Check whether a column-major lower-triangular matrix is genuinely tridiagonal (`A[i, j] == 0`
-/// for all `i >= j + 2`) BEFORE Stage-1/Stage-2 band reduction mutates `work`.
-fn is_tridiagonal_lower(work_col_major: &[f64], n: usize) -> bool {
+/// Check whether a column-major lower-triangular matrix with column stride `ld` is genuinely
+/// tridiagonal (`A[i, j] == 0` for all `i >= j + 2`) BEFORE Stage-1/Stage-2 band reduction mutates `work`.
+fn is_tridiagonal_lower(work_col_major: &[f64], ld: usize, n: usize) -> bool {
     (0..n.saturating_sub(2)).all(|j| {
-        work_col_major[j * n + j + 2..(j + 1) * n]
+        work_col_major[j * ld + j + 2..j * ld + n]
             .iter()
             .all(|&v| v == 0.0)
     })
+}
+
+/// Padded column stride for values-only SBR internal `work` buffer: adds one 64-byte cache line
+/// (`+8` `f64`s) whenever `n >= SYMEIG_SBR_VALUES_THRESHOLD` is a multiple of `64` floats,
+/// eliminating power-of-two L1d/L2/dTLB set-associative conflict misses during Stage-1 panels.
+#[inline]
+pub(super) const fn values_only_work_ld(n: usize) -> usize {
+    if !cfg!(miri) && n >= sbr::SYMEIG_SBR_VALUES_THRESHOLD && n.is_multiple_of(64) {
+        n + 8
+    } else {
+        n
+    }
 }
 
 /// Sufficient 64-byte aligned [`Workspace`] byte capacity for [`symeig_values_only_into`] on an
@@ -1152,8 +1183,9 @@ pub(crate) fn symeig_values_only_workspace_bytes<'exec>(
     }
     par.into().run(|par| {
         let par = resolve_symeig_par(n, par);
-        let nn = n.checked_mul(n).ok_or_else(symeig_alloc_overflow)?;
-        let work_bytes = Workspace::bytes_for::<f64>(nn)?;
+        let ld_work = values_only_work_ld(n);
+        let work_elems = ld_work.checked_mul(n).ok_or_else(symeig_alloc_overflow)?;
+        let work_bytes = Workspace::bytes_for::<f64>(work_elems)?;
         let d_bytes = Workspace::bytes_for::<f64>(n)?;
         let e_bytes = Workspace::bytes_for::<f64>(n)?;
 
@@ -1192,7 +1224,16 @@ pub(crate) fn symeig_values_only_workspace_bytes<'exec>(
             0
         };
 
-        let transient = reduce_1stage.max(reduce_2stage).max(sturm_bytes);
+        let dc_vals_bytes = if n >= SYMEIG_DC_THRESHOLD {
+            sbr::dc_values_only_frame_bytes(n)?
+        } else {
+            0
+        };
+
+        let transient = reduce_1stage
+            .max(reduce_2stage)
+            .max(sturm_bytes)
+            .max(dc_vals_bytes);
         work_bytes
             .checked_add(d_bytes)
             .and_then(|v| v.checked_add(e_bytes))
@@ -1243,11 +1284,12 @@ pub(crate) fn compute_symeig_values_only(
         return Ok(());
     }
 
+    let ld_work = values_only_work_ld(n);
+    let work_elems = ld_work.checked_mul(n).ok_or_else(symeig_alloc_overflow)?;
     let base_needed = symeig_values_only_workspace_bytes(n, par)?;
     let needed = match forced_sbr_band {
         Some(b) => {
-            let nn = n.checked_mul(n).ok_or_else(symeig_alloc_overflow)?;
-            let b_work = Workspace::bytes_for::<f64>(nn)?;
+            let b_work = Workspace::bytes_for::<f64>(work_elems)?;
             let b_vec = Workspace::bytes_for::<f64>(n)?;
             let b_ab = Workspace::bytes_for::<f64>(
                 (2 * b).checked_mul(n).ok_or_else(symeig_alloc_overflow)?,
@@ -1264,7 +1306,7 @@ pub(crate) fn compute_symeig_values_only(
         None => base_needed,
     };
     let frame = ws.try_scope(needed)?;
-    let (work_slice, f1) = frame.try_alloc::<f64>(n * n)?;
+    let (work_slice, f1) = frame.try_alloc::<f64>(work_elems)?;
     let (d_buf, f2) = f1.try_alloc::<f64>(n)?;
     let (e_buf, mut scratch) = f2.try_alloc::<f64>(n)?;
 
@@ -1293,16 +1335,26 @@ pub(crate) fn compute_symeig_values_only(
 
     let scaling = sturm::Scaling::new(a, min_exp, max_exp);
     let mut global_shift = scaling.shift();
+    let sbr_band = match forced_sbr_band {
+        Some(b) => Some(b),
+        None if n >= sbr::SYMEIG_SBR_VALUES_THRESHOLD && !scaling.use_qr() => {
+            Some(sbr::values_only_band(n))
+        }
+        None => None,
+    };
+    let ld_eff = if sbr_band.is_some() { ld_work } else { n };
+    let work_active = &mut work_slice[..ld_eff * n];
+
     if global_shift == 0 {
         if let Some((input, ld)) = a.try_strided_col_major() {
-            copy_lower_strided::<false>(input, ld, work_slice, n, par)?;
+            copy_lower_strided::<false>(input, ld, work_active, n, par)?;
         } else if let Some((input, ld)) = a.try_strided_row_major() {
-            copy_lower_strided::<true>(input, ld, work_slice, n, par)?;
+            copy_lower_strided::<true>(input, ld, work_active, n, par)?;
         } else {
             for j in 0..n {
-                work_slice[j * n + j] = a[(j, j)];
+                work_active[j * ld_eff + j] = a[(j, j)];
                 for i in (j + 1)..n {
-                    work_slice[j * n + i] = symmetric_avg(a[(i, j)], a[(j, i)]);
+                    work_active[j * ld_eff + i] = symmetric_avg(a[(i, j)], a[(j, i)]);
                 }
             }
         }
@@ -1312,10 +1364,10 @@ pub(crate) fn compute_symeig_values_only(
             let end = n.min(start + STRIPE);
             for j in 0..end {
                 if j >= start {
-                    work_slice[j * n + j] = scale_by_pow2_exp(a[(j, j)], global_shift);
+                    work_active[j * ld_eff + j] = scale_by_pow2_exp(a[(j, j)], global_shift);
                 }
                 for i in start.max(j + 1)..end {
-                    work_slice[j * n + i] = if global_shift > 0 {
+                    work_active[j * ld_eff + i] = if global_shift > 0 {
                         0.5 * (scale_by_pow2_exp(a[(i, j)], global_shift)
                             + scale_by_pow2_exp(a[(j, i)], global_shift))
                     } else {
@@ -1326,16 +1378,8 @@ pub(crate) fn compute_symeig_values_only(
         }
     }
 
-    let sbr_band = match forced_sbr_band {
-        Some(b) => Some(b),
-        None if n >= sbr::SYMEIG_SBR_VALUES_THRESHOLD && !scaling.use_qr() => {
-            Some(sbr::values_only_band(n))
-        }
-        None => None,
-    };
-
-    let tridiagonal_input = sbr_band.is_some() && is_tridiagonal_lower(work_slice, n);
-    let work_mat = MatMut::from_col_major_slice_mut(work_slice, n, n)?;
+    let tridiagonal_input = sbr_band.is_some() && is_tridiagonal_lower(work_active, ld_eff, n);
+    let work_mat = MatMut::from_strided_slice_mut(work_active, n, n, 1, ld_eff)?;
     let e = &mut e_buf[..n - 1];
     if let Some(b) = sbr_band {
         let (ab, sbr_frame) = scratch.reborrow().try_alloc::<f64>(2 * b * n)?;
@@ -1364,12 +1408,17 @@ pub(crate) fn compute_symeig_values_only(
         global_shift = scaling.restore_pairs(d_buf, e, taus_active);
     }
 
-    let empty_q = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
-    tridiag_eig_qr(d_buf, e, empty_q).map_err(internal_error)?;
+    if n >= SYMEIG_DC_THRESHOLD && !scaling.use_qr() {
+        sbr::tridiag_eig_dc_values_only(d_buf, e, par, scratch.reborrow())
+            .map_err(internal_error)?;
+    } else {
+        let empty_q = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
+        tridiag_eig_qr(d_buf, e, empty_q).map_err(internal_error)?;
+    }
 
     if scaling.restore(d_buf, global_shift, scratch.reborrow())? {
         let retained = d_buf.iter().filter(|&&value| value != 0.0).count();
-        crate::spectral_rank::check_rank(a, true, retained, work_slice, e_buf)?;
+        crate::spectral_rank::check_rank(a, true, retained, &mut work_slice[..n * n], e_buf)?;
     }
 
     out_eigenvalues.copy_from_slice(d_buf);

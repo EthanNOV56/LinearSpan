@@ -19,17 +19,15 @@
 
 use crate::reuse::resize;
 use crate::spectral::{checked_reflector, parallel_segments};
-use linearspan_blas::blas1::{
-    ordered_dot, transpose_tile_col_to_row, transpose_tile_row_to_col, with_fma,
-};
+use linearspan_blas::blas1::{ordered_dot, with_fma};
 use linearspan_blas::blas2::{gemv_panel_into, symv_lower_panel_into};
 use linearspan_blas::blas3::gemm_workspace_bytes;
 use linearspan_blas::{axpy, householder_reflector};
 use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
-use super::tridiag::{
-    build_panel_wy_t, ger_panel_col_major, sbr_gemm_with_frame as gemm_into_with_frame,
-};
+pub(super) use super::sbr_stage1::{dc_values_only_frame_bytes, tridiag_eig_dc_values_only};
+pub(crate) use super::sbr_stage1::{sy2sb_frame_bytes, sy2sb_with_frame};
+use super::tridiag::{ger_panel_col_major, sbr_gemm_with_frame as gemm_into_with_frame};
 use super::tridiag_eig_qr;
 
 /// Strict dimension-only crossover gating full-eigenvector 2-stage SBR ($N \ge 4096$, where the
@@ -75,23 +73,14 @@ pub(crate) const SBR_MB: usize = 8;
 /// Maximum `rows_tile <= SBR_B_LARGE + SBR_MB - 1` for stack-hoisted `(U_tile, VT_tile)` buffers.
 const MAX_TILE_ROWS: usize = SBR_B_LARGE + SBR_MB;
 
-/// Local phase thickness $H = 6$ ($3 H = 18 \ge 2 m_b = 16$) guaranteeing disjoint `ab` column
-/// intervals across simultaneous wavefront macro-tiles on $W = 4 \cdot \text{strip} + q$.
-const WAVE_H: usize = 6;
-
 /// Maximum concurrent disjoint tiles dispatched per wavefront batch without heap allocation.
 const WAVE_BATCH_CAP: usize = 64;
 
-/// L2-resident symmetric-lower block size (`192 x 192 x 8 B = 288 KiB`, multiple of 32 for AVX2
-/// microkernels) for `symm_lower` and `syr2k_lower` frame updates.
-#[cfg(not(miri))]
-const SYMM_TILE: usize = 192;
-#[cfg(miri)]
-const SYMM_TILE: usize = 32;
-
-/// Minimum total wavefront work (`count * b^2 >= 4096`, ~1.2M FLOPs) before spawning across Rayon
-/// workers; smaller wavefronts run inline with zero barrier overhead and `0`-ULP identical results.
-const MIN_PAR_WAVE_WORK: usize = 4096;
+/// Minimum concurrent disjoint wavefront macro-tiles and step-square work (`count >= 3` and
+/// `count * mw * wave_h * b^2 >= 98_304`) before spawning across Rayon workers; smaller wavefronts
+/// run inline with zero barrier overhead and `0`-ULP identical results.
+const MIN_PAR_WAVE_TILES: usize = 3;
+const MIN_PAR_WAVE_STEP_WORK: usize = 98_304;
 
 /// Column slab width for fused `WY2` + `WY1` eigenvector accumulation.
 const WY_SLAB: usize = 192;
@@ -184,44 +173,6 @@ impl SymSbrScratch {
     }
 }
 
-/// Scratch bytes required in `frame` by [`sy2sb_with_frame`] for an $n \times n$ matrix with
-/// semi-bandwidth `b`.
-pub(crate) fn sy2sb_frame_bytes(n: usize, b: usize, par: Par) -> Result<usize> {
-    if n <= b {
-        return Ok(0);
-    }
-    let m_max = n - b;
-    let two_b = b.checked_mul(2).ok_or_else(alloc_overflow)?;
-    let w_bytes = Workspace::bytes_for::<f64>(m_max.checked_mul(b).ok_or_else(alloc_overflow)?)?;
-    let vw_bytes =
-        Workspace::bytes_for::<f64>(m_max.checked_mul(two_b).ok_or_else(alloc_overflow)?)?;
-    let aux_elems = (m_max.checked_mul(two_b).ok_or_else(alloc_overflow)?).max(
-        m_max
-            .checked_mul(b)
-            .and_then(|v| v.checked_add(3 * b * b))
-            .ok_or_else(alloc_overflow)?,
-    );
-    let wv_bytes = Workspace::bytes_for::<f64>(aux_elems)?;
-    let tile_dim = m_max.min(SYMM_TILE);
-    let tile_bytes = Workspace::bytes_for::<f64>(tile_dim * tile_dim)?;
-
-    let g1 = gemm_workspace_bytes(b, tile_dim, tile_dim, par)?;
-    let g2 = gemm_workspace_bytes(b, m_max, tile_dim, par)?;
-    let g3 = gemm_workspace_bytes(b, tile_dim, m_max, par)?;
-    let g4 = gemm_workspace_bytes(m_max, b, b, par)?;
-    let g5 = gemm_workspace_bytes(b, b, m_max, Par::Seq)?;
-    let g6 = gemm_workspace_bytes(tile_dim, tile_dim, b, par)?;
-    let g7 = gemm_workspace_bytes(m_max, tile_dim, two_b, par)?;
-    let gemm_max = g1.max(g2).max(g3).max(g4).max(g5).max(g6).max(g7);
-
-    w_bytes
-        .checked_add(vw_bytes)
-        .and_then(|v| v.checked_add(wv_bytes))
-        .and_then(|v| v.checked_add(tile_bytes))
-        .and_then(|v| v.checked_add(gemm_max))
-        .ok_or_else(alloc_overflow)
-}
-
 /// Scratch bytes required in `ws` by [`accumulate_sbr_q_in_place`] for an $n \times n$ matrix.
 pub(crate) fn wy2_wy1_workspace_bytes(n: usize, b: usize, par: Par) -> Result<usize> {
     if n <= 2 {
@@ -249,390 +200,15 @@ pub(crate) fn wy_worker_frame_bytes(n: usize, b: usize, width: usize) -> Result<
     let kb = b.min(m_max);
     let w_bytes = Workspace::bytes_for::<f64>(kb * width)?;
     let tail = m_max - kb;
+    let wy1_g0 = gemm_workspace_bytes(kb, width, kb, Par::Seq)?;
     let wy1_g1 = gemm_workspace_bytes(kb, width, tail, Par::Seq)?;
     let wy1_g2 = gemm_workspace_bytes(tail, width, kb, Par::Seq)?;
     let wy1_bytes = w_bytes
         .checked_mul(2)
-        .and_then(|v| v.checked_add(wy1_g1.max(wy1_g2)))
+        .and_then(|v| v.checked_add(wy1_g0.max(wy1_g1).max(wy1_g2)))
         .ok_or_else(alloc_overflow)?;
 
     Ok(wy2_bytes.max(wy1_bytes))
-}
-
-/// Compute $Z^\top = V^\top M_{\text{sym\_lower}}$ (`kb x m`, column-major) reading strictly the
-/// lower triangle ($i \ge j$) of `m_trail` so poisoned strict-upper entries are never read and
-/// all BLAS-3 GEMMs partition across `m` / `SYMM_TILE` columns cleanly across `4T+`/`8T+`.
-fn symm_lower_vt_with_frame(
-    m_trail: MatRef<'_, f64>,
-    vt: MatRef<'_, f64>,
-    mut zt: MatMut<'_, f64>,
-    tile_buf: &mut [f64],
-    par: Par,
-    mut gemm_frame: WorkspaceFrame<'_>,
-) -> Result<()> {
-    let m = m_trail.nrows();
-    zt.fill(0.0);
-    let mut c0 = 0_usize;
-    while c0 < m {
-        let bp = (m - c0).min(SYMM_TILE);
-        for j in 0..bp {
-            let djj = m_trail[(c0 + j, c0 + j)];
-            tile_buf[j * bp + j] = djj;
-            for i in (j + 1)..bp {
-                let v = m_trail[(c0 + i, c0 + j)];
-                tile_buf[j * bp + i] = v;
-                tile_buf[i * bp + j] = v;
-            }
-        }
-        let tile_ref = MatRef::from_col_major_slice(&tile_buf[..bp * bp], bp, bp)?;
-        gemm_into_with_frame(
-            1.0,
-            zt.reborrow_mut().subcols_mut(c0, bp)?,
-            1.0,
-            vt.subcols(c0, bp)?,
-            tile_ref,
-            panel_gemm_par(vt.nrows(), bp, bp, par),
-            gemm_frame.reborrow(),
-        )?;
-
-        let r_next = c0 + bp;
-        let rem = m - r_next;
-        if rem > 0 {
-            let m_bot = m_trail.submatrix(r_next, c0, rem, bp)?;
-            gemm_into_with_frame(
-                1.0,
-                zt.reborrow_mut().subcols_mut(r_next, rem)?,
-                1.0,
-                vt.subcols(c0, bp)?,
-                m_bot.transpose(),
-                panel_gemm_par(vt.nrows(), rem, bp, par),
-                gemm_frame.reborrow(),
-            )?;
-            gemm_into_with_frame(
-                1.0,
-                zt.reborrow_mut().subcols_mut(c0, bp)?,
-                1.0,
-                vt.subcols(r_next, rem)?,
-                m_bot,
-                panel_gemm_par(vt.nrows(), bp, rem, par),
-                gemm_frame.reborrow(),
-            )?;
-        }
-        c0 += bp;
-    }
-    Ok(())
-}
-
-/// Parallel BLAS-3 lower-triangle rank-$2 k_b$ update
-/// $M_{\text{lower}} \leftarrow M_{\text{lower}} - V W^\top - W V^\top$ inside a [`WorkspaceFrame`],
-/// leaving the strict upper triangle ($i < j$) of `m_trail` completely unread and unmodified.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal frame-backed symmetric rank-2k kernel accepts pre-sliced WorkspaceFrame buffers."
-)]
-fn syr2k_lower_par_with_frame(
-    mut m_trail: MatMut<'_, f64>,
-    v_trail: MatRef<'_, f64>,
-    w_trail: MatRef<'_, f64>,
-    vw_buf: &mut [f64],
-    wv_buf: &mut [f64],
-    tile_buf: &mut [f64],
-    par: Par,
-    mut gemm_frame: WorkspaceFrame<'_>,
-) -> Result<()> {
-    let rem = m_trail.nrows();
-    if rem == 0 {
-        return Ok(());
-    }
-    let nb = v_trail.ncols();
-    let two_nb = 2 * nb;
-    for col in 0..nb {
-        let v_col =
-            v_trail
-                .col(col)?
-                .try_as_col_major_slice()
-                .ok_or_else(|| Error::InvalidInput {
-                    detail: "syr2k_lower_par_with_frame requires col-major v_trail".to_owned(),
-                })?;
-        let w_col =
-            w_trail
-                .col(col)?
-                .try_as_col_major_slice()
-                .ok_or_else(|| Error::InvalidInput {
-                    detail: "syr2k_lower_par_with_frame requires col-major w_trail".to_owned(),
-                })?;
-        vw_buf[col * rem..(col + 1) * rem].copy_from_slice(v_col);
-        vw_buf[(nb + col) * rem..(nb + col + 1) * rem].copy_from_slice(w_col);
-        wv_buf[col * rem..(col + 1) * rem].copy_from_slice(w_col);
-        wv_buf[(nb + col) * rem..(nb + col + 1) * rem].copy_from_slice(v_col);
-    }
-    let vw_mat = MatRef::from_col_major_slice(&vw_buf[..rem * two_nb], rem, two_nb)?;
-    let wv_mat = MatRef::from_col_major_slice(&wv_buf[..rem * two_nb], rem, two_nb)?;
-
-    let mut c0 = 0_usize;
-    while c0 < rem {
-        let bp = (rem - c0).min(SYMM_TILE);
-        let v_top = v_trail.subrows(c0, bp)?;
-        let w_top = w_trail.subrows(c0, bp)?;
-        {
-            let mut tile_mat = MatMut::from_col_major_slice_mut(&mut tile_buf[..bp * bp], bp, bp)?;
-            gemm_into_with_frame(
-                0.0,
-                tile_mat.reborrow_mut(),
-                1.0,
-                v_top,
-                w_top.transpose(),
-                panel_gemm_par(bp, bp, nb, par),
-                gemm_frame.reborrow(),
-            )?;
-            let mut m_diag = m_trail.reborrow_mut().submatrix_mut(c0, c0, bp, bp)?;
-            for j in 0..bp {
-                m_diag[(j, j)] -= 2.0 * tile_mat[(j, j)];
-                for i in (j + 1)..bp {
-                    m_diag[(i, j)] -= tile_mat[(i, j)] + tile_mat[(j, i)];
-                }
-            }
-        }
-        let rows = rem - (c0 + bp);
-        if rows > 0 {
-            gemm_into_with_frame(
-                1.0,
-                m_trail
-                    .reborrow_mut()
-                    .submatrix_mut(c0 + bp, c0, rows, bp)?,
-                -1.0,
-                vw_mat.subrows(c0 + bp, rows)?,
-                wv_mat.subrows(c0, bp)?.transpose(),
-                panel_gemm_par(rows, bp, two_nb, par),
-                gemm_frame.reborrow(),
-            )?;
-        }
-        c0 += bp;
-    }
-    Ok(())
-}
-
-/// Stage 1 (`sy2sb`): Reduce an $n \times n$ dense lower-triangular symmetric matrix `work` to
-/// lower band storage `ab` (`ldab x n`, where `ldab = 2 * b`) using 100% Level-3 BLAS trailing
-/// updates while leaving the strict upper triangle of `work` completely unread and unmodified.
-///
-/// On return:
-/// - `ab[i - j + j * ldab]` holds the symmetric band entry $B_{i, j}$ for $0 \le i - j \le b$
-///   (remaining slots `b + 1 .. ldab` in each column of `ab` are zeroed ready for Stage-2 bulges).
-/// - For each panel `k0 = 0, b, 2b, ...` (`k0 + b < n`, `bk = min(b, n - b - k0)`),
-///   `work[k0 + b .. n, k0 .. k0 + bk]` stores the explicit unit-lower-trapezoidal reflector
-///   matrix $V_k$ (`1.0` on diagonal, `0.0` strictly above diagonal), and when `t_s1` is `Some`,
-///   `t_s1` (`b x (n - b)` column-major) stores the upper-triangular $b_k \times b_k$ factor $T_k$
-///   at columns `k0 .. k0 + bk`.
-pub(crate) fn sy2sb_with_frame(
-    mut work: MatMut<'_, f64>,
-    ab: &mut [f64],
-    mut t_s1: Option<&mut [f64]>,
-    b: usize,
-    par: Par,
-    frame: WorkspaceFrame<'_>,
-) -> Result<()> {
-    let n = work.nrows();
-    let ldab = 2 * b;
-    ab[..ldab * n].fill(0.0);
-
-    if n <= b {
-        for j in 0..n {
-            for i in j..n {
-                ab[(i - j) + j * ldab] = work[(i, j)];
-            }
-        }
-        return Ok(());
-    }
-
-    let m_max = n - b;
-    let two_b = 2 * b;
-    let aux_elems = (m_max * two_b).max(m_max * b + 3 * b * b);
-    let tile_cap = m_max.min(SYMM_TILE);
-    let (w_buf, f1) = frame.try_alloc::<f64>(m_max * b)?;
-    let (vw_buf, f2) = f1.try_alloc::<f64>(m_max * two_b)?;
-    let (wv_buf, f3) = f2.try_alloc::<f64>(aux_elems)?;
-    let (tile_buf, mut gemm_frame) = f3.try_alloc::<f64>(tile_cap * tile_cap)?;
-
-    let mut panel_work = [0.0_f64; SBR_B_LARGE];
-    let mut taus_panel = [0.0_f64; SBR_B_LARGE];
-    let mut t_panel = [0.0_f64; SBR_B_LARGE * SBR_B_LARGE];
-
-    let mut k0 = 0_usize;
-    while k0 + b < n {
-        let r0 = k0 + b;
-        let m = n - r0;
-        let bk = b.min(m);
-
-        // Copy already-banded entries `i_glob in j_glob .. r0` of columns `k0 .. k0 + bk` to `ab`.
-        for j_loc in 0..bk {
-            let j_glob = k0 + j_loc;
-            for i_glob in j_glob..r0 {
-                ab[(i_glob - j_glob) + j_glob * ldab] = work[(i_glob, j_glob)];
-            }
-        }
-
-        // Factor `P = work[r0..n, k0..r0]` (`m x b`) via panel QR across `bk = min(b, m)` steps,
-        // writing `R_k` into band rows of `ab` and transforming any remaining `b - bk` columns of
-        // `P` (`A_{32}` when `m < b`) by `Q_k^T` in place.
-        {
-            let mut p_mat = work.reborrow_mut().submatrix_mut(r0, k0, m, b)?;
-            for j_loc in 0..bk {
-                let j_glob = k0 + j_loc;
-                for i_loc in 0..j_loc {
-                    ab[(b + i_loc - j_loc) + j_glob * ldab] = p_mat[(i_loc, j_loc)];
-                    p_mat[(i_loc, j_loc)] = 0.0;
-                }
-                let (beta, tau) = {
-                    let mut col_view = p_mat.reborrow_mut().col_mut(j_loc)?;
-                    let col_slice = col_view.try_as_col_major_slice_mut().ok_or_else(|| {
-                        Error::InvalidInput {
-                            detail: "sy2sb_with_frame requires column-major scratch".to_owned(),
-                        }
-                    })?;
-                    checked_reflector(householder_reflector(&mut col_slice[j_loc..m]))?
-                };
-                ab[b + j_glob * ldab] = beta;
-                taus_panel[j_loc] = tau;
-
-                if tau != 0.0 && j_loc + 1 < b {
-                    let rem_p = b - j_loc - 1;
-                    let (left_p, right_p) = p_mat.reborrow_mut().split_at_col_mut(j_loc + 1)?;
-                    let v_col = left_p.as_ref().col(j_loc)?;
-                    let v_full =
-                        v_col
-                            .try_as_col_major_slice()
-                            .ok_or_else(|| Error::InvalidInput {
-                                detail: "sy2sb_with_frame requires column-major scratch".to_owned(),
-                            })?;
-                    let v_vec = &v_full[j_loc..m];
-                    let panel_rem = right_p.submatrix_mut(j_loc, 0, m - j_loc, rem_p)?;
-                    gemv_panel_into(
-                        0.0,
-                        &mut panel_work[..rem_p],
-                        1.0,
-                        panel_rem.as_ref().transpose(),
-                        v_vec,
-                    )?;
-                    ger_panel_col_major(-tau, v_vec, &panel_work[..rem_p], panel_rem)?;
-                }
-            }
-        }
-
-        // Build `T_k` (`bk x bk` upper triangular) and save if Stage-1 back-transformation is enabled.
-        let (panel_area, trail_area) = work.reborrow_mut().split_at_col_mut(r0)?;
-        let v_panel = panel_area.as_ref().submatrix(r0, k0, m, bk)?;
-        build_panel_wy_t(v_panel, &taus_panel[..bk], &mut t_panel[..bk * bk])?;
-        if let Some(t_dst) = t_s1.as_deref_mut() {
-            for c in 0..bk {
-                let dst_off = (k0 + c) * b;
-                t_dst[dst_off..dst_off + bk].copy_from_slice(&t_panel[c * bk..(c + 1) * bk]);
-            }
-        }
-
-        // Phase A: Compute `W = M_trail * V_k * T_k - 0.5 * V_k * (T_k^T * V_k^T * Y)` using
-        // strictly lower-triangle reads of `m_trail`.
-        let mut m_trail = trail_area.subrows_mut(r0, m)?;
-        {
-            let (vt_slice, zt_slice) = vw_buf[..2 * m * bk].split_at_mut(m * bk);
-            let mut vt_mat = MatMut::from_col_major_slice_mut(vt_slice, bk, m)?;
-            transpose_tile_col_to_row(v_panel, vt_mat.reborrow_mut().transpose_mut())?;
-            let mut zt_mat = MatMut::from_col_major_slice_mut(zt_slice, bk, m)?;
-            symm_lower_vt_with_frame(
-                m_trail.as_ref(),
-                vt_mat.as_ref(),
-                zt_mat.reborrow_mut(),
-                tile_buf,
-                par,
-                gemm_frame.reborrow(),
-            )?;
-
-            // Transpose `ZT` (`bk x m` col-major -> `m x bk` row-major) into `Z` (`w_buf`, `m x bk` col-major),
-            // then `Y = Z * T_k` (`y_slice`, `m x bk` col-major).
-            let (y_slice, small_sq) = wv_buf.split_at_mut(m * bk);
-            let (vty_slice, k_slice) = small_sq[..2 * bk * bk].split_at_mut(bk * bk);
-            {
-                let mut z_mat = MatMut::from_col_major_slice_mut(&mut w_buf[..m * bk], m, bk)?;
-                transpose_tile_row_to_col(zt_mat.as_ref().transpose(), z_mat.reborrow_mut())?;
-                let mut y_mat = MatMut::from_col_major_slice_mut(y_slice, m, bk)?;
-                let t_ref = MatRef::from_col_major_slice(&t_panel[..bk * bk], bk, bk)?;
-                gemm_into_with_frame(
-                    0.0,
-                    y_mat.reborrow_mut(),
-                    1.0,
-                    z_mat.as_ref(),
-                    t_ref,
-                    panel_gemm_par(m, bk, bk, par),
-                    gemm_frame.reborrow(),
-                )?;
-
-                // `VTY = V_k^T * Y` (`bk x bk`), `K = sym(T_k^T * VTY)` (`bk x bk`).
-                let mut vty_mat = MatMut::from_col_major_slice_mut(vty_slice, bk, bk)?;
-                gemm_into_with_frame(
-                    0.0,
-                    vty_mat.reborrow_mut(),
-                    1.0,
-                    vt_mat.as_ref(),
-                    y_mat.as_ref(),
-                    Par::Seq,
-                    gemm_frame.reborrow(),
-                )?;
-                let mut k_mat = MatMut::from_col_major_slice_mut(k_slice, bk, bk)?;
-                gemm_into_with_frame(
-                    0.0,
-                    k_mat.reborrow_mut(),
-                    1.0,
-                    t_ref.transpose(),
-                    vty_mat.as_ref(),
-                    Par::Seq,
-                    gemm_frame.reborrow(),
-                )?;
-                for j in 0..bk {
-                    for i in (j + 1)..bk {
-                        let avg = 0.5 * (k_mat[(i, j)] + k_mat[(j, i)]);
-                        k_mat[(i, j)] = avg;
-                        k_mat[(j, i)] = avg;
-                    }
-                }
-
-                // `W = Y - 0.5 * V_k * K` into `w_buf[..m * bk]`.
-                w_buf[..m * bk].copy_from_slice(y_slice);
-                let mut w_mat = MatMut::from_col_major_slice_mut(&mut w_buf[..m * bk], m, bk)?;
-                gemm_into_with_frame(
-                    1.0,
-                    w_mat.reborrow_mut(),
-                    -0.5,
-                    v_panel,
-                    k_mat.as_ref(),
-                    panel_gemm_par(m, bk, bk, par),
-                    gemm_frame.reborrow(),
-                )?;
-            }
-        }
-
-        // Phase B: `M_trail_lower -= V_k * W^T + W * V_k^T`.
-        let w_ref = MatRef::from_col_major_slice(&w_buf[..m * bk], m, bk)?;
-        syr2k_lower_par_with_frame(
-            m_trail.reborrow_mut(),
-            v_panel,
-            w_ref,
-            vw_buf,
-            wv_buf,
-            tile_buf,
-            par,
-            gemm_frame.reborrow(),
-        )?;
-
-        k0 += bk;
-    }
-
-    // Copy final `<= b x b` trailing corner (`k0 .. n`) directly into `ab`.
-    for j_glob in k0..n {
-        for i_glob in j_glob..n {
-            ab[(i_glob - j_glob) + j_glob * ldab] = work[(i_glob, j_glob)];
-        }
-    }
-    Ok(())
 }
 
 /// Execute a single Stage-2 symmetric bulge-chasing step `(k, step)` inside a column-sliced
@@ -776,16 +352,23 @@ struct WaveTileSpec {
 type SymWaveJob<'a> = (WaveTileSpec, &'a mut [f64], Option<&'a mut [f64]>);
 
 /// Compute exact `[col_lo, col_hi)` (exclusive `col_hi`) in `ab` touched by parallelogram
-/// macro-tile `(strip, q)` (`2 * delta + step in [q * WAVE_H .. (q + 1) * WAVE_H)`).
-fn sb2st_tile_col_bounds(n: usize, b: usize, strip: usize, q: usize) -> Option<(usize, usize)> {
+/// macro-tile `(strip, q)` (`2 * delta + step in [q * wave_h .. (q + 1) * wave_h)`).
+fn sb2st_tile_col_bounds(
+    n: usize,
+    b: usize,
+    mw: usize,
+    wave_h: usize,
+    strip: usize,
+    q: usize,
+) -> Option<(usize, usize)> {
     let num_sweeps = n.saturating_sub(2);
-    let k0 = strip * SBR_MB;
+    let k0 = strip * mw;
     if k0 >= num_sweeps {
         return None;
     }
-    let mb_eff = (num_sweeps - k0).min(SBR_MB);
-    let t0 = q * WAVE_H;
-    let t1 = (q + 1) * WAVE_H;
+    let mb_eff = (num_sweeps - k0).min(mw);
+    let t0 = q * wave_h;
+    let t1 = (q + 1) * wave_h;
     let mut lo = usize::MAX;
     let mut hi = 0_usize;
     for delta in 0..mb_eff {
@@ -820,15 +403,17 @@ fn run_sb2st_macro_tile(
     ldab: usize,
     n: usize,
     b: usize,
+    mw: usize,
+    wave_h: usize,
     strip: usize,
     q: usize,
     mut v2_strip: Option<&mut [f64]>,
 ) -> Result<()> {
     let num_sweeps = n - 2;
-    let k0 = strip * SBR_MB;
-    let mb_eff = (num_sweeps - k0).min(SBR_MB);
-    let t0 = q * WAVE_H;
-    let t1 = (q + 1) * WAVE_H;
+    let k0 = strip * mw;
+    let mb_eff = (num_sweeps - k0).min(mw);
+    let t0 = q * wave_h;
+    let t1 = (q + 1) * wave_h;
     for delta in 0..mb_eff {
         let k = k0 + delta;
         let two_d = 2 * delta;
@@ -855,9 +440,9 @@ fn run_sb2st_macro_tile(
 /// Stage 2 (`sb2st`): Chase bulges in skew-band `ab` (`ldab = 2 * b`) from semi-bandwidth `b`
 /// down to tridiagonal `(d, e)`, optionally recording Stage-2 reflectors into `v2_store`.
 ///
-/// Parallelizes across deterministic anti-diagonal parallelogram macro-tiles (`W = 4 * strip + q`)
-/// over provably disjoint `&mut` column slices of `ab`, yielding `0`-ULP bitwise identical `(d, e)`
-/// and `v2_store` across `Par::Seq` and `Par::Threads(k)`.
+/// Parallelizes across deterministic anti-diagonal parallelogram macro-tiles (`W = slope * strip + q`
+/// with `(slope - 1) * wave_h >= 2 * mw`) over provably disjoint `&mut` column slices of `ab`,
+/// yielding `0`-ULP bitwise identical `(d, e)` and `v2_store` across `Par::Seq` and `Par::Threads(k)`.
 pub(crate) fn sb2st_in_place(
     ab: &mut [f64],
     n: usize,
@@ -888,14 +473,23 @@ pub(crate) fn sb2st_in_place(
         return Ok(());
     }
 
+    // When `v2_store` is omitted (values-only SBR), use `(mw = 6, wave_h = 6, slope = 3)` tiles
+    // (`(3 - 1) * 6 = 12 >= 2 * 6`), shrinking tile spacing from `24 * b` to `18 * b` (`36` steps
+    // per tile) so `N >= 2048` exposes 3-4 concurrent macro-tiles while `N <= 1024` runs inline
+    // with zero synchronization overhead.
+    let (mw, wave_h, slope) = if v2_store.is_none() {
+        (6_usize, 6_usize, 3_usize)
+    } else {
+        (SBR_MB, 8_usize, 3_usize)
+    };
     let num_sweeps = n - 2;
-    let num_strips = num_sweeps.div_ceil(SBR_MB);
+    let num_strips = num_sweeps.div_ceil(mw);
     let use_wavefront = cfg!(feature = "rayon") && par.partition_budget() > 1 && num_strips > 1;
 
     if !use_wavefront {
         for strip in 0..num_strips {
-            let k0 = strip * SBR_MB;
-            let mb_eff = (num_sweeps - k0).min(SBR_MB);
+            let k0 = strip * mw;
+            let mb_eff = (num_sweeps - k0).min(mw);
             for delta in 0..mb_eff {
                 let k = k0 + delta;
                 let steps_k = (n - 3 - k) / b + 1;
@@ -909,25 +503,24 @@ pub(crate) fn sb2st_in_place(
             }
         }
     } else {
-        // Compute maximum wavefront index `max_w = max_strip (4 * strip + max_q(strip))`.
         let strip_num_q = |strip: usize| -> usize {
-            let k0 = strip * SBR_MB;
-            let mb_eff = (num_sweeps - k0).min(SBR_MB);
+            let k0 = strip * mw;
+            let mb_eff = (num_sweeps - k0).min(mw);
             let mut max_tau = 0_usize;
             for delta in 0..mb_eff {
                 let k = k0 + delta;
                 let max_step = (n - 3 - k) / b;
                 max_tau = max_tau.max(2 * delta + max_step);
             }
-            max_tau / WAVE_H + 1
+            max_tau / wave_h + 1
         };
         let mut max_w = 0_usize;
         for strip in 0..num_strips {
-            max_w = max_w.max(4 * strip + strip_num_q(strip) - 1);
+            max_w = max_w.max(slope * strip + strip_num_q(strip) - 1);
         }
 
         for w in 0..=max_w {
-            let max_strip = (w / 4).min(num_strips - 1);
+            let max_strip = (w / slope).min(num_strips - 1);
             let mut strip_cursor = Some(max_strip);
             while strip_cursor.is_some() {
                 let mut specs = [WaveTileSpec {
@@ -940,9 +533,10 @@ pub(crate) fn sb2st_in_place(
 
                 while let Some(s) = strip_cursor {
                     strip_cursor = s.checked_sub(1);
-                    let q = w - 4 * s;
+                    let q = w - slope * s;
                     if q < strip_num_q(s)
-                        && let Some((col_lo, col_hi)) = sb2st_tile_col_bounds(n, b, s, q)
+                        && let Some((col_lo, col_hi)) =
+                            sb2st_tile_col_bounds(n, b, mw, wave_h, s, q)
                     {
                         specs[count] = WaveTileSpec {
                             strip: s,
@@ -960,14 +554,16 @@ pub(crate) fn sb2st_in_place(
                 if count == 0 {
                     break;
                 }
-                if count * b * b < MIN_PAR_WAVE_WORK {
+                if count < MIN_PAR_WAVE_TILES
+                    || count * mw * wave_h * b * b < MIN_PAR_WAVE_STEP_WORK
+                {
                     for &sp in &specs[..count] {
                         let ab_win = &mut ab[sp.col_lo * ldab..sp.col_hi * ldab];
                         let v2_slice = v2_store
                             .as_mut()
                             .map(|(buf, offs)| &mut buf[offs[sp.strip]..offs[sp.strip + 1]]);
                         run_sb2st_macro_tile(
-                            ab_win, sp.col_lo, ldab, n, b, sp.strip, sp.q, v2_slice,
+                            ab_win, sp.col_lo, ldab, n, b, mw, wave_h, sp.strip, sp.q, v2_slice,
                         )?;
                     }
                     continue;
@@ -1011,7 +607,7 @@ pub(crate) fn sb2st_in_place(
                     for item in group.iter_mut() {
                         if let Some((sp, win, v2_part)) = item.take() {
                             run_sb2st_macro_tile(
-                                win, sp.col_lo, ldab, n, b, sp.strip, sp.q, v2_part,
+                                win, sp.col_lo, ldab, n, b, mw, wave_h, sp.strip, sp.q, v2_part,
                             )?;
                         }
                     }
@@ -1030,9 +626,10 @@ pub(crate) fn sb2st_in_place(
     Ok(())
 }
 
-/// Apply one precomputed Stage-1 compact-WY block $I - V T V^\top$ (`v_blk` of shape `rows x kb`,
+/// Apply one precomputed compact-WY block $I - V T V^\top$ (`v_blk` of shape `rows x kb`,
 /// upper-triangular column-major `t_col_major` of shape `kb x kb`) to `c` (`rows x width`,
-/// column-major) inside `frame` (`0` heap allocations).
+/// column-major) inside `frame` (`0` heap allocations) using 100% column-major BLAS-3 GEMMs while
+/// never reading `v_blk[(i, j)]` for $i \le j$.
 pub(crate) fn apply_wy1_block_with_frame(
     v_blk: MatRef<'_, f64>,
     t_col_major: &[f64],
@@ -1046,32 +643,32 @@ pub(crate) fn apply_wy1_block_with_frame(
         return Ok(());
     }
     let w_elems = kb * width;
-    let (w_rm, f1) = frame.try_alloc::<f64>(w_elems)?;
-    let (aux, mut gemm_frame) = f1.try_alloc::<f64>(w_elems)?;
+    let (w_buf, f1) = frame.try_alloc::<f64>(w_elems)?;
+    let (tw_buf, mut gemm_frame) = f1.try_alloc::<f64>(w_elems)?;
 
-    // 1. Stage `C_1` (`kb x width` col-major) into row-major `w_rm` (`kb x width`) and compute
-    //    `W <- V_1^T * C_1`.
-    transpose_tile_col_to_row(
+    // Materialize explicit unit-lower-triangular `V_1` (`kb x kb`) on stack without reading `i <= j`.
+    let mut v1_stack = [0.0_f64; SBR_B_LARGE * SBR_B_LARGE];
+    let v1_slice = &mut v1_stack[..kb * kb];
+    for col in 0..kb {
+        v1_slice[col * kb + col] = 1.0;
+        for row in (col + 1)..kb {
+            v1_slice[col * kb + row] = v_blk[(row, col)];
+        }
+    }
+    let v1_ref = MatRef::from_col_major_slice(v1_slice, kb, kb)?;
+    let t_ref = MatRef::from_col_major_slice(&t_col_major[..kb * kb], kb, kb)?;
+
+    // 1. `W <- V_1^T * C_1` (`kb x width`, column-major).
+    let mut w_cm = MatMut::from_col_major_slice_mut(w_buf, kb, width)?;
+    gemm_into_with_frame(
+        0.0,
+        w_cm.reborrow_mut(),
+        1.0,
+        v1_ref.transpose(),
         c.as_ref().subrows(0, kb)?,
-        MatMut::from_row_major_slice_mut(w_rm, kb, width)?,
+        Par::Seq,
+        gemm_frame.reborrow(),
     )?;
-    with_fma(
-        #[inline(always)]
-        || {
-            for r in 0..kb {
-                let (head, tail) = w_rm.split_at_mut((r + 1) * width);
-                let dst = &mut head[r * width..];
-                for (p, src_row) in tail.chunks_exact(width).enumerate() {
-                    let coeff = v_blk[(r + 1 + p, r)];
-                    if coeff != 0.0 {
-                        for (d, &s) in dst.iter_mut().zip(src_row.iter()) {
-                            *d = coeff.mul_add(s, *d);
-                        }
-                    }
-                }
-            }
-        },
-    );
 
     // 2. `W <- W + V_2^T * C_2`.
     let tail_rows = rows - kb;
@@ -1080,7 +677,7 @@ pub(crate) fn apply_wy1_block_with_frame(
         let c2 = c.as_ref().subrows(kb, tail_rows)?;
         gemm_into_with_frame(
             1.0,
-            MatMut::from_row_major_slice_mut(w_rm, kb, width)?,
+            w_cm.reborrow_mut(),
             1.0,
             v2.transpose(),
             c2,
@@ -1089,69 +686,44 @@ pub(crate) fn apply_wy1_block_with_frame(
         )?;
     }
 
-    // 3. `W <- T * W` (`T` upper triangular in `t_col_major[col * kb + row]`).
-    {
-        let tmp = &mut aux[..width];
-        with_fma(
-            #[inline(always)]
-            || {
-                for r in 0..kb {
-                    tmp.fill(0.0);
-                    for (p, src_row) in w_rm[r * width..].chunks_exact(width).enumerate() {
-                        let coeff = t_col_major[(r + p) * kb + r];
-                        if coeff != 0.0 {
-                            for (d, &s) in tmp.iter_mut().zip(src_row.iter()) {
-                                *d = coeff.mul_add(s, *d);
-                            }
-                        }
-                    }
-                    w_rm[r * width..(r + 1) * width].copy_from_slice(tmp);
-                }
-            },
-        );
-    }
+    // 3. `TW <- T * W` (`kb x width`, column-major).
+    let mut tw_cm = MatMut::from_col_major_slice_mut(tw_buf, kb, width)?;
+    gemm_into_with_frame(
+        0.0,
+        tw_cm.reborrow_mut(),
+        1.0,
+        t_ref,
+        w_cm.as_ref(),
+        Par::Seq,
+        gemm_frame.reborrow(),
+    )?;
 
-    // 4. `C_2 <- C_2 - V_2 * W` using column-major `W` for direct AVX2 BLIS kernels.
+    // 4. `C_2 <- C_2 - V_2 * TW`.
     if tail_rows > 0 {
         let v2 = v_blk.subrows(kb, tail_rows)?;
-        transpose_tile_row_to_col(
-            MatRef::from_row_major_slice(w_rm, kb, width)?,
-            MatMut::from_col_major_slice_mut(aux, kb, width)?,
-        )?;
-        let w_cm = MatRef::from_col_major_slice(aux, kb, width)?;
         let c2_mut = c.reborrow_mut().subrows_mut(kb, tail_rows)?;
-        gemm_into_with_frame(1.0, c2_mut, -1.0, v2, w_cm, Par::Seq, gemm_frame.reborrow())?;
+        gemm_into_with_frame(
+            1.0,
+            c2_mut,
+            -1.0,
+            v2,
+            tw_cm.as_ref(),
+            Par::Seq,
+            gemm_frame.reborrow(),
+        )?;
     }
 
-    // 5. `W <- V_1 * W` in reverse row order, then `C_1 <- C_1 - W`.
-    with_fma(
-        #[inline(always)]
-        || {
-            for r in (0..kb).rev() {
-                let (head, tail) = w_rm.split_at_mut(r * width);
-                let dst = &mut tail[..width];
-                for (p, src_row) in head.chunks_exact(width).enumerate() {
-                    let coeff = v_blk[(r, p)];
-                    if coeff != 0.0 {
-                        for (d, &s) in dst.iter_mut().zip(src_row.iter()) {
-                            *d = coeff.mul_add(s, *d);
-                        }
-                    }
-                }
-            }
-        },
-    );
-    for col_idx in 0..width {
-        let c1_col = c
-            .col_slice_mut(0, col_idx, kb)
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "apply_wy1_block_with_frame requires col-major target".to_owned(),
-            })?;
-        for r in 0..kb {
-            c1_col[r] -= w_rm[r * width + col_idx];
-        }
-    }
-    Ok(())
+    // 5. `C_1 <- C_1 - V_1 * TW`.
+    let c1_mut = c.subrows_mut(0, kb)?;
+    gemm_into_with_frame(
+        1.0,
+        c1_mut,
+        -1.0,
+        v1_ref,
+        tw_cm.as_ref(),
+        Par::Seq,
+        gemm_frame,
+    )
 }
 
 /// Apply Stage-2 `WY2` (`m_b = 8` constant-step strip tiles hoisting `(U_tile = V_tile * T_tile,

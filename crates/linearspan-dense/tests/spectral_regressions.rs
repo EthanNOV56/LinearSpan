@@ -72,6 +72,7 @@ unsafe impl GlobalAlloc for ThreadCountingAllocator {
 }
 
 fn assert_zero_heap_allocs<R>(label: &str, f: impl FnOnce() -> R) -> R {
+    static ALLOC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     struct ResetGuard;
     impl Drop for ResetGuard {
         fn drop(&mut self) {
@@ -79,6 +80,7 @@ fn assert_zero_heap_allocs<R>(label: &str, f: impl FnOnce() -> R) -> R {
         }
     }
 
+    let _serial = ALLOC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     COUNT_THIS_THREAD.with(|flag| flag.set(false));
     THREAD_ALLOCS.store(0, Ordering::SeqCst);
     THREAD_REALLOCS.store(0, Ordering::SeqCst);
@@ -1706,4 +1708,185 @@ fn gensymeig_blocked_dsygst_1t_to_8t_zero_ulp_layouts_and_multiscale_equilibrate
     )
     .unwrap();
     assert!(graded_ortho < 1.0e-12, "graded B-ortho={graded_ortho:e}");
+}
+
+#[test]
+fn wave4b_symeig_and_values_only_1t_to_8t_zero_ulp_layouts_and_zero_alloc() {
+    let orders: &[usize] = if cfg!(debug_assertions) {
+        &[128, 255, 256, 257, 512]
+    } else {
+        &[128, 255, 256, 257, 512, 1024]
+    };
+
+    for &n in orders {
+        let scale = 1.0 / (n as f64).sqrt();
+        let mut a_cm = Mat::from_fn(n, n, |i, j| {
+            let v = (((i + 1) * 131 + (j + 1) * 59 + (i + 1) * (j + 1) * 17) as f64
+                * 0.618_033_988_75)
+                .sin()
+                * scale;
+            if i == j {
+                v + ((i % 7) as f64 - 3.0) * 0.125
+            } else {
+                v
+            }
+        });
+        a_cm[(5, 2)] = -0.0;
+        a_cm[(2, 5)] = 0.0;
+        let a_rm = a_cm.to_row_major();
+        let a_sym = Mat::from_fn(n, n, |i, j| 0.5 * (a_cm[(i, j)] + a_cm[(j, i)]));
+        let sym_norm = frobenius_norm(a_sym.as_ref()).unwrap().max(1.0);
+
+        // 1. Full `SymEig` accuracy + `0`-ULP `1T == Auto == 2T == 4T == 8T` & `ColMajor == RowMajor`.
+        let eig_seq = SymEig::factor_with_par(a_cm.as_ref(), Par::Seq).unwrap();
+        assert!(
+            orthogonality_defect(eig_seq.eigenvectors()).unwrap() < 1.0e-12,
+            "n={n} orthogonality"
+        );
+        assert!(
+            reconstruction_error(
+                a_sym.as_ref(),
+                eig_seq.eigenvectors(),
+                eig_seq.eigenvalues(),
+                eig_seq.eigenvectors()
+            )
+            .unwrap()
+                < 1.0e-12,
+            "n={n} reconstruction"
+        );
+
+        for view in [a_cm.as_ref(), a_rm.as_ref()] {
+            for par in [Par::Auto, Par::Threads(2), Par::Threads(4), Par::Threads(8)] {
+                let got = SymEig::factor_with_par(view, par).unwrap();
+                for (k, (&x, &y)) in got
+                    .eigenvalues()
+                    .iter()
+                    .zip(eig_seq.eigenvalues())
+                    .enumerate()
+                {
+                    assert_eq!(x.to_bits(), y.to_bits(), "SymEig n={n} {par:?} eval[{k}]");
+                }
+                same_bits(got.eigenvectors(), eig_seq.eigenvectors());
+            }
+        }
+
+        // 2. `SymEig::eigenvalues_only` accuracy + `0`-ULP `1T == Auto == 2T == 4T == 8T` & layouts.
+        let vals_seq = SymEig::eigenvalues_only_with_par(a_cm.as_ref(), Par::Seq).unwrap();
+        for (k, (&v_only, &v_full)) in vals_seq.iter().zip(eig_seq.eigenvalues()).enumerate() {
+            assert!(
+                (v_only - v_full).abs() <= 1.0e-12 * sym_norm,
+                "n={n} values_only[{k}]={v_only} vs full={v_full}"
+            );
+        }
+        for view in [a_cm.as_ref(), a_rm.as_ref()] {
+            for par in [Par::Auto, Par::Threads(2), Par::Threads(4), Par::Threads(8)] {
+                let got_vals = SymEig::eigenvalues_only_with_par(view, par).unwrap();
+                for (k, (&x, &y)) in got_vals.iter().zip(&vals_seq).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "eigenvalues_only n={n} {par:?} eval[{k}]"
+                    );
+                }
+            }
+        }
+    }
+
+    // Also verify `N = 1024` 2-stage SBR (`b = 32`, padded stride + dynamic row strips + 2-row D&C)
+    // `0`-ULP `1T == 2T == 4T == 8T` bitwise parity even in debug builds!
+    {
+        let n_large = 1024_usize;
+        let a_large = Mat::from_fn(n_large, n_large, |i, j| {
+            let lo = i.min(j) + 1;
+            let hi = i.max(j) + 1;
+            (((lo * 97 + hi * 43 + lo * hi * 11) as f64) * 0.618_033_988_75).sin() / 32.0
+        });
+        let v_seq = SymEig::eigenvalues_only_with_par(a_large.as_ref(), Par::Seq).unwrap();
+        for par in [Par::Threads(2), Par::Threads(4), Par::Threads(8)] {
+            let v_par = SymEig::eigenvalues_only_with_par(a_large.as_ref(), par).unwrap();
+            for (k, (&x, &y)) in v_par.iter().zip(&v_seq).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "values_only 1024 {par:?}[{k}]");
+            }
+        }
+    }
+
+    // 3. Zero-allocation hot loops (`SymEig::factor_into` and `eigenvalues_only_into_with_par`)
+    //    plus `GenSymEig` strict-upper-triangle (`i < j`) stashed-U_B isolation at `N = 256, 512`.
+    for &n in &[256_usize, 512] {
+        let zero = Mat::zeros(n, n);
+        let a = Mat::from_fn(n, n, |i, j| {
+            (((i * 73 + j * 31 + i * j * 7 + 3) % 1009) as f64 - 504.0) / 256.0
+        });
+        let mut eig_buf = SymEigBuffer::new();
+        let mut eig_ws = Workspace::new();
+        let mut vals_ws = Workspace::new();
+        let mut vals_out = vec![0.0_f64; n];
+
+        SymEig::factor_into(zero.as_ref(), Par::Seq, &mut eig_buf, &mut eig_ws).unwrap();
+        SymEig::eigenvalues_only_into_with_par(
+            zero.as_ref(),
+            &mut vals_out,
+            Par::Seq,
+            &mut vals_ws,
+        )
+        .unwrap();
+        assert_zero_heap_allocs("wave4b factor_into + values_only_into Seq", || {
+            SymEig::factor_into(a.as_ref(), Par::Seq, &mut eig_buf, &mut eig_ws).unwrap();
+            SymEig::eigenvalues_only_into_with_par(
+                a.as_ref(),
+                &mut vals_out,
+                Par::Seq,
+                &mut vals_ws,
+            )
+            .unwrap();
+        });
+
+        Par::Threads(4)
+            .with_batch(|batch| -> Result<()> {
+                SymEig::factor_into(zero.as_ref(), batch, &mut eig_buf, &mut eig_ws)?;
+                SymEig::eigenvalues_only_into_with_par(
+                    zero.as_ref(),
+                    &mut vals_out,
+                    batch,
+                    &mut vals_ws,
+                )?;
+                let (cap_eig, cap_vals) = (eig_ws.capacity_bytes(), vals_ws.capacity_bytes());
+                SymEig::factor_into(a.as_ref(), batch, &mut eig_buf, &mut eig_ws)?;
+                SymEig::eigenvalues_only_into_with_par(
+                    a.as_ref(),
+                    &mut vals_out,
+                    batch,
+                    &mut vals_ws,
+                )?;
+                assert_eq!(
+                    (eig_ws.capacity_bytes(), vals_ws.capacity_bytes()),
+                    (cap_eig, cap_vals)
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let b_spd = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                3.0 + (i % 5) as f64 * 0.25
+            } else {
+                (((i * 19 + j * 41 + 5) % 127) as f64 - 63.0) / (64.0 * n as f64)
+            }
+        });
+        let g_seq = GenSymEig::factor_with_par(a.as_ref(), b_spd.as_ref(), Par::Seq).unwrap();
+        for threads in [2, 4, 8] {
+            let g_par =
+                GenSymEig::factor_with_par(a.as_ref(), b_spd.as_ref(), Par::Threads(threads))
+                    .unwrap();
+            for (k, (&x, &y)) in g_par
+                .eigenvalues()
+                .iter()
+                .zip(g_seq.eigenvalues())
+                .enumerate()
+            {
+                assert_eq!(x.to_bits(), y.to_bits(), "GenSymEig n={n} {threads}T[{k}]");
+            }
+            same_bits(g_par.eigenvectors(), g_seq.eigenvectors());
+        }
+    }
 }

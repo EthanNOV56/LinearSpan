@@ -6,25 +6,30 @@
 //! The default for [`super::SymEig`] at $n \ge 128$, delegating leaf subproblems
 //! ($m \le 32$) to [`super::tridiag_eig_qr`].
 
-use linearspan_blas::{apply_givens_cols, blas3::gemm_into_with_frame, givens_rotation};
+use linearspan_blas::{
+    apply_givens_cols,
+    blas3::{gemm_into_with_frame, gemm_workspace_bytes},
+    givens_rotation,
+};
 use linearspan_core::{
-    Error, Mat, MatMut, Par, Result, Workspace, WorkspaceFrame, l2_norm,
+    Error, Mat, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, l2_norm,
     validate_finite_slice_named,
 };
 
 use super::PARALLEL_BASIS_MIN;
 use super::qr_iter::{is_deflated_scale_free, sort_eigenpairs_in_place, tridiag_eig_qr};
+use super::sbr_stage1::{reconstruct_gu_eisenstat_z, solve_secular_roots_dynamic};
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
 /// Default order threshold for Cuppen divide and conquer.
 pub(crate) const SYMEIG_DC_THRESHOLD: usize = 128;
 
 /// Keep isolated blocks and graded recursive subproblems on QR up to this size.
-const DC_LEAF: usize = 32;
+pub(super) const DC_LEAF: usize = 32;
 
 // Small balanced blocks benefit from further splitting. Keep graded blocks
 // on QR to preserve small scales through the last levels of the tree.
-fn use_qr_leaf(d: &[f64], e: &[f64]) -> bool {
+pub(super) fn use_qr_leaf(d: &[f64], e: &[f64]) -> bool {
     d.len() <= 8
         || d.len() <= DC_LEAF && {
             let lo = d.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
@@ -36,14 +41,9 @@ fn use_qr_leaf(d: &[f64], e: &[f64]) -> bool {
 /// Maximum safeguarded rational secular iterations per eigenvalue before failing closed.
 const MAX_SECULAR_ITERS: usize = 120;
 
-/// Binary-exponent renormalization threshold (`2^-256` / `2^256`) keeping Gu–Eisenstat product
-/// mantissas strictly away from IEEE-754 overflow and gradual underflow.
-const PROD_RENORM_LO: f64 = crate::pow2_f64(-256);
-const PROD_RENORM_HI: f64 = crate::pow2_f64(256);
-
 // Root solves, reconstruction products and normalized columns all
 // partition by independent outputs with the same reduction order.
-fn parallel_columns_min(par: Par) -> usize {
+pub(super) fn parallel_columns_min(par: Par) -> usize {
     let min = crate::spectral::MIN_SECULAR_COLS;
     if par.partition_budget() >= 4 {
         min / 2
@@ -96,14 +96,14 @@ impl ColOrigin {
 /// Shifted secular root $\hat{\lambda}_j = \delta_{\text{origin\_idx}} + \tau_j$ preserving full
 /// 53-bit relative accuracy on $\hat{\lambda}_j - \delta_i = (\delta_{\text{origin\_idx}} - \delta_i) + \tau_j$.
 #[derive(Debug, Clone, Copy)]
-struct SecularRoot {
-    origin_idx: usize,
-    tau: f64,
-    lam: f64,
+pub(super) struct SecularRoot {
+    pub(super) origin_idx: usize,
+    pub(super) tau: f64,
+    pub(super) lam: f64,
 }
 
 #[inline]
-fn diff_from_pole(poles: &[f64], origin_idx: usize, tau: f64, i: usize) -> f64 {
+pub(super) fn diff_from_pole(poles: &[f64], origin_idx: usize, tau: f64, i: usize) -> f64 {
     (poles[origin_idx] - poles[i]) + tau
 }
 
@@ -197,7 +197,7 @@ fn safeguarded_bisect(tau_lo: f64, tau_hi: f64) -> f64 {
 
 /// Solve the $j$-th root ($0 \le j < k$) of $1 + \rho \sum_{i=0}^{k-1} \frac{z_i^2}{\delta_i - \lambda} = 0$
 /// (`LAPACK dlaed4`), where `poles` is strictly ascending, `rho > 0`, and $\|z\|_2 = 1$.
-fn solve_secular_dlaed4(
+pub(super) fn solve_secular_dlaed4(
     poles: &[f64],
     z: &[f64],
     rho: f64,
@@ -364,78 +364,6 @@ fn solve_secular_dlaed4(
     })
 }
 
-/// Recompute the exact Gu–Eisenstat (1994) Löwner rank-1 vector $\hat{z} \in \mathbb{R}^k$:
-///
-/// $$\hat{z}_i = \operatorname{copysign}\!\left(
-/// \sqrt{ \frac{\hat{\lambda}_{k-1} - \delta_i}{\rho}
-///        \prod_{m=0}^{i-1} \frac{\delta_i - \hat{\lambda}_m}{\delta_i - \delta_m}
-///        \prod_{m=i}^{k-2} \frac{\hat{\lambda}_m - \delta_i}{\delta_{m+1} - \delta_i} },\; z_i
-/// \right)$$
-///
-/// using paired $O(1)$ ratios and an integer binary-exponent accumulator so intermediate products
-/// never overflow or underflow `f64` at any matrix dimension $k$.
-fn reconstruct_gu_eisenstat_z(
-    poles: &[f64],
-    orig_z: &[f64],
-    roots_origin: &[usize],
-    roots_tau_lam: &[f64],
-    rho: f64,
-    z_hat: &mut [f64],
-    par: Par,
-) -> Result<()> {
-    let k = poles.len();
-    let last_orig = roots_origin[k - 1];
-    let last_tau = roots_tau_lam[2 * (k - 1)];
-    crate::spectral::parallel_segments(par, z_hat, parallel_columns_min(par), |start, values| {
-        for (local, slot) in values.iter_mut().enumerate() {
-            let i = start + local;
-            let di = poles[i];
-            let mut mant = diff_from_pole(poles, last_orig, last_tau, i) / rho;
-            let mut exp_acc = 0_i64;
-
-            for (m, &orig_m) in roots_origin.iter().enumerate().take(i) {
-                let num = -diff_from_pole(poles, orig_m, roots_tau_lam[2 * m], i);
-                let den = di - poles[m];
-                mant *= num / den;
-                if mant > 0.0 && mant < PROD_RENORM_LO {
-                    mant = scale_by_pow2_exp(mant, 256);
-                    exp_acc -= 256;
-                } else if mant > PROD_RENORM_HI {
-                    mant = scale_by_pow2_exp(mant, -256);
-                    exp_acc += 256;
-                }
-            }
-
-            for (m, &orig_m) in roots_origin.iter().enumerate().take(k - 1).skip(i) {
-                let num = diff_from_pole(poles, orig_m, roots_tau_lam[2 * m], i);
-                let den = poles[m + 1] - di;
-                mant *= num / den;
-                if mant > 0.0 && mant < PROD_RENORM_LO {
-                    mant = scale_by_pow2_exp(mant, 256);
-                    exp_acc -= 256;
-                } else if mant > PROD_RENORM_HI {
-                    mant = scale_by_pow2_exp(mant, -256);
-                    exp_acc += 256;
-                }
-            }
-
-            let mag = if mant <= 0.0 {
-                0.0
-            } else {
-                let half_exp = exp_acc.div_euclid(2);
-                let odd_scale = if exp_acc.rem_euclid(2) == 1 {
-                    core::f64::consts::SQRT_2
-                } else {
-                    1.0
-                };
-                scale_by_pow2_exp(mant.sqrt() * odd_scale, half_exp.clamp(-3000, 3000) as i32)
-            };
-            *slot = mag.copysign(orig_z[i]);
-        }
-        Ok(())
-    })
-}
-
 // Two-way child forks handle 2-3 worker pools up to `FORK_LIMIT`.
 // Four-or-more worker pools fork 4 grandchildren simultaneously up to
 // `FORK_4WAY_LIMIT` (`896`) and run the two half-merges across all workers,
@@ -446,6 +374,22 @@ const FORK_4WAY_LIMIT: usize = 4 * PARALLEL_BASIS_MIN;
 const MERGE_F64_MULTIPLIER: usize = 12;
 const MERGE_USIZE_MULTIPLIER: usize = 5;
 const MERGE_U32_MULTIPLIER: usize = 2;
+
+/// Exact [`Workspace`] byte footprint for one symmetric Cuppen D&C merge (`n1.max(n2) = m.div_ceil(2)`,
+/// avoiding the `+1` row overshoot past `MC = 128` multiples on even powers of two).
+pub(super) fn dc_merge_bytes(m: usize, active: usize, par: Par) -> Result<usize> {
+    let overflow = || Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    };
+    let perm = Workspace::bytes_for::<f64>(m.checked_mul(m).ok_or_else(overflow)?)?;
+    let secular = Workspace::bytes_for::<f64>(active.checked_mul(active).ok_or_else(overflow)?)?;
+    let gemm = gemm_workspace_bytes(m.div_ceil(2), active, active, par)?;
+    secular
+        .checked_add(perm)
+        .and_then(|b| b.checked_add(gemm))
+        .ok_or_else(overflow)
+}
 
 /// Exact [`Workspace`] byte footprint for one [`MergeView`] of capacity `cap`.
 pub(super) fn merge_view_bytes(cap: usize) -> Result<usize> {
@@ -608,7 +552,7 @@ impl<'a> MergeView<'a> {
 /// graded/SPD matrices preserve scale matching while indefinite matrices with a near-zero split
 /// diagonal never suffer artificial norm inflation.
 #[inline]
-fn tear_tridiag_mid(d: &mut [f64], e: &mut [f64]) -> (usize, f64, f64) {
+pub(super) fn tear_tridiag_mid(d: &mut [f64], e: &mut [f64]) -> (usize, f64, f64) {
     let n1 = d.len() / 2;
     let beta = e[n1 - 1];
     e[n1 - 1] = 0.0;
@@ -797,7 +741,7 @@ fn merge_dc_halves(
         k += 1;
     }
 
-    let (frame, _) = frame.try_split_bytes(crate::spectral::merge_bytes(m, k, 1, par)?)?;
+    let (frame, _) = frame.try_split_bytes(dc_merge_bytes(m, k, par)?)?;
     let (q_storage, frame) = frame.try_alloc::<f64>(m * m)?;
     let (s_storage, mut gemm_frame) = frame.try_alloc::<f64>(k * k)?;
     let mut q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
@@ -823,31 +767,17 @@ fn merge_dc_halves(
             *zv /= z_act_norm;
         }
 
-        // Solve all `k` secular roots via `dlaed4`.
         let roots_origin = &mut buf.roots_origin[..k];
         let roots_tau_lam = &mut buf.roots_tau_lam[..2 * k];
-        crate::spectral::secular_columns(
+        solve_secular_roots_dynamic(
+            poles,
+            z_act,
+            rho_eff,
             par,
             parallel_columns_min(par),
-            k,
             roots_origin,
             roots_tau_lam,
             s_storage,
-            |start, orig_slice, tau_lam_slice, scratch| {
-                let shifted_poles = &mut scratch[..k];
-                for (local, (orig_slot, [tau_slot, lam_slot])) in orig_slice
-                    .iter_mut()
-                    .zip(tau_lam_slice.as_chunks_mut::<2>().0)
-                    .enumerate()
-                {
-                    let root =
-                        solve_secular_dlaed4(poles, z_act, rho_eff, start + local, shifted_poles)?;
-                    *orig_slot = root.origin_idx;
-                    *tau_slot = root.tau;
-                    *lam_slot = root.lam;
-                }
-                Ok(())
-            },
         )?;
 
         // Gu–Eisenstat (1994) Löwner reconstruction of `z_hat` and normalized secular matrix `S`.
@@ -891,99 +821,194 @@ fn merge_dc_halves(
         let roots_origin_ref = &*roots_origin;
         let roots_tau_lam_ref = &*roots_tau_lam;
         let perm_act_ref = &*perm_act;
-        crate::spectral::secular_columns(
-            par,
-            parallel_columns_min(par),
-            k,
-            &mut d[..k],
-            s_storage,
-            &mut q_storage[..m * k],
-            |start, values, columns, tmp| {
-                let col_vec = &mut tmp[..k];
-                for (j, (slot, column)) in values
-                    .iter_mut()
-                    .zip(columns.chunks_exact_mut(k))
-                    .enumerate()
-                {
-                    let g_j = start + j;
-                    let orig_j = roots_origin_ref[g_j];
-                    let tau_j = roots_tau_lam_ref[2 * g_j];
-                    let lam_j = roots_tau_lam_ref[2 * g_j + 1];
-                    for i in 0..k {
-                        col_vec[i] = -z_hat[i] / diff_from_pole(poles, orig_j, tau_j, i);
-                    }
-                    let nrm = l2_norm(col_vec);
-                    if nrm == 0.0 || !nrm.is_finite() {
-                        return Err(Error::NumericalInstability {
-                            detail: "tridiag_eig_dc secular eigenvector normalization failed"
-                                .to_owned(),
-                        });
-                    }
-                    // Normalize in pole order before gathering into the
-                    // compact Top/Dense/Bot layout for the two GEMMs.
-                    for v in col_vec.iter_mut() {
-                        *v /= nrm;
-                    }
-                    for (dst, &i) in column.iter_mut().zip(perm_act_ref.iter()) {
-                        *dst = col_vec[i];
-                    }
-                    *slot = scale_by_pow2_exp(lam_j, -scale_shift);
-                }
-                Ok(())
-            },
-        )?;
-        let s_perm = MatMut::from_col_major_slice_mut(s_storage, k, k)?;
-        // The same disjoint column partition works for the active basis.
-        // Preserve each retained row interval and skip the implicit zeros.
         let src = z_out.as_ref();
+        let src_cm = src.try_as_col_major_slice();
         let active_col_ref = &buf.active_col[..k];
-        crate::spectral::secular_columns(
-            par,
-            PARALLEL_BASIS_MIN,
-            k,
-            &mut q_storage[..m * k],
-            &mut [],
-            &mut [],
-            |start, columns, _, _| {
-                for (p_col, out) in (start..).zip(columns.chunks_exact_mut(m)) {
-                    let src_col = active_col_ref[perm_act_ref[p_col]];
-                    let lo = if p_col < k_top_dense { 0 } else { n1 };
-                    let hi = if p_col < k_top { n1 } else { m };
-                    MatMut::from_col_major_slice_mut(&mut out[lo..hi], hi - lo, 1)?
+        let min_cols = parallel_columns_min(par);
+        let max_by_frame = gemm_frame.remaining_bytes() / Workspace::bytes_for::<f64>(k)?.max(1);
+        let parts = if cfg!(feature = "rayon") && k >= min_cols && max_by_frame >= 2 {
+            par.partition_budget().min(8).min(max_by_frame)
+        } else {
+            1
+        };
+        let gather_and_normalize = |start: usize,
+                                    d_part: &mut [f64],
+                                    s_part: &mut [f64],
+                                    q_part: &mut [f64],
+                                    col_vec: &mut [f64]|
+         -> Result<()> {
+            for ((j, (slot, s_col)), q_col) in d_part
+                .iter_mut()
+                .zip(s_part.chunks_exact_mut(k))
+                .enumerate()
+                .zip(q_part.chunks_exact_mut(m))
+            {
+                let g_j = start + j;
+                let p_orig = poles[roots_origin_ref[g_j]];
+                let tau_j = roots_tau_lam_ref[2 * g_j];
+                let lam_j = roots_tau_lam_ref[2 * g_j + 1];
+                let mut sq = 0.0_f64;
+                for (cv, (&zi, &pi)) in col_vec[..k].iter_mut().zip(z_hat.iter().zip(poles.iter()))
+                {
+                    let v = -zi / ((p_orig - pi) + tau_j);
+                    *cv = v;
+                    sq = v.mul_add(v, sq);
+                }
+                let nrm = if sq > 1.0e-200 && sq < 1.0e200 {
+                    sq.sqrt()
+                } else {
+                    l2_norm(&col_vec[..k])
+                };
+                if nrm == 0.0 || !nrm.is_finite() {
+                    return Err(Error::NumericalInstability {
+                        detail: "tridiag_eig_dc secular eigenvector normalization failed"
+                            .to_owned(),
+                    });
+                }
+                let inv_nrm = 1.0 / nrm;
+                if inv_nrm.is_finite() && inv_nrm > 1.0e-200 {
+                    for (dst, &i) in s_col.iter_mut().zip(perm_act_ref.iter()) {
+                        *dst = col_vec[i] * inv_nrm;
+                    }
+                } else {
+                    for (dst, &i) in s_col.iter_mut().zip(perm_act_ref.iter()) {
+                        *dst = col_vec[i] / nrm;
+                    }
+                }
+                *slot = scale_by_pow2_exp(lam_j, -scale_shift);
+
+                let src_col = active_col_ref[perm_act_ref[g_j]];
+                let lo = if g_j < k_top_dense { 0 } else { n1 };
+                let hi = if g_j < k_top { n1 } else { m };
+                if let Some(flat) = src_cm {
+                    q_col[lo..hi].copy_from_slice(&flat[src_col * m + lo..src_col * m + hi]);
+                } else {
+                    MatMut::from_col_major_slice_mut(&mut q_col[lo..hi], hi - lo, 1)?
                         .copy_from(src.submatrix(lo, src_col, hi - lo, 1)?)?;
                 }
+            }
+            Ok(())
+        };
+
+        if parts <= 1 {
+            gather_and_normalize(
+                0,
+                &mut d[..k],
+                &mut s_storage[..k * k],
+                &mut q_storage[..m * k],
+                &mut buf.merged_d[..k],
+            )?;
+        } else {
+            type GatherJob<'a> = (
+                usize,
+                &'a mut [f64],
+                &'a mut [f64],
+                &'a mut [f64],
+                &'a mut [f64],
+            );
+            let tmp_all = gemm_frame.reborrow().try_alloc::<f64>(parts * k)?.0;
+            let mut jobs: [Option<GatherJob<'_>>; 8] = [const { None }; 8];
+            let mut rem_d = &mut d[..k];
+            let mut rem_s = &mut s_storage[..k * k];
+            let mut rem_q = &mut q_storage[..m * k];
+            let mut rem_t = tmp_all;
+            let mut c_start = 0_usize;
+            for (idx, job) in jobs[..parts].iter_mut().enumerate() {
+                let w = k / parts + usize::from(idx < k % parts);
+                let (d_p, next_d) = rem_d.split_at_mut(w);
+                let (s_p, next_s) = rem_s.split_at_mut(w * k);
+                let (q_p, next_q) = rem_q.split_at_mut(w * m);
+                let (t_p, next_t) = rem_t.split_at_mut(k);
+                *job = Some((c_start, d_p, s_p, q_p, t_p));
+                (rem_d, rem_s, rem_q, rem_t) = (next_d, next_s, next_q, next_t);
+                c_start += w;
+            }
+            crate::spectral::parallel_segments(par, &mut jobs[..parts], 2, |_, group| {
+                for item in group.iter_mut() {
+                    if let Some((st, d_p, s_p, q_p, t_p)) = item.take() {
+                        gather_and_normalize(st, d_p, s_p, q_p, t_p)?;
+                    }
+                }
                 Ok(())
-            },
-        )?;
-        let q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
-        // Half-block BLAS-3 GEMM (`dlaed3`):
-        // - Top half `0..n1` multiplies only `0..k_top_dense` (`Top` + `Dense` columns),
-        // - Bottom half `n1..m` multiplies only `k_top..k` (`Dense` + `Bot` columns).
-        if k_top_dense == 0 || k_top == k {
-            z_out.reborrow_mut().subcols_mut(0, k)?.fill(0.0);
+            })?;
         }
-        if k_top_dense > 0 {
-            let q_top = q_perm.as_ref().submatrix(0, 0, n1, k_top_dense)?;
-            let s_top = s_perm.as_ref().subrows(0, k_top_dense)?;
-            let out_top = z_out.reborrow_mut().submatrix_mut(0, 0, n1, k)?;
-            gemm_into_with_frame(0.0, out_top, 1.0, q_top, s_top, par, gemm_frame.reborrow())?;
-        }
+        let s_perm_ref = MatRef::from_col_major_slice(&s_storage[..k * k], k, k)?;
+        let q_perm_ref = MatRef::from_col_major_slice(&q_storage[..m * m], m, m)?;
         let k_dense_bot = k - k_top;
-        if k_dense_bot > 0 {
-            let q_bot = q_perm.as_ref().submatrix(n1, k_top, n2, k_dense_bot)?;
-            let s_bot = s_perm.as_ref().subrows(k_top, k_dense_bot)?;
-            let out_bot = z_out.reborrow_mut().submatrix_mut(n1, 0, n2, k)?;
-            gemm_into_with_frame(0.0, out_bot, 1.0, q_bot, s_bot, par, gemm_frame.reborrow())?;
+        let run_half_gemms = |mut z_part: MatMut<'_, f64>,
+                              col_lo: usize,
+                              width: usize,
+                              g_par: Par,
+                              mut w_f: WorkspaceFrame<'_>|
+         -> Result<()> {
+            if k_top_dense == 0 || k_top == k {
+                z_part.fill(0.0);
+            }
+            if k_top_dense > 0 {
+                let q_top = q_perm_ref.submatrix(0, 0, n1, k_top_dense)?;
+                let s_top = s_perm_ref.submatrix(0, col_lo, k_top_dense, width)?;
+                let out_top = z_part.reborrow_mut().subrows_mut(0, n1)?;
+                gemm_into_with_frame(0.0, out_top, 1.0, q_top, s_top, g_par, w_f.reborrow())?;
+            }
+            if k_dense_bot > 0 {
+                let q_bot = q_perm_ref.submatrix(n1, k_top, n2, k_dense_bot)?;
+                let s_bot = s_perm_ref.submatrix(k_top, col_lo, k_dense_bot, width)?;
+                let out_bot = z_part.subrows_mut(n1, n2)?;
+                gemm_into_with_frame(0.0, out_bot, 1.0, q_bot, s_bot, g_par, w_f)?;
+            }
+            Ok(())
+        };
+
+        // Fuse `out_top` + `out_bot` across disjoint column slabs in one parallel launch.
+        let mut nw = if cfg!(feature = "rayon") && k >= 68 {
+            par.partition_budget().min(8).min(k / 17)
+        } else {
+            1
+        };
+        let mut per_w = 0_usize;
+        while nw > 1 {
+            let need = gemm_workspace_bytes(n1.max(n2), k.div_ceil(nw), k, Par::Seq)?;
+            if need.saturating_mul(nw) <= gemm_frame.remaining_bytes() {
+                per_w = need;
+                break;
+            }
+            nw -= 1;
+        }
+        if nw > 1 {
+            type HalfGemmJob<'a, 'f> = (usize, usize, MatMut<'a, f64>, WorkspaceFrame<'f>);
+            let mut jobs: [Option<HalfGemmJob<'_, '_>>; 8] = [const { None }; 8];
+            let mut rem_z = z_out.reborrow_mut().subcols_mut(0, k)?;
+            let mut rem_f = gemm_frame.reborrow();
+            let mut c_off = 0_usize;
+            for (idx, slot) in jobs[..nw].iter_mut().enumerate() {
+                let w = k / nw + usize::from(idx < k % nw);
+                let (z_part, next_z) = rem_z.split_at_col_mut(w)?;
+                let (w_f, next_f) = rem_f.try_split_bytes(per_w)?;
+                *slot = Some((c_off, w, z_part, w_f));
+                (rem_z, rem_f) = (next_z, next_f);
+                c_off += w;
+            }
+            crate::spectral::parallel_segments(par, &mut jobs[..nw], 2, |_, group| {
+                for item in group.iter_mut() {
+                    if let Some((col_lo, width, z_part, w_f)) = item.take() {
+                        run_half_gemms(z_part, col_lo, width, Par::Seq, w_f)?;
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            let z_act = z_out.reborrow_mut().subcols_mut(0, k)?;
+            run_half_gemms(z_act, 0, k, par, gemm_frame.reborrow())?;
         }
     }
 
     if k < m {
-        let q_perm = MatMut::from_col_major_slice_mut(q_storage, m, m)?;
+        let q_perm = MatRef::from_col_major_slice(&q_storage[..m * m], m, m)?;
         for col in k..m {
             z_out
                 .reborrow_mut()
                 .col_mut(col)?
-                .copy_from(q_perm.as_ref().col(col)?)?;
+                .copy_from(q_perm.col(col)?)?;
         }
     }
     sort_eigenpairs_in_place(d, z_out)
@@ -1033,10 +1058,10 @@ fn cuppen_dc_rec(
         {
             let (n11, n21) = (n1 / 2, n2 / 2);
             let (n12, n22) = (n1 - n11, n2 - n21);
-            let b11 = crate::spectral::merge_bytes(n11, n11, 1, Par::Seq)?;
-            let b12 = crate::spectral::merge_bytes(n12, n12, 1, Par::Seq)?;
-            let b21 = crate::spectral::merge_bytes(n21, n21, 1, Par::Seq)?;
-            let b22 = crate::spectral::merge_bytes(n22, n22, 1, Par::Seq)?;
+            let b11 = dc_merge_bytes(n11, n11, Par::Seq)?;
+            let b12 = dc_merge_bytes(n12, n12, Par::Seq)?;
+            let b21 = dc_merge_bytes(n21, n21, Par::Seq)?;
+            let b22 = dc_merge_bytes(n22, n22, Par::Seq)?;
             let total = b11
                 .checked_add(b12)
                 .and_then(|s| s.checked_add(b21))
@@ -1120,8 +1145,8 @@ fn cuppen_dc_rec(
             )?;
         } else {
             let split_2way = if views.len() > 1 && m < FORK_LIMIT && super::parallel_basis(m, par) {
-                let left = crate::spectral::merge_bytes(n1, n1, 1, Par::Seq)?;
-                let right = crate::spectral::merge_bytes(n2, n2, 1, Par::Seq)?;
+                let left = dc_merge_bytes(n1, n1, Par::Seq)?;
+                let right = dc_merge_bytes(n2, n2, Par::Seq)?;
                 (left.saturating_add(right) <= frame.remaining_bytes()).then_some(left)
             } else {
                 None
@@ -1167,6 +1192,74 @@ impl DcArena<'_> {
     }
 }
 
+/// Total [`Workspace`] bytes needed by [`tridiag_eig_dc_ws_only`] (carving `1..=4` [`MergeView`]s
+/// plus `merge_bytes` from a single arena allocation without allocating `MergeScratch` `Vec`s).
+pub(super) fn dc_ws_only_bytes(n: usize, par: Par) -> Result<usize> {
+    let overflow = || Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    };
+    let mut total = dc_merge_bytes(n, n, par)?;
+    if n <= DC_LEAF {
+        return Ok(total);
+    }
+    total = total
+        .checked_add(merge_view_bytes(n)?)
+        .ok_or_else(overflow)?;
+    if super::parallel_basis(n, par) {
+        let cap2 = n.div_ceil(2).min(PARALLEL_BASIS_MIN);
+        total = total
+            .checked_add(merge_view_bytes(cap2)?)
+            .ok_or_else(overflow)?;
+        if par.partition_budget() >= 4 {
+            let cap4 = n.div_ceil(2).div_ceil(2).min(PARALLEL_BASIS_MIN);
+            let two_c4 = merge_view_bytes(cap4)?
+                .checked_mul(2)
+                .ok_or_else(overflow)?;
+            total = total.checked_add(two_c4).ok_or_else(overflow)?;
+        }
+    }
+    Ok(total)
+}
+
+/// Owned-factorization Cuppen D&C entry point carving all [`MergeView`]s directly out of `ws`
+/// (`0` temporary `MergeScratch` heap `Vec` allocations).
+pub(super) fn tridiag_eig_dc_ws_only(
+    d: &mut [f64],
+    e: &mut [f64],
+    q: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let n = d.len();
+    if n <= DC_LEAF {
+        return tridiag_eig_dc_core(d, e, q, par, DcArena::Ws(ws), &mut [], true);
+    }
+    let frame = ws.try_scope(dc_ws_only_bytes(n, par)?)?;
+    let (v0, rest) = MergeView::from_frame(frame, n)?;
+    if !super::parallel_basis(n, par) {
+        return tridiag_eig_dc_core(d, e, q, par, DcArena::Frame(rest), &mut [v0], true);
+    }
+    let cap2 = n.div_ceil(2).min(PARALLEL_BASIS_MIN);
+    let (v1, rest) = MergeView::from_frame(rest, cap2)?;
+    if par.partition_budget() >= 4 {
+        let cap4 = n.div_ceil(2).div_ceil(2).min(PARALLEL_BASIS_MIN);
+        let (v2, rest) = MergeView::from_frame(rest, cap4)?;
+        let (v3, rest) = MergeView::from_frame(rest, cap4)?;
+        tridiag_eig_dc_core(
+            d,
+            e,
+            q,
+            par,
+            DcArena::Frame(rest),
+            &mut [v0, v1, v2, v3],
+            true,
+        )
+    } else {
+        tridiag_eig_dc_core(d, e, q, par, DcArena::Frame(rest), &mut [v0, v1], true)
+    }
+}
+
 /// Zero-heap-allocation Cuppen Divide-and-Conquer solver operating entirely inside an
 /// existing [`WorkspaceFrame`] (used by [`super::SymEig::nearest_psd_in_place`]).
 pub(super) fn tridiag_eig_dc_with_frame(
@@ -1177,10 +1270,10 @@ pub(super) fn tridiag_eig_dc_with_frame(
 ) -> Result<()> {
     let n = d.len();
     if n <= DC_LEAF {
-        return tridiag_eig_dc_core(d, e, q, Par::Seq, DcArena::Frame(frame), &mut []);
+        return tridiag_eig_dc_core(d, e, q, Par::Seq, DcArena::Frame(frame), &mut [], false);
     }
     let (view, rest) = MergeView::from_frame(frame, n)?;
-    tridiag_eig_dc_core(d, e, q, Par::Seq, DcArena::Frame(rest), &mut [view])
+    tridiag_eig_dc_core(d, e, q, Par::Seq, DcArena::Frame(rest), &mut [view], false)
 }
 
 /// Compute all eigenvalues and (optionally) accumulated eigenvectors of a real symmetric
@@ -1202,12 +1295,12 @@ pub(crate) fn tridiag_eig_dc(
 ) -> Result<()> {
     let n = d.len();
     if n <= DC_LEAF {
-        return tridiag_eig_dc_core(d, e, q, par, DcArena::Ws(ws), &mut []);
+        return tridiag_eig_dc_core(d, e, q, par, DcArena::Ws(ws), &mut [], false);
     }
     let slots = scratch.reserve(n, par)?;
     let [b0, b1, b2, b3] = &mut scratch.0;
     let mut views = [b0.as_view(), b1.as_view(), b2.as_view(), b3.as_view()];
-    tridiag_eig_dc_core(d, e, q, par, DcArena::Ws(ws), &mut views[..slots])
+    tridiag_eig_dc_core(d, e, q, par, DcArena::Ws(ws), &mut views[..slots], false)
 }
 
 fn tridiag_eig_dc_core(
@@ -1217,6 +1310,7 @@ fn tridiag_eig_dc_core(
     par: Par,
     mut arena: DcArena<'_>,
     views: &mut [MergeView<'_>],
+    only_first_panel_dirty: bool,
 ) -> Result<()> {
     let n = d.len();
     let want_q = q.nrows() > 0 || q.ncols() > 0;
@@ -1263,7 +1357,10 @@ fn tridiag_eig_dc_core(
                 actual: q.nrows(),
             });
         }
-        if n > super::tridiag::PARALLEL_SYMV_MIN
+        if only_first_panel_dirty {
+            let dirty_cols = super::tridiag::SYMEIG_NB.min(n);
+            q.reborrow_mut().subcols_mut(0, dirty_cols)?.fill(0.0);
+        } else if n > super::tridiag::PARALLEL_SYMV_MIN
             && let Some(values) = q.try_as_col_major_slice_mut()
         {
             crate::spectral::parallel_segments(par, values, 1, |_, slab| {
@@ -1353,7 +1450,7 @@ fn tridiag_eig_dc_core(
             }
         }
 
-        let frame = arena.try_scope(crate::spectral::merge_bytes(b_len, b_len, 1, par)?)?;
+        let frame = arena.try_scope(dc_merge_bytes(b_len, b_len, par)?)?;
         if want_q {
             let z_blk = q.reborrow_mut().submatrix_mut(l, l, b_len, b_len)?;
             cuppen_dc_rec(&mut d[l..=m], &mut e[l..m], z_blk, par, frame, views)?;
