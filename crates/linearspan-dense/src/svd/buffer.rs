@@ -1,16 +1,25 @@
 //! Thin SVD storage and dispatch. All work is oriented tall, including wide inputs.
 use linearspan_blas::block_householder_workspace_bytes;
 use linearspan_core::{
-    Error, Mat, MatRef, Par, Result, Workspace, auto_factor_par, validate_finite_mat_named,
+    Error, Execution, Mat, MatMut, MatRef, Par, Result, Workspace, auto_factor_par,
+    validate_finite_mat_named,
 };
 
 use super::bidiag::{
     BIDIAG_NB, PanelScratch, SVD_QR_NB, accumulate_bidiag_uv, apply_qr_prereduce_q,
-    bidiag_reduce_in_place, bidiag_workspace_bytes, blocked_qr_prereduce,
+    bidiag_1stage_values_frame_bytes, bidiag_1stage_values_with_frame, bidiag_reduce_in_place,
+    bidiag_workspace_bytes, blocked_qr_prereduce, qr_prereduce_frame_bytes,
+    qr_prereduce_values_only_with_frame,
+};
+use super::sbr::{
+    SVD_SBR_FULL_THRESHOLD, SVD_SBR_VALUES_THRESHOLD, SvdSbrScratch, accumulate_sbr_uv_in_place,
+    gb2bd_in_place, ge2gb_frame_bytes, ge2gb_with_frame, svd_wy2_wy1_workspace_bytes,
+    values_only_band,
 };
 use super::{
     SVD_DC_THRESHOLD, ThinSvd, bidiag_svd_dc, bidiag_svd_qr, dc::DcScratch, should_qr_prereduce,
 };
+use crate::symeig::sbr::SBR_B_LARGE;
 use crate::{
     centered_spectrum_shift, ilog2_floor_pos,
     reuse::{resize, resize_mat},
@@ -66,13 +75,14 @@ struct Scratch {
     panel: PanelScratch,
     dc: DcScratch,
     wy: WyScratch,
+    sbr: SvdSbrScratch,
 }
 
 // Every unreduced block has a nonzero superdiagonal minor of order
 // size - 1. Its nullity is therefore exactly one if any diagonal is
 // zero, and zero otherwise. Check the original matrix only on a drop
 // from this rank, including a mode lost before final unscaling.
-fn bidiagonal_rank(d: &[f64], e: &[f64]) -> usize {
+pub(super) fn bidiagonal_rank(d: &[f64], e: &[f64]) -> usize {
     let mut rank = d.len();
     if d.contains(&0.0) {
         let mut singular = false;
@@ -122,12 +132,21 @@ impl Scratch {
             (m, par)
         };
         self.panel.prepare(rows, n)?;
-        bytes = bytes.max(bidiag_workspace_bytes(rows, n, inner)?);
+        if n >= SVD_SBR_FULL_THRESHOLD {
+            self.sbr.prepare(n, SBR_B_LARGE)?;
+            bytes = bytes
+                .max(ge2gb_frame_bytes(rows, n, SBR_B_LARGE, inner)?)
+                .max(svd_wy2_wy1_workspace_bytes(rows, n, SBR_B_LARGE, inner)?);
+        } else {
+            bytes = bytes.max(bidiag_workspace_bytes(rows, n, inner)?);
+        }
         if n >= SVD_DC_THRESHOLD {
             self.dc.prepare(n, inner)?;
             bytes = bytes.max(merge_bytes(n, n, 2, inner)?);
         }
-        if n >= SVD_DC_THRESHOLD && slab_wy(n, inner) {
+        if n >= SVD_SBR_FULL_THRESHOLD {
+            // Back-transformation uses `ws` directly via `svd_wy2_wy1_workspace_bytes`.
+        } else if n >= SVD_DC_THRESHOLD && slab_wy(n, inner) {
             self.wy.prepare(rows, n, BIDIAG_NB, inner)?;
             bytes = bytes.max(Workspace::bytes_for::<f64>(BIDIAG_NB * n)?);
         } else {
@@ -186,16 +205,44 @@ impl Scratch {
         } else {
             &mut self.work
         };
-        bidiag_reduce_in_place(
-            work.as_mut(),
-            &mut f.s,
-            &mut self.e,
-            &mut self.tau_u,
-            &mut self.tau_v,
-            inner,
-            ws,
-            &mut self.panel,
-        )?;
+        let use_sbr = n >= SVD_SBR_FULL_THRESHOLD;
+        if use_sbr {
+            let needed = ge2gb_frame_bytes(work.nrows(), n, SBR_B_LARGE, inner)?;
+            let frame = ws.try_scope(needed)?;
+            ge2gb_with_frame(
+                work.as_mut(),
+                &mut self.sbr.ab,
+                Some(&mut self.sbr.t_u_s1),
+                Some(&mut self.sbr.t_v_s1),
+                SBR_B_LARGE,
+                inner,
+                frame,
+            )?;
+            gb2bd_in_place(
+                &mut self.sbr.ab,
+                n,
+                SBR_B_LARGE,
+                &mut f.s,
+                &mut self.e,
+                Some((
+                    &mut self.sbr.v2_u_store,
+                    &mut self.sbr.v2_v_store,
+                    &self.sbr.strip_offsets,
+                )),
+                inner,
+            )?;
+        } else {
+            bidiag_reduce_in_place(
+                work.as_mut(),
+                &mut f.s,
+                &mut self.e,
+                &mut self.tau_u,
+                &mut self.tau_v,
+                inner,
+                ws,
+                &mut self.panel,
+            )?;
+        }
         let mut rank = bidiagonal_rank(&f.s, &self.e);
         let reduced = n >= SVD_DC_THRESHOLD;
         let mut left = u.reborrow_mut().subrows_mut(0, work.nrows())?;
@@ -241,17 +288,29 @@ impl Scratch {
                 }
             }
         }
-        accumulate_bidiag_uv(
-            work.as_mut(),
-            &self.tau_u,
-            &self.tau_v,
-            left.reborrow_mut(),
-            v.reborrow_mut(),
-            reduced,
-            inner,
-            ws,
-            &mut self.wy,
-        )?;
+        if use_sbr {
+            accumulate_sbr_uv_in_place(
+                work.as_mut(),
+                SBR_B_LARGE,
+                &self.sbr,
+                left.reborrow_mut(),
+                v.reborrow_mut(),
+                inner,
+                ws,
+            )?;
+        } else {
+            accumulate_bidiag_uv(
+                work.as_mut(),
+                &self.tau_u,
+                &self.tau_v,
+                left.reborrow_mut(),
+                v.reborrow_mut(),
+                reduced,
+                inner,
+                ws,
+                &mut self.wy,
+            )?;
+        }
         if !reduced {
             bidiag_svd_qr(&mut f.s, &mut self.e, left, v.transpose_mut(), shift)?;
         }
@@ -273,7 +332,7 @@ impl Scratch {
 // transposition. That orientation needs no nontrivial Householder
 // reflector and preserves the relative scale of every entry. The
 // argument does not extend to an arbitrary lower triangle.
-fn transpose_lower_bidiagonal(a: MatRef<'_, f64>) -> bool {
+pub(super) fn transpose_lower_bidiagonal(a: MatRef<'_, f64>) -> bool {
     let n = a.ncols();
     a.nrows() == n
         && (1..n).any(|i| a[(i, i - 1)] != 0.0)
@@ -508,6 +567,918 @@ impl ThinSvdBuffer {
         })?;
         Ok(())
     }
+}
+
+#[inline]
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+const fn svd_alloc_overflow() -> Error {
+    Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    }
+}
+
+/// Check whether a square matrix `a` ($n \times n$, $n \ge 3$) is lower- or upper-triangular with
+/// a tiny diagonal entry relative to its peak, requiring isolated-mode certification.
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+fn needs_triangular_values_refine(a: MatRef<'_, f64>) -> bool {
+    let n = a.ncols();
+    if n < 3 || a.nrows() != n {
+        return false;
+    }
+    let (mut lower, mut upper) = (true, true);
+    let (mut low_diag, mut peak) = (f64::INFINITY, 0.0_f64);
+    for col in 0..n {
+        let d = a[(col, col)].abs();
+        low_diag = low_diag.min(d);
+        peak = peak.max(d);
+        for row in (col + 1)..n {
+            let (v_lo, v_hi) = (a[(row, col)], a[(col, row)]);
+            lower &= v_hi == 0.0;
+            upper &= v_lo == 0.0;
+            if !(lower || upper) {
+                return false;
+            }
+            peak = peak.max(v_lo.abs()).max(v_hi.abs());
+        }
+    }
+    let tol = 16.0 * (n as f64) * f64::EPSILON;
+    peak > 0.0
+        && (low_diag <= f64::EPSILON.sqrt() * peak || low_diag <= f64::MIN_POSITIVE * (1.0 + tol))
+}
+
+/// Zero-allocation singular-value computation on the strongly-graded square triangular cold path.
+#[cold]
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+fn compute_graded_triangular_values_only(
+    a: MatRef<'_, f64>,
+    out_s: &mut [f64],
+    ws: &mut Workspace,
+) -> Result<()> {
+    use crate::spectral::internal_error;
+    let n = a.nrows();
+    if n <= crate::qr_small::SHORT_ROWS {
+        let mut short_u = [0.0_f64; crate::qr_small::SHORT_ROWS * crate::qr_small::SHORT_ROWS];
+        let mut short_v = [0.0_f64; crate::qr_small::SHORT_ROWS * crate::qr_small::SHORT_ROWS];
+        let mut short_w = [0.0_f64; crate::qr_small::SHORT_ROWS * crate::qr_small::SHORT_ROWS];
+        let mut short_s = [0.0_f64; crate::qr_small::SHORT_ROWS];
+        let mut short_e = [0.0_f64; crate::qr_small::SHORT_ROWS];
+        let (smallest, largest) = crate::spectral::magnitude_bounds(a);
+        let shift = centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest));
+        let dual = transpose_lower_bidiagonal(a);
+        let src = if dual { a.transpose() } else { a };
+
+        let mut u_mat = MatMut::from_col_major_slice_mut(&mut short_u[..n * n], n, n)?;
+        let mut v_mat = MatMut::from_col_major_slice_mut(&mut short_v[..n * n], n, n)?;
+        let gathered = if !dual {
+            super::triangular::gather_if_interleaved(a, u_mat.reborrow_mut(), shift, ws)?
+        } else {
+            None
+        };
+        let ordered = gathered.is_some();
+        let dual = dual || gathered == Some(true);
+        if !ordered {
+            for j in 0..n {
+                for i in 0..n {
+                    u_mat[(i, j)] = scale_by_pow2_exp(src[(i, j)], shift);
+                }
+            }
+        }
+        let s = &mut short_s[..n];
+        let e = &mut short_e[..n - 1];
+        let complete =
+            super::bidiag::reduce_short(u_mat.reborrow_mut(), v_mat.reborrow_mut(), s, e, false)
+                .map_err(internal_error)?;
+        let rank = if complete {
+            1
+        } else {
+            let r = bidiagonal_rank(s, e);
+            bidiag_svd_qr(
+                s,
+                e,
+                u_mat.reborrow_mut(),
+                v_mat.reborrow_mut().transpose_mut(),
+                shift,
+            )
+            .map_err(internal_error)?;
+            r
+        };
+        let structural_zero = refine_graded_triangular_values_in_ws(
+            a,
+            s,
+            u_mat.as_ref(),
+            v_mat.as_ref(),
+            dual,
+            ordered,
+            &mut short_w[..n * n],
+            ws,
+        )?;
+        if !structural_zero && rank != 0 && s[rank - 1] == 0.0 {
+            crate::spectral_rank::check_unscaled_spectrum(a, false, s, ws)?;
+        }
+        out_s.copy_from_slice(s);
+        return Ok(());
+    }
+
+    let lower = if (0..n).all(|c| (c + 1..n).all(|r| a[(c, r)] == 0.0)) {
+        a
+    } else {
+        a.transpose()
+    };
+    let (smallest, largest) = crate::spectral::magnitude_bounds(lower);
+    let shift = centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest));
+    let mut structural_nulls = 0_usize;
+    let total = svd_values_only_workspace_bytes(n, n, Par::Seq)?;
+    let (s_stage, nulls_found, rank_est) = {
+        let frame = ws.try_scope(total)?;
+        let (work_s, f1) = frame.try_alloc::<f64>(n * n)?;
+        let (s_buf, f2) = f1.try_alloc::<f64>(n)?;
+        let (e_buf, f3) = f2.try_alloc::<f64>(n)?;
+        let (order, f4) = f3.try_alloc::<usize>(n)?;
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i;
+        }
+        let mut comp_len = 0_usize;
+        let (comp_starts, mut rem_f) = f4.try_alloc::<usize>(n + 1)?;
+        let mut start = 0_usize;
+        while start < n {
+            comp_starts[comp_len] = start;
+            comp_len += 1;
+            let mut first = start;
+            for i in (start + 1)..n {
+                if order[i] < order[first] {
+                    first = i;
+                }
+            }
+            order.swap(start, first);
+            let (mut end, mut next) = (start + 1, start);
+            while next < end {
+                let row_i = order[next];
+                let unvisited = end..n;
+                for p in unvisited {
+                    let col_j = order[p];
+                    if lower[(row_i, col_j)] != 0.0 || lower[(col_j, row_i)] != 0.0 {
+                        order.swap(p, end);
+                        end += 1;
+                    }
+                }
+                next += 1;
+            }
+            order[start..end].sort_unstable();
+            start = end;
+        }
+        comp_starts[comp_len] = n;
+
+        let mut total_rank = 0_usize;
+        for c_idx in 0..comp_len {
+            let (c0, c1) = (comp_starts[c_idx], comp_starts[c_idx + 1]);
+            let cn = c1 - c0;
+            if cn == 1 {
+                let d = lower[(order[c0], order[c0])].abs();
+                s_buf[c0] = d;
+                if d == 0.0 {
+                    structural_nulls += 1;
+                } else {
+                    total_rank += 1;
+                }
+                continue;
+            }
+            let mut min_d = f64::INFINITY;
+            for (jj, &src_j) in order[c0..c1].iter().enumerate() {
+                min_d = min_d.min(lower[(src_j, src_j)].abs());
+                for (ii, &src_i) in order[c0..c1].iter().enumerate() {
+                    work_s[jj * cn + ii] = scale_by_pow2_exp(lower[(src_j, src_i)], shift);
+                }
+            }
+            let comp_mat = MatMut::from_col_major_slice_mut(&mut work_s[..cn * cn], cn, cn)?;
+            let s_sub = &mut s_buf[c0..c1];
+            let e_sub = &mut e_buf[..cn - 1];
+            if cn >= SVD_SBR_VALUES_THRESHOLD {
+                let b = values_only_band(cn);
+                let (ab_sub, sbr_f) = rem_f.reborrow().try_alloc::<f64>(3 * b * cn)?;
+                ge2gb_with_frame(comp_mat, ab_sub, None, None, b, Par::Seq, sbr_f)
+                    .map_err(internal_error)?;
+                gb2bd_in_place(ab_sub, cn, b, s_sub, e_sub, None, Par::Seq)
+                    .map_err(internal_error)?;
+            } else {
+                bidiag_1stage_values_with_frame(comp_mat, s_sub, e_sub, Par::Seq, rem_f.reborrow())
+                    .map_err(internal_error)?;
+            }
+            total_rank += bidiagonal_rank(s_sub, e_sub);
+            let empty = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
+            let empty2 = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
+            bidiag_svd_qr(s_sub, e_sub, empty, empty2, shift).map_err(internal_error)?;
+
+            if min_d == 0.0 {
+                s_sub[cn - 1] = 0.0;
+                structural_nulls += 1;
+            } else {
+                let tol = 16.0 * (cn as f64) * f64::EPSILON;
+                let (peak, gap) = (s_sub[0], s_sub[cn - 2]);
+                if s_sub[cn - 1] <= f64::EPSILON.sqrt() * peak && gap > tol * peak {
+                    let (mut m_acc, mut e_acc) = (1.0_f64, 0_i64);
+                    for &idx in &order[c0..c1] {
+                        let d_abs = lower[(idx, idx)].abs();
+                        let r = ilog2_floor_pos(d_abs);
+                        m_acc *= scale_by_pow2_exp(d_abs, -r);
+                        e_acc += i64::from(r);
+                        let p = ilog2_floor_pos(m_acc);
+                        m_acc = scale_by_pow2_exp(m_acc, -p);
+                        e_acc += i64::from(p);
+                    }
+                    for &sv in &s_sub[..cn - 1] {
+                        let r = ilog2_floor_pos(sv);
+                        m_acc /= scale_by_pow2_exp(sv, -r);
+                        e_acc -= i64::from(r);
+                        let p = ilog2_floor_pos(m_acc);
+                        m_acc = scale_by_pow2_exp(m_acc, -p);
+                        e_acc += i64::from(p);
+                    }
+                    let sigma = super::scale_by_pow2_i64(m_acc, e_acc);
+                    let uncertainty = (tol * peak) / gap;
+                    if (s_sub[cn - 1] - sigma).abs() > uncertainty * sigma {
+                        s_sub[cn - 1] = sigma;
+                    }
+                }
+            }
+        }
+        s_buf.sort_unstable_by(|x, y| y.total_cmp(x));
+        out_s.copy_from_slice(s_buf);
+        (out_s[n - 1], structural_nulls, total_rank)
+    };
+
+    let tol = 16.0 * (n as f64) * f64::EPSILON;
+    if nulls_found == 0 && s_stage <= f64::MIN_POSITIVE * (1.0 + tol) {
+        let mut min_j = 0_usize;
+        for i in 1..n {
+            if lower[(i, i)].abs() < lower[(min_j, min_j)].abs() {
+                min_j = i;
+            }
+        }
+        if lower[(min_j, min_j)] != 0.0 && (1..n).all(|i| lower[(i, i - 1)] != 0.0) {
+            let isolated = out_s[n - 2] > tol * out_s[0] + 2.0 * f64::MIN_POSITIVE;
+            let ticks = super::midpoint::rounded(lower, min_j, s_stage.to_bits(), isolated, ws)?;
+            if ticks == 0 {
+                return Err(Error::NumericalInstability {
+                    detail: "an isolated triangular singular value underflowed".to_owned(),
+                });
+            }
+            out_s[n - 1] = f64::from_bits(ticks);
+            out_s.sort_unstable_by(|x, y| y.total_cmp(x));
+        }
+    }
+    let structural_zero =
+        nulls_found > 0 && out_s.iter().filter(|&&v| v == 0.0).count() <= nulls_found;
+    if !structural_zero && rank_est != 0 && out_s[rank_est - 1] == 0.0 {
+        crate::spectral_rank::check_unscaled_spectrum(a, false, out_s, ws)?;
+    }
+    Ok(())
+}
+
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "Wave 3a short <=64x64 stack-staged triangular singular-value refinement helper."
+)]
+fn refine_graded_triangular_values_in_ws(
+    a: MatRef<'_, f64>,
+    s: &mut [f64],
+    u_raw: MatRef<'_, f64>,
+    v_raw: MatRef<'_, f64>,
+    dual: bool,
+    ordered: bool,
+    orig_buf: &mut [f64],
+    ws: &mut Workspace,
+) -> Result<bool> {
+    let n = s.len();
+    let (u_eff, v_eff) = if dual { (v_raw, u_raw) } else { (u_raw, v_raw) };
+    let target_a = if ordered {
+        let mut order = [0_usize; crate::qr_small::SHORT_ROWS];
+        let ord = &mut order[..n];
+        for (i, slot) in ord.iter_mut().enumerate() {
+            *slot = i;
+        }
+        let mut start = 0_usize;
+        while start < n {
+            let mut first = start;
+            for i in (start + 1)..n {
+                if ord[i] < ord[first] {
+                    first = i;
+                }
+            }
+            ord.swap(start, first);
+            let (mut end, mut next) = (start + 1, start);
+            while next < end {
+                let ri = ord[next];
+                let unvisited = end..n;
+                for p in unvisited {
+                    let cj = ord[p];
+                    if a[(ri, cj)] != 0.0 || a[(cj, ri)] != 0.0 {
+                        ord.swap(p, end);
+                        end += 1;
+                    }
+                }
+                next += 1;
+            }
+            ord[start..end].sort_unstable();
+            start = end;
+        }
+        for (j, &sj) in ord.iter().enumerate() {
+            for (i, &si) in ord.iter().enumerate() {
+                orig_buf[j * n + i] = a[(si, sj)];
+            }
+        }
+        MatRef::from_col_major_slice(orig_buf, n, n)?
+    } else {
+        a
+    };
+
+    let lower_flag = (0..n).all(|c| (c + 1..n).all(|r| target_a[(c, r)] == 0.0));
+    let lower = if lower_flag {
+        target_a
+    } else {
+        target_a.transpose()
+    };
+    let (mut start, mut end, mut nulls) = (0_usize, 1_usize, 0_usize);
+    for i in 0..n {
+        if let Some(k) = (end..n).rev().find(|&k| lower[(k, i)] != 0.0) {
+            end = k + 1;
+        }
+        if i + 1 == end {
+            nulls += usize::from(refine_short_block_values(
+                lower,
+                s,
+                u_eff,
+                v_eff,
+                start,
+                end,
+                !lower_flag,
+                ws,
+            )?);
+            start = end;
+            end += 1;
+        }
+    }
+    s.sort_unstable_by(|x, y| y.total_cmp(x));
+    Ok(nulls > 0 && s.iter().filter(|&&x| x == 0.0).count() <= nulls)
+}
+
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "Wave 3a short <=64x64 stack-staged triangular component singular-value refinement."
+)]
+fn refine_short_block_values(
+    a: MatRef<'_, f64>,
+    s: &mut [f64],
+    u: MatRef<'_, f64>,
+    v: MatRef<'_, f64>,
+    start: usize,
+    end: usize,
+    transposed: bool,
+    ws: &mut Workspace,
+) -> Result<bool> {
+    use linearspan_core::exact::scaled_triple_sum as exact;
+    let n = s.len();
+    let mut j = start;
+    for i in (start + 1)..end {
+        if a[(i, i)].abs() < a[(j, j)].abs() {
+            j = i;
+        }
+    }
+    let t = a[(j, j)];
+    let blen = end - start;
+    if blen == 1 {
+        return Ok(t == 0.0);
+    }
+    let supported =
+        |k: usize| blen == n || (start..end).any(|i| u[(i, k)] != 0.0 || v[(i, k)] != 0.0);
+    let mut count = 0_usize;
+    let (mut peak, mut gap, mut last) = (0.0_f64, 0.0_f64, 0_usize);
+    if blen == n {
+        (count, peak, gap, last) = (n, s[0], s[n - 2], n - 1);
+    } else {
+        for (k, &sk) in s.iter().enumerate() {
+            if supported(k) {
+                count += 1;
+                peak = peak.max(sk);
+                gap = s[last];
+                last = k;
+            }
+        }
+    }
+    if count != blen {
+        return Ok(t == 0.0);
+    }
+
+    let tol_b = 16.0 * (blen as f64) * f64::EPSILON;
+    let noise = tol_b * peak;
+    let uncertain = s[last] <= f64::EPSILON.sqrt() * peak;
+    if uncertain && blen == 3 && gap < peak / 16.0 {
+        let mut cols = [0_usize; 3];
+        for (slot, k) in cols.iter_mut().zip((0..n).filter(|&k| supported(k))) {
+            *slot = k;
+        }
+        let [first, mid, last_c] = cols;
+        let blk = a.submatrix(start, start, 3, 3)?;
+        let (d, b, c, tt, h, g) = (
+            blk[(0, 0)],
+            blk[(1, 0)],
+            blk[(2, 0)],
+            blk[(1, 1)],
+            blk[(2, 1)],
+            blk[(2, 2)],
+        );
+        let prod = |x, y| exact([[x, y, 1.0]]);
+        let entries = [
+            prod(tt, g)?,
+            (0.0, 0),
+            (0.0, 0),
+            prod(-b, g)?,
+            prod(d, g)?,
+            (0.0, 0),
+            exact([[b, h, 1.0], [-c, tt, 1.0]])?,
+            prod(-d, h)?,
+            prod(d, tt)?,
+        ];
+        if let Some(shift) = entries
+            .iter()
+            .filter_map(|&(m_v, e_v)| (m_v != 0.0).then_some(e_v))
+            .max()
+        {
+            let adj = entries.map(|(m_v, e_v)| scale_by_pow2_exp(m_v, e_v - shift));
+            let reduced = [mid, last_c].map(|p| {
+                [mid, last_c].map(|q| {
+                    let mut val = 0.0_f64;
+                    for ii in 0..3 {
+                        for jj in 0..3 {
+                            let at = if transposed { 3 * jj + ii } else { 3 * ii + jj };
+                            val += v[(start + ii, p)] * adj[at] * u[(start + jj, q)];
+                        }
+                    }
+                    val
+                })
+            });
+            let (length, _, _) = super::qr_iter::leading_pair(reduced);
+            if length > 0.0 && length.is_finite() {
+                let (det, de) = exact([[d, tt, g]])?;
+                let m0 = s[first];
+                let e0 = ilog2_floor_pos(m0);
+                let mut second = scale_by_pow2_exp(length / scale_by_pow2_exp(m0, -e0), shift - e0);
+                let mut small = scale_by_pow2_exp(det.abs() / length, de - shift);
+                if second.is_finite() && second <= m0 {
+                    let near_u = |x: f64| x <= f64::MIN_POSITIVE * (1.0 + 48.0 * f64::EPSILON);
+                    if near_u(second) {
+                        [small, second] = super::midpoint::pair(blk, [small, second], ws)?;
+                        if second == 0.0 || (det != 0.0 && small == 0.0) {
+                            return Err(Error::NumericalInstability {
+                                detail: "a nonzero cofactor mode underflowed".to_owned(),
+                            });
+                        }
+                    } else if det != 0.0 && near_u(small) {
+                        let iso = second > 2.0 * f64::MIN_POSITIVE * (1.0 + 48.0 * f64::EPSILON);
+                        let units =
+                            super::midpoint::rounded(blk, j - start, small.to_bits(), iso, ws)?;
+                        if units == 0 {
+                            return Err(Error::NumericalInstability {
+                                detail: "an isolated triangular singular value underflowed"
+                                    .to_owned(),
+                            });
+                        }
+                        small = f64::from_bits(units);
+                    }
+                    s[mid] = second;
+                    s[last_c] = small;
+                    return Ok(t == 0.0);
+                }
+            }
+        } else {
+            s[mid] = 0.0;
+            s[last_c] = 0.0;
+            return Ok(true);
+        }
+    }
+
+    if blen == 3
+        && t != 0.0
+        && gap <= f64::MIN_POSITIVE * (1.0 + tol_b)
+        && let Some(mid) = (0..last).rev().find(|&i| supported(i))
+    {
+        let blk = a.submatrix(start, start, 3, 3)?;
+        let [small, second] = super::midpoint::pair(blk, [s[last], gap], ws)?;
+        if small == 0.0 {
+            return Err(Error::NumericalInstability {
+                detail: "a triangular singular value underflowed".to_owned(),
+            });
+        }
+        s[mid] = second;
+        s[last] = small;
+        return Ok(false);
+    }
+
+    if t == 0.0 {
+        s[last] = 0.0;
+        return Ok(true);
+    }
+    if gap <= noise || !uncertain {
+        return Ok(false);
+    }
+    let coeff = u[(j, last)] * v[(j, last)];
+    let projected = t.abs() <= f64::EPSILON * gap && coeff.abs() >= 1.0 / 16.0;
+    let mut sigma = if projected {
+        (t * coeff).abs()
+    } else {
+        let (mut m_acc, mut e_acc) = (1.0_f64, 0_i64);
+        for ii in start..end {
+            let x = a[(ii, ii)].abs();
+            let r = ilog2_floor_pos(x);
+            m_acc *= scale_by_pow2_exp(x, -r);
+            e_acc += i64::from(r);
+            let p = ilog2_floor_pos(m_acc);
+            m_acc = scale_by_pow2_exp(m_acc, -p);
+            e_acc += i64::from(p);
+        }
+        for (kk, &sk) in s.iter().enumerate().take(last) {
+            if supported(kk) {
+                let r = ilog2_floor_pos(sk);
+                m_acc /= scale_by_pow2_exp(sk, -r);
+                e_acc -= i64::from(r);
+                let p = ilog2_floor_pos(m_acc);
+                m_acc = scale_by_pow2_exp(m_acc, -p);
+                e_acc += i64::from(p);
+            }
+        }
+        super::scale_by_pow2_i64(m_acc, e_acc)
+    };
+    let uncertainty = noise / gap;
+    if (s[last] - sigma).abs() <= uncertainty * sigma {
+        sigma = s[last];
+    }
+    if sigma <= (1.0 + uncertainty) * f64::MIN_POSITIVE {
+        let blk = a.submatrix(start, start, blen, blen)?;
+        let iso = gap > noise + 2.0 * f64::MIN_POSITIVE;
+        let units = super::midpoint::rounded(blk, j - start, sigma.to_bits(), iso, ws)?;
+        if units == 0 {
+            return Err(Error::NumericalInstability {
+                detail: "an isolated triangular singular value underflowed".to_owned(),
+            });
+        }
+        sigma = f64::from_bits(units);
+    }
+    if !sigma.is_finite() || sigma > gap {
+        return Err(Error::NumericalInstability {
+            detail: "inconsistent isolated triangular singular value".to_owned(),
+        });
+    }
+    s[last] = sigma;
+    Ok(false)
+}
+
+/// Sufficient 64-byte aligned [`Workspace`] byte capacity for [`svd_values_only_into`] on an
+/// `nrows x ncols` matrix under execution policy `par`.
+#[allow(
+    dead_code,
+    reason = "Wave 3a pub(crate) values-only sizing entry point wrapped publicly in Wave 3b."
+)]
+pub(crate) fn svd_values_only_workspace_bytes<'exec>(
+    nrows: usize,
+    ncols: usize,
+    par: impl Into<Execution<'exec>>,
+) -> Result<usize> {
+    if nrows == 0 || ncols == 0 {
+        return Ok(0);
+    }
+    let m = nrows.max(ncols);
+    let n = nrows.min(ncols);
+    if n == 1 && m == 1 {
+        return Ok(0);
+    }
+    par.into().run(|par| {
+        let work_bytes =
+            Workspace::bytes_for::<f64>(m.checked_mul(n).ok_or_else(svd_alloc_overflow)?)?;
+        let s_bytes = Workspace::bytes_for::<f64>(n)?;
+        let e_bytes = Workspace::bytes_for::<f64>(n)?;
+
+        let qr_pre = should_qr_prereduce(m, n);
+        let (act_m, inner_par, r_bytes, qr_frame) = if qr_pre {
+            let inner = match par {
+                Par::Seq | Par::Threads(0 | 1) => Par::Seq,
+                Par::Auto => auto_factor_par(n, n),
+                Par::Threads(t) => Par::Threads(t),
+            };
+            (
+                n,
+                inner,
+                Workspace::bytes_for::<f64>(n.checked_mul(n).ok_or_else(svd_alloc_overflow)?)?,
+                qr_prereduce_frame_bytes(m, n, par)?,
+            )
+        } else {
+            (m, par, 0, 0)
+        };
+
+        let reduce_1stage = bidiag_1stage_values_frame_bytes(act_m, n, inner_par)?;
+        let reduce_2stage = if n >= SVD_SBR_VALUES_THRESHOLD {
+            let b = values_only_band(n);
+            let ab_bytes = Workspace::bytes_for::<f64>(
+                (3 * b).checked_mul(n).ok_or_else(svd_alloc_overflow)?,
+            )?;
+            let ge2gb_bytes = ge2gb_frame_bytes(act_m, n, b, inner_par)?;
+            ab_bytes
+                .checked_add(ge2gb_bytes)
+                .ok_or_else(svd_alloc_overflow)?
+        } else {
+            0
+        };
+
+        let rank_bytes = Workspace::bytes_for::<f64>(
+            n.checked_mul(n)
+                .and_then(|v| v.checked_add(n))
+                .ok_or_else(svd_alloc_overflow)?,
+        )?;
+        let comp_bytes = if m == n && n > crate::qr_small::SHORT_ROWS {
+            let b_idx = Workspace::bytes_for::<usize>(n)?;
+            let b_starts = Workspace::bytes_for::<usize>(n + 1)?;
+            b_idx.checked_add(b_starts).ok_or_else(svd_alloc_overflow)?
+        } else {
+            0
+        };
+        let midpoint_bytes = if m == n && n >= 128 {
+            let b_i64 = Workspace::bytes_for::<i64>(
+                n.checked_mul(2 * 138).ok_or_else(svd_alloc_overflow)?,
+            )?;
+            s_bytes.checked_add(b_i64).ok_or_else(svd_alloc_overflow)?
+        } else if m == n {
+            Workspace::bytes_for::<f64>(2 * n)?
+        } else {
+            0
+        };
+
+        let active_reduce = qr_frame
+            .max(
+                reduce_1stage
+                    .checked_add(comp_bytes)
+                    .ok_or_else(svd_alloc_overflow)?,
+            )
+            .max(
+                reduce_2stage
+                    .checked_add(comp_bytes)
+                    .ok_or_else(svd_alloc_overflow)?,
+            );
+        let normal_path = work_bytes
+            .checked_add(s_bytes)
+            .and_then(|v| v.checked_add(e_bytes))
+            .and_then(|v| v.checked_add(r_bytes))
+            .and_then(|v| v.checked_add(active_reduce))
+            .ok_or_else(svd_alloc_overflow)?;
+
+        Ok(normal_path.max(rank_bytes).max(midpoint_bytes))
+    })
+}
+
+/// Compute all $k = \min(m, n)$ singular values of `a` in non-increasing (descending) order into
+/// `out_singular_values`, skipping singular-vector accumulation (`WY1`/`WY2`) while activating
+/// 2-stage SBR (`ge2gb + gb2bd`) at $k \ge 256$ and performing strictly `0` heap allocations on a
+/// warmed [`Workspace`].
+///
+/// Atomic fail-closed semantics: any error leaves `out_singular_values` completely untouched.
+#[allow(
+    dead_code,
+    reason = "Wave 3a pub(crate) values-only solver entry point wrapped publicly in Wave 3b."
+)]
+pub(crate) fn svd_values_only_into<'exec>(
+    a: MatRef<'_, f64>,
+    out_singular_values: &mut [f64],
+    par: impl Into<Execution<'exec>>,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let (m, n) = a.shape();
+    if a.is_empty() {
+        return Err(Error::InvalidInput {
+            detail: format!("ThinSvd::singular_values_only: matrix must be non-empty, got {m}x{n}"),
+        });
+    }
+    let k = m.min(n);
+    if out_singular_values.len() != k {
+        return Err(Error::DimensionMismatch {
+            context: "ThinSvd::singular_values_only_into output length".to_owned(),
+            expected: k,
+            actual: out_singular_values.len(),
+        });
+    }
+    par.into()
+        .run(|par| compute_svd_values_only(a, out_singular_values, par, ws, None))
+}
+
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+pub(super) fn compute_svd_values_only(
+    a: MatRef<'_, f64>,
+    out_singular_values: &mut [f64],
+    par: Par,
+    ws: &mut Workspace,
+    forced_sbr_band: Option<usize>,
+) -> Result<()> {
+    use crate::spectral::internal_error;
+    use linearspan_blas::blas1::transpose_tile_col_to_row;
+
+    let (orig_m, orig_n) = a.shape();
+    let direct = orig_m.max(orig_n) <= crate::qr_small::SHORT_ROWS && forced_sbr_band.is_none();
+    let ordinary = if direct {
+        crate::qr_small::ordinary_design(a)?
+    } else {
+        validate_finite_mat_named("a", a)?;
+        false
+    };
+    if orig_m == 1 && orig_n == 1 {
+        out_singular_values[0] = a[(0, 0)].abs();
+        return Ok(());
+    }
+
+    let rows = orig_m.max(orig_n);
+    let cols = orig_m.min(orig_n);
+    let base_needed = svd_values_only_workspace_bytes(orig_m, orig_n, par)?;
+    let needed = match forced_sbr_band {
+        Some(b) => {
+            let b_work = Workspace::bytes_for::<f64>(rows * cols)?;
+            let b_vec = Workspace::bytes_for::<f64>(cols)?;
+            let b_r = Workspace::bytes_for::<f64>(cols * cols)?;
+            let b_ab = Workspace::bytes_for::<f64>(3 * b * cols)?;
+            let b_ge2gb = ge2gb_frame_bytes(rows, cols, b, par)?;
+            let extra = b_work
+                .checked_add(b_vec)
+                .and_then(|v| v.checked_add(b_vec))
+                .and_then(|v| v.checked_add(b_r))
+                .and_then(|v| v.checked_add(b_ab))
+                .and_then(|v| v.checked_add(b_ge2gb))
+                .ok_or_else(svd_alloc_overflow)?;
+            base_needed.max(extra)
+        }
+        None => base_needed,
+    };
+    ws.preallocate(needed)?;
+
+    let tall = if orig_m >= orig_n { a } else { a.transpose() };
+    let shift = if ordinary && a[(0, 0)] != 0.0 {
+        Some(0)
+    } else {
+        let (smallest, largest) = crate::spectral::magnitude_bounds(tall);
+        (largest != 0.0)
+            .then(|| centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest)))
+    };
+    let Some(shift) = shift else {
+        out_singular_values.fill(0.0);
+        return Ok(());
+    };
+
+    if forced_sbr_band.is_none() && needs_triangular_values_refine(a) {
+        return compute_graded_triangular_values_only(a, out_singular_values, ws);
+    }
+
+    if direct {
+        let mut short_u = [0.0_f64; crate::qr_small::SHORT_ROWS * crate::qr_small::SHORT_ROWS];
+        let mut short_v = [0.0_f64; crate::qr_small::SHORT_ROWS * crate::qr_small::SHORT_ROWS];
+        let mut short_s = [0.0_f64; crate::qr_small::SHORT_ROWS];
+        let mut short_e = [0.0_f64; crate::qr_small::SHORT_ROWS];
+        let dual = transpose_lower_bidiagonal(tall);
+        let src = if dual { tall.transpose() } else { tall };
+        let mut u_mat = MatMut::from_col_major_slice_mut(&mut short_u[..rows * cols], rows, cols)?;
+        let v_mat = MatMut::from_col_major_slice_mut(&mut short_v[..cols * cols], cols, cols)?;
+        if shift == 0 {
+            if src.is_row_major() {
+                transpose_tile_col_to_row(src.transpose(), u_mat.reborrow_mut().transpose_mut())?;
+            } else {
+                u_mat.reborrow_mut().copy_from(src)?;
+            }
+        } else {
+            for j in 0..cols {
+                for i in 0..rows {
+                    u_mat[(i, j)] = scale_by_pow2_exp(src[(i, j)], shift);
+                }
+            }
+        }
+        let ordinary =
+            ordinary || (shift == 0 && crate::qr_small::ordinary_design(u_mat.as_ref())?);
+        let s = &mut short_s[..cols];
+        let e = &mut short_e[..cols - 1];
+        let complete =
+            super::bidiag::reduce_short(u_mat, v_mat, s, e, ordinary).map_err(internal_error)?;
+        let rank = if complete {
+            1
+        } else {
+            let r = bidiagonal_rank(s, e);
+            let empty_u = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
+            let empty_vt = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
+            bidiag_svd_qr(s, e, empty_u, empty_vt, shift).map_err(internal_error)?;
+            r
+        };
+        if rank != 0 && s[rank - 1] == 0.0 {
+            crate::spectral_rank::check_unscaled_spectrum(a, false, s, ws)?;
+        }
+        out_singular_values.copy_from_slice(s);
+        return Ok(());
+    }
+
+    let dual = transpose_lower_bidiagonal(tall);
+    let src = if dual { tall.transpose() } else { tall };
+    let qr_pre = should_qr_prereduce(rows, cols);
+    let inner_par = if qr_pre {
+        match par {
+            Par::Seq | Par::Threads(0 | 1) => Par::Seq,
+            Par::Auto => auto_factor_par(cols, cols),
+            Par::Threads(t) => Par::Threads(t),
+        }
+    } else {
+        par
+    };
+
+    let frame = ws.try_scope(needed)?;
+    let (work_slice, f1) = frame.try_alloc::<f64>(rows * cols)?;
+    let (s_buf, f2) = f1.try_alloc::<f64>(cols)?;
+    let (e_buf, mut rest_f) = f2.try_alloc::<f64>(cols)?;
+
+    {
+        let mut target = MatMut::from_col_major_slice_mut(work_slice, rows, cols)?;
+        if shift == 0 {
+            if src.is_row_major() {
+                transpose_tile_col_to_row(src.transpose(), target.reborrow_mut().transpose_mut())?;
+            } else {
+                target.copy_from(src)?;
+            }
+        } else {
+            for j in 0..cols {
+                for i in 0..rows {
+                    target[(i, j)] = scale_by_pow2_exp(src[(i, j)], shift);
+                }
+            }
+        }
+    }
+
+    let e = &mut e_buf[..cols - 1];
+    let sbr_band = match forced_sbr_band {
+        Some(b) => Some(b),
+        None if cols >= SVD_SBR_VALUES_THRESHOLD => Some(values_only_band(cols)),
+        None => None,
+    };
+
+    if qr_pre {
+        let (r_slice, mut after_r) = rest_f.try_alloc::<f64>(cols * cols)?;
+        {
+            let qr_mat = MatMut::from_col_major_slice_mut(work_slice, rows, cols)?;
+            let r_mat = MatMut::from_col_major_slice_mut(r_slice, cols, cols)?;
+            qr_prereduce_values_only_with_frame(qr_mat, r_mat, par, after_r.reborrow())
+                .map_err(internal_error)?;
+        }
+        let r_mat = MatMut::from_col_major_slice_mut(r_slice, cols, cols)?;
+        if let Some(b) = sbr_band {
+            let (ab, sbr_f) = after_r.reborrow().try_alloc::<f64>(3 * b * cols)?;
+            ge2gb_with_frame(r_mat, ab, None, None, b, inner_par, sbr_f).map_err(internal_error)?;
+            gb2bd_in_place(ab, cols, b, s_buf, e, None, inner_par).map_err(internal_error)?;
+        } else {
+            bidiag_1stage_values_with_frame(r_mat, s_buf, e, inner_par, after_r.reborrow())
+                .map_err(internal_error)?;
+        }
+    } else {
+        let work_mat = MatMut::from_col_major_slice_mut(work_slice, rows, cols)?;
+        if let Some(b) = sbr_band {
+            let (ab, sbr_f) = rest_f.reborrow().try_alloc::<f64>(3 * b * cols)?;
+            ge2gb_with_frame(work_mat, ab, None, None, b, inner_par, sbr_f)
+                .map_err(internal_error)?;
+            gb2bd_in_place(ab, cols, b, s_buf, e, None, inner_par).map_err(internal_error)?;
+        } else {
+            bidiag_1stage_values_with_frame(work_mat, s_buf, e, inner_par, rest_f.reborrow())
+                .map_err(internal_error)?;
+        }
+    }
+
+    let rank = bidiagonal_rank(s_buf, e);
+    let empty_u = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
+    let empty_vt = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
+    bidiag_svd_qr(s_buf, e, empty_u, empty_vt, shift).map_err(internal_error)?;
+
+    if rank != 0 && s_buf[rank - 1] == 0.0 {
+        let retained = s_buf.iter().filter(|&&v| v != 0.0).count();
+        crate::spectral_rank::check_rank(
+            a,
+            false,
+            retained,
+            &mut work_slice[..cols * cols],
+            e_buf,
+        )?;
+    }
+
+    out_singular_values.copy_from_slice(s_buf);
+    Ok(())
 }
 
 #[cfg(test)]

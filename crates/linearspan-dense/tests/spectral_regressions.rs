@@ -1,10 +1,102 @@
 //! Public-path regressions for spectral bases, scaling and solves.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use linearspan_blas::gemm;
 use linearspan_core::{
     Col, Error, Mat, MatRef, Par, Result, Workspace, frobenius_norm, norm::scale_by_pow2_exp,
 };
 use linearspan_dense::{ColPivQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer};
+
+struct ThreadCountingAllocator;
+
+static THREAD_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static THREAD_REALLOCS: AtomicUsize = AtomicUsize::new(0);
+static THREAD_DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static COUNT_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: ThreadCountingAllocator = ThreadCountingAllocator;
+
+#[inline]
+fn should_count_thread() -> bool {
+    COUNT_THIS_THREAD
+        .try_with(|flag| flag.get())
+        .unwrap_or(false)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "GlobalAlloc implementation required to verify zero heap allocations on warmed spectral Workspace reuse."
+)]
+// SAFETY: Delegates every allocation call directly to `std::alloc::System` while reading a
+// `const`-initialized thread-local boolean and updating lock-free atomic counters without
+// re-entering the allocator.
+unsafe impl GlobalAlloc for ThreadCountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if should_count_thread() {
+            THREAD_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` layout preconditions for `System`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if should_count_thread() {
+            THREAD_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout preconditions for `System`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if should_count_thread() {
+            THREAD_REALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` pointer and layout preconditions for `System`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if should_count_thread() {
+            THREAD_DEALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` pointer and layout preconditions for `System`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn assert_zero_heap_allocs<R>(label: &str, f: impl FnOnce() -> R) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            let _ = COUNT_THIS_THREAD.try_with(|flag| flag.set(false));
+        }
+    }
+
+    COUNT_THIS_THREAD.with(|flag| flag.set(false));
+    THREAD_ALLOCS.store(0, Ordering::SeqCst);
+    THREAD_REALLOCS.store(0, Ordering::SeqCst);
+    THREAD_DEALLOCS.store(0, Ordering::SeqCst);
+    COUNT_THIS_THREAD.with(|flag| flag.set(true));
+    let _guard = ResetGuard;
+    let out = f();
+    COUNT_THIS_THREAD.with(|flag| flag.set(false));
+    let allocs = THREAD_ALLOCS.load(Ordering::SeqCst);
+    let reallocs = THREAD_REALLOCS.load(Ordering::SeqCst);
+    let deallocs = THREAD_DEALLOCS.load(Ordering::SeqCst);
+    assert_eq!(
+        (allocs, reallocs, deallocs),
+        (0, 0, 0),
+        "{label}: expected 0 heap alloc/realloc/dealloc calls on warmed Workspace, got ({allocs}, {reallocs}, {deallocs})"
+    );
+    out
+}
 
 fn same_bits(a: MatRef<'_, f64>, b: MatRef<'_, f64>) {
     assert_eq!(a.shape(), b.shape());
@@ -1256,4 +1348,202 @@ fn indefinite_dc_tiny_split_diagonal_and_nearest_psd_256_preserve_accuracy_symme
         .project_psd(0.0)
         .unwrap();
     same_bits(proj_ultra.as_ref(), psd_ultra.as_ref());
+}
+
+#[test]
+fn adversarial_spectra_1t_to_8t_bitwise_parity_and_counting_allocator_zero_alloc_reuse() {
+    let n = 131_usize;
+
+    // Build dense orthogonal Householder reflections `H_L`, `H_R` for dense similarity/SVD fixtures.
+    let u_vec: Vec<f64> = (0..n).map(|i| ((i * 37 + 5) as f64).sin()).collect();
+    let v_vec: Vec<f64> = (0..n).map(|i| ((i * 53 + 11) as f64).cos()).collect();
+    let u_nsq: f64 = u_vec.iter().map(|x| x * x).sum();
+    let v_nsq: f64 = v_vec.iter().map(|x| x * x).sum();
+    let h_l = Mat::from_fn(n, n, |i, j| {
+        f64::from(i == j) - 2.0 * u_vec[i] * u_vec[j] / u_nsq
+    });
+    let h_r = Mat::from_fn(n, n, |i, j| {
+        f64::from(i == j) - 2.0 * v_vec[i] * v_vec[j] / v_nsq
+    });
+
+    // 1. Clustered `1e-11` symmetric & general matrices.
+    let lam_clust: Vec<f64> = (0..n)
+        .map(|i| 1.0 + (i / 4) as f64 * 0.25 + (i % 4) as f64 * 1.0e-11)
+        .collect();
+    let hl_sym = Mat::from_fn(n, n, |i, j| h_l[(i, j)] * lam_clust[j]);
+    let sym_clustered = gemm(hl_sym.as_ref(), h_l.as_ref().transpose(), Par::Seq).unwrap();
+
+    let sv_clust: Vec<f64> = (0..n)
+        .map(|i| 2.0 - (i / 4) as f64 * 0.01 - (i % 4) as f64 * 1.0e-11)
+        .collect();
+    let hl_svd = Mat::from_fn(n, n, |i, j| h_l[(i, j)] * sv_clust[j]);
+    let svd_clustered = gemm(hl_svd.as_ref(), h_r.as_ref().transpose(), Par::Seq).unwrap();
+
+    // 2. Dense-conjugated Wilkinson matrix.
+    let half = (n - 1) as f64 * 0.5;
+    let wilk_trid = Mat::from_fn(n, n, |i, j| match i.abs_diff(j) {
+        0 => (i as f64 - half).abs(),
+        1 => 1.0,
+        _ => 0.0,
+    });
+    let hw = gemm(h_l.as_ref(), wilk_trid.as_ref(), Par::Seq).unwrap();
+    let wilkinson = gemm(hw.as_ref(), h_l.as_ref().transpose(), Par::Seq).unwrap();
+
+    // 3. Nonsymmetric Grcar, KMS Toeplitz, Hilbert, rank-16 Walsh, and 600-decade scaled matrices.
+    let grcar = Mat::from_fn(n, n, |i, j| {
+        if i == j + 1 {
+            -1.0
+        } else if j >= i && j <= i + 3 {
+            1.0
+        } else {
+            0.0
+        }
+    });
+    let kms = Mat::from_fn(n, n, |i, j| 0.75_f64.powi(i.abs_diff(j) as i32));
+    let hilbert = Mat::from_fn(n, n, |i, j| 1.0 / ((i + j + 1) as f64));
+    let walsh = Mat::from_fn(n, n, |i, j| {
+        if ((i % 16) & (j % 16)).count_ones().is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        }
+    });
+    let kms_sub = Mat::from_fn(n, n, |i, j| kms[(i, j)] * 1.0e-295);
+    let kms_hi = Mat::from_fn(n, n, |i, j| kms[(i, j)] * 1.0e295);
+
+    // Warm `SymEigBuffer` + `Workspace` on `Mat::zeros(n, n)`, then assert strictly `0` heap
+    // allocations across all adversarial fixtures AND `1T == 2T == 4T == 8T` bitwise parity.
+    let mut eig_buf = SymEigBuffer::new();
+    let mut eig_ws = Workspace::new();
+    let zero_n = Mat::zeros(n, n);
+    SymEig::factor_into(zero_n.as_ref(), Par::Seq, &mut eig_buf, &mut eig_ws).unwrap();
+
+    for (label, mat) in [
+        ("clustered-1e-11", &sym_clustered),
+        ("wilkinson", &wilkinson),
+        ("kms", &kms),
+        ("hilbert", &hilbert),
+        ("walsh", &walsh),
+        ("kms-1e-295", &kms_sub),
+        ("kms-1e295", &kms_hi),
+    ] {
+        eig_ws.reset();
+        let (evals_seq, q_seq) = assert_zero_heap_allocs(label, || {
+            let f = SymEig::factor_into(mat.as_ref(), Par::Seq, &mut eig_buf, &mut eig_ws).unwrap();
+            (f.eigenvalues(), f.eigenvectors())
+        });
+        // Copy out outside `assert_zero_heap_allocs` for residual and 1T..8T comparisons.
+        let evals_ref = evals_seq.to_vec();
+        let q_ref = Mat::from_fn(n, n, |i, j| q_seq[(i, j)]);
+        let sym_a = Mat::from_fn(n, n, |i, j| 0.5 * (mat[(i, j)] + mat[(j, i)]));
+        assert!(
+            orthogonality_defect(q_ref.as_ref()).unwrap() < 1.0e-12,
+            "SymEig {label} orthogonality defect"
+        );
+        assert!(
+            reconstruction_error(sym_a.as_ref(), q_ref.as_ref(), &evals_ref, q_ref.as_ref())
+                .unwrap()
+                < 1.0e-12,
+            "SymEig {label} reconstruction error"
+        );
+
+        for threads in [2, 4, 8] {
+            let par_f = SymEig::factor_with_par(mat.as_ref(), Par::Threads(threads)).unwrap();
+            for (k, (&got, &want)) in par_f.eigenvalues().iter().zip(&evals_ref).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "SymEig {label} 1T vs {threads}T eval[{k}]"
+                );
+            }
+            same_bits(par_f.eigenvectors(), q_ref.as_ref());
+        }
+    }
+
+    // Warm `ThinSvdBuffer` + `Workspace` on `Mat::zeros(n, n)`, then assert strictly `0` heap
+    // allocations across all adversarial fixtures AND `1T == 2T == 4T == 8T` bitwise parity.
+    let mut svd_buf = ThinSvdBuffer::new();
+    let mut svd_ws = Workspace::new();
+    ThinSvd::factor_thin_into(zero_n.as_ref(), Par::Seq, &mut svd_buf, &mut svd_ws).unwrap();
+
+    for (label, mat) in [
+        ("svd-clustered-1e-11", &svd_clustered),
+        ("svd-grcar", &grcar),
+        ("svd-kms", &kms),
+        ("svd-hilbert", &hilbert),
+        ("svd-walsh", &walsh),
+        ("svd-kms-1e-295", &kms_sub),
+        ("svd-kms-1e295", &kms_hi),
+    ] {
+        svd_ws.reset();
+        let (s_seq, u_seq, v_seq) = assert_zero_heap_allocs(label, || {
+            let f = ThinSvd::factor_thin_into(mat.as_ref(), Par::Seq, &mut svd_buf, &mut svd_ws)
+                .unwrap();
+            (f.singular_values(), f.u(), f.v())
+        });
+        let s_ref = s_seq.to_vec();
+        let u_ref = Mat::from_fn(n, n, |i, j| u_seq[(i, j)]);
+        let v_ref = Mat::from_fn(n, n, |i, j| v_seq[(i, j)]);
+        assert!(
+            orthogonality_defect(u_ref.as_ref()).unwrap() < 1.0e-12,
+            "{label} U orthogonality"
+        );
+        assert!(
+            orthogonality_defect(v_ref.as_ref()).unwrap() < 1.0e-12,
+            "{label} V orthogonality"
+        );
+        assert!(
+            reconstruction_error(mat.as_ref(), u_ref.as_ref(), &s_ref, v_ref.as_ref()).unwrap()
+                < 1.0e-12,
+            "{label} reconstruction error"
+        );
+
+        for threads in [2, 4, 8] {
+            let par_f = ThinSvd::factor_thin_with_par(mat.as_ref(), Par::Threads(threads)).unwrap();
+            for (k, (&got, &want)) in par_f.singular_values().iter().zip(&s_ref).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{label} 1T vs {threads}T sv[{k}]"
+                );
+            }
+            same_bits(par_f.u(), u_ref.as_ref());
+            same_bits(par_f.v(), v_ref.as_ref());
+        }
+    }
+
+    // Rectangular tall (`263 x 131`, QR-prereduced) and wide (`131 x 263`) zero-alloc + 1T..8T parity.
+    for (m_rect, n_rect) in [(263_usize, 131_usize), (131, 263)] {
+        let zero_r = Mat::zeros(m_rect, n_rect);
+        let rect = Mat::from_fn(m_rect, n_rect, |i, j| {
+            let v = (((i * 971 + j * 37 + i * j * 11) % 1009) as f64 - 504.0) / 509.0;
+            if i == j { v + 2.0 } else { v }
+        });
+        let mut r_buf = ThinSvdBuffer::new();
+        let mut r_ws = Workspace::new();
+        ThinSvd::factor_thin_into(zero_r.as_ref(), Par::Seq, &mut r_buf, &mut r_ws).unwrap();
+        r_ws.reset();
+        let (s_seq, u_seq, v_seq) = assert_zero_heap_allocs("svd-rect", || {
+            let f =
+                ThinSvd::factor_thin_into(rect.as_ref(), Par::Seq, &mut r_buf, &mut r_ws).unwrap();
+            (f.singular_values(), f.u(), f.v())
+        });
+        let k_rect = m_rect.min(n_rect);
+        let s_ref = s_seq.to_vec();
+        let u_ref = Mat::from_fn(m_rect, k_rect, |i, j| u_seq[(i, j)]);
+        let v_ref = Mat::from_fn(n_rect, k_rect, |i, j| v_seq[(i, j)]);
+        assert!(
+            reconstruction_error(rect.as_ref(), u_ref.as_ref(), &s_ref, v_ref.as_ref()).unwrap()
+                < 1.0e-12
+        );
+        for threads in [2, 4, 8] {
+            let par_f =
+                ThinSvd::factor_thin_with_par(rect.as_ref(), Par::Threads(threads)).unwrap();
+            for (&got, &want) in par_f.singular_values().iter().zip(&s_ref) {
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+            same_bits(par_f.u(), u_ref.as_ref());
+            same_bits(par_f.v(), v_ref.as_ref());
+        }
+    }
 }

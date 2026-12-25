@@ -25,8 +25,9 @@ mod dc;
 mod pencil;
 mod psd;
 mod qr_iter;
+pub(crate) mod sbr;
 mod sturm;
-mod tridiag;
+pub(crate) mod tridiag;
 
 pub(crate) use dc::{SYMEIG_DC_THRESHOLD, tridiag_eig_dc};
 pub(crate) use qr_iter::tridiag_eig_qr;
@@ -65,7 +66,7 @@ fn use_wy_slabs(n: usize, par: Par) -> bool {
 /// inner panel updates (`syr2k_lower_into`) and Cuppen D&C half-block GEMMs (`dlaed3`) are not
 /// re-gated against the rectangular standalone `32M`-FMA GEMM cutoff.
 #[inline]
-fn resolve_symeig_par(n: usize, par: Par) -> Par {
+pub(super) fn resolve_symeig_par(n: usize, par: Par) -> Par {
     let effective = match par {
         Par::Auto => auto_factor_par(n, n),
         other => other,
@@ -98,7 +99,7 @@ fn symmetric_parts(a: f64, b: f64) -> (f64, i32) {
 }
 
 #[inline]
-fn symmetric_avg(a: f64, b: f64) -> f64 {
+pub(super) fn symmetric_avg(a: f64, b: f64) -> f64 {
     let (value, shift) = symmetric_parts(a, b);
     if shift == 0 { value } else { 0.5 * value }
 }
@@ -122,6 +123,7 @@ pub struct SymEigBuffer {
     taus: Vec<f64>,
     merge: dc::MergeScratch,
     wy: crate::spectral::WyScratch,
+    sbr: sbr::SymSbrScratch,
 }
 
 impl SymEigBuffer {
@@ -144,6 +146,7 @@ impl Default for SymEigBuffer {
             taus: Vec::new(),
             merge: dc::MergeScratch::default(),
             wy: crate::spectral::WyScratch::default(),
+            sbr: sbr::SymSbrScratch::default(),
         }
     }
 }
@@ -158,7 +161,7 @@ impl core::fmt::Debug for SymEigBuffer {
 // n off-diagonal entries, in either major order. Inspect both triangles
 // before averaging. Discarding the sign bit accepts either signed zero
 // without losing a subnormal or accepting a near-diagonal matrix.
-fn is_diagonal(a: MatRef<'_, f64>) -> bool {
+pub(super) fn is_diagonal(a: MatRef<'_, f64>) -> bool {
     let n = a.nrows();
     if let Some(data) = a
         .try_as_col_major_slice()
@@ -225,7 +228,7 @@ fn scan_strided_row_bounds(block: MatRef<'_, f64>) -> Option<(f64, f64)> {
 // as the subsequent reduction. Each band computes its own extrema on validated
 // input. Keep the canonical column-major index even when two workers find
 // invalid entries.
-fn check_input(a: MatRef<'_, f64>, par: Par) -> Result<Option<(f64, f64)>> {
+pub(super) fn check_input(a: MatRef<'_, f64>, par: Par) -> Result<Option<(f64, f64)>> {
     let n = a.nrows();
     if n > tridiag::PARALLEL_SYMV_MIN && par.partition_budget() > 1 {
         if a.is_col_major() {
@@ -291,7 +294,7 @@ fn check_input(a: MatRef<'_, f64>, par: Par) -> Result<Option<(f64, f64)>> {
 // symmetric_avg, preserving 0-ULP parity between ColMajor and RowMajor layouts
 // (including asymmetric signed zeros) and leaving the strict upper triangle of
 // `work` untouched.
-fn copy_lower_strided<const ROW_MAJOR: bool>(
+pub(super) fn copy_lower_strided<const ROW_MAJOR: bool>(
     input: &[f64],
     ld: usize,
     work: &mut [f64],
@@ -418,6 +421,7 @@ impl SymEig {
             taus,
             merge,
             wy,
+            sbr,
         } = out;
         resize_mat(q, n, n)?;
         resize(d, n, 0.0)?;
@@ -431,16 +435,25 @@ impl SymEig {
         // Reusable calls still prepare for a dense matrix of this size.
         let diagonal = is_diagonal(a);
         let reduced = n >= SYMEIG_DC_THRESHOLD;
+        let use_sbr = n >= sbr::SYMEIG_SBR_FULL_THRESHOLD;
         if reusable || !diagonal {
             resize_mat(work, n, n)?;
             // One extra slot allows rank certification after back-scaling.
             resize(off_diag, n, 0.0)?;
             resize(taus, n - 2, 0.0)?;
             if reduced {
-                ws.preallocate(crate::spectral::merge_bytes(n, n, 1, par)?)?;
+                let mut needed = crate::spectral::merge_bytes(n, n, 1, par)?;
+                if use_sbr {
+                    needed = needed
+                        .max(sbr::sy2sb_frame_bytes(n, sbr::SBR_B_LARGE, par)?)
+                        .max(sbr::wy2_wy1_workspace_bytes(n, sbr::SBR_B_LARGE, par)?);
+                }
+                ws.preallocate(needed)?;
                 if reusable {
                     merge.reserve(n, par)?;
-                    if use_wy_slabs(n, par) {
+                    if use_sbr {
+                        sbr.prepare(n, sbr::SBR_B_LARGE)?;
+                    } else if use_wy_slabs(n, par) {
                         wy.prepare(n - 1, n, SYMEIG_NB, par)?;
                     }
                 }
@@ -510,19 +523,45 @@ impl SymEig {
         }
 
         let e = &mut off_diag[..n - 1];
-        // Q is not live until the tridiagonal solve. Lend its first panel
-        // to the reduction, which clears W before each use.
-        tridiag_reduce_in_place(work.as_mut(), d, e, taus, par, ws, q.as_mut())
-            .map_err(internal_error)?;
-        let global_shift = scaling.restore_pairs(d, e, taus);
-        if reduced {
-            tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge).map_err(internal_error)?;
-        }
-        accumulate_tridiag_q_in_place(work.as_ref(), taus, q.as_mut(), reduced, par, ws, wy)
-            .map_err(internal_error)?;
-        if !reduced {
-            tridiag_eig_qr(d, e, q.as_mut()).map_err(internal_error)?;
-        }
+        let global_shift = if use_sbr && reduced {
+            let tridiagonal_input = work
+                .try_as_col_major_slice()
+                .is_some_and(|s| is_tridiagonal_lower(s, n));
+            sbr::factor_symeig_sbr_equilibrated(
+                work.as_mut(),
+                d,
+                e,
+                q.as_mut(),
+                sbr::SBR_B_LARGE,
+                par,
+                ws,
+                sbr,
+                merge,
+                |d_sbr, e_sbr| {
+                    if tridiagonal_input {
+                        scaling.restore_pairs(d_sbr, e_sbr, &[])
+                    } else {
+                        global_shift
+                    }
+                },
+            )
+            .map_err(internal_error)?
+        } else {
+            // Q is not live until the tridiagonal solve. Lend its first panel
+            // to the reduction, which clears W before each use.
+            tridiag_reduce_in_place(work.as_mut(), d, e, taus, par, ws, q.as_mut())
+                .map_err(internal_error)?;
+            let global_shift = scaling.restore_pairs(d, e, taus);
+            if reduced {
+                tridiag_eig_dc(d, e, q.as_mut(), par, ws, merge).map_err(internal_error)?;
+            }
+            accumulate_tridiag_q_in_place(work.as_ref(), taus, q.as_mut(), reduced, par, ws, wy)
+                .map_err(internal_error)?;
+            if !reduced {
+                tridiag_eig_qr(d, e, q.as_mut()).map_err(internal_error)?;
+            }
+            global_shift
+        };
 
         if scaling.restore(d, global_shift, ws.scope())? {
             // The reflectors and off-diagonal are dead. Reuse their storage
@@ -938,6 +977,354 @@ impl GenSymEig {
     pub const fn is_empty(&self) -> bool {
         self.eigenvalues.is_empty()
     }
+}
+
+#[inline]
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+const fn symeig_alloc_overflow() -> Error {
+    Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    }
+}
+
+/// Zero-allocation exact $2 \times 2$ symmetric eigenvalue certification preserving hidden low
+/// off-diagonal sum parts, subnormal rounding midpoints, and overflow boundaries (`0` heap allocs).
+#[cold]
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+fn solve_symmetric_pair_values_only(a: MatRef<'_, f64>, roots: &mut [f64]) -> Result<()> {
+    use linearspan_core::exact::{scaled_quadruple_sum, scaled_triple_sum};
+    let pair_count = |weight: f64, x: f64, y: f64| -> Result<(usize, usize)> {
+        let p = [[a[(0, 0)], 2.0 * weight], [-1.0, 2.0 * x], [-1.0, 2.0 * y]];
+        let r = [[a[(1, 1)], 2.0 * weight], [-1.0, 2.0 * x], [-1.0, 2.0 * y]];
+        let q = [[a[(0, 1)], weight], [a[(1, 0)], weight]];
+        let pr = p
+            .into_iter()
+            .flat_map(|[u, v]| r.map(|[s, t]| [u, v, s, t]));
+        let qq = q
+            .into_iter()
+            .flat_map(|[u, v]| q.map(|[s, t]| [-u, v, s, t]));
+        let (det, _) = scaled_quadruple_sum(pr.chain(qq))?;
+        if det < 0.0 {
+            return Ok((1, 0));
+        }
+        let (trace, _) = scaled_triple_sum(p.into_iter().chain(r).map(|[u, v]| [u, v, 1.0]))?;
+        let zero = if det > 0.0 {
+            0
+        } else if trace == 0.0 {
+            2
+        } else {
+            1
+        };
+        Ok((if trace < 0.0 { 2 - zero } else { 0 }, zero))
+    };
+
+    let (x, y, u, v) = (a[(0, 0)], a[(1, 1)], a[(0, 1)], a[(1, 0)]);
+    let (pa_m, _) = scaled_triple_sum([[x, y, 4.0], [-u, u, 1.0], [-u, v, 2.0], [-v, v, 1.0]])?;
+    let (c_m, _) = scaled_triple_sum([[x, 2.0, 1.0], [y, 2.0, 1.0]])?;
+    let negative = if pa_m < 0.0 {
+        1
+    } else if c_m < 0.0 {
+        1 + usize::from(pa_m > 0.0)
+    } else {
+        0
+    };
+    let zero = usize::from(pa_m == 0.0) * (1 + usize::from(c_m == 0.0));
+    let h = symmetric_avg(u, v);
+    let mid = 0.5 * x + 0.5 * y;
+    let rad = linearspan_core::l2_norm(&[0.5 * x - 0.5 * y, h]);
+    roots[0] = mid - rad;
+    roots[1] = mid + rad;
+
+    for (i, root) in roots.iter_mut().enumerate() {
+        if (negative..negative + zero).contains(&i) {
+            *root = 0.0;
+            continue;
+        }
+        let sign = if i < negative { -1.0 } else { 1.0 };
+        let seed = if root.is_finite() {
+            root.abs()
+        } else {
+            f64::MAX
+        };
+        *root = sturm::rounded_root(i, i < negative, seed, |bits| {
+            let val = sign * f64::from_bits(bits);
+            if bits == f64::MAX.to_bits() {
+                pair_count(1.0, val, sign * crate::pow2_f64(970))
+            } else {
+                pair_count(2.0, val, sign * f64::from_bits(bits + 1))
+            }
+        })?;
+        if !root.is_finite() || *root == 0.0 {
+            return Err(Error::NumericalInstability {
+                detail: "a symmetric eigenvalue is out of range".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Check whether a column-major lower-triangular matrix is genuinely tridiagonal (`A[i, j] == 0`
+/// for all `i >= j + 2`) BEFORE Stage-1/Stage-2 band reduction mutates `work`.
+fn is_tridiagonal_lower(work_col_major: &[f64], n: usize) -> bool {
+    (0..n.saturating_sub(2)).all(|j| {
+        work_col_major[j * n + j + 2..(j + 1) * n]
+            .iter()
+            .all(|&v| v == 0.0)
+    })
+}
+
+/// Sufficient 64-byte aligned [`Workspace`] byte capacity for [`symeig_values_only_into`] on an
+/// $n \times n$ matrix under execution policy `par`.
+#[allow(
+    dead_code,
+    reason = "Wave 3a pub(crate) values-only sizing entry point wrapped publicly in Wave 3b."
+)]
+pub(crate) fn symeig_values_only_workspace_bytes<'exec>(
+    n: usize,
+    par: impl Into<Execution<'exec>>,
+) -> Result<usize> {
+    if n <= 1 {
+        return Ok(0);
+    }
+    par.into().run(|par| {
+        let par = resolve_symeig_par(n, par);
+        let nn = n.checked_mul(n).ok_or_else(symeig_alloc_overflow)?;
+        let work_bytes = Workspace::bytes_for::<f64>(nn)?;
+        let d_bytes = Workspace::bytes_for::<f64>(n)?;
+        let e_bytes = Workspace::bytes_for::<f64>(n)?;
+
+        let tau_bytes = Workspace::bytes_for::<f64>(n.saturating_sub(2).max(1))?;
+        let w_bytes = Workspace::bytes_for::<f64>(
+            n.checked_mul(SYMEIG_NB).ok_or_else(symeig_alloc_overflow)?,
+        )?;
+        let trd_frame = tridiag::tridiag_reduce_frame_bytes(n)?;
+        let reduce_1stage = tau_bytes
+            .checked_add(w_bytes)
+            .and_then(|v| v.checked_add(d_bytes))
+            .and_then(|v| v.checked_add(trd_frame))
+            .ok_or_else(symeig_alloc_overflow)?;
+
+        let reduce_2stage = if n >= sbr::SYMEIG_SBR_VALUES_THRESHOLD {
+            let b = sbr::values_only_band(n);
+            let ab_bytes = Workspace::bytes_for::<f64>(
+                (2 * b).checked_mul(n).ok_or_else(symeig_alloc_overflow)?,
+            )?;
+            let sy2sb_bytes = sbr::sy2sb_frame_bytes(n, b, par)?;
+            ab_bytes
+                .checked_add(sy2sb_bytes)
+                .ok_or_else(symeig_alloc_overflow)?
+        } else {
+            0
+        };
+
+        let sturm_bytes = if n >= SYMEIG_DC_THRESHOLD {
+            let words = n
+                .checked_mul(2101)
+                .map(|bits| bits.div_ceil(30) + 4)
+                .and_then(|w| w.checked_mul(3))
+                .ok_or_else(symeig_alloc_overflow)?;
+            Workspace::bytes_for::<i64>(words)?
+        } else {
+            0
+        };
+
+        let transient = reduce_1stage.max(reduce_2stage).max(sturm_bytes);
+        work_bytes
+            .checked_add(d_bytes)
+            .and_then(|v| v.checked_add(e_bytes))
+            .and_then(|v| v.checked_add(transient))
+            .ok_or_else(symeig_alloc_overflow)
+    })
+}
+
+/// Compute all $n$ eigenvalues of the symmetric part $\frac{1}{2}(A + A^\top)$ of `a` in
+/// ascending order into `out_eigenvalues`, skipping eigenvector accumulation (`WY1`/`WY2`) while
+/// activating 2-stage SBR (`sy2sb + sb2st`) at $n \ge 512$ and performing strictly `0` heap
+/// allocations on a warmed [`Workspace`].
+///
+/// Atomic fail-closed semantics: any error leaves `out_eigenvalues` completely untouched.
+#[allow(
+    dead_code,
+    reason = "Wave 3a pub(crate) values-only solver entry point wrapped publicly in Wave 3b."
+)]
+pub(crate) fn symeig_values_only_into<'exec>(
+    a: MatRef<'_, f64>,
+    out_eigenvalues: &mut [f64],
+    par: impl Into<Execution<'exec>>,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let n = validate_non_empty_square_mat("SymEig::eigenvalues_only", a)?;
+    if out_eigenvalues.len() != n {
+        return Err(Error::DimensionMismatch {
+            context: "SymEig::eigenvalues_only_into output length".to_owned(),
+            expected: n,
+            actual: out_eigenvalues.len(),
+        });
+    }
+    par.into()
+        .run(|par| compute_symeig_values_only(a, out_eigenvalues, par, ws, None))
+}
+
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+pub(crate) fn compute_symeig_values_only(
+    a: MatRef<'_, f64>,
+    out_eigenvalues: &mut [f64],
+    par: Par,
+    ws: &mut Workspace,
+    forced_sbr_band: Option<usize>,
+) -> Result<()> {
+    use linearspan_core::MatMut;
+
+    let n = a.nrows();
+    let par = resolve_symeig_par(n, par);
+    let bounds = check_input(a, par)?;
+    if n == 1 {
+        let v = a[(0, 0)];
+        out_eigenvalues[0] = if v == 0.0 { 0.0 } else { v };
+        return Ok(());
+    }
+
+    let base_needed = symeig_values_only_workspace_bytes(n, par)?;
+    let needed = match forced_sbr_band {
+        Some(b) => {
+            let nn = n.checked_mul(n).ok_or_else(symeig_alloc_overflow)?;
+            let b_work = Workspace::bytes_for::<f64>(nn)?;
+            let b_vec = Workspace::bytes_for::<f64>(n)?;
+            let b_ab = Workspace::bytes_for::<f64>(
+                (2 * b).checked_mul(n).ok_or_else(symeig_alloc_overflow)?,
+            )?;
+            let b_sy2sb = sbr::sy2sb_frame_bytes(n, b, par)?;
+            b_work
+                .checked_add(b_vec)
+                .and_then(|v| v.checked_add(b_vec))
+                .and_then(|v| v.checked_add(b_ab))
+                .and_then(|v| v.checked_add(b_sy2sb))
+                .ok_or_else(symeig_alloc_overflow)?
+                .max(base_needed)
+        }
+        None => base_needed,
+    };
+    let frame = ws.try_scope(needed)?;
+    let (work_slice, f1) = frame.try_alloc::<f64>(n * n)?;
+    let (d_buf, f2) = f1.try_alloc::<f64>(n)?;
+    let (e_buf, mut scratch) = f2.try_alloc::<f64>(n)?;
+
+    if is_diagonal(a) && forced_sbr_band.is_none() {
+        for (slot, i) in d_buf.iter_mut().zip(0..n) {
+            let v = a[(i, i)];
+            *slot = if v == 0.0 { 0.0 } else { v };
+        }
+        d_buf.sort_unstable_by(f64::total_cmp);
+        out_eigenvalues.copy_from_slice(d_buf);
+        return Ok(());
+    }
+
+    let (min_nonzero, max_abs) = bounds.unwrap_or_else(|| crate::spectral::magnitude_bounds(a));
+    if max_abs == 0.0 && forced_sbr_band.is_none() {
+        out_eigenvalues.fill(0.0);
+        return Ok(());
+    }
+    let min_exp = ilog2_floor_pos(min_nonzero);
+    let max_exp = ilog2_floor_pos(max_abs);
+    if n == 2 && forced_sbr_band.is_none() && pencil::needs_symmetric(a, min_exp, max_exp) {
+        solve_symmetric_pair_values_only(a, d_buf)?;
+        out_eigenvalues.copy_from_slice(d_buf);
+        return Ok(());
+    }
+
+    let scaling = sturm::Scaling::new(a, min_exp, max_exp);
+    let mut global_shift = scaling.shift();
+    if global_shift == 0 {
+        if let Some((input, ld)) = a.try_strided_col_major() {
+            copy_lower_strided::<false>(input, ld, work_slice, n, par)?;
+        } else if let Some((input, ld)) = a.try_strided_row_major() {
+            copy_lower_strided::<true>(input, ld, work_slice, n, par)?;
+        } else {
+            for j in 0..n {
+                work_slice[j * n + j] = a[(j, j)];
+                for i in (j + 1)..n {
+                    work_slice[j * n + i] = symmetric_avg(a[(i, j)], a[(j, i)]);
+                }
+            }
+        }
+    } else {
+        const STRIPE: usize = 32;
+        for start in (0..n).step_by(STRIPE) {
+            let end = n.min(start + STRIPE);
+            for j in 0..end {
+                if j >= start {
+                    work_slice[j * n + j] = scale_by_pow2_exp(a[(j, j)], global_shift);
+                }
+                for i in start.max(j + 1)..end {
+                    work_slice[j * n + i] = if global_shift > 0 {
+                        0.5 * (scale_by_pow2_exp(a[(i, j)], global_shift)
+                            + scale_by_pow2_exp(a[(j, i)], global_shift))
+                    } else {
+                        scale_by_pow2_exp(symmetric_avg(a[(i, j)], a[(j, i)]), global_shift)
+                    };
+                }
+            }
+        }
+    }
+
+    let sbr_band = match forced_sbr_band {
+        Some(b) => Some(b),
+        None if n >= sbr::SYMEIG_SBR_VALUES_THRESHOLD && !scaling.use_qr() => {
+            Some(sbr::values_only_band(n))
+        }
+        None => None,
+    };
+
+    let tridiagonal_input = sbr_band.is_some() && is_tridiagonal_lower(work_slice, n);
+    let work_mat = MatMut::from_col_major_slice_mut(work_slice, n, n)?;
+    let e = &mut e_buf[..n - 1];
+    if let Some(b) = sbr_band {
+        let (ab, sbr_frame) = scratch.reborrow().try_alloc::<f64>(2 * b * n)?;
+        sbr::sy2sb_with_frame(work_mat, ab, None, b, par, sbr_frame).map_err(internal_error)?;
+        sbr::sb2st_in_place(ab, n, b, d_buf, e, None, par).map_err(internal_error)?;
+        if tridiagonal_input {
+            global_shift = scaling.restore_pairs(d_buf, e, &[]);
+        }
+    } else {
+        let (taus, f_t1) = scratch
+            .reborrow()
+            .try_alloc::<f64>(n.saturating_sub(2).max(1))?;
+        let (w_store, f_t2) = f_t1.try_alloc::<f64>(n * SYMEIG_NB)?;
+        let (p_buf, trd_frame) = f_t2.try_alloc::<f64>(n)?;
+        let taus_active = &mut taus[..n.saturating_sub(2)];
+        tridiag::tridiag_reduce_with_frame(
+            work_mat,
+            d_buf,
+            e,
+            taus_active,
+            w_store,
+            p_buf,
+            trd_frame,
+        )
+        .map_err(internal_error)?;
+        global_shift = scaling.restore_pairs(d_buf, e, taus_active);
+    }
+
+    let empty_q = MatMut::from_col_major_slice_mut(&mut [], 0, 0)?;
+    tridiag_eig_qr(d_buf, e, empty_q).map_err(internal_error)?;
+
+    if scaling.restore(d_buf, global_shift, scratch.reborrow())? {
+        let retained = d_buf.iter().filter(|&&value| value != 0.0).count();
+        crate::spectral_rank::check_rank(a, true, retained, work_slice, e_buf)?;
+    }
+
+    out_eigenvalues.copy_from_slice(d_buf);
+    Ok(())
 }
 
 #[cfg(test)]

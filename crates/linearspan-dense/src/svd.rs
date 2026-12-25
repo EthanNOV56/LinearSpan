@@ -27,11 +27,17 @@ mod midpoint;
 mod qr_iter;
 mod range;
 mod refine;
+mod sbr;
 mod secular;
 mod triangular;
 
 pub use buffer::ThinSvdBuffer;
 
+#[allow(
+    unused_imports,
+    reason = "Wave 3a pub(crate) values-only entry points consumed by Wave 3b public wrappers."
+)]
+pub(crate) use buffer::{svd_values_only_into, svd_values_only_workspace_bytes};
 pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
 pub(crate) use qr_iter::bidiag_svd_qr;
 
@@ -45,13 +51,13 @@ use crate::{centered_rhs_shift, exceeds_rel_threshold, ilog2_floor_pos, scale_by
 
 /// Scale `v` by $2^{\text{exp}}$ for an arbitrary `i64` exponent without `i32` wraparound.
 #[inline]
-fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
+pub(super) fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
     scale_by_pow2_exp(v, exp.clamp(-3000, 3000) as i32)
 }
 
 /// Overflow-free integer check for $m \ge 1.6 n$ ($5 m \ge 8 n$).
 #[inline]
-const fn should_qr_prereduce(m: usize, n: usize) -> bool {
+pub(super) const fn should_qr_prereduce(m: usize, n: usize) -> bool {
     m > n && (m / n >= 2 || 5 * (m - n) >= 3 * n)
 }
 

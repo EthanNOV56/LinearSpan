@@ -4,12 +4,15 @@
 //! $U_B \in \mathbb{R}^{m \times n}$ and $V_B \in \mathbb{R}^{n \times n}$.
 
 use crate::spectral::checked_reflector;
+use crate::symeig::tridiag::{build_panel_wy_t, ger_panel_col_major, sbr_gemm_with_frame};
 use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
     blas2::gemv_panel_into, build_block_householder_t, ger_into, householder_reflector, scal,
 };
-use linearspan_core::{Error, MatMut, MatRef, Par, Result, Workspace, two_prod, two_sum};
+use linearspan_core::{
+    Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame, two_prod, two_sum,
+};
 
 /// Panel block size for `dgebrd`/`dlabrd` blocked Golub–Kahan bidiagonalization and `dorgbr`
 /// compact-WY accumulation.
@@ -797,7 +800,7 @@ pub(super) fn bidiag_workspace_bytes(m: usize, n: usize, par: Par) -> Result<usi
     reason = "Bidiagonal, two sets of reflectors, execution policy and separate panel storage."
 )]
 pub(super) fn bidiag_reduce_in_place(
-    mut a: MatMut<'_, f64>,
+    a: MatMut<'_, f64>,
     d: &mut [f64],
     e: &mut [f64],
     tau_u: &mut [f64],
@@ -811,14 +814,37 @@ pub(super) fn bidiag_reduce_in_place(
     if n == 0 {
         return Ok(());
     }
-    let mut z_buf = [0.0; BIDIAG_NB + 1];
     panel.prepare(m, n)?;
     let PanelScratch { work_buf, row_buf } = panel;
+    let needed = bidiag_workspace_bytes(m, n, par)?;
+    let frame = ws.try_scope(needed)?;
+    bidiag_reduce_with_frame(a, d, e, tau_u, tau_v, work_buf, row_buf, par, frame)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Zero-allocation WorkspaceFrame bidiagonal reducer accepts pre-split scratch slices."
+)]
+fn bidiag_reduce_with_frame(
+    mut a: MatMut<'_, f64>,
+    d: &mut [f64],
+    e: &mut [f64],
+    tau_u: &mut [f64],
+    tau_v: &mut [f64],
+    work_buf: &mut [f64],
+    row_buf: &mut [f64],
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let m = a.nrows();
+    let n = a.ncols();
+    if n == 0 {
+        return Ok(());
+    }
+    let mut z_buf = [0.0; BIDIAG_NB + 1];
     let mut k0 = 0_usize;
     if n > UNBLOCKED_COLS {
         let nb = BIDIAG_NB;
-        let needed = bidiag_workspace_bytes(m, n, par)?;
-        let frame = ws.try_scope(needed)?;
         let (vx_buf, frame) = frame.try_alloc::<f64>(m * 2 * nb)?;
         let (y_buf, frame) = frame.try_alloc::<f64>(n * nb)?;
         let (packed_buf, mut tail_frame) = frame.try_alloc::<f64>(nb * n)?;
@@ -922,7 +948,7 @@ pub(super) fn bidiag_reduce_in_place(
 /// Cache-tiled in-place mirror of the strict upper triangle (`r < c`) of `a[0..n, 0..n]`
 /// onto its strict lower triangle (`r > c`) so right Householder reflectors become contiguous
 /// column-major columns after left basis accumulation finishes.
-fn mirror_upper_to_lower_tiled(mut a: MatMut<'_, f64>, n: usize) -> Result<()> {
+pub(super) fn mirror_upper_to_lower_tiled(mut a: MatMut<'_, f64>, n: usize) -> Result<()> {
     const TILE: usize = 32;
     if n <= 1 {
         return Ok(());
@@ -1166,6 +1192,213 @@ pub(crate) fn apply_qr_prereduce_q(
         apply_block_householder_left_in_place(v_blk, t_blk, u_sub, par, ws)?;
     }
     Ok(())
+}
+
+#[inline]
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+const fn bidiag_alloc_overflow() -> Error {
+    Error::AllocationFailed {
+        bytes: usize::MAX,
+        align: 64,
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+pub(super) fn qr_prereduce_frame_bytes(m: usize, n: usize, par: Par) -> Result<usize> {
+    if n == 0 {
+        return Ok(0);
+    }
+    let kb = n.min(SVD_QR_NB);
+    let w_bytes =
+        Workspace::bytes_for::<f64>(kb.checked_mul(n).ok_or_else(bidiag_alloc_overflow)?)?
+            .checked_mul(2)
+            .ok_or_else(bidiag_alloc_overflow)?;
+    let g1 = gemm_workspace_bytes(kb, n, m, par)?;
+    let g2 = gemm_workspace_bytes(kb, n, kb, par)?;
+    let g3 = gemm_workspace_bytes(m, n, kb, par)?;
+    w_bytes
+        .checked_add(g1.max(g2).max(g3))
+        .ok_or_else(bidiag_alloc_overflow)
+}
+
+/// Frame-backed blocked tall-skinny QR pre-reduction ($m \ge 1.6 n$) writing the $n \times n$
+/// upper-triangular factor $R$ into `r_out` without retaining $Q$ (`0` heap allocations).
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+pub(super) fn qr_prereduce_values_only_with_frame(
+    mut qr: MatMut<'_, f64>,
+    mut r_out: MatMut<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (m, n) = qr.shape();
+    let nb_max = n.min(SVD_QR_NB);
+    let (w1_buf, f1) = frame.try_alloc::<f64>(nb_max * n)?;
+    let (w2_buf, mut gemm_frame) = f1.try_alloc::<f64>(nb_max * n)?;
+
+    let mut panel_work = [0.0_f64; SVD_QR_NB];
+    let mut taus_panel = [0.0_f64; SVD_QR_NB];
+    let mut t_panel = [0.0_f64; SVD_QR_NB * SVD_QR_NB];
+    r_out.fill(0.0);
+
+    let mut b0 = 0_usize;
+    while b0 < n {
+        let kb = (n - b0).min(SVD_QR_NB);
+        let mr = m - b0;
+        for j_loc in 0..kb {
+            let j_glob = b0 + j_loc;
+            for r in 0..b0 {
+                r_out[(r, j_glob)] = qr[(r, j_glob)];
+            }
+        }
+        {
+            let mut p_mat = qr.reborrow_mut().submatrix_mut(b0, b0, mr, kb)?;
+            for j_loc in 0..kb {
+                let j_glob = b0 + j_loc;
+                for i_loc in 0..j_loc {
+                    r_out[(b0 + i_loc, j_glob)] = p_mat[(i_loc, j_loc)];
+                    p_mat[(i_loc, j_loc)] = 0.0;
+                }
+                let (beta, tau) = {
+                    let mut col_v = p_mat.reborrow_mut().col_mut(j_loc)?;
+                    let col_s =
+                        col_v
+                            .try_as_col_major_slice_mut()
+                            .ok_or_else(|| Error::InvalidInput {
+                                detail: "qr_prereduce_values_only requires col-major scratch"
+                                    .to_owned(),
+                            })?;
+                    checked_reflector(householder_reflector(&mut col_s[j_loc..mr]))?
+                };
+                r_out[(j_glob, j_glob)] = beta;
+                taus_panel[j_loc] = tau;
+
+                if tau != 0.0 && j_loc + 1 < kb {
+                    let rem_p = kb - j_loc - 1;
+                    let (left_p, right_p) = p_mat.reborrow_mut().split_at_col_mut(j_loc + 1)?;
+                    let v_col = left_p.as_ref().col(j_loc)?;
+                    let v_full =
+                        v_col
+                            .try_as_col_major_slice()
+                            .ok_or_else(|| Error::InvalidInput {
+                                detail: "qr_prereduce_values_only requires col-major scratch"
+                                    .to_owned(),
+                            })?;
+                    let v_vec = &v_full[j_loc..mr];
+                    let panel_rem = right_p.submatrix_mut(j_loc, 0, mr - j_loc, rem_p)?;
+                    gemv_panel_into(
+                        0.0,
+                        &mut panel_work[..rem_p],
+                        1.0,
+                        panel_rem.as_ref().transpose(),
+                        v_vec,
+                    )?;
+                    ger_panel_col_major(-tau, v_vec, &panel_work[..rem_p], panel_rem)?;
+                }
+            }
+        }
+
+        let c_next = b0 + kb;
+        let rem_c = n - c_next;
+        if rem_c > 0 {
+            let (left_area, right_area) = qr.reborrow_mut().split_at_col_mut(c_next)?;
+            let v_blk = left_area.as_ref().submatrix(b0, b0, mr, kb)?;
+            build_panel_wy_t(v_blk, &taus_panel[..kb], &mut t_panel[..kb * kb])?;
+            let trail = right_area.subrows_mut(b0, mr)?;
+            let mut w_cm = MatMut::from_col_major_slice_mut(&mut w1_buf[..kb * rem_c], kb, rem_c)?;
+            let mut uw_cm = MatMut::from_col_major_slice_mut(&mut w2_buf[..kb * rem_c], kb, rem_c)?;
+            let t_ref = MatRef::from_col_major_slice(&t_panel[..kb * kb], kb, bk_len(kb))?;
+            sbr_gemm_with_frame(
+                0.0,
+                w_cm.reborrow_mut(),
+                1.0,
+                v_blk.transpose(),
+                trail.as_ref(),
+                par,
+                gemm_frame.reborrow(),
+            )?;
+            sbr_gemm_with_frame(
+                0.0,
+                uw_cm.reborrow_mut(),
+                1.0,
+                t_ref.transpose(),
+                w_cm.as_ref(),
+                par,
+                gemm_frame.reborrow(),
+            )?;
+            sbr_gemm_with_frame(
+                1.0,
+                trail,
+                -1.0,
+                v_blk,
+                uw_cm.as_ref(),
+                par,
+                gemm_frame.reborrow(),
+            )?;
+        }
+        b0 += kb;
+    }
+    Ok(())
+}
+
+#[inline]
+const fn bk_len(kb: usize) -> usize {
+    kb
+}
+
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+pub(super) fn bidiag_1stage_values_frame_bytes(m: usize, n: usize, par: Par) -> Result<usize> {
+    let b_n = Workspace::bytes_for::<f64>(n.max(1))?;
+    let b_m = Workspace::bytes_for::<f64>(m.max(1))?;
+    let b_blk = bidiag_workspace_bytes(m, n, par)?;
+    b_n.checked_add(b_n)
+        .and_then(|v| v.checked_add(b_m))
+        .and_then(|v| v.checked_add(b_n))
+        .and_then(|v| v.checked_add(b_blk))
+        .ok_or_else(bidiag_alloc_overflow)
+}
+
+/// Frame-backed 1-stage blocked/unblocked bidiagonal reduction (`0` heap allocations) for
+/// values-only sub-crossover dimensions ($\min(m, n) < 256$).
+#[allow(
+    dead_code,
+    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
+)]
+pub(super) fn bidiag_1stage_values_with_frame(
+    a: MatMut<'_, f64>,
+    d: &mut [f64],
+    e: &mut [f64],
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (m, n) = a.shape();
+    let (tau_u, f1) = frame.try_alloc::<f64>(n.max(1))?;
+    let (tau_v, f2) = f1.try_alloc::<f64>(n.saturating_sub(2).max(1))?;
+    let (work_buf, f3) = f2.try_alloc::<f64>(m.max(1))?;
+    let (row_buf, blk_frame) = f3.try_alloc::<f64>(n.max(1))?;
+    let tv = if n >= 2 { &mut tau_v[..n - 2] } else { &mut [] };
+    bidiag_reduce_with_frame(
+        a,
+        d,
+        e,
+        &mut tau_u[..n],
+        tv,
+        &mut work_buf[..m],
+        &mut row_buf[..n],
+        par,
+        blk_frame,
+    )
 }
 
 #[cfg(test)]

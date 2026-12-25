@@ -955,6 +955,179 @@ pub(crate) fn accumulate_tridiag_q_in_place(
     Ok(())
 }
 
+/// Rank-1 column-major panel update $A \leftarrow A + \alpha x y^\top$ without per-call full-view
+/// finiteness scans on skew-band strided submatrices.
+#[inline]
+pub(crate) fn ger_panel_col_major(
+    alpha: f64,
+    x: &[f64],
+    y: &[f64],
+    mut a: MatMut<'_, f64>,
+) -> Result<()> {
+    let (m, n) = a.shape();
+    if alpha == 0.0 || m == 0 || n == 0 {
+        return Ok(());
+    }
+    with_fma(
+        #[inline(always)]
+        || {
+            let mut j = 0_usize;
+            while j + 4 <= n {
+                if let Some([c0, c1, c2, c3]) = a.col_slices_4_mut(0, j, m) {
+                    let (a0, a1, a2, a3) = (
+                        alpha * y[j],
+                        alpha * y[j + 1],
+                        alpha * y[j + 2],
+                        alpha * y[j + 3],
+                    );
+                    for ((((d0, d1), d2), d3), &xi) in c0
+                        .iter_mut()
+                        .zip(c1.iter_mut())
+                        .zip(c2.iter_mut())
+                        .zip(c3.iter_mut())
+                        .zip(x.iter())
+                    {
+                        *d0 = a0.mul_add(xi, *d0);
+                        *d1 = a1.mul_add(xi, *d1);
+                        *d2 = a2.mul_add(xi, *d2);
+                        *d3 = a3.mul_add(xi, *d3);
+                    }
+                    j += 4;
+                } else {
+                    break;
+                }
+            }
+            while j < n {
+                let aj = alpha * y[j];
+                if aj != 0.0 {
+                    let col = a
+                        .col_slice_mut(0, j, m)
+                        .ok_or_else(|| Error::InvalidInput {
+                            detail: "ger_panel_col_major requires unit-row-stride view".to_owned(),
+                        })?;
+                    for (d, &xi) in col.iter_mut().zip(x.iter()) {
+                        *d = aj.mul_add(xi, *d);
+                    }
+                }
+                j += 1;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Build the upper-triangular $k \times k$ compact-WY factor $T$ (`dlarft`, column-major) for a
+/// column-major unit-lower-trapezoidal reflector panel `v` ($m \times k$, $k \le 64$) using stack
+/// scratch only (`0` workspace bytes).
+pub(crate) fn build_panel_wy_t(
+    v: MatRef<'_, f64>,
+    taus: &[f64],
+    t_col_major: &mut [f64],
+) -> Result<()> {
+    let m = v.nrows();
+    let k = taus.len();
+    t_col_major[..k * k].fill(0.0);
+    let mut z = [0.0_f64; 64];
+    for j in 0..k {
+        let tau_j = taus[j];
+        t_col_major[j * k + j] = tau_j;
+        if j == 0 || tau_j == 0.0 {
+            continue;
+        }
+        for (r, slot) in z.iter_mut().enumerate().take(j) {
+            *slot = -tau_j * v[(j, r)];
+        }
+        if j + 1 < m {
+            let v_bot_left = v.submatrix(j + 1, 0, m - j - 1, j)?;
+            let v_col = v.col(j)?;
+            let v_slice = v_col
+                .try_as_col_major_slice()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "build_panel_wy_t requires column-major panel".to_owned(),
+                })?;
+            gemv_panel_into(
+                1.0,
+                &mut z[..j],
+                -tau_j,
+                v_bot_left.transpose(),
+                &v_slice[j + 1..m],
+            )?;
+        }
+        with_fma(
+            #[inline(always)]
+            || {
+                for (c, &zc) in z.iter().enumerate().take(j) {
+                    for r in 0..=c {
+                        t_col_major[j * k + r] =
+                            zc.mul_add(t_col_major[c * k + r], t_col_major[j * k + r]);
+                    }
+                }
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Internal SBR/QR panel BLAS-3 GEMM over a [`WorkspaceFrame`]: executes the full SIMD/parallel
+/// [`gemm_into_with_frame`] fast path on ordinary panels, and when an orthogonal elimination
+/// residual decays below $2^{-480}$ so [`gemm_into_with_frame`] rejects a harmless $< 2^{-1075}$
+/// product underflow without mutating `c`, falls back to ordered FMA while still rejecting
+/// genuine overflow.
+#[inline]
+pub(crate) fn sbr_gemm_with_frame(
+    beta: f64,
+    mut c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    match gemm_into_with_frame(beta, c.reborrow_mut(), alpha, a, b, par, frame) {
+        Ok(()) => Ok(()),
+        Err(Error::NumericalInstability { .. }) => {
+            sbr_gemm_subnormal_fallback(beta, c, alpha, a, b)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cold]
+fn sbr_gemm_subnormal_fallback(
+    beta: f64,
+    mut c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> Result<()> {
+    let (m, n, k_dim) = (c.nrows(), c.ncols(), a.ncols());
+    with_fma(
+        #[inline(always)]
+        || {
+            for j in 0..n {
+                for i in 0..m {
+                    let mut sum = 0.0_f64;
+                    for p in 0..k_dim {
+                        sum = a[(i, p)].mul_add(b[(p, j)], sum);
+                    }
+                    let val = if beta == 0.0 {
+                        alpha * sum
+                    } else {
+                        alpha.mul_add(sum, beta * c[(i, j)])
+                    };
+                    if !val.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: "SBR panel GEMM overflowed finite f64 range".to_owned(),
+                        });
+                    }
+                    c[(i, j)] = val;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "rayon")]
