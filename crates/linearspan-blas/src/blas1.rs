@@ -23,14 +23,7 @@ const TRANSPOSE_ROW_TILE: usize = 16;
 #[doc(hidden)]
 #[inline]
 pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    {
-        crate::simd::with_fma(kernel)
-    }
-    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-    {
-        kernel()
-    }
+    crate::simd::with_fma(kernel)
 }
 
 /// Compute the inner product of two equal-length slices. Two empty slices give zero.
@@ -89,10 +82,13 @@ pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
     // When the FMA loop can inline, branch on length alone so the short
     // path checks equality only once, in dot_4way. Portable builds keep
     // the combined guard ahead of runtime dispatch (issue #2).
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        target_feature = "fma"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ),
+        all(target_arch = "aarch64", target_feature = "neon")
     ))]
     if a.len() < DOT_BLOCK {
         return ordered_dot(a, b);
@@ -603,10 +599,12 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> Result<f64> {
         });
     }
 
-    let sum = with_fma(
-        #[inline(always)]
-        || dot_f32_widened(a, b),
-    );
+    let sum = crate::simd::try_dot_f32_simd(a, b).unwrap_or_else(|| {
+        with_fma(
+            #[inline(always)]
+            || dot_f32_widened(a, b),
+        )
+    });
     if !sum.is_finite() {
         return invalid_dot_f32(a, b);
     }
@@ -772,6 +770,30 @@ fn slices_add_safe(a: &[f64], b: &[f64]) -> bool {
     })
 }
 
+#[inline]
+fn slice_mul_safe(x: &[f64]) -> bool {
+    crate::simd::try_slice_exp_lt_avx2(x, 1534)
+        .unwrap_or_else(|| x.iter().fold(true, |ok, &v| ok & mul_safe(v)))
+}
+
+#[inline]
+fn slices_mul_safe(a: &[f64], b: &[f64]) -> bool {
+    crate::simd::try_slices_exp_lt2_avx2(a, 1534, b, 1534).unwrap_or_else(|| {
+        a.iter()
+            .zip(b)
+            .fold(true, |ok, (&u, &v)| ok & mul_safe(u) & mul_safe(v))
+    })
+}
+
+#[inline]
+fn slices_xpby_safe(x: &[f64], y: &[f64]) -> bool {
+    crate::simd::try_slices_exp_lt2_avx2(x, 2046, y, 1534).unwrap_or_else(|| {
+        x.iter()
+            .zip(y)
+            .fold(true, |ok, (&xi, &yi)| ok & add_safe(xi) & mul_safe(yi))
+    })
+}
+
 /// Add `rhs` into `dst` elementwise in place (`dst[i] += rhs[i]`) using exact IEEE-754 addition.
 ///
 /// Performs pure IEEE-754 addition without FMA contraction so scalar and SIMD builds agree to
@@ -892,7 +914,7 @@ pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
 pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
     check_len2(x.len(), dst.len(), "scale_into slice length")?;
     linearspan_core::validate_finite_slice_named("alpha", &[alpha])?;
-    if !mul_safe(alpha) || !x.iter().fold(true, |ok, &v| ok & mul_safe(v)) {
+    if !mul_safe(alpha) || !slice_mul_safe(x) {
         linearspan_core::validate_finite_slice_named("x", x)?;
         if !x.iter().all(|&v| (alpha * v).is_finite()) {
             return Err(Error::NumericalInstability {
@@ -900,17 +922,7 @@ pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
             });
         }
     }
-    let (cd, rd) = dst.as_chunks_mut::<4>();
-    let (cx, rx) = x.as_chunks::<4>();
-    for (d, vx) in cd.iter_mut().zip(cx) {
-        d[0] = alpha * vx[0];
-        d[1] = alpha * vx[1];
-        d[2] = alpha * vx[2];
-        d[3] = alpha * vx[3];
-    }
-    for (d, &v) in rd.iter_mut().zip(rx) {
-        *d = alpha * v;
-    }
+    crate::simd::scale_slices_dispatch(dst, alpha, x);
     Ok(())
 }
 
@@ -926,11 +938,7 @@ pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
 /// or [`Error::NumericalInstability`] if any `a[i] * b[i]` overflows `f64::MAX`.
 pub fn hadamard_mul_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
     check_len3(dst.len(), a.len(), b.len(), "hadamard_mul_into")?;
-    if !a
-        .iter()
-        .zip(b)
-        .fold(true, |ok, (&u, &v)| ok & mul_safe(u) & mul_safe(v))
-    {
+    if !slices_mul_safe(a, b) {
         preflight_binary(
             "a",
             a,
@@ -940,18 +948,7 @@ pub fn hadamard_mul_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
             |u, v| u * v,
         )?;
     }
-    let (cd, rd) = dst.as_chunks_mut::<4>();
-    let (ca, ra) = a.as_chunks::<4>();
-    let (cb, rb) = b.as_chunks::<4>();
-    for ((d, ua), vb) in cd.iter_mut().zip(ca).zip(cb) {
-        d[0] = ua[0] * vb[0];
-        d[1] = ua[1] * vb[1];
-        d[2] = ua[2] * vb[2];
-        d[3] = ua[3] * vb[3];
-    }
-    for ((d, &u), &v) in rd.iter_mut().zip(ra).zip(rb) {
-        *d = u * v;
-    }
+    crate::simd::hadamard_slices_dispatch(dst, a, b);
     Ok(())
 }
 
@@ -975,6 +972,9 @@ pub fn hadamard_mul_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
 pub fn argmax_abs(x: &[f64]) -> Result<Option<usize>> {
     if x.is_empty() {
         return Ok(None);
+    }
+    if let Some(res) = crate::simd::try_argmax_abs_simd(x) {
+        return res;
     }
     let mut best_idx = 0_usize;
     let mut best_abs = -1.0_f64;
@@ -1025,30 +1025,10 @@ pub fn xpby(x: &[f64], beta: f64, y: &mut [f64]) -> Result<()> {
         y.copy_from_slice(x);
         return Ok(());
     }
-    if !mul_safe(beta)
-        || !x
-            .iter()
-            .zip(y.iter())
-            .fold(true, |ok, (&xi, &yi)| ok & add_safe(xi) & mul_safe(yi))
-    {
+    if !mul_safe(beta) || !slices_xpby_safe(x, y) {
         preflight_xpby(x, beta, y)?;
     }
-    with_fma(
-        #[inline(always)]
-        || {
-            let (cx, rx) = x.as_chunks::<4>();
-            let (cy, ry) = y.as_chunks_mut::<4>();
-            for (vx, vy) in cx.iter().zip(cy.iter_mut()) {
-                vy[0] = beta.mul_add(vy[0], vx[0]);
-                vy[1] = beta.mul_add(vy[1], vx[1]);
-                vy[2] = beta.mul_add(vy[2], vx[2]);
-                vy[3] = beta.mul_add(vy[3], vx[3]);
-            }
-            for (&xi, yi) in rx.iter().zip(ry.iter_mut()) {
-                *yi = beta.mul_add(*yi, xi);
-            }
-        },
-    );
+    crate::simd::xpby_slices_dispatch(x, beta, y);
     Ok(())
 }
 
@@ -1085,17 +1065,7 @@ pub fn widen_f32_to_f64(src: &[f32], dst: &mut [f64]) -> Result<()> {
             actual: dst.len(),
         });
     }
-    let (chunks_s, rem_s) = src.as_chunks::<4>();
-    let (chunks_d, rem_d) = dst.as_chunks_mut::<4>();
-    for (cs, cd) in chunks_s.iter().zip(chunks_d.iter_mut()) {
-        cd[0] = f64::from(cs[0]);
-        cd[1] = f64::from(cs[1]);
-        cd[2] = f64::from(cs[2]);
-        cd[3] = f64::from(cs[3]);
-    }
-    for (&sv, dv) in rem_s.iter().zip(rem_d.iter_mut()) {
-        *dv = f64::from(sv);
-    }
+    crate::simd::widen_f32_slices_dispatch(src, dst);
     Ok(())
 }
 
@@ -1154,6 +1124,11 @@ fn transpose_tile_col_to_row_impl<T: Float, U: Float>(
     if let Some((src_data, ld)) = src.try_strided_col_major()
         && dst.is_row_major()
     {
+        if let Some(res) = crate::simd::try_transpose_col_to_row_simd(
+            src_data, ld, nrows, ncols, &mut dst, convert,
+        ) {
+            return res;
+        }
         return with_fma(
             #[inline(always)]
             || {

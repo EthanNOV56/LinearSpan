@@ -2311,3 +2311,209 @@ fn blas3_trmm_parity_tails_strides_extreme_and_special() {
         }
     }
 }
+
+// ============================================================================
+// 10. Multi-ISA BLAS-1 & 4x4 Tile-Transpose Extended Edge & Strip Parity (#24)
+// ============================================================================
+
+#[test]
+fn blas1_multi_isa_cross_lane_ties_inf_nan_order_and_wide_strip_transposes() {
+    // 1. argmax_abs tie breaking across 8-lane (NEON) and 16-lane (AVX2) vector boundaries,
+    //    signed zeros, subnormals, and Inf-before-NaN earliest non-finite index reporting.
+    for n in [1_usize, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 131] {
+        let zeros = vec![-0.0_f64; n];
+        assert_eq!(argmax_abs(&zeros).unwrap(), Some(0));
+
+        if n >= 19 {
+            let mut tied = vec![0.25_f64; n];
+            tied[3] = -12.75;
+            tied[11] = 12.75;
+            tied[18] = -12.75;
+            assert_eq!(argmax_abs(&tied).unwrap(), Some(3));
+
+            let mut sub_tied = vec![0.0_f64; n];
+            sub_tied[5] = -SUBNORMAL_F64;
+            sub_tied[17] = SUBNORMAL_F64;
+            assert_eq!(argmax_abs(&sub_tied).unwrap(), Some(5));
+
+            // Inf at index 2 followed by NaN at index 18 (where NaN magnitude bits > Inf bits)
+            // must still report earliest index 2!
+            let mut inf_nan = vec![1.0_f64; n];
+            inf_nan[2] = f64::NEG_INFINITY;
+            inf_nan[18] = f64::NAN;
+            assert!(matches!(
+                argmax_abs(&inf_nan),
+                Err(Error::NonFiniteInput { ref name, index: 2 }) if name == "x"
+            ));
+        }
+    }
+
+    // 2. Multi-block (n = 129, 259) dot_f32, widen_f32_to_f64, scale_into, hadamard_mul_into, xpby
+    //    across unaligned offsets 0..=5 and exact exponent-ceiling boundaries (2^511, 2^1022).
+    let big_mul_ok = f64::from_bits((1023 + 510) << 52);
+    let big_mul_edge = f64::from_bits((1023 + 512) << 52);
+    for &n in &[65_usize, 129, 259] {
+        for off in 0..=5 {
+            let a32 = padded_vec_f32(n, off, |i| gen_f32(i * 19 + 7));
+            let b32 = padded_vec_f32(n, off, |i| gen_f32(i * 23 + 11));
+            let sa = &a32[off..off + n];
+            let sb = &b32[off..off + n];
+            assert_bits_eq(
+                dot_f32(sa, sb).unwrap(),
+                ref_dot_f32(sa, sb),
+                "wide dot_f32",
+            );
+
+            let mut wide = padded_vec_f64(n, off, |_| f64::NAN);
+            widen_f32_to_f64(sa, &mut wide[off..off + n]).unwrap();
+            assert_vec_guards_f64(&wide, off, n, "wide widen_f32_to_f64");
+            for (i, &sv) in sa.iter().enumerate() {
+                assert_bits_eq(wide[off + i], f64::from(sv), "wide widen_f32_to_f64");
+            }
+
+            let mut x = padded_vec_f64(n, off, |i| {
+                if i % 17 == 0 {
+                    big_mul_ok
+                } else {
+                    gen_f64(i + 3)
+                }
+            });
+            let y = padded_vec_f64(n, off, |i| if i % 29 == 0 { big_mul_edge } else { 0.5 });
+            let mut out = padded_vec_f64(n, off, |_| f64::NAN);
+            hadamard_mul_into(&mut out[off..off + n], &x[off..off + n], &y[off..off + n]).unwrap();
+            assert_vec_guards_f64(&out, off, n, "wide hadamard");
+            for i in 0..n {
+                assert_bits_eq(out[off + i], x[off + i] * y[off + i], "wide hadamard edge");
+            }
+            scale_into(&mut out[off..off + n], 0.25, &y[off..off + n]).unwrap();
+            for i in 0..n {
+                assert_bits_eq(out[off + i], 0.25 * y[off + i], "wide scale_into edge");
+            }
+            x[off + n - 1] = 0.25 * f64::MAX;
+            let mut y_xp = y[off..off + n].to_vec();
+            let y_xp_orig = y_xp.clone();
+            xpby(&x[off..off + n], -0.5, &mut y_xp).unwrap();
+            for i in 0..n {
+                assert_bits_eq(
+                    y_xp[i],
+                    (-0.5_f64).mul_add(y_xp_orig[i], x[off + i]),
+                    "wide xpby edge",
+                );
+            }
+        }
+    }
+
+    // 3. Multi-128-column strip 4x4 tile transposes (65 x 131, 19 x 259) preserving custom
+    //    signaling/quiet NaN payloads bit-for-bit on same-width copies and sentinel padding.
+    let snan32 = f32::from_bits(0x7f80_05a5);
+    let qnan32 = f32::from_bits(0x7fc0_1234);
+    let snan64 = f64::from_bits(0x7ff0_0000_0000_05a5);
+    for &(m, n) in &[(19_usize, 131_usize), (65, 131), (19, 259)] {
+        let s32 = StridedBuf::<f32>::from_fn(m, n, Layout::PaddedColMajor, 1, |i, j| {
+            match (i * 13 + j * 7) % 97 {
+                0 => snan32,
+                1 => qnan32,
+                2 => -0.0,
+                _ => gen_f32(i * 31 + j + 5),
+            }
+        });
+        let mut d32 = StridedBuf::<f32>::from_fn(m, n, Layout::PaddedRowMajor, 3, |_, _| 0.0);
+        transpose_tile_col_to_row(s32.as_ref(), d32.as_mut()).unwrap();
+        d32.assert_sentinels_intact("wide f32 col_to_row");
+        for i in 0..m {
+            for j in 0..n {
+                assert_eq!(d32.get(i, j).to_bits(), s32.get(i, j).to_bits());
+            }
+        }
+
+        let mut dw64 = StridedBuf::<f64>::from_fn(m, n, Layout::PaddedRowMajor, 1, |_, _| 0.0);
+        transpose_tile_col_to_row_widening(s32.as_ref(), dw64.as_mut()).unwrap();
+        dw64.assert_sentinels_intact("wide f32->f64 col_to_row_widening");
+        for i in 0..m {
+            for j in 0..n {
+                let want = f64::from(s32.get(i, j));
+                let got = dw64.get(i, j);
+                assert!(got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()));
+            }
+        }
+
+        let s64 = StridedBuf::<f64>::from_fn(m, n, Layout::PaddedColMajor, 1, |i, j| {
+            if (i * 11 + j * 5) % 89 == 0 {
+                snan64
+            } else {
+                gen_f64(i * 29 + j + 3)
+            }
+        });
+        let mut d64 = StridedBuf::<f64>::from_fn(m, n, Layout::PaddedRowMajor, 3, |_, _| 0.0);
+        transpose_tile_col_to_row(s64.as_ref(), d64.as_mut()).unwrap();
+        d64.assert_sentinels_intact("wide f64 col_to_row");
+        for i in 0..m {
+            for j in 0..n {
+                assert_eq!(d64.get(i, j).to_bits(), s64.get(i, j).to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Release throughput comparison probe (`cargo test --release -p linearspan-blas --test simd_parity -- --ignored --nocapture`)"]
+fn blas1_and_tile_transpose_throughput_probe() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let n = 4096_usize;
+    let a: Vec<f64> = (0..n).map(gen_f64).collect();
+    let b: Vec<f64> = (0..n).map(|i| gen_f64(i + 9999)).collect();
+    let mut dst = vec![0.0_f64; n];
+    let af32: Vec<f32> = (0..n).map(gen_f32).collect();
+    let bf32: Vec<f32> = (0..n).map(|i| gen_f32(i + 9999)).collect();
+    let mat_cm = Mat::from_fn(128, 128, |i, j| gen_f64(i * 128 + j));
+    let mat32_cm = Mat::from_fn(128, 128, |i, j| gen_f32(i * 128 + j));
+    let mut mat_rm = Mat::<f64>::zeros_row_major(128, 128);
+
+    fn bench(name: &str, iters: usize, mut f: impl FnMut()) {
+        for _ in 0..200 {
+            f();
+        }
+        let mut samples = [0_u128; 9];
+        for s in &mut samples {
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            *s = t0.elapsed().as_nanos();
+        }
+        samples.sort_unstable();
+        let med_ns = samples[4] as f64 / iters as f64;
+        println!("{name:<38}: {med_ns:8.1} ns/call");
+    }
+
+    bench("vec_add_into (N=4096)", 10_000, || {
+        vec_add_into(black_box(&mut dst), black_box(&a), black_box(&b)).unwrap();
+    });
+    bench("scale_into (N=4096)", 10_000, || {
+        scale_into(black_box(&mut dst), black_box(1.375), black_box(&a)).unwrap();
+    });
+    bench("hadamard_mul_into (N=4096)", 10_000, || {
+        hadamard_mul_into(black_box(&mut dst), black_box(&a), black_box(&b)).unwrap();
+    });
+    bench("widen_f32_to_f64 (N=4096)", 10_000, || {
+        widen_f32_to_f64(black_box(&af32), black_box(&mut dst)).unwrap();
+    });
+    bench("dot_f32 (N=4096)", 10_000, || {
+        black_box(dot_f32(black_box(&af32), black_box(&bf32)).unwrap());
+    });
+    bench("argmax_abs (N=4096)", 10_000, || {
+        black_box(argmax_abs(black_box(&a)).unwrap());
+    });
+    bench("transpose_tile_col_to_row f64 128x128", 5_000, || {
+        transpose_tile_col_to_row(black_box(mat_cm.as_ref()), black_box(mat_rm.as_mut())).unwrap();
+    });
+    bench("transpose_tile_widening f32->f64 128x128", 5_000, || {
+        transpose_tile_col_to_row_widening(
+            black_box(mat32_cm.as_ref()),
+            black_box(mat_rm.as_mut()),
+        )
+        .unwrap();
+    });
+}

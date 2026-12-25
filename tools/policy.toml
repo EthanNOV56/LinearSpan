@@ -79,6 +79,9 @@ forbid_crates = [
 "crates/linearspan-blas/src/simd/x86_avx2_small.rs" = "Runtime-checked x86_64 AVX2+FMA direct small and remainder-tile GEMM/SYRK microkernels on bounds-checked slices and fixed-size array references"
 "crates/linearspan-blas/src/simd/x86_avx2_blas12.rs" = "Runtime-checked x86_64 AVX2+FMA dot, axpy, scal, gemv, symv and ger on validated slices and strided views"
 "crates/linearspan-blas/src/simd/x86_avx2_eft.rs" = "Runtime-checked x86_64 AVX2+FMA Ogita-Rump-Oishi TwoProd/TwoSum compensated dot/GEMV EFTs and checked elementwise matrix scans/commits on bounds-checked slices"
+"crates/linearspan-blas/src/simd/x86_avx2_vec.rs" = "Runtime-checked x86_64 AVX2+FMA checked BLAS-1 vector kernels (scale_into, hadamard_mul_into, xpby, widen_f32_to_f64, dot_f32, argmax_abs) and 4x4 tile-transpose microkernels on bounds-checked slices"
+"crates/linearspan-blas/src/simd/aarch64_neon.rs" = "Runtime-checked aarch64 NEON 8x4 BLIS Level-3 GEMM/SYRK/SYR2K and fused weighted Gram microkernels with bounded panel loads and stores"
+"crates/linearspan-blas/src/simd/aarch64_neon_blas12.rs" = "Runtime-checked aarch64 NEON Level-1/2 kernels, finiteness/exponent-range scans, with_fma dispatch, and 4x4 tile-transpose microkernels on validated slices and strided views"
 
 [strict_lint_ratchet]
 required_lints = [
