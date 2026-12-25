@@ -27,7 +27,7 @@ use super::stream::{
 use super::x86_avx2::{Acc8x6, accumulate_8x6_packed, has_avx2_fma};
 use super::x86_avx2_blas12::ordinary_strips;
 use super::x86_avx2_direct::{
-    checked_symmetric, checked_symmetric_row, loadu_pd2, loadu_pd4, storeu_pd4,
+    checked_symmetric, checked_symmetric_row, loadu_pd2, loadu_pd4, storeu_pd2, storeu_pd4,
 };
 use crate::products::ordinary;
 
@@ -120,15 +120,15 @@ macro_rules! rank1_update_8x4 {
     }};
 }
 
-/// Single `8 x W` (`W in 1..=6`) rank-1 step on named registers `(c00..c15)` with ping-pong
-/// broadcasts (`b_e`, `b_o`), keeping `<= 16` YMMs live with zero array indexing and zero spills.
+/// Single `8 x W` (`W in 1..=6`) rank-1 step on named registers `(c00..c15)` with a single
+/// live broadcast (`12` accumulators + `2` `A` vectors + `1` broadcast = `15` YMMs, leaving `1`
+/// spare YMM for out-of-order load scheduling with strictly `0` stack spills).
 macro_rules! step_8x_w {
     ($W:expr, $a:expr, $b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr, $b5:expr,
      $c00:ident, $c10:ident, $c01:ident, $c11:ident, $c02:ident, $c12:ident,
      $c03:ident, $c13:ident, $c04:ident, $c14:ident, $c05:ident, $c15:ident) => {{
         let (ac, _) = $a.as_chunks::<4>();
-        let a0 = loadu_pd4(&ac[0]);
-        let a1 = loadu_pd4(&ac[1]);
+        let (a0, a1) = (loadu_pd4(&ac[0]), loadu_pd4(&ac[1]));
         let b_e = _mm256_set1_pd($b0);
         $c00 = _mm256_fmadd_pd(a0, b_e, $c00);
         $c10 = _mm256_fmadd_pd(a1, b_e, $c10);
@@ -160,18 +160,103 @@ macro_rules! step_8x_w {
     }};
 }
 
+/// Bounds-check-free, spill-free `8 x W` (`W in 1..=6`) accumulation on 12 named YMM registers.
+macro_rules! accum_8x_w_2x {
+    (@run $W:expr, |$step:ident| $body:block) => {{
+        let z = _mm256_setzero_pd();
+        let (mut c00, mut c10, mut c01, mut c11, mut c02, mut c12) = (z, z, z, z, z, z);
+        let (mut c03, mut c13, mut c04, mut c14, mut c05, mut c15) = (z, z, z, z, z, z);
+        macro_rules! $step {
+            ($a:expr, [$b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr, $b5:expr]) => {
+                step_8x_w!($W, $a, $b0, $b1, $b2, $b3, $b4, $b5,
+                    c00, c10, c01, c11, c02, c12, c03, c13, c04, c14, c05, c15)
+            };
+        }
+        $body
+        Acc8x6 { c00, c10, c01, c11, c02, c12, c03, c13, c04, c14, c05, c15 }
+    }};
+    (step1_rows $W:expr, $a_s:expr, $b_s:expr) => {
+        accum_8x_w_2x!(@run $W, |go| {
+            let ((ap, at), (bp, bt)) = ($a_s.as_chunks::<2>(), $b_s.as_chunks::<2>());
+            for (a2, b2) in ap.iter().zip(bp) {
+                go!(a2[0], [b2[0][0], b2[0][1], b2[0][2], b2[0][3], b2[0][4], b2[0][5]]);
+                go!(a2[1], [b2[1][0], b2[1][1], b2[1][2], b2[1][3], b2[1][4], b2[1][5]]);
+            }
+            if let ([al], [bl]) = (at, bt) {
+                go!(al, [bl[0], bl[1], bl[2], bl[3], bl[4], bl[5]]);
+            }
+        })
+    };
+    (step1_cols $W:expr, $a_s:expr, $cols:expr) => {
+        accum_8x_w_2x!(@run $W, |go| {
+            let (a_s, [b0, b1, b2, b3, b4, b5]) = ($a_s, $cols);
+            let (ap, at) = a_s.as_chunks::<2>();
+            let [p0, p1, p2, p3, p4, p5] = [b0, b1, b2, b3, b4, b5].map(|s| s.as_chunks::<2>().0);
+            for ((((((a2, x0), x1), x2), x3), x4), x5) in
+                ap.iter().zip(p0).zip(p1).zip(p2).zip(p3).zip(p4).zip(p5)
+            {
+                go!(a2[0], [x0[0], x1[0], x2[0], x3[0], x4[0], x5[0]]);
+                go!(a2[1], [x0[1], x1[1], x2[1], x3[1], x4[1], x5[1]]);
+            }
+            if let [al] = at {
+                let i = a_s.len() - 1;
+                go!(al, [b0[i], b1[i], b2[i], b3[i], b4[i], b5[i]]);
+            }
+        })
+    };
+    (strided_rows $W:expr, $a:expr, $step:expr, $b_s:expr) => {
+        accum_8x_w_2x!(@run $W, |go| {
+            let mut ac = $a.chunks($step.max(1));
+            for br in $b_s {
+                if let Some(c) = ac.next() {
+                    go!(c[0], [br[0], br[1], br[2], br[3], br[4], br[5]]);
+                }
+            }
+        })
+    };
+    (strided_cols $W:expr, $a:expr, $step:expr, $cols:expr) => {
+        accum_8x_w_2x!(@run $W, |go| {
+            let ([b0, b1, b2, b3, b4, b5], mut ac) = ($cols, $a.chunks($step.max(1)));
+            for (((((&x0, &x1), &x2), &x3), &x4), &x5) in
+                b0.iter().zip(b1).zip(b2).zip(b3).zip(b4).zip(b5)
+            {
+                if let Some(c) = ac.next() {
+                    go!(c[0], [x0, x1, x2, x3, x4, x5]);
+                }
+            }
+        })
+    };
+}
+pub(super) use {accum_8x_w_2x, step_8x_w};
+
+#[inline(always)]
+pub(super) fn slice_b_cols<const W: usize>(b: [&[f64]; NR], kc: usize) -> [&[f64]; NR] {
+    let b0 = &b[0][..kc];
+    [
+        b0,
+        if W >= 2 { &b[1][..kc] } else { b0 },
+        if W >= 3 { &b[2][..kc] } else { b0 },
+        if W >= 4 { &b[3][..kc] } else { b0 },
+        if W >= 5 { &b[4][..kc] } else { b0 },
+        if W == 6 { &b[5][..kc] } else { b0 },
+    ]
+}
+
 // ============================================================================
 // Bounds-Check-Free Named-Register `8 x W` (`W in 1..=6`) BLIS Remainder Tiles
 // ============================================================================
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-pub(super) fn accum_8x_w_packed_b<const W: usize>(
+fn accum_8x_w_packed_b<const W: usize>(
     a: &[[f64; MR]],
     a_step: usize,
     b: &[[f64; NR]],
     kc: usize,
 ) -> Acc8x6 {
+    if kc == 0 {
+        return Acc8x6::zero();
+    }
     if W == 6 && a_step == 1 {
         return accumulate_8x6_packed(
             Acc8x6::zero(),
@@ -179,90 +264,11 @@ pub(super) fn accum_8x_w_packed_b<const W: usize>(
             b[..kc].as_flattened(),
         );
     }
-
-    let z = _mm256_setzero_pd();
-    let (mut c00, mut c10, mut c01, mut c11, mut c02, mut c12) = (z, z, z, z, z, z);
-    let (mut c03, mut c13, mut c04, mut c14, mut c05, mut c15) = (z, z, z, z, z, z);
     let b_s = &b[..kc];
-
     if a_step == 1 {
-        let a_s = &a[..kc];
-        let (ap, at) = a_s.as_chunks::<2>();
-        let (bp, bt) = b_s.as_chunks::<2>();
-        for (a2, b2) in ap.iter().zip(bp) {
-            step_8x_w!(
-                W, a2[0], b2[0][0], b2[0][1], b2[0][2], b2[0][3], b2[0][4], b2[0][5], c00, c10,
-                c01, c11, c02, c12, c03, c13, c04, c14, c05, c15
-            );
-            step_8x_w!(
-                W, a2[1], b2[1][0], b2[1][1], b2[1][2], b2[1][3], b2[1][4], b2[1][5], c00, c10,
-                c01, c11, c02, c12, c03, c13, c04, c14, c05, c15
-            );
-        }
-        if let ([al], [bl]) = (at, bt) {
-            step_8x_w!(
-                W, al, bl[0], bl[1], bl[2], bl[3], bl[4], bl[5], c00, c10, c01, c11, c02, c12, c03,
-                c13, c04, c14, c05, c15
-            );
-        }
-    } else if kc > 0 {
-        let a_s = &a[..(kc - 1) * a_step + 1];
-        let mut a_idx = 0_usize;
-        let mut p = 0_usize;
-        while p + 2 <= kc {
-            let br0 = &b_s[p];
-            step_8x_w!(
-                W, a_s[a_idx], br0[0], br0[1], br0[2], br0[3], br0[4], br0[5], c00, c10, c01, c11,
-                c02, c12, c03, c13, c04, c14, c05, c15
-            );
-            let br1 = &b_s[p + 1];
-            step_8x_w!(
-                W,
-                a_s[a_idx + a_step],
-                br1[0],
-                br1[1],
-                br1[2],
-                br1[3],
-                br1[4],
-                br1[5],
-                c00,
-                c10,
-                c01,
-                c11,
-                c02,
-                c12,
-                c03,
-                c13,
-                c04,
-                c14,
-                c05,
-                c15
-            );
-            a_idx += 2 * a_step;
-            p += 2;
-        }
-        if p < kc {
-            let br = &b_s[p];
-            step_8x_w!(
-                W, a_s[a_idx], br[0], br[1], br[2], br[3], br[4], br[5], c00, c10, c01, c11, c02,
-                c12, c03, c13, c04, c14, c05, c15
-            );
-        }
-    }
-
-    Acc8x6 {
-        c00,
-        c10,
-        c01,
-        c11,
-        c02,
-        c12,
-        c03,
-        c13,
-        c04,
-        c14,
-        c05,
-        c15,
+        accum_8x_w_2x!(step1_rows W, &a[..kc], b_s)
+    } else {
+        accum_8x_w_2x!(strided_rows W, a, a_step, b_s)
     }
 }
 
@@ -274,62 +280,14 @@ fn accum_8x_w_col_b<const W: usize>(
     b_cols: [&[f64]; NR],
     kc: usize,
 ) -> Acc8x6 {
-    let z = _mm256_setzero_pd();
-    let (mut c00, mut c10, mut c01, mut c11, mut c02, mut c12) = (z, z, z, z, z, z);
-    let (mut c03, mut c13, mut c04, mut c14, mut c05, mut c15) = (z, z, z, z, z, z);
-
-    let b0 = &b_cols[0][..kc];
-    let b1 = if W >= 2 { &b_cols[1][..kc] } else { b0 };
-    let b2 = if W >= 3 { &b_cols[2][..kc] } else { b0 };
-    let b3 = if W >= 4 { &b_cols[3][..kc] } else { b0 };
-    let b4 = if W >= 5 { &b_cols[4][..kc] } else { b0 };
-    let b5 = if W == 6 { &b_cols[5][..kc] } else { b0 };
-
-    if a_step == 1 {
-        let a_s = &a[..kc];
-        let mut p = 0_usize;
-        while p + 2 <= kc {
-            step_8x_w!(
-                W, a_s[p], b0[p], b1[p], b2[p], b3[p], b4[p], b5[p], c00, c10, c01, c11, c02, c12,
-                c03, c13, c04, c14, c05, c15
-            );
-            let p1 = p + 1;
-            step_8x_w!(
-                W, a_s[p1], b0[p1], b1[p1], b2[p1], b3[p1], b4[p1], b5[p1], c00, c10, c01, c11,
-                c02, c12, c03, c13, c04, c14, c05, c15
-            );
-            p += 2;
-        }
-        if p < kc {
-            step_8x_w!(
-                W, a_s[p], b0[p], b1[p], b2[p], b3[p], b4[p], b5[p], c00, c10, c01, c11, c02, c12,
-                c03, c13, c04, c14, c05, c15
-            );
-        }
-    } else if kc > 0 {
-        let a_s = &a[..(kc - 1) * a_step + 1];
-        for p in 0..kc {
-            let av = &a_s[p * a_step];
-            step_8x_w!(
-                W, av, b0[p], b1[p], b2[p], b3[p], b4[p], b5[p], c00, c10, c01, c11, c02, c12, c03,
-                c13, c04, c14, c05, c15
-            );
-        }
+    if kc == 0 {
+        return Acc8x6::zero();
     }
-
-    Acc8x6 {
-        c00,
-        c10,
-        c01,
-        c11,
-        c02,
-        c12,
-        c03,
-        c13,
-        c04,
-        c14,
-        c05,
-        c15,
+    let cols = slice_b_cols::<W>(b_cols, kc);
+    if a_step == 1 {
+        accum_8x_w_2x!(step1_cols W, &a[..kc], cols)
+    } else {
+        accum_8x_w_2x!(strided_cols W, a, a_step, cols)
     }
 }
 
@@ -350,14 +308,7 @@ fn commit_acc_colmajor_avx2(
     beta: f64,
     first_k: bool,
 ) -> bool {
-    let cols_ymm = [
-        (acc.c00, acc.c10),
-        (acc.c01, acc.c11),
-        (acc.c02, acc.c12),
-        (acc.c03, acc.c13),
-        (acc.c04, acc.c14),
-        (acc.c05, acc.c15),
-    ];
+    let cols_ymm = acc.col_pairs();
     if mr_tile == MR {
         let alpha_v = _mm256_set1_pd(alpha);
         let beta_v = _mm256_set1_pd(beta);
@@ -568,8 +519,8 @@ fn rhs_col(b: MatRef<'_, f64>, col: usize) -> &[f64] {
     &b.as_storage_slice()[base..base + len]
 }
 
-/// Dedicated `12 x W` (`W in 1..=4`) single-pass named-register kernel (`0` stack zeroing).
-#[inline]
+/// Dedicated `12 x W` (`W in 1..=4`) single-pass named-register kernel (`<= 16` YMMs, `0` spills).
+#[inline(never)]
 #[target_feature(enable = "avx2,fma")]
 fn direct_12x_strip_avx2<const W: usize>(
     c: &mut MatMut<'_, f64>,
@@ -577,11 +528,9 @@ fn direct_12x_strip_avx2<const W: usize>(
     a_data: &[f64],
     lda: usize,
     b: MatRef<'_, f64>,
-    ab: (f64, f64),
+    (alpha, beta): (f64, f64),
 ) -> bool {
-    let (alpha, beta) = ab;
-    let k = b.nrows();
-    let rs = b.row_stride();
+    let (k, rs) = (b.nrows(), b.row_stride());
     let b0 = rhs_col(b, j_base);
     let b1 = if W >= 2 { rhs_col(b, j_base + 1) } else { b0 };
     let b2 = if W >= 3 { rhs_col(b, j_base + 2) } else { b0 };
@@ -592,13 +541,10 @@ fn direct_12x_strip_avx2<const W: usize>(
     let (mut r01, mut r11, mut r21) = (z, z, z);
     let (mut r02, mut r12, mut r22) = (z, z, z);
     let (mut r03, mut r13, mut r23) = (z, z, z);
-
     for p in 0..k {
         let a_off = p * lda;
         let (ac, _) = a_data[a_off..a_off + 12].as_chunks::<4>();
-        let a0 = loadu_pd4(&ac[0]);
-        let a1 = loadu_pd4(&ac[1]);
-        let a2 = loadu_pd4(&ac[2]);
+        let (a0, a1, a2) = (loadu_pd4(&ac[0]), loadu_pd4(&ac[1]), loadu_pd4(&ac[2]));
         let t = p * rs;
         let v0 = _mm256_set1_pd(b0[t]);
         r00 = _mm256_fmadd_pd(a0, v0, r00);
@@ -623,19 +569,28 @@ fn direct_12x_strip_avx2<const W: usize>(
             r23 = _mm256_fmadd_pd(a2, v3, r23);
         }
     }
-
     let triplets = [
         (r00, r10, r20),
         (r01, r11, r21),
         (r02, r12, r22),
         (r03, r13, r23),
     ];
-    if W == 4
-        && alpha == 1.0
-        && beta == 0.0
-        && let Some(cols4) = c.col_slices_4_mut(0, j_base, 12)
-    {
-        for (col_s, &(t0, t1, t2)) in cols4.into_iter().zip(triplets.iter()) {
+    if alpha == 1.0 && beta == 0.0 {
+        if W == 4
+            && let Some(cols4) = c.col_slices_4_mut(0, j_base, 12)
+        {
+            for (col_s, &(t0, t1, t2)) in cols4.into_iter().zip(triplets.iter()) {
+                let (ch, _) = col_s.as_chunks_mut::<4>();
+                storeu_pd4(&mut ch[0], t0);
+                storeu_pd4(&mut ch[1], t1);
+                storeu_pd4(&mut ch[2], t2);
+            }
+            return true;
+        }
+        for (dj, &(t0, t1, t2)) in triplets.iter().enumerate().take(W) {
+            let Some(col_s) = c.col_slice_mut(0, j_base + dj, 12) else {
+                return false;
+            };
             let (ch, _) = col_s.as_chunks_mut::<4>();
             storeu_pd4(&mut ch[0], t0);
             storeu_pd4(&mut ch[1], t1);
@@ -660,22 +615,15 @@ fn direct_12x_strip_avx2<const W: usize>(
 /// remainder-row FMA tail reading `B` once across all active `(4, 2, 1)` sub-strips.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal register-resident remainder tail keeps descriptors unboxed."
-)]
 fn direct_rem_rows_w_avx2<const HAS4: bool, const HAS2: bool, const HAS1: bool, const W: usize>(
     c: &mut MatMut<'_, f64>,
-    ir: usize,
-    j_base: usize,
+    (ir, j_base): (usize, usize),
     a_data: &[f64],
     lda: usize,
     b: MatRef<'_, f64>,
-    alpha: f64,
-    beta: f64,
+    (alpha, beta): (f64, f64),
 ) -> bool {
-    let k = b.nrows();
-    let rs = b.row_stride();
+    let (k, rs) = (b.nrows(), b.row_stride());
     let b0 = rhs_col(b, j_base);
     let b1 = if W >= 2 { rhs_col(b, j_base + 1) } else { b0 };
     let b2 = if W == 3 { rhs_col(b, j_base + 2) } else { b0 };
@@ -690,62 +638,91 @@ fn direct_rem_rows_w_avx2<const HAS4: bool, const HAS2: bool, const HAS1: bool, 
     let (mut h0, mut h1, mut h2) = (z2, z2, z2);
     let (mut s0, mut s1, mut s2) = (0.0_f64, 0.0_f64, 0.0_f64);
 
-    for p in 0..k {
-        let base = p * lda + ir;
-        let ls = &a_data[base..base + mr];
-        let t = p * rs;
-        let (v0, v1, v2) = (b0[t], b1[t], b2[t]);
-        if HAS4 {
-            let a4 = loadu_pd4(&ls[..4].as_chunks::<4>().0[0]);
-            q0 = _mm256_fmadd_pd(a4, _mm256_set1_pd(v0), q0);
-            if W >= 2 {
-                q1 = _mm256_fmadd_pd(a4, _mm256_set1_pd(v1), q1);
+    macro_rules! rem_step {
+        ($ls:expr, $v0:expr, $v1:expr, $v2:expr) => {{
+            let (v0, v1, v2) = ($v0, $v1, $v2);
+            if HAS4 {
+                let a4 = loadu_pd4(&$ls[..4].as_chunks::<4>().0[0]);
+                q0 = _mm256_fmadd_pd(a4, _mm256_set1_pd(v0), q0);
+                if W >= 2 {
+                    q1 = _mm256_fmadd_pd(a4, _mm256_set1_pd(v1), q1);
+                }
+                if W == 3 {
+                    q2 = _mm256_fmadd_pd(a4, _mm256_set1_pd(v2), q2);
+                }
             }
-            if W == 3 {
-                q2 = _mm256_fmadd_pd(a4, _mm256_set1_pd(v2), q2);
+            if HAS2 {
+                let a2 = loadu_pd2(&$ls[off2..off2 + 2].as_chunks::<2>().0[0]);
+                h0 = _mm_fmadd_pd(a2, _mm_set1_pd(v0), h0);
+                if W >= 2 {
+                    h1 = _mm_fmadd_pd(a2, _mm_set1_pd(v1), h1);
+                }
+                if W == 3 {
+                    h2 = _mm_fmadd_pd(a2, _mm_set1_pd(v2), h2);
+                }
             }
+            if HAS1 {
+                let a1 = $ls[off1];
+                s0 = a1.mul_add(v0, s0);
+                if W >= 2 {
+                    s1 = a1.mul_add(v1, s1);
+                }
+                if W == 3 {
+                    s2 = a1.mul_add(v2, s2);
+                }
+            }
+        }};
+    }
+
+    if rs == 1 && k > 0 {
+        let (b0, b1, b2) = (&b0[..k], &b1[..k], &b2[..k]);
+        let a_s = &a_data[ir..(k - 1) * lda + ir + mr];
+        let mut ao = 0_usize;
+        for p in 0..k {
+            rem_step!(a_s[ao..ao + mr], b0[p], b1[p], b2[p]);
+            ao += lda;
         }
-        if HAS2 {
-            let a2 = loadu_pd2(&ls[off2..off2 + 2].as_chunks::<2>().0[0]);
-            h0 = _mm_fmadd_pd(a2, _mm_set1_pd(v0), h0);
-            if W >= 2 {
-                h1 = _mm_fmadd_pd(a2, _mm_set1_pd(v1), h1);
-            }
-            if W == 3 {
-                h2 = _mm_fmadd_pd(a2, _mm_set1_pd(v2), h2);
-            }
-        }
-        if HAS1 {
-            let a1 = ls[off1];
-            s0 = a1.mul_add(v0, s0);
-            if W >= 2 {
-                s1 = a1.mul_add(v1, s1);
-            }
-            if W == 3 {
-                s2 = a1.mul_add(v2, s2);
-            }
+    } else {
+        for p in 0..k {
+            let base = p * lda + ir;
+            let t = p * rs;
+            rem_step!(a_data[base..base + mr], b0[t], b1[t], b2[t]);
         }
     }
 
-    let alpha_v4 = _mm256_set1_pd(alpha);
-    let beta_v4 = _mm256_set1_pd(beta);
-    let alpha_v2 = _mm_set1_pd(alpha);
-    let beta_v2 = _mm_set1_pd(beta);
-    let qs = [q0, q1, q2];
-    let hs = [h0, h1, h2];
-    let ss = [s0, s1, s2];
+    let (qs, hs, ss) = ([q0, q1, q2], [h0, h1, h2], [s0, s1, s2]);
+    let (av4, bv4, av2, bv2) = (
+        _mm256_set1_pd(alpha),
+        _mm256_set1_pd(beta),
+        _mm_set1_pd(alpha),
+        _mm_set1_pd(beta),
+    );
+    let direct = alpha == 1.0 && beta == 0.0;
     for dj in 0..W {
         let Some(col_s) = c.col_slice_mut(ir, j_base + dj, mr) else {
             return false;
         };
         if HAS4 {
-            commit_col4_avx2(&mut col_s[..4], qs[dj], alpha_v4, beta_v4, beta);
+            if direct {
+                storeu_pd4(&mut col_s[..4].as_chunks_mut::<4>().0[0], qs[dj]);
+            } else {
+                commit_col4_avx2(&mut col_s[..4], qs[dj], av4, bv4, beta);
+            }
         }
         if HAS2 {
-            commit_col2_avx2(&mut col_s[off2..off2 + 2], hs[dj], alpha_v2, beta_v2, beta);
+            let dst2 = &mut col_s[off2..off2 + 2];
+            if direct {
+                storeu_pd2(&mut dst2.as_chunks_mut::<2>().0[0], hs[dj]);
+            } else {
+                commit_col2_avx2(dst2, hs[dj], av2, bv2, beta);
+            }
         }
         if HAS1 {
-            commit_scalar_entry(&mut col_s[off1], ss[dj], alpha, beta, true);
+            if direct {
+                col_s[off1] = ss[dj];
+            } else {
+                commit_scalar_entry(&mut col_s[off1], ss[dj], alpha, beta, true);
+            }
         }
     }
     true
@@ -755,43 +732,28 @@ fn direct_rem_rows_w_avx2<const HAS4: bool, const HAS2: bool, const HAS1: bool, 
 #[target_feature(enable = "avx2,fma")]
 fn dispatch_rem_rows_sub<const W: usize>(
     c: &mut MatMut<'_, f64>,
-    (ir, j_base): (usize, usize),
+    pos: (usize, usize),
     rem_rows: usize,
     a_data: &[f64],
     lda: usize,
     b: MatRef<'_, f64>,
     ab: (f64, f64),
 ) -> bool {
-    let (alpha, beta) = ab;
     match rem_rows {
-        7 => direct_rem_rows_w_avx2::<true, true, true, W>(
-            c, ir, j_base, a_data, lda, b, alpha, beta,
-        ),
-        6 => direct_rem_rows_w_avx2::<true, true, false, W>(
-            c, ir, j_base, a_data, lda, b, alpha, beta,
-        ),
-        5 => direct_rem_rows_w_avx2::<true, false, true, W>(
-            c, ir, j_base, a_data, lda, b, alpha, beta,
-        ),
-        4 => direct_rem_rows_w_avx2::<true, false, false, W>(
-            c, ir, j_base, a_data, lda, b, alpha, beta,
-        ),
-        3 => direct_rem_rows_w_avx2::<false, true, true, W>(
-            c, ir, j_base, a_data, lda, b, alpha, beta,
-        ),
-        2 => direct_rem_rows_w_avx2::<false, true, false, W>(
-            c, ir, j_base, a_data, lda, b, alpha, beta,
-        ),
-        1 => direct_rem_rows_w_avx2::<false, false, true, W>(
-            c, ir, j_base, a_data, lda, b, alpha, beta,
-        ),
+        7 => direct_rem_rows_w_avx2::<true, true, true, W>(c, pos, a_data, lda, b, ab),
+        6 => direct_rem_rows_w_avx2::<true, true, false, W>(c, pos, a_data, lda, b, ab),
+        5 => direct_rem_rows_w_avx2::<true, false, true, W>(c, pos, a_data, lda, b, ab),
+        4 => direct_rem_rows_w_avx2::<true, false, false, W>(c, pos, a_data, lda, b, ab),
+        3 => direct_rem_rows_w_avx2::<false, true, true, W>(c, pos, a_data, lda, b, ab),
+        2 => direct_rem_rows_w_avx2::<false, true, false, W>(c, pos, a_data, lda, b, ab),
+        1 => direct_rem_rows_w_avx2::<false, false, true, W>(c, pos, a_data, lda, b, ab),
         _ => true,
     }
 }
 
 /// Zero-pack direct `m x W` (`W in 1..=6`) column-major strip (`8xW` + fused `(4+2+1)xW`),
 /// loading strictly active lanes with `0` stack zeroing and `0` packing copies!
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2,fma")]
 fn direct_col_strip_w_avx2<const W: usize>(
     c: &mut MatMut<'_, f64>,
@@ -820,11 +782,9 @@ fn direct_col_strip_w_avx2<const W: usize>(
         let z = _mm256_setzero_pd();
         let (mut c00, mut c10, mut c01, mut c11, mut c02, mut c12) = (z, z, z, z, z, z);
         let (mut c03, mut c13, mut c04, mut c14, mut c05, mut c15) = (z, z, z, z, z, z);
-
         let mut p = 0_usize;
         while p + 2 <= k {
-            let off0 = p * lda + ir;
-            let t0 = p * rs;
+            let (off0, t0) = (p * lda + ir, p * rs);
             step_8x_w!(
                 W,
                 a_data[off0..off0 + 8],
@@ -848,8 +808,7 @@ fn direct_col_strip_w_avx2<const W: usize>(
                 c15
             );
             let p1 = p + 1;
-            let off1 = p1 * lda + ir;
-            let t1 = p1 * rs;
+            let (off1, t1) = (p1 * lda + ir, p1 * rs);
             step_8x_w!(
                 W,
                 a_data[off1..off1 + 8],
@@ -875,8 +834,7 @@ fn direct_col_strip_w_avx2<const W: usize>(
             p += 2;
         }
         if p < k {
-            let off = p * lda + ir;
-            let t = p * rs;
+            let (off, t) = (p * lda + ir, p * rs);
             step_8x_w!(
                 W,
                 a_data[off..off + 8],
@@ -900,7 +858,6 @@ fn direct_col_strip_w_avx2<const W: usize>(
                 c15
             );
         }
-
         let pairs = [
             (c00, c10),
             (c01, c11),
@@ -909,18 +866,27 @@ fn direct_col_strip_w_avx2<const W: usize>(
             (c04, c14),
             (c05, c15),
         ];
+        let write_col8 = |col_s: &mut [f64], (top, bot): (__m256d, __m256d)| {
+            if alpha == 1.0 && beta == 0.0 {
+                let (ch, _) = col_s[..8].as_chunks_mut::<4>();
+                storeu_pd4(&mut ch[0], top);
+                storeu_pd4(&mut ch[1], bot);
+            } else {
+                commit_col8_avx2(col_s, top, bot, alpha_v4, beta_v4, beta, true);
+            }
+        };
         if W == 6
             && let Some(cols6) = c.col_slices_6_mut(ir, j_base, 8)
         {
-            for (col_s, &(top, bot)) in cols6.into_iter().zip(pairs.iter()) {
-                commit_col8_avx2(col_s, top, bot, alpha_v4, beta_v4, beta, true);
+            for (col_s, &pair) in cols6.into_iter().zip(pairs.iter()) {
+                write_col8(col_s, pair);
             }
         } else {
-            for (dj, &(top, bot)) in pairs.iter().enumerate().take(W) {
+            for (dj, &pair) in pairs.iter().enumerate().take(W) {
                 let Some(col_s) = c.col_slice_mut(ir, j_base + dj, 8) else {
                     return false;
                 };
-                commit_col8_avx2(col_s, top, bot, alpha_v4, beta_v4, beta, true);
+                write_col8(col_s, pair);
             }
         }
         ir += 8;
@@ -951,6 +917,7 @@ fn direct_col_strip_w_avx2<const W: usize>(
 }
 
 /// Core zero-pack column-major `C` + column-major `A` driver (`0` stack zeroing, arbitrary `m`!).
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn exec_direct_col_a_avx2(
     c: &mut MatMut<'_, f64>,
@@ -1075,6 +1042,7 @@ fn stage_and_exec_small_row_a<const CAP: usize>(
 
 /// Attempt zero-pack direct register-tiled AVX2+FMA GEMM on small/shallow views (`k <= 64`)
 /// across column-major, row-major, and mixed layouts (`C^T = beta * C^T + alpha * B^T * A^T`).
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 pub(super) fn try_gemm_direct_small_avx2_fma(
     beta: f64,
@@ -1093,6 +1061,7 @@ pub(super) fn try_gemm_direct_small_avx2_fma(
     try_gemm_direct_small_col_c(beta, c, alpha, a, b)
 }
 
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn try_gemm_direct_small_col_c(
     beta: f64,
@@ -1153,6 +1122,69 @@ fn is_ordinary_small_mat(a: MatRef<'_, f64>) -> bool {
     true
 }
 
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn overwrite_12x_strip_w<const W: usize>(
+    out: &mut [[f64; 12]],
+    a: &[[f64; 12]],
+    b: &[f64],
+    k: usize,
+) {
+    let b0 = &b[..k];
+    let b1 = if W >= 2 { &b[k..2 * k] } else { b0 };
+    let b2 = if W >= 3 { &b[2 * k..3 * k] } else { b0 };
+    let b3 = if W == 4 { &b[3 * k..4 * k] } else { b0 };
+    let z = _mm256_setzero_pd();
+    let (mut r00, mut r10, mut r20, mut r01, mut r11, mut r21) = (z, z, z, z, z, z);
+    let (mut r02, mut r12, mut r22, mut r03, mut r13, mut r23) = (z, z, z, z, z, z);
+    for ((((a_col, &x0), &x1), &x2), &x3) in a[..k].iter().zip(b0).zip(b1).zip(b2).zip(b3) {
+        let (ac, _) = a_col.as_chunks::<4>();
+        let (a0, a1, a2) = (loadu_pd4(&ac[0]), loadu_pd4(&ac[1]), loadu_pd4(&ac[2]));
+        let v0 = _mm256_set1_pd(x0);
+        (r00, r10, r20) = (
+            _mm256_fmadd_pd(a0, v0, r00),
+            _mm256_fmadd_pd(a1, v0, r10),
+            _mm256_fmadd_pd(a2, v0, r20),
+        );
+        if W >= 2 {
+            let v1 = _mm256_set1_pd(x1);
+            (r01, r11, r21) = (
+                _mm256_fmadd_pd(a0, v1, r01),
+                _mm256_fmadd_pd(a1, v1, r11),
+                _mm256_fmadd_pd(a2, v1, r21),
+            );
+        }
+        if W >= 3 {
+            let v2 = _mm256_set1_pd(x2);
+            (r02, r12, r22) = (
+                _mm256_fmadd_pd(a0, v2, r02),
+                _mm256_fmadd_pd(a1, v2, r12),
+                _mm256_fmadd_pd(a2, v2, r22),
+            );
+        }
+        if W == 4 {
+            let v3 = _mm256_set1_pd(x3);
+            (r03, r13, r23) = (
+                _mm256_fmadd_pd(a0, v3, r03),
+                _mm256_fmadd_pd(a1, v3, r13),
+                _mm256_fmadd_pd(a2, v3, r23),
+            );
+        }
+    }
+    let cols = [
+        (r00, r10, r20),
+        (r01, r11, r21),
+        (r02, r12, r22),
+        (r03, r13, r23),
+    ];
+    for (dst, &(t0, t1, t2)) in out.iter_mut().take(W).zip(&cols) {
+        let (ch, _) = dst.as_chunks_mut::<4>();
+        storeu_pd4(&mut ch[0], t0);
+        storeu_pd4(&mut ch[1], t1);
+        storeu_pd4(&mut ch[2], t2);
+    }
+}
+
 #[target_feature(enable = "avx2,fma")]
 fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> bool {
     if m == 8 && n == 8 && k == 8 {
@@ -1191,6 +1223,22 @@ fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: u
     if !ordinary_strips([a, b]) {
         return false;
     }
+    if m == 12 {
+        let left = &a.as_chunks::<12>().0[..k];
+        let out = &mut c.as_chunks_mut::<12>().0[..n];
+        let mut jr = 0_usize;
+        while jr + 4 <= n {
+            overwrite_12x_strip_w::<4>(&mut out[jr..jr + 4], left, &b[jr * k..], k);
+            jr += 4;
+        }
+        match n - jr {
+            3 => overwrite_12x_strip_w::<3>(&mut out[jr..], left, &b[jr * k..], k),
+            2 => overwrite_12x_strip_w::<2>(&mut out[jr..], left, &b[jr * k..], k),
+            1 => overwrite_12x_strip_w::<1>(&mut out[jr..], left, &b[jr * k..], k),
+            _ => {}
+        }
+        return true;
+    }
     if m == 4 {
         overwrite_four(c, a, Some(b));
     } else {
@@ -1212,6 +1260,7 @@ fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: u
     true
 }
 
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn checked_small_gemm_avx2(
     c: &mut MatMut<'_, f64>,
@@ -1277,27 +1326,29 @@ pub(crate) fn try_overwrite(
                     .saturating_add(k.saturating_mul(n))
                     .saturating_add(m.saturating_mul(n))
                     <= L1D_DIRECT_F64_CAP);
-        let same_col = c.is_col_major()
-            && (m <= 1 || c.row_stride() == 1)
-            && a.is_col_major()
-            && (m <= 1 || a.row_stride() == 1)
-            && b_mat.is_col_major()
-            && (k <= 1 || b_mat.row_stride() == 1);
-        let same_row = c.is_row_major()
-            && (n <= 1 || c.col_stride() == 1)
-            && a.is_row_major()
-            && (k <= 1 || a.col_stride() == 1)
-            && b_mat.is_row_major()
-            && (n <= 1 || b_mat.col_stride() == 1);
-        let eff_rows = if same_row && !same_col { n } else { m };
-        let within_unpackless_strip = (same_col || same_row)
-            && !eff_rows.is_multiple_of(16)
-            && m <= UNPACKLESS_STRIP_DIM_MAX
-            && n <= UNPACKLESS_STRIP_DIM_MAX
-            && k <= UNPACKLESS_STRIP_DIM_MAX
-            && eff_rows.saturating_add(NR).saturating_mul(k) <= UNPACKLESS_STRIP_F64_CAP;
-        if !within_l1d_mixed && !within_unpackless_strip {
-            return false;
+        if !within_l1d_mixed {
+            let same_col = c.is_col_major()
+                && (m <= 1 || c.row_stride() == 1)
+                && a.is_col_major()
+                && (m <= 1 || a.row_stride() == 1)
+                && b_mat.is_col_major()
+                && (k <= 1 || b_mat.row_stride() == 1);
+            let same_row = c.is_row_major()
+                && (n <= 1 || c.col_stride() == 1)
+                && a.is_row_major()
+                && (k <= 1 || a.col_stride() == 1)
+                && b_mat.is_row_major()
+                && (n <= 1 || b_mat.col_stride() == 1);
+            let eff_rows = if same_row && !same_col { n } else { m };
+            let within_unpackless_strip = (same_col || same_row)
+                && !eff_rows.is_multiple_of(16)
+                && m <= UNPACKLESS_STRIP_DIM_MAX
+                && n <= UNPACKLESS_STRIP_DIM_MAX
+                && k <= UNPACKLESS_STRIP_DIM_MAX
+                && eff_rows.saturating_add(NR).saturating_mul(k) <= UNPACKLESS_STRIP_F64_CAP;
+            if !within_unpackless_strip {
+                return false;
+            }
         }
     }
     const {
@@ -1336,6 +1387,7 @@ pub(crate) fn try_overwrite(
         };
         if !panels
             && ((rows == 4 && cols.is_multiple_of(4))
+                || rows == 12
                 || (rows.is_multiple_of(MR) && rows <= 4 * MR))
             && let (Some(dst), Some(left), Some(right)) = (dst, left, right)
         {

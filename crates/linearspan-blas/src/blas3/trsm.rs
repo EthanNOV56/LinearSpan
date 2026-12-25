@@ -154,6 +154,32 @@ fn copy_to_col_major_slice(dst: &mut [f64], src: MatRef<'_, f64>) {
     }
 }
 
+#[inline(never)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Outlined stack staging isolates 8 KiB stack frame from workspace-backed panels."
+)]
+fn subtract_left_off_diag_stack(
+    b: &mut MatMut<'_, f64>,
+    src_row: usize,
+    k: usize,
+    dst_row: usize,
+    rows: usize,
+    j0: usize,
+    nb: usize,
+    a_off: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let elems = k * nb;
+    let mut stack_buf = [0.0_f64; STACK_STAGE_ELEMS];
+    let stage_slice = &mut stack_buf[..elems];
+    copy_to_col_major_slice(stage_slice, b.as_ref().submatrix(src_row, j0, k, nb)?);
+    let x_ref = MatRef::from_col_major_slice(stage_slice, k, nb)?;
+    let dst = b.reborrow_mut().submatrix_mut(dst_row, j0, rows, nb)?;
+    gemm_auto_layout(1.0, dst, -1.0, a_off, x_ref, par, ws)
+}
+
 /// Subtract `a_off * b[src_row..src_row+k, 0..n]` from `b[dst_row..dst_row+rows, 0..n]` in place
 /// on non-row-major `b`, staging `b[src_row..src_row+k, j0..j0+nb]` into contiguous column-major
 /// memory so BLIS `DirectColumns` streams the solved block without re-packing `B`.
@@ -172,21 +198,19 @@ fn subtract_left_off_diag_staged(
     ws: &mut Workspace,
 ) -> Result<()> {
     let n = b.ncols();
-    let mut stack_buf = [0.0_f64; STACK_STAGE_ELEMS];
+    let col_b = b.is_col_major() && !b.is_row_major();
     for j0 in (0..n).step_by(TRSM_PANEL_COLS) {
         let nb = (n - j0).min(TRSM_PANEL_COLS);
         let elems = k * nb;
         if elems <= STACK_STAGE_ELEMS {
-            let stage_slice = &mut stack_buf[..elems];
-            copy_to_col_major_slice(stage_slice, b.as_ref().submatrix(src_row, j0, k, nb)?);
-            let x_ref = MatRef::from_col_major_slice(stage_slice, k, nb)?;
-            let dst = b.reborrow_mut().submatrix_mut(dst_row, j0, rows, nb)?;
-            gemm_auto_layout(1.0, dst, -1.0, a_off, x_ref, par, ws)?;
+            subtract_left_off_diag_stack(b, src_row, k, dst_row, rows, j0, nb, a_off, par, ws)?;
         } else {
-            let need = add_workspace_bytes(
-                Workspace::bytes_for::<f64>(elems)?,
-                gemm_auto_bytes(rows, nb, k, par)?,
-            )?;
+            let gemm_bytes = if col_b {
+                gemm_workspace_bytes(rows, nb, k, par)?
+            } else {
+                gemm_auto_bytes(rows, nb, k, par)?
+            };
+            let need = add_workspace_bytes(Workspace::bytes_for::<f64>(elems)?, gemm_bytes)?;
             let frame = ws.try_scope(need)?;
             let (stage_slice, gemm_frame) = frame.try_alloc::<f64>(elems)?;
             copy_to_col_major_slice(stage_slice, b.as_ref().submatrix(src_row, j0, k, nb)?);
@@ -196,6 +220,336 @@ fn subtract_left_off_diag_staged(
         }
     }
     Ok(())
+}
+
+#[inline(always)]
+fn masked_neg_fma_8(x: f64, c: f64, y: f64) -> f64 {
+    let mask = u64::MAX.wrapping_mul(u64::from(x == 0.0));
+    let z = (-x).mul_add(c, y);
+    f64::from_bits((mask & y.to_bits()) | (!mask & z.to_bits()))
+}
+
+#[inline(always)]
+fn forward_step_col_4<const W: usize, const K: usize>(
+    reg: &mut [[f64; W]; 4],
+    unit_diag: bool,
+    diag: f64,
+    l_col_sub: &[f64],
+) -> bool {
+    if !unit_diag {
+        for x in &mut reg[K] {
+            *x /= diag;
+        }
+    }
+    let xk = reg[K];
+    let all_nz = xk.iter().fold(true, |nz, &v| nz & (v != 0.0));
+    if all_nz {
+        for (off, row_dst) in reg.iter_mut().skip(K + 1).enumerate() {
+            let c = l_col_sub[off];
+            for (y, &xv) in row_dst.iter_mut().zip(&xk) {
+                *y = (-xv).mul_add(c, *y);
+            }
+        }
+    } else {
+        for (off, row_dst) in reg.iter_mut().skip(K + 1).enumerate() {
+            let c = l_col_sub[off];
+            for (y, &xv) in row_dst.iter_mut().zip(&xk) {
+                *y = masked_neg_fma_8(xv, c, *y);
+            }
+        }
+    }
+    all_nz
+}
+
+#[inline(always)]
+fn forward_strip_direct<const W: usize>(
+    m: usize,
+    unit_diag: bool,
+    l_data: &[f64],
+    ldl: usize,
+    tile: &mut [[f64; W]; TRSM_NB],
+) {
+    let b = &mut tile[..m];
+    let lead = m % 4;
+    let mut nz_mask = 0_u64;
+    for i in 0..lead {
+        if !unit_diag {
+            let d = l_data[i * ldl + i];
+            for x in &mut b[i] {
+                *x /= d;
+            }
+        }
+        let xi = b[i];
+        if xi.iter().fold(true, |nz, &v| nz & (v != 0.0)) {
+            nz_mask |= 1_u64 << i;
+        }
+        let col = &l_data[i * ldl..i * ldl + lead];
+        for (k, row_k) in b.iter_mut().enumerate().take(lead).skip(i + 1) {
+            let c = col[k];
+            for (yk, &xv) in row_k.iter_mut().zip(&xi) {
+                if xv != 0.0 {
+                    *yk = (-xv).mul_add(c, *yk);
+                }
+            }
+        }
+    }
+    for i in (lead..m).step_by(4) {
+        let (prev, rest) = b.split_at_mut(i);
+        let mut reg = [rest[0], rest[1], rest[2], rest[3]];
+        let prefix_mask = (1_u64 << i) - 1;
+        if (nz_mask & prefix_mask) == prefix_mask {
+            for (p, row) in prev.iter().enumerate() {
+                let col = &l_data[p * ldl + i..p * ldl + i + 4];
+                for (rk, &ck) in reg.iter_mut().zip(col) {
+                    for (yk, &xv) in rk.iter_mut().zip(row) {
+                        *yk = (-xv).mul_add(ck, *yk);
+                    }
+                }
+            }
+        } else {
+            for (p, row) in prev.iter().enumerate() {
+                let col = &l_data[p * ldl + i..p * ldl + i + 4];
+                if (nz_mask & (1_u64 << p)) != 0 {
+                    for (rk, &ck) in reg.iter_mut().zip(col) {
+                        for (yk, &xv) in rk.iter_mut().zip(row) {
+                            *yk = (-xv).mul_add(ck, *yk);
+                        }
+                    }
+                } else {
+                    for (rk, &ck) in reg.iter_mut().zip(col) {
+                        for (yk, &xv) in rk.iter_mut().zip(row) {
+                            *yk = masked_neg_fma_8(xv, ck, *yk);
+                        }
+                    }
+                }
+            }
+        }
+        let d0 = if unit_diag { 1.0 } else { l_data[i * ldl + i] };
+        if forward_step_col_4::<W, 0>(
+            &mut reg,
+            unit_diag,
+            d0,
+            &l_data[i * ldl + i + 1..i * ldl + i + 4],
+        ) {
+            nz_mask |= 1_u64 << i;
+        }
+        let i1 = i + 1;
+        let d1 = if unit_diag {
+            1.0
+        } else {
+            l_data[i1 * ldl + i1]
+        };
+        if forward_step_col_4::<W, 1>(
+            &mut reg,
+            unit_diag,
+            d1,
+            &l_data[i1 * ldl + i1 + 1..i1 * ldl + i + 4],
+        ) {
+            nz_mask |= 1_u64 << i1;
+        }
+        let i2 = i + 2;
+        let d2 = if unit_diag {
+            1.0
+        } else {
+            l_data[i2 * ldl + i2]
+        };
+        if forward_step_col_4::<W, 2>(
+            &mut reg,
+            unit_diag,
+            d2,
+            &l_data[i2 * ldl + i + 3..i2 * ldl + i + 4],
+        ) {
+            nz_mask |= 1_u64 << i2;
+        }
+        let i3 = i + 3;
+        let d3 = if unit_diag {
+            1.0
+        } else {
+            l_data[i3 * ldl + i3]
+        };
+        if forward_step_col_4::<W, 3>(&mut reg, unit_diag, d3, &[]) {
+            nz_mask |= 1_u64 << i3;
+        }
+        rest[..4].copy_from_slice(&reg);
+    }
+}
+
+#[inline(always)]
+fn pack_cols8_to_tile(tile8: &mut [[f64; 8]], cols: [&[f64]; 8]) {
+    let m = tile8.len();
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = cols.map(|s| &s[..m]);
+    let [q0, q1, q2, q3, q4, q5, q6, q7] =
+        [c0, c1, c2, c3, c4, c5, c6, c7].map(|s| s.as_chunks::<4>().0);
+    let (tile_blocks, tile_rem) = tile8.as_chunks_mut::<4>();
+    for ((((((((dst4, a0), a1), a2), a3), a4), a5), a6), a7) in tile_blocks
+        .iter_mut()
+        .zip(q0)
+        .zip(q1)
+        .zip(q2)
+        .zip(q3)
+        .zip(q4)
+        .zip(q5)
+        .zip(q6)
+        .zip(q7)
+    {
+        for r in 0..4 {
+            dst4[r] = [a0[r], a1[r], a2[r], a3[r], a4[r], a5[r], a6[r], a7[r]];
+        }
+    }
+    let tail_off = tile_blocks.len() * 4;
+    for (r, row) in tile_rem.iter_mut().enumerate() {
+        let i = tail_off + r;
+        *row = [c0[i], c1[i], c2[i], c3[i], c4[i], c5[i], c6[i], c7[i]];
+    }
+}
+
+/// 8-wide (`2 × __m256d` × 4 rows = 8 YMM accumulators, `0` spills) and 4-wide left-looking
+/// in-place diagonal lower solve reading `l` directly from strided column-major storage (`0`
+/// `8 KiB` `l_sub` zeroing, `0`-ULP identical to [`trsm_lower_diag_in_place`], strict-upper
+/// `NaN` isolated, zero out-of-line `core::array::try_from_fn` calls).
+fn try_trsm_lower_diag_col_major(
+    l: MatRef<'_, f64>,
+    unit_diag: bool,
+    b: &mut MatMut<'_, f64>,
+) -> bool {
+    let (m, n) = b.shape();
+    if n < 2 || !b.is_col_major() || (m > 1 && b.row_stride() != 1) {
+        return false;
+    }
+    let Some((l_data, ldl)) = l.try_strided_col_major() else {
+        return false;
+    };
+    let b_cs = b.col_stride();
+    let mut ok = true;
+    crate::blas1::with_fma(
+        #[inline(always)]
+        || {
+            let mut tile8 = [[0.0_f64; 8]; TRSM_NB];
+            let mut j0 = 0_usize;
+            while j0 + 8 <= n {
+                {
+                    let bs = b.as_ref().as_storage_slice();
+                    pack_cols8_to_tile(
+                        &mut tile8[..m],
+                        [
+                            &bs[j0 * b_cs..][..m],
+                            &bs[(j0 + 1) * b_cs..][..m],
+                            &bs[(j0 + 2) * b_cs..][..m],
+                            &bs[(j0 + 3) * b_cs..][..m],
+                            &bs[(j0 + 4) * b_cs..][..m],
+                            &bs[(j0 + 5) * b_cs..][..m],
+                            &bs[(j0 + 6) * b_cs..][..m],
+                            &bs[(j0 + 7) * b_cs..][..m],
+                        ],
+                    );
+                }
+                forward_strip_direct::<8>(m, unit_diag, l_data, ldl, &mut tile8);
+                let Ok(mut sub8) = b.reborrow_mut().subcols_mut(j0, 8) else {
+                    ok = false;
+                    return;
+                };
+                let Ok((mut left4, mut right4)) = sub8.reborrow_mut().split_at_col_mut(4) else {
+                    ok = false;
+                    return;
+                };
+                let (Some(lo4), Some(hi4)) = (
+                    left4.col_slices_4_mut(0, 0, m),
+                    right4.col_slices_4_mut(0, 0, m),
+                ) else {
+                    ok = false;
+                    return;
+                };
+                let [lo0, lo1, lo2, lo3] = lo4;
+                let [hi0, hi1, hi2, hi3] = hi4;
+                let (src_blocks, src_rem) = tile8[..m].as_chunks::<4>();
+                for ((((((((s4, x0), x1), x2), x3), x4), x5), x6), x7) in src_blocks
+                    .iter()
+                    .zip(lo0.as_chunks_mut::<4>().0)
+                    .zip(lo1.as_chunks_mut::<4>().0)
+                    .zip(lo2.as_chunks_mut::<4>().0)
+                    .zip(lo3.as_chunks_mut::<4>().0)
+                    .zip(hi0.as_chunks_mut::<4>().0)
+                    .zip(hi1.as_chunks_mut::<4>().0)
+                    .zip(hi2.as_chunks_mut::<4>().0)
+                    .zip(hi3.as_chunks_mut::<4>().0)
+                {
+                    *x0 = [s4[0][0], s4[1][0], s4[2][0], s4[3][0]];
+                    *x1 = [s4[0][1], s4[1][1], s4[2][1], s4[3][1]];
+                    *x2 = [s4[0][2], s4[1][2], s4[2][2], s4[3][2]];
+                    *x3 = [s4[0][3], s4[1][3], s4[2][3], s4[3][3]];
+                    *x4 = [s4[0][4], s4[1][4], s4[2][4], s4[3][4]];
+                    *x5 = [s4[0][5], s4[1][5], s4[2][5], s4[3][5]];
+                    *x6 = [s4[0][6], s4[1][6], s4[2][6], s4[3][6]];
+                    *x7 = [s4[0][7], s4[1][7], s4[2][7], s4[3][7]];
+                }
+                let tail_off = src_blocks.len() * 4;
+                for (r, row) in src_rem.iter().enumerate() {
+                    let idx = tail_off + r;
+                    lo0[idx] = row[0];
+                    lo1[idx] = row[1];
+                    lo2[idx] = row[2];
+                    lo3[idx] = row[3];
+                    hi0[idx] = row[4];
+                    hi1[idx] = row[5];
+                    hi2[idx] = row[6];
+                    hi3[idx] = row[7];
+                }
+                j0 += 8;
+            }
+            if j0 + 4 < n {
+                let cols = n - j0;
+                {
+                    let bs = b.as_ref().as_storage_slice();
+                    let col = |d: usize| &bs[(j0 + d.min(cols - 1)) * b_cs..][..m];
+                    pack_cols8_to_tile(
+                        &mut tile8[..m],
+                        [
+                            col(0),
+                            col(1),
+                            col(2),
+                            col(3),
+                            col(4),
+                            col(5),
+                            col(6),
+                            col(7),
+                        ],
+                    );
+                }
+                forward_strip_direct::<8>(m, unit_diag, l_data, ldl, &mut tile8);
+                for lane in 0..cols {
+                    let Some(col_dst) = b.col_slice_mut(0, j0 + lane, m) else {
+                        ok = false;
+                        return;
+                    };
+                    for (dst, row) in col_dst.iter_mut().zip(&tile8[..m]) {
+                        *dst = row[lane];
+                    }
+                }
+            } else if j0 < n {
+                let cols = n - j0;
+                let mut tile4 = [[0.0_f64; 4]; TRSM_NB];
+                {
+                    let bs = b.as_ref().as_storage_slice();
+                    let col = |d: usize| &bs[(j0 + d.min(cols - 1)) * b_cs..][..m];
+                    let (c0, c1, c2, c3) = (col(0), col(1), col(2), col(3));
+                    for (i, row) in tile4[..m].iter_mut().enumerate() {
+                        *row = [c0[i], c1[i], c2[i], c3[i]];
+                    }
+                }
+                forward_strip_direct::<4>(m, unit_diag, l_data, ldl, &mut tile4);
+                for lane in 0..cols {
+                    let Some(col_dst) = b.col_slice_mut(0, j0 + lane, m) else {
+                        ok = false;
+                        return;
+                    };
+                    for (dst, row) in col_dst.iter_mut().zip(&tile4[..m]) {
+                        *dst = row[lane];
+                    }
+                }
+            }
+        },
+    );
+    ok
 }
 
 /// Recursive blocked BLAS-3 left lower-triangular solve $L X = B$ (with optional unit diagonal)
@@ -213,6 +567,9 @@ fn trsm_lower_left_impl(
         return Ok(());
     }
     if m <= TRSM_NB {
+        if try_trsm_lower_diag_col_major(l, unit_diag, &mut b) {
+            return Ok(());
+        }
         return trsm_lower_diag_in_place(l, unit_diag, b);
     }
 

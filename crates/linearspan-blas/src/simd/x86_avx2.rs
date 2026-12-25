@@ -21,7 +21,7 @@ use std::arch::x86_64::{__m256d, _mm256_fmadd_pd, _mm256_set1_pd, _mm256_setzero
 
 use super::stream::{
     StripPanel, blis_macro_loop_avx2, commit_scalar_entry, commit_tile_mode_8x6,
-    effective_panel_caps, gemm_slab_packed_checked_avx2, gemm_tall_l1_b_avx2, is_ordinary_mat_fast,
+    gemm_slab_packed_checked_avx2, gemm_tall_l1_b_avx2, is_ordinary_c_mode, is_ordinary_mat_fast,
     pack_overwrite_strips_checked_avx2,
 };
 use super::x86_avx2_direct::{
@@ -35,10 +35,11 @@ use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 use super::packing::{
     DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectPlan, KC, MICRO_KC, MR, NR, STREAM_DIM_MAX,
     TRI_LOWER, TRI_NONE, TRI_UPPER, blis_single_slab_scratch_elems, cache_blocking,
-    distribute_columns, is_small_gemm, is_small_symmetric, mc, mirror_lower_to_upper,
-    pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel, pack_b_weighted_micro_6,
-    pack_b_weighted_panel, pack_overwrite_strips, packed_a_elems, packed_b_elems,
-    run_symmetric_lower_packed, scale_or_zero_mat, scale_or_zero_mode, tri_ir_bounds,
+    distribute_columns, effective_panel_caps, is_small_gemm, is_small_symmetric, mc,
+    mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel,
+    pack_b_weighted_micro_6, pack_b_weighted_panel, pack_overwrite_strips, packed_a_elems,
+    packed_b_elems, run_symmetric_lower_packed, scale_or_zero_mat, scale_or_zero_mode,
+    tri_ir_bounds,
 };
 #[cfg(feature = "rayon")]
 use super::packing::{
@@ -970,10 +971,6 @@ pub(crate) fn try_gemmt_fused_checked<const LOWER: bool>(
         return false;
     }
     let (n, k) = (c.nrows(), a.ncols());
-    if is_small_symmetric(n, k) {
-        return false;
-    }
-    let orig_budget = blis_single_slab_scratch_elems(n, n, k);
     let (c_view, a, b, lower) = if !c.is_col_major() && c.is_row_major() {
         (
             c.reborrow_mut().transpose_mut(),
@@ -997,6 +994,28 @@ pub(crate) fn try_gemmt_fused_checked<const LOWER: bool>(
     }
     #[cfg(not(feature = "rayon"))]
     let _ = par;
+
+    if is_small_symmetric(n, k) {
+        let c_ok = beta == 0.0
+            || if lower {
+                is_ordinary_c_mode::<TRI_LOWER>(c_view.as_ref())
+            } else {
+                is_ordinary_c_mode::<TRI_UPPER>(c_view.as_ref())
+            };
+        if !c_ok || !is_ordinary_mat_fast(a) || !is_ordinary_mat_fast(b) {
+            return false;
+        }
+        if lower {
+            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+            unsafe { gemm_slab_small_mode_avx2_fma::<TRI_LOWER>(beta, c_view, alpha, a, b, 0, 0) };
+        } else {
+            // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+            unsafe { gemm_slab_small_mode_avx2_fma::<TRI_UPPER>(beta, c_view, alpha, a, b, 0, 0) };
+        }
+        return true;
+    }
+
+    let orig_budget = blis_single_slab_scratch_elems(n, n, k);
 
     let plan = if lower {
         DirectPlan::select_mode::<TRI_LOWER>(&c_view, a, b)

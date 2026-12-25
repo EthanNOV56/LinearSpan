@@ -94,13 +94,18 @@ fn resolve_scalar_gemmt_slabs(n: usize, k: usize, par: Par, split_dim: usize) ->
 }
 
 #[inline]
-fn gemmt_workspace_bytes_par(n: usize, k: usize, par: Par) -> Result<usize> {
+fn gemmt_workspace_elems_par(n: usize, k: usize, par: Par) -> usize {
     if n == 0 || k == 0 {
-        return Ok(0);
+        return 0;
     }
     let scalar = scalar_gemmt_slab_elems(n, k) * resolve_scalar_gemmt_slabs(n, k, par, n);
     let simd = crate::simd::simd_scratch_elems(n, n, k, par, true);
-    Workspace::bytes_for::<f64>(scalar.max(simd))
+    scalar.max(simd)
+}
+
+#[inline]
+fn gemmt_workspace_bytes_par(n: usize, k: usize, par: Par) -> Result<usize> {
+    Workspace::bytes_for::<f64>(gemmt_workspace_elems_par(n, k, par))
 }
 
 /// Sufficient 64-byte aligned scratch capacity in bytes for [`gemmt_lower_into_with_frame`] and
@@ -640,14 +645,15 @@ fn validate_finite_active_triangle<const LOWER: bool>(
     Ok(())
 }
 
-fn checked_gemmt_with_frame<const LOWER: bool>(
+#[inline]
+fn checked_gemmt<const LOWER: bool>(
     beta: f64,
     mut c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: Par,
-    mut frame: WorkspaceFrame<'_>,
+    ws: &mut impl super::PackingScratch,
 ) -> Result<()> {
     let n = validate_gemmt_shapes(c.as_ref(), a, b)?;
     validate_finite_slice_named("alpha", &[alpha])?;
@@ -666,7 +672,7 @@ fn checked_gemmt_with_frame<const LOWER: bool>(
         && ordinary(alpha)
         && (beta == 0.0 || ordinary(beta))
         && !matches!(par, Par::Threads(t) if t > 1)
-        && crate::simd::try_gemmt_fused_checked::<LOWER>(beta, &mut c, alpha, a, b, par, &mut frame)
+        && crate::simd::try_gemmt_fused_checked::<LOWER>(beta, &mut c, alpha, a, b, par, ws)
     {
         return Ok(());
     }
@@ -705,23 +711,11 @@ fn checked_gemmt_with_frame<const LOWER: bool>(
         return exact_gemmt::<LOWER>(beta, c, alpha, a, b);
     }
 
+    let frame = ws.packing_frame(gemmt_workspace_elems_par(n, k, par))?;
     if crate::simd::has_simd_blas3() {
         return crate::simd::gemmt_simd_with_frame::<LOWER>(beta, c, alpha, a, b, par, frame);
     }
     gemmt_scalar_into_with_frame::<LOWER>(beta, c, alpha, a, b, par, frame)
-}
-
-fn run_gemmt_exec<'exec, const LOWER: bool>(
-    beta: f64,
-    c: MatMut<'_, f64>,
-    alpha: f64,
-    a: MatRef<'_, f64>,
-    b: MatRef<'_, f64>,
-    par: impl Into<Execution<'exec>>,
-    frame: WorkspaceFrame<'_>,
-) -> Result<()> {
-    par.into()
-        .run(|par| checked_gemmt_with_frame::<LOWER>(beta, c, alpha, a, b, par, frame))
 }
 
 /// Compute the lower-triangular matrix product update
@@ -766,9 +760,10 @@ pub fn gemmt_lower_into_with_frame<'exec>(
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
-    frame: WorkspaceFrame<'_>,
+    mut frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    run_gemmt_exec::<true>(beta, c, alpha, a, b, par, frame)
+    par.into()
+        .run(|par| checked_gemmt::<true>(beta, c, alpha, a, b, par, &mut frame))
 }
 
 /// Compute the lower-triangular matrix product update
@@ -808,16 +803,8 @@ pub fn gemmt_lower_into<'exec>(
     par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
-    par.into().run(|par| {
-        let n = validate_gemmt_shapes(c.as_ref(), a, b)?;
-        let need = if alpha != 0.0 && a.ncols() != 0 {
-            gemmt_workspace_bytes_par(n, a.ncols(), par)?
-        } else {
-            0
-        };
-        let frame = ws.try_scope(need)?;
-        run_gemmt_exec::<true>(beta, c, alpha, a, b, par, frame)
-    })
+    par.into()
+        .run(|par| checked_gemmt::<true>(beta, c, alpha, a, b, par, ws))
 }
 
 /// Compute the upper-triangular matrix product update
@@ -862,9 +849,10 @@ pub fn gemmt_upper_into_with_frame<'exec>(
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
-    frame: WorkspaceFrame<'_>,
+    mut frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    run_gemmt_exec::<false>(beta, c, alpha, a, b, par, frame)
+    par.into()
+        .run(|par| checked_gemmt::<false>(beta, c, alpha, a, b, par, &mut frame))
 }
 
 /// Compute the upper-triangular matrix product update
@@ -904,16 +892,8 @@ pub fn gemmt_upper_into<'exec>(
     par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
-    par.into().run(|par| {
-        let n = validate_gemmt_shapes(c.as_ref(), a, b)?;
-        let need = if alpha != 0.0 && a.ncols() != 0 {
-            gemmt_workspace_bytes_par(n, a.ncols(), par)?
-        } else {
-            0
-        };
-        let frame = ws.try_scope(need)?;
-        run_gemmt_exec::<false>(beta, c, alpha, a, b, par, frame)
-    })
+    par.into()
+        .run(|par| checked_gemmt::<false>(beta, c, alpha, a, b, par, ws))
 }
 
 #[cfg(test)]

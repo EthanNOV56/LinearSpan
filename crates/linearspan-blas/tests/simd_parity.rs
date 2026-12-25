@@ -1627,6 +1627,55 @@ fn blas3_gemm_parity_tails_layouts_strides_extreme_and_special() {
         }
     }
 
+    // 3b. Dedicated 12-row (`overwrite_12x_strip_w` & `direct_12x_strip_avx2`) sweep across
+    //     strip widths `1..=13`, odd/even depths, strided views, and overwrite/accumulate modes.
+    for &n in &[1_usize, 2, 3, 4, 5, 7, 12, 13] {
+        for &k in &[1_usize, 7, 12, 13] {
+            for &layout in &[Layout::ColMajor, Layout::RowMajor, Layout::PaddedColMajor] {
+                let off = usize::from(matches!(layout, Layout::PaddedColMajor));
+                let a =
+                    StridedBuf::<f64>::from_fn(12, k, layout, off, |i, p| gen_f64(i * 19 + p * 7));
+                let b = StridedBuf::<f64>::from_fn(k, n, layout, off, |p, j| {
+                    gen_f64(p * 11 + j * 23 + 3)
+                });
+                let c0 = StridedBuf::<f64>::from_fn(12, n, layout, off, |i, j| {
+                    gen_f64(i * 5 + j * 13 + 7)
+                });
+                for &(alpha, beta) in &[(1.0, 0.0), (-0.75, 0.5)] {
+                    let mut c = StridedBuf::<f64>::from_fn(12, n, layout, off, |i, j| {
+                        if beta == 0.0 { f64::NAN } else { c0.get(i, j) }
+                    });
+                    gemm_into(
+                        beta,
+                        c.as_mut(),
+                        alpha,
+                        a.as_ref(),
+                        b.as_ref(),
+                        Par::Seq,
+                        &mut ws,
+                    )
+                    .unwrap();
+                    c.assert_sentinels_intact("gemm m=12 strip");
+                    let (expected, cond) =
+                        ref_gemm(beta, c0.as_ref(), alpha, a.as_ref(), b.as_ref());
+                    let k_fac = (k + 2) as f64;
+                    for j in 0..n {
+                        for i in 0..12 {
+                            let tol =
+                                8.0 * k_fac * f64::EPSILON * cond[(i, j)] + 4.0 * f64::MIN_POSITIVE;
+                            assert_close(
+                                c.get(i, j),
+                                expected[(i, j)],
+                                tol,
+                                &format!("gemm 12x{k}x{n} {layout:?} a={alpha} b={beta}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Extreme scales (subnormal 1e-308, 1e308 scaled, cancelling overflow -> exact 0-ULP).
     let a_sub = Mat::from_fn(5, 5, |i, p| ((i + p + 1) as f64) * 1.0e-308);
     let b_sub = Mat::from_fn(5, 5, |p, j| if p == j { 2.0 } else { 0.25 });
@@ -1707,9 +1756,29 @@ fn blas3_gemmt_parity_tails_strides_multi_panel_extreme_and_special() {
         nk_pairs.push((19, t));
     }
     if cfg!(miri) {
-        nk_pairs.extend_from_slice(&[(0, 0), (1, 1), (25, 19), (35, 17)]);
+        nk_pairs.extend_from_slice(&[
+            (0, 0),
+            (1, 1),
+            (12, 12),
+            (19, 35),
+            (25, 35),
+            (33, 35),
+            (35, 17),
+        ]);
     } else {
-        nk_pairs.extend_from_slice(&[(0, 0), (1, 1), (127, 65), (128, 128), (129, 259), (257, 65)]);
+        nk_pairs.extend_from_slice(&[
+            (0, 0),
+            (1, 1),
+            (12, 12),
+            (19, 259),
+            (25, 259),
+            (33, 259),
+            (127, 65),
+            (128, 128),
+            (128, 259),
+            (129, 259),
+            (257, 65),
+        ]);
     }
 
     for &(n, k) in &nk_pairs {
@@ -1732,7 +1801,12 @@ fn blas3_gemmt_parity_tails_strides_multi_panel_extreme_and_special() {
             let c0 =
                 StridedBuf::<f64>::from_fn(n, n, layout, off, |i, j| gen_f64(i * 13 + j * 7 + 3));
 
-            for &(alpha, beta) in &[(1.0, 0.0), (-0.75, 0.5)] {
+            let ab_pairs: &[(f64, f64)] = if k > 128 {
+                &[(1.0, 0.0), (1.0, 1.0), (-0.75, 0.5)]
+            } else {
+                &[(1.0, 0.0), (-0.75, 0.5)]
+            };
+            for &(alpha, beta) in ab_pairs {
                 let (expected, cond) = ref_gemm(beta, c0.as_ref(), alpha, a.as_ref(), b.as_ref());
                 let k_fac = (k + 2) as f64;
 
@@ -1938,7 +2012,12 @@ fn blas3_syrk_and_gram_parity_tails_strides_extreme_and_special() {
                 gen_f64(lo * 17 + hi * 7 + 1)
             });
 
-            for &(alpha, beta) in &[(1.0, 0.0), (-0.75, 0.5)] {
+            let ab_pairs: &[(f64, f64)] = if k > 128 {
+                &[(1.0, 0.0), (1.0, 1.0), (-0.75, 0.5)]
+            } else {
+                &[(1.0, 0.0), (-0.75, 0.5)]
+            };
+            for &(alpha, beta) in ab_pairs {
                 let mut c = StridedBuf::<f64>::from_fn(n, n, layout, off, |i, j| c0.get(i, j));
                 syrk_into(beta, c.as_mut(), alpha, a.as_ref(), Par::Seq, &mut ws).unwrap();
                 c.assert_sentinels_intact(&format!("syrk ({n}x{k}) {layout:?}"));
@@ -2337,6 +2416,63 @@ fn blas3_trsm_parity_tails_strides_extreme_and_special() {
             }
         }
     }
+
+    // 8-wide / 4-wide / 5..7-remainder `try_trsm_lower_diag_col_major` + recursive multi-level
+    // (`m = 65 > 2 * TRSM_NB`) parity with signaling-NaN strict-upper isolation.
+    let snan = f64::from_bits(0x7ff0_0000_0000_05a5);
+    let trsm_ms: &[usize] = if cfg!(miri) { &[19, 32] } else { &[19, 32, 65] };
+    for &m in trsm_ms {
+        for &nrhs in &[5_usize, 8, 9, 12, 17] {
+            for &layout in &[Layout::ColMajor, Layout::PaddedColMajor] {
+                let off = usize::from(matches!(layout, Layout::PaddedColMajor));
+                let mut l = diag_dominant_lower(m, layout, off, false);
+                for j in 0..m {
+                    for i in 0..j {
+                        l.as_mut()[(i, j)] = snan;
+                    }
+                }
+                let b0 = StridedBuf::<f64>::from_fn(m, nrhs, layout, off, |i, j| {
+                    gen_f64(i * 13 + j * 29 + 11)
+                });
+                let tol_scale = ((m + 2) as f64) * 64.0 * f64::EPSILON;
+
+                let mut x = StridedBuf::<f64>::from_fn(m, nrhs, layout, off, |i, j| b0.get(i, j));
+                trsm_lower_left_in_place(l.as_ref(), x.as_mut(), Par::Seq, &mut ws).unwrap();
+                x.assert_sentinels_intact("trsm_lower_left 8-wide");
+                let x_ref = ref_trsm_lower_left(l.as_ref(), false, b0.as_ref());
+                for j in 0..nrhs {
+                    for i in 0..m {
+                        let tol = tol_scale * (x_ref[(i, j)].abs() + 1.0);
+                        assert_close(x.get(i, j), x_ref[(i, j)], tol, "trsm_lower_left 8-wide");
+                    }
+                }
+
+                let l_unit = StridedBuf::<f64>::from_fn(m, m, layout, off, |i, j| {
+                    if i > j {
+                        0.05 * gen_f64(i * 19 + j * 11 + 1) / (m as f64)
+                    } else {
+                        snan
+                    }
+                });
+                let mut xu = StridedBuf::<f64>::from_fn(m, nrhs, layout, off, |i, j| b0.get(i, j));
+                trsm_unit_lower_left_in_place(l_unit.as_ref(), xu.as_mut(), Par::Seq, &mut ws)
+                    .unwrap();
+                xu.assert_sentinels_intact("trsm_unit_lower_left 8-wide");
+                let xu_ref = ref_trsm_lower_left(l_unit.as_ref(), true, b0.as_ref());
+                for j in 0..nrhs {
+                    for i in 0..m {
+                        let tol = tol_scale * (xu_ref[(i, j)].abs() + 1.0);
+                        assert_close(
+                            xu.get(i, j),
+                            xu_ref[(i, j)],
+                            tol,
+                            "trsm_unit_lower_left 8-wide",
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -2477,6 +2613,48 @@ fn blas3_trmm_parity_tails_strides_extreme_and_special() {
     }
 
     // Extreme-scale TRMM (1e-308 subnormal & 1e308 * 1e-100 -> exact 0-ULP via sum_triple_products).
+    // Plus dedicated `m in [16, 32]` x `n in [5, 6, 7, 13]` sweep exercising `try_trmm_16_col_major_into`
+    // 6-column strips and remainders with sNaN strict-upper `L` and NaN-initialized output.
+    let snan = f64::from_bits(0x7ff0_0000_0000_05a5);
+    for &m in &[16_usize, 32] {
+        for &nr in &[5_usize, 6, 7, 13] {
+            for &layout in &[Layout::ColMajor, Layout::PaddedColMajor] {
+                let off = usize::from(matches!(layout, Layout::PaddedColMajor));
+                let l1 = StridedBuf::<f64>::from_fn(m, m, layout, off, |i, j| {
+                    if i >= j {
+                        gen_f64(i * 23 + j * 7 + 3)
+                    } else {
+                        snan
+                    }
+                });
+                let zl = StridedBuf::<f64>::from_fn(m, nr, layout, off, |i, j| {
+                    gen_f64(i * 11 + j * 17 + 5)
+                });
+                let mut out_l = StridedBuf::<f64>::from_fn(m, nr, layout, off, |_, _| f64::NAN);
+                trmm_lower_left_into(out_l.as_mut(), l1.as_ref(), zl.as_ref(), Par::Seq, &mut ws)
+                    .unwrap();
+                out_l.assert_sentinels_intact("trmm_lower_left m=16/32");
+                let mut inp_l = StridedBuf::<f64>::from_fn(m, nr, layout, off, |i, j| zl.get(i, j));
+                trmm_lower_left_in_place(l1.as_ref(), inp_l.as_mut(), Par::Seq, &mut ws).unwrap();
+                inp_l.assert_sentinels_intact("trmm_lower_left_in_place m=16/32");
+                let (ref_l, cond_l) = ref_trmm_lower_left(l1.as_ref(), zl.as_ref());
+                let k_fac = (m + 2) as f64;
+                for j in 0..nr {
+                    for i in 0..m {
+                        let tol =
+                            8.0 * k_fac * f64::EPSILON * cond_l[(i, j)] + 4.0 * f64::MIN_POSITIVE;
+                        assert_close(out_l.get(i, j), ref_l[(i, j)], tol, "trmm_lower_left 16/32");
+                        assert_close(
+                            inp_l.get(i, j),
+                            ref_l[(i, j)],
+                            tol,
+                            "trmm_lower_left_in_place 16/32",
+                        );
+                    }
+                }
+            }
+        }
+    }
     let l_sub = Mat::from_fn(4, 4, |i, j| {
         if i >= j {
             ((i + j + 1) as f64) * 1.0e-308

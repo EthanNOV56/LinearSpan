@@ -111,6 +111,23 @@ fn main() {
     let a_small = Mat::from_fn(12, 8, |i, j| ((i + j + 1) as f64) * 0.1 - 0.5);
     let b_small = Mat::from_fn(8, 10, |i, j| ((i * 2 + j + 1) as f64) * 0.08 - 0.4);
     let mut c_small = Mat::<f64>::zeros(12, 10);
+    let a12 = Mat::from_fn(12, 12, |i, j| ((i * 3 + j + 1) as f64) * 0.07 - 0.4);
+    let b12 = Mat::from_fn(12, 12, |i, j| ((i + j * 2 + 1) as f64) * 0.06 - 0.3);
+    let mut c12 = Mat::<f64>::zeros(12, 12);
+    let mut glo12 = Mat::<f64>::zeros(12, 12);
+    let mut gup12 = Mat::<f64>::zeros(12, 12);
+    let l32 = Mat::from_fn(32, 32, |i, j| {
+        if i < j {
+            f64::NAN
+        } else if i == j {
+            3.0 + (i % 4) as f64 * 0.25
+        } else {
+            ((i + j) % 5) as f64 * 0.01 - 0.02
+        }
+    });
+    let mut rhs_32x17 = Mat::from_fn(32, 17, |i, j| ((i + j + 1) as f64) * 0.05);
+    let z_16x13 = Mat::from_fn(16, 13, |i, j| ((i * 2 + j + 1) as f64) * 0.05 - 0.3);
+    let mut out_16x13 = Mat::<f64>::zeros(16, 13);
     let tiny = Mat::from_fn(3, 3, |i, j| (i + j + 1) as f64);
     let mut tiny_out = Mat::<f64>::zeros(3, 3);
     // The two overflowing products cancel, leaving the least subnormal.
@@ -221,6 +238,46 @@ fn main() {
             1.0,
             a_small.as_ref(),
             b_small.as_ref(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        gemm_into(
+            0.0,
+            c12.as_mut(),
+            1.0,
+            a12.as_ref(),
+            b12.as_ref(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        gemmt_lower_into(
+            0.0,
+            glo12.as_mut(),
+            1.0,
+            a12.as_ref(),
+            b12.as_ref(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        gemmt_upper_into(
+            0.0,
+            gup12.as_mut(),
+            1.0,
+            a12.as_ref(),
+            b12.as_ref(),
+            Par::Seq,
+            ws,
+        )
+        .unwrap();
+        rhs_32x17.as_mut().fill(0.25);
+        trsm_lower_left_in_place(l32.as_ref(), rhs_32x17.as_mut(), Par::Seq, ws).unwrap();
+        trmm_lower_left_into(
+            out_16x13.as_mut(),
+            l32.as_ref().submatrix(0, 0, 16, 16).unwrap(),
+            z_16x13.as_ref(),
             Par::Seq,
             ws,
         )

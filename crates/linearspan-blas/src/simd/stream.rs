@@ -4,24 +4,26 @@
 
 use std::arch::x86_64::{
     __m128d, __m256d, __m256i, _mm_cvtsd_f64, _mm_fmadd_pd, _mm_mul_pd, _mm_set1_pd,
-    _mm256_add_epi64, _mm256_and_si256, _mm256_castpd_si256, _mm256_castpd256_pd128,
-    _mm256_cmpgt_epi64, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_mul_pd, _mm256_or_si256,
-    _mm256_permute2f128_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd,
-    _mm256_setzero_si256, _mm256_testz_si256, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
+    _mm_unpackhi_pd, _mm256_add_epi64, _mm256_and_si256, _mm256_castpd_si256,
+    _mm256_castpd256_pd128, _mm256_cmpgt_epi64, _mm256_extractf128_pd, _mm256_fmadd_pd,
+    _mm256_mul_pd, _mm256_or_si256, _mm256_permute2f128_pd, _mm256_permute4x64_pd,
+    _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd, _mm256_setzero_si256,
+    _mm256_testz_si256, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
 };
 
 use linearspan_core::{MatMut, MatRef};
 
 use super::packing::{
     DirectPlan, KC, MICRO_KC, MR, NR, TALL_L1_B_COLS_MAX, TRI_LOWER, TRI_NONE, TRI_UPPER,
-    cache_blocking, packed_a_elems, packed_b_elems, round_up_mr, tile_is_full_rect, tri_ir_bounds,
+    cache_blocking, effective_panel_caps, packed_a_elems, packed_b_elems, tile_is_full_rect,
+    tri_ir_bounds,
 };
-use super::x86_avx2::{Acc8x6, accumulate_8x6_packed, overwrite_columns, stream_tile};
+use super::x86_avx2::{Acc8x6, overwrite_columns, stream_tile};
 use super::x86_avx2_blas12::{ordinary_strips, scan_fast_path};
-use super::x86_avx2_direct::{
-    accumulate_8x6_columns, loadu_pd2, loadu_pd4, storeu_pd2, storeu_pd4,
+use super::x86_avx2_direct::{loadu_pd2, loadu_pd4, storeu_pd2, storeu_pd4};
+use super::x86_avx2_small::{
+    LeftPanel, RightPanel, accum_8x_w_2x, gemm_tile_colmajor_avx2, slice_b_cols, step_8x_w,
 };
-use super::x86_avx2_small::{LeftPanel, RightPanel, gemm_tile_colmajor_avx2};
 use crate::products::{END, FIRST, ordinary};
 
 /// With 16-row strips, 12 accumulators leave room for three broadcasts and one A vector.
@@ -90,27 +92,22 @@ pub(super) fn commit_col8_avx2(
     beta: f64,
     first_k: bool,
 ) {
-    let (chunks, _) = col_slice[..MR].as_chunks_mut::<4>();
-    if first_k && beta == 0.0 {
-        storeu_pd4(&mut chunks[0], _mm256_mul_pd(alpha_v, top));
-        storeu_pd4(&mut chunks[1], _mm256_mul_pd(alpha_v, bot));
+    let (ch, _) = col_slice[..MR].as_chunks_mut::<4>();
+    let (r0, r1) = if first_k && beta == 0.0 {
+        (_mm256_mul_pd(alpha_v, top), _mm256_mul_pd(alpha_v, bot))
     } else if first_k && beta != 1.0 {
-        let old0 = loadu_pd4(&chunks[0]);
-        let old1 = loadu_pd4(&chunks[1]);
-        storeu_pd4(
-            &mut chunks[0],
-            _mm256_fmadd_pd(alpha_v, top, _mm256_mul_pd(beta_v, old0)),
-        );
-        storeu_pd4(
-            &mut chunks[1],
-            _mm256_fmadd_pd(alpha_v, bot, _mm256_mul_pd(beta_v, old1)),
-        );
+        (
+            _mm256_fmadd_pd(alpha_v, top, _mm256_mul_pd(beta_v, loadu_pd4(&ch[0]))),
+            _mm256_fmadd_pd(alpha_v, bot, _mm256_mul_pd(beta_v, loadu_pd4(&ch[1]))),
+        )
     } else {
-        let old0 = loadu_pd4(&chunks[0]);
-        let old1 = loadu_pd4(&chunks[1]);
-        storeu_pd4(&mut chunks[0], _mm256_fmadd_pd(alpha_v, top, old0));
-        storeu_pd4(&mut chunks[1], _mm256_fmadd_pd(alpha_v, bot, old1));
-    }
+        (
+            _mm256_fmadd_pd(alpha_v, top, loadu_pd4(&ch[0])),
+            _mm256_fmadd_pd(alpha_v, bot, loadu_pd4(&ch[1])),
+        )
+    };
+    storeu_pd4(&mut ch[0], r0);
+    storeu_pd4(&mut ch[1], r1);
 }
 
 /// Vectorized column-major writeback of `4` contiguous rows into `col_slice[..4]`.
@@ -123,19 +120,15 @@ pub(super) fn commit_col4_avx2(
     beta_v: __m256d,
     beta: f64,
 ) {
-    let (chunks, _) = col_slice[..4].as_chunks_mut::<4>();
-    if beta == 0.0 {
-        storeu_pd4(&mut chunks[0], _mm256_mul_pd(alpha_v, vals));
+    let (ch, _) = col_slice[..4].as_chunks_mut::<4>();
+    let res = if beta == 0.0 {
+        _mm256_mul_pd(alpha_v, vals)
     } else if beta == 1.0 {
-        let old = loadu_pd4(&chunks[0]);
-        storeu_pd4(&mut chunks[0], _mm256_fmadd_pd(alpha_v, vals, old));
+        _mm256_fmadd_pd(alpha_v, vals, loadu_pd4(&ch[0]))
     } else {
-        let old = loadu_pd4(&chunks[0]);
-        storeu_pd4(
-            &mut chunks[0],
-            _mm256_fmadd_pd(alpha_v, vals, _mm256_mul_pd(beta_v, old)),
-        );
-    }
+        _mm256_fmadd_pd(alpha_v, vals, _mm256_mul_pd(beta_v, loadu_pd4(&ch[0])))
+    };
+    storeu_pd4(&mut ch[0], res);
 }
 
 /// Vectorized column-major writeback of `2` contiguous rows into `col_slice[..2]`.
@@ -148,19 +141,15 @@ pub(super) fn commit_col2_avx2(
     beta_v: __m128d,
     beta: f64,
 ) {
-    let (chunks, _) = col_slice[..2].as_chunks_mut::<2>();
-    if beta == 0.0 {
-        storeu_pd2(&mut chunks[0], _mm_mul_pd(alpha_v, vals));
+    let (ch, _) = col_slice[..2].as_chunks_mut::<2>();
+    let res = if beta == 0.0 {
+        _mm_mul_pd(alpha_v, vals)
     } else if beta == 1.0 {
-        let old = loadu_pd2(&chunks[0]);
-        storeu_pd2(&mut chunks[0], _mm_fmadd_pd(alpha_v, vals, old));
+        _mm_fmadd_pd(alpha_v, vals, loadu_pd2(&ch[0]))
     } else {
-        let old = loadu_pd2(&chunks[0]);
-        storeu_pd2(
-            &mut chunks[0],
-            _mm_fmadd_pd(alpha_v, vals, _mm_mul_pd(beta_v, old)),
-        );
-    }
+        _mm_fmadd_pd(alpha_v, vals, _mm_mul_pd(beta_v, loadu_pd2(&ch[0])))
+    };
+    storeu_pd2(&mut ch[0], res);
 }
 
 /// Scalar single-element FMA commit matching `blas3::gemm::commit_entry` bit-for-bit.
@@ -173,6 +162,87 @@ pub(super) fn commit_scalar_entry(slot: &mut f64, val: f64, alpha: f64, beta: f6
         *slot = alpha.mul_add(val, beta * *slot);
     } else {
         *slot = alpha.mul_add(val, *slot);
+    }
+}
+
+/// Commit subrange `s0..s1` (`0 <= s0 < s1 <= 4`) of a 4-lane vector `v` into `dst[..s1 - s0]`
+/// purely from YMM/XMM registers with zero stack stores or store-to-load forwarding stalls.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn commit_half_subrange_avx2(
+    dst: &mut [f64],
+    v: __m256d,
+    (s0, s1): (usize, usize),
+    (alpha_v4, eff_beta_v4): (__m256d, __m256d),
+    (alpha, beta, eff_beta, first_k): (f64, f64, f64, bool),
+) {
+    if s0 == 0 && s1 == 4 {
+        commit_col4_avx2(dst, v, alpha_v4, eff_beta_v4, eff_beta);
+        return;
+    }
+    let (lo2, hi2) = (_mm256_castpd256_pd128(v), _mm256_extractf128_pd::<1>(v));
+    let (av2, bv2) = (_mm_set1_pd(alpha), _mm_set1_pd(eff_beta));
+    let lane = |i: usize| match i {
+        0 => _mm_cvtsd_f64(lo2),
+        1 => _mm_cvtsd_f64(_mm_unpackhi_pd(lo2, lo2)),
+        2 => _mm_cvtsd_f64(hi2),
+        _ => _mm_cvtsd_f64(_mm_unpackhi_pd(hi2, hi2)),
+    };
+    match (s0, s1) {
+        (0, 3) => {
+            commit_col2_avx2(&mut dst[..2], lo2, av2, bv2, eff_beta);
+            commit_scalar_entry(&mut dst[2], lane(2), alpha, beta, first_k);
+        }
+        (1, 4) => {
+            commit_scalar_entry(&mut dst[0], lane(1), alpha, beta, first_k);
+            commit_col2_avx2(&mut dst[1..3], hi2, av2, bv2, eff_beta);
+        }
+        (0, 2) => commit_col2_avx2(dst, lo2, av2, bv2, eff_beta),
+        (2, 4) => commit_col2_avx2(dst, hi2, av2, bv2, eff_beta),
+        (1, 3) => {
+            let mid2 = _mm256_castpd256_pd128(_mm256_permute4x64_pd::<0b00_00_10_01>(v));
+            commit_col2_avx2(dst, mid2, av2, bv2, eff_beta);
+        }
+        (s, _) => commit_scalar_entry(&mut dst[0], lane(s), alpha, beta, first_k),
+    }
+}
+
+/// Vectorized column-major writeback of any active row interval `r0..r1` (`0 <= r0 < r1 <= 8`)
+/// from `(top, bot)` registers into `col_slice[..r1 - r0]` with zero stack spill.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn commit_col_range_avx2(
+    col_slice: &mut [f64],
+    (top, bot): (__m256d, __m256d),
+    (r0, r1): (usize, usize),
+    (alpha_v4, beta_v4, eff_v4): (__m256d, __m256d, __m256d),
+    scalars: (f64, f64, f64, bool),
+) {
+    if r0 == 0 && r1 == MR {
+        commit_col8_avx2(col_slice, top, bot, alpha_v4, beta_v4, scalars.1, scalars.3);
+        return;
+    }
+    let mut off = 0_usize;
+    if r0 < 4 {
+        let t1 = r1.min(4);
+        off = t1 - r0;
+        commit_half_subrange_avx2(
+            &mut col_slice[..off],
+            top,
+            (r0, t1),
+            (alpha_v4, eff_v4),
+            scalars,
+        );
+    }
+    if r1 > 4 {
+        let (b0, b1) = (r0.saturating_sub(4), r1 - 4);
+        commit_half_subrange_avx2(
+            &mut col_slice[off..off + (b1 - b0)],
+            bot,
+            (b0, b1),
+            (alpha_v4, eff_v4),
+            scalars,
+        );
     }
 }
 
@@ -189,144 +259,44 @@ pub(super) fn commit_col_rem_avx2(
     beta: f64,
     first_k: bool,
 ) {
-    let eff_beta = if first_k { beta } else { 1.0 };
-    let (rem_vec, mut off) = if mr_tile >= 4 {
-        commit_col4_avx2(
-            &mut col_slice[..4],
-            top,
-            _mm256_set1_pd(alpha),
-            _mm256_set1_pd(eff_beta),
-            eff_beta,
-        );
-        (bot, 4_usize)
-    } else {
-        (top, 0_usize)
-    };
-    let lo2 = _mm256_castpd256_pd128(rem_vec);
-    if (mr_tile & 2) != 0 {
-        commit_col2_avx2(
-            &mut col_slice[off..off + 2],
-            lo2,
-            _mm_set1_pd(alpha),
-            _mm_set1_pd(eff_beta),
-            eff_beta,
-        );
-        off += 2;
-        if (mr_tile & 1) != 0 {
-            let hi2 = _mm256_extractf128_pd::<1>(rem_vec);
-            commit_scalar_entry(
-                &mut col_slice[off],
-                _mm_cvtsd_f64(hi2),
-                alpha,
-                beta,
-                first_k,
-            );
-        }
-    } else if (mr_tile & 1) != 0 {
-        commit_scalar_entry(
-            &mut col_slice[off],
-            _mm_cvtsd_f64(lo2),
-            alpha,
-            beta,
-            first_k,
-        );
-    }
-}
-
-/// Vectorized row-major writeback of a single `6`-column row `(left4, right2)` into `row_slice`.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal register-level vector epilogue keeps broadcast constants in registers."
-)]
-fn commit_row6_avx2(
-    row_slice: &mut [f64],
-    left4: __m256d,
-    right2: __m128d,
-    alpha_v4: __m256d,
-    beta_v4: __m256d,
-    alpha_v2: __m128d,
-    beta_v2: __m128d,
-    beta: f64,
-    first_k: bool,
-) {
-    let (head, tail) = row_slice[..NR].split_at_mut(4);
-    let (c4, _) = head.as_chunks_mut::<4>();
-    let (c2, _) = tail.as_chunks_mut::<2>();
-    if first_k && beta == 0.0 {
-        storeu_pd4(&mut c4[0], _mm256_mul_pd(alpha_v4, left4));
-        storeu_pd2(&mut c2[0], _mm_mul_pd(alpha_v2, right2));
-    } else if first_k && beta != 1.0 {
-        let old4 = loadu_pd4(&c4[0]);
-        let old2 = loadu_pd2(&c2[0]);
-        storeu_pd4(
-            &mut c4[0],
-            _mm256_fmadd_pd(alpha_v4, left4, _mm256_mul_pd(beta_v4, old4)),
-        );
-        storeu_pd2(
-            &mut c2[0],
-            _mm_fmadd_pd(alpha_v2, right2, _mm_mul_pd(beta_v2, old2)),
-        );
-    } else {
-        let old4 = loadu_pd4(&c4[0]);
-        let old2 = loadu_pd2(&c2[0]);
-        storeu_pd4(&mut c4[0], _mm256_fmadd_pd(alpha_v4, left4, old4));
-        storeu_pd2(&mut c2[0], _mm_fmadd_pd(alpha_v2, right2, old2));
-    }
-}
-
-/// Commit a `(mr_tile x nr_tile)` (`<= 8 x 6`) accumulator tile into `c[i_base.., j_base..]`
-/// with zero `submatrix_mut` overhead on both packed and strided column-major / row-major views.
-/// The slow remainder/row-major/strided fallback is outlined so the hot `8 x 6` col-major path
-/// always inlines without spilling the 12-YMM `Acc8x6` tile to the stack.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal microkernel epilogue avoids extra struct indirection in hot loops."
-)]
-pub(super) fn commit_tile_rect_8x6(
-    c: &mut MatMut<'_, f64>,
-    i_base: usize,
-    j_base: usize,
-    mr_tile: usize,
-    nr_tile: usize,
-    acc: Acc8x6,
-    alpha: f64,
-    beta: f64,
-    first_k: bool,
-) {
-    if mr_tile == MR
-        && nr_tile == NR
-        && let Some(cols6) = c.col_slices_6_mut(i_base, j_base, MR)
-    {
-        let cols_ymm = acc.col_pairs();
-        if first_k && beta == 0.0 && alpha == 1.0 {
-            for (col_s, &(top, bot)) in cols6.into_iter().zip(cols_ymm.iter()) {
-                let (chunks, _) = col_s[..MR].as_chunks_mut::<4>();
-                storeu_pd4(&mut chunks[0], top);
-                storeu_pd4(&mut chunks[1], bot);
-            }
-            return;
-        }
-        let alpha_v4 = _mm256_set1_pd(alpha);
-        let beta_v4 = _mm256_set1_pd(beta);
-        for (col_s, &(top, bot)) in cols6.into_iter().zip(cols_ymm.iter()) {
-            commit_col8_avx2(col_s, top, bot, alpha_v4, beta_v4, beta, first_k);
-        }
-        return;
-    }
-    commit_tile_rect_8x6_slow(
-        c, i_base, j_base, mr_tile, nr_tile, acc, alpha, beta, first_k,
+    let eff = if first_k { beta } else { 1.0 };
+    let vecs = (
+        _mm256_set1_pd(alpha),
+        _mm256_set1_pd(beta),
+        _mm256_set1_pd(eff),
     );
+    commit_col_range_avx2(
+        col_slice,
+        (top, bot),
+        (0, mr_tile),
+        vecs,
+        (alpha, beta, eff, first_k),
+    );
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn commit_pair_scalar_range(
+    c: &mut MatMut<'_, f64>,
+    (i_base, j_col): (usize, usize),
+    (top, bot): (__m256d, __m256d),
+    (r0, r1): (usize, usize),
+    (alpha, beta, first_k): (f64, f64, bool),
+) {
+    let mut vals = [0.0_f64; MR];
+    let (ch, _) = vals.as_chunks_mut::<4>();
+    storeu_pd4(&mut ch[0], top);
+    storeu_pd4(&mut ch[1], bot);
+    for (di, &val) in vals.iter().enumerate().take(r1).skip(r0) {
+        commit_scalar_entry(&mut c[(i_base + di, j_col)], val, alpha, beta, first_k);
+    }
 }
 
 #[inline(never)]
 #[target_feature(enable = "avx2,fma")]
 #[allow(
     clippy::too_many_arguments,
-    reason = "Outlined fallback keeps hot 8x6 col-major epilogue compact and register-resident."
+    reason = "Outlined fallback passes 6 column pairs by reference so 12 YMMs never cross stack ABI."
 )]
 fn commit_tile_rect_8x6_slow(
     c: &mut MatMut<'_, f64>,
@@ -334,52 +304,33 @@ fn commit_tile_rect_8x6_slow(
     j_base: usize,
     mr_tile: usize,
     nr_tile: usize,
-    acc: Acc8x6,
+    cols_ymm: &[(__m256d, __m256d); NR],
     alpha: f64,
     beta: f64,
     first_k: bool,
 ) {
-    if mr_tile == MR {
-        let alpha_v4 = _mm256_set1_pd(alpha);
-        let beta_v4 = _mm256_set1_pd(beta);
-        let cols_ymm = acc.col_pairs();
-        if nr_tile == NR {
-            if let Some(rows8) = c.row_slices_8_mut(i_base, j_base, NR) {
-                let alpha_v2 = _mm_set1_pd(alpha);
-                let beta_v2 = _mm_set1_pd(beta);
-                let top_rows =
-                    transpose_4x6_half([acc.c00, acc.c01, acc.c02, acc.c03, acc.c04, acc.c05]);
-                let bot_rows =
-                    transpose_4x6_half([acc.c10, acc.c11, acc.c12, acc.c13, acc.c14, acc.c15]);
-                for (row_s, &(l4, r2)) in rows8
-                    .into_iter()
-                    .zip(top_rows.iter().chain(bot_rows.iter()))
-                {
-                    commit_row6_avx2(
-                        row_s, l4, r2, alpha_v4, beta_v4, alpha_v2, beta_v2, beta, first_k,
-                    );
-                }
-                return;
-            }
-        } else if c.is_col_major() && c.row_stride() == 1 {
-            let mut all_ok = true;
-            for (dj, &(top, bot)) in cols_ymm.iter().enumerate().take(nr_tile) {
-                if let Some(col_s) = c.col_slice_mut(i_base, j_base + dj, MR) {
-                    commit_col8_avx2(col_s, top, bot, alpha_v4, beta_v4, beta, first_k);
-                } else {
-                    all_ok = false;
-                    break;
-                }
-            }
-            if all_ok {
-                return;
-            }
+    if mr_tile == MR
+        && nr_tile == NR
+        && let Some(rows8) = c.row_slices_8_mut(i_base, j_base, NR)
+    {
+        let eff = if first_k { beta } else { 1.0 };
+        let (av4, ev4, av2, ev2) = (
+            _mm256_set1_pd(alpha),
+            _mm256_set1_pd(eff),
+            _mm_set1_pd(alpha),
+            _mm_set1_pd(eff),
+        );
+        let top_rows = transpose_4x6_half(cols_ymm.map(|p| p.0));
+        let bot_rows = transpose_4x6_half(cols_ymm.map(|p| p.1));
+        for (row_s, &(l4, r2)) in rows8.into_iter().zip(top_rows.iter().chain(&bot_rows)) {
+            let (head, tail) = row_s[..NR].split_at_mut(4);
+            commit_col4_avx2(head, l4, av4, ev4, eff);
+            commit_col2_avx2(tail, r2, av2, ev2, eff);
         }
+        return;
     }
 
-    // Bottom-edge row remainder (`mr_tile < 8`) on unit-stride column-major output.
     if c.is_col_major() && (c.row_stride() == 1 || mr_tile == 1) {
-        let cols_ymm = acc.col_pairs();
         let mut all_ok = true;
         for (dj, &(top, bot)) in cols_ymm.iter().enumerate().take(nr_tile) {
             if let Some(col_s) = c.col_slice_mut(i_base, j_base + dj, mr_tile) {
@@ -394,97 +345,124 @@ fn commit_tile_rect_8x6_slow(
         }
     }
 
-    let cols = acc.to_cols();
-
-    for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
-        for (di, &val) in col_vals.iter().enumerate().take(mr_tile) {
-            commit_scalar_entry(
-                &mut c[(i_base + di, j_base + dj)],
-                val,
-                alpha,
-                beta,
-                first_k,
-            );
-        }
+    for (dj, &pair) in cols_ymm.iter().enumerate().take(nr_tile) {
+        commit_pair_scalar_range(
+            c,
+            (i_base, j_base + dj),
+            pair,
+            (0, mr_tile),
+            (alpha, beta, first_k),
+        );
     }
 }
 
 /// Outlined diagonal-crossing triangular epilogue (`LOWER = true`: `gi >= gj`; `LOWER = false`:
-/// `gi <= gj`) keeping `blis_macro_loop_avx2` free of `[[f64; 8]; 6]` stack allocations while
+/// `gi <= gj`) passing `cols_ymm` by reference (`0` System V stack vector args in caller) while
 /// never reading or writing the unread strict opposite triangle.
 #[inline(never)]
 #[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Outlined diagonal epilogue keeps hot BLIS inner loop register-resident."
-)]
 fn commit_tile_tri_8x6_slow<const LOWER: bool>(
     c: &mut MatMut<'_, f64>,
-    i_base: usize,
-    j_base: usize,
-    row_offset: usize,
-    col_offset: usize,
-    mr_tile: usize,
-    nr_tile: usize,
-    acc: Acc8x6,
-    alpha: f64,
-    beta: f64,
-    first_k: bool,
+    (i_base, j_base, row_offset, col_offset): (usize, usize, usize, usize),
+    (mr_tile, nr_tile): (usize, usize),
+    cols_ymm: &[(__m256d, __m256d); NR],
+    (alpha, beta, first_k): (f64, f64, bool),
 ) {
     let (gi0, gj0) = (row_offset + i_base, col_offset + j_base);
-    let cols_ymm = acc.col_pairs();
-    let col_fast = c.is_col_major() && (c.row_stride() == 1 || mr_tile == 1);
-    let alpha_v = _mm256_set1_pd(alpha);
-    let beta_v = _mm256_set1_pd(beta);
     let eff_beta = if first_k { beta } else { 1.0 };
-    let eff_beta_v = _mm256_set1_pd(eff_beta);
-    let unpack_col = |top: __m256d, bot: __m256d| -> [f64; MR] {
-        let mut buf = [0.0_f64; MR];
-        let (ch, _) = buf.as_chunks_mut::<4>();
-        storeu_pd4(&mut ch[0], top);
-        storeu_pd4(&mut ch[1], bot);
-        buf
-    };
-
-    for (dj, &(top, bot)) in cols_ymm.iter().enumerate().take(nr_tile) {
+    let vecs = (
+        _mm256_set1_pd(alpha),
+        _mm256_set1_pd(beta),
+        _mm256_set1_pd(eff_beta),
+    );
+    let scalars = (alpha, beta, eff_beta, first_k);
+    let active_rows = |dj: usize| -> (usize, usize) {
         let gj = gj0 + dj;
-        let (r0, r1) = if LOWER {
+        if LOWER {
             (gj.saturating_sub(gi0), mr_tile)
         } else if gj < gi0 {
-            continue;
+            (1, 0)
         } else {
             (0, (gj - gi0 + 1).min(mr_tile))
-        };
+        }
+    };
+
+    if nr_tile == NR
+        && let Some(cols6) = c.col_slices_6_mut(i_base, j_base, mr_tile)
+    {
+        for (dj, (col_s, &pair)) in cols6.into_iter().zip(cols_ymm.iter()).enumerate() {
+            let (r0, r1) = active_rows(dj);
+            if r0 < r1 {
+                commit_col_range_avx2(&mut col_s[r0..r1], pair, (r0, r1), vecs, scalars);
+            }
+        }
+        return;
+    }
+
+    let col_fast = c.is_col_major() && (c.row_stride() == 1 || mr_tile == 1);
+    for (dj, &(top, bot)) in cols_ymm.iter().enumerate().take(nr_tile) {
+        let (r0, r1) = active_rows(dj);
         if r0 >= r1 {
             continue;
         }
-        let len = r1 - r0;
-        if col_fast && let Some(col_s) = c.col_slice_mut(i_base + r0, j_base + dj, len) {
-            if r0 == 0 && len == MR {
-                commit_col8_avx2(col_s, top, bot, alpha_v, beta_v, beta, first_k);
-            } else if r0 == 0 {
-                commit_col_rem_avx2(col_s, top, bot, len, alpha, beta, first_k);
-            } else if r0 == 4 && len == 4 {
-                commit_col4_avx2(col_s, bot, alpha_v, eff_beta_v, eff_beta);
-            } else {
-                let col_vals = unpack_col(top, bot);
-                for (slot, &val) in col_s.iter_mut().zip(&col_vals[r0..r1]) {
-                    commit_scalar_entry(slot, val, alpha, beta, first_k);
-                }
-            }
+        if col_fast && let Some(col_s) = c.col_slice_mut(i_base + r0, j_base + dj, r1 - r0) {
+            commit_col_range_avx2(col_s, (top, bot), (r0, r1), vecs, scalars);
             continue;
         }
-        let col_vals = unpack_col(top, bot);
-        for (di, &val) in col_vals.iter().enumerate().take(r1).skip(r0) {
-            commit_scalar_entry(
-                &mut c[(i_base + di, j_base + dj)],
-                val,
-                alpha,
-                beta,
-                first_k,
-            );
-        }
+        commit_pair_scalar_range(
+            c,
+            (i_base, j_base + dj),
+            (top, bot),
+            (r0, r1),
+            (alpha, beta, first_k),
+        );
     }
+}
+
+macro_rules! store_col8_pair {
+    ($col8:expr, $pair:expr, ($alpha:expr, $eff:expr), ($av:expr, $bv:expr)) => {{
+        let ((top, bot), (ch, _)) = ($pair, $col8.as_chunks_mut::<4>());
+        let (r0, r1) = if $eff == 0.0 && $alpha == 1.0 {
+            (top, bot)
+        } else if $eff == 0.0 {
+            (_mm256_mul_pd($av, top), _mm256_mul_pd($av, bot))
+        } else if $eff == 1.0 {
+            (
+                _mm256_fmadd_pd($av, top, loadu_pd4(&ch[0])),
+                _mm256_fmadd_pd($av, bot, loadu_pd4(&ch[1])),
+            )
+        } else {
+            (
+                _mm256_fmadd_pd($av, top, _mm256_mul_pd($bv, loadu_pd4(&ch[0]))),
+                _mm256_fmadd_pd($av, bot, _mm256_mul_pd($bv, loadu_pd4(&ch[1]))),
+            )
+        };
+        storeu_pd4(&mut ch[0], r0);
+        storeu_pd4(&mut ch[1], r1);
+    }};
+}
+
+macro_rules! commit_acc_mode_8x6 {
+    ($MODE:expr, $c:expr, ($i:expr, $j:expr, $r_off:expr, $c_off:expr, $mr:expr, $nr:expr),
+     $acc:expr, ($alpha:expr, $beta:expr, $first_k:expr)) => {{
+        let (c, (i, j, r_off, c_off, mr, nr), (alpha, beta, first_k)) =
+            ($c, ($i, $j, $r_off, $c_off, $mr, $nr), ($alpha, $beta, $first_k));
+        let cols_ymm = $acc.col_pairs();
+        let full_rect = $MODE == TRI_NONE || tile_is_full_rect::<$MODE>(r_off + i, c_off + j, mr, nr);
+        if full_rect && mr == MR && nr == NR && let Some(cols6) = c.col_slices_6_mut(i, j, MR) {
+            let eff = if first_k { beta } else { 1.0 };
+            let (av, bv) = (_mm256_set1_pd(alpha), _mm256_set1_pd(eff));
+            for (col_s, &pair) in cols6.into_iter().zip(&cols_ymm) {
+                store_col8_pair!(col_s[..MR], pair, (alpha, eff), (av, bv));
+            }
+        } else if full_rect {
+            commit_tile_rect_8x6_slow(c, i, j, mr, nr, &cols_ymm, alpha, beta, first_k);
+        } else if $MODE == TRI_LOWER {
+            commit_tile_tri_8x6_slow::<true>(c, (i, j, r_off, c_off), (mr, nr), &cols_ymm, (alpha, beta, first_k));
+        } else {
+            commit_tile_tri_8x6_slow::<false>(c, (i, j, r_off, c_off), (mr, nr), &cols_ymm, (alpha, beta, first_k));
+        }
+    }};
 }
 
 /// Dispatch microkernel epilogue across rectangular (`TRI_NONE`), lower (`TRI_LOWER`), and
@@ -508,23 +486,20 @@ pub(super) fn commit_tile_mode_8x6<const MODE: u8>(
     beta: f64,
     first_k: bool,
 ) {
-    if MODE == TRI_NONE || tile_is_full_rect::<MODE>(r_off + i, c_off + j, mr, nr) {
-        commit_tile_rect_8x6(c, i, j, mr, nr, acc, alpha, beta, first_k);
-    } else if MODE == TRI_LOWER {
-        commit_tile_tri_8x6_slow::<true>(c, i, j, r_off, c_off, mr, nr, acc, alpha, beta, first_k);
-    } else {
-        commit_tile_tri_8x6_slow::<false>(c, i, j, r_off, c_off, mr, nr, acc, alpha, beta, first_k);
-    }
+    commit_acc_mode_8x6!(
+        MODE,
+        c,
+        (i, j, r_off, c_off, mr, nr),
+        acc,
+        (alpha, beta, first_k)
+    );
 }
 
-/// Shift biased exponents `[767, 1279)` onto `[0, 512)` and accumulate OR flags.
-/// If bits 9 and 10 of every lane stay zero, every lane is guaranteed finite and
-/// strictly inside `[FIRST, END)` with zero false positives.
+/// Shift biased exponents `[767, 1279)` onto `[0, 512)` and accumulate OR flags (2 integer SIMD ops).
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 fn accum_ordinary(flag: __m256i, v: __m256d) -> __m256i {
-    let bits = _mm256_castpd_si256(v);
-    let shifted = _mm256_add_epi64(bits, _mm256_set1_epi64x(-(767 << 52)));
+    let shifted = _mm256_add_epi64(_mm256_castpd_si256(v), _mm256_set1_epi64x(-(767 << 52)));
     _mm256_or_si256(flag, shifted)
 }
 
@@ -575,62 +550,46 @@ pub(super) fn pack_a_panel_avx2<const CHECK: bool>(
     kc: usize,
     dst: &mut [f64],
 ) -> bool {
-    let total = packed_a_elems(mc, kc);
-    let step = MR * kc;
-    let mut flag0 = _mm256_setzero_si256();
-    let mut flag1 = _mm256_setzero_si256();
-    let mut scalar_ok = true;
+    let (total, step, full_strips) = (packed_a_elems(mc, kc), MR * kc, mc / MR);
+    let (mut flag0, mut flag1, mut scalar_ok) =
+        (_mm256_setzero_si256(), _mm256_setzero_si256(), true);
+    let mut handled_rem = false;
 
     if let Some((data, lda)) = a.try_strided_col_major() {
-        let mut ir = 0_usize;
-        let mut off = 0_usize;
-        while ir + MR <= mc {
-            let row = r0 + ir;
-            let strip = &mut dst[off..off + step];
-            for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
-                let col_off = (k0 + p) * lda + row;
-                let (src, _) = data[col_off..col_off + MR].as_chunks::<4>();
-                let (out, _) = chunk.as_chunks_mut::<4>();
-                let v0 = loadu_pd4(&src[0]);
-                let v1 = loadu_pd4(&src[1]);
-                if CHECK {
-                    flag0 = accum_ordinary(flag0, v0);
-                    flag1 = accum_ordinary(flag1, v1);
-                }
-                storeu_pd4(&mut out[0], v0);
-                storeu_pd4(&mut out[1], v1);
-            }
-            ir += MR;
-            off += step;
-        }
-        if ir < mc {
-            let mr_rem = mc - ir;
-            let row = r0 + ir;
-            let strip = &mut dst[off..off + step];
-            for (p, chunk) in strip.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
-                let col_off = (k0 + p) * lda + row;
-                let src = &data[col_off..col_off + mr_rem];
-                chunk[..mr_rem].copy_from_slice(src);
-                chunk[mr_rem..].fill(0.0);
-                if CHECK {
-                    for &v in src {
-                        scalar_ok &= ordinary(v);
+        let p_band = if lda.saturating_mul(kc) > 32_768 {
+            32
+        } else {
+            kc.max(1)
+        };
+        for p_head in (0..kc).step_by(p_band) {
+            let p_end = (p_head + p_band).min(kc);
+            for s in 0..full_strips {
+                let row = r0 + s * MR;
+                let chunks = dst[s * step..(s + 1) * step].as_chunks_mut::<MR>().0;
+                for (off_p, chunk) in chunks[p_head..p_end].iter_mut().enumerate() {
+                    let col_off = (k0 + p_head + off_p) * lda + row;
+                    let (src, _) = data[col_off..col_off + MR].as_chunks::<4>();
+                    let (out, _) = chunk.as_chunks_mut::<4>();
+                    let (v0, v1) = (loadu_pd4(&src[0]), loadu_pd4(&src[1]));
+                    if CHECK {
+                        flag0 = accum_ordinary(flag0, v0);
+                        flag1 = accum_ordinary(flag1, v1);
                     }
+                    storeu_pd4(&mut out[0], v0);
+                    storeu_pd4(&mut out[1], v1);
                 }
             }
         }
     } else if let Some((data, lda)) = a.try_strided_row_major() {
-        let mut ir = 0_usize;
-        let mut off = 0_usize;
-        while ir + MR <= mc {
+        let kc4 = kc / 4 * 4;
+        for s_idx in 0..full_strips {
+            let (ir, off) = (s_idx * MR, s_idx * step);
             let base = (r0 + ir) * lda + k0;
             let s: [&[f64]; MR] = std::array::from_fn(|d| &data[base + d * lda..][..kc]);
+            let sc: [&[[f64; 4]]; MR] = std::array::from_fn(|d| s[d].as_chunks::<4>().0);
             let chunks = dst[off..off + step].as_chunks_mut::<MR>().0;
-            let kc4 = kc / 4 * 4;
-            let mut p = 0_usize;
-            while p < kc4 {
-                let v: [__m256d; MR] =
-                    std::array::from_fn(|d| loadu_pd4(&s[d][p..p + 4].as_chunks::<4>().0[0]));
+            for (blk, out4) in chunks[..kc4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let v: [__m256d; MR] = std::array::from_fn(|d| loadu_pd4(&sc[d][blk]));
                 if CHECK {
                     for q in 0..4 {
                         flag0 = accum_ordinary(flag0, v[2 * q]);
@@ -639,51 +598,36 @@ pub(super) fn pack_a_panel_avx2<const CHECK: bool>(
                 }
                 let top = transpose4([v[0], v[1], v[2], v[3]]);
                 let bot = transpose4([v[4], v[5], v[6], v[7]]);
-                for q in 0..4 {
-                    let (out, _) = chunks[p + q].as_chunks_mut::<4>();
+                for (q, col_dst) in out4.iter_mut().enumerate() {
+                    let (out, _) = col_dst.as_chunks_mut::<4>();
                     storeu_pd4(&mut out[0], top[q]);
                     storeu_pd4(&mut out[1], bot[q]);
                 }
-                p += 4;
             }
-            for p in kc4..kc {
+            for (p, chunk) in chunks.iter_mut().enumerate().take(kc).skip(kc4) {
                 let vals: [f64; MR] = std::array::from_fn(|d| s[d][p]);
-                chunks[p] = vals;
+                *chunk = vals;
                 if CHECK {
-                    for v in vals {
-                        scalar_ok &= ordinary(v);
-                    }
-                }
-            }
-            ir += MR;
-            off += step;
-        }
-        if ir < mc {
-            let mr_rem = mc - ir;
-            let strip = &mut dst[off..off + step];
-            strip.fill(0.0);
-            let chunks = strip.as_chunks_mut::<MR>().0;
-            for d in 0..mr_rem {
-                let row_s = &data[(r0 + ir + d) * lda + k0..(r0 + ir + d) * lda + k0 + kc];
-                for (chunk, &val) in chunks.iter_mut().zip(row_s.iter()) {
-                    chunk[d] = val;
-                    if CHECK {
-                        scalar_ok &= ordinary(val);
-                    }
+                    scalar_ok &= vals.iter().all(|&v| ordinary(v));
                 }
             }
         }
     } else {
+        handled_rem = true;
         super::packing::pack_a_panel(a, r0, mc, k0, kc, dst);
         if CHECK {
-            scalar_ok &= (0..mc).all(|i| (0..kc).all(|p| ordinary(a[(r0 + i, k0 + p)])));
+            scalar_ok &= full_range_check_avx2(&dst[..total]);
         }
     }
-
-    if !CHECK {
-        return true;
+    let ir = full_strips * MR;
+    if !handled_rem && ir < mc {
+        let rem_dst = &mut dst[full_strips * step..total];
+        super::packing::pack_a_micro_8(a, r0 + ir, mc - ir, k0, kc, rem_dst);
+        if CHECK {
+            scalar_ok &= full_range_check_avx2(rem_dst);
+        }
     }
-    scalar_ok && check_flag_or_packed(_mm256_or_si256(flag0, flag1), &dst[..total])
+    !CHECK || (scalar_ok && check_flag_or_packed(_mm256_or_si256(flag0, flag1), &dst[..total]))
 }
 
 /// AVX2-vectorized `B` panel packing (`NR = 6` strips) with optional fused ordinary-range check.
@@ -699,24 +643,21 @@ pub(super) fn pack_b_panel_avx2<const CHECK: bool>(
     nc: usize,
     dst: &mut [f64],
 ) -> bool {
-    let total = packed_b_elems(nc, kc);
-    let step = NR * kc;
-    let mut flag0 = _mm256_setzero_si256();
-    let mut flag1 = _mm256_setzero_si256();
-    let mut scalar_ok = true;
+    let (total, step, full_strips) = (packed_b_elems(nc, kc), NR * kc, nc / NR);
+    let (mut flag0, mut flag1, mut scalar_ok) =
+        (_mm256_setzero_si256(), _mm256_setzero_si256(), true);
+    let mut handled_rem = false;
 
     if let Some((data, ldb)) = b.try_strided_col_major() {
-        let mut jr = 0_usize;
-        let mut off = 0_usize;
-        while jr + NR <= nc {
+        let kc4 = kc / 4 * 4;
+        for s_idx in 0..full_strips {
+            let (jr, off) = (s_idx * NR, s_idx * step);
             let base = (c0 + jr) * ldb + k0;
             let s: [&[f64]; NR] = std::array::from_fn(|d| &data[base + d * ldb..][..kc]);
+            let sc: [&[[f64; 4]]; NR] = std::array::from_fn(|d| s[d].as_chunks::<4>().0);
             let chunks = dst[off..off + step].as_chunks_mut::<NR>().0;
-            let kc4 = kc / 4 * 4;
-            let mut p = 0_usize;
-            while p < kc4 {
-                let v: [__m256d; NR] =
-                    std::array::from_fn(|d| loadu_pd4(&s[d][p..p + 4].as_chunks::<4>().0[0]));
+            for (blk, out4) in chunks[..kc4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let v: [__m256d; NR] = std::array::from_fn(|d| loadu_pd4(&sc[d][blk]));
                 if CHECK {
                     for q in 0..3 {
                         flag0 = accum_ordinary(flag0, v[2 * q]);
@@ -724,89 +665,62 @@ pub(super) fn pack_b_panel_avx2<const CHECK: bool>(
                     }
                 }
                 let rows = transpose_4x6_half(v);
-                for (q, &(r4, r2)) in rows.iter().enumerate() {
-                    let (head, tail) = chunks[p + q].split_at_mut(4);
+                for (col_dst, &(r4, r2)) in out4.iter_mut().zip(rows.iter()) {
+                    let (head, tail) = col_dst.split_at_mut(4);
                     storeu_pd4(&mut head.as_chunks_mut::<4>().0[0], r4);
                     storeu_pd2(&mut tail.as_chunks_mut::<2>().0[0], r2);
                 }
-                p += 4;
             }
-            for p in kc4..kc {
+            for (p, chunk) in chunks.iter_mut().enumerate().take(kc).skip(kc4) {
                 let vals: [f64; NR] = std::array::from_fn(|d| s[d][p]);
-                chunks[p] = vals;
+                *chunk = vals;
                 if CHECK {
-                    for v in vals {
-                        scalar_ok &= ordinary(v);
-                    }
-                }
-            }
-            jr += NR;
-            off += step;
-        }
-        if jr < nc {
-            let nr_rem = nc - jr;
-            let strip = &mut dst[off..off + step];
-            strip.fill(0.0);
-            let chunks = strip.as_chunks_mut::<NR>().0;
-            for d in 0..nr_rem {
-                let col_s = &data[(c0 + jr + d) * ldb + k0..(c0 + jr + d) * ldb + k0 + kc];
-                for (chunk, &val) in chunks.iter_mut().zip(col_s.iter()) {
-                    chunk[d] = val;
-                    if CHECK {
-                        scalar_ok &= ordinary(val);
-                    }
+                    scalar_ok &= vals.iter().all(|&v| ordinary(v));
                 }
             }
         }
     } else if let Some((data, ldb)) = b.try_strided_row_major() {
-        let mut jr = 0_usize;
-        let mut off = 0_usize;
-        while jr + NR <= nc {
-            let col = c0 + jr;
-            let strip = &mut dst[off..off + step];
-            for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
-                let row_off = (k0 + p) * ldb + col;
-                let src = &data[row_off..row_off + NR];
-                let v4 = loadu_pd4(&src[..4].as_chunks::<4>().0[0]);
-                let v2 = loadu_pd2(&src[4..6].as_chunks::<2>().0[0]);
-                if CHECK {
-                    flag0 = accum_ordinary(flag0, v4);
-                    scalar_ok &= ordinary(src[4]) & ordinary(src[5]);
-                }
-                let (head, tail) = chunk.split_at_mut(4);
-                storeu_pd4(&mut head.as_chunks_mut::<4>().0[0], v4);
-                storeu_pd2(&mut tail.as_chunks_mut::<2>().0[0], v2);
-            }
-            jr += NR;
-            off += step;
-        }
-        if jr < nc {
-            let nr_rem = nc - jr;
-            let col = c0 + jr;
-            let strip = &mut dst[off..off + step];
-            for (p, chunk) in strip.as_chunks_mut::<NR>().0.iter_mut().enumerate() {
-                let row_off = (k0 + p) * ldb + col;
-                let src = &data[row_off..row_off + nr_rem];
-                chunk[..nr_rem].copy_from_slice(src);
-                chunk[nr_rem..].fill(0.0);
-                if CHECK {
-                    for &v in src {
-                        scalar_ok &= ordinary(v);
+        let p_band = if ldb.saturating_mul(kc) > 32_768 {
+            32
+        } else {
+            kc.max(1)
+        };
+        for p_head in (0..kc).step_by(p_band) {
+            let p_end = (p_head + p_band).min(kc);
+            for s in 0..full_strips {
+                let col = c0 + s * NR;
+                let chunks = dst[s * step..(s + 1) * step].as_chunks_mut::<NR>().0;
+                for (off_p, chunk) in chunks[p_head..p_end].iter_mut().enumerate() {
+                    let row_off = (k0 + p_head + off_p) * ldb + col;
+                    let src = &data[row_off..row_off + NR];
+                    let v4 = loadu_pd4(&src[..4].as_chunks::<4>().0[0]);
+                    let v2 = loadu_pd2(&src[4..6].as_chunks::<2>().0[0]);
+                    if CHECK {
+                        flag0 = accum_ordinary(flag0, v4);
+                        scalar_ok &= ordinary(src[4]) & ordinary(src[5]);
                     }
+                    let (head, tail) = chunk.split_at_mut(4);
+                    storeu_pd4(&mut head.as_chunks_mut::<4>().0[0], v4);
+                    storeu_pd2(&mut tail.as_chunks_mut::<2>().0[0], v2);
                 }
             }
         }
     } else {
+        handled_rem = true;
         super::packing::pack_b_panel(b, k0, kc, c0, nc, dst);
         if CHECK {
-            scalar_ok &= (0..nc).all(|j| (0..kc).all(|p| ordinary(b[(k0 + p, c0 + j)])));
+            scalar_ok &= full_range_check_avx2(&dst[..total]);
         }
     }
-
-    if !CHECK {
-        return true;
+    let jr = full_strips * NR;
+    if !handled_rem && jr < nc {
+        let rem_dst = &mut dst[full_strips * step..total];
+        super::packing::pack_b_micro_6(b, k0, kc, c0 + jr, nc - jr, rem_dst);
+        if CHECK {
+            scalar_ok &= full_range_check_avx2(rem_dst);
+        }
     }
-    scalar_ok && check_flag_or_packed(_mm256_or_si256(flag0, flag1), &dst[..total])
+    !CHECK || (scalar_ok && check_flag_or_packed(_mm256_or_si256(flag0, flag1), &dst[..total]))
 }
 
 /// Sequential AVX2 16-row strip packing matching `packing::pack_overwrite_strips`, fused with
@@ -855,6 +769,45 @@ pub(super) fn pack_overwrite_strips_checked_avx2(
     check_flag_or_packed(_mm256_or_si256(flag0, flag1), packed)
 }
 
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn strided_ordinary_avx2(data: &[f64], stride: usize, len: usize, count: usize) -> bool {
+    let mut flag = _mm256_setzero_si256();
+    for k in 0..count {
+        let s = &data[k * stride..k * stride + len];
+        let (vecs, tail) = s.as_chunks::<4>();
+        for v in vecs {
+            flag = accum_ordinary(flag, loadu_pd4(v));
+        }
+        if !tail.iter().all(|&x| ordinary(x)) {
+            return false;
+        }
+    }
+    _mm256_testz_si256(flag, _mm256_set1_epi64x(0x600 << 52)) != 0
+        || (0..count).all(|k| full_range_check_avx2(&data[k * stride..k * stride + len]))
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn is_ordinary_mat_avx2(a: MatRef<'_, f64>) -> bool {
+    if a.is_empty() {
+        return true;
+    }
+    if let Some(flat) = a
+        .try_as_col_major_slice()
+        .or_else(|| a.try_as_row_major_slice())
+    {
+        return ordinary_strips([flat]);
+    }
+    if let Some((d, st)) = a.try_strided_col_major() {
+        return strided_ordinary_avx2(d, st, a.nrows(), a.ncols());
+    }
+    if let Some((d, st)) = a.try_strided_row_major() {
+        return strided_ordinary_avx2(d, st, a.ncols(), a.nrows());
+    }
+    is_ordinary_mat_fast(a)
+}
+
 /// Fast ordinary-range check for a matrix view, running AVX2 directly on unit-strided views of
 /// all sizes (including `< 64` remainder panels).
 #[inline]
@@ -895,7 +848,7 @@ pub(super) fn gemm_tall_l1_b_avx2<const CHECK: bool>(
         if !pack_b_panel_avx2::<true>(b, 0, k, col_off, n, pb_buf) {
             return false;
         }
-        if !is_ordinary_mat_fast(a) || (beta != 0.0 && !is_ordinary_mat_fast(c.as_ref())) {
+        if !is_ordinary_mat_avx2(a) || (beta != 0.0 && !is_ordinary_mat_avx2(c.as_ref())) {
             return false;
         }
     } else {
@@ -909,91 +862,45 @@ pub(super) fn gemm_tall_l1_b_avx2<const CHECK: bool>(
 
     for ir in (0..m).step_by(MR) {
         let mr_tile = (m - ir).min(MR);
-        if aligned_a {
+        let jr_tail = if aligned_a {
             let a_row_chunks = &a_chunks[(row_off + ir) / MR..];
             for jr in (0..full_jr).step_by(NR) {
                 let pb = pb_buf[jr * k..jr * k + NR * k].as_chunks::<NR>().0;
-                let acc =
-                    super::x86_avx2_small::accum_8x_w_packed_b::<6>(a_row_chunks, a_step, pb, k);
-                commit_tile_rect_8x6(c, ir, jr, MR, NR, acc, alpha, beta, true);
+                let tc = ([ir, jr, 0, 0, MR, NR], (alpha, beta, true));
+                commit_plan_packed_b_strided::<TRI_NONE>(c, tc, k, a_row_chunks, a_step, pb);
             }
-            if full_jr < n {
-                let pb = &pb_buf[full_jr * k..full_jr * k + NR * k];
-                gemm_tile_colmajor_avx2(
-                    c,
-                    ir,
-                    full_jr,
-                    MR,
-                    n - full_jr,
-                    k,
-                    LeftPanel::ColMajor {
-                        data: a_data,
-                        lda,
-                        row0: row_off + ir,
-                        col0: 0,
-                    },
-                    RightPanel::Packed(pb),
-                    alpha,
-                    beta,
-                    true,
-                );
-            }
+            full_jr
         } else {
-            let lp = LeftPanel::ColMajor {
-                data: a_data,
-                lda,
-                row0: row_off + ir,
-                col0: 0,
-            };
-            for jr in (0..n).step_by(NR) {
-                let nr_tile = (n - jr).min(NR);
-                let pb = &pb_buf[jr * k..jr * k + NR * k];
-                gemm_tile_colmajor_avx2(
-                    c,
-                    ir,
-                    jr,
-                    mr_tile,
-                    nr_tile,
-                    k,
-                    lp,
-                    RightPanel::Packed(pb),
-                    alpha,
-                    beta,
-                    true,
-                );
-            }
+            0
+        };
+        let lp = LeftPanel::ColMajor {
+            data: a_data,
+            lda,
+            row0: row_off + ir,
+            col0: 0,
+        };
+        for jr in (jr_tail..n).step_by(NR) {
+            let pb = RightPanel::Packed(&pb_buf[jr * k..jr * k + NR * k]);
+            gemm_tile_colmajor_avx2(
+                c,
+                ir,
+                jr,
+                mr_tile,
+                (n - jr).min(NR),
+                k,
+                lp,
+                pb,
+                alpha,
+                beta,
+                true,
+            );
         }
     }
     true
 }
 
-/// Compute effective `(max_mc, max_nc)` panel caps fitting strictly within `scratch.len()`
-/// (guaranteeing transposed row-major `C` calls never exceed caller `WorkspaceFrame` budgets).
 #[inline]
-pub(super) fn effective_panel_caps(
-    m: usize,
-    n: usize,
-    max_kc: usize,
-    scratch_len: usize,
-    plan: DirectPlan<'_>,
-) -> (usize, usize) {
-    let (mc_cap, nc_cap) = cache_blocking();
-    let max_mc = if plan.left.is_none() {
-        m.min(mc_cap)
-    } else {
-        0
-    };
-    if plan.right.is_some() {
-        return (max_mc, n.min(nc_cap));
-    }
-    let avail_strips = scratch_len / max_kc.max(1);
-    let b_strips_cap = avail_strips.saturating_sub(round_up_mr(max_mc)) / NR * NR;
-    let eff_nc_cap = nc_cap.min(b_strips_cap.max(NR));
-    (max_mc, n.min(eff_nc_cap))
-}
-
-#[inline]
-fn is_ordinary_c_mode<const MODE: u8>(c: MatRef<'_, f64>) -> bool {
+pub(super) fn is_ordinary_c_mode<const MODE: u8>(c: MatRef<'_, f64>) -> bool {
     match MODE {
         TRI_LOWER => {
             if scan_fast_path::<true>(c, true) {
@@ -1076,17 +983,13 @@ pub(super) fn gemm_slab_packed_checked_avx2<const MODE: u8>(
                 return false;
             }
             if (nc0 < n
-                && !b
-                    .submatrix(0, nc0, kc0, n - nc0)
-                    .is_ok_and(is_ordinary_mat_fast))
+                && !matches!(b.submatrix(0, nc0, kc0, n - nc0), Ok(s) if is_ordinary_mat_avx2(s)))
                 || (kc0 < k
-                    && !b
-                        .submatrix(kc0, 0, k - kc0, n)
-                        .is_ok_and(is_ordinary_mat_fast))
+                    && !matches!(b.submatrix(kc0, 0, k - kc0, n), Ok(s) if is_ordinary_mat_avx2(s)))
             {
                 return false;
             }
-        } else if !is_ordinary_mat_fast(b) {
+        } else if !is_ordinary_mat_avx2(b) {
             return false;
         }
 
@@ -1096,22 +999,24 @@ pub(super) fn gemm_slab_packed_checked_avx2<const MODE: u8>(
                 return false;
             }
             if (mc0 < m
-                && !a
-                    .submatrix(mc0, 0, m - mc0, kc0)
-                    .is_ok_and(is_ordinary_mat_fast))
+                && !matches!(a.submatrix(mc0, 0, m - mc0, kc0), Ok(s) if is_ordinary_mat_avx2(s)))
                 || (kc0 < k
-                    && !a
-                        .submatrix(0, kc0, m, k - kc0)
-                        .is_ok_and(is_ordinary_mat_fast))
+                    && !matches!(a.submatrix(0, kc0, m, k - kc0), Ok(s) if is_ordinary_mat_avx2(s)))
             {
                 return false;
             }
-        } else if !is_ordinary_mat_fast(a) {
+        } else if !is_ordinary_mat_avx2(a) {
             return false;
         }
     }
 
-    if beta != 0.0 && !is_ordinary_c_mode::<MODE>(c.as_ref()) {
+    if beta != 0.0
+        && !(if MODE == TRI_NONE {
+            is_ordinary_mat_avx2(c.as_ref())
+        } else {
+            is_ordinary_c_mode::<MODE>(c.as_ref())
+        })
+    {
         return false;
     }
 
@@ -1121,7 +1026,7 @@ pub(super) fn gemm_slab_packed_checked_avx2<const MODE: u8>(
     true
 }
 
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn accum_4x6_half<const BOT: bool>(
     a_rows: &[[f64; MR]],
@@ -1129,82 +1034,278 @@ fn accum_4x6_half<const BOT: bool>(
     cols: Option<[&[f64]; NR]>,
     pb: &[[f64; NR]],
     kc: usize,
-) -> Acc8x6 {
+) -> [__m256d; NR] {
     let z = _mm256_setzero_pd();
-    let mut c = [z; NR];
+    let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5) = (z, z, z, z, z, z);
     let h = usize::from(BOT);
-    if let Some(b_cols) = cols {
-        for p in 0..kc {
-            let a4 = loadu_pd4(&a_rows[p * a_step].as_chunks::<4>().0[h]);
-            for j in 0..NR {
-                c[j] = _mm256_fmadd_pd(a4, _mm256_set1_pd(b_cols[j][p]), c[j]);
+    if kc == 0 {
+        return [c0, c1, c2, c3, c4, c5];
+    }
+    macro_rules! step4 {
+        ($ac:expr, [$b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr, $b5:expr]) => {{
+            let av = loadu_pd4(&$ac.as_chunks::<4>().0[h]);
+            let (mut e, mut o) = (_mm256_set1_pd($b0), _mm256_set1_pd($b1));
+            c0 = _mm256_fmadd_pd(av, e, c0);
+            e = _mm256_set1_pd($b2);
+            c1 = _mm256_fmadd_pd(av, o, c1);
+            o = _mm256_set1_pd($b3);
+            c2 = _mm256_fmadd_pd(av, e, c2);
+            e = _mm256_set1_pd($b4);
+            c3 = _mm256_fmadd_pd(av, o, c3);
+            o = _mm256_set1_pd($b5);
+            c4 = _mm256_fmadd_pd(av, e, c4);
+            c5 = _mm256_fmadd_pd(av, o, c5);
+        }};
+    }
+    let mut ac = a_rows.chunks(a_step.max(1));
+    if let Some(bc) = cols {
+        let [b0, b1, b2, b3, b4, b5] = bc.map(|s| &s[..kc]);
+        for (((((&x0, &x1), &x2), &x3), &x4), &x5) in
+            b0.iter().zip(b1).zip(b2).zip(b3).zip(b4).zip(b5)
+        {
+            if let Some(c) = ac.next() {
+                step4!(c[0], [x0, x1, x2, x3, x4, x5]);
             }
         }
     } else {
-        for (p, br) in pb.iter().take(kc).enumerate() {
-            let a4 = loadu_pd4(&a_rows[p * a_step].as_chunks::<4>().0[h]);
-            for j in 0..NR {
-                c[j] = _mm256_fmadd_pd(a4, _mm256_set1_pd(br[j]), c[j]);
+        for br in &pb[..kc] {
+            if let Some(c) = ac.next() {
+                step4!(c[0], [br[0], br[1], br[2], br[3], br[4], br[5]]);
             }
         }
     }
-    Acc8x6::from_half::<BOT>(c)
+    [c0, c1, c2, c3, c4, c5]
 }
 
-#[inline]
+type TileOutCtx = ([usize; 6], (f64, f64, bool));
+
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn commit_plan_half_4x6<const MODE: u8, const BOT: bool>(
+    c: &mut MatMut<'_, f64>,
+    tc: TileOutCtx,
+    kc: usize,
+    rs: (&[[f64; MR]], usize),
+    cols: Option<[&[f64]; NR]>,
+    pb: &[[f64; NR]],
+) {
+    let half = accum_4x6_half::<BOT>(rs.0, rs.1, cols, pb, kc);
+    let ([i, j, r_off, c_off, mr, nr], (alpha, beta, first_k)) = tc;
+    if MODE != TRI_NONE
+        && nr == NR
+        && let Some(cols6) = c.col_slices_6_mut(i, j, mr)
+    {
+        let (gi0, gj0, eff) = (r_off + i, c_off + j, if first_k { beta } else { 1.0 });
+        let v2 = (_mm256_set1_pd(alpha), _mm256_set1_pd(eff));
+        let sc = (alpha, beta, eff, first_k);
+        for (dj, (col_s, &hv)) in cols6.into_iter().zip(&half).enumerate() {
+            let gj = gj0 + dj;
+            let (r0, r1) = if MODE == TRI_LOWER {
+                (gj.saturating_sub(gi0), mr)
+            } else if gj < gi0 {
+                (1, 0)
+            } else {
+                (0, (gj - gi0 + 1).min(mr))
+            };
+            let (s0, s1) = if BOT {
+                (r0.saturating_sub(4), r1.saturating_sub(4))
+            } else {
+                (r0.min(4), r1.min(4))
+            };
+            if s0 < s1 {
+                let base = if BOT { 4 + s0 } else { s0 };
+                commit_half_subrange_avx2(&mut col_s[base..base + (s1 - s0)], hv, (s0, s1), v2, sc);
+            }
+        }
+        return;
+    }
+    let acc = Acc8x6::from_half::<BOT>(half);
+    commit_acc_mode_8x6!(
+        MODE,
+        c,
+        (i, j, r_off, c_off, mr, nr),
+        acc,
+        (alpha, beta, first_k)
+    );
+}
+
+macro_rules! def_commit_plan {
+    ($fn_name:ident ( $kc:ident : usize $(, $arg:ident : $ty:ty)* ) => $acc:expr) => {
+        #[inline(never)]
+        #[target_feature(enable = "avx2,fma")]
+        fn $fn_name<const MODE: u8>(
+            c: &mut MatMut<'_, f64>, tc: TileOutCtx, $kc: usize $(, $arg : $ty)*
+        ) {
+            let acc = if $kc == 0 { Acc8x6::zero() } else { $acc };
+            let ([i, j, r_off, c_off, mr, nr], (alpha, beta, first_k)) = tc;
+            commit_acc_mode_8x6!(MODE, c, (i, j, r_off, c_off, mr, nr), acc, (alpha, beta, first_k));
+        }
+    };
+}
+
+def_commit_plan!(commit_plan_col_b_step1(kc: usize, a: &[[f64; MR]], cols: [&[f64]; NR]) =>
+    accum_8x_w_2x!(step1_cols 6, &a[..kc], slice_b_cols::<6>(cols, kc)));
+def_commit_plan!(commit_plan_col_b_strided(kc: usize, a: &[[f64; MR]], step: usize, cols: [&[f64]; NR]) =>
+    accum_8x_w_2x!(strided_cols 6, a, step, slice_b_cols::<6>(cols, kc)));
+def_commit_plan!(commit_plan_packed_b_strided(kc: usize, a: &[[f64; MR]], step: usize, pb: &[[f64; NR]]) =>
+    accum_8x_w_2x!(strided_rows 6, a, step, &pb[..kc]));
+def_commit_plan!(commit_plan_packed_ab(kc: usize, pa: &[f64], pb: &[f64]) =>
+    accum_8x_w_2x!(step1_rows 6, &pa.as_chunks::<MR>().0[..kc], &pb.as_chunks::<NR>().0[..kc]));
+
+macro_rules! def_strip_plan {
+    ($fn_name:ident ( $tiles:ident, $kc:ident : usize $(, $arg:ident : $ty:ty)* ) => $prep:stmt => |$t:ident| $acc:expr) => {
+        #[inline(never)]
+        #[target_feature(enable = "avx2,fma")]
+        fn $fn_name(
+            cols6: [&mut [f64]; NR], $tiles: usize, (alpha, eff): (f64, f64), $kc: usize $(, $arg : $ty)*
+        ) {
+            let mut out = cols6.map(|s| &mut s.as_chunks_mut::<MR>().0[..$tiles]);
+            $prep
+            for $t in 0..$tiles {
+                let pairs = (if $kc == 0 { Acc8x6::zero() } else { $acc }).col_pairs();
+                let (av, bv) = (_mm256_set1_pd(alpha), _mm256_set1_pd(eff));
+                for (c_col, &pair) in out.iter_mut().zip(&pairs) {
+                    store_col8_pair!(c_col[$t], pair, (alpha, eff), (av, bv));
+                }
+            }
+        }
+    };
+}
+
+def_strip_plan!(strip_col_b_step1(tiles, kc: usize, pa: &[[f64; MR]], cols: [&[f64]; NR]) =>
+    let (pa, cols) = (&pa[..tiles * kc], slice_b_cols::<6>(cols, kc)) => |t|
+    accum_8x_w_2x!(step1_cols 6, &pa[t * kc..(t + 1) * kc], cols));
+def_strip_plan!(strip_col_b_strided(tiles, kc: usize, a: &[[f64; MR]], step: usize, cols: [&[f64]; NR]) =>
+    let cols = slice_b_cols::<6>(cols, kc) => |t|
+    accum_8x_w_2x!(strided_cols 6, &a[t..], step, cols));
+def_strip_plan!(strip_packed_b_strided(tiles, kc: usize, a: &[[f64; MR]], step: usize, pb: &[[f64; NR]]) =>
+    let pb = &pb[..kc] => |t|
+    accum_8x_w_2x!(strided_rows 6, &a[t..], step, pb));
+def_strip_plan!(strip_packed_ab(tiles, kc: usize, pa: &[[f64; MR]], pb: &[[f64; NR]]) =>
+    let (pa, pb) = (&pa[..tiles * kc], &pb[..kc]) => |t|
+    accum_8x_w_2x!(step1_rows 6, &pa[t * kc..(t + 1) * kc], pb));
+
+#[inline(never)]
 #[target_feature(enable = "avx2,fma")]
 #[allow(
     clippy::too_many_arguments,
-    reason = "Internal tile accumulator keeps plan descriptors and slice bounds in registers."
+    reason = "Outlined inner ir-strip driver isolates GPR pressure from outer 4 BLIS loops."
 )]
-fn accum_plan_tile_8x6<const MODE: u8>(
+fn run_blis_jr_strip_avx2<'a, const MODE: u8>(
+    c_slab: &mut MatMut<'_, f64>,
+    plan: DirectPlan<'_>,
+    left_chunks: Option<(&'a [[f64; MR]], usize)>,
     cols: Option<[&[f64]; NR]>,
-    left_chunks: Option<(&[[f64; MR]], usize)>,
-    pack_a_mc: &[f64],
-    pack_b: &[f64],
-    gi_tile: usize,
-    gj_jr_min: usize,
-    mr_tile: usize,
-    nr_tile: usize,
-    ir: usize,
-    jr: usize,
-    p0: usize,
-    kc: usize,
-) -> Acc8x6 {
-    let half_lo = MODE == TRI_LOWER && gi_tile + 4 <= gj_jr_min;
-    let half_up = MODE == TRI_UPPER && (mr_tile <= 4 || gi_tile + 4 >= gj_jr_min + nr_tile);
-    if half_lo || half_up {
-        let (rows, step) = if let Some((data, step)) = left_chunks {
-            (&data[p0 * step + gi_tile / MR..], step)
-        } else {
-            (pack_a_mc[ir * kc..].as_chunks::<MR>().0, 1)
-        };
-        let pb = if cols.is_some() {
-            &[][..]
-        } else {
-            pack_b[jr * kc..jr * kc + NR * kc].as_chunks::<NR>().0
-        };
-        return if half_lo {
-            accum_4x6_half::<true>(rows, step, cols, pb, kc)
-        } else {
-            accum_4x6_half::<false>(rows, step, cols, pb, kc)
-        };
-    }
-    if let Some(columns) = cols {
-        if let Some((data, step)) = left_chunks {
-            accumulate_8x6_columns::<false>(&data[p0 * step + gi_tile / MR..], step, columns)
-        } else {
-            accumulate_8x6_columns::<true>(pack_a_mc[ir * kc..].as_chunks::<MR>().0, 1, columns)
+    rem_rp: Option<RightPanel<'_>>,
+    (pack_a_mc, pack_b): (&[f64], &[f64]),
+    [row_off, col_off, i0, j0, jr, p0, mc, kc]: [usize; 8],
+    (ir_start, ir_end, nr_tile): (usize, usize, usize),
+    sc: (f64, f64, bool),
+) {
+    let (gi_ic_min, gj_jr_min, a_step) = (row_off + i0, col_off + j0 + jr, MR * kc);
+    let (mut rect0, mut rect1) = (ir_end, ir_end);
+    if nr_tile == NR {
+        let mut ir = ir_start;
+        while ir < ir_end {
+            if mc - ir >= MR && tile_is_full_rect::<MODE>(gi_ic_min + ir, gj_jr_min, MR, NR) {
+                if rect0 == ir_end {
+                    rect0 = ir;
+                }
+                rect1 = ir + MR;
+            } else if rect0 < ir_end {
+                break;
+            }
+            ir += MR;
         }
-    } else if let Some((data, step)) = left_chunks {
-        let rows = &data[p0 * step + gi_tile / MR..];
-        let pb = pack_b[jr * kc..jr * kc + NR * kc].as_chunks::<NR>().0;
-        super::x86_avx2_small::accum_8x_w_packed_b::<6>(rows, step, pb, kc)
-    } else {
-        let pa = &pack_a_mc[ir * kc..ir * kc + MR * kc];
-        let pb = &pack_b[jr * kc..jr * kc + NR * kc];
-        accumulate_8x6_packed(Acc8x6::zero(), pa, pb)
     }
+    let a_at =
+        |d: &'a [[f64; MR]], st: usize, gi: usize| -> &'a [[f64; MR]] { &d[p0 * st + gi / MR..] };
+    let run_edge = |c: &mut MatMut<'_, f64>, lo: usize, hi: usize| {
+        for ir in (lo..hi).step_by(MR) {
+            let (mr_tile, gi_tile) = ((mc - ir).min(MR), gi_ic_min + ir);
+            let pa_s = || &pack_a_mc[ir * kc..ir * kc + a_step];
+            let pb_s = || &pack_b[jr * kc..jr * kc + NR * kc];
+            if let Some(rp) = rem_rp
+                && tile_is_full_rect::<MODE>(gi_tile, gj_jr_min, mr_tile, nr_tile)
+            {
+                let lp = match plan.left {
+                    Some(dl) => LeftPanel::ColMajor {
+                        data: dl.data,
+                        lda: dl.stride,
+                        row0: gi_tile,
+                        col0: p0,
+                    },
+                    None => LeftPanel::Packed(pa_s()),
+                };
+                let (ri, rj) = (i0 + ir, j0 + jr);
+                gemm_tile_colmajor_avx2(c, ri, rj, mr_tile, nr_tile, kc, lp, rp, sc.0, sc.1, sc.2);
+                continue;
+            }
+            let tc = ([i0 + ir, j0 + jr, row_off, col_off, mr_tile, nr_tile], sc);
+            let half_lo = MODE == TRI_LOWER && gi_tile + 4 <= gj_jr_min;
+            let half_up = MODE == TRI_UPPER && (mr_tile <= 4 || gi_tile + 4 >= gj_jr_min + nr_tile);
+            if half_lo || half_up {
+                let rs = match left_chunks {
+                    Some((d, st)) => (a_at(d, st, gi_tile), st),
+                    None => (pa_s().as_chunks::<MR>().0, 1),
+                };
+                let pb = if cols.is_some() {
+                    &[][..]
+                } else {
+                    pb_s().as_chunks::<NR>().0
+                };
+                if half_lo {
+                    commit_plan_half_4x6::<MODE, true>(c, tc, kc, rs, cols, pb);
+                } else {
+                    commit_plan_half_4x6::<MODE, false>(c, tc, kc, rs, cols, pb);
+                }
+            } else if let Some(b_c) = cols {
+                match left_chunks {
+                    Some((d, st)) => {
+                        commit_plan_col_b_strided::<MODE>(c, tc, kc, a_at(d, st, gi_tile), st, b_c)
+                    }
+                    None => {
+                        commit_plan_col_b_step1::<MODE>(c, tc, kc, pa_s().as_chunks::<MR>().0, b_c)
+                    }
+                }
+            } else if let Some((d, st)) = left_chunks {
+                let pb_r = pb_s().as_chunks::<NR>().0;
+                commit_plan_packed_b_strided::<MODE>(c, tc, kc, a_at(d, st, gi_tile), st, pb_r);
+            } else {
+                commit_plan_packed_ab::<MODE>(c, tc, kc, pa_s(), pb_s());
+            }
+        }
+    };
+    if rect0 < rect1 {
+        run_edge(c_slab, ir_start, rect0);
+        if let Some(cols6) = c_slab.col_slices_6_mut(i0 + rect0, j0 + jr, rect1 - rect0) {
+            let (tiles, ab, gi0) = (
+                (rect1 - rect0) / MR,
+                (sc.0, if sc.2 { sc.1 } else { 1.0 }),
+                gi_ic_min + rect0,
+            );
+            let pa_r = || &pack_a_mc.as_chunks::<MR>().0[(rect0 / MR) * kc..(rect1 / MR) * kc];
+            let pb_r = || &pack_b[jr * kc..jr * kc + NR * kc].as_chunks::<NR>().0[..kc];
+            if let Some(columns) = cols {
+                let b_s = slice_b_cols::<6>(columns, kc);
+                match left_chunks {
+                    Some((d, st)) => {
+                        strip_col_b_strided(cols6, tiles, ab, kc, a_at(d, st, gi0), st, b_s)
+                    }
+                    None => strip_col_b_step1(cols6, tiles, ab, kc, pa_r(), b_s),
+                }
+            } else if let Some((d, st)) = left_chunks {
+                strip_packed_b_strided(cols6, tiles, ab, kc, a_at(d, st, gi0), st, pb_r());
+            } else {
+                strip_packed_ab(cols6, tiles, ab, kc, pa_r(), pb_r());
+            }
+            run_edge(c_slab, rect1, ir_end);
+            return;
+        }
+        run_edge(c_slab, rect0, ir_end);
+        return;
+    }
+    run_edge(c_slab, ir_start, ir_end);
 }
 
 /// Shared BLIS 5-loop (`NC -> KC -> MC -> NR -> MR`) AVX2+FMA macro-kernel parameterized by
@@ -1281,7 +1382,6 @@ pub(super) fn blis_macro_loop_avx2<const MODE: u8, const PREPACKED_00: bool>(
                 }
 
                 let b_step = NR * kc;
-                let a_step = MR * kc;
                 let jr_start = if MODE == TRI_UPPER {
                     (gi_ic_min.saturating_sub(gj_jc_min) / NR) * NR
                 } else {
@@ -1295,6 +1395,9 @@ pub(super) fn blis_macro_loop_avx2<const MODE: u8, const PREPACKED_00: bool>(
                     let nr_tile = (nc - jr).min(NR);
                     let (ir_start, ir_end) =
                         tri_ir_bounds::<MODE, MR>(gi_ic_min, mc, gj_jr_min, nr_tile);
+                    if ir_start >= ir_end {
+                        continue;
+                    }
                     let cols = plan.right.map(|dr| dr.columns(gj_jr_min, nr_tile, p0, kc));
                     let rem_rp = (col_c && nr_tile < NR).then(|| match plan.right {
                         Some(dr) => RightPanel::ColMajor {
@@ -1305,65 +1408,17 @@ pub(super) fn blis_macro_loop_avx2<const MODE: u8, const PREPACKED_00: bool>(
                         },
                         None => RightPanel::Packed(&pack_b[jr * kc..jr * kc + b_step]),
                     });
-
-                    for ir in (ir_start..ir_end).step_by(MR) {
-                        let mr_tile = (mc - ir).min(MR);
-                        let gi_tile = gi_ic_min + ir;
-                        if let Some(rp) = rem_rp
-                            && tile_is_full_rect::<MODE>(gi_tile, gj_jr_min, mr_tile, nr_tile)
-                        {
-                            let lp = match plan.left {
-                                Some(dl) => LeftPanel::ColMajor {
-                                    data: dl.data,
-                                    lda: dl.stride,
-                                    row0: gi_tile,
-                                    col0: p0,
-                                },
-                                None => LeftPanel::Packed(&pack_a_mc[ir * kc..ir * kc + a_step]),
-                            };
-                            gemm_tile_colmajor_avx2(
-                                c_slab,
-                                i0 + ir,
-                                j0 + jr,
-                                mr_tile,
-                                nr_tile,
-                                kc,
-                                lp,
-                                rp,
-                                alpha,
-                                beta,
-                                first_k,
-                            );
-                            continue;
-                        }
-                        let acc = accum_plan_tile_8x6::<MODE>(
-                            cols,
-                            left_chunks,
-                            pack_a_mc,
-                            pack_b,
-                            gi_tile,
-                            gj_jr_min,
-                            mr_tile,
-                            nr_tile,
-                            ir,
-                            jr,
-                            p0,
-                            kc,
-                        );
-                        commit_tile_mode_8x6::<MODE>(
-                            c_slab,
-                            i0 + ir,
-                            j0 + jr,
-                            row_off,
-                            col_off,
-                            mr_tile,
-                            nr_tile,
-                            acc,
-                            alpha,
-                            beta,
-                            first_k,
-                        );
-                    }
+                    run_blis_jr_strip_avx2::<MODE>(
+                        c_slab,
+                        plan,
+                        left_chunks,
+                        cols,
+                        rem_rp,
+                        (pack_a_mc, pack_b),
+                        [row_off, col_off, i0, j0, jr, p0, mc, kc],
+                        (ir_start, ir_end, nr_tile),
+                        (alpha, beta, first_k),
+                    );
                 }
                 i0 += mc;
             }

@@ -20,8 +20,8 @@
 )]
 
 use core::arch::aarch64::{
-    float64x2_t, vdupq_n_f64, vfmaq_f64, vfmaq_laneq_f64, vld1q_f64, vmulq_f64, vst1q_f64,
-    vtrn1q_f64, vtrn2q_f64,
+    float64x2_t, vdupq_n_f64, vfmaq_f64, vfmaq_laneq_f64, vgetq_lane_f64, vld1q_f64, vmulq_f64,
+    vst1q_f64, vtrn1q_f64, vtrn2q_f64,
 };
 
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
@@ -278,6 +278,43 @@ fn commit_tile_rect_8x4(
     }
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Register-resident NEON sub-column epilogue keeps vector constants unboxed."
+)]
+fn commit_col_range_neon(
+    col_s: &mut [f64],
+    vecs: &[float64x2_t; 4],
+    r0: usize,
+    r1: usize,
+    alpha_v: float64x2_t,
+    beta_v: float64x2_t,
+    alpha: f64,
+    beta: f64,
+    first_k: bool,
+) {
+    let mut i = r0;
+    let mut off = 0_usize;
+    if (i & 1) != 0 {
+        let v = vgetq_lane_f64::<1>(vecs[i / 2]);
+        commit_scalar_entry(&mut col_s[0], v, alpha, beta, first_k);
+        i += 1;
+        off += 1;
+    }
+    while i + 2 <= r1 {
+        let (pair, _) = col_s[off..off + 2].as_chunks_mut::<2>();
+        commit_vec2_neon(&mut pair[0], vecs[i / 2], alpha_v, beta_v, beta, first_k);
+        i += 2;
+        off += 2;
+    }
+    if i < r1 {
+        let v = vgetq_lane_f64::<0>(vecs[i / 2]);
+        commit_scalar_entry(&mut col_s[off], v, alpha, beta, first_k);
+    }
+}
+
 /// Commit strictly lower-triangular (`global_i >= global_j`) entries of an `(mr_tile x nr_tile)`
 /// NEON accumulator tile, forwarding interior tiles directly to [`commit_tile_rect_8x4`].
 #[inline]
@@ -306,6 +343,29 @@ fn commit_tile_lower_8x4(
             c, i_base, j_base, mr_tile, nr_tile, acc, alpha, beta, first_k,
         );
         return;
+    }
+    if c.is_col_major() && (c.row_stride() == 1 || mr_tile == 1) {
+        let alpha_v = vdupq_n_f64(alpha);
+        let beta_v = vdupq_n_f64(beta);
+        let all_vecs = [acc.c0, acc.c1, acc.c2, acc.c3];
+        let mut all_ok = true;
+        for (dj, vecs) in all_vecs.iter().enumerate().take(nr_tile) {
+            let r0 = (gj0 + dj).saturating_sub(gi0);
+            if r0 >= mr_tile {
+                continue;
+            }
+            if let Some(col_s) = c.col_slice_mut(i_base + r0, j_base + dj, mr_tile - r0) {
+                commit_col_range_neon(
+                    col_s, vecs, r0, mr_tile, alpha_v, beta_v, alpha, beta, first_k,
+                );
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return;
+        }
     }
     let cols = acc.to_cols();
     for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
@@ -350,6 +410,28 @@ fn commit_tile_upper_8x4(
             c, i_base, j_base, mr_tile, nr_tile, acc, alpha, beta, first_k,
         );
         return;
+    }
+    if c.is_col_major() && (c.row_stride() == 1 || mr_tile == 1) {
+        let alpha_v = vdupq_n_f64(alpha);
+        let beta_v = vdupq_n_f64(beta);
+        let all_vecs = [acc.c0, acc.c1, acc.c2, acc.c3];
+        let mut all_ok = true;
+        for (dj, vecs) in all_vecs.iter().enumerate().take(nr_tile) {
+            let gj = gj0 + dj;
+            if gj < gi0 {
+                continue;
+            }
+            let r1 = (gj - gi0 + 1).min(mr_tile);
+            if let Some(col_s) = c.col_slice_mut(i_base, j_base + dj, r1) {
+                commit_col_range_neon(col_s, vecs, 0, r1, alpha_v, beta_v, alpha, beta, first_k);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return;
+        }
     }
     let cols = acc.to_cols();
     for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {

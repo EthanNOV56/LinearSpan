@@ -154,6 +154,105 @@ fn trmm_workspace_bytes_par(m: usize, n: usize, par: Par) -> Result<usize> {
     Ok(left.max(right))
 }
 
+/// Fast `4`-row × `6`-column / `4`-column fixed-chunk `[f64; 4]` leaf for exact `m == TRMM_NB (16)`
+/// unit-stride column-major `out <- L * Z` (`0`-ULP identical to [`trmm_lower_left_unblocked_acc`],
+/// avoiding dynamic `r_rem` `memcpy` and reading strictly `r >= p` of `l`).
+fn try_trmm_16_col_major_into(
+    out: &mut MatMut<'_, f64>,
+    l: MatRef<'_, f64>,
+    z: MatRef<'_, f64>,
+) -> bool {
+    let (m, n) = out.shape();
+    if m != TRMM_NB || !out.is_col_major() || out.row_stride() != 1 {
+        return false;
+    }
+    let Some((z_data, z_cs)) = z.try_strided_col_major() else {
+        return false;
+    };
+    let mut l_strips = [[[0.0_f64; 4]; TRMM_NB]; 4];
+    for (rs, strip) in l_strips.iter_mut().enumerate() {
+        let r_base = rs * 4;
+        let p_end = r_base + 4;
+        for (p, slot) in strip[..p_end].iter_mut().enumerate() {
+            for (lane, dst) in slot.iter_mut().enumerate() {
+                let r = r_base + lane;
+                if r >= p {
+                    *dst = l[(r, p)];
+                }
+            }
+        }
+    }
+    crate::blas1::with_fma(
+        #[inline(always)]
+        || {
+            let eval_strip = |strip: &[[f64; 4]; TRMM_NB], p_end: usize, zc: &[f64]| -> [f64; 4] {
+                let mut a = [0.0_f64; 4];
+                for (p, lv) in strip[..p_end].iter().enumerate() {
+                    let zv = zc[p];
+                    a[0] = lv[0].mul_add(zv, a[0]);
+                    a[1] = lv[1].mul_add(zv, a[1]);
+                    a[2] = lv[2].mul_add(zv, a[2]);
+                    a[3] = lv[3].mul_add(zv, a[3]);
+                }
+                a
+            };
+            let mut j0 = 0_usize;
+            while j0 + 6 <= n
+                && let Some(mut cols) = out.col_slices_6_mut(0, j0, TRMM_NB)
+            {
+                let z_cols: [&[f64]; 6] = std::array::from_fn(|d| {
+                    let off = (j0 + d) * z_cs;
+                    &z_data[off..off + TRMM_NB]
+                });
+                for (rs, strip) in l_strips.iter().enumerate() {
+                    let p_end = (rs + 1) * 4;
+                    let mut acc = [[0.0_f64; 4]; 6];
+                    for (p, lv) in strip[..p_end].iter().enumerate() {
+                        for (a, zc) in acc.iter_mut().zip(&z_cols) {
+                            let zv = zc[p];
+                            a[0] = lv[0].mul_add(zv, a[0]);
+                            a[1] = lv[1].mul_add(zv, a[1]);
+                            a[2] = lv[2].mul_add(zv, a[2]);
+                            a[3] = lv[3].mul_add(zv, a[3]);
+                        }
+                    }
+                    for (col, a) in cols.iter_mut().zip(&acc) {
+                        col.as_chunks_mut::<4>().0[rs] = *a;
+                    }
+                }
+                j0 += 6;
+            }
+            for j in j0..n {
+                if let Some(col) = out.col_slice_mut(0, j, TRMM_NB) {
+                    let zc = &z_data[j * z_cs..j * z_cs + TRMM_NB];
+                    let out_chunks = col.as_chunks_mut::<4>().0;
+                    for (rs, strip) in l_strips.iter().enumerate() {
+                        out_chunks[rs] = eval_strip(strip, (rs + 1) * 4, zc);
+                    }
+                }
+            }
+        },
+    );
+    true
+}
+
+#[inline(never)]
+fn stage_trmm_left_stack(
+    z: &mut MatMut<'_, f64>,
+    (h, bot): (usize, usize),
+    (j0, nb): (usize, usize),
+    l_21: MatRef<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let elems = h * nb;
+    let mut stack_buf = [0.0_f64; STACK_STAGE_ELEMS];
+    let stage_slice = &mut stack_buf[..elems];
+    copy_to_col_major_slice(stage_slice, z.as_ref().submatrix(0, j0, h, nb)?);
+    let z_top_ref = MatRef::from_col_major_slice(stage_slice, h, nb)?;
+    let z_bot_panel = z.reborrow_mut().submatrix_mut(h, j0, bot, nb)?;
+    gemm_frame_auto_layout(1.0, z_bot_panel, 1.0, l_21, z_top_ref, par, frame)
+}
 /// Dispatch `C <- beta * C + alpha * A * B` within `frame`, automatically using the zero-copy
 /// transpose identity $C^\top \leftarrow \beta C^\top + \alpha B^\top A^\top$ when `c` is
 /// row-major so column-major SIMD and scalar microkernels stream unit-strided output columns
@@ -198,7 +297,9 @@ fn trmm_lower_left_into_impl(
         return Ok(());
     }
     if m <= TRMM_NB {
-        trmm_lower_left_unblocked_acc(false, out, l, z);
+        if !try_trmm_16_col_major_into(&mut out, l, z) {
+            trmm_lower_left_unblocked_acc(false, out, l, z);
+        }
         return Ok(());
     }
 
@@ -270,19 +371,18 @@ fn trmm_lower_left_in_place_impl(
         let (z_top, z_bot) = z.reborrow_mut().split_at_row_mut(h)?;
         gemm_frame_auto_layout(1.0, z_bot, 1.0, l_21, z_top.as_ref(), par, frame.reborrow())?;
     } else {
-        let mut stack_buf = [0.0_f64; STACK_STAGE_ELEMS];
         for j0 in (0..n).step_by(TRMM_PANEL_COLS) {
             let nb = (n - j0).min(TRMM_PANEL_COLS);
             let elems = h * nb;
-            let (stage_slice, sub_frame) = if elems <= STACK_STAGE_ELEMS {
-                (&mut stack_buf[..elems], frame.reborrow())
+            if elems <= STACK_STAGE_ELEMS {
+                stage_trmm_left_stack(&mut z, (h, bot), (j0, nb), l_21, par, frame.reborrow())?;
             } else {
-                frame.reborrow().try_alloc::<f64>(elems)?
-            };
-            copy_to_col_major_slice(stage_slice, z.as_ref().submatrix(0, j0, h, nb)?);
-            let z_top_ref = MatRef::from_col_major_slice(stage_slice, h, nb)?;
-            let z_bot_panel = z.reborrow_mut().submatrix_mut(h, j0, bot, nb)?;
-            gemm_frame_auto_layout(1.0, z_bot_panel, 1.0, l_21, z_top_ref, par, sub_frame)?;
+                let (stage_slice, sub_frame) = frame.reborrow().try_alloc::<f64>(elems)?;
+                copy_to_col_major_slice(stage_slice, z.as_ref().submatrix(0, j0, h, nb)?);
+                let z_top_ref = MatRef::from_col_major_slice(stage_slice, h, nb)?;
+                let z_bot_panel = z.reborrow_mut().submatrix_mut(h, j0, bot, nb)?;
+                gemm_frame_auto_layout(1.0, z_bot_panel, 1.0, l_21, z_top_ref, par, sub_frame)?;
+            }
         }
     }
 

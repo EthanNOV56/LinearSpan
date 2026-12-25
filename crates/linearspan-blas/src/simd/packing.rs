@@ -1025,10 +1025,23 @@ impl<'a> DirectPlan<'a> {
     ) -> Self {
         let mc_cap = cache_blocking().0;
         let col_c = c.is_col_major() && (c.nrows() <= 1 || c.row_stride() == 1);
+        let right = DirectRight::select_col_major(c, a.nrows(), b);
+        let max_kc = a.ncols().min(KC);
 
         let left = if col_c {
             a.try_strided_col_major().and_then(|(data, lda)| {
-                if a.nrows().is_multiple_of(MR) && lda.is_multiple_of(MR) && lda <= 2 * mc_cap {
+                // Distinct 64B cache sets visited per column step `lda` in a 4 KiB/way (512 f64)
+                // VIPT L1d cache: `sets = 512 / gcd(lda, 512)`. When `B` also streams unpacked
+                // across multiple `NR` strips, pack `A` whenever `max_kc` exceeds 8 ways (`32 KiB`)
+                // across those active sets (`8 * sets`) to prevent L1d set-associative thrashing.
+                let l1d_sets = 1_usize << (9 - lda.trailing_zeros().min(9));
+                let l1d_conflict_free =
+                    right.is_none() || b.ncols() <= 2 * NR || max_kc <= 8 * l1d_sets;
+                if a.nrows().is_multiple_of(MR)
+                    && lda.is_multiple_of(MR)
+                    && lda <= 2 * mc_cap
+                    && l1d_conflict_free
+                {
                     Some(DirectLeft {
                         data,
                         stride: lda,
@@ -1057,10 +1070,33 @@ impl<'a> DirectPlan<'a> {
         if left.is_some_and(|l| l.tall_l1_b) {
             return Self { left, right: None };
         }
-
-        let right = DirectRight::select_col_major(c, a.nrows(), b);
         Self { left, right }
     }
+}
+
+/// Compute effective `(max_mc, max_nc)` panel caps fitting strictly within `scratch_len`
+/// (guaranteeing transposed row-major `C` calls never exceed caller `WorkspaceFrame` budgets).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn effective_panel_caps(
+    m: usize,
+    n: usize,
+    max_kc: usize,
+    scratch_len: usize,
+    plan: DirectPlan<'_>,
+) -> (usize, usize) {
+    let (mc_cap, nc_cap) = cache_blocking();
+    let max_mc = if plan.left.is_none() {
+        m.min(mc_cap)
+    } else {
+        0
+    };
+    if plan.right.is_some() {
+        return (max_mc, n.min(nc_cap));
+    }
+    let avail_strips = scratch_len / max_kc.max(1);
+    let b_strips_cap = avail_strips.saturating_sub(round_up_mr(max_mc)) / NR * NR;
+    (max_mc, n.min(nc_cap.min(b_strips_cap.max(NR))))
 }
 
 impl<'a> DirectRight<'a> {
