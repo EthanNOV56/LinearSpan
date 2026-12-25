@@ -1,6 +1,6 @@
-//! Level-3 BLAS matrix-matrix kernels (`gemm`, `syrk`, `gram_xtx`, `syrk_plus_diag`, fused
-//! zero-copy `gram_xtwx`, all-direction blocked `trsm`, blocked lower `trmm`, `symmetrize_in_place`,
-//! and exact compensated `trace`).
+//! Level-3 BLAS matrix-matrix kernels (`gemm`, `gemmt_lower_*`, `gemmt_upper_*`, `syrk`,
+//! `gram_xtx`, `syrk_plus_diag`, fused zero-copy `gram_xtwx`, all-direction blocked `trsm`,
+//! blocked lower `trmm`, `symmetrize_in_place`, and exact compensated `trace`).
 
 use crate::products::{ordinary, ordinary_matrix};
 use linearspan_core::{
@@ -10,12 +10,17 @@ use linearspan_core::{
 
 mod compact;
 mod gemm;
+mod gemmt;
 mod lower;
 mod trmm;
 mod trmm_micro;
 mod trsm;
 mod trsm_micro;
 
+pub use gemmt::{
+    gemmt_lower_into, gemmt_lower_into_with_frame, gemmt_upper_into, gemmt_upper_into_with_frame,
+    gemmt_workspace_bytes,
+};
 pub(crate) use lower::scale_or_zero_symmetric;
 pub use lower::{syr2k_lower_into, syrk_lower_into, syrk_lower_into_with_frame};
 

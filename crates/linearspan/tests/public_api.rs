@@ -945,3 +945,91 @@ fn facade_wave2_tsqr_triangular_merge_and_colpiv_wy_actions() {
         }
     }
 }
+
+#[test]
+fn facade_wave3a_gemmt_and_compensated_symv_lower() {
+    use linearspan::{Mat, Par, Workspace};
+
+    let sentinel = f64::from_bits(f64::NAN.to_bits() | 0x4242);
+    let a = Mat::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2).unwrap();
+    let b = Mat::from_row_major_slice(&[2.0, -1.0, 3.0, 0.5, 4.0, -2.0], 2, 3).unwrap();
+    let full = blas::gemm(a.as_ref(), b.as_ref(), Par::Seq).unwrap();
+
+    let bytes = blas::gemmt_workspace_bytes(3, 2, Par::Seq).unwrap();
+    let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+    let mut c_lo = Mat::from_fn(3, 3, |_, _| sentinel);
+    let mut c_up = Mat::from_fn_row_major(3, 3, |_, _| sentinel);
+
+    blas::gemmt_lower_into(
+        0.0,
+        c_lo.as_mut(),
+        1.0,
+        a.as_ref(),
+        b.as_ref(),
+        Par::Seq,
+        &mut ws,
+    )
+    .unwrap();
+    blas::gemmt_upper_into_with_frame(
+        0.0,
+        c_up.as_mut(),
+        1.0,
+        a.as_ref(),
+        b.as_ref(),
+        Par::Seq,
+        ws.scope(),
+    )
+    .unwrap();
+
+    for j in 0..3 {
+        for i in 0..3 {
+            if i >= j {
+                assert!((c_lo[(i, j)] - full[(i, j)]).abs() <= 1e-13);
+            } else {
+                assert_eq!(c_lo[(i, j)].to_bits(), sentinel.to_bits());
+            }
+            if i <= j {
+                assert!((c_up[(i, j)] - full[(i, j)]).abs() <= 1e-13);
+            } else {
+                assert_eq!(c_up[(i, j)].to_bits(), sentinel.to_bits());
+            }
+        }
+    }
+
+    blas::gemmt_lower_into_with_frame(
+        1.0,
+        c_lo.as_mut(),
+        -1.0,
+        a.as_ref(),
+        b.as_ref(),
+        Par::Seq,
+        ws.scope(),
+    )
+    .unwrap();
+    blas::gemmt_upper_into(
+        1.0,
+        c_up.as_mut(),
+        -1.0,
+        a.as_ref(),
+        b.as_ref(),
+        Par::Seq,
+        &mut ws,
+    )
+    .unwrap();
+    for j in 0..3 {
+        for i in j..3 {
+            assert!(c_lo[(i, j)].abs() <= 1e-13);
+        }
+        for i in 0..=j {
+            assert!(c_up[(i, j)].abs() <= 1e-13);
+        }
+    }
+
+    let sym_data = [
+        1e20, sentinel, sentinel, 1.0, 2.0, sentinel, -1e20, 3.0, 4.0,
+    ];
+    let sym = MatRef::from_row_major_slice(&sym_data, 3, 3).unwrap();
+    let mut y = [sentinel; 3];
+    blas::compensated_symv_lower_into(0.0, &mut y, 1.0, sym, &[1.0, 1.0, 1.0]).unwrap();
+    assert_eq!(y, [1.0, 6.0, -1e20 + 7.0]);
+}

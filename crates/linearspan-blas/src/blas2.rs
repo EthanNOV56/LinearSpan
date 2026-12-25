@@ -4,7 +4,10 @@
 mod comp_gemv;
 mod syr_trmv;
 
-pub use comp_gemv::{compensated_gemv_into, compensated_gemv_t_into};
+pub use comp_gemv::{
+    compensated_gemv_into, compensated_gemv_t_into, compensated_sym_lower_residual_eft,
+    compensated_symv_lower_into,
+};
 pub use syr_trmv::{syr_into, syr2_into, trmv_lower_in_place, trmv_lower_t_in_place};
 
 use linearspan_core::{

@@ -14,8 +14,8 @@
 //!   [`frobenius_inner`].
 //! - **Symmetric rank updates, triangular products, and matrix-free operators:** [`syr_into`],
 //!   [`syr2_into`], [`trmv_lower_in_place`], [`trmv_lower_t_in_place`],
-//!   [`compensated_gemv_into`], [`compensated_gemv_t_into`], blocked lower `trmm_*`, and
-//!   [`LowRankPlusDiag`].
+//!   [`compensated_gemv_into`], [`compensated_gemv_t_into`], [`compensated_symv_lower_into`],
+//!   [`gemmt_lower_into`], [`gemmt_upper_into`], blocked lower `trmm_*`, and [`LowRankPlusDiag`].
 #![deny(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -47,19 +47,23 @@ pub use blas1::{
     transpose_tile_row_to_col, transpose_tile_row_to_col_widening, vec_add_in_place, vec_add_into,
     vec_sub_in_place, vec_sub_into, weighted_dot, widen_f32_to_f64, xpby,
 };
+#[doc(hidden)]
+pub use blas2::compensated_sym_lower_residual_eft;
 pub use blas2::{
-    compensated_gemv_into, compensated_gemv_t_into, gemv, gemv_into, gemv_t, gemv_t_into, ger_into,
-    quad_form, symv_into, syr_into, syr2_into, trmv_lower_in_place, trmv_lower_t_in_place,
-    trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
-    trsv_upper_t_in_place,
+    compensated_gemv_into, compensated_gemv_t_into, compensated_symv_lower_into, gemv, gemv_into,
+    gemv_t, gemv_t_into, ger_into, quad_form, symv_into, syr_into, syr2_into, trmv_lower_in_place,
+    trmv_lower_t_in_place, trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place,
+    trsv_upper_in_place, trsv_upper_t_in_place,
 };
 pub use blas3::{
-    gemm, gemm_into, gram_xtwx_into, gram_xtx_into, symmetrize_in_place, syrk_into,
-    syrk_plus_diag_into, trace, trmm_lower_left_in_place, trmm_lower_left_into,
-    trmm_lower_lower_in_place, trmm_lower_lower_into, trmm_lower_t_right_in_place,
-    trmm_lower_t_right_into, trmm_workspace_bytes, trsm_lower_left_in_place,
-    trsm_lower_t_left_in_place, trsm_lower_t_right_in_place, trsm_unit_lower_left_in_place,
-    trsm_upper_left_in_place, trsm_upper_right_in_place, trsm_upper_t_left_in_place,
+    gemm, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame, gemmt_upper_into,
+    gemmt_upper_into_with_frame, gemmt_workspace_bytes, gram_xtwx_into, gram_xtx_into,
+    symmetrize_in_place, syrk_into, syrk_plus_diag_into, trace, trmm_lower_left_in_place,
+    trmm_lower_left_into, trmm_lower_lower_in_place, trmm_lower_lower_into,
+    trmm_lower_t_right_in_place, trmm_lower_t_right_into, trmm_workspace_bytes,
+    trsm_lower_left_in_place, trsm_lower_t_left_in_place, trsm_lower_t_right_in_place,
+    trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsm_upper_right_in_place,
+    trsm_upper_t_left_in_place,
 };
 pub use givens::{apply_givens_cols, apply_givens_rows, givens_rotation};
 pub use householder::{

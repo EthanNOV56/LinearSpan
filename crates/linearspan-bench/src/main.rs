@@ -30,6 +30,7 @@ mod sweeps;
 mod timing;
 mod timing_checks;
 mod v014_bench;
+mod wave3_bench;
 
 use std::env;
 use std::process::ExitCode;
@@ -97,7 +98,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -112,6 +113,7 @@ fn print_usage() {
         "  --bench-tsv / --bench-small-tsv : Paired timings, reference versions and raw samples"
     );
     println!("  --bench-v014[-tsv]  : Regime 5 extended v0.1.4 BLAS/dense/sparse benchmarks");
+    println!("  --bench-wave3[-tsv] : Wave 3 triangular GEMMT & symmetric-lower EFT benchmarks");
     println!(
         "  --sweeps[-tsv|-smoke] : Tiny/boundary, all-8 layout, rectangular & 3D Poisson sweeps (GFLOP/s)"
     );
@@ -144,6 +146,8 @@ fn main() -> ExitCode {
                 | "--bench-small-tsv"
                 | "--bench-v014"
                 | "--bench-v014-tsv"
+                | "--bench-wave3"
+                | "--bench-wave3-tsv"
                 | "--bench-coverage"
                 | "--bench-coverage-tsv"
                 | "--sweeps"
@@ -198,6 +202,13 @@ fn main() -> ExitCode {
                 provenance::Provenance::collect().print_comment_header();
             }
             bench::run_v014(tsv).map(|()| true)
+        }
+        "--bench-wave3" | "--bench-wave3-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            wave3_bench::run(tsv).map(|()| true)
         }
         "--bench-coverage" | "--bench-coverage-tsv" => {
             let tsv = mode.ends_with("-tsv");

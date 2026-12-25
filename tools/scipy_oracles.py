@@ -785,6 +785,21 @@ def extended_scipy():
             apply_qt=relative(qt_rhs, q_full.T @ rhs),
         )
 
+    # 9. Blocked triangular-output GEMMT (75x53x75, lower & upper).
+    alpha, beta = read(2).tolist()
+    a = read(75, 53)
+    b = read(53, 75)
+    c0 = read(75, 75)
+    c_lo = read(75, 75)
+    c_up = read(75, 75)
+    full_ref = beta * c0 + alpha * (a @ b)
+    yield "GEMMT 75x53", 1e-13, dict(
+        lower=relative(c_lo, np.tril(full_ref)),
+        upper=relative(c_up, np.triu(full_ref)),
+        upper_zero=float(np.max(np.abs(np.triu(c_lo, 1)))),
+        lower_zero=float(np.max(np.abs(np.tril(c_up, -1)))),
+    )
+
 
 def exact_solve(a, b):
     """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""
@@ -874,6 +889,25 @@ def v014_exact():
         )
 
 
+def wave3_exact():
+    # Compensated symmetric-lower SYMV vs exact Fraction arithmetic across col/row layouts.
+    alpha_s, beta_s = map(Fraction, read(2).tolist())
+    sym_full = read(4, 4).tolist()
+    x_sym = read(4).tolist()
+    y_sym_init = read(4).tolist()
+    y_sym_cm = read(4).tolist()
+    y_sym_rm = read(4).tolist()
+    exact_symv = [
+        beta_s * Fraction(yi)
+        + alpha_s * sum(Fraction(aij) * Fraction(xj) for aij, xj in zip(row, x_sym, strict=True))
+        for row, yi in zip(sym_full, y_sym_init, strict=True)
+    ]
+    yield "compensated_symv_lower", 1e-14, dict(
+        col_major=fraction_rel_error(y_sym_cm, exact_symv),
+        row_major=fraction_rel_error(y_sym_rm, exact_symv),
+    )
+
+
 def report(*suites):
     passed = total = 0
     for suite in suites:
@@ -893,7 +927,7 @@ def main():
     passed, total = report(dense, spectra, matrix_equations, structured, v014_scipy, extended_scipy)
     nist()
     print("=== Analytic and rational checks ===")
-    exact_passed, exact_total = report(analytic, v014_exact)
+    exact_passed, exact_total = report(analytic, v014_exact, wave3_exact)
     if sys.stdin.buffer.read(1):
         raise ValueError("unexpected trailing fixture data")
     print(f"NumPy/SciPy passed {passed}/{total}")

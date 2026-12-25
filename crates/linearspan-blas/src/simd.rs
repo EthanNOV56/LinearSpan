@@ -41,7 +41,7 @@ pub(crate) use x86_avx2_eft::{
     add_slices_dispatch, add_sub_in_place_dispatch, sub_slices_dispatch, try_axpy_mixed_avx2,
     try_commit_binary_mixed_avx2, try_compensated_gemv_avx2, try_dot2_4way_avx2,
     try_dot2_accum_chunks_avx2, try_dot2_weighted_4way_avx2, try_fused_binary_alloc_avx2,
-    try_slice_exp_lt_avx2, try_slices_exp_lt2_avx2,
+    try_slice_exp_lt_avx2, try_slices_exp_lt2_avx2, try_sym_eft_segment_avx2,
 };
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_small::try_overwrite;
@@ -112,6 +112,20 @@ pub(crate) fn try_compensated_gemv_avx2(
     _: impl Fn(usize, f64) -> Result<f64>,
 ) -> Result<bool> {
     Ok(false)
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_sym_eft_segment_avx2(
+    _: f64,
+    _: f64,
+    _: &[f64],
+    _: &[f64],
+    _: &mut [f64],
+    _: &mut [f64],
+    _: &mut [f64],
+) -> Option<(f64, f64, f64)> {
+    None
 }
 
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]

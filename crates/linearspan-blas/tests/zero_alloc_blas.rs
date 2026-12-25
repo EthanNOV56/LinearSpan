@@ -13,7 +13,9 @@ use linearspan_blas::{
     LowRankPlusDiag, apply_block_householder_left_in_place,
     apply_block_householder_transpose_left_in_place, apply_givens_cols, apply_givens_rows,
     argmax_abs, build_block_householder_t, compensated_dot, compensated_gemv_into,
-    compensated_gemv_t_into, frobenius_inner, gemm_into, gemv_into, gemv_t_into, ger_into,
+    compensated_gemv_t_into, compensated_sym_lower_residual_eft, compensated_symv_lower_into,
+    frobenius_inner, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame, gemmt_upper_into,
+    gemmt_upper_into_with_frame, gemmt_workspace_bytes, gemv_into, gemv_t_into, ger_into,
     givens_rotation, gram_xtwx_into, gram_xtx_into, hadamard_mul_into, householder_reflector,
     l1d_tile_row_stride, mat_add_into, mat_axpy_in_place, mat_scal_in_place, mat_sub_into,
     mirror_lower_to_upper_in_place, mirror_upper_to_lower_in_place, quad_form, scale_into,
@@ -1011,6 +1013,165 @@ fn main() {
         });
         #[cfg(not(feature = "rayon"))]
         let _ = (&expected_left, &expected_right, &expected_trmm);
+    }
+
+    // 10. Blocked triangular-output GEMMT (lower & upper, Workspace & WorkspaceFrame, 1T == 4T)
+    //     and symmetric-lower EFT (`compensated_symv_lower_into` & residual helper) perform 0 heap
+    //     allocations after pre-sizing / warm-up.
+    {
+        let (ng, kg) = if cfg!(miri) { (21, 17) } else { (129, 65) };
+        let ga = Mat::from_fn(ng, kg, |i, p| {
+            (((i * 7 + p * 3) % 23) as f64 - 11.0) * 0.0625
+        });
+        let gb = Mat::from_fn(kg, ng, |p, j| {
+            (((p * 5 + j * 11) % 29) as f64 - 14.0) * 0.0625
+        });
+        let sentinel = f64::from_bits(f64::NAN.to_bits() | 0x55aa);
+        let mut glo = Mat::from_fn(ng, ng, |_, _| sentinel);
+        let mut gup = Mat::from_fn_row_major(ng, ng, |_, _| sentinel);
+
+        let gbytes = gemmt_workspace_bytes(ng, kg, Par::Seq).unwrap();
+        let mut gws = Workspace::with_capacity_bytes(gbytes).unwrap();
+        let mut gfws = Workspace::with_capacity_bytes(gbytes).unwrap();
+        let gcap = gws.capacity_bytes();
+        let gfcap = gfws.capacity_bytes();
+
+        let sym_lo = Mat::from_fn(ng, ng, |i, j| {
+            if i < j {
+                sentinel
+            } else if i == j {
+                4.0 + (i % 7) as f64 * 0.25
+            } else {
+                (((i * 11 + j * 5) % 19) as f64 - 9.0) * 0.05
+            }
+        });
+        let sym_lo_rm = sym_lo.to_row_major();
+        let xv: Vec<f64> = (0..ng).map(|i| (i as f64) * 0.05 - 1.5).collect();
+        let bv: Vec<f64> = (0..ng).map(|i| ((i * 3 + 1) % 17) as f64 * 0.25).collect();
+        let mut y_sym = vec![0.0_f64; ng];
+        let mut r_est = vec![0.0_f64; ng];
+        let mut r_mag = vec![0.0_f64; ng];
+        let mut r_comp = vec![0.0_f64; ng];
+        let sym_cancel = Mat::from_row_major_slice(&[1e20, sentinel, -1e20, 3.0], 2, 2).unwrap();
+        let mut y_sym_cancel = [0.0_f64; 2];
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            gemmt_lower_into(
+                0.0,
+                glo.as_mut(),
+                1.0,
+                ga.as_ref(),
+                gb.as_ref(),
+                Par::Seq,
+                &mut gws,
+            )
+            .unwrap();
+            gemmt_lower_into_with_frame(
+                0.5,
+                glo.as_mut(),
+                -0.25,
+                ga.as_ref(),
+                gb.as_ref(),
+                Par::Seq,
+                gfws.scope(),
+            )
+            .unwrap();
+            gemmt_upper_into(
+                0.0,
+                gup.as_mut(),
+                1.0,
+                ga.as_ref(),
+                gb.as_ref(),
+                Par::Seq,
+                &mut gws,
+            )
+            .unwrap();
+            gemmt_upper_into_with_frame(
+                0.5,
+                gup.as_mut(),
+                -0.25,
+                ga.as_ref(),
+                gb.as_ref(),
+                Par::Seq,
+                gfws.scope(),
+            )
+            .unwrap();
+            assert_eq!(glo[(0, ng - 1)].to_bits(), sentinel.to_bits());
+            assert_eq!(gup[(ng - 1, 0)].to_bits(), sentinel.to_bits());
+
+            compensated_symv_lower_into(0.0, &mut y_sym, 1.0, sym_lo.as_ref(), &xv).unwrap();
+            compensated_symv_lower_into(0.25, &mut y_sym, -0.5, sym_lo_rm.as_ref(), &xv).unwrap();
+            compensated_symv_lower_into(
+                0.0,
+                &mut y_sym_cancel,
+                1.0,
+                sym_cancel.as_ref(),
+                &[1.0, 1.0],
+            )
+            .unwrap();
+            assert_eq!(y_sym_cancel[0], 0.0);
+            compensated_sym_lower_residual_eft(
+                sym_lo.as_ref(),
+                &bv,
+                &xv,
+                &mut r_est,
+                &mut r_mag,
+                &mut r_comp,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "gemmt / compensated_symv_lower routines allocated unexpectedly"
+        );
+        assert_eq!(gws.capacity_bytes(), gcap);
+        assert_eq!(gfws.capacity_bytes(), gfcap);
+
+        let glo_seq = glo.clone();
+        #[cfg(feature = "rayon")]
+        Par::Threads(4).with_batch(|batch| {
+            let pbytes = gemmt_workspace_bytes(ng, kg, batch).unwrap();
+            let mut pfws = Workspace::with_capacity_bytes(pbytes).unwrap();
+            let pfcap = pfws.capacity_bytes();
+            let before_p = snapshot();
+            for _ in 0..3 {
+                gemmt_lower_into_with_frame(
+                    0.0,
+                    glo.as_mut(),
+                    1.0,
+                    ga.as_ref(),
+                    gb.as_ref(),
+                    batch,
+                    pfws.scope(),
+                )
+                .unwrap();
+                gemmt_lower_into_with_frame(
+                    0.5,
+                    glo.as_mut(),
+                    -0.25,
+                    ga.as_ref(),
+                    gb.as_ref(),
+                    batch,
+                    pfws.scope(),
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                snapshot(),
+                before_p,
+                "4T gemmt allocated inside pre-sized frame"
+            );
+            assert_eq!(pfws.capacity_bytes(), pfcap);
+            for j in 0..ng {
+                for i in j..ng {
+                    assert_eq!(glo[(i, j)].to_bits(), glo_seq[(i, j)].to_bits());
+                }
+            }
+        });
+        #[cfg(not(feature = "rayon"))]
+        let _ = glo_seq;
     }
 }
 

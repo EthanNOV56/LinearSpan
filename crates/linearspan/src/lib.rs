@@ -3,7 +3,7 @@
 //! Use [`MatRef`] to borrow existing data and [`Mat`] to own a matrix.
 //! [`core`] and [`blas`] are always available. The default features also
 //! provide `dense` and `sparse` solvers and enable `simd` dispatch.
-//! Enable `rayon` for parallel execution across GEMM, SYRK, weighted Gram,
+//! Enable `rayon` for parallel execution across GEMM, GEMMT, SYRK, weighted Gram,
 //! `Cholesky`, `Lu`, `ColPivQr`, `UnpivotedQr`, `SymEig`, `ThinSvd`,
 //! `GenSymEig`, `solve_discrete_lyapunov_into`, and `Mat::try_from_fn_with_par`,
 //! or `serde` for `Mat<f64>` serialization.

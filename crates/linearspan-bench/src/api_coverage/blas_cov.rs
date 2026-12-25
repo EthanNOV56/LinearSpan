@@ -245,6 +245,9 @@ fn run_blas2_and_low_rank(runner: &mut CovRunner) -> Result<(), String> {
     // symv_into, ger_into, syr_into, syr2_into.
     let mut sy = vec![0.0; n];
     blas::symv_into(0.0, &mut sy, 1.0, sym.as_ref(), x.as_slice()).map_err(|e| e.to_string())?;
+    let mut csy = vec![0.0; n];
+    blas::compensated_symv_lower_into(0.0, &mut csy, 1.0, sym.as_ref(), x.as_slice())
+        .map_err(|e| e.to_string())?;
     let ref_symv = col_from_faer(&(&sym_f * &x_f));
 
     let mut gmat = a.clone();
@@ -312,6 +315,7 @@ fn run_blas2_and_low_rank(runner: &mut CovRunner) -> Result<(), String> {
         .max(rel_vec_diff(&gt2, &ref_aty))
         .max(rel_vec_diff(&cgt1, &ref_aty))
         .max(rel_vec_diff(&sy, &ref_symv))
+        .max(rel_vec_diff(&csy, &ref_symv))
         .max(rel_frob_diff_ls_vs_faer(gmat.as_ref(), ref_ger.as_ref()))
         .max(lower_diff(&s1, &ref_syr))
         .max(lower_diff(&s2, &ref_syr2))
@@ -350,6 +354,8 @@ fn run_blas2_and_low_rank(runner: &mut CovRunner) -> Result<(), String> {
                 blas::compensated_gemv_t_into(0.0, &mut cgt1, 1.0, a.as_ref(), y_m.as_slice())
                     .map_err(|e| e.to_string())?;
                 blas::symv_into(0.0, &mut sy, 1.0, sym.as_ref(), x.as_slice())
+                    .map_err(|e| e.to_string())?;
+                blas::compensated_symv_lower_into(0.0, &mut csy, 1.0, sym.as_ref(), x.as_slice())
                     .map_err(|e| e.to_string())?;
                 gmat.as_mut()
                     .copy_from(a.as_ref())
@@ -462,6 +468,60 @@ fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String>
         .map_err(|e| e.to_string())?;
     }
     let ab_f = &a_f * &b_f;
+
+    let gt_bytes = blas::gemmt_workspace_bytes(n, n, Par::Seq).map_err(|e| e.to_string())?;
+    let mut gt_lo1 = Mat::zeros(n, n);
+    blas::gemmt_lower_into(
+        0.0,
+        gt_lo1.as_mut(),
+        1.0,
+        a.as_ref(),
+        b.as_ref(),
+        Par::Seq,
+        &mut ws,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut gt_lo2 = Mat::zeros(n, n);
+    {
+        let frame = ws.try_scope(gt_bytes).map_err(|e| e.to_string())?;
+        blas::gemmt_lower_into_with_frame(
+            0.0,
+            gt_lo2.as_mut(),
+            1.0,
+            a.as_ref(),
+            b.as_ref(),
+            Par::Seq,
+            frame,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let mut gt_up1 = Mat::zeros(n, n);
+    blas::gemmt_upper_into(
+        0.0,
+        gt_up1.as_mut(),
+        1.0,
+        a.as_ref(),
+        b.as_ref(),
+        Par::Seq,
+        &mut ws,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut gt_up2 = Mat::zeros(n, n);
+    {
+        let frame = ws.try_scope(gt_bytes).map_err(|e| e.to_string())?;
+        blas::gemmt_upper_into_with_frame(
+            0.0,
+            gt_up2.as_mut(),
+            1.0,
+            a.as_ref(),
+            b.as_ref(),
+            Par::Seq,
+            frame,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let ab_lo_ref = Mat::from_fn(n, n, |i, j| if i >= j { ab_f[(i, j)] } else { 0.0 });
+    let ab_up_ref = Mat::from_fn(n, n, |i, j| if i <= j { ab_f[(i, j)] } else { 0.0 });
 
     let mut sl1 = Mat::zeros(n, n);
     syrk_lower_into(0.0, sl1.as_mut(), 1.0, a.as_ref(), Par::Seq, &mut ws)
@@ -605,6 +665,10 @@ fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String>
         .sum();
 
     let e_b3 = rel_frob_diff_ls_vs_faer(c_frame.as_ref(), ab_f.as_ref())
+        .max(rel_frob_diff_ls(gt_lo1.as_ref(), ab_lo_ref.as_ref()))
+        .max(rel_frob_diff_ls(gt_lo2.as_ref(), ab_lo_ref.as_ref()))
+        .max(rel_frob_diff_ls(gt_up1.as_ref(), ab_up_ref.as_ref()))
+        .max(rel_frob_diff_ls(gt_up2.as_ref(), ab_up_ref.as_ref()))
         .max(rel_frob_diff_ls_vs_faer(sl1.as_ref(), aat_f.as_ref()))
         .max(rel_frob_diff_ls_vs_faer(sl2.as_ref(), aat_f.as_ref()))
         .max(rel_frob_diff_ls_vs_faer(s2k.as_ref(), s2k_ref.as_ref()))
@@ -674,6 +738,52 @@ fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String>
                     gemm_into_with_frame(
                         0.0,
                         c_frame.as_mut(),
+                        1.0,
+                        a.as_ref(),
+                        b.as_ref(),
+                        Par::Seq,
+                        frame,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                blas::gemmt_lower_into(
+                    0.0,
+                    gt_lo1.as_mut(),
+                    1.0,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                {
+                    let frame = ws.try_scope(gt_bytes).map_err(|e| e.to_string())?;
+                    blas::gemmt_lower_into_with_frame(
+                        0.0,
+                        gt_lo2.as_mut(),
+                        1.0,
+                        a.as_ref(),
+                        b.as_ref(),
+                        Par::Seq,
+                        frame,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                blas::gemmt_upper_into(
+                    0.0,
+                    gt_up1.as_mut(),
+                    1.0,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                {
+                    let frame = ws.try_scope(gt_bytes).map_err(|e| e.to_string())?;
+                    blas::gemmt_upper_into_with_frame(
+                        0.0,
+                        gt_up2.as_mut(),
                         1.0,
                         a.as_ref(),
                         b.as_ref(),

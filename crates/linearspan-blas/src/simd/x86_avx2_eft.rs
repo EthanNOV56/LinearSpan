@@ -14,7 +14,7 @@ use std::arch::x86_64::{
     __m256d, __m256i, _mm256_add_epi32, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd,
     _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_max_epu32,
     _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd,
-    _mm256_setzero_si256, _mm256_sub_pd, _mm256_testz_si256,
+    _mm256_setzero_si256, _mm256_sub_pd, _mm256_testz_si256, _mm256_xor_pd,
 };
 
 use linearspan_core::{MatMut, MatRef, Result};
@@ -720,6 +720,123 @@ pub(crate) fn try_compensated_gemv_avx2(
     }
 
     Ok(false)
+}
+
+/// Fused single-pass AVX2+FMA symmetric-lower EFT segment kernel: sweeps one contiguous lower
+/// column tail `a[j+1..n, j]` (or lower row prefix `a[i, 0..i]`) once, simultaneously updating
+/// 4-lane `Dot2` AXPY accumulators `(s_seg, c_seg, m_seg)` with `alpha * a_seg[k] * x_piv` and
+/// reducing the mirrored strict-upper 4-lane `Dot2` inner product `alpha * (a_seg · x_seg)` into
+/// `(dot_s, dot_c, dot_m)` (`0`-ULP identical to `comp_gemv::sym_eft_segment_scalar`).
+#[target_feature(enable = "avx2,fma")]
+fn sym_eft_segment_avx2_fma<const UNIT_ALPHA: bool>(
+    alpha: f64,
+    x_piv: f64,
+    a_seg: &[f64],
+    x_seg: &[f64],
+    s_seg: &mut [f64],
+    c_seg: &mut [f64],
+    m_seg: &mut [f64],
+) -> (f64, f64, f64) {
+    let mask = abs_mask_pd();
+    let vxp = _mm256_set1_pd(x_piv);
+    let mut vds = _mm256_setzero_pd();
+    let mut vdc = _mm256_setzero_pd();
+    let mut vdm = _mm256_setzero_pd();
+
+    let (ca, ra) = a_seg.as_chunks::<4>();
+    let (cx, rx) = x_seg.as_chunks::<4>();
+    let (cs, rs) = s_seg.as_chunks_mut::<4>();
+    let (cc, rc) = c_seg.as_chunks_mut::<4>();
+    let (cm, rm) = m_seg.as_chunks_mut::<4>();
+
+    if UNIT_ALPHA {
+        let sign_v = if alpha < 0.0 {
+            _mm256_set1_pd(-0.0)
+        } else {
+            _mm256_setzero_pd()
+        };
+        for ((((a4, x4), s4), c4), m4) in ca.iter().zip(cx).zip(cs).zip(cc).zip(cm) {
+            let va = _mm256_xor_pd(loadu_pd4(a4), sign_v);
+            dot2_step_pd(&mut vds, &mut vdc, &mut vdm, va, loadu_pd4(x4), mask);
+            let (mut vs, mut vc, mut vm) = (loadu_pd4(s4), loadu_pd4(c4), loadu_pd4(m4));
+            dot2_step_pd(&mut vs, &mut vc, &mut vm, va, vxp, mask);
+            storeu_pd4(s4, vs);
+            storeu_pd4(c4, vc);
+            storeu_pd4(m4, vm);
+        }
+    } else {
+        let alpha_v = _mm256_set1_pd(alpha);
+        for ((((a4, x4), s4), c4), m4) in ca.iter().zip(cx).zip(cs).zip(cc).zip(cm) {
+            let va = loadu_pd4(a4);
+            dot2_scaled_step_pd::<false>(
+                &mut vds,
+                &mut vdc,
+                &mut vdm,
+                alpha_v,
+                va,
+                loadu_pd4(x4),
+                mask,
+            );
+            let (mut vs, mut vc, mut vm) = (loadu_pd4(s4), loadu_pd4(c4), loadu_pd4(m4));
+            dot2_scaled_step_pd::<false>(&mut vs, &mut vc, &mut vm, alpha_v, va, vxp, mask);
+            storeu_pd4(s4, vs);
+            storeu_pd4(c4, vc);
+            storeu_pd4(m4, vm);
+        }
+    }
+
+    let (mut ds, mut dc, mut dm) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    storeu_pd4(&mut ds, vds);
+    storeu_pd4(&mut dc, vdc);
+    storeu_pd4(&mut dm, vdm);
+
+    for (k, &ak_raw) in ra.iter().enumerate() {
+        if UNIT_ALPHA {
+            let ak = if alpha < 0.0 { -ak_raw } else { ak_raw };
+            dot2_tail_step(&mut ds[k], &mut dc[k], &mut dm[k], ak, rx[k]);
+            dot2_tail_step(&mut rs[k], &mut rc[k], &mut rm[k], ak, x_piv);
+        } else {
+            dot2_scaled_tail_step::<false>(
+                &mut ds[k], &mut dc[k], &mut dm[k], alpha, ak_raw, rx[k],
+            );
+            dot2_scaled_tail_step::<false>(
+                &mut rs[k], &mut rc[k], &mut rm[k], alpha, ak_raw, x_piv,
+            );
+        }
+    }
+
+    let l01 = merge_dot2_pair((ds[0], dc[0]), (ds[1], dc[1]));
+    let l23 = merge_dot2_pair((ds[2], dc[2]), (ds[3], dc[3]));
+    let (dot_s, dot_c) = merge_dot2_pair(l01, l23);
+    let dot_m = (dm[0] + dm[1]) + (dm[2] + dm[3]);
+    (dot_s, dot_c, dot_m)
+}
+
+/// Runtime-dispatched AVX2+FMA fused symmetric-lower EFT segment update (`0`-ULP scalar parity).
+#[inline]
+pub(crate) fn try_sym_eft_segment_avx2(
+    alpha: f64,
+    x_piv: f64,
+    a_seg: &[f64],
+    x_seg: &[f64],
+    s_seg: &mut [f64],
+    c_seg: &mut [f64],
+    m_seg: &mut [f64],
+) -> Option<(f64, f64, f64)> {
+    if !has_avx2_fma() {
+        return None;
+    }
+    if alpha == 1.0 || alpha == -1.0 {
+        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; all slices are bounds-checked.
+        Some(unsafe {
+            sym_eft_segment_avx2_fma::<true>(alpha, x_piv, a_seg, x_seg, s_seg, c_seg, m_seg)
+        })
+    } else {
+        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; all slices are bounds-checked.
+        Some(unsafe {
+            sym_eft_segment_avx2_fma::<false>(alpha, x_piv, a_seg, x_seg, s_seg, c_seg, m_seg)
+        })
+    }
 }
 
 // ============================================================================
@@ -1431,6 +1548,92 @@ mod tests {
         for j in 0..7 {
             for i in 0..9 {
                 assert_eq!(dst[(i, j)], a_cm[(i, j)] + b_rm[(i, j)]);
+            }
+        }
+    }
+
+    #[test]
+    fn sym_eft_segment_avx2_matches_scalar_to_zero_ulp_across_tails_and_alphas() {
+        if !has_avx2_fma() {
+            return;
+        }
+        for alpha in [1.0, -1.0, 0.3, -2.75] {
+            let x_piv = -1.375_f64;
+            for len in [0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 65] {
+                let mut a: Vec<f64> = (0..len)
+                    .map(|i| ((i * 17 + 5) as f64 * 0.41).sin() * 50.0)
+                    .collect();
+                let x: Vec<f64> = (0..len)
+                    .map(|i| ((i * 11 + 3) as f64 * 0.29).cos() * 12.0)
+                    .collect();
+                if len >= 9 {
+                    a[0] = 1e20;
+                    a[4] = -0.0;
+                    a[8] = -1e20;
+                }
+                let s_init: Vec<f64> = (0..len).map(|i| (i as f64) * 0.5 - 3.0).collect();
+                let c_init: Vec<f64> = (0..len).map(|i| (i as f64) * 1e-16).collect();
+                let m_init: Vec<f64> = (0..len).map(|i| (i as f64) * 2.0).collect();
+
+                let (mut s_avx, mut c_avx, mut m_avx) =
+                    (s_init.clone(), c_init.clone(), m_init.clone());
+                let (ds_a, dc_a, dm_a) = super::try_sym_eft_segment_avx2(
+                    alpha, x_piv, &a, &x, &mut s_avx, &mut c_avx, &mut m_avx,
+                )
+                .unwrap();
+
+                let (mut s_ref, mut c_ref, mut m_ref) = (s_init, c_init, m_init);
+                let (mut ds, mut dc, mut dm) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+                let unit = alpha == 1.0 || alpha == -1.0;
+                for idx in 0..len {
+                    let lane = idx & 3;
+                    if unit {
+                        let ak = if alpha < 0.0 { -a[idx] } else { a[idx] };
+                        for (sv, cv, mv, yv) in [
+                            (&mut ds[lane], &mut dc[lane], &mut dm[lane], x[idx]),
+                            (&mut s_ref[idx], &mut c_ref[idx], &mut m_ref[idx], x_piv),
+                        ] {
+                            let p = ak * yv;
+                            let ep = ak.mul_add(yv, -p);
+                            let t = *sv + p;
+                            let v = t - *sv;
+                            let es = (*sv - (t - v)) + (p - v);
+                            *sv = t;
+                            *cv += ep + es;
+                            *mv += p.abs();
+                        }
+                    } else {
+                        for (sv, cv, mv, yv) in [
+                            (&mut ds[lane], &mut dc[lane], &mut dm[lane], x[idx]),
+                            (&mut s_ref[idx], &mut c_ref[idx], &mut m_ref[idx], x_piv),
+                        ] {
+                            let p = a[idx] * yv;
+                            let ep = a[idx].mul_add(yv, -p);
+                            let q = alpha * p;
+                            let ql = alpha.mul_add(p, -q);
+                            let eq = alpha.mul_add(ep, ql);
+                            let t = *sv + q;
+                            let v = t - *sv;
+                            let es = (*sv - (t - v)) + (q - v);
+                            *sv = t;
+                            *cv += eq + es;
+                            *mv += q.abs();
+                        }
+                    }
+                }
+                let l01 = super::merge_dot2_pair((ds[0], dc[0]), (ds[1], dc[1]));
+                let l23 = super::merge_dot2_pair((ds[2], dc[2]), (ds[3], dc[3]));
+                let (ds_r, dc_r) = super::merge_dot2_pair(l01, l23);
+                let dm_r = (dm[0] + dm[1]) + (dm[2] + dm[3]);
+
+                assert_eq!(ds_a.to_bits(), ds_r.to_bits(), "alpha={alpha}, len={len}");
+                assert_eq!(dc_a.to_bits(), dc_r.to_bits(), "alpha={alpha}, len={len}");
+                assert_eq!(dm_a.to_bits(), dm_r.to_bits(), "alpha={alpha}, len={len}");
+                for idx in 0..len {
+                    assert_eq!(s_avx[idx].to_bits(), s_ref[idx].to_bits());
+                    assert_eq!(c_avx[idx].to_bits(), c_ref[idx].to_bits());
+                    assert_eq!(m_avx[idx].to_bits(), m_ref[idx].to_bits());
+                }
             }
         }
     }

@@ -832,6 +832,60 @@ impl Fixtures {
         Ok(())
     }
 
+    fn wave3_exact(&mut self) -> Result<(), String> {
+        // Compensated symmetric-lower SYMV vs exact Fraction arithmetic across col/row layouts
+        // with poisoned strict-upper NaN isolation.
+        let sentinel = f64::from_bits(f64::NAN.to_bits() | 0x6789);
+        let sym_full = Mat::from_row_major_slice(
+            &[
+                2.0, -1e20, 0.5, -0.5, //
+                -1e20, 0.25, 1e20, 1.0, //
+                0.5, 1e20, 3.0, -2.0, //
+                -0.5, 1.0, -2.0, 5.0, //
+            ],
+            4,
+            4,
+        )
+        .map_err(|e| format!("sym_full: {e}"))?;
+        let mut sym_poison_cm = sym_full.clone();
+        for j in 0..4 {
+            for i in 0..j {
+                sym_poison_cm[(i, j)] = sentinel;
+            }
+        }
+        let sym_poison_rm = sym_poison_cm.to_row_major();
+        let x_sym = [1.0, 1.0, 1.0, 1.0];
+        let y_sym_init = [-1e20, 10.0, 1e20, 3.5];
+        let (alpha_s, beta_s) = (1.5_f64, -1.5_f64);
+        let mut y_sym_cm = y_sym_init;
+        let mut y_sym_rm = y_sym_init;
+        blas::compensated_symv_lower_into(
+            beta_s,
+            &mut y_sym_cm,
+            alpha_s,
+            sym_poison_cm.as_ref(),
+            &x_sym,
+        )
+        .map_err(|e| format!("compensated_symv_lower_into cm: {e}"))?;
+        blas::compensated_symv_lower_into(
+            beta_s,
+            &mut y_sym_rm,
+            alpha_s,
+            sym_poison_rm.as_ref(),
+            &x_sym,
+        )
+        .map_err(|e| format!("compensated_symv_lower_into rm: {e}"))?;
+
+        self.vector(&[alpha_s, beta_s]);
+        self.matrix(sym_full.as_ref());
+        self.vector(&x_sym);
+        self.vector(&y_sym_init);
+        self.vector(&y_sym_cm);
+        self.vector(&y_sym_rm);
+
+        Ok(())
+    }
+
     fn extended_scipy(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let mut ws = Workspace::new();
 
@@ -1139,6 +1193,105 @@ impl Fixtures {
             self.matrix(qt_rhs.as_ref());
         }
 
+        // 9. Blocked triangular-output GEMMT (lower & upper, Workspace & WorkspaceFrame, 1T == 2T == 4T)
+        //    with strict unread-triangle NaN sentinel isolation across non-power-of-two blocks.
+        {
+            let (n, k) = (75_usize, 53_usize);
+            let a = gen_dense(n, k, 2001);
+            let b = gen_dense(k, n, 2002);
+            let c0 = gen_dense(n, n, 2003);
+            let (alpha, beta) = (1.25_f64, -0.5_f64);
+            let sentinel = f64::from_bits(f64::NAN.to_bits() | 0x3333);
+
+            let mut c_lo = c0.clone();
+            let mut c_up = c0.to_row_major();
+            for j in 0..n {
+                for i in 0..j {
+                    c_lo[(i, j)] = sentinel;
+                }
+                for i in (j + 1)..n {
+                    c_up[(i, j)] = sentinel;
+                }
+            }
+            let mut c_lo_fr = c_lo.clone();
+            let mut c_up_fr = c_up.clone();
+
+            blas::gemmt_lower_into(
+                beta,
+                c_lo.as_mut(),
+                alpha,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )?;
+            blas::gemmt_upper_into(
+                beta,
+                c_up.as_mut(),
+                alpha,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )?;
+
+            let fbytes = blas::gemmt_workspace_bytes(n, k, Par::Threads(4))?;
+            let mut fws = Workspace::with_capacity_bytes(fbytes)?;
+            blas::gemmt_lower_into_with_frame(
+                beta,
+                c_lo_fr.as_mut(),
+                alpha,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Threads(4),
+                fws.scope(),
+            )?;
+            blas::gemmt_upper_into_with_frame(
+                beta,
+                c_up_fr.as_mut(),
+                alpha,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Threads(4),
+                fws.scope(),
+            )?;
+
+            for j in 0..n {
+                for i in 0..n {
+                    if i >= j {
+                        if c_lo[(i, j)].to_bits() != c_lo_fr[(i, j)].to_bits() {
+                            return Err("gemmt_lower 1T vs 4T bitwise mismatch".into());
+                        }
+                    } else if c_lo[(i, j)].to_bits() != sentinel.to_bits()
+                        || c_lo_fr[(i, j)].to_bits() != sentinel.to_bits()
+                    {
+                        return Err("gemmt_lower touched strict upper triangle".into());
+                    } else {
+                        c_lo[(i, j)] = 0.0;
+                    }
+
+                    if i <= j {
+                        if c_up[(i, j)].to_bits() != c_up_fr[(i, j)].to_bits() {
+                            return Err("gemmt_upper 1T vs 4T bitwise mismatch".into());
+                        }
+                    } else if c_up[(i, j)].to_bits() != sentinel.to_bits()
+                        || c_up_fr[(i, j)].to_bits() != sentinel.to_bits()
+                    {
+                        return Err("gemmt_upper touched strict lower triangle".into());
+                    } else {
+                        c_up[(i, j)] = 0.0;
+                    }
+                }
+            }
+
+            self.vector(&[alpha, beta]);
+            self.matrix(a.as_ref());
+            self.matrix(b.as_ref());
+            self.matrix(c0.as_ref());
+            self.matrix(c_lo.as_ref());
+            self.matrix(c_up.as_ref());
+        }
+
         Ok(())
     }
 }
@@ -1168,6 +1321,7 @@ pub(crate) fn run() -> Result<bool, String> {
     crate::nist::append_nist(&mut fixtures)?;
     fixtures.analytic()?;
     fixtures.v014_exact()?;
+    fixtures.wave3_exact()?;
 
     let mut cmd = if std::path::Path::new("crates/linearspan-bench/.venv/bin/python3").is_file() {
         Command::new("crates/linearspan-bench/.venv/bin/python3")
