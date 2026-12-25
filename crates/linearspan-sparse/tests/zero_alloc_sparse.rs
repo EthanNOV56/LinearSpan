@@ -596,5 +596,139 @@ fn main() -> Result<(), String> {
         }
     }
     check_zero_allocs("mixed scale solve_spd_cg_into", alloc_count())?;
+
+    // Relaxed supernodal BLAS-3 SparseCholesky (3D 12x12x12 grid, N = 1,728): verify strictly 0
+    // heap allocations across diagonally-dominant recursive BLAS-3 refactor_into, non-dominant
+    // PivotProbe BLAS-3 refactor_into, ordinary <-> 1e-300 extreme-scale transitions, solve_into,
+    // solve_mat_into (K = 17), selected_inverse_into, inverse_diag_into, and trace(A^-1 B).
+    let side_3d = 12_usize;
+    let n_3d = side_3d * side_3d * side_3d;
+    let mut trip_3d = Vec::with_capacity(4 * n_3d);
+    let mut trip_3d_nondom = Vec::with_capacity(4 * n_3d);
+    let mut trip_3d_ext = Vec::with_capacity(4 * n_3d);
+    for z in 0..side_3d {
+        for y in 0..side_3d {
+            for x_coord in 0..side_3d {
+                let u = (z * side_3d + y) * side_3d + x_coord;
+                let d_dom = 6.05 + 0.001 * ((u % 7) as f64);
+                let d_nondom = 6.000_01;
+                trip_3d.push((u, u, d_dom));
+                trip_3d_nondom.push((u, u, d_nondom));
+                trip_3d_ext.push((u, u, d_dom * 1e-300));
+                for (cond, v) in [
+                    (x_coord + 1 < side_3d, u + 1),
+                    (y + 1 < side_3d, u + side_3d),
+                    (z + 1 < side_3d, u + side_3d * side_3d),
+                ] {
+                    if cond {
+                        trip_3d.push((v, u, -1.0));
+                        trip_3d_nondom.push((v, u, -1.0));
+                        trip_3d_ext.push((v, u, -1e-300));
+                    }
+                }
+            }
+        }
+    }
+    let csc_3d = CscMat::from_triplets(n_3d, n_3d, &trip_3d).map_err(|e| e.to_string())?;
+    let csc_3d_nondom =
+        CscMat::from_triplets(n_3d, n_3d, &trip_3d_nondom).map_err(|e| e.to_string())?;
+    let csc_3d_ext = CscMat::from_triplets(n_3d, n_3d, &trip_3d_ext).map_err(|e| e.to_string())?;
+
+    let sym_3d = SymbolicSparseCholesky::analyze(csc_3d.as_view()).map_err(|e| e.to_string())?;
+    let k_3d = 17_usize;
+    let mut sup_ws = Workspace::new();
+    let mut sup_chol = SparseCholesky::factor_with_symbolic(&sym_3d, csc_3d.as_view(), &mut sup_ws)
+        .map_err(|e| e.to_string())?;
+    let sup_ws_bytes = sym_3d
+        .factor_workspace_bytes()
+        .map_err(|e| e.to_string())?
+        .max(
+            sup_chol
+                .solve_mat_workspace_bytes(k_3d)
+                .map_err(|e| e.to_string())?,
+        )
+        .max(
+            sup_chol
+                .selinv_workspace_bytes()
+                .map_err(|e| e.to_string())?,
+        );
+    let mut sup_ws = Workspace::with_capacity_bytes(sup_ws_bytes).map_err(|e| e.to_string())?;
+    let mut selinv_3d = sup_chol.selected_inverse().map_err(|e| e.to_string())?;
+    let mut inv_diag_3d = vec![0.0_f64; n_3d];
+    let rhs_3d: Vec<f64> = (0..n_3d).map(|i| ((i as f64) * 0.19).sin() + 0.5).collect();
+    let rhs_3d_ext: Vec<f64> = rhs_3d.iter().map(|&v| v * 1e-300).collect();
+    let mut out_3d = vec![0.0_f64; n_3d];
+    let mut work_3d = vec![0.0_f64; n_3d];
+    let b_3d: Vec<f64> = (0..(n_3d * k_3d))
+        .map(|idx| ((idx as f64) * 0.11).cos())
+        .collect();
+    let b_3d_ext: Vec<f64> = b_3d.iter().map(|&v| v * 1e-300).collect();
+    let b_3d_view = MatRef::from_col_major_slice(&b_3d, n_3d, k_3d).map_err(|e| e.to_string())?;
+    let b_3d_ext_view =
+        MatRef::from_col_major_slice(&b_3d_ext, n_3d, k_3d).map_err(|e| e.to_string())?;
+    let mut x_3d_buf = vec![0.0_f64; n_3d * k_3d];
+
+    reset_alloc_count();
+    for _ in 0..3 {
+        sup_chol
+            .refactor_into(csc_3d.as_view(), &mut sup_ws)
+            .map_err(|e| e.to_string())?;
+        sup_chol
+            .solve_into(&rhs_3d, &mut out_3d, &mut work_3d)
+            .map_err(|e| e.to_string())?;
+        {
+            let x_mat = MatMut::from_col_major_slice_mut(&mut x_3d_buf, n_3d, k_3d)
+                .map_err(|e| e.to_string())?;
+            sup_chol
+                .solve_mat_into(b_3d_view, x_mat, &mut sup_ws)
+                .map_err(|e| e.to_string())?;
+        }
+        sup_chol
+            .selected_inverse_into(&mut selinv_3d, &mut sup_ws)
+            .map_err(|e| e.to_string())?;
+        sup_chol
+            .inverse_diag_into(&mut inv_diag_3d, &mut sup_ws)
+            .map_err(|e| e.to_string())?;
+        let tr_3d =
+            sparse_spd_trace_ainv_b_with_workspace(&sup_chol, csc_3d.as_view(), &mut sup_ws)
+                .map_err(|e| e.to_string())?;
+        if (tr_3d - n_3d as f64).abs() > 1e-9 {
+            return Err(format!("unexpected 3D supernodal trace {tr_3d}"));
+        }
+
+        // Non-diagonally-dominant PivotProbe BLAS-3 supernodal path:
+        sup_chol
+            .refactor_into(csc_3d_nondom.as_view(), &mut sup_ws)
+            .map_err(|e| e.to_string())?;
+        sup_chol
+            .solve_into(&rhs_3d, &mut out_3d, &mut work_3d)
+            .map_err(|e| e.to_string())?;
+
+        // Extreme 1e-300 equilibrated supernodal path:
+        sup_chol
+            .refactor_into(csc_3d_ext.as_view(), &mut sup_ws)
+            .map_err(|e| e.to_string())?;
+        sup_chol
+            .solve_into(&rhs_3d_ext, &mut out_3d, &mut work_3d)
+            .map_err(|e| e.to_string())?;
+        {
+            let x_mat = MatMut::from_col_major_slice_mut(&mut x_3d_buf, n_3d, k_3d)
+                .map_err(|e| e.to_string())?;
+            sup_chol
+                .solve_mat_into(b_3d_ext_view, x_mat, &mut sup_ws)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    check_zero_allocs(
+        "3D supernodal SparseCholesky::{refactor_into (dom/nondom/1e-300), solve_into, solve_mat_into, selected_inverse_into, inverse_diag_into}",
+        alloc_count(),
+    )?;
+    if sup_ws.capacity_bytes() != sup_ws_bytes {
+        return Err(format!(
+            "sup_ws unexpectedly grew from {sup_ws_bytes} to {}",
+            sup_ws.capacity_bytes()
+        ));
+    }
+
     Ok(())
 }

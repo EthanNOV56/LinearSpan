@@ -760,3 +760,48 @@ fn dense_factor_controls_deferral_preserves_exact_elimination_lnz_and_fails_clos
         assert_eq!(sym.nnz_l(), ord.estimated_lnz());
     }
 }
+
+#[test]
+fn symbolic_cholesky_3d_supernodal_preserves_exact_amd_lnz_and_strict_upper_isolation() {
+    let side = 12_usize;
+    let n = side * side * side;
+    let mut lower_trip = Vec::with_capacity(4 * n);
+    let mut noisy_upper_trip = Vec::with_capacity(7 * n);
+    for z in 0..side {
+        for y in 0..side {
+            for x in 0..side {
+                let u = (z * side + y) * side + x;
+                lower_trip.push((u, u, 6.1));
+                noisy_upper_trip.push((u, u, 6.1));
+                if u + 5 < n {
+                    // Unread strict-upper structural edge (`row < col`) that does not exist in lower triangle.
+                    noisy_upper_trip.push((u, u + 5, 999.0));
+                }
+                for (cond, v) in [
+                    (x + 1 < side, u + 1),
+                    (y + 1 < side, u + side),
+                    (z + 1 < side, u + side * side),
+                ] {
+                    if cond {
+                        lower_trip.push((v, u, -1.0));
+                        noisy_upper_trip.push((v, u, -1.0));
+                    }
+                }
+            }
+        }
+    }
+    let lower_csc = CscMat::from_triplets(n, n, &lower_trip).unwrap();
+    let noisy_csc = CscMat::from_triplets(n, n, &noisy_upper_trip).unwrap();
+
+    let ord_lower = amd_order_csc(lower_csc.as_view()).unwrap();
+    let sym_lower =
+        linearspan_sparse::SymbolicSparseCholesky::analyze(lower_csc.as_view()).unwrap();
+    let sym_noisy =
+        linearspan_sparse::SymbolicSparseCholesky::analyze(noisy_csc.as_view()).unwrap();
+
+    assert_eq!(sym_lower, sym_noisy);
+    assert_eq!(sym_lower.perm(), ord_lower.perm());
+    assert_eq!(sym_lower.inv_perm(), ord_lower.inv_perm());
+    assert_eq!(sym_lower.nnz_l(), ord_lower.estimated_lnz());
+    assert_eq!(sym_lower.col_ptr()[n], sym_lower.nnz_l());
+}

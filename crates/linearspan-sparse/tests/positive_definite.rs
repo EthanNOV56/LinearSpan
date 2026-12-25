@@ -153,3 +153,80 @@ fn tiny_positive_minor_has_exactly_zero_mixed_edge() {
     let want_tr_inv = inv_00 + inv_11 + inv_22;
     assert!((tr_inv / want_tr_inv - 1.0).abs() < 1e-13);
 }
+
+#[test]
+fn supernodal_3d_grid_certifies_nondominant_spd_and_fails_closed_on_indefinite_refactor() {
+    let side = 12_usize;
+    let n = side * side * side;
+    let build_shifted = |diag_val: f64| -> CscMat {
+        let mut triplets = Vec::with_capacity(4 * n);
+        for z in 0..side {
+            for y in 0..side {
+                for x in 0..side {
+                    let u = (z * side + y) * side + x;
+                    triplets.push((u, u, diag_val));
+                    if x + 1 < side {
+                        triplets.push((u + 1, u, -1.0));
+                    }
+                    if y + 1 < side {
+                        triplets.push((u + side, u, -1.0));
+                    }
+                    if z + 1 < side {
+                        triplets.push((u + side * side, u, -1.0));
+                    }
+                }
+            }
+        }
+        CscMat::from_triplets(n, n, &triplets).unwrap()
+    };
+
+    // 1. Positive definite 3D Dirichlet Laplacian without Gershgorin margin (`diag = 6.0`,
+    //    interior off-diagonal sum = `6.0`, SPD because Dirichlet boundary conditions raise the
+    //    smallest eigenvalue strictly above 0): exercises the non-dominant `PivotProbe` supernodal
+    //    BLAS-3 path.
+    let spd_nondom = build_shifted(6.0);
+    let fresh = SparseCholesky::factor(&spd_nondom).unwrap();
+    let sym = SymbolicSparseCholesky::analyze(spd_nondom.as_view()).unwrap();
+    let mut ws = Workspace::new();
+    let mut chol =
+        SparseCholesky::factor_with_symbolic(&sym, spd_nondom.as_view(), &mut ws).unwrap();
+    assert_eq!(chol.log_det().to_bits(), fresh.log_det().to_bits());
+
+    let rhs: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.17).sin() - 0.25).collect();
+    let sol = chol.solve(&rhs).unwrap();
+    let mut ax = vec![0.0_f64; n];
+    for c in 0..n {
+        if let Some((rows, vals)) = spd_nondom.col_entries(c) {
+            for (&r, &v) in rows.iter().zip(vals) {
+                ax[r] += v * sol[c];
+                if r != c {
+                    ax[c] += v * sol[r];
+                }
+            }
+        }
+    }
+    let res_sq: f64 = ax.iter().zip(&rhs).map(|(a, b)| (a - b) * (a - b)).sum();
+    let rhs_sq: f64 = rhs.iter().map(|b| b * b).sum();
+    assert!((res_sq / rhs_sq).sqrt() <= 1e-12);
+
+    // 2. Indefinite shift (`diag = 5.5 > 0`, all diagonals positive, fails mid-elimination Schur
+    //    complement): must reject with `NotPositiveDefinite`, invalidate `chol`, and recover
+    //    cleanly to `0`-ULP parity on subsequent valid `refactor_into`.
+    let indef = build_shifted(5.5);
+    assert!(matches!(
+        SparseCholesky::factor(&indef),
+        Err(Error::NotPositiveDefinite { .. })
+    ));
+    assert!(matches!(
+        chol.refactor_into(indef.as_view(), &mut ws),
+        Err(Error::NotPositiveDefinite { .. })
+    ));
+    assert!(matches!(chol.solve(&rhs), Err(Error::InvalidInput { .. })));
+    assert!(matches!(
+        chol.selected_inverse(),
+        Err(Error::InvalidInput { .. })
+    ));
+
+    chol.refactor_into(spd_nondom.as_view(), &mut ws).unwrap();
+    assert_eq!(chol.log_det().to_bits(), fresh.log_det().to_bits());
+}

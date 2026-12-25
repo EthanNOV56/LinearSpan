@@ -18,6 +18,7 @@
 
 mod selinv;
 mod solve_mat;
+mod supernodal;
 mod symbolic;
 
 pub use selinv::{SparseSelInv, sparse_spd_trace_ainv_b, sparse_spd_trace_ainv_b_with_workspace};
@@ -318,7 +319,7 @@ impl SparseCholesky {
 
         let sym = SymbolicSparseCholesky::analyze(a)?;
         let mut ws = Workspace::new();
-        Self::factor_with_symbolic(&sym, a, &mut ws)
+        Self::factor_with_symbolic_inner(&sym, a, &mut ws, true)
     }
 
     /// Factorize a symmetric positive definite [`CscView`] reusing a precomputed
@@ -341,6 +342,15 @@ impl SparseCholesky {
         symbolic: &SymbolicSparseCholesky,
         a: CscView<'_, f64>,
         ws: &mut Workspace,
+    ) -> Result<Self> {
+        Self::factor_with_symbolic_inner(symbolic, a, ws, false)
+    }
+
+    fn factor_with_symbolic_inner(
+        symbolic: &SymbolicSparseCholesky,
+        a: CscView<'_, f64>,
+        ws: &mut Workspace,
+        pattern_prechecked: bool,
     ) -> Result<Self> {
         let n = symbolic.len();
         if a.nrows() != n {
@@ -368,7 +378,7 @@ impl SparseCholesky {
             probes_buf: filled_vec(n, PivotProbe::default())?,
             certified_buf: Vec::new(),
         };
-        chol.refactor_into(a, ws)?;
+        chol.refactor_into_inner(a, ws, pattern_prechecked)?;
         Ok(chol)
     }
 
@@ -410,6 +420,15 @@ impl SparseCholesky {
     /// - [`Error::AllocationFailed`] if `ws` must grow and allocation fails, or
     /// - [`Error::NumericalInstability`] if scaling or arithmetic overflows/underflows.
     pub fn refactor_into(&mut self, a: CscView<'_, f64>, ws: &mut Workspace) -> Result<()> {
+        self.refactor_into_inner(a, ws, false)
+    }
+
+    fn refactor_into_inner(
+        &mut self,
+        a: CscView<'_, f64>,
+        ws: &mut Workspace,
+        pattern_prechecked: bool,
+    ) -> Result<()> {
         let n = self.symbolic.inner.n;
         if a.nrows() != n {
             return Err(Error::DimensionMismatch {
@@ -445,14 +464,16 @@ impl SparseCholesky {
                     rows.partition_point(|&r| r < col)
                 };
                 let got_lower = &rows[off..];
-                let exp_lower =
-                    &sym.lower_row_idx[sym.lower_col_ptr[col]..sym.lower_col_ptr[col + 1]];
-                if got_lower != exp_lower {
-                    return Err(Error::InvalidInput {
-                        detail: format!(
-                            "SparseCholesky refactor_into lower-triangle sparsity pattern mismatch at column {col}"
-                        ),
-                    });
+                if !pattern_prechecked {
+                    let exp_lower =
+                        &sym.lower_row_idx[sym.lower_col_ptr[col]..sym.lower_col_ptr[col + 1]];
+                    if got_lower != exp_lower {
+                        return Err(Error::InvalidInput {
+                            detail: format!(
+                                "SparseCholesky refactor_into lower-triangle sparsity pattern mismatch at column {col}"
+                            ),
+                        });
+                    }
                 }
                 let diag = if got_lower.first() == Some(&col) {
                     values[start + off]
@@ -472,6 +493,140 @@ impl SparseCholesky {
         let lower_nnz = self.symbolic.inner.lower_row_idx.len();
         let req = self.symbolic.factor_workspace_bytes()?;
         let frame = ws.try_scope(req)?;
+
+        if self.symbolic.inner.supernodal.is_some() {
+            let (n_super, max_front_elems, peak_l21_elems, max_contrib, max_height) = self
+                .symbolic
+                .inner
+                .supernodal
+                .as_ref()
+                .map_or((0, 0, 0, 0, 0), |s| {
+                    (
+                        s.n_super,
+                        s.max_front_elems,
+                        s.peak_l21_elems,
+                        s.max_contrib_elems,
+                        s.max_front_height,
+                    )
+                });
+
+            let (c_values, frame) = frame.try_alloc::<f64>(lower_nnz)?;
+            let (orig_diag, frame) = frame.try_alloc::<f64>(n)?;
+            let (front_buf, frame) = frame.try_alloc::<f64>(max_front_elems)?;
+            let (l21_buf, frame) = frame.try_alloc::<f64>(peak_l21_elems)?;
+            let (contrib_buf, frame) = frame.try_alloc::<f64>(max_contrib)?;
+            let (row_map, frame) = frame.try_alloc::<u32>(n)?;
+            let (rel_rows, frame) = frame.try_alloc::<u32>(max_height)?;
+            let (desc_meta, frame) = frame.try_alloc::<u32>(n_super.saturating_mul(3))?;
+            let (temp_exps, blas_frame) = frame.try_alloc::<u32>(n)?;
+
+            // Phase 2 (supernodal): Compute optional binary equilibration and stage scaled entries
+            // into `c_values` and `orig_diag` before mutating `self`.
+            {
+                let sym = &*self.symbolic.inner;
+                if extreme {
+                    for (col, slot) in temp_exps.iter_mut().enumerate() {
+                        let start = col_ptr[col];
+                        let rows = &row_idx[start..col_ptr[col + 1]];
+                        let off = if rows.first() == Some(&col) {
+                            0
+                        } else {
+                            rows.partition_point(|&r| r < col)
+                        };
+                        let d = values[start + off];
+                        *slot = (-pow2_exponent(d).div_euclid(2)) as u32;
+                    }
+                }
+                for orig_col in 0..n {
+                    let start = col_ptr[orig_col];
+                    let end = col_ptr[orig_col + 1];
+                    let rows = &row_idx[start..end];
+                    let off = if rows.first() == Some(&orig_col) {
+                        0
+                    } else {
+                        rows.partition_point(|&r| r < orig_col)
+                    };
+                    let vals = &values[start + off..end];
+                    let sym_base = sym.lower_col_ptr[orig_col];
+                    let lower_rows = &sym.lower_row_idx[sym_base..sym.lower_col_ptr[orig_col + 1]];
+                    let e_col = if extreme {
+                        temp_exps[orig_col] as i32
+                    } else {
+                        0
+                    };
+                    let pcol = sym.inv_perm[orig_col];
+                    for (idx, (&orig_row, &val)) in lower_rows.iter().zip(vals).enumerate() {
+                        let scaled_val = if extreme {
+                            checked_scale(val, (temp_exps[orig_row] as i32) + e_col)?
+                        } else {
+                            val
+                        };
+                        c_values[sym.c_map[sym_base + idx]] = scaled_val;
+                        if orig_row == orig_col {
+                            orig_diag[pcol] = scaled_val;
+                        }
+                    }
+                }
+            }
+
+            // Phase 3 (supernodal): Commit scaling state and execute left-looking BLAS-3 supernodal
+            // Cholesky with L2/L3-hot `front_buf`, compact multifrontal `l21_buf` stack, and
+            // immediate per-supernode exact-CSC extraction into `self.l_values`.
+            self.valid = false;
+            self.fused = false;
+            self.scaled = extreme;
+            if extreme {
+                for (dst, &src) in self.scale_exps.iter_mut().zip(temp_exps.iter()) {
+                    *dst = src as i32;
+                }
+            }
+            self.certified_buf.clear();
+
+            let sym_arc = self.symbolic.inner.clone();
+            let Some(ref sn) = sym_arc.supernodal else {
+                return Err(Error::NumericalInstability {
+                    detail: "missing supernodal symbolic metadata".to_owned(),
+                });
+            };
+
+            let mut probes = std::mem::take(&mut self.probes_buf);
+            let result = with_fma(
+                #[inline(always)]
+                || {
+                    supernodal::factor_supernodal(
+                        &sym_arc,
+                        sn,
+                        &mut self.l_values,
+                        &mut self.fused,
+                        self.scaled,
+                        &self.scale_exps,
+                        &mut probes,
+                        c_values,
+                        orig_diag,
+                        front_buf,
+                        l21_buf,
+                        contrib_buf,
+                        row_map,
+                        rel_rows,
+                        desc_meta,
+                        blas_frame,
+                    )
+                },
+            );
+            self.probes_buf = probes;
+            return match result {
+                Ok(log_det) => {
+                    self.log_det = log_det;
+                    self.valid = true;
+                    Ok(())
+                }
+                Err(err) => {
+                    self.log_det = f64::NAN;
+                    Err(err)
+                }
+            };
+        }
+
         let (c_values, frame) = frame.try_alloc::<f64>(lower_nnz)?;
         let (x, frame) = frame.try_alloc_zeroed::<f64>(n)?;
         let (col_write, frame) = frame.try_alloc::<usize>(n)?;
