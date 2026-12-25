@@ -53,14 +53,18 @@ pub(super) const WOODBURY_PANEL_NB: usize = 32;
 #[cfg(miri)]
 pub(super) const WOODBURY_PANEL_NB: usize = 16;
 
-/// Minimum `N * r^2` work units (~`2M` work units per worker across 4 workers, matching L1 BLIS
-/// `SYRK_SLAB_FMAS`) before entering a multi-threaded `Par::with_batch` pool scope during
-/// capacitance factorization. Keeps sub-`200 us` factorizations free of thread-wakeup latency.
-const PAR_FACTOR_WORK_MIN: u128 = 8_000_000;
+/// Minimum FLOP-proportional work units (`work_mult * N * r^2`, where `work_mult = 1` for
+/// `D + alpha * B^T * B` and `2` for `D + U * M * U^T`) and sample count (`N > CAP_GRAM_SAMPLE_KC`)
+/// before dispatching fused sample-block capacitance reduction across multiple worker threads.
+const PAR_FACTOR_WORK_MIN: u128 = 1_500_000;
 
 #[inline]
-fn effective_factor_par(n: usize, r: usize, par: Par) -> Par {
-    let work = (n as u128)
+fn effective_factor_par(n: usize, r: usize, work_mult: u128, par: Par) -> Par {
+    if n <= capacitance::CAP_GRAM_SAMPLE_KC {
+        return Par::Seq;
+    }
+    let work = work_mult
+        .saturating_mul(n as u128)
         .saturating_mul(r as u128)
         .saturating_mul(r as u128);
     if work < PAR_FACTOR_WORK_MIN {
@@ -291,6 +295,11 @@ pub struct LowRankWoodbury {
     backend: WoodburyBackend,
 }
 
+enum CapStage {
+    Done { w_mat: Mat<f64>, chol_s: Cholesky },
+    FallbackQr,
+}
+
 impl LowRankWoodbury {
     #[inline]
     fn from_stabilized_qr(
@@ -309,22 +318,45 @@ impl LowRankWoodbury {
         }
     }
 
-    fn finish_capacitance(
+    #[inline]
+    fn from_capacitance(
+        dim: usize,
+        rank_dim: usize,
         alpha: f64,
-        log_det: &mut ExactAccumulator,
+        log_det: f64,
         inv_diag: Vec<f64>,
         w_mat: Mat<f64>,
-        s_mat: &mut Mat<f64>,
+        chol_s: Cholesky,
+    ) -> Result<Self> {
+        Ok(Self {
+            dim,
+            rank_dim,
+            ws_bytes: Workspace::bytes_for::<f64>(rank_dim)?,
+            log_det,
+            backend: WoodburyBackend::Capacitance {
+                alpha,
+                inv_diag,
+                w_mat,
+                chol_s,
+            },
+        })
+    }
+
+    fn finish_capacitance_stage(
+        n: usize,
+        log_det: &mut ExactAccumulator,
+        mut s_mat: Mat<f64>,
+        w_src: capacitance::WScratch<'_>,
         par: Par,
-    ) -> Result<Option<Self>> {
-        let (n, r) = w_mat.shape();
+    ) -> Result<CapStage> {
+        let r = s_mat.nrows();
         let mut max_s_diag = 1.0_f64;
         for k in 0..r {
             s_mat[(k, k)] += 1.0;
             max_s_diag = max_s_diag.max(s_mat[(k, k)]);
         }
         if max_s_diag > CAPACITANCE_FAST_MAX_RATIO {
-            return Ok(None);
+            return Ok(CapStage::FallbackQr);
         }
         let chol_par = if auto_factor_par(r, r) == Par::Seq {
             Par::Seq
@@ -332,26 +364,16 @@ impl LowRankWoodbury {
             par
         };
         let Ok(chol_s) = Cholesky::factor_with_par(s_mat.as_ref(), chol_par) else {
-            return Ok(None);
+            return Ok(CapStage::FallbackQr);
         };
+        let w_mat = capacitance::materialize_w_from_scratch(w_src, n, r, par)?;
         let l_s = chol_s.lower_factor();
         for k in 0..r {
             let ln_l = l_s[(k, k)].ln();
             log_det.add(ln_l);
             log_det.add(ln_l);
         }
-        Ok(Some(Self {
-            dim: n,
-            rank_dim: r,
-            ws_bytes: Workspace::bytes_for::<f64>(r)?,
-            log_det: log_det.finalize(),
-            backend: WoodburyBackend::Capacitance {
-                alpha,
-                inv_diag,
-                w_mat,
-                chol_s,
-            },
-        }))
+        Ok(CapStage::Done { w_mat, chol_s })
     }
 
     /// Factor $H = \operatorname{diag}(\text{diag}) + \alpha B^\top B$ for positive diagonal
@@ -402,37 +424,48 @@ impl LowRankWoodbury {
             && let Some((mut d_info, inv_diag)) = try_fast_positive_diag(diag)
         {
             if d_info.max <= CAPACITANCE_FAST_MAX_RATIO * d_info.min {
-                let eff_par = effective_factor_par(n, r, par);
-                let (maybe_w, mut s_mat) = eff_par.with_batch(|batch| -> Result<_> {
-                    let Some(w_mat) = capacitance::try_build_w_from_b(b, &inv_diag, batch)? else {
-                        return Ok((None, Mat::zeros(0, 0)));
-                    };
-                    let s = capacitance::compute_capacitance_gram_lower(
+                let eff_par = effective_factor_par(n, r, 1, par);
+                let stage = capacitance::with_owned_woodbury_scratch(|ws| {
+                    capacitance::try_capacitance_from_b(
                         alpha,
                         b,
-                        w_mat.as_ref(),
-                        batch,
-                    )?;
-                    Ok((Some(w_mat), s))
-                })?;
-                if let Some(w_mat) = maybe_w {
-                    if let Some(cap) = Self::finish_capacitance(
-                        alpha,
-                        &mut d_info.log_det,
-                        inv_diag,
-                        w_mat,
-                        &mut s_mat,
+                        &inv_diag,
                         eff_par,
-                    )? {
-                        return Ok(cap);
+                        ws,
+                        |s_mat, w_tiles| {
+                            Self::finish_capacitance_stage(
+                                n,
+                                &mut d_info.log_det,
+                                s_mat,
+                                w_tiles,
+                                eff_par,
+                            )
+                            .map(Some)
+                        },
+                    )
+                })?;
+                match stage {
+                    Some(CapStage::Done { w_mat, chol_s }) => {
+                        return Self::from_capacitance(
+                            n,
+                            r,
+                            alpha,
+                            d_info.log_det.finalize(),
+                            inv_diag,
+                            w_mat,
+                            chol_s,
+                        );
                     }
-                    return qr::build_stabilized_qr(
-                        diag,
-                        d_info.log_det,
-                        alpha,
-                        b.transpose(),
-                        par,
-                    );
+                    Some(CapStage::FallbackQr) => {
+                        return qr::build_stabilized_qr(
+                            diag,
+                            d_info.log_det,
+                            alpha,
+                            b.transpose(),
+                            par,
+                        );
+                    }
+                    None => {}
                 }
             }
             validate_finite_mat_named("b", b)?;
@@ -542,39 +575,53 @@ impl LowRankWoodbury {
                 }
             };
             let l_m = chol_m.lower_factor();
-            let eff_par = effective_factor_par(n, r, par);
-            let (maybe_pair, mut s_mat) = eff_par.with_batch(|batch| -> Result<_> {
-                let Some((vt, w_mat)) =
-                    capacitance::try_build_vt_and_w_general(u, l_m, &inv_diag, batch)?
-                else {
-                    return Ok((None, Mat::zeros(0, 0)));
-                };
-                let s = capacitance::compute_capacitance_gram_lower(
-                    1.0,
-                    vt.as_ref().transpose(),
-                    w_mat.as_ref(),
-                    batch,
-                )?;
-                Ok((Some((vt, w_mat)), s))
-            })?;
-            if let Some((vt, w_mat)) = maybe_pair {
-                if let Some(cap) = Self::finish_capacitance(
-                    1.0,
-                    &mut d_info.log_det,
-                    inv_diag,
-                    w_mat,
-                    &mut s_mat,
+            let eff_par = effective_factor_par(n, r, 2, par);
+            let stage = capacitance::with_owned_woodbury_scratch(|ws| {
+                capacitance::try_capacitance_general(
+                    u,
+                    l_m,
+                    &inv_diag,
                     eff_par,
-                )? {
-                    return Ok(cap);
+                    ws,
+                    |s_mat, w_tiles| {
+                        Self::finish_capacitance_stage(
+                            n,
+                            &mut d_info.log_det,
+                            s_mat,
+                            w_tiles,
+                            eff_par,
+                        )
+                        .map(Some)
+                    },
+                )
+            })?;
+            match stage {
+                Some(CapStage::Done { w_mat, chol_s }) => {
+                    return Self::from_capacitance(
+                        n,
+                        r,
+                        1.0,
+                        d_info.log_det.finalize(),
+                        inv_diag,
+                        w_mat,
+                        chol_s,
+                    );
                 }
-                return qr::build_stabilized_qr(diag, d_info.log_det, 1.0, vt.as_ref(), par);
+                Some(CapStage::FallbackQr) => {
+                    let mut vt = Mat::<f64>::try_zeros(n, r)?;
+                    capacitance::with_owned_woodbury_scratch(|ws| {
+                        gemm_into(0.0, vt.as_mut(), 1.0, u, l_m, eff_par, ws)
+                    })?;
+                    return qr::build_stabilized_qr(diag, d_info.log_det, 1.0, vt.as_ref(), par);
+                }
+                None => {}
             }
             validate_finite_mat_named("u", u)?;
             let mut vt = Mat::<f64>::try_zeros(n, r)?;
-            let mut ws = Workspace::new();
-            let mm_par = effective_factor_par(n, r, par);
-            gemm_into(0.0, vt.as_mut(), 1.0, u, l_m, mm_par, &mut ws)?;
+            let mm_par = effective_factor_par(n, r, 1, par);
+            capacitance::with_owned_woodbury_scratch(|ws| {
+                gemm_into(0.0, vt.as_mut(), 1.0, u, l_m, mm_par, ws)
+            })?;
             return Self::factor_unified_x(diag, d_info, 1.0, vt.as_ref(), par);
         }
 
@@ -614,17 +661,10 @@ impl LowRankWoodbury {
 
         // Form V^T = U * L_M in R^{N x r} so V^T * V = U * L_M * L_M^T * U^T = U * M * U^T.
         let mut vt = Mat::<f64>::try_zeros(n, r)?;
-        let mut ws = Workspace::new();
-        let mm_par = effective_factor_par(n, r, par);
-        gemm_into(
-            0.0,
-            vt.as_mut(),
-            1.0,
-            u,
-            chol_m.lower_factor(),
-            mm_par,
-            &mut ws,
-        )?;
+        let mm_par = effective_factor_par(n, r, 1, par);
+        capacitance::with_owned_woodbury_scratch(|ws| {
+            gemm_into(0.0, vt.as_mut(), 1.0, u, chol_m.lower_factor(), mm_par, ws)
+        })?;
 
         Self::factor_unified_x(diag, d_info, 1.0, vt.as_ref(), par)
     }
@@ -645,32 +685,36 @@ impl LowRankWoodbury {
             let weights: Vec<f64> = diag.iter().map(|&di| alpha / di).collect();
             if all_in_safe_range_slice(&weights) {
                 let inv_diag: Vec<f64> = diag.iter().map(|&di| 1.0 / di).collect();
-                let eff_par = effective_factor_par(n, r, par);
-                let (maybe_w, mut s_mat) = eff_par.with_batch(|batch| -> Result<_> {
-                    let Some(w_mat) =
-                        capacitance::try_build_w_from_b(x.transpose(), &inv_diag, batch)?
-                    else {
-                        return Ok((None, Mat::zeros(0, 0)));
-                    };
-                    let s = capacitance::compute_capacitance_gram_lower(
+                let eff_par = effective_factor_par(n, r, 1, par);
+                let stage = capacitance::with_owned_woodbury_scratch(|ws| {
+                    capacitance::try_capacitance_from_b(
                         alpha,
                         x.transpose(),
-                        w_mat.as_ref(),
-                        batch,
-                    )?;
-                    Ok((Some(w_mat), s))
+                        &inv_diag,
+                        eff_par,
+                        ws,
+                        |s_mat, w_tiles| {
+                            Self::finish_capacitance_stage(
+                                n,
+                                &mut d_info.log_det,
+                                s_mat,
+                                w_tiles,
+                                eff_par,
+                            )
+                            .map(Some)
+                        },
+                    )
                 })?;
-                if let Some(w_mat) = maybe_w
-                    && let Some(cap) = Self::finish_capacitance(
+                if let Some(CapStage::Done { w_mat, chol_s }) = stage {
+                    return Self::from_capacitance(
+                        n,
+                        r,
                         alpha,
-                        &mut d_info.log_det,
+                        d_info.log_det.finalize(),
                         inv_diag,
                         w_mat,
-                        &mut s_mat,
-                        eff_par,
-                    )?
-                {
-                    return Ok(cap);
+                        chol_s,
+                    );
                 }
             }
         }

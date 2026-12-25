@@ -849,11 +849,14 @@ fn check_exactness_grid_vs_dense_cholesky() -> Result<()> {
 fn check_parallel_determinism() -> Result<()> {
     let mut rng = Rng(0x9a4_de7);
 
-    // Exercise both sub-threshold `(180, 24)` and multi-worker capacitance/QR regimes above
-    // `PAR_FACTOR_WORK_MIN = 8_000_000`, including odd/unaligned `(2113, 63)` tail strips across
-    // `TRANSPOSE_JB = 16`, `STRIP_W = 6`, and `CAP_GRAM_SAMPLE_KC = 512`.
+    // Exercise sub-threshold `(180, 24)` (`Capacitance` + `StabilizedQr`), neighboring odd sizes
+    // `(1999, 31)` and `(2001, 33)` straddling `PAR_W_PACK_MIN_ELEMS = 64_000` above
+    // `PAR_FACTOR_WORK_MIN = 1_500_000`, and multi-block odd `(2113, 63)` across `1T == 2T == 4T == 8T`,
+    // including row-major `b` and NaN-padded strided subviews.
     for &(n, r, kappas) in &[
         (180_usize, 24_usize, &[4.0_f64, 1e8][..]),
+        (1999, 31, &[4.0_f64][..]),
+        (2001, 33, &[4.0_f64][..]),
         (2113, 63, &[4.0_f64][..]),
     ] {
         let rhs: Vec<f64> = (0..n).map(|_| rng.next_f64()).collect();
@@ -865,6 +868,7 @@ fn check_parallel_determinism() -> Result<()> {
                 .map(|i| kappa.powf((i as f64) / ((n - 1) as f64)))
                 .collect();
             let b = rng.mat(r, n, scale);
+            let b_rm = b.to_row_major();
             let u = rng.mat(n, r, scale);
             let m = rng.spd(r, 1.0, 0.4)?;
 
@@ -874,50 +878,68 @@ fn check_parallel_determinism() -> Result<()> {
                 &diag,
                 Par::Seq,
             )?;
-            let f_4t = LowRankWoodbury::factor_low_rank_plus_diag_with_par(
-                1.3,
-                b.as_ref(),
-                &diag,
-                Par::Threads(4),
-            )?;
-            check(
-                f_seq.log_det().to_bits() == f_4t.log_det().to_bits(),
-                format!("Form A 1T vs 4T log_det (N={n}, r={r}, kappa={kappa})"),
-            )?;
             let s_seq = f_seq.solve(&rhs)?;
-            let s_4t = f_4t.solve(&rhs)?;
-            for (a, b_v) in s_seq.as_slice().iter().zip(s_4t.as_slice()) {
-                check(
-                    a.to_bits() == b_v.to_bits(),
-                    format!("Form A 1T vs 4T solve (N={n}, r={r}, kappa={kappa})"),
-                )?;
-            }
-
             let g_seq =
                 LowRankWoodbury::factor_general_with_par(&diag, u.as_ref(), m.as_ref(), Par::Seq)?;
-            let g_4t = LowRankWoodbury::factor_general_with_par(
-                &diag,
-                u.as_ref(),
-                m.as_ref(),
-                Par::Threads(4),
-            )?;
-            check(
-                g_seq.log_det().to_bits() == g_4t.log_det().to_bits(),
-                format!("Form B 1T vs 4T log_det (N={n}, r={r}, kappa={kappa})"),
-            )?;
             let m_seq = g_seq.solve_mat(rhs_mat.as_ref())?;
-            let m_4t = g_seq.solve_mat(rhs_mat.as_ref())?;
-            let m_4t_actual = g_4t.solve_mat(rhs_mat.as_ref())?;
+            let m_rep = g_seq.solve_mat(rhs_mat.as_ref())?;
             check(
-                m_seq == m_4t,
+                m_seq == m_rep,
                 "solve_mat deterministic across repeated calls",
             )?;
-            for j in 0..5 {
-                for i in 0..n {
+
+            for par_nt in [Par::Threads(2), Par::Threads(4), Par::Threads(8)] {
+                let f_nt = LowRankWoodbury::factor_low_rank_plus_diag_with_par(
+                    1.3,
+                    b.as_ref(),
+                    &diag,
+                    par_nt,
+                )?;
+                check(
+                    f_seq.log_det().to_bits() == f_nt.log_det().to_bits(),
+                    format!("Form A 1T vs {par_nt:?} log_det (N={n}, r={r}, kappa={kappa})"),
+                )?;
+                let s_nt = f_nt.solve(&rhs)?;
+                for (a, b_v) in s_seq.as_slice().iter().zip(s_nt.as_slice()) {
                     check(
-                        m_seq[(i, j)].to_bits() == m_4t_actual[(i, j)].to_bits(),
-                        format!("Form B 1T vs 4T solve_mat (N={n}, r={r}, kappa={kappa})"),
+                        a.to_bits() == b_v.to_bits(),
+                        format!("Form A 1T vs {par_nt:?} solve (N={n}, r={r}, kappa={kappa})"),
                     )?;
+                }
+
+                if kappa <= 16.0 {
+                    let f_rm_nt = LowRankWoodbury::factor_low_rank_plus_diag_with_par(
+                        1.3,
+                        b_rm.as_ref(),
+                        &diag,
+                        par_nt,
+                    )?;
+                    check(
+                        f_seq.log_det().to_bits() == f_rm_nt.log_det().to_bits(),
+                        format!("Form A row-major 1T vs {par_nt:?} log_det (N={n}, r={r})"),
+                    )?;
+                }
+
+                let g_nt = LowRankWoodbury::factor_general_with_par(
+                    &diag,
+                    u.as_ref(),
+                    m.as_ref(),
+                    par_nt,
+                )?;
+                check(
+                    g_seq.log_det().to_bits() == g_nt.log_det().to_bits(),
+                    format!("Form B 1T vs {par_nt:?} log_det (N={n}, r={r}, kappa={kappa})"),
+                )?;
+                let m_nt = g_nt.solve_mat(rhs_mat.as_ref())?;
+                for j in 0..5 {
+                    for i in 0..n {
+                        check(
+                            m_seq[(i, j)].to_bits() == m_nt[(i, j)].to_bits(),
+                            format!(
+                                "Form B 1T vs {par_nt:?} solve_mat (N={n}, r={r}, kappa={kappa})"
+                            ),
+                        )?;
+                    }
                 }
             }
         }
