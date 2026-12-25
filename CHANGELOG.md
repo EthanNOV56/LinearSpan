@@ -21,11 +21,15 @@
   mixed C/F layout triples), FMA error-free transformations (`compensated_dot`
   `2.95×` faster), and streaming `mat_add_into` / `mat_axpy_in_place`
   (`1.50×–2.82×` faster).
-- Added native 5-loop BLIS triangular-output `gemmt` macro-kernels across
-  AVX2 (`8×6` + `4×6` half-tile), NEON (`8×4`), and pure-safe `4×4` scalar
-  (`gemmt_lower[_frame]`, `gemmt_upper[_frame]`; `1.60×–1.74×` faster than
-  full GEMM, `0`-ULP transpose-triangle duality, strict opposite-triangle
-  `NaN` isolation), plus AVX2 symmetric-lower compensated EFT residual kernels
+- Added native 5-loop BLIS triangular-output `gemmt` macro-kernels with
+  register-resident AVX2/NEON diagonal lane writeback, zero-spill outlined
+  strip drivers, and a portable 4-KiB/way VIPT L1d set-aliasing guard
+  (`gemmt_lower[_frame]`, `gemmt_upper[_frame]`; `1.61×–1.88×` faster than
+  full GEMM, `0.91×–0.99×` vs `faer_tri`, `0`-ULP transpose-triangle duality,
+  strict opposite-triangle `NaN` isolation), plus 15-YMM spill-free small
+  `GEMM` (`N=12` `1.53×` faster -> `1.22×` vs `faer`), direct strided
+  `trsm`/`trmm` leaf microkernels (`trmm_lower_left` `1.09×–1.12×` faster),
+  AVX2 symmetric-lower compensated EFT residual kernels
   (`compensated_symv_lower`), finite input validation in `ger_into` /
   `symv_into`, and an `aarch64` NEON `1×1×K` single-chain FMA rounding fix.
 - Added an `aarch64` CI verification job and a 10-test `simd_parity` matrix
@@ -36,27 +40,41 @@
 
 - Added reusable factored $r \times r$ Cholesky Woodbury solver
   `LowRankWoodbury` (`factor_low_rank_plus_diag[_with_par]`,
-  `factor_general[_with_par]`, zero-alloc `solve_in_place` / `solve_mat_into`,
-  exact Matrix Determinant Lemma `log_det`, dual-regime capacitance + split
-  compact-WY QR stabilization up to $\kappa(D) \le 10^8$; `236×–623×` faster
-  than dense Cholesky, #35).
+  `factor_general[_with_par]`, zero-alloc BLAS-3 `solve_in_place` /
+  `solve_mat_into` with L1d-blocked `8×{6,4,2,1}` `with_fma` microkernels,
+  Level-3 `trsm_llt`, and single-pass fused output scaling, exact Matrix
+  Determinant Lemma `log_det`, dual-regime capacitance + split compact-WY QR
+  stabilization up to $\kappa(D) \le 10^8$; `329×–854×` faster than dense
+  Cholesky and `1.04×–1.75×` faster than direct `faer` Woodbury at 1T, #35).
 - Added reusable weighted orthogonal complement projector `IndicatorSubspace`
   and `WeightedOrthogonalProjector` (`build`, zero-alloc `project_in_place` /
-  `project_mat_into`, single-pass 106-bit block-indicator projection +
-  two-pass weighted MGS with collinearity drop tolerance and extreme-scale
-  fallback; `7.2×–15.9×` faster than expanded dense QR, #36).
+  `project_mat_into` with 4-column L1d-resident `CompactPartition` 106-bit
+  block projection, zero-packing `128`-row `with_fma` panels, Kahan–Parlett
+  adaptive re-orthogonalization + block polish, and extreme-scale fallback;
+  `13.5×–29.8×` faster than expanded dense QR and `1.26×–1.81×` faster than
+  partitioned `faer` QR across all 8 benchmark rows, #36).
 - Added blocked lower-triangle LAPACK `dsygst` congruence and zero-equilibration
   two-matrix fast path for `GenSymEig` (eliminating glibc `brk` trim faults
-  via strict-upper $U_B$ staging; `1.17×–1.26×` faster vs `faer`, clearing
-  `GenSymEig 128/256` against SciPy and flipping both to wins vs Eigen).
-- Scaled 4T `SymEig` via lock-free 64-row Stage-1 SBR strips + native
-  `gemmt_lower`, $O(n^2)$ 2-row boundary Cuppen D&C for values-only spectra
-  (`1.61×–2.09×` faster at `4T`, flipping `N=512..2048` to `1.21×–1.36×` vs
-  `faer` values-only), and L2-aware 1-stage `SymEig` dispatch (`SymEig 256 4T`
-  flipped from `1.89×` to `0.99×` vs NumPy).
+  via strict-upper $U_B$ staging; `1.17×–1.19×` faster than SciPy `eigh-gen`,
+  `1.29×–1.85×` vs Eigen, and `1.61×–1.68×` vs `faer`).
+- Scaled `SymEig` across 1T and 4T via bounded (`<= 48 MiB`) thread-local
+  scratch reuse on owned calls, contiguous AVX2 8-slab `dlatrd` merges,
+  parallel `build_vu_blk` for `DirectLeft`, halved Cuppen `q_storage` + 4-lane
+  `vdivpd` secular slabs, lock-free 64-row Stage-1 SBR strips + native
+  `gemmt_lower`, and $O(n^2)$ 2-row boundary Cuppen D&C (`SymEig 512 4T`
+  `1.56×` faster than SciPy `scipy-evd` / `1.64×` vs NumPy / `2.36×` vs `faer`;
+  `SymEig 128/256/1024 4T` `1.10×–1.62×` vs NumPy; `SymEig vals-only`
+  `1.25×–2.71×` faster than `faer` values-only across `512..2048` 1T & 4T).
 - Optimized `ColPivQr` orthogonal actions (`apply_q_left`, `apply_q_transpose_left`,
   `q_cols`) with single-block compact-WY caching and L1-blocked direct narrow-RHS
-  updates (`1.85×` speedup on `2048×32×8`, flipping `0.60× -> 1.07×` vs `faer`).
+  updates (`1.85×` speedup on `2048×32×8`, flipping `0.60× -> 1.06×` vs `faer`).
+- Accelerated `RealSchur` across `64..512` via `with_fma` `dlaexc_swap` +
+  106-bit ordinary `solve_2x2`, $W^* = 6 B_{\max} = 96$ single-pack `dlaqr5`
+  GEMMs, row-major compact-WY `dgehrd`/`dorghr` with $\operatorname{diag}(I_k, Q_{22})$
+  skipping, and lazy regime-exact workspace sizing (`RealSchur 256` `1.39×`
+  faster -> `1.16×` vs SciPy `dgees` / `1.86×` vs `faer` / `4.99×` vs Eigen;
+  `RealSchur 64` `1.41×` faster -> `1.35×` vs Eigen / `1.70×` vs SciPy / `5.08×`
+  vs `faer`).
 - Added 2-stage Successive Band Reduction (SBR) core and public values-only
   fast paths (`SymEig::eigenvalues[_with_par,_into]`,
   `ThinSvd::singular_values[_with_par,_into]`; `1.39×–3.11×` faster than
@@ -101,7 +119,7 @@
   (`91/91` + `25/25`), and the `--bench-wave3-tsv` / `--bench-wave4-tsv`
   benchmark suites.
 
-See [Post-0.1.4 Wave 4 formal release refresh](docs/developer/verification/benchmarks.md#post-014-wave-4-928a7ff-formal-release-refresh--snapshot)
+See [Post-0.1.4 Wave 5 formal release refresh](docs/developer/verification/benchmarks.md#post-014-wave-5-1cc6e24-formal-release-refresh--snapshot)
 for verified measurements and archived snapshots.
 
 ## 0.1.4 — 2026-12-20

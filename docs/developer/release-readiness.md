@@ -77,20 +77,21 @@ For the non-required follow-up workloads only the timing requirement is
 deferred. Missing data or any LinearSpan validation failure blocks release.
 An invalid pair has no speed ratio. Limit claims to measured inputs.
 
-On the post-0.1.4 formal release refresh at `928a7ff` (see the
-[Wave 4 snapshot](verification/benchmarks.md#post-014-wave-4-928a7ff-formal-release-refresh--snapshot)),
+On the post-0.1.4 formal release refresh at `1cc6e24` (see the
+[Wave 5 snapshot](verification/benchmarks.md#post-014-wave-5-1cc6e24-formal-release-refresh--snapshot)),
 `--release-0-1 --all-rivals` passed with **zero overruns across all 314
-pairs**: `105/105` required ecosystem pairs met the 1.5× limit (`93` strict
-wins, `12` within 1.5×, `0` over, `0` invalid) and `208/209` valid follow-up
-pairs met the 1.5× limit (`196` strict wins, `12` within 1.5×, `0` over, `1`
+pairs**: `105/105` required ecosystem pairs met the 1.5× limit (`91` strict
+wins, `14` within 1.5×, `0` over, `0` invalid) and `208/209` valid follow-up
+pairs met the 1.5× limit (`206` strict wins, `2` within 1.5×, `0` over, `1`
 baseline-only failure in `nalgebra 0.34.2 ThinSvd 1024x1024` seed
-`345195328`), totaling `289/314` strict wins across all 8 rival stacks,
-`78/98` all-rivals workload wins, and `0` LinearSpan validation failures. The
-5-run small suite passed on both P-core (`20/20` wins) and E-core (`19/20`
-wins, `1` within 1.5×), live API coverage reached `347/347` (`0` gaps),
-SciPy/Analytic oracles passed `91/91` and `25/25`, Miri passed across
-`x86_64`, AVX2+FMA, and cross-arch `aarch64` NEON (`21831848`), and
-`just publish-check` passed for all five publishable crates.
+`345195328`), achieving **`297/314` strict wins across all 8 rival stacks**
+(including clean sweeps of **SciPy `51/51`** and **`ndarray-linalg` `21/21`**,
+and **`34/35`** against Eigen), **`85/98`** all-rivals workload wins, and `0`
+LinearSpan validation failures. The 5-run small suite passed on both P-core
+(`20/20` wins) and E-core (`19/20` wins, `1` within 1.5×), live API coverage
+reached `347/347` (`0` gaps), SciPy/Analytic oracles passed `91/91` and
+`25/25`, Miri passed across `x86_64`, AVX2+FMA, and cross-arch `aarch64` NEON
+(`edf9e322`), and `just publish-check` passed for all five publishable crates.
 
 The following are longer-term performance targets.
 
