@@ -800,6 +800,38 @@ def extended_scipy():
         lower_zero=float(np.max(np.abs(np.tril(c_up, -1)))),
     )
 
+    # 10. SymEig::eigenvalues_only (1-stage N=64, 2-stage SBR N=520, and 2^-900 / 2^900 scales).
+    for label, n in (("1stage 64", 64), ("sbr 520", 520)):
+        a = read(n, n)
+        ev = read(n)
+        yield f"SymEig vals {label}", 1e-12, dict(values=relative(ev, la.eigvalsh(a)))
+    a_sym_ext = read(24, 24)
+    ev_lo, ev_hi = read(24), read(24)
+    ref_sym_ext = la.eigvalsh(a_sym_ext)
+    yield "SymEig vals extreme", 1e-12, dict(
+        scale_lo=relative(ev_lo, ref_sym_ext * (2.0**-900)),
+        scale_hi=relative(ev_hi, ref_sym_ext * (2.0**900)),
+    )
+
+    # 11. ThinSvd::singular_values_only (1-stage 64x48, SBR 260x260, QR+SBR 420x260, extreme).
+    for label, m, n in (
+        ("1stage 64x48", 64, 48),
+        ("sbr 260x260", 260, 260),
+        ("qr+sbr 420x260", 420, 260),
+    ):
+        a = read(m, n)
+        sv = read(min(m, n))
+        yield f"ThinSvd vals {label}", 1e-12, dict(
+            values=relative(sv, la.svd(a, compute_uv=False)),
+        )
+    a_svd_ext = read(24, 20)
+    sv_lo, sv_hi = read(20), read(20)
+    ref_svd_ext = la.svd(a_svd_ext, compute_uv=False)
+    yield "ThinSvd vals extreme", 1e-12, dict(
+        scale_lo=relative(sv_lo, ref_svd_ext * (2.0**-900)),
+        scale_hi=relative(sv_hi, ref_svd_ext * (2.0**900)),
+    )
+
 
 def exact_solve(a, b):
     """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""

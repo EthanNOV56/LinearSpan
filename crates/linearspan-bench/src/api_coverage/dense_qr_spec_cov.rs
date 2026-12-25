@@ -632,6 +632,18 @@ fn run_spectral_svd_and_eqs(runner: &mut CovRunner) -> Result<(), String> {
     let e_spd = SymEig::factor(spd.as_ref()).map_err(|e| e.to_string())?;
     let e_in = SymEig::factor_into(sym.as_ref(), Par::Seq, &mut eig_buf, &mut ws)
         .map_err(|e| e.to_string())?;
+    let ev_only1 = SymEig::eigenvalues_only(sym.as_ref()).map_err(|e| e.to_string())?;
+    let ev_only2 =
+        SymEig::eigenvalues_only_with_par(sym.as_ref(), Par::Seq).map_err(|e| e.to_string())?;
+    let mut ev_only3 = vec![0.0_f64; n];
+    let mut ev_only4 = vec![0.0_f64; n];
+    let ev_bytes =
+        SymEig::eigenvalues_only_workspace_bytes(n, Par::Seq).map_err(|e| e.to_string())?;
+    let mut ev_ws = Workspace::with_capacity_bytes(ev_bytes).map_err(|e| e.to_string())?;
+    SymEig::eigenvalues_only_into(sym.as_ref(), &mut ev_only3, &mut ev_ws)
+        .map_err(|e| e.to_string())?;
+    SymEig::eigenvalues_only_into_with_par(sym.as_ref(), &mut ev_only4, Par::Seq, &mut ev_ws)
+        .map_err(|e| e.to_string())?;
     let proj = e_in.project_psd(0.0).map_err(|e| e.to_string())?;
     let mut np_ip = sym.clone();
     SymEig::nearest_psd_in_place(np_ip.as_mut(), 0.0, &mut ws).map_err(|e| e.to_string())?;
@@ -678,6 +690,9 @@ fn run_spectral_svd_and_eqs(runner: &mut CovRunner) -> Result<(), String> {
     check_sym("SymEig::inv_sqrt_psd", inv_sqrt.as_ref())?;
     check_sym("SymEig::psd_pinv_with_rank", psd_pi.as_ref())?;
 
+    let evs_sym_ref = sym_f
+        .self_adjoint_eigenvalues(Side::Lower)
+        .map_err(|e| format!("faer eigvalsh: {e:?}"))?;
     let e_sym = rel_frob_diff_ls_vs_faer(proj.as_ref(), proj_ref.as_ref())
         .max(rel_frob_diff_ls(np_ip.as_ref(), proj.as_ref()))
         .max(rel_frob_diff_ls(np_rf_ip.as_ref(), np_rf.as_ref()))
@@ -685,7 +700,11 @@ fn run_spectral_svd_and_eqs(runner: &mut CovRunner) -> Result<(), String> {
         .max(rel_frob_diff_ls(pi_check.as_ref(), eye_n.as_ref()))
         .max(rel_scalar(cond, cond_ref))
         .max(rel_scalar(part_r, part_ref))
-        .max(rel_scalar(eff_r, eff_ref));
+        .max(rel_scalar(eff_r, eff_ref))
+        .max(rel_vec_diff(&ev_only1, &evs_sym_ref))
+        .max(rel_vec_diff(&ev_only2, &evs_sym_ref))
+        .max(rel_vec_diff(&ev_only3, &evs_sym_ref))
+        .max(rel_vec_diff(&ev_only4, &evs_sym_ref));
 
     // GenSymEig::factor.
     let ge = GenSymEig::factor(sym.as_ref(), spd.as_ref()).map_err(|e| e.to_string())?;
@@ -729,8 +748,23 @@ fn run_spectral_svd_and_eqs(runner: &mut CovRunner) -> Result<(), String> {
     let mut pi2 = Mat::zeros(24, 40);
     svd.pinv_into(None, pi2.as_mut(), Par::Seq, &mut ws)
         .map_err(|e| e.to_string())?;
+    let sv_only1 = ThinSvd::singular_values_only(rect.as_ref()).map_err(|e| e.to_string())?;
+    let sv_only2 = ThinSvd::singular_values_only_with_par(rect.as_ref(), Par::Seq)
+        .map_err(|e| e.to_string())?;
+    let mut sv_only3 = vec![0.0_f64; 24];
+    let mut sv_only4 = vec![0.0_f64; 24];
+    let sv_bytes = ThinSvd::singular_values_only_workspace_bytes(40, 24, Par::Seq)
+        .map_err(|e| e.to_string())?;
+    let mut sv_ws = Workspace::with_capacity_bytes(sv_bytes).map_err(|e| e.to_string())?;
+    ThinSvd::singular_values_only_into(rect.as_ref(), &mut sv_only3, &mut sv_ws)
+        .map_err(|e| e.to_string())?;
+    ThinSvd::singular_values_only_into_with_par(rect.as_ref(), &mut sv_only4, Par::Seq, &mut sv_ws)
+        .map_err(|e| e.to_string())?;
 
     let svd_f = rect_f.thin_svd().map_err(|e| format!("faer svd: {e:?}"))?;
+    let svals_f = rect_f
+        .singular_values()
+        .map_err(|e| format!("faer singular_values: {e:?}"))?;
     let cond_svd_f = svd_f.S().column_vector()[0] / svd_f.S().column_vector()[23];
     let beta_svd_f = col_from_faer(
         &rect_f
@@ -759,7 +793,11 @@ fn run_spectral_svd_and_eqs(runner: &mut CovRunner) -> Result<(), String> {
             bmat_svd_f.as_ref(),
         ))
         .max(rel_frob_diff_ls(pi1.as_ref(), pi2.as_ref()))
-        .max(rel_frob_diff_ls(pi_check_svd.as_ref(), eye24.as_ref()));
+        .max(rel_frob_diff_ls(pi_check_svd.as_ref(), eye24.as_ref()))
+        .max(rel_vec_diff(&sv_only1, &svals_f))
+        .max(rel_vec_diff(&sv_only2, &svals_f))
+        .max(rel_vec_diff(&sv_only3, &svals_f))
+        .max(rel_vec_diff(&sv_only4, &svals_f));
 
     // Matrix equations, real_eigenvalues & solve_symmetric_toeplitz.
     let ka = gen_dense(5, 4, 7330);
@@ -883,7 +921,23 @@ fn run_spectral_svd_and_eqs(runner: &mut CovRunner) -> Result<(), String> {
                 );
                 let g0 = GenSymEig::factor(black_box(sym.as_ref()), black_box(spd.as_ref()))
                     .map_err(|e| e.to_string())?;
-                black_box((p1, p2, isq, ppi, metrics, g0, &np_ip, &np_rf_ip));
+                let ev1 =
+                    SymEig::eigenvalues_only(black_box(sym.as_ref())).map_err(|e| e.to_string())?;
+                let ev2 = SymEig::eigenvalues_only_with_par(black_box(sym.as_ref()), Par::Seq)
+                    .map_err(|e| e.to_string())?;
+                SymEig::eigenvalues_only_into(black_box(sym.as_ref()), &mut ev_only3, &mut ev_ws)
+                    .map_err(|e| e.to_string())?;
+                SymEig::eigenvalues_only_into_with_par(
+                    black_box(sym.as_ref()),
+                    &mut ev_only4,
+                    Par::Seq,
+                    &mut ev_ws,
+                )
+                .map_err(|e| e.to_string())?;
+                black_box((
+                    p1, p2, isq, ppi, metrics, g0, ev1, ev2, &ev_only3, &ev_only4, &np_ip,
+                    &np_rf_ip,
+                ));
                 Ok(())
             },
             || {
@@ -950,7 +1004,28 @@ fn run_spectral_svd_and_eqs(runner: &mut CovRunner) -> Result<(), String> {
                     &mut ws,
                 )
                 .map_err(|e| e.to_string())?;
-                black_box((c0, b0, bm, p0, &pi2, &s_beta2, &s_bmat2, &s_ref));
+                let sv1 = ThinSvd::singular_values_only(black_box(rect.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                let sv2 =
+                    ThinSvd::singular_values_only_with_par(black_box(rect.as_ref()), Par::Seq)
+                        .map_err(|e| e.to_string())?;
+                ThinSvd::singular_values_only_into(
+                    black_box(rect.as_ref()),
+                    &mut sv_only3,
+                    &mut sv_ws,
+                )
+                .map_err(|e| e.to_string())?;
+                ThinSvd::singular_values_only_into_with_par(
+                    black_box(rect.as_ref()),
+                    &mut sv_only4,
+                    Par::Seq,
+                    &mut sv_ws,
+                )
+                .map_err(|e| e.to_string())?;
+                black_box((
+                    c0, b0, bm, p0, sv1, sv2, &sv_only3, &sv_only4, &pi2, &s_beta2, &s_bmat2,
+                    &s_ref,
+                ));
                 Ok(())
             },
             || {

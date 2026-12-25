@@ -56,10 +56,12 @@
 //! assert!((beta[0] - 1.0).abs() <= 1e-13);
 //! assert!((beta[1] - 2.0).abs() <= 1e-13);
 //!
-//! // Symmetric eigendecomposition.
+//! // Symmetric eigendecomposition and values-only spectrum.
 //! let eig = SymEig::factor(spd)?;
 //! assert_eq!(eig.eigenvalues().len(), 2);
 //! assert!(eig.eigenvalues()[0] > 0.0);
+//! let evals = SymEig::eigenvalues_only(spd)?;
+//! assert_eq!(evals.len(), 2);
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "dense"))]

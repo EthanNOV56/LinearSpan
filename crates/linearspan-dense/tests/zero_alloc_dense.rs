@@ -1080,6 +1080,7 @@ fn main() {
 
     check_parallel_determinism();
     check_wave2_tsqr_merge_and_colpiv_q_zero_alloc();
+    check_wave3b_values_only_zero_alloc();
 }
 
 #[cfg(test)]
@@ -1636,6 +1637,221 @@ fn check_wave3a_lookahead_dag_zero_alloc() {
                     lu_work[(i, j)].to_bits(),
                     lu_seq[(i, j)].to_bits(),
                     "LU zero-alloc {par:?} bit mismatch at ({i}, {j})"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn check_wave3b_values_only_zero_alloc() {
+    // 1. SymEig::eigenvalues_only_into[_with_par]: 1-stage (N = 2, 33, 64) + 2-stage SBR (N = 520).
+    for n in [2_usize, 33, 64, 520] {
+        let zero = Mat::zeros(n, n);
+        let dense = Mat::from_fn(n, n, |i, j| {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            let v = (((lo * 53 + hi * 17 + lo * hi * 3) % 997) as f64 - 498.0) / 512.0;
+            if i == j { v + 2.0 } else { v }
+        });
+        let diag = Mat::from_fn(n, n, |i, j| if i == j { (i as f64) - 5.0 } else { 0.0 });
+        let mut out = vec![0.0_f64; n];
+
+        // First-call zero-alloc via eigenvalues_only_workspace_bytes.
+        let bytes = SymEig::eigenvalues_only_workspace_bytes(n, Par::Seq).unwrap();
+        let mut ws_sized = Workspace::with_capacity_bytes(bytes).unwrap();
+        let cap_sized = ws_sized.capacity_bytes();
+        let before = snapshot();
+        for panel in [&dense, &diag, &zero] {
+            SymEig::eigenvalues_only_into_with_par(
+                panel.as_ref(),
+                &mut out,
+                Par::Seq,
+                &mut ws_sized,
+            )
+            .unwrap();
+        }
+        if n <= 64 {
+            // Below auto_factor_par threshold, eigenvalues_only_into is sequential & zero-alloc.
+            SymEig::eigenvalues_only_into(dense.as_ref(), &mut out, &mut ws_sized).unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "SymEig::eigenvalues_only_into_with_par first-call n={n} allocated"
+        );
+        assert_eq!(ws_sized.capacity_bytes(), cap_sized);
+
+        // Mat::zeros warm-up -> dense -> diag -> zero with zero allocs.
+        let mut ws_warm = Workspace::new();
+        SymEig::eigenvalues_only_into_with_par(zero.as_ref(), &mut out, Par::Seq, &mut ws_warm)
+            .unwrap();
+        let cap_warm = ws_warm.capacity_bytes();
+        let before_w = snapshot();
+        for panel in [&dense, &diag, &zero] {
+            SymEig::eigenvalues_only_into_with_par(
+                panel.as_ref(),
+                &mut out,
+                Par::Seq,
+                &mut ws_warm,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before_w,
+            "SymEig::eigenvalues_only_into_with_par after zero warm-up n={n} allocated"
+        );
+        assert_eq!(ws_warm.capacity_bytes(), cap_warm);
+    }
+
+    // 2. ThinSvd::singular_values_only_into[_with_par]: short (32x17), 1-stage (97x67),
+    //    2-stage SBR square (260x260), and tall QR pre-reduce + 2-stage SBR (420x260).
+    for (m, n) in [(32_usize, 17_usize), (97, 67), (260, 260), (420, 260)] {
+        let k = m.min(n);
+        let zero = Mat::zeros(m, n);
+        let dense = Mat::from_fn(m, n, |i, j| {
+            let v = (((i * 71 + j * 29 + i * j * 7) % 1009) as f64 - 504.0) / 512.0;
+            if i == j { v + 3.0 } else { v }
+        });
+        let mut out = vec![0.0_f64; k];
+
+        // First-call zero-alloc via singular_values_only_workspace_bytes.
+        let bytes = ThinSvd::singular_values_only_workspace_bytes(m, n, Par::Seq).unwrap();
+        let mut ws_sized = Workspace::with_capacity_bytes(bytes).unwrap();
+        let cap_sized = ws_sized.capacity_bytes();
+        let before = snapshot();
+        for panel in [&dense, &zero, &dense] {
+            ThinSvd::singular_values_only_into_with_par(
+                panel.as_ref(),
+                &mut out,
+                Par::Seq,
+                &mut ws_sized,
+            )
+            .unwrap();
+        }
+        if k <= 67 {
+            ThinSvd::singular_values_only_into(dense.as_ref(), &mut out, &mut ws_sized).unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "ThinSvd::singular_values_only_into_with_par first-call {m}x{n} allocated"
+        );
+        assert_eq!(ws_sized.capacity_bytes(), cap_sized);
+
+        // Mat::zeros warm-up -> dense -> zero with zero allocs.
+        let mut ws_warm = Workspace::new();
+        ThinSvd::singular_values_only_into_with_par(
+            zero.as_ref(),
+            &mut out,
+            Par::Seq,
+            &mut ws_warm,
+        )
+        .unwrap();
+        let cap_warm = ws_warm.capacity_bytes();
+        let before_w = snapshot();
+        for panel in [&dense, &zero, &dense] {
+            ThinSvd::singular_values_only_into_with_par(
+                panel.as_ref(),
+                &mut out,
+                Par::Seq,
+                &mut ws_warm,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before_w,
+            "ThinSvd::singular_values_only_into_with_par after zero warm-up {m}x{n} allocated"
+        );
+        assert_eq!(ws_warm.capacity_bytes(), cap_warm);
+    }
+
+    // 3. Parallel batched zero-alloc + 0-ULP 1T == 4T parity on 2-stage SBR values-only paths.
+    #[cfg(feature = "rayon")]
+    {
+        let n_sym = 520;
+        let sym = Mat::from_fn(n_sym, n_sym, |i, j| {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            let v = (((lo * 37 + hi * 13 + 5) % 991) as f64 - 495.0) / 512.0;
+            if i == j { v + 2.5 } else { v }
+        });
+        let ev_seq = SymEig::eigenvalues_only_with_par(sym.as_ref(), Par::Seq).unwrap();
+        let mut ev_par = vec![0.0_f64; n_sym];
+        let mut ws_sym = Workspace::new();
+        Par::Threads(4)
+            .with_batch(|batch| -> linearspan_core::Result<()> {
+                SymEig::eigenvalues_only_into_with_par(
+                    Mat::zeros(n_sym, n_sym).as_ref(),
+                    &mut ev_par,
+                    batch,
+                    &mut ws_sym,
+                )?;
+                let cap = ws_sym.capacity_bytes();
+                let before = snapshot();
+                SymEig::eigenvalues_only_into_with_par(
+                    sym.as_ref(),
+                    &mut ev_par,
+                    batch,
+                    &mut ws_sym,
+                )?;
+                let after = snapshot();
+                assert_eq!(
+                    after, before,
+                    "SymEig::eigenvalues_only_into_with_par 4T batch n={n_sym} allocated"
+                );
+                assert_eq!(ws_sym.capacity_bytes(), cap);
+                Ok(())
+            })
+            .unwrap();
+        for (idx, (&a, &b)) in ev_seq.iter().zip(&ev_par).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "SymEig values-only 1T vs 4T bit mismatch at {idx}"
+            );
+        }
+
+        for (m, n) in [(260_usize, 260_usize), (420, 260)] {
+            let mat = Mat::from_fn(m, n, |i, j| {
+                let v = (((i * 43 + j * 19 + 7) % 977) as f64 - 488.0) / 512.0;
+                if i == j { v + 3.0 } else { v }
+            });
+            let sv_seq = ThinSvd::singular_values_only_with_par(mat.as_ref(), Par::Seq).unwrap();
+            let mut sv_par = vec![0.0_f64; m.min(n)];
+            let mut ws_svd = Workspace::new();
+            Par::Threads(4)
+                .with_batch(|batch| -> linearspan_core::Result<()> {
+                    ThinSvd::singular_values_only_into_with_par(
+                        Mat::zeros(m, n).as_ref(),
+                        &mut sv_par,
+                        batch,
+                        &mut ws_svd,
+                    )?;
+                    let cap = ws_svd.capacity_bytes();
+                    let before = snapshot();
+                    ThinSvd::singular_values_only_into_with_par(
+                        mat.as_ref(),
+                        &mut sv_par,
+                        batch,
+                        &mut ws_svd,
+                    )?;
+                    let after = snapshot();
+                    assert_eq!(
+                        after, before,
+                        "ThinSvd::singular_values_only_into_with_par 4T batch {m}x{n} allocated"
+                    );
+                    assert_eq!(ws_svd.capacity_bytes(), cap);
+                    Ok(())
+                })
+                .unwrap();
+            for (idx, (&a, &b)) in sv_seq.iter().zip(&sv_par).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "ThinSvd values-only 1T vs 4T bit mismatch at {m}x{n}[{idx}]"
                 );
             }
         }

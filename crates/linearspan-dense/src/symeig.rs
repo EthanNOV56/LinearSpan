@@ -398,6 +398,107 @@ impl SymEig {
         Ok(&out.output)
     }
 
+    /// Compute only the eigenvalues of the symmetric part $\frac{1}{2}(A + A^\top)$ in
+    /// non-decreasing (ascending) order ($\lambda_0 \le \dots \le \lambda_{n-1}$) with automatic
+    /// parallelism dispatch.
+    ///
+    /// Skips eigenvector accumulation completely and automatically dispatches $n \ge 512$ to
+    /// two-stage Successive Band Reduction (SBR) while preserving exact power-of-two scaling,
+    /// $2 \times 2$ / Sturm rounding-boundary certification, and `0`-ULP `1T == NT` determinism.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use linearspan_core::MatRef;
+    /// use linearspan_dense::SymEig;
+    /// # fn main() -> linearspan_core::Result<()> {
+    /// let a = MatRef::from_row_major_slice(&[2.0, 1.0, 1.0, 2.0], 2, 2)?;
+    /// let evals = SymEig::eigenvalues_only(a)?;
+    /// assert!((evals[0] - 1.0).abs() <= 1e-14);
+    /// assert!((evals[1] - 3.0).abs() <= 1e-14);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn eigenvalues_only(a: MatRef<'_, f64>) -> Result<Vec<f64>> {
+        Self::eigenvalues_only_with_par(a, Par::Auto)
+    }
+
+    /// Compute only the eigenvalues of the symmetric part $\frac{1}{2}(A + A^\top)$ in ascending
+    /// order using an explicit parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor`].
+    pub fn eigenvalues_only_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Vec<f64>> {
+        let n = validate_non_empty_square_mat("SymEig::eigenvalues_only", a)?;
+        let mut out = Vec::new();
+        crate::reuse::resize(&mut out, n, 0.0)?;
+        let resolved = resolve_symeig_par(n, par);
+        let mut ws = Workspace::new();
+        if resolved.partition_budget() > 1 && n >= SYMEIG_DC_THRESHOLD {
+            resolved.with_batch(|batch| {
+                Self::eigenvalues_only_into_with_par(a, &mut out, batch, &mut ws)
+            })?;
+        } else {
+            Self::eigenvalues_only_into_with_par(a, &mut out, resolved, &mut ws)?;
+        }
+        Ok(out)
+    }
+
+    /// Compute only the eigenvalues of $\frac{1}{2}(A + A^\top)$ into `out_eigenvalues` using
+    /// automatic parallelism dispatch and reusable scratch `ws`.
+    ///
+    /// Any error leaves `out_eigenvalues` untouched. For strictly zero heap allocations in a
+    /// parallel loop, prefer [`Self::eigenvalues_only_into_with_par`] inside [`Par::with_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor`], plus [`Error::DimensionMismatch`] if
+    /// `out_eigenvalues.len() != a.nrows()`.
+    pub fn eigenvalues_only_into(
+        a: MatRef<'_, f64>,
+        out_eigenvalues: &mut [f64],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        Self::eigenvalues_only_into_with_par(a, out_eigenvalues, Par::Auto, ws)
+    }
+
+    /// Compute only the eigenvalues of $\frac{1}{2}(A + A^\top)$ into `out_eigenvalues` using an
+    /// explicit [`Execution`] policy (`Par` or [`Par::with_batch`] token) and reusable `ws`
+    /// (`0` heap allocations after warm-up or [`Self::eigenvalues_only_workspace_bytes`] sizing).
+    ///
+    /// Any error leaves `out_eigenvalues` untouched.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::eigenvalues_only_into`].
+    pub fn eigenvalues_only_into_with_par<'exec>(
+        a: MatRef<'_, f64>,
+        out_eigenvalues: &mut [f64],
+        par: impl Into<Execution<'exec>>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        symeig_values_only_into(a, out_eigenvalues, par, ws)
+    }
+
+    /// Sufficient 64-byte aligned [`Workspace`] capacity in bytes for
+    /// [`Self::eigenvalues_only_into`] / [`Self::eigenvalues_only_into_with_par`] on an $n \times n$
+    /// matrix under execution policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if the required byte count overflows `usize`.
+    pub fn eigenvalues_only_workspace_bytes<'exec>(
+        n: usize,
+        par: impl Into<Execution<'exec>>,
+    ) -> Result<usize> {
+        symeig_values_only_workspace_bytes(n, par)
+    }
+
     fn compute(
         a: MatRef<'_, f64>,
         par: Par,
@@ -980,10 +1081,6 @@ impl GenSymEig {
 }
 
 #[inline]
-#[allow(
-    dead_code,
-    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
-)]
 const fn symeig_alloc_overflow() -> Error {
     Error::AllocationFailed {
         bytes: usize::MAX,
@@ -994,15 +1091,11 @@ const fn symeig_alloc_overflow() -> Error {
 /// Zero-allocation exact $2 \times 2$ symmetric eigenvalue certification preserving hidden low
 /// off-diagonal sum parts, subnormal rounding midpoints, and overflow boundaries (`0` heap allocs).
 #[cold]
-#[allow(
-    dead_code,
-    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
-)]
 fn solve_symmetric_pair_values_only(a: MatRef<'_, f64>, roots: &mut [f64]) -> Result<()> {
     use linearspan_core::exact::{scaled_quadruple_sum, scaled_triple_sum};
     let pair_count = |weight: f64, x: f64, y: f64| -> Result<(usize, usize)> {
-        let p = [[a[(0, 0)], 2.0 * weight], [-1.0, 2.0 * x], [-1.0, 2.0 * y]];
-        let r = [[a[(1, 1)], 2.0 * weight], [-1.0, 2.0 * x], [-1.0, 2.0 * y]];
+        let p = [[a[(0, 0)], 2.0 * weight], [-2.0, x], [-2.0, y]];
+        let r = [[a[(1, 1)], 2.0 * weight], [-2.0, x], [-2.0, y]];
         let q = [[a[(0, 1)], weight], [a[(1, 0)], weight]];
         let pr = p
             .into_iter()
@@ -1082,10 +1175,6 @@ fn is_tridiagonal_lower(work_col_major: &[f64], n: usize) -> bool {
 
 /// Sufficient 64-byte aligned [`Workspace`] byte capacity for [`symeig_values_only_into`] on an
 /// $n \times n$ matrix under execution policy `par`.
-#[allow(
-    dead_code,
-    reason = "Wave 3a pub(crate) values-only sizing entry point wrapped publicly in Wave 3b."
-)]
 pub(crate) fn symeig_values_only_workspace_bytes<'exec>(
     n: usize,
     par: impl Into<Execution<'exec>>,
@@ -1150,10 +1239,6 @@ pub(crate) fn symeig_values_only_workspace_bytes<'exec>(
 /// allocations on a warmed [`Workspace`].
 ///
 /// Atomic fail-closed semantics: any error leaves `out_eigenvalues` completely untouched.
-#[allow(
-    dead_code,
-    reason = "Wave 3a pub(crate) values-only solver entry point wrapped publicly in Wave 3b."
-)]
 pub(crate) fn symeig_values_only_into<'exec>(
     a: MatRef<'_, f64>,
     out_eigenvalues: &mut [f64],
@@ -1172,10 +1257,6 @@ pub(crate) fn symeig_values_only_into<'exec>(
         .run(|par| compute_symeig_values_only(a, out_eigenvalues, par, ws, None))
 }
 
-#[allow(
-    dead_code,
-    reason = "Wave 3a values-only path wrapped publicly in Wave 3b."
-)]
 pub(crate) fn compute_symeig_values_only(
     a: MatRef<'_, f64>,
     out_eigenvalues: &mut [f64],
@@ -2519,5 +2600,101 @@ mod tests {
             eig_h8.condition_number(),
             svd_h8.condition_number()
         );
+    }
+
+    #[test]
+    fn public_eigenvalues_only_wrappers_match_factor_and_fail_closed() {
+        // Error semantics: empty, non-square, non-finite, and output length mismatch.
+        let empty = Mat::<f64>::zeros(0, 0);
+        assert!(matches!(
+            SymEig::eigenvalues_only(empty.as_ref()),
+            Err(Error::InvalidInput { .. })
+        ));
+        let rect = Mat::<f64>::zeros(3, 4);
+        assert!(matches!(
+            SymEig::eigenvalues_only(rect.as_ref()),
+            Err(Error::DimensionMismatch {
+                expected: 3,
+                actual: 4,
+                ..
+            })
+        ));
+        assert_eq!(
+            SymEig::eigenvalues_only_workspace_bytes(0, Par::Seq).unwrap(),
+            0
+        );
+        assert_eq!(
+            SymEig::eigenvalues_only_workspace_bytes(1, Par::Seq).unwrap(),
+            0
+        );
+
+        for n in [1_usize, 2, 17, 130] {
+            let a = Mat::from_fn(n, n, |i, j| {
+                let lo = i.min(j);
+                let hi = i.max(j);
+                if i == j {
+                    2.0 + (i as f64) * 0.1
+                } else {
+                    (((lo * 29 + hi * 13 + 3) % 71) as f64 - 35.0) * 0.02
+                }
+            });
+            let full = SymEig::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+            let ev_auto = SymEig::eigenvalues_only(a.as_ref()).unwrap();
+            let ev_seq = SymEig::eigenvalues_only_with_par(a.as_ref(), Par::Seq).unwrap();
+            let ev_4t = SymEig::eigenvalues_only_with_par(a.as_ref(), Par::Threads(4)).unwrap();
+
+            let bytes = SymEig::eigenvalues_only_workspace_bytes(n, Par::Seq).unwrap();
+            let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+            let mut ev_into = vec![0.0_f64; n];
+            let mut ev_into_par = vec![0.0_f64; n];
+            SymEig::eigenvalues_only_into(a.as_ref(), &mut ev_into, &mut ws).unwrap();
+            SymEig::eigenvalues_only_into_with_par(a.as_ref(), &mut ev_into_par, Par::Seq, &mut ws)
+                .unwrap();
+
+            for i in 0..n {
+                assert!(
+                    (ev_auto[i] - full.eigenvalues()[i]).abs()
+                        <= 1e-12 * (1.0 + full.eigenvalues()[i].abs()),
+                    "n={n} idx={i}: {} vs {}",
+                    ev_auto[i],
+                    full.eigenvalues()[i]
+                );
+                assert_eq!(ev_seq[i].to_bits(), ev_4t[i].to_bits());
+                assert_eq!(ev_seq[i].to_bits(), ev_into[i].to_bits());
+                assert_eq!(ev_seq[i].to_bits(), ev_into_par[i].to_bits());
+            }
+        }
+
+        // Atomic output preservation on NaN and overflow.
+        let mut bad = Mat::identity(4, 4);
+        bad[(2, 1)] = f64::NAN;
+        let sentinel = [42.0; 4];
+        let mut out = sentinel;
+        let mut ws = Workspace::new();
+        assert!(matches!(
+            SymEig::eigenvalues_only_into(bad.as_ref(), &mut out, &mut ws),
+            Err(Error::NonFiniteInput { .. })
+        ));
+        assert_eq!(out, sentinel);
+
+        let ovf = Mat::from_fn(2, 2, |_, _| f64::MAX);
+        assert!(matches!(
+            SymEig::eigenvalues_only_into(ovf.as_ref(), &mut out[..2], &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(out, sentinel);
+
+        // Regression test: exact 2x2 rounding-boundary & near-f64::MAX certification in
+        // `solve_symmetric_pair_values_only` (without overflowing `2.0 * f64::MAX`).
+        let big = f64::MAX;
+        let max_entries = [big, 2_f64.powi(971), -1.0, big];
+        let max_boundary = MatRef::from_row_major_slice(&max_entries, 2, 2).unwrap();
+        let ev_max = SymEig::eigenvalues_only(max_boundary).unwrap();
+        assert_eq!(ev_max, vec![big, big]);
+        let neg_ovf = Mat::from_fn(2, 2, |_, _| -f64::MAX);
+        assert!(matches!(
+            SymEig::eigenvalues_only(neg_ovf.as_ref()),
+            Err(Error::NumericalInstability { .. })
+        ));
     }
 }

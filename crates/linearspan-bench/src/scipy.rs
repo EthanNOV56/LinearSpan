@@ -1292,6 +1292,76 @@ impl Fixtures {
             self.matrix(c_up.as_ref());
         }
 
+        // 10. Values-only SymEig (1-stage N=64, 2-stage SBR N=520 with 1T==4T bitwise check,
+        //     and extreme dyadic scales 2^-900 / 2^900) vs scipy.linalg.eigvalsh.
+        for &(n, seed) in &[(64_usize, 2011_u64), (520, 2012)] {
+            let a = gen_symmetric(n, seed);
+            let ev_seq = SymEig::eigenvalues_only_with_par(a.as_ref(), Par::Seq)?;
+            let mut ev_par = vec![0.0_f64; n];
+            let mut ev_ws = Workspace::with_capacity_bytes(
+                SymEig::eigenvalues_only_workspace_bytes(n, Par::Threads(4))?,
+            )?;
+            SymEig::eigenvalues_only_into_with_par(
+                a.as_ref(),
+                &mut ev_par,
+                Par::Threads(4),
+                &mut ev_ws,
+            )?;
+            if !crate::oracles::check_bitwise_eq_slice(&ev_seq, &ev_par) {
+                return Err(format!("SymEig::eigenvalues_only N={n} 1T vs 4T mismatch").into());
+            }
+            self.matrix(a.as_ref());
+            self.vector(&ev_seq);
+        }
+        {
+            let a_base = gen_symmetric(24, 2013);
+            let a_lo = Mat::from_fn(24, 24, |i, j| a_base[(i, j)] * 2.0_f64.powi(-900));
+            let a_hi = Mat::from_fn(24, 24, |i, j| a_base[(i, j)] * 2.0_f64.powi(900));
+            let ev_lo = SymEig::eigenvalues_only(a_lo.as_ref())?;
+            let ev_hi = SymEig::eigenvalues_only(a_hi.as_ref())?;
+            self.matrix(a_base.as_ref());
+            self.vector(&ev_lo);
+            self.vector(&ev_hi);
+        }
+
+        // 11. Values-only ThinSvd (1-stage 64x48, 2-stage SBR 260x260, tall QR+SBR 420x260
+        //     with 1T==4T bitwise checks, and extreme scales 2^-900 / 2^900) vs scipy.linalg.svd.
+        for &(m, n, seed) in &[
+            (64_usize, 48_usize, 2021_u64),
+            (260, 260, 2022),
+            (420, 260, 2023),
+        ] {
+            let a = gen_dense(m, n, seed);
+            let sv_seq = ThinSvd::singular_values_only_with_par(a.as_ref(), Par::Seq)?;
+            let mut sv_par = vec![0.0_f64; m.min(n)];
+            let mut sv_ws = Workspace::with_capacity_bytes(
+                ThinSvd::singular_values_only_workspace_bytes(m, n, Par::Threads(4))?,
+            )?;
+            ThinSvd::singular_values_only_into_with_par(
+                a.as_ref(),
+                &mut sv_par,
+                Par::Threads(4),
+                &mut sv_ws,
+            )?;
+            if !crate::oracles::check_bitwise_eq_slice(&sv_seq, &sv_par) {
+                return Err(
+                    format!("ThinSvd::singular_values_only {m}x{n} 1T vs 4T mismatch").into(),
+                );
+            }
+            self.matrix(a.as_ref());
+            self.vector(&sv_seq);
+        }
+        {
+            let a_base = gen_dense(24, 20, 2024);
+            let a_lo = Mat::from_fn(24, 20, |i, j| a_base[(i, j)] * 2.0_f64.powi(-900));
+            let a_hi = Mat::from_fn(24, 20, |i, j| a_base[(i, j)] * 2.0_f64.powi(900));
+            let sv_lo = ThinSvd::singular_values_only(a_lo.as_ref())?;
+            let sv_hi = ThinSvd::singular_values_only(a_hi.as_ref())?;
+            self.matrix(a_base.as_ref());
+            self.vector(&sv_lo);
+            self.vector(&sv_hi);
+        }
+
         Ok(())
     }
 }

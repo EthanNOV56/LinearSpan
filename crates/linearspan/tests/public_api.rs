@@ -1033,3 +1033,104 @@ fn facade_wave3a_gemmt_and_compensated_symv_lower() {
     blas::compensated_symv_lower_into(0.0, &mut y, 1.0, sym, &[1.0, 1.0, 1.0]).unwrap();
     assert_eq!(y, [1.0, 6.0, -1e20 + 7.0]);
 }
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_wave3b_values_only_eigenvalues_and_singular_values() {
+    use linearspan::{Mat, Par, SymEig, ThinSvd, Workspace};
+
+    // 1. SymEig values-only family vs full factor + atomic error preservation.
+    let sym = Mat::from_fn(12, 12, |i, j| {
+        let lo = i.min(j);
+        let hi = i.max(j);
+        if i == j {
+            3.0 + (i as f64) * 0.25
+        } else {
+            (((lo * 13 + hi * 7 + 1) % 19) as f64 - 9.0) * 0.08
+        }
+    });
+    let full_eig = SymEig::factor(sym.as_ref()).unwrap();
+    let ev_auto = SymEig::eigenvalues_only(sym.as_ref()).unwrap();
+    let ev_seq = SymEig::eigenvalues_only_with_par(sym.as_ref(), Par::Seq).unwrap();
+    let ev_par = SymEig::eigenvalues_only_with_par(sym.as_ref(), Par::Threads(4)).unwrap();
+
+    let sym_bytes = SymEig::eigenvalues_only_workspace_bytes(12, Par::Seq).unwrap();
+    let mut sym_ws = Workspace::with_capacity_bytes(sym_bytes).unwrap();
+    let mut ev_into = vec![0.0; 12];
+    let mut ev_into_par = vec![0.0; 12];
+    SymEig::eigenvalues_only_into(sym.as_ref(), &mut ev_into, &mut sym_ws).unwrap();
+    SymEig::eigenvalues_only_into_with_par(sym.as_ref(), &mut ev_into_par, Par::Seq, &mut sym_ws)
+        .unwrap();
+
+    for i in 0..12 {
+        assert!((ev_auto[i] - full_eig.eigenvalues()[i]).abs() <= 1e-12);
+        assert_eq!(ev_seq[i].to_bits(), ev_par[i].to_bits());
+        assert_eq!(ev_seq[i].to_bits(), ev_into[i].to_bits());
+        assert_eq!(ev_seq[i].to_bits(), ev_into_par[i].to_bits());
+    }
+
+    // Atomic fail-closed semantics on non-finite input and output length mismatch.
+    let mut sym_bad = sym.clone();
+    sym_bad[(3, 7)] = f64::NAN;
+    let sentinel = [-99.0; 12];
+    let mut ev_guard = sentinel;
+    assert!(matches!(
+        SymEig::eigenvalues_only_into(sym_bad.as_ref(), &mut ev_guard, &mut sym_ws),
+        Err(Error::NonFiniteInput { .. })
+    ));
+    assert_eq!(ev_guard, sentinel);
+    assert!(matches!(
+        SymEig::eigenvalues_only_into(sym.as_ref(), &mut ev_guard[..11], &mut sym_ws),
+        Err(Error::DimensionMismatch {
+            expected: 12,
+            actual: 11,
+            ..
+        })
+    ));
+
+    // 2. ThinSvd values-only family across tall & wide shapes + atomic error preservation.
+    for (m, n) in [(16_usize, 10_usize), (10, 16)] {
+        let a = Mat::from_fn(m, n, |i, j| {
+            let v = (((i * 23 + j * 11 + 5) % 29) as f64 - 14.0) * 0.1;
+            if i == j { v + 2.5 } else { v }
+        });
+        let k = m.min(n);
+        let full_svd = ThinSvd::factor_thin(a.as_ref()).unwrap();
+        let sv_auto = ThinSvd::singular_values_only(a.as_ref()).unwrap();
+        let sv_seq = ThinSvd::singular_values_only_with_par(a.as_ref(), Par::Seq).unwrap();
+        let sv_par = ThinSvd::singular_values_only_with_par(a.as_ref(), Par::Threads(4)).unwrap();
+
+        let svd_bytes = ThinSvd::singular_values_only_workspace_bytes(m, n, Par::Seq).unwrap();
+        let mut svd_ws = Workspace::with_capacity_bytes(svd_bytes).unwrap();
+        let mut sv_into = vec![0.0; k];
+        let mut sv_into_par = vec![0.0; k];
+        ThinSvd::singular_values_only_into(a.as_ref(), &mut sv_into, &mut svd_ws).unwrap();
+        ThinSvd::singular_values_only_into_with_par(
+            a.as_ref(),
+            &mut sv_into_par,
+            Par::Seq,
+            &mut svd_ws,
+        )
+        .unwrap();
+
+        for i in 0..k {
+            assert!((sv_auto[i] - full_svd.singular_values()[i]).abs() <= 1e-12);
+            assert_eq!(sv_seq[i].to_bits(), sv_par[i].to_bits());
+            assert_eq!(sv_seq[i].to_bits(), sv_into[i].to_bits());
+            assert_eq!(sv_seq[i].to_bits(), sv_into_par[i].to_bits());
+        }
+
+        let mut a_bad = a.clone();
+        a_bad[(2, 4)] = f64::INFINITY;
+        let mut sv_guard = vec![-77.0; k];
+        assert!(matches!(
+            ThinSvd::singular_values_only_into(a_bad.as_ref(), &mut sv_guard, &mut svd_ws),
+            Err(Error::NonFiniteInput { .. })
+        ));
+        assert!(sv_guard.iter().all(|&v| v == -77.0));
+        assert!(matches!(
+            ThinSvd::singular_values_only_into(a.as_ref(), &mut sv_guard[..k - 1], &mut svd_ws),
+            Err(Error::DimensionMismatch { .. })
+        ));
+    }
+}

@@ -33,10 +33,6 @@ mod triangular;
 
 pub use buffer::ThinSvdBuffer;
 
-#[allow(
-    unused_imports,
-    reason = "Wave 3a pub(crate) values-only entry points consumed by Wave 3b public wrappers."
-)]
 pub(crate) use buffer::{svd_values_only_into, svd_values_only_workspace_bytes};
 pub(crate) use dc::{SVD_DC_THRESHOLD, bidiag_svd_dc};
 pub(crate) use qr_iter::bidiag_svd_qr;
@@ -201,6 +197,123 @@ impl ThinSvd {
     ) -> Result<&'a Self> {
         par.into().run(|par| out.compute(a, par, ws, true))?;
         Ok(&out.factor)
+    }
+
+    /// Compute only the non-negative singular values of `a` in non-increasing (descending) order
+    /// ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$, $k = \min(m, n)$) with automatic
+    /// parallelism dispatch.
+    ///
+    /// Skips left/right singular-vector accumulation completely and automatically dispatches
+    /// $\min(m, n) \ge 256$ to two-stage Successive Band Reduction (SBR) while preserving exact
+    /// power-of-two equilibration, rectangular QR pre-reduction ($m \ge 1.6 n$ / $n \ge 1.6 m$),
+    /// isolated triangular certification, and `0`-ULP `1T == NT` determinism.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor_thin`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use linearspan_core::MatRef;
+    /// use linearspan_dense::ThinSvd;
+    /// # fn main() -> linearspan_core::Result<()> {
+    /// let a = MatRef::from_row_major_slice(&[3.0, 0.0, 0.0, 4.0, 0.0, 0.0], 3, 2)?;
+    /// let svals = ThinSvd::singular_values_only(a)?;
+    /// assert!((svals[0] - 4.0).abs() <= 1e-14);
+    /// assert!((svals[1] - 3.0).abs() <= 1e-14);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn singular_values_only(a: MatRef<'_, f64>) -> Result<Vec<f64>> {
+        Self::singular_values_only_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Compute only the non-negative singular values of `a` in non-increasing order using an
+    /// explicit parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor_thin`].
+    pub fn singular_values_only_with_par(a: MatRef<'_, f64>, par: Par) -> Result<Vec<f64>> {
+        let (m, n) = a.shape();
+        if a.is_empty() {
+            return Err(Error::InvalidInput {
+                detail: format!(
+                    "ThinSvd::singular_values_only: matrix must be non-empty, got {m}x{n}"
+                ),
+            });
+        }
+        let k = m.min(n);
+        let mut out = Vec::new();
+        crate::reuse::resize(&mut out, k, 0.0)?;
+        let mut ws = Workspace::new();
+        if k >= bidiag::PAR_GEMV_MIN && par.partition_budget() > 1 {
+            par.with_batch(|batch| {
+                Self::singular_values_only_into_with_par(a, &mut out, batch, &mut ws)
+            })?;
+        } else {
+            Self::singular_values_only_into_with_par(a, &mut out, par, &mut ws)?;
+        }
+        Ok(out)
+    }
+
+    /// Compute only the singular values of `a` into `out_singular_values` (length $\min(m, n)$)
+    /// using automatic parallelism dispatch and reusable scratch `ws`.
+    ///
+    /// Any error leaves `out_singular_values` untouched. For strictly zero heap allocations in a
+    /// parallel loop, prefer [`Self::singular_values_only_into_with_par`] inside
+    /// [`Par::with_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor_thin`], plus [`Error::DimensionMismatch`] if
+    /// `out_singular_values.len() != a.nrows().min(a.ncols())`.
+    pub fn singular_values_only_into(
+        a: MatRef<'_, f64>,
+        out_singular_values: &mut [f64],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        Self::singular_values_only_into_with_par(
+            a,
+            out_singular_values,
+            auto_factor_par(a.nrows(), a.ncols()),
+            ws,
+        )
+    }
+
+    /// Compute only the singular values of `a` into `out_singular_values` (length $\min(m, n)$)
+    /// using an explicit [`Execution`] policy (`Par` or [`Par::with_batch`] token) and reusable
+    /// `ws` (`0` heap allocations after warm-up or [`Self::singular_values_only_workspace_bytes`]
+    /// sizing).
+    ///
+    /// Any error leaves `out_singular_values` untouched.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::singular_values_only_into`].
+    pub fn singular_values_only_into_with_par<'exec>(
+        a: MatRef<'_, f64>,
+        out_singular_values: &mut [f64],
+        par: impl Into<Execution<'exec>>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        svd_values_only_into(a, out_singular_values, par, ws)
+    }
+
+    /// Sufficient 64-byte aligned [`Workspace`] capacity in bytes for
+    /// [`Self::singular_values_only_into`] / [`Self::singular_values_only_into_with_par`] on an
+    /// `nrows x ncols` matrix under execution policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if the required byte count overflows `usize`.
+    pub fn singular_values_only_workspace_bytes<'exec>(
+        nrows: usize,
+        ncols: usize,
+        par: impl Into<Execution<'exec>>,
+    ) -> Result<usize> {
+        svd_values_only_workspace_bytes(nrows, ncols, par)
     }
 
     /// Number of rows $m$ of the factored matrix.
@@ -1287,5 +1400,86 @@ mod tests {
         let x_600_wide = svd_600.solve_ls(unit_b.as_ref(), Some(0.0)).unwrap();
         assert!(((x_600_wide[0] - 1e-300) / 1e-300).abs() <= 1e-13);
         assert!(((x_600_wide[1] - 1e300) / 1e300).abs() <= 1e-13);
+    }
+
+    #[test]
+    fn public_singular_values_only_wrappers_match_factor_and_fail_closed() {
+        let empty = Mat::<f64>::zeros(0, 3);
+        assert!(matches!(
+            ThinSvd::singular_values_only(empty.as_ref()),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert_eq!(
+            ThinSvd::singular_values_only_workspace_bytes(0, 5, Par::Seq).unwrap(),
+            0
+        );
+        assert_eq!(
+            ThinSvd::singular_values_only_workspace_bytes(1, 1, Par::Seq).unwrap(),
+            0
+        );
+
+        for (m, n) in [(1_usize, 1_usize), (19, 11), (11, 19), (75, 40)] {
+            let k = m.min(n);
+            let a = Mat::from_fn(m, n, |i, j| {
+                let v = (((i * 31 + j * 17 + 5) % 83) as f64 - 41.0) * 0.03;
+                if i == j { v + 2.5 } else { v }
+            });
+            let full = ThinSvd::factor_thin_with_par(a.as_ref(), Par::Seq).unwrap();
+            let sv_auto = ThinSvd::singular_values_only(a.as_ref()).unwrap();
+            let sv_seq = ThinSvd::singular_values_only_with_par(a.as_ref(), Par::Seq).unwrap();
+            let sv_4t =
+                ThinSvd::singular_values_only_with_par(a.as_ref(), Par::Threads(4)).unwrap();
+
+            let bytes = ThinSvd::singular_values_only_workspace_bytes(m, n, Par::Seq).unwrap();
+            let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+            let mut sv_into = vec![0.0_f64; k];
+            let mut sv_into_par = vec![0.0_f64; k];
+            ThinSvd::singular_values_only_into(a.as_ref(), &mut sv_into, &mut ws).unwrap();
+            ThinSvd::singular_values_only_into_with_par(
+                a.as_ref(),
+                &mut sv_into_par,
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+
+            for i in 0..k {
+                assert!(
+                    (sv_auto[i] - full.singular_values()[i]).abs()
+                        <= 1e-12 * (1.0 + full.singular_values()[i]),
+                    "{m}x{n} idx={i}: {} vs {}",
+                    sv_auto[i],
+                    full.singular_values()[i]
+                );
+                assert_eq!(sv_seq[i].to_bits(), sv_4t[i].to_bits());
+                assert_eq!(sv_seq[i].to_bits(), sv_into[i].to_bits());
+                assert_eq!(sv_seq[i].to_bits(), sv_into_par[i].to_bits());
+            }
+        }
+
+        // Atomic output preservation on NaN and length mismatch.
+        let mut bad = Mat::identity(4, 3);
+        bad[(3, 2)] = f64::NEG_INFINITY;
+        let sentinel = [-13.0; 3];
+        let mut out = sentinel;
+        let mut ws = Workspace::new();
+        assert!(matches!(
+            ThinSvd::singular_values_only_into(bad.as_ref(), &mut out, &mut ws),
+            Err(Error::NonFiniteInput { .. })
+        ));
+        assert_eq!(out, sentinel);
+        assert!(matches!(
+            ThinSvd::singular_values_only_into(
+                Mat::identity(4, 3).as_ref(),
+                &mut out[..2],
+                &mut ws
+            ),
+            Err(Error::DimensionMismatch {
+                expected: 3,
+                actual: 2,
+                ..
+            })
+        ));
+        assert_eq!(out, sentinel);
     }
 }

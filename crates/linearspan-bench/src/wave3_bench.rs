@@ -8,6 +8,13 @@
 //!   savings and strict unread-triangle `NaN` isolation.
 //! - Column-contiguous AVX2+FMA symmetric-lower EFT `compensated_symv_lower_into` (`N = 128, 512`)
 //!   vs `faer 0.23.2` symmetric matvec with poisoned strict-upper `NaN` isolation.
+//!
+//! Wave 3b groups:
+//! - `#25`: 4T/8T parallel look-ahead Cholesky & LU (`N = 512, 1024, 2048`) vs `faer 0.23.2`.
+//! - `#26`: 3D Poisson sparse Cholesky (`10^3 = 1,000`, `16^3 = 4,096`, `24^3 = 13,824`) vs `faer`.
+//! - `#27`: 2-stage SBR values-only `SymEig::eigenvalues_only` (`N = 512, 1024, 2048`) and
+//!   `ThinSvd::singular_values_only` (`N = 256, 512, 1024, 2048`) vs `faer` values-only and
+//!   full-factor baselines (`1T` and `4T`).
 
 #![allow(
     clippy::print_stdout,
@@ -16,14 +23,23 @@
 
 use std::hint::black_box;
 
-use faer::Accum;
 use faer::linalg::matmul::triangular::{self as faer_tri, BlockStructure};
 use faer::linalg::matmul::{self as faer_matmul};
-use linearspan::{ExactAccumulator, Mat, MatRef, Par, Workspace, blas, two_prod};
+use faer::linalg::solvers::Solve;
+use faer::{Accum, Side};
+use linearspan::{
+    Cholesky, ExactAccumulator, Lu, Mat, MatRef, Par, SparseCholesky, SymEig, ThinSvd, Workspace,
+    blas, two_prod,
+};
 
 use crate::bench::{Baseline, fmt_time};
-use crate::data::{col_to_faer_mat, gen_col, gen_dense, gen_symmetric, ls_to_faer, rel_vec_diff};
+use crate::data::{
+    build_grid_laplacian_3d, col_to_faer_mat, gen_col, gen_dense, gen_invertible, gen_spd,
+    gen_symmetric, ls_to_faer, rel_vec_diff,
+};
+use crate::grid_reference;
 use crate::timing::{Timing, pair};
+use crate::timing_checks;
 
 const DENSE_TOL: f64 = 1e-12;
 
@@ -468,6 +484,294 @@ fn bench_compensated_symv_lower(rep: Wave3Reporter) -> Result<(), String> {
     Ok(())
 }
 
+fn bench_wave3_parallel_chol_lu(tsv: bool) -> Result<(), String> {
+    for &(par_ls, par_f, threads) in &[
+        (Par::Threads(4), faer::Par::rayon(4), 4_usize),
+        (Par::Threads(8), faer::Par::rayon(8), 8_usize),
+    ] {
+        faer::set_global_parallelism(par_f);
+        let rep = Wave3Reporter {
+            tsv,
+            regime: 7,
+            threads: par_f.degree(),
+        };
+        rep.section(&format!(
+            "Wave 3b (#25): Parallel Look-Ahead Cholesky & LU ({threads}T requested)"
+        ));
+
+        for &(n, samples) in &[(512_usize, 6_usize), (1024, 4), (2048, 4)] {
+            let spd = gen_spd(n, 3700 + n as u64);
+            let spd_f = ls_to_faer(spd.as_ref());
+            let (t_ls, t_f) = pair(
+                1,
+                samples,
+                1,
+                || {
+                    let f = Cholesky::factor_with_par(spd.as_ref(), par_ls)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&f);
+                    Ok(())
+                },
+                || {
+                    let f = spd_f.llt(Side::Lower).map_err(|e| format!("{e:?}"))?;
+                    black_box(&f);
+                    Ok(())
+                },
+            )?;
+            timing_checks::cholesky(spd.as_ref(), &spd_f, par_ls)?;
+            rep.row(
+                &format!("Cholesky N={n} ({threads}T)"),
+                &t_ls,
+                &t_f,
+                Some((n * n * n) as f64 / 3.0),
+                Baseline::Faer,
+            );
+
+            let inv = gen_invertible(n, 3800 + n as u64);
+            let inv_f = ls_to_faer(inv.as_ref());
+            let (t_ls_lu, t_f_lu) = pair(
+                1,
+                samples,
+                1,
+                || {
+                    let f = Lu::factor_with_par(inv.as_ref(), par_ls).map_err(|e| e.to_string())?;
+                    black_box(&f);
+                    Ok(())
+                },
+                || {
+                    let f = inv_f.partial_piv_lu();
+                    black_box(&f);
+                    Ok(())
+                },
+            )?;
+            timing_checks::lu(inv.as_ref(), &inv_f, par_ls)?;
+            rep.row(
+                &format!("LU N={n} ({threads}T)"),
+                &t_ls_lu,
+                &t_f_lu,
+                Some(2.0 * (n * n * n) as f64 / 3.0),
+                Baseline::Faer,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn bench_wave3_sparse_3d_poisson(tsv: bool) -> Result<(), String> {
+    faer::set_global_parallelism(faer::Par::Seq);
+    let rep = Wave3Reporter {
+        tsv,
+        regime: 7,
+        threads: 1,
+    };
+    rep.section("Wave 3b (#26): 3D Poisson Sparse Cholesky (Seq, 1T)");
+
+    for &(side, samples) in &[(10_usize, 6_usize), (16, 4), (24, 2)] {
+        let n = side * side * side;
+        let (csc, faer_csc) = build_grid_laplacian_3d(side, 0.01)?;
+        let rhs = gen_col(n, 3900 + side as u64);
+        let b = rhs.as_slice();
+        let bf = col_to_faer_mat(b);
+
+        let ls_sol = SparseCholesky::factor(&csc)
+            .and_then(|f| f.solve(b))
+            .map_err(|e| e.to_string())?;
+        let faer_sol_mat = faer_csc
+            .sp_cholesky(Side::Lower)
+            .map_err(|e| format!("faer 3D sp_cholesky: {e:?}"))?
+            .solve(&bf);
+        let faer_sol: Vec<f64> = (0..n).map(|i| faer_sol_mat[(i, 0)]).collect();
+        grid_reference::check_residual(csc.as_view(), b, &ls_sol, 1e-12)?;
+        grid_reference::check_residual(csc.as_view(), b, &faer_sol, 1e-12)?;
+
+        let (t_ls, t_f) = pair(
+            1,
+            samples,
+            1,
+            || {
+                let x = SparseCholesky::factor(&csc)
+                    .and_then(|f| f.solve(b))
+                    .map_err(|e| e.to_string())?;
+                black_box(&x);
+                Ok(())
+            },
+            || {
+                let f = faer_csc
+                    .sp_cholesky(Side::Lower)
+                    .map_err(|e| format!("{e:?}"))?;
+                let x = f.solve(&bf);
+                black_box(&x);
+                Ok(())
+            },
+        )?;
+        rep.row(
+            &format!("3D Poisson {side}x{side}x{side} N={n} SparseChol+solve"),
+            &t_ls,
+            &t_f,
+            None,
+            Baseline::Faer,
+        );
+    }
+    Ok(())
+}
+
+fn check_values_parity(label: &str, ls: &[f64], rf: &[f64]) -> Result<(), String> {
+    let err = rel_vec_diff(ls, rf);
+    if err.is_finite() && err <= DENSE_TOL {
+        Ok(())
+    } else {
+        Err(format!("{label} values diff vs faer: {err:e}"))
+    }
+}
+
+fn bench_wave3_sbr_values_only(tsv: bool) -> Result<(), String> {
+    for &(par_ls, par_f, tag) in &[
+        (Par::Seq, faer::Par::Seq, "1T"),
+        (Par::Threads(4), faer::Par::rayon(4), "4T"),
+    ] {
+        faer::set_global_parallelism(par_f);
+        let rep = Wave3Reporter {
+            tsv,
+            regime: 7,
+            threads: par_f.degree(),
+        };
+        rep.section(&format!(
+            "Wave 3b (#27): 2-Stage SBR Values-Only SymEig & ThinSvd ({tag})"
+        ));
+
+        // SymEig::eigenvalues_only (N = 512, 1024, 2048) vs faer values-only & full-factor.
+        for &(n, samples) in &[(512_usize, 4_usize), (1024, 4), (2048, 2)] {
+            let sym = gen_symmetric(n, 4100 + n as u64);
+            let sym_f = ls_to_faer(sym.as_ref());
+
+            let ev_ls = SymEig::eigenvalues_only_with_par(sym.as_ref(), par_ls)
+                .map_err(|e| e.to_string())?;
+            let ev_f = sym_f
+                .self_adjoint_eigenvalues(Side::Lower)
+                .map_err(|e| format!("faer self_adjoint_eigenvalues: {e:?}"))?;
+            check_values_parity(&format!("SymEig::eigenvalues_only N={n}"), &ev_ls, &ev_f)?;
+
+            let (t_ls, t_f_vo) = pair(
+                1,
+                samples,
+                1,
+                || {
+                    let ev = SymEig::eigenvalues_only_with_par(sym.as_ref(), par_ls)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&ev);
+                    Ok(())
+                },
+                || {
+                    let ev = sym_f
+                        .self_adjoint_eigenvalues(Side::Lower)
+                        .map_err(|e| format!("{e:?}"))?;
+                    black_box(&ev);
+                    Ok(())
+                },
+            )?;
+            rep.row(
+                &format!("SymEig vals-only N={n} vs faer vals ({tag})"),
+                &t_ls,
+                &t_f_vo,
+                None,
+                Baseline::Faer,
+            );
+
+            let (t_ls_vs_full, t_f_full) = pair(
+                1,
+                samples,
+                1,
+                || {
+                    let ev = SymEig::eigenvalues_only_with_par(sym.as_ref(), par_ls)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&ev);
+                    Ok(())
+                },
+                || {
+                    let eig = sym_f
+                        .self_adjoint_eigen(Side::Lower)
+                        .map_err(|e| format!("{e:?}"))?;
+                    black_box(&eig);
+                    Ok(())
+                },
+            )?;
+            rep.row(
+                &format!("SymEig vals-only N={n} vs faer full ({tag})"),
+                &t_ls_vs_full,
+                &t_f_full,
+                None,
+                Baseline::Faer,
+            );
+        }
+
+        // ThinSvd::singular_values_only (N = 256, 512, 1024, 2048) vs faer values-only & full-factor.
+        for &(n, samples) in &[(256_usize, 4_usize), (512, 4), (1024, 2), (2048, 2)] {
+            let a = gen_dense(n, n, 4200 + n as u64);
+            let a_f = ls_to_faer(a.as_ref());
+
+            let sv_ls = ThinSvd::singular_values_only_with_par(a.as_ref(), par_ls)
+                .map_err(|e| e.to_string())?;
+            let sv_f = a_f
+                .singular_values()
+                .map_err(|e| format!("faer singular_values: {e:?}"))?;
+            check_values_parity(
+                &format!("ThinSvd::singular_values_only N={n}"),
+                &sv_ls,
+                &sv_f,
+            )?;
+
+            let (t_ls, t_f_vo) = pair(
+                1,
+                samples,
+                1,
+                || {
+                    let sv = ThinSvd::singular_values_only_with_par(a.as_ref(), par_ls)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&sv);
+                    Ok(())
+                },
+                || {
+                    let sv = a_f.singular_values().map_err(|e| format!("{e:?}"))?;
+                    black_box(&sv);
+                    Ok(())
+                },
+            )?;
+            rep.row(
+                &format!("ThinSvd vals-only N={n} vs faer vals ({tag})"),
+                &t_ls,
+                &t_f_vo,
+                None,
+                Baseline::Faer,
+            );
+
+            let (t_ls_vs_full, t_f_full) = pair(
+                1,
+                samples,
+                1,
+                || {
+                    let sv = ThinSvd::singular_values_only_with_par(a.as_ref(), par_ls)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&sv);
+                    Ok(())
+                },
+                || {
+                    let svd = a_f.thin_svd().map_err(|e| format!("{e:?}"))?;
+                    black_box(&svd);
+                    Ok(())
+                },
+            )?;
+            rep.row(
+                &format!("ThinSvd vals-only N={n} vs faer full ({tag})"),
+                &t_ls_vs_full,
+                &t_f_full,
+                None,
+                Baseline::Faer,
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(tsv: bool) -> Result<(), String> {
     warm_up()?;
     faer::set_global_parallelism(faer::Par::Seq);
@@ -482,5 +786,8 @@ pub(crate) fn run(tsv: bool) -> Result<(), String> {
         threads: 1,
     };
     bench_gemmt(rep)?;
-    bench_compensated_symv_lower(rep)
+    bench_compensated_symv_lower(rep)?;
+    bench_wave3_parallel_chol_lu(tsv)?;
+    bench_wave3_sparse_3d_poisson(tsv)?;
+    bench_wave3_sbr_values_only(tsv)
 }
