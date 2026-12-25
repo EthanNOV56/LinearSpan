@@ -28,13 +28,17 @@ use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::aarch64_neon_blas12::try_gemv_mat_neon;
 use super::packing::{
-    DirectRight, KC, MICRO_KC, MR, NR, SMALL_MNK_MAX, blis_single_slab_scratch_elems,
-    cache_blocking, is_small_gemm, is_small_symmetric, mc, mirror_lower_to_upper, pack_a_micro,
-    pack_a_panel, pack_b_micro, pack_b_panel, pack_b_weighted_micro, pack_b_weighted_panel,
-    packed_a_elems, packed_b_elems, run_symmetric_lower_packed, run_syrk_packed, scale_or_zero_mat,
+    DirectRight, KC, MICRO_KC, MR, NR, SMALL_MNK_MAX, TRI_LOWER, TRI_NONE, TRI_UPPER,
+    blis_single_slab_scratch_elems, cache_blocking, is_small_gemm, is_small_symmetric, mc,
+    mirror_lower_to_upper, pack_a_micro, pack_a_panel, pack_b_micro, pack_b_panel,
+    pack_b_weighted_micro, pack_b_weighted_panel, packed_a_elems, packed_b_elems,
+    run_symmetric_lower_packed, run_syrk_packed, scale_or_zero_mat, scale_or_zero_mode,
+    tile_is_full_rect, tri_ir_bounds,
 };
 #[cfg(feature = "rayon")]
-use super::packing::{resolve_blis_par_slabs, run_blis_par_slabs};
+use super::packing::{
+    max_par_slab_len, resolve_blis_par_slabs, resolve_lower_slabs, run_blis_par_slabs,
+};
 use crate::blas3::scale_or_zero_symmetric;
 
 /// Runtime/compile-time check for `aarch64` NEON (`ASIMD`) support.
@@ -297,7 +301,51 @@ fn commit_tile_lower_8x4(
 ) {
     let gi0 = row_off + i_base;
     let gj0 = col_off + j_base;
-    if nr_tile > 0 && gi0 >= gj0 + nr_tile - 1 {
+    if nr_tile > 0 && tile_is_full_rect::<TRI_LOWER>(gi0, gj0, mr_tile, nr_tile) {
+        commit_tile_rect_8x4(
+            c, i_base, j_base, mr_tile, nr_tile, acc, alpha, beta, first_k,
+        );
+        return;
+    }
+    let cols = acc.to_cols();
+    for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
+        let start = (gj0 + dj).saturating_sub(gi0);
+        for (di, &val) in col_vals.iter().enumerate().take(mr_tile).skip(start) {
+            commit_scalar_entry(
+                &mut c[(i_base + di, j_base + dj)],
+                val,
+                alpha,
+                beta,
+                first_k,
+            );
+        }
+    }
+}
+
+/// Commit strictly upper-triangular (`global_i <= global_j`) entries of an `(mr_tile x nr_tile)`
+/// NEON accumulator tile, forwarding interior tiles directly to [`commit_tile_rect_8x4`].
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal upper-triangle microkernel epilogue keeps parameters in registers."
+)]
+fn commit_tile_upper_8x4(
+    c: &mut MatMut<'_, f64>,
+    i_base: usize,
+    j_base: usize,
+    row_off: usize,
+    col_off: usize,
+    mr_tile: usize,
+    nr_tile: usize,
+    acc: Acc8x4,
+    alpha: f64,
+    beta: f64,
+    first_k: bool,
+) {
+    let gi0 = row_off + i_base;
+    let gj0 = col_off + j_base;
+    if nr_tile > 0 && tile_is_full_rect::<TRI_UPPER>(gi0, gj0, mr_tile, nr_tile) {
         commit_tile_rect_8x4(
             c, i_base, j_base, mr_tile, nr_tile, acc, alpha, beta, first_k,
         );
@@ -306,24 +354,58 @@ fn commit_tile_lower_8x4(
     let cols = acc.to_cols();
     for (dj, col_vals) in cols.iter().enumerate().take(nr_tile) {
         let gj = gj0 + dj;
-        for (di, &val) in col_vals.iter().enumerate().take(mr_tile) {
-            if gi0 + di >= gj {
-                commit_scalar_entry(
-                    &mut c[(i_base + di, j_base + dj)],
-                    val,
-                    alpha,
-                    beta,
-                    first_k,
-                );
-            }
+        if gj < gi0 {
+            continue;
+        }
+        let active_rows = (gj - gi0 + 1).min(mr_tile);
+        for (di, &val) in col_vals.iter().enumerate().take(active_rows) {
+            commit_scalar_entry(
+                &mut c[(i_base + di, j_base + dj)],
+                val,
+                alpha,
+                beta,
+                first_k,
+            );
         }
     }
 }
 
-/// Small-matrix stack-micro-tiled NEON GEMM kernel bypassing `Workspace` allocation while
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal microkernel epilogue dispatches across rectangular and triangular modes."
+)]
+fn commit_tile_mode_8x4<const MODE: u8>(
+    c: &mut MatMut<'_, f64>,
+    i_base: usize,
+    j_base: usize,
+    row_off: usize,
+    col_off: usize,
+    mr_tile: usize,
+    nr_tile: usize,
+    acc: Acc8x4,
+    alpha: f64,
+    beta: f64,
+    first_k: bool,
+) {
+    match MODE {
+        TRI_LOWER => commit_tile_lower_8x4(
+            c, i_base, j_base, row_off, col_off, mr_tile, nr_tile, acc, alpha, beta, first_k,
+        ),
+        TRI_UPPER => commit_tile_upper_8x4(
+            c, i_base, j_base, row_off, col_off, mr_tile, nr_tile, acc, alpha, beta, first_k,
+        ),
+        _ => commit_tile_rect_8x4(
+            c, i_base, j_base, mr_tile, nr_tile, acc, alpha, beta, first_k,
+        ),
+    }
+}
+
+/// Small-matrix stack-micro-tiled NEON GEMM / GEMMT kernel bypassing `Workspace` allocation while
 /// maintaining `0`-ULP equivalence with [`gemm_slab_packed_neon`].
 #[target_feature(enable = "neon")]
-fn gemm_slab_small_neon(
+fn gemm_slab_small_neon<const MODE: u8>(
     beta: f64,
     mut c_slab: MatMut<'_, f64>,
     alpha: f64,
@@ -337,22 +419,34 @@ fn gemm_slab_small_neon(
         return;
     }
     if k == 0 || alpha == 0.0 {
-        scale_or_zero_mat(c_slab, beta);
+        scale_or_zero_mode::<MODE>(c_slab, row_off, col_off, beta);
         return;
     }
 
     let mut a_micro = [0.0_f64; MR * MICRO_KC];
     let mut b_micro = [0.0_f64; NR * MICRO_KC];
+    let jr_start = if MODE == TRI_UPPER {
+        (row_off.saturating_sub(col_off) / NR) * NR
+    } else {
+        0
+    };
 
     let mut p0 = 0_usize;
     while p0 < k {
         let kc = (k - p0).min(KC);
         let first_k = p0 == 0;
-        let mut jr = 0_usize;
+        let mut jr = jr_start;
         while jr < n {
+            if MODE == TRI_LOWER && row_off + m <= col_off + jr {
+                break;
+            }
             let nr_tile = (n - jr).min(NR);
-            let mut ir = 0_usize;
-            while ir < m {
+            let (ir_start, ir_end) = tri_ir_bounds::<MODE, MR>(row_off, m, col_off + jr, nr_tile);
+            if kc <= MICRO_KC && ir_start < ir_end {
+                pack_b_micro::<NR>(b, p0, kc, col_off + jr, nr_tile, &mut b_micro[..NR * kc]);
+            }
+            let mut ir = ir_start;
+            while ir < ir_end {
                 let mr_tile = (m - ir).min(MR);
                 let mut tile_acc = Acc8x4::zero();
                 let mut sub_p = 0_usize;
@@ -366,14 +460,16 @@ fn gemm_slab_small_neon(
                         sub_kc,
                         &mut a_micro[..MR * sub_kc],
                     );
-                    pack_b_micro::<NR>(
-                        b,
-                        p0 + sub_p,
-                        sub_kc,
-                        col_off + jr,
-                        nr_tile,
-                        &mut b_micro[..NR * sub_kc],
-                    );
+                    if kc > MICRO_KC {
+                        pack_b_micro::<NR>(
+                            b,
+                            p0 + sub_p,
+                            sub_kc,
+                            col_off + jr,
+                            nr_tile,
+                            &mut b_micro[..NR * sub_kc],
+                        );
+                    }
                     tile_acc = accumulate_8x4_packed(
                         tile_acc,
                         &a_micro[..MR * sub_kc],
@@ -381,10 +477,12 @@ fn gemm_slab_small_neon(
                     );
                     sub_p += sub_kc;
                 }
-                commit_tile_rect_8x4(
+                commit_tile_mode_8x4::<MODE>(
                     &mut c_slab,
                     ir,
                     jr,
+                    row_off,
+                    col_off,
                     mr_tile,
                     nr_tile,
                     tile_acc,
@@ -420,13 +518,13 @@ fn effective_panel_caps_neon(
     (mc, nc)
 }
 
-/// Full BLIS cache-blocked (`NC -> KC -> MC -> NR -> MR`) NEON GEMM over a single output slab.
+/// Full BLIS cache-blocked (`NC -> KC -> MC -> NR -> MR`) NEON GEMM / GEMMT over a single output slab.
 #[target_feature(enable = "neon")]
 #[allow(
     clippy::too_many_arguments,
     reason = "Internal BLIS slab driver keeps hot parameters in registers with zero allocation."
 )]
-fn gemm_slab_packed_neon(
+fn gemm_slab_packed_neon<const MODE: u8>(
     beta: f64,
     mut c_slab: MatMut<'_, f64>,
     alpha: f64,
@@ -442,7 +540,7 @@ fn gemm_slab_packed_neon(
         return;
     }
     if k == 0 || alpha == 0.0 {
-        scale_or_zero_mat(c_slab, beta);
+        scale_or_zero_mode::<MODE>(c_slab, row_off, col_off, beta);
         return;
     }
 
@@ -460,27 +558,54 @@ fn gemm_slab_packed_neon(
     let mut j0 = 0_usize;
     while j0 < n {
         let nc = (n - j0).min(max_nc.max(1));
+        let gj_jc_min = col_off + j0;
+        if MODE == TRI_LOWER && row_off + m <= gj_jc_min {
+            break;
+        }
+        if MODE == TRI_UPPER && row_off >= gj_jc_min + nc {
+            j0 += nc;
+            continue;
+        }
         let mut p0 = 0_usize;
         while p0 < k {
             let kc = (k - p0).min(KC);
             let first_k = p0 == 0;
             if right.is_none() {
-                pack_b_panel(b, p0, kc, col_off + j0, nc, pack_b);
+                pack_b_panel(b, p0, kc, gj_jc_min, nc, pack_b);
             }
 
             let mut i0 = 0_usize;
             while i0 < m {
                 let mc = (m - i0).min(max_mc);
+                let gi_ic_min = row_off + i0;
+                if MODE == TRI_LOWER && gi_ic_min + mc <= gj_jc_min {
+                    i0 += mc;
+                    continue;
+                }
+                if MODE == TRI_UPPER && gi_ic_min >= gj_jc_min + nc {
+                    break;
+                }
                 let pa_used = packed_a_elems(mc, kc);
                 let pack_a_mc = &mut pack_a[..pa_used];
-                pack_a_panel(a, row_off + i0, mc, p0, kc, pack_a_mc);
+                pack_a_panel(a, gi_ic_min, mc, p0, kc, pack_a_mc);
 
                 let b_step = NR * kc;
                 let a_step = MR * kc;
-                for jr in (0..nc).step_by(NR) {
+                let jr_start = if MODE == TRI_UPPER {
+                    (gi_ic_min.saturating_sub(gj_jc_min) / NR) * NR
+                } else {
+                    0
+                };
+                for jr in (jr_start..nc).step_by(NR) {
+                    let gj_jr_min = gj_jc_min + jr;
+                    if MODE == TRI_LOWER && gi_ic_min + mc <= gj_jr_min {
+                        break;
+                    }
                     let nr_tile = (nc - jr).min(NR);
-                    let cols = right.map(|dr| dr.columns(col_off + j0 + jr, nr_tile, p0, kc));
-                    for ir in (0..mc).step_by(MR) {
+                    let (ir_start, ir_end) =
+                        tri_ir_bounds::<MODE, MR>(gi_ic_min, mc, gj_jr_min, nr_tile);
+                    let cols = right.map(|dr| dr.columns(gj_jr_min, nr_tile, p0, kc));
+                    for ir in (ir_start..ir_end).step_by(MR) {
                         let mr_tile = (mc - ir).min(MR);
                         let pa = &pack_a_mc[ir * kc..ir * kc + a_step];
                         let acc = if let Some(columns) = cols {
@@ -489,10 +614,12 @@ fn gemm_slab_packed_neon(
                             let pb = &pack_b[jr * kc..jr * kc + b_step];
                             accumulate_8x4_packed(Acc8x4::zero(), pa, pb)
                         };
-                        commit_tile_rect_8x4(
+                        commit_tile_mode_8x4::<MODE>(
                             &mut c_slab,
                             i0 + ir,
                             j0 + jr,
+                            row_off,
+                            col_off,
                             mr_tile,
                             nr_tile,
                             acc,
@@ -551,7 +678,7 @@ pub(crate) fn gemm_neon(
     };
     let (m, n) = (c.nrows(), c.ncols());
 
-    if n == 1 && k <= KC && try_gemv_mat_neon(beta, &mut c, alpha, a, b) {
+    if n == 1 && k <= KC && !a.is_row_major() && try_gemv_mat_neon(beta, &mut c, alpha, a, b) {
         return Ok(());
     }
 
@@ -588,7 +715,7 @@ pub(crate) fn gemm_neon(
             };
             let per_slab = scratch_len(width);
             let frame = ws.packing_frame(per_slab * num_slabs)?;
-            return run_blis_par_slabs::<false>(
+            return run_blis_par_slabs::<TRI_NONE>(
                 c,
                 par,
                 num_slabs,
@@ -598,12 +725,14 @@ pub(crate) fn gemm_neon(
                     if use_small {
                         // SAFETY: `has_neon()` verified NEON support at entry.
                         unsafe {
-                            gemm_slab_small_neon(beta, c_part, alpha, a, b, r_off, c_off);
+                            gemm_slab_small_neon::<TRI_NONE>(
+                                beta, c_part, alpha, a, b, r_off, c_off,
+                            );
                         }
                     } else {
                         // SAFETY: `has_neon()` verified NEON support at entry.
                         unsafe {
-                            gemm_slab_packed_neon(
+                            gemm_slab_packed_neon::<TRI_NONE>(
                                 beta, c_part, alpha, a, b, r_off, c_off, s, right,
                             );
                         }
@@ -619,7 +748,7 @@ pub(crate) fn gemm_neon(
     if use_small {
         // SAFETY: `has_neon()` verified NEON support at entry.
         unsafe {
-            gemm_slab_small_neon(beta, c, alpha, a, b, 0, 0);
+            gemm_slab_small_neon::<TRI_NONE>(beta, c, alpha, a, b, 0, 0);
         }
         return Ok(());
     }
@@ -629,9 +758,125 @@ pub(crate) fn gemm_neon(
     let (scratch, _) = frame.try_alloc::<f64>(per_slab)?;
     // SAFETY: `has_neon()` verified NEON support at entry.
     unsafe {
-        gemm_slab_packed_neon(beta, c, alpha, a, b, 0, 0, scratch, right);
+        gemm_slab_packed_neon::<TRI_NONE>(beta, c, alpha, a, b, 0, 0, scratch, right);
     }
     Ok(())
+}
+
+fn gemmt_neon_mode<const MODE: u8>(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    mut frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (n, k) = (c.nrows(), a.ncols());
+    let orig_slab_budget = blis_single_slab_scratch_elems(n, n, k);
+    let use_small = is_small_symmetric(n, k);
+    let right = DirectRight::select_col_major(&c, n, b);
+    let mc_cap = cache_blocking().0;
+    let scratch_len = |width: usize| {
+        if use_small {
+            0
+        } else if right.is_some() {
+            packed_a_elems(n.min(mc_cap), k.min(KC)).min(orig_slab_budget)
+        } else {
+            blis_single_slab_scratch_elems(n, width, k).min(orig_slab_budget)
+        }
+    };
+
+    #[cfg(feature = "rayon")]
+    {
+        let split_cols = c.is_col_major();
+        let split_dim = if split_cols || c.is_row_major() { n } else { 0 };
+        let num_slabs = resolve_lower_slabs(n, k, par, split_dim);
+        if num_slabs > 1 {
+            let width = if split_cols {
+                max_par_slab_len::<MODE>(n, num_slabs, true)
+            } else {
+                n
+            };
+            let per_slab = scratch_len(width);
+            return run_blis_par_slabs::<MODE>(
+                c,
+                par,
+                num_slabs,
+                per_slab,
+                frame,
+                |c_part, r_off, c_off, s| {
+                    if use_small {
+                        // SAFETY: `has_neon()` verified NEON support at entry.
+                        unsafe {
+                            gemm_slab_small_neon::<MODE>(beta, c_part, alpha, a, b, r_off, c_off);
+                        }
+                    } else {
+                        // SAFETY: `has_neon()` verified NEON support at entry.
+                        unsafe {
+                            gemm_slab_packed_neon::<MODE>(
+                                beta, c_part, alpha, a, b, r_off, c_off, s, right,
+                            );
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    let _ = par;
+
+    if use_small {
+        // SAFETY: `has_neon()` verified NEON support at entry.
+        unsafe {
+            gemm_slab_small_neon::<MODE>(beta, c, alpha, a, b, 0, 0);
+        }
+        return Ok(());
+    }
+
+    let per_slab = scratch_len(n);
+    let (scratch, _) = frame.reborrow().try_alloc::<f64>(per_slab)?;
+    // SAFETY: `has_neon()` verified NEON support at entry.
+    unsafe {
+        gemm_slab_packed_neon::<MODE>(beta, c, alpha, a, b, 0, 0, scratch, right);
+    }
+    Ok(())
+}
+
+/// Dispatch entry for native BLIS triangular `gemmt` on `aarch64` NEON.
+pub(crate) fn gemmt_neon_with_frame<const LOWER: bool>(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    debug_assert!(has_neon());
+    let (n, k) = (c.nrows(), a.ncols());
+    if n == 0 {
+        return Ok(());
+    }
+    if k == 0 || alpha == 0.0 {
+        if LOWER {
+            scale_or_zero_mode::<TRI_LOWER>(c, 0, 0, beta);
+        } else {
+            scale_or_zero_mode::<TRI_UPPER>(c, 0, 0, beta);
+        }
+        return Ok(());
+    }
+    let (c, a, b, lower) = if !c.is_col_major() && c.is_row_major() {
+        (c.transpose_mut(), b.transpose(), a.transpose(), !LOWER)
+    } else {
+        (c, a, b, LOWER)
+    };
+    if lower {
+        gemmt_neon_mode::<TRI_LOWER>(beta, c, alpha, a, b, par, frame)
+    } else {
+        gemmt_neon_mode::<TRI_UPPER>(beta, c, alpha, a, b, par, frame)
+    }
 }
 
 /// Small-matrix lower-triangle NEON kernel for `syrk` and `gram_xtwx` bypassing `Workspace`.
@@ -1141,6 +1386,133 @@ mod tests {
         for j in 0..n {
             for i in (j + 1)..n {
                 assert_eq!(g_neon[(i, j)].to_bits(), g_neon[(j, i)].to_bits());
+            }
+        }
+
+        // Native BLIS lower & upper gemmt_neon_with_frame across col-major & row-major outputs,
+        // strict opposite-triangle NaN isolation, beta == 0.0 dirty active NaN overwrite, and 1T == 4T.
+        let sentinel = f64::from_bits(f64::NAN.to_bits() | 0x4e4f);
+        for &(gn, gk) in &[(7_usize, 5_usize), (n, k), (25, 19)] {
+            let ga = Mat::from_fn(gn, gk, |i, p| {
+                ((i * 11 + p * 7 + 1) % 31) as f64 * 0.125 - 1.5
+            });
+            let gb = Mat::from_fn(gk, gn, |p, j| {
+                ((p * 5 + j * 13 + 3) % 37) as f64 * 0.125 - 2.0
+            });
+            let mut full = Mat::from_fn(gn, gn, |i, j| (i + j * 2) as f64 * 0.25 - 1.0);
+            let c0 = full.clone();
+            gemm_scalar_into(
+                -0.5,
+                full.as_mut(),
+                1.25,
+                ga.as_ref(),
+                gb.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            let bytes = crate::blas3::gemmt_workspace_bytes(gn, gk, Par::Threads(4)).unwrap();
+            let mut fws = Workspace::with_capacity_bytes(bytes).unwrap();
+            for row_out in [false, true] {
+                let mut c_lo = if row_out {
+                    c0.to_row_major()
+                } else {
+                    c0.clone()
+                };
+                let mut c_up = if row_out {
+                    c0.to_row_major()
+                } else {
+                    c0.clone()
+                };
+                for j in 0..gn {
+                    for i in 0..j {
+                        c_lo[(i, j)] = sentinel;
+                    }
+                    for i in (j + 1)..gn {
+                        c_up[(i, j)] = sentinel;
+                    }
+                }
+                let mut c_lo_par = c_lo.clone();
+                let mut c_up_par = c_up.clone();
+                super::gemmt_neon_with_frame::<true>(
+                    -0.5,
+                    c_lo.as_mut(),
+                    1.25,
+                    ga.as_ref(),
+                    gb.as_ref(),
+                    Par::Seq,
+                    fws.scope(),
+                )
+                .unwrap();
+                super::gemmt_neon_with_frame::<true>(
+                    -0.5,
+                    c_lo_par.as_mut(),
+                    1.25,
+                    ga.as_ref(),
+                    gb.as_ref(),
+                    Par::Threads(4),
+                    fws.scope(),
+                )
+                .unwrap();
+                super::gemmt_neon_with_frame::<false>(
+                    -0.5,
+                    c_up.as_mut(),
+                    1.25,
+                    ga.as_ref(),
+                    gb.as_ref(),
+                    Par::Seq,
+                    fws.scope(),
+                )
+                .unwrap();
+                super::gemmt_neon_with_frame::<false>(
+                    -0.5,
+                    c_up_par.as_mut(),
+                    1.25,
+                    ga.as_ref(),
+                    gb.as_ref(),
+                    Par::Threads(4),
+                    fws.scope(),
+                )
+                .unwrap();
+                for j in 0..gn {
+                    for i in 0..gn {
+                        assert_eq!(c_lo[(i, j)].to_bits(), c_lo_par[(i, j)].to_bits());
+                        assert_eq!(c_up[(i, j)].to_bits(), c_up_par[(i, j)].to_bits());
+                        if i >= j {
+                            assert!((c_lo[(i, j)] - full[(i, j)]).abs() <= 1e-12);
+                        } else {
+                            assert_eq!(c_lo[(i, j)].to_bits(), sentinel.to_bits());
+                        }
+                        if i <= j {
+                            assert!((c_up[(i, j)] - full[(i, j)]).abs() <= 1e-12);
+                        } else {
+                            assert_eq!(c_up[(i, j)].to_bits(), sentinel.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single-KC FMA chain depth parity (`1x1`, `13x1`, `1x13`, `13x19`) across col- and row-major `A`.
+        let big = 2.0_f64.powi(60);
+        for (m, n) in [(1, 1), (13, 1), (1, 13), (13, 19)] {
+            for (cancel_at, expected) in [(super::KC / 4, 1.0_f64), (super::KC, 0.0)] {
+                let k = cancel_at + 2;
+                let a_cm = Mat::from_fn(m, k, |_, p| match p {
+                    0 => big,
+                    _ if p == cancel_at => -big,
+                    _ if p == cancel_at + 1 => 1.0,
+                    _ => 0.0,
+                });
+                let a_rm = a_cm.to_row_major();
+                let b = Mat::from_fn(k, n, |_, _| 1.0);
+                for a_view in [a_cm.as_ref(), a_rm.as_ref()] {
+                    let mut c = Mat::from_fn(m, n, |_, _| f64::NAN);
+                    gemm_neon(0.0, c.as_mut(), 1.0, a_view, b.as_ref(), Par::Seq, &mut ws).unwrap();
+                    for x in c.as_ref().as_storage_slice() {
+                        assert_eq!(x.to_bits(), expected.to_bits(), "{m}x{n}x{k}");
+                    }
+                }
             }
         }
     }

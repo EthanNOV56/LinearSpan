@@ -28,6 +28,54 @@ pub(crate) const NR: usize = 6;
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) const NR: usize = 4;
 
+/// Full rectangular BLIS evaluation (`0 <= global_i < m`, `0 <= global_j < n`).
+pub(crate) const TRI_NONE: u8 = 0;
+/// Lower-triangular BLIS evaluation (`global_i >= global_j`).
+pub(crate) const TRI_LOWER: u8 = 1;
+/// Upper-triangular BLIS evaluation (`global_i <= global_j`).
+pub(crate) const TRI_UPPER: u8 = 2;
+
+/// Returns `true` when every entry of an `mr_tile x nr_tile` micro-tile at global top-left
+/// `(gi0, gj0)` lies inside the active output region selected by `MODE`.
+#[inline]
+#[must_use]
+pub(crate) const fn tile_is_full_rect<const MODE: u8>(
+    gi0: usize,
+    gj0: usize,
+    mr_tile: usize,
+    nr_tile: usize,
+) -> bool {
+    match MODE {
+        TRI_LOWER => gi0 + 1 >= gj0 + nr_tile,
+        TRI_UPPER => gi0 + mr_tile <= gj0 + 1,
+        _ => true,
+    }
+}
+
+/// Active local row range `ir_start..ir_end` (stepped by `TILE_MR`) within an `mc`-row `ic` panel
+/// starting at global row `gi_ic_min`, against a `jr` strip `[gj_jr_min, gj_jr_min + nr_tile)`.
+#[inline]
+#[must_use]
+pub(crate) const fn tri_ir_bounds<const MODE: u8, const TILE_MR: usize>(
+    gi_ic_min: usize,
+    mc: usize,
+    gj_jr_min: usize,
+    nr_tile: usize,
+) -> (usize, usize) {
+    let ir_start = if MODE == TRI_LOWER {
+        (gj_jr_min.saturating_sub(gi_ic_min) / TILE_MR) * TILE_MR
+    } else {
+        0
+    };
+    let ir_end = if MODE == TRI_UPPER {
+        let lim = (gj_jr_min + nr_tile).saturating_sub(gi_ic_min);
+        if lim < mc { lim } else { mc }
+    } else {
+        mc
+    };
+    (ir_start, ir_end)
+}
+
 // An 8-row and a 6-column strip of this depth take 28 KiB together.
 // Kept fixed as a compile-time reduction constant so Par::Seq, 1T == NT,
 // and scalar vs SIMD remain 0-ULP bit-identical across all machines.
@@ -303,6 +351,54 @@ pub(crate) fn blis_single_slab_scratch_elems(m: usize, n: usize, k: usize) -> us
     slab_scratch_elems_for(MR, NR, mc_cap, nc_cap, m, n, k)
 }
 
+/// Scale or zero only the entries of `c` inside `MODE` (`TRI_NONE`, `TRI_LOWER`, `TRI_UPPER`),
+/// leaving any strict opposite triangle unread and untouched.
+pub(crate) fn scale_or_zero_mode<const MODE: u8>(
+    mut c: MatMut<'_, f64>,
+    row_off: usize,
+    col_off: usize,
+    beta: f64,
+) {
+    if MODE == TRI_NONE {
+        scale_or_zero_mat(c, beta);
+        return;
+    }
+    if c.is_empty() || beta == 1.0 {
+        return;
+    }
+    let (m, n) = (c.nrows(), c.ncols());
+    for j in 0..n {
+        let gj = col_off + j;
+        let (r0, r1) = if MODE == TRI_LOWER {
+            (gj.saturating_sub(row_off).min(m), m)
+        } else if gj < row_off {
+            (0, 0)
+        } else {
+            (0, (gj - row_off + 1).min(m))
+        };
+        if r0 >= r1 {
+            continue;
+        }
+        if let Some(col_s) = c.col_slice_mut(r0, j, r1 - r0) {
+            if beta == 0.0 {
+                col_s.fill(0.0);
+            } else {
+                for v in col_s {
+                    *v *= beta;
+                }
+            }
+        } else if beta == 0.0 {
+            for i in r0..r1 {
+                c[(i, j)] = 0.0;
+            }
+        } else {
+            for i in r0..r1 {
+                c[(i, j)] *= beta;
+            }
+        }
+    }
+}
+
 /// Scale every element of `c` in place by `beta`, or overwrite with `0.0` when `beta == 0.0`
 /// without reading pre-existing entries (`NaN`-safe).
 pub(crate) fn scale_or_zero_mat(mut c: MatMut<'_, f64>, beta: f64) {
@@ -453,16 +549,17 @@ fn resolve_slab_count(
 }
 
 /// End of a contiguous slab. For a lower triangle, the first `r` rows
-/// contain `r(r+1)/2` entries. The nearest cumulative work to `w` occurs
-/// at `r = floor(sqrt(2w))`, since the midpoint of two successive
-/// triangular numbers is a half-square. Count columns from the right.
+/// contain `r(r+1)/2` entries; for an upper triangle, the first `c` columns
+/// contain `c(c+1)/2` entries. The nearest cumulative work to `w` occurs
+/// at `floor(sqrt(2w))`, since the midpoint of two successive triangular
+/// numbers is a half-square.
 #[cfg(feature = "rayon")]
 fn slab_end(
     dim: usize,
     part: usize,
     parts: usize,
     split_cols: bool,
-    lower: bool,
+    mode: u8,
     start: usize,
 ) -> usize {
     if part == parts {
@@ -470,18 +567,37 @@ fn slab_end(
     }
     let n = dim as u128;
     let p = parts as u128;
-    let target = if lower {
-        let i = if split_cols { parts - part } else { part } as u128;
+    let target = if mode != TRI_NONE {
+        let from_end = (mode == TRI_LOWER) == split_cols;
+        let i = if from_end { parts - part } else { part } as u128;
         let twice = n * (n + 1);
         // Divide first to avoid overflow even for a usize::MAX dimension.
         let count = ((twice / p) * i + (twice % p) * i / p).isqrt() as usize;
-        if split_cols { dim - count } else { count }
+        if from_end { dim - count } else { count }
     } else {
         (n * part as u128 / p) as usize
     };
     let tile = if split_cols { NR } else { MR };
     let cut = ((target as u128 + (tile / 2) as u128) / tile as u128) * tile as u128;
     cut.clamp((start + 1) as u128, (dim - (parts - part)) as u128) as usize
+}
+
+/// Maximum slab span across `parts` disjoint slabs produced by [`slab_end`].
+#[cfg(feature = "rayon")]
+#[must_use]
+pub(crate) fn max_par_slab_len<const MODE: u8>(
+    dim: usize,
+    parts: usize,
+    split_cols: bool,
+) -> usize {
+    let mut start = 0_usize;
+    let mut max_len = 0_usize;
+    for part in 1..=parts {
+        let end = slab_end(dim, part, parts, split_cols, MODE, start);
+        max_len = max_len.max(end - start);
+        start = end;
+    }
+    max_len
 }
 
 /// Owned disjoint output slab + per-slab 64B-aligned scratch slice handed to a Rayon worker.
@@ -496,7 +612,7 @@ struct BlisParSlab<'a> {
 /// Partition `out` along columns (if column-major) or rows (if row-major) into `num_slabs`
 /// disjoint slabs backed by `frame` and run `kernel` deterministically across workers.
 #[cfg(feature = "rayon")]
-pub(crate) fn run_blis_par_slabs<const LOWER: bool>(
+pub(crate) fn run_blis_par_slabs<const MODE: u8>(
     out: MatMut<'_, f64>,
     par: Par,
     num_slabs: usize,
@@ -514,7 +630,7 @@ pub(crate) fn run_blis_par_slabs<const LOWER: bool>(
     let mut s_rem = all_scratch;
     let mut offset = 0_usize;
     for (idx, slot) in slabs.iter_mut().enumerate().take(num_slabs) {
-        let len = slab_end(split_dim, idx + 1, num_slabs, split_cols, LOWER, offset) - offset;
+        let len = slab_end(split_dim, idx + 1, num_slabs, split_cols, MODE, offset) - offset;
         let (mat_part, mat_next) = if split_cols {
             mat_rem.split_at_col_mut(len)?
         } else {
@@ -814,7 +930,7 @@ pub(crate) fn run_symmetric_lower_packed(
         if num_slabs > 1 {
             let per_slab = blis_single_slab_scratch_elems(n, n, k);
             let frame = ws.packing_frame(per_slab * num_slabs)?;
-            run_blis_par_slabs::<true>(
+            run_blis_par_slabs::<TRI_LOWER>(
                 out.reborrow_mut(),
                 par,
                 num_slabs,
@@ -897,7 +1013,16 @@ pub(super) struct DirectPlan<'a> {
 
 #[cfg(target_arch = "x86_64")]
 impl<'a> DirectPlan<'a> {
+    #[inline]
     pub(super) fn select(c: &MatMut<'_, f64>, a: MatRef<'a, f64>, b: MatRef<'a, f64>) -> Self {
+        Self::select_mode::<TRI_NONE>(c, a, b)
+    }
+
+    pub(super) fn select_mode<const MODE: u8>(
+        c: &MatMut<'_, f64>,
+        a: MatRef<'a, f64>,
+        b: MatRef<'a, f64>,
+    ) -> Self {
         let mc_cap = cache_blocking().0;
         let col_c = c.is_col_major() && (c.nrows() <= 1 || c.row_stride() == 1);
 
@@ -909,7 +1034,8 @@ impl<'a> DirectPlan<'a> {
                         stride: lda,
                         tall_l1_b: false,
                     })
-                } else if lda > 2 * mc_cap
+                } else if MODE == TRI_NONE
+                    && lda > 2 * mc_cap
                     && b.ncols() <= TALL_L1_B_COLS_MAX
                     && a.ncols() <= MICRO_KC
                 {
@@ -1481,21 +1607,26 @@ mod tests {
         for n in [16, 31, 61, 131, 257, 513, 1024, usize::MAX] {
             for parts in 2..=super::MAX_PAR_SLABS.min(n / super::MIN_PAR_SLAB_WIDTH) {
                 for cols in [false, true] {
-                    for lower in [false, true] {
+                    for mode in [super::TRI_NONE, super::TRI_LOWER, super::TRI_UPPER] {
                         let mut start = 0;
                         for part in 1..=parts {
-                            let end = super::slab_end(n, part, parts, cols, lower, start);
+                            let end = super::slab_end(n, part, parts, cols, mode, start);
                             assert!(start < end && end <= n);
                             if n == 1024 && parts == 4 {
                                 let len = end - start;
-                                let area = if !lower {
+                                let from_end = (mode == super::TRI_LOWER) == cols;
+                                let area = if mode == super::TRI_NONE {
                                     len * n
-                                } else if cols {
+                                } else if from_end {
                                     len * (2 * n + 1 - start - end) / 2
                                 } else {
                                     len * (start + end + 1) / 2
                                 };
-                                let target = if lower { n * (n + 1) / 2 } else { n * n } / parts;
+                                let target = if mode != super::TRI_NONE {
+                                    n * (n + 1) / 2
+                                } else {
+                                    n * n
+                                } / parts;
                                 assert!(area.abs_diff(target) <= n * MR);
                                 if part < parts {
                                     assert_eq!(end % if cols { NR } else { MR }, 0);

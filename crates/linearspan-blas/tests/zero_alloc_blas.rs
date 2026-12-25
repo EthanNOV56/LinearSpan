@@ -1015,11 +1015,10 @@ fn main() {
         let _ = (&expected_left, &expected_right, &expected_trmm);
     }
 
-    // 10. Blocked triangular-output GEMMT (lower & upper, Workspace & WorkspaceFrame, 1T == 4T)
-    //     and symmetric-lower EFT (`compensated_symv_lower_into` & residual helper) perform 0 heap
-    //     allocations after pre-sizing / warm-up.
+    // 10. Native BLIS triangular-output GEMMT (lower & upper, Workspace & WorkspaceFrame,
+    //     smaller subproblem reuse, 1T == 4T) and symmetric-lower EFT perform 0 heap allocations.
     {
-        let (ng, kg) = if cfg!(miri) { (21, 17) } else { (129, 65) };
+        let (ng, kg) = if cfg!(miri) { (25, 19) } else { (257, 259) };
         let ga = Mat::from_fn(ng, kg, |i, p| {
             (((i * 7 + p * 3) % 23) as f64 - 11.0) * 0.0625
         });
@@ -1029,6 +1028,9 @@ fn main() {
         let sentinel = f64::from_bits(f64::NAN.to_bits() | 0x55aa);
         let mut glo = Mat::from_fn(ng, ng, |_, _| sentinel);
         let mut gup = Mat::from_fn_row_major(ng, ng, |_, _| sentinel);
+        let mut gup_cm = Mat::from_fn(ng, ng, |_, _| sentinel);
+        let sub_n = if cfg!(miri) { 11 } else { 72 };
+        let sub_k = if cfg!(miri) { 9 } else { 33 };
 
         let gbytes = gemmt_workspace_bytes(ng, kg, Par::Seq).unwrap();
         let mut gws = Workspace::with_capacity_bytes(gbytes).unwrap();
@@ -1077,6 +1079,20 @@ fn main() {
                 gfws.scope(),
             )
             .unwrap();
+            // Subproblem (`sub_n <= ng`, `sub_k <= kg`) reusing the same pre-sized frame.
+            gemmt_lower_into_with_frame(
+                1.0,
+                glo.as_mut().submatrix_mut(0, 0, sub_n, sub_n).unwrap(),
+                -0.5,
+                ga.as_ref().submatrix(0, 0, sub_n, sub_k).unwrap(),
+                ga.as_ref()
+                    .submatrix(0, 0, sub_n, sub_k)
+                    .unwrap()
+                    .transpose(),
+                Par::Seq,
+                gfws.scope(),
+            )
+            .unwrap();
             gemmt_upper_into(
                 0.0,
                 gup.as_mut(),
@@ -1097,8 +1113,19 @@ fn main() {
                 gfws.scope(),
             )
             .unwrap();
+            gemmt_upper_into_with_frame(
+                0.0,
+                gup_cm.as_mut(),
+                1.0,
+                ga.as_ref(),
+                gb.as_ref(),
+                Par::Seq,
+                gfws.scope(),
+            )
+            .unwrap();
             assert_eq!(glo[(0, ng - 1)].to_bits(), sentinel.to_bits());
             assert_eq!(gup[(ng - 1, 0)].to_bits(), sentinel.to_bits());
+            assert_eq!(gup_cm[(ng - 1, 0)].to_bits(), sentinel.to_bits());
 
             compensated_symv_lower_into(0.0, &mut y_sym, 1.0, sym_lo.as_ref(), &xv).unwrap();
             compensated_symv_lower_into(0.25, &mut y_sym, -0.5, sym_lo_rm.as_ref(), &xv).unwrap();
@@ -1130,6 +1157,7 @@ fn main() {
         assert_eq!(gfws.capacity_bytes(), gfcap);
 
         let glo_seq = glo.clone();
+        let gup_cm_seq = gup_cm.clone();
         #[cfg(feature = "rayon")]
         Par::Threads(4).with_batch(|batch| {
             let pbytes = gemmt_workspace_bytes(ng, kg, batch).unwrap();
@@ -1157,6 +1185,29 @@ fn main() {
                     pfws.scope(),
                 )
                 .unwrap();
+                gemmt_lower_into_with_frame(
+                    1.0,
+                    glo.as_mut().submatrix_mut(0, 0, sub_n, sub_n).unwrap(),
+                    -0.5,
+                    ga.as_ref().submatrix(0, 0, sub_n, sub_k).unwrap(),
+                    ga.as_ref()
+                        .submatrix(0, 0, sub_n, sub_k)
+                        .unwrap()
+                        .transpose(),
+                    batch,
+                    pfws.scope(),
+                )
+                .unwrap();
+                gemmt_upper_into_with_frame(
+                    0.0,
+                    gup_cm.as_mut(),
+                    1.0,
+                    ga.as_ref(),
+                    gb.as_ref(),
+                    batch,
+                    pfws.scope(),
+                )
+                .unwrap();
             }
             assert_eq!(
                 snapshot(),
@@ -1165,13 +1216,14 @@ fn main() {
             );
             assert_eq!(pfws.capacity_bytes(), pfcap);
             for j in 0..ng {
-                for i in j..ng {
+                for i in 0..ng {
                     assert_eq!(glo[(i, j)].to_bits(), glo_seq[(i, j)].to_bits());
+                    assert_eq!(gup_cm[(i, j)].to_bits(), gup_cm_seq[(i, j)].to_bits());
                 }
             }
         });
         #[cfg(not(feature = "rayon"))]
-        let _ = glo_seq;
+        let _ = (&glo_seq, &gup_cm_seq);
     }
 }
 

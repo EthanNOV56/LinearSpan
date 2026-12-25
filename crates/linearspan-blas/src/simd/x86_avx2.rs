@@ -20,29 +20,30 @@
 use std::arch::x86_64::{__m256d, _mm256_fmadd_pd, _mm256_set1_pd, _mm256_setzero_pd};
 
 use super::stream::{
-    StripPanel, commit_scalar_entry, commit_tile_lower_8x6, commit_tile_rect_8x6,
+    StripPanel, blis_macro_loop_avx2, commit_scalar_entry, commit_tile_mode_8x6,
     effective_panel_caps, gemm_slab_packed_checked_avx2, gemm_tall_l1_b_avx2, is_ordinary_mat_fast,
-    pack_a_panel_avx2, pack_b_panel_avx2, pack_overwrite_strips_checked_avx2,
+    pack_overwrite_strips_checked_avx2,
 };
 use super::x86_avx2_direct::{
     accumulate_8x6_columns, loadu_pd4, overwrite_strips, prefetch_tile, storeu_pd4,
     try_checked_stream, try_syrk_lower_direct_small_avx2_fma,
 };
-use super::x86_avx2_small::{
-    LeftPanel, RightPanel, gemm_tile_colmajor_avx2, try_gemm_direct_small_avx2_fma,
-};
+use super::x86_avx2_small::try_gemm_direct_small_avx2_fma;
 use crate::blas3::scale_or_zero_symmetric;
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::packing::{
     DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectPlan, KC, MICRO_KC, MR, NR, STREAM_DIM_MAX,
-    blis_single_slab_scratch_elems, cache_blocking, distribute_columns, is_small_gemm,
-    is_small_symmetric, mc, mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6,
-    pack_b_panel, pack_b_weighted_micro_6, pack_b_weighted_panel, pack_overwrite_strips,
-    packed_a_elems, packed_b_elems, run_symmetric_lower_packed, scale_or_zero_mat,
+    TRI_LOWER, TRI_NONE, TRI_UPPER, blis_single_slab_scratch_elems, cache_blocking,
+    distribute_columns, is_small_gemm, is_small_symmetric, mc, mirror_lower_to_upper,
+    pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel, pack_b_weighted_micro_6,
+    pack_b_weighted_panel, pack_overwrite_strips, packed_a_elems, packed_b_elems,
+    run_symmetric_lower_packed, scale_or_zero_mat, scale_or_zero_mode, tri_ir_bounds,
 };
 #[cfg(feature = "rayon")]
-use super::packing::{resolve_blis_par_slabs, run_blis_par_slabs};
+use super::packing::{
+    max_par_slab_len, resolve_blis_par_slabs, resolve_lower_slabs, run_blis_par_slabs,
+};
 
 /// Runtime check for `x86_64` AVX2 + FMA support (cached atomically by `std::arch`).
 #[inline]
@@ -87,6 +88,47 @@ impl Acc8x6 {
             c05: z,
             c15: z,
         }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn from_half<const BOT: bool>(c: [__m256d; NR]) -> Self {
+        let z = _mm256_setzero_pd();
+        let [
+            (c00, c10),
+            (c01, c11),
+            (c02, c12),
+            (c03, c13),
+            (c04, c14),
+            (c05, c15),
+        ] = c.map(|x| if BOT { (z, x) } else { (x, z) });
+        Self {
+            c00,
+            c10,
+            c01,
+            c11,
+            c02,
+            c12,
+            c03,
+            c13,
+            c04,
+            c14,
+            c05,
+            c15,
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn col_pairs(self) -> [(__m256d, __m256d); NR] {
+        [
+            (self.c00, self.c10),
+            (self.c01, self.c11),
+            (self.c02, self.c12),
+            (self.c03, self.c13),
+            (self.c04, self.c14),
+            (self.c05, self.c15),
+        ]
     }
 
     #[inline]
@@ -182,11 +224,11 @@ pub(super) fn stream_tile<const P: bool>(
     acc
 }
 
-/// Small-matrix direct/stack-micro-tiled AVX2+FMA GEMM kernel over an output slab `c_slab`,
+/// Small-matrix direct/stack-micro-tiled AVX2+FMA GEMM / GEMMT kernel over an output slab `c_slab`,
 /// bypassing `Workspace` allocation and full panel packing while maintaining 0-ULP equivalence
-/// with [`gemm_slab_packed_avx2_fma`].
+/// with [`gemm_slab_packed_mode_avx2_fma`].
 #[target_feature(enable = "avx2,fma")]
-fn gemm_slab_small_avx2_fma(
+fn gemm_slab_small_mode_avx2_fma<const MODE: u8>(
     beta: f64,
     mut c_slab: MatMut<'_, f64>,
     alpha: f64,
@@ -202,11 +244,12 @@ fn gemm_slab_small_avx2_fma(
         return;
     }
     if k == 0 || alpha == 0.0 {
-        scale_or_zero_mat(c_slab, beta);
+        scale_or_zero_mode::<MODE>(c_slab, row_off, col_off, beta);
         return;
     }
 
-    if k <= DIRECT_SMALL_K_MAX
+    if MODE == TRI_NONE
+        && k <= DIRECT_SMALL_K_MAX
         && let (Ok(a_sub), Ok(b_sub)) = (a.subrows(row_off, m), b.subcols(col_off, n))
         && try_gemm_direct_small_avx2_fma(beta, &mut c_slab, alpha, a_sub, b_sub)
     {
@@ -215,17 +258,29 @@ fn gemm_slab_small_avx2_fma(
 
     let mut a_micro = [0.0_f64; MR * MICRO_KC];
     let mut b_micro = [0.0_f64; NR * MICRO_KC];
+    let jr_start = if MODE == TRI_UPPER {
+        (row_off.saturating_sub(col_off) / NR) * NR
+    } else {
+        0
+    };
 
     let mut p0 = 0_usize;
     while p0 < k {
         let kc = (k - p0).min(KC);
         let first_k = p0 == 0;
 
-        let mut jr = 0_usize;
+        let mut jr = jr_start;
         while jr < n {
+            if MODE == TRI_LOWER && row_off + m <= col_off + jr {
+                break;
+            }
             let nr_tile = (n - jr).min(NR);
-            let mut ir = 0_usize;
-            while ir < m {
+            let (ir_start, ir_end) = tri_ir_bounds::<MODE, MR>(row_off, m, col_off + jr, nr_tile);
+            if kc <= MICRO_KC && ir_start < ir_end {
+                pack_b_micro_6(b, p0, kc, col_off + jr, nr_tile, &mut b_micro[..NR * kc]);
+            }
+            let mut ir = ir_start;
+            while ir < ir_end {
                 let mr_tile = (m - ir).min(MR);
                 let mut tile_acc = Acc8x6::zero();
                 let mut sub_p = 0_usize;
@@ -239,14 +294,16 @@ fn gemm_slab_small_avx2_fma(
                         sub_kc,
                         &mut a_micro[..MR * sub_kc],
                     );
-                    pack_b_micro_6(
-                        b,
-                        p0 + sub_p,
-                        sub_kc,
-                        col_off + jr,
-                        nr_tile,
-                        &mut b_micro[..NR * sub_kc],
-                    );
+                    if kc > MICRO_KC {
+                        pack_b_micro_6(
+                            b,
+                            p0 + sub_p,
+                            sub_kc,
+                            col_off + jr,
+                            nr_tile,
+                            &mut b_micro[..NR * sub_kc],
+                        );
+                    }
                     tile_acc = accumulate_8x6_packed(
                         tile_acc,
                         &a_micro[..MR * sub_kc],
@@ -255,10 +312,12 @@ fn gemm_slab_small_avx2_fma(
                     sub_p += sub_kc;
                 }
 
-                commit_tile_rect_8x6(
+                commit_tile_mode_8x6::<MODE>(
                     &mut c_slab,
                     ir,
                     jr,
+                    row_off,
+                    col_off,
                     mr_tile,
                     nr_tile,
                     tile_acc,
@@ -495,13 +554,13 @@ fn overwrite_full_rows(
     Ok(true)
 }
 
-/// Full BLIS cache-blocked (`NC -> KC -> MC -> NR -> MR`) AVX2+FMA GEMM over a single slab.
+/// Full BLIS cache-blocked (`NC -> KC -> MC -> NR -> MR`) AVX2+FMA GEMM / GEMMT over a single slab.
 #[target_feature(enable = "avx2,fma")]
 #[allow(
     clippy::too_many_arguments,
     reason = "Internal BLIS slab driver keeps hot parameters in registers with zero allocation."
 )]
-fn gemm_slab_packed_avx2_fma(
+fn gemm_slab_packed_mode_avx2_fma<const MODE: u8>(
     beta: f64,
     mut c_slab: MatMut<'_, f64>,
     alpha: f64,
@@ -517,11 +576,12 @@ fn gemm_slab_packed_avx2_fma(
         return;
     }
     if k == 0 || alpha == 0.0 {
-        scale_or_zero_mat(c_slab, beta);
+        scale_or_zero_mode::<MODE>(c_slab, row_off, col_off, beta);
         return;
     }
 
-    if let Some(dl) = plan.left
+    if MODE == TRI_NONE
+        && let Some(dl) = plan.left
         && dl.tall_l1_b
     {
         gemm_tall_l1_b_avx2::<false>(
@@ -542,7 +602,8 @@ fn gemm_slab_packed_avx2_fma(
     // LU, pivoted QR and bidiagonalization subtract a shallow product.
     // Reuse one packed B strip across all rows. Stream A only if aligned
     // and within four MC x KC panels, limiting cache misses.
-    if alpha == -1.
+    if MODE == TRI_NONE
+        && alpha == -1.
         && beta == 1.
         && k <= MICRO_KC
         && plan.right.is_none()
@@ -575,7 +636,7 @@ fn gemm_slab_packed_avx2_fma(
             }
             j0 += NR;
         }
-        gemm_slab_small_avx2_fma(beta, tail, alpha, a, b, row_off, col_off + j0);
+        gemm_slab_small_mode_avx2_fma::<TRI_NONE>(beta, tail, alpha, a, b, row_off, col_off + j0);
         return;
     }
 
@@ -589,117 +650,19 @@ fn gemm_slab_packed_avx2_fma(
     };
     let (pack_a, rest) = scratch.split_at_mut(pa_cap);
     let pack_b = &mut rest[..pb_cap];
-
-    let col_c = c_slab.is_col_major() && (m <= 1 || c_slab.row_stride() == 1);
-    let left_chunks = plan
-        .left
-        .map(|dl| (dl.data.as_chunks::<MR>().0, dl.stride / MR));
-    let mut j0 = 0_usize;
-    while j0 < n {
-        let nc = (n - j0).min(max_nc.max(1));
-        let mut p0 = 0_usize;
-        while p0 < k {
-            let kc = (k - p0).min(KC);
-            let first_k = p0 == 0;
-            if plan.right.is_none() {
-                pack_b_panel_avx2::<false>(b, p0, kc, col_off + j0, nc, pack_b);
-            }
-
-            let mut i0 = 0_usize;
-            while i0 < m {
-                let mc = (m - i0).min(mc_cap);
-                let pa_used = if plan.left.is_some() {
-                    0
-                } else {
-                    packed_a_elems(mc, kc)
-                };
-                let pack_a_mc = &mut pack_a[..pa_used];
-                if plan.left.is_none() {
-                    pack_a_panel_avx2::<false>(a, row_off + i0, mc, p0, kc, pack_a_mc);
-                }
-
-                let b_step = NR * kc;
-                let a_step = MR * kc;
-                for jr in (0..nc).step_by(NR) {
-                    let nr_tile = (nc - jr).min(NR);
-                    if col_c && nr_tile < NR {
-                        let rp = match plan.right {
-                            Some(dr) => RightPanel::ColMajor {
-                                data: dr.data,
-                                ldb: dr.stride,
-                                row0: p0,
-                                col0: col_off + j0 + jr,
-                            },
-                            None => RightPanel::Packed(&pack_b[jr * kc..jr * kc + b_step]),
-                        };
-                        for ir in (0..mc).step_by(MR) {
-                            let mr_tile = (mc - ir).min(MR);
-                            let lp = match plan.left {
-                                Some(dl) => LeftPanel::ColMajor {
-                                    data: dl.data,
-                                    lda: dl.stride,
-                                    row0: row_off + i0 + ir,
-                                    col0: p0,
-                                },
-                                None => LeftPanel::Packed(&pack_a_mc[ir * kc..ir * kc + a_step]),
-                            };
-                            gemm_tile_colmajor_avx2(
-                                &mut c_slab,
-                                i0 + ir,
-                                j0 + jr,
-                                mr_tile,
-                                nr_tile,
-                                kc,
-                                lp,
-                                rp,
-                                alpha,
-                                beta,
-                                first_k,
-                            );
-                        }
-                        continue;
-                    }
-
-                    let cols = plan
-                        .right
-                        .map(|dr| dr.columns(col_off + j0 + jr, nr_tile, p0, kc));
-                    for ir in (0..mc).step_by(MR) {
-                        let mr_tile = (mc - ir).min(MR);
-                        let acc = if let Some(columns) = cols {
-                            let (rows, step) = if let Some((data, step)) = left_chunks {
-                                (&data[p0 * step + (row_off + i0 + ir) / MR..], step)
-                            } else {
-                                (pack_a_mc[ir * kc..].as_chunks::<MR>().0, 1)
-                            };
-                            accumulate_8x6_columns::<false>(rows, step, columns)
-                        } else if let Some((data, step)) = left_chunks {
-                            let rows = &data[p0 * step + (row_off + i0 + ir) / MR..];
-                            let pb = pack_b[jr * kc..jr * kc + b_step].as_chunks::<NR>().0;
-                            super::x86_avx2_small::accum_8x_w_packed_b::<6>(rows, step, pb, kc)
-                        } else {
-                            let pa = &pack_a_mc[ir * kc..ir * kc + a_step];
-                            let pb = &pack_b[jr * kc..jr * kc + b_step];
-                            accumulate_8x6_packed(Acc8x6::zero(), pa, pb)
-                        };
-                        commit_tile_rect_8x6(
-                            &mut c_slab,
-                            i0 + ir,
-                            j0 + jr,
-                            mr_tile,
-                            nr_tile,
-                            acc,
-                            alpha,
-                            beta,
-                            first_k,
-                        );
-                    }
-                }
-                i0 += mc;
-            }
-            p0 += kc;
-        }
-        j0 += nc;
-    }
+    blis_macro_loop_avx2::<MODE, false>(
+        beta,
+        &mut c_slab,
+        alpha,
+        a,
+        b,
+        row_off,
+        col_off,
+        max_nc,
+        pack_a,
+        pack_b,
+        plan,
+    );
 }
 
 /// Small-matrix lower-triangle AVX2+FMA kernel for `syrk` and `gram_xtwx` bypassing `Workspace`.
@@ -745,7 +708,7 @@ fn symmetric_lower_small_avx2_fma(
                         );
                         sub_p += sub_kc;
                     }
-                    commit_tile_lower_8x6(
+                    commit_tile_mode_8x6::<TRI_LOWER>(
                         &mut c_slab,
                         ir,
                         jr,
@@ -850,7 +813,7 @@ fn symmetric_lower_slab_packed_avx2_fma(
                         if row_off + i0 + ir + mr_tile > gj_tile {
                             let pa = &pack_a_mc[a_strip..a_strip + a_step];
                             let acc = accumulate_8x6_packed(Acc8x6::zero(), pa, pb);
-                            commit_tile_lower_8x6(
+                            commit_tile_mode_8x6::<TRI_LOWER>(
                                 &mut c_slab,
                                 i0 + ir,
                                 j0 + jr,
@@ -875,6 +838,31 @@ fn symmetric_lower_slab_packed_avx2_fma(
             p0 += kc;
         }
         j0 += nc;
+    }
+}
+
+#[inline]
+fn plan_scratch_elems(
+    plan: DirectPlan<'_>,
+    use_small: bool,
+    m: usize,
+    width: usize,
+    k: usize,
+    orig_budget: usize,
+) -> usize {
+    let (mc_cap, nc_cap) = cache_blocking();
+    if use_small
+        || plan
+            .left
+            .is_some_and(|l| l.tall_l1_b || plan.right.is_some())
+    {
+        0
+    } else if plan.right.is_some() {
+        packed_a_elems(m.min(mc_cap), k.min(KC)).min(orig_budget)
+    } else if plan.left.is_some() {
+        packed_b_elems(width.min(nc_cap), k.min(KC)).min(orig_budget)
+    } else {
+        blis_single_slab_scratch_elems(m, width, k).min(orig_budget)
     }
 }
 
@@ -955,20 +943,8 @@ pub(crate) fn try_gemm_fused_checked(
     #[cfg(not(feature = "rayon"))]
     let _ = par;
 
-    let (mc_cap, nc_cap) = cache_blocking();
     let plan = DirectPlan::select(&c_view, a, b);
-    let needed = if plan
-        .left
-        .is_some_and(|l| l.tall_l1_b || plan.right.is_some())
-    {
-        0
-    } else if plan.right.is_some() {
-        packed_a_elems(m.min(mc_cap), k.min(KC)).min(orig_budget)
-    } else if plan.left.is_some() {
-        packed_b_elems(n.min(nc_cap), k.min(KC)).min(orig_budget)
-    } else {
-        blis_single_slab_scratch_elems(m, n, k).min(orig_budget)
-    };
+    let needed = plan_scratch_elems(plan, false, m, n, k, orig_budget);
     let Ok(frame) = ws.packing_frame(needed) else {
         return false;
     };
@@ -976,7 +952,185 @@ pub(crate) fn try_gemm_fused_checked(
         return false;
     };
     // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
-    unsafe { gemm_slab_packed_checked_avx2(beta, c_view, alpha, a, b, scratch, plan) }
+    unsafe { gemm_slab_packed_checked_avx2::<TRI_NONE>(beta, c_view, alpha, a, b, scratch, plan) }
+}
+
+/// Attempt fused pack+check+compute triangular GEMMT without an upfront full-matrix scan.
+/// Returns `true` when completed cleanly, or `false` leaving `c` strictly untouched.
+pub(crate) fn try_gemmt_fused_checked<const LOWER: bool>(
+    beta: f64,
+    c: &mut MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    ws: &mut dyn crate::blas3::PackingScratch,
+) -> bool {
+    if !has_avx2_fma() {
+        return false;
+    }
+    let (n, k) = (c.nrows(), a.ncols());
+    if is_small_symmetric(n, k) {
+        return false;
+    }
+    let orig_budget = blis_single_slab_scratch_elems(n, n, k);
+    let (c_view, a, b, lower) = if !c.is_col_major() && c.is_row_major() {
+        (
+            c.reborrow_mut().transpose_mut(),
+            b.transpose(),
+            a.transpose(),
+            !LOWER,
+        )
+    } else {
+        (c.reborrow_mut(), a, b, LOWER)
+    };
+    #[cfg(feature = "rayon")]
+    {
+        let split_dim = if c_view.is_col_major() || c_view.is_row_major() {
+            n
+        } else {
+            0
+        };
+        if resolve_lower_slabs(n, k, par, split_dim) > 1 {
+            return false;
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
+    let _ = par;
+
+    let plan = if lower {
+        DirectPlan::select_mode::<TRI_LOWER>(&c_view, a, b)
+    } else {
+        DirectPlan::select_mode::<TRI_UPPER>(&c_view, a, b)
+    };
+    let needed = plan_scratch_elems(plan, false, n, n, k, orig_budget);
+    let Ok(frame) = ws.packing_frame(needed) else {
+        return false;
+    };
+    let Ok((scratch, _)) = frame.try_alloc::<f64>(needed) else {
+        return false;
+    };
+    if lower {
+        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+        unsafe {
+            gemm_slab_packed_checked_avx2::<TRI_LOWER>(beta, c_view, alpha, a, b, scratch, plan)
+        }
+    } else {
+        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support above.
+        unsafe {
+            gemm_slab_packed_checked_avx2::<TRI_UPPER>(beta, c_view, alpha, a, b, scratch, plan)
+        }
+    }
+}
+
+fn gemmt_avx2_mode<const MODE: u8>(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    mut frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (n, k) = (c.nrows(), a.ncols());
+    let orig_slab_budget = blis_single_slab_scratch_elems(n, n, k);
+    let use_small = is_small_symmetric(n, k);
+    let plan = DirectPlan::select_mode::<MODE>(&c, a, b);
+    let scratch_len =
+        |width: usize| plan_scratch_elems(plan, use_small, n, width, k, orig_slab_budget);
+
+    #[cfg(feature = "rayon")]
+    {
+        let split_cols = c.is_col_major();
+        let split_dim = if split_cols || c.is_row_major() { n } else { 0 };
+        let num_slabs = resolve_lower_slabs(n, k, par, split_dim);
+        if num_slabs > 1 {
+            let width = if split_cols {
+                max_par_slab_len::<MODE>(n, num_slabs, true)
+            } else {
+                n
+            };
+            let per_slab = scratch_len(width);
+            return run_blis_par_slabs::<MODE>(
+                c,
+                par,
+                num_slabs,
+                per_slab,
+                frame,
+                |c_part, r_off, c_off, s| {
+                    if use_small {
+                        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
+                        unsafe {
+                            gemm_slab_small_mode_avx2_fma::<MODE>(
+                                beta, c_part, alpha, a, b, r_off, c_off,
+                            );
+                        }
+                    } else {
+                        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
+                        unsafe {
+                            gemm_slab_packed_mode_avx2_fma::<MODE>(
+                                beta, c_part, alpha, a, b, r_off, c_off, s, plan,
+                            );
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    let _ = par;
+
+    if use_small {
+        // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
+        unsafe {
+            gemm_slab_small_mode_avx2_fma::<MODE>(beta, c, alpha, a, b, 0, 0);
+        }
+        return Ok(());
+    }
+
+    let per_slab = scratch_len(n);
+    let (scratch, _) = frame.reborrow().try_alloc::<f64>(per_slab)?;
+    // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
+    unsafe {
+        gemm_slab_packed_mode_avx2_fma::<MODE>(beta, c, alpha, a, b, 0, 0, scratch, plan);
+    }
+    Ok(())
+}
+
+/// Dispatch entry for native BLIS triangular `gemmt` on `x86_64` AVX2+FMA.
+pub(crate) fn gemmt_avx2_with_frame<const LOWER: bool>(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    debug_assert!(has_avx2_fma());
+    let (n, k) = (c.nrows(), a.ncols());
+    if n == 0 {
+        return Ok(());
+    }
+    if k == 0 || alpha == 0.0 {
+        if LOWER {
+            scale_or_zero_mode::<TRI_LOWER>(c, 0, 0, beta);
+        } else {
+            scale_or_zero_mode::<TRI_UPPER>(c, 0, 0, beta);
+        }
+        return Ok(());
+    }
+    let (c, a, b, lower) = if !c.is_col_major() && c.is_row_major() {
+        (c.transpose_mut(), b.transpose(), a.transpose(), !LOWER)
+    } else {
+        (c, a, b, LOWER)
+    };
+    if lower {
+        gemmt_avx2_mode::<TRI_LOWER>(beta, c, alpha, a, b, par, frame)
+    } else {
+        gemmt_avx2_mode::<TRI_UPPER>(beta, c, alpha, a, b, par, frame)
+    }
 }
 
 /// Dispatch entry for `gemm_dispatch_with_frame` when AVX2+FMA is available at runtime.
@@ -1054,22 +1208,8 @@ pub(crate) fn gemm_avx2(
 
     let use_small = is_small_gemm(orig_m, orig_n, k);
     let plan = DirectPlan::select(&c, a, b);
-    let (mc_cap, nc_cap) = cache_blocking();
-    let scratch_len = |width: usize| {
-        if use_small
-            || plan
-                .left
-                .is_some_and(|l| l.tall_l1_b || plan.right.is_some())
-        {
-            0
-        } else if plan.right.is_some() {
-            packed_a_elems(m.min(mc_cap), k.min(KC)).min(orig_slab_budget)
-        } else if plan.left.is_some() {
-            packed_b_elems(width.min(nc_cap), k.min(KC)).min(orig_slab_budget)
-        } else {
-            blis_single_slab_scratch_elems(m, width, k).min(orig_slab_budget)
-        }
-    };
+    let scratch_len =
+        |width: usize| plan_scratch_elems(plan, use_small, m, width, k, orig_slab_budget);
 
     #[cfg(feature = "rayon")]
     {
@@ -1091,7 +1231,7 @@ pub(crate) fn gemm_avx2(
             };
             let per_slab = scratch_len(width);
             let frame = ws.packing_frame(per_slab * num_slabs)?;
-            return run_blis_par_slabs::<false>(
+            return run_blis_par_slabs::<TRI_NONE>(
                 c,
                 par,
                 num_slabs,
@@ -1101,12 +1241,14 @@ pub(crate) fn gemm_avx2(
                     if use_small {
                         // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
                         unsafe {
-                            gemm_slab_small_avx2_fma(beta, c_part, alpha, a, b, r_off, c_off);
+                            gemm_slab_small_mode_avx2_fma::<TRI_NONE>(
+                                beta, c_part, alpha, a, b, r_off, c_off,
+                            );
                         }
                     } else {
                         // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
                         unsafe {
-                            gemm_slab_packed_avx2_fma(
+                            gemm_slab_packed_mode_avx2_fma::<TRI_NONE>(
                                 beta, c_part, alpha, a, b, r_off, c_off, s, plan,
                             );
                         }
@@ -1122,7 +1264,7 @@ pub(crate) fn gemm_avx2(
     if use_small {
         // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
         unsafe {
-            gemm_slab_small_avx2_fma(beta, c, alpha, a, b, 0, 0);
+            gemm_slab_small_mode_avx2_fma::<TRI_NONE>(beta, c, alpha, a, b, 0, 0);
         }
         return Ok(());
     }
@@ -1132,7 +1274,7 @@ pub(crate) fn gemm_avx2(
     let (scratch, _) = frame.try_alloc::<f64>(per_slab)?;
     // SAFETY: `has_avx2_fma()` verified AVX2 and FMA support at entry.
     unsafe {
-        gemm_slab_packed_avx2_fma(beta, c, alpha, a, b, 0, 0, scratch, plan);
+        gemm_slab_packed_mode_avx2_fma::<TRI_NONE>(beta, c, alpha, a, b, 0, 0, scratch, plan);
     }
     Ok(())
 }
@@ -1373,8 +1515,8 @@ mod tests {
     use linearspan_core::{Mat, MatMut, MatRef, Par, Workspace};
 
     use super::{
-        gemm_avx2, gemm_slab_packed_avx2_fma, gemm_slab_small_avx2_fma, gram_xtwx_avx2,
-        has_avx2_fma, syr2k_lower_avx2, syrk_avx2, syrk_lower_avx2,
+        TRI_NONE, gemm_avx2, gemm_slab_packed_mode_avx2_fma, gemm_slab_small_mode_avx2_fma,
+        gram_xtwx_avx2, has_avx2_fma, syr2k_lower_avx2, syrk_avx2, syrk_lower_avx2,
     };
     use crate::blas3::{
         gemm_scalar_into, gram_xtwx_scalar_into, syr2k_lower_scalar_into, syrk_lower_scalar_into,
@@ -1860,7 +2002,7 @@ mod tests {
             // entire slab, and scratch and output are disjoint allocations.
             // Vector loads and stores support unaligned slice addresses.
             unsafe {
-                gemm_slab_packed_avx2_fma(
+                gemm_slab_packed_mode_avx2_fma::<TRI_NONE>(
                     1.,
                     slab,
                     -1.,
@@ -1994,7 +2136,7 @@ mod tests {
                     let mut c_packed = c_direct.clone();
                     // SAFETY: `has_avx2_fma()` checked at top of test.
                     unsafe {
-                        gemm_slab_small_avx2_fma(
+                        gemm_slab_small_mode_avx2_fma::<TRI_NONE>(
                             -0.5,
                             c_direct.as_mut(),
                             1.25,
@@ -2006,7 +2148,7 @@ mod tests {
                     }
                     // SAFETY: `has_avx2_fma()` checked at top of test.
                     unsafe {
-                        gemm_slab_packed_avx2_fma(
+                        gemm_slab_packed_mode_avx2_fma::<TRI_NONE>(
                             -0.5,
                             c_packed.as_mut(),
                             1.25,
@@ -2515,5 +2657,115 @@ mod tests {
         assert!(!unsafe {
             pack_overwrite_strips_checked_avx2(&mut packed, ov.as_ref().as_storage_slice(), 32, 13)
         });
+    }
+
+    #[test]
+    fn gemmt_avx2_lower_and_upper_isolate_strict_triangle_and_match_full_gemm() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut ws = Workspace::new();
+        let mut fws = Workspace::with_capacity_bytes(
+            crate::blas3::gemmt_workspace_bytes(64, 64, Par::Threads(4)).unwrap(),
+        )
+        .unwrap();
+        let sentinel = f64::from_bits(0x7ff8_0000_cafe_1234);
+        let shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(9, 11), (16, 17), (25, 19)]
+        } else {
+            &[(9, 11), (16, 17), (25, 19), (49, 37)]
+        };
+        for &(n, k) in shapes {
+            let a_cm = Mat::from_fn(n, k, |i, p| ((i * 7 + p * 3) % 29) as f64 * 0.1 - 1.2);
+            let b_cm = Mat::from_fn(k, n, |p, j| ((p * 5 + j * 11) % 31) as f64 * 0.1 - 1.1);
+            let a_rm = a_cm.to_row_major();
+            let b_rm = b_cm.to_row_major();
+            let c0 = Mat::from_fn(n, n, |i, j| ((i * 3 + j * 13) % 23) as f64 * 0.125 - 1.0);
+            for (av, bv) in [
+                (a_cm.as_ref(), b_cm.as_ref()),
+                (a_rm.as_ref(), b_rm.as_ref()),
+            ] {
+                let mut full = c0.clone();
+                gemm_scalar_into(-0.5, full.as_mut(), 1.25, av, bv, Par::Seq, &mut ws).unwrap();
+                for row_out in [false, true] {
+                    let mut c_lo = if row_out {
+                        c0.to_row_major()
+                    } else {
+                        c0.clone()
+                    };
+                    let mut c_up = if row_out {
+                        c0.to_row_major()
+                    } else {
+                        c0.clone()
+                    };
+                    for j in 0..n {
+                        for i in 0..j {
+                            c_lo[(i, j)] = sentinel;
+                        }
+                        for i in (j + 1)..n {
+                            c_up[(i, j)] = sentinel;
+                        }
+                    }
+                    let mut c_lo_par = c_lo.clone();
+                    let mut c_up_par = c_up.clone();
+                    super::gemmt_avx2_with_frame::<true>(
+                        -0.5,
+                        c_lo.as_mut(),
+                        1.25,
+                        av,
+                        bv,
+                        Par::Seq,
+                        fws.scope(),
+                    )
+                    .unwrap();
+                    super::gemmt_avx2_with_frame::<true>(
+                        -0.5,
+                        c_lo_par.as_mut(),
+                        1.25,
+                        av,
+                        bv,
+                        Par::Threads(4),
+                        fws.scope(),
+                    )
+                    .unwrap();
+                    super::gemmt_avx2_with_frame::<false>(
+                        -0.5,
+                        c_up.as_mut(),
+                        1.25,
+                        av,
+                        bv,
+                        Par::Seq,
+                        fws.scope(),
+                    )
+                    .unwrap();
+                    super::gemmt_avx2_with_frame::<false>(
+                        -0.5,
+                        c_up_par.as_mut(),
+                        1.25,
+                        av,
+                        bv,
+                        Par::Threads(4),
+                        fws.scope(),
+                    )
+                    .unwrap();
+                    for j in 0..n {
+                        for i in 0..n {
+                            assert_eq!(c_lo[(i, j)].to_bits(), c_lo_par[(i, j)].to_bits());
+                            assert_eq!(c_up[(i, j)].to_bits(), c_up_par[(i, j)].to_bits());
+                            if i >= j {
+                                assert_eq!(c_lo[(i, j)].to_bits(), full[(i, j)].to_bits());
+                            } else {
+                                assert_eq!(c_lo[(i, j)].to_bits(), sentinel.to_bits());
+                            }
+                            if i <= j {
+                                assert_eq!(c_up[(i, j)].to_bits(), full[(i, j)].to_bits());
+                            } else {
+                                assert_eq!(c_up[(i, j)].to_bits(), sentinel.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -12,9 +12,10 @@
 )]
 
 use linearspan_blas::{
-    argmax_abs, axpy, dot, dot_f32, gemm, gemm_into, gemv, gemv_into, gemv_t, gemv_t_into,
-    gram_xtwx_into, gram_xtx_into, hadamard_mul_into, l1d_tile_row_stride, mat_add_into,
-    mat_axpy_in_place, mat_scal_in_place, mat_sub_into, scal, scale_into, syrk_into,
+    argmax_abs, axpy, dot, dot_f32, gemm, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame,
+    gemmt_upper_into, gemmt_upper_into_with_frame, gemmt_workspace_bytes, gemv, gemv_into, gemv_t,
+    gemv_t_into, gram_xtwx_into, gram_xtx_into, hadamard_mul_into, l1d_tile_row_stride,
+    mat_add_into, mat_axpy_in_place, mat_scal_in_place, mat_sub_into, scal, scale_into, syrk_into,
     transpose_tile_col_to_row, transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
     transpose_tile_row_to_col_widening, trmm_lower_left_in_place, trmm_lower_left_into,
     trmm_lower_lower_in_place, trmm_lower_lower_into, trmm_lower_t_right_in_place,
@@ -1691,6 +1692,217 @@ fn blas3_gemm_parity_tails_layouts_strides_extreme_and_special() {
     for j in 0..5 {
         for i in 0..5 {
             assert_bits_eq(c_try[(i, j)], c_orig[(i, j)], "gemm NaN leaves C untouched");
+        }
+    }
+}
+
+#[test]
+fn blas3_gemmt_parity_tails_strides_multi_panel_extreme_and_special() {
+    let mut ws = Workspace::new();
+    let snan = f64::from_bits(0x7ff0_0000_0000_05a5);
+
+    let mut nk_pairs: Vec<(usize, usize)> = Vec::new();
+    for &t in &TAIL_LENS {
+        nk_pairs.push((t, 17));
+        nk_pairs.push((19, t));
+    }
+    if cfg!(miri) {
+        nk_pairs.extend_from_slice(&[(0, 0), (1, 1), (25, 19), (35, 17)]);
+    } else {
+        nk_pairs.extend_from_slice(&[(0, 0), (1, 1), (127, 65), (128, 128), (129, 259), (257, 65)]);
+    }
+
+    for &(n, k) in &nk_pairs {
+        let layouts = if n <= 19 && k <= 19 {
+            &ALL_LAYOUTS[..]
+        } else {
+            &[
+                Layout::ColMajor,
+                Layout::RowMajor,
+                Layout::PaddedColMajor,
+                Layout::PaddedRowMajor,
+            ][..]
+        };
+        for &layout in layouts {
+            let off = usize::from(!matches!(layout, Layout::ColMajor | Layout::RowMajor));
+            let a =
+                StridedBuf::<f64>::from_fn(n, k, layout, off, |i, p| gen_f64(i * 17 + p * 29 + 5));
+            let b =
+                StridedBuf::<f64>::from_fn(k, n, layout, off, |p, j| gen_f64(p * 11 + j * 23 + 7));
+            let c0 =
+                StridedBuf::<f64>::from_fn(n, n, layout, off, |i, j| gen_f64(i * 13 + j * 7 + 3));
+
+            for &(alpha, beta) in &[(1.0, 0.0), (-0.75, 0.5)] {
+                let (expected, cond) = ref_gemm(beta, c0.as_ref(), alpha, a.as_ref(), b.as_ref());
+                let k_fac = (k + 2) as f64;
+
+                let mut c_lo = StridedBuf::<f64>::from_fn(n, n, layout, off, |i, j| {
+                    if i < j {
+                        snan
+                    } else if beta == 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        c0.get(i, j)
+                    }
+                });
+                let mut c_up = StridedBuf::<f64>::from_fn(n, n, layout, off, |i, j| {
+                    if i > j {
+                        snan
+                    } else if beta == 0.0 {
+                        f64::INFINITY
+                    } else {
+                        c0.get(i, j)
+                    }
+                });
+
+                gemmt_lower_into(
+                    beta,
+                    c_lo.as_mut(),
+                    alpha,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                gemmt_upper_into(
+                    beta,
+                    c_up.as_mut(),
+                    alpha,
+                    a.as_ref(),
+                    b.as_ref(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
+                c_lo.assert_sentinels_intact(&format!("gemmt_lower ({n}x{k}) {layout:?}"));
+                c_up.assert_sentinels_intact(&format!("gemmt_upper ({n}x{k}) {layout:?}"));
+
+                for j in 0..n {
+                    for i in 0..n {
+                        let tol =
+                            8.0 * k_fac * f64::EPSILON * cond[(i, j)] + 4.0 * f64::MIN_POSITIVE;
+                        if i >= j {
+                            assert_close(
+                                c_lo.get(i, j),
+                                expected[(i, j)],
+                                tol,
+                                &format!("gemmt_lower ({n}x{k}) {layout:?} ({i},{j})"),
+                            );
+                        } else {
+                            assert_bits_eq(c_lo.get(i, j), snan, "gemmt_lower opposite NaN");
+                        }
+                        if i <= j {
+                            assert_close(
+                                c_up.get(i, j),
+                                expected[(i, j)],
+                                tol,
+                                &format!("gemmt_upper ({n}x{k}) {layout:?} ({i},{j})"),
+                            );
+                        } else {
+                            assert_bits_eq(c_up.get(i, j), snan, "gemmt_upper opposite NaN");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 1T == 4T 0-ULP determinism across multi-panel shapes, mixed layouts, and both triangles.
+    let (nd, kd) = if cfg!(miri) { (35, 19) } else { (259, 257) };
+    let ad = Mat::from_fn(nd, kd, |i, p| gen_f64(i * 31 + p * 17 + 1));
+    let bd = Mat::from_fn_row_major(kd, nd, |p, j| gen_f64(p * 19 + j * 29 + 2));
+    let bytes_4t = gemmt_workspace_bytes(nd, kd, Par::Threads(4)).unwrap();
+    let mut fws = Workspace::with_capacity_bytes(bytes_4t).unwrap();
+    for row_out in [false, true] {
+        let mk = |lo: bool| {
+            let init = |i: usize, j: usize| {
+                if (lo && i < j) || (!lo && i > j) {
+                    snan
+                } else {
+                    gen_f64(i * 7 + j * 11 + 9)
+                }
+            };
+            if row_out {
+                Mat::from_fn_row_major(nd, nd, init)
+            } else {
+                Mat::from_fn(nd, nd, init)
+            }
+        };
+        let (mut lo_1t, mut lo_4t) = (mk(true), mk(true));
+        let (mut up_1t, mut up_4t) = (mk(false), mk(false));
+        gemmt_lower_into_with_frame(
+            0.25,
+            lo_1t.as_mut(),
+            -1.25,
+            ad.as_ref(),
+            bd.as_ref(),
+            Par::Seq,
+            fws.scope(),
+        )
+        .unwrap();
+        gemmt_lower_into_with_frame(
+            0.25,
+            lo_4t.as_mut(),
+            -1.25,
+            ad.as_ref(),
+            bd.as_ref(),
+            Par::Threads(4),
+            fws.scope(),
+        )
+        .unwrap();
+        gemmt_upper_into_with_frame(
+            0.25,
+            up_1t.as_mut(),
+            -1.25,
+            ad.as_ref(),
+            bd.as_ref(),
+            Par::Seq,
+            fws.scope(),
+        )
+        .unwrap();
+        gemmt_upper_into_with_frame(
+            0.25,
+            up_4t.as_mut(),
+            -1.25,
+            ad.as_ref(),
+            bd.as_ref(),
+            Par::Threads(4),
+            fws.scope(),
+        )
+        .unwrap();
+        for j in 0..nd {
+            for i in 0..nd {
+                assert_bits_eq(lo_1t[(i, j)], lo_4t[(i, j)], "gemmt_lower 1T==4T");
+                assert_bits_eq(up_1t[(i, j)], up_4t[(i, j)], "gemmt_upper 1T==4T");
+            }
+        }
+    }
+
+    // Subnormal & super-MAX cancellation exact 0-ULP parity on active triangle only.
+    let a_sub = Mat::from_fn(4, 3, |i, p| ((i + p + 1) as f64) * 1.0e-308);
+    let b_one = Mat::from_fn(3, 4, |p, j| if p == j { 1.0 } else { 0.5 });
+    let mut c_up_sub = Mat::from_fn(4, 4, |i, j| if i > j { snan } else { 0.0 });
+    gemmt_upper_into(
+        0.0,
+        c_up_sub.as_mut(),
+        1.0,
+        a_sub.as_ref(),
+        b_one.as_ref(),
+        Par::Seq,
+        &mut ws,
+    )
+    .unwrap();
+    for j in 0..4 {
+        for i in 0..4 {
+            if i <= j {
+                let exact =
+                    sum_triple_products((0..3).map(|p| [1.0, a_sub[(i, p)], b_one[(p, j)]]))
+                        .unwrap();
+                assert_bits_eq(c_up_sub[(i, j)], exact, "gemmt_upper subnormal 1e-308");
+            } else {
+                assert_bits_eq(c_up_sub[(i, j)], snan, "gemmt_upper subnormal opposite NaN");
+            }
         }
     }
 }

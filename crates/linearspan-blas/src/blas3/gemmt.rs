@@ -1,4 +1,4 @@
-//! Blocked Level-3 BLAS triangular-output matrix-matrix multiplication (`gemmt_lower_*` and
+//! Native BLIS Level-3 BLAS triangular-output matrix-matrix multiplication (`gemmt_lower_*` and
 //! `gemmt_upper_*`):
 //!
 //! - Lower-triangular update: $C_{ij} \leftarrow \beta C_{ij} + \alpha (A B)_{ij}$ for $i \ge j$
@@ -6,56 +6,101 @@
 //! - Upper-triangular update: $C_{ij} \leftarrow \beta C_{ij} + \alpha (A B)_{ij}$ for $i \le j$
 //!   ([`gemmt_upper_into`], [`gemmt_upper_into_with_frame`]).
 //!
-//! Exploits panel-blocked triangular partitioning (`PANEL_NB = 48`, `LEAF_NB = 24 = lcm(MR=8, NR=6)`)
-//! so each outer strip packs `B` (or `A` for row-major `C`) at most once and off-diagonal
-//! rectangles execute directly inside full BLIS / streaming SIMD `gemm` microkernels (~50% fewer
-//! FLOPs than full `gemm`), while strictly isolating the unread opposite strict triangle from
-//! `NaN`/`±Inf` bit patterns, ignoring old `C` entries when `beta == 0.0`, preserving `0`-ULP
-//! `1T == NT` determinism, and performing strictly `0` heap allocations with a warmed
-//! [`Workspace`] or pre-sized [`WorkspaceFrame`].
+//! Evaluates the triangular skip predicate directly inside the cache-blocked BLIS `(jc, pc, ic)`
+//! macro-kernel across AVX2 (`8 × 6`), NEON (`8 × 4`), and the pure-safe `4 × 4` `f64::mul_add`
+//! scalar reference, packing each `MC × KC` `A` panel at most once, skipping strictly-opposite
+//! panels and micro-tiles completely (~50% fewer FLOPs than full `gemm`), isolating the unread
+//! opposite strict triangle from `NaN`/`±Inf` bit patterns, ignoring old `C` entries when
+//! `beta == 0.0`, preserving `0`-ULP `1T == NT` determinism, and performing strictly `0` heap
+//! allocations with a warmed [`Workspace`] or pre-sized [`WorkspaceFrame`].
+
+#[cfg(feature = "rayon")]
+use std::sync::Mutex;
 
 use linearspan_core::{
     Error, Execution, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame,
     exact::sum_triple_products, validate_finite_slice_named, validate_square_mat,
 };
+#[cfg(feature = "rayon")]
+use linearspan_core::{auto_gemm_par, execute_chunks, in_outer_rayon_worker};
 
 use crate::products::{ordinary, ordinary_matrix};
-use crate::simd::gemm_dispatch_with_frame;
+use crate::simd::PRODUCT_DEPTH;
 
-use super::{check_factor_size, gemm_workspace_bytes};
+use super::check_factor_size;
 
-/// Base diagonal leaf block size: `24 = lcm(MR=8, NR=6)` in production (`> 16` so AVX2 panels run
-/// full `8 × 6` register tiles with zero remainder strips and zero scalar micro-packing), `8` under
-/// Miri to exercise multi-panel blocking on compact matrices.
+/// Row/column cache-blocking dimensions for the pure-safe `4 × 4` `f64::mul_add` scalar reference
+/// triangular BLIS macro-kernel (compact under Miri to exercise multi-panel blocking).
 #[cfg(not(miri))]
-const LEAF_NB: usize = 24;
+const SCALAR_MC: usize = 64;
 #[cfg(miri)]
-const LEAF_NB: usize = 8;
+const SCALAR_MC: usize = 16;
 
-/// Outer panel width (`48 = 2 * LEAF_NB` in production, `16 = 2 * LEAF_NB` under Miri): each panel
-/// packs `B` (col-major) or `A` (row-major) once for the entire trailing rectangle and splits its
-/// diagonal block at most once into two `LEAF_NB` leaves + one `LEAF_NB` off-diagonal tile.
-const PANEL_NB: usize = 2 * LEAF_NB;
+#[cfg(not(miri))]
+const SCALAR_NC: usize = 64;
+#[cfg(miri)]
+const SCALAR_NC: usize = 16;
+
+#[cfg(feature = "rayon")]
+const MAX_SCALAR_SLABS: usize = if cfg!(miri) { 4 } else { 32 };
+#[cfg(feature = "rayon")]
+const MIN_SCALAR_SLAB_WIDTH: usize = 4;
+
+#[inline]
+const fn round_up_4(n: usize) -> usize {
+    n.div_ceil(4) * 4
+}
+
+/// Elements of `f64` scratch required by a single sequential scalar BLIS slab of order `n` and
+/// reduction depth `k` (monotone non-decreasing in `n` and `k`).
+#[inline]
+const fn scalar_gemmt_slab_elems(n: usize, k: usize) -> usize {
+    if n == 0 || k == 0 {
+        return 0;
+    }
+    let mc = if n < SCALAR_MC { n } else { SCALAR_MC };
+    let nc = if n < SCALAR_NC { n } else { SCALAR_NC };
+    let kc = if k < PRODUCT_DEPTH { k } else { PRODUCT_DEPTH };
+    (round_up_4(mc) * kc + round_up_4(nc) * kc).next_multiple_of(8)
+}
+
+/// Monotone parallel slab count for the pure-safe scalar `4 × 4` triangular macro-kernel.
+#[inline]
+fn resolve_scalar_gemmt_slabs(n: usize, k: usize, par: Par, split_dim: usize) -> usize {
+    #[cfg(not(feature = "rayon"))]
+    {
+        let _ = (n, k, par, split_dim);
+        1
+    }
+    #[cfg(feature = "rayon")]
+    {
+        if split_dim < 2 * MIN_SCALAR_SLAB_WIDTH
+            || matches!(par, Par::Seq | Par::Threads(0 | 1))
+            || in_outer_rayon_worker()
+        {
+            return 1;
+        }
+        let min_work: u128 = if cfg!(miri) { 1 } else { 320_000 };
+        let work_fmas = ((n as u128).saturating_mul((n as u128).saturating_add(1)) / 2)
+            .saturating_mul(k as u128);
+        let max_by_work = (work_fmas / min_work).min(MAX_SCALAR_SLABS as u128) as usize;
+        if max_by_work <= 1 || (par == Par::Auto && auto_gemm_par(n, k, n) == Par::Seq) {
+            return 1;
+        }
+        let desired = par.partition_budget().min(MAX_SCALAR_SLABS);
+        let max_useful = split_dim / MIN_SCALAR_SLAB_WIDTH;
+        desired.min(max_useful).min(max_by_work).max(1)
+    }
+}
 
 #[inline]
 fn gemmt_workspace_bytes_par(n: usize, k: usize, par: Par) -> Result<usize> {
     if n == 0 || k == 0 {
         return Ok(0);
     }
-    if n <= LEAF_NB {
-        return gemm_workspace_bytes(n, n, k, Par::Seq);
-    }
-    let diag_leaf = gemm_workspace_bytes(LEAF_NB, LEAF_NB, k, par)?;
-    if n <= PANEL_NB {
-        let rem = n - LEAF_NB;
-        let d_lo = gemm_workspace_bytes(rem, LEAF_NB, k, par)?;
-        let d_up = gemm_workspace_bytes(LEAF_NB, rem, k, par)?;
-        return Ok(diag_leaf.max(d_lo).max(d_up));
-    }
-    let trail = n - PANEL_NB;
-    let off_col = gemm_workspace_bytes(trail, PANEL_NB, k, par)?;
-    let off_row = gemm_workspace_bytes(PANEL_NB, trail, k, par)?;
-    Ok(off_col.max(off_row).max(diag_leaf))
+    let scalar = scalar_gemmt_slab_elems(n, k) * resolve_scalar_gemmt_slabs(n, k, par, n);
+    let simd = crate::simd::simd_scratch_elems(n, n, k, par, true);
+    Workspace::bytes_for::<f64>(scalar.max(simd))
 }
 
 /// Sufficient 64-byte aligned scratch capacity in bytes for [`gemmt_lower_into_with_frame`] and
@@ -164,169 +209,376 @@ fn exact_gemmt<const LOWER: bool>(
     Ok(())
 }
 
-/// Leaf diagonal update for `n <= LEAF_NB`: evaluates the compact `n × n` tile via SIMD/scalar
-/// `gemm_dispatch_with_frame` on an L1-resident stack buffer (`<= 4.5 KiB`) with zero strict-upper
-/// reads or writes on `c`.
-fn gemmt_lower_leaf(
+/// Pack `a[r0..r0 + mr, k0..k0 + kc]` into contiguous 4-lane interleaved strips for the pure-safe
+/// `4 × 4` scalar BLIS reference macro-kernel.
+fn pack_rows_4(a: MatRef<'_, f64>, r0: usize, mr: usize, k0: usize, kc: usize, dst: &mut [f64]) {
+    let mut r = 0_usize;
+    let mut off = 0_usize;
+    while r + 4 <= mr {
+        let g0 = r0 + r;
+        let strip = &mut dst[off..off + 4 * kc];
+        for (p, chunk) in strip.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let kp = k0 + p;
+            chunk[0] = a[(g0, kp)];
+            chunk[1] = a[(g0 + 1, kp)];
+            chunk[2] = a[(g0 + 2, kp)];
+            chunk[3] = a[(g0 + 3, kp)];
+        }
+        r += 4;
+        off += 4 * kc;
+    }
+    if r < mr {
+        let rem = mr - r;
+        let strip = &mut dst[off..off + 4 * kc];
+        for (p, chunk) in strip.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let kp = k0 + p;
+            chunk[0] = a[(r0 + r, kp)];
+            chunk[1] = if rem > 1 { a[(r0 + r + 1, kp)] } else { 0.0 };
+            chunk[2] = if rem > 2 { a[(r0 + r + 2, kp)] } else { 0.0 };
+            chunk[3] = 0.0;
+        }
+    }
+}
+
+/// Pure-safe `4 × 4` `f64::mul_add` register-tiled microkernel over packed `4 * kc` strips.
+#[inline(always)]
+fn microkernel_4x4(pa: &[f64], pb: &[f64]) -> [[f64; 4]; 4] {
+    let (mut c00, mut c01, mut c02, mut c03) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut c10, mut c11, mut c12, mut c13) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut c20, mut c21, mut c22, mut c23) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut c30, mut c31, mut c32, mut c33) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+
+    let (ca, _) = pa.as_chunks::<4>();
+    let (cb, _) = pb.as_chunks::<4>();
+    for (av, bv) in ca.iter().zip(cb.iter()) {
+        let (a0, a1, a2, a3) = (av[0], av[1], av[2], av[3]);
+        let (b0, b1, b2, b3) = (bv[0], bv[1], bv[2], bv[3]);
+        c00 = a0.mul_add(b0, c00);
+        c01 = a0.mul_add(b1, c01);
+        c02 = a0.mul_add(b2, c02);
+        c03 = a0.mul_add(b3, c03);
+        c10 = a1.mul_add(b0, c10);
+        c11 = a1.mul_add(b1, c11);
+        c12 = a1.mul_add(b2, c12);
+        c13 = a1.mul_add(b3, c13);
+        c20 = a2.mul_add(b0, c20);
+        c21 = a2.mul_add(b1, c21);
+        c22 = a2.mul_add(b2, c22);
+        c23 = a2.mul_add(b3, c23);
+        c30 = a3.mul_add(b0, c30);
+        c31 = a3.mul_add(b1, c31);
+        c32 = a3.mul_add(b2, c32);
+        c33 = a3.mul_add(b3, c33);
+    }
+    [
+        [c00, c01, c02, c03],
+        [c10, c11, c12, c13],
+        [c20, c21, c22, c23],
+        [c30, c31, c32, c33],
+    ]
+}
+
+#[inline]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal scalar microkernel epilogue keeps tile bounds and scalars unboxed."
+)]
+fn commit_scalar_4x4<const LOWER: bool>(
+    c: &mut MatMut<'_, f64>,
+    i_base: usize,
+    j_base: usize,
+    row_off: usize,
+    col_off: usize,
+    mr_tile: usize,
+    nr_tile: usize,
+    acc: &[[f64; 4]; 4],
+    alpha: f64,
     beta: f64,
-    mut c: MatMut<'_, f64>,
+    first_k: bool,
+) {
+    let gi0 = row_off + i_base;
+    let gj0 = col_off + j_base;
+    for dj in 0..nr_tile {
+        let gj = gj0 + dj;
+        let (r0, r1) = if LOWER {
+            (gj.saturating_sub(gi0), mr_tile)
+        } else if gj < gi0 {
+            continue;
+        } else {
+            (0, (gj - gi0 + 1).min(mr_tile))
+        };
+        for (di, acc_row) in acc.iter().enumerate().take(r1).skip(r0) {
+            let slot = &mut c[(i_base + di, j_base + dj)];
+            let val = acc_row[dj];
+            if first_k && beta == 0.0 {
+                *slot = alpha * val;
+            } else if first_k && beta != 1.0 {
+                *slot = alpha.mul_add(val, beta * *slot);
+            } else {
+                *slot = alpha.mul_add(val, *slot);
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal scalar BLIS triangular slab kernel keeps hot parameters unboxed."
+)]
+fn gemmt_slab_scalar_seq<const LOWER: bool>(
+    beta: f64,
+    mut c_slab: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
-    frame: WorkspaceFrame<'_>,
-) -> Result<()> {
-    let n = c.nrows();
-    let mut tmp = [0.0_f64; LEAF_NB * LEAF_NB];
-    let tile = &mut tmp[..n * n];
+    row_off: usize,
+    col_off: usize,
+    scratch: &mut [f64],
+) {
+    let (m, n, k) = (c_slab.nrows(), c_slab.ncols(), a.ncols());
+    if m == 0 || n == 0 || k == 0 || alpha == 0.0 {
+        return;
+    }
 
-    if c.is_row_major() && !c.is_col_major() {
-        if beta != 0.0 {
-            if let Some((src, rs)) = c.as_ref().try_strided_row_major() {
-                for i in 0..n {
-                    tile[i * n..i * n + i + 1].copy_from_slice(&src[i * rs..i * rs + i + 1]);
+    let max_mc = m.min(SCALAR_MC);
+    let max_nc = n.min(SCALAR_NC);
+    let max_kc = k.min(PRODUCT_DEPTH);
+    let pa_cap = round_up_4(max_mc) * max_kc;
+    let pb_cap = round_up_4(max_nc) * max_kc;
+    let (pack_a, rest) = scratch.split_at_mut(pa_cap);
+    let pack_b = &mut rest[..pb_cap];
+    let b_t = b.transpose();
+
+    let mut j0 = 0_usize;
+    while j0 < n {
+        let nc = (n - j0).min(max_nc);
+        let gj_jc_min = col_off + j0;
+        if LOWER && row_off + m <= gj_jc_min {
+            break;
+        }
+        if !LOWER && row_off >= gj_jc_min + nc {
+            j0 += nc;
+            continue;
+        }
+
+        let mut p0 = 0_usize;
+        while p0 < k {
+            let kc = (k - p0).min(PRODUCT_DEPTH);
+            let first_k = p0 == 0;
+            pack_rows_4(b_t, gj_jc_min, nc, p0, kc, pack_b);
+
+            let mut i0 = 0_usize;
+            while i0 < m {
+                let mc = (m - i0).min(max_mc);
+                let gi_ic_min = row_off + i0;
+                if LOWER && gi_ic_min + mc <= gj_jc_min {
+                    i0 += mc;
+                    continue;
                 }
-            } else {
-                for i in 0..n {
-                    for j in 0..=i {
-                        tile[i * n + j] = c[(i, j)];
+                if !LOWER && gi_ic_min >= gj_jc_min + nc {
+                    break;
+                }
+                pack_rows_4(a, gi_ic_min, mc, p0, kc, pack_a);
+
+                let jr_start = if LOWER {
+                    0
+                } else {
+                    (gi_ic_min.saturating_sub(gj_jc_min) / 4) * 4
+                };
+                for jr in (jr_start..nc).step_by(4) {
+                    let gj_jr_min = gj_jc_min + jr;
+                    if LOWER && gi_ic_min + mc <= gj_jr_min {
+                        break;
+                    }
+                    let nr_tile = (nc - jr).min(4);
+                    let pb = &pack_b[jr * kc..jr * kc + 4 * kc];
+                    let ir_start = if LOWER {
+                        (gj_jr_min.saturating_sub(gi_ic_min) / 4) * 4
+                    } else {
+                        0
+                    };
+                    let ir_end = if LOWER {
+                        mc
+                    } else {
+                        mc.min((gj_jr_min + nr_tile).saturating_sub(gi_ic_min))
+                    };
+                    for ir in (ir_start..ir_end).step_by(4) {
+                        let mr_tile = (mc - ir).min(4);
+                        let pa = &pack_a[ir * kc..ir * kc + 4 * kc];
+                        let acc = microkernel_4x4(pa, pb);
+                        commit_scalar_4x4::<LOWER>(
+                            &mut c_slab,
+                            i0 + ir,
+                            j0 + jr,
+                            row_off,
+                            col_off,
+                            mr_tile,
+                            nr_tile,
+                            &acc,
+                            alpha,
+                            beta,
+                            first_k,
+                        );
                     }
                 }
+                i0 += mc;
             }
+            p0 += kc;
         }
-        {
-            let tmp_mat = MatMut::from_row_major_slice_mut(tile, n, n)?;
-            gemm_dispatch_with_frame(beta, tmp_mat, alpha, a, b, Par::Seq, frame)?;
-        }
-        let mut c_t = c.transpose_mut();
-        for i in 0..n {
-            if let Some(row_dst) = c_t.col_slice_mut(0, i, i + 1) {
-                row_dst.copy_from_slice(&tile[i * n..i * n + i + 1]);
-            } else {
-                for j in 0..=i {
-                    c_t[(j, i)] = tile[i * n + j];
-                }
-            }
-        }
-        return Ok(());
+        j0 += nc;
     }
+}
 
-    if beta != 0.0 {
-        if let Some((src, cs)) = c.as_ref().try_strided_col_major() {
-            for j in 0..n {
-                tile[j * n + j..j * n + n].copy_from_slice(&src[j * cs + j..j * cs + n]);
-            }
+#[cfg(feature = "rayon")]
+struct ScalarParSlab<'a> {
+    mat: MatMut<'a, f64>,
+    row_off: usize,
+    col_off: usize,
+    scratch: &'a mut [f64],
+}
+
+#[cfg(feature = "rayon")]
+fn scalar_tri_slab_end<const LOWER: bool>(
+    dim: usize,
+    part: usize,
+    parts: usize,
+    split_cols: bool,
+    start: usize,
+) -> usize {
+    if part == parts {
+        return dim;
+    }
+    let n = dim as u128;
+    let p = parts as u128;
+    let from_end = LOWER == split_cols;
+    let i = if from_end { parts - part } else { part } as u128;
+    let twice = n * (n + 1);
+    let count = ((twice / p) * i + (twice % p) * i / p).isqrt() as usize;
+    let target = if from_end { dim - count } else { count };
+    let cut = ((target as u128 + 2) / 4) * 4;
+    cut.clamp((start + 1) as u128, (dim - (parts - part)) as u128) as usize
+}
+
+#[cfg(feature = "rayon")]
+fn run_scalar_gemmt_par_slabs<const LOWER: bool>(
+    out: MatMut<'_, f64>,
+    par: Par,
+    num_slabs: usize,
+    per_slab: usize,
+    frame: WorkspaceFrame<'_>,
+    kernel: impl Fn(MatMut<'_, f64>, usize, usize, &mut [f64]) + Sync,
+) -> Result<()> {
+    let split_cols = out.is_col_major();
+    let split_dim = if split_cols { out.ncols() } else { out.nrows() };
+    let (all_scratch, _) = frame.try_alloc::<f64>(per_slab * num_slabs)?;
+    let mut slabs: [Mutex<Option<ScalarParSlab<'_>>>; MAX_SCALAR_SLABS] =
+        [const { Mutex::new(None) }; MAX_SCALAR_SLABS];
+
+    let mut mat_rem = out;
+    let mut s_rem = all_scratch;
+    let mut offset = 0_usize;
+    for (idx, slot) in slabs.iter_mut().enumerate().take(num_slabs) {
+        let len = scalar_tri_slab_end::<LOWER>(split_dim, idx + 1, num_slabs, split_cols, offset)
+            - offset;
+        let (mat_part, mat_next) = if split_cols {
+            mat_rem.split_at_col_mut(len)?
         } else {
-            for j in 0..n {
-                for i in j..n {
-                    tile[j * n + i] = c[(i, j)];
-                }
-            }
-        }
+            mat_rem.split_at_row_mut(len)?
+        };
+        mat_rem = mat_next;
+        let (s_part, s_next) = s_rem.split_at_mut(per_slab);
+        s_rem = s_next;
+        let (row_off, col_off) = if split_cols { (0, offset) } else { (offset, 0) };
+        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(ScalarParSlab {
+            mat: mat_part,
+            row_off,
+            col_off,
+            scratch: s_part,
+        });
+        offset += len;
     }
 
-    {
-        let tmp_mat = MatMut::from_col_major_slice_mut(tile, n, n)?;
-        gemm_dispatch_with_frame(beta, tmp_mat, alpha, a, b, Par::Seq, frame)?;
-    }
-
-    for j in 0..n {
-        if let Some(col_dst) = c.col_slice_mut(j, j, n - j) {
-            col_dst.copy_from_slice(&tile[j * n + j..j * n + n]);
-        } else {
-            for i in j..n {
-                c[(i, j)] = tile[j * n + i];
+    execute_chunks(par, num_slabs, 1, |start, end| {
+        for slot in &slabs[start..end] {
+            let item = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(slab) = item {
+                kernel(slab.mat, slab.row_off, slab.col_off, slab.scratch);
             }
         }
-    }
+    });
     Ok(())
 }
 
-/// Update an `nb × nb` (`nb <= PANEL_NB = 2 * LEAF_NB`) diagonal block in the lower triangle.
-fn gemmt_lower_diag_panel(
+fn gemmt_scalar_mode<const LOWER: bool>(
     beta: f64,
-    mut c: MatMut<'_, f64>,
+    c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
     par: Par,
-    mut frame: WorkspaceFrame<'_>,
+    frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    let n = c.nrows();
+    let (n, k) = (c.nrows(), a.ncols());
+    let per_slab = scalar_gemmt_slab_elems(n, k);
+
+    #[cfg(feature = "rayon")]
+    {
+        let split_dim = if c.is_col_major() || c.is_row_major() {
+            n
+        } else {
+            0
+        };
+        let num_slabs = resolve_scalar_gemmt_slabs(n, k, par, split_dim);
+        if num_slabs > 1 {
+            return run_scalar_gemmt_par_slabs::<LOWER>(
+                c,
+                par,
+                num_slabs,
+                per_slab,
+                frame,
+                |c_part, r_off, c_off, s| {
+                    gemmt_slab_scalar_seq::<LOWER>(beta, c_part, alpha, a, b, r_off, c_off, s);
+                },
+            );
+        }
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    let _ = par;
+
+    let (scratch, _) = frame.try_alloc::<f64>(per_slab)?;
+    gemmt_slab_scalar_seq::<LOWER>(beta, c, alpha, a, b, 0, 0, scratch);
+    Ok(())
+}
+
+/// Pure-safe `4 × 4` `f64::mul_add` BLIS scalar reference `gemmt` on validated ordinary inputs.
+fn gemmt_scalar_into_with_frame<const LOWER: bool>(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (n, k) = (c.nrows(), a.ncols());
     if n == 0 {
         return Ok(());
     }
-    if n <= LEAF_NB {
-        return gemmt_lower_leaf(beta, c, alpha, a, b, frame);
-    }
-    let rem = n - LEAF_NB;
-    let (a1, a2) = (a.subrows(0, LEAF_NB)?, a.subrows(LEAF_NB, rem)?);
-    let (b1, b2) = (b.subcols(0, LEAF_NB)?, b.subcols(LEAF_NB, rem)?);
-
-    let c21 = c.reborrow_mut().submatrix_mut(LEAF_NB, 0, rem, LEAF_NB)?;
-    gemm_dispatch_with_frame(beta, c21, alpha, a2, b1, par, frame.reborrow())?;
-    let c11 = c.reborrow_mut().submatrix_mut(0, 0, LEAF_NB, LEAF_NB)?;
-    gemmt_lower_leaf(beta, c11, alpha, a1, b1, frame.reborrow())?;
-    let c22 = c.submatrix_mut(LEAF_NB, LEAF_NB, rem, rem)?;
-    gemmt_lower_leaf(beta, c22, alpha, a2, b2, frame)
-}
-
-/// Panel-blocked lower-triangular GEMMT on validated `all_ordinary` active operands.
-///
-/// Packs each `PANEL_NB = 48` column strip of `B` (or row strip of `A` when `c` is row-major) at
-/// most once across the entire trailing matrix, always executing the widest off-diagonal rectangle
-/// first so workspace capacity is verified before any output write.
-fn gemmt_lower_blocked(
-    beta: f64,
-    mut c: MatMut<'_, f64>,
-    alpha: f64,
-    a: MatRef<'_, f64>,
-    b: MatRef<'_, f64>,
-    par: Par,
-    mut frame: WorkspaceFrame<'_>,
-) -> Result<()> {
-    let n = c.nrows();
-    if n <= PANEL_NB {
-        return gemmt_lower_diag_panel(beta, c, alpha, a, b, par, frame);
-    }
-
-    if c.is_row_major() && !c.is_col_major() {
-        // Sweep row panels from bottom (`widest off-diagonal rectangle`) to top so the peak scratch
-        // request runs on iteration 0 before any entry of `C` is modified.
-        let num_panels = n.div_ceil(PANEL_NB);
-        for p in (0..num_panels).rev() {
-            let i0 = p * PANEL_NB;
-            let nb = (n - i0).min(PANEL_NB);
-            let a_pan = a.subrows(i0, nb)?;
-            if i0 > 0 {
-                let b_left = b.subcols(0, i0)?;
-                let c_off = c.reborrow_mut().submatrix_mut(i0, 0, nb, i0)?;
-                gemm_dispatch_with_frame(beta, c_off, alpha, a_pan, b_left, par, frame.reborrow())?;
-            }
-            let b_diag = b.subcols(i0, nb)?;
-            let c_diag = c.reborrow_mut().submatrix_mut(i0, i0, nb, nb)?;
-            gemmt_lower_diag_panel(beta, c_diag, alpha, a_pan, b_diag, par, frame.reborrow())?;
-        }
+    if k == 0 || alpha == 0.0 {
+        scale_or_zero_triangle::<LOWER>(c, beta);
         return Ok(());
     }
-
-    // Column-major / general strided: sweep column panels left-to-right (`j0 = 0` has the tallest
-    // off-diagonal rectangle `(n - PANEL_NB) × PANEL_NB`, executing first before any write).
-    let mut j0 = 0_usize;
-    while j0 < n {
-        let nb = (n - j0).min(PANEL_NB);
-        let j1 = j0 + nb;
-        let b_pan = b.subcols(j0, nb)?;
-        if j1 < n {
-            let a_bot = a.subrows(j1, n - j1)?;
-            let c_off = c.reborrow_mut().submatrix_mut(j1, j0, n - j1, nb)?;
-            gemm_dispatch_with_frame(beta, c_off, alpha, a_bot, b_pan, par, frame.reborrow())?;
-        }
-        let a_diag = a.subrows(j0, nb)?;
-        let c_diag = c.reborrow_mut().submatrix_mut(j0, j0, nb, nb)?;
-        gemmt_lower_diag_panel(beta, c_diag, alpha, a_diag, b_pan, par, frame.reborrow())?;
-        j0 = j1;
+    let (c, a, b, lower) = if !c.is_col_major() && c.is_row_major() {
+        (c.transpose_mut(), b.transpose(), a.transpose(), !LOWER)
+    } else {
+        (c, a, b, LOWER)
+    };
+    if lower {
+        gemmt_scalar_mode::<true>(beta, c, alpha, a, b, par, frame)
+    } else {
+        gemmt_scalar_mode::<false>(beta, c, alpha, a, b, par, frame)
     }
-    Ok(())
 }
 
 fn validate_gemmt_shapes(
@@ -361,9 +613,36 @@ fn validate_gemmt_shapes(
     Ok(n)
 }
 
+fn validate_finite_active_triangle<const LOWER: bool>(
+    name: &str,
+    c: MatRef<'_, f64>,
+) -> Result<()> {
+    let fast_ok = if LOWER {
+        crate::simd::scan_fast_path::<false>(c, true)
+    } else {
+        crate::simd::scan_fast_path::<false>(c.transpose(), true)
+    };
+    if fast_ok {
+        return Ok(());
+    }
+    let n = c.nrows();
+    for j in 0..n {
+        let range = if LOWER { j..n } else { 0..j + 1 };
+        for i in range {
+            if !c[(i, j)].is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: name.to_owned(),
+                    index: j * n + i,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn checked_gemmt_with_frame<const LOWER: bool>(
     beta: f64,
-    c: MatMut<'_, f64>,
+    mut c: MatMut<'_, f64>,
     alpha: f64,
     a: MatRef<'_, f64>,
     b: MatRef<'_, f64>,
@@ -379,6 +658,19 @@ fn checked_gemmt_with_frame<const LOWER: bool>(
 
     let k = a.ncols();
     let active = alpha != 0.0 && k != 0;
+    if !active && beta == 1.0 {
+        return validate_finite_active_triangle::<LOWER>("c", c.as_ref());
+    }
+
+    if active
+        && ordinary(alpha)
+        && (beta == 0.0 || ordinary(beta))
+        && !matches!(par, Par::Threads(t) if t > 1)
+        && crate::simd::try_gemmt_fused_checked::<LOWER>(beta, &mut c, alpha, a, b, par, &mut frame)
+    {
+        return Ok(());
+    }
+
     let ord_a = if active {
         ordinary_matrix("a", a, false)?
     } else {
@@ -413,40 +705,10 @@ fn checked_gemmt_with_frame<const LOWER: bool>(
         return exact_gemmt::<LOWER>(beta, c, alpha, a, b);
     }
 
-    // Preflight the peak runtime scratch bytes when `n` lies in a partial tail window where a
-    // `LEAF_NB × LEAF_NB` diagonal leaf could exceed the first off-diagonal strip (`rem < LEAF_NB`),
-    // ensuring insufficient frames always fail before mutating `C`.
-    if !crate::simd::has_avx2_fma() || (n > LEAF_NB && n < PANEL_NB + LEAF_NB) {
-        let need_bytes = if crate::simd::has_avx2_fma() {
-            Workspace::bytes_for::<f64>(crate::simd::simd_scratch_elems(
-                LEAF_NB,
-                LEAF_NB,
-                k,
-                Par::Seq,
-                false,
-            ))?
-        } else {
-            gemmt_workspace_bytes_par(n, k, par)?
-        };
-        if need_bytes > 0 {
-            let _ = frame.reborrow().try_alloc::<u8>(need_bytes)?;
-        }
+    if crate::simd::has_simd_blas3() {
+        return crate::simd::gemmt_simd_with_frame::<LOWER>(beta, c, alpha, a, b, par, frame);
     }
-
-    if LOWER {
-        gemmt_lower_blocked(beta, c, alpha, a, b, par, frame)
-    } else {
-        // `(C^T)_lower = beta * (C^T)_lower + alpha * B^T * A^T` updates strictly `i <= j` of `C`.
-        gemmt_lower_blocked(
-            beta,
-            c.transpose_mut(),
-            alpha,
-            b.transpose(),
-            a.transpose(),
-            par,
-            frame,
-        )
-    }
+    gemmt_scalar_into_with_frame::<LOWER>(beta, c, alpha, a, b, par, frame)
 }
 
 fn run_gemmt_exec<'exec, const LOWER: bool>(
@@ -466,8 +728,8 @@ fn run_gemmt_exec<'exec, const LOWER: bool>(
 /// $C_{ij} \leftarrow \beta C_{ij} + \alpha \sum_{p=0}^{k-1} A_{ip} B_{pj}$ for $0 \le j \le i < n$
 /// using a caller-provided [`WorkspaceFrame`].
 ///
-/// Exploits ~50% FLOP reduction relative to full [`super::gemm_into_with_frame`] via panel-blocked
-/// triangular partitioning (`PANEL_NB = 48`, `LEAF_NB = 24`). Entries in the strict upper triangle ($i < j$) of `c`
+/// Exploits ~50% FLOP reduction relative to full [`super::gemm_into_with_frame`] via a native
+/// BLIS triangular macro-kernel. Entries in the strict upper triangle ($i < j$) of `c`
 /// are never read or written (even if populated with `NaN` or `±Inf`), and when `beta == 0.0`
 /// pre-existing entries in the lower triangle of `c` are overwritten without reading. Reserve
 /// [`gemmt_workspace_bytes`] bytes for `frame` to guarantee strictly `0` heap allocations.
@@ -562,8 +824,8 @@ pub fn gemmt_lower_into<'exec>(
 /// $C_{ij} \leftarrow \beta C_{ij} + \alpha \sum_{p=0}^{k-1} A_{ip} B_{pj}$ for $0 \le i \le j < n$
 /// using a caller-provided [`WorkspaceFrame`].
 ///
-/// Exploits ~50% FLOP reduction relative to full [`super::gemm_into_with_frame`] via panel-blocked
-/// triangular partitioning (`PANEL_NB = 48`, `LEAF_NB = 24`). Entries in the strict lower triangle ($i > j$) of `c`
+/// Exploits ~50% FLOP reduction relative to full [`super::gemm_into_with_frame`] via a native
+/// BLIS triangular macro-kernel. Entries in the strict lower triangle ($i > j$) of `c`
 /// are never read or written (even if populated with `NaN` or `±Inf`), and when `beta == 0.0`
 /// pre-existing entries in the upper triangle of `c` are overwritten without reading. Reserve
 /// [`gemmt_workspace_bytes`] bytes for `frame` to guarantee strictly `0` heap allocations.
@@ -879,9 +1141,9 @@ mod tests {
             }
         }
 
-        // Strided operands exceeding small-GEMM stack bounds (`PANEL_NB > 16` on AVX2, or any size
-        // on scalar builds) must fail closed on an empty frame without mutating `C`.
-        if super::PANEL_NB > 16 || !crate::simd::has_avx2_fma() {
+        // Strided operands exceeding small-matrix stack bounds must fail closed on an empty frame
+        // without mutating `C`.
+        {
             let (np, kp) = if cfg!(miri) { (49, 17) } else { (n, k) };
             let mut pad_a = vec![1.0_f64; (2 * np + 1) * (2 * kp + 1)];
             pad_a[0] = 2.0;
@@ -903,6 +1165,60 @@ mod tests {
                 Err(Error::AllocationFailed { .. })
             ));
             assert_eq!(c_untouched, c_pack0);
+        }
+
+        // Verify `gemmt_workspace_bytes` is monotone across all `n' <= n` and `k' <= k` and a
+        // single pre-sized frame serves all smaller orders and layouts without error.
+        let sample_ns: &[usize] = if cfg!(miri) {
+            &[0, 1, 7, 16, 17, 21]
+        } else {
+            &[0, 1, 7, 16, 17, 24, 33, 64, 65, 129, 145]
+        };
+        let sample_ks: &[usize] = if cfg!(miri) {
+            &[0, 1, 8, 16, 19]
+        } else {
+            &[0, 1, 8, 16, 17, 64, 73]
+        };
+        for par in [Par::Seq, Par::Threads(4), Par::Auto] {
+            let max_b = gemmt_workspace_bytes(n, k, par).unwrap();
+            let mut shared_ws = Workspace::with_capacity_bytes(max_b).unwrap();
+            for (ni, &n1) in sample_ns.iter().enumerate() {
+                for (ki, &k1) in sample_ks.iter().enumerate() {
+                    let b1 = gemmt_workspace_bytes(n1, k1, par).unwrap();
+                    assert!(b1 <= max_b, "non-monotone workspace at ({n1}, {k1})");
+                    if ni > 0 {
+                        let b_prev = gemmt_workspace_bytes(sample_ns[ni - 1], k1, par).unwrap();
+                        assert!(b_prev <= b1);
+                    }
+                    if ki > 0 {
+                        let b_prev = gemmt_workspace_bytes(n1, sample_ks[ki - 1], par).unwrap();
+                        assert!(b_prev <= b1);
+                    }
+                    let a_sub = a.as_ref().submatrix(0, 0, n1, k1).unwrap();
+                    let b_sub = b.as_ref().submatrix(0, 0, k1, n1).unwrap();
+                    let mut c_sub = Mat::zeros_row_major(n1, n1);
+                    gemmt_lower_into_with_frame(
+                        0.0,
+                        c_sub.as_mut(),
+                        1.0,
+                        a_sub,
+                        b_sub,
+                        par,
+                        shared_ws.scope(),
+                    )
+                    .unwrap();
+                    gemmt_upper_into_with_frame(
+                        0.5,
+                        c_sub.as_mut(),
+                        -1.0,
+                        a_sub,
+                        b_sub,
+                        par,
+                        shared_ws.scope(),
+                    )
+                    .unwrap();
+                }
+            }
         }
     }
 

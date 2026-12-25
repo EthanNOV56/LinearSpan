@@ -33,9 +33,22 @@ mod aarch64_neon;
 mod aarch64_neon_blas12;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-pub(crate) use x86_avx2::{has_avx2_fma, try_gemm_fused_checked};
+pub(crate) use x86_avx2::{has_avx2_fma, try_gemm_fused_checked, try_gemmt_fused_checked};
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
 pub(crate) const fn has_avx2_fma() -> bool {
+    false
+}
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_gemmt_fused_checked<const LOWER: bool>(
+    _: f64,
+    _: &mut linearspan_core::MatMut<'_, f64>,
+    _: f64,
+    _: linearspan_core::MatRef<'_, f64>,
+    _: linearspan_core::MatRef<'_, f64>,
+    _: linearspan_core::Par,
+    _: &mut dyn crate::blas3::PackingScratch,
+) -> bool {
     false
 }
 
@@ -505,6 +518,48 @@ pub(crate) fn gemm_dispatch(
         return aarch64_neon::gemm_neon(beta, c, alpha, a, b, par, ws);
     }
     gemm_scalar_into(beta, c, alpha, a, b, par, ws)
+}
+
+/// Returns `true` when the active target provides a hardware SIMD BLAS-3 macro-kernel.
+#[inline]
+#[must_use]
+pub(crate) fn has_simd_blas3() -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        x86_avx2::has_avx2_fma()
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        aarch64_neon::has_neon()
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        false
+    }
+}
+
+/// Dispatch hook for native BLIS triangular matrix-matrix multiplication using a pre-scoped
+/// [`WorkspaceFrame`] when [`has_simd_blas3`] is `true`.
+#[inline]
+pub(crate) fn gemmt_simd_with_frame<const LOWER: bool>(
+    beta: f64,
+    c: MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    par: Par,
+    frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if x86_avx2::has_avx2_fma() {
+        return x86_avx2::gemmt_avx2_with_frame::<LOWER>(beta, c, alpha, a, b, par, frame);
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if aarch64_neon::has_neon() {
+        return aarch64_neon::gemmt_neon_with_frame::<LOWER>(beta, c, alpha, a, b, par, frame);
+    }
+    let _ = (beta, c, alpha, a, b, par, frame);
+    Ok(())
 }
 
 /// Dispatch hook for general matrix-matrix multiplication using a pre-scoped [`WorkspaceFrame`].
