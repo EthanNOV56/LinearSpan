@@ -21,16 +21,42 @@
   mixed C/F layout triples), FMA error-free transformations (`compensated_dot`
   `2.95×` faster), and streaming `mat_add_into` / `mat_axpy_in_place`
   (`1.50×–2.82×` faster).
-- Added blocked triangular-output `gemmt` (`gemmt_lower[_frame]`,
-  `gemmt_upper[_frame]`; `1.52×–1.62×` faster than full GEMM) and AVX2
-  symmetric-lower compensated EFT residual kernels (`compensated_symv_lower`),
-  plus finite input validation in `ger_into` / `symv_into`.
+- Added native 5-loop BLIS triangular-output `gemmt` macro-kernels across
+  AVX2 (`8×6` + `4×6` half-tile), NEON (`8×4`), and pure-safe `4×4` scalar
+  (`gemmt_lower[_frame]`, `gemmt_upper[_frame]`; `1.60×–1.74×` faster than
+  full GEMM, `0`-ULP transpose-triangle duality, strict opposite-triangle
+  `NaN` isolation), plus AVX2 symmetric-lower compensated EFT residual kernels
+  (`compensated_symv_lower`), finite input validation in `ger_into` /
+  `symv_into`, and an `aarch64` NEON `1×1×K` single-chain FMA rounding fix.
 - Added an `aarch64` CI verification job and a 10-test `simd_parity` matrix
   covering tail lengths `0..=65`, unaligned/strided views, extreme scales,
   and special IEEE-754 values (#28).
 
 ### Dense solvers (`linearspan-dense`)
 
+- Added reusable factored $r \times r$ Cholesky Woodbury solver
+  `LowRankWoodbury` (`factor_low_rank_plus_diag[_with_par]`,
+  `factor_general[_with_par]`, zero-alloc `solve_in_place` / `solve_mat_into`,
+  exact Matrix Determinant Lemma `log_det`, dual-regime capacitance + split
+  compact-WY QR stabilization up to $\kappa(D) \le 10^8$; `236×–623×` faster
+  than dense Cholesky, #35).
+- Added reusable weighted orthogonal complement projector `IndicatorSubspace`
+  and `WeightedOrthogonalProjector` (`build`, zero-alloc `project_in_place` /
+  `project_mat_into`, single-pass 106-bit block-indicator projection +
+  two-pass weighted MGS with collinearity drop tolerance and extreme-scale
+  fallback; `7.2×–15.9×` faster than expanded dense QR, #36).
+- Added blocked lower-triangle LAPACK `dsygst` congruence and zero-equilibration
+  two-matrix fast path for `GenSymEig` (eliminating glibc `brk` trim faults
+  via strict-upper $U_B$ staging; `1.17×–1.26×` faster vs `faer`, clearing
+  `GenSymEig 128/256` against SciPy and flipping both to wins vs Eigen).
+- Scaled 4T `SymEig` via lock-free 64-row Stage-1 SBR strips + native
+  `gemmt_lower`, $O(n^2)$ 2-row boundary Cuppen D&C for values-only spectra
+  (`1.61×–2.09×` faster at `4T`, flipping `N=512..2048` to `1.21×–1.36×` vs
+  `faer` values-only), and L2-aware 1-stage `SymEig` dispatch (`SymEig 256 4T`
+  flipped from `1.89×` to `0.99×` vs NumPy).
+- Optimized `ColPivQr` orthogonal actions (`apply_q_left`, `apply_q_transpose_left`,
+  `q_cols`) with single-block compact-WY caching and L1-blocked direct narrow-RHS
+  updates (`1.85×` speedup on `2048×32×8`, flipping `0.60× -> 1.07×` vs `faer`).
 - Added 2-stage Successive Band Reduction (SBR) core and public values-only
   fast paths (`SymEig::eigenvalues[_with_par,_into]`,
   `ThinSvd::singular_values[_with_par,_into]`; `1.39×–3.11×` faster than
@@ -54,9 +80,11 @@
 
 ### Sparse solvers (`linearspan-sparse`)
 
-- Added relaxed supernodal BLAS-3 sparse Cholesky factorization
-  (`1.41×–1.45×` faster on 3D Poisson `16^3` flipping to `1.15×` vs `faer`;
-  `2.53×` speedup on 3D Poisson `24^3`, #26).
+- Added relaxed supernodal BLAS-3 sparse Cholesky factorization with zero-copy
+  in-place `L_21` assembly, `SUPER_NB = 48` / `CONTRIB_STRIP_NB = 72` panel
+  blocking, and compressed subface runs (`1.25×–1.26×` faster than `faer` on
+  3D Poisson `16^3` full/numeric, and `37.87 ms` = `1.01×` vs `faer` on 3D
+  Poisson `24^3`, #26).
 - Added 3-phase `SparseCholesky` (`analyze` / `refactor_into` / `solve`),
   blocked multi-RHS `solve_mat` (`2.8×–3.1×` faster on `K=16`), and
   Takahashi selected inverse (`SelInv`, #29).
@@ -65,14 +93,15 @@
 
 ### Verification, benchmarks & tooling
 
-- Enforced 100% live oracle and benchmark coverage across all `333` public
+- Enforced 100% live oracle and benchmark coverage across all `347` public
   numerical APIs via `[api_coverage]` in `tools/check_policy.py` (`0` gaps).
 - Added OSS-clean runtime provenance headers, snapshot archiving
   (`tools/provenance.py`), cross-commit `--diff` scoring
   (`tools/compare_benchmarks.py`), expanded SciPy/Analytic oracles
-  (`80/80` + `25/25`), and the `--bench-wave3-tsv` benchmark suite.
+  (`91/91` + `25/25`), and the `--bench-wave3-tsv` / `--bench-wave4-tsv`
+  benchmark suites.
 
-See [Post-0.1.4 Wave 3 formal release refresh](docs/developer/verification/benchmarks.md#post-014-wave-3-92bdfbf-formal-release-refresh--snapshot)
+See [Post-0.1.4 Wave 4 formal release refresh](docs/developer/verification/benchmarks.md#post-014-wave-4-928a7ff-formal-release-refresh--snapshot)
 for verified measurements and archived snapshots.
 
 ## 0.1.4 — 2026-12-20

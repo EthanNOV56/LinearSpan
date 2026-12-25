@@ -77,16 +77,20 @@ For the non-required follow-up workloads only the timing requirement is
 deferred. Missing data or any LinearSpan validation failure blocks release.
 An invalid pair has no speed ratio. Limit claims to measured inputs.
 
-On the post-0.1.4 formal release refresh at `92bdfbf` (see the
-[Wave 3 snapshot](verification/benchmarks.md#post-014-wave-3-92bdfbf-formal-release-refresh--snapshot)),
-`--release-0-1 --all-rivals` passed (`105/105` required ecosystem pairs met
-the 1.5× limit: `89` strict wins, `16` within 1.5×, `0` over, `0` invalid;
-`283/314` strict wins across all 8 rival stacks, `75/98` all-rivals workload
-wins, `0` LinearSpan validation failures, `1` baseline-only failure in
-`nalgebra 0.34.2 ThinSvd 1024x1024` seed `345195328`). The 5-run small suite
-passed on both P-core (`20/20` wins) and E-core (`19/20` wins, `1` within
-1.5×), live API coverage reached `333/333` (`0` gaps), and `just publish-check`
-passed for all five publishable crates.
+On the post-0.1.4 formal release refresh at `928a7ff` (see the
+[Wave 4 snapshot](verification/benchmarks.md#post-014-wave-4-928a7ff-formal-release-refresh--snapshot)),
+`--release-0-1 --all-rivals` passed with **zero overruns across all 314
+pairs**: `105/105` required ecosystem pairs met the 1.5× limit (`93` strict
+wins, `12` within 1.5×, `0` over, `0` invalid) and `208/209` valid follow-up
+pairs met the 1.5× limit (`196` strict wins, `12` within 1.5×, `0` over, `1`
+baseline-only failure in `nalgebra 0.34.2 ThinSvd 1024x1024` seed
+`345195328`), totaling `289/314` strict wins across all 8 rival stacks,
+`78/98` all-rivals workload wins, and `0` LinearSpan validation failures. The
+5-run small suite passed on both P-core (`20/20` wins) and E-core (`19/20`
+wins, `1` within 1.5×), live API coverage reached `347/347` (`0` gaps),
+SciPy/Analytic oracles passed `91/91` and `25/25`, Miri passed across
+`x86_64`, AVX2+FMA, and cross-arch `aarch64` NEON (`21831848`), and
+`just publish-check` passed for all five publishable crates.
 
 The following are longer-term performance targets.
 

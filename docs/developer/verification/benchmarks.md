@@ -1158,6 +1158,88 @@ small runs, and `taskset -c 8` for E-core small runs):
   MSRV `1.88`. `x86_64` AVX-512 microkernels remain deferred pending a future
   workspace MSRV `1.89+` bump (AVX-512 intrinsics stabilized in Rust 1.89).
 
+## Post-0.1.4 Wave 4 (`928a7ff`) Formal Release Refresh & Snapshot
+
+Archived OSS-clean quiet-machine formal release snapshot:
+[summary.md](snapshots/2026-12-25_928a7ff1b6cd_x86_64/summary.md)
+([metadata.json](snapshots/2026-12-25_928a7ff1b6cd_x86_64/metadata.json),
+[v014.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/v014.tsv),
+[coverage.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/coverage.tsv),
+[sweeps.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/sweeps.tsv),
+[wave3.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/wave3.tsv),
+[wave4.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/wave4.tsv),
+[bench.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/bench.tsv),
+[ecosystem.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/ecosystem.tsv),
+[scipy_ecosystem.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/scipy_ecosystem.tsv),
+[ndarray_linalg_ecosystem.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/ndarray_linalg_ecosystem.tsv),
+[eigen_ecosystem.tsv](snapshots/2026-12-25_928a7ff1b6cd_x86_64/eigen_ecosystem.tsv)).
+
+Measured on the quiet `Intel(R) Core(TM) Ultra 9 285H` host (`x86_64`,
+AVX2+FMA, `Linux 7.0.0-56-generic`, `RAYON_NUM_THREADS=4`,
+`OPENBLAS_NUM_THREADS=1`, pinned via `taskset -c 0-3` for `v014`/`coverage`/
+`wave3`/`wave4`/main/4T rival runs, `taskset -c 2` for `sweeps`/1T rival/
+P-core small runs, and `taskset -c 8` for E-core small runs):
+
+- **Verification, Miri, oracles & packaging:**
+  - `just ci`, `just lint-no-simd`, `cargo test --workspace --all-features`,
+    `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps`,
+    and `just publish-check` (all 5 publishable crates) ALL PASS.
+  - `tools/check_policy.py` PASS `7/7`: **`347/347`** live oracle coverage,
+    **`347/347`** benchmark coverage, `0` tracked gaps, `9` audited `unsafe`
+    files, `190` `.rs` files, max prod LOC `1522 <= 1550`, hygiene clean.
+  - Miri strict-provenance (verified on `21831848`; zero L0/L1 changes since):
+    `just miri` (`94` core + `zero_alloc_arena` + `137` blas), `just miri-avx2`
+    (`137/137` blas), and cross-arch `aarch64-unknown-linux-gnu` Miri
+    (`gemm_rounds_at_the_same_depth_with_packed_and_direct_inputs` + `simd::`
+    `7/7` + `blas3::gemmt::` `3/3`) ALL PASS.
+  - `--oracles` ALL PASS (NIST StRD `6/6`, `faer 0.23.2` `13/13`, API
+    coverage `14/14`, AMD `0.2.2` `4/4`); `--scipy` ALL PASS (NumPy/SciPy
+    **`91/91`**, Analytic **`25/25`**).
+- **Formal 0.1.0 release checks (`runs=3` ecosystem & main, `runs=5` small):**
+  - `--release-0-1 --all-rivals` (`314` pairs across `98` workloads and 4
+    suites): **PASS (`exit_code=0`)** — `105` required pairs: **`93` wins,
+    `12` within 1.5×, `0` over, `0` invalid**; `209` follow-up pairs:
+    **`196` wins, `12` within 1.5×, `0` over, `1` baseline invalid**
+    (`nalgebra 0.34.2 ThinSvd 1024x1024`, seed `345195328`). All three former
+    `>1.5×` follow-up gaps from Wave 3 are cleared (`SymEig 256 4T` vs `numpy`
+    `1.891× -> 0.994×` **WIN**; `GenSymEig 128` vs `scipy-eigh-gen`
+    `1.512× -> 1.003×` and vs `eigen` `1.355× -> 0.892×` **WIN**;
+    `GenSymEig 256` vs `scipy-eigh-gen` `1.674× -> 1.001×` and vs `eigen`
+    `1.051× -> 0.632×` **WIN**). Zero LinearSpan validation failures;
+    **`78/98`** all-rivals workload wins.
+  - Small suite (`runs=5`, `20` required pairs vs `faer 0.23.2`): P-core
+    (`CPU 2`) **`20/20` strict wins** (PASS); E-core (`CPU 8`) **`19/20`
+    strict wins, `1` within 1.5×** (PASS).
+  - Main suite (`runs=3`, `177` paired workloads): **`157/177` strict wins**,
+    `11` within 1.5×, `9` over (all in asymmetric Regime 5 baselines), `0`
+    invalid (Regimes 1–4: **`120/125`** strict wins, `5` within 1.5×, `0` over).
+
+| Rival stack | Version | Strict wins (`runs=3`) | Within 1.5× | Over 1.5× | Baseline invalid |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `faer` | `0.23.2` | `64 / 71` | `7` | `0` | `0` |
+| `ndarray` | `0.17.2` | `16 / 17` | `1` | `0` | `0` |
+| `nalgebra` | `0.34.2` | `46 / 48` | `1` | `0` | `1` |
+| `numpy` | `2.5.5` + OpenBLAS `0.3.34` | `64 / 70` | `6` | `0` | `0` |
+| SciPy drivers | `1.18.1` + OpenBLAS `0.3.31.dev` | `45 / 51` | `6` | `0` | `0` |
+| `ndarray-linalg` | `0.18.1` + OpenBLAS `0.3.32` | `21 / 21` | `0` | `0` | `0` |
+| `eigen` | `3.4.0` + OpenMP | `33 / 35` | `2` | `0` | `0` |
+| `cholmod` | `5.3.4` + Eigen `3.4.0` | `0 / 1` | `1` | `0` | `0` |
+| **Total** | **8 stacks** | **`289 / 314`** | **`24`** | **`0`** | **`1`** |
+
+- **Wave 3 (`92bdfbf`) -> Wave 4 (`928a7ff`) `--diff` & `wave4.tsv` highlights:**
+
+| Workload | Suite / Baseline | Wave 3 / Baseline | Wave 4 (`928a7ff`) | Gain / Ratio |
+| --- | --- | ---: | ---: | ---: |
+| `SymEig vals-only N=512 / 1024 / 2048 (4T)` | `wave3` / `faer` vals | `13.3 / 59.1 / 354.6 ms` | `8.03 / 36.8 / 170.0 ms` | **`1.61–2.09×`** (`1.21–1.36×` vs `faer` vals) |
+| `ColPivQr apply_qt_left 2048x32x8` | `v014` / `faer 0.23.2` | `85.92 us` | `46.39 us` | **`1.85×`** (`0.60× -> 1.07×` vs `faer`) |
+| `GenSymEig N=128 / 256` | `v014` / `faer 0.23.2` | `1.035 / 5.189 ms` | `885.2 us / 4.129 ms` | **`1.17–1.26×`** (`1.45× / 1.38×` vs `faer`) |
+| `gemmt_upper N=256` | `wave3` / `faer_tri` | `333.2 us` | `259.1 us` | **`1.29×`** (`0.71× -> 0.93×`; `1.74×` vs full `N=512`) |
+| `3D Poisson 16^3 [3/6 factor / 3b/6 numeric]` | `sweeps` / `faer 0.23.2` | `4.89 / 3.27 ms` | `4.49 / 2.75 ms` | **`1.09× / 1.19×`** (`1.25× / 1.26×` vs `faer`) |
+| `3D Poisson 24^3 (N=13824) SparseChol+solve` | `wave3` / `faer 0.23.2` | `41.68 ms` | `37.87 ms` | **`1.10×`** (`0.90× -> 1.01×` vs `faer`) |
+| `LowRankWoodbury factor+solve N=2000/5000` | `wave4` / dense `faer` LLT | `45.6 / 723.0 ms` | `193.6 us / 1.16 ms` | **`235.6× / 623.3×`** vs dense LLT |
+| `LowRankWoodbury factor(D+UMU') / 16x solve` | `wave4` / direct `faer` | `378 / 173 us` (`N=2000`) | `179 / 145 us` | **`2.11× / 1.20×`** (`1.38× / 1.49×` at `N=5000`) |
+| `WOrthProj build+project m=2000 / 5000` | `wave4` / dense `[E,X]` QR | `1.88 / 13.18 ms` | `260.7 / 831.0 us` | **`7.20× / 15.86×`** vs dense `[E,X]` QR |
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity
