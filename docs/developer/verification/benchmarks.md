@@ -1011,6 +1011,66 @@ post-Wave-1 (`7602988a8813`) via `tools/compare_benchmarks.py --diff`:
   and `RealSchur 64x64` `531 us` (**`1.19×`** vs `scipy-schur`; `256x256`
   `20.84 ms` = `0.82×` vs `scipy-schur`).
 
+## Post-0.1.4 Wave 2 (`75e5e4b`) Snapshot
+
+Archived OSS-clean quiet-machine snapshot:
+[summary.md](snapshots/2026-12-25_75e5e4bcbe85_x86_64/summary.md)
+([metadata.json](snapshots/2026-12-25_75e5e4bcbe85_x86_64/metadata.json),
+[v014.tsv](snapshots/2026-12-25_75e5e4bcbe85_x86_64/v014.tsv),
+[coverage.tsv](snapshots/2026-12-25_75e5e4bcbe85_x86_64/coverage.tsv),
+[sweeps.tsv](snapshots/2026-12-25_75e5e4bcbe85_x86_64/sweeps.tsv),
+[bench.tsv](snapshots/2026-12-25_75e5e4bcbe85_x86_64/bench.tsv),
+[scipy_ecosystem.tsv](snapshots/2026-12-25_75e5e4bcbe85_x86_64/scipy_ecosystem.tsv)).
+
+Measured on the same `Intel(R) Core(TM) Ultra 9 285H` host (`x86_64`, AVX2+FMA,
+`RAYON_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=1`, pinned via `taskset -c 0-3`
+and `taskset -c 2`; kernel `Linux 7.0.0-56-generic`), diffed directly against
+the Wave 1 snapshot (`7602988a8813` -> `75e5e4bcbe85`) via
+`tools/compare_benchmarks.py --diff`:
+
+- **Oracles, Miri & coverage:** `tools/check_policy.py` PASS `7/7` (`320/320`
+  live oracle and `320/320` benchmark coverage, `0` tracked gaps, `6` audited
+  `unsafe` files, max prod LOC `1522 <= 1550`); `just ci`, `just lint-no-simd`,
+  `just miri` (`94` core + `129` blas), and `just miri-avx2` (`129/129` blas)
+  ALL PASS; `--oracles` ALL PASS (NIST StRD `6/6`, `faer 0.23.2` `13/13`, API
+  coverage `13/13`, AMD `0.2.2` `4/4`); `--scipy` ALL PASS (NumPy/SciPy
+  **`72/72`**, Analytic `24/24`).
+- **Aggregate `--diff` (`7602988a8813` -> `75e5e4bcbe85`):**
+  - `v014.tsv`: `46` matched, `24` faster, `22` unchanged, **`0` regressions**,
+    `6` added (TSQR / `tpqrt` / `ColPivQr` WY), geomean **`1.9315×`**.
+  - `scipy_ecosystem.tsv`: `51` matched, `15` faster, `34` unchanged, `2`
+    single-run 4T median variances (both still beat SciPy), geomean
+    **`1.5866×`**. Diagnostic scoreboard rose from **`39/51`** to **`48/51`
+    wins** (`0` validation failures).
+  - `sweeps.tsv`: `65` matched, `23` faster, `36` unchanged, `6` variances
+    (all `6` remain wins vs `faer` at `1.13×–1.91×`), geomean **`1.0351×`**.
+
+| Workload | Baseline | Wave 1 (`7602988`) | Wave 2 (`75e5e4b`) | Speedup | Ratio (`base/ls`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `Symmetric Toeplitz n=100/300/1000` | `scipy-toeplitz` | `55.0 / 420.7 / 4289 us` | `2.99 / 14.87 / 151.8 us` | **`18.4–28.3×`** | `0.19–0.31×` -> **`5.46–5.60×`** |
+| `Durbin Toeplitz n=100/300/1000` | `scipy-toeplitz-durbin` | `48.3 / 360.2 / 3710 us` | `2.00 / 9.02 / 72.0 us` | **`24.1–51.6×`** | `0.22–0.34×` -> **`8.17–11.47×`** |
+| `Grid 100x100 spmv_csr` | `scipy-spmv` | `22.55 us` | `16.47 us` | **`1.37×`** | `0.83×` -> **`1.14×`** |
+| `Grid 50x50 / 100x100 spmm_csr K=16` | `scipy-spmm` | `41.8 / 175.8 us` | `16.0 / 77.4 us` | **`2.27–2.61×`** | `0.80–0.89×` -> **`1.82–2.34×`** |
+| `Grid 50x50 Jacobi-CG` | `scipy-cg` | `1.040 ms` | `816.6 us` | **`1.27×`** | `2.20×` -> **`2.80×`** |
+| `Grid 50x50 matrix-free CG (v014)` | `jacobi-pcg-proxy` | `2.170 ms` | `1.315 ms` | **`1.65×`** | `0.77×` -> **`1.28×`** |
+| `mat_add_into / mat_axpy N=256` | `faer 0.23.2` | `41.9 / 36.4 us` | `14.9 / 13.5 us` | **`2.70–2.82×`** | `0.52–0.55×` -> **`1.33–1.46×`** |
+| `mat_add_into / mat_axpy N=1024` | `faer 0.23.2` | `1.39 / 1.21 ms` | `924 / 679 us` | **`1.50–1.78×`** | `0.45–0.54×` -> **`0.72–0.77×`** |
+| `compensated_dot n=4099` | `faer` uncomp dot | `2.869 us` | `0.973 us` | **`2.95×`** | `0.12×` -> **`0.34×`** |
+| `GEMM N=12 / 31 / 33` | `faer 0.23.2` | `110 / 1396 / 1578 ns` | `82 / 996 / 1158 ns` | **`1.34–1.40×`** | `0.71–0.78×` -> **`0.94–1.00×`** |
+| `GEMM N=63 / 65` | `faer 0.23.2` | `8.13 / 9.20 us` | `7.53 / 8.46 us` | **`1.08–1.09×`** | `0.88–0.90×` -> **`0.94–0.96×`** |
+| `UnpivotedQr 100x500` | `faer 0.23.2` | `390.4 us` | `360.8 us` | **`1.08×`** | `0.95×` -> **`1.03×`** |
+
+- **TSQR, `*tpqrt`, `ColPivQr` WY & GEMM layouts (`bench.tsv`, `v014.tsv`, `sweeps.tsv`):**
+  `Unpivoted QR 50,000x20` reaches `4.317 ms` 1T (**`1.79×`** vs `faer`) and
+  **`1.957 ms` 4T** (`+2.21×` positive 4T scaling over 1T, **`6.65×`** vs `faer`,
+  `0`-ULP `1T == 2T == 4T`); `UnpivotedQr 100,000x32` reaches `16.33 ms` 1T
+  (`1.69×`) and `10.43 ms` (`6.20 ms` min) 4T (**`4.29×`** vs `faer`);
+  `merge_triangular_qr` `N=64/128` measures `34.1/167.6 us` (**`2.81×/2.20×`**
+  vs `faer`); `update_triangular_qr_panel 512x64` measures `184.7 us`
+  (**`1.99×`** vs `faer`); `ColPivQr apply_qt_left 2048x32x8` measures
+  `79.0 us`; GEMM `N=64` wins `4/8` C/F triples and `N=256` wins **`8/8`** C/F
+  triples (`1.01×–1.26×`) vs `faer`.
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity
