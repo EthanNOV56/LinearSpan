@@ -11,39 +11,301 @@
 //! All `*_into` entry points perform strictly `0` heap allocations when called with a
 //! pre-allocated [`Workspace`] sized via [`symmetric_toeplitz_workspace_bytes`] or
 //! [`durbin_toeplitz_workspace_bytes`], equilibrate inputs by exact powers of two across the full
-//! finite `f64` range, evaluate reflection numerators with compensated inner products, and leave
-//! caller output buffers unmodified on any error.
+//! finite `f64` range, maintain forward and tail-aligned reversed reflection vectors in place for
+//! unit-stride vectorized FMA updates, certify inner-product conditioning with automatic fallback
+//! to compensated `Dot2` and exact multi-limb accumulation, and leave caller output buffers
+//! unmodified on any error.
 
 use linearspan_blas::blas1::with_fma;
-use linearspan_blas::compensated_dot;
 use linearspan_core::exact::scaled_triple_sum;
 use linearspan_core::{Col, Error, Result, Workspace, validate_finite_slice_named};
 
 use crate::{ilog2_floor_pos, scale_by_pow2_exp};
 
-/// Evaluate a compensated inner product on already-validated finite slices, allowing exact
-/// mathematical sums smaller than $2^{-1075}$ to round cleanly to `0.0` while still failing
-/// closed with [`Error::NumericalInstability`] on genuine overflow beyond `f64::MAX`.
-#[inline]
-fn dot_allow_underflow_to_zero(a: &[f64], b: &[f64]) -> Result<f64> {
-    match compensated_dot(a, b) {
-        Ok(val) => Ok(val),
-        Err(Error::NumericalInstability { detail }) => {
-            let (mant, exp) = scaled_triple_sum(a.iter().zip(b).map(|(&x, &y)| [x, y, 1.0]))?;
-            let rounded = scale_by_pow2_exp(mant, exp);
-            if rounded.is_finite() {
-                Ok(rounded)
-            } else {
-                Err(Error::NumericalInstability { detail })
-            }
+/// Minimum positive product bound for uncompensated FMA inner products (`2^-900`), keeping every
+/// intermediate product well above the subnormal grid (`2^-1022`).
+const SAFE_DOT_MIN: f64 = f64::from_bits((1023 - 900) << 52);
+
+/// Maximum product/sum bound for uncompensated FMA inner products (`2^900`), leaving `> 120`
+/// binades of headroom below `f64::MAX`.
+const SAFE_DOT_MAX: f64 = f64::from_bits((1023 + 900) << 52);
+
+/// Maximum certified amplification `(steps * dot_bound) / (e_prev - |alpha_m|)` on the fast
+/// 16-way Durbin inner product (`2^12 = 4096`, bounding single-step reflection and Schur-complement
+/// relative error below `4096 * 2^-53 = 2^-41 ≈ 4.5e-13`).
+const DURBIN_FAST_COND_LIMIT: f64 = 4096.0;
+
+/// Maximum certified amplification `(steps * dot_bound * (1 + ||x||_1)) / (e_m * u_scale)` on the
+/// fast 16-way Levinson inner product (`2^16 = 65536`, bounding single-step solution relative
+/// perturbation below `65536 * 2^-53 = 2^-37 ≈ 7.3e-12`).
+const LEVINSON_FAST_COND_LIMIT: f64 = 65536.0;
+
+/// Maximum nonzero RHS exponent span (in binades) for uncompensated Levinson inner products; wider
+/// multi-scale right-hand sides always use compensated/exact evaluation to preserve small
+/// components across cancelling large components.
+const WIDE_RHS_MAX_BINADES: i32 = 48;
+
+/// Multiplicative upward rounding pad (`1 + 4 * EPSILON`) keeping scalar recurrences strictly
+/// above true IEEE-754 vector norms.
+const BOUND_ROUND_PAD: f64 = 1.0 + 4.0 * f64::EPSILON;
+
+#[inline(always)]
+fn dot2_neg_step(s: &mut f64, c: &mut f64, m: &mut f64, x: f64, y: f64) {
+    let nx = -x;
+    let p = nx * y;
+    let ep = nx.mul_add(y, -p);
+    let t = *s + p;
+    let v = t - *s;
+    let es = (*s - (t - v)) + (p - v);
+    *s = t;
+    *c += ep + es;
+    *m += p.abs();
+}
+
+#[inline(always)]
+fn merge_dot2(left: (f64, f64), right: (f64, f64)) -> (f64, f64) {
+    let s = left.0 + right.0;
+    let v = s - left.0;
+    let e = (left.0 - (s - v)) + (right.0 - v);
+    (s, (left.1 + right.1) + e)
+}
+
+#[inline(always)]
+fn dot2_target_minus_4way(target: f64, a: &[f64], b: &[f64]) -> (f64, f64) {
+    let mut s = [0.0_f64; 4];
+    let mut c = [0.0_f64; 4];
+    let mut m = [0.0_f64; 4];
+
+    let (chunks_a, rem_a) = a.as_chunks::<4>();
+    let (chunks_b, rem_b) = b.as_chunks::<4>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
+        for k in 0..4 {
+            dot2_neg_step(&mut s[k], &mut c[k], &mut m[k], ca[k], cb[k]);
         }
-        Err(e) => Err(e),
     }
+    for (k, (&x, &y)) in rem_a.iter().zip(rem_b).enumerate() {
+        dot2_neg_step(&mut s[k], &mut c[k], &mut m[k], x, y);
+    }
+
+    let l01 = merge_dot2((s[0], c[0]), (s[1], c[1]));
+    let l23 = merge_dot2((s[2], c[2]), (s[3], c[3]));
+    let dot_pair = merge_dot2(l01, l23);
+    let (sum, comp) = merge_dot2((target, 0.0), dot_pair);
+    let mag = ((m[0] + m[1]) + (m[2] + m[3])) + target.abs();
+    (sum + comp, mag)
+}
+
+/// Evaluate `target - sum_i a[i] * b[i]` on equal-length finite slices via four-lane compensated
+/// `Dot2` arithmetic with exact [`scaled_triple_sum`] fallback on extreme cancellation or scale,
+/// allowing sums smaller than $2^{-1075}$ to round cleanly to `0.0` while failing closed with
+/// [`Error::NumericalInstability`] on genuine overflow beyond `f64::MAX`.
+#[cold]
+#[inline(never)]
+fn compensated_target_minus_dot(target: f64, a: &[f64], b: &[f64]) -> Result<f64> {
+    const MIN: f64 = f64::from_bits((1023 - 900) << 52);
+    const MAX: f64 = f64::from_bits((1023 + 960) << 52);
+    const COND_SCALE: f64 = f64::from_bits((1023 + 44) << 52);
+
+    let (total, mag) = with_fma(
+        #[inline(always)]
+        || dot2_target_minus_4way(target, a, b),
+    );
+    let abs_total = total.abs();
+    let steps = ((a.len() + 1) / 4 + 4) as f64;
+    if (MIN..=MAX).contains(&abs_total)
+        && steps < 67_108_864.0
+        && (steps * steps) * mag <= COND_SCALE * abs_total
+    {
+        return Ok(total);
+    }
+    if total == 0.0
+        && mag == 0.0
+        && target == 0.0
+        && a.iter().zip(b).all(|(&x, &y)| x == 0.0 || y == 0.0)
+    {
+        return Ok(0.0);
+    }
+
+    let terms = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| [-x, y, 1.0])
+        .chain(core::iter::once([target, 1.0, 1.0]));
+    let (mant, exp) = scaled_triple_sum(terms)?;
+    let rounded = scale_by_pow2_exp(mant, exp);
+    if rounded.is_finite() {
+        Ok(rounded)
+    } else {
+        Err(Error::NumericalInstability {
+            detail: "Toeplitz compensated inner product overflowed finite f64".to_owned(),
+        })
+    }
+}
+
+#[inline(always)]
+fn fma4(a: [f64; 4], b: [f64; 4], c: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].mul_add(b[0], c[0]),
+        a[1].mul_add(b[1], c[1]),
+        a[2].mul_add(b[2], c[2]),
+        a[3].mul_add(b[3], c[3]),
+    ]
+}
+
+#[inline(always)]
+fn scale_fma4(alpha: f64, x: [f64; 4], y: [f64; 4]) -> [f64; 4] {
+    [
+        alpha.mul_add(x[0], y[0]),
+        alpha.mul_add(x[1], y[1]),
+        alpha.mul_add(x[2], y[2]),
+        alpha.mul_add(x[3], y[3]),
+    ]
+}
+
+/// Fixed-order 16-lane (4×4-wide) FMA inner product on equal-length slices.
+///
+/// Inlined inside an outer [`with_fma`] scope so all four `[f64; 4]` accumulators stay in 256-bit
+/// SIMD registers while preserving `0`-ULP parity with scalar `f64::mul_add` builds.
+#[inline(always)]
+fn dot_16way(a: &[f64], b: &[f64]) -> f64 {
+    let mut s0 = [0.0_f64; 4];
+    let mut s1 = [0.0_f64; 4];
+    let mut s2 = [0.0_f64; 4];
+    let mut s3 = [0.0_f64; 4];
+
+    let (qa, ra) = a.as_chunks::<16>();
+    let (qb, rb) = b.as_chunks::<16>();
+    for (ca, cb) in qa.iter().zip(qb) {
+        let (la, _) = ca.as_chunks::<4>();
+        let (lb, _) = cb.as_chunks::<4>();
+        s0 = fma4(la[0], lb[0], s0);
+        s1 = fma4(la[1], lb[1], s1);
+        s2 = fma4(la[2], lb[2], s2);
+        s3 = fma4(la[3], lb[3], s3);
+    }
+    let (va, ta) = ra.as_chunks::<4>();
+    let (vb, tb) = rb.as_chunks::<4>();
+    for (&ca, &cb) in va.iter().zip(vb) {
+        s0 = fma4(ca, cb, s0);
+    }
+    let mut rem = 0.0_f64;
+    for (&x, &y) in ta.iter().zip(tb) {
+        rem = x.mul_add(y, rem);
+    }
+
+    let p01 = [s0[0] + s1[0], s0[1] + s1[1], s0[2] + s1[2], s0[3] + s1[3]];
+    let p23 = [s2[0] + s3[0], s2[1] + s3[1], s2[2] + s3[2], s2[3] + s3[3]];
+    let p = [
+        p01[0] + p23[0],
+        p01[1] + p23[1],
+        p01[2] + p23[2],
+        p01[3] + p23[3],
+    ];
+    ((p[0] + p[1]) + (p[2] + p[3])) + rem
+}
+
+/// Simultaneous contiguous forward Durbin reflection update on `x[0..m-1]` and its bitwise
+/// reversed mirror `x_rev[0..m-1]`.
+///
+/// Loads full `[f64; 4]` chunks by value before writing back so LLVM emits 256-bit `vmovupd` +
+/// `vfmadd*pd` pairs without conservative cross-slice aliasing barriers across `Workspace` splits.
+#[inline(always)]
+fn durbin_update(neg_km: f64, x: &mut [f64], x_rev: &mut [f64]) {
+    let (qx, rx) = x.as_chunks_mut::<8>();
+    let (qr, rr) = x_rev.as_chunks_mut::<8>();
+    for (cx, cr) in qx.iter_mut().zip(qr.iter_mut()) {
+        let (lx, _) = cx.as_chunks_mut::<4>();
+        let (lr, _) = cr.as_chunks_mut::<4>();
+        let vx0 = lx[0];
+        let vx1 = lx[1];
+        let vr0 = lr[0];
+        let vr1 = lr[1];
+        lx[0] = scale_fma4(neg_km, vr0, vx0);
+        lx[1] = scale_fma4(neg_km, vr1, vx1);
+        lr[0] = scale_fma4(neg_km, vx0, vr0);
+        lr[1] = scale_fma4(neg_km, vx1, vr1);
+    }
+    let (vx, tx) = rx.as_chunks_mut::<4>();
+    let (vr, tr) = rr.as_chunks_mut::<4>();
+    for (cx, cr) in vx.iter_mut().zip(vr.iter_mut()) {
+        let x0 = *cx;
+        let r0 = *cr;
+        *cx = scale_fma4(neg_km, r0, x0);
+        *cr = scale_fma4(neg_km, x0, r0);
+    }
+    for (xv, rv) in tx.iter_mut().zip(tr.iter_mut()) {
+        let xj = *xv;
+        let xr = *rv;
+        *xv = neg_km.mul_add(xr, xj);
+        *rv = neg_km.mul_add(xj, xr);
+    }
+}
+
+/// Contiguous forward Levinson update `u_rev[j] <- (-mu_m) * x[j] + u_rev[j]` updating the
+/// tail-aligned reversed solution vector in place against the forward Durbin vector `x`.
+///
+/// Stages all `[f64; 4]` chunk loads before writes so SLP vectorization packs all four 256-bit
+/// `vfmadd*pd` lanes per 16-element strip cleanly.
+#[inline(always)]
+fn levinson_update(neg_mu: f64, x: &[f64], u_rev: &mut [f64]) {
+    let (qx, rx) = x.as_chunks::<16>();
+    let (qu, ru) = u_rev.as_chunks_mut::<16>();
+    for (cx, cu) in qx.iter().zip(qu.iter_mut()) {
+        let (lx, _) = cx.as_chunks::<4>();
+        let (lu, _) = cu.as_chunks_mut::<4>();
+        let x0 = lx[0];
+        let x1 = lx[1];
+        let x2 = lx[2];
+        let x3 = lx[3];
+        let u0 = lu[0];
+        let u1 = lu[1];
+        let u2 = lu[2];
+        let u3 = lu[3];
+        lu[0] = scale_fma4(neg_mu, x0, u0);
+        lu[1] = scale_fma4(neg_mu, x1, u1);
+        lu[2] = scale_fma4(neg_mu, x2, u2);
+        lu[3] = scale_fma4(neg_mu, x3, u3);
+    }
+    let (vx, tx) = rx.as_chunks::<4>();
+    let (vu, tu) = ru.as_chunks_mut::<4>();
+    for (&cx, cu) in vx.iter().zip(vu.iter_mut()) {
+        let u0 = *cu;
+        *cu = scale_fma4(neg_mu, cx, u0);
+    }
+    for (&xv, uv) in tx.iter().zip(tu.iter_mut()) {
+        *uv = neg_mu.mul_add(xv, *uv);
+    }
+}
+
+/// Certified upward-padded `(||s||_1, ||s||_inf)` refresh scan used lazily when scalar triangle
+/// bounds accumulate slack across many non-zero reflections.
+#[inline(always)]
+fn slice_l1_and_max(s: &[f64]) -> (f64, f64) {
+    let mut l = [0.0_f64; 4];
+    let mut m = [0.0_f64; 4];
+    let (chunks, rem) = s.as_chunks::<4>();
+    for c in chunks {
+        for k in 0..4 {
+            let a = c[k].abs();
+            l[k] += a;
+            m[k] = m[k].max(a);
+        }
+    }
+    for (k, &v) in rem.iter().enumerate() {
+        let a = v.abs();
+        l[k] += a;
+        m[k] = m[k].max(a);
+    }
+    let raw_l1 = (l[0] + l[1]) + (l[2] + l[3]);
+    let pad = 1.0 + ((s.len() / 4 + 4) as f64) * f64::EPSILON;
+    let max_abs = m[0].max(m[1]).max(m[2]).max(m[3]);
+    (raw_l1 * pad, max_abs)
 }
 
 /// Compute a non-positive finite diagnostic Schur complement value in the caller's original units
 /// when step `m` fails positive definiteness (`|alpha_m| >= e_prev`).
 #[cold]
+#[inline(never)]
 fn failed_schur_pivot(e_prev: f64, alpha_m: f64, inv_shift: i32) -> f64 {
     if !alpha_m.is_finite() {
         return -f64::MAX;
@@ -63,95 +325,172 @@ fn failed_schur_pivot(e_prev: f64, alpha_m: f64, inv_shift: i32) -> f64 {
     }
 }
 
-/// Execute step `m` (`1 <= m <= p`) of Durbin's recursion on power-of-two equilibrated inputs:
-/// scales `r_orig[m]` into `r_scaled[m]`, computes reflection scalar $k_m = \alpha_m / e_{m-1}$
-/// and updated Schur complement $e_m = e_{m-1} (1 - k_m^2)$, certifies $|k_m| < 1$ and $e_m > 0$,
-/// and updates `x[0..m]` in place to $T_m^{-1} [r_1, \dots, r_m]^\top$.
-fn durbin_step(
-    m: usize,
-    r_orig: &[f64],
+/// Running Schur complement and certified norm bounds for Durbin's recursion.
+struct DurbinState {
+    e: f64,
     r_shift: i32,
-    e_prev: f64,
-    r_scaled: &mut [f64],
-    x: &mut [f64],
-    dot_work: &mut [f64],
-) -> Result<(f64, f64)> {
-    let rm_scaled = scale_by_pow2_exp(r_orig[m], r_shift);
-    if !rm_scaled.is_finite() {
-        // Since `r_orig[0]` scaled into `[1.0, 2.0)`, `rm_scaled` can overflow only when
-        // `|r_orig[m]| >> r_orig[0]`, so the 2x2 principal submatrix `[[r_0, r_m], [r_m, r_0]]`
-        // is strictly indefinite.
-        return Err(Error::NotPositiveDefinite {
-            pivot_index: m,
-            pivot_value: -f64::MAX,
-        });
-    }
-    r_scaled[m] = rm_scaled;
+    r_abs_max: f64,
+    r_l1: f64,
+    x_l1_ub: f64,
+    x_max_ub: f64,
+    x_slack: f64,
+}
 
-    let alpha_m = if m == 1 {
-        rm_scaled
-    } else {
-        for (dst, &xj) in dot_work[..m - 1].iter_mut().zip(x[..m - 1].iter().rev()) {
-            *dst = -xj;
+impl DurbinState {
+    #[inline(always)]
+    const fn new(r0_scaled: f64, r_shift: i32) -> Self {
+        Self {
+            e: r0_scaled,
+            r_shift,
+            r_abs_max: 0.0,
+            r_l1: 0.0,
+            x_l1_ub: 0.0,
+            x_max_ub: 0.0,
+            x_slack: 1.0,
         }
-        dot_work[m - 1] = 1.0;
-        dot_allow_underflow_to_zero(&dot_work[..m], &r_scaled[1..=m])?
-    };
-
-    if alpha_m.abs() >= e_prev {
-        return Err(Error::NotPositiveDefinite {
-            pivot_index: m,
-            pivot_value: failed_schur_pivot(e_prev, alpha_m, -r_shift),
-        });
     }
 
-    let k_m = alpha_m / e_prev;
-    let one_minus_k2 = if k_m.abs() >= 0.5 {
-        // Exact Sterbenz subtraction on the cancelling factor (`1 - k_m` or `1 + k_m`).
-        (1.0 - k_m) * (1.0 + k_m)
-    } else {
-        with_fma(
-            #[inline(always)]
-            || (-k_m).mul_add(k_m, 1.0),
-        )
-    };
-    let e_next = e_prev * one_minus_k2;
-    if k_m.abs() >= 1.0 || one_minus_k2 <= 0.0 || e_next <= 0.0 || !e_next.is_finite() {
-        return Err(Error::NotPositiveDefinite {
-            pivot_index: m,
-            pivot_value: failed_schur_pivot(e_prev, alpha_m, -r_shift),
-        });
-    }
-
-    if m == 1 {
-        x[0] = k_m;
-    } else {
-        with_fma(
-            #[inline(always)]
-            || {
-                let half = (m - 1) / 2;
-                for j in 0..half {
-                    let rev = m - 2 - j;
-                    let xj = x[j];
-                    let xrev = x[rev];
-                    x[j] = (-k_m).mul_add(xrev, xj);
-                    x[rev] = (-k_m).mul_add(xj, xrev);
-                }
-                if (m - 1) % 2 == 1 {
-                    let xm = x[half];
-                    x[half] = (-k_m).mul_add(xm, xm);
-                }
-                x[m - 1] = k_m;
-            },
-        );
-        if x[..m].iter().any(|v| !v.is_finite()) {
-            return Err(Error::NumericalInstability {
-                detail: format!("Durbin recursion overflowed finite f64 at step {m}"),
+    /// Execute step `m` (`1 <= m <= p`) of Durbin's recursion on power-of-two equilibrated inputs:
+    /// scales `rm_orig` into `r_scaled[m]`, evaluates $\alpha_m$ via certified 16-way FMA with
+    /// automatic compensated/exact fallback, certifies $|k_m| < 1$ and $e_m > 0$, and updates
+    /// forward `x_work[0..m]` and tail-aligned reversed `x_rev_work[p_cap - m..p_cap]` in place.
+    #[inline(always)]
+    fn step(
+        &mut self,
+        m: usize,
+        rm_orig: f64,
+        r_scaled: &mut [f64],
+        x_work: &mut [f64],
+        x_rev_work: &mut [f64],
+    ) -> Result<f64> {
+        let rm_scaled = scale_by_pow2_exp(rm_orig, self.r_shift);
+        if !rm_scaled.is_finite() {
+            // Since `r_orig[0]` scaled into `[1.0, 2.0)`, `rm_scaled` can overflow only when
+            // `|r_orig[m]| >> r_orig[0]`, so the 2x2 principal submatrix `[[r_0, r_m], [r_m, r_0]]`
+            // is strictly indefinite.
+            return Err(Error::NotPositiveDefinite {
+                pivot_index: m,
+                pivot_value: -f64::MAX,
             });
         }
-    }
+        r_scaled[m] = rm_scaled;
 
-    Ok((k_m, e_next))
+        let p_cap = x_rev_work.len();
+        let alpha_m = if m == 1 || self.x_max_ub == 0.0 || self.r_abs_max == 0.0 {
+            rm_scaled
+        } else {
+            let len = m - 1;
+            let x_rev_slice = &x_rev_work[p_cap - len..p_cap];
+            let r_slice = &r_scaled[1..m];
+            let steps = ((len / 16) + 5) as f64;
+            let mut dot_bound = (self.x_l1_ub * self.r_abs_max).min(self.x_max_ub * self.r_l1);
+            if (!dot_bound.is_finite() || steps * dot_bound > DURBIN_FAST_COND_LIMIT * self.e)
+                && self.x_slack > 4.0
+            {
+                let (true_l1, true_max) = slice_l1_and_max(x_rev_slice);
+                self.x_l1_ub = true_l1;
+                self.x_max_ub = true_max;
+                self.x_slack = 1.0;
+                dot_bound = (self.x_l1_ub * self.r_abs_max).min(self.x_max_ub * self.r_l1);
+            }
+            if !dot_bound.is_finite()
+                || dot_bound < SAFE_DOT_MIN
+                || dot_bound > SAFE_DOT_MAX
+                || rm_scaled.abs() > SAFE_DOT_MAX
+                || steps * dot_bound > DURBIN_FAST_COND_LIMIT * self.e
+            {
+                compensated_target_minus_dot(rm_scaled, x_rev_slice, r_slice)?
+            } else {
+                let s_fast = dot_16way(x_rev_slice, r_slice);
+                let alpha_fast = rm_scaled - s_fast;
+                let gap = self.e - alpha_fast.abs();
+                if alpha_fast.is_finite()
+                    && gap > 0.0
+                    && steps * dot_bound <= DURBIN_FAST_COND_LIMIT * gap
+                {
+                    alpha_fast
+                } else if self.x_slack > 4.0 {
+                    let (true_l1, true_max) = slice_l1_and_max(x_rev_slice);
+                    self.x_l1_ub = true_l1;
+                    self.x_max_ub = true_max;
+                    self.x_slack = 1.0;
+                    let tight_bound =
+                        (self.x_l1_ub * self.r_abs_max).min(self.x_max_ub * self.r_l1);
+                    if alpha_fast.is_finite()
+                        && gap > 0.0
+                        && (SAFE_DOT_MIN..=SAFE_DOT_MAX).contains(&tight_bound)
+                        && steps * tight_bound <= DURBIN_FAST_COND_LIMIT * gap
+                    {
+                        alpha_fast
+                    } else {
+                        compensated_target_minus_dot(rm_scaled, x_rev_slice, r_slice)?
+                    }
+                } else {
+                    compensated_target_minus_dot(rm_scaled, x_rev_slice, r_slice)?
+                }
+            }
+        };
+
+        if alpha_m.abs() >= self.e {
+            return Err(Error::NotPositiveDefinite {
+                pivot_index: m,
+                pivot_value: failed_schur_pivot(self.e, alpha_m, -self.r_shift),
+            });
+        }
+
+        let k_m = alpha_m / self.e;
+        let km_abs = k_m.abs();
+        let one_minus_k2 = if km_abs >= 0.5 {
+            // Exact Sterbenz subtraction on the cancelling factor (`1 - k_m` or `1 + k_m`).
+            (1.0 - k_m) * (1.0 + k_m)
+        } else {
+            (-k_m).mul_add(k_m, 1.0)
+        };
+        let e_next = self.e * one_minus_k2;
+        if km_abs >= 1.0 || one_minus_k2 <= 0.0 || e_next <= 0.0 || !e_next.is_finite() {
+            return Err(Error::NotPositiveDefinite {
+                pivot_index: m,
+                pivot_value: failed_schur_pivot(self.e, alpha_m, -self.r_shift),
+            });
+        }
+        self.e = e_next;
+
+        let rm_abs = rm_scaled.abs();
+        self.r_abs_max = self.r_abs_max.max(rm_abs);
+        self.r_l1 = (self.r_l1 + rm_abs) * BOUND_ROUND_PAD;
+
+        if m == 1 {
+            x_work[0] = k_m;
+            x_rev_work[p_cap - 1] = k_m;
+            self.x_l1_ub = km_abs;
+            self.x_max_ub = km_abs;
+            self.x_slack = 1.0;
+        } else {
+            let len = m - 1;
+            if k_m != 0.0 {
+                durbin_update(
+                    -k_m,
+                    &mut x_work[..len],
+                    &mut x_rev_work[p_cap - len..p_cap],
+                );
+            }
+            x_work[len] = k_m;
+            x_rev_work[p_cap - m] = k_m;
+            if k_m != 0.0 {
+                let factor = 1.0 + km_abs;
+                self.x_l1_ub = factor.mul_add(self.x_l1_ub, km_abs) * BOUND_ROUND_PAD;
+                self.x_max_ub = ((factor * self.x_max_ub) * BOUND_ROUND_PAD).max(km_abs);
+                self.x_slack *= factor;
+                if !self.x_max_ub.is_finite() && x_work[..m].iter().any(|v| !v.is_finite()) {
+                    return Err(Error::NumericalInstability {
+                        detail: format!("Durbin recursion overflowed finite f64 at step {m}"),
+                    });
+                }
+            }
+        }
+
+        Ok(k_m)
+    }
 }
 
 /// Exact 64-byte aligned [`Workspace`] byte budget required by
@@ -282,16 +621,30 @@ pub fn durbin_toeplitz_into(
     let (r_scaled, frame) = frame.try_alloc::<f64>(p + 1)?;
     let (x_work, frame) = frame.try_alloc::<f64>(p)?;
     let (k_work, frame) = frame.try_alloc::<f64>(p)?;
-    let (dot_work, _) = frame.try_alloc::<f64>(p)?;
+    let (x_rev_work, _) = frame.try_alloc::<f64>(p)?;
 
     let r0_scaled = scale_by_pow2_exp(r0, r_shift);
     r_scaled[0] = r0_scaled;
-    let mut e = r0_scaled;
+    let record_reflections = out_reflections.is_some();
 
-    for m in 1..=p {
-        let (k_m, e_next) = durbin_step(m, first_col, r_shift, e, r_scaled, x_work, dot_work)?;
-        k_work[m - 1] = k_m;
-        e = e_next;
+    let e = with_fma(
+        #[inline(always)]
+        || -> Result<f64> {
+            let mut durbin = DurbinState::new(r0_scaled, r_shift);
+            for m in 1..=p {
+                let k_m = durbin.step(m, first_col[m], r_scaled, x_work, x_rev_work)?;
+                if record_reflections {
+                    k_work[m - 1] = k_m;
+                }
+            }
+            Ok(durbin.e)
+        },
+    )?;
+
+    if x_work.iter().any(|v| !v.is_finite()) {
+        return Err(Error::NumericalInstability {
+            detail: "durbin_toeplitz_into solution overflowed finite f64".to_owned(),
+        });
     }
 
     let had_nonzero_rhs = first_col[1..].iter().any(|&v| v != 0.0);
@@ -418,13 +771,13 @@ pub fn solve_symmetric_toeplitz_into(
     let frame = ws.try_scope(needed)?;
     let (r_scaled, frame) = frame.try_alloc::<f64>(n + 1)?;
     let (b_scaled, frame) = frame.try_alloc::<f64>(n)?;
-    let (u_work, frame) = frame.try_alloc::<f64>(n)?;
+    let (u_rev_work, frame) = frame.try_alloc::<f64>(n)?;
     let (x_work, frame) = frame.try_alloc::<f64>(n - 1)?;
-    let (dot_work, _) = frame.try_alloc::<f64>(n)?;
+    let (x_rev_full, _) = frame.try_alloc::<f64>(n)?;
+    let x_rev_work = &mut x_rev_full[..n - 1];
 
     let r0_scaled = scale_by_pow2_exp(r0, r_shift);
     r_scaled[0] = r0_scaled;
-    r_scaled[n] = 0.0;
     let mut rhs_lost_bits = false;
     if has_nonzero_rhs {
         for (dst, &bi) in b_scaled.iter_mut().zip(rhs.iter()) {
@@ -434,55 +787,128 @@ pub fn solve_symmetric_toeplitz_into(
             }
             *dst = scaled;
         }
-        if !rhs_lost_bits {
-            u_work[0] = b_scaled[0] / r0_scaled;
-        }
     }
     let active_rhs = has_nonzero_rhs && !rhs_lost_bits;
+    let wide_rhs = has_nonzero_rhs
+        && i64::from(b_max_exp) - i64::from(b_min_exp) > i64::from(WIDE_RHS_MAX_BINADES);
 
-    let mut e = r0_scaled;
-    for m in 1..n {
-        let (_, e_next) = durbin_step(m, first_col, r_shift, e, r_scaled, x_work, dot_work)?;
-        e = e_next;
-
-        if active_rhs {
-            for (dst, &uj) in dot_work[..m].iter_mut().zip(u_work[..m].iter().rev()) {
-                *dst = -uj;
-            }
-            dot_work[m] = 1.0;
-
-            let saved = r_scaled[m + 1];
-            r_scaled[m + 1] = b_scaled[m];
-            let beta_res = dot_allow_underflow_to_zero(&dot_work[..=m], &r_scaled[1..=m + 1]);
-            r_scaled[m + 1] = saved;
-            let beta_m = beta_res?;
-
-            let mu_m = beta_m / e;
-            if !mu_m.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "solve_symmetric_toeplitz_into Levinson step {m} overflowed finite f64"
-                    ),
-                });
-            }
-            with_fma(
-                #[inline(always)]
-                || {
-                    for (uj, &x_rev) in u_work[..m].iter_mut().zip(x_work[..m].iter().rev()) {
-                        *uj = (-mu_m).mul_add(x_rev, *uj);
-                    }
-                    u_work[m] = mu_m;
-                },
-            );
-            if u_work[..=m].iter().any(|v| !v.is_finite()) {
-                return Err(Error::NumericalInstability {
-                    detail: format!(
-                        "solve_symmetric_toeplitz_into intermediate solution overflowed at step {m}"
-                    ),
-                });
-            }
+    let mut u_l1_ub = 0.0_f64;
+    let mut u_max_ub = 0.0_f64;
+    if active_rhs {
+        let u0 = b_scaled[0] / r0_scaled;
+        if !u0.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: "solve_symmetric_toeplitz_into initial quotient overflowed finite f64"
+                    .to_owned(),
+            });
         }
+        u_rev_work[n - 1] = u0;
+        let u0_abs = u0.abs();
+        u_l1_ub = u0_abs;
+        u_max_ub = u0_abs;
     }
+
+    with_fma(
+        #[inline(always)]
+        || -> Result<()> {
+            let mut durbin = DurbinState::new(r0_scaled, r_shift);
+            let mut u_steps_since_tighten = 0_usize;
+            for m in 1..n {
+                let _ = durbin.step(m, first_col[m], r_scaled, x_work, x_rev_work)?;
+
+                if active_rhs {
+                    let bm = b_scaled[m];
+                    let u_rev_slice = &u_rev_work[n - m..n];
+                    let r_slice = &r_scaled[1..=m];
+                    let beta_m = if u_max_ub == 0.0 || durbin.r_abs_max == 0.0 {
+                        bm
+                    } else if wide_rhs {
+                        compensated_target_minus_dot(bm, u_rev_slice, r_slice)?
+                    } else {
+                        let steps = ((m / 16) + 5) as f64;
+                        let x_amp = 1.0 + durbin.x_l1_ub;
+                        let mut dot_bound =
+                            (u_l1_ub * durbin.r_abs_max).min(u_max_ub * durbin.r_l1);
+                        let mut amp_bound = steps * dot_bound * x_amp;
+                        if !amp_bound.is_finite() && u_steps_since_tighten >= 8 {
+                            let (true_l1, true_max) = slice_l1_and_max(u_rev_slice);
+                            u_l1_ub = true_l1;
+                            u_max_ub = true_max;
+                            u_steps_since_tighten = 0;
+                            dot_bound = (u_l1_ub * durbin.r_abs_max).min(u_max_ub * durbin.r_l1);
+                            amp_bound = steps * dot_bound * x_amp;
+                        }
+                        if !amp_bound.is_finite()
+                            || dot_bound < SAFE_DOT_MIN
+                            || dot_bound > SAFE_DOT_MAX
+                            || bm.abs() > SAFE_DOT_MAX
+                        {
+                            compensated_target_minus_dot(bm, u_rev_slice, r_slice)?
+                        } else {
+                            let s_fast = dot_16way(u_rev_slice, r_slice);
+                            let beta_fast = bm - s_fast;
+                            let e_u_scale = (durbin.e * u_max_ub).max(beta_fast.abs());
+                            if beta_fast.is_finite()
+                                && amp_bound <= LEVINSON_FAST_COND_LIMIT * e_u_scale
+                            {
+                                beta_fast
+                            } else if u_steps_since_tighten >= 8 {
+                                let (true_l1, true_max) = slice_l1_and_max(u_rev_slice);
+                                u_l1_ub = true_l1;
+                                u_max_ub = true_max;
+                                u_steps_since_tighten = 0;
+                                let tight_dot =
+                                    (u_l1_ub * durbin.r_abs_max).min(u_max_ub * durbin.r_l1);
+                                let tight_amp = steps * tight_dot * x_amp;
+                                let tight_scale = (durbin.e * u_max_ub).max(beta_fast.abs());
+                                if beta_fast.is_finite()
+                                    && (SAFE_DOT_MIN..=SAFE_DOT_MAX).contains(&tight_dot)
+                                    && tight_amp <= LEVINSON_FAST_COND_LIMIT * tight_scale
+                                {
+                                    beta_fast
+                                } else {
+                                    compensated_target_minus_dot(bm, u_rev_slice, r_slice)?
+                                }
+                            } else {
+                                compensated_target_minus_dot(bm, u_rev_slice, r_slice)?
+                            }
+                        }
+                    };
+
+                    let mu_m = beta_m / durbin.e;
+                    if !mu_m.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: format!(
+                                "solve_symmetric_toeplitz_into Levinson step {m} overflowed finite f64"
+                            ),
+                        });
+                    }
+                    if mu_m != 0.0 {
+                        levinson_update(-mu_m, &x_work[..m], &mut u_rev_work[n - m..n]);
+                    }
+                    u_rev_work[n - 1 - m] = mu_m;
+                    let mu_abs = mu_m.abs();
+                    if mu_abs != 0.0 {
+                        u_l1_ub =
+                            (mu_abs.mul_add(durbin.x_l1_ub, u_l1_ub) + mu_abs) * BOUND_ROUND_PAD;
+                        u_max_ub = (mu_abs.mul_add(durbin.x_max_ub, u_max_ub) * BOUND_ROUND_PAD)
+                            .max(mu_abs);
+                        u_steps_since_tighten += 1;
+                        if !u_max_ub.is_finite()
+                            && u_rev_work[n - 1 - m..n].iter().any(|v| !v.is_finite())
+                        {
+                            return Err(Error::NumericalInstability {
+                                detail: format!(
+                                    "solve_symmetric_toeplitz_into intermediate solution overflowed at step {m}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     if !has_nonzero_rhs {
         out.fill(0.0);
@@ -498,8 +924,9 @@ pub fn solve_symmetric_toeplitz_into(
     let restore_shift = r_shift - b_shift;
     let nontrivial_matrix = r0_scaled != 1.0 || first_col[1..].iter().any(|&v| v != 0.0);
     let mut any_nonzero = false;
-    for slot in u_work.iter_mut() {
-        let u_val = *slot;
+    // Restore and un-reverse `u_rev_work` into dead scratch `b_scaled` first so `out` stays
+    // completely unmodified if any entry overflows or loses subnormal precision.
+    for (dst, &u_val) in b_scaled.iter_mut().zip(u_rev_work.iter().rev()) {
         if b_entered_subnormal
             && nontrivial_matrix
             && restore_shift > 0
@@ -519,7 +946,7 @@ pub fn solve_symmetric_toeplitz_into(
             });
         }
         any_nonzero |= restored != 0.0;
-        *slot = restored;
+        *dst = restored;
     }
     if !any_nonzero {
         return Err(Error::NumericalInstability {
@@ -528,7 +955,7 @@ pub fn solve_symmetric_toeplitz_into(
         });
     }
 
-    out.copy_from_slice(u_work);
+    out.copy_from_slice(b_scaled);
     Ok(())
 }
 
@@ -1035,5 +1462,318 @@ mod tests {
             durbin_toeplitz_workspace_bytes(usize::MAX),
             Err(Error::AllocationFailed { .. })
         ));
+    }
+
+    #[test]
+    fn odd_and_simd_boundary_orders_match_dense_cholesky_with_zero_workspace_growth() {
+        let modes: [(f64, f64, f64); 5] = [
+            (0.38, 0.84, 0.41),
+            (0.24, 0.73, 1.19),
+            (0.18, 0.89, 2.07),
+            (0.12, 0.58, 2.69),
+            (0.08, 0.00, 0.00),
+        ];
+        for &n in &[1_usize, 2, 3, 7, 15, 17, 31, 33, 63, 65, 100, 300] {
+            let r_ext: Vec<f64> = (0..=n)
+                .map(|k| {
+                    modes
+                        .iter()
+                        .map(|&(w, rho, theta)| w * rho.powi(k as i32) * ((k as f64) * theta).cos())
+                        .sum()
+                })
+                .collect();
+            let r_n = &r_ext[..n];
+            let rhs: Vec<f64> = (0..n)
+                .map(|i| (((i + 1) * 11) as f64 * 0.37).sin() + 0.45 * ((i as f64) * 0.83).cos())
+                .collect();
+
+            let t_mat = build_toeplitz_mat(r_n);
+            let chol = Cholesky::factor(t_mat.as_ref()).unwrap();
+            let cond = if n <= 65 {
+                ThinSvd::factor_thin(t_mat.as_ref())
+                    .unwrap()
+                    .condition_number()
+            } else {
+                // Spectral density is bounded below by the white-noise mode weight 0.08 and above
+                // by sum_i w_i (1 + rho_i) / (1 - rho_i) < 16 => kappa_2(T_n) < 200 for all n.
+                200.0
+            };
+            let ref_sol = chol.solve(Col::from_slice(&rhs).as_ref()).unwrap();
+
+            let mut ws =
+                Workspace::with_capacity_bytes(symmetric_toeplitz_workspace_bytes(n).unwrap())
+                    .unwrap();
+            let cap = ws.capacity_bytes();
+            let mut got_sol = vec![-1.0_f64; n];
+            for _ in 0..3 {
+                solve_symmetric_toeplitz_into(r_n, &rhs, &mut got_sol, &mut ws).unwrap();
+                assert_eq!(ws.capacity_bytes(), cap, "solve workspace grew at n={n}");
+            }
+            let owned_sol = solve_symmetric_toeplitz(r_n, &rhs).unwrap();
+            assert_eq!(bits_vec(&got_sol), bits_vec(owned_sol.as_slice()));
+
+            let diff: Vec<f64> = (0..n).map(|i| got_sol[i] - ref_sol[i]).collect();
+            let rel_err = l2_norm(&diff) / l2_norm(ref_sol.as_slice());
+            assert!(
+                rel_err <= 1e-12 * cond,
+                "solve n={n}: rel_err={rel_err:.3e}, cond={cond:.3e}"
+            );
+
+            // Direct backward residual ||T x - b||_2 / ||b||_2.
+            let resid: Vec<f64> = (0..n)
+                .map(|i| {
+                    let mut acc = -rhs[i];
+                    for j in 0..n {
+                        acc += r_n[i.abs_diff(j)] * got_sol[j];
+                    }
+                    acc
+                })
+                .collect();
+            let rel_resid = l2_norm(&resid) / l2_norm(&rhs);
+            assert!(
+                rel_resid <= 1e-12 * cond,
+                "residual n={n}: rel_resid={rel_resid:.3e}, cond={cond:.3e}"
+            );
+
+            let mut d_ws =
+                Workspace::with_capacity_bytes(durbin_toeplitz_workspace_bytes(n).unwrap())
+                    .unwrap();
+            let d_cap = d_ws.capacity_bytes();
+            let mut d_sol = vec![-1.0_f64; n];
+            let mut d_refl = vec![-1.0_f64; n];
+            let schur =
+                durbin_toeplitz_into(&r_ext, &mut d_sol, Some(&mut d_refl), &mut d_ws).unwrap();
+            assert_eq!(
+                d_ws.capacity_bytes(),
+                d_cap,
+                "durbin workspace grew at n={n}"
+            );
+            let mut d_sol_none = vec![-2.0_f64; n];
+            let schur_none =
+                durbin_toeplitz_into(&r_ext, &mut d_sol_none, None, &mut d_ws).unwrap();
+            assert_eq!(d_ws.capacity_bytes(), d_cap);
+            assert_eq!(bits_vec(&d_sol), bits_vec(&d_sol_none));
+            assert_eq!(schur.to_bits(), schur_none.to_bits());
+            assert!(schur > 0.0 && schur.is_finite());
+            assert!(d_refl.iter().all(|&km| km.abs() < 1.0));
+
+            let ref_durbin = chol.solve(Col::from_slice(&r_ext[1..]).as_ref()).unwrap();
+            let d_diff: Vec<f64> = (0..n).map(|i| d_sol[i] - ref_durbin[i]).collect();
+            let d_rel = l2_norm(&d_diff) / l2_norm(ref_durbin.as_slice()).max(1e-30);
+            assert!(
+                d_rel <= 1e-12 * cond,
+                "durbin n={n}: d_rel={d_rel:.3e}, cond={cond:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn near_singular_high_cancellation_toeplitz_triggers_certified_fallback() {
+        // 1. Super-smooth Gaussian Toeplitz + 1e-9 ridge (`kappa ~ 1e9`), forcing ~9 digits of
+        // outer cancellation in `r_m - <x_rev, r>` across 16-lane SIMD boundaries (`n = 17, 24, 33`).
+        for &n in &[17_usize, 24, 33] {
+            let r_ext: Vec<f64> = (0..=n)
+                .map(|k| (-0.08 * (k as f64).powi(2)).exp() + if k == 0 { 1e-9 } else { 0.0 })
+                .collect();
+            let r_n = &r_ext[..n];
+            let t_mat = build_toeplitz_mat(r_n);
+            let cond = ThinSvd::factor_thin(t_mat.as_ref())
+                .unwrap()
+                .condition_number();
+            assert!(cond > 1e7, "expected high condition number, got {cond:.3e}");
+            let chol = Cholesky::factor(t_mat.as_ref()).unwrap();
+
+            // Planted multi-component solution so forward error is known independent of Cholesky.
+            let x_true: Vec<f64> = (0..n)
+                .map(|i| ((i * 7 + 3) as f64 * 0.53).cos() + 0.2 * (-1.0_f64).powi(i as i32))
+                .collect();
+            let rhs: Vec<f64> = (0..n)
+                .map(|i| (0..n).map(|j| r_n[i.abs_diff(j)] * x_true[j]).sum())
+                .collect();
+
+            let mut ws =
+                Workspace::with_capacity_bytes(symmetric_toeplitz_workspace_bytes(n).unwrap())
+                    .unwrap();
+            let cap = ws.capacity_bytes();
+            let mut got = vec![0.0_f64; n];
+            solve_symmetric_toeplitz_into(r_n, &rhs, &mut got, &mut ws).unwrap();
+            assert_eq!(ws.capacity_bytes(), cap);
+
+            let err_true: Vec<f64> = (0..n).map(|i| got[i] - x_true[i]).collect();
+            let rel_err = l2_norm(&err_true) / l2_norm(&x_true);
+            assert!(
+                rel_err <= 1e-12 * cond,
+                "Gaussian Toeplitz n={n}: rel_err={rel_err:.3e}, cond={cond:.3e}"
+            );
+
+            let mut d_ws =
+                Workspace::with_capacity_bytes(durbin_toeplitz_workspace_bytes(n).unwrap())
+                    .unwrap();
+            let d_cap = d_ws.capacity_bytes();
+            let mut d_sol = vec![0.0_f64; n];
+            let mut d_refl = vec![0.0_f64; n];
+            let schur =
+                durbin_toeplitz_into(&r_ext, &mut d_sol, Some(&mut d_refl), &mut d_ws).unwrap();
+            assert_eq!(d_ws.capacity_bytes(), d_cap);
+            assert!(schur > 0.0 && schur.is_finite());
+            assert!(d_refl.iter().all(|&km| km.abs() < 1.0));
+            let ref_durbin = chol.solve(Col::from_slice(&r_ext[1..]).as_ref()).unwrap();
+            let d_diff: Vec<f64> = (0..n).map(|i| d_sol[i] - ref_durbin[i]).collect();
+            let d_rel = l2_norm(&d_diff) / l2_norm(ref_durbin.as_slice());
+            assert!(
+                d_rel <= 1e-12 * cond,
+                "Gaussian Durbin n={n}: d_rel={d_rel:.3e}, cond={cond:.3e}"
+            );
+        }
+
+        // 2. Near-singular geometric correlation `r_k = (1 - 1e-8)^k` across odd sizes, verified
+        // against the exact closed-form tridiagonal inverse of an AR(1) covariance matrix.
+        let eps = 1e-8_f64;
+        let rho = 1.0 - eps;
+        let one_minus_rho2 = eps * (2.0 - eps);
+        for &n in &[3_usize, 15, 17, 33] {
+            let r_ext: Vec<f64> = (0..=n).map(|k| rho.powi(k as i32)).collect();
+            let rhs: Vec<f64> = (0..n).map(|i| ((i + 1) as f64 * 0.71).sin()).collect();
+            let cond = ThinSvd::factor_thin(build_toeplitz_mat(&r_ext[..n]).as_ref())
+                .unwrap()
+                .condition_number();
+
+            let x_exact: Vec<f64> = (0..n)
+                .map(|i| {
+                    let diag = if i == 0 || i == n - 1 {
+                        1.0
+                    } else {
+                        1.0 + rho * rho
+                    };
+                    let left = if i > 0 { -rho * rhs[i - 1] } else { 0.0 };
+                    let right = if i + 1 < n { -rho * rhs[i + 1] } else { 0.0 };
+                    (diag * rhs[i] + left + right) / one_minus_rho2
+                })
+                .collect();
+
+            let got = solve_symmetric_toeplitz(&r_ext[..n], &rhs).unwrap();
+            let diff: Vec<f64> = (0..n).map(|i| got[i] - x_exact[i]).collect();
+            let rel_err = l2_norm(&diff) / l2_norm(&x_exact);
+            assert!(
+                rel_err <= 1e-12 * cond,
+                "near-singular AR(1) n={n}: rel_err={rel_err:.3e}, cond={cond:.3e}"
+            );
+
+            let mut d_sol = vec![0.0_f64; n];
+            let mut d_refl = vec![0.0_f64; n];
+            let mut ws = Workspace::new();
+            let schur =
+                durbin_toeplitz_into(&r_ext, &mut d_sol, Some(&mut d_refl), &mut ws).unwrap();
+            assert!((d_refl[0] - rho).abs() <= 1e-14);
+            assert!((schur - one_minus_rho2).abs() <= 1e-12 * cond * one_minus_rho2);
+        }
+
+        // 3. Borderline SPD vs non-SPD boundary at step `m = 2` and `n = 17` (equicorrelated
+        // `(1 - delta) * 1*1^T + delta * I`).
+        let mut ws = Workspace::new();
+        let delta = 2.0_f64.powi(-36);
+        let n_eq = 17_usize;
+        let r_eq: Vec<f64> = (0..=n_eq)
+            .map(|k| if k == 0 { 1.0 } else { 1.0 - delta })
+            .collect();
+        let rhs_ones = vec![1.0_f64; n_eq];
+        let x_eq = solve_symmetric_toeplitz(&r_eq[..n_eq], &rhs_ones).unwrap();
+        let want_entry = 1.0 / (delta + (n_eq as f64) * (1.0 - delta));
+        for &xi in x_eq.as_slice() {
+            assert!((xi - want_entry).abs() <= 1e-11 * (1.0 / delta) * want_entry);
+        }
+
+        // Exact rank-1 singular `delta = 0` (`first_col = [1.0; 17]`) and exact `m = 2` boundary
+        // `[1.0, 0.75, 0.125]` (`1.0 - 2 * 0.75^2 = -0.125 -> r_2 = 0.125` gives `k_2 = -1.0`)
+        // fail closed with `NotPositiveDefinite` while leaving outputs untouched.
+        let mut guard = [19.0_f64; 3];
+        let guard_bits = bits_vec(&guard);
+        assert!(matches!(
+            solve_symmetric_toeplitz_into(&[1.0, 0.75, 0.125], &[1.0; 3], &mut guard, &mut ws),
+            Err(Error::NotPositiveDefinite { pivot_index: 2, .. })
+        ));
+        assert_eq!(bits_vec(&guard), guard_bits);
+        let barely_spd_r2 = 0.125 + 2.0_f64.powi(-44);
+        solve_symmetric_toeplitz_into(&[1.0, 0.75, barely_spd_r2], &[1.0; 3], &mut guard, &mut ws)
+            .unwrap();
+        assert!(guard.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn extreme_scales_1e_minus_300_and_1e300_across_vectorized_orders() {
+        for &n in &[17_usize, 33] {
+            let base_r: Vec<f64> = (0..=n)
+                .map(|k| 0.65_f64.powi(k as i32) * ((k as f64) * 0.5).cos())
+                .collect();
+            let base_b: Vec<f64> = (0..n)
+                .map(|i| (((i + 2) * 5) as f64 * 0.31).sin() - 0.4)
+                .collect();
+            let ref_x = solve_symmetric_toeplitz(&base_r[..n], &base_b).unwrap();
+
+            let mut d_ws =
+                Workspace::with_capacity_bytes(durbin_toeplitz_workspace_bytes(n).unwrap())
+                    .unwrap();
+            let d_cap = d_ws.capacity_bytes();
+            let mut ref_d_sol = vec![0.0_f64; n];
+            let mut ref_d_refl = vec![0.0_f64; n];
+            let ref_schur =
+                durbin_toeplitz_into(&base_r, &mut ref_d_sol, Some(&mut ref_d_refl), &mut d_ws)
+                    .unwrap();
+
+            let mut s_ws =
+                Workspace::with_capacity_bytes(symmetric_toeplitz_workspace_bytes(n).unwrap())
+                    .unwrap();
+            let s_cap = s_ws.capacity_bytes();
+
+            for &r_scale in &[1e-300_f64, 1.0, 1e300] {
+                let r_scaled: Vec<f64> = base_r.iter().map(|&v| v * r_scale).collect();
+                let mut d_sol = vec![0.0_f64; n];
+                let mut d_refl = vec![0.0_f64; n];
+                let schur =
+                    durbin_toeplitz_into(&r_scaled, &mut d_sol, Some(&mut d_refl), &mut d_ws)
+                        .unwrap();
+                assert_eq!(d_ws.capacity_bytes(), d_cap);
+                for i in 0..n {
+                    assert!((d_sol[i] - ref_d_sol[i]).abs() <= 1e-13);
+                    assert!((d_refl[i] - ref_d_refl[i]).abs() <= 1e-13);
+                }
+                let want_schur = ref_schur * r_scale;
+                assert!((schur - want_schur).abs() <= 1e-13 * want_schur);
+
+                for &b_scale in &[1e-300_f64, 1.0, 1e300] {
+                    let b_scaled: Vec<f64> = base_b.iter().map(|&v| v * b_scale).collect();
+                    let ratio = b_scale / r_scale;
+                    if !ratio.is_finite() || ratio == 0.0 {
+                        let mut sentinel = vec![-42.0_f64; n];
+                        let sentinel_bits = bits_vec(&sentinel);
+                        assert!(matches!(
+                            solve_symmetric_toeplitz_into(
+                                &r_scaled[..n],
+                                &b_scaled,
+                                &mut sentinel,
+                                &mut s_ws,
+                            ),
+                            Err(Error::NumericalInstability { .. })
+                        ));
+                        assert_eq!(bits_vec(&sentinel), sentinel_bits);
+                        assert_eq!(s_ws.capacity_bytes(), s_cap);
+                        continue;
+                    }
+                    let mut x = vec![0.0_f64; n];
+                    solve_symmetric_toeplitz_into(&r_scaled[..n], &b_scaled, &mut x, &mut s_ws)
+                        .unwrap();
+                    assert_eq!(s_ws.capacity_bytes(), s_cap);
+                    for i in 0..n {
+                        let want = ref_x[i] * ratio;
+                        assert!(
+                            (x[i] - want).abs() <= 1e-12 * want.abs().max(1e-305),
+                            "n={n}, r_scale={r_scale:e}, b_scale={b_scale:e}, i={i}: got {:e} vs {:e}",
+                            x[i],
+                            want
+                        );
+                    }
+                }
+            }
+        }
     }
 }
