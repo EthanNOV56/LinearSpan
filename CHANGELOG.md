@@ -1,5 +1,80 @@
 # Changelog
 
+## Unreleased
+
+### Core (`linearspan-core`)
+
+- Extended `WorkspaceScalar` coverage across `u8`, `u16`, `u64`, and `i32`
+  alongside `f64`, `f32`, `i64`, `usize`, and `u32` while preserving strict
+  provenance and 64-byte scratch alignment (#33).
+
+### BLAS (`linearspan-blas`)
+
+- Generalized BLIS `(MR, NR)` panel packing and added a complete `aarch64`
+  NEON L1/L2/L3 backend (verified under cross-arch Miri) alongside AVX2
+  BLAS-1 and `4×4` tile-transpose SIMD kernels under MSRV `1.88` (#24).
+  (`x86_64` AVX-512 microkernels remain deferred pending a future workspace
+  MSRV `1.89+` bump.)
+- Added recursive Level-3 `trsm` / `trmm` with register-tiled FMA microkernels
+  (`1.85×–8.74×` speedups across `N=128..512`, #30).
+- Added AVX2 GEMM small/remainder microkernels (`N=12, 31, 33, 63, 65` and
+  mixed C/F layout triples), FMA error-free transformations (`compensated_dot`
+  `2.95×` faster), and streaming `mat_add_into` / `mat_axpy_in_place`
+  (`1.50×–2.82×` faster).
+- Added blocked triangular-output `gemmt` (`gemmt_lower[_frame]`,
+  `gemmt_upper[_frame]`; `1.52×–1.62×` faster than full GEMM) and AVX2
+  symmetric-lower compensated EFT residual kernels (`compensated_symv_lower`),
+  plus finite input validation in `ger_into` / `symv_into`.
+- Added an `aarch64` CI verification job and a 10-test `simd_parity` matrix
+  covering tail lengths `0..=65`, unaligned/strided views, extreme scales,
+  and special IEEE-754 values (#28).
+
+### Dense solvers (`linearspan-dense`)
+
+- Added 2-stage Successive Band Reduction (SBR) core and public values-only
+  fast paths (`SymEig::eigenvalues[_with_par,_into]`,
+  `ThinSvd::singular_values[_with_par,_into]`; `1.39×–3.11×` faster than
+  `faer` values-only and `2.49×–4.80×` faster than full `ThinSvd` at 1T, #27).
+- Added deterministic look-ahead and cooperative panel DAG scheduling for
+  dense `Cholesky` and `LU` (`1.67×–2.04×` on `Cholesky` 4T and
+  `1.89×–4.68×` on `LU` 4T vs `faer 0.23.2` across `N=512..2048`, #25).
+- Wired `Cholesky::solve_refined_into` onto the AVX2 symmetric-lower EFT
+  residual kernel (`10.03×–12.61×` speedup at `N=128, 512`).
+- Added deterministic fixed-tree TSQR (`UnpivotedQr` `4T` `6.65×` vs `faer`
+  at `50,000×20`, `0`-ULP `1T == 2T == 4T`), blocked `*tpqrt` triangular QR
+  merge/panel updates (`merge_triangular_qr`, `update_triangular_qr_panel`),
+  and zero-allocation compact-WY `ColPivQr` orthogonal actions (#31).
+- Added blocked Hessenberg reduction, multishift Francis QR with aggressive
+  early deflation (`RealSchur` `10.36×–14.15×` speedup at `N=64, 256`), and
+  values-only real eigenvalue extraction (#32).
+- Improved deterministic 4T `SymEig` / row-major scaling and BLAS-3 D&C
+  `nearest_psd` (`2.38×` faster at `N=256`, #34), and vectorized
+  Levinson–Durbin symmetric Toeplitz solves with certified cancellation
+  fallback (`18×–52×` faster vs `scipy-toeplitz*`).
+
+### Sparse solvers (`linearspan-sparse`)
+
+- Added relaxed supernodal BLAS-3 sparse Cholesky factorization
+  (`1.41×–1.45×` faster on 3D Poisson `16^3` flipping to `1.15×` vs `faer`;
+  `2.53×` speedup on 3D Poisson `24^3`, #26).
+- Added 3-phase `SparseCholesky` (`analyze` / `refactor_into` / `solve`),
+  blocked multi-RHS `solve_mat` (`2.8×–3.1×` faster on `K=16`), and
+  Takahashi selected inverse (`SelInv`, #29).
+- Vectorized CSR `spmm_csr` (`W=16` register-striped, `2.27×–2.61×` faster),
+  fused `spmv_csr` finiteness checks, and vectorized Krylov PCG updates.
+
+### Verification, benchmarks & tooling
+
+- Enforced 100% live oracle and benchmark coverage across all `333` public
+  numerical APIs via `[api_coverage]` in `tools/check_policy.py` (`0` gaps).
+- Added OSS-clean runtime provenance headers, snapshot archiving
+  (`tools/provenance.py`), cross-commit `--diff` scoring
+  (`tools/compare_benchmarks.py`), expanded SciPy/Analytic oracles
+  (`80/80` + `25/25`), and the `--bench-wave3-tsv` benchmark suite.
+
+See [Post-0.1.4 Wave 3 formal release refresh](docs/developer/verification/benchmarks.md#post-014-wave-3-92bdfbf-formal-release-refresh--snapshot)
+for verified measurements and archived snapshots.
+
 ## 0.1.4 — 2026-12-20
 
 ### BLAS (`linearspan-blas`)

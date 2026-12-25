@@ -1071,6 +1071,93 @@ the Wave 1 snapshot (`7602988a8813` -> `75e5e4bcbe85`) via
   `79.0 us`; GEMM `N=64` wins `4/8` C/F triples and `N=256` wins **`8/8`** C/F
   triples (`1.01×–1.26×`) vs `faer`.
 
+## Post-0.1.4 Wave 3 (`92bdfbf`) Formal Release Refresh & Snapshot
+
+Archived OSS-clean quiet-machine formal release snapshot:
+[summary.md](snapshots/2026-12-25_92bdfbf94e8b_x86_64/summary.md)
+([metadata.json](snapshots/2026-12-25_92bdfbf94e8b_x86_64/metadata.json),
+[v014.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/v014.tsv),
+[coverage.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/coverage.tsv),
+[sweeps.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/sweeps.tsv),
+[wave3.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/wave3.tsv),
+[bench.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/bench.tsv),
+[ecosystem.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/ecosystem.tsv),
+[scipy_ecosystem.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/scipy_ecosystem.tsv),
+[ndarray_linalg_ecosystem.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/ndarray_linalg_ecosystem.tsv),
+[eigen_ecosystem.tsv](snapshots/2026-12-25_92bdfbf94e8b_x86_64/eigen_ecosystem.tsv)).
+
+Measured on the quiet `Intel(R) Core(TM) Ultra 9 285H` host (`x86_64`,
+AVX2+FMA, `Linux 7.0.0-56-generic`, `RAYON_NUM_THREADS=4`,
+`OPENBLAS_NUM_THREADS=1`, pinned via `taskset -c 0-3` for `v014`/`coverage`/
+`sweeps`/`wave3`/main/4T rival runs, `taskset -c 2` for 1T rival and P-core
+small runs, and `taskset -c 8` for E-core small runs):
+
+- **Verification, Miri, oracles & packaging:**
+  - `just ci`, `just lint-no-simd`, `cargo test --workspace --all-features`,
+    `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps`,
+    and `just publish-check` (all 5 publishable crates) ALL PASS.
+  - `tools/check_policy.py` PASS `7/7`: **`333/333`** live oracle coverage,
+    **`333/333`** benchmark coverage, `0` tracked gaps, `9` audited `unsafe`
+    files, `181` `.rs` files, max prod LOC `1522 <= 1550`, hygiene clean.
+  - `just miri` (`94` core + `136` blas), `just miri-avx2` (`136/136` blas),
+    and cross-arch `aarch64-unknown-linux-gnu` Miri on `linearspan-blas`
+    `simd::` (`7/7` NEON tests) ALL PASS.
+  - `--oracles` ALL PASS (NIST StRD `6/6`, `faer 0.23.2` `13/13`, API
+    coverage `13/13`, AMD `0.2.2` `4/4`); `--scipy` ALL PASS (NumPy/SciPy
+    **`80/80`**, Analytic **`25/25`**).
+- **Formal 0.1.0 release checks (`runs=3` ecosystem & main, `runs=5` small):**
+  - `--release-0-1 --all-rivals` (`314` pairs across `98` workloads and 4
+    suites): **PASS (`exit_code=0`)** — `105` required pairs: **`89` wins,
+    `16` within 1.5×, `0` over, `0` invalid**; `209` follow-up pairs:
+    **`194` wins, `11` within 1.5×, `3` over** (`SymEig 256 4T` vs `numpy`
+    `1.891×`, `GenSymEig 128` vs `scipy-eigh-gen` `1.512×`, `GenSymEig 256`
+    vs `scipy-eigh-gen` `1.674×`), **`1` baseline invalid** (`nalgebra 0.34.2
+    ThinSvd 1024x1024`, seed `345195328`). Zero LinearSpan validation failures.
+    All-rivals workload win report: **`75/98`** workloads faster in every run
+    against every scheduled baseline.
+  - Small suite (`runs=5`, `20` required pairs vs `faer 0.23.2`): P-core
+    (`CPU 2`) **`20/20` strict wins** (PASS); E-core (`CPU 8`) **`19/20`
+    strict wins, `1` within 1.5×** (`Cholesky in-place 128x128` `1.215×`; PASS).
+  - Main suite (`runs=3`, `177` paired workloads): **`157/177` strict wins**
+    (`faer` `150/170`, `amd+strict` `1/1`, `jacobi-pcg-proxy` `2/2`,
+    `penta-ldl-proxy` `4/4`, `0` validation failures; Regimes 1–4: **`121/125`**
+    strict wins).
+
+| Rival stack | Version | Strict wins (`runs=3`) | Tied / slower | Baseline invalid |
+| --- | --- | ---: | ---: | ---: |
+| `faer` | `0.23.2` | `62 / 71` | `9` | `0` |
+| `ndarray` | `0.17.2` | `16 / 17` | `1` | `0` |
+| `nalgebra` | `0.34.2` | `46 / 48` | `1` | `1` |
+| `numpy` | `2.5.5` + OpenBLAS `0.3.34` | `61 / 70` | `9` | `0` |
+| SciPy drivers | `1.18.1` + OpenBLAS `0.3.31.dev` | `46 / 51` | `5` | `0` |
+| `ndarray-linalg` | `0.18.1` + OpenBLAS `0.3.32` | `21 / 21` | `0` | `0` |
+| `eigen` | `3.4.0` + OpenMP | `31 / 35` | `4` | `0` |
+| `cholmod` | `5.3.4` + Eigen `3.4.0` | `0 / 1` | `1` | `0` |
+| **Total** | **8 stacks** | **`283 / 314`** | **`30`** | **`1`** |
+
+- **Wave 2 (`75e5e4b`) -> Wave 3 (`92bdfbf`) highlights & `wave3.tsv`:**
+
+| Workload | Suite / Baseline | Before / Baseline | Wave 3 (`92bdfbf`) | Gain / Ratio |
+| --- | --- | ---: | ---: | ---: |
+| `Cholesky solve_refined_into N=128` | `v014` (Wave 2 -> Wave 3) | `293.5 us` | `29.26 us` | **`10.03×`** speedup |
+| `Cholesky solve_refined_into N=512` | `v014` (Wave 2 -> Wave 3) | `4.322 ms` | `342.7 us` | **`12.61×`** speedup |
+| `3D Poisson 16^3 (N=4096) [3/6 factor]` | `sweeps` / `faer` | `6.899 ms` | `4.889 ms` | **`1.41×`** (`1.15×` vs `faer`) |
+| `3D Poisson 16^3 (N=4096) [3b/6 numeric]` | `sweeps` / `faer` | `4.740 ms` | `3.265 ms` | **`1.45×`** (`1.07×` vs `faer`) |
+| `3D Poisson 16^3 (N=4096) [5/6 solve(16)]` | `sweeps` / `faer` | `854.1 us` | `741.7 us` | **`1.15×`** (`1.50×` vs `faer`) |
+| `3D Poisson 24^3 (N=13824) SparseChol+solve` | `wave3` / `faer` `37.47 ms` | `105.4 ms` pre-SN | `41.68 ms` | **`2.53×`** (`0.90×` vs `faer`) |
+| `Cholesky N=512 / 1024 / 2048 (4T)` | `wave3` / `faer 0.23.2` | `0.69 / 3.61 / 34.0 ms` | `0.41 / 2.81 / 16.7 ms` | **`1.67× / 1.28× / 2.04×`** vs `faer` |
+| `LU N=512 / 1024 / 2048 (4T)` | `wave3` / `faer 0.23.2` | `2.87 / 13.1 / 63.2 ms` | `0.61 / 3.98 / 33.5 ms` | **`4.68× / 3.30× / 1.89×`** vs `faer` |
+| `ThinSvd vals-only 1T N=256..2048` | `wave3` / `faer` vals / full | `5.1..2032 ms` (vals) | `3.22..654.4 ms` | **`1.39–3.11×`** vals / **`2.49–4.80×`** full |
+| `ThinSvd vals-only 4T N=256..2048` | `wave3` / `faer` vals / full | `5.6..638.3 ms` (vals) | `3.41..543.7 ms` | **`1.13–1.65×`** vals / **`1.72–2.26×`** full |
+| `SymEig vals-only 1T N=1024 / 2048` | `wave3` / `faer` vals / full | `58.5 / 460.1 ms` (vals) | `56.6 / 348.7 ms` | **`1.03–1.32×`** vals / **`2.32–2.98×`** full |
+| `gemmt_lower_frame N=128 / 256 / 512` | `wave3` / `faer` full GEMM | `54.7 / 445 / 3643 us` | `35.6 / 294 / 2244 us` | **`1.54× / 1.52× / 1.62×`** vs full GEMM |
+
+- **SIMD portability & MSRV scope (`#24`):** Generalized BLIS `(MR, NR)`
+  packing, a complete `aarch64` NEON L1/L2/L3 backend (verified under
+  cross-arch Miri), and AVX2 BLAS-1 + `4×4` tile-transpose SIMD landed under
+  MSRV `1.88`. `x86_64` AVX-512 microkernels remain deferred pending a future
+  workspace MSRV `1.89+` bump (AVX-512 intrinsics stabilized in Rust 1.89).
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity

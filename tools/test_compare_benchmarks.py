@@ -90,7 +90,7 @@ class BenchTests(unittest.TestCase):
         rows = self.release_rows("full")
         paths = [self.write(rows, str(i), bench.SAMPLED_HEADER) for i in range(3)]
         self.assertEqual(bench.compare(paths, release_0_1=True), 0)
-        self.assertEqual(self.output.getvalue().count("WIN\trequired"), 171)
+        self.assertEqual(self.output.getvalue().count("WIN\trequired"), 177)
         self.assertEqual(self.output.getvalue().count("OBSERVATION"), 1)
         with self.assertRaisesRegex(ValueError, "default manifest"):
             self.compare(*paths, release_0_1=True)
@@ -240,9 +240,9 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(len(unpivoted), 10)
         for k in unpivoted:
             self.assertEqual(manifest[k], ("paired", "required"))
-        # Regime 5 covers all 46 extended v0.1.4 BLAS/dense/sparse pairs.
+        # Regime 5 covers all 52 extended v0.1.4+ BLAS/dense/sparse pairs.
         regime5 = [k for k in manifest if k[0] == "5"]
-        self.assertEqual(len(regime5), 46)
+        self.assertEqual(len(regime5), 52)
         for k in regime5:
             self.assertEqual(manifest[k], ("paired", "required"))
 

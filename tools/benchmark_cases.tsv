@@ -166,6 +166,12 @@ full	5	1	SymEig nearest_psd N=256	paired	required	faer
 full	5	1	SymEig sqrt_psd N=256	paired	required	faer
 full	5	1	Discrete Sylvester N=32	paired	required	faer
 full	5	1	Discrete Sylvester N=64	paired	required	faer
+full	5	1	merge_triangular_qr N=64 (reuse)	paired	required	faer
+full	5	1	merge_triangular_qr N=128 (reuse)	paired	required	faer
+full	5	1	update_triangular_qr_panel 512x64 (reuse)	paired	required	faer
+full	5	1	ColPivQr apply_qt_left 2048x32x8 (reuse)	paired	required	faer
+full	5	1	UnpivotedQr 100kx32 (1T)	paired	required	faer
+full	5	1	UnpivotedQr 100kx32 (4T)	paired	required	faer
 full	5	1	2D Grid 50x50 spmv_csr (reuse)	paired	required	faer
 full	5	1	2D Grid 50x50 spmm_csr K=16 (reuse)	paired	required	faer
 full	5	1	2D Grid 100x100 spmv_csr (reuse)	paired	required	faer

@@ -69,12 +69,24 @@ The earlier run allowed CPU migration on one thread. See the
 [scheduling diagnostic](verification/benchmarks.md#scheduling-diagnostic)
 for a repeat under that policy on the new code.
 
-Report all 77 workloads and 271 pairs separately from the overlapping
-main suite. Record outstanding timing gaps and invalid baselines in the
-[roadmap](roadmap.md#after-010). For the other 49 workloads only the
-timing requirement is deferred. Missing data or any LinearSpan
-validation failure blocks release. An invalid pair has no speed ratio.
-Limit claims to measured inputs.
+Report all 98 workloads and 314 pairs across the four ecosystem suites
+separately from the overlapping main suite (expanded from the original
+`3b5149c` `0.1.0` set of 77 workloads and 271 pairs). Record outstanding
+timing gaps and invalid baselines in the [roadmap](roadmap.md#after-010).
+For the non-required follow-up workloads only the timing requirement is
+deferred. Missing data or any LinearSpan validation failure blocks release.
+An invalid pair has no speed ratio. Limit claims to measured inputs.
+
+On the post-0.1.4 formal release refresh at `92bdfbf` (see the
+[Wave 3 snapshot](verification/benchmarks.md#post-014-wave-3-92bdfbf-formal-release-refresh--snapshot)),
+`--release-0-1 --all-rivals` passed (`105/105` required ecosystem pairs met
+the 1.5× limit: `89` strict wins, `16` within 1.5×, `0` over, `0` invalid;
+`283/314` strict wins across all 8 rival stacks, `75/98` all-rivals workload
+wins, `0` LinearSpan validation failures, `1` baseline-only failure in
+`nalgebra 0.34.2 ThinSvd 1024x1024` seed `345195328`). The 5-run small suite
+passed on both P-core (`20/20` wins) and E-core (`19/20` wins, `1` within
+1.5×), live API coverage reached `333/333` (`0` gaps), and `just publish-check`
+passed for all five publishable crates.
 
 The following are longer-term performance targets.
 
