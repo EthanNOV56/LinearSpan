@@ -22,6 +22,7 @@ mod hp_reference;
 mod nist;
 mod oracles;
 mod ordering;
+mod pipeline_bench;
 mod provenance;
 mod qr_cases;
 mod scipy;
@@ -99,7 +100,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-wave4[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-wave4[-tsv] | --bench-pipelines[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -116,6 +117,9 @@ fn print_usage() {
     println!("  --bench-v014[-tsv]  : Regime 5 extended v0.1.4 BLAS/dense/sparse benchmarks");
     println!("  --bench-wave3[-tsv] : Wave 3 triangular GEMMT & symmetric-lower EFT benchmarks");
     println!("  --bench-wave4[-tsv] : Wave 4 reusable Cholesky Woodbury benchmarks");
+    println!(
+        "  --bench-pipelines[-tsv] : Wave 6b pure-LA multi-operator composition pipeline benchmarks"
+    );
     println!(
         "  --sweeps[-tsv|-smoke] : Tiny/boundary, all-8 layout, rectangular & 3D Poisson sweeps (GFLOP/s)"
     );
@@ -152,6 +156,8 @@ fn main() -> ExitCode {
                 | "--bench-wave3-tsv"
                 | "--bench-wave4"
                 | "--bench-wave4-tsv"
+                | "--bench-pipelines"
+                | "--bench-pipelines-tsv"
                 | "--bench-coverage"
                 | "--bench-coverage-tsv"
                 | "--sweeps"
@@ -220,6 +226,13 @@ fn main() -> ExitCode {
                 provenance::Provenance::collect().print_comment_header();
             }
             wave4_bench::run(tsv).map(|()| true)
+        }
+        "--bench-pipelines" | "--bench-pipelines-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            pipeline_bench::run(tsv).map(|()| true)
         }
         "--bench-coverage" | "--bench-coverage-tsv" => {
             let tsv = mode.ends_with("-tsv");
