@@ -718,6 +718,73 @@ def extended_scipy():
         bit_sym=float(not np.array_equal(sel_dense.view("u8"), sel_dense.T.view("u8"))),
     )
 
+    # 6. Fixed-tree TSQR UnpivotedQr (2100x20 full-rank & rank-deficient).
+    for label, rank_def in (("full", False), ("rank_def", True)):
+        m, n = 2100, 20
+        a = read(m, n)
+        rhs = read(m, 4)
+        r = read(n, n)
+        q_thin = read(m, n)
+        q_null = read(m, 6)
+        qt_a_top = read(n, n)
+        roundtrip = read(m, 4)
+        q_ref, r_ref = la.qr(a, mode="economic", pivoting=False)
+        metrics = dict(
+            recon=relative(q_thin @ r, a),
+            lower_zero=la.norm(np.tril(r, -1), "fro") / max(la.norm(a, "fro"), 1.0),
+            ortho_thin=la.norm(q_thin.T @ q_thin - np.eye(n), "fro"),
+            ortho_null=la.norm(q_null.T @ q_null - np.eye(6), "fro"),
+            nullspace=la.norm(a.T @ q_null, "fro") / max(la.norm(a, "fro"), 1.0),
+            qt_a_top=relative(qt_a_top, r),
+            roundtrip=relative(roundtrip, rhs),
+            r_svals=relative(la.svdvals(r), la.svdvals(r_ref)),
+        )
+        if not rank_def:
+            metrics["r_diag"] = relative(np.abs(np.diag(r)), np.abs(np.diag(r_ref)))
+            metrics["projector"] = relative(q_thin @ q_thin.T, q_ref @ q_ref.T)
+        yield f"TSQR 2100x20 {label}", 1e-12, metrics
+
+    # 7. Blocked *tpqrt triangular QR merge & panel update (3x56 x 40).
+    a_full = read(168, 40)
+    r_tree = read(40, 40)
+    r_stream = read(40, 40)
+    _, r_mono = la.qr(a_full, mode="economic", pivoting=False)
+    ata = a_full.T @ a_full
+    yield "tpqrt merge/panel 168x40", 1e-12, dict(
+        gram_tree=relative(r_tree.T @ r_tree, ata),
+        gram_stream=relative(r_stream.T @ r_stream, ata),
+        diag_tree=relative(np.abs(np.diag(r_tree)), np.abs(np.diag(r_mono))),
+        diag_stream=relative(np.abs(np.diag(r_stream)), np.abs(np.diag(r_mono))),
+        lower_tree=float(np.max(np.abs(np.tril(r_tree, -1)))),
+        lower_stream=float(np.max(np.abs(np.tril(r_stream, -1)))),
+    )
+
+    # 8. ColPivQr compact-WY Q actions across tall, rank-deficient, wide, and equilibrated.
+    for label, m, p, is_eq in (
+        ("tall", 56, 20, False),
+        ("rank_def", 48, 16, False),
+        ("wide", 18, 30, False),
+        ("equil", 52, 14, True),
+    ):
+        k = min(m, p)
+        a = read(m, p)
+        rhs = read(m, 5)
+        perm = read(p).astype(int)
+        scales = read(p)
+        r = read(k, p)
+        q_full = read(m, m)
+        q_rhs = read(m, 5)
+        qt_rhs = read(m, 5)
+        a_work = (a / scales[None, :]) if is_eq else a
+        a_piv = a_work[:, perm]
+        yield f"ColPivQr WY {label}", 1e-12, dict(
+            ap_qr=relative(q_full[:, :k] @ r, a_piv),
+            lower_zero=la.norm(np.tril(r, -1), "fro") / max(la.norm(r, "fro"), 1.0),
+            orthogonality=la.norm(q_full.T @ q_full - np.eye(m), "fro"),
+            apply_q=relative(q_rhs, q_full @ rhs),
+            apply_qt=relative(qt_rhs, q_full.T @ rhs),
+        )
+
 
 def exact_solve(a, b):
     """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""

@@ -8,8 +8,13 @@ use std::hint::black_box;
 
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor as faer_llt;
+use faer::linalg::householder::{
+    apply_block_householder_sequence_transpose_on_the_left_in_place_scratch,
+    apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj,
+};
 use faer::linalg::matmul::triangular::{self as faer_tri, BlockStructure};
 use faer::linalg::matmul::{self as faer_matmul};
+use faer::linalg::qr::no_pivoting::factor as faer_qr;
 use faer::linalg::solvers::Solve;
 use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
@@ -17,11 +22,13 @@ use faer::linalg::triangular_solve::{
 use faer::sparse::linalg::matmul::sparse_dense_matmul;
 use faer::{Accum, Side};
 use linearspan::{
-    AlignedVec, Cholesky, CholeskyJitterPolicy, Col, Complex64, EquilibratedCholesky,
-    ExactAccumulator, GenSymEig, LowRankPlusDiag, Mat, MatRef, Par, RealSchur, SymEig, Workspace,
-    blas, cholesky_packed_lower_in_place, durbin_toeplitz_into, frobenius_norm, packed_lower_len,
-    solve_discrete_sylvester, solve_spd_cg_op_into, solve_symmetric_toeplitz_into, spmm_csr_into,
-    spmv_csr_into, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+    AlignedVec, Cholesky, CholeskyJitterPolicy, Col, ColPivQr, Complex64, EquilibratedCholesky,
+    ExactAccumulator, GenSymEig, LowRankPlusDiag, Mat, MatRef, Par, RealSchur, SymEig, UnpivotedQr,
+    Workspace, blas, cholesky_packed_lower_in_place, durbin_toeplitz_into, frobenius_norm,
+    merge_triangular_qr_into, packed_lower_len, solve_discrete_sylvester, solve_spd_cg_op_into,
+    solve_symmetric_toeplitz_into, spmm_csr_into, spmv_csr_into,
+    triangular_qr_merge_workspace_bytes, triangular_qr_panel_workspace_bytes,
+    trsv_packed_lower_in_place, trsv_packed_lower_t_in_place, update_triangular_qr_panel_in_place,
 };
 
 use crate::bench::{Baseline, Table};
@@ -1073,6 +1080,275 @@ fn bench_dense(table: Table) -> Result<(), String> {
             DENSE_TOL,
         )?;
         table.row(&format!("Discrete Sylvester N={n}"), t_ls, t_f, None);
+    }
+
+    // 13. Blocked *tpqrt triangular QR merge & triangular+panel update (n=64, 128)
+    for &(n, samples, inner) in &[(64usize, 8usize, 8usize), (128, 6, 2)] {
+        let a_top = gen_dense(2 * n, n, 630 + n as u64);
+        let a_bot = gen_dense(2 * n, n, 631 + n as u64);
+        let r_top = UnpivotedQr::factor_with_par(a_top.as_ref(), Par::Seq)
+            .map_err(|e| e.to_string())?
+            .r_factor()
+            .to_owned_mat();
+        let r_bot = UnpivotedQr::factor_with_par(a_bot.as_ref(), Par::Seq)
+            .map_err(|e| e.to_string())?
+            .r_factor()
+            .to_owned_mat();
+        let mut r_out = Mat::<f64>::zeros(n, n);
+        let mut ws = Workspace::with_capacity_bytes(
+            triangular_qr_merge_workspace_bytes(n).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let stacked_f = faer::Mat::from_fn(2 * n, n, |i, j| {
+            if i < n {
+                r_top[(i, j)]
+            } else {
+                r_bot[(i - n, j)]
+            }
+        });
+        let bs_f = faer_qr::recommended_block_size::<f64>(2 * n, n);
+        let mut qr_f = stacked_f.clone();
+        let mut coeff_f = faer::Mat::<f64>::zeros(bs_f, n);
+        let mut mem_f = MemBuffer::new(faer_qr::qr_in_place_scratch::<f64>(
+            2 * n,
+            n,
+            bs_f,
+            faer::Par::Seq,
+            faer::Spec::default(),
+        ));
+        let flops = (2.0 / 3.0) * (n * n * n) as f64;
+        let (t_ls, t_f) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                merge_triangular_qr_into(r_top.as_ref(), r_bot.as_ref(), r_out.as_mut(), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                black_box(&r_out);
+                Ok(())
+            },
+            || {
+                qr_f.copy_from(&stacked_f);
+                faer_qr::qr_in_place(
+                    qr_f.as_mut(),
+                    coeff_f.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut mem_f),
+                    faer::Spec::default(),
+                );
+                black_box(&qr_f);
+                Ok(())
+            },
+        )?;
+        let gram_ls = blas::gemm(r_out.as_ref().transpose(), r_out.as_ref(), Par::Seq)
+            .map_err(|e| e.to_string())?;
+        let gram_f = stacked_f.transpose() * &stacked_f;
+        check_tol(
+            "merge_triangular_qr_into",
+            "Gram vs faer",
+            rel_frob_diff_ls_vs_faer(gram_ls.as_ref(), gram_f.as_ref()),
+            DENSE_TOL,
+        )?;
+        table.row(
+            &format!("merge_triangular_qr N={n} (reuse)"),
+            t_ls,
+            t_f,
+            Some(flops),
+        );
+    }
+
+    // 14. update_triangular_qr_panel_in_place (512x64), ColPivQr WY Q^T (2048x32x8), & TSQR 100kx32
+    {
+        let (m, n) = (512usize, 64usize);
+        let a_init = gen_dense(2 * n, n, 640);
+        let panel = gen_dense(m, n, 641);
+        let r_init = UnpivotedQr::factor_with_par(a_init.as_ref(), Par::Seq)
+            .map_err(|e| e.to_string())?
+            .r_factor()
+            .to_owned_mat();
+        let mut r_work = r_init.clone();
+        let mut ws = Workspace::with_capacity_bytes(
+            triangular_qr_panel_workspace_bytes(m, n).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let stacked_f = faer::Mat::from_fn(n + m, n, |i, j| {
+            if i < n {
+                r_init[(i, j)]
+            } else {
+                panel[(i - n, j)]
+            }
+        });
+        let bs_f = faer_qr::recommended_block_size::<f64>(n + m, n);
+        let mut qr_f = stacked_f.clone();
+        let mut coeff_f = faer::Mat::<f64>::zeros(bs_f, n);
+        let mut mem_f = MemBuffer::new(faer_qr::qr_in_place_scratch::<f64>(
+            n + m,
+            n,
+            bs_f,
+            faer::Par::Seq,
+            faer::Spec::default(),
+        ));
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            2,
+            || {
+                r_work
+                    .as_mut()
+                    .copy_from(r_init.as_ref())
+                    .map_err(|e| e.to_string())?;
+                update_triangular_qr_panel_in_place(r_work.as_mut(), panel.as_ref(), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                black_box(&r_work);
+                Ok(())
+            },
+            || {
+                qr_f.copy_from(&stacked_f);
+                faer_qr::qr_in_place(
+                    qr_f.as_mut(),
+                    coeff_f.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut mem_f),
+                    faer::Spec::default(),
+                );
+                black_box(&qr_f);
+                Ok(())
+            },
+        )?;
+        let gram_ls = blas::gemm(r_work.as_ref().transpose(), r_work.as_ref(), Par::Seq)
+            .map_err(|e| e.to_string())?;
+        let gram_f = stacked_f.transpose() * &stacked_f;
+        check_tol(
+            "update_triangular_qr_panel_in_place",
+            "Gram vs faer",
+            rel_frob_diff_ls_vs_faer(gram_ls.as_ref(), gram_f.as_ref()),
+            DENSE_TOL,
+        )?;
+        table.row(
+            "update_triangular_qr_panel 512x64 (reuse)",
+            t_ls,
+            t_f,
+            Some(2.0 * (m * n * n) as f64),
+        );
+
+        let (qm, qp, nrhs) = (2048usize, 32usize, 8usize);
+        let qa = gen_dense(qm, qp, 642);
+        let qrhs = gen_dense(qm, nrhs, 643);
+        let cpqr = ColPivQr::factor_with_par(qa.as_ref(), Par::Seq).map_err(|e| e.to_string())?;
+        let _ = cpqr.q_cols(0..1).map_err(|e| e.to_string())?;
+        let mut qws = Workspace::with_capacity_bytes(
+            cpqr.q_cols_workspace_bytes(nrhs)
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut qt_out = Mat::<f64>::zeros(qm, nrhs);
+        let cpqr_f = ls_to_faer(qa.as_ref()).col_piv_qr();
+        let qrhs_f = ls_to_faer(qrhs.as_ref());
+        let mut qt_f = qrhs_f.clone();
+        let mut qmem_f = MemBuffer::new(
+            apply_block_householder_sequence_transpose_on_the_left_in_place_scratch::<f64>(
+                qm,
+                cpqr_f.Q_coeff().nrows(),
+                nrhs,
+            ),
+        );
+        let (t_ls, t_f) = pair(
+            1,
+            8,
+            4,
+            || {
+                cpqr.apply_q_transpose_left_into(qrhs.as_ref(), qt_out.as_mut(), &mut qws)
+                    .map_err(|e| e.to_string())?;
+                black_box(&qt_out);
+                Ok(())
+            },
+            || {
+                qt_f.copy_from(&qrhs_f);
+                apply_block_householder_sequence_transpose_on_the_left_in_place_with_conj(
+                    cpqr_f.Q_basis(),
+                    cpqr_f.Q_coeff(),
+                    faer::Conj::No,
+                    qt_f.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut qmem_f),
+                );
+                black_box(&qt_f);
+                Ok(())
+            },
+        )?;
+        let mut roundtrip = Mat::<f64>::zeros(qm, nrhs);
+        cpqr.apply_q_left_into(qt_out.as_ref(), roundtrip.as_mut(), &mut qws)
+            .map_err(|e| e.to_string())?;
+        check_tol(
+            "ColPivQr apply_q_transpose_left_into",
+            "roundtrip",
+            rel_frob_diff_ls(roundtrip.as_ref(), qrhs.as_ref()),
+            DENSE_TOL,
+        )?;
+        table.row(
+            "ColPivQr apply_qt_left 2048x32x8 (reuse)",
+            t_ls,
+            t_f,
+            Some(4.0 * (qm * qp * nrhs) as f64),
+        );
+
+        let (tm, tp) = (100_000usize, 32usize);
+        let ta = gen_dense(tm, tp, 644);
+        let ta_f = ls_to_faer(ta.as_ref());
+        let tsqr_flops = 2.0 * (tm * tp * tp) as f64 - (2.0 / 3.0) * (tp * tp * tp) as f64;
+        let mut r_1t: Option<Mat<f64>> = None;
+        for &(par_ls, par_f, tag) in &[
+            (Par::Seq, faer::Par::Seq, "1T"),
+            (Par::Threads(4), faer::Par::rayon(4), "4T"),
+        ] {
+            faer::set_global_parallelism(par_f);
+            let (t_ls, t_f) = pair(
+                1,
+                6,
+                1,
+                || {
+                    let qr = UnpivotedQr::factor_with_par(ta.as_ref(), par_ls)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&qr);
+                    Ok(())
+                },
+                || {
+                    let qr = ta_f.qr();
+                    black_box(&qr);
+                    Ok(())
+                },
+            )?;
+            let qr_chk =
+                UnpivotedQr::factor_with_par(ta.as_ref(), par_ls).map_err(|e| e.to_string())?;
+            if let Some(ref ref_r) = r_1t {
+                for j in 0..tp {
+                    for i in 0..tp {
+                        if qr_chk.r_factor()[(i, j)].to_bits() != ref_r[(i, j)].to_bits() {
+                            return Err(format!("TSQR 100kx32 0-ULP mismatch at ({i}, {j})"));
+                        }
+                    }
+                }
+            } else {
+                let gram_r = blas::gemm(qr_chk.r_factor().transpose(), qr_chk.r_factor(), Par::Seq)
+                    .map_err(|e| e.to_string())?;
+                let gram_f = ta_f.transpose() * &ta_f;
+                check_tol(
+                    "UnpivotedQr 100kx32",
+                    "Gram vs faer",
+                    rel_frob_diff_ls_vs_faer(gram_r.as_ref(), gram_f.as_ref()),
+                    DENSE_TOL,
+                )?;
+                r_1t = Some(qr_chk.r_factor().to_owned_mat());
+            }
+            table.row(
+                &format!("UnpivotedQr 100kx32 ({tag})"),
+                t_ls,
+                t_f,
+                Some(tsqr_flops),
+            );
+        }
+        faer::set_global_parallelism(faer::Par::Seq);
     }
 
     Ok(())

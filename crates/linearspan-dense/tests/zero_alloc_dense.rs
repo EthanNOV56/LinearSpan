@@ -15,9 +15,11 @@ use linearspan_dense::{
     GivensQrState, Lu, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr,
     UnpivotedQrBuffer, WeightedMgsBasis, cholesky_packed_lower_in_place, durbin_toeplitz_into,
     durbin_toeplitz_workspace_bytes, givens_qr_merge_in_place, givens_qr_update_row_in_place,
-    khatri_rao_into, kronecker_into, packed_lower_len, scale_upper_col_pow2_in_place,
-    solve_discrete_lyapunov_into, solve_symmetric_toeplitz_into,
-    symmetric_toeplitz_workspace_bytes, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+    khatri_rao_into, kronecker_into, merge_triangular_qr_into, packed_lower_len,
+    scale_upper_col_pow2_in_place, solve_discrete_lyapunov_into, solve_symmetric_toeplitz_into,
+    symmetric_toeplitz_workspace_bytes, triangular_qr_merge_workspace_bytes,
+    triangular_qr_panel_workspace_bytes, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+    update_triangular_qr_panel_in_place,
 };
 
 struct CountingAllocator;
@@ -1076,6 +1078,162 @@ fn main() {
     }
 
     check_parallel_determinism();
+    check_wave2_tsqr_merge_and_colpiv_q_zero_alloc();
+}
+
+#[cfg(test)]
+fn check_wave2_tsqr_merge_and_colpiv_q_zero_alloc() {
+    const ITERS: usize = 6;
+
+    // 1. Fixed-tree TSQR UnpivotedQr (m = 2100 >> n = 12) zero-alloc factor_into + first-call Q ops.
+    {
+        let (m, n) = (2_100, 12);
+        let zero = Mat::zeros(m, n);
+        let dense = Mat::from_fn(m, n, |i, j| {
+            let v = (((i * 79 + j * 13 + i * j * 3) % 257) as f64 - 128.0) / 512.0;
+            if i == j { v + 4.0 } else { v }
+        });
+        let mut buf = UnpivotedQrBuffer::new();
+        let mut ws_factor = Workspace::new();
+        // Warm up on all-zeros, then verify 0 heap allocs on dense and extreme-scale inputs!
+        UnpivotedQr::factor_into(zero.as_ref(), Par::Seq, &mut buf, &mut ws_factor).unwrap();
+        let cap_factor = ws_factor.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            let qr = UnpivotedQr::factor_into(dense.as_ref(), Par::Seq, &mut buf, &mut ws_factor)
+                .unwrap();
+            assert_eq!(qr.r_diag_abs().len(), n);
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "TSQR factor_into allocated after zero warm-up"
+        );
+        assert_eq!(ws_factor.capacity_bytes(), cap_factor);
+
+        let qr_owned = UnpivotedQr::factor_with_par(dense.as_ref(), Par::Seq).unwrap();
+        let mut q_slice = Mat::zeros(m, 6);
+        let mut rhs = Mat::from_fn(m, 4, |i, j| ((i + 5 * j + 1) % 37) as f64 * 0.125);
+        let mut ws_q =
+            Workspace::with_capacity_bytes(qr_owned.q_cols_workspace_bytes(6).unwrap()).unwrap();
+        let cap_q = ws_q.capacity_bytes();
+
+        let before_q = snapshot();
+        for _ in 0..ITERS {
+            qr_owned
+                .q_cols_into(3..9, q_slice.as_mut(), &mut ws_q)
+                .unwrap();
+            qr_owned
+                .apply_q_left_in_place(rhs.as_mut(), &mut ws_q)
+                .unwrap();
+            qr_owned
+                .apply_q_transpose_left_in_place(rhs.as_mut(), &mut ws_q)
+                .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before_q,
+            "TSQR first-call q_cols_into / apply_q_* allocated"
+        );
+        assert_eq!(ws_q.capacity_bytes(), cap_q);
+
+        // 0-ULP 1T == 2T == 4T determinism on TSQR.
+        let qr_2t = UnpivotedQr::factor_with_par(dense.as_ref(), Par::Threads(2)).unwrap();
+        let qr_4t = UnpivotedQr::factor_with_par(dense.as_ref(), Par::Threads(4)).unwrap();
+        for j in 0..n {
+            for i in 0..n {
+                assert_eq!(
+                    qr_owned.r_factor()[(i, j)].to_bits(),
+                    qr_2t.r_factor()[(i, j)].to_bits()
+                );
+                assert_eq!(
+                    qr_owned.r_factor()[(i, j)].to_bits(),
+                    qr_4t.r_factor()[(i, j)].to_bits()
+                );
+            }
+        }
+    }
+
+    // 2. Blocked *tpqrt merge_triangular_qr_into & update_triangular_qr_panel_in_place
+    //    across short (`48x40`, NB=32) and tall (`256x32`, `300x20`, `300x33`, NB=16) panels.
+    for (m_p, n) in [(48, 40), (256, 32), (300, 20), (300, 33)] {
+        let r1 = Mat::from_fn(n, n, |i, j| {
+            if i <= j {
+                (i + j + 1) as f64 * 0.1
+            } else {
+                0.0
+            }
+        });
+        let r2 = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                2.5
+            } else if i < j {
+                ((i * 7 + j * 3) % 19) as f64 * 0.05
+            } else {
+                0.0
+            }
+        });
+        let panel = Mat::from_fn(m_p, n, |i, j| (((i * 11 + j * 5) % 29) as f64 - 14.0) * 0.1);
+        let mut r_out = Mat::zeros(n, n);
+        let mut r_upd = r1.clone();
+        let mut ws_merge =
+            Workspace::with_capacity_bytes(triangular_qr_merge_workspace_bytes(n).unwrap())
+                .unwrap();
+        let mut ws_panel =
+            Workspace::with_capacity_bytes(triangular_qr_panel_workspace_bytes(m_p, n).unwrap())
+                .unwrap();
+        let cap_m = ws_merge.capacity_bytes();
+        let cap_p = ws_panel.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            merge_triangular_qr_into(r1.as_ref(), r2.as_ref(), r_out.as_mut(), &mut ws_merge)
+                .unwrap();
+            r_upd.as_mut().copy_from(r1.as_ref()).unwrap();
+            update_triangular_qr_panel_in_place(r_upd.as_mut(), panel.as_ref(), &mut ws_panel)
+                .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "tpqrt merge / panel update ({m_p}x{n}) allocated"
+        );
+        assert_eq!(ws_merge.capacity_bytes(), cap_m);
+        assert_eq!(ws_panel.capacity_bytes(), cap_p);
+    }
+
+    // 3. ColPivQr compact-WY Q actions: first-call zero-alloc on both uncached single-panel (40x12)
+    //    and cached multi-panel (80x56).
+    for (m, p) in [(40, 12), (80, 56)] {
+        let a = Mat::from_fn(m, p, |i, j| {
+            let v = (((i * 17 + j * 29 + 3) % 83) as f64 - 41.0) * 0.05;
+            if i == j { v + 3.0 } else { v }
+        });
+        let qr = ColPivQr::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+        let mut q_out = Mat::zeros(m, 8);
+        let rhs = Mat::from_fn(m, 5, |i, j| ((i + 3 * j + 1) % 23) as f64 * 0.25);
+        let mut q_rhs = Mat::zeros(m, 5);
+        let mut qt_rhs = Mat::zeros(m, 5);
+        let mut ws_cp =
+            Workspace::with_capacity_bytes(qr.q_cols_workspace_bytes(8).unwrap()).unwrap();
+        let cap_cp = ws_cp.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            qr.q_cols_into(2..10, q_out.as_mut(), &mut ws_cp).unwrap();
+            qr.apply_q_left_into(rhs.as_ref(), q_rhs.as_mut(), &mut ws_cp)
+                .unwrap();
+            qr.apply_q_transpose_left_into(q_rhs.as_ref(), qt_rhs.as_mut(), &mut ws_cp)
+                .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "ColPivQr {m}x{p} first-call q_cols_into / apply_q_*_into allocated"
+        );
+        assert_eq!(ws_cp.capacity_bytes(), cap_cp);
+    }
 }
 
 #[cfg(test)]

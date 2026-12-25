@@ -25,7 +25,7 @@ const APPLY_FAST_LO: f64 = pow2_f64(-900);
 const APPLY_FAST_HI: f64 = pow2_f64(900);
 
 /// Stack staging capacity (in `f64` elements) for extreme-scale column `Q` / `Q^T` application.
-const APPLY_STACK_ROWS: usize = 64;
+pub(super) const APPLY_STACK_ROWS: usize = 64;
 
 /// Compute a power-of-two exponent shift for a column whose nonzero binary exponents span
 /// `[min_exp, max_exp]`:
@@ -36,7 +36,7 @@ const APPLY_STACK_ROWS: usize = 64;
 ///   simultaneously contains deep subnormals.
 /// - Preserves all mantissa bits losslessly whenever `max_exp - min_exp <= 2007`.
 #[inline]
-fn column_pow2_shift(min_exp: i32, max_exp: i32) -> i32 {
+pub(super) fn column_pow2_shift(min_exp: i32, max_exp: i32) -> i32 {
     if min_exp >= -400 && max_exp <= 400 {
         return 0;
     }
@@ -76,7 +76,7 @@ fn wy_width(m: usize, n: usize) -> usize {
 
 /// Copy `src` into column-major `dst`, converting row-major inputs via cache-tiled transpose.
 #[inline]
-fn copy_input(src: MatRef<'_, f64>, mut dst: MatMut<'_, f64>) -> Result<()> {
+pub(super) fn copy_input(src: MatRef<'_, f64>, mut dst: MatMut<'_, f64>) -> Result<()> {
     if src.is_row_major() && !src.is_col_major() {
         transpose_tile_col_to_row(src.transpose(), dst.transpose_mut())
     } else {
@@ -193,7 +193,11 @@ fn update_panel_columns(
 
 /// Factor a column-major `rows x kb` (`rows >= kb`) panel in place without column pivoting,
 /// preserving exact column order and identity reflectors (`tau == 0.0`) on dependent columns.
-fn factor_unpivoted_panel(mut panel: MatMut<'_, f64>, taus: &mut [f64], par: Par) -> Result<()> {
+pub(super) fn factor_unpivoted_panel(
+    mut panel: MatMut<'_, f64>,
+    taus: &mut [f64],
+    par: Par,
+) -> Result<()> {
     let rows = panel.nrows();
     let kb = taus.len();
     if kb == 0 {
@@ -261,12 +265,12 @@ fn validate_q_range(nrows: usize, range: &Range<usize>) -> Result<()> {
 
 /// Check whether every nonzero element of `mat` lies strictly inside `(APPLY_FAST_LO, APPLY_FAST_HI)`.
 #[inline]
-fn in_fast_apply_window(&v: &f64) -> bool {
+pub(super) fn in_fast_apply_window(&v: &f64) -> bool {
     let av = v.abs();
     av == 0.0 || (av > APPLY_FAST_LO && av < APPLY_FAST_HI)
 }
 
-fn within_fast_apply_window(mat: MatRef<'_, f64>) -> bool {
+pub(super) fn within_fast_apply_window(mat: MatRef<'_, f64>) -> bool {
     if let Some(flat) = mat
         .try_as_col_major_slice()
         .or_else(|| mat.try_as_row_major_slice())
@@ -326,6 +330,8 @@ pub struct UnpivotedQr {
     t_factors: Mat<f64>,
     /// Non-negative diagonal magnitudes `|R[0, 0]|, ..., |R[k - 1, k - 1]|` (`k = min(m, n)`).
     r_diag_abs: Vec<f64>,
+    /// Fixed binary-tree TSQR factors when `m >> n` (`num_leaves >= 4`), empty otherwise.
+    tsqr: super::tsqr::TsqrFactors,
     nrows: usize,
     ncols: usize,
 }
@@ -355,6 +361,7 @@ impl Default for UnpivotedQrBuffer {
                 r_mat: Mat::default(),
                 t_factors: Mat::default(),
                 r_diag_abs: Vec::new(),
+                tsqr: super::tsqr::TsqrFactors::default(),
                 nrows: 0,
                 ncols: 0,
             },
@@ -386,7 +393,24 @@ impl UnpivotedQr {
     /// nonzero input column underflows to zero in `R`, or [`Error::AllocationFailed`] if memory
     /// allocation fails.
     pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
-        Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+        let (m, n) = a.shape();
+        let par = if super::tsqr::tsqr_leaf_count(m, n) >= 4 {
+            if linearspan_core::in_outer_rayon_worker() {
+                Par::Seq
+            } else {
+                let work = (m as u128)
+                    .saturating_mul(n as u128)
+                    .saturating_mul(n as u128);
+                if work >= 8_000_000 {
+                    Par::Auto
+                } else {
+                    Par::Seq
+                }
+            }
+        } else {
+            auto_factor_par(m, n)
+        };
+        Self::factor_with_par(a, par)
     }
 
     /// Compute the unpivoted Householder QR factorization of `a` (`m x n`) using an explicit
@@ -466,6 +490,15 @@ impl UnpivotedQr {
     /// Returns [`Error::AllocationFailed`] if the required scratch byte count overflows
     /// addressable allocation limits.
     pub fn q_cols_workspace_bytes(&self, ncols: usize) -> Result<usize> {
+        if self.tsqr.num_leaves >= 4 {
+            return super::tsqr::tsqr_q_cols_workspace_bytes(
+                self.nrows,
+                self.ncols,
+                self.t_factors.nrows(),
+                self.tsqr.num_leaves,
+                ncols,
+            );
+        }
         let nb = self.t_factors.nrows();
         let k = self.t_factors.ncols();
         if ncols == 0 || nb == 0 || k == 0 {
@@ -553,6 +586,20 @@ impl UnpivotedQr {
         par: Par,
         ws: &mut Workspace,
     ) -> Result<()> {
+        if self.tsqr.num_leaves >= 4 {
+            return super::tsqr::tsqr_q_cols_into(
+                super::tsqr::TsqrView {
+                    m: self.nrows,
+                    n: self.ncols,
+                    qr_mat: &self.qr,
+                    t_factors: &self.t_factors,
+                    tsqr: &self.tsqr,
+                },
+                range,
+                out,
+                ws,
+            );
+        }
         let width = range.end - range.start;
         out.fill(0.0);
         for c in 0..width {
@@ -741,6 +788,19 @@ impl UnpivotedQr {
     }
 
     fn apply_single_column_reflectors(&self, col: &mut [f64], transpose: bool) -> Result<()> {
+        if self.tsqr.num_leaves >= 4 {
+            return super::tsqr::tsqr_apply_single_column_reflectors(
+                super::tsqr::TsqrView {
+                    m: self.nrows,
+                    n: self.ncols,
+                    qr_mat: &self.qr,
+                    t_factors: &self.t_factors,
+                    tsqr: &self.tsqr,
+                },
+                col,
+                transpose,
+            );
+        }
         let m = self.nrows;
         let nb = self.t_factors.nrows();
         let k = self.t_factors.ncols();
@@ -776,6 +836,20 @@ impl UnpivotedQr {
         transpose: bool,
         ws: &mut Workspace,
     ) -> Result<()> {
+        if self.tsqr.num_leaves >= 4 {
+            return super::tsqr::tsqr_apply_blocks_raw(
+                super::tsqr::TsqrView {
+                    m: self.nrows,
+                    n: self.ncols,
+                    qr_mat: &self.qr,
+                    t_factors: &self.t_factors,
+                    tsqr: &self.tsqr,
+                },
+                c,
+                transpose,
+                ws,
+            );
+        }
         let m = self.nrows;
         let nb = self.t_factors.nrows();
         let k = self.t_factors.ncols();
@@ -811,8 +885,28 @@ impl UnpivotedQrBuffer {
         ws: &mut Workspace,
         reusable: bool,
     ) -> Result<()> {
-        validate_finite_mat_named("a", a)?;
         let (m, n) = a.shape();
+        let num_leaves = super::tsqr::tsqr_leaf_count(m, n);
+        if num_leaves >= 4 {
+            let out = &mut self.output;
+            out.nrows = m;
+            out.ncols = n;
+            return super::tsqr::compute_tsqr(
+                a,
+                num_leaves,
+                par,
+                &mut out.qr,
+                &mut out.r_mat,
+                &mut out.t_factors,
+                &mut out.r_diag_abs,
+                &mut out.tsqr,
+                &mut self.col_shifts,
+                &mut self.col_nonzero,
+                ws,
+                reusable,
+            );
+        }
+
         let k = m.min(n);
         let nb = wy_width(m, n);
 
@@ -821,7 +915,9 @@ impl UnpivotedQrBuffer {
         }
 
         let out = &mut self.output;
+        out.tsqr.num_leaves = 0;
         if k == 0 {
+            validate_finite_mat_named("a", a)?;
             resize_mat(&mut out.qr, m, 0)?;
             resize_mat(&mut out.r_mat, 0, n)?;
             resize_mat(&mut out.t_factors, 0, 0)?;
@@ -852,39 +948,62 @@ impl UnpivotedQrBuffer {
                 detail: "internal UnpivotedQr working matrix is not column-major".to_owned(),
             })?;
 
+        let mut all_unshifted = true;
         let mut any_matrix_nonzero = false;
-        for (j, col) in qr_flat.chunks_exact_mut(m).enumerate() {
-            let mut min_abs = f64::INFINITY;
-            let mut max_abs = 0.0_f64;
-            for &v in col.iter() {
-                let av = v.abs();
-                if av != 0.0 {
-                    if av < min_abs {
-                        min_abs = av;
-                    }
-                    if av > max_abs {
-                        max_abs = av;
-                    }
+        for (j, col) in qr_flat.chunks_exact(m).enumerate() {
+            let mut col_nz = 0_u64;
+            for &v in col {
+                let bits = v.to_bits() & 0x7fff_ffff_ffff_ffff;
+                col_nz |= bits;
+                if bits != 0
+                    && !(super::tsqr::UNSHIFTED_LO_BITS..super::tsqr::UNSHIFTED_HI_EXCL_BITS)
+                        .contains(&bits)
+                {
+                    all_unshifted = false;
                 }
             }
-            if max_abs == 0.0 {
-                self.col_nonzero[j] = false;
-                self.col_shifts[j] = 0;
-                continue;
-            }
-            any_matrix_nonzero = true;
-            self.col_nonzero[j] = true;
-            let shift = column_pow2_shift(ilog2_floor_pos(min_abs), ilog2_floor_pos(max_abs));
-            self.col_shifts[j] = shift;
-            if shift != 0 {
-                if (-1022..=1023).contains(&shift) {
-                    let mult = pow2_f64(shift);
-                    for v in col.iter_mut() {
-                        *v *= mult;
+            let nz = col_nz != 0;
+            self.col_nonzero[j] = nz;
+            self.col_shifts[j] = 0;
+            any_matrix_nonzero |= nz;
+        }
+
+        if !all_unshifted {
+            validate_finite_mat_named("a", a)?;
+            any_matrix_nonzero = false;
+            for (j, col) in qr_flat.chunks_exact_mut(m).enumerate() {
+                let mut min_abs = f64::INFINITY;
+                let mut max_abs = 0.0_f64;
+                for &v in col.iter() {
+                    let av = v.abs();
+                    if av != 0.0 {
+                        if av < min_abs {
+                            min_abs = av;
+                        }
+                        if av > max_abs {
+                            max_abs = av;
+                        }
                     }
-                } else {
-                    for v in col.iter_mut() {
-                        *v = scale_by_pow2_exp(*v, shift);
+                }
+                if max_abs == 0.0 {
+                    self.col_nonzero[j] = false;
+                    self.col_shifts[j] = 0;
+                    continue;
+                }
+                any_matrix_nonzero = true;
+                self.col_nonzero[j] = true;
+                let shift = column_pow2_shift(ilog2_floor_pos(min_abs), ilog2_floor_pos(max_abs));
+                self.col_shifts[j] = shift;
+                if shift != 0 {
+                    if (-1022..=1023).contains(&shift) {
+                        let mult = pow2_f64(shift);
+                        for v in col.iter_mut() {
+                            *v *= mult;
+                        }
+                    } else {
+                        for v in col.iter_mut() {
+                            *v = scale_by_pow2_exp(*v, shift);
+                        }
                     }
                 }
             }

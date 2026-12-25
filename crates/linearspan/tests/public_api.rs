@@ -882,3 +882,66 @@ fn facade_v013_batch2_sparse_into_parts_amd_dense_factor_and_matrix_free_pcg() {
     .unwrap();
     assert!((x_unp[0] - 1.0).abs() < 1e-12 && (x_unp[1] - 2.0).abs() < 1e-12);
 }
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_wave2_tsqr_triangular_merge_and_colpiv_wy_actions() {
+    use linearspan::{
+        ColPivQr, Mat, Par, UnpivotedQr, Workspace, merge_triangular_qr, merge_triangular_qr_into,
+        triangular_qr_merge_workspace_bytes, triangular_qr_panel_workspace_bytes,
+        update_triangular_qr_panel_in_place,
+    };
+
+    let a1 = Mat::from_row_major_slice(&[3.0, 1.0, 0.0, 2.0, 4.0, 3.0], 3, 2).unwrap();
+    let a2 = Mat::from_row_major_slice(&[0.0, 4.0, 0.0, 0.0, -1.0, 2.0], 3, 2).unwrap();
+    let r1 = UnpivotedQr::factor(a1.as_ref())
+        .unwrap()
+        .r_factor()
+        .to_owned_mat();
+    let r2 = UnpivotedQr::factor(a2.as_ref())
+        .unwrap()
+        .r_factor()
+        .to_owned_mat();
+
+    let r_merged = merge_triangular_qr(r1.as_ref(), r2.as_ref()).unwrap();
+    let mut r_into = Mat::zeros(2, 2);
+    let mut ws =
+        Workspace::with_capacity_bytes(triangular_qr_merge_workspace_bytes(2).unwrap()).unwrap();
+    merge_triangular_qr_into(r1.as_ref(), r2.as_ref(), r_into.as_mut(), &mut ws).unwrap();
+    assert_eq!(r_merged, r_into);
+
+    let mut r_upd = r1.clone();
+    let mut ws_p =
+        Workspace::with_capacity_bytes(triangular_qr_panel_workspace_bytes(3, 2).unwrap()).unwrap();
+    update_triangular_qr_panel_in_place(r_upd.as_mut(), a2.as_ref(), &mut ws_p).unwrap();
+    let g_merge = blas::gemm(r_merged.as_ref().transpose(), r_merged.as_ref(), Par::Seq).unwrap();
+    let g_upd = blas::gemm(r_upd.as_ref().transpose(), r_upd.as_ref(), Par::Seq).unwrap();
+    for j in 0..2 {
+        for i in 0..2 {
+            assert!((g_merge[(i, j)] - g_upd[(i, j)]).abs() <= 1e-12);
+        }
+    }
+
+    let cp = ColPivQr::factor(a1.as_ref()).unwrap();
+    let q_full = cp.q_cols(0..3).unwrap();
+    let mut q_in = Mat::zeros(3, 3);
+    let mut q_ws = Workspace::with_capacity_bytes(cp.q_cols_workspace_bytes(3).unwrap()).unwrap();
+    cp.q_cols_into(0..3, q_in.as_mut(), &mut q_ws).unwrap();
+    assert_eq!(q_full, q_in);
+
+    let q_a = cp.apply_q_left(a1.as_ref()).unwrap();
+    let mut q_a_in = Mat::zeros(3, 2);
+    cp.apply_q_left_into(a1.as_ref(), q_a_in.as_mut(), &mut q_ws)
+        .unwrap();
+    assert_eq!(q_a, q_a_in);
+    let roundtrip = cp.apply_q_transpose_left(q_a.as_ref()).unwrap();
+    let mut roundtrip_in = Mat::zeros(3, 2);
+    cp.apply_q_transpose_left_into(q_a_in.as_ref(), roundtrip_in.as_mut(), &mut q_ws)
+        .unwrap();
+    for j in 0..2 {
+        for i in 0..3 {
+            assert!((roundtrip[(i, j)] - a1[(i, j)]).abs() <= 1e-13);
+            assert!((roundtrip_in[(i, j)] - a1[(i, j)]).abs() <= 1e-13);
+        }
+    }
+}

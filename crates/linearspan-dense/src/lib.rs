@@ -38,7 +38,11 @@ pub use matrix_eq::{
     khatri_rao, khatri_rao_into, kronecker, kronecker_into, solve_discrete_lyapunov,
     solve_discrete_lyapunov_into, solve_discrete_sylvester, woodbury_update,
 };
-pub use qr::{ColPivQr, ColPivQrBuffer, UnpivotedQr, UnpivotedQrBuffer};
+pub use qr::{
+    ColPivQr, ColPivQrBuffer, UnpivotedQr, UnpivotedQrBuffer, merge_triangular_qr,
+    merge_triangular_qr_into, triangular_qr_merge_workspace_bytes,
+    triangular_qr_panel_workspace_bytes, update_triangular_qr_panel_in_place,
+};
 pub use qr_small::{
     GivensQrState, SmallQr, WeightedMgsBasis, givens_qr_merge_in_place,
     givens_qr_update_row_in_place, orthonormal_basis, scale_upper_col_pow2_in_place,

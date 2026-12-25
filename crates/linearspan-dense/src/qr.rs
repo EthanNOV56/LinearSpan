@@ -6,11 +6,18 @@
 mod compact;
 mod factor;
 pub(crate) use factor::{factor_pivoted_columns, scale_design};
+mod orthogonal;
 mod refine;
 mod solve;
+mod tpqrt;
+mod tsqr;
 mod unpivoted;
 pub(crate) mod wide;
 pub(crate) use solve::{copy_rhs_slice, rhs_shift};
+pub use tpqrt::{
+    merge_triangular_qr, merge_triangular_qr_into, triangular_qr_merge_workspace_bytes,
+    triangular_qr_panel_workspace_bytes, update_triangular_qr_panel_in_place,
+};
 pub use unpivoted::{UnpivotedQr, UnpivotedQrBuffer};
 pub(crate) mod weighted;
 

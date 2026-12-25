@@ -11,10 +11,10 @@ use linearspan::{
     EquilibratedLu, GenSymEig, GivensQrState, LowRankPlusDiag, Lu, Mat, MatRef, Par, RealSchur,
     SparseCholesky, SymEig, SymbolicSparseCholesky, ThinSvd, UnpivotedQr, WeightedMgsBasis,
     Workspace, banded_spd_trace_ainv_b, blas, cholesky_packed_lower_in_place, durbin_toeplitz_into,
-    packed_lower_len, real_eigenvalues, solve_spd_cg_into, solve_spd_cg_op_into,
-    solve_spd_cg_op_unpreconditioned_into, solve_symmetric_toeplitz, solve_symmetric_toeplitz_into,
-    sparse_spd_trace_ainv_b_with_workspace, spmv_csc_into, trsv_packed_lower_in_place,
-    trsv_packed_lower_t_in_place,
+    merge_triangular_qr_into, packed_lower_len, real_eigenvalues, solve_spd_cg_into,
+    solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into, solve_symmetric_toeplitz,
+    solve_symmetric_toeplitz_into, sparse_spd_trace_ainv_b_with_workspace, spmv_csc_into,
+    trsv_packed_lower_in_place, trsv_packed_lower_t_in_place, update_triangular_qr_panel_in_place,
 };
 
 use crate::data::{
@@ -1014,6 +1014,129 @@ impl Fixtures {
             self.vector(&inv_diag);
             self.matrix(b_dense.as_ref());
             self.vector(&[chol.log_det(), tr_ab]);
+        }
+
+        // 6. Fixed-tree TSQR UnpivotedQr (m = 2100 >> n = 20, full-rank & rank-deficient) with
+        //    0-ULP 1T == 2T == 4T determinism check.
+        for (idx, rank_def) in [false, true].into_iter().enumerate() {
+            let (m, n) = (2_100_usize, 20_usize);
+            let mut a = gen_dense(m, n, 1951 + idx as u64);
+            if rank_def {
+                for i in 0..m {
+                    a[(i, 7)] = 0.0;
+                    a[(i, 18)] = 1.5 * a[(i, 2)] - 0.5 * a[(i, 5)];
+                }
+            }
+            let rhs = gen_dense(m, 4, 1961 + idx as u64);
+            let qr_seq = UnpivotedQr::factor_with_par(a.as_ref(), Par::Seq)?;
+            let qr_2t = UnpivotedQr::factor_with_par(a.as_ref(), Par::Threads(2))?;
+            let qr_4t = UnpivotedQr::factor_with_par(a.as_ref(), Par::Threads(4))?;
+            if !crate::oracles::check_bitwise_eq_mat(qr_seq.r_factor(), qr_2t.r_factor())
+                || !crate::oracles::check_bitwise_eq_mat(qr_seq.r_factor(), qr_4t.r_factor())
+            {
+                return Err("TSQR UnpivotedQr R changed across thread budgets".into());
+            }
+            let q_thin = qr_seq.q_cols(0..n)?;
+            let q_thin_4t = qr_4t.q_cols(0..n)?;
+            if !crate::oracles::check_bitwise_eq_mat(q_thin.as_ref(), q_thin_4t.as_ref()) {
+                return Err("TSQR UnpivotedQr q_cols changed across thread budgets".into());
+            }
+            let q_null = qr_seq.q_cols(n..n + 6)?;
+            let mut q_rhs = rhs.clone();
+            qr_seq.apply_q_left_in_place(q_rhs.as_mut(), &mut ws)?;
+            let mut qt_a = a.clone();
+            qr_seq.apply_q_transpose_left_in_place(qt_a.as_mut(), &mut ws)?;
+            let mut roundtrip = rhs.clone();
+            qr_seq.apply_q_left_in_place(roundtrip.as_mut(), &mut ws)?;
+            qr_seq.apply_q_transpose_left_in_place(roundtrip.as_mut(), &mut ws)?;
+
+            self.matrix(a.as_ref());
+            self.matrix(rhs.as_ref());
+            self.matrix(qr_seq.r_factor());
+            self.matrix(q_thin.as_ref());
+            self.matrix(q_null.as_ref());
+            self.matrix(qt_a.as_ref().subrows(0, n)?);
+            self.matrix(roundtrip.as_ref());
+        }
+
+        // 7. Blocked *tpqrt triangular QR merge & panel update (multi-block n = 40 > TPQRT_NB = 32).
+        {
+            let (m_chunk, n) = (56_usize, 40_usize);
+            let a_full = gen_dense(3 * m_chunk, n, 1971);
+            let c0 = a_full.as_ref().subrows(0, m_chunk)?;
+            let c1 = a_full.as_ref().subrows(m_chunk, m_chunk)?;
+            let c2 = a_full.as_ref().subrows(2 * m_chunk, m_chunk)?;
+
+            let r0 = UnpivotedQr::factor(c0)?.r_factor().to_owned_mat();
+            let r1 = UnpivotedQr::factor(c1)?.r_factor().to_owned_mat();
+            let r2 = UnpivotedQr::factor(c2)?.r_factor().to_owned_mat();
+
+            let mut r01 = Mat::zeros(n, n);
+            merge_triangular_qr_into(r0.as_ref(), r1.as_ref(), r01.as_mut(), &mut ws)?;
+            let mut r_tree = Mat::zeros(n, n);
+            merge_triangular_qr_into(r01.as_ref(), r2.as_ref(), r_tree.as_mut(), &mut ws)?;
+
+            let mut r_stream = r0.clone();
+            update_triangular_qr_panel_in_place(r_stream.as_mut(), c1, &mut ws)?;
+            update_triangular_qr_panel_in_place(r_stream.as_mut(), c2, &mut ws)?;
+
+            self.matrix(a_full.as_ref());
+            self.matrix(r_tree.as_ref());
+            self.matrix(r_stream.as_ref());
+        }
+
+        // 8. ColPivQr compact-WY Q actions across tall full-rank, rank-deficient, wide, and equilibrated.
+        for (idx, (m, p, rank_def, wide_eq)) in [
+            (56_usize, 20_usize, false, false),
+            (48, 16, true, false),
+            (18, 30, false, false),
+            (52, 14, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut a = gen_dense(m, p, 1981 + idx as u64);
+            if rank_def {
+                for i in 0..m {
+                    a[(i, 12)] = 2.0 * a[(i, 0)] - a[(i, 1)];
+                    a[(i, 13)] = 0.0;
+                    a[(i, 14)] = -0.5 * a[(i, 3)] + a[(i, 4)];
+                }
+            } else if wide_eq {
+                for j in 0..p {
+                    let scale = 2.0_f64.powi((j as i32 - 7) * 18);
+                    for i in 0..m {
+                        a[(i, j)] *= scale;
+                    }
+                }
+            }
+            let rhs = gen_dense(m, 5, 1991 + idx as u64);
+            let qr = if wide_eq {
+                ColPivQr::factor_equilibrated(a.as_ref())?
+            } else {
+                ColPivQr::factor(a.as_ref())?
+            };
+            let q_full = qr.q_cols(0..m)?;
+            let mut q_rhs = Mat::zeros(m, 5);
+            qr.apply_q_left_into(rhs.as_ref(), q_rhs.as_mut(), &mut ws)?;
+            let mut qt_rhs = Mat::zeros(m, 5);
+            qr.apply_q_transpose_left_into(rhs.as_ref(), qt_rhs.as_mut(), &mut ws)?;
+
+            let perm_f64: Vec<f64> = qr.pivot_order().iter().map(|&c| c as f64).collect();
+            let scales_f64: Vec<f64> = qr
+                .col_scale_exponents()
+                .iter()
+                .map(|&e| 2.0_f64.powi(e))
+                .collect();
+
+            self.matrix(a.as_ref());
+            self.matrix(rhs.as_ref());
+            self.vector(&perm_f64);
+            self.vector(&scales_f64);
+            self.matrix(qr.r_factor());
+            self.matrix(q_full.as_ref());
+            self.matrix(q_rhs.as_ref());
+            self.matrix(qt_rhs.as_ref());
         }
 
         Ok(())

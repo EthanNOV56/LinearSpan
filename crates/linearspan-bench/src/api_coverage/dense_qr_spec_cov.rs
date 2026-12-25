@@ -10,8 +10,9 @@ use linearspan::{
     Col, ColPivQr, ColPivQrBuffer, GenSymEig, GivensQrState, Mat, Par, RealSchur, SmallQr, SymEig,
     SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis,
     Workspace, blas, givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao,
-    khatri_rao_into, kronecker, kronecker_into, orthonormal_basis, real_eigenvalues,
-    scale_upper_col_pow2_in_place, solve_discrete_lyapunov_into, solve_symmetric_toeplitz,
+    khatri_rao_into, kronecker, kronecker_into, merge_triangular_qr, merge_triangular_qr_into,
+    orthonormal_basis, real_eigenvalues, scale_upper_col_pow2_in_place,
+    solve_discrete_lyapunov_into, solve_symmetric_toeplitz, update_triangular_qr_panel_in_place,
     weighted_mgs_project, woodbury_update,
 };
 
@@ -105,6 +106,27 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
     qr4.solve_x_xtx_inv_contrasts_with_ws(contrasts.as_ref(), con_m2.as_mut(), Par::Seq, &mut ws)
         .map_err(|e| e.to_string())?;
 
+    // ColPivQr compact-WY Q actions (q_cols[_into], apply_q_left[_into], apply_q_transpose_left[_into]).
+    let cp_q_thin = qr1.q_cols(0..p).map_err(|e| e.to_string())?;
+    let mut cp_q_in = Mat::zeros(m, p);
+    qr1.q_cols_into(0..p, cp_q_in.as_mut(), &mut ws)
+        .map_err(|e| e.to_string())?;
+    let cp_qy = qr1
+        .apply_q_left(y_mat.as_ref())
+        .map_err(|e| e.to_string())?;
+    let mut cp_qy_in = Mat::zeros(m, k);
+    qr1.apply_q_left_into(y_mat.as_ref(), cp_qy_in.as_mut(), &mut ws)
+        .map_err(|e| e.to_string())?;
+    let cp_qty = qr1
+        .apply_q_transpose_left(cp_qy.as_ref())
+        .map_err(|e| e.to_string())?;
+    let mut cp_qty_in = Mat::zeros(m, k);
+    qr1.apply_q_transpose_left_into(cp_qy_in.as_ref(), cp_qty_in.as_mut(), &mut ws)
+        .map_err(|e| e.to_string())?;
+    let x_perm = Mat::from_fn(m, p, |i, j| x[(i, qr1.pivot_order()[j])]);
+    let cp_qr_recon =
+        blas::gemm(cp_q_thin.as_ref(), qr1.r_factor(), Par::Seq).map_err(|e| e.to_string())?;
+
     let left_f = col_to_faer_mat(left.as_slice());
     let right_f = col_to_faer_mat(right.as_slice());
     let bil_f = (left_f.transpose() * &xtx_inv_f * &right_f)[(0, 0)];
@@ -136,7 +158,13 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
         .max(rel_scalar(bil2, bil_f))
         .max(rel_vec_diff(&con1, &con1_f))
         .max(rel_frob_diff_ls_vs_faer(con_m1.as_ref(), conm_f.as_ref()))
-        .max(rel_frob_diff_ls_vs_faer(con_m2.as_ref(), conm_f.as_ref()));
+        .max(rel_frob_diff_ls_vs_faer(con_m2.as_ref(), conm_f.as_ref()))
+        .max(ortho_err(cp_q_thin.as_ref())?)
+        .max(rel_frob_diff_ls(cp_q_in.as_ref(), cp_q_thin.as_ref()))
+        .max(rel_frob_diff_ls(cp_qr_recon.as_ref(), x_perm.as_ref()))
+        .max(rel_frob_diff_ls(cp_qy_in.as_ref(), cp_qy.as_ref()))
+        .max(rel_frob_diff_ls(cp_qty.as_ref(), y_mat.as_ref()))
+        .max(rel_frob_diff_ls(cp_qty_in.as_ref(), y_mat.as_ref()));
 
     // UnpivotedQr::factor_into & q_cols_into.
     let mut uq_buf = UnpivotedQrBuffer::default();
@@ -155,9 +183,58 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
     uq_ref
         .apply_q_transpose_left_in_place(q_rhs.as_mut(), &mut ws)
         .map_err(|e| e.to_string())?;
-    let e_uqr = rel_frob_diff_ls(q_in.as_ref(), q_owned.as_ref())
+    let e_uqr_base = rel_frob_diff_ls(q_in.as_ref(), q_owned.as_ref())
         .max(ortho_err(q_in.as_ref())?)
         .max(rel_frob_diff_ls(q_rhs.as_ref(), y_mat.as_ref()));
+
+    // Blocked *tpqrt triangular QR merge & triangular+panel update.
+    let x_half1 = x.as_ref().subrows(0, m / 2).map_err(|e| e.to_string())?;
+    let x_half2 = x
+        .as_ref()
+        .subrows(m / 2, m - m / 2)
+        .map_err(|e| e.to_string())?;
+    let r_h1 = UnpivotedQr::factor(x_half1)
+        .map_err(|e| e.to_string())?
+        .r_factor()
+        .to_owned_mat();
+    let r_h2 = UnpivotedQr::factor(x_half2)
+        .map_err(|e| e.to_string())?
+        .r_factor()
+        .to_owned_mat();
+    let r_merged_owned =
+        merge_triangular_qr(r_h1.as_ref(), r_h2.as_ref()).map_err(|e| e.to_string())?;
+    let mut r_merged_into = Mat::zeros(p, p);
+    merge_triangular_qr_into(
+        r_h1.as_ref(),
+        r_h2.as_ref(),
+        r_merged_into.as_mut(),
+        &mut ws,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut r_panel_upd = r_h1.clone();
+    update_triangular_qr_panel_in_place(r_panel_upd.as_mut(), x_half2, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let gram_merged = blas::gemm(
+        r_merged_owned.as_ref().transpose(),
+        r_merged_owned.as_ref(),
+        Par::Seq,
+    )
+    .map_err(|e| e.to_string())?;
+    let gram_panel = blas::gemm(
+        r_panel_upd.as_ref().transpose(),
+        r_panel_upd.as_ref(),
+        Par::Seq,
+    )
+    .map_err(|e| e.to_string())?;
+    let xtx_ls =
+        blas::gemm(x.as_ref().transpose(), x.as_ref(), Par::Seq).map_err(|e| e.to_string())?;
+    let e_uqr = e_uqr_base
+        .max(rel_frob_diff_ls(
+            r_merged_into.as_ref(),
+            r_merged_owned.as_ref(),
+        ))
+        .max(rel_frob_diff_ls(gram_merged.as_ref(), xtx_ls.as_ref()))
+        .max(rel_frob_diff_ls(gram_panel.as_ref(), xtx_ls.as_ref()));
 
     // SmallQr::solve_ls_into_from_factor & solve_ls_mat_into.
     let sqr = SmallQr::factor(x.as_ref(), 1e-12).map_err(|e| e.to_string())?;
@@ -348,8 +425,26 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
                     &mut ws,
                 )
                 .map_err(|e| e.to_string())?;
+                let cq = q1.q_cols(0..p).map_err(|e| e.to_string())?;
+                q1.q_cols_into(0..p, cp_q_in.as_mut(), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                let cqy = q1
+                    .apply_q_left(black_box(y_mat.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                q1.apply_q_left_into(black_box(y_mat.as_ref()), cp_qy_in.as_mut(), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                let cqty = q1
+                    .apply_q_transpose_left(black_box(y_mat.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                q1.apply_q_transpose_left_into(
+                    black_box(y_mat.as_ref()),
+                    cp_qty_in.as_mut(),
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
                 black_box((
-                    sm, xp, hd, ri, bl1, bl2, c1, &b_in, &b_mat_in, &con_m1, &con_m2,
+                    sm, xp, hd, ri, bl1, bl2, c1, cq, cqy, cqty, &b_in, &b_mat_in, &con_m1,
+                    &con_m2, &cp_q_in, &cp_qy_in, &cp_qty_in,
                 ));
                 Ok(())
             },
@@ -397,7 +492,35 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
                     &mut ws,
                 )
                 .map_err(|e| e.to_string())?;
-                black_box((qc, &q_in, &q_rhs, &sb_col, &sb_mat));
+                let rm = merge_triangular_qr(black_box(r_h1.as_ref()), black_box(r_h2.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                merge_triangular_qr_into(
+                    black_box(r_h1.as_ref()),
+                    black_box(r_h2.as_ref()),
+                    r_merged_into.as_mut(),
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                r_panel_upd
+                    .as_mut()
+                    .copy_from(r_h1.as_ref())
+                    .map_err(|e| e.to_string())?;
+                update_triangular_qr_panel_in_place(
+                    r_panel_upd.as_mut(),
+                    black_box(x_half2),
+                    &mut ws,
+                )
+                .map_err(|e| e.to_string())?;
+                black_box((
+                    qc,
+                    rm,
+                    &q_in,
+                    &q_rhs,
+                    &sb_col,
+                    &sb_mat,
+                    &r_merged_into,
+                    &r_panel_upd,
+                ));
                 Ok(())
             },
             || {
