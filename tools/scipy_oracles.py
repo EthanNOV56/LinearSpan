@@ -900,6 +900,112 @@ def wave4_scipy():
             logdet=ld_err,
         )
 
+    # 3. WeightedOrthogonalProjector (#36) vs dense expanded weighted SVD/QR on [E, X].
+    for label, m, nb, k, k_rhs, kappa_x, tol in (
+        ("None 72x10", 72, 0, 10, 4, 10.0, 1e-12),
+        ("Const 72x10", 72, 1, 10, 4, 50.0, 1e-12),
+        ("Part k1e8 96x26", 96, 16, 10, 5, 1e8, 1e-12),
+        ("Part rank_def", 80, 12, 10, 3, 25.0, 1e-12),
+        ("Part k0 60x10", 60, 10, 0, 4, 1.0, 1e-12),
+    ):
+        w = read(m)
+        if nb > 0:
+            e_mat = read(m, nb).reshape(m, nb)
+        else:
+            e_mat = np.zeros((m, 0))
+        if k > 0:
+            x_mat = read(m, k).reshape(m, k)
+        else:
+            x_mat = np.zeros((m, 0))
+        y = read(m)
+        y_mat = read(m, k_rhs).reshape(m, k_rhs)
+        yp = read(m)
+        yp_ip = read(m)
+        ym = read(m, k_rhs).reshape(m, k_rhs)
+        ym_in = read(m, k_rhs).reshape(m, k_rhs)
+        ranks = read(4)
+
+        sw = np.sqrt(w)
+        e_active = (
+            e_mat[:, np.sum(e_mat, axis=0) > 0] if nb > 0 else np.zeros((m, 0))
+        )
+        ind_rank_ref = int(e_active.shape[1])
+        q_e = (
+            la.qr(sw[:, None] * e_active, mode="economic")[0]
+            if ind_rank_ref > 0
+            else np.zeros((m, 0))
+        )
+        if k > 0:
+            xw = sw[:, None] * x_mat
+            xw_perp = xw - q_e @ (q_e.T @ xw) if ind_rank_ref > 0 else xw
+            xnorms = np.sqrt(np.sum(xw_perp * xw_perp, axis=0))
+            xw_keep = xw_perp[:, xnorms > 1e-12 * max(float(np.max(np.abs(xw))), 1e-300)]
+            if xw_keep.shape[1] > 0:
+                knorms = np.sqrt(np.sum(xw_keep * xw_keep, axis=0))
+                u_x, s_x, _ = la.svd(xw_keep / knorms[None, :], full_matrices=False)
+                u_x_act = u_x[:, s_x > 1e-11 * s_x[0]]
+            else:
+                u_x_act = np.zeros((m, 0))
+        else:
+            u_x_act = np.zeros((m, 0))
+        u_act = np.hstack([q_e, u_x_act])
+        rank_ref = int(u_act.shape[1])
+
+        sw_y = sw * y
+        yp_ref = (sw_y - u_act @ (u_act.T @ sw_y)) / sw
+        sw_ym = sw[:, None] * y_mat
+        ym_ref = (sw_ym - u_act @ (u_act.T @ sw_ym)) / sw[:, None]
+
+        # On full-rank [E_active, X], also cross-check directly against single-call dense
+        # LAPACK Householder QR on raw W^{1/2} [E_active, X].
+        dense_qr_err = 0.0
+        if rank_ref == ind_rank_ref + k and rank_ref > 0:
+            ex_raw = sw[:, None] * np.hstack([e_active, x_mat])
+            q_full, _ = la.qr(ex_raw, mode="economic")
+            yp_qr = (sw_y - q_full @ (q_full.T @ sw_y)) / sw
+            dense_qr_err = relative(la.norm(sw * yp), la.norm(sw * yp_qr))
+
+        # Orthogonality bounds from #36:
+        # |sum_{i in b} w_i y_perp_i| <= 1e-12 * (sum_{i in b} w_i) * ||y||_inf
+        y_inf = max(float(np.max(np.abs(y))), 1e-300)
+        e_orth = 0.0
+        for b in range(nb):
+            mask = e_mat[:, b] > 0.5
+            if np.any(mask):
+                sb = float(np.sum(w[mask]))
+                bsum = abs(float(np.sum(w[mask] * yp[mask])))
+                e_orth = max(e_orth, bsum / (sb * y_inf))
+        # |<y_perp, x_j>_W| <= 1e-12 * ||y||_W * ||x_j||_W
+        y_wn = float(np.sqrt(np.sum(w * y * y)))
+        x_orth = 0.0
+        for j in range(k):
+            xj = x_mat[:, j]
+            x_wn = float(np.sqrt(np.sum(w * xj * xj)))
+            if y_wn * x_wn > 0:
+                x_orth = max(x_orth, abs(float(np.sum(w * yp * xj))) / (y_wn * x_wn))
+
+        vec_scale = max(kappa_x, 1.0)
+        rss_err = relative(la.norm(sw * yp), la.norm(sw * yp_ref))
+        rss_mat_err = relative(
+            np.sqrt(np.sum((sw[:, None] * ym) ** 2, axis=0)),
+            np.sqrt(np.sum((sw[:, None] * ym_ref) ** 2, axis=0)),
+        )
+
+        yield f"WOrthProj {label}", tol, dict(
+            proj=relative(sw * yp, sw * yp_ref) / vec_scale,
+            proj_ip=relative(yp_ip, yp),
+            proj_mat=relative(sw[:, None] * ym, sw[:, None] * ym_ref) / vec_scale,
+            proj_mat_in=relative(ym_in, ym),
+            rss=rss_err / vec_scale,
+            rss_mat=rss_mat_err / vec_scale,
+            dense_qr=dense_qr_err / vec_scale,
+            e_orth=e_orth,
+            x_orth=x_orth,
+            rank_err=abs(float(ranks[2]) - float(rank_ref))
+            + abs(float(ranks[0]) - float(ind_rank_ref))
+            + abs(float(ranks[0] + ranks[1] + ranks[3]) - float(m)),
+        )
+
 
 def exact_solve(a, b):
     """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""

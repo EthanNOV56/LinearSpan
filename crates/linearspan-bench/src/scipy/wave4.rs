@@ -1,6 +1,9 @@
-//! Wave 4 independent NumPy/SciPy differential fixtures (`LowRankWoodbury` `#35`).
+//! Wave 4 independent NumPy/SciPy differential fixtures (`LowRankWoodbury` `#35`,
+//! `WeightedOrthogonalProjector` `#36`).
 
-use linearspan::{LowRankWoodbury, Mat, Par, Workspace};
+use linearspan::{
+    IndicatorSubspace, LowRankWoodbury, Mat, Par, WeightedOrthogonalProjector, Workspace,
+};
 
 use crate::data::{gen_col, gen_dense, gen_spd};
 
@@ -140,6 +143,167 @@ impl Fixtures {
             self.matrix(sol_mat.as_ref());
             self.matrix(sol_mat_in.as_ref());
             self.vector(&[wb_auto.log_det()]);
+        }
+
+        // 3. WeightedOrthogonalProjector (`#36`) across:
+        //    - None (unweighted, full-rank, m=72, k=10, k_rhs=4)
+        //    - Constant (weighted kappa(W)=1e4, m=72, k=10, k_rhs=4)
+        //    - Partition (weighted kappa(W)=1e6, kappa(X)=1e8, m=96, B=16 with empty & singleton
+        //      blocks, k=10, k_rhs=5)
+        //    - Partition collinear + piecewise-constant + k=0 edge cases (m=80, B=12, k=10, k_rhs=3)
+        for (case_id, m, num_blocks, k, k_rhs, kappa_x, kappa_w, rank_def) in [
+            (
+                0_usize, 72_usize, 0_usize, 10_usize, 4_usize, 10.0_f64, 1.0_f64, false,
+            ),
+            (1, 72, 1, 10, 4, 50.0, 1e4, false),
+            (2, 96, 16, 10, 5, 1e8, 1e6, false),
+            (3, 80, 12, 10, 3, 25.0, 100.0, true),
+            (4, 60, 10, 0, 4, 1.0, 50.0, false),
+        ] {
+            // Build block_ids: for num_blocks >= 2 include 2 empty blocks (1, 5) and 2 singleton
+            // blocks (3 at row 0, 7 at row 1).
+            let block_ids: Vec<usize> = if num_blocks <= 1 {
+                vec![0; m]
+            } else {
+                (0..m)
+                    .map(|i| match i {
+                        0 => 3 % num_blocks,
+                        1 => 7 % num_blocks,
+                        _ => {
+                            let mut b = (i * 7 + 2) % num_blocks;
+                            if b == 1 || b == 5 || b == (3 % num_blocks) || b == (7 % num_blocks) {
+                                b = (b + 2) % num_blocks;
+                                if b == 1
+                                    || b == 5
+                                    || b == (3 % num_blocks)
+                                    || b == (7 % num_blocks)
+                                {
+                                    b = 0;
+                                }
+                            }
+                            b
+                        }
+                    })
+                    .collect()
+            };
+
+            let weights: Vec<f64> = (0..m)
+                .map(|i| {
+                    if kappa_w == 1.0 {
+                        1.0
+                    } else {
+                        let t = ((i * 17 + 3) % m) as f64 / ((m - 1) as f64);
+                        kappa_w.powf(t - 0.5)
+                    }
+                })
+                .collect();
+
+            let w_sum_sqrt = weights.iter().sum::<f64>().sqrt();
+            let block_scale = 1.5 / (w_sum_sqrt * (num_blocks.max(1) as f64));
+
+            // Build X with controlled singular spectrum kappa_x (and collinear/piecewise-constant
+            // columns when `rank_def` is set). Scale the piecewise-constant block shift by the
+            // scalar `block_scale` so it remains strictly constant within each block while keeping
+            // ||P_E^W X||_W = O(1) so kappa_W([E D_E^{-1/2}, X]) == kappa_x.
+            let mut x = if k == 0 {
+                Mat::zeros(m, 0)
+            } else {
+                let u_f =
+                    crate::data::ls_to_faer(gen_dense(m, k, 4301 + case_id as u64 * 10).as_ref())
+                        .qr()
+                        .compute_thin_Q();
+                let v_f =
+                    crate::data::ls_to_faer(gen_dense(k, k, 4302 + case_id as u64 * 10).as_ref())
+                        .qr()
+                        .compute_thin_Q();
+                Mat::from_fn(m, k, |i, j| {
+                    let mut val = 0.0_f64;
+                    for l in 0..k {
+                        let sv = kappa_x.powf(-(l as f64) / ((k - 1).max(1) as f64));
+                        val += u_f[(i, l)] * sv * v_f[(j, l)];
+                    }
+                    val / weights[i].sqrt() + block_scale * ((block_ids[i] + 1) as f64)
+                })
+            };
+            if rank_def && k >= 6 {
+                for i in 0..m {
+                    // Piecewise-constant on partition blocks
+                    x[(i, 2)] = block_scale * ((block_ids[i] as f64) * 3.25 - 1.5);
+                    // Exact duplicate
+                    x[(i, 5)] = x[(i, 0)];
+                    // Linear combination of basis columns + block indicator
+                    x[(i, 8)] = 1.75 * x[(i, 1)] - 0.5 * x[(i, 3)]
+                        + 2.0 * block_scale * (block_ids[i] as f64);
+                }
+            }
+
+            let indicator = match case_id {
+                0 => IndicatorSubspace::None,
+                1 => IndicatorSubspace::Constant,
+                _ => IndicatorSubspace::Partition {
+                    block_ids: &block_ids,
+                    num_blocks,
+                },
+            };
+            let w_opt = if case_id == 0 {
+                None
+            } else {
+                Some(weights.as_slice())
+            };
+
+            let y_raw = gen_col(m, 4303 + case_id as u64 * 10);
+            // Add large in-subspace signal so projection experiences real cancellation
+            let y_vec: Vec<f64> = (0..m)
+                .map(|i| {
+                    let mut s = y_raw[i] + 2.5 * (block_ids[i] as f64 + 1.0);
+                    if k > 0 {
+                        s += 1.5 * x[(i, 0)];
+                    }
+                    s
+                })
+                .collect();
+            let y_mat = gen_dense(m, k_rhs, 4304 + case_id as u64 * 10);
+
+            let proj = WeightedOrthogonalProjector::build(m, indicator, w_opt, x.as_ref(), None)?;
+            let yp = proj.project(&y_vec)?;
+            let mut yp_ip = y_vec.clone();
+            proj.project_in_place(&mut yp_ip, &mut ws)?;
+            let ym = proj.project_mat(y_mat.as_ref())?;
+            let mut ym_into = Mat::from_fn_row_major(m, k_rhs, |_, _| 0.0);
+            proj.project_mat_into(y_mat.as_ref(), ym_into.as_mut(), &mut ws)?;
+
+            // Build dense E matrix (m x num_blocks) for SciPy reference
+            let e_mat = if num_blocks == 0 {
+                Mat::zeros(m, 0)
+            } else {
+                Mat::from_fn(
+                    m,
+                    num_blocks,
+                    |i, b| {
+                        if block_ids[i] == b { 1.0 } else { 0.0 }
+                    },
+                )
+            };
+
+            self.vector(&weights);
+            if num_blocks > 0 {
+                self.matrix(e_mat.as_ref());
+            }
+            if k > 0 {
+                self.matrix(x.as_ref());
+            }
+            self.vector(&y_vec);
+            self.matrix(y_mat.as_ref());
+            self.vector(yp.as_slice());
+            self.vector(&yp_ip);
+            self.matrix(ym.as_ref());
+            self.matrix(ym_into.as_ref());
+            self.vector(&[
+                proj.indicator_rank() as f64,
+                proj.basis_rank() as f64,
+                proj.subspace_rank() as f64,
+                proj.complement_dim() as f64,
+            ]);
         }
 
         Ok(())

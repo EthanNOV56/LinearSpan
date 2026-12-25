@@ -7,13 +7,14 @@ use std::hint::black_box;
 use faer::Side;
 use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
 use linearspan::{
-    Col, ColPivQr, ColPivQrBuffer, GenSymEig, GivensQrState, Mat, Par, RealSchur, SmallQr, SymEig,
-    SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis,
-    Workspace, blas, givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao,
-    khatri_rao_into, kronecker, kronecker_into, merge_triangular_qr, merge_triangular_qr_into,
-    orthonormal_basis, real_eigenvalues, scale_upper_col_pow2_in_place,
-    solve_discrete_lyapunov_into, solve_symmetric_toeplitz, update_triangular_qr_panel_in_place,
-    weighted_mgs_project, woodbury_update,
+    Col, ColPivQr, ColPivQrBuffer, GenSymEig, GivensQrState, IndicatorSubspace, Mat, Par,
+    RealSchur, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr,
+    UnpivotedQrBuffer, WeightedMgsBasis, WeightedOrthogonalProjector, Workspace, blas,
+    givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao, khatri_rao_into,
+    kronecker, kronecker_into, merge_triangular_qr, merge_triangular_qr_into, orthonormal_basis,
+    real_eigenvalues, scale_upper_col_pow2_in_place, solve_discrete_lyapunov_into,
+    solve_symmetric_toeplitz, update_triangular_qr_panel_in_place, weighted_mgs_project,
+    woodbury_update,
 };
 
 use crate::bench::Baseline;
@@ -337,7 +338,69 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
         .max(rel_vec_diff(r_mgs4.as_slice(), &w_res_ref))
         .max(ortho_err(ob.as_ref())?);
 
-    let max_err = e_cpqr.max(e_uqr).max(e_sqr).max(e_giv).max(e_mgs);
+    // WeightedOrthogonalProjector + IndicatorSubspace (`#36`).
+    let n_blocks = 6_usize;
+    let block_ids: Vec<usize> = (0..m).map(|i| (i * 5 + 1) % n_blocks).collect();
+    let wop = WeightedOrthogonalProjector::build(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks: n_blocks,
+        },
+        Some(&weights),
+        x.as_ref(),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let r_wop1 = wop.project(y.as_slice()).map_err(|e| e.to_string())?;
+    let mut r_wop2 = y.as_slice().to_vec();
+    let mut wop_ws =
+        Workspace::with_capacity_bytes(wop.workspace_bytes()).map_err(|e| e.to_string())?;
+    wop.project_in_place(&mut r_wop2, &mut wop_ws)
+        .map_err(|e| e.to_string())?;
+    let rm_wop1 = wop.project_mat(y_mat.as_ref()).map_err(|e| e.to_string())?;
+    let mut rm_wop2 = Mat::zeros(m, k);
+    let mut wop_mws = Workspace::with_capacity_bytes(
+        wop.project_mat_workspace_bytes(k)
+            .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    wop.project_mat_into(y_mat.as_ref(), rm_wop2.as_mut(), &mut wop_mws)
+        .map_err(|e| e.to_string())?;
+
+    let sw_ex = faer::Mat::from_fn(m, n_blocks + p, |i, j| {
+        if j < n_blocks {
+            if block_ids[i] == j { sw[i] } else { 0.0 }
+        } else {
+            sw[i] * x[(i, j - n_blocks)]
+        }
+    });
+    let sw_ymat = faer::Mat::from_fn(m, k, |i, j| sw[i] * y_mat[(i, j)]);
+    let ex_cpqr = sw_ex.col_piv_qr();
+    let ex_fit_y = &sw_ex * ex_cpqr.solve_lstsq(&sw_y);
+    let ex_res_y: Vec<f64> = (0..m)
+        .map(|i| (sw_y[(i, 0)] - ex_fit_y[(i, 0)]) / sw[i])
+        .collect();
+    let ex_fit_ym = &sw_ex * ex_cpqr.solve_lstsq(&sw_ymat);
+    let ex_res_ym = faer::Mat::from_fn(m, k, |i, j| (sw_ymat[(i, j)] - ex_fit_ym[(i, j)]) / sw[i]);
+
+    let e_wop = rel_vec_diff(r_wop1.as_slice(), &ex_res_y)
+        .max(rel_vec_diff(&r_wop2, &ex_res_y))
+        .max(rel_frob_diff_ls_vs_faer(
+            rm_wop1.as_ref(),
+            ex_res_ym.as_ref(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            rm_wop2.as_ref(),
+            ex_res_ym.as_ref(),
+        ));
+
+    let max_err = e_cpqr
+        .max(e_uqr)
+        .max(e_sqr)
+        .max(e_giv)
+        .max(e_mgs)
+        .max(e_wop);
     check_tol("QR/Givens/MGS extended", max_err, DENSE_TOL)?;
     runner.record_oracle(
         "Dense QR, GivensQrState & MGS all",
@@ -604,6 +667,51 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
             },
         )?;
         runner.record_bench("dense GivensQrState & MGS 48x12", t_ls, t_f, Baseline::Faer);
+
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            4,
+            || {
+                let p0 = WeightedOrthogonalProjector::build(
+                    m,
+                    IndicatorSubspace::Partition {
+                        block_ids: &block_ids,
+                        num_blocks: n_blocks,
+                    },
+                    Some(&weights),
+                    black_box(x.as_ref()),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                let pr1 = p0
+                    .project(black_box(y.as_slice()))
+                    .map_err(|e| e.to_string())?;
+                r_wop2.copy_from_slice(y.as_slice());
+                p0.project_in_place(&mut r_wop2, &mut wop_ws)
+                    .map_err(|e| e.to_string())?;
+                let prm = p0
+                    .project_mat(black_box(y_mat.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                p0.project_mat_into(black_box(y_mat.as_ref()), rm_wop2.as_mut(), &mut wop_mws)
+                    .map_err(|e| e.to_string())?;
+                black_box((pr1, prm, &r_wop2, &rm_wop2));
+                Ok(())
+            },
+            || {
+                let f = sw_ex.col_piv_qr();
+                let s1 = f.solve_lstsq(&sw_y);
+                let sm = f.solve_lstsq(&sw_ymat);
+                black_box((s1, sm));
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "dense WeightedOrthogonalProjector 48x(6+12)",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
     }
     Ok(())
 }

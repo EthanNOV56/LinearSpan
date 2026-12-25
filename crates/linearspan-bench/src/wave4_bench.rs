@@ -11,6 +11,17 @@
 //!      `faer::linalg::matmul::matmul` + `S.llt(Side::Lower)` + `faer` matmul/solve) across both
 //!      factorization (`1T` and `4T`), 16 repeated single-RHS `solve_in_place` calls, and BLAS-3
 //!      multi-RHS `solve_mat_into` (`k = 16`).
+//!
+//! Wave 4b (`#36` — `WeightedOrthogonalProjector` + `IndicatorSubspace`):
+//! - Build + projection onto $(\operatorname{span}(E) + \operatorname{span}(X))^{\perp_W}$ at
+//!   `(m = 2000, B = 100, k = 10)` and `(m = 5000, B = 200, k = 12)` vs:
+//!   1. Dense expanded `faer 0.23.2` Householder QR on pre-materialized
+//!      $W^{1/2}[E, X] \in \mathbb{R}^{m \times (B + k)}$, quantifying the $O(m k^2)$ vs
+//!      $O(m (B + k)^2)$ algorithmic speedup without $m \times (B + k)$ materialization.
+//!   2. Idiomatic `faer 0.23.2` partitioned projector (weighted block-average removal +
+//!      `faer` thin QR `compute_thin_Q()` + `faer::linalg::matmul::matmul` projection) across
+//!      `build`, 16 repeated single-RHS `project_in_place` calls, and BLAS-3 multi-RHS
+//!      `project_mat_into` (`ncols = 16`).
 
 #![allow(
     clippy::print_stdout,
@@ -20,9 +31,11 @@
 use std::hint::black_box;
 
 use faer::linalg::matmul::{self as faer_matmul};
-use faer::linalg::solvers::Solve;
+use faer::linalg::solvers::{Solve, SolveLstsq};
 use faer::{Accum, Side};
-use linearspan::{LowRankWoodbury, Mat, Par, Workspace, blas};
+use linearspan::{
+    IndicatorSubspace, LowRankWoodbury, Mat, Par, WeightedOrthogonalProjector, Workspace, blas,
+};
 
 use crate::bench::{Baseline, fmt_time};
 use crate::data::{
@@ -268,6 +281,35 @@ fn warm_up() -> Result<(), String> {
             y_f[(i, 0)] = rhs[i];
         }
         fb.solve_in_place(&mut y_f, &mut t_f);
+        black_box(&y_f);
+    }
+
+    let block_ids: Vec<usize> = (0..n).map(|i| i % 16).collect();
+    let weights: Vec<f64> = (0..n).map(|i| 0.5 + 0.1 * (i % 13) as f64).collect();
+    let x_proj = gen_dense(n, 8, 4003);
+    let x_proj_f = ls_to_faer(x_proj.as_ref());
+    for _ in 0..8 {
+        let proj = WeightedOrthogonalProjector::build(
+            n,
+            IndicatorSubspace::Partition {
+                block_ids: &block_ids,
+                num_blocks: 16,
+            },
+            Some(&weights),
+            x_proj.as_ref(),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        rhs_work.copy_from_slice(rhs.as_slice());
+        proj.project_in_place(&mut rhs_work, &mut ws)
+            .map_err(|e| e.to_string())?;
+        black_box(&rhs_work);
+
+        let fp = FaerPartitionedProjector::build(&block_ids, 16, &weights, x_proj_f.as_ref());
+        for i in 0..n {
+            y_f[(i, 0)] = rhs[i];
+        }
+        fp.project_in_place(&mut y_f, &mut t_f, &mut [0.0; 16]);
         black_box(&y_f);
     }
     Ok(())
@@ -620,5 +662,425 @@ pub(crate) fn run(tsv: bool) -> Result<(), String> {
         threads: 1,
     };
     bench_woodbury_vs_dense_faer_cholesky(rep)?;
-    bench_woodbury_vs_faer_capacitance(tsv)
+    bench_woodbury_vs_faer_capacitance(tsv)?;
+    faer::set_global_parallelism(faer::Par::Seq);
+    bench_projector_vs_dense_expanded_faer_qr(rep)?;
+    bench_projector_vs_faer_partitioned_qr(rep)
+}
+
+/// Idiomatic `faer 0.23.2` partitioned orthogonal complement projector: removes weighted block
+/// averages in $O(m)$, factors $W^{1/2} \tilde{X} = \tilde{Q} R$ via `faer` Householder QR
+/// (`compute_thin_Q`), and projects via pre-scaled $Q = W^{-1/2} \tilde{Q}$ and
+/// $Q_W = W^{1/2} \tilde{Q}$ using `faer::linalg::matmul::matmul`.
+struct FaerPartitionedProjector {
+    block_ids: Vec<usize>,
+    weights: Vec<f64>,
+    inv_block_w: Vec<f64>,
+    q_mat: faer::Mat<f64>,
+    qw_mat: faer::Mat<f64>,
+}
+
+impl FaerPartitionedProjector {
+    fn build(
+        block_ids: &[usize],
+        num_blocks: usize,
+        weights: &[f64],
+        x: faer::MatRef<'_, f64>,
+    ) -> Self {
+        let (m, k) = (x.nrows(), x.ncols());
+        let mut block_w = vec![0.0_f64; num_blocks];
+        for (&b, &wi) in block_ids.iter().zip(weights) {
+            block_w[b] += wi;
+        }
+        let inv_block_w: Vec<f64> = block_w
+            .into_iter()
+            .map(|s| if s > 0.0 { 1.0 / s } else { 0.0 })
+            .collect();
+
+        let mut sw = Vec::with_capacity(m);
+        let mut inv_sw = Vec::with_capacity(m);
+        for &wi in weights {
+            let r = wi.sqrt();
+            sw.push(r);
+            inv_sw.push(1.0 / r);
+        }
+
+        let mut wx_tilde = faer::Mat::<f64>::zeros(m, k);
+        let mut sums = vec![0.0_f64; num_blocks];
+        for j in 0..k {
+            sums.fill(0.0);
+            for i in 0..m {
+                sums[block_ids[i]] += weights[i] * x[(i, j)];
+            }
+            for (s, &iw) in sums.iter_mut().zip(&inv_block_w) {
+                *s *= iw;
+            }
+            for i in 0..m {
+                wx_tilde[(i, j)] = sw[i] * (x[(i, j)] - sums[block_ids[i]]);
+            }
+        }
+
+        let q_tilde = wx_tilde.qr().compute_thin_Q();
+        let q_mat = faer::Mat::from_fn(m, k, |i, j| inv_sw[i] * q_tilde[(i, j)]);
+        let qw_mat = faer::Mat::from_fn(m, k, |i, j| sw[i] * q_tilde[(i, j)]);
+        Self {
+            block_ids: block_ids.to_vec(),
+            weights: weights.to_vec(),
+            inv_block_w,
+            q_mat,
+            qw_mat,
+        }
+    }
+
+    fn apply_blocks_col(&self, y: &mut faer::Mat<f64>, col: usize, sums: &mut [f64]) {
+        sums.fill(0.0);
+        for (i, (&b, &wi)) in self.block_ids.iter().zip(&self.weights).enumerate() {
+            sums[b] += wi * y[(i, col)];
+        }
+        for (s, &iw) in sums.iter_mut().zip(&self.inv_block_w) {
+            *s *= iw;
+        }
+        for (i, &b) in self.block_ids.iter().enumerate() {
+            y[(i, col)] -= sums[b];
+        }
+    }
+
+    fn project_in_place(
+        &self,
+        y: &mut faer::Mat<f64>,
+        coeff_scratch: &mut faer::Mat<f64>,
+        block_sums: &mut [f64],
+    ) {
+        let r = self.q_mat.ncols();
+        for _ in 0..2 {
+            self.apply_blocks_col(y, 0, block_sums);
+            faer_matmul::matmul(
+                coeff_scratch.as_mut().subrows_mut(0, r),
+                Accum::Replace,
+                self.qw_mat.transpose(),
+                y.as_ref(),
+                1.0,
+                faer::Par::Seq,
+            );
+            faer_matmul::matmul(
+                y.as_mut(),
+                Accum::Add,
+                &self.q_mat,
+                coeff_scratch.as_ref().subrows(0, r),
+                -1.0,
+                faer::Par::Seq,
+            );
+        }
+    }
+
+    fn project_mat_into(
+        &self,
+        y: faer::MatRef<'_, f64>,
+        out: &mut faer::Mat<f64>,
+        coeff_scratch: &mut faer::Mat<f64>,
+        block_sums: &mut [f64],
+    ) {
+        out.copy_from(y);
+        for _ in 0..2 {
+            for j in 0..out.ncols() {
+                self.apply_blocks_col(out, j, block_sums);
+            }
+            faer_matmul::matmul(
+                coeff_scratch.as_mut(),
+                Accum::Replace,
+                self.qw_mat.transpose(),
+                out.as_ref(),
+                1.0,
+                faer::Par::Seq,
+            );
+            faer_matmul::matmul(
+                out.as_mut(),
+                Accum::Add,
+                &self.q_mat,
+                coeff_scratch.as_ref(),
+                -1.0,
+                faer::Par::Seq,
+            );
+        }
+    }
+}
+
+fn bench_projector_vs_dense_expanded_faer_qr(rep: Wave4Reporter) -> Result<(), String> {
+    rep.section(
+        "Wave 4b (#36): WeightedOrthogonalProjector vs Dense Expanded [E, X] faer QR (Seq, 1T)",
+    );
+
+    for &(m, num_blocks, k, samples) in &[
+        (2000_usize, 100_usize, 10_usize, 4_usize),
+        (5000, 200, 12, 4),
+    ] {
+        let block_ids: Vec<usize> = (0..m).map(|i| (i * 13 + 7) % num_blocks).collect();
+        let weights: Vec<f64> = (0..m)
+            .map(|i| 0.5 + 0.05 * ((i * 11 + 3) % 29) as f64)
+            .collect();
+        let sw: Vec<f64> = weights.iter().map(|&w| w.sqrt()).collect();
+        let inv_sw: Vec<f64> = sw.iter().map(|&s| 1.0 / s).collect();
+
+        let x = gen_dense(m, k, 5100 + m as u64);
+        let y = gen_col(m, 5200 + m as u64);
+
+        // Pre-materialize W^{1/2}[E, X] and W^{1/2} y out-of-timer so the dense QR baseline
+        // measures pure (m x (B + k)) factorization + least-squares residual recovery.
+        let p_exp = num_blocks + k;
+        let sw_ex = faer::Mat::from_fn(m, p_exp, |i, j| {
+            if j < num_blocks {
+                if block_ids[i] == j { sw[i] } else { 0.0 }
+            } else {
+                sw[i] * x[(i, j - num_blocks)]
+            }
+        });
+        let sw_y = faer::Mat::from_fn(m, 1, |i, _| sw[i] * y[i]);
+
+        let proj_check = WeightedOrthogonalProjector::build(
+            m,
+            IndicatorSubspace::Partition {
+                block_ids: &block_ids,
+                num_blocks,
+            },
+            Some(&weights),
+            x.as_ref(),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let y_ls = proj_check
+            .project(y.as_slice())
+            .map_err(|e| e.to_string())?;
+
+        let qr_f = sw_ex.qr();
+        let fit_f = &sw_ex * qr_f.solve_lstsq(&sw_y);
+        let y_ref: Vec<f64> = (0..m)
+            .map(|i| (sw_y[(i, 0)] - fit_f[(i, 0)]) * inv_sw[i])
+            .collect();
+        let err = rel_vec_diff(y_ls.as_slice(), &y_ref);
+        if !err.is_finite() || err > DENSE_TOL {
+            return Err(format!(
+                "Projector vs dense expanded faer QR m={m} B={num_blocks} k={k} err={err:e}"
+            ));
+        }
+
+        let mut fit_work = faer::Mat::<f64>::zeros(m, 1);
+        let mut res_work = vec![0.0_f64; m];
+        let (t_ls, t_f) = pair(
+            1,
+            samples,
+            1,
+            || {
+                let p = WeightedOrthogonalProjector::build(
+                    m,
+                    IndicatorSubspace::Partition {
+                        block_ids: &block_ids,
+                        num_blocks,
+                    },
+                    Some(&weights),
+                    x.as_ref(),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                let yp = p.project(y.as_slice()).map_err(|e| e.to_string())?;
+                black_box(yp);
+                Ok(())
+            },
+            || {
+                let q = sw_ex.qr();
+                let beta = q.solve_lstsq(&sw_y);
+                faer_matmul::matmul(
+                    fit_work.as_mut(),
+                    Accum::Replace,
+                    sw_ex.as_ref(),
+                    beta.as_ref(),
+                    1.0,
+                    faer::Par::Seq,
+                );
+                for i in 0..m {
+                    res_work[i] = (sw_y[(i, 0)] - fit_work[(i, 0)]) * inv_sw[i];
+                }
+                black_box(&res_work);
+                Ok(())
+            },
+        )?;
+        rep.row(
+            &format!("WOrthProj build+project m={m} B={num_blocks} k={k} vs [E,X] QR"),
+            &t_ls,
+            &t_f,
+            None,
+            Baseline::Faer,
+        );
+    }
+    Ok(())
+}
+
+fn bench_projector_vs_faer_partitioned_qr(rep: Wave4Reporter) -> Result<(), String> {
+    const K_RHS: usize = 16;
+    const REPEAT_PROJS: usize = 16;
+
+    rep.section(
+        "Wave 4b (#36): WeightedOrthogonalProjector vs Direct faer Partitioned QR Projector (1T)",
+    );
+
+    for &(m, num_blocks, k, samples) in &[
+        (2000_usize, 100_usize, 10_usize, 6_usize),
+        (5000, 200, 12, 6),
+    ] {
+        let block_ids: Vec<usize> = (0..m).map(|i| (i * 13 + 7) % num_blocks).collect();
+        let weights: Vec<f64> = (0..m)
+            .map(|i| 0.5 + 0.05 * ((i * 11 + 3) % 29) as f64)
+            .collect();
+        let x = gen_dense(m, k, 5300 + m as u64);
+        let x_f = ls_to_faer(x.as_ref());
+        let y_vec = gen_col(m, 5400 + m as u64);
+        let y_mat = gen_dense(m, K_RHS, 5500 + m as u64);
+        let y_mat_f = ls_to_faer(y_mat.as_ref());
+
+        // 1. Precomputation `build`
+        let proj = WeightedOrthogonalProjector::build(
+            m,
+            IndicatorSubspace::Partition {
+                block_ids: &block_ids,
+                num_blocks,
+            },
+            Some(&weights),
+            x.as_ref(),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let fp = FaerPartitionedProjector::build(&block_ids, num_blocks, &weights, x_f.as_ref());
+
+        let build_flops = (4 * m * k * k + 6 * m * k) as f64;
+        let (t_ls_b, t_f_b) = pair(
+            1,
+            samples,
+            1,
+            || {
+                let p = WeightedOrthogonalProjector::build(
+                    m,
+                    IndicatorSubspace::Partition {
+                        block_ids: &block_ids,
+                        num_blocks,
+                    },
+                    Some(&weights),
+                    x.as_ref(),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                black_box(&p);
+                Ok(())
+            },
+            || {
+                let p =
+                    FaerPartitionedProjector::build(&block_ids, num_blocks, &weights, x_f.as_ref());
+                black_box(&p);
+                Ok(())
+            },
+        )?;
+        rep.row(
+            &format!("WOrthProj build m={m} B={num_blocks} k={k}"),
+            &t_ls_b,
+            &t_f_b,
+            Some(build_flops),
+            Baseline::Faer,
+        );
+
+        // 2. 16x repeated single-RHS `project_in_place`
+        let mut ws_vec =
+            Workspace::with_capacity_bytes(proj.workspace_bytes()).map_err(|e| e.to_string())?;
+        let mut y_ip = y_vec.as_slice().to_vec();
+        let mut y_f = col_to_faer_mat(y_vec.as_slice());
+        let mut c1_f = faer::Mat::<f64>::zeros(k, 1);
+        let mut bsums = vec![0.0_f64; num_blocks];
+
+        proj.project_in_place(&mut y_ip, &mut ws_vec)
+            .map_err(|e| e.to_string())?;
+        fp.project_in_place(&mut y_f, &mut c1_f, &mut bsums);
+        let y_f_vec: Vec<f64> = (0..m).map(|i| y_f[(i, 0)]).collect();
+        let vec_err = rel_vec_diff(&y_ip, &y_f_vec);
+        if !vec_err.is_finite() || vec_err > DENSE_TOL {
+            return Err(format!(
+                "WOrthProj project_in_place parity m={m} B={num_blocks} k={k}: {vec_err:e}"
+            ));
+        }
+
+        let proj_16_flops = (REPEAT_PROJS * (8 * m * k + 3 * m)) as f64;
+        let (t_ls_p16, t_f_p16) = pair(
+            1,
+            samples,
+            1,
+            || {
+                for _ in 0..REPEAT_PROJS {
+                    y_ip.copy_from_slice(y_vec.as_slice());
+                    proj.project_in_place(&mut y_ip, &mut ws_vec)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&y_ip);
+                }
+                Ok(())
+            },
+            || {
+                for _ in 0..REPEAT_PROJS {
+                    for i in 0..m {
+                        y_f[(i, 0)] = y_vec[i];
+                    }
+                    fp.project_in_place(&mut y_f, &mut c1_f, &mut bsums);
+                    black_box(&y_f);
+                }
+                Ok(())
+            },
+        )?;
+        rep.row(
+            &format!("WOrthProj 16x project_in_place m={m} B={num_blocks} k={k}"),
+            &t_ls_p16,
+            &t_f_p16,
+            Some(proj_16_flops),
+            Baseline::Faer,
+        );
+
+        // 3. BLAS-3 multi-RHS `project_mat_into` (`ncols = 16`)
+        let mut ws_mat = Workspace::with_capacity_bytes(
+            proj.project_mat_workspace_bytes(K_RHS)
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut out_ls = Mat::<f64>::zeros(m, K_RHS);
+        let mut out_f = faer::Mat::<f64>::zeros(m, K_RHS);
+        let mut ck_f = faer::Mat::<f64>::zeros(k, K_RHS);
+
+        proj.project_mat_into(y_mat.as_ref(), out_ls.as_mut(), &mut ws_mat)
+            .map_err(|e| e.to_string())?;
+        fp.project_mat_into(y_mat_f.as_ref(), &mut out_f, &mut ck_f, &mut bsums);
+        let mat_err = rel_frob_diff_ls_vs_faer(out_ls.as_ref(), out_f.as_ref());
+        if !mat_err.is_finite() || mat_err > DENSE_TOL {
+            return Err(format!(
+                "WOrthProj project_mat_into parity m={m} B={num_blocks} k={k}: {mat_err:e}"
+            ));
+        }
+
+        let proj_mat_flops = (K_RHS * (8 * m * k + 3 * m)) as f64;
+        let (t_ls_pm, t_f_pm) = pair(
+            1,
+            samples,
+            2,
+            || {
+                proj.project_mat_into(y_mat.as_ref(), out_ls.as_mut(), &mut ws_mat)
+                    .map_err(|e| e.to_string())?;
+                black_box(&out_ls);
+                Ok(())
+            },
+            || {
+                fp.project_mat_into(y_mat_f.as_ref(), &mut out_f, &mut ck_f, &mut bsums);
+                black_box(&out_f);
+                Ok(())
+            },
+        )?;
+        rep.row(
+            &format!("WOrthProj project_mat_into m={m} B={num_blocks} k={k} rhs={K_RHS}"),
+            &t_ls_pm,
+            &t_f_pm,
+            Some(proj_mat_flops),
+            Baseline::Faer,
+        );
+    }
+    Ok(())
 }

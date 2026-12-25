@@ -148,17 +148,17 @@ pub use linearspan_core::{
 #[cfg(feature = "dense")]
 pub use linearspan_dense::{
     Cholesky, CholeskyJitterPolicy, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu,
-    GenSymEig, GivensQrState, LowRankWoodbury, Lu, RealSchur, SmallQr, SymEig, SymEigBuffer,
-    ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis,
-    cholesky_packed_lower_in_place, durbin_toeplitz_into, durbin_toeplitz_workspace_bytes,
-    givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao, khatri_rao_into,
-    kronecker, kronecker_into, merge_triangular_qr, merge_triangular_qr_into, orthonormal_basis,
-    packed_lower_len, real_eigenvalues, scale_upper_col_pow2_in_place, solve_discrete_lyapunov,
-    solve_discrete_lyapunov_into, solve_discrete_sylvester, solve_symmetric_toeplitz,
-    solve_symmetric_toeplitz_into, symmetric_toeplitz_workspace_bytes,
-    triangular_qr_merge_workspace_bytes, triangular_qr_panel_workspace_bytes,
-    trsv_packed_lower_in_place, trsv_packed_lower_t_in_place, update_triangular_qr_panel_in_place,
-    weighted_mgs_project, woodbury_update,
+    GenSymEig, GivensQrState, IndicatorSubspace, LowRankWoodbury, Lu, RealSchur, SmallQr, SymEig,
+    SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis,
+    WeightedOrthogonalProjector, cholesky_packed_lower_in_place, durbin_toeplitz_into,
+    durbin_toeplitz_workspace_bytes, givens_qr_merge_in_place, givens_qr_update_row_in_place,
+    khatri_rao, khatri_rao_into, kronecker, kronecker_into, merge_triangular_qr,
+    merge_triangular_qr_into, orthonormal_basis, packed_lower_len, real_eigenvalues,
+    scale_upper_col_pow2_in_place, solve_discrete_lyapunov, solve_discrete_lyapunov_into,
+    solve_discrete_sylvester, solve_symmetric_toeplitz, solve_symmetric_toeplitz_into,
+    symmetric_toeplitz_workspace_bytes, triangular_qr_merge_workspace_bytes,
+    triangular_qr_panel_workspace_bytes, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+    update_triangular_qr_panel_in_place, weighted_mgs_project, woodbury_update,
 };
 
 #[cfg(feature = "sparse")]

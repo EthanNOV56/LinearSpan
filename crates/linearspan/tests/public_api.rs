@@ -1212,3 +1212,104 @@ fn facade_wave4_low_rank_woodbury_reexport_and_contracts() {
         }
     }
 }
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_wave4b_weighted_orthogonal_projector_reexport_and_contracts() {
+    use linearspan::{
+        ColPivQr, ColRef, IndicatorSubspace, Mat, WeightedOrthogonalProjector, Workspace,
+    };
+
+    let m = 8_usize;
+    let block_ids = [0_usize, 2, 0, 4, 2, 2, 0, 2]; // block 4 is singleton (row 3); blocks 1, 3 empty
+    let weights = [1.0, 2.0, 0.5, 3.0, 1.5, 0.75, 2.5, 1.25];
+    // Column 1 is piecewise-constant on blocks -> dropped; columns 0 & 2 independent -> basis_rank = 2.
+    let basis_cols = Mat::from_fn(m, 3, |i, j| match j {
+        0 => (i as f64 + 1.0) * 0.5,
+        1 => (block_ids[i] as f64) * 3.0 - 1.0,
+        _ => ((i * 3 + 1) as f64).sin(),
+    });
+
+    let proj = WeightedOrthogonalProjector::build(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks: 5,
+        },
+        Some(&weights),
+        basis_cols.as_ref(),
+        None,
+    )
+    .unwrap();
+    let proj_mod = linearspan::dense::WeightedOrthogonalProjector::build(
+        m,
+        linearspan::dense::IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks: 5,
+        },
+        Some(&weights),
+        basis_cols.as_ref(),
+        Some(1e-18),
+    )
+    .unwrap();
+
+    assert_eq!(
+        (
+            proj.dim(),
+            proj.indicator_rank(),
+            proj.basis_rank(),
+            proj.subspace_rank(),
+            proj.complement_dim()
+        ),
+        (8, 3, 2, 5, 3)
+    );
+    assert_eq!(proj_mod.subspace_rank(), 5);
+
+    let y = [2.0, -1.5, 4.0, 9.0, 0.5, -3.0, 1.25, 2.75];
+    let y_perp = proj.project(&y).unwrap();
+    assert_eq!(y_perp[3], 0.0); // singleton block row projects to exact 0.0
+
+    let mut y_ip = y;
+    let mut ws = Workspace::with_capacity_bytes(proj.workspace_bytes()).unwrap();
+    proj.project_in_place(&mut y_ip, &mut ws).unwrap();
+    assert_eq!(y_perp.as_slice(), &y_ip);
+
+    // Compare against dense weighted ColPivQr on W^{1/2} [E_active, basis_cols]
+    let active_blocks = [0_usize, 2, 4];
+    let a_w = Mat::from_fn(m, 6, |i, j| {
+        let sw = weights[i].sqrt();
+        let v = if j < 3 {
+            if block_ids[i] == active_blocks[j] {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            basis_cols[(i, j - 3)]
+        };
+        sw * v
+    });
+    let y_w: Vec<f64> = (0..m).map(|i| weights[i].sqrt() * y[i]).collect();
+    let beta = ColPivQr::factor_equilibrated(a_w.as_ref())
+        .unwrap()
+        .solve_ls(ColRef::from_slice(&y_w))
+        .unwrap();
+    let fit_w = blas::gemv(a_w.as_ref(), beta.as_slice()).unwrap();
+    for i in 0..m {
+        let want = (y_w[i] - fit_w[i]) / weights[i].sqrt();
+        assert!((y_perp[i] - want).abs() <= 1e-13);
+    }
+
+    let y_mat = Mat::from_fn(m, 2, |i, c| if c == 0 { y[i] } else { -2.0 * y[i] + 1.0 });
+    let ym = proj.project_mat(y_mat.as_ref()).unwrap();
+    let mut ym_into = Mat::zeros(m, 2);
+    let mut ws_mat =
+        Workspace::with_capacity_bytes(proj.project_mat_workspace_bytes(2).unwrap()).unwrap();
+    proj.project_mat_into(y_mat.as_ref(), ym_into.as_mut(), &mut ws_mat)
+        .unwrap();
+    for i in 0..m {
+        assert!((ym[(i, 0)] - y_perp[i]).abs() <= 1e-14);
+        assert_eq!(ym[(i, 0)].to_bits(), ym_into[(i, 0)].to_bits());
+        assert_eq!(ym[(i, 1)].to_bits(), ym_into[(i, 1)].to_bits());
+    }
+}

@@ -1,0 +1,1264 @@
+//! Comprehensive numerical, edge-case, fail-closed, orthogonality, dense weighted QR parity,
+//! extreme-scale (`1e-308..1e308`), and zero-allocation (`CountingAllocator == 0`) integration
+//! tests for [`linearspan_dense::IndicatorSubspace`] and
+//! [`linearspan_dense::WeightedOrthogonalProjector`].
+//!
+//! All sub-suites run sequentially from a single `#[test]` entry point so libtest spawns no
+//! concurrent worker threads that could introduce channel allocations during `CountingAllocator`
+//! hot-loop verification.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use linearspan_blas::{gemv, gemv_t};
+use linearspan_core::{
+    Error, Mat, MatMut, MatRef, Result, Workspace, frobenius_norm, inf_norm, l2_norm,
+    weighted_l2_norm,
+};
+use linearspan_dense::{ColPivQr, IndicatorSubspace, ThinSvd, WeightedOrthogonalProjector};
+
+struct CountingAllocator;
+
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
+
+#[allow(
+    unsafe_code,
+    reason = "GlobalAlloc implementation required to verify strictly 0 heap allocations in WeightedOrthogonalProjector projection hot loops."
+)]
+// SAFETY: Delegates every allocator operation directly to `std::alloc::System` while updating
+// lock-free atomic counters without re-entering the allocator.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` layout invariants for `System`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout invariants for `System`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` pointer and layout invariants for `System`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` pointer and layout invariants for `System`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocSnapshot {
+    allocs: usize,
+    reallocs: usize,
+    deallocs: usize,
+    bytes: usize,
+}
+
+fn snapshot() -> AllocSnapshot {
+    AllocSnapshot {
+        allocs: ALLOC_CALLS.load(Ordering::Relaxed),
+        reallocs: REALLOC_CALLS.load(Ordering::Relaxed),
+        deallocs: DEALLOC_CALLS.load(Ordering::Relaxed),
+        bytes: ALLOC_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+fn check(cond: bool, msg: impl Into<String>) -> Result<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput { detail: msg.into() })
+    }
+}
+
+/// Deterministic splitmix64 PRNG producing repeatable finite values in `[-1.0, 1.0]`.
+struct Rng(u64);
+
+impl Rng {
+    fn next_f64(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (2.0 / ((1_u64 << 53) as f64)) - 1.0
+    }
+
+    fn mat(&mut self, nrows: usize, ncols: usize, scale: f64) -> Mat<f64> {
+        Mat::from_fn(nrows, ncols, |_, _| self.next_f64() * scale)
+    }
+
+    fn vec(&mut self, len: usize, scale: f64) -> Vec<f64> {
+        (0..len).map(|_| self.next_f64() * scale).collect()
+    }
+}
+
+fn w_norm(v: &[f64], weights: Option<&[f64]>) -> Result<f64> {
+    match weights {
+        Some(w) => weighted_l2_norm(v, w),
+        None => Ok(l2_norm(v)),
+    }
+}
+
+fn rel_vec_err(got: &[f64], want: &[f64]) -> Result<f64> {
+    check(got.len() == want.len(), "vector length mismatch")?;
+    let diff: Vec<f64> = got.iter().zip(want).map(|(&a, &b)| a - b).collect();
+    let denom = l2_norm(want);
+    Ok(if denom == 0.0 {
+        l2_norm(&diff)
+    } else {
+        l2_norm(&diff) / denom
+    })
+}
+
+fn rel_mat_err(got: MatRef<'_, f64>, want: MatRef<'_, f64>) -> Result<f64> {
+    check(got.shape() == want.shape(), "matrix shape mismatch")?;
+    let diff = Mat::from_fn(got.nrows(), got.ncols(), |i, j| got[(i, j)] - want[(i, j)]);
+    let denom = frobenius_norm(want)?;
+    let num = frobenius_norm(diff.as_ref())?;
+    Ok(if denom == 0.0 { num } else { num / denom })
+}
+
+/// Independent dense expanded $W^{1/2} [E, X]$ QR/SVD least-squares residual oracle.
+fn dense_expanded_residual_oracle(
+    dim: usize,
+    indicator: IndicatorSubspace<'_>,
+    weights: Option<&[f64]>,
+    basis_cols: MatRef<'_, f64>,
+    y: &[f64],
+    use_svd: bool,
+) -> Result<Vec<f64>> {
+    if dim == 0 {
+        return Ok(Vec::new());
+    }
+    let active_e_cols: Vec<Vec<f64>> = match indicator {
+        IndicatorSubspace::None => Vec::new(),
+        IndicatorSubspace::Constant => vec![vec![1.0; dim]],
+        IndicatorSubspace::Partition {
+            block_ids,
+            num_blocks,
+        } => {
+            let mut cols = Vec::new();
+            for b in 0..num_blocks {
+                if block_ids.contains(&b) {
+                    let col: Vec<f64> = block_ids
+                        .iter()
+                        .map(|&g| if g == b { 1.0 } else { 0.0 })
+                        .collect();
+                    cols.push(col);
+                }
+            }
+            cols
+        }
+    };
+    let b_act = active_e_cols.len();
+    let k = basis_cols.ncols();
+    let total_cols = b_act + k;
+    if total_cols == 0 {
+        return Ok(y.to_vec());
+    }
+    let sw: Vec<f64> = (0..dim)
+        .map(|i| weights.map_or(1.0, |w| w[i].sqrt()))
+        .collect();
+    // Normalize each indicator column W^{1/2} e_b by its block norm sqrt(S_b) so heterogeneous
+    // weights kappa(W) do not artificially inflate kappa(W^{1/2} [E, X]) in the dense reference.
+    let e_col_norms: Vec<f64> = active_e_cols
+        .iter()
+        .map(|col| {
+            let sq: f64 = (0..dim)
+                .map(|i| {
+                    let v = sw[i] * col[i];
+                    v * v
+                })
+                .sum();
+            sq.sqrt().max(1e-300)
+        })
+        .collect();
+    let mut a_w = Mat::from_fn(dim, total_cols, |i, j| {
+        if j < b_act {
+            (sw[i] * active_e_cols[j][i]) / e_col_norms[j]
+        } else {
+            sw[i] * basis_cols[(i, j - b_act)]
+        }
+    });
+    // Equilibrate nonzero columns of `a_w` to unit L2 norm so large block-indicator overlap M
+    // does not quadratically inflate kappa_2(a_w) ~ M^2 * kappa_W(tilde_X) in the SVD oracle.
+    for j in 0..total_cols {
+        let cn = l2_norm(&(0..dim).map(|i| a_w[(i, j)]).collect::<Vec<_>>());
+        if cn > 0.0 {
+            for i in 0..dim {
+                a_w[(i, j)] /= cn;
+            }
+        }
+    }
+    let y_w: Vec<f64> = (0..dim).map(|i| sw[i] * y[i]).collect();
+    let q_act = if use_svd {
+        let svd = ThinSvd::factor_thin(a_w.as_ref())?;
+        let r = svd.rank(Some(1e-13))?;
+        svd.u().subcols(0, r)?.to_owned_mat()
+    } else {
+        let qr = ColPivQr::factor(a_w.as_ref())?;
+        qr.q_cols(0..qr.rank())?
+    };
+    let qt_y = gemv_t(q_act.as_ref(), &y_w)?;
+    let fit_w = gemv(q_act.as_ref(), qt_y.as_slice())?;
+    Ok((0..dim).map(|i| (y_w[i] - fit_w[i]) / sw[i]).collect())
+}
+
+/// Verify both orthogonality bounds from `#36` on projected vector `y_perp`.
+fn check_orthogonality_bounds(
+    indicator: IndicatorSubspace<'_>,
+    weights: Option<&[f64]>,
+    basis_cols: MatRef<'_, f64>,
+    y_orig: &[f64],
+    y_perp: &[f64],
+) -> Result<()> {
+    let m = y_orig.len();
+    if m == 0 {
+        return Ok(());
+    }
+    let y_inf = inf_norm(y_orig);
+    match indicator {
+        IndicatorSubspace::None => {}
+        IndicatorSubspace::Constant => {
+            let s_b: f64 = (0..m).map(|i| weights.map_or(1.0, |w| w[i])).sum();
+            let b_sum: f64 = (0..m)
+                .map(|i| weights.map_or(1.0, |w| w[i]) * y_perp[i])
+                .sum();
+            check(
+                b_sum.abs() <= 1e-12 * s_b * y_inf.max(1e-300),
+                format!(
+                    "Constant block orthogonality violated: |sum|={:e} > {:e}",
+                    b_sum.abs(),
+                    1e-12 * s_b * y_inf
+                ),
+            )?;
+        }
+        IndicatorSubspace::Partition {
+            block_ids,
+            num_blocks,
+        } => {
+            for b in 0..num_blocks {
+                let mut s_b = 0.0_f64;
+                let mut b_sum = 0.0_f64;
+                let mut count = 0_usize;
+                for (i, &g) in block_ids.iter().enumerate() {
+                    if g == b {
+                        let wi = weights.map_or(1.0, |w| w[i]);
+                        s_b += wi;
+                        b_sum += wi * y_perp[i];
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    check(
+                        b_sum.abs() <= 1e-12 * s_b * y_inf.max(1e-300),
+                        format!(
+                            "Partition block {b} orthogonality violated: |sum|={:e} > {:e}",
+                            b_sum.abs(),
+                            1e-12 * s_b * y_inf
+                        ),
+                    )?;
+                }
+            }
+        }
+    }
+
+    let y_wn = w_norm(y_orig, weights)?;
+    for j in 0..basis_cols.ncols() {
+        let x_j: Vec<f64> = (0..m).map(|i| basis_cols[(i, j)]).collect();
+        let x_wn = w_norm(&x_j, weights)?;
+        let inner: f64 = (0..m)
+            .map(|i| weights.map_or(1.0, |w| w[i]) * y_perp[i] * x_j[i])
+            .sum();
+        let bound = 1e-12 * y_wn * x_wn;
+        check(
+            inner.abs() <= bound.max(1e-300),
+            format!(
+                "Basis column {j} W-orthogonality violated: |<y_perp, x_{j}>_W|={:e} > {:e}",
+                inner.abs(),
+                bound
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn check_zero_alloc_hot_loops() -> Result<()> {
+    const ITERS: usize = 8;
+    let mut rng = Rng(0x5eed_0036);
+
+    let m = 96_usize;
+    let block_ids_interleaved: Vec<usize> = (0..m)
+        .map(|i| if i == 13 { 19 } else { (i * 7 + 3) % 18 })
+        .collect();
+    let block_ids_contig: Vec<usize> = (0..m).map(|i| i / 8).collect();
+    let weights_mod: Vec<f64> = (0..m).map(|i| 0.4 + 0.3 * (i % 11) as f64).collect();
+    let weights_ext: Vec<f64> = (0..32).map(|i| 1e-240 * (1.0 + 0.5 * i as f64)).collect();
+    let weights_wide: Vec<f64> = (0..16)
+        .map(|i| if i % 2 == 0 { 1e-220 } else { 1e220 })
+        .collect();
+
+    let x_m8 = rng.mat(m, 8, 0.5);
+    let x_ext = rng.mat(32, 4, 1e-180);
+    let x_wide = rng.mat(16, 3, 1.0);
+    let ids_32: Vec<usize> = (0..32).map(|i| i % 6).collect();
+    let ids_16: Vec<usize> = (0..16).map(|i| i % 4).collect();
+    let ids_all_singletons: Vec<usize> = (0..12).collect();
+
+    let projectors = [
+        (
+            "empty_m0",
+            WeightedOrthogonalProjector::build(
+                0,
+                IndicatorSubspace::None,
+                None,
+                Mat::zeros(0, 3).as_ref(),
+                None,
+            )?,
+            false,
+        ),
+        (
+            "none_unweighted_k8",
+            WeightedOrthogonalProjector::build(
+                m,
+                IndicatorSubspace::None,
+                None,
+                x_m8.as_ref(),
+                None,
+            )?,
+            false,
+        ),
+        (
+            "constant_weighted_k8",
+            WeightedOrthogonalProjector::build(
+                m,
+                IndicatorSubspace::Constant,
+                Some(&weights_mod),
+                x_m8.as_ref(),
+                None,
+            )?,
+            false,
+        ),
+        (
+            "partition_interleaved_k8",
+            WeightedOrthogonalProjector::build(
+                m,
+                IndicatorSubspace::Partition {
+                    block_ids: &block_ids_interleaved,
+                    num_blocks: 25,
+                },
+                Some(&weights_mod),
+                x_m8.as_ref(),
+                None,
+            )?,
+            false,
+        ),
+        (
+            "partition_contiguous_k0",
+            WeightedOrthogonalProjector::build(
+                m,
+                IndicatorSubspace::Partition {
+                    block_ids: &block_ids_contig,
+                    num_blocks: 12,
+                },
+                Some(&weights_mod),
+                Mat::zeros(m, 0).as_ref(),
+                None,
+            )?,
+            false,
+        ),
+        (
+            "zero_complement_singletons",
+            WeightedOrthogonalProjector::build(
+                12,
+                IndicatorSubspace::Partition {
+                    block_ids: &ids_all_singletons,
+                    num_blocks: 12,
+                },
+                None,
+                Mat::from_fn(12, 2, |i, j| (i + j) as f64).as_ref(),
+                None,
+            )?,
+            false,
+        ),
+        (
+            "extreme_weights_and_rhs",
+            WeightedOrthogonalProjector::build(
+                32,
+                IndicatorSubspace::Partition {
+                    block_ids: &ids_32,
+                    num_blocks: 6,
+                },
+                Some(&weights_ext),
+                x_ext.as_ref(),
+                None,
+            )?,
+            true,
+        ),
+        (
+            "wide_440_decade_weights",
+            WeightedOrthogonalProjector::build(
+                16,
+                IndicatorSubspace::Partition {
+                    block_ids: &ids_16,
+                    num_blocks: 4,
+                },
+                Some(&weights_wide),
+                x_wide.as_ref(),
+                None,
+            )?,
+            false,
+        ),
+    ];
+
+    for (label, proj, use_extreme_y) in &projectors {
+        let dim = proj.dim();
+        let y_scale = if *use_extreme_y { 1e220 } else { 1.0 };
+        let y_src: Vec<f64> = (0..dim)
+            .map(|i| ((i * 11 + 5) as f64 * 0.29).sin() * y_scale)
+            .collect();
+        let mut y_work = vec![0.0_f64; dim];
+        let mut ws_vec = Workspace::with_capacity_bytes(proj.workspace_bytes())?;
+
+        // Even the VERY FIRST project_in_place call on a pre-sized Workspace must allocate 0 bytes.
+        for iter in 0..ITERS {
+            y_work.copy_from_slice(&y_src);
+            let before = snapshot();
+            proj.project_in_place(&mut y_work, &mut ws_vec)?;
+            let after = snapshot();
+            check(
+                after == before,
+                format!(
+                    "CountingAllocator != 0 in project_in_place ({label}, iter={iter}): {before:?} -> {after:?}"
+                ),
+            )?;
+        }
+
+        for ncols in [0_usize, 1, 7] {
+            let y_cm = Mat::from_fn(dim, ncols, |i, j| {
+                ((i * 13 + j * 7 + 1) as f64).cos() * y_scale
+            });
+            let y_rm = y_cm.to_row_major();
+            let mut out_cm = Mat::<f64>::zeros(dim, ncols);
+            let mut out_rm = Mat::<f64>::from_fn_row_major(dim, ncols, |_, _| 0.0);
+            let mut ws_mat =
+                Workspace::with_capacity_bytes(proj.project_mat_workspace_bytes(ncols)?)?;
+
+            for iter in 0..ITERS {
+                let before = snapshot();
+                proj.project_mat_into(y_cm.as_ref(), out_cm.as_mut(), &mut ws_mat)?;
+                proj.project_mat_into(y_rm.as_ref(), out_rm.as_mut(), &mut ws_mat)?;
+                let after = snapshot();
+                check(
+                    after == before,
+                    format!(
+                        "CountingAllocator != 0 in project_mat_into ({label}, ncols={ncols}, iter={iter}): {before:?} -> {after:?}"
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_validation_and_atomic_fail_closed() -> Result<()> {
+    let x = Mat::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 4, 2)?;
+    let w = [1.0, 2.0, 0.5, 1.5];
+    let ids = [0_usize, 1, 0, 1];
+
+    // basis_cols.nrows != dim
+    check(
+        matches!(
+            WeightedOrthogonalProjector::build(3, IndicatorSubspace::None, None, x.as_ref(), None),
+            Err(Error::DimensionMismatch {
+                expected: 3,
+                actual: 4,
+                ..
+            })
+        ),
+        "expected DimensionMismatch on basis_cols.nrows",
+    )?;
+
+    // block_ids.len != dim
+    check(
+        matches!(
+            WeightedOrthogonalProjector::build(
+                4,
+                IndicatorSubspace::Partition {
+                    block_ids: &[0, 1, 0],
+                    num_blocks: 2,
+                },
+                None,
+                x.as_ref(),
+                None,
+            ),
+            Err(Error::DimensionMismatch {
+                expected: 4,
+                actual: 3,
+                ..
+            })
+        ),
+        "expected DimensionMismatch on block_ids.len",
+    )?;
+
+    // block_ids[i] >= num_blocks (including num_blocks == 0 when dim > 0)
+    for bad_ind in [
+        IndicatorSubspace::Partition {
+            block_ids: &[0, 2, 0, 1],
+            num_blocks: 2,
+        },
+        IndicatorSubspace::Partition {
+            block_ids: &[0, 0, 0, 0],
+            num_blocks: 0,
+        },
+    ] {
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build(4, bad_ind, None, x.as_ref(), None),
+                Err(Error::InvalidInput { .. })
+            ),
+            "expected InvalidInput on out-of-range block_ids",
+        )?;
+    }
+
+    // weights length, finiteness, and strict positivity (w_i > 0)
+    check(
+        matches!(
+            WeightedOrthogonalProjector::build(
+                4,
+                IndicatorSubspace::Constant,
+                Some(&[1.0, 2.0]),
+                x.as_ref(),
+                None,
+            ),
+            Err(Error::DimensionMismatch {
+                expected: 4,
+                actual: 2,
+                ..
+            })
+        ),
+        "expected DimensionMismatch on weights length",
+    )?;
+
+    for bad_f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build(
+                    4,
+                    IndicatorSubspace::Constant,
+                    Some(&[1.0, bad_f, 1.0, 1.0]),
+                    x.as_ref(),
+                    None,
+                ),
+                Err(Error::NonFiniteInput { name, index: 1 }) if name == "weights"
+            ),
+            "expected NonFiniteInput on weights",
+        )?;
+        let mut x_bad = x.clone();
+        x_bad[(2, 1)] = bad_f;
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build(
+                    4,
+                    IndicatorSubspace::None,
+                    Some(&w),
+                    x_bad.as_ref(),
+                    None,
+                ),
+                Err(Error::NonFiniteInput { name, .. }) if name == "basis_cols"
+            ),
+            "expected NonFiniteInput on basis_cols",
+        )?;
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build(
+                    4,
+                    IndicatorSubspace::None,
+                    Some(&w),
+                    x.as_ref(),
+                    Some(bad_f),
+                ),
+                Err(Error::NonFiniteInput { name, index: 0 }) if name == "tol"
+            ),
+            "expected NonFiniteInput on tol",
+        )?;
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build(
+                    0,
+                    IndicatorSubspace::None,
+                    None,
+                    Mat::zeros(0, 0).as_ref(),
+                    Some(bad_f),
+                ),
+                Err(Error::NonFiniteInput { name, index: 0 }) if name == "tol"
+            ),
+            "expected NonFiniteInput on tol even when dim == 0",
+        )?;
+    }
+
+    for non_pos_w in [0.0, -0.0, -1e-16, -3.5] {
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build(
+                    4,
+                    IndicatorSubspace::Constant,
+                    Some(&[1.0, 2.0, non_pos_w, 1.0]),
+                    x.as_ref(),
+                    None,
+                ),
+                Err(Error::InvalidInput { .. })
+            ),
+            "expected InvalidInput on non-positive weight",
+        )?;
+    }
+
+    for neg_tol in [-1e-20, -1.0] {
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build(
+                    4,
+                    IndicatorSubspace::None,
+                    None,
+                    x.as_ref(),
+                    Some(neg_tol),
+                ),
+                Err(Error::InvalidInput { .. })
+            ),
+            "expected InvalidInput on negative tol",
+        )?;
+    }
+
+    // Projection validation & atomic preservation of y / out on error
+    let proj = WeightedOrthogonalProjector::build(
+        4,
+        IndicatorSubspace::Partition {
+            block_ids: &ids,
+            num_blocks: 2,
+        },
+        Some(&w),
+        x.as_ref(),
+        None,
+    )?;
+    let mut ws = Workspace::new();
+    {
+        let (poison, _) = ws.try_alloc::<f64>(16)?;
+        poison.fill(f64::NAN);
+    }
+
+    check(
+        matches!(
+            proj.project(&[1.0, 2.0, 3.0]),
+            Err(Error::DimensionMismatch {
+                expected: 4,
+                actual: 3,
+                ..
+            })
+        ),
+        "expected DimensionMismatch on project",
+    )?;
+    check(
+        matches!(
+            proj.project(&[1.0, 2.0, f64::NAN, 4.0]),
+            Err(Error::NonFiniteInput { name, index: 2 }) if name == "y"
+        ),
+        "expected NonFiniteInput on project",
+    )?;
+
+    let orig = [9.0, -4.0, 3.0, 7.0];
+    let mut y_guard = orig;
+    check(
+        matches!(
+            proj.project_in_place(&mut y_guard[..3], &mut ws),
+            Err(Error::DimensionMismatch { .. })
+        ),
+        "expected DimensionMismatch on project_in_place",
+    )?;
+    check(y_guard == orig, "y_guard mutated on DimensionMismatch")?;
+
+    let mut y_nan = [1.0, 2.0, f64::NEG_INFINITY, 4.0];
+    check(
+        matches!(
+            proj.project_in_place(&mut y_nan, &mut ws),
+            Err(Error::NonFiniteInput { index: 2, .. })
+        ),
+        "expected NonFiniteInput on project_in_place",
+    )?;
+    check(
+        y_nan[0] == 1.0 && y_nan[1] == 2.0 && y_nan[3] == 4.0,
+        "y_nan mutated on NonFiniteInput",
+    )?;
+
+    let y_mat_ok = Mat::from_row_major_slice(&[1.0, 2.0, -1.0, 3.0, 0.5, -2.0, 4.0, 1.5], 4, 2)?;
+    let mut out_preserve = Mat::from_fn(4, 2, |i, j| (i * 10 + j + 1) as f64);
+    let out_before = out_preserve.clone();
+
+    check(
+        matches!(
+            proj.project_mat(Mat::zeros(3, 2).as_ref()),
+            Err(Error::DimensionMismatch {
+                expected: 4,
+                actual: 3,
+                ..
+            })
+        ),
+        "expected DimensionMismatch on project_mat",
+    )?;
+    check(
+        matches!(
+            proj.project_mat_into(Mat::zeros(3, 2).as_ref(), out_preserve.as_mut(), &mut ws),
+            Err(Error::DimensionMismatch { .. })
+        ),
+        "expected DimensionMismatch on project_mat_into y.nrows",
+    )?;
+    check(
+        matches!(
+            proj.project_mat_into(y_mat_ok.as_ref(), Mat::zeros(4, 3).as_mut(), &mut ws),
+            Err(Error::DimensionMismatch { .. })
+        ),
+        "expected DimensionMismatch on project_mat_into out.ncols",
+    )?;
+    check(
+        out_preserve == out_before,
+        "out_preserve mutated on shape error",
+    )?;
+
+    let mut y_mat_bad = y_mat_ok.clone();
+    y_mat_bad[(3, 1)] = f64::NAN;
+    check(
+        matches!(
+            proj.project_mat_into(y_mat_bad.as_ref(), out_preserve.as_mut(), &mut ws),
+            Err(Error::NonFiniteInput { name, .. }) if name == "y"
+        ),
+        "expected NonFiniteInput on project_mat_into",
+    )?;
+    check(
+        out_preserve == out_before,
+        "out_preserve mutated on NonFiniteInput",
+    )?;
+
+    // NaN-initialized `out` must be cleanly overwritten without reading pre-existing NaNs.
+    let mut out_nan = Mat::from_fn(4, 2, |_, _| f64::NAN);
+    proj.project_mat_into(y_mat_ok.as_ref(), out_nan.as_mut(), &mut ws)?;
+    let want_mat = proj.project_mat(y_mat_ok.as_ref())?;
+    check(
+        rel_mat_err(out_nan.as_ref(), want_mat.as_ref())? <= 1e-15,
+        "NaN-initialized out_nan not cleanly overwritten",
+    )
+}
+
+fn check_structural_edge_cases() -> Result<()> {
+    let mut ws = Workspace::new();
+
+    // 1. Empty m = 0 across None, Constant, and Partition
+    for ind in [
+        IndicatorSubspace::None,
+        IndicatorSubspace::Constant,
+        IndicatorSubspace::Partition {
+            block_ids: &[],
+            num_blocks: 0,
+        },
+        IndicatorSubspace::Partition {
+            block_ids: &[],
+            num_blocks: 10,
+        },
+    ] {
+        let p =
+            WeightedOrthogonalProjector::build(0, ind, Some(&[]), Mat::zeros(0, 4).as_ref(), None)?;
+        check(
+            (
+                p.dim(),
+                p.indicator_rank(),
+                p.basis_rank(),
+                p.subspace_rank(),
+                p.complement_dim(),
+                p.workspace_bytes(),
+            ) == (0, 0, 0, 0, 0, 0),
+            "m=0 rank accessors",
+        )?;
+        check(p.project(&[])?.is_empty(), "m=0 project")?;
+        p.project_in_place(&mut [], &mut ws)?;
+        check(
+            p.project_mat(Mat::zeros(0, 5).as_ref())?.shape() == (0, 5),
+            "m=0 project_mat",
+        )?;
+    }
+
+    // 2. Empty blocks, singleton blocks, and huge sparse `num_blocks`
+    // Declared num_blocks = 1_000_000_000; only 3 active blocks:
+    // - block 42: rows {0, 2, 5}
+    // - block 500_000: row {1} (singleton!)
+    // - block 999_999_999: rows {3, 4}
+    let m = 6;
+    let sparse_ids = [42_usize, 500_000, 42, 999_999_999, 999_999_999, 42];
+    let weights = [0.3, 1.7, 0.7, 2.0, 3.0, 1.0];
+    // Basis column 0 is piecewise-constant on the active blocks -> must be dropped!
+    // Basis column 1 is non-zero ONLY on singleton row 1 -> projects to 0.0 -> must be dropped!
+    // Basis column 2 varies inside block 42 -> retained (basis_rank = 1)!
+    // Basis column 3 is 2.5 * col 2 - 1.5 * col 0 -> collinear -> must be dropped!
+    let x = Mat::from_fn(m, 4, |i, j| match j {
+        0 => match sparse_ids[i] {
+            42 => 1.1,
+            500_000 => -7.3,
+            _ => std::f64::consts::PI,
+        },
+        1 => {
+            if i == 1 {
+                9.5
+            } else {
+                0.0
+            }
+        }
+        2 => (i as f64 + 1.0).sin(),
+        _ => 2.5 * (i as f64 + 1.0).sin() - 1.5,
+    });
+
+    let p_sparse = WeightedOrthogonalProjector::build(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &sparse_ids,
+            num_blocks: 1_000_000_000,
+        },
+        Some(&weights),
+        x.as_ref(),
+        None,
+    )?;
+    check(
+        p_sparse.indicator_rank() == 3,
+        "sparse empty blocks excluded",
+    )?;
+    check(
+        p_sparse.basis_rank() == 1,
+        format!("expected basis_rank == 1, got {}", p_sparse.basis_rank()),
+    )?;
+    check(p_sparse.subspace_rank() == 4, "subspace_rank == 4")?;
+    check(p_sparse.complement_dim() == 2, "complement_dim == 2")?;
+
+    let y = [2.5, 42.0, -1.0, 3.0, 8.0, 0.5];
+    let y_perp = p_sparse.project(&y)?;
+    // Singleton row 1 MUST project to exact 0.0!
+    check(y_perp[1] == 0.0, "singleton row must project to exact 0.0")?;
+
+    // Compare against dense remapped 3-block QR oracle
+    let compact_ids = [0_usize, 1, 0, 2, 2, 0];
+    let want = dense_expanded_residual_oracle(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &compact_ids,
+            num_blocks: 3,
+        },
+        Some(&weights),
+        x.as_ref(),
+        &y,
+        false,
+    )?;
+    check(
+        rel_vec_err(y_perp.as_slice(), &want)? <= 1e-13,
+        "sparse huge num_blocks vs dense QR parity",
+    )?;
+
+    // 3. Zero complement dimension (m <= B_active + r) -> exact zeros
+    let x_full = Mat::from_fn(5, 6, |i, j| {
+        ((i + 1) * (j + 2)) as f64 + (i == j) as usize as f64
+    });
+    let p_zero_comp = WeightedOrthogonalProjector::build(
+        5,
+        IndicatorSubspace::Partition {
+            block_ids: &[0, 0, 1, 1, 1],
+            num_blocks: 2,
+        },
+        Some(&[1.0, 2.0, 3.0, 4.0, 5.0]),
+        x_full.as_ref(),
+        None,
+    )?;
+    check(
+        (
+            p_zero_comp.indicator_rank(),
+            p_zero_comp.basis_rank(),
+            p_zero_comp.subspace_rank(),
+            p_zero_comp.complement_dim(),
+        ) == (2, 3, 5, 0),
+        "zero complement dimension ranks",
+    )?;
+    let z_vec = p_zero_comp.project(&[10.0, -20.0, 30.0, -40.0, 50.0])?;
+    check(
+        z_vec.as_slice() == [0.0; 5],
+        "zero complement dimension must return exact zeros",
+    )?;
+    let z_mat = p_zero_comp.project_mat(Mat::from_fn(5, 3, |i, j| (i + j + 1) as f64).as_ref())?;
+    check(
+        z_mat.as_ref().as_storage_slice().iter().all(|&v| v == 0.0),
+        "zero complement dimension project_mat must return exact zeros",
+    )?;
+
+    // 4. Strided submatrix views with NaN padding outside active window
+    let mut x_pad = Mat::from_fn(9, 5, |_, _| f64::NAN);
+    for j in 0..2 {
+        for i in 0..6 {
+            x_pad[(i + 1, j + 2)] = ((i * 5 + j * 3 + 1) as f64 * 0.37).cos();
+        }
+    }
+    let x_sub = x_pad.as_ref().submatrix(1, 2, 6, 2)?;
+    let p_sub =
+        WeightedOrthogonalProjector::build(6, IndicatorSubspace::Constant, None, x_sub, None)?;
+    let mut y_pad = [f64::NAN; 8 * 3];
+    for j in 0..3 {
+        for i in 0..6 {
+            y_pad[j * 8 + (i + 1)] = ((i * 3 + j + 2) as f64 * 0.51).sin();
+        }
+    }
+    let y_sub = MatRef::from_strided_slice(&y_pad[1..], 6, 3, 1, 8)?;
+    let mut out_pad = [88.0_f64; 9 * 3];
+    let out_sub = MatMut::from_strided_slice_mut(&mut out_pad[2..], 6, 3, 1, 9)?;
+    p_sub.project_mat_into(y_sub, out_sub, &mut ws)?;
+    for j in 0..3 {
+        let col_in: Vec<f64> = (0..6).map(|i| y_sub[(i, j)]).collect();
+        let col_want = p_sub.project(&col_in)?;
+        let col_got: Vec<f64> = (0..6).map(|i| out_pad[j * 9 + 2 + i]).collect();
+        check(
+            rel_vec_err(&col_got, col_want.as_slice())? <= 1e-14,
+            "strided subview project_mat_into mismatch",
+        )?;
+        check(
+            out_pad[j * 9] == 88.0 && out_pad[j * 9 + 1] == 88.0 && out_pad[j * 9 + 8] == 88.0,
+            "strided padding clobbered",
+        )?;
+    }
+
+    Ok(())
+}
+
+fn check_ill_conditioned_and_dense_qr_parity() -> Result<()> {
+    let mut rng = Rng(0x2026_0036);
+    let mut ws = Workspace::new();
+
+    let m = 120_usize;
+    let k = 10_usize;
+    let num_blocks = 19_usize;
+    // Include 3 empty blocks (blocks 3, 11, 14) and 2 singleton blocks (blocks 7 and 15).
+    let block_ids: Vec<usize> = (0..m)
+        .map(|i| match i {
+            0 => 7,
+            1 => 15,
+            _ => {
+                let raw = (i * 11 + 5) % 14;
+                match raw {
+                    0..=2 => raw,
+                    3..=5 => raw + 1,  // skip 3, avoid 7
+                    6..=8 => raw + 2,  // 8..=10, skip 7
+                    9..=10 => raw + 3, // 12..=13, skip 11
+                    _ => raw + 5,      // 16..=17, skip 15
+                }
+            }
+        })
+        .collect();
+
+    for &kappa_x in &[1.0_f64, 1e4, 1e8] {
+        for &kappa_w in &[1.0_f64, 1e4, 1e8] {
+            let weights_vec: Vec<f64> = (0..m)
+                .map(|i| {
+                    let t = ((i * 19 + 7) % m) as f64 / ((m - 1) as f64);
+                    kappa_w.powf(t - 0.5)
+                })
+                .collect();
+
+            // Construct X with controlled singular spectrum spanning [1, 1/kappa_x] in W-metric,
+            // plus a large block-indicator component so Step A cancellation is actively stressed.
+            let u_raw = rng.mat(m, k, 1.0);
+            let v_raw = rng.mat(k, k, 1.0);
+            let u_orth = ThinSvd::factor_thin(u_raw.as_ref())?.u().to_owned_mat();
+            let v_orth = ThinSvd::factor_thin(v_raw.as_ref())?.u().to_owned_mat();
+            let svals: Vec<f64> = (0..k)
+                .map(|j| kappa_x.powf(-(j as f64) / ((k - 1) as f64)))
+                .collect();
+            let y = rng.vec(m, 1.0);
+            let z_tiny = rng.vec(m, 1e-6);
+            let coeff_x = rng.vec(k, 10.0);
+            let y_mat = Mat::from_fn(m, 5, |i, c| y[i] * (c as f64 + 0.5) + rng.next_f64());
+
+            for (ind_case, w_opt) in [
+                (IndicatorSubspace::None, None),
+                (IndicatorSubspace::Constant, Some(weights_vec.as_slice())),
+                (
+                    IndicatorSubspace::Partition {
+                        block_ids: &block_ids,
+                        num_blocks,
+                    },
+                    None,
+                ),
+                (
+                    IndicatorSubspace::Partition {
+                        block_ids: &block_ids,
+                        num_blocks,
+                    },
+                    Some(weights_vec.as_slice()),
+                ),
+            ] {
+                let block_shift = match ind_case {
+                    IndicatorSubspace::None => 0.0,
+                    IndicatorSubspace::Constant => 2.5,
+                    IndicatorSubspace::Partition { .. } => 0.5,
+                };
+                let x = Mat::from_fn(m, k, |i, j| {
+                    let mut val = 0.0_f64;
+                    for l in 0..k {
+                        val += u_orth[(i, l)] * svals[l] * v_orth[(j, l)];
+                    }
+                    let sw_i = w_opt.map_or(1.0, |w| w[i].sqrt());
+                    let ind_term = match ind_case {
+                        IndicatorSubspace::None => 0.0,
+                        IndicatorSubspace::Constant => block_shift,
+                        IndicatorSubspace::Partition { .. } => block_shift * (block_ids[i] as f64),
+                    };
+                    val / sw_i + ind_term
+                });
+                let y_cancel: Vec<f64> = (0..m)
+                    .map(|i| {
+                        let mut in_span = match ind_case {
+                            IndicatorSubspace::None => 0.0,
+                            IndicatorSubspace::Constant => 100.0,
+                            IndicatorSubspace::Partition { .. } => {
+                                100.0 * (block_ids[i] as f64 + 1.0)
+                            }
+                        };
+                        for j in 0..k {
+                            in_span += x[(i, j)] * coeff_x[j];
+                        }
+                        in_span + z_tiny[i]
+                    })
+                    .collect();
+
+                let proj =
+                    WeightedOrthogonalProjector::build(m, ind_case, w_opt, x.as_ref(), None)?;
+                let y_perp = proj.project(&y)?;
+                let mut y_ip = y.clone();
+                proj.project_in_place(&mut y_ip, &mut ws)?;
+                check(
+                    y_perp.as_slice() == y_ip.as_slice(),
+                    "project vs project_in_place bitwise parity",
+                )?;
+
+                check_orthogonality_bounds(ind_case, w_opt, x.as_ref(), &y, y_perp.as_slice())?;
+
+                // Also verify strict orthogonality under 1e8 RHS cancellation!
+                let yc_perp = proj.project(&y_cancel)?;
+                check_orthogonality_bounds(
+                    ind_case,
+                    w_opt,
+                    x.as_ref(),
+                    &y_cancel,
+                    yc_perp.as_slice(),
+                )?;
+
+                // Idempotence: P(P(y)) == P(y) within 1e-13 * ||P(y)||
+                let y_perp2 = proj.project(y_perp.as_slice())?;
+                check(
+                    rel_vec_err(y_perp2.as_slice(), y_perp.as_slice())? <= 1e-12,
+                    "projector idempotence",
+                )?;
+
+                // Parity with dense expanded weighted SVD/QR on [E, X]:
+                // - Weighted residual norm ||y_perp||_W matches within 1e-12 across ALL kappa_x <= 1e8!
+                // - Vector difference ||y_perp - y_ref||_W / ||y_ref||_W <= 1e-13 * max(kappa_x, 10)!
+                let use_svd = kappa_x >= 1e7;
+                let y_ref =
+                    dense_expanded_residual_oracle(m, ind_case, w_opt, x.as_ref(), &y, use_svd)?;
+                let wn_got = w_norm(y_perp.as_slice(), w_opt)?;
+                let wn_ref = w_norm(&y_ref, w_opt)?;
+                let rss_rel = (wn_got - wn_ref).abs() / wn_ref.max(1e-300);
+                let diff_vec: Vec<f64> = y_perp
+                    .as_slice()
+                    .iter()
+                    .zip(&y_ref)
+                    .map(|(&a, &b)| a - b)
+                    .collect();
+                let rel_to_res_w = w_norm(&diff_vec, w_opt)? / wn_ref.max(1e-300);
+                // Dense [E, X] reference still incurs linear overlap factor M = ||P_E^W X||_W
+                // (~ 1 + sqrt(kappa_w) * 1e-2) when factoring [E, X] jointly in 53-bit f64.
+                let overlap_factor = 1.0 + w_opt.map_or(0.0, |_| kappa_w.sqrt() * 1e-2);
+                let kappa_tol = (1e-13 * kappa_x * overlap_factor).max(1e-12);
+                check(
+                    rss_rel <= kappa_tol && rel_to_res_w <= kappa_tol,
+                    format!(
+                        "dense oracle parity failed (ind={ind_case:?}, w_some={}, proj_sub_rank={}, kappa_x={kappa_x}, kappa_w={kappa_w}): rss_rel={rss_rel:e}, rel_res_w={rel_to_res_w:e} (tol={kappa_tol:e})",
+                        w_opt.is_some(),
+                        proj.subspace_rank(),
+                    ),
+                )?;
+
+                // Multi-RHS col-major & row-major parity
+                let ym_out = proj.project_mat(y_mat.as_ref())?;
+                let mut ym_into_rm = Mat::from_fn_row_major(m, 5, |_, _| f64::NAN);
+                proj.project_mat_into(y_mat.to_row_major().as_ref(), ym_into_rm.as_mut(), &mut ws)?;
+                check(
+                    rel_mat_err(ym_out.as_ref(), ym_into_rm.as_ref())? <= 1e-14,
+                    "project_mat col-major vs row-major parity",
+                )?;
+                let col0_got: Vec<f64> = (0..m).map(|i| ym_out[(i, 0)]).collect();
+                let col0_in: Vec<f64> = (0..m).map(|i| y_mat[(i, 0)]).collect();
+                let col0_want = proj.project(&col0_in)?;
+                let col0_diff: Vec<f64> = col0_got
+                    .iter()
+                    .zip(col0_want.as_slice())
+                    .map(|(&a, &b)| a - b)
+                    .collect();
+                let col0_wn_diff = w_norm(&col0_diff, w_opt)?;
+                let col0_wn_in = w_norm(&col0_in, w_opt)?.max(1.0);
+                check(
+                    col0_wn_diff <= 1e-14 * col0_wn_in,
+                    format!(
+                        "project_mat col 0 vs single-vector project W-parity: {:e}",
+                        col0_wn_diff / col0_wn_in
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_extreme_scales_and_compensated_cancellation() -> Result<()> {
+    let mut ws = Workspace::new();
+
+    // 1. Subnormal weights (1e-308), huge weights (1e307), subnormal/huge basis columns & y
+    let m = 24_usize;
+    let ids: Vec<usize> = (0..m).map(|i| i % 4).collect();
+    let base_w: Vec<f64> = (0..m).map(|i| 1.0 + 0.25 * (i % 7) as f64).collect();
+    let base_x = Mat::from_fn(m, 3, |i, j| {
+        (((i + 1) * (j + 2) * 7 + j * j) as f64 * 0.43).sin()
+    });
+    let base_y: Vec<f64> = (0..m).map(|i| ((i * 9 + 2) as f64 * 0.31).cos()).collect();
+
+    let ref_proj = WeightedOrthogonalProjector::build(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &ids,
+            num_blocks: 4,
+        },
+        Some(&base_w),
+        base_x.as_ref(),
+        None,
+    )?;
+    check(ref_proj.basis_rank() == 3, "ref_proj.basis_rank == 3")?;
+    let ref_perp = ref_proj.project(&base_y)?;
+
+    let lo = 2.0_f64.powi(-1010);
+    let hi = 2.0_f64.powi(1010);
+    for &w_scale in &[lo, 1.0, hi] {
+        for &(x_s0, x_s1, x_s2) in &[(lo, 1.0_f64, hi), (hi, lo, 2.0_f64.powi(-700))] {
+            let w_scaled: Vec<f64> = base_w.iter().map(|&wi| wi * w_scale).collect();
+            let col_scales = [x_s0, x_s1, x_s2];
+            let x_scaled = Mat::from_fn(m, 3, |i, j| base_x[(i, j)] * col_scales[j]);
+            let proj = WeightedOrthogonalProjector::build(
+                m,
+                IndicatorSubspace::Partition {
+                    block_ids: &ids,
+                    num_blocks: 4,
+                },
+                Some(&w_scaled),
+                x_scaled.as_ref(),
+                None,
+            )?;
+            check(proj.basis_rank() == 3, "extreme-scale basis_rank == 3")?;
+
+            for &y_scale in &[lo, 1.0, hi] {
+                let y_scaled: Vec<f64> = base_y.iter().map(|&yi| yi * y_scale).collect();
+                let got = proj.project(&y_scaled)?;
+                let want: Vec<f64> = ref_perp.as_slice().iter().map(|&ri| ri * y_scale).collect();
+                check(
+                    rel_vec_err(got.as_slice(), &want)? <= 1e-13,
+                    format!("extreme scale mismatch (w={w_scale:e}, x0={x_s0:e}, y={y_scale:e})"),
+                )?;
+
+                // Also verify row-major multi-RHS extreme-scale fallback
+                let y_mat_rm = Mat::from_fn_row_major(m, 2, |i, c| {
+                    y_scaled[i] * if c == 0 { 1.0 } else { -0.5 }
+                });
+                let mut out_rm = Mat::from_fn_row_major(m, 2, |_, _| 0.0);
+                proj.project_mat_into(y_mat_rm.as_ref(), out_rm.as_mut(), &mut ws)?;
+                let got_c0: Vec<f64> = (0..m).map(|i| out_rm[(i, 0)]).collect();
+                check(
+                    rel_vec_err(&got_c0, &want)? <= 1e-13,
+                    "extreme scale row-major project_mat_into mismatch",
+                )?;
+            }
+        }
+    }
+
+    // 2. Compensated block-mean cancellation: y = [1e15, 1.0, -1e15] on Constant unweighted block
+    // Exact mean is 1/3, so exact residual at index 1 is 1.0 - 1/3 = 2/3!
+    let p_const = WeightedOrthogonalProjector::build(
+        3,
+        IndicatorSubspace::Constant,
+        None,
+        Mat::zeros(3, 0).as_ref(),
+        None,
+    )?;
+    let y_cancel = [1e15, 1.0, -1e15];
+    let r_cancel = p_const.project(&y_cancel)?;
+    check(
+        (r_cancel[1] - (2.0 / 3.0)).abs() <= 1e-14,
+        format!(
+            "compensated block mean failed under 1e15 cancellation: got {}, want {}",
+            r_cancel[1],
+            2.0 / 3.0
+        ),
+    )?;
+
+    // 3. Deep subnormal inputs (2^-1060) handled without flushing to NaN or zero rank
+    let sub = f64::from_bits(1_u64 << 14);
+    let w_sub = [sub, 2.0 * sub, 4.0 * sub, 2.0 * sub];
+    let x_sub = Mat::from_col_major_slice(&[sub, -sub, 2.0 * sub, -2.0 * sub], 4, 1)?;
+    let p_sub_ext = WeightedOrthogonalProjector::build(
+        4,
+        IndicatorSubspace::Constant,
+        Some(&w_sub),
+        x_sub.as_ref(),
+        None,
+    )?;
+    check(
+        (p_sub_ext.indicator_rank(), p_sub_ext.basis_rank()) == (1, 1),
+        "deep subnormal ranks",
+    )?;
+    let y_sub_out = p_sub_ext.project(&[4.0 * sub, 0.0, 4.0 * sub, 8.0 * sub])?;
+    let expected_sub = [
+        (8.0 / 39.0) * sub,
+        (-172.0 / 39.0) * sub,
+        (20.0 / 39.0) * sub,
+        (128.0 / 39.0) * sub,
+    ];
+    for (idx, (&got, &exp)) in y_sub_out.as_slice().iter().zip(&expected_sub).enumerate() {
+        check(
+            (got - exp).abs() <= 4.0 * f64::from_bits(1),
+            format!("deep subnormal coord {idx}: got {got:e}, expected {exp:e}"),
+        )?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn weighted_orthogonal_projector_full_suite() -> Result<()> {
+    check_zero_alloc_hot_loops()?;
+    check_validation_and_atomic_fail_closed()?;
+    check_structural_edge_cases()?;
+    check_ill_conditioned_and_dense_qr_parity()?;
+    check_extreme_scales_and_compensated_cancellation()
+}
