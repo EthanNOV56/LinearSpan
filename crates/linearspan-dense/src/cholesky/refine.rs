@@ -5,7 +5,7 @@
 use linearspan_blas::{
     blas1::with_fma,
     blas3::{gemm_into_with_frame, gemm_workspace_bytes},
-    transpose_tile_col_to_row, trsv_lower_in_place,
+    compensated_sym_lower_residual_eft, transpose_tile_col_to_row, trsv_lower_in_place,
 };
 use linearspan_core::{
     ColMut, ColRef, Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame,
@@ -166,37 +166,24 @@ fn weighted_inf_ratio(delta: &[f64], x: &[f64], w_exp: impl Fn(usize) -> i32) ->
     }
 }
 
-/// Evaluate row `i` of $r = b - A x$ via `Dot2` when certified, returning `None` if exact
-/// `scaled_triple_sum` replay is required.
+/// Certify row `i` of the single-pass symmetric-lower `Dot2` residual estimate `(r_est, mag)`
+/// for $r = b - A x$ via Ogita–Rump–Oishi Theorem 4.3 (`steps = n + 5`), returning normalized
+/// `(mant, exp)` with `r_est == mant * 2^exp`, or `None` if deep cancellation or extreme
+/// residual scale requires exact [`scaled_triple_sum`] replay on that row.
 #[inline]
-fn fast_residual_row(a: MatRef<'_, f64>, bi: f64, x: &[f64], i: usize) -> Option<(f64, i32)> {
+fn certify_residual_row(r_est: f64, mag: f64, n: usize) -> Option<(f64, i32)> {
     const MIN: f64 = pow2_f64(-900);
     const MAX: f64 = pow2_f64(960);
-    const COND_SCALE: f64 = pow2_f64(44);
-
-    let (r_est, mag) = with_fma(
-        #[inline(always)]
-        || {
-            let mut s = bi;
-            let mut c = 0.0_f64;
-            let mut m = bi.abs();
-            for (j, &xj) in x.iter().enumerate() {
-                let neg_aij = -a[(i.max(j), i.min(j))];
-                let p = neg_aij * xj;
-                let ep = neg_aij.mul_add(xj, -p);
-                let t = s + p;
-                let v = t - s;
-                let es = (s - (t - v)) + (p - v);
-                s = t;
-                c += ep + es;
-                m += p.abs();
-            }
-            (s + c, m)
-        },
-    );
+    // By Ogita–Rump–Oishi Theorem 4.3, `|(s + c) - r_exact| <= gamma_{2*(n+5)}^2 * mag
+    // < 4.01 * steps^2 * 2^-106 * mag`. Because backward-stable Cholesky iterates already cancel
+    // ~53 leading bits (`|r_i| ~ 2^-53 * mag_i`), `COND_SCALE = 2^84` (`104 - 20`) certifies >= 20
+    // accurate mantissa bits (`rel_err < 9.6e-7`) on normal residuals while routing genuine
+    // super-cancellation (`r_est == 0` with `mag > 0`, or >66..76 bits of cancellation) per-row
+    // to exact `scaled_triple_sum`.
+    const COND_SCALE: f64 = pow2_f64(84);
 
     let abs_r = r_est.abs();
-    let steps = (x.len() + 4) as f64;
+    let steps = (n + 5) as f64;
     if (MIN..=MAX).contains(&abs_r)
         && steps < 67_108_864.0
         && (steps * steps) * mag <= COND_SCALE * abs_r
@@ -210,9 +197,26 @@ fn fast_residual_row(a: MatRef<'_, f64>, bi: f64, x: &[f64], i: usize) -> Option
     None
 }
 
+#[cold]
+fn exact_residual_row(a: MatRef<'_, f64>, bi: f64, x: &[f64], i: usize) -> Result<(f64, i32)> {
+    let n = x.len();
+    let terms = core::iter::once([bi, 1.0, 1.0])
+        .chain((0..n).map(|j| [-a[(i.max(j), i.min(j))], x[j], 1.0]));
+    scaled_triple_sum(terms)
+}
+
 /// Compute $r = b - A x$ reading strictly the lower triangle of `a` (`i >= j`), writing the
 /// scaled `f64` residual vector `2^{-r_shift} r` into `residual` and returning
 /// `(r_shift, equil_norm, all_zero)`.
+///
+/// When `try_fast` holds, evaluates all rows in one contiguous lower-triangle EFT sweep via
+/// [`compensated_sym_lower_residual_eft`] using the three `n`-element scratch slices
+/// `(residual, mag_scratch, exp_buf)` and falls back per-row to [`exact_residual_row`] only on
+/// uncertified rows.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal residual driver reuses the three free slices from refine_spd_solve's 5*n workspace frame."
+)]
 fn compute_symmetric_residual(
     a: MatRef<'_, f64>,
     b: &[f64],
@@ -220,22 +224,27 @@ fn compute_symmetric_residual(
     try_fast: bool,
     row_exp: impl Fn(usize) -> i32,
     residual: &mut [f64],
+    mag_scratch: &mut [f64],
     exp_buf: &mut [f64],
 ) -> Result<(i32, ScaledMag, bool)> {
     let n = x.len();
+    if try_fast {
+        compensated_sym_lower_residual_eft(a, b, x, residual, mag_scratch, exp_buf)?;
+    }
+
     let mut max_exp = i32::MIN;
     let mut equil_norm = ScaledMag::ZERO;
     let mut any_nonzero = false;
 
     for i in 0..n {
-        let (mant, exp) =
-            if let Some(pair) = try_fast.then(|| fast_residual_row(a, b[i], x, i)).flatten() {
-                pair
-            } else {
-                let terms = core::iter::once([b[i], 1.0, 1.0])
-                    .chain((0..n).map(|j| [-a[(i.max(j), i.min(j))], x[j], 1.0]));
-                scaled_triple_sum(terms)?
-            };
+        let (mant, exp) = if let Some(pair) = try_fast
+            .then(|| certify_residual_row(residual[i], mag_scratch[i], n))
+            .flatten()
+        {
+            pair
+        } else {
+            exact_residual_row(a, b[i], x, i)?
+        };
         residual[i] = mant;
         exp_buf[i] = f64::from(exp);
         if mant != 0.0 {
@@ -323,8 +332,17 @@ fn refine_spd_solve(
             actual: out.len(),
         });
     }
-    validate_triangle("original_a", original_a)?;
-    validate_finite_slice_named("b", b.as_slice())?;
+    n.checked_mul(n).ok_or_else(|| Error::InvalidInput {
+        detail: "Cholesky matrix size overflows usize".to_owned(),
+    })?;
+    let ord_a = lower_is_ordinary(original_a);
+    if !ord_a {
+        validate_triangle("original_a", original_a)?;
+    }
+    let ord_b = slice_is_ordinary(b.as_slice());
+    if !ord_b {
+        validate_finite_slice_named("b", b.as_slice())?;
+    }
     if n == 0 {
         return Ok(());
     }
@@ -339,7 +357,7 @@ fn refine_spd_solve(
 
     solve_step(b.as_slice(), x_curr)?;
 
-    let ord_ab = lower_is_ordinary(original_a) && slice_is_ordinary(b.as_slice());
+    let ord_ab = ord_a && ord_b;
     let mut prev_ratio = 1.0_f64;
     let mut cached_res: Option<(i32, ScaledMag, bool)> = None;
 
@@ -353,6 +371,7 @@ fn refine_spd_solve(
                 ord_ab && slice_is_ordinary(x_curr),
                 &row_exp,
                 residual,
+                delta,
                 exp_buf,
             )?,
         };
@@ -419,6 +438,7 @@ fn refine_spd_solve(
                 ord_ab && slice_is_ordinary(x_cand),
                 &row_exp,
                 residual,
+                delta,
                 exp_buf,
             )?;
             if cand_state.1.is_less_than(curr_res_norm) {
@@ -764,10 +784,15 @@ impl EquilibratedCholesky {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(test)]
+    use linearspan_blas::compensated_sym_lower_residual_eft;
     use linearspan_blas::{gemm, syrk_into};
-    use linearspan_core::{Col, ColMut, Error, Mat, Par, Workspace};
+    use linearspan_core::{Col, ColMut, Error, Mat, MatRef, Par, Workspace};
 
-    use super::{Cholesky, EquilibratedCholesky};
+    use super::{
+        Cholesky, EquilibratedCholesky, certify_residual_row, compute_symmetric_residual,
+        lower_is_ordinary, slice_is_ordinary,
+    };
     use crate::{ColPivQr, cholesky::CholeskyJitterPolicy, scale_by_pow2_exp};
 
     #[test]
@@ -1193,5 +1218,364 @@ mod tests {
             chol_tiny.row_quad_form_inv_into(a_huge.as_ref(), &mut out_tiny, &mut ws),
             Err(Error::NumericalInstability { .. })
         ));
+    }
+
+    #[test]
+    fn selective_per_row_fallback_mixes_avx2_eft_and_exact_triple_sum_across_layouts() {
+        // Unaligned 4-lane dimension (`n = 17`, `17 % 4 == 1`) with ordinary entries
+        // (`try_fast == true`) and strict-upper NaN/Inf poisoning across ColMajor, RowMajor,
+        // and non-unit strided views:
+        // - Row 5 cancels `2^200 - 2^200 + 1.0 - 1.0 - 2^-120` -> `Dot2` collapses `r_est[5]` to
+        //   `0.0` with `mag[5] > 2^201`, failing certification and selectively replaying
+        //   `scaled_triple_sum` to recover exact `-2^-120`.
+        // - Row 11 cancels `-2^100 - 2^100 + 2^101 + 2^40 + 2^-20 - 2^40 + 2^10` across lane 0
+        //   (`j = 0, 4, 8`) so `Dot2` yields nonzero `1024.0` (losing `2^-20` in `c`), failing
+        //   `(steps^2 * mag <= 2^84 * |r_est|)` and selectively replaying `scaled_triple_sum` to
+        //   recover exact `1024.0 + 2^-20` to `0` ULPs!
+        // - All remaining 15 rows are normal ~O(1) residuals certified directly from the single
+        //   AVX2+FMA `compensated_sym_lower_residual_eft` pass (`certify_residual_row.is_some()`).
+        let n = 17_usize;
+        let p2 = |e: i32| scale_by_pow2_exp(1.0, e);
+        let nan_payload = f64::from_bits(f64::NAN.to_bits() | 0x5a5a);
+
+        let mut a_sym = Mat::<f64>::zeros(n, n);
+        for i in 0..n {
+            a_sym[(i, i)] = 16.0 + (i as f64);
+        }
+        for &(idx, diag) in &[
+            (0_usize, p2(102)),
+            (4, p2(102)),
+            (5, p2(200)),
+            (6, p2(102)),
+            (8, p2(102)),
+            (9, p2(102)),
+            (10, p2(102)),
+            (11, p2(100)),
+        ] {
+            a_sym[(idx, idx)] = diag;
+        }
+        let mut set_sym = |r: usize, c: usize, val: f64| {
+            a_sym[(r, c)] = val;
+            a_sym[(c, r)] = val;
+        };
+        // Row 5 couplings (`j = 3, 5, 6, 7`):
+        // `-a[5,3]*x[3] - a[5,5]*x[5] - a[6,5]*x[6] - a[7,5]*x[7] + b[5]`
+        // `= +1.0 - 2^200 - 2^-120 - 1.0 + 2^200 = -2^-120`.
+        set_sym(5, 3, -1.0);
+        set_sym(6, 5, p2(-30));
+        set_sym(7, 5, 1.0);
+
+        // Row 11 couplings (`j = 0, 4, 8` hit lane 0 in both col-major & row-major before `j = 9, 10`):
+        // `-a[11,0] - a[11,4] - a[11,8] - a[11,9] - a[11,10] - a[11,11] + b[11]`
+        // `= -2^100 + 2^40 + 2^-20 - 2^40 + 2^10 - 2^100 + 2^101 = 2^10 + 2^-20`.
+        set_sym(11, 0, p2(100));
+        set_sym(11, 4, -p2(40));
+        set_sym(11, 8, -p2(-20));
+        set_sym(11, 9, p2(40));
+        set_sym(11, 10, -p2(10));
+
+        let mut x = vec![1.0_f64; n];
+        x[6] = p2(-90);
+
+        // Build `b` so normal rows have low-cancellation residuals (`0.5 * ax_i + (i + 1) * 0.25`),
+        // while row 5 has exact residual `-2^-120` and row 11 has exact residual `1024.0 + 2^-20`.
+        let mut b = vec![0.0_f64; n];
+        for i in 0..n {
+            if i == 5 {
+                b[i] = p2(200);
+            } else if i == 11 {
+                b[i] = p2(101);
+            } else {
+                let ax_i: f64 = (0..n).map(|j| a_sym[(i, j)] * x[j]).sum();
+                b[i] = 1.5 * ax_i + ((i + 1) as f64) * 0.25;
+            }
+        }
+        assert!(slice_is_ordinary(&x));
+        assert!(slice_is_ordinary(&b));
+
+        // Poison strict upper triangle (`i < j`) with NaN and ±Inf.
+        let mut a_cm = a_sym.clone();
+        for j in 0..n {
+            for i in 0..j {
+                a_cm[(i, j)] = match (i + j) % 3 {
+                    0 => nan_payload,
+                    1 => f64::INFINITY,
+                    _ => f64::NEG_INFINITY,
+                };
+            }
+        }
+        let a_rm = a_cm.to_row_major();
+        let mut pad = vec![nan_payload; (2 * n + 3) * (2 * n + 5)];
+        for j in 0..n {
+            for i in j..n {
+                pad[(2 * j + 1) * (2 * n + 5) + (2 * i + 1)] = a_cm[(i, j)];
+            }
+        }
+        let a_st =
+            MatRef::from_strided_slice(&pad[(2 * n + 6)..], n, n, 2, 2 * (2 * n + 5)).unwrap();
+
+        let want_row5 = -p2(-120);
+        let want_row11 = p2(10) + p2(-20);
+        assert_ne!(want_row11, p2(10));
+
+        for (label, view) in [
+            ("col_major", a_cm.as_ref()),
+            ("row_major", a_rm.as_ref()),
+            ("strided", a_st),
+        ] {
+            assert!(lower_is_ordinary(view), "{label}");
+            let mut r_est = vec![f64::NAN; n];
+            let mut mag = vec![f64::NAN; n];
+            let mut comp = vec![f64::NAN; n];
+            compensated_sym_lower_residual_eft(view, &b, &x, &mut r_est, &mut mag, &mut comp)
+                .unwrap();
+
+            // `Dot2` loses `-2^-120` on row 5 (`r_est == 0`) and `2^-20` on row 11 (`r_est == 1024`),
+            // and `certify_residual_row` selectively rejects ONLY rows 5 & 11 while certifying all
+            // 15 normal rows!
+            assert_eq!(r_est[5], 0.0, "{label} row 5 Dot2 cancellation");
+            assert_eq!(r_est[11], p2(10), "{label} row 11 Dot2 low-limb loss");
+            assert!(certify_residual_row(r_est[5], mag[5], n).is_none());
+            assert!(certify_residual_row(r_est[11], mag[11], n).is_none());
+            for i in 0..n {
+                if i != 5 && i != 11 {
+                    assert!(
+                        certify_residual_row(r_est[i], mag[i], n).is_some(),
+                        "{label} normal row {i} must certify without exact fallback"
+                    );
+                }
+            }
+
+            let mut residual = vec![f64::NAN; n];
+            let mut scratch_d = vec![f64::NAN; n];
+            let mut exp_buf = vec![f64::NAN; n];
+            let (r_shift, _, all_zero) = compute_symmetric_residual(
+                view,
+                &b,
+                &x,
+                true,
+                |_| 0,
+                &mut residual,
+                &mut scratch_d,
+                &mut exp_buf,
+            )
+            .unwrap();
+            assert_eq!(r_shift, 0, "{label}");
+            assert!(!all_zero, "{label}");
+            assert_eq!(residual[5].to_bits(), want_row5.to_bits(), "{label} row 5");
+            assert_eq!(
+                residual[11].to_bits(),
+                want_row11.to_bits(),
+                "{label} row 11"
+            );
+            for i in 0..n {
+                if i != 5 && i != 11 {
+                    let (m_ex, e_ex) = super::exact_residual_row(view, b[i], &x, i).unwrap();
+                    let want = scale_by_pow2_exp(m_ex, e_ex);
+                    assert!(
+                        (residual[i] - want).abs() <= 4.0 * f64::EPSILON * want.abs().max(1.0),
+                        "{label} row {i}: got={}, want={want}",
+                        residual[i]
+                    );
+                }
+            }
+        }
+
+        // End-to-end `Cholesky::solve_refined_into` and `EquilibratedCholesky::solve_refined_into`
+        // on the same mixed-scale/cancellation poisoned SPD matrix across ColMajor and RowMajor.
+        let b_solve = Col::from_fn(n, |i| (0..n).map(|j| a_sym[(i, j)] * x[j]).sum());
+        let chol = Cholesky::factor(a_cm.as_ref()).unwrap();
+        let eq = EquilibratedCholesky::factor(a_cm.as_ref()).unwrap();
+        let mut ws =
+            Workspace::with_capacity_bytes(chol.solve_refined_workspace_bytes().unwrap()).unwrap();
+        for view in [a_cm.as_ref(), a_rm.as_ref()] {
+            let mut sol_c = Col::zeros(n);
+            let mut sol_e = Col::zeros(n);
+            chol.solve_refined_into(view, b_solve.as_ref(), sol_c.as_mut(), &mut ws)
+                .unwrap();
+            eq.solve_refined_into(view, b_solve.as_ref(), sol_e.as_mut(), &mut ws)
+                .unwrap();
+            for i in 0..n {
+                assert!(
+                    ((sol_c[i] - x[i]) / x[i]).abs() <= 1e-13,
+                    "Cholesky mixed row {i}: got={:e}, want={:e}",
+                    sol_c[i],
+                    x[i]
+                );
+                assert!(
+                    ((sol_e[i] - x[i]) / x[i]).abs() <= 1e-13,
+                    "EquilChol mixed row {i}: got={:e}, want={:e}",
+                    sol_e[i],
+                    x[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hilbert_h10_and_1e300_scaling_parity_across_col_and_row_major_with_upper_nan() {
+        // 1. Hilbert H10 with alternating exact solution across ColMajor and RowMajor poisoned views.
+        let n = 10_usize;
+        let h_scale = 232_792_560.0_f64;
+        let x_true = [1.0, -2.0, 3.0, -1.0, 2.0, -3.0, 1.0, 0.5, -0.5, 1.0];
+        let h_full = Mat::from_fn(n, n, |i, j| h_scale / ((i + j + 1) as f64));
+        let b_h = Col::from_fn(n, |i| (0..n).map(|j| h_full[(i, j)] * x_true[j]).sum());
+        let h_cm = Mat::from_fn(n, n, |i, j| {
+            if i < j {
+                if (i + j) & 1 == 0 {
+                    f64::NAN
+                } else {
+                    f64::NEG_INFINITY
+                }
+            } else {
+                h_full[(i, j)]
+            }
+        });
+        let h_rm = h_cm.to_row_major();
+
+        let chol_h = Cholesky::factor(h_cm.as_ref()).unwrap();
+        let eq_h = EquilibratedCholesky::factor(h_cm.as_ref()).unwrap();
+        let mut ws =
+            Workspace::with_capacity_bytes(chol_h.solve_refined_workspace_bytes().unwrap())
+                .unwrap();
+        let cap = ws.capacity_bytes();
+
+        let mut x_chol_cm = Col::zeros(n);
+        let mut x_chol_rm = Col::zeros(n);
+        let mut x_eq_cm = Col::zeros(n);
+        let mut x_eq_rm = Col::zeros(n);
+        chol_h
+            .solve_refined_into(h_cm.as_ref(), b_h.as_ref(), x_chol_cm.as_mut(), &mut ws)
+            .unwrap();
+        chol_h
+            .solve_refined_into(h_rm.as_ref(), b_h.as_ref(), x_chol_rm.as_mut(), &mut ws)
+            .unwrap();
+        eq_h.solve_refined_into(h_cm.as_ref(), b_h.as_ref(), x_eq_cm.as_mut(), &mut ws)
+            .unwrap();
+        eq_h.solve_refined_into(h_rm.as_ref(), b_h.as_ref(), x_eq_rm.as_mut(), &mut ws)
+            .unwrap();
+        assert_eq!(ws.capacity_bytes(), cap);
+
+        for i in 0..n {
+            assert_eq!(x_chol_cm[i].to_bits(), x_chol_rm[i].to_bits());
+            assert_eq!(x_eq_cm[i].to_bits(), x_eq_rm[i].to_bits());
+            assert!(
+                (x_chol_cm[i] - x_true[i]).abs() <= 1e-13 * x_true[i].abs(),
+                "H10 Cholesky[{i}]: got={}, want={}",
+                x_chol_cm[i],
+                x_true[i]
+            );
+            assert!(
+                (x_eq_cm[i] - x_true[i]).abs() <= 1e-13 * x_true[i].abs(),
+                "H10 EquilibratedCholesky[{i}]: got={}, want={}",
+                x_eq_cm[i],
+                x_true[i]
+            );
+        }
+
+        // 2. Uniform extreme `1e-300` and `1e300` SPD scaling on both `Cholesky` and
+        //    `EquilibratedCholesky`, plus coupled `1e-300..1e300` diagonal grading on
+        //    `EquilibratedCholesky`, all with strict-upper NaN/Inf across ColMajor & RowMajor.
+        let m = 9_usize; // unaligned 4-lane tail (`9 % 4 == 1`)
+        let base_spd = Mat::from_fn(m, m, |i, j| {
+            if i == j {
+                5.0 + (i as f64) * 0.25
+            } else {
+                0.35 / (1.0 + i.abs_diff(j) as f64)
+            }
+        });
+        let x_want = [1.0, -0.5, 2.0, -1.5, 0.75, -1.25, 0.5, -2.0, 1.5];
+
+        for scale in [1e-300_f64, 1e300_f64] {
+            let a_full = Mat::from_fn(m, m, |i, j| base_spd[(i, j)] * scale);
+            let b_scaled = Col::from_fn(m, |i| (0..m).map(|j| a_full[(i, j)] * x_want[j]).sum());
+            let a_cm = Mat::from_fn(m, m, |i, j| if i < j { f64::NAN } else { a_full[(i, j)] });
+            let a_rm = a_cm.to_row_major();
+
+            let chol_s = Cholesky::factor(a_cm.as_ref()).unwrap();
+            let eq_s = EquilibratedCholesky::factor(a_cm.as_ref()).unwrap();
+            let mut ws_s =
+                Workspace::with_capacity_bytes(chol_s.solve_refined_workspace_bytes().unwrap())
+                    .unwrap();
+            let cap_s = ws_s.capacity_bytes();
+
+            for view in [a_cm.as_ref(), a_rm.as_ref()] {
+                let mut out_c = Col::zeros(m);
+                let mut out_e = Col::zeros(m);
+                chol_s
+                    .solve_refined_into(view, b_scaled.as_ref(), out_c.as_mut(), &mut ws_s)
+                    .unwrap();
+                eq_s.solve_refined_into(view, b_scaled.as_ref(), out_e.as_mut(), &mut ws_s)
+                    .unwrap();
+                assert_eq!(ws_s.capacity_bytes(), cap_s);
+                for i in 0..m {
+                    assert!(
+                        (out_c[i] - x_want[i]).abs() <= 1e-13 * x_want[i].abs(),
+                        "Cholesky scale={scale:e} idx={i}: got={}, want={}",
+                        out_c[i],
+                        x_want[i]
+                    );
+                    assert!(
+                        (out_e[i] - x_want[i]).abs() <= 1e-13 * x_want[i].abs(),
+                        "EquilChol scale={scale:e} idx={i}: got={}, want={}",
+                        out_e[i],
+                        x_want[i]
+                    );
+                }
+            }
+        }
+
+        // Coupled `1e-300..1e300` (`D_i` from `2^-498 ~ 1.2e-150` to `2^498 ~ 8.2e149`, so `A_{ij}`
+        // spans `~1.5e-300` to `~6.7e299`) across ColMajor and RowMajor poisoned views.
+        let d_exps = [-498_i32, -374, -249, -125, 0, 125, 249, 374, 498];
+        let a_coupled_full = Mat::from_fn(m, m, |i, j| {
+            scale_by_pow2_exp(base_spd[(i, j)], d_exps[i] + d_exps[j])
+        });
+        let x_coupled_true = Col::from_fn(m, |i| scale_by_pow2_exp(x_want[i], -d_exps[i]));
+        let b_coupled = Col::from_fn(m, |i| {
+            let unscaled_row: f64 = (0..m).map(|j| base_spd[(i, j)] * x_want[j]).sum();
+            scale_by_pow2_exp(unscaled_row, d_exps[i])
+        });
+        let a_coupled_cm = Mat::from_fn(m, m, |i, j| {
+            if i < j {
+                f64::INFINITY
+            } else {
+                a_coupled_full[(i, j)]
+            }
+        });
+        let a_coupled_rm = a_coupled_cm.to_row_major();
+        let eq_coupled = EquilibratedCholesky::factor(a_coupled_cm.as_ref()).unwrap();
+        let mut ws_c =
+            Workspace::with_capacity_bytes(eq_coupled.solve_refined_workspace_bytes().unwrap())
+                .unwrap();
+        let cap_c = ws_c.capacity_bytes();
+        let mut sol_cm = Col::zeros(m);
+        let mut sol_rm = Col::zeros(m);
+        eq_coupled
+            .solve_refined_into(
+                a_coupled_cm.as_ref(),
+                b_coupled.as_ref(),
+                sol_cm.as_mut(),
+                &mut ws_c,
+            )
+            .unwrap();
+        eq_coupled
+            .solve_refined_into(
+                a_coupled_rm.as_ref(),
+                b_coupled.as_ref(),
+                sol_rm.as_mut(),
+                &mut ws_c,
+            )
+            .unwrap();
+        assert_eq!(ws_c.capacity_bytes(), cap_c);
+        for i in 0..m {
+            assert_eq!(sol_cm[i].to_bits(), sol_rm[i].to_bits());
+            assert!(
+                ((sol_cm[i] - x_coupled_true[i]) / x_coupled_true[i]).abs() <= 1e-13,
+                "coupled 1e-300..1e300 idx={i}: got={:e}, want={:e}",
+                sol_cm[i],
+                x_coupled_true[i]
+            );
+        }
     }
 }
