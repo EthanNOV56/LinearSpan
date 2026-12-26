@@ -900,7 +900,7 @@ def wave4_scipy():
             logdet=ld_err,
         )
 
-    # 3. WeightedOrthogonalProjector (#36) vs dense expanded weighted SVD/QR on [E, X].
+    # 3. WeightedOrthogonalProjector vs dense expanded weighted SVD/QR on [E, X].
     for label, m, nb, k, k_rhs, kappa_x, tol in (
         ("None 72x10", 72, 0, 10, 4, 10.0, 1e-12),
         ("Const 72x10", 72, 1, 10, 4, 50.0, 1e-12),
@@ -965,7 +965,7 @@ def wave4_scipy():
             yp_qr = (sw_y - q_full @ (q_full.T @ sw_y)) / sw
             dense_qr_err = relative(la.norm(sw * yp), la.norm(sw * yp_qr))
 
-        # Orthogonality bounds from #36:
+        # Weighted orthogonality bounds:
         # |sum_{i in b} w_i y_perp_i| <= 1e-12 * (sum_{i in b} w_i) * ||y||_inf
         y_inf = max(float(np.max(np.abs(y))), 1e-300)
         e_orth = 0.0

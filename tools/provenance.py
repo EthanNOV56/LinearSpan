@@ -624,10 +624,13 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--header", action="store_true", help="print `# key=value` provenance header")
     mode.add_argument(
         "--check",
-        nargs="+",
+        nargs="*",
         type=Path,
-        metavar="FILE",
-        help="verify files contain zero local paths, usernames, hostnames, IPs, MACs, or secrets",
+        metavar="PATH",
+        help=(
+            "verify files/directories (or live provenance + archived snapshots when omitted) "
+            "contain zero local paths, usernames, hostnames, IPs, MACs, or secrets"
+        ),
     )
     mode.add_argument(
         "--snapshot",
@@ -661,14 +664,47 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(format_comment_header(meta))
         return 0
 
-    if args.check:
+    if args.check is not None:
         failed = False
-        for path in args.check:
+        checked_files = 0
+        targets: list[Path] = []
+        check_live = len(args.check) == 0
+
+        if check_live:
+            meta = collect_provenance()
+            for label, payload in (
+                ("live provenance JSON", json.dumps(meta, indent=2) + "\n"),
+                ("live provenance header", format_comment_header(meta)),
+            ):
+                violations = find_oss_violations(payload)
+                if violations:
+                    failed = True
+                    print(f"FAIL {label}: {', '.join(violations)}", file=sys.stderr)
+            if not args.snapshots_dir.is_dir():
+                print(f"FAIL {args.snapshots_dir}: snapshots directory not found", file=sys.stderr)
+                return 1
+            targets.extend(sorted(p for p in args.snapshots_dir.rglob("*") if p.is_file()))
+        else:
+            for path in args.check:
+                if path.is_dir():
+                    targets.extend(sorted(p for p in path.rglob("*") if p.is_file()))
+                elif path.is_file():
+                    targets.append(path)
+                else:
+                    failed = True
+                    print(f"FAIL {path}: path not found", file=sys.stderr)
+
+        for path in targets:
+            checked_files += 1
             text = path.read_text(encoding="utf-8", errors="replace")
             violations = find_oss_violations(text)
             if violations:
                 failed = True
                 print(f"FAIL {path}: {', '.join(violations)}", file=sys.stderr)
+
+        if not failed:
+            scope = " (+ live provenance)" if check_live else ""
+            print(f"PASS: checked {checked_files} file(s){scope}; 0 violations")
         return 1 if failed else 0
 
     if args.snapshot:

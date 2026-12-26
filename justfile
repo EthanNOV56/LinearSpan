@@ -33,11 +33,15 @@ deny:
 
 # Enforce 4-layer DAG, unsafe isolation, lint ratchet, structural hygiene, and OSS cleanliness
 policy:
-    {{python}} tools/check_policy.py
+    {{python}} -B tools/check_policy.py
 
 # Check only the current git diff against safety regressions
 policy-diff:
-    {{python}} tools/check_policy.py --diff
+    {{python}} -B tools/check_policy.py --diff
+
+# Verify runtime provenance and archived snapshots are OSS-clean (pass optional file/dir paths)
+provenance-check *args:
+    {{python}} -B tools/provenance.py --check {{args}}
 
 # Verify rustdoc builds with zero warnings and zero broken intra-doc links
 doc-check:
@@ -46,6 +50,10 @@ doc-check:
 # Verify MSRV (Rust 1.88) compilation across all publishable crates
 msrv:
     cargo +1.88 check --all-targets
+
+# Run Python unit tests for workspace policy, oracle, provenance, and benchmark tools
+test-tools:
+    {{python}} -B -m unittest discover -s tools -p 'test_*.py'
 
 # Run workspace tests, doctests and the benchmark protocol checks
 test:
@@ -84,6 +92,14 @@ ci: check msrv test test-no-simd test-serde
 # Run release smoke / benchmark CLI
 bench *args:
     cargo run --release -p linearspan-bench -- {{args}}
+
+# Run Wave 4 reusable Woodbury and weighted orthogonal projector benchmarks
+bench-wave4:
+    cargo run --release -p linearspan-bench -- --bench-wave4
+
+# Run Wave 6b pure-LA multi-operator composition pipeline benchmarks
+bench-pipelines:
+    cargo run --release -p linearspan-bench -- --bench-pipelines
 
 # Equal-input Rust, NumPy and optional SciPy timings. The TSV goes to stdout, diagnostic JSON to stderr.
 bench-ecosystem *args:

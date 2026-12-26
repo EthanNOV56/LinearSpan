@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Workspace policy guard for LinearSpan.
 
-Enforces the six workspace-specific invariants that standard Rust tools do not
+Enforces the seven workspace-specific invariants that standard Rust tools do not
 provide out of the box:
 
   1. arch                - Acyclic 4-layer DAG (`core -> blas -> {dense, sparse} -> facade`),

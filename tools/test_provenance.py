@@ -1,6 +1,6 @@
 """Unit tests for zero-build.rs runtime provenance, OSS sanitization, and snapshots."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -209,6 +209,46 @@ class SnapshotTests(unittest.TestCase):
             loaded = json.loads(raw_json)
             self.assertEqual(loaded["suite"], "ecosystem")
             self.assertNotIn(str(binary), raw_json)
+
+    def test_cli_check_default_and_explicit_paths(self):
+        meta = {
+            "git_sha": "abcdef123456",
+            "arch": "x86_64",
+            "cpu_model": "Test CPU",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "snapshots"
+            snap_dir = prov.write_snapshot(
+                {"bench.tsv": "# git_sha=abcdef123456\nsuite\tval\nfull\t1\n"},
+                metadata=meta,
+                base_dir=root,
+                date_str="2026-12-26",
+            )
+            # Zero-arg --check validates live provenance and --snapshots-dir files.
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                rc = prov.main(["--check", "--snapshots-dir", str(root)])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("PASS: checked 2 file(s) (+ live provenance); 0 violations", out.getvalue())
+
+            # Explicit file and directory paths work cleanly.
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                rc = prov.main(["--check", str(snap_dir)])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("PASS: checked 2 file(s); 0 violations", out.getvalue())
+
+            # Synthetic PII triggers failure on stderr and non-zero exit.
+            bad_file = snap_dir / "leaked.tsv"
+            bad_file.write_text("# path=/" + "home/alice/secret\n", encoding="utf-8")
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+                rc = prov.main(["--check", "--snapshots-dir", str(root)])
+            self.assertEqual(rc, 1)
+            self.assertIn("unix-local-path", err.getvalue())
+
+            # Missing path returns non-zero cleanly.
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+                rc = prov.main(["--check", str(root / "does-not-exist.tsv")])
+            self.assertEqual(rc, 1)
+            self.assertIn("path not found", err.getvalue())
 
 
 if __name__ == "__main__":
