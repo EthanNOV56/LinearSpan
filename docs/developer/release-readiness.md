@@ -77,7 +77,7 @@ For the non-required follow-up workloads only the timing requirement is
 deferred. Missing data or any LinearSpan validation failure blocks release.
 An invalid pair has no speed ratio. Limit claims to measured inputs.
 
-On the post-0.1.4 formal release refresh at `2e254fc` (see the
+On the `0.1.5` formal release refresh at `2e254fc` (see the
 [Wave 6 snapshot](verification/benchmarks.md#post-014-wave-6-2e254fc-formal-release-refresh--snapshot)),
 `--release-0-1 --all-rivals` passed with **zero overruns across all 314
 pairs**: `105/105` required ecosystem pairs met the 1.5× limit (`92` strict

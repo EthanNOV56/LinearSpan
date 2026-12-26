@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.5 — 2026-12-26
 
 ### Core (`linearspan-core`)
 
@@ -142,7 +142,12 @@
   `1.92 MiB` 4T burst `VmHWM` delta; archived in
   `docs/developer/verification/snapshots/2026-12-26_2e254fca682f_x86_64/`).
 
-See [Post-0.1.4 Wave 5 formal release refresh](docs/developer/verification/benchmarks.md#post-014-wave-5-1cc6e24-formal-release-refresh--snapshot)
+- Added `tools/README.md`, aligned `justfile` verification and benchmark
+  recipes (`test-tools`, `provenance-check`, `bench-wave4`, `bench-pipelines`),
+  and refreshed the root/crate READMEs and `docs/user-guide/` (including
+  `docs/user-guide/composition.md`) with honest `v0.1.5` verification summaries.
+
+See [Post-0.1.4 Wave 6 formal release refresh](docs/developer/verification/benchmarks.md#post-014-wave-6-2e254fc-formal-release-refresh--snapshot)
 for verified measurements and archived snapshots.
 
 ## 0.1.4 — 2026-12-20
