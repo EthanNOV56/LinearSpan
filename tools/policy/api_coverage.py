@@ -5,7 +5,7 @@ Scans every non-`#[doc(hidden)]`, non-test public free function and inherent
 method across the publishable crates (`linearspan-core`, `linearspan-blas`,
 `linearspan-dense`, `linearspan-sparse`), extracts live oracle and timed
 benchmark call sites, and enforces a monotonic ratchet against
-`tools/api_coverage.toml`:
+`tools/policy/api_coverage.toml`:
 
   1. Any newly added non-exempt public numerical API without a live oracle or
      benchmark fails the check (preventing silent coverage regressions).
@@ -534,12 +534,12 @@ def evaluate_api_coverage(
     for item_id in sorted(oracle_gaps_set - tracked_oracle_gaps):
         findings.append(
             f"untracked oracle gap: `{item_id}` (add live oracle in linearspan-bench "
-            "or register in tools/api_coverage.toml if deferred)"
+            "or register in tools/policy/api_coverage.toml if deferred)"
         )
     for item_id in sorted(bench_gaps_set - tracked_bench_gaps):
         findings.append(
             f"untracked benchmark gap: `{item_id}` (add benchmark in linearspan-bench "
-            "or register in tools/api_coverage.toml if deferred)"
+            "or register in tools/policy/api_coverage.toml if deferred)"
         )
 
     # 2. Fail on stale ratchet entries (monotonic ratchet tightening).

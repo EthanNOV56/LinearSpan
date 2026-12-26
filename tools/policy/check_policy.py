@@ -15,8 +15,8 @@ provide out of the box:
   7. api-coverage        - Monotonic oracle & benchmark coverage ratchet over public numerical APIs
 
 Usage:
-    python3 tools/check_policy.py
-    python3 tools/check_policy.py --diff
+    python3 tools/policy/check_policy.py
+    python3 tools/policy/check_policy.py --diff
 """
 
 from __future__ import annotations
@@ -36,10 +36,13 @@ from typing import Any
 if __package__:
     from . import api_coverage
 else:
+    _POLICY_DIR = str(Path(__file__).resolve().parent)
+    if _POLICY_DIR not in sys.path:
+        sys.path.insert(0, _POLICY_DIR)
     import api_coverage
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = REPO_ROOT / "tools" / "policy.toml"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONFIG_PATH = REPO_ROOT / "tools" / "policy" / "policy.toml"
 
 RE_UNSAFE_USE = re.compile(
     r"\bunsafe\s*\{|\bunsafe\s+fn\b|\bunsafe\s+impl\b|\bunsafe\s+trait\b|#!?\[\s*unsafe\s*\("
@@ -271,7 +274,7 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     for name in sorted(ws_names):
         tier = tiers.get(name)
         if tier is None:
-            findings.append(f"crate `{name}` missing from tools/policy.toml [architecture.tiers]")
+            findings.append(f"crate `{name}` missing from tools/policy/policy.toml [architecture.tiers]")
         elif tier not in tier_ranks:
             findings.append(f"crate `{name}` has unknown tier `{tier}`")
         if name in no_build_rs and name in build_rs_crates:
@@ -377,7 +380,7 @@ def check_unsafe_audit(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> Chec
             prod = "\n".join(prod_lines)
             if RE_UNSAFE_USE.search(prod) or RE_ALLOW_UNSAFE.search(prod):
                 findings.append(
-                    f"{rel}: unauthorized unsafe code outside tools/policy.toml allowlist"
+                    f"{rel}: unauthorized unsafe code outside tools/policy/policy.toml allowlist"
                 )
 
     return CheckResult(
@@ -699,7 +702,7 @@ def check_hygiene(repo_root: Path = REPO_ROOT) -> CheckResult:
             seen: set[str] = set()
             for line in ls.stdout.splitlines():
                 rel = line.strip()
-                if not rel or rel in seen or rel == "tools/check_policy.py":
+                if not rel or rel in seen or rel == "tools/policy/check_policy.py":
                     continue
                 seen.add(rel)
                 p = repo_root / rel
@@ -711,7 +714,7 @@ def check_hygiene(repo_root: Path = REPO_ROOT) -> CheckResult:
             if not p.is_file() or p.suffix.lower() in binary_exts:
                 continue
             rel = p.relative_to(repo_root).as_posix()
-            if rel.startswith((".git/", "target/", ".venv/")) or rel == "tools/check_policy.py":
+            if rel.startswith((".git/", "target/", ".venv/")) or rel == "tools/policy/check_policy.py":
                 continue
             files_to_scan.append(p)
 
@@ -761,8 +764,8 @@ def check_api_coverage(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> Chec
             "api-coverage",
             False,
             time.monotonic() - t0,
-            "missing [api_coverage].manifest in tools/policy.toml",
-            ["tools/policy.toml: missing `[api_coverage].manifest`"],
+            "missing [api_coverage].manifest in tools/policy/policy.toml",
+            ["tools/policy/policy.toml: missing `[api_coverage].manifest`"],
         )
     manifest_path = repo_root / manifest_rel
     if not manifest_path.is_file():

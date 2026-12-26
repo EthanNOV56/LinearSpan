@@ -1,4 +1,4 @@
-# Workspace policy guard configuration for `tools/check_policy.py`.
+# Workspace policy guard configuration for `tools/policy/check_policy.py`.
 # Standard checks (rustfmt, clippy, cargo-deny, miri) run via justfile and CI.
 # This file enforces workspace-specific DAG, unsafe isolation, lint ratchet,
 # structural hygiene, and OSS cleanliness invariants.
@@ -111,4 +111,4 @@ max_prod_loc = 1550
 [api_coverage]
 # Mechanical oracle & benchmark coverage ratchet over all non-exempt public
 # numerical APIs in the publishable crates.
-manifest = "tools/api_coverage.toml"
+manifest = "tools/policy/api_coverage.toml"

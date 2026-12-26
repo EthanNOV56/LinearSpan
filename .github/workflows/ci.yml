@@ -38,7 +38,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git rev-parse --verify HEAD^1
-          python3 tools/check_policy.py --diff --base HEAD^1
+          python3 tools/policy/check_policy.py --diff --base HEAD^1
       - run: just ci
       - run: just lint-no-simd
       - run: cargo test --no-default-features --features dense,sparse

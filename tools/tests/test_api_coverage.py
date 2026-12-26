@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-if __package__:
-    from . import api_coverage
-    from . import check_policy
-else:
-    import api_coverage
-    import check_policy
+_POLICY_DIR = str(Path(__file__).resolve().parents[1] / "policy")
+if _POLICY_DIR not in sys.path:
+    sys.path.insert(0, _POLICY_DIR)
+
+import api_coverage
+import check_policy
 
 
 def _write(root: Path, rel: str, text: str) -> None:

@@ -33,15 +33,15 @@ deny:
 
 # Enforce 4-layer DAG, unsafe isolation, lint ratchet, structural hygiene, and OSS cleanliness
 policy:
-    {{python}} -B tools/check_policy.py
+    {{python}} -B tools/policy/check_policy.py
 
 # Check only the current git diff against safety regressions
 policy-diff:
-    {{python}} -B tools/check_policy.py --diff
+    {{python}} -B tools/policy/check_policy.py --diff
 
 # Verify runtime provenance and archived snapshots are OSS-clean (pass optional file/dir paths)
 provenance-check *args:
-    {{python}} -B tools/provenance.py --check {{args}}
+    {{python}} -B tools/bench/provenance.py --check {{args}}
 
 # Verify rustdoc builds with zero warnings and zero broken intra-doc links
 doc-check:
@@ -53,13 +53,13 @@ msrv:
 
 # Run Python unit tests for workspace policy, oracle, provenance, and benchmark tools
 test-tools:
-    {{python}} -B -m unittest discover -s tools -p 'test_*.py'
+    {{python}} -B -m unittest discover -s tools/tests -p 'test_*.py'
 
 # Run workspace tests, doctests and the benchmark protocol checks
 test:
     cargo test --workspace
     cargo test --doc --workspace
-    {{python}} -B -m unittest discover -s tools
+    {{python}} -B -m unittest discover -s tools/tests -p 'test_*.py'
 
 # Run publishable workspace tests with SIMD disabled (verifies pure-safe scalar fallback at runtime)
 test-no-simd:
@@ -104,19 +104,19 @@ bench-pipelines:
 # Equal-input Rust, NumPy and optional SciPy timings. The TSV goes to stdout, diagnostic JSON to stderr.
 bench-ecosystem *args:
     @cargo build --release -p linearspan-bench
-    @{{python}} -B tools/benchmark_ecosystem.py {{args}}
+    @{{python}} -B tools/bench/benchmark_ecosystem.py {{args}}
 
 # Compare ndarray-linalg solvers using system OpenBLAS (opt-in)
 bench-ndarray-linalg *args:
     @cargo build --release -p linearspan-bench --features ndarray-linalg
-    @{{python}} -B tools/benchmark_ecosystem.py --ndarray-linalg {{args}}
+    @{{python}} -B tools/bench/benchmark_ecosystem.py --ndarray-linalg {{args}}
 
 # Run Eigen and SuiteSparse CHOLMOD in a separate process (C++20, pkg-config)
 bench-eigen *args:
     @cargo build --release -p linearspan-bench
     @{{env_var_or_default("CXX", "c++")}} -std=c++20 -O3 -DNDEBUG -march=native -fopenmp crates/linearspan-bench/eigen.cpp $(pkg-config --cflags --libs eigen3 CHOLMOD) -o "{{env_var_or_default("CARGO_TARGET_DIR", "target")}}/release/linearspan-eigen"
-    @{{python}} -B tools/benchmark_ecosystem.py --eigen {{args}}
+    @{{python}} -B tools/bench/benchmark_ecosystem.py --eigen {{args}}
 
 # List and build archives for all five publishable crates without uploading
 publish-check:
-    {{python}} -B tools/check_packages.py
+    {{python}} -B tools/policy/check_packages.py

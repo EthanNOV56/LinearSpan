@@ -407,7 +407,7 @@ $$
 
 A perturbation in the powers of a Vandermonde design can change the fitted
 coefficients even if a solver returns the exact optimum for its input.
-The [Filip check](../../../tools/scipy_oracles.py) solves three rational problems
+The [Filip check](../../../tools/oracles/scipy_oracles.py) solves three rational problems
 using the short decimal observations, binary64 observations with exact
 powers, and the actual binary64 powers supplied to Rust. Rational arithmetic
 avoids rounding in the small normal equations. The check independently
@@ -474,7 +474,7 @@ the cost. A truncated or wide fit retains the original minimum-norm solution.
 
 The [regression](../../../crates/linearspan-dense/tests/spectral_regressions.rs)
 varies $h$ and the scales of different right-hand sides. The
-[rational checker](../../../tools/scipy_oracles.py) requires a nonincreasing
+[rational checker](../../../tools/oracles/scipy_oracles.py) requires a nonincreasing
 exact squared residual and at least twelve coefficient digits against
 the exact minimum for all six rounded NIST designs. The decimal certificates
 remain a separate check.
@@ -919,7 +919,7 @@ In that situation `real_eigenvalues` may succeed while `RealSchur::factor`
 returns `NumericalInstability`.
 
 Eigenvectors in a repeated eigenspace can rotate. Singular vectors can
-change signs in pairs. The [NumPy/SciPy checks](../../../tools/scipy_oracles.py)
+change signs in pairs. The [NumPy/SciPy checks](../../../tools/oracles/scipy_oracles.py)
 compare spectra, relative reconstruction error, and the absolute Frobenius
 norm of each orthogonality defect on repeated and clustered cases. For
 instance, dividing $\|Q^\top Q-I\|_F$ by $\|I\|_F=\sqrt n$ would relax a

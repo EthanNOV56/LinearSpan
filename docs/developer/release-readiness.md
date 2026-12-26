@@ -37,7 +37,7 @@ on the unrounded times. Keep the scheduled inputs, drivers, sample plans and
 accuracy limits. Check the documented rounding order for each reduction
 and require bitwise determinism across thread counts.
 
-**Main and small suites.** Use the [full case list](../../tools/benchmark_cases.tsv)
+**Main and small suites.** Use the [full case list](../../tools/bench/benchmark_cases.tsv)
 and [strict comparison](verification/benchmarks.md#reproducing-the-current-suite)
 to report wins. Apply the 0.1.0 limit to all 115 main pairs (109
 against faer and six against independent references) in three runs and
@@ -47,7 +47,7 @@ observations carry no verdict.
 **Ecosystem suites.** Run [all scheduled rivals](verification/benchmarks.md#comparing-all-scheduled-rivals)
 on the release revision. Apply the 0.1.0 limit to all 28 workloads in the
 six operations below in three runs. This covers 98 pairs across the four
-[schedules](../../tools/ecosystem_plan.py), including every driver for
+[schedules](../../tools/bench/ecosystem_plan.py), including every driver for
 each input and thread count. At `3b5149c` one-thread comparisons used
 CPU 2 on both sides and four-thread comparisons used CPUs 0–3.
 The last column reports the largest LinearSpan time divided by
@@ -137,7 +137,7 @@ just publish-check
 ```
 
 - **Numerical accuracy.** Check each solver against independent references
-  including faer and [SciPy](../../tools/scipy_oracles.py). Require relative
+  including faer and [SciPy](../../tools/oracles/scipy_oracles.py). Require relative
   errors or residuals ≤ `1e-12 × κ(A)` for dense decompositions, ≤ `1e-12`
   for direct sparse solves, ≤ `1e-10` for PCG and ≤ `1e-11` for banded SPD.
   Compare clustered and repeated spectra with QR and LAPACK. Require

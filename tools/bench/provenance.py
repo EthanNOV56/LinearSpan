@@ -25,7 +25,7 @@ import socket
 import subprocess
 import sys
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SNAPSHOTS_DIR = REPO_ROOT / "docs" / "developer" / "verification" / "snapshots"
 
 COMMON_FIELD_ORDER: tuple[str, ...] = (

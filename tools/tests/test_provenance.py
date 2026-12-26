@@ -10,14 +10,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-if __package__:
-    from . import benchmark_ecosystem as eco
-    from . import compare_benchmarks as compare
-    from . import provenance as prov
-else:
-    import benchmark_ecosystem as eco
-    import compare_benchmarks as compare
-    import provenance as prov
+_BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+import benchmark_ecosystem as eco
+import compare_benchmarks as compare
+import provenance as prov
 
 
 class ProvenanceCollectionTests(unittest.TestCase):

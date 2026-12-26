@@ -46,7 +46,7 @@ and tests the tools themselves. No published crate requires Python.
 | --- | --- |
 | Every change | `just ci` runs formatting, Clippy, policy, dependency audit, rustdoc, build, MSRV and tests. |
 | Features or dispatch | `just lint-no-simd`, `cargo test --no-default-features --features dense,sparse` and `cargo test --workspace --all-features` |
-| Audited low-level files | `just miri` and `just miri-avx2` with nightly Miri. Check the [allowlist](../../tools/policy.toml) first. |
+| Audited low-level files | `just miri` and `just miri-avx2` with nightly Miri. Check the [allowlist](../../tools/policy/policy.toml) first. |
 | Scratch or allocation behavior | Run the affected crate's `zero_alloc_*` integration test. Warm the operation at the measured shape and thread budget. |
 | Package contents | `just publish-check` lists and compiles the five packages against a fresh local registry, then compares the license texts in each archive with the workspace copies. It saves verified `.crate` files under Cargo’s `target/package/` directory. |
 
@@ -60,7 +60,7 @@ and tests the tools themselves. No published crate requires Python.
   adapters. `just bench-ecosystem --scipy` times the separate solver suite.
   For the [native benchmark suites](verification/benchmarks.md#native-benchmark-suites),
   run `just bench-ndarray-linalg` or `just bench-eigen`.
-  Use [compare_benchmarks.py](../../tools/compare_benchmarks.py) to score
+  Use [compare_benchmarks.py](../../tools/bench/compare_benchmarks.py) to score
   repeated runs as described in the [measurement protocol](verification/benchmarks.md).
 - [Upstream regressions](verification/upstream-regressions.md) records where a test
   property came from and how to reproduce the static inventory.

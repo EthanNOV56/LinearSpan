@@ -23,6 +23,9 @@ import sys
 if __package__:
     from . import ecosystem_plan, provenance
 else:
+    _BENCH_DIR = str(Path(__file__).resolve().parent)
+    if _BENCH_DIR not in sys.path:
+        sys.path.insert(0, _BENCH_DIR)
     import ecosystem_plan
     import provenance
 
@@ -650,7 +653,7 @@ if __name__ == "__main__":
                         help="check the 1.5x limit in three runs (five for small), requiring raw samples")
     parser.add_argument("--runs", type=int, help="exact number of expected process runs")
     parser.add_argument("--manifest", type=Path, default=MANIFEST,
-                        help="independent case list in tools/benchmark_cases.tsv format")
+                        help="independent case list in tools/bench/benchmark_cases.tsv format")
     args = parser.parse_args()
     try:
         if args.diff is not None:

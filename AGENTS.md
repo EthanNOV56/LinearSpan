@@ -44,8 +44,8 @@ Prioritize **correctness, numerical accuracy, CPU performance, then composabilit
 
 ## 2. Workspace Architecture & Supply-Chain Invariants
 
-Mechanically enforced by [tools/policy.toml](tools/policy.toml),
-[tools/check_policy.py](tools/check_policy.py), and [deny.toml](deny.toml):
+Mechanically enforced by [tools/policy/policy.toml](tools/policy/policy.toml),
+[tools/policy/check_policy.py](tools/policy/check_policy.py), and [deny.toml](deny.toml):
 
 - **4-layer acyclic DAG:**
   - **L0 (`core`)**: `linearspan-core` — zero workspace dependencies, zero mandatory external dependencies.
@@ -69,7 +69,7 @@ Mechanically enforced by [tools/policy.toml](tools/policy.toml),
 
 1. **Mechanical quarantine:**
    - `linearspan-dense`, `linearspan-sparse`, `linearspan`, and `linearspan-bench` enforce `#![forbid(unsafe_code)]` permanently.
-   - `linearspan-core` and `linearspan-blas` enforce `#![deny(unsafe_code)]` at crate root. Scoped `#[allow(unsafe_code, reason = "...")]` is permitted **only** in files explicitly registered in `[unsafe_audit.allowed_files]` inside [tools/policy.toml](tools/policy.toml) (e.g., 64B aligned buffer/arena in `core` and SIMD microkernels in `blas`).
+   - `linearspan-core` and `linearspan-blas` enforce `#![deny(unsafe_code)]` at crate root. Scoped `#[allow(unsafe_code, reason = "...")]` is permitted **only** in files explicitly registered in `[unsafe_audit.allowed_files]` inside [tools/policy/policy.toml](tools/policy/policy.toml) (e.g., 64B aligned buffer/arena in `core` and SIMD microkernels in `blas`).
 2. **Strict `unsafe` proofs:** Every `unsafe` block and `unsafe fn` must satisfy `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"`, and `multiple_unsafe_ops_per_block = "deny"`, with an explicit `// SAFETY:` proof covering alignment, aliasing, bounds, and target-feature preconditions.
 3. **Scalar oracle parity:** Every SIMD microkernel must pair with a 100% safe scalar reference implementation tested differentially across tail lengths, unaligned strides, extreme scales, and special IEEE-754 values (`±0.0`, subnormals, `±Inf`, `NaN`). Pure add/sub/norm kernels target `0`-ULP parity; FMA microkernels verify against `f64::mul_add` scalar oracles.
 4. **Miri gate:** Every change to an allowlisted `unsafe` file must pass both `just miri` (`-Zmiri-strict-provenance`) and `just miri-avx2` (`-C target-feature=+avx2,+fma`).
@@ -82,7 +82,7 @@ Mechanically enforced by [tools/policy.toml](tools/policy.toml),
 1. **Extreme-scale robustness:** `l2_norm`, `exact_pow2_scale`, SVD, SymEig, and equilibrated solvers must handle the full finite `f64` range (`1e-308` subnormals to `1e308`) via exact power-of-two scaling with zero mantissa distortion, failing explicitly on genuine overflow or unrepresentable underflow.
 2. **Bitwise symmetry:** Symmetric outputs (`syrk`, `gram_xtx`, `gram_xtwx`, `xtx_pinv`, `Cholesky::inverse`, `nearest_psd`, `sqrt_psd`, symmetric Lyapunov) must satisfy `out[(i, j)] == out[(j, i)]` bitwise.
 3. **Determinism contract:** `Par::Seq` is strictly deterministic. Parallel reductions (`Par::Auto` / `Par::Threads` / pluggable `Executor`) must use fixed block-reduction trees so deterministic mode yields `0`-ULP identical results across `1T == NT`.
-4. **Authoritative oracles & mechanical coverage gate:** Every solver must be verified against independent reference implementations (NumPy/SciPy LAPACK, NIST StRD `Longley`/`Filip`/`Wampler`/`Norris`/`Pontius`, and `faer 0.23` in `linearspan-bench`), with relative residual / accuracy `<= 1e-12 * kappa(A)` on dense decompositions, `<= 1e-11` on banded SPD, and `<= 1e-10` on sparse PCG. Public numerical API coverage against live oracles and benchmarks is mechanically ratcheted by `[api_coverage]` in [tools/policy.toml](tools/policy.toml) via `just policy`: newly added public numerical APIs must ship with live oracle and benchmark coverage rather than expanding tracked gap lists.
+4. **Authoritative oracles & mechanical coverage gate:** Every solver must be verified against independent reference implementations (NumPy/SciPy LAPACK, NIST StRD `Longley`/`Filip`/`Wampler`/`Norris`/`Pontius`, and `faer 0.23` in `linearspan-bench`), with relative residual / accuracy `<= 1e-12 * kappa(A)` on dense decompositions, `<= 1e-11` on banded SPD, and `<= 1e-10` on sparse PCG. Public numerical API coverage against live oracles and benchmarks is mechanically ratcheted by `[api_coverage]` in [tools/policy/policy.toml](tools/policy/policy.toml) via `just policy`: newly added public numerical APIs must ship with live oracle and benchmark coverage rather than expanding tracked gap lists.
 
 ---
 

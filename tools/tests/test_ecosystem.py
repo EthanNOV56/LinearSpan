@@ -8,17 +8,20 @@ from importlib.util import find_spec
 from pathlib import Path
 import hashlib
 import json
+import sys
 import tempfile
 import unittest
 
-if __package__:
-    from . import check_policy
-    from . import benchmark_ecosystem as run, compare_benchmarks as compare, ecosystem_plan as plan
-else:
-    import check_policy
-    import benchmark_ecosystem as run
-    import compare_benchmarks as compare
-    import ecosystem_plan as plan
+_TOOLS_DIR = Path(__file__).resolve().parents[1]
+for _subdir in ("policy", "bench"):
+    _path = str(_TOOLS_DIR / _subdir)
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import check_policy
+import benchmark_ecosystem as run
+import compare_benchmarks as compare
+import ecosystem_plan as plan
 
 
 class BenchmarkLicenseTests(unittest.TestCase):
@@ -495,10 +498,7 @@ class ScheduleTests(unittest.TestCase):
 class NumericalTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if __package__:
-            from . import ecosystem_validation as validate
-        else:
-            import ecosystem_validation as validate
+        import ecosystem_validation as validate
         cls.api = validate
 
     def test_vector_alignment_preserves_the_physical_packet(self):

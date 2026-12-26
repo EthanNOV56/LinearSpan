@@ -576,21 +576,21 @@ taskset -c 2 "$bin" --sweeps-tsv > target/sweeps.tsv
 taskset -c 0-3 "$bin" --bench-tsv > target/main_bench.tsv
 
 # Expanded SciPy ecosystem (51 pairs)
-taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --single-cpu 2 --scipy \
+taskset -c 0-3 python3 -B tools/bench/benchmark_ecosystem.py --single-cpu 2 --scipy \
     > target/ecosystem_scipy.tsv 2> target/ecosystem_scipy.jsonl
 
 # Native Eigen 3.4 + CHOLMOD 5.3.4 (36 pairs) and ndarray-linalg + OpenBLAS (21 pairs)
 just bench-eigen --smoke
 cargo build --release --locked -p linearspan-bench --features ndarray-linalg
-taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --single-cpu 2 --eigen \
+taskset -c 0-3 python3 -B tools/bench/benchmark_ecosystem.py --single-cpu 2 --eigen \
     > target/ecosystem_eigen.tsv 2> target/ecosystem_eigen.jsonl
-taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --single-cpu 2 --ndarray-linalg \
+taskset -c 0-3 python3 -B tools/bench/benchmark_ecosystem.py --single-cpu 2 --ndarray-linalg \
     > target/ecosystem_ndarray_linalg.tsv 2> target/ecosystem_ndarray_linalg.jsonl
 ```
 
 ## Current comparison protocol
 
-The [case list](../../../tools/benchmark_cases.tsv) has 115 required pairs and 11
+The [case list](../../../tools/bench/benchmark_cases.tsv) has 115 required pairs and 11
 one-sided observations in the full suite. The small suite has 20 pairs.
 Before either suite starts, LinearSpan and faer each run 20 untimed
 128 × 128 matrix multiplications, alternating which library goes first.
@@ -658,7 +658,7 @@ also require numerical validation and allocation measurements.
 
 ## Ecosystem comparisons
 
-The [separate catalog](../../../tools/ecosystem_plan.py) defines 206 required pairs,
+The [separate catalog](../../../tools/bench/ecosystem_plan.py) defines 206 required pairs,
 including 41 from [upstream properties](upstream-regressions.md#timed-counterparts).
 The unpublished `linearspan-bench` crate pins faer 0.23.2, nalgebra 0.34.2
 and ndarray 0.17.2. Its Python driver reports NumPy and the linked BLAS
@@ -689,7 +689,7 @@ cases require a solution, allowing different algorithms. The NumPy path
 includes Python dispatch and records a separate no-op loop cost. A tiny
 matrix measures that public call path as well as arithmetic.
 
-The [driver](../../../tools/benchmark_ecosystem.py) generates each binary64
+The [driver](../../../tools/bench/benchmark_ecosystem.py) generates each binary64
 fixture once from a fixed PCG64 seed. Rust workers receive its physical
 bytes. All workers place each nonempty dot and norm input at a 64-byte
 boundary before timing. This controls for loads that cross cache lines.
@@ -729,7 +729,7 @@ mask. The four-thread comparisons keep the full mask. Without this option
 all groups inherit the launcher's mask. Check `cpus` in each group's JSON
 log and compare runs with matching affinity settings.
 
-The [untimed checks](../../../tools/ecosystem_validation.py) require finite
+The [untimed checks](../../../tools/bench/ecosystem_validation.py) require finite
 results and normalized errors at most 1e-12 for dense comparisons. They check symmetry bit for
 bit and recompute selected dot products with `math.fsum`. Eigensystems
 and thin SVD must have the requested shapes and pass relative Frobenius
@@ -745,7 +745,7 @@ leave an incomplete table. Neither outcome counts as a win.
 `just bench-ecosystem --scipy` runs 51 separate pairs. The ordinary ecosystem
 suite requires only NumPy. The specialist suite imports SciPy in the Python
 workers and records its version, BLAS, LAPACK and NumPy in the TSV. The
-[adapters](../../../tools/scipy_benchmark.py) keep driver IDs separate. Two calls
+[adapters](../../../tools/oracles/scipy_benchmark.py) keep driver IDs separate. Two calls
 linked to the same library can share the underlying numerical code.
 
 | Problem | Driver or method | Matched result |
@@ -777,13 +777,13 @@ giving an independent finite sum for the solution.
 
 ## Native benchmark suites
 
-The following suites reuse the [same fixtures and sample counts](../../../tools/ecosystem_plan.py).
+The following suites reuse the [same fixtures and sample counts](../../../tools/bench/ecosystem_plan.py).
 Both are part of the [0.1.0 comparison](../release-readiness.md#performance-decision).
 Their native dependencies are only needed to run these benchmarks.
 Both compare Cholesky, LU with a solve, symmetric eigenpairs and thin SVD at
 orders 128 and 512, plus a 50,000 × 20 least-squares fit. Single-thread
 runs also cover two rectangular rank-one SVDs and a spectral cutoff.
-Validation uses [independent checks](../../../tools/ecosystem_validation.py)
+Validation uses [independent checks](../../../tools/bench/ecosystem_validation.py)
 outside the timer. All inputs use the same column-major binary64 payload.
 
 | Command | Requirements in addition to NumPy | Pairs |
@@ -809,7 +809,7 @@ with AMD ordering. The timer includes symbolic analysis, factorization
 and the solve. The separate grid stencil checks the residual.
 
 Run each recipe with `--smoke` to verify the setup. For repeated measurements
-build once, then use `python3 -B tools/benchmark_ecosystem.py` with
+build once, then use `python3 -B tools/bench/benchmark_ecosystem.py` with
 `--ndarray-linalg` or `--eigen` and `--profile` for each run. Finish a
 suite before rebuilding the Rust binary with a different feature set.
 The same strict comparator accepts each suite separately.
@@ -846,12 +846,12 @@ for suite in ecosystem scipy ndarray-linalg eigen; do
     for run in 1 2 3; do
         stem="$out/$suite-$run"
         rc=0
-        taskset -c 0-3 python3 -B tools/benchmark_ecosystem.py --single-cpu 2 --profile "${flags[@]}" \
+        taskset -c 0-3 python3 -B tools/bench/benchmark_ecosystem.py --single-cpu 2 --profile "${flags[@]}" \
             > "$stem.tsv" 2> "$stem.jsonl" || rc=$?
         if (( rc != 0 && rc != 3 )); then exit "$rc"; fi
     done
 done
-python3 -B tools/compare_benchmarks.py --all-rivals --runs 3 "$out"/*.tsv
+python3 -B tools/bench/compare_benchmarks.py --all-rivals --runs 3 "$out"/*.tsv
 ```
 
 The comparator checks the Rust executable and input SHA-256 digests,
@@ -877,10 +877,10 @@ the same files. The ecosystem command uses `out` from the preceding
 example. The other commands use the files generated below.
 
 ```bash
-python3 -B tools/compare_benchmarks.py --release-0-1 --all-rivals "$out"/*.tsv
-python3 -B tools/compare_benchmarks.py --release-0-1 target/measurements/full-*.tsv
-python3 -B tools/compare_benchmarks.py --release-0-1 target/measurements/small-2-*.tsv
-python3 -B tools/compare_benchmarks.py --release-0-1 target/measurements/small-8-*.tsv
+python3 -B tools/bench/compare_benchmarks.py --release-0-1 --all-rivals "$out"/*.tsv
+python3 -B tools/bench/compare_benchmarks.py --release-0-1 target/measurements/full-*.tsv
+python3 -B tools/bench/compare_benchmarks.py --release-0-1 target/measurements/small-2-*.tsv
+python3 -B tools/bench/compare_benchmarks.py --release-0-1 target/measurements/small-8-*.tsv
 ```
 
 The release report uses **LinearSpan time divided by baseline time**.
@@ -908,7 +908,7 @@ Incomplete datasets, smoke runs and missing raw samples are rejected.
 
 Every benchmark and oracle output records OSS-clean runtime provenance
 without using `build.rs` or any extra crate dependencies (enforced by
-`tools/check_policy.py` and `#![forbid(unsafe_code)]`).
+`tools/policy/check_policy.py` and `#![forbid(unsafe_code)]`).
 
 - **Rust CLI (`linearspan-bench`)**: `--bench-tsv`, `--bench-small-tsv`,
   `--bench-v014-tsv`, `--bench-coverage-tsv`, `--sweeps-tsv`, `--oracles`,
@@ -916,7 +916,7 @@ without using `build.rs` or any extra crate dependencies (enforced by
   by [provenance.rs](../../../crates/linearspan-bench/src/provenance.rs).
   Run `cargo run -p linearspan-bench -- --provenance-json` to print the
   same metadata as JSON.
-- **Python ecosystem driver (`tools/benchmark_ecosystem.py`)**: emits
+- **Python ecosystem driver (`tools/bench/benchmark_ecosystem.py`)**: emits
   `# key=value` provenance headers ahead of the TSV header (including
   `python_version`, `numpy_version`, `scipy_version`, and path-free
   `openblas_info`) and optionally writes `--metadata-json PATH`.
@@ -924,25 +924,25 @@ without using `build.rs` or any extra crate dependencies (enforced by
   paths (`/home/...`, `/Users/...`, `C:\Users\...`, `/opt/...`),
   emails, private/loopback IPv4 addresses, MAC addresses, machine
   serials, and secrets are never collected and are rejected by both
-  Rust and Python sanitizers (`tools/provenance.py --check <files...>`).
-- **Snapshot archiving**: use [provenance.py](../../../tools/provenance.py)
+  Rust and Python sanitizers (`tools/bench/provenance.py --check <files...>`).
+- **Snapshot archiving**: use [provenance.py](../../../tools/bench/provenance.py)
   to archive verified OSS-clean TSV and oracle artifacts alongside
   `metadata.json` into
   `docs/developer/verification/snapshots/<YYYY-MM-DD>_<short-sha>_<arch>/`:
 
 ```bash
-uv run --project crates/linearspan-bench python tools/provenance.py \
+uv run --project crates/linearspan-bench python tools/bench/provenance.py \
     --snapshot target/measurements/full-1.tsv target/measurements/ecosystem-1.tsv
 ```
 
 - **Cross-commit benchmark diffing**:
-  [compare_benchmarks.py](../../../tools/compare_benchmarks.py) tolerates
+  [compare_benchmarks.py](../../../tools/bench/compare_benchmarks.py) tolerates
   `#` comment headers in TSVs and supports `--diff <old_tsv_or_dir> <new_tsv_or_dir>`
   for single TSV files (standard, ecosystem, or sweep schemas) or snapshot
   directories (aggregating repeated runs by median):
 
 ```bash
-uv run --project crates/linearspan-bench python tools/compare_benchmarks.py \
+uv run --project crates/linearspan-bench python tools/bench/compare_benchmarks.py \
     --diff docs/developer/verification/snapshots/2026-12-20_oldsha_x86_64 \
            docs/developer/verification/snapshots/2026-12-21_newsha_x86_64
 ```
@@ -1441,12 +1441,12 @@ for cpu in 2 8; do
         taskset -c "$cpu" "$bin" --bench-small-tsv > "target/measurements/small-$cpu-$run.tsv"
     done
 done
-python3 tools/compare_benchmarks.py --strict --runs 3 target/measurements/full-*.tsv
-python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-2-*.tsv
-python3 tools/compare_benchmarks.py --strict --runs 5 target/measurements/small-8-*.tsv
+python3 tools/bench/compare_benchmarks.py --strict --runs 3 target/measurements/full-*.tsv
+python3 tools/bench/compare_benchmarks.py --strict --runs 5 target/measurements/small-2-*.tsv
+python3 tools/bench/compare_benchmarks.py --strict --runs 5 target/measurements/small-8-*.tsv
 ```
 
-The [comparison tool](../../../tools/compare_benchmarks.py) checks each run against
+The [comparison tool](../../../tools/bench/compare_benchmarks.py) checks each run against
 its suite catalog. In strict mode, every required
 row must have a paired baseline and win in **every** run. Exit status 1
 flags a miss or an unresolved comparison. Status 2 flags malformed or

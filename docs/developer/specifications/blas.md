@@ -1,7 +1,7 @@
 # Specification: `linearspan-blas` (Layer 1)
 
 - **Layer:** L1 (depends strictly on `linearspan-core`, `no_build_rs`)
-- **Safety:** `#![deny(unsafe_code)]` at crate root; scoped `#[allow(unsafe_code, reason = "...")]` permitted **only** in explicitly allowlisted SIMD microkernel files under `src/simd/` registered in `tools/policy.toml`.
+- **Safety:** `#![deny(unsafe_code)]` at crate root; scoped `#[allow(unsafe_code, reason = "...")]` permitted **only** in explicitly allowlisted SIMD microkernel files under `src/simd/` registered in `tools/policy/policy.toml`.
 - **Features:** `default = ["simd"]`; `simd` enables runtime-dispatched `x86_64` AVX2+FMA microkernels (`is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`). Disabling `simd` compiles a 100% pure-safe scalar build. Optional `rayon` forwards to `linearspan-core/rayon`.
 
 ---

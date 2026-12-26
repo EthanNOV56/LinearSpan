@@ -1,15 +1,17 @@
-"""Run with python3 -B -m unittest discover -s tools."""
+"""Run with python3 -B -m unittest discover -s tools/tests."""
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-if __package__:
-    from . import compare_benchmarks as bench
-else:
-    import compare_benchmarks as bench
+_BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+import compare_benchmarks as bench
 
 
 class BenchTests(unittest.TestCase):

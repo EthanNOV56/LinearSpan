@@ -6,14 +6,14 @@
 
 ## Inventory of linear algebra tests
 
-The [inventory tool](../../../tools/upstream_linalg.py) reads directories
+The [inventory tool](../../../tools/bench/upstream_linalg.py) reads directories
 named `linalg` in the first five checkouts. The dedicated ndarray-linalg
 repository uses `ndarray-linalg/{src,tests}` and `lax/src`. Its examples,
 benchmarks and build outputs stay outside the count. Store all six checkouts
 under an ignored source root, then regenerate the index from the workspace root.
 
 ```sh
-python3 -B tools/upstream_linalg.py --root target/oss --out target/upstream-linalg
+python3 -B tools/bench/upstream_linalg.py --root target/oss --out target/upstream-linalg
 ```
 
 | Checkout | Source revision | Files with tests | Templates | Unique |
@@ -145,7 +145,7 @@ reconstructs `P D A D Pᵀ = L Lᵀ`.
 
 ## Timed counterparts
 
-[The ecosystem schedule](../../../tools/ecosystem_plan.py) rebuilds the following
+[The ecosystem schedule](../../../tools/bench/ecosystem_plan.py) rebuilds the following
 properties independently. Inputs and expected results are checked outside
 timing. A measured batch invokes a numeric operation only.
 
@@ -168,9 +168,9 @@ Commits `962a8e4` and `5934e73` upgraded the upstream inventory scanner,
 added six standalone adversarial/boundary verification suites, wired all
 12 `v0.1.4` differential oracle families, and tightened local CI gates.
 
-### Extended upstream scanner (`tools/upstream_linalg.py`)
+### Extended upstream scanner (`tools/bench/upstream_linalg.py`)
 
-The [inventory tool](../../../tools/upstream_linalg.py) now supports
+The [inventory tool](../../../tools/bench/upstream_linalg.py) now supports
 `--scope linalg|extended` (default `extended`) and optional
 `--extra-repos` (`sprs`, `kryst`, `scikit-sparse`, `pyamg`):
 
@@ -189,12 +189,12 @@ The [inventory tool](../../../tools/upstream_linalg.py) now supports
   `macro = "parametrize"` in the generated CSV index so parametrized
   templates are distinguishable from plain functions.
 - Scanner behavior and CLI flags are unit-tested in
-  [`tools/test_upstream_linalg.py`](../../../tools/test_upstream_linalg.py)
-  (part of the 56/56 `unittest` suite under `tools/`).
+  [`tools/tests/test_upstream_linalg.py`](../../../tools/tests/test_upstream_linalg.py)
+  (part of the `unittest` suite under `tools/tests/`).
 
 ```sh
 # Extended 6-repo scan plus optional sparse/iterative repositories
-python3 -B tools/upstream_linalg.py --scope extended --extra-repos sprs kryst scikit-sparse pyamg \
+python3 -B tools/bench/upstream_linalg.py --scope extended --extra-repos sprs kryst scikit-sparse pyamg \
     --root target/oss --out target/upstream-linalg
 ```
 
@@ -210,5 +210,5 @@ python3 -B tools/upstream_linalg.py --scope extended --extra-repos sprs kryst sc
 | [`spmv_adversarial.rs`](../../../crates/linearspan-sparse/tests/spmv_adversarial.rs) | 9-family `f32`/`f64` CSR/CSC SpMV and SpMM salt stress, canonicalization and malformed-pointer rejection, `CsrStorage::slice_rows` with nonzero offsets, 52-node clique/bridge AMD (`gh_258`-class), graded and disconnected `SparseCholesky`, unread-triangle/padded `BandedCholesky`, and adversarial matrix-free/CSC PCG cases. |
 | [`zero_alloc_blas.rs`](../../../crates/linearspan-blas/tests/zero_alloc_blas.rs) & [`zero_alloc_dense.rs`](../../../crates/linearspan-dense/tests/zero_alloc_dense.rs) | Expanded `CountingAllocator` zero-allocation checks (`SmallQr`, `WeightedMgsBasis`) and systematic `0`-ULP `1T == NT` parallel determinism assertions (`ColPivQr` pivoted fallback, `UnpivotedQr`, `GenSymEig`, `solve_discrete_lyapunov_into`, `Mat::try_from_fn_with_par`). |
 | [`upstream_regressions.rs`](../../../crates/linearspan/tests/upstream_regressions.rs) | 12 new closed-form/analytic `v0.1.4` cases (`LowRankPlusDiag`, lower `trmm`, `compensated_dot`/`compensated_gemv`, `UnpivotedQr`, packed Cholesky/TRSV, Toeplitz/Durbin KMS inverse, `row_quad_form_inv_into`, refined Cholesky on Hilbert, `nearest_psd_with_rel_floor`, `WeightedMgsBasis`, `ColPivQr` OLS helpers, and matrix-free PCG). |
-| [`scipy.rs`](../../../crates/linearspan-bench/src/scipy.rs) & [`scipy_oracles.py`](../../../tools/scipy_oracles.py) | Wired all 12 `v0.1.4` differential oracle families (10 SciPy + 2 exact `Fraction` rational checks for compensated BLAS and iterative refinement), expanding `linearspan-bench --scipy` from `37/37 + 19/19` to **60/60 NumPy/SciPy + 24/24 analytic/exact** (unit-tested in [`test_scipy_oracles.py`](../../../tools/test_scipy_oracles.py)). |
+| [`scipy.rs`](../../../crates/linearspan-bench/src/scipy.rs) & [`scipy_oracles.py`](../../../tools/oracles/scipy_oracles.py) | Wired all 12 `v0.1.4` differential oracle families (10 SciPy + 2 exact `Fraction` rational checks for compensated BLAS and iterative refinement), expanding `linearspan-bench --scipy` from `37/37 + 19/19` to **60/60 NumPy/SciPy + 24/24 analytic/exact** (unit-tested in [`test_scipy_oracles.py`](../../../tools/tests/test_scipy_oracles.py)). |
 | Hardened [`justfile`](../../../justfile) CI gates | `just ci` now runs `just test-no-simd` (runtime pure-safe scalar fallback tests) and `just test-serde` (`linearspan-core --features serde`); `just miri` now executes `linearspan-core --lib --test zero_alloc_arena` alongside `linearspan-blas --lib` under `-Zmiri-strict-provenance` (paired with `just miri-avx2` and `5934e73` Miri-safe packing helper gating). |

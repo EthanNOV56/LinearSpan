@@ -17,11 +17,15 @@ if __package__:
     from .compare_benchmarks import ECOSYSTEM_HEADER, EIGEN_HEADER
     from .ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 else:
+    _BENCH_DIR = str(Path(__file__).resolve().parent)
+    if _BENCH_DIR not in sys.path:
+        sys.path.insert(0, _BENCH_DIR)
     import provenance
     from compare_benchmarks import ECOSYSTEM_HEADER, EIGEN_HEADER
     from ecosystem_plan import PITCHED, SCHEDULES, cases, scipy_cases
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+ORACLES_DIR = ROOT / "tools" / "oracles"
 THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
                "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS", "RAYON_NUM_THREADS")
 
@@ -36,9 +40,12 @@ def rules():
 
 
 def specialist():
-    if __package__:
-        from . import scipy_benchmark
+    if __package__ and "." in __package__:
+        from ..oracles import scipy_benchmark
     else:
+        oracles_dir = str(ORACLES_DIR)
+        if oracles_dir not in sys.path:
+            sys.path.insert(0, oracles_dir)
         import scipy_benchmark
     return scipy_benchmark
 

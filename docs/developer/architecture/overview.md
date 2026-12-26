@@ -38,13 +38,13 @@ Arrows point from a dependency to its consumer. The facade enables the two solve
 
 1. **Monotonic acyclicity:** Dependencies flow strictly downward (`L3 -> L2 -> L1 -> L0`).
 2. **Independent L2 siblings:** `linearspan-dense` and `linearspan-sparse` never depend on each other, so applications can select either solver independently.
-3. **Zero external compute engines.** The five publishable crates use no third-party linear algebra backend. [Policy](../../../tools/policy.toml) excludes comparison libraries from their direct and transitive dependencies.
+3. **Zero external compute engines.** The five publishable crates use no third-party linear algebra backend. [Policy](../../../tools/policy/policy.toml) excludes comparison libraries from their direct and transitive dependencies.
 4. **`unsafe` quarantine.** `linearspan-dense`, `linearspan-sparse`, `linearspan`, and `linearspan-bench` permanently enforce `#![forbid(unsafe_code)]`. Only explicitly allowlisted low-level files in `linearspan-core` (64B aligned storage) and `linearspan-blas` (SIMD microkernels) may contain `unsafe`.
 
 Only the unpublished benchmark crate can select the optional
 `ndarray-linalg` backend. Its OpenBLAS build tools use `option-ext`
 and `webpki-roots`. [cargo-deny](../../../deny.toml) allows the two
-licenses for specific package versions. [The policy check](../../../tools/check_policy.py)
+licenses for specific package versions. [The policy check](../../../tools/policy/check_policy.py)
 rejects those packages anywhere in the publishable graph, including build,
 development and platform-specific dependencies with all features enabled.
 Review these exceptions when versions change. Eigen and CHOLMOD run in a

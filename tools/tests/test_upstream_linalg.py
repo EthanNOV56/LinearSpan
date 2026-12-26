@@ -3,13 +3,15 @@
 import csv
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-if __package__:
-    from . import upstream_linalg as index
-else:
-    import upstream_linalg as index
+_BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+import upstream_linalg as index
 
 
 class InventoryTests(unittest.TestCase):

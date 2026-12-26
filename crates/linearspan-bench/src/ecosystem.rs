@@ -1,4 +1,4 @@
-//! Synchronous worker for the cross-library benchmarks in tools/benchmark_ecosystem.py.
+//! Synchronous worker for the cross-library benchmarks in tools/bench/benchmark_ecosystem.py.
 //! Each process prepares one immutable fixture and warms all reusable buffers.
 //! Only the kernel loop runs between the two clock reads. Process startup,
 //! deserialization, result extraction, IPC and independent checks stay outside.

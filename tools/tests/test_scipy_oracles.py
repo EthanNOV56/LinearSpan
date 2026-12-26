@@ -3,6 +3,7 @@
 from fractions import Fraction
 from importlib.util import find_spec
 import io
+from pathlib import Path
 import struct
 import sys
 import unittest
@@ -15,10 +16,11 @@ from scipy import linalg as la
 from scipy.sparse import csc_matrix
 from scipy.sparse.linalg import spsolve
 
-if __package__:
-    from . import scipy_oracles as oracle
-else:
-    import scipy_oracles as oracle
+_ORACLES_DIR = str(Path(__file__).resolve().parents[1] / "oracles")
+if _ORACLES_DIR not in sys.path:
+    sys.path.insert(0, _ORACLES_DIR)
+
+import scipy_oracles as oracle
 
 
 class _FakeStdin:

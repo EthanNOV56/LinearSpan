@@ -929,7 +929,10 @@ pub(crate) fn run() -> Result<bool, String> {
         Command::new("python3")
     };
     let mut child = cmd
-        .args(["-c", include_str!("../../../tools/scipy_oracles.py")])
+        .args([
+            "-c",
+            include_str!("../../../tools/oracles/scipy_oracles.py"),
+        ])
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| format!("starting python3 with NumPy/SciPy: {e}"))?;

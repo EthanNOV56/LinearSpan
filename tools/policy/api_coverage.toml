@@ -1,5 +1,5 @@
-# Mechanical oracle & benchmark coverage ratchet for `tools/api_coverage.py`.
-# Enforced via `just policy` (`tools/check_policy.py`).
+# Mechanical oracle & benchmark coverage ratchet for `tools/policy/api_coverage.py`.
+# Enforced via `just policy` (`tools/policy/check_policy.py`).
 #
 # Rules:
 #   - Every non-exempt public numerical API MUST have both live differential

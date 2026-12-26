@@ -1,4 +1,4 @@
-// Standalone process for tools/benchmark_ecosystem.py. No Rust linkage.
+// Standalone process for tools/bench/benchmark_ecosystem.py. No Rust linkage.
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
 #include <Eigen/IterativeLinearSolvers>
