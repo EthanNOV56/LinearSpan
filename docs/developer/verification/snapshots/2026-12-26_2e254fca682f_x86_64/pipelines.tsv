@@ -1,0 +1,29 @@
+# git_sha=2e254fca682f
+# git_dirty=false
+# git_commit_date=2026-12-26T09:16:40+08:00
+# crate_version=0.1.4
+# cpu_model=Intel(R) Core(TM) Ultra 9 285H
+# arch=x86_64
+# os_kernel=Linux 7.0.0-56-generic x86_64
+# logical_cpus=16
+# cpu_affinity=0-3
+# scaling_governor=powersave
+# isa_features=sse4.2,avx,avx2,fma,f16c,bmi2
+# rustc_version=rustc 1.100.0 (0ef1bc386 2026-11-09)
+# rayon_num_threads=4
+# openblas_num_threads=1
+suite	regime	threads_requested	workload	comparable	ls_median_ns	ls_min_ns	baseline_median_ns	baseline_min_ns	baseline	role	baseline_version	validation	warmup_samples	inner_iters	ls_elapsed_ns	baseline_elapsed_ns
+pipelines	9	1	iter_gram_chol_solve 20x (10kx32) shared-ws vs faer	true	5930876.5	5801051	9010127	8926958	faer	required	0.23.2	pass	1	1	5907520,5801051,6021480,6074207,5954233,5879008	8926958,9076454,8932818,9303098,8943800,9102915
+pipelines	9	1	iter_gram_chol_solve 20x (10kx32) shared-ws vs owned	true	5805844.5	5804536	6980661	6954463	linearspan-owned	required	0.1.4	pass	1	1	5807610,5804585,5806550,5804536,5808604,5805139	7000000,6974765,6962857,6986557,6954463,6986967
+pipelines	9	1	woodbury_projector_loop 10x (4k,r=32,B=100,k=10) vs faer	true	325925.25	320413	797222.75	794351	faer	required	0.23.2	pass	2	2	646039,660843,640826,662604,648116,655585,641762,666145	1605790,1595199,1593692,1588702,1604283,1589645,1597672,1590142
+pipelines	9	1	woodbury_projector_loop 10x (4k,r=32,B=100,k=10) vs owned	true	322179.25	320051	335334	333899.5	linearspan-owned	required	0.1.4	pass	2	2	694098,641219,643923,650408,647008,644794,640102,640675	673555,671146,671513,667799,668492,672093,670190,669395
+pipelines	9	4	outer_4t_mixed_solvers (4Tx10) shared-ws vs faer	true	5689222.5	5598808	8378924	8212472	faer	required	0.23.2	pass	1	1	5839333,5684085,5694360,5598808,5753013,5653271	12635958,8345398,8212472,8299204,8412450,8553999
+pipelines	9	4	outer_4t_mixed_solvers (4Tx10) shared-ws vs owned	true	5644854.5	5616914	7440980.5	7401129	linearspan-owned	required	0.1.4	pass	1	1	5668554,5616914,5718612,5649435,5639105,5640274	7441939,7423028,7440022,7474933,7401129,7446717
+pipelines	9	4	outer_4t_mixed_solvers (4T vs 1T serial) shared-ws	true	6001427.5	5724880	21617172	21350682	linearspan-1t	required	0.1.4	pass	1	1	9613822,5724880,5944126,5745553,6211257,6058729	21611576,21742464,21350682,21622768,21396504,21703330
+# peak_rss_kib=32628
+# vm_hwm_before_4t_kib=28128
+# vm_hwm_after_4t_burst_kib=30096
+# vm_hwm_4t_burst_delta_kib=1968
+# vm_hwm_total_delta_kib=4500
+# vm_rss_before_4t_kib=28128
+# vm_rss_after_4t_kib=32560

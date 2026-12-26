@@ -1322,6 +1322,100 @@ P-core small runs, and `taskset -c 8` for E-core small runs):
 | `GEMM N=12` / `trmm_lower_left N=128` | `sweeps` / `v014` | `94.6 ns` / `40.3 us` | `62.0 ns` / `36.2 us` | **`1.53×`** (`1.22×` vs `faer`) / **`1.11×`** (`1.03×` vs `faer`) |
 | `gemmt_lower_frame N=256 / 512` | `wave3` / full `faer` | `262 / 2083 us` | `250 / 1972 us` | **`1.05× / 1.06×`** (`1.79× / 1.88×` vs full; `0.97–0.99×` vs `faer_tri`) |
 
+## Post-0.1.4 Wave 6 (`2e254fc`) Formal Release Refresh & Snapshot
+
+Archived OSS-clean quiet-machine formal release snapshot:
+[summary.md](snapshots/2026-12-26_2e254fca682f_x86_64/summary.md)
+([metadata.json](snapshots/2026-12-26_2e254fca682f_x86_64/metadata.json),
+[v014.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/v014.tsv),
+[coverage.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/coverage.tsv),
+[sweeps.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/sweeps.tsv),
+[wave3.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/wave3.tsv),
+[wave4.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/wave4.tsv),
+[pipelines.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/pipelines.tsv),
+[bench.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/bench.tsv),
+[ecosystem.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/ecosystem.tsv),
+[scipy_ecosystem.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/scipy_ecosystem.tsv),
+[ndarray_linalg_ecosystem.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/ndarray_linalg_ecosystem.tsv),
+[eigen_ecosystem.tsv](snapshots/2026-12-26_2e254fca682f_x86_64/eigen_ecosystem.tsv)).
+
+Measured on the quiet `Intel(R) Core(TM) Ultra 9 285H` host (`x86_64`,
+AVX2+FMA, `Linux 7.0.0-56-generic`, `RAYON_NUM_THREADS=4`,
+`OPENBLAS_NUM_THREADS=1`, pinned via `taskset -c 0-3` for `v014`/`coverage`/
+`wave3`/`wave4`/`pipelines`/main/4T rival runs, `taskset -c 2` for `sweeps`/
+1T rival/P-core small runs, and `taskset -c 8` for E-core small runs):
+
+- **Verification, Miri, oracles & packaging:**
+  - `just ci`, `just lint-no-simd`, `cargo test --workspace --all-features`,
+    `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps`,
+    and `just publish-check` (all 5 publishable crates) ALL PASS.
+  - `tools/check_policy.py` PASS `7/7`: **`347/347`** live oracle coverage,
+    **`347/347`** benchmark coverage, `0` tracked gaps, `9` audited `unsafe`
+    files, `201` `.rs` files, max prod LOC `1546 <= 1550`, hygiene clean across
+    `353` files.
+  - Miri strict-provenance (re-verified on `2e254fc` after adding the L0 TLS
+    workspace pool): `just miri` (`core`, `zero_alloc_arena`, `blas` `137/137`),
+    `linearspan-core --test tls_workspace_pool`, `just miri-avx2` (`137/137`
+    blas + `zero_alloc_blas`), and cross-arch `aarch64-unknown-linux-gnu` Miri
+    (verified on `edf9e322`; zero `linearspan-blas` edits since) ALL PASS.
+  - `--oracles` ALL PASS (NIST StRD `6/6`, `faer 0.23.2` `13/13`, API
+    coverage `14/14`, AMD `0.2.2` `4/4`); `--scipy` ALL PASS (NumPy/SciPy
+    **`91/91`**, Analytic **`25/25`**).
+- **Formal 0.1.0 release checks (`runs=3` ecosystem & main, `runs=5` small):**
+  - `--release-0-1 --all-rivals` (`314` pairs across `98` workloads and 4
+    suites): **PASS (`exit_code=0`)** — `105` required pairs: **`92` wins (+1),
+    `13` within 1.5×, `0` over, `0` invalid**; `209` follow-up pairs:
+    **`207` wins (+1), `1` within 1.5×** (`Cholesky 512x512 4T` vs
+    `scipy-potrf` `1.160×`), **`0` over, `1` baseline invalid**
+    (`nalgebra 0.34.2 ThinSvd 1024x1024`, seed `345195328`). Clean sweeps
+    against **Eigen (`35/35`, up from `34/35`)**, **CHOLMOD (`1/1`, up from
+    `0/1`)**, and **`ndarray-linalg` (`21/21`)**, **`66/70`** against NumPy
+    (+2), **`50/51`** against SciPy, **`299/314`** strict wins across all 8
+    stacks, **`85/98`** all-rivals workload wins, and `0` LinearSpan
+    validation failures.
+  - Small suite (`runs=5`, `20` required pairs vs `faer 0.23.2`): P-core
+    (`CPU 2`) **`20/20` strict wins** (PASS); E-core (`CPU 8`) **`19/20`
+    strict wins, `1` within 1.5×** (PASS).
+  - Main suite (`runs=3`, `177` paired workloads): **`161/177` strict wins**,
+    `8` within 1.5×, `8` over (all in asymmetric Regime 5 baselines), `0`
+    invalid (Regimes 1–4: **`123/125`** strict wins, `2` within 1.5×, `0` over).
+
+| Rival stack | Version | Strict wins (`runs=3`) | Within 1.5× | Over 1.5× | Baseline invalid |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `faer` | `0.23.2` | `64 / 71` | `7` | `0` | `0` |
+| `ndarray` | `0.17.2` | `16 / 17` | `1` | `0` | `0` |
+| `nalgebra` | `0.34.2` | `46 / 48` | `1` | `0` | `1` |
+| `numpy` | `2.5.5` + OpenBLAS `0.3.34` | **`66 / 70`** | `4` | `0` | `0` |
+| SciPy drivers | `1.18.1` + OpenBLAS `0.3.31.dev` | `50 / 51` | `1` | `0` | `0` |
+| `ndarray-linalg` | `0.18.1` + OpenBLAS `0.3.32` | **`21 / 21`** | `0` | `0` | `0` |
+| `eigen` | `3.4.0` + OpenMP | **`35 / 35`** | `0` | `0` | `0` |
+| `cholmod` | `5.3.4` + Eigen `3.4.0` | **`1 / 1`** | `0` | `0` | `0` |
+| **Total** | **8 stacks** | **`299 / 314`** | **`14`** | **`0`** | **`1`** |
+
+- **Wave 5 (`1cc6e24`) -> Wave 6 (`2e254fc`) `--diff` & `wave4.tsv` (`22/22` beat `faer`) highlights:**
+
+| Workload | Suite / Baseline | Wave 5 (`1cc6e24`) | Wave 6 (`2e254fc`) | Gain / Ratio |
+| --- | --- | ---: | ---: | ---: |
+| `Grid 50x50 direct SPD (owned)` | `eigen` / `cholmod` | `1,078 / 1,070 us` | `649 / 647 us` | **`1.66× / 1.65×`** (`1.41×` vs Eigen `35/35`; `1.50×` vs CHOLMOD `1/1`; `3.57×` vs SciPy) |
+| `3D Poisson n=10 (N=1000) numeric / factor` | `sweeps` / `faer` | `352.2 / 774.3 us` | `202.4 / 549.3 us` | **`1.74× / 1.41×`** (`2.99× / 2.01×` vs `faer`; `1.34×` full solve) |
+| `3D Poisson n=16 (N=4096) order / factor` | `sweeps` / `amd` & `faer` | `1.010 / 4.521 ms` | `0.932 / 4.406 ms` | **`1.08× / 1.03×`** (`1.68×` vs `amd`; `1.29×` vs `faer`) |
+| `Woodbury factor(D+aB'B) N=5000 r=64 (4T)` | `wave4` / `faer` | `1,657.7 us` | `353.3 us` | **`4.69×`** (`0.45× -> 2.13×` vs `faer`) |
+| `Woodbury factor(D+UMU') N=2000 / 5000 (4T)` | `wave4` / `faer` | `218.8 / 1,297 us` | `78.8 / 599.8 us` | **`2.78× / 2.16×`** (`2.16× / 1.68×` vs `faer`; **`22/22`** `wave4` wins) |
+| `LU factor+solve 256x256 (4T)` | `ecosystem` / `faer` & `numpy` | `334.2 / 290.8 us` | `201.2 / 255.7 us` | **`1.66× / 1.14×`** (`3.78×` vs `faer`; `1.0005×` run-1 vs NumPy) |
+| `LU factor+solve 512x512 (4T)` | `eigen` / `faer` | `793.8 / 791.4 us` | `639.7 / 693.9 us` | **`1.24× / 1.14×`** (`4.94×` vs Eigen; `4.91×` vs `faer`) |
+| `LU factor+solve 1024x1024 (4T)` | `wave3` / `numpy` | `4.628 / 4.406 ms` | `3.827 / 3.932 ms` | **`1.21× / 1.12×`** (`3.54×` vs `faer`; `1.30×` vs NumPy) |
+| `LU factor+solve 1024x1024 (1T)` | `ecosystem` / `numpy` | `12.98 ms` | `12.95 ms` | flipped `1.016× -> 0.976×` **3-run WIN** (`1.03×` run-1) |
+
+- **Multi-operator composition suite (`--bench-pipelines-tsv`, Regime 9) & memory telemetry:**
+  - `iter_gram_chol_solve 20x (10kx32)`: `5.931 ms` = **`1.52×`** vs `faer 0.23.2` (`1.20×` vs owned per-iteration allocation).
+  - `woodbury_projector_loop 10x (4k, r=32, B=100, k=10)`: `325.9 us` = **`2.45×`** vs `faer 0.23.2` (`1.04×` vs owned).
+  - `outer_4t_mixed_solvers (4Tx10)`: `5.689 ms` = **`1.47×`** vs `faer 0.23.2` (`1.32×` vs owned; **`3.60×`** parallel scaling vs 1T serial).
+  - Process RSS / `VmHWM` under shared `<= 16 MiB` TLS `Workspace` pooling
+    (`linearspan-core::arena::tls`, worst-case per-thread cap reduced
+    `128 MiB -> 40 MiB`): `peak_rss_kib = 32,628 KiB` (`31.9 MiB`),
+    `vm_hwm_4t_burst_delta_kib = 1,968 KiB` (`1.92 MiB`),
+    `vm_hwm_total_delta_kib = 4,500 KiB` (`4.39 MiB`).
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity

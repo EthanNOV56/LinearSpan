@@ -4,6 +4,12 @@
 
 ### Core (`linearspan-core`)
 
+- Added a shared bounded (`<= 16 MiB`) thread-local `Workspace` pool in
+  `linearspan_core::arena::tls` (`with_tls_workspace`) with re-entrancy
+  fallback and panic-safe RAII return, consolidating owned-solver scratch
+  pools across `linearspan-dense` and `linearspan-sparse` and cutting
+  worst-case per-thread TLS scratch retention from `128 MiB` to `40 MiB`
+  (verified under Miri `-Zmiri-strict-provenance`).
 - Extended `WorkspaceScalar` coverage across `u8`, `u16`, `u64`, and `i32`
   alongside `f64`, `f32`, `i64`, `usize`, and `u32` while preserving strict
   provenance and 64-byte scratch alignment (#33).
@@ -42,10 +48,12 @@
   `LowRankWoodbury` (`factor_low_rank_plus_diag[_with_par]`,
   `factor_general[_with_par]`, zero-alloc BLAS-3 `solve_in_place` /
   `solve_mat_into` with L1d-blocked `8×{6,4,2,1}` `with_fma` microkernels,
-  Level-3 `trsm_llt`, and single-pass fused output scaling, exact Matrix
+  Level-3 `trsm_llt`, single-pass fused output scaling, and a 4T fused L2
+  sample-block capacitance pipeline `CAP_GRAM_SAMPLE_KC = 256`, exact Matrix
   Determinant Lemma `log_det`, dual-regime capacitance + split compact-WY QR
-  stabilization up to $\kappa(D) \le 10^8$; `329×–854×` faster than dense
-  Cholesky and `1.04×–1.75×` faster than direct `faer` Woodbury at 1T, #35).
+  stabilization up to $\kappa(D) \le 10^8$; `300×–678×` faster than dense
+  Cholesky and **`22/22` wins** vs direct `faer` across 1T and 4T, including
+  `1.34×–4.69×` 4T speedups reaching `1.51×–2.16×` vs `faer`, #35).
 - Added reusable weighted orthogonal complement projector `IndicatorSubspace`
   and `WeightedOrthogonalProjector` (`build`, zero-alloc `project_in_place` /
   `project_mat_into` with 4-column L1d-resident `CompactPartition` 106-bit
@@ -80,8 +88,12 @@
   `ThinSvd::singular_values[_with_par,_into]`; `1.39×–3.11×` faster than
   `faer` values-only and `2.49×–4.80×` faster than full `ThinSvd` at 1T, #27).
 - Added deterministic look-ahead and cooperative panel DAG scheduling for
-  dense `Cholesky` and `LU` (`1.67×–2.04×` on `Cholesky` 4T and
-  `1.89×–4.68×` on `LU` 4T vs `faer 0.23.2` across `N=512..2048`, #25).
+  dense `Cholesky` and `LU`, plus bounded (`<= 10 MiB`) `PooledLuMat`
+  workspace reuse, shared `with_tls_workspace`, and wide-panel blocking
+  (`outer_lu_nb = 96` for `n >= 768`; `LU 256 4T` `1.66×` faster -> `3.78×`
+  vs `faer` and `1.14×` faster vs NumPy; `LU 512 4T` `4.91×` vs `faer` and
+  `4.94×` vs Eigen; `LU 1024 4T` `3.54×` vs `faer` and `1.30×` vs NumPy;
+  `LU 1024 1T` flipped to a 3-run win vs NumPy, #25).
 - Wired `Cholesky::solve_refined_into` onto the AVX2 symmetric-lower EFT
   residual kernel (`10.03×–12.61×` speedup at `N=128, 512`).
 - Added deterministic fixed-tree TSQR (`UnpivotedQr` `4T` `6.65×` vs `faer`
@@ -98,10 +110,18 @@
 
 ### Sparse solvers (`linearspan-sparse`)
 
+- Accelerated 2D and small/medium 3D sparse Cholesky with compact `u32` AMD
+  ordering, unified bottom-up symbolic analysis (`analyze_into_buffers`), and
+  a 4-column `[f64; 4]` simplicial panel Cholesky kernel (`simplicial.rs`)
+  with bounded TLS scratch consolidation (`Grid 50×50` direct SPD `1.65×–1.66×`
+  faster, flipping to **`1.41×` vs Eigen `35/35`**, **`1.50×` vs CHOLMOD
+  `1/1`**, **`3.57×` vs SciPy SuperLU**, and **`1.44×` vs `faer`**; 3D
+  Poisson `10^3` numeric-only `1.74×` faster -> `2.99×` vs `faer`, full solve
+  `1.34×` faster -> `1.92×` vs `faer`).
 - Added relaxed supernodal BLAS-3 sparse Cholesky factorization with zero-copy
   in-place `L_21` assembly, `SUPER_NB = 48` / `CONTRIB_STRIP_NB = 72` panel
-  blocking, and compressed subface runs (`1.25×–1.26×` faster than `faer` on
-  3D Poisson `16^3` full/numeric, and `37.87 ms` = `1.01×` vs `faer` on 3D
+  blocking, and compressed subface runs (`1.29×` faster than `faer` on
+  3D Poisson `16^3` factor, and `37.46 ms` = `1.03×` vs `faer` on 3D
   Poisson `24^3`, #26).
 - Added 3-phase `SparseCholesky` (`analyze` / `refactor_into` / `solve`),
   blocked multi-RHS `solve_mat` (`2.8×–3.1×` faster on `K=16`), and
@@ -116,8 +136,11 @@
 - Added OSS-clean runtime provenance headers, snapshot archiving
   (`tools/provenance.py`), cross-commit `--diff` scoring
   (`tools/compare_benchmarks.py`), expanded SciPy/Analytic oracles
-  (`91/91` + `25/25`), and the `--bench-wave3-tsv` / `--bench-wave4-tsv`
-  benchmark suites.
+  (`91/91` + `25/25`), the `--bench-wave3-tsv` / `--bench-wave4-tsv` suites,
+  and the multi-operator composition benchmark suite with `VmHWM` telemetry
+  (`--bench-pipelines[-tsv]`: `1.47×–2.45×` vs `faer`, `3.60×` 4T scaling,
+  `1.92 MiB` 4T burst `VmHWM` delta; archived in
+  `docs/developer/verification/snapshots/2026-12-26_2e254fca682f_x86_64/`).
 
 See [Post-0.1.4 Wave 5 formal release refresh](docs/developer/verification/benchmarks.md#post-014-wave-5-1cc6e24-formal-release-refresh--snapshot)
 for verified measurements and archived snapshots.
