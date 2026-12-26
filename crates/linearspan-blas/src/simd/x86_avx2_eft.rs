@@ -11,10 +11,10 @@
 )]
 
 use std::arch::x86_64::{
-    __m256d, __m256i, _mm256_add_epi32, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd,
-    _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_max_epu32,
-    _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd,
-    _mm256_setzero_si256, _mm256_sub_pd, _mm256_testz_si256, _mm256_xor_pd,
+    __m256d, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256,
+    _mm256_castsi256_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_mul_pd, _mm256_or_si256,
+    _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd, _mm256_setzero_si256, _mm256_sub_pd,
+    _mm256_testz_si256, _mm256_xor_pd,
 };
 
 use linearspan_core::{MatMut, MatRef, Result};
@@ -137,8 +137,11 @@ fn abs_mask_pd() -> __m256d {
     _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MAX))
 }
 
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
 #[target_feature(enable = "avx2,fma")]
-fn dot2_4way_avx2_fma(a: &[f64], b: &[f64]) -> (f64, f64) {
+fn dot2_4way_parts_avx2_fma(a: &[f64], b: &[f64]) -> ((f64, f64), f64) {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
     let mask = abs_mask_pd();
     let mut s = _mm256_setzero_pd();
     let mut c = _mm256_setzero_pd();
@@ -186,84 +189,132 @@ fn dot2_4way_avx2_fma(a: &[f64], b: &[f64]) -> (f64, f64) {
 
     let l01 = merge_dot2_pair((sa[0], ca[0]), (sa[1], ca[1]));
     let l23 = merge_dot2_pair((sa[2], ca[2]), (sa[3], ca[3]));
-    let (sum, comp) = merge_dot2_pair(l01, l23);
+    let merged = merge_dot2_pair(l01, l23);
     let mag = (ma[0] + ma[1]) + (ma[2] + ma[3]);
-    (sum + comp, mag)
+    (merged, mag)
 }
 
 /// Runtime-dispatched AVX2+FMA 4-lane `Dot2` inner product (`0`-ULP identical to scalar `dot2_4way`).
 #[inline]
 pub(crate) fn try_dot2_4way_avx2(a: &[f64], b: &[f64]) -> Option<(f64, f64)> {
-    if !has_avx2_fma() {
+    if a.is_empty() || !has_avx2_fma() {
         return None;
     }
     // SAFETY: `has_avx2_fma()` verified `avx2` and `fma` support at runtime; `a` and `b` are
     // valid shared slices accessed exclusively via bounds-checked fixed-size array chunks.
-    Some(unsafe { dot2_4way_avx2_fma(a, b) })
+    let ((sum, comp), mag) = unsafe { dot2_4way_parts_avx2_fma(a, b) };
+    Some((sum + comp, mag))
 }
 
-#[target_feature(enable = "avx2,fma")]
-fn dot2_accum_chunks_avx2_fma(
-    sa: &mut [f64; 4],
-    ca: &mut [f64; 4],
-    ma: &mut [f64; 4],
-    chunks_a: &[[f64; 4]],
-    chunks_b: &[[f64; 4]],
-) {
-    let mask = abs_mask_pd();
-    let mut s = loadu_pd4(sa);
-    let mut c = loadu_pd4(ca);
-    let mut m = loadu_pd4(ma);
-
-    let (pairs_a, rem_a) = chunks_a.as_chunks::<2>();
-    let (pairs_b, rem_b) = chunks_b.as_chunks::<2>();
-    for (pa, pb) in pairs_a.iter().zip(pairs_b.iter()) {
-        dot2_step_pd(
-            &mut s,
-            &mut c,
-            &mut m,
-            loadu_pd4(&pa[0]),
-            loadu_pd4(&pb[0]),
-            mask,
-        );
-        dot2_step_pd(
-            &mut s,
-            &mut c,
-            &mut m,
-            loadu_pd4(&pa[1]),
-            loadu_pd4(&pb[1]),
-            mask,
-        );
-    }
-    for (qa, qb) in rem_a.iter().zip(rem_b.iter()) {
-        dot2_step_pd(&mut s, &mut c, &mut m, loadu_pd4(qa), loadu_pd4(qb), mask);
-    }
-
-    storeu_pd4(sa, s);
-    storeu_pd4(ca, c);
-    storeu_pd4(ma, m);
-}
-
-/// Runtime-dispatched AVX2+FMA chunk accumulator for `mat_ops::frobenius_inner` (`0`-ULP parity).
+/// Runtime-dispatched AVX2+FMA 4-lane `Dot2` returning unmerged `((sum, comp), mag)` for
+/// `mat_ops::frobenius_inner` without nested `with_fma` dispatch (`0`-ULP parity).
 #[inline]
-pub(crate) fn try_dot2_accum_chunks_avx2(
-    sa: &mut [f64; 4],
-    ca: &mut [f64; 4],
-    ma: &mut [f64; 4],
-    chunks_a: &[[f64; 4]],
-    chunks_b: &[[f64; 4]],
-) -> bool {
-    if !has_avx2_fma() {
-        return false;
+pub(crate) fn try_dot2_4way_parts_avx2(a: &[f64], b: &[f64]) -> Option<((f64, f64), f64)> {
+    if a.is_empty() || !has_avx2_fma() {
+        return None;
     }
-    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma` support; `sa`, `ca`, `ma` are exclusive
-    // `[f64; 4]` references and `chunks_a`/`chunks_b` are bounds-checked `[f64; 4]` slices.
-    unsafe { dot2_accum_chunks_avx2_fma(sa, ca, ma, chunks_a, chunks_b) };
-    true
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma` support at runtime; `a` and `b` are
+    // valid shared slices accessed exclusively via bounds-checked fixed-size array chunks.
+    Some(unsafe { dot2_4way_parts_avx2_fma(a, b) })
 }
 
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[target_feature(enable = "avx2,fma")]
+fn dot2_strided_avx2_fma(
+    da: &[f64],
+    stride_a: usize,
+    db: &[f64],
+    stride_b: usize,
+    outer: usize,
+    inner: usize,
+) -> ((f64, f64), f64) {
+    let mask = abs_mask_pd();
+    let mut vs = _mm256_setzero_pd();
+    let mut vc = _mm256_setzero_pd();
+    let mut vm = _mm256_setzero_pd();
+
+    if (inner & 3) == 0 {
+        for o in 0..outer {
+            let (ca, _) = da[o * stride_a..o * stride_a + inner].as_chunks::<4>();
+            let (cb, _) = db[o * stride_b..o * stride_b + inner].as_chunks::<4>();
+            for (xa, xb) in ca.iter().zip(cb.iter()) {
+                dot2_step_pd(
+                    &mut vs,
+                    &mut vc,
+                    &mut vm,
+                    loadu_pd4(xa),
+                    loadu_pd4(xb),
+                    mask,
+                );
+            }
+        }
+        let (mut sa, mut ca, mut ma) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+        storeu_pd4(&mut sa, vs);
+        storeu_pd4(&mut ca, vc);
+        storeu_pd4(&mut ma, vm);
+        let l01 = merge_dot2_pair((sa[0], ca[0]), (sa[1], ca[1]));
+        let l23 = merge_dot2_pair((sa[2], ca[2]), (sa[3], ca[3]));
+        return (merge_dot2_pair(l01, l23), (ma[0] + ma[1]) + (ma[2] + ma[3]));
+    }
+
+    let (mut sa, mut ca, mut ma) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    let mut tail_lane = 0_usize;
+    for o in 0..outer {
+        let (chunks_a, rem_a) = da[o * stride_a..o * stride_a + inner].as_chunks::<4>();
+        let (chunks_b, rem_b) = db[o * stride_b..o * stride_b + inner].as_chunks::<4>();
+        if !chunks_a.is_empty() {
+            vs = loadu_pd4(&sa);
+            vc = loadu_pd4(&ca);
+            vm = loadu_pd4(&ma);
+            for (xa, xb) in chunks_a.iter().zip(chunks_b.iter()) {
+                dot2_step_pd(
+                    &mut vs,
+                    &mut vc,
+                    &mut vm,
+                    loadu_pd4(xa),
+                    loadu_pd4(xb),
+                    mask,
+                );
+            }
+            storeu_pd4(&mut sa, vs);
+            storeu_pd4(&mut ca, vc);
+            storeu_pd4(&mut ma, vm);
+        }
+        for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+            let lane = tail_lane;
+            tail_lane = (lane + 1) & 3;
+            dot2_tail_step(&mut sa[lane], &mut ca[lane], &mut ma[lane], x, y);
+        }
+    }
+    let l01 = merge_dot2_pair((sa[0], ca[0]), (sa[1], ca[1]));
+    let l23 = merge_dot2_pair((sa[2], ca[2]), (sa[3], ca[3]));
+    (merge_dot2_pair(l01, l23), (ma[0] + ma[1]) + (ma[2] + ma[3]))
+}
+
+/// Single-dispatch AVX2+FMA 4-lane `Dot2` over strided column-major or row-major matrix pairs
+/// (`0`-ULP identical to `mat_ops::Dot2Accum`).
+#[inline]
+pub(crate) fn try_dot2_strided_avx2(
+    da: &[f64],
+    stride_a: usize,
+    db: &[f64],
+    stride_b: usize,
+    outer: usize,
+    inner: usize,
+) -> Option<((f64, f64), f64)> {
+    if outer == 0 || inner == 0 || !has_avx2_fma() {
+        return None;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma` support at runtime; `da` and `db` are
+    // valid shared slices accessed exclusively via bounds-checked fixed-size array chunks.
+    Some(unsafe { dot2_strided_avx2_fma(da, stride_a, db, stride_b, outer, inner) })
+}
+
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
 #[target_feature(enable = "avx2,fma")]
 fn dot2_weighted_4way_avx2_fma(x: &[f64], y: &[f64], w: &[f64]) -> (f64, f64, bool) {
+    let n = x.len().min(y.len()).min(w.len());
+    let (x, y, w) = (&x[..n], &y[..n], &w[..n]);
     let mask = abs_mask_pd();
     let neg_767 = _mm256_set1_epi64x(-(767 << 52));
     let mut s = _mm256_setzero_pd();
@@ -345,7 +396,7 @@ pub(crate) fn try_dot2_weighted_4way_avx2(
     y: &[f64],
     w: &[f64],
 ) -> Option<(f64, f64, bool)> {
-    if !has_avx2_fma() {
+    if x.is_empty() || !has_avx2_fma() {
         return None;
     }
     // SAFETY: `has_avx2_fma()` verified `avx2` and `fma` support; `x`, `y`, `w` are bounds-checked
@@ -727,6 +778,7 @@ pub(crate) fn try_compensated_gemv_avx2(
 /// 4-lane `Dot2` AXPY accumulators `(s_seg, c_seg, m_seg)` with `alpha * a_seg[k] * x_piv` and
 /// reducing the mirrored strict-upper 4-lane `Dot2` inner product `alpha * (a_seg · x_seg)` into
 /// `(dot_s, dot_c, dot_m)` (`0`-ULP identical to `comp_gemv::sym_eft_segment_scalar`).
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn sym_eft_segment_avx2_fma<const UNIT_ALPHA: bool>(
     alpha: f64,
@@ -737,6 +789,14 @@ fn sym_eft_segment_avx2_fma<const UNIT_ALPHA: bool>(
     c_seg: &mut [f64],
     m_seg: &mut [f64],
 ) -> (f64, f64, f64) {
+    let n = a_seg
+        .len()
+        .min(x_seg.len())
+        .min(s_seg.len())
+        .min(c_seg.len())
+        .min(m_seg.len());
+    let (a_seg, x_seg) = (&a_seg[..n], &x_seg[..n]);
+    let (s_seg, c_seg, m_seg) = (&mut s_seg[..n], &mut c_seg[..n], &mut m_seg[..n]);
     let mask = abs_mask_pd();
     let vxp = _mm256_set1_pd(x_piv);
     let mut vds = _mm256_setzero_pd();
@@ -812,353 +872,325 @@ fn sym_eft_segment_avx2_fma<const UNIT_ALPHA: bool>(
     (dot_s, dot_c, dot_m)
 }
 
-/// Runtime-dispatched AVX2+FMA fused symmetric-lower EFT segment update (`0`-ULP scalar parity).
 #[inline]
-pub(crate) fn try_sym_eft_segment_avx2(
+#[target_feature(enable = "avx2,fma")]
+fn sym_eft_axpy_avx2_fma<const UNIT_ALPHA: bool>(
     alpha: f64,
     x_piv: f64,
     a_seg: &[f64],
-    x_seg: &[f64],
     s_seg: &mut [f64],
     c_seg: &mut [f64],
     m_seg: &mut [f64],
-) -> Option<(f64, f64, f64)> {
-    if !has_avx2_fma() {
-        return None;
-    }
-    if alpha == 1.0 || alpha == -1.0 {
-        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; all slices are bounds-checked.
-        Some(unsafe {
-            sym_eft_segment_avx2_fma::<true>(alpha, x_piv, a_seg, x_seg, s_seg, c_seg, m_seg)
-        })
+) {
+    let n = a_seg
+        .len()
+        .min(s_seg.len())
+        .min(c_seg.len())
+        .min(m_seg.len());
+    let (ca, ra) = a_seg[..n].as_chunks::<4>();
+    let (cs, rs) = s_seg[..n].as_chunks_mut::<4>();
+    let (cc, rc) = c_seg[..n].as_chunks_mut::<4>();
+    let (cm, rm) = m_seg[..n].as_chunks_mut::<4>();
+    let mask = abs_mask_pd();
+    let vxp = _mm256_set1_pd(x_piv);
+    if UNIT_ALPHA {
+        let sign_v = if alpha < 0.0 {
+            _mm256_set1_pd(-0.0)
+        } else {
+            _mm256_setzero_pd()
+        };
+        for (((a4, s4), c4), m4) in ca.iter().zip(cs).zip(cc).zip(cm) {
+            let va = _mm256_xor_pd(loadu_pd4(a4), sign_v);
+            let (mut vs, mut vc, mut vm) = (loadu_pd4(s4), loadu_pd4(c4), loadu_pd4(m4));
+            dot2_step_pd(&mut vs, &mut vc, &mut vm, va, vxp, mask);
+            storeu_pd4(s4, vs);
+            storeu_pd4(c4, vc);
+            storeu_pd4(m4, vm);
+        }
+        for (((&ak_raw, sv), cv), mv) in ra.iter().zip(rs).zip(rc).zip(rm) {
+            let ak = if alpha < 0.0 { -ak_raw } else { ak_raw };
+            dot2_tail_step(sv, cv, mv, ak, x_piv);
+        }
     } else {
-        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; all slices are bounds-checked.
-        Some(unsafe {
-            sym_eft_segment_avx2_fma::<false>(alpha, x_piv, a_seg, x_seg, s_seg, c_seg, m_seg)
-        })
-    }
-}
-
-// ============================================================================
-// Checked Elementwise Matrix/Vector Scans & Streaming AVX2 Commits (`mat_ops`, `blas1`)
-// ============================================================================
-
-/// Double each 32-bit word (`high_u32 << 1` clears the `f64` sign bit 63 in odd `u32` lanes) and
-/// track unsigned 32-bit lane maxima. Odd `u32` lanes stay `< (exp_limit << 21)` iff every `f64`
-/// has biased exponent strictly `< exp_limit` (`(v.to_bits() & ABS_MASK) < (exp_limit << 52)`).
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn accum_max_hi_epu32(acc: __m256i, v: __m256d) -> __m256i {
-    let bits = _mm256_castpd_si256(v);
-    _mm256_max_epu32(acc, _mm256_add_epi32(bits, bits))
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn max_hi_epu32_lt(acc: __m256i, exp_limit: u32) -> bool {
-    let mut words = [0.0_f64; 4];
-    storeu_pd4(&mut words, _mm256_castsi256_pd(acc));
-    let thresh = exp_limit << 21;
-    words.iter().all(|w| ((w.to_bits() >> 32) as u32) < thresh)
-}
-
-/// Backward 16-wide AVX2 exponent-ceiling scan leaving the slice prefix hot in L1/L2/L3 cache.
-#[target_feature(enable = "avx2,fma")]
-fn slice_exp_lt_avx2_impl(s: &[f64], exp_limit: u32) -> bool {
-    let limit_bits = u64::from(exp_limit) << 52;
-    let (blocks, tail) = s.as_chunks::<16>();
-    for &v in tail.iter().rev() {
-        if (v.to_bits() & (u64::MAX >> 1)) >= limit_bits {
-            return false;
+        let alpha_v = _mm256_set1_pd(alpha);
+        for (((a4, s4), c4), m4) in ca.iter().zip(cs).zip(cc).zip(cm) {
+            let (mut vs, mut vc, mut vm) = (loadu_pd4(s4), loadu_pd4(c4), loadu_pd4(m4));
+            dot2_scaled_step_pd::<false>(
+                &mut vs,
+                &mut vc,
+                &mut vm,
+                alpha_v,
+                loadu_pd4(a4),
+                vxp,
+                mask,
+            );
+            storeu_pd4(s4, vs);
+            storeu_pd4(c4, vc);
+            storeu_pd4(m4, vm);
+        }
+        for (((&ak_raw, sv), cv), mv) in ra.iter().zip(rs).zip(rc).zip(rm) {
+            dot2_scaled_tail_step::<false>(sv, cv, mv, alpha, ak_raw, x_piv);
         }
     }
-    let mut m0 = _mm256_setzero_si256();
-    let mut m1 = _mm256_setzero_si256();
-    let mut m2 = _mm256_setzero_si256();
-    let mut m3 = _mm256_setzero_si256();
-    for blk in blocks.iter().rev() {
-        let (c, _) = blk.as_chunks::<4>();
-        m0 = accum_max_hi_epu32(m0, loadu_pd4(&c[0]));
-        m1 = accum_max_hi_epu32(m1, loadu_pd4(&c[1]));
-        m2 = accum_max_hi_epu32(m2, loadu_pd4(&c[2]));
-        m3 = accum_max_hi_epu32(m3, loadu_pd4(&c[3]));
-    }
-    let m01 = _mm256_max_epu32(m0, m1);
-    let m23 = _mm256_max_epu32(m2, m3);
-    max_hi_epu32_lt(_mm256_max_epu32(m01, m23), exp_limit)
-}
-
-/// Zipped backward 16-wide AVX2 dual-slice exponent-ceiling scan: keeps the leading prefix of BOTH
-/// `a` and `b` hot in L1/L2/L3 cache immediately before the forward streaming commit.
-#[target_feature(enable = "avx2,fma")]
-fn slices_exp_lt2_avx2_impl(a: &[f64], exp_a: u32, b: &[f64], exp_b: u32) -> bool {
-    let lim_a = u64::from(exp_a) << 52;
-    let lim_b = u64::from(exp_b) << 52;
-    let (ba, ta) = a.as_chunks::<16>();
-    let (bb, tb) = b.as_chunks::<16>();
-    for (&va, &vb) in ta.iter().zip(tb.iter()).rev() {
-        if (va.to_bits() & (u64::MAX >> 1)) >= lim_a || (vb.to_bits() & (u64::MAX >> 1)) >= lim_b {
-            return false;
-        }
-    }
-
-    if exp_a == exp_b {
-        let mut m0 = _mm256_setzero_si256();
-        let mut m1 = _mm256_setzero_si256();
-        let mut m2 = _mm256_setzero_si256();
-        let mut m3 = _mm256_setzero_si256();
-        for (ka, kb) in ba.iter().zip(bb.iter()).rev() {
-            let (ca, _) = ka.as_chunks::<4>();
-            let (cb, _) = kb.as_chunks::<4>();
-            m0 = accum_max_hi_epu32(m0, loadu_pd4(&ca[0]));
-            m1 = accum_max_hi_epu32(m1, loadu_pd4(&ca[1]));
-            m2 = accum_max_hi_epu32(m2, loadu_pd4(&ca[2]));
-            m3 = accum_max_hi_epu32(m3, loadu_pd4(&ca[3]));
-            m0 = accum_max_hi_epu32(m0, loadu_pd4(&cb[0]));
-            m1 = accum_max_hi_epu32(m1, loadu_pd4(&cb[1]));
-            m2 = accum_max_hi_epu32(m2, loadu_pd4(&cb[2]));
-            m3 = accum_max_hi_epu32(m3, loadu_pd4(&cb[3]));
-        }
-        let m01 = _mm256_max_epu32(m0, m1);
-        let m23 = _mm256_max_epu32(m2, m3);
-        return max_hi_epu32_lt(_mm256_max_epu32(m01, m23), exp_a);
-    }
-
-    let mut ma0 = _mm256_setzero_si256();
-    let mut ma1 = _mm256_setzero_si256();
-    let mut mb0 = _mm256_setzero_si256();
-    let mut mb1 = _mm256_setzero_si256();
-    for (ka, kb) in ba.iter().zip(bb.iter()).rev() {
-        let (ca, _) = ka.as_chunks::<4>();
-        let (cb, _) = kb.as_chunks::<4>();
-        ma0 = accum_max_hi_epu32(ma0, loadu_pd4(&ca[0]));
-        ma1 = accum_max_hi_epu32(ma1, loadu_pd4(&ca[1]));
-        ma0 = accum_max_hi_epu32(ma0, loadu_pd4(&ca[2]));
-        ma1 = accum_max_hi_epu32(ma1, loadu_pd4(&ca[3]));
-        mb0 = accum_max_hi_epu32(mb0, loadu_pd4(&cb[0]));
-        mb1 = accum_max_hi_epu32(mb1, loadu_pd4(&cb[1]));
-        mb0 = accum_max_hi_epu32(mb0, loadu_pd4(&cb[2]));
-        mb1 = accum_max_hi_epu32(mb1, loadu_pd4(&cb[3]));
-    }
-    max_hi_epu32_lt(_mm256_max_epu32(ma0, ma1), exp_a)
-        && max_hi_epu32_lt(_mm256_max_epu32(mb0, mb1), exp_b)
 }
 
 #[inline]
-pub(crate) fn try_slice_exp_lt_avx2(s: &[f64], exp_limit: u32) -> Option<bool> {
-    if !has_avx2_fma() {
-        return None;
+#[target_feature(enable = "avx2,fma")]
+fn sym_eft_dot_avx2_fma<const UNIT_ALPHA: bool>(
+    alpha: f64,
+    a_seg: &[f64],
+    x_seg: &[f64],
+) -> (f64, f64, f64) {
+    let n = a_seg.len().min(x_seg.len());
+    let (ca, ra) = a_seg[..n].as_chunks::<4>();
+    let (cx, rx) = x_seg[..n].as_chunks::<4>();
+    let mask = abs_mask_pd();
+    let mut vds = _mm256_setzero_pd();
+    let mut vdc = _mm256_setzero_pd();
+    let mut vdm = _mm256_setzero_pd();
+    if UNIT_ALPHA {
+        let sign_v = if alpha < 0.0 {
+            _mm256_set1_pd(-0.0)
+        } else {
+            _mm256_setzero_pd()
+        };
+        for (a4, x4) in ca.iter().zip(cx) {
+            let va = _mm256_xor_pd(loadu_pd4(a4), sign_v);
+            dot2_step_pd(&mut vds, &mut vdc, &mut vdm, va, loadu_pd4(x4), mask);
+        }
+    } else {
+        let alpha_v = _mm256_set1_pd(alpha);
+        for (a4, x4) in ca.iter().zip(cx) {
+            dot2_scaled_step_pd::<false>(
+                &mut vds,
+                &mut vdc,
+                &mut vdm,
+                alpha_v,
+                loadu_pd4(a4),
+                loadu_pd4(x4),
+                mask,
+            );
+        }
     }
-    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `s` is a valid shared slice.
-    Some(unsafe { slice_exp_lt_avx2_impl(s, exp_limit) })
-}
-
-#[inline]
-pub(crate) fn try_slices_exp_lt2_avx2(
-    a: &[f64],
-    exp_a: u32,
-    b: &[f64],
-    exp_b: u32,
-) -> Option<bool> {
-    if !has_avx2_fma() {
-        return None;
+    let (mut ds, mut dc, mut dm) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    storeu_pd4(&mut ds, vds);
+    storeu_pd4(&mut dc, vdc);
+    storeu_pd4(&mut dm, vdm);
+    for (k, (&ak_raw, &xk)) in ra.iter().zip(rx).enumerate() {
+        if UNIT_ALPHA {
+            let ak = if alpha < 0.0 { -ak_raw } else { ak_raw };
+            dot2_tail_step(&mut ds[k], &mut dc[k], &mut dm[k], ak, xk);
+        } else {
+            dot2_scaled_tail_step::<false>(&mut ds[k], &mut dc[k], &mut dm[k], alpha, ak_raw, xk);
+        }
     }
-    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `a` and `b` are valid shared slices.
-    Some(unsafe { slices_exp_lt2_avx2_impl(a, exp_a, b, exp_b) })
+    let l01 = merge_dot2_pair((ds[0], dc[0]), (ds[1], dc[1]));
+    let l23 = merge_dot2_pair((ds[2], dc[2]), (ds[3], dc[3]));
+    let (dot_s, dot_c) = merge_dot2_pair(l01, l23);
+    (dot_s, dot_c, (dm[0] + dm[1]) + (dm[2] + dm[3]))
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn binary_slices_avx2_impl<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) {
-    let (qd, td) = dst.as_chunks_mut::<16>();
-    let (qa, ta) = a.as_chunks::<16>();
-    let (qb, tb) = b.as_chunks::<16>();
-
-    for ((kd, ka), kb) in qd.iter_mut().zip(qa.iter()).zip(qb.iter()) {
-        let (cd, _) = kd.as_chunks_mut::<4>();
-        let (ca, _) = ka.as_chunks::<4>();
-        let (cb, _) = kb.as_chunks::<4>();
-        for k in 0..4 {
-            let va = loadu_pd4(&ca[k]);
-            let vb = loadu_pd4(&cb[k]);
-            let r = if SUB {
-                _mm256_sub_pd(va, vb)
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Single-dispatch AVX2 windowed symmetric-lower EFT driver eliminates per-column and per-diagonal dispatch overhead."
+)]
+fn eval_sym_lower_window_eft_avx2_fma<const UNIT_ALPHA: bool, const ROW_MAJOR: bool>(
+    data: &[f64],
+    stride: usize,
+    alpha: f64,
+    x: &[f64],
+    beta: f64,
+    y_win: &[f64],
+    b0: usize,
+    s_win: &mut [f64],
+    c_win: &mut [f64],
+    m_win: &mut [f64],
+) {
+    let n = x.len();
+    let br = s_win.len();
+    let b1 = b0 + br;
+    if !ROW_MAJOR {
+        for j in 0..b0 {
+            sym_eft_axpy_avx2_fma::<UNIT_ALPHA>(
+                alpha,
+                x[j],
+                &data[j * stride + b0..j * stride + b1],
+                s_win,
+                c_win,
+                m_win,
+            );
+        }
+        for j in b0..b1 {
+            let loc = j - b0;
+            let xj = x[j];
+            let a_jj = data[j * stride + j];
+            if UNIT_ALPHA {
+                let ak = if alpha < 0.0 { -a_jj } else { a_jj };
+                dot2_tail_step(&mut s_win[loc], &mut c_win[loc], &mut m_win[loc], ak, xj);
             } else {
-                _mm256_add_pd(va, vb)
-            };
-            storeu_pd4(&mut cd[k], r);
+                dot2_scaled_tail_step::<false>(
+                    &mut s_win[loc],
+                    &mut c_win[loc],
+                    &mut m_win[loc],
+                    alpha,
+                    a_jj,
+                    xj,
+                );
+            }
+            if j + 1 < b1 {
+                let len_in = b1 - (j + 1);
+                let (ds1, dc1, dm1) = sym_eft_segment_avx2_fma::<UNIT_ALPHA>(
+                    alpha,
+                    xj,
+                    &data[j * stride + j + 1..j * stride + b1],
+                    &x[j + 1..b1],
+                    &mut s_win[loc + 1..loc + 1 + len_in],
+                    &mut c_win[loc + 1..loc + 1 + len_in],
+                    &mut m_win[loc + 1..loc + 1 + len_in],
+                );
+                let (ns, nc) = merge_dot2_pair((s_win[loc], c_win[loc]), (ds1, dc1));
+                s_win[loc] = ns;
+                c_win[loc] = nc;
+                m_win[loc] += dm1;
+            }
+            if b1 < n {
+                let (ds2, dc2, dm2) = sym_eft_dot_avx2_fma::<UNIT_ALPHA>(
+                    alpha,
+                    &data[j * stride + b1..j * stride + n],
+                    &x[b1..n],
+                );
+                let (ns, nc) = merge_dot2_pair((s_win[loc], c_win[loc]), (ds2, dc2));
+                s_win[loc] = ns;
+                c_win[loc] = nc;
+                m_win[loc] += dm2;
+            }
         }
-    }
-
-    let (vd, rd) = td.as_chunks_mut::<4>();
-    let (va, ra) = ta.as_chunks::<4>();
-    let (vb, rb) = tb.as_chunks::<4>();
-    for ((d, x), y) in vd.iter_mut().zip(va.iter()).zip(vb.iter()) {
-        let r = if SUB {
-            _mm256_sub_pd(loadu_pd4(x), loadu_pd4(y))
-        } else {
-            _mm256_add_pd(loadu_pd4(x), loadu_pd4(y))
-        };
-        storeu_pd4(d, r);
-    }
-
-    for ((d, &x), &y) in rd.iter_mut().zip(ra.iter()).zip(rb.iter()) {
-        *d = if SUB { x - y } else { x + y };
-    }
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn binary_in_place_avx2_impl<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) {
-    let (qd, td) = dst.as_chunks_mut::<16>();
-    let (qr, tr) = rhs.as_chunks::<16>();
-    for (kd, kr) in qd.iter_mut().zip(qr.iter()) {
-        let (cd, _) = kd.as_chunks_mut::<4>();
-        let (cr, _) = kr.as_chunks::<4>();
-        for k in 0..4 {
-            let vd = loadu_pd4(&cd[k]);
-            let vr = loadu_pd4(&cr[k]);
-            let r = if SUB {
-                _mm256_sub_pd(vd, vr)
+    } else {
+        for i in b0..b1 {
+            let loc = i - b0;
+            let xi = x[i];
+            let row = &data[i * stride..i * stride + i + 1];
+            if b0 > 0 {
+                let (ds0, dc0, dm0) =
+                    sym_eft_dot_avx2_fma::<UNIT_ALPHA>(alpha, &row[..b0], &x[..b0]);
+                let (ns, nc) = merge_dot2_pair((s_win[loc], c_win[loc]), (ds0, dc0));
+                s_win[loc] = ns;
+                c_win[loc] = nc;
+                m_win[loc] += dm0;
+            }
+            if loc > 0 {
+                let (ds1, dc1, dm1) = sym_eft_segment_avx2_fma::<UNIT_ALPHA>(
+                    alpha,
+                    xi,
+                    &row[b0..i],
+                    &x[b0..i],
+                    &mut s_win[..loc],
+                    &mut c_win[..loc],
+                    &mut m_win[..loc],
+                );
+                let (ns, nc) = merge_dot2_pair((s_win[loc], c_win[loc]), (ds1, dc1));
+                s_win[loc] = ns;
+                c_win[loc] = nc;
+                m_win[loc] += dm1;
+            }
+            if UNIT_ALPHA {
+                let ak = if alpha < 0.0 { -row[i] } else { row[i] };
+                dot2_tail_step(&mut s_win[loc], &mut c_win[loc], &mut m_win[loc], ak, xi);
             } else {
-                _mm256_add_pd(vd, vr)
-            };
-            storeu_pd4(&mut cd[k], r);
+                dot2_scaled_tail_step::<false>(
+                    &mut s_win[loc],
+                    &mut c_win[loc],
+                    &mut m_win[loc],
+                    alpha,
+                    row[i],
+                    xi,
+                );
+            }
+        }
+        for i in b1..n {
+            sym_eft_axpy_avx2_fma::<UNIT_ALPHA>(
+                alpha,
+                x[i],
+                &data[i * stride + b0..i * stride + b1],
+                s_win,
+                c_win,
+                m_win,
+            );
         }
     }
-    let (vd, rd) = td.as_chunks_mut::<4>();
-    let (vr, rr) = tr.as_chunks::<4>();
-    for (d, r) in vd.iter_mut().zip(vr.iter()) {
-        let res = if SUB {
-            _mm256_sub_pd(loadu_pd4(d), loadu_pd4(r))
-        } else {
-            _mm256_add_pd(loadu_pd4(d), loadu_pd4(r))
-        };
-        storeu_pd4(d, res);
-    }
-    for (d, &r) in rd.iter_mut().zip(rr.iter()) {
-        if SUB {
-            *d -= r;
-        } else {
-            *d += r;
+    for r in 0..br {
+        if beta != 0.0 {
+            dot2_scaled_tail_step::<true>(
+                &mut s_win[r],
+                &mut c_win[r],
+                &mut m_win[r],
+                1.0,
+                beta,
+                y_win[r],
+            );
         }
+        s_win[r] += c_win[r];
     }
 }
 
-/// Pure IEEE-754 (`0`-ULP, zero FMA contraction) dispatched slice addition `dst = a + b`.
-#[inline]
-pub(crate) fn add_slices_dispatch(dst: &mut [f64], a: &[f64], b: &[f64]) {
-    if has_avx2_fma() {
-        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
-        unsafe { binary_slices_avx2_impl::<false>(dst, a, b) };
-        return;
-    }
-    for ((d, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
-        *d = x + y;
-    }
-}
-
-/// Pure IEEE-754 (`0`-ULP, zero FMA contraction) dispatched slice subtraction `dst = a - b`.
-#[inline]
-pub(crate) fn sub_slices_dispatch(dst: &mut [f64], a: &[f64], b: &[f64]) {
-    if has_avx2_fma() {
-        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
-        unsafe { binary_slices_avx2_impl::<true>(dst, a, b) };
-        return;
-    }
-    for ((d, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
-        *d = x - y;
-    }
-}
-
-/// Pure IEEE-754 (`0`-ULP) dispatched in-place slice addition/subtraction `dst += rhs` / `dst -= rhs`.
-#[inline]
-pub(crate) fn add_sub_in_place_dispatch<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) {
-    if has_avx2_fma() {
-        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `rhs` is shared.
-        unsafe { binary_in_place_avx2_impl::<SUB>(dst, rhs) };
-        return;
-    }
-    for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
-        if SUB {
-            *d -= r;
-        } else {
-            *d += r;
-        }
-    }
-}
-
-/// Single-pass AVX2 compute + output-finiteness certification for allocating `mat_add` / `mat_sub`.
-/// By IEEE-754 binary64 arithmetic, `(a ± b).is_finite()` holds iff `a` is finite, `b` is finite,
-/// and `a ± b` does not overflow `f64::MAX`. On `false`, the caller drops its newly allocated
-/// buffer and runs `preflight_binary` to report the exact canonical error.
-#[target_feature(enable = "avx2,fma")]
-fn fused_binary_alloc_avx2_impl<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
-    let (qd, td) = dst.as_chunks_mut::<16>();
-    let (qa, ta) = a.as_chunks::<16>();
-    let (qb, tb) = b.as_chunks::<16>();
-    let mut m0 = _mm256_setzero_si256();
-    let mut m1 = _mm256_setzero_si256();
-
-    for ((kd, ka), kb) in qd.iter_mut().zip(qa.iter()).zip(qb.iter()) {
-        let (cd, _) = kd.as_chunks_mut::<4>();
-        let (ca, _) = ka.as_chunks::<4>();
-        let (cb, _) = kb.as_chunks::<4>();
-        let r0 = if SUB {
-            _mm256_sub_pd(loadu_pd4(&ca[0]), loadu_pd4(&cb[0]))
-        } else {
-            _mm256_add_pd(loadu_pd4(&ca[0]), loadu_pd4(&cb[0]))
-        };
-        let r1 = if SUB {
-            _mm256_sub_pd(loadu_pd4(&ca[1]), loadu_pd4(&cb[1]))
-        } else {
-            _mm256_add_pd(loadu_pd4(&ca[1]), loadu_pd4(&cb[1]))
-        };
-        let r2 = if SUB {
-            _mm256_sub_pd(loadu_pd4(&ca[2]), loadu_pd4(&cb[2]))
-        } else {
-            _mm256_add_pd(loadu_pd4(&ca[2]), loadu_pd4(&cb[2]))
-        };
-        let r3 = if SUB {
-            _mm256_sub_pd(loadu_pd4(&ca[3]), loadu_pd4(&cb[3]))
-        } else {
-            _mm256_add_pd(loadu_pd4(&ca[3]), loadu_pd4(&cb[3]))
-        };
-        m0 = accum_max_hi_epu32(m0, r0);
-        m1 = accum_max_hi_epu32(m1, r1);
-        m0 = accum_max_hi_epu32(m0, r2);
-        m1 = accum_max_hi_epu32(m1, r3);
-        storeu_pd4(&mut cd[0], r0);
-        storeu_pd4(&mut cd[1], r1);
-        storeu_pd4(&mut cd[2], r2);
-        storeu_pd4(&mut cd[3], r3);
-    }
-
-    let mut tail_ok = true;
-    for ((d, &x), &y) in td.iter_mut().zip(ta.iter()).zip(tb.iter()) {
-        let r = if SUB { x - y } else { x + y };
-        tail_ok &= r.is_finite();
-        *d = r;
-    }
-
-    tail_ok && max_hi_epu32_lt(_mm256_max_epu32(m0, m1), 2047)
-}
-
-#[inline]
-pub(crate) fn try_fused_binary_alloc_avx2(
-    dst: &mut [f64],
-    a: &[f64],
-    b: &[f64],
-    sub: bool,
+/// Single-dispatch AVX2+FMA windowed symmetric-lower EFT engine (`0`-ULP identical to scalar).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirrors eval_sym_lower_window_eft to perform one AVX2 dispatch per window instead of per diagonal/column."
+)]
+pub(crate) fn try_eval_sym_lower_window_eft_avx2(
+    a_sym: MatRef<'_, f64>,
+    alpha: f64,
+    x: &[f64],
+    beta: f64,
+    y_win: &[f64],
+    b0: usize,
+    s_win: &mut [f64],
+    c_win: &mut [f64],
+    m_win: &mut [f64],
 ) -> bool {
     if !has_avx2_fma() {
         return false;
     }
-    if sub {
-        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
-        unsafe { fused_binary_alloc_avx2_impl::<true>(dst, a, b) }
-    } else {
-        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
-        unsafe { fused_binary_alloc_avx2_impl::<false>(dst, a, b) }
+    let unit = alpha == 1.0 || alpha == -1.0;
+    if let Some((data, cs)) = a_sym.try_strided_col_major() {
+        if unit {
+            // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; all slices are bounds-checked.
+            unsafe {
+                eval_sym_lower_window_eft_avx2_fma::<true, false>(
+                    data, cs, alpha, x, beta, y_win, b0, s_win, c_win, m_win,
+                );
+            }
+        } else {
+            // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; all slices are bounds-checked.
+            unsafe {
+                eval_sym_lower_window_eft_avx2_fma::<false, false>(
+                    data, cs, alpha, x, beta, y_win, b0, s_win, c_win, m_win,
+                );
+            }
+        }
+        return true;
     }
+    if let Some((data, rs)) = a_sym.try_strided_row_major() {
+        if unit {
+            // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; all slices are bounds-checked.
+            unsafe {
+                eval_sym_lower_window_eft_avx2_fma::<true, true>(
+                    data, rs, alpha, x, beta, y_win, b0, s_win, c_win, m_win,
+                );
+            }
+        } else {
+            // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; all slices are bounds-checked.
+            unsafe {
+                eval_sym_lower_window_eft_avx2_fma::<false, true>(
+                    data, rs, alpha, x, beta, y_win, b0, s_win, c_win, m_win,
+                );
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Vectorized `4 x 4` `transpose4` commit for mixed col-major / row-major `mat_add_into` & `mat_sub_into`.
@@ -1338,7 +1370,7 @@ pub(crate) fn try_commit_binary_mixed_avx2(
     b: MatRef<'_, f64>,
     sub: bool,
 ) -> bool {
-    if !has_avx2_fma() {
+    if dst.nrows() < 4 || dst.ncols() < 4 || !has_avx2_fma() {
         return false;
     }
     if dst.is_col_major() {
@@ -1419,7 +1451,7 @@ fn axpy_row_to_col_avx2_fma(alpha: f64, dx: &[f64], rsx: usize, y: &mut MatMut<'
 }
 
 pub(crate) fn try_axpy_mixed_avx2(alpha: f64, x: MatRef<'_, f64>, y: &mut MatMut<'_, f64>) -> bool {
-    if !has_avx2_fma() {
+    if y.nrows() < 4 || y.ncols() < 4 || !has_avx2_fma() {
         return false;
     }
     if y.is_col_major()
@@ -1443,9 +1475,8 @@ mod tests {
     use linearspan_core::Mat;
 
     use super::{
-        add_slices_dispatch, sub_slices_dispatch, try_commit_binary_mixed_avx2, try_dot2_4way_avx2,
-        try_dot2_weighted_4way_avx2, try_fused_binary_alloc_avx2, try_slice_exp_lt_avx2,
-        try_slices_exp_lt2_avx2,
+        sym_eft_segment_avx2_fma, try_commit_binary_mixed_avx2, try_dot2_4way_avx2,
+        try_dot2_weighted_4way_avx2,
     };
     use crate::simd::x86_avx2::has_avx2_fma;
 
@@ -1501,41 +1532,10 @@ mod tests {
     }
 
     #[test]
-    fn exp_ceiling_scan_and_streaming_binary_commits_handle_boundaries_and_mixed_layouts() {
+    fn mixed_layout_binary_commit_handles_col_and_row_major() {
         if !has_avx2_fma() {
             return;
         }
-        let half_max = 0.5 * f64::MAX;
-        for len in [1_usize, 3, 4, 15, 16, 17, 31, 32, 33] {
-            let mut a = vec![half_max; len];
-            let mut b = vec![-0.0; len];
-            assert_eq!(try_slice_exp_lt_avx2(&a, 2046), Some(true));
-            assert_eq!(try_slice_exp_lt_avx2(&a, 2045), Some(false));
-            assert_eq!(try_slices_exp_lt2_avx2(&a, 2046, &b, 2046), Some(true));
-
-            a[0] = f64::MAX;
-            assert_eq!(try_slice_exp_lt_avx2(&a, 2046), Some(false));
-            assert_eq!(try_slice_exp_lt_avx2(&a, 2047), Some(true));
-            a[0] = f64::NAN;
-            assert_eq!(try_slice_exp_lt_avx2(&a, 2047), Some(false));
-            a[0] = half_max;
-            b[len - 1] = f64::INFINITY;
-            assert_eq!(try_slices_exp_lt2_avx2(&a, 2046, &b, 2046), Some(false));
-
-            b[len - 1] = -half_max;
-            let mut dst = vec![0.0; len];
-            assert!(try_fused_binary_alloc_avx2(&mut dst, &a, &b, false));
-            assert!(try_fused_binary_alloc_avx2(&mut dst, &a, &b, true));
-            b[len - 1] = -f64::MAX;
-            assert!(try_fused_binary_alloc_avx2(&mut dst, &a, &b, false));
-            assert!(!try_fused_binary_alloc_avx2(&mut dst, &a, &b, true));
-
-            add_slices_dispatch(&mut dst, &a, &a);
-            assert!(dst.iter().all(|&v| v == f64::MAX));
-            sub_slices_dispatch(&mut dst, &a, &a);
-            assert!(dst.iter().all(|&v| v == 0.0));
-        }
-
         let a_cm = Mat::from_fn(9, 7, |i, j| (i * 7 + j) as f64);
         let b_rm = Mat::from_fn_row_major(9, 7, |i, j| 100.0 + (i * 3 + j) as f64);
         let mut dst = Mat::zeros(9, 7);
@@ -1577,10 +1577,21 @@ mod tests {
 
                 let (mut s_avx, mut c_avx, mut m_avx) =
                     (s_init.clone(), c_init.clone(), m_init.clone());
-                let (ds_a, dc_a, dm_a) = super::try_sym_eft_segment_avx2(
-                    alpha, x_piv, &a, &x, &mut s_avx, &mut c_avx, &mut m_avx,
-                )
-                .unwrap();
+                let (ds_a, dc_a, dm_a) = if alpha == 1.0 || alpha == -1.0 {
+                    // SAFETY: `has_avx2_fma()` verified above; slices are bounds-checked.
+                    unsafe {
+                        sym_eft_segment_avx2_fma::<true>(
+                            alpha, x_piv, &a, &x, &mut s_avx, &mut c_avx, &mut m_avx,
+                        )
+                    }
+                } else {
+                    // SAFETY: `has_avx2_fma()` verified above; slices are bounds-checked.
+                    unsafe {
+                        sym_eft_segment_avx2_fma::<false>(
+                            alpha, x_piv, &a, &x, &mut s_avx, &mut c_avx, &mut m_avx,
+                        )
+                    }
+                };
 
                 let (mut s_ref, mut c_ref, mut m_ref) = (s_init, c_init, m_init);
                 let (mut ds, mut dc, mut dm) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
@@ -1635,6 +1646,65 @@ mod tests {
                     assert_eq!(m_avx[idx].to_bits(), m_ref[idx].to_bits());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dot2_strided_avx2_matches_scalar_lanes_for_aligned_and_odd_inner_lengths() {
+        if !has_avx2_fma() {
+            return;
+        }
+        for &(outer, inner, sa, sb) in &[(4_usize, 8_usize, 11_usize, 13_usize), (5, 7, 10, 9)] {
+            let mut da = vec![f64::NAN; outer * sa];
+            let mut db = vec![f64::INFINITY; outer * sb];
+            let mut s = [0.0_f64; 4];
+            let mut c = [0.0_f64; 4];
+            let mut m = [0.0_f64; 4];
+            let mut tail_lane = 0_usize;
+            for o in 0..outer {
+                for i in 0..inner {
+                    let x = ((o * 13 + i * 7 + 1) as f64) * 0.125 - 2.0;
+                    let y = 1.25 - ((o * 5 + i * 11 + 3) as f64) * 0.0625;
+                    da[o * sa + i] = x;
+                    db[o * sb + i] = y;
+                }
+                let (ca, ra) = da[o * sa..o * sa + inner].as_chunks::<4>();
+                let (cb, rb) = db[o * sb..o * sb + inner].as_chunks::<4>();
+                for (xa, xb) in ca.iter().zip(cb) {
+                    for k in 0..4 {
+                        let p = xa[k] * xb[k];
+                        let ep = xa[k].mul_add(xb[k], -p);
+                        let t = s[k] + p;
+                        let v = t - s[k];
+                        let es = (s[k] - (t - v)) + (p - v);
+                        s[k] = t;
+                        c[k] += ep + es;
+                        m[k] += p.abs();
+                    }
+                }
+                for (&x, &y) in ra.iter().zip(rb) {
+                    let lane = tail_lane;
+                    tail_lane = (lane + 1) & 3;
+                    let p = x * y;
+                    let ep = x.mul_add(y, -p);
+                    let t = s[lane] + p;
+                    let v = t - s[lane];
+                    let es = (s[lane] - (t - v)) + (p - v);
+                    s[lane] = t;
+                    c[lane] += ep + es;
+                    m[lane] += p.abs();
+                }
+            }
+            let l01 = super::merge_dot2_pair((s[0], c[0]), (s[1], c[1]));
+            let l23 = super::merge_dot2_pair((s[2], c[2]), (s[3], c[3]));
+            let (ws, wc) = super::merge_dot2_pair(l01, l23);
+            let wm = (m[0] + m[1]) + (m[2] + m[3]);
+
+            let ((gs, gc), gm) =
+                super::try_dot2_strided_avx2(&da, sa, &db, sb, outer, inner).unwrap();
+            assert_eq!(gs.to_bits(), ws.to_bits(), "outer={outer} inner={inner}");
+            assert_eq!(gc.to_bits(), wc.to_bits(), "outer={outer} inner={inner}");
+            assert_eq!(gm.to_bits(), wm.to_bits(), "outer={outer} inner={inner}");
         }
     }
 }

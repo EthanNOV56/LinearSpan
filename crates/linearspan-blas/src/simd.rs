@@ -70,18 +70,24 @@ pub(crate) use x86_avx2_blas12::{
 pub(crate) use x86_avx2_direct::{try_checked_stream, try_trsm_panel};
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_eft::{
-    add_slices_dispatch, add_sub_in_place_dispatch, sub_slices_dispatch, try_axpy_mixed_avx2,
-    try_commit_binary_mixed_avx2, try_compensated_gemv_avx2, try_dot2_4way_avx2,
-    try_dot2_accum_chunks_avx2, try_dot2_weighted_4way_avx2, try_fused_binary_alloc_avx2,
-    try_slice_exp_lt_avx2, try_slices_exp_lt2_avx2, try_sym_eft_segment_avx2,
+    try_axpy_mixed_avx2, try_commit_binary_mixed_avx2, try_compensated_gemv_avx2,
+    try_dot2_4way_avx2, try_dot2_4way_parts_avx2, try_dot2_strided_avx2,
+    try_dot2_weighted_4way_avx2, try_eval_sym_lower_window_eft_avx2,
 };
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_small::try_overwrite;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_vec::{
+    add_slices_dispatch, add_sub_in_place_dispatch,
     hadamard_slices_avx2 as hadamard_slices_dispatch, scale_slices_avx2 as scale_slices_dispatch,
-    try_argmax_abs_avx2 as try_argmax_abs_simd, try_dot_f32_avx2 as try_dot_f32_simd,
-    try_transpose_col_to_row_avx2 as try_transpose_col_to_row_simd,
+    sub_slices_dispatch, try_argmax_abs_avx2 as try_argmax_abs_simd,
+    try_checked_binary_in_place_avx2 as try_checked_binary_in_place_simd,
+    try_checked_binary_slices_avx2 as try_checked_binary_slices_simd,
+    try_dot_f32_avx2 as try_dot_f32_simd, try_fused_binary_alloc_avx2,
+    try_hadamard_checked_avx2 as try_hadamard_checked_simd,
+    try_scale_checked_avx2 as try_scale_checked_simd, try_slice_exp_lt_avx2,
+    try_slices_exp_lt2_avx2, try_transpose_col_to_row_avx2 as try_transpose_col_to_row_simd,
+    try_xpby_checked_avx2 as try_xpby_checked_simd,
     widen_f32_slices_avx2 as widen_f32_slices_dispatch, xpby_slices_avx2 as xpby_slices_dispatch,
 };
 
@@ -131,14 +137,21 @@ pub(crate) fn try_dot2_4way_avx2(_: &[f64], _: &[f64]) -> Option<(f64, f64)> {
 
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
 #[inline]
-pub(crate) fn try_dot2_accum_chunks_avx2(
-    _: &mut [f64; 4],
-    _: &mut [f64; 4],
-    _: &mut [f64; 4],
-    _: &[[f64; 4]],
-    _: &[[f64; 4]],
-) -> bool {
-    false
+pub(crate) fn try_dot2_4way_parts_avx2(_: &[f64], _: &[f64]) -> Option<((f64, f64), f64)> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_dot2_strided_avx2(
+    _: &[f64],
+    _: usize,
+    _: &[f64],
+    _: usize,
+    _: usize,
+    _: usize,
+) -> Option<((f64, f64), f64)> {
+    None
 }
 
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
@@ -166,15 +179,58 @@ pub(crate) fn try_compensated_gemv_avx2(
 
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
 #[inline]
-pub(crate) fn try_sym_eft_segment_avx2(
-    _: f64,
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Matches the single-dispatch AVX2 windowed symmetric-lower EFT signature."
+)]
+pub(crate) fn try_eval_sym_lower_window_eft_avx2(
+    _: MatRef<'_, f64>,
     _: f64,
     _: &[f64],
+    _: f64,
     _: &[f64],
+    _: usize,
     _: &mut [f64],
     _: &mut [f64],
     _: &mut [f64],
-) -> Option<(f64, f64, f64)> {
+) -> bool {
+    false
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_checked_binary_slices_simd<const SUB: bool>(
+    _: &mut [f64],
+    _: &[f64],
+    _: &[f64],
+) -> Option<bool> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_checked_binary_in_place_simd<const SUB: bool>(
+    _: &mut [f64],
+    _: &[f64],
+) -> Option<bool> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_scale_checked_simd(_: &mut [f64], _: f64, _: &[f64]) -> Option<bool> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_hadamard_checked_simd(_: &mut [f64], _: &[f64], _: &[f64]) -> Option<bool> {
+    None
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn try_xpby_checked_simd(_: &[f64], _: f64, _: &mut [f64]) -> Option<bool> {
     None
 }
 
@@ -346,8 +402,13 @@ pub(crate) fn try_transpose_col_to_row_simd<
 
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
 #[inline]
-pub(crate) fn try_fused_binary_alloc_avx2(_: &mut [f64], _: &[f64], _: &[f64], _: bool) -> bool {
-    false
+pub(crate) fn try_fused_binary_alloc_avx2(
+    _: &mut [f64],
+    _: &[f64],
+    _: &[f64],
+    _: bool,
+) -> Option<bool> {
+    None
 }
 
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]

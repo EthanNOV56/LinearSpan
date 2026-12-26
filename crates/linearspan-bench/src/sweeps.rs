@@ -954,6 +954,344 @@ fn sweep_3d_poisson_sparse(rep: SweepReporter) -> Result<(), String> {
     Ok(())
 }
 
+fn check_bits_eq(label: &str, ls: &[f64], other: &[f64]) -> Result<(), String> {
+    if ls.len() != other.len() {
+        return Err(format!("{label}: length mismatch"));
+    }
+    for (i, (&a, &b)) in ls.iter().zip(other).enumerate() {
+        if a.to_bits() != b.to_bits() {
+            return Err(format!("{label}: 0-ULP mismatch at {i}: {a} vs {b}"));
+        }
+    }
+    Ok(())
+}
+
+fn ref_dot_f32_4way(a: &[f32], b: &[f32]) -> f64 {
+    let mut s = [0.0_f64; 4];
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for (x, y) in ca.iter().zip(cb) {
+        s[0] += f64::from(x[0]) * f64::from(y[0]);
+        s[1] += f64::from(x[1]) * f64::from(y[1]);
+        s[2] += f64::from(x[2]) * f64::from(y[2]);
+        s[3] += f64::from(x[3]) * f64::from(y[3]);
+    }
+    let mut rem = 0.0_f64;
+    for (&x, &y) in ra.iter().zip(rb) {
+        rem += f64::from(x) * f64::from(y);
+    }
+    ((s[0] + s[1]) + (s[2] + s[3])) + rem
+}
+
+fn ref_argmax_abs(x: &[f64]) -> Option<usize> {
+    if x.is_empty() {
+        return None;
+    }
+    let mut best_idx = 0_usize;
+    let mut best_abs = -1.0_f64;
+    for (i, &v) in x.iter().enumerate() {
+        let a = v.abs();
+        if a > best_abs {
+            best_abs = a;
+            best_idx = i;
+        }
+    }
+    Some(best_idx)
+}
+
+fn sweep_short_blas1(rep: SweepReporter) -> Result<(), String> {
+    rep.section("Sweep 4: Short-Slice BLAS-1 Dispatch & Crossover (1T, 0-ULP)");
+    faer::set_global_parallelism(faer::Par::Seq);
+
+    let sizes: &[usize] = if rep.smoke {
+        &[3, 16, 64]
+    } else {
+        &[3, 7, 16, 32, 64, 2048]
+    };
+
+    for &n in sizes {
+        let samples = if rep.smoke { 4 } else { 8 };
+        let inner = if rep.smoke {
+            if n <= 64 { 20_000 } else { 2_000 }
+        } else if n <= 64 {
+            100_000
+        } else {
+            10_000
+        };
+
+        let a_col = gen_col(n, 810 + n as u64);
+        let b_col = gen_col(n, 820 + n as u64);
+        let a = a_col.as_slice();
+        let b = b_col.as_slice();
+        let a_tiny: Vec<f64> = a.iter().map(|&v| v * 1e-6).collect();
+        let af32: Vec<f32> = a.iter().map(|&v| v as f32).collect();
+        let bf32: Vec<f32> = b.iter().map(|&v| v as f32).collect();
+
+        let a_f = faer::Col::from_fn(n, |i| a[i]);
+        let b_f = faer::Col::from_fn(n, |i| b[i]);
+        let a_tiny_f = faer::Col::from_fn(n, |i| a_tiny[i]);
+        let mut dst_ls = vec![0.0_f64; n];
+        let mut dst_f = faer::Col::<f64>::zeros(n);
+
+        // 1. vec_add_into
+        let (t_ls, t_ref) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                blas::vec_add_into(black_box(&mut dst_ls), black_box(a), black_box(b))
+                    .map_err(|e| e.to_string())?;
+                black_box(&dst_ls);
+                Ok(())
+            },
+            || {
+                faer::zip!(&mut dst_f, &a_f, &b_f).for_each(|faer::unzip!(d, x, y)| *d = *x + *y);
+                black_box(&dst_f);
+                Ok(())
+            },
+        )?;
+        let ref_slice: Vec<f64> = (0..n).map(|i| dst_f[i]).collect();
+        check_bits_eq("short-blas1 vec_add_into", &dst_ls, &ref_slice)?;
+        rep.row(SweepRow {
+            sweep: "short-blas1",
+            label: &format!("vec_add_into N={n}"),
+            ls: &t_ls,
+            other: &t_ref,
+            flops: Some(n as f64),
+            baseline: "faer 0.23.2",
+            notes: "",
+        });
+
+        // 2. vec_add_in_place
+        let mut y_ls = b.to_vec();
+        let mut y_f = b_f.clone();
+        let (t_ls, t_ref) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                blas::vec_add_in_place(black_box(&mut y_ls), black_box(&a_tiny))
+                    .map_err(|e| e.to_string())?;
+                black_box(&y_ls);
+                Ok(())
+            },
+            || {
+                faer::zip!(&mut y_f, &a_tiny_f).for_each(|faer::unzip!(y, x)| *y += *x);
+                black_box(&y_f);
+                Ok(())
+            },
+        )?;
+        let mut chk_ls = b.to_vec();
+        let mut chk_f = b_f.clone();
+        blas::vec_add_in_place(&mut chk_ls, a).map_err(|e| e.to_string())?;
+        faer::zip!(&mut chk_f, &a_f).for_each(|faer::unzip!(y, x)| *y += *x);
+        let ref_slice: Vec<f64> = (0..n).map(|i| chk_f[i]).collect();
+        check_bits_eq("short-blas1 vec_add_in_place", &chk_ls, &ref_slice)?;
+        rep.row(SweepRow {
+            sweep: "short-blas1",
+            label: &format!("vec_add_in_place N={n}"),
+            ls: &t_ls,
+            other: &t_ref,
+            flops: Some(n as f64),
+            baseline: "faer 0.23.2",
+            notes: "",
+        });
+
+        // 3. scale_into
+        let alpha = -1.375_f64;
+        let (t_ls, t_ref) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                blas::scale_into(black_box(&mut dst_ls), black_box(alpha), black_box(a))
+                    .map_err(|e| e.to_string())?;
+                black_box(&dst_ls);
+                Ok(())
+            },
+            || {
+                let s = black_box(alpha);
+                faer::zip!(&mut dst_f, &a_f).for_each(|faer::unzip!(d, x)| *d = s * *x);
+                black_box(&dst_f);
+                Ok(())
+            },
+        )?;
+        let ref_slice: Vec<f64> = (0..n).map(|i| dst_f[i]).collect();
+        check_bits_eq("short-blas1 scale_into", &dst_ls, &ref_slice)?;
+        rep.row(SweepRow {
+            sweep: "short-blas1",
+            label: &format!("scale_into N={n}"),
+            ls: &t_ls,
+            other: &t_ref,
+            flops: Some(n as f64),
+            baseline: "faer 0.23.2",
+            notes: "",
+        });
+
+        // 4. hadamard_mul_into
+        let (t_ls, t_ref) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                blas::hadamard_mul_into(black_box(&mut dst_ls), black_box(a), black_box(b))
+                    .map_err(|e| e.to_string())?;
+                black_box(&dst_ls);
+                Ok(())
+            },
+            || {
+                faer::zip!(&mut dst_f, &a_f, &b_f).for_each(|faer::unzip!(d, x, y)| *d = *x * *y);
+                black_box(&dst_f);
+                Ok(())
+            },
+        )?;
+        let ref_slice: Vec<f64> = (0..n).map(|i| dst_f[i]).collect();
+        check_bits_eq("short-blas1 hadamard_mul_into", &dst_ls, &ref_slice)?;
+        rep.row(SweepRow {
+            sweep: "short-blas1",
+            label: &format!("hadamard_mul_into N={n}"),
+            ls: &t_ls,
+            other: &t_ref,
+            flops: Some(n as f64),
+            baseline: "faer 0.23.2",
+            notes: "",
+        });
+
+        // 5. xpby
+        let beta = 0.5_f64;
+        y_ls.copy_from_slice(b);
+        y_f.copy_from(&b_f);
+        let (t_ls, t_ref) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                blas::xpby(black_box(a), black_box(beta), black_box(&mut y_ls))
+                    .map_err(|e| e.to_string())?;
+                black_box(&y_ls);
+                Ok(())
+            },
+            || {
+                let s = black_box(beta);
+                faer::zip!(&mut y_f, &a_f).for_each(|faer::unzip!(y, x)| *y = s.mul_add(*y, *x));
+                black_box(&y_f);
+                Ok(())
+            },
+        )?;
+        let mut chk_ls = b.to_vec();
+        let mut chk_f = b_f.clone();
+        blas::xpby(a, beta, &mut chk_ls).map_err(|e| e.to_string())?;
+        faer::zip!(&mut chk_f, &a_f).for_each(|faer::unzip!(y, x)| *y = beta.mul_add(*y, *x));
+        let ref_slice: Vec<f64> = (0..n).map(|i| chk_f[i]).collect();
+        check_bits_eq("short-blas1 xpby", &chk_ls, &ref_slice)?;
+        rep.row(SweepRow {
+            sweep: "short-blas1",
+            label: &format!("xpby N={n}"),
+            ls: &t_ls,
+            other: &t_ref,
+            flops: Some((2 * n) as f64),
+            baseline: "faer 0.23.2",
+            notes: "",
+        });
+
+        // 6. widen_f32_to_f64
+        let mut dst_ref = vec![0.0_f64; n];
+        let (t_ls, t_ref) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                blas::widen_f32_to_f64(black_box(&af32), black_box(&mut dst_ls))
+                    .map_err(|e| e.to_string())?;
+                black_box(&dst_ls);
+                Ok(())
+            },
+            || {
+                for (d, &s) in black_box(&mut dst_ref).iter_mut().zip(black_box(&af32)) {
+                    *d = f64::from(s);
+                }
+                black_box(&dst_ref);
+                Ok(())
+            },
+        )?;
+        check_bits_eq("short-blas1 widen_f32_to_f64", &dst_ls, &dst_ref)?;
+        rep.row(SweepRow {
+            sweep: "short-blas1",
+            label: &format!("widen_f32_to_f64 N={n}"),
+            ls: &t_ls,
+            other: &t_ref,
+            flops: Some(n as f64),
+            baseline: "slice baseline",
+            notes: "",
+        });
+
+        // 7. dot_f32
+        let mut ls_dot = 0.0_f64;
+        let mut ref_dot = 0.0_f64;
+        let (t_ls, t_ref) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                ls_dot = black_box(
+                    blas::dot_f32(black_box(&af32), black_box(&bf32)).map_err(|e| e.to_string())?,
+                );
+                Ok(())
+            },
+            || {
+                ref_dot = black_box(ref_dot_f32_4way(black_box(&af32), black_box(&bf32)));
+                Ok(())
+            },
+        )?;
+        if ls_dot.to_bits() != ref_dot.to_bits() {
+            return Err(format!(
+                "short-blas1 dot_f32 N={n}: 0-ULP mismatch {ls_dot} vs {ref_dot}"
+            ));
+        }
+        rep.row(SweepRow {
+            sweep: "short-blas1",
+            label: &format!("dot_f32 N={n}"),
+            ls: &t_ls,
+            other: &t_ref,
+            flops: Some((2 * n) as f64),
+            baseline: "slice baseline",
+            notes: "",
+        });
+
+        // 8. argmax_abs
+        let mut ls_idx = None;
+        let mut ref_idx = None;
+        let (t_ls, t_ref) = pair(
+            1,
+            samples,
+            inner,
+            || {
+                ls_idx = black_box(blas::argmax_abs(black_box(a)).map_err(|e| e.to_string())?);
+                Ok(())
+            },
+            || {
+                ref_idx = black_box(ref_argmax_abs(black_box(a)));
+                Ok(())
+            },
+        )?;
+        if ls_idx != ref_idx {
+            return Err(format!(
+                "short-blas1 argmax_abs N={n}: mismatch {ls_idx:?} vs {ref_idx:?}"
+            ));
+        }
+        rep.row(SweepRow {
+            sweep: "short-blas1",
+            label: &format!("argmax_abs N={n}"),
+            ls: &t_ls,
+            other: &t_ref,
+            flops: Some(n as f64),
+            baseline: "slice baseline",
+            notes: "",
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn run(tsv: bool, smoke: bool) -> Result<(), String> {
     let rep = SweepReporter { tsv, smoke };
     if tsv {
@@ -965,5 +1303,6 @@ pub(crate) fn run(tsv: bool, smoke: bool) -> Result<(), String> {
     }
     sweep_tiny_and_boundaries(rep)?;
     sweep_layouts_and_aspect_ratios(rep)?;
-    sweep_3d_poisson_sparse(rep)
+    sweep_3d_poisson_sparse(rep)?;
+    sweep_short_blas1(rep)
 }

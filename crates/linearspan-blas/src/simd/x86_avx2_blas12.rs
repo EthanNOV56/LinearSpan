@@ -16,7 +16,9 @@ use linearspan_core::{MatMut, MatRef};
 
 use super::x86_avx2::has_avx2_fma;
 use super::x86_avx2_direct::{loadu_pd4, storeu_pd4};
+use super::x86_avx2_vec::{STREAM_STORE_AVX2_MIN, align32_peel};
 
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
 #[target_feature(enable = "avx2,fma")]
 fn run_fma<R>(kernel: impl FnOnce() -> R) -> R {
     kernel()
@@ -208,8 +210,9 @@ pub(super) fn hsum4_pd(v0: __m256d, v1: __m256d, v2: __m256d, v3: __m256d) -> [f
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
 #[target_feature(enable = "avx2,fma")]
 fn dot_avx2_fma(a: &[f64], b: &[f64]) -> f64 {
-    let (vecs_a, rem_a) = a.as_chunks::<4>();
-    let (vecs_b, rem_b) = b.as_chunks::<4>();
+    let n = a.len().min(b.len());
+    let (vecs_a, rem_a) = a[..n].as_chunks::<4>();
+    let (vecs_b, rem_b) = b[..n].as_chunks::<4>();
     let mut acc = _mm256_setzero_pd();
     for (va, vb) in vecs_a.iter().zip(vecs_b) {
         acc = _mm256_fmadd_pd(loadu_pd4(va), loadu_pd4(vb), acc);
@@ -223,17 +226,24 @@ fn dot_avx2_fma(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// 4-YMM unrolled (`16` `f64` per iteration) AVX2+FMA `y <- alpha * x + y` (`0`-ULP parity with
-/// `f64::mul_add`).
+/// `f64::mul_add`), peeling `0..=3` leading elements so bulk stores are 32-byte aligned.
 ///
 /// Caller must ensure `x.len() == y.len()`.
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
 #[target_feature(enable = "avx2,fma")]
 fn axpy_avx2_fma(alpha: f64, x: &[f64], y: &mut [f64]) {
     if alpha == 0.0 {
         return;
     }
+    let n = x.len().min(y.len());
+    let (x, y) = (&x[..n], &mut y[..n]);
+    let lead = if n >= 16 { align32_peel(y) } else { 0 };
+    for i in 0..lead {
+        y[i] = alpha.mul_add(x[i], y[i]);
+    }
     let alpha_v = _mm256_set1_pd(alpha);
-    let (quads_x, tail_x) = x.as_chunks::<16>();
-    let (quads_y, tail_y) = y.as_chunks_mut::<16>();
+    let (quads_x, tail_x) = x[lead..].as_chunks::<16>();
+    let (quads_y, tail_y) = y[lead..].as_chunks_mut::<16>();
 
     for (qx, qy) in quads_x.iter().zip(quads_y.iter_mut()) {
         let (cx, _) = qx.as_chunks::<4>();
@@ -260,14 +270,20 @@ fn axpy_avx2_fma(alpha: f64, x: &[f64], y: &mut [f64]) {
     }
 }
 
-/// 4-YMM unrolled (`16` `f64` per iteration) AVX2 `x <- alpha * x` (`0`-ULP parity with scalar).
+/// 4-YMM unrolled (`16` `f64` per iteration) AVX2 `x <- alpha * x` (`0`-ULP parity with scalar),
+/// peeling `0..=3` leading elements so bulk stores are 32-byte aligned.
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
 #[target_feature(enable = "avx2,fma")]
 fn scal_avx2_fma(alpha: f64, x: &mut [f64]) {
     if alpha == 1.0 {
         return;
     }
+    let lead = align32_peel(x);
+    for v in &mut x[..lead] {
+        *v *= alpha;
+    }
     let alpha_v = _mm256_set1_pd(alpha);
-    let (quads, tail) = x.as_chunks_mut::<16>();
+    let (quads, tail) = x[lead..].as_chunks_mut::<16>();
     for q in quads {
         let (c, _) = q.as_chunks_mut::<4>();
         let r0 = _mm256_mul_pd(alpha_v, loadu_pd4(&c[0]));
@@ -1368,6 +1384,9 @@ fn ger_avx2_fma(alpha: f64, x: &[f64], y: &[f64], a: &mut MatMut<'_, f64>) -> bo
 #[inline]
 #[must_use]
 pub(crate) fn dot_avx2(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() {
+        return 0.0;
+    }
     if !has_avx2_fma() {
         return super::dot_scalar_4way(a, b);
     }
@@ -1378,6 +1397,9 @@ pub(crate) fn dot_avx2(a: &[f64], b: &[f64]) -> f64 {
 /// Dispatch entry for `axpy` when AVX2+FMA is available at runtime.
 #[inline]
 pub(crate) fn axpy_avx2(alpha: f64, x: &[f64], y: &mut [f64]) {
+    if x.is_empty() {
+        return;
+    }
     if !has_avx2_fma() {
         return super::axpy_scalar_4way(alpha, x, y);
     }
@@ -1385,10 +1407,10 @@ pub(crate) fn axpy_avx2(alpha: f64, x: &[f64], y: &mut [f64]) {
     unsafe { axpy_avx2_fma(alpha, x, y) }
 }
 
-/// Dispatch entry for `scal` when AVX2+FMA is available at runtime.
+/// Dispatch entry for `scal` with inline SSE2 fast path on short slices and 32B-aligned AVX2 bulk.
 #[inline]
 pub(crate) fn scal_avx2(alpha: f64, x: &mut [f64]) {
-    if !has_avx2_fma() {
+    if x.len() < STREAM_STORE_AVX2_MIN || !has_avx2_fma() {
         return super::scal_scalar_4way(alpha, x);
     }
     // SAFETY: AVX2+FMA checked above. Safe slices enforce bounds, alignment and aliasing.

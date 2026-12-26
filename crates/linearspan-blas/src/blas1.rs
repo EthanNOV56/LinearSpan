@@ -234,14 +234,9 @@ fn long_dot(a: &[f64], b: &[f64]) -> Option<f64> {
     // themselves before returning zero for disjoint supports.
     if sum == 0.0
         && magnitude == 0.0
-        && with_fma(
-            #[inline(always)]
-            || {
-                a.iter()
-                    .zip(b)
-                    .fold(true, |ok, (&x, &y)| ok & ((x == 0.) | (y == 0.)))
-            },
-        )
+        && a.iter()
+            .zip(b)
+            .fold(true, |ok, (&x, &y)| ok & ((x == 0.) | (y == 0.)))
     {
         return Some(0.0);
     }
@@ -548,14 +543,9 @@ fn compensated_dot_fast(a: &[f64], b: &[f64]) -> Option<f64> {
     }
     if total == 0.0
         && mag == 0.0
-        && with_fma(
-            #[inline(always)]
-            || {
-                a.iter()
-                    .zip(b)
-                    .fold(true, |ok, (&x, &y)| ok & ((x == 0.0) | (y == 0.0)))
-            },
-        )
+        && a.iter()
+            .zip(b)
+            .fold(true, |ok, (&x, &y)| ok & ((x == 0.0) | (y == 0.0)))
     {
         return Some(0.0);
     }
@@ -590,21 +580,11 @@ pub fn dot_4way(a: &[f64], b: &[f64]) -> Result<Option<f64>> {
 ///
 /// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()` or
 /// [`Error::NonFiniteInput`] at the first non-finite entry of `a` then `b`.
+#[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> Result<f64> {
-    if a.len() != b.len() {
-        return Err(Error::DimensionMismatch {
-            context: "dot_f32 product".to_owned(),
-            expected: a.len(),
-            actual: b.len(),
-        });
-    }
+    check_len2(a.len(), b.len(), "dot_f32 product")?;
 
-    let sum = crate::simd::try_dot_f32_simd(a, b).unwrap_or_else(|| {
-        with_fma(
-            #[inline(always)]
-            || dot_f32_widened(a, b),
-        )
-    });
+    let sum = crate::simd::try_dot_f32_simd(a, b).unwrap_or_else(|| dot_f32_widened(a, b));
     if !sum.is_finite() {
         return invalid_dot_f32(a, b);
     }
@@ -672,14 +652,9 @@ pub(crate) fn axpy_slice(alpha: f64, x: &[f64], y: &mut [f64]) {
 /// # Errors
 ///
 /// Returns [`Error::DimensionMismatch`] if `x.len() != y.len()`.
+#[inline]
 pub fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) -> Result<()> {
-    if x.len() != y.len() {
-        return Err(Error::DimensionMismatch {
-            context: "axpy vector length".to_owned(),
-            expected: x.len(),
-            actual: y.len(),
-        });
-    }
+    check_len2(x.len(), y.len(), "axpy vector length")?;
     axpy_slice(alpha, x, y);
     Ok(())
 }
@@ -711,42 +686,64 @@ const fn mul_safe(v: f64) -> bool {
     (v.to_bits() & (u64::MAX >> 1)) < MUL_SAFE_EXP_LIMIT
 }
 
-#[inline]
-fn check_len2(expected: usize, actual: usize, context: &str) -> Result<()> {
+#[cold]
+#[inline(never)]
+fn err_dim_mismatch(context: &'static str, expected: usize, actual: usize) -> Error {
+    Error::DimensionMismatch {
+        context: context.to_owned(),
+        expected,
+        actual,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_non_finite(name: &'static str, index: usize) -> Error {
+    Error::NonFiniteInput {
+        name: name.to_owned(),
+        index,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_instability(detail: &'static str) -> Error {
+    Error::NumericalInstability {
+        detail: detail.to_owned(),
+    }
+}
+
+#[inline(always)]
+fn check_len2(expected: usize, actual: usize, context: &'static str) -> Result<()> {
     if expected != actual {
-        return Err(Error::DimensionMismatch {
-            context: context.to_owned(),
-            expected,
-            actual,
-        });
+        return Err(err_dim_mismatch(context, expected, actual));
     }
     Ok(())
 }
 
-#[inline]
-fn check_len3(dst_len: usize, a_len: usize, b_len: usize, op: &str) -> Result<()> {
+#[inline(always)]
+fn check_len3(
+    dst_len: usize,
+    a_len: usize,
+    b_len: usize,
+    in_ctx: &'static str,
+    dst_ctx: &'static str,
+) -> Result<()> {
     if a_len != b_len {
-        return Err(Error::DimensionMismatch {
-            context: format!("{op} input length"),
-            expected: a_len,
-            actual: b_len,
-        });
+        return Err(err_dim_mismatch(in_ctx, a_len, b_len));
     }
     if dst_len != a_len {
-        return Err(Error::DimensionMismatch {
-            context: format!("{op} destination length"),
-            expected: a_len,
-            actual: dst_len,
-        });
+        return Err(err_dim_mismatch(dst_ctx, a_len, dst_len));
     }
     Ok(())
 }
 
 #[cold]
+#[inline(never)]
 fn preflight_binary(
-    a_name: &str,
+    a_name: &'static str,
     a: &[f64],
-    b_name: &str,
+    b_name: &'static str,
     b: &[f64],
     detail: &'static str,
     op: impl Fn(f64, f64) -> f64,
@@ -754,44 +751,283 @@ fn preflight_binary(
     linearspan_core::validate_finite_slice_named(a_name, a)?;
     linearspan_core::validate_finite_slice_named(b_name, b)?;
     if !a.iter().zip(b).all(|(&u, &v)| op(u, v).is_finite()) {
-        return Err(Error::NumericalInstability {
-            detail: detail.to_owned(),
-        });
+        return Err(err_instability(detail));
     }
     Ok(())
 }
 
-#[inline]
-fn slices_add_safe(a: &[f64], b: &[f64]) -> bool {
-    crate::simd::try_slices_exp_lt2_avx2(a, 2046, b, 2046).unwrap_or_else(|| {
-        a.iter()
+#[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+#[inline(always)]
+fn binary_slices_scalar<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) {
+    let n = dst.len().min(a.len()).min(b.len());
+    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
+    let (ca, ra) = a[..n].as_chunks::<4>();
+    let (cb, rb) = b[..n].as_chunks::<4>();
+    for ((d, x), y) in cd.iter_mut().zip(ca).zip(cb) {
+        if SUB {
+            d[0] = x[0] - y[0];
+            d[1] = x[1] - y[1];
+            d[2] = x[2] - y[2];
+            d[3] = x[3] - y[3];
+        } else {
+            d[0] = x[0] + y[0];
+            d[1] = x[1] + y[1];
+            d[2] = x[2] + y[2];
+            d[3] = x[3] + y[3];
+        }
+    }
+    for ((d, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
+        *d = if SUB { x - y } else { x + y };
+    }
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+#[inline(always)]
+fn binary_in_place_scalar<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) {
+    let n = dst.len().min(rhs.len());
+    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
+    let (cr, rr) = rhs[..n].as_chunks::<4>();
+    for (d, r) in cd.iter_mut().zip(cr) {
+        if SUB {
+            d[0] -= r[0];
+            d[1] -= r[1];
+            d[2] -= r[2];
+            d[3] -= r[3];
+        } else {
+            d[0] += r[0];
+            d[1] += r[1];
+            d[2] += r[2];
+            d[3] += r[3];
+        }
+    }
+    for (d, &r) in rd.iter_mut().zip(rr) {
+        if SUB {
+            *d -= r;
+        } else {
+            *d += r;
+        }
+    }
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+#[inline(always)]
+fn scale_slices_scalar(dst: &mut [f64], alpha: f64, x: &[f64]) {
+    let n = dst.len().min(x.len());
+    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
+    let (cx, rx) = x[..n].as_chunks::<4>();
+    for (d, vx) in cd.iter_mut().zip(cx) {
+        d[0] = alpha * vx[0];
+        d[1] = alpha * vx[1];
+        d[2] = alpha * vx[2];
+        d[3] = alpha * vx[3];
+    }
+    for (d, &v) in rd.iter_mut().zip(rx) {
+        *d = alpha * v;
+    }
+}
+
+#[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+#[inline(always)]
+fn hadamard_slices_scalar(dst: &mut [f64], a: &[f64], b: &[f64]) {
+    let n = dst.len().min(a.len()).min(b.len());
+    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
+    let (ca, ra) = a[..n].as_chunks::<4>();
+    let (cb, rb) = b[..n].as_chunks::<4>();
+    for ((d, ua), vb) in cd.iter_mut().zip(ca).zip(cb) {
+        d[0] = ua[0] * vb[0];
+        d[1] = ua[1] * vb[1];
+        d[2] = ua[2] * vb[2];
+        d[3] = ua[3] * vb[3];
+    }
+    for ((d, &u), &v) in rd.iter_mut().zip(ra).zip(rb) {
+        *d = u * v;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn vec_binary_in_place_slow<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
+    let detail = if SUB {
+        "vec_sub_in_place entry overflows f64"
+    } else {
+        "vec_add_in_place entry overflows f64"
+    };
+    preflight_binary("dst", dst, "rhs", rhs, detail, |d, r| {
+        if SUB { d - r } else { d + r }
+    })?;
+    crate::simd::add_sub_in_place_dispatch::<SUB>(dst, rhs);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn vec_binary_into_slow<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
+    let detail = if SUB {
+        "vec_sub_into entry overflows f64"
+    } else {
+        "vec_add_into entry overflows f64"
+    };
+    preflight_binary(
+        "a",
+        a,
+        "b",
+        b,
+        detail,
+        |u, v| {
+            if SUB { u - v } else { u + v }
+        },
+    )?;
+    if SUB {
+        crate::simd::sub_slices_dispatch(dst, a, b);
+    } else {
+        crate::simd::add_slices_dispatch(dst, a, b);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn scale_into_slow(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
+    if !alpha.is_finite() {
+        return Err(err_non_finite("alpha", 0));
+    }
+    linearspan_core::validate_finite_slice_named("x", x)?;
+    if !x.iter().all(|&v| (alpha * v).is_finite()) {
+        return Err(err_instability("scale_into entry overflows f64"));
+    }
+    crate::simd::scale_slices_dispatch(dst, alpha, x);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn hadamard_mul_into_slow(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
+    preflight_binary(
+        "a",
+        a,
+        "b",
+        b,
+        "hadamard_mul_into entry overflows f64",
+        |u, v| u * v,
+    )?;
+    crate::simd::hadamard_slices_dispatch(dst, a, b);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn find_first_non_finite_x(x: &[f64]) -> Result<Option<usize>> {
+    for (i, &v) in x.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(err_non_finite("x", i));
+        }
+    }
+    Err(err_non_finite("x", 0))
+}
+
+#[cold]
+#[inline(never)]
+fn xpby_beta_zero(x: &[f64], y: &mut [f64]) -> Result<()> {
+    linearspan_core::validate_finite_slice_named("x", x)?;
+    y.copy_from_slice(x);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn xpby_slow(x: &[f64], beta: f64, y: &mut [f64]) -> Result<()> {
+    if !beta.is_finite() {
+        return Err(err_non_finite("beta", 0));
+    }
+    preflight_xpby(x, beta, y)?;
+    crate::simd::xpby_slices_dispatch(x, beta, y);
+    Ok(())
+}
+
+#[inline(always)]
+fn vec_binary_in_place_impl<const SUB: bool>(
+    dst: &mut [f64],
+    rhs: &[f64],
+    context: &'static str,
+) -> Result<()> {
+    check_len2(dst.len(), rhs.len(), context)?;
+    if let Some(ok) = crate::simd::try_checked_binary_in_place_simd::<SUB>(dst, rhs) {
+        return if ok {
+            Ok(())
+        } else {
+            vec_binary_in_place_slow::<SUB>(dst, rhs)
+        };
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if !crate::simd::try_slices_exp_lt2_avx2(dst, 2046, rhs, 2046).unwrap_or_else(|| {
+            dst.iter()
+                .zip(rhs)
+                .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v))
+        }) {
+            return vec_binary_in_place_slow::<SUB>(dst, rhs);
+        }
+        crate::simd::add_sub_in_place_dispatch::<SUB>(dst, rhs);
+        Ok(())
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        let ok = dst
+            .iter()
+            .zip(rhs)
+            .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v));
+        if !ok {
+            return vec_binary_in_place_slow::<SUB>(dst, rhs);
+        }
+        binary_in_place_scalar::<SUB>(dst, rhs);
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn vec_binary_into_impl<const SUB: bool>(
+    dst: &mut [f64],
+    a: &[f64],
+    b: &[f64],
+    in_ctx: &'static str,
+    dst_ctx: &'static str,
+) -> Result<()> {
+    check_len3(dst.len(), a.len(), b.len(), in_ctx, dst_ctx)?;
+    if let Some(ok) = crate::simd::try_checked_binary_slices_simd::<SUB>(dst, a, b) {
+        return if ok {
+            Ok(())
+        } else {
+            vec_binary_into_slow::<SUB>(dst, a, b)
+        };
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if !crate::simd::try_slices_exp_lt2_avx2(a, 2046, b, 2046).unwrap_or_else(|| {
+            a.iter()
+                .zip(b)
+                .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v))
+        }) {
+            return vec_binary_into_slow::<SUB>(dst, a, b);
+        }
+        if SUB {
+            crate::simd::sub_slices_dispatch(dst, a, b);
+        } else {
+            crate::simd::add_slices_dispatch(dst, a, b);
+        }
+        Ok(())
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        let ok = a
+            .iter()
             .zip(b)
-            .fold(true, |ok, (&u, &v)| ok & add_safe(u) & add_safe(v))
-    })
-}
-
-#[inline]
-fn slice_mul_safe(x: &[f64]) -> bool {
-    crate::simd::try_slice_exp_lt_avx2(x, 1534)
-        .unwrap_or_else(|| x.iter().fold(true, |ok, &v| ok & mul_safe(v)))
-}
-
-#[inline]
-fn slices_mul_safe(a: &[f64], b: &[f64]) -> bool {
-    crate::simd::try_slices_exp_lt2_avx2(a, 1534, b, 1534).unwrap_or_else(|| {
-        a.iter()
-            .zip(b)
-            .fold(true, |ok, (&u, &v)| ok & mul_safe(u) & mul_safe(v))
-    })
-}
-
-#[inline]
-fn slices_xpby_safe(x: &[f64], y: &[f64]) -> bool {
-    crate::simd::try_slices_exp_lt2_avx2(x, 2046, y, 1534).unwrap_or_else(|| {
-        x.iter()
-            .zip(y)
-            .fold(true, |ok, (&xi, &yi)| ok & add_safe(xi) & mul_safe(yi))
-    })
+            .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v));
+        if !ok {
+            return vec_binary_into_slow::<SUB>(dst, a, b);
+        }
+        binary_slices_scalar::<SUB>(dst, a, b);
+        Ok(())
+    }
 }
 
 /// Add `rhs` into `dst` elementwise in place (`dst[i] += rhs[i]`) using exact IEEE-754 addition.
@@ -805,20 +1041,9 @@ fn slices_xpby_safe(x: &[f64], y: &[f64]) -> bool {
 /// Returns [`Error::DimensionMismatch`] if `dst.len() != rhs.len()`,
 /// [`Error::NonFiniteInput`] at the earliest non-finite entry in `dst` then `rhs`,
 /// or [`Error::NumericalInstability`] if any `dst[i] + rhs[i]` overflows `f64::MAX`.
+#[inline]
 pub fn vec_add_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
-    check_len2(dst.len(), rhs.len(), "vec_add_in_place slice length")?;
-    if !slices_add_safe(dst, rhs) {
-        preflight_binary(
-            "dst",
-            dst,
-            "rhs",
-            rhs,
-            "vec_add_in_place entry overflows f64",
-            |d, r| d + r,
-        )?;
-    }
-    crate::simd::add_sub_in_place_dispatch::<false>(dst, rhs);
-    Ok(())
+    vec_binary_in_place_impl::<false>(dst, rhs, "vec_add_in_place slice length")
 }
 
 /// Subtract `rhs` from `dst` elementwise in place (`dst[i] -= rhs[i]`) using exact IEEE-754
@@ -833,20 +1058,9 @@ pub fn vec_add_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
 /// Returns [`Error::DimensionMismatch`] if `dst.len() != rhs.len()`,
 /// [`Error::NonFiniteInput`] at the earliest non-finite entry in `dst` then `rhs`,
 /// or [`Error::NumericalInstability`] if any `dst[i] - rhs[i]` overflows `f64::MAX`.
+#[inline]
 pub fn vec_sub_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
-    check_len2(dst.len(), rhs.len(), "vec_sub_in_place slice length")?;
-    if !slices_add_safe(dst, rhs) {
-        preflight_binary(
-            "dst",
-            dst,
-            "rhs",
-            rhs,
-            "vec_sub_in_place entry overflows f64",
-            |d, r| d - r,
-        )?;
-    }
-    crate::simd::add_sub_in_place_dispatch::<true>(dst, rhs);
-    Ok(())
+    vec_binary_in_place_impl::<true>(dst, rhs, "vec_sub_in_place slice length")
 }
 
 /// Write `dst[i] = a[i] + b[i]` using exact IEEE-754 addition without FMA contraction.
@@ -859,20 +1073,15 @@ pub fn vec_sub_in_place(dst: &mut [f64], rhs: &[f64]) -> Result<()> {
 /// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()` or `dst.len() != a.len()`,
 /// [`Error::NonFiniteInput`] at the earliest non-finite entry in `a` then `b`,
 /// or [`Error::NumericalInstability`] if any `a[i] + b[i]` overflows `f64::MAX`.
+#[inline]
 pub fn vec_add_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
-    check_len3(dst.len(), a.len(), b.len(), "vec_add_into")?;
-    if !slices_add_safe(a, b) {
-        preflight_binary(
-            "a",
-            a,
-            "b",
-            b,
-            "vec_add_into entry overflows f64",
-            |u, v| u + v,
-        )?;
-    }
-    crate::simd::add_slices_dispatch(dst, a, b);
-    Ok(())
+    vec_binary_into_impl::<false>(
+        dst,
+        a,
+        b,
+        "vec_add_into input length",
+        "vec_add_into destination length",
+    )
 }
 
 /// Write `dst[i] = a[i] - b[i]` using exact IEEE-754 subtraction without FMA contraction.
@@ -885,20 +1094,15 @@ pub fn vec_add_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
 /// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()` or `dst.len() != a.len()`,
 /// [`Error::NonFiniteInput`] at the earliest non-finite entry in `a` then `b`,
 /// or [`Error::NumericalInstability`] if any `a[i] - b[i]` overflows `f64::MAX`.
+#[inline]
 pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
-    check_len3(dst.len(), a.len(), b.len(), "vec_sub_into")?;
-    if !slices_add_safe(a, b) {
-        preflight_binary(
-            "a",
-            a,
-            "b",
-            b,
-            "vec_sub_into entry overflows f64",
-            |u, v| u - v,
-        )?;
-    }
-    crate::simd::sub_slices_dispatch(dst, a, b);
-    Ok(())
+    vec_binary_into_impl::<true>(
+        dst,
+        a,
+        b,
+        "vec_sub_into input length",
+        "vec_sub_into destination length",
+    )
 }
 
 /// Write `dst[i] = alpha * x[i]` with upfront finiteness and overflow validation.
@@ -911,19 +1115,38 @@ pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
 /// Returns [`Error::DimensionMismatch`] if `dst.len() != x.len()`,
 /// [`Error::NonFiniteInput`] if `alpha` or any entry of `x` is non-finite,
 /// or [`Error::NumericalInstability`] if any `alpha * x[i]` overflows `f64::MAX`.
+#[inline]
 pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
     check_len2(x.len(), dst.len(), "scale_into slice length")?;
-    linearspan_core::validate_finite_slice_named("alpha", &[alpha])?;
-    if !mul_safe(alpha) || !slice_mul_safe(x) {
-        linearspan_core::validate_finite_slice_named("x", x)?;
-        if !x.iter().all(|&v| (alpha * v).is_finite()) {
-            return Err(Error::NumericalInstability {
-                detail: "scale_into entry overflows f64".to_owned(),
-            });
-        }
+    if !mul_safe(alpha) {
+        return scale_into_slow(dst, alpha, x);
     }
-    crate::simd::scale_slices_dispatch(dst, alpha, x);
-    Ok(())
+    if let Some(ok) = crate::simd::try_scale_checked_simd(dst, alpha, x) {
+        return if ok {
+            Ok(())
+        } else {
+            scale_into_slow(dst, alpha, x)
+        };
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if !crate::simd::try_slice_exp_lt_avx2(x, 1534)
+            .unwrap_or_else(|| x.iter().fold(true, |acc, &v| acc & mul_safe(v)))
+        {
+            return scale_into_slow(dst, alpha, x);
+        }
+        crate::simd::scale_slices_dispatch(dst, alpha, x);
+        Ok(())
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        let ok = x.iter().fold(true, |acc, &v| acc & mul_safe(v));
+        if !ok {
+            return scale_into_slow(dst, alpha, x);
+        }
+        scale_slices_scalar(dst, alpha, x);
+        Ok(())
+    }
 }
 
 /// Write the elementwise Hadamard product `dst[i] = a[i] * b[i]`.
@@ -936,20 +1159,46 @@ pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
 /// Returns [`Error::DimensionMismatch`] if `a.len() != b.len()` or `dst.len() != a.len()`,
 /// [`Error::NonFiniteInput`] at the earliest non-finite entry in `a` then `b`,
 /// or [`Error::NumericalInstability`] if any `a[i] * b[i]` overflows `f64::MAX`.
+#[inline]
 pub fn hadamard_mul_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
-    check_len3(dst.len(), a.len(), b.len(), "hadamard_mul_into")?;
-    if !slices_mul_safe(a, b) {
-        preflight_binary(
-            "a",
-            a,
-            "b",
-            b,
-            "hadamard_mul_into entry overflows f64",
-            |u, v| u * v,
-        )?;
+    check_len3(
+        dst.len(),
+        a.len(),
+        b.len(),
+        "hadamard_mul_into input length",
+        "hadamard_mul_into destination length",
+    )?;
+    if let Some(ok) = crate::simd::try_hadamard_checked_simd(dst, a, b) {
+        return if ok {
+            Ok(())
+        } else {
+            hadamard_mul_into_slow(dst, a, b)
+        };
     }
-    crate::simd::hadamard_slices_dispatch(dst, a, b);
-    Ok(())
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if !crate::simd::try_slices_exp_lt2_avx2(a, 1534, b, 1534).unwrap_or_else(|| {
+            a.iter()
+                .zip(b)
+                .fold(true, |acc, (&u, &v)| acc & mul_safe(u) & mul_safe(v))
+        }) {
+            return hadamard_mul_into_slow(dst, a, b);
+        }
+        crate::simd::hadamard_slices_dispatch(dst, a, b);
+        Ok(())
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        let ok = a
+            .iter()
+            .zip(b)
+            .fold(true, |acc, (&u, &v)| acc & mul_safe(u) & mul_safe(v));
+        if !ok {
+            return hadamard_mul_into_slow(dst, a, b);
+        }
+        hadamard_slices_scalar(dst, a, b);
+        Ok(())
+    }
 }
 
 /// Return the earliest index maximizing `|x[i]|` (BLAS `idamax`), or `Ok(None)` if `x` is empty.
@@ -969,6 +1218,7 @@ pub fn hadamard_mul_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`Error::NonFiniteInput`] at the earliest non-finite entry (`NaN` or `±Inf`) of `x`.
+#[inline]
 pub fn argmax_abs(x: &[f64]) -> Result<Option<usize>> {
     if x.is_empty() {
         return Ok(None);
@@ -977,19 +1227,16 @@ pub fn argmax_abs(x: &[f64]) -> Result<Option<usize>> {
         return res;
     }
     let mut best_idx = 0_usize;
-    let mut best_abs = -1.0_f64;
+    let mut best_mag = -1_i64;
     for (i, &v) in x.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(Error::NonFiniteInput {
-                name: "x".to_owned(),
-                index: i,
-            });
-        }
-        let a = v.abs();
-        if a > best_abs {
-            best_abs = a;
+        let m = (v.to_bits() & (u64::MAX >> 1)) as i64;
+        if m > best_mag {
+            best_mag = m;
             best_idx = i;
         }
+    }
+    if best_mag >= 0x7ff0_0000_0000_0000 {
+        return find_first_non_finite_x(x);
     }
     Ok(Some(best_idx))
 }
@@ -1017,16 +1264,37 @@ pub fn argmax_abs(x: &[f64]) -> Result<Option<usize>> {
 /// [`Error::NonFiniteInput`] if `beta`, any entry of `x`, or (when `beta != 0.0`) any entry of
 /// `y` is non-finite, or [`Error::NumericalInstability`] if any `x[i] + beta * y[i]` overflows
 /// `f64::MAX`.
+#[inline]
 pub fn xpby(x: &[f64], beta: f64, y: &mut [f64]) -> Result<()> {
     check_len2(x.len(), y.len(), "xpby vector length")?;
-    linearspan_core::validate_finite_slice_named("beta", &[beta])?;
     if beta == 0.0 {
-        linearspan_core::validate_finite_slice_named("x", x)?;
-        y.copy_from_slice(x);
-        return Ok(());
+        return xpby_beta_zero(x, y);
     }
-    if !mul_safe(beta) || !slices_xpby_safe(x, y) {
-        preflight_xpby(x, beta, y)?;
+    if !mul_safe(beta) {
+        return xpby_slow(x, beta, y);
+    }
+    if let Some(ok) = crate::simd::try_xpby_checked_simd(x, beta, y) {
+        return if ok { Ok(()) } else { xpby_slow(x, beta, y) };
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if !crate::simd::try_slices_exp_lt2_avx2(x, 2046, y, 1534).unwrap_or_else(|| {
+            x.iter()
+                .zip(y.iter())
+                .fold(true, |acc, (&xi, &yi)| acc & add_safe(xi) & mul_safe(yi))
+        }) {
+            return xpby_slow(x, beta, y);
+        }
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        let ok = x
+            .iter()
+            .zip(y.iter())
+            .fold(true, |acc, (&xi, &yi)| acc & add_safe(xi) & mul_safe(yi));
+        if !ok {
+            return xpby_slow(x, beta, y);
+        }
     }
     crate::simd::xpby_slices_dispatch(x, beta, y);
     Ok(())
@@ -1045,9 +1313,7 @@ fn preflight_xpby(x: &[f64], beta: f64, y: &[f64]) -> Result<()> {
         },
     );
     if !ok {
-        return Err(Error::NumericalInstability {
-            detail: "xpby entry overflows f64".to_owned(),
-        });
+        return Err(err_instability("xpby entry overflows f64"));
     }
     Ok(())
 }
@@ -1057,14 +1323,9 @@ fn preflight_xpby(x: &[f64], beta: f64, y: &[f64]) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`Error::DimensionMismatch`] if `src.len() != dst.len()`.
+#[inline]
 pub fn widen_f32_to_f64(src: &[f32], dst: &mut [f64]) -> Result<()> {
-    if src.len() != dst.len() {
-        return Err(Error::DimensionMismatch {
-            context: "widen_f32_to_f64 slice length".to_owned(),
-            expected: src.len(),
-            actual: dst.len(),
-        });
-    }
+    check_len2(src.len(), dst.len(), "widen_f32_to_f64 slice length")?;
     crate::simd::widen_f32_slices_dispatch(src, dst);
     Ok(())
 }
@@ -1129,55 +1390,50 @@ fn transpose_tile_col_to_row_impl<T: Float, U: Float>(
         ) {
             return res;
         }
-        return with_fma(
-            #[inline(always)]
-            || {
-                // A tile borrows four output rows once. No inter-row padding is writable.
-                let end = nrows / 4 * 4;
-                // Limit each pass to 128 source columns, so successive row tiles
-                // reuse cache lines even for very wide matrices.
-                for start in (0..ncols).step_by(128) {
-                    let ncols = (ncols - start).min(128);
-                    let src_data = &src_data[start * ld..];
-                    for r in (0..end).step_by(4) {
-                        let Some(rows) = dst.row_slices_4_mut(r, start, ncols) else {
-                            return Err(Error::InvalidInput {
-                                detail: "invalid tile row span".into(),
-                            });
-                        };
-                        let d = rows.map(|row| row.as_chunks_mut::<4>());
-                        let body = ncols / 4 * 4;
-                        for c in (0..body).step_by(4) {
-                            let base = r + c * ld;
-                            let x0 = &src_data[base..base + 4];
-                            let x1 = &src_data[base + ld..base + ld + 4];
-                            let x2 = &src_data[base + 2 * ld..base + 2 * ld + 4];
-                            let x3 = &src_data[base + 3 * ld..base + 3 * ld + 4];
-                            for j in 0..4 {
-                                d[j].0[c / 4] = [
-                                    convert(x0[j]),
-                                    convert(x1[j]),
-                                    convert(x2[j]),
-                                    convert(x3[j]),
-                                ];
-                            }
-                        }
-                        for (t, c) in (body..ncols).enumerate() {
-                            let base = r + c * ld;
-                            for j in 0..4 {
-                                d[j].1[t] = convert(src_data[base + j]);
-                            }
-                        }
+        // A tile borrows four output rows once. No inter-row padding is writable.
+        let end = nrows / 4 * 4;
+        // Limit each pass to 128 source columns, so successive row tiles
+        // reuse cache lines even for very wide matrices.
+        for start in (0..ncols).step_by(128) {
+            let ncols = (ncols - start).min(128);
+            let src_data = &src_data[start * ld..];
+            for r in (0..end).step_by(4) {
+                let Some(rows) = dst.row_slices_4_mut(r, start, ncols) else {
+                    return Err(Error::InvalidInput {
+                        detail: "invalid tile row span".into(),
+                    });
+                };
+                let d = rows.map(|row| row.as_chunks_mut::<4>());
+                let body = ncols / 4 * 4;
+                for c in (0..body).step_by(4) {
+                    let base = r + c * ld;
+                    let x0 = &src_data[base..base + 4];
+                    let x1 = &src_data[base + ld..base + ld + 4];
+                    let x2 = &src_data[base + 2 * ld..base + 2 * ld + 4];
+                    let x3 = &src_data[base + 3 * ld..base + 3 * ld + 4];
+                    for j in 0..4 {
+                        d[j].0[c / 4] = [
+                            convert(x0[j]),
+                            convert(x1[j]),
+                            convert(x2[j]),
+                            convert(x3[j]),
+                        ];
                     }
                 }
-                for r in end..nrows {
-                    for c in 0..ncols {
-                        dst[(r, c)] = convert(src_data[r + ld * c]);
+                for (t, c) in (body..ncols).enumerate() {
+                    let base = r + c * ld;
+                    for j in 0..4 {
+                        d[j].1[t] = convert(src_data[base + j]);
                     }
                 }
-                Ok(())
-            },
-        );
+            }
+        }
+        for r in end..nrows {
+            for c in 0..ncols {
+                dst[(r, c)] = convert(src_data[r + ld * c]);
+            }
+        }
+        return Ok(());
     }
 
     // Cache-blocked general strided fallback (handles non-unit-stride or already-row-major views).

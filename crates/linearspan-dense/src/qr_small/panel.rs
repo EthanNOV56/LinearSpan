@@ -153,7 +153,7 @@ pub(crate) fn solve_packed_upper(qr: &[f64], m: usize, sol: &mut [f64]) -> Resul
                 sol[j] /= col[j];
                 let x = sol[j];
                 if x != 0. && j != 0 {
-                    if m <= SHORT_ROWS {
+                    if j <= SHORT_ROWS {
                         for (dst, &v) in sol[..j].iter_mut().zip(col) {
                             *dst = (-x).mul_add(v, *dst);
                         }

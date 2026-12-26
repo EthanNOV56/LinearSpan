@@ -111,6 +111,7 @@ fn dot2_row_strided(
     (sum + comp, mag)
 }
 
+#[inline(always)]
 fn eval_row_fast(
     op: MatRef<'_, f64>,
     row_major: Option<(&[f64], usize)>,
@@ -121,16 +122,11 @@ fn eval_row_fast(
     old_yi: f64,
 ) -> Option<f64> {
     let n = x.len();
-    let (total, mag) = with_fma(
-        #[inline(always)]
-        || {
-            if let Some((data, rs)) = row_major {
-                dot2_row_slice(&data[i * rs..i * rs + n], alpha, x, beta, old_yi)
-            } else {
-                dot2_row_strided(op, i, alpha, x, beta, old_yi)
-            }
-        },
-    );
+    let (total, mag) = if let Some((data, rs)) = row_major {
+        dot2_row_slice(&data[i * rs..i * rs + n], alpha, x, beta, old_yi)
+    } else {
+        dot2_row_strided(op, i, alpha, x, beta, old_yi)
+    };
 
     const MIN: f64 = f64::from_bits((1023 - 900) << 52);
     const MAX: f64 = f64::from_bits((1023 + 960) << 52);
@@ -248,14 +244,19 @@ fn compensated_gemv_checked<const TRANS: bool>(
     }
 
     let row_major = op.try_strided_row_major();
-    for (i, yi) in y.iter_mut().enumerate() {
-        let old = if beta == 0.0 { 0.0 } else { *yi };
-        *yi = match eval_row_fast(op, row_major, i, alpha, x, beta, old) {
-            Some(val) => val,
-            None => eval_row_exact(op, i, alpha, x, beta, old)?,
-        };
-    }
-    Ok(())
+    with_fma(
+        #[inline(always)]
+        || {
+            for (i, yi) in y.iter_mut().enumerate() {
+                let old = if beta == 0.0 { 0.0 } else { *yi };
+                *yi = match eval_row_fast(op, row_major, i, alpha, x, beta, old) {
+                    Some(val) => val,
+                    None => eval_row_exact(op, i, alpha, x, beta, old)?,
+                };
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Compute $y \leftarrow \beta y + \alpha A x$ in place using compensated `Dot2` accumulation and
@@ -371,9 +372,9 @@ fn dot2_sym_step(s: &mut f64, c: &mut f64, m: &mut f64, alpha: f64, a_ij: f64, x
 }
 
 /// Pure-safe `f64::mul_add` scalar reference paired `0`-ULP identically with
-/// `x86_avx2_eft::try_sym_eft_segment_avx2`.
-#[inline]
-fn sym_eft_segment_dispatch(
+/// `x86_avx2_eft::sym_eft_segment_avx2_fma` (called inside a single `with_fma` per window).
+#[inline(always)]
+fn sym_eft_segment_scalar(
     alpha: f64,
     x_piv: f64,
     a_seg: &[f64],
@@ -382,44 +383,34 @@ fn sym_eft_segment_dispatch(
     c_seg: &mut [f64],
     m_seg: &mut [f64],
 ) -> (f64, f64, f64) {
-    if let Some(res) =
-        crate::simd::try_sym_eft_segment_avx2(alpha, x_piv, a_seg, x_seg, s_seg, c_seg, m_seg)
-    {
-        return res;
-    }
-    with_fma(
-        #[inline(always)]
-        || {
-            let mut ds = [0.0_f64; 4];
-            let mut dc = [0.0_f64; 4];
-            let mut dm = [0.0_f64; 4];
-            let (ca, ra) = a_seg.as_chunks::<4>();
-            let (cx, rx) = x_seg.as_chunks::<4>();
-            let (cs, rs) = s_seg.as_chunks_mut::<4>();
-            let (cc, rc) = c_seg.as_chunks_mut::<4>();
-            let (cm, rm) = m_seg.as_chunks_mut::<4>();
+    let mut ds = [0.0_f64; 4];
+    let mut dc = [0.0_f64; 4];
+    let mut dm = [0.0_f64; 4];
+    let (ca, ra) = a_seg.as_chunks::<4>();
+    let (cx, rx) = x_seg.as_chunks::<4>();
+    let (cs, rs) = s_seg.as_chunks_mut::<4>();
+    let (cc, rc) = c_seg.as_chunks_mut::<4>();
+    let (cm, rm) = m_seg.as_chunks_mut::<4>();
 
-            for ((((a4, x4), s4), c4), m4) in ca.iter().zip(cx).zip(cs).zip(cc).zip(cm) {
-                for k in 0..4 {
-                    dot2_sym_step(&mut ds[k], &mut dc[k], &mut dm[k], alpha, a4[k], x4[k]);
-                    dot2_sym_step(&mut s4[k], &mut c4[k], &mut m4[k], alpha, a4[k], x_piv);
-                }
-            }
-            for (k, &ak) in ra.iter().enumerate() {
-                dot2_sym_step(&mut ds[k], &mut dc[k], &mut dm[k], alpha, ak, rx[k]);
-                dot2_sym_step(&mut rs[k], &mut rc[k], &mut rm[k], alpha, ak, x_piv);
-            }
-            let l01 = merge_dot2((ds[0], dc[0]), (ds[1], dc[1]));
-            let l23 = merge_dot2((ds[2], dc[2]), (ds[3], dc[3]));
-            let (dot_s, dot_c) = merge_dot2(l01, l23);
-            let dot_m = (dm[0] + dm[1]) + (dm[2] + dm[3]);
-            (dot_s, dot_c, dot_m)
-        },
-    )
+    for ((((a4, x4), s4), c4), m4) in ca.iter().zip(cx).zip(cs).zip(cc).zip(cm) {
+        for k in 0..4 {
+            dot2_sym_step(&mut ds[k], &mut dc[k], &mut dm[k], alpha, a4[k], x4[k]);
+            dot2_sym_step(&mut s4[k], &mut c4[k], &mut m4[k], alpha, a4[k], x_piv);
+        }
+    }
+    for (k, &ak) in ra.iter().enumerate() {
+        dot2_sym_step(&mut ds[k], &mut dc[k], &mut dm[k], alpha, ak, rx[k]);
+        dot2_sym_step(&mut rs[k], &mut rc[k], &mut rm[k], alpha, ak, x_piv);
+    }
+    let l01 = merge_dot2((ds[0], dc[0]), (ds[1], dc[1]));
+    let l23 = merge_dot2((ds[2], dc[2]), (ds[3], dc[3]));
+    let (dot_s, dot_c) = merge_dot2(l01, l23);
+    let dot_m = (dm[0] + dm[1]) + (dm[2] + dm[3]);
+    (dot_s, dot_c, dot_m)
 }
 
 /// Pure AXPY-only `Dot2` sweep used when strip-mining `n > SYM_EFT_WINDOW` without heap allocation.
-#[inline]
+#[inline(always)]
 fn sym_eft_axpy_only(
     alpha: f64,
     x_piv: f64,
@@ -428,43 +419,31 @@ fn sym_eft_axpy_only(
     c_seg: &mut [f64],
     m_seg: &mut [f64],
 ) {
-    // Reuse the dispatched segment kernel against `a_seg` itself for `x_seg` is avoided so we do
-    // not touch extra loads; still runs `0`-ULP identically to elementwise `dot2_sym_step`.
-    with_fma(
-        #[inline(always)]
-        || {
-            for (((&ak, sv), cv), mv) in a_seg.iter().zip(s_seg).zip(c_seg).zip(m_seg) {
-                dot2_sym_step(sv, cv, mv, alpha, ak, x_piv);
-            }
-        },
-    );
+    for (((&ak, sv), cv), mv) in a_seg.iter().zip(s_seg).zip(c_seg).zip(m_seg) {
+        dot2_sym_step(sv, cv, mv, alpha, ak, x_piv);
+    }
 }
 
-#[inline]
+#[inline(always)]
 fn sym_eft_dot_only(alpha: f64, a_seg: &[f64], x_seg: &[f64]) -> (f64, f64, f64) {
-    with_fma(
-        #[inline(always)]
-        || {
-            let mut ds = [0.0_f64; 4];
-            let mut dc = [0.0_f64; 4];
-            let mut dm = [0.0_f64; 4];
-            let (ca, ra) = a_seg.as_chunks::<4>();
-            let (cx, rx) = x_seg.as_chunks::<4>();
-            for (a4, x4) in ca.iter().zip(cx) {
-                for k in 0..4 {
-                    dot2_sym_step(&mut ds[k], &mut dc[k], &mut dm[k], alpha, a4[k], x4[k]);
-                }
-            }
-            for (k, (&ak, &xk)) in ra.iter().zip(rx).enumerate() {
-                dot2_sym_step(&mut ds[k], &mut dc[k], &mut dm[k], alpha, ak, xk);
-            }
-            let l01 = merge_dot2((ds[0], dc[0]), (ds[1], dc[1]));
-            let l23 = merge_dot2((ds[2], dc[2]), (ds[3], dc[3]));
-            let (dot_s, dot_c) = merge_dot2(l01, l23);
-            let dot_m = (dm[0] + dm[1]) + (dm[2] + dm[3]);
-            (dot_s, dot_c, dot_m)
-        },
-    )
+    let mut ds = [0.0_f64; 4];
+    let mut dc = [0.0_f64; 4];
+    let mut dm = [0.0_f64; 4];
+    let (ca, ra) = a_seg.as_chunks::<4>();
+    let (cx, rx) = x_seg.as_chunks::<4>();
+    for (a4, x4) in ca.iter().zip(cx) {
+        for k in 0..4 {
+            dot2_sym_step(&mut ds[k], &mut dc[k], &mut dm[k], alpha, a4[k], x4[k]);
+        }
+    }
+    for (k, (&ak, &xk)) in ra.iter().zip(rx).enumerate() {
+        dot2_sym_step(&mut ds[k], &mut dc[k], &mut dm[k], alpha, ak, xk);
+    }
+    let l01 = merge_dot2((ds[0], dc[0]), (ds[1], dc[1]));
+    let l23 = merge_dot2((ds[2], dc[2]), (ds[3], dc[3]));
+    let (dot_s, dot_c) = merge_dot2(l01, l23);
+    let dot_m = (dm[0] + dm[1]) + (dm[2] + dm[3]);
+    (dot_s, dot_c, dot_m)
 }
 
 /// Evaluate the compensated symmetric-lower EFT accumulation for rows `b0..b0 + br` into
@@ -496,18 +475,24 @@ fn eval_sym_lower_window_eft(
     c_win.fill(0.0);
     m_win.fill(0.0);
 
-    if let Some((data, cs)) = a_sym.try_strided_col_major() {
-        for j in 0..b0 {
-            let col_win = &data[j * cs + b0..j * cs + b1];
-            sym_eft_axpy_only(alpha, x[j], col_win, s_win, c_win, m_win);
-        }
-        for j in b0..b1 {
-            let loc = j - b0;
-            let xj = x[j];
-            let a_jj = data[j * cs + j];
-            with_fma(
-                #[inline(always)]
-                || {
+    if crate::simd::try_eval_sym_lower_window_eft_avx2(
+        a_sym, alpha, x, beta, y_win, b0, s_win, c_win, m_win,
+    ) {
+        return;
+    }
+
+    with_fma(
+        #[inline(always)]
+        || {
+            if let Some((data, cs)) = a_sym.try_strided_col_major() {
+                for j in 0..b0 {
+                    let col_win = &data[j * cs + b0..j * cs + b1];
+                    sym_eft_axpy_only(alpha, x[j], col_win, s_win, c_win, m_win);
+                }
+                for j in b0..b1 {
+                    let loc = j - b0;
+                    let xj = x[j];
+                    let a_jj = data[j * cs + j];
                     dot2_sym_step(
                         &mut s_win[loc],
                         &mut c_win[loc],
@@ -516,63 +501,58 @@ fn eval_sym_lower_window_eft(
                         a_jj,
                         xj,
                     );
-                },
-            );
-            if j + 1 < b1 {
-                let len_in = b1 - (j + 1);
-                let (ds1, dc1, dm1) = sym_eft_segment_dispatch(
-                    alpha,
-                    xj,
-                    &data[j * cs + j + 1..j * cs + b1],
-                    &x[j + 1..b1],
-                    &mut s_win[loc + 1..loc + 1 + len_in],
-                    &mut c_win[loc + 1..loc + 1 + len_in],
-                    &mut m_win[loc + 1..loc + 1 + len_in],
-                );
-                let (ns, nc) = merge_dot2((s_win[loc], c_win[loc]), (ds1, dc1));
-                s_win[loc] = ns;
-                c_win[loc] = nc;
-                m_win[loc] += dm1;
-            }
-            if b1 < n {
-                let (ds2, dc2, dm2) =
-                    sym_eft_dot_only(alpha, &data[j * cs + b1..j * cs + n], &x[b1..n]);
-                let (ns, nc) = merge_dot2((s_win[loc], c_win[loc]), (ds2, dc2));
-                s_win[loc] = ns;
-                c_win[loc] = nc;
-                m_win[loc] += dm2;
-            }
-        }
-    } else if let Some((data, rs)) = a_sym.try_strided_row_major() {
-        for i in b0..b1 {
-            let loc = i - b0;
-            let xi = x[i];
-            let row = &data[i * rs..i * rs + i + 1];
-            if b0 > 0 {
-                let (ds0, dc0, dm0) = sym_eft_dot_only(alpha, &row[..b0], &x[..b0]);
-                let (ns, nc) = merge_dot2((s_win[loc], c_win[loc]), (ds0, dc0));
-                s_win[loc] = ns;
-                c_win[loc] = nc;
-                m_win[loc] += dm0;
-            }
-            if loc > 0 {
-                let (ds1, dc1, dm1) = sym_eft_segment_dispatch(
-                    alpha,
-                    xi,
-                    &row[b0..i],
-                    &x[b0..i],
-                    &mut s_win[..loc],
-                    &mut c_win[..loc],
-                    &mut m_win[..loc],
-                );
-                let (ns, nc) = merge_dot2((s_win[loc], c_win[loc]), (ds1, dc1));
-                s_win[loc] = ns;
-                c_win[loc] = nc;
-                m_win[loc] += dm1;
-            }
-            with_fma(
-                #[inline(always)]
-                || {
+                    if j + 1 < b1 {
+                        let len_in = b1 - (j + 1);
+                        let (ds1, dc1, dm1) = sym_eft_segment_scalar(
+                            alpha,
+                            xj,
+                            &data[j * cs + j + 1..j * cs + b1],
+                            &x[j + 1..b1],
+                            &mut s_win[loc + 1..loc + 1 + len_in],
+                            &mut c_win[loc + 1..loc + 1 + len_in],
+                            &mut m_win[loc + 1..loc + 1 + len_in],
+                        );
+                        let (ns, nc) = merge_dot2((s_win[loc], c_win[loc]), (ds1, dc1));
+                        s_win[loc] = ns;
+                        c_win[loc] = nc;
+                        m_win[loc] += dm1;
+                    }
+                    if b1 < n {
+                        let (ds2, dc2, dm2) =
+                            sym_eft_dot_only(alpha, &data[j * cs + b1..j * cs + n], &x[b1..n]);
+                        let (ns, nc) = merge_dot2((s_win[loc], c_win[loc]), (ds2, dc2));
+                        s_win[loc] = ns;
+                        c_win[loc] = nc;
+                        m_win[loc] += dm2;
+                    }
+                }
+            } else if let Some((data, rs)) = a_sym.try_strided_row_major() {
+                for i in b0..b1 {
+                    let loc = i - b0;
+                    let xi = x[i];
+                    let row = &data[i * rs..i * rs + i + 1];
+                    if b0 > 0 {
+                        let (ds0, dc0, dm0) = sym_eft_dot_only(alpha, &row[..b0], &x[..b0]);
+                        let (ns, nc) = merge_dot2((s_win[loc], c_win[loc]), (ds0, dc0));
+                        s_win[loc] = ns;
+                        c_win[loc] = nc;
+                        m_win[loc] += dm0;
+                    }
+                    if loc > 0 {
+                        let (ds1, dc1, dm1) = sym_eft_segment_scalar(
+                            alpha,
+                            xi,
+                            &row[b0..i],
+                            &x[b0..i],
+                            &mut s_win[..loc],
+                            &mut c_win[..loc],
+                            &mut m_win[..loc],
+                        );
+                        let (ns, nc) = merge_dot2((s_win[loc], c_win[loc]), (ds1, dc1));
+                        s_win[loc] = ns;
+                        c_win[loc] = nc;
+                        m_win[loc] += dm1;
+                    }
                     dot2_sym_step(
                         &mut s_win[loc],
                         &mut c_win[loc],
@@ -581,18 +561,13 @@ fn eval_sym_lower_window_eft(
                         row[i],
                         xi,
                     );
-                },
-            );
-        }
-        for i in b1..n {
-            let row_win = &data[i * rs + b0..i * rs + b1];
-            sym_eft_axpy_only(alpha, x[i], row_win, s_win, c_win, m_win);
-        }
-    } else {
-        // General strided fallback (reads strictly `r >= c` in canonical column-sweep order).
-        with_fma(
-            #[inline(always)]
-            || {
+                }
+                for i in b1..n {
+                    let row_win = &data[i * rs + b0..i * rs + b1];
+                    sym_eft_axpy_only(alpha, x[i], row_win, s_win, c_win, m_win);
+                }
+            } else {
+                // General strided fallback (reads strictly `r >= c` in canonical column-sweep order).
                 for j in 0..b0 {
                     let xj = x[j];
                     for loc in 0..br {
@@ -652,13 +627,8 @@ fn eval_sym_lower_window_eft(
                     c_win[loc] = nc;
                     m_win[loc] += dot_m;
                 }
-            },
-        );
-    }
+            }
 
-    with_fma(
-        #[inline(always)]
-        || {
             for r in 0..br {
                 if beta != 0.0 {
                     dot2_scaled_step(

@@ -29,6 +29,7 @@ use super::aarch64_neon::{has_neon, loadu_f64x2, storeu_f64x2};
 const ABS_MASK_U64: u64 = u64::MAX >> 1;
 const INF_MAG_BITS_I64: i64 = 0x7ff0_0000_0000_0000;
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn run_fma<R>(kernel: impl FnOnce() -> R) -> R {
     kernel()
@@ -200,18 +201,25 @@ pub(crate) fn scan_fast_path<const PRODUCTS: bool>(a: MatRef<'_, f64>, lower: bo
     unsafe { clean_matrix_neon::<PRODUCTS>(a, lower) }
 }
 
-/// Backward 8-wide NEON exponent-ceiling scan (`|v| < 2^(exp_limit - 1023)`).
+/// Backward 8-wide + 2-wide NEON exponent-ceiling scan (`|v| < 2^(exp_limit - 1023)`).
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn slice_exp_lt_neon_impl(s: &[f64], exp_limit: u32) -> bool {
     let lim = u64::from(exp_limit) << 52;
     let (blocks, tail) = s.as_chunks::<8>();
-    for &v in tail.iter().rev() {
-        if (v.to_bits() & ABS_MASK_U64) >= lim {
-            return false;
-        }
+    let (pairs, rem) = tail.as_chunks::<2>();
+    let mut rem_ok = true;
+    for &v in rem.iter().rev() {
+        rem_ok &= (v.to_bits() & ABS_MASK_U64) < lim;
+    }
+    if !rem_ok {
+        return false;
     }
     let zero = vreinterpretq_u32_u64(vdupq_n_u64(0));
     let (mut m0, mut m1, mut m2, mut m3) = (zero, zero, zero, zero);
+    for p in pairs.iter().rev() {
+        m0 = accum_max_hi_u32(m0, loadu_f64x2(p));
+    }
     for blk in blocks.iter().rev() {
         let (c, _) = blk.as_chunks::<2>();
         m0 = accum_max_hi_u32(m0, loadu_f64x2(&c[0]));
@@ -222,21 +230,32 @@ fn slice_exp_lt_neon_impl(s: &[f64], exp_limit: u32) -> bool {
     max_hi_u32_lt(vmaxq_u32(vmaxq_u32(m0, m1), vmaxq_u32(m2, m3)), exp_limit)
 }
 
-/// Zipped backward 8-wide NEON dual-slice exponent-ceiling scan keeping leading elements cache-hot.
+/// Zipped backward 8-wide + 2-wide NEON dual-slice exponent-ceiling scan keeping leading elements cache-hot.
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn slices_exp_lt2_neon_impl(a: &[f64], exp_a: u32, b: &[f64], exp_b: u32) -> bool {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
     let lim_a = u64::from(exp_a) << 52;
     let lim_b = u64::from(exp_b) << 52;
     let (ba, ta) = a.as_chunks::<8>();
     let (bb, tb) = b.as_chunks::<8>();
-    for (&va, &vb) in ta.iter().zip(tb.iter()).rev() {
-        if (va.to_bits() & ABS_MASK_U64) >= lim_a || (vb.to_bits() & ABS_MASK_U64) >= lim_b {
-            return false;
-        }
+    let (pa, ra) = ta.as_chunks::<2>();
+    let (pb, rb) = tb.as_chunks::<2>();
+    let mut rem_ok = true;
+    for (&va, &vb) in ra.iter().zip(rb.iter()).rev() {
+        rem_ok &= ((va.to_bits() & ABS_MASK_U64) < lim_a) & ((vb.to_bits() & ABS_MASK_U64) < lim_b);
+    }
+    if !rem_ok {
+        return false;
     }
     let zero = vreinterpretq_u32_u64(vdupq_n_u64(0));
     if exp_a == exp_b {
         let (mut m0, mut m1, mut m2, mut m3) = (zero, zero, zero, zero);
+        for (va, vb) in pa.iter().zip(pb.iter()).rev() {
+            m0 = accum_max_hi_u32(m0, loadu_f64x2(va));
+            m1 = accum_max_hi_u32(m1, loadu_f64x2(vb));
+        }
         for (ka, kb) in ba.iter().zip(bb.iter()).rev() {
             let (ca, _) = ka.as_chunks::<2>();
             let (cb, _) = kb.as_chunks::<2>();
@@ -253,6 +272,10 @@ fn slices_exp_lt2_neon_impl(a: &[f64], exp_a: u32, b: &[f64], exp_b: u32) -> boo
     }
 
     let (mut ma0, mut ma1, mut mb0, mut mb1) = (zero, zero, zero, zero);
+    for (va, vb) in pa.iter().zip(pb.iter()).rev() {
+        ma0 = accum_max_hi_u32(ma0, loadu_f64x2(va));
+        mb0 = accum_max_hi_u32(mb0, loadu_f64x2(vb));
+    }
     for (ka, kb) in ba.iter().zip(bb.iter()).rev() {
         let (ca, _) = ka.as_chunks::<2>();
         let (cb, _) = kb.as_chunks::<2>();
@@ -336,8 +359,11 @@ pub(crate) fn dot_neon(a: &[f64], b: &[f64]) -> f64 {
 /// Finite widened `f32` products have `<= 48 <= 53` significand bits (`0`-ULP exact in binary64),
 /// so decoupling `vmulq_f64` from loop-carried `vaddq_f64` halves accumulator latency (`fadd` vs
 /// `fmla`) while preserving exact `0`-ULP parity across all finite and non-finite inputs.
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn dot_f32_neon_impl(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
     let mut acc01 = vdupq_n_f64(0.0);
     let mut acc23 = vdupq_n_f64(0.0);
     let (oct_a, tail_a) = a.as_chunks::<8>();
@@ -394,11 +420,14 @@ pub(crate) fn try_dot_f32_neon(a: &[f32], b: &[f32]) -> Option<f64> {
     Some(unsafe { dot_f32_neon_impl(a, b) })
 }
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn axpy_neon_impl(alpha: f64, x: &[f64], y: &mut [f64]) {
     if alpha == 0.0 {
         return;
     }
+    let n = x.len().min(y.len());
+    let (x, y) = (&x[..n], &mut y[..n]);
     let av = vdupq_n_f64(alpha);
     let (ox, tx) = x.as_chunks::<8>();
     let (oy, ty) = y.as_chunks_mut::<8>();
@@ -435,6 +464,7 @@ pub(crate) fn axpy_neon(alpha: f64, x: &[f64], y: &mut [f64]) {
     super::axpy_scalar_4way(alpha, x, y);
 }
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn scal_neon_impl(alpha: f64, x: &mut [f64]) {
     if alpha == 1.0 {
@@ -473,8 +503,11 @@ pub(crate) fn scal_neon(alpha: f64, x: &mut [f64]) {
     super::scal_scalar_4way(alpha, x);
 }
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn xpby_slices_neon_impl(x: &[f64], beta: f64, y: &mut [f64]) {
+    let n = x.len().min(y.len());
+    let (x, y) = (&x[..n], &mut y[..n]);
     let bv = vdupq_n_f64(beta);
     let (ox, tx) = x.as_chunks::<8>();
     let (oy, ty) = y.as_chunks_mut::<8>();
@@ -513,8 +546,11 @@ pub(crate) fn xpby_slices_neon(x: &[f64], beta: f64, y: &mut [f64]) {
     }
 }
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn binary_slices_neon_impl<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) {
+    let n = dst.len().min(a.len()).min(b.len());
+    let (dst, a, b) = (&mut dst[..n], &a[..n], &b[..n]);
     let (od, td) = dst.as_chunks_mut::<8>();
     let (oa, ta) = a.as_chunks::<8>();
     let (ob, tb) = b.as_chunks::<8>();
@@ -549,8 +585,11 @@ fn binary_slices_neon_impl<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64
     }
 }
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn binary_in_place_neon_impl<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) {
+    let n = dst.len().min(rhs.len());
+    let (dst, rhs) = (&mut dst[..n], &rhs[..n]);
     let (od, td) = dst.as_chunks_mut::<8>();
     let (or, tr) = rhs.as_chunks::<8>();
     for (kd, kr) in od.iter_mut().zip(or.iter()) {
@@ -626,8 +665,11 @@ pub(crate) fn add_sub_in_place_neon<const SUB: bool>(dst: &mut [f64], rhs: &[f64
     }
 }
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn scale_slices_neon_impl(dst: &mut [f64], alpha: f64, x: &[f64]) {
+    let n = dst.len().min(x.len());
+    let (dst, x) = (&mut dst[..n], &x[..n]);
     let av = vdupq_n_f64(alpha);
     let (od, td) = dst.as_chunks_mut::<8>();
     let (ox, tx) = x.as_chunks::<8>();
@@ -661,8 +703,11 @@ pub(crate) fn scale_slices_neon(dst: &mut [f64], alpha: f64, x: &[f64]) {
     }
 }
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn hadamard_slices_neon_impl(dst: &mut [f64], a: &[f64], b: &[f64]) {
+    let n = dst.len().min(a.len()).min(b.len());
+    let (dst, a, b) = (&mut dst[..n], &a[..n], &b[..n]);
     let (od, td) = dst.as_chunks_mut::<8>();
     let (oa, ta) = a.as_chunks::<8>();
     let (ob, tb) = b.as_chunks::<8>();
@@ -710,8 +755,11 @@ pub(crate) fn hadamard_slices_neon(dst: &mut [f64], a: &[f64], b: &[f64]) {
     }
 }
 
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn widen_f32_slices_neon_impl(src: &[f32], dst: &mut [f64]) {
+    let n = src.len().min(dst.len());
+    let (src, dst) = (&src[..n], &mut dst[..n]);
     let (os, ts) = src.as_chunks::<8>();
     let (od, td) = dst.as_chunks_mut::<8>();
     for (ks, kd) in os.iter().zip(od.iter_mut()) {
@@ -767,6 +815,7 @@ fn find_first_non_finite_error(x: &[f64]) -> Result<Option<usize>> {
 
 /// Single-pass 8-wide integer-magnitude NEON `argmax_abs` with exact smallest-index tie-breaking
 /// and zero FP instructions on signaling NaNs.
+#[cfg_attr(target_feature = "neon", inline)]
 #[target_feature(enable = "neon")]
 fn argmax_abs_neon_impl(x: &[f64]) -> Result<Option<usize>> {
     if x.is_empty() {
@@ -1116,6 +1165,9 @@ pub(crate) fn try_transpose_col_to_row_neon<T: Float, U: Float>(
     dst: &mut MatMut<'_, U>,
     convert: impl Fn(T) -> U + Copy,
 ) -> Option<Result<()>> {
+    if nrows < 4 || ncols < 4 {
+        return None;
+    }
     let supported = (TypeId::of::<T>() == TypeId::of::<f64>()
         && TypeId::of::<U>() == TypeId::of::<f64>())
         || (TypeId::of::<T>() == TypeId::of::<f32>()

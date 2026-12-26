@@ -1090,7 +1090,12 @@ pub(super) fn accumulate_8x6_columns<const P: bool>(
 /// diagonal. Report the complete rectangle, leaving either fringe to the
 /// same scalar recurrence as on machines without AVX2.
 pub(crate) fn try_trsm_panel(l: MatRef<'_, f64>, b: MatMut<'_, f64>) -> Result<(usize, usize)> {
-    if !has_avx2_fma() || b.is_empty() || !b.is_col_major() || b.ncols() > super::TRSM_PANEL_MAX {
+    if b.nrows() < MR
+        || b.ncols() < NR
+        || !b.is_col_major()
+        || b.ncols() > super::TRSM_PANEL_MAX
+        || !has_avx2_fma()
+    {
         return Ok((0, 0));
     }
     // SAFETY: AVX2 and FMA are checked above. Checked matrix splits

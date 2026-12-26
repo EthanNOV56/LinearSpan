@@ -16,9 +16,9 @@ use crate::blas1::with_fma;
 use crate::blas3::check_factor_size;
 use crate::simd::{
     add_slices_dispatch, axpy_dispatch, mirror_lower_to_upper_fast, scal_dispatch, scan_fast_path,
-    sub_slices_dispatch, try_axpy_mixed_avx2, try_commit_binary_mixed_avx2,
-    try_dot2_accum_chunks_avx2, try_fused_binary_alloc_avx2, try_slice_exp_lt_avx2,
-    try_slices_exp_lt2_avx2,
+    sub_slices_dispatch, try_axpy_mixed_avx2, try_checked_binary_slices_simd,
+    try_commit_binary_mixed_avx2, try_dot2_4way_parts_avx2, try_dot2_strided_avx2,
+    try_fused_binary_alloc_avx2, try_slice_exp_lt_avx2, try_slices_exp_lt2_avx2,
 };
 
 /// Mask clearing the IEEE-754 binary64 sign bit.
@@ -312,6 +312,79 @@ fn commit_binary(mut dst: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64
     }
 }
 
+#[inline]
+fn flat_checked_binary<const SUB: bool>(d: &mut [f64], sa: &[f64], sb: &[f64]) -> bool {
+    if let Some(ok) = try_checked_binary_slices_simd::<SUB>(d, sa, sb) {
+        return ok;
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if !slices_exp_lt2(sa, ADD_SAFE_EXP, sb, ADD_SAFE_EXP) {
+            return false;
+        }
+        if SUB {
+            sub_slices_dispatch(d, sa, sb);
+        } else {
+            add_slices_dispatch(d, sa, sb);
+        }
+        true
+    }
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    {
+        const ADD_LIM: u64 = (ADD_SAFE_EXP as u64) << 52;
+        let ok = sa.iter().zip(sb).fold(true, |acc, (&u, &v)| {
+            acc & ((u.to_bits() & ABS_MASK) < ADD_LIM) & ((v.to_bits() & ABS_MASK) < ADD_LIM)
+        });
+        if !ok {
+            return false;
+        }
+        let n = d.len().min(sa.len()).min(sb.len());
+        let (cd, rd) = d[..n].as_chunks_mut::<4>();
+        let (ca, ra) = sa[..n].as_chunks::<4>();
+        let (cb, rb) = sb[..n].as_chunks::<4>();
+        for ((dc, x), y) in cd.iter_mut().zip(ca).zip(cb) {
+            if SUB {
+                dc[0] = x[0] - y[0];
+                dc[1] = x[1] - y[1];
+                dc[2] = x[2] - y[2];
+                dc[3] = x[3] - y[3];
+            } else {
+                dc[0] = x[0] + y[0];
+                dc[1] = x[1] + y[1];
+                dc[2] = x[2] + y[2];
+                dc[3] = x[3] + y[3];
+            }
+        }
+        for ((dv, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
+            *dv = if SUB { x - y } else { x + y };
+        }
+        true
+    }
+}
+
+#[inline]
+fn try_flat_binary_into<const SUB: bool>(
+    dst: &mut MatMut<'_, f64>,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> Option<bool> {
+    if let (Some(d), Some(sa), Some(sb)) = (
+        dst.try_as_col_major_slice_mut(),
+        a.try_as_col_major_slice(),
+        b.try_as_col_major_slice(),
+    ) {
+        return Some(flat_checked_binary::<SUB>(d, sa, sb));
+    }
+    if let (Some(d), Some(sa), Some(sb)) = (
+        dst.try_as_row_major_slice_mut(),
+        a.try_as_row_major_slice(),
+        b.try_as_row_major_slice(),
+    ) {
+        return Some(flat_checked_binary::<SUB>(d, sa, sb));
+    }
+    None
+}
+
 fn mat_binary_alloc(a: MatRef<'_, f64>, b: MatRef<'_, f64>, op: BinaryOp) -> Result<Mat<f64>> {
     validate_same_shape(op.name(), "a", a.shape(), "b", b.shape())?;
     check_factor_size(a)?;
@@ -320,10 +393,22 @@ fn mat_binary_alloc(a: MatRef<'_, f64>, b: MatRef<'_, f64>, op: BinaryOp) -> Res
     }
     if let (Some(sa), Some(sb)) = (a.try_as_col_major_slice(), b.try_as_col_major_slice()) {
         let mut out = Mat::<f64>::try_zeros(a.nrows(), a.ncols())?;
-        if let Some(d) = out.try_as_col_major_slice_mut()
-            && try_fused_binary_alloc_avx2(d, sa, sb, op.is_sub())
-        {
-            return Ok(out);
+        if let Some(d) = out.try_as_col_major_slice_mut() {
+            match try_fused_binary_alloc_avx2(d, sa, sb, op.is_sub()) {
+                Some(true) => return Ok(out),
+                Some(false) => {}
+                None => {
+                    let mut ok = true;
+                    for ((dst_v, &x), &y) in d.iter_mut().zip(sa).zip(sb) {
+                        let r = op.apply(x, y);
+                        ok &= r.is_finite();
+                        *dst_v = r;
+                    }
+                    if ok {
+                        return Ok(out);
+                    }
+                }
+            }
         }
         preflight_binary_slow(a, b, op)?;
         commit_binary(out.as_mut(), a, b, op);
@@ -364,12 +449,25 @@ fn mat_binary_alloc(a: MatRef<'_, f64>, b: MatRef<'_, f64>, op: BinaryOp) -> Res
 /// overflows `usize`, [`Error::NonFiniteInput`] at the earliest canonical column-major
 /// offset in `a` then `b`, or [`Error::NumericalInstability`] if any sum `a[(i, j)] + b[(i, j)]`
 /// overflows `f64::MAX`.
-pub fn mat_add_into(dst: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<()> {
+pub fn mat_add_into(
+    mut dst: MatMut<'_, f64>,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> Result<()> {
     validate_same_shape("mat_add_into", "a", a.shape(), "b", b.shape())?;
     validate_same_shape("mat_add_into", "a", a.shape(), "dst", dst.shape())?;
     check_factor_size(a)?;
     if dst.is_empty() {
         return Ok(());
+    }
+    match try_flat_binary_into::<false>(&mut dst, a, b) {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            preflight_binary_slow(a, b, BinaryOp::Add)?;
+            commit_binary(dst, a, b, BinaryOp::Add);
+            return Ok(());
+        }
+        None => {}
     }
     preflight_binary(a, b, BinaryOp::Add)?;
     commit_binary(dst, a, b, BinaryOp::Add);
@@ -437,12 +535,25 @@ pub fn mat_add(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
 /// overflows `usize`, [`Error::NonFiniteInput`] at the earliest canonical column-major
 /// offset in `a` then `b`, or [`Error::NumericalInstability`] if any difference
 /// `a[(i, j)] - b[(i, j)]` overflows `f64::MAX`.
-pub fn mat_sub_into(dst: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<()> {
+pub fn mat_sub_into(
+    mut dst: MatMut<'_, f64>,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> Result<()> {
     validate_same_shape("mat_sub_into", "a", a.shape(), "b", b.shape())?;
     validate_same_shape("mat_sub_into", "a", a.shape(), "dst", dst.shape())?;
     check_factor_size(a)?;
     if dst.is_empty() {
         return Ok(());
+    }
+    match try_flat_binary_into::<true>(&mut dst, a, b) {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            preflight_binary_slow(a, b, BinaryOp::Sub)?;
+            commit_binary(dst, a, b, BinaryOp::Sub);
+            return Ok(());
+        }
+        None => {}
     }
     preflight_binary(a, b, BinaryOp::Sub)?;
     commit_binary(dst, a, b, BinaryOp::Sub);
@@ -559,34 +670,50 @@ pub fn mat_axpy_in_place(alpha: f64, x: MatRef<'_, f64>, mut y: MatMut<'_, f64>)
     if y.is_col_major()
         && let Some((dx, csx)) = x.try_strided_col_major()
     {
-        for j in 0..ncols {
-            let sx = &dx[j * csx..j * csx + nrows];
-            if let Some(sy) = y.col_slice_mut(0, j, nrows) {
-                axpy_dispatch(alpha, sx, sy);
-            } else {
-                with_fma(|| {
-                    for (i, &xv) in sx.iter().enumerate() {
-                        y[(i, j)] = alpha.mul_add(xv, y[(i, j)]);
-                    }
-                });
+        if y.col_slice_mut(0, ncols - 1, nrows).is_some() {
+            for j in 0..ncols {
+                let sx = &dx[j * csx..j * csx + nrows];
+                if let Some(sy) = y.col_slice_mut(0, j, nrows) {
+                    axpy_dispatch(alpha, sx, sy);
+                }
             }
+        } else {
+            with_fma(
+                #[inline(always)]
+                || {
+                    for j in 0..ncols {
+                        let sx = &dx[j * csx..j * csx + nrows];
+                        for (i, &xv) in sx.iter().enumerate() {
+                            y[(i, j)] = alpha.mul_add(xv, y[(i, j)]);
+                        }
+                    }
+                },
+            );
         }
         return Ok(());
     }
     if y.is_row_major()
         && let Some((dx, rsx)) = x.try_strided_row_major()
     {
-        for i in 0..nrows {
-            let sx = &dx[i * rsx..i * rsx + ncols];
-            if let Some(sy) = y.row_slice_mut(i, 0, ncols) {
-                axpy_dispatch(alpha, sx, sy);
-            } else {
-                with_fma(|| {
-                    for (j, &xv) in sx.iter().enumerate() {
-                        y[(i, j)] = alpha.mul_add(xv, y[(i, j)]);
-                    }
-                });
+        if y.row_slice_mut(nrows - 1, 0, ncols).is_some() {
+            for i in 0..nrows {
+                let sx = &dx[i * rsx..i * rsx + ncols];
+                if let Some(sy) = y.row_slice_mut(i, 0, ncols) {
+                    axpy_dispatch(alpha, sx, sy);
+                }
             }
+        } else {
+            with_fma(
+                #[inline(always)]
+                || {
+                    for i in 0..nrows {
+                        let sx = &dx[i * rsx..i * rsx + ncols];
+                        for (j, &xv) in sx.iter().enumerate() {
+                            y[(i, j)] = alpha.mul_add(xv, y[(i, j)]);
+                        }
+                    }
+                },
+            );
         }
         return Ok(());
     }
@@ -861,11 +988,9 @@ impl Dot2Accum {
     fn add_slices(&mut self, a: &[f64], b: &[f64]) {
         let (chunks_a, rem_a) = a.as_chunks::<4>();
         let (chunks_b, rem_b) = b.as_chunks::<4>();
-        if !try_dot2_accum_chunks_avx2(&mut self.s, &mut self.c, &mut self.m, chunks_a, chunks_b) {
-            for (ca, cb) in chunks_a.iter().zip(chunks_b) {
-                for k in 0..4 {
-                    dot2_step(&mut self.s[k], &mut self.c[k], &mut self.m[k], ca[k], cb[k]);
-                }
+        for (ca, cb) in chunks_a.iter().zip(chunks_b) {
+            for k in 0..4 {
+                dot2_step(&mut self.s[k], &mut self.c[k], &mut self.m[k], ca[k], cb[k]);
             }
         }
         for (&x, &y) in rem_a.iter().zip(rem_b) {
@@ -1003,7 +1128,29 @@ fn frobenius_inner_fast(a: MatRef<'_, f64>, b: MatRef<'_, f64>, len: usize) -> O
     if len >= 268_435_440 {
         return None;
     }
-    let ((sum, comp), mag) = with_fma(|| dot2_matrix(a, b));
+    let simd_res = if let (Some(sa), Some(sb)) =
+        (a.try_as_col_major_slice(), b.try_as_col_major_slice())
+    {
+        try_dot2_4way_parts_avx2(sa, sb)
+    } else if let (Some(sa), Some(sb)) = (a.try_as_row_major_slice(), b.try_as_row_major_slice()) {
+        try_dot2_4way_parts_avx2(sa, sb)
+    } else if let (Some((da, csa)), Some((db, csb))) =
+        (a.try_strided_col_major(), b.try_strided_col_major())
+    {
+        try_dot2_strided_avx2(da, csa, db, csb, a.ncols(), a.nrows())
+    } else if let (Some((da, rsa)), Some((db, rsb))) =
+        (a.try_strided_row_major(), b.try_strided_row_major())
+    {
+        try_dot2_strided_avx2(da, rsa, db, rsb, a.nrows(), a.ncols())
+    } else {
+        None
+    };
+    let ((sum, comp), mag) = simd_res.unwrap_or_else(|| {
+        with_fma(
+            #[inline(always)]
+            || dot2_matrix(a, b),
+        )
+    });
     let (total, rem) = two_sum(sum, comp);
 
     const MIN: f64 = f64::from_bits((1023 - 900) << 52);

@@ -886,7 +886,9 @@ fn solve_columns<const LOWER: bool>(data: &[f64], ld: usize, unit_diag: bool, b:
                     }
                 } else {
                     for (x, col) in coeff.into_iter().zip([c0, c1, c2, c3]) {
-                        axpy_slice(x, col, out);
+                        if x != 0.0 {
+                            crate::simd::axpy_scalar_4way(x, col, out);
+                        }
                     }
                 }
                 i += 4;
