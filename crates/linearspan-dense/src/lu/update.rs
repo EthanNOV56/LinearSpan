@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use super::{LU_NB, PanelPivots, column_error, factor_panel};
+use super::{LU_NB, MAX_LU_NB, PanelPivots, column_error, factor_outer_panel};
 use linearspan_blas::{
     axpy,
     blas1::with_fma,
@@ -51,9 +51,9 @@ fn solve_rows<const FUSED_FIRST: bool>(
 ) -> Result<()> {
     let (kb, rem) = a12.shape();
     transpose_tile_col_to_row(a12, MatMut::from_row_major_slice_mut(u, kb, rem)?)?;
-    // On a fringe or with a zero multiplier, keep the GEMV path:
+    // With a zero multiplier, keep the GEMV/scalar path:
     // skipping zero coefficients is significant for signed zeros.
-    if kb.is_multiple_of(4) && rem.is_multiple_of(8) && nonzero_multipliers(a, kb) {
+    if kb >= 4 && rem >= 2 && nonzero_multipliers(a, kb) {
         solve_tiles::<FUSED_FIRST>(a, kb, rem, u);
     } else if rem == 1 {
         // Preserve column-major AXPY rounding on a single-column fringe slab
@@ -73,7 +73,7 @@ fn solve_rows<const FUSED_FIRST: bool>(
             u[i] = acc;
         }
     } else {
-        let mut coeffs = [0.0; LU_NB];
+        let mut coeffs = [0.0; MAX_LU_NB];
         for i in 1..kb {
             let (prior, rest) = u.split_at_mut(i * rem);
             let left = MatRef::from_col_major_slice(prior, rem, i)?;
@@ -87,7 +87,7 @@ fn solve_rows<const FUSED_FIRST: bool>(
             }
         }
     }
-    if !u.iter().fold(true, |ok, v| ok & v.is_finite()) {
+    if !u[..kb * rem].iter().fold(true, |ok, v| ok & v.is_finite()) {
         return Err(Error::NumericalInstability {
             detail: "LU produced non-finite trailing panel entries".to_owned(),
         });
@@ -121,8 +121,10 @@ fn solve_tiles<const FUSED_FIRST: bool>(
     width: usize,
     u: &mut [f64],
 ) {
-    let mut coeffs = [[0.0; 4]; LU_NB];
-    for first in (0..kb).step_by(4) {
+    let kb4 = (kb / 4) * 4;
+    let width8 = (width / 8) * 8;
+    let mut coeffs = [[0.0; 4]; MAX_LU_NB];
+    for first in (0..kb4).step_by(4) {
         let (prior, rows) = u.split_at_mut(first * width);
         let rows = &mut rows[..4 * width];
         for (p, line) in coeffs[..first + 4].iter_mut().enumerate() {
@@ -130,10 +132,10 @@ fn solve_tiles<const FUSED_FIRST: bool>(
                 *slot = -left[(first + r, p)];
             }
         }
-        for j in (0..width).step_by(8) {
+        for j in (0..width8).step_by(8) {
             let mut tile: Tile =
                 core::array::from_fn(|r| rows[r * width + j..].as_chunks::<8>().0[0]);
-            for (co, src) in coeffs.iter().zip(prior.chunks_exact(width)) {
+            for (co, src) in coeffs[..first].iter().zip(prior.chunks_exact(width)) {
                 update_tile(&mut tile, co, &src[j..].as_chunks::<8>().0[0]);
             }
             for r in 1..4 {
@@ -152,6 +154,54 @@ fn solve_tiles<const FUSED_FIRST: bool>(
             }
             for r in 0..4 {
                 rows[r * width + j..].as_chunks_mut::<8>().0[0] = tile[r];
+            }
+        }
+        let rem_w = width - width8;
+        if rem_w > 0 {
+            let j = width8;
+            let mut tile = [[0.0; 8]; 4];
+            for r in 0..4 {
+                tile[r][..rem_w].copy_from_slice(&rows[r * width + j..r * width + width]);
+            }
+            for (co, src) in coeffs[..first].iter().zip(prior.chunks_exact(width)) {
+                let s = &src[j..width];
+                for r in 0..4 {
+                    let cr = co[r];
+                    for c in 0..rem_w {
+                        tile[r][c] = cr.mul_add(s[c], tile[r][c]);
+                    }
+                }
+            }
+            for r in 1..4 {
+                for p in 0..r {
+                    let coef = coeffs[first + p][r];
+                    for c in 0..rem_w {
+                        tile[r][c] = if !FUSED_FIRST && first == 0 && r == 1 {
+                            tile[r][c] - ((-coef) * tile[p][c] + 0.0)
+                        } else {
+                            coef.mul_add(tile[p][c], tile[r][c])
+                        };
+                    }
+                }
+            }
+            for r in 0..4 {
+                rows[r * width + j..r * width + width].copy_from_slice(&tile[r][..rem_w]);
+            }
+        }
+    }
+    for i in kb4..kb {
+        let (prior, rest) = u.split_at_mut(i * width);
+        let dst = &mut rest[..width];
+        for (p, src) in prior.chunks_exact(width).enumerate() {
+            let coef = -left[(i, p)];
+            if !FUSED_FIRST && i == 1 {
+                for (y, &x) in dst.iter_mut().zip(src) {
+                    *y -= (-coef) * x + 0.0;
+                }
+            } else {
+                for (y, &x) in dst.iter_mut().zip(src) {
+                    *y = coef.mul_add(x, *y);
+                }
             }
         }
     }
@@ -216,7 +266,7 @@ fn update_columns_staged(
     .map_err(|e| (2, e))
 }
 
-fn update_columns(
+pub(super) fn update_columns(
     left: MatRef<'_, f64>,
     target: MatMut<'_, f64>,
     frame: WorkspaceFrame<'_>,
@@ -238,6 +288,7 @@ pub(super) fn column_bytes(rem: usize, width: usize, kb: usize) -> Result<usize>
 pub(super) fn update_range(
     a: MatMut<'_, f64>,
     k: usize,
+    kb: usize,
     first: usize,
     end: usize,
     ws: &mut Workspace,
@@ -245,21 +296,119 @@ pub(super) fn update_range(
     let height = a.nrows() - k;
     let width = end - first;
     let (left, right) = a.split_at_col_mut(first)?;
-    let l = left.as_ref().submatrix(k, k, height, LU_NB)?;
+    let l = left.as_ref().submatrix(k, k, height, kb)?;
     let target = right.submatrix_mut(k, 0, height, width)?;
-    let bytes = column_bytes(height - LU_NB, width, LU_NB)?;
+    let bytes = column_bytes(height - kb, width, kb)?;
     update_columns(l, target, ws.try_scope(bytes)?)
+}
+
+/// Minimum dimension for parallelizing upfront row-dominance prediction and owned input copy
+/// (`384^2 * 8 B = 1.125 MiB`, keeping L2-resident moderate matrices to a single Rayon barrier).
+pub(super) const PARALLEL_STAGE_MIN: usize = 8 * LU_NB;
+
+/// Populate a recycled contiguous column-major `n x n` buffer with `src[j * n + row_perm[i]]`.
+pub(super) fn fill_permuted_into(
+    mut dst: MatMut<'_, f64>,
+    src: &[f64],
+    row_perm: &[usize],
+    par: Par,
+) -> Result<()> {
+    let n = dst.nrows();
+    let workers = par.partition_budget().min(MAX_WORKERS).min(n / 24).max(1);
+    if workers <= 1 {
+        let out = dst.try_as_col_major_slice_mut().ok_or_else(column_error)?;
+        let perm = &row_perm[..n];
+        for (dst_col, src_col) in out.chunks_exact_mut(n).zip(src.chunks_exact(n)) {
+            for (slot, &row) in dst_col.iter_mut().zip(perm) {
+                *slot = src_col[row];
+            }
+        }
+        return Ok(());
+    }
+    let slots: [LeftPanelSlot<'_>; MAX_WORKERS] = std::array::from_fn(|_| Mutex::new(None));
+    let mut rest = dst;
+    let base = n / workers;
+    let rem = n % workers;
+    let mut col_off = 0_usize;
+    for (w, slot) in slots[..workers].iter().enumerate() {
+        let w_cols = base + usize::from(w < rem);
+        let (part, next) = rest.split_at_col_mut(w_cols)?;
+        rest = next;
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((col_off, part));
+        col_off += w_cols;
+    }
+    let perm = &row_perm[..n];
+    execute_chunks(par, workers, 1, |w, _| {
+        let Some((c0, mut part)) = slots[w].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        for local_j in 0..part.ncols() {
+            let src_col = &src[(c0 + local_j) * n..][..n];
+            if let Some(dst_col) = part.col_slice_mut(0, local_j, n) {
+                for (slot, &row) in dst_col.iter_mut().zip(perm) {
+                    *slot = src_col[row];
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Copy a contiguous column-major `n x n` slice into a recycled buffer and return whether every
+/// entry is finite (SIMD-vectorized fold per column).
+pub(super) fn copy_finite_into(mut dst: MatMut<'_, f64>, src: &[f64], par: Par) -> Result<bool> {
+    let n = dst.nrows();
+    let workers = par.partition_budget().min(MAX_WORKERS).min(n / 24).max(1);
+    if workers <= 1 {
+        let out = dst.try_as_col_major_slice_mut().ok_or_else(column_error)?;
+        let mut ok = true;
+        for (dst_col, src_col) in out.chunks_exact_mut(n).zip(src.chunks_exact(n)) {
+            dst_col.copy_from_slice(src_col);
+            ok &= src_col.iter().fold(true, |acc, v| acc & v.is_finite());
+        }
+        return Ok(ok);
+    }
+    let slots: [LeftPanelSlot<'_>; MAX_WORKERS] = std::array::from_fn(|_| Mutex::new(None));
+    let mut rest = dst;
+    let base = n / workers;
+    let rem = n % workers;
+    let mut col_off = 0_usize;
+    for (w, slot) in slots[..workers].iter().enumerate() {
+        let w_cols = base + usize::from(w < rem);
+        let (part, next) = rest.split_at_col_mut(w_cols)?;
+        rest = next;
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((col_off, part));
+        col_off += w_cols;
+    }
+    let all_finite = AtomicBool::new(true);
+    execute_chunks(par, workers, 1, |w, _| {
+        let Some((c0, mut part)) = slots[w].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let mut ok = true;
+        for local_j in 0..part.ncols() {
+            let src_col = &src[(c0 + local_j) * n..][..n];
+            if let Some(dst_col) = part.col_slice_mut(0, local_j, n) {
+                dst_col.copy_from_slice(src_col);
+                ok &= src_col.iter().fold(true, |acc, v| acc & v.is_finite());
+            }
+        }
+        if !ok {
+            all_finite.store(false, Ordering::Relaxed);
+        }
+    });
+    Ok(all_finite.into_inner())
 }
 
 const MAX_WORKERS: usize = 32;
 const MAX_DAG_SLABS: usize = 96;
 const SLAB_TILE: usize = 24;
 const MIN_SLAB_WORK: usize = 350_000;
-const MIN_DAG_FMAS_PER_WORKER: u128 = if cfg!(miri) { 1 } else { 8_500_000 };
+const MIN_DAG_FMAS_PER_WORKER: u128 = if cfg!(miri) { 1 } else { 1_300_000 };
 
 /// Resolve worker count for the multi-panel column-major look-ahead DAG.
 #[inline]
-pub(super) fn dag_workers(n: usize, par: Par) -> usize {
+pub(super) fn dag_workers(n: usize, nb: usize, par: Par) -> usize {
     if n <= 2 * LU_NB {
         return 1;
     }
@@ -267,7 +416,7 @@ pub(super) fn dag_workers(n: usize, par: Par) -> usize {
     if budget <= 1 {
         return 1;
     }
-    let panels = n.div_ceil(LU_NB);
+    let panels = n.div_ceil(nb);
     let total_fmas = (n as u128)
         .saturating_mul(n as u128)
         .saturating_mul(n as u128)
@@ -280,7 +429,7 @@ pub(super) fn dag_workers(n: usize, par: Par) -> usize {
 
 struct PublishedLuPanel<'a> {
     mat: MatMut<'a, f64>,
-    pivots: PanelPivots,
+    pivots: &'a [usize],
     kb: usize,
     has_swaps: bool,
 }
@@ -306,7 +455,7 @@ fn apply_panel_swaps_to_slab(
 }
 
 type LuFailureSlot = Mutex<Option<((usize, u8, usize), Error)>>;
-type LuDagSlab<'a> = Mutex<Option<(usize, usize, MatMut<'a, f64>)>>;
+type LuDagSlab<'a> = Mutex<Option<(usize, usize, MatMut<'a, f64>, Option<&'a mut [usize]>)>>;
 type LeftPanelSlot<'a> = Mutex<Option<(usize, MatMut<'a, f64>)>>;
 
 #[inline]
@@ -342,29 +491,35 @@ fn record_lu_failure(
 pub(super) fn factor_col_major_dag<const VERIFY: bool>(
     mut a: MatMut<'_, f64>,
     row_perm: &mut [usize],
+    nb: usize,
     workers: usize,
     par: Par,
     ws: &mut Workspace,
 ) -> Result<f64> {
     let n = a.nrows();
-    let total_panels = n.div_ceil(LU_NB);
+    let total_panels = n.div_ceil(nb);
     let first_rem_panels = total_panels;
     let max_slab_width = if first_rem_panels <= MAX_DAG_SLABS {
-        LU_NB
+        nb
     } else {
         let active = MAX_DAG_SLABS / 2;
-        let tail_cols = n - active * LU_NB;
+        let tail_cols = n - active * nb;
         let tail_slabs = MAX_DAG_SLABS - active;
         tail_cols
             .div_ceil(tail_slabs)
             .next_multiple_of(SLAB_TILE)
-            .max(LU_NB)
+            .max(nb)
     };
     let overflow = || Error::AllocationFailed {
         bytes: usize::MAX,
         align: 64,
     };
-    let per_worker = column_bytes(n - LU_NB, max_slab_width, LU_NB)?;
+    let panel_scratch = if nb > LU_NB {
+        column_bytes(n - LU_NB, nb - LU_NB, LU_NB)?
+    } else {
+        0
+    };
+    let per_worker = column_bytes(n - nb, max_slab_width, nb)?.max(panel_scratch);
     let panels_bytes = Workspace::bytes_for::<usize>(total_panels + 1)?;
     let meta_bytes = Workspace::bytes_for::<usize>(n)?
         .checked_add(Workspace::bytes_for::<usize>(2 * n)?)
@@ -383,12 +538,13 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
             let mut win_k = 0_usize;
             while win_k < n {
                 let rem_n = n - win_k;
-                let rem_panels = rem_n.div_ceil(LU_NB);
+                let rem_panels = rem_n.div_ceil(nb);
                 if rem_panels == 1 {
                     let kb = rem_n;
-                    let pivots = factor_panel::<VERIFY>(
+                    let pivots = factor_outer_panel::<VERIFY>(
                         a.reborrow_mut().submatrix_mut(win_k, win_k, kb, kb)?,
                         win_k,
+                        frame.reborrow(),
                     )?;
                     if !VERIFY {
                         all_pivots[win_k..win_k + kb].copy_from_slice(&pivots[..kb]);
@@ -402,25 +558,33 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                     (MAX_DAG_SLABS / 2, MAX_DAG_SLABS)
                 };
 
+                let active_cols = rem_n.min(active_panels * nb);
+                let mut piv_rest = &mut all_pivots[win_k..win_k + active_cols];
+
                 let sub = a.reborrow_mut().subcols_mut(win_k, rem_n)?;
-                let kb0 = LU_NB.min(rem_n);
+                let kb0 = nb.min(rem_n);
                 let (mut col0, mut rest_cols) = sub.split_at_col_mut(kb0)?;
-                let pivots0 =
-                    factor_panel::<VERIFY>(col0.reborrow_mut().subrows_mut(win_k, rem_n)?, win_k)?;
+                let (piv0_dst, next_piv) = piv_rest.split_at_mut(kb0);
+                piv_rest = next_piv;
+                let pivots0 = factor_outer_panel::<VERIFY>(
+                    col0.reborrow_mut().subrows_mut(win_k, rem_n)?,
+                    win_k,
+                    frame.reborrow(),
+                )?;
                 let has_swaps0 = !VERIFY
                     && pivots0[..kb0]
                         .iter()
                         .enumerate()
                         .any(|(j, &r)| win_k + j != r);
                 if !VERIFY {
-                    all_pivots[win_k..win_k + kb0].copy_from_slice(&pivots0[..kb0]);
+                    piv0_dst.copy_from_slice(&pivots0[..kb0]);
                 }
 
                 let published: [OnceLock<PublishedLuPanel<'_>>; MAX_DAG_SLABS] =
                     std::array::from_fn(|_| OnceLock::new());
                 let _ = published[0].set(PublishedLuPanel {
                     mat: col0,
-                    pivots: pivots0,
+                    pivots: &*piv0_dst,
                     kb: kb0,
                     has_swaps: has_swaps0,
                 });
@@ -432,7 +596,7 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
 
                 let tail_slabs = num_slabs - active_panels;
                 let tail_total_cols = if tail_slabs > 0 {
-                    rem_n - active_panels * LU_NB
+                    rem_n - active_panels * nb
                 } else {
                     0
                 };
@@ -440,11 +604,7 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                 for idx in 1..num_slabs {
                     let rem_cols = rest_cols.ncols();
                     let width = if idx < active_panels {
-                        if idx + 1 == rem_panels {
-                            rem_cols
-                        } else {
-                            LU_NB
-                        }
+                        if idx + 1 == rem_panels { rem_cols } else { nb }
                     } else {
                         let t_idx = idx - active_panels;
                         if t_idx + 1 == tail_slabs {
@@ -457,8 +617,15 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                     };
                     let (part, next_rest) = rest_cols.split_at_col_mut(width)?;
                     rest_cols = next_rest;
+                    let piv_slot = if idx < active_panels {
+                        let (dst, rest_p) = piv_rest.split_at_mut(width);
+                        piv_rest = rest_p;
+                        Some(dst)
+                    } else {
+                        None
+                    };
                     *slabs[idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((0, col_cursor, part));
+                        Some((0, col_cursor, part, piv_slot));
                     slab_step[idx].store(0, Ordering::Relaxed);
                     col_cursor += width;
                 }
@@ -475,6 +642,8 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
 
                 let ready_count = AtomicUsize::new(1);
                 let in_flight = AtomicUsize::new(0);
+                let remaining_slabs = AtomicUsize::new(num_slabs - 1);
+                let live_workers = AtomicUsize::new(active_workers);
                 let min_fail_step = AtomicUsize::new(usize::MAX);
                 let failure: LuFailureSlot = Mutex::new(None);
                 let crit_busy = AtomicBool::new(false);
@@ -503,20 +672,37 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                 continue;
                             }
                             let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some((s, col_off, mat)) = guard.take() {
+                            if let Some((s, col_off, mat, piv_slot)) = guard.take() {
                                 if s < target_eff {
                                     in_flight.fetch_add(1, Ordering::AcqRel);
                                     if c == ready {
                                         crit_busy.store(true, Ordering::Release);
                                     }
-                                    claimed = Some((c, s, col_off, mat));
+                                    claimed = Some((c, s, col_off, mat, piv_slot));
                                     break;
                                 }
-                                *guard = Some((s, col_off, mat));
+                                *guard = Some((s, col_off, mat, piv_slot));
                             }
                         }
 
-                        let Some((c, mut s, col_off, mut col_mat)) = claimed else {
+                        let Some((c, mut s, col_off, mut col_mat, piv_slot)) = claimed else {
+                            let rem = remaining_slabs.load(Ordering::Acquire);
+                            if rem == 0 {
+                                break;
+                            }
+                            let cur_live = live_workers.load(Ordering::Acquire);
+                            if cur_live > rem
+                                && live_workers
+                                    .compare_exchange(
+                                        cur_live,
+                                        cur_live - 1,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                break;
+                            }
                             if in_flight.load(Ordering::Acquire) == 0 {
                                 let r2 = ready_count.load(Ordering::Acquire);
                                 let f2 = min_fail_step.load(Ordering::Acquire);
@@ -527,11 +713,11 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                     break;
                                 }
                             }
-                            idle_spins = idle_spins.saturating_add(1);
-                            if idle_spins <= 64 {
-                                std::hint::spin_loop();
-                            } else {
+                            idle_spins = idle_spins.wrapping_add(1);
+                            if idle_spins & 511 == 0 {
                                 std::thread::yield_now();
+                            } else {
+                                std::hint::spin_loop();
                             }
                             continue;
                         };
@@ -561,7 +747,7 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                             let Some(panel_s) = published[s].get() else {
                                 break;
                             };
-                            let k_s = win_k + s * LU_NB;
+                            let k_s = win_k + s * nb;
                             let kb_s = panel_s.kb;
                             let rem_s = n - (k_s + kb_s);
                             if panel_s.has_swaps
@@ -620,6 +806,7 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                 crit_busy.store(false, Ordering::Release);
                             }
                             slab_step[c].store(usize::MAX, Ordering::Release);
+                            remaining_slabs.fetch_sub(1, Ordering::Release);
                             in_flight.fetch_sub(1, Ordering::AcqRel);
                             continue;
                         }
@@ -628,22 +815,37 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                         // panel (`c < active_panels`), factor and publish it immediately in L2!
                         if c < active_panels && s == c && c < min_fail_step.load(Ordering::Acquire)
                         {
-                            let k_c = win_k + c * LU_NB;
+                            let k_c = win_k + c * nb;
                             let kb_c = col_mat.ncols();
-                            let fac = col_mat
-                                .reborrow_mut()
-                                .subrows_mut(k_c, n - k_c)
-                                .and_then(|sub_c| factor_panel::<VERIFY>(sub_c, k_c));
+                            let fac = col_mat.reborrow_mut().subrows_mut(k_c, n - k_c).and_then(
+                                |sub_c| factor_outer_panel::<VERIFY>(sub_c, k_c, mem.reborrow()),
+                            );
                             match fac {
                                 Ok(pivs) => {
+                                    let Some(piv_dst) = piv_slot else {
+                                        slab_step[c].store(usize::MAX, Ordering::Release);
+                                        crit_busy.store(false, Ordering::Release);
+                                        record_lu_failure(
+                                            &failure,
+                                            &min_fail_step,
+                                            (c, 0, 0),
+                                            column_error(),
+                                        );
+                                        remaining_slabs.fetch_sub(1, Ordering::Release);
+                                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                                        continue;
+                                    };
                                     let swaps = !VERIFY
                                         && pivs[..kb_c]
                                             .iter()
                                             .enumerate()
                                             .any(|(j, &r)| k_c + j != r);
+                                    if !VERIFY {
+                                        piv_dst.copy_from_slice(&pivs[..kb_c]);
+                                    }
                                     let _ = published[c].set(PublishedLuPanel {
                                         mat: col_mat,
-                                        pivots: pivs,
+                                        pivots: &*piv_dst,
                                         kb: kb_c,
                                         has_swaps: swaps,
                                     });
@@ -657,11 +859,16 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                     record_lu_failure(&failure, &min_fail_step, (c, 0, 0), err);
                                 }
                             }
+                            remaining_slabs.fetch_sub(1, Ordering::Release);
+                            in_flight.fetch_sub(1, Ordering::AcqRel);
+                        } else if c >= active_panels && s >= active_panels {
+                            slab_step[c].store(usize::MAX, Ordering::Release);
+                            remaining_slabs.fetch_sub(1, Ordering::Release);
                             in_flight.fetch_sub(1, Ordering::AcqRel);
                         } else {
                             let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
                             slab_step[c].store(s, Ordering::Release);
-                            *guard = Some((s, col_off, col_mat));
+                            *guard = Some((s, col_off, col_mat, piv_slot));
                             if c == ready_count.load(Ordering::Acquire) {
                                 crit_busy.store(false, Ordering::Release);
                             }
@@ -674,14 +881,7 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                     return Err(err);
                 }
 
-                if !VERIFY {
-                    for (s, pub_slot) in published.iter().enumerate().take(active_panels).skip(1) {
-                        let p = pub_slot.get().ok_or_else(column_error)?;
-                        let k_s = win_k + s * LU_NB;
-                        all_pivots[k_s..k_s + p.kb].copy_from_slice(&p.pivots[..p.kb]);
-                    }
-                }
-                win_k += active_panels * LU_NB;
+                win_k += active_panels * nb;
             }
 
             if VERIFY {
@@ -698,8 +898,8 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                     swaps_flat[2 * swap_count + 1] = row;
                     swap_count += 1;
                 }
-                if (col + 1).is_multiple_of(LU_NB) {
-                    panel_swap_start[(col + 1) / LU_NB] = swap_count;
+                if (col + 1).is_multiple_of(nb) {
+                    panel_swap_start[(col + 1) / nb] = swap_count;
                 }
             }
             panel_swap_start[total_panels] = swap_count;
@@ -712,52 +912,69 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
             // Back-permute left `L` panels (`0 .. total_panels - 1`) in L1d cache.
             if swap_count > 0 && total_panels > 1 {
                 let left_panels = total_panels - 1;
-                let left_cols = left_panels * LU_NB;
-                let mut left_view = a.subcols_mut(0, left_cols)?;
-                let mut p_idx = 0_usize;
-                while p_idx < left_panels {
-                    let batch_len = (left_panels - p_idx).min(MAX_DAG_SLABS);
-                    let p_slots: [LeftPanelSlot<'_>; MAX_DAG_SLABS] =
-                        std::array::from_fn(|_| Mutex::new(None));
-                    for (local_i, slot) in p_slots.iter().enumerate().take(batch_len) {
-                        let (part, next_left) = left_view.split_at_col_mut(LU_NB)?;
-                        left_view = next_left;
-                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((p_idx + local_i, part));
-                    }
-                    let cursor = AtomicUsize::new(0);
-                    let bp_workers = workers.min(batch_len).max(1);
-                    let bp_err = Mutex::new(Ok(()));
-                    execute_chunks(par, bp_workers, 1, |_, _| {
-                        loop {
-                            let i = cursor.fetch_add(1, Ordering::Relaxed);
-                            if i >= batch_len {
-                                break;
-                            }
-                            let Some((panel_id, mut p_mat)) =
-                                p_slots[i].lock().unwrap_or_else(|e| e.into_inner()).take()
-                            else {
-                                continue;
-                            };
-                            let s_begin = panel_swap_start[panel_id + 1];
-                            if s_begin >= swap_count {
-                                continue;
-                            }
-                            let active_swaps = &swaps_flat[2 * s_begin..2 * swap_count];
-                            for c in 0..LU_NB {
-                                let Some(col) = p_mat.col_slice_mut(0, c, n) else {
-                                    *bp_err.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Err(column_error());
-                                    return;
-                                };
-                                for &[r1, r2] in active_swaps.as_chunks::<2>().0 {
-                                    col.swap(r1, r2);
-                                }
+                let left_cols = left_panels * nb;
+                if workers <= 1 || left_cols.saturating_mul(swap_count) < 131_072 {
+                    for panel_id in 0..left_panels {
+                        let s_begin = panel_swap_start[panel_id + 1];
+                        if s_begin >= swap_count {
+                            break;
+                        }
+                        let active_swaps = &swaps_flat[2 * s_begin..2 * swap_count];
+                        let col_base = panel_id * nb;
+                        for c in col_base..col_base + nb {
+                            let col = a.col_slice_mut(0, c, n).ok_or_else(column_error)?;
+                            for &[r1, r2] in active_swaps.as_chunks::<2>().0 {
+                                col.swap(r1, r2);
                             }
                         }
-                    });
-                    bp_err.into_inner().unwrap_or_else(|e| e.into_inner())?;
-                    p_idx += batch_len;
+                    }
+                } else {
+                    let mut left_view = a.subcols_mut(0, left_cols)?;
+                    let mut p_idx = 0_usize;
+                    while p_idx < left_panels {
+                        let batch_len = (left_panels - p_idx).min(MAX_DAG_SLABS);
+                        let p_slots: [LeftPanelSlot<'_>; MAX_DAG_SLABS] =
+                            std::array::from_fn(|_| Mutex::new(None));
+                        for (local_i, slot) in p_slots.iter().enumerate().take(batch_len) {
+                            let (part, next_left) = left_view.split_at_col_mut(nb)?;
+                            left_view = next_left;
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((p_idx + local_i, part));
+                        }
+                        let cursor = AtomicUsize::new(0);
+                        let bp_workers = workers.min(batch_len).max(1);
+                        let bp_err = Mutex::new(Ok(()));
+                        execute_chunks(par, bp_workers, 1, |_, _| {
+                            loop {
+                                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                                if i >= batch_len {
+                                    break;
+                                }
+                                let Some((panel_id, mut p_mat)) =
+                                    p_slots[i].lock().unwrap_or_else(|e| e.into_inner()).take()
+                                else {
+                                    continue;
+                                };
+                                let s_begin = panel_swap_start[panel_id + 1];
+                                if s_begin >= swap_count {
+                                    continue;
+                                }
+                                let active_swaps = &swaps_flat[2 * s_begin..2 * swap_count];
+                                for c in 0..nb {
+                                    let Some(col) = p_mat.col_slice_mut(0, c, n) else {
+                                        *bp_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Err(column_error());
+                                        return;
+                                    };
+                                    for &[r1, r2] in active_swaps.as_chunks::<2>().0 {
+                                        col.swap(r1, r2);
+                                    }
+                                }
+                            }
+                        });
+                        bp_err.into_inner().unwrap_or_else(|e| e.into_inner())?;
+                        p_idx += batch_len;
+                    }
                 }
             }
 
@@ -909,8 +1126,12 @@ pub(super) fn panel_width<const VERIFY: bool>(a: MatRef<'_, f64>) -> (usize, boo
     const BOUND: f64 = f64::from_bits(f64::MAX.to_bits() - ((LU_NB as u64) << 52));
     let kb = a.ncols();
     let grouped = kb > GROUP && a.nrows() >= 64;
-    if !grouped && (VERIFY || kb <= 8) {
-        return (kb, VERIFY);
+    if VERIFY {
+        let col_major = a.try_strided_col_major().is_some();
+        return (if grouped && col_major { GROUP } else { kb }, true);
+    }
+    if !grouped && kb <= 8 {
+        return (kb, false);
     }
     let bounded = |x: &[f64]| x.iter().fold(true, |ok, v| ok & (v.abs() <= BOUND));
     let safe = if let Some(data) = a.try_as_col_major_slice() {
@@ -920,7 +1141,7 @@ pub(super) fn panel_width<const VERIFY: bool>(a: MatRef<'_, f64>) -> (usize, boo
     } else {
         false
     };
-    (if grouped && safe { GROUP } else { kb }, VERIFY || safe)
+    (if grouped && safe { GROUP } else { kb }, safe)
 }
 
 /// Apply a group of pivots to all remaining columns of the panel.
@@ -956,6 +1177,8 @@ fn update_group_inner(l: MatRef<'_, f64>, mut right: MatMut<'_, f64>) -> Result<
         let data = l21.as_storage_slice();
         let columns: [&[f64]; GROUP] =
             core::array::from_fn(|p| &data[p * stride..p * stride + l21.nrows()]);
+        let col_chunks: [&[[f64; 8]]; GROUP] = columns.map(|col| col.as_chunks::<8>().0);
+        let tile_blocks = l21.nrows() / 8;
         while first + 4 <= width {
             let strips = right
                 .col_slices_4_mut(0, first, height)
@@ -970,20 +1193,16 @@ fn update_group_inner(l: MatRef<'_, f64>, mut right: MatMut<'_, f64>) -> Result<
                 }
             }
             let tails = parts.map(|(_, tail)| tail.as_chunks_mut::<8>());
-            for i in 0..l21.nrows() / 8 {
+            for i in 0..tile_blocks {
                 let mut tile: Tile = core::array::from_fn(|c| tails[c].0[i]);
                 for p in 0..GROUP {
-                    update_tile(
-                        &mut tile,
-                        &coefficients[p],
-                        &columns[p].as_chunks::<8>().0[i],
-                    );
+                    update_tile(&mut tile, &coefficients[p], &col_chunks[p][i]);
                 }
                 for c in 0..4 {
                     tails[c].0[i] = tile[c];
                 }
             }
-            let offset = l21.nrows() / 8 * 8;
+            let offset = tile_blocks * 8;
             for (c, (_, tail)) in tails.into_iter().enumerate() {
                 for (i, yi) in tail.iter_mut().enumerate() {
                     for p in 0..GROUP {
@@ -1006,5 +1225,182 @@ fn update_group_inner(l: MatRef<'_, f64>, mut right: MatMut<'_, f64>) -> Result<
         }
         gemv_panel_into(1.0, tail, -1.0, l21, head)?;
     }
+    Ok(())
+}
+
+/// Blocked 4-column, 8-row dual-vector triangular solve ($L y = P b$, $U x = y$) on column-major
+/// packed `L\U` storage, preserving `0`-ULP parity with `trsv_unit_lower_in_place` + `trsv_upper_in_place`.
+pub(super) fn solve_lu_col_major(
+    data: &[f64],
+    ld: usize,
+    n: usize,
+    check_pivots: bool,
+    out: &mut [f64],
+) -> Result<()> {
+    if check_pivots {
+        for i in 0..n {
+            let diag = data[i * ld + i];
+            if !diag.is_finite() || diag == 0.0 {
+                return Err(Error::SingularMatrix {
+                    detail: format!("trsv_upper: zero or non-finite pivot {diag} at index {i}"),
+                });
+            }
+        }
+    }
+    with_fma(
+        #[inline(always)]
+        || {
+            // 1. Unit-lower forward substitution: L y = P b
+            let mut base = 0_usize;
+            while base + 4 <= n {
+                let cols: [&[f64]; 4] = core::array::from_fn(|k| &data[(base + k) * ld..][..n]);
+                let mut coeff = [0.0_f64; 4];
+                for k in 0..4 {
+                    let j = base + k;
+                    let mut v = out[j];
+                    for p in 0..k {
+                        let c = coeff[p];
+                        if c != 0.0 {
+                            v = c.mul_add(cols[p][j], v);
+                        }
+                    }
+                    out[j] = v;
+                    coeff[k] = -v;
+                }
+                let tail_start = base + 4;
+                let out_tail = &mut out[tail_start..n];
+                let [c0, c1, c2, c3] = cols.map(|col| &col[tail_start..]);
+                if coeff.iter().all(|&c| c != 0.0) {
+                    let [k0, k1, k2, k3] = coeff;
+                    let (out_b, out_r) = out_tail.as_chunks_mut::<8>();
+                    let (c0_b, c0_r) = c0.as_chunks::<8>();
+                    let (c1_b, c1_r) = c1.as_chunks::<8>();
+                    let (c2_b, c2_r) = c2.as_chunks::<8>();
+                    let (c3_b, c3_r) = c3.as_chunks::<8>();
+                    for ((((y, b0), b1), b2), b3) in
+                        out_b.iter_mut().zip(c0_b).zip(c1_b).zip(c2_b).zip(c3_b)
+                    {
+                        let mut acc = *y;
+                        for lane in 0..8 {
+                            acc[lane] = k0.mul_add(b0[lane], acc[lane]);
+                        }
+                        for lane in 0..8 {
+                            acc[lane] = k1.mul_add(b1[lane], acc[lane]);
+                        }
+                        for lane in 0..8 {
+                            acc[lane] = k2.mul_add(b2[lane], acc[lane]);
+                        }
+                        for lane in 0..8 {
+                            acc[lane] = k3.mul_add(b3[lane], acc[lane]);
+                        }
+                        *y = acc;
+                    }
+                    for ((((y, &v0), &v1), &v2), &v3) in
+                        out_r.iter_mut().zip(c0_r).zip(c1_r).zip(c2_r).zip(c3_r)
+                    {
+                        let v = k0.mul_add(v0, *y);
+                        let v = k1.mul_add(v1, v);
+                        let v = k2.mul_add(v2, v);
+                        *y = k3.mul_add(v3, v);
+                    }
+                } else {
+                    for (cp, col) in coeff.into_iter().zip([c0, c1, c2, c3]) {
+                        if cp != 0.0 {
+                            for (y_val, &lv) in out_tail.iter_mut().zip(col) {
+                                *y_val = cp.mul_add(lv, *y_val);
+                            }
+                        }
+                    }
+                }
+                base = tail_start;
+            }
+            for j in base..n {
+                let col = &data[j * ld..][..n];
+                let x = -out[j];
+                if x != 0.0 {
+                    for r in (j + 1)..n {
+                        out[r] = x.mul_add(col[r], out[r]);
+                    }
+                }
+            }
+
+            // 2. Upper backward substitution: U x = y
+            let mut block_end = n;
+            while block_end >= 4 {
+                let block_start = block_end - 4;
+                let cols: [&[f64]; 4] =
+                    core::array::from_fn(|k| &data[(block_end - 1 - k) * ld..][..block_end]);
+                let mut coeff = [0.0_f64; 4];
+                for k in 0..4 {
+                    let j = block_end - 1 - k;
+                    let mut v = out[j];
+                    for p in 0..k {
+                        let c = coeff[p];
+                        if c != 0.0 {
+                            v = c.mul_add(cols[p][j], v);
+                        }
+                    }
+                    v /= cols[k][j];
+                    out[j] = v;
+                    coeff[k] = -v;
+                }
+                let out_head = &mut out[..block_start];
+                let [c0, c1, c2, c3] = cols.map(|col| &col[..block_start]);
+                if coeff.iter().all(|&c| c != 0.0) {
+                    let [k0, k1, k2, k3] = coeff;
+                    let (out_b, out_r) = out_head.as_chunks_mut::<8>();
+                    let (c0_b, c0_r) = c0.as_chunks::<8>();
+                    let (c1_b, c1_r) = c1.as_chunks::<8>();
+                    let (c2_b, c2_r) = c2.as_chunks::<8>();
+                    let (c3_b, c3_r) = c3.as_chunks::<8>();
+                    for ((((y, b0), b1), b2), b3) in
+                        out_b.iter_mut().zip(c0_b).zip(c1_b).zip(c2_b).zip(c3_b)
+                    {
+                        let mut acc = *y;
+                        for lane in 0..8 {
+                            acc[lane] = k0.mul_add(b0[lane], acc[lane]);
+                        }
+                        for lane in 0..8 {
+                            acc[lane] = k1.mul_add(b1[lane], acc[lane]);
+                        }
+                        for lane in 0..8 {
+                            acc[lane] = k2.mul_add(b2[lane], acc[lane]);
+                        }
+                        for lane in 0..8 {
+                            acc[lane] = k3.mul_add(b3[lane], acc[lane]);
+                        }
+                        *y = acc;
+                    }
+                    for ((((y, &v0), &v1), &v2), &v3) in
+                        out_r.iter_mut().zip(c0_r).zip(c1_r).zip(c2_r).zip(c3_r)
+                    {
+                        let v = k0.mul_add(v0, *y);
+                        let v = k1.mul_add(v1, v);
+                        let v = k2.mul_add(v2, v);
+                        *y = k3.mul_add(v3, v);
+                    }
+                } else {
+                    for (cp, col) in coeff.into_iter().zip([c0, c1, c2, c3]) {
+                        if cp != 0.0 {
+                            for (y_val, &uv) in out_head.iter_mut().zip(col) {
+                                *y_val = cp.mul_add(uv, *y_val);
+                            }
+                        }
+                    }
+                }
+                block_end = block_start;
+            }
+            for j in (0..block_end).rev() {
+                let col = &data[j * ld..][..j + 1];
+                out[j] /= col[j];
+                let x = -out[j];
+                if x != 0.0 {
+                    for r in 0..j {
+                        out[r] = x.mul_add(col[r], out[r]);
+                    }
+                }
+            }
+        },
+    );
     Ok(())
 }

@@ -95,7 +95,7 @@ pub(super) fn predict(src: &[f64], order: &mut [usize], par: Par) -> Option<f64>
         );
     };
     let workers = par.partition_budget().min(32);
-    if n < 4 * LU_NB || workers == 1 {
+    if n < super::update::PARALLEL_STAGE_MIN || workers == 1 {
         scan(src, order);
     } else {
         let width = n.div_ceil(2 * workers);

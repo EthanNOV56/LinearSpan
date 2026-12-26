@@ -1081,6 +1081,7 @@ fn main() {
     check_parallel_determinism();
     check_wave2_tsqr_merge_and_colpiv_q_zero_alloc();
     check_wave3b_values_only_zero_alloc();
+    check_lu_fringe_and_wide_panel_zero_alloc();
 }
 
 #[cfg(test)]
@@ -1889,6 +1890,96 @@ fn check_wave3b_values_only_zero_alloc() {
                     b.to_bits(),
                     "ThinSvd values-only 1T vs 4T bit mismatch at {m}x{n}[{idx}]"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn check_lu_fringe_and_wide_panel_zero_alloc() {
+    for n in [255_usize, 257, 773] {
+        let src = Mat::from_fn(n, n, |i, j| {
+            let target_r = (j * 7 + 17) % n;
+            let base = (((i * 23 + j * 13 + 3) % 97) as f64 - 48.0) / 1_024.0;
+            if i == target_r { base + 5.5 } else { base }
+        });
+        let rhs = Col::from_fn(n, |i| (((i * 17 + 3) % 31) as f64 - 15.0) / 16.0);
+        let lu_owned = Lu::factor_with_par(src.as_ref(), Par::Seq).unwrap();
+
+        let mut work = Mat::zeros(n, n);
+        let mut perm = vec![0_usize; n];
+        let mut out_seq = Col::zeros(n);
+        let mut out_owned = Col::zeros(n);
+        let mut ws = Workspace::new();
+
+        // Warm up sequential in-place factor + solve.
+        work.as_mut().copy_from(src.as_ref()).unwrap();
+        let sign_seq = Lu::factor_in_place(work.as_mut(), &mut perm, Par::Seq, &mut ws).unwrap();
+        Lu::solve_with_factor_into(work.as_ref(), &perm, rhs.as_ref(), out_seq.as_mut()).unwrap();
+        lu_owned
+            .solve_into(rhs.as_ref(), out_owned.as_mut())
+            .unwrap();
+        let cap_seq = ws.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..3 {
+            ws.reset();
+            work.as_mut().copy_from(src.as_ref()).unwrap();
+            let sign = Lu::factor_in_place(work.as_mut(), &mut perm, Par::Seq, &mut ws).unwrap();
+            assert_eq!(sign.to_bits(), sign_seq.to_bits());
+            Lu::solve_with_factor_into(work.as_ref(), &perm, rhs.as_ref(), out_seq.as_mut())
+                .unwrap();
+            lu_owned
+                .solve_into(rhs.as_ref(), out_owned.as_mut())
+                .unwrap();
+        }
+        assert_eq!(snapshot(), before, "Lu sequential hot loop n={n} allocated");
+        assert_eq!(ws.capacity_bytes(), cap_seq);
+        for i in 0..n {
+            assert_eq!(out_seq[i].to_bits(), out_owned[i].to_bits());
+        }
+
+        #[cfg(feature = "rayon")]
+        {
+            let mut work_par = Mat::zeros(n, n);
+            let mut perm_par = vec![0_usize; n];
+            let mut out_par = Col::zeros(n);
+            let mut ws_par = Workspace::new();
+            Par::Threads(4)
+                .with_batch(|batch| -> linearspan_core::Result<()> {
+                    work_par.as_mut().copy_from(src.as_ref())?;
+                    Lu::factor_in_place(work_par.as_mut(), &mut perm_par, batch, &mut ws_par)?;
+                    let cap_par = ws_par.capacity_bytes();
+                    let before_par = snapshot();
+                    for _ in 0..2 {
+                        ws_par.reset();
+                        work_par.as_mut().copy_from(src.as_ref())?;
+                        let sign = Lu::factor_in_place(
+                            work_par.as_mut(),
+                            &mut perm_par,
+                            batch,
+                            &mut ws_par,
+                        )?;
+                        assert_eq!(sign.to_bits(), sign_seq.to_bits());
+                        Lu::solve_with_factor_into(
+                            work_par.as_ref(),
+                            &perm_par,
+                            rhs.as_ref(),
+                            out_par.as_mut(),
+                        )?;
+                    }
+                    let after_par = snapshot();
+                    assert_eq!(
+                        after_par, before_par,
+                        "Lu 4T batch hot loop n={n} allocated"
+                    );
+                    assert_eq!(ws_par.capacity_bytes(), cap_par);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(perm_par, perm);
+            for i in 0..n {
+                assert_eq!(out_par[i].to_bits(), out_seq[i].to_bits());
             }
         }
     }

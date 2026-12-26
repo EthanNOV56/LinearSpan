@@ -440,3 +440,305 @@ fn late_group_replays_a_disputed_dominant_order() {
     assert!(matches!(expected, Error::SingularMatrix { .. }));
     assert_eq!(err, expected);
 }
+
+#[test]
+#[cfg(not(miri))]
+fn outer_wide_panel_and_fringe_determinism_across_thread_counts() {
+    use linearspan_core::Col;
+
+    for dominant in [true, false] {
+        for n in [255_usize, 256, 257, 768, 773] {
+            let mut s = 0x51a7_3c91_9abc_def0_u64 ^ ((n as u64) * 4099) ^ u64::from(dominant);
+            let mut next = || -> f64 {
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                2.0 * ((z >> 11) as f64 / ((1_u64 << 53) as f64)) - 1.0
+            };
+            let mut base = Mat::from_fn(n, n, |_, _| next());
+            let a = if dominant {
+                for j in 0..n {
+                    for i in 0..n {
+                        base[(i, j)] /= (2 * n) as f64;
+                    }
+                    base[(j, j)] += 1.0;
+                }
+                Mat::from_fn(n, n, |i, j| base[((i * 73 + 19) % n, j)])
+            } else {
+                let shift = (n as f64).sqrt() + 2.0;
+                for i in 0..n {
+                    base[(i, i)] += shift;
+                }
+                base
+            };
+            let b = Col::from_fn(n, |_| next());
+
+            let lu_seq = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+            let x_seq = lu_seq.solve(b.as_ref()).unwrap();
+
+            // Verify factor_in_place matches factor_with_par bit-for-bit on Par::Seq.
+            let mut inpl_seq = a.clone();
+            let mut perm_seq = vec![0_usize; n];
+            let mut ws_seq = Workspace::new();
+            let sign_inpl =
+                Lu::factor_in_place(inpl_seq.as_mut(), &mut perm_seq, Par::Seq, &mut ws_seq)
+                    .unwrap();
+            assert_eq!(perm_seq, lu_seq.row_permutation());
+            assert_eq!(sign_inpl.to_bits(), lu_seq.parity_sign().to_bits());
+            for (&lhs, &rhs) in inpl_seq
+                .as_ref()
+                .as_storage_slice()
+                .iter()
+                .zip(lu_seq.factors().as_storage_slice())
+            {
+                assert_eq!(lhs.to_bits(), rhs.to_bits());
+            }
+
+            // Check relative residual ||Ax - b||_inf / (||A||_inf ||x||_inf + ||b||_inf).
+            let mut max_res = 0.0_f64;
+            let mut max_b = 0.0_f64;
+            let mut max_x = 0.0_f64;
+            for i in 0..n {
+                max_b = max_b.max(b[i].abs());
+                max_x = max_x.max(x_seq[i].abs());
+                let mut ax = 0.0_f64;
+                for j in 0..n {
+                    ax = a[(i, j)].mul_add(x_seq[j], ax);
+                }
+                max_res = max_res.max((ax - b[i]).abs());
+            }
+            let scale = (n as f64) * max_x + max_b;
+            assert!(
+                max_res <= 1e-12 * scale,
+                "residual too large for dominant={dominant} n={n}: {max_res} / {scale}"
+            );
+
+            // Verify 0-ULP bitwise parity across 1T == 2T == 4T == 8T for both owned and in-place.
+            for threads in [2_usize, 4, 8] {
+                let par = Par::Threads(threads);
+                let lu_par = Lu::factor_with_par(a.as_ref(), par).unwrap();
+                assert_eq!(lu_par.row_permutation(), lu_seq.row_permutation());
+                assert_eq!(
+                    lu_par.parity_sign().to_bits(),
+                    lu_seq.parity_sign().to_bits()
+                );
+                for (&lhs, &rhs) in lu_par
+                    .factors()
+                    .as_storage_slice()
+                    .iter()
+                    .zip(lu_seq.factors().as_storage_slice())
+                {
+                    assert_eq!(lhs.to_bits(), rhs.to_bits());
+                }
+                let x_par = lu_par.solve(b.as_ref()).unwrap();
+                for (&lhs, &rhs) in x_par.as_slice().iter().zip(x_seq.as_slice()) {
+                    assert_eq!(lhs.to_bits(), rhs.to_bits());
+                }
+
+                let mut inpl = a.clone();
+                let mut perm = vec![0_usize; n];
+                let mut ws = Workspace::new();
+                let sign = Lu::factor_in_place(inpl.as_mut(), &mut perm, par, &mut ws).unwrap();
+                assert_eq!(perm, lu_seq.row_permutation());
+                assert_eq!(sign.to_bits(), lu_seq.parity_sign().to_bits());
+                for (&lhs, &rhs) in inpl
+                    .as_ref()
+                    .as_storage_slice()
+                    .iter()
+                    .zip(lu_seq.factors().as_storage_slice())
+                {
+                    assert_eq!(lhs.to_bits(), rhs.to_bits());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn solve_lu_col_major_matches_trsv_and_preserves_signed_zero() {
+    use linearspan_blas::{trsv_unit_lower_in_place, trsv_upper_in_place};
+    use linearspan_core::Col;
+
+    for n in [1_usize, 2, 3, 4, 5, 7, 13, 48, 49] {
+        let a = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                3.5 + (i % 5) as f64 * 0.25
+            } else {
+                (((i * 19 + j * 11 + 3) % 29) as f64 - 14.0) / 128.0
+            }
+        });
+        let lu = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+        let b = Col::from_fn(n, |i| {
+            if i % 4 == 0 {
+                -0.0
+            } else if i % 4 == 1 {
+                0.0
+            } else {
+                ((i * 7 + 1) % 13) as f64 - 6.0
+            }
+        });
+
+        let mut x_fast = Col::zeros(n);
+        lu.solve_into(b.as_ref(), x_fast.as_mut()).unwrap();
+
+        let mut x_with_factor = Col::zeros(n);
+        Lu::solve_with_factor_into(
+            lu.factors(),
+            lu.row_permutation(),
+            b.as_ref(),
+            x_with_factor.as_mut(),
+        )
+        .unwrap();
+
+        let mut x_ref = vec![0.0_f64; n];
+        for (slot, &src_row) in x_ref.iter_mut().zip(lu.row_permutation()) {
+            *slot = b[src_row];
+        }
+        trsv_unit_lower_in_place(lu.factors(), &mut x_ref).unwrap();
+        trsv_upper_in_place(lu.factors(), &mut x_ref).unwrap();
+
+        for i in 0..n {
+            assert_eq!(x_fast[i].to_bits(), x_ref[i].to_bits());
+            assert_eq!(x_with_factor[i].to_bits(), x_ref[i].to_bits());
+        }
+    }
+
+    // Singular diagonal in solve_with_factor_into must fail closed with SingularMatrix.
+    let mut bad_lu = Mat::<f64>::identity(5, 5);
+    bad_lu[(2, 2)] = 0.0;
+    let perm = [0, 1, 2, 3, 4];
+    let rhs = Col::from_fn(5, |i| (i + 1) as f64);
+    let mut out = Col::zeros(5);
+    assert!(matches!(
+        Lu::solve_with_factor_into(bad_lu.as_ref(), &perm, rhs.as_ref(), out.as_mut()),
+        Err(Error::SingularMatrix { .. })
+    ));
+}
+
+#[test]
+fn extreme_scale_pivots_use_exact_division_without_underflow_or_overflow() {
+    use linearspan_core::Col;
+
+    for scale in [2.0_f64.powi(-1000), 2.0_f64.powi(1000)] {
+        let n = 6;
+        let a = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                scale
+            } else if i > j {
+                0.25 * scale
+            } else {
+                0.125 * scale
+            }
+        });
+        let lu = Lu::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+        let b = Col::from_fn(n, |i| {
+            let mut sum = 0.0_f64;
+            for j in 0..n {
+                sum += a[(i, j)];
+            }
+            sum
+        });
+        let x = lu.solve(b.as_ref()).unwrap();
+        for i in 0..n {
+            assert!(
+                (x[i] - 1.0).abs() <= 1e-13,
+                "extreme scale={scale:e} mismatch at {i}: {}",
+                x[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn pooled_lu_mat_recycling_preserves_parity_clone_errors_and_thread_drop() {
+    use linearspan_core::Col;
+
+    // Exercise both `< PARALLEL_STAGE_MIN` (64) and `>= PARALLEL_STAGE_MIN` (384) on cold +
+    // recycled TLS buffers across dominant, general, and transposed (non-contiguous) inputs.
+    for n in [64_usize, 384] {
+        let dom = Mat::from_fn(n, n, |i, j| {
+            let p = (j * 7 + 13) % n;
+            if i == p {
+                (n as f64) * 2.0 + (j % 11) as f64
+            } else {
+                (((i * 17 + j * 13 + 5) % 29) as f64 - 14.0) / 32.0
+            }
+        });
+        let gen_m = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                (n as f64).sqrt() + 2.0
+            } else {
+                (((i * 23 + j * 7 + 11) % 31) as f64 - 15.0) / 16.0
+            }
+        });
+        let b = Col::from_fn(n, |i| ((i * 5 + 3) % 17) as f64 - 8.0);
+
+        // Cold factor + drop primes TLS cache; second call reuses recycled Mat<f64>.
+        let cold_dom = Lu::factor_with_par(dom.as_ref(), Par::Seq).unwrap();
+        let ref_dom_bits: Vec<u64> = cold_dom
+            .factors()
+            .as_storage_slice()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let ref_dom_perm = cold_dom.row_permutation().to_vec();
+        let cloned_dom = cold_dom.clone();
+        drop(cold_dom);
+
+        // Recycled path on 1T and 4T must be 0-ULP identical to cold path.
+        for par in [Par::Seq, Par::Threads(4)] {
+            let warm_dom = Lu::factor_with_par(dom.as_ref(), par).unwrap();
+            assert_eq!(warm_dom.row_permutation(), ref_dom_perm.as_slice());
+            for (&got, &want) in warm_dom
+                .factors()
+                .as_storage_slice()
+                .iter()
+                .zip(&ref_dom_bits)
+            {
+                assert_eq!(got.to_bits(), want);
+            }
+            drop(warm_dom);
+        }
+
+        // Cloned instance remains completely independent after recycling & overwriting cache.
+        let x_clone = cloned_dom.solve(b.as_ref()).unwrap();
+        let warm_gen = Lu::factor_with_par(gen_m.as_ref(), Par::Threads(4)).unwrap();
+        let cold_gen_seq = Lu::factor_with_par(gen_m.as_ref(), Par::Seq).unwrap();
+        assert_eq!(warm_gen.row_permutation(), cold_gen_seq.row_permutation());
+        for (&lhs, &rhs) in warm_gen
+            .factors()
+            .as_storage_slice()
+            .iter()
+            .zip(cold_gen_seq.factors().as_storage_slice())
+        {
+            assert_eq!(lhs.to_bits(), rhs.to_bits());
+        }
+        let x_clone_after = cloned_dom.solve(b.as_ref()).unwrap();
+        for i in 0..n {
+            assert_eq!(x_clone[i].to_bits(), x_clone_after[i].to_bits());
+        }
+
+        // Non-contiguous (transposed) input on recycled buffer.
+        drop(warm_gen);
+        let warm_t = Lu::factor_with_par(gen_m.as_ref().transpose(), Par::Seq).unwrap();
+        let x_t = warm_t.solve(b.as_ref()).unwrap();
+        assert!(x_t.as_slice().iter().all(|v| v.is_finite()));
+
+        // Non-finite general input on recycled buffer preserves exact first-bad-entry index.
+        drop(warm_t);
+        let mut bad = gen_m.clone();
+        bad[(3, 5)] = f64::NAN;
+        let err = Lu::factor_with_par(bad.as_ref(), Par::Threads(4)).unwrap_err();
+        assert!(matches!(err, Error::NonFiniteInput { index, .. } if index == 5 * n + 3));
+
+        // Cross-thread send + drop on a fresh worker thread (exercises TLS teardown safely).
+        let handle = std::thread::spawn(move || {
+            let x_moved = cloned_dom.solve(b.as_ref()).unwrap();
+            assert_eq!(x_moved.len(), n);
+            drop(cloned_dom);
+        });
+        handle.join().unwrap();
+    }
+}
