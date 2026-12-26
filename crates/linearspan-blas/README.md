@@ -30,16 +30,44 @@ fn main() -> Result<()> {
 
 Matrix kernels use `f64`. For `f32` vectors use `dot_f32` or
 `widen_f32_to_f64`. The default `simd` feature enables runtime dispatch
-on supported processors. Disable default features for scalar kernels.
+for `x86_64` AVX2+FMA and `aarch64` NEON kernels with a pure-safe scalar
+fallback. Disable default features for scalar kernels only.
 To enable parallel execution across supported BLAS-3 kernels (such as
-GEMM, SYRK, and weighted Gram), add `features = ["rayon"]` to the
+GEMM, GEMMT, SYRK, and weighted Gram), add `features = ["rayon"]` to the
 `linearspan-blas` dependency.
 
 In-place accumulation kernels (`gemv_into`, `gemv_t_into`, `symv_into`,
-`gemm_into`, `syrk_into`) place `(beta, dst, alpha, ...)` first, matching
-the `dst = beta * dst + alpha * op(...)` form. Rank-1 outer updates
+`gemm_into`, `gemmt_lower_into`, `gemmt_upper_into`, `syrk_into`) place
+`(beta, dst, alpha, ...)` first, matching the `dst = beta * dst + alpha * op(...)`
+form. Recursive Level-3 triangular kernels (`trsm_*_in_place` and `trmm_*`)
+exploit blocked GEMM updates on larger panels. Rank-1 outer updates
 (`ger_into(alpha, x, y, a)`) and BLAS-1 helpers (`axpy`, `widen_f32_to_f64`,
 `transpose_tile_col_to_row`) place the destination last.
+
+## Triangular-output products (`gemmt`)
+
+When only one triangle of a square product `C = beta * C + alpha * A * B` is
+needed, `gemmt_lower_into` and `gemmt_upper_into` skip the opposite strict
+triangle completely (~50% fewer FLOPs than full `gemm`) without reading its
+entries.
+
+```rust
+use linearspan_blas::gemmt_lower_into;
+use linearspan_core::{Mat, MatRef, Par, Result, Workspace};
+
+fn main() -> Result<()> {
+    let a = MatRef::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0], 2, 2)?;
+    let mut c = Mat::try_zeros(2, 2)?;
+    c[(0, 1)] = f64::NAN; // Unread strict upper entry is preserved untouched.
+    let mut ws = Workspace::new();
+    gemmt_lower_into(0.0, c.as_mut(), 1.0, a, a.transpose(), Par::Seq, &mut ws)?;
+    assert_eq!(c[(0, 0)], 5.0);
+    assert_eq!(c[(1, 0)], 11.0);
+    assert_eq!(c[(1, 1)], 25.0);
+    assert!(c[(0, 1)].is_nan());
+    Ok(())
+}
+```
 
 ## Repeat products in one batch
 

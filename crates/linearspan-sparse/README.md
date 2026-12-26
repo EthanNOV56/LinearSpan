@@ -56,6 +56,40 @@ The same `Workspace` can also serve dense solvers and
 growth on the first call. For PCG, a solution rounded back to subnormal
 values must still meet the requested relative residual tolerance.
 
+## Three-phase refactorization and multi-RHS solves
+
+`SparseCholesky` automatically selects between a relaxed supernodal path for
+wider elimination fronts and a Gershgorin-certified simplicial path for sparse
+fronts. When solving a sequence of SPD matrices sharing the same sparsity
+pattern, analyze the pattern once with `SymbolicSparseCholesky::analyze`,
+update numerical values in place with `refactor_into`, and solve multiple
+right-hand sides together with `solve_mat_into` using a shared `Workspace`.
+
+```rust
+use linearspan_core::{Mat, MatRef, Result, Workspace};
+use linearspan_sparse::{CscMat, SparseCholesky, SymbolicSparseCholesky};
+
+fn main() -> Result<()> {
+    let a1 = CscMat::from_triplets(2, 2, &[(0, 0, 4.0), (1, 0, -1.0), (1, 1, 3.0)])?;
+    let a2 = CscMat::from_triplets(2, 2, &[(0, 0, 5.0), (1, 0, -1.0), (1, 1, 4.0)])?;
+
+    let sym = SymbolicSparseCholesky::analyze(a1.as_view())?;
+    let mut ws = Workspace::new();
+    let mut factor = SparseCholesky::factor_with_symbolic(&sym, a1.as_view(), &mut ws)?;
+
+    // Update numeric entries in place on the same sparsity pattern.
+    factor.refactor_into(a2.as_view(), &mut ws)?;
+
+    // Solve two right-hand sides as columns of a dense matrix.
+    let rhs = MatRef::from_col_major_slice(&[4.0, 3.0, 9.0, 2.0], 2, 2)?;
+    let mut out = Mat::try_zeros(2, 2)?;
+    factor.solve_mat_into(rhs, out.as_mut(), &mut ws)?;
+    assert!((out[(0, 0)] - 1.0).abs() < 1e-12 && (out[(1, 0)] - 1.0).abs() < 1e-12);
+    assert!((out[(0, 1)] - 2.0).abs() < 1e-12 && (out[(1, 1)] - 1.0).abs() < 1e-12);
+    Ok(())
+}
+```
+
 ## Borrow sparse data
 
 `CscView::new` requires a zero-based column pointer array and strictly

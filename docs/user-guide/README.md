@@ -1,6 +1,6 @@
 # User guide
 
-[Documentation](../README.md) · [Layouts and reuse](storage.md) · [Least squares](least-squares.md)
+[Documentation](../README.md) · [Layouts and reuse](storage.md) · [Multi-operator composition](composition.md) · [Least squares](least-squares.md)
 
 Use the `linearspan` crate with Rust 1.88 or later. Start with
 [installation and a first solve](../../README.md#solve-a-linear-system)
@@ -20,16 +20,19 @@ dense factor when several right-hand sides are available as columns.
 | A is square and nonsingular | `Lu::factor` | Use `log_abs_det` for the determinant sign and logarithmic magnitude. |
 | A is symmetric positive definite (SPD) | `Cholesky::factor` | Supply the lower triangle. A nonpositive pivot fails. |
 | A is square with widely varying row or column scales | `EquilibratedLu` or `EquilibratedCholesky` | Choose by the same matrix assumptions. Solve with the original right-hand side. |
-| You want a least-squares fit and independent columns | `ColPivQr::factor_equilibrated` | Inspect `rank` and `independent_columns`. Dependent coefficients are zero. |
+| A is diagonal-plus-low-rank SPD (`D + α BᵀB` or `D + U M Uᵀ`) | `LowRankWoodbury::factor_low_rank_plus_diag` or `factor_general` | Factors in `O(N r² + r³)` without forming `N × N`; exposes `log_det()` and `solve_mat_into`. |
+| You need a weighted orthogonal complement projection onto `(E + span(X))⊥_W` | `WeightedOrthogonalProjector::build` with `IndicatorSubspace` | Projects vectors (`project_in_place`) or matrices (`project_mat_into`) without materializing `[E, X]`. |
+| You want a least-squares solution and independent columns | `ColPivQr::factor_equilibrated` | Inspect `rank` and `independent_columns`. Dependent coefficients are zero. |
 | The minimum-norm solution matters | `ThinSvd::factor_thin`, then `solve_ls` | Set the relative cutoff once for rank and solve. See [dependent columns](least-squares.md). |
-| A is sparse and SPD | `SparseCholesky` or `CscMat::solve_spd_cg_into` | Choose [lower or full CSC](storage.md#sparse-inputs) before building the matrix. |
+| You need only eigenvalues or singular values | `SymEig::eigenvalues_only*` or `ThinSvd::singular_values_only*` | Skips basis accumulation when eigenvectors or singular vectors are unneeded. |
+| A is sparse and SPD | `SparseCholesky` or `CscMat::solve_spd_cg_into` | Choose [lower or full CSC](storage.md#sparse-inputs). Reuse symbolic analysis with `SymbolicSparseCholesky`, `refactor_into`, and `solve_mat_into`. |
 | A is SPD with a narrow band | `BandedCholesky::factor` | Supply the main diagonal followed by lower bands. Keep the factor for more solves. |
 
 For eigenvalues of a real symmetric matrix use `SymEig`. For `Av = λBv`
-with symmetric A and SPD B use `GenSymEig`. Fill **both triangles** of
-each input. These solvers average each off-diagonal pair. For example,
-the lower triangle of `[[4, 0], [2, 3]]` gives Cholesky an off-diagonal
-value of 2. The symmetric eigensolvers see (2 + 0) / 2 = 1.
+with symmetric A and SPD B use `GenSymEig` (blocked triangular reductions).
+Fill **both triangles** of each input. These solvers average each off-diagonal
+pair. For example, the lower triangle of `[[4, 0], [2, 3]]` gives Cholesky an
+off-diagonal value of 2. The symmetric eigensolvers see (2 + 0) / 2 = 1.
 
 For a general real square matrix,
 `real_eigenvalues` returns complex roots. The columns of `RealSchur::z`

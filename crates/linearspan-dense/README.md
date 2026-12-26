@@ -148,7 +148,75 @@ polynomial design, rounding the powers can already change the optimal
 coefficients. For an unchanged factor and many right-hand sides, use
 `ThinSvd::solve_ls_mat_into` to skip the extra passes over the design.
 
-For spectral analysis use `ThinSvd`, `SymEig`, `GenSymEig` or `RealSchur`.
+## Low-rank Woodbury solves and weighted orthogonal projection
+
+For structured `N × N` SPD systems `D + α BᵀB` (`factor_low_rank_plus_diag`)
+or `D + U M Uᵀ` (`factor_general`) with `r ≪ N`, `LowRankWoodbury` factors in
+`O(N r² + r³)` time without allocating an `N × N` dense matrix and computes
+exact `log_det()`. For weighted orthogonal complement projections onto
+`(E + span(X))⊥_W`, `WeightedOrthogonalProjector` combines a compact
+`IndicatorSubspace` (`None`, `Constant`, or `Partition`) with a `W`-orthonormal
+basis for `(I - P_E) X` without materializing `[E, X]`.
+
+```rust
+use linearspan_core::{MatRef, Result, Workspace};
+use linearspan_dense::{IndicatorSubspace, LowRankWoodbury, WeightedOrthogonalProjector};
+
+fn main() -> Result<()> {
+    // Solve (diag(2, 2, 2) + b^T b) x = y where b = [1, 1, 1].
+    let b = MatRef::from_row_major_slice(&[1.0, 1.0, 1.0], 1, 3)?;
+    let w = LowRankWoodbury::factor_low_rank_plus_diag(1.0, b, &[2.0, 2.0, 2.0])?;
+    let mut rhs = [5.0, 5.0, 5.0];
+    let mut ws = Workspace::new();
+    w.solve_in_place(&mut rhs, &mut ws)?;
+    for &v in &rhs {
+        assert!((v - 1.0).abs() < 1e-13);
+    }
+    assert!((w.log_det() - 20.0_f64.ln()).abs() < 1e-13);
+
+    // Project onto the orthogonal complement of a two-block indicator partition.
+    let empty_cols = MatRef::from_col_major_slice(&[], 4, 0)?;
+    let proj = WeightedOrthogonalProjector::build(
+        4,
+        IndicatorSubspace::Partition {
+            block_ids: &[0, 0, 1, 1],
+            num_blocks: 2,
+        },
+        None,
+        empty_cols,
+        None,
+    )?;
+    let mut y = [1.0, 3.0, 10.0, 14.0];
+    proj.project_in_place(&mut y, &mut ws)?;
+    assert!((y[0] + 1.0).abs() < 1e-14 && (y[1] - 1.0).abs() < 1e-14);
+    assert!((y[2] + 2.0).abs() < 1e-14 && (y[3] - 2.0).abs() < 1e-14);
+    Ok(())
+}
+```
+
+## Values-only spectra and generalized eigenproblems
+
+When eigenvectors or singular vectors are not needed, use the values-only
+entry points `SymEig::eigenvalues_only` / `eigenvalues_only_into` and
+`ThinSvd::singular_values_only` / `singular_values_only_into` to skip basis
+accumulation. For `Av = λBv` with symmetric `A` and SPD `B`, `GenSymEig` uses
+blocked triangular reductions.
+
+```rust
+use linearspan_core::{MatRef, Result};
+use linearspan_dense::{SymEig, ThinSvd};
+
+fn main() -> Result<()> {
+    let a = MatRef::from_row_major_slice(&[3.0, 1.0, 1.0, 3.0], 2, 2)?;
+    let evals = SymEig::eigenvalues_only(a)?;
+    let svals = ThinSvd::singular_values_only(a)?;
+    assert!((evals[0] - 2.0).abs() < 1e-13 && (evals[1] - 4.0).abs() < 1e-13);
+    assert!((svals[0] - 4.0).abs() < 1e-13 && (svals[1] - 2.0).abs() < 1e-13);
+    Ok(())
+}
+```
+
+For full decompositions use `ThinSvd`, `SymEig`, `GenSymEig` or `RealSchur`.
 The `matrix_eq` module includes discrete Lyapunov and Sylvester solvers.
 The default `simd` and optional `rayon` features forward to BLAS.
 

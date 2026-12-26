@@ -27,7 +27,42 @@ fn main() -> Result<()> {
 
 Use `Mat::from_row_major_vec` or `Mat::from_col_major_vec` to adopt an existing
 allocation. The corresponding `Mat` slice constructors copy the data.
-`Workspace` supplies reusable scratch storage for BLAS and solver calls.
+
+## Reusable `Workspace` scratch
+
+`Workspace` supplies 64-byte-aligned bump scratch storage for BLAS and solver
+calls. A single `Workspace` can be shared across sequential operations—its
+high-water mark grows once during warm-up and subsequent fixed-shape iterations
+perform zero heap allocations. `WorkspaceScalar` supports `u8`, `u16`, `u32`,
+`u64`, `i32`, `i64`, `usize`, `f32`, and `f64` slices from the same arena.
+
+```rust
+use linearspan_core::{Result, Workspace};
+
+fn main() -> Result<()> {
+    let mut ws = Workspace::with_capacity_bytes(1024)?;
+    {
+        let frame = ws.scope();
+        let (flags, frame) = frame.try_alloc_zeroed::<u8>(8)?;
+        let (idx, frame) = frame.try_alloc_zeroed::<u32>(4)?;
+        let (vals, _frame) = frame.try_alloc_zeroed::<f64>(4)?;
+        flags[0] = 1;
+        idx[0] = 7;
+        vals[0] = 3.5;
+        assert_eq!((flags[0], idx[0], vals[0]), (1, 7, 3.5));
+    }
+    // Dropping the scope reclaims the bump pointer for the next operation.
+    let (next, _) = ws.scope().try_alloc_zeroed::<i64>(4)?;
+    assert_eq!(next, &[0, 0, 0, 0]);
+    Ok(())
+}
+```
+
+Convenience owned entry points in higher crates share a bounded per-thread
+thread-local `Workspace` pool (capped at 16 MiB per thread) to avoid repeated
+heap churn without unbounded scratch retention. Prefer explicit `*_into` /
+`*_in_place` calls with a caller-owned `Workspace` inside performance-critical
+loops.
 
 `CsrStorage` borrows CSR datasets and checks the row pointers and column
 indices. Nested row slices retain the original pointer offsets and preserve

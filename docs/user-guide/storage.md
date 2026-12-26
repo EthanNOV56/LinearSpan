@@ -47,10 +47,19 @@ provided slice.
 
 ## Reuse storage
 
-`gemm_into(beta, C, alpha, A, B, …)` computes `C ← beta C + alpha AB`.
-Use `beta = 0` to overwrite C or `beta = 1` to add to it. Keep the output
-and `Workspace` across calls. Larger problems or a new thread budget can
-require more scratch space.
+`gemm_into(beta, C, alpha, A, B, …)` computes `C ← beta C + alpha AB`
+(and `gemmt_lower_into` / `gemmt_upper_into` update only the requested
+triangle of a square `C`). Use `beta = 0` to overwrite C or `beta = 1`
+to add to it. Keep the output and `Workspace` across calls. `Workspace`
+provides 64-byte-aligned scratch for all `WorkspaceScalar` types (`u8`,
+`u16`, `u32`, `u64`, `i32`, `i64`, `usize`, `f32`, and `f64`) and can be
+shared across sequential dense, BLAS, and sparse operations. Larger
+problems or a new thread budget can require more scratch space.
+
+Owned convenience entry points (`Cholesky::factor`, `Lu::factor`, etc.)
+internally draw from a bounded per-thread TLS `Workspace` pool (capped at
+16 MiB per thread). For zero-allocation hot loops and multi-operator
+pipelines, see [Multi-operator composition](composition.md).
 
 For a fixed matrix and changing right-hand sides, keep the factor too.
 The following example solves two systems with a single Cholesky factor
