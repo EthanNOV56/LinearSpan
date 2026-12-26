@@ -39,8 +39,8 @@ pub(crate) const NONE: usize = usize::MAX;
 /// Compact 32-bit sentinel index inside the quotient-graph AMD solver (`n < u32::MAX`).
 const NONE32: u32 = u32::MAX;
 
-/// Maximum retained thread-local AMD working-set capacity (`8 MiB`).
-const MAX_AMD_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum retained thread-local AMD working-set capacity (`4 MiB`).
+const MAX_AMD_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default SuiteSparse `AMD_DENSE` multiplier ($\alpha = 10.0$).
 pub(crate) const DEFAULT_AMD_DENSE_FACTOR: f64 = 10.0;
@@ -2054,5 +2054,59 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn amd_tls_scratch_fits_4_mib_for_2d_50x50_and_3d_24_cubed_and_trims_oversize() {
+        let g2d = build_grid_laplacian(50, 50);
+        let _ = amd_order_csc(g2d.as_view()).unwrap();
+        let bytes_2d = with_amd_scratch(|s| Ok(s.capacity_bytes())).unwrap();
+        assert!(
+            (1..=super::MAX_AMD_SCRATCH_BYTES).contains(&bytes_2d),
+            "2D 50x50 AmdScratch={bytes_2d} exceeded 4 MiB"
+        );
+
+        let d = 24_usize;
+        let n = d * d * d;
+        let mut triplets = Vec::with_capacity(7 * n);
+        for z in 0..d {
+            for y in 0..d {
+                for x in 0..d {
+                    let u = (z * d + y) * d + x;
+                    triplets.push((u, u, 6.5));
+                    if x + 1 < d {
+                        let v = u + 1;
+                        triplets.push((u, v, -1.0));
+                        triplets.push((v, u, -1.0));
+                    }
+                    if y + 1 < d {
+                        let v = u + d;
+                        triplets.push((u, v, -1.0));
+                        triplets.push((v, u, -1.0));
+                    }
+                    if z + 1 < d {
+                        let v = u + d * d;
+                        triplets.push((u, v, -1.0));
+                        triplets.push((v, u, -1.0));
+                    }
+                }
+            }
+        }
+        let g3d = CscMat::from_triplets(n, n, &triplets).unwrap();
+        let _ = amd_order_csc(g3d.as_view()).unwrap();
+        let bytes_3d = with_amd_scratch(|s| Ok(s.capacity_bytes())).unwrap();
+        assert!(
+            (1..=super::MAX_AMD_SCRATCH_BYTES).contains(&bytes_3d),
+            "3D 24^3 AmdScratch={bytes_3d} exceeded 4 MiB"
+        );
+
+        // Oversize scratch (> 4 MiB) is trimmed back to 0 on Drop.
+        with_amd_scratch(|s| {
+            s.iw.reserve_exact(super::MAX_AMD_SCRATCH_BYTES / 4 + 64);
+            Ok(())
+        })
+        .unwrap();
+        let after_trim = with_amd_scratch(|s| Ok(s.capacity_bytes())).unwrap();
+        assert_eq!(after_trim, 0);
     }
 }

@@ -3,9 +3,11 @@
 use core::fmt;
 
 use super::aligned_vec::{AlignedVec, CacheLine64, WorkspaceScalar, slice_blocks_as_mut};
+use super::tls::MAX_TLS_WORKSPACE_BYTES;
 use crate::error::{Error, Result};
 
 const CACHE_LINE_BYTES: usize = core::mem::size_of::<CacheLine64>();
+const MAX_TLS_BLOCKS: usize = MAX_TLS_WORKSPACE_BYTES / CACHE_LINE_BYTES;
 
 #[inline]
 fn blocks_for_bytes(bytes: usize) -> Result<usize> {
@@ -104,6 +106,10 @@ impl Workspace {
     pub fn preallocate(&mut self, bytes: usize) -> Result<()> {
         let needed_blocks = blocks_for_bytes(bytes)?;
         if needed_blocks <= self.blocks.len() {
+            return Ok(());
+        }
+        if needed_blocks <= MAX_TLS_BLOCKS && self.blocks.len() > MAX_TLS_BLOCKS / 2 {
+            self.blocks = AlignedVec::try_zeroed(MAX_TLS_BLOCKS)?;
             return Ok(());
         }
         self.blocks.try_grow_zeroed(needed_blocks)

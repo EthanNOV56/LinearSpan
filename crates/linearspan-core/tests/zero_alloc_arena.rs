@@ -12,7 +12,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use linearspan_core::arena::WorkspaceFrame;
+use linearspan_core::arena::{MAX_TLS_WORKSPACE_BYTES, WorkspaceFrame, with_tls_workspace};
 use linearspan_core::{AlignedVec, Error, Workspace};
 
 struct CountingAllocator;
@@ -416,4 +416,70 @@ fn main() {
         "mixed-integer Workspace hot loop performed unexpected deallocations"
     );
     assert_eq!(mixed_end.bytes - mixed_start.bytes, 0);
+
+    // 9. Shared thread-local `with_tls_workspace` pool performs strictly zero heap allocations,
+    //    reallocations, or deallocations across repeated hot checkouts once warmed, falls back
+    //    cleanly on re-entrant nested borrows, and releases memory back to the allocator when a
+    //    call exceeds `MAX_TLS_WORKSPACE_BYTES`.
+    let tls_warm_cap = with_tls_workspace(|tls_ws| {
+        let _ = simulated_outer_solver_step(n, 0, tls_ws).unwrap();
+        tls_ws.capacity_bytes()
+    });
+    assert!((4096..=MAX_TLS_WORKSPACE_BYTES).contains(&tls_warm_cap));
+
+    let tls_start = snapshot();
+    let mut tls_acc = 0.0_f64;
+    for iter in 1..=HOT_ITERS {
+        let step_n = if iter % 2 == 0 { n } else { n / 2 };
+        tls_acc +=
+            with_tls_workspace(|tls_ws| simulated_outer_solver_step(step_n, iter, tls_ws).unwrap());
+    }
+    let tls_end = snapshot();
+    assert!(tls_acc.is_finite());
+    assert_eq!(
+        tls_end.allocs - tls_start.allocs,
+        0,
+        "warmed with_tls_workspace hot loop performed unexpected heap allocations"
+    );
+    assert_eq!(
+        tls_end.reallocs - tls_start.reallocs,
+        0,
+        "warmed with_tls_workspace hot loop performed unexpected reallocations"
+    );
+    assert_eq!(
+        tls_end.deallocs - tls_start.deallocs,
+        0,
+        "warmed with_tls_workspace hot loop performed unexpected deallocations"
+    );
+    assert_eq!(tls_end.bytes - tls_start.bytes, 0);
+
+    // Re-entrant nested borrow leaves the outer warmed TLS arena intact at `tls_warm_cap`.
+    with_tls_workspace(|outer_ws| {
+        assert_eq!(outer_ws.capacity_bytes(), tls_warm_cap);
+        let (outer_buf, _) = outer_ws.try_alloc_zeroed::<u64>(8).unwrap();
+        outer_buf[0] = 0xCAFE_BABE;
+        let nested_val = with_tls_workspace(|inner_ws| {
+            assert_eq!(inner_ws.capacity_bytes(), 0);
+            let (inner_buf, _) = inner_ws.try_alloc_zeroed::<u64>(8).unwrap();
+            inner_buf[0] = 0x1234_5678;
+            inner_buf[0]
+        });
+        assert_eq!(nested_val, 0x1234_5678);
+        assert_eq!(outer_buf[0], 0xCAFE_BABE);
+    });
+
+    // Oversize TLS checkout (> MAX_TLS_WORKSPACE_BYTES) immediately deallocates on scope exit.
+    let before_oversize = snapshot();
+    with_tls_workspace(|tls_ws| {
+        tls_ws.preallocate(MAX_TLS_WORKSPACE_BYTES + 64).unwrap();
+        assert!(tls_ws.capacity_bytes() > MAX_TLS_WORKSPACE_BYTES);
+    });
+    let after_oversize = snapshot();
+    assert!(
+        after_oversize.deallocs > before_oversize.deallocs,
+        "oversize TLS Workspace must deallocate immediately on Drop"
+    );
+    with_tls_workspace(|tls_ws| {
+        assert_eq!(tls_ws.capacity_bytes(), 0);
+    });
 }

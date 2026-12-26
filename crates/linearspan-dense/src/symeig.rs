@@ -196,15 +196,20 @@ impl SymEigBuffer {
         Self::default()
     }
 
-    pub(super) fn trim_owned_scratch(&mut self, ws: &mut Workspace, max_bytes: usize) {
+    pub(super) fn trim_owned_scratch(&mut self, max_bytes: usize) {
         self.output = SymEig {
             eigenvalues: Vec::new(),
             eigenvectors: Mat::default(),
         };
-        let wb = self.work.nrows().saturating_mul(self.work.ncols()) * size_of::<f64>();
-        if wb.saturating_add(ws.capacity_bytes()) > max_bytes {
+        let f64_elems = self.work.as_ref().as_storage_slice().len()
+            + self.off_diag.capacity()
+            + self.taus.capacity();
+        if f64_elems
+            .saturating_mul(size_of::<f64>())
+            .saturating_add(self.sbr.retained_bytes())
+            > max_bytes
+        {
             *self = Self::new();
-            *ws = Workspace::new();
         }
     }
 }
@@ -509,7 +514,7 @@ impl SymEig {
         let mut out = Vec::new();
         crate::reuse::resize(&mut out, n, 0.0)?;
         let resolved = resolve_symeig_par(n, par);
-        with_owned_symeig_scratch(|_, ws| {
+        linearspan_core::arena::with_tls_workspace(|ws| {
             if resolved.partition_budget() > 1 && n >= SYMEIG_DC_THRESHOLD {
                 resolved.with_batch(|batch| {
                     Self::eigenvalues_only_into_with_par(a, &mut out, batch, ws)
@@ -2823,5 +2828,46 @@ mod tests {
             SymEig::eigenvalues_only(neg_ovf.as_ref()),
             Err(Error::NumericalInstability { .. })
         ));
+    }
+
+    #[test]
+    fn symeig_tls_budgets_stay_within_16_mib_for_512_and_1024_and_trim_oversize() {
+        let cap = linearspan_core::arena::MAX_TLS_WORKSPACE_BYTES;
+        assert_eq!(cap, 16 * 1024 * 1024);
+
+        for n in [512_usize, 1024_usize] {
+            for par in [Par::Seq, Par::Threads(4)] {
+                let dc_bytes = super::dc::dc_ws_only_bytes(n, par).unwrap();
+                let wy_bytes = super::tridiag::accumulate_tridiag_q_ws_bytes(n, par).unwrap();
+                let vo_bytes = super::symeig_values_only_workspace_bytes(n, par).unwrap();
+                assert!(
+                    dc_bytes <= cap,
+                    "n={n} par={par:?}: dc_ws_only_bytes={dc_bytes} > {cap}"
+                );
+                assert!(
+                    wy_bytes <= cap,
+                    "n={n} par={par:?}: accumulate_tridiag_q_ws_bytes={wy_bytes} > {cap}"
+                );
+                assert!(
+                    vo_bytes <= cap,
+                    "n={n} par={par:?}: values_only_ws_bytes={vo_bytes} > {cap}"
+                );
+            }
+        }
+
+        // `SymEigBuffer::trim_owned_scratch` retains 1024x1024 (`~8 MiB <= 16 MiB`) and
+        // releases oversize buffers (`1500x1500` -> `~17.2 MiB > 16 MiB`) back to `0`.
+        let mut buf = SymEigBuffer::new();
+        buf.work = Mat::try_zeros(1024, 1024).unwrap();
+        buf.off_diag = vec![0.0; 1024];
+        buf.taus = vec![0.0; 1022];
+        buf.trim_owned_scratch(cap);
+        assert_eq!(buf.work.shape(), (1024, 1024));
+
+        buf.work = Mat::try_zeros(1500, 1500).unwrap();
+        buf.trim_owned_scratch(cap);
+        assert_eq!(buf.work.shape(), (0, 0));
+        assert_eq!(buf.off_diag.capacity(), 0);
+        assert_eq!(buf.taus.capacity(), 0);
     }
 }

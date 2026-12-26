@@ -36,36 +36,9 @@ use linearspan_core::minor::PivotProbe;
 use linearspan_core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan_core::{Error, Result, Workspace};
 
-/// Maximum retained thread-local [`Workspace`] bytes for owned [`SparseCholesky::factor`] and
-/// [`SparseCholesky::solve`] calls (`32 MiB`, keeping owned 2D and 3D grid factorizations free of
-/// repeated kernel minor page faults while capping resident memory).
-const MAX_OWNED_CHOL_WS_BYTES: usize = 32 * 1024 * 1024;
-
+#[inline]
 fn with_owned_chol_workspace<R>(f: impl FnOnce(&mut Workspace) -> Result<R>) -> Result<R> {
-    std::thread_local! {
-        static CACHE: core::cell::RefCell<Workspace> =
-            const { core::cell::RefCell::new(Workspace::new()) };
-    }
-    struct Reset<'a>(&'a mut Workspace);
-    impl Drop for Reset<'_> {
-        fn drop(&mut self) {
-            if self.0.capacity_bytes() > MAX_OWNED_CHOL_WS_BYTES {
-                *self.0 = Workspace::new();
-            } else {
-                self.0.reset();
-            }
-        }
-    }
-    CACHE.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            guard.reset();
-            let clean = Reset(&mut guard);
-            f(clean.0)
-        } else {
-            let mut ws = Workspace::new();
-            f(&mut ws)
-        }
-    })
+    linearspan_core::arena::with_tls_workspace(f)
 }
 
 /// Reusable sparse Cholesky factorization $P D A D P^\top = L L^\top$.

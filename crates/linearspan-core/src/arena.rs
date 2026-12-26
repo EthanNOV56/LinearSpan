@@ -9,7 +9,10 @@
 //!   allocations inside hot loops.
 
 mod aligned_vec;
+mod tls;
 mod workspace;
 
 pub use aligned_vec::{AlignedVec, WorkspaceScalar, Zeroable};
+#[doc(hidden)]
+pub use tls::{MAX_TLS_WORKSPACE_BYTES, with_tls_workspace};
 pub use workspace::{Workspace, WorkspaceFrame};

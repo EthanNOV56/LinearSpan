@@ -82,8 +82,8 @@ pub(crate) fn should_use_supernodal(nnz_l: usize, sum_col_sq: u128) -> bool {
         && sum_col_sq >= MIN_FLOPS_PER_NNZ.saturating_mul(nnz_l as u128)
 }
 
-/// Maximum retained thread-local symbolic scratch capacity (`8 MiB`).
-const MAX_SYM_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum retained thread-local symbolic scratch capacity (`4 MiB`).
+const MAX_SYM_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct SymbolicScratch {
@@ -1454,5 +1454,93 @@ impl SymbolicSparseCholesky {
     #[must_use]
     pub fn parent(&self) -> &[usize] {
         &self.inner.parent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SYM_SCRATCH_BYTES, SymbolicSparseCholesky, with_symbolic_scratch};
+    use crate::csc::CscMat;
+
+    fn build_2d(g: usize) -> CscMat {
+        let n = g * g;
+        let mut triplets = Vec::with_capacity(5 * n);
+        for y in 0..g {
+            for x in 0..g {
+                let u = y * g + x;
+                triplets.push((u, u, 4.5));
+                if x + 1 < g {
+                    let v = u + 1;
+                    triplets.push((u, v, -1.0));
+                    triplets.push((v, u, -1.0));
+                }
+                if y + 1 < g {
+                    let v = u + g;
+                    triplets.push((u, v, -1.0));
+                    triplets.push((v, u, -1.0));
+                }
+            }
+        }
+        CscMat::from_triplets(n, n, &triplets).unwrap()
+    }
+
+    fn build_3d(d: usize) -> CscMat {
+        let n = d * d * d;
+        let mut triplets = Vec::with_capacity(7 * n);
+        for z in 0..d {
+            for y in 0..d {
+                for x in 0..d {
+                    let u = (z * d + y) * d + x;
+                    triplets.push((u, u, 6.5));
+                    if x + 1 < d {
+                        let v = u + 1;
+                        triplets.push((u, v, -1.0));
+                        triplets.push((v, u, -1.0));
+                    }
+                    if y + 1 < d {
+                        let v = u + d;
+                        triplets.push((u, v, -1.0));
+                        triplets.push((v, u, -1.0));
+                    }
+                    if z + 1 < d {
+                        let v = u + d * d;
+                        triplets.push((u, v, -1.0));
+                        triplets.push((v, u, -1.0));
+                    }
+                }
+            }
+        }
+        CscMat::from_triplets(n, n, &triplets).unwrap()
+    }
+
+    #[test]
+    fn symbolic_tls_and_factor_ws_fit_caps_for_2d_50x50_and_3d_24_cubed() {
+        let ws_cap = linearspan_core::arena::MAX_TLS_WORKSPACE_BYTES;
+        for (label, mat) in [
+            ("2d_50x50", build_2d(50)),
+            ("3d_16x16x16", build_3d(16)),
+            ("3d_24x24x24", build_3d(24)),
+        ] {
+            let sym = SymbolicSparseCholesky::analyze(mat.as_view()).unwrap();
+            let sym_bytes = with_symbolic_scratch(|s| Ok(s.capacity_bytes())).unwrap();
+            let ws_bytes = sym.factor_workspace_bytes().unwrap();
+            assert!(
+                (1..=MAX_SYM_SCRATCH_BYTES).contains(&sym_bytes),
+                "{label}: SymbolicScratch={sym_bytes} > {MAX_SYM_SCRATCH_BYTES}"
+            );
+            assert!(
+                ws_bytes <= ws_cap,
+                "{label}: factor_workspace_bytes={ws_bytes} > {ws_cap}"
+            );
+        }
+
+        // Oversize symbolic scratch (> 4 MiB) trims back to 0 on Drop.
+        with_symbolic_scratch(|s| {
+            s.stamp.reserve_exact(MAX_SYM_SCRATCH_BYTES / 4 + 64);
+            Ok(())
+        })
+        .unwrap();
+        let after_trim = with_symbolic_scratch(|s| Ok(s.capacity_bytes())).unwrap();
+        assert_eq!(after_trim, 0);
     }
 }

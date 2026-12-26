@@ -1,6 +1,7 @@
 //! Fast BLAS-3 capacitance factorization kernels for [`super::LowRankWoodbury`]:
-//! - Bounded thread-local scratch arena (`with_owned_woodbury_scratch`, `<= 32 MiB`) eliminating
-//!   per-call `mmap` / minor page-fault / `munmap` TLB-shootdown churn on owned factorizations.
+//! - Shared bounded thread-local scratch arena (`with_owned_woodbury_scratch` delegating to
+//!   `linearspan_core::arena::with_tls_workspace`, `<= 16 MiB`) eliminating per-call `mmap` /
+//!   minor page-fault / `munmap` TLB-shootdown churn on owned factorizations.
 //! - Fused L2-resident sample-block (`CAP_GRAM_SAMPLE_KC = 256`) construction + deterministic
 //!   block-reduced capacitance Gram accumulation (`0`-ULP `1T == NT` identical) for both
 //!   $H = D + \alpha B^\top B$ and $H = D + U M U^\top$ (never materializing full $N \times r$
@@ -50,37 +51,11 @@ const MAX_FACTOR_WORKERS: usize = 32;
 /// packing runs across `par` threads instead of sequentially on the caller thread.
 const PAR_W_PACK_MIN_ELEMS: usize = 64_000;
 
-/// Maximum thread-local scratch capacity (`32 MiB`) retained across owned `LowRankWoodbury::factor*`
-/// calls; larger one-off allocations are released automatically on scope exit.
-const MAX_OWNED_WOODBURY_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
-
+#[inline]
 pub(super) fn with_owned_woodbury_scratch<R>(
     f: impl FnOnce(&mut Workspace) -> Result<R>,
 ) -> Result<R> {
-    std::thread_local! {
-        static CACHE: core::cell::RefCell<Workspace> =
-            const { core::cell::RefCell::new(Workspace::new()) };
-    }
-    struct Reset<'a>(&'a mut Workspace);
-    impl Drop for Reset<'_> {
-        fn drop(&mut self) {
-            if self.0.capacity_bytes() > MAX_OWNED_WOODBURY_SCRATCH_BYTES {
-                *self.0 = Workspace::new();
-            } else {
-                self.0.reset();
-            }
-        }
-    }
-    CACHE.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            guard.reset();
-            let clean = Reset(&mut guard);
-            f(clean.0)
-        } else {
-            let mut fallback = Workspace::new();
-            f(&mut fallback)
-        }
-    })
+    linearspan_core::arena::with_tls_workspace(f)
 }
 
 fn add_lower_slice_in_place(dst: &mut Mat<f64>, src_col_major: &[f64], r: usize) {

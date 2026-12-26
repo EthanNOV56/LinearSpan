@@ -35,30 +35,30 @@ pub(crate) use super::sbr_stage1::{sy2sb_frame_bytes, sy2sb_with_frame};
 use super::tridiag::sbr_gemm_with_frame as gemm_into_with_frame;
 use super::{SymEigBuffer, tridiag_eig_qr};
 
-const MAX_OWNED_SCRATCH_BYTES: usize = 48 * 1024 * 1024;
+const MAX_OWNED_SYMEIG_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn with_owned_symeig_scratch<R>(
     f: impl FnOnce(&mut SymEigBuffer, &mut Workspace) -> Result<R>,
 ) -> Result<R> {
     std::thread_local! {
-        static CACHE: core::cell::RefCell<(SymEigBuffer, Workspace)> =
-            core::cell::RefCell::new((SymEigBuffer::new(), Workspace::new()));
+        static CACHE: core::cell::RefCell<SymEigBuffer> =
+            core::cell::RefCell::new(SymEigBuffer::new());
     }
-    struct Reset<'a>(&'a mut SymEigBuffer, &'a mut Workspace);
+    struct Reset<'a>(&'a mut SymEigBuffer);
     impl Drop for Reset<'_> {
         fn drop(&mut self) {
-            self.0.trim_owned_scratch(self.1, MAX_OWNED_SCRATCH_BYTES);
+            self.0.trim_owned_scratch(MAX_OWNED_SYMEIG_BUFFER_BYTES);
         }
     }
-    CACHE.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            let (buf, ws) = &mut *guard;
-            ws.reset();
-            let clean = Reset(buf, ws);
-            f(clean.0, clean.1)
-        } else {
-            f(&mut SymEigBuffer::new(), &mut Workspace::new())
-        }
+    linearspan_core::arena::with_tls_workspace(|ws| {
+        CACHE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                let clean = Reset(&mut guard);
+                f(clean.0, ws)
+            } else {
+                f(&mut SymEigBuffer::new(), ws)
+            }
+        })
     })
 }
 
@@ -653,6 +653,11 @@ pub(crate) struct SymSbrScratch {
 }
 
 impl SymSbrScratch {
+    pub(super) fn retained_bytes(&self) -> usize {
+        (self.ab.capacity() + self.t_s1.capacity() + self.v2_store.capacity()) * size_of::<f64>()
+            + self.strip_offsets.capacity() * size_of::<usize>()
+    }
+
     pub(crate) fn prepare(&mut self, n: usize, b: usize) -> Result<()> {
         let ldab = b.checked_mul(2).ok_or_else(alloc_overflow)?;
         resize(
