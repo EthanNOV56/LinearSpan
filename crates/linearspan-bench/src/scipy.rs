@@ -887,6 +887,32 @@ impl Fixtures {
 
         Ok(())
     }
+
+    fn det_reduce_scipy(&mut self) -> Result<(), String> {
+        let n = 1029_usize;
+        let x = gen_col(n, 5101);
+        let y0 = gen_col(n, 5102);
+        let xf32: Vec<f32> = x.as_slice().iter().map(|&v| v as f32).collect();
+        let xf32_wide: Vec<f64> = xf32.iter().map(|&v| f64::from(v)).collect();
+        let alpha = -1.75_f64;
+
+        let s = blas::sum(x.as_slice()).map_err(|e| format!("sum: {e}"))?;
+        let a = blas::asum(x.as_slice()).map_err(|e| format!("asum: {e}"))?;
+        let n2 = blas::nrm2(x.as_slice()).map_err(|e| format!("nrm2: {e}"))?;
+        let n2_hi = blas::nrm2(&[3e200, -4e200, 12e200]).map_err(|e| format!("nrm2 hi: {e}"))?;
+        let n2_lo = blas::nrm2(&[3e-200, -4e-200, 12e-200]).map_err(|e| format!("nrm2 lo: {e}"))?;
+        let sf32 = blas::sum_f32_to_f64(&xf32).map_err(|e| format!("sum_f32_to_f64: {e}"))?;
+        let mut y_axpy = y0.as_slice().to_vec();
+        blas::axpy_f32_to_f64(alpha, &xf32, &mut y_axpy)
+            .map_err(|e| format!("axpy_f32_to_f64: {e}"))?;
+
+        self.vector(x.as_slice());
+        self.vector(&xf32_wide);
+        self.vector(y0.as_slice());
+        self.vector(&[alpha, s, a, n2, n2_hi, n2_lo, sf32]);
+        self.vector(&y_axpy);
+        Ok(())
+    }
 }
 
 struct TempScript {
@@ -936,6 +962,7 @@ pub(crate) fn run() -> Result<bool, String> {
     fixtures
         .wave4_scipy()
         .map_err(|e| format!("wave4 scipy fixtures: {e}"))?;
+    fixtures.det_reduce_scipy()?;
 
     crate::nist::append_nist(&mut fixtures)?;
     fixtures.analytic()?;

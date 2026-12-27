@@ -1,6 +1,8 @@
-//! Deterministic and compensated Level-1 BLAS inner-product reductions.
+//! Deterministic `Tree-16` and compensated Level-1 BLAS reductions.
 
-use linearspan_core::{Error, Result};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use linearspan_core::{Error, Par, Result};
 
 use super::{check_len2, with_fma};
 use crate::products::ordinary;
@@ -70,10 +72,10 @@ pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
         ),
         all(target_arch = "aarch64", target_feature = "neon")
     ))]
-    if a.len() < DOT_BLOCK {
+    if a.len() < TREE16_BLOCK {
         return ordered_dot(a, b);
     }
-    if a.len() >= DOT_BLOCK && a.len() == b.len() {
+    if a.len() >= TREE16_BLOCK && a.len() == b.len() {
         return long_dot(a, b).map_or_else(|| recover_dot(a, b), Ok);
     }
     ordered_dot(a, b)
@@ -92,31 +94,251 @@ pub fn ordered_dot(a: &[f64], b: &[f64]) -> Result<f64> {
     recover_dot(a, b)
 }
 
-// Bound each FMA chain to 32 terms. All block boundaries are relative
-// to the start of the slice, independent of its address or SIMD support.
-const DOT_BLOCK: usize = 512;
-const DOT_LANES: usize = 16;
+// Canonical Tree-16 block-reduction topology: B = 512 elements per block,
+// L = 16 independent lanes (32 terms per lane per full block). All block
+// boundaries are relative to the slice start, independent of slice address
+// or SIMD width (`Scalar == NEON == AVX2 == AVX-512` to 0 ULP).
+const TREE16_BLOCK: usize = 512;
+const TREE16_LANES: usize = 16;
+const MAX_SUPER_CHUNKS: usize = 64;
+
+// Left-complete binary tree over block scalars `b_0 .. b_{K-1}`.
+// A set bit at level `i` of `count` holds the tree sum of `2^i` adjacent blocks.
+// Preserves left-to-right operand order (`left + right`) at every merge node.
+pub(crate) struct BlockTree {
+    levels: [f64; 64],
+    count: usize,
+}
+
+impl BlockTree {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            levels: [0.0; 64],
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(
+        clippy::assign_op_pattern,
+        reason = "preserve left-to-right IEEE-754 operand order for NaN payload determinism"
+    )]
+    pub(crate) fn push(&mut self, mut value: f64) {
+        let level = self.count.trailing_ones() as usize;
+        for &left in &self.levels[..level] {
+            value = left + value;
+        }
+        self.levels[level] = value;
+        self.count += 1;
+    }
+
+    // Merge remaining right-to-left power-of-two intervals while keeping
+    // `left + right` operand order, with zero padding additions.
+    #[inline(always)]
+    #[allow(
+        clippy::assign_op_pattern,
+        reason = "preserve left-to-right IEEE-754 operand order for NaN payload determinism"
+    )]
+    pub(crate) fn finish(&self) -> f64 {
+        let mut n = self.count;
+        if n == 0 {
+            return 0.0;
+        }
+        let mut value = self.levels[n.trailing_zeros() as usize];
+        n &= n - 1;
+        while n != 0 {
+            value = self.levels[n.trailing_zeros() as usize] + value;
+            n &= n - 1;
+        }
+        value
+    }
+}
+
+/// Canonical two-level 16-to-1 lane reduction matching Scalar, NEON, AVX2, and AVX-512 to `0` ULP:
+/// `lanes4[k] = (v[k] + v[k + 4]) + (v[k + 8] + v[k + 12])`,
+/// `out = (lanes4[0] + lanes4[1]) + (lanes4[2] + lanes4[3])`.
+#[inline(always)]
+pub(crate) fn reduce_lanes_16(v: [f64; TREE16_LANES]) -> f64 {
+    let l0 = (v[0] + v[4]) + (v[8] + v[12]);
+    let l1 = (v[1] + v[5]) + (v[9] + v[13]);
+    let l2 = (v[2] + v[6]) + (v[10] + v[14]);
+    let l3 = (v[3] + v[7]) + (v[11] + v[15]);
+    (l0 + l1) + (l2 + l3)
+}
+
+/// Zero-overhead short-block `Tree-16` identity for `1 <= m < 16`.
+///
+/// Each element `x[t]` is mapped to a lane value `u_t = term(x[t])` (never `-0.0`, since every
+/// lane starts at `+0.0`). Because `u + (+0.0) == u` is a strict IEEE-754 bitwise identity when
+/// `u` is not `-0.0`, unpopulated lanes `t >= m` need not be materialized.
+#[inline(always)]
+fn reduce_short_16<T: Copy>(x: &[T], mut term: impl FnMut(T) -> f64) -> f64 {
+    let m = x.len();
+    if m == 1 {
+        return term(x[0]);
+    }
+    if m <= 4 {
+        let v0 = term(x[0]);
+        let v1 = term(x[1]);
+        let v2 = if m > 2 { term(x[2]) } else { 0.0 };
+        let v3 = if m > 3 { term(x[3]) } else { 0.0 };
+        return (v0 + v1) + (v2 + v3);
+    }
+    if m <= 8 {
+        let mut l = [term(x[0]), term(x[1]), term(x[2]), term(x[3])];
+        for (slot, &v) in l.iter_mut().zip(&x[4..]) {
+            *slot += term(v);
+        }
+        return (l[0] + l[1]) + (l[2] + l[3]);
+    }
+    let mut l01 = [term(x[0]), term(x[1]), term(x[2]), term(x[3])];
+    for (slot, &v) in l01.iter_mut().zip(&x[4..8]) {
+        *slot += term(v);
+    }
+    let mut l23 = [0.0_f64; 4];
+    let split = m.min(12);
+    for (slot, &v) in l23.iter_mut().zip(&x[8..split]) {
+        *slot = term(v);
+    }
+    for (slot, &v) in l23.iter_mut().zip(&x[split..]) {
+        *slot += term(v);
+    }
+    ((l01[0] + l23[0]) + (l01[1] + l23[1])) + ((l01[2] + l23[2]) + (l01[3] + l23[3]))
+}
 
 #[inline(always)]
-fn dot_block(a: &[f64], b: &[f64], magnitudes: &mut [f64; DOT_LANES]) -> f64 {
+fn slice_block<T>(x: &[T], q: usize) -> &[T] {
+    let start = q * TREE16_BLOCK;
+    let end = start.saturating_add(TREE16_BLOCK).min(x.len());
+    &x[start..end]
+}
+
+/// Deterministically fold `num_blocks` block scalars into the canonical `BlockTree`
+/// across `par` with strictly `0`-ULP `1T == NT` parity and `0` heap allocations
+/// (stack `[AtomicU64; 64]` = 512 B).
+///
+/// Dyadic super-chunking chooses $G = 2^g$ with $g = \max(0, \lceil \log_2 K \rceil - 6)$,
+/// yielding $M = \lceil K / G \rceil \in [1, 64]$ super-chunks whose boundaries align with
+/// the top split $P = 2^{\lceil \log_2 K \rceil - 1}$ of the left-complete binary tree.
+#[inline(always)]
+pub(crate) fn reduce_blocks_par(
+    par: Par,
+    num_blocks: usize,
+    eval_block: impl Fn(usize) -> f64 + Sync,
+) -> f64 {
+    if num_blocks == 0 {
+        return 0.0;
+    }
+    if matches!(par, Par::Seq | Par::Threads(0 | 1)) || num_blocks == 1 {
+        let mut tree = BlockTree::new();
+        for q in 0..num_blocks {
+            tree.push(eval_block(q));
+        }
+        return tree.finish();
+    }
+    let log2_ceil = num_blocks.next_power_of_two().trailing_zeros();
+    let super_blocks = 1_usize << log2_ceil.saturating_sub(6);
+    let num_chunks = num_blocks.div_ceil(super_blocks);
+    let partials = [const { AtomicU64::new(0) }; MAX_SUPER_CHUNKS];
+    linearspan_core::execute_chunks(par, num_chunks, 1, |c_start, c_end| {
+        for (offset, slot) in partials[c_start..c_end].iter().enumerate() {
+            let m = c_start + offset;
+            let b_start = m * super_blocks;
+            let b_end = b_start.saturating_add(super_blocks).min(num_blocks);
+            let mut local = BlockTree::new();
+            for q in b_start..b_end {
+                local.push(eval_block(q));
+            }
+            slot.store(local.finish().to_bits(), Ordering::Relaxed);
+        }
+    });
+    let mut top = BlockTree::new();
+    for slot in &partials[..num_chunks] {
+        top.push(f64::from_bits(slot.load(Ordering::Relaxed)));
+    }
+    top.finish()
+}
+
+/// Variant of `reduce_blocks_par` that also bitwise-ORs a per-block `u64` mask
+/// (`or_bits`) across all blocks with `0` heap allocations and `0`-ULP `1T == NT` parity.
+#[inline(always)]
+pub(crate) fn reduce_blocks_par_with_or(
+    par: Par,
+    num_blocks: usize,
+    eval_block: impl Fn(usize) -> (f64, u64) + Sync,
+) -> (f64, u64) {
+    if num_blocks == 0 {
+        return (0.0, 0);
+    }
+    if matches!(par, Par::Seq | Par::Threads(0 | 1)) || num_blocks == 1 {
+        let mut tree = BlockTree::new();
+        let mut or_bits = 0_u64;
+        for q in 0..num_blocks {
+            let (blk_sum, blk_or) = eval_block(q);
+            tree.push(blk_sum);
+            or_bits |= blk_or;
+        }
+        return (tree.finish(), or_bits);
+    }
+    let log2_ceil = num_blocks.next_power_of_two().trailing_zeros();
+    let super_blocks = 1_usize << log2_ceil.saturating_sub(6);
+    let num_chunks = num_blocks.div_ceil(super_blocks);
+    let partials = [const { AtomicU64::new(0) }; MAX_SUPER_CHUNKS];
+    let or_partials = [const { AtomicU64::new(0) }; MAX_SUPER_CHUNKS];
+    linearspan_core::execute_chunks(par, num_chunks, 1, |c_start, c_end| {
+        for (offset, (sum_slot, or_slot)) in partials[c_start..c_end]
+            .iter()
+            .zip(&or_partials[c_start..c_end])
+            .enumerate()
+        {
+            let m = c_start + offset;
+            let b_start = m * super_blocks;
+            let b_end = b_start.saturating_add(super_blocks).min(num_blocks);
+            let mut local = BlockTree::new();
+            let mut local_or = 0_u64;
+            for q in b_start..b_end {
+                let (blk_sum, blk_or) = eval_block(q);
+                local.push(blk_sum);
+                local_or |= blk_or;
+            }
+            sum_slot.store(local.finish().to_bits(), Ordering::Relaxed);
+            or_slot.store(local_or, Ordering::Relaxed);
+        }
+    });
+    let mut top = BlockTree::new();
+    let mut total_or = 0_u64;
+    for (sum_slot, or_slot) in partials[..num_chunks]
+        .iter()
+        .zip(&or_partials[..num_chunks])
+    {
+        top.push(f64::from_bits(sum_slot.load(Ordering::Relaxed)));
+        total_or |= or_slot.load(Ordering::Relaxed);
+    }
+    (top.finish(), total_or)
+}
+
+#[inline(always)]
+pub(crate) fn dot_block_16(a: &[f64], b: &[f64]) -> (f64, f64) {
     // Four groups per iteration expose independent loads and FMAs.
-    const STRIP: usize = 4 * DOT_LANES;
-    let mut sums = [0.; DOT_LANES];
+    const STRIP: usize = 4 * TREE16_LANES;
+    let mut sums = [0.0_f64; TREE16_LANES];
+    let mut magnitudes = [0.0_f64; TREE16_LANES];
     let (x, rem_x) = a.as_chunks::<STRIP>();
     let (y, rem_y) = b.as_chunks::<STRIP>();
     for (x, y) in x.iter().zip(y) {
         for j in 0..4 {
-            for i in 0..DOT_LANES {
-                let p = j * DOT_LANES + i;
+            for i in 0..TREE16_LANES {
+                let p = j * TREE16_LANES + i;
                 sums[i] = x[p].mul_add(y[p], sums[i]);
                 magnitudes[i] += (x[p] * y[p]).abs();
             }
         }
     }
-    let (x, tail_x) = rem_x.as_chunks::<DOT_LANES>();
-    let (y, tail_y) = rem_y.as_chunks::<DOT_LANES>();
+    let (x, tail_x) = rem_x.as_chunks::<TREE16_LANES>();
+    let (y, tail_y) = rem_y.as_chunks::<TREE16_LANES>();
     for (x, y) in x.iter().zip(y) {
-        for i in 0..DOT_LANES {
+        for i in 0..TREE16_LANES {
             sums[i] = x[i].mul_add(y[i], sums[i]);
             magnitudes[i] += (x[i] * y[i]).abs();
         }
@@ -126,76 +348,451 @@ fn dot_block(a: &[f64], b: &[f64], magnitudes: &mut [f64; DOT_LANES]) -> f64 {
         magnitudes[i] += (x * y).abs();
     }
 
-    reduce_dot_lanes(sums)
-}
-
-// A set bit at level i of count represents 2^i adjacent blocks.
-struct DotTree {
-    levels: [f64; usize::BITS as usize],
-    count: usize,
-}
-
-impl DotTree {
-    #[inline(always)]
-    fn new() -> Self {
-        Self {
-            levels: [0.; usize::BITS as usize],
-            count: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, mut value: f64) {
-        let level = self.count.trailing_ones() as usize;
-        for &left in &self.levels[..level] {
-            value += left;
-        }
-        self.levels[level] = value;
-        self.count += 1;
-    }
-
-    // The caller supplies at least one complete block. Merge the
-    // shortest remaining interval first, with no padding sums.
-    #[inline(always)]
-    fn finish(&self) -> f64 {
-        let mut n = self.count;
-        let mut value = self.levels[n.trailing_zeros() as usize];
-        n &= n - 1;
-        while n != 0 {
-            value += self.levels[n.trailing_zeros() as usize];
-            n &= n - 1;
-        }
-        value
-    }
-}
-
-#[inline(always)]
-fn reduce_dot_lanes(v: [f64; DOT_LANES]) -> f64 {
-    let mut lanes = [0.; 4];
-    for i in 0..4 {
-        lanes[i] = (v[i] + v[i + 4]) + (v[i + 8] + v[i + 12]);
-    }
-    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    (reduce_lanes_16(sums), reduce_lanes_16(magnitudes))
 }
 
 #[inline(always)]
 fn blocked_product(a: &[f64], b: &[f64]) -> (f64, f64) {
-    let mut signed = DotTree::new();
-    let mut absolute = DotTree::new();
+    let mut signed = BlockTree::new();
+    let mut absolute = BlockTree::new();
 
-    let (x, tail_x) = a.as_chunks::<DOT_BLOCK>();
-    let (y, tail_y) = b.as_chunks::<DOT_BLOCK>();
+    let (x, tail_x) = a.as_chunks::<TREE16_BLOCK>();
+    let (y, tail_y) = b.as_chunks::<TREE16_BLOCK>();
     for (x, y) in x.iter().zip(y) {
-        let mut magnitudes = [0.; DOT_LANES];
-        signed.push(dot_block(x, y, &mut magnitudes));
-        absolute.push(reduce_dot_lanes(magnitudes));
+        let (s, m) = dot_block_16(x, y);
+        signed.push(s);
+        absolute.push(m);
     }
     if !tail_x.is_empty() {
-        let mut magnitudes = [0.; DOT_LANES];
-        signed.push(dot_block(tail_x, tail_y, &mut magnitudes));
-        absolute.push(reduce_dot_lanes(magnitudes));
+        let (s, m) = dot_block_16(tail_x, tail_y);
+        signed.push(s);
+        absolute.push(m);
     }
     (signed.finish(), absolute.finish())
+}
+
+#[inline(always)]
+pub(crate) fn sum_block_16(x: &[f64]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    if x.len() < TREE16_LANES {
+        return reduce_short_16(x, |v| 0.0 + v);
+    }
+    const STRIP: usize = 4 * TREE16_LANES;
+    let mut sums = [0.0_f64; TREE16_LANES];
+    let (strips, rem) = x.as_chunks::<STRIP>();
+    for strip in strips {
+        let (quad, _) = strip.as_chunks::<TREE16_LANES>();
+        for chunk in quad {
+            for (slot, &v) in sums.iter_mut().zip(chunk) {
+                *slot += v;
+            }
+        }
+    }
+    let (lanes, tail) = rem.as_chunks::<TREE16_LANES>();
+    for chunk in lanes {
+        for (slot, &v) in sums.iter_mut().zip(chunk) {
+            *slot += v;
+        }
+    }
+    for (slot, &v) in sums.iter_mut().zip(tail) {
+        *slot += v;
+    }
+    reduce_lanes_16(sums)
+}
+
+#[inline(always)]
+pub(crate) fn asum_block_16(x: &[f64]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    if x.len() < TREE16_LANES {
+        return reduce_short_16(x, |v| 0.0 + v.abs());
+    }
+    const STRIP: usize = 4 * TREE16_LANES;
+    let mut sums = [0.0_f64; TREE16_LANES];
+    let (strips, rem) = x.as_chunks::<STRIP>();
+    for strip in strips {
+        let (quad, _) = strip.as_chunks::<TREE16_LANES>();
+        for chunk in quad {
+            for (slot, &v) in sums.iter_mut().zip(chunk) {
+                *slot += v.abs();
+            }
+        }
+    }
+    let (lanes, tail) = rem.as_chunks::<TREE16_LANES>();
+    for chunk in lanes {
+        for (slot, &v) in sums.iter_mut().zip(chunk) {
+            *slot += v.abs();
+        }
+    }
+    for (slot, &v) in sums.iter_mut().zip(tail) {
+        *slot += v.abs();
+    }
+    reduce_lanes_16(sums)
+}
+
+#[inline(always)]
+pub(crate) fn nrm2_block_16(x: &[f64]) -> (f64, u64) {
+    if x.is_empty() {
+        return (0.0, 0);
+    }
+    let mut or_bits = 0_u64;
+    if x.len() < TREE16_LANES {
+        let sum = reduce_short_16(x, |v| {
+            or_bits |= v.to_bits();
+            v.mul_add(v, 0.0)
+        });
+        return (sum, or_bits);
+    }
+    const STRIP: usize = 4 * TREE16_LANES;
+    let mut sums = [0.0_f64; TREE16_LANES];
+    let (strips, rem) = x.as_chunks::<STRIP>();
+    for strip in strips {
+        let (quad, _) = strip.as_chunks::<TREE16_LANES>();
+        for chunk in quad {
+            for (slot, &v) in sums.iter_mut().zip(chunk) {
+                or_bits |= v.to_bits();
+                *slot = v.mul_add(v, *slot);
+            }
+        }
+    }
+    let (lanes, tail) = rem.as_chunks::<TREE16_LANES>();
+    for chunk in lanes {
+        for (slot, &v) in sums.iter_mut().zip(chunk) {
+            or_bits |= v.to_bits();
+            *slot = v.mul_add(v, *slot);
+        }
+    }
+    for (slot, &v) in sums.iter_mut().zip(tail) {
+        or_bits |= v.to_bits();
+        *slot = v.mul_add(v, *slot);
+    }
+    (reduce_lanes_16(sums), or_bits)
+}
+
+#[inline(always)]
+pub(crate) fn sum_f32_to_f64_block_16(x: &[f32]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    if x.len() < TREE16_LANES {
+        return reduce_short_16(x, |v| 0.0 + f64::from(v));
+    }
+    const STRIP: usize = 4 * TREE16_LANES;
+    let mut sums = [0.0_f64; TREE16_LANES];
+    let (strips, rem) = x.as_chunks::<STRIP>();
+    for strip in strips {
+        let (quad, _) = strip.as_chunks::<TREE16_LANES>();
+        for chunk in quad {
+            for (slot, &v) in sums.iter_mut().zip(chunk) {
+                *slot += f64::from(v);
+            }
+        }
+    }
+    let (lanes, tail) = rem.as_chunks::<TREE16_LANES>();
+    for chunk in lanes {
+        for (slot, &v) in sums.iter_mut().zip(chunk) {
+            *slot += f64::from(v);
+        }
+    }
+    for (slot, &v) in sums.iter_mut().zip(tail) {
+        *slot += f64::from(v);
+    }
+    reduce_lanes_16(sums)
+}
+
+#[inline(always)]
+pub(crate) fn dot_f32_block_16(a: &[f32], b: &[f32]) -> f64 {
+    const STRIP: usize = 4 * TREE16_LANES;
+    let mut sums = [0.0_f64; TREE16_LANES];
+    let (sa, ra) = a.as_chunks::<STRIP>();
+    let (sb, rb) = b.as_chunks::<STRIP>();
+    for (xa, xb) in sa.iter().zip(sb) {
+        let (qa, _) = xa.as_chunks::<TREE16_LANES>();
+        let (qb, _) = xb.as_chunks::<TREE16_LANES>();
+        for (ca, cb) in qa.iter().zip(qb) {
+            for ((slot, &u), &v) in sums.iter_mut().zip(ca).zip(cb) {
+                *slot += f64::from(u) * f64::from(v);
+            }
+        }
+    }
+    let (la, ta) = ra.as_chunks::<TREE16_LANES>();
+    let (lb, tb) = rb.as_chunks::<TREE16_LANES>();
+    for (ca, cb) in la.iter().zip(lb) {
+        for ((slot, &u), &v) in sums.iter_mut().zip(ca).zip(cb) {
+            *slot += f64::from(u) * f64::from(v);
+        }
+    }
+    for ((slot, &u), &v) in sums.iter_mut().zip(ta).zip(tb) {
+        *slot += f64::from(u) * f64::from(v);
+    }
+    reduce_lanes_16(sums)
+}
+
+#[inline(always)]
+pub(crate) fn sum_tree16(x: &[f64], par: Par) -> f64 {
+    reduce_blocks_par(par, x.len().div_ceil(TREE16_BLOCK), |q| {
+        sum_block_16(slice_block(x, q))
+    })
+}
+
+#[inline(always)]
+pub(crate) fn asum_tree16(x: &[f64], par: Par) -> f64 {
+    reduce_blocks_par(par, x.len().div_ceil(TREE16_BLOCK), |q| {
+        asum_block_16(slice_block(x, q))
+    })
+}
+
+#[inline(always)]
+pub(crate) fn nrm2_tree16(x: &[f64], par: Par) -> (f64, u64) {
+    if matches!(par, Par::Seq | Par::Threads(0 | 1)) || x.len() <= TREE16_BLOCK {
+        return with_fma(
+            #[inline(always)]
+            || {
+                reduce_blocks_par_with_or(Par::Seq, x.len().div_ceil(TREE16_BLOCK), |q| {
+                    nrm2_block_16(slice_block(x, q))
+                })
+            },
+        );
+    }
+    reduce_blocks_par_with_or(par, x.len().div_ceil(TREE16_BLOCK), |q| {
+        with_fma(
+            #[inline(always)]
+            || nrm2_block_16(slice_block(x, q)),
+        )
+    })
+}
+
+#[inline(always)]
+pub(crate) fn sum_f32_to_f64_tree16(x: &[f32], par: Par) -> f64 {
+    reduce_blocks_par(par, x.len().div_ceil(TREE16_BLOCK), |q| {
+        sum_f32_to_f64_block_16(slice_block(x, q))
+    })
+}
+
+#[inline(always)]
+pub(crate) fn dot_f32_tree16(a: &[f32], b: &[f32], par: Par) -> f64 {
+    reduce_blocks_par(par, a.len().div_ceil(TREE16_BLOCK), |q| {
+        dot_f32_block_16(slice_block(a, q), slice_block(b, q))
+    })
+}
+
+#[cold]
+fn recover_sum(x: &[f64]) -> Result<f64> {
+    linearspan_core::validate_finite_slice_named("x", x)?;
+    let mut exact = linearspan_core::ExactAccumulator::new();
+    for &v in x {
+        exact.add(v);
+    }
+    exact.try_finalize()
+}
+
+#[cold]
+fn recover_asum(x: &[f64]) -> Result<f64> {
+    linearspan_core::validate_finite_slice_named("x", x)?;
+    let mut exact = linearspan_core::ExactAccumulator::new();
+    for &v in x {
+        exact.add(v.abs());
+    }
+    exact.try_finalize()
+}
+
+#[cold]
+fn recover_nrm2(x: &[f64]) -> Result<f64> {
+    linearspan_core::validate_finite_slice_named("x", x)?;
+    let max_abs = linearspan_core::inf_norm(x);
+    if max_abs == 0.0 {
+        return Ok(0.0);
+    }
+    let e = linearspan_core::norm::pow2_exponent(max_abs);
+    let q_scaled = with_fma(
+        #[inline(always)]
+        || {
+            let mut tree = BlockTree::new();
+            let mut buf = [0.0_f64; TREE16_BLOCK];
+            for chunk in x.chunks(TREE16_BLOCK) {
+                for (dst, &v) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                    *dst = linearspan_core::norm::scale_by_pow2_exp(v, -e);
+                }
+                tree.push(nrm2_block_16(&buf[..chunk.len()]).0);
+            }
+            tree.finish()
+        },
+    );
+    const MAX_BOUNDARY_Q: f64 = 4.0 - f64::from_bits((1023 - 49) << 52);
+    let r = linearspan_core::norm::scale_by_pow2_exp(q_scaled.sqrt(), e);
+    if !r.is_finite()
+        || (e == 1023 && q_scaled >= MAX_BOUNDARY_Q)
+        || r >= f64::from_bits(f64::MAX.to_bits() - 16)
+    {
+        let exact = linearspan_core::l2_norm(x);
+        if exact.is_finite() {
+            return Ok(exact);
+        }
+        return Err(Error::NumericalInstability {
+            detail: "nrm2 overflowed f64::MAX".to_owned(),
+        });
+    }
+    Ok(r)
+}
+
+#[cold]
+fn invalid_sum_f32(x: &[f32]) -> Result<f64> {
+    linearspan_core::validate_finite_slice_f32_named("x", x)?;
+    Err(Error::NumericalInstability {
+        detail: "non-finite widening f32 sum".to_owned(),
+    })
+}
+
+/// Deterministically sum an `f64` slice using the canonical `Tree-16` (`B = 512`, `L = 16`)
+/// fixed block-reduction tree.
+///
+/// Every block of up to 512 elements accumulates into 16 independent pure IEEE-754 binary64
+/// lanes (`+0.0` initializers) merged via a fixed two-level tree, and block scalars combine in
+/// a left-complete binary tree independent of slice alignment or SIMD width (`0`-ULP parity
+/// across scalar and SIMD builds). Empty or all-zero slices (regardless of `±0.0` signs) return
+/// `Ok(+0.0)`.
+///
+/// If the fast pass produces a non-finite result, inputs are validated for finiteness and
+/// finite cancelling overflows are replayed exactly via
+/// [`ExactAccumulator`](linearspan_core::ExactAccumulator) with zero heap allocations.
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::sum;
+///
+/// assert_eq!(sum(&[])?, 0.0);
+/// assert_eq!(sum(&[1.5, -0.5, 2.0])?, 3.0);
+/// // Intermediate (+Inf) + (-Inf) triggers zero-alloc ExactAccumulator recovery:
+/// assert_eq!(sum(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, 1.0])?, 1.0);
+/// # Ok::<(), linearspan_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the earliest non-finite entry of `x`, or
+/// [`Error::NumericalInstability`] if the exact sum overflows `f64::MAX`.
+#[inline]
+pub fn sum(x: &[f64]) -> Result<f64> {
+    if x.is_empty() {
+        return Ok(0.0);
+    }
+    let total = sum_tree16(x, Par::Seq);
+    if !total.is_finite() {
+        return recover_sum(x);
+    }
+    Ok(total)
+}
+
+/// Deterministically compute the $\ell_1$ sum $\sum_i |x_i|$ (BLAS `dasum`) using the
+/// canonical `Tree-16` (`B = 512`, `L = 16`) fixed block-reduction tree.
+///
+/// Produces `0`-ULP bitwise-identical results across slice alignments and scalar or SIMD
+/// builds, with zero heap allocations. Empty or all-zero slices return `Ok(+0.0)`.
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::asum;
+///
+/// assert_eq!(asum(&[])?, 0.0);
+/// assert_eq!(asum(&[-1.5, 2.0, -3.5])?, 7.0);
+/// # Ok::<(), linearspan_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the earliest non-finite entry of `x`, or
+/// [`Error::NumericalInstability`] if $\sum_i |x_i|$ overflows `f64::MAX`.
+#[inline]
+pub fn asum(x: &[f64]) -> Result<f64> {
+    if x.is_empty() {
+        return Ok(0.0);
+    }
+    let total = asum_tree16(x, Par::Seq);
+    if !total.is_finite() {
+        return recover_asum(x);
+    }
+    Ok(total)
+}
+
+/// Deterministically compute the Euclidean norm $\sqrt{\sum_i x_i^2}$ (BLAS `dnrm2`) using
+/// the canonical `Tree-16` (`B = 512`, `L = 16`) FMA block-reduction tree.
+///
+/// On ordinary scales (squared sum $Q \in [2^{-898}, 2^{900})$), returns `Ok(Q.sqrt())` in a
+/// single SIMD-friendly FMA pass with `0`-ULP cross-ISA invariance. At extreme scales
+/// (subnormals through `f64::MAX`), rescales in 512-element stack chunks by the exact
+/// power-of-two peak exponent using the same `Tree-16` FMA kernel, delegating exact
+/// `f64::MAX` boundary resolution to [`l2_norm`](linearspan_core::l2_norm) with zero heap
+/// allocations.
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::nrm2;
+///
+/// assert_eq!(nrm2(&[])?, 0.0);
+/// assert_eq!(nrm2(&[3.0, -4.0])?, 5.0);
+/// let u = f64::from_bits(1);
+/// assert_eq!(nrm2(&[3.0 * u, -4.0 * u])?, 5.0 * u);
+/// # Ok::<(), linearspan_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the earliest non-finite entry of `x`, or
+/// [`Error::NumericalInstability`] if the Euclidean norm rounds above `f64::MAX`.
+#[inline]
+pub fn nrm2(x: &[f64]) -> Result<f64> {
+    if x.is_empty() {
+        return Ok(0.0);
+    }
+    const NRM2_Q_MIN: f64 = f64::from_bits((1023 - 898) << 52);
+    const NRM2_Q_MAX: f64 = f64::from_bits((1023 + 900) << 52);
+    let (q, or_bits) = nrm2_tree16(x, Par::Seq);
+    if (NRM2_Q_MIN..NRM2_Q_MAX).contains(&q) {
+        return Ok(q.sqrt());
+    }
+    if q == 0.0 && (or_bits << 1) == 0 {
+        return Ok(0.0);
+    }
+    recover_nrm2(x)
+}
+
+/// Deterministically sum an `f32` slice into `f64` ($\sum_i \mathrm{f64}(x_i)$) using the
+/// canonical `Tree-16` (`B = 512`, `L = 16`) fixed block-reduction tree.
+///
+/// Every finite `f32` (including all subnormals) widens losslessly to `f64`, and no finite
+/// `f32` slice of any representable length can overflow binary64. Produces `0`-ULP
+/// bitwise-identical results across slice alignments and scalar or SIMD builds with zero heap
+/// allocations. Empty or all-zero slices return `Ok(+0.0)`.
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::sum_f32_to_f64;
+///
+/// assert_eq!(sum_f32_to_f64(&[])?, 0.0);
+/// assert_eq!(sum_f32_to_f64(&[1.25_f32, -0.5, 2.25])?, 3.0);
+/// # Ok::<(), linearspan_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the earliest non-finite entry of `x`.
+#[inline]
+pub fn sum_f32_to_f64(x: &[f32]) -> Result<f64> {
+    if x.is_empty() {
+        return Ok(0.0);
+    }
+    let total = sum_f32_to_f64_tree16(x, Par::Seq);
+    if !total.is_finite() {
+        return invalid_sum_f32(x);
+    }
+    Ok(total)
 }
 
 fn long_dot(a: &[f64], b: &[f64]) -> Option<f64> {
@@ -552,9 +1149,13 @@ pub fn dot_4way(a: &[f64], b: &[f64]) -> Result<Option<f64>> {
 }
 
 /// Compute the widening Euclidean inner product $\sum_i \mathrm{f64}(a_i)\,\mathrm{f64}(b_i)$
-/// of two equal-length `f32` slices using four ordered `f64` accumulators.
-/// Each finite product is exact after widening. Separate multiply and add
-/// therefore preserve the `mul_add` result for each term.
+/// of two equal-length `f32` slices.
+///
+/// Below 512 entries, uses four ordered `f64` accumulators (`Tree-4`) with a separate remainder
+/// sum `((s0 + s1) + (s2 + s3)) + rem`. At 512 entries and above, uses the canonical `Tree-16`
+/// (`B = 512`, `L = 16`) fixed block-reduction tree for `0`-ULP cross-ISA and alignment
+/// invariance. Each finite `f32` product is exact (at most 48 significant bits) after widening
+/// to `f64`, so separate multiply-and-add and `mul_add` agree bit-for-bit.
 ///
 /// # Errors
 ///
@@ -564,7 +1165,11 @@ pub fn dot_4way(a: &[f64], b: &[f64]) -> Result<Option<f64>> {
 pub fn dot_f32(a: &[f32], b: &[f32]) -> Result<f64> {
     check_len2(a.len(), b.len(), "dot_f32 product")?;
 
-    let sum = crate::simd::try_dot_f32_simd(a, b).unwrap_or_else(|| dot_f32_widened(a, b));
+    let sum = if a.len() >= TREE16_BLOCK {
+        dot_f32_tree16(a, b, Par::Seq)
+    } else {
+        crate::simd::try_dot_f32_simd(a, b).unwrap_or_else(|| dot_f32_widened(a, b))
+    };
     if !sum.is_finite() {
         return invalid_dot_f32(a, b);
     }
@@ -615,9 +1220,13 @@ fn dot_f32_widened(a: &[f32], b: &[f32]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use linearspan_core::Error;
+    use linearspan_core::{Error, Par};
 
-    use super::{compensated_dot, dot, dot_f32, weighted_dot};
+    use super::{
+        asum, asum_block_16, asum_tree16, compensated_dot, dot, dot_f32, dot_f32_tree16, nrm2,
+        nrm2_block_16, nrm2_tree16, reduce_blocks_par, reduce_lanes_16, sum, sum_block_16,
+        sum_f32_to_f64, sum_f32_to_f64_block_16, sum_f32_to_f64_tree16, sum_tree16, weighted_dot,
+    };
 
     const fn pow2(exp: i32) -> f64 {
         f64::from_bits(((1023 + exp) as u64) << 52)
@@ -1354,6 +1963,366 @@ mod tests {
                     index: 1,
                 })
             );
+        }
+    }
+
+    fn ref_tree16_blocks<T>(x: &[T], eval_leaf: &impl Fn(&[T]) -> f64) -> f64 {
+        if x.is_empty() {
+            return 0.0;
+        }
+        let blocks = x.len().div_ceil(512);
+        if blocks == 1 {
+            return eval_leaf(x);
+        }
+        let p = blocks.next_power_of_two() / 2;
+        let mid = p * 512;
+        ref_tree16_blocks(&x[..mid], eval_leaf) + ref_tree16_blocks(&x[mid..], eval_leaf)
+    }
+
+    fn ref_leaf_16<T: Copy>(x: &[T], step: impl Fn(f64, T) -> f64) -> f64 {
+        let mut s = [0.0_f64; 16];
+        for (i, &v) in x.iter().enumerate() {
+            s[i % 16] = step(s[i % 16], v);
+        }
+        reduce_lanes_16(s)
+    }
+
+    #[test]
+    fn tree16_short_block_identity_matches_full_16_lanes_bitwise() {
+        let vals_f64 = [
+            -0.0,
+            0.0,
+            1.0,
+            -1.0,
+            f64::from_bits(1),
+            -f64::from_bits(3),
+            f64::MIN_POSITIVE,
+            3.25,
+            -7.5,
+            0.125,
+            -0.125,
+            1e10,
+            -1e10,
+            2.5,
+            -0.0,
+            4.75,
+        ];
+        let vals_f32 = [
+            -0.0_f32,
+            0.0,
+            1.0,
+            -1.0,
+            f32::from_bits(1),
+            -f32::from_bits(5),
+            f32::MIN_POSITIVE,
+            3.25,
+            -7.5,
+            0.125,
+            -0.125,
+            1e5,
+            -1e5,
+            2.5,
+            -0.0,
+            4.75,
+        ];
+        for m in 0..=16 {
+            let s64 = &vals_f64[..m];
+            let s32 = &vals_f32[..m];
+            assert_eq!(
+                sum_block_16(s64).to_bits(),
+                ref_leaf_16(s64, |acc, v| acc + v).to_bits(),
+                "sum short m={m}"
+            );
+            assert_eq!(
+                asum_block_16(s64).to_bits(),
+                ref_leaf_16(s64, |acc, v| acc + v.abs()).to_bits(),
+                "asum short m={m}"
+            );
+            let (q_got, or_got) = nrm2_block_16(s64);
+            let q_ref = ref_leaf_16(s64, |acc, v| v.mul_add(v, acc));
+            let or_ref = s64.iter().fold(0_u64, |bits, v| bits | v.to_bits());
+            assert_eq!(q_got.to_bits(), q_ref.to_bits(), "nrm2 short m={m}");
+            assert_eq!(or_got, or_ref, "nrm2 or_bits m={m}");
+            assert_eq!(
+                sum_f32_to_f64_block_16(s32).to_bits(),
+                ref_leaf_16(s32, |acc, v| acc + f64::from(v)).to_bits(),
+                "sum_f32 short m={m}"
+            );
+        }
+        // All -0.0 inputs canonically produce +0.0 (`to_bits() == 0`).
+        for m in 0..=16 {
+            let neg_z64 = vec![-0.0_f64; m];
+            let neg_z32 = vec![-0.0_f32; m];
+            assert_eq!(sum(&neg_z64).unwrap().to_bits(), 0);
+            assert_eq!(asum(&neg_z64).unwrap().to_bits(), 0);
+            assert_eq!(nrm2(&neg_z64).unwrap().to_bits(), 0);
+            assert_eq!(sum_f32_to_f64(&neg_z32).unwrap().to_bits(), 0);
+        }
+    }
+
+    #[test]
+    fn tree16_reductions_match_recursive_reference_across_lengths_and_alignments() {
+        let lengths: &[usize] = if cfg!(miri) {
+            &[0, 1, 2, 4, 7, 8, 15, 16, 17, 33, 511, 512, 513]
+        } else {
+            &[
+                0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 511,
+                512, 513, 527, 1024, 1029, 2048,
+            ]
+        };
+        let offsets: &[usize] = if cfg!(miri) { &[0, 3] } else { &[0, 1, 3, 7] };
+        let max_n = *lengths.last().unwrap() + 8;
+
+        let raw64: Vec<f64> = (0..max_n)
+            .map(|i| match i % 13 {
+                1 => -0.0,
+                2 => 0.0,
+                3 => f64::from_bits(1),
+                4 => -f64::from_bits(1),
+                _ => ((i * 37 + 11) % 97) as f64 / 19.0 - 2.5,
+            })
+            .collect();
+        let raw32_a: Vec<f32> = (0..max_n)
+            .map(|i| match i % 11 {
+                0 => -0.0_f32,
+                1 => f32::from_bits(1),
+                2 => -f32::from_bits(3),
+                _ => ((i * 29 + 7) % 83) as f32 / 13.0 - 3.0,
+            })
+            .collect();
+        let raw32_b: Vec<f32> = (0..max_n)
+            .map(|i| 1.25_f32 - ((i * 19 + 5) % 67) as f32 / 17.0)
+            .collect();
+
+        for &n in lengths {
+            let x = &raw64[..n];
+            let a32 = &raw32_a[..n];
+            let b32 = &raw32_b[..n];
+
+            let want_sum = ref_tree16_blocks(x, &|blk| ref_leaf_16(blk, |acc, v| acc + v));
+            let want_asum = ref_tree16_blocks(x, &|blk| ref_leaf_16(blk, |acc, v| acc + v.abs()));
+            let want_q = ref_tree16_blocks(x, &|blk| ref_leaf_16(blk, |acc, v| v.mul_add(v, acc)));
+            let want_nrm2 = want_q.sqrt();
+            let want_sf32 =
+                ref_tree16_blocks(a32, &|blk| ref_leaf_16(blk, |acc, v| acc + f64::from(v)));
+
+            for &off in offsets {
+                let mut pad64 = vec![f64::NAN; n + 8];
+                pad64[off..off + n].copy_from_slice(x);
+                let sx = &pad64[off..off + n];
+
+                let mut pad32_a = vec![f32::NAN; n + 8];
+                let mut pad32_b = vec![f32::NAN; n + 8];
+                pad32_a[off..off + n].copy_from_slice(a32);
+                pad32_b[off..off + n].copy_from_slice(b32);
+                let sa32 = &pad32_a[off..off + n];
+                let sb32 = &pad32_b[off..off + n];
+
+                assert_eq!(sum(sx).unwrap().to_bits(), want_sum.to_bits(), "sum n={n}");
+                assert_eq!(
+                    asum(sx).unwrap().to_bits(),
+                    want_asum.to_bits(),
+                    "asum n={n}"
+                );
+                assert_eq!(
+                    nrm2(sx).unwrap().to_bits(),
+                    want_nrm2.to_bits(),
+                    "nrm2 n={n}"
+                );
+                assert_eq!(
+                    sum_f32_to_f64(sa32).unwrap().to_bits(),
+                    want_sf32.to_bits(),
+                    "sum_f32_to_f64 n={n}"
+                );
+
+                if n >= 512 {
+                    let pairs: Vec<(f32, f32)> =
+                        sa32.iter().copied().zip(sb32.iter().copied()).collect();
+                    let want_df32 = ref_tree16_blocks(&pairs, &|blk| {
+                        ref_leaf_16(blk, |acc, (u, v)| acc + f64::from(u) * f64::from(v))
+                    });
+                    assert_eq!(
+                        dot_f32(sa32, sb32).unwrap().to_bits(),
+                        want_df32.to_bits(),
+                        "dot_f32 tree16 n={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tree16_reductions_handle_extreme_scales_overflow_and_non_finite() {
+        let tiny = f64::from_bits(1);
+
+        // sum: finite Tree-16 cancellation stays on the fast path; genuine cancelling
+        // intermediate overflow (`+Inf + -Inf = NaN` or `+Inf + -MAX = +Inf`) triggers
+        // ExactAccumulator recovery; true overflow fails closed.
+        assert_eq!(sum(&[f64::MAX, 1.0, -f64::MAX]).unwrap(), 0.0);
+        assert_eq!(
+            sum(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, 1.0]).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            sum(&[f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, tiny])
+                .unwrap()
+                .to_bits(),
+            1
+        );
+        assert_eq!(sum(&[f64::MAX, f64::MAX, -f64::MAX]).unwrap(), f64::MAX);
+        assert!(matches!(
+            sum(&[f64::MAX, f64::MAX]),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        // asum: genuine overflow fails closed; subnormals & signed zeros stay exact.
+        assert_eq!(asum(&[-tiny, tiny]).unwrap(), f64::from_bits(2));
+        assert!(matches!(
+            asum(&[f64::MAX, -f64::MAX]),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        // nrm2: subnormals, 2^-450 / 2^450 boundaries, 1e-308 / 1e307 scales, f64::MAX boundary.
+        assert_eq!(nrm2(&[tiny]).unwrap().to_bits(), 1);
+        assert_eq!(nrm2(&[-tiny]).unwrap().to_bits(), 1);
+        assert_eq!(nrm2(&[3.0 * tiny, -4.0 * tiny]).unwrap(), 5.0 * tiny);
+        assert_eq!(nrm2(&[pow2(-450)]).unwrap(), pow2(-450));
+        assert_eq!(nrm2(&[pow2(450)]).unwrap(), pow2(450));
+        for scale in [1e-308, 1e-200, 1e200, 1e307] {
+            let got = nrm2(&[3.0 * scale, -4.0 * scale]).unwrap();
+            assert!((got / (5.0 * scale) - 1.0).abs() <= 4.0 * f64::EPSILON);
+        }
+        // Borderline f64::MAX Pythagorean rounding resolves via single integer rounding.
+        assert_eq!(nrm2(&[f64::MAX, pow2(997)]).unwrap(), f64::MAX);
+        assert!(matches!(
+            nrm2(&[f64::MAX, pow2(998)]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            nrm2(&[1.5e308, 1.5e308]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        // Multi-block extreme-scale nrm2 (> 512 elems, stack chunk rescaling).
+        let big_len = if cfg!(miri) { 520 } else { 1030 };
+        let huge_vec = vec![pow2(600); big_len];
+        let tiny_vec = vec![pow2(-600); big_len];
+        let expected_huge = (big_len as f64).sqrt() * pow2(600);
+        let expected_tiny = (big_len as f64).sqrt() * pow2(-600);
+        assert!((nrm2(&huge_vec).unwrap() / expected_huge - 1.0).abs() <= 8.0 * f64::EPSILON);
+        assert!((nrm2(&tiny_vec).unwrap() / expected_tiny - 1.0).abs() <= 8.0 * f64::EPSILON);
+
+        // sum_f32_to_f64: f32::MAX and f32 subnormals never overflow or lose precision.
+        let max32 = vec![f32::MAX; 600];
+        assert_eq!(sum_f32_to_f64(&max32).unwrap(), 600.0 * f64::from(f32::MAX));
+        let sub32 = [f32::from_bits(1); 17];
+        assert_eq!(
+            sum_f32_to_f64(&sub32).unwrap(),
+            17.0 * f64::from(f32::from_bits(1))
+        );
+
+        // Non-finite fail-closed at earliest index for all four functions.
+        for bad64 in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for idx in [0_usize, 5, 16, 513] {
+                let mut v = vec![1.0_f64; idx + 4];
+                v[idx] = bad64;
+                assert_eq!(
+                    sum(&v),
+                    Err(Error::NonFiniteInput {
+                        name: "x".to_owned(),
+                        index: idx,
+                    })
+                );
+                assert_eq!(
+                    asum(&v),
+                    Err(Error::NonFiniteInput {
+                        name: "x".to_owned(),
+                        index: idx,
+                    })
+                );
+                assert_eq!(
+                    nrm2(&v),
+                    Err(Error::NonFiniteInput {
+                        name: "x".to_owned(),
+                        index: idx,
+                    })
+                );
+            }
+        }
+        for bad32 in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for idx in [0_usize, 5, 16, 513] {
+                let mut v = vec![1.0_f32; idx + 4];
+                v[idx] = bad32;
+                assert_eq!(
+                    sum_f32_to_f64(&v),
+                    Err(Error::NonFiniteInput {
+                        name: "x".to_owned(),
+                        index: idx,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dyadic_super_chunk_parallel_reduction_is_bitwise_identical_to_sequential() {
+        // Verify BlockTree dyadic super-chunk associativity across all tricky block counts
+        // K in [1..=129] (spanning G = 1, 2, 4, M in [1..=64], odd/prime/pow2+-1 counts).
+        let block_counts: &[usize] = if cfg!(miri) {
+            &[1, 2, 3, 5, 7, 64, 65]
+        } else {
+            &[
+                1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 100, 128, 129,
+            ]
+        };
+        let eval = |q: usize| -> f64 {
+            let sign = if q % 3 < 1 { -1.0 } else { 1.0 };
+            sign * (1.0 + ((q * 29 + 7) % 101) as f64 / 31.0) * pow2((q % 11) as i32 - 5)
+        };
+        for &k in block_counts {
+            let seq = reduce_blocks_par(Par::Seq, k, eval);
+            for par in [
+                Par::Auto,
+                Par::Threads(1),
+                Par::Threads(2),
+                Par::Threads(3),
+                Par::Threads(4),
+                Par::Threads(8),
+            ] {
+                let got = reduce_blocks_par(par, k, eval);
+                assert_eq!(got.to_bits(), seq.to_bits(), "K={k} par={par:?}");
+            }
+        }
+
+        // End-to-end 1T == NT bitwise equality on Tree-16 slice drivers.
+        let n = if cfg!(miri) { 1030 } else { 65 * 512 + 19 };
+        let x: Vec<f64> = (0..n)
+            .map(|i| ((i * 43 + 13) % 127) as f64 / 29.0 - 2.125)
+            .collect();
+        let a32: Vec<f32> = (0..n)
+            .map(|i| ((i * 31 + 7) % 89) as f32 / 17.0 - 2.5)
+            .collect();
+        let b32: Vec<f32> = (0..n)
+            .map(|i| 1.5_f32 - ((i * 23 + 3) % 71) as f32 / 19.0)
+            .collect();
+
+        let s_seq = sum_tree16(&x, Par::Seq);
+        let a_seq = asum_tree16(&x, Par::Seq);
+        let n_seq = nrm2_tree16(&x, Par::Seq);
+        let sf_seq = sum_f32_to_f64_tree16(&a32, Par::Seq);
+        let df_seq = dot_f32_tree16(&a32, &b32, Par::Seq);
+        for par in [
+            Par::Threads(2),
+            Par::Threads(3),
+            Par::Threads(4),
+            Par::Threads(8),
+        ] {
+            assert_eq!(sum_tree16(&x, par).to_bits(), s_seq.to_bits());
+            assert_eq!(asum_tree16(&x, par).to_bits(), a_seq.to_bits());
+            let n_par = nrm2_tree16(&x, par);
+            assert_eq!(n_par.0.to_bits(), n_seq.0.to_bits());
+            assert_eq!(n_par.1, n_seq.1);
+            assert_eq!(sum_f32_to_f64_tree16(&a32, par).to_bits(), sf_seq.to_bits());
+            assert_eq!(dot_f32_tree16(&a32, &b32, par).to_bits(), df_seq.to_bits());
         }
     }
 }

@@ -197,6 +197,13 @@ fn serial_parts(values: &[f64]) -> (f64, f64) {
 /// original squares. A norm that rounds above `f64::MAX` returns positive
 /// infinity.
 ///
+/// This routine is a pure-safe scalar primitive guaranteeing `0`-ULP
+/// cross-ISA invariance across all target architectures and SIMD feature
+/// configurations: on ordinary scales $(2^{-450}, 2^{450})$ the fast paths
+/// certify `0`-ULP bitwise parity with sequential compensated summation,
+/// and at extreme scales the norm is rounded once from exact integer
+/// squares.
+///
 /// - An empty slice has length `0.0`.
 /// - Any `NaN` component yields `f64::NAN`.
 /// - Otherwise, any infinite component yields `f64::INFINITY`.
@@ -803,6 +810,11 @@ pub fn inf_norm(values: &[f64]) -> f64 {
 /// Uses compensated summation in the common case with an exact fixed-point replay near
 /// rounding midpoints or the overflow boundary so finite sums round once. A norm that rounds
 /// above `f64::MAX` returns `f64::INFINITY`.
+///
+/// This routine is a pure-safe scalar primitive guaranteeing `0`-ULP cross-ISA invariance
+/// across all target architectures and SIMD feature configurations by rounding finite sums
+/// once via [`ExactAccumulator`] whenever the compensated fast path cannot certify midpoint
+/// separation.
 ///
 /// - An empty slice has norm `0.0`.
 /// - Any `NaN` component yields `f64::NAN`.

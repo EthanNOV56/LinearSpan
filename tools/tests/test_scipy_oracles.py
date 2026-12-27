@@ -361,3 +361,35 @@ class V014OracleTests(unittest.TestCase):
         for name, tol, errors in results:
             for key, err in errors.items():
                 self.assertLessEqual(err, tol, f"{name}: {key}={err:.3e} > {tol:.3e}")
+
+    def test_det_reduce_scipy_payload_protocol_and_checks(self):
+        rng = np.random.default_rng(42)
+        n = 1029
+        x = rng.standard_normal(n)
+        xf32 = x.astype(np.float32).astype(np.float64)
+        y0 = rng.standard_normal(n)
+        alpha = -1.75
+        buf = bytearray()
+        _pack_vec(buf, x)
+        _pack_vec(buf, xf32)
+        _pack_vec(buf, y0)
+        _pack_vec(
+            buf,
+            [
+                alpha,
+                float(np.sum(x)),
+                float(la.blas.dasum(x)),
+                float(la.blas.dnrm2(x)),
+                13e200,
+                13e-200,
+                float(np.sum(xf32)),
+            ],
+        )
+        _pack_vec(buf, y0 + alpha * xf32)
+
+        results, trailing = _run_suite_with_payload(oracle.det_reduce_scipy, bytes(buf))
+        self.assertEqual(trailing, b"")
+        self.assertEqual(len(results), 1)
+        for name, tol, errors in results:
+            for key, err in errors.items():
+                self.assertLessEqual(err, tol, f"{name}: {key}={err:.3e} > {tol:.3e}")

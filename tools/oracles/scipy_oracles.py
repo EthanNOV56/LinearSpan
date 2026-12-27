@@ -1007,6 +1007,25 @@ def wave4_scipy():
         )
 
 
+def det_reduce_scipy():
+    # Deterministic Tree-16 BLAS-1 reductions and fused f32 -> f64 kernels (Issue #42).
+    n = 1029
+    x = read(n)
+    xf32 = read(n)
+    y0 = read(n)
+    alpha, s, a, n2, n2_hi, n2_lo, sf32 = read(7).tolist()
+    y_axpy = read(n)
+    yield "BLAS-1 det_reduce 1029", 1e-13, dict(
+        sum=relative(s, float(np.sum(x))),
+        asum=relative(a, float(la.blas.dasum(x))),
+        nrm2=relative(n2, float(la.blas.dnrm2(x))),
+        nrm2_hi=relative(n2_hi, 13e200),
+        nrm2_lo=relative(n2_lo, 13e-200),
+        sum_f32_to_f64=relative(sf32, float(np.sum(xf32))),
+        axpy_f32_to_f64=relative(y_axpy, y0 + alpha * xf32),
+    )
+
+
 def exact_solve(a, b):
     """Exact Gauss-Jordan solve of A x = b over Fraction with residual check."""
     n = len(b)
@@ -1131,7 +1150,14 @@ def main():
     print(f"=== LinearSpan vs NumPy {np.__version__} / SciPy {scipy.__version__} ===")
     print(f"{'Case':24} {'State':5} {'Tolerance':>9}  Errors (relative unless marked _abs)")
     passed, total = report(
-        dense, spectra, matrix_equations, structured, v014_scipy, extended_scipy, wave4_scipy
+        dense,
+        spectra,
+        matrix_equations,
+        structured,
+        v014_scipy,
+        extended_scipy,
+        wave4_scipy,
+        det_reduce_scipy,
     )
     nist()
     print("=== Analytic and rational checks ===")

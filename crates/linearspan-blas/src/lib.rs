@@ -2,7 +2,8 @@
 //!
 //! ## Additional BLAS operations
 //!
-//! - **Checked vector ops and compensated inner products:** [`vec_add_in_place`],
+//! - **Checked vector ops, deterministic `Tree-16` reductions, and widening `f32 -> f64` ops:**
+//!   [`sum`], [`asum`], [`nrm2`], [`sum_f32_to_f64`], [`axpy_f32_to_f64`], [`vec_add_in_place`],
 //!   [`vec_sub_in_place`], [`vec_add_into`], [`vec_sub_into`], [`scale_into`],
 //!   [`hadamard_mul_into`], [`argmax_abs`], [`xpby`], [`compensated_dot`], and [`weighted_dot`].
 //! - **Blocked tile transposes:** [`transpose_tile_col_to_row`],
@@ -42,10 +43,11 @@ mod products;
 mod simd;
 
 pub use blas1::{
-    argmax_abs, axpy, compensated_dot, dot, dot_f32, hadamard_mul_into, l1d_tile_row_stride, scal,
-    scale_into, transpose_tile_col_to_row, transpose_tile_col_to_row_widening,
-    transpose_tile_row_to_col, transpose_tile_row_to_col_widening, vec_add_in_place, vec_add_into,
-    vec_sub_in_place, vec_sub_into, weighted_dot, widen_f32_to_f64, xpby,
+    argmax_abs, asum, axpy, axpy_f32_to_f64, compensated_dot, dot, dot_f32, hadamard_mul_into,
+    l1d_tile_row_stride, nrm2, scal, scale_into, sum, sum_f32_to_f64, transpose_tile_col_to_row,
+    transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
+    transpose_tile_row_to_col_widening, vec_add_in_place, vec_add_into, vec_sub_in_place,
+    vec_sub_into, weighted_dot, widen_f32_to_f64, xpby,
 };
 #[doc(hidden)]
 pub use blas2::compensated_sym_lower_residual_eft;

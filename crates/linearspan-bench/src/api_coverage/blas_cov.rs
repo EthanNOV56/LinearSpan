@@ -47,6 +47,21 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
         .zip(yf32.iter())
         .map(|(&a, &b)| f64::from(a) * f64::from(b))
         .sum();
+    let sum_ls = blas::sum(x.as_slice()).map_err(|e| e.to_string())?;
+    let sum_ref: f64 = x.as_slice().iter().copied().sum();
+    let asum_ls = blas::asum(x.as_slice()).map_err(|e| e.to_string())?;
+    let asum_ref: f64 = x.as_slice().iter().copied().map(f64::abs).sum();
+    let nrm2_ls = blas::nrm2(x.as_slice()).map_err(|e| e.to_string())?;
+    let nrm2_ref = linearspan::l2_norm(x.as_slice());
+    let sf32_ls = blas::sum_f32_to_f64(&xf32).map_err(|e| e.to_string())?;
+    let sf32_ref: f64 = xf32.iter().map(|&v| f64::from(v)).sum();
+    let mut y_axpy_f32 = y.as_slice().to_vec();
+    blas::axpy_f32_to_f64(2.25, &xf32, &mut y_axpy_f32).map_err(|e| e.to_string())?;
+    let y_axpy_f32_ref: Vec<f64> = xf32
+        .iter()
+        .zip(y.as_slice())
+        .map(|(&a, &b)| 2.25_f64.mul_add(f64::from(a), b))
+        .collect();
 
     let mut y_axpy = y.as_slice().to_vec();
     blas::axpy(2.25, x.as_slice(), &mut y_axpy).map_err(|e| e.to_string())?;
@@ -112,6 +127,11 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
 
     let e_b1 = rel_scalar(wd, wd_ref)
         .max(rel_scalar(df32, df32_ref))
+        .max(rel_scalar(sum_ls, sum_ref))
+        .max(rel_scalar(asum_ls, asum_ref))
+        .max(rel_scalar(nrm2_ls, nrm2_ref))
+        .max(rel_scalar(sf32_ls, sf32_ref))
+        .max(rel_vec_diff(&y_axpy_f32, &y_axpy_f32_ref))
         .max(rel_vec_diff(&y_axpy, &y_axpy_ref))
         .max(rel_vec_diff(&x_scal, &dst))
         .max(rel_vec_diff(&va_ip, &va_in))
@@ -151,6 +171,12 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
                 let r1 = blas::weighted_dot(x.as_slice(), y.as_slice(), w.as_slice())
                     .map_err(|e| e.to_string())?;
                 let r2 = blas::dot_f32(&xf32, &yf32).map_err(|e| e.to_string())?;
+                let r3 = blas::sum(x.as_slice()).map_err(|e| e.to_string())?;
+                let r4 = blas::asum(x.as_slice()).map_err(|e| e.to_string())?;
+                let r5 = blas::nrm2(x.as_slice()).map_err(|e| e.to_string())?;
+                let r6 = blas::sum_f32_to_f64(&xf32).map_err(|e| e.to_string())?;
+                y_axpy_f32.copy_from_slice(y.as_slice());
+                blas::axpy_f32_to_f64(2.25, &xf32, &mut y_axpy_f32).map_err(|e| e.to_string())?;
                 y_axpy.copy_from_slice(y.as_slice());
                 blas::axpy(2.25, x.as_slice(), &mut y_axpy).map_err(|e| e.to_string())?;
                 blas::scal(-1.5, &mut y_axpy);
@@ -175,7 +201,20 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
                 blas::transpose_tile_row_to_col_widening(src_f32_rm.as_ref(), dst_w_cm.as_mut())
                     .map_err(|e| e.to_string())?;
                 black_box((
-                    r1, r2, am, &y_axpy, &dst, &had, &widened, &dst_cm, &dst_w_cm,
+                    r1,
+                    r2,
+                    r3,
+                    r4,
+                    r5,
+                    r6,
+                    am,
+                    &y_axpy_f32,
+                    &y_axpy,
+                    &dst,
+                    &had,
+                    &widened,
+                    &dst_cm,
+                    &dst_w_cm,
                 ));
                 Ok(())
             },

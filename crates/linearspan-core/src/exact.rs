@@ -874,6 +874,11 @@ impl NeumaierSum {
 /// fallback to the exact 2176-bit [`ExactAccumulator`] under catastrophic cancellation or
 /// intermediate overflow.
 ///
+/// This routine is a pure-safe scalar compensated / single-rounded primitive whose sequential
+/// IEEE-754 addition order and [`ExactAccumulator`] fallback guarantee `0`-ULP bitwise-identical
+/// results across all target ISAs (`Scalar == NEON == AVX2 == AVX-512`) and SIMD feature
+/// configurations.
+///
 /// # Errors
 ///
 /// Returns [`Error::NonFiniteInput`] if any entry of `values` is `NaN` or infinite (at the

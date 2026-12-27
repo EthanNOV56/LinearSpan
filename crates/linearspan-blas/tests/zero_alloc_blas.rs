@@ -12,13 +12,14 @@ use linearspan_blas::blas3::{syr2k_lower_into, syrk_lower_into};
 use linearspan_blas::{
     LowRankPlusDiag, apply_block_householder_left_in_place,
     apply_block_householder_transpose_left_in_place, apply_givens_cols, apply_givens_rows,
-    argmax_abs, build_block_householder_t, compensated_dot, compensated_gemv_into,
-    compensated_gemv_t_into, compensated_sym_lower_residual_eft, compensated_symv_lower_into,
-    frobenius_inner, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame, gemmt_upper_into,
-    gemmt_upper_into_with_frame, gemmt_workspace_bytes, gemv_into, gemv_t_into, ger_into,
-    givens_rotation, gram_xtwx_into, gram_xtx_into, hadamard_mul_into, householder_reflector,
-    l1d_tile_row_stride, mat_add_into, mat_axpy_in_place, mat_scal_in_place, mat_sub_into,
-    mirror_lower_to_upper_in_place, mirror_upper_to_lower_in_place, quad_form, scale_into,
+    argmax_abs, asum, axpy_f32_to_f64, build_block_householder_t, compensated_dot,
+    compensated_gemv_into, compensated_gemv_t_into, compensated_sym_lower_residual_eft,
+    compensated_symv_lower_into, dot_f32, frobenius_inner, gemm_into, gemmt_lower_into,
+    gemmt_lower_into_with_frame, gemmt_upper_into, gemmt_upper_into_with_frame,
+    gemmt_workspace_bytes, gemv_into, gemv_t_into, ger_into, givens_rotation, gram_xtwx_into,
+    gram_xtx_into, hadamard_mul_into, householder_reflector, l1d_tile_row_stride, mat_add_into,
+    mat_axpy_in_place, mat_scal_in_place, mat_sub_into, mirror_lower_to_upper_in_place,
+    mirror_upper_to_lower_in_place, nrm2, quad_form, scale_into, sum, sum_f32_to_f64,
     symmetrize_in_place, symv_into, syr_into, syr2_into, syrk_into, syrk_plus_diag_into, trace,
     transpose_tile_col_to_row, transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
     transpose_tile_row_to_col_widening, trmm_lower_left_in_place, trmm_lower_left_into,
@@ -816,6 +817,70 @@ fn main() {
             snapshot(),
             before,
             "checked BLAS-1/2/mat_ops routines performed unexpected heap allocations"
+        );
+    }
+
+    // 8b. Deterministic Tree-16 BLAS-1 reductions (`sum`, `asum`, `nrm2`, `sum_f32_to_f64`,
+    //     long `dot_f32`) and fused `axpy_f32_to_f64` perform strictly 0 heap allocations across
+    //     fast, cancelling-overflow, extreme-scale rescaled, and slow-preflight paths.
+    {
+        let n_t16 = if cfg!(miri) { 520 } else { 1037 };
+        let x64: Vec<f64> = (0..n_t16)
+            .map(|i| ((i * 29 + 7) % 97) as f64 / 19.0 - 2.5)
+            .collect();
+        let x64_huge: Vec<f64> = (0..n_t16)
+            .map(|i| {
+                if i & 1 == 0 {
+                    2.0_f64.powi(600)
+                } else {
+                    -2.0_f64.powi(600)
+                }
+            })
+            .collect();
+        let x64_tiny: Vec<f64> = (0..n_t16).map(|_| 2.0_f64.powi(-600)).collect();
+        let x64_cancel = [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, 1.5];
+        let x64_max_edge = [f64::MAX, 2.0_f64.powi(997)];
+        let xf32: Vec<f32> = (0..n_t16)
+            .map(|i| ((i * 17 + 3) % 61) as f32 * 0.25 - 7.5)
+            .collect();
+        let yf32: Vec<f32> = (0..n_t16)
+            .map(|i| 1.25_f32 - ((i * 13 + 5) % 53) as f32 * 0.125)
+            .collect();
+        let mut y_axpy = x64.clone();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            let s1 = sum(&x64).unwrap();
+            let s2 = sum(&x64_cancel).unwrap();
+            let a1 = asum(&x64).unwrap();
+            let n1 = nrm2(&x64).unwrap();
+            let n2 = nrm2(&x64_huge).unwrap();
+            let n3 = nrm2(&x64_tiny).unwrap();
+            let n4 = nrm2(&x64_max_edge).unwrap();
+            let sf = sum_f32_to_f64(&xf32).unwrap();
+            let df = dot_f32(&xf32, &yf32).unwrap();
+            y_axpy.copy_from_slice(&x64);
+            axpy_f32_to_f64(-1.375, &xf32, &mut y_axpy).unwrap();
+            let mut y_slow = [-f64::MAX, 1.0, 2.0];
+            axpy_f32_to_f64(f64::MAX, &[2.0_f32, 0.0, 0.0], &mut y_slow).unwrap();
+            assert!(
+                s1.is_finite()
+                    && s2 == 1.5
+                    && a1.is_finite()
+                    && n1.is_finite()
+                    && n2.is_finite()
+                    && n3.is_finite()
+                    && n4 == f64::MAX
+                    && sf.is_finite()
+                    && df.is_finite()
+                    && y_slow[0] == f64::MAX
+            );
+            std::hint::black_box((&y_axpy, &y_slow));
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "Tree-16 reductions / axpy_f32_to_f64 performed unexpected heap allocations"
         );
     }
 

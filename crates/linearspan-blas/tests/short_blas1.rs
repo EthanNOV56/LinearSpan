@@ -16,6 +16,25 @@ use linearspan_blas::{
 use linearspan_core::{Error, Mat, Par, Workspace};
 
 fn ref_dot_f32(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() >= 512 {
+        fn tree16(x: &[f32], y: &[f32]) -> f64 {
+            let blocks = x.len().div_ceil(512);
+            if blocks == 1 {
+                let mut s = [0.0_f64; 16];
+                for (i, (&u, &v)) in x.iter().zip(y).enumerate() {
+                    s[i % 16] += f64::from(u) * f64::from(v);
+                }
+                let l0 = (s[0] + s[4]) + (s[8] + s[12]);
+                let l1 = (s[1] + s[5]) + (s[9] + s[13]);
+                let l2 = (s[2] + s[6]) + (s[10] + s[14]);
+                let l3 = (s[3] + s[7]) + (s[11] + s[15]);
+                return (l0 + l1) + (l2 + l3);
+            }
+            let mid = (blocks.next_power_of_two() / 2) * 512;
+            tree16(&x[..mid], &y[..mid]) + tree16(&x[mid..], &y[mid..])
+        }
+        return tree16(a, b);
+    }
     let mut s = [0.0_f64; 4];
     let end = a.len() / 4 * 4;
     for i in (0..end).step_by(4) {

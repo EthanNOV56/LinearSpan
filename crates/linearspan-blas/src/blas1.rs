@@ -4,7 +4,7 @@
 mod reduce;
 mod transpose;
 
-pub use reduce::{compensated_dot, dot, dot_f32, weighted_dot};
+pub use reduce::{asum, compensated_dot, dot, dot_f32, nrm2, sum, sum_f32_to_f64, weighted_dot};
 #[doc(hidden)]
 pub use reduce::{dot_4way, ordered_dot};
 pub use transpose::{
@@ -67,8 +67,11 @@ pub fn scal(alpha: f64, x: &mut [f64]) {
 // Exponents strictly below 2046 (|v| < 2^1023, i.e. <= f64::MAX / 2) guarantee finite operands
 // whose sum or difference cannot exceed f64::MAX. Exponents strictly below 1534 (|v| < 2^511)
 // guarantee finite operands whose pairwise product satisfies |u * v| < 2^1022 <= f64::MAX / 2.
+// Exponents strictly below 1917 (|alpha| < 2^894) combined with finite f32 (|x| < 2^128) and
+// |y| < 2^1023 guarantee |alpha * f64(x) + y| < 2^1022 + 2^1023 < f64::MAX.
 const ADD_SAFE_EXP_LIMIT: u64 = 2046_u64 << 52;
 const MUL_SAFE_EXP_LIMIT: u64 = (1023 + 511) << 52;
+const AXPY_F32_ALPHA_SAFE_LIMIT: u64 = 1917_u64 << 52;
 
 #[inline(always)]
 const fn add_safe(v: f64) -> bool {
@@ -78,6 +81,16 @@ const fn add_safe(v: f64) -> bool {
 #[inline(always)]
 const fn mul_safe(v: f64) -> bool {
     (v.to_bits() & (u64::MAX >> 1)) < MUL_SAFE_EXP_LIMIT
+}
+
+#[inline(always)]
+const fn axpy_f32_alpha_safe(alpha: f64) -> bool {
+    (alpha.to_bits() & (u64::MAX >> 1)) < AXPY_F32_ALPHA_SAFE_LIMIT
+}
+
+#[inline(always)]
+const fn f32_finite_bits(v: f32) -> bool {
+    (v.to_bits() << 1) < 0xff00_0000
 }
 
 #[cold]
@@ -724,13 +737,129 @@ pub fn widen_f32_to_f64(src: &[f32], dst: &mut [f64]) -> Result<()> {
     Ok(())
 }
 
+#[inline(always)]
+fn axpy_f32_prescan_backward(x: &[f32], y: &[f64]) -> bool {
+    let n = x.len().min(y.len());
+    let (cx, rx) = x[..n].as_chunks::<4>();
+    let (cy, ry) = y[..n].as_chunks::<4>();
+    let mut ok = rx
+        .iter()
+        .zip(ry.iter())
+        .rev()
+        .fold(true, |acc, (&xi, &yi)| {
+            acc & f32_finite_bits(xi) & add_safe(yi)
+        });
+    for (vx, vy) in cx.iter().zip(cy.iter()).rev() {
+        ok &= f32_finite_bits(vx[0])
+            & f32_finite_bits(vx[1])
+            & f32_finite_bits(vx[2])
+            & f32_finite_bits(vx[3])
+            & add_safe(vy[0])
+            & add_safe(vy[1])
+            & add_safe(vy[2])
+            & add_safe(vy[3]);
+    }
+    ok
+}
+
+#[inline(always)]
+fn axpy_f32_commit_scalar(alpha: f64, x: &[f32], y: &mut [f64]) {
+    with_fma(
+        #[inline(always)]
+        || {
+            let n = x.len().min(y.len());
+            let (cx, rx) = x[..n].as_chunks::<4>();
+            let (cy, ry) = y[..n].as_chunks_mut::<4>();
+            for (vx, vy) in cx.iter().zip(cy.iter_mut()) {
+                vy[0] = alpha.mul_add(f64::from(vx[0]), vy[0]);
+                vy[1] = alpha.mul_add(f64::from(vx[1]), vy[1]);
+                vy[2] = alpha.mul_add(f64::from(vx[2]), vy[2]);
+                vy[3] = alpha.mul_add(f64::from(vx[3]), vy[3]);
+            }
+            for (&xi, yi) in rx.iter().zip(ry.iter_mut()) {
+                *yi = alpha.mul_add(f64::from(xi), *yi);
+            }
+        },
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn axpy_f32_to_f64_slow(alpha: f64, x: &[f32], y: &mut [f64]) -> Result<()> {
+    linearspan_core::validate_finite_slice_f32_named("x", x)?;
+    linearspan_core::validate_finite_slice_named("y", y)?;
+    if alpha == 0.0 {
+        return Ok(());
+    }
+    let ok = with_fma(
+        #[inline(always)]
+        || {
+            x.iter()
+                .zip(y.iter())
+                .all(|(&xi, &yi)| alpha.mul_add(f64::from(xi), yi).is_finite())
+        },
+    );
+    if !ok {
+        return Err(err_instability("axpy_f32_to_f64 entry overflows f64"));
+    }
+    axpy_f32_commit_scalar(alpha, x, y);
+    Ok(())
+}
+
+/// Update `y` in place via fused widening $y_i \leftarrow \mathrm{fma}(\alpha, \mathrm{f64}(x_i), y_i)$.
+///
+/// Every element of `x` is widened losslessly to `f64` and combined with `alpha` and `y[i]`
+/// using a single true IEEE-754 fused multiply-add (`alpha.mul_add(f64::from(x[i]), y[i])`),
+/// preserving the full 77-bit intermediate product before rounding once to binary64 and
+/// guaranteeing `0`-ULP bitwise parity across scalar and SIMD builds.
+///
+/// All inputs and potential overflows are checked before mutating `y`, so any error leaves `y`
+/// bitwise untouched. When `alpha == 0.0`, `x` and `y` are still validated for finiteness and
+/// `y` is left unmodified on success.
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::axpy_f32_to_f64;
+///
+/// let mut y = [1.0, -2.0, 0.5];
+/// axpy_f32_to_f64(2.5, &[2.0_f32, 4.0, -1.0], &mut y)?;
+/// assert_eq!(y, [6.0, 8.0, -2.0]);
+/// # Ok::<(), linearspan_core::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != y.len()`,
+/// [`Error::NonFiniteInput`] if `alpha`, any entry of `x`, or any entry of `y` is non-finite
+/// (checked in the order `alpha`, then earliest index in `x`, then earliest index in `y`),
+/// or [`Error::NumericalInstability`] if any `alpha.mul_add(f64::from(x[i]), y[i])` overflows
+/// `f64::MAX`.
+#[inline]
+pub fn axpy_f32_to_f64(alpha: f64, x: &[f32], y: &mut [f64]) -> Result<()> {
+    check_len2(x.len(), y.len(), "axpy_f32_to_f64 vector length")?;
+    if !alpha.is_finite() {
+        return Err(err_non_finite("alpha", 0));
+    }
+    if x.is_empty() {
+        return Ok(());
+    }
+    if !axpy_f32_alpha_safe(alpha) || !axpy_f32_prescan_backward(x, y) {
+        return axpy_f32_to_f64_slow(alpha, x, y);
+    }
+    if alpha != 0.0 {
+        axpy_f32_commit_scalar(alpha, x, y);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use linearspan_core::Error;
 
     use super::{
-        argmax_abs, axpy, dot, dot_f32, hadamard_mul_into, scal, scale_into, vec_add_in_place,
-        vec_add_into, vec_sub_in_place, vec_sub_into, widen_f32_to_f64, xpby,
+        argmax_abs, axpy, axpy_f32_to_f64, dot, dot_f32, hadamard_mul_into, scal, scale_into,
+        vec_add_in_place, vec_add_into, vec_sub_in_place, vec_sub_into, widen_f32_to_f64, xpby,
     };
 
     const fn pow2(exp: i32) -> f64 {
@@ -1078,5 +1207,154 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn axpy_f32_to_f64_preserves_strict_fma_tails_and_fails_closed() {
+        // Empty slices: finite alpha succeeds; non-finite alpha fails closed.
+        axpy_f32_to_f64(1.5, &[], &mut []).unwrap();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                axpy_f32_to_f64(bad, &[], &mut []),
+                Err(Error::NonFiniteInput {
+                    name: "alpha".to_owned(),
+                    index: 0,
+                })
+            );
+        }
+
+        // Dimension mismatch takes precedence over non-finite alpha/inputs.
+        let mut y_mis = [7.0_f64; 2];
+        assert!(matches!(
+            axpy_f32_to_f64(f64::NAN, &[f32::NAN], &mut y_mis),
+            Err(Error::DimensionMismatch {
+                expected: 1,
+                actual: 2,
+                ..
+            })
+        ));
+        assert_eq!(y_mis, [7.0, 7.0]);
+
+        // 77-bit FMA precision: alpha * f64(x) has 77 significant bits, so true FMA
+        // retains 2^-75 whereas separate `alpha * f64(x) + y` cancels to 0.0.
+        let alpha_77 = 1.0 + f64::EPSILON;
+        let x_77 = [1.0_f32 + f32::EPSILON];
+        let y_cancel = -(1.0 + f64::from(f32::EPSILON) + f64::EPSILON);
+        assert_eq!(alpha_77 * f64::from(x_77[0]) + y_cancel, 0.0);
+        let mut y_77 = [y_cancel];
+        axpy_f32_to_f64(alpha_77, &x_77, &mut y_77).unwrap();
+        assert_eq!(
+            y_77[0].to_bits(),
+            alpha_77.mul_add(f64::from(x_77[0]), y_cancel).to_bits()
+        );
+        assert_eq!(y_77[0], pow2(-75));
+
+        // Intermediate product overflow cancelled by FMA addend (slow path preflight).
+        let mut y_fma_ok = [-f64::MAX];
+        axpy_f32_to_f64(f64::MAX, &[2.0_f32], &mut y_fma_ok).unwrap();
+        assert_eq!(y_fma_ok[0], f64::MAX);
+
+        // Exact 0-ULP parity across tail lengths, unaligned slices, subnormals, and ±0.0.
+        let raw_x: Vec<f32> = (0..75)
+            .map(|i| match i % 9 {
+                0 => -0.0_f32,
+                1 => 0.0_f32,
+                2 => f32::from_bits(1),
+                3 => -f32::from_bits(1),
+                4 => f32::MIN_POSITIVE,
+                5 => f32::MAX,
+                6 => -f32::MAX,
+                _ => ((i * 17 + 3) % 67) as f32 * 0.125 - 4.0,
+            })
+            .collect();
+        let raw_y: Vec<f64> = (0..75)
+            .map(|i| match i % 7 {
+                0 => -0.0,
+                1 => f64::from_bits(1),
+                2 => -f64::MIN_POSITIVE,
+                _ => 2.5 - ((i * 19 + 5) % 83) as f64 * 0.0625,
+            })
+            .collect();
+        for n in [0_usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+            for off in [0_usize, 1, 3] {
+                let xs = &raw_x[off..off + n];
+                let y0 = &raw_y[off..off + n];
+                for alpha in [0.0, -0.0, 1.0, -1.375, pow2(893), pow2(894)] {
+                    let mut y = y0.to_vec();
+                    axpy_f32_to_f64(alpha, xs, &mut y).unwrap();
+                    if alpha == 0.0 {
+                        for i in 0..n {
+                            assert_eq!(y[i].to_bits(), y0[i].to_bits());
+                        }
+                    } else {
+                        for i in 0..n {
+                            let want = alpha.mul_add(f64::from(xs[i]), y0[i]);
+                            assert_eq!(y[i].to_bits(), want.to_bits(), "n={n} off={off} i={i}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // alpha == 0.0 still validates x then y and leaves y untouched (including -0.0 and MAX).
+        let mut y_zero_ok = [-0.0, f64::MAX, -f64::MAX, 3.0, 4.0];
+        let y_zero_before = y_zero_ok;
+        axpy_f32_to_f64(0.0, &[1.0_f32, -2.0, f32::MAX, -0.0, 5.0], &mut y_zero_ok).unwrap();
+        for i in 0..y_zero_ok.len() {
+            assert_eq!(y_zero_ok[i].to_bits(), y_zero_before[i].to_bits());
+        }
+
+        // Fail-closed rollback: non-finite x/y (even at alpha == 0.0) and late-index overflow.
+        let sentinel = [11.0_f64, -22.0, 33.0, -44.0, 55.0];
+        for bad32 in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut y = sentinel;
+            assert_eq!(
+                axpy_f32_to_f64(0.0, &[1.0, 2.0, bad32, 4.0, 5.0], &mut y),
+                Err(Error::NonFiniteInput {
+                    name: "x".to_owned(),
+                    index: 2,
+                })
+            );
+            assert_eq!(y, sentinel);
+
+            assert_eq!(
+                axpy_f32_to_f64(1.0, &[1.0, 2.0, bad32, 4.0, 5.0], &mut y),
+                Err(Error::NonFiniteInput {
+                    name: "x".to_owned(),
+                    index: 2,
+                })
+            );
+            assert_eq!(y, sentinel);
+        }
+        for bad64 in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut y = [1.0, 2.0, 3.0, bad64, 5.0];
+            let before = y;
+            assert_eq!(
+                axpy_f32_to_f64(0.0, &[1.0_f32; 5], &mut y),
+                Err(Error::NonFiniteInput {
+                    name: "y".to_owned(),
+                    index: 3,
+                })
+            );
+            for i in 0..5 {
+                assert_eq!(y[i].to_bits(), before[i].to_bits());
+            }
+        }
+        // Late-index overflow leaves prefix elements completely unmodified.
+        let mut y_ovf = [1.0, 2.0, 3.0, 4.0, f64::MAX];
+        let before_ovf = y_ovf;
+        assert!(matches!(
+            axpy_f32_to_f64(pow2(970), &[1.0_f32, 1.0, 1.0, 1.0, 1.0], &mut y_ovf),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(y_ovf, before_ovf);
+
+        let mut y_ovf2 = [1.0, 2.0, 3.0, 4.0, 0.0];
+        let before_ovf2 = y_ovf2;
+        assert!(matches!(
+            axpy_f32_to_f64(pow2(900), &[1.0_f32, 1.0, 1.0, 1.0, f32::MAX], &mut y_ovf2),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(y_ovf2, before_ovf2);
     }
 }
