@@ -3,9 +3,9 @@
 use crate::scaled::{Scaled, ScaledScratch, sum_products, with_scaled};
 use crate::{centered_rhs_shift, ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
 use linearspan_blas::{
-    trsm_lower_left_in_place, trsm_lower_t_left_in_place, trsm_unit_lower_left_in_place,
-    trsm_upper_left_in_place, trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place,
-    trsv_upper_in_place,
+    blas1::with_fma, trsm_lower_left_in_place, trsm_lower_t_left_in_place,
+    trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsv_lower_in_place,
+    trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, Execution, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
@@ -54,62 +54,307 @@ pub(crate) enum SolveRange {
 /// writing to `out`.
 const MAX_SAFE_INV_GROWTH: f64 = pow2_f64(350);
 
+/// Stack buffer ceiling for contiguous `f64` M-matrix growth probing inside `with_fma`.
+const STACK_GROWTH_LEN: usize = 512;
+
+const COEFF_MIN_BITS: u64 = (1023 - 224) << 52;
+const COEFF_MAX_BITS: u64 = (1023 + 224) << 52;
+
+#[inline(always)]
+const fn coeff_is_wide(x: f64) -> bool {
+    let bits = x.to_bits() & (u64::MAX >> 1);
+    bits != 0 && bits.wrapping_sub(COEFF_MIN_BITS) >= COEFF_MAX_BITS - COEFF_MIN_BITS
+}
+
+#[inline(always)]
+fn slice_has_wide_coeff(xs: &[f64]) -> bool {
+    let (chunks, rem) = xs.as_chunks::<4>();
+    let mut wide = false;
+    for c in chunks {
+        wide |=
+            coeff_is_wide(c[0]) | coeff_is_wide(c[1]) | coeff_is_wide(c[2]) | coeff_is_wide(c[3]);
+    }
+    for &v in rem {
+        wide |= coeff_is_wide(v);
+    }
+    wide
+}
+
+#[inline(always)]
+fn lower_has_wide_coeff_col_major(data: &[f64], ld: usize, n: usize) -> bool {
+    for j in 0..n {
+        if slice_has_wide_coeff(&data[j * ld + j..j * ld + n]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 4-column blocked M-matrix inverse growth check (`||M(L)^{-1}||_inf` and `||M(L)^{-T}||_inf`)
+/// on a strided column-major lower triangle `data` using contiguous scratch `u` (`u.len() == n`).
+/// Must be called inside `with_fma`.
+#[inline(always)]
+fn lower_inverse_growth_col_major_4way(data: &[f64], ld: usize, u: &mut [f64]) -> bool {
+    let n = u.len();
+    u.fill(1.0);
+
+    // Forward pass: solve M(L) u = 1 in 4-column panels.
+    let mut j0 = 0_usize;
+    while j0 + 4 <= n {
+        let c0 = &data[j0 * ld..j0 * ld + n];
+        let c1 = &data[(j0 + 1) * ld..(j0 + 1) * ld + n];
+        let c2 = &data[(j0 + 2) * ld..(j0 + 2) * ld + n];
+        let c3 = &data[(j0 + 3) * ld..(j0 + 3) * ld + n];
+
+        let d0 = c0[j0].abs();
+        if !d0.is_finite() || d0 <= 0.0 {
+            return true;
+        }
+        let u0 = u[j0] / d0;
+        if !u0.is_finite() || u0 >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        u[j0] = u0;
+
+        let d1 = c1[j0 + 1].abs();
+        if !d1.is_finite() || d1 <= 0.0 {
+            return true;
+        }
+        let u1 = c0[j0 + 1].abs().mul_add(u0, u[j0 + 1]) / d1;
+        if !u1.is_finite() || u1 >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        u[j0 + 1] = u1;
+
+        let d2 = c2[j0 + 2].abs();
+        if !d2.is_finite() || d2 <= 0.0 {
+            return true;
+        }
+        let u2 = c1[j0 + 2]
+            .abs()
+            .mul_add(u1, c0[j0 + 2].abs().mul_add(u0, u[j0 + 2]))
+            / d2;
+        if !u2.is_finite() || u2 >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        u[j0 + 2] = u2;
+
+        let d3 = c3[j0 + 3].abs();
+        if !d3.is_finite() || d3 <= 0.0 {
+            return true;
+        }
+        let u3 = c2[j0 + 3].abs().mul_add(
+            u2,
+            c1[j0 + 3]
+                .abs()
+                .mul_add(u1, c0[j0 + 3].abs().mul_add(u0, u[j0 + 3])),
+        ) / d3;
+        if !u3.is_finite() || u3 >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        u[j0 + 3] = u3;
+
+        let tail = j0 + 4;
+        if tail < n {
+            let (cu, ru) = u[tail..n].as_chunks_mut::<4>();
+            let (ca0, ra0) = c0[tail..n].as_chunks::<4>();
+            let (ca1, ra1) = c1[tail..n].as_chunks::<4>();
+            let (ca2, ra2) = c2[tail..n].as_chunks::<4>();
+            let (ca3, ra3) = c3[tail..n].as_chunks::<4>();
+            for ((((yv, v0), v1), v2), v3) in cu.iter_mut().zip(ca0).zip(ca1).zip(ca2).zip(ca3) {
+                for k in 0..4 {
+                    let t0 = v0[k].abs().mul_add(u0, yv[k]);
+                    let t1 = v1[k].abs().mul_add(u1, t0);
+                    let t2 = v2[k].abs().mul_add(u2, t1);
+                    yv[k] = v3[k].abs().mul_add(u3, t2);
+                }
+            }
+            for ((((yv, &v0), &v1), &v2), &v3) in ru.iter_mut().zip(ra0).zip(ra1).zip(ra2).zip(ra3)
+            {
+                let t0 = v0.abs().mul_add(u0, *yv);
+                let t1 = v1.abs().mul_add(u1, t0);
+                let t2 = v2.abs().mul_add(u2, t1);
+                *yv = v3.abs().mul_add(u3, t2);
+            }
+        }
+        j0 += 4;
+    }
+    for j in j0..n {
+        let col = &data[j * ld..j * ld + n];
+        let diag = col[j].abs();
+        if !diag.is_finite() || diag <= 0.0 {
+            return true;
+        }
+        let uj = u[j] / diag;
+        if !uj.is_finite() || uj >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        u[j] = uj;
+        for (slot, &lij) in u[j + 1..n].iter_mut().zip(&col[j + 1..n]) {
+            *slot = lij.abs().mul_add(uj, *slot);
+        }
+    }
+
+    // Backward pass: solve M(L)^T w = 1 in 4-column panels (reusing `u` as `w`).
+    let mut i_end = n;
+    while i_end >= 4 {
+        let i0 = i_end - 4;
+        let c0 = &data[i0 * ld..i0 * ld + n];
+        let c1 = &data[(i0 + 1) * ld..(i0 + 1) * ld + n];
+        let c2 = &data[(i0 + 2) * ld..(i0 + 2) * ld + n];
+        let c3 = &data[(i0 + 3) * ld..(i0 + 3) * ld + n];
+        let mut sum0 = 1.0_f64;
+        let mut sum1 = 1.0_f64;
+        let mut sum2 = 1.0_f64;
+        let mut sum3 = 1.0_f64;
+        if i_end < n {
+            let (cw, rw) = u[i_end..n].as_chunks::<4>();
+            let (ca0, ra0) = c0[i_end..n].as_chunks::<4>();
+            let (ca1, ra1) = c1[i_end..n].as_chunks::<4>();
+            let (ca2, ra2) = c2[i_end..n].as_chunks::<4>();
+            let (ca3, ra3) = c3[i_end..n].as_chunks::<4>();
+            let mut s0 = [0.0_f64; 4];
+            let mut s1 = [0.0_f64; 4];
+            let mut s2 = [0.0_f64; 4];
+            let mut s3 = [0.0_f64; 4];
+            for ((((vw, v0), v1), v2), v3) in cw.iter().zip(ca0).zip(ca1).zip(ca2).zip(ca3) {
+                for k in 0..4 {
+                    s0[k] = v0[k].abs().mul_add(vw[k], s0[k]);
+                    s1[k] = v1[k].abs().mul_add(vw[k], s1[k]);
+                    s2[k] = v2[k].abs().mul_add(vw[k], s2[k]);
+                    s3[k] = v3[k].abs().mul_add(vw[k], s3[k]);
+                }
+            }
+            let mut r0 = 0.0_f64;
+            let mut r1 = 0.0_f64;
+            let mut r2 = 0.0_f64;
+            let mut r3 = 0.0_f64;
+            for ((((&vw, &v0), &v1), &v2), &v3) in rw.iter().zip(ra0).zip(ra1).zip(ra2).zip(ra3) {
+                r0 = v0.abs().mul_add(vw, r0);
+                r1 = v1.abs().mul_add(vw, r1);
+                r2 = v2.abs().mul_add(vw, r2);
+                r3 = v3.abs().mul_add(vw, r3);
+            }
+            sum0 += ((s0[0] + s0[1]) + (s0[2] + s0[3])) + r0;
+            sum1 += ((s1[0] + s1[1]) + (s1[2] + s1[3])) + r1;
+            sum2 += ((s2[0] + s2[1]) + (s2[2] + s2[3])) + r2;
+            sum3 += ((s3[0] + s3[1]) + (s3[2] + s3[3])) + r3;
+        }
+        let d3 = c3[i0 + 3].abs();
+        let w3 = sum3 / d3;
+        if !w3.is_finite() || w3 >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        let d2 = c2[i0 + 2].abs();
+        let w2 = c2[i0 + 3].abs().mul_add(w3, sum2) / d2;
+        if !w2.is_finite() || w2 >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        let d1 = c1[i0 + 1].abs();
+        let w1 = c1[i0 + 2]
+            .abs()
+            .mul_add(w2, c1[i0 + 3].abs().mul_add(w3, sum1))
+            / d1;
+        if !w1.is_finite() || w1 >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        let d0 = c0[i0].abs();
+        let w0 = c0[i0 + 1].abs().mul_add(
+            w1,
+            c0[i0 + 2]
+                .abs()
+                .mul_add(w2, c0[i0 + 3].abs().mul_add(w3, sum0)),
+        ) / d0;
+        if !w0.is_finite() || w0 >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        u[i0] = w0;
+        u[i0 + 1] = w1;
+        u[i0 + 2] = w2;
+        u[i0 + 3] = w3;
+        i_end = i0;
+    }
+    for j in (0..i_end).rev() {
+        let col = &data[j * ld..j * ld + n];
+        let diag = col[j].abs();
+        let mut sum = 1.0_f64;
+        for (&lij, &wi) in col[j + 1..n].iter().zip(&u[j + 1..n]) {
+            sum = lij.abs().mul_add(wi, sum);
+        }
+        let wj = sum / diag;
+        if !wj.is_finite() || wj >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        u[j] = wj;
+    }
+    false
+}
+
+#[inline(always)]
+fn lower_inverse_growth_generic_inner(factor: MatRef<'_, f64>, v: &mut [Scaled]) -> bool {
+    let n = factor.nrows();
+    for slot in &mut v[..n] {
+        slot.mant = 1.0;
+    }
+    for j in 0..n {
+        let diag = factor[(j, j)].abs();
+        if !diag.is_finite() || diag <= 0.0 {
+            return true;
+        }
+        let uj = v[j].mant / diag;
+        if !uj.is_finite() || uj >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        v[j].mant = uj;
+        for (i, slot) in v.iter_mut().enumerate().take(n).skip(j + 1) {
+            slot.mant = factor[(i, j)].abs().mul_add(uj, slot.mant);
+        }
+    }
+
+    for j in (0..n).rev() {
+        let diag = factor[(j, j)].abs();
+        if !diag.is_finite() || diag <= 0.0 {
+            return true;
+        }
+        let mut sum = 1.0_f64;
+        for (i, slot) in v.iter().enumerate().take(n).skip(j + 1) {
+            sum = factor[(i, j)].abs().mul_add(slot.mant, sum);
+        }
+        let wj = sum / diag;
+        if !wj.is_finite() || wj >= MAX_SAFE_INV_GROWTH {
+            return true;
+        }
+        v[j].mant = wj;
+    }
+    false
+}
+
 fn lower_inverse_growth_exceeds(
     factor: MatRef<'_, f64>,
     scratch: Option<&ScaledScratch>,
 ) -> Result<bool> {
     let n = factor.nrows();
+    if let Some((data, ld)) = factor.try_strided_col_major() {
+        if n <= STACK_GROWTH_LEN {
+            let mut u_stack = [0.0_f64; STACK_GROWTH_LEN];
+            return Ok(with_fma(
+                #[inline(always)]
+                || lower_inverse_growth_col_major_4way(data, ld, &mut u_stack[..n]),
+            ));
+        }
+        let mut u_heap = Vec::new();
+        crate::reuse::reserve(&mut u_heap, n)?;
+        u_heap.resize(n, 0.0);
+        return Ok(with_fma(
+            #[inline(always)]
+            || lower_inverse_growth_col_major_4way(data, ld, &mut u_heap),
+        ));
+    }
     with_scaled(n, scratch, |v| {
-        for slot in &mut v[..n] {
-            slot.mant = 1.0;
-        }
-        for j in 0..n {
-            let diag = factor[(j, j)].abs();
-            if !diag.is_finite() || diag <= 0.0 {
-                return Ok(true);
-            }
-            let uj = v[j].mant / diag;
-            if !uj.is_finite() || uj >= MAX_SAFE_INV_GROWTH {
-                return Ok(true);
-            }
-            v[j].mant = uj;
-            if let Ok(col_view) = factor.col(j)
-                && let Some(col) = col_view.try_as_col_major_slice()
-            {
-                for (slot, &lij) in v[j + 1..n].iter_mut().zip(&col[j + 1..n]) {
-                    slot.mant = lij.abs().mul_add(uj, slot.mant);
-                }
-            } else {
-                for (i, slot) in v.iter_mut().enumerate().take(n).skip(j + 1) {
-                    slot.mant = factor[(i, j)].abs().mul_add(uj, slot.mant);
-                }
-            }
-        }
-
-        for j in (0..n).rev() {
-            let diag = factor[(j, j)].abs();
-            if !diag.is_finite() || diag <= 0.0 {
-                return Ok(true);
-            }
-            let mut sum = 1.0_f64;
-            if let Ok(col_view) = factor.col(j)
-                && let Some(col) = col_view.try_as_col_major_slice()
-            {
-                for (&lij, slot) in col[j + 1..n].iter().zip(&v[j + 1..n]) {
-                    sum = lij.abs().mul_add(slot.mant, sum);
-                }
-            } else {
-                for (i, slot) in v.iter().enumerate().take(n).skip(j + 1) {
-                    sum = factor[(i, j)].abs().mul_add(slot.mant, sum);
-                }
-            }
-            let wj = sum / diag;
-            if !wj.is_finite() || wj >= MAX_SAFE_INV_GROWTH {
-                return Ok(true);
-            }
-            v[j].mant = wj;
-        }
-        Ok(false)
+        Ok(with_fma(
+            #[inline(always)]
+            || lower_inverse_growth_generic_inner(factor, v),
+        ))
     })
 }
 
@@ -128,10 +373,10 @@ impl SolveRange {
         // sum is < 2^736. Dividing by a pivot still fits in normal f64.
         // Check each triangular pass: a long chain can exceed these bounds
         // even if a single off-diagonal multiplication cannot.
-        let wide_coefficients = factor
-            .as_storage_slice()
-            .iter()
-            .any(|&x| x != 0. && !(pow2_f64(-224)..pow2_f64(224)).contains(&x.abs()));
+        let wide_coefficients = with_fma(
+            #[inline(always)]
+            || slice_has_wide_coeff(factor.as_storage_slice()),
+        );
         let scratch = ScaledScratch::for_rows(factor.nrows())?;
         let wide_lower =
             wide_coefficients || lower_inverse_growth_exceeds(factor, scratch.as_ref())?;
@@ -140,6 +385,47 @@ impl SolveRange {
             wide_lower,
             scratch,
         })
+    }
+
+    /// Lower-triangle-only specialization for [`crate::EquilibratedCholesky`], fusing the
+    /// lower-triangle wide-coefficient scan and 4-column blocked M-matrix inverse growth check
+    /// inside a single `with_fma` dispatch (`0` `libm::fma` calls).
+    pub(crate) fn new_lower(factor: MatRef<'_, f64>) -> Result<Self> {
+        let n = factor.nrows();
+        let scratch = ScaledScratch::for_rows(n)?;
+        if let Some((data, ld)) = factor.try_strided_col_major() {
+            let (wide_coefficients, wide_lower) = if n <= STACK_GROWTH_LEN {
+                let mut u_stack = [0.0_f64; STACK_GROWTH_LEN];
+                with_fma(
+                    #[inline(always)]
+                    || {
+                        let wide_c = lower_has_wide_coeff_col_major(data, ld, n);
+                        let wide_l = wide_c
+                            || lower_inverse_growth_col_major_4way(data, ld, &mut u_stack[..n]);
+                        (wide_c, wide_l)
+                    },
+                )
+            } else {
+                let mut u_heap = Vec::new();
+                crate::reuse::reserve(&mut u_heap, n)?;
+                u_heap.resize(n, 0.0);
+                with_fma(
+                    #[inline(always)]
+                    || {
+                        let wide_c = lower_has_wide_coeff_col_major(data, ld, n);
+                        let wide_l =
+                            wide_c || lower_inverse_growth_col_major_4way(data, ld, &mut u_heap);
+                        (wide_c, wide_l)
+                    },
+                )
+            };
+            return Ok(Self::Factored {
+                wide_coefficients,
+                wide_lower,
+                scratch,
+            });
+        }
+        Self::new(factor)
     }
 }
 

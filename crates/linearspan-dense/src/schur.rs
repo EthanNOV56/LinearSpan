@@ -20,7 +20,8 @@ mod qr_multishift;
 #[cfg(test)]
 mod tests;
 
-use balance::{Balance, osborne_balance_in_place, prescale};
+pub(crate) use balance::Balance;
+use balance::{osborne_balance_in_place, prescale};
 use hessenberg::{hessenberg_workspace_bytes, reduce_to_hessenberg_in_frame};
 use linearspan_blas::{
     apply_givens_cols, apply_givens_rows,

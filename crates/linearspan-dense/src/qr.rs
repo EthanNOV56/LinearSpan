@@ -7,6 +7,7 @@ mod compact;
 mod factor;
 pub(crate) use factor::{factor_pivoted_columns, scale_design};
 mod orthogonal;
+mod panel_wy;
 mod refine;
 mod solve;
 mod tpqrt;
@@ -144,6 +145,8 @@ pub struct ColPivQrBuffer {
     output: ColPivQr,
     // On reuse, reclaim the previous design matrix before preparing the next one.
     spare: Mat<f64>,
+    // Per-column squared norms for Pythagorean early-abort screening in `try_blocked_unpivoted`.
+    col_sq: Vec<f64>,
 }
 
 impl ColPivQrBuffer {
@@ -179,6 +182,7 @@ impl Default for ColPivQrBuffer {
                 effective_tol: 0.0,
             },
             spare: Mat::default(),
+            col_sq: Vec::new(),
         }
     }
 }

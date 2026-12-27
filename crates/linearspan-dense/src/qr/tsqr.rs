@@ -23,7 +23,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use linearspan_blas::blas1::{ordered_dot, with_fma};
-use linearspan_blas::blas2::gemv_panel_into;
 use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
 use linearspan_blas::{axpy, transpose_tile_col_to_row};
 use linearspan_core::{
@@ -31,11 +30,15 @@ use linearspan_core::{
     validate_finite_mat_named,
 };
 
+use super::panel_wy::{
+    DIRECT_WY_MAX_NRHS, DirectApplyStatus, apply_block_direct_col_major,
+    factor_panel_and_t_col_major,
+};
 use super::tpqrt::{
     TPQRT_NB, tpmqrt_apply_rows_in_place, tpmqrt_scratch_bytes, tpqrt_panel_scratch_bytes,
     tpqrt_tri_tri_full_t,
 };
-use super::unpivoted::{APPLY_STACK_ROWS, column_pow2_shift, copy_input, factor_unpivoted_panel};
+use super::unpivoted::{APPLY_STACK_ROWS, column_pow2_shift, copy_input};
 use crate::reuse::{resize, resize_mat};
 use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
 
@@ -231,64 +234,6 @@ pub(super) fn tsqr_factor_workspace_bytes(
     Ok(phase_leaf.max(minmax_bytes))
 }
 
-/// Build the `k x k` upper-triangular compact-WY factor `T` for a contiguous column-major panel
-/// (`k <= TSQR_LEAF_NB`) using fixed stack scratch (`0` [`Workspace`] bytes).
-fn build_col_major_t_small(
-    v: MatRef<'_, f64>,
-    taus: &[f64],
-    mut t_out: MatMut<'_, f64>,
-) -> Result<()> {
-    let k = taus.len();
-    let m = v.nrows();
-    let (v_flat, v_stride) = v
-        .try_strided_col_major()
-        .ok_or_else(|| Error::InvalidInput {
-            detail: "internal TSQR leaf panel is not column-major".to_owned(),
-        })?;
-    let mut z_buf = [0.0_f64; TSQR_LEAF_NB];
-
-    for (j, &tau_j) in taus.iter().enumerate() {
-        for i in (j + 1)..k {
-            t_out[(i, j)] = 0.0;
-        }
-        t_out[(j, j)] = tau_j;
-        if j == 0 {
-            continue;
-        }
-        if tau_j == 0.0 {
-            for r in 0..j {
-                t_out[(r, j)] = 0.0;
-            }
-            continue;
-        }
-
-        let z = &mut z_buf[..j];
-        for (r, zr) in z.iter_mut().enumerate() {
-            *zr = -tau_j * v_flat[r * v_stride + j];
-        }
-        let tail_len = m - j - 1;
-        if tail_len > 0 {
-            let v_bot_left = v.submatrix(j + 1, 0, tail_len, j)?;
-            let v_tail = &v_flat[j * v_stride + j + 1..j * v_stride + m];
-            gemv_panel_into(1.0, z, -tau_j, v_bot_left.transpose(), v_tail)?;
-        }
-
-        with_fma(
-            #[inline(always)]
-            || {
-                for r in 0..j {
-                    let mut sum = 0.0_f64;
-                    for (c, &zc) in z.iter().enumerate().skip(r) {
-                        sum = t_out[(r, c)].mul_add(zc, sum);
-                    }
-                    t_out[(r, j)] = sum;
-                }
-            },
-        );
-    }
-    Ok(())
-}
-
 /// Apply `(I - V T^T V^T)` from the left to column-major `c` using a scoped [`WorkspaceFrame`].
 fn apply_wy_transpose_with_frame(
     v: MatRef<'_, f64>,
@@ -299,6 +244,12 @@ fn apply_wy_transpose_with_frame(
     let k = t.nrows();
     let n = c.ncols();
     if k == 0 || n == 0 {
+        return Ok(());
+    }
+    if n <= DIRECT_WY_MAX_NRHS
+        && apply_block_direct_col_major(v, t, None, c.reborrow_mut(), true, false)
+            == DirectApplyStatus::Applied
+    {
         return Ok(());
     }
     let tail_rows = v.nrows() - k;
@@ -434,9 +385,13 @@ fn factor_tsqr_leaf(
                 .reborrow_mut()
                 .submatrix_mut(b0, b0, m_b - b0, n - b0)?;
             let (mut panel, mut trailing) = sub.split_at_col_mut(kb)?;
-            factor_unpivoted_panel(panel.reborrow_mut(), &mut taus[b0..b1], Par::Seq)?;
             let mut t_blk = leaf_t.reborrow_mut().submatrix_mut(0, b0, kb, kb)?;
-            build_col_major_t_small(panel.as_ref(), &taus[b0..b1], t_blk.reborrow_mut())?;
+            factor_panel_and_t_col_major(
+                panel.reborrow_mut(),
+                &mut taus[b0..b1],
+                Some(t_blk.reborrow_mut()),
+                None,
+            )?;
             if b1 < n {
                 apply_wy_transpose_with_frame(
                     panel.as_ref(),
@@ -1208,7 +1163,19 @@ pub(super) fn tsqr_apply_blocks_raw(
                 let kb = (n - b0).min(leaf_nb);
                 let v_blk = leaf_v.submatrix(b0, b0, m_b - b0, kb)?;
                 let t_blk = leaf_t.submatrix(0, b0, kb, kb)?;
-                let c_sub = c_leaf.reborrow_mut().subrows_mut(b0, m_b - b0)?;
+                let mut c_sub = c_leaf.reborrow_mut().subrows_mut(b0, m_b - b0)?;
+                if nrhs <= DIRECT_WY_MAX_NRHS
+                    && apply_block_direct_col_major(
+                        v_blk,
+                        t_blk,
+                        None,
+                        c_sub.reborrow_mut(),
+                        true,
+                        false,
+                    ) == DirectApplyStatus::Applied
+                {
+                    continue;
+                }
                 linearspan_blas::apply_block_householder_transpose_left_in_place(
                     v_blk,
                     t_blk,
@@ -1264,7 +1231,19 @@ pub(super) fn tsqr_apply_blocks_raw(
                 let kb = (n - b0).min(leaf_nb);
                 let v_blk = leaf_v.submatrix(b0, b0, m_b - b0, kb)?;
                 let t_blk = leaf_t.submatrix(0, b0, kb, kb)?;
-                let c_sub = c_leaf.reborrow_mut().subrows_mut(b0, m_b - b0)?;
+                let mut c_sub = c_leaf.reborrow_mut().subrows_mut(b0, m_b - b0)?;
+                if nrhs <= DIRECT_WY_MAX_NRHS
+                    && apply_block_direct_col_major(
+                        v_blk,
+                        t_blk,
+                        None,
+                        c_sub.reborrow_mut(),
+                        false,
+                        false,
+                    ) == DirectApplyStatus::Applied
+                {
+                    continue;
+                }
                 linearspan_blas::apply_block_householder_left_in_place(
                     v_blk,
                     t_blk,

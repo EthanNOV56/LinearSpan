@@ -2,19 +2,20 @@
 //! `Q` column-range extraction (`dgeqrf` / `dorgqr` / `dormqr`).
 
 use core::ops::Range;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
-    blas2::gemv_panel_into, block_householder_workspace_bytes, build_block_householder_t, ger_into,
-    householder_reflector, transpose_tile_col_to_row,
+    blas1::with_fma, block_householder_workspace_bytes, transpose_tile_col_to_row,
 };
 use linearspan_core::{
     Error, Execution, Mat, MatMut, MatRef, Par, Result, Workspace, auto_factor_par, auto_gemm_par,
-    execute_chunks, validate_finite_mat_named,
+    validate_finite_mat_named,
 };
 
+use super::panel_wy::{
+    DIRECT_WY_MAX_NRHS, DirectApplyStatus, apply_block_direct_col_major,
+    factor_panel_and_t_col_major, within_fast_apply_window_fast,
+};
 use super::{QR_NB, apply_householder_to_slice};
 use crate::reuse::{resize, resize_mat};
 use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
@@ -101,146 +102,6 @@ fn factor_workspace_bytes(m: usize, n: usize, nb: usize, par: Par) -> Result<usi
     Ok(max_bytes)
 }
 
-/// Partition `matrix` columns across workers without altering per-column inner-product reductions.
-fn panel_column_jobs<'a>(
-    par: Par,
-    mut matrix: MatMut<'a, f64>,
-    run: impl Fn(MatMut<'a, f64>) -> Result<()> + Sync,
-) -> Result<()> {
-    const MAX_JOBS: usize = 16;
-    let n = matrix.ncols();
-    let work = matrix.nrows().saturating_mul(n);
-    let workers = if work < 65_536 {
-        1
-    } else {
-        par.partition_budget().min(MAX_JOBS).min(n / 2)
-    };
-    if workers <= 1 {
-        return run(matrix);
-    }
-    let parts = (workers * 4)
-        .min(MAX_JOBS)
-        .min(n / 32)
-        .min(work / 32_768)
-        .max(workers);
-    let mut jobs: [Mutex<Option<MatMut<'a, f64>>>; MAX_JOBS] =
-        [const { Mutex::new(None) }; MAX_JOBS];
-    for (idx, item) in jobs.iter_mut().enumerate().take(parts) {
-        let len = n / parts + usize::from(idx < n % parts);
-        let (block, rest) = matrix.split_at_col_mut(len)?;
-        matrix = rest;
-        *item.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(block);
-    }
-    let err = Mutex::new(Ok(()));
-    let cursor = AtomicUsize::new(0);
-    execute_chunks(par, workers, 1, |_, _| {
-        while let Some(item) = jobs[..parts].get(cursor.fetch_add(1, Ordering::Relaxed)) {
-            if let Some(block) = item.lock().unwrap_or_else(|e| e.into_inner()).take()
-                && let Err(e) = run(block)
-            {
-                *err.lock().unwrap_or_else(|e| e.into_inner()) = Err(e);
-            }
-        }
-    });
-    err.into_inner().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Apply `H = I - tau * v * v^T` (`v = [1, v_tail]`) from the left to rows `row_off..` of `right`.
-fn update_panel_columns(
-    tau: f64,
-    v_tail: &[f64],
-    right: MatMut<'_, f64>,
-    row_off: usize,
-    par: Par,
-) -> Result<()> {
-    panel_column_jobs(par, right, |mut right| {
-        const GROUP: usize = 32;
-        let tail_len = v_tail.len();
-        let mut dots = [0.0_f64; GROUP];
-        for c in (0..right.ncols()).step_by(GROUP) {
-            let size = GROUP.min(right.ncols() - c);
-            let mut group = right
-                .reborrow_mut()
-                .submatrix_mut(row_off, c, tail_len + 1, size)?;
-            let dots_slice = &mut dots[..size];
-            if tail_len > 0 {
-                gemv_panel_into(
-                    0.0,
-                    dots_slice,
-                    1.0,
-                    group.as_ref().submatrix(1, 0, tail_len, size)?.transpose(),
-                    v_tail,
-                )?;
-            } else {
-                dots_slice.fill(0.0);
-            }
-            for (off, co) in dots_slice.iter_mut().enumerate() {
-                *co = tau * (group[(0, off)] + *co);
-                group[(0, off)] -= *co;
-            }
-            if tail_len > 0 {
-                ger_into(
-                    -1.0,
-                    v_tail,
-                    dots_slice,
-                    group.submatrix_mut(1, 0, tail_len, size)?,
-                )?;
-            }
-        }
-        Ok(())
-    })
-}
-
-/// Factor a column-major `rows x kb` (`rows >= kb`) panel in place without column pivoting,
-/// preserving exact column order and identity reflectors (`tau == 0.0`) on dependent columns.
-pub(super) fn factor_unpivoted_panel(
-    mut panel: MatMut<'_, f64>,
-    taus: &mut [f64],
-    par: Par,
-) -> Result<()> {
-    let rows = panel.nrows();
-    let kb = taus.len();
-    if kb == 0 {
-        return Ok(());
-    }
-    let noncontiguous = || Error::InvalidInput {
-        detail: "internal UnpivotedQr panel column is not contiguous".to_owned(),
-    };
-    let strip_width = if rows >= 16_384 && par.partition_budget() == 1 {
-        if rows >= 32_768 { 4 } else { 8 }
-    } else {
-        kb
-    };
-    for start in (0..kb).step_by(strip_width) {
-        let end = (start + strip_width).min(kb);
-        let (mut prefix, _) = panel.reborrow_mut().split_at_col_mut(end)?;
-        for (j, tau_slot) in taus.iter_mut().enumerate().take(end) {
-            let (mut left, right) = prefix.reborrow_mut().split_at_col_mut((j + 1).max(start))?;
-            let col_j = left
-                .col_slice_mut(j, j, rows - j)
-                .ok_or_else(noncontiguous)?;
-            if j >= start {
-                let (beta, tau) = householder_reflector(col_j);
-                if !beta.is_finite() || !tau.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: format!(
-                            "UnpivotedQr Householder reflector overflowed at panel column {j}"
-                        ),
-                    });
-                }
-                *tau_slot = tau;
-                col_j[0] = beta;
-            }
-            let tau = *tau_slot;
-            let v_tail = &col_j[1..];
-            if tau != 0.0 && right.ncols() > 0 {
-                update_panel_columns(tau, v_tail, right, j, par)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Validate `range` against `nrows` (`0 <= range.start <= range.end <= nrows`).
 #[inline]
 fn validate_q_range(nrows: usize, range: &Range<usize>) -> Result<()> {
@@ -268,39 +129,6 @@ fn validate_q_range(nrows: usize, range: &Range<usize>) -> Result<()> {
 pub(super) fn in_fast_apply_window(&v: &f64) -> bool {
     let av = v.abs();
     av == 0.0 || (av > APPLY_FAST_LO && av < APPLY_FAST_HI)
-}
-
-pub(super) fn within_fast_apply_window(mat: MatRef<'_, f64>) -> bool {
-    if let Some(flat) = mat
-        .try_as_col_major_slice()
-        .or_else(|| mat.try_as_row_major_slice())
-    {
-        return flat.iter().all(in_fast_apply_window);
-    }
-    if let Some((data, stride)) = mat.try_strided_col_major() {
-        let m = mat.nrows();
-        return (0..mat.ncols()).all(|j| {
-            data[j * stride..j * stride + m]
-                .iter()
-                .all(in_fast_apply_window)
-        });
-    }
-    if let Some((data, stride)) = mat.try_strided_row_major() {
-        let n = mat.ncols();
-        return (0..mat.nrows()).all(|i| {
-            data[i * stride..i * stride + n]
-                .iter()
-                .all(in_fast_apply_window)
-        });
-    }
-    for j in 0..mat.ncols() {
-        for i in 0..mat.nrows() {
-            if !in_fast_apply_window(&mat[(i, j)]) {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// Unpivoted Householder QR factorization (`dgeqrf` / `dorgqr` / `dormqr`) preserving input column
@@ -628,9 +456,22 @@ impl UnpivotedQr {
             let active_cols = width - col_off;
             let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
             let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
-            let out_sub = out
+            let mut out_sub = out
                 .reborrow_mut()
                 .submatrix_mut(b0, col_off, m - b0, active_cols)?;
+            if par == Par::Seq
+                && active_cols <= DIRECT_WY_MAX_NRHS
+                && apply_block_direct_col_major(
+                    v_blk,
+                    t_blk,
+                    None,
+                    out_sub.reborrow_mut(),
+                    false,
+                    false,
+                ) == DirectApplyStatus::Applied
+            {
+                continue;
+            }
             apply_block_householder_left_in_place(v_blk, t_blk, out_sub, par, ws)?;
         }
         Ok(())
@@ -696,7 +537,7 @@ impl UnpivotedQr {
             return Ok(());
         }
 
-        if within_fast_apply_window(rhs.as_ref()) {
+        if within_fast_apply_window_fast(rhs.as_ref()) {
             return self.apply_blocks_raw(rhs, transpose, ws);
         }
 
@@ -860,7 +701,19 @@ impl UnpivotedQr {
                 let kb = (k - b0).min(nb);
                 let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
                 let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
-                let c_sub = c.reborrow_mut().subrows_mut(b0, m - b0)?;
+                let mut c_sub = c.reborrow_mut().subrows_mut(b0, m - b0)?;
+                if c_sub.ncols() <= DIRECT_WY_MAX_NRHS
+                    && apply_block_direct_col_major(
+                        v_blk,
+                        t_blk,
+                        None,
+                        c_sub.reborrow_mut(),
+                        true,
+                        false,
+                    ) == DirectApplyStatus::Applied
+                {
+                    continue;
+                }
                 apply_block_householder_transpose_left_in_place(v_blk, t_blk, c_sub, Par::Seq, ws)?;
             }
         } else {
@@ -869,7 +722,19 @@ impl UnpivotedQr {
                 let kb = (k - b0).min(nb);
                 let v_blk = self.qr.as_ref().submatrix(b0, b0, m - b0, kb)?;
                 let t_blk = self.t_factors.as_ref().submatrix(0, b0, kb, kb)?;
-                let c_sub = c.reborrow_mut().subrows_mut(b0, m - b0)?;
+                let mut c_sub = c.reborrow_mut().subrows_mut(b0, m - b0)?;
+                if c_sub.ncols() <= DIRECT_WY_MAX_NRHS
+                    && apply_block_direct_col_major(
+                        v_blk,
+                        t_blk,
+                        None,
+                        c_sub.reborrow_mut(),
+                        false,
+                        false,
+                    ) == DirectApplyStatus::Applied
+                {
+                    continue;
+                }
                 apply_block_householder_left_in_place(v_blk, t_blk, c_sub, Par::Seq, ws)?;
             }
         }
@@ -940,36 +805,89 @@ impl UnpivotedQrBuffer {
         out.nrows = m;
         out.ncols = n;
 
-        copy_input(a, out.qr.as_mut())?;
-        let qr_flat = out
-            .qr
-            .try_as_col_major_slice_mut()
-            .ok_or_else(|| Error::InvalidInput {
-                detail: "internal UnpivotedQr working matrix is not column-major".to_owned(),
-            })?;
-
-        let mut all_unshifted = true;
-        let mut any_matrix_nonzero = false;
-        for (j, col) in qr_flat.chunks_exact(m).enumerate() {
-            let mut col_nz = 0_u64;
-            for &v in col {
-                let bits = v.to_bits() & 0x7fff_ffff_ffff_ffff;
-                col_nz |= bits;
-                if bits != 0
-                    && !(super::tsqr::UNSHIFTED_LO_BITS..super::tsqr::UNSHIFTED_HI_EXCL_BITS)
-                        .contains(&bits)
-                {
-                    all_unshifted = false;
-                }
-            }
-            let nz = col_nz != 0;
-            self.col_nonzero[j] = nz;
-            self.col_shifts[j] = 0;
-            any_matrix_nonzero |= nz;
-        }
+        // Fuse `copy_input` + `all_unshifted` bit-window check into one `with_fma` pass when `a`
+        // is strided column-major; otherwise copy first and scan in `with_fma`.
+        let (all_unshifted, mut any_matrix_nonzero) = if let Some((src, ld)) =
+            a.try_strided_col_major()
+        {
+            let qr_flat =
+                out.qr
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "internal UnpivotedQr working matrix is not column-major"
+                            .to_owned(),
+                    })?;
+            with_fma(
+                #[inline(always)]
+                || {
+                    let mut unshifted = true;
+                    let mut any_nz = false;
+                    for (j, dst_col) in qr_flat.chunks_exact_mut(m).enumerate() {
+                        let src_col = &src[j * ld..j * ld + m];
+                        let mut col_nz = 0_u64;
+                        let mut col_bad = false;
+                        for (slot, &v) in dst_col.iter_mut().zip(src_col) {
+                            *slot = v;
+                            let bits = v.to_bits() & 0x7fff_ffff_ffff_ffff;
+                            col_nz |= bits;
+                            col_bad |= bits != 0
+                                && !(super::tsqr::UNSHIFTED_LO_BITS
+                                    ..super::tsqr::UNSHIFTED_HI_EXCL_BITS)
+                                    .contains(&bits);
+                        }
+                        unshifted &= !col_bad;
+                        let nz = col_nz != 0;
+                        self.col_nonzero[j] = nz;
+                        self.col_shifts[j] = 0;
+                        any_nz |= nz;
+                    }
+                    (unshifted, any_nz)
+                },
+            )
+        } else {
+            copy_input(a, out.qr.as_mut())?;
+            let qr_flat = out
+                .qr
+                .try_as_col_major_slice()
+                .ok_or_else(|| Error::InvalidInput {
+                    detail: "internal UnpivotedQr working matrix is not column-major".to_owned(),
+                })?;
+            with_fma(
+                #[inline(always)]
+                || {
+                    let mut unshifted = true;
+                    let mut any_nz = false;
+                    for (j, col) in qr_flat.chunks_exact(m).enumerate() {
+                        let mut col_nz = 0_u64;
+                        let mut col_bad = false;
+                        for &v in col {
+                            let bits = v.to_bits() & 0x7fff_ffff_ffff_ffff;
+                            col_nz |= bits;
+                            col_bad |= bits != 0
+                                && !(super::tsqr::UNSHIFTED_LO_BITS
+                                    ..super::tsqr::UNSHIFTED_HI_EXCL_BITS)
+                                    .contains(&bits);
+                        }
+                        unshifted &= !col_bad;
+                        let nz = col_nz != 0;
+                        self.col_nonzero[j] = nz;
+                        self.col_shifts[j] = 0;
+                        any_nz |= nz;
+                    }
+                    (unshifted, any_nz)
+                },
+            )
+        };
 
         if !all_unshifted {
             validate_finite_mat_named("a", a)?;
+            let qr_flat =
+                out.qr
+                    .try_as_col_major_slice_mut()
+                    .ok_or_else(|| Error::InvalidInput {
+                        detail: "internal UnpivotedQr working matrix is not column-major"
+                            .to_owned(),
+                    })?;
             any_matrix_nonzero = false;
             for (j, col) in qr_flat.chunks_exact_mut(m).enumerate() {
                 let mut min_abs = f64::INFINITY;
@@ -1009,7 +927,9 @@ impl UnpivotedQrBuffer {
             }
         }
 
-        out.r_mat.as_mut().fill(0.0);
+        if reusable || !any_matrix_nonzero {
+            out.r_mat.as_mut().fill(0.0);
+        }
         if !any_matrix_nonzero {
             out.t_factors.as_mut().fill(0.0);
             out.r_diag_abs.fill(0.0);
@@ -1023,18 +943,29 @@ impl UnpivotedQrBuffer {
             let b1 = b0 + kb;
             let sub = out.qr.as_mut().submatrix_mut(b0, b0, m - b0, n - b0)?;
             let (mut panel, mut trailing) = sub.split_at_col_mut(kb)?;
-
-            factor_unpivoted_panel(panel.reborrow_mut(), &mut self.taus[b0..b1], par)?;
-
             let mut t_blk = out.t_factors.as_mut().submatrix_mut(0, b0, kb, kb)?;
-            build_block_householder_t(
-                panel.as_ref(),
-                &self.taus[b0..b1],
-                t_blk.reborrow_mut(),
-                ws,
+
+            factor_panel_and_t_col_major(
+                panel.reborrow_mut(),
+                &mut self.taus[b0..b1],
+                Some(t_blk.reborrow_mut()),
+                None,
             )?;
 
             if b1 < n {
+                if trailing.ncols() <= DIRECT_WY_MAX_NRHS
+                    && apply_block_direct_col_major(
+                        panel.as_ref(),
+                        t_blk.as_ref(),
+                        None,
+                        trailing.reborrow_mut(),
+                        true,
+                        false,
+                    ) == DirectApplyStatus::Applied
+                {
+                    b0 = b1;
+                    continue;
+                }
                 apply_block_householder_transpose_left_in_place(
                     panel.as_ref(),
                     t_blk.as_ref(),

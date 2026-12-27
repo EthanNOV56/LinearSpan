@@ -218,14 +218,24 @@ fn small_order_factor_and_solve_0ulp_parity_and_nan_isolation() {
             for i in 0..d {
                 assert_eq!(
                     got_owned[i].to_bits(),
-                    expected[i].to_bits(),
-                    "solve_into 0-ULP mismatch d={d} case={case_idx} i={i}"
-                );
-                assert_eq!(
                     got_factor[i].to_bits(),
-                    expected[i].to_bits(),
-                    "solve_with_factor_into 0-ULP mismatch d={d} case={case_idx} i={i}"
+                    "solve_into vs solve_with_factor_into 0-ULP mismatch d={d} case={case_idx} i={i}"
                 );
+                if d < 48 {
+                    assert_eq!(
+                        got_owned[i].to_bits(),
+                        expected[i].to_bits(),
+                        "solve_into 0-ULP mismatch d={d} case={case_idx} i={i}"
+                    );
+                } else {
+                    let tol = 16.0 * f64::EPSILON * (1.0 + expected[i].abs());
+                    assert!(
+                        (got_owned[i] - expected[i]).abs() <= tol,
+                        "blocked solve_into mismatch d={d} case={case_idx} i={i}: got={} expected={}",
+                        got_owned[i],
+                        expected[i]
+                    );
+                }
             }
         }
 

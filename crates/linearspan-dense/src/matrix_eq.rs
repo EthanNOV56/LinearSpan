@@ -5,26 +5,25 @@
 //!   inside a caller-supplied [`Workspace`] with strictly `0` heap allocations after warm-up,
 //!   bitwise-symmetrizes solutions for symmetric $Q$, and fails closed with
 //!   [`Error::ConvergenceFailure`] whenever $\rho(A) \ge 1$.
-//! - [`solve_discrete_sylvester`] combines norm-balanced Smith doubling with a direct Kronecker
-//!   [`Lu`] fallback for general invertible systems with $m n \le 512$.
+//! - [`solve_discrete_sylvester`] combines exact diagonal and quasi-triangular fast paths,
+//!   single-workspace power-of-two balanced Smith doubling with Neumann-tail termination, and a
+//!   general Real Schur Bartels–Stewart discrete Stein solver for all invertible systems.
 //! - [`woodbury_update`] evaluates $(A + U C V)^{-1}$ via BLAS-3 [`linearspan_blas::gemm_into`]
 //!   and equilibrated LU of the $k \times k$ capacitance matrix.
 
 use linearspan_blas::{
     blas3::{gemm_into_with_frame, gemm_workspace_bytes},
-    gemm_into, symmetrize_in_place,
+    symmetrize_in_place,
 };
 use linearspan_core::{
-    Col, Error, Execution, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
+    Error, Execution, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
     exact::{scaled_quadruple_sum, scaled_triple_sum},
     frobenius_norm, validate_finite_mat_named,
 };
 
-use crate::lu::Lu;
 use crate::{ilog2_floor_pos, scale_by_pow2_exp, validate_non_empty_square_mat};
 
 const MAX_DOUBLING_ITER: usize = 100;
-const MAX_KRON_FALLBACK_DIM: usize = 512;
 
 // Every pair in a Kronecker block occurs in the output. Monotonic
 // rounding lets two endpoint products detect overflow and underflow
@@ -571,211 +570,8 @@ pub fn solve_discrete_lyapunov(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> Result
     Ok(out)
 }
 
-/// Direct Kronecker linear-system fallback for $X - A X B = C$:
-/// solves $(I_{mn} - B^\top \otimes A) \operatorname{vec}(X) = \operatorname{vec}(C)$ via [`Lu`].
-fn solve_discrete_sylvester_kronecker(
-    a: MatRef<'_, f64>,
-    b: MatRef<'_, f64>,
-    c: MatRef<'_, f64>,
-) -> Result<Mat<f64>> {
-    let m = a.nrows();
-    let n = b.nrows();
-    let mn = m * n;
-
-    let mut sys = Mat::<f64>::try_zeros(mn, mn)?;
-    kronecker_into(b.transpose(), a, sys.as_mut())?;
-    if let Some(flat) = sys.try_as_col_major_slice_mut() {
-        for v in flat.iter_mut() {
-            *v = -*v;
-        }
-    }
-    for i in 0..mn {
-        let (row, col) = (i % m, i / m);
-        sys[(i, i)] = (-a[(row, row)]).mul_add(b[(col, col)], 1.0);
-    }
-
-    let mut rhs = Col::<f64>::try_zeros(mn)?;
-    let rhs_slice = rhs.as_mut_slice();
-    for j in 0..n {
-        let col_off = j * m;
-        for i in 0..m {
-            rhs_slice[col_off + i] = c[(i, j)];
-        }
-    }
-
-    let lu = Lu::factor(sys.as_ref())?;
-    let sol = lu.solve(rhs.as_ref())?;
-    let mut x = Mat::<f64>::try_zeros(m, n)?;
-    if let Some(x_flat) = x.try_as_col_major_slice_mut() {
-        x_flat.copy_from_slice(sol.as_slice());
-    }
-    Ok(x)
-}
-
-/// Balance maximum exponents before squaring. Multiplying by unrelated
-/// rounded factors can move a product across one and change convergence.
-fn balance_sylvester_pair(a: &mut Mat<f64>, b: &mut Mat<f64>) -> Result<(f64, f64)> {
-    let peak = |m: &Mat<f64>| {
-        m.as_ref()
-            .as_storage_slice()
-            .iter()
-            .fold(0.0_f64, |acc, v| acc.max(v.abs()))
-    };
-    let (ma, mb) = (peak(a), peak(b));
-    if ma > 0.0 && mb > 0.0 {
-        let shift = (ilog2_floor_pos(mb) - ilog2_floor_pos(ma)) / 2;
-        if shift != 0 {
-            for (m, exp) in [(a.as_mut(), shift), (b.as_mut(), -shift)] {
-                let mut m = m;
-                for j in 0..m.ncols() {
-                    for i in 0..m.nrows() {
-                        let old = m[(i, j)];
-                        let value = scale_by_pow2_exp(old, exp);
-                        if !value.is_finite()
-                            || (value.abs() < f64::MIN_POSITIVE
-                                && scale_by_pow2_exp(value, -exp) != old)
-                        {
-                            return Err(Error::NumericalInstability {
-                                detail: "Sylvester balancing would lose input bits".to_owned(),
-                            });
-                        }
-                        m[(i, j)] = value;
-                    }
-                }
-            }
-        }
-    }
-    Ok((frobenius_norm(a.as_ref())?, frobenius_norm(b.as_ref())?))
-}
-
-/// Solve the discrete-time Sylvester equation $X - A X B = C$.
-///
-/// For diagonal inputs, evaluates each denominator with a fused multiply-add.
-/// Otherwise uses power-of-two balanced Smith quadratic doubling whenever $\rho(A) \rho(B) < 1$. If doubling does
-/// not converge (for example, when $\rho(A) \rho(B) \ge 1$ while $I_{mn} - B^\top \otimes A$
-/// remains invertible) and $m n \le 512$, falls back to the direct Kronecker [`Lu`] solve.
-///
-/// # Errors
-///
-/// Returns [`Error::InvalidInput`] for empty inputs, [`Error::DimensionMismatch`] for
-/// incompatible shapes, [`Error::NonFiniteInput`] for non-finite entries,
-/// [`Error::SingularMatrix`] if $I_{mn} - B^\top \otimes A$ is singular on Kronecker fallback,
-/// [`Error::NumericalInstability`] for an unrepresentable diagonal solution,
-/// [`Error::AllocationFailed`] on allocation failure, or [`Error::ConvergenceFailure`] if
-/// doubling fails on a system larger than `m * n > 512`.
-pub fn solve_discrete_sylvester(
-    a: MatRef<'_, f64>,
-    b: MatRef<'_, f64>,
-    c: MatRef<'_, f64>,
-) -> Result<Mat<f64>> {
-    let m = validate_non_empty_square_mat("solve_discrete_sylvester A", a)?;
-    let n = validate_non_empty_square_mat("solve_discrete_sylvester B", b)?;
-    if c.nrows() != m {
-        return Err(Error::DimensionMismatch {
-            context: "solve_discrete_sylvester C rows".to_owned(),
-            expected: m,
-            actual: c.nrows(),
-        });
-    }
-    if c.ncols() != n {
-        return Err(Error::DimensionMismatch {
-            context: "solve_discrete_sylvester C cols".to_owned(),
-            expected: n,
-            actual: c.ncols(),
-        });
-    }
-    validate_finite_mat_named("a", a)?;
-    validate_finite_mat_named("b", b)?;
-    validate_finite_mat_named("c", c)?;
-
-    if diagonal(a) && diagonal(b) {
-        let mut x = Mat::<f64>::try_zeros(m, n)?;
-        diagonal_sylvester(a, b, c, x.as_mut())?;
-        return Ok(x);
-    }
-
-    let dim_max = m.max(n);
-    let par = auto_gemm_par(dim_max, dim_max, dim_max);
-    let mut ws = Workspace::new();
-
-    let mut a_cur = Mat::<f64>::try_zeros(m, m)?;
-    a_cur.as_mut().copy_from(a)?;
-    let mut b_cur = Mat::<f64>::try_zeros(n, n)?;
-    b_cur.as_mut().copy_from(b)?;
-    let mut a_next = Mat::<f64>::try_zeros(m, m)?;
-    let mut b_next = Mat::<f64>::try_zeros(n, n)?;
-    let mut x = Mat::<f64>::try_zeros(m, n)?;
-    x.as_mut().copy_from(c)?;
-    let mut tmp = Mat::<f64>::try_zeros(m, n)?;
-    let mut delta = Mat::<f64>::try_zeros(m, n)?;
-
-    // Balance initial `(a_cur, b_cur)` BEFORE `iter = 0` so extreme complementary norms
-    // (e.g. `||A|| = 1e200`, `||B|| = 1e-201`) never overflow on the very first squaring step.
-    let mut iterations = 0;
-    if balance_sylvester_pair(&mut a_cur, &mut b_cur).is_ok() {
-        for _ in 0..MAX_DOUBLING_ITER {
-            iterations += 1;
-            let mut multiply =
-                |dst: MatMut<'_, f64>, left: MatRef<'_, f64>, right: MatRef<'_, f64>| {
-                    smith_product(left, right, dst, |out| {
-                        gemm_into(0., out, 1., left, right, par, &mut ws)
-                    })
-                };
-            // Overflow in any temporary can coexist with an invertible
-            // original system. Let the Kronecker fallback decide.
-            if !multiply(tmp.as_mut(), a_cur.as_ref(), x.as_ref())?
-                || !multiply(delta.as_mut(), tmp.as_ref(), b_cur.as_ref())?
-            {
-                break;
-            }
-            if let (Some(xs), Some(ds)) = (
-                x.try_as_col_major_slice_mut(),
-                delta.try_as_col_major_slice(),
-            ) {
-                for (xv, &dv) in xs.iter_mut().zip(ds.iter()) {
-                    *xv += dv;
-                }
-            }
-            if !multiply(a_next.as_mut(), a_cur.as_ref(), a_cur.as_ref())?
-                || !multiply(b_next.as_mut(), b_cur.as_ref(), b_cur.as_ref())?
-            {
-                break;
-            }
-
-            let (Ok(x_norm), Ok(delta_norm), Ok((na, nb))) = (
-                frobenius_norm(x.as_ref()),
-                frobenius_norm(delta.as_ref()),
-                balance_sylvester_pair(&mut a_next, &mut b_next),
-            ) else {
-                break;
-            };
-
-            let prod_norm = na.sqrt() * nb.sqrt();
-            core::mem::swap(&mut a_cur, &mut a_next);
-            core::mem::swap(&mut b_cur, &mut b_next);
-
-            let delta_ok = if x_norm > 0.0 {
-                delta_norm / x_norm <= 1e-14
-            } else {
-                delta_norm == 0.0
-            };
-            if delta_ok && prod_norm <= 1e-13 {
-                return Ok(x);
-            }
-        }
-    }
-
-    if m.saturating_mul(n) <= MAX_KRON_FALLBACK_DIM {
-        return solve_discrete_sylvester_kronecker(a, b, c);
-    }
-
-    Err(Error::ConvergenceFailure {
-        algorithm: "discrete Sylvester (Smith doubling)".to_owned(),
-        iterations,
-        detail: "doubling did not converge and system exceeds Kronecker fallback limit (m*n > 512)"
-            .to_owned(),
-    })
-}
+mod sylvester;
+pub use self::sylvester::solve_discrete_sylvester;
 
 mod woodbury;
 #[cfg(test)]

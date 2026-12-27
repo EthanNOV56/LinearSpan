@@ -26,16 +26,13 @@ use linearspan_blas::{
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
-    Workspace, WorkspaceFrame, arena::with_tls_workspace, auto_factor_par, auto_gemm_par, two_prod,
+    Workspace, WorkspaceFrame, arena::with_tls_workspace, auto_factor_par, auto_gemm_par,
     validate_finite_mat_named, validate_finite_slice_named,
 };
 
-use crate::{
-    equilibration::{Solve, SolveRange, TriSolveKind, scaling_lost_bits},
-    ilog2_floor_pos, scale_by_pow2_exp, validate_finite_lower_mat_named,
-    validate_non_empty_square_mat,
-};
+use crate::{validate_finite_lower_mat_named, validate_non_empty_square_mat};
 
+mod equilibrated;
 mod packed;
 mod panel;
 mod pivot;
@@ -44,6 +41,7 @@ mod pivot_tests;
 mod refine;
 mod tile;
 
+pub use self::equilibrated::{CholeskyJitterPolicy, EquilibratedCholesky};
 pub use packed::{
     cholesky_packed_lower_in_place, packed_lower_len, trsv_packed_lower_in_place,
     trsv_packed_lower_t_in_place,
@@ -141,7 +139,7 @@ fn parallel_lower(a: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>> {
 
 /// Check a whole column before branching so the common finite case can vectorize.
 /// The shared validator supplies the canonical column-major error index on failure.
-fn validate_triangle(name: &str, a: MatRef<'_, f64>) -> Result<()> {
+pub(super) fn validate_triangle(name: &str, a: MatRef<'_, f64>) -> Result<()> {
     let n = a.nrows();
     n.checked_mul(n).ok_or_else(|| Error::InvalidInput {
         detail: "Cholesky matrix size overflows usize".to_owned(),
@@ -192,7 +190,7 @@ fn column_overflow(pivot_index: usize) -> Error {
 }
 
 #[inline]
-fn check_dim_eq(context: &'static str, expected: usize, actual: usize) -> Result<()> {
+pub(super) fn check_dim_eq(context: &'static str, expected: usize, actual: usize) -> Result<()> {
     (actual == expected)
         .then_some(())
         .ok_or_else(|| Error::DimensionMismatch {
@@ -212,9 +210,155 @@ fn check_finite_out(xs: &[f64], detail: &'static str) -> Result<()> {
         })
 }
 
+/// 4-column register-blocked forward (`L y = b`) and/or backward (`L^T x = y`) substitution
+/// inside a single `with_fma` dispatch on a strided column-major lower factor `L`.
+#[inline(always)]
+fn solve_col_major_tri_inner<const FORWARD: bool, const BACKWARD: bool>(
+    data: &[f64],
+    ld: usize,
+    x: &mut [f64],
+) {
+    let n = x.len();
+    if FORWARD {
+        let mut j0 = 0_usize;
+        while j0 + 4 <= n {
+            let c0 = &data[j0 * ld..j0 * ld + n];
+            let c1 = &data[(j0 + 1) * ld..(j0 + 1) * ld + n];
+            let c2 = &data[(j0 + 2) * ld..(j0 + 2) * ld + n];
+            let c3 = &data[(j0 + 3) * ld..(j0 + 3) * ld + n];
+
+            let x0 = x[j0] / c0[j0];
+            let x1 = (-x0).mul_add(c0[j0 + 1], x[j0 + 1]) / c1[j0 + 1];
+            let x2 = (-x1).mul_add(c1[j0 + 2], (-x0).mul_add(c0[j0 + 2], x[j0 + 2])) / c2[j0 + 2];
+            let x3 = (-x2).mul_add(
+                c2[j0 + 3],
+                (-x1).mul_add(c1[j0 + 3], (-x0).mul_add(c0[j0 + 3], x[j0 + 3])),
+            ) / c3[j0 + 3];
+            x[j0] = x0;
+            x[j0 + 1] = x1;
+            x[j0 + 2] = x2;
+            x[j0 + 3] = x3;
+
+            let rem_start = j0 + 4;
+            if rem_start < n {
+                let s0 = -x0;
+                let s1 = -x1;
+                let s2 = -x2;
+                let s3 = -x3;
+                if s0 != 0.0 || s1 != 0.0 || s2 != 0.0 || s3 != 0.0 {
+                    let (cx, rx) = x[rem_start..n].as_chunks_mut::<4>();
+                    let (ca0, ra0) = c0[rem_start..n].as_chunks::<4>();
+                    let (ca1, ra1) = c1[rem_start..n].as_chunks::<4>();
+                    let (ca2, ra2) = c2[rem_start..n].as_chunks::<4>();
+                    let (ca3, ra3) = c3[rem_start..n].as_chunks::<4>();
+                    for ((((yv, v0), v1), v2), v3) in
+                        cx.iter_mut().zip(ca0).zip(ca1).zip(ca2).zip(ca3)
+                    {
+                        for k in 0..4 {
+                            let t0 = s0.mul_add(v0[k], yv[k]);
+                            let t1 = s1.mul_add(v1[k], t0);
+                            let t2 = s2.mul_add(v2[k], t1);
+                            yv[k] = s3.mul_add(v3[k], t2);
+                        }
+                    }
+                    for ((((yv, &v0), &v1), &v2), &v3) in
+                        rx.iter_mut().zip(ra0).zip(ra1).zip(ra2).zip(ra3)
+                    {
+                        let t0 = s0.mul_add(v0, *yv);
+                        let t1 = s1.mul_add(v1, t0);
+                        let t2 = s2.mul_add(v2, t1);
+                        *yv = s3.mul_add(v3, t2);
+                    }
+                }
+            }
+            j0 += 4;
+        }
+        for j in j0..n {
+            let col = &data[j * ld..j * ld + n];
+            x[j] /= col[j];
+            let s = -x[j];
+            if s != 0.0 {
+                x[j + 1..n]
+                    .iter_mut()
+                    .zip(&col[j + 1..n])
+                    .for_each(|(y, &v)| *y = s.mul_add(v, *y));
+            }
+        }
+    }
+    if BACKWARD {
+        let mut i_end = n;
+        while i_end >= 4 {
+            let i0 = i_end - 4;
+            let c0 = &data[i0 * ld..i0 * ld + n];
+            let c1 = &data[(i0 + 1) * ld..(i0 + 1) * ld + n];
+            let c2 = &data[(i0 + 2) * ld..(i0 + 2) * ld + n];
+            let c3 = &data[(i0 + 3) * ld..(i0 + 3) * ld + n];
+            if i_end < n {
+                let (cx, rx) = x[i_end..n].as_chunks::<4>();
+                let (ca0, ra0) = c0[i_end..n].as_chunks::<4>();
+                let (ca1, ra1) = c1[i_end..n].as_chunks::<4>();
+                let (ca2, ra2) = c2[i_end..n].as_chunks::<4>();
+                let (ca3, ra3) = c3[i_end..n].as_chunks::<4>();
+                let mut s0 = [0.0_f64; 4];
+                let mut s1 = [0.0_f64; 4];
+                let mut s2 = [0.0_f64; 4];
+                let mut s3 = [0.0_f64; 4];
+                for ((((vx, v0), v1), v2), v3) in cx.iter().zip(ca0).zip(ca1).zip(ca2).zip(ca3) {
+                    for k in 0..4 {
+                        s0[k] = v0[k].mul_add(vx[k], s0[k]);
+                        s1[k] = v1[k].mul_add(vx[k], s1[k]);
+                        s2[k] = v2[k].mul_add(vx[k], s2[k]);
+                        s3[k] = v3[k].mul_add(vx[k], s3[k]);
+                    }
+                }
+                let mut r0 = 0.0_f64;
+                let mut r1 = 0.0_f64;
+                let mut r2 = 0.0_f64;
+                let mut r3 = 0.0_f64;
+                for ((((&vx, &v0), &v1), &v2), &v3) in rx.iter().zip(ra0).zip(ra1).zip(ra2).zip(ra3)
+                {
+                    r0 = v0.mul_add(vx, r0);
+                    r1 = v1.mul_add(vx, r1);
+                    r2 = v2.mul_add(vx, r2);
+                    r3 = v3.mul_add(vx, r3);
+                }
+                x[i0] -= ((s0[0] + s0[1]) + (s0[2] + s0[3])) + r0;
+                x[i0 + 1] -= ((s1[0] + s1[1]) + (s1[2] + s1[3])) + r1;
+                x[i0 + 2] -= ((s2[0] + s2[1]) + (s2[2] + s2[3])) + r2;
+                x[i0 + 3] -= ((s3[0] + s3[1]) + (s3[2] + s3[3])) + r3;
+            }
+            let x3 = x[i0 + 3] / c3[i0 + 3];
+            let x2 = (-c2[i0 + 3]).mul_add(x3, x[i0 + 2]) / c2[i0 + 2];
+            let x1 = (-c1[i0 + 2]).mul_add(x2, (-c1[i0 + 3]).mul_add(x3, x[i0 + 1])) / c1[i0 + 1];
+            let x0 = (-c0[i0 + 1]).mul_add(
+                x1,
+                (-c0[i0 + 2]).mul_add(x2, (-c0[i0 + 3]).mul_add(x3, x[i0])),
+            ) / c0[i0];
+            x[i0] = x0;
+            x[i0 + 1] = x1;
+            x[i0 + 2] = x2;
+            x[i0 + 3] = x3;
+            i_end = i0;
+        }
+        for i in (0..i_end).rev() {
+            let col = &data[i * ld..i * ld + n];
+            if i + 1 < n {
+                let (ca, ra) = col[i + 1..n].as_chunks::<4>();
+                let (cb, rb) = x[i + 1..n].as_chunks::<4>();
+                let mut s = [0.0_f64; 4];
+                for (va, vb) in ca.iter().zip(cb) {
+                    (0..4).for_each(|k| s[k] = va[k].mul_add(vb[k], s[k]));
+                }
+                let rem = ra.iter().zip(rb).fold(0.0, |r, (&a, &b)| a.mul_add(b, r));
+                x[i] -= ((s[0] + s[1]) + (s[2] + s[3])) + rem;
+            }
+            x[i] /= col[i];
+        }
+    }
+}
+
 /// Fused single-`with_fma` forward (`L y = b`) and/or backward (`L^T x = y`) substitution on a
-/// strided column-major lower factor `L` (`0`-ULP identical to `trsv_lower_in_place` +
-/// `trsv_lower_t_in_place`, eliminating per-row `dot_dispatch` transitions on `L^T`).
+/// strided column-major lower factor `L`.
 #[inline]
 fn solve_col_major_tri<const FORWARD: bool, const BACKWARD: bool>(
     data: &[f64],
@@ -223,38 +367,7 @@ fn solve_col_major_tri<const FORWARD: bool, const BACKWARD: bool>(
 ) {
     linearspan_blas::blas1::with_fma(
         #[inline(always)]
-        || {
-            let n = x.len();
-            if FORWARD {
-                for j in 0..n {
-                    let col = &data[j * ld..j * ld + n];
-                    x[j] /= col[j];
-                    let s = -x[j];
-                    if s != 0.0 {
-                        x[j + 1..n]
-                            .iter_mut()
-                            .zip(&col[j + 1..n])
-                            .for_each(|(y, &v)| *y = s.mul_add(v, *y));
-                    }
-                }
-            }
-            if BACKWARD {
-                for i in (0..n).rev() {
-                    let col = &data[i * ld..i * ld + n];
-                    if i + 1 < n {
-                        let (ca, ra) = col[i + 1..n].as_chunks::<4>();
-                        let (cb, rb) = x[i + 1..n].as_chunks::<4>();
-                        let mut s = [0.0_f64; 4];
-                        for (va, vb) in ca.iter().zip(cb) {
-                            (0..4).for_each(|k| s[k] = va[k].mul_add(vb[k], s[k]));
-                        }
-                        let rem = ra.iter().zip(rb).fold(0.0, |r, (&a, &b)| a.mul_add(b, r));
-                        x[i] -= ((s[0] + s[1]) + (s[2] + s[3])) + rem;
-                    }
-                    x[i] /= col[i];
-                }
-            }
-        },
+        || solve_col_major_tri_inner::<FORWARD, BACKWARD>(data, ld, x),
     );
 }
 
@@ -402,7 +515,7 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
 
 /// Zero out the strict upper triangle (`i < j`) of a square matrix in place.
 #[inline]
-fn zero_strict_upper(a: &mut MatMut<'_, f64>, par: Par) {
+pub(super) fn zero_strict_upper(a: &mut MatMut<'_, f64>, par: Par) {
     let n = a.nrows();
     // Parallelize only when the matrix exceeds L2/L3 cache (`n >= 2048`, `>= 32 MiB`)
     // so cache-resident `factor_in_place` loops avoid cross-core RFO invalidations.
@@ -652,7 +765,12 @@ impl Cholesky {
         })
     }
 
-    fn factor_prepared(
+    #[inline]
+    pub(super) const fn from_lower(l: Mat<f64>) -> Self {
+        Self { l }
+    }
+
+    pub(super) fn factor_prepared(
         mut a: MatMut<'_, f64>,
         original: Option<MatRef<'_, f64>>,
         mirrored: bool,
@@ -713,33 +831,44 @@ impl Cholesky {
         check_dim_eq("Cholesky::solve_with_factor_into rhs length", n, b.len())?;
         check_dim_eq("Cholesky::solve_with_factor_into out length", n, out.len())?;
         validate_finite_slice_named("b", b.as_slice())?;
-        if let Some((data, ld)) = l.try_strided_col_major() {
-            if check_pivots {
-                for i in 0..n {
-                    let d = data[i * ld + i];
-                    if !d.is_finite() || d == 0.0 {
-                        return Err(Error::SingularMatrix {
-                            detail: format!(
-                                "trsv_lower: zero or non-finite pivot {d} at index {i}"
-                            ),
-                        });
-                    }
+        if check_pivots {
+            for i in 0..n {
+                let d = l[(i, i)];
+                if !d.is_finite() || d == 0.0 {
+                    return Err(Error::SingularMatrix {
+                        detail: format!("trsv_lower: zero or non-finite pivot {d} at index {i}"),
+                    });
                 }
             }
+        }
+        if n >= CHOL_NB
+            && let Some((data, ld)) = l.try_strided_col_major()
+        {
             let dst = out.as_mut_slice();
             dst.copy_from_slice(b.as_slice());
-            if n <= CHOL_SMALL_THRESHOLD {
-                solve_col_major_tri::<true, true>(data, ld, dst);
-            } else {
-                trsv_lower_in_place(l, dst)?;
-                solve_col_major_tri::<false, true>(data, ld, dst);
-            }
+            solve_col_major_tri::<true, true>(data, ld, dst);
         } else {
             out.as_mut_slice().copy_from_slice(b.as_slice());
             trsv_lower_in_place(l, out.as_mut_slice())?;
             trsv_lower_t_in_place(l, out.as_mut_slice())?;
         }
         check_finite_out(out.as_slice(), "Cholesky solve produced non-finite values")
+    }
+
+    /// Trusted internal solve for iterative refinement: caller has already verified `b.len() == n`,
+    /// `out.len() == n`, and `b` finiteness, and `self.l` holds validated positive Cholesky pivots.
+    #[inline]
+    pub(super) fn solve_slice_trusted(&self, b: &[f64], out: &mut [f64]) -> Result<()> {
+        out.copy_from_slice(b);
+        if self.dim() >= CHOL_NB
+            && let Some((data, ld)) = self.l.as_ref().try_strided_col_major()
+        {
+            solve_col_major_tri::<true, true>(data, ld, out);
+        } else {
+            trsv_lower_in_place(self.l.as_ref(), out)?;
+            trsv_lower_t_in_place(self.l.as_ref(), out)?;
+        }
+        check_finite_out(out, "Cholesky solve produced non-finite values")
     }
 
     /// Solve $L L^\top x = b$ into `out` directly from a pre-factored lower-triangular Cholesky
@@ -867,7 +996,9 @@ impl Cholesky {
         validate_finite_slice_named("b", b.as_slice())?;
         let mut out = Col::<f64>::try_zeros(n)?;
         out.as_mut_slice().copy_from_slice(b.as_slice());
-        if let Some((data, ld)) = self.l.as_ref().try_strided_col_major() {
+        if n >= CHOL_NB
+            && let Some((data, ld)) = self.l.as_ref().try_strided_col_major()
+        {
             if LOWER {
                 solve_col_major_tri::<true, false>(data, ld, out.as_mut_slice());
             } else {
@@ -997,552 +1128,6 @@ impl Cholesky {
         let mut acc = ExactAccumulator::new();
         (0..self.dim()).for_each(|i| acc.add(self.l[(i, i)].ln()));
         2.0 * acc.finalize()
-    }
-}
-
-/// Stabilization policy for [`EquilibratedCholesky`] when an input covariance or precision matrix
-/// is mildly indefinite or singular from floating-point roundoff.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CholeskyJitterPolicy {
-    /// Strictly reject non-positive-definite matrices with [`Error::NotPositiveDefinite`] and add
-    /// zero diagonal jitter (default).
-    Strict,
-    /// Retry with ascending diagonal jitter factors applied to the equilibrated $O(1)$-diagonal
-    /// matrix $C = D A D$, accepting the smallest jitter that yields an SPD factor.
-    AdaptiveRelative {
-        /// Initial relative diagonal jitter on $C$ (must be finite and `> 0.0`, e.g. `1e-12`).
-        initial_jitter: f64,
-        /// Multiplicative growth factor per retry (must be finite and `> 1.0`, e.g. `100.0`).
-        growth: f64,
-        /// Maximum number of jittered retries (`>= 1`, e.g. `4` for `1e-12, 1e-10, 1e-8, 1e-6`).
-        max_retries: usize,
-    },
-}
-
-impl Default for CholeskyJitterPolicy {
-    #[inline]
-    fn default() -> Self {
-        Self::Strict
-    }
-}
-
-impl CholeskyJitterPolicy {
-    /// Standard adaptive relative jitter schedule (`1e-12, 1e-10, 1e-8, 1e-6`) on the
-    /// equilibrated matrix $C$.
-    #[inline]
-    #[must_use]
-    pub const fn default_adaptive() -> Self {
-        Self::AdaptiveRelative {
-            initial_jitter: 1e-12,
-            growth: 100.0,
-            max_retries: 4,
-        }
-    }
-
-    fn validate(self) -> Result<()> {
-        let Self::AdaptiveRelative {
-            initial_jitter,
-            growth,
-            max_retries,
-        } = self
-        else {
-            return Ok(());
-        };
-        let invalid = |detail: String| Err(Error::InvalidInput { detail });
-        if !initial_jitter.is_finite() || initial_jitter <= 0.0 {
-            return invalid(format!(
-                "CholeskyJitterPolicy::AdaptiveRelative initial_jitter must be finite > 0, got {initial_jitter}"
-            ));
-        }
-        if !growth.is_finite() || growth <= 1.0 {
-            return invalid(format!(
-                "CholeskyJitterPolicy::AdaptiveRelative growth must be finite > 1, got {growth}"
-            ));
-        }
-        if max_retries == 0 {
-            return invalid(
-                "CholeskyJitterPolicy::AdaptiveRelative max_retries must be >= 1".to_owned(),
-            );
-        }
-        Ok(())
-    }
-}
-
-/// Diagonally equilibrated SPD Cholesky factorization $A = D^{-1} C D^{-1}$ ($C = L_C L_C^\top$)
-/// using exact power-of-two diagonal scaling $D = \operatorname{diag}(2^{e_i})$.
-///
-/// Diagonal scaling must preserve every bit of the lower triangle. If a
-/// nonzero entry would lose bits, factorization returns
-/// [`Error::NumericalInstability`]. Optional [`CholeskyJitterPolicy`]
-/// applies to the scaled matrix. For a diagonal matrix with no applied
-/// jitter, solves divide directly by the original diagonal.
-///
-/// When a common scale is insufficient, the solver tracks an exponent
-/// per row through both triangular solves. For more than 128 rows,
-/// factors that use triangular solves reserve 16 bytes per row for this
-/// fallback. Concurrent fallback solves on the same factor share a lock.
-/// Ordinary solves take no lock. Clones own independent storage.
-#[derive(Debug, Clone)]
-pub struct EquilibratedCholesky {
-    limits: SolveRange,
-    chol_c: Cholesky,
-    /// Exact binary exponents `e_i` such that $D = \operatorname{diag}(2^{e_i})$ and $C = D A D$.
-    diag_exps: Vec<i32>,
-    /// Diagonal jitter applied to the equilibrated matrix $C$ (`0.0` when strict or unnecessary).
-    applied_jitter: f64,
-}
-
-impl EquilibratedCholesky {
-    /// Strictly factor `a` using exact power-of-two diagonal equilibration and zero jitter
-    /// ([`CholeskyJitterPolicy::Strict`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::NotPositiveDefinite`], [`Error::AllocationFailed`], or
-    /// [`Error::NumericalInstability`].
-    pub fn factor(a: MatRef<'_, f64>) -> Result<Self> {
-        Self::factor_with_par_and_policy(
-            a,
-            auto_factor_par(a.nrows(), a.ncols()),
-            CholeskyJitterPolicy::Strict,
-        )
-    }
-
-    /// Factor `a` using exact power-of-two diagonal equilibration and the requested
-    /// [`CholeskyJitterPolicy`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::NotPositiveDefinite`], [`Error::AllocationFailed`], or
-    /// [`Error::NumericalInstability`].
-    pub fn factor_with_policy(a: MatRef<'_, f64>, policy: CholeskyJitterPolicy) -> Result<Self> {
-        Self::factor_with_par_and_policy(a, auto_factor_par(a.nrows(), a.ncols()), policy)
-    }
-
-    /// Factor `a` using exact power-of-two diagonal equilibration, explicit parallelism policy
-    /// `par`, and stabilization policy `policy`.
-    ///
-    /// Reads strictly the lower triangle ($i \ge j$) of `a`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::NotPositiveDefinite`], [`Error::AllocationFailed`], or
-    /// [`Error::NumericalInstability`].
-    pub fn factor_with_par_and_policy(
-        a: MatRef<'_, f64>,
-        par: Par,
-        policy: CholeskyJitterPolicy,
-    ) -> Result<Self> {
-        policy.validate()?;
-        validate_non_empty_square_mat("EquilibratedCholesky::factor", a)?;
-        validate_triangle("a", a)?;
-        Self::factor_validated(a, par, policy, |i, j| (a[(i, j)], 0))
-    }
-
-    // The validated lower triangle may come from an average of both
-    // triangles. Fold its binary exponent into the equilibration shift
-    // before rounding. The diagonal must be unchanged.
-    pub(super) fn factor_validated(
-        a: MatRef<'_, f64>,
-        par: Par,
-        policy: CholeskyJitterPolicy,
-        entry: impl Fn(usize, usize) -> (f64, i32),
-    ) -> Result<Self> {
-        let n = a.nrows();
-        let strict = matches!(policy, CholeskyJitterPolicy::Strict);
-        let max_pos = (0..n).fold(0.0_f64, |acc, i| acc.max(a[(i, i)]));
-        if !strict && max_pos <= 0.0 {
-            return Err(Error::NotPositiveDefinite {
-                pivot_index: 0,
-                pivot_value: a[(0, 0)],
-            });
-        }
-        let fallback_exp = if max_pos > 0.0 {
-            -ilog2_floor_pos(max_pos).div_euclid(2)
-        } else {
-            0
-        };
-        let mut diag_exps = vec![0_i32; n];
-        for (i, slot) in diag_exps.iter_mut().enumerate() {
-            let d = a[(i, i)];
-            *slot = if d > 0.0 {
-                -ilog2_floor_pos(d).div_euclid(2)
-            } else if strict {
-                return Err(Error::NotPositiveDefinite {
-                    pivot_index: i,
-                    pivot_value: d,
-                });
-            } else {
-                fallback_exp
-            };
-        }
-
-        // Form lower triangle of C = D A D with exact power-of-two scaling (zero mantissa loss).
-        let mut diagonal = true;
-        let mut c_base = Mat::<f64>::try_zeros(n, n)?;
-        for j in 0..n {
-            let ej = diag_exps[j];
-            for i in j..n {
-                let (value, adjust) = entry(i, j);
-                let shift = diag_exps[i] + ej + adjust;
-                let scaled = scale_by_pow2_exp(value, shift);
-                if !scaled.is_finite() {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: i,
-                        pivot_value: scaled,
-                    });
-                }
-                if scaling_lost_bits(value, scaled, shift) {
-                    return Err(Error::NumericalInstability {
-                        detail: "Cholesky equilibration would discard input bits".to_owned(),
-                    });
-                }
-                diagonal &= i == j || scaled == 0.;
-                c_base[(i, j)] = scaled;
-            }
-        }
-
-        match Cholesky::factor_with_par(c_base.as_ref(), par) {
-            Ok(chol_c) => Ok(Self {
-                limits: if diagonal {
-                    SolveRange::diagonal(a)?
-                } else {
-                    SolveRange::new(chol_c.lower_factor())?
-                },
-                chol_c,
-                diag_exps,
-                applied_jitter: 0.0,
-            }),
-            Err(first_err) => {
-                let CholeskyJitterPolicy::AdaptiveRelative {
-                    initial_jitter,
-                    growth,
-                    max_retries,
-                } = policy
-                else {
-                    return Err(first_err);
-                };
-
-                let mut jitter = initial_jitter;
-                let mut c_try = Mat::<f64>::try_zeros(n, n)?;
-                let mut ws = Workspace::new();
-                for _attempt in 0..max_retries {
-                    if !jitter.is_finite() {
-                        break;
-                    }
-                    for j in 0..n {
-                        for i in j..n {
-                            c_try[(i, j)] = c_base[(i, j)] + if i == j { jitter } else { 0.0 };
-                        }
-                    }
-                    if Cholesky::factor_in_place(c_try.as_mut(), par, &mut ws).is_ok() {
-                        return Ok(Self {
-                            limits: SolveRange::new(c_try.as_ref())?,
-                            chol_c: Cholesky { l: c_try },
-                            diag_exps,
-                            applied_jitter: jitter,
-                        });
-                    }
-                    jitter *= growth;
-                }
-                Err(first_err)
-            }
-        }
-    }
-
-    /// Matrix dimension $n$.
-    #[inline]
-    #[must_use]
-    pub const fn dim(&self) -> usize {
-        self.chol_c.dim()
-    }
-
-    /// Relative diagonal jitter applied to the equilibrated matrix $C$ (`0.0` if no jitter was
-    /// required).
-    #[inline]
-    #[must_use]
-    pub const fn applied_jitter(&self) -> f64 {
-        self.applied_jitter
-    }
-
-    /// Exact power-of-two diagonal scaling exponents `e_i` such that $C = D A D$ with
-    /// $D = \operatorname{diag}(2^{e_i})$.
-    #[inline]
-    #[must_use]
-    pub fn diag_exponents(&self) -> &[i32] {
-        &self.diag_exps
-    }
-
-    /// Reference to the underlying Cholesky factorization of the equilibrated matrix $C = D A D$.
-    #[inline]
-    #[must_use]
-    pub const fn equilibrated_factor(&self) -> &Cholesky {
-        &self.chol_c
-    }
-
-    /// Reconstruct the unscaled lower-triangular Cholesky factor $L_A = D^{-1} L_C$ satisfying
-    /// $L_A L_A^\top = A$ (or $A + \text{jitter} \cdot D^{-2}$ if jitter was applied).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::AllocationFailed`] on allocation failure or
-    /// [`Error::NumericalInstability`] if unscaling overflows or a diagonal
-    /// entry rounds to zero.
-    pub fn lower_factor(&self) -> Result<Mat<f64>> {
-        let n = self.dim();
-        let lc = self.chol_c.lower_factor();
-        let mut out = Mat::<f64>::try_zeros(n, n)?;
-        for j in 0..n {
-            for i in j..n {
-                let val = scale_by_pow2_exp(lc[(i, j)], -self.diag_exps[i]);
-                if !val.is_finite() || (i == j && val <= 0.0) {
-                    return Err(Error::NumericalInstability {
-                        detail: format!(
-                            "EquilibratedCholesky::lower_factor entry ({i}, {j}) overflowed or underflowed to non-positive"
-                        ),
-                    });
-                }
-                out[(i, j)] = val;
-            }
-        }
-        Ok(out)
-    }
-
-    fn solver(&self) -> Solve<'_> {
-        Solve {
-            factor: self.chol_c.lower_factor(),
-            rows: &self.diag_exps,
-            cols: &self.diag_exps,
-            perm: None,
-            limits: &self.limits,
-        }
-    }
-
-    /// Solve $A x = b$ for a single RHS column vector across extreme scales (`1e-308..1e308`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `b.len() != self.dim()`,
-    /// [`Error::NonFiniteInput`] if `b` has non-finite entries, or
-    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation
-    /// or range failure.
-    pub fn solve(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
-        let mut out = Col::<f64>::try_zeros(self.dim())?;
-        self.solve_into(b, out.as_mut())?;
-        Ok(out)
-    }
-
-    /// Solve $A x = b$ into `out` with no heap allocations on success.
-    /// A nonzero right-hand side whose entire solution rounds to zero is
-    /// a range error. Individual entries may round to zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if lengths mismatch, [`Error::NonFiniteInput`] if `b`
-    /// has non-finite entries, or [`Error::NumericalInstability`] if the solution overflows
-    /// or the entire nonzero solution underflows.
-    pub fn solve_into(&self, b: ColRef<'_, f64>, mut out: ColMut<'_, f64>) -> Result<()> {
-        let n = self.dim();
-        check_dim_eq("EquilibratedCholesky::solve_into rhs length", n, b.len())?;
-        check_dim_eq("EquilibratedCholesky::solve_into out length", n, out.len())?;
-        validate_finite_slice_named("b", b.as_slice())?;
-        self.solver().column(|i| b[i], out.as_mut_slice())
-    }
-
-    /// Solve $A X = B$ for multiple RHS columns across extreme scales.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `b.nrows() != self.dim()`,
-    /// [`Error::NonFiniteInput`] if `b` has non-finite entries, or
-    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation
-    /// or range failure.
-    pub fn solve_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-        let n = self.dim();
-        check_dim_eq("EquilibratedCholesky::solve_mat rhs rows", n, b.nrows())?;
-        let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
-        let par = auto_gemm_par(n, b.ncols(), n);
-        with_tls_workspace(|ws| self.solve_mat_into(b, out.as_mut(), par, ws))?;
-        Ok(out)
-    }
-
-    /// Solve $A X = B$ into `out` using a reusable [`Workspace`] (`0` heap allocations after
-    /// warm-up).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] on incompatible shapes, [`Error::NonFiniteInput`] if
-    /// `b` has non-finite entries, or [`Error::AllocationFailed`] /
-    /// [`Error::NumericalInstability`] on workspace, scaling or range failure.
-    pub fn solve_mat_into<'exec>(
-        &self,
-        b: MatRef<'_, f64>,
-        out: MatMut<'_, f64>,
-        par: impl Into<Execution<'exec>>,
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        let par = par.into();
-        let n = self.dim();
-        let nrhs = b.ncols();
-        check_dim_eq(
-            "EquilibratedCholesky::solve_mat_into rhs rows",
-            n,
-            b.nrows(),
-        )?;
-        check_dim_eq(
-            "EquilibratedCholesky::solve_mat_into out rows",
-            n,
-            out.nrows(),
-        )?;
-        check_dim_eq(
-            "EquilibratedCholesky::solve_mat_into out cols",
-            nrhs,
-            out.ncols(),
-        )?;
-        validate_finite_mat_named("b", b)?;
-        if nrhs == 0 {
-            return Ok(());
-        }
-
-        self.solver().matrix(b, out, par, ws)
-    }
-
-    /// Solve the unscaled lower-triangular system $L x = b$ ($L = D^{-1} L_C$) via $L_C x = D b$
-    /// without materializing $L$.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_lower(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
-        self.solver().tri_vec_alloc(TriSolveKind::Lower, b)
-    }
-
-    /// Solve the unscaled lower-triangular system $L x = b$ ($L = D^{-1} L_C$) into `out` with
-    /// zero heap allocations and without materializing $L$. Errors leave `out` unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], or
-    /// [`Error::NumericalInstability`].
-    pub fn solve_lower_into(&self, b: ColRef<'_, f64>, out: ColMut<'_, f64>) -> Result<()> {
-        self.solver().tri_column_into(TriSolveKind::Lower, b, out)
-    }
-
-    /// Solve the unscaled lower-triangular matrix system $L X = B$ ($L = D^{-1} L_C$) via
-    /// $L_C X = D B$ without materializing $L$.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_lower_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-        self.solver().tri_mat_alloc(TriSolveKind::Lower, b)
-    }
-
-    /// Solve the unscaled lower-triangular matrix system $L X = B$ ($L = D^{-1} L_C$) into `out`
-    /// using a reusable [`Workspace`] (`0` heap allocations after warm-up) without materializing
-    /// $L$.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_lower_mat_into<'exec>(
-        &self,
-        b: MatRef<'_, f64>,
-        out: MatMut<'_, f64>,
-        par: impl Into<Execution<'exec>>,
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        self.solver()
-            .tri_matrix_into(TriSolveKind::Lower, b, out, par.into(), ws)
-    }
-
-    /// Solve the unscaled transposed lower-triangular system $L^\top x = b$ ($L = D^{-1} L_C$)
-    /// via $L_C^\top y = b, \; x = D y$ without materializing $L$.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_upper_t(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
-        self.solver().tri_vec_alloc(TriSolveKind::UpperT, b)
-    }
-
-    /// Solve the unscaled transposed lower-triangular system $L^\top x = b$ ($L = D^{-1} L_C$)
-    /// into `out` with zero heap allocations and without materializing $L$. Errors leave `out`
-    /// unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], or
-    /// [`Error::NumericalInstability`].
-    pub fn solve_upper_t_into(&self, b: ColRef<'_, f64>, out: ColMut<'_, f64>) -> Result<()> {
-        self.solver().tri_column_into(TriSolveKind::UpperT, b, out)
-    }
-
-    /// Solve the unscaled transposed lower-triangular matrix system $L^\top X = B$
-    /// ($L = D^{-1} L_C$) via $L_C^\top Y = B, \; X = D Y$ without materializing $L$.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_upper_t_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-        self.solver().tri_mat_alloc(TriSolveKind::UpperT, b)
-    }
-
-    /// Solve the unscaled transposed lower-triangular matrix system $L^\top X = B$
-    /// ($L = D^{-1} L_C$) into `out` using a reusable [`Workspace`] (`0` heap allocations after
-    /// warm-up) without materializing $L$.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
-    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
-    pub fn solve_upper_t_mat_into<'exec>(
-        &self,
-        b: MatRef<'_, f64>,
-        out: MatMut<'_, f64>,
-        par: impl Into<Execution<'exec>>,
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        self.solver()
-            .tri_matrix_into(TriSolveKind::UpperT, b, out, par.into(), ws)
-    }
-
-    /// Exact exponent-compensated log-determinant
-    /// $\ln |A| = \ln |C| - 2 (\ln 2) \sum_{i=0}^{n-1} e_i$.
-    #[must_use]
-    pub fn log_det(&self) -> f64 {
-        let lc = self.chol_c.lower_factor();
-        let mut acc = ExactAccumulator::new();
-        let mut exp_sum: i64 = 0;
-        for (i, &ei) in self.diag_exps.iter().enumerate() {
-            acc.add(lc[(i, i)].ln());
-            exp_sum += i64::from(ei);
-        }
-        let (hi, lo) = two_prod(-(exp_sum as f64), core::f64::consts::LN_2);
-        acc.add(hi);
-        acc.add(lo);
-        2.0 * acc.finalize()
-    }
-
-    /// Compute the bitwise-symmetric inverse $A^{-1} = D C^{-1} D$.
-    ///
-    /// Guarantees `inv[(i, j)].to_bits() == inv[(j, i)].to_bits()` for all `(i, j)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::AllocationFailed`] on allocation failure or
-    /// [`Error::NumericalInstability`] on overflow, loss of an entire inverse column,
-    /// or a nonpositive inverse diagonal.
-    pub fn inverse(&self) -> Result<Mat<f64>> {
-        self.solver().inverse()
     }
 }
 

@@ -2234,4 +2234,170 @@ fn check_wave4_projector_and_small_qr_frame_zero_alloc() {
             }
         }
     }
+
+    // 3. Wave 7 Track 2 zero-alloc coverage across odd/neighbor sizes (N = 31, 33, 63, 65, 127,
+    //    129), packed Cholesky + TRSV, Cholesky::solve_refined_into, UnpivotedQrBuffer,
+    //    ColPivQrBuffer on tall odd/neighbor designs (50000x19, 50000x21), and
+    //    ColPivQr::apply_q_transpose_left_into on 2048x32x8.
+    let neighbor_sizes: &[usize] = if cfg!(miri) {
+        &[15, 17]
+    } else {
+        &[31, 33, 63, 65, 127, 129]
+    };
+    for &n in neighbor_sizes {
+        // Cholesky::solve_refined_into (ColMajor + RowMajor) with strict-upper NaN poisoning.
+        let a_cm = Mat::from_fn(n, n, |i, j| {
+            if i < j {
+                f64::NAN
+            } else if i == j {
+                (n as f64) * 0.5 + 4.0
+            } else {
+                (((i * 7 + j * 13 + 3) % 19) as f64 - 9.0) * 0.02
+            }
+        });
+        let a_rm = a_cm.to_row_major();
+        let rhs = Col::from_fn(n, |i| ((i * 5 + 1) % 17) as f64 * 0.125 - 0.5);
+        let chol = Cholesky::factor(a_cm.as_ref()).unwrap();
+        let mut ws_ref =
+            Workspace::with_capacity_bytes(chol.solve_refined_workspace_bytes().unwrap()).unwrap();
+        let cap_ref = ws_ref.capacity_bytes();
+        let mut x_ref = Col::zeros(n);
+        for view in [a_cm.as_ref(), a_rm.as_ref()] {
+            let before = snapshot();
+            for _ in 0..3 {
+                chol.solve_refined_into(view, rhs.as_ref(), x_ref.as_mut(), &mut ws_ref)
+                    .unwrap();
+            }
+            assert_eq!(
+                snapshot(),
+                before,
+                "Cholesky::solve_refined_into allocated for n={n}"
+            );
+            assert_eq!(ws_ref.capacity_bytes(), cap_ref);
+            assert!(x_ref.as_slice().iter().all(|v| v.is_finite()));
+        }
+
+        // Packed Cholesky + forward/backward packed TRSV.
+        let plen = packed_lower_len(n).unwrap();
+        let mut packed_src = vec![0.0_f64; plen];
+        for i in 0..n {
+            let off = i * (i + 1) / 2;
+            for j in 0..=i {
+                packed_src[off + j] = a_cm[(i, j)];
+            }
+        }
+        let mut packed_work = packed_src.clone();
+        let mut packed_x = rhs.as_slice().to_vec();
+        let before_pk = snapshot();
+        for _ in 0..3 {
+            packed_work.copy_from_slice(&packed_src);
+            packed_x.copy_from_slice(rhs.as_slice());
+            cholesky_packed_lower_in_place(n, &mut packed_work).unwrap();
+            trsv_packed_lower_in_place(n, &packed_work, &mut packed_x).unwrap();
+            trsv_packed_lower_t_in_place(n, &packed_work, &mut packed_x).unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before_pk,
+            "packed Cholesky + TRSV allocated for n={n}"
+        );
+        assert!(packed_x.iter().all(|v| v.is_finite()));
+
+        // UnpivotedQrBuffer::factor_into on odd/neighbor square matrices.
+        let qr_a = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                3.0
+            } else {
+                (((i * 11 + j * 5 + 1) % 23) as f64 - 11.0) * 0.03
+            }
+        });
+        let mut uqr_buf = UnpivotedQrBuffer::new();
+        let mut uqr_ws = Workspace::new();
+        UnpivotedQr::factor_into(qr_a.as_ref(), Par::Seq, &mut uqr_buf, &mut uqr_ws).unwrap();
+        let before_uqr = snapshot();
+        for _ in 0..3 {
+            let f = UnpivotedQr::factor_into(qr_a.as_ref(), Par::Seq, &mut uqr_buf, &mut uqr_ws)
+                .unwrap();
+            assert_eq!(f.nrows(), n);
+        }
+        assert_eq!(
+            snapshot(),
+            before_uqr,
+            "UnpivotedQr::factor_into allocated for n={n}"
+        );
+    }
+
+    // ColPivQr::apply_q_transpose_left_into (`2048 x 32 x 8`) zero-alloc check.
+    {
+        let (m, k, nrhs) = if cfg!(miri) {
+            (64, 16, 8)
+        } else {
+            (2048, 32, 8)
+        };
+        let a = Mat::from_fn(m, k, |i, j| {
+            if i == j {
+                4.0
+            } else {
+                (((i * 13 + j * 7 + 5) % 29) as f64 - 14.0) * 0.02
+            }
+        });
+        let rhs = Mat::from_fn(m, nrhs, |i, j| (((i + 3 * j + 1) % 19) as f64 - 9.0) * 0.1);
+        let mut out = Mat::zeros(m, nrhs);
+        let qr = ColPivQr::factor(a.as_ref()).unwrap();
+        let mut ws_qt =
+            Workspace::with_capacity_bytes(qr.q_cols_workspace_bytes(nrhs).unwrap()).unwrap();
+        // Warm cached compact-WY `T` once via `apply_q_transpose_left_into` (or pre-sized ws).
+        qr.apply_q_transpose_left_into(rhs.as_ref(), out.as_mut(), &mut ws_qt)
+            .unwrap();
+        let cap_qt = ws_qt.capacity_bytes();
+        let before = snapshot();
+        for _ in 0..4 {
+            qr.apply_q_transpose_left_into(rhs.as_ref(), out.as_mut(), &mut ws_qt)
+                .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "ColPivQr::apply_q_transpose_left_into 2048x32x8 allocated"
+        );
+        assert_eq!(ws_qt.capacity_bytes(), cap_qt);
+        assert!(
+            out.as_ref()
+                .as_storage_slice()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+    }
+
+    // Tall odd/neighbor ColPivQrBuffer (`50000 x 19` and `50000 x 21`, full-rank and late-col
+    // rank-deficient) zero-alloc check.
+    #[cfg(not(miri))]
+    for p_tall in [19_usize, 21] {
+        let m_tall = 50_000_usize;
+        let full = Mat::from_fn(m_tall, p_tall, |i, j| {
+            let x = (((i * 17 + j * 31 + 7) % 101) as f64 - 50.0) * 0.01;
+            if i == j { x + 5.0 } else { x }
+        });
+        let mut late_def = full.clone();
+        for i in 0..m_tall {
+            late_def[(i, p_tall - 1)] = late_def[(i, 0)];
+        }
+        let mut buf = ColPivQrBuffer::new();
+        let mut ws_tall = Workspace::new();
+        // Warm buffer and workspace on both full-rank and late-column rank-deficient designs.
+        ColPivQr::factor_into(full.as_ref(), None, Par::Seq, &mut buf, &mut ws_tall).unwrap();
+        ColPivQr::factor_into(late_def.as_ref(), None, Par::Seq, &mut buf, &mut ws_tall).unwrap();
+        let before = snapshot();
+        let q1 =
+            ColPivQr::factor_into(full.as_ref(), None, Par::Seq, &mut buf, &mut ws_tall).unwrap();
+        assert_eq!(q1.rank(), p_tall);
+        let q2 = ColPivQr::factor_into(late_def.as_ref(), None, Par::Seq, &mut buf, &mut ws_tall)
+            .unwrap();
+        assert_eq!(q2.rank(), p_tall - 1);
+        assert_eq!(
+            snapshot(),
+            before,
+            "ColPivQr::factor_into allocated for 50000x{p_tall}"
+        );
+    }
 }

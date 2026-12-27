@@ -9,7 +9,8 @@ use linearspan_blas::{
 };
 use linearspan_core::{
     ColMut, ColRef, Error, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame,
-    exact::scaled_triple_sum, validate_finite_mat_named, validate_finite_slice_named,
+    exact::scaled_triple_sum, two_prod_fma, two_sum, validate_finite_mat_named,
+    validate_finite_slice_named,
 };
 
 use super::{Cholesky, EquilibratedCholesky, validate_triangle};
@@ -36,9 +37,14 @@ const ORD_FIRST: u64 = (1023 - 280) << 52;
 const ORD_END: u64 = (1023 + 280) << 52;
 
 #[inline(always)]
+const fn ord_bad_bits(v: f64) -> u64 {
+    let u = v.to_bits() & (u64::MAX >> 1);
+    (u.wrapping_sub(ORD_FIRST) | (ORD_END - 1).wrapping_sub(u)) & u.wrapping_neg()
+}
+
+#[inline(always)]
 const fn is_ordinary(v: f64) -> bool {
-    let bits = v.to_bits() & (u64::MAX >> 1);
-    (bits == 0) | (bits.wrapping_sub(ORD_FIRST) < ORD_END - ORD_FIRST)
+    ord_bad_bits(v) >> 63 == 0
 }
 
 #[inline]
@@ -124,9 +130,10 @@ impl ScaledMag {
     }
 }
 
-/// Compute `max_i (|delta[i]| * 2^{w_exp(i)}) / max_i (|x[i]| * 2^{w_exp(i)})` without overflow
-/// or underflow across arbitrary exponent spans.
-fn weighted_inf_ratio(delta: &[f64], x: &[f64], w_exp: impl Fn(usize) -> i32) -> f64 {
+/// Exact overflow/underflow-safe `max_i (|delta[i]| * 2^{w_exp(i)}) / max_i (|x[i]| * 2^{w_exp(i)})`
+/// across arbitrary exponent spans.
+#[cold]
+fn weighted_inf_ratio_exact(delta: &[f64], x: &[f64], w_exp: impl Fn(usize) -> i32) -> f64 {
     let mut max_d = Scaled::ZERO;
     let mut max_x = Scaled::ZERO;
     for (i, (&di, &xi)) in delta.iter().zip(x).enumerate() {
@@ -164,6 +171,105 @@ fn weighted_inf_ratio(delta: &[f64], x: &[f64], w_exp: impl Fn(usize) -> i32) ->
     } else {
         scale_by_pow2_exp(q.mant, q.exp as i32)
     }
+}
+
+/// Fast `||delta||_inf / ||x||_inf` with automatic exact fallback on extreme scales.
+#[inline]
+fn unscaled_inf_ratio(delta: &[f64], x: &[f64]) -> f64 {
+    let mut max_d = 0.0_f64;
+    let mut max_x = 0.0_f64;
+    for (&di, &xi) in delta.iter().zip(x) {
+        max_d = max_d.max(di.abs());
+        max_x = max_x.max(xi.abs());
+    }
+    if max_d == 0.0 {
+        return 0.0;
+    }
+    if max_x == 0.0 {
+        return f64::INFINITY;
+    }
+    let q = max_d / max_x;
+    if q.is_finite() && q > 0.0 {
+        q
+    } else {
+        weighted_inf_ratio_exact(delta, x, |_| 0)
+    }
+}
+
+/// Compute `max_i (|delta[i]| * 2^{w_exp(i)}) / max_i (|x[i]| * 2^{w_exp(i)})`, using direct
+/// `pow2_f64` scaling when `fast_range` holds and falling back to [`weighted_inf_ratio_exact`]
+/// on any wide-exponent or extreme-scale entry.
+#[inline]
+fn weighted_inf_ratio(
+    delta: &[f64],
+    x: &[f64],
+    fast_range: bool,
+    w_exp: impl Fn(usize) -> i32,
+) -> f64 {
+    if fast_range {
+        let mut max_d = 0.0_f64;
+        let mut max_x = 0.0_f64;
+        let mut safe = true;
+        for (i, (&di, &xi)) in delta.iter().zip(x).enumerate() {
+            let sh = w_exp(i);
+            if !(-450..=450).contains(&sh) {
+                safe = false;
+                break;
+            }
+            let s = pow2_f64(sh);
+            let sd = di.abs() * s;
+            let sx = xi.abs() * s;
+            if (di != 0.0 && (sd == 0.0 || !sd.is_finite()))
+                || (xi != 0.0 && (sx == 0.0 || !sx.is_finite()))
+            {
+                safe = false;
+                break;
+            }
+            max_d = max_d.max(sd);
+            max_x = max_x.max(sx);
+        }
+        if safe {
+            if max_d == 0.0 {
+                return 0.0;
+            }
+            if max_x == 0.0 {
+                return f64::INFINITY;
+            }
+            let q = max_d / max_x;
+            if q.is_finite() && q > 0.0 {
+                return q;
+            }
+        }
+    }
+    weighted_inf_ratio_exact(delta, x, w_exp)
+}
+
+/// Fast-path row certification check (`|r_est| in [2^-900, 2^960]` with Ogita–Rump–Oishi
+/// Theorem 4.3 `steps_sq * mag <= 2^84 * |r_est|`, or exact zero with `mag == 0`).
+#[inline(always)]
+fn row_fast_certified(r_est: f64, mag: f64, steps_sq: f64) -> bool {
+    const MIN: f64 = pow2_f64(-900);
+    const MAX: f64 = pow2_f64(960);
+    const COND_SCALE: f64 = pow2_f64(84);
+    let abs_r = r_est.abs();
+    ((MIN..=MAX).contains(&abs_r) && steps_sq * mag <= COND_SCALE * abs_r)
+        || (r_est == 0.0 && mag == 0.0)
+}
+
+#[inline]
+fn fast_residual_equil_norm(residual: &[f64], row_exp: impl Fn(usize) -> i32) -> ScaledMag {
+    let mut equil_norm = ScaledMag::ZERO;
+    for (i, &r) in residual.iter().enumerate() {
+        if r != 0.0 {
+            let e = ilog2_floor_pos(r);
+            let mant = scale_by_pow2_exp(r, -e);
+            equil_norm = equil_norm.max(ScaledMag::from_mant_exp(
+                mant,
+                i64::from(e) + i64::from(row_exp(i)),
+            ));
+        }
+    }
+    equil_norm
 }
 
 /// Certify row `i` of the single-pass symmetric-lower `Dot2` residual estimate `(r_est, mag)`
@@ -205,14 +311,456 @@ fn exact_residual_row(a: MatRef<'_, f64>, bi: f64, x: &[f64], i: usize) -> Resul
     scaled_triple_sum(terms)
 }
 
+#[inline(always)]
+fn merge_dot2(s_a: f64, c_a: f64, m_a: f64, s_b: f64, c_b: f64, m_b: f64) -> (f64, f64, f64) {
+    let (s, e) = two_sum(s_a, s_b);
+    (s, (c_a + c_b) + e, m_a + m_b)
+}
+
+#[inline(always)]
+fn eft_acc(s: &mut f64, c: &mut f64, m: &mut f64, a: f64, nx: f64) {
+    let (p, ep) = two_prod_fma(a, nx);
+    let (ns, es) = two_sum(*s, p);
+    *s = ns;
+    *c += ep + es;
+    *m += p.abs();
+}
+
+#[inline(always)]
+fn two_prod_fma4(a: [f64; 4], b: f64) -> ([f64; 4], [f64; 4]) {
+    let p = [a[0] * b, a[1] * b, a[2] * b, a[3] * b];
+    let e = [
+        a[0].mul_add(b, -p[0]),
+        a[1].mul_add(b, -p[1]),
+        a[2].mul_add(b, -p[2]),
+        a[3].mul_add(b, -p[3]),
+    ];
+    (p, e)
+}
+
+#[inline(always)]
+fn two_prod_fma4_vec(a: [f64; 4], b: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let p = [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]];
+    let e = [
+        a[0].mul_add(b[0], -p[0]),
+        a[1].mul_add(b[1], -p[1]),
+        a[2].mul_add(b[2], -p[2]),
+        a[3].mul_add(b[3], -p[3]),
+    ];
+    (p, e)
+}
+
+#[inline(always)]
+fn two_sum4(a: [f64; 4], b: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let s = [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let bb = [s[0] - a[0], s[1] - a[1], s[2] - a[2], s[3] - a[3]];
+    let e = [
+        (a[0] - (s[0] - bb[0])) + (b[0] - bb[0]),
+        (a[1] - (s[1] - bb[1])) + (b[1] - bb[1]),
+        (a[2] - (s[2] - bb[2])) + (b[2] - bb[2]),
+        (a[3] - (s[3] - bb[3])) + (b[3] - bb[3]),
+    ];
+    (s, e)
+}
+
+#[inline(always)]
+fn reduce_dot2_4(ds: [f64; 4], dc: [f64; 4], dm: [f64; 4]) -> (f64, f64, f64) {
+    let (s01, c01, m01) = merge_dot2(ds[0], dc[0], dm[0], ds[1], dc[1], dm[1]);
+    let (s23, c23, m23) = merge_dot2(ds[2], dc[2], dm[2], ds[3], dc[3], dm[3]);
+    merge_dot2(s01, c01, m01, s23, c23, m23)
+}
+
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Inner 2x2 lower-block EFT accumulator is inlined directly into the with_fma residual sweep."
+)]
+fn eft_sym_block_2x2(
+    r_est: &mut [f64],
+    comp: &mut [f64],
+    mag: &mut [f64],
+    base: usize,
+    nx0: f64,
+    nx1: f64,
+    a00: f64,
+    a10: f64,
+    a11: f64,
+) {
+    let i0 = base;
+    let i1 = base + 1;
+    eft_acc(&mut r_est[i0], &mut comp[i0], &mut mag[i0], a00, nx0);
+    eft_acc(&mut r_est[i1], &mut comp[i1], &mut mag[i1], a10, nx0);
+    eft_acc(&mut r_est[i0], &mut comp[i0], &mut mag[i0], a10, nx1);
+    eft_acc(&mut r_est[i1], &mut comp[i1], &mut mag[i1], a11, nx1);
+}
+
+/// Shared zero-spill `2`-stream single-basic-block `[f64; 4]` EFT kernel used by both
+/// `ColMajor` (`j0, j0+1` over `j0+2..n`) and `RowMajor` (`i0, i0+1` over `0..i0`).
+///
+/// Monomorphizing `CHECK_ORD` removes all inner branches so LLVM SLP-vectorizes `two_prod_fma4`
+/// and `two_sum4` into AVX2+FMA within `<= 14 / 16` YMM registers (`0` stack spills).
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Inner 2-stream AVX2+FMA SLP EFT kernel operates directly on pre-sliced residual and matrix segments."
+)]
+fn eft_2stream_segment<const CHECK_ORD: bool>(
+    s_slice: &mut [f64],
+    c_slice: &mut [f64],
+    m_slice: &mut [f64],
+    x_slice: &[f64],
+    a0_slice: &[f64],
+    a1_slice: &[f64],
+    nx0: f64,
+    nx1: f64,
+) -> ((f64, f64, f64), (f64, f64, f64), bool) {
+    let (cs, rs) = s_slice.as_chunks_mut::<4>();
+    let (cc, rc) = c_slice.as_chunks_mut::<4>();
+    let (cm, rm) = m_slice.as_chunks_mut::<4>();
+    let (cx, rx) = x_slice.as_chunks::<4>();
+    let (c0, r0) = a0_slice.as_chunks::<4>();
+    let (c1, r1) = a1_slice.as_chunks::<4>();
+
+    let nc = cs
+        .len()
+        .min(cc.len())
+        .min(cm.len())
+        .min(cx.len())
+        .min(c0.len())
+        .min(c1.len());
+    let (cs, cc, cm) = (&mut cs[..nc], &mut cc[..nc], &mut cm[..nc]);
+    let (cx, c0, c1) = (&cx[..nc], &c0[..nc], &c1[..nc]);
+
+    let mut ds0 = [0.0_f64; 4];
+    let mut dc0 = [0.0_f64; 4];
+    let mut dm0 = [0.0_f64; 4];
+    let mut ds1 = [0.0_f64; 4];
+    let mut dc1 = [0.0_f64; 4];
+    let mut dm1 = [0.0_f64; 4];
+    let mut bad = [0_u64; 4];
+
+    for idx in 0..nc {
+        let a0 = c0[idx];
+        let a1 = c1[idx];
+        if CHECK_ORD {
+            for k in 0..4 {
+                bad[k] |= ord_bad_bits(a0[k]) | ord_bad_bits(a1[k]);
+            }
+        }
+        let (p0, e0) = two_prod_fma4(a0, nx0);
+        let (p1, e1) = two_prod_fma4(a1, nx1);
+        let (q, eq) = two_sum4(p0, p1);
+        let (ns, es) = two_sum4(cs[idx], q);
+        cs[idx] = ns;
+        let mut vc = cc[idx];
+        let mut vm = cm[idx];
+        for k in 0..4 {
+            vc[k] += (e0[k] + e1[k]) + (eq[k] + es[k]);
+            vm[k] += p0[k].abs() + p1[k].abs();
+        }
+        cc[idx] = vc;
+        cm[idx] = vm;
+
+        let vx = cx[idx];
+        let nxi = [-vx[0], -vx[1], -vx[2], -vx[3]];
+        let (vp0, ve0) = two_prod_fma4_vec(a0, nxi);
+        let (nds0, nes0) = two_sum4(ds0, vp0);
+        ds0 = nds0;
+        for k in 0..4 {
+            dc0[k] += ve0[k] + nes0[k];
+            dm0[k] += vp0[k].abs();
+        }
+        let (vp1, ve1) = two_prod_fma4_vec(a1, nxi);
+        let (nds1, nes1) = two_sum4(ds1, vp1);
+        ds1 = nds1;
+        for k in 0..4 {
+            dc1[k] += ve1[k] + nes1[k];
+            dm1[k] += vp1[k].abs();
+        }
+    }
+
+    let nr = rs
+        .len()
+        .min(rc.len())
+        .min(rm.len())
+        .min(rx.len())
+        .min(r0.len())
+        .min(r1.len());
+    let (rs, rc, rm) = (&mut rs[..nr], &mut rc[..nr], &mut rm[..nr]);
+    let (rx, r0, r1) = (&rx[..nr], &r0[..nr], &r1[..nr]);
+    for idx in 0..nr {
+        let a0 = r0[idx];
+        let a1 = r1[idx];
+        if CHECK_ORD {
+            bad[0] |= ord_bad_bits(a0) | ord_bad_bits(a1);
+        }
+        let (p0, e0) = two_prod_fma(a0, nx0);
+        let (p1, e1) = two_prod_fma(a1, nx1);
+        let (q, eq) = two_sum(p0, p1);
+        let (ns, es) = two_sum(rs[idx], q);
+        rs[idx] = ns;
+        rc[idx] += (e0 + e1) + (eq + es);
+        rm[idx] += p0.abs() + p1.abs();
+
+        let nxi = -rx[idx];
+        eft_acc(&mut ds0[0], &mut dc0[0], &mut dm0[0], a0, nxi);
+        eft_acc(&mut ds1[0], &mut dc1[0], &mut dm1[0], a1, nxi);
+    }
+
+    let ord_ok = !CHECK_ORD || (((bad[0] | bad[1]) | (bad[2] | bad[3])) >> 63 == 0);
+    (
+        reduce_dot2_4(ds0, dc0, dm0),
+        reduce_dot2_4(ds1, dc1, dm1),
+        ord_ok,
+    )
+}
+
+#[inline(always)]
+fn sym_lower_residual_eft_col_major_2way_inner<const CHECK_ORD: bool>(
+    data: &[f64],
+    ld: usize,
+    b: &[f64],
+    x: &[f64],
+    r_est: &mut [f64],
+    mag: &mut [f64],
+    comp: &mut [f64],
+) -> bool {
+    let n = x.len();
+    for i in 0..n {
+        r_est[i] = b[i];
+        comp[i] = 0.0;
+        mag[i] = b[i].abs();
+    }
+
+    let mut j0 = 0_usize;
+    while j0 + 2 <= n {
+        let col0 = &data[j0 * ld..j0 * ld + n];
+        let col1 = &data[(j0 + 1) * ld..(j0 + 1) * ld + n];
+        let nx0 = -x[j0];
+        let nx1 = -x[j0 + 1];
+
+        let a00 = col0[j0];
+        let a10 = col0[j0 + 1];
+        let a11 = col1[j0 + 1];
+        if CHECK_ORD && ((ord_bad_bits(a00) | ord_bad_bits(a10) | ord_bad_bits(a11)) >> 63 != 0) {
+            return false;
+        }
+        eft_sym_block_2x2(r_est, comp, mag, j0, nx0, nx1, a00, a10, a11);
+
+        let tail = j0 + 2;
+        if tail < n {
+            let ((s0, c0, m0), (s1, c1, m1), ord_ok) = eft_2stream_segment::<CHECK_ORD>(
+                &mut r_est[tail..n],
+                &mut comp[tail..n],
+                &mut mag[tail..n],
+                &x[tail..n],
+                &col0[tail..n],
+                &col1[tail..n],
+                nx0,
+                nx1,
+            );
+            if CHECK_ORD && !ord_ok {
+                return false;
+            }
+            let (ns0, nc0, nm0) = merge_dot2(r_est[j0], comp[j0], mag[j0], s0, c0, m0);
+            r_est[j0] = ns0;
+            comp[j0] = nc0;
+            mag[j0] = nm0;
+            let (ns1, nc1, nm1) = merge_dot2(r_est[j0 + 1], comp[j0 + 1], mag[j0 + 1], s1, c1, m1);
+            r_est[j0 + 1] = ns1;
+            comp[j0 + 1] = nc1;
+            mag[j0 + 1] = nm1;
+        }
+        j0 += 2;
+    }
+
+    if j0 < n {
+        let col = &data[j0 * ld..j0 * ld + n];
+        let nxj = -x[j0];
+        let ajj = col[j0];
+        if CHECK_ORD && (ord_bad_bits(ajj) >> 63 != 0) {
+            return false;
+        }
+        eft_acc(&mut r_est[j0], &mut comp[j0], &mut mag[j0], ajj, nxj);
+        let mut ds = 0.0_f64;
+        let mut dc = 0.0_f64;
+        let mut dm = 0.0_f64;
+        let mut bad = 0_u64;
+        for i in j0 + 1..n {
+            let aij = col[i];
+            if CHECK_ORD {
+                bad |= ord_bad_bits(aij);
+            }
+            eft_acc(&mut r_est[i], &mut comp[i], &mut mag[i], aij, nxj);
+            eft_acc(&mut ds, &mut dc, &mut dm, aij, -x[i]);
+        }
+        if CHECK_ORD && (bad >> 63 != 0) {
+            return false;
+        }
+        let (ns, nc, nm) = merge_dot2(r_est[j0], comp[j0], mag[j0], ds, dc, dm);
+        r_est[j0] = ns;
+        comp[j0] = nc;
+        mag[j0] = nm;
+    }
+
+    for (s, &c) in r_est.iter_mut().zip(comp.iter()) {
+        *s += c;
+    }
+    true
+}
+
+#[inline(always)]
+fn sym_lower_residual_eft_row_major_2way_inner<const CHECK_ORD: bool>(
+    data: &[f64],
+    ld: usize,
+    b: &[f64],
+    x: &[f64],
+    r_est: &mut [f64],
+    mag: &mut [f64],
+    comp: &mut [f64],
+) -> bool {
+    let n = x.len();
+    for i in 0..n {
+        r_est[i] = b[i];
+        comp[i] = 0.0;
+        mag[i] = b[i].abs();
+    }
+
+    let mut i0 = 0_usize;
+    while i0 + 2 <= n {
+        let row0 = &data[i0 * ld..=i0 * ld + i0];
+        let row1 = &data[(i0 + 1) * ld..=(i0 + 1) * ld + i0 + 1];
+        let nx0 = -x[i0];
+        let nx1 = -x[i0 + 1];
+
+        if i0 > 0 {
+            let ((s0, c0, m0), (s1, c1, m1), ord_ok) = eft_2stream_segment::<CHECK_ORD>(
+                &mut r_est[..i0],
+                &mut comp[..i0],
+                &mut mag[..i0],
+                &x[..i0],
+                &row0[..i0],
+                &row1[..i0],
+                nx0,
+                nx1,
+            );
+            if CHECK_ORD && !ord_ok {
+                return false;
+            }
+            let (ns0, nc0, nm0) = merge_dot2(r_est[i0], comp[i0], mag[i0], s0, c0, m0);
+            r_est[i0] = ns0;
+            comp[i0] = nc0;
+            mag[i0] = nm0;
+            let (ns1, nc1, nm1) = merge_dot2(r_est[i0 + 1], comp[i0 + 1], mag[i0 + 1], s1, c1, m1);
+            r_est[i0 + 1] = ns1;
+            comp[i0 + 1] = nc1;
+            mag[i0 + 1] = nm1;
+        }
+
+        let a00 = row0[i0];
+        let a10 = row1[i0];
+        let a11 = row1[i0 + 1];
+        if CHECK_ORD && ((ord_bad_bits(a00) | ord_bad_bits(a10) | ord_bad_bits(a11)) >> 63 != 0) {
+            return false;
+        }
+        eft_sym_block_2x2(r_est, comp, mag, i0, nx0, nx1, a00, a10, a11);
+        i0 += 2;
+    }
+
+    if i0 < n {
+        let row = &data[i0 * ld..=i0 * ld + i0];
+        let nxi = -x[i0];
+        let mut ds = 0.0_f64;
+        let mut dc = 0.0_f64;
+        let mut dm = 0.0_f64;
+        let mut bad = 0_u64;
+        for j in 0..i0 {
+            let aij = row[j];
+            if CHECK_ORD {
+                bad |= ord_bad_bits(aij);
+            }
+            eft_acc(&mut ds, &mut dc, &mut dm, aij, -x[j]);
+            eft_acc(&mut r_est[j], &mut comp[j], &mut mag[j], aij, nxi);
+        }
+        let aii = row[i0];
+        if CHECK_ORD {
+            bad |= ord_bad_bits(aii);
+        }
+        if CHECK_ORD && (bad >> 63 != 0) {
+            return false;
+        }
+        eft_acc(&mut ds, &mut dc, &mut dm, aii, nxi);
+        let (ns, nc, nm) = merge_dot2(r_est[i0], comp[i0], mag[i0], ds, dc, dm);
+        r_est[i0] = ns;
+        comp[i0] = nc;
+        mag[i0] = nm;
+    }
+
+    for (s, &c) in r_est.iter_mut().zip(comp.iter()) {
+        *s += c;
+    }
+    true
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Dispatches 2-stream SLP symmetric-lower EFT residual with optional fused ordinary-range check."
+)]
+fn sym_lower_residual_eft_2way(
+    a: MatRef<'_, f64>,
+    b: &[f64],
+    x: &[f64],
+    r_est: &mut [f64],
+    mag: &mut [f64],
+    comp: &mut [f64],
+    check_ord: bool,
+) -> Result<bool> {
+    if let Some((data, ld)) = a.try_strided_col_major() {
+        return Ok(with_fma(
+            #[inline(always)]
+            || {
+                if check_ord {
+                    sym_lower_residual_eft_col_major_2way_inner::<true>(
+                        data, ld, b, x, r_est, mag, comp,
+                    )
+                } else {
+                    sym_lower_residual_eft_col_major_2way_inner::<false>(
+                        data, ld, b, x, r_est, mag, comp,
+                    )
+                }
+            },
+        ));
+    }
+    if let Some((data, ld)) = a.try_strided_row_major() {
+        return Ok(with_fma(
+            #[inline(always)]
+            || {
+                if check_ord {
+                    sym_lower_residual_eft_row_major_2way_inner::<true>(
+                        data, ld, b, x, r_est, mag, comp,
+                    )
+                } else {
+                    sym_lower_residual_eft_row_major_2way_inner::<false>(
+                        data, ld, b, x, r_est, mag, comp,
+                    )
+                }
+            },
+        ));
+    }
+    if check_ord && !lower_is_ordinary(a) {
+        return Ok(false);
+    }
+    compensated_sym_lower_residual_eft(a, b, x, r_est, mag, comp)?;
+    Ok(true)
+}
+
 /// Compute $r = b - A x$ reading strictly the lower triangle of `a` (`i >= j`), writing the
 /// scaled `f64` residual vector `2^{-r_shift} r` into `residual` and returning
 /// `(r_shift, equil_norm, all_zero)`.
 ///
-/// When `try_fast` holds, evaluates all rows in one contiguous lower-triangle EFT sweep via
-/// [`compensated_sym_lower_residual_eft`] using the three `n`-element scratch slices
-/// `(residual, mag_scratch, exp_buf)` and falls back per-row to [`exact_residual_row`] only on
-/// uncertified rows.
+/// When `try_fast` holds, evaluates all rows in one 2-stream AVX2+FMA SLP lower-triangle EFT sweep
+/// using the three `n`-element scratch slices `(residual, mag_scratch, exp_buf)` and falls back
+/// per-row to [`exact_residual_row`] only on uncertified rows.
 #[allow(
     clippy::too_many_arguments,
     reason = "Internal residual driver reuses the three free slices from refine_spd_solve's 5*n workspace frame."
@@ -227,9 +775,75 @@ fn compute_symmetric_residual(
     mag_scratch: &mut [f64],
     exp_buf: &mut [f64],
 ) -> Result<(i32, ScaledMag, bool)> {
+    let ((r_shift, norm_opt, all_zero), _) = compute_symmetric_residual_checked(
+        a,
+        b,
+        x,
+        try_fast,
+        false,
+        true,
+        &row_exp,
+        residual,
+        mag_scratch,
+        exp_buf,
+    )?;
+    let equil_norm = norm_opt.unwrap_or_else(|| fast_residual_equil_norm(residual, &row_exp));
+    Ok((r_shift, equil_norm, all_zero))
+}
+
+type ResidualState = (i32, Option<ScaledMag>, bool);
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Fused ordinary-range check and zero-roundtrip fast certification avoid Pass-0 scans and no-op pow2 scaling."
+)]
+fn compute_symmetric_residual_checked(
+    a: MatRef<'_, f64>,
+    b: &[f64],
+    x: &[f64],
+    try_fast: bool,
+    check_ord: bool,
+    compute_norm: bool,
+    row_exp: impl Fn(usize) -> i32,
+    residual: &mut [f64],
+    mag_scratch: &mut [f64],
+    exp_buf: &mut [f64],
+) -> Result<(ResidualState, bool)> {
     let n = x.len();
+    let mut used_fast = false;
     if try_fast {
-        compensated_sym_lower_residual_eft(a, b, x, residual, mag_scratch, exp_buf)?;
+        let ord_ok =
+            sym_lower_residual_eft_2way(a, b, x, residual, mag_scratch, exp_buf, check_ord)?;
+        if check_ord && !ord_ok {
+            validate_triangle("original_a", a)?;
+        } else {
+            used_fast = true;
+        }
+    }
+
+    // Zero-roundtrip fast path: when every row passes fast certification, every nonzero entry lies
+    // in `[2^-900, 2^960]` so `r_shift == 0` is guaranteed identically — leave `residual` in place
+    // with zero `ilog2_floor_pos` / `scale_by_pow2_exp` round-trips, and compute `ScaledMag` only
+    // when requested by stagnation comparison.
+    let steps = (n + 5) as f64;
+    if used_fast && steps < 67_108_864.0 {
+        let steps_sq = steps * steps;
+        let mut all_fast_ok = true;
+        let mut any_nonzero = false;
+        for (&r, &m) in residual.iter().zip(mag_scratch.iter()) {
+            if !row_fast_certified(r, m, steps_sq) {
+                all_fast_ok = false;
+                break;
+            }
+            any_nonzero |= r != 0.0;
+        }
+        if all_fast_ok {
+            if !any_nonzero {
+                return Ok(((0, Some(ScaledMag::ZERO), true), true));
+            }
+            let equil_norm = compute_norm.then(|| fast_residual_equil_norm(residual, &row_exp));
+            return Ok(((0, equil_norm, false), true));
+        }
     }
 
     let mut max_exp = i32::MIN;
@@ -237,7 +851,7 @@ fn compute_symmetric_residual(
     let mut any_nonzero = false;
 
     for i in 0..n {
-        let (mant, exp) = if let Some(pair) = try_fast
+        let (mant, exp) = if let Some(pair) = used_fast
             .then(|| certify_residual_row(residual[i], mag_scratch[i], n))
             .flatten()
         {
@@ -259,7 +873,7 @@ fn compute_symmetric_residual(
 
     if !any_nonzero {
         residual.fill(0.0);
-        return Ok((0, ScaledMag::ZERO, true));
+        return Ok(((0, Some(ScaledMag::ZERO), true), used_fast));
     }
 
     let r_shift = if (-1000..=1000).contains(&max_exp) {
@@ -278,7 +892,66 @@ fn compute_symmetric_residual(
         }
     }
     let all_zero = residual.iter().all(|&v| v == 0.0);
-    Ok((r_shift, equil_norm, all_zero))
+    Ok(((r_shift, Some(equil_norm), all_zero), used_fast))
+}
+
+/// Exact `O(n)` AM-GM trace-determinant upper bound on the iterative-refinement contraction
+/// factor `rho_ub = 4 * n^2 * u * kappa_ub(M)` for an unjittered SPD matrix `M = L L^T`.
+///
+/// For $C_M = D_M^{-1/2} M D_M^{-1/2}$, $\operatorname{tr}(C_M) = n$ and
+/// $\det(C_M) = \prod_{i=0}^{n-1} (L_{ii}^2 / M_{ii})$. By AM-GM on the $n - 1$ largest
+/// eigenvalues, $\lambda_{\min}(C_M) > \det(C_M) / e$, giving
+/// $\kappa_2(M) \le (\max_i M_{ii} / \min_i M_{ii}) \cdot e \cdot n \cdot \det(C_M)^{-1}$.
+/// Returns `f64::INFINITY` immediately on jitter, invalid diagonals,
+/// `m_ii < l_ii^2 * (1 - 64 * n * eps)`, or `log_inv_det > 20.0` (aborting by row 5 on
+/// ill-conditioned matrices such as Hilbert `H_8`/`H_10`/`D H_8 D`).
+#[inline]
+fn am_gm_contraction_ub(
+    n: usize,
+    applied_jitter: f64,
+    diag_pair: impl Fn(usize) -> (f64, f64),
+) -> f64 {
+    if applied_jitter != 0.0 || n == 0 {
+        return f64::INFINITY;
+    }
+    let nf = n as f64;
+    let slack = 1.0 - 64.0 * nf * f64::EPSILON;
+    if slack <= 0.0 {
+        return f64::INFINITY;
+    }
+    let mut min_m = f64::INFINITY;
+    let mut max_m = 0.0_f64;
+    let mut log_inv_det = 0.0_f64;
+    for i in 0..n {
+        let (m_ii, l_ii) = diag_pair(i);
+        let l_sq = l_ii * l_ii;
+        if !m_ii.is_finite()
+            || m_ii <= 0.0
+            || !l_sq.is_finite()
+            || l_sq <= 0.0
+            || m_ii < l_sq * slack
+        {
+            return f64::INFINITY;
+        }
+        min_m = min_m.min(m_ii);
+        max_m = max_m.max(m_ii);
+        log_inv_det += (m_ii / l_sq).max(1.0).ln();
+        if !log_inv_det.is_finite() || log_inv_det > 20.0 {
+            return f64::INFINITY;
+        }
+    }
+    let diag_ratio = max_m / min_m;
+    if !diag_ratio.is_finite() {
+        return f64::INFINITY;
+    }
+    let kappa_ub = diag_ratio * core::f64::consts::E * nf * log_inv_det.exp();
+    // IEEE-754 unit roundoff u = 0.5 * f64::EPSILON => 4 * n^2 * u = 2 * n^2 * f64::EPSILON.
+    let rho_ub = 2.0 * nf * nf * f64::EPSILON * kappa_ub;
+    if rho_ub.is_finite() {
+        rho_ub
+    } else {
+        f64::INFINITY
+    }
 }
 
 #[inline]
@@ -301,6 +974,7 @@ fn refine_spd_solve(
     b: ColRef<'_, f64>,
     mut out: ColMut<'_, f64>,
     ws: &mut Workspace,
+    rho_ub: f64,
     row_exp: impl Fn(usize) -> i32,
     mut solve_step: impl FnMut(&[f64], &mut [f64]) -> Result<()>,
 ) -> Result<()> {
@@ -335,12 +1009,10 @@ fn refine_spd_solve(
     n.checked_mul(n).ok_or_else(|| Error::InvalidInput {
         detail: "Cholesky matrix size overflows usize".to_owned(),
     })?;
-    let ord_a = lower_is_ordinary(original_a);
-    if !ord_a {
-        validate_triangle("original_a", original_a)?;
-    }
     let ord_b = slice_is_ordinary(b.as_slice());
-    if !ord_b {
+    // Preserve exact error precedence: validate `original_a` before reporting `b` non-finite.
+    if !ord_b && b.as_slice().iter().any(|v| !v.is_finite()) {
+        validate_triangle("original_a", original_a)?;
         validate_finite_slice_named("b", b.as_slice())?;
     }
     if n == 0 {
@@ -355,25 +1027,45 @@ fn refine_spd_solve(
     let (residual, rest) = rest.split_at_mut(n);
     let (delta, exp_buf) = rest.split_at_mut(n);
 
-    solve_step(b.as_slice(), x_curr)?;
+    if let Err(err) = solve_step(b.as_slice(), x_curr) {
+        validate_triangle("original_a", original_a)?;
+        return Err(err);
+    }
 
-    let ord_ab = ord_a && ord_b;
+    let mut a_validated = false;
+    let mut ord_a = true;
     let mut prev_ratio = 1.0_f64;
-    let mut cached_res: Option<(i32, ScaledMag, bool)> = None;
+    let mut cached_res: Option<ResidualState> = None;
 
-    for _ in 0..MAX_REFINE_STEPS {
+    for step in 0..MAX_REFINE_STEPS {
         let (r_shift, curr_res_norm, all_zero) = match cached_res.take() {
             Some(state) => state,
-            None => compute_symmetric_residual(
-                original_a,
-                b.as_slice(),
-                x_curr,
-                ord_ab && slice_is_ordinary(x_curr),
-                &row_exp,
-                residual,
-                delta,
-                exp_buf,
-            )?,
+            None => {
+                let want_fast = ord_a && ord_b && slice_is_ordinary(x_curr);
+                if !a_validated && !want_fast {
+                    validate_triangle("original_a", original_a)?;
+                    a_validated = true;
+                    ord_a = false;
+                }
+                let check_ord = !a_validated && want_fast;
+                let (state, used_fast) = compute_symmetric_residual_checked(
+                    original_a,
+                    b.as_slice(),
+                    x_curr,
+                    want_fast,
+                    check_ord,
+                    false,
+                    &row_exp,
+                    residual,
+                    delta,
+                    exp_buf,
+                )?;
+                if check_ord {
+                    a_validated = true;
+                    ord_a = used_fast;
+                }
+                state
+            }
         };
         if all_zero {
             break;
@@ -416,11 +1108,16 @@ fn refine_spd_solve(
             break;
         }
 
-        let unscaled_ratio = weighted_inf_ratio(delta, x_cand, |_| 0);
-        let equil_ratio = weighted_inf_ratio(delta, x_cand, |i| -row_exp(i));
+        let unscaled_ratio = unscaled_inf_ratio(delta, x_cand);
+        let equil_ratio = weighted_inf_ratio(delta, x_cand, ord_a && ord_b, |i| -row_exp(i));
         let ratio = unscaled_ratio.max(equil_ratio);
 
-        if ratio <= f64::EPSILON {
+        if ratio <= f64::EPSILON
+            || (step == 0
+                && rho_ub <= 0.01
+                && ratio <= 4096.0 * f64::EPSILON
+                && rho_ub * ratio <= f64::EPSILON)
+        {
             x_curr.copy_from_slice(x_cand);
             break;
         }
@@ -431,19 +1128,21 @@ fn refine_spd_solve(
             // Corrections stopped shrinking by at least 2x; accept `x_cand` only if it strictly
             // lowers the equilibrated exact residual norm, then terminate so rounding noise
             // cannot degrade a converged solution.
+            let curr_norm =
+                curr_res_norm.unwrap_or_else(|| fast_residual_equil_norm(residual, &row_exp));
             let cand_state = compute_symmetric_residual(
                 original_a,
                 b.as_slice(),
                 x_cand,
-                ord_ab && slice_is_ordinary(x_cand),
+                ord_a && ord_b && slice_is_ordinary(x_cand),
                 &row_exp,
                 residual,
                 delta,
                 exp_buf,
             )?;
-            if cand_state.1.is_less_than(curr_res_norm) {
+            if cand_state.1.is_less_than(curr_norm) {
                 x_curr.copy_from_slice(x_cand);
-                cached_res = Some(cand_state);
+                cached_res = Some((cand_state.0, Some(cand_state.1), cand_state.2));
             }
             break;
         }
@@ -593,6 +1292,12 @@ impl Cholesky {
         ws: &mut Workspace,
     ) -> Result<()> {
         let n = self.dim();
+        let l = self.lower_factor();
+        let rho_ub = if original_a.nrows() == n && original_a.ncols() == n {
+            am_gm_contraction_ub(n, 0.0, |i| (original_a[(i, i)], l[(i, i)]))
+        } else {
+            f64::INFINITY
+        };
         refine_spd_solve(
             n,
             "Cholesky::solve_refined_into",
@@ -600,6 +1305,7 @@ impl Cholesky {
             b,
             out,
             ws,
+            rho_ub,
             |i| {
                 let d = original_a[(i, i)];
                 if d > 0.0 && d.is_finite() {
@@ -608,7 +1314,7 @@ impl Cholesky {
                     0
                 }
             },
-            |rhs, sol| self.solve_into(ColRef::from_slice(rhs), ColMut::from_slice_mut(sol)),
+            |rhs, sol| self.solve_slice_trusted(rhs, sol),
         )
     }
 
@@ -769,6 +1475,20 @@ impl EquilibratedCholesky {
     ) -> Result<()> {
         let n = self.dim();
         let exps = self.diag_exponents();
+        let lc = self.equilibrated_factor().lower_factor();
+        let rho_ub = if original_a.nrows() == n && original_a.ncols() == n {
+            am_gm_contraction_ub(n, self.applied_jitter(), |i| {
+                let d = original_a[(i, i)];
+                let c_ii = if d.is_finite() {
+                    scale_by_pow2_exp(d, 2 * exps[i])
+                } else {
+                    d
+                };
+                (c_ii, lc[(i, i)])
+            })
+        } else {
+            f64::INFINITY
+        };
         refine_spd_solve(
             n,
             "EquilibratedCholesky::solve_refined_into",
@@ -776,6 +1496,7 @@ impl EquilibratedCholesky {
             b,
             out,
             ws,
+            rho_ub,
             |i| exps[i],
             |rhs, sol| self.solve_into(ColRef::from_slice(rhs), ColMut::from_slice_mut(sol)),
         )

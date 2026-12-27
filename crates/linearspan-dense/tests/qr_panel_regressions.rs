@@ -86,11 +86,18 @@ fn colpiv_qr_neighbor_panel_shapes_zero_ulp_parity_and_determinism() {
                 &format!("R 1T==4T {m}x{p}"),
             );
 
-            // For direct unblocked widths (`p <= DIRECT_PANEL_MAX = 24`), R matches sequential
-            // individual reflectors bit-for-bit (`0`-ULP); above that, compact-WY blocked updates
-            // (`SMALL_WY_NB = 16`) remain backward-stable against the individual reflector oracle.
+            // For direct unblocked widths (`p <= 8` on tall L2-exceeding panels `m*p >= 32_768`,
+            // else `p <= DIRECT_PANEL_MAX = 24`), R matches sequential individual reflectors
+            // bit-for-bit (`0`-ULP); above that, compact-WY blocked updates remain backward-stable
+            // against the individual reflector oracle.
             let ref_qr = reference_individual_qr(a.as_ref());
-            let direct_limit = if cfg!(miri) { 16 } else { 24 };
+            let direct_limit = if m.saturating_mul(p) >= 32_768 {
+                8
+            } else if cfg!(miri) {
+                16
+            } else {
+                24
+            };
             if p <= direct_limit {
                 for j in 0..p {
                     for i in 0..=j {
