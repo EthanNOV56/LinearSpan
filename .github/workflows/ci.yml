@@ -24,7 +24,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
-          rustup toolchain install 1.88 --profile minimal
+          rustup toolchain install 1.89 --profile minimal
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: just,cargo-deny
@@ -63,7 +63,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
-          rustup toolchain install 1.88 --profile minimal
+          rustup toolchain install 1.89 --profile minimal
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: just

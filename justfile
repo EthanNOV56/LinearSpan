@@ -47,9 +47,9 @@ provenance-check *args:
 doc-check:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# Verify MSRV (Rust 1.88) compilation across all publishable crates
+# Verify MSRV (Rust 1.89) compilation across all publishable crates
 msrv:
-    cargo +1.88 check --all-targets
+    cargo +1.89 check --all-targets
 
 # Run Python unit tests for workspace policy, oracle, provenance, and benchmark tools
 test-tools:
@@ -81,6 +81,10 @@ miri:
 # Run Miri with strict provenance and AVX2+FMA enabled across L1 SIMD kernels
 miri-avx2:
     RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
+
+# Run Miri with strict provenance and AVX-512+FMA enabled across L1 SIMD kernels
+miri-avx512:
+    RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
 
 # Run the full static verification gate sequentially
 check: fmt lint policy deny doc-check

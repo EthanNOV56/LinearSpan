@@ -19,7 +19,7 @@ default-members = [
 [workspace.package]
 version = "0.1.5"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/EthanNOV56/LinearSpan"

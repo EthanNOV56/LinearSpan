@@ -220,4 +220,4 @@ For full decompositions use `ThinSvd`, `SymEig`, `GenSymEig` or `RealSchur`.
 The `matrix_eq` module includes discrete Lyapunov and Sylvester solvers.
 The default `simd` and optional `rayon` features forward to BLAS.
 
-Requires Rust 1.88 or later. Licensed under MIT or Apache-2.0 at your option.
+Requires Rust 1.89 or later. Licensed under MIT or Apache-2.0 at your option.

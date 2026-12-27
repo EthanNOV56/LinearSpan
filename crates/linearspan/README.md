@@ -68,4 +68,4 @@ solver families with scalar BLAS. Ensure other dependencies do not enable `simd`
 | `rayon` | Optional Rayon execution for supported operations such as parallel GEMM and factorizations |
 | `serde` | Optional serialization of finite `Mat<f64>` values as `(rows, columns, row_major_data)` |
 
-Requires Rust 1.88 or later. Licensed under MIT or Apache-2.0 at your option.
+Requires Rust 1.89 or later. Licensed under MIT or Apache-2.0 at your option.

@@ -103,4 +103,4 @@ runs sequentially. Initial pool entry, larger shapes, changed budgets
 and error reporting can allocate. The allocation tests cover successful
 warmed calls at a fixed shape and budget.
 
-Requires Rust 1.88 or later. Licensed under MIT or Apache-2.0 at your option.
+Requires Rust 1.89 or later. Licensed under MIT or Apache-2.0 at your option.

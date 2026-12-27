@@ -160,7 +160,7 @@ just publish-check
   Exercise `ColPivQrBuffer`, `ThinSvdBuffer` and `SymEigBuffer` with
   `Par::Seq` and a warmed `Par::with_batch`. Preallocate a `Workspace`
   for PCG and Takahashi traces.
-- **Build.** Verify Rust 1.88 and isolated default, scalar,
+- **Build.** Verify Rust 1.89 and isolated default, scalar,
   dense-only, sparse-only, Rayon and Serde builds. Preserve the
   [pure Rust dependency boundaries](architecture/overview.md) and keep
   comparison libraries in `linearspan-bench`.

@@ -140,4 +140,4 @@ For LinearSpan's own `amd_order`, `estimated_lnz()` includes the diagonal,
 so subtract the dimension for a strict count. Solver memory also includes
 the matrix, indices, permutations, work buffers and any separate diagonal.
 
-Requires Rust 1.88 or later. Licensed under MIT or Apache-2.0 at your option.
+Requires Rust 1.89 or later. Licensed under MIT or Apache-2.0 at your option.

@@ -76,4 +76,4 @@ Use `Par::with_batch` when one thread submits many operations. Its
 BLAS or dense kernel. Ordinary `Par` arguments keep the nesting guard.
 A batch started inside a Rayon worker stays sequential.
 
-Requires Rust 1.88 or later. Licensed under MIT or Apache-2.0 at your option.
+Requires Rust 1.89 or later. Licensed under MIT or Apache-2.0 at your option.

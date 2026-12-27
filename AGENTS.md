@@ -60,7 +60,7 @@ Mechanically enforced by [tools/policy/policy.toml](tools/policy/policy.toml),
   depend on benchmark libraries, including the optional
   [ndarray-linalg adapter](docs/developer/verification/benchmarks.md#native-benchmark-suites).
 - **Optional features default OFF for external deps:** `rayon` and `serde` must remain optional and **off by default** so `arborsum` and lean Rust consumers pay zero external dependencies. `simd` is enabled by default and disabling it must compile a 100% pure-safe scalar fallback.
-- **Edition, MSRV & License:** Rust `edition = "2024"`, `resolver = "3"`, `rust-version = "1.88"`, `MIT OR Apache-2.0`. Never use post-1.88 `std` APIs in production crates (mechanically verified by `just msrv`).
+- **Edition, MSRV & License:** Rust `edition = "2024"`, `resolver = "3"`, `rust-version = "1.89"`, `MIT OR Apache-2.0`. Never use post-1.89 `std` APIs in production crates (mechanically verified by `just msrv`).
 - **Structural hygiene:** Zero `mod.rs`, zero `#[path = ...]`, zero production `pub use *`, zero single-file subdirectories, and every production source file strictly bounded to `<= 1,550` LOC.
 
 ---
@@ -116,9 +116,10 @@ Mechanically enforced by [tools/policy/policy.toml](tools/policy/policy.toml),
 ```bash
 just check        # fmt + clippy (-D warnings) + policy + cargo-deny + doc-check + cargo check
 just lint-no-simd # verify pure-safe scalar fallback build (`--no-default-features --features dense,sparse`)
-just msrv         # cargo +1.88 check --all-targets
+just msrv         # cargo +1.89 check --all-targets
 just test         # workspace unit, integration, and doc tests
 just miri         # Miri strict-provenance on L0/L1
 just miri-avx2    # Miri strict-provenance + AVX2+FMA on L1 SIMD
+just miri-avx512  # Miri strict-provenance + AVX-512+FMA on L1 SIMD
 just ci           # check + msrv + test
 ```

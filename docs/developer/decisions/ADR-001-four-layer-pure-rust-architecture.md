@@ -68,7 +68,7 @@ Three downstream pure-Rust scientific computing ecosystems (`arborsum`, `statoxi
    Golub–Kahan zero-shift QR to unblock all downstream correctness and serve as an in-repo
    differential oracle; Wave 2 lands Cuppen Divide-and-Conquer + Gu–Eisenstat orthogonal
    reconstruction (size-gated `N >= 128`) before MVP closeout.
-10. **Governance & MSRV:** Edition `2024`, MSRV `1.88` (matching `arborsum`), `MIT OR Apache-2.0`,
+10. **Governance & MSRV:** Edition `2024`, MSRV `1.89` (bumped from `1.88` to enable stable `x86_64` AVX-512 intrinsics), `MIT OR Apache-2.0`,
     `no_build_rs`, strict lint ratchet, structural hygiene (`0` `mod.rs`, `0` `#[path]`,
     `0` prod `pub use *`, `0` single-file subdirs, `max_prod_loc <= 1550`).
 

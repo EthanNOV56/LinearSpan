@@ -83,7 +83,7 @@ These operations serve `arborsum-core` without requiring a solver crate, Rayon o
 1. **Miri strict provenance:** `MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib` passes 100%, covering `AlignedVec` (including zero-sized, realloc, alignment 64/128, drop), `Workspace` (nested scopes, alignment padding, reuse), and strided `MatRef`/`MatMut` split-borrows.
 2. **Zero-alloc hot loop:** `CountingAllocator` integration test confirms strictly `0` allocations after `Workspace` warm-up.
 3. **Numerical edge cases:** `l2_norm`, `exact_pow2_scale`, `two_sum`, `dd_add_with_err`, `neumaier_sum`, and `ExactAccumulator` verified on `[]`, `±0.0`, `f64::from_bits(1)` (min subnormal), `f64::MAX` boundary pairs, `[2^60, 1.0, -2^60]` catastrophic cancellation, `±Inf`, and `NaN`.
-4. **MSRV 1.88:** Compiles cleanly with `cargo +1.88 check -p linearspan-core --all-targets`.
+4. **MSRV 1.89:** Compiles cleanly with `cargo +1.89 check -p linearspan-core --all-targets`.
 5. **Storage:** Test pop/drop ownership and reuse under Miri, strided and split
    view span bounds, malformed CSR structures, and zero-copy row slices with
    nonzero bases and non-finite `f32` and `f64` payloads.

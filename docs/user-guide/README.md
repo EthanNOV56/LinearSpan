@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Layouts and reuse](storage.md) · [Multi-operator composition](composition.md) · [Least squares](least-squares.md)
 
-Use the `linearspan` crate with Rust 1.88 or later. Start with
+Use the `linearspan` crate with Rust 1.89 or later. Start with
 [installation and a first solve](../../README.md#solve-a-linear-system)
 or browse the [API reference](https://docs.rs/linearspan/latest/linearspan/).
 The default build includes dense and sparse solvers and

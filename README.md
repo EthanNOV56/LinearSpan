@@ -15,7 +15,7 @@
 <p align="center">
   <a href="https://crates.io/crates/linearspan"><img alt="crates.io version" src="https://img.shields.io/crates/v/linearspan?color=253DFA"></a>
   <a href="https://docs.rs/linearspan/"><img alt="docs.rs build" src="https://img.shields.io/docsrs/linearspan?label=docs.rs"></a>
-  <a href="Cargo.toml"><img alt="Requires Rust 1.88 or later" src="https://img.shields.io/badge/Rust-1.88%2B-46506A"></a>
+  <a href="Cargo.toml"><img alt="Requires Rust 1.89 or later" src="https://img.shields.io/badge/Rust-1.89%2B-46506A"></a>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@
 cargo add linearspan@0.1
 ```
 
-LinearSpan requires Rust 1.88 or later. The [default features](#cargo-features)
+LinearSpan requires Rust 1.89 or later. The [default features](#cargo-features)
 include dense and sparse solvers and SIMD kernels. You need no third-party
 crates or native BLAS libraries.
 

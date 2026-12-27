@@ -25,7 +25,7 @@ cases that distinguish two mathematically different answers.
 ## Verify a change
 
 Run the commands from the repository root, one at a time. The workspace
-uses Rust 2024, MSRV 1.88 and four build jobs. [The recipes](../../justfile)
+uses Rust 2024, MSRV 1.89 and four build jobs. [The recipes](../../justfile)
 show the exact toolchains and flags.
 
 The [GitHub Actions workflow](../../.github/workflows/ci.yml) runs on pull
