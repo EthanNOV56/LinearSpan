@@ -561,8 +561,14 @@ impl GramAvx2 {
             return Ok(false);
         }
         #[cfg(feature = "rayon")]
-        let workers =
-            super::packing::resolve_blis_par_slabs(n, n, k, true, par, if tall { k } else { n });
+        let workers = super::packing_par::resolve_blis_par_slabs(
+            n,
+            n,
+            k,
+            true,
+            par,
+            if tall { k } else { n },
+        );
         #[cfg(not(feature = "rayon"))]
         let workers = {
             let _ = par;
@@ -581,7 +587,7 @@ impl GramAvx2 {
                 // bounds-checked slices and unaligned vector loads.
                 unsafe { row_gram_strip(self, dst, data, stride, n, k, index * 4) };
             });
-            super::packing::mirror_lower_to_upper(&mut out);
+            super::packing_par::mirror_lower_to_upper(&mut out);
             return Ok(true);
         }
         // Bounded by 64 * 64 * 8 doubles. Since n is a multiple of four,
@@ -649,7 +655,7 @@ impl GramAvx2 {
             return Ok(false);
         }
         #[cfg(feature = "rayon")]
-        let workers = super::packing::resolve_blis_par_slabs(n, n, k, true, par, k);
+        let workers = super::packing_par::resolve_blis_par_slabs(n, n, k, true, par, k);
         #[cfg(not(feature = "rayon"))]
         let workers = {
             let _ = par;

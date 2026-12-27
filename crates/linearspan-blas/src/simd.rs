@@ -12,6 +12,8 @@
 
 #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod packing;
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod packing_par;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod stream;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
@@ -433,7 +435,7 @@ pub(crate) fn try_axpy_mixed_avx2(_: f64, _: MatRef<'_, f64>, _: &mut MatMut<'_,
 pub(crate) fn mirror_lower_to_upper_fast(m: &mut MatMut<'_, f64>) {
     #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        packing::mirror_lower_to_upper(m);
+        packing_par::mirror_lower_to_upper(m);
     }
     #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
@@ -480,9 +482,9 @@ pub(crate) fn simd_scratch_elems(m: usize, n: usize, k: usize, par: Par, symmetr
         }
         #[cfg(feature = "rayon")]
         let count = if symmetric {
-            packing::resolve_lower_slabs(n, k, par, n)
+            packing_par::resolve_lower_slabs(n, k, par, n)
         } else {
-            packing::resolve_blis_par_slabs(m, n, k, false, par, m.max(n))
+            packing_par::resolve_blis_par_slabs(m, n, k, false, par, m.max(n))
         };
         #[cfg(not(feature = "rayon"))]
         let count = {

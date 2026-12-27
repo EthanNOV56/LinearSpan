@@ -19,7 +19,8 @@ use std::arch::x86_64::{
 
 use linearspan_core::{MatMut, MatRef};
 
-use super::packing::{DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, KC, MR, NR, SYRK_SLAB_FMAS};
+use super::packing::{DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, KC, MR, NR};
+use super::packing_par::SYRK_SLAB_FMAS;
 use super::stream::{
     commit_col_rem_avx2, commit_col2_avx2, commit_col4_avx2, commit_col8_avx2, commit_scalar_entry,
     transpose4,

@@ -33,16 +33,18 @@ use crate::blas3::scale_or_zero_symmetric;
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::packing::{
-    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, DirectPlan, KC, MICRO_KC, MR, NR, STREAM_DIM_MAX,
-    TRI_LOWER, TRI_NONE, TRI_UPPER, blis_single_slab_scratch_elems, cache_blocking,
-    distribute_columns, effective_panel_caps, is_small_gemm, is_small_symmetric, mc,
-    mirror_lower_to_upper, pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel,
-    pack_b_weighted_micro_6, pack_b_weighted_panel, pack_overwrite_strips, packed_a_elems,
-    packed_b_elems, run_symmetric_lower_packed, scale_or_zero_mat, scale_or_zero_mode,
-    tri_ir_bounds,
+    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, KC, MICRO_KC, MR, NR, STREAM_DIM_MAX,
+    blis_single_slab_scratch_elems, cache_blocking, is_small_gemm, is_small_symmetric, mc,
+    pack_a_micro_8, pack_a_panel, pack_b_micro_6, pack_b_panel, pack_b_weighted_micro_6,
+    pack_b_weighted_panel, packed_a_elems, packed_b_elems,
+};
+use super::packing_par::{
+    DirectPlan, TRI_LOWER, TRI_NONE, TRI_UPPER, distribute_columns, effective_panel_caps,
+    mirror_lower_to_upper, pack_overwrite_strips, run_symmetric_lower_packed, scale_or_zero_mat,
+    scale_or_zero_mode, tri_ir_bounds,
 };
 #[cfg(feature = "rayon")]
-use super::packing::{
+use super::packing_par::{
     max_par_slab_len, resolve_blis_par_slabs, resolve_lower_slabs, run_blis_par_slabs,
 };
 
@@ -1365,7 +1367,7 @@ fn syrk_avx2_impl(
     } else {
         c
     };
-    super::packing::run_syrk_packed(
+    super::packing_par::run_syrk_packed(
         c,
         a,
         mirror_upper,

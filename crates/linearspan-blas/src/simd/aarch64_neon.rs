@@ -28,15 +28,16 @@ use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use super::aarch64_neon_blas12::try_gemv_mat_neon;
 use super::packing::{
-    DirectRight, KC, MICRO_KC, MR, NR, SMALL_MNK_MAX, TRI_LOWER, TRI_NONE, TRI_UPPER,
-    blis_single_slab_scratch_elems, cache_blocking, is_small_gemm, is_small_symmetric, mc,
-    mirror_lower_to_upper, pack_a_micro, pack_a_panel, pack_b_micro, pack_b_panel,
+    KC, MICRO_KC, MR, NR, SMALL_MNK_MAX, blis_single_slab_scratch_elems, cache_blocking,
+    is_small_gemm, is_small_symmetric, mc, pack_a_micro, pack_a_panel, pack_b_micro, pack_b_panel,
     pack_b_weighted_micro, pack_b_weighted_panel, packed_a_elems, packed_b_elems,
-    run_symmetric_lower_packed, run_syrk_packed, scale_or_zero_mat, scale_or_zero_mode,
-    tile_is_full_rect, tri_ir_bounds,
+};
+use super::packing_par::{
+    DirectRight, TRI_LOWER, TRI_NONE, TRI_UPPER, mirror_lower_to_upper, run_symmetric_lower_packed,
+    run_syrk_packed, scale_or_zero_mat, scale_or_zero_mode, tile_is_full_rect, tri_ir_bounds,
 };
 #[cfg(feature = "rayon")]
-use super::packing::{
+use super::packing_par::{
     max_par_slab_len, resolve_blis_par_slabs, resolve_lower_slabs, run_blis_par_slabs,
 };
 use crate::blas3::scale_or_zero_symmetric;

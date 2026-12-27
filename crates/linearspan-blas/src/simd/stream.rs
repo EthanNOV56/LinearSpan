@@ -13,10 +13,10 @@ use std::arch::x86_64::{
 
 use linearspan_core::{MatMut, MatRef};
 
-use super::packing::{
-    DirectPlan, KC, MICRO_KC, MR, NR, TALL_L1_B_COLS_MAX, TRI_LOWER, TRI_NONE, TRI_UPPER,
-    cache_blocking, effective_panel_caps, packed_a_elems, packed_b_elems, tile_is_full_rect,
-    tri_ir_bounds,
+use super::packing::{KC, MICRO_KC, MR, NR, cache_blocking, packed_a_elems, packed_b_elems};
+use super::packing_par::{
+    DirectPlan, TALL_L1_B_COLS_MAX, TRI_LOWER, TRI_NONE, TRI_UPPER, effective_panel_caps,
+    tile_is_full_rect, tri_ir_bounds,
 };
 use super::x86_avx2::{Acc8x6, overwrite_columns, stream_tile};
 use super::x86_avx2_blas12::{ordinary_strips, scan_fast_path};
@@ -723,7 +723,7 @@ pub(super) fn pack_b_panel_avx2<const CHECK: bool>(
     !CHECK || (scalar_ok && check_flag_or_packed(_mm256_or_si256(flag0, flag1), &dst[..total]))
 }
 
-/// Sequential AVX2 16-row strip packing matching `packing::pack_overwrite_strips`, fused with
+/// Sequential AVX2 16-row strip packing matching `packing_par::pack_overwrite_strips`, fused with
 /// an ordinary-range check over all packed entries.
 #[target_feature(enable = "avx2,fma")]
 pub(super) fn pack_overwrite_strips_checked_avx2(
