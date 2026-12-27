@@ -6,18 +6,43 @@ use linearspan_core::{
     validate_square_mat,
 };
 
-use crate::blas1::{axpy_slice, with_fma};
+use crate::blas1::with_fma;
 use crate::blas3::check_factor_size;
 use crate::products::{ordinary, ordinary_matrix, ordinary_slice};
-use crate::simd::dot_dispatch;
+use crate::simd::mirror_lower_to_upper_fast;
 
-fn mirror_lower_onto_upper_unchecked(mut a: MatMut<'_, f64>) {
+/// Check whether all active lower-triangle entries of `a` are `ordinary` using contiguous
+/// slice passes (returning `None` for general non-unit-strided views so the caller uses the
+/// canonical validator).
+#[inline(always)]
+fn try_ordinary_lower(a: MatRef<'_, f64>) -> Option<bool> {
     let n = a.nrows();
-    for j in 0..n {
-        for i in (j + 1)..n {
-            a[(j, i)] = a[(i, j)];
+    if let Some((data, cs)) = a.try_strided_col_major() {
+        let mut ok = true;
+        for j in 0..n {
+            let base = j * cs;
+            ok &= data[base + j..base + n]
+                .iter()
+                .fold(true, |acc, &v| acc & ordinary(v));
         }
+        return Some(ok);
     }
+    if let Some((data, rs)) = a.try_strided_row_major() {
+        let mut ok = true;
+        for i in 0..n {
+            let base = i * rs;
+            ok &= data[base..=base + i]
+                .iter()
+                .fold(true, |acc, &v| acc & ordinary(v));
+        }
+        return Some(ok);
+    }
+    None
+}
+
+#[inline(always)]
+fn all_ordinary_slice(xs: &[f64]) -> bool {
+    xs.iter().fold(true, |acc, &v| acc & ordinary(v))
 }
 
 fn scale_lower_and_mirror(beta: f64, mut a: MatMut<'_, f64>, safe_beta_a: bool) -> Result<()> {
@@ -161,20 +186,88 @@ pub fn syr_into(beta: f64, mut a: MatMut<'_, f64>, alpha: f64, x: &[f64]) -> Res
     }
 
     let active = alpha != 0.0;
-    let ord_x = if active {
-        ordinary_slice("x", x)?
-    } else {
-        true
-    };
+    if !active {
+        let ord_a = if beta != 0.0 {
+            ordinary_matrix("a", a.as_ref(), true)?
+        } else {
+            true
+        };
+        let safe_beta_a = beta == 0.0 || (ordinary(beta) && ord_a);
+        return scale_lower_and_mirror(beta, a, safe_beta_a);
+    }
+
+    // Single-`with_fma` fused ordinary check + lower-triangle update for unit-strided layouts.
+    let fast_scalars = ordinary(alpha) && (beta == 0.0 || ordinary(beta));
+    if fast_scalars {
+        let done = with_fma(
+            #[inline(always)]
+            || {
+                let a_ok = beta == 0.0 || try_ordinary_lower(a.as_ref()) == Some(true);
+                if !(a_ok && all_ordinary_slice(x)) {
+                    return false;
+                }
+                if a.is_col_major() {
+                    for j in 0..n {
+                        let xj = x[j];
+                        if let Some(col) = a.col_slice_mut(j, j, n - j) {
+                            if beta == 0.0 {
+                                for (dst, &xi) in col.iter_mut().zip(&x[j..n]) {
+                                    *dst = alpha * (xi * xj);
+                                }
+                            } else if beta == 1.0 {
+                                for (dst, &xi) in col.iter_mut().zip(&x[j..n]) {
+                                    *dst = alpha.mul_add(xi * xj, *dst);
+                                }
+                            } else {
+                                for (dst, &xi) in col.iter_mut().zip(&x[j..n]) {
+                                    *dst = alpha.mul_add(xi * xj, beta * *dst);
+                                }
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if a.is_row_major() {
+                    for i in 0..n {
+                        let xi = x[i];
+                        if let Some(row) = a.row_slice_mut(i, 0, i + 1) {
+                            if beta == 0.0 {
+                                for (dst, &xj) in row.iter_mut().zip(&x[..=i]) {
+                                    *dst = alpha * (xi * xj);
+                                }
+                            } else if beta == 1.0 {
+                                for (dst, &xj) in row.iter_mut().zip(&x[..=i]) {
+                                    *dst = alpha.mul_add(xi * xj, *dst);
+                                }
+                            } else {
+                                for (dst, &xj) in row.iter_mut().zip(&x[..=i]) {
+                                    *dst = alpha.mul_add(xi * xj, beta * *dst);
+                                }
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                false
+            },
+        );
+        if done {
+            mirror_lower_to_upper_fast(&mut a);
+            return Ok(());
+        }
+    }
+
+    let ord_x = ordinary_slice("x", x)?;
     let ord_a = if beta != 0.0 {
         ordinary_matrix("a", a.as_ref(), true)?
     } else {
         true
     };
     let safe_beta_a = beta == 0.0 || (ordinary(beta) && ord_a);
-    if !active {
-        return scale_lower_and_mirror(beta, a, safe_beta_a);
-    }
     if !(ordinary(alpha) && ord_x && safe_beta_a) {
         return exact_syr(beta, a, alpha, x);
     }
@@ -182,71 +275,23 @@ pub fn syr_into(beta: f64, mut a: MatMut<'_, f64>, alpha: f64, x: &[f64]) -> Res
     with_fma(
         #[inline(always)]
         || {
-            if a.is_col_major() {
-                for j in 0..n {
-                    let xj = x[j];
-                    if let Some(col) = a.col_slice_mut(j, j, n - j) {
-                        if beta == 0.0 {
-                            for (dst, &xi) in col.iter_mut().zip(&x[j..n]) {
-                                *dst = alpha * (xi * xj);
-                            }
-                        } else if beta == 1.0 {
-                            for (dst, &xi) in col.iter_mut().zip(&x[j..n]) {
-                                *dst = alpha.mul_add(xi * xj, *dst);
-                            }
-                        } else {
-                            for (dst, &xi) in col.iter_mut().zip(&x[j..n]) {
-                                *dst = alpha.mul_add(xi * xj, beta * *dst);
-                            }
-                        }
+            for j in 0..n {
+                let xj = x[j];
+                for (offset, &xi) in x[j..n].iter().enumerate() {
+                    let i = j + offset;
+                    let prod = xi * xj;
+                    a[(i, j)] = if beta == 0.0 {
+                        alpha * prod
+                    } else if beta == 1.0 {
+                        alpha.mul_add(prod, a[(i, j)])
                     } else {
-                        for (offset, &xi) in x[j..n].iter().enumerate() {
-                            let i = j + offset;
-                            let prod = xi * xj;
-                            a[(i, j)] = if beta == 0.0 {
-                                alpha * prod
-                            } else if beta == 1.0 {
-                                alpha.mul_add(prod, a[(i, j)])
-                            } else {
-                                alpha.mul_add(prod, beta * a[(i, j)])
-                            };
-                        }
-                    }
-                }
-            } else {
-                for i in 0..n {
-                    let xi = x[i];
-                    if let Some(row) = a.row_slice_mut(i, 0, i + 1) {
-                        if beta == 0.0 {
-                            for (dst, &xj) in row.iter_mut().zip(&x[..=i]) {
-                                *dst = alpha * (xi * xj);
-                            }
-                        } else if beta == 1.0 {
-                            for (dst, &xj) in row.iter_mut().zip(&x[..=i]) {
-                                *dst = alpha.mul_add(xi * xj, *dst);
-                            }
-                        } else {
-                            for (dst, &xj) in row.iter_mut().zip(&x[..=i]) {
-                                *dst = alpha.mul_add(xi * xj, beta * *dst);
-                            }
-                        }
-                    } else {
-                        for (j, &xj) in x[..=i].iter().enumerate() {
-                            let prod = xi * xj;
-                            a[(i, j)] = if beta == 0.0 {
-                                alpha * prod
-                            } else if beta == 1.0 {
-                                alpha.mul_add(prod, a[(i, j)])
-                            } else {
-                                alpha.mul_add(prod, beta * a[(i, j)])
-                            };
-                        }
-                    }
+                        alpha.mul_add(prod, beta * a[(i, j)])
+                    };
                 }
             }
         },
     );
-    mirror_lower_onto_upper_unchecked(a);
+    mirror_lower_to_upper_fast(&mut a);
     Ok(())
 }
 
@@ -311,20 +356,101 @@ pub fn syr2_into(
     }
 
     let active = alpha != 0.0;
-    let (ord_x, ord_y) = if active {
-        (ordinary_slice("x", x)?, ordinary_slice("y", y)?)
-    } else {
-        (true, true)
-    };
+    if !active {
+        let ord_a = if beta != 0.0 {
+            ordinary_matrix("a", a.as_ref(), true)?
+        } else {
+            true
+        };
+        let safe_beta_a = beta == 0.0 || (ordinary(beta) && ord_a);
+        return scale_lower_and_mirror(beta, a, safe_beta_a);
+    }
+
+    let fast_scalars = ordinary(alpha) && (beta == 0.0 || ordinary(beta));
+    if fast_scalars {
+        let done = with_fma(
+            #[inline(always)]
+            || {
+                let a_ok = beta == 0.0 || try_ordinary_lower(a.as_ref()) == Some(true);
+                if !(a_ok && all_ordinary_slice(x) && all_ordinary_slice(y)) {
+                    return false;
+                }
+                if a.is_col_major() {
+                    for j in 0..n {
+                        let xj = x[j];
+                        let yj = y[j];
+                        if let Some(col) = a.col_slice_mut(j, j, n - j) {
+                            if beta == 0.0 {
+                                for (dst, (&xi, &yi)) in
+                                    col.iter_mut().zip(x[j..n].iter().zip(&y[j..n]))
+                                {
+                                    *dst = alpha * xi.mul_add(yj, yi * xj);
+                                }
+                            } else if beta == 1.0 {
+                                for (dst, (&xi, &yi)) in
+                                    col.iter_mut().zip(x[j..n].iter().zip(&y[j..n]))
+                                {
+                                    *dst = alpha.mul_add(xi.mul_add(yj, yi * xj), *dst);
+                                }
+                            } else {
+                                for (dst, (&xi, &yi)) in
+                                    col.iter_mut().zip(x[j..n].iter().zip(&y[j..n]))
+                                {
+                                    *dst = alpha.mul_add(xi.mul_add(yj, yi * xj), beta * *dst);
+                                }
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if a.is_row_major() {
+                    for i in 0..n {
+                        let xi = x[i];
+                        let yi = y[i];
+                        if let Some(row) = a.row_slice_mut(i, 0, i + 1) {
+                            if beta == 0.0 {
+                                for (dst, (&xj, &yj)) in
+                                    row.iter_mut().zip(x[..=i].iter().zip(&y[..=i]))
+                                {
+                                    *dst = alpha * xi.mul_add(yj, yi * xj);
+                                }
+                            } else if beta == 1.0 {
+                                for (dst, (&xj, &yj)) in
+                                    row.iter_mut().zip(x[..=i].iter().zip(&y[..=i]))
+                                {
+                                    *dst = alpha.mul_add(xi.mul_add(yj, yi * xj), *dst);
+                                }
+                            } else {
+                                for (dst, (&xj, &yj)) in
+                                    row.iter_mut().zip(x[..=i].iter().zip(&y[..=i]))
+                                {
+                                    *dst = alpha.mul_add(xi.mul_add(yj, yi * xj), beta * *dst);
+                                }
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                false
+            },
+        );
+        if done {
+            mirror_lower_to_upper_fast(&mut a);
+            return Ok(());
+        }
+    }
+
+    let (ord_x, ord_y) = (ordinary_slice("x", x)?, ordinary_slice("y", y)?);
     let ord_a = if beta != 0.0 {
         ordinary_matrix("a", a.as_ref(), true)?
     } else {
         true
     };
     let safe_beta_a = beta == 0.0 || (ordinary(beta) && ord_a);
-    if !active {
-        return scale_lower_and_mirror(beta, a, safe_beta_a);
-    }
     if !(ordinary(alpha) && ord_x && ord_y && safe_beta_a) {
         return exact_syr2(beta, a, alpha, x, y);
     }
@@ -332,85 +458,24 @@ pub fn syr2_into(
     with_fma(
         #[inline(always)]
         || {
-            if a.is_col_major() {
-                for j in 0..n {
-                    let xj = x[j];
-                    let yj = y[j];
-                    if let Some(col) = a.col_slice_mut(j, j, n - j) {
-                        if beta == 0.0 {
-                            for (dst, (&xi, &yi)) in
-                                col.iter_mut().zip(x[j..n].iter().zip(&y[j..n]))
-                            {
-                                *dst = alpha * xi.mul_add(yj, yi * xj);
-                            }
-                        } else if beta == 1.0 {
-                            for (dst, (&xi, &yi)) in
-                                col.iter_mut().zip(x[j..n].iter().zip(&y[j..n]))
-                            {
-                                *dst = alpha.mul_add(xi.mul_add(yj, yi * xj), *dst);
-                            }
-                        } else {
-                            for (dst, (&xi, &yi)) in
-                                col.iter_mut().zip(x[j..n].iter().zip(&y[j..n]))
-                            {
-                                *dst = alpha.mul_add(xi.mul_add(yj, yi * xj), beta * *dst);
-                            }
-                        }
+            for j in 0..n {
+                let xj = x[j];
+                let yj = y[j];
+                for (offset, (&xi, &yi)) in x[j..n].iter().zip(&y[j..n]).enumerate() {
+                    let i = j + offset;
+                    let cross = xi.mul_add(yj, yi * xj);
+                    a[(i, j)] = if beta == 0.0 {
+                        alpha * cross
+                    } else if beta == 1.0 {
+                        alpha.mul_add(cross, a[(i, j)])
                     } else {
-                        for (offset, (&xi, &yi)) in x[j..n].iter().zip(&y[j..n]).enumerate() {
-                            let i = j + offset;
-                            let cross = xi.mul_add(yj, yi * xj);
-                            a[(i, j)] = if beta == 0.0 {
-                                alpha * cross
-                            } else if beta == 1.0 {
-                                alpha.mul_add(cross, a[(i, j)])
-                            } else {
-                                alpha.mul_add(cross, beta * a[(i, j)])
-                            };
-                        }
-                    }
-                }
-            } else {
-                for i in 0..n {
-                    let xi = x[i];
-                    let yi = y[i];
-                    if let Some(row) = a.row_slice_mut(i, 0, i + 1) {
-                        if beta == 0.0 {
-                            for (dst, (&xj, &yj)) in
-                                row.iter_mut().zip(x[..=i].iter().zip(&y[..=i]))
-                            {
-                                *dst = alpha * xi.mul_add(yj, yi * xj);
-                            }
-                        } else if beta == 1.0 {
-                            for (dst, (&xj, &yj)) in
-                                row.iter_mut().zip(x[..=i].iter().zip(&y[..=i]))
-                            {
-                                *dst = alpha.mul_add(xi.mul_add(yj, yi * xj), *dst);
-                            }
-                        } else {
-                            for (dst, (&xj, &yj)) in
-                                row.iter_mut().zip(x[..=i].iter().zip(&y[..=i]))
-                            {
-                                *dst = alpha.mul_add(xi.mul_add(yj, yi * xj), beta * *dst);
-                            }
-                        }
-                    } else {
-                        for (j, (&xj, &yj)) in x[..=i].iter().zip(&y[..=i]).enumerate() {
-                            let cross = xi.mul_add(yj, yi * xj);
-                            a[(i, j)] = if beta == 0.0 {
-                                alpha * cross
-                            } else if beta == 1.0 {
-                                alpha.mul_add(cross, a[(i, j)])
-                            } else {
-                                alpha.mul_add(cross, beta * a[(i, j)])
-                            };
-                        }
-                    }
+                        alpha.mul_add(cross, beta * a[(i, j)])
+                    };
                 }
             }
         },
     );
-    mirror_lower_onto_upper_unchecked(a);
+    mirror_lower_to_upper_fast(&mut a);
     Ok(())
 }
 
@@ -443,6 +508,298 @@ fn exact_trmv_lower<const TRANS: bool>(l: MatRef<'_, f64>, x: &mut [f64]) -> Res
         }
     }
     Ok(())
+}
+
+/// Inline 4-way FMA inner product matching `dot_scalar_4way` bit-for-bit without leaving
+/// the enclosing `with_fma` dispatch block.
+#[inline(always)]
+fn dot4_inline(a: &[f64], b: &[f64]) -> f64 {
+    let mut s = [0.0_f64; 4];
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for (va, vb) in ca.iter().zip(cb) {
+        s[0] = va[0].mul_add(vb[0], s[0]);
+        s[1] = va[1].mul_add(vb[1], s[1]);
+        s[2] = va[2].mul_add(vb[2], s[2]);
+        s[3] = va[3].mul_add(vb[3], s[3]);
+    }
+    let mut rem = 0.0_f64;
+    for (&av, &bv) in ra.iter().zip(rb) {
+        rem = av.mul_add(bv, rem);
+    }
+    ((s[0] + s[1]) + (s[2] + s[3])) + rem
+}
+
+#[inline(always)]
+fn finish_dot4(row: &[f64], x: &[f64], full: usize, mut acc: [f64; 4]) -> f64 {
+    let len = row.len();
+    let mut p = full;
+    while p + 4 <= len {
+        for k in 0..4 {
+            acc[k] = row[p + k].mul_add(x[p + k], acc[k]);
+        }
+        p += 4;
+    }
+    let mut rem = 0.0_f64;
+    while p < len {
+        rem = row[p].mul_add(x[p], rem);
+        p += 1;
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + rem
+}
+
+#[inline(always)]
+fn reduce_dot4(acc: [f64; 4], r: f64) -> f64 {
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + r
+}
+
+/// 4-row blocked reverse dot sweep for row-major `x <- L * x` inside a single `with_fma`,
+/// sharing loads of `x[..i0]` across 4 rows simultaneously (`0`-ULP identical to `dot_dispatch`).
+#[inline(always)]
+fn trmv_lower_row_major_fma(data: &[f64], rs: usize, x: &mut [f64]) {
+    let n = x.len();
+    let mut i = n;
+    while i >= 4 {
+        i -= 4;
+        let r0 = &data[i * rs..i * rs + i + 1];
+        let r1 = &data[(i + 1) * rs..(i + 1) * rs + i + 2];
+        let r2 = &data[(i + 2) * rs..(i + 2) * rs + i + 3];
+        let r3 = &data[(i + 3) * rs..(i + 3) * rs + i + 4];
+        let full = (i / 4) * 4;
+        let mut s = [[0.0_f64; 4]; 4];
+        let (x4, _) = x[..full].as_chunks::<4>();
+        let (c0, _) = r0[..full].as_chunks::<4>();
+        let (c1, _) = r1[..full].as_chunks::<4>();
+        let (c2, _) = r2[..full].as_chunks::<4>();
+        let (c3, _) = r3[..full].as_chunks::<4>();
+        for ((((vx, a0), a1), a2), a3) in x4.iter().zip(c0).zip(c1).zip(c2).zip(c3) {
+            for k in 0..4 {
+                let xk = vx[k];
+                s[0][k] = a0[k].mul_add(xk, s[0][k]);
+                s[1][k] = a1[k].mul_add(xk, s[1][k]);
+                s[2][k] = a2[k].mul_add(xk, s[2][k]);
+                s[3][k] = a3[k].mul_add(xk, s[3][k]);
+            }
+        }
+        let v3 = finish_dot4(r3, x, full, s[3]);
+        let v2 = finish_dot4(r2, x, full, s[2]);
+        let v1 = finish_dot4(r1, x, full, s[1]);
+        let v0 = finish_dot4(r0, x, full, s[0]);
+        x[i + 3] = v3;
+        x[i + 2] = v2;
+        x[i + 1] = v1;
+        x[i] = v0;
+    }
+    while i > 0 {
+        i -= 1;
+        x[i] = dot4_inline(&data[i * rs..i * rs + i + 1], &x[..=i]);
+    }
+}
+
+/// 4-column blocked reverse AXPY sweep for column-major `x <- L * x` inside a single `with_fma`,
+/// cutting memory load/store traffic on `x` by 4x (`0`-ULP identical FMA order).
+#[inline(always)]
+fn trmv_lower_col_major_fma(data: &[f64], cs: usize, x: &mut [f64]) {
+    let n = x.len();
+    let mut j = n;
+    while j >= 4 {
+        j -= 4;
+        let c0 = &data[j * cs..j * cs + n];
+        let c1 = &data[(j + 1) * cs..(j + 1) * cs + n];
+        let c2 = &data[(j + 2) * cs..(j + 2) * cs + n];
+        let c3 = &data[(j + 3) * cs..(j + 3) * cs + n];
+        let (x0, x1, x2, x3) = (x[j], x[j + 1], x[j + 2], x[j + 3]);
+
+        // Sweep shared tail `x[j+4..n]` once in reverse column order (j+3 -> j).
+        let tail_start = j + 4;
+        if tail_start < n {
+            let dst = &mut x[tail_start..n];
+            let (t0, t1, t2, t3) = (
+                &c0[tail_start..n],
+                &c1[tail_start..n],
+                &c2[tail_start..n],
+                &c3[tail_start..n],
+            );
+            if x0 != 0.0 && x1 != 0.0 && x2 != 0.0 && x3 != 0.0 {
+                for ((((y, &a0), &a1), &a2), &a3) in dst.iter_mut().zip(t0).zip(t1).zip(t2).zip(t3)
+                {
+                    let v = x3.mul_add(a3, *y);
+                    let v = x2.mul_add(a2, v);
+                    let v = x1.mul_add(a1, v);
+                    *y = x0.mul_add(a0, v);
+                }
+            } else {
+                for (scale, col) in [(x3, t3), (x2, t2), (x1, t1), (x0, t0)] {
+                    if scale != 0.0 {
+                        for (y, &a) in dst.iter_mut().zip(col) {
+                            *y = scale.mul_add(a, *y);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4x4 diagonal block in reverse column order (j+3 -> j).
+        let mut y3 = x3 * c3[j + 3];
+        let mut y2 = x2 * c2[j + 2];
+        if x2 != 0.0 {
+            y3 = x2.mul_add(c2[j + 3], y3);
+        }
+        let mut y1 = x1 * c1[j + 1];
+        if x1 != 0.0 {
+            y2 = x1.mul_add(c1[j + 2], y2);
+            y3 = x1.mul_add(c1[j + 3], y3);
+        }
+        let y0 = x0 * c0[j];
+        if x0 != 0.0 {
+            y1 = x0.mul_add(c0[j + 1], y1);
+            y2 = x0.mul_add(c0[j + 2], y2);
+            y3 = x0.mul_add(c0[j + 3], y3);
+        }
+        x[j] = y0;
+        x[j + 1] = y1;
+        x[j + 2] = y2;
+        x[j + 3] = y3;
+    }
+    while j > 0 {
+        j -= 1;
+        let col = &data[j * cs + j..j * cs + n];
+        let xj = x[j];
+        x[j] = xj * col[0];
+        if xj != 0.0 && j + 1 < n {
+            for (y, &a) in x[j + 1..n].iter_mut().zip(&col[1..]) {
+                *y = xj.mul_add(a, *y);
+            }
+        }
+    }
+}
+
+/// 4-column blocked forward dot sweep for column-major `x <- L^T * x` inside a single `with_fma`,
+/// sharing loads of `x[j+4..n]` across 4 columns simultaneously.
+#[inline(always)]
+fn trmv_lower_t_col_major_fma(data: &[f64], cs: usize, x: &mut [f64]) {
+    let n = x.len();
+    let mut j = 0_usize;
+    while j + 4 <= n {
+        let c0 = &data[j * cs..j * cs + n];
+        let c1 = &data[(j + 1) * cs..(j + 1) * cs + n];
+        let c2 = &data[(j + 2) * cs..(j + 2) * cs + n];
+        let c3 = &data[(j + 3) * cs..(j + 3) * cs + n];
+
+        let mut s = [[0.0_f64; 4]; 4];
+        let tail_start = j + 4;
+        let (x4, x_rem) = x[tail_start..n].as_chunks::<4>();
+        let (b0, r0) = c0[tail_start..n].as_chunks::<4>();
+        let (b1, r1) = c1[tail_start..n].as_chunks::<4>();
+        let (b2, r2) = c2[tail_start..n].as_chunks::<4>();
+        let (b3, r3) = c3[tail_start..n].as_chunks::<4>();
+        for ((((vx, a0), a1), a2), a3) in x4.iter().zip(b0).zip(b1).zip(b2).zip(b3) {
+            for k in 0..4 {
+                let xk = vx[k];
+                s[0][k] = a0[k].mul_add(xk, s[0][k]);
+                s[1][k] = a1[k].mul_add(xk, s[1][k]);
+                s[2][k] = a2[k].mul_add(xk, s[2][k]);
+                s[3][k] = a3[k].mul_add(xk, s[3][k]);
+            }
+        }
+        let mut rem = [0.0_f64; 4];
+        for ((((xv, &a0), &a1), &a2), &a3) in x_rem.iter().zip(r0).zip(r1).zip(r2).zip(r3) {
+            let xk = *xv;
+            rem[0] = a0.mul_add(xk, rem[0]);
+            rem[1] = a1.mul_add(xk, rem[1]);
+            rem[2] = a2.mul_add(xk, rem[2]);
+            rem[3] = a3.mul_add(xk, rem[3]);
+        }
+        let (x0, x1, x2, x3) = (x[j], x[j + 1], x[j + 2], x[j + 3]);
+        let d0 = c0[j].mul_add(
+            x0,
+            c0[j + 1].mul_add(x1, c0[j + 2].mul_add(x2, c0[j + 3] * x3)),
+        );
+        let d1 = c1[j + 1].mul_add(x1, c1[j + 2].mul_add(x2, c1[j + 3] * x3));
+        let d2 = c2[j + 2].mul_add(x2, c2[j + 3] * x3);
+        let d3 = c3[j + 3] * x3;
+        x[j] = d0 + reduce_dot4(s[0], rem[0]);
+        x[j + 1] = d1 + reduce_dot4(s[1], rem[1]);
+        x[j + 2] = d2 + reduce_dot4(s[2], rem[2]);
+        x[j + 3] = d3 + reduce_dot4(s[3], rem[3]);
+        j += 4;
+    }
+    while j < n {
+        x[j] = dot4_inline(&data[j * cs + j..j * cs + n], &x[j..n]);
+        j += 1;
+    }
+}
+
+/// 4-row blocked forward AXPY sweep for row-major `x <- L^T * x` inside a single `with_fma`,
+/// cutting memory load/store traffic on `x` by 4x (`0`-ULP identical FMA order).
+#[inline(always)]
+fn trmv_lower_t_row_major_fma(data: &[f64], rs: usize, x: &mut [f64]) {
+    let n = x.len();
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        let r0 = &data[i * rs..i * rs + i + 1];
+        let r1 = &data[(i + 1) * rs..(i + 1) * rs + i + 2];
+        let r2 = &data[(i + 2) * rs..(i + 2) * rs + i + 3];
+        let r3 = &data[(i + 3) * rs..(i + 3) * rs + i + 4];
+        let (x0, x1, x2, x3) = (x[i], x[i + 1], x[i + 2], x[i + 3]);
+
+        // Shared prefix `x[..i]` swept once in forward row order (i -> i+3).
+        if i > 0 {
+            let dst = &mut x[..i];
+            let (p0, p1, p2, p3) = (&r0[..i], &r1[..i], &r2[..i], &r3[..i]);
+            if x0 != 0.0 && x1 != 0.0 && x2 != 0.0 && x3 != 0.0 {
+                for ((((y, &a0), &a1), &a2), &a3) in dst.iter_mut().zip(p0).zip(p1).zip(p2).zip(p3)
+                {
+                    let v = x0.mul_add(a0, *y);
+                    let v = x1.mul_add(a1, v);
+                    let v = x2.mul_add(a2, v);
+                    *y = x3.mul_add(a3, v);
+                }
+            } else {
+                for (scale, row) in [(x0, p0), (x1, p1), (x2, p2), (x3, p3)] {
+                    if scale != 0.0 {
+                        for (y, &a) in dst.iter_mut().zip(row) {
+                            *y = scale.mul_add(a, *y);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4x4 diagonal block in forward row order (i -> i+3).
+        let mut y0 = x0 * r0[i];
+        let mut y1 = x1 * r1[i + 1];
+        if x1 != 0.0 {
+            y0 = x1.mul_add(r1[i], y0);
+        }
+        let mut y2 = x2 * r2[i + 2];
+        if x2 != 0.0 {
+            y0 = x2.mul_add(r2[i], y0);
+            y1 = x2.mul_add(r2[i + 1], y1);
+        }
+        let y3 = x3 * r3[i + 3];
+        if x3 != 0.0 {
+            y0 = x3.mul_add(r3[i], y0);
+            y1 = x3.mul_add(r3[i + 1], y1);
+            y2 = x3.mul_add(r3[i + 2], y2);
+        }
+        x[i] = y0;
+        x[i + 1] = y1;
+        x[i + 2] = y2;
+        x[i + 3] = y3;
+        i += 4;
+    }
+    while i < n {
+        let row = &data[i * rs..i * rs + i + 1];
+        let xi = x[i];
+        if xi != 0.0 && i > 0 {
+            for (y, &a) in x[..i].iter_mut().zip(&row[..i]) {
+                *y = xi.mul_add(a, *y);
+            }
+        }
+        x[i] = xi * row[i];
+        i += 1;
+    }
 }
 
 /// Compute the lower-triangular matrix-vector product $x \leftarrow L x$ in place with strictly
@@ -486,28 +843,34 @@ pub fn trmv_lower_in_place(l: MatRef<'_, f64>, x: &mut [f64]) -> Result<()> {
         return Ok(());
     }
 
+    let handled = with_fma(
+        #[inline(always)]
+        || {
+            if let Some((data, rs)) = l.try_strided_row_major() {
+                if !all_ordinary_slice(x) || try_ordinary_lower(l) != Some(true) {
+                    return false;
+                }
+                trmv_lower_row_major_fma(data, rs, x);
+                return true;
+            }
+            if let Some((data, cs)) = l.try_strided_col_major() {
+                if !all_ordinary_slice(x) || try_ordinary_lower(l) != Some(true) {
+                    return false;
+                }
+                trmv_lower_col_major_fma(data, cs, x);
+                return true;
+            }
+            false
+        },
+    );
+    if handled {
+        return Ok(());
+    }
+
     let ord_l = ordinary_matrix("l", l, true)?;
     let ord_x = ordinary_slice("x", x)?;
     if !(ord_l && ord_x) {
         return exact_trmv_lower::<false>(l, x);
-    }
-
-    if let Some((data, rs)) = l.try_strided_row_major() {
-        for i in (0..n).rev() {
-            x[i] = dot_dispatch(&data[i * rs..i * rs + i + 1], &x[..=i]);
-        }
-        return Ok(());
-    }
-    if let Some((data, cs)) = l.try_strided_col_major() {
-        for j in (0..n).rev() {
-            let col = &data[j * cs + j..j * cs + n];
-            let xj = x[j];
-            x[j] = xj * col[0];
-            if xj != 0.0 && j + 1 < n {
-                axpy_slice(xj, &col[1..], &mut x[j + 1..n]);
-            }
-        }
-        return Ok(());
     }
 
     with_fma(
@@ -566,28 +929,34 @@ pub fn trmv_lower_t_in_place(l: MatRef<'_, f64>, x: &mut [f64]) -> Result<()> {
         return Ok(());
     }
 
+    let handled = with_fma(
+        #[inline(always)]
+        || {
+            if let Some((data, cs)) = l.try_strided_col_major() {
+                if !all_ordinary_slice(x) || try_ordinary_lower(l) != Some(true) {
+                    return false;
+                }
+                trmv_lower_t_col_major_fma(data, cs, x);
+                return true;
+            }
+            if let Some((data, rs)) = l.try_strided_row_major() {
+                if !all_ordinary_slice(x) || try_ordinary_lower(l) != Some(true) {
+                    return false;
+                }
+                trmv_lower_t_row_major_fma(data, rs, x);
+                return true;
+            }
+            false
+        },
+    );
+    if handled {
+        return Ok(());
+    }
+
     let ord_l = ordinary_matrix("l", l, true)?;
     let ord_x = ordinary_slice("x", x)?;
     if !(ord_l && ord_x) {
         return exact_trmv_lower::<true>(l, x);
-    }
-
-    if let Some((data, cs)) = l.try_strided_col_major() {
-        for j in 0..n {
-            x[j] = dot_dispatch(&data[j * cs + j..j * cs + n], &x[j..n]);
-        }
-        return Ok(());
-    }
-    if let Some((data, rs)) = l.try_strided_row_major() {
-        for i in 0..n {
-            let row = &data[i * rs..i * rs + i + 1];
-            let xi = x[i];
-            if xi != 0.0 && i > 0 {
-                axpy_slice(xi, &row[..i], &mut x[..i]);
-            }
-            x[i] = xi * row[i];
-        }
-        return Ok(());
     }
 
     with_fma(
@@ -939,5 +1308,80 @@ mod tests {
             })
         );
         assert_eq!(bits_vec(&x_ovf), x_before);
+    }
+
+    #[test]
+    fn trmv_and_syr_cover_all_small_orders_1_to_33_with_signed_zeros_and_poisoned_upper() {
+        let sizes: Vec<usize> = if cfg!(miri) {
+            vec![1, 4, 7, 8, 15, 16, 17, 20]
+        } else {
+            (1..=33).collect()
+        };
+        for n in sizes {
+            let l_clean = Mat::from_fn(n, n, |i, j| {
+                if i < j {
+                    0.0
+                } else if i == j {
+                    1.5 + ((i * 3) % 7) as f64 * 0.25
+                } else {
+                    (((i * 7 + j * 11 + 1) % 23) as f64 - 11.0) / 16.0
+                }
+            });
+            let l_cm = Mat::from_fn(n, n, |i, j| if i < j { f64::NAN } else { l_clean[(i, j)] });
+            let l_rm = l_cm.to_row_major();
+            let mut x0: Vec<f64> = (0..n)
+                .map(|i| match i % 7 {
+                    0 => 0.0,
+                    3 => -0.0,
+                    _ => (((i * 13 + 5) % 19) as f64 - 9.0) * 0.25,
+                })
+                .collect();
+            if n >= 5 {
+                x0[n - 1] = -0.5;
+            }
+            let want_lx = gemv(l_clean.as_ref(), &x0).unwrap();
+            let want_ltx = gemv(l_clean.as_ref().transpose(), &x0).unwrap();
+
+            for view in [l_cm.as_ref(), l_rm.as_ref()] {
+                let mut x = x0.clone();
+                trmv_lower_in_place(view, &mut x).unwrap();
+                for i in 0..n {
+                    assert!(
+                        (x[i] - want_lx[i]).abs() <= 1e-12 * want_lx[i].abs().max(1.0),
+                        "trmv_lower n={n} i={i}: got={} want={}",
+                        x[i],
+                        want_lx[i]
+                    );
+                }
+                let mut xt = x0.clone();
+                trmv_lower_t_in_place(view, &mut xt).unwrap();
+                for i in 0..n {
+                    assert!(
+                        (xt[i] - want_ltx[i]).abs() <= 1e-12 * want_ltx[i].abs().max(1.0),
+                        "trmv_lower_t n={n} i={i}: got={} want={}",
+                        xt[i],
+                        want_ltx[i]
+                    );
+                }
+            }
+
+            // Bitwise layout parity for `syr_into` across all small orders.
+            let mut cm = Mat::from_fn(n, n, |i, j| {
+                if i < j {
+                    f64::NAN
+                } else {
+                    (i + j + 1) as f64 * 0.125
+                }
+            });
+            let mut rm = cm.to_row_major();
+            syr_into(1.0, cm.as_mut(), -0.75, &x0).unwrap();
+            syr_into(1.0, rm.as_mut(), -0.75, &x0).unwrap();
+            for j in 0..n {
+                for i in 0..n {
+                    assert_eq!(cm[(i, j)].to_bits(), cm[(j, i)].to_bits());
+                    assert_eq!(cm[(i, j)].to_bits(), rm[(i, j)].to_bits());
+                }
+            }
+        }
     }
 }

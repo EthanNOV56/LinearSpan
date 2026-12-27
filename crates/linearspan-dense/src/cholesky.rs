@@ -134,17 +134,13 @@ fn parallel_lower(a: MatRef<'_, f64>, par: Par) -> Result<Mat<f64>> {
     // Replay only on failure to recover the canonical shape or first
     // invalid lower entry, including when allocation failed.
     if trial.is_err() || invalid.into_inner() {
-        validate_cholesky_lower(a)?;
+        validate_triangle("a", a)?;
     }
     trial
 }
 
 /// Check a whole column before branching so the common finite case can vectorize.
 /// The shared validator supplies the canonical column-major error index on failure.
-fn validate_cholesky_lower(a: MatRef<'_, f64>) -> Result<()> {
-    validate_triangle("a", a)
-}
-
 fn validate_triangle(name: &str, a: MatRef<'_, f64>) -> Result<()> {
     let n = a.nrows();
     n.checked_mul(n).ok_or_else(|| Error::InvalidInput {
@@ -152,9 +148,10 @@ fn validate_triangle(name: &str, a: MatRef<'_, f64>) -> Result<()> {
     })?;
     if let Some((data, ld)) = a.try_strided_col_major() {
         for j in 0..n {
-            let base = j * ld;
-            let col = &data[base + j..base + n];
-            if !col.iter().fold(true, |ok, v| ok & v.is_finite()) {
+            if !data[j * ld + j..j * ld + n]
+                .iter()
+                .fold(true, |ok, v| ok & v.is_finite())
+            {
                 return validate_finite_lower_mat_named(name, a);
             }
         }
@@ -162,8 +159,10 @@ fn validate_triangle(name: &str, a: MatRef<'_, f64>) -> Result<()> {
     }
     if let Some((data, ld)) = a.try_strided_row_major() {
         for i in 0..n {
-            let row = &data[i * ld..=i * ld + i];
-            if !row.iter().fold(true, |ok, v| ok & v.is_finite()) {
+            if !data[i * ld..=i * ld + i]
+                .iter()
+                .fold(true, |ok, v| ok & v.is_finite())
+            {
                 return validate_finite_lower_mat_named(name, a);
             }
         }
@@ -192,6 +191,96 @@ fn column_overflow(pivot_index: usize) -> Error {
     }
 }
 
+#[inline]
+fn check_dim_eq(context: &'static str, expected: usize, actual: usize) -> Result<()> {
+    (actual == expected)
+        .then_some(())
+        .ok_or_else(|| Error::DimensionMismatch {
+            context: context.to_owned(),
+            expected,
+            actual,
+        })
+}
+
+#[inline]
+fn check_finite_out(xs: &[f64], detail: &'static str) -> Result<()> {
+    xs.iter()
+        .fold(true, |ok, v| ok & v.is_finite())
+        .then_some(())
+        .ok_or_else(|| Error::NumericalInstability {
+            detail: detail.to_owned(),
+        })
+}
+
+/// Fused single-`with_fma` forward (`L y = b`) and/or backward (`L^T x = y`) substitution on a
+/// strided column-major lower factor `L` (`0`-ULP identical to `trsv_lower_in_place` +
+/// `trsv_lower_t_in_place`, eliminating per-row `dot_dispatch` transitions on `L^T`).
+#[inline]
+fn solve_col_major_tri<const FORWARD: bool, const BACKWARD: bool>(
+    data: &[f64],
+    ld: usize,
+    x: &mut [f64],
+) {
+    linearspan_blas::blas1::with_fma(
+        #[inline(always)]
+        || {
+            let n = x.len();
+            if FORWARD {
+                for j in 0..n {
+                    let col = &data[j * ld..j * ld + n];
+                    x[j] /= col[j];
+                    let s = -x[j];
+                    if s != 0.0 {
+                        x[j + 1..n]
+                            .iter_mut()
+                            .zip(&col[j + 1..n])
+                            .for_each(|(y, &v)| *y = s.mul_add(v, *y));
+                    }
+                }
+            }
+            if BACKWARD {
+                for i in (0..n).rev() {
+                    let col = &data[i * ld..i * ld + n];
+                    if i + 1 < n {
+                        let (ca, ra) = col[i + 1..n].as_chunks::<4>();
+                        let (cb, rb) = x[i + 1..n].as_chunks::<4>();
+                        let mut s = [0.0_f64; 4];
+                        for (va, vb) in ca.iter().zip(cb) {
+                            (0..4).for_each(|k| s[k] = va[k].mul_add(vb[k], s[k]));
+                        }
+                        let rem = ra.iter().zip(rb).fold(0.0, |r, (&a, &b)| a.mul_add(b, r));
+                        x[i] -= ((s[0] + s[1]) + (s[2] + s[3])) + rem;
+                    }
+                    x[i] /= col[i];
+                }
+            }
+        },
+    );
+}
+
+/// Stage small contiguous row-major in-place Cholesky (`n <= CHOL_SMALL_THRESHOLD`) through the
+/// packed column-major stack kernel so row-major inputs avoid dual mirrors and fail closed.
+fn staged_row_major(data: &mut [f64], n: usize) -> Result<()> {
+    let mut buf = [0.0_f64; CHOL_SMALL_THRESHOLD * CHOL_SMALL_THRESHOLD];
+    let col = &mut buf[..n * n];
+    for i in 0..n {
+        data[i * n..=i * n + i]
+            .iter()
+            .enumerate()
+            .for_each(|(j, &v)| col[j * n + i] = v);
+    }
+    tile::staged(col, n)?;
+    for i in 0..n {
+        let row = &mut data[i * n..(i + 1) * n];
+        row[..=i]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(j, s)| *s = col[j * n + i]);
+        row[i + 1..].fill(0.0);
+    }
+    Ok(())
+}
+
 /// Factor one column without touching the strict upper triangle. In-place
 /// callers keep original off-diagonals there for the condition check.
 #[inline]
@@ -210,7 +299,22 @@ fn factor_panel_column(
         // diagonal once. The rest of the column starts at A[i,j], so GEMV
         // applies the same ordered fused subtractions as successive AXPYs.
         active[0] = -0.0;
-        if j == 1 {
+        if active.len() <= CHOL_SMALL_THRESHOLD {
+            linearspan_blas::blas1::with_fma(
+                #[inline(always)]
+                || {
+                    for k in 0..j {
+                        let c = -left[k * ld + j];
+                        if c != 0.0 {
+                            active
+                                .iter_mut()
+                                .zip(&left[k * ld + j..k * ld + n])
+                                .for_each(|(y, &x)| *y = c.mul_add(x, *y));
+                        }
+                    }
+                },
+            );
+        } else if j == 1 {
             // A one-column GEMV can take the row-dot path, rounding the product
             // before subtraction. AXPY retains the single FMA here.
             axpy(-left[j], &left[j..n], active)?;
@@ -275,18 +379,11 @@ fn cholesky_unblocked_in_place(mut a: MatMut<'_, f64>, pivot_offset: usize) -> R
     }
     // General strided panels, also used for an unblocked test reference.
     for j in 0..width {
-        let mut sum_sq = 0.0_f64;
-        for k in 0..j {
-            let l_jk = a[(j, k)];
-            sum_sq = l_jk.mul_add(l_jk, sum_sq);
-        }
+        let sum_sq = (0..j).fold(0.0_f64, |s, k| a[(j, k)].mul_add(a[(j, k)], s));
         let l_jj = cholesky_pivot(a[(j, j)] - sum_sq, pivot_offset + j)?;
         a[(j, j)] = l_jj;
         for i in (j + 1)..n {
-            let mut acc = a[(i, j)];
-            for k in 0..j {
-                acc = (-a[(j, k)]).mul_add(a[(i, k)], acc);
-            }
+            let acc = (0..j).fold(a[(i, j)], |s, k| (-a[(j, k)]).mul_add(a[(i, k)], s));
             let val = acc / l_jj;
             if !val.is_finite() {
                 return Err(Error::NumericalInstability {
@@ -339,9 +436,7 @@ fn zero_strict_upper(a: &mut MatMut<'_, f64>, par: Par) {
             if let Some(upper) = a.row_slice_mut(i, i + 1, n - i - 1) {
                 upper.fill(0.0);
             } else {
-                for j in i + 1..n {
-                    a[(i, j)] = 0.0;
-                }
+                (i + 1..n).for_each(|j| a[(i, j)] = 0.0);
             }
         }
         return;
@@ -350,9 +445,7 @@ fn zero_strict_upper(a: &mut MatMut<'_, f64>, par: Par) {
         if let Some(upper) = a.col_slice_mut(0, j, j) {
             upper.fill(0.0);
         } else {
-            for i in 0..j {
-                a[(i, j)] = 0.0;
-            }
+            (0..j).for_each(|i| a[(i, j)] = 0.0);
         }
     }
 }
@@ -471,7 +564,7 @@ impl Cholesky {
             let mut l = match Mat::<f64>::try_zeros(n, n) {
                 Ok(mat) => mat,
                 Err(err) => {
-                    validate_cholesky_lower(a)?;
+                    validate_triangle("a", a)?;
                     return Err(err);
                 }
             };
@@ -498,7 +591,7 @@ impl Cholesky {
         } else {
             // General read-only views can have an overflowing logical
             // size despite a short backing slice. Check before allocating.
-            validate_cholesky_lower(a)?;
+            validate_triangle("a", a)?;
             let mut l = Mat::<f64>::try_zeros(n, n)?;
             for j in 0..n {
                 for i in j..n {
@@ -530,16 +623,19 @@ impl Cholesky {
         ws: &mut Workspace,
     ) -> Result<()> {
         let n = validate_non_empty_square_mat("Cholesky::factor_in_place", a.as_ref())?;
-        if n <= CHOL_SMALL_THRESHOLD
-            && let Some(data) = a.try_as_col_major_slice_mut()
-        {
-            return tile::staged(data, n);
+        if n <= CHOL_SMALL_THRESHOLD {
+            if let Some(data) = a.try_as_col_major_slice_mut() {
+                return tile::staged(data, n);
+            }
+            if let Some(data) = a.try_as_row_major_slice_mut() {
+                return staged_row_major(data, n);
+            }
         }
         let transposed = a.is_row_major() && !a.is_col_major();
         // The blocked column-major path also validates while checking
         // diagonal dominance. Mirroring needs validated inputs immediately.
         if transposed || n <= CHOL_SMALL_THRESHOLD {
-            validate_cholesky_lower(a.as_ref())?;
+            validate_triangle("a", a.as_ref())?;
         }
         par.into().run(|par| {
             if transposed {
@@ -590,7 +686,7 @@ impl Cholesky {
             panel::scratch(ws, n, a.is_col_major(), par).or_else(|err| {
                 // Preserve the first nonfinite input error even on scratch failure.
                 if save {
-                    validate_cholesky_lower(a.as_ref())?;
+                    validate_triangle("a", a.as_ref())?;
                 }
                 Err(err)
             })?;
@@ -599,12 +695,51 @@ impl Cholesky {
             if panel::dominant(a.as_ref(), diag) {
                 return cholesky_blocked_in_place(a, par, scratch, pipeline);
             }
-            validate_cholesky_lower(a.as_ref())?;
+            validate_triangle("a", a.as_ref())?;
             pivot::mirror_original(&mut a);
         }
         pivot::save_diagonal(a.as_ref(), diag);
         let result = cholesky_blocked_in_place(a.reborrow_mut(), par, scratch, pipeline);
         pivot::check(a, original, diag, sums, result)
+    }
+
+    fn solve_llt_inner(
+        l: MatRef<'_, f64>,
+        b: ColRef<'_, f64>,
+        mut out: ColMut<'_, f64>,
+        check_pivots: bool,
+    ) -> Result<()> {
+        let n = l.nrows();
+        check_dim_eq("Cholesky::solve_with_factor_into rhs length", n, b.len())?;
+        check_dim_eq("Cholesky::solve_with_factor_into out length", n, out.len())?;
+        validate_finite_slice_named("b", b.as_slice())?;
+        if let Some((data, ld)) = l.try_strided_col_major() {
+            if check_pivots {
+                for i in 0..n {
+                    let d = data[i * ld + i];
+                    if !d.is_finite() || d == 0.0 {
+                        return Err(Error::SingularMatrix {
+                            detail: format!(
+                                "trsv_lower: zero or non-finite pivot {d} at index {i}"
+                            ),
+                        });
+                    }
+                }
+            }
+            let dst = out.as_mut_slice();
+            dst.copy_from_slice(b.as_slice());
+            if n <= CHOL_SMALL_THRESHOLD {
+                solve_col_major_tri::<true, true>(data, ld, dst);
+            } else {
+                trsv_lower_in_place(l, dst)?;
+                solve_col_major_tri::<false, true>(data, ld, dst);
+            }
+        } else {
+            out.as_mut_slice().copy_from_slice(b.as_slice());
+            trsv_lower_in_place(l, out.as_mut_slice())?;
+            trsv_lower_t_in_place(l, out.as_mut_slice())?;
+        }
+        check_finite_out(out.as_slice(), "Cholesky solve produced non-finite values")
     }
 
     /// Solve $L L^\top x = b$ into `out` directly from a pre-factored lower-triangular Cholesky
@@ -620,33 +755,10 @@ impl Cholesky {
     pub fn solve_with_factor_into(
         l: MatRef<'_, f64>,
         b: ColRef<'_, f64>,
-        mut out: ColMut<'_, f64>,
+        out: ColMut<'_, f64>,
     ) -> Result<()> {
-        let n = validate_non_empty_square_mat("Cholesky::solve_with_factor_into", l)?;
-        if b.len() != n {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_with_factor_into rhs length".to_owned(),
-                expected: n,
-                actual: b.len(),
-            });
-        }
-        if out.len() != n {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_with_factor_into out length".to_owned(),
-                expected: n,
-                actual: out.len(),
-            });
-        }
-        validate_finite_slice_named("b", b.as_slice())?;
-        out.as_mut_slice().copy_from_slice(b.as_slice());
-        trsv_lower_in_place(l, out.as_mut_slice())?;
-        trsv_lower_t_in_place(l, out.as_mut_slice())?;
-        if out.as_slice().iter().any(|v| !v.is_finite()) {
-            return Err(Error::NumericalInstability {
-                detail: "Cholesky solve produced non-finite values".to_owned(),
-            });
-        }
-        Ok(())
+        validate_non_empty_square_mat("Cholesky::solve_with_factor_into", l)?;
+        Self::solve_llt_inner(l, b, out, true)
     }
 
     /// Matrix dimension $n$.
@@ -685,7 +797,7 @@ impl Cholesky {
     /// `out.len() != self.dim()`, [`Error::NonFiniteInput`] if `b` contains non-finite values, or
     /// [`Error::NumericalInstability`] if the solution overflows to non-finite values.
     pub fn solve_into(&self, b: ColRef<'_, f64>, out: ColMut<'_, f64>) -> Result<()> {
-        Self::solve_with_factor_into(self.l.as_ref(), b, out)
+        Self::solve_llt_inner(self.l.as_ref(), b, out, false)
     }
 
     /// Solve $A X = B$ for multiple RHS columns.
@@ -697,13 +809,7 @@ impl Cholesky {
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow
     /// failure.
     pub fn solve_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-        if b.nrows() != self.dim() {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_mat rhs rows".to_owned(),
-                expected: self.dim(),
-                actual: b.nrows(),
-            });
-        }
+        check_dim_eq("Cholesky::solve_mat rhs rows", self.dim(), b.nrows())?;
         let mut out = Mat::<f64>::try_zeros(self.dim(), b.ncols())?;
         let par = auto_gemm_par(self.dim(), b.ncols(), self.dim());
         let mut ws = Workspace::new();
@@ -728,27 +834,9 @@ impl Cholesky {
     ) -> Result<()> {
         let par = par.into();
         let n = self.dim();
-        if b.nrows() != n {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_mat_into rhs rows".to_owned(),
-                expected: n,
-                actual: b.nrows(),
-            });
-        }
-        if out.nrows() != n {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_mat_into out rows".to_owned(),
-                expected: n,
-                actual: out.nrows(),
-            });
-        }
-        if out.ncols() != b.ncols() {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_mat_into out cols".to_owned(),
-                expected: b.ncols(),
-                actual: out.ncols(),
-            });
-        }
+        check_dim_eq("Cholesky::solve_mat_into rhs rows", n, b.nrows())?;
+        check_dim_eq("Cholesky::solve_mat_into out rows", n, out.nrows())?;
+        check_dim_eq("Cholesky::solve_mat_into out cols", b.ncols(), out.ncols())?;
         validate_finite_mat_named("b", b)?;
         if b.ncols() == 0 {
             return Ok(());
@@ -763,6 +851,73 @@ impl Cholesky {
         Ok(())
     }
 
+    fn solve_tri_vec<const LOWER: bool>(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
+        let n = self.dim();
+        let (ctx, err) = if LOWER {
+            (
+                "Cholesky::solve_lower rhs length",
+                "Cholesky::solve_lower produced non-finite values",
+            )
+        } else {
+            (
+                "Cholesky::solve_upper_t rhs length",
+                "Cholesky::solve_upper_t produced non-finite values",
+            )
+        };
+        check_dim_eq(ctx, n, b.len())?;
+        validate_finite_slice_named("b", b.as_slice())?;
+        let mut out = Col::<f64>::try_zeros(n)?;
+        out.as_mut_slice().copy_from_slice(b.as_slice());
+        if let Some((data, ld)) = self.l.as_ref().try_strided_col_major() {
+            if LOWER {
+                solve_col_major_tri::<true, false>(data, ld, out.as_mut_slice());
+            } else {
+                solve_col_major_tri::<false, true>(data, ld, out.as_mut_slice());
+            }
+        } else if LOWER {
+            trsv_lower_in_place(self.l.as_ref(), out.as_mut_slice())?;
+        } else {
+            trsv_lower_t_in_place(self.l.as_ref(), out.as_mut_slice())?;
+        }
+        check_finite_out(out.as_slice(), err)?;
+        Ok(out)
+    }
+
+    fn solve_tri_mat<const LOWER: bool>(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
+        let n = self.dim();
+        let (ctx, err) = if LOWER {
+            (
+                "Cholesky::solve_lower_mat rhs rows",
+                "Cholesky::solve_lower_mat produced non-finite values",
+            )
+        } else {
+            (
+                "Cholesky::solve_upper_t_mat rhs rows",
+                "Cholesky::solve_upper_t_mat produced non-finite values",
+            )
+        };
+        check_dim_eq(ctx, n, b.nrows())?;
+        validate_finite_mat_named("b", b)?;
+        let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
+        if b.ncols() == 0 {
+            return Ok(out);
+        }
+        out.as_mut().copy_from(b)?;
+        let par = auto_gemm_par(n, b.ncols(), n);
+        let mut ws = Workspace::new();
+        if LOWER {
+            trsm_lower_left_in_place(self.l.as_ref(), out.as_mut(), par, &mut ws)?;
+        } else {
+            trsm_lower_t_left_in_place(self.l.as_ref(), out.as_mut(), par, &mut ws)?;
+        }
+        validate_finite_mat_named("out", out.as_ref()).map_err(|_| {
+            Error::NumericalInstability {
+                detail: err.to_owned(),
+            }
+        })?;
+        Ok(out)
+    }
+
     /// Solve the lower-triangular system $L x = b$.
     ///
     /// # Errors
@@ -771,24 +926,7 @@ impl Cholesky {
     /// [`Error::NonFiniteInput`] if `b` contains non-finite values, or
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
     pub fn solve_lower(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
-        let n = self.dim();
-        if b.len() != n {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_lower rhs length".to_owned(),
-                expected: n,
-                actual: b.len(),
-            });
-        }
-        validate_finite_slice_named("b", b.as_slice())?;
-        let mut out = Col::<f64>::try_zeros(n)?;
-        out.as_mut_slice().copy_from_slice(b.as_slice());
-        trsv_lower_in_place(self.l.as_ref(), out.as_mut_slice())?;
-        if out.as_slice().iter().any(|v| !v.is_finite()) {
-            return Err(Error::NumericalInstability {
-                detail: "Cholesky::solve_lower produced non-finite values".to_owned(),
-            });
-        }
-        Ok(out)
+        self.solve_tri_vec::<true>(b)
     }
 
     /// Solve the lower-triangular matrix system $L X = B$.
@@ -799,29 +937,7 @@ impl Cholesky {
     /// [`Error::NonFiniteInput`] if `b` contains non-finite values, or
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
     pub fn solve_lower_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-        let n = self.dim();
-        if b.nrows() != n {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_lower_mat rhs rows".to_owned(),
-                expected: n,
-                actual: b.nrows(),
-            });
-        }
-        validate_finite_mat_named("b", b)?;
-        let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
-        if b.ncols() == 0 {
-            return Ok(out);
-        }
-        out.as_mut().copy_from(b)?;
-        let par = auto_gemm_par(n, b.ncols(), n);
-        let mut ws = Workspace::new();
-        trsm_lower_left_in_place(self.l.as_ref(), out.as_mut(), par, &mut ws)?;
-        validate_finite_mat_named("out", out.as_ref()).map_err(|_| {
-            Error::NumericalInstability {
-                detail: "Cholesky::solve_lower_mat produced non-finite values".to_owned(),
-            }
-        })?;
-        Ok(out)
+        self.solve_tri_mat::<true>(b)
     }
 
     /// Solve the transposed lower-triangular system $L^\top x = b$.
@@ -832,24 +948,7 @@ impl Cholesky {
     /// [`Error::NonFiniteInput`] if `b` contains non-finite values, or
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
     pub fn solve_upper_t(&self, b: ColRef<'_, f64>) -> Result<Col<f64>> {
-        let n = self.dim();
-        if b.len() != n {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_upper_t rhs length".to_owned(),
-                expected: n,
-                actual: b.len(),
-            });
-        }
-        validate_finite_slice_named("b", b.as_slice())?;
-        let mut out = Col::<f64>::try_zeros(n)?;
-        out.as_mut_slice().copy_from_slice(b.as_slice());
-        trsv_lower_t_in_place(self.l.as_ref(), out.as_mut_slice())?;
-        if out.as_slice().iter().any(|v| !v.is_finite()) {
-            return Err(Error::NumericalInstability {
-                detail: "Cholesky::solve_upper_t produced non-finite values".to_owned(),
-            });
-        }
-        Ok(out)
+        self.solve_tri_vec::<false>(b)
     }
 
     /// Solve the transposed lower-triangular matrix system $L^\top X = B$.
@@ -860,29 +959,7 @@ impl Cholesky {
     /// [`Error::NonFiniteInput`] if `b` contains non-finite values, or
     /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow.
     pub fn solve_upper_t_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
-        let n = self.dim();
-        if b.nrows() != n {
-            return Err(Error::DimensionMismatch {
-                context: "Cholesky::solve_upper_t_mat rhs rows".to_owned(),
-                expected: n,
-                actual: b.nrows(),
-            });
-        }
-        validate_finite_mat_named("b", b)?;
-        let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
-        if b.ncols() == 0 {
-            return Ok(out);
-        }
-        out.as_mut().copy_from(b)?;
-        let par = auto_gemm_par(n, b.ncols(), n);
-        let mut ws = Workspace::new();
-        trsm_lower_t_left_in_place(self.l.as_ref(), out.as_mut(), par, &mut ws)?;
-        validate_finite_mat_named("out", out.as_ref()).map_err(|_| {
-            Error::NumericalInstability {
-                detail: "Cholesky::solve_upper_t_mat produced non-finite values".to_owned(),
-            }
-        })?;
-        Ok(out)
+        self.solve_tri_mat::<false>(b)
     }
 
     /// Compute the exact bitwise-symmetric inverse $A^{-1} = L^{-\top} L^{-1}$.
@@ -898,9 +975,7 @@ impl Cholesky {
         let par = auto_gemm_par(n, n, n);
         let mut ws = Workspace::new();
         let mut l_inv = Mat::<f64>::try_zeros(n, n)?;
-        for i in 0..n {
-            l_inv[(i, i)] = 1.0;
-        }
+        (0..n).for_each(|i| l_inv[(i, i)] = 1.0);
         trsm_lower_left_in_place(self.l.as_ref(), l_inv.as_mut(), par, &mut ws)?;
         let mut inv = Mat::<f64>::try_zeros(n, n)?;
         gram_xtx_into(inv.as_mut(), l_inv.as_ref(), par, &mut ws)?;
@@ -919,9 +994,7 @@ impl Cholesky {
     #[must_use]
     pub fn log_det(&self) -> f64 {
         let mut acc = ExactAccumulator::new();
-        for i in 0..self.dim() {
-            acc.add(self.l[(i, i)].ln());
-        }
+        (0..self.dim()).for_each(|i| acc.add(self.l[(i, i)].ln()));
         2.0 * acc.finalize()
     }
 }
@@ -966,32 +1039,29 @@ impl CholeskyJitterPolicy {
     }
 
     fn validate(self) -> Result<()> {
-        if let Self::AdaptiveRelative {
+        let Self::AdaptiveRelative {
             initial_jitter,
             growth,
             max_retries,
         } = self
-        {
-            if !initial_jitter.is_finite() || initial_jitter <= 0.0 {
-                return Err(Error::InvalidInput {
-                    detail: format!(
-                        "CholeskyJitterPolicy::AdaptiveRelative initial_jitter must be finite > 0, got {initial_jitter}"
-                    ),
-                });
-            }
-            if !growth.is_finite() || growth <= 1.0 {
-                return Err(Error::InvalidInput {
-                    detail: format!(
-                        "CholeskyJitterPolicy::AdaptiveRelative growth must be finite > 1, got {growth}"
-                    ),
-                });
-            }
-            if max_retries == 0 {
-                return Err(Error::InvalidInput {
-                    detail: "CholeskyJitterPolicy::AdaptiveRelative max_retries must be >= 1"
-                        .to_owned(),
-                });
-            }
+        else {
+            return Ok(());
+        };
+        let invalid = |detail: String| Err(Error::InvalidInput { detail });
+        if !initial_jitter.is_finite() || initial_jitter <= 0.0 {
+            return invalid(format!(
+                "CholeskyJitterPolicy::AdaptiveRelative initial_jitter must be finite > 0, got {initial_jitter}"
+            ));
+        }
+        if !growth.is_finite() || growth <= 1.0 {
+            return invalid(format!(
+                "CholeskyJitterPolicy::AdaptiveRelative growth must be finite > 1, got {growth}"
+            ));
+        }
+        if max_retries == 0 {
+            return invalid(
+                "CholeskyJitterPolicy::AdaptiveRelative max_retries must be >= 1".to_owned(),
+            );
         }
         Ok(())
     }
@@ -1067,7 +1137,7 @@ impl EquilibratedCholesky {
     ) -> Result<Self> {
         policy.validate()?;
         validate_non_empty_square_mat("EquilibratedCholesky::factor", a)?;
-        validate_cholesky_lower(a)?;
+        validate_triangle("a", a)?;
         Self::factor_validated(a, par, policy, |i, j| (a[(i, j)], 0))
     }
 
@@ -1081,42 +1151,32 @@ impl EquilibratedCholesky {
         entry: impl Fn(usize, usize) -> (f64, i32),
     ) -> Result<Self> {
         let n = a.nrows();
-        let mut diag_exps = vec![0_i32; n];
-        let mut max_pos_diag = 0.0_f64;
-        for i in 0..n {
-            let d_ii = a[(i, i)];
-            if d_ii > max_pos_diag {
-                max_pos_diag = d_ii;
-            }
+        let strict = matches!(policy, CholeskyJitterPolicy::Strict);
+        let max_pos = (0..n).fold(0.0_f64, |acc, i| acc.max(a[(i, i)]));
+        if !strict && max_pos <= 0.0 {
+            return Err(Error::NotPositiveDefinite {
+                pivot_index: 0,
+                pivot_value: a[(0, 0)],
+            });
         }
-        if matches!(policy, CholeskyJitterPolicy::Strict) {
-            for (i, exp_slot) in diag_exps.iter_mut().enumerate() {
-                let d_ii = a[(i, i)];
-                if d_ii <= 0.0 {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: i,
-                        pivot_value: d_ii,
-                    });
-                }
-                let k = ilog2_floor_pos(d_ii);
-                *exp_slot = -k.div_euclid(2);
-            }
+        let fallback_exp = if max_pos > 0.0 {
+            -ilog2_floor_pos(max_pos).div_euclid(2)
         } else {
-            if max_pos_diag <= 0.0 {
+            0
+        };
+        let mut diag_exps = vec![0_i32; n];
+        for (i, slot) in diag_exps.iter_mut().enumerate() {
+            let d = a[(i, i)];
+            *slot = if d > 0.0 {
+                -ilog2_floor_pos(d).div_euclid(2)
+            } else if strict {
                 return Err(Error::NotPositiveDefinite {
-                    pivot_index: 0,
-                    pivot_value: a[(0, 0)],
+                    pivot_index: i,
+                    pivot_value: d,
                 });
-            }
-            let fallback_exp = -ilog2_floor_pos(max_pos_diag).div_euclid(2);
-            for (i, exp_slot) in diag_exps.iter_mut().enumerate() {
-                let d_ii = a[(i, i)];
-                *exp_slot = if d_ii > 0.0 {
-                    -ilog2_floor_pos(d_ii).div_euclid(2)
-                } else {
-                    fallback_exp
-                };
-            }
+            } else {
+                fallback_exp
+            };
         }
 
         // Form lower triangle of C = D A D with exact power-of-two scaling (zero mantissa loss).
@@ -1174,11 +1234,7 @@ impl EquilibratedCholesky {
                     }
                     for j in 0..n {
                         for i in j..n {
-                            c_try[(i, j)] = if i == j {
-                                c_base[(i, i)] + jitter
-                            } else {
-                                c_base[(i, j)]
-                            };
+                            c_try[(i, j)] = c_base[(i, j)] + if i == j { jitter } else { 0.0 };
                         }
                     }
                     if Cholesky::factor_in_place(c_try.as_mut(), par, &mut ws).is_ok() {
@@ -1289,20 +1345,8 @@ impl EquilibratedCholesky {
     /// or the entire nonzero solution underflows.
     pub fn solve_into(&self, b: ColRef<'_, f64>, mut out: ColMut<'_, f64>) -> Result<()> {
         let n = self.dim();
-        if b.len() != n {
-            return Err(Error::DimensionMismatch {
-                context: "EquilibratedCholesky::solve_into rhs length".to_owned(),
-                expected: n,
-                actual: b.len(),
-            });
-        }
-        if out.len() != n {
-            return Err(Error::DimensionMismatch {
-                context: "EquilibratedCholesky::solve_into out length".to_owned(),
-                expected: n,
-                actual: out.len(),
-            });
-        }
+        check_dim_eq("EquilibratedCholesky::solve_into rhs length", n, b.len())?;
+        check_dim_eq("EquilibratedCholesky::solve_into out length", n, out.len())?;
         validate_finite_slice_named("b", b.as_slice())?;
         self.solver().column(|i| b[i], out.as_mut_slice())
     }
@@ -1317,13 +1361,7 @@ impl EquilibratedCholesky {
     /// or range failure.
     pub fn solve_mat(&self, b: MatRef<'_, f64>) -> Result<Mat<f64>> {
         let n = self.dim();
-        if b.nrows() != n {
-            return Err(Error::DimensionMismatch {
-                context: "EquilibratedCholesky::solve_mat rhs rows".to_owned(),
-                expected: n,
-                actual: b.nrows(),
-            });
-        }
+        check_dim_eq("EquilibratedCholesky::solve_mat rhs rows", n, b.nrows())?;
         let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
         let par = auto_gemm_par(n, b.ncols(), n);
         let mut ws = Workspace::new();
@@ -1349,27 +1387,21 @@ impl EquilibratedCholesky {
         let par = par.into();
         let n = self.dim();
         let nrhs = b.ncols();
-        if b.nrows() != n {
-            return Err(Error::DimensionMismatch {
-                context: "EquilibratedCholesky::solve_mat_into rhs rows".to_owned(),
-                expected: n,
-                actual: b.nrows(),
-            });
-        }
-        if out.nrows() != n {
-            return Err(Error::DimensionMismatch {
-                context: "EquilibratedCholesky::solve_mat_into out rows".to_owned(),
-                expected: n,
-                actual: out.nrows(),
-            });
-        }
-        if out.ncols() != nrhs {
-            return Err(Error::DimensionMismatch {
-                context: "EquilibratedCholesky::solve_mat_into out cols".to_owned(),
-                expected: nrhs,
-                actual: out.ncols(),
-            });
-        }
+        check_dim_eq(
+            "EquilibratedCholesky::solve_mat_into rhs rows",
+            n,
+            b.nrows(),
+        )?;
+        check_dim_eq(
+            "EquilibratedCholesky::solve_mat_into out rows",
+            n,
+            out.nrows(),
+        )?;
+        check_dim_eq(
+            "EquilibratedCholesky::solve_mat_into out cols",
+            nrhs,
+            out.ncols(),
+        )?;
         validate_finite_mat_named("b", b)?;
         if nrhs == 0 {
             return Ok(());
@@ -1946,5 +1978,110 @@ mod tests {
             .unwrap();
         assert_eq!(partial[0], 0.0);
         assert_eq!(partial[1], 1.0);
+    }
+
+    #[test]
+    fn small_cholesky_1_to_33_layouts_fail_closed_and_fused_solve_parity() {
+        let mut ws = Workspace::new();
+        let orders: Vec<usize> = if cfg!(miri) {
+            vec![1, 4, 7, 8, 15, 16, 17, 20]
+        } else {
+            (1..=33).collect()
+        };
+        for n in orders {
+            let a = make_spd(n);
+            let mut a_cm = a.clone();
+            let mut a_rm = a.to_row_major();
+            for j in 1..n {
+                for i in 0..j {
+                    a_cm[(i, j)] = f64::NAN;
+                    a_rm[(i, j)] = f64::INFINITY;
+                }
+            }
+            let chol = Cholesky::factor_with_par(a_cm.as_ref(), Par::Seq).unwrap();
+            Cholesky::factor_in_place(a_cm.as_mut(), Par::Seq, &mut ws).unwrap();
+            Cholesky::factor_in_place(a_rm.as_mut(), Par::Seq, &mut ws).unwrap();
+            if n <= CHOL_SMALL_THRESHOLD {
+                assert_eq!(ws.capacity_bytes(), 0);
+            }
+            for j in 0..n {
+                for i in 0..n {
+                    assert_eq!(
+                        a_cm[(i, j)].to_bits(),
+                        chol.lower_factor()[(i, j)].to_bits(),
+                        "cm n={n} ({i},{j})"
+                    );
+                    assert_eq!(
+                        a_rm[(i, j)].to_bits(),
+                        chol.lower_factor()[(i, j)].to_bits(),
+                        "rm n={n} ({i},{j})"
+                    );
+                }
+            }
+
+            let b = Col::from_fn(n, |i| {
+                if i % 5 == 0 {
+                    -0.0
+                } else {
+                    ((i * 7 + 3) % 17) as f64 * 0.25 - 2.0
+                }
+            });
+            let x_owned = chol.solve(b.as_ref()).unwrap();
+            let mut x_cm = Col::zeros(n);
+            let mut x_rm = Col::zeros(n);
+            Cholesky::solve_with_factor_into(a_cm.as_ref(), b.as_ref(), x_cm.as_mut()).unwrap();
+            Cholesky::solve_with_factor_into(a_rm.as_ref(), b.as_ref(), x_rm.as_mut()).unwrap();
+            let y_low = chol.solve_lower(b.as_ref()).unwrap();
+            let x_split = chol.solve_upper_t(y_low.as_ref()).unwrap();
+            for i in 0..n {
+                assert_eq!(x_cm[i].to_bits(), x_owned[i].to_bits());
+                assert_eq!(x_split[i].to_bits(), x_owned[i].to_bits());
+                assert!((x_rm[i] - x_owned[i]).abs() <= 1e-13 * x_owned[i].abs().max(1.0));
+            }
+        }
+
+        // Row-major small `factor_in_place` must leave input untouched on NaN or non-SPD!
+        for n in [4_usize, 20] {
+            let mut bad_nan = make_spd(n).to_row_major();
+            bad_nan[(n - 1, 1)] = f64::NAN;
+            let saved = bad_nan.clone();
+            assert_eq!(
+                Cholesky::factor_in_place(bad_nan.as_mut(), Par::Seq, &mut ws),
+                Err(Error::NonFiniteInput {
+                    name: "a".to_owned(),
+                    index: n + (n - 1),
+                })
+            );
+            for j in 0..n {
+                for i in 0..n {
+                    assert_eq!(bad_nan[(i, j)].to_bits(), saved[(i, j)].to_bits());
+                }
+            }
+
+            let mut bad_spd = make_spd(n).to_row_major();
+            bad_spd[(n - 1, n - 1)] = -1.0;
+            let saved_spd = bad_spd.clone();
+            assert!(matches!(
+                Cholesky::factor_in_place(bad_spd.as_mut(), Par::Seq, &mut ws),
+                Err(Error::NotPositiveDefinite { .. })
+            ));
+            for j in 0..n {
+                for i in 0..n {
+                    assert_eq!(bad_spd[(i, j)].to_bits(), saved_spd[(i, j)].to_bits());
+                }
+            }
+        }
+
+        // Singular factor in `solve_with_factor_into` must leave `out` untouched!
+        let mut sing = Mat::identity(8, 8);
+        sing[(5, 5)] = 0.0;
+        let b = Col::from_fn(8, |i| (i + 1) as f64);
+        let mut out = Col::from_fn(8, |i| 100.0 + i as f64);
+        let saved_out = out.clone();
+        assert!(matches!(
+            Cholesky::solve_with_factor_into(sing.as_ref(), b.as_ref(), out.as_mut()),
+            Err(Error::SingularMatrix { .. })
+        ));
+        assert_eq!(out.as_slice(), saved_out.as_slice());
     }
 }

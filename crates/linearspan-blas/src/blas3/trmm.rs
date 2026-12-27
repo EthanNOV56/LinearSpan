@@ -29,7 +29,9 @@ use crate::simd::gemm_dispatch_with_frame;
 use super::trmm_micro::{
     TRMM_NB, trmm_lower_left_unblocked_acc, trmm_lower_left_unblocked_in_place,
     trmm_lower_lower_unblocked_in_place, trmm_lower_lower_unblocked_into,
-    trmm_lower_right_unblocked_acc,
+    trmm_lower_right_unblocked_acc, try_trmm_lower_left_small_checked,
+    try_trmm_lower_left_small_in_place_checked, try_trmm_lower_lower_small_checked,
+    try_trmm_lower_lower_small_in_place_checked,
 };
 use super::{check_factor_size, gemm_workspace_bytes};
 
@@ -154,88 +156,6 @@ fn trmm_workspace_bytes_par(m: usize, n: usize, par: Par) -> Result<usize> {
     Ok(left.max(right))
 }
 
-/// Fast `4`-row × `6`-column / `4`-column fixed-chunk `[f64; 4]` leaf for exact `m == TRMM_NB (16)`
-/// unit-stride column-major `out <- L * Z` (`0`-ULP identical to [`trmm_lower_left_unblocked_acc`],
-/// avoiding dynamic `r_rem` `memcpy` and reading strictly `r >= p` of `l`).
-fn try_trmm_16_col_major_into(
-    out: &mut MatMut<'_, f64>,
-    l: MatRef<'_, f64>,
-    z: MatRef<'_, f64>,
-) -> bool {
-    let (m, n) = out.shape();
-    if m != TRMM_NB || !out.is_col_major() || out.row_stride() != 1 {
-        return false;
-    }
-    let Some((z_data, z_cs)) = z.try_strided_col_major() else {
-        return false;
-    };
-    let mut l_strips = [[[0.0_f64; 4]; TRMM_NB]; 4];
-    for (rs, strip) in l_strips.iter_mut().enumerate() {
-        let r_base = rs * 4;
-        let p_end = r_base + 4;
-        for (p, slot) in strip[..p_end].iter_mut().enumerate() {
-            for (lane, dst) in slot.iter_mut().enumerate() {
-                let r = r_base + lane;
-                if r >= p {
-                    *dst = l[(r, p)];
-                }
-            }
-        }
-    }
-    crate::blas1::with_fma(
-        #[inline(always)]
-        || {
-            let eval_strip = |strip: &[[f64; 4]; TRMM_NB], p_end: usize, zc: &[f64]| -> [f64; 4] {
-                let mut a = [0.0_f64; 4];
-                for (p, lv) in strip[..p_end].iter().enumerate() {
-                    let zv = zc[p];
-                    a[0] = lv[0].mul_add(zv, a[0]);
-                    a[1] = lv[1].mul_add(zv, a[1]);
-                    a[2] = lv[2].mul_add(zv, a[2]);
-                    a[3] = lv[3].mul_add(zv, a[3]);
-                }
-                a
-            };
-            let mut j0 = 0_usize;
-            while j0 + 6 <= n
-                && let Some(mut cols) = out.col_slices_6_mut(0, j0, TRMM_NB)
-            {
-                let z_cols: [&[f64]; 6] = std::array::from_fn(|d| {
-                    let off = (j0 + d) * z_cs;
-                    &z_data[off..off + TRMM_NB]
-                });
-                for (rs, strip) in l_strips.iter().enumerate() {
-                    let p_end = (rs + 1) * 4;
-                    let mut acc = [[0.0_f64; 4]; 6];
-                    for (p, lv) in strip[..p_end].iter().enumerate() {
-                        for (a, zc) in acc.iter_mut().zip(&z_cols) {
-                            let zv = zc[p];
-                            a[0] = lv[0].mul_add(zv, a[0]);
-                            a[1] = lv[1].mul_add(zv, a[1]);
-                            a[2] = lv[2].mul_add(zv, a[2]);
-                            a[3] = lv[3].mul_add(zv, a[3]);
-                        }
-                    }
-                    for (col, a) in cols.iter_mut().zip(&acc) {
-                        col.as_chunks_mut::<4>().0[rs] = *a;
-                    }
-                }
-                j0 += 6;
-            }
-            for j in j0..n {
-                if let Some(col) = out.col_slice_mut(0, j, TRMM_NB) {
-                    let zc = &z_data[j * z_cs..j * z_cs + TRMM_NB];
-                    let out_chunks = col.as_chunks_mut::<4>().0;
-                    for (rs, strip) in l_strips.iter().enumerate() {
-                        out_chunks[rs] = eval_strip(strip, (rs + 1) * 4, zc);
-                    }
-                }
-            }
-        },
-    );
-    true
-}
-
 #[inline(never)]
 fn stage_trmm_left_stack(
     z: &mut MatMut<'_, f64>,
@@ -297,9 +217,7 @@ fn trmm_lower_left_into_impl(
         return Ok(());
     }
     if m <= TRMM_NB {
-        if !try_trmm_16_col_major_into(&mut out, l, z) {
-            trmm_lower_left_unblocked_acc(false, out, l, z);
-        }
+        trmm_lower_left_unblocked_acc(false, out, l, z);
         return Ok(());
     }
 
@@ -720,7 +638,7 @@ pub fn trmm_workspace_bytes<'exec>(
 /// non-finite, [`Error::NumericalInstability`] on overflow or nonzero underflow, or
 /// [`Error::AllocationFailed`] on workspace failure, leaving `out` untouched on error.
 pub fn trmm_lower_left_into<'exec>(
-    out: MatMut<'_, f64>,
+    mut out: MatMut<'_, f64>,
     l: MatRef<'_, f64>,
     z: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
@@ -736,6 +654,10 @@ pub fn trmm_lower_left_into<'exec>(
     )?;
     check_factor_size(l)?;
     check_factor_size(z)?;
+    if !out.is_empty() && m <= TRMM_NB && try_trmm_lower_left_small_checked(&mut out, l, z) {
+        let _ = (par, ws);
+        return Ok(());
+    }
     let ordinary_l = ordinary_matrix("l", l, true)?;
     let ordinary_z = ordinary_matrix("z", z, false)?;
     if out.is_empty() {
@@ -767,7 +689,7 @@ pub fn trmm_lower_left_into<'exec>(
 /// [`Error::AllocationFailed`] on workspace failure, leaving `z` untouched on error.
 pub fn trmm_lower_left_in_place<'exec>(
     l: MatRef<'_, f64>,
-    z: MatMut<'_, f64>,
+    mut z: MatMut<'_, f64>,
     par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
@@ -775,6 +697,10 @@ pub fn trmm_lower_left_in_place<'exec>(
     check_dim("trmm_lower_left z.nrows vs l.ncols", m, z.nrows())?;
     check_factor_size(l)?;
     check_factor_size(z.as_ref())?;
+    if !z.is_empty() && m <= TRMM_NB && try_trmm_lower_left_small_in_place_checked(l, &mut z) {
+        let _ = (par, ws);
+        return Ok(());
+    }
     let ordinary_l = ordinary_matrix("l", l, true)?;
     let ordinary_z = ordinary_matrix("z", z.as_ref(), false)?;
     if z.is_empty() {
@@ -805,7 +731,7 @@ pub fn trmm_lower_left_in_place<'exec>(
 /// non-finite, [`Error::NumericalInstability`] on overflow or nonzero underflow, or
 /// [`Error::AllocationFailed`] on workspace failure, leaving `out` untouched on error.
 pub fn trmm_lower_t_right_into<'exec>(
-    out: MatMut<'_, f64>,
+    mut out: MatMut<'_, f64>,
     z: MatRef<'_, f64>,
     l: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
@@ -821,6 +747,17 @@ pub fn trmm_lower_t_right_into<'exec>(
     check_dim("trmm_lower_t_right out.ncols vs l.ncols", n, out.ncols())?;
     check_factor_size(z)?;
     check_factor_size(l)?;
+    if !out.is_empty()
+        && n <= TRMM_NB
+        && try_trmm_lower_left_small_checked(
+            &mut out.reborrow_mut().transpose_mut(),
+            l,
+            z.transpose(),
+        )
+    {
+        let _ = (par, ws);
+        return Ok(());
+    }
     let ordinary_z = ordinary_matrix("z", z, false)?;
     let ordinary_l = ordinary_matrix("l", l, true)?;
     if out.is_empty() {
@@ -868,7 +805,7 @@ pub fn trmm_lower_t_right_into<'exec>(
 /// [`Error::AllocationFailed`] on workspace failure, leaving `z` untouched on error.
 pub fn trmm_lower_t_right_in_place<'exec>(
     l: MatRef<'_, f64>,
-    z: MatMut<'_, f64>,
+    mut z: MatMut<'_, f64>,
     par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
@@ -876,6 +813,13 @@ pub fn trmm_lower_t_right_in_place<'exec>(
     check_dim("trmm_lower_t_right z.ncols vs l.nrows", n, z.ncols())?;
     check_factor_size(l)?;
     check_factor_size(z.as_ref())?;
+    if !z.is_empty()
+        && n <= TRMM_NB
+        && try_trmm_lower_left_small_in_place_checked(l, &mut z.reborrow_mut().transpose_mut())
+    {
+        let _ = (par, ws);
+        return Ok(());
+    }
     let ordinary_l = ordinary_matrix("l", l, true)?;
     let ordinary_z = ordinary_matrix("z", z.as_ref(), false)?;
     if z.is_empty() {
@@ -922,7 +866,7 @@ pub fn trmm_lower_t_right_in_place<'exec>(
 /// [`Error::NumericalInstability`] on overflow or nonzero underflow, or [`Error::AllocationFailed`]
 /// on workspace failure, leaving `out` untouched on error.
 pub fn trmm_lower_lower_into<'exec>(
-    out: MatMut<'_, f64>,
+    mut out: MatMut<'_, f64>,
     l1: MatRef<'_, f64>,
     l2: MatRef<'_, f64>,
     par: impl Into<Execution<'exec>>,
@@ -941,8 +885,13 @@ pub fn trmm_lower_lower_into<'exec>(
     )?;
     check_factor_size(l1)?;
     check_factor_size(l2)?;
+    let same = same_view(l1, l2);
+    if n > 0 && n <= TRMM_NB && try_trmm_lower_lower_small_checked(&mut out, l1, l2, same) {
+        let _ = (par, ws);
+        return Ok(());
+    }
     let ordinary_l1 = ordinary_matrix("l1", l1, true)?;
-    let ordinary_l2 = if same_view(l1, l2) {
+    let ordinary_l2 = if same {
         ordinary_l1
     } else {
         ordinary_matrix("l2", l2, true)?
@@ -975,7 +924,7 @@ pub fn trmm_lower_lower_into<'exec>(
 /// on workspace failure, leaving `l2` untouched on error.
 pub fn trmm_lower_lower_in_place<'exec>(
     l1: MatRef<'_, f64>,
-    l2: MatMut<'_, f64>,
+    mut l2: MatMut<'_, f64>,
     par: impl Into<Execution<'exec>>,
     ws: &mut Workspace,
 ) -> Result<()> {
@@ -987,6 +936,10 @@ pub fn trmm_lower_lower_in_place<'exec>(
     )?;
     check_factor_size(l1)?;
     check_factor_size(l2.as_ref())?;
+    if n > 0 && n <= TRMM_NB && try_trmm_lower_lower_small_in_place_checked(l1, &mut l2) {
+        let _ = (par, ws);
+        return Ok(());
+    }
     let ordinary_l1 = ordinary_matrix("l1", l1, true)?;
     let ordinary_l2 = ordinary_matrix("l2", l2.as_ref(), true)?;
     if n == 0 {

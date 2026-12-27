@@ -751,6 +751,59 @@ fn dispatch_rem_rows_sub<const W: usize>(
     }
 }
 
+/// Single-pass `4 x W` (`W in 1..=6`, `<= 9` YMMs, `0` spills) remainder-row kernel for
+/// `m % 8 == 4` (`m = 4, 12, 20, 28, ...`), reading `A` once across all `W` columns.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn direct_4x_w_avx2<const W: usize>(
+    c: &mut MatMut<'_, f64>,
+    (ir, j_base): (usize, usize),
+    a_data: &[f64],
+    lda: usize,
+    b: MatRef<'_, f64>,
+    (alpha, beta): (f64, f64),
+) -> bool {
+    let (k, rs) = (b.nrows(), b.row_stride());
+    let bs: [&[f64]; 6] = core::array::from_fn(|d| rhs_col(b, j_base + if d < W { d } else { 0 }));
+    let mut q = [_mm256_setzero_pd(); 6];
+    let mut p = 0_usize;
+    while p < k {
+        let a4 = loadu_pd4(&a_data[p * lda + ir..p * lda + ir + 4].as_chunks::<4>().0[0]);
+        let t = p * rs;
+        for col in 0..W {
+            q[col] = _mm256_fmadd_pd(a4, _mm256_set1_pd(bs[col][t]), q[col]);
+        }
+        p += 1;
+    }
+    let (av, bv, direct) = (
+        _mm256_set1_pd(alpha),
+        _mm256_set1_pd(beta),
+        alpha == 1.0 && beta == 0.0,
+    );
+    let write4 = |col_s: &mut [f64], v: __m256d| {
+        if direct {
+            storeu_pd4(&mut col_s[..4].as_chunks_mut::<4>().0[0], v);
+        } else {
+            commit_col4_avx2(col_s, v, av, bv, beta);
+        }
+    };
+    if W == 6
+        && let Some(cols6) = c.col_slices_6_mut(ir, j_base, 4)
+    {
+        for (col_s, &v) in cols6.into_iter().zip(&q) {
+            write4(col_s, v);
+        }
+        return true;
+    }
+    for (dj, &v) in q.iter().enumerate().take(W) {
+        let Some(col_s) = c.col_slice_mut(ir, j_base + dj, 4) else {
+            return false;
+        };
+        write4(col_s, v);
+    }
+    true
+}
+
 /// Zero-pack direct `m x W` (`W in 1..=6`) column-major strip (`8xW` + fused `(4+2+1)xW`),
 /// loading strictly active lanes with `0` stack zeroing and `0` packing copies!
 #[inline(never)]
@@ -807,8 +860,7 @@ fn direct_col_strip_w_avx2<const W: usize>(
                 c05,
                 c15
             );
-            let p1 = p + 1;
-            let (off1, t1) = (p1 * lda + ir, p1 * rs);
+            let (off1, t1) = ((p + 1) * lda + ir, (p + 1) * rs);
             step_8x_w!(
                 W,
                 a_data[off1..off1 + 8],
@@ -895,6 +947,9 @@ fn direct_col_strip_w_avx2<const W: usize>(
     let rem_rows = m - ir;
     if rem_rows == 0 {
         return true;
+    }
+    if rem_rows == 4 {
+        return direct_4x_w_avx2::<W>(c, (ir, j_base), a_data, lda, b, ab);
     }
     match W {
         6 => {
@@ -1122,69 +1177,6 @@ fn is_ordinary_small_mat(a: MatRef<'_, f64>) -> bool {
     true
 }
 
-#[inline(never)]
-#[target_feature(enable = "avx2,fma")]
-fn overwrite_12x_strip_w<const W: usize>(
-    out: &mut [[f64; 12]],
-    a: &[[f64; 12]],
-    b: &[f64],
-    k: usize,
-) {
-    let b0 = &b[..k];
-    let b1 = if W >= 2 { &b[k..2 * k] } else { b0 };
-    let b2 = if W >= 3 { &b[2 * k..3 * k] } else { b0 };
-    let b3 = if W == 4 { &b[3 * k..4 * k] } else { b0 };
-    let z = _mm256_setzero_pd();
-    let (mut r00, mut r10, mut r20, mut r01, mut r11, mut r21) = (z, z, z, z, z, z);
-    let (mut r02, mut r12, mut r22, mut r03, mut r13, mut r23) = (z, z, z, z, z, z);
-    for ((((a_col, &x0), &x1), &x2), &x3) in a[..k].iter().zip(b0).zip(b1).zip(b2).zip(b3) {
-        let (ac, _) = a_col.as_chunks::<4>();
-        let (a0, a1, a2) = (loadu_pd4(&ac[0]), loadu_pd4(&ac[1]), loadu_pd4(&ac[2]));
-        let v0 = _mm256_set1_pd(x0);
-        (r00, r10, r20) = (
-            _mm256_fmadd_pd(a0, v0, r00),
-            _mm256_fmadd_pd(a1, v0, r10),
-            _mm256_fmadd_pd(a2, v0, r20),
-        );
-        if W >= 2 {
-            let v1 = _mm256_set1_pd(x1);
-            (r01, r11, r21) = (
-                _mm256_fmadd_pd(a0, v1, r01),
-                _mm256_fmadd_pd(a1, v1, r11),
-                _mm256_fmadd_pd(a2, v1, r21),
-            );
-        }
-        if W >= 3 {
-            let v2 = _mm256_set1_pd(x2);
-            (r02, r12, r22) = (
-                _mm256_fmadd_pd(a0, v2, r02),
-                _mm256_fmadd_pd(a1, v2, r12),
-                _mm256_fmadd_pd(a2, v2, r22),
-            );
-        }
-        if W == 4 {
-            let v3 = _mm256_set1_pd(x3);
-            (r03, r13, r23) = (
-                _mm256_fmadd_pd(a0, v3, r03),
-                _mm256_fmadd_pd(a1, v3, r13),
-                _mm256_fmadd_pd(a2, v3, r23),
-            );
-        }
-    }
-    let cols = [
-        (r00, r10, r20),
-        (r01, r11, r21),
-        (r02, r12, r22),
-        (r03, r13, r23),
-    ];
-    for (dst, &(t0, t1, t2)) in out.iter_mut().take(W).zip(&cols) {
-        let (ch, _) = dst.as_chunks_mut::<4>();
-        storeu_pd4(&mut ch[0], t0);
-        storeu_pd4(&mut ch[1], t1);
-        storeu_pd4(&mut ch[2], t2);
-    }
-}
-
 #[target_feature(enable = "avx2,fma")]
 fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> bool {
     if m == 8 && n == 8 && k == 8 {
@@ -1222,22 +1214,6 @@ fn checked_product(c: &mut [f64], a: &[f64], b: &[f64], m: usize, n: usize, k: u
     }
     if !ordinary_strips([a, b]) {
         return false;
-    }
-    if m == 12 {
-        let left = &a.as_chunks::<12>().0[..k];
-        let out = &mut c.as_chunks_mut::<12>().0[..n];
-        let mut jr = 0_usize;
-        while jr + 4 <= n {
-            overwrite_12x_strip_w::<4>(&mut out[jr..jr + 4], left, &b[jr * k..], k);
-            jr += 4;
-        }
-        match n - jr {
-            3 => overwrite_12x_strip_w::<3>(&mut out[jr..], left, &b[jr * k..], k),
-            2 => overwrite_12x_strip_w::<2>(&mut out[jr..], left, &b[jr * k..], k),
-            1 => overwrite_12x_strip_w::<1>(&mut out[jr..], left, &b[jr * k..], k),
-            _ => {}
-        }
-        return true;
     }
     if m == 4 {
         overwrite_four(c, a, Some(b));
@@ -1387,7 +1363,6 @@ pub(crate) fn try_overwrite(
         };
         if !panels
             && ((rows == 4 && cols.is_multiple_of(4))
-                || rows == 12
                 || (rows.is_multiple_of(MR) && rows <= 4 * MR))
             && let (Some(dst), Some(left), Some(right)) = (dst, left, right)
         {
@@ -1561,12 +1536,21 @@ mod tests {
             &[(5, 7, 6), (12, 12, 12), (15, 13, 11)]
         } else {
             &[
+                (4, 4, 4),
                 (5, 7, 6),
                 (7, 9, 11),
+                (8, 8, 8),
                 (12, 12, 12),
                 (12, 15, 17),
+                (15, 15, 15),
+                (16, 16, 16),
                 (17, 19, 13),
+                (19, 19, 19),
+                (20, 20, 20),
+                (21, 21, 21),
                 (23, 21, 29),
+                (24, 24, 24),
+                (28, 28, 28),
                 (31, 31, 31),
                 (32, 31, 17),
                 (33, 33, 33),
