@@ -14,11 +14,16 @@ use linearspan_core::{WorkspaceFrame, auto_gemm_par, execute_chunks, in_outer_ra
 
 #[cfg(any(feature = "rayon", target_arch = "x86_64"))]
 use super::packing::MR;
+#[cfg(target_arch = "x86_64")]
+use super::packing::{
+    DIRECT_SMALL_DIM_MAX, DIRECT_SMALL_K_MAX, MICRO_KC, is_small_gemm, is_small_symmetric,
+    packed_panel_elems, round_up_mr, round_up_tile,
+};
 use super::packing::{KC, NR, blis_single_slab_scratch_elems, cache_blocking};
 #[cfg(feature = "rayon")]
 use super::packing::{MC_MIN, NC_MAX, pack_a_micro, packed_a_elems, packed_b_elems, round_up_nr};
 #[cfg(target_arch = "x86_64")]
-use super::packing::{MICRO_KC, round_up_mr};
+use super::stream::{is_ordinary_c_mode, is_ordinary_mat_fast};
 
 /// Full rectangular BLIS evaluation (`0 <= global_i < m`, `0 <= global_j < n`).
 pub(super) const TRI_NONE: u8 = 0;
@@ -638,6 +643,516 @@ fn mirror_columns(flat: &mut [f64], n: usize, par: Par, workers: usize) {
             }
         }
     });
+}
+
+/// Parallel lower-to-upper mirroring for contiguous column-major square matrices within `NC_MAX`,
+/// falling back cleanly to [`mirror_lower_to_upper`] for smaller, larger, or non-contiguous views.
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+pub(super) fn mirror_columns_par(m: &mut MatMut<'_, f64>, par: Par, workers: usize) {
+    let n = m.nrows();
+    if workers > 1
+        && (128..=NC_MAX).contains(&n)
+        && let Some(flat) = m.try_as_col_major_slice_mut()
+    {
+        mirror_columns(flat, n, par, workers);
+        return;
+    }
+    mirror_lower_to_upper(m);
+}
+
+/// Phase-shift padding (`2 KiB = 32` L1d sets) between `pack_a` and `pack_b` on `x86_64` AVX-512
+/// so `pack_b` lands at L1d set `32` instead of aliasing page-aligned `A`/`B`/`C`/`pack_a`.
+#[cfg(target_arch = "x86_64")]
+pub(super) const L1D_PHASE_PAD_F64: usize = if cfg!(miri) { 0 } else { 256 };
+
+/// Per-worker L1d set-skew padding (`512 B = 8` L1d sets) between adjacent worker scratch buffers.
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+const WORKER_B_SKEW_F64: usize = if cfg!(miri) { 0 } else { 64 };
+
+/// Maximum stack-allocated dynamic column/row tasks for shared-panel `16 x 8` parallel BLIS.
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+const MAX_COL_TASKS_512: usize = 64;
+
+/// Borrow `8` consecutive unit-stride columns starting at `(i_base, j_base)` with length `len`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn with_col_slices_8_mut<R>(
+    c: &mut MatMut<'_, f64>,
+    i_base: usize,
+    j_base: usize,
+    len: usize,
+    f: impl FnOnce([&mut [f64]; 8]) -> R,
+) -> Option<R> {
+    if !c.is_col_major() || j_base.checked_add(8).is_none_or(|end| end > c.ncols()) {
+        return None;
+    }
+    let (_, rest) = c.reborrow_mut().split_at_col_mut(j_base).ok()?;
+    let (mut left4, mut right4) = rest.split_at_col_mut(4).ok()?;
+    let [c0, c1, c2, c3] = left4.col_slices_4_mut(i_base, 0, len)?;
+    let [c4, c5, c6, c7] = right4.col_slices_4_mut(i_base, 0, len)?;
+    Some(f([c0, c1, c2, c3, c4, c5, c6, c7]))
+}
+
+/// Active local row range `(r0, r1)` within an `mr_tile`-row tile at global top-left `(gi0, gj)`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn active_col_rows<const MODE: u8>(
+    gi0: usize,
+    gj: usize,
+    mr_tile: usize,
+) -> (usize, usize) {
+    match MODE {
+        TRI_LOWER => (gj.saturating_sub(gi0), mr_tile),
+        TRI_UPPER => {
+            if gj < gi0 {
+                (1, 0)
+            } else {
+                (0, (gj - gi0 + 1).min(mr_tile))
+            }
+        }
+        _ => (0, mr_tile),
+    }
+}
+
+/// Portable first-principles BLAS-3 512-bit roofline packing-amortization predicate (layout-symmetric).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[must_use]
+pub(super) fn use_avx512_blas3_for(
+    m: usize,
+    n: usize,
+    k: usize,
+    symmetric: bool,
+    heavy_license: bool,
+) -> bool {
+    const MIN_LIGHT: u128 = 16_384;
+    const MIN_HEAVY: u128 = 262_144;
+    if k < 32 {
+        return false;
+    }
+    let floor = if heavy_license { MIN_HEAVY } else { MIN_LIGHT };
+    if symmetric {
+        if is_small_symmetric(n, k)
+            || (n <= DIRECT_SMALL_DIM_MAX && k <= DIRECT_SMALL_K_MAX)
+            || n < 64
+        {
+            return false;
+        }
+        let (nu, ku) = (n as u128, k as u128);
+        let work_fmas = (nu.saturating_mul(nu.saturating_add(1)) / 2).saturating_mul(ku);
+        return work_fmas >= floor
+            && 5_u128.saturating_mul(nu + 1).saturating_mul(ku)
+                > 112_u128
+                    .saturating_mul(ku)
+                    .saturating_add(192_u128.saturating_mul(nu));
+    }
+    if is_small_gemm(m, n, k)
+        || (m <= DIRECT_SMALL_DIM_MAX && n <= DIRECT_SMALL_DIM_MAX && k <= DIRECT_SMALL_K_MAX)
+        || m < 16
+        || n < 16
+    {
+        return false;
+    }
+    let (mu, nu, ku) = (m as u128, n as u128, k as u128);
+    let mn = mu.saturating_mul(nu);
+    let work_fmas = mn.saturating_mul(ku);
+    if work_fmas < floor {
+        return false;
+    }
+    let pad_mn = (round_up_tile::<16>(m) as u128)
+        .saturating_mul(nu)
+        .max((round_up_tile::<16>(n) as u128).saturating_mul(mu));
+    12_u128.saturating_mul(work_fmas)
+        > 7_u128
+            .saturating_mul(pad_mn)
+            .saturating_mul(ku)
+            .saturating_add(168_u128.saturating_mul(mu + nu).saturating_mul(ku))
+            .saturating_add(192_u128.saturating_mul(mn))
+}
+
+/// Effective `(max_mc, max_nc)` panel caps for `16 x 8` AVX-512 fitting inside `scratch_len`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn effective_panel_caps_512(
+    (mc_cap, nc_cap): (usize, usize),
+    m: usize,
+    n: usize,
+    max_kc: usize,
+    scratch_len: usize,
+) -> (usize, usize) {
+    let max_mc = m.min(mc_cap);
+    let pa_cap = packed_panel_elems::<16>(max_mc, max_kc).next_multiple_of(8);
+    let b_rem = scratch_len.saturating_sub(pa_cap + L1D_PHASE_PAD_F64);
+    let b_cap = ((b_rem / max_kc.max(1)) / 8 * 8).max(8);
+    (max_mc, n.min(nc_cap.min(b_cap)))
+}
+
+/// Interior full `16 x 8` rectangle subrange `(rect0, rect1)` within `ir0..ir1` for `MODE`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn tri_rect_bounds_16x8<const MODE: u8>(
+    gi_ic: usize,
+    gj_jr: usize,
+    ir0: usize,
+    ir1: usize,
+) -> (usize, usize) {
+    let (r0, r1) = match MODE {
+        TRI_LOWER => (
+            round_up_tile::<16>((gj_jr + 7).saturating_sub(gi_ic)).max(ir0),
+            (ir1 / 16) * 16,
+        ),
+        TRI_UPPER => (ir0, ((gj_jr + 1).saturating_sub(gi_ic).min(ir1) / 16) * 16),
+        _ => (ir0, (ir1 / 16) * 16),
+    };
+    if r0 < r1 { (r0, r1) } else { (ir0, ir0) }
+}
+
+/// Layout-symmetric sequential `f64` scratch size for `16 x 8` AVX-512 BLIS with `L1D_PHASE_PAD_F64`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[must_use]
+pub(super) fn seq_scratch_elems_512(
+    mc_cap: usize,
+    nc_cap: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> usize {
+    if m == 0 || n == 0 || k == 0 {
+        return 0;
+    }
+    let max_kc = k.min(KC);
+    let one = |rows: usize, cols: usize| {
+        let pa = packed_panel_elems::<16>(rows.min(mc_cap), max_kc).next_multiple_of(8);
+        let pb = packed_panel_elems::<8>(cols.min(nc_cap), max_kc).next_multiple_of(8);
+        (pa + L1D_PHASE_PAD_F64 + pb).next_multiple_of(8)
+    };
+    one(m, n).max(one(n, m))
+}
+
+/// Exact monotone, layout-symmetric `f64` scratch upper bound for `16 x 8` AVX-512 BLIS.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[must_use]
+pub(super) fn avx512_scratch_elems_for(
+    m: usize,
+    n: usize,
+    k: usize,
+    par: Par,
+    symmetric: bool,
+    (mc_cap, nc_cap): (usize, usize),
+) -> usize {
+    if (symmetric && is_small_symmetric(n, k)) || (!symmetric && is_small_gemm(m, n, k)) {
+        return 0;
+    }
+    #[cfg(feature = "rayon")]
+    {
+        let workers = if symmetric {
+            resolve_lower_slabs(n, k, par, n)
+        } else {
+            resolve_blis_par_slabs(m, n, k, false, par, m.max(n))
+        };
+        par_shared_avx512_elems(m, n, k, mc_cap, nc_cap, workers)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let _ = par;
+        seq_scratch_elems_512(mc_cap, nc_cap, m, n, k)
+    }
+}
+
+/// Verify all unpacked submatrices of `a`, `b`, and active `c` (when `beta != 0`) are ordinary
+/// before the very first write in fused checked AVX-512 BLIS.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn check_unpacked_ordinary_512<const MODE: u8>(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    c: MatRef<'_, f64>,
+    beta: f64,
+    (max_mc, max_nc, max_kc): (usize, usize, usize),
+) -> bool {
+    let (m, n, k) = (c.nrows(), c.ncols(), a.ncols());
+    let sub_ok = |mat: MatRef<'_, f64>, r0, c0, mr, nc| matches!(mat.submatrix(r0, c0, mr, nc), Ok(s) if is_ordinary_mat_fast(s));
+    (max_nc >= n || sub_ok(b, 0, max_nc, max_kc, n - max_nc))
+        && (max_kc >= k || sub_ok(b, max_kc, 0, k - max_kc, n))
+        && (max_mc >= m || sub_ok(a, max_mc, 0, m - max_mc, max_kc))
+        && (max_kc >= k || sub_ok(a, 0, max_kc, m, k - max_kc))
+        && (beta == 0.0 || is_ordinary_c_mode::<MODE>(c))
+}
+
+/// Resolve `(split_cols, workers)` for `16 x 8` AVX-512 parallel BLIS dispatch.
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+#[inline]
+pub(super) fn resolve_avx512_workers(
+    c: &MatMut<'_, f64>,
+    orig_m: usize,
+    orig_n: usize,
+    k: usize,
+    symmetric: bool,
+    par: Par,
+) -> (bool, usize) {
+    let split_cols = c.is_col_major();
+    let split_dim = if split_cols {
+        c.ncols()
+    } else if c.is_row_major() {
+        c.nrows()
+    } else {
+        0
+    };
+    let workers = if symmetric {
+        resolve_lower_slabs(orig_n, k, par, split_dim)
+    } else {
+        resolve_blis_par_slabs(orig_m, orig_n, k, false, par, split_dim)
+    };
+    (split_cols, workers)
+}
+
+/// Runtime `(task_nc, b_worker_cols, a_shared_rows, shared_a_elems, worker_b_stride, total)` for
+/// shared-`pack_a` + dynamic column-task `16 x 8` parallel BLIS.
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+#[inline]
+pub(super) fn par_shared_col_layout_512(
+    m: usize,
+    n: usize,
+    k: usize,
+    mc_cap: usize,
+    nc_cap: usize,
+    workers: usize,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let max_kc = k.min(KC);
+    let target_tasks = (4 * workers)
+        .min(MAX_COL_TASKS_512)
+        .min(n.div_ceil(8))
+        .max(1);
+    let task_nc = round_up_tile::<8>(n.div_ceil(target_tasks));
+    let b_worker_cols = task_nc.min(nc_cap);
+    let a_shared_cap = if cfg!(miri) {
+        MC_MIN
+    } else {
+        2 * workers * mc_cap
+    };
+    let a_shared_rows = round_up_tile::<16>(m).min(a_shared_cap);
+    let shared_a_elems = (a_shared_rows * max_kc).next_multiple_of(8);
+    let worker_b_stride =
+        packed_panel_elems::<8>(b_worker_cols, max_kc).next_multiple_of(8) + WORKER_B_SKEW_F64;
+    let total =
+        (shared_a_elems + L1D_PHASE_PAD_F64 + workers * worker_b_stride).next_multiple_of(8);
+    (
+        task_nc,
+        b_worker_cols,
+        a_shared_rows,
+        shared_a_elems,
+        worker_b_stride,
+        total,
+    )
+}
+
+/// Runtime `(task_mc, a_worker_rows, b_shared_cols, shared_b_elems, worker_a_stride, total)` for
+/// shared-`pack_b` + dynamic row-task `16 x 8` parallel BLIS (un-transposed row-major outputs).
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+#[inline]
+pub(super) fn par_shared_row_layout_512(
+    m: usize,
+    n: usize,
+    k: usize,
+    mc_cap: usize,
+    nc_cap: usize,
+    workers: usize,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let max_kc = k.min(KC);
+    let target_tasks = (4 * workers)
+        .min(MAX_COL_TASKS_512)
+        .min(m.div_ceil(16))
+        .max(1);
+    let task_mc = round_up_tile::<16>(m.div_ceil(target_tasks));
+    let a_worker_rows = task_mc.min(mc_cap);
+    let b_shared_cap = if cfg!(miri) {
+        MC_MIN
+    } else {
+        2 * workers * mc_cap
+    };
+    let b_shared_cols = round_up_tile::<8>(n).min(b_shared_cap).max(8);
+    let shared_b_elems = (b_shared_cols * max_kc).next_multiple_of(8);
+    let worker_a_stride =
+        packed_panel_elems::<16>(a_worker_rows, max_kc).next_multiple_of(8) + WORKER_B_SKEW_F64;
+    let total =
+        (shared_b_elems + L1D_PHASE_PAD_F64 + workers * worker_a_stride).next_multiple_of(8);
+    let _ = nc_cap;
+    (
+        task_mc,
+        a_worker_rows,
+        b_shared_cols,
+        shared_b_elems,
+        worker_a_stride,
+        total,
+    )
+}
+
+/// Monotone, layout-symmetric `f64` scratch upper bound covering sequential and shared-panel
+/// parallel `16 x 8` AVX-512 BLIS across all `(m, n, k, workers)`.
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+#[inline]
+#[must_use]
+pub(super) fn par_shared_avx512_elems(
+    m: usize,
+    n: usize,
+    k: usize,
+    mc_cap: usize,
+    nc_cap: usize,
+    workers: usize,
+) -> usize {
+    let seq = seq_scratch_elems_512(mc_cap, nc_cap, m, n, k);
+    if workers <= 1 || m == 0 || n == 0 || k == 0 {
+        return seq;
+    }
+    let max_kc = k.min(KC);
+    let shared_cap = if cfg!(miri) {
+        MC_MIN
+    } else {
+        2 * workers * mc_cap
+    };
+    let col_budget = |rows: usize, cols: usize| {
+        let a_rows = round_up_tile::<16>(rows).min(shared_cap);
+        let shared_a = (a_rows * max_kc).next_multiple_of(8);
+        let b_cols = round_up_tile::<8>(cols.div_ceil(4))
+            .saturating_add(8 * workers)
+            .max(workers.saturating_mul(round_up_tile::<8>(cols.div_ceil(MAX_COL_TASKS_512))))
+            .min(workers.saturating_mul(nc_cap));
+        (shared_a + L1D_PHASE_PAD_F64 + b_cols * max_kc + workers * WORKER_B_SKEW_F64)
+            .next_multiple_of(8)
+    };
+    let row_budget = {
+        let b_cols = round_up_tile::<8>(n).min(shared_cap).max(8);
+        let shared_b = (b_cols * max_kc).next_multiple_of(8);
+        let a_rows = round_up_tile::<16>(m.div_ceil(4))
+            .saturating_add(16 * workers)
+            .max(workers.saturating_mul(round_up_tile::<16>(m.div_ceil(MAX_COL_TASKS_512))))
+            .min(workers.saturating_mul(mc_cap));
+        (shared_b + L1D_PHASE_PAD_F64 + a_rows * max_kc + workers * WORKER_B_SKEW_F64)
+            .next_multiple_of(8)
+    };
+    seq.max(col_budget(m, n))
+        .max(col_budget(n, m))
+        .max(row_budget)
+}
+
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+type SharedTaskSlot<'a> = Mutex<Option<(usize, MatMut<'a, f64>)>>;
+
+/// Pure-safe 2-phase shared-panel parallel `16 x 8` BLIS executor (`SPLIT_COLS = true`: shared
+/// `pack_a` + dynamic column tasks; `SPLIT_COLS = false`: shared `pack_b` + dynamic row tasks).
+///
+/// Reuses any active [`Par::with_batch`] scope without collapsing to sequential execution and
+/// preserves exact `0`-ULP `1T == NT` parity across `p0 = 0, KC, 2*KC, ...`.
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Pure-safe shared-panel BLIS orchestrator keeps dimensions and phase callbacks explicit."
+)]
+pub(super) fn run_shared_par_16x8<const MODE: u8, const SPLIT_COLS: bool>(
+    out: MatMut<'_, f64>,
+    k: usize,
+    (mc_cap, nc_cap): (usize, usize),
+    par: Par,
+    workers: usize,
+    scratch: &mut [f64],
+    pack_shared: impl Fn(usize, usize, usize, usize, &mut [f64]) + Send + Sync,
+    compute_task: impl Fn(
+        (usize, usize, bool),
+        (usize, usize),
+        (usize, &mut MatMut<'_, f64>),
+        &[f64],
+        &mut [f64],
+    ) + Send
+    + Sync,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (m, n) = (out.nrows(), out.ncols());
+    let (task_step, _, shared_span, shared_elems, worker_stride, _) = if SPLIT_COLS {
+        par_shared_col_layout_512(m, n, k, mc_cap, nc_cap, workers)
+    } else {
+        par_shared_row_layout_512(m, n, k, mc_cap, nc_cap, workers)
+    };
+    let (shared_panel, rest) = scratch.split_at_mut(shared_elems);
+    let workers_all = &mut rest[L1D_PHASE_PAD_F64..L1D_PHASE_PAD_F64 + workers * worker_stride];
+
+    let outer_dim = if SPLIT_COLS { n } else { m };
+    let shared_dim = if SPLIT_COLS { m } else { n };
+    let actual_tasks = outer_dim.div_ceil(task_step).min(MAX_COL_TASKS_512);
+    let mut tasks: [SharedTaskSlot<'_>; MAX_COL_TASKS_512] =
+        [const { Mutex::new(None) }; MAX_COL_TASKS_512];
+    let (mut mat_rem, mut offset) = (out, 0_usize);
+    for (idx, slot) in tasks.iter_mut().enumerate().take(actual_tasks) {
+        let len = if idx + 1 == actual_tasks {
+            outer_dim - offset
+        } else {
+            task_step.min(outer_dim - offset)
+        };
+        let (part, next) = if SPLIT_COLS {
+            mat_rem.split_at_col_mut(len)?
+        } else {
+            mat_rem.split_at_row_mut(len)?
+        };
+        mat_rem = next;
+        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((offset, part));
+        offset += len;
+    }
+
+    par.with_batch(|batch| {
+        batch.run(|_| {
+            let strip_unit = if SPLIT_COLS { 16 } else { 8 };
+            for p0 in (0..k).step_by(KC) {
+                let (kc, first_k) = ((k - p0).min(KC), p0 == 0);
+                let s_step = strip_unit * kc;
+                for blk in (0..shared_dim).step_by(shared_span) {
+                    let span = (shared_dim - blk).min(shared_span);
+                    let num_strips = span.div_ceil(strip_unit);
+                    let active_shared = &mut shared_panel[..num_strips * s_step];
+                    distribute_strips(active_shared, s_step, par, workers, |dst, strip| {
+                        let s0 = blk + strip * strip_unit;
+                        let s_len = (blk + span - s0).min(strip_unit);
+                        pack_shared(p0, kc, s0, s_len, dst);
+                    });
+
+                    let next = AtomicUsize::new(0);
+                    let shared_ro: &[f64] = active_shared;
+                    let w_pool = Mutex::new(workers_all.chunks_exact_mut(worker_stride));
+                    execute_chunks(par, workers, 1, |_, _| {
+                        let Some(local_buf) =
+                            w_pool.lock().unwrap_or_else(|e| e.into_inner()).next()
+                        else {
+                            return;
+                        };
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= actual_tasks {
+                                break;
+                            }
+                            let reverse = if SPLIT_COLS {
+                                MODE == TRI_UPPER
+                            } else {
+                                MODE == TRI_LOWER
+                            };
+                            let t_idx = if reverse { actual_tasks - 1 - idx } else { idx };
+                            let mut guard = tasks[t_idx].lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some((t_off, ref mut c_task)) = *guard {
+                                compute_task(
+                                    (p0, kc, first_k),
+                                    (blk, span),
+                                    (t_off, c_task),
+                                    shared_ro,
+                                    local_buf,
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    });
+    Ok(())
 }
 
 /// Shared parallel/sequential driver running a packed BLIS lower-triangle kernel across slabs

@@ -15,15 +15,17 @@
 
 use core::any::TypeId;
 use std::arch::x86_64::{
-    __m128, __m128i, __m256d, __m256i, _mm_add_sd, _mm_cvtsd_f64, _mm_loadu_ps, _mm_loadu_si128,
-    _mm_storeu_si128, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32,
-    _mm_unpacklo_epi64, _mm256_add_epi32, _mm256_add_epi64, _mm256_add_pd, _mm256_and_si256,
-    _mm256_blendv_epi8, _mm256_castpd_si256, _mm256_castpd256_pd128, _mm256_castsi256_ps,
-    _mm256_cmpeq_epi32, _mm256_cmpeq_epi64, _mm256_cmpgt_epi64, _mm256_cvtps_pd,
-    _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_hadd_pd, _mm256_max_epu32, _mm256_min_epu32,
-    _mm256_movemask_ps, _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_set1_pd, _mm256_setr_epi64x, _mm256_setzero_pd, _mm256_setzero_si256,
-    _mm256_storeu_si256, _mm256_sub_pd,
+    __m128, __m128i, __m256d, __m256i, _mm_add_epi32, _mm_add_sd, _mm_castsi128_ps,
+    _mm_cmpeq_epi32, _mm_cvtsd_f64, _mm_loadu_ps, _mm_loadu_si128, _mm_max_epu32, _mm_min_epu32,
+    _mm_movemask_ps, _mm_set1_epi32, _mm_setzero_si128, _mm_storeu_si128, _mm_unpackhi_epi32,
+    _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi32, _mm256_add_epi64,
+    _mm256_add_pd, _mm256_and_pd, _mm256_and_si256, _mm256_blendv_epi8, _mm256_castpd_si256,
+    _mm256_castpd256_pd128, _mm256_castsi256_pd, _mm256_castsi256_ps, _mm256_cmpeq_epi32,
+    _mm256_cmpeq_epi64, _mm256_cmpgt_epi64, _mm256_cvtps_pd, _mm256_extractf128_pd,
+    _mm256_fmadd_pd, _mm256_hadd_pd, _mm256_max_epu32, _mm256_min_epu32, _mm256_movemask_ps,
+    _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd,
+    _mm256_setr_epi64x, _mm256_setzero_pd, _mm256_setzero_si256, _mm256_storeu_si256,
+    _mm256_sub_pd,
 };
 
 use linearspan_core::{Error, Float, MatMut, Result};
@@ -404,50 +406,39 @@ pub(crate) fn try_checked_binary_in_place_avx2<const SUB: bool>(
     Some(unsafe { checked_binary_in_place_avx2_impl::<SUB>(dst, rhs) })
 }
 
-/// Pure IEEE-754 (`0`-ULP, zero FMA contraction) dispatched slice addition `dst = a + b`.
 #[inline]
-pub(crate) fn add_slices_dispatch(dst: &mut [f64], a: &[f64], b: &[f64]) {
+fn binary_slices_dispatch<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) {
     let n = dst.len().min(a.len()).min(b.len());
     if n >= VEC_AVX2_MIN && has_avx2_fma() {
         // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
-        unsafe { binary_slices_avx2_impl::<false>(&mut dst[..n], &a[..n], &b[..n]) };
+        unsafe { binary_slices_avx2_impl::<SUB>(&mut dst[..n], &a[..n], &b[..n]) };
         return;
     }
-    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
-    let (ca, ra) = a[..n].as_chunks::<4>();
-    let (cb, rb) = b[..n].as_chunks::<4>();
+    let ((cd, rd), (ca, ra), (cb, rb)) = (
+        dst[..n].as_chunks_mut::<4>(),
+        a[..n].as_chunks::<4>(),
+        b[..n].as_chunks::<4>(),
+    );
     for ((d, x), y) in cd.iter_mut().zip(ca).zip(cb) {
-        d[0] = x[0] + y[0];
-        d[1] = x[1] + y[1];
-        d[2] = x[2] + y[2];
-        d[3] = x[3] + y[3];
+        for k in 0..4 {
+            d[k] = if SUB { x[k] - y[k] } else { x[k] + y[k] };
+        }
     }
     for ((d, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
-        *d = x + y;
+        *d = if SUB { x - y } else { x + y };
     }
+}
+
+/// Pure IEEE-754 (`0`-ULP, zero FMA contraction) dispatched slice addition `dst = a + b`.
+#[inline]
+pub(crate) fn add_slices_dispatch(dst: &mut [f64], a: &[f64], b: &[f64]) {
+    binary_slices_dispatch::<false>(dst, a, b);
 }
 
 /// Pure IEEE-754 (`0`-ULP, zero FMA contraction) dispatched slice subtraction `dst = a - b`.
 #[inline]
 pub(crate) fn sub_slices_dispatch(dst: &mut [f64], a: &[f64], b: &[f64]) {
-    let n = dst.len().min(a.len()).min(b.len());
-    if n >= VEC_AVX2_MIN && has_avx2_fma() {
-        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
-        unsafe { binary_slices_avx2_impl::<true>(&mut dst[..n], &a[..n], &b[..n]) };
-        return;
-    }
-    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
-    let (ca, ra) = a[..n].as_chunks::<4>();
-    let (cb, rb) = b[..n].as_chunks::<4>();
-    for ((d, x), y) in cd.iter_mut().zip(ca).zip(cb) {
-        d[0] = x[0] - y[0];
-        d[1] = x[1] - y[1];
-        d[2] = x[2] - y[2];
-        d[3] = x[3] - y[3];
-    }
-    for ((d, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
-        *d = x - y;
-    }
+    binary_slices_dispatch::<true>(dst, a, b);
 }
 
 /// Pure IEEE-754 (`0`-ULP) dispatched in-place slice addition/subtraction `dst += rhs` / `dst -= rhs`.
@@ -503,37 +494,25 @@ fn fused_binary_alloc_avx2_impl<const SUB: bool>(dst: &mut [f64], a: &[f64], b: 
     let mut m1 = _mm256_setzero_si256();
 
     for ((kd, ka), kb) in qd.iter_mut().zip(qa.iter()).zip(qb.iter()) {
-        let (cd, _) = kd.as_chunks_mut::<4>();
-        let (ca, _) = ka.as_chunks::<4>();
-        let (cb, _) = kb.as_chunks::<4>();
-        let r0 = if SUB {
-            _mm256_sub_pd(loadu_pd4(&ca[0]), loadu_pd4(&cb[0]))
-        } else {
-            _mm256_add_pd(loadu_pd4(&ca[0]), loadu_pd4(&cb[0]))
-        };
-        let r1 = if SUB {
-            _mm256_sub_pd(loadu_pd4(&ca[1]), loadu_pd4(&cb[1]))
-        } else {
-            _mm256_add_pd(loadu_pd4(&ca[1]), loadu_pd4(&cb[1]))
-        };
-        let r2 = if SUB {
-            _mm256_sub_pd(loadu_pd4(&ca[2]), loadu_pd4(&cb[2]))
-        } else {
-            _mm256_add_pd(loadu_pd4(&ca[2]), loadu_pd4(&cb[2]))
-        };
-        let r3 = if SUB {
-            _mm256_sub_pd(loadu_pd4(&ca[3]), loadu_pd4(&cb[3]))
-        } else {
-            _mm256_add_pd(loadu_pd4(&ca[3]), loadu_pd4(&cb[3]))
-        };
-        m0 = accum_max_hi_epu32(m0, r0);
-        m1 = accum_max_hi_epu32(m1, r1);
-        m0 = accum_max_hi_epu32(m0, r2);
-        m1 = accum_max_hi_epu32(m1, r3);
-        storeu_pd4(&mut cd[0], r0);
-        storeu_pd4(&mut cd[1], r1);
-        storeu_pd4(&mut cd[2], r2);
-        storeu_pd4(&mut cd[3], r3);
+        let ((cd, _), (ca, _), (cb, _)) = (
+            kd.as_chunks_mut::<4>(),
+            ka.as_chunks::<4>(),
+            kb.as_chunks::<4>(),
+        );
+        for k in 0..4 {
+            let (va, vb) = (loadu_pd4(&ca[k]), loadu_pd4(&cb[k]));
+            let r = if SUB {
+                _mm256_sub_pd(va, vb)
+            } else {
+                _mm256_add_pd(va, vb)
+            };
+            if k & 1 == 0 {
+                m0 = accum_max_hi_epu32(m0, r);
+            } else {
+                m1 = accum_max_hi_epu32(m1, r);
+            }
+            storeu_pd4(&mut cd[k], r);
+        }
     }
 
     let (vd, rd) = td.as_chunks_mut::<4>();
@@ -589,16 +568,14 @@ fn scale_slices_avx2_impl(dst: &mut [f64], alpha: f64, x: &[f64]) {
     let (qd, td) = dst[lead..].as_chunks_mut::<16>();
     let (qx, tx) = x[lead..].as_chunks::<16>();
     for (kd, kx) in qd.iter_mut().zip(qx.iter()) {
-        let (cd, _) = kd.as_chunks_mut::<4>();
-        let (cx, _) = kx.as_chunks::<4>();
-        let r0 = _mm256_mul_pd(av, loadu_pd4(&cx[0]));
-        let r1 = _mm256_mul_pd(av, loadu_pd4(&cx[1]));
-        let r2 = _mm256_mul_pd(av, loadu_pd4(&cx[2]));
-        let r3 = _mm256_mul_pd(av, loadu_pd4(&cx[3]));
-        storeu_pd4(&mut cd[0], r0);
-        storeu_pd4(&mut cd[1], r1);
-        storeu_pd4(&mut cd[2], r2);
-        storeu_pd4(&mut cd[3], r3);
+        for (d, s) in kd
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(kx.as_chunks::<4>().0)
+        {
+            storeu_pd4(d, _mm256_mul_pd(av, loadu_pd4(s)));
+        }
     }
     let (vd, rd) = td.as_chunks_mut::<4>();
     let (vx, rx) = tx.as_chunks::<4>();
@@ -665,17 +642,15 @@ fn hadamard_slices_avx2_impl(dst: &mut [f64], a: &[f64], b: &[f64]) {
     let (qa, ta) = a[lead..].as_chunks::<16>();
     let (qb, tb) = b[lead..].as_chunks::<16>();
     for ((kd, ka), kb) in qd.iter_mut().zip(qa.iter()).zip(qb.iter()) {
-        let (cd, _) = kd.as_chunks_mut::<4>();
-        let (ca, _) = ka.as_chunks::<4>();
-        let (cb, _) = kb.as_chunks::<4>();
-        let r0 = _mm256_mul_pd(loadu_pd4(&ca[0]), loadu_pd4(&cb[0]));
-        let r1 = _mm256_mul_pd(loadu_pd4(&ca[1]), loadu_pd4(&cb[1]));
-        let r2 = _mm256_mul_pd(loadu_pd4(&ca[2]), loadu_pd4(&cb[2]));
-        let r3 = _mm256_mul_pd(loadu_pd4(&ca[3]), loadu_pd4(&cb[3]));
-        storeu_pd4(&mut cd[0], r0);
-        storeu_pd4(&mut cd[1], r1);
-        storeu_pd4(&mut cd[2], r2);
-        storeu_pd4(&mut cd[3], r3);
+        for ((d, sa), sb) in kd
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(ka.as_chunks::<4>().0)
+            .zip(kb.as_chunks::<4>().0)
+        {
+            storeu_pd4(d, _mm256_mul_pd(loadu_pd4(sa), loadu_pd4(sb)));
+        }
     }
     let (vd, rd) = td.as_chunks_mut::<4>();
     let (va, ra) = ta.as_chunks::<4>();
@@ -744,16 +719,9 @@ fn xpby_slices_avx2_impl(x: &[f64], beta: f64, y: &mut [f64]) {
     let (qx, tx) = x[lead..].as_chunks::<16>();
     let (qy, ty) = y[lead..].as_chunks_mut::<16>();
     for (kx, ky) in qx.iter().zip(qy.iter_mut()) {
-        let (cx, _) = kx.as_chunks::<4>();
-        let (cy, _) = ky.as_chunks_mut::<4>();
-        let r0 = _mm256_fmadd_pd(bv, loadu_pd4(&cy[0]), loadu_pd4(&cx[0]));
-        let r1 = _mm256_fmadd_pd(bv, loadu_pd4(&cy[1]), loadu_pd4(&cx[1]));
-        let r2 = _mm256_fmadd_pd(bv, loadu_pd4(&cy[2]), loadu_pd4(&cx[2]));
-        let r3 = _mm256_fmadd_pd(bv, loadu_pd4(&cy[3]), loadu_pd4(&cx[3]));
-        storeu_pd4(&mut cy[0], r0);
-        storeu_pd4(&mut cy[1], r1);
-        storeu_pd4(&mut cy[2], r2);
-        storeu_pd4(&mut cy[3], r3);
+        for (sx, sy) in kx.as_chunks::<4>().0.iter().zip(ky.as_chunks_mut::<4>().0) {
+            storeu_pd4(sy, _mm256_fmadd_pd(bv, loadu_pd4(sy), loadu_pd4(sx)));
+        }
     }
     let (vx, rx) = tx.as_chunks::<4>();
     let (vy, ry) = ty.as_chunks_mut::<4>();
@@ -841,16 +809,9 @@ fn widen_f32_slices_avx2_impl(src: &[f32], dst: &mut [f64]) {
     let (qs, ts) = src[lead..].as_chunks::<16>();
     let (qd, td) = dst[lead..].as_chunks_mut::<16>();
     for (ks, kd) in qs.iter().zip(qd.iter_mut()) {
-        let (cs, _) = ks.as_chunks::<4>();
-        let (cd, _) = kd.as_chunks_mut::<4>();
-        let r0 = _mm256_cvtps_pd(loadu_ps4(&cs[0]));
-        let r1 = _mm256_cvtps_pd(loadu_ps4(&cs[1]));
-        let r2 = _mm256_cvtps_pd(loadu_ps4(&cs[2]));
-        let r3 = _mm256_cvtps_pd(loadu_ps4(&cs[3]));
-        storeu_pd4(&mut cd[0], r0);
-        storeu_pd4(&mut cd[1], r1);
-        storeu_pd4(&mut cd[2], r2);
-        storeu_pd4(&mut cd[3], r3);
+        for (s, d) in ks.as_chunks::<4>().0.iter().zip(kd.as_chunks_mut::<4>().0) {
+            storeu_pd4(d, _mm256_cvtps_pd(loadu_ps4(s)));
+        }
     }
     let (vs, rs) = ts.as_chunks::<4>();
     let (vd, rd) = td.as_chunks_mut::<4>();
@@ -893,31 +854,15 @@ fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut acc = _mm256_setzero_pd();
-    let (hex_a, tail_a) = a.as_chunks::<16>();
-    let (hex_b, tail_b) = b.as_chunks::<16>();
+    let ((hex_a, tail_a), (hex_b, tail_b)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
     for (ha, hb) in hex_a.iter().zip(hex_b.iter()) {
-        let (ca, _) = ha.as_chunks::<4>();
-        let (cb, _) = hb.as_chunks::<4>();
-        let p0 = _mm256_mul_pd(
-            _mm256_cvtps_pd(loadu_ps4(&ca[0])),
-            _mm256_cvtps_pd(loadu_ps4(&cb[0])),
-        );
-        let p1 = _mm256_mul_pd(
-            _mm256_cvtps_pd(loadu_ps4(&ca[1])),
-            _mm256_cvtps_pd(loadu_ps4(&cb[1])),
-        );
-        let p2 = _mm256_mul_pd(
-            _mm256_cvtps_pd(loadu_ps4(&ca[2])),
-            _mm256_cvtps_pd(loadu_ps4(&cb[2])),
-        );
-        let p3 = _mm256_mul_pd(
-            _mm256_cvtps_pd(loadu_ps4(&ca[3])),
-            _mm256_cvtps_pd(loadu_ps4(&cb[3])),
-        );
-        acc = _mm256_add_pd(acc, p0);
-        acc = _mm256_add_pd(acc, p1);
-        acc = _mm256_add_pd(acc, p2);
-        acc = _mm256_add_pd(acc, p3);
+        for (qa, qb) in ha.as_chunks::<4>().0.iter().zip(hb.as_chunks::<4>().0) {
+            let p = _mm256_mul_pd(
+                _mm256_cvtps_pd(loadu_ps4(qa)),
+                _mm256_cvtps_pd(loadu_ps4(qb)),
+            );
+            acc = _mm256_add_pd(acc, p);
+        }
     }
     let (quad_a, rem_a) = tail_a.as_chunks::<4>();
     let (quad_b, rem_b) = tail_b.as_chunks::<4>();
@@ -993,50 +938,28 @@ fn argmax_abs_avx2_impl(x: &[f64]) -> Result<Option<usize>> {
 
     let (blocks16, rem16) = x.as_chunks::<16>();
     if !blocks16.is_empty() {
-        let neg1 = _mm256_set1_epi64x(-1);
         let step16 = _mm256_set1_epi64x(16);
-        let mut bm0 = neg1;
-        let mut bm1 = neg1;
-        let mut bm2 = neg1;
-        let mut bm3 = neg1;
-        let mut bi0 = _mm256_setzero_si256();
-        let mut bi1 = _mm256_setzero_si256();
-        let mut bi2 = _mm256_setzero_si256();
-        let mut bi3 = _mm256_setzero_si256();
+        let mut bm = [_mm256_set1_epi64x(-1); 4];
+        let mut bi = [_mm256_setzero_si256(); 4];
         let mut base = _mm256_setzero_si256();
 
         for blk in blocks16 {
-            let (c, _) = blk.as_chunks::<4>();
-            let m0 = _mm256_and_si256(_mm256_castpd_si256(loadu_pd4(&c[0])), abs_mask);
-            let g0 = _mm256_cmpgt_epi64(m0, bm0);
-            bm0 = _mm256_blendv_epi8(bm0, m0, g0);
-            bi0 = _mm256_blendv_epi8(bi0, base, g0);
-
-            let m1 = _mm256_and_si256(_mm256_castpd_si256(loadu_pd4(&c[1])), abs_mask);
-            let g1 = _mm256_cmpgt_epi64(m1, bm1);
-            bm1 = _mm256_blendv_epi8(bm1, m1, g1);
-            bi1 = _mm256_blendv_epi8(bi1, base, g1);
-
-            let m2 = _mm256_and_si256(_mm256_castpd_si256(loadu_pd4(&c[2])), abs_mask);
-            let g2 = _mm256_cmpgt_epi64(m2, bm2);
-            bm2 = _mm256_blendv_epi8(bm2, m2, g2);
-            bi2 = _mm256_blendv_epi8(bi2, base, g2);
-
-            let m3 = _mm256_and_si256(_mm256_castpd_si256(loadu_pd4(&c[3])), abs_mask);
-            let g3 = _mm256_cmpgt_epi64(m3, bm3);
-            bm3 = _mm256_blendv_epi8(bm3, m3, g3);
-            bi3 = _mm256_blendv_epi8(bi3, base, g3);
-
+            for (k, chunk) in blk.as_chunks::<4>().0.iter().enumerate() {
+                let m = _mm256_and_si256(_mm256_castpd_si256(loadu_pd4(chunk)), abs_mask);
+                let g = _mm256_cmpgt_epi64(m, bm[k]);
+                bm[k] = _mm256_blendv_epi8(bm[k], m, g);
+                bi[k] = _mm256_blendv_epi8(bi[k], base, g);
+            }
             base = _mm256_add_epi64(base, step16);
         }
 
-        bi0 = _mm256_add_epi64(bi0, _mm256_setr_epi64x(0, 1, 2, 3));
-        bi1 = _mm256_add_epi64(bi1, _mm256_setr_epi64x(4, 5, 6, 7));
-        bi2 = _mm256_add_epi64(bi2, _mm256_setr_epi64x(8, 9, 10, 11));
-        bi3 = _mm256_add_epi64(bi3, _mm256_setr_epi64x(12, 13, 14, 15));
+        bi[0] = _mm256_add_epi64(bi[0], _mm256_setr_epi64x(0, 1, 2, 3));
+        bi[1] = _mm256_add_epi64(bi[1], _mm256_setr_epi64x(4, 5, 6, 7));
+        bi[2] = _mm256_add_epi64(bi[2], _mm256_setr_epi64x(8, 9, 10, 11));
+        bi[3] = _mm256_add_epi64(bi[3], _mm256_setr_epi64x(12, 13, 14, 15));
 
-        let (m01, i01) = merge_argmax_pair(bm0, bi0, bm1, bi1);
-        let (m23, i23) = merge_argmax_pair(bm2, bi2, bm3, bi3);
+        let (m01, i01) = merge_argmax_pair(bm[0], bi[0], bm[1], bi[1]);
+        let (m23, i23) = merge_argmax_pair(bm[2], bi[2], bm[3], bi[3]);
         let (mut m_all, mut i_all) = merge_argmax_pair(m01, i01, m23, i23);
         let mut offset = blocks16.len() * 16;
 
@@ -1310,20 +1233,268 @@ pub(crate) fn try_transpose_col_to_row_avx2<T: Float, U: Float>(
     })
 }
 
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn finish_4ymm_16<T>(s: [__m256d; 4], tail: &[T], mut step: impl FnMut(&mut f64, &T)) -> f64 {
+    if tail.is_empty() {
+        return hsum_pd(_mm256_add_pd(
+            _mm256_add_pd(s[0], s[1]),
+            _mm256_add_pd(s[2], s[3]),
+        ));
+    }
+    let mut v = [0.0_f64; 16];
+    for (dst, &reg) in v.as_chunks_mut::<4>().0.iter_mut().zip(&s) {
+        storeu_pd4(dst, reg);
+    }
+    for (slot, item) in v.iter_mut().zip(tail) {
+        step(slot, item);
+    }
+    let l0 = (v[0] + v[4]) + (v[8] + v[12]);
+    let l1 = (v[1] + v[5]) + (v[9] + v[13]);
+    let l2 = (v[2] + v[6]) + (v[10] + v[14]);
+    let l3 = (v[3] + v[7]) + (v[11] + v[15]);
+    (l0 + l1) + (l2 + l3)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn dot_block_16_avx2_impl(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let (mut s, mut m) = ([_mm256_setzero_pd(); 4], [_mm256_setzero_pd(); 4]);
+    let abs = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MAX));
+    let ((ba, ta), (bb, tb)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    for (xa, xb) in ba.iter().zip(bb) {
+        let (ca, cb) = (xa.as_chunks::<4>().0, xb.as_chunks::<4>().0);
+        for k in 0..4 {
+            let (va, vb) = (loadu_pd4(&ca[k]), loadu_pd4(&cb[k]));
+            s[k] = _mm256_fmadd_pd(va, vb, s[k]);
+            m[k] = _mm256_add_pd(m[k], _mm256_and_pd(_mm256_mul_pd(va, vb), abs));
+        }
+    }
+    let (mut i, mut j) = (0_usize, 0_usize);
+    let sum = finish_4ymm_16(s, ta, |slot, &x| {
+        *slot = x.mul_add(tb[i], *slot);
+        i += 1;
+    });
+    let mag = finish_4ymm_16(m, ta, |slot, &x| {
+        *slot += (x * tb[j]).abs();
+        j += 1;
+    });
+    (sum, mag)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn sum_or_asum_block_16_avx2<const ABS: bool>(x: &[f64]) -> f64 {
+    let mut s = [_mm256_setzero_pd(); 4];
+    let abs = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MAX));
+    let (blocks, tail) = x.as_chunks::<16>();
+    for blk in blocks {
+        for (acc, chunk) in s.iter_mut().zip(blk.as_chunks::<4>().0) {
+            let v = loadu_pd4(chunk);
+            *acc = _mm256_add_pd(*acc, if ABS { _mm256_and_pd(v, abs) } else { v });
+        }
+    }
+    finish_4ymm_16(s, tail, |slot, &v| *slot += if ABS { v.abs() } else { v })
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn nrm2_block_16_avx2_impl(x: &[f64]) -> (f64, u64) {
+    let (mut s, mut o) = ([_mm256_setzero_pd(); 4], [_mm256_setzero_si256(); 2]);
+    let (blocks, tail) = x.as_chunks::<16>();
+    for blk in blocks {
+        for (k, (acc, chunk)) in s.iter_mut().zip(blk.as_chunks::<4>().0).enumerate() {
+            let v = loadu_pd4(chunk);
+            *acc = _mm256_fmadd_pd(v, v, *acc);
+            o[k & 1] = _mm256_or_si256(o[k & 1], _mm256_castpd_si256(v));
+        }
+    }
+    let mut or_lanes = [0_i64; 4];
+    storeu_i64x4(&mut or_lanes, _mm256_or_si256(o[0], o[1]));
+    let mut or_bits = (or_lanes[0] | or_lanes[1] | or_lanes[2] | or_lanes[3]) as u64;
+    let sum = finish_4ymm_16(s, tail, |slot, &v| {
+        or_bits |= v.to_bits();
+        *slot = v.mul_add(v, *slot);
+    });
+    (sum, or_bits)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn sum_f32_to_f64_block_16_avx2_impl(x: &[f32]) -> f64 {
+    let mut s = [_mm256_setzero_pd(); 4];
+    let (blocks, tail) = x.as_chunks::<16>();
+    for blk in blocks {
+        for (acc, chunk) in s.iter_mut().zip(blk.as_chunks::<4>().0) {
+            *acc = _mm256_add_pd(*acc, _mm256_cvtps_pd(loadu_ps4(chunk)));
+        }
+    }
+    finish_4ymm_16(s, tail, |slot, &v| *slot += f64::from(v))
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn dot_f32_block_16_avx2_impl(a: &[f32], b: &[f32]) -> f64 {
+    let mut s = [_mm256_setzero_pd(); 4];
+    let ((ba, ta), (bb, tb)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    for (xa, xb) in ba.iter().zip(bb) {
+        let (ca, cb) = (xa.as_chunks::<4>().0, xb.as_chunks::<4>().0);
+        for ((acc, qa), qb) in s.iter_mut().zip(ca).zip(cb) {
+            let (va, vb) = (
+                _mm256_cvtps_pd(loadu_ps4(qa)),
+                _mm256_cvtps_pd(loadu_ps4(qb)),
+            );
+            *acc = _mm256_fmadd_pd(va, vb, *acc);
+        }
+    }
+    let mut i = 0_usize;
+    finish_4ymm_16(s, ta, |slot, &u| {
+        *slot += f64::from(u) * f64::from(tb[i]);
+        i += 1;
+    })
+}
+
+#[inline]
+pub(crate) fn dot_block_16_avx2(a: &[f64], b: &[f64]) -> Option<(f64, f64)> {
+    let n = a.len().min(b.len());
+    if n < VEC_AVX2_MIN || !has_avx2_fma() {
+        return None;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `a` and `b` are valid shared slices.
+    Some(unsafe { dot_block_16_avx2_impl(&a[..n], &b[..n]) })
+}
+
+#[inline]
+pub(crate) fn sum_block_16_avx2(x: &[f64]) -> Option<f64> {
+    if x.len() < VEC_AVX2_MIN || !has_avx2_fma() {
+        return None;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `x` is a valid shared slice.
+    Some(unsafe { sum_or_asum_block_16_avx2::<false>(x) })
+}
+
+#[inline]
+pub(crate) fn asum_block_16_avx2(x: &[f64]) -> Option<f64> {
+    if x.len() < VEC_AVX2_MIN || !has_avx2_fma() {
+        return None;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `x` is a valid shared slice.
+    Some(unsafe { sum_or_asum_block_16_avx2::<true>(x) })
+}
+
+#[inline]
+pub(crate) fn nrm2_block_16_avx2(x: &[f64]) -> Option<(f64, u64)> {
+    if x.len() < VEC_AVX2_MIN || !has_avx2_fma() {
+        return None;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `x` is a valid shared slice.
+    Some(unsafe { nrm2_block_16_avx2_impl(x) })
+}
+
+#[inline]
+pub(crate) fn sum_f32_to_f64_block_16_avx2(x: &[f32]) -> Option<f64> {
+    if x.len() < VEC_AVX2_MIN || !has_avx2_fma() {
+        return None;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `x` is a valid shared slice.
+    Some(unsafe { sum_f32_to_f64_block_16_avx2_impl(x) })
+}
+
+#[inline]
+pub(crate) fn dot_f32_block_16_avx2(a: &[f32], b: &[f32]) -> Option<f64> {
+    let n = a.len().min(b.len());
+    if n < VEC_AVX2_MIN || !has_avx2_fma() {
+        return None;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `a` and `b` are valid shared slices.
+    Some(unsafe { dot_f32_block_16_avx2_impl(&a[..n], &b[..n]) })
+}
+
+#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[target_feature(enable = "avx2,fma")]
+fn axpy_f32_to_f64_avx2_impl(alpha: f64, x: &[f32], y: &mut [f64]) -> bool {
+    let n = x.len().min(y.len());
+    let (x, y) = (&x[..n], &mut y[..n]);
+    let ((qx, rx), (qy, ry)) = (x.as_chunks::<4>(), y.as_chunks::<4>());
+    for (&xi, &yi) in rx.iter().zip(ry).rev() {
+        if (xi.to_bits() << 1) >= 0xff00_0000 || (yi.to_bits() & (u64::MAX >> 1)) >= (2046 << 52) {
+            return false;
+        }
+    }
+    let (mut mx, mut my) = ([_mm_setzero_si128(); 2], [_mm256_setzero_si256(); 2]);
+    for (idx, (vx, vy)) in qx.iter().zip(qy).rev().enumerate() {
+        let bx4 = loadu_f32x4_bits(vx);
+        mx[idx & 1] = _mm_max_epu32(mx[idx & 1], _mm_add_epi32(bx4, bx4));
+        my[idx & 1] = accum_max_hi_epu32(my[idx & 1], loadu_pd4(vy));
+    }
+    let thresh = _mm_set1_epi32(0xff00_0000_u32 as i32);
+    let ge_x = _mm_cmpeq_epi32(_mm_min_epu32(_mm_max_epu32(mx[0], mx[1]), thresh), thresh);
+    if _mm_movemask_ps(_mm_castsi128_ps(ge_x)) != 0
+        || !max_hi_epu32_lt(_mm256_max_epu32(my[0], my[1]), 2046)
+    {
+        return false;
+    }
+    if alpha == 0.0 {
+        return true;
+    }
+    let lead = align32_peel(y);
+    for (yi, &xi) in y[..lead].iter_mut().zip(&x[..lead]) {
+        *yi = alpha.mul_add(f64::from(xi), *yi);
+    }
+    let av = _mm256_set1_pd(alpha);
+    let ((cx16, tx), (cy16, ty)) = (x[lead..].as_chunks::<16>(), y[lead..].as_chunks_mut::<16>());
+    for (kx, ky) in cx16.iter().zip(cy16) {
+        for (sx, sy) in kx.as_chunks::<4>().0.iter().zip(ky.as_chunks_mut::<4>().0) {
+            let r = _mm256_fmadd_pd(av, _mm256_cvtps_pd(loadu_ps4(sx)), loadu_pd4(sy));
+            storeu_pd4(sy, r);
+        }
+    }
+    let ((vx, rx), (vy, ry)) = (tx.as_chunks::<4>(), ty.as_chunks_mut::<4>());
+    for (sx, sy) in vx.iter().zip(vy) {
+        storeu_pd4(
+            sy,
+            _mm256_fmadd_pd(av, _mm256_cvtps_pd(loadu_ps4(sx)), loadu_pd4(sy)),
+        );
+    }
+    for (&xi, yi) in rx.iter().zip(ry) {
+        *yi = alpha.mul_add(f64::from(xi), *yi);
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn try_axpy_f32_to_f64_avx2(alpha: f64, x: &[f32], y: &mut [f64]) -> Option<bool> {
+    if x.len().min(y.len()) < VEC_AVX2_MIN || !has_avx2_fma() {
+        return None;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `y` is exclusive and `x` is shared.
+    Some(unsafe { axpy_f32_to_f64_avx2_impl(alpha, x, y) })
+}
+
 #[cfg(test)]
 mod tests {
     use linearspan_core::{Error, MatMut};
 
     use super::{
-        ARGMAX_AVX2_MIN, DOT_F32_AVX2_MIN, VEC_AVX2_MIN, add_slices_dispatch, dot_f32_avx2_fma,
-        fused_binary_alloc_avx2_impl, hadamard_slices_avx2, scale_slices_avx2,
-        slice_exp_lt_avx2_impl, slices_exp_lt2_avx2_impl, sub_slices_dispatch, try_argmax_abs_avx2,
+        ARGMAX_AVX2_MIN, DOT_F32_AVX2_MIN, VEC_AVX2_MIN, add_slices_dispatch, asum_block_16_avx2,
+        dot_block_16_avx2, dot_f32_avx2_fma, dot_f32_block_16_avx2, fused_binary_alloc_avx2_impl,
+        hadamard_slices_avx2, nrm2_block_16_avx2, scale_slices_avx2, slice_exp_lt_avx2_impl,
+        slices_exp_lt2_avx2_impl, sub_slices_dispatch, sum_block_16_avx2,
+        sum_f32_to_f64_block_16_avx2, try_argmax_abs_avx2, try_axpy_f32_to_f64_avx2,
         try_checked_binary_in_place_avx2, try_checked_binary_slices_avx2, try_dot_f32_avx2,
         try_fused_binary_alloc_avx2, try_hadamard_checked_avx2, try_scale_checked_avx2,
         try_slice_exp_lt_avx2, try_slices_exp_lt2_avx2, try_transpose_col_to_row_avx2,
         try_xpby_checked_avx2, widen_f32_slices_avx2, xpby_slices_avx2,
     };
     use crate::simd::x86_avx2::has_avx2_fma;
+
+    fn reduce_lanes_16_arr(v: &[f64; 16]) -> f64 {
+        let l0 = (v[0] + v[4]) + (v[8] + v[12]);
+        let l1 = (v[1] + v[5]) + (v[9] + v[13]);
+        let l2 = (v[2] + v[6]) + (v[10] + v[14]);
+        let l3 = (v[3] + v[7]) + (v[11] + v[15]);
+        (l0 + l1) + (l2 + l3)
+    }
 
     #[test]
     fn avx2_vec_kernels_match_scalar_zero_ulp_and_preserve_ties_and_nan_payloads() {
@@ -1541,5 +1712,145 @@ mod tests {
             assert_eq!(out_w[rs].to_bits(), f64::from(f32::from_bits(1)).to_bits());
             assert_eq!(out_w[n].to_bits(), guard64.to_bits());
         }
+    }
+
+    #[test]
+    fn avx2_tree16_block_kernels_and_axpy_f32_match_scalar_zero_ulp() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let lens: &[usize] = if cfg!(miri) {
+            &[15, 16, 17, 31, 32, 33, 49]
+        } else {
+            &[15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 511, 512]
+        };
+        let max_n = *lens.last().unwrap() + 4;
+        let raw_a: Vec<f64> = (0..max_n)
+            .map(|i| match i % 11 {
+                0 => -0.0,
+                1 => f64::from_bits(1),
+                _ => ((i as f64) * 0.375 - 5.125) * 0.5,
+            })
+            .collect();
+        let raw_b: Vec<f64> = (0..max_n)
+            .map(|i| match i % 13 {
+                0 => -0.0,
+                1 => -f64::from_bits(1),
+                _ => 3.25 - (i as f64) * 0.125,
+            })
+            .collect();
+        let raw_f32_a: Vec<f32> = (0..max_n)
+            .map(|i| match i % 9 {
+                0 => -0.0,
+                1 => f32::from_bits(1),
+                _ => (i as f32) * 0.25 - 4.5,
+            })
+            .collect();
+        let raw_f32_b: Vec<f32> = (0..max_n)
+            .map(|i| match i % 7 {
+                0 => -0.0,
+                1 => f32::MIN_POSITIVE,
+                _ => 1.75 - (i as f32) * 0.125,
+            })
+            .collect();
+
+        for off in 0..4 {
+            for &n in lens {
+                let (a, b) = (&raw_a[off..off + n], &raw_b[off..off + n]);
+                let (fa, fb) = (&raw_f32_a[off..off + n], &raw_f32_b[off..off + n]);
+                if n < VEC_AVX2_MIN {
+                    assert_eq!(dot_block_16_avx2(a, b), None);
+                    assert_eq!(sum_block_16_avx2(a), None);
+                    assert_eq!(asum_block_16_avx2(a), None);
+                    assert_eq!(nrm2_block_16_avx2(a), None);
+                    assert_eq!(sum_f32_to_f64_block_16_avx2(fa), None);
+                    assert_eq!(dot_f32_block_16_avx2(fa, fb), None);
+                    let mut y = b.to_vec();
+                    assert_eq!(try_axpy_f32_to_f64_avx2(1.5, fa, &mut y), None);
+                    continue;
+                }
+
+                let (mut ds, mut dm, mut ss, mut sa, mut sn, mut s32, mut d32) = (
+                    [0.0_f64; 16],
+                    [0.0_f64; 16],
+                    [0.0_f64; 16],
+                    [0.0_f64; 16],
+                    [0.0_f64; 16],
+                    [0.0_f64; 16],
+                    [0.0_f64; 16],
+                );
+                let mut or_ref = 0_u64;
+                for i in 0..n {
+                    let l = i % 16;
+                    ds[l] = a[i].mul_add(b[i], ds[l]);
+                    dm[l] += (a[i] * b[i]).abs();
+                    ss[l] += a[i];
+                    sa[l] += a[i].abs();
+                    sn[l] = a[i].mul_add(a[i], sn[l]);
+                    or_ref |= a[i].to_bits();
+                    s32[l] += f64::from(fa[i]);
+                    d32[l] += f64::from(fa[i]) * f64::from(fb[i]);
+                }
+
+                let (gd, gm) = dot_block_16_avx2(a, b).unwrap();
+                assert_eq!(gd.to_bits(), reduce_lanes_16_arr(&ds).to_bits());
+                assert_eq!(gm.to_bits(), reduce_lanes_16_arr(&dm).to_bits());
+                assert_eq!(
+                    sum_block_16_avx2(a).unwrap().to_bits(),
+                    reduce_lanes_16_arr(&ss).to_bits()
+                );
+                assert_eq!(
+                    asum_block_16_avx2(a).unwrap().to_bits(),
+                    reduce_lanes_16_arr(&sa).to_bits()
+                );
+                let (gn, gor) = nrm2_block_16_avx2(a).unwrap();
+                assert_eq!(gn.to_bits(), reduce_lanes_16_arr(&sn).to_bits());
+                assert_eq!(gor, or_ref);
+                assert_eq!(
+                    sum_f32_to_f64_block_16_avx2(fa).unwrap().to_bits(),
+                    reduce_lanes_16_arr(&s32).to_bits()
+                );
+                assert_eq!(
+                    dot_f32_block_16_avx2(fa, fb).unwrap().to_bits(),
+                    reduce_lanes_16_arr(&d32).to_bits()
+                );
+
+                // Fused FMA widening axpy (77-bit product precision + 32B peeling + fail-closed scan).
+                let alpha = 1.0 + f64::EPSILON;
+                let mut y_got = b.to_vec();
+                assert_eq!(try_axpy_f32_to_f64_avx2(alpha, fa, &mut y_got), Some(true));
+                for i in 0..n {
+                    let want = alpha.mul_add(f64::from(fa[i]), b[i]);
+                    assert_eq!(y_got[i].to_bits(), want.to_bits());
+                }
+
+                let mut y_zero = b.to_vec();
+                assert_eq!(try_axpy_f32_to_f64_avx2(0.0, fa, &mut y_zero), Some(true));
+                for i in 0..n {
+                    assert_eq!(y_zero[i].to_bits(), b[i].to_bits());
+                }
+            }
+        }
+
+        // Fail-closed rollback: non-finite f32 in x or >= 2^1023 in y must leave y untouched.
+        let mut x_bad = vec![1.0_f32; 35];
+        x_bad[34] = f32::NAN;
+        let y_orig: Vec<f64> = (0..35).map(|i| i as f64 + 0.5).collect();
+        let mut y_buf = y_orig.clone();
+        assert_eq!(
+            try_axpy_f32_to_f64_avx2(2.0, &x_bad, &mut y_buf),
+            Some(false)
+        );
+        assert_eq!(y_buf, y_orig);
+
+        let x_ok = vec![1.0_f32; 35];
+        let mut y_big = y_orig.clone();
+        y_big[19] = f64::MAX;
+        let y_big_orig = y_big.clone();
+        assert_eq!(
+            try_axpy_f32_to_f64_avx2(2.0, &x_ok, &mut y_big),
+            Some(false)
+        );
+        assert_eq!(y_big, y_big_orig);
     }
 }

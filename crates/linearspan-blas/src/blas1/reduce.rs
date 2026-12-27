@@ -320,6 +320,9 @@ pub(crate) fn reduce_blocks_par_with_or(
 
 #[inline(always)]
 pub(crate) fn dot_block_16(a: &[f64], b: &[f64]) -> (f64, f64) {
+    if let Some(pair) = crate::simd::try_dot_block_16_simd(a, b) {
+        return pair;
+    }
     // Four groups per iteration expose independent loads and FMAs.
     const STRIP: usize = 4 * TREE16_LANES;
     let mut sums = [0.0_f64; TREE16_LANES];
@@ -379,6 +382,9 @@ pub(crate) fn sum_block_16(x: &[f64]) -> f64 {
     if x.len() < TREE16_LANES {
         return reduce_short_16(x, |v| 0.0 + v);
     }
+    if let Some(v) = crate::simd::try_sum_block_16_simd(x) {
+        return v;
+    }
     const STRIP: usize = 4 * TREE16_LANES;
     let mut sums = [0.0_f64; TREE16_LANES];
     let (strips, rem) = x.as_chunks::<STRIP>();
@@ -409,6 +415,9 @@ pub(crate) fn asum_block_16(x: &[f64]) -> f64 {
     }
     if x.len() < TREE16_LANES {
         return reduce_short_16(x, |v| 0.0 + v.abs());
+    }
+    if let Some(v) = crate::simd::try_asum_block_16_simd(x) {
+        return v;
     }
     const STRIP: usize = 4 * TREE16_LANES;
     let mut sums = [0.0_f64; TREE16_LANES];
@@ -446,6 +455,9 @@ pub(crate) fn nrm2_block_16(x: &[f64]) -> (f64, u64) {
         });
         return (sum, or_bits);
     }
+    if let Some(pair) = crate::simd::try_nrm2_block_16_simd(x) {
+        return pair;
+    }
     const STRIP: usize = 4 * TREE16_LANES;
     let mut sums = [0.0_f64; TREE16_LANES];
     let (strips, rem) = x.as_chunks::<STRIP>();
@@ -480,6 +492,9 @@ pub(crate) fn sum_f32_to_f64_block_16(x: &[f32]) -> f64 {
     if x.len() < TREE16_LANES {
         return reduce_short_16(x, |v| 0.0 + f64::from(v));
     }
+    if let Some(v) = crate::simd::try_sum_f32_to_f64_block_16_simd(x) {
+        return v;
+    }
     const STRIP: usize = 4 * TREE16_LANES;
     let mut sums = [0.0_f64; TREE16_LANES];
     let (strips, rem) = x.as_chunks::<STRIP>();
@@ -505,6 +520,9 @@ pub(crate) fn sum_f32_to_f64_block_16(x: &[f32]) -> f64 {
 
 #[inline(always)]
 pub(crate) fn dot_f32_block_16(a: &[f32], b: &[f32]) -> f64 {
+    if let Some(v) = crate::simd::try_dot_f32_block_16_simd(a, b) {
+        return v;
+    }
     const STRIP: usize = 4 * TREE16_LANES;
     let mut sums = [0.0_f64; TREE16_LANES];
     let (sa, ra) = a.as_chunks::<STRIP>();

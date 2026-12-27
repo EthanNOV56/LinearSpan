@@ -88,7 +88,9 @@ fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]
     }
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if crate::simd::try_gemv_avx2(beta, y, alpha, a, x) {
+    if crate::simd::try_gemv_avx512(beta, y, alpha, a, x)
+        || crate::simd::try_gemv_avx2(beta, y, alpha, a, x)
+    {
         return Ok(());
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -539,7 +541,9 @@ fn symv_impl(
     }
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if crate::simd::try_symv_lower_avx2(beta, y, alpha, a_sym, x) {
+    if crate::simd::try_symv_lower_avx512(beta, y, alpha, a_sym, x)
+        || crate::simd::try_symv_lower_avx2(beta, y, alpha, a_sym, x)
+    {
         return Ok(());
     }
 
@@ -751,7 +755,9 @@ pub fn ger_into(alpha: f64, x: &[f64], y: &[f64], mut a: MatMut<'_, f64>) -> Res
     }
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if crate::simd::try_ger_avx2(alpha, x, y, &mut a) {
+    if crate::simd::try_ger_avx512(alpha, x, y, &mut a)
+        || crate::simd::try_ger_avx2(alpha, x, y, &mut a)
+    {
         return Ok(());
     }
 

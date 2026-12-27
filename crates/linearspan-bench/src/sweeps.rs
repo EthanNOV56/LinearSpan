@@ -966,6 +966,10 @@ fn check_bits_eq(label: &str, ls: &[f64], other: &[f64]) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(
+    clippy::assign_op_pattern,
+    reason = "preserve left-then-right tree reduction order"
+)]
 fn ref_dot_f32(a: &[f32], b: &[f32]) -> f64 {
     if a.len() < 512 {
         let mut s = [0.0_f64; 4];

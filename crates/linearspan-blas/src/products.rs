@@ -17,7 +17,8 @@ pub(crate) fn ordinary(v: f64) -> bool {
 }
 
 pub(crate) fn ordinary_slice(name: &str, data: &[f64]) -> Result<bool> {
-    let ordinary = data.iter().fold(true, |ok, &x| ok & ordinary(x));
+    let ordinary = crate::simd::try_ordinary_slice(data)
+        .unwrap_or_else(|| data.iter().fold(true, |ok, &x| ok & ordinary(x)));
     if !ordinary {
         validate_finite_slice_named(name, data)?;
     }

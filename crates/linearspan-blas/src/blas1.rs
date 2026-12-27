@@ -844,7 +844,17 @@ pub fn axpy_f32_to_f64(alpha: f64, x: &[f32], y: &mut [f64]) -> Result<()> {
     if x.is_empty() {
         return Ok(());
     }
-    if !axpy_f32_alpha_safe(alpha) || !axpy_f32_prescan_backward(x, y) {
+    if !axpy_f32_alpha_safe(alpha) {
+        return axpy_f32_to_f64_slow(alpha, x, y);
+    }
+    if let Some(ok) = crate::simd::try_axpy_f32_to_f64_simd(alpha, x, y) {
+        return if ok {
+            Ok(())
+        } else {
+            axpy_f32_to_f64_slow(alpha, x, y)
+        };
+    }
+    if !axpy_f32_prescan_backward(x, y) {
         return axpy_f32_to_f64_slow(alpha, x, y);
     }
     if alpha != 0.0 {
