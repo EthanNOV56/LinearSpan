@@ -200,6 +200,7 @@ struct ProcessMemoryKiB {
     vm_rss_kib: u64,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_status_kib(contents: &str) -> Option<ProcessMemoryKiB> {
     let mut vm_hwm_kib = None;
     let mut vm_rss_kib = None;
