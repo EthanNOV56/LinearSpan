@@ -10,10 +10,17 @@ use crate::error::{Error, Result};
 /// Number of 64-bit limbs per sign in [`ExactAccumulator`].
 ///
 /// Every finite IEEE-754 `f64` is an exact integer multiple of $2^{-1074}$ with magnitude
-/// strictly below $2^{2098}$ units. Summing up to $2^{64} - 1$ finite terms requires strictly
-/// fewer than $2098 + 64 = 2162$ bits; 34 `u64` limbs provide 2176 bits per sign with zero
-/// overflow risk across any representable slice length.
-const ACC_WORDS: usize = 34;
+/// strictly below $2^{2098}$ units. Accumulating weighted terms with total `u64` weight
+/// $W = \sum_i w_i < 2^{128}$ requires strictly fewer than $2098 + 128 = 2226$ bits; 35 `u64`
+/// limbs provide 2240 bits per sign (14 bits of headroom) with zero overflow risk.
+const ACC_WORDS: usize = 35;
+
+/// Compile-time hardware FMA availability (`fma` on x86/x86_64 or baseline FP `fmadd` via `neon`
+/// on `aarch64`).
+const HAS_COMPILE_TIME_HW_FMA: bool = cfg!(any(
+    target_feature = "fma",
+    all(target_arch = "aarch64", target_feature = "neon"),
+));
 
 /// Conservative condition-number ceiling for accepting the fast Neumaier pass directly.
 const MAX_FAST_CONDITION: f64 = 1e6;
@@ -29,15 +36,161 @@ pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (hi, lo)
 }
 
+/// Dekker's fast error-free floating-point sum `(hi, lo)` satisfying `a + b = hi + lo` exactly
+/// in real arithmetic whenever `|a| >= |b|` (or `a == 0.0`) and `hi` does not overflow.
+///
+/// # Preconditions
+///
+/// Callers must guarantee `|a| >= |b|` (or `a == 0.0`). Violating this precondition never panics
+/// or causes undefined behavior, but `lo` loses the exact rounding error of `a + b`; use
+/// [`two_sum`] whenever the relative magnitudes of `a` and `b` are unknown.
+#[inline(always)]
+#[must_use]
+pub fn quick_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let hi = a + b;
+    let lo = b - (hi - a);
+    (hi, lo)
+}
+
+/// Error-free floating-point product `(hi, lo)` computed directly via [`f64::mul_add`].
+///
+/// Marked `#[inline(always)]` so callers inside FMA-enabled dispatch regions (such as
+/// `linearspan_blas::with_fma`) inline this primitive across crate boundaries into hardware
+/// `vfmadd`/`vfmsub` instructions without falling back to software `libm::fma`. Outside
+/// FMA-enabled targets, prefer [`two_prod`] to avoid software `fma` call overhead.
+#[inline(always)]
+#[must_use]
+pub fn two_prod_fma(a: f64, b: f64) -> (f64, f64) {
+    let hi = a * b;
+    (hi, a.mul_add(b, -hi))
+}
+
+#[inline(always)]
+fn dekker_split(x: f64) -> (f64, f64) {
+    const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+    let c = SPLIT * x;
+    let hi = c - (c - x);
+    let lo = x - hi;
+    (hi, lo)
+}
+
+#[inline(always)]
+fn dekker_two_prod_in_range(a: f64, b: f64) -> (f64, f64) {
+    let hi = a * b;
+    let (a_hi, a_lo) = dekker_split(a);
+    let (b_hi, b_lo) = dekker_split(b);
+    let err1 = hi - a_hi * b_hi;
+    let err2 = err1 - a_lo * b_hi;
+    let err3 = err2 - a_hi * b_lo;
+    // Canonicalize exact-zero residual `(-0.0) - (+0.0)` to `+0.0`, matching IEEE-754 RNE
+    // `a.mul_add(b, -hi)` where any exact cancellation yields `+0.0`.
+    let lo = (a_lo * b_lo - err3) + 0.0;
+    (hi, lo)
+}
+
+#[inline]
+fn normalize_finite_nonzero(mut x: f64) -> (f64, i32) {
+    let mut bits = x.to_bits();
+    let mut bias_adj = 0_i32;
+    if ((bits >> 52) & 0x7ff) == 0 {
+        const POW2_54: f64 = f64::from_bits((1023_u64 + 54) << 52);
+        x *= POW2_54;
+        bits = x.to_bits();
+        bias_adj = -54;
+    }
+    let exp = (((bits >> 52) & 0x7ff) as i32) - 1023 + bias_adj;
+    let sign_and_frac = bits & ((1_u64 << 63) | ((1_u64 << 52) - 1));
+    let norm = f64::from_bits(sign_and_frac | (1023_u64 << 52));
+    (norm, exp)
+}
+
+#[cold]
+fn two_prod_extreme_cold(a: f64, b: f64) -> (f64, f64) {
+    let hi = a * b;
+    if !a.is_finite() || !b.is_finite() {
+        return (hi, f64::NAN);
+    }
+    if !hi.is_finite() {
+        return (hi, -hi);
+    }
+    if a == 0.0 || b == 0.0 {
+        return (hi, 0.0);
+    }
+    let (tilde_a, ea) = normalize_finite_nonzero(a);
+    let (tilde_b, eb) = normalize_finite_nonzero(b);
+    let s = ea + eb;
+    let (p_hi, p_lo) = dekker_two_prod_in_range(tilde_a, tilde_b);
+    if s >= -1022 {
+        let lo = if p_lo == 0.0 {
+            0.0
+        } else {
+            crate::norm::scale_by_pow2_exp(p_lo, s)
+        };
+        return (hi, lo);
+    }
+    if hi == 0.0 {
+        return (hi, 0.0_f64.copysign(p_hi));
+    }
+    let rem = (p_hi - crate::norm::scale_by_pow2_exp(hi, -s)) + p_lo;
+    let lo = if rem == 0.0 {
+        0.0
+    } else {
+        0.0_f64.copysign(rem)
+    };
+    (hi, lo)
+}
+
 /// Error-free floating-point product `(hi, lo)` satisfying `a * b = hi + lo` exactly in real
-/// arithmetic via fused multiply-add (`f64::mul_add`) whenever no overflow or subnormal underflow
-/// occurs.
+/// arithmetic whenever no overflow or subnormal underflow occurs.
+///
+/// Uses hardware FMA when compiled with FMA support (`fma` on x86/x86_64 or `neon` on `aarch64`),
+/// and a Veltkamp–Dekker fast path with exact power-of-two rescaling on portable non-FMA builds,
+/// guaranteeing `0`-ULP bitwise parity with hardware [`two_prod_fma`] across all finite,
+/// subnormal, and non-finite `f64` inputs without invoking software `libm::fma`.
 #[inline]
 #[must_use]
 pub fn two_prod(a: f64, b: f64) -> (f64, f64) {
-    let hi = a * b;
-    let lo = a.mul_add(b, -hi);
-    (hi, lo)
+    if HAS_COMPILE_TIME_HW_FMA {
+        two_prod_fma(a, b)
+    } else {
+        let ea = ((a.to_bits() >> 52) & 0x7ff) as u32;
+        let eb = ((b.to_bits() >> 52) & 0x7ff) as u32;
+        if ea.wrapping_sub(28) <= 1990
+            && eb.wrapping_sub(28) <= 1990
+            && (ea + eb).wrapping_sub(1078) <= 1989
+        {
+            dekker_two_prod_in_range(a, b)
+        } else {
+            two_prod_extreme_cold(a, b)
+        }
+    }
+}
+
+/// Error-free floating-point square `(hi, lo)` satisfying `a * a = hi + lo` exactly in real
+/// arithmetic whenever no overflow or subnormal underflow occurs.
+///
+/// Uses hardware FMA when compiled with FMA support (`fma` on x86/x86_64 or `neon` on `aarch64`),
+/// and a 10-operation single-split Veltkamp–Dekker fast path with exact power-of-two rescaling on
+/// portable non-FMA builds, guaranteeing `0`-ULP bitwise parity with `two_prod_fma(a, a)` across
+/// all `f64` inputs without invoking software `libm::fma`.
+#[inline]
+#[must_use]
+pub fn two_sqr(a: f64) -> (f64, f64) {
+    if HAS_COMPILE_TIME_HW_FMA {
+        two_prod_fma(a, a)
+    } else {
+        let ea = ((a.to_bits() >> 52) & 0x7ff) as u32;
+        if ea.wrapping_sub(539) <= 994 {
+            let hi = a * a;
+            let (a_hi, a_lo) = dekker_split(a);
+            let err1 = hi - a_hi * a_hi;
+            let err2 = err1 - (a_hi + a_hi) * a_lo;
+            let lo = (a_lo * a_lo - err2) + 0.0;
+            (hi, lo)
+        } else {
+            two_prod_extreme_cold(a, a)
+        }
+    }
 }
 
 /// Add two double-double scalars `(a_hi + a_lo) + (b_hi + b_lo)`, returning
@@ -141,11 +294,12 @@ enum NonFiniteState {
     Nan,
 }
 
-/// Exact 2176-bit fixed-point binary64 superaccumulator (34 `u64` limbs per sign).
+/// Exact 2240-bit fixed-point binary64 superaccumulator (35 `u64` limbs per sign).
 ///
 /// Covers the entire finite IEEE-754 `f64` exponent range ($2^{-1074}$ through $2^{1023}$)
-/// with zero intermediate rounding error and produces a single correctly rounded
-/// round-to-nearest-even `f64` upon finalization.
+/// with zero intermediate rounding error across arbitrary weighted sums with total `u64` weight
+/// below $2^{128}$, and produces a single correctly rounded round-to-nearest-even `f64` upon
+/// finalization or exact integer division.
 #[derive(Debug, Clone)]
 pub struct ExactAccumulator {
     pos: [u64; ACC_WORDS],
@@ -227,12 +381,30 @@ impl ExactAccumulator {
     /// Validate that all entries in `values` are finite and accumulate them atomically.
     ///
     /// If any element is non-finite, `self` is left unmodified and [`Error::NonFiniteInput`]
-    /// is returned with the earliest offending index.
+    /// is returned with the earliest offending index. Slices longer than 32 elements are scanned
+    /// in a single memory pass using an $O(1)$ stack staging copy.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NonFiniteInput`] if any entry of `values` is `NaN` or infinite.
     pub fn add_slice(&mut self, values: &[f64]) -> Result<()> {
+        if values.len() <= 32 {
+            for (index, &x) in values.iter().enumerate() {
+                if !x.is_finite() {
+                    return Err(Error::NonFiniteInput {
+                        name: "values".to_owned(),
+                        index,
+                    });
+                }
+            }
+            for &x in values {
+                if x != 0.0 {
+                    self.add_finite_nonzero(x);
+                }
+            }
+            return Ok(());
+        }
+        let mut staging = self.clone();
         for (index, &x) in values.iter().enumerate() {
             if !x.is_finite() {
                 return Err(Error::NonFiniteInput {
@@ -240,13 +412,89 @@ impl ExactAccumulator {
                     index,
                 });
             }
-        }
-        for &x in values {
             if x != 0.0 {
-                self.add_finite_nonzero(x);
+                staging.add_finite_nonzero(x);
             }
         }
+        *self = staging;
         Ok(())
+    }
+
+    /// Accumulate all entries in `values` in a single pass using IEEE-754 sticky non-finite
+    /// rules (equivalent to calling [`Self::add`] on every element, while short-circuiting as
+    /// soon as `NaN` is reached and skipping integer limb updates once `±Inf` is reached).
+    pub fn add_slice_sticky(&mut self, values: &[f64]) {
+        if self.non_finite == Some(NonFiniteState::Nan) {
+            return;
+        }
+        let tail = if self.non_finite.is_none() {
+            let mut non_finite_at = None;
+            for (index, &x) in values.iter().enumerate() {
+                if !x.is_finite() {
+                    self.record_non_finite(x);
+                    non_finite_at = Some(index);
+                    break;
+                }
+                if x != 0.0 {
+                    self.add_finite_nonzero(x);
+                }
+            }
+            match non_finite_at {
+                Some(k) => &values[k + 1..],
+                None => return,
+            }
+        } else {
+            values
+        };
+        if self.non_finite == Some(NonFiniteState::Nan) {
+            return;
+        }
+        for &y in tail {
+            if !y.is_finite() {
+                self.record_non_finite(y);
+                if self.non_finite == Some(NonFiniteState::Nan) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Add `weight` exact copies of finite `x`, returning [`Error::NonFiniteInput`] without
+    /// modifying `self` if `x` is `NaN` or infinite (including when `weight == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NonFiniteInput`] if `!x.is_finite()`.
+    #[inline]
+    pub fn try_add_weighted_u64(&mut self, x: f64, weight: u64) -> Result<()> {
+        if !x.is_finite() {
+            return Err(Error::NonFiniteInput {
+                name: "x".to_owned(),
+                index: 0,
+            });
+        }
+        if weight == 0 || x == 0.0 {
+            return Ok(());
+        }
+        self.add_finite_weighted_nonzero(x, weight);
+        Ok(())
+    }
+
+    /// Add `weight` exact copies of `x` with zero rounding error on finite inputs.
+    ///
+    /// Obeys IEEE-754 sticky non-finite semantics: for `weight >= 1` this matches calling
+    /// [`Self::add`] `weight` times, while for `weight == 0` a non-finite `x` records `NaN`
+    /// (`0 * (±Inf | NaN) = NaN`). Use [`Self::try_add_weighted_u64`] to fail closed instead.
+    #[inline]
+    pub fn add_weighted_u64(&mut self, x: f64, weight: u64) {
+        if !x.is_finite() {
+            self.record_non_finite(if weight == 0 { f64::NAN } else { x });
+            return;
+        }
+        if weight == 0 || x == 0.0 || self.non_finite.is_some() {
+            return;
+        }
+        self.add_finite_weighted_nonzero(x, weight);
     }
 
     #[cold]
@@ -300,6 +548,48 @@ impl ExactAccumulator {
         }
     }
 
+    #[inline]
+    fn add_finite_weighted_nonzero(&mut self, x: f64, weight: u64) {
+        let bits = x.to_bits();
+        let is_neg = (bits >> 63) != 0;
+        let (sig, shift) = integer_parts(bits);
+        let prod = u128::from(sig) * u128::from(weight);
+        let w = shift / 64;
+        let b = shift % 64;
+        let (d0, d1, d2) = if b == 0 {
+            (prod as u64, (prod >> 64) as u64, 0_u64)
+        } else {
+            (
+                (prod as u64) << b,
+                (prod >> (64 - b)) as u64,
+                (prod >> (128 - b)) as u64,
+            )
+        };
+
+        let limbs = if is_neg { &mut self.neg } else { &mut self.pos };
+        let (s0, c0) = limbs[w].overflowing_add(d0);
+        limbs[w] = s0;
+        let mut carry = u64::from(c0);
+
+        let (s1a, c1a) = limbs[w + 1].overflowing_add(d1);
+        let (s1b, c1b) = s1a.overflowing_add(carry);
+        limbs[w + 1] = s1b;
+        carry = u64::from(c1a) + u64::from(c1b);
+
+        let (s2a, c2a) = limbs[w + 2].overflowing_add(d2);
+        let (s2b, c2b) = s2a.overflowing_add(carry);
+        limbs[w + 2] = s2b;
+        carry = u64::from(c2a) + u64::from(c2b);
+
+        let mut idx = w + 3;
+        while carry != 0 && idx < ACC_WORDS {
+            let (s, c) = limbs[idx].overflowing_add(carry);
+            limbs[idx] = s;
+            carry = u64::from(c);
+            idx += 1;
+        }
+    }
+
     /// Return the single correctly rounded (IEEE-754 round-to-nearest-even) finite `f64` sum,
     /// or `None` if a non-finite input was added or the exact sum overflows `f64::MAX`.
     #[must_use]
@@ -338,6 +628,114 @@ impl ExactAccumulator {
             .ok_or_else(|| Error::NumericalInstability {
                 detail: "exact superaccumulator finalized to a non-finite value".to_owned(),
             })
+    }
+
+    /// Return the single correctly rounded (IEEE-754 round-to-nearest-even) `f64` quotient
+    /// `sum / divisor` directly from the exact fixed-point limbs without intermediate rounding.
+    ///
+    /// Never panics: follows IEEE-754 rules for `divisor == 0` (`0 / 0 -> NaN`,
+    /// `±nonzero / 0 -> ±Inf`), preserves sticky non-finite states, rounds overflow to `±Inf`,
+    /// and rounds gradual underflow to signed `±0.0`. Use [`Self::try_finalize_div_u128`] for
+    /// fail-closed error reporting.
+    #[must_use]
+    pub fn finalize_div_u128(&self, divisor: u128) -> f64 {
+        if let Some(state) = self.non_finite {
+            return match state {
+                NonFiniteState::PosInf => f64::INFINITY,
+                NonFiniteState::NegInf => f64::NEG_INFINITY,
+                NonFiniteState::Nan => f64::NAN,
+            };
+        }
+        let Some((mag, sign, msb)) = difference(&self.pos, &self.neg) else {
+            return if divisor == 0 { f64::NAN } else { 0.0 };
+        };
+        if divisor == 0 {
+            return f64::from_bits(sign | f64::INFINITY.to_bits());
+        }
+
+        let d_lz = divisor.leading_zeros();
+        let d_msb = (127 - d_lz) as usize;
+        let d_norm = divisor << d_lz;
+        let m_top128 = if msb <= 127 {
+            ((u128::from(mag[1]) << 64) | u128::from(mag[0])) << (127 - msb)
+        } else {
+            extract_bits_128(&mag, msb - 127)
+        };
+        let k = (msb as i32 - d_msb as i32) - i32::from(m_top128 < d_norm);
+        let e = k - 1074;
+        if e > 1023 {
+            return f64::from_bits(sign | f64::INFINITY.to_bits());
+        }
+        if e < -1075 {
+            return f64::from_bits(sign);
+        }
+
+        let s_q = (k - 52).max(0) as usize;
+        let (n_hi, n_lo, dropped_sticky) = if s_q == 0 {
+            let m_lo = u128::from(mag[0]) | (u128::from(mag[1]) << 64);
+            let m_hi = mag[2];
+            ((m_hi << 1) | ((m_lo >> 127) as u64), m_lo << 1, false)
+        } else {
+            let (hi, lo) = extract_bits_192(&mag, s_q - 1);
+            (hi, lo, s_q >= 2 && has_any_bit_below(&mag, s_q - 1))
+        };
+
+        let (q2, r) = if n_hi == 0 {
+            ((n_lo / divisor) as u64, n_lo % divisor)
+        } else {
+            let s = d_lz;
+            let (n2, n10) = if s == 0 {
+                (n_hi, n_lo)
+            } else {
+                ((n_hi << s) | ((n_lo >> (128 - s)) as u64), n_lo << s)
+            };
+            let d_hi = d_norm >> 64;
+            let u_hi = (u128::from(n2) << 64) | (n10 >> 64);
+            let q_hat = (u_hi / d_hi) as u64;
+            let (p2, p10) = mul_u64_u128(q_hat, d_norm);
+            if (p2, p10) > (n2, n10) {
+                (q_hat - 1, n10.wrapping_sub(p10).wrapping_add(d_norm) >> s)
+            } else {
+                (q_hat, n10.wrapping_sub(p10) >> s)
+            }
+        };
+
+        let q = q2 >> 1;
+        let halfway = (q2 & 1) != 0;
+        let sticky = (r != 0) || dropped_sticky;
+        let sig = q + u64::from(halfway && (sticky || (q & 1) != 0));
+        let exp = (e + 1022).max(0) as u64;
+        f64::from_bits(sign | ((exp << 52) + sig))
+    }
+
+    /// Return the single correctly rounded finite `f64` quotient `sum / divisor`, failing
+    /// closed on zero divisor, sticky non-finite state, or overflow beyond `f64::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `divisor == 0`, [`Error::NonFiniteInput`] if a
+    /// non-finite value was previously accumulated, or [`Error::NumericalInstability`] if the
+    /// rounded quotient overflows `f64::MAX`.
+    pub fn try_finalize_div_u128(&self, divisor: u128) -> Result<f64> {
+        if divisor == 0 {
+            return Err(Error::InvalidInput {
+                detail: "exact superaccumulator divisor must be nonzero".to_owned(),
+            });
+        }
+        if self.non_finite.is_some() {
+            return Err(Error::NonFiniteInput {
+                name: "accumulator".to_owned(),
+                index: 0,
+            });
+        }
+        let q = self.finalize_div_u128(divisor);
+        if q.is_finite() {
+            Ok(q)
+        } else {
+            Err(Error::NumericalInstability {
+                detail: "exact superaccumulator quotient overflowed binary64".to_owned(),
+            })
+        }
     }
 }
 
@@ -757,6 +1155,50 @@ fn scaled_magnitude<const N: usize>(
 }
 
 #[inline]
+fn extract_bits_128(mag: &[u64], shift: usize) -> u128 {
+    let w = shift / 64;
+    let b = shift % 64;
+    let lo = u128::from(mag[w]);
+    let mid = u128::from(mag[w + 1]);
+    if b == 0 {
+        lo | (mid << 64)
+    } else {
+        let hi = u128::from(mag[w + 2]);
+        (lo >> b) | (mid << (64 - b)) | (hi << (128 - b))
+    }
+}
+
+#[inline]
+fn extract_bits_192(mag: &[u64], shift: usize) -> (u64, u128) {
+    let w = shift / 64;
+    let b = shift % 64;
+    let w0 = mag.get(w).copied().unwrap_or(0);
+    let w1 = mag.get(w + 1).copied().unwrap_or(0);
+    let w2 = mag.get(w + 2).copied().unwrap_or(0);
+    if b == 0 {
+        (w2, u128::from(w0) | (u128::from(w1) << 64))
+    } else {
+        let w3 = mag.get(w + 3).copied().unwrap_or(0);
+        let lo =
+            (u128::from(w0) >> b) | (u128::from(w1) << (64 - b)) | (u128::from(w2) << (128 - b));
+        let hi = (w2 >> b) | (w3 << (64 - b));
+        (hi, lo)
+    }
+}
+
+#[inline]
+fn mul_u64_u128(a: u64, b: u128) -> (u64, u128) {
+    let a128 = u128::from(a);
+    let b_lo = b & u128::from(u64::MAX);
+    let b_hi = b >> 64;
+    let p0 = a128 * b_lo;
+    let p1 = a128 * b_hi;
+    let (lo, carry) = p0.overflowing_add(p1 << 64);
+    let hi = ((p1 >> 64) + u128::from(carry)) as u64;
+    (hi, lo)
+}
+
+#[inline]
 fn extract_bits_53(mag: &[u64], shift: usize) -> u64 {
     let w = shift / 64;
     let b = shift % 64;
@@ -871,7 +1313,7 @@ impl NeumaierSum {
 }
 
 /// Deterministically sum a finite `f64` slice using a fast Neumaier pass with automatic
-/// fallback to the exact 2176-bit [`ExactAccumulator`] under catastrophic cancellation or
+/// fallback to the exact 2240-bit [`ExactAccumulator`] under catastrophic cancellation or
 /// intermediate overflow.
 ///
 /// This routine is a pure-safe scalar compensated / single-rounded primitive whose sequential
@@ -894,9 +1336,7 @@ pub fn neumaier_sum(values: &[f64]) -> Result<f64> {
     }
 
     let mut exact = ExactAccumulator::new();
-    for &x in values {
-        exact.add(x);
-    }
+    exact.add_slice_sticky(values);
     exact
         .finalize_checked()
         .ok_or_else(|| Error::NumericalInstability {
@@ -907,8 +1347,8 @@ pub fn neumaier_sum(values: &[f64]) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExactAccumulator, dd_add_with_err, neumaier_sum, scaled_triple_sum, sum_triple_products,
-        two_prod, two_sum,
+        ExactAccumulator, dd_add_with_err, neumaier_sum, quick_two_sum, scaled_triple_sum,
+        sum_triple_products, two_prod, two_prod_fma, two_sqr, two_sum,
     };
     use crate::Error;
 
@@ -1270,5 +1710,372 @@ mod tests {
             neumaier_sum(&[1.0, 2.0, f64::NEG_INFINITY]),
             Err(Error::NonFiniteInput { index: 2, .. })
         ));
+    }
+
+    #[test]
+    fn exact_accumulator_add_slice_atomic_and_sticky_automaton() {
+        let min_sub = f64::from_bits(1);
+
+        // Atomic rollback on both tiny (<= 32) and staging (> 32) slices.
+        for len in [5_usize, 64] {
+            let mut vals = vec![1.5_f64; len];
+            vals[0] = f64::MAX;
+            vals[len - 1] = -f64::MAX;
+
+            let mut acc = ExactAccumulator::new();
+            acc.add(min_sub);
+            acc.add_slice(&vals).unwrap();
+            let expected = (len - 2) as f64 * 1.5;
+            assert_eq!(acc.finalize(), expected);
+
+            for bad_idx in [0, len / 2, len - 1] {
+                let mut bad = vals.clone();
+                bad[bad_idx] = if bad_idx % 2 == 0 {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                };
+                let err = acc.add_slice(&bad).unwrap_err();
+                assert_eq!(
+                    err,
+                    Error::NonFiniteInput {
+                        name: "values".to_owned(),
+                        index: bad_idx,
+                    }
+                );
+                // Prior state must remain strictly untouched after rollback.
+                assert_eq!(acc.finalize(), expected);
+                assert!(!acc.has_non_finite());
+            }
+        }
+
+        // Single-pass sticky automaton: None -> PosInf -> Nan, None -> NegInf -> Nan, Nan absorbs.
+        let mut sticky = ExactAccumulator::new();
+        sticky.add_slice_sticky(&[f64::MAX, min_sub, -f64::MAX]);
+        assert_eq!(sticky.finalize(), min_sub);
+
+        sticky.add_slice_sticky(&[1.0, f64::INFINITY, 2.0, 3.0]);
+        assert_eq!(sticky.finalize(), f64::INFINITY);
+        sticky.add_slice_sticky(&[10.0, 20.0]);
+        assert_eq!(sticky.finalize(), f64::INFINITY);
+        sticky.add_slice_sticky(&[1.0, f64::NEG_INFINITY, 2.0]);
+        assert!(sticky.finalize().is_nan());
+        sticky.add_slice_sticky(&[1.0, f64::INFINITY]);
+        assert!(sticky.finalize().is_nan());
+
+        // Transition across +Inf and -Inf within a single slice must reach NaN.
+        sticky.reset();
+        sticky.add_slice_sticky(&[1.0, f64::INFINITY, 2.0, f64::NEG_INFINITY, 3.0]);
+        assert!(sticky.finalize().is_nan());
+
+        sticky.reset();
+        sticky.add_slice_sticky(&[1.0, f64::NEG_INFINITY, f64::INFINITY]);
+        assert!(sticky.finalize().is_nan());
+
+        sticky.reset();
+        sticky.add_slice_sticky(&[1.0, f64::NAN, f64::INFINITY]);
+        assert!(sticky.finalize().is_nan());
+    }
+
+    #[test]
+    fn exact_accumulator_weighted_u64_and_35_limb_headroom() {
+        let min_sub = f64::from_bits(1);
+
+        // Fail-closed validation even when weight == 0.
+        let mut acc = ExactAccumulator::new();
+        acc.add(42.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                acc.try_add_weighted_u64(bad, 0),
+                Err(Error::NonFiniteInput {
+                    name: "x".to_owned(),
+                    index: 0,
+                })
+            );
+            assert_eq!(acc.finalize(), 42.0);
+            assert!(!acc.has_non_finite());
+        }
+
+        // Sticky semantics: 0 * non_finite -> NaN; w >= 1 matches w-fold add.
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut s = ExactAccumulator::new();
+            s.add_weighted_u64(bad, 0);
+            assert!(s.finalize().is_nan());
+        }
+        let mut s = ExactAccumulator::new();
+        s.add_weighted_u64(f64::INFINITY, 7);
+        assert_eq!(s.finalize(), f64::INFINITY);
+        s.add_weighted_u64(1.0, u64::MAX);
+        assert_eq!(s.finalize(), f64::INFINITY);
+        s.add_weighted_u64(f64::NEG_INFINITY, 1);
+        assert!(s.finalize().is_nan());
+
+        // Zero weight and signed zero are exact no-ops.
+        acc.reset();
+        acc.try_add_weighted_u64(123.5, 0).unwrap();
+        acc.try_add_weighted_u64(-0.0, u64::MAX).unwrap();
+        acc.add_weighted_u64(0.0, u64::MAX);
+        assert_eq!(acc.finalize().to_bits(), 0);
+
+        // Exact shift alignment coverage (b = 0, 1, 11, 12, 61, 63) vs repeated add.
+        for (x, w) in [
+            (min_sub, 17_u64),
+            (pow2_f64(-1010), 19),
+            (pow2_f64(-1011), 23),
+            (1.0 + f64::EPSILON, 13),
+            (-f64::MAX, 5),
+            (f64::MAX, 5),
+        ] {
+            let mut weighted = ExactAccumulator::new();
+            weighted.try_add_weighted_u64(x, w).unwrap();
+            let mut direct = ExactAccumulator::new();
+            for _ in 0..w {
+                direct.add(x);
+            }
+            assert_eq!(weighted.finalize().to_bits(), direct.finalize().to_bits());
+        }
+
+        // 35-limb overflow boundary: >= 2^15 terms of (f64::MAX, u64::MAX) exceed 2^2176
+        // (overflowing 34 limbs) yet stay exact in 35 limbs with exact division and cancellation.
+        let reps: usize = if cfg!(miri) { 64 } else { 20_000 };
+        let mut wide = ExactAccumulator::new();
+        for _ in 0..reps {
+            wide.try_add_weighted_u64(f64::MAX, u64::MAX).unwrap();
+        }
+        let total_w = (reps as u128) * u128::from(u64::MAX);
+        assert_eq!(wide.try_finalize_div_u128(total_w).unwrap(), f64::MAX);
+        wide.add(min_sub);
+        for _ in 0..reps {
+            wide.try_add_weighted_u64(-f64::MAX, u64::MAX).unwrap();
+        }
+        assert_eq!(wide.finalize(), min_sub);
+    }
+
+    #[test]
+    fn exact_accumulator_finalize_div_u128_exact_rne_and_wide_divisors() {
+        let min_sub = f64::from_bits(1);
+        let max_sub = f64::from_bits((1_u64 << 52) - 1);
+
+        // Zero divisor and non-finite fail-closed vs IEEE sticky behavior.
+        let mut acc = ExactAccumulator::new();
+        assert!(matches!(
+            acc.try_finalize_div_u128(0),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(acc.finalize_div_u128(0).is_nan());
+        assert_eq!(acc.finalize_div_u128(1).to_bits(), 0);
+        assert_eq!(acc.try_finalize_div_u128(u128::MAX).unwrap().to_bits(), 0);
+
+        acc.add(1.0);
+        assert_eq!(acc.finalize_div_u128(0), f64::INFINITY);
+        acc.reset();
+        acc.add(-1.0);
+        assert_eq!(acc.finalize_div_u128(0), f64::NEG_INFINITY);
+
+        for (bad, expect_inf) in [
+            (f64::INFINITY, Some(f64::INFINITY)),
+            (f64::NEG_INFINITY, Some(f64::NEG_INFINITY)),
+            (f64::NAN, None),
+        ] {
+            acc.reset();
+            acc.add(bad);
+            assert!(matches!(
+                acc.try_finalize_div_u128(0),
+                Err(Error::InvalidInput { .. })
+            ));
+            assert!(matches!(
+                acc.try_finalize_div_u128(5),
+                Err(Error::NonFiniteInput { .. })
+            ));
+            let got = acc.finalize_div_u128(5);
+            match expect_inf {
+                Some(inf) => assert_eq!(got, inf),
+                None => assert!(got.is_nan()),
+            }
+        }
+
+        // Normal exact RNE midpoints and sticky bits.
+        acc.reset();
+        acc.add(2.0);
+        acc.add(f64::EPSILON);
+        assert_eq!(acc.try_finalize_div_u128(2).unwrap(), 1.0);
+        acc.add(min_sub);
+        assert_eq!(acc.try_finalize_div_u128(2).unwrap(), 1.0 + f64::EPSILON);
+
+        acc.reset();
+        acc.add(2.0);
+        acc.add(3.0 * f64::EPSILON);
+        assert_eq!(
+            acc.try_finalize_div_u128(2).unwrap(),
+            1.0 + 2.0 * f64::EPSILON
+        );
+
+        // Subnormal midpoints, signed gradual underflow, and subnormal -> normal carry.
+        acc.reset();
+        acc.add(min_sub);
+        assert_eq!(acc.try_finalize_div_u128(2).unwrap().to_bits(), 0);
+        assert_eq!(acc.try_finalize_div_u128(3).unwrap().to_bits(), 0);
+
+        acc.reset();
+        acc.add(-min_sub);
+        assert_eq!(
+            acc.try_finalize_div_u128(2).unwrap().to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(
+            acc.try_finalize_div_u128(3).unwrap().to_bits(),
+            (-0.0_f64).to_bits()
+        );
+
+        acc.reset();
+        acc.try_add_weighted_u64(min_sub, 3).unwrap();
+        assert_eq!(acc.try_finalize_div_u128(2).unwrap(), 2.0 * min_sub);
+        assert_eq!(acc.try_finalize_div_u128(5).unwrap(), min_sub);
+
+        acc.reset();
+        acc.try_add_weighted_u64(max_sub, 2).unwrap();
+        acc.add(min_sub);
+        assert_eq!(acc.try_finalize_div_u128(2).unwrap(), f64::MIN_POSITIVE);
+
+        // Overflow boundary at f64::MAX + 0.5 ULP (tie rounds to even = +Inf).
+        acc.reset();
+        acc.try_add_weighted_u64(f64::MAX, 2).unwrap();
+        acc.add(pow2_f64(971));
+        assert_eq!(acc.finalize_div_u128(2), f64::INFINITY);
+        assert!(matches!(
+            acc.try_finalize_div_u128(2),
+            Err(Error::NumericalInstability { .. })
+        ));
+        acc.add(-min_sub);
+        assert_eq!(acc.try_finalize_div_u128(2).unwrap(), f64::MAX);
+
+        // Wide u128 divisors (D > 2^74), including q_hat == q2 + 1 decrement path and exact ties.
+        acc.reset();
+        acc.add(pow2_f64(128));
+        let d_qhat_dec = (1_u128 << 127) | u128::from(u64::MAX);
+        assert_eq!(acc.try_finalize_div_u128(d_qhat_dec).unwrap(), 2.0);
+        acc.add(-1.0);
+        assert_eq!(acc.try_finalize_div_u128(u128::MAX).unwrap(), 1.0);
+
+        // Exact tie at 2.0 - 0.5*eps = (2^128 - 2^20) / (2^127 + 2^73) with d_lz == 0.
+        let d_tie_127 = (1_u128 << 127) + (1_u128 << 73);
+        acc.reset();
+        acc.add(pow2_f64(128));
+        acc.add(-pow2_f64(20));
+        assert_eq!(acc.try_finalize_div_u128(d_tie_127).unwrap(), 2.0);
+        acc.add(-min_sub);
+        assert_eq!(
+            acc.try_finalize_div_u128(d_tie_127).unwrap(),
+            2.0 - f64::EPSILON
+        );
+
+        // Exact tie with shifted wide divisor (d_lz == 27).
+        let d_tie_100 = (1_u128 << 100) + (1_u128 << 46);
+        acc.reset();
+        acc.add(pow2_f64(101));
+        acc.add(-pow2_f64(-7));
+        assert_eq!(acc.try_finalize_div_u128(d_tie_100).unwrap(), 2.0);
+        acc.add(-min_sub);
+        assert_eq!(
+            acc.try_finalize_div_u128(d_tie_100).unwrap(),
+            2.0 - f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn eft_two_prod_two_sqr_and_quick_two_sum_match_fma_bit_for_bit() {
+        let min_sub = f64::from_bits(1);
+        let max_sub = f64::from_bits((1_u64 << 52) - 1);
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            min_sub,
+            -min_sub,
+            max_sub,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            pow2_f64(-1000),
+            -pow2_f64(-1000),
+            1.5 * pow2_f64(-538),
+            -1.5 * pow2_f64(-538),
+            pow2_f64(-538),
+            pow2_f64(-537),
+            (1.0 + pow2_f64(-27)) * pow2_f64(-500),
+            (1.0 + pow2_f64(-26)) * pow2_f64(-500),
+            (1.0 + pow2_f64(-27)) * pow2_f64(-485),
+            (1.0 + pow2_f64(-27)) * pow2_f64(-484),
+            1.0 + pow2_f64(-27),
+            -(1.0 + pow2_f64(-26)),
+            core::f64::consts::PI,
+            (1.0 + pow2_f64(-27)) * pow2_f64(510),
+            (1.0 + pow2_f64(-27)) * pow2_f64(511),
+            (1.0 + pow2_f64(-27)) * pow2_f64(995),
+            (1.0 + pow2_f64(-27)) * pow2_f64(996),
+            1e300,
+            -1e300,
+            1e-300,
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+
+        let assert_f64_bits_eq = |got: f64, expected: f64| {
+            if expected.is_nan() {
+                assert!(got.is_nan(), "expected NaN, got {got}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "mismatch: got {got} ({:#018x}) vs expected {expected} ({:#018x})",
+                    got.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        };
+
+        for &a in &values {
+            let (sq_hi, sq_lo) = two_sqr(a);
+            let (ref_hi, ref_lo) = two_prod_fma(a, a);
+            assert_f64_bits_eq(sq_hi, ref_hi);
+            assert_f64_bits_eq(sq_lo, ref_lo);
+
+            for &b in &values {
+                let (p_hi, p_lo) = two_prod(a, b);
+                let (f_hi, f_lo) = two_prod_fma(a, b);
+                assert_f64_bits_eq(p_hi, f_hi);
+                assert_f64_bits_eq(p_lo, f_lo);
+            }
+        }
+
+        // Signed-zero regression checks: exact cancellations yield +0.0 while negative
+        // nonzero underflow yields -0.0, matching hardware `f64::mul_add` bit-for-bit.
+        assert_eq!(two_prod(-0.0, 1.0).1.to_bits(), 0);
+        assert_eq!(two_prod(1.0, -0.0).1.to_bits(), 0);
+        assert_eq!(two_prod(-1.0, 1.0).1.to_bits(), 0);
+        assert_eq!(two_prod(-(1.0 + pow2_f64(-26)), 1.0).1.to_bits(), 0);
+        assert_eq!(
+            two_prod(-pow2_f64(-1000), pow2_f64(-1000)).1.to_bits(),
+            (-0.0_f64).to_bits()
+        );
+
+        // Verify `quick_two_sum` matches `two_sum` whenever `|a| >= |b|` or `a == 0.0`.
+        for (a, b) in [
+            (0.0, 1.5),
+            (0.0, -min_sub),
+            (1.0, pow2_f64(-53)),
+            (-1.0, pow2_f64(-53)),
+            (1e100, 1e-100),
+            (f64::MIN_POSITIVE, min_sub),
+            (1.0, -1.0),
+        ] {
+            let (q_hi, q_lo) = quick_two_sum(a, b);
+            let (t_hi, t_lo) = two_sum(a, b);
+            assert_eq!(q_hi.to_bits(), t_hi.to_bits());
+            assert_eq!(q_lo.to_bits(), t_lo.to_bits());
+        }
     }
 }

@@ -938,6 +938,47 @@ impl Drop for TempScript {
     }
 }
 
+pub(super) fn run_python_oracle(
+    script_src: &str,
+    payload: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    // Write the embedded oracle script to a scoped temp file rather than passing it via `-c`
+    // because the script exceeds Windows' 32 KiB `CreateProcessW` command-line limit (`os error 206`).
+    let script = TempScript::create(script_src)?;
+
+    let mut cmd = if std::path::Path::new("crates/linearspan-bench/.venv/bin/python3").is_file() {
+        Command::new("crates/linearspan-bench/.venv/bin/python3")
+    } else if std::path::Path::new("crates/linearspan-bench/.venv/Scripts/python.exe").is_file() {
+        Command::new("crates/linearspan-bench/.venv/Scripts/python.exe")
+    } else if std::path::Path::new(".venv/bin/python3").is_file() {
+        Command::new(".venv/bin/python3")
+    } else if std::path::Path::new(".venv/Scripts/python.exe").is_file() {
+        Command::new(".venv/Scripts/python.exe")
+    } else {
+        Command::new("python3")
+    };
+    let mut child = cmd
+        .arg(&script.path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("starting python3 with NumPy/SciPy for {label}: {e}"))?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing stdin"))
+        .and_then(|mut pipe| pipe.write_all(payload));
+    let status = child
+        .wait()
+        .map_err(|e| format!("waiting for python3 ({label}): {e}"))?;
+    drop(script);
+    if !status.success() {
+        return Err(format!("{label} failed ({status})"));
+    }
+    sent.map_err(|e| format!("sending fixtures to python3 ({label}): {e}"))?;
+    Ok(())
+}
+
 pub(crate) fn run() -> Result<bool, String> {
     let mut fixtures = Fixtures::default();
     fixtures
@@ -969,38 +1010,11 @@ pub(crate) fn run() -> Result<bool, String> {
     fixtures.v014_exact()?;
     fixtures.wave3_exact()?;
 
-    // Write the embedded oracle script to a scoped temp file rather than passing it via `-c`
-    // because the script exceeds Windows' 32 KiB `CreateProcessW` command-line limit (`os error 206`).
-    let script = TempScript::create(include_str!("../../../tools/oracles/scipy_oracles.py"))?;
-
-    let mut cmd = if std::path::Path::new("crates/linearspan-bench/.venv/bin/python3").is_file() {
-        Command::new("crates/linearspan-bench/.venv/bin/python3")
-    } else if std::path::Path::new("crates/linearspan-bench/.venv/Scripts/python.exe").is_file() {
-        Command::new("crates/linearspan-bench/.venv/Scripts/python.exe")
-    } else if std::path::Path::new(".venv/bin/python3").is_file() {
-        Command::new(".venv/bin/python3")
-    } else if std::path::Path::new(".venv/Scripts/python.exe").is_file() {
-        Command::new(".venv/Scripts/python.exe")
-    } else {
-        Command::new("python3")
-    };
-    let mut child = cmd
-        .arg(&script.path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("starting python3 with NumPy/SciPy: {e}"))?;
-    let sent = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("missing stdin"))
-        .and_then(|mut pipe| pipe.write_all(&fixtures.0));
-    let status = child
-        .wait()
-        .map_err(|e| format!("waiting for python3: {e}"))?;
-    drop(script);
-    if !status.success() {
-        return Err(format!("NumPy/SciPy oracle suite failed ({status})"));
-    }
-    sent.map_err(|e| format!("sending fixtures to python3: {e}"))?;
+    run_python_oracle(
+        include_str!("../../../tools/oracles/scipy_oracles.py"),
+        &fixtures.0,
+        "NumPy/SciPy oracle suite",
+    )?;
+    wave4::run_wave4_exact_and_scipy_oracles()?;
     Ok(true)
 }

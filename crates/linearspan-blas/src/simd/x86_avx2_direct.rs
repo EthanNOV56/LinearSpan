@@ -527,6 +527,46 @@ impl GramAvx2 {
         super::x86_avx2::has_avx2_fma().then_some(Self(()))
     }
 
+    /// Monotone upper bound (in `f64` elements) on scratch required by `try_gram` for any
+    /// subproblem with `n' <= n` features and `k' <= k` samples under `par`.
+    pub(super) fn scratch_elems(n: usize, k: usize, par: Par) -> usize {
+        if n == 0 || k == 0 {
+            return 0;
+        }
+        let tall_row = if k >= GRAM_DEPTH * GRAM_PARTS {
+            let n_tall = n.min(64);
+            GRAM_PARTS * n_tall * n_tall
+        } else {
+            0
+        };
+        let col_major = if k < GRAM_PARTS * ROW_GRAM_DEPTH {
+            0
+        } else {
+            let p_eff = n.min(ROW_GRAM_MAX_N).min((k / GRAM_PARTS / MR) * MR);
+            if p_eff == 0 {
+                0
+            } else {
+                let n_pad = p_eff.next_multiple_of(MR);
+                let (c_elems, pack_elems) = (n_pad * p_eff, n_pad * (ROW_GRAM_DEPTH | 1));
+                #[cfg(feature = "rayon")]
+                let workers =
+                    super::packing_par::resolve_blis_par_slabs(p_eff, p_eff, k, true, par, k);
+                #[cfg(not(feature = "rayon"))]
+                let workers = {
+                    let _ = par;
+                    1
+                };
+                let active = workers.min(GRAM_PARTS);
+                if active <= 1 {
+                    2 * c_elems + pack_elems
+                } else {
+                    GRAM_PARTS * c_elems + active * pack_elems
+                }
+            }
+        };
+        tall_row.max(col_major)
+    }
+
     /// Full replacement XᵀX or XᵀWX using A = Xᵀ. Dimensions, weights and
     /// finite inputs have already been checked by the public entry point.
     pub(super) fn try_gram(
@@ -535,7 +575,7 @@ impl GramAvx2 {
         a: MatRef<'_, f64>,
         weights: Option<&[f64]>,
         par: Par,
-        ws: &mut Workspace,
+        ws: &mut dyn crate::blas3::PackingScratch,
     ) -> linearspan_core::Result<bool> {
         let (n, k) = a.shape();
         if n == 0 || k == 0 {
@@ -592,7 +632,12 @@ impl GramAvx2 {
         }
         // Bounded by 64 * 64 * 8 doubles. Since n is a multiple of four,
         // every disjoint part starts on a 64-byte boundary.
-        let (partials, _) = ws.try_alloc::<f64>(GRAM_PARTS * n * n)?;
+        let needed = GRAM_PARTS * n * n;
+        let frame = ws.packing_frame(needed)?;
+        if frame.remaining_bytes() < Workspace::bytes_for::<f64>(needed)? {
+            return Ok(false);
+        }
+        let (partials, _) = frame.try_alloc::<f64>(needed)?;
         let pieces = partials.chunks_exact_mut(n * n).enumerate();
         let vector_end = k / 4 * 4;
         let blocks = vector_end.div_ceil(GRAM_DEPTH);
@@ -646,7 +691,7 @@ impl GramAvx2 {
         shape: (usize, usize),
         weights: Option<&[f64]>,
         par: Par,
-        ws: &mut Workspace,
+        ws: &mut dyn crate::blas3::PackingScratch,
     ) -> linearspan_core::Result<bool> {
         let (n, k) = shape;
         let n_pad = n.next_multiple_of(MR);
@@ -673,7 +718,12 @@ impl GramAvx2 {
 
         let active = workers.min(GRAM_PARTS);
         if active <= 1 {
-            let (scratch, _) = ws.try_alloc::<f64>(2 * c_elems + pack_elems)?;
+            let needed = 2 * c_elems + pack_elems;
+            let frame = ws.packing_frame(needed)?;
+            if frame.remaining_bytes() < Workspace::bytes_for::<f64>(needed)? {
+                return Ok(false);
+            }
+            let (scratch, _) = frame.try_alloc::<f64>(needed)?;
             let (sum, rest) = scratch.split_at_mut(c_elems);
             let (part_buf, pack_raw) = rest.split_at_mut(c_elems);
             let pack_a = pack_raw.as_chunks_mut::<MR>().0;
@@ -692,7 +742,12 @@ impl GramAvx2 {
             return Ok(commit_padded_gram(sum, n, n_pad, &mut out));
         }
 
-        let (scratch, _) = ws.try_alloc::<f64>(GRAM_PARTS * c_elems + active * pack_elems)?;
+        let needed = GRAM_PARTS * c_elems + active * pack_elems;
+        let frame = ws.packing_frame(needed)?;
+        if frame.remaining_bytes() < Workspace::bytes_for::<f64>(needed)? {
+            return Ok(false);
+        }
+        let (scratch, _) = frame.try_alloc::<f64>(needed)?;
         let (partials, pack_all) = scratch.split_at_mut(GRAM_PARTS * c_elems);
         let queue = std::sync::Mutex::new(partials.chunks_exact_mut(c_elems).enumerate());
         let scratch_pool = std::sync::Mutex::new(pack_all.chunks_exact_mut(pack_elems));

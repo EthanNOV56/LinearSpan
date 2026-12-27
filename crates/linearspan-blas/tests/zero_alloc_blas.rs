@@ -14,13 +14,15 @@ use linearspan_blas::{
     apply_block_householder_transpose_left_in_place, apply_givens_cols, apply_givens_rows,
     argmax_abs, asum, axpy_f32_to_f64, build_block_householder_t, compensated_dot,
     compensated_gemv_into, compensated_gemv_t_into, compensated_sym_lower_residual_eft,
-    compensated_symv_lower_into, dot_f32, frobenius_inner, gemm_into, gemmt_lower_into,
-    gemmt_lower_into_with_frame, gemmt_upper_into, gemmt_upper_into_with_frame,
-    gemmt_workspace_bytes, gemv_into, gemv_t_into, ger_into, givens_rotation, gram_xtwx_into,
-    gram_xtx_into, hadamard_mul_into, householder_reflector, l1d_tile_row_stride, mat_add_into,
-    mat_axpy_in_place, mat_scal_in_place, mat_sub_into, mirror_lower_to_upper_in_place,
-    mirror_upper_to_lower_in_place, nrm2, quad_form, scale_into, sum, sum_f32_to_f64,
-    symmetrize_in_place, symv_into, syr_into, syr2_into, syrk_into, syrk_plus_diag_into, trace,
+    compensated_symv_lower_into, dd_add_lanes_in_place, dd_add_sq_lanes_in_place, dot_f32,
+    frobenius_inner, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame, gemmt_upper_into,
+    gemmt_upper_into_with_frame, gemmt_workspace_bytes, gemv_into, gemv_t_into, ger_into,
+    givens_rotation, gram_xtwx_into, gram_xtx_into, gram_xtx_into_with_frame,
+    gram_xtx_workspace_bytes, hadamard_mul_into, householder_reflector, l1d_tile_row_stride,
+    mat_add_into, mat_axpy_in_place, mat_scal_in_place, mat_sub_into,
+    mirror_lower_to_upper_in_place, mirror_upper_to_lower_in_place, nrm2,
+    pack_row_major_to_stb_tile, quad_form, scale_into, sum, sum_f32_to_f64, symmetrize_in_place,
+    symv_into, syr_into, syr2_into, syrk_into, syrk_plus_diag_into, trace,
     transpose_tile_col_to_row, transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
     transpose_tile_row_to_col_widening, trmm_lower_left_in_place, trmm_lower_left_into,
     trmm_lower_lower_in_place, trmm_lower_lower_into, trmm_lower_t_right_in_place,
@@ -28,8 +30,9 @@ use linearspan_blas::{
     trsm_lower_left_in_place, trsm_lower_t_left_in_place, trsm_lower_t_right_in_place,
     trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsm_upper_right_in_place,
     trsm_upper_t_left_in_place, trsv_lower_in_place, trsv_lower_t_in_place,
-    trsv_unit_lower_in_place, trsv_upper_in_place, trsv_upper_t_in_place, vec_add_in_place,
-    vec_add_into, vec_sub_in_place, vec_sub_into, weighted_dot, xpby,
+    trsv_unit_lower_in_place, trsv_upper_in_place, trsv_upper_t_in_place,
+    unpack_stb_tile_to_row_major, vec_add_in_place, vec_add_into, vec_sub_in_place, vec_sub_into,
+    weighted_dot, with_fma, xpby,
 };
 use linearspan_core::{Execution, Mat, MatMut, Par, Workspace};
 
@@ -1346,6 +1349,109 @@ fn main() {
         });
         #[cfg(not(feature = "rayon"))]
         let _ = (&glo_seq, &gup_cm_seq);
+    }
+
+    // 11. Wave 4 BLAS primitives (`with_fma`, `dd_add_lanes_in_place`, `dd_add_sq_lanes_in_place`,
+    //     `pack_row_major_to_stb_tile`, `unpack_stb_tile_to_row_major`, and
+    //     `gram_xtx_into_with_frame`) perform strictly 0 heap allocations.
+    {
+        let n_eft = if cfg!(miri) { 17 } else { 137 };
+        let eft_x: Vec<f64> = (0..n_eft)
+            .map(|i| ((i * 19 + 5) % 83) as f64 * 0.25 - 10.0)
+            .collect();
+        let mut s_hi = vec![0.0_f64; n_eft];
+        let mut s_lo = vec![0.0_f64; n_eft];
+        let mut q_hi = vec![0.0_f64; n_eft];
+        let mut q_lo = vec![0.0_f64; n_eft];
+        let a_edge = -2.0_f64.powi(1022) + 2.0_f64.powi(970);
+
+        let stb_rows = if cfg!(miri) { 9 } else { 33 };
+        let stb_rs = 20_usize;
+        let stb_src: Vec<f64> = (0..stb_rows * stb_rs).map(|i| (i as f64) * 0.125).collect();
+        let mut stb_dst = vec![0.0_f64; stb_rows * stb_rs];
+        let mut tile4 = vec![0.0_f64; stb_rows * 4];
+        let mut tile8 = vec![0.0_f64; stb_rows * 8];
+        let mut tile16 = vec![0.0_f64; stb_rows * 16];
+
+        let (gn, gp) = if cfg!(miri) { (64, 16) } else { (1024, 128) };
+        let gx = Mat::from_fn_row_major(gn, gp, |i, j| ((i * 7 + j * 11) % 37) as f64 * 0.05 - 0.8);
+        let mut gout = Mat::<f64>::zeros(gp, gp);
+        let gbytes = gram_xtx_workspace_bytes(gn, gp, Par::Seq).unwrap();
+        let mut gframe_ws = Workspace::with_capacity_bytes(gbytes).unwrap();
+        let gframe_cap = gframe_ws.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            let fma_val = with_fma(
+                #[inline(always)]
+                || {
+                    let mut acc = 0.0_f64;
+                    for &v in &eft_x {
+                        acc = v.mul_add(v, acc);
+                    }
+                    acc
+                },
+            );
+            assert!(fma_val.is_finite());
+
+            s_hi.fill(0.0);
+            s_lo.fill(0.0);
+            q_hi.fill(0.0);
+            q_lo.fill(0.0);
+            dd_add_lanes_in_place(&mut s_hi, &mut s_lo, &eft_x).unwrap();
+            dd_add_sq_lanes_in_place(&mut s_hi, &mut s_lo, &mut q_hi, &mut q_lo, &eft_x).unwrap();
+            // Slow top-binade rescue path must also perform 0 heap allocations.
+            let mut r_hi = [a_edge];
+            let mut r_lo = [0.0];
+            dd_add_lanes_in_place(&mut r_hi, &mut r_lo, &[f64::MAX]).unwrap();
+            assert_eq!(r_lo[0], -2.0_f64.powi(970));
+
+            pack_row_major_to_stb_tile::<4>(&stb_src, stb_rows, stb_rs, 1, 3, 0, &mut tile4)
+                .unwrap();
+            unpack_stb_tile_to_row_major::<4>(&tile4, stb_rows, &mut stb_dst, stb_rs, 1, 3)
+                .unwrap();
+            pack_row_major_to_stb_tile::<8>(&stb_src, stb_rows, stb_rs, 0, 8, 0, &mut tile8)
+                .unwrap();
+            unpack_stb_tile_to_row_major::<8>(&tile8, stb_rows, &mut stb_dst, stb_rs, 0, 8)
+                .unwrap();
+            pack_row_major_to_stb_tile::<16>(&stb_src, stb_rows, stb_rs, 2, 16, 0, &mut tile16)
+                .unwrap();
+            unpack_stb_tile_to_row_major::<16>(&tile16, stb_rows, &mut stb_dst, stb_rs, 2, 16)
+                .unwrap();
+
+            gram_xtx_into_with_frame(gout.as_mut(), gx.as_ref(), Par::Seq, gframe_ws.scope())
+                .unwrap();
+            gram_xtx_into_with_frame(
+                gout.as_mut().submatrix_mut(0, 0, 16, 16).unwrap(),
+                gx.as_ref().submatrix(0, 0, 32, 16).unwrap(),
+                Par::Seq,
+                gframe_ws.scope(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "Wave 4 BLAS primitives performed unexpected heap allocations"
+        );
+        assert_eq!(gframe_ws.capacity_bytes(), gframe_cap);
+
+        #[cfg(all(feature = "rayon", not(miri)))]
+        Par::Threads(2).with_batch(|batch| {
+            let pbytes = gram_xtx_workspace_bytes(gn, gp, batch).unwrap();
+            let mut pws = Workspace::with_capacity_bytes(pbytes).unwrap();
+            let pcap = pws.capacity_bytes();
+            let before_p = snapshot();
+            for _ in 0..3 {
+                gram_xtx_into_with_frame(gout.as_mut(), gx.as_ref(), batch, pws.scope()).unwrap();
+            }
+            assert_eq!(
+                snapshot(),
+                before_p,
+                "2T gram_xtx_into_with_frame allocated inside pre-sized frame"
+            );
+            assert_eq!(pws.capacity_bytes(), pcap);
+        });
     }
 }
 

@@ -824,7 +824,7 @@ pub(crate) fn syrk_scalar_into(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     rank_update_scalar(beta, c, alpha, a, None, true, par, ws)
 }
@@ -1096,10 +1096,11 @@ fn compact_gram(
     k: usize,
     n: usize,
     out: &mut [f64],
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     let blocks = n.div_ceil(4);
-    let (pack, _) = ws.try_alloc::<f64>(blocks * 4 * k)?;
+    let elems = blocks * 4 * k;
+    let (pack, _) = ws.packing_frame(elems)?.try_alloc::<f64>(elems)?;
     crate::blas1::with_fma(
         #[inline(always)]
         || {
@@ -1143,24 +1144,40 @@ fn compact_gram(
     Ok(())
 }
 
-/// Compute the symmetric Gram matrix $\text{out} \leftarrow X^\top X$ in place with exact
-/// bitwise symmetry and strictly `0` heap allocations after [`Workspace`] warm-up.
+/// Sufficient 64-byte aligned scratch capacity for [`gram_xtx_into_with_frame`] across all
+/// sample counts up to `nrows` and feature widths up to `ncols` with the same parallelism and
+/// worker context.
+///
+/// Monotonically bounds scalar SYRK, compact single-panel Gram, AVX2/AVX-512/NEON BLIS SYRK,
+/// and direct sample-partitioned tall-skinny Gram (`GramAvx2`) for both column-major and
+/// row-major inputs.
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
-/// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.
-///
-/// Returns [`Error::DimensionMismatch`] if `out` is not square or `x.ncols() != out.nrows()`,
-/// or [`Error::AllocationFailed`] if workspace growth fails.
-/// Returns [`Error::NumericalInstability`] when an extreme-scale entry
-/// would overflow or a nonzero value would round to zero. On that error
-/// the output can be partially written.
-pub fn gram_xtx_into<'exec>(
+/// Returns [`Error::AllocationFailed`] if the byte budget overflows `usize` or `isize::MAX`.
+pub fn gram_xtx_workspace_bytes<'exec>(
+    nrows: usize,
+    ncols: usize,
+    par: impl Into<Execution<'exec>>,
+) -> Result<usize> {
+    if nrows == 0 || ncols == 0 {
+        return Ok(0);
+    }
+    par.into().run(|par| {
+        let scalar = single_slab_scratch_elems(ncols, ncols, nrows)
+            * resolve_par_slabs(ncols, ncols, nrows, par, ncols);
+        let compact = round_up_4(ncols.min(NC)) * nrows.min(KC);
+        let simd = crate::simd::simd_scratch_elems(ncols, ncols, nrows, par, true);
+        let direct = crate::simd::gram_direct_scratch_elems(ncols, nrows, par);
+        Workspace::bytes_for::<f64>(scalar.max(compact).max(simd).max(direct))
+    })
+}
+
+fn gram_xtx_into_scratch<'exec>(
     mut out: MatMut<'_, f64>,
     x: MatRef<'_, f64>,
-    par: impl Into<Execution<'exec>>,
-    ws: &mut Workspace,
+    par: Execution<'exec>,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     let p = validate_square_mat(out.as_ref())?;
     if x.ncols() != p {
@@ -1189,10 +1206,51 @@ pub fn gram_xtx_into<'exec>(
         && let Some((src, ld)) = x.try_strided_col_major()
         && let Some(dst) = out.try_as_col_major_slice_mut()
     {
-        return par.into().run(|_| compact_gram(src, ld, k, p, dst, ws));
+        return par.run(|_| compact_gram(src, ld, k, p, dst, ws));
     }
-    par.into()
-        .run(|par| syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws))
+    par.run(|par| syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws))
+}
+
+/// Compute the symmetric Gram matrix $\text{out} \leftarrow X^\top X$ in place with exact
+/// bitwise symmetry and strictly `0` heap allocations after [`Workspace`] warm-up.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] if a logical factor byte count overflows `usize`.
+/// Returns [`Error::NonFiniteInput`] for non-finite coefficients or active entries.
+///
+/// Returns [`Error::DimensionMismatch`] if `out` is not square or `x.ncols() != out.nrows()`,
+/// or [`Error::AllocationFailed`] if workspace growth fails.
+/// Returns [`Error::NumericalInstability`] when an extreme-scale entry
+/// would overflow or a nonzero value would round to zero. On that error
+/// the output can be partially written.
+pub fn gram_xtx_into<'exec>(
+    out: MatMut<'_, f64>,
+    x: MatRef<'_, f64>,
+    par: impl Into<Execution<'exec>>,
+    ws: &mut Workspace,
+) -> Result<()> {
+    gram_xtx_into_scratch(out, x, par.into(), ws)
+}
+
+/// Compute the symmetric Gram matrix $\text{out} \leftarrow X^\top X$ in place as in
+/// [`gram_xtx_into`] using a caller-provided [`WorkspaceFrame`] (`0` heap allocations).
+///
+/// Reserve [`gram_xtx_workspace_bytes`] bytes for `frame` using the maximum `(nrows, ncols)` and
+/// matching parallelism policy; any smaller `(nrows' <= nrows, ncols' <= ncols)` subproblem fits
+/// inside the same frame.
+///
+/// # Errors
+///
+/// Checks the same shapes and inputs as [`gram_xtx_into`]. Returns [`Error::AllocationFailed`]
+/// without modifying `out` if `frame` cannot fit the selected kernel's scratch buffer.
+pub fn gram_xtx_into_with_frame<'exec>(
+    out: MatMut<'_, f64>,
+    x: MatRef<'_, f64>,
+    par: impl Into<Execution<'exec>>,
+    mut frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    gram_xtx_into_scratch(out, x, par.into(), &mut frame)
 }
 
 /// Compute the symmetric low-rank-plus-diagonal covariance matrix
@@ -1925,6 +1983,76 @@ mod tests {
                 Err(Error::NonFiniteInput { .. })
             ));
             assert_eq!(out, saved);
+        }
+    }
+
+    #[test]
+    fn gram_xtx_with_frame_covers_gram_avx2_subshapes_determinism_and_undersized_rollback() {
+        use super::{gram_xtx_into_with_frame, gram_xtx_workspace_bytes};
+
+        let mut ws = Workspace::new();
+        let (max_n, max_p) = if cfg!(miri) { (64, 19) } else { (1024, 128) };
+        let sub_shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(0, 0), (0, 5), (17, 19), (64, 16), (64, 19)]
+        } else {
+            &[(0, 0), (0, 5), (17, 19), (64, 64), (512, 64), (1024, 128)]
+        };
+
+        let pars: &[Par] = if cfg!(all(feature = "rayon", not(miri))) {
+            &[Par::Seq, Par::Threads(2), Par::Threads(4)]
+        } else {
+            &[Par::Seq]
+        };
+
+        for &par in pars {
+            let max_bytes = gram_xtx_workspace_bytes(max_n, max_p, par).unwrap();
+            let mut frame_ws = Workspace::with_capacity_bytes(max_bytes).unwrap();
+            for &(n, p) in sub_shapes {
+                let x_cm = Mat::from_fn(n, p, |i, j| ((i * 7 + j * 13) % 31) as f64 * 0.0625 - 0.9);
+                let x_rm = x_cm.to_row_major();
+                for xv in [x_cm.as_ref(), x_rm.as_ref()] {
+                    let mut got = Mat::from_fn(p, p, |_, _| f64::NAN);
+                    let mut seq_ref = Mat::from_fn(p, p, |_, _| f64::NAN);
+                    gram_xtx_into_with_frame(got.as_mut(), xv, par, frame_ws.scope()).unwrap();
+                    gram_xtx_into(seq_ref.as_mut(), xv, Par::Seq, &mut ws).unwrap();
+                    assert_bitwise_symmetric(got.as_ref());
+                    for j in 0..p {
+                        for i in 0..p {
+                            assert_eq!(
+                                got[(i, j)].to_bits(),
+                                seq_ref[(i, j)].to_bits(),
+                                "gram_xtx_into_with_frame parity mismatch n={n} p={p} par={par:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Non-destructive failure on genuinely under-sized frame leaves `out` untouched.
+        let (un, up) = if cfg!(miri) { (24, 24) } else { (64, 64) };
+        let x_u = Mat::from_fn(un, up, |i, j| ((i + j) % 13) as f64 * 0.1);
+        let mut out_u = Mat::from_fn(up, up, |i, j| (i * up + j + 1) as f64);
+        let saved_u = out_u.clone();
+        let req = gram_xtx_workspace_bytes(un, up, Par::Seq).unwrap();
+        assert!(req >= 64);
+        let mut tiny_ws = Workspace::with_capacity_bytes(0).unwrap();
+        assert!(matches!(
+            gram_xtx_into_with_frame(out_u.as_mut(), x_u.as_ref(), Par::Seq, tiny_ws.scope()),
+            Err(Error::AllocationFailed { .. })
+        ));
+        assert_eq!(out_u, saved_u);
+
+        // Tight frame (`bytes - 64`) either succeeds cleanly via SYRK fallback or fails without
+        // writing any entry of `out`.
+        let mut tight_ws = Workspace::with_capacity_bytes(req - 64).unwrap();
+        let res =
+            gram_xtx_into_with_frame(out_u.as_mut(), x_u.as_ref(), Par::Seq, tight_ws.scope());
+        if res.is_err() {
+            assert!(matches!(res, Err(Error::AllocationFailed { .. })));
+            assert_eq!(out_u, saved_u);
+        } else {
+            assert_bitwise_symmetric(out_u.as_ref());
         }
     }
 }

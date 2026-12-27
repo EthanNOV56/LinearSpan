@@ -109,6 +109,168 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
     blas::widen_f32_to_f64(&xf32, &mut widened).map_err(|e| e.to_string())?;
     let wid_ref: Vec<f64> = xf32.iter().map(|&v| f64::from(v)).collect();
 
+    // Runtime FMA region (`with_fma`) & SIMD multi-lane EFT (`dd_add[_sq]_lanes_in_place`).
+    let xs = x.as_slice();
+    let ys = y.as_slice();
+    let fma_dot = blas::with_fma(
+        #[inline(always)]
+        || {
+            xs.iter()
+                .zip(ys.iter())
+                .fold(0.0_f64, |acc, (&a, &b)| a.mul_add(b, acc))
+        },
+    );
+    let fma_dot_ref = xs
+        .iter()
+        .zip(ys.iter())
+        .fold(0.0_f64, |acc, (&a, &b)| a.mul_add(b, acc));
+    let fma_bits_ok = fma_dot.to_bits() == fma_dot_ref.to_bits();
+
+    let mut dd_hi = vec![1e16_f64; n];
+    let mut dd_lo = vec![0.0_f64; n];
+    let mut dd_hi_ref = dd_hi.clone();
+    let mut dd_lo_ref = dd_lo.clone();
+    blas::dd_add_lanes_in_place(&mut dd_hi, &mut dd_lo, xs).map_err(|e| e.to_string())?;
+    for ((hi, lo), &xi) in dd_hi_ref.iter_mut().zip(dd_lo_ref.iter_mut()).zip(xs) {
+        let (s, e) = linearspan::two_sum(*hi, xi);
+        (*hi, *lo) = linearspan::two_sum(s, *lo + e);
+    }
+    let dd_add_ok = dd_hi
+        .iter()
+        .zip(&dd_hi_ref)
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+        && dd_lo
+            .iter()
+            .zip(&dd_lo_ref)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+
+    let mut dds_hi = vec![0.0_f64; n];
+    let mut dds_lo = vec![0.0_f64; n];
+    let mut ddq_hi = vec![0.0_f64; n];
+    let mut ddq_lo = vec![0.0_f64; n];
+    let mut dds_hi_ref = dds_hi.clone();
+    let mut dds_lo_ref = dds_lo.clone();
+    let mut ddq_hi_ref = ddq_hi.clone();
+    let mut ddq_lo_ref = ddq_lo.clone();
+    blas::dd_add_sq_lanes_in_place(&mut dds_hi, &mut dds_lo, &mut ddq_hi, &mut ddq_lo, xs)
+        .map_err(|e| e.to_string())?;
+    for ((((hi, lo), qhi), qlo), &xi) in dds_hi_ref
+        .iter_mut()
+        .zip(dds_lo_ref.iter_mut())
+        .zip(ddq_hi_ref.iter_mut())
+        .zip(ddq_lo_ref.iter_mut())
+        .zip(xs)
+    {
+        let (s, e) = linearspan::two_sum(*hi, xi);
+        (*hi, *lo) = linearspan::two_sum(s, *lo + e);
+        let p_hi = xi * xi;
+        let p_lo = xi.mul_add(xi, -p_hi);
+        let (qs, qe) = linearspan::two_sum(*qhi, p_hi);
+        (*qhi, *qlo) = linearspan::two_sum(qs, (qe + p_lo) + *qlo);
+    }
+    let dd_sq_ok = dds_hi
+        .iter()
+        .zip(&dds_hi_ref)
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+        && dds_lo
+            .iter()
+            .zip(&dds_lo_ref)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        && ddq_hi
+            .iter()
+            .zip(&ddq_hi_ref)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        && ddq_lo
+            .iter()
+            .zip(&ddq_lo_ref)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+
+    // Bit-preserving RowMajor <-> STb pack/unpack across B in {4, 8, 16}.
+    let stb_nrows = 19_usize;
+    let stb_stride = 23_usize;
+    let stb_pad = 0xdead_beef_cafe_babe_u64;
+    let stb_guard = 0x55aa_55aa_55aa_55aa_u64;
+    let mut stb_src = vec![0.0_f64; stb_nrows * stb_stride];
+    for (idx, slot) in stb_src.iter_mut().enumerate() {
+        *slot = match idx % 11 {
+            0 => -0.0,
+            1 => f64::from_bits(1),
+            2 => f64::from_bits(0x7ff0_0000_0000_0123),
+            3 => f64::from_bits(0xfff8_0000_0000_4321),
+            _ => (idx as f64) * 0.25 - 17.5,
+        };
+    }
+    let mut tile4 = vec![0.0_f64; stb_nrows * 4];
+    let mut tile8 = vec![0.0_f64; stb_nrows * 8];
+    let mut tile16 = vec![0.0_f64; stb_nrows * 16];
+    let mut stb_dst = vec![f64::from_bits(stb_guard); stb_nrows * stb_stride];
+    blas::pack_row_major_to_stb_tile::<4>(
+        &stb_src, stb_nrows, stb_stride, 1, 3, stb_pad, &mut tile4,
+    )
+    .map_err(|e| e.to_string())?;
+    blas::unpack_stb_tile_to_row_major::<4>(&tile4, stb_nrows, &mut stb_dst, stb_stride, 1, 3)
+        .map_err(|e| e.to_string())?;
+    let mut stb_ok = true;
+    for r in 0..stb_nrows {
+        for c in 0..4 {
+            let want = if c < 3 {
+                stb_src[r * stb_stride + 1 + c].to_bits()
+            } else {
+                stb_pad
+            };
+            stb_ok &= tile4[r * 4 + c].to_bits() == want;
+        }
+        for c in 0..stb_stride {
+            let want = if (1..4).contains(&c) {
+                stb_src[r * stb_stride + c].to_bits()
+            } else {
+                stb_guard
+            };
+            stb_ok &= stb_dst[r * stb_stride + c].to_bits() == want;
+        }
+    }
+    stb_dst.fill(f64::from_bits(stb_guard));
+    blas::pack_row_major_to_stb_tile::<8>(
+        &stb_src, stb_nrows, stb_stride, 5, 8, stb_pad, &mut tile8,
+    )
+    .map_err(|e| e.to_string())?;
+    blas::unpack_stb_tile_to_row_major::<8>(&tile8, stb_nrows, &mut stb_dst, stb_stride, 5, 8)
+        .map_err(|e| e.to_string())?;
+    for r in 0..stb_nrows {
+        for c in 0..8 {
+            stb_ok &= tile8[r * 8 + c].to_bits() == stb_src[r * stb_stride + 5 + c].to_bits();
+            stb_ok &= stb_dst[r * stb_stride + 5 + c].to_bits()
+                == stb_src[r * stb_stride + 5 + c].to_bits();
+        }
+    }
+    stb_dst.fill(f64::from_bits(stb_guard));
+    blas::pack_row_major_to_stb_tile::<16>(
+        &stb_src,
+        stb_nrows,
+        stb_stride,
+        3,
+        13,
+        stb_pad,
+        &mut tile16,
+    )
+    .map_err(|e| e.to_string())?;
+    blas::unpack_stb_tile_to_row_major::<16>(&tile16, stb_nrows, &mut stb_dst, stb_stride, 3, 13)
+        .map_err(|e| e.to_string())?;
+    for r in 0..stb_nrows {
+        for c in 0..16 {
+            let want = if c < 13 {
+                stb_src[r * stb_stride + 3 + c].to_bits()
+            } else {
+                stb_pad
+            };
+            stb_ok &= tile16[r * 16 + c].to_bits() == want;
+        }
+        for c in 0..13 {
+            stb_ok &= stb_dst[r * stb_stride + 3 + c].to_bits()
+                == stb_src[r * stb_stride + 3 + c].to_bits();
+        }
+    }
+
     // Tile transposes (same logical shape 17x13, changing col-major <-> row-major layout).
     let src_cm = gen_dense(17, 13, 7104);
     let mut dst_rm = Mat::<f64>::zeros_row_major(17, 13);
@@ -148,15 +310,24 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
         .max(rel_vec_diff(&widened, &wid_ref))
         .max(rel_frob_diff_ls(dst_cm.as_ref(), src_cm.as_ref()))
         .max(rel_frob_diff_ls(dst_w_cm.as_ref(), expected_w.as_ref()))
-        .max(rel_frob_diff_ls(dst_w_rm.as_ref(), expected_w.as_ref()));
+        .max(rel_frob_diff_ls(dst_w_rm.as_ref(), expected_w.as_ref()))
+        .max(if fma_bits_ok && dd_add_ok && dd_sq_ok && stb_ok {
+            0.0
+        } else {
+            f64::INFINITY
+        });
 
     check_tol("BLAS-1 & tile transposes", e_b1, DENSE_TOL)?;
     runner.record_oracle(
         "BLAS-1 vector ops & tile transposes",
-        format!("max_err={e_b1:.2e}, argmax_ok={}", amax == amax_ref),
+        format!(
+            "max_err={e_b1:.2e}, argmax_ok={}, fma_dd_stb_ok={}",
+            amax == amax_ref,
+            fma_bits_ok && dd_add_ok && dd_sq_ok && stb_ok
+        ),
         e_b1,
         DENSE_TOL,
-        amax == amax_ref,
+        amax == amax_ref && fma_bits_ok && dd_add_ok && dd_sq_ok && stb_ok,
     );
 
     if runner.bench_enabled() {
@@ -200,6 +371,75 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 blas::transpose_tile_row_to_col_widening(src_f32_rm.as_ref(), dst_w_cm.as_mut())
                     .map_err(|e| e.to_string())?;
+                let r_fma = blas::with_fma(
+                    #[inline(always)]
+                    || {
+                        xs.iter()
+                            .zip(ys.iter())
+                            .fold(0.0_f64, |acc, (&a, &b)| a.mul_add(b, acc))
+                    },
+                );
+                dd_hi.fill(0.0);
+                dd_lo.fill(0.0);
+                blas::dd_add_lanes_in_place(&mut dd_hi, &mut dd_lo, xs)
+                    .map_err(|e| e.to_string())?;
+                dds_hi.fill(0.0);
+                dds_lo.fill(0.0);
+                ddq_hi.fill(0.0);
+                ddq_lo.fill(0.0);
+                blas::dd_add_sq_lanes_in_place(
+                    &mut dds_hi,
+                    &mut dds_lo,
+                    &mut ddq_hi,
+                    &mut ddq_lo,
+                    xs,
+                )
+                .map_err(|e| e.to_string())?;
+                blas::pack_row_major_to_stb_tile::<4>(
+                    &stb_src, stb_nrows, stb_stride, 1, 3, stb_pad, &mut tile4,
+                )
+                .map_err(|e| e.to_string())?;
+                blas::unpack_stb_tile_to_row_major::<4>(
+                    &tile4,
+                    stb_nrows,
+                    &mut stb_dst,
+                    stb_stride,
+                    1,
+                    3,
+                )
+                .map_err(|e| e.to_string())?;
+                blas::pack_row_major_to_stb_tile::<8>(
+                    &stb_src, stb_nrows, stb_stride, 5, 8, stb_pad, &mut tile8,
+                )
+                .map_err(|e| e.to_string())?;
+                blas::unpack_stb_tile_to_row_major::<8>(
+                    &tile8,
+                    stb_nrows,
+                    &mut stb_dst,
+                    stb_stride,
+                    5,
+                    8,
+                )
+                .map_err(|e| e.to_string())?;
+                blas::pack_row_major_to_stb_tile::<16>(
+                    &stb_src,
+                    stb_nrows,
+                    stb_stride,
+                    3,
+                    13,
+                    stb_pad,
+                    &mut tile16,
+                )
+                .map_err(|e| e.to_string())?;
+                blas::unpack_stb_tile_to_row_major::<16>(
+                    &tile16,
+                    stb_nrows,
+                    &mut stb_dst,
+                    stb_stride,
+                    3,
+                    13,
+                )
+                .map_err(|e| e.to_string())?;
                 black_box((
                     r1,
                     r2,
@@ -207,6 +447,7 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
                     r4,
                     r5,
                     r6,
+                    r_fma,
                     am,
                     &y_axpy_f32,
                     &y_axpy,
@@ -215,6 +456,9 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
                     &widened,
                     &dst_cm,
                     &dst_w_cm,
+                    &dd_hi,
+                    &ddq_hi,
+                    &stb_dst,
                 ));
                 Ok(())
             },
@@ -572,6 +816,15 @@ fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String>
         syrk_lower_into_with_frame(0.0, sl2.as_mut(), 1.0, a.as_ref(), Par::Seq, frame)
             .map_err(|e| e.to_string())?;
     }
+    let gx_bytes = blas::gram_xtx_workspace_bytes(n, n, Par::Seq).map_err(|e| e.to_string())?;
+    let mut gx_frame = Mat::zeros(n, n);
+    {
+        let frame = ws.try_scope(gx_bytes).map_err(|e| e.to_string())?;
+        blas::gram_xtx_into_with_frame(gx_frame.as_mut(), a.as_ref(), Par::Seq, frame)
+            .map_err(|e| e.to_string())?;
+    }
+    check_sym("gram_xtx_into_with_frame", gx_frame.as_ref())?;
+    let ata_f = a_f.transpose() * &a_f;
     blas::mirror_lower_to_upper_in_place(sl1.as_mut()).map_err(|e| e.to_string())?;
     blas::mirror_lower_to_upper_in_place(sl2.as_mut()).map_err(|e| e.to_string())?;
     let aat_f = &a_f * a_f.transpose();
@@ -710,6 +963,7 @@ fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String>
         .max(rel_frob_diff_ls(gt_up2.as_ref(), ab_up_ref.as_ref()))
         .max(rel_frob_diff_ls_vs_faer(sl1.as_ref(), aat_f.as_ref()))
         .max(rel_frob_diff_ls_vs_faer(sl2.as_ref(), aat_f.as_ref()))
+        .max(rel_frob_diff_ls_vs_faer(gx_frame.as_ref(), ata_f.as_ref()))
         .max(rel_frob_diff_ls_vs_faer(s2k.as_ref(), s2k_ref.as_ref()))
         .max(rel_frob_diff_ls_vs_faer(sym_m.as_ref(), sym_ref.as_ref()))
         .max(rel_scalar(tr_ls, tr_ref))
@@ -838,6 +1092,11 @@ fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String>
                     syrk_lower_into_with_frame(0.0, sl2.as_mut(), 1.0, a.as_ref(), Par::Seq, frame)
                         .map_err(|e| e.to_string())?;
                 }
+                {
+                    let frame = ws.try_scope(gx_bytes).map_err(|e| e.to_string())?;
+                    blas::gram_xtx_into_with_frame(gx_frame.as_mut(), a.as_ref(), Par::Seq, frame)
+                        .map_err(|e| e.to_string())?;
+                }
                 syr2k_lower_into(
                     0.0,
                     s2k.as_mut(),
@@ -937,7 +1196,7 @@ fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String>
                 let fi =
                     blas::frobenius_inner(a.as_ref(), b.as_ref()).map_err(|e| e.to_string())?;
                 black_box((
-                    tr, gp, hr, ma, ms, fi, &c_frame, &s2k, &tm_ll, &tr_ur, &c_hh,
+                    tr, gp, hr, ma, ms, fi, &c_frame, &gx_frame, &s2k, &tm_ll, &tr_ur, &c_hh,
                 ));
                 Ok(())
             },

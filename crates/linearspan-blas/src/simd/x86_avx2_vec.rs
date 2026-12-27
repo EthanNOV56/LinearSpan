@@ -22,10 +22,10 @@ use std::arch::x86_64::{
     _mm256_add_pd, _mm256_and_pd, _mm256_and_si256, _mm256_blendv_epi8, _mm256_castpd_si256,
     _mm256_castpd256_pd128, _mm256_castsi256_pd, _mm256_castsi256_ps, _mm256_cmpeq_epi32,
     _mm256_cmpeq_epi64, _mm256_cmpgt_epi64, _mm256_cvtps_pd, _mm256_extractf128_pd,
-    _mm256_fmadd_pd, _mm256_hadd_pd, _mm256_max_epu32, _mm256_min_epu32, _mm256_movemask_ps,
-    _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd,
-    _mm256_setr_epi64x, _mm256_setzero_pd, _mm256_setzero_si256, _mm256_storeu_si256,
-    _mm256_sub_pd,
+    _mm256_fmadd_pd, _mm256_hadd_pd, _mm256_loadu_si256, _mm256_max_epu32, _mm256_min_epu32,
+    _mm256_movemask_ps, _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_epi64x,
+    _mm256_set1_pd, _mm256_setr_epi64x, _mm256_setzero_pd, _mm256_setzero_si256,
+    _mm256_storeu_si256, _mm256_sub_pd,
 };
 
 use linearspan_core::{Error, Float, MatMut, Result};
@@ -1471,6 +1471,79 @@ pub(crate) fn try_axpy_f32_to_f64_avx2(alpha: f64, x: &[f32], y: &mut [f64]) -> 
     Some(unsafe { axpy_f32_to_f64_avx2_impl(alpha, x, y) })
 }
 
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn copy_bits_avx2(src: &[f64], dst: &mut [f64], w: usize) {
+    let ((s4, sr), (d4, dr)) = (src[..w].as_chunks::<4>(), dst[..w].as_chunks_mut::<4>());
+    for (s, d) in s4.iter().zip(d4) {
+        // SAFETY: `s` is a live `[f64; 4]` (32B); unaligned integer load; `avx2` active.
+        let v = unsafe { _mm256_loadu_si256(s.as_ptr().cast::<__m256i>()) };
+        // SAFETY: `d` is an exclusive `[f64; 4]` (32B); unaligned integer store; `avx2` active.
+        unsafe { _mm256_storeu_si256(d.as_mut_ptr().cast::<__m256i>(), v) };
+    }
+    let ((s2, s1), (d2, d1)) = (sr.as_chunks::<2>(), dr.as_chunks_mut::<2>());
+    if let (Some(sv), Some(dv)) = (s2.first(), d2.first_mut()) {
+        // SAFETY: `sv` is a live `[f64; 2]` (16B); unaligned integer load; SSE2 active.
+        let v = unsafe { _mm_loadu_si128(sv.as_ptr().cast::<__m128i>()) };
+        // SAFETY: `dv` is an exclusive `[f64; 2]` (16B); unaligned integer store; SSE2 active.
+        unsafe { _mm_storeu_si128(dv.as_mut_ptr().cast::<__m128i>(), v) };
+    }
+    d1.copy_from_slice(s1);
+}
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn stb_row<const PACK: bool>(src: &[f64], dst: &mut [f64], rm: usize, tb: usize, w: usize) {
+    if PACK {
+        copy_bits_avx2(&src[rm..], &mut dst[tb..], w);
+    } else {
+        copy_bits_avx2(&src[tb..], &mut dst[rm..], w);
+    }
+}
+#[target_feature(enable = "avx2,fma")]
+fn stb_avx2<const B: usize, const PACK: bool>(
+    src: &[f64],
+    dst: &mut [f64],
+    (n, rs, c0, bl): (usize, usize, usize, usize),
+    pad: u64,
+) {
+    if bl == B {
+        let n4 = n & !3;
+        for r in (0..n4).step_by(4) {
+            for k in 0..4 {
+                stb_row::<PACK>(src, dst, (r + k) * rs + c0, (r + k) * B, B);
+            }
+        }
+        for r in n4..n {
+            stb_row::<PACK>(src, dst, r * rs + c0, r * B, B);
+        }
+        return;
+    }
+    let pv = _mm256_set1_epi64x(pad as i64);
+    for r in 0..n {
+        if PACK {
+            for c in dst[r * B..r * B + B].as_chunks_mut::<4>().0 {
+                // SAFETY: `c` is an exclusive `[f64; 4]` (32B); unaligned store; `avx2` active.
+                unsafe { _mm256_storeu_si256(c.as_mut_ptr().cast::<__m256i>(), pv) };
+            }
+        }
+        stb_row::<PACK>(src, dst, r * rs + c0, r * B, bl);
+    }
+}
+#[inline]
+pub(super) fn try_stb_avx2<const B: usize, const PACK: bool>(
+    s: &[f64],
+    d: &mut [f64],
+    dims: (usize, usize, usize, usize),
+    pad: u64,
+) -> bool {
+    if !has_avx2_fma() {
+        return false;
+    }
+    // SAFETY: `has_avx2_fma()` verified `avx2`; caller validated `B in {4, 8, 16}` and slice spans.
+    unsafe { stb_avx2::<B, PACK>(s, d, dims, pad) };
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use linearspan_core::{Error, MatMut};
@@ -1852,5 +1925,62 @@ mod tests {
             Some(false)
         );
         assert_eq!(y_big, y_big_orig);
+    }
+
+    #[test]
+    fn avx2_stb_pack_unpack_preserves_special_bits_across_widths() {
+        if !has_avx2_fma() {
+            return;
+        }
+        fn check<const B: usize>() {
+            let pad_bits = 0x7ff0_0000_0000_0123_u64;
+            let guard = f64::from_bits(0xfff8_0000_dead_beef);
+            for nrows in [1_usize, 3, 4, 7] {
+                let rs = B + 3;
+                for b_len in 1..=B {
+                    let c0 = 1;
+                    let rm_len = (nrows - 1) * rs + c0 + b_len;
+                    let mut src = vec![guard; rm_len];
+                    for r in 0..nrows {
+                        for c in 0..b_len {
+                            src[r * rs + c0 + c] = match (r * 7 + c) % 5 {
+                                0 => -0.0,
+                                1 => f64::from_bits(0x7ff0_0000_0000_0042),
+                                2 => f64::from_bits(1),
+                                _ => (r * 16 + c) as f64 + 0.5,
+                            };
+                        }
+                    }
+                    let mut tile = vec![guard; nrows * B];
+                    assert!(super::try_stb_avx2::<B, true>(
+                        &src,
+                        &mut tile,
+                        (nrows, rs, c0, b_len),
+                        pad_bits
+                    ));
+                    for r in 0..nrows {
+                        for c in 0..b_len {
+                            assert_eq!(tile[r * B + c].to_bits(), src[r * rs + c0 + c].to_bits());
+                        }
+                        for c in b_len..B {
+                            assert_eq!(tile[r * B + c].to_bits(), pad_bits);
+                        }
+                    }
+                    let mut dst = vec![guard; rm_len];
+                    assert!(super::try_stb_avx2::<B, false>(
+                        &tile,
+                        &mut dst,
+                        (nrows, rs, c0, b_len),
+                        0
+                    ));
+                    for (g, w) in dst.iter().zip(&src) {
+                        assert_eq!(g.to_bits(), w.to_bits());
+                    }
+                }
+            }
+        }
+        check::<4>();
+        check::<8>();
+        check::<16>();
     }
 }

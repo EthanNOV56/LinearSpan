@@ -1596,6 +1596,475 @@ fn check_kahan_parlett_near_subspace_and_large_regimes() -> Result<()> {
     )
 }
 
+fn check_wave4_view_full_rank_and_zero_alloc() -> Result<()> {
+    let mut rng = Rng(0x2026_4046);
+
+    // 1. Static sizing invariants: small-k single-RHS uses 0 workspace bytes; build_workspace_bytes
+    //    is 0 at dim == 0 and monotone across dim, num_blocks, and max_basis_cols.
+    check(
+        WeightedOrthogonalProjector::build_workspace_bytes(0, 0, 0)? == 0
+            && WeightedOrthogonalProjector::build_workspace_bytes(0, 100, 8)? == 0,
+        "build_workspace_bytes(0, ..) must be 0",
+    )?;
+    for k in 0..=8 {
+        check(
+            WeightedOrthogonalProjector::project_workspace_bytes(k)? == 0,
+            format!("project_workspace_bytes({k}) must be 0"),
+        )?;
+    }
+    check(
+        WeightedOrthogonalProjector::project_workspace_bytes(9)? > 0,
+        "project_workspace_bytes(9) must be > 0",
+    )?;
+    let b_none = WeightedOrthogonalProjector::build_workspace_bytes(64, 0, 8)?;
+    let b_const = WeightedOrthogonalProjector::build_workspace_bytes(64, 1, 8)?;
+    let b_part = WeightedOrthogonalProjector::build_workspace_bytes(64, 16, 8)?;
+    let b_sparse = WeightedOrthogonalProjector::build_workspace_bytes(64, usize::MAX, 8)?;
+    check(
+        b_none <= b_const && b_const <= b_part && b_part <= b_sparse,
+        "build_workspace_bytes must be monotone in num_blocks",
+    )?;
+
+    // 2. Full-rank fail-closed Error::SingularMatrix checks on build_full_rank & build_full_rank_into.
+    {
+        let m = 12_usize;
+        let ids = [0_usize, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2];
+        let ind = IndicatorSubspace::Partition {
+            block_ids: &ids,
+            num_blocks: 3,
+        };
+        let w: Vec<f64> = (0..m).map(|i| 1.0 + 0.1 * (i as f64)).collect();
+        let mut ws = Workspace::with_capacity_bytes(
+            WeightedOrthogonalProjector::build_workspace_bytes(m, 3, 12)?,
+        )?;
+
+        // 2a. Zero column (col 1 is identically zero).
+        let x_zero = Mat::from_fn(m, 2, |i, j| if j == 0 { (i as f64).sin() } else { 0.0 });
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_zero.as_ref(),
+                    None,
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank must reject zero column",
+        )?;
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank_into(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_zero.as_ref(),
+                    None,
+                    ws.scope(),
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank_into must reject zero column",
+        )?;
+
+        // 2b. Indicator-collinear column (piecewise-constant on blocks).
+        let x_ind = Mat::from_fn(m, 2, |i, j| {
+            if j == 0 {
+                (i as f64 + 1.0).cos()
+            } else {
+                (ids[i] as f64) * 3.0 - 1.5
+            }
+        });
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_ind.as_ref(),
+                    None,
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank must reject indicator-collinear column",
+        )?;
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank_into(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_ind.as_ref(),
+                    None,
+                    ws.scope(),
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank_into must reject indicator-collinear column",
+        )?;
+
+        // 2c. Continuous-collinear column (col 2 = 2 * col 0 - 3 * col 1 + block shift).
+        let x_collin = Mat::from_fn(m, 3, |i, j| {
+            let c0 = (i as f64 * 0.4 + 0.1).sin();
+            let c1 = (i as f64 * 0.7 - 0.3).cos();
+            match j {
+                0 => c0,
+                1 => c1,
+                _ => 2.0 * c0 - 3.0 * c1 + (ids[i] as f64),
+            }
+        });
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_collin.as_ref(),
+                    None,
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank must reject continuous-collinear column",
+        )?;
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank_into(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_collin.as_ref(),
+                    None,
+                    ws.scope(),
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank_into must reject continuous-collinear column",
+        )?;
+
+        // 2d. k > dim - indicator_rank (dim = 12, indicator_rank = 3 => max rank 9; k = 10 fails).
+        let x_over = rng.mat(m, 10, 1.0);
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_over.as_ref(),
+                    None,
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank must reject k > dim - indicator_rank",
+        )?;
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank_into(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_over.as_ref(),
+                    None,
+                    ws.scope(),
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank_into must reject k > dim - indicator_rank",
+        )?;
+
+        // 2e. dim == 0 with k > 0 fails; k == 0 succeeds even with tol >= 1.0.
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank(
+                    0,
+                    IndicatorSubspace::None,
+                    None,
+                    Mat::zeros(0, 1).as_ref(),
+                    None,
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank dim=0 k=1 must return SingularMatrix",
+        )?;
+        let ok_empty = WeightedOrthogonalProjector::build_full_rank(
+            m,
+            ind,
+            Some(&w),
+            Mat::zeros(m, 0).as_ref(),
+            Some(1.5),
+        )?;
+        check(ok_empty.basis_rank() == 0, "k=0 build_full_rank ok")?;
+        check(
+            matches!(
+                WeightedOrthogonalProjector::build_full_rank(
+                    m,
+                    ind,
+                    Some(&w),
+                    x_zero.as_ref().subcols(0, 1)?,
+                    Some(1.0),
+                ),
+                Err(Error::SingularMatrix { .. })
+            ),
+            "build_full_rank tol >= 1.0 with k > 0 must reject",
+        )?;
+    }
+
+    // 3. CountingAllocator == 0 across build_into / build_full_rank_into +
+    //    project_in_place_with_frame + project_mat_into_with_frame for ColMajor & RowMajor,
+    //    k in {0, 1, 4, 7, 8, 9, 37}, and all indicator modes (None, Constant, CompactPartition,
+    //    CsrPartition, sparse num_blocks == usize::MAX), plus single-ws.scope() borrowed slices!
+    let ids_compact_96: Vec<usize> = (0..96)
+        .map(|i| if i == 5 { 15 } else { (i * 5 + 1) % 15 })
+        .collect();
+    let ids_sparse_96: Vec<usize> = (0..96)
+        .map(|i| match i {
+            0 => usize::MAX - 1,
+            1 => 1_000_000_007,
+            _ => ((i % 10) * 100_000_003) + 77,
+        })
+        .collect();
+    let ids_csr_640: Vec<usize> = (0..640)
+        .map(|i| if i < 10 { 290 + i } else { (i - 10) % 290 })
+        .collect();
+
+    let modes: [(&str, usize, usize, IndicatorSubspace<'_>); 5] = [
+        ("none", 96, 0, IndicatorSubspace::None),
+        ("constant", 96, 1, IndicatorSubspace::Constant),
+        (
+            "compact_16",
+            96,
+            16,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_compact_96,
+                num_blocks: 16,
+            },
+        ),
+        (
+            "sparse_usize_max",
+            96,
+            usize::MAX,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_sparse_96,
+                num_blocks: usize::MAX,
+            },
+        ),
+        (
+            "csr_300",
+            640,
+            300,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_csr_640,
+                num_blocks: 300,
+            },
+        ),
+    ];
+
+    for (mode_name, dim, num_blocks, ind) in modes {
+        let weights: Vec<f64> = (0..dim)
+            .map(|i| 0.5 + 0.2 * ((i * 7 + 3) % 11) as f64)
+            .collect();
+        let k_list: &[usize] = if dim == 640 {
+            &[0, 1, 4, 8, 9, 37]
+        } else {
+            &[0, 1, 4, 7, 8, 9, 37]
+        };
+
+        for &k in k_list {
+            let x_cm = Mat::from_fn(dim, k, |i, j| {
+                (((i + 1) * (j + 2) * 13 + j * j * 7 + i * 3) as f64 * 0.17).sin()
+                    + if i == j + 17 { 1.5 } else { 0.0 }
+            });
+            let x_rm = x_cm.to_row_major();
+            let ncols = 5_usize;
+            let y_vec_src: Vec<f64> = (0..dim)
+                .map(|i| ((i * 19 + 5) as f64 * 0.23).cos() + 0.5)
+                .collect();
+            let y_mat_src = Mat::from_fn(dim, ncols, |i, c| {
+                ((i * 11 + c * 17 + 3) as f64 * 0.19).sin()
+            });
+
+            // Reference owned build_full_rank (ColMajor) for exact parity verification.
+            let owned = WeightedOrthogonalProjector::build_full_rank(
+                dim,
+                ind,
+                Some(&weights),
+                x_cm.as_ref(),
+                None,
+            )?;
+            check(
+                owned.basis_rank() == k,
+                format!("full rank mismatch on {mode_name} k={k}"),
+            )?;
+            if k <= 8 {
+                check(
+                    owned.workspace_bytes() == 0,
+                    format!("expected workspace_bytes == 0 for k={k}"),
+                )?;
+            }
+            let want_vec = owned.project(&y_vec_src)?;
+            let want_mat = owned.project_mat(y_mat_src.as_ref())?;
+
+            // Single Workspace::scope() holding caller-borrowed y_vec, y_mat, out_mat + view + apply!
+            let total_bytes = Workspace::bytes_for::<f64>(dim)?
+                + Workspace::bytes_for::<f64>(dim * ncols)?
+                + Workspace::bytes_for::<f64>(dim * ncols)?
+                + WeightedOrthogonalProjector::build_workspace_bytes(dim, num_blocks, k)?
+                + WeightedOrthogonalProjector::project_workspace_bytes(k)?.max(
+                    WeightedOrthogonalProjector::mat_project_workspace_bytes(dim, k, ncols)?,
+                );
+            let mut ws = Workspace::with_capacity_bytes(total_bytes)?;
+            let cap = ws.capacity_bytes();
+
+            for (layout_name, x_ref) in [("col_major", x_cm.as_ref()), ("row_major", x_rm.as_ref())]
+            {
+                let before = snapshot();
+                {
+                    let frame = ws.scope();
+                    let (y_buf, frame) = frame.try_alloc::<f64>(dim)?;
+                    let (ym_buf, frame) = frame.try_alloc::<f64>(dim * ncols)?;
+                    let (out_buf, frame) = frame.try_alloc::<f64>(dim * ncols)?;
+                    y_buf.copy_from_slice(&y_vec_src);
+                    ym_buf.copy_from_slice(y_mat_src.as_ref().as_storage_slice());
+                    out_buf.fill(f64::NAN);
+
+                    let (view, mut rem) = WeightedOrthogonalProjector::build_full_rank_into(
+                        dim,
+                        ind,
+                        Some(&weights),
+                        x_ref,
+                        None,
+                        frame,
+                    )?;
+                    view.project_in_place_with_frame(y_buf, rem.reborrow())?;
+                    let ym_ref = MatRef::from_col_major_slice(ym_buf, dim, ncols)?;
+                    let out_mut = MatMut::from_col_major_slice_mut(out_buf, dim, ncols)?;
+                    view.project_mat_into_with_frame(ym_ref, out_mut, rem.reborrow())?;
+                    let after = snapshot();
+
+                    check(
+                        after == before,
+                        format!(
+                            "CountingAllocator != 0 in single-scope build_full_rank_into + project_*_with_frame ({mode_name}, {layout_name}, k={k}): {before:?} -> {after:?}"
+                        ),
+                    )?;
+                    check(
+                        (
+                            view.dim(),
+                            view.indicator_rank(),
+                            view.basis_rank(),
+                            view.subspace_rank(),
+                            view.complement_dim(),
+                            view.workspace_bytes(),
+                        ) == (
+                            owned.dim(),
+                            owned.indicator_rank(),
+                            owned.basis_rank(),
+                            owned.subspace_rank(),
+                            owned.complement_dim(),
+                            owned.workspace_bytes(),
+                        ),
+                        format!("view metadata mismatch ({mode_name}, {layout_name}, k={k})"),
+                    )?;
+                    for i in 0..dim {
+                        check(
+                            (y_buf[i] - want_vec[i]).abs() <= 1e-13 * (1.0 + want_vec[i].abs()),
+                            format!(
+                                "view project_in_place_with_frame mismatch ({mode_name}, {layout_name}, k={k}) at {i}"
+                            ),
+                        )?;
+                    }
+                    let out_ref = MatRef::from_col_major_slice(out_buf, dim, ncols)?;
+                    for c in 0..ncols {
+                        for i in 0..dim {
+                            check(
+                                (out_ref[(i, c)] - want_mat[(i, c)]).abs()
+                                    <= 1e-13 * (1.0 + want_mat[(i, c)].abs()),
+                                format!(
+                                    "view project_mat_into_with_frame mismatch ({mode_name}, {layout_name}, k={k}) at ({i},{c})"
+                                ),
+                            )?;
+                        }
+                    }
+                }
+                check(ws.capacity_bytes() == cap, "workspace grew unexpectedly")?;
+            }
+
+            // Also verify non-full-rank build_into on unweighted input with zero allocs.
+            let before_nf = snapshot();
+            {
+                let (view_nf, mut rem_nf) = WeightedOrthogonalProjector::build_into(
+                    dim,
+                    ind,
+                    None,
+                    x_rm.as_ref(),
+                    None,
+                    ws.scope(),
+                )?;
+                let (y_s, mut r2) = rem_nf.reborrow().try_alloc::<f64>(dim)?;
+                y_s.copy_from_slice(&y_vec_src);
+                view_nf.project_in_place_with_frame(y_s, r2.reborrow())?;
+            }
+            let after_nf = snapshot();
+            check(
+                after_nf == before_nf,
+                format!("CountingAllocator != 0 in unweighted build_into ({mode_name}, k={k})"),
+            )?;
+        }
+    }
+
+    // 4. Non-destructive AllocationFailed on undersized frames for project_in_place_with_frame
+    //    (r = 9 > 8) and project_mat_into_with_frame (r = 37 > 32, GEMM path).
+    {
+        let dim = 80_usize;
+        let x37 = rng.mat(dim, 37, 1.0);
+        let proj = WeightedOrthogonalProjector::build(
+            dim,
+            IndicatorSubspace::Constant,
+            None,
+            x37.as_ref(),
+            None,
+        )?;
+        let y_orig = rng.vec(dim, 1.0);
+        let mut y_guard = y_orig.clone();
+        let mut tiny_ws = Workspace::with_capacity_bytes(64)?;
+        check(
+            matches!(
+                proj.project_in_place_with_frame(&mut y_guard, tiny_ws.scope()),
+                Err(Error::AllocationFailed { align: 64, .. })
+            ),
+            "undersized project_in_place_with_frame must fail",
+        )?;
+        check(
+            y_guard == y_orig,
+            "project_in_place_with_frame must not mutate y on AllocationFailed",
+        )?;
+
+        let y_mat = rng.mat(dim, 4, 1.0);
+        let out_init = Mat::from_fn(dim, 4, |i, j| (i * 10 + j + 1) as f64);
+        let mut out_guard = out_init.clone();
+        // Provide enough space for `(r + 1) * ncols` scratch, but NOT enough for GEMM scratch!
+        let scratch_only = Workspace::bytes_for::<f64>((37 + 1) * 4)?;
+        let mut partial_ws = Workspace::with_capacity_bytes(scratch_only)?;
+        check(
+            matches!(
+                proj.project_mat_into_with_frame(
+                    y_mat.as_ref(),
+                    out_guard.as_mut(),
+                    partial_ws.scope(),
+                ),
+                Err(Error::AllocationFailed { align: 64, .. })
+            ),
+            "undersized GEMM frame in project_mat_into_with_frame must fail",
+        )?;
+        check(
+            out_guard == out_init,
+            "project_mat_into_with_frame must not mutate out on AllocationFailed",
+        )?;
+    }
+
+    Ok(())
+}
+
 #[test]
 fn weighted_orthogonal_projector_full_suite() -> Result<()> {
     check_zero_alloc_hot_loops()?;
@@ -1603,5 +2072,6 @@ fn weighted_orthogonal_projector_full_suite() -> Result<()> {
     check_structural_edge_cases()?;
     check_ill_conditioned_and_dense_qr_parity()?;
     check_extreme_scales_and_compensated_cancellation()?;
-    check_kahan_parlett_near_subspace_and_large_regimes()
+    check_kahan_parlett_near_subspace_and_large_regimes()?;
+    check_wave4_view_full_rank_and_zero_alloc()
 }

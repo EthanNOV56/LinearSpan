@@ -1,32 +1,56 @@
-//! Single-vector (`project`, `project_in_place`) and multi-RHS (`project_mat`, `project_mat_into`)
-//! evaluation with zero-packing L1d-blocked `with_fma` panel kernels, Kahan-Parlett adaptive
-//! re-orthogonalization, and zero-allocation extreme-scale fallback.
+//! Single-vector (`project`, `project_in_place`, `project_in_place_with_frame`) and multi-RHS
+//! (`project_mat`, `project_mat_into`, `project_mat_into_with_frame`) evaluation shared across
+//! [`WeightedOrthogonalProjector`] and [`WeightedOrthogonalProjectorView`] via [`ProjectorRef`],
+//! with hoisted single-`with_fma` small-$r$ ($r \le 8$) apply, zero-packing L1d-blocked `with_fma`
+//! panel kernels ($r \le 32$), Kahan-Parlett adaptive re-orthogonalization, and zero-allocation
+//! extreme-scale fallback.
 
 #![forbid(unsafe_code)]
 
-use linearspan_blas::{blas1::with_fma, blas2::gemv_panel_into, blas3::gemm_into_with_frame};
+use linearspan_blas::{
+    blas1::with_fma,
+    blas2::gemv_panel_into,
+    blas3::{gemm_into_with_frame, gemm_workspace_bytes},
+};
 use linearspan_core::{
     Col, Error, Mat, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame,
     exact::scaled_triple_sum, validate_finite_mat_named, validate_finite_slice_named,
 };
 
 use super::{
-    DIRECT_PANEL_MAX_RANK, PANEL_ROW_BLK, WeightedOrthogonalProjector, all_in_safe_range_mat,
-    all_in_safe_range_slice, check_mat_bytes, dim_mismatch, needs_kahan_parlett_pass2,
-    sub_scaled_prod,
+    DIRECT_PANEL_MAX_RANK, PANEL_ROW_BLK, ProjectorRef, SMALL_MGS_MAX_RANK,
+    WeightedOrthogonalProjector, WeightedOrthogonalProjectorView, all_in_safe_range_mat,
+    all_in_safe_range_slice, check_mat_bytes, dim_mismatch, in_safe_range, mgs_pass_const,
+    needs_kahan_parlett_pass2, sub_scaled_prod,
 };
 
-impl WeightedOrthogonalProjector {
-    /// Project `y` onto the $W$-orthogonal complement $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$,
-    /// returning a newly allocated 64-byte aligned [`Col<f64>`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `y.len() != self.dim()`,
-    /// [`Error::NonFiniteInput`] if `y` contains `NaN` or infinite values, or
-    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or numerical
-    /// range failure.
-    pub fn project(&self, y: &[f64]) -> Result<Col<f64>> {
+#[derive(Clone, Copy)]
+enum SmallApplyStatus {
+    OutOfRange,
+    Finite,
+    NeedFiniteCheck,
+    Overflow,
+}
+
+#[inline(always)]
+fn apply_small_pass1<const L: usize>(
+    qw_flat: &[f64],
+    q_flat: &[f64],
+    dim: usize,
+    y: &mut [f64],
+    tilde_sq: f64,
+) -> (bool, bool) {
+    let (c1, c1_ok, y_ok) = mgs_pass_const::<L, false>(qw_flat, q_flat, dim, y);
+    if !c1_ok || !y_ok {
+        return (false, false);
+    }
+    let c1_sq = sq_norm_short(&c1);
+    let col_zero = tilde_sq == 0.0 && c1_sq == 0.0 && y.iter().all(|&v| v == 0.0);
+    (true, needs_kahan_parlett_pass2(c1_sq, tilde_sq, col_zero))
+}
+
+impl ProjectorRef<'_> {
+    pub(super) fn project(&self, y: &[f64]) -> Result<Col<f64>> {
         let m = self.dim;
         if y.len() != m {
             return Err(dim_mismatch(
@@ -42,23 +66,14 @@ impl WeightedOrthogonalProjector {
         let mut out = Col::<f64>::try_zeros(m)?;
         out.as_mut_slice().copy_from_slice(y);
         let mut ws = Workspace::with_capacity_bytes(self.ws_bytes)?;
-        self.project_validated_in_place(out.as_mut_slice(), y_safe, &mut ws)?;
+        self.project_validated_in_place_with_frame(out.as_mut_slice(), y_safe, ws.scope())?;
         Ok(out)
     }
 
-    /// Project `y` **in place** onto $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$ in
-    /// $O(m r)$ time, performing strictly `0` heap allocations once `ws` holds at least
-    /// [`Self::workspace_bytes`] bytes.
-    ///
-    /// Validates length, finiteness, and workspace capacity before mutating `y`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `y.len() != self.dim()`,
-    /// [`Error::NonFiniteInput`] if `y` contains `NaN` or infinite values,
-    /// [`Error::AllocationFailed`] if `ws` cannot reserve [`Self::workspace_bytes`] bytes, or
-    /// [`Error::NumericalInstability`] if the projected output overflows finite `f64`.
-    pub fn project_in_place(&self, y: &mut [f64], ws: &mut Workspace) -> Result<()> {
+    pub(super) fn project_in_place(&self, y: &mut [f64], ws: &mut Workspace) -> Result<()> {
+        if self.ws_bytes == 0 {
+            return self.project_in_place_with_frame(y, ws.scope());
+        }
         let m = self.dim;
         if y.len() != m {
             return Err(dim_mismatch(
@@ -71,14 +86,62 @@ impl WeightedOrthogonalProjector {
         if !y_safe {
             validate_finite_slice_named("y", y)?;
         }
-        self.project_validated_in_place(y, y_safe, ws)
+        let frame = ws.try_scope(self.ws_bytes)?;
+        self.project_validated_in_place_with_frame(y, y_safe, frame)
     }
 
-    fn project_validated_in_place(
+    pub(super) fn project_in_place_with_frame(
+        &self,
+        y: &mut [f64],
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        let m = self.dim;
+        if y.len() != m {
+            return Err(dim_mismatch(
+                "WeightedOrthogonalProjector::project_in_place y length",
+                m,
+                y.len(),
+            ));
+        }
+        if m == 0 {
+            return Ok(());
+        }
+        if self.complement_dim() == 0 {
+            if !all_in_safe_range_slice(y) {
+                validate_finite_slice_named("y", y)?;
+            }
+            y.fill(0.0);
+            return Ok(());
+        }
+        if self.ordinary_q && self.basis_rank <= SMALL_MGS_MAX_RANK {
+            match self.project_slice_small_rank(y) {
+                SmallApplyStatus::Finite => return Ok(()),
+                SmallApplyStatus::NeedFiniteCheck => return Self::check_finite_slice(y),
+                SmallApplyStatus::Overflow => {
+                    return Err(Error::NumericalInstability {
+                        detail:
+                            "WeightedOrthogonalProjector projection overflowed finite f64 range"
+                                .to_owned(),
+                    });
+                }
+                SmallApplyStatus::OutOfRange => {
+                    validate_finite_slice_named("y", y)?;
+                    return self.project_slice_extreme(y);
+                }
+            }
+        }
+        let y_safe = all_in_safe_range_slice(y);
+        if !y_safe {
+            validate_finite_slice_named("y", y)?;
+        }
+        self.project_validated_in_place_with_frame(y, y_safe, frame)
+    }
+
+    fn project_validated_in_place_with_frame(
         &self,
         y: &mut [f64],
         y_safe: bool,
-        ws: &mut Workspace,
+        frame: WorkspaceFrame<'_>,
     ) -> Result<()> {
         let m = self.dim;
         if m == 0 {
@@ -89,20 +152,32 @@ impl WeightedOrthogonalProjector {
             return Ok(());
         }
         let r = self.basis_rank;
-        let frame = ws.try_scope(self.ws_bytes)?;
         if r == 0 {
             if self.ordinary_weights && y_safe {
-                let _ = self
-                    .indicator
-                    .apply_slice_fast_with_norm(self.w_hat.as_deref(), y);
+                let sq = self.indicator.apply_slice_fast_with_norm(self.w_hat, y);
+                if sq.is_finite() {
+                    return Ok(());
+                }
                 return Self::check_finite_slice(y);
             }
             self.indicator
-                .apply_slice(self.w_hat.as_deref(), self.ordinary_weights, y)?;
+                .apply_slice(self.w_hat, self.ordinary_weights, y)?;
             return Self::check_finite_slice(y);
         }
 
         if self.ordinary_q && y_safe {
+            if r <= SMALL_MGS_MAX_RANK {
+                return match self.project_slice_small_rank(y) {
+                    SmallApplyStatus::Finite => Ok(()),
+                    SmallApplyStatus::NeedFiniteCheck => Self::check_finite_slice(y),
+                    SmallApplyStatus::Overflow => Err(Error::NumericalInstability {
+                        detail:
+                            "WeightedOrthogonalProjector projection overflowed finite f64 range"
+                                .to_owned(),
+                    }),
+                    SmallApplyStatus::OutOfRange => self.project_slice_extreme(y),
+                };
+            }
             let (coeff, _) = frame.try_alloc::<f64>(r)?;
             return self.project_slice_ordinary_with_coeff(y, coeff);
         }
@@ -110,12 +185,104 @@ impl WeightedOrthogonalProjector {
         self.project_slice_extreme(y)
     }
 
+    /// Single hoisted `with_fma` fast path for `basis_rank <= 8` (`0` workspace bytes):
+    /// performs range check (without mutating `y` on failure) + Step-A indicator projection +
+    /// Pass-1 `Q_W^T y` / `y -= Q c_1` + Kahan-Parlett check + conditional Pass-2 + polish.
+    #[inline(never)]
+    fn project_slice_small_rank(&self, y: &mut [f64]) -> SmallApplyStatus {
+        with_fma(
+            #[inline(always)]
+            || {
+                if !y.iter().fold(true, |ok, &v| ok & in_safe_range(v)) {
+                    return SmallApplyStatus::OutOfRange;
+                }
+                let tilde_sq = self
+                    .indicator
+                    .apply_slice_fast_with_norm_inner(self.w_hat, y);
+                let r = self.basis_rank;
+                if r == 0 {
+                    return if tilde_sq.is_finite() {
+                        SmallApplyStatus::Finite
+                    } else {
+                        SmallApplyStatus::NeedFiniteCheck
+                    };
+                }
+                let q_flat = self.q_flat;
+                let qw_flat = self.qw_flat.unwrap_or(q_flat);
+                let dim = self.dim;
+                let (ok1, need_p2) = match r {
+                    1 => apply_small_pass1::<1>(qw_flat, q_flat, dim, y, tilde_sq),
+                    2 => apply_small_pass1::<2>(qw_flat, q_flat, dim, y, tilde_sq),
+                    3 => apply_small_pass1::<3>(qw_flat, q_flat, dim, y, tilde_sq),
+                    4 => apply_small_pass1::<4>(qw_flat, q_flat, dim, y, tilde_sq),
+                    5 => apply_small_pass1::<5>(qw_flat, q_flat, dim, y, tilde_sq),
+                    6 => apply_small_pass1::<6>(qw_flat, q_flat, dim, y, tilde_sq),
+                    7 => apply_small_pass1::<7>(qw_flat, q_flat, dim, y, tilde_sq),
+                    8 => apply_small_pass1::<8>(qw_flat, q_flat, dim, y, tilde_sq),
+                    _ => return SmallApplyStatus::OutOfRange,
+                };
+                if !ok1 {
+                    return SmallApplyStatus::Overflow;
+                }
+                if !need_p2 {
+                    return SmallApplyStatus::Finite;
+                }
+                let (c2_ok, y2_ok) = match r {
+                    1 => {
+                        let (_, c_ok, y_ok) = mgs_pass_const::<1, false>(qw_flat, q_flat, dim, y);
+                        (c_ok, y_ok)
+                    }
+                    2 => {
+                        let (_, c_ok, y_ok) = mgs_pass_const::<2, false>(qw_flat, q_flat, dim, y);
+                        (c_ok, y_ok)
+                    }
+                    3 => {
+                        let (_, c_ok, y_ok) = mgs_pass_const::<3, false>(qw_flat, q_flat, dim, y);
+                        (c_ok, y_ok)
+                    }
+                    4 => {
+                        let (_, c_ok, y_ok) = mgs_pass_const::<4, false>(qw_flat, q_flat, dim, y);
+                        (c_ok, y_ok)
+                    }
+                    5 => {
+                        let (_, c_ok, y_ok) = mgs_pass_const::<5, false>(qw_flat, q_flat, dim, y);
+                        (c_ok, y_ok)
+                    }
+                    6 => {
+                        let (_, c_ok, y_ok) = mgs_pass_const::<6, false>(qw_flat, q_flat, dim, y);
+                        (c_ok, y_ok)
+                    }
+                    7 => {
+                        let (_, c_ok, y_ok) = mgs_pass_const::<7, false>(qw_flat, q_flat, dim, y);
+                        (c_ok, y_ok)
+                    }
+                    8 => {
+                        let (_, c_ok, y_ok) = mgs_pass_const::<8, false>(qw_flat, q_flat, dim, y);
+                        (c_ok, y_ok)
+                    }
+                    _ => return SmallApplyStatus::OutOfRange,
+                };
+                if !c2_ok || !y2_ok {
+                    return SmallApplyStatus::Overflow;
+                }
+                let sq2 = self
+                    .indicator
+                    .apply_slice_fast_with_norm_inner(self.w_hat, y);
+                if sq2.is_finite() {
+                    SmallApplyStatus::Finite
+                } else {
+                    SmallApplyStatus::NeedFiniteCheck
+                }
+            },
+        )
+    }
+
     fn project_slice_ordinary_with_coeff(&self, y: &mut [f64], coeff: &mut [f64]) -> Result<()> {
-        let q_ref = self.q_mat.as_ref();
-        let qw_ref = self.qw_mat.as_ref().map_or(q_ref, Mat::as_ref);
-        let tilde_sq = self
-            .indicator
-            .apply_slice_fast_with_norm(self.w_hat.as_deref(), y);
+        let m = self.dim;
+        let r = self.basis_rank;
+        let q_ref = MatRef::from_col_major_slice(self.q_flat, m, r)?;
+        let qw_ref = MatRef::from_col_major_slice(self.qw_flat.unwrap_or(self.q_flat), m, r)?;
+        let tilde_sq = self.indicator.apply_slice_fast_with_norm(self.w_hat, y);
         gemv_panel_into(0.0, coeff, 1.0, qw_ref.transpose(), y)?;
         gemv_panel_into(1.0, y, -1.0, q_ref, coeff)?;
 
@@ -124,9 +291,7 @@ impl WeightedOrthogonalProjector {
         if needs_kahan_parlett_pass2(c1_sq, tilde_sq, col_zero) {
             gemv_panel_into(0.0, coeff, 1.0, qw_ref.transpose(), y)?;
             gemv_panel_into(1.0, y, -1.0, q_ref, coeff)?;
-            let _ = self
-                .indicator
-                .apply_slice_fast_with_norm(self.w_hat.as_deref(), y);
+            let _ = self.indicator.apply_slice_fast_with_norm(self.w_hat, y);
         }
         Self::check_finite_slice(y)
     }
@@ -135,14 +300,14 @@ impl WeightedOrthogonalProjector {
     fn project_slice_extreme(&self, y: &mut [f64]) -> Result<()> {
         let m = self.dim;
         let r = self.basis_rank;
-        let q_flat = self.q_mat.as_ref().as_storage_slice();
+        let q_flat = self.q_flat;
         self.indicator
-            .apply_slice(self.w_hat.as_deref(), self.ordinary_weights, y)?;
+            .apply_slice(self.w_hat, self.ordinary_weights, y)?;
         for _pass in 0..2 {
             for l in 0..r {
                 let q_l = &q_flat[l * m..(l + 1) * m];
                 let (am, ae) = scaled_triple_sum(
-                    (0..m).map(|i| [self.w_hat.as_deref().map_or(1.0, |w| w[i]), q_l[i], y[i]]),
+                    (0..m).map(|i| [self.w_hat.map_or(1.0, |w| w[i]), q_l[i], y[i]]),
                 )?;
                 if am != 0.0 {
                     for (yi, &qi) in y.iter_mut().zip(q_l.iter()) {
@@ -170,18 +335,7 @@ impl WeightedOrthogonalProjector {
         }
     }
 
-    /// Project every column of an $m \times \text{ncols}$ matrix `y` onto
-    /// $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$, returning a newly allocated 64-byte
-    /// aligned column-major [`Mat<f64>`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `y.nrows() != self.dim()`,
-    /// [`Error::NonFiniteInput`] if `y` contains `NaN` or infinite values,
-    /// [`Error::InvalidInput`] on matrix byte-size overflow, or
-    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow
-    /// failure.
-    pub fn project_mat(&self, y: MatRef<'_, f64>) -> Result<Mat<f64>> {
+    pub(super) fn project_mat(&self, y: MatRef<'_, f64>) -> Result<Mat<f64>> {
         let m = self.dim;
         if y.nrows() != m {
             return Err(dim_mismatch(
@@ -198,31 +352,33 @@ impl WeightedOrthogonalProjector {
         let ncols = y.ncols();
         let mut out = Mat::<f64>::try_zeros(m, ncols)?;
         let mut ws = Workspace::with_capacity_bytes(self.project_mat_workspace_bytes(ncols)?)?;
-        self.project_mat_validated_into(y, y_safe, out.as_mut(), &mut ws)?;
+        self.project_mat_validated_into_with_frame(y, y_safe, out.as_mut(), ws.scope())?;
         Ok(out)
     }
 
-    /// Project every column of `y` into `out` using BLAS-3 matrix products, performing strictly
-    /// `0` heap allocations once `ws` holds at least
-    /// [`Self::project_mat_workspace_bytes`]`(y.ncols())` bytes.
-    ///
-    /// Pre-existing entries in `out` (including `NaN` values in uninitialized buffers) are
-    /// overwritten without being read. Shape, finiteness, and workspace capacity errors leave
-    /// `out` unmodified.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::DimensionMismatch`] if `y.nrows() != self.dim()` or
-    /// `out.shape() != y.shape()`, [`Error::NonFiniteInput`] if `y` contains `NaN` or infinite
-    /// values, [`Error::InvalidInput`] on logical byte-size overflow,
-    /// [`Error::AllocationFailed`] if `ws` cannot reserve scratch space, or
-    /// [`Error::NumericalInstability`] if the projected output overflows finite `f64`.
-    pub fn project_mat_into(
+    pub(super) fn project_mat_into(
         &self,
         y: MatRef<'_, f64>,
         out: MatMut<'_, f64>,
         ws: &mut Workspace,
     ) -> Result<()> {
+        let y_safe = self.validate_project_mat_args(y, out.as_ref())?;
+        let needed = self.project_mat_workspace_bytes(y.ncols())?;
+        let frame = ws.try_scope(needed)?;
+        self.project_mat_validated_into_with_frame(y, y_safe, out, frame)
+    }
+
+    pub(super) fn project_mat_into_with_frame(
+        &self,
+        y: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        let y_safe = self.validate_project_mat_args(y, out.as_ref())?;
+        self.project_mat_validated_into_with_frame(y, y_safe, out, frame)
+    }
+
+    fn validate_project_mat_args(&self, y: MatRef<'_, f64>, out: MatRef<'_, f64>) -> Result<bool> {
         let m = self.dim;
         let ncols = y.ncols();
         if y.nrows() != m {
@@ -251,15 +407,15 @@ impl WeightedOrthogonalProjector {
         if !y_safe {
             validate_finite_mat_named("y", y)?;
         }
-        self.project_mat_validated_into(y, y_safe, out, ws)
+        Ok(y_safe)
     }
 
-    fn project_mat_validated_into(
+    fn project_mat_validated_into_with_frame(
         &self,
         y: MatRef<'_, f64>,
         y_safe: bool,
         mut out: MatMut<'_, f64>,
-        ws: &mut Workspace,
+        frame: WorkspaceFrame<'_>,
     ) -> Result<()> {
         let m = self.dim;
         let ncols = y.ncols();
@@ -272,33 +428,44 @@ impl WeightedOrthogonalProjector {
         }
 
         let r = self.basis_rank;
-        let needed = self.project_mat_workspace_bytes(ncols)?;
-        let frame = ws.try_scope(needed)?;
-
         if r == 0 && self.ordinary_weights && y_safe {
-            self.indicator.project_mat_ordinary_into(
-                self.w_hat.as_deref(),
-                y,
-                out.reborrow_mut(),
-                None,
-            )?;
+            self.indicator
+                .project_mat_ordinary_into(self.w_hat, y, out.reborrow_mut(), None)?;
             return Self::check_finite_mat(out.as_ref());
         }
 
         if r > 0 && self.ordinary_q && y_safe {
-            let (scratch, mut gf) = frame.try_alloc::<f64>((r + 1) * ncols)?;
+            let use_direct = r <= DIRECT_PANEL_MAX_RANK && out.is_col_major();
+            let scratch_elems = r
+                .checked_add(1)
+                .and_then(|rp| rp.checked_mul(ncols))
+                .ok_or(Error::AllocationFailed {
+                    bytes: usize::MAX,
+                    align: 64,
+                })?;
+            let (scratch, mut gf) = frame.try_alloc::<f64>(scratch_elems)?;
+            // Non-destructive capacity check BEFORE Step A mutates `out`.
+            if !use_direct {
+                let gemm_need = gemm_workspace_bytes(r, ncols, m, Par::Seq)?
+                    .max(gemm_workspace_bytes(m, ncols, r, Par::Seq)?);
+                if gf.remaining_bytes() < gemm_need {
+                    return Err(Error::AllocationFailed {
+                        bytes: gemm_need,
+                        align: 64,
+                    });
+                }
+            }
             let (tilde_sq, coeff_buf) = scratch.split_at_mut(ncols);
 
             // Step A: 4-column AVX2 `two_sum` block projection `y -> out` + `tilde_sq` norms.
             self.indicator.project_mat_ordinary_into(
-                self.w_hat.as_deref(),
+                self.w_hat,
                 y,
                 out.reborrow_mut(),
                 Some(tilde_sq),
             )?;
 
             // Step B Pass 1: C_1 = Q_W^T * out, out -= Q * C_1.
-            let use_direct = r <= DIRECT_PANEL_MAX_RANK && out.is_col_major();
             let mut pass1_finite =
                 self.apply_q_panel_pass(use_direct, &mut out, coeff_buf, gf.reborrow())?;
 
@@ -323,11 +490,12 @@ impl WeightedOrthogonalProjector {
                     let _ =
                         self.apply_q_panel_pass(use_direct, &mut out, coeff_buf, gf.reborrow())?;
                     self.indicator
-                        .apply_mat_strided_ordinary(self.w_hat.as_deref(), &mut out);
+                        .apply_mat_strided_ordinary(self.w_hat, &mut out);
                     pass1_finite = false;
                 } else {
-                    let q_ref = self.q_mat.as_ref();
-                    let qw_ref = self.qw_mat.as_ref().map_or(q_ref, Mat::as_ref);
+                    let q_ref = MatRef::from_col_major_slice(self.q_flat, m, r)?;
+                    let qw_ref =
+                        MatRef::from_col_major_slice(self.qw_flat.unwrap_or(self.q_flat), m, r)?;
                     let c_tmp = &mut coeff_buf[..r];
                     for (c, &tag) in tilde_sq.iter().enumerate() {
                         if tag < 0.0
@@ -335,9 +503,7 @@ impl WeightedOrthogonalProjector {
                         {
                             gemv_panel_into(0.0, c_tmp, 1.0, qw_ref.transpose(), col)?;
                             gemv_panel_into(1.0, col, -1.0, q_ref, c_tmp)?;
-                            let _ = self
-                                .indicator
-                                .apply_slice_fast_with_norm(self.w_hat.as_deref(), col);
+                            let _ = self.indicator.apply_slice_fast_with_norm(self.w_hat, col);
                             pass1_finite &= with_fma(
                                 #[inline(always)]
                                 || col.iter().fold(true, |ok, v| ok & v.is_finite()),
@@ -368,18 +534,15 @@ impl WeightedOrthogonalProjector {
         let r = self.basis_rank;
         let ncols = out.ncols();
         if use_direct {
-            let q_flat = self.q_mat.as_ref().as_storage_slice();
-            let qw_flat = self
-                .qw_mat
-                .as_ref()
-                .map_or(q_flat, |qw| qw.as_ref().as_storage_slice());
+            let q_flat = self.q_flat;
+            let qw_flat = self.qw_flat.unwrap_or(q_flat);
             panel_qwt_mul_col_major(qw_flat, m, r, out.as_ref(), coeff_buf);
             let finite = panel_sub_q_mul_col_major(q_flat, m, r, coeff_buf, out);
             return Ok(finite);
         }
 
-        let q_ref = self.q_mat.as_ref();
-        let qw_ref = self.qw_mat.as_ref().map_or(q_ref, Mat::as_ref);
+        let q_ref = MatRef::from_col_major_slice(self.q_flat, m, r)?;
+        let qw_ref = MatRef::from_col_major_slice(self.qw_flat.unwrap_or(self.q_flat), m, r)?;
         let mut coeff_mat = MatMut::from_col_major_slice_mut(coeff_buf, r, ncols)?;
         gemm_into_with_frame(
             0.0,
@@ -429,20 +592,16 @@ impl WeightedOrthogonalProjector {
             return Ok(());
         }
         let r = self.basis_rank;
-        let q_flat = self.q_mat.as_ref().as_storage_slice();
+        let q_flat = self.q_flat;
         for j in 0..ncols {
             self.indicator
-                .apply_mat_col_extreme(self.w_hat.as_deref(), &mut out, j)?;
+                .apply_mat_col_extreme(self.w_hat, &mut out, j)?;
             for _pass in 0..2 {
                 for l in 0..r {
                     let q_l = &q_flat[l * m..(l + 1) * m];
-                    let (am, ae) = scaled_triple_sum((0..m).map(|i| {
-                        [
-                            self.w_hat.as_deref().map_or(1.0, |w| w[i]),
-                            q_l[i],
-                            out[(i, j)],
-                        ]
-                    }))?;
+                    let (am, ae) = scaled_triple_sum(
+                        (0..m).map(|i| [self.w_hat.map_or(1.0, |w| w[i]), q_l[i], out[(i, j)]]),
+                    )?;
                     if am != 0.0 {
                         for (i, &qi) in q_l.iter().enumerate() {
                             out[(i, j)] = sub_scaled_prod(out[(i, j)], am, ae, qi)?;
@@ -460,6 +619,204 @@ impl WeightedOrthogonalProjector {
             detail: "WeightedOrthogonalProjector::project_mat_into overflowed finite f64 range"
                 .to_owned(),
         })
+    }
+}
+
+impl WeightedOrthogonalProjector {
+    /// Project `y` onto the $W$-orthogonal complement $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$,
+    /// returning a newly allocated 64-byte aligned [`Col<f64>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `y.len() != self.dim()`,
+    /// [`Error::NonFiniteInput`] if `y` contains `NaN` or infinite values, or
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or numerical
+    /// range failure.
+    pub fn project(&self, y: &[f64]) -> Result<Col<f64>> {
+        self.as_projector_ref().project(y)
+    }
+
+    /// Project `y` **in place** onto $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$ in
+    /// $O(m r)$ time, performing strictly `0` heap allocations once `ws` holds at least
+    /// [`Self::workspace_bytes`] bytes (`0` bytes when `basis_rank <= 8`).
+    ///
+    /// Validates length, finiteness, and workspace capacity before mutating `y`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `y.len() != self.dim()`,
+    /// [`Error::NonFiniteInput`] if `y` contains `NaN` or infinite values,
+    /// [`Error::AllocationFailed`] if `ws` cannot reserve [`Self::workspace_bytes`] bytes, or
+    /// [`Error::NumericalInstability`] if the projected output overflows finite `f64`.
+    pub fn project_in_place(&self, y: &mut [f64], ws: &mut Workspace) -> Result<()> {
+        self.as_projector_ref().project_in_place(y, ws)
+    }
+
+    /// Project `y` **in place** onto $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$ using a
+    /// pre-sized [`WorkspaceFrame`] with strictly `0` heap allocations.
+    ///
+    /// Pre-size `frame` to at least [`Self::workspace_bytes`] (or
+    /// [`Self::project_workspace_bytes`]`(max_basis_cols)`) bytes; requires `0` bytes when
+    /// `basis_rank <= 8`. Validates length, finiteness, and capacity before mutating `y`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_in_place_with_frame(
+        &self,
+        y: &mut [f64],
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        self.as_projector_ref()
+            .project_in_place_with_frame(y, frame)
+    }
+
+    /// Project every column of an $m \times \text{ncols}$ matrix `y` onto
+    /// $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$, returning a newly allocated 64-byte
+    /// aligned column-major [`Mat<f64>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `y.nrows() != self.dim()`,
+    /// [`Error::NonFiniteInput`] if `y` contains `NaN` or infinite values,
+    /// [`Error::InvalidInput`] on matrix byte-size overflow, or
+    /// [`Error::AllocationFailed`] / [`Error::NumericalInstability`] on allocation or overflow
+    /// failure.
+    pub fn project_mat(&self, y: MatRef<'_, f64>) -> Result<Mat<f64>> {
+        self.as_projector_ref().project_mat(y)
+    }
+
+    /// Project every column of `y` into `out` using L1d-blocked direct panel kernels ($r \le 32$)
+    /// or BLAS-3 GEMM ($r > 32$), performing strictly `0` heap allocations once `ws` holds at
+    /// least [`Self::project_mat_workspace_bytes`]`(y.ncols())` bytes.
+    ///
+    /// Pre-existing entries in `out` (including `NaN` values in uninitialized buffers) are
+    /// overwritten without being read. Shape, finiteness, and workspace capacity errors leave
+    /// `out` unmodified.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `y.nrows() != self.dim()` or
+    /// `out.shape() != y.shape()`, [`Error::NonFiniteInput`] if `y` contains `NaN` or infinite
+    /// values, [`Error::InvalidInput`] on logical byte-size overflow,
+    /// [`Error::AllocationFailed`] if `ws` cannot reserve scratch space, or
+    /// [`Error::NumericalInstability`] if the projected output overflows finite `f64`.
+    pub fn project_mat_into(
+        &self,
+        y: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        self.as_projector_ref().project_mat_into(y, out, ws)
+    }
+
+    /// Project every column of `y` into `out` using a pre-sized [`WorkspaceFrame`] with strictly
+    /// `0` heap allocations.
+    ///
+    /// Allows callers to borrow `y` and `out` from the same [`Workspace::scope`] while passing a
+    /// disjoint remainder frame sized to at least
+    /// [`Self::project_mat_workspace_bytes`]`(y.ncols())` (or
+    /// [`Self::mat_project_workspace_bytes`]`(dim, max_basis_cols, y.ncols())`). Shape,
+    /// finiteness, and capacity checks execute before any write to `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], [`Error::InvalidInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_mat_into_with_frame(
+        &self,
+        y: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        self.as_projector_ref()
+            .project_mat_into_with_frame(y, out, frame)
+    }
+}
+
+impl WeightedOrthogonalProjectorView<'_> {
+    /// Project `y` onto $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$, returning a newly
+    /// allocated 64-byte aligned [`Col<f64>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project(&self, y: &[f64]) -> Result<Col<f64>> {
+        self.inner.project(y)
+    }
+
+    /// Project `y` **in place** onto $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$ using a
+    /// reusable [`Workspace`] (`0` heap allocations after warm-up; `0` bytes when
+    /// `basis_rank <= 8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_in_place(&self, y: &mut [f64], ws: &mut Workspace) -> Result<()> {
+        self.inner.project_in_place(y, ws)
+    }
+
+    /// Project `y` **in place** onto $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$ using a
+    /// pre-sized [`WorkspaceFrame`] (typically `rem_frame.reborrow()` returned by
+    /// [`WeightedOrthogonalProjector::build_into`]) with strictly `0` heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_in_place_with_frame(
+        &self,
+        y: &mut [f64],
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        self.inner.project_in_place_with_frame(y, frame)
+    }
+
+    /// Project every column of `y` onto $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$,
+    /// returning a newly allocated 64-byte aligned column-major [`Mat<f64>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], [`Error::InvalidInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_mat(&self, y: MatRef<'_, f64>) -> Result<Mat<f64>> {
+        self.inner.project_mat(y)
+    }
+
+    /// Project every column of `y` into `out` using a reusable [`Workspace`] (`0` heap
+    /// allocations once `ws` holds at least [`Self::project_mat_workspace_bytes`]`(y.ncols())`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], [`Error::InvalidInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_mat_into(
+        &self,
+        y: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        self.inner.project_mat_into(y, out, ws)
+    }
+
+    /// Project every column of `y` into `out` using a pre-sized [`WorkspaceFrame`] (typically
+    /// `rem_frame.reborrow()` returned by [`WeightedOrthogonalProjector::build_into`]) with
+    /// strictly `0` heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], [`Error::InvalidInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_mat_into_with_frame(
+        &self,
+        y: MatRef<'_, f64>,
+        out: MatMut<'_, f64>,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        self.inner.project_mat_into_with_frame(y, out, frame)
     }
 }
 

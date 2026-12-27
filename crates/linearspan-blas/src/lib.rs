@@ -2,13 +2,16 @@
 //!
 //! ## Additional BLAS operations
 //!
-//! - **Checked vector ops, deterministic `Tree-16` reductions, and widening `f32 -> f64` ops:**
-//!   [`sum`], [`asum`], [`nrm2`], [`sum_f32_to_f64`], [`axpy_f32_to_f64`], [`vec_add_in_place`],
+//! - **Checked vector ops, runtime FMA dispatch, deterministic `Tree-16` reductions, SIMD EFT
+//!   lanes, and widening `f32 -> f64` ops:**
+//!   [`with_fma`], [`dd_add_lanes_in_place`], [`dd_add_sq_lanes_in_place`], [`sum`], [`asum`],
+//!   [`nrm2`], [`sum_f32_to_f64`], [`axpy_f32_to_f64`], [`vec_add_in_place`],
 //!   [`vec_sub_in_place`], [`vec_add_into`], [`vec_sub_into`], [`scale_into`],
 //!   [`hadamard_mul_into`], [`argmax_abs`], [`xpby`], [`compensated_dot`], and [`weighted_dot`].
-//! - **Blocked tile transposes:** [`transpose_tile_col_to_row`],
-//!   [`transpose_tile_col_to_row_widening`], [`transpose_tile_row_to_col`], and
-//!   [`transpose_tile_row_to_col_widening`].
+//! - **Blocked tile transposes & `RowMajor <-> STb` pack/unpack:** [`transpose_tile_col_to_row`],
+//!   [`transpose_tile_col_to_row_widening`], [`transpose_tile_row_to_col`],
+//!   [`transpose_tile_row_to_col_widening`], [`pack_row_major_to_stb_tile`], and
+//!   [`unpack_stb_tile_to_row_major`].
 //! - **Checked matrix ops and triangle mirroring:** [`mat_add`], [`mat_add_into`], [`mat_sub`],
 //!   [`mat_sub_into`], [`mat_axpy_in_place`], [`mat_scal_in_place`],
 //!   [`mirror_lower_to_upper_in_place`], [`mirror_upper_to_lower_in_place`], and
@@ -43,11 +46,12 @@ mod products;
 mod simd;
 
 pub use blas1::{
-    argmax_abs, asum, axpy, axpy_f32_to_f64, compensated_dot, dot, dot_f32, hadamard_mul_into,
-    l1d_tile_row_stride, nrm2, scal, scale_into, sum, sum_f32_to_f64, transpose_tile_col_to_row,
+    argmax_abs, asum, axpy, axpy_f32_to_f64, compensated_dot, dd_add_lanes_in_place,
+    dd_add_sq_lanes_in_place, dot, dot_f32, hadamard_mul_into, l1d_tile_row_stride, nrm2,
+    pack_row_major_to_stb_tile, scal, scale_into, sum, sum_f32_to_f64, transpose_tile_col_to_row,
     transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
-    transpose_tile_row_to_col_widening, vec_add_in_place, vec_add_into, vec_sub_in_place,
-    vec_sub_into, weighted_dot, widen_f32_to_f64, xpby,
+    transpose_tile_row_to_col_widening, unpack_stb_tile_to_row_major, vec_add_in_place,
+    vec_add_into, vec_sub_in_place, vec_sub_into, weighted_dot, widen_f32_to_f64, with_fma, xpby,
 };
 #[doc(hidden)]
 pub use blas2::compensated_sym_lower_residual_eft;
@@ -60,12 +64,12 @@ pub use blas2::{
 pub use blas3::{
     gemm, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame, gemmt_upper_into,
     gemmt_upper_into_with_frame, gemmt_workspace_bytes, gram_xtwx_into, gram_xtx_into,
-    symmetrize_in_place, syrk_into, syrk_plus_diag_into, trace, trmm_lower_left_in_place,
-    trmm_lower_left_into, trmm_lower_lower_in_place, trmm_lower_lower_into,
-    trmm_lower_t_right_in_place, trmm_lower_t_right_into, trmm_workspace_bytes,
-    trsm_lower_left_in_place, trsm_lower_t_left_in_place, trsm_lower_t_right_in_place,
-    trsm_unit_lower_left_in_place, trsm_upper_left_in_place, trsm_upper_right_in_place,
-    trsm_upper_t_left_in_place,
+    gram_xtx_into_with_frame, gram_xtx_workspace_bytes, symmetrize_in_place, syrk_into,
+    syrk_plus_diag_into, trace, trmm_lower_left_in_place, trmm_lower_left_into,
+    trmm_lower_lower_in_place, trmm_lower_lower_into, trmm_lower_t_right_in_place,
+    trmm_lower_t_right_into, trmm_workspace_bytes, trsm_lower_left_in_place,
+    trsm_lower_t_left_in_place, trsm_lower_t_right_in_place, trsm_unit_lower_left_in_place,
+    trsm_upper_left_in_place, trsm_upper_right_in_place, trsm_upper_t_left_in_place,
 };
 pub use givens::{apply_givens_cols, apply_givens_rows, givens_rotation};
 pub use householder::{

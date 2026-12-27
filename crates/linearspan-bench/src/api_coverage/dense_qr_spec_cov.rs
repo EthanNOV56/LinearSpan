@@ -7,14 +7,14 @@ use std::hint::black_box;
 use faer::Side;
 use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
 use linearspan::{
-    Col, ColPivQr, ColPivQrBuffer, GenSymEig, GivensQrState, IndicatorSubspace, Mat, Par,
+    Col, ColPivQr, ColPivQrBuffer, GenSymEig, GivensQrState, IndicatorSubspace, Mat, MatRef, Par,
     RealSchur, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr,
-    UnpivotedQrBuffer, WeightedMgsBasis, WeightedOrthogonalProjector, Workspace, blas,
-    givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao, khatri_rao_into,
-    kronecker, kronecker_into, merge_triangular_qr, merge_triangular_qr_into, orthonormal_basis,
-    real_eigenvalues, scale_upper_col_pow2_in_place, solve_discrete_lyapunov_into,
-    solve_symmetric_toeplitz, update_triangular_qr_panel_in_place, weighted_mgs_project,
-    woodbury_update,
+    UnpivotedQrBuffer, WeightedMgsBasis, WeightedOrthogonalProjector,
+    WeightedOrthogonalProjectorView, Workspace, WorkspaceFrame, blas, givens_qr_merge_in_place,
+    givens_qr_update_row_in_place, khatri_rao, khatri_rao_into, kronecker, kronecker_into,
+    merge_triangular_qr, merge_triangular_qr_into, orthonormal_basis, real_eigenvalues,
+    scale_upper_col_pow2_in_place, solve_discrete_lyapunov_into, solve_symmetric_toeplitz,
+    update_triangular_qr_panel_in_place, weighted_mgs_project, woodbury_update,
 };
 
 use crate::bench::Baseline;
@@ -26,6 +26,43 @@ use crate::data::{
 use crate::timing::pair;
 
 use super::{CovRunner, DENSE_TOL, check_sym, check_tol, col_from_faer, rel_scalar};
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "typed oracle helper checks all six numerical methods on WeightedOrthogonalProjectorView"
+)]
+fn verify_projector_view(
+    view: &WeightedOrthogonalProjectorView<'_>,
+    y: &[f64],
+    y_mat: MatRef<'_, f64>,
+    ex_res_y: &[f64],
+    ex_res_ym: faer::MatRef<'_, f64>,
+    ws_vec: &mut Workspace,
+    ws_mat: &mut Workspace,
+    mut rem: WorkspaceFrame<'_>,
+) -> Result<f64, String> {
+    let (m, k) = y_mat.shape();
+    let vp1 = view.project(y).map_err(|e| e.to_string())?;
+    let mut vp2 = y.to_vec();
+    view.project_in_place(&mut vp2, ws_vec)
+        .map_err(|e| e.to_string())?;
+    let mut vp3 = y.to_vec();
+    view.project_in_place_with_frame(&mut vp3, rem.reborrow())
+        .map_err(|e| e.to_string())?;
+    let vpm1 = view.project_mat(y_mat).map_err(|e| e.to_string())?;
+    let mut vpm2 = Mat::zeros(m, k);
+    view.project_mat_into(y_mat, vpm2.as_mut(), ws_mat)
+        .map_err(|e| e.to_string())?;
+    let mut vpm3 = Mat::zeros(m, k);
+    view.project_mat_into_with_frame(y_mat, vpm3.as_mut(), rem.reborrow())
+        .map_err(|e| e.to_string())?;
+    Ok(rel_vec_diff(vp1.as_slice(), ex_res_y)
+        .max(rel_vec_diff(&vp2, ex_res_y))
+        .max(rel_vec_diff(&vp3, ex_res_y))
+        .max(rel_frob_diff_ls_vs_faer(vpm1.as_ref(), ex_res_ym))
+        .max(rel_frob_diff_ls_vs_faer(vpm2.as_ref(), ex_res_ym))
+        .max(rel_frob_diff_ls_vs_faer(vpm3.as_ref(), ex_res_ym)))
+}
 
 fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
     let (m, p, k) = (48, 12, 4);
@@ -237,18 +274,27 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
         .max(rel_frob_diff_ls(gram_merged.as_ref(), xtx_ls.as_ref()))
         .max(rel_frob_diff_ls(gram_panel.as_ref(), xtx_ls.as_ref()));
 
-    // SmallQr::solve_ls_into_from_factor & solve_ls_mat_into.
+    // SmallQr::solve_ls_into_from_factor, solve_ls_into_with_frame & solve_ls_mat_into.
     let sqr = SmallQr::factor(x.as_ref(), 1e-12).map_err(|e| e.to_string())?;
     let mut sb_col = Col::zeros(p);
     sqr.solve_ls_into_from_factor(y.as_ref(), sb_col.as_mut(), &mut ws)
         .map_err(|e| e.to_string())?;
+    let sqr_frame_bytes = SmallQr::solve_ls_workspace_bytes(m, p).map_err(|e| e.to_string())?;
+    let mut sb_frame = Col::zeros(p);
+    {
+        let frame = ws.try_scope(sqr_frame_bytes).map_err(|e| e.to_string())?;
+        SmallQr::solve_ls_into_with_frame(x.as_ref(), y.as_ref(), 1e-12, sb_frame.as_mut(), frame)
+            .map_err(|e| e.to_string())?;
+    }
     let mut sb_mat = Mat::zeros(p, k);
     SmallQr::solve_ls_mat_into(x.as_ref(), y_mat.as_ref(), 1e-12, sb_mat.as_mut(), &mut ws)
         .map_err(|e| e.to_string())?;
-    let e_sqr = rel_vec_diff(sb_col.as_slice(), &beta_f).max(rel_frob_diff_ls_vs_faer(
-        sb_mat.as_ref(),
-        beta_mat_f.as_ref(),
-    ));
+    let e_sqr = rel_vec_diff(sb_col.as_slice(), &beta_f)
+        .max(rel_vec_diff(sb_frame.as_slice(), &beta_f))
+        .max(rel_frob_diff_ls_vs_faer(
+            sb_mat.as_ref(),
+            beta_mat_f.as_ref(),
+        ));
 
     // GivensQrState + givens_qr_{update_row,merge}_in_place + scale_upper_col_pow2_in_place.
     let mut gs1 = GivensQrState::new(p).map_err(|e| e.to_string())?;
@@ -338,10 +384,21 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
         .max(rel_vec_diff(r_mgs4.as_slice(), &w_res_ref))
         .max(ortho_err(ob.as_ref())?);
 
-    // WeightedOrthogonalProjector + IndicatorSubspace (`#36`).
+    // WeightedOrthogonalProjector + WeightedOrthogonalProjectorView + IndicatorSubspace (`#36`, `#46`).
     let n_blocks = 6_usize;
     let block_ids: Vec<usize> = (0..m).map(|i| (i * 5 + 1) % n_blocks).collect();
     let wop = WeightedOrthogonalProjector::build(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks: n_blocks,
+        },
+        Some(&weights),
+        x.as_ref(),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let wop_fr = WeightedOrthogonalProjector::build_full_rank(
         m,
         IndicatorSubspace::Partition {
             block_ids: &block_ids,
@@ -358,6 +415,10 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
         Workspace::with_capacity_bytes(wop.workspace_bytes()).map_err(|e| e.to_string())?;
     wop.project_in_place(&mut r_wop2, &mut wop_ws)
         .map_err(|e| e.to_string())?;
+    let mut r_wop3 = y.as_slice().to_vec();
+    wop_fr
+        .project_in_place_with_frame(&mut r_wop3, wop_ws.scope())
+        .map_err(|e| e.to_string())?;
     let rm_wop1 = wop.project_mat(y_mat.as_ref()).map_err(|e| e.to_string())?;
     let mut rm_wop2 = Mat::zeros(m, k);
     let mut wop_mws = Workspace::with_capacity_bytes(
@@ -366,6 +427,10 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     wop.project_mat_into(y_mat.as_ref(), rm_wop2.as_mut(), &mut wop_mws)
+        .map_err(|e| e.to_string())?;
+    let mut rm_wop3 = Mat::zeros(m, k);
+    wop_fr
+        .project_mat_into_with_frame(y_mat.as_ref(), rm_wop3.as_mut(), wop_mws.scope())
         .map_err(|e| e.to_string())?;
 
     let sw_ex = faer::Mat::from_fn(m, n_blocks + p, |i, j| {
@@ -384,8 +449,64 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
     let ex_fit_ym = &sw_ex * ex_cpqr.solve_lstsq(&sw_ymat);
     let ex_res_ym = faer::Mat::from_fn(m, k, |i, j| (sw_ymat[(i, j)] - ex_fit_ym[(i, j)]) / sw[i]);
 
+    let wop_view_bytes = WeightedOrthogonalProjector::build_workspace_bytes(m, n_blocks, p)
+        .map_err(|e| e.to_string())?
+        + WeightedOrthogonalProjector::mat_project_workspace_bytes(m, p, k)
+            .map_err(|e| e.to_string())?
+        + WeightedOrthogonalProjector::project_workspace_bytes(p).map_err(|e| e.to_string())?;
+    let mut ws_view = Workspace::with_capacity_bytes(wop_view_bytes).map_err(|e| e.to_string())?;
+    let e_view1 = {
+        let (wop_v, rem) = WeightedOrthogonalProjector::build_into(
+            m,
+            IndicatorSubspace::Partition {
+                block_ids: &block_ids,
+                num_blocks: n_blocks,
+            },
+            Some(&weights),
+            x.as_ref(),
+            None,
+            ws_view.scope(),
+        )
+        .map_err(|e| e.to_string())?;
+        verify_projector_view(
+            &wop_v,
+            y.as_slice(),
+            y_mat.as_ref(),
+            &ex_res_y,
+            ex_res_ym.as_ref(),
+            &mut wop_ws,
+            &mut wop_mws,
+            rem,
+        )?
+    };
+    let e_view2 = {
+        let (wop_vfr, rem_fr) = WeightedOrthogonalProjector::build_full_rank_into(
+            m,
+            IndicatorSubspace::Partition {
+                block_ids: &block_ids,
+                num_blocks: n_blocks,
+            },
+            Some(&weights),
+            x.as_ref(),
+            None,
+            ws_view.scope(),
+        )
+        .map_err(|e| e.to_string())?;
+        verify_projector_view(
+            &wop_vfr,
+            y.as_slice(),
+            y_mat.as_ref(),
+            &ex_res_y,
+            ex_res_ym.as_ref(),
+            &mut wop_ws,
+            &mut wop_mws,
+            rem_fr,
+        )?
+    };
+
     let e_wop = rel_vec_diff(r_wop1.as_slice(), &ex_res_y)
         .max(rel_vec_diff(&r_wop2, &ex_res_y))
+        .max(rel_vec_diff(&r_wop3, &ex_res_y))
         .max(rel_frob_diff_ls_vs_faer(
             rm_wop1.as_ref(),
             ex_res_ym.as_ref(),
@@ -393,7 +514,13 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
         .max(rel_frob_diff_ls_vs_faer(
             rm_wop2.as_ref(),
             ex_res_ym.as_ref(),
-        ));
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            rm_wop3.as_ref(),
+            ex_res_ym.as_ref(),
+        ))
+        .max(e_view1)
+        .max(e_view2);
 
     let max_err = e_cpqr
         .max(e_uqr)
@@ -547,6 +674,17 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 sqr.solve_ls_into_from_factor(black_box(y.as_ref()), sb_col.as_mut(), &mut ws)
                     .map_err(|e| e.to_string())?;
+                {
+                    let frame = ws.try_scope(sqr_frame_bytes).map_err(|e| e.to_string())?;
+                    SmallQr::solve_ls_into_with_frame(
+                        black_box(x.as_ref()),
+                        black_box(y.as_ref()),
+                        1e-12,
+                        sb_frame.as_mut(),
+                        frame,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
                 SmallQr::solve_ls_mat_into(
                     black_box(x.as_ref()),
                     black_box(y_mat.as_ref()),
@@ -580,6 +718,7 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
                     &q_in,
                     &q_rhs,
                     &sb_col,
+                    &sb_frame,
                     &sb_mat,
                     &r_merged_into,
                     &r_panel_upd,
@@ -684,18 +823,95 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
                     None,
                 )
                 .map_err(|e| e.to_string())?;
+                let p_fr = WeightedOrthogonalProjector::build_full_rank(
+                    m,
+                    IndicatorSubspace::Partition {
+                        block_ids: &block_ids,
+                        num_blocks: n_blocks,
+                    },
+                    Some(&weights),
+                    black_box(x.as_ref()),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
                 let pr1 = p0
                     .project(black_box(y.as_slice()))
                     .map_err(|e| e.to_string())?;
                 r_wop2.copy_from_slice(y.as_slice());
                 p0.project_in_place(&mut r_wop2, &mut wop_ws)
                     .map_err(|e| e.to_string())?;
+                r_wop3.copy_from_slice(y.as_slice());
+                p_fr.project_in_place_with_frame(&mut r_wop3, wop_ws.scope())
+                    .map_err(|e| e.to_string())?;
                 let prm = p0
                     .project_mat(black_box(y_mat.as_ref()))
                     .map_err(|e| e.to_string())?;
                 p0.project_mat_into(black_box(y_mat.as_ref()), rm_wop2.as_mut(), &mut wop_mws)
                     .map_err(|e| e.to_string())?;
-                black_box((pr1, prm, &r_wop2, &rm_wop2));
+                p_fr.project_mat_into_with_frame(
+                    black_box(y_mat.as_ref()),
+                    rm_wop3.as_mut(),
+                    wop_mws.scope(),
+                )
+                .map_err(|e| e.to_string())?;
+                {
+                    let (pv1, mut rem1) = WeightedOrthogonalProjector::build_into(
+                        m,
+                        IndicatorSubspace::Partition {
+                            block_ids: &block_ids,
+                            num_blocks: n_blocks,
+                        },
+                        Some(&weights),
+                        black_box(x.as_ref()),
+                        None,
+                        ws_view.scope(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let view_ref: &WeightedOrthogonalProjectorView<'_> = &pv1;
+                    let vp1 = view_ref
+                        .project(black_box(y.as_slice()))
+                        .map_err(|e| e.to_string())?;
+                    r_wop2.copy_from_slice(y.as_slice());
+                    view_ref
+                        .project_in_place(&mut r_wop2, &mut wop_ws)
+                        .map_err(|e| e.to_string())?;
+                    r_wop3.copy_from_slice(y.as_slice());
+                    view_ref
+                        .project_in_place_with_frame(&mut r_wop3, rem1.reborrow())
+                        .map_err(|e| e.to_string())?;
+                    let vpm = view_ref
+                        .project_mat(black_box(y_mat.as_ref()))
+                        .map_err(|e| e.to_string())?;
+                    view_ref
+                        .project_mat_into(black_box(y_mat.as_ref()), rm_wop2.as_mut(), &mut wop_mws)
+                        .map_err(|e| e.to_string())?;
+                    view_ref
+                        .project_mat_into_with_frame(
+                            black_box(y_mat.as_ref()),
+                            rm_wop3.as_mut(),
+                            rem1.reborrow(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    black_box((pr1, prm, vp1, vpm, &r_wop2, &r_wop3, &rm_wop2, &rm_wop3));
+                }
+                {
+                    let (pv2, mut rem2) = WeightedOrthogonalProjector::build_full_rank_into(
+                        m,
+                        IndicatorSubspace::Partition {
+                            block_ids: &block_ids,
+                            num_blocks: n_blocks,
+                        },
+                        Some(&weights),
+                        black_box(x.as_ref()),
+                        None,
+                        ws_view.scope(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    r_wop3.copy_from_slice(y.as_slice());
+                    pv2.project_in_place_with_frame(&mut r_wop3, rem2.reborrow())
+                        .map_err(|e| e.to_string())?;
+                    black_box(&r_wop3);
+                }
                 Ok(())
             },
             || {

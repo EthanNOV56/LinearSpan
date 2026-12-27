@@ -1,30 +1,132 @@
 //! Level-1 BLAS vector kernels (`f64` first-class, checked elementwise and weighted operations,
-//! widening `f32 -> f64` helpers, and L1d-conflict-free bidirectional blocked tile transpose).
+//! widening `f32 -> f64` helpers, runtime FMA dispatch, SIMD multi-lane EFT accumulators, and
+//! L1d-conflict-free bidirectional blocked tile transpose and `RowMajor <-> STb` pack/unpack).
 
+mod eft;
 mod reduce;
 mod transpose;
 
+pub use eft::{dd_add_lanes_in_place, dd_add_sq_lanes_in_place};
 pub use reduce::{asum, compensated_dot, dot, dot_f32, nrm2, sum, sum_f32_to_f64, weighted_dot};
 #[doc(hidden)]
 pub use reduce::{dot_4way, ordered_dot};
 pub use transpose::{
-    l1d_tile_row_stride, transpose_tile_col_to_row, transpose_tile_col_to_row_widening,
-    transpose_tile_row_to_col, transpose_tile_row_to_col_widening,
+    l1d_tile_row_stride, pack_row_major_to_stb_tile, transpose_tile_col_to_row,
+    transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
+    transpose_tile_row_to_col_widening, unpack_stb_tile_to_row_major,
 };
 
 use linearspan_core::{Error, Result};
 
-/// Internal dispatch for ArborSum widening kernels and StatOxide's sparse products and Jacobi-PCG recurrences.
+/// Execute a safe closure `f` inside a runtime-dispatched hardware-FMA target-feature frame
+/// (`avx2,fma` on `x86_64`, `neon` on `aarch64`, or direct scalar execution on other targets and
+/// `--no-default-features` builds).
 ///
-/// Run the safe kernel once. Inlining its `f64::mul_add` calls into a
-/// feature-checked body lets portable builds use hardware FMA without
-/// requiring target-specific code in solver crates. A closure that fails
-/// to inline still computes exactly the same result. Keep dispatch outside
-/// the entire loop and use `#[inline(always)]` on small kernel closures.
-#[doc(hidden)]
+/// Portable builds without `-C target-cpu=native` normally lower `f64::mul_add` / `f32::mul_add`
+/// to `libm`'s software `fma` call. Wrapping a hot numeric loop in `with_fma` lets LLVM emit
+/// single-cycle hardware FMA instructions (`vfmadd*` / `fmadd`) while keeping solver crates 100%
+/// `#![forbid(unsafe_code)]`.
+///
+/// # Compiler-Boundary Guarantees
+///
+/// 1. **Single-Execution & `0`-ULP Value Invariance:** `f` executes strictly once. Because
+///    `f64::mul_add` and `f32::mul_add` are IEEE-754 single-rounded on every target, `with_fma`
+///    never alters output bits (`--no-default-features == AVX2+FMA == NEON`), and unfused
+///    `+`, `-`, `*`, `/` operators are never auto-contracted into FMA.
+/// 2. **`#[target_feature]` Inlining Boundary Rule:** Hardware FMA lowering applies **only** to
+///    code inlined into `with_fma`'s `#[target_feature]` frame. Hoist `with_fma` outside hot
+///    loops, pass concrete closures (never `fn` pointers or `dyn FnOnce`), and annotate helper
+///    functions called inside `f` with `#[inline(always)]` (LLVM blocks plain `#[inline]` across
+///    target-feature mismatches).
+/// 3. **Zero-Allocation & Safety/Unwind Transparency:** Performs strictly `0` heap allocations,
+///    uses an atomic-cached runtime CPUID probe (~1 predicted branch), imposes zero pointer or
+///    alignment preconditions on safe closures, and propagates panics transparently.
+///
+/// # Dispatch Scope & Escape Hatch (`pulp` / `multiversion`)
+///
+/// On `x86_64`, `with_fma` intentionally dispatches only to `avx2,fma` (never AVX-512) to avoid
+/// 3× closure monomorphization bloat, Skylake-SP heavy-license frequency downclocking on
+/// arbitrary-length user closures, and silent `VF=4` vs `VF=8` autovectorization drift.
+/// Downstream callers needing explicit multi-ISA SIMD vectorization or AVX-512 closure
+/// multiversioning should use `pulp` or `multiversion` directly.
+///
+/// # Examples
+///
+/// ## 1. Hoisted FMA fusion with an `#[inline(always)]` helper
+///
+/// ```
+/// use linearspan_blas::with_fma;
+///
+/// #[inline(always)]
+/// fn horner_step(acc: f64, x: f64, c: f64) -> f64 {
+///     acc.mul_add(x, c)
+/// }
+///
+/// let coeffs = [2.0_f64, -3.5, 1.25, 4.0];
+/// let x = 1.5_f64;
+/// let y = with_fma(
+///     #[inline(always)]
+///     || {
+///         let mut acc = 0.0;
+///         for &c in &coeffs {
+///             acc = horner_step(acc, x, c);
+///         }
+///         acc
+///     },
+/// );
+/// assert_eq!(y, 4.75);
+/// ```
+///
+/// ## 2. Branchless `NaN`-masked FMA update
+///
+/// ```
+/// use linearspan_blas::with_fma;
+///
+/// #[inline(always)]
+/// fn masked_fnma(x: f64, c: f64, y: f64) -> f64 {
+///     let mask = u64::MAX.wrapping_mul(u64::from(x == 0.0));
+///     let updated = (-x).mul_add(c, y);
+///     f64::from_bits((mask & y.to_bits()) | (!mask & updated.to_bits()))
+/// }
+///
+/// let out = with_fma(
+///     #[inline(always)]
+///     || [masked_fnma(0.0, f64::NAN, -0.0), masked_fnma(2.0, 3.0, 10.0)],
+/// );
+/// assert_eq!(out[0].to_bits(), (-0.0_f64).to_bits());
+/// assert_eq!(out[1], 4.0);
+/// ```
+///
+/// ## 3. Deterministic 4-way FMA accumulation
+///
+/// ```
+/// use linearspan_blas::with_fma;
+///
+/// let a = [1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+/// let b = [0.5_f64; 9];
+/// let dot = with_fma(
+///     #[inline(always)]
+///     || {
+///         let (ca, ra) = a.as_chunks::<4>();
+///         let (cb, rb) = b.as_chunks::<4>();
+///         let mut s = [0.0_f64; 4];
+///         for (va, vb) in ca.iter().zip(cb.iter()) {
+///             for lane in 0..4 {
+///                 s[lane] = va[lane].mul_add(vb[lane], s[lane]);
+///             }
+///         }
+///         let mut rem = 0.0;
+///         for (&x, &y) in ra.iter().zip(rb.iter()) {
+///             rem = x.mul_add(y, rem);
+///         }
+///         ((s[0] + s[1]) + (s[2] + s[3])) + rem
+///     },
+/// );
+/// assert_eq!(dot, 22.5);
+/// ```
 #[inline]
-pub fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
-    crate::simd::with_fma(kernel)
+pub fn with_fma<R>(f: impl FnOnce() -> R) -> R {
+    crate::simd::with_fma(f)
 }
 
 /// Internal equal-length `y <- alpha * x + y` using 4-way `f64::mul_add`.
@@ -1366,5 +1468,40 @@ mod tests {
             Err(Error::NumericalInstability { .. })
         ));
         assert_eq!(y_ovf2, before_ovf2);
+    }
+
+    #[test]
+    fn with_fma_preserves_zero_ulp_parity_single_execution_and_unwind() {
+        let mut calls = 0_usize;
+        let samples = [
+            (1.3_f64, 2.7, -3.1),
+            (f64::from_bits(1), f64::from_bits(1), 0.0),
+            (-0.0, -0.0, -0.0),
+            (f64::MAX, 1.0, -f64::MAX),
+            (1e154, 1e154, -1e308),
+            (f64::INFINITY, 1.0, 0.0),
+            (f64::NAN, 1.0, 2.0),
+        ];
+        let got = super::with_fma(
+            #[inline(always)]
+            || {
+                calls += 1;
+                samples.map(|(a, b, c)| a.mul_add(b, c))
+            },
+        );
+        assert_eq!(calls, 1);
+        for ((a, b, c), g) in samples.into_iter().zip(got) {
+            let want = a.mul_add(b, c);
+            assert!(
+                g.to_bits() == want.to_bits() || (g.is_nan() && want.is_nan()),
+                "with_fma mismatch on ({a:?}, {b:?}, {c:?})"
+            );
+        }
+        let unwound = std::panic::catch_unwind(|| {
+            super::with_fma(|| -> f64 {
+                panic!("expected unwind through with_fma");
+            })
+        });
+        assert!(unwound.is_err());
     }
 }

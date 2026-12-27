@@ -41,7 +41,9 @@ pub use matrix_eq::{
     khatri_rao, khatri_rao_into, kronecker, kronecker_into, solve_discrete_lyapunov,
     solve_discrete_lyapunov_into, solve_discrete_sylvester, woodbury_update,
 };
-pub use projector::{IndicatorSubspace, WeightedOrthogonalProjector};
+pub use projector::{
+    IndicatorSubspace, WeightedOrthogonalProjector, WeightedOrthogonalProjectorView,
+};
 pub use qr::{
     ColPivQr, ColPivQrBuffer, UnpivotedQr, UnpivotedQrBuffer, merge_triangular_qr,
     merge_triangular_qr_into, triangular_qr_merge_workspace_bytes,

@@ -1,18 +1,21 @@
 //! Reusable weighted orthogonal complement projector ([`IndicatorSubspace`],
-//! [`WeightedOrthogonalProjector`]) onto $(\operatorname{span}(E) + \operatorname{span}(X))^{\perp_W}$.
+//! [`WeightedOrthogonalProjector`], [`WeightedOrthogonalProjectorView`]) onto
+//! $(\operatorname{span}(E) + \operatorname{span}(X))^{\perp_W}$.
 //!
 //! Precomputes a $W$-orthonormal basis $Q \in \mathbb{R}^{m \times r}$ spanning
 //! $(I - P_{\mathcal{E}}^W) X$ in $O(m k^2)$ time without materializing $[E, X] \in \mathbb{R}^{m \times (B + k)}$,
 //! via 106-bit partition-indicator projection and two-pass weighted Modified Gram-Schmidt with
 //! relative squared-norm collinearity drop ($\|q_j\|_W^2 \le \tau \|\tilde{x}_j\|_W^2$, default
 //! $\tau = 10^{-18}$), then evaluates single-vector and BLAS-3 multi-RHS projections in $O(m r)$
-//! time per vector with `0` heap allocations on a pre-sized [`Workspace`].
+//! time per vector with `0` heap allocations on a pre-sized [`Workspace`] or
+//! [`linearspan_core::WorkspaceFrame`].
 
 #![forbid(unsafe_code)]
 
 mod apply;
 mod build;
 mod indicator;
+mod indicator_build;
 
 use linearspan_blas::{blas1::with_fma, blas3::gemm_workspace_bytes};
 use linearspan_core::{
@@ -21,7 +24,7 @@ use linearspan_core::{
 
 use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
 
-use self::indicator::IndicatorBackend;
+use self::indicator::{IndicatorBackend, IndicatorRef};
 
 /// Default relative squared-norm collinearity drop threshold ($\tau = 10^{-18}$).
 const DEFAULT_REL_SQ_TOL: f64 = 1e-18;
@@ -37,6 +40,14 @@ const NOISE_SQ_FLOOR: f64 = 64.0 * f64::EPSILON * f64::EPSILON;
 /// equivalent to $\|y^{(1)}\|_W < 0.866 \|\tilde{y}\|_W$), Pass 2 re-orthogonalization executes to
 /// restore full $O(\varepsilon_{\text{mach}})$ $W$-orthogonality.
 const KP_CANCEL_FRAC: f64 = 0.25;
+
+/// Maximum basis rank $r$ handled by the stack-only hoisted single-`with_fma` direct MGS2 /
+/// single-RHS apply fast path (`<= 8` `[f64; 4]` accumulators, zero spills, `0` workspace bytes).
+const SMALL_MGS_MAX_RANK: usize = 8;
+
+/// Upper binary64 magnitude bound ($2^{300}$) verified in registers during small-$k$ MGS2 updates
+/// so $|q_{W, i, l} v_i| < 2^{150} \cdot 2^{300} = 2^{450}$ cannot overflow finite `f64`.
+const SMALL_MGS_MAX_BITS: u64 = (1023 + 300) << 52;
 
 /// Maximum basis rank $r$ handled by the zero-packing L1d-resident direct `with_fma` panel kernel
 /// (`32 * 128 * 8 B = 32 KiB` per row strip); larger ranks dispatch to blocked BLAS-3 GEMM.
@@ -256,39 +267,126 @@ impl ScaledSq {
     }
 }
 
+/// Inner 4-lane weighted squared norm $\sum_i \hat{w}_i v_i^2$ intended to run inside an enclosing
+/// `with_fma` block.
+#[inline(always)]
+fn weighted_sq_fast_inner(w_hat: Option<&[f64]>, v: &[f64]) -> f64 {
+    let mut lanes = [0.0_f64; 4];
+    let mut tail = 0.0_f64;
+    if let Some(w) = w_hat {
+        let (wc, wr) = w.as_chunks::<4>();
+        let (vc, vr) = v.as_chunks::<4>();
+        for (wi, vi) in wc.iter().zip(vc) {
+            for k in 0..4 {
+                lanes[k] = (wi[k] * vi[k]).mul_add(vi[k], lanes[k]);
+            }
+        }
+        for (&wi, &vi) in wr.iter().zip(vr) {
+            tail = (wi * vi).mul_add(vi, tail);
+        }
+    } else {
+        let (vc, vr) = v.as_chunks::<4>();
+        for vi in vc {
+            for k in 0..4 {
+                lanes[k] = vi[k].mul_add(vi[k], lanes[k]);
+            }
+        }
+        for &vi in vr {
+            tail = vi.mul_add(vi, tail);
+        }
+    }
+    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
+}
+
 /// Fast 4-lane `with_fma` weighted squared norm $\sum_i \hat{w}_i v_i^2$ for non-negative terms.
 #[inline]
 fn weighted_sq_fast(w_hat: Option<&[f64]>, v: &[f64]) -> f64 {
     with_fma(
         #[inline(always)]
-        || {
-            let mut lanes = [0.0_f64; 4];
-            let mut tail = 0.0_f64;
-            if let Some(w) = w_hat {
-                let (wc, wr) = w.as_chunks::<4>();
-                let (vc, vr) = v.as_chunks::<4>();
-                for (wi, vi) in wc.iter().zip(vc) {
-                    for k in 0..4 {
-                        lanes[k] = (wi[k] * vi[k]).mul_add(vi[k], lanes[k]);
-                    }
-                }
-                for (&wi, &vi) in wr.iter().zip(vr) {
-                    tail = (wi * vi).mul_add(vi, tail);
-                }
-            } else {
-                let (vc, vr) = v.as_chunks::<4>();
-                for vi in vc {
-                    for k in 0..4 {
-                        lanes[k] = vi[k].mul_add(vi[k], lanes[k]);
-                    }
-                }
-                for &vi in vr {
-                    tail = vi.mul_add(vi, tail);
-                }
-            }
-            ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + tail
-        },
+        || weighted_sq_fast_inner(w_hat, v),
     )
+}
+
+/// Single small-rank ($1 \le L \le 8$) MGS/apply pass inside an enclosing `with_fma`:
+/// computes $c = Q_W^\top v$ in one read pass over $v$ (`L <= 8` `[f64; 4]` accumulators, zero
+/// spills), then updates $v \leftarrow v - Q c$ in one read/write pass over $v$.
+///
+/// Returns `(c, coeffs_finite, entries_ok)`. If `!coeffs_finite`, `v` is left unmodified.
+/// When `CHECK_MGS_BOUND` is `true`, `entries_ok` checks $|v_i| < 2^{300}$; when `false`,
+/// `entries_ok` checks `v_i.is_finite()`.
+#[inline(always)]
+fn mgs_pass_const<const L: usize, const CHECK_MGS_BOUND: bool>(
+    qw_buf: &[f64],
+    q_buf: &[f64],
+    dim: usize,
+    v: &mut [f64],
+) -> ([f64; L], bool, bool) {
+    let qw_cols: [&[f64]; L] = core::array::from_fn(|p| &qw_buf[p * dim..(p + 1) * dim]);
+    let q_cols: [&[f64]; L] = core::array::from_fn(|p| &q_buf[p * dim..(p + 1) * dim]);
+
+    let (vc, vr) = v.as_chunks::<4>();
+    let nc = vc.len();
+    let qw_chunks: [&[[f64; 4]]; L] = core::array::from_fn(|p| qw_cols[p].as_chunks::<4>().0);
+    let q_chunks: [&[[f64; 4]]; L] = core::array::from_fn(|p| q_cols[p].as_chunks::<4>().0);
+
+    let mut acc = [[0.0_f64; 4]; L];
+    for (idx, &v4) in vc.iter().enumerate() {
+        for (acc_p, qw_p) in acc.iter_mut().zip(&qw_chunks) {
+            let q4 = qw_p[idx];
+            for lane in 0..4 {
+                acc_p[lane] = q4[lane].mul_add(v4[lane], acc_p[lane]);
+            }
+        }
+    }
+    let tail_off = nc * 4;
+    let mut c = [0.0_f64; L];
+    let mut coeffs_ok = true;
+    for ((c_slot, acc_p), qw_col) in c.iter_mut().zip(&acc).zip(&qw_cols) {
+        let mut s = (acc_p[0] + acc_p[1]) + (acc_p[2] + acc_p[3]);
+        let qt = &qw_col[tail_off..];
+        for (&q, &vt) in qt.iter().zip(vr) {
+            s = q.mul_add(vt, s);
+        }
+        coeffs_ok &= s.is_finite();
+        *c_slot = s;
+    }
+    if !coeffs_ok {
+        return (c, false, false);
+    }
+
+    let mut entries_ok = true;
+    let (vc_mut, vr_mut) = v.as_chunks_mut::<4>();
+    for (idx, v4) in vc_mut.iter_mut().enumerate() {
+        let mut cur = *v4;
+        for (&cp, q_p) in c.iter().zip(&q_chunks) {
+            let neg_cp = -cp;
+            let q4 = q_p[idx];
+            for lane in 0..4 {
+                cur[lane] = neg_cp.mul_add(q4[lane], cur[lane]);
+            }
+        }
+        for &val in &cur {
+            entries_ok &= if CHECK_MGS_BOUND {
+                (val.to_bits() & (u64::MAX >> 1)) < SMALL_MGS_MAX_BITS
+            } else {
+                val.is_finite()
+            };
+        }
+        *v4 = cur;
+    }
+    for (t, slot) in vr_mut.iter_mut().enumerate() {
+        let mut cur = *slot;
+        for (&cp, q_col) in c.iter().zip(&q_cols) {
+            cur = (-cp).mul_add(q_col[tail_off + t], cur);
+        }
+        entries_ok &= if CHECK_MGS_BOUND {
+            (cur.to_bits() & (u64::MAX >> 1)) < SMALL_MGS_MAX_BITS
+        } else {
+            cur.is_finite()
+        };
+        *slot = cur;
+    }
+    (c, true, entries_ok)
 }
 
 /// Convert a fast ordinary squared norm `sq_hint` into an overflow/underflow-free [`ScaledSq`],
@@ -387,6 +485,39 @@ fn sub_scaled_prod(yi: f64, alpha_mant: f64, alpha_exp: i32, qi: f64) -> Result<
     sub_scaled_value(yi, prod_m, net_exp)
 }
 
+#[inline]
+fn single_project_workspace_bytes_for(
+    basis_rank: usize,
+    complement_dim: usize,
+    ordinary_q: bool,
+) -> Result<usize> {
+    if basis_rank <= SMALL_MGS_MAX_RANK || complement_dim == 0 || !ordinary_q {
+        return Ok(0);
+    }
+    Workspace::bytes_for::<f64>(basis_rank)
+}
+
+fn project_mat_workspace_bytes_for(dim: usize, rank: usize, ncols: usize) -> Result<usize> {
+    if dim == 0 || ncols == 0 || rank == 0 {
+        return Ok(0);
+    }
+    let r_plus = rank
+        .checked_add(1)
+        .and_then(|rp| rp.checked_mul(ncols))
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+    let coeff_bytes = Workspace::bytes_for::<f64>(r_plus)?;
+    let g_max = gemm_workspace_bytes(rank, ncols, dim, Par::Seq)?.max(gemm_workspace_bytes(
+        dim,
+        ncols,
+        rank,
+        Par::Seq,
+    )?);
+    add_ws_bytes(coeff_bytes, g_max)
+}
+
 /// Structured indicator subspace $\mathcal{E} \subseteq \mathbb{R}^m$ projected out ahead of the
 /// dense basis columns in [`WeightedOrthogonalProjector`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +540,44 @@ pub enum IndicatorSubspace<'a> {
     },
 }
 
+/// Shared borrowed projector engine backing both [`WeightedOrthogonalProjector`] and
+/// [`WeightedOrthogonalProjectorView`] with zero duplicated numerical code.
+#[derive(Debug, Clone, Copy)]
+struct ProjectorRef<'a> {
+    dim: usize,
+    indicator_rank: usize,
+    basis_rank: usize,
+    ws_bytes: usize,
+    indicator: IndicatorRef<'a>,
+    w_hat: Option<&'a [f64]>,
+    ordinary_weights: bool,
+    ordinary_q: bool,
+    /// Column-major flat `dim * basis_rank` storage of $Q$.
+    q_flat: &'a [f64],
+    /// Column-major flat `dim * basis_rank` storage of $Q_W = \hat{W} Q$ when weighted and
+    /// `ordinary_q` holds (`None` when unweighted or extreme-scale).
+    qw_flat: Option<&'a [f64]>,
+}
+
+impl ProjectorRef<'_> {
+    #[inline]
+    const fn complement_dim(&self) -> usize {
+        self.dim - (self.indicator_rank + self.basis_rank)
+    }
+
+    fn project_mat_workspace_bytes(&self, ncols: usize) -> Result<usize> {
+        if self.dim == 0
+            || ncols == 0
+            || self.basis_rank == 0
+            || self.complement_dim() == 0
+            || !self.ordinary_q
+        {
+            return Ok(0);
+        }
+        project_mat_workspace_bytes_for(self.dim, self.basis_rank, ncols)
+    }
+}
+
 /// Reusable weighted orthogonal complement projector onto
 /// $(\mathcal{E} + \operatorname{span}(X))^{\perp_W}$ under the diagonal inner product
 /// $\langle u, v \rangle_W = \sum_{i=0}^{m-1} w_i u_i v_i$ ($w_i > 0$, or $W = I_m$ when
@@ -417,9 +586,29 @@ pub enum IndicatorSubspace<'a> {
 /// Precomputes the active block-indicator weights and a $W$-orthonormal basis
 /// $Q \in \mathbb{R}^{m \times r}$ for $\operatorname{span}((I - P_{\mathcal{E}}^W) X)$ once in
 /// $O(m k^2)$ time without materializing an expanded $m \times (B + k)$ matrix, then evaluates
-/// single-vector ([`Self::project_in_place`]) and BLAS-3 multi-RHS ([`Self::project_mat_into`])
-/// projections in $O(m r)$ time per vector with strictly `0` heap allocations on a pre-sized
-/// [`Workspace`].
+/// single-vector ([`Self::project_in_place`], [`Self::project_in_place_with_frame`]) and BLAS-3
+/// multi-RHS ([`Self::project_mat_into`], [`Self::project_mat_into_with_frame`]) projections in
+/// $O(m r)$ time per vector with strictly `0` heap allocations on a pre-sized [`Workspace`] or
+/// [`linearspan_core::WorkspaceFrame`].
+///
+/// # Multi-RHS Amortization & Crossover
+///
+/// Precomputation costs $\approx m (4 k^2 + 4 k + 2)$ FLOPs while each single-vector projection
+/// costs $\approx m (4 r + 5)$ FLOPs:
+/// - Owned [`Self::build`] / [`Self::build_full_rank`] amortizes its heap allocations across
+///   `nrhs >= 2..3` target vectors (and beats dense $m \times (B + k)$ QR even at `nrhs == 1`
+///   whenever $B \ge 8$).
+/// - Zero-allocation [`Self::build_into`] / [`Self::build_full_rank_into`] constructs a
+///   [`WeightedOrthogonalProjectorView`] directly inside a caller-owned
+///   [`linearspan_core::WorkspaceFrame`], eliminating heap allocation churn even for `nrhs == 1`
+///   inside tight inner loops.
+/// - For multiple target vectors ($m \times s$), batching into [`Self::project_mat_into`] /
+///   [`Self::project_mat_into_with_frame`] outperforms $s$ separate single-RHS calls starting at
+///   `s >= 2` and achieves full `4x` SIMD indicator/basis bandwidth reuse at `s >= 4` (using a
+///   zero-packing L1d-resident `8 x 4` panel kernel for $r \le 32$ and blocked BLAS-3 GEMM for
+///   $r > 32$).
+/// - For small ranks ($r \le 8$), single-vector projection uses stack accumulators inside a single
+///   hoisted SIMD/FMA region and requires [`Self::workspace_bytes`]`() == 0`.
 ///
 /// # Examples
 ///
@@ -470,7 +659,36 @@ pub struct WeightedOrthogonalProjector {
     qw_mat: Option<Mat<f64>>,
 }
 
+/// Zero-allocation borrowed view of a precomputed weighted orthogonal complement projector stored
+/// inside a caller-owned [`linearspan_core::WorkspaceFrame`].
+///
+/// Built via [`WeightedOrthogonalProjector::build_into`] or
+/// [`WeightedOrthogonalProjector::build_full_rank_into`]. Its lifetime `'a` is tied solely to the
+/// [`linearspan_core::WorkspaceFrame`] backing its basis and indicator tables (independent of the
+/// input `block_ids`, `weights`, and `basis_cols` slices), while transient build scratch is
+/// reclaimed into the returned remainder frame.
+#[derive(Debug, Clone, Copy)]
+pub struct WeightedOrthogonalProjectorView<'a> {
+    inner: ProjectorRef<'a>,
+}
+
 impl WeightedOrthogonalProjector {
+    #[inline]
+    fn as_projector_ref(&self) -> ProjectorRef<'_> {
+        ProjectorRef {
+            dim: self.dim,
+            indicator_rank: self.indicator_rank,
+            basis_rank: self.basis_rank,
+            ws_bytes: self.ws_bytes,
+            indicator: self.indicator.as_ref(),
+            w_hat: self.w_hat.as_deref(),
+            ordinary_weights: self.ordinary_weights,
+            ordinary_q: self.ordinary_q,
+            q_flat: self.q_mat.as_ref().as_storage_slice(),
+            qw_flat: self.qw_mat.as_ref().map(|m| m.as_ref().as_storage_slice()),
+        }
+    }
+
     /// Ambient vector space dimension $m$.
     #[inline]
     #[must_use]
@@ -507,42 +725,166 @@ impl WeightedOrthogonalProjector {
     }
 
     /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_in_place`]
-    /// ($O(r)$ scratch space; `0` when `basis_rank == 0` or `complement_dim == 0`).
+    /// and [`Self::project_in_place_with_frame`] (`0` when `basis_rank <= 8`,
+    /// `complement_dim == 0`, or extreme-scale fallback is active; otherwise $O(r)$ scratch).
     #[inline]
     #[must_use]
     pub const fn workspace_bytes(&self) -> usize {
         self.ws_bytes
     }
 
-    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_mat_into`] on
-    /// an $m \times \text{ncols}$ target matrix ($O(r \cdot \text{ncols})$ plus bounded BLAS-3 tile
-    /// packing scratch; `0` when $m == 0$, $\text{ncols} == 0$, `basis_rank == 0`, or
-    /// `complement_dim == 0`).
+    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_mat_into`]
+    /// and [`Self::project_mat_into_with_frame`] on an $m \times \text{ncols}$ target matrix
+    /// ($O(r \cdot \text{ncols})$ plus bounded BLAS-3 tile packing scratch; `0` when $m == 0$,
+    /// $\text{ncols} == 0$, `basis_rank == 0`, or `complement_dim == 0`).
     ///
     /// # Errors
     ///
     /// Returns [`Error::AllocationFailed`] if `basis_rank * ncols` overflows addressable
     /// [`Workspace`] limits.
     pub fn project_mat_workspace_bytes(&self, ncols: usize) -> Result<usize> {
-        let m = self.dim;
-        let r = self.basis_rank;
-        if m == 0 || ncols == 0 || r == 0 || self.complement_dim() == 0 || !self.ordinary_q {
+        self.as_projector_ref().project_mat_workspace_bytes(ncols)
+    }
+
+    /// Monotone closed-form 64-byte aligned [`Workspace`] capacity in bytes required by
+    /// [`Self::build_into`] and [`Self::build_full_rank_into`] for ambient dimension `dim`,
+    /// indicator block count `num_blocks` (`0` for [`IndicatorSubspace::None`], `1` for
+    /// [`IndicatorSubspace::Constant`], or `num_blocks` for [`IndicatorSubspace::Partition`]),
+    /// and up to `max_basis_cols` dense basis columns.
+    ///
+    /// Covers both persistent storage retained inside [`WeightedOrthogonalProjectorView`] and
+    /// transient build scratch reclaimed into the returned remainder frame. Returns `Ok(0)` when
+    /// `dim == 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if the byte budget overflows addressable [`Workspace`]
+    /// limits.
+    pub fn build_workspace_bytes(
+        dim: usize,
+        num_blocks: usize,
+        max_basis_cols: usize,
+    ) -> Result<usize> {
+        if dim == 0 {
             return Ok(0);
         }
-        let r_plus = r
-            .checked_add(1)
-            .and_then(|rp| rp.checked_mul(ncols))
-            .ok_or(Error::AllocationFailed {
-                bytes: usize::MAX,
-                align: 64,
-            })?;
-        let coeff_bytes = Workspace::bytes_for::<f64>(r_plus)?;
-        let g_max = gemm_workspace_bytes(r, ncols, m, Par::Seq)?.max(gemm_workspace_bytes(
-            m,
-            ncols,
-            r,
-            Par::Seq,
-        )?);
-        add_ws_bytes(coeff_bytes, g_max)
+        let r_cap = dim.min(max_basis_cols);
+        let w_bytes = Workspace::bytes_for::<f64>(dim)?;
+        let ind_persist = IndicatorRef::persist_workspace_bytes(dim, num_blocks)?;
+        let ind_trans = IndicatorRef::transient_workspace_bytes(dim, num_blocks)?;
+        let q_elems = dim.checked_mul(r_cap).ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+        let q_bytes = Workspace::bytes_for::<f64>(q_elems)?;
+        let q_qw_bytes = add_ws_bytes(q_bytes, q_bytes)?;
+        let slab_cols = max_basis_cols.min(4);
+        let slab_elems = dim.checked_mul(slab_cols).ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+        let slab_bytes = Workspace::bytes_for::<f64>(slab_elems)?;
+        let coeff_bytes = if r_cap <= SMALL_MGS_MAX_RANK {
+            0
+        } else {
+            Workspace::bytes_for::<f64>(r_cap)?
+        };
+        let persist = add_ws_bytes(add_ws_bytes(w_bytes, ind_persist)?, q_qw_bytes)?;
+        let trans = add_ws_bytes(add_ws_bytes(ind_trans, slab_bytes)?, coeff_bytes)?;
+        add_ws_bytes(persist, trans)
+    }
+
+    /// Static upper-bound [`Workspace`] capacity in bytes required by
+    /// [`Self::project_in_place_with_frame`] (or
+    /// [`WeightedOrthogonalProjectorView::project_in_place_with_frame`]) for any projector with
+    /// `basis_rank <= max_basis_cols`.
+    ///
+    /// Returns `Ok(0)` whenever `max_basis_cols <= 8`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if the byte budget overflows addressable [`Workspace`]
+    /// limits.
+    pub fn project_workspace_bytes(max_basis_cols: usize) -> Result<usize> {
+        if max_basis_cols <= SMALL_MGS_MAX_RANK {
+            return Ok(0);
+        }
+        Workspace::bytes_for::<f64>(max_basis_cols)
+    }
+
+    /// Static monotone upper-bound [`Workspace`] capacity in bytes required by
+    /// [`Self::project_mat_into_with_frame`] (or
+    /// [`WeightedOrthogonalProjectorView::project_mat_into_with_frame`]) for any projector with
+    /// ambient dimension `dim`, `basis_rank <= max_basis_cols`, and an `dim x ncols` target
+    /// matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if the byte budget overflows addressable [`Workspace`]
+    /// limits.
+    pub fn mat_project_workspace_bytes(
+        dim: usize,
+        max_basis_cols: usize,
+        ncols: usize,
+    ) -> Result<usize> {
+        let r_cap = dim.min(max_basis_cols);
+        project_mat_workspace_bytes_for(dim, r_cap, ncols)
+    }
+}
+
+impl WeightedOrthogonalProjectorView<'_> {
+    /// Ambient vector space dimension $m$.
+    #[inline]
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.inner.dim
+    }
+
+    /// Active non-empty indicator subspace dimension $B_{\text{active}}$.
+    #[inline]
+    #[must_use]
+    pub const fn indicator_rank(&self) -> usize {
+        self.inner.indicator_rank
+    }
+
+    /// Number of $W$-orthonormal basis columns $r \le k$ retained in $\mathcal{E}^{\perp_W}$.
+    #[inline]
+    #[must_use]
+    pub const fn basis_rank(&self) -> usize {
+        self.inner.basis_rank
+    }
+
+    /// Total projected subspace dimension $B_{\text{active}} + r \le m$.
+    #[inline]
+    #[must_use]
+    pub const fn subspace_rank(&self) -> usize {
+        self.inner.indicator_rank + self.inner.basis_rank
+    }
+
+    /// Dimension of the $W$-orthogonal complement $m - (B_{\text{active}} + r)$.
+    #[inline]
+    #[must_use]
+    pub const fn complement_dim(&self) -> usize {
+        self.inner.complement_dim()
+    }
+
+    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_in_place`]
+    /// and [`Self::project_in_place_with_frame`] (`0` when `basis_rank <= 8`,
+    /// `complement_dim == 0`, or extreme-scale fallback is active).
+    #[inline]
+    #[must_use]
+    pub const fn workspace_bytes(&self) -> usize {
+        self.inner.ws_bytes
+    }
+
+    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_mat_into`]
+    /// and [`Self::project_mat_into_with_frame`] on an $m \times \text{ncols}$ target matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if `basis_rank * ncols` overflows addressable
+    /// [`Workspace`] limits.
+    pub fn project_mat_workspace_bytes(&self, ncols: usize) -> Result<usize> {
+        self.inner.project_mat_workspace_bytes(ncols)
     }
 }

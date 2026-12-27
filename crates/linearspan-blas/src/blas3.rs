@@ -25,8 +25,9 @@ pub(crate) use lower::scale_or_zero_symmetric;
 pub use lower::{syr2k_lower_into, syrk_lower_into, syrk_lower_into_with_frame};
 
 pub use gemm::{
-    gemm, gemm_into, gemm_workspace_bytes, gram_xtwx_into, gram_xtx_into, symmetrize_in_place,
-    syrk_into, syrk_lower_workspace_bytes, syrk_plus_diag_into, trace,
+    gemm, gemm_into, gemm_workspace_bytes, gram_xtwx_into, gram_xtx_into, gram_xtx_into_with_frame,
+    gram_xtx_workspace_bytes, symmetrize_in_place, syrk_into, syrk_lower_workspace_bytes,
+    syrk_plus_diag_into, trace,
 };
 pub(crate) use gemm::{
     gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into, syr2k_lower_scalar_into,

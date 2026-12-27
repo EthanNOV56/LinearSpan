@@ -44,7 +44,10 @@ pub mod vec;
 pub use arena::{AlignedVec, Workspace, WorkspaceFrame, WorkspaceScalar, Zeroable};
 pub use csr::CsrStorage;
 pub use error::{Error, Result};
-pub use exact::{ExactAccumulator, NeumaierSum, dd_add_with_err, neumaier_sum, two_prod, two_sum};
+pub use exact::{
+    ExactAccumulator, NeumaierSum, dd_add_with_err, neumaier_sum, quick_two_sum, two_prod,
+    two_prod_fma, two_sqr, two_sum,
+};
 pub use layout::Layout;
 pub use mat::{ColIter, Mat, MatMut, MatRef, RowIter};
 pub use norm::{

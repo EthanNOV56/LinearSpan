@@ -1313,3 +1313,175 @@ fn facade_wave4b_weighted_orthogonal_projector_reexport_and_contracts() {
         assert_eq!(ym[(i, 1)].to_bits(), ym_into[(i, 1)].to_bits());
     }
 }
+
+#[test]
+fn facade_wave4_core_and_blas_reexports() {
+    use linearspan::{
+        Mat, Par, Workspace, dd_add_lanes_in_place, dd_add_sq_lanes_in_place,
+        gram_xtx_into_with_frame, gram_xtx_workspace_bytes, pack_row_major_to_stb_tile,
+        quick_two_sum, two_prod, two_prod_fma, two_sqr, unpack_stb_tile_to_row_major, with_fma,
+    };
+
+    // Core EFT & ExactAccumulator Wave 4 additions.
+    let (qh, ql) = quick_two_sum(1e16, 1.375);
+    assert_eq!((qh - 1e16) + ql, 1.375);
+    let x_e = 1.0 + 2.0_f64.powi(-26);
+    let y_e = 1.0 + 2.0_f64.powi(-27);
+    assert_eq!(two_prod(x_e, y_e), two_prod_fma(x_e, y_e));
+    assert_eq!(two_sqr(x_e), two_prod_fma(x_e, x_e));
+
+    let mut acc = ExactAccumulator::new();
+    acc.add_slice_sticky(&[2.0_f64.powi(60), -2.0_f64.powi(60), 1.0]);
+    acc.try_add_weighted_u64(0.5, 5).unwrap();
+    acc.add_weighted_u64(0.25, 2);
+    assert_eq!(acc.finalize_div_u128(4), 1.0);
+    assert_eq!(acc.try_finalize_div_u128(4).unwrap(), 1.0);
+
+    let rm = Mat::try_from_elem_row_major(2, 3, -0.0_f64).unwrap();
+    assert_eq!(rm[(1, 2)].to_bits(), (-0.0_f64).to_bits());
+    let rm2 = rm.as_ref().try_to_owned_row_major().unwrap();
+    assert_eq!(rm2, rm);
+
+    // BLAS Wave 4 root re-exports: with_fma, SIMD EFT lanes, STb pack/unpack, gram_xtx frame.
+    let fma_val = with_fma(
+        #[inline(always)]
+        || 2.0_f64.mul_add(3.5, 1.5),
+    );
+    assert_eq!(fma_val, 8.5);
+
+    let mut sum_hi = [1e16, -1e16, 0.0];
+    let mut sum_lo = [0.0; 3];
+    dd_add_lanes_in_place(&mut sum_hi, &mut sum_lo, &[1.5, 2.5, 3.0]).unwrap();
+    dd_add_lanes_in_place(&mut sum_hi, &mut sum_lo, &[-1e16, 1e16, 0.0]).unwrap();
+    assert_eq!(
+        [
+            sum_hi[0] + sum_lo[0],
+            sum_hi[1] + sum_lo[1],
+            sum_hi[2] + sum_lo[2]
+        ],
+        [1.5, 2.5, 3.0]
+    );
+
+    let mut sq_hi = [0.0; 3];
+    let mut sq_lo = [0.0; 3];
+    let mut s_hi = [0.0; 3];
+    let mut s_lo = [0.0; 3];
+    dd_add_sq_lanes_in_place(
+        &mut s_hi,
+        &mut s_lo,
+        &mut sq_hi,
+        &mut sq_lo,
+        &[3.0, -4.0, 2.0],
+    )
+    .unwrap();
+    assert_eq!(
+        [
+            sq_hi[0] + sq_lo[0],
+            sq_hi[1] + sq_lo[1],
+            sq_hi[2] + sq_lo[2]
+        ],
+        [9.0, 16.0, 4.0]
+    );
+
+    let snan = f64::from_bits(0x7ff0_0000_0000_0123);
+    let src = [1.0, snan, -0.0, 4.0, 5.0, 6.0];
+    let mut tile = [0.0_f64; 8];
+    let pad = 0xdead_beef_cafe_babe_u64;
+    pack_row_major_to_stb_tile::<4>(&src, 2, 3, 1, 2, pad, &mut tile).unwrap();
+    assert_eq!(tile[0].to_bits(), snan.to_bits());
+    assert_eq!(tile[1].to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(tile[2].to_bits(), pad);
+    let mut dst = [9.0_f64; 6];
+    unpack_stb_tile_to_row_major::<4>(&tile, 2, &mut dst, 3, 1, 2).unwrap();
+    assert_eq!(dst[0], 9.0);
+    assert_eq!(dst[1].to_bits(), snan.to_bits());
+    assert_eq!(dst[2].to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(dst[4], 5.0);
+    assert_eq!(dst[5], 6.0);
+
+    let x_mat = MatRef::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2).unwrap();
+    let g_bytes = gram_xtx_workspace_bytes(3, 2, Par::Seq).unwrap();
+    let mut g_ws = Workspace::with_capacity_bytes(g_bytes).unwrap();
+    let mut gram = Mat::zeros(2, 2);
+    gram_xtx_into_with_frame(gram.as_mut(), x_mat, Par::Seq, g_ws.scope()).unwrap();
+    assert_eq!(gram[(0, 0)], 35.0);
+    assert_eq!(gram[(0, 1)].to_bits(), gram[(1, 0)].to_bits());
+    assert_eq!(gram[(0, 1)], 44.0);
+    assert_eq!(gram[(1, 1)], 56.0);
+}
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_wave4_projector_view_and_small_qr_frame() {
+    use linearspan::{
+        Col, ColRef, IndicatorSubspace, Mat, SmallQr, WeightedOrthogonalProjector,
+        WeightedOrthogonalProjectorView, Workspace,
+    };
+
+    let m = 6_usize;
+    let block_ids = [0_usize, 0, 0, 1, 1, 1];
+    let weights = [1.0, 2.0, 1.5, 1.0, 0.5, 2.5];
+    let basis = Mat::from_fn_row_major(m, 2, |i, j| match j {
+        0 => (i as f64) + 0.5,
+        _ => ((i * i + 1) as f64) * 0.25,
+    });
+    let y = [1.0, -2.0, 3.0, 0.5, -1.5, 2.5];
+    let y_mat = Mat::from_fn(m, 2, |i, c| if c == 0 { y[i] } else { -y[i] + 1.0 });
+
+    let owned = WeightedOrthogonalProjector::build_full_rank(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks: 2,
+        },
+        Some(&weights),
+        basis.as_ref(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(owned.basis_rank(), 2);
+
+    let total_bytes = WeightedOrthogonalProjector::build_workspace_bytes(m, 2, 2).unwrap()
+        + WeightedOrthogonalProjector::mat_project_workspace_bytes(m, 2, 2).unwrap()
+        + WeightedOrthogonalProjector::project_workspace_bytes(2).unwrap();
+    let mut ws = Workspace::with_capacity_bytes(total_bytes).unwrap();
+    let (view, mut rem): (WeightedOrthogonalProjectorView<'_>, _) =
+        WeightedOrthogonalProjector::build_full_rank_into(
+            m,
+            IndicatorSubspace::Partition {
+                block_ids: &block_ids,
+                num_blocks: 2,
+            },
+            Some(&weights),
+            basis.as_ref(),
+            None,
+            ws.scope(),
+        )
+        .unwrap();
+    assert_eq!(view.basis_rank(), owned.basis_rank());
+    assert_eq!(view.workspace_bytes(), owned.workspace_bytes());
+
+    let y_owned = owned.project(&y).unwrap();
+    let y_view = view.project(&y).unwrap();
+    let mut y_ip = y;
+    view.project_in_place_with_frame(&mut y_ip, rem.reborrow())
+        .unwrap();
+    let mut ym_out = Mat::zeros(m, 2);
+    view.project_mat_into_with_frame(y_mat.as_ref(), ym_out.as_mut(), rem.reborrow())
+        .unwrap();
+    for i in 0..m {
+        assert_eq!(y_owned[i].to_bits(), y_view[i].to_bits());
+        assert_eq!(y_owned[i].to_bits(), y_ip[i].to_bits());
+        assert!((ym_out[(i, 0)] - y_owned[i]).abs() <= 1e-14);
+    }
+
+    // SmallQr frame-based least squares.
+    let design = MatRef::from_col_major_slice(&[1.0, 1.0, 1.0, 0.0, 1.0, 2.0], 3, 2).unwrap();
+    let rhs = ColRef::from_slice(&[1.0, 3.0, 5.0]);
+    let mut sqr_ws =
+        Workspace::with_capacity_bytes(SmallQr::solve_ls_workspace_bytes(3, 2).unwrap()).unwrap();
+    let mut beta = Col::zeros(2);
+    SmallQr::solve_ls_into_with_frame(design, rhs, 1e-12, beta.as_mut(), sqr_ws.scope()).unwrap();
+    assert!((beta[0] - 1.0).abs() <= 1e-13);
+    assert!((beta[1] - 2.0).abs() <= 1e-13);
+}

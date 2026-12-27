@@ -17,7 +17,7 @@ use std::arch::x86_64::{
     _mm256_testz_si256, _mm256_xor_pd,
 };
 
-use linearspan_core::{MatMut, MatRef, Result};
+use linearspan_core::{MatMut, MatRef, Result, two_sum};
 
 use super::stream::transpose4;
 use super::x86_avx2::has_avx2_fma;
@@ -1470,6 +1470,81 @@ pub(crate) fn try_axpy_mixed_avx2(alpha: f64, x: MatRef<'_, f64>, y: &mut MatMut
     false
 }
 
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn two_sum_pd(a: __m256d, b: __m256d) -> (__m256d, __m256d) {
+    let s = _mm256_add_pd(a, b);
+    let v = _mm256_sub_pd(s, a);
+    let e = _mm256_add_pd(_mm256_sub_pd(a, _mm256_sub_pd(s, v)), _mm256_sub_pd(b, v));
+    (s, e)
+}
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn dd_add_blk4(hi: &mut [f64; 4], lo: &mut [f64; 4], vx: __m256d) {
+    let (s, e) = two_sum_pd(loadu_pd4(hi), vx);
+    let (nh, nl) = two_sum_pd(s, _mm256_add_pd(loadu_pd4(lo), e));
+    storeu_pd4(hi, nh);
+    storeu_pd4(lo, nl);
+}
+#[target_feature(enable = "avx2,fma")]
+fn dd_add_avx2(hi: &mut [f64], lo: &mut [f64], x: &[f64]) {
+    let ((ch, rh), (cl, rl)) = (hi.as_chunks_mut::<4>(), lo.as_chunks_mut::<4>());
+    let (cx, rx) = x.as_chunks::<4>();
+    let n = ch.len().min(cl.len()).min(cx.len());
+    for i in (0..(n & !1)).step_by(2) {
+        dd_add_blk4(&mut ch[i], &mut cl[i], loadu_pd4(&cx[i]));
+        dd_add_blk4(&mut ch[i + 1], &mut cl[i + 1], loadu_pd4(&cx[i + 1]));
+    }
+    if (n & 1) != 0 {
+        dd_add_blk4(&mut ch[n - 1], &mut cl[n - 1], loadu_pd4(&cx[n - 1]));
+    }
+    for ((h, l), &xi) in rh.iter_mut().zip(rl).zip(rx) {
+        let (s, e) = two_sum(*h, xi);
+        (*h, *l) = two_sum(s, *l + e);
+    }
+}
+#[target_feature(enable = "avx2,fma")]
+fn dd_add_sq_avx2(s: (&mut [f64], &mut [f64]), q: (&mut [f64], &mut [f64]), x: &[f64]) {
+    let ((ch, rh), (cl, rl)) = (s.0.as_chunks_mut::<4>(), s.1.as_chunks_mut::<4>());
+    let ((cqh, rqh), (cql, rql)) = (q.0.as_chunks_mut::<4>(), q.1.as_chunks_mut::<4>());
+    let (cx, rx) = x.as_chunks::<4>();
+    for ((((h, l), qh), ql), xv) in ch.iter_mut().zip(cl).zip(cqh).zip(cql).zip(cx) {
+        let vx = loadu_pd4(xv);
+        dd_add_blk4(h, l, vx);
+        let p = _mm256_mul_pd(vx, vx);
+        let (qs, qe) = two_sum_pd(loadu_pd4(qh), p);
+        let e2 = _mm256_add_pd(qe, _mm256_fmsub_pd(vx, vx, p));
+        let (nqh, nql) = two_sum_pd(qs, _mm256_add_pd(e2, loadu_pd4(ql)));
+        storeu_pd4(qh, nqh);
+        storeu_pd4(ql, nql);
+    }
+    for ((((h, l), qh), ql), &xi) in rh.iter_mut().zip(rl).zip(rqh).zip(rql).zip(rx) {
+        let (ts, te) = two_sum(*h, xi);
+        (*h, *l) = two_sum(ts, *l + te);
+        let p = xi * xi;
+        let (qs, qe) = two_sum(*qh, p);
+        (*qh, *ql) = two_sum(qs, (qe + xi.mul_add(xi, -p)) + *ql);
+    }
+}
+#[inline]
+pub(super) fn try_dd_add_avx2(
+    s: (&mut [f64], &mut [f64]),
+    sq: Option<(&mut [f64], &mut [f64])>,
+    x: &[f64],
+) -> bool {
+    if x.len() < 4 || !has_avx2_fma() {
+        return false;
+    }
+    if let Some(q) = sq {
+        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; slices are equal-length and bounds-checked.
+        unsafe { dd_add_sq_avx2(s, q, x) };
+    } else {
+        // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; slices are equal-length and bounds-checked.
+        unsafe { dd_add_avx2(s.0, s.1, x) };
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use linearspan_core::Mat;
@@ -1705,6 +1780,56 @@ mod tests {
             assert_eq!(gs.to_bits(), ws.to_bits(), "outer={outer} inner={inner}");
             assert_eq!(gc.to_bits(), wc.to_bits(), "outer={outer} inner={inner}");
             assert_eq!(gm.to_bits(), wm.to_bits(), "outer={outer} inner={inner}");
+        }
+    }
+
+    #[test]
+    fn dd_add_lanes_avx2_matches_scalar_zero_ulp() {
+        if !has_avx2_fma() {
+            return;
+        }
+        for len in [4_usize, 5, 7, 8, 9, 15, 16, 17, 33] {
+            let x: Vec<f64> = (0..len)
+                .map(|i| match i % 5 {
+                    0 => -0.0,
+                    1 => f64::from_bits(1),
+                    2 => 1e16,
+                    _ => (i as f64) * 0.375 - 4.25,
+                })
+                .collect();
+            let mut g_hi: Vec<f64> = (0..len).map(|i| (i as f64) * 1.25 - 2.0).collect();
+            let mut g_lo: Vec<f64> = (0..len).map(|i| (i as f64) * 1e-16).collect();
+            let mut g_qh: Vec<f64> = (0..len).map(|i| (i as f64) * 2.0).collect();
+            let mut g_ql: Vec<f64> = (0..len).map(|i| -(i as f64) * 1e-17).collect();
+            let (mut r_hi, mut r_lo, mut r_qh, mut r_ql) =
+                (g_hi.clone(), g_lo.clone(), g_qh.clone(), g_ql.clone());
+
+            assert!(super::try_dd_add_avx2((&mut g_hi, &mut g_lo), None, &x));
+            for i in 0..len {
+                let (s, e) = linearspan_core::two_sum(r_hi[i], x[i]);
+                (r_hi[i], r_lo[i]) = linearspan_core::two_sum(s, r_lo[i] + e);
+                assert_eq!(g_hi[i].to_bits(), r_hi[i].to_bits());
+                assert_eq!(g_lo[i].to_bits(), r_lo[i].to_bits());
+            }
+
+            let (mut r_hi2, mut r_lo2) = (g_hi.clone(), g_lo.clone());
+            assert!(super::try_dd_add_avx2(
+                (&mut g_hi, &mut g_lo),
+                Some((&mut g_qh, &mut g_ql)),
+                &x
+            ));
+            for i in 0..len {
+                let (s, e) = linearspan_core::two_sum(r_hi2[i], x[i]);
+                (r_hi2[i], r_lo2[i]) = linearspan_core::two_sum(s, r_lo2[i] + e);
+                let p = x[i] * x[i];
+                let (qs, qe) = linearspan_core::two_sum(r_qh[i], p);
+                (r_qh[i], r_ql[i]) =
+                    linearspan_core::two_sum(qs, (qe + x[i].mul_add(x[i], -p)) + r_ql[i]);
+                assert_eq!(g_hi[i].to_bits(), r_hi2[i].to_bits());
+                assert_eq!(g_lo[i].to_bits(), r_lo2[i].to_bits());
+                assert_eq!(g_qh[i].to_bits(), r_qh[i].to_bits());
+                assert_eq!(g_ql[i].to_bits(), r_ql[i].to_bits());
+            }
         }
     }
 }

@@ -36,11 +36,15 @@ mod x86_avx2_vec;
 mod x86_avx512;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod x86_avx512_blas12;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod x86_avx512_eft;
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 mod aarch64_neon;
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
 mod aarch64_neon_blas12;
+#[cfg(all(feature = "simd", target_arch = "aarch64"))]
+mod aarch64_neon_eft;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2::has_avx2_fma;
@@ -316,6 +320,113 @@ pub(crate) fn try_transpose_col_to_row_simd<T: Float, U: Float>(
         return Some(res);
     }
     x86_avx2_vec::try_transpose_col_to_row_avx2(src_data, ld, nrows, ncols, dst, convert)
+}
+
+#[inline]
+pub(crate) fn try_dd_add_lanes_simd(sum_hi: &mut [f64], sum_lo: &mut [f64], x: &[f64]) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx512_eft::try_dd_add_lanes_avx512(sum_hi, sum_lo, x) {
+            return true;
+        }
+        x86_avx2_eft::try_dd_add_avx2((sum_hi, sum_lo), None, x)
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        aarch64_neon_eft::try_dd_add_lanes_neon(sum_hi, sum_lo, x)
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (sum_hi, sum_lo, x);
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn try_dd_add_sq_lanes_simd(
+    sum_hi: &mut [f64],
+    sum_lo: &mut [f64],
+    sq_hi: &mut [f64],
+    sq_lo: &mut [f64],
+    x: &[f64],
+) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx512_eft::try_dd_add_sq_lanes_avx512(sum_hi, sum_lo, sq_hi, sq_lo, x) {
+            return true;
+        }
+        x86_avx2_eft::try_dd_add_avx2((sum_hi, sum_lo), Some((sq_hi, sq_lo)), x)
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        aarch64_neon_eft::try_dd_add_sq_lanes_neon(sum_hi, sum_lo, sq_hi, sq_lo, x)
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (sum_hi, sum_lo, sq_hi, sq_lo, x);
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn try_pack_row_major_to_stb_simd<const B: usize>(
+    src: &[f64],
+    nrows: usize,
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+    pad_bits: u64,
+    dst_tile: &mut [f64],
+) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let dims = (nrows, row_stride, c0, b_len);
+        if x86_avx512_eft::try_pack_row_major_to_stb_avx512::<B>(src, dims, dst_tile) {
+            return true;
+        }
+        x86_avx2_vec::try_stb_avx2::<B, true>(src, dst_tile, dims, pad_bits)
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        aarch64_neon::try_pack_row_major_to_stb_neon::<B>(
+            src, nrows, row_stride, c0, b_len, pad_bits, dst_tile,
+        )
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (src, nrows, row_stride, c0, b_len, pad_bits, dst_tile);
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn try_unpack_stb_to_row_major_simd<const B: usize>(
+    src_tile: &[f64],
+    nrows: usize,
+    dst: &mut [f64],
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let dims = (nrows, row_stride, c0, b_len);
+        if x86_avx512_eft::try_unpack_stb_to_row_major_avx512::<B>(src_tile, dst, dims) {
+            return true;
+        }
+        x86_avx2_vec::try_stb_avx2::<B, false>(src_tile, dst, dims, 0)
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        aarch64_neon::try_unpack_stb_to_row_major_neon::<B>(
+            src_tile, nrows, dst, row_stride, c0, b_len,
+        )
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (src_tile, nrows, dst, row_stride, c0, b_len);
+        false
+    }
 }
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -1162,6 +1273,21 @@ pub(crate) fn gemm_dispatch_with_frame(
     gemm_scalar_into_with_frame(beta, c, alpha, a, b, par, frame)
 }
 
+/// Upper bound (in `f64` elements) on scratch required by direct sample-partitioned Gram
+/// (`GramAvx2::try_gram`) for any subproblem with `n' <= n` features and `k' <= k` samples.
+#[inline]
+#[must_use]
+pub(crate) fn gram_direct_scratch_elems(n: usize, k: usize, par: Par) -> usize {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if x86_avx2::has_avx2_fma() {
+            return x86_avx2_direct::GramAvx2::scratch_elems(n, k, par);
+        }
+    }
+    let _ = (n, k, par);
+    0
+}
+
 /// Dispatch hook for symmetric rank-$k$ update $C \leftarrow \beta C + \alpha A A^\top$
 /// producing a bitwise-symmetric output matrix.
 #[inline]
@@ -1171,7 +1297,7 @@ pub(crate) fn syrk_dispatch(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     let mut c = c;

@@ -583,6 +583,35 @@ impl<'a, T: Float> MatRef<'a, T> {
         }
         out
     }
+
+    /// Fallibly copies this view into a newly allocated 64-byte aligned row-major [`Mat<T>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`, or
+    /// [`Error::AllocationFailed`] if heap allocation fails.
+    pub fn try_to_owned_row_major(self) -> Result<Mat<T>> {
+        let mut out = Mat::<T>::try_zeros_row_major(self.nrows, self.ncols)?;
+        if let Some(dst) = out.try_as_row_major_slice_mut() {
+            crate::mat::owned::copy_view_to_row_major_slice(self, dst);
+        }
+        Ok(out)
+    }
+
+    /// Copies this view into a newly allocated 64-byte aligned row-major [`Mat<T>`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nrows * ncols` overflows `usize` or if memory allocation fails, matching
+    /// [`Self::to_owned_mat`]. Use [`Self::try_to_owned_row_major`] for fail-closed handling.
+    #[must_use]
+    pub fn to_owned_row_major(self) -> Mat<T> {
+        let mut out = Mat::<T>::zeros_row_major(self.nrows, self.ncols);
+        if let Some(dst) = out.try_as_row_major_slice_mut() {
+            crate::mat::owned::copy_view_to_row_major_slice(self, dst);
+        }
+        out
+    }
 }
 
 impl<T: Float> Index<(usize, usize)> for MatRef<'_, T> {
@@ -1852,5 +1881,80 @@ mod tests {
         let sub = full.submatrix(0, 0, 2, 2).unwrap();
         // Offset 2*1 + 0*4 = 2 lies inside `sub.data` (len 6) but outside logical nrows=2.
         let _ = sub[(2, 0)];
+    }
+
+    #[test]
+    fn to_owned_row_major_handles_packed_strided_blocked_empty_and_errors() {
+        use crate::{Layout, Mat};
+
+        // 1. Packed row-major view.
+        let rbuf = [1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let rm_view = MatRef::from_row_major_slice(&rbuf, 2, 3).unwrap();
+        let owned_rm = rm_view.to_owned_row_major();
+        assert_eq!(owned_rm.layout(), Layout::RowMajor);
+        assert_eq!(
+            owned_rm.try_as_row_major_slice().unwrap().as_ptr().addr() % 64,
+            0
+        );
+        assert_eq!(owned_rm.as_ref(), rm_view);
+        assert_eq!(rm_view.try_to_owned_row_major().unwrap(), owned_rm);
+
+        // 2. Strided row-major view (column-sliced submatrix).
+        let big_rm = Mat::from_fn_row_major(5, 7, |i, j| (i * 100 + j) as f64);
+        let sub_rm = big_rm.as_ref().submatrix(1, 2, 3, 4).unwrap();
+        assert!(sub_rm.is_row_major());
+        assert_eq!(sub_rm.try_as_row_major_slice(), None);
+        let owned_sub_rm = sub_rm.try_to_owned_row_major().unwrap();
+        assert_eq!(owned_sub_rm.layout(), Layout::RowMajor);
+        assert_eq!(owned_sub_rm.as_ref(), sub_rm);
+
+        // 3. Large column-major view (> 64x64 to cover 64x64 cache-blocked tiles & remainder).
+        let (rows, cols) = if cfg!(miri) { (9, 11) } else { (70, 69) };
+        let cm = Mat::from_fn(rows, cols, |i, j| (i * 1000 + j) as f64);
+        let owned_from_cm = cm.as_ref().to_owned_row_major();
+        assert_eq!(owned_from_cm.layout(), Layout::RowMajor);
+        assert_eq!(
+            owned_from_cm
+                .try_as_row_major_slice()
+                .unwrap()
+                .as_ptr()
+                .addr()
+                % 64,
+            0
+        );
+        assert_eq!(owned_from_cm.as_ref(), cm.as_ref());
+
+        // 4. General strided and broadcast views + bit-exact -0.0 / NaN preservation.
+        let nan_bits = 0x7ff8_0000_0000_0456_u64;
+        let special = [-0.0_f64, f64::from_bits(nan_bits), 3.0, -4.0];
+        let cm_sp = MatRef::from_col_major_slice(&special, 2, 2).unwrap();
+        let rm_sp = cm_sp.to_owned_row_major();
+        assert_eq!(rm_sp[(0, 0)].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(rm_sp[(1, 0)].to_bits(), nan_bits);
+        assert_eq!(rm_sp[(0, 1)].to_bits(), 3.0_f64.to_bits());
+        assert_eq!(rm_sp[(1, 1)].to_bits(), (-4.0_f64).to_bits());
+
+        let one = [9.5_f64];
+        let bcast = MatRef::from_strided_slice(&one, 3, 4, 0, 0).unwrap();
+        let owned_bcast = bcast.try_to_owned_row_major().unwrap();
+        assert_eq!(owned_bcast.layout(), Layout::RowMajor);
+        assert_eq!(owned_bcast.as_ref(), bcast);
+
+        // 5. Empty views and fail-closed overflow / OOM on huge broadcast views.
+        let empty = MatRef::<f64>::from_row_major_slice(&[], 0, 5).unwrap();
+        let owned_empty = empty.try_to_owned_row_major().unwrap();
+        assert_eq!(owned_empty.layout(), Layout::RowMajor);
+        assert_eq!(owned_empty.shape(), (0, 5));
+
+        let ovf_view = MatRef::from_strided_slice(&one, usize::MAX, 2, 0, 0).unwrap();
+        assert!(matches!(
+            ovf_view.try_to_owned_row_major(),
+            Err(Error::InvalidInput { .. })
+        ));
+        let oom_view = MatRef::from_strided_slice(&one, usize::MAX, 1, 0, 0).unwrap();
+        assert!(matches!(
+            oom_view.try_to_owned_row_major(),
+            Err(Error::AllocationFailed { .. })
+        ));
     }
 }

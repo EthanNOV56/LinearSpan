@@ -35,6 +35,7 @@ use faer::linalg::solvers::{Solve, SolveLstsq};
 use faer::{Accum, Side};
 use linearspan::{
     IndicatorSubspace, LowRankWoodbury, Mat, Par, WeightedOrthogonalProjector, Workspace, blas,
+    two_prod, two_prod_fma, two_sqr, two_sum,
 };
 
 use crate::bench::{Baseline, fmt_time};
@@ -79,6 +80,18 @@ impl Wave4Reporter {
             Baseline::GridPcg => ("jacobi-pcg-proxy", "1"),
             Baseline::Amd => ("amd+strict", "0.2.2"),
         };
+        self.row_with_ref(label, ls, other, flops, base_id, base_ver);
+    }
+
+    fn row_with_ref(
+        self,
+        label: &str,
+        ls: &Timing,
+        other: &Timing,
+        flops: Option<f64>,
+        base_id: &str,
+        base_ver: &str,
+    ) {
         if self.tsv {
             println!(
                 "wave4\t{}\t{}\t{label}\ttrue\t{}\t{}\t{}\t{}\t{base_id}\trequired\t{base_ver}\tpass\t{}\t{}\t{}\t{}",
@@ -665,7 +678,10 @@ pub(crate) fn run(tsv: bool) -> Result<(), String> {
     bench_woodbury_vs_faer_capacitance(tsv)?;
     faer::set_global_parallelism(faer::Par::Seq);
     bench_projector_vs_dense_expanded_faer_qr(rep)?;
-    bench_projector_vs_faer_partitioned_qr(rep)
+    bench_projector_vs_faer_partitioned_qr(rep)?;
+    bench_projector_wave4_micro(rep)?;
+    bench_stb_pack_unpack(rep)?;
+    bench_eft_lanes_and_two_prod(rep)
 }
 
 /// Idiomatic `faer 0.23.2` partitioned orthogonal complement projector: removes weighted block
@@ -1082,5 +1098,401 @@ fn bench_projector_vs_faer_partitioned_qr(rep: Wave4Reporter) -> Result<(), Stri
             Baseline::Faer,
         );
     }
+    Ok(())
+}
+
+fn bench_projector_wave4_micro(rep: Wave4Reporter) -> Result<(), String> {
+    const K_RHS: usize = 16;
+
+    rep.section(
+        "Wave 4 (#46): WOrthProj::build_into + Frame Apply (m in {512,2000}, k in {1,4,8}, CM/RM)",
+    );
+
+    for &(m, num_blocks, k, inner) in &[
+        (512_usize, 32_usize, 1_usize, 32_usize),
+        (512, 32, 4, 16),
+        (2000, 100, 8, 4),
+    ] {
+        let block_ids: Vec<usize> = (0..m).map(|i| (i * 13 + 7) % num_blocks).collect();
+        let weights: Vec<f64> = (0..m)
+            .map(|i| 0.5 + 0.05 * ((i * 11 + 3) % 29) as f64)
+            .collect();
+        let x_cm = gen_dense(m, k, 5600 + (m + k) as u64);
+        let x_rm = x_cm.to_row_major();
+        let x_f = ls_to_faer(x_cm.as_ref());
+        let y_vec = gen_col(m, 5700 + (m + k) as u64);
+        let y_mat = gen_dense(m, K_RHS, 5800 + (m + k) as u64);
+        let y_mat_f = ls_to_faer(y_mat.as_ref());
+
+        let total_bytes = WeightedOrthogonalProjector::build_workspace_bytes(m, num_blocks, k)
+            .map_err(|e| e.to_string())?
+            + WeightedOrthogonalProjector::mat_project_workspace_bytes(m, k, K_RHS)
+                .map_err(|e| e.to_string())?
+            + WeightedOrthogonalProjector::project_workspace_bytes(k).map_err(|e| e.to_string())?;
+        let mut ws = Workspace::with_capacity_bytes(total_bytes).map_err(|e| e.to_string())?;
+        let mut y_ip = y_vec.as_slice().to_vec();
+        let mut out_ls = Mat::<f64>::zeros(m, K_RHS);
+
+        let mut y_f = col_to_faer_mat(y_vec.as_slice());
+        let mut c1_f = faer::Mat::<f64>::zeros(k, 1);
+        let mut out_f = faer::Mat::<f64>::zeros(m, K_RHS);
+        let mut ck_f = faer::Mat::<f64>::zeros(k, K_RHS);
+        let mut bsums = vec![0.0_f64; num_blocks];
+
+        let fp_ref =
+            FaerPartitionedProjector::build(&block_ids, num_blocks, &weights, x_f.as_ref());
+        fp_ref.project_in_place(&mut y_f, &mut c1_f, &mut bsums);
+        let y_f_vec: Vec<f64> = (0..m).map(|i| y_f[(i, 0)]).collect();
+        fp_ref.project_mat_into(y_mat_f.as_ref(), &mut out_f, &mut ck_f, &mut bsums);
+
+        let ind = IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks,
+        };
+        for &(layout_tag, x_ref) in &[("CM", x_cm.as_ref()), ("RM", x_rm.as_ref())] {
+            // Out-of-timer parity verification for build_into + single-RHS & multi-RHS frame apply.
+            {
+                let (view, mut rem) = WeightedOrthogonalProjector::build_into(
+                    m,
+                    ind,
+                    Some(&weights),
+                    x_ref,
+                    None,
+                    ws.scope(),
+                )
+                .map_err(|e| e.to_string())?;
+                y_ip.copy_from_slice(y_vec.as_slice());
+                view.project_in_place_with_frame(&mut y_ip, rem.reborrow())
+                    .map_err(|e| e.to_string())?;
+                view.project_mat_into_with_frame(y_mat.as_ref(), out_ls.as_mut(), rem.reborrow())
+                    .map_err(|e| e.to_string())?;
+            }
+            let e1 = rel_vec_diff(&y_ip, &y_f_vec);
+            let em = rel_frob_diff_ls_vs_faer(out_ls.as_ref(), out_f.as_ref());
+            if !e1.is_finite() || e1 > DENSE_TOL || !em.is_finite() || em > DENSE_TOL {
+                return Err(format!(
+                    "WOrthProj build_into {layout_tag} m={m} k={k} parity e1={e1:e} em={em:e}"
+                ));
+            }
+
+            let (t_ls1, t_f1) = pair(
+                1,
+                6,
+                inner,
+                || {
+                    let (view, mut rem) = WeightedOrthogonalProjector::build_into(
+                        m,
+                        ind,
+                        Some(&weights),
+                        x_ref,
+                        None,
+                        ws.scope(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    y_ip.copy_from_slice(y_vec.as_slice());
+                    view.project_in_place_with_frame(&mut y_ip, rem.reborrow())
+                        .map_err(|e| e.to_string())?;
+                    black_box(&y_ip);
+                    Ok(())
+                },
+                || {
+                    let fp = FaerPartitionedProjector::build(
+                        &block_ids,
+                        num_blocks,
+                        &weights,
+                        x_f.as_ref(),
+                    );
+                    for i in 0..m {
+                        y_f[(i, 0)] = y_vec[i];
+                    }
+                    fp.project_in_place(&mut y_f, &mut c1_f, &mut bsums);
+                    black_box(&y_f);
+                    Ok(())
+                },
+            )?;
+            rep.row(
+                &format!("WOrthProj build_into+1rhs {layout_tag} m={m} k={k}"),
+                &t_ls1,
+                &t_f1,
+                None,
+                Baseline::Faer,
+            );
+
+            let (t_lsm, t_fm) = pair(
+                1,
+                6,
+                inner.max(2) / 2,
+                || {
+                    let (view, mut rem) = WeightedOrthogonalProjector::build_into(
+                        m,
+                        ind,
+                        Some(&weights),
+                        x_ref,
+                        None,
+                        ws.scope(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    view.project_mat_into_with_frame(
+                        y_mat.as_ref(),
+                        out_ls.as_mut(),
+                        rem.reborrow(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    black_box(&out_ls);
+                    Ok(())
+                },
+                || {
+                    let fp = FaerPartitionedProjector::build(
+                        &block_ids,
+                        num_blocks,
+                        &weights,
+                        x_f.as_ref(),
+                    );
+                    fp.project_mat_into(y_mat_f.as_ref(), &mut out_f, &mut ck_f, &mut bsums);
+                    black_box(&out_f);
+                    Ok(())
+                },
+            )?;
+            rep.row(
+                &format!("WOrthProj build_into+{K_RHS}rhs {layout_tag} m={m} k={k}"),
+                &t_lsm,
+                &t_fm,
+                None,
+                Baseline::Faer,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn scalar_dd_add(hi: &mut [f64], lo: &mut [f64], x: &[f64]) {
+    for ((h, l), &xi) in hi.iter_mut().zip(lo.iter_mut()).zip(x) {
+        let (s, e) = two_sum(*h, xi);
+        (*h, *l) = two_sum(s, *l + e);
+    }
+}
+
+fn scalar_dd_add_sq(hi: &mut [f64], lo: &mut [f64], qhi: &mut [f64], qlo: &mut [f64], x: &[f64]) {
+    for ((((h, l), qh), ql), &xi) in hi
+        .iter_mut()
+        .zip(lo.iter_mut())
+        .zip(qhi.iter_mut())
+        .zip(qlo.iter_mut())
+        .zip(x)
+    {
+        let (s, e) = two_sum(*h, xi);
+        (*h, *l) = two_sum(s, *l + e);
+        let p_hi = xi * xi;
+        let p_lo = xi.mul_add(xi, -p_hi);
+        let (qs, qe) = two_sum(*qh, p_hi);
+        (*qh, *ql) = two_sum(qs, (qe + p_lo) + *ql);
+    }
+}
+
+fn slices_bitwise_eq(a: &[f64], b: &[f64]) -> bool {
+    a.iter().zip(b).all(|(u, v)| u.to_bits() == v.to_bits())
+}
+
+fn bench_stb_one<const B: usize>(rep: Wave4Reporter) -> Result<(), String> {
+    let (nrows, stride, c0) = (2048_usize, 64_usize, 8_usize);
+    let pad = 0xdead_beef_cafe_babe_u64;
+    let src: Vec<f64> = (0..nrows * stride)
+        .map(|i| (i as f64) * 0.25 - 1024.0)
+        .collect();
+    let mut tile_ls = vec![0.0_f64; nrows * B];
+    let mut tile_ref = vec![0.0_f64; nrows * B];
+    let mut dst_ls = vec![0.0_f64; nrows * stride];
+    let mut dst_ref = vec![0.0_f64; nrows * stride];
+
+    blas::pack_row_major_to_stb_tile::<B>(&src, nrows, stride, c0, B, pad, &mut tile_ls)
+        .map_err(|e| e.to_string())?;
+    blas::unpack_stb_tile_to_row_major::<B>(&tile_ls, nrows, &mut dst_ls, stride, c0, B)
+        .map_err(|e| e.to_string())?;
+    for r in 0..nrows {
+        let (s_off, t_off) = (r * stride + c0, r * B);
+        tile_ref[t_off..t_off + B].copy_from_slice(&src[s_off..s_off + B]);
+        dst_ref[s_off..s_off + B].copy_from_slice(&tile_ref[t_off..t_off + B]);
+    }
+    if !slices_bitwise_eq(&tile_ls, &tile_ref) || !slices_bitwise_eq(&dst_ls, &dst_ref) {
+        return Err(format!("STb<{B}> pack/unpack bit-exact mismatch"));
+    }
+
+    let (t_ls, t_ref) = pair(
+        1,
+        6,
+        64,
+        || {
+            blas::pack_row_major_to_stb_tile::<B>(&src, nrows, stride, c0, B, pad, &mut tile_ls)
+                .map_err(|e| e.to_string())?;
+            blas::unpack_stb_tile_to_row_major::<B>(&tile_ls, nrows, &mut dst_ls, stride, c0, B)
+                .map_err(|e| e.to_string())?;
+            black_box(&dst_ls);
+            Ok(())
+        },
+        || {
+            for r in 0..nrows {
+                let (s_off, t_off) = (r * stride + c0, r * B);
+                tile_ref[t_off..t_off + B].copy_from_slice(&src[s_off..s_off + B]);
+            }
+            for r in 0..nrows {
+                let (s_off, t_off) = (r * stride + c0, r * B);
+                dst_ref[s_off..s_off + B].copy_from_slice(&tile_ref[t_off..t_off + B]);
+            }
+            black_box(&dst_ref);
+            Ok(())
+        },
+    )?;
+    rep.row_with_ref(
+        &format!("STb<{B}> pack+unpack nrows={nrows} stride={stride}"),
+        &t_ls,
+        &t_ref,
+        None,
+        "scalar-ref",
+        "1",
+    );
+    Ok(())
+}
+
+fn bench_stb_pack_unpack(rep: Wave4Reporter) -> Result<(), String> {
+    rep.section("Wave 4 (#46): Bit-Preserving RowMajor <-> STb Pack/Unpack (B in {4, 8, 16})");
+    bench_stb_one::<4>(rep)?;
+    bench_stb_one::<8>(rep)?;
+    bench_stb_one::<16>(rep)
+}
+
+fn bench_eft_lanes_and_two_prod(rep: Wave4Reporter) -> Result<(), String> {
+    rep.section("Wave 4 (#44/#46): SIMD DD EFT Lanes & Portable Non-FMA two_prod/two_sqr");
+
+    let n = 4096_usize;
+    let x = gen_col(n, 5901);
+    let y = gen_col(n, 5902);
+    let (xs, ys) = (x.as_slice(), y.as_slice());
+
+    let (mut hi_ls, mut lo_ls) = (vec![0.0_f64; n], vec![0.0_f64; n]);
+    let (mut hi_ref, mut lo_ref) = (vec![0.0_f64; n], vec![0.0_f64; n]);
+    blas::dd_add_lanes_in_place(&mut hi_ls, &mut lo_ls, xs).map_err(|e| e.to_string())?;
+    scalar_dd_add(&mut hi_ref, &mut lo_ref, xs);
+    if !slices_bitwise_eq(&hi_ls, &hi_ref) || !slices_bitwise_eq(&lo_ls, &lo_ref) {
+        return Err("dd_add_lanes_in_place 0-ULP mismatch".to_owned());
+    }
+    let (t_ls, t_ref) = pair(
+        1,
+        6,
+        64,
+        || {
+            hi_ls.fill(0.0);
+            lo_ls.fill(0.0);
+            blas::dd_add_lanes_in_place(&mut hi_ls, &mut lo_ls, xs).map_err(|e| e.to_string())?;
+            black_box((&hi_ls, &lo_ls));
+            Ok(())
+        },
+        || {
+            hi_ref.fill(0.0);
+            lo_ref.fill(0.0);
+            scalar_dd_add(&mut hi_ref, &mut lo_ref, xs);
+            black_box((&hi_ref, &lo_ref));
+            Ok(())
+        },
+    )?;
+    rep.row_with_ref(
+        &format!("dd_add_lanes_in_place n={n}"),
+        &t_ls,
+        &t_ref,
+        None,
+        "scalar-ref",
+        "1",
+    );
+
+    let (mut qhi_ls, mut qlo_ls) = (vec![0.0_f64; n], vec![0.0_f64; n]);
+    let (mut qhi_ref, mut qlo_ref) = (vec![0.0_f64; n], vec![0.0_f64; n]);
+    hi_ls.fill(0.0);
+    lo_ls.fill(0.0);
+    hi_ref.fill(0.0);
+    lo_ref.fill(0.0);
+    blas::dd_add_sq_lanes_in_place(&mut hi_ls, &mut lo_ls, &mut qhi_ls, &mut qlo_ls, xs)
+        .map_err(|e| e.to_string())?;
+    scalar_dd_add_sq(&mut hi_ref, &mut lo_ref, &mut qhi_ref, &mut qlo_ref, xs);
+    if !slices_bitwise_eq(&qhi_ls, &qhi_ref) || !slices_bitwise_eq(&qlo_ls, &qlo_ref) {
+        return Err("dd_add_sq_lanes_in_place 0-ULP mismatch".to_owned());
+    }
+    let (t_ls, t_ref) = pair(
+        1,
+        6,
+        64,
+        || {
+            hi_ls.fill(0.0);
+            lo_ls.fill(0.0);
+            qhi_ls.fill(0.0);
+            qlo_ls.fill(0.0);
+            blas::dd_add_sq_lanes_in_place(&mut hi_ls, &mut lo_ls, &mut qhi_ls, &mut qlo_ls, xs)
+                .map_err(|e| e.to_string())?;
+            black_box((&hi_ls, &qhi_ls));
+            Ok(())
+        },
+        || {
+            hi_ref.fill(0.0);
+            lo_ref.fill(0.0);
+            qhi_ref.fill(0.0);
+            qlo_ref.fill(0.0);
+            scalar_dd_add_sq(&mut hi_ref, &mut lo_ref, &mut qhi_ref, &mut qlo_ref, xs);
+            black_box((&hi_ref, &qhi_ref));
+            Ok(())
+        },
+    )?;
+    rep.row_with_ref(
+        &format!("dd_add_sq_lanes_in_place n={n}"),
+        &t_ls,
+        &t_ref,
+        None,
+        "scalar-ref",
+        "1",
+    );
+
+    let m_tp = 2048_usize;
+    let (xtp, ytp) = (&xs[..m_tp], &ys[..m_tp]);
+    for (&a, &b) in xtp.iter().zip(ytp) {
+        let ((p0, e0), (p1, e1)) = (two_prod(a, b), two_prod_fma(a, b));
+        let ((s0, se0), (s1, se1)) = (two_sqr(a), two_prod_fma(a, a));
+        if p0.to_bits() != p1.to_bits()
+            || e0.to_bits() != e1.to_bits()
+            || s0.to_bits() != s1.to_bits()
+            || se0.to_bits() != se1.to_bits()
+        {
+            return Err("two_prod/two_sqr vs two_prod_fma 0-ULP mismatch".to_owned());
+        }
+    }
+    let (t_ls, t_ref) = pair(
+        1,
+        6,
+        64,
+        || {
+            let mut acc = 0.0_f64;
+            for (&a, &b) in xtp.iter().zip(ytp) {
+                let (p, pe) = two_prod(a, b);
+                let (s, se) = two_sqr(a);
+                acc += (p + pe) + (s + se);
+            }
+            black_box(acc);
+            Ok(())
+        },
+        || {
+            let mut acc = 0.0_f64;
+            for (&a, &b) in xtp.iter().zip(ytp) {
+                let (p, pe) = two_prod_fma(a, b);
+                let (s, se) = two_prod_fma(a, a);
+                acc += (p + pe) + (s + se);
+            }
+            black_box(acc);
+            Ok(())
+        },
+    )?;
+    rep.row_with_ref(
+        &format!("two_prod+two_sqr non-FMA vs unhoisted FMA n={m_tp}"),
+        &t_ls,
+        &t_ref,
+        None,
+        "scalar-ref",
+        "1",
+    );
     Ok(())
 }

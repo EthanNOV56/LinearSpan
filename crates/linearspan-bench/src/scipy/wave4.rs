@@ -2,7 +2,8 @@
 //! `WeightedOrthogonalProjector` `#36`).
 
 use linearspan::{
-    IndicatorSubspace, LowRankWoodbury, Mat, Par, WeightedOrthogonalProjector, Workspace,
+    ExactAccumulator, IndicatorSubspace, LowRankWoodbury, Mat, MatRef, Par,
+    WeightedOrthogonalProjector, Workspace, blas,
 };
 
 use crate::data::{gen_col, gen_dense, gen_spd};
@@ -308,4 +309,563 @@ impl Fixtures {
 
         Ok(())
     }
+}
+
+fn push_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_f64_slice(buf: &mut Vec<u8>, xs: &[f64]) {
+    push_u64(buf, xs.len() as u64);
+    for &x in xs {
+        buf.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+fn push_u64_slice(buf: &mut Vec<u8>, xs: &[u64]) {
+    push_u64(buf, xs.len() as u64);
+    for &x in xs {
+        buf.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+fn push_mat(buf: &mut Vec<u8>, a: MatRef<'_, f64>) {
+    push_u64(buf, a.nrows() as u64);
+    push_u64(buf, a.ncols() as u64);
+    for i in 0..a.nrows() {
+        for j in 0..a.ncols() {
+            buf.extend_from_slice(&a[(i, j)].to_le_bytes());
+        }
+    }
+}
+
+const WAVE4_EXACT_SCIPY_PY: &str = r#"
+from fractions import Fraction
+import struct
+import sys
+import numpy as np
+from scipy import linalg as la
+
+buf = sys.stdin.buffer.read()
+pos = 0
+
+def read_u64():
+    global pos
+    (v,) = struct.unpack_from("<Q", buf, pos)
+    pos += 8
+    return v
+
+def read_u64_vec():
+    global pos
+    n = read_u64()
+    out = list(struct.unpack_from(f"<{n}Q", buf, pos))
+    pos += 8 * n
+    return out
+
+def read_f64_vec():
+    global pos
+    n = read_u64()
+    out = np.frombuffer(buf, dtype="<f8", count=n, offset=pos).copy()
+    pos += 8 * n
+    return out
+
+def read_mat():
+    global pos
+    r = read_u64()
+    c = read_u64()
+    out = np.frombuffer(buf, dtype="<f8", count=r * c, offset=pos).reshape((r, c)).copy()
+    pos += 8 * r * c
+    return out
+
+def f64_from_bits(bits):
+    return struct.unpack("<d", struct.pack("<Q", bits))[0]
+
+def bits_from_f64(val):
+    return struct.unpack("<Q", struct.pack("<d", val))[0]
+
+# 1. ExactAccumulator::{try_add_weighted_u64, try_finalize_div_u128} vs exact Fraction RNE.
+n_acc_cases = read_u64()
+for cid in range(n_acc_cases):
+    n_terms = read_u64()
+    div_lo = read_u64()
+    div_hi = read_u64()
+    divisor = div_lo | (div_hi << 64)
+    got_bits = read_u64()
+    total = Fraction(0)
+    for _ in range(n_terms):
+        x_bits = read_u64()
+        w = read_u64()
+        total += Fraction(f64_from_bits(x_bits)) * w
+    q = total / divisor
+    want_val = float(q)
+    if want_val == 0.0 and total < 0:
+        want_bits = 1 << 63
+    else:
+        want_bits = bits_from_f64(want_val)
+    if got_bits != want_bits:
+        raise AssertionError(
+            f"ExactAccumulator weighted div case {cid}: got 0x{got_bits:016x} != want 0x{want_bits:016x}"
+        )
+
+# 2. dd_add_lanes_in_place & dd_add_sq_lanes_in_place vs exact Fraction arithmetic.
+hi0 = read_f64_vec()
+lo0 = read_f64_vec()
+x_add = read_f64_vec()
+hi_got = read_f64_vec()
+lo_got = read_f64_vec()
+for i in range(len(x_add)):
+    exact = Fraction(float(hi0[i])) + Fraction(float(lo0[i])) + Fraction(float(x_add[i]))
+    got = Fraction(float(hi_got[i])) + Fraction(float(lo_got[i]))
+    scale = max(abs(exact), abs(Fraction(float(hi0[i]))), abs(Fraction(float(x_add[i]))), Fraction(1, 2**1074))
+    err = float(abs(got - exact) / scale)
+    if err > 2.0**-102:
+        raise AssertionError(f"dd_add_lanes_in_place lane {i}: rel err {err:.3e} > 2^-102")
+
+s_hi0 = read_f64_vec()
+s_lo0 = read_f64_vec()
+q_hi0 = read_f64_vec()
+q_lo0 = read_f64_vec()
+x_sq = read_f64_vec()
+s_hi_got = read_f64_vec()
+s_lo_got = read_f64_vec()
+q_hi_got = read_f64_vec()
+q_lo_got = read_f64_vec()
+for i in range(len(x_sq)):
+    fx = Fraction(float(x_sq[i]))
+    ex_s = Fraction(float(s_hi0[i])) + Fraction(float(s_lo0[i])) + fx
+    gt_s = Fraction(float(s_hi_got[i])) + Fraction(float(s_lo_got[i]))
+    sc_s = max(abs(ex_s), abs(Fraction(float(s_hi0[i]))), abs(fx), Fraction(1, 2**1074))
+    if float(abs(gt_s - ex_s) / sc_s) > 2.0**-102:
+        raise AssertionError(f"dd_add_sq_lanes_in_place sum lane {i} exceeded 2^-102")
+    ex_q = Fraction(float(q_hi0[i])) + Fraction(float(q_lo0[i])) + fx * fx
+    gt_q = Fraction(float(q_hi_got[i])) + Fraction(float(q_lo_got[i]))
+    sc_q = max(abs(ex_q), abs(Fraction(float(q_hi0[i]))), abs(fx * fx), Fraction(1, 2**1074))
+    if float(abs(gt_q - ex_q) / sc_q) > 2.0**-102:
+        raise AssertionError(f"dd_add_sq_lanes_in_place sq lane {i} exceeded 2^-102")
+
+# 3. Bit-preserving RowMajor <-> STb pack/unpack (B in {4, 8, 16}).
+n_stb_cases = read_u64()
+for cid in range(n_stb_cases):
+    b_width = read_u64()
+    nrows = read_u64()
+    stride = read_u64()
+    c0 = read_u64()
+    b_len = read_u64()
+    pad_bits = read_u64()
+    guard_bits = read_u64()
+    src = read_u64_vec()
+    tile = read_u64_vec()
+    dst = read_u64_vec()
+    for r in range(nrows):
+        for c in range(b_width):
+            want = src[r * stride + c0 + c] if c < b_len else pad_bits
+            if tile[r * b_width + c] != want:
+                raise AssertionError(f"STb pack B={b_width} case {cid} ({r},{c}) bit mismatch")
+        for c in range(stride):
+            want = src[r * stride + c] if (c0 <= c < c0 + b_len) else guard_bits
+            if dst[r * stride + c] != want:
+                raise AssertionError(f"STb unpack B={b_width} case {cid} ({r},{c}) bit mismatch")
+
+# 4. WeightedOrthogonalProjector::{build_full_rank, build_into, build_full_rank_into} vs SciPy QR.
+n_proj_cases = read_u64()
+for cid in range(n_proj_cases):
+    w = read_f64_vec()
+    e_mat = read_mat()
+    x_mat = read_mat()
+    y_vec = read_f64_vec()
+    y_mat = read_mat()
+    yp_fr = read_f64_vec()
+    ym_fr = read_mat()
+    yp_v = read_f64_vec()
+    ym_v = read_mat()
+    yp_vfr = read_f64_vec()
+    ym_vfr = read_mat()
+
+    sw = np.sqrt(w)
+    inv_sw = 1.0 / sw
+    a_full = np.hstack([e_mat, x_mat])
+    aw = sw[:, None] * a_full
+    q_ref, _ = la.qr(aw, mode="economic")
+    yw = sw * y_vec
+    ref_y = (yw - q_ref @ (q_ref.T @ yw)) * inv_sw
+    ymw = sw[:, None] * y_mat
+    ref_ym = (ymw - q_ref @ (q_ref.T @ ymw)) * inv_sw[:, None]
+
+    denom_y = max(float(la.norm(ref_y)), 1.0)
+    denom_ym = max(float(la.norm(ref_ym, "fro")), 1.0)
+    for tag, got_y, got_ym in (
+        ("build_full_rank", yp_fr, ym_fr),
+        ("build_into", yp_v, ym_v),
+        ("build_full_rank_into", yp_vfr, ym_vfr),
+    ):
+        ey = float(la.norm(got_y - ref_y)) / denom_y
+        eym = float(la.norm(got_ym - ref_ym, "fro")) / denom_ym
+        if ey > 1e-11 or eym > 1e-11:
+            raise AssertionError(
+                f"WeightedOrthogonalProjector {tag} case {cid}: ey={ey:.3e}, eym={eym:.3e}"
+            )
+
+if pos != len(buf):
+    raise AssertionError(f"trailing bytes in Wave 4 oracle stream: {len(buf) - pos}")
+print(
+    f"Wave 4 exact-rational & SciPy oracle PASS "
+    f"({n_acc_cases} Fraction RNE cases, {len(x_add)}+{len(x_sq)} DD lanes, "
+    f"{n_stb_cases} STb layouts, {n_proj_cases} projector cases)"
+)
+"#;
+
+/// Run Wave 4 independent Python `fractions.Fraction` exact-rational RNE and NumPy/SciPy
+/// differential checks for `ExactAccumulator` weighted `u128` division, SIMD DD EFT lanes,
+/// bit-preserving `STb` pack/unpack, and `WeightedOrthogonalProjector::{build_full_rank,
+/// build_into, build_full_rank_into}`.
+pub(super) fn run_wave4_exact_and_scipy_oracles() -> Result<(), String> {
+    let mut payload = Vec::new();
+
+    // 1. ExactAccumulator::{try_add_weighted_u64, try_finalize_div_u128} exact-rational RNE cases.
+    let tiny = f64::from_bits(1);
+    let max_subnormal = f64::from_bits((1_u64 << 52) - 1);
+    let acc_cases: &[(&[(f64, u64)], u128)] = &[
+        // Midpoint tie-to-even: even LSB rounds down, odd LSB rounds up (positive & negative).
+        (&[(1.0, (1_u64 << 53) + 1)], 2),
+        (&[(1.0, (1_u64 << 53) + 3)], 2),
+        (&[(-1.0, (1_u64 << 53) + 1)], 2),
+        (&[(-1.0, (1_u64 << 53) + 3)], 2),
+        // Midpoint plus tiny sticky bit rounds strictly away from tie.
+        (&[(1.0, (1_u64 << 53) + 1), (2.0_f64.powi(-100), 1)], 2),
+        // Subnormal & subnormal midpoint tie-to-even + signed -0.0 underflow.
+        (&[(tiny, 1)], 2),
+        (&[(tiny, 3)], 2),
+        (&[(tiny, 1), (tiny, 2)], 4),
+        (&[(-tiny, 1)], 4),
+        (&[(-tiny, 1)], 2),
+        // Subnormal-to-normal carry boundary: (2^52 - 0.5) * 2^-1074 -> 2^-1022.
+        (&[(max_subnormal, 2), (tiny, 1)], 2),
+        // Wide u128 divisors with massive cancellation & u64::MAX weights.
+        (
+            &[
+                (2.0_f64.powi(100), u64::MAX),
+                (-2.0_f64.powi(100), u64::MAX),
+                (1.0, 1_000_000_000_000_000_000),
+                (2.0_f64.powi(-60), 7),
+            ],
+            (1_u128 << 100) + 1_234_567_890_123_456_789,
+        ),
+        (
+            &[
+                (f64::MAX, u64::MAX),
+                (-f64::MAX, u64::MAX - 1),
+                (1.25, 1_000_000_000_000),
+            ],
+            u128::MAX,
+        ),
+        // Exact numerator exceeds f64::MAX, yet exact quotient is finite normal f64.
+        (&[(1e300, u64::MAX), (1e300, u64::MAX)], (1_u128 << 70) + 17),
+        (
+            &[(-1e300, u64::MAX), (3.5, 99)],
+            (1_u128 << 80) + 999_999_937,
+        ),
+    ];
+    push_u64(&mut payload, acc_cases.len() as u64);
+    for &(terms, divisor) in acc_cases {
+        let mut acc = ExactAccumulator::new();
+        for &(x, w) in terms {
+            acc.try_add_weighted_u64(x, w)
+                .map_err(|e| format!("try_add_weighted_u64: {e}"))?;
+        }
+        let got = acc
+            .try_finalize_div_u128(divisor)
+            .map_err(|e| format!("try_finalize_div_u128: {e}"))?;
+        push_u64(&mut payload, terms.len() as u64);
+        push_u64(&mut payload, divisor as u64);
+        push_u64(&mut payload, (divisor >> 64) as u64);
+        push_u64(&mut payload, got.to_bits());
+        for &(x, w) in terms {
+            push_u64(&mut payload, x.to_bits());
+            push_u64(&mut payload, w);
+        }
+    }
+
+    // 2. dd_add_lanes_in_place & dd_add_sq_lanes_in_place (19 lanes incl. top-binade rescue).
+    let n_dd = 19_usize;
+    let a_edge = -2.0_f64.powi(1022) + 2.0_f64.powi(970);
+    let hi0: Vec<f64> = (0..n_dd)
+        .map(|i| match i {
+            0 => a_edge,
+            1 => 1e16,
+            2 => -1e16,
+            3 => tiny,
+            _ => ((i as f64) * 1.375) - 7.25,
+        })
+        .collect();
+    let lo0: Vec<f64> = (0..n_dd)
+        .map(|i| {
+            if i == 0 {
+                0.0
+            } else {
+                ((i as f64) - 9.0) * 1e-18
+            }
+        })
+        .collect();
+    let x_add: Vec<f64> = (0..n_dd)
+        .map(|i| match i {
+            0 => f64::MAX,
+            1 => 1.125,
+            2 => 2.0_f64.powi(-40),
+            3 => tiny * 3.0,
+            _ => ((i as f64) * -0.625) + 3.125,
+        })
+        .collect();
+    let mut hi_got = hi0.clone();
+    let mut lo_got = lo0.clone();
+    blas::dd_add_lanes_in_place(&mut hi_got, &mut lo_got, &x_add)
+        .map_err(|e| format!("dd_add_lanes_in_place: {e}"))?;
+    push_f64_slice(&mut payload, &hi0);
+    push_f64_slice(&mut payload, &lo0);
+    push_f64_slice(&mut payload, &x_add);
+    push_f64_slice(&mut payload, &hi_got);
+    push_f64_slice(&mut payload, &lo_got);
+
+    let s_hi0: Vec<f64> = (0..n_dd)
+        .map(|i| if i == 0 { 1e16 } else { (i as f64) * 0.5 - 4.0 })
+        .collect();
+    let s_lo0: Vec<f64> = (0..n_dd).map(|i| (i as f64) * 1e-18).collect();
+    let q_hi0: Vec<f64> = (0..n_dd)
+        .map(|i| if i == 0 { 1e16 } else { (i as f64) * 2.25 })
+        .collect();
+    let q_lo0: Vec<f64> = (0..n_dd).map(|i| -(i as f64) * 1e-18).collect();
+    let x_sq: Vec<f64> = (0..n_dd)
+        .map(|i| match i {
+            0 => 1.0 + 2.0_f64.powi(-26),
+            1 => tiny,
+            2 => 2.0_f64.powi(200),
+            _ => ((i as f64) - 8.5) * 0.75,
+        })
+        .collect();
+    let mut s_hi_got = s_hi0.clone();
+    let mut s_lo_got = s_lo0.clone();
+    let mut q_hi_got = q_hi0.clone();
+    let mut q_lo_got = q_lo0.clone();
+    blas::dd_add_sq_lanes_in_place(
+        &mut s_hi_got,
+        &mut s_lo_got,
+        &mut q_hi_got,
+        &mut q_lo_got,
+        &x_sq,
+    )
+    .map_err(|e| format!("dd_add_sq_lanes_in_place: {e}"))?;
+    push_f64_slice(&mut payload, &s_hi0);
+    push_f64_slice(&mut payload, &s_lo0);
+    push_f64_slice(&mut payload, &q_hi0);
+    push_f64_slice(&mut payload, &q_lo0);
+    push_f64_slice(&mut payload, &x_sq);
+    push_f64_slice(&mut payload, &s_hi_got);
+    push_f64_slice(&mut payload, &s_lo_got);
+    push_f64_slice(&mut payload, &q_hi_got);
+    push_f64_slice(&mut payload, &q_lo_got);
+
+    // 3. Bit-preserving RowMajor <-> STb pack/unpack across B in {4, 8, 16}.
+    let stb_nrows = 17_usize;
+    let stb_stride = 23_usize;
+    let pad_bits = 0xdead_beef_cafe_babe_u64;
+    let guard_bits = 0x55aa_55aa_55aa_55aa_u64;
+    let stb_src: Vec<f64> = (0..stb_nrows * stb_stride)
+        .map(|idx| match idx % 13 {
+            0 => -0.0,
+            1 => tiny,
+            2 => f64::from_bits(0x7ff0_0000_0000_0123),
+            3 => f64::from_bits(0xfff8_0000_0000_4321),
+            4 => f64::INFINITY,
+            5 => f64::NEG_INFINITY,
+            _ => (idx as f64) * 0.375 - 11.5,
+        })
+        .collect();
+    let stb_src_bits: Vec<u64> = stb_src.iter().map(|v| v.to_bits()).collect();
+    push_u64(&mut payload, 3);
+    {
+        let mut tile = vec![0.0_f64; stb_nrows * 4];
+        let mut dst = vec![f64::from_bits(guard_bits); stb_nrows * stb_stride];
+        blas::pack_row_major_to_stb_tile::<4>(
+            &stb_src, stb_nrows, stb_stride, 2, 3, pad_bits, &mut tile,
+        )
+        .map_err(|e| format!("pack STb<4>: {e}"))?;
+        blas::unpack_stb_tile_to_row_major::<4>(&tile, stb_nrows, &mut dst, stb_stride, 2, 3)
+            .map_err(|e| format!("unpack STb<4>: {e}"))?;
+        for v in [
+            4_u64,
+            stb_nrows as u64,
+            stb_stride as u64,
+            2,
+            3,
+            pad_bits,
+            guard_bits,
+        ] {
+            push_u64(&mut payload, v);
+        }
+        push_u64_slice(&mut payload, &stb_src_bits);
+        let tile_bits: Vec<u64> = tile.iter().map(|v| v.to_bits()).collect();
+        let dst_bits: Vec<u64> = dst.iter().map(|v| v.to_bits()).collect();
+        push_u64_slice(&mut payload, &tile_bits);
+        push_u64_slice(&mut payload, &dst_bits);
+    }
+    {
+        let mut tile = vec![0.0_f64; stb_nrows * 8];
+        let mut dst = vec![f64::from_bits(guard_bits); stb_nrows * stb_stride];
+        blas::pack_row_major_to_stb_tile::<8>(
+            &stb_src, stb_nrows, stb_stride, 5, 8, pad_bits, &mut tile,
+        )
+        .map_err(|e| format!("pack STb<8>: {e}"))?;
+        blas::unpack_stb_tile_to_row_major::<8>(&tile, stb_nrows, &mut dst, stb_stride, 5, 8)
+            .map_err(|e| format!("unpack STb<8>: {e}"))?;
+        for v in [
+            8_u64,
+            stb_nrows as u64,
+            stb_stride as u64,
+            5,
+            8,
+            pad_bits,
+            guard_bits,
+        ] {
+            push_u64(&mut payload, v);
+        }
+        push_u64_slice(&mut payload, &stb_src_bits);
+        let tile_bits: Vec<u64> = tile.iter().map(|v| v.to_bits()).collect();
+        let dst_bits: Vec<u64> = dst.iter().map(|v| v.to_bits()).collect();
+        push_u64_slice(&mut payload, &tile_bits);
+        push_u64_slice(&mut payload, &dst_bits);
+    }
+    {
+        let mut tile = vec![0.0_f64; stb_nrows * 16];
+        let mut dst = vec![f64::from_bits(guard_bits); stb_nrows * stb_stride];
+        blas::pack_row_major_to_stb_tile::<16>(
+            &stb_src, stb_nrows, stb_stride, 4, 13, pad_bits, &mut tile,
+        )
+        .map_err(|e| format!("pack STb<16>: {e}"))?;
+        blas::unpack_stb_tile_to_row_major::<16>(&tile, stb_nrows, &mut dst, stb_stride, 4, 13)
+            .map_err(|e| format!("unpack STb<16>: {e}"))?;
+        for v in [
+            16_u64,
+            stb_nrows as u64,
+            stb_stride as u64,
+            4,
+            13,
+            pad_bits,
+            guard_bits,
+        ] {
+            push_u64(&mut payload, v);
+        }
+        push_u64_slice(&mut payload, &stb_src_bits);
+        let tile_bits: Vec<u64> = tile.iter().map(|v| v.to_bits()).collect();
+        let dst_bits: Vec<u64> = dst.iter().map(|v| v.to_bits()).collect();
+        push_u64_slice(&mut payload, &tile_bits);
+        push_u64_slice(&mut payload, &dst_bits);
+    }
+
+    // 4. WeightedOrthogonalProjector::{build_full_rank, build_into, build_full_rank_into} vs SciPy.
+    let proj_cases = [
+        (64_usize, 8_usize, 4_usize, 4_usize, true),
+        (72, 10, 10, 4, false),
+    ];
+    push_u64(&mut payload, proj_cases.len() as u64);
+    for (cid, &(m, num_blocks, k, k_rhs, row_major)) in proj_cases.iter().enumerate() {
+        let block_ids: Vec<usize> = (0..m).map(|i| (i * 7 + 3) % num_blocks).collect();
+        let weights: Vec<f64> = (0..m)
+            .map(|i| 0.5 + 0.25 * ((i * 5 + 1) % 13) as f64)
+            .collect();
+        let x_cm = gen_dense(m, k, 4901 + cid as u64 * 10);
+        let x = if row_major { x_cm.to_row_major() } else { x_cm };
+        let y_vec = gen_col(m, 4902 + cid as u64 * 10);
+        let y_mat = gen_dense(m, k_rhs, 4903 + cid as u64 * 10);
+        let ind = IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks,
+        };
+
+        let proj_fr =
+            WeightedOrthogonalProjector::build_full_rank(m, ind, Some(&weights), x.as_ref(), None)
+                .map_err(|e| format!("build_full_rank case {cid}: {e}"))?;
+        let mut ws_fr = Workspace::with_capacity_bytes(
+            proj_fr.workspace_bytes().max(
+                proj_fr
+                    .project_mat_workspace_bytes(k_rhs)
+                    .map_err(|e| e.to_string())?,
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut yp_fr = y_vec.as_slice().to_vec();
+        proj_fr
+            .project_in_place_with_frame(&mut yp_fr, ws_fr.scope())
+            .map_err(|e| e.to_string())?;
+        let mut ym_fr = Mat::zeros(m, k_rhs);
+        proj_fr
+            .project_mat_into_with_frame(y_mat.as_ref(), ym_fr.as_mut(), ws_fr.scope())
+            .map_err(|e| e.to_string())?;
+
+        let view_bytes = WeightedOrthogonalProjector::build_workspace_bytes(m, num_blocks, k)
+            .map_err(|e| e.to_string())?
+            + WeightedOrthogonalProjector::mat_project_workspace_bytes(m, k, k_rhs)
+                .map_err(|e| e.to_string())?
+            + WeightedOrthogonalProjector::project_workspace_bytes(k).map_err(|e| e.to_string())?;
+        let mut ws_view = Workspace::with_capacity_bytes(view_bytes).map_err(|e| e.to_string())?;
+        let mut yp_v = y_vec.as_slice().to_vec();
+        let mut ym_v = Mat::zeros(m, k_rhs);
+        {
+            let (view, mut rem) = WeightedOrthogonalProjector::build_into(
+                m,
+                ind,
+                Some(&weights),
+                x.as_ref(),
+                None,
+                ws_view.scope(),
+            )
+            .map_err(|e| format!("build_into case {cid}: {e}"))?;
+            view.project_in_place_with_frame(&mut yp_v, rem.reborrow())
+                .map_err(|e| e.to_string())?;
+            view.project_mat_into_with_frame(y_mat.as_ref(), ym_v.as_mut(), rem.reborrow())
+                .map_err(|e| e.to_string())?;
+        }
+        let mut yp_vfr = y_vec.as_slice().to_vec();
+        let mut ym_vfr = Mat::zeros(m, k_rhs);
+        {
+            let (view_fr, mut rem_fr) = WeightedOrthogonalProjector::build_full_rank_into(
+                m,
+                ind,
+                Some(&weights),
+                x.as_ref(),
+                None,
+                ws_view.scope(),
+            )
+            .map_err(|e| format!("build_full_rank_into case {cid}: {e}"))?;
+            view_fr
+                .project_in_place_with_frame(&mut yp_vfr, rem_fr.reborrow())
+                .map_err(|e| e.to_string())?;
+            view_fr
+                .project_mat_into_with_frame(y_mat.as_ref(), ym_vfr.as_mut(), rem_fr.reborrow())
+                .map_err(|e| e.to_string())?;
+        }
+
+        let e_mat = Mat::from_fn(
+            m,
+            num_blocks,
+            |i, b| {
+                if block_ids[i] == b { 1.0 } else { 0.0 }
+            },
+        );
+        push_f64_slice(&mut payload, &weights);
+        push_mat(&mut payload, e_mat.as_ref());
+        push_mat(&mut payload, x.as_ref());
+        push_f64_slice(&mut payload, y_vec.as_slice());
+        push_mat(&mut payload, y_mat.as_ref());
+        push_f64_slice(&mut payload, &yp_fr);
+        push_mat(&mut payload, ym_fr.as_ref());
+        push_f64_slice(&mut payload, &yp_v);
+        push_mat(&mut payload, ym_v.as_ref());
+        push_f64_slice(&mut payload, &yp_vfr);
+        push_mat(&mut payload, ym_vfr.as_ref());
+    }
+
+    super::run_python_oracle(
+        WAVE4_EXACT_SCIPY_PY,
+        &payload,
+        "Wave 4 exact-rational & SciPy oracle",
+    )
 }

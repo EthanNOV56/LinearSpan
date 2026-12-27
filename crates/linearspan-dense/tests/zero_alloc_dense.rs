@@ -9,14 +9,15 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use linearspan_blas::gemm;
-use linearspan_core::{Col, Mat, Par, Workspace};
+use linearspan_core::{Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, Workspace};
 use linearspan_dense::{
     Cholesky, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu, GenSymEig,
-    GivensQrState, Lu, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr,
-    UnpivotedQrBuffer, WeightedMgsBasis, cholesky_packed_lower_in_place, durbin_toeplitz_into,
-    durbin_toeplitz_workspace_bytes, givens_qr_merge_in_place, givens_qr_update_row_in_place,
-    khatri_rao_into, kronecker_into, merge_triangular_qr_into, packed_lower_len,
-    scale_upper_col_pow2_in_place, solve_discrete_lyapunov_into, solve_symmetric_toeplitz_into,
+    GivensQrState, IndicatorSubspace, Lu, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer,
+    UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis, WeightedOrthogonalProjector,
+    cholesky_packed_lower_in_place, durbin_toeplitz_into, durbin_toeplitz_workspace_bytes,
+    givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao_into, kronecker_into,
+    merge_triangular_qr_into, packed_lower_len, scale_upper_col_pow2_in_place,
+    solve_discrete_lyapunov_into, solve_symmetric_toeplitz_into,
     symmetric_toeplitz_workspace_bytes, triangular_qr_merge_workspace_bytes,
     triangular_qr_panel_workspace_bytes, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
     update_triangular_qr_panel_in_place,
@@ -1082,6 +1083,7 @@ fn main() {
     check_wave2_tsqr_merge_and_colpiv_q_zero_alloc();
     check_wave3b_values_only_zero_alloc();
     check_lu_fringe_and_wide_panel_zero_alloc();
+    check_wave4_projector_and_small_qr_frame_zero_alloc();
 }
 
 #[cfg(test)]
@@ -1980,6 +1982,255 @@ fn check_lu_fringe_and_wide_panel_zero_alloc() {
             assert_eq!(perm_par, perm);
             for i in 0..n {
                 assert_eq!(out_par[i].to_bits(), out_seq[i].to_bits());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn check_wave4_projector_and_small_qr_frame_zero_alloc() {
+    // 1. SmallQr::solve_ls_into_with_frame: ordinary (30x5), extreme-scale diag(1e300, 1e-300),
+    //    and subnormal (f64::from_bits(1)) wide-scale 4x4 inside exact solve_ls_workspace_bytes
+    //    and single-ws.scope() caller-borrowed slices with CountingAllocator == 0.
+    {
+        let (m, p) = (30_usize, 5_usize);
+        let solve_bytes = SmallQr::solve_ls_workspace_bytes(m, p).unwrap();
+        let total = Workspace::bytes_for::<f64>(m * p).unwrap()
+            + Workspace::bytes_for::<f64>(m).unwrap()
+            + Workspace::bytes_for::<f64>(p).unwrap()
+            + solve_bytes;
+        let mut ws = Workspace::with_capacity_bytes(total).unwrap();
+        let cap = ws.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..4 {
+            let frame = ws.scope();
+            let (a_buf, frame) = frame.try_alloc::<f64>(m * p).unwrap();
+            let (b_buf, frame) = frame.try_alloc::<f64>(m).unwrap();
+            let (out_buf, mut rem) = frame.try_alloc::<f64>(p).unwrap();
+            for j in 0..p {
+                for i in 0..m {
+                    let t = (i as f64 - 15.0) / 15.0;
+                    a_buf[j * m + i] = if j == 0 {
+                        1.0
+                    } else {
+                        t.powi(j as i32) + 0.1 * ((i * (j + 2)) as f64).cos()
+                    };
+                }
+            }
+            for (i, slot) in b_buf.iter_mut().enumerate() {
+                *slot = 1.5 + 0.3 * (i as f64) + ((i as f64) * 0.4).sin();
+            }
+            SmallQr::solve_ls_into_with_frame(
+                MatRef::from_col_major_slice(a_buf, m, p).unwrap(),
+                ColRef::from_slice(b_buf),
+                SmallQr::DEFAULT_RANK_TOL,
+                ColMut::from_slice_mut(out_buf),
+                rem.reborrow(),
+            )
+            .unwrap();
+            assert!(out_buf.iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "SmallQr::solve_ls_into_with_frame ordinary allocated"
+        );
+        assert_eq!(ws.capacity_bytes(), cap);
+
+        // Extreme-scale diag(1e300, 1e-300).
+        let a_ext = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e-300], 2, 2).unwrap();
+        let b_ext = Col::from_slice(&[1e300, 1e-300]);
+        let mut out_ext = Col::zeros(2);
+        let mut ws_ext =
+            Workspace::with_capacity_bytes(SmallQr::solve_ls_workspace_bytes(2, 2).unwrap())
+                .unwrap();
+        let before_ext = snapshot();
+        for _ in 0..4 {
+            SmallQr::solve_ls_into_with_frame(
+                a_ext.as_ref(),
+                b_ext.as_ref(),
+                1e-12,
+                out_ext.as_mut(),
+                ws_ext.scope(),
+            )
+            .unwrap();
+            assert_eq!(out_ext.as_slice(), &[1.0, 1.0]);
+        }
+        assert_eq!(
+            snapshot(),
+            before_ext,
+            "SmallQr::solve_ls_into_with_frame diag(1e300, 1e-300) allocated"
+        );
+
+        // Subnormal (f64::from_bits(1)) wide-scale 4x4 exercising wide::scratch_len(4) > 0.
+        let tiny = f64::from_bits(1);
+        let h = linearspan_core::norm::scale_by_pow2_exp(1.0, 900);
+        let a_sub = Mat::from_fn(4, 4, |i, j| match (i, j) {
+            (0, 0) => h,
+            (1, 0 | 1) => tiny,
+            (2, 2) => 1.0,
+            (3, 3) => 2.0,
+            _ => 0.0,
+        });
+        let b_sub = Col::from_slice(&[h, 2.0 * tiny, 3.0, 4.0]);
+        let mut out_sub = Col::zeros(4);
+        let mut ws_sub =
+            Workspace::with_capacity_bytes(SmallQr::solve_ls_workspace_bytes(4, 4).unwrap())
+                .unwrap();
+        let before_sub = snapshot();
+        for _ in 0..4 {
+            SmallQr::solve_ls_into_with_frame(
+                a_sub.as_ref(),
+                b_sub.as_ref(),
+                0.0,
+                out_sub.as_mut(),
+                ws_sub.scope(),
+            )
+            .unwrap();
+            assert_eq!(out_sub.as_slice(), &[1.0, 1.0, 3.0, 2.0]);
+        }
+        assert_eq!(
+            snapshot(),
+            before_sub,
+            "SmallQr::solve_ls_into_with_frame subnormal 4x4 allocated"
+        );
+    }
+
+    // 2. WeightedOrthogonalProjector::build_into / build_full_rank_into +
+    //    WeightedOrthogonalProjectorView::{project_in_place_with_frame, project_mat_into_with_frame}
+    //    across ColMajor & RowMajor, k in {0, 1, 4, 7, 8, 9, 37}, all indicator modes, and
+    //    single-ws.scope() caller-borrowed slices with CountingAllocator == 0.
+    let ids_compact: Vec<usize> = (0..96).map(|i| (i * 5 + 3) % 16).collect();
+    let ids_sparse: Vec<usize> = (0..96)
+        .map(|i| {
+            if i == 0 {
+                usize::MAX - 1
+            } else {
+                (i % 12) * 1_000_003
+            }
+        })
+        .collect();
+    let ids_csr: Vec<usize> = (0..620)
+        .map(|i| if i < 20 { 280 + i } else { (i - 20) % 280 })
+        .collect();
+
+    let cases: [(&str, usize, usize, IndicatorSubspace<'_>); 5] = [
+        ("none", 96, 0, IndicatorSubspace::None),
+        ("constant", 96, 1, IndicatorSubspace::Constant),
+        (
+            "compact",
+            96,
+            16,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_compact,
+                num_blocks: 16,
+            },
+        ),
+        (
+            "sparse_max",
+            96,
+            usize::MAX,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_sparse,
+                num_blocks: usize::MAX,
+            },
+        ),
+        (
+            "csr",
+            620,
+            300,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_csr,
+                num_blocks: 300,
+            },
+        ),
+    ];
+
+    for (label, dim, num_blocks, ind) in cases {
+        let weights: Vec<f64> = (0..dim).map(|i| 0.5 + 0.1 * (i % 9) as f64).collect();
+        let ncols = 4_usize;
+        for &k in &[0_usize, 1, 4, 7, 8, 9, 37] {
+            let x_cm = Mat::from_fn(dim, k, |i, j| {
+                (((i + 1) * (j + 2) * 11 + j * j * 5) as f64 * 0.19).sin()
+                    + if i == j + 25 { 1.25 } else { 0.0 }
+            });
+            let x_rm = x_cm.to_row_major();
+            let total = Workspace::bytes_for::<f64>(dim).unwrap()
+                + Workspace::bytes_for::<f64>(dim * ncols).unwrap()
+                + Workspace::bytes_for::<f64>(dim * ncols).unwrap()
+                + WeightedOrthogonalProjector::build_workspace_bytes(dim, num_blocks, k).unwrap()
+                + WeightedOrthogonalProjector::project_workspace_bytes(k)
+                    .unwrap()
+                    .max(
+                        WeightedOrthogonalProjector::mat_project_workspace_bytes(dim, k, ncols)
+                            .unwrap(),
+                    );
+            let mut ws = Workspace::with_capacity_bytes(total).unwrap();
+            let cap = ws.capacity_bytes();
+
+            for x_ref in [x_cm.as_ref(), x_rm.as_ref()] {
+                let before = snapshot();
+                {
+                    let frame = ws.scope();
+                    let (y_vec, frame) = frame.try_alloc::<f64>(dim).unwrap();
+                    let (y_mat, frame) = frame.try_alloc::<f64>(dim * ncols).unwrap();
+                    let (out_mat, frame) = frame.try_alloc::<f64>(dim * ncols).unwrap();
+                    for (i, slot) in y_vec.iter_mut().enumerate() {
+                        *slot = ((i * 13 + 7) as f64 * 0.21).cos();
+                    }
+                    for (idx, slot) in y_mat.iter_mut().enumerate() {
+                        *slot = ((idx * 7 + 3) as f64 * 0.17).sin();
+                    }
+                    let (view, mut rem) = WeightedOrthogonalProjector::build_full_rank_into(
+                        dim,
+                        ind,
+                        Some(&weights),
+                        x_ref,
+                        None,
+                        frame,
+                    )
+                    .unwrap();
+                    assert_eq!(view.basis_rank(), k);
+                    view.project_in_place_with_frame(y_vec, rem.reborrow())
+                        .unwrap();
+                    view.project_mat_into_with_frame(
+                        MatRef::from_col_major_slice(y_mat, dim, ncols).unwrap(),
+                        MatMut::from_col_major_slice_mut(out_mat, dim, ncols).unwrap(),
+                        rem.reborrow(),
+                    )
+                    .unwrap();
+                    assert!(y_vec.iter().all(|v| v.is_finite()));
+                    assert!(out_mat.iter().all(|v| v.is_finite()));
+                }
+                assert_eq!(
+                    snapshot(),
+                    before,
+                    "WeightedOrthogonalProjector::build_full_rank_into + view apply allocated ({label}, k={k})"
+                );
+                assert_eq!(ws.capacity_bytes(), cap);
+
+                let before_bi = snapshot();
+                {
+                    let (view, mut rem) = WeightedOrthogonalProjector::build_into(
+                        dim,
+                        ind,
+                        None,
+                        x_ref,
+                        None,
+                        ws.scope(),
+                    )
+                    .unwrap();
+                    let (y_vec, mut r2) = rem.reborrow().try_alloc::<f64>(dim).unwrap();
+                    y_vec.fill(1.25);
+                    view.project_in_place_with_frame(y_vec, r2.reborrow())
+                        .unwrap();
+                }
+                assert_eq!(
+                    snapshot(),
+                    before_bi,
+                    "WeightedOrthogonalProjector::build_into allocated ({label}, k={k})"
+                );
             }
         }
     }

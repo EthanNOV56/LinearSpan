@@ -9,7 +9,8 @@ use linearspan::core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan::{
     ExactAccumulator, L2NormAccumulator, NeumaierSum, dd_add_with_err, exact_pow2_scale,
     frobenius_norm, inf_norm, l1_norm, l2_diff_norm, l2_norm, linf_diff_norm, mat_max_abs,
-    max_asymmetry, neumaier_sum, two_prod, two_sum, weighted_l2_norm,
+    max_asymmetry, neumaier_sum, quick_two_sum, two_prod, two_prod_fma, two_sqr, two_sum,
+    weighted_l2_norm,
 };
 
 use crate::bench::Baseline;
@@ -19,18 +20,31 @@ use crate::timing::pair;
 use super::{CovRunner, DENSE_TOL, check_tol, rel_scalar};
 
 fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
-    // 1. two_sum, two_prod, dd_add_with_err: exact algebraic identities.
+    // 1. two_sum, quick_two_sum, two_prod, two_prod_fma, two_sqr, dd_add_with_err:
+    //    exact algebraic identities and 0-ULP FMA parity.
     let (a, b) = (1.0e16_f64, 1.375_f64);
     let (s_hi, s_lo) = two_sum(a, b);
-    let (p_hi, p_lo) = two_prod(1.0 + 2.0_f64.powi(-26), 1.0 + 2.0_f64.powi(-27));
+    let (qs_hi, qs_lo) = quick_two_sum(a, b);
+    let x_tp = 1.0 + 2.0_f64.powi(-26);
+    let y_tp = 1.0 + 2.0_f64.powi(-27);
+    let (p_hi, p_lo) = two_prod(x_tp, y_tp);
+    let (pf_hi, pf_lo) = two_prod_fma(x_tp, y_tp);
+    let (sq_hi, sq_lo) = two_sqr(x_tp);
+    let (sq_ref_hi, sq_ref_lo) = two_prod_fma(x_tp, x_tp);
     let ((dd_hi, dd_lo), dd_err) =
         dd_add_with_err(s_hi, s_lo, p_hi, p_lo).map_err(|e| format!("dd_add_with_err: {e}"))?;
     let exact_p_lo = 2.0_f64.powi(-53);
+    let eft_bits_ok = qs_hi.to_bits() == s_hi.to_bits()
+        && qs_lo.to_bits() == s_lo.to_bits()
+        && pf_hi.to_bits() == p_hi.to_bits()
+        && pf_lo.to_bits() == p_lo.to_bits()
+        && sq_hi.to_bits() == sq_ref_hi.to_bits()
+        && sq_lo.to_bits() == sq_ref_lo.to_bits();
     let err_eft = ((s_hi - a) + s_lo - b)
         .abs()
         .max((p_lo - exact_p_lo).abs())
         .max(
-            if dd_hi.is_finite() && dd_lo.is_finite() && dd_err.is_finite() {
+            if eft_bits_ok && dd_hi.is_finite() && dd_lo.is_finite() && dd_err.is_finite() {
                 0.0
             } else {
                 f64::INFINITY
@@ -38,7 +52,7 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
         );
     check_tol("core EFT", err_eft, 1e-15)?;
 
-    // 2. ExactAccumulator & NeumaierSum under catastrophic cancellation.
+    // 2. ExactAccumulator (incl. sticky batch, weighted u64, exact u128 RNE div) & NeumaierSum.
     let cancel = [
         2.0_f64.powi(60),
         1.25,
@@ -56,9 +70,31 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
         .finalize_checked()
         .ok_or("ExactAccumulator::finalize_checked returned None")?;
     let exact_try = acc.try_finalize().map_err(|e| e.to_string())?;
+
+    let mut acc_sticky = ExactAccumulator::new();
+    acc_sticky.add_slice_sticky(&cancel);
+    let sticky_fin = acc_sticky.try_finalize().map_err(|e| e.to_string())?;
+
+    let mut acc_w = ExactAccumulator::new();
+    acc_w
+        .try_add_weighted_u64(2.0_f64.powi(60), 7)
+        .map_err(|e| e.to_string())?;
+    acc_w.add_weighted_u64(-2.0_f64.powi(60), 7);
+    acc_w
+        .try_add_weighted_u64(1.0, (1_u64 << 53) + 1)
+        .map_err(|e| e.to_string())?;
+    // (2^53 + 1) / 2 = 2^52 + 0.5 -> exact midpoint tie-to-even rounds to 2^52.
+    let tie_expected = (1_u64 << 52) as f64;
+    let div_raw = acc_w.finalize_div_u128(2);
+    let div_try = acc_w.try_finalize_div_u128(2).map_err(|e| e.to_string())?;
+    let exact_w_bits_ok = sticky_fin.to_bits() == 2.0_f64.to_bits()
+        && div_raw.to_bits() == tie_expected.to_bits()
+        && div_try.to_bits() == tie_expected.to_bits();
+
     let err_acc = rel_scalar(exact_fin, 2.0)
         .max(rel_scalar(exact_chk, 2.0))
-        .max(rel_scalar(exact_try, 2.0));
+        .max(rel_scalar(exact_try, 2.0))
+        .max(if exact_w_bits_ok { 0.0 } else { f64::INFINITY });
 
     let moderate = [1.25_f64, 0.5, 0.125, 0.125];
     let mut ns = NeumaierSum::new();
@@ -114,9 +150,12 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
             64,
             || {
                 let (s, e) = two_sum(black_box(a), black_box(b));
+                let (qs, qe) = quick_two_sum(black_box(a), black_box(b));
                 let (p, pe) = two_prod(black_box(1.125), black_box(2.375));
+                let (pf, pfe) = two_prod_fma(black_box(1.125), black_box(2.375));
+                let (sq, sqe) = two_sqr(black_box(1.125));
                 let dd = dd_add_with_err(s, e, p, pe).map_err(|er| er.to_string())?;
-                black_box(dd);
+                black_box((qs, qe, pf, pfe, sq, sqe, dd));
                 Ok(())
             },
             || {
@@ -137,12 +176,19 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
                 a_acc.add(black_box(vs[0]));
                 a_acc.try_add(black_box(vs[1])).map_err(|e| e.to_string())?;
                 a_acc
-                    .add_slice(black_box(&vs[2..]))
+                    .add_slice(black_box(&vs[2..1024]))
                     .map_err(|e| e.to_string())?;
+                a_acc.add_slice_sticky(black_box(&vs[1024..]));
+                a_acc
+                    .try_add_weighted_u64(black_box(vs[0]), 3)
+                    .map_err(|e| e.to_string())?;
+                a_acc.add_weighted_u64(black_box(vs[1]), 5);
                 let r1 = a_acc.finalize();
                 let r2 = a_acc.finalize_checked().ok_or("none")?;
                 let r3 = a_acc.try_finalize().map_err(|e| e.to_string())?;
-                black_box((r1, r2, r3));
+                let r4 = a_acc.finalize_div_u128(11);
+                let r5 = a_acc.try_finalize_div_u128(11).map_err(|e| e.to_string())?;
+                black_box((r1, r2, r3, r4, r5));
                 Ok(())
             },
             || {

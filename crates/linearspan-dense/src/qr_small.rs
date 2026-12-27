@@ -24,8 +24,8 @@ pub(crate) use scaling::ordinary_design;
 
 use linearspan_blas::{apply_block_householder_left_in_place, build_block_householder_t};
 use linearspan_core::{
-    Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Result, Workspace, auto_gemm_par,
-    validate_finite_mat_named, validate_finite_slice_named, validate_non_empty_mat,
+    Col, ColMut, ColRef, Error, Mat, MatMut, MatRef, Result, Workspace, WorkspaceFrame,
+    auto_gemm_par, validate_finite_mat_named, validate_finite_slice_named, validate_non_empty_mat,
 };
 
 pub use crate::qr::weighted::{WeightedMgsBasis, weighted_mgs_project};
@@ -100,6 +100,15 @@ struct Column {
     /// Input column norm represented as scale * 2^exp.
     scale: f64,
     exp: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SolveLsLayout {
+    ordinary: bool,
+    a_elems: usize,
+    panel_len: usize,
+    extra: usize,
+    bytes: usize,
 }
 
 impl SmallQr {
@@ -311,6 +320,40 @@ impl SmallQr {
         )
     }
 
+    /// Returns the exact 64-byte aligned [`Workspace`] capacity in bytes required by
+    /// [`Self::solve_ls_into_with_frame`] (and [`Self::solve_ls_into`]) for an $m \times p$
+    /// design matrix across both ordinary and extreme-scale (`1e-308..1e308`) inputs.
+    ///
+    /// Returns `Ok(0)` when `m == 0 || p == 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if the required byte budget overflows addressable
+    /// [`Workspace`] limits.
+    pub fn solve_ls_workspace_bytes(m: usize, p: usize) -> Result<usize> {
+        if m == 0 || p == 0 {
+            return Ok(0);
+        }
+        let panel_len =
+            m.checked_mul(p)
+                .and_then(|mp| mp.checked_add(m))
+                .ok_or(Error::AllocationFailed {
+                    bytes: usize::MAX,
+                    align: 64,
+                })?;
+        let wide_len = wide::scratch_len(p)?;
+        Workspace::bytes_for::<f64>(panel_len)?
+            .checked_add(Workspace::bytes_for::<f64>(p)?)
+            .and_then(|s| s.checked_add(Workspace::bytes_for::<u32>(p).ok()?))
+            .and_then(|s| s.checked_add(Workspace::bytes_for::<u32>(1).ok()?))
+            .and_then(|s| s.checked_add(Workspace::bytes_for::<f64>(wide_len).ok()?))
+            .filter(|&s| s <= isize::MAX as usize)
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })
+    }
+
     /// Factor `a` ($m \times p$, $m \ge p$) and solve $\min_\beta \|A \beta - b\|_2$ into `out`
     /// inside a reusable [`Workspace`] with strictly `0` heap allocations after warm-up.
     ///
@@ -331,6 +374,49 @@ impl SmallQr {
         Self::solve_ls_mat_into(a, b.as_mat(), tol, out.as_mat_mut(), ws)
     }
 
+    /// Factor `a` ($m \times p$, $m \ge p$) and solve $\min_\beta \|A \beta - b\|_2$ into `out`
+    /// using a pre-sized [`WorkspaceFrame`] with strictly `0` heap allocations.
+    ///
+    /// Unlike [`Self::solve_ls_into`], accepting a [`WorkspaceFrame`] allows callers to borrow
+    /// `a`, `b`, and `out` from the same [`Workspace::scope`] while passing a disjoint remainder
+    /// frame (`frame.reborrow()`). Pre-size `frame` to at least
+    /// [`Self::solve_ls_workspace_bytes`]`(a.nrows(), a.ncols())` bytes.
+    ///
+    /// Enforces strict column-equilibrated full rank: rejects
+    /// `|R[j, j]| <= tol * max_diag * sqrt(m)` with [`Error::SingularMatrix`]. All scratch
+    /// capacity checks precede any mutation of `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`], [`Error::DimensionMismatch`], [`Error::NonFiniteInput`],
+    /// [`Error::SingularMatrix`], [`Error::AllocationFailed`] (if `frame` has insufficient
+    /// capacity), or [`Error::NumericalInstability`].
+    pub fn solve_ls_into_with_frame(
+        a: MatRef<'_, f64>,
+        b: ColRef<'_, f64>,
+        tol: f64,
+        mut out: ColMut<'_, f64>,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        let Some(layout) = Self::prepare_solve_ls_mat(
+            "SmallQr::solve_ls_into_with_frame",
+            a,
+            b.as_mat(),
+            tol,
+            out.as_mat(),
+        )?
+        else {
+            return Ok(());
+        };
+        if frame.remaining_bytes() < layout.bytes {
+            return Err(Error::AllocationFailed {
+                bytes: layout.bytes,
+                align: 64,
+            });
+        }
+        Self::solve_ls_mat_core(a, b.as_mat(), tol, out.as_mat_mut(), layout, frame)
+    }
+
     /// Factor `a` ($m \times p$, $m \ge p$) and solve $\min_X \|A X - B\|_F$ into `out` inside a
     /// reusable [`Workspace`] with strictly `0` heap allocations after warm-up.
     ///
@@ -342,9 +428,25 @@ impl SmallQr {
         a: MatRef<'_, f64>,
         b: MatRef<'_, f64>,
         tol: f64,
-        mut out: MatMut<'_, f64>,
+        out: MatMut<'_, f64>,
         ws: &mut Workspace,
     ) -> Result<()> {
+        let Some(layout) =
+            Self::prepare_solve_ls_mat("SmallQr::solve_ls_mat_into", a, b, tol, out.as_ref())?
+        else {
+            return Ok(());
+        };
+        let frame = ws.try_scope(layout.bytes)?;
+        Self::solve_ls_mat_core(a, b, tol, out, layout, frame)
+    }
+
+    fn prepare_solve_ls_mat(
+        context: &str,
+        a: MatRef<'_, f64>,
+        b: MatRef<'_, f64>,
+        tol: f64,
+        out: MatRef<'_, f64>,
+    ) -> Result<Option<SolveLsLayout>> {
         validate_non_empty_mat(a)?;
         validate_tolerance("tol", tol)?;
         let m = a.nrows();
@@ -352,21 +454,21 @@ impl SmallQr {
         let nrhs = b.ncols();
         if b.nrows() != m {
             return Err(Error::DimensionMismatch {
-                context: "SmallQr::solve_ls_mat_into rhs rows".to_owned(),
+                context: format!("{context} rhs rows"),
                 expected: m,
                 actual: b.nrows(),
             });
         }
         if out.nrows() != p {
             return Err(Error::DimensionMismatch {
-                context: "SmallQr::solve_ls_mat_into out rows".to_owned(),
+                context: format!("{context} out rows"),
                 expected: p,
                 actual: out.nrows(),
             });
         }
         if out.ncols() != nrhs {
             return Err(Error::DimensionMismatch {
-                context: "SmallQr::solve_ls_mat_into out cols".to_owned(),
+                context: format!("{context} out cols"),
                 expected: nrhs,
                 actual: out.ncols(),
             });
@@ -381,7 +483,7 @@ impl SmallQr {
             });
         }
         if nrhs == 0 {
-            return Ok(());
+            return Ok(None);
         }
 
         let a_elems = m.checked_mul(p).ok_or(Error::AllocationFailed {
@@ -404,25 +506,45 @@ impl SmallQr {
             .and_then(|s| s.checked_add(Workspace::bytes_for::<f64>(extra).ok()?))
             .and_then(|s| s.checked_add(Workspace::bytes_for::<u32>(p).ok()?))
             .and_then(|s| s.checked_add(Workspace::bytes_for::<u32>(nrhs).ok()?))
+            .filter(|&s| s <= isize::MAX as usize)
             .ok_or(Error::AllocationFailed {
                 bytes: usize::MAX,
                 align: 64,
             })?;
 
-        let frame = ws.try_scope(bytes)?;
-        let (panel, frame) = frame.try_alloc::<f64>(panel_len)?;
-        let (work_a, work_b) = panel.split_at_mut(a_elems);
+        Ok(Some(SolveLsLayout {
+            ordinary,
+            a_elems,
+            panel_len,
+            extra,
+            bytes,
+        }))
+    }
+
+    fn solve_ls_mat_core(
+        a: MatRef<'_, f64>,
+        b: MatRef<'_, f64>,
+        tol: f64,
+        mut out: MatMut<'_, f64>,
+        layout: SolveLsLayout,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        let m = a.nrows();
+        let p = a.ncols();
+        let nrhs = b.ncols();
+        let (panel, frame) = frame.try_alloc::<f64>(layout.panel_len)?;
+        let (work_a, work_b) = panel.split_at_mut(layout.a_elems);
         let (scales, frame) = frame.try_alloc::<f64>(p)?;
         let (col_exps_u32, frame) = frame.try_alloc::<u32>(p)?;
         let (rhs_shifts_u32, frame) = frame.try_alloc::<u32>(nrhs)?;
 
-        if scaling::equilibrate(a, ordinary, work_a, |j, scale, exp| {
+        if scaling::equilibrate(a, layout.ordinary, work_a, |j, scale, exp| {
             scales[j] = scale;
             col_exps_u32[j] = exp as u32;
         })? {
             panel::factor(m, p, work_a, None)?;
             Self::check_rank_diag(work_a, m, p, tol)?;
-            let scratch = frame.try_alloc::<f64>(extra)?.0;
+            let scratch = frame.try_alloc::<f64>(layout.extra)?.0;
             return wide::Projection {
                 a,
                 qr: MatRef::from_col_major_slice(work_a, m, p)?,
@@ -451,7 +573,7 @@ impl SmallQr {
         }
 
         panel::factor(m, p, panel, None)?;
-        let (work_a, work_b) = panel.split_at_mut(a_elems);
+        let (work_a, work_b) = panel.split_at_mut(layout.a_elems);
         Self::check_rank_diag(work_a, m, p, tol)?;
         for (j, rhs) in work_b.chunks_exact_mut(m).enumerate() {
             let sol = &mut rhs[..p];
@@ -1082,5 +1204,124 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_max.as_slice(), &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn small_qr_solve_ls_with_frame_sizing_extreme_and_non_destructive() {
+        use linearspan_core::{ColMut, ColRef, MatRef};
+
+        assert_eq!(SmallQr::solve_ls_workspace_bytes(0, 5).unwrap(), 0);
+        assert_eq!(SmallQr::solve_ls_workspace_bytes(5, 0).unwrap(), 0);
+        assert!(matches!(
+            SmallQr::solve_ls_workspace_bytes(usize::MAX, 2),
+            Err(Error::AllocationFailed { align: 64, .. })
+        ));
+
+        // Ordinary design with caller-borrowed A, b, out inside a single Workspace::scope().
+        let (m, p) = (25, 5);
+        let solve_bytes = SmallQr::solve_ls_workspace_bytes(m, p).unwrap();
+        let total_bytes = Workspace::bytes_for::<f64>(m * p).unwrap()
+            + Workspace::bytes_for::<f64>(m).unwrap()
+            + Workspace::bytes_for::<f64>(p).unwrap()
+            + solve_bytes;
+        let mut ws = Workspace::with_capacity_bytes(total_bytes).unwrap();
+        let mut ref_ws = Workspace::new();
+
+        let frame = ws.scope();
+        let (a_buf, frame) = frame.try_alloc::<f64>(m * p).unwrap();
+        let (b_buf, frame) = frame.try_alloc::<f64>(m).unwrap();
+        let (out_buf, mut rem) = frame.try_alloc::<f64>(p).unwrap();
+        for j in 0..p {
+            for i in 0..m {
+                let t = (i as f64 + 1.0) / (m as f64);
+                a_buf[j * m + i] = if j == 0 {
+                    1.0
+                } else {
+                    t.powi(j as i32) + 0.1 * ((i * (j + 2)) as f64).sin()
+                };
+            }
+        }
+        for (i, slot) in b_buf.iter_mut().enumerate() {
+            *slot = 1.0 + 0.25 * (i as f64) + ((i as f64) * 0.3).cos();
+        }
+        let a_ref = MatRef::from_col_major_slice(a_buf, m, p).unwrap();
+        let b_ref = ColRef::from_slice(b_buf);
+        let mut ref_out = Col::<f64>::zeros(p);
+        SmallQr::solve_ls_into(
+            a_ref,
+            b_ref,
+            SmallQr::DEFAULT_RANK_TOL,
+            ref_out.as_mut(),
+            &mut ref_ws,
+        )
+        .unwrap();
+
+        SmallQr::solve_ls_into_with_frame(
+            a_ref,
+            b_ref,
+            SmallQr::DEFAULT_RANK_TOL,
+            ColMut::from_slice_mut(out_buf),
+            rem.reborrow(),
+        )
+        .unwrap();
+        for j in 0..p {
+            assert_eq!(out_buf[j].to_bits(), ref_out[j].to_bits());
+        }
+
+        // Non-destructive failure when frame is strictly smaller than needed.
+        let mut out_guard = Col::from_slice(&[7.0; 5]);
+        let mut tiny_ws = Workspace::with_capacity_bytes(64).unwrap();
+        assert!(matches!(
+            SmallQr::solve_ls_into_with_frame(
+                a_ref,
+                b_ref,
+                SmallQr::DEFAULT_RANK_TOL,
+                out_guard.as_mut(),
+                tiny_ws.scope(),
+            ),
+            Err(Error::AllocationFailed { align: 64, .. })
+        ));
+        assert_eq!(out_guard.as_slice(), &[7.0; 5]);
+
+        // Extreme-scale diag(1e300, 1e-300) and p=4 wide-scale subnormal design in exact frame.
+        let tiny = f64::from_bits(1);
+        let a_ext = Mat::from_row_major_slice(&[1e300, 0.0, 0.0, 1e-300], 2, 2).unwrap();
+        let b_ext = Col::from_slice(&[1e300, 1e-300]);
+        let mut out_ext = Col::zeros(2);
+        let mut ws_ext =
+            Workspace::with_capacity_bytes(SmallQr::solve_ls_workspace_bytes(2, 2).unwrap())
+                .unwrap();
+        SmallQr::solve_ls_into_with_frame(
+            a_ext.as_ref(),
+            b_ext.as_ref(),
+            1e-12,
+            out_ext.as_mut(),
+            ws_ext.scope(),
+        )
+        .unwrap();
+        assert_eq!(out_ext.as_slice(), &[1.0, 1.0]);
+
+        // p = 4 exercises wide::scratch_len(4) > 0 with subnormal + huge entries.
+        let h = crate::pow2_f64(900);
+        let a_wide = Mat::from_fn(4, 4, |i, j| match (i, j) {
+            (0, 0) => h,
+            (1, 0 | 1) => tiny,
+            (2, 2) => 1.0,
+            (3, 3) => 2.0,
+            _ => 0.0,
+        });
+        let b_wide = Col::from_slice(&[h, 2.0 * tiny, 3.0, 4.0]);
+        let mut out_wide = Col::zeros(4);
+        let wide_bytes = SmallQr::solve_ls_workspace_bytes(4, 4).unwrap();
+        let mut ws_wide = Workspace::with_capacity_bytes(wide_bytes).unwrap();
+        SmallQr::solve_ls_into_with_frame(
+            a_wide.as_ref(),
+            b_wide.as_ref(),
+            0.0,
+            out_wide.as_mut(),
+            ws_wide.scope(),
+        )
+        .unwrap();
+        assert_eq!(out_wide.as_slice(), &[1.0, 1.0, 3.0, 2.0]);
     }
 }

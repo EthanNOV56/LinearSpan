@@ -20,8 +20,8 @@
 )]
 
 use core::arch::aarch64::{
-    float64x2_t, vdupq_n_f64, vfmaq_f64, vfmaq_laneq_f64, vgetq_lane_f64, vld1q_f64, vmulq_f64,
-    vst1q_f64, vtrn1q_f64, vtrn2q_f64,
+    float64x2_t, uint64x2_t, vdupq_n_f64, vdupq_n_u64, vfmaq_f64, vfmaq_laneq_f64, vgetq_lane_f64,
+    vld1q_f64, vld1q_u64, vmulq_f64, vst1q_f64, vst1q_u64, vtrn1q_f64, vtrn2q_f64,
 };
 
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
@@ -1217,7 +1217,7 @@ pub(crate) fn syrk_neon(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     syrk_neon_impl(beta, c, alpha, a, true, par, ws)
 }
@@ -1340,6 +1340,187 @@ pub(crate) fn gram_xtwx_neon(
             );
         }
     })
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn loadu_f64x2_bits(s: &[f64; 2]) -> uint64x2_t {
+    // SAFETY: `s` is a live `[f64; 2]` (16B provenance); unaligned integer load; `neon` active.
+    unsafe { vld1q_u64(s.as_ptr().cast::<u64>()) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn storeu_f64x2_bits(d: &mut [f64; 2], v: uint64x2_t) {
+    // SAFETY: `d` is an exclusive `[f64; 2]` (16B provenance); unaligned integer store; `neon` active.
+    unsafe { vst1q_u64(d.as_mut_ptr().cast::<u64>(), v) }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn copy_row_bits_neon<const B: usize>(src: &[f64], dst: &mut [f64], b_len: usize) {
+    let mut off = 0_usize;
+    if B >= 8 && (b_len & 8) != 0 {
+        for (s, d) in src[off..off + 8]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(dst[off..off + 8].as_chunks_mut::<2>().0)
+        {
+            storeu_f64x2_bits(d, loadu_f64x2_bits(s));
+        }
+        off += 8;
+    }
+    if B >= 4 && (b_len & 4) != 0 {
+        for (s, d) in src[off..off + 4]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(dst[off..off + 4].as_chunks_mut::<2>().0)
+        {
+            storeu_f64x2_bits(d, loadu_f64x2_bits(s));
+        }
+        off += 4;
+    }
+    if (b_len & 2) != 0 {
+        storeu_f64x2_bits(
+            &mut dst[off..off + 2].as_chunks_mut::<2>().0[0],
+            loadu_f64x2_bits(&src[off..off + 2].as_chunks::<2>().0[0]),
+        );
+        off += 2;
+    }
+    if (b_len & 1) != 0 {
+        dst[off..off + 1].copy_from_slice(&src[off..off + 1]);
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn pack_stb_neon_impl<const B: usize>(
+    src: &[f64],
+    nrows: usize,
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+    pad_bits: u64,
+    dst_tile: &mut [f64],
+) {
+    let (dst_rows, _) = dst_tile[..nrows * B].as_chunks_mut::<B>();
+    if b_len == B {
+        let (quads, rem) = dst_rows.as_chunks_mut::<4>();
+        for (g, q) in quads.iter_mut().enumerate() {
+            let base = g * 4 * row_stride + c0;
+            for (k, d_row) in q.iter_mut().enumerate() {
+                for (s, d) in src[base + k * row_stride..base + k * row_stride + B]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(d_row.as_chunks_mut::<2>().0)
+                {
+                    storeu_f64x2_bits(d, loadu_f64x2_bits(s));
+                }
+            }
+        }
+        let r0 = quads.len() * 4;
+        for (k, d_row) in rem.iter_mut().enumerate() {
+            let base = (r0 + k) * row_stride + c0;
+            for (s, d) in src[base..base + B]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(d_row.as_chunks_mut::<2>().0)
+            {
+                storeu_f64x2_bits(d, loadu_f64x2_bits(s));
+            }
+        }
+        return;
+    }
+    let pv = vdupq_n_u64(pad_bits);
+    for (r, d_row) in dst_rows.iter_mut().enumerate() {
+        for d in d_row.as_chunks_mut::<2>().0 {
+            storeu_f64x2_bits(d, pv);
+        }
+        let base = r * row_stride + c0;
+        copy_row_bits_neon::<B>(&src[base..base + b_len], &mut d_row[..b_len], b_len);
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn unpack_stb_neon_impl<const B: usize>(
+    src_tile: &[f64],
+    nrows: usize,
+    dst: &mut [f64],
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+) {
+    let (src_rows, _) = src_tile[..nrows * B].as_chunks::<B>();
+    if b_len == B {
+        let (quads, rem) = src_rows.as_chunks::<4>();
+        for (g, q) in quads.iter().enumerate() {
+            let base = g * 4 * row_stride + c0;
+            for (k, s_row) in q.iter().enumerate() {
+                for (s, d) in s_row.as_chunks::<2>().0.iter().zip(
+                    dst[base + k * row_stride..base + k * row_stride + B]
+                        .as_chunks_mut::<2>()
+                        .0,
+                ) {
+                    storeu_f64x2_bits(d, loadu_f64x2_bits(s));
+                }
+            }
+        }
+        let r0 = quads.len() * 4;
+        for (k, s_row) in rem.iter().enumerate() {
+            let base = (r0 + k) * row_stride + c0;
+            for (s, d) in s_row
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(dst[base..base + B].as_chunks_mut::<2>().0)
+            {
+                storeu_f64x2_bits(d, loadu_f64x2_bits(s));
+            }
+        }
+        return;
+    }
+    for (r, s_row) in src_rows.iter().enumerate() {
+        let base = r * row_stride + c0;
+        copy_row_bits_neon::<B>(&s_row[..b_len], &mut dst[base..base + b_len], b_len);
+    }
+}
+
+#[inline]
+pub(crate) fn try_pack_row_major_to_stb_neon<const B: usize>(
+    src: &[f64],
+    nrows: usize,
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+    pad_bits: u64,
+    dst_tile: &mut [f64],
+) -> bool {
+    if !has_neon() {
+        return false;
+    }
+    // SAFETY: `has_neon()` verified NEON; caller validated `B in {4, 8, 16}` and slice spans.
+    unsafe { pack_stb_neon_impl::<B>(src, nrows, row_stride, c0, b_len, pad_bits, dst_tile) };
+    true
+}
+
+#[inline]
+pub(crate) fn try_unpack_stb_to_row_major_neon<const B: usize>(
+    src_tile: &[f64],
+    nrows: usize,
+    dst: &mut [f64],
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+) -> bool {
+    if !has_neon() {
+        return false;
+    }
+    // SAFETY: `has_neon()` verified NEON; caller validated `B in {4, 8, 16}` and slice spans.
+    unsafe { unpack_stb_neon_impl::<B>(src_tile, nrows, dst, row_stride, c0, b_len) };
+    true
 }
 
 #[cfg(test)]

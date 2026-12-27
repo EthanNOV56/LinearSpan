@@ -1,24 +1,108 @@
-//! Precomputation (`WeightedOrthogonalProjector::build`): single-pass weight centering, 4-column
-//! `[f64; 4]` SIMD `two_sum` Step-A block projection, two-pass weighted MGS via `gemv_panel_into`,
-//! fused `(Q, Q_W)` normalization, and extreme-scale `1e-308..1e308` fallback.
+//! Precomputation (`build`, `build_full_rank`, `build_into`, `build_full_rank_into`): single-pass
+//! weight centering, direct 4-column `[f64; 4]` SIMD `two_sum` Step-A block projection (both
+//! column-major and row-major with zero `raw_slab` copy), hoisted small-$k$ (`k <= 8`) single-
+//! `with_fma` two-pass weighted MGS, slice-based fused `(Q, Q_W)` normalization, and extreme-scale
+//! `1e-308..1e308` fallback.
 
 #![forbid(unsafe_code)]
 
 use linearspan_blas::{blas1::with_fma, blas2::gemv_panel_into, hadamard_mul_into};
 use linearspan_core::{
-    Error, Mat, MatRef, Result, Workspace, exact::scaled_triple_sum, validate_finite_mat_named,
-    validate_finite_slice_named,
+    Error, Mat, MatRef, Result, WorkspaceFrame, exact::scaled_triple_sum,
+    validate_finite_mat_named, validate_finite_slice_named,
 };
 
 use crate::qr_small::validate_tolerance;
 use crate::{centered_spectrum_shift, ilog2_floor_pos, scale_by_pow2_exp};
 
 use super::{
-    DEFAULT_REL_SQ_TOL, IndicatorBackend, IndicatorSubspace, NOISE_SQ_FLOOR, ScaledSq,
-    WeightedOrthogonalProjector, all_in_safe_range_mat, all_in_safe_range_slice, check_mat_bytes,
-    dim_mismatch, in_safe_range, in_safe_weight_range, scaled_sq_from_hint_or_exact,
-    sub_scaled_prod, weighted_norm_sq,
+    DEFAULT_REL_SQ_TOL, IndicatorBackend, IndicatorRef, IndicatorSubspace, NOISE_SQ_FLOOR,
+    ProjectorRef, SMALL_MGS_MAX_RANK, ScaledSq, WeightedOrthogonalProjector,
+    WeightedOrthogonalProjectorView, all_in_safe_range_mat, all_in_safe_range_slice,
+    check_mat_bytes, dim_mismatch, in_safe_range, in_safe_weight_range, mgs_pass_const,
+    scaled_sq_from_hint_or_exact, single_project_workspace_bytes_for, sub_scaled_prod,
+    weighted_norm_sq, weighted_sq_fast,
 };
+
+#[derive(Clone, Copy)]
+struct ValidatedWeights {
+    w_shift: i32,
+    ordinary: bool,
+    copy_verbatim: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SmallMgsStatus {
+    Done,
+    DoneOutOfRange,
+    NeedPass2Exact,
+    NeedBothExact,
+}
+
+#[inline(always)]
+fn mgs2_two_passes<const L: usize>(
+    qw_buf: &[f64],
+    q_buf: &[f64],
+    dim: usize,
+    v: &mut [f64],
+) -> SmallMgsStatus {
+    let (_, c1_ok, v1_ok) = mgs_pass_const::<L, true>(qw_buf, q_buf, dim, v);
+    if !c1_ok {
+        return SmallMgsStatus::NeedBothExact;
+    }
+    if !v1_ok {
+        return SmallMgsStatus::NeedPass2Exact;
+    }
+    let (_, c2_ok, v2_ok) = mgs_pass_const::<L, true>(qw_buf, q_buf, dim, v);
+    if !c2_ok {
+        return SmallMgsStatus::NeedPass2Exact;
+    }
+    if !v2_ok {
+        return SmallMgsStatus::DoneOutOfRange;
+    }
+    SmallMgsStatus::Done
+}
+
+/// Hoisted single-`with_fma` small-rank ($1 \le r \le 8$) two-pass MGS + Step-A indicator polish
+/// returning `(status, q_hint)`.
+#[inline(never)]
+fn mgs2_small_and_polish(
+    q_buf: &[f64],
+    qw_buf: &[f64],
+    dim: usize,
+    kept_rank: usize,
+    ind_ref: IndicatorRef<'_>,
+    w_hat: Option<&[f64]>,
+    v: &mut [f64],
+) -> (SmallMgsStatus, f64) {
+    with_fma(
+        #[inline(always)]
+        || {
+            let status = match kept_rank {
+                1 => mgs2_two_passes::<1>(qw_buf, q_buf, dim, v),
+                2 => mgs2_two_passes::<2>(qw_buf, q_buf, dim, v),
+                3 => mgs2_two_passes::<3>(qw_buf, q_buf, dim, v),
+                4 => mgs2_two_passes::<4>(qw_buf, q_buf, dim, v),
+                5 => mgs2_two_passes::<5>(qw_buf, q_buf, dim, v),
+                6 => mgs2_two_passes::<6>(qw_buf, q_buf, dim, v),
+                7 => mgs2_two_passes::<7>(qw_buf, q_buf, dim, v),
+                8 => mgs2_two_passes::<8>(qw_buf, q_buf, dim, v),
+                _ => SmallMgsStatus::NeedBothExact,
+            };
+            if matches!(status, SmallMgsStatus::Done) {
+                let q_hint = ind_ref.apply_slice_fast_with_norm_inner(w_hat, v);
+                (SmallMgsStatus::Done, q_hint)
+            } else {
+                (status, 0.0)
+            }
+        },
+    )
+}
+
+#[cold]
+fn singular_col_err(detail: String) -> Error {
+    Error::SingularMatrix { detail }
+}
 
 impl WeightedOrthogonalProjector {
     /// Build a reusable weighted orthogonal complement projector for ambient dimension `dim` ($m$),
@@ -47,10 +131,89 @@ impl WeightedOrthogonalProjector {
         basis_cols: MatRef<'_, f64>,
         tol: Option<f64>,
     ) -> Result<Self> {
-        check_mat_bytes("WeightedOrthogonalProjector::build basis_cols", basis_cols)?;
+        Self::build_owned(dim, indicator, weights, basis_cols, tol, false)
+    }
+
+    /// Build a reusable weighted orthogonal complement projector requiring full column rank of
+    /// `(I - P_{\mathcal{E}}^W) X` across all `basis_cols.ncols()` columns.
+    ///
+    /// Shares identical input validation precedence with [`Self::build`], but fails closed
+    /// immediately with [`Error::SingularMatrix`] on the earliest column $j$ that is zero-variance,
+    /// collinear with $\mathcal{E}$, collinear with $\mathcal{E} + \operatorname{span}(X_{:, 0..j})$,
+    /// or exceeds the available complement dimension $m - B_{\text{active}}$.
+    ///
+    /// On `Ok(proj)`, `proj.basis_rank() == basis_cols.ncols()` is guaranteed.
+    ///
+    /// # Errors
+    ///
+    /// Returns all validation/allocation errors of [`Self::build`], plus
+    /// [`Error::SingularMatrix`] if any basis column fails the full-rank criterion.
+    pub fn build_full_rank(
+        dim: usize,
+        indicator: IndicatorSubspace<'_>,
+        weights: Option<&[f64]>,
+        basis_cols: MatRef<'_, f64>,
+        tol: Option<f64>,
+    ) -> Result<Self> {
+        Self::build_owned(dim, indicator, weights, basis_cols, tol, true)
+    }
+
+    /// Build a zero-allocation borrowed [`WeightedOrthogonalProjectorView`] directly inside a
+    /// pre-sized [`WorkspaceFrame`], returning `(view, remainder_frame)` with all transient build
+    /// scratch reclaimed.
+    ///
+    /// Pre-size `frame` to at least [`Self::build_workspace_bytes`]`(dim, num_blocks, basis_cols.ncols())`
+    /// bytes (plus any downstream [`Self::project_workspace_bytes`] or
+    /// [`Self::mat_project_workspace_bytes`] budget for subsequent projections using
+    /// `remainder_frame.reborrow()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns all validation/numerical errors of [`Self::build`], or
+    /// [`Error::AllocationFailed`] if `frame` lacks sufficient capacity.
+    pub fn build_into<'a>(
+        dim: usize,
+        indicator: IndicatorSubspace<'_>,
+        weights: Option<&[f64]>,
+        basis_cols: MatRef<'_, f64>,
+        tol: Option<f64>,
+        frame: WorkspaceFrame<'a>,
+    ) -> Result<(WeightedOrthogonalProjectorView<'a>, WorkspaceFrame<'a>)> {
+        Self::build_view(dim, indicator, weights, basis_cols, tol, false, frame)
+    }
+
+    /// Build a zero-allocation borrowed [`WeightedOrthogonalProjectorView`] inside `frame`,
+    /// failing closed immediately with [`Error::SingularMatrix`] if any column of
+    /// `(I - P_{\mathcal{E}}^W) X` is zero-variance or collinear (combining the semantics of
+    /// [`Self::build_full_rank`] and [`Self::build_into`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns all validation/numerical errors of [`Self::build_full_rank`], or
+    /// [`Error::AllocationFailed`] if `frame` lacks sufficient capacity.
+    pub fn build_full_rank_into<'a>(
+        dim: usize,
+        indicator: IndicatorSubspace<'_>,
+        weights: Option<&[f64]>,
+        basis_cols: MatRef<'_, f64>,
+        tol: Option<f64>,
+        frame: WorkspaceFrame<'a>,
+    ) -> Result<(WeightedOrthogonalProjectorView<'a>, WorkspaceFrame<'a>)> {
+        Self::build_view(dim, indicator, weights, basis_cols, tol, true, frame)
+    }
+
+    fn validate_inputs(
+        context: &str,
+        dim: usize,
+        indicator: IndicatorSubspace<'_>,
+        weights: Option<&[f64]>,
+        basis_cols: MatRef<'_, f64>,
+        tol: Option<f64>,
+    ) -> Result<(Option<ValidatedWeights>, bool, f64)> {
+        check_mat_bytes(context, basis_cols)?;
         if basis_cols.nrows() != dim {
             return Err(dim_mismatch(
-                "WeightedOrthogonalProjector::build basis_cols.nrows",
+                &format!("{context} basis_cols.nrows"),
                 dim,
                 basis_cols.nrows(),
             ));
@@ -62,7 +225,7 @@ impl WeightedOrthogonalProjector {
         {
             if block_ids.len() != dim {
                 return Err(dim_mismatch(
-                    "WeightedOrthogonalProjector::build block_ids length",
+                    &format!("{context} block_ids length"),
                     dim,
                     block_ids.len(),
                 ));
@@ -71,14 +234,14 @@ impl WeightedOrthogonalProjector {
                 if bid >= num_blocks {
                     return Err(Error::InvalidInput {
                         detail: format!(
-                            "WeightedOrthogonalProjector::build block_ids[{i}] = {bid} out of range for num_blocks = {num_blocks}"
+                            "{context} block_ids[{i}] = {bid} out of range for num_blocks = {num_blocks}"
                         ),
                     });
                 }
             }
         }
 
-        let (w_hat, ordinary_weights) = Self::prepare_weights(dim, weights)?;
+        let w_meta = Self::validate_weights(context, dim, weights)?;
 
         // Fused range + finiteness scan: every entry inside `in_safe_range` is finite and lies in
         // `[2^-150, 2^150) U {0}`; only out-of-window matrices need `validate_finite_mat_named`.
@@ -95,58 +258,28 @@ impl WeightedOrthogonalProjector {
             None => DEFAULT_REL_SQ_TOL,
         };
 
-        if dim == 0 {
-            return Self::empty_basis(0, 0, IndicatorBackend::Empty, None, true);
-        }
-
-        let (ind_backend, indicator_rank) =
-            IndicatorBackend::build(dim, indicator, w_hat.as_deref(), ordinary_weights)?;
-
-        let k = basis_cols.ncols();
-        let max_basis_rank = (dim - indicator_rank).min(k);
-        if max_basis_rank == 0 || tau >= 1.0 {
-            return Self::empty_basis(dim, indicator_rank, ind_backend, w_hat, ordinary_weights);
-        }
-
-        if ordinary_weights && basis_safe {
-            return Self::build_ordinary_fast(
-                dim,
-                indicator_rank,
-                max_basis_rank,
-                ind_backend,
-                w_hat,
-                basis_cols,
-                tau,
-            );
-        }
-
-        Self::build_general(
-            dim,
-            indicator_rank,
-            max_basis_rank,
-            ind_backend,
-            w_hat,
-            ordinary_weights,
-            basis_cols,
-            tau,
-        )
+        Ok((w_meta, basis_safe, tau))
     }
 
     /// Validate `weights` (preserving `NonFiniteInput` precedence ahead of `InvalidInput` on
-    /// `<= 0.0`) and losslessly center binary exponents by a global power of two.
-    fn prepare_weights(dim: usize, weights: Option<&[f64]>) -> Result<(Option<Vec<f64>>, bool)> {
+    /// `<= 0.0`) and compute the lossless power-of-two shift before any heap/workspace allocation.
+    fn validate_weights(
+        context: &str,
+        dim: usize,
+        weights: Option<&[f64]>,
+    ) -> Result<Option<ValidatedWeights>> {
         let Some(w) = weights else {
-            return Ok((None, true));
+            return Ok(None);
         };
         if w.len() != dim {
             return Err(dim_mismatch(
-                "WeightedOrthogonalProjector::build weights length",
+                &format!("{context} weights length"),
                 dim,
                 w.len(),
             ));
         }
         if dim == 0 {
-            return Ok((None, true));
+            return Ok(None);
         }
 
         // Single-pass scan for finite strictly positive normal weights (`0.0 < wi < +inf` and
@@ -174,18 +307,12 @@ impl WeightedOrthogonalProjector {
             let min_e = (min_exp_bits as i32) - 1023;
             let max_e = (max_exp_bits as i32) - 1023;
             let w_shift = centered_spectrum_shift(min_e, max_e);
-            if w_shift == 0 {
-                let ord = min_e >= -120 && max_e < 120;
-                return Ok((Some(w.to_vec()), ord));
-            }
-            let mut scaled_w = Vec::with_capacity(dim);
-            let mut ord = true;
-            for &wi in w {
-                let sw = scale_by_pow2_exp(wi, w_shift);
-                ord &= in_safe_weight_range(sw);
-                scaled_w.push(sw);
-            }
-            return Ok((Some(scaled_w), ord));
+            let ord = min_e.saturating_add(w_shift) >= -120 && max_e.saturating_add(w_shift) < 120;
+            return Ok(Some(ValidatedWeights {
+                w_shift,
+                ordinary: ord,
+                copy_verbatim: w_shift == 0,
+            }));
         }
 
         validate_finite_slice_named("weights", w)?;
@@ -194,7 +321,7 @@ impl WeightedOrthogonalProjector {
             if wi <= 0.0 {
                 return Err(Error::InvalidInput {
                     detail: format!(
-                        "WeightedOrthogonalProjector::build requires strictly positive weights, got {wi} at index {i}"
+                        "{context} requires strictly positive weights, got {wi} at index {i}"
                     ),
                 });
             }
@@ -202,149 +329,546 @@ impl WeightedOrthogonalProjector {
             (min_e, max_e) = (min_e.min(e), max_e.max(e));
         }
         let w_shift = centered_spectrum_shift(min_e, max_e);
-        let mut scaled_w = Vec::with_capacity(dim);
-        let mut ord = true;
-        for &wi in w {
-            let sw = scale_by_pow2_exp(wi, w_shift);
-            ord &= in_safe_weight_range(sw);
-            scaled_w.push(sw);
-        }
-        Ok((Some(scaled_w), ord))
+        Ok(Some(ValidatedWeights {
+            w_shift,
+            ordinary: false,
+            copy_verbatim: false,
+        }))
     }
 
-    /// Fast ordinary builder (`ordinary_weights && all_in_safe_range_mat(basis_cols)`):
-    /// processes Step-A block-indicator projection 4 basis columns at a time (sharing `w_hat` and
-    /// `compact_id` loads once per 4 columns and computing `orig_sq` + `tilde_sq` in registers),
-    /// then runs two-pass MGS + block polish + single-pass fused `(Q, Q_W)` normalization.
-    fn build_ordinary_fast(
-        dim: usize,
-        indicator_rank: usize,
-        max_basis_rank: usize,
-        ind_backend: IndicatorBackend,
-        w_hat: Option<Vec<f64>>,
-        basis_cols: MatRef<'_, f64>,
-        tau: f64,
-    ) -> Result<Self> {
-        let k = basis_cols.ncols();
-        let noise_tol = tau.min(NOISE_SQ_FLOOR);
-        let init_cap_cols = max_basis_rank.min(32);
+    fn fill_scaled_weights(w: &[f64], meta: ValidatedWeights, dst: &mut [f64]) -> bool {
+        if meta.copy_verbatim {
+            dst.copy_from_slice(w);
+            return meta.ordinary;
+        }
+        let mut ord = true;
+        for (slot, &wi) in dst.iter_mut().zip(w) {
+            let sw = scale_by_pow2_exp(wi, meta.w_shift);
+            ord &= in_safe_weight_range(sw);
+            *slot = sw;
+        }
+        ord
+    }
 
-        let mut cols_q: Vec<f64> = Vec::new();
-        Self::reserve_col(&mut cols_q, dim * init_cap_cols)?;
-        let mut cols_qw: Vec<f64> = Vec::new();
-        if w_hat.is_some() {
-            Self::reserve_col(&mut cols_qw, dim * init_cap_cols)?;
+    fn build_owned(
+        dim: usize,
+        indicator: IndicatorSubspace<'_>,
+        weights: Option<&[f64]>,
+        basis_cols: MatRef<'_, f64>,
+        tol: Option<f64>,
+        require_full_rank: bool,
+    ) -> Result<Self> {
+        let context = if require_full_rank {
+            "WeightedOrthogonalProjector::build_full_rank"
+        } else {
+            "WeightedOrthogonalProjector::build"
+        };
+        let (w_meta, basis_safe, tau) =
+            Self::validate_inputs(context, dim, indicator, weights, basis_cols, tol)?;
+        let k = basis_cols.ncols();
+
+        if dim == 0 {
+            if require_full_rank && k > 0 {
+                return Err(singular_col_err(format!(
+                    "{context}: basis has {k} columns but dim == 0"
+                )));
+            }
+            return Self::empty_basis(0, 0, IndicatorBackend::Empty, None, true);
         }
 
-        let slab_cap = k.min(4);
-        let mut slab_buf = vec![0.0_f64; dim * slab_cap];
-        let mut raw_slab = if basis_cols.try_strided_col_major().is_none() {
-            vec![0.0_f64; dim * slab_cap]
+        let (w_hat, ordinary_weights) = match (weights, w_meta) {
+            (Some(w), Some(meta)) => {
+                let mut buf = Self::alloc_zero_vec(dim)?;
+                let ord = Self::fill_scaled_weights(w, meta, &mut buf);
+                (Some(buf), ord)
+            }
+            _ => (None, true),
+        };
+
+        let (ind_backend, indicator_rank) =
+            IndicatorBackend::build(dim, indicator, w_hat.as_deref(), ordinary_weights)?;
+
+        let avail = dim - indicator_rank;
+        if require_full_rank && k > avail {
+            return Err(singular_col_err(format!(
+                "{context}: basis has {k} columns exceeding complement capacity {avail} (dim={dim}, indicator_rank={indicator_rank})"
+            )));
+        }
+        if require_full_rank && k > 0 && tau >= 1.0 {
+            return Err(singular_col_err(format!(
+                "{context}: relative squared-norm tolerance tol={tau} >= 1.0 rejects column 0"
+            )));
+        }
+
+        let max_basis_rank = avail.min(k);
+        if max_basis_rank == 0 || tau >= 1.0 {
+            return Self::empty_basis(dim, indicator_rank, ind_backend, w_hat, ordinary_weights);
+        }
+
+        let q_elems = dim
+            .checked_mul(max_basis_rank)
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: align_of::<f64>(),
+            })?;
+        let mut cols_q = Self::alloc_zero_vec(q_elems)?;
+        let mut cols_qw = if w_hat.is_some() && ordinary_weights {
+            Self::alloc_zero_vec(q_elems)?
         } else {
             Vec::new()
         };
-        let mut coeff = vec![0.0_f64; max_basis_rank];
+        let mut coeff_stack = [0.0_f64; SMALL_MGS_MAX_RANK];
+        let mut coeff_heap = if max_basis_rank > SMALL_MGS_MAX_RANK {
+            Self::alloc_zero_vec(max_basis_rank)?
+        } else {
+            Vec::new()
+        };
+        let coeff: &mut [f64] = if max_basis_rank <= SMALL_MGS_MAX_RANK {
+            &mut coeff_stack[..max_basis_rank]
+        } else {
+            &mut coeff_heap
+        };
+
+        let ind_ref = ind_backend.as_ref();
+        let (kept_rank, cols_safe) = if ordinary_weights && basis_safe {
+            let mut slab_buf = Self::alloc_zero_vec(dim * k.min(4))?;
+            let qw_opt = if w_hat.is_some() {
+                Some(cols_qw.as_mut_slice())
+            } else {
+                None
+            };
+            Self::build_ordinary_fast_core(
+                dim,
+                max_basis_rank,
+                ind_ref,
+                w_hat.as_deref(),
+                basis_cols,
+                tau,
+                require_full_rank,
+                &mut cols_q,
+                qw_opt,
+                &mut slab_buf,
+                coeff,
+            )?
+        } else {
+            let mut v_buf = Self::alloc_zero_vec(dim)?;
+            let qw_opt = if w_hat.is_some() && ordinary_weights {
+                Some(cols_qw.as_mut_slice())
+            } else {
+                None
+            };
+            Self::build_general_core(
+                dim,
+                max_basis_rank,
+                ind_ref,
+                w_hat.as_deref(),
+                ordinary_weights,
+                basis_cols,
+                tau,
+                require_full_rank,
+                &mut cols_q,
+                qw_opt,
+                &mut v_buf,
+                coeff,
+            )?
+        };
+
+        cols_q.truncate(kept_rank * dim);
+        if w_hat.is_some() && cols_safe && kept_rank > 0 {
+            cols_qw.truncate(kept_rank * dim);
+        } else {
+            cols_qw.clear();
+        }
+
+        Self::finish_projector(
+            dim,
+            indicator_rank,
+            kept_rank,
+            ind_backend,
+            w_hat,
+            ordinary_weights,
+            cols_safe,
+            cols_q,
+            cols_qw,
+        )
+    }
+
+    fn build_view<'a>(
+        dim: usize,
+        indicator: IndicatorSubspace<'_>,
+        weights: Option<&[f64]>,
+        basis_cols: MatRef<'_, f64>,
+        tol: Option<f64>,
+        require_full_rank: bool,
+        frame: WorkspaceFrame<'a>,
+    ) -> Result<(WeightedOrthogonalProjectorView<'a>, WorkspaceFrame<'a>)> {
+        let context = if require_full_rank {
+            "WeightedOrthogonalProjector::build_full_rank_into"
+        } else {
+            "WeightedOrthogonalProjector::build_into"
+        };
+        let (w_meta, basis_safe, tau) =
+            Self::validate_inputs(context, dim, indicator, weights, basis_cols, tol)?;
+        let k = basis_cols.ncols();
+
+        if dim == 0 {
+            if require_full_rank && k > 0 {
+                return Err(singular_col_err(format!(
+                    "{context}: basis has {k} columns but dim == 0"
+                )));
+            }
+            let view = WeightedOrthogonalProjectorView {
+                inner: ProjectorRef {
+                    dim: 0,
+                    indicator_rank: 0,
+                    basis_rank: 0,
+                    ws_bytes: 0,
+                    indicator: IndicatorRef::Empty,
+                    w_hat: None,
+                    ordinary_weights: true,
+                    ordinary_q: true,
+                    q_flat: &[],
+                    qw_flat: None,
+                },
+            };
+            return Ok((view, frame));
+        }
+
+        let (w_hat, ordinary_weights, frame): (Option<&'a [f64]>, bool, WorkspaceFrame<'a>) =
+            match (weights, w_meta) {
+                (Some(w), Some(meta)) => {
+                    let (w_buf, next) = frame.try_alloc::<f64>(dim)?;
+                    let ord = Self::fill_scaled_weights(w, meta, w_buf);
+                    let w_imm: &'a [f64] = w_buf;
+                    (Some(w_imm), ord, next)
+                }
+                _ => (None, true, frame),
+            };
+
+        let (ind_ref, indicator_rank, frame) =
+            IndicatorRef::build_into(dim, indicator, w_hat, ordinary_weights, frame)?;
+
+        let avail = dim - indicator_rank;
+        if require_full_rank && k > avail {
+            return Err(singular_col_err(format!(
+                "{context}: basis has {k} columns exceeding complement capacity {avail} (dim={dim}, indicator_rank={indicator_rank})"
+            )));
+        }
+        if require_full_rank && k > 0 && tau >= 1.0 {
+            return Err(singular_col_err(format!(
+                "{context}: relative squared-norm tolerance tol={tau} >= 1.0 rejects column 0"
+            )));
+        }
+
+        let max_basis_rank = avail.min(k);
+        if max_basis_rank == 0 || tau >= 1.0 {
+            let view = WeightedOrthogonalProjectorView {
+                inner: ProjectorRef {
+                    dim,
+                    indicator_rank,
+                    basis_rank: 0,
+                    ws_bytes: 0,
+                    indicator: ind_ref,
+                    w_hat,
+                    ordinary_weights,
+                    ordinary_q: ordinary_weights,
+                    q_flat: &[],
+                    qw_flat: None,
+                },
+            };
+            return Ok((view, frame));
+        }
+
+        let q_elems = dim
+            .checked_mul(max_basis_rank)
+            .ok_or(Error::AllocationFailed {
+                bytes: usize::MAX,
+                align: 64,
+            })?;
+        let (q_buf, frame) = frame.try_alloc::<f64>(q_elems)?;
+        let (mut qw_buf_opt, mut rem_frame) = if w_hat.is_some() && ordinary_weights {
+            let (qw, rem) = frame.try_alloc::<f64>(q_elems)?;
+            (Some(qw), rem)
+        } else {
+            (None, frame)
+        };
+
+        let (kept_rank, cols_safe) = if ordinary_weights && basis_safe {
+            let scratch = rem_frame.reborrow();
+            let (slab_buf, scratch) = scratch.try_alloc::<f64>(dim * k.min(4))?;
+            let mut coeff_stack = [0.0_f64; SMALL_MGS_MAX_RANK];
+            let coeff = if max_basis_rank <= SMALL_MGS_MAX_RANK {
+                &mut coeff_stack[..max_basis_rank]
+            } else {
+                scratch.try_alloc::<f64>(max_basis_rank)?.0
+            };
+            Self::build_ordinary_fast_core(
+                dim,
+                max_basis_rank,
+                ind_ref,
+                w_hat,
+                basis_cols,
+                tau,
+                require_full_rank,
+                q_buf,
+                qw_buf_opt.as_deref_mut(),
+                slab_buf,
+                coeff,
+            )?
+        } else {
+            let scratch = rem_frame.reborrow();
+            let (v_buf, scratch) = scratch.try_alloc::<f64>(dim)?;
+            let mut coeff_stack = [0.0_f64; SMALL_MGS_MAX_RANK];
+            let coeff = if max_basis_rank <= SMALL_MGS_MAX_RANK {
+                &mut coeff_stack[..max_basis_rank]
+            } else {
+                scratch.try_alloc::<f64>(max_basis_rank)?.0
+            };
+            Self::build_general_core(
+                dim,
+                max_basis_rank,
+                ind_ref,
+                w_hat,
+                ordinary_weights,
+                basis_cols,
+                tau,
+                require_full_rank,
+                q_buf,
+                qw_buf_opt.as_deref_mut(),
+                v_buf,
+                coeff,
+            )?
+        };
+
+        let complement_dim = dim - (indicator_rank + kept_rank);
+        let ws_bytes = single_project_workspace_bytes_for(kept_rank, complement_dim, cols_safe)?;
+        let q_imm: &'a [f64] = q_buf;
+        let q_flat: &'a [f64] = &q_imm[..kept_rank * dim];
+        let qw_flat: Option<&'a [f64]> = if w_hat.is_some() && cols_safe && kept_rank > 0 {
+            qw_buf_opt.map(|b| {
+                let imm: &'a [f64] = b;
+                &imm[..kept_rank * dim]
+            })
+        } else {
+            None
+        };
+
+        let view = WeightedOrthogonalProjectorView {
+            inner: ProjectorRef {
+                dim,
+                indicator_rank,
+                basis_rank: kept_rank,
+                ws_bytes,
+                indicator: ind_ref,
+                w_hat,
+                ordinary_weights,
+                ordinary_q: cols_safe,
+                q_flat,
+                qw_flat,
+            },
+        };
+        Ok((view, rem_frame))
+    }
+
+    /// Shared fast ordinary builder (`ordinary_weights && all_in_safe_range_mat(basis_cols)`):
+    /// streams Step-A block-indicator projection 4 columns at a time (directly from both
+    /// column-major and row-major `basis_cols` with zero intermediate copy), runs hoisted
+    /// small-$k$ (`kept_rank <= 8`) single-`with_fma` MGS2 + polish (or `gemv_panel_into` for
+    /// larger ranks), and writes normalized `(Q, Q_W)` columns directly into pre-sized slices.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Shared owned/workspace ordinary builder core takes explicit pre-sized buffers to avoid heap allocation."
+    )]
+    fn build_ordinary_fast_core(
+        dim: usize,
+        max_basis_rank: usize,
+        ind_ref: IndicatorRef<'_>,
+        w_hat: Option<&[f64]>,
+        basis_cols: MatRef<'_, f64>,
+        tau: f64,
+        require_full_rank: bool,
+        q_buf: &mut [f64],
+        mut qw_buf: Option<&mut [f64]>,
+        slab_buf: &mut [f64],
+        coeff: &mut [f64],
+    ) -> Result<(usize, bool)> {
+        let k = basis_cols.ncols();
+        let noise_tol = tau.min(NOISE_SQ_FLOOR);
         let mut cols_safe = true;
         let mut kept_rank = 0_usize;
 
         let mut j0 = 0_usize;
-        while j0 < k && kept_rank < max_basis_rank {
+        while j0 < k && (kept_rank < max_basis_rank || require_full_rank) {
             let kb = (k - j0).min(4);
             let mut orig_hints = [0.0_f64; 4];
             let mut tilde_hints = [0.0_f64; 4];
 
             if kb == 4 {
-                let (s0, s1, s2, s3) =
-                    if let Some((b_data, b_cs)) = basis_cols.try_strided_col_major() {
-                        (
-                            &b_data[j0 * b_cs..j0 * b_cs + dim],
-                            &b_data[(j0 + 1) * b_cs..(j0 + 1) * b_cs + dim],
-                            &b_data[(j0 + 2) * b_cs..(j0 + 2) * b_cs + dim],
-                            &b_data[(j0 + 3) * b_cs..(j0 + 3) * b_cs + dim],
-                        )
-                    } else {
-                        for c in 0..4 {
-                            let dst = &mut raw_slab[c * dim..(c + 1) * dim];
-                            for (i, slot) in dst.iter_mut().enumerate() {
-                                *slot = basis_cols[(i, j0 + c)];
-                            }
-                        }
-                        let (r0, rest) = raw_slab.split_at(dim);
-                        let (r1, rest) = rest.split_at(dim);
-                        let (r2, r3) = rest.split_at(dim);
-                        (r0, r1, r2, r3)
-                    };
                 let (d0, rest) = slab_buf.split_at_mut(dim);
                 let (d1, rest) = rest.split_at_mut(dim);
-                let (d2, d3) = rest.split_at_mut(dim);
-                (orig_hints, tilde_hints) = ind_backend.project_4cols_from_to(
-                    w_hat.as_deref(),
-                    [s0, s1, s2, s3],
-                    [d0, d1, d2, d3],
-                    true,
+                let (d2, rest) = rest.split_at_mut(dim);
+                let d3 = &mut rest[..dim];
+                if let Some((b_data, b_cs)) = basis_cols.try_strided_col_major() {
+                    let s0 = &b_data[j0 * b_cs..j0 * b_cs + dim];
+                    let s1 = &b_data[(j0 + 1) * b_cs..(j0 + 1) * b_cs + dim];
+                    let s2 = &b_data[(j0 + 2) * b_cs..(j0 + 2) * b_cs + dim];
+                    let s3 = &b_data[(j0 + 3) * b_cs..(j0 + 3) * b_cs + dim];
+                    (orig_hints, tilde_hints) = ind_ref.project_4cols_from_to(
+                        w_hat,
+                        [s0, s1, s2, s3],
+                        [d0, d1, d2, d3],
+                        true,
+                    );
+                } else if let Some((b_data, b_rs)) = basis_cols.try_strided_row_major() {
+                    (orig_hints, tilde_hints) = ind_ref.project_4cols_row_major_into(
+                        w_hat,
+                        b_data,
+                        b_rs,
+                        j0,
+                        [d0, d1, d2, d3],
+                        true,
+                    );
+                } else {
+                    for (c, dst_c) in [d0, d1, d2, d3].into_iter().enumerate() {
+                        for (i, slot) in dst_c.iter_mut().enumerate() {
+                            *slot = basis_cols[(i, j0 + c)];
+                        }
+                        orig_hints[c] = weighted_sq_fast(w_hat, dst_c);
+                        tilde_hints[c] = ind_ref.apply_slice_fast_with_norm(w_hat, dst_c);
+                    }
+                }
+            } else if let Some((b_data, b_rs)) = basis_cols.try_strided_row_major()
+                && kb >= 2
+            {
+                with_fma(
+                    #[inline(always)]
+                    || {
+                        for i in 0..dim {
+                            let wi = w_hat.map_or(1.0, |w| w[i]);
+                            let row_off = i * b_rs + j0;
+                            for c in 0..kb {
+                                let x = b_data[row_off + c];
+                                slab_buf[c * dim + i] = x;
+                                orig_hints[c] = (wi * x).mul_add(x, orig_hints[c]);
+                            }
+                        }
+                    },
                 );
+                for (c, t_hint) in tilde_hints.iter_mut().enumerate().take(kb) {
+                    let v_col = &mut slab_buf[c * dim..(c + 1) * dim];
+                    *t_hint = ind_ref.apply_slice_fast_with_norm(w_hat, v_col);
+                }
             } else {
                 for c in 0..kb {
                     let v_col = &mut slab_buf[c * dim..(c + 1) * dim];
                     if let Some((b_data, b_cs)) = basis_cols.try_strided_col_major() {
                         v_col.copy_from_slice(&b_data[(j0 + c) * b_cs..(j0 + c) * b_cs + dim]);
+                    } else if let Some((b_data, b_rs)) = basis_cols.try_strided_row_major() {
+                        for (i, slot) in v_col.iter_mut().enumerate() {
+                            *slot = b_data[i * b_rs + j0 + c];
+                        }
                     } else {
                         for (i, slot) in v_col.iter_mut().enumerate() {
                             *slot = basis_cols[(i, j0 + c)];
                         }
                     }
-                    orig_hints[c] = super::weighted_sq_fast(w_hat.as_deref(), v_col);
-                    tilde_hints[c] =
-                        ind_backend.apply_slice_fast_with_norm(w_hat.as_deref(), v_col);
+                    orig_hints[c] = weighted_sq_fast(w_hat, v_col);
+                    tilde_hints[c] = ind_ref.apply_slice_fast_with_norm(w_hat, v_col);
                 }
             }
 
             for c in 0..kb {
+                let j = j0 + c;
                 if kept_rank == max_basis_rank {
+                    if require_full_rank {
+                        return Err(singular_col_err(format!(
+                            "WeightedOrthogonalProjector::build_full_rank column {j} exceeds complement dimension"
+                        )));
+                    }
                     break;
                 }
-                let j = j0 + c;
                 let v = &mut slab_buf[c * dim..(c + 1) * dim];
                 // Because `basis_cols` is in `[2^-150, 2^150) U {0}` and `w_hat` is in
                 // `[2^-120, 2^120)`, any nonzero input column has `orig_hints[c] >= 2^-420`.
                 if orig_hints[c] == 0.0 {
+                    if require_full_rank {
+                        return Err(singular_col_err(format!(
+                            "WeightedOrthogonalProjector::build_full_rank column {j} is identically zero"
+                        )));
+                    }
                     continue;
                 }
                 let orig_sq = ScaledSq::from_mant_exp(orig_hints[c], 0);
-                let tilde_sq =
-                    scaled_sq_from_hint_or_exact(tilde_hints[c], w_hat.as_deref(), true, v)?;
+                let tilde_sq = scaled_sq_from_hint_or_exact(tilde_hints[c], w_hat, true, v)?;
                 if tilde_sq.mant == 0.0 || (tau > 0.0 && tilde_sq.le_scaled(noise_tol, orig_sq)) {
+                    if require_full_rank {
+                        return Err(singular_col_err(format!(
+                            "WeightedOrthogonalProjector::build_full_rank column {j} lies in the indicator subspace"
+                        )));
+                    }
                     continue;
                 }
 
                 let q_sq = if kept_rank > 0 {
-                    for _pass in 0..2 {
-                        if cols_safe && all_in_safe_range_slice(v) {
-                            let q_p = MatRef::from_col_major_slice(&cols_q, dim, kept_rank)?;
-                            let qw_p = if w_hat.is_some() {
-                                MatRef::from_col_major_slice(&cols_qw, dim, kept_rank)?
-                            } else {
-                                q_p
-                            };
-                            let c_slice = &mut coeff[..kept_rank];
-                            gemv_panel_into(0.0, c_slice, 1.0, qw_p.transpose(), v)?;
-                            gemv_panel_into(1.0, v, -1.0, q_p, c_slice)?;
-                        } else {
-                            Self::orthogonalize_col_exact(
-                                &cols_q,
-                                dim,
-                                kept_rank,
-                                w_hat.as_deref(),
-                                v,
-                            )?;
+                    if cols_safe && kept_rank <= SMALL_MGS_MAX_RANK {
+                        let q_active = &q_buf[..kept_rank * dim];
+                        let qw_active = match qw_buf.as_deref() {
+                            Some(qw) => &qw[..kept_rank * dim],
+                            None => q_active,
+                        };
+                        let (status, q_hint) = mgs2_small_and_polish(
+                            q_active, qw_active, dim, kept_rank, ind_ref, w_hat, v,
+                        );
+                        match status {
+                            SmallMgsStatus::Done => {
+                                scaled_sq_from_hint_or_exact(q_hint, w_hat, true, v)?
+                            }
+                            SmallMgsStatus::DoneOutOfRange => {
+                                ind_ref.apply_slice(w_hat, true, v)?;
+                                weighted_norm_sq(w_hat, true, v)?
+                            }
+                            SmallMgsStatus::NeedPass2Exact => {
+                                Self::orthogonalize_col_exact(q_active, dim, kept_rank, w_hat, v)?;
+                                ind_ref.apply_slice(w_hat, true, v)?;
+                                weighted_norm_sq(w_hat, true, v)?
+                            }
+                            SmallMgsStatus::NeedBothExact => {
+                                for _ in 0..2 {
+                                    Self::orthogonalize_col_exact(
+                                        q_active, dim, kept_rank, w_hat, v,
+                                    )?;
+                                }
+                                ind_ref.apply_slice(w_hat, true, v)?;
+                                weighted_norm_sq(w_hat, true, v)?
+                            }
                         }
-                    }
-                    if all_in_safe_range_slice(v) {
-                        let q_hint = ind_backend.apply_slice_fast_with_norm(w_hat.as_deref(), v);
-                        scaled_sq_from_hint_or_exact(q_hint, w_hat.as_deref(), true, v)?
                     } else {
-                        ind_backend.apply_slice(w_hat.as_deref(), true, v)?;
-                        weighted_norm_sq(w_hat.as_deref(), true, v)?
+                        let q_active = &q_buf[..kept_rank * dim];
+                        for _pass in 0..2 {
+                            if cols_safe && all_in_safe_range_slice(v) {
+                                let q_p = MatRef::from_col_major_slice(q_active, dim, kept_rank)?;
+                                let qw_p = match qw_buf.as_deref() {
+                                    Some(qw) => MatRef::from_col_major_slice(
+                                        &qw[..kept_rank * dim],
+                                        dim,
+                                        kept_rank,
+                                    )?,
+                                    None => q_p,
+                                };
+                                let c_slice = &mut coeff[..kept_rank];
+                                gemv_panel_into(0.0, c_slice, 1.0, qw_p.transpose(), v)?;
+                                gemv_panel_into(1.0, v, -1.0, q_p, c_slice)?;
+                            } else {
+                                Self::orthogonalize_col_exact(q_active, dim, kept_rank, w_hat, v)?;
+                            }
+                        }
+                        if all_in_safe_range_slice(v) {
+                            let q_hint = ind_ref.apply_slice_fast_with_norm(w_hat, v);
+                            scaled_sq_from_hint_or_exact(q_hint, w_hat, true, v)?
+                        } else {
+                            ind_ref.apply_slice(w_hat, true, v)?;
+                            weighted_norm_sq(w_hat, true, v)?
+                        }
                     }
                 } else {
                     tilde_sq
@@ -354,70 +878,65 @@ impl WeightedOrthogonalProjector {
                     || q_sq.le_scaled(tau, tilde_sq)
                     || (tau > 0.0 && q_sq.le_scaled(noise_tol, orig_sq))
                 {
+                    if require_full_rank {
+                        return Err(singular_col_err(format!(
+                            "WeightedOrthogonalProjector::build_full_rank column {j} is collinear with prior subspace"
+                        )));
+                    }
                     continue;
                 }
 
-                cols_safe = Self::append_normalized_col(
-                    j,
-                    dim,
-                    v,
-                    q_sq,
-                    w_hat.as_deref(),
-                    cols_safe,
-                    &mut cols_q,
-                    &mut cols_qw,
-                )?;
+                let dst_start = kept_rank * dim;
+                let q_dst = &mut q_buf[dst_start..dst_start + dim];
+                let qw_dst = if cols_safe {
+                    qw_buf
+                        .as_deref_mut()
+                        .map(|b| &mut b[dst_start..dst_start + dim])
+                } else {
+                    None
+                };
+                cols_safe =
+                    Self::write_normalized_col(j, v, q_sq, w_hat, cols_safe, q_dst, qw_dst)?;
                 kept_rank += 1;
             }
             j0 += kb;
         }
 
-        Self::finish_projector(
-            dim,
-            indicator_rank,
-            kept_rank,
-            ind_backend,
-            w_hat,
-            true,
-            cols_safe,
-            cols_q,
-            cols_qw,
-        )
+        Ok((kept_rank, cols_safe))
     }
 
-    /// General extreme-scale builder handling arbitrary `1e-308..1e308` weights and basis columns
+    /// Shared extreme-scale builder handling arbitrary `1e-308..1e308` weights and basis columns
     /// via per-column lossless power-of-two exponent centering and `scaled_triple_sum`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "Internal extreme-scale builder shares pre-validated subspace parameters with build()."
+        reason = "Shared owned/workspace extreme-scale builder core takes explicit pre-sized buffers."
     )]
-    fn build_general(
+    fn build_general_core(
         dim: usize,
-        indicator_rank: usize,
         max_basis_rank: usize,
-        ind_backend: IndicatorBackend,
-        w_hat: Option<Vec<f64>>,
+        ind_ref: IndicatorRef<'_>,
+        w_hat: Option<&[f64]>,
         ordinary_weights: bool,
         basis_cols: MatRef<'_, f64>,
         tau: f64,
-    ) -> Result<Self> {
+        require_full_rank: bool,
+        q_buf: &mut [f64],
+        mut qw_buf: Option<&mut [f64]>,
+        v: &mut [f64],
+        coeff: &mut [f64],
+    ) -> Result<(usize, bool)> {
         let k = basis_cols.ncols();
         let noise_tol = tau.min(NOISE_SQ_FLOOR);
-        let init_cap_cols = max_basis_rank.min(32);
-        let mut cols_q: Vec<f64> = Vec::new();
-        Self::reserve_col(&mut cols_q, dim * init_cap_cols)?;
-        let mut cols_qw: Vec<f64> = Vec::new();
-        if w_hat.is_some() && ordinary_weights {
-            Self::reserve_col(&mut cols_qw, dim * init_cap_cols)?;
-        }
-
         let mut cols_safe = ordinary_weights;
-        let mut v = vec![0.0_f64; dim];
-        let mut coeff = vec![0.0_f64; max_basis_rank];
         let mut kept_rank = 0_usize;
 
         for j in 0..k {
             if kept_rank == max_basis_rank {
+                if require_full_rank {
+                    return Err(singular_col_err(format!(
+                        "WeightedOrthogonalProjector::build_full_rank column {j} exceeds complement dimension"
+                    )));
+                }
                 break;
             }
             let mut min_e = i32::MAX;
@@ -432,84 +951,92 @@ impl WeightedOrthogonalProjector {
                 }
             }
             if min_e > max_e {
+                if require_full_rank {
+                    return Err(singular_col_err(format!(
+                        "WeightedOrthogonalProjector::build_full_rank column {j} is identically zero"
+                    )));
+                }
                 continue;
             }
             let col_shift = centered_spectrum_shift(min_e, max_e);
             if col_shift != 0 {
-                for slot in &mut v {
+                for slot in v.iter_mut() {
                     *slot = scale_by_pow2_exp(*slot, col_shift);
                 }
             }
 
-            let orig_sq = weighted_norm_sq(w_hat.as_deref(), ordinary_weights, &v)?;
+            let orig_sq = weighted_norm_sq(w_hat, ordinary_weights, v)?;
             if orig_sq.mant == 0.0 {
+                if require_full_rank {
+                    return Err(singular_col_err(format!(
+                        "WeightedOrthogonalProjector::build_full_rank column {j} is identically zero"
+                    )));
+                }
                 continue;
             }
 
-            ind_backend.apply_slice(w_hat.as_deref(), ordinary_weights, &mut v)?;
+            ind_ref.apply_slice(w_hat, ordinary_weights, v)?;
 
-            let tilde_sq = weighted_norm_sq(w_hat.as_deref(), ordinary_weights, &v)?;
+            let tilde_sq = weighted_norm_sq(w_hat, ordinary_weights, v)?;
             if tilde_sq.mant == 0.0 || (tau > 0.0 && tilde_sq.le_scaled(noise_tol, orig_sq)) {
+                if require_full_rank {
+                    return Err(singular_col_err(format!(
+                        "WeightedOrthogonalProjector::build_full_rank column {j} lies in the indicator subspace"
+                    )));
+                }
                 continue;
             }
 
             if kept_rank > 0 {
+                let q_active = &q_buf[..kept_rank * dim];
                 for _pass in 0..2 {
-                    if cols_safe && all_in_safe_range_slice(&v) {
-                        let q_p = MatRef::from_col_major_slice(&cols_q, dim, kept_rank)?;
-                        let qw_p = if w_hat.is_some() {
-                            MatRef::from_col_major_slice(&cols_qw, dim, kept_rank)?
-                        } else {
-                            q_p
+                    if cols_safe && all_in_safe_range_slice(v) {
+                        let q_p = MatRef::from_col_major_slice(q_active, dim, kept_rank)?;
+                        let qw_p = match qw_buf.as_deref() {
+                            Some(qw) => MatRef::from_col_major_slice(
+                                &qw[..kept_rank * dim],
+                                dim,
+                                kept_rank,
+                            )?,
+                            None => q_p,
                         };
                         let c = &mut coeff[..kept_rank];
-                        gemv_panel_into(0.0, c, 1.0, qw_p.transpose(), &v)?;
-                        gemv_panel_into(1.0, &mut v, -1.0, q_p, c)?;
+                        gemv_panel_into(0.0, c, 1.0, qw_p.transpose(), v)?;
+                        gemv_panel_into(1.0, v, -1.0, q_p, c)?;
                     } else {
-                        Self::orthogonalize_col_exact(
-                            &cols_q,
-                            dim,
-                            kept_rank,
-                            w_hat.as_deref(),
-                            &mut v,
-                        )?;
+                        Self::orthogonalize_col_exact(q_active, dim, kept_rank, w_hat, v)?;
                     }
                 }
-                ind_backend.apply_slice(w_hat.as_deref(), ordinary_weights, &mut v)?;
+                ind_ref.apply_slice(w_hat, ordinary_weights, v)?;
             }
 
-            let q_sq = weighted_norm_sq(w_hat.as_deref(), ordinary_weights, &v)?;
+            let q_sq = weighted_norm_sq(w_hat, ordinary_weights, v)?;
             if q_sq.mant == 0.0
                 || q_sq.le_scaled(tau, tilde_sq)
                 || (tau > 0.0 && q_sq.le_scaled(noise_tol, orig_sq))
             {
+                if require_full_rank {
+                    return Err(singular_col_err(format!(
+                        "WeightedOrthogonalProjector::build_full_rank column {j} is collinear with prior subspace"
+                    )));
+                }
                 continue;
             }
 
-            cols_safe = Self::append_normalized_col(
-                j,
-                dim,
-                &mut v,
-                q_sq,
-                w_hat.as_deref(),
-                cols_safe,
-                &mut cols_q,
-                &mut cols_qw,
-            )?;
+            let dst_start = kept_rank * dim;
+            let q_dst = &mut q_buf[dst_start..dst_start + dim];
+            let qw_dst = if cols_safe {
+                qw_buf
+                    .as_deref_mut()
+                    .map(|b| &mut b[dst_start..dst_start + dim])
+            } else {
+                None
+            };
+            cols_safe = Self::write_normalized_col(j, v, q_sq, w_hat, cols_safe, q_dst, qw_dst)?;
             kept_rank += 1;
         }
 
-        Self::finish_projector(
-            dim,
-            indicator_rank,
-            kept_rank,
-            ind_backend,
-            w_hat,
-            ordinary_weights,
-            cols_safe,
-            cols_q,
-            cols_qw,
-        )
+        Ok((kept_rank, cols_safe))
     }
 
     #[cold]
@@ -533,21 +1060,17 @@ impl WeightedOrthogonalProjector {
         Ok(())
     }
 
-    /// Normalize `v` by `sqrt(q_sq)` and append to `cols_q` (and `cols_qw` when weighted and in
-    /// ordinary range), fusing scaling, `hadamard_mul`, and `in_safe_range` verification.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Internal column-commit helper updates Q, Q_W, and range flags atomically."
-    )]
-    fn append_normalized_col(
+    /// Normalize `v` by `sqrt(q_sq)` directly into pre-sized slices `q_dst` (and optional `qw_dst`
+    /// when weighted and in ordinary range), fusing scaling, weighting, and `in_safe_range` checks
+    /// with zero `Vec::push` capacity branches.
+    fn write_normalized_col(
         j: usize,
-        dim: usize,
-        v: &mut [f64],
+        v: &[f64],
         q_sq: ScaledSq,
         w_hat: Option<&[f64]>,
         cols_safe: bool,
-        cols_q: &mut Vec<f64>,
-        cols_qw: &mut Vec<f64>,
+        q_dst: &mut [f64],
+        mut qw_dst: Option<&mut [f64]>,
     ) -> Result<bool> {
         let (root_mant, half_exp) = q_sq.sqrt_parts();
         let v_safe = all_in_safe_range_slice(v);
@@ -556,100 +1079,76 @@ impl WeightedOrthogonalProjector {
         if fast_div {
             let inv_norm = 1.0 / scale_by_pow2_exp(root_mant, half_exp as i32);
             if inv_norm.is_finite() && inv_norm > 0.0 {
-                Self::reserve_col(cols_q, dim)?;
-                let q_start = cols_q.len();
                 if let Some(w) = w_hat
+                    && let Some(qw_col) = qw_dst.as_deref_mut()
                     && cols_safe
                 {
-                    Self::reserve_col(cols_qw, dim)?;
-                    let qw_start = cols_qw.len();
-                    let (ok, mut safe) = with_fma(
+                    let (ok, safe) = with_fma(
                         #[inline(always)]
                         || {
                             let mut finite_ok = true;
                             let mut range_ok = true;
-                            for (&vi, &wi) in v.iter().zip(w) {
+                            for (((&vi, &wi), q_slot), qw_slot) in
+                                v.iter().zip(w).zip(q_dst.iter_mut()).zip(qw_col.iter_mut())
+                            {
                                 let qi = vi * inv_norm;
                                 let qwi = wi * qi;
                                 finite_ok &= qi.is_finite() & ((qi != 0.0) | (vi == 0.0));
                                 range_ok &= in_safe_range(qi) & in_safe_range(qwi);
-                                cols_q.push(qi);
-                                cols_qw.push(qwi);
+                                *q_slot = qi;
+                                *qw_slot = qwi;
                             }
                             (finite_ok, range_ok)
                         },
                     );
-                    if !ok {
-                        cols_q.truncate(q_start);
-                        cols_qw.truncate(qw_start);
-                    } else {
-                        safe &= cols_safe;
-                        if !safe {
-                            cols_qw.clear();
-                        }
+                    if ok {
                         return Ok(safe);
                     }
                 } else {
-                    let (ok, mut safe) = with_fma(
+                    let (ok, safe) = with_fma(
                         #[inline(always)]
                         || {
                             let mut finite_ok = true;
                             let mut range_ok = true;
-                            for &vi in v.iter() {
+                            for (&vi, q_slot) in v.iter().zip(q_dst.iter_mut()) {
                                 let qi = vi * inv_norm;
                                 finite_ok &= qi.is_finite() & ((qi != 0.0) | (vi == 0.0));
                                 range_ok &= in_safe_range(qi);
-                                cols_q.push(qi);
+                                *q_slot = qi;
                             }
                             (finite_ok, range_ok)
                         },
                     );
-                    if !ok {
-                        cols_q.truncate(q_start);
-                    } else {
-                        safe &= cols_safe;
-                        if !safe {
-                            cols_qw.clear();
-                        }
-                        return Ok(safe);
+                    if ok {
+                        return Ok(cols_safe && safe);
                     }
                 }
             }
         }
 
         let mut q_col_safe = cols_safe;
-        for slot in v.iter_mut() {
-            let qi = if *slot == 0.0 {
+        for (&vi, q_slot) in v.iter().zip(q_dst.iter_mut()) {
+            let qi = if vi == 0.0 {
                 0.0
             } else {
-                let ev = ilog2_floor_pos(*slot);
-                let q = scale_by_pow2_exp(*slot, -ev) / root_mant;
+                let ev = ilog2_floor_pos(vi);
+                let q = scale_by_pow2_exp(vi, -ev) / root_mant;
                 let net = (i64::from(ev) - half_exp).clamp(-1076, 1024) as i32;
                 scale_by_pow2_exp(q, net)
             };
-            if !qi.is_finite() || (qi == 0.0 && *slot != 0.0) {
+            if !qi.is_finite() || (qi == 0.0 && vi != 0.0) {
                 return Err(Self::norm_range_err(j));
             }
             q_col_safe &= in_safe_range(qi);
-            *slot = qi;
+            *q_slot = qi;
         }
 
-        Self::reserve_col(cols_q, dim)?;
-        cols_q.extend_from_slice(v);
-
-        if let Some(w) = w_hat {
-            if q_col_safe {
-                Self::reserve_col(cols_qw, dim)?;
-                let start = cols_qw.len();
-                cols_qw.resize(start + dim, 0.0);
-                hadamard_mul_into(&mut cols_qw[start..start + dim], w, v)?;
-                q_col_safe &= all_in_safe_range_slice(&cols_qw[start..start + dim]);
-                if !q_col_safe {
-                    cols_qw.clear();
-                }
-            } else {
-                cols_qw.clear();
-            }
+        if let Some(w) = w_hat
+            && q_col_safe
+            && let Some(qw_col) = qw_dst
+        {
+            hadamard_mul_into(qw_col, w, q_dst)?;
+            q_col_safe &= all_in_safe_range_slice(qw_col);
         }
         Ok(q_col_safe)
     }
@@ -685,11 +1184,7 @@ impl WeightedOrthogonalProjector {
         } else {
             None
         };
-        let ws_bytes = if basis_rank == 0 || complement_dim == 0 || !cols_safe {
-            0
-        } else {
-            Workspace::bytes_for::<f64>(basis_rank)?
-        };
+        let ws_bytes = single_project_workspace_bytes_for(basis_rank, complement_dim, cols_safe)?;
 
         Ok(Self {
             dim,
@@ -727,10 +1222,14 @@ impl WeightedOrthogonalProjector {
     }
 
     #[inline]
-    fn reserve_col(buf: &mut Vec<f64>, elems: usize) -> Result<()> {
-        buf.try_reserve(elems).map_err(|_| Error::AllocationFailed {
-            bytes: (buf.len() + elems).saturating_mul(size_of::<f64>()),
-            align: align_of::<f64>(),
-        })
+    fn alloc_zero_vec(elems: usize) -> Result<Vec<f64>> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(elems)
+            .map_err(|_| Error::AllocationFailed {
+                bytes: elems.saturating_mul(size_of::<f64>()),
+                align: align_of::<f64>(),
+            })?;
+        buf.resize(elems, 0.0);
+        Ok(buf)
     }
 }

@@ -13,7 +13,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use linearspan_core::arena::{MAX_TLS_WORKSPACE_BYTES, WorkspaceFrame, with_tls_workspace};
-use linearspan_core::{AlignedVec, Error, Workspace};
+use linearspan_core::{
+    AlignedVec, Error, ExactAccumulator, Workspace, quick_two_sum, two_prod, two_prod_fma, two_sqr,
+};
 
 struct CountingAllocator;
 
@@ -482,4 +484,35 @@ fn main() {
     with_tls_workspace(|tls_ws| {
         assert_eq!(tls_ws.capacity_bytes(), 0);
     });
+
+    // 10. ExactAccumulator weighted/slice/division paths and scalar EFT primitives perform
+    //     strictly zero heap allocations.
+    let small_vals = [1.0_f64, 1e-16, -1.0, 2.5];
+    let large_vals = [1.25_f64; 64];
+    let mut exact = ExactAccumulator::new();
+    let before_exact = snapshot();
+    let mut eft_checksum = 0.0_f64;
+    for iter in 0..PRE_ITERS {
+        exact.reset();
+        exact.add_slice(&small_vals).unwrap();
+        exact.add_slice(&large_vals).unwrap();
+        exact.add_slice_sticky(&large_vals);
+        exact.try_add_weighted_u64(3.5, (iter as u64) + 1).unwrap();
+        exact.add_weighted_u64(-1.25, 7);
+        let q_narrow = exact.try_finalize_div_u128(19).unwrap();
+        let q_wide = exact
+            .try_finalize_div_u128((1_u128 << 100) + (iter as u128) + 1)
+            .unwrap();
+        let (p_hi, p_lo) = two_prod(q_narrow + 1e300, 1e-300);
+        let (f_hi, f_lo) = two_prod_fma(p_hi, 1.5);
+        let (s_hi, s_lo) = two_sqr(1.0 + (iter as f64) * 1e-6);
+        let (q_hi, q_lo) = quick_two_sum(s_hi, s_lo);
+        eft_checksum += q_wide + p_lo + f_hi + f_lo + q_hi + q_lo;
+    }
+    let after_exact = snapshot();
+    assert!(eft_checksum.is_finite());
+    assert_eq!(
+        after_exact, before_exact,
+        "ExactAccumulator / scalar EFT hot loop performed unexpected heap allocations"
+    );
 }

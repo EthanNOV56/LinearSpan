@@ -1401,7 +1401,7 @@ pub(crate) fn syrk_avx2(
     alpha: f64,
     a: MatRef<'_, f64>,
     par: Par,
-    ws: &mut Workspace,
+    ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
     syrk_avx2_impl(beta, c, alpha, a, true, par, ws)
 }

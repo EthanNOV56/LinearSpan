@@ -141,6 +141,36 @@ impl<T: Float> Mat<T> {
         })
     }
 
+    /// Fallibly allocates a 64-byte aligned row-major `nrows x ncols` matrix filled with `val`.
+    ///
+    /// Uses OS zero-page allocation when `val` is exact positive zero (`+0.0`), and performs a
+    /// single aligned allocation and fill otherwise (preserving `-0.0` and any `NaN` payload).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`, or
+    /// [`Error::AllocationFailed`] if the byte size exceeds allocator limits or allocation fails.
+    pub fn try_from_elem_row_major(nrows: usize, ncols: usize, val: T) -> Result<Self> {
+        let len = nrows
+            .checked_mul(ncols)
+            .ok_or_else(|| Error::InvalidInput {
+                detail: format!("matrix dimensions ({nrows} x {ncols}) overflow usize"),
+            })?;
+        let buf = if val.to_f64().to_bits() == 0 {
+            AlignedVec::<T, 64>::try_zeroed(len)?
+        } else {
+            let mut buf = AlignedVec::<T, 64>::try_with_capacity(len)?;
+            buf.try_resize(len, val)?;
+            buf
+        };
+        Ok(Self {
+            storage: MatStorage::Aligned(buf),
+            nrows,
+            ncols,
+            layout: Layout::RowMajor,
+        })
+    }
+
     /// Build a 64-byte aligned column-major matrix with independent entries.
     ///
     /// On success, `f(row, col)` runs exactly once per entry, in unspecified
@@ -481,6 +511,45 @@ impl<T: Float> Mat<T> {
     }
 }
 
+/// Copies an arbitrary strided [`MatRef`] into a packed row-major destination slice of length
+/// `src.nrows() * src.ncols()`.
+pub(super) fn copy_view_to_row_major_slice<T: Float>(src: MatRef<'_, T>, dst: &mut [T]) {
+    let nrows = src.nrows();
+    let ncols = src.ncols();
+    if nrows == 0 || ncols == 0 {
+        return;
+    }
+    if let Some(packed) = src.try_as_row_major_slice() {
+        dst.copy_from_slice(packed);
+        return;
+    }
+    if let Some((data, row_stride)) = src.try_strided_row_major() {
+        for i in 0..nrows {
+            let src_row = &data[i * row_stride..i * row_stride + ncols];
+            let dst_row = &mut dst[i * ncols..(i + 1) * ncols];
+            dst_row.copy_from_slice(src_row);
+        }
+        return;
+    }
+    const TILE: usize = 64;
+    let mut i0 = 0;
+    while i0 < nrows {
+        let i_end = (i0 + TILE).min(nrows);
+        let mut j0 = 0;
+        while j0 < ncols {
+            let j_end = (j0 + TILE).min(ncols);
+            for i in i0..i_end {
+                let dst_row = &mut dst[i * ncols + j0..i * ncols + j_end];
+                for (dj, slot) in dst_row.iter_mut().enumerate() {
+                    *slot = src[(i, j0 + dj)];
+                }
+            }
+            j0 = j_end;
+        }
+        i0 = i_end;
+    }
+}
+
 impl<T: Float> Clone for Mat<T> {
     #[inline]
     fn clone(&self) -> Self {
@@ -735,6 +804,94 @@ mod tests {
     #[should_panic(expected = "overflow usize")]
     fn zeros_row_major_panics_cleanly_on_dimension_overflow() {
         let _ = Mat::<f64>::zeros_row_major(usize::MAX, 2);
+    }
+
+    #[test]
+    fn try_from_elem_row_major_handles_alignment_signed_zero_nan_and_errors() {
+        // Exact +0.0 fast path (f64 and f32).
+        let z64 = Mat::<f64>::try_from_elem_row_major(4, 5, 0.0).unwrap();
+        assert_eq!(z64.layout(), Layout::RowMajor);
+        assert_eq!(z64.shape(), (4, 5));
+        let zs64 = z64.try_as_row_major_slice().unwrap();
+        assert_eq!(zs64.as_ptr().addr() % 64, 0);
+        assert!(zs64.iter().all(|v| v.to_bits() == 0));
+
+        let z32 = Mat::<f32>::try_from_elem_row_major(3, 4, 0.0).unwrap();
+        assert_eq!(z32.layout(), Layout::RowMajor);
+        assert_eq!(
+            z32.try_as_row_major_slice().unwrap().as_ptr().addr() % 64,
+            0
+        );
+        assert!(
+            z32.try_as_row_major_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.to_bits() == 0)
+        );
+
+        // Negative zero must preserve sign bit (must not take the zero-page path).
+        let nz64 = Mat::<f64>::try_from_elem_row_major(3, 5, -0.0).unwrap();
+        assert_eq!(nz64.layout(), Layout::RowMajor);
+        assert!(
+            nz64.try_as_row_major_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.to_bits() == (-0.0_f64).to_bits())
+        );
+
+        let nz32 = Mat::<f32>::try_from_elem_row_major(2, 3, -0.0).unwrap();
+        assert!(
+            nz32.try_as_row_major_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.to_bits() == (-0.0_f32).to_bits())
+        );
+
+        // Nonzero and custom NaN bit patterns preserved bit-for-bit.
+        let filled = Mat::<f64>::try_from_elem_row_major(5, 3, 3.25).unwrap();
+        assert_eq!(filled.layout(), Layout::RowMajor);
+        assert_eq!(
+            filled.try_as_row_major_slice().unwrap().as_ptr().addr() % 64,
+            0
+        );
+        assert!(
+            filled
+                .try_as_row_major_slice()
+                .unwrap()
+                .iter()
+                .all(|&v| v == 3.25)
+        );
+
+        let payload = f64::from_bits(0x7ff8_0000_0000_0123);
+        let nans = Mat::<f64>::try_from_elem_row_major(2, 2, payload).unwrap();
+        assert!(
+            nans.try_as_row_major_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.to_bits() == payload.to_bits())
+        );
+
+        // Empty shapes succeed with zero allocations.
+        for (m, n) in [(0, 0), (0, usize::MAX), (usize::MAX, 0)] {
+            let empty = Mat::<f64>::try_from_elem_row_major(m, n, 7.0).unwrap();
+            assert_eq!(empty.layout(), Layout::RowMajor);
+            assert_eq!(empty.shape(), (m, n));
+            assert!(empty.is_empty());
+        }
+
+        // Dimension overflow and excessive allocation fail closed.
+        assert!(matches!(
+            Mat::<f64>::try_from_elem_row_major(usize::MAX, 2, 1.0),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            Mat::<f64>::try_from_elem_row_major(usize::MAX, 1, 1.0),
+            Err(Error::AllocationFailed { .. })
+        ));
+        assert!(matches!(
+            Mat::<f64>::try_from_elem_row_major(usize::MAX, 1, 0.0),
+            Err(Error::AllocationFailed { .. })
+        ));
     }
 
     #[cfg(feature = "serde")]

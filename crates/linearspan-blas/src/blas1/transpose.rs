@@ -299,6 +299,258 @@ pub fn transpose_tile_row_to_col_widening<T: Float>(
     transpose_tile_col_to_row_unchecked(src.transpose(), dst.transpose_mut(), Float::to_f64)
 }
 
+#[cold]
+#[inline(never)]
+fn err_stb_invalid(detail: String) -> Error {
+    Error::InvalidInput { detail }
+}
+
+#[cold]
+#[inline(never)]
+fn err_stb_dim(context: &'static str, expected: usize, actual: usize) -> Error {
+    Error::DimensionMismatch {
+        context: context.to_owned(),
+        expected,
+        actual,
+    }
+}
+
+#[inline]
+fn validate_stb_geometry<const B: usize>(
+    nrows: usize,
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+    context: &'static str,
+) -> Result<(usize, usize)> {
+    if !matches!(B, 4 | 8 | 16) {
+        return Err(err_stb_invalid(format!(
+            "{context}: unsupported STb tile width B={B} (expected 4, 8, or 16)"
+        )));
+    }
+    if b_len > B {
+        return Err(err_stb_invalid(format!(
+            "{context}: b_len ({b_len}) exceeds tile width B ({B})"
+        )));
+    }
+    let c_end = c0
+        .checked_add(b_len)
+        .ok_or_else(|| err_stb_invalid(format!("{context}: c0 + b_len overflows usize")))?;
+    if c_end > row_stride {
+        return Err(err_stb_invalid(format!(
+            "{context}: column span {c0}..{c_end} exceeds row_stride ({row_stride})"
+        )));
+    }
+    let tile_len = nrows
+        .checked_mul(B)
+        .ok_or_else(|| err_stb_invalid(format!("{context}: nrows * B overflows usize")))?;
+    let min_rm_len = if nrows == 0 {
+        0
+    } else {
+        (nrows - 1)
+            .checked_mul(row_stride)
+            .and_then(|base| base.checked_add(c_end))
+            .ok_or_else(|| err_stb_invalid(format!("{context}: row-major span overflows usize")))?
+    };
+    Ok((tile_len, min_rm_len))
+}
+
+#[inline]
+fn pack_row_major_to_stb_scalar<const B: usize>(
+    src: &[f64],
+    nrows: usize,
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+    pad_bits: u64,
+    dst_tile: &mut [f64],
+) {
+    let (dst_rows, _) = dst_tile[..nrows * B].as_chunks_mut::<B>();
+    if b_len == B {
+        let (quads, rem) = dst_rows.as_chunks_mut::<4>();
+        for (g, q) in quads.iter_mut().enumerate() {
+            let base = g * 4 * row_stride + c0;
+            for (k, d_row) in q.iter_mut().enumerate() {
+                d_row.copy_from_slice(&src[base + k * row_stride..base + k * row_stride + B]);
+            }
+        }
+        let r0 = quads.len() * 4;
+        for (k, d_row) in rem.iter_mut().enumerate() {
+            let base = (r0 + k) * row_stride + c0;
+            d_row.copy_from_slice(&src[base..base + B]);
+        }
+        return;
+    }
+    let pad_row = [f64::from_bits(pad_bits); B];
+    for (r, d_row) in dst_rows.iter_mut().enumerate() {
+        let base = r * row_stride + c0;
+        d_row[..b_len].copy_from_slice(&src[base..base + b_len]);
+        d_row[b_len..B].copy_from_slice(&pad_row[b_len..B]);
+    }
+}
+
+#[inline]
+fn unpack_stb_to_row_major_scalar<const B: usize>(
+    src_tile: &[f64],
+    nrows: usize,
+    dst: &mut [f64],
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+) {
+    let (src_rows, _) = src_tile[..nrows * B].as_chunks::<B>();
+    if b_len == B {
+        let (quads, rem) = src_rows.as_chunks::<4>();
+        for (g, q) in quads.iter().enumerate() {
+            let base = g * 4 * row_stride + c0;
+            for (k, s_row) in q.iter().enumerate() {
+                dst[base + k * row_stride..base + k * row_stride + B].copy_from_slice(s_row);
+            }
+        }
+        let r0 = quads.len() * 4;
+        for (k, s_row) in rem.iter().enumerate() {
+            let base = (r0 + k) * row_stride + c0;
+            dst[base..base + B].copy_from_slice(s_row);
+        }
+        return;
+    }
+    for (r, s_row) in src_rows.iter().enumerate() {
+        let base = r * row_stride + c0;
+        dst[base..base + b_len].copy_from_slice(&s_row[..b_len]);
+    }
+}
+
+/// Pack a `(nrows, b_len)` column strip starting at column `c0` from row-major `src` (with row
+/// stride `row_stride`) into a contiguous `STb` tile `dst_tile` of fixed lane width `B`
+/// (`B ∈ {4, 8, 16}`), filling inactive tail lanes `b_len..B` with raw `pad_bits`.
+///
+/// Moves raw 64-bit bit patterns without floating-point conversion, preserving signaling and quiet
+/// `NaN` payloads, `-0.0`, `±Inf`, and subnormals bit-for-bit across scalar, AVX2, AVX-512, and
+/// AArch64 NEON backends. Performs strictly `0` heap allocations and leaves `dst_tile` completely
+/// untouched on any error.
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::{pack_row_major_to_stb_tile, unpack_stb_tile_to_row_major};
+/// use linearspan_core::Error;
+///
+/// let src = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]; // 2 x 3 row-major
+/// let mut tile = [0.0_f64; 2 * 4];
+/// let pad = f64::to_bits(-0.0);
+/// pack_row_major_to_stb_tile::<4>(&src, 2, 3, 1, 2, pad, &mut tile)?;
+/// assert_eq!(tile[0], 2.0);
+/// assert_eq!(tile[1], 3.0);
+/// assert_eq!(tile[2].to_bits(), pad);
+///
+/// let mut dst = [9.0_f64; 6];
+/// unpack_stb_tile_to_row_major::<4>(&tile, 2, &mut dst, 3, 1, 2)?;
+/// assert_eq!(dst, [9.0, 2.0, 3.0, 9.0, 5.0, 6.0]);
+/// # Ok::<(), Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] if `B ∉ {4, 8, 16}`, `b_len > B`, `c0 + b_len > row_stride`,
+/// or any span calculation overflows `usize`; or [`Error::DimensionMismatch`] if `src` or
+/// `dst_tile` is shorter than the active span.
+#[inline]
+pub fn pack_row_major_to_stb_tile<const B: usize>(
+    src: &[f64],
+    nrows: usize,
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+    pad_bits: u64,
+    dst_tile: &mut [f64],
+) -> Result<()> {
+    let (tile_len, min_rm_len) =
+        validate_stb_geometry::<B>(nrows, row_stride, c0, b_len, "pack_row_major_to_stb_tile")?;
+    if src.len() < min_rm_len {
+        return Err(err_stb_dim(
+            "pack_row_major_to_stb_tile src length",
+            min_rm_len,
+            src.len(),
+        ));
+    }
+    if dst_tile.len() < tile_len {
+        return Err(err_stb_dim(
+            "pack_row_major_to_stb_tile dst_tile length",
+            tile_len,
+            dst_tile.len(),
+        ));
+    }
+    if nrows == 0 {
+        return Ok(());
+    }
+    if b_len == 0 {
+        let pad_row = [f64::from_bits(pad_bits); B];
+        for row in dst_tile[..tile_len].as_chunks_mut::<B>().0 {
+            row.copy_from_slice(&pad_row);
+        }
+        return Ok(());
+    }
+    if crate::simd::try_pack_row_major_to_stb_simd::<B>(
+        src, nrows, row_stride, c0, b_len, pad_bits, dst_tile,
+    ) {
+        return Ok(());
+    }
+    pack_row_major_to_stb_scalar::<B>(src, nrows, row_stride, c0, b_len, pad_bits, dst_tile);
+    Ok(())
+}
+
+/// Unpack the active `(nrows, b_len)` lanes from a contiguous `STb` tile `src_tile` of fixed lane
+/// width `B` (`B ∈ {4, 8, 16}`) back into columns `c0..c0 + b_len` of row-major `dst` (with row
+/// stride `row_stride`), leaving tail lanes `b_len..B` ignored and all elements outside
+/// `0..nrows × c0..c0 + b_len` untouched.
+///
+/// Moves raw 64-bit bit patterns without floating-point conversion, preserving signaling and quiet
+/// `NaN` payloads, `-0.0`, `±Inf`, and subnormals bit-for-bit across scalar, AVX2, AVX-512, and
+/// AArch64 NEON backends. Performs strictly `0` heap allocations and leaves `dst` completely
+/// untouched on any error.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] if `B ∉ {4, 8, 16}`, `b_len > B`, `c0 + b_len > row_stride`,
+/// or any span calculation overflows `usize`; or [`Error::DimensionMismatch`] if `src_tile` or
+/// `dst` is shorter than the active span.
+#[inline]
+pub fn unpack_stb_tile_to_row_major<const B: usize>(
+    src_tile: &[f64],
+    nrows: usize,
+    dst: &mut [f64],
+    row_stride: usize,
+    c0: usize,
+    b_len: usize,
+) -> Result<()> {
+    let (tile_len, min_rm_len) =
+        validate_stb_geometry::<B>(nrows, row_stride, c0, b_len, "unpack_stb_tile_to_row_major")?;
+    if src_tile.len() < tile_len {
+        return Err(err_stb_dim(
+            "unpack_stb_tile_to_row_major src_tile length",
+            tile_len,
+            src_tile.len(),
+        ));
+    }
+    if dst.len() < min_rm_len {
+        return Err(err_stb_dim(
+            "unpack_stb_tile_to_row_major dst length",
+            min_rm_len,
+            dst.len(),
+        ));
+    }
+    if nrows == 0 || b_len == 0 {
+        return Ok(());
+    }
+    if crate::simd::try_unpack_stb_to_row_major_simd::<B>(
+        src_tile, nrows, dst, row_stride, c0, b_len,
+    ) {
+        return Ok(());
+    }
+    unpack_stb_to_row_major_scalar::<B>(src_tile, nrows, dst, row_stride, c0, b_len);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use linearspan_core::{Error, Mat, MatMut, MatRef};
@@ -841,5 +1093,201 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn verify_stb_for_width<const B: usize>() {
+        use super::{
+            pack_row_major_to_stb_scalar, pack_row_major_to_stb_tile, unpack_stb_tile_to_row_major,
+            unpack_stb_to_row_major_scalar,
+        };
+
+        let nrows_list: &[usize] = if cfg!(miri) {
+            &[0, 1, 3, 4, 7, 17]
+        } else {
+            &[0, 1, 3, 4, 7, 17, 65]
+        };
+        let strides: &[usize] = if cfg!(miri) {
+            &[B, B + 5, 64]
+        } else {
+            &[B, B + 5, 64, 65, 4096]
+        };
+        let pad_bits = 0x7ff0_0000_0000_0123_u64; // signaling NaN sentinel
+        let guard = f64::from_bits(0xfff8_0000_dead_beef);
+
+        for &nrows in nrows_list {
+            for &row_stride in strides {
+                if row_stride < B {
+                    continue;
+                }
+                let c0_list: &[usize] = if row_stride > B {
+                    &[0, 1, row_stride - B]
+                } else {
+                    &[0]
+                };
+                for &c0 in c0_list {
+                    for b_len in 0..=B {
+                        if c0 + b_len > row_stride {
+                            continue;
+                        }
+                        let min_rm = if nrows == 0 {
+                            0
+                        } else {
+                            (nrows - 1) * row_stride + c0 + b_len
+                        };
+                        let tile_len = nrows * B;
+                        let mut src = vec![guard; min_rm];
+                        for r in 0..nrows {
+                            for c in 0..b_len {
+                                src[r * row_stride + c0 + c] = special_f64(r * 31 + c * 13 + b_len);
+                            }
+                        }
+
+                        // Tight exact-length slices + trailing guard verification.
+                        let mut tile_got = vec![guard; tile_len + 3];
+                        let mut tile_ref = vec![guard; tile_len + 3];
+                        pack_row_major_to_stb_tile::<B>(
+                            &src,
+                            nrows,
+                            row_stride,
+                            c0,
+                            b_len,
+                            pad_bits,
+                            &mut tile_got,
+                        )
+                        .unwrap();
+                        if nrows > 0 && b_len == 0 {
+                            for v in &mut tile_ref[..tile_len] {
+                                *v = f64::from_bits(pad_bits);
+                            }
+                        } else if nrows > 0 {
+                            pack_row_major_to_stb_scalar::<B>(
+                                &src,
+                                nrows,
+                                row_stride,
+                                c0,
+                                b_len,
+                                pad_bits,
+                                &mut tile_ref,
+                            );
+                        }
+                        for (g, w) in tile_got.iter().zip(&tile_ref) {
+                            assert_eq!(
+                                g.to_bits(),
+                                w.to_bits(),
+                                "pack B={B} nrows={nrows} rs={row_stride} c0={c0} b_len={b_len}"
+                            );
+                        }
+
+                        // Unpack round-trip preserves exact bit patterns and untouched guards.
+                        let mut dst_got = vec![guard; min_rm + 2];
+                        let mut dst_ref = vec![guard; min_rm + 2];
+                        unpack_stb_tile_to_row_major::<B>(
+                            &tile_got[..tile_len],
+                            nrows,
+                            &mut dst_got[..min_rm],
+                            row_stride,
+                            c0,
+                            b_len,
+                        )
+                        .unwrap();
+                        if nrows > 0 && b_len > 0 {
+                            unpack_stb_to_row_major_scalar::<B>(
+                                &tile_got[..tile_len],
+                                nrows,
+                                &mut dst_ref[..min_rm],
+                                row_stride,
+                                c0,
+                                b_len,
+                            );
+                        }
+                        for (g, w) in dst_got.iter().zip(&dst_ref) {
+                            assert_eq!(
+                                g.to_bits(),
+                                w.to_bits(),
+                                "unpack B={B} nrows={nrows} rs={row_stride} c0={c0} b_len={b_len}"
+                            );
+                        }
+                        for r in 0..nrows {
+                            for c in 0..b_len {
+                                assert_eq!(
+                                    dst_got[r * row_stride + c0 + c].to_bits(),
+                                    src[r * row_stride + c0 + c].to_bits()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stb_pack_unpack_bit_exact_and_fail_closed() {
+        use super::{pack_row_major_to_stb_tile, unpack_stb_tile_to_row_major};
+
+        verify_stb_for_width::<4>();
+        verify_stb_for_width::<8>();
+        verify_stb_for_width::<16>();
+
+        // Fail-closed validation leaves destination buffers untouched.
+        let mut dst = [42.0_f64; 16];
+        let saved = dst;
+        assert!(matches!(
+            pack_row_major_to_stb_tile::<3>(&[1.0; 16], 2, 4, 0, 3, 0, &mut dst),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            unpack_stb_tile_to_row_major::<5>(&[1.0; 16], 2, &mut dst, 4, 0, 4),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            pack_row_major_to_stb_tile::<4>(&[1.0; 16], 2, 8, 0, 5, 0, &mut dst),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            pack_row_major_to_stb_tile::<4>(&[1.0; 16], 2, 4, 2, 3, 0, &mut dst),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            pack_row_major_to_stb_tile::<4>(&[1.0; 16], usize::MAX, 4, 0, 4, 0, &mut dst),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            pack_row_major_to_stb_tile::<4>(&[1.0; 16], 2, 4, usize::MAX, 1, 0, &mut dst),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            pack_row_major_to_stb_tile::<4>(&[1.0; 7], 2, 4, 0, 4, 0, &mut dst),
+            Err(Error::DimensionMismatch {
+                expected: 8,
+                actual: 7,
+                ..
+            })
+        ));
+        assert!(matches!(
+            pack_row_major_to_stb_tile::<4>(&[1.0; 8], 2, 4, 0, 4, 0, &mut dst[..7]),
+            Err(Error::DimensionMismatch {
+                expected: 8,
+                actual: 7,
+                ..
+            })
+        ));
+        assert!(matches!(
+            unpack_stb_tile_to_row_major::<4>(&[1.0; 7], 2, &mut dst, 4, 0, 4),
+            Err(Error::DimensionMismatch {
+                expected: 8,
+                actual: 7,
+                ..
+            })
+        ));
+        assert!(matches!(
+            unpack_stb_tile_to_row_major::<4>(&[1.0; 8], 2, &mut dst[..7], 4, 0, 4),
+            Err(Error::DimensionMismatch {
+                expected: 8,
+                actual: 7,
+                ..
+            })
+        ));
+        assert_eq!(dst, saved);
     }
 }
