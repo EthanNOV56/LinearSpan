@@ -890,10 +890,11 @@ impl ColPivQr {
         if width == 0 {
             return Ok(out);
         }
-        let mut ws = Workspace::new();
-        let t = self.wy_orthogonal(&mut ws)?;
-        let par = auto_gemm_par(self.nrows, width, t.ncols());
-        self.q_cols_with_t(t.as_ref(), range, out.as_mut(), par, &mut ws)?;
+        linearspan_core::arena::with_tls_workspace(|ws| {
+            let t = self.wy_orthogonal(ws)?;
+            let par = auto_gemm_par(self.nrows, width, t.ncols());
+            self.q_cols_with_t(t.as_ref(), range, out.as_mut(), par, ws)
+        })?;
         Ok(out)
     }
 
@@ -1039,12 +1040,13 @@ impl ColPivQr {
             validate_finite_mat_named("rhs", rhs)?;
         }
         let mut out = Mat::<f64>::try_zeros(self.nrows, rhs.ncols())?;
-        let mut ws = Workspace::new();
-        if self.taus.len() <= QR_NB {
-            let _ = self.wy_orthogonal(&mut ws)?;
-        }
-        let par = auto_gemm_par(self.nrows, rhs.ncols(), self.taus.len());
-        self.apply_q_into_checked(rhs, out.as_mut(), false, fast, par, &mut ws)?;
+        linearspan_core::arena::with_tls_workspace(|ws| {
+            if self.taus.len() <= QR_NB {
+                let _ = self.wy_orthogonal(ws)?;
+            }
+            let par = auto_gemm_par(self.nrows, rhs.ncols(), self.taus.len());
+            self.apply_q_into_checked(rhs, out.as_mut(), false, fast, par, ws)
+        })?;
         Ok(out)
     }
 
@@ -1105,12 +1107,13 @@ impl ColPivQr {
             validate_finite_mat_named("rhs", rhs)?;
         }
         let mut out = Mat::<f64>::try_zeros(self.nrows, rhs.ncols())?;
-        let mut ws = Workspace::new();
-        if self.taus.len() <= QR_NB {
-            let _ = self.wy_orthogonal(&mut ws)?;
-        }
-        let par = auto_gemm_par(self.nrows, rhs.ncols(), self.taus.len());
-        self.apply_q_into_checked(rhs, out.as_mut(), true, fast, par, &mut ws)?;
+        linearspan_core::arena::with_tls_workspace(|ws| {
+            if self.taus.len() <= QR_NB {
+                let _ = self.wy_orthogonal(ws)?;
+            }
+            let par = auto_gemm_par(self.nrows, rhs.ncols(), self.taus.len());
+            self.apply_q_into_checked(rhs, out.as_mut(), true, fast, par, ws)
+        })?;
         Ok(out)
     }
 

@@ -10,6 +10,12 @@
 > checks and migration schedule. The architecture and engineering requirements
 > remain in force.
 >
+> **SIMD backend update (2026-12-27).** Commit `479722c` (`v0.1.5`,
+> [#24](https://github.com/EthanNOV56/LinearSpan/issues/24)) generalized BLIS
+> `(MR, NR)` panel packing and added a runtime-dispatched `aarch64` NEON L1/L2/L3
+> backend alongside `x86_64` AVX2+FMA, and Wave 3 (`3ec1e96`, MSRV `1.89`) added
+> the runtime-dispatched `x86_64` AVX-512F+DQ+VL+FMA L1/L2/L3 backend.
+>
 > **Sibling crate extensions (2026-12-27).** Two default-OFF optional sibling crates extend the
 > four-layer DAG without altering existing tier edges or default dependencies:
 > [ADR-002](ADR-002-orthogonal-vml-sibling-crate.md) adds zero-dependency `linearspan-vml` as an
@@ -60,10 +66,11 @@ Three downstream pure-Rust scientific computing ecosystems (`arborsum`, `statoxi
    64B-aligned `Workspace` and `*_into`/`*_in_place` APIs verified via `CountingAllocator == 0`.
 7. **Quarantined `unsafe` + SIMD policy:** Permanent `#![forbid(unsafe_code)]` on
    `linearspan-dense`, `linearspan-sparse`, `linearspan`, and `linearspan-bench`. Strictly
-   allowlisted `unsafe` in `linearspan-core` (64B aligned allocation) and `linearspan-blas`
-   (runtime-dispatched `x86_64` AVX2+FMA microkernels), with a pure-safe scalar fallback
+   allowlisted `unsafe` in `linearspan-core` (64B aligned allocation), `linearspan-blas`,
+   `linearspan-fft`, and `linearspan-vml` (runtime-dispatched `x86_64` AVX2+FMA, `x86_64`
+   AVX-512F+DQ+VL+FMA, and `aarch64` NEON microkernels), with a pure-safe scalar fallback
    (`--no-default-features`), `mul_add` scalar oracle parity, and Miri strict-provenance +
-   Miri AVX2 verification.
+   Miri AVX2 / AVX-512 / cross-arch `aarch64` verification.
 8. **Pure-linalg MVP scope:** Includes Cholesky, LU, Blocked/ColPiv/Small/Givens QR, Thin
    SVD, SymEig, GenSymEig, Real Schur / Francis QR, Lyapunov/Sylvester/Woodbury/Kron/Khatri-Rao,
    relative-offset CSR/CSC, SpMV/SpMM, Jacobi-PCG, AMD ordering, Simplicial Sparse Cholesky,

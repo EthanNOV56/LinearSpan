@@ -26,8 +26,8 @@ use linearspan_blas::{
 };
 use linearspan_core::{
     Col, ColMut, ColRef, Error, ExactAccumulator, Execution, Mat, MatMut, MatRef, Par, Result,
-    Workspace, WorkspaceFrame, auto_factor_par, auto_gemm_par, two_prod, validate_finite_mat_named,
-    validate_finite_slice_named,
+    Workspace, WorkspaceFrame, arena::with_tls_workspace, auto_factor_par, auto_gemm_par, two_prod,
+    validate_finite_mat_named, validate_finite_slice_named,
 };
 
 use crate::{
@@ -551,7 +551,7 @@ impl Cholesky {
         let n = validate_non_empty_square_mat("Cholesky::factor", a)?;
         let init_parallel = disjoint_square_spans(a) && panel::dag_workers(n, true, par) > 1;
         let finish = |mut l: Mat<f64>| {
-            Self::factor_prepared(l.as_mut(), Some(a), false, par, &mut Workspace::new())?;
+            with_tls_workspace(|ws| Self::factor_prepared(l.as_mut(), Some(a), false, par, ws))?;
             Ok(Self { l })
         };
         if init_parallel {
@@ -812,8 +812,7 @@ impl Cholesky {
         check_dim_eq("Cholesky::solve_mat rhs rows", self.dim(), b.nrows())?;
         let mut out = Mat::<f64>::try_zeros(self.dim(), b.ncols())?;
         let par = auto_gemm_par(self.dim(), b.ncols(), self.dim());
-        let mut ws = Workspace::new();
-        self.solve_mat_into(b, out.as_mut(), par, &mut ws)?;
+        with_tls_workspace(|ws| self.solve_mat_into(b, out.as_mut(), par, ws))?;
         Ok(out)
     }
 
@@ -904,12 +903,13 @@ impl Cholesky {
         }
         out.as_mut().copy_from(b)?;
         let par = auto_gemm_par(n, b.ncols(), n);
-        let mut ws = Workspace::new();
-        if LOWER {
-            trsm_lower_left_in_place(self.l.as_ref(), out.as_mut(), par, &mut ws)?;
-        } else {
-            trsm_lower_t_left_in_place(self.l.as_ref(), out.as_mut(), par, &mut ws)?;
-        }
+        with_tls_workspace(|ws| {
+            if LOWER {
+                trsm_lower_left_in_place(self.l.as_ref(), out.as_mut(), par, ws)
+            } else {
+                trsm_lower_t_left_in_place(self.l.as_ref(), out.as_mut(), par, ws)
+            }
+        })?;
         validate_finite_mat_named("out", out.as_ref()).map_err(|_| {
             Error::NumericalInstability {
                 detail: err.to_owned(),
@@ -973,12 +973,13 @@ impl Cholesky {
     pub fn inverse(&self) -> Result<Mat<f64>> {
         let n = self.dim();
         let par = auto_gemm_par(n, n, n);
-        let mut ws = Workspace::new();
         let mut l_inv = Mat::<f64>::try_zeros(n, n)?;
         (0..n).for_each(|i| l_inv[(i, i)] = 1.0);
-        trsm_lower_left_in_place(self.l.as_ref(), l_inv.as_mut(), par, &mut ws)?;
         let mut inv = Mat::<f64>::try_zeros(n, n)?;
-        gram_xtx_into(inv.as_mut(), l_inv.as_ref(), par, &mut ws)?;
+        with_tls_workspace(|ws| {
+            trsm_lower_left_in_place(self.l.as_ref(), l_inv.as_mut(), par, ws)?;
+            gram_xtx_into(inv.as_mut(), l_inv.as_ref(), par, ws)
+        })?;
         validate_finite_mat_named("inverse", inv.as_ref()).map_err(|_| {
             Error::NumericalInstability {
                 detail: "Cholesky::inverse overflowed finite f64 range".to_owned(),
@@ -1364,8 +1365,7 @@ impl EquilibratedCholesky {
         check_dim_eq("EquilibratedCholesky::solve_mat rhs rows", n, b.nrows())?;
         let mut out = Mat::<f64>::try_zeros(n, b.ncols())?;
         let par = auto_gemm_par(n, b.ncols(), n);
-        let mut ws = Workspace::new();
-        self.solve_mat_into(b, out.as_mut(), par, &mut ws)?;
+        with_tls_workspace(|ws| self.solve_mat_into(b, out.as_mut(), par, ws))?;
         Ok(out)
     }
 

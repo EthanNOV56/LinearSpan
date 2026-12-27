@@ -25,8 +25,9 @@ import ecosystem_plan as plan
 
 
 class BenchmarkLicenseTests(unittest.TestCase):
-    libraries = ("linearspan", "linearspan-core", "linearspan-blas",
-                 "linearspan-dense", "linearspan-sparse")
+    libraries = ("linearspan", "linearspan-core", "linearspan-vml",
+                 "linearspan-blas", "linearspan-fft", "linearspan-dense",
+                 "linearspan-sparse")
     exceptions = {"option-ext@0.2.0": "MPL-2.0",
                   "webpki-roots@1.0.12": "CDLA-Permissive-2.0"}
 
