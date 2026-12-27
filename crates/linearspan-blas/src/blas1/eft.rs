@@ -467,12 +467,15 @@ mod tests {
     fn dd_add_lanes_rescues_top_binade_and_rejects_errors_atomically() {
         // Top-binade rescue: `s = a + b = 1.5 * 2^1023` is finite, but raw `s - a` overflows
         // `f64::MAX`, producing `NaN` without exact 0.25 / 4.0 power-of-two rescaling.
-        let a_edge = -2.0_f64.powi(1022) + 2.0_f64.powi(970);
+        // Construct exact powers of two via IEEE-754 bits so Miri `f64::powi` fuzzing cannot
+        // perturb the test's exact bit expectations.
+        let pow2 = |k: i32| f64::from_bits(((1023 + k) as u64) << 52);
+        let a_edge = -pow2(1022) + pow2(970);
         let mut hi = [a_edge, 1.0];
         let mut lo = [0.0, 0.0];
         dd_add_lanes_in_place(&mut hi, &mut lo, &[f64::MAX, 2.0]).unwrap();
-        assert_eq!(hi[0], 1.5 * 2.0_f64.powi(1023));
-        assert_eq!(lo[0], -2.0_f64.powi(970));
+        assert_eq!(hi[0], 1.5 * pow2(1023));
+        assert_eq!(lo[0], -pow2(970));
         assert_eq!(hi[1], 3.0);
         assert_eq!(lo[1], 0.0);
 

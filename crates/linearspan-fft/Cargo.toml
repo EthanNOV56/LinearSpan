@@ -1,0 +1,33 @@
+[package]
+name = "linearspan-fft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/linearspan-fft"
+readme = "README.md"
+description = "Pure-Rust PocketFFT-style FFT, RFFT, and DCT-II/III engine with zero external dependencies and quarantined SIMD backends"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["simd"]
+simd = []
+rayon = ["linearspan-core/rayon"]
+
+[dependencies]
+linearspan-core.workspace = true
+
+[[test]]
+name = "zero_alloc_fft"
+harness = false
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--html-in-header", "katex-header.html"]

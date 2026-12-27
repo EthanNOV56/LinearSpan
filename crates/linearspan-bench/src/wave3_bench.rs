@@ -77,12 +77,7 @@ impl Wave3Reporter {
         flops: Option<f64>,
         baseline: Baseline,
     ) {
-        let (base_id, base_ver) = match baseline {
-            Baseline::Faer => ("faer", "0.23.2"),
-            Baseline::PentaLdl => ("penta-ldl-proxy", "1"),
-            Baseline::GridPcg => ("jacobi-pcg-proxy", "1"),
-            Baseline::Amd => ("amd+strict", "0.2.2"),
-        };
+        let (base_id, base_ver) = baseline.id();
         if self.tsv {
             println!(
                 "wave3\t{}\t{}\t{label}\ttrue\t{}\t{}\t{}\t{}\t{base_id}\trequired\t{base_ver}\tpass\t{}\t{}\t{}\t{}",

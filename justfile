@@ -25,7 +25,7 @@ lint:
 
 # Run Clippy with SIMD disabled (verifies pure-safe scalar build path)
 lint-no-simd:
-    cargo clippy --no-default-features --features dense,sparse --all-targets -- -D warnings
+    cargo clippy --no-default-features --features dense,sparse,fft,vml --all-targets -- -D warnings
 
 # Audit dependencies, licenses, advisories, bans, and sources with cargo-deny
 deny:
@@ -63,7 +63,7 @@ test:
 
 # Run publishable workspace tests with SIMD disabled (verifies pure-safe scalar fallback at runtime)
 test-no-simd:
-    cargo test --no-default-features --features dense,sparse
+    cargo test --no-default-features --features dense,sparse,fft,vml
 
 # Run linearspan-core tests with the optional serde feature enabled
 test-serde:
@@ -73,18 +73,24 @@ test-serde:
 test-crate crate:
     cargo test -p {{crate}}
 
-# Run Miri with strict provenance across L0/L1 crates and L0 zero-alloc harness
+# Run Miri with strict provenance across L0/L1 crates and zero-alloc harnesses
 miri:
     MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib --test zero_alloc_arena
     MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
+    MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-fft --lib --test zero_alloc_fft
+    MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-vml --lib --test zero_alloc_vml
 
-# Run Miri with strict provenance and AVX2+FMA enabled across L1 SIMD kernels
+# Run Miri with strict provenance and AVX2+FMA enabled across L0/L1 SIMD kernels
 miri-avx2:
     RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
+    RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-fft --lib
+    RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-vml --lib
 
-# Run Miri with strict provenance and AVX-512+FMA enabled across L1 SIMD kernels
+# Run Miri with strict provenance and AVX-512+FMA enabled across L0/L1 SIMD kernels
 miri-avx512:
     RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
+    RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-fft --lib
+    RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-vml --lib
 
 # Run the full static verification gate sequentially
 check: fmt lint policy deny doc-check
@@ -105,6 +111,14 @@ bench-wave4:
 bench-pipelines:
     cargo run --release -p linearspan-bench -- --bench-pipelines
 
+# Run Wave 5 FFT / RFFT / DCT-II/III paired benchmarks
+bench-fft:
+    cargo run --release -p linearspan-bench -- --bench-fft
+
+# Run Wave 6 VML (exp, expm1, ln, log1p, sqrt) paired benchmarks
+bench-vml:
+    cargo run --release -p linearspan-bench -- --bench-vml
+
 # Equal-input Rust, NumPy and optional SciPy timings. The TSV goes to stdout, diagnostic JSON to stderr.
 bench-ecosystem *args:
     @cargo build --release -p linearspan-bench
@@ -121,6 +135,6 @@ bench-eigen *args:
     @{{env_var_or_default("CXX", "c++")}} -std=c++20 -O3 -DNDEBUG -march=native -fopenmp crates/linearspan-bench/eigen.cpp $(pkg-config --cflags --libs eigen3 CHOLMOD) -o "{{env_var_or_default("CARGO_TARGET_DIR", "target")}}/release/linearspan-eigen"
     @{{python}} -B tools/bench/benchmark_ecosystem.py --eigen {{args}}
 
-# List and build archives for all five publishable crates without uploading
+# List and build archives for all seven publishable crates without uploading
 publish-check:
     {{python}} -B tools/policy/check_packages.py

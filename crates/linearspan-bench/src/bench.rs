@@ -50,15 +50,19 @@ pub(crate) enum Baseline {
     PentaLdl,
     GridPcg,
     Amd,
+    ScalarFft,
+    StdLibm,
 }
 
 impl Baseline {
-    fn id(self) -> (&'static str, &'static str) {
+    pub(crate) fn id(self) -> (&'static str, &'static str) {
         match self {
             Self::Faer => ("faer", "0.23.2"),
             Self::PentaLdl => ("penta-ldl-proxy", "1"),
             Self::GridPcg => ("jacobi-pcg-proxy", "1"),
             Self::Amd => ("amd+strict", "0.2.2"),
+            Self::ScalarFft => ("scalar-fft-ref", "1"),
+            Self::StdLibm => ("std-libm", "1"),
         }
     }
 }

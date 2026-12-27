@@ -2,7 +2,9 @@
 resolver = "3"
 members = [
     "crates/linearspan-core",
+    "crates/linearspan-vml",
     "crates/linearspan-blas",
+    "crates/linearspan-fft",
     "crates/linearspan-dense",
     "crates/linearspan-sparse",
     "crates/linearspan",
@@ -10,7 +12,9 @@ members = [
 ]
 default-members = [
     "crates/linearspan-core",
+    "crates/linearspan-vml",
     "crates/linearspan-blas",
+    "crates/linearspan-fft",
     "crates/linearspan-dense",
     "crates/linearspan-sparse",
     "crates/linearspan",
@@ -30,7 +34,9 @@ categories = ["mathematics", "science", "algorithms"]
 [workspace.dependencies]
 # Internal workspace crates
 linearspan-core = { path = "crates/linearspan-core", version = "0.1.5" }
+linearspan-vml = { path = "crates/linearspan-vml", version = "0.1.5", default-features = false }
 linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.5", default-features = false }
+linearspan-fft = { path = "crates/linearspan-fft", version = "0.1.5", default-features = false }
 linearspan-dense = { path = "crates/linearspan-dense", version = "0.1.5", default-features = false }
 linearspan-sparse = { path = "crates/linearspan-sparse", version = "0.1.5", default-features = false }
 linearspan = { path = "crates/linearspan", version = "0.1.5" }

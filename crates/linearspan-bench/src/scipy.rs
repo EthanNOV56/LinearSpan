@@ -1,6 +1,8 @@
 //! Send exact binary64 fixtures to an independent NumPy/SciPy process.
 
 mod extended;
+mod fft;
+mod vml;
 mod wave4;
 
 use std::io::Write;
@@ -1016,5 +1018,7 @@ pub(crate) fn run() -> Result<bool, String> {
         "NumPy/SciPy oracle suite",
     )?;
     wave4::run_wave4_exact_and_scipy_oracles()?;
+    fft::run_fft_scipy_oracles()?;
+    vml::run_vml_scipy_oracles()?;
     Ok(true)
 }

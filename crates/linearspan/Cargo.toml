@@ -17,8 +17,21 @@ categories.workspace = true
 default = ["dense", "sparse", "simd"]
 dense = ["dep:linearspan-dense"]
 sparse = ["dep:linearspan-sparse"]
-simd = ["linearspan-blas/simd", "linearspan-dense?/simd", "linearspan-sparse?/simd"]
-rayon = ["linearspan-core/rayon", "linearspan-blas/rayon", "linearspan-dense?/rayon"]
+fft = ["dep:linearspan-fft"]
+vml = ["dep:linearspan-vml"]
+simd = [
+    "linearspan-blas/simd",
+    "linearspan-dense?/simd",
+    "linearspan-sparse?/simd",
+    "linearspan-fft?/simd",
+    "linearspan-vml?/simd",
+]
+rayon = [
+    "linearspan-core/rayon",
+    "linearspan-blas/rayon",
+    "linearspan-dense?/rayon",
+    "linearspan-fft?/rayon",
+]
 serde = ["linearspan-core/serde"]
 
 [dependencies]
@@ -26,6 +39,8 @@ linearspan-core.workspace = true
 linearspan-blas.workspace = true
 linearspan-dense = { workspace = true, optional = true }
 linearspan-sparse = { workspace = true, optional = true }
+linearspan-fft = { workspace = true, optional = true }
+linearspan-vml = { workspace = true, optional = true }
 
 [lints]
 workspace = true

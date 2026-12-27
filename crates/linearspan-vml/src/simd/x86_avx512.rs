@@ -1,0 +1,664 @@
+//! Quarantined `x86_64` AVX-512 (`avx512f + avx512dq + avx512vl + fma`, `8 x f64` / `16 x f32`)
+//! `SimdFloat` backend, Intel `0x55` heavy-license CPUID detection, and strict-provenance slice
+//! drivers.
+//!
+//! Uses exclusively Miri-supported AVX-512 intrinsics (zero `_mm512_permutexvar_*` or masked
+//! widening shims). Tails peel a single 256-bit `Avx2` vector (`4 x f64` / `8 x f32`) followed
+//! by hardware-FMA `Scalar` elements inside the same `#[target_feature]` driver (`0` past-the-end
+//! reads/writes).
+
+#![allow(
+    unsafe_code,
+    reason = "Quarantined runtime-checked x86_64 AVX-512 SimdFloat backend, CPUID heavy-license detection, and strict-provenance slice drivers."
+)]
+#![allow(
+    unused_unsafe,
+    reason = "AVX-512 intrinsics and __cpuid are safe when statically enabled (e.g. miri-avx512 or post-1.89) but require unsafe on baseline/MSRV 1.89 builds."
+)]
+
+use std::arch::x86_64::{
+    __m256, __m256d, __m512, __m512d, __m512i, __mmask8, __mmask16, _CMP_EQ_OQ, _CMP_GT_OQ,
+    _CMP_LT_OQ, _CMP_UNORD_Q, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_storeu_pd, _mm256_storeu_ps,
+    _mm512_add_epi32, _mm512_add_epi64, _mm512_add_pd, _mm512_add_ps, _mm512_and_pd, _mm512_and_ps,
+    _mm512_and_si512, _mm512_castpd_si512, _mm512_castps_si512, _mm512_castsi512_pd,
+    _mm512_castsi512_ps, _mm512_cmp_pd_mask, _mm512_cmp_ps_mask, _mm512_div_pd, _mm512_div_ps,
+    _mm512_fmadd_pd, _mm512_fmadd_ps, _mm512_fnmadd_pd, _mm512_fnmadd_ps, _mm512_loadu_pd,
+    _mm512_loadu_ps, _mm512_mask_blend_epi32, _mm512_mask_blend_epi64, _mm512_mask_blend_pd,
+    _mm512_mask_blend_ps, _mm512_mul_pd, _mm512_mul_ps, _mm512_set1_epi32, _mm512_set1_epi64,
+    _mm512_set1_pd, _mm512_set1_ps, _mm512_slli_epi32, _mm512_slli_epi64, _mm512_sqrt_pd,
+    _mm512_sqrt_ps, _mm512_srli_epi32, _mm512_srli_epi64, _mm512_storeu_pd, _mm512_storeu_ps,
+    _mm512_sub_epi32, _mm512_sub_epi64, _mm512_sub_pd, _mm512_sub_ps, _mm512_xor_pd, _mm512_xor_ps,
+};
+
+use super::scalar::{self, ScalarF32, ScalarF64};
+use super::x86_avx2::{Avx2F32, Avx2F64};
+use super::{SimdFloat, UnaryF32Op, UnaryF64Op};
+
+/// Runtime check for `x86_64` AVX-512 Foundation + DQ + VL + AVX2 + FMA support.
+#[inline]
+#[must_use]
+pub(crate) fn has_avx512() -> bool {
+    std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+}
+
+/// Portable CPUID check for Intel Skylake-SP / Cascade Lake / Cooper Lake
+/// (`GenuineIntel && family == 6 && model == 0x55`) carrying a heavy 512-bit P2 frequency license.
+#[inline]
+#[must_use]
+pub(super) fn cpuid_has_heavy_avx512_license() -> bool {
+    if cfg!(any(miri, target_env = "sgx")) {
+        return false;
+    }
+    // SAFETY: `x86_64` guarantees CPUID support and Miri/SGX are excluded above; register-only.
+    let i = unsafe { std::arch::x86_64::__cpuid(0) };
+    if i.eax < 1 || [i.ebx, i.edx, i.ecx].map(u32::to_le_bytes) != [*b"Genu", *b"ineI", *b"ntel"] {
+        return false;
+    }
+    // SAFETY: `i.eax >= 1` verified CPUID leaf 1 exists on this `x86_64` CPU; register-only.
+    let sig = unsafe { std::arch::x86_64::__cpuid(1) }.eax;
+    let bf = (sig >> 8) & 15;
+    let ef = (sig >> 20) & 255;
+    let bm = (sig >> 4) & 15;
+    let em = (sig >> 16) & 15;
+    let fam = if bf == 0x0f { bf + ef } else { bf };
+    let model = if bf == 6 || bf == 0x0f {
+        (em << 4) | bm
+    } else {
+        bm
+    };
+    fam == 6 && model == 0x55
+}
+
+/// `8 x f64` AVX-512 vector lane wrapper.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct Avx512F64(__m512d);
+
+/// `16 x f32` AVX-512 vector lane wrapper.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct Avx512F32(__m512);
+
+impl SimdFloat for Avx512F64 {
+    type Scalar = f64;
+    type ScalarBits = u64;
+    type Bits = __m512i;
+    type Mask = __mmask8;
+    const LANES: usize = 8;
+
+    #[inline(always)]
+    fn splat(v: f64) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_set1_pd(v) })
+    }
+
+    #[inline(always)]
+    fn splat_bits(v: u64) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_set1_epi64(v as i64) }
+    }
+
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_add_pd(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_sub_pd(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_mul_pd(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_div_pd(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    fn sqrt(self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_sqrt_pd(self.0) })
+    }
+
+    #[inline(always)]
+    fn neg(self) -> Self {
+        let sign = Self::splat(-0.0).0;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,avx512dq,...")]` drivers.
+        Self(unsafe { _mm512_xor_pd(self.0, sign) })
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        let mask = Self::from_bits(Self::splat_bits(u64::MAX >> 1)).0;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,avx512dq,...")]` drivers.
+        Self(unsafe { _mm512_and_pd(self.0, mask) })
+    }
+
+    #[inline(always)]
+    fn fmadd(self, b: Self, c: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...,fma")]` drivers.
+        Self(unsafe { _mm512_fmadd_pd(self.0, b.0, c.0) })
+    }
+
+    #[inline(always)]
+    fn fnmadd(self, b: Self, c: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...,fma")]` drivers.
+        Self(unsafe { _mm512_fnmadd_pd(self.0, b.0, c.0) })
+    }
+
+    #[inline(always)]
+    fn to_bits(self) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_castpd_si512(self.0) }
+    }
+
+    #[inline(always)]
+    fn from_bits(bits: __m512i) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_castsi512_pd(bits) })
+    }
+
+    #[inline(always)]
+    fn from_small_int(k: __m512i) -> Self {
+        // Magic bias 1.5 * 2^52 (`0x4338_0000_0000_0000`) produces bitwise identical output to
+        // `_mm512_cvtepi64_pd` for all `|k| <= 2^51` using only Miri-clean add/cast/sub ops.
+        const MAGIC_BITS: u64 = 0x4338_0000_0000_0000;
+        let biased = Self::bits_add(k, Self::splat_bits(MAGIC_BITS));
+        Self::from_bits(biased).sub(Self::splat(f64::from_bits(MAGIC_BITS)))
+    }
+
+    #[inline(always)]
+    fn bits_add(a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_add_epi64(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_sub(a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_sub_epi64(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_and(a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_and_si512(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_shr_u1(a: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_srli_epi64::<1>(a) }
+    }
+
+    #[inline(always)]
+    fn bits_shl_mant(a: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_slli_epi64::<52>(a) }
+    }
+
+    #[inline(always)]
+    fn bits_shr_u_mant(a: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_srli_epi64::<52>(a) }
+    }
+
+    #[inline(always)]
+    fn cmp_eq(self, rhs: Self) -> __mmask8 {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(self.0, rhs.0) }
+    }
+
+    #[inline(always)]
+    fn cmp_lt(self, rhs: Self) -> __mmask8 {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_cmp_pd_mask::<_CMP_LT_OQ>(self.0, rhs.0) }
+    }
+
+    #[inline(always)]
+    fn cmp_gt(self, rhs: Self) -> __mmask8 {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_cmp_pd_mask::<_CMP_GT_OQ>(self.0, rhs.0) }
+    }
+
+    #[inline(always)]
+    fn is_nan(self) -> __mmask8 {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_cmp_pd_mask::<_CMP_UNORD_Q>(self.0, self.0) }
+    }
+
+    #[inline(always)]
+    fn mask_or(a: __mmask8, b: __mmask8) -> __mmask8 {
+        a | b
+    }
+
+    #[inline(always)]
+    fn select(mask: __mmask8, if_true: Self, if_false: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_mask_blend_pd(mask, if_false.0, if_true.0) })
+    }
+
+    #[inline(always)]
+    fn select_bits(mask: __mmask8, if_true: __m512i, if_false: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_mask_blend_epi64(mask, if_false, if_true) }
+    }
+}
+
+impl SimdFloat for Avx512F32 {
+    type Scalar = f32;
+    type ScalarBits = u32;
+    type Bits = __m512i;
+    type Mask = __mmask16;
+    const LANES: usize = 16;
+
+    #[inline(always)]
+    fn splat(v: f32) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_set1_ps(v) })
+    }
+
+    #[inline(always)]
+    fn splat_bits(v: u32) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_set1_epi32(v as i32) }
+    }
+
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_add_ps(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_sub_ps(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_mul_ps(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_div_ps(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    fn sqrt(self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_sqrt_ps(self.0) })
+    }
+
+    #[inline(always)]
+    fn neg(self) -> Self {
+        let sign = Self::splat(-0.0).0;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,avx512dq,...")]` drivers.
+        Self(unsafe { _mm512_xor_ps(self.0, sign) })
+    }
+
+    #[inline(always)]
+    fn abs(self) -> Self {
+        let mask = Self::from_bits(Self::splat_bits(u32::MAX >> 1)).0;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,avx512dq,...")]` drivers.
+        Self(unsafe { _mm512_and_ps(self.0, mask) })
+    }
+
+    #[inline(always)]
+    fn fmadd(self, b: Self, c: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...,fma")]` drivers.
+        Self(unsafe { _mm512_fmadd_ps(self.0, b.0, c.0) })
+    }
+
+    #[inline(always)]
+    fn fnmadd(self, b: Self, c: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...,fma")]` drivers.
+        Self(unsafe { _mm512_fnmadd_ps(self.0, b.0, c.0) })
+    }
+
+    #[inline(always)]
+    fn to_bits(self) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_castps_si512(self.0) }
+    }
+
+    #[inline(always)]
+    fn from_bits(bits: __m512i) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_castsi512_ps(bits) })
+    }
+
+    #[inline(always)]
+    fn from_small_int(k: __m512i) -> Self {
+        // Magic bias 1.5 * 2^23 (`0x4b40_0000`) converts signed two's-complement 32-bit lanes
+        // with `|k| <= 2^22` exactly using only Miri-clean add/cast/sub ops.
+        const MAGIC_BITS: u32 = 0x4b40_0000;
+        let biased = Self::bits_add(k, Self::splat_bits(MAGIC_BITS));
+        Self::from_bits(biased).sub(Self::splat(f32::from_bits(MAGIC_BITS)))
+    }
+
+    #[inline(always)]
+    fn bits_add(a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_add_epi32(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_sub(a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_sub_epi32(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_and(a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_and_si512(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_shr_u1(a: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_srli_epi32::<1>(a) }
+    }
+
+    #[inline(always)]
+    fn bits_shl_mant(a: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_slli_epi32::<23>(a) }
+    }
+
+    #[inline(always)]
+    fn bits_shr_u_mant(a: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_srli_epi32::<23>(a) }
+    }
+
+    #[inline(always)]
+    fn cmp_eq(self, rhs: Self) -> __mmask16 {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(self.0, rhs.0) }
+    }
+
+    #[inline(always)]
+    fn cmp_lt(self, rhs: Self) -> __mmask16 {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_LT_OQ>(self.0, rhs.0) }
+    }
+
+    #[inline(always)]
+    fn cmp_gt(self, rhs: Self) -> __mmask16 {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_GT_OQ>(self.0, rhs.0) }
+    }
+
+    #[inline(always)]
+    fn is_nan(self) -> __mmask16 {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(self.0, self.0) }
+    }
+
+    #[inline(always)]
+    fn mask_or(a: __mmask16, b: __mmask16) -> __mmask16 {
+        a | b
+    }
+
+    #[inline(always)]
+    fn select(mask: __mmask16, if_true: Self, if_false: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_mask_blend_ps(mask, if_false.0, if_true.0) })
+    }
+
+    #[inline(always)]
+    fn select_bits(mask: __mmask16, if_true: __m512i, if_false: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_mask_blend_epi32(mask, if_false, if_true) }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn loadu_pd8(src: &[f64; 8]) -> __m512d {
+    let ptr = src.as_ptr();
+    // SAFETY: `src` is a live shared `[f64; 8]` (64 initialized bytes with valid provenance);
+    // `_mm512_loadu_pd` requires no 64-byte alignment and `avx512f` is enabled.
+    unsafe { _mm512_loadu_pd(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn storeu_pd8(dst: &mut [f64; 8], vals: __m512d) {
+    let ptr = dst.as_mut_ptr();
+    // SAFETY: `dst` is an exclusive mutable `[f64; 8]` (64 writable bytes, unaliased);
+    // `_mm512_storeu_pd` requires no 64-byte alignment and `avx512f` is enabled.
+    unsafe { _mm512_storeu_pd(ptr, vals) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn loadu_pd4(src: &[f64; 4]) -> __m256d {
+    let ptr = src.as_ptr();
+    // SAFETY: `src` is a live shared `[f64; 4]` (32 initialized bytes with valid provenance);
+    // `_mm256_loadu_pd` requires no 32-byte alignment and `avx2` is enabled.
+    unsafe { _mm256_loadu_pd(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn storeu_pd4(dst: &mut [f64; 4], vals: __m256d) {
+    let ptr = dst.as_mut_ptr();
+    // SAFETY: `dst` is an exclusive mutable `[f64; 4]` (32 writable bytes, unaliased);
+    // `_mm256_storeu_pd` requires no 32-byte alignment and `avx2` is enabled.
+    unsafe { _mm256_storeu_pd(ptr, vals) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn loadu_ps16(src: &[f32; 16]) -> __m512 {
+    let ptr = src.as_ptr();
+    // SAFETY: `src` is a live shared `[f32; 16]` (64 initialized bytes with valid provenance);
+    // `_mm512_loadu_ps` requires no 64-byte alignment and `avx512f` is enabled.
+    unsafe { _mm512_loadu_ps(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn storeu_ps16(dst: &mut [f32; 16], vals: __m512) {
+    let ptr = dst.as_mut_ptr();
+    // SAFETY: `dst` is an exclusive mutable `[f32; 16]` (64 writable bytes, unaliased);
+    // `_mm512_storeu_ps` requires no 64-byte alignment and `avx512f` is enabled.
+    unsafe { _mm512_storeu_ps(ptr, vals) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn loadu_ps8(src: &[f32; 8]) -> __m256 {
+    let ptr = src.as_ptr();
+    // SAFETY: `src` is a live shared `[f32; 8]` (32 initialized bytes with valid provenance);
+    // `_mm256_loadu_ps` requires no 32-byte alignment and `avx2` is enabled.
+    unsafe { _mm256_loadu_ps(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn storeu_ps8(dst: &mut [f32; 8], vals: __m256) {
+    let ptr = dst.as_mut_ptr();
+    // SAFETY: `dst` is an exclusive mutable `[f32; 8]` (32 writable bytes, unaliased);
+    // `_mm256_storeu_ps` requires no 32-byte alignment and `avx2` is enabled.
+    unsafe { _mm256_storeu_ps(ptr, vals) }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn map_f64_into_impl<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op: Op) {
+    let (s16, s_tail) = src.as_chunks::<16>();
+    let (d16, d_tail) = dst.as_chunks_mut::<16>();
+    for (sb, db) in s16.iter().zip(d16) {
+        let sc = sb.as_chunks::<8>().0;
+        let dc = db.as_chunks_mut::<8>().0;
+        let v0 = Avx512F64(loadu_pd8(&sc[0]));
+        let v1 = Avx512F64(loadu_pd8(&sc[1]));
+        let r0 = op.eval(v0);
+        let r1 = op.eval(v1);
+        storeu_pd8(&mut dc[0], r0.0);
+        storeu_pd8(&mut dc[1], r1.0);
+    }
+    let (s8, s_tail4) = s_tail.as_chunks::<8>();
+    let (d8, d_tail4) = d_tail.as_chunks_mut::<8>();
+    for (sc, dc) in s8.iter().zip(d8) {
+        let r = op.eval(Avx512F64(loadu_pd8(sc)));
+        storeu_pd8(dc, r.0);
+    }
+    let (s4, s_rem) = s_tail4.as_chunks::<4>();
+    let (d4, d_rem) = d_tail4.as_chunks_mut::<4>();
+    for (sc, dc) in s4.iter().zip(d4) {
+        let r = op.eval(Avx2F64::from_raw(loadu_pd4(sc)));
+        storeu_pd4(dc, r.into_raw());
+    }
+    for (&x, y) in s_rem.iter().zip(d_rem) {
+        *y = op.eval(ScalarF64(x)).0;
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn map_f64_in_place_impl<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
+    let (b16, tail) = buf.as_chunks_mut::<16>();
+    for blk in b16 {
+        let c = blk.as_chunks_mut::<8>().0;
+        let v0 = Avx512F64(loadu_pd8(&c[0]));
+        let v1 = Avx512F64(loadu_pd8(&c[1]));
+        let r0 = op.eval(v0);
+        let r1 = op.eval(v1);
+        storeu_pd8(&mut c[0], r0.0);
+        storeu_pd8(&mut c[1], r1.0);
+    }
+    let (b8, tail4) = tail.as_chunks_mut::<8>();
+    for c in b8 {
+        let r = op.eval(Avx512F64(loadu_pd8(c)));
+        storeu_pd8(c, r.0);
+    }
+    let (b4, rem) = tail4.as_chunks_mut::<4>();
+    for c in b4 {
+        let r = op.eval(Avx2F64::from_raw(loadu_pd4(c)));
+        storeu_pd4(c, r.into_raw());
+    }
+    for x in rem {
+        *x = op.eval(ScalarF64(*x)).0;
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn map_f32_into_impl<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op: Op) {
+    let (s32, s_tail) = src.as_chunks::<32>();
+    let (d32, d_tail) = dst.as_chunks_mut::<32>();
+    for (sb, db) in s32.iter().zip(d32) {
+        let sc = sb.as_chunks::<16>().0;
+        let dc = db.as_chunks_mut::<16>().0;
+        let v0 = Avx512F32(loadu_ps16(&sc[0]));
+        let v1 = Avx512F32(loadu_ps16(&sc[1]));
+        let r0 = op.eval(v0);
+        let r1 = op.eval(v1);
+        storeu_ps16(&mut dc[0], r0.0);
+        storeu_ps16(&mut dc[1], r1.0);
+    }
+    let (s16, s_tail8) = s_tail.as_chunks::<16>();
+    let (d16, d_tail8) = d_tail.as_chunks_mut::<16>();
+    for (sc, dc) in s16.iter().zip(d16) {
+        let r = op.eval(Avx512F32(loadu_ps16(sc)));
+        storeu_ps16(dc, r.0);
+    }
+    let (s8, s_rem) = s_tail8.as_chunks::<8>();
+    let (d8, d_rem) = d_tail8.as_chunks_mut::<8>();
+    for (sc, dc) in s8.iter().zip(d8) {
+        let r = op.eval(Avx2F32::from_raw(loadu_ps8(sc)));
+        storeu_ps8(dc, r.into_raw());
+    }
+    for (&x, y) in s_rem.iter().zip(d_rem) {
+        *y = op.eval(ScalarF32(x)).0;
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn map_f32_in_place_impl<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
+    let (b32, tail) = buf.as_chunks_mut::<32>();
+    for blk in b32 {
+        let c = blk.as_chunks_mut::<16>().0;
+        let v0 = Avx512F32(loadu_ps16(&c[0]));
+        let v1 = Avx512F32(loadu_ps16(&c[1]));
+        let r0 = op.eval(v0);
+        let r1 = op.eval(v1);
+        storeu_ps16(&mut c[0], r0.0);
+        storeu_ps16(&mut c[1], r1.0);
+    }
+    let (b16, tail8) = tail.as_chunks_mut::<16>();
+    for c in b16 {
+        let r = op.eval(Avx512F32(loadu_ps16(c)));
+        storeu_ps16(c, r.0);
+    }
+    let (b8, rem) = tail8.as_chunks_mut::<8>();
+    for c in b8 {
+        let r = op.eval(Avx2F32::from_raw(loadu_ps8(c)));
+        storeu_ps8(c, r.into_raw());
+    }
+    for x in rem {
+        *x = op.eval(ScalarF32(*x)).0;
+    }
+}
+
+/// Evaluate `op` from `src` into `dst` using AVX-512 (or scalar fallback if unavailable).
+#[inline]
+pub(crate) fn map_f64_into<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op: Op) {
+    if !has_avx512() {
+        scalar::map_f64_into(src, dst, op);
+        return;
+    }
+    // SAFETY: `has_avx512()` verified runtime AVX-512F/DQ/VL + AVX2 + FMA support.
+    unsafe { map_f64_into_impl(src, dst, op) };
+}
+
+/// Evaluate `op` in place on `buf` using AVX-512 (or scalar fallback if unavailable).
+#[inline]
+pub(crate) fn map_f64_in_place<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
+    if !has_avx512() {
+        scalar::map_f64_in_place(buf, op);
+        return;
+    }
+    // SAFETY: `has_avx512()` verified runtime AVX-512F/DQ/VL + AVX2 + FMA support.
+    unsafe { map_f64_in_place_impl(buf, op) };
+}
+
+/// Evaluate `op` from `src` into `dst` using AVX-512 (or scalar fallback if unavailable).
+#[inline]
+pub(crate) fn map_f32_into<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op: Op) {
+    if !has_avx512() {
+        scalar::map_f32_into(src, dst, op);
+        return;
+    }
+    // SAFETY: `has_avx512()` verified runtime AVX-512F/DQ/VL + AVX2 + FMA support.
+    unsafe { map_f32_into_impl(src, dst, op) };
+}
+
+/// Evaluate `op` in place on `buf` using AVX-512 (or scalar fallback if unavailable).
+#[inline]
+pub(crate) fn map_f32_in_place<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
+    if !has_avx512() {
+        scalar::map_f32_in_place(buf, op);
+        return;
+    }
+    // SAFETY: `has_avx512()` verified runtime AVX-512F/DQ/VL + AVX2 + FMA support.
+    unsafe { map_f32_in_place_impl(buf, op) };
+}

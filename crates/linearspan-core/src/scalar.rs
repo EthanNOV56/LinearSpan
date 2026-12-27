@@ -62,6 +62,7 @@ impl Float for f64 {
 /// Primarily used to represent conjugate eigenvalue pairs returned by real nonsymmetric
 /// eigendecompositions (Real Schur / Hessenberg–Francis QR) without pulling `num-complex`
 /// or complex matrix generics into the core workspace.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Complex64 {
     /// Real component.
@@ -69,6 +70,13 @@ pub struct Complex64 {
     /// Imaginary component.
     pub im: f64,
 }
+
+const _: () = assert!(
+    core::mem::size_of::<Complex64>() == 16
+        && core::mem::align_of::<Complex64>() == 8
+        && core::mem::offset_of!(Complex64, re) == 0
+        && core::mem::offset_of!(Complex64, im) == 8
+);
 
 impl Complex64 {
     /// Construct a complex number `re + i * im`.

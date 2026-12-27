@@ -9,7 +9,9 @@
 
 crates = [
     "linearspan-core",
+    "linearspan-vml",
     "linearspan-blas",
+    "linearspan-fft",
     "linearspan-dense",
     "linearspan-sparse",
 ]
@@ -20,12 +22,16 @@ oracle_files = [
     "crates/linearspan-bench/src/scipy.rs",
     "crates/linearspan-bench/src/scipy/extended.rs",
     "crates/linearspan-bench/src/scipy/wave4.rs",
+    "crates/linearspan-bench/src/scipy/fft.rs",
+    "crates/linearspan-bench/src/scipy/vml.rs",
     "crates/linearspan-bench/src/nist.rs",
     "crates/linearspan-bench/src/timing_checks.rs",
     "crates/linearspan-bench/src/batch_qr.rs",
     "crates/linearspan-bench/src/v014_bench.rs",
     "crates/linearspan-bench/src/wave3_bench.rs",
     "crates/linearspan-bench/src/wave4_bench.rs",
+    "crates/linearspan-bench/src/fft_bench.rs",
+    "crates/linearspan-bench/src/vml_bench.rs",
     "crates/linearspan-bench/src/sparse_bench.rs",
     "crates/linearspan-bench/src/sweeps.rs",
     "crates/linearspan-bench/src/ecosystem/linearspan_adapter.rs",
@@ -34,6 +40,8 @@ oracle_files = [
     "crates/linearspan-bench/src/api_coverage/dense_factor_cov.rs",
     "crates/linearspan-bench/src/api_coverage/dense_qr_spec_cov.rs",
     "crates/linearspan-bench/src/api_coverage/sparse_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/fft_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/vml_cov.rs",
 ]
 
 bench_files = [
@@ -43,6 +51,8 @@ bench_files = [
     "crates/linearspan-bench/src/v014_bench.rs",
     "crates/linearspan-bench/src/wave3_bench.rs",
     "crates/linearspan-bench/src/wave4_bench.rs",
+    "crates/linearspan-bench/src/fft_bench.rs",
+    "crates/linearspan-bench/src/vml_bench.rs",
     "crates/linearspan-bench/src/sweeps.rs",
     "crates/linearspan-bench/src/ecosystem/linearspan_adapter.rs",
     "crates/linearspan-bench/src/api_coverage/core_cov.rs",
@@ -50,6 +60,8 @@ bench_files = [
     "crates/linearspan-bench/src/api_coverage/dense_factor_cov.rs",
     "crates/linearspan-bench/src/api_coverage/dense_qr_spec_cov.rs",
     "crates/linearspan-bench/src/api_coverage/sparse_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/fft_cov.rs",
+    "crates/linearspan-bench/src/api_coverage/vml_cov.rs",
     "crates/linearspan/tests/kernel_latency.rs",
 ]
 
@@ -73,8 +85,11 @@ exempt_types = [
     "CsrBuffers",
     "CsrStorage",
     "CsrView",
+    "DctNorm",
     "Error",
     "Execution",
+    "FftDirection",
+    "FftNorm",
     "Layout",
     "Mat",
     "MatMut",
@@ -85,6 +100,7 @@ exempt_types = [
     "SymEigBuffer",
     "ThinSvdBuffer",
     "UnpivotedQrBuffer",
+    "VmlError",
     "Workspace",
     "WorkspaceFrame",
 ]
@@ -104,6 +120,7 @@ exempt_method_names = [
     "col_ptr",
     "col_scale_exponents",
     "complement_dim",
+    "complex_len",
     "diag_exponents",
     "dim",
     "eigenvalues",
@@ -144,6 +161,7 @@ exempt_method_names = [
     "r_factor",
     "rank",
     "rank_dim",
+    "real_len",
     "reset",
     "residual_norm",
     "rhs_projection",
@@ -190,6 +208,9 @@ exempt_items = [
     "linearspan-dense::WeightedOrthogonalProjector::workspace_bytes",
     "linearspan-dense::WeightedOrthogonalProjectorView::workspace_bytes",
     "linearspan-dense::packed_lower_len",
+    "linearspan-fft::DctPlan::workspace_bytes",
+    "linearspan-fft::FftPlan::workspace_bytes",
+    "linearspan-fft::RfftPlan::workspace_bytes",
 ]
 
 # Items invoked inside oracle files solely as validation/residual helpers

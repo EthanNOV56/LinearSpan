@@ -6,8 +6,12 @@ use linearspan_blas as _;
 use linearspan_core as _;
 #[cfg(feature = "dense")]
 use linearspan_dense as _;
+#[cfg(feature = "fft")]
+use linearspan_fft as _;
 #[cfg(feature = "sparse")]
 use linearspan_sparse as _;
+#[cfg(feature = "vml")]
+use linearspan_vml as _;
 
 #[test]
 fn widened_tiles_preserve_padding_signed_zero_and_nonfinite_entries() {
@@ -1484,4 +1488,134 @@ fn facade_wave4_projector_view_and_small_qr_frame() {
     SmallQr::solve_ls_into_with_frame(design, rhs, 1e-12, beta.as_mut(), sqr_ws.scope()).unwrap();
     assert!((beta[0] - 1.0).abs() <= 1e-13);
     assert!((beta[1] - 2.0).abs() <= 1e-13);
+}
+
+#[cfg(feature = "fft")]
+#[test]
+fn facade_fft_namespaced_smoke() {
+    use linearspan::fft::{
+        DctNorm, DctPlan, FftDirection, FftNorm, FftPlan, RfftPlan, dct2, dct3, fft, idct2, ifft,
+        irfft, next_smooth_len, rfft,
+    };
+    use linearspan::{Complex64, Mat, Par, Workspace};
+
+    assert_eq!(next_smooth_len(13).unwrap(), 15);
+    let mut ws = Workspace::new();
+
+    let signal = [
+        Complex64::new(1.0, 0.5),
+        Complex64::new(-2.0, 1.25),
+        Complex64::new(0.75, -0.5),
+        Complex64::new(3.0, -1.0),
+        Complex64::new(-0.25, 0.25),
+    ];
+    let spec = fft(&signal).unwrap();
+    let back = ifft(&spec).unwrap();
+    for (got, want) in back.iter().zip(signal.iter()) {
+        assert!((got.re - want.re).abs() <= 1e-13);
+        assert!((got.im - want.im).abs() <= 1e-13);
+    }
+
+    let plan = FftPlan::new(5).unwrap();
+    let mut out = [Complex64::default(); 5];
+    plan.exec_into(
+        FftDirection::Forward,
+        FftNorm::Backward,
+        &signal,
+        &mut out,
+        &mut ws,
+    )
+    .unwrap();
+    for (a, b) in out.iter().zip(spec.iter()) {
+        assert_eq!(a.re.to_bits(), b.re.to_bits());
+        assert_eq!(a.im.to_bits(), b.im.to_bits());
+    }
+
+    let real_sig = [1.0, -0.5, 2.25, 0.75, -1.5, 0.25];
+    let rspec = rfft(&real_sig).unwrap();
+    let rback = irfft(&rspec, real_sig.len()).unwrap();
+    for (&g, &w) in rback.iter().zip(real_sig.iter()) {
+        assert!((g - w).abs() <= 1e-13);
+    }
+    let rplan = RfftPlan::new(real_sig.len()).unwrap();
+    assert_eq!(rplan.complex_len(), 4);
+
+    let d2 = dct2(&real_sig, DctNorm::Ortho).unwrap();
+    let d3 = dct3(&d2, DctNorm::Ortho).unwrap();
+    let di = idct2(&d2, DctNorm::Ortho).unwrap();
+    for ((&g3, &gi), &w) in d3.iter().zip(di.iter()).zip(real_sig.iter()) {
+        assert!((g3 - w).abs() <= 1e-13);
+        assert!((gi - w).abs() <= 1e-13);
+    }
+    let dplan = DctPlan::new(real_sig.len()).unwrap();
+    let mut batch = Mat::from_fn(real_sig.len(), 2, |r, c| real_sig[r] * (c as f64 + 1.0));
+    dplan
+        .dct2_batch_in_place(DctNorm::Ortho, batch.as_mut(), Par::Seq, &mut ws)
+        .unwrap();
+    for r in 0..real_sig.len() {
+        assert!((batch[(r, 0)] - d2[r]).abs() <= 1e-13);
+    }
+}
+
+#[cfg(feature = "vml")]
+#[test]
+fn facade_vml_namespaced_smoke() {
+    use linearspan::vml::{
+        VmlError, exp_f32_in_place, exp_f32_into, exp_f64_in_place, exp_f64_into, expm1_f32_into,
+        expm1_f64_into, ln_f32_into, ln_f64_into, log1p_f32_into, log1p_f64_into, sqrt_f32_into,
+        sqrt_f64_into,
+    };
+
+    let xs64 = [0.0_f64, 0.5, 1.0, 4.0];
+    let mut dst64 = [0.0_f64; 4];
+    exp_f64_into(&xs64, &mut dst64).unwrap();
+    assert_eq!(dst64[0], 1.0);
+    assert!((dst64[2] - core::f64::consts::E).abs() <= 1e-15);
+
+    let mut ip64 = xs64;
+    exp_f64_in_place(&mut ip64);
+    for (&p, &d) in ip64.iter().zip(dst64.iter()) {
+        assert_eq!(p.to_bits(), d.to_bits());
+    }
+
+    expm1_f64_into(&xs64, &mut dst64).unwrap();
+    let mut back64 = [0.0_f64; 4];
+    log1p_f64_into(&dst64, &mut back64).unwrap();
+    for (&b, &x) in back64.iter().zip(xs64.iter()) {
+        assert!((b - x).abs() <= 1e-14);
+    }
+
+    ln_f64_into(&[1.0, core::f64::consts::E], &mut dst64[..2]).unwrap();
+    assert_eq!(dst64[0], 0.0);
+    assert!((dst64[1] - 1.0).abs() <= 1e-15);
+
+    sqrt_f64_into(&[0.0, 1.0, 4.0, 9.0], &mut dst64).unwrap();
+    assert_eq!(dst64, [0.0, 1.0, 2.0, 3.0]);
+
+    let xs32 = [0.0_f32, 0.5, 1.0, 4.0];
+    let mut dst32 = [0.0_f32; 4];
+    exp_f32_into(&xs32, &mut dst32).unwrap();
+    let mut ip32 = xs32;
+    exp_f32_in_place(&mut ip32);
+    for (&p, &d) in ip32.iter().zip(dst32.iter()) {
+        assert_eq!(p.to_bits(), d.to_bits());
+    }
+    expm1_f32_into(&xs32, &mut dst32).unwrap();
+    let mut back32 = [0.0_f32; 4];
+    log1p_f32_into(&dst32, &mut back32).unwrap();
+    for (&b, &x) in back32.iter().zip(xs32.iter()) {
+        assert!((b - x).abs() <= 1e-6);
+    }
+    ln_f32_into(&[1.0_f32, 4.0], &mut dst32[..2]).unwrap();
+    assert_eq!(dst32[0], 0.0);
+    sqrt_f32_into(&[0.0_f32, 1.0, 4.0, 9.0], &mut dst32).unwrap();
+    assert_eq!(dst32, [0.0, 1.0, 2.0, 3.0]);
+
+    assert_eq!(
+        exp_f64_into(&xs64, &mut dst64[..2]),
+        Err(VmlError::LengthMismatch {
+            src_len: 4,
+            dst_len: 2,
+        })
+    );
 }

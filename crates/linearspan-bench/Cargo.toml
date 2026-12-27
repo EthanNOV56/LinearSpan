@@ -16,6 +16,8 @@ ndarray-linalg = ["dep:ndarray-linalg"]
 # Pin the sparse ordering reference for reproducible fill counts.
 amd = "=0.2.2"
 linearspan = { workspace = true, features = ["rayon"] }
+linearspan-fft = { workspace = true, features = ["simd", "rayon"] }
+linearspan-vml = { workspace = true, features = ["simd"] }
 faer = { version = "=0.23.2", default-features = false, features = ["std", "linalg", "sparse-linalg", "rayon"] }
 nalgebra = { version = "=0.34.2", default-features = false, features = ["std"] }
 ndarray = { version = "=0.17.2", default-features = false, features = ["std"] }

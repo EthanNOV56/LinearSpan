@@ -1,0 +1,33 @@
+[package]
+name = "linearspan-vml"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/linearspan-vml"
+readme = "README.md"
+description = "Zero-dependency pure-Rust SIMD vector math library (exp, expm1, ln, log1p, sqrt) with < 1.0 ULP accuracy and 0-ULP cross-ISA parity"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["simd"]
+# Runtime-dispatched x86_64 (AVX-512 / AVX2+FMA) and aarch64 (NEON) vector kernels.
+# Disabling this feature compiles a 100% pure-safe scalar fallback with zero `unsafe`.
+simd = []
+
+[dependencies]
+
+[[test]]
+name = "zero_alloc_vml"
+harness = false
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--html-in-header", "katex-header.html"]

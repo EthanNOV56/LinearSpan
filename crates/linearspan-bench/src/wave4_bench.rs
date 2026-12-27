@@ -74,12 +74,7 @@ impl Wave4Reporter {
     }
 
     fn row(self, label: &str, ls: &Timing, other: &Timing, flops: Option<f64>, baseline: Baseline) {
-        let (base_id, base_ver) = match baseline {
-            Baseline::Faer => ("faer", "0.23.2"),
-            Baseline::PentaLdl => ("penta-ldl-proxy", "1"),
-            Baseline::GridPcg => ("jacobi-pcg-proxy", "1"),
-            Baseline::Amd => ("amd+strict", "0.2.2"),
-        };
+        let (base_id, base_ver) = baseline.id();
         self.row_with_ref(label, ls, other, flops, base_id, base_ver);
     }
 

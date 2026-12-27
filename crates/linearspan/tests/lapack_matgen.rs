@@ -8,8 +8,12 @@ use linearspan_blas as _;
 use linearspan_core as _;
 #[cfg(feature = "dense")]
 use linearspan_dense as _;
+#[cfg(feature = "fft")]
+use linearspan_fft as _;
 #[cfg(feature = "sparse")]
 use linearspan_sparse as _;
+#[cfg(feature = "vml")]
+use linearspan_vml as _;
 
 #[cfg(any(feature = "dense", feature = "sparse"))]
 mod common {

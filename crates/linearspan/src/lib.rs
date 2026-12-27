@@ -131,8 +131,12 @@ pub use linearspan_blas as blas;
 pub use linearspan_core as core;
 #[cfg(feature = "dense")]
 pub use linearspan_dense as dense;
+#[cfg(feature = "fft")]
+pub use linearspan_fft as fft;
 #[cfg(feature = "sparse")]
 pub use linearspan_sparse as sparse;
+#[cfg(feature = "vml")]
+pub use linearspan_vml as vml;
 
 pub use linearspan_blas::{
     LowRankPlusDiag, dd_add_lanes_in_place, dd_add_sq_lanes_in_place, gram_xtx_into_with_frame,

@@ -17,6 +17,7 @@ mod batch_qr;
 mod bench;
 mod data;
 mod ecosystem;
+mod fft_bench;
 mod grid_reference;
 mod hp_reference;
 mod nist;
@@ -31,6 +32,7 @@ mod sweeps;
 mod timing;
 mod timing_checks;
 mod v014_bench;
+mod vml_bench;
 mod wave3_bench;
 mod wave4_bench;
 
@@ -100,7 +102,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-wave4[-tsv] | --bench-pipelines[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-wave4[-tsv] | --bench-pipelines[-tsv] | --bench-fft[-tsv] | --bench-vml[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -120,6 +122,8 @@ fn print_usage() {
     println!(
         "  --bench-pipelines[-tsv] : Wave 6b pure-LA multi-operator composition pipeline benchmarks"
     );
+    println!("  --bench-fft[-tsv]   : Wave 5 FFT, RFFT, and DCT-II/III paired benchmarks");
+    println!("  --bench-vml[-tsv]   : Wave 6 VML (exp, expm1, ln, log1p, sqrt) paired benchmarks");
     println!(
         "  --sweeps[-tsv|-smoke] : Tiny/boundary, all-8 layout, rectangular & 3D Poisson sweeps (GFLOP/s)"
     );
@@ -158,6 +162,10 @@ fn main() -> ExitCode {
                 | "--bench-wave4-tsv"
                 | "--bench-pipelines"
                 | "--bench-pipelines-tsv"
+                | "--bench-fft"
+                | "--bench-fft-tsv"
+                | "--bench-vml"
+                | "--bench-vml-tsv"
                 | "--bench-coverage"
                 | "--bench-coverage-tsv"
                 | "--sweeps"
@@ -233,6 +241,20 @@ fn main() -> ExitCode {
                 provenance::Provenance::collect().print_comment_header();
             }
             pipeline_bench::run(tsv).map(|()| true)
+        }
+        "--bench-fft" | "--bench-fft-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            fft_bench::run(tsv).map(|()| true)
+        }
+        "--bench-vml" | "--bench-vml-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            vml_bench::run(tsv).map(|()| true)
         }
         "--bench-coverage" | "--bench-coverage-tsv" => {
             let tsv = mode.ends_with("-tsv");

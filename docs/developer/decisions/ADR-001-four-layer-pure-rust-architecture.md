@@ -9,6 +9,13 @@
 > publication. Each application team owns its integration tests, performance
 > checks and migration schedule. The architecture and engineering requirements
 > remain in force.
+>
+> **Sibling crate extensions (2026-12-27).** Two default-OFF optional sibling crates extend the
+> four-layer DAG without altering existing tier edges or default dependencies:
+> [ADR-002](ADR-002-orthogonal-vml-sibling-crate.md) adds zero-dependency `linearspan-vml` as an
+> orthogonal L0 sibling of `linearspan-core`, and
+> [ADR-003](ADR-003-pure-rust-fft-sibling-crate.md) adds `linearspan-fft` as an L1 sibling of
+> `linearspan-blas`.
 
 ## Context
 

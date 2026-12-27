@@ -10,8 +10,12 @@ use linearspan::l2_norm;
 use linearspan::{LowRankPlusDiag, Mat, MatRef, Par, Workspace};
 use linearspan_blas as _;
 use linearspan_core as _;
+#[cfg(feature = "fft")]
+use linearspan_fft as _;
 #[cfg(feature = "sparse")]
 use linearspan_sparse as _;
+#[cfg(feature = "vml")]
+use linearspan_vml as _;
 
 #[test]
 fn faer_norm_tracks_exact_binary_scales_across_vector_tails() {

@@ -9,7 +9,9 @@ mod blas_cov;
 mod core_cov;
 mod dense_factor_cov;
 mod dense_qr_spec_cov;
+mod fft_cov;
 mod sparse_cov;
+mod vml_cov;
 
 use crate::bench::{Baseline, Table};
 use crate::oracles::OracleResult;
@@ -104,6 +106,8 @@ pub(crate) fn run_oracles() -> Result<Vec<OracleResult>, String> {
     dense_factor_cov::run(&mut runner)?;
     dense_qr_spec_cov::run(&mut runner)?;
     sparse_cov::run(&mut runner)?;
+    fft_cov::run(&mut runner)?;
+    vml_cov::run(&mut runner)?;
     Ok(runner.reports)
 }
 
@@ -116,6 +120,8 @@ pub(crate) fn run_benchmarks(table: Table) -> Result<(), String> {
     dense_factor_cov::run(&mut runner)?;
     dense_qr_spec_cov::run(&mut runner)?;
     sparse_cov::run(&mut runner)?;
+    fft_cov::run(&mut runner)?;
+    vml_cov::run(&mut runner)?;
     let failed = runner.reports.iter().filter(|r| !r.passed).count();
     if failed > 0 {
         return Err(format!(
