@@ -5,6 +5,7 @@
 
 use crate::spectral::checked_reflector;
 use crate::symeig::tridiag::{build_panel_wy_t, ger_panel_col_major, sbr_gemm_with_frame};
+use linearspan_blas::blas1::{transpose_tile_col_to_row, with_fma};
 use linearspan_blas::blas3::{gemm_into_with_frame, gemm_workspace_bytes};
 use linearspan_blas::{
     apply_block_householder_left_in_place, apply_block_householder_transpose_left_in_place,
@@ -30,11 +31,33 @@ const _: () = assert!(UNBLOCKED_COLS > BIDIAG_NB);
 /// Partition the long output vectors of the blocked reduction.
 pub(super) const PAR_GEMV_MIN: usize = 256;
 
-/// Panel block size for tall-skinny compact-WY QR pre-reduction (`m >= 1.6 * n`).
+/// Maximum panel block size for tall-skinny compact-WY QR pre-reduction (`m >= 1.6 * n`).
 #[cfg(not(miri))]
 pub(crate) const SVD_QR_NB: usize = 48;
 #[cfg(miri)]
 pub(crate) const SVD_QR_NB: usize = 16;
+
+/// Smooth portable compact-WY block width for tall-skinny QR pre-reduction (`m >= 1.6 * n`).
+/// Balances O(m n nb) panel/T-build Level-2 cost against O(m n^2 / nb) trailing-update passes,
+/// quantized to 8-wide SIMD microkernel strips without a cliff at `SVD_QR_NB`.
+#[inline]
+pub(super) const fn svd_qr_nb(n: usize) -> usize {
+    #[cfg(miri)]
+    {
+        if n < SVD_QR_NB { n } else { SVD_QR_NB }
+    }
+    #[cfg(not(miri))]
+    {
+        let cap = if n <= 80 {
+            16
+        } else if n <= 288 {
+            24
+        } else {
+            SVD_QR_NB
+        };
+        if n < cap { n } else { cap }
+    }
+}
 
 // Reverse DORG2R. Each column starts with the reflector below its
 // diagonal. Later reflectors leave e_j unchanged, so H_j e_j can be
@@ -1095,11 +1118,13 @@ pub(crate) fn blocked_qr_prereduce(
 ) -> Result<()> {
     let m = qr.nrows();
     let n = qr.ncols();
-    let mut work = [0.0_f64; SVD_QR_NB];
+    let nb = t_factors.nrows().clamp(1, SVD_QR_NB);
+    const GROUP: usize = 8;
+    let mut work = [0.0_f64; GROUP];
 
     let mut b0 = 0_usize;
     while b0 < n {
-        let kb = (n - b0).min(SVD_QR_NB);
+        let kb = (n - b0).min(nb);
 
         for j_loc in 0..kb {
             let j = b0 + j_loc;
@@ -1117,7 +1142,7 @@ pub(crate) fn blocked_qr_prereduce(
 
             if tau != 0.0 && j_loc + 1 < kb {
                 let rem_panel = kb - j_loc - 1;
-                let (left, right) = qr.reborrow_mut().split_at_col_mut(j + 1)?;
+                let (left, mut right) = qr.reborrow_mut().split_at_col_mut(j + 1)?;
                 let v_col = left.as_ref().col(j)?;
                 let v_full = v_col
                     .try_as_col_major_slice()
@@ -1125,10 +1150,13 @@ pub(crate) fn blocked_qr_prereduce(
                         detail: "blocked_qr_prereduce requires column-major storage".to_owned(),
                     })?;
                 let v_vec = &v_full[j..m];
-                let mut panel_rem = right.submatrix_mut(j, 0, m - j, rem_panel)?;
-                let w = &mut work[..rem_panel];
-                gemv_panel_into(0.0, w, 1.0, panel_rem.as_ref().transpose(), v_vec)?;
-                ger_into(-tau, v_vec, w, panel_rem.reborrow_mut())?;
+                for c in (0..rem_panel).step_by(GROUP) {
+                    let size = GROUP.min(rem_panel - c);
+                    let mut panel_rem = right.reborrow_mut().submatrix_mut(j, c, m - j, size)?;
+                    let w = &mut work[..size];
+                    gemv_panel_into(0.0, w, 1.0, panel_rem.as_ref().transpose(), v_vec)?;
+                    ger_into(-tau, v_vec, w, panel_rem.reborrow_mut())?;
+                }
             }
 
             qr[(j, j)] = beta;
@@ -1154,10 +1182,116 @@ pub(crate) fn blocked_qr_prereduce(
         b0 += kb;
     }
 
-    r_out.fill(0.0);
-    for j in 0..n {
-        for i in 0..=j {
-            r_out[(i, j)] = qr[(i, j)];
+    if let Some(src) = qr.as_ref().try_as_col_major_slice()
+        && let Some(dst) = r_out.try_as_col_major_slice_mut()
+    {
+        for (j, (q_col, r_col)) in src.chunks_exact(m).zip(dst.chunks_exact_mut(n)).enumerate() {
+            let upper = j + 1;
+            r_col[..upper].copy_from_slice(&q_col[..upper]);
+            r_col[upper..].fill(0.0);
+        }
+    } else {
+        r_out.fill(0.0);
+        for j in 0..n {
+            for i in 0..=j {
+                r_out[(i, j)] = qr[(i, j)];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply the final compact-WY block `Q_last = I - V T V^T` (`b0 + kb == n`) to `[U_R[b0..n, :]; 0]`.
+/// Because the bottom `(m - n) x n` rows are identically zero on entry, this skips both the
+/// zero-fill of `u_full[n..m, :]` and the `V_2^T * C_2` GEMM, writing `C_2 = -V_2 W` with `beta = 0`.
+fn apply_last_qr_block_zero_tail(
+    v: MatRef<'_, f64>,
+    t: MatRef<'_, f64>,
+    mut c: MatMut<'_, f64>,
+    par: Par,
+    ws: &mut Workspace,
+) -> Result<()> {
+    let (k, n, tail_rows) = (t.nrows(), c.ncols(), v.nrows() - t.nrows());
+    let w_elems = k.checked_mul(n).ok_or_else(bidiag_alloc_overflow)?;
+    let w_bytes = Workspace::bytes_for::<f64>(w_elems)?;
+    let total = w_bytes
+        .checked_mul(2)
+        .and_then(|b| b.checked_add(gemm_workspace_bytes(tail_rows, n, k, par).ok()?))
+        .ok_or_else(bidiag_alloc_overflow)?;
+    let frame = ws.try_scope(total)?;
+    let (w, frame) = frame.try_alloc::<f64>(w_elems)?;
+    let (packed, mut gemm_frame) = frame.try_alloc::<f64>(w_elems)?;
+
+    transpose_tile_col_to_row(
+        c.as_ref().subrows(0, k)?,
+        MatMut::from_row_major_slice_mut(w, k, n)?,
+    )?;
+    with_fma(
+        #[inline(always)]
+        || {
+            // W <- V1^T C1 (C2 == 0), then W <- T W (T upper triangular).
+            for r in 0..k {
+                let (head, tail) = w.split_at_mut((r + 1) * n);
+                let dst = &mut head[r * n..];
+                for i in 0..(k - 1 - r) {
+                    let coeff = v[(r + 1 + i, r)];
+                    for (d, &s) in dst.iter_mut().zip(&tail[i * n..(i + 1) * n]) {
+                        *d = coeff.mul_add(s, *d);
+                    }
+                }
+            }
+            let tmp = &mut packed[..n];
+            for r in 0..k {
+                tmp.fill(0.0);
+                for p in 0..(k - r) {
+                    let coeff = t[(r, r + p)];
+                    for (d, &s) in tmp.iter_mut().zip(&w[(r + p) * n..(r + p + 1) * n]) {
+                        *d = coeff.mul_add(s, *d);
+                    }
+                }
+                w[r * n..(r + 1) * n].copy_from_slice(tmp);
+            }
+        },
+    );
+    if tail_rows > 0 {
+        gemm_into_with_frame(
+            0.0,
+            c.reborrow_mut().subrows_mut(k, tail_rows)?,
+            -1.0,
+            v.subrows(k, tail_rows)?,
+            MatRef::from_row_major_slice(w, k, n)?,
+            par,
+            gemm_frame.reborrow(),
+        )?;
+    }
+    with_fma(
+        #[inline(always)]
+        || {
+            for r in (0..k).rev() {
+                let (head, tail) = w.split_at_mut(r * n);
+                let dst = &mut tail[..n];
+                for p in 0..r {
+                    let coeff = v[(r, p)];
+                    for (d, &s) in dst.iter_mut().zip(&head[p * n..(p + 1) * n]) {
+                        *d = coeff.mul_add(s, *d);
+                    }
+                }
+            }
+        },
+    );
+    transpose_tile_col_to_row(
+        MatRef::from_col_major_slice(w, n, k)?,
+        MatMut::from_row_major_slice_mut(packed, n, k)?,
+    )?;
+    for (j, src) in packed.chunks_exact(k).enumerate() {
+        if let Some(dst) = c.col_slice_mut(0, j, k) {
+            for (out, &sum) in dst.iter_mut().zip(src) {
+                *out -= sum;
+            }
+        } else {
+            for (r, &sum) in src.iter().enumerate() {
+                c[(r, j)] -= sum;
+            }
         }
     }
     Ok(())
@@ -1176,20 +1310,25 @@ pub(crate) fn apply_qr_prereduce_q(
 ) -> Result<()> {
     let m = qr.nrows();
     let n = qr.ncols();
-    u_full.reborrow_mut().subrows_mut(n, m - n)?.fill(0.0);
+    let nb = t_factors.nrows().clamp(1, SVD_QR_NB);
 
     if crate::spectral::slab_wy(n, par) {
-        return scratch.apply_precomputed(qr, t_factors, u_full, SVD_QR_NB, par);
+        u_full.reborrow_mut().subrows_mut(n, m - n)?.fill(0.0);
+        return scratch.apply_precomputed(qr, t_factors, u_full, nb, par);
     }
 
-    let num_blocks = n.div_ceil(SVD_QR_NB);
+    let num_blocks = n.div_ceil(nb);
     for blk_idx in (0..num_blocks).rev() {
-        let b0 = blk_idx * SVD_QR_NB;
-        let kb = (n - b0).min(SVD_QR_NB);
+        let b0 = blk_idx * nb;
+        let kb = (n - b0).min(nb);
         let v_blk = qr.submatrix(b0, b0, m - b0, kb)?;
         let t_blk = t_factors.submatrix(0, b0, kb, kb)?;
         let u_sub = u_full.reborrow_mut().subrows_mut(b0, m - b0)?;
-        apply_block_householder_left_in_place(v_blk, t_blk, u_sub, par, ws)?;
+        if blk_idx + 1 == num_blocks {
+            apply_last_qr_block_zero_tail(v_blk, t_blk, u_sub, par, ws)?;
+        } else {
+            apply_block_householder_left_in_place(v_blk, t_blk, u_sub, par, ws)?;
+        }
     }
     Ok(())
 }
@@ -1214,7 +1353,7 @@ pub(super) fn qr_prereduce_frame_bytes(m: usize, n: usize, par: Par) -> Result<u
     if n == 0 {
         return Ok(0);
     }
-    let kb = n.min(SVD_QR_NB);
+    let kb = svd_qr_nb(n);
     let w_bytes =
         Workspace::bytes_for::<f64>(kb.checked_mul(n).ok_or_else(bidiag_alloc_overflow)?)?
             .checked_mul(2)
@@ -1240,7 +1379,7 @@ pub(super) fn qr_prereduce_values_only_with_frame(
     frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
     let (m, n) = qr.shape();
-    let nb_max = n.min(SVD_QR_NB);
+    let nb_max = svd_qr_nb(n);
     let (w1_buf, f1) = frame.try_alloc::<f64>(nb_max * n)?;
     let (w2_buf, mut gemm_frame) = f1.try_alloc::<f64>(nb_max * n)?;
 
@@ -1251,7 +1390,7 @@ pub(super) fn qr_prereduce_values_only_with_frame(
 
     let mut b0 = 0_usize;
     while b0 < n {
-        let kb = (n - b0).min(SVD_QR_NB);
+        let kb = (n - b0).min(nb_max);
         let mr = m - b0;
         for j_loc in 0..kb {
             let j_glob = b0 + j_loc;

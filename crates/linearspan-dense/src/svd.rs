@@ -51,6 +51,75 @@ pub(super) fn scale_by_pow2_i64(v: f64, exp: i64) -> f64 {
     scale_by_pow2_exp(v, exp.clamp(-3000, 3000) as i32)
 }
 
+// Single-pass finiteness + magnitude-bounds scan using IEEE-754 integer magnitude ordering.
+// Returns `None` if any non-finite value is present (caller replays canonical validation).
+pub(super) fn scan_finite_and_bounds(a: MatRef<'_, f64>) -> Option<(f64, f64)> {
+    const EXP_INF: u64 = 0x7ff0_0000_0000_0000;
+    const ABS_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+    let scan = |s: &[f64], lo: &mut u64, hi: &mut u64| {
+        let (chunks, tail) = s.as_chunks::<8>();
+        let (mut l, mut h) = ([*lo; 8], [*hi; 8]);
+        for ch in chunks {
+            for i in 0..8 {
+                let v = ch[i].to_bits() & ABS_MASK;
+                if v != 0 && v < l[i] {
+                    l[i] = v;
+                }
+                if v > h[i] {
+                    h[i] = v;
+                }
+            }
+        }
+        *lo = l.into_iter().fold(*lo, u64::min);
+        *hi = h.into_iter().fold(*hi, u64::max);
+        for &x in tail {
+            let v = x.to_bits() & ABS_MASK;
+            if v != 0 && v < *lo {
+                *lo = v;
+            }
+            if v > *hi {
+                *hi = v;
+            }
+        }
+    };
+    let (mut lo, mut hi) = (u64::MAX, 0_u64);
+    if let Some(flat) = a
+        .try_as_col_major_slice()
+        .or_else(|| a.try_as_row_major_slice())
+    {
+        scan(flat, &mut lo, &mut hi);
+    } else if let Some((data, stride)) = a.try_strided_col_major() {
+        for j in 0..a.ncols() {
+            scan(&data[j * stride..j * stride + a.nrows()], &mut lo, &mut hi);
+        }
+    } else if let Some((data, stride)) = a.try_strided_row_major() {
+        for i in 0..a.nrows() {
+            scan(&data[i * stride..i * stride + a.ncols()], &mut lo, &mut hi);
+        }
+    } else {
+        for j in 0..a.ncols() {
+            for i in 0..a.nrows() {
+                let v = a[(i, j)].to_bits() & ABS_MASK;
+                if v != 0 && v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+        }
+    }
+    if hi >= EXP_INF {
+        return None;
+    }
+    let min_nz = if lo == u64::MAX {
+        f64::INFINITY
+    } else {
+        f64::from_bits(lo)
+    };
+    Some((min_nz, f64::from_bits(hi)))
+}
+
 /// Overflow-free integer check for $m \ge 1.6 n$ ($5 m \ge 8 n$).
 #[inline]
 pub(super) const fn should_qr_prereduce(m: usize, n: usize) -> bool {
@@ -1481,5 +1550,270 @@ mod tests {
             })
         ));
         assert_eq!(out, sentinel);
+    }
+
+    #[test]
+    fn tall_skinny_neighboring_dims_qr_prereduce_accuracy_determinism_and_reuse() {
+        use super::ThinSvdBuffer;
+
+        let cols_list: &[usize] = if cfg!(miri) {
+            &[1, 15, 16, 17, 31, 32]
+        } else {
+            &[1, 15, 16, 31, 32, 47, 48, 49, 63, 64, 65, 80]
+        };
+        for &n in cols_list {
+            let m = if cfg!(miri) {
+                (2 * n).max(70)
+            } else {
+                (3 * n).max(160)
+            };
+            let padded = Mat::from_fn(m + 2, n, |i, j| {
+                if i == 0 || i > m {
+                    return f64::NAN;
+                }
+                let r = i - 1;
+                let base = (((r * 37 + j * 19 + r * j * 7) % 199) as f64 - 99.0) / 256.0;
+                if r == j { base + 2.5 } else { base }
+            });
+            let a = padded.as_ref().subrows(1, m).unwrap();
+            let svd_seq = ThinSvd::factor_thin_with_par(a, Par::Seq).unwrap();
+            verify_thin_svd_invariants(a, &svd_seq, 1e-12);
+            assert_eq!(svd_seq.rank(None).unwrap(), n);
+
+            let svd_par = ThinSvd::factor_thin_with_par(a, Par::Threads(4)).unwrap();
+            for (lhs, rhs) in svd_seq
+                .singular_values()
+                .iter()
+                .zip(svd_par.singular_values())
+            {
+                assert_eq!(lhs.to_bits(), rhs.to_bits(), "{m}x{n} s 1T==4T");
+            }
+            for (&lhs, &rhs) in svd_seq
+                .u()
+                .as_storage_slice()
+                .iter()
+                .zip(svd_par.u().as_storage_slice())
+            {
+                assert_eq!(lhs.to_bits(), rhs.to_bits(), "{m}x{n} U 1T==4T");
+            }
+            for (&lhs, &rhs) in svd_seq
+                .v()
+                .as_storage_slice()
+                .iter()
+                .zip(svd_par.v().as_storage_slice())
+            {
+                assert_eq!(lhs.to_bits(), rhs.to_bits(), "{m}x{n} V 1T==4T");
+            }
+
+            // Zero-warmup buffer & Workspace reuse (0 workspace growth).
+            let mut buf = ThinSvdBuffer::default();
+            let mut ws = Workspace::new();
+            let zero = Mat::<f64>::zeros(m, n);
+            ThinSvd::factor_thin_into(zero.as_ref(), Par::Seq, &mut buf, &mut ws).unwrap();
+            let cap = ws.capacity_bytes();
+            let reused = ThinSvd::factor_thin_into(a, Par::Seq, &mut buf, &mut ws).unwrap();
+            assert_eq!(ws.capacity_bytes(), cap, "{m}x{n} ws grew");
+            for (lhs, rhs) in reused
+                .singular_values()
+                .iter()
+                .zip(svd_seq.singular_values())
+            {
+                assert_eq!(lhs.to_bits(), rhs.to_bits(), "{m}x{n} reuse parity");
+            }
+
+            if !cfg!(miri) && matches!(n, 48 | 64 | 65) {
+                let row_a = a.to_owned_mat().to_row_major();
+                let svd_rm = ThinSvd::factor_thin_with_par(row_a.as_ref(), Par::Seq).unwrap();
+                verify_thin_svd_invariants(a, &svd_rm, 1e-12);
+
+                let wide = a.transpose().to_owned_mat();
+                let svd_w = ThinSvd::factor_thin_with_par(wide.as_ref(), Par::Seq).unwrap();
+                verify_thin_svd_invariants(wide.as_ref(), &svd_w, 1e-12);
+                for (lhs, rhs) in svd_seq
+                    .singular_values()
+                    .iter()
+                    .zip(svd_w.singular_values())
+                {
+                    assert!(
+                        (lhs - rhs).abs() <= 1e-12 * lhs.max(1.0),
+                        "wide {n}x{m} sv mismatch"
+                    );
+                }
+            }
+        }
+
+        // Rank-deficient, rank-1 extreme-scale, ill-conditioned, and canonical NaN checks.
+        let test_ns: &[usize] = if cfg!(miri) { &[16] } else { &[48, 64, 65] };
+        for &n in test_ns {
+            let m = 3 * n;
+            // Rank-1 scaled by 1e-300 and 1e300 exercises shift != 0 with short-R path.
+            for &scale in &[1e-300_f64, 1.0, 1e300] {
+                let r1 = Mat::from_fn(m, n, |i, j| {
+                    let u = ((i % 7) as f64 - 3.0) * 0.25;
+                    let v = ((j % 5) as f64 - 2.0) * 0.5;
+                    u * v * scale
+                });
+                let svd = ThinSvd::factor_thin_with_par(r1.as_ref(), Par::Seq).unwrap();
+                assert_eq!(svd.rank(None).unwrap(), 1);
+                let expected_s0 =
+                    frobenius_norm(Mat::from_fn(m, n, |i, j| r1[(i, j)] / scale).as_ref()).unwrap()
+                        * scale;
+                assert!(
+                    ((svd.singular_values()[0] - expected_s0) / expected_s0).abs() <= 1e-12,
+                    "rank-1 scale {scale:e} {m}x{n}"
+                );
+            }
+
+            // Rank-(n-2) collinear + graded ill-conditioned design.
+            let def = Mat::from_fn(m, n, |i, j| {
+                let col = if j >= n - 2 { j - (n - 2) } else { j };
+                let v = (((i * 23 + col * 17 + 5) % 97) as f64 - 48.0) / 128.0;
+                if i == col { v + 2.0 } else { v }
+            });
+            let svd_def = ThinSvd::factor_thin_with_par(def.as_ref(), Par::Seq).unwrap();
+            assert_eq!(svd_def.rank(None).unwrap(), n - 2);
+            verify_thin_svd_invariants(def.as_ref(), &svd_def, 1e-12);
+
+            // Non-finite canonical column-major index preserved by fused scan.
+            let mut bad = Mat::identity(m, n);
+            bad[(m - 1, 0)] = f64::NAN;
+            bad[(0, 1)] = f64::INFINITY;
+            assert_eq!(
+                ThinSvd::factor_thin_with_par(bad.as_ref(), Par::Seq).unwrap_err(),
+                Error::NonFiniteInput {
+                    name: "a".to_owned(),
+                    index: m - 1,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn ill_conditioned_vandermonde_82x11_refined_ls_recovers_exact_fit() {
+        use super::ThinSvdBuffer;
+        use crate::ColPivQr;
+        // Exact NIST StRD Filip 82x11 polynomial design (kappa(X) ~ 1.8e15, kappa(X_eq) ~ 4e13).
+        #[rustfmt::skip]
+        const PAIRS: [(f64, f64); 82] = [
+            (0.8116, -6.860_120_914), (0.9072, -4.324_130_045), (0.9052, -4.358_625_055),
+            (0.9039, -4.358_426_747), (0.8053, -6.955_852_379), (0.8377, -6.661_145_254),
+            (0.8667, -6.355_462_942), (0.8809, -6.118_102_026), (0.7975, -7.115_148_017),
+            (0.8162, -6.815_308_569), (0.8515, -6.519_993_057), (0.8766, -6.204_119_983),
+            (0.8885, -5.853_871_964), (0.8859, -6.109_523_091), (0.8959, -5.798_329_82),
+            (0.8913, -5.482_672_118), (0.8959, -5.171_791_386), (0.8971, -4.851_705_903),
+            (0.9021, -4.517_126_416), (0.909,  -4.143_573_228), (0.9139, -3.709_075_441),
+            (0.9199, -3.499_489_089), (0.8692, -6.300_769_497), (0.8872, -5.953_504_836),
+            (0.89,   -5.642_065_153), (0.891,  -5.031_376_979), (0.8977, -4.680_685_696),
+            (0.9035, -4.329_846_955), (0.9078, -3.928_486_195), (0.7675, -8.567_351_34),
+            (0.7705, -8.363_211_311), (0.7713, -8.107_682_739), (0.7736, -7.823_908_741),
+            (0.7775, -7.522_878_745), (0.7841, -7.218_819_279), (0.7971, -6.920_818_754),
+            (0.8329, -6.628_932_138), (0.8641, -6.323_946_875), (0.8804, -5.991_399_828),
+            (0.7668, -8.781_464_495), (0.7633, -8.663_140_179), (0.7678, -8.473_531_488),
+            (0.7697, -8.247_337_057), (0.77,   -7.971_428_747), (0.7749, -7.676_129_393),
+            (0.7796, -7.352_812_702), (0.7897, -7.072_065_318), (0.8131, -6.774_174_009),
+            (0.8498, -6.478_861_916), (0.8741, -6.159_517_513), (0.8061, -6.835_647_144),
+            (0.846,  -6.531_652_67),  (0.8751, -6.224_098_421), (0.8856, -5.910_094_889),
+            (0.8919, -5.598_599_459), (0.8934, -5.290_645_224), (0.894,  -4.974_284_616),
+            (0.8957, -4.644_548_48),  (0.9047, -4.290_560_426), (0.9129, -3.885_055_584),
+            (0.9209, -3.408_378_962), (0.9219, -3.132_002_49),  (0.7739, -8.726_767_166),
+            (0.7681, -8.666_955_97),  (0.7665, -8.511_026_475), (0.7703, -8.165_388_579),
+            (0.7702, -7.886_056_648), (0.7761, -7.588_043_762), (0.7809, -7.283_412_422),
+            (0.7961, -6.995_678_626), (0.8253, -6.691_862_621), (0.8602, -6.392_544_977),
+            (0.8809, -6.067_374_056), (0.8301, -6.684_029_655), (0.8664, -6.378_719_832),
+            (0.8834, -6.065_855_188), (0.8898, -5.752_272_167), (0.8964, -5.132_414_673),
+            (0.8963, -4.811_352_704), (0.9074, -4.098_269_308), (0.9119, -3.661_742_77),
+            (0.9228, -3.264_401_1),
+        ];
+        const CERT_BETA: [f64; 11] = [
+            -1_467.489_614_229_80,
+            -2_772.179_591_933_42,
+            -2_316.371_081_608_93,
+            -1_127.973_940_983_72,
+            -354.478_233_703_349,
+            -75.124_201_739_375_7,
+            -10.875_318_035_534_3,
+            -1.062_214_985_889_47,
+            -0.670_191_154_593_408e-1,
+            -0.246_781_078_275_479e-2,
+            -0.402_962_525_080_404e-4,
+        ];
+        const CERT_RSTD: f64 = 0.334_801_051_324_544e-2;
+        let (m, n) = (PAIRS.len(), 11);
+        let x = Mat::from_fn(m, n, |i, j| {
+            if j == 0 {
+                1.0
+            } else {
+                PAIRS[i].1.powi(j as i32)
+            }
+        });
+        let y = Col::from_fn(m, |i| PAIRS[i].0);
+        let qr = ColPivQr::factor_equilibrated(x.as_ref()).unwrap();
+        let exps = qr.col_scale_exponents();
+        let x_eq = Mat::from_fn(m, n, |i, j| x[(i, j)] * 2.0_f64.powi(-exps[j]));
+        let svd = ThinSvd::factor_thin(x_eq.as_ref()).unwrap();
+        verify_thin_svd_invariants(x_eq.as_ref(), &svd, 1e-12);
+        let beta_svd_eq = svd.solve_ls(y.as_ref(), Some(0.0)).unwrap();
+        let beta_svd = Col::from_fn(n, |j| beta_svd_eq[j] * 2.0_f64.powi(-exps[j]));
+        let mut beta_ref = Col::zeros(n);
+        ThinSvd::solve_ls_refined_into(
+            x_eq.as_ref(),
+            y.as_mat(),
+            Some(0.0),
+            beta_ref.as_mat_mut(),
+            Par::Seq,
+            &mut ThinSvdBuffer::default(),
+            &mut Workspace::new(),
+        )
+        .unwrap();
+        for (v, &e) in beta_ref.as_mut_slice().iter_mut().zip(exps) {
+            *v *= 2.0_f64.powi(-e);
+        }
+        let lre = |est: f64, cert: f64| {
+            let rel = (est - cert).abs() / cert.abs();
+            if rel == 0.0 {
+                15.0
+            } else {
+                (-rel.log10()).clamp(0.0, 15.0)
+            }
+        };
+        let rstd = |b: &Col<f64>| {
+            let fit = gemv(x.as_ref(), b.as_slice()).unwrap();
+            let res: Vec<f64> = (0..m).map(|i| y[i] - fit[i]).collect();
+            l2_norm(&res) / ((m - n) as f64).sqrt()
+        };
+        let svd_lre = (0..n)
+            .map(|j| lre(beta_svd[j], CERT_BETA[j]))
+            .fold(15.0, f64::min);
+        let ref_lre = (0..n)
+            .map(|j| lre(beta_ref[j], CERT_BETA[j]))
+            .fold(15.0, f64::min);
+        let svd_rstd_lre = lre(rstd(&beta_svd), CERT_RSTD);
+        let ref_rstd_lre = lre(rstd(&beta_ref), CERT_RSTD);
+        let max_diff = (0..n)
+            .map(|j| (beta_ref[j] - beta_svd[j]).abs())
+            .fold(0.0_f64, f64::max);
+        let grad_norm = |b_eq: &Col<f64>| {
+            let mut r = vec![0.0; m];
+            for i in 0..m {
+                let mut acc = linearspan_core::ExactAccumulator::new();
+                acc.add(y[i]);
+                for j in 0..n {
+                    crate::add_exact_product(&mut acc, -x_eq[(i, j)], b_eq[j]).unwrap();
+                }
+                r[i] = acc.finalize();
+            }
+            l2_norm(gemv(x_eq.as_ref().transpose(), &r).unwrap().as_slice())
+        };
+        let beta_ref_eq = Col::from_fn(n, |j| beta_ref[j] * 2.0_f64.powi(exps[j]));
+        let g_svd = grad_norm(&beta_svd_eq);
+        let g_ref = grad_norm(&beta_ref_eq);
+        assert!(
+            max_diff > 0.0 && g_ref < 0.1 * g_svd,
+            "Filip refinement stalled: max|ref-svd|={max_diff:e}, ||A^T r|| {g_svd:e} -> {g_ref:e}"
+        );
+        assert!(svd_lre >= 7.0, "SVD beta LRE {svd_lre:.2} < 7.0");
+        assert!(ref_lre >= 7.5, "Ref beta LRE {ref_lre:.2} < 7.5");
+        assert!(svd_rstd_lre >= 8.5, "SVD rstd LRE {svd_rstd_lre:.2} < 8.5");
+        assert!(ref_rstd_lre >= 8.5, "Ref rstd LRE {ref_rstd_lre:.2} < 8.5");
     }
 }

@@ -51,14 +51,36 @@ fn pivot_storage(m: usize, p: usize, par: Par) -> Result<(usize, usize)> {
     Ok((len, total))
 }
 
-// Building T costs O(m k nb) in repeated column scans. A smaller
-// width helps short factorizations and a single direct panel with
-// long columns (32 KiB or more per column). Larger problems amortize
-// the wider panel in BLAS-3 updates. Store the width in T.nrows().
+// Maximum column count for the unblocked Level-2 panel path on tall matrices (`m > SHORT_ROWS`).
+// Above this threshold, Level-3 compact-WY trailing updates amortize `T` construction and GEMM
+// packing smoothly without a dispatch cliff at `QR_NB`.
+#[cfg(not(miri))]
+const DIRECT_PANEL_MAX: usize = 24;
+#[cfg(miri)]
+const DIRECT_PANEL_MAX: usize = 16;
+
+// Narrow compact-WY block width for moderate column counts (`p <= 80`), matching two 8-wide SIMD
+// microkernel strips so trailing updates stay BLAS-3 dominated while keeping `T` builds small.
+#[cfg(not(miri))]
+const SMALL_WY_NB: usize = 16;
+#[cfg(miri)]
+const SMALL_WY_NB: usize = 8;
+
+#[inline]
+fn use_direct_panel(m: usize, p: usize) -> bool {
+    compact::short(m, p) || p <= DIRECT_PANEL_MAX
+}
+
+// Building T costs O(m k nb) in repeated column scans, while trailing BLAS-3 updates amortize
+// packing over nb columns (optimal nb scales as O(sqrt(p)) quantized to 8-wide SIMD strips).
+// Keep lazy T narrow (8) for single tall direct panels with long columns (>= 32 KiB per column).
+// Store the chosen width in T.nrows().
 fn wy_width(m: usize, p: usize) -> usize {
     let k = m.min(p);
-    let cap = if m >= 4096 && k <= QR_NB {
+    let cap = if k <= DIRECT_PANEL_MAX && m >= 4_096 {
         8
+    } else if k <= 80 {
+        SMALL_WY_NB
     } else if k <= 6 * QR_NB {
         QR_NB / 2
     } else {
@@ -80,7 +102,7 @@ fn copy_design(src: MatRef<'_, f64>, mut dst: MatMut<'_, f64>) -> Result<()> {
 // Each WY build uses at most p doubles for a column-major panel.
 fn prepare_workspace(m: usize, p: usize, par: Par, ws: &mut Workspace) -> Result<()> {
     let (_, mut bytes) = pivot_storage(m, p, par)?;
-    if m >= p && p > QR_NB {
+    if m >= p && !use_direct_panel(m, p) {
         let nb = wy_width(m, p);
         for end in (nb..p).step_by(nb) {
             bytes = bytes.max(block_householder_workspace_bytes(
@@ -164,6 +186,8 @@ fn column_jobs<'a>(
 }
 
 // Keep the dot reduction identical to a single-column application.
+// Eight columns match the 8-row AVX2 GEMV and 2x4-col GER unroll widths while keeping the active
+// column group 4x smaller in L1/L2 between the GEMV read and GER read-modify-write.
 fn update_columns(
     tau: f64,
     v_tail: &[f64],
@@ -172,7 +196,7 @@ fn update_columns(
     par: Par,
 ) -> Result<()> {
     column_jobs(par, right, &mut [], |mut right, _| {
-        const GROUP: usize = 32;
+        const GROUP: usize = 8;
         let mut dots = [0.; GROUP];
         for c in (0..right.ncols()).step_by(GROUP) {
             let size = GROUP.min(right.ncols() - c);
@@ -686,7 +710,7 @@ impl ColPivQr {
         ws: &mut Workspace,
     ) -> Result<Option<f64>> {
         let fast_ratio = BLOCKED_FAST_MIN_RATIO.max(10.0 * tol_rel);
-        if self.ncols <= QR_NB {
+        if use_direct_panel(self.nrows, self.ncols) {
             let Some(max_diag) = self.try_direct(fast_ratio, par)? else {
                 return Ok(None);
             };
@@ -700,12 +724,16 @@ impl ColPivQr {
         }
         let qr = &mut self.qr;
         let (m, p) = qr.shape();
-        let t_factors = self.t_factors.get_mut().ok_or_else(missing_blocks)?;
+        let mut t_factors = self.t_factors.get_mut();
         let taus = &mut self.taus;
         let mut b0 = 0_usize;
         let mut max_diag = 0.0_f64;
         let mut min_diag = f64::INFINITY;
-        let panel_width = t_factors.nrows();
+        let panel_width = match t_factors.as_deref() {
+            Some(t) => t.nrows(),
+            None => wy_width(m, p),
+        };
+        let mut t_stack = [0.0_f64; SMALL_WY_NB * SMALL_WY_NB];
         while b0 < p {
             let kb = (p - b0).min(panel_width);
             let b1 = b0 + kb;
@@ -725,18 +753,38 @@ impl ColPivQr {
                     return Ok(None);
                 }
 
-                let blocks = t_factors.as_mut().subcols_mut(b0, kb)?;
-                build_all_compact_wy_blocks(panel.as_ref(), &taus[b0..b1], blocks, ws)?;
-
-                if b1 < p {
-                    let t_blk_ref = t_factors.as_ref().submatrix(0, b0, kb, kb)?;
+                if let Some(t_mat) = t_factors.as_deref_mut() {
+                    let blocks = t_mat.as_mut().subcols_mut(b0, kb)?;
+                    build_all_compact_wy_blocks(panel.as_ref(), &taus[b0..b1], blocks, ws)?;
+                    if b1 < p {
+                        let t_blk_ref = t_mat.as_ref().submatrix(0, b0, kb, kb)?;
+                        apply_block_householder_transpose_left_in_place(
+                            panel.as_ref(),
+                            t_blk_ref,
+                            trailing.reborrow_mut(),
+                            par,
+                            ws,
+                        )?;
+                    }
+                } else if b1 < p {
+                    let mut t_blk =
+                        MatMut::from_col_major_slice_mut(&mut t_stack[..kb * kb], kb, kb)?;
+                    build_block_householder_t(
+                        panel.as_ref(),
+                        &taus[b0..b1],
+                        t_blk.reborrow_mut(),
+                        ws,
+                    )?;
                     apply_block_householder_transpose_left_in_place(
                         panel.as_ref(),
-                        t_blk_ref,
+                        t_blk.as_ref(),
                         trailing.reborrow_mut(),
                         par,
                         ws,
                     )?;
+                }
+
+                if b1 < p {
                     // A future |Rjj| cannot exceed this column's remaining
                     // norm. Bound it by sqrt(rows) times the largest entry,
                     // leaving a factor of two for rounding. A small tail
@@ -885,7 +933,9 @@ impl ColPivQrBuffer {
         let (m, p) = a.shape();
         let short = compact::short(m, p);
         let peak_screen = !equilibrated
-            && ((p <= QR_NB && m >= 4_096) || (m >= p && m.saturating_mul(p) >= 131_072))
+            && !short
+            && m >= p
+            && m.saturating_mul(p) >= 4_096
             && compact::peak_screen(a, par, BLOCKED_FAST_MIN_RATIO, GLOBAL_SHIFT_EXP_THRESH);
         let unshifted = peak_screen || (!equilibrated && short && compact::unshifted(a));
         if !unshifted {
@@ -1544,5 +1594,79 @@ mod tests {
         let qr = ColPivQr::factor_with_tol(a.as_ref(), 1e-12).unwrap();
         assert_eq!(qr.rank(), p - 1);
         assert_eq!(qr.pivot_order()[p - 1], p - 2);
+    }
+
+    #[test]
+    fn neighboring_tall_panel_dimensions_match_pivoted_and_zero_alloc_into() {
+        let cols_list: &[usize] = if cfg!(miri) {
+            &[15, 16, 17, 19]
+        } else {
+            &[23, 24, 25, 31, 32, 47, 48, 49, 63, 64, 65, 80]
+        };
+        for &p in cols_list {
+            let m = if cfg!(miri) { 70 } else { 180 };
+            let a = Mat::from_fn(m, p, |i, j| {
+                let noise = (((i * 53 + j * 29 + i * j * 7) % 197) as f64 - 98.0) / 512.0;
+                if i == j { noise + 2.5 } else { noise }
+            });
+            let qr_seq = ColPivQr::factor_with_par(a.as_ref(), Par::Seq).unwrap();
+            let qr_par = ColPivQr::factor_with_par(a.as_ref(), Par::Threads(4)).unwrap();
+            assert_eq!(qr_seq.rank(), p);
+            assert!(qr_seq.pivot_order().iter().copied().eq(0..p));
+            assert_eq!(qr_seq.t_factors.get().is_none(), p <= QR_NB);
+            assert_same_factor(&qr_par, &qr_seq);
+
+            // Consistent LS residual and hat_diag trace match exact design.
+            let beta = Col::from_fn(p, |j| if j % 2 == 0 { 1.0 } else { -0.5 });
+            let y = Col::from_fn(m, |i| (0..p).map(|j| a[(i, j)] * beta[j]).sum());
+            let sol = qr_seq.solve_ls(y.as_ref()).unwrap();
+            for j in 0..p {
+                assert!(
+                    (sol[j] - beta[j]).abs() <= 1e-12,
+                    "{m}x{p} col {j}: got {} expected {}",
+                    sol[j],
+                    beta[j]
+                );
+            }
+            let h = qr_seq.hat_diag().unwrap();
+            assert!((h.iter().sum::<f64>() - p as f64).abs() <= 1e-11);
+
+            // Zero-warmup buffer & Workspace reuse (0 workspace growth).
+            let mut slot = ColPivQrBuffer::default();
+            let mut ws = Workspace::new();
+            let zero = Mat::zeros(m, p);
+            ColPivQr::factor_into(zero.as_ref(), None, Par::Seq, &mut slot, &mut ws).unwrap();
+            let cap = ws.capacity_bytes();
+            let reused =
+                ColPivQr::factor_into(a.as_ref(), None, Par::Seq, &mut slot, &mut ws).unwrap();
+            assert_eq!(ws.capacity_bytes(), cap, "{m}x{p} ws grew on reuse");
+            assert_same_factor(reused, &qr_seq);
+
+            // Rank-deficient (late duplicate final column) & ill-conditioned fallback.
+            if !cfg!(miri) && matches!(p, 31 | 47 | 48 | 49 | 64) {
+                let dup = Mat::from_fn(m, p, |i, j| a[(i, if j + 1 == p { 0 } else { j })]);
+                let qr_dup = ColPivQr::factor_with_par(dup.as_ref(), Par::Seq).unwrap();
+                let qr_dup_par = ColPivQr::factor_with_par(dup.as_ref(), Par::Threads(4)).unwrap();
+                assert_eq!(qr_dup.rank(), p - 1);
+                assert_same_factor(&qr_dup_par, &qr_dup);
+                let reused_dup =
+                    ColPivQr::factor_into(dup.as_ref(), None, Par::Seq, &mut slot, &mut ws)
+                        .unwrap();
+                assert_eq!(ws.capacity_bytes(), cap, "{m}x{p} ws grew on dup");
+                assert_same_factor(reused_dup, &qr_dup);
+
+                // Extreme scale (1e-300 & 1e300) on blocked p <= QR_NB and p > QR_NB.
+                for &scale in &[1e-300_f64, 1e300] {
+                    let scaled = Mat::from_fn(m, p, |i, j| a[(i, j)] * scale);
+                    let qr_sc = ColPivQr::factor_with_par(scaled.as_ref(), Par::Seq).unwrap();
+                    assert_eq!(qr_sc.rank(), p);
+                    let y_sc = Col::from_fn(m, |i| y[i] * scale);
+                    let x_sc = qr_sc.solve_ls(y_sc.as_ref()).unwrap();
+                    for j in 0..p {
+                        assert!((x_sc[j] - beta[j]).abs() <= 1e-12);
+                    }
+                }
+            }
+        }
     }
 }

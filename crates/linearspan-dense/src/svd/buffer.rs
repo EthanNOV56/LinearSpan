@@ -6,10 +6,10 @@ use linearspan_core::{
 };
 
 use super::bidiag::{
-    BIDIAG_NB, PanelScratch, SVD_QR_NB, accumulate_bidiag_uv, apply_qr_prereduce_q,
+    BIDIAG_NB, PanelScratch, accumulate_bidiag_uv, apply_qr_prereduce_q,
     bidiag_1stage_values_frame_bytes, bidiag_1stage_values_with_frame, bidiag_reduce_in_place,
     bidiag_workspace_bytes, blocked_qr_prereduce, qr_prereduce_frame_bytes,
-    qr_prereduce_values_only_with_frame,
+    qr_prereduce_values_only_with_frame, svd_qr_nb,
 };
 use super::sbr::{
     SVD_SBR_FULL_THRESHOLD, SVD_SBR_VALUES_THRESHOLD, SvdSbrScratch, accumulate_sbr_uv_in_place,
@@ -113,12 +113,12 @@ impl Scratch {
         resize(&mut self.tau_v, n.saturating_sub(2), 0.0)?;
         let mut bytes = 0;
         let (rows, inner) = if should_qr_prereduce(m, n) {
-            let nb = n.min(SVD_QR_NB);
+            let nb = svd_qr_nb(n);
             resize_mat(&mut self.t, nb, n)?;
             resize_mat(&mut self.r, n, n)?;
             bytes = block_householder_workspace_bytes(m, nb, n, par)?;
             if slab_wy(n, par) {
-                self.wy.prepare(m, n, SVD_QR_NB, par)?;
+                self.wy.prepare(m, n, nb, par)?;
             }
             (
                 n,
@@ -312,7 +312,21 @@ impl Scratch {
             )?;
         }
         if !reduced {
-            bidiag_svd_qr(&mut f.s, &mut self.e, left, v.transpose_mut(), shift)?;
+            if qr {
+                // Keep Givens column rotations on contiguous L1/L2 `self.r` (stride `n`)
+                // instead of strided `u[0..n, 0..n]` (stride `m`).
+                self.r.as_mut().copy_from(left.as_ref())?;
+                bidiag_svd_qr(
+                    &mut f.s,
+                    &mut self.e,
+                    self.r.as_mut(),
+                    v.transpose_mut(),
+                    shift,
+                )?;
+                left.copy_from(self.r.as_ref())?;
+            } else {
+                bidiag_svd_qr(&mut f.s, &mut self.e, left, v.transpose_mut(), shift)?;
+            }
         }
         if qr {
             apply_qr_prereduce_q(
@@ -414,11 +428,13 @@ impl ThinSvdBuffer {
             });
         }
         let direct = m.max(n) <= crate::qr_small::SHORT_ROWS;
-        let ordinary = if direct {
-            crate::qr_small::ordinary_design(a)?
+        let (ordinary, pre_bounds) = if direct {
+            (crate::qr_small::ordinary_design(a)?, None)
+        } else if let Some(bounds) = super::scan_finite_and_bounds(a) {
+            (false, Some(bounds))
         } else {
             validate_finite_mat_named("a", a)?;
-            false
+            (false, None)
         };
         let k = m.min(n);
         let f = &mut self.factor;
@@ -441,7 +457,8 @@ impl ThinSvdBuffer {
         let shift = if ordinary && a[(0, 0)] != 0.0 {
             Some(0)
         } else {
-            let (smallest, largest) = crate::spectral::magnitude_bounds(tall);
+            let (smallest, largest) =
+                pre_bounds.unwrap_or_else(|| crate::spectral::magnitude_bounds(tall));
             (largest != 0.0).then(|| {
                 centered_spectrum_shift(ilog2_floor_pos(smallest), ilog2_floor_pos(largest))
             })
