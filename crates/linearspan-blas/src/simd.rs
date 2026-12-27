@@ -105,7 +105,7 @@ pub(crate) use aarch64_neon_blas12::{
     widen_f32_slices_neon as widen_f32_slices_dispatch, xpby_slices_neon as xpby_slices_dispatch,
 };
 
-use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
+use linearspan_core::{Error, Float, MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
 
 use crate::blas3::{
     gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into, syrk_scalar_into,
@@ -389,10 +389,7 @@ pub(crate) fn try_argmax_abs_simd(_: &[f64]) -> Option<Result<Option<usize>>> {
 
 #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[inline]
-pub(crate) fn try_transpose_col_to_row_simd<
-    T: linearspan_core::Float,
-    U: linearspan_core::Float,
->(
+pub(crate) fn try_transpose_col_to_row_simd<T: Float, U: Float>(
     _: &[T],
     _: usize,
     _: usize,
@@ -401,6 +398,203 @@ pub(crate) fn try_transpose_col_to_row_simd<
     _: impl Fn(T) -> U + Copy,
 ) -> Option<Result<()>> {
     None
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+macro_rules! impl_xpose_strip {
+    ($name:ident, $feat:literal, $src_ty:ty, $dst_ty:ty, $kernel:ident, $conv:path) => {
+        #[inline]
+        #[target_feature(enable = $feat)]
+        fn $name<const H: usize>(
+            src_base: &[$src_ty],
+            ld: usize,
+            ncols: usize,
+            rows: [&mut [$dst_ty]; H],
+        ) {
+            let mut d = rows.map(|row| row.as_chunks_mut::<4>());
+            let nblk = ncols / 4;
+            let body = nblk * 4;
+            {
+                let (d_groups, _) = d.as_chunks_mut::<4>();
+                for blk in 0..nblk {
+                    let base = blk * 4 * ld;
+                    let (s0, _) = src_base[base..base + H].as_chunks::<4>();
+                    let (s1, _) = src_base[base + ld..base + ld + H].as_chunks::<4>();
+                    let (s2, _) = src_base[base + 2 * ld..base + 2 * ld + H].as_chunks::<4>();
+                    let (s3, _) = src_base[base + 3 * ld..base + 3 * ld + H].as_chunks::<4>();
+                    for (b, [g0, g1, g2, g3]) in d_groups.iter_mut().enumerate() {
+                        $kernel(
+                            [&s0[b], &s1[b], &s2[b], &s3[b]],
+                            [
+                                &mut g0.0[blk],
+                                &mut g1.0[blk],
+                                &mut g2.0[blk],
+                                &mut g3.0[blk],
+                            ],
+                        );
+                    }
+                }
+            }
+            for (t, c) in (body..ncols).enumerate() {
+                let col = &src_base[c * ld..c * ld + H];
+                for (slot, &val) in d.iter_mut().zip(col.iter()) {
+                    slot.1[t] = $conv(val);
+                }
+            }
+        }
+    };
+}
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) use impl_xpose_strip;
+
+macro_rules! run_tile_strips {
+    ($src_data:expr, $ld:expr, $nrows:expr, $ncols:expr, $dst:expr, $u_ty:ty, $cb:ident, $($extra:expr),*) => {{
+        let cap = $crate::simd::tile_strip_cap::<$u_ty>($dst.row_stride());
+        let col_step = if $ncols <= 128 { $ncols } else { 128 };
+        let mut start = 0_usize;
+        while start < $ncols {
+            let blk_cols = ($ncols - start).min(col_step);
+            let src_panel = &$src_data[start * $ld..];
+            let mut r = 0_usize;
+            if cap >= 16 {
+                while r + 16 <= $nrows {
+                    let (mut top, mut bot) = $dst
+                        .reborrow_mut()
+                        .subrows_mut(r, 16)?
+                        .split_at_row_mut(8)?;
+                    let [t0, t1, t2, t3, t4, t5, t6, t7] = top
+                        .row_slices_8_mut(0, start, blk_cols)
+                        .ok_or_else($crate::simd::err_tile_row_span)?;
+                    let [b0, b1, b2, b3, b4, b5, b6, b7] = bot
+                        .row_slices_8_mut(0, start, blk_cols)
+                        .ok_or_else($crate::simd::err_tile_row_span)?;
+                    $cb(
+                        $($extra,)*
+                        &src_panel[r..],
+                        $ld,
+                        blk_cols,
+                        [
+                            t0, t1, t2, t3, t4, t5, t6, t7, b0, b1, b2, b3, b4, b5, b6, b7,
+                        ],
+                    );
+                    r += 16;
+                }
+            }
+            if cap >= 8 {
+                while r + 8 <= $nrows {
+                    let rows = $dst
+                        .row_slices_8_mut(r, start, blk_cols)
+                        .ok_or_else($crate::simd::err_tile_row_span)?;
+                    $cb($($extra,)* &src_panel[r..], $ld, blk_cols, rows);
+                    r += 8;
+                }
+            }
+            while r + 4 <= $nrows {
+                let rows = $dst
+                    .row_slices_4_mut(r, start, blk_cols)
+                    .ok_or_else($crate::simd::err_tile_row_span)?;
+                $cb($($extra,)* &src_panel[r..], $ld, blk_cols, rows);
+                r += 4;
+            }
+            start += blk_cols;
+        }
+    }};
+}
+pub(crate) use run_tile_strips;
+
+#[cold]
+#[inline(never)]
+pub(crate) fn err_tile_row_span() -> Error {
+    Error::InvalidInput {
+        detail: "invalid tile row span".into(),
+    }
+}
+
+/// Choose the maximum row-strip height (`4`, `8`, or `16`) for column-to-row tile transposes
+/// so destination rows never exceed 4 ways in any 64-set L1d cache set even when `dst` itself
+/// has a power-of-two row stride (`2048B`, `4096B`, `65536` elements, etc.).
+#[inline]
+pub(crate) fn tile_strip_cap<U: Float>(dst_row_stride: usize) -> usize {
+    let rs_bytes = dst_row_stride.saturating_mul(core::mem::size_of::<U>());
+    if rs_bytes >= 4096 && (rs_bytes & 4095) == 0 {
+        4
+    } else if rs_bytes >= 2048 && (rs_bytes & 2047) == 0 {
+        8
+    } else {
+        16
+    }
+}
+
+/// Classify supported SIMD micro-tile transpose `(T, U)` pairs at monomorphization time:
+/// `0` = `(f64 -> f64)`, `1` = `(f32 -> f32)`, `2` = `(f32 -> f64)`.
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+pub(crate) fn tile_transpose_kind<T: Float, U: Float>() -> Option<u8> {
+    use core::any::TypeId;
+    if TypeId::of::<T>() == TypeId::of::<f64>() && TypeId::of::<U>() == TypeId::of::<f64>() {
+        Some(0)
+    } else if TypeId::of::<T>() == TypeId::of::<f32>() && TypeId::of::<U>() == TypeId::of::<f32>() {
+        Some(1)
+    } else if TypeId::of::<T>() == TypeId::of::<f32>() && TypeId::of::<U>() == TypeId::of::<f64>() {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Copy `rem` (`1..=3`) trailing rows starting at `r0` in column-outer order so all `rem`
+/// contiguous source elements in each column are consumed from a single cache line (avoiding
+/// L1d set thrashing at power-of-two `ld` and per-element 2D bounds checks).
+#[inline]
+pub(crate) fn copy_rem_rows<T: Float, U: Float>(
+    src_data: &[T],
+    ld: usize,
+    (r0, rem): (usize, usize),
+    ncols: usize,
+    dst: &mut MatMut<'_, U>,
+    convert: impl Fn(T) -> U + Copy,
+) -> Result<()> {
+    let src_base = &src_data[r0..];
+    match rem {
+        1 => {
+            let d0 = dst
+                .row_slice_mut(r0, 0, ncols)
+                .ok_or_else(err_tile_row_span)?;
+            for (c, slot) in d0.iter_mut().enumerate() {
+                *slot = convert(src_base[c * ld]);
+            }
+        }
+        2 => {
+            let (mut a, mut b) = dst.reborrow_mut().subrows_mut(r0, 2)?.split_at_row_mut(1)?;
+            let d0 = a.row_slice_mut(0, 0, ncols).ok_or_else(err_tile_row_span)?;
+            let d1 = b.row_slice_mut(0, 0, ncols).ok_or_else(err_tile_row_span)?;
+            for (c, (x0, x1)) in d0.iter_mut().zip(d1.iter_mut()).enumerate() {
+                let col = &src_base[c * ld..c * ld + 2];
+                *x0 = convert(col[0]);
+                *x1 = convert(col[1]);
+            }
+        }
+        3 => {
+            let (mut a, rest) = dst.reborrow_mut().subrows_mut(r0, 3)?.split_at_row_mut(1)?;
+            let (mut b, mut g) = rest.split_at_row_mut(1)?;
+            let d0 = a.row_slice_mut(0, 0, ncols).ok_or_else(err_tile_row_span)?;
+            let d1 = b.row_slice_mut(0, 0, ncols).ok_or_else(err_tile_row_span)?;
+            let d2 = g.row_slice_mut(0, 0, ncols).ok_or_else(err_tile_row_span)?;
+            for (c, ((x0, x1), x2)) in d0
+                .iter_mut()
+                .zip(d1.iter_mut())
+                .zip(d2.iter_mut())
+                .enumerate()
+            {
+                let col = &src_base[c * ld..c * ld + 3];
+                *x0 = convert(col[0]);
+                *x1 = convert(col[1]);
+                *x2 = convert(col[2]);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]

@@ -17,9 +17,10 @@ use core::arch::aarch64::{
     float32x4_t, float64x2_t, int64x2_t, uint32x4_t, uint64x2_t, vaddq_f64, vaddq_u64, vandq_u64,
     vbslq_s64, vbslq_u64, vcgtq_s64, vcvt_f64_f32, vcvt_high_f64_f32, vdupq_n_f64, vdupq_n_s64,
     vdupq_n_u64, vfmaq_f64, vget_low_f32, vgetq_lane_f64, vgetq_lane_s64, vgetq_lane_u64,
-    vld1q_f32, vld1q_u64, vmaxq_u32, vmaxvq_u32, vmulq_f64, vorrq_u64, vreinterpretq_s64_u64,
-    vreinterpretq_u32_f32, vreinterpretq_u32_u64, vreinterpretq_u64_f64, vreinterpretq_u64_u32,
-    vst1q_f32, vsubq_f64, vtrn1q_f64, vtrn1q_u32, vtrn1q_u64, vtrn2q_f64, vtrn2q_u32, vtrn2q_u64,
+    vld1q_f32, vld1q_u64, vmaxq_u32, vmaxvq_u32, vmulq_f64, vorrq_u64, vreinterpretq_f32_u32,
+    vreinterpretq_s64_u64, vreinterpretq_u32_f32, vreinterpretq_u32_u64, vreinterpretq_u64_f64,
+    vreinterpretq_u64_u32, vst1q_f32, vsubq_f64, vtrn1q_f64, vtrn1q_u32, vtrn1q_u64, vtrn2q_f64,
+    vtrn2q_u32, vtrn2q_u64,
 };
 
 use linearspan_core::{Error, Float, MatMut, MatRef, Result};
@@ -933,147 +934,131 @@ fn transpose4_u32_neon(c: [uint32x4_t; 4]) -> [uint32x4_t; 4] {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn transpose_4rows_f64_neon(
-    src_strip: &[f64],
-    ld: usize,
-    r: usize,
-    ncols: usize,
-    rows: [&mut [f64]; 4],
-) {
-    let d = rows.map(|row| row.as_chunks_mut::<4>());
-    let body = ncols / 4 * 4;
-    for c in (0..body).step_by(4) {
-        let base = r + c * ld;
-        let col0 = src_strip[base..base + 4].as_chunks::<2>().0;
-        let col1 = src_strip[base + ld..base + ld + 4].as_chunks::<2>().0;
-        let col2 = src_strip[base + 2 * ld..base + 2 * ld + 4]
-            .as_chunks::<2>()
-            .0;
-        let col3 = src_strip[base + 3 * ld..base + 3 * ld + 4]
-            .as_chunks::<2>()
-            .0;
-
-        let c0_lo = loadu_f64x2(&col0[0]);
-        let c0_hi = loadu_f64x2(&col0[1]);
-        let c1_lo = loadu_f64x2(&col1[0]);
-        let c1_hi = loadu_f64x2(&col1[1]);
-        let c2_lo = loadu_f64x2(&col2[0]);
-        let c2_hi = loadu_f64x2(&col2[1]);
-        let c3_lo = loadu_f64x2(&col3[0]);
-        let c3_hi = loadu_f64x2(&col3[1]);
-
-        let blk = c / 4;
-        let r_pairs = [
-            (vtrn1q_f64(c0_lo, c1_lo), vtrn1q_f64(c2_lo, c3_lo)),
-            (vtrn2q_f64(c0_lo, c1_lo), vtrn2q_f64(c2_lo, c3_lo)),
-            (vtrn1q_f64(c0_hi, c1_hi), vtrn1q_f64(c2_hi, c3_hi)),
-            (vtrn2q_f64(c0_hi, c1_hi), vtrn2q_f64(c2_hi, c3_hi)),
-        ];
-        for (j, (lo, hi)) in r_pairs.into_iter().enumerate() {
-            let (halves, _) = d[j].0[blk].as_chunks_mut::<2>();
-            storeu_f64x2(&mut halves[0], lo);
-            storeu_f64x2(&mut halves[1], hi);
-        }
-    }
-    for (t, c) in (body..ncols).enumerate() {
-        let base = r + c * ld;
-        for j in 0..4 {
-            d[j].1[t] = src_strip[base + j];
-        }
+fn xpose_4x4_f64_regs(c: [(float64x2_t, float64x2_t); 4], d: [&mut [f64; 4]; 4]) {
+    let out = [
+        (vtrn1q_f64(c[0].0, c[1].0), vtrn1q_f64(c[2].0, c[3].0)),
+        (vtrn2q_f64(c[0].0, c[1].0), vtrn2q_f64(c[2].0, c[3].0)),
+        (vtrn1q_f64(c[0].1, c[1].1), vtrn1q_f64(c[2].1, c[3].1)),
+        (vtrn2q_f64(c[0].1, c[1].1), vtrn2q_f64(c[2].1, c[3].1)),
+    ];
+    for (dst, (lo, hi)) in d.into_iter().zip(out) {
+        let (h, _) = dst.as_chunks_mut::<2>();
+        storeu_f64x2(&mut h[0], lo);
+        storeu_f64x2(&mut h[1], hi);
     }
 }
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn transpose_4rows_f32_neon(
-    src_strip: &[f32],
-    ld: usize,
-    r: usize,
-    ncols: usize,
-    rows: [&mut [f32]; 4],
-) {
-    let d = rows.map(|row| row.as_chunks_mut::<4>());
-    let body = ncols / 4 * 4;
-    for c in (0..body).step_by(4) {
-        let base = r + c * ld;
-        let c0 = vreinterpretq_u32_f32(loadu_f32x4(
-            &src_strip[base..base + 4].as_chunks::<4>().0[0],
-        ));
-        let c1 = vreinterpretq_u32_f32(loadu_f32x4(
-            &src_strip[base + ld..base + ld + 4].as_chunks::<4>().0[0],
-        ));
-        let c2 = vreinterpretq_u32_f32(loadu_f32x4(
-            &src_strip[base + 2 * ld..base + 2 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        ));
-        let c3 = vreinterpretq_u32_f32(loadu_f32x4(
-            &src_strip[base + 3 * ld..base + 3 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        ));
-        let tr = transpose4_u32_neon([c0, c1, c2, c3]);
-        let blk = c / 4;
-        for (j, row_u32) in tr.into_iter().enumerate() {
-            storeu_f32x4(
-                &mut d[j].0[blk],
-                core::arch::aarch64::vreinterpretq_f32_u32(row_u32),
-            );
-        }
-    }
-    for (t, c) in (body..ncols).enumerate() {
-        let base = r + c * ld;
-        for j in 0..4 {
-            d[j].1[t] = src_strip[base + j];
-        }
-    }
+fn load_f64x4_pair(col: &[f64; 4]) -> (float64x2_t, float64x2_t) {
+    let (h, _) = col.as_chunks::<2>();
+    (loadu_f64x2(&h[0]), loadu_f64x2(&h[1]))
 }
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn transpose_4rows_f32_to_f64_neon(
-    src_strip: &[f32],
-    ld: usize,
-    r: usize,
-    ncols: usize,
-    rows: [&mut [f64]; 4],
-) {
-    let d = rows.map(|row| row.as_chunks_mut::<4>());
-    let body = ncols / 4 * 4;
-    for c in (0..body).step_by(4) {
-        let base = r + c * ld;
-        let c0 = vreinterpretq_u32_f32(loadu_f32x4(
-            &src_strip[base..base + 4].as_chunks::<4>().0[0],
-        ));
-        let c1 = vreinterpretq_u32_f32(loadu_f32x4(
-            &src_strip[base + ld..base + ld + 4].as_chunks::<4>().0[0],
-        ));
-        let c2 = vreinterpretq_u32_f32(loadu_f32x4(
-            &src_strip[base + 2 * ld..base + 2 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        ));
-        let c3 = vreinterpretq_u32_f32(loadu_f32x4(
-            &src_strip[base + 3 * ld..base + 3 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        ));
-        let tr = transpose4_u32_neon([c0, c1, c2, c3]);
-        let blk = c / 4;
-        for (j, row_u32) in tr.into_iter().enumerate() {
-            let rf = core::arch::aarch64::vreinterpretq_f32_u32(row_u32);
-            let (halves, _) = d[j].0[blk].as_chunks_mut::<2>();
-            storeu_f64x2(&mut halves[0], vcvt_f64_f32(vget_low_f32(rf)));
-            storeu_f64x2(&mut halves[1], vcvt_high_f64_f32(rf));
-        }
-    }
-    for (t, c) in (body..ncols).enumerate() {
-        let base = r + c * ld;
-        for j in 0..4 {
-            d[j].1[t] = f64::from(src_strip[base + j]);
-        }
+fn widen_f32x4_pair(col: &[f32; 4]) -> (float64x2_t, float64x2_t) {
+    let v = loadu_f32x4(col);
+    (vcvt_f64_f32(vget_low_f32(v)), vcvt_high_f64_f32(v))
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn xpose_4x4_f64_neon(c: [&[f64; 4]; 4], d: [&mut [f64; 4]; 4]) {
+    xpose_4x4_f64_regs(
+        [
+            load_f64x4_pair(c[0]),
+            load_f64x4_pair(c[1]),
+            load_f64x4_pair(c[2]),
+            load_f64x4_pair(c[3]),
+        ],
+        d,
+    );
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn xpose_4x4_f32_neon(c: [&[f32; 4]; 4], d: [&mut [f32; 4]; 4]) {
+    let tr = transpose4_u32_neon([
+        vreinterpretq_u32_f32(loadu_f32x4(c[0])),
+        vreinterpretq_u32_f32(loadu_f32x4(c[1])),
+        vreinterpretq_u32_f32(loadu_f32x4(c[2])),
+        vreinterpretq_u32_f32(loadu_f32x4(c[3])),
+    ]);
+    for (dst, row_u32) in d.into_iter().zip(tr) {
+        storeu_f32x4(dst, vreinterpretq_f32_u32(row_u32));
     }
 }
+
+/// Fused NEON `4 x 4` `f32 -> f64` widening transpose: loads `f32` columns via `vld1q_f32`,
+/// widens in-register via `vcvt_f64_f32` + `vcvt_high_f64_f32`, transposes via `vtrn1q/2q_f64`,
+/// and stores contiguous `f64` rows with zero intermediate buffer.
+#[inline]
+#[target_feature(enable = "neon")]
+fn xpose_4x4_f32_f64_neon(c: [&[f32; 4]; 4], d: [&mut [f64; 4]; 4]) {
+    xpose_4x4_f64_regs(
+        [
+            widen_f32x4_pair(c[0]),
+            widen_f32x4_pair(c[1]),
+            widen_f32x4_pair(c[2]),
+            widen_f32x4_pair(c[3]),
+        ],
+        d,
+    );
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn xpose_2x2_f64_neon(c: [&[f64; 2]; 2], d: [&mut [f64; 2]; 2]) {
+    let (a, b) = (loadu_f64x2(c[0]), loadu_f64x2(c[1]));
+    storeu_f64x2(d[0], vtrn1q_f64(a, b));
+    storeu_f64x2(d[1], vtrn2q_f64(a, b));
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose_2rows_f64_neon(src_base: &[f64], ld: usize, ncols: usize, rows: [&mut [f64]; 2]) {
+    let [r0, r1] = rows;
+    let (d0, t0) = r0.as_chunks_mut::<2>();
+    let (d1, t1) = r1.as_chunks_mut::<2>();
+    let nblk = ncols / 2;
+    for blk in 0..nblk {
+        let base = blk * 2 * ld;
+        let (s0, _) = src_base[base..base + 2].as_chunks::<2>();
+        let (s1, _) = src_base[base + ld..base + ld + 2].as_chunks::<2>();
+        xpose_2x2_f64_neon([&s0[0], &s1[0]], [&mut d0[blk], &mut d1[blk]]);
+    }
+    if let ([x0], [x1]) = (t0, t1) {
+        let col = &src_base[nblk * 2 * ld..nblk * 2 * ld + 2];
+        *x0 = col[0];
+        *x1 = col[1];
+    }
+}
+
+super::impl_xpose_strip!(
+    transpose_strip_f64_neon,
+    "neon",
+    f64,
+    f64,
+    xpose_4x4_f64_neon,
+    core::convert::identity
+);
+super::impl_xpose_strip!(
+    transpose_strip_f32_neon,
+    "neon",
+    f32,
+    f32,
+    xpose_4x4_f32_neon,
+    core::convert::identity
+);
+super::impl_xpose_strip!(
+    transpose_strip_f32_f64_neon,
+    "neon",
+    f32,
+    f64,
+    xpose_4x4_f32_f64_neon,
+    f64::from
+);
 
 #[inline]
 fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
@@ -1088,74 +1073,108 @@ fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
 }
 
 #[inline]
-fn cast_mut_slice<U: 'static, Dst: 'static>(s: &mut [U]) -> Option<&mut [Dst]> {
+fn cast_rows_mut<const H: usize, U: 'static, Dst: 'static>(
+    rows: [&mut [U]; H],
+) -> Option<[&mut [Dst]; H]> {
     if TypeId::of::<U>() != TypeId::of::<Dst>() {
         return None;
     }
-    let ptr = s.as_mut_ptr().cast::<Dst>();
-    let len = s.len();
-    // SAFETY: `TypeId::of::<U>() == TypeId::of::<Dst>()` certifies `U` and `Dst` are identical
-    // concrete `'static` types; `ptr` preserves `s`'s exclusive provenance over `len` elements.
-    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+    Some(rows.map(|s| {
+        let ptr = s.as_mut_ptr().cast::<Dst>();
+        let len = s.len();
+        // SAFETY: `TypeId::of::<U>() == TypeId::of::<Dst>()` checked above certifies `U` and
+        // `Dst` are identical concrete `'static` types; `ptr` preserves exclusive provenance.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+    }))
 }
 
+#[inline]
 #[target_feature(enable = "neon")]
-fn transpose_col_to_row_neon_impl<T: Float, U: Float>(
-    src_data: &[T],
+fn dispatch_strip_neon<const H: usize, T: Float, U: Float>(
+    kind: u8,
+    src_base: &[T],
     ld: usize,
-    nrows: usize,
     ncols: usize,
-    dst: &mut MatMut<'_, U>,
-    convert: impl Fn(T) -> U + Copy,
-) -> Result<()> {
-    let end = nrows / 4 * 4;
-    for start in (0..ncols).step_by(128) {
-        let blk_cols = (ncols - start).min(128);
-        let src_strip = &src_data[start * ld..];
-        for r in (0..end).step_by(4) {
-            let Some(rows) = dst.row_slices_4_mut(r, start, blk_cols) else {
-                return Err(Error::InvalidInput {
-                    detail: "invalid tile row span".into(),
-                });
-            };
-            let [r0, r1, r2, r3] = rows;
-            if let Some(sf64) = cast_shared_slice::<T, f64>(src_strip)
-                && let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
-                    cast_mut_slice::<U, f64>(r0),
-                    cast_mut_slice::<U, f64>(r1),
-                    cast_mut_slice::<U, f64>(r2),
-                    cast_mut_slice::<U, f64>(r3),
-                )
-            {
-                transpose_4rows_f64_neon(sf64, ld, r, blk_cols, [d0, d1, d2, d3]);
-            } else if let Some(sf32) = cast_shared_slice::<T, f32>(src_strip) {
-                if let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
-                    cast_mut_slice::<U, f32>(r0),
-                    cast_mut_slice::<U, f32>(r1),
-                    cast_mut_slice::<U, f32>(r2),
-                    cast_mut_slice::<U, f32>(r3),
-                ) {
-                    transpose_4rows_f32_neon(sf32, ld, r, blk_cols, [d0, d1, d2, d3]);
-                } else if let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
-                    cast_mut_slice::<U, f64>(r0),
-                    cast_mut_slice::<U, f64>(r1),
-                    cast_mut_slice::<U, f64>(r2),
-                    cast_mut_slice::<U, f64>(r3),
-                ) {
-                    transpose_4rows_f32_to_f64_neon(sf32, ld, r, blk_cols, [d0, d1, d2, d3]);
-                }
+    rows: [&mut [U]; H],
+) {
+    match kind {
+        0 => {
+            if let (Some(s), Some(d)) = (
+                cast_shared_slice::<T, f64>(src_base),
+                cast_rows_mut::<H, U, f64>(rows),
+            ) {
+                transpose_strip_f64_neon::<H>(s, ld, ncols, d);
+            }
+        }
+        1 => {
+            if let (Some(s), Some(d)) = (
+                cast_shared_slice::<T, f32>(src_base),
+                cast_rows_mut::<H, U, f32>(rows),
+            ) {
+                transpose_strip_f32_neon::<H>(s, ld, ncols, d);
+            }
+        }
+        _ => {
+            if let (Some(s), Some(d)) = (
+                cast_shared_slice::<T, f32>(src_base),
+                cast_rows_mut::<H, U, f64>(rows),
+            ) {
+                transpose_strip_f32_f64_neon::<H>(s, ld, ncols, d);
             }
         }
     }
-    for r in end..nrows {
-        for c in 0..ncols {
-            dst[(r, c)] = convert(src_data[r + ld * c]);
+}
+
+#[cfg_attr(target_feature = "neon", inline)]
+#[target_feature(enable = "neon")]
+fn transpose_col_to_row_neon_impl<T: Float, U: Float>(
+    kind: u8,
+    src_data: &[T],
+    ld: usize,
+    (nrows, ncols): (usize, usize),
+    dst: &mut MatMut<'_, U>,
+    convert: impl Fn(T) -> U + Copy,
+) -> Result<()> {
+    if nrows >= 4 {
+        super::run_tile_strips!(
+            src_data,
+            ld,
+            nrows,
+            ncols,
+            dst,
+            U,
+            dispatch_strip_neon,
+            kind
+        );
+    }
+    let mut r_done = nrows / 4 * 4;
+    if kind == 0 && nrows - r_done >= 2 {
+        let (mut a, mut b) = dst
+            .reborrow_mut()
+            .subrows_mut(r_done, 2)?
+            .split_at_row_mut(1)?;
+        let d0 = a
+            .row_slice_mut(0, 0, ncols)
+            .ok_or_else(super::err_tile_row_span)?;
+        let d1 = b
+            .row_slice_mut(0, 0, ncols)
+            .ok_or_else(super::err_tile_row_span)?;
+        if let (Some(sf64), Some(df64)) = (
+            cast_shared_slice::<T, f64>(&src_data[r_done..]),
+            cast_rows_mut::<2, U, f64>([d0, d1]),
+        ) {
+            transpose_2rows_f64_neon(sf64, ld, ncols, df64);
         }
+        r_done += 2;
+    }
+    let rem = nrows - r_done;
+    if rem > 0 {
+        super::copy_rem_rows(src_data, ld, (r_done, rem), ncols, dst, convert)?;
     }
     Ok(())
 }
 
-/// Dispatched NEON L1d-blocked `4 x 4` column-to-row tile transpose.
+/// Dispatched NEON L1d-blocked `4 x 4` / `2 x 2` column-to-row tile transpose.
 #[inline]
 pub(crate) fn try_transpose_col_to_row_neon<T: Float, U: Float>(
     src_data: &[T],
@@ -1165,19 +1184,15 @@ pub(crate) fn try_transpose_col_to_row_neon<T: Float, U: Float>(
     dst: &mut MatMut<'_, U>,
     convert: impl Fn(T) -> U + Copy,
 ) -> Option<Result<()>> {
-    if nrows < 4 || ncols < 4 {
-        return None;
-    }
-    let supported = (TypeId::of::<T>() == TypeId::of::<f64>()
-        && TypeId::of::<U>() == TypeId::of::<f64>())
-        || (TypeId::of::<T>() == TypeId::of::<f32>()
-            && (TypeId::of::<U>() == TypeId::of::<f32>()
-                || TypeId::of::<U>() == TypeId::of::<f64>()));
-    if !supported || !has_neon() {
+    let kind = super::tile_transpose_kind::<T, U>()?;
+    let min_dim = if kind == 0 { 2 } else { 4 };
+    if nrows < min_dim || ncols < min_dim || !has_neon() {
         return None;
     }
     // SAFETY: `has_neon()` verified NEON support; slices are bounds-checked via `as_chunks[_mut]`.
-    Some(unsafe { transpose_col_to_row_neon_impl(src_data, ld, nrows, ncols, dst, convert) })
+    Some(unsafe {
+        transpose_col_to_row_neon_impl(kind, src_data, ld, (nrows, ncols), dst, convert)
+    })
 }
 
 /// 4-column fused NEON AXPY (`y <- y + x0*c0 + x1*c1 + x2*c2 + x3*c3`) reducing `y` traffic by 4x
@@ -1612,7 +1627,7 @@ mod tests {
             Err(Error::NonFiniteInput { ref name, index: 1 }) if name == "x"
         ));
 
-        // 4x4 tile transpose (f32 NaN payload preservation + f32->f64 widening) & GEMV
+        // 4x4/2x2 tile transpose (f32 NaN payload preservation + fused f32->f64 widening + 2x2 f64)
         let snan = f32::from_bits(0x7f80_0123);
         let (m, n, ld, rs) = (5_usize, 7_usize, 7_usize, 9_usize);
         let mut src = vec![0.0_f32; ld * n];
@@ -1633,6 +1648,31 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(out32[rs + 2].to_bits(), snan.to_bits());
+        let mut out_w = vec![0.0_f64; m * rs];
+        {
+            let mut dst = MatMut::from_strided_slice_mut(&mut out_w, m, n, rs, 1).unwrap();
+            try_transpose_col_to_row_neon(&src, ld, m, n, &mut dst, f64::from)
+                .unwrap()
+                .unwrap();
+        }
+        assert!(out_w[rs + 2].is_nan());
+        assert_eq!(
+            out_w[2 * rs + 3].to_bits(),
+            f64::from(src[2 + 3 * ld]).to_bits()
+        );
+        let src23: Vec<f64> = (0..6).map(|i| (i as f64) * 1.5 - 2.0).collect();
+        let mut out23 = vec![0.0_f64; 6];
+        {
+            let mut dst = MatMut::from_strided_slice_mut(&mut out23, 2, 3, 3, 1).unwrap();
+            try_transpose_col_to_row_neon(&src23, 2, 2, 3, &mut dst, |v| v)
+                .unwrap()
+                .unwrap();
+        }
+        for r in 0..2 {
+            for c in 0..3 {
+                assert_eq!(out23[r * 3 + c].to_bits(), src23[r + c * 2].to_bits());
+            }
+        }
 
         let a_cm = Mat::from_fn(9, 7, |i, j| (i * 3 + j + 1) as f64 * 0.25);
         let a_rm = a_cm.to_row_major();

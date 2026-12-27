@@ -15,8 +15,8 @@
 
 use core::any::TypeId;
 use std::arch::x86_64::{
-    __m128, __m128i, __m256d, __m256i, _mm_add_sd, _mm_castsi128_ps, _mm_cvtsd_f64, _mm_loadu_ps,
-    _mm_loadu_si128, _mm_storeu_si128, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32,
+    __m128, __m128i, __m256d, __m256i, _mm_add_sd, _mm_cvtsd_f64, _mm_loadu_ps, _mm_loadu_si128,
+    _mm_storeu_si128, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32,
     _mm_unpacklo_epi64, _mm256_add_epi32, _mm256_add_epi64, _mm256_add_pd, _mm256_and_si256,
     _mm256_blendv_epi8, _mm256_castpd_si256, _mm256_castpd256_pd128, _mm256_castsi256_ps,
     _mm256_cmpeq_epi32, _mm256_cmpeq_epi64, _mm256_cmpgt_epi64, _mm256_cvtps_pd,
@@ -1120,123 +1120,76 @@ fn transpose4_u32(c: [__m128i; 4]) -> [__m128i; 4] {
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn transpose_4rows_f64(
-    src_strip: &[f64],
-    ld: usize,
-    r: usize,
-    ncols: usize,
-    rows: [&mut [f64]; 4],
-) {
-    let d = rows.map(|row| row.as_chunks_mut::<4>());
-    let body = ncols / 4 * 4;
-    for c in (0..body).step_by(4) {
-        let base = r + c * ld;
-        let c0 = loadu_pd4(&src_strip[base..base + 4].as_chunks::<4>().0[0]);
-        let c1 = loadu_pd4(&src_strip[base + ld..base + ld + 4].as_chunks::<4>().0[0]);
-        let c2 = loadu_pd4(
-            &src_strip[base + 2 * ld..base + 2 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        );
-        let c3 = loadu_pd4(
-            &src_strip[base + 3 * ld..base + 3 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        );
-        let tr = transpose4([c0, c1, c2, c3]);
-        let blk = c / 4;
-        storeu_pd4(&mut d[0].0[blk], tr[0]);
-        storeu_pd4(&mut d[1].0[blk], tr[1]);
-        storeu_pd4(&mut d[2].0[blk], tr[2]);
-        storeu_pd4(&mut d[3].0[blk], tr[3]);
-    }
-    for (t, c) in (body..ncols).enumerate() {
-        let base = r + c * ld;
-        for j in 0..4 {
-            d[j].1[t] = src_strip[base + j];
-        }
-    }
+fn xpose_4x4_f64(c: [&[f64; 4]; 4], d: [&mut [f64; 4]; 4]) {
+    let tr = transpose4([
+        loadu_pd4(c[0]),
+        loadu_pd4(c[1]),
+        loadu_pd4(c[2]),
+        loadu_pd4(c[3]),
+    ]);
+    storeu_pd4(d[0], tr[0]);
+    storeu_pd4(d[1], tr[1]);
+    storeu_pd4(d[2], tr[2]);
+    storeu_pd4(d[3], tr[3]);
 }
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn transpose_4rows_f32(
-    src_strip: &[f32],
-    ld: usize,
-    r: usize,
-    ncols: usize,
-    rows: [&mut [f32]; 4],
-) {
-    let d = rows.map(|row| row.as_chunks_mut::<4>());
-    let body = ncols / 4 * 4;
-    for c in (0..body).step_by(4) {
-        let base = r + c * ld;
-        let c0 = loadu_f32x4_bits(&src_strip[base..base + 4].as_chunks::<4>().0[0]);
-        let c1 = loadu_f32x4_bits(&src_strip[base + ld..base + ld + 4].as_chunks::<4>().0[0]);
-        let c2 = loadu_f32x4_bits(
-            &src_strip[base + 2 * ld..base + 2 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        );
-        let c3 = loadu_f32x4_bits(
-            &src_strip[base + 3 * ld..base + 3 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        );
-        let tr = transpose4_u32([c0, c1, c2, c3]);
-        let blk = c / 4;
-        storeu_f32x4_bits(&mut d[0].0[blk], tr[0]);
-        storeu_f32x4_bits(&mut d[1].0[blk], tr[1]);
-        storeu_f32x4_bits(&mut d[2].0[blk], tr[2]);
-        storeu_f32x4_bits(&mut d[3].0[blk], tr[3]);
-    }
-    for (t, c) in (body..ncols).enumerate() {
-        let base = r + c * ld;
-        for j in 0..4 {
-            d[j].1[t] = src_strip[base + j];
-        }
-    }
+fn xpose_4x4_f32(c: [&[f32; 4]; 4], d: [&mut [f32; 4]; 4]) {
+    let tr = transpose4_u32([
+        loadu_f32x4_bits(c[0]),
+        loadu_f32x4_bits(c[1]),
+        loadu_f32x4_bits(c[2]),
+        loadu_f32x4_bits(c[3]),
+    ]);
+    storeu_f32x4_bits(d[0], tr[0]);
+    storeu_f32x4_bits(d[1], tr[1]);
+    storeu_f32x4_bits(d[2], tr[2]);
+    storeu_f32x4_bits(d[3], tr[3]);
 }
 
+/// Fused AVX2 `4 x 4` `f32 -> f64` widening transpose: loads `f32` columns via `_mm_loadu_ps`,
+/// widens in-register via `_mm256_cvtps_pd`, transposes via `unpacklo/hi` + `permute2f128`,
+/// and stores contiguous `f64` rows with zero intermediate buffer.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn transpose_4rows_f32_to_f64(
-    src_strip: &[f32],
-    ld: usize,
-    r: usize,
-    ncols: usize,
-    rows: [&mut [f64]; 4],
-) {
-    let d = rows.map(|row| row.as_chunks_mut::<4>());
-    let body = ncols / 4 * 4;
-    for c in (0..body).step_by(4) {
-        let base = r + c * ld;
-        let c0 = loadu_f32x4_bits(&src_strip[base..base + 4].as_chunks::<4>().0[0]);
-        let c1 = loadu_f32x4_bits(&src_strip[base + ld..base + ld + 4].as_chunks::<4>().0[0]);
-        let c2 = loadu_f32x4_bits(
-            &src_strip[base + 2 * ld..base + 2 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        );
-        let c3 = loadu_f32x4_bits(
-            &src_strip[base + 3 * ld..base + 3 * ld + 4]
-                .as_chunks::<4>()
-                .0[0],
-        );
-        let tr = transpose4_u32([c0, c1, c2, c3]);
-        let blk = c / 4;
-        storeu_pd4(&mut d[0].0[blk], _mm256_cvtps_pd(_mm_castsi128_ps(tr[0])));
-        storeu_pd4(&mut d[1].0[blk], _mm256_cvtps_pd(_mm_castsi128_ps(tr[1])));
-        storeu_pd4(&mut d[2].0[blk], _mm256_cvtps_pd(_mm_castsi128_ps(tr[2])));
-        storeu_pd4(&mut d[3].0[blk], _mm256_cvtps_pd(_mm_castsi128_ps(tr[3])));
-    }
-    for (t, c) in (body..ncols).enumerate() {
-        let base = r + c * ld;
-        for j in 0..4 {
-            d[j].1[t] = f64::from(src_strip[base + j]);
-        }
-    }
+fn xpose_4x4_f32_f64(c: [&[f32; 4]; 4], d: [&mut [f64; 4]; 4]) {
+    let tr = transpose4([
+        _mm256_cvtps_pd(loadu_ps4(c[0])),
+        _mm256_cvtps_pd(loadu_ps4(c[1])),
+        _mm256_cvtps_pd(loadu_ps4(c[2])),
+        _mm256_cvtps_pd(loadu_ps4(c[3])),
+    ]);
+    storeu_pd4(d[0], tr[0]);
+    storeu_pd4(d[1], tr[1]);
+    storeu_pd4(d[2], tr[2]);
+    storeu_pd4(d[3], tr[3]);
 }
+
+super::impl_xpose_strip!(
+    transpose_strip_f64,
+    "avx2,fma",
+    f64,
+    f64,
+    xpose_4x4_f64,
+    core::convert::identity
+);
+super::impl_xpose_strip!(
+    transpose_strip_f32,
+    "avx2,fma",
+    f32,
+    f32,
+    xpose_4x4_f32,
+    core::convert::identity
+);
+super::impl_xpose_strip!(
+    transpose_strip_f32_f64,
+    "avx2,fma",
+    f32,
+    f64,
+    xpose_4x4_f32_f64,
+    f64::from
+);
 
 #[inline]
 fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
@@ -1252,77 +1205,88 @@ fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
 }
 
 #[inline]
-fn cast_mut_slice<U: 'static, Dst: 'static>(s: &mut [U]) -> Option<&mut [Dst]> {
+fn cast_rows_mut<const H: usize, U: 'static, Dst: 'static>(
+    rows: [&mut [U]; H],
+) -> Option<[&mut [Dst]; H]> {
     if TypeId::of::<U>() != TypeId::of::<Dst>() {
         return None;
     }
-    let ptr = s.as_mut_ptr().cast::<Dst>();
-    let len = s.len();
-    // SAFETY: `TypeId::of::<U>() == TypeId::of::<Dst>()` certifies `U` and `Dst` are the exact
-    // same concrete `'static` type with identical size, alignment, and validity invariants, and
-    // `ptr` preserves `s`'s exclusive mutable provenance over `len` elements for lifetime `'_`.
-    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+    Some(rows.map(|s| {
+        let ptr = s.as_mut_ptr().cast::<Dst>();
+        let len = s.len();
+        // SAFETY: `TypeId::of::<U>() == TypeId::of::<Dst>()` checked above certifies `U` and
+        // `Dst` are identical concrete `'static` types with matching layout, and `ptr`
+        // preserves `s`'s exclusive mutable provenance over `len` elements for lifetime `'_`.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+    }))
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn dispatch_strip_avx2<const H: usize, T: Float, U: Float>(
+    kind: u8,
+    src_base: &[T],
+    ld: usize,
+    ncols: usize,
+    rows: [&mut [U]; H],
+) {
+    match kind {
+        0 => {
+            if let (Some(s), Some(d)) = (
+                cast_shared_slice::<T, f64>(src_base),
+                cast_rows_mut::<H, U, f64>(rows),
+            ) {
+                transpose_strip_f64::<H>(s, ld, ncols, d);
+            }
+        }
+        1 => {
+            if let (Some(s), Some(d)) = (
+                cast_shared_slice::<T, f32>(src_base),
+                cast_rows_mut::<H, U, f32>(rows),
+            ) {
+                transpose_strip_f32::<H>(s, ld, ncols, d);
+            }
+        }
+        _ => {
+            if let (Some(s), Some(d)) = (
+                cast_shared_slice::<T, f32>(src_base),
+                cast_rows_mut::<H, U, f64>(rows),
+            ) {
+                transpose_strip_f32_f64::<H>(s, ld, ncols, d);
+            }
+        }
+    }
 }
 
 #[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
 #[target_feature(enable = "avx2,fma")]
 fn transpose_col_to_row_avx2_impl<T: Float, U: Float>(
+    kind: u8,
     src_data: &[T],
     ld: usize,
-    nrows: usize,
-    ncols: usize,
+    (nrows, ncols): (usize, usize),
     dst: &mut MatMut<'_, U>,
     convert: impl Fn(T) -> U + Copy,
 ) -> Result<()> {
-    let end = nrows / 4 * 4;
-    for start in (0..ncols).step_by(128) {
-        let blk_cols = (ncols - start).min(128);
-        let src_strip = &src_data[start * ld..];
-        for r in (0..end).step_by(4) {
-            let Some(rows) = dst.row_slices_4_mut(r, start, blk_cols) else {
-                return Err(Error::InvalidInput {
-                    detail: "invalid tile row span".into(),
-                });
-            };
-            let [r0, r1, r2, r3] = rows;
-            if let Some(sf64) = cast_shared_slice::<T, f64>(src_strip)
-                && let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
-                    cast_mut_slice::<U, f64>(r0),
-                    cast_mut_slice::<U, f64>(r1),
-                    cast_mut_slice::<U, f64>(r2),
-                    cast_mut_slice::<U, f64>(r3),
-                )
-            {
-                transpose_4rows_f64(sf64, ld, r, blk_cols, [d0, d1, d2, d3]);
-            } else if let Some(sf32) = cast_shared_slice::<T, f32>(src_strip) {
-                if let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
-                    cast_mut_slice::<U, f32>(r0),
-                    cast_mut_slice::<U, f32>(r1),
-                    cast_mut_slice::<U, f32>(r2),
-                    cast_mut_slice::<U, f32>(r3),
-                ) {
-                    transpose_4rows_f32(sf32, ld, r, blk_cols, [d0, d1, d2, d3]);
-                } else if let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
-                    cast_mut_slice::<U, f64>(r0),
-                    cast_mut_slice::<U, f64>(r1),
-                    cast_mut_slice::<U, f64>(r2),
-                    cast_mut_slice::<U, f64>(r3),
-                ) {
-                    transpose_4rows_f32_to_f64(sf32, ld, r, blk_cols, [d0, d1, d2, d3]);
-                }
-            }
-        }
-    }
-    for r in end..nrows {
-        for c in 0..ncols {
-            dst[(r, c)] = convert(src_data[r + ld * c]);
-        }
+    super::run_tile_strips!(
+        src_data,
+        ld,
+        nrows,
+        ncols,
+        dst,
+        U,
+        dispatch_strip_avx2,
+        kind
+    );
+    let rem = nrows & 3;
+    if rem > 0 {
+        super::copy_rem_rows(src_data, ld, (nrows - rem, rem), ncols, dst, convert)?;
     }
     Ok(())
 }
 
 /// Dispatched AVX2 L1d-blocked `4 x 4` column-to-row tile transpose for `(f64 -> f64)`,
-/// `(f32 -> f32)`, and widening `(f32 -> f64)`.
+/// `(f32 -> f32)`, and fused widening `(f32 -> f64)`.
 #[inline]
 pub(crate) fn try_transpose_col_to_row_avx2<T: Float, U: Float>(
     src_data: &[T],
@@ -1335,17 +1299,15 @@ pub(crate) fn try_transpose_col_to_row_avx2<T: Float, U: Float>(
     if nrows < 4 || ncols < 4 {
         return None;
     }
-    let supported = (TypeId::of::<T>() == TypeId::of::<f64>()
-        && TypeId::of::<U>() == TypeId::of::<f64>())
-        || (TypeId::of::<T>() == TypeId::of::<f32>()
-            && (TypeId::of::<U>() == TypeId::of::<f32>()
-                || TypeId::of::<U>() == TypeId::of::<f64>()));
-    if !supported || !has_avx2_fma() {
+    let kind = super::tile_transpose_kind::<T, U>()?;
+    if !has_avx2_fma() {
         return None;
     }
     // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `src_data` and `dst` are validated
     // strided views whose fixed-size 4-element chunks are bounds-checked via `as_chunks[_mut]`.
-    Some(unsafe { transpose_col_to_row_avx2_impl(src_data, ld, nrows, ncols, dst, convert) })
+    Some(unsafe {
+        transpose_col_to_row_avx2_impl(kind, src_data, ld, (nrows, ncols), dst, convert)
+    })
 }
 
 #[cfg(test)]
@@ -1535,28 +1497,49 @@ mod tests {
             Err(Error::NonFiniteInput { ref name, index: 3 }) if name == "x"
         ));
 
-        // 4x4 f32 tile transpose preserves custom signaling/quiet NaN payloads and padding sentinels.
-        let (m, n, ld, rs) = (5_usize, 7_usize, 8_usize, 10_usize);
-        let snan = f32::from_bits(0x7f80_0123);
-        let mut src = vec![f32::from_bits(0x7fc0_beef); ld * n];
-        for c in 0..n {
-            for r in 0..m {
-                src[r + c * ld] = if (r, c) == (2, 3) {
-                    snan
-                } else {
-                    (r * 10 + c) as f32
-                };
+        // 4x4/8x4/16x4 AVX2 tile transposes: f32 NaN payload preservation + fused f32->f64 widening.
+        for &(m, n, ld, rs) in &[
+            (5_usize, 7_usize, 8_usize, 10_usize),
+            (16, 8, 19, 9),
+            (8, 16, 11, 17),
+        ] {
+            let snan = f32::from_bits(0x7f80_0123);
+            let mut src = vec![f32::from_bits(0x7fc0_beef); ld * n];
+            for c in 0..n {
+                for r in 0..m {
+                    src[r + c * ld] = match (r, c) {
+                        (2, 3) => snan,
+                        (0, 1) => -0.0_f32,
+                        (1, 0) => f32::from_bits(1),
+                        _ => (r * 10 + c) as f32,
+                    };
+                }
             }
+            let guard = f32::from_bits(0x7fc0_7777);
+            let mut out = vec![guard; (m - 1) * rs + n];
+            {
+                let mut dst = MatMut::from_strided_slice_mut(&mut out, m, n, rs, 1).unwrap();
+                try_transpose_col_to_row_avx2(&src, ld, m, n, &mut dst, |v| v)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(out[2 * rs + 3].to_bits(), snan.to_bits());
+            assert_eq!(out[1].to_bits(), (-0.0_f32).to_bits());
+            assert_eq!(out[rs].to_bits(), f32::from_bits(1).to_bits());
+            assert_eq!(out[n].to_bits(), guard.to_bits());
+
+            let guard64 = f64::from_bits(0x7ff8_0000_0000_7777);
+            let mut out_w = vec![guard64; (m - 1) * rs + n];
+            {
+                let mut dst = MatMut::from_strided_slice_mut(&mut out_w, m, n, rs, 1).unwrap();
+                try_transpose_col_to_row_avx2(&src, ld, m, n, &mut dst, f64::from)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(out_w[2 * rs + 3].is_nan());
+            assert_eq!(out_w[1].to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(out_w[rs].to_bits(), f64::from(f32::from_bits(1)).to_bits());
+            assert_eq!(out_w[n].to_bits(), guard64.to_bits());
         }
-        let guard = f32::from_bits(0x7fc0_7777);
-        let mut out = vec![guard; (m - 1) * rs + n];
-        {
-            let mut dst = MatMut::from_strided_slice_mut(&mut out, m, n, rs, 1).unwrap();
-            try_transpose_col_to_row_avx2(&src, ld, m, n, &mut dst, |v| v)
-                .unwrap()
-                .unwrap();
-        }
-        assert_eq!(out[2 * rs + 3].to_bits(), snan.to_bits());
-        assert_eq!(out[n].to_bits(), guard.to_bits());
     }
 }

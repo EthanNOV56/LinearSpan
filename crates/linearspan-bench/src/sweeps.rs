@@ -18,8 +18,8 @@ use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::cholesky::{SymmetricOrdering, factorize_symbolic_cholesky};
 use faer::{Accum, Side};
 use linearspan::{
-    Cholesky, ColPivQr, Mat, Par, SparseCholesky, ThinSvd, UnpivotedQr, Workspace, amd_order_csc,
-    blas, strict_lnz_for_order,
+    Cholesky, ColPivQr, Float, Mat, MatMut, MatRef, Par, SparseCholesky, ThinSvd, UnpivotedQr,
+    Workspace, amd_order_csc, blas, strict_lnz_for_order,
 };
 
 use crate::bench::fmt_time;
@@ -966,21 +966,57 @@ fn check_bits_eq(label: &str, ls: &[f64], other: &[f64]) -> Result<(), String> {
     Ok(())
 }
 
-fn ref_dot_f32_4way(a: &[f32], b: &[f32]) -> f64 {
-    let mut s = [0.0_f64; 4];
-    let (ca, ra) = a.as_chunks::<4>();
-    let (cb, rb) = b.as_chunks::<4>();
-    for (x, y) in ca.iter().zip(cb) {
-        s[0] += f64::from(x[0]) * f64::from(y[0]);
-        s[1] += f64::from(x[1]) * f64::from(y[1]);
-        s[2] += f64::from(x[2]) * f64::from(y[2]);
-        s[3] += f64::from(x[3]) * f64::from(y[3]);
+fn ref_dot_f32(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() < 512 {
+        let mut s = [0.0_f64; 4];
+        let (ca, ra) = a.as_chunks::<4>();
+        let (cb, rb) = b.as_chunks::<4>();
+        for (x, y) in ca.iter().zip(cb) {
+            s[0] += f64::from(x[0]) * f64::from(y[0]);
+            s[1] += f64::from(x[1]) * f64::from(y[1]);
+            s[2] += f64::from(x[2]) * f64::from(y[2]);
+            s[3] += f64::from(x[3]) * f64::from(y[3]);
+        }
+        let mut rem = 0.0_f64;
+        for (&x, &y) in ra.iter().zip(rb) {
+            rem += f64::from(x) * f64::from(y);
+        }
+        return ((s[0] + s[1]) + (s[2] + s[3])) + rem;
     }
-    let mut rem = 0.0_f64;
-    for (&x, &y) in ra.iter().zip(rb) {
-        rem += f64::from(x) * f64::from(y);
+    let mut levels = [0.0_f64; usize::BITS as usize];
+    let mut count = 0_usize;
+    for (ba, bb) in a.chunks(512).zip(b.chunks(512)) {
+        let mut s = [0.0_f64; 16];
+        let (ca, ra) = ba.as_chunks::<16>();
+        let (cb, rb) = bb.as_chunks::<16>();
+        for (x, y) in ca.iter().zip(cb) {
+            for i in 0..16 {
+                s[i] += f64::from(x[i]) * f64::from(y[i]);
+            }
+        }
+        for (i, (&x, &y)) in ra.iter().zip(rb).enumerate() {
+            s[i] += f64::from(x) * f64::from(y);
+        }
+        let l0 = (s[0] + s[4]) + (s[8] + s[12]);
+        let l1 = (s[1] + s[5]) + (s[9] + s[13]);
+        let l2 = (s[2] + s[6]) + (s[10] + s[14]);
+        let l3 = (s[3] + s[7]) + (s[11] + s[15]);
+        let mut val = (l0 + l1) + (l2 + l3);
+        let lvl = count.trailing_ones() as usize;
+        for &left in &levels[..lvl] {
+            val = left + val;
+        }
+        levels[lvl] = val;
+        count += 1;
     }
-    ((s[0] + s[1]) + (s[2] + s[3])) + rem
+    let mut rem = count;
+    let mut out = levels[rem.trailing_zeros() as usize];
+    rem &= rem - 1;
+    while rem != 0 {
+        out = levels[rem.trailing_zeros() as usize] + out;
+        rem &= rem - 1;
+    }
+    out
 }
 
 fn ref_argmax_abs(x: &[f64]) -> Option<usize> {
@@ -1239,7 +1275,7 @@ fn sweep_short_blas1(rep: SweepReporter) -> Result<(), String> {
                 Ok(())
             },
             || {
-                ref_dot = black_box(ref_dot_f32_4way(black_box(&af32), black_box(&bf32)));
+                ref_dot = black_box(ref_dot_f32(black_box(&af32), black_box(&bf32)));
                 Ok(())
             },
         )?;
@@ -1292,6 +1328,198 @@ fn sweep_short_blas1(rep: SweepReporter) -> Result<(), String> {
     Ok(())
 }
 
+fn bench_pow2_tile_pair<T: Float>(
+    rep: SweepReporter,
+    label: &str,
+    (m, n, panel_rows, samples, inner): (usize, usize, usize, usize, usize),
+    (tbl_pow2, ld_pow2): (&[T], usize),
+    (tbl_odd, ld_odd): (&[T], usize),
+    op: impl Fn(MatRef<'_, T>, MatMut<'_, f64>) -> linearspan::Result<()>,
+) -> Result<(), String> {
+    let rs = blas::l1d_tile_row_stride(n);
+    let (mut dst_pow2, mut dst_odd) = (vec![0.0_f64; m * rs], vec![0.0_f64; m * rs]);
+    let (t_pow2, t_odd) = pair(
+        1,
+        samples,
+        inner,
+        || {
+            for r0 in (0..panel_rows).step_by(m) {
+                let s = MatRef::from_strided_slice(black_box(&tbl_pow2[r0..]), m, n, 1, ld_pow2)
+                    .map_err(|e| e.to_string())?;
+                let d = MatMut::from_strided_slice_mut(black_box(&mut dst_pow2), m, n, rs, 1)
+                    .map_err(|e| e.to_string())?;
+                op(s, d).map_err(|e| e.to_string())?;
+            }
+            black_box(&dst_pow2);
+            Ok(())
+        },
+        || {
+            for r0 in (0..panel_rows).step_by(m) {
+                let s = MatRef::from_strided_slice(black_box(&tbl_odd[r0..]), m, n, 1, ld_odd)
+                    .map_err(|e| e.to_string())?;
+                let d = MatMut::from_strided_slice_mut(black_box(&mut dst_odd), m, n, rs, 1)
+                    .map_err(|e| e.to_string())?;
+                op(s, d).map_err(|e| e.to_string())?;
+            }
+            black_box(&dst_odd);
+            Ok(())
+        },
+    )?;
+    check_bits_eq(label, &dst_pow2, &dst_odd)?;
+    rep.row(SweepRow {
+        sweep: "tile-transpose",
+        label,
+        ls: &t_pow2,
+        other: &t_odd,
+        flops: None,
+        baseline: "ld=65537",
+        notes: &format!("pow2/odd={:.3}x", t_pow2.median_ns / t_odd.median_ns),
+    });
+    Ok(())
+}
+
+fn bench_tile_vs_scalar<T: Float>(
+    rep: SweepReporter,
+    label: &str,
+    (m, n, samples, inner): (usize, usize, usize, usize),
+    (src, s_rs, s_cs): (&[T], usize, usize),
+    (d_rs, d_cs, d_len): (usize, usize, usize),
+    op: impl Fn(MatRef<'_, T>, MatMut<'_, f64>) -> linearspan::Result<()>,
+) -> Result<(), String> {
+    let (mut dst_ls, mut dst_ref) = (vec![0.0_f64; d_len], vec![0.0_f64; d_len]);
+    let (t_ls, t_ref) = pair(
+        1,
+        samples,
+        inner,
+        || {
+            let s = MatRef::from_strided_slice(black_box(src), m, n, s_rs, s_cs)
+                .map_err(|e| e.to_string())?;
+            let d = MatMut::from_strided_slice_mut(black_box(&mut dst_ls), m, n, d_rs, d_cs)
+                .map_err(|e| e.to_string())?;
+            op(s, d).map_err(|e| e.to_string())?;
+            black_box(&dst_ls);
+            Ok(())
+        },
+        || {
+            let (s, d) = (black_box(src), black_box(&mut dst_ref));
+            for r in 0..m {
+                for c in 0..n {
+                    d[r * d_rs + c * d_cs] = s[r * s_rs + c * s_cs].to_f64();
+                }
+            }
+            black_box(d);
+            Ok(())
+        },
+    )?;
+    check_bits_eq(label, &dst_ls, &dst_ref)?;
+    rep.row(SweepRow {
+        sweep: "tile-transpose",
+        label,
+        ls: &t_ls,
+        other: &t_ref,
+        flops: None,
+        baseline: "scalar loop",
+        notes: "",
+    });
+    Ok(())
+}
+
+fn sweep_micro_tile_transpose(rep: SweepReporter) -> Result<(), String> {
+    rep.section("Sweep 5: Micro-Tile Transposes & Pow2 Stride Resilience (1T, 0-ULP)");
+    faer::set_global_parallelism(faer::Par::Seq);
+
+    let shapes: &[(usize, usize)] = if rep.smoke {
+        &[(8, 8), (16, 8), (8, 32)]
+    } else {
+        &[(8, 8), (16, 8), (8, 32), (64, 64)]
+    };
+    let samples = if rep.smoke { 4 } else { 8 };
+
+    for &(m, n) in shapes {
+        let inner = if rep.smoke {
+            if m * n <= 256 { 4_000 } else { 500 }
+        } else if m * n <= 256 {
+            25_000
+        } else {
+            2_500
+        };
+        let rs = blas::l1d_tile_row_stride(n);
+        let src64_mat = gen_dense(m, n, 850 + (m * 31 + n) as u64);
+        let src64 = src64_mat
+            .try_as_col_major_slice()
+            .ok_or("expected packed col-major f64")?;
+        let src32: Vec<f32> = src64.iter().map(|&v| v as f32).collect();
+
+        bench_tile_vs_scalar(
+            rep,
+            &format!("transpose_tile_col_to_row f64 {m}x{n}"),
+            (m, n, samples, inner),
+            (src64, 1, m),
+            (rs, 1, m * rs),
+            blas::transpose_tile_col_to_row,
+        )?;
+        bench_tile_vs_scalar(
+            rep,
+            &format!("transpose_tile_col_to_row_widen {m}x{n}"),
+            (m, n, samples, inner),
+            (&src32, 1, m),
+            (rs, 1, m * rs),
+            blas::transpose_tile_col_to_row_widening,
+        )?;
+        bench_tile_vs_scalar(
+            rep,
+            &format!("transpose_tile_row_to_col_widen {m}x{n}"),
+            (m, n, samples, inner),
+            (&src32, n, 1),
+            (1, m, m * n),
+            blas::transpose_tile_row_to_col_widening,
+        )?;
+    }
+
+    let pow2_shapes: &[(usize, usize)] = if rep.smoke {
+        &[(8, 32)]
+    } else {
+        &[(16, 8), (8, 32)]
+    };
+    let (ld_pow2, ld_odd, max_cols) = (65_536_usize, 65_537_usize, 32_usize);
+    let panel_rows = if rep.smoke { 128_usize } else { 512_usize };
+    let (mut t64_p, mut t64_o) = (
+        vec![0.0_f64; ld_pow2 * max_cols],
+        vec![0.0_f64; ld_odd * max_cols],
+    );
+    let (mut t32_p, mut t32_o) = (
+        vec![0.0_f32; ld_pow2 * max_cols],
+        vec![0.0_f32; ld_odd * max_cols],
+    );
+    for c in 0..max_cols {
+        for r in 0..panel_rows {
+            let v = ((r * 13 + c * 7) as f64) * 0.125 - 3.0;
+            (t64_p[r + c * ld_pow2], t64_o[r + c * ld_odd]) = (v, v);
+            (t32_p[r + c * ld_pow2], t32_o[r + c * ld_odd]) = (v as f32, v as f32);
+        }
+    }
+    let inner_p = if rep.smoke { 40 } else { 150 };
+    for &(m, n) in pow2_shapes {
+        bench_pow2_tile_pair(
+            rep,
+            &format!("col_to_row f64 {m}x{n} ld=65536 vs 65537"),
+            (m, n, panel_rows, samples, inner_p),
+            (&t64_p, ld_pow2),
+            (&t64_o, ld_odd),
+            blas::transpose_tile_col_to_row,
+        )?;
+        bench_pow2_tile_pair(
+            rep,
+            &format!("col_to_row_widen {m}x{n} ld=65536 vs 65537"),
+            (m, n, panel_rows, samples, inner_p),
+            (&t32_p, ld_pow2),
+            (&t32_o, ld_odd),
+            blas::transpose_tile_col_to_row_widening,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run(tsv: bool, smoke: bool) -> Result<(), String> {
     let rep = SweepReporter { tsv, smoke };
     if tsv {
@@ -1304,5 +1532,6 @@ pub(crate) fn run(tsv: bool, smoke: bool) -> Result<(), String> {
     sweep_tiny_and_boundaries(rep)?;
     sweep_layouts_and_aspect_ratios(rep)?;
     sweep_3d_poisson_sparse(rep)?;
-    sweep_short_blas1(rep)
+    sweep_short_blas1(rep)?;
+    sweep_micro_tile_transpose(rep)
 }
