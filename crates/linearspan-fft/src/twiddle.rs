@@ -4,7 +4,7 @@
 use linearspan_core::{Error, Result, two_prod, two_sum};
 
 /// Exact `1 / sqrt(2)` bit pattern for $45^\circ$ octant diagonals.
-const FRAC_1_SQRT_2: f64 = f64::from_bits(0x3fe6_a09e_667f_3bcd);
+pub(crate) const FRAC_1_SQRT_2: f64 = f64::from_bits(0x3fe6_a09e_667f_3bcd);
 
 /// Three-word $\pi / 2$ representation for 106-bit argument reduction on $|\phi| \le \pi / 4$.
 const PI2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
@@ -201,9 +201,10 @@ pub fn next_smooth_len(min_len: usize) -> Result<usize> {
 
 /// Factor `n = 2^a * 3^b * 5^c * rem` (`gcd(rem, 30) == 1`).
 ///
-/// When `rem == 1`, returns the canonical Stockham radix schedule
-/// `[4 (x floor(a/2)), 2 (x (a % 2)), 3 (x b), 5 (x c)]`, keeping Stage 0 twiddle-free and
-/// preserving `l` divisibility by `4` / `8` entering Radix-3/5 stages.
+/// When `rem == 1`, returns the canonical Radix-8-first Stockham radix schedule
+/// `[8 (x floor(a/3)), 4 (if a % 3 == 2), 2 (if a % 3 == 1), 3 (x b), 5 (x c)]`, keeping
+/// Stage 0 twiddle-free (eliminating 7 complex multiplies per group) and ensuring every
+/// subsequent stage `s >= 1` has `8 | l_s` whenever `a >= 3`.
 #[must_use]
 pub(crate) fn factor_smooth_radices(n: usize) -> (Vec<usize>, usize) {
     let mut rem = n;
@@ -225,10 +226,12 @@ pub(crate) fn factor_smooth_radices(n: usize) -> (Vec<usize>, usize) {
     if rem != 1 {
         return (Vec::new(), rem);
     }
-    let mut radices = Vec::with_capacity(a / 2 + (a & 1) + b + c);
-    radices.extend(core::iter::repeat_n(4, a / 2));
-    if (a & 1) == 1 {
-        radices.push(2);
+    let mut radices = Vec::with_capacity(a / 3 + usize::from(!a.is_multiple_of(3)) + b + c);
+    radices.extend(core::iter::repeat_n(8, a / 3));
+    match a % 3 {
+        2 => radices.push(4),
+        1 => radices.push(2),
+        _ => {}
     }
     radices.extend(core::iter::repeat_n(3, b));
     radices.extend(core::iter::repeat_n(5, c));
@@ -237,10 +240,15 @@ pub(crate) fn factor_smooth_radices(n: usize) -> (Vec<usize>, usize) {
 
 /// Precomputed twiddle tables for one Stockham stage `(radix, l, m)`.
 ///
-/// For `l == 1`, `cos` and `sin` are empty. For `l > 1`, `cos` and `sin` store
+/// For `l == 1`, `cos`, `sin`, and `tw8_v8` are empty. For `l > 1`, `cos` and `sin` store
 /// `(radix - 1) * l` entries laid out contiguously by branch `p in 1..radix` then `j in 0..l`,
 /// with `(c, s) = sincos_2pi_ratio((p * j) as u64, (radix * l) as u64)` so
 /// $W_{r \cdot l}^{p \cdot j} = c - i s$.
+///
+/// When `radix == 8 && l >= 8 && l.is_multiple_of(8)`, `tw8_v8` additionally packs sequential
+/// `8`-lane `j`-blocks in odd-then-even consumption order
+/// `[(c1, s1), (c5, s5), (c3, s3), (c7, s7), (c2, s2), (c6, s6), (c4, s4)]` so SIMD Radix-8
+/// loops stream `1` contiguous L1d cache line sequence instead of `14` strided streams.
 #[derive(Debug, Clone)]
 pub(crate) struct StageTwiddles {
     pub(crate) radix: usize,
@@ -248,18 +256,28 @@ pub(crate) struct StageTwiddles {
     pub(crate) m: usize,
     pub(crate) cos: Vec<f64>,
     pub(crate) sin: Vec<f64>,
+    #[cfg_attr(
+        not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))),
+        allow(
+            dead_code,
+            reason = "Sequential packed Radix-8 twiddles are consumed by x86_64 and aarch64 SIMD backends."
+        )
+    )]
+    pub(crate) tw8_v8: Vec<[[f64; 8]; 14]>,
 }
 
 /// Build the full list of Stockham stages and twiddle tables for a `{2, 3, 5}`-smooth length `n`.
 #[must_use]
 pub(crate) fn build_stockham_stages(n: usize, radices: &[usize]) -> Vec<StageTwiddles> {
+    const RADIX8_PACK_ORDER: [usize; 7] = [0, 4, 2, 6, 1, 5, 3];
+
     let mut stages = Vec::with_capacity(radices.len());
     let mut l = 1_usize;
     for &radix in radices {
         let rl = radix * l;
         let m = n / rl;
-        let (cos, sin) = if l == 1 {
-            (Vec::new(), Vec::new())
+        let (cos, sin, tw8_v8) = if l == 1 {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
             let count = (radix - 1) * l;
             let mut c_vec = Vec::with_capacity(count);
@@ -272,7 +290,23 @@ pub(crate) fn build_stockham_stages(n: usize, radices: &[usize]) -> Vec<StageTwi
                     s_vec.push(s);
                 }
             }
-            (c_vec, s_vec)
+            let packed = if radix == 8 && l >= 8 && l.is_multiple_of(8) {
+                let n_blks = l / 8;
+                let mut blocks = Vec::with_capacity(n_blks);
+                for j_blk in 0..n_blks {
+                    let mut blk = [[0.0_f64; 8]; 14];
+                    for (pair_idx, &p_idx) in RADIX8_PACK_ORDER.iter().enumerate() {
+                        let base = p_idx * l + 8 * j_blk;
+                        blk[2 * pair_idx].copy_from_slice(&c_vec[base..base + 8]);
+                        blk[2 * pair_idx + 1].copy_from_slice(&s_vec[base..base + 8]);
+                    }
+                    blocks.push(blk);
+                }
+                blocks
+            } else {
+                Vec::new()
+            };
+            (c_vec, s_vec, packed)
         };
         stages.push(StageTwiddles {
             radix,
@@ -280,6 +314,7 @@ pub(crate) fn build_stockham_stages(n: usize, radices: &[usize]) -> Vec<StageTwi
             m,
             cos,
             sin,
+            tw8_v8,
         });
         l = rl;
     }
@@ -346,16 +381,25 @@ mod tests {
         assert_eq!(next_smooth_len(2 * 97 - 1).unwrap(), 200);
         assert!(next_smooth_len(usize::MAX).is_err());
 
-        assert_eq!(factor_smooth_radices(120), (vec![4, 2, 3, 5], 1));
-        assert_eq!(factor_smooth_radices(64), (vec![4, 4, 4], 1));
+        assert_eq!(factor_smooth_radices(8), (vec![8], 1));
+        assert_eq!(factor_smooth_radices(64), (vec![8, 8], 1));
+        assert_eq!(factor_smooth_radices(120), (vec![8, 3, 5], 1));
+        assert_eq!(factor_smooth_radices(256), (vec![8, 8, 4], 1));
+        assert_eq!(factor_smooth_radices(1000), (vec![8, 5, 5, 5], 1));
         assert_eq!(factor_smooth_radices(75), (vec![3, 5, 5], 1));
         assert_eq!(factor_smooth_radices(14), (vec![], 7));
 
-        let stages = build_stockham_stages(120, &[4, 2, 3, 5]);
-        assert_eq!(stages.len(), 4);
+        let stages = build_stockham_stages(120, &[8, 3, 5]);
+        assert_eq!(stages.len(), 3);
         assert!(stages[0].cos.is_empty());
-        assert_eq!(stages[1].cos.len(), 4);
-        assert_eq!(stages[2].cos.len(), 16);
-        assert_eq!(stages[3].cos.len(), 96);
+        assert!(stages[0].tw8_v8.is_empty());
+        assert_eq!(stages[1].cos.len(), 16);
+        assert_eq!(stages[2].cos.len(), 96);
+
+        let stages64 = build_stockham_stages(64, &[8, 8]);
+        assert_eq!(stages64[1].tw8_v8.len(), 1);
+        assert_eq!(stages64[1].tw8_v8[0][0], stages64[1].cos[0..8]);
+        assert_eq!(stages64[1].tw8_v8[0][2], stages64[1].cos[32..40]);
+        assert_eq!(stages64[1].tw8_v8[0][13], stages64[1].sin[24..32]);
     }
 }

@@ -1,6 +1,5 @@
-//! Quarantined `x86_64` AVX2+FMA (`V = 4`) Split-Complex Stockham 1D & batched kernels,
-//! `4 x 4` split-complex tile transpose, pointwise complex multiply, scaling, pair
-//! deinterleave/interleave, and CPUID L2 cache discovery.
+//! Quarantined `x86_64` AVX2+FMA (`V = 4`) Split-Complex Stockham 1D & strided-batched
+//! Radix-2/3/4/5/8 butterfly kernels.
 //!
 //! Every kernel maintains `0`-ULP bitwise parity with the pure-safe `f64::mul_add` scalar
 //! reference in `crate::stockham` and performs zero past-the-end reads or writes under
@@ -8,7 +7,7 @@
 
 #![allow(
     unsafe_code,
-    reason = "Quarantined runtime-checked x86_64 AVX2+FMA FFT kernels and CPUID L2 cache discovery."
+    reason = "Quarantined runtime-checked x86_64 AVX2+FMA Stockham FFT kernels verified under miri-avx2."
 )]
 
 use std::arch::x86_64::{
@@ -19,9 +18,10 @@ use std::arch::x86_64::{
 
 use crate::stockham::{
     C3_SIN, C5_COS1, C5_COS2, C5_SIN1, C5_SIN2, butterfly2_scalar, butterfly4_scalar,
-    stockham_stage_1d_scalar, stockham_stage_1d_tail_scalar, stockham_stage_batched_range_scalar,
+    butterfly8_scalar, stockham_stage_1d_scalar, stockham_stage_1d_tail_scalar,
+    stockham_stage_batched_range_scalar,
 };
-use crate::twiddle::StageTwiddles;
+use crate::twiddle::{FRAC_1_SQRT_2, StageTwiddles};
 
 /// Runtime CPUID check for `x86_64` AVX2 + FMA support.
 #[inline]
@@ -30,73 +30,9 @@ pub(super) fn has_avx2_fma() -> bool {
     std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
 }
 
-/// Discover per-thread L2 cache bytes via architectural CPUID leaves `0x8000_001D`, `0x04`,
-/// or `0x8000_0006`, clamped to `[MIN_L2_BYTES, MAX_L2_BYTES]`.
-#[cfg(not(miri))]
-#[must_use]
-pub(super) fn detect_l2_bytes() -> usize {
-    use super::{DEFAULT_L2_BYTES, MAX_L2_BYTES, MIN_L2_BYTES};
-    if cfg!(target_env = "sgx") {
-        return DEFAULT_L2_BYTES;
-    }
-    static L2_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *L2_BYTES.get_or_init(|| {
-        #[allow(unused_unsafe, reason = "__cpuid is unsafe on MSRV 1.89")]
-        // SAFETY: x86_64 supports CPUID and SGX/Miri are excluded above; register-only.
-        let cpuid = |id| unsafe { std::arch::x86_64::__cpuid(id) };
-        #[allow(unused_unsafe, reason = "__cpuid_count is unsafe on MSRV 1.89")]
-        // SAFETY: x86_64 supports CPUID and SGX/Miri are excluded above; register-only.
-        let cpuid_count = |id, sub| unsafe { std::arch::x86_64::__cpuid_count(id, sub) };
-
-        let max_ext = cpuid(0x8000_0000).eax;
-        let leaf = if max_ext >= 0x8000_001d && (cpuid(0x8000_0001).ecx & (1 << 22)) != 0 {
-            Some(0x8000_001d)
-        } else if cpuid(0).eax >= 4 {
-            Some(0x04)
-        } else {
-            None
-        };
-        if let Some(id) = leaf {
-            for sub in 0..32_u32 {
-                let r = cpuid_count(id, sub);
-                let kind = r.eax & 0x1f;
-                if kind == 0 {
-                    break;
-                }
-                if kind == 2 {
-                    continue;
-                }
-                let level = (r.eax >> 5) & 0x7;
-                if level == 2 {
-                    let ways = ((r.ebx >> 22) & 0x3ff) as usize + 1;
-                    let parts = ((r.ebx >> 12) & 0x3ff) as usize + 1;
-                    let line = (r.ebx & 0xfff) as usize + 1;
-                    let sets = r.ecx as usize + 1;
-                    let sharing = ((r.eax >> 14) & 0xfff) as usize + 1;
-                    let bytes = ways
-                        .saturating_mul(parts)
-                        .saturating_mul(line)
-                        .saturating_mul(sets)
-                        / sharing.max(1);
-                    if bytes > 0 {
-                        return bytes.clamp(MIN_L2_BYTES, MAX_L2_BYTES);
-                    }
-                }
-            }
-        }
-        if max_ext >= 0x8000_0006 {
-            let l2_kb = (cpuid(0x8000_0006).ecx >> 16) as usize;
-            if l2_kb > 0 {
-                return l2_kb.saturating_mul(1024).clamp(MIN_L2_BYTES, MAX_L2_BYTES);
-            }
-        }
-        DEFAULT_L2_BYTES
-    })
-}
-
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn loadu_pd4(src: &[f64; 4]) -> __m256d {
+pub(super) fn loadu_pd4(src: &[f64; 4]) -> __m256d {
     let ptr = src.as_ptr();
     // SAFETY: `src` is a live shared `[f64; 4]` (32 initialized bytes, valid provenance),
     // `_mm256_loadu_pd` requires no alignment, and `avx2` is enabled by `#[target_feature]`.
@@ -105,7 +41,7 @@ fn loadu_pd4(src: &[f64; 4]) -> __m256d {
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn storeu_pd4(dst: &mut [f64; 4], val: __m256d) {
+pub(super) fn storeu_pd4(dst: &mut [f64; 4], val: __m256d) {
     let ptr = dst.as_mut_ptr();
     // SAFETY: `dst` is an exclusive mutable `[f64; 4]` (32 writable bytes, valid provenance),
     // `_mm256_storeu_pd` requires no alignment, and `avx2` is enabled by `#[target_feature]`.
@@ -114,7 +50,28 @@ fn storeu_pd4(dst: &mut [f64; 4], val: __m256d) {
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn cmul_twiddle_avx2(
+fn loadu_at_pd4(src: &[f64], off: usize) -> __m256d {
+    let (chunks, _) = src[off..off + 4].as_chunks::<4>();
+    loadu_pd4(&chunks[0])
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn storeu_at_pd4(dst: &mut [f64], off: usize, val: __m256d) {
+    let (chunks, _) = dst[off..off + 4].as_chunks_mut::<4>();
+    storeu_pd4(&mut chunks[0], val);
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn loadu_tw4(slot: &[f64; 8], half: usize) -> __m256d {
+    let (halves, _) = slot.as_chunks::<4>();
+    loadu_pd4(&halves[half])
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn cmul_twiddle_avx2(
     xr: __m256d,
     xi: __m256d,
     c: __m256d,
@@ -255,7 +212,256 @@ fn butterfly5_avx2(
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn transpose4_f64(c: [__m256d; 4]) -> [__m256d; 4] {
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Eight split-complex AVX2 inputs match the Stage-0 Radix-8 butterfly directly."
+)]
+fn butterfly8_avx2(
+    z0r: __m256d,
+    z0i: __m256d,
+    z1r: __m256d,
+    z1i: __m256d,
+    z2r: __m256d,
+    z2i: __m256d,
+    z3r: __m256d,
+    z3i: __m256d,
+    z4r: __m256d,
+    z4i: __m256d,
+    z5r: __m256d,
+    z5i: __m256d,
+    z6r: __m256d,
+    z6i: __m256d,
+    z7r: __m256d,
+    z7i: __m256d,
+) -> [(__m256d, __m256d); 8] {
+    let d_pos = _mm256_set1_pd(FRAC_1_SQRT_2);
+    let d_neg = _mm256_set1_pd(-FRAC_1_SQRT_2);
+
+    let b0r = _mm256_add_pd(z1r, z5r);
+    let b0i = _mm256_add_pd(z1i, z5i);
+    let b1r = _mm256_sub_pd(z1r, z5r);
+    let b1i = _mm256_sub_pd(z1i, z5i);
+    let b2r = _mm256_add_pd(z3r, z7r);
+    let b2i = _mm256_add_pd(z3i, z7i);
+    let b3r = _mm256_sub_pd(z3r, z7r);
+    let b3i = _mm256_sub_pd(z3i, z7i);
+
+    let o0r = _mm256_add_pd(b0r, b2r);
+    let o0i = _mm256_add_pd(b0i, b2i);
+    let o2r = _mm256_sub_pd(b0r, b2r);
+    let o2i = _mm256_sub_pd(b0i, b2i);
+    let o1r = _mm256_add_pd(b1r, b3i);
+    let o1i = _mm256_sub_pd(b1i, b3r);
+    let o3r = _mm256_sub_pd(b1r, b3i);
+    let o3i = _mm256_add_pd(b1i, b3r);
+    let u1r = _mm256_add_pd(o1r, o1i);
+    let u1i = _mm256_sub_pd(o1i, o1r);
+    let u3r = _mm256_sub_pd(o3i, o3r);
+    let u3i = _mm256_add_pd(o3r, o3i);
+
+    let a0r = _mm256_add_pd(z0r, z4r);
+    let a0i = _mm256_add_pd(z0i, z4i);
+    let a1r = _mm256_sub_pd(z0r, z4r);
+    let a1i = _mm256_sub_pd(z0i, z4i);
+    let a2r = _mm256_add_pd(z2r, z6r);
+    let a2i = _mm256_add_pd(z2i, z6i);
+    let a3r = _mm256_sub_pd(z2r, z6r);
+    let a3i = _mm256_sub_pd(z2i, z6i);
+
+    let e0r = _mm256_add_pd(a0r, a2r);
+    let e0i = _mm256_add_pd(a0i, a2i);
+    let e2r = _mm256_sub_pd(a0r, a2r);
+    let e2i = _mm256_sub_pd(a0i, a2i);
+    let e1r = _mm256_add_pd(a1r, a3i);
+    let e1i = _mm256_sub_pd(a1i, a3r);
+    let e3r = _mm256_sub_pd(a1r, a3i);
+    let e3i = _mm256_add_pd(a1i, a3r);
+
+    [
+        (_mm256_add_pd(e0r, o0r), _mm256_add_pd(e0i, o0i)),
+        (
+            _mm256_fmadd_pd(d_pos, u1r, e1r),
+            _mm256_fmadd_pd(d_pos, u1i, e1i),
+        ),
+        (_mm256_add_pd(e2r, o2i), _mm256_sub_pd(e2i, o2r)),
+        (
+            _mm256_fmadd_pd(d_pos, u3r, e3r),
+            _mm256_fmadd_pd(d_neg, u3i, e3i),
+        ),
+        (_mm256_sub_pd(e0r, o0r), _mm256_sub_pd(e0i, o0i)),
+        (
+            _mm256_fmadd_pd(d_neg, u1r, e1r),
+            _mm256_fmadd_pd(d_neg, u1i, e1i),
+        ),
+        (_mm256_sub_pd(e2r, o2i), _mm256_add_pd(e2i, o2r)),
+        (
+            _mm256_fmadd_pd(d_neg, u3r, e3r),
+            _mm256_fmadd_pd(d_pos, u3i, e3i),
+        ),
+    ]
+}
+
+/// Index offset helper avoiding `0 * step` and `1 * step` in macro expansions.
+macro_rules! r8_off {
+    ($base:expr, 0, $step:expr) => {
+        $base
+    };
+    ($base:expr, 1, $step:expr) => {
+        $base + $step
+    };
+    ($base:expr, $k:tt, $step:expr) => {
+        $base + $k * $step
+    };
+}
+
+/// Branch load (+ optional just-in-time twiddle multiply) for zero-spill AVX2 Radix-8.
+macro_rules! r8_br_avx2 {
+    (tw8($sr:expr, $si:expr, $off0:expr, $lm_v:expr, $tw:expr, $half:expr, $neg:expr), $p:tt, $tp:tt, $tc:literal, $ts:literal) => {
+        cmul_twiddle_avx2(
+            loadu_pd4(&$sr[r8_off!($off0, $p, $lm_v)]),
+            loadu_pd4(&$si[r8_off!($off0, $p, $lm_v)]),
+            loadu_tw4(&$tw[$tc], $half),
+            loadu_tw4(&$tw[$ts], $half),
+            $neg,
+        )
+    };
+    (tw_at($sr:expr, $si:expr, $off0:expr, $lm:expr, $cos:expr, $sin:expr, $jj:expr, $l:expr, $neg:expr), $p:tt, $tp:tt, $tc:literal, $ts:literal) => {
+        cmul_twiddle_avx2(
+            loadu_at_pd4($sr, r8_off!($off0, $p, $lm)),
+            loadu_at_pd4($si, r8_off!($off0, $p, $lm)),
+            loadu_at_pd4($cos, r8_off!($jj, $tp, $l)),
+            loadu_at_pd4($sin, r8_off!($jj, $tp, $l)),
+            $neg,
+        )
+    };
+    (untw($sr:expr, $si:expr, $off0:expr, $lm_ss:expr), $p:tt, $tp:tt, $tc:literal, $ts:literal) => {
+        (
+            loadu_at_pd4($sr, r8_off!($off0, $p, $lm_ss)),
+            loadu_at_pd4($si, r8_off!($off0, $p, $lm_ss)),
+        )
+    };
+    (bcast($sr:expr, $si:expr, $off0:expr, $lm_ss:expr, $tw_s:expr, $neg:expr), $p:tt, $tp:tt, $tc:literal, $ts:literal) => {
+        cmul_twiddle_avx2(
+            loadu_at_pd4($sr, r8_off!($off0, $p, $lm_ss)),
+            loadu_at_pd4($si, r8_off!($off0, $p, $lm_ss)),
+            _mm256_set1_pd($tw_s[$tc]),
+            _mm256_set1_pd($tw_s[$ts]),
+            $neg,
+        )
+    };
+}
+
+/// Deferred `z0` load for zero-spill AVX2 Radix-8 epilogue.
+macro_rules! r8_z0_avx2 {
+    (tw8($sr:expr, $si:expr, $off0:expr, $lm_v:expr, $tw:expr, $half:expr, $neg:expr), re) => {
+        loadu_pd4(&$sr[$off0])
+    };
+    (tw8($sr:expr, $si:expr, $off0:expr, $lm_v:expr, $tw:expr, $half:expr, $neg:expr), im) => {
+        loadu_pd4(&$si[$off0])
+    };
+    ($kind:ident($sr:expr, $si:expr, $off0:expr $(, $rest:expr)*), re) => {
+        loadu_at_pd4($sr, $off0)
+    };
+    ($kind:ident($sr:expr, $si:expr, $off0:expr $(, $rest:expr)*), im) => {
+        loadu_at_pd4($si, $off0)
+    };
+}
+
+/// Output store helper for zero-spill AVX2 Radix-8 epilogue.
+macro_rules! r8_st_avx2 {
+    (chunks($dr:expr, $di:expr, $jv:expr, $j:expr), re, $u:tt, $val:expr) => {
+        storeu_pd4(&mut $dr[r8_off!($j, $u, $jv)], $val)
+    };
+    (chunks($dr:expr, $di:expr, $jv:expr, $j:expr), im, $u:tt, $val:expr) => {
+        storeu_pd4(&mut $di[r8_off!($j, $u, $jv)], $val)
+    };
+    (strided($dr:expr, $di:expr, $base:expr, $step:expr), re, $u:tt, $val:expr) => {
+        storeu_at_pd4($dr, r8_off!($base, $u, $step), $val)
+    };
+    (strided($dr:expr, $di:expr, $base:expr, $step:expr), im, $u:tt, $val:expr) => {
+        storeu_at_pd4($di, r8_off!($base, $u, $step), $val)
+    };
+}
+
+/// Zero-spill Radix-8 odd-then-even butterfly expanded syntactically inline so peak live
+/// state stays within the 16 architectural YMM registers.
+macro_rules! radix8_exec_avx2 {
+    ($load_kind:ident ( $($la:expr),+ ), $store_kind:ident ( $($sa:expr),+ )) => {{
+        let (z1r, z1i) = r8_br_avx2!($load_kind($($la),+), 1, 0, 0, 1);
+        let (z5r, z5i) = r8_br_avx2!($load_kind($($la),+), 5, 4, 2, 3);
+        let b0r = _mm256_add_pd(z1r, z5r);
+        let b0i = _mm256_add_pd(z1i, z5i);
+        let b1r = _mm256_sub_pd(z1r, z5r);
+        let b1i = _mm256_sub_pd(z1i, z5i);
+
+        let (z3r, z3i) = r8_br_avx2!($load_kind($($la),+), 3, 2, 4, 5);
+        let (z7r, z7i) = r8_br_avx2!($load_kind($($la),+), 7, 6, 6, 7);
+        let b2r = _mm256_add_pd(z3r, z7r);
+        let b2i = _mm256_add_pd(z3i, z7i);
+        let b3r = _mm256_sub_pd(z3r, z7r);
+        let b3i = _mm256_sub_pd(z3i, z7i);
+
+        let o0r = _mm256_add_pd(b0r, b2r);
+        let o0i = _mm256_add_pd(b0i, b2i);
+        let o2r = _mm256_sub_pd(b0r, b2r);
+        let o2i = _mm256_sub_pd(b0i, b2i);
+        let o1r = _mm256_add_pd(b1r, b3i);
+        let o1i = _mm256_sub_pd(b1i, b3r);
+        let o3r = _mm256_sub_pd(b1r, b3i);
+        let o3i = _mm256_add_pd(b1i, b3r);
+        let u1r = _mm256_add_pd(o1r, o1i);
+        let u1i = _mm256_sub_pd(o1i, o1r);
+        let u3r = _mm256_sub_pd(o3i, o3r);
+        let u3i = _mm256_add_pd(o3r, o3i);
+
+        let (z2r, z2i) = r8_br_avx2!($load_kind($($la),+), 2, 1, 8, 9);
+        let (z6r, z6i) = r8_br_avx2!($load_kind($($la),+), 6, 5, 10, 11);
+        let a2r = _mm256_add_pd(z2r, z6r);
+        let a2i = _mm256_add_pd(z2i, z6i);
+        let a3r = _mm256_sub_pd(z2r, z6r);
+        let a3i = _mm256_sub_pd(z2i, z6i);
+        let (z4r, z4i) = r8_br_avx2!($load_kind($($la),+), 4, 3, 12, 13);
+
+        let z0r = r8_z0_avx2!($load_kind($($la),+), re);
+        let a0r = _mm256_add_pd(z0r, z4r);
+        let a1r = _mm256_sub_pd(z0r, z4r);
+        let e0r = _mm256_add_pd(a0r, a2r);
+        let e2r = _mm256_sub_pd(a0r, a2r);
+        r8_st_avx2!($store_kind($($sa),+), re, 0, _mm256_add_pd(e0r, o0r));
+        r8_st_avx2!($store_kind($($sa),+), re, 4, _mm256_sub_pd(e0r, o0r));
+        r8_st_avx2!($store_kind($($sa),+), re, 2, _mm256_add_pd(e2r, o2i));
+        r8_st_avx2!($store_kind($($sa),+), re, 6, _mm256_sub_pd(e2r, o2i));
+
+        let z0i = r8_z0_avx2!($load_kind($($la),+), im);
+        let a0i = _mm256_add_pd(z0i, z4i);
+        let a1i = _mm256_sub_pd(z0i, z4i);
+        let e0i = _mm256_add_pd(a0i, a2i);
+        let e2i = _mm256_sub_pd(a0i, a2i);
+        r8_st_avx2!($store_kind($($sa),+), im, 0, _mm256_add_pd(e0i, o0i));
+        r8_st_avx2!($store_kind($($sa),+), im, 4, _mm256_sub_pd(e0i, o0i));
+        r8_st_avx2!($store_kind($($sa),+), im, 2, _mm256_sub_pd(e2i, o2r));
+        r8_st_avx2!($store_kind($($sa),+), im, 6, _mm256_add_pd(e2i, o2r));
+
+        let d_pos = _mm256_set1_pd(FRAC_1_SQRT_2);
+        let d_neg = _mm256_set1_pd(-FRAC_1_SQRT_2);
+        let e1r = _mm256_add_pd(a1r, a3i);
+        let e1i = _mm256_sub_pd(a1i, a3r);
+        let e3r = _mm256_sub_pd(a1r, a3i);
+        let e3i = _mm256_add_pd(a1i, a3r);
+        r8_st_avx2!($store_kind($($sa),+), re, 1, _mm256_fmadd_pd(d_pos, u1r, e1r));
+        r8_st_avx2!($store_kind($($sa),+), im, 1, _mm256_fmadd_pd(d_pos, u1i, e1i));
+        r8_st_avx2!($store_kind($($sa),+), re, 5, _mm256_fmadd_pd(d_neg, u1r, e1r));
+        r8_st_avx2!($store_kind($($sa),+), im, 5, _mm256_fmadd_pd(d_neg, u1i, e1i));
+        r8_st_avx2!($store_kind($($sa),+), re, 3, _mm256_fmadd_pd(d_pos, u3r, e3r));
+        r8_st_avx2!($store_kind($($sa),+), im, 3, _mm256_fmadd_pd(d_neg, u3i, e3i));
+        r8_st_avx2!($store_kind($($sa),+), re, 7, _mm256_fmadd_pd(d_neg, u3r, e3r));
+        r8_st_avx2!($store_kind($($sa),+), im, 7, _mm256_fmadd_pd(d_pos, u3i, e3i));
+    }};
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) fn transpose4_f64(c: [__m256d; 4]) -> [__m256d; 4] {
     let t0 = _mm256_unpacklo_pd(c[0], c[1]);
     let t1 = _mm256_unpackhi_pd(c[0], c[1]);
     let t2 = _mm256_unpacklo_pd(c[2], c[3]);
@@ -270,21 +476,13 @@ fn transpose4_f64(c: [__m256d; 4]) -> [__m256d; 4] {
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn interleave4_f64(a: __m256d, b: __m256d) -> (__m256d, __m256d) {
+pub(super) fn interleave4_f64(a: __m256d, b: __m256d) -> (__m256d, __m256d) {
     let u0 = _mm256_unpacklo_pd(a, b);
     let u1 = _mm256_unpackhi_pd(a, b);
     (
         _mm256_permute2f128_pd::<0x20>(u0, u1),
         _mm256_permute2f128_pd::<0x31>(u0, u1),
     )
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn deinterleave4_f64(v0: __m256d, v1: __m256d) -> (__m256d, __m256d) {
-    let a = _mm256_permute2f128_pd::<0x20>(v0, v1);
-    let b = _mm256_permute2f128_pd::<0x31>(v0, v1);
-    (_mm256_unpacklo_pd(a, b), _mm256_unpackhi_pd(a, b))
 }
 
 /// Dispatch 1D Split-Complex Stockham stage on AVX2+FMA.
@@ -311,9 +509,82 @@ fn stockham_stage_1d_avx2_impl(
     let m = stage.m;
     let lm = l * m;
 
-    // Fast Stage-0 (`l == 1`) vectorized Radix-4 and Radix-2 across 4 `q` indices at a time.
+    // Fast Stage-0 (`l == 1`) vectorized Radix-8, Radix-4, and Radix-2 across 4 `q` indices.
     if l == 1 {
         match stage.radix {
+            8 => {
+                let q_vec = m / 4;
+                let sr: [&[[f64; 4]]; 8] =
+                    core::array::from_fn(|p| src_re[p * m..(p + 1) * m].as_chunks::<4>().0);
+                let si: [&[[f64; 4]]; 8] =
+                    core::array::from_fn(|p| src_im[p * m..(p + 1) * m].as_chunks::<4>().0);
+                let (dr, _) = dst_re[..8 * m].as_chunks_mut::<4>();
+                let (di, _) = dst_im[..8 * m].as_chunks_mut::<4>();
+
+                for blk in 0..q_vec {
+                    let y = butterfly8_avx2(
+                        loadu_pd4(&sr[0][blk]),
+                        loadu_pd4(&si[0][blk]),
+                        loadu_pd4(&sr[1][blk]),
+                        loadu_pd4(&si[1][blk]),
+                        loadu_pd4(&sr[2][blk]),
+                        loadu_pd4(&si[2][blk]),
+                        loadu_pd4(&sr[3][blk]),
+                        loadu_pd4(&si[3][blk]),
+                        loadu_pd4(&sr[4][blk]),
+                        loadu_pd4(&si[4][blk]),
+                        loadu_pd4(&sr[5][blk]),
+                        loadu_pd4(&si[5][blk]),
+                        loadu_pd4(&sr[6][blk]),
+                        loadu_pd4(&si[6][blk]),
+                        loadu_pd4(&sr[7][blk]),
+                        loadu_pd4(&si[7][blk]),
+                    );
+                    let d = 8 * blk;
+                    let lo_r = transpose4_f64([y[0].0, y[1].0, y[2].0, y[3].0]);
+                    for (k, &v) in lo_r.iter().enumerate() {
+                        storeu_pd4(&mut dr[d + 2 * k], v);
+                    }
+                    let hi_r = transpose4_f64([y[4].0, y[5].0, y[6].0, y[7].0]);
+                    for (k, &v) in hi_r.iter().enumerate() {
+                        storeu_pd4(&mut dr[d + 2 * k + 1], v);
+                    }
+                    let lo_i = transpose4_f64([y[0].1, y[1].1, y[2].1, y[3].1]);
+                    for (k, &v) in lo_i.iter().enumerate() {
+                        storeu_pd4(&mut di[d + 2 * k], v);
+                    }
+                    let hi_i = transpose4_f64([y[4].1, y[5].1, y[6].1, y[7].1]);
+                    for (k, &v) in hi_i.iter().enumerate() {
+                        storeu_pd4(&mut di[d + 2 * k + 1], v);
+                    }
+                }
+                for q in (q_vec * 4)..m {
+                    let y = butterfly8_scalar(
+                        src_re[q],
+                        src_im[q],
+                        src_re[q + m],
+                        src_im[q + m],
+                        src_re[q + 2 * m],
+                        src_im[q + 2 * m],
+                        src_re[q + 3 * m],
+                        src_im[q + 3 * m],
+                        src_re[q + 4 * m],
+                        src_im[q + 4 * m],
+                        src_re[q + 5 * m],
+                        src_im[q + 5 * m],
+                        src_re[q + 6 * m],
+                        src_im[q + 6 * m],
+                        src_re[q + 7 * m],
+                        src_im[q + 7 * m],
+                    );
+                    let d = 8 * q;
+                    for u in 0..8 {
+                        dst_re[d + u] = y[u].0;
+                        dst_im[d + u] = y[u].1;
+                    }
+                }
+                return;
+            }
             4 => {
                 let q_vec = m / 4;
                 let (s0r, _) = src_re[..m].as_chunks::<4>();
@@ -338,12 +609,14 @@ fn stockham_stage_1d_avx2_impl(
                         loadu_pd4(&s3r[blk]),
                         loadu_pd4(&s3i[blk]),
                     );
-                    let tr = transpose4_f64([y[0].0, y[1].0, y[2].0, y[3].0]);
-                    let ti = transpose4_f64([y[0].1, y[1].1, y[2].1, y[3].1]);
                     let d = 4 * blk;
-                    for u in 0..4 {
-                        storeu_pd4(&mut dr[d + u], tr[u]);
-                        storeu_pd4(&mut di[d + u], ti[u]);
+                    let tr = transpose4_f64([y[0].0, y[1].0, y[2].0, y[3].0]);
+                    for (u, &v) in tr.iter().enumerate() {
+                        storeu_pd4(&mut dr[d + u], v);
+                    }
+                    let ti = transpose4_f64([y[0].1, y[1].1, y[2].1, y[3].1]);
+                    for (u, &v) in ti.iter().enumerate() {
+                        storeu_pd4(&mut di[d + u], v);
                     }
                 }
                 for q in (q_vec * 4)..m {
@@ -668,6 +941,48 @@ fn stockham_stage_1d_avx2_impl(
                 }
             }
         }
+        8 => {
+            if !stage.tw8_v8.is_empty() {
+                let n_len = 8 * lm;
+                let (sr_all, _) = src_re[..n_len].as_chunks::<4>();
+                let (si_all, _) = src_im[..n_len].as_chunks::<4>();
+                let (dr_all, _) = dst_re[..n_len].as_chunks_mut::<4>();
+                let (di_all, _) = dst_im[..n_len].as_chunks_mut::<4>();
+                let lm_v = lm / 4;
+                let tw8 = &stage.tw8_v8;
+                for q in 0..m {
+                    let sb_v = j_vec * q;
+                    let db_v = 8 * sb_v;
+                    let dr_q = &mut dr_all[db_v..db_v + 8 * j_vec];
+                    let di_q = &mut di_all[db_v..db_v + 8 * j_vec];
+                    for j in 0..j_vec {
+                        let off0 = sb_v + j;
+                        let tw = &tw8[j >> 1];
+                        let half = j & 1;
+                        radix8_exec_avx2!(
+                            tw8(sr_all, si_all, off0, lm_v, tw, half, neg_one),
+                            chunks(dr_q, di_q, j_vec, j)
+                        );
+                    }
+                }
+            } else {
+                for q in 0..m {
+                    let sb = l * q;
+                    let db = 8 * l * q;
+                    for j in 0..j_vec {
+                        let jj = j * 4;
+                        let off0 = sb + jj;
+                        let d0 = db + jj;
+                        radix8_exec_avx2!(
+                            tw_at(
+                                src_re, src_im, off0, lm, &stage.cos, &stage.sin, jj, l, neg_one
+                            ),
+                            strided(dst_re, dst_im, d0, l)
+                        );
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
@@ -676,23 +991,39 @@ fn stockham_stage_1d_avx2_impl(
     }
 }
 
-/// Dispatch `width`-column batched Split-Complex Stockham stage on AVX2+FMA.
-pub(super) fn stockham_stage_batched_avx2(
+/// Dispatch strided `width`-column batched Split-Complex Stockham stage on AVX2+FMA.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Strided batched Stockham stage takes stage metadata, width, source/destination row strides, and split-complex planes."
+)]
+pub(super) fn stockham_stage_batched_strided_avx2(
     stage: &StageTwiddles,
     width: usize,
+    src_stride: usize,
+    dst_stride: usize,
     src_re: &[f64],
     src_im: &[f64],
     dst_re: &mut [f64],
     dst_im: &mut [f64],
 ) {
     // SAFETY: Caller verified `has_avx2_fma()` before dispatching here.
-    unsafe { stockham_stage_batched_avx2_impl(stage, width, src_re, src_im, dst_re, dst_im) }
+    unsafe {
+        stockham_stage_batched_strided_avx2_impl(
+            stage, width, src_stride, dst_stride, src_re, src_im, dst_re, dst_im,
+        );
+    }
 }
 
 #[target_feature(enable = "avx2,fma")]
-fn stockham_stage_batched_avx2_impl(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Strided batched Stockham stage takes stage metadata, width, source/destination row strides, and split-complex planes."
+)]
+fn stockham_stage_batched_strided_avx2_impl(
     stage: &StageTwiddles,
     width: usize,
+    src_stride: usize,
+    dst_stride: usize,
     src_re: &[f64],
     src_im: &[f64],
     dst_re: &mut [f64],
@@ -702,6 +1033,8 @@ fn stockham_stage_batched_avx2_impl(
     let m = stage.m;
     let lm = l * m;
     let w = width;
+    let ss = src_stride;
+    let ds = dst_stride;
     let c_vec = w / 4;
     let c_done = c_vec * 4;
     let neg_one = _mm256_set1_pd(-1.0);
@@ -710,15 +1043,15 @@ fn stockham_stage_batched_avx2_impl(
         2 => {
             for q in 0..m {
                 for j in 0..l {
-                    let i0 = (l * q + j) * w;
-                    let i1 = (l * q + lm + j) * w;
-                    let o0 = (2 * l * q + j) * w;
+                    let i0 = (l * q + j) * ss;
+                    let i1 = (l * q + lm + j) * ss;
+                    let o0 = (2 * l * q + j) * ds;
                     let (x0r, _) = src_re[i0..i0 + w].as_chunks::<4>();
                     let (x0i, _) = src_im[i0..i0 + w].as_chunks::<4>();
                     let (x1r, _) = src_re[i1..i1 + w].as_chunks::<4>();
                     let (x1i, _) = src_im[i1..i1 + w].as_chunks::<4>();
-                    let (dr0s, dr1s) = dst_re[o0..o0 + l * w + w].split_at_mut(l * w);
-                    let (di0s, di1s) = dst_im[o0..o0 + l * w + w].split_at_mut(l * w);
+                    let (dr0s, dr1s) = dst_re[o0..o0 + l * ds + w].split_at_mut(l * ds);
+                    let (di0s, di1s) = dst_im[o0..o0 + l * ds + w].split_at_mut(l * ds);
                     let (d0r, _) = dr0s[..w].as_chunks_mut::<4>();
                     let (d1r, _) = dr1s[..w].as_chunks_mut::<4>();
                     let (d0i, _) = di0s[..w].as_chunks_mut::<4>();
@@ -762,20 +1095,20 @@ fn stockham_stage_batched_avx2_impl(
             let lm2 = 2 * lm;
             for q in 0..m {
                 for j in 0..l {
-                    let i0 = (l * q + j) * w;
-                    let i1 = (l * q + lm + j) * w;
-                    let i2 = (l * q + lm2 + j) * w;
-                    let o0 = (3 * l * q + j) * w;
+                    let i0 = (l * q + j) * ss;
+                    let i1 = (l * q + lm + j) * ss;
+                    let i2 = (l * q + lm2 + j) * ss;
+                    let o0 = (3 * l * q + j) * ds;
                     let (x0r, _) = src_re[i0..i0 + w].as_chunks::<4>();
                     let (x0i, _) = src_im[i0..i0 + w].as_chunks::<4>();
                     let (x1r, _) = src_re[i1..i1 + w].as_chunks::<4>();
                     let (x1i, _) = src_im[i1..i1 + w].as_chunks::<4>();
                     let (x2r, _) = src_re[i2..i2 + w].as_chunks::<4>();
                     let (x2i, _) = src_im[i2..i2 + w].as_chunks::<4>();
-                    let (dr0s, rem) = dst_re[o0..o0 + 2 * l * w + w].split_at_mut(l * w);
-                    let (dr1s, dr2s) = rem.split_at_mut(l * w);
-                    let (di0s, rem) = dst_im[o0..o0 + 2 * l * w + w].split_at_mut(l * w);
-                    let (di1s, di2s) = rem.split_at_mut(l * w);
+                    let (dr0s, rem) = dst_re[o0..o0 + 2 * l * ds + w].split_at_mut(l * ds);
+                    let (dr1s, dr2s) = rem.split_at_mut(l * ds);
+                    let (di0s, rem) = dst_im[o0..o0 + 2 * l * ds + w].split_at_mut(l * ds);
+                    let (di1s, di2s) = rem.split_at_mut(l * ds);
                     let (d0r, _) = dr0s[..w].as_chunks_mut::<4>();
                     let (d1r, _) = dr1s[..w].as_chunks_mut::<4>();
                     let (d2r, _) = dr2s[..w].as_chunks_mut::<4>();
@@ -844,11 +1177,11 @@ fn stockham_stage_batched_avx2_impl(
             let lm3 = 3 * lm;
             for q in 0..m {
                 for j in 0..l {
-                    let i0 = (l * q + j) * w;
-                    let i1 = (l * q + lm + j) * w;
-                    let i2 = (l * q + lm2 + j) * w;
-                    let i3 = (l * q + lm3 + j) * w;
-                    let o0 = (4 * l * q + j) * w;
+                    let i0 = (l * q + j) * ss;
+                    let i1 = (l * q + lm + j) * ss;
+                    let i2 = (l * q + lm2 + j) * ss;
+                    let i3 = (l * q + lm3 + j) * ss;
+                    let o0 = (4 * l * q + j) * ds;
                     let (x0r, _) = src_re[i0..i0 + w].as_chunks::<4>();
                     let (x0i, _) = src_im[i0..i0 + w].as_chunks::<4>();
                     let (x1r, _) = src_re[i1..i1 + w].as_chunks::<4>();
@@ -857,12 +1190,12 @@ fn stockham_stage_batched_avx2_impl(
                     let (x2i, _) = src_im[i2..i2 + w].as_chunks::<4>();
                     let (x3r, _) = src_re[i3..i3 + w].as_chunks::<4>();
                     let (x3i, _) = src_im[i3..i3 + w].as_chunks::<4>();
-                    let (dr0s, rem) = dst_re[o0..o0 + 3 * l * w + w].split_at_mut(l * w);
-                    let (dr1s, rem) = rem.split_at_mut(l * w);
-                    let (dr2s, dr3s) = rem.split_at_mut(l * w);
-                    let (di0s, rem) = dst_im[o0..o0 + 3 * l * w + w].split_at_mut(l * w);
-                    let (di1s, rem) = rem.split_at_mut(l * w);
-                    let (di2s, di3s) = rem.split_at_mut(l * w);
+                    let (dr0s, rem) = dst_re[o0..o0 + 3 * l * ds + w].split_at_mut(l * ds);
+                    let (dr1s, rem) = rem.split_at_mut(l * ds);
+                    let (dr2s, dr3s) = rem.split_at_mut(l * ds);
+                    let (di0s, rem) = dst_im[o0..o0 + 3 * l * ds + w].split_at_mut(l * ds);
+                    let (di1s, rem) = rem.split_at_mut(l * ds);
+                    let (di2s, di3s) = rem.split_at_mut(l * ds);
                     let (d0r, _) = dr0s[..w].as_chunks_mut::<4>();
                     let (d1r, _) = dr1s[..w].as_chunks_mut::<4>();
                     let (d2r, _) = dr2s[..w].as_chunks_mut::<4>();
@@ -953,12 +1286,12 @@ fn stockham_stage_batched_avx2_impl(
             let lm4 = 4 * lm;
             for q in 0..m {
                 for j in 0..l {
-                    let i0 = (l * q + j) * w;
-                    let i1 = (l * q + lm + j) * w;
-                    let i2 = (l * q + lm2 + j) * w;
-                    let i3 = (l * q + lm3 + j) * w;
-                    let i4 = (l * q + lm4 + j) * w;
-                    let o0 = (5 * l * q + j) * w;
+                    let i0 = (l * q + j) * ss;
+                    let i1 = (l * q + lm + j) * ss;
+                    let i2 = (l * q + lm2 + j) * ss;
+                    let i3 = (l * q + lm3 + j) * ss;
+                    let i4 = (l * q + lm4 + j) * ss;
+                    let o0 = (5 * l * q + j) * ds;
                     let (x0r, _) = src_re[i0..i0 + w].as_chunks::<4>();
                     let (x0i, _) = src_im[i0..i0 + w].as_chunks::<4>();
                     let (x1r, _) = src_re[i1..i1 + w].as_chunks::<4>();
@@ -969,14 +1302,14 @@ fn stockham_stage_batched_avx2_impl(
                     let (x3i, _) = src_im[i3..i3 + w].as_chunks::<4>();
                     let (x4r, _) = src_re[i4..i4 + w].as_chunks::<4>();
                     let (x4i, _) = src_im[i4..i4 + w].as_chunks::<4>();
-                    let (dr0s, rem) = dst_re[o0..o0 + 4 * l * w + w].split_at_mut(l * w);
-                    let (dr1s, rem) = rem.split_at_mut(l * w);
-                    let (dr2s, rem) = rem.split_at_mut(l * w);
-                    let (dr3s, dr4s) = rem.split_at_mut(l * w);
-                    let (di0s, rem) = dst_im[o0..o0 + 4 * l * w + w].split_at_mut(l * w);
-                    let (di1s, rem) = rem.split_at_mut(l * w);
-                    let (di2s, rem) = rem.split_at_mut(l * w);
-                    let (di3s, di4s) = rem.split_at_mut(l * w);
+                    let (dr0s, rem) = dst_re[o0..o0 + 4 * l * ds + w].split_at_mut(l * ds);
+                    let (dr1s, rem) = rem.split_at_mut(l * ds);
+                    let (dr2s, rem) = rem.split_at_mut(l * ds);
+                    let (dr3s, dr4s) = rem.split_at_mut(l * ds);
+                    let (di0s, rem) = dst_im[o0..o0 + 4 * l * ds + w].split_at_mut(l * ds);
+                    let (di1s, rem) = rem.split_at_mut(l * ds);
+                    let (di2s, rem) = rem.split_at_mut(l * ds);
+                    let (di3s, di4s) = rem.split_at_mut(l * ds);
                     let (d0r, _) = dr0s[..w].as_chunks_mut::<4>();
                     let (d1r, _) = dr1s[..w].as_chunks_mut::<4>();
                     let (d2r, _) = dr2s[..w].as_chunks_mut::<4>();
@@ -1082,213 +1415,63 @@ fn stockham_stage_batched_avx2_impl(
                 }
             }
         }
+        8 if c_vec > 0 => {
+            let lm_ss = lm * ss;
+            if l == 1 {
+                for q in 0..m {
+                    let i0 = q * ss;
+                    let o0 = 8 * q * ds;
+                    for c in 0..c_vec {
+                        let cc = c * 4;
+                        let off0 = i0 + cc;
+                        let d0 = o0 + cc;
+                        radix8_exec_avx2!(
+                            untw(src_re, src_im, off0, lm_ss),
+                            strided(dst_re, dst_im, d0, ds)
+                        );
+                    }
+                }
+            } else {
+                let l_ds = l * ds;
+                for j in 0..l {
+                    let tw_s = [
+                        stage.cos[j],
+                        stage.sin[j],
+                        stage.cos[4 * l + j],
+                        stage.sin[4 * l + j],
+                        stage.cos[2 * l + j],
+                        stage.sin[2 * l + j],
+                        stage.cos[6 * l + j],
+                        stage.sin[6 * l + j],
+                        stage.cos[l + j],
+                        stage.sin[l + j],
+                        stage.cos[5 * l + j],
+                        stage.sin[5 * l + j],
+                        stage.cos[3 * l + j],
+                        stage.sin[3 * l + j],
+                    ];
+                    for q in 0..m {
+                        let i0 = (l * q + j) * ss;
+                        let o0 = (8 * l * q + j) * ds;
+                        for c in 0..c_vec {
+                            let cc = c * 4;
+                            let off0 = i0 + cc;
+                            let d0 = o0 + cc;
+                            radix8_exec_avx2!(
+                                bcast(src_re, src_im, off0, lm_ss, tw_s, neg_one),
+                                strided(dst_re, dst_im, d0, l_ds)
+                            );
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
     if c_done < w {
-        stockham_stage_batched_range_scalar(stage, w, c_done, w, src_re, src_im, dst_re, dst_im);
-    }
-}
-
-/// Paired `4 x 4` AVX2 split-complex tile transpose with exact scalar tail.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Paired split-complex strided tile transpose takes real and imaginary planes with strides and dimensions."
-)]
-pub(super) fn transpose_split_avx2(
-    src_re: &[f64],
-    src_im: &[f64],
-    src_stride: usize,
-    dst_re: &mut [f64],
-    dst_im: &mut [f64],
-    dst_stride: usize,
-    nrows: usize,
-    ncols: usize,
-) {
-    // SAFETY: Caller verified `has_avx2_fma()` before dispatching here.
-    unsafe {
-        transpose_split_avx2_impl(
-            src_re, src_im, src_stride, dst_re, dst_im, dst_stride, nrows, ncols,
+        stockham_stage_batched_range_scalar(
+            stage, ss, ds, c_done, w, src_re, src_im, dst_re, dst_im,
         );
-    }
-}
-
-#[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Paired split-complex strided tile transpose takes real and imaginary planes with strides and dimensions."
-)]
-fn transpose_split_avx2_impl(
-    src_re: &[f64],
-    src_im: &[f64],
-    src_stride: usize,
-    dst_re: &mut [f64],
-    dst_im: &mut [f64],
-    dst_stride: usize,
-    nrows: usize,
-    ncols: usize,
-) {
-    let r_end = (nrows / 4) * 4;
-    let c_end = (ncols / 4) * 4;
-
-    let mut r = 0_usize;
-    while r < r_end {
-        let mut c = 0_usize;
-        while c < c_end {
-            let mut vr = [_mm256_set1_pd(0.0); 4];
-            let mut vi = [_mm256_set1_pd(0.0); 4];
-            for k in 0..4 {
-                let off = (r + k) * src_stride + c;
-                let (br, _) = src_re[off..off + 4].as_chunks::<4>();
-                let (bi, _) = src_im[off..off + 4].as_chunks::<4>();
-                vr[k] = loadu_pd4(&br[0]);
-                vi[k] = loadu_pd4(&bi[0]);
-            }
-            let tr = transpose4_f64(vr);
-            let ti = transpose4_f64(vi);
-            for k in 0..4 {
-                let off = (c + k) * dst_stride + r;
-                let (dr, _) = dst_re[off..off + 4].as_chunks_mut::<4>();
-                let (di, _) = dst_im[off..off + 4].as_chunks_mut::<4>();
-                storeu_pd4(&mut dr[0], tr[k]);
-                storeu_pd4(&mut di[0], ti[k]);
-            }
-            c += 4;
-        }
-        for col in c_end..ncols {
-            for k in 0..4 {
-                let s_idx = (r + k) * src_stride + col;
-                let d_idx = col * dst_stride + (r + k);
-                dst_re[d_idx] = src_re[s_idx];
-                dst_im[d_idx] = src_im[s_idx];
-            }
-        }
-        r += 4;
-    }
-    for row in r_end..nrows {
-        for col in 0..ncols {
-            let s_idx = row * src_stride + col;
-            let d_idx = col * dst_stride + row;
-            dst_re[d_idx] = src_re[s_idx];
-            dst_im[d_idx] = src_im[s_idx];
-        }
-    }
-}
-
-/// AVX2+FMA pointwise complex multiply `(a_re + i a_im) * (b_re + i b_im)`.
-pub(super) fn pointwise_mul_split_avx2(
-    a_re: &[f64],
-    a_im: &[f64],
-    b_re: &[f64],
-    b_im: &[f64],
-    out_re: &mut [f64],
-    out_im: &mut [f64],
-) {
-    // SAFETY: Caller verified `has_avx2_fma()` before dispatching here.
-    unsafe { pointwise_mul_split_avx2_impl(a_re, a_im, b_re, b_im, out_re, out_im) }
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn pointwise_mul_split_avx2_impl(
-    a_re: &[f64],
-    a_im: &[f64],
-    b_re: &[f64],
-    b_im: &[f64],
-    out_re: &mut [f64],
-    out_im: &mut [f64],
-) {
-    let neg_one = _mm256_set1_pd(-1.0);
-    let (ar_c, ar_t) = a_re.as_chunks::<4>();
-    let (ai_c, ai_t) = a_im.as_chunks::<4>();
-    let (br_c, br_t) = b_re.as_chunks::<4>();
-    let (bi_c, bi_t) = b_im.as_chunks::<4>();
-    let (or_c, or_t) = out_re.as_chunks_mut::<4>();
-    let (oi_c, oi_t) = out_im.as_chunks_mut::<4>();
-    for i in 0..or_c.len() {
-        let ar = loadu_pd4(&ar_c[i]);
-        let ai = loadu_pd4(&ai_c[i]);
-        let br = loadu_pd4(&br_c[i]);
-        let bi = loadu_pd4(&bi_c[i]);
-        let rr = _mm256_fmadd_pd(ar, br, _mm256_mul_pd(_mm256_mul_pd(neg_one, ai), bi));
-        let ri = _mm256_fmadd_pd(ar, bi, _mm256_mul_pd(ai, br));
-        storeu_pd4(&mut or_c[i], rr);
-        storeu_pd4(&mut oi_c[i], ri);
-    }
-    for i in 0..or_t.len() {
-        let (ar, ai, br, bi) = (ar_t[i], ai_t[i], br_t[i], bi_t[i]);
-        or_t[i] = ar.mul_add(br, -ai * bi);
-        oi_t[i] = ar.mul_add(bi, ai * br);
-    }
-}
-
-/// AVX2 in-place slice scaling `buf[i] *= alpha`.
-pub(super) fn scale_in_place_avx2(buf: &mut [f64], alpha: f64) {
-    // SAFETY: Caller verified `has_avx2_fma()` before dispatching here.
-    unsafe { scale_in_place_avx2_impl(buf, alpha) }
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn scale_in_place_avx2_impl(buf: &mut [f64], alpha: f64) {
-    let va = _mm256_set1_pd(alpha);
-    let (chunks, tail) = buf.as_chunks_mut::<4>();
-    for blk in chunks {
-        storeu_pd4(blk, _mm256_mul_pd(loadu_pd4(blk), va));
-    }
-    for v in tail {
-        *v *= alpha;
-    }
-}
-
-/// AVX2 pair deinterleave `src[2*m] -> out_re[m]`, `src[2*m+1] -> out_im[m]`.
-pub(super) fn deinterleave_pairs_avx2(src: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
-    // SAFETY: Caller verified `has_avx2_fma()` before dispatching here.
-    unsafe { deinterleave_pairs_avx2_impl(src, out_re, out_im) }
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn deinterleave_pairs_avx2_impl(src: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
-    let (sr_c, sr_t) = src.as_chunks::<8>();
-    let (or_c, or_t) = out_re.as_chunks_mut::<4>();
-    let (oi_c, oi_t) = out_im.as_chunks_mut::<4>();
-    for i in 0..or_c.len() {
-        let (p, _) = sr_c[i].as_chunks::<4>();
-        let (re, im) = deinterleave4_f64(loadu_pd4(&p[0]), loadu_pd4(&p[1]));
-        storeu_pd4(&mut or_c[i], re);
-        storeu_pd4(&mut oi_c[i], im);
-    }
-    for m in 0..or_t.len() {
-        or_t[m] = sr_t[2 * m];
-        oi_t[m] = sr_t[2 * m + 1];
-    }
-}
-
-/// AVX2 scaled pair interleave `dst[2*m] = beta * in_re[m]`, `dst[2*m+1] = beta * in_im[m]`.
-pub(super) fn interleave_pairs_scaled_avx2(
-    in_re: &[f64],
-    in_im: &[f64],
-    beta: f64,
-    dst: &mut [f64],
-) {
-    // SAFETY: Caller verified `has_avx2_fma()` before dispatching here.
-    unsafe { interleave_pairs_scaled_avx2_impl(in_re, in_im, beta, dst) }
-}
-
-#[target_feature(enable = "avx2,fma")]
-fn interleave_pairs_scaled_avx2_impl(in_re: &[f64], in_im: &[f64], beta: f64, dst: &mut [f64]) {
-    let vb = _mm256_set1_pd(beta);
-    let (ir_c, ir_t) = in_re.as_chunks::<4>();
-    let (ii_c, ii_t) = in_im.as_chunks::<4>();
-    let (d_c, d_t) = dst.as_chunks_mut::<8>();
-    for i in 0..ir_c.len() {
-        let re = _mm256_mul_pd(loadu_pd4(&ir_c[i]), vb);
-        let im = _mm256_mul_pd(loadu_pd4(&ii_c[i]), vb);
-        let (v0, v1) = interleave4_f64(re, im);
-        let (p, _) = d_c[i].as_chunks_mut::<4>();
-        storeu_pd4(&mut p[0], v0);
-        storeu_pd4(&mut p[1], v1);
-    }
-    for m in 0..ir_t.len() {
-        d_t[2 * m] = beta * ir_t[m];
-        d_t[2 * m + 1] = beta * ii_t[m];
     }
 }

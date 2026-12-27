@@ -1,11 +1,11 @@
 //! Cache-aware 1-transpose L2-strip Bailey Four-Step FFT with L1d-padded split-complex
 //! tile transpose and $O(\sqrt{N})$ plan storage.
 
-use linearspan_core::{Result, Workspace, WorkspaceFrame};
+use linearspan_core::{Error, Result, Workspace, WorkspaceFrame};
 
 use crate::scale::{checked_add_bytes, checked_mul_bytes};
 use crate::simd;
-use crate::stockham::{StockhamPlan, cmul_twiddle};
+use crate::stockham::{PLANE_SKEW_F64, StockhamPlan};
 use crate::twiddle::{factor_smooth_radices, sincos_2pi_ratio};
 
 /// Maximum column strip width in Bailey Step 1 and Step 3.
@@ -89,6 +89,32 @@ pub(crate) fn choose_bailey_factors(n: usize) -> Option<(usize, usize)> {
     best
 }
 
+/// Exact 64-byte aligned workspace byte budget required by a Bailey Four-Step plan with
+/// factors `(n1, n2)` (shared by `BaileyPlan::workspace_bytes` and `fft_core_workspace_bytes`).
+pub(crate) fn bailey_workspace_bytes_for(n1: usize, n2: usize) -> Result<usize> {
+    let n2_stride = l1d_padded_stride(n2);
+    let t_elems = n1
+        .checked_mul(n2_stride)
+        .and_then(|v| v.checked_add(PLANE_SKEW_F64))
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+    let max_dim = n1.max(n2);
+    let strip_max = BAILEY_MAX_STRIP.min(max_dim);
+    let strip_stride = l1d_padded_stride(strip_max);
+    let strip_elems = max_dim
+        .checked_mul(strip_stride)
+        .and_then(|v| v.checked_add(PLANE_SKEW_F64))
+        .ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+    let t_bytes = checked_mul_bytes(Workspace::bytes_for::<f64>(t_elems)?, 2)?;
+    let strip_bytes = checked_mul_bytes(Workspace::bytes_for::<f64>(strip_elems)?, 4)?;
+    checked_add_bytes(t_bytes, strip_bytes)
+}
+
 /// Precomputed 1-transpose L2-strip Bailey Four-Step plan (`N = n1 * n2`).
 ///
 /// Plan memory is strictly $O(\sqrt{N})$ (`plan_n1`, `plan_n2`, and `n1` step twiddles).
@@ -138,22 +164,7 @@ impl BaileyPlan {
 
     /// Exact workspace byte budget required by [`Self::exec_unnorm_fwd`].
     pub(crate) fn workspace_bytes(&self) -> Result<usize> {
-        let t_elems = self.n1.checked_mul(self.n2_stride).ok_or(
-            linearspan_core::Error::AllocationFailed {
-                bytes: usize::MAX,
-                align: 64,
-            },
-        )?;
-        let strip_max = BAILEY_MAX_STRIP.min(self.n1.max(self.n2));
-        let strip_elems = strip_max.checked_mul(self.n1.max(self.n2)).ok_or(
-            linearspan_core::Error::AllocationFailed {
-                bytes: usize::MAX,
-                align: 64,
-            },
-        )?;
-        let t_bytes = checked_mul_bytes(Workspace::bytes_for::<f64>(t_elems)?, 2)?;
-        let strip_bytes = checked_mul_bytes(Workspace::bytes_for::<f64>(strip_elems)?, 4)?;
-        checked_add_bytes(t_bytes, strip_bytes)
+        bailey_workspace_bytes_for(self.n1, self.n2)
     }
 
     #[inline]
@@ -180,16 +191,26 @@ impl BaileyPlan {
         alpha: f64,
         frame: WorkspaceFrame<'_>,
     ) -> Result<()> {
-        let t_elems = self.n1 * self.n2_stride;
-        let strip_max = BAILEY_MAX_STRIP.min(self.n1.max(self.n2));
-        let strip_elems = strip_max * self.n1.max(self.n2);
+        let t_base = self.n1 * self.n2_stride;
+        let t_alloc = t_base + PLANE_SKEW_F64;
+        let max_dim = self.n1.max(self.n2);
+        let strip_max = BAILEY_MAX_STRIP.min(max_dim);
+        let strip_cap = max_dim * l1d_padded_stride(strip_max);
+        let strip_alloc = strip_cap + PLANE_SKEW_F64;
 
-        let (t_re, frame) = frame.try_alloc::<f64>(t_elems)?;
-        let (t_im, frame) = frame.try_alloc::<f64>(t_elems)?;
-        let (sa_re, frame) = frame.try_alloc::<f64>(strip_elems)?;
-        let (sa_im, frame) = frame.try_alloc::<f64>(strip_elems)?;
-        let (sb_re, frame) = frame.try_alloc::<f64>(strip_elems)?;
-        let (sb_im, _) = frame.try_alloc::<f64>(strip_elems)?;
+        let (t_re_raw, frame) = frame.try_alloc::<f64>(t_alloc)?;
+        let (t_im_raw, frame) = frame.try_alloc::<f64>(t_alloc)?;
+        let (sa_re_raw, frame) = frame.try_alloc::<f64>(strip_alloc)?;
+        let (sa_im_raw, frame) = frame.try_alloc::<f64>(strip_alloc)?;
+        let (sb_re_raw, frame) = frame.try_alloc::<f64>(strip_alloc)?;
+        let (sb_im_raw, _) = frame.try_alloc::<f64>(strip_alloc)?;
+
+        let t_re = &mut t_re_raw[..t_base];
+        let t_im = &mut t_im_raw[..t_base];
+        let sa_re = &mut sa_re_raw[..strip_cap];
+        let sa_im = &mut sa_im_raw[..strip_cap];
+        let sb_re = &mut sb_re_raw[..strip_cap];
+        let sb_im = &mut sb_im_raw[..strip_cap];
 
         self.step1_and_transpose(in_re, in_im, t_re, t_im, sa_re, sa_im, sb_re, sb_im);
         self.step3_write_natural(
@@ -206,16 +227,26 @@ impl BaileyPlan {
         alpha: f64,
         frame: WorkspaceFrame<'_>,
     ) -> Result<()> {
-        let t_elems = self.n1 * self.n2_stride;
-        let strip_max = BAILEY_MAX_STRIP.min(self.n1.max(self.n2));
-        let strip_elems = strip_max * self.n1.max(self.n2);
+        let t_base = self.n1 * self.n2_stride;
+        let t_alloc = t_base + PLANE_SKEW_F64;
+        let max_dim = self.n1.max(self.n2);
+        let strip_max = BAILEY_MAX_STRIP.min(max_dim);
+        let strip_cap = max_dim * l1d_padded_stride(strip_max);
+        let strip_alloc = strip_cap + PLANE_SKEW_F64;
 
-        let (t_re, frame) = frame.try_alloc::<f64>(t_elems)?;
-        let (t_im, frame) = frame.try_alloc::<f64>(t_elems)?;
-        let (sa_re, frame) = frame.try_alloc::<f64>(strip_elems)?;
-        let (sa_im, frame) = frame.try_alloc::<f64>(strip_elems)?;
-        let (sb_re, frame) = frame.try_alloc::<f64>(strip_elems)?;
-        let (sb_im, _) = frame.try_alloc::<f64>(strip_elems)?;
+        let (t_re_raw, frame) = frame.try_alloc::<f64>(t_alloc)?;
+        let (t_im_raw, frame) = frame.try_alloc::<f64>(t_alloc)?;
+        let (sa_re_raw, frame) = frame.try_alloc::<f64>(strip_alloc)?;
+        let (sa_im_raw, frame) = frame.try_alloc::<f64>(strip_alloc)?;
+        let (sb_re_raw, frame) = frame.try_alloc::<f64>(strip_alloc)?;
+        let (sb_im_raw, _) = frame.try_alloc::<f64>(strip_alloc)?;
+
+        let t_re = &mut t_re_raw[..t_base];
+        let t_im = &mut t_im_raw[..t_base];
+        let sa_re = &mut sa_re_raw[..strip_cap];
+        let sa_im = &mut sa_im_raw[..strip_cap];
+        let sb_re = &mut sb_re_raw[..strip_cap];
+        let sb_im = &mut sb_im_raw[..strip_cap];
 
         self.step1_and_transpose(re, im, t_re, t_im, sa_re, sa_im, sb_re, sb_im);
         self.step3_write_natural(t_re, t_im, re, im, alpha, sa_re, sa_im, sb_re, sb_im);
@@ -224,7 +255,7 @@ impl BaileyPlan {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Bailey Step 1 fuses strip gather, batched N2 Stockham, twiddle multiply, and tile transpose into T."
+        reason = "Bailey Step 1 fuses zero-copy strided N2 Stockham, 64-row L1d-slab SIMD twiddle multiply, and tile transpose into T."
     )]
     fn step1_and_transpose(
         &self,
@@ -247,19 +278,16 @@ impl BaileyPlan {
         let mut c0 = 0_usize;
         while c0 < n1 {
             let w = (n1 - c0).min(strip_w);
-            let used = n2 * w;
+            let strip_stride = l1d_padded_stride(w);
+            let used = n2 * strip_stride;
 
-            // Gather row-major strip `(n2, w)` from flat `(n2, n1)` input.
-            for r in 0..n2 {
-                let src_off = r * n1 + c0;
-                let dst_off = r * w;
-                sa_re[dst_off..dst_off + w].copy_from_slice(&in_re[src_off..src_off + w]);
-                sa_im[dst_off..dst_off + w].copy_from_slice(&in_im[src_off..src_off + w]);
-            }
-
-            // Batched length-`n2` Stockham along rows across `w` columns.
-            let in_a = self.plan_n2.exec_batched_ping_pong(
+            // Zero-copy strided Stage-0 directly from flat `(n2, n1)` input into `(sa, sb)`.
+            let in_a = self.plan_n2.exec_batched_strided_from(
                 w,
+                &in_re[c0..],
+                &in_im[c0..],
+                n1,
+                strip_stride,
                 &mut sa_re[..used],
                 &mut sa_im[..used],
                 &mut sb_re[..used],
@@ -271,58 +299,72 @@ impl BaileyPlan {
                 (&mut sb_re[..used], &mut sb_im[..used])
             };
 
-            // Multiply strip by Bailey twiddle omega_N^(n1 * k2), re-anchoring every 64 rows.
-            for k2 in 1..n2 {
-                if k2.is_multiple_of(TWIDDLE_REANCHOR_ROWS) {
+            // Process 64-row L1d slabs: SIMD FMA twiddle multiply immediately followed by
+            // hot-L1d split-complex tile transpose into `T[c0..c0+w, k_slab..k_slab+slab_rows]`.
+            let t_base_off = c0 * self.n2_stride;
+            let mut k_slab = 0_usize;
+            while k_slab < n2 {
+                let slab_rows = (n2 - k_slab).min(TWIDDLE_REANCHOR_ROWS);
+                if k_slab == 0 {
+                    if slab_rows > 1 {
+                        cur_c[..w].copy_from_slice(&self.step_cos[c0..c0 + w]);
+                        cur_s[..w].copy_from_slice(&self.step_sin[c0..c0 + w]);
+                        simd::bailey_twiddle_step(
+                            w,
+                            &self.step_cos[c0..c0 + w],
+                            &self.step_sin[c0..c0 + w],
+                            &mut cur_c[..w],
+                            &mut cur_s[..w],
+                            &mut res_re[strip_stride..],
+                            &mut res_im[strip_stride..],
+                            strip_stride,
+                            slab_rows - 1,
+                        );
+                    }
+                } else {
                     for col_off in 0..w {
                         let col = c0 + col_off;
-                        let prod = (u128::from(col as u64) * u128::from(k2 as u64)) % u128::from(n);
+                        let prod =
+                            (u128::from(col as u64) * u128::from(k_slab as u64)) % u128::from(n);
                         let (c, s) = sincos_2pi_ratio(prod as u64, n);
                         cur_c[col_off] = c;
                         cur_s[col_off] = s;
                     }
-                } else if k2 == 1 {
-                    cur_c[..w].copy_from_slice(&self.step_cos[c0..c0 + w]);
-                    cur_s[..w].copy_from_slice(&self.step_sin[c0..c0 + w]);
-                } else {
-                    for col_off in 0..w {
-                        let sc = self.step_cos[c0 + col_off];
-                        let ss = self.step_sin[c0 + col_off];
-                        let cc = cur_c[col_off];
-                        let cs = cur_s[col_off];
-                        cur_c[col_off] = cc.mul_add(sc, -cs * ss);
-                        cur_s[col_off] = cc.mul_add(ss, cs * sc);
-                    }
+                    let slab_off = k_slab * strip_stride;
+                    simd::bailey_twiddle_step(
+                        w,
+                        &self.step_cos[c0..c0 + w],
+                        &self.step_sin[c0..c0 + w],
+                        &mut cur_c[..w],
+                        &mut cur_s[..w],
+                        &mut res_re[slab_off..],
+                        &mut res_im[slab_off..],
+                        strip_stride,
+                        slab_rows,
+                    );
                 }
-                let row_off = k2 * w;
-                for col_off in 0..w {
-                    let idx = row_off + col_off;
-                    let (zr, zi) =
-                        cmul_twiddle(res_re[idx], res_im[idx], cur_c[col_off], cur_s[col_off]);
-                    res_re[idx] = zr;
-                    res_im[idx] = zi;
-                }
-            }
 
-            // Blocked split-complex tile transpose `(n2, w)` -> `T[c0..c0+w, 0..n2]`.
-            let t_off = c0 * self.n2_stride;
-            simd::transpose_split_tile(
-                res_re,
-                res_im,
-                w,
-                &mut t_re[t_off..],
-                &mut t_im[t_off..],
-                self.n2_stride,
-                n2,
-                w,
-            );
+                let slab_off = k_slab * strip_stride;
+                let t_off = t_base_off + k_slab;
+                simd::transpose_split_tile(
+                    &res_re[slab_off..],
+                    &res_im[slab_off..],
+                    strip_stride,
+                    &mut t_re[t_off..],
+                    &mut t_im[t_off..],
+                    self.n2_stride,
+                    slab_rows,
+                    w,
+                );
+                k_slab += slab_rows;
+            }
             c0 += w;
         }
     }
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Bailey Step 3 runs batched N1 Stockham on L2 strips of T and writes natural order directly to out."
+        reason = "Bailey Step 3 runs zero-copy strided N1 Stockham on L2 strips of T and writes natural order directly to out."
     )]
     fn step3_write_natural(
         &self,
@@ -343,41 +385,51 @@ impl BaileyPlan {
         let mut k0 = 0_usize;
         while k0 < n2 {
             let w = (n2 - k0).min(strip_w);
-            let used = n1 * w;
+            let strip_stride = l1d_padded_stride(w);
+            let used = n1 * strip_stride;
 
-            // Gather strip `(n1, w)` from `T[n1 * n2_stride + k0..k0+w]`.
-            for r in 0..n1 {
-                let src_off = r * self.n2_stride + k0;
-                let dst_off = r * w;
-                sa_re[dst_off..dst_off + w].copy_from_slice(&t_re[src_off..src_off + w]);
-                sa_im[dst_off..dst_off + w].copy_from_slice(&t_im[src_off..src_off + w]);
-            }
-
-            // Batched length-`n1` Stockham along `n1` across `w` columns.
-            let in_a = self.plan_n1.exec_batched_ping_pong(
-                w,
-                &mut sa_re[..used],
-                &mut sa_im[..used],
-                &mut sb_re[..used],
-                &mut sb_im[..used],
-            );
-            let (res_re, res_im) = if in_a {
-                (&mut sa_re[..used], &mut sa_im[..used])
+            if alpha == 1.0 {
+                // Zero-copy Stage-0 from `T` and zero-copy final stage directly to natural `out`.
+                self.plan_n1.exec_batched_strided_into(
+                    w,
+                    &t_re[k0..],
+                    &t_im[k0..],
+                    self.n2_stride,
+                    &mut out_re[k0..],
+                    &mut out_im[k0..],
+                    n2,
+                    strip_stride,
+                    &mut sa_re[..used],
+                    &mut sa_im[..used],
+                    &mut sb_re[..used],
+                    &mut sb_im[..used],
+                );
             } else {
-                (&mut sb_re[..used], &mut sb_im[..used])
-            };
+                let in_a = self.plan_n1.exec_batched_strided_from(
+                    w,
+                    &t_re[k0..],
+                    &t_im[k0..],
+                    self.n2_stride,
+                    strip_stride,
+                    &mut sa_re[..used],
+                    &mut sa_im[..used],
+                    &mut sb_re[..used],
+                    &mut sb_im[..used],
+                );
+                let (res_re, res_im) = if in_a {
+                    (&mut sa_re[..used], &mut sa_im[..used])
+                } else {
+                    (&mut sb_re[..used], &mut sb_im[..used])
+                };
 
-            if alpha != 1.0 {
-                simd::scale_in_place(res_re, alpha);
-                simd::scale_in_place(res_im, alpha);
-            }
-
-            // Write directly to natural output `out[k1 * n2 + k2] = out[k2 + n2 * k1]`.
-            for k1 in 0..n1 {
-                let src_off = k1 * w;
-                let dst_off = k1 * n2 + k0;
-                out_re[dst_off..dst_off + w].copy_from_slice(&res_re[src_off..src_off + w]);
-                out_im[dst_off..dst_off + w].copy_from_slice(&res_im[src_off..src_off + w]);
+                for k1 in 0..n1 {
+                    let src_off = k1 * strip_stride;
+                    let dst_off = k1 * n2 + k0;
+                    simd::scale_in_place(&mut res_re[src_off..src_off + w], alpha);
+                    simd::scale_in_place(&mut res_im[src_off..src_off + w], alpha);
+                    out_re[dst_off..dst_off + w].copy_from_slice(&res_re[src_off..src_off + w]);
+                    out_im[dst_off..dst_off + w].copy_from_slice(&res_im[src_off..src_off + w]);
+                }
             }
             k0 += w;
         }

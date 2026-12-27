@@ -15,6 +15,7 @@
 )]
 
 mod bailey;
+mod batch;
 mod bluestein;
 mod dct;
 mod plan;
@@ -406,9 +407,9 @@ mod tests {
     #[test]
     fn scalar_vs_simd_and_batched_par_determinism() {
         let mut ws = Workspace::new();
-        // Verify 0-ULP scalar vs active SIMD Stockham stage parity across radices 2, 3, 4, 5
-        // and both 1D and multi-column batched layouts (including unaligned tails).
-        for &n in &[16_usize, 24, 30, 60] {
+        // Verify 0-ULP scalar vs active SIMD Stockham stage parity across radices 2, 3, 4, 5, 8
+        // (both Stage-0 `l == 1` and general `l > 1`).
+        for &n in &[8_usize, 16, 24, 30, 32, 60, 64, 120] {
             let (radices, rem) = crate::twiddle::factor_smooth_radices(n);
             assert_eq!(rem, 1);
             let stages = crate::twiddle::build_stockham_stages(n, &radices);
@@ -434,16 +435,249 @@ mod tests {
             }
         }
 
+        // Verify 0-ULP scalar vs active SIMD strided batched Stockham stage (incl. Radix-8 and
+        // non-packed row strides + tail columns).
+        for &n in &[8_usize, 16, 24, 30, 64] {
+            let (radices, rem) = crate::twiddle::factor_smooth_radices(n);
+            assert_eq!(rem, 1);
+            let stages = crate::twiddle::build_stockham_stages(n, &radices);
+            for &width in &[2_usize, 4, 8, 9] {
+                let ss = width + 3;
+                let ds = width + 5;
+                let src_re: Vec<f64> = (0..n * ss)
+                    .map(|i| ((i * 11 + 3) % 29) as f64 * 0.09 - 1.1)
+                    .collect();
+                let src_im: Vec<f64> = (0..n * ss)
+                    .map(|i| ((i * 7 + 5) % 23) as f64 * 0.08 - 0.9)
+                    .collect();
+                for stage in &stages {
+                    let mut ref_re = vec![0.0; n * ds];
+                    let mut ref_im = vec![0.0; n * ds];
+                    let mut got_re = vec![0.0; n * ds];
+                    let mut got_im = vec![0.0; n * ds];
+                    crate::stockham::stockham_stage_batched_range_scalar(
+                        stage,
+                        ss,
+                        ds,
+                        0,
+                        width,
+                        &src_re,
+                        &src_im,
+                        &mut ref_re,
+                        &mut ref_im,
+                    );
+                    crate::simd::stockham_stage_batched_strided(
+                        stage,
+                        width,
+                        ss,
+                        ds,
+                        &src_re,
+                        &src_im,
+                        &mut got_re,
+                        &mut got_im,
+                    );
+                    for r in 0..n {
+                        for c in 0..width {
+                            let idx = r * ds + c;
+                            assert_eq!(got_re[idx].to_bits(), ref_re[idx].to_bits());
+                            assert_eq!(got_im[idx].to_bits(), ref_im[idx].to_bits());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify 0-ULP scalar vs active SIMD Bailey Step-2 twiddle recurrence & modulation.
+        for &width in &[1_usize, 4, 8, 9] {
+            let nrows = 5_usize;
+            let stride = width + 2;
+            let mut step_cos = Vec::with_capacity(width);
+            let mut step_sin = Vec::with_capacity(width);
+            for c in 0..width {
+                let (sc, ss) = crate::twiddle::sincos_2pi_ratio((c + 1) as u64, 64);
+                step_cos.push(sc);
+                step_sin.push(ss);
+            }
+            let mut cur_c_ref = step_cos.clone();
+            let mut cur_s_ref = step_sin.clone();
+            let mut cur_c_got = step_cos.clone();
+            let mut cur_s_got = step_sin.clone();
+            let mut dr_ref: Vec<f64> = (0..nrows * stride)
+                .map(|i| (i as f64) * 0.11 - 1.3)
+                .collect();
+            let mut di_ref: Vec<f64> = (0..nrows * stride)
+                .map(|i| -((i as f64) * 0.07) + 0.8)
+                .collect();
+            let mut dr_got = dr_ref.clone();
+            let mut di_got = di_ref.clone();
+
+            crate::stockham::bailey_twiddle_step_scalar(
+                width,
+                &step_cos,
+                &step_sin,
+                &mut cur_c_ref,
+                &mut cur_s_ref,
+                &mut dr_ref,
+                &mut di_ref,
+                stride,
+                nrows,
+            );
+            crate::simd::bailey_twiddle_step(
+                width,
+                &step_cos,
+                &step_sin,
+                &mut cur_c_got,
+                &mut cur_s_got,
+                &mut dr_got,
+                &mut di_got,
+                stride,
+                nrows,
+            );
+            for c in 0..width {
+                assert_eq!(cur_c_got[c].to_bits(), cur_c_ref[c].to_bits());
+                assert_eq!(cur_s_got[c].to_bits(), cur_s_ref[c].to_bits());
+            }
+            for i in 0..nrows * stride {
+                assert_eq!(dr_got[i].to_bits(), dr_ref[i].to_bits());
+                assert_eq!(di_got[i].to_bits(), di_ref[i].to_bits());
+            }
+        }
+
+        // Verify 0-ULP scalar vs active SIMD 8/4/2-column gather and fused-scale scatter (with tail).
+        {
+            let m_rows = 11_usize;
+            let cols_data: Vec<Vec<f64>> = (0..8)
+                .map(|k| {
+                    (0..m_rows)
+                        .map(|r| ((r * 7 + k * 13) % 31) as f64 * 0.15 - 1.2)
+                        .collect()
+                })
+                .collect();
+
+            let cols8: [&[f64]; 8] = core::array::from_fn(|k| cols_data[k].as_slice());
+            let mut g8_ref = vec![0.0; m_rows * 8];
+            let mut g8_got = vec![0.0; m_rows * 8];
+            crate::stockham::gather_cols_scalar(cols8, &mut g8_ref);
+            crate::simd::gather_cols_8(cols8, &mut g8_got);
+            assert_eq!(g8_got, g8_ref);
+
+            let cols4: [&[f64]; 4] = core::array::from_fn(|k| cols_data[k].as_slice());
+            let mut g4_ref = vec![0.0; m_rows * 4];
+            let mut g4_got = vec![0.0; m_rows * 4];
+            crate::stockham::gather_cols_scalar(cols4, &mut g4_ref);
+            crate::simd::gather_cols_4(cols4, &mut g4_got);
+            assert_eq!(g4_got, g4_ref);
+
+            let cols2: [&[f64]; 2] = core::array::from_fn(|k| cols_data[k].as_slice());
+            let mut g2_ref = vec![0.0; m_rows * 2];
+            let mut g2_got = vec![0.0; m_rows * 2];
+            crate::stockham::gather_cols_scalar(cols2, &mut g2_ref);
+            crate::simd::gather_cols_2(cols2, &mut g2_got);
+            assert_eq!(g2_got, g2_ref);
+
+            for &alpha in &[1.0_f64, 0.25] {
+                let mut o8_ref: [Vec<f64>; 8] = core::array::from_fn(|_| vec![0.0; m_rows]);
+                let mut o8_got: [Vec<f64>; 8] = core::array::from_fn(|_| vec![0.0; m_rows]);
+                {
+                    let [a0, a1, a2, a3, a4, a5, a6, a7] = &mut o8_ref;
+                    let mut refs = [
+                        a0.as_mut_slice(),
+                        a1.as_mut_slice(),
+                        a2.as_mut_slice(),
+                        a3.as_mut_slice(),
+                        a4.as_mut_slice(),
+                        a5.as_mut_slice(),
+                        a6.as_mut_slice(),
+                        a7.as_mut_slice(),
+                    ];
+                    crate::stockham::scatter_cols_scaled_scalar(&g8_ref, alpha, &mut refs);
+                }
+                {
+                    let [a0, a1, a2, a3, a4, a5, a6, a7] = &mut o8_got;
+                    let mut refs = [
+                        a0.as_mut_slice(),
+                        a1.as_mut_slice(),
+                        a2.as_mut_slice(),
+                        a3.as_mut_slice(),
+                        a4.as_mut_slice(),
+                        a5.as_mut_slice(),
+                        a6.as_mut_slice(),
+                        a7.as_mut_slice(),
+                    ];
+                    crate::simd::scatter_cols_8_scaled(&g8_ref, alpha, &mut refs);
+                }
+                for k in 0..8 {
+                    for r in 0..m_rows {
+                        assert_eq!(o8_got[k][r].to_bits(), o8_ref[k][r].to_bits());
+                    }
+                }
+
+                let mut o4_ref: [Vec<f64>; 4] = core::array::from_fn(|_| vec![0.0; m_rows]);
+                let mut o4_got: [Vec<f64>; 4] = core::array::from_fn(|_| vec![0.0; m_rows]);
+                {
+                    let [a0, a1, a2, a3] = &mut o4_ref;
+                    let mut refs = [
+                        a0.as_mut_slice(),
+                        a1.as_mut_slice(),
+                        a2.as_mut_slice(),
+                        a3.as_mut_slice(),
+                    ];
+                    crate::stockham::scatter_cols_scaled_scalar(&g4_ref, alpha, &mut refs);
+                }
+                {
+                    let [a0, a1, a2, a3] = &mut o4_got;
+                    let mut refs = [
+                        a0.as_mut_slice(),
+                        a1.as_mut_slice(),
+                        a2.as_mut_slice(),
+                        a3.as_mut_slice(),
+                    ];
+                    crate::simd::scatter_cols_4_scaled(&g4_ref, alpha, &mut refs);
+                }
+                for k in 0..4 {
+                    for r in 0..m_rows {
+                        assert_eq!(o4_got[k][r].to_bits(), o4_ref[k][r].to_bits());
+                    }
+                }
+
+                let mut o2_ref: [Vec<f64>; 2] = core::array::from_fn(|_| vec![0.0; m_rows]);
+                let mut o2_got: [Vec<f64>; 2] = core::array::from_fn(|_| vec![0.0; m_rows]);
+                {
+                    let [a0, a1] = &mut o2_ref;
+                    let mut refs = [a0.as_mut_slice(), a1.as_mut_slice()];
+                    crate::stockham::scatter_cols_scaled_scalar(&g2_ref, alpha, &mut refs);
+                }
+                {
+                    let [a0, a1] = &mut o2_got;
+                    let mut refs = [a0.as_mut_slice(), a1.as_mut_slice()];
+                    crate::simd::scatter_cols_2_scaled(&g2_ref, alpha, &mut refs);
+                }
+                for k in 0..2 {
+                    for r in 0..m_rows {
+                        assert_eq!(o2_got[k][r].to_bits(), o2_ref[k][r].to_bits());
+                    }
+                }
+            }
+        }
+
         // Batched ColMajor & RowMajor 0-ULP parity between Par::Seq and Par::Threads(4)
-        // across odd and SIMD-aligned column counts.
+        // across odd and SIMD-aligned column counts (incl. ncols=9 at n=16 under Miri so
+        // miri / miri-avx2 / miri-avx512 exercise 8-col ZMM, 4-col YMM, and 1D tails).
         let n = if cfg!(miri) { 16 } else { 64 };
         let plan = FftPlan::new(n).unwrap();
         let col_counts: &[usize] = if cfg!(miri) {
-            &[1, 3, 5]
+            &[1, 3, 5, 9]
         } else {
             &[1, 3, 4, 7, 8, 9, 33]
         };
+        let mut prev_seq_ws = 0_usize;
         for &ncols in col_counts {
+            let seq_ws = plan.batch_workspace_bytes(ncols, Par::Seq).unwrap();
+            let par_ws = plan.batch_workspace_bytes(ncols, Par::Threads(4)).unwrap();
+            assert!(seq_ws >= prev_seq_ws);
+            assert!(par_ws >= seq_ws);
+            prev_seq_ws = seq_ws;
+
             let in_re_cm =
                 Mat::from_fn(n, ncols, |r, c| ((r * 7 + c * 11) % 29) as f64 * 0.1 - 1.2);
             let in_im_cm =
@@ -451,54 +685,73 @@ mod tests {
             let in_re_rm = in_re_cm.to_row_major();
             let in_im_rm = in_im_cm.to_row_major();
 
-            let mut seq_re = Mat::zeros(n, ncols);
-            let mut seq_im = Mat::zeros(n, ncols);
-            plan.exec_batch_split_into(
-                FftDirection::Forward,
-                FftNorm::Backward,
-                in_re_cm.as_ref(),
-                in_im_cm.as_ref(),
-                seq_re.as_mut(),
-                seq_im.as_mut(),
-                Par::Seq,
-                &mut ws,
-            )
-            .unwrap();
+            for &(dir, norm) in &[
+                (FftDirection::Forward, FftNorm::Backward),
+                (FftDirection::Backward, FftNorm::Ortho),
+            ] {
+                let mut seq_re = Mat::zeros(n, ncols);
+                let mut seq_im = Mat::zeros(n, ncols);
+                plan.exec_batch_split_into(
+                    dir,
+                    norm,
+                    in_re_cm.as_ref(),
+                    in_im_cm.as_ref(),
+                    seq_re.as_mut(),
+                    seq_im.as_mut(),
+                    Par::Seq,
+                    &mut ws,
+                )
+                .unwrap();
 
-            let mut par_re = Mat::zeros(n, ncols);
-            let mut par_im = Mat::zeros(n, ncols);
-            plan.exec_batch_split_into(
-                FftDirection::Forward,
-                FftNorm::Backward,
-                in_re_cm.as_ref(),
-                in_im_cm.as_ref(),
-                par_re.as_mut(),
-                par_im.as_mut(),
-                Par::Threads(4),
-                &mut ws,
-            )
-            .unwrap();
+                let mut par_re = Mat::zeros(n, ncols);
+                let mut par_im = Mat::zeros(n, ncols);
+                plan.exec_batch_split_into(
+                    dir,
+                    norm,
+                    in_re_cm.as_ref(),
+                    in_im_cm.as_ref(),
+                    par_re.as_mut(),
+                    par_im.as_mut(),
+                    Par::Threads(4),
+                    &mut ws,
+                )
+                .unwrap();
 
-            let mut rm_re = Mat::zeros_row_major(n, ncols);
-            let mut rm_im = Mat::zeros_row_major(n, ncols);
-            plan.exec_batch_split_into(
-                FftDirection::Forward,
-                FftNorm::Backward,
-                in_re_rm.as_ref(),
-                in_im_rm.as_ref(),
-                rm_re.as_mut(),
-                rm_im.as_mut(),
-                Par::Threads(4),
-                &mut ws,
-            )
-            .unwrap();
+                let mut rm_re = Mat::zeros_row_major(n, ncols);
+                let mut rm_im = Mat::zeros_row_major(n, ncols);
+                plan.exec_batch_split_into(
+                    dir,
+                    norm,
+                    in_re_rm.as_ref(),
+                    in_im_rm.as_ref(),
+                    rm_re.as_mut(),
+                    rm_im.as_mut(),
+                    Par::Threads(4),
+                    &mut ws,
+                )
+                .unwrap();
 
-            for c in 0..ncols {
-                for r in 0..n {
-                    assert_eq!(par_re[(r, c)].to_bits(), seq_re[(r, c)].to_bits());
-                    assert_eq!(par_im[(r, c)].to_bits(), seq_im[(r, c)].to_bits());
-                    assert_eq!(rm_re[(r, c)].to_bits(), seq_re[(r, c)].to_bits());
-                    assert_eq!(rm_im[(r, c)].to_bits(), seq_im[(r, c)].to_bits());
+                let mut ip_re = in_re_cm.clone();
+                let mut ip_im = in_im_cm.clone();
+                plan.exec_batch_split_in_place(
+                    dir,
+                    norm,
+                    ip_re.as_mut(),
+                    ip_im.as_mut(),
+                    Par::Threads(4),
+                    &mut ws,
+                )
+                .unwrap();
+
+                for c in 0..ncols {
+                    for r in 0..n {
+                        assert_eq!(par_re[(r, c)].to_bits(), seq_re[(r, c)].to_bits());
+                        assert_eq!(par_im[(r, c)].to_bits(), seq_im[(r, c)].to_bits());
+                        assert_eq!(rm_re[(r, c)].to_bits(), seq_re[(r, c)].to_bits());
+                        assert_eq!(rm_im[(r, c)].to_bits(), seq_im[(r, c)].to_bits());
+                        assert_eq!(ip_re[(r, c)].to_bits(), seq_re[(r, c)].to_bits());
+                        assert_eq!(ip_im[(r, c)].to_bits(), seq_im[(r, c)].to_bits());
+                    }
                 }
             }
         }

@@ -1,27 +1,27 @@
 //! Quarantined `x86_64` AVX-512 (`avx512f + avx512dq + avx512vl + fma`, `V = 8`)
-//! Split-Complex Stockham 1D & batched kernels, `8 x 8` split-complex tile transpose,
-//! pointwise complex multiply, scaling, and pair deinterleave/interleave.
+//! Split-Complex Stockham 1D (including `l == 1` `8 x 8` Radix-8) & strided-batched
+//! Radix-2/3/4/5/8 butterfly kernels.
 //!
-//! Uses **exclusively** fixed-immediate `vunpcklpd` / `vunpckhpd` / `vshuff64x2` shuffles
-//! (zero `_mm512_permutexvar_pd`, zero `_mm512_cvtps_pd`) so `miri-avx512` passes 100% under
-//! `-Zmiri-strict-provenance` with `0`-ULP bitwise parity against `crate::stockham`.
+//! Uses **exclusively** `_mm512_{loadu,storeu,set1,add,sub,mul,fmadd,unpacklo,unpackhi}_pd`
+//! and `_mm512_shuffle_f64x2::<IMM8>` (zero `_mm512_permutexvar_pd`, zero `_mm512_cvtps_pd`,
+//! zero masked loads/stores) so `miri-avx512` passes 100% under `-Zmiri-strict-provenance`
+//! with `0`-ULP bitwise parity against `crate::stockham`.
 
 #![allow(
     unsafe_code,
-    reason = "Quarantined runtime-checked x86_64 AVX-512F+DQ+VL+FMA FFT kernels verified under miri-avx512."
+    reason = "Quarantined runtime-checked x86_64 AVX-512F+DQ+VL+FMA Stockham FFT kernels verified under miri-avx512."
 )]
 
 use std::arch::x86_64::{
     __m512d, _mm512_add_pd, _mm512_fmadd_pd, _mm512_loadu_pd, _mm512_mul_pd, _mm512_set1_pd,
-    _mm512_setzero_pd, _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_sub_pd, _mm512_unpackhi_pd,
-    _mm512_unpacklo_pd,
+    _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_sub_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
 };
 
 use crate::stockham::{
-    C3_SIN, C5_COS1, C5_COS2, C5_SIN1, C5_SIN2, stockham_stage_1d_tail_scalar,
-    stockham_stage_batched_range_scalar,
+    C3_SIN, C5_COS1, C5_COS2, C5_SIN1, C5_SIN2, butterfly8_scalar, stockham_stage_1d_scalar,
+    stockham_stage_1d_tail_scalar, stockham_stage_batched_range_scalar,
 };
-use crate::twiddle::StageTwiddles;
+use crate::twiddle::{FRAC_1_SQRT_2, StageTwiddles};
 
 /// Runtime CPUID check for `avx512f + avx512dq + avx512vl + fma` (no `avx512bw`).
 #[inline]
@@ -35,7 +35,7 @@ pub(super) fn has_avx512() -> bool {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn loadu_pd8(src: &[f64; 8]) -> __m512d {
+pub(super) fn loadu_pd8(src: &[f64; 8]) -> __m512d {
     let ptr = src.as_ptr();
     // SAFETY: `src` is a live shared `[f64; 8]` (64 initialized bytes, valid provenance),
     // `_mm512_loadu_pd` requires no alignment, and `avx512f` is enabled by `#[target_feature]`.
@@ -44,7 +44,7 @@ fn loadu_pd8(src: &[f64; 8]) -> __m512d {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn storeu_pd8(dst: &mut [f64; 8], val: __m512d) {
+pub(super) fn storeu_pd8(dst: &mut [f64; 8], val: __m512d) {
     let ptr = dst.as_mut_ptr();
     // SAFETY: `dst` is an exclusive mutable `[f64; 8]` (64 writable bytes, valid provenance),
     // `_mm512_storeu_pd` requires no alignment, and `avx512f` is enabled by `#[target_feature]`.
@@ -53,7 +53,21 @@ fn storeu_pd8(dst: &mut [f64; 8], val: __m512d) {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn cmul_twiddle_avx512(
+fn loadu_at_pd8(src: &[f64], off: usize) -> __m512d {
+    let (chunks, _) = src[off..off + 8].as_chunks::<8>();
+    loadu_pd8(&chunks[0])
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn storeu_at_pd8(dst: &mut [f64], off: usize, val: __m512d) {
+    let (chunks, _) = dst[off..off + 8].as_chunks_mut::<8>();
+    storeu_pd8(&mut chunks[0], val);
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+pub(super) fn cmul_twiddle_avx512(
     xr: __m512d,
     xi: __m512d,
     c: __m512d,
@@ -192,53 +206,291 @@ fn butterfly5_avx512(
     ]
 }
 
-/// Fixed-immediate `8 x 8` `f64` transpose using only `vunpcklpd`, `vunpckhpd`, and `vshuff64x2`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn transpose8_f64(c: [__m512d; 8]) -> [__m512d; 8] {
-    let z = _mm512_setzero_pd();
-    let (mut t, mut u, mut r) = ([z; 8], [z; 8], [z; 8]);
-    for k in 0..4 {
-        t[2 * k] = _mm512_unpacklo_pd(c[2 * k], c[2 * k + 1]);
-        t[2 * k + 1] = _mm512_unpackhi_pd(c[2 * k], c[2 * k + 1]);
-    }
-    for k in 0..4 {
-        let idx = (k & 2) * 2 + (k & 1);
-        let (a, b) = (t[idx], t[idx + 2]);
-        u[idx] = _mm512_shuffle_f64x2::<0x88>(a, b);
-        u[idx + 2] = _mm512_shuffle_f64x2::<0xDD>(a, b);
-    }
-    for k in 0..4 {
-        r[k] = _mm512_shuffle_f64x2::<0x88>(u[k], u[k + 4]);
-        r[k + 4] = _mm512_shuffle_f64x2::<0xDD>(u[k], u[k + 4]);
-    }
-    r
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Eight split-complex AVX-512 inputs match the Stage-0 Radix-8 butterfly directly."
+)]
+fn butterfly8_avx512(
+    z0r: __m512d,
+    z0i: __m512d,
+    z1r: __m512d,
+    z1i: __m512d,
+    z2r: __m512d,
+    z2i: __m512d,
+    z3r: __m512d,
+    z3i: __m512d,
+    z4r: __m512d,
+    z4i: __m512d,
+    z5r: __m512d,
+    z5i: __m512d,
+    z6r: __m512d,
+    z6i: __m512d,
+    z7r: __m512d,
+    z7i: __m512d,
+) -> [(__m512d, __m512d); 8] {
+    let d_pos = _mm512_set1_pd(FRAC_1_SQRT_2);
+    let d_neg = _mm512_set1_pd(-FRAC_1_SQRT_2);
+
+    let b0r = _mm512_add_pd(z1r, z5r);
+    let b0i = _mm512_add_pd(z1i, z5i);
+    let b1r = _mm512_sub_pd(z1r, z5r);
+    let b1i = _mm512_sub_pd(z1i, z5i);
+    let b2r = _mm512_add_pd(z3r, z7r);
+    let b2i = _mm512_add_pd(z3i, z7i);
+    let b3r = _mm512_sub_pd(z3r, z7r);
+    let b3i = _mm512_sub_pd(z3i, z7i);
+
+    let o0r = _mm512_add_pd(b0r, b2r);
+    let o0i = _mm512_add_pd(b0i, b2i);
+    let o2r = _mm512_sub_pd(b0r, b2r);
+    let o2i = _mm512_sub_pd(b0i, b2i);
+    let o1r = _mm512_add_pd(b1r, b3i);
+    let o1i = _mm512_sub_pd(b1i, b3r);
+    let o3r = _mm512_sub_pd(b1r, b3i);
+    let o3i = _mm512_add_pd(b1i, b3r);
+    let u1r = _mm512_add_pd(o1r, o1i);
+    let u1i = _mm512_sub_pd(o1i, o1r);
+    let u3r = _mm512_sub_pd(o3i, o3r);
+    let u3i = _mm512_add_pd(o3r, o3i);
+
+    let a0r = _mm512_add_pd(z0r, z4r);
+    let a0i = _mm512_add_pd(z0i, z4i);
+    let a1r = _mm512_sub_pd(z0r, z4r);
+    let a1i = _mm512_sub_pd(z0i, z4i);
+    let a2r = _mm512_add_pd(z2r, z6r);
+    let a2i = _mm512_add_pd(z2i, z6i);
+    let a3r = _mm512_sub_pd(z2r, z6r);
+    let a3i = _mm512_sub_pd(z2i, z6i);
+
+    let e0r = _mm512_add_pd(a0r, a2r);
+    let e0i = _mm512_add_pd(a0i, a2i);
+    let e2r = _mm512_sub_pd(a0r, a2r);
+    let e2i = _mm512_sub_pd(a0i, a2i);
+    let e1r = _mm512_add_pd(a1r, a3i);
+    let e1i = _mm512_sub_pd(a1i, a3r);
+    let e3r = _mm512_sub_pd(a1r, a3i);
+    let e3i = _mm512_add_pd(a1i, a3r);
+
+    [
+        (_mm512_add_pd(e0r, o0r), _mm512_add_pd(e0i, o0i)),
+        (
+            _mm512_fmadd_pd(d_pos, u1r, e1r),
+            _mm512_fmadd_pd(d_pos, u1i, e1i),
+        ),
+        (_mm512_add_pd(e2r, o2i), _mm512_sub_pd(e2i, o2r)),
+        (
+            _mm512_fmadd_pd(d_pos, u3r, e3r),
+            _mm512_fmadd_pd(d_neg, u3i, e3i),
+        ),
+        (_mm512_sub_pd(e0r, o0r), _mm512_sub_pd(e0i, o0i)),
+        (
+            _mm512_fmadd_pd(d_neg, u1r, e1r),
+            _mm512_fmadd_pd(d_neg, u1i, e1i),
+        ),
+        (_mm512_sub_pd(e2r, o2i), _mm512_add_pd(e2i, o2r)),
+        (
+            _mm512_fmadd_pd(d_neg, u3r, e3r),
+            _mm512_fmadd_pd(d_pos, u3i, e3i),
+        ),
+    ]
 }
 
-/// Fixed-immediate AVX-512 deinterleave of 8 `(re, im)` pairs (`vshuff64x2` + `vunpcklpd/hpd`).
+/// Index offset helper avoiding `0 * step` and `1 * step` in macro expansions.
+macro_rules! r8_off {
+    ($base:expr, 0, $step:expr) => {
+        $base
+    };
+    ($base:expr, 1, $step:expr) => {
+        $base + $step
+    };
+    ($base:expr, $k:tt, $step:expr) => {
+        $base + $k * $step
+    };
+}
+
+/// Branch load (+ optional just-in-time twiddle multiply) for zero-spill AVX-512 Radix-8.
+macro_rules! r8_br_avx512 {
+    (tw8($sr:expr, $si:expr, $off0:expr, $lm_v:expr, $tw:expr, $neg:expr), $p:tt, $tp:tt, $tc:literal, $ts:literal) => {
+        cmul_twiddle_avx512(
+            loadu_pd8(&$sr[r8_off!($off0, $p, $lm_v)]),
+            loadu_pd8(&$si[r8_off!($off0, $p, $lm_v)]),
+            loadu_pd8(&$tw[$tc]),
+            loadu_pd8(&$tw[$ts]),
+            $neg,
+        )
+    };
+    (tw_at($sr:expr, $si:expr, $off0:expr, $lm:expr, $cos:expr, $sin:expr, $jj:expr, $l:expr, $neg:expr), $p:tt, $tp:tt, $tc:literal, $ts:literal) => {
+        cmul_twiddle_avx512(
+            loadu_at_pd8($sr, r8_off!($off0, $p, $lm)),
+            loadu_at_pd8($si, r8_off!($off0, $p, $lm)),
+            loadu_at_pd8($cos, r8_off!($jj, $tp, $l)),
+            loadu_at_pd8($sin, r8_off!($jj, $tp, $l)),
+            $neg,
+        )
+    };
+    (untw($sr:expr, $si:expr, $off0:expr, $lm_ss:expr), $p:tt, $tp:tt, $tc:literal, $ts:literal) => {
+        (
+            loadu_at_pd8($sr, r8_off!($off0, $p, $lm_ss)),
+            loadu_at_pd8($si, r8_off!($off0, $p, $lm_ss)),
+        )
+    };
+    (bcast($sr:expr, $si:expr, $off0:expr, $lm_ss:expr, $tw_s:expr, $neg:expr), $p:tt, $tp:tt, $tc:literal, $ts:literal) => {
+        cmul_twiddle_avx512(
+            loadu_at_pd8($sr, r8_off!($off0, $p, $lm_ss)),
+            loadu_at_pd8($si, r8_off!($off0, $p, $lm_ss)),
+            _mm512_set1_pd($tw_s[$tc]),
+            _mm512_set1_pd($tw_s[$ts]),
+            $neg,
+        )
+    };
+}
+
+/// Deferred `z0` load for zero-spill AVX-512 Radix-8 epilogue.
+macro_rules! r8_z0_avx512 {
+    (tw8($sr:expr, $si:expr, $off0:expr, $lm_v:expr, $tw:expr, $neg:expr), re) => {
+        loadu_pd8(&$sr[$off0])
+    };
+    (tw8($sr:expr, $si:expr, $off0:expr, $lm_v:expr, $tw:expr, $neg:expr), im) => {
+        loadu_pd8(&$si[$off0])
+    };
+    ($kind:ident($sr:expr, $si:expr, $off0:expr $(, $rest:expr)*), re) => {
+        loadu_at_pd8($sr, $off0)
+    };
+    ($kind:ident($sr:expr, $si:expr, $off0:expr $(, $rest:expr)*), im) => {
+        loadu_at_pd8($si, $off0)
+    };
+}
+
+/// Output store helper for zero-spill AVX-512 Radix-8 epilogue.
+macro_rules! r8_st_avx512 {
+    (chunks($dr:expr, $di:expr, $jv:expr, $j:expr), re, $u:tt, $val:expr) => {
+        storeu_pd8(&mut $dr[r8_off!($j, $u, $jv)], $val)
+    };
+    (chunks($dr:expr, $di:expr, $jv:expr, $j:expr), im, $u:tt, $val:expr) => {
+        storeu_pd8(&mut $di[r8_off!($j, $u, $jv)], $val)
+    };
+    (strided($dr:expr, $di:expr, $base:expr, $step:expr), re, $u:tt, $val:expr) => {
+        storeu_at_pd8($dr, r8_off!($base, $u, $step), $val)
+    };
+    (strided($dr:expr, $di:expr, $base:expr, $step:expr), im, $u:tt, $val:expr) => {
+        storeu_at_pd8($di, r8_off!($base, $u, $step), $val)
+    };
+}
+
+/// Zero-spill Radix-8 odd-then-even butterfly expanded syntactically inline so peak live
+/// state stays `<= 17` ZMMs (`<= 22` Windows x64 volatile ZMMs, zero stack spills).
+macro_rules! radix8_exec_avx512 {
+    ($load_kind:ident ( $($la:expr),+ ), $store_kind:ident ( $($sa:expr),+ )) => {{
+        let (z1r, z1i) = r8_br_avx512!($load_kind($($la),+), 1, 0, 0, 1);
+        let (z5r, z5i) = r8_br_avx512!($load_kind($($la),+), 5, 4, 2, 3);
+        let b0r = _mm512_add_pd(z1r, z5r);
+        let b0i = _mm512_add_pd(z1i, z5i);
+        let b1r = _mm512_sub_pd(z1r, z5r);
+        let b1i = _mm512_sub_pd(z1i, z5i);
+
+        let (z3r, z3i) = r8_br_avx512!($load_kind($($la),+), 3, 2, 4, 5);
+        let (z7r, z7i) = r8_br_avx512!($load_kind($($la),+), 7, 6, 6, 7);
+        let b2r = _mm512_add_pd(z3r, z7r);
+        let b2i = _mm512_add_pd(z3i, z7i);
+        let b3r = _mm512_sub_pd(z3r, z7r);
+        let b3i = _mm512_sub_pd(z3i, z7i);
+
+        let o0r = _mm512_add_pd(b0r, b2r);
+        let o0i = _mm512_add_pd(b0i, b2i);
+        let o2r = _mm512_sub_pd(b0r, b2r);
+        let o2i = _mm512_sub_pd(b0i, b2i);
+        let o1r = _mm512_add_pd(b1r, b3i);
+        let o1i = _mm512_sub_pd(b1i, b3r);
+        let o3r = _mm512_sub_pd(b1r, b3i);
+        let o3i = _mm512_add_pd(b1i, b3r);
+        let u1r = _mm512_add_pd(o1r, o1i);
+        let u1i = _mm512_sub_pd(o1i, o1r);
+        let u3r = _mm512_sub_pd(o3i, o3r);
+        let u3i = _mm512_add_pd(o3r, o3i);
+
+        let (z2r, z2i) = r8_br_avx512!($load_kind($($la),+), 2, 1, 8, 9);
+        let (z6r, z6i) = r8_br_avx512!($load_kind($($la),+), 6, 5, 10, 11);
+        let a2r = _mm512_add_pd(z2r, z6r);
+        let a2i = _mm512_add_pd(z2i, z6i);
+        let a3r = _mm512_sub_pd(z2r, z6r);
+        let a3i = _mm512_sub_pd(z2i, z6i);
+        let (z4r, z4i) = r8_br_avx512!($load_kind($($la),+), 4, 3, 12, 13);
+
+        let z0r = r8_z0_avx512!($load_kind($($la),+), re);
+        let a0r = _mm512_add_pd(z0r, z4r);
+        let a1r = _mm512_sub_pd(z0r, z4r);
+        let e0r = _mm512_add_pd(a0r, a2r);
+        let e2r = _mm512_sub_pd(a0r, a2r);
+        r8_st_avx512!($store_kind($($sa),+), re, 0, _mm512_add_pd(e0r, o0r));
+        r8_st_avx512!($store_kind($($sa),+), re, 4, _mm512_sub_pd(e0r, o0r));
+        r8_st_avx512!($store_kind($($sa),+), re, 2, _mm512_add_pd(e2r, o2i));
+        r8_st_avx512!($store_kind($($sa),+), re, 6, _mm512_sub_pd(e2r, o2i));
+
+        let z0i = r8_z0_avx512!($load_kind($($la),+), im);
+        let a0i = _mm512_add_pd(z0i, z4i);
+        let a1i = _mm512_sub_pd(z0i, z4i);
+        let e0i = _mm512_add_pd(a0i, a2i);
+        let e2i = _mm512_sub_pd(a0i, a2i);
+        r8_st_avx512!($store_kind($($sa),+), im, 0, _mm512_add_pd(e0i, o0i));
+        r8_st_avx512!($store_kind($($sa),+), im, 4, _mm512_sub_pd(e0i, o0i));
+        r8_st_avx512!($store_kind($($sa),+), im, 2, _mm512_sub_pd(e2i, o2r));
+        r8_st_avx512!($store_kind($($sa),+), im, 6, _mm512_add_pd(e2i, o2r));
+
+        let d_pos = _mm512_set1_pd(FRAC_1_SQRT_2);
+        let d_neg = _mm512_set1_pd(-FRAC_1_SQRT_2);
+        let e1r = _mm512_add_pd(a1r, a3i);
+        let e1i = _mm512_sub_pd(a1i, a3r);
+        let e3r = _mm512_sub_pd(a1r, a3i);
+        let e3i = _mm512_add_pd(a1i, a3r);
+        r8_st_avx512!($store_kind($($sa),+), re, 1, _mm512_fmadd_pd(d_pos, u1r, e1r));
+        r8_st_avx512!($store_kind($($sa),+), im, 1, _mm512_fmadd_pd(d_pos, u1i, e1i));
+        r8_st_avx512!($store_kind($($sa),+), re, 5, _mm512_fmadd_pd(d_neg, u1r, e1r));
+        r8_st_avx512!($store_kind($($sa),+), im, 5, _mm512_fmadd_pd(d_neg, u1i, e1i));
+        r8_st_avx512!($store_kind($($sa),+), re, 3, _mm512_fmadd_pd(d_pos, u3r, e3r));
+        r8_st_avx512!($store_kind($($sa),+), im, 3, _mm512_fmadd_pd(d_neg, u3i, e3i));
+        r8_st_avx512!($store_kind($($sa),+), re, 7, _mm512_fmadd_pd(d_neg, u3r, e3r));
+        r8_st_avx512!($store_kind($($sa),+), im, 7, _mm512_fmadd_pd(d_pos, u3i, e3i));
+    }};
+}
+
+/// Pure-SSA fixed-immediate `8 x 8` `f64` transpose using only `vunpcklpd`, `vunpckhpd`,
+/// and `vshuff64x2`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn deinterleave8_f64(v0: __m512d, v1: __m512d) -> (__m512d, __m512d) {
-    let a = _mm512_shuffle_f64x2::<0x88>(v0, v1);
-    let b = _mm512_shuffle_f64x2::<0xDD>(v0, v1);
-    (_mm512_unpacklo_pd(a, b), _mm512_unpackhi_pd(a, b))
+pub(super) fn transpose8_f64(c: [__m512d; 8]) -> [__m512d; 8] {
+    let t0 = _mm512_unpacklo_pd(c[0], c[1]);
+    let t1 = _mm512_unpackhi_pd(c[0], c[1]);
+    let t2 = _mm512_unpacklo_pd(c[2], c[3]);
+    let t3 = _mm512_unpackhi_pd(c[2], c[3]);
+    let t4 = _mm512_unpacklo_pd(c[4], c[5]);
+    let t5 = _mm512_unpackhi_pd(c[4], c[5]);
+    let t6 = _mm512_unpacklo_pd(c[6], c[7]);
+    let t7 = _mm512_unpackhi_pd(c[6], c[7]);
+
+    let u0 = _mm512_shuffle_f64x2::<0x88>(t0, t2);
+    let u2 = _mm512_shuffle_f64x2::<0xDD>(t0, t2);
+    let u1 = _mm512_shuffle_f64x2::<0x88>(t1, t3);
+    let u3 = _mm512_shuffle_f64x2::<0xDD>(t1, t3);
+    let u4 = _mm512_shuffle_f64x2::<0x88>(t4, t6);
+    let u6 = _mm512_shuffle_f64x2::<0xDD>(t4, t6);
+    let u5 = _mm512_shuffle_f64x2::<0x88>(t5, t7);
+    let u7 = _mm512_shuffle_f64x2::<0xDD>(t5, t7);
+
+    [
+        _mm512_shuffle_f64x2::<0x88>(u0, u4),
+        _mm512_shuffle_f64x2::<0x88>(u1, u5),
+        _mm512_shuffle_f64x2::<0x88>(u2, u6),
+        _mm512_shuffle_f64x2::<0x88>(u3, u7),
+        _mm512_shuffle_f64x2::<0xDD>(u0, u4),
+        _mm512_shuffle_f64x2::<0xDD>(u1, u5),
+        _mm512_shuffle_f64x2::<0xDD>(u2, u6),
+        _mm512_shuffle_f64x2::<0xDD>(u3, u7),
+    ]
 }
 
-/// Fixed-immediate AVX-512 interleave of 8 `(re, im)` pairs (`vunpcklpd/hpd` + `vshuff64x2`).
-#[inline]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn interleave8_f64(re: __m512d, im: __m512d) -> (__m512d, __m512d) {
-    let u0 = _mm512_unpacklo_pd(re, im);
-    let u1 = _mm512_unpackhi_pd(re, im);
-    let m0 = _mm512_shuffle_f64x2::<0x44>(u0, u1);
-    let m1 = _mm512_shuffle_f64x2::<0xEE>(u0, u1);
-    (
-        _mm512_shuffle_f64x2::<0xD8>(m0, m0),
-        _mm512_shuffle_f64x2::<0xD8>(m1, m1),
-    )
-}
-
-/// Dispatch 1D Split-Complex Stockham stage (`l >= 8`) on AVX-512.
+/// Dispatch 1D Split-Complex Stockham stage (`l >= 8`, or `l == 1 && radix == 8 && m >= 8`) on AVX-512.
 pub(super) fn stockham_stage_1d_avx512(
     stage: &StageTwiddles,
     src_re: &[f64],
@@ -261,6 +513,82 @@ fn stockham_stage_1d_avx512_impl(
     let l = stage.l;
     let m = stage.m;
     let lm = l * m;
+
+    // Fast Stage-0 (`l == 1`) vectorized Radix-8 across 8 `q` indices with fixed-imm `8 x 8` transpose.
+    if l == 1 {
+        if stage.radix == 8 {
+            let q_vec = m / 8;
+            let sr: [&[[f64; 8]]; 8] =
+                core::array::from_fn(|p| src_re[p * m..(p + 1) * m].as_chunks::<8>().0);
+            let si: [&[[f64; 8]]; 8] =
+                core::array::from_fn(|p| src_im[p * m..(p + 1) * m].as_chunks::<8>().0);
+            let (dr, _) = dst_re[..8 * m].as_chunks_mut::<8>();
+            let (di, _) = dst_im[..8 * m].as_chunks_mut::<8>();
+
+            for blk in 0..q_vec {
+                let y = butterfly8_avx512(
+                    loadu_pd8(&sr[0][blk]),
+                    loadu_pd8(&si[0][blk]),
+                    loadu_pd8(&sr[1][blk]),
+                    loadu_pd8(&si[1][blk]),
+                    loadu_pd8(&sr[2][blk]),
+                    loadu_pd8(&si[2][blk]),
+                    loadu_pd8(&sr[3][blk]),
+                    loadu_pd8(&si[3][blk]),
+                    loadu_pd8(&sr[4][blk]),
+                    loadu_pd8(&si[4][blk]),
+                    loadu_pd8(&sr[5][blk]),
+                    loadu_pd8(&si[5][blk]),
+                    loadu_pd8(&sr[6][blk]),
+                    loadu_pd8(&si[6][blk]),
+                    loadu_pd8(&sr[7][blk]),
+                    loadu_pd8(&si[7][blk]),
+                );
+                let d = 8 * blk;
+                let tr = transpose8_f64([
+                    y[0].0, y[1].0, y[2].0, y[3].0, y[4].0, y[5].0, y[6].0, y[7].0,
+                ]);
+                for (k, &v) in tr.iter().enumerate() {
+                    storeu_pd8(&mut dr[d + k], v);
+                }
+                let ti = transpose8_f64([
+                    y[0].1, y[1].1, y[2].1, y[3].1, y[4].1, y[5].1, y[6].1, y[7].1,
+                ]);
+                for (k, &v) in ti.iter().enumerate() {
+                    storeu_pd8(&mut di[d + k], v);
+                }
+            }
+            for q in (q_vec * 8)..m {
+                let y = butterfly8_scalar(
+                    src_re[q],
+                    src_im[q],
+                    src_re[q + m],
+                    src_im[q + m],
+                    src_re[q + 2 * m],
+                    src_im[q + 2 * m],
+                    src_re[q + 3 * m],
+                    src_im[q + 3 * m],
+                    src_re[q + 4 * m],
+                    src_im[q + 4 * m],
+                    src_re[q + 5 * m],
+                    src_im[q + 5 * m],
+                    src_re[q + 6 * m],
+                    src_im[q + 6 * m],
+                    src_re[q + 7 * m],
+                    src_im[q + 7 * m],
+                );
+                let d = 8 * q;
+                for u in 0..8 {
+                    dst_re[d + u] = y[u].0;
+                    dst_im[d + u] = y[u].1;
+                }
+            }
+            return;
+        }
+        stockham_stage_1d_scalar(stage, src_re, src_im, dst_re, dst_im);
+        return;
+    }
+
     let j_vec = l / 8;
     let j_done = j_vec * 8;
     let neg_one = _mm512_set1_pd(-1.0);
@@ -530,6 +858,47 @@ fn stockham_stage_1d_avx512_impl(
                 }
             }
         }
+        8 => {
+            if !stage.tw8_v8.is_empty() {
+                let n_len = 8 * lm;
+                let (sr_all, _) = src_re[..n_len].as_chunks::<8>();
+                let (si_all, _) = src_im[..n_len].as_chunks::<8>();
+                let (dr_all, _) = dst_re[..n_len].as_chunks_mut::<8>();
+                let (di_all, _) = dst_im[..n_len].as_chunks_mut::<8>();
+                let lm_v = lm / 8;
+                let tw8 = &stage.tw8_v8;
+                for q in 0..m {
+                    let sb_v = j_vec * q;
+                    let db_v = 8 * sb_v;
+                    let dr_q = &mut dr_all[db_v..db_v + 8 * j_vec];
+                    let di_q = &mut di_all[db_v..db_v + 8 * j_vec];
+                    for j in 0..j_vec {
+                        let off0 = sb_v + j;
+                        let tw = &tw8[j];
+                        radix8_exec_avx512!(
+                            tw8(sr_all, si_all, off0, lm_v, tw, neg_one),
+                            chunks(dr_q, di_q, j_vec, j)
+                        );
+                    }
+                }
+            } else {
+                for q in 0..m {
+                    let sb = l * q;
+                    let db = 8 * l * q;
+                    for j in 0..j_vec {
+                        let jj = j * 8;
+                        let off0 = sb + jj;
+                        let d0 = db + jj;
+                        radix8_exec_avx512!(
+                            tw_at(
+                                src_re, src_im, off0, lm, &stage.cos, &stage.sin, jj, l, neg_one
+                            ),
+                            strided(dst_re, dst_im, d0, l)
+                        );
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
@@ -538,23 +907,39 @@ fn stockham_stage_1d_avx512_impl(
     }
 }
 
-/// Dispatch `width`-column batched Split-Complex Stockham stage on AVX-512.
-pub(super) fn stockham_stage_batched_avx512(
+/// Dispatch strided `width`-column batched Split-Complex Stockham stage on AVX-512.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Strided batched Stockham stage takes stage metadata, width, source/destination row strides, and split-complex planes."
+)]
+pub(super) fn stockham_stage_batched_strided_avx512(
     stage: &StageTwiddles,
     width: usize,
+    src_stride: usize,
+    dst_stride: usize,
     src_re: &[f64],
     src_im: &[f64],
     dst_re: &mut [f64],
     dst_im: &mut [f64],
 ) {
     // SAFETY: Caller verified `has_avx512()` before dispatching here.
-    unsafe { stockham_stage_batched_avx512_impl(stage, width, src_re, src_im, dst_re, dst_im) }
+    unsafe {
+        stockham_stage_batched_strided_avx512_impl(
+            stage, width, src_stride, dst_stride, src_re, src_im, dst_re, dst_im,
+        );
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn stockham_stage_batched_avx512_impl(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Strided batched Stockham stage takes stage metadata, width, source/destination row strides, and split-complex planes."
+)]
+fn stockham_stage_batched_strided_avx512_impl(
     stage: &StageTwiddles,
     width: usize,
+    src_stride: usize,
+    dst_stride: usize,
     src_re: &[f64],
     src_im: &[f64],
     dst_re: &mut [f64],
@@ -564,6 +949,8 @@ fn stockham_stage_batched_avx512_impl(
     let m = stage.m;
     let lm = l * m;
     let w = width;
+    let ss = src_stride;
+    let ds = dst_stride;
     let c_vec = w / 8;
     let c_done = c_vec * 8;
     let neg_one = _mm512_set1_pd(-1.0);
@@ -572,15 +959,15 @@ fn stockham_stage_batched_avx512_impl(
         2 => {
             for q in 0..m {
                 for j in 0..l {
-                    let i0 = (l * q + j) * w;
-                    let i1 = (l * q + lm + j) * w;
-                    let o0 = (2 * l * q + j) * w;
+                    let i0 = (l * q + j) * ss;
+                    let i1 = (l * q + lm + j) * ss;
+                    let o0 = (2 * l * q + j) * ds;
                     let (x0r, _) = src_re[i0..i0 + w].as_chunks::<8>();
                     let (x0i, _) = src_im[i0..i0 + w].as_chunks::<8>();
                     let (x1r, _) = src_re[i1..i1 + w].as_chunks::<8>();
                     let (x1i, _) = src_im[i1..i1 + w].as_chunks::<8>();
-                    let (dr0s, dr1s) = dst_re[o0..o0 + l * w + w].split_at_mut(l * w);
-                    let (di0s, di1s) = dst_im[o0..o0 + l * w + w].split_at_mut(l * w);
+                    let (dr0s, dr1s) = dst_re[o0..o0 + l * ds + w].split_at_mut(l * ds);
+                    let (di0s, di1s) = dst_im[o0..o0 + l * ds + w].split_at_mut(l * ds);
                     let (d0r, _) = dr0s[..w].as_chunks_mut::<8>();
                     let (d1r, _) = dr1s[..w].as_chunks_mut::<8>();
                     let (d0i, _) = di0s[..w].as_chunks_mut::<8>();
@@ -624,20 +1011,20 @@ fn stockham_stage_batched_avx512_impl(
             let lm2 = 2 * lm;
             for q in 0..m {
                 for j in 0..l {
-                    let i0 = (l * q + j) * w;
-                    let i1 = (l * q + lm + j) * w;
-                    let i2 = (l * q + lm2 + j) * w;
-                    let o0 = (3 * l * q + j) * w;
+                    let i0 = (l * q + j) * ss;
+                    let i1 = (l * q + lm + j) * ss;
+                    let i2 = (l * q + lm2 + j) * ss;
+                    let o0 = (3 * l * q + j) * ds;
                     let (x0r, _) = src_re[i0..i0 + w].as_chunks::<8>();
                     let (x0i, _) = src_im[i0..i0 + w].as_chunks::<8>();
                     let (x1r, _) = src_re[i1..i1 + w].as_chunks::<8>();
                     let (x1i, _) = src_im[i1..i1 + w].as_chunks::<8>();
                     let (x2r, _) = src_re[i2..i2 + w].as_chunks::<8>();
                     let (x2i, _) = src_im[i2..i2 + w].as_chunks::<8>();
-                    let (dr0s, rem) = dst_re[o0..o0 + 2 * l * w + w].split_at_mut(l * w);
-                    let (dr1s, dr2s) = rem.split_at_mut(l * w);
-                    let (di0s, rem) = dst_im[o0..o0 + 2 * l * w + w].split_at_mut(l * w);
-                    let (di1s, di2s) = rem.split_at_mut(l * w);
+                    let (dr0s, rem) = dst_re[o0..o0 + 2 * l * ds + w].split_at_mut(l * ds);
+                    let (dr1s, dr2s) = rem.split_at_mut(l * ds);
+                    let (di0s, rem) = dst_im[o0..o0 + 2 * l * ds + w].split_at_mut(l * ds);
+                    let (di1s, di2s) = rem.split_at_mut(l * ds);
                     let (d0r, _) = dr0s[..w].as_chunks_mut::<8>();
                     let (d1r, _) = dr1s[..w].as_chunks_mut::<8>();
                     let (d2r, _) = dr2s[..w].as_chunks_mut::<8>();
@@ -706,11 +1093,11 @@ fn stockham_stage_batched_avx512_impl(
             let lm3 = 3 * lm;
             for q in 0..m {
                 for j in 0..l {
-                    let i0 = (l * q + j) * w;
-                    let i1 = (l * q + lm + j) * w;
-                    let i2 = (l * q + lm2 + j) * w;
-                    let i3 = (l * q + lm3 + j) * w;
-                    let o0 = (4 * l * q + j) * w;
+                    let i0 = (l * q + j) * ss;
+                    let i1 = (l * q + lm + j) * ss;
+                    let i2 = (l * q + lm2 + j) * ss;
+                    let i3 = (l * q + lm3 + j) * ss;
+                    let o0 = (4 * l * q + j) * ds;
                     let (x0r, _) = src_re[i0..i0 + w].as_chunks::<8>();
                     let (x0i, _) = src_im[i0..i0 + w].as_chunks::<8>();
                     let (x1r, _) = src_re[i1..i1 + w].as_chunks::<8>();
@@ -719,12 +1106,12 @@ fn stockham_stage_batched_avx512_impl(
                     let (x2i, _) = src_im[i2..i2 + w].as_chunks::<8>();
                     let (x3r, _) = src_re[i3..i3 + w].as_chunks::<8>();
                     let (x3i, _) = src_im[i3..i3 + w].as_chunks::<8>();
-                    let (dr0s, rem) = dst_re[o0..o0 + 3 * l * w + w].split_at_mut(l * w);
-                    let (dr1s, rem) = rem.split_at_mut(l * w);
-                    let (dr2s, dr3s) = rem.split_at_mut(l * w);
-                    let (di0s, rem) = dst_im[o0..o0 + 3 * l * w + w].split_at_mut(l * w);
-                    let (di1s, rem) = rem.split_at_mut(l * w);
-                    let (di2s, di3s) = rem.split_at_mut(l * w);
+                    let (dr0s, rem) = dst_re[o0..o0 + 3 * l * ds + w].split_at_mut(l * ds);
+                    let (dr1s, rem) = rem.split_at_mut(l * ds);
+                    let (dr2s, dr3s) = rem.split_at_mut(l * ds);
+                    let (di0s, rem) = dst_im[o0..o0 + 3 * l * ds + w].split_at_mut(l * ds);
+                    let (di1s, rem) = rem.split_at_mut(l * ds);
+                    let (di2s, di3s) = rem.split_at_mut(l * ds);
                     let (d0r, _) = dr0s[..w].as_chunks_mut::<8>();
                     let (d1r, _) = dr1s[..w].as_chunks_mut::<8>();
                     let (d2r, _) = dr2s[..w].as_chunks_mut::<8>();
@@ -815,12 +1202,12 @@ fn stockham_stage_batched_avx512_impl(
             let lm4 = 4 * lm;
             for q in 0..m {
                 for j in 0..l {
-                    let i0 = (l * q + j) * w;
-                    let i1 = (l * q + lm + j) * w;
-                    let i2 = (l * q + lm2 + j) * w;
-                    let i3 = (l * q + lm3 + j) * w;
-                    let i4 = (l * q + lm4 + j) * w;
-                    let o0 = (5 * l * q + j) * w;
+                    let i0 = (l * q + j) * ss;
+                    let i1 = (l * q + lm + j) * ss;
+                    let i2 = (l * q + lm2 + j) * ss;
+                    let i3 = (l * q + lm3 + j) * ss;
+                    let i4 = (l * q + lm4 + j) * ss;
+                    let o0 = (5 * l * q + j) * ds;
                     let (x0r, _) = src_re[i0..i0 + w].as_chunks::<8>();
                     let (x0i, _) = src_im[i0..i0 + w].as_chunks::<8>();
                     let (x1r, _) = src_re[i1..i1 + w].as_chunks::<8>();
@@ -831,14 +1218,14 @@ fn stockham_stage_batched_avx512_impl(
                     let (x3i, _) = src_im[i3..i3 + w].as_chunks::<8>();
                     let (x4r, _) = src_re[i4..i4 + w].as_chunks::<8>();
                     let (x4i, _) = src_im[i4..i4 + w].as_chunks::<8>();
-                    let (dr0s, rem) = dst_re[o0..o0 + 4 * l * w + w].split_at_mut(l * w);
-                    let (dr1s, rem) = rem.split_at_mut(l * w);
-                    let (dr2s, rem) = rem.split_at_mut(l * w);
-                    let (dr3s, dr4s) = rem.split_at_mut(l * w);
-                    let (di0s, rem) = dst_im[o0..o0 + 4 * l * w + w].split_at_mut(l * w);
-                    let (di1s, rem) = rem.split_at_mut(l * w);
-                    let (di2s, rem) = rem.split_at_mut(l * w);
-                    let (di3s, di4s) = rem.split_at_mut(l * w);
+                    let (dr0s, rem) = dst_re[o0..o0 + 4 * l * ds + w].split_at_mut(l * ds);
+                    let (dr1s, rem) = rem.split_at_mut(l * ds);
+                    let (dr2s, rem) = rem.split_at_mut(l * ds);
+                    let (dr3s, dr4s) = rem.split_at_mut(l * ds);
+                    let (di0s, rem) = dst_im[o0..o0 + 4 * l * ds + w].split_at_mut(l * ds);
+                    let (di1s, rem) = rem.split_at_mut(l * ds);
+                    let (di2s, rem) = rem.split_at_mut(l * ds);
+                    let (di3s, di4s) = rem.split_at_mut(l * ds);
                     let (d0r, _) = dr0s[..w].as_chunks_mut::<8>();
                     let (d1r, _) = dr1s[..w].as_chunks_mut::<8>();
                     let (d2r, _) = dr2s[..w].as_chunks_mut::<8>();
@@ -944,213 +1331,63 @@ fn stockham_stage_batched_avx512_impl(
                 }
             }
         }
+        8 if c_vec > 0 => {
+            let lm_ss = lm * ss;
+            if l == 1 {
+                for q in 0..m {
+                    let i0 = q * ss;
+                    let o0 = 8 * q * ds;
+                    for c in 0..c_vec {
+                        let cc = c * 8;
+                        let off0 = i0 + cc;
+                        let d0 = o0 + cc;
+                        radix8_exec_avx512!(
+                            untw(src_re, src_im, off0, lm_ss),
+                            strided(dst_re, dst_im, d0, ds)
+                        );
+                    }
+                }
+            } else {
+                let l_ds = l * ds;
+                for j in 0..l {
+                    let tw_s = [
+                        stage.cos[j],
+                        stage.sin[j],
+                        stage.cos[4 * l + j],
+                        stage.sin[4 * l + j],
+                        stage.cos[2 * l + j],
+                        stage.sin[2 * l + j],
+                        stage.cos[6 * l + j],
+                        stage.sin[6 * l + j],
+                        stage.cos[l + j],
+                        stage.sin[l + j],
+                        stage.cos[5 * l + j],
+                        stage.sin[5 * l + j],
+                        stage.cos[3 * l + j],
+                        stage.sin[3 * l + j],
+                    ];
+                    for q in 0..m {
+                        let i0 = (l * q + j) * ss;
+                        let o0 = (8 * l * q + j) * ds;
+                        for c in 0..c_vec {
+                            let cc = c * 8;
+                            let off0 = i0 + cc;
+                            let d0 = o0 + cc;
+                            radix8_exec_avx512!(
+                                bcast(src_re, src_im, off0, lm_ss, tw_s, neg_one),
+                                strided(dst_re, dst_im, d0, l_ds)
+                            );
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
     if c_done < w {
-        stockham_stage_batched_range_scalar(stage, w, c_done, w, src_re, src_im, dst_re, dst_im);
-    }
-}
-
-/// Paired `8 x 8` AVX-512 split-complex tile transpose with exact scalar tail.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Paired split-complex strided tile transpose takes real and imaginary planes with strides and dimensions."
-)]
-pub(super) fn transpose_split_avx512(
-    src_re: &[f64],
-    src_im: &[f64],
-    src_stride: usize,
-    dst_re: &mut [f64],
-    dst_im: &mut [f64],
-    dst_stride: usize,
-    nrows: usize,
-    ncols: usize,
-) {
-    // SAFETY: Caller verified `has_avx512()` before dispatching here.
-    unsafe {
-        transpose_split_avx512_impl(
-            src_re, src_im, src_stride, dst_re, dst_im, dst_stride, nrows, ncols,
+        stockham_stage_batched_range_scalar(
+            stage, ss, ds, c_done, w, src_re, src_im, dst_re, dst_im,
         );
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Paired split-complex strided tile transpose takes real and imaginary planes with strides and dimensions."
-)]
-fn transpose_split_avx512_impl(
-    src_re: &[f64],
-    src_im: &[f64],
-    src_stride: usize,
-    dst_re: &mut [f64],
-    dst_im: &mut [f64],
-    dst_stride: usize,
-    nrows: usize,
-    ncols: usize,
-) {
-    let r_end = (nrows / 8) * 8;
-    let c_end = (ncols / 8) * 8;
-
-    let mut r = 0_usize;
-    while r < r_end {
-        let mut c = 0_usize;
-        while c < c_end {
-            let mut vr = [_mm512_setzero_pd(); 8];
-            let mut vi = [_mm512_setzero_pd(); 8];
-            for k in 0..8 {
-                let off = (r + k) * src_stride + c;
-                let (br, _) = src_re[off..off + 8].as_chunks::<8>();
-                let (bi, _) = src_im[off..off + 8].as_chunks::<8>();
-                vr[k] = loadu_pd8(&br[0]);
-                vi[k] = loadu_pd8(&bi[0]);
-            }
-            let tr = transpose8_f64(vr);
-            let ti = transpose8_f64(vi);
-            for k in 0..8 {
-                let off = (c + k) * dst_stride + r;
-                let (dr, _) = dst_re[off..off + 8].as_chunks_mut::<8>();
-                let (di, _) = dst_im[off..off + 8].as_chunks_mut::<8>();
-                storeu_pd8(&mut dr[0], tr[k]);
-                storeu_pd8(&mut di[0], ti[k]);
-            }
-            c += 8;
-        }
-        for col in c_end..ncols {
-            for k in 0..8 {
-                let s_idx = (r + k) * src_stride + col;
-                let d_idx = col * dst_stride + (r + k);
-                dst_re[d_idx] = src_re[s_idx];
-                dst_im[d_idx] = src_im[s_idx];
-            }
-        }
-        r += 8;
-    }
-    for row in r_end..nrows {
-        for col in 0..ncols {
-            let s_idx = row * src_stride + col;
-            let d_idx = col * dst_stride + row;
-            dst_re[d_idx] = src_re[s_idx];
-            dst_im[d_idx] = src_im[s_idx];
-        }
-    }
-}
-
-/// AVX-512 pointwise complex multiply `(a_re + i a_im) * (b_re + i b_im)`.
-pub(super) fn pointwise_mul_split_avx512(
-    a_re: &[f64],
-    a_im: &[f64],
-    b_re: &[f64],
-    b_im: &[f64],
-    out_re: &mut [f64],
-    out_im: &mut [f64],
-) {
-    // SAFETY: Caller verified `has_avx512()` before dispatching here.
-    unsafe { pointwise_mul_split_avx512_impl(a_re, a_im, b_re, b_im, out_re, out_im) }
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn pointwise_mul_split_avx512_impl(
-    a_re: &[f64],
-    a_im: &[f64],
-    b_re: &[f64],
-    b_im: &[f64],
-    out_re: &mut [f64],
-    out_im: &mut [f64],
-) {
-    let neg_one = _mm512_set1_pd(-1.0);
-    let (ar_c, ar_t) = a_re.as_chunks::<8>();
-    let (ai_c, ai_t) = a_im.as_chunks::<8>();
-    let (br_c, br_t) = b_re.as_chunks::<8>();
-    let (bi_c, bi_t) = b_im.as_chunks::<8>();
-    let (or_c, or_t) = out_re.as_chunks_mut::<8>();
-    let (oi_c, oi_t) = out_im.as_chunks_mut::<8>();
-    for i in 0..or_c.len() {
-        let ar = loadu_pd8(&ar_c[i]);
-        let ai = loadu_pd8(&ai_c[i]);
-        let br = loadu_pd8(&br_c[i]);
-        let bi = loadu_pd8(&bi_c[i]);
-        let rr = _mm512_fmadd_pd(ar, br, _mm512_mul_pd(_mm512_mul_pd(neg_one, ai), bi));
-        let ri = _mm512_fmadd_pd(ar, bi, _mm512_mul_pd(ai, br));
-        storeu_pd8(&mut or_c[i], rr);
-        storeu_pd8(&mut oi_c[i], ri);
-    }
-    for i in 0..or_t.len() {
-        let (ar, ai, br, bi) = (ar_t[i], ai_t[i], br_t[i], bi_t[i]);
-        or_t[i] = ar.mul_add(br, -ai * bi);
-        oi_t[i] = ar.mul_add(bi, ai * br);
-    }
-}
-
-/// AVX-512 in-place slice scaling `buf[i] *= alpha`.
-pub(super) fn scale_in_place_avx512(buf: &mut [f64], alpha: f64) {
-    // SAFETY: Caller verified `has_avx512()` before dispatching here.
-    unsafe { scale_in_place_avx512_impl(buf, alpha) }
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn scale_in_place_avx512_impl(buf: &mut [f64], alpha: f64) {
-    let va = _mm512_set1_pd(alpha);
-    let (chunks, tail) = buf.as_chunks_mut::<8>();
-    for blk in chunks {
-        storeu_pd8(blk, _mm512_mul_pd(loadu_pd8(blk), va));
-    }
-    for v in tail {
-        *v *= alpha;
-    }
-}
-
-/// AVX-512 pair deinterleave `src[2*m] -> out_re[m]`, `src[2*m+1] -> out_im[m]`.
-pub(super) fn deinterleave_pairs_avx512(src: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
-    // SAFETY: Caller verified `has_avx512()` before dispatching here.
-    unsafe { deinterleave_pairs_avx512_impl(src, out_re, out_im) }
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn deinterleave_pairs_avx512_impl(src: &[f64], out_re: &mut [f64], out_im: &mut [f64]) {
-    let (sr_c, sr_t) = src.as_chunks::<16>();
-    let (or_c, or_t) = out_re.as_chunks_mut::<8>();
-    let (oi_c, oi_t) = out_im.as_chunks_mut::<8>();
-    for i in 0..or_c.len() {
-        let (p, _) = sr_c[i].as_chunks::<8>();
-        let (re, im) = deinterleave8_f64(loadu_pd8(&p[0]), loadu_pd8(&p[1]));
-        storeu_pd8(&mut or_c[i], re);
-        storeu_pd8(&mut oi_c[i], im);
-    }
-    for m in 0..or_t.len() {
-        or_t[m] = sr_t[2 * m];
-        oi_t[m] = sr_t[2 * m + 1];
-    }
-}
-
-/// AVX-512 scaled pair interleave `dst[2*m] = beta * in_re[m]`, `dst[2*m+1] = beta * in_im[m]`.
-pub(super) fn interleave_pairs_scaled_avx512(
-    in_re: &[f64],
-    in_im: &[f64],
-    beta: f64,
-    dst: &mut [f64],
-) {
-    // SAFETY: Caller verified `has_avx512()` before dispatching here.
-    unsafe { interleave_pairs_scaled_avx512_impl(in_re, in_im, beta, dst) }
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn interleave_pairs_scaled_avx512_impl(in_re: &[f64], in_im: &[f64], beta: f64, dst: &mut [f64]) {
-    let vb = _mm512_set1_pd(beta);
-    let (ir_c, ir_t) = in_re.as_chunks::<8>();
-    let (ii_c, ii_t) = in_im.as_chunks::<8>();
-    let (d_c, d_t) = dst.as_chunks_mut::<16>();
-    for i in 0..ir_c.len() {
-        let re = _mm512_mul_pd(loadu_pd8(&ir_c[i]), vb);
-        let im = _mm512_mul_pd(loadu_pd8(&ii_c[i]), vb);
-        let (v0, v1) = interleave8_f64(re, im);
-        let (p, _) = d_c[i].as_chunks_mut::<8>();
-        storeu_pd8(&mut p[0], v0);
-        storeu_pd8(&mut p[1], v1);
-    }
-    for m in 0..ir_t.len() {
-        d_t[2 * m] = beta * ir_t[m];
-        d_t[2 * m + 1] = beta * ii_t[m];
     }
 }

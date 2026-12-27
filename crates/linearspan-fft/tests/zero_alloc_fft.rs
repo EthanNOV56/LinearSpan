@@ -147,9 +147,10 @@ fn run_zero_alloc_suite() -> Result<SuiteReport> {
     let mut dct_out = vec![0.0_f64; 64];
     let mut dct_odd_out = vec![0.0_f64; 45];
 
-    // 4. Batched matrices (`ColMajor` and `RowMajor`).
+    // 4. Batched matrices (`ColMajor` and `RowMajor`; `ncols = 9` under Miri exercises
+    //    8-col ZMM + 4-col YMM + 1D tail under strict provenance).
     let batch_n = if cfg!(miri) { 16 } else { 64 };
-    let batch_cols = if cfg!(miri) { 5 } else { 13 };
+    let batch_cols = if cfg!(miri) { 9 } else { 13 };
     let batch_plan = FftPlan::new(batch_n)?;
     let batch_rplan = RfftPlan::new(batch_n)?;
     let batch_dplan = DctPlan::new(batch_n)?;
@@ -160,6 +161,8 @@ fn run_zero_alloc_suite() -> Result<SuiteReport> {
     let bm_im = Mat::from_fn(batch_n, batch_cols, |r, c| {
         ((r * 5 + c * 11) % 19) as f64 * 0.1 - 0.8
     });
+    let mut bm_cm_re = Mat::<f64>::zeros(batch_n, batch_cols);
+    let mut bm_cm_im = Mat::<f64>::zeros(batch_n, batch_cols);
     let mut bm_out_re = Mat::<f64>::zeros_row_major(batch_n, batch_cols);
     let mut bm_out_im = Mat::<f64>::zeros_row_major(batch_n, batch_cols);
     let mut bm_r_re = Mat::<f64>::zeros(batch_rplan.complex_len(), batch_cols);
@@ -280,6 +283,24 @@ fn run_zero_alloc_suite() -> Result<SuiteReport> {
             FftNorm::Backward,
             bm_re.as_ref(),
             bm_im.as_ref(),
+            bm_cm_re.as_mut(),
+            bm_cm_im.as_mut(),
+            Par::Seq,
+            ws,
+        )?;
+        batch_plan.exec_batch_split_in_place(
+            FftDirection::Backward,
+            FftNorm::Backward,
+            bm_cm_re.as_mut(),
+            bm_cm_im.as_mut(),
+            Par::Seq,
+            ws,
+        )?;
+        batch_plan.exec_batch_split_into(
+            FftDirection::Forward,
+            FftNorm::Backward,
+            bm_re.as_ref(),
+            bm_im.as_ref(),
             bm_out_re.as_mut(),
             bm_out_im.as_mut(),
             Par::Seq,
@@ -339,6 +360,7 @@ fn run_zero_alloc_suite() -> Result<SuiteReport> {
             + r_odds_back[0]
             + r_oddp_back[0]
             + dct_buf[0]
+            + bm_cm_re[(0, 0)]
             + bm_out_re[(0, 0)]
             + bm_r_back[(0, 0)])
     };
