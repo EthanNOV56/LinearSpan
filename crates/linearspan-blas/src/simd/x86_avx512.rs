@@ -1541,12 +1541,12 @@ mod tests {
     use linearspan_core::{Mat, MatRef, Par, Workspace};
 
     use super::{
-        KC, MR_512, NR_512, avx512_scratch_elems, cache_blocking_avx512,
+        KC, L1D_PHASE_PAD_F64, MR_512, NR_512, avx512_scratch_elems, cache_blocking_avx512,
         commit_half_subrange_avx512, cpuid_has_heavy_avx512_license, gemm_avx512,
-        gemmt_avx512_with_frame, gram_xtwx_avx512, has_avx512, loadu_pd8, storeu_pd8,
-        syr2k_lower_avx512, syrk_avx512, transpose8x8_from, trsm_panel_avx512,
-        try_gemm_fused_checked_avx512, try_gemmt_fused_checked_avx512, use_avx512_blas3,
-        use_avx512_blas3_for,
+        gemmt_avx512_with_frame, gram_xtwx_avx512, has_avx512, loadu_pd8, packed_panel_elems,
+        seq_scratch_elems_512, storeu_pd8, syr2k_lower_avx512, syrk_avx512, transpose8x8_from,
+        trsm_panel_avx512, try_gemm_fused_checked_avx512, try_gemmt_fused_checked_avx512,
+        use_avx512_blas3, use_avx512_blas3_for,
     };
     use crate::blas3::{
         gemm_scalar_into, gram_xtwx_scalar_into, syr2k_lower_scalar_into, syrk_lower_scalar_into,
@@ -1632,7 +1632,7 @@ mod tests {
         assert!(use_avx512_blas3_for(64, 64, 64, true, false));
         assert!(use_avx512_blas3_for(65, 65, 65, true, false));
 
-        // Monotonicity, symmetry, and `% 8 == 0` alignment of `avx512_scratch_elems`.
+        // Monotonicity and `% 8 == 0` alignment of `avx512_scratch_elems`.
         let dims: &[usize] = if cfg!(miri) {
             &[1, 16, 17, 24, 33]
         } else {
@@ -1649,13 +1649,6 @@ mod tests {
                             let s = avx512_scratch_elems(m_eff, n_eff, k, par, sym);
                             assert_eq!(s % 8, 0, "scratch alignment ({m_eff},{n_eff},{k})");
                             assert!(s >= prev_k, "k-monotonicity ({m_eff},{n_eff},{k})");
-                            if !sym {
-                                assert_eq!(
-                                    s,
-                                    avx512_scratch_elems(n_eff, m_eff, k, par, false),
-                                    "layout symmetry ({m_eff},{n_eff},{k})"
-                                );
-                            }
                             if m_eff > 1 {
                                 assert!(
                                     s >= avx512_scratch_elems(m_eff - 1, n_eff, k, par, sym),
@@ -1682,6 +1675,65 @@ mod tests {
                     let s2 = avx512_scratch_elems(n, n, k, Par::Threads(2), sym);
                     let s4 = avx512_scratch_elems(n, n, k, Par::Threads(4), sym);
                     assert!(s4 >= s2, "worker monotonicity ({n},{k})");
+                }
+            }
+        }
+
+        // Tall-skinny sequential queries (e.g. sparse supernodal panels `m >> n`) must match
+        // primary `pa(m.min(mc_cap)) + pad + pb(n.min(nc_cap))` and never inflate `pb` to `m`.
+        let tall_k = 240_usize.min(KC);
+        let expected_tall = (packed_panel_elems::<MR_512>(256, tall_k).next_multiple_of(8)
+            + L1D_PHASE_PAD_F64
+            + packed_panel_elems::<NR_512>(240, tall_k).next_multiple_of(8))
+        .next_multiple_of(8);
+        let got_tall = seq_scratch_elems_512(256, 1536, 1200, 240, 240);
+        assert_eq!(got_tall, expected_tall);
+        assert!(got_tall < packed_panel_elems::<NR_512>(1200, tall_k).next_multiple_of(8));
+
+        // Behavioral proof: fixed `WorkspaceFrame` sized strictly to `avx512_scratch_elems`
+        // succeeds with 0-ULP parity on both col-major and row-major rectangular GEMMs.
+        if has_avx512() {
+            let rect_dims: &[(usize, usize, usize)] = if cfg!(miri) {
+                &[(19, 9, 17), (9, 19, 17), (33, 17, 17), (17, 33, 17)]
+            } else {
+                &[(129, 33, 65), (33, 129, 65)]
+            };
+            let mut ref_ws = Workspace::new();
+            for &(m, n, k) in rect_dims {
+                let bytes =
+                    Workspace::bytes_for::<f64>(avx512_scratch_elems(m, n, k, Par::Seq, false))
+                        .unwrap();
+                for c_rm in [false, true] {
+                    let a = make_mat(m, k, c_rm, 11);
+                    let b = make_mat(k, n, !c_rm, 13);
+                    let mut c_got = make_mat(m, n, c_rm, 17);
+                    let mut c_ref = c_got.clone();
+                    let mut exact_ws = Workspace::with_capacity_bytes(bytes).unwrap();
+                    gemm_avx512(
+                        0.25,
+                        c_got.as_mut(),
+                        -0.75,
+                        a.as_ref(),
+                        b.as_ref(),
+                        Par::Seq,
+                        &mut exact_ws.scope(),
+                    )
+                    .unwrap();
+                    gemm_scalar_into(
+                        0.25,
+                        c_ref.as_mut(),
+                        -0.75,
+                        a.as_ref(),
+                        b.as_ref(),
+                        Par::Seq,
+                        &mut ref_ws,
+                    )
+                    .unwrap();
+                    assert_bitwise_eq(
+                        c_got.as_ref(),
+                        c_ref.as_ref(),
+                        &format!("tight-scratch rect gemm ({m},{n},{k}) c_rm={c_rm}"),
+                    );
                 }
             }
         }

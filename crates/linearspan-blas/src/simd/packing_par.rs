@@ -807,7 +807,7 @@ pub(super) fn tri_rect_bounds_16x8<const MODE: u8>(
     if r0 < r1 { (r0, r1) } else { (ir0, ir0) }
 }
 
-/// Layout-symmetric sequential `f64` scratch size for `16 x 8` AVX-512 BLIS with `L1D_PHASE_PAD_F64`.
+/// Monotone sequential `f64` scratch size for `16 x 8` AVX-512 BLIS with `L1D_PHASE_PAD_F64`.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[must_use]
@@ -822,15 +822,20 @@ pub(super) fn seq_scratch_elems_512(
         return 0;
     }
     let max_kc = k.min(KC);
-    let one = |rows: usize, cols: usize| {
-        let pa = packed_panel_elems::<16>(rows.min(mc_cap), max_kc).next_multiple_of(8);
-        let pb = packed_panel_elems::<8>(cols.min(nc_cap), max_kc).next_multiple_of(8);
+    let primary = {
+        let pa = packed_panel_elems::<16>(m.min(mc_cap), max_kc).next_multiple_of(8);
+        let pb = packed_panel_elems::<8>(n.min(nc_cap), max_kc).next_multiple_of(8);
         (pa + L1D_PHASE_PAD_F64 + pb).next_multiple_of(8)
     };
-    one(m, n).max(one(n, m))
+    let transposed_min = {
+        let pa = packed_panel_elems::<16>(n.min(mc_cap), max_kc).next_multiple_of(8);
+        let pb = packed_panel_elems::<8>(m.min(8), max_kc).next_multiple_of(8);
+        (pa + L1D_PHASE_PAD_F64 + pb).next_multiple_of(8)
+    };
+    primary.max(transposed_min)
 }
 
-/// Exact monotone, layout-symmetric `f64` scratch upper bound for `16 x 8` AVX-512 BLIS.
+/// Exact monotone `f64` scratch upper bound for `16 x 8` AVX-512 BLIS.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[must_use]
@@ -989,7 +994,7 @@ pub(super) fn par_shared_row_layout_512(
     )
 }
 
-/// Monotone, layout-symmetric `f64` scratch upper bound covering sequential and shared-panel
+/// Monotone `f64` scratch upper bound covering sequential and shared-panel
 /// parallel `16 x 8` AVX-512 BLIS across all `(m, n, k, workers)`.
 #[cfg(all(feature = "rayon", target_arch = "x86_64"))]
 #[inline]
