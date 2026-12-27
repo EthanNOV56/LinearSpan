@@ -9,6 +9,7 @@ use super::tile::{
     apply_fused_l2_panels, strip_panel,
 };
 use super::{CHOL_NB, cholesky_unblocked_in_place};
+use crate::dag_sync::{DagBackoff, DagSignal, ThroughputTracker, dag_effective_workers};
 use linearspan_blas::{
     blas1::with_fma,
     blas3::{syrk_lower_into_with_frame, syrk_lower_workspace_bytes},
@@ -25,40 +26,70 @@ fn column_error() -> Error {
     }
 }
 
-const MAX_WORKERS: usize = 32;
 const MAX_LOOKAHEAD: usize = 8;
 const MAX_FUSE_STEPS: usize = 4;
 const COOP_CHUNK_STRIPS: usize = CHOL_NB / ROWS;
 const MAX_DAG_SLABS: usize = 112;
-const MIN_CHOL_FMAS_PER_WORKER: u128 = if cfg!(miri) { 1 } else { 2_200_000 };
+const MIN_CHOL_FMAS_PER_WORKER: u128 = if cfg!(miri) { 1 } else { 4_000_000 };
+const MIN_COOP_FMAS_PER_WORKER: usize = if cfg!(miri) { 1 } else { 192_000 };
 
 /// Bound $|L_{ip}| \le 2^{480}$ guaranteeing $48 \cdot (2^{480})^2 < 2^{966} < 2^{970} = \operatorname{ulp}(\text{f64::MAX})/2$,
 /// so subtracting any rank-`CHOL_NB` dot product from any finite `f64` entry is provably finite.
 const SAFE_PACK_BOUND: f64 = crate::pow2_f64(480);
 
 #[inline]
+const fn chol_dag_fmas(n: usize, nb: usize) -> u128 {
+    let trail = 3 * nb;
+    let t = if n < trail { n } else { trail } as u128;
+    let nu = n as u128;
+    nu.saturating_mul(nu)
+        .saturating_mul(nu)
+        .saturating_sub(t.saturating_mul(t).saturating_mul(t))
+        / 6
+}
+
+#[inline]
+const fn chol_crit_fmas(n: usize, nb: usize) -> u128 {
+    let trail = 3 * nb;
+    let t = if n < trail { n } else { trail } as u128;
+    let nu = n as u128;
+    3_u128
+        .saturating_mul(nb as u128)
+        .saturating_mul(nu.saturating_mul(nu).saturating_sub(t.saturating_mul(t)))
+        / 4
+}
+
+const fn chol_parallel_min(nb: usize) -> usize {
+    let mut k = 4_usize;
+    while k < 64 {
+        let n = k * nb;
+        if chol_dag_fmas(n, nb) >= 2 * chol_crit_fmas(n, nb) {
+            return n;
+        }
+        k += 1;
+    }
+    9 * nb
+}
+
+#[inline]
 pub(super) fn dag_workers(n: usize, col_major: bool, par: Par) -> usize {
     if !col_major || n < PARALLEL_MIN {
         return 1;
     }
-    let budget = par.partition_budget().min(MAX_WORKERS);
-    if budget <= 1 {
-        return 1;
-    }
-    let total_fmas = (n as u128)
-        .saturating_mul(n as u128)
-        .saturating_mul(n as u128)
-        / 6;
-    let by_fmas =
-        ((total_fmas / MIN_CHOL_FMAS_PER_WORKER).min(MAX_WORKERS as u128) as usize).max(2);
-    let by_slabs = ((n - MIN_TRAIL) / STRIP).max(2);
-    budget.min(by_slabs).min(by_fmas).max(1)
+    let max_slabs = ((n - MIN_TRAIL) / STRIP).max(2);
+    dag_effective_workers(
+        par,
+        chol_dag_fmas(n, CHOL_NB),
+        chol_crit_fmas(n, CHOL_NB),
+        MIN_CHOL_FMAS_PER_WORKER,
+        max_slabs,
+    )
 }
 
 #[inline]
 fn lookahead_slots(n: usize, workers: usize) -> usize {
     let steps = (n.saturating_sub(MIN_TRAIL)) / CHOL_NB;
-    let coop_span = 4 * workers.saturating_sub(1).max(1) * CHOL_NB;
+    let coop_span = workers * CHOL_NB;
     let desired = if n <= coop_span {
         3
     } else {
@@ -314,7 +345,7 @@ const ROW_TILE_STRIPS: usize = 32;
 const L2_FUSE_ROW_CUTOFF: usize = 1024;
 const STRIP: usize = 24;
 const MIN_TRAIL: usize = 3 * CHOL_NB;
-pub(super) const PARALLEL_MIN: usize = 8 * CHOL_NB;
+pub(super) const PARALLEL_MIN: usize = chol_parallel_min(CHOL_NB);
 const _: () = assert!(
     CHOL_NB.is_multiple_of(2 * ROWS)
         && STRIP.is_multiple_of(COLS)
@@ -809,9 +840,14 @@ pub(super) fn factor_prefix(
                 }
 
                 let active_workers = workers.min(num_slabs - 1).max(1);
+                let can_coop = |rem_rows: usize| {
+                    rem_rows.saturating_mul(CHOL_NB * CHOL_NB / 2)
+                        >= active_workers.saturating_mul(MIN_COOP_FMAS_PER_WORKER)
+                };
 
                 // Set up `panel0` either for parallel cooperative `TRSM + pack` inside
-                // `execute_chunks` (common path!) or synchronous fallback on disputed pivots.
+                // `execute_chunks` (when per-worker TRSM work clears amortization) or synchronous
+                // factor+pack so all workers claim trailing slabs immediately at iteration 0.
                 let coop_queue: Mutex<Option<CoopQueue<'_>>> = Mutex::new(None);
                 let coop_active_step = AtomicUsize::new(usize::MAX);
                 let coop_pending = AtomicUsize::new(0);
@@ -826,7 +862,9 @@ pub(super) fn factor_prefix(
                         win_k,
                     )?;
                     (1_usize, b)
-                } else if start_rows_at(&mut panel0, 0, None, &mut top0)? {
+                } else if can_coop(sub_n - CHOL_NB)
+                    && start_rows_at(&mut panel0, 0, None, &mut top0)?
+                {
                     let rem0 = sub_n - CHOL_NB;
                     let unit0 = coop_chunk_unit(rem0, active_workers);
                     let chunks0 = rem0.div_ceil(unit0);
@@ -869,13 +907,18 @@ pub(super) fn factor_prefix(
                 let min_fail_step = AtomicUsize::new(usize::MAX);
                 let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
                 let crit_busy = AtomicBool::new(initial_ready == 0);
-                let coop_row_threshold = 4 * active_workers.saturating_sub(1).max(1) * CHOL_NB;
+                let coop_row_threshold = active_workers * CHOL_NB;
+                let signal = DagSignal::new();
+                let tracker = ThroughputTracker::new();
 
                 execute_chunks(par, active_workers, 1, |_, _| {
                     let total_strips = sub_n.div_ceil(ROWS);
-                    let mut idle_spins = 0_u32;
+                    let mut backoff = DagBackoff::new();
+                    let mut my_units = 0_usize;
 
                     loop {
+                        let seen_epoch = signal.epoch();
+
                         // Priority 0: help drain active cooperative critical-path panel chunks!
                         if coop_active_step.load(Ordering::Acquire) != usize::MAX {
                             let popped = {
@@ -895,7 +938,7 @@ pub(super) fn factor_prefix(
                                 mut chunk_cols,
                             )) = popped
                             {
-                                idle_spins = 0;
+                                backoff.reset();
                                 let mut local_pack = [[[0.; ROWS]; CHOL_NB]; COOP_CHUNK_STRIPS];
                                 let chunk_res = with_fma(
                                     #[inline(always)]
@@ -932,6 +975,7 @@ pub(super) fn factor_prefix(
                                     },
                                 );
 
+                                let mut should_notify = false;
                                 match chunk_res {
                                     Ok((bounded, bad_col)) => {
                                         if !bounded {
@@ -951,10 +995,12 @@ pub(super) fn factor_prefix(
                                     }
                                     Err(err) => {
                                         record_chol_failure(&failure, &min_fail_step, c_step, err);
+                                        should_notify = true;
                                     }
                                 }
 
                                 if coop_pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                    should_notify = true;
                                     if with_prev {
                                         consumers_left[(c_step - 1) % win_depth]
                                             .fetch_sub(1, Ordering::AcqRel);
@@ -991,7 +1037,9 @@ pub(super) fn factor_prefix(
                                         ready_panels.store(c_step + 1, Ordering::Release);
                                     }
                                 }
-                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                if in_flight.fetch_sub(1, Ordering::AcqRel) == 1 || should_notify {
+                                    signal.notify_all();
+                                }
                                 continue;
                             }
                         }
@@ -1006,7 +1054,7 @@ pub(super) fn factor_prefix(
 
                         let mut claimed = None;
                         if max_step > 0 {
-                            for c in 1..num_slabs {
+                            let try_claim = |c: usize| {
                                 let target_eff = max_step.min(c);
                                 let cur_st = slab_step[c].load(Ordering::Acquire);
                                 let ready_to_factor = c <= win_steps
@@ -1017,7 +1065,7 @@ pub(super) fn factor_prefix(
                                         || consumers_left[c % win_depth].load(Ordering::Acquire)
                                             == 0);
                                 if cur_st >= target_eff && !ready_to_factor {
-                                    continue;
+                                    return None;
                                 }
                                 let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some((s, col_off, mat)) = guard.take() {
@@ -1034,10 +1082,26 @@ pub(super) fn factor_prefix(
                                         if c == ready {
                                             crit_busy.store(true, Ordering::Release);
                                         }
-                                        claimed = Some((c, s, col_off, mat));
-                                        break;
+                                        return Some((c, s, col_off, mat));
                                     }
                                     *guard = Some((s, col_off, mat));
+                                }
+                                None
+                            };
+                            if tracker.is_trailing_peer(my_units, 2 * CHOL_NB) {
+                                let split = ready.min(num_slabs - 1);
+                                for c in ((split + 1)..num_slabs).rev().chain(1..=split) {
+                                    if let Some(item) = try_claim(c) {
+                                        claimed = Some(item);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for c in 1..num_slabs {
+                                    if let Some(item) = try_claim(c) {
+                                        claimed = Some(item);
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1070,18 +1134,15 @@ pub(super) fn factor_prefix(
                                     break;
                                 }
                             }
-                            idle_spins = idle_spins.saturating_add(1);
-                            if idle_spins <= 64 {
-                                std::hint::spin_loop();
-                            } else {
-                                std::thread::yield_now();
-                            }
+                            backoff.snooze(&signal, || signal.epoch() != seen_epoch);
                             continue;
                         };
-                        idle_spins = 0;
+                        backoff.reset();
 
                         let panel_rows_c = sub_n.saturating_sub(c * CHOL_NB);
-                        let want_coop = c < win_steps && panel_rows_c <= coop_row_threshold;
+                        let want_coop = c < win_steps
+                            && panel_rows_c <= coop_row_threshold
+                            && can_coop(panel_rows_c.saturating_sub(CHOL_NB));
                         let step_cap = if want_coop { c - 1 } else { c };
 
                         let mut slab_failed = false;
@@ -1156,8 +1217,17 @@ pub(super) fn factor_prefix(
                                 },
                             );
 
+                            let mut freed_slot = false;
                             for step_id in s..batch_end {
-                                consumers_left[step_id % win_depth].fetch_sub(1, Ordering::AcqRel);
+                                if consumers_left[step_id % win_depth]
+                                    .fetch_sub(1, Ordering::AcqRel)
+                                    == 1
+                                {
+                                    freed_slot = true;
+                                }
+                            }
+                            if freed_slot {
+                                signal.notify_all();
                             }
 
                             if let Err(err) = step_res {
@@ -1165,6 +1235,7 @@ pub(super) fn factor_prefix(
                                 slab_failed = true;
                                 break;
                             }
+                            tracker.record(&mut my_units, batch_cnt * col_mat.ncols());
                             s = batch_end;
 
                             let nr = ready_panels.load(Ordering::Acquire);
@@ -1185,10 +1256,11 @@ pub(super) fn factor_prefix(
                             }
                             slab_step[c].store(usize::MAX, Ordering::Release);
                             in_flight.fetch_sub(1, Ordering::AcqRel);
+                            signal.notify_all();
                             continue;
                         }
 
-                        // Cooperative Critical-Path Fast Path ($R \le 4 (W - 1) \text{CHOL\_NB}$):
+                        // Cooperative Critical-Path Fast Path (`panel_rows_c <= active_workers * CHOL_NB`):
                         // Now that `Col[c]` (`1 <= c < win_steps`) has caught up to `s == c - 1`,
                         // solve its `48 x 48` diagonal block immediately and publish adaptive row
                         // chunks to `coop_queue` so all workers parallelize `update_rows + TRSM + pack`!
@@ -1255,6 +1327,7 @@ pub(super) fn factor_prefix(
                                                     .unwrap_or_else(|e| e.into_inner()) = Some(qc);
                                                 coop_active_step.store(c, Ordering::Release);
                                                 in_flight.fetch_sub(1, Ordering::AcqRel);
+                                                signal.notify_all();
                                                 continue;
                                             }
                                             Err(err) => {
@@ -1267,6 +1340,7 @@ pub(super) fn factor_prefix(
                                                 slab_step[c].store(usize::MAX, Ordering::Release);
                                                 crit_busy.store(false, Ordering::Release);
                                                 in_flight.fetch_sub(1, Ordering::AcqRel);
+                                                signal.notify_all();
                                                 continue;
                                             }
                                         }
@@ -1277,6 +1351,7 @@ pub(super) fn factor_prefix(
                                         slab_step[c].store(usize::MAX, Ordering::Release);
                                         crit_busy.store(false, Ordering::Release);
                                         in_flight.fetch_sub(1, Ordering::AcqRel);
+                                        signal.notify_all();
                                         continue;
                                     }
                                 }
@@ -1304,7 +1379,11 @@ pub(super) fn factor_prefix(
                                     )
                                 },
                             );
-                            consumers_left[(c - 1) % win_depth].fetch_sub(1, Ordering::AcqRel);
+                            if consumers_left[(c - 1) % win_depth].fetch_sub(1, Ordering::AcqRel)
+                                == 1
+                            {
+                                signal.notify_all();
+                            }
                             if let Err(err) = last_res {
                                 record_chol_failure(&failure, &min_fail_step, c - 1, err);
                                 if c == ready_panels.load(Ordering::Acquire) {
@@ -1312,8 +1391,10 @@ pub(super) fn factor_prefix(
                                 }
                                 slab_step[c].store(usize::MAX, Ordering::Release);
                                 in_flight.fetch_sub(1, Ordering::AcqRel);
+                                signal.notify_all();
                                 continue;
                             }
+                            tracker.record(&mut my_units, col_mat.ncols());
                             s = c;
                         }
 
@@ -1356,6 +1437,7 @@ pub(super) fn factor_prefix(
                                     }
                                 }
                                 in_flight.fetch_sub(1, Ordering::AcqRel);
+                                signal.notify_all();
                                 continue;
                             }
 
@@ -1399,6 +1481,7 @@ pub(super) fn factor_prefix(
                                     }
                                 }
                                 in_flight.fetch_sub(1, Ordering::AcqRel);
+                                signal.notify_all();
                                 continue;
                             }
                         }
@@ -1409,7 +1492,9 @@ pub(super) fn factor_prefix(
                         if c == ready_panels.load(Ordering::Acquire) {
                             crit_busy.store(false, Ordering::Release);
                         }
+                        drop(guard);
                         in_flight.fetch_sub(1, Ordering::AcqRel);
+                        signal.notify_all();
                     }
                 });
 
@@ -2289,6 +2374,22 @@ mod tests {
                         "wide fused L2 mismatch at ({i}, {j}) (wb={wb})"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn chol_dag_workers_is_smoothly_monotone_without_cliffs() {
+        assert_eq!(super::PARALLEL_MIN, 9 * CHOL_NB);
+        for par in [Par::Seq, Par::Threads(2), Par::Threads(4), Par::Threads(8)] {
+            let mut prev = 1_usize;
+            for n in 1..=2048_usize {
+                let cur = super::dag_workers(n, true, par);
+                assert!(
+                    cur >= prev && cur - prev <= 1,
+                    "Cholesky dag_workers jump for {par:?} at n={n}: {prev} -> {cur}"
+                );
+                prev = cur;
             }
         }
     }

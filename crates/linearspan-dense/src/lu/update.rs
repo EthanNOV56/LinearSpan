@@ -5,6 +5,10 @@ use std::sync::{
 };
 
 use super::{LU_NB, MAX_LU_NB, PanelPivots, column_error, factor_outer_panel};
+use crate::dag_sync::{
+    DagBackoff, DagSignal, MAX_DAG_WORKERS, ThroughputTracker, dag_effective_workers,
+    pool_parallelism,
+};
 use linearspan_blas::{
     axpy,
     blas1::with_fma,
@@ -314,7 +318,7 @@ pub(super) fn fill_permuted_into(
     par: Par,
 ) -> Result<()> {
     let n = dst.nrows();
-    let workers = par.partition_budget().min(MAX_WORKERS).min(n / 24).max(1);
+    let workers = pool_parallelism(par).min(n / 24).max(1);
     if workers <= 1 {
         let out = dst.try_as_col_major_slice_mut().ok_or_else(column_error)?;
         let perm = &row_perm[..n];
@@ -325,7 +329,7 @@ pub(super) fn fill_permuted_into(
         }
         return Ok(());
     }
-    let slots: [LeftPanelSlot<'_>; MAX_WORKERS] = std::array::from_fn(|_| Mutex::new(None));
+    let slots: [LeftPanelSlot<'_>; MAX_DAG_WORKERS] = std::array::from_fn(|_| Mutex::new(None));
     let mut rest = dst;
     let base = n / workers;
     let rem = n % workers;
@@ -358,7 +362,7 @@ pub(super) fn fill_permuted_into(
 /// entry is finite (SIMD-vectorized fold per column).
 pub(super) fn copy_finite_into(mut dst: MatMut<'_, f64>, src: &[f64], par: Par) -> Result<bool> {
     let n = dst.nrows();
-    let workers = par.partition_budget().min(MAX_WORKERS).min(n / 24).max(1);
+    let workers = pool_parallelism(par).min(n / 24).max(1);
     if workers <= 1 {
         let out = dst.try_as_col_major_slice_mut().ok_or_else(column_error)?;
         let mut ok = true;
@@ -368,7 +372,7 @@ pub(super) fn copy_finite_into(mut dst: MatMut<'_, f64>, src: &[f64], par: Par) 
         }
         return Ok(ok);
     }
-    let slots: [LeftPanelSlot<'_>; MAX_WORKERS] = std::array::from_fn(|_| Mutex::new(None));
+    let slots: [LeftPanelSlot<'_>; MAX_DAG_WORKERS] = std::array::from_fn(|_| Mutex::new(None));
     let mut rest = dst;
     let base = n / workers;
     let rem = n % workers;
@@ -400,11 +404,10 @@ pub(super) fn copy_finite_into(mut dst: MatMut<'_, f64>, src: &[f64], par: Par) 
     Ok(all_finite.into_inner())
 }
 
-const MAX_WORKERS: usize = 32;
 const MAX_DAG_SLABS: usize = 96;
 const SLAB_TILE: usize = 24;
 const MIN_SLAB_WORK: usize = 350_000;
-const MIN_DAG_FMAS_PER_WORKER: u128 = if cfg!(miri) { 1 } else { 1_300_000 };
+const MIN_LU_FMAS_PER_WORKER: u128 = if cfg!(miri) { 1 } else { 2_000_000 };
 
 /// Resolve worker count for the multi-panel column-major look-ahead DAG.
 #[inline]
@@ -412,19 +415,15 @@ pub(super) fn dag_workers(n: usize, nb: usize, par: Par) -> usize {
     if n <= 2 * LU_NB {
         return 1;
     }
-    let budget = par.partition_budget().min(MAX_WORKERS);
-    if budget <= 1 {
-        return 1;
-    }
-    let panels = n.div_ceil(nb);
-    let total_fmas = (n as u128)
-        .saturating_mul(n as u128)
-        .saturating_mul(n as u128)
-        / 3;
-    let floor = if n >= 4 * LU_NB { 2 } else { 1 };
-    let by_fmas =
-        ((total_fmas / MIN_DAG_FMAS_PER_WORKER).min(MAX_WORKERS as u128) as usize).max(floor);
-    budget.min(panels.saturating_sub(1)).min(by_fmas).max(1)
+    let nu = n as u128;
+    let dag_fmas = nu.saturating_mul(nu).saturating_mul(nu) / 3;
+    let crit_fmas = 3_u128
+        .saturating_mul(nb as u128)
+        .saturating_mul(nu)
+        .saturating_mul(nu)
+        / 4;
+    let max_slabs = n.div_ceil(nb).saturating_sub(1);
+    dag_effective_workers(par, dag_fmas, crit_fmas, MIN_LU_FMAS_PER_WORKER, max_slabs)
 }
 
 struct PublishedLuPanel<'a> {
@@ -630,7 +629,7 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                     col_cursor += width;
                 }
 
-                let mut w_frames: [Mutex<Option<WorkspaceFrame<'_>>>; MAX_WORKERS] =
+                let mut w_frames: [Mutex<Option<WorkspaceFrame<'_>>>; MAX_DAG_WORKERS] =
                     std::array::from_fn(|_| Mutex::new(None));
                 let active_workers = workers.min(num_slabs - 1).max(1);
                 let mut frame_iter = frame.reborrow();
@@ -647,6 +646,8 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                 let min_fail_step = AtomicUsize::new(usize::MAX);
                 let failure: LuFailureSlot = Mutex::new(None);
                 let crit_busy = AtomicBool::new(false);
+                let signal = DagSignal::new();
+                let tracker = ThroughputTracker::new();
 
                 execute_chunks(par, active_workers, 1, |w_idx, _| {
                     let Some(mut mem) = w_frames[w_idx]
@@ -657,19 +658,22 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                         return;
                     };
 
-                    let mut idle_spins = 0_u32;
+                    let mut backoff = DagBackoff::new();
+                    let mut my_units = 0_usize;
                     loop {
+                        let seen_epoch = signal.epoch();
                         let ready = ready_count.load(Ordering::Acquire);
                         let fail = min_fail_step.load(Ordering::Acquire);
                         let eff = ready.min(fail);
 
-                        // Select the earliest runnable slab >= 1 so imminent critical-path
-                        // panels (`c == ready`, `ready + 1`, ...) stay completely caught up.
+                        // Select the earliest runnable slab >= 1 on fast peers so imminent
+                        // critical-path panels (`c == ready`, `ready + 1`, ...) stay caught up;
+                        // steer trailing peers onto off-critical-path bulk slabs first.
                         let mut claimed = None;
-                        for c in 1..num_slabs {
+                        let try_claim = |c: usize| {
                             let target_eff = eff.min(c);
                             if slab_step[c].load(Ordering::Acquire) >= target_eff {
-                                continue;
+                                return None;
                             }
                             let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
                             if let Some((s, col_off, mat, piv_slot)) = guard.take() {
@@ -678,10 +682,26 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                     if c == ready {
                                         crit_busy.store(true, Ordering::Release);
                                     }
-                                    claimed = Some((c, s, col_off, mat, piv_slot));
-                                    break;
+                                    return Some((c, s, col_off, mat, piv_slot));
                                 }
                                 *guard = Some((s, col_off, mat, piv_slot));
+                            }
+                            None
+                        };
+                        if tracker.is_trailing_peer(my_units, 2 * nb) {
+                            let split = ready.min(num_slabs - 1);
+                            for c in ((split + 1)..num_slabs).rev().chain(1..=split) {
+                                if let Some(item) = try_claim(c) {
+                                    claimed = Some(item);
+                                    break;
+                                }
+                            }
+                        } else {
+                            for c in 1..num_slabs {
+                                if let Some(item) = try_claim(c) {
+                                    claimed = Some(item);
+                                    break;
+                                }
                             }
                         }
 
@@ -713,15 +733,10 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                     break;
                                 }
                             }
-                            idle_spins = idle_spins.wrapping_add(1);
-                            if idle_spins & 511 == 0 {
-                                std::thread::yield_now();
-                            } else {
-                                std::hint::spin_loop();
-                            }
+                            backoff.snooze(&signal, || signal.epoch() != seen_epoch);
                             continue;
                         };
-                        idle_spins = 0;
+                        backoff.reset();
 
                         // Fuse up to 4 ready steps while `col_mat` stays hot in L2 cache,
                         // yielding early on bulk slabs only if the critical-path panel is waiting.
@@ -794,6 +809,7 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                 slab_failed = true;
                                 break;
                             }
+                            tracker.record(&mut my_units, col_mat.ncols());
                             s += 1;
                             steps_done += 1;
                             if c > cur_ready + 2 && steps_done >= 4 {
@@ -806,8 +822,9 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                 crit_busy.store(false, Ordering::Release);
                             }
                             slab_step[c].store(usize::MAX, Ordering::Release);
-                            remaining_slabs.fetch_sub(1, Ordering::Release);
+                            remaining_slabs.fetch_sub(1, Ordering::AcqRel);
                             in_flight.fetch_sub(1, Ordering::AcqRel);
+                            signal.notify_all();
                             continue;
                         }
 
@@ -831,8 +848,9 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                             (c, 0, 0),
                                             column_error(),
                                         );
-                                        remaining_slabs.fetch_sub(1, Ordering::Release);
+                                        remaining_slabs.fetch_sub(1, Ordering::AcqRel);
                                         in_flight.fetch_sub(1, Ordering::AcqRel);
+                                        signal.notify_all();
                                         continue;
                                     };
                                     let swaps = !VERIFY
@@ -859,12 +877,14 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                                     record_lu_failure(&failure, &min_fail_step, (c, 0, 0), err);
                                 }
                             }
-                            remaining_slabs.fetch_sub(1, Ordering::Release);
+                            remaining_slabs.fetch_sub(1, Ordering::AcqRel);
                             in_flight.fetch_sub(1, Ordering::AcqRel);
+                            signal.notify_all();
                         } else if c >= active_panels && s >= active_panels {
                             slab_step[c].store(usize::MAX, Ordering::Release);
-                            remaining_slabs.fetch_sub(1, Ordering::Release);
+                            remaining_slabs.fetch_sub(1, Ordering::AcqRel);
                             in_flight.fetch_sub(1, Ordering::AcqRel);
+                            signal.notify_all();
                         } else {
                             let mut guard = slabs[c].lock().unwrap_or_else(|e| e.into_inner());
                             slab_step[c].store(s, Ordering::Release);
@@ -872,7 +892,9 @@ pub(super) fn factor_col_major_dag<const VERIFY: bool>(
                             if c == ready_count.load(Ordering::Acquire) {
                                 crit_busy.store(false, Ordering::Release);
                             }
+                            drop(guard);
                             in_flight.fetch_sub(1, Ordering::AcqRel);
+                            signal.notify_all();
                         }
                     }
                 });
@@ -994,16 +1016,14 @@ fn update_column_major<const VERIFY: bool>(
 ) -> Result<Option<PanelPivots>> {
     let rem = a.nrows() - kb;
     let work = rem.saturating_mul(rem).saturating_mul(kb);
-    let workers = par
-        .partition_budget()
-        .min(MAX_WORKERS)
+    let workers = pool_parallelism(par)
         .min(rem / SLAB_TILE)
         .min(work / MIN_SLAB_WORK)
         .max(1);
     let slabs = if workers == 1 {
         1
     } else {
-        rem.div_ceil(2 * SLAB_TILE).clamp(workers, MAX_WORKERS)
+        rem.div_ceil(2 * SLAB_TILE).clamp(workers, MAX_DAG_WORKERS)
     };
     let max_width = if workers == 1 {
         rem
@@ -1021,13 +1041,15 @@ fn update_column_major<const VERIFY: bool>(
     if workers == 1 {
         return update_columns(l, right, frame).map(|()| None);
     }
-    let mut buffers: [Mutex<Option<_>>; MAX_WORKERS] = [const { Mutex::new(None) }; MAX_WORKERS];
+    let mut buffers: [Mutex<Option<_>>; MAX_DAG_WORKERS] =
+        [const { Mutex::new(None) }; MAX_DAG_WORKERS];
     for cell in &mut buffers[..workers] {
         let (memory, rest) = frame.try_split_bytes(per)?;
         *cell.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(memory);
         frame = rest;
     }
-    let mut jobs: [Mutex<Option<_>>; MAX_WORKERS] = [const { Mutex::new(None) }; MAX_WORKERS];
+    let mut jobs: [Mutex<Option<_>>; MAX_DAG_WORKERS] =
+        [const { Mutex::new(None) }; MAX_DAG_WORKERS];
     for (i, slot) in jobs[..slabs].iter_mut().enumerate() {
         let cols = right.ncols();
         let width = if i + 1 == slabs {
@@ -1403,4 +1425,27 @@ pub(super) fn solve_lu_col_major(
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LU_NB, MAX_LU_NB, dag_workers};
+    use linearspan_core::Par;
+
+    #[test]
+    fn lu_dag_workers_is_smoothly_monotone_without_cliffs() {
+        for nb in [LU_NB, MAX_LU_NB] {
+            for par in [Par::Seq, Par::Threads(2), Par::Threads(4), Par::Threads(8)] {
+                let mut prev = 1_usize;
+                for n in 1..=2048_usize {
+                    let cur = dag_workers(n, nb, par);
+                    assert!(
+                        cur >= prev && cur - prev <= 1,
+                        "LU dag_workers(nb={nb}) jump for {par:?} at n={n}: {prev} -> {cur}"
+                    );
+                    prev = cur;
+                }
+            }
+        }
+    }
 }

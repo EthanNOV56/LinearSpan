@@ -8,6 +8,7 @@ use std::sync::{Mutex, RwLock};
 use super::accumulate_short;
 pub(crate) use super::dc::sbr_gemm_with_frame;
 pub(crate) use super::sbr::{build_panel_wy_t, ger_panel_col_major};
+use crate::dag_sync::{DagBackoff, DagSignal, pool_parallelism};
 use crate::spectral::checked_reflector;
 use linearspan_blas::blas1::{ordered_dot, with_fma};
 use linearspan_blas::blas2::symv_lower_panel_into;
@@ -43,24 +44,24 @@ pub(super) const PARALLEL_COPY_MIN: usize = 320;
 pub(super) const PARALLEL_SYMV_MIN: usize = 640;
 
 /// Active submatrix threshold for persistent 1-launch-per-panel 8-slab dynamic `dlatrd`
-/// reduction (`288^2 / 2 * 8 B = 331 KiB` lower triangle; smaller L2-resident submatrices run
-/// `dlatrd` sequentially with `nb = 24` while parallelizing BLAS-3 `syr2k`).
+/// reduction (`576^2 / 2 * 8 B = 1.33 MiB` lower triangle exceeding single-core L2 cache;
+/// smaller L2-resident submatrices run `dlatrd` sequentially with `nb = 24` while parallelizing
+/// BLAS-3 `syr2k`).
 #[cfg(not(miri))]
-pub(super) const PARALLEL_PANEL_MIN: usize = 288;
+pub(super) const PARALLEL_PANEL_MIN: usize = 576;
 #[cfg(miri)]
 pub(super) const PARALLEL_PANEL_MIN: usize = 36;
 
 /// Trailing submatrix threshold for multi-worker `syr2k` / `gemmt_lower` updates inside
-/// `dsytrd` (`288 - 24 = 264`, matching [`PARALLEL_PANEL_MIN`] so both panel and trailing
-/// updates scale together across workers).
+/// `dsytrd`.
 #[cfg(not(miri))]
 const PARALLEL_TRD_SYR2K_MIN: usize = 264;
 #[cfg(miri)]
 const PARALLEL_TRD_SYR2K_MIN: usize = 16;
 
-/// Maximum column slab width (`NR = 6`-aligned) for compact-WY `Q` back-transformation.
+/// Maximum column slab width (`lcm(4, 6, 8) = 24`-aligned) for compact-WY `Q` back-transformation.
 #[cfg(not(miri))]
-const TRD_WY_SLAB: usize = 258;
+const TRD_WY_SLAB: usize = 240;
 #[cfg(miri)]
 const TRD_WY_SLAB: usize = 32;
 
@@ -346,13 +347,12 @@ fn reduce_panel_dlatrd(
         }
     }
 
-    let nworkers = if cfg!(feature = "rayon") {
-        par.partition_budget()
-            .min(MAX_TRD_WY_WORKERS)
-            .min(num_slabs)
-    } else {
-        1
-    };
+    const MIN_DLATRD_EPOCH_FMAS: usize = if cfg!(miri) { 1 } else { 48_000 };
+    let by_work = ((rem * rem / 2) / MIN_DLATRD_EPOCH_FMAS).max(1);
+    let nworkers = pool_parallelism(par)
+        .min(MAX_TRD_WY_WORKERS)
+        .min(num_slabs)
+        .min(by_work);
 
     if nworkers <= 1 {
         let slab_tmp = &mut scratch[..rem];
@@ -422,6 +422,8 @@ fn reduce_panel_dlatrd(
     let epoch = AtomicUsize::new(0);
     let next_slab = [AtomicUsize::new(num_slabs), AtomicUsize::new(num_slabs)];
     let done_slabs = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let leader_sig = DagSignal::new();
+    let worker_sig = DagSignal::new();
     let slab_err: Mutex<Option<Error>> = Mutex::new(None);
     let leader_slot = Mutex::new(Some((panel_m, w_mat, d_panel, e_panel, taus_panel, z_buf)));
     let leader_res: Mutex<Result<()>> = Mutex::new(Ok(()));
@@ -429,12 +431,14 @@ fn reduce_panel_dlatrd(
     struct PanelExitGuard<'a, 'b> {
         v_bufs: &'a [RwLock<&'b mut [f64]>; 2],
         epoch: &'a AtomicUsize,
+        worker_sig: &'a DagSignal,
     }
     impl Drop for PanelExitGuard<'_, '_> {
         fn drop(&mut self) {
             let _w0 = self.v_bufs[0].write().unwrap_or_else(|e| e.into_inner());
             let _w1 = self.v_bufs[1].write().unwrap_or_else(|e| e.into_inner());
             self.epoch.store(usize::MAX, Ordering::Release);
+            self.worker_sig.notify_all();
         }
     }
 
@@ -450,7 +454,9 @@ fn reduce_panel_dlatrd(
                 *slab_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
             }
             drop(out_s);
-            done_slabs[slot].fetch_add(1, Ordering::Release);
+            if done_slabs[slot].fetch_add(1, Ordering::AcqRel) + 1 == num_slabs {
+                leader_sig.notify_all();
+            }
         }
     };
 
@@ -459,6 +465,7 @@ fn reduce_panel_dlatrd(
             let _exit_guard = PanelExitGuard {
                 v_bufs: &v_bufs,
                 epoch: &epoch,
+                worker_sig: &worker_sig,
             };
             let Some((mut panel_m, mut w_mat, d_panel, e_panel, taus_panel, z_buf)) =
                 leader_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -504,6 +511,7 @@ fn reduce_panel_dlatrd(
                         next_slab[slot].store(0, Ordering::Relaxed);
                         epoch.store(cur_ep, Ordering::Release);
                     }
+                    worker_sig.notify_all();
 
                     if p_cols > 0 {
                         symv_lower_panel_into(
@@ -525,14 +533,11 @@ fn reduce_panel_dlatrd(
                         let v_r = v_bufs[slot].read().unwrap_or_else(|e| e.into_inner());
                         drain_slabs(slot, &v_r);
                     }
-                    let mut spins = 0_u32;
+                    let mut l_backoff = DagBackoff::new();
                     while done_slabs[slot].load(Ordering::Acquire) < num_slabs {
-                        spins = spins.wrapping_add(1);
-                        if spins & 4095 == 0 {
-                            std::thread::yield_now();
-                        } else {
-                            std::hint::spin_loop();
-                        }
+                        l_backoff.snooze(&leader_sig, || {
+                            done_slabs[slot].load(Ordering::Acquire) >= num_slabs
+                        });
                     }
                     if let Some(err) = slab_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         return Err(err);
@@ -554,19 +559,14 @@ fn reduce_panel_dlatrd(
             *leader_res.lock().unwrap_or_else(|e| e.into_inner()) = res;
         } else {
             let mut seen_ep = 0_usize;
-            let mut w_spins = 0_u32;
+            let mut w_backoff = DagBackoff::new();
             loop {
                 let cur = epoch.load(Ordering::Acquire);
                 if cur == usize::MAX {
                     break;
                 }
                 if cur == seen_ep {
-                    w_spins = w_spins.wrapping_add(1);
-                    if w_spins & 4095 == 0 {
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
+                    w_backoff.snooze(&worker_sig, || epoch.load(Ordering::Acquire) != seen_ep);
                     continue;
                 }
                 let slot = cur & 1;
@@ -578,7 +578,7 @@ fn reduce_panel_dlatrd(
                 if ep != cur {
                     continue;
                 }
-                w_spins = 0;
+                w_backoff.reset();
                 seen_ep = cur;
                 drain_slabs(slot, &v_r);
             }
@@ -999,12 +999,10 @@ pub(super) fn accumulate_tridiag_q_with_frame(
 
 #[inline]
 fn trd_wy_workers(par: Par, n: usize) -> usize {
-    let budget = if cfg!(feature = "rayon") {
-        par.partition_budget().min(MAX_TRD_WY_WORKERS)
-    } else {
-        1
-    };
-    budget.min(n.div_ceil(32)).max(1)
+    pool_parallelism(par)
+        .min(MAX_TRD_WY_WORKERS)
+        .min(n.div_ceil(32))
+        .max(1)
 }
 
 #[inline]
@@ -1012,11 +1010,11 @@ fn trd_wy_chunk_width(n: usize, nworkers: usize) -> usize {
     let target = if nworkers <= 1 {
         TRD_WY_SLAB
     } else {
-        n.div_ceil(nworkers)
-            .next_multiple_of(6)
-            .clamp(36, TRD_WY_SLAB)
+        n.div_ceil(3 * nworkers)
+            .next_multiple_of(24)
+            .clamp(48.min(TRD_WY_SLAB), TRD_WY_SLAB)
     };
-    let min_for_cap = n.div_ceil(MAX_TRD_WY_CHUNKS).max(1);
+    let min_for_cap = n.div_ceil(MAX_TRD_WY_CHUNKS).next_multiple_of(24).max(24);
     target.max(min_for_cap)
 }
 

@@ -15,6 +15,7 @@
 )]
 
 pub mod cholesky;
+mod dag_sync;
 mod equilibration;
 pub mod lu;
 pub mod matrix_eq;
