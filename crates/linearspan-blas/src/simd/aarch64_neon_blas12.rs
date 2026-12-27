@@ -1264,9 +1264,122 @@ fn gemv_rows4_neon(rows: [&[f64]; 4], x: &[f64]) -> [f64; 4] {
     out
 }
 
+/// Register-resident `2 * VECS`-row column-major NEON strip keeping `y` in `float64x2_t`
+/// registers across `j = 0..x.len()` in exact sequential FMA order.
+#[inline]
+#[target_feature(enable = "neon")]
+fn gemv_col_strip_neon<const VECS: usize>(
+    beta: f64,
+    y_dst: &mut [[f64; 2]; VECS],
+    alpha: f64,
+    a_data: &[f64],
+    lda: usize,
+    i0: usize,
+    x: &[f64],
+) {
+    let mut acc = [vdupq_n_f64(0.0); VECS];
+    if beta == 1.0 {
+        for (a, yv) in acc.iter_mut().zip(y_dst.iter()) {
+            *a = loadu_f64x2(yv);
+        }
+    } else if beta != 0.0 {
+        let bv = vdupq_n_f64(beta);
+        for (a, yv) in acc.iter_mut().zip(y_dst.iter()) {
+            *a = vmulq_f64(bv, loadu_f64x2(yv));
+        }
+    }
+    for (j, &xj) in x.iter().enumerate() {
+        let axj = alpha * xj;
+        if axj != 0.0 {
+            let av = vdupq_n_f64(axj);
+            let col = a_data[j * lda + i0..j * lda + i0 + 2 * VECS]
+                .as_chunks::<2>()
+                .0;
+            for (a, c) in acc.iter_mut().zip(col.iter()) {
+                *a = vfmaq_f64(*a, av, loadu_f64x2(c));
+            }
+        }
+    }
+    for (yv, &a) in y_dst.iter_mut().zip(acc.iter()) {
+        storeu_f64x2(yv, a);
+    }
+}
+
+/// 16-row (`8 × float64x2_t`) strip-mined register-resident column-major NEON GEMV for compact
+/// row counts (`m <= 64`, `lda <= 64`).
+#[target_feature(enable = "neon")]
+fn gemv_col_small_m_neon(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a_data: &[f64],
+    lda: usize,
+    x: &[f64],
+) {
+    let mut i0 = 0_usize;
+    let (strips, rem_y) = y.as_chunks_mut::<16>();
+    for strip in strips {
+        let (v, _) = strip.as_chunks_mut::<2>();
+        if let Ok(vecs) = <&mut [[f64; 2]; 8]>::try_from(v) {
+            gemv_col_strip_neon::<8>(beta, vecs, alpha, a_data, lda, i0, x);
+        }
+        i0 += 16;
+    }
+    let (v_rem, s_rem) = rem_y.as_chunks_mut::<2>();
+    if let Ok(vecs) = <&mut [[f64; 2]; 7]>::try_from(&mut *v_rem) {
+        gemv_col_strip_neon::<7>(beta, vecs, alpha, a_data, lda, i0, x);
+        i0 += 14;
+    } else if let Ok(vecs) = <&mut [[f64; 2]; 6]>::try_from(&mut *v_rem) {
+        gemv_col_strip_neon::<6>(beta, vecs, alpha, a_data, lda, i0, x);
+        i0 += 12;
+    } else if let Ok(vecs) = <&mut [[f64; 2]; 5]>::try_from(&mut *v_rem) {
+        gemv_col_strip_neon::<5>(beta, vecs, alpha, a_data, lda, i0, x);
+        i0 += 10;
+    } else if let Ok(vecs) = <&mut [[f64; 2]; 4]>::try_from(&mut *v_rem) {
+        gemv_col_strip_neon::<4>(beta, vecs, alpha, a_data, lda, i0, x);
+        i0 += 8;
+    } else if let Ok(vecs) = <&mut [[f64; 2]; 3]>::try_from(&mut *v_rem) {
+        gemv_col_strip_neon::<3>(beta, vecs, alpha, a_data, lda, i0, x);
+        i0 += 6;
+    } else if let Ok(vecs) = <&mut [[f64; 2]; 2]>::try_from(&mut *v_rem) {
+        gemv_col_strip_neon::<2>(beta, vecs, alpha, a_data, lda, i0, x);
+        i0 += 4;
+    } else if let Ok(vecs) = <&mut [[f64; 2]; 1]>::try_from(&mut *v_rem) {
+        gemv_col_strip_neon::<1>(beta, vecs, alpha, a_data, lda, i0, x);
+        i0 += 2;
+    }
+    if let [last] = s_rem {
+        let mut acc = if beta == 0.0 {
+            0.0
+        } else if beta == 1.0 {
+            *last
+        } else {
+            beta * *last
+        };
+        for (j, &xj) in x.iter().enumerate() {
+            let axj = alpha * xj;
+            if axj != 0.0 {
+                acc = axj.mul_add(a_data[j * lda + i0], acc);
+            }
+        }
+        *last = acc;
+    }
+}
+
 #[target_feature(enable = "neon")]
 fn gemv_mat_neon_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]) -> bool {
     let (m, k) = (a.nrows(), a.ncols());
+    if m == 0 {
+        return true;
+    }
+    if k == 0 || alpha == 0.0 {
+        if beta == 0.0 {
+            y.fill(0.0);
+        } else if beta != 1.0 {
+            scal_neon_impl(beta, y);
+        }
+        return true;
+    }
     if let Some((a_data, rs)) = a.try_strided_row_major() {
         let m4 = m / 4 * 4;
         for i in (0..m4).step_by(4) {
@@ -1301,30 +1414,64 @@ fn gemv_mat_neon_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, 
         return true;
     }
 
-    // Direct 4-column fused NEON AXPY for unscaled overwrites (`0`-ULP identical to `Acc8x4`).
-    if alpha == 1.0
-        && beta == 0.0
-        && let Some((a_data, lda)) = a.try_strided_col_major()
-    {
-        y.fill(0.0);
+    if let Some((a_data, lda)) = a.try_strided_col_major() {
+        if m <= 64 && lda <= 64 {
+            gemv_col_small_m_neon(beta, &mut y[..m], alpha, a_data, lda, x);
+            return true;
+        }
+        if beta == 0.0 {
+            y.fill(0.0);
+        } else if beta != 1.0 {
+            scal_neon_impl(beta, y);
+        }
         let k4 = k / 4 * 4;
         for j in (0..k4).step_by(4) {
-            let cols = [
-                &a_data[j * lda..j * lda + m],
-                &a_data[(j + 1) * lda..(j + 1) * lda + m],
-                &a_data[(j + 2) * lda..(j + 2) * lda + m],
-                &a_data[(j + 3) * lda..(j + 3) * lda + m],
-            ];
-            axpy4_cols_neon(y, cols, [x[j], x[j + 1], x[j + 2], x[j + 3]]);
+            let ax0 = alpha * x[j];
+            let ax1 = alpha * x[j + 1];
+            let ax2 = alpha * x[j + 2];
+            let ax3 = alpha * x[j + 3];
+            let c0 = &a_data[j * lda..j * lda + m];
+            let c1 = &a_data[(j + 1) * lda..(j + 1) * lda + m];
+            let c2 = &a_data[(j + 2) * lda..(j + 2) * lda + m];
+            let c3 = &a_data[(j + 3) * lda..(j + 3) * lda + m];
+            if ax0 != 0.0 && ax1 != 0.0 && ax2 != 0.0 && ax3 != 0.0 {
+                axpy4_cols_neon(y, [c0, c1, c2, c3], [ax0, ax1, ax2, ax3]);
+            } else {
+                for (ax, col) in [(ax0, c0), (ax1, c1), (ax2, c2), (ax3, c3)] {
+                    if ax != 0.0 {
+                        axpy_neon_impl(ax, col, y);
+                    }
+                }
+            }
         }
         for (j, &xj) in x.iter().enumerate().skip(k4) {
-            let col = &a_data[j * lda..j * lda + m];
-            axpy_neon_impl(xj, col, y);
+            let axj = alpha * xj;
+            if axj != 0.0 {
+                axpy_neon_impl(axj, &a_data[j * lda..j * lda + m], y);
+            }
         }
         return true;
     }
 
     false
+}
+
+/// Dispatch entry for Level-2 `gemv` when NEON is available at runtime, returning `true` if `a`
+/// had unit-strided rows or columns and was handled directly in NEON.
+#[inline]
+pub(crate) fn try_gemv_neon(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> bool {
+    if !has_neon() {
+        return false;
+    }
+    // SAFETY: `has_neon()` verified NEON support; `y` is exclusive and `a`, `x` are
+    // dimension-checked shared inputs accessed via checked slice operations.
+    unsafe { gemv_mat_neon_impl(beta, y, alpha, a, x) }
 }
 
 /// Zero-pack Level-2 NEON GEMV fast path for single-column (`n == 1, k <= KC`) `gemm_neon` calls.
@@ -1337,6 +1484,9 @@ pub(super) fn try_gemv_mat_neon(
     b: MatRef<'_, f64>,
 ) -> bool {
     if !has_neon() || c.ncols() != 1 || b.ncols() != 1 {
+        return false;
+    }
+    if !(alpha == 1.0 && beta == 0.0) && !a.is_row_major() {
         return false;
     }
     let m = c.nrows();
@@ -1504,6 +1654,50 @@ mod tests {
         ));
         for i in 0..9 {
             assert!((y_cm[(i, 0)] - y_rm[(i, 0)]).abs() <= 1e-13);
+        }
+
+        // Generalized `try_gemv_neon` across compact `m <= 64` strips and general `m > 64`.
+        let gemv_ms: &[usize] = if cfg!(miri) {
+            &[1, 3, 16, 17]
+        } else {
+            &[1, 2, 3, 7, 15, 16, 17, 20, 32, 64, 65]
+        };
+        for &gm in gemv_ms {
+            let gn = 19_usize;
+            let pad = Mat::from_fn(gm + 2, gn, |i, j| {
+                ((i * 5 + j * 3) % 29) as f64 * 0.125 - 1.0
+            });
+            let sub_cm = pad.as_ref().subrows(1, gm).unwrap();
+            let rm_pad = pad.to_row_major();
+            let sub_rm = rm_pad.as_ref().subrows(1, gm).unwrap();
+            let mut gx: Vec<f64> = (0..gn).map(|j| (j as f64) * 0.25 - 1.5).collect();
+            gx[3] = 0.0;
+            for beta in [0.0, 1.0, -0.75] {
+                let y0: Vec<f64> = (0..gm)
+                    .map(|i| {
+                        if beta == 0.0 {
+                            f64::NAN
+                        } else {
+                            (i as f64) * 0.5 - 1.0
+                        }
+                    })
+                    .collect();
+                let mut got_cm = y0.clone();
+                let mut got_rm = y0.clone();
+                assert!(super::try_gemv_neon(beta, &mut got_cm, -1.25, sub_cm, &gx));
+                assert!(super::try_gemv_neon(beta, &mut got_rm, -1.25, sub_rm, &gx));
+                for i in 0..gm {
+                    let mut ref_cm = if beta == 0.0 { 0.0 } else { beta * y0[i] };
+                    for j in 0..gn {
+                        let axj = -1.25 * gx[j];
+                        if axj != 0.0 {
+                            ref_cm = axj.mul_add(sub_cm[(i, j)], ref_cm);
+                        }
+                    }
+                    assert_eq!(got_cm[i].to_bits(), ref_cm.to_bits());
+                    assert!((got_rm[i] - ref_cm).abs() <= 1e-12 * ref_cm.abs().max(1.0));
+                }
+            }
         }
     }
 }

@@ -188,17 +188,24 @@ fn hsum_pd(v: __m256d) -> f64 {
     ))
 }
 
+/// Simultaneous pairwise horizontal sum of `4` `__m256d` vectors in a register.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn hsum4_vec(v0: __m256d, v1: __m256d, v2: __m256d, v3: __m256d) -> __m256d {
+    let t0 = _mm256_hadd_pd(v0, v1);
+    let t1 = _mm256_hadd_pd(v2, v3);
+    _mm256_add_pd(
+        _mm256_permute2f128_pd::<0x20>(t0, t1),
+        _mm256_permute2f128_pd::<0x31>(t0, t1),
+    )
+}
+
 /// Simultaneous pairwise horizontal sum of `4` `__m256d` vectors into `[sum(v0), sum(v1), sum(v2), sum(v3)]`.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub(super) fn hsum4_pd(v0: __m256d, v1: __m256d, v2: __m256d, v3: __m256d) -> [f64; 4] {
-    let t0 = _mm256_hadd_pd(v0, v1);
-    let t1 = _mm256_hadd_pd(v2, v3);
-    let lo = _mm256_permute2f128_pd::<0x20>(t0, t1);
-    let hi = _mm256_permute2f128_pd::<0x31>(t0, t1);
-    let sum4 = _mm256_add_pd(lo, hi);
     let mut out = [0.0_f64; 4];
-    storeu_pd4(&mut out, sum4);
+    storeu_pd4(&mut out, hsum4_vec(v0, v1, v2, v3));
     out
 }
 
@@ -323,63 +330,37 @@ fn all_ordinary_slices<const K: usize>(slices: [&[f64]; K]) -> bool {
     slices.into_iter().all(|s| full_range_check(s))
 }
 
-/// 4-column fused AVX2+FMA `y <- y + ax0 * c0 + ax1 * c1 + ax2 * c2 + ax3 * c3` reducing `y`
-/// load/store bandwidth by 4x. When `CHECK` is true, certifies all four columns are `ordinary`.
+/// 4-column fused AVX2+FMA `y <- y + sum_k ax[k] * cols[k]` reducing `y` bandwidth by 4x.
+/// When `CHECK` is true, certifies all four columns are `ordinary`.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal 4-column fused AXPY primitive passes 4 column slices and scalars directly."
-)]
-fn axpy4_cols_avx2_fma<const CHECK: bool>(
-    y: &mut [f64],
-    c0: &[f64],
-    c1: &[f64],
-    c2: &[f64],
-    c3: &[f64],
-    ax0: f64,
-    ax1: f64,
-    ax2: f64,
-    ax3: f64,
-) -> bool {
+fn axpy4_cols_avx2_fma<const CHECK: bool>(y: &mut [f64], cols: [&[f64]; 4], ax: [f64; 4]) -> bool {
     use std::arch::x86_64::{
         _mm256_add_epi64, _mm256_castpd_si256, _mm256_or_si256, _mm256_set1_epi64x,
         _mm256_setzero_si256, _mm256_testz_si256,
     };
-    let v_ax0 = _mm256_set1_pd(ax0);
-    let v_ax1 = _mm256_set1_pd(ax1);
-    let v_ax2 = _mm256_set1_pd(ax2);
-    let v_ax3 = _mm256_set1_pd(ax3);
+    let v_ax = [
+        _mm256_set1_pd(ax[0]),
+        _mm256_set1_pd(ax[1]),
+        _mm256_set1_pd(ax[2]),
+        _mm256_set1_pd(ax[3]),
+    ];
     let neg_first = _mm256_set1_epi64x(-GEMV_CHECK_FIRST);
-    let mut f0 = _mm256_setzero_si256();
-    let mut f1 = _mm256_setzero_si256();
+    let (mut f0, mut f1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
 
     let (y8, y_tail) = y.as_chunks_mut::<8>();
-    let (c0_8, c0_t) = c0.as_chunks::<8>();
-    let (c1_8, c1_t) = c1.as_chunks::<8>();
-    let (c2_8, c2_t) = c2.as_chunks::<8>();
-    let (c3_8, c3_t) = c3.as_chunks::<8>();
-
-    for ((((yb, b0), b1), b2), b3) in y8
-        .iter_mut()
-        .zip(c0_8.iter())
-        .zip(c1_8.iter())
-        .zip(c2_8.iter())
-        .zip(c3_8.iter())
-    {
-        let (yc, _) = yb.as_chunks_mut::<4>();
-        let (a0, _) = b0.as_chunks::<4>();
-        let (a1, _) = b1.as_chunks::<4>();
-        let (a2, _) = b2.as_chunks::<4>();
-        let (a3, _) = b3.as_chunks::<4>();
-
-        let mut yv0 = loadu_pd4(&yc[0]);
-        let mut yv1 = loadu_pd4(&yc[1]);
-        for (v_ax, col) in [(v_ax0, a0), (v_ax1, a1), (v_ax2, a2), (v_ax3, a3)] {
-            let x0 = loadu_pd4(&col[0]);
-            let x1 = loadu_pd4(&col[1]);
-            yv0 = _mm256_fmadd_pd(v_ax, x0, yv0);
-            yv1 = _mm256_fmadd_pd(v_ax, x1, yv1);
+    let [c0, c1, c2, c3] = cols.map(|c| c.as_chunks::<8>());
+    for (step, yb) in y8.iter_mut().enumerate() {
+        let yc = yb.as_chunks_mut::<4>().0;
+        let (mut yv0, mut yv1) = (loadu_pd4(&yc[0]), loadu_pd4(&yc[1]));
+        for (k, blk) in [c0.0[step], c1.0[step], c2.0[step], c3.0[step]]
+            .iter()
+            .enumerate()
+        {
+            let a = blk.as_chunks::<4>().0;
+            let (x0, x1) = (loadu_pd4(&a[0]), loadu_pd4(&a[1]));
+            yv0 = _mm256_fmadd_pd(v_ax[k], x0, yv0);
+            yv1 = _mm256_fmadd_pd(v_ax[k], x1, yv1);
             if CHECK {
                 f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(x0), neg_first));
                 f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(x1), neg_first));
@@ -390,22 +371,15 @@ fn axpy4_cols_avx2_fma<const CHECK: bool>(
     }
 
     let (y4, y_rem) = y_tail.as_chunks_mut::<4>();
-    let (c0_4, c0_r) = c0_t.as_chunks::<4>();
-    let (c1_4, c1_r) = c1_t.as_chunks::<4>();
-    let (c2_4, c2_r) = c2_t.as_chunks::<4>();
-    let (c3_4, c3_r) = c3_t.as_chunks::<4>();
-
-    for ((((yv_dst, v0), v1), v2), v3) in y4
-        .iter_mut()
-        .zip(c0_4.iter())
-        .zip(c1_4.iter())
-        .zip(c2_4.iter())
-        .zip(c3_4.iter())
-    {
+    let [t0, t1, t2, t3] = [c0.1, c1.1, c2.1, c3.1].map(|c| c.as_chunks::<4>());
+    for (step, yv_dst) in y4.iter_mut().enumerate() {
         let mut yv = loadu_pd4(yv_dst);
-        for (v_ax, col) in [(v_ax0, v0), (v_ax1, v1), (v_ax2, v2), (v_ax3, v3)] {
+        for (k, col) in [&t0.0[step], &t1.0[step], &t2.0[step], &t3.0[step]]
+            .into_iter()
+            .enumerate()
+        {
             let xv = loadu_pd4(col);
-            yv = _mm256_fmadd_pd(v_ax, xv, yv);
+            yv = _mm256_fmadd_pd(v_ax[k], xv, yv);
             if CHECK {
                 f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(xv), neg_first));
             }
@@ -417,20 +391,20 @@ fn axpy4_cols_avx2_fma<const CHECK: bool>(
         let fast_ok =
             _mm256_testz_si256(_mm256_or_si256(f0, f1), _mm256_set1_epi64x(0x600 << 52)) != 0;
         let rem_ok = y_rem.is_empty()
-            || [c0_r, c1_r, c2_r, c3_r]
+            || [t0.1, t1.1, t2.1, t3.1]
                 .into_iter()
                 .all(|s| s.iter().all(|&v| crate::products::ordinary(v)));
-        if !rem_ok || (!fast_ok && !all_ordinary_slices([c0, c1, c2, c3])) {
+        if !rem_ok || (!fast_ok && !all_ordinary_slices(cols)) {
             return false;
         }
     }
 
     for (i, yv) in y_rem.iter_mut().enumerate() {
         let mut acc = *yv;
-        acc = ax0.mul_add(c0_r[i], acc);
-        acc = ax1.mul_add(c1_r[i], acc);
-        acc = ax2.mul_add(c2_r[i], acc);
-        acc = ax3.mul_add(c3_r[i], acc);
+        acc = ax[0].mul_add(t0.1[i], acc);
+        acc = ax[1].mul_add(t1.1[i], acc);
+        acc = ax[2].mul_add(t2.1[i], acc);
+        acc = ax[3].mul_add(t3.1[i], acc);
         *yv = acc;
     }
     true
@@ -450,21 +424,24 @@ fn gemv_col_body<const CHECK: bool>(
     let n = x.len();
     let mut j = 0_usize;
     while j + 4 <= n {
-        let ax0 = alpha * x[j];
-        let ax1 = alpha * x[j + 1];
-        let ax2 = alpha * x[j + 2];
-        let ax3 = alpha * x[j + 3];
-        let c0 = &a_data[j * lda..j * lda + m];
-        let c1 = &a_data[(j + 1) * lda..(j + 1) * lda + m];
-        let c2 = &a_data[(j + 2) * lda..(j + 2) * lda + m];
-        let c3 = &a_data[(j + 3) * lda..(j + 3) * lda + m];
-
-        if ax0 != 0.0 && ax1 != 0.0 && ax2 != 0.0 && ax3 != 0.0 {
-            if !axpy4_cols_avx2_fma::<CHECK>(y, c0, c1, c2, c3, ax0, ax1, ax2, ax3) {
+        let ax = [
+            alpha * x[j],
+            alpha * x[j + 1],
+            alpha * x[j + 2],
+            alpha * x[j + 3],
+        ];
+        let cols = [
+            &a_data[j * lda..j * lda + m],
+            &a_data[(j + 1) * lda..(j + 1) * lda + m],
+            &a_data[(j + 2) * lda..(j + 2) * lda + m],
+            &a_data[(j + 3) * lda..(j + 3) * lda + m],
+        ];
+        if ax.iter().all(|&v| v != 0.0) {
+            if !axpy4_cols_avx2_fma::<CHECK>(y, cols, ax) {
                 return false;
             }
         } else {
-            for (axk, ck) in [(ax0, c0), (ax1, c1), (ax2, c2), (ax3, c3)] {
+            for (axk, ck) in ax.into_iter().zip(cols) {
                 if axk != 0.0 {
                     if CHECK && !clean_strip::<true>(ck) {
                         return false;
@@ -490,6 +467,126 @@ fn gemv_col_body<const CHECK: bool>(
     true
 }
 
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gemv_col_step<const VECS: usize, const HAS_TAIL: bool>(
+    acc: &mut [__m256d; VECS],
+    tail: &mut [f64],
+    ax: f64,
+    col_slice: &[f64],
+) {
+    if VECS > 0 {
+        let av = _mm256_set1_pd(ax);
+        for (a, c) in acc.iter_mut().zip(col_slice[..4 * VECS].as_chunks::<4>().0) {
+            *a = _mm256_fmadd_pd(av, loadu_pd4(c), *a);
+        }
+    }
+    if HAS_TAIL {
+        for (t, &c) in tail.iter_mut().zip(&col_slice[4 * VECS..]) {
+            *t = ax.mul_add(c, *t);
+        }
+    }
+}
+
+/// Register-resident `4 * VECS + tail`-row column-major strip keeping `y` in registers across
+/// `j = 0..x.len()` with 4-column unrolled nonzero checks in exact sequential FMA order.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn gemv_col_strip<const VECS: usize, const HAS_TAIL: bool>(
+    beta: f64,
+    y_slice: &mut [f64],
+    alpha: f64,
+    a_data: &[f64],
+    lda: usize,
+    i0: usize,
+    x: &[f64],
+) {
+    let (v_part, s_part) = y_slice.split_at_mut(4 * VECS);
+    let y_vecs = v_part.as_chunks_mut::<4>().0;
+    let tail_len = if HAS_TAIL { s_part.len() } else { 0 };
+    let strip_len = 4 * VECS + tail_len;
+    let mut acc = [_mm256_setzero_pd(); VECS];
+    let mut tail_buf = [0.0_f64; 3];
+    let tail = &mut tail_buf[..tail_len];
+    if beta == 1.0 {
+        for (a, yv) in acc.iter_mut().zip(y_vecs.iter()) {
+            *a = loadu_pd4(yv);
+        }
+        if HAS_TAIL {
+            tail.copy_from_slice(s_part);
+        }
+    } else if beta != 0.0 {
+        let bv = _mm256_set1_pd(beta);
+        for (a, yv) in acc.iter_mut().zip(y_vecs.iter()) {
+            *a = _mm256_mul_pd(bv, loadu_pd4(yv));
+        }
+        if HAS_TAIL {
+            for (t, &s) in tail.iter_mut().zip(s_part.iter()) {
+                *t = beta * s;
+            }
+        }
+    }
+    let (x4, x_rem) = x.as_chunks::<4>();
+    for (blk, xq) in x4.iter().enumerate() {
+        let j0 = blk * 4;
+        let ax = [alpha * xq[0], alpha * xq[1], alpha * xq[2], alpha * xq[3]];
+        if ax.iter().all(|&v| v != 0.0) {
+            for (d, &axd) in ax.iter().enumerate() {
+                let b = (j0 + d) * lda + i0;
+                gemv_col_step::<VECS, HAS_TAIL>(&mut acc, tail, axd, &a_data[b..b + strip_len]);
+            }
+        } else {
+            for (d, &axd) in ax.iter().enumerate() {
+                if axd != 0.0 {
+                    let b = (j0 + d) * lda + i0;
+                    gemv_col_step::<VECS, HAS_TAIL>(&mut acc, tail, axd, &a_data[b..b + strip_len]);
+                }
+            }
+        }
+    }
+    for (d, &xj) in x_rem.iter().enumerate() {
+        let axj = alpha * xj;
+        if axj != 0.0 {
+            let b = (x4.len() * 4 + d) * lda + i0;
+            gemv_col_step::<VECS, HAS_TAIL>(&mut acc, tail, axj, &a_data[b..b + strip_len]);
+        }
+    }
+    for (yv, &a) in y_vecs.iter_mut().zip(acc.iter()) {
+        storeu_pd4(yv, a);
+    }
+    if HAS_TAIL {
+        s_part.copy_from_slice(tail);
+    }
+}
+
+/// 16-row strip-mined register-resident column-major GEMV for compact row counts (`m <= 64`,
+/// `lda <= 64`), fusing any `1..=3` scalar tail rows into the final strip to avoid extra sweeps.
+#[target_feature(enable = "avx2,fma")]
+fn gemv_col_small_m(beta: f64, y: &mut [f64], alpha: f64, a_data: &[f64], lda: usize, x: &[f64]) {
+    let m = y.len();
+    let mut i0 = 0_usize;
+    while m - i0 >= 20 || (m - i0 == 16) {
+        gemv_col_strip::<4, false>(beta, &mut y[i0..i0 + 16], alpha, a_data, lda, i0, x);
+        i0 += 16;
+    }
+    let rem = m - i0;
+    if rem == 0 {
+        return;
+    }
+    let sub = &mut y[i0..m];
+    match (rem / 4, !rem.is_multiple_of(4)) {
+        (4, true) => gemv_col_strip::<4, true>(beta, sub, alpha, a_data, lda, i0, x),
+        (3, false) => gemv_col_strip::<3, false>(beta, sub, alpha, a_data, lda, i0, x),
+        (3, true) => gemv_col_strip::<3, true>(beta, sub, alpha, a_data, lda, i0, x),
+        (2, false) => gemv_col_strip::<2, false>(beta, sub, alpha, a_data, lda, i0, x),
+        (2, true) => gemv_col_strip::<2, true>(beta, sub, alpha, a_data, lda, i0, x),
+        (1, false) => gemv_col_strip::<1, false>(beta, sub, alpha, a_data, lda, i0, x),
+        (1, true) => gemv_col_strip::<1, true>(beta, sub, alpha, a_data, lda, i0, x),
+        (0, true) => gemv_col_strip::<0, true>(beta, sub, alpha, a_data, lda, i0, x),
+        _ => {}
+    }
+}
+
 /// Column-major 4-column register-blocked AVX2+FMA `y <- beta * y + alpha * A * x`.
 #[target_feature(enable = "avx2,fma")]
 fn gemv_col_avx2_fma(
@@ -501,13 +598,22 @@ fn gemv_col_avx2_fma(
     m: usize,
     x: &[f64],
 ) {
+    if alpha == 0.0 || x.is_empty() || m == 0 {
+        if beta == 0.0 {
+            y.fill(0.0);
+        } else if beta != 1.0 {
+            scal_avx2_fma(beta, y);
+        }
+        return;
+    }
+    if m <= 64 && lda <= 64 {
+        gemv_col_small_m(beta, &mut y[..m], alpha, a_data, lda, x);
+        return;
+    }
     if beta == 0.0 {
         y.fill(0.0);
     } else if beta != 1.0 {
         scal_avx2_fma(beta, y);
-    }
-    if alpha == 0.0 || x.is_empty() || m == 0 {
-        return;
     }
     let _ = gemv_col_body::<false>(y, alpha, a_data, lda, m, x);
 }
@@ -559,95 +665,46 @@ fn gemv_col_checked_avx2_fma(
 
 const GEMV_LONG_ROW: usize = 256;
 
-/// Eight-row AVX2+FMA inner loop unrolled by `8` columns (`2` YMM vectors of `x`
-/// reused across `8` rows per iteration). `8` independent FMA accumulators
-/// saturate dual-issue 4-cycle FMA pipes while `2` independent flag accumulators
-/// break the serial `vpor` chain without spilling any YMM registers.
+/// `ROWS`-row (`4` or `8`) AVX2+FMA inner loop unrolled by `8` columns (`2` YMM vectors of `x`
+/// reused across `ROWS` rows per iteration) with `2` independent flag lanes.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn gemv_block8_w8<const CHECK: bool>(
+fn gemv_block_w8<const ROWS: usize, const CHECK: bool>(
     x: &[[f64; 8]],
-    rows: [&[[f64; 8]]; 8],
-    acc: &mut [__m256d; 8],
+    rows: [&[[f64; 8]]; ROWS],
+    acc: &mut [__m256d; ROWS],
 ) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::{
         _mm256_add_epi64, _mm256_castpd_si256, _mm256_or_si256, _mm256_set1_epi64x,
         _mm256_setzero_si256,
     };
-    let [r0, r1, r2, r3, r4, r5, r6, r7] = rows;
+    let n_blk = x.len();
+    if rows.iter().any(|row| row.len() < n_blk) {
+        return _mm256_setzero_si256();
+    }
     let neg_first = _mm256_set1_epi64x(-GEMV_CHECK_FIRST);
-    let [
-        mut a0,
-        mut a1,
-        mut a2,
-        mut a3,
-        mut a4,
-        mut a5,
-        mut a6,
-        mut a7,
-    ] = *acc;
+    let mut a = *acc;
     let mut f0 = _mm256_setzero_si256();
     let mut f1 = _mm256_setzero_si256();
-
-    for ((((((((xb, b0), b1), b2), b3), b4), b5), b6), b7) in x
-        .iter()
-        .zip(r0.iter())
-        .zip(r1.iter())
-        .zip(r2.iter())
-        .zip(r3.iter())
-        .zip(r4.iter())
-        .zip(r5.iter())
-        .zip(r6.iter())
-        .zip(r7.iter())
-    {
+    for (step, xb) in x.iter().enumerate() {
         let xc = xb.as_chunks::<4>().0;
-        let cols = [b0, b1, b2, b3, b4, b5, b6, b7].map(|b| b.as_chunks::<4>().0);
-        for p in 0..2 {
-            let xv = loadu_pd4(&xc[p]);
-            let v0 = loadu_pd4(&cols[0][p]);
-            a0 = _mm256_fmadd_pd(v0, xv, a0);
-            if CHECK {
-                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v0), neg_first));
-            }
-            let v1 = loadu_pd4(&cols[1][p]);
-            a1 = _mm256_fmadd_pd(v1, xv, a1);
-            if CHECK {
-                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v1), neg_first));
-            }
-            let v2 = loadu_pd4(&cols[2][p]);
-            a2 = _mm256_fmadd_pd(v2, xv, a2);
-            if CHECK {
-                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v2), neg_first));
-            }
-            let v3 = loadu_pd4(&cols[3][p]);
-            a3 = _mm256_fmadd_pd(v3, xv, a3);
-            if CHECK {
-                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v3), neg_first));
-            }
-            let v4 = loadu_pd4(&cols[4][p]);
-            a4 = _mm256_fmadd_pd(v4, xv, a4);
-            if CHECK {
-                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v4), neg_first));
-            }
-            let v5 = loadu_pd4(&cols[5][p]);
-            a5 = _mm256_fmadd_pd(v5, xv, a5);
-            if CHECK {
-                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v5), neg_first));
-            }
-            let v6 = loadu_pd4(&cols[6][p]);
-            a6 = _mm256_fmadd_pd(v6, xv, a6);
-            if CHECK {
-                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v6), neg_first));
-            }
-            let v7 = loadu_pd4(&cols[7][p]);
-            a7 = _mm256_fmadd_pd(v7, xv, a7);
-            if CHECK {
-                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v7), neg_first));
+        for (p, x4) in xc.iter().enumerate() {
+            let xv = loadu_pd4(x4);
+            for r in 0..ROWS {
+                let v = loadu_pd4(&rows[r][step].as_chunks::<4>().0[p]);
+                a[r] = _mm256_fmadd_pd(v, xv, a[r]);
+                if CHECK {
+                    let s = _mm256_add_epi64(_mm256_castpd_si256(v), neg_first);
+                    if (r & 1) == 0 {
+                        f0 = _mm256_or_si256(f0, s);
+                    } else {
+                        f1 = _mm256_or_si256(f1, s);
+                    }
+                }
             }
         }
     }
-
-    *acc = [a0, a1, a2, a3, a4, a5, a6, a7];
+    *acc = a;
     if CHECK {
         _mm256_or_si256(f0, f1)
     } else {
@@ -655,81 +712,18 @@ fn gemv_block8_w8<const CHECK: bool>(
     }
 }
 
-/// Four-row AVX2+FMA inner loop unrolled by `8` columns (`2` YMM vectors of `x`
-/// reused across `4` rows per iteration) with `4` independent flag lanes.
+/// Shared row-tile dot-product driver for `ROWS` (`4` or `8`, `GROUPS = ROWS / 4`) consecutive
+/// rows, preserving exact `dot_scalar_4way` reduction order across alignment peeling and tails
+/// with zero intermediate stack round-trips.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn gemv_block4_w8<const CHECK: bool>(
-    x: &[[f64; 8]],
-    rows: [&[[f64; 8]]; 4],
-    acc: &mut [__m256d; 4],
-) -> std::arch::x86_64::__m256i {
-    use std::arch::x86_64::{
-        _mm256_add_epi64, _mm256_castpd_si256, _mm256_or_si256, _mm256_set1_epi64x,
-        _mm256_setzero_si256,
-    };
-    let [r0, r1, r2, r3] = rows;
-    let neg_first = _mm256_set1_epi64x(-GEMV_CHECK_FIRST);
-    let [mut a0, mut a1, mut a2, mut a3] = *acc;
-    let mut f0 = _mm256_setzero_si256();
-    let mut f1 = _mm256_setzero_si256();
-    let mut f2 = _mm256_setzero_si256();
-    let mut f3 = _mm256_setzero_si256();
-
-    for ((((xb, b0), b1), b2), b3) in x
-        .iter()
-        .zip(r0.iter())
-        .zip(r1.iter())
-        .zip(r2.iter())
-        .zip(r3.iter())
-    {
-        let xc = xb.as_chunks::<4>().0;
-        let cols = [b0, b1, b2, b3].map(|b| b.as_chunks::<4>().0);
-        for p in 0..2 {
-            let xv = loadu_pd4(&xc[p]);
-            let v0 = loadu_pd4(&cols[0][p]);
-            let v1 = loadu_pd4(&cols[1][p]);
-            let v2 = loadu_pd4(&cols[2][p]);
-            let v3 = loadu_pd4(&cols[3][p]);
-            a0 = _mm256_fmadd_pd(v0, xv, a0);
-            a1 = _mm256_fmadd_pd(v1, xv, a1);
-            a2 = _mm256_fmadd_pd(v2, xv, a2);
-            a3 = _mm256_fmadd_pd(v3, xv, a3);
-            if CHECK {
-                f0 = _mm256_or_si256(f0, _mm256_add_epi64(_mm256_castpd_si256(v0), neg_first));
-                f1 = _mm256_or_si256(f1, _mm256_add_epi64(_mm256_castpd_si256(v1), neg_first));
-                f2 = _mm256_or_si256(f2, _mm256_add_epi64(_mm256_castpd_si256(v2), neg_first));
-                f3 = _mm256_or_si256(f3, _mm256_add_epi64(_mm256_castpd_si256(v3), neg_first));
-            }
-        }
-    }
-
-    *acc = [a0, a1, a2, a3];
-    if CHECK {
-        _mm256_or_si256(_mm256_or_si256(f0, f1), _mm256_or_si256(f2, f3))
-    } else {
-        _mm256_setzero_si256()
-    }
-}
-
-/// Shared row-tile dot-product driver for `ROWS` (`4` or `8`) consecutive rows,
-/// preserving exact `dot_scalar_4way` reduction order across alignment peeling
-/// and tail lengths. When `CHECK` is true, certifies every entry in all `ROWS`
-/// rows is `ordinary`, returning `None` otherwise.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn gemv_dots<const ROWS: usize, const CHECK: bool>(
+fn gemv_dots<const ROWS: usize, const GROUPS: usize, const CHECK: bool>(
     data: &[f64],
     i: usize,
     lda: usize,
     x: &[f64],
     lead: usize,
-    block_loop: impl FnOnce(
-        &[[f64; 8]],
-        [&[[f64; 8]]; ROWS],
-        &mut [__m256d; ROWS],
-    ) -> std::arch::x86_64::__m256i,
-) -> Option<[f64; ROWS]> {
+) -> Option<[__m256d; GROUPS]> {
     use std::arch::x86_64::{
         _mm256_add_epi64, _mm256_and_pd, _mm256_andnot_pd, _mm256_blendv_pd, _mm256_castpd_si256,
         _mm256_castsi256_pd, _mm256_cmpgt_epi64, _mm256_or_si256, _mm256_set1_epi64x,
@@ -760,7 +754,7 @@ fn gemv_dots<const ROWS: usize, const CHECK: bool>(
 
     let (blocks, rest) = x[lead..end].as_chunks::<8>();
     let strips = rows.map(|row| row[lead..end].as_chunks::<8>());
-    let mut flags = block_loop(blocks, strips.map(|s| s.0), &mut acc);
+    let mut flags = gemv_block_w8::<ROWS, CHECK>(blocks, strips.map(|s| s.0), &mut acc);
 
     if let Some(chunk) = rest.first_chunk::<4>() {
         let xv = loadu_pd4(chunk);
@@ -798,32 +792,34 @@ fn gemv_dots<const ROWS: usize, const CHECK: bool>(
         }
     }
 
-    let mut tails = [0.0; ROWS];
-    for (p, &xv) in x[full..].iter().enumerate() {
-        for r in 0..ROWS {
-            tails[r] = rows[r][full + p].mul_add(xv, tails[r]);
+    let mut out = [_mm256_setzero_pd(); GROUPS];
+    if full < n {
+        let mut tails = [0.0; ROWS];
+        for (p, &xv) in x[full..].iter().enumerate() {
+            for r in 0..ROWS {
+                tails[r] = rows[r][full + p].mul_add(xv, tails[r]);
+            }
         }
-    }
-    let mut out = [0.0; ROWS];
-    for (k, (dst, tail)) in out
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(tails.as_chunks::<4>().0)
-        .enumerate()
-    {
-        let t = k * 4;
-        let sums = hsum4_pd(acc[t], acc[t + 1], acc[t + 2], acc[t + 3]);
-        storeu_pd4(dst, _mm256_add_pd(loadu_pd4(&sums), loadu_pd4(tail)));
+        for (k, tail) in tails.as_chunks::<4>().0.iter().enumerate() {
+            let t = k * 4;
+            out[k] = _mm256_add_pd(
+                hsum4_vec(acc[t], acc[t + 1], acc[t + 2], acc[t + 3]),
+                loadu_pd4(tail),
+            );
+        }
+    } else {
+        for (k, slot) in out.iter_mut().enumerate() {
+            let t = k * 4;
+            *slot = hsum4_vec(acc[t], acc[t + 1], acc[t + 2], acc[t + 3]);
+        }
     }
     Some(out)
 }
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn scale_dots4(dots: &[f64; 4], y_old: Option<&[f64; 4]>, alpha: f64, beta: f64) -> __m256d {
+fn scale_dots4(dv: __m256d, y_old: Option<&[f64; 4]>, alpha: f64, beta: f64) -> __m256d {
     let av = _mm256_set1_pd(alpha);
-    let dv = loadu_pd4(dots);
     if beta == 0.0 {
         _mm256_mul_pd(av, dv)
     } else if let Some(prev) = y_old {
@@ -834,6 +830,65 @@ fn scale_dots4(dots: &[f64; 4], y_old: Option<&[f64; 4]>, alpha: f64, beta: f64)
         }
     } else {
         _mm256_mul_pd(av, dv)
+    }
+}
+
+/// Register-resident small-`n` (`n <= 32`) row-major GEMV keeping `x` in YMM registers across
+/// all `y.len()` rows while preserving exact `dot_scalar_4way` 4-lane reduction order (`0`-ULP).
+#[target_feature(enable = "avx2,fma")]
+fn gemv_row_small_n(beta: f64, y: &mut [f64], alpha: f64, a_data: &[f64], lda: usize, x: &[f64]) {
+    let n = x.len();
+    let (x4, x_rem) = x.as_chunks::<4>();
+    let q = x4.len();
+    let mut xv = [_mm256_setzero_pd(); 8];
+    for (dst, src) in xv.iter_mut().zip(x4) {
+        *dst = loadu_pd4(src);
+    }
+    let full = q * 4;
+    let mut i = 0;
+    while i + 4 <= y.len() {
+        let r0 = &a_data[i * lda..i * lda + n];
+        let r1 = &a_data[(i + 1) * lda..(i + 1) * lda + n];
+        let r2 = &a_data[(i + 2) * lda..(i + 2) * lda + n];
+        let r3 = &a_data[(i + 3) * lda..(i + 3) * lda + n];
+        let (c0, c1, c2, c3) = (
+            r0.as_chunks::<4>().0,
+            r1.as_chunks::<4>().0,
+            r2.as_chunks::<4>().0,
+            r3.as_chunks::<4>().0,
+        );
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm256_setzero_pd(),
+            _mm256_setzero_pd(),
+            _mm256_setzero_pd(),
+            _mm256_setzero_pd(),
+        );
+        for (&xvp, (((v0, v1), v2), v3)) in xv[..q].iter().zip(c0.iter().zip(c1).zip(c2).zip(c3)) {
+            a0 = _mm256_fmadd_pd(loadu_pd4(v0), xvp, a0);
+            a1 = _mm256_fmadd_pd(loadu_pd4(v1), xvp, a1);
+            a2 = _mm256_fmadd_pd(loadu_pd4(v2), xvp, a2);
+            a3 = _mm256_fmadd_pd(loadu_pd4(v3), xvp, a3);
+        }
+        let mut dv = hsum4_vec(a0, a1, a2, a3);
+        if !x_rem.is_empty() {
+            let mut t = [0.0; 4];
+            for (p, &xt) in x_rem.iter().enumerate() {
+                t[0] = r0[full + p].mul_add(xt, t[0]);
+                t[1] = r1[full + p].mul_add(xt, t[1]);
+                t[2] = r2[full + p].mul_add(xt, t[2]);
+                t[3] = r3[full + p].mul_add(xt, t[3]);
+            }
+            dv = _mm256_add_pd(dv, loadu_pd4(&t));
+        }
+        let dst = &mut y[i..i + 4].as_chunks_mut::<4>().0[0];
+        let v = scale_dots4(dv, (beta != 0.0).then_some(&*dst), alpha, beta);
+        storeu_pd4(dst, v);
+        i += 4;
+    }
+    while i < y.len() {
+        let s = dot_avx2_fma(&a_data[i * lda..i * lda + n], x);
+        super::x86_avx2_direct::commit_scalar_entry(&mut y[i], s, alpha, beta, true);
+        i += 1;
     }
 }
 
@@ -849,6 +904,10 @@ fn gemv_row_avx2_fma(beta: f64, y: &mut [f64], alpha: f64, a_data: &[f64], lda: 
         }
         return;
     }
+    if n <= 32 {
+        gemv_row_small_n(beta, y, alpha, a_data, lda, x);
+        return;
+    }
 
     let lead = if n >= GEMV_LONG_ROW && lda.is_multiple_of(4) {
         a_data.as_ptr().align_offset(32) % 4
@@ -857,27 +916,22 @@ fn gemv_row_avx2_fma(beta: f64, y: &mut [f64], alpha: f64, a_data: &[f64], lda: 
     };
     let mut i = 0;
     while i + 8 <= y.len() {
-        let Some(dots) = gemv_dots::<8, false>(a_data, i, lda, x, lead, |bx, br, acc| {
-            gemv_block8_w8::<false>(bx, br, acc)
-        }) else {
+        let Some(dots) = gemv_dots::<8, 2, false>(a_data, i, lda, x, lead) else {
             return;
         };
-        let d = dots.as_chunks::<4>().0;
         let dsts = y[i..i + 8].as_chunks_mut::<4>().0;
         for k in 0..2 {
-            let v = scale_dots4(&d[k], (beta != 0.0).then_some(&dsts[k]), alpha, beta);
+            let v = scale_dots4(dots[k], (beta != 0.0).then_some(&dsts[k]), alpha, beta);
             storeu_pd4(&mut dsts[k], v);
         }
         i += 8;
     }
     if i + 4 <= y.len() {
-        let Some(dots) = gemv_dots::<4, false>(a_data, i, lda, x, lead, |bx, br, acc| {
-            gemv_block4_w8::<false>(bx, br, acc)
-        }) else {
+        let Some([dots]) = gemv_dots::<4, 1, false>(a_data, i, lda, x, lead) else {
             return;
         };
         let dst = &mut y[i..i + 4].as_chunks_mut::<4>().0[0];
-        let v = scale_dots4(&dots, (beta != 0.0).then_some(&*dst), alpha, beta);
+        let v = scale_dots4(dots, (beta != 0.0).then_some(&*dst), alpha, beta);
         storeu_pd4(dst, v);
         i += 4;
     }
@@ -920,12 +974,9 @@ fn gemv_row_checked_avx2_fma(
     };
     let mut i = 0;
     while i + 8 <= y_in.len() {
-        let Some(dots) = gemv_dots::<8, true>(a_data, i, lda, x, lead, |bx, br, acc| {
-            gemv_block8_w8::<true>(bx, br, acc)
-        }) else {
+        let Some(dots) = gemv_dots::<8, 2, true>(a_data, i, lda, x, lead) else {
             return false;
         };
-        let d = dots.as_chunks::<4>().0;
         let prevs = y_in[i..i + 8].as_chunks::<4>().0;
         for (k, dst_chunk) in staged[i..i + 8]
             .as_chunks_mut::<4>()
@@ -933,7 +984,7 @@ fn gemv_row_checked_avx2_fma(
             .iter_mut()
             .enumerate()
         {
-            let v = scale_dots4(&d[k], (beta != 0.0).then_some(&prevs[k]), alpha, beta);
+            let v = scale_dots4(dots[k], (beta != 0.0).then_some(&prevs[k]), alpha, beta);
             let mut tmp = [0.0_f64; 4];
             storeu_pd4(&mut tmp, v);
             for (slot, val) in dst_chunk.iter_mut().zip(tmp) {
@@ -943,13 +994,11 @@ fn gemv_row_checked_avx2_fma(
         i += 8;
     }
     if i + 4 <= y_in.len() {
-        let Some(dots) = gemv_dots::<4, true>(a_data, i, lda, x, lead, |bx, br, acc| {
-            gemv_block4_w8::<true>(bx, br, acc)
-        }) else {
+        let Some([dots]) = gemv_dots::<4, 1, true>(a_data, i, lda, x, lead) else {
             return false;
         };
         let prev = (beta != 0.0).then(|| &y_in[i..i + 4].as_chunks::<4>().0[0]);
-        let v = scale_dots4(&dots, prev, alpha, beta);
+        let v = scale_dots4(dots, prev, alpha, beta);
         let mut tmp = [0.0_f64; 4];
         storeu_pd4(&mut tmp, v);
         for (slot, val) in staged[i..i + 4].iter_mut().zip(tmp) {
@@ -1191,110 +1240,67 @@ fn symv_lower_row_avx2_fma(
     }
 }
 
-/// 4-way fused AVX2+FMA outer-product update `c0..c3 += s0..s3 * vec` reading `vec` once per 4
+/// 4-way fused AVX2+FMA outer-product update `cols[k] += s[k] * vec` reading `vec` once per 4
 /// target slices.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal 4-way GER primitive updates 4 disjoint slices from one broadcast vector."
-)]
-fn ger4_slices_avx2_fma(
-    vec: &[f64],
-    c0: &mut [f64],
-    c1: &mut [f64],
-    c2: &mut [f64],
-    c3: &mut [f64],
-    s0: f64,
-    s1: f64,
-    s2: f64,
-    s3: f64,
-) {
-    let vs0 = _mm256_set1_pd(s0);
-    let vs1 = _mm256_set1_pd(s1);
-    let vs2 = _mm256_set1_pd(s2);
-    let vs3 = _mm256_set1_pd(s3);
-
+fn ger4_slices_avx2_fma(vec: &[f64], cols: [&mut [f64]; 4], s: [f64; 4]) {
+    let vs = [
+        _mm256_set1_pd(s[0]),
+        _mm256_set1_pd(s[1]),
+        _mm256_set1_pd(s[2]),
+        _mm256_set1_pd(s[3]),
+    ];
     let (v8, v_t) = vec.as_chunks::<8>();
-    let (c0_8, c0_t) = c0.as_chunks_mut::<8>();
-    let (c1_8, c1_t) = c1.as_chunks_mut::<8>();
-    let (c2_8, c2_t) = c2.as_chunks_mut::<8>();
-    let (c3_8, c3_t) = c3.as_chunks_mut::<8>();
-
-    for ((((vb, b0), b1), b2), b3) in v8
-        .iter()
-        .zip(c0_8.iter_mut())
-        .zip(c1_8.iter_mut())
-        .zip(c2_8.iter_mut())
-        .zip(c3_8.iter_mut())
-    {
-        let (vc, _) = vb.as_chunks::<4>();
-        let (a0, _) = b0.as_chunks_mut::<4>();
-        let (a1, _) = b1.as_chunks_mut::<4>();
-        let (a2, _) = b2.as_chunks_mut::<4>();
-        let (a3, _) = b3.as_chunks_mut::<4>();
-
-        let x0 = loadu_pd4(&vc[0]);
-        let x1 = loadu_pd4(&vc[1]);
-
-        let r00 = _mm256_fmadd_pd(vs0, x0, loadu_pd4(&a0[0]));
-        let r01 = _mm256_fmadd_pd(vs0, x1, loadu_pd4(&a0[1]));
-        storeu_pd4(&mut a0[0], r00);
-        storeu_pd4(&mut a0[1], r01);
-
-        let r10 = _mm256_fmadd_pd(vs1, x0, loadu_pd4(&a1[0]));
-        let r11 = _mm256_fmadd_pd(vs1, x1, loadu_pd4(&a1[1]));
-        storeu_pd4(&mut a1[0], r10);
-        storeu_pd4(&mut a1[1], r11);
-
-        let r20 = _mm256_fmadd_pd(vs2, x0, loadu_pd4(&a2[0]));
-        let r21 = _mm256_fmadd_pd(vs2, x1, loadu_pd4(&a2[1]));
-        storeu_pd4(&mut a2[0], r20);
-        storeu_pd4(&mut a2[1], r21);
-
-        let r30 = _mm256_fmadd_pd(vs3, x0, loadu_pd4(&a3[0]));
-        let r31 = _mm256_fmadd_pd(vs3, x1, loadu_pd4(&a3[1]));
-        storeu_pd4(&mut a3[0], r30);
-        storeu_pd4(&mut a3[1], r31);
+    let [c0, c1, c2, c3] = cols.map(|c| c.as_chunks_mut::<8>());
+    for (step, vb) in v8.iter().enumerate() {
+        let vc = vb.as_chunks::<4>().0;
+        let (x0, x1) = (loadu_pd4(&vc[0]), loadu_pd4(&vc[1]));
+        for (k, blk) in [
+            &mut c0.0[step],
+            &mut c1.0[step],
+            &mut c2.0[step],
+            &mut c3.0[step],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = blk.as_chunks_mut::<4>().0;
+            let r0 = _mm256_fmadd_pd(vs[k], x0, loadu_pd4(&a[0]));
+            let r1 = _mm256_fmadd_pd(vs[k], x1, loadu_pd4(&a[1]));
+            storeu_pd4(&mut a[0], r0);
+            storeu_pd4(&mut a[1], r1);
+        }
     }
-
     let (v4, v_r) = v_t.as_chunks::<4>();
-    let (c0_4, c0_r) = c0_t.as_chunks_mut::<4>();
-    let (c1_4, c1_r) = c1_t.as_chunks_mut::<4>();
-    let (c2_4, c2_r) = c2_t.as_chunks_mut::<4>();
-    let (c3_4, c3_r) = c3_t.as_chunks_mut::<4>();
-
-    for ((((vv, a0), a1), a2), a3) in v4
-        .iter()
-        .zip(c0_4.iter_mut())
-        .zip(c1_4.iter_mut())
-        .zip(c2_4.iter_mut())
-        .zip(c3_4.iter_mut())
-    {
+    let [t0, t1, t2, t3] = [c0.1, c1.1, c2.1, c3.1].map(|c| c.as_chunks_mut::<4>());
+    for (step, vv) in v4.iter().enumerate() {
         let xv = loadu_pd4(vv);
-        let r0 = _mm256_fmadd_pd(vs0, xv, loadu_pd4(a0));
-        let r1 = _mm256_fmadd_pd(vs1, xv, loadu_pd4(a1));
-        let r2 = _mm256_fmadd_pd(vs2, xv, loadu_pd4(a2));
-        let r3 = _mm256_fmadd_pd(vs3, xv, loadu_pd4(a3));
-        storeu_pd4(a0, r0);
-        storeu_pd4(a1, r1);
-        storeu_pd4(a2, r2);
-        storeu_pd4(a3, r3);
+        for (k, dst) in [
+            &mut t0.0[step],
+            &mut t1.0[step],
+            &mut t2.0[step],
+            &mut t3.0[step],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = _mm256_fmadd_pd(vs[k], xv, loadu_pd4(dst));
+            storeu_pd4(dst, r);
+        }
     }
-
     for (p, &xv) in v_r.iter().enumerate() {
-        c0_r[p] = s0.mul_add(xv, c0_r[p]);
-        c1_r[p] = s1.mul_add(xv, c1_r[p]);
-        c2_r[p] = s2.mul_add(xv, c2_r[p]);
-        c3_r[p] = s3.mul_add(xv, c3_r[p]);
+        t0.1[p] = s[0].mul_add(xv, t0.1[p]);
+        t1.1[p] = s[1].mul_add(xv, t1.1[p]);
+        t2.1[p] = s[2].mul_add(xv, t2.1[p]);
+        t3.1[p] = s[3].mul_add(xv, t3.1[p]);
     }
 }
 
 /// Rank-1 outer-product update `A <- A + alpha * x * y^T` for column-major or row-major `A`.
 #[target_feature(enable = "avx2,fma")]
 fn ger_avx2_fma(alpha: f64, x: &[f64], y: &[f64], a: &mut MatMut<'_, f64>) -> bool {
-    let m = a.nrows();
-    let n = a.ncols();
+    let (m, n) = (a.nrows(), a.ncols());
     if m == 0 || n == 0 || alpha == 0.0 {
         return true;
     }
@@ -1302,19 +1308,18 @@ fn ger_avx2_fma(alpha: f64, x: &[f64], y: &[f64], a: &mut MatMut<'_, f64>) -> bo
     if a.is_col_major() && (a.row_stride() == 1 || m == 1) {
         let mut j = 0_usize;
         while j + 4 <= n {
-            let ay0 = alpha * y[j];
-            let ay1 = alpha * y[j + 1];
-            let ay2 = alpha * y[j + 2];
-            let ay3 = alpha * y[j + 3];
-            if ay0 != 0.0
-                && ay1 != 0.0
-                && ay2 != 0.0
-                && ay3 != 0.0
-                && let Some([c0, c1, c2, c3]) = a.col_slices_4_mut(0, j, m)
+            let ay = [
+                alpha * y[j],
+                alpha * y[j + 1],
+                alpha * y[j + 2],
+                alpha * y[j + 3],
+            ];
+            if ay.iter().all(|&v| v != 0.0)
+                && let Some(cols) = a.col_slices_4_mut(0, j, m)
             {
-                ger4_slices_avx2_fma(x, c0, c1, c2, c3, ay0, ay1, ay2, ay3);
+                ger4_slices_avx2_fma(x, cols, ay);
             } else {
-                for (d, &ayd) in [ay0, ay1, ay2, ay3].iter().enumerate() {
+                for (d, &ayd) in ay.iter().enumerate() {
                     if ayd != 0.0 {
                         let Some(col) = a.col_slice_mut(0, j + d, m) else {
                             return false;
@@ -1341,19 +1346,18 @@ fn ger_avx2_fma(alpha: f64, x: &[f64], y: &[f64], a: &mut MatMut<'_, f64>) -> bo
     if a.is_row_major() && (a.col_stride() == 1 || n == 1) {
         let mut i = 0_usize;
         while i + 4 <= m {
-            let ax0 = alpha * x[i];
-            let ax1 = alpha * x[i + 1];
-            let ax2 = alpha * x[i + 2];
-            let ax3 = alpha * x[i + 3];
-            if ax0 != 0.0
-                && ax1 != 0.0
-                && ax2 != 0.0
-                && ax3 != 0.0
-                && let Some([r0, r1, r2, r3]) = a.row_slices_4_mut(i, 0, n)
+            let ax = [
+                alpha * x[i],
+                alpha * x[i + 1],
+                alpha * x[i + 2],
+                alpha * x[i + 3],
+            ];
+            if ax.iter().all(|&v| v != 0.0)
+                && let Some(rows) = a.row_slices_4_mut(i, 0, n)
             {
-                ger4_slices_avx2_fma(y, r0, r1, r2, r3, ax0, ax1, ax2, ax3);
+                ger4_slices_avx2_fma(y, rows, ax);
             } else {
-                for (d, &axd) in [ax0, ax1, ax2, ax3].iter().enumerate() {
+                for (d, &axd) in ax.iter().enumerate() {
                     if axd != 0.0 {
                         let Some(row) = a.row_slice_mut(i + d, 0, n) else {
                             return false;
@@ -2029,6 +2033,64 @@ mod tests {
                         a_rm[(m, n - 1)] = saved;
                     } else {
                         a_cm[(m, n - 1)] = saved;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gemv_col_small_m_register_resident_matches_scalar_zero_ulp() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let ms: &[usize] = if cfg!(miri) {
+            &[1, 3, 4, 15, 16, 17]
+        } else {
+            &[1, 2, 3, 4, 7, 8, 12, 15, 16, 17, 20, 31, 32, 33, 63, 64, 65]
+        };
+        let n = if cfg!(miri) { 19 } else { 131 };
+        let mut x: Vec<f64> = (0..n)
+            .map(|j| ((j * 11 + 3) % 41) as f64 * 0.125 - 2.0)
+            .collect();
+        x[0] = 0.0;
+        x[n / 2] = -0.0;
+        for &m in ms {
+            for pad in [0_usize, 3] {
+                let lda = m + pad;
+                let a = Mat::from_fn(lda, n, |i, j| {
+                    if i >= m {
+                        f64::NAN
+                    } else {
+                        ((i * 17 + j * 13 + 5) % 53) as f64 * 0.0625 - 1.5
+                    }
+                });
+                let view = a.as_ref().subrows(0, m).unwrap();
+                for beta in [0.0, 1.0, -0.75] {
+                    let y0: Vec<f64> = (0..m)
+                        .map(|i| {
+                            if beta == 0.0 {
+                                f64::NAN
+                            } else {
+                                (i as f64) * 0.25 - 1.0
+                            }
+                        })
+                        .collect();
+                    let mut got = y0.clone();
+                    assert!(try_gemv_avx2(beta, &mut got, -1.375, view, &x));
+                    for i in 0..m {
+                        let mut want = if beta == 0.0 { 0.0 } else { beta * y0[i] };
+                        for j in 0..n {
+                            let axj = -1.375 * x[j];
+                            if axj != 0.0 {
+                                want = axj.mul_add(view[(i, j)], want);
+                            }
+                        }
+                        assert_eq!(
+                            got[i].to_bits(),
+                            want.to_bits(),
+                            "m={m} lda={lda} beta={beta} i={i}"
+                        );
                     }
                 }
             }

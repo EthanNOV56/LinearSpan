@@ -91,6 +91,10 @@ fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]
     if crate::simd::try_gemv_avx2(beta, y, alpha, a, x) {
         return Ok(());
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    if crate::simd::try_gemv_neon(beta, y, alpha, a, x) {
+        return Ok(());
+    }
 
     if a.is_row_major() {
         if let Some(flat) = a.try_as_row_major_slice() {

@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 
 use linearspan_core::{
     Col, Error, MatRef, Result, Workspace,
-    exact::{scaled_triple_sum, sum_scaled_triple_products},
+    exact::{dd_add_with_err, scaled_triple_sum, sum_scaled_triple_products, two_prod, two_sum},
     norm::scale_by_pow2_exp,
     validate_finite_mat_named, validate_finite_slice_named,
 };
@@ -19,19 +19,45 @@ use crate::blas3::check_factor_size;
 
 // Nonzero magnitudes in [2^-150, 2^150) keep every intermediate product in
 // `t = B * v`, `alpha * B^T * t`, `alpha * t_k^2`, and `d_i * v_i^2` strictly
-// normal (>= 2^-1010) and bounded (< 2^872 across any valid MatRef).
+// normal (>= 2^-1010) and bounded (< 2^930 across any valid MatRef).
 const SAFE_FIRST: u64 = (1023 - 150) << 52;
 const SAFE_END: u64 = (1023 + 150) << 52;
 
 /// Stack scratch threshold (in `f64` elements) for workspace-free convenience calls.
 const STACK_SCRATCH_LEN: usize = 64;
 
-/// Cancellation threshold above which `fast_quad_form` replays the exact fixed-point reduction.
+/// Outer cancellation threshold above which Tier 1 hands off to Tier 2 EFT.
 const MAX_FAST_QUAD_CANCEL: f64 = 32.0;
 
-/// Maximum certified intra-row Wilkinson error bound (in units of `u = 2^-53`) accepted by
-/// `fast_quad_form` before falling back to `exact_quad_form` (`2^14 * u = 2^-39 < 2e-12`).
+/// Maximum certified end-to-end error bound (in units of `u = 2^-53`) accepted by Tier 1
+/// before handing off to Tier 2 EFT (`2^14 * u = 2^-39 < 1.82e-12`).
 const MAX_FAST_ROW_ERR_UNITS: f64 = 16_384.0;
+
+/// Conservative safety factor strictly exceeding `(1 - 74*u)^-3 / (1 - 8*u)` for floating-point
+/// evaluation of the Tier 1 error bound across all addressable `K, N < 2^60`.
+const CERT_SAFETY: f64 = 1.000_000_1;
+
+/// Certified pre-rounding relative error ceiling (`2^-44 < 5.69e-14`) for Tier 2 EFT before
+/// handing off to Tier 3 exact fixed-point replay.
+const TIER2_REL_BOUND: f64 = f64::from_bits((1023 - 44) << 52);
+
+/// Maximum `Dot2` lane length for certified second-order Tier 2 error bounds (`2^26`).
+const TIER2_MAX_STEPS: f64 = 67_108_864.0;
+
+/// Block length for 16-lane row-oriented & diagonal binary-tree reductions.
+const ROW_BLK: usize = 128;
+
+/// Row strip height for column-oriented binary-tree reductions (`16` rows -> `VecBinaryTree<16>`).
+const COL_ROW_STRIP: usize = 16;
+
+/// Column block width for column-oriented binary-tree reductions.
+const COL_J_BLK: usize = 32;
+
+/// Outer row-chunk size for 4-lane `sum_t2` / `sum_rt` / `sum_r2` binary-tree reductions.
+const K_BLK: usize = 64;
+
+/// Row strip height for column-oriented Tier 2 `Dot2` streaming.
+const EFT_COL_STRIP: usize = 16;
 
 /// Number of 64-bit limbs for an exact row dot product `S_k = (B * v)_k` in units of `2^-2148`.
 ///
@@ -52,14 +78,36 @@ enum DiagKind<'a> {
     Vector(&'a [f64]),
 }
 
-#[inline]
+#[inline(always)]
 fn in_safe_range(v: f64) -> bool {
     let bits = v.to_bits() & (u64::MAX >> 1);
     (bits == 0) | (bits.wrapping_sub(SAFE_FIRST) < SAFE_END - SAFE_FIRST)
 }
 
+#[inline(always)]
+fn slice_in_safe_range(values: &[f64]) -> bool {
+    let (blocks, rem) = values.as_chunks::<16>();
+    let mut ok = [true; 16];
+    for blk in blocks {
+        for (slot, &x) in ok.iter_mut().zip(blk) {
+            *slot &= in_safe_range(x);
+        }
+    }
+    let mut all = true;
+    for lane in ok {
+        all &= lane;
+    }
+    for &x in rem {
+        all &= in_safe_range(x);
+    }
+    all
+}
+
 fn safe_slice(name: &str, values: &[f64]) -> Result<bool> {
-    let safe = values.iter().fold(true, |ok, &x| ok & in_safe_range(x));
+    let safe = with_fma(
+        #[inline(always)]
+        || slice_in_safe_range(values),
+    );
     if !safe {
         validate_finite_slice_named(name, values)?;
     }
@@ -70,149 +118,431 @@ fn safe_matrix(name: &str, a: MatRef<'_, f64>) -> Result<bool> {
     if a.is_empty() {
         return Ok(true);
     }
-    if let Some(flat) = a.try_as_col_major_slice() {
-        return safe_slice(name, flat);
-    }
-    if let Some(flat) = a.try_as_row_major_slice() {
-        let safe = flat.iter().fold(true, |ok, &x| ok & in_safe_range(x));
-        if !safe {
-            validate_finite_mat_named(name, a)?;
-        }
-        return Ok(safe);
-    }
     let (nrows, ncols) = a.shape();
-    let cols = if a.col_stride() == 0 { 1 } else { ncols };
-    let rows = if a.row_stride() == 0 { 1 } else { nrows };
-    let mut safe = true;
-    for j in 0..cols {
-        for i in 0..rows {
-            let x = a[(i, j)];
-            if !x.is_finite() {
-                return Err(Error::NonFiniteInput {
-                    name: name.to_owned(),
-                    index: j * nrows + i,
-                });
+    let safe = if let Some(flat) = a
+        .try_as_col_major_slice()
+        .or_else(|| a.try_as_row_major_slice())
+    {
+        with_fma(
+            #[inline(always)]
+            || slice_in_safe_range(flat),
+        )
+    } else if let Some((data, ld)) = a.try_strided_col_major() {
+        with_fma(
+            #[inline(always)]
+            || (0..ncols).all(|j| slice_in_safe_range(&data[j * ld..j * ld + nrows])),
+        )
+    } else if let Some((data, ld)) = a.try_strided_row_major() {
+        with_fma(
+            #[inline(always)]
+            || (0..nrows).all(|i| slice_in_safe_range(&data[i * ld..i * ld + ncols])),
+        )
+    } else {
+        let cols = if a.col_stride() == 0 { 1 } else { ncols };
+        let rows = if a.row_stride() == 0 { 1 } else { nrows };
+        let mut ok = true;
+        for j in 0..cols {
+            for i in 0..rows {
+                let x = a[(i, j)];
+                if !x.is_finite() {
+                    return Err(Error::NonFiniteInput {
+                        name: name.to_owned(),
+                        index: j * nrows + i,
+                    });
+                }
+                ok &= in_safe_range(x);
             }
-            safe &= in_safe_range(x);
         }
+        return Ok(ok);
+    };
+    if !safe {
+        validate_finite_mat_named(name, a)?;
     }
     Ok(safe)
 }
 
-#[inline(always)]
-fn sum_squares_4way(x: &[f64]) -> f64 {
-    let mut s0 = 0.0_f64;
-    let mut s1 = 0.0_f64;
-    let mut s2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-    let (chunks, rem) = x.as_chunks::<4>();
-    for c in chunks {
-        s0 = c[0].mul_add(c[0], s0);
-        s1 = c[1].mul_add(c[1], s1);
-        s2 = c[2].mul_add(c[2], s2);
-        s3 = c[3].mul_add(c[3], s3);
-    }
-    let mut tail = 0.0_f64;
-    for &v in rem {
-        tail = v.mul_add(v, tail);
-    }
-    ((s0 + s1) + (s2 + s3)) + tail
-}
-
-#[inline(always)]
-fn signed_and_abs_dot_4way(row: &[f64], v: &[f64]) -> (f64, f64) {
-    let mut s0 = 0.0_f64;
-    let mut s1 = 0.0_f64;
-    let mut s2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-    let mut m0 = 0.0_f64;
-    let mut m1 = 0.0_f64;
-    let mut m2 = 0.0_f64;
-    let mut m3 = 0.0_f64;
-    let (cr, rr) = row.as_chunks::<4>();
-    let (cv, rv) = v.as_chunks::<4>();
-    for (ra, va) in cr.iter().zip(cv) {
-        s0 = ra[0].mul_add(va[0], s0);
-        s1 = ra[1].mul_add(va[1], s1);
-        s2 = ra[2].mul_add(va[2], s2);
-        s3 = ra[3].mul_add(va[3], s3);
-        m0 = ra[0].abs().mul_add(va[0].abs(), m0);
-        m1 = ra[1].abs().mul_add(va[1].abs(), m1);
-        m2 = ra[2].abs().mul_add(va[2].abs(), m2);
-        m3 = ra[3].abs().mul_add(va[3].abs(), m3);
-    }
-    let mut s_tail = 0.0_f64;
-    let mut m_tail = 0.0_f64;
-    for (&x, &y) in rr.iter().zip(rv) {
-        s_tail = x.mul_add(y, s_tail);
-        m_tail = x.abs().mul_add(y.abs(), m_tail);
-    }
-    (
-        ((s0 + s1) + (s2 + s3)) + s_tail,
-        ((m0 + m1) + (m2 + m3)) + m_tail,
-    )
-}
-
-#[inline(always)]
-fn accumulate_col_strip_4way(vj: f64, col: &[f64], t_strip: &mut [f64], r_strip: &mut [f64]) {
-    let vj_abs = vj.abs();
-    let (cc, rc) = col.as_chunks::<4>();
-    let (ct, rt) = t_strip.as_chunks_mut::<4>();
-    let (cr, rr) = r_strip.as_chunks_mut::<4>();
-    for ((ca, ta), ra) in cc.iter().zip(ct).zip(cr) {
-        ta[0] = vj.mul_add(ca[0], ta[0]);
-        ta[1] = vj.mul_add(ca[1], ta[1]);
-        ta[2] = vj.mul_add(ca[2], ta[2]);
-        ta[3] = vj.mul_add(ca[3], ta[3]);
-        ra[0] = vj_abs.mul_add(ca[0].abs(), ra[0]);
-        ra[1] = vj_abs.mul_add(ca[1].abs(), ra[1]);
-        ra[2] = vj_abs.mul_add(ca[2].abs(), ra[2]);
-        ra[3] = vj_abs.mul_add(ca[3].abs(), ra[3]);
-    }
-    for ((&c, t), r) in rc.iter().zip(rt).zip(rr) {
-        *t = vj.mul_add(c, *t);
-        *r = vj_abs.mul_add(c.abs(), *r);
+#[inline]
+fn ceil_log2(m: usize) -> usize {
+    if m <= 1 {
+        0
+    } else {
+        (usize::BITS - (m - 1).leading_zeros()) as usize
     }
 }
 
 #[inline]
-fn weighted_squares_4way(d: &[f64], v: &[f64]) -> (f64, f64) {
-    let mut s0 = 0.0_f64;
-    let mut s1 = 0.0_f64;
-    let mut s2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-    let mut a0 = 0.0_f64;
-    let mut a1 = 0.0_f64;
-    let mut a2 = 0.0_f64;
-    let mut a3 = 0.0_f64;
+fn h_b_row(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        n.min(ROW_BLK).div_ceil(16) + 4 + ceil_log2(n.div_ceil(ROW_BLK))
+    }
+}
 
-    let (cd, rem_d) = d.as_chunks::<4>();
-    let (cv, rem_v) = v.as_chunks::<4>();
-    for (dk, vk) in cd.iter().zip(cv) {
-        let q0 = vk[0] * vk[0];
-        let q1 = vk[1] * vk[1];
-        let q2 = vk[2] * vk[2];
-        let q3 = vk[3] * vk[3];
-        s0 = dk[0].mul_add(q0, s0);
-        s1 = dk[1].mul_add(q1, s1);
-        s2 = dk[2].mul_add(q2, s2);
-        s3 = dk[3].mul_add(q3, s3);
-        a0 = dk[0].abs().mul_add(q0, a0);
-        a1 = dk[1].abs().mul_add(q1, a1);
-        a2 = dk[2].abs().mul_add(q2, a2);
-        a3 = dk[3].abs().mul_add(q3, a3);
+#[inline]
+fn h_b_col(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        n.min(COL_J_BLK) + ceil_log2(n.div_ceil(COL_J_BLK))
     }
-    let mut s_tail = 0.0_f64;
-    let mut a_tail = 0.0_f64;
-    for (&di, &vi) in rem_d.iter().zip(rem_v) {
-        let q = vi * vi;
-        s_tail = di.mul_add(q, s_tail);
-        a_tail = di.abs().mul_add(q, a_tail);
+}
+
+#[inline]
+fn h_k(k: usize) -> usize {
+    if k == 0 {
+        0
+    } else {
+        k.min(K_BLK).div_ceil(4) + 2 + ceil_log2(k.div_ceil(K_BLK))
     }
-    (
-        ((s0 + s1) + (s2 + s3)) + s_tail,
-        ((a0 + a1) + (a2 + a3)) + a_tail,
-    )
+}
+
+#[inline]
+fn h_d(n: usize) -> usize {
+    h_b_row(n)
+}
+
+/// Componentwise `W`-lane online binary carry-tree reducer where every pushed leaf undergoes
+/// at most `ceil_log2(count)` additions (`0` heap allocations, stack-resident).
+struct VecBinaryTree<const W: usize> {
+    levels: [[f64; W]; usize::BITS as usize],
+    count: usize,
+}
+
+impl<const W: usize> VecBinaryTree<W> {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            levels: [[0.0; W]; usize::BITS as usize],
+            count: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, mut vals: [f64; W]) {
+        let level = self.count.trailing_ones() as usize;
+        for left in &self.levels[..level] {
+            for (dst, &src) in vals.iter_mut().zip(left) {
+                *dst += src;
+            }
+        }
+        self.levels[level] = vals;
+        self.count += 1;
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> [f64; W] {
+        let mut n = self.count;
+        if n == 0 {
+            return [0.0; W];
+        }
+        let mut vals = self.levels[n.trailing_zeros() as usize];
+        n &= n - 1;
+        while n != 0 {
+            let next = &self.levels[n.trailing_zeros() as usize];
+            for (dst, &src) in vals.iter_mut().zip(next) {
+                *dst += src;
+            }
+            n &= n - 1;
+        }
+        vals
+    }
+}
+
+/// Scalar online binary carry-tree reducer (`VecBinaryTree<1>`).
+struct BinaryTree(VecBinaryTree<1>);
+
+impl BinaryTree {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self(VecBinaryTree::new())
+    }
+
+    #[inline(always)]
+    fn push(&mut self, val: f64) {
+        self.0.push([val]);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> f64 {
+        self.0.finish()[0]
+    }
+}
+
+/// Outer `K_BLK = 64` 4-lane + `BinaryTree` accumulator for `(sum_t2, sum_rt, sum_r2)`.
+struct OuterQuadAccum {
+    trees: VecBinaryTree<3>,
+    t2: [f64; 4],
+    rt: [f64; 4],
+    r2: [f64; 4],
+    in_blk: usize,
+}
+
+impl OuterQuadAccum {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            trees: VecBinaryTree::new(),
+            t2: [0.0; 4],
+            rt: [0.0; 4],
+            r2: [0.0; 4],
+            in_blk: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, tk: f64, rk: f64) {
+        let lane = self.in_blk & 3;
+        self.t2[lane] = tk.mul_add(tk, self.t2[lane]);
+        self.rt[lane] = rk.mul_add(tk.abs(), self.rt[lane]);
+        self.r2[lane] = rk.mul_add(rk, self.r2[lane]);
+        self.in_blk += 1;
+        if self.in_blk == K_BLK {
+            self.flush();
+        }
+    }
+
+    #[inline(always)]
+    fn flush(&mut self) {
+        self.trees.push([
+            (self.t2[0] + self.t2[1]) + (self.t2[2] + self.t2[3]),
+            (self.rt[0] + self.rt[1]) + (self.rt[2] + self.rt[3]),
+            (self.r2[0] + self.r2[1]) + (self.r2[2] + self.r2[3]),
+        ]);
+        self.t2 = [0.0; 4];
+        self.rt = [0.0; 4];
+        self.r2 = [0.0; 4];
+        self.in_blk = 0;
+    }
+
+    #[inline(always)]
+    fn finish(mut self) -> (f64, f64, f64) {
+        if self.in_blk > 0 {
+            self.flush();
+        }
+        let [t2, rt, r2] = self.trees.finish();
+        (t2, rt, r2)
+    }
+}
+
+#[inline(always)]
+fn reduce16(s: [f64; 16]) -> f64 {
+    let g0 = (s[0] + s[1]) + (s[2] + s[3]);
+    let g1 = (s[4] + s[5]) + (s[6] + s[7]);
+    let g2 = (s[8] + s[9]) + (s[10] + s[11]);
+    let g3 = (s[12] + s[13]) + (s[14] + s[15]);
+    (g0 + g1) + (g2 + g3)
+}
+
+#[inline(always)]
+fn row_blk_16lane(row: &[f64], v: &[f64]) -> (f64, f64) {
+    let mut s = [0.0_f64; 16];
+    let mut m = [0.0_f64; 16];
+    let (cr, rr) = row.as_chunks::<16>();
+    let (cv, rv) = v.as_chunks::<16>();
+    for (ra, va) in cr.iter().zip(cv) {
+        for i in 0..16 {
+            s[i] = ra[i].mul_add(va[i], s[i]);
+            m[i] = ra[i].abs().mul_add(va[i].abs(), m[i]);
+        }
+    }
+    for (i, (&x, &y)) in rr.iter().zip(rv).enumerate() {
+        s[i] = x.mul_add(y, s[i]);
+        m[i] = x.abs().mul_add(y.abs(), m[i]);
+    }
+    (reduce16(s), reduce16(m))
+}
+
+#[inline(always)]
+fn sum_squares_tree16(v: &[f64]) -> f64 {
+    let mut tree = BinaryTree::new();
+    for blk in v.chunks(ROW_BLK) {
+        let mut s = [0.0_f64; 16];
+        let (chunks, rem) = blk.as_chunks::<16>();
+        for va in chunks {
+            for (slot, &x) in s.iter_mut().zip(va) {
+                *slot = x.mul_add(x, *slot);
+            }
+        }
+        for (slot, &x) in s.iter_mut().zip(rem) {
+            *slot = x.mul_add(x, *slot);
+        }
+        tree.push(reduce16(s));
+    }
+    tree.finish()
+}
+
+#[inline(always)]
+fn weighted_squares_tree16(d: &[f64], v: &[f64]) -> (f64, f64) {
+    let mut s_tree = BinaryTree::new();
+    let mut a_tree = BinaryTree::new();
+    for (db, vb) in d.chunks(ROW_BLK).zip(v.chunks(ROW_BLK)) {
+        let mut s = [0.0_f64; 16];
+        let mut a = [0.0_f64; 16];
+        let (cd, rd) = db.as_chunks::<16>();
+        let (cv, rv) = vb.as_chunks::<16>();
+        for (da, va) in cd.iter().zip(cv) {
+            for i in 0..16 {
+                let q = va[i] * va[i];
+                s[i] = da[i].mul_add(q, s[i]);
+                a[i] = da[i].abs().mul_add(q, a[i]);
+            }
+        }
+        for (i, (&di, &vi)) in rd.iter().zip(rv).enumerate() {
+            let q = vi * vi;
+            s[i] = di.mul_add(q, s[i]);
+            a[i] = di.abs().mul_add(q, a[i]);
+        }
+        s_tree.push(reduce16(s));
+        a_tree.push(reduce16(a));
+    }
+    (s_tree.finish(), a_tree.finish())
+}
+
+#[inline(always)]
+fn col_strip_tree<const W: usize>(
+    data: &[f64],
+    ld: usize,
+    k0: usize,
+    v: &[f64],
+    outer: &mut OuterQuadAccum,
+) {
+    let n = v.len();
+    let mut t_tree = VecBinaryTree::<W>::new();
+    let mut r_tree = VecBinaryTree::<W>::new();
+    for j0 in (0..n).step_by(COL_J_BLK) {
+        let j_end = (j0 + COL_J_BLK).min(n);
+        let mut t = [0.0_f64; W];
+        let mut r = [0.0_f64; W];
+        for (off, &vj) in v[j0..j_end].iter().enumerate() {
+            let start = (j0 + off) * ld + k0;
+            if let Some(col) = data[start..].first_chunk::<W>() {
+                let vj_abs = vj.abs();
+                for i in 0..W {
+                    let c = col[i];
+                    t[i] = vj.mul_add(c, t[i]);
+                    r[i] = vj_abs.mul_add(c.abs(), r[i]);
+                }
+            }
+        }
+        t_tree.push(t);
+        r_tree.push(r);
+    }
+    let (ts, rs) = (t_tree.finish(), r_tree.finish());
+    for (tk, rk) in ts.into_iter().zip(rs) {
+        outer.push(tk, rk);
+    }
+}
+
+#[inline(always)]
+fn add_exact_row_prod(
+    row_pos: &mut [u64; ROW_WORDS],
+    row_neg: &mut [u64; ROW_WORDS],
+    bkj: f64,
+    vj: f64,
+) {
+    if vj == 0.0 || bkj == 0.0 {
+        return;
+    }
+    let bb = bkj.to_bits();
+    let vb = vj.to_bits();
+    let (sb, shb) = integer_parts(bb);
+    let (sv, shv) = integer_parts(vb);
+    let prod = u128::from(sb) * u128::from(sv);
+    let words = [prod as u64, (prod >> 64) as u64];
+    let row_limbs = if ((bb ^ vb) >> 63) != 0 {
+        row_neg
+    } else {
+        row_pos
+    };
+    add_shifted_words(row_limbs, &words, shb + shv);
+}
+
+#[inline(always)]
+fn accum_eft_row_sq(
+    (th, tl): (f64, f64),
+    rk: f64,
+    eta_row: f64,
+    u2: f64,
+    lr: &mut (f64, f64, f64),
+) -> Option<()> {
+    let dt = eta_row * rk;
+    let (p_hi, p_lo) = two_prod(th, th);
+    let cross = (2.0 * th).mul_add(tl, tl * tl);
+    let (sq_hi, sq_lo) = two_sum(p_hi, p_lo + cross);
+    let sq_err = (8.0 * u2) * (th * th) + dt * (2.0 * (th.abs() + tl.abs()) + dt);
+    let ((nh, nl), step_err) = dd_add_with_err(lr.0, lr.1, sq_hi, sq_lo).ok()?;
+    lr.0 = nh;
+    lr.1 = nl;
+    lr.2 += step_err + sq_err;
+    Some(())
+}
+
+#[inline(always)]
+fn dot2_step(s: &mut f64, c: &mut f64, m: &mut f64, x: f64, y: f64) {
+    let (p, ep) = two_prod(x, y);
+    let (t, es) = two_sum(*s, p);
+    *s = t;
+    *c += ep + es;
+    *m += p.abs();
+}
+
+#[inline(always)]
+fn merge_dot2(left: (f64, f64), right: (f64, f64)) -> (f64, f64) {
+    let (s, e) = two_sum(left.0, right.0);
+    (s, (left.1 + right.1) + e)
+}
+
+#[inline(always)]
+fn dot2_4way_uncollapsed(a: &[f64], b: &[f64]) -> ((f64, f64), f64) {
+    let mut s = [0.0_f64; 4];
+    let mut c = [0.0_f64; 4];
+    let mut m = [0.0_f64; 4];
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    for (xa, xb) in ca.iter().zip(cb) {
+        for k in 0..4 {
+            dot2_step(&mut s[k], &mut c[k], &mut m[k], xa[k], xb[k]);
+        }
+    }
+    for (k, (&x, &y)) in ra.iter().zip(rb).enumerate() {
+        dot2_step(&mut s[k], &mut c[k], &mut m[k], x, y);
+    }
+    let l01 = merge_dot2((s[0], c[0]), (s[1], c[1]));
+    let l23 = merge_dot2((s[2], c[2]), (s[3], c[3]));
+    let (sum, comp) = merge_dot2(l01, l23);
+    (two_sum(sum, comp), (m[0] + m[1]) + (m[2] + m[3]))
+}
+
+#[inline(always)]
+fn dot2_weighted_sq_step(s: &mut f64, c: &mut f64, m: &mut f64, di: f64, vi: f64) {
+    let (p1, e1) = two_prod(vi, vi);
+    let (p, e2) = two_prod(p1, di);
+    let ep = e1.mul_add(di, e2);
+    let (t, es) = two_sum(*s, p);
+    *s = t;
+    *c += ep + es;
+    *m += p.abs();
+}
+
+#[inline(always)]
+fn dot2_weighted_squares_4way(d: &[f64], v: &[f64]) -> ((f64, f64), f64) {
+    let (mut s, mut c, mut m) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    let (cd, rd) = d.as_chunks::<4>();
+    let (cv, rv) = v.as_chunks::<4>();
+    for (da, va) in cd.iter().zip(cv) {
+        for k in 0..4 {
+            dot2_weighted_sq_step(&mut s[k], &mut c[k], &mut m[k], da[k], va[k]);
+        }
+    }
+    for (k, (&di, &vi)) in rd.iter().zip(rv).enumerate() {
+        dot2_weighted_sq_step(&mut s[k], &mut c[k], &mut m[k], di, vi);
+    }
+    let (sum, comp) = merge_dot2(
+        merge_dot2((s[0], c[0]), (s[1], c[1])),
+        merge_dot2((s[2], c[2]), (s[3], c[3])),
+    );
+    (two_sum(sum, comp), (m[0] + m[1]) + (m[2] + m[3]))
 }
 
 #[inline]
@@ -631,26 +961,23 @@ impl<'a> LowRankPlusDiag<'a> {
             return Ok(0.0);
         }
         let safe_v = safe_slice("v", v)?;
-        if !(self.safe_op && safe_v) {
-            return self.exact_quad_form(v);
+        if self.safe_op && safe_v {
+            if let Some(q) = self.fast_quad_form(v) {
+                return Ok(q);
+            }
+            if let Some(q) = self.compensated_quad_form_safe(v) {
+                return Ok(q);
+            }
         }
-        self.fast_quad_form(v)
+        self.exact_quad_form(v)
     }
 
     #[inline]
     fn write_diag_mul(&self, v: &[f64], out: &mut [f64]) {
         match self.diag {
             DiagKind::Scalar(0.0) => out.fill(0.0),
-            DiagKind::Scalar(d) => {
-                for (slot, &vi) in out.iter_mut().zip(v) {
-                    *slot = d * vi;
-                }
-            }
-            DiagKind::Vector(diag) => {
-                for ((slot, &di), &vi) in out.iter_mut().zip(diag).zip(v) {
-                    *slot = di * vi;
-                }
-            }
+            DiagKind::Scalar(d) => crate::simd::scale_slices_dispatch(out, d, v),
+            DiagKind::Vector(diag) => crate::simd::hadamard_slices_dispatch(out, diag, v),
         }
     }
 
@@ -666,87 +993,139 @@ impl<'a> LowRankPlusDiag<'a> {
                 gemv_panel_into(0.0, out, self.alpha, self.b.transpose(), t_buf)
             }
             DiagKind::Scalar(d) => {
-                for (slot, &vi) in out.iter_mut().zip(v) {
-                    *slot = d * vi;
-                }
+                crate::simd::scale_slices_dispatch(out, d, v);
                 gemv_panel_into(1.0, out, self.alpha, self.b.transpose(), t_buf)
             }
             DiagKind::Vector(diag) => {
-                for ((slot, &di), &vi) in out.iter_mut().zip(diag).zip(v) {
-                    *slot = di * vi;
-                }
+                crate::simd::hadamard_slices_dispatch(out, diag, v);
                 gemv_panel_into(1.0, out, self.alpha, self.b.transpose(), t_buf)
             }
         }
     }
 
-    fn fast_quad_form(&self, v: &[f64]) -> Result<f64> {
+    fn fast_quad_form(&self, v: &[f64]) -> Option<f64> {
         let n = self.dim();
         let t_len = self.b.nrows();
         let active_lr = self.alpha != 0.0 && t_len > 0;
 
-        let (signed, abs_total, sum_rt, sum_r2) = with_fma(
+        let (signed, abs_total, sum_rt, sum_r2, hb) = with_fma(
             #[inline(always)]
             || {
-                let (sum_t2, sum_rt, sum_r2) = if !active_lr {
-                    (0.0, 0.0, 0.0)
+                let (sum_t2, sum_rt, sum_r2, hb) = if !active_lr {
+                    (0.0, 0.0, 0.0, 0_usize)
                 } else if let Some((data, ld)) = self.b.try_strided_row_major() {
-                    let mut t2 = 0.0_f64;
-                    let mut rt = 0.0_f64;
-                    let mut r2 = 0.0_f64;
-                    for k in 0..t_len {
+                    let mut outer = OuterQuadAccum::new();
+                    let k4 = t_len / 4 * 4;
+                    for k0 in (0..k4).step_by(4) {
+                        let r0 = &data[k0 * ld..k0 * ld + n];
+                        let r1 = &data[(k0 + 1) * ld..(k0 + 1) * ld + n];
+                        let r2 = &data[(k0 + 2) * ld..(k0 + 2) * ld + n];
+                        let r3 = &data[(k0 + 3) * ld..(k0 + 3) * ld + n];
+                        let mut t_tree = VecBinaryTree::<4>::new();
+                        let mut r_tree = VecBinaryTree::<4>::new();
+                        for j0 in (0..n).step_by(ROW_BLK) {
+                            let end = (j0 + ROW_BLK).min(n);
+                            let vb = &v[j0..end];
+                            let (t0, m0) = row_blk_16lane(&r0[j0..end], vb);
+                            let (t1, m1) = row_blk_16lane(&r1[j0..end], vb);
+                            let (t2, m2) = row_blk_16lane(&r2[j0..end], vb);
+                            let (t3, m3) = row_blk_16lane(&r3[j0..end], vb);
+                            t_tree.push([t0, t1, t2, t3]);
+                            r_tree.push([m0, m1, m2, m3]);
+                        }
+                        let ts = t_tree.finish();
+                        let rs = r_tree.finish();
+                        for (t, r) in ts.into_iter().zip(rs) {
+                            outer.push(t, r);
+                        }
+                    }
+                    for k in k4..t_len {
                         let row = &data[k * ld..k * ld + n];
-                        let (tk, rk) = signed_and_abs_dot_4way(row, v);
-                        t2 = tk.mul_add(tk, t2);
-                        rt = rk.mul_add(tk.abs(), rt);
-                        r2 = rk.mul_add(rk, r2);
+                        let mut t_tree = BinaryTree::new();
+                        let mut r_tree = BinaryTree::new();
+                        for j0 in (0..n).step_by(ROW_BLK) {
+                            let end = (j0 + ROW_BLK).min(n);
+                            let (tk, mk) = row_blk_16lane(&row[j0..end], &v[j0..end]);
+                            t_tree.push(tk);
+                            r_tree.push(mk);
+                        }
+                        outer.push(t_tree.finish(), r_tree.finish());
                     }
-                    (t2, rt, r2)
+                    let (t2, rt, r2) = outer.finish();
+                    (t2, rt, r2, h_b_row(n))
                 } else if let Some((data, ld)) = self.b.try_strided_col_major() {
-                    let mut t2 = 0.0_f64;
-                    let mut rt = 0.0_f64;
-                    let mut r2 = 0.0_f64;
-                    for k0 in (0..t_len).step_by(STACK_SCRATCH_LEN) {
-                        let len = (t_len - k0).min(STACK_SCRATCH_LEN);
-                        let mut t_strip = [0.0_f64; STACK_SCRATCH_LEN];
-                        let mut r_strip = [0.0_f64; STACK_SCRATCH_LEN];
-                        for (j, &vj) in v.iter().enumerate() {
-                            if vj != 0.0 {
-                                let base = j * ld + k0;
-                                accumulate_col_strip_4way(
-                                    vj,
-                                    &data[base..base + len],
-                                    &mut t_strip[..len],
-                                    &mut r_strip[..len],
-                                );
+                    let mut outer = OuterQuadAccum::new();
+                    let mut k0 = 0_usize;
+                    while k0 + 16 <= t_len {
+                        col_strip_tree::<16>(data, ld, k0, v, &mut outer);
+                        k0 += 16;
+                    }
+                    if k0 + 8 <= t_len {
+                        col_strip_tree::<8>(data, ld, k0, v, &mut outer);
+                        k0 += 8;
+                    }
+                    if k0 + 4 <= t_len {
+                        col_strip_tree::<4>(data, ld, k0, v, &mut outer);
+                        k0 += 4;
+                    }
+                    match t_len - k0 {
+                        3 => col_strip_tree::<3>(data, ld, k0, v, &mut outer),
+                        2 => col_strip_tree::<2>(data, ld, k0, v, &mut outer),
+                        1 => col_strip_tree::<1>(data, ld, k0, v, &mut outer),
+                        _ => {}
+                    }
+                    let (t2, rt, r2) = outer.finish();
+                    (t2, rt, r2, h_b_col(n))
+                } else if self.b.row_stride() <= self.b.col_stride() {
+                    let mut outer = OuterQuadAccum::new();
+                    for k0 in (0..t_len).step_by(COL_ROW_STRIP) {
+                        let len = (t_len - k0).min(COL_ROW_STRIP);
+                        let mut t_tree = VecBinaryTree::<COL_ROW_STRIP>::new();
+                        let mut r_tree = VecBinaryTree::<COL_ROW_STRIP>::new();
+                        for j0 in (0..n).step_by(COL_J_BLK) {
+                            let j_end = (j0 + COL_J_BLK).min(n);
+                            let (mut tb, mut rb) = ([0.0; COL_ROW_STRIP], [0.0; COL_ROW_STRIP]);
+                            for (off, &vj) in v[j0..j_end].iter().enumerate() {
+                                let j = j0 + off;
+                                let vj_abs = vj.abs();
+                                for r in 0..len {
+                                    let bkj = self.b[(k0 + r, j)];
+                                    tb[r] = vj.mul_add(bkj, tb[r]);
+                                    rb[r] = vj_abs.mul_add(bkj.abs(), rb[r]);
+                                }
                             }
+                            t_tree.push(tb);
+                            r_tree.push(rb);
                         }
-                        t2 += sum_squares_4way(&t_strip[..len]);
-                        for (&tk, &rk) in t_strip[..len].iter().zip(&r_strip[..len]) {
-                            rt = rk.mul_add(tk.abs(), rt);
-                            r2 = rk.mul_add(rk, r2);
+                        let (ts, rs) = (t_tree.finish(), r_tree.finish());
+                        for (&t, &r) in ts[..len].iter().zip(&rs[..len]) {
+                            outer.push(t, r);
                         }
                     }
-                    (t2, rt, r2)
+                    let (t2, rt, r2) = outer.finish();
+                    (t2, rt, r2, h_b_col(n))
                 } else {
-                    let mut t2 = 0.0_f64;
-                    let mut rt = 0.0_f64;
-                    let mut r2 = 0.0_f64;
+                    let mut outer = OuterQuadAccum::new();
                     for k in 0..t_len {
-                        let mut tk = 0.0_f64;
-                        let mut rk = 0.0_f64;
-                        for (j, &vj) in v.iter().enumerate() {
-                            if vj != 0.0 {
-                                let bkj = self.b[(k, j)];
-                                tk = bkj.mul_add(vj, tk);
-                                rk = bkj.abs().mul_add(vj.abs(), rk);
+                        let mut t_tree = BinaryTree::new();
+                        let mut r_tree = BinaryTree::new();
+                        for j0 in (0..n).step_by(ROW_BLK) {
+                            let len = (n - j0).min(ROW_BLK);
+                            let (mut s, mut m) = ([0.0_f64; 16], [0.0_f64; 16]);
+                            for off in 0..len {
+                                let lane = off & 15;
+                                let bkj = self.b[(k, j0 + off)];
+                                let vj = v[j0 + off];
+                                s[lane] = bkj.mul_add(vj, s[lane]);
+                                m[lane] = bkj.abs().mul_add(vj.abs(), m[lane]);
                             }
+                            t_tree.push(reduce16(s));
+                            r_tree.push(reduce16(m));
                         }
-                        t2 = tk.mul_add(tk, t2);
-                        rt = rk.mul_add(tk.abs(), rt);
-                        r2 = rk.mul_add(rk, r2);
+                        outer.push(t_tree.finish(), r_tree.finish());
                     }
-                    (t2, rt, r2)
+                    let (t2, rt, r2) = outer.finish();
+                    (t2, rt, r2, h_b_row(n))
                 };
 
                 let lr_signed = self.alpha * sum_t2;
@@ -754,45 +1133,166 @@ impl<'a> LowRankPlusDiag<'a> {
                 let (diag_signed, diag_abs) = match self.diag {
                     DiagKind::Scalar(0.0) => (0.0, 0.0),
                     DiagKind::Scalar(d) => {
-                        let sq = sum_squares_4way(v);
+                        let sq = sum_squares_tree16(v);
                         let val = d * sq;
                         (val, val.abs())
                     }
-                    DiagKind::Vector(d) => weighted_squares_4way(d, v),
+                    DiagKind::Vector(d) => weighted_squares_tree16(d, v),
                 };
-                (lr_signed + diag_signed, lr_abs + diag_abs, sum_rt, sum_r2)
+                (
+                    lr_signed + diag_signed,
+                    lr_abs + diag_abs,
+                    sum_rt,
+                    sum_r2,
+                    hb,
+                )
             },
         );
 
         if !signed.is_finite() || !abs_total.is_finite() {
-            return self.exact_quad_form(v);
+            return None;
         }
-
         if signed == 0.0 {
-            if abs_total == 0.0 && sum_r2 == 0.0 {
-                return Ok(0.0);
-            }
-            return self.exact_quad_form(v);
+            return (abs_total == 0.0 && sum_r2 == 0.0).then_some(0.0);
         }
-
         if abs_total > MAX_FAST_QUAD_CANCEL * signed.abs() {
-            return self.exact_quad_form(v);
+            return None;
         }
 
-        if active_lr {
-            let steps = (if self.b.is_row_major() {
-                n / 4 + 4
-            } else {
-                n + 2
-            }) as f64;
-            let u = 0.5 * f64::EPSILON;
-            let row_err_units = self.alpha.abs() * steps * (2.0 * sum_rt + (steps * u) * sum_r2);
-            if !row_err_units.is_finite() || row_err_units > MAX_FAST_ROW_ERR_UNITS * signed.abs() {
-                return self.exact_quad_form(v);
-            }
+        let u = 0.5 * f64::EPSILON;
+        let lr_err_units = if active_lr {
+            let hb_f = hb as f64;
+            self.alpha.abs() * hb_f * (2.0 * sum_rt + (hb_f * u) * sum_r2)
+        } else {
+            0.0
+        };
+        let h_outer = (h_k(t_len) + 1).max(h_d(n) + 1) + 1;
+        let total_err_units = CERT_SAFETY * (lr_err_units + (h_outer as f64) * abs_total);
+        if !total_err_units.is_finite() || total_err_units > MAX_FAST_ROW_ERR_UNITS * signed.abs() {
+            return None;
         }
 
-        Ok(signed)
+        Some(signed)
+    }
+
+    /// Tier 2 warm path: 4-way Ogita–Rump–Oishi `Dot2` + double-double accumulation on the safe
+    /// domain `S`, certifying pre-rounding relative error `<= 2^-44` with `0` heap allocations.
+    #[cold]
+    fn compensated_quad_form_safe(&self, v: &[f64]) -> Option<f64> {
+        let n = self.dim();
+        let t_len = self.b.nrows();
+        let active_lr = self.alpha != 0.0 && t_len > 0;
+        let l_d = (n / 4 + 5) as f64;
+        if l_d >= TIER2_MAX_STEPS {
+            return None;
+        }
+
+        with_fma(
+            #[inline(always)]
+            || {
+                let u = 0.5 * f64::EPSILON;
+                let u2 = u * u;
+
+                let ((slr_hi, slr_lo), total_lr_err) = if active_lr {
+                    let mut lr = (0.0_f64, 0.0_f64, 0.0_f64);
+                    if let Some((data, ld)) = self.b.try_strided_row_major() {
+                        let l_row = (n / 4 + 5) as f64;
+                        if l_row >= TIER2_MAX_STEPS {
+                            return None;
+                        }
+                        let eta_row = 1.01 * (l_row * u) * (l_row * u);
+                        for k in 0..t_len {
+                            let (t_pair, rk) = dot2_4way_uncollapsed(&data[k * ld..k * ld + n], v);
+                            accum_eft_row_sq(t_pair, rk, eta_row, u2, &mut lr)?;
+                        }
+                    } else {
+                        let l_row = (n + 2) as f64;
+                        if l_row >= TIER2_MAX_STEPS {
+                            return None;
+                        }
+                        let eta_row = 1.01 * (l_row * u) * (l_row * u);
+                        let cm = self.b.try_strided_col_major();
+                        for k0 in (0..t_len).step_by(EFT_COL_STRIP) {
+                            let len = (t_len - k0).min(EFT_COL_STRIP);
+                            let mut s_s = [0.0; EFT_COL_STRIP];
+                            let mut c_s = [0.0; EFT_COL_STRIP];
+                            let mut r_s = [0.0; EFT_COL_STRIP];
+                            for (j, &vj) in v.iter().enumerate() {
+                                if vj == 0.0 {
+                                    continue;
+                                }
+                                if let Some((data, ld)) = cm {
+                                    let col = &data[j * ld + k0..j * ld + k0 + len];
+                                    for r in 0..len {
+                                        dot2_step(
+                                            &mut s_s[r],
+                                            &mut c_s[r],
+                                            &mut r_s[r],
+                                            col[r],
+                                            vj,
+                                        );
+                                    }
+                                } else {
+                                    for r in 0..len {
+                                        let bkj = self.b[(k0 + r, j)];
+                                        dot2_step(&mut s_s[r], &mut c_s[r], &mut r_s[r], bkj, vj);
+                                    }
+                                }
+                            }
+                            for r in 0..len {
+                                accum_eft_row_sq(
+                                    two_sum(s_s[r], c_s[r]),
+                                    r_s[r],
+                                    eta_row,
+                                    u2,
+                                    &mut lr,
+                                )?;
+                            }
+                        }
+                    }
+
+                    let (lr_hi, lr_lo, lr_err) = lr;
+                    let (ah, al1) = two_prod(self.alpha, lr_hi);
+                    let (sh, sl) = two_sum(ah, al1 + self.alpha * lr_lo);
+                    let err =
+                        self.alpha.abs() * lr_err + (4.0 * u2) * (self.alpha.abs() * lr_hi.abs());
+                    ((sh, sl), err)
+                } else {
+                    ((0.0, 0.0), 0.0)
+                };
+
+                let ((diag_hi, diag_lo), diag_err) = match self.diag {
+                    DiagKind::Scalar(0.0) => ((0.0, 0.0), 0.0),
+                    DiagKind::Scalar(d) => {
+                        let ((vh, vl), vmag) = dot2_4way_uncollapsed(v, v);
+                        let verr = 1.01 * (l_d * u) * (l_d * u) * vmag;
+                        let (dh, dl1) = two_prod(d, vh);
+                        let (sh, sl) = two_sum(dh, dl1 + d * vl);
+                        let err = d.abs() * verr + (4.0 * u2) * (d.abs() * vh.abs());
+                        ((sh, sl), err)
+                    }
+                    DiagKind::Vector(d) => {
+                        let ((dh, dl), dmag) = dot2_weighted_squares_4way(d, v);
+                        let err = 1.01 * ((l_d * l_d + 2.0) * u2) * dmag;
+                        ((dh, dl), err)
+                    }
+                };
+
+                let ((tot_hi, tot_lo), merge_err) =
+                    dd_add_with_err(slr_hi, slr_lo, diag_hi, diag_lo).ok()?;
+                let total = tot_hi + tot_lo;
+                let eft_err = 1.02 * (total_lr_err + diag_err + merge_err);
+                if total.is_finite()
+                    && total != 0.0
+                    && eft_err.is_finite()
+                    && eft_err <= TIER2_REL_BOUND * total.abs()
+                {
+                    Some(total)
+                } else {
+                    None
+                }
+            },
+        )
     }
 
     #[cold]
@@ -800,43 +1300,45 @@ impl<'a> LowRankPlusDiag<'a> {
         let n = self.dim();
         let t_len = self.b.nrows();
         if self.alpha == 0.0 || t_len == 0 {
-            match self.diag {
-                DiagKind::Scalar(0.0) => {
-                    out.fill(0.0);
-                    return Ok(());
-                }
-                DiagKind::Scalar(d) => {
-                    for &vi in v {
-                        let p = d * vi;
-                        if !p.is_finite() || (vi != 0.0 && p == 0.0) {
-                            return Err(Error::NumericalInstability {
-                                detail: "LowRankPlusDiag::matvec diagonal entry outside f64 range"
-                                    .to_owned(),
-                            });
-                        }
-                    }
-                    for (slot, &vi) in out.iter_mut().zip(v) {
-                        *slot = d * vi;
-                    }
-                    return Ok(());
-                }
-                DiagKind::Vector(diag) => {
-                    for (&di, &vi) in diag.iter().zip(v) {
-                        let p = di * vi;
-                        if !p.is_finite() || (di != 0.0 && vi != 0.0 && p == 0.0) {
-                            return Err(Error::NumericalInstability {
-                                detail: "LowRankPlusDiag::matvec diagonal entry outside f64 range"
-                                    .to_owned(),
-                            });
-                        }
-                    }
-                    for ((slot, &di), &vi) in out.iter_mut().zip(diag).zip(v) {
-                        *slot = di * vi;
-                    }
-                    return Ok(());
+            if matches!(self.diag, DiagKind::Scalar(0.0)) {
+                out.fill(0.0);
+                return Ok(());
+            }
+            for (i, &vi) in v.iter().enumerate() {
+                let di = self.diag_at(i);
+                let p = di * vi;
+                if !p.is_finite() || (di != 0.0 && vi != 0.0 && p == 0.0) {
+                    return Err(Error::NumericalInstability {
+                        detail: "LowRankPlusDiag::matvec diagonal entry outside f64 range"
+                            .to_owned(),
+                    });
                 }
             }
+            for (i, (slot, &vi)) in out.iter_mut().zip(v).enumerate() {
+                *slot = self.diag_at(i) * vi;
+            }
+            return Ok(());
         }
+
+        let commit_exact = |out: &mut [f64],
+                            row_term: &dyn Fn(usize) -> (f64, i32)|
+         -> Result<()> {
+            for commit in [false, true] {
+                for (i, &vi) in v.iter().enumerate() {
+                    let di = self.diag_at(i);
+                    let lr = (0..t_len).map(|k| {
+                        let (mk, ek) = row_term(k);
+                        ([self.alpha, self.b[(k, i)], mk], ek)
+                    });
+                    let yi =
+                        sum_scaled_triple_products(lr.chain(core::iter::once(([di, vi, 1.0], 0))))?;
+                    if commit {
+                        out[i] = yi;
+                    }
+                }
+            }
+            Ok(())
+        };
 
         if t_len <= STACK_SCRATCH_LEN {
             let mut m_arr = [0.0_f64; STACK_SCRATCH_LEN];
@@ -846,18 +1348,7 @@ impl<'a> LowRankPlusDiag<'a> {
                 m_arr[k] = mk;
                 e_arr[k] = ek;
             }
-            for commit in [false, true] {
-                for (i, &vi) in v.iter().enumerate() {
-                    let di = self.diag_at(i);
-                    let lr = (0..t_len).map(|k| ([self.alpha, self.b[(k, i)], m_arr[k]], e_arr[k]));
-                    let yi =
-                        sum_scaled_triple_products(lr.chain(core::iter::once(([di, vi, 1.0], 0))))?;
-                    if commit {
-                        out[i] = yi;
-                    }
-                }
-            }
-            return Ok(());
+            return commit_exact(out, &|k| (m_arr[k], e_arr[k]));
         }
 
         let Some(ws) = ws else {
@@ -889,20 +1380,7 @@ impl<'a> LowRankPlusDiag<'a> {
             }
             if !wide_span {
                 let shift = anchor_e.unwrap_or(0);
-                for commit in [false, true] {
-                    for (i, &vi) in v.iter().enumerate() {
-                        let di = self.diag_at(i);
-                        let lr =
-                            (0..t_len).map(|k| ([self.alpha, self.b[(k, i)], t_buf[k]], shift));
-                        let yi = sum_scaled_triple_products(
-                            lr.chain(core::iter::once(([di, vi, 1.0], 0))),
-                        )?;
-                        if commit {
-                            out[i] = yi;
-                        }
-                    }
-                }
-                return Ok(());
+                return commit_exact(out, &|k| (t_buf[k], shift));
             }
         }
 
@@ -916,19 +1394,7 @@ impl<'a> LowRankPlusDiag<'a> {
             m_buf[k] = mk;
             e_buf[k] = ek as u32;
         }
-        for commit in [false, true] {
-            for (i, &vi) in v.iter().enumerate() {
-                let di = self.diag_at(i);
-                let lr =
-                    (0..t_len).map(|k| ([self.alpha, self.b[(k, i)], m_buf[k]], e_buf[k] as i32));
-                let yi =
-                    sum_scaled_triple_products(lr.chain(core::iter::once(([di, vi, 1.0], 0))))?;
-                if commit {
-                    out[i] = yi;
-                }
-            }
-        }
-        Ok(())
+        commit_exact(out, &|k| (m_buf[k], e_buf[k] as i32))
     }
 
     /// Exact `O(T * N)` fixed-point evaluation of `alpha * sum_k (B * v)_k^2 + sum_i d_i * v_i^2`
@@ -951,6 +1417,8 @@ impl<'a> LowRankPlusDiag<'a> {
                 &mut total_pos
             };
 
+            let rm = self.b.try_strided_row_major();
+            let cm = self.b.try_strided_col_major();
             let mut row_pos = [0_u64; ROW_WORDS];
             let mut row_neg = [0_u64; ROW_WORDS];
             let mut sq = [0_u64; 2 * ROW_WORDS + 1];
@@ -958,26 +1426,19 @@ impl<'a> LowRankPlusDiag<'a> {
             for k in 0..t_len {
                 row_pos.fill(0);
                 row_neg.fill(0);
-                for (j, &vj) in v.iter().enumerate().take(n) {
-                    if vj == 0.0 {
-                        continue;
+                if let Some((data, ld)) = rm {
+                    let row = &data[k * ld..k * ld + n];
+                    for (&bkj, &vj) in row.iter().zip(v.iter()) {
+                        add_exact_row_prod(&mut row_pos, &mut row_neg, bkj, vj);
                     }
-                    let bkj = self.b[(k, j)];
-                    if bkj == 0.0 {
-                        continue;
+                } else if let Some((data, ld)) = cm {
+                    for (j, &vj) in v.iter().enumerate().take(n) {
+                        add_exact_row_prod(&mut row_pos, &mut row_neg, data[j * ld + k], vj);
                     }
-                    let bb = bkj.to_bits();
-                    let vb = vj.to_bits();
-                    let (sb, shb) = integer_parts(bb);
-                    let (sv, shv) = integer_parts(vb);
-                    let prod = u128::from(sb) * u128::from(sv);
-                    let words = [prod as u64, (prod >> 64) as u64];
-                    let row_limbs = if ((bb ^ vb) >> 63) != 0 {
-                        &mut row_neg
-                    } else {
-                        &mut row_pos
-                    };
-                    add_shifted_words(row_limbs, &words, shb + shv);
+                } else {
+                    for (j, &vj) in v.iter().enumerate().take(n) {
+                        add_exact_row_prod(&mut row_pos, &mut row_neg, self.b[(k, j)], vj);
+                    }
                 }
 
                 let Some((mag, _, msb)) = difference_words(&row_pos, &row_neg) else {
@@ -1616,5 +2077,376 @@ mod tests {
             Err(Error::NumericalInstability { .. })
         ));
         assert_eq!(out1, [77.0]);
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum QuadTier {
+        FastTree,
+        CompensatedEft,
+        ExactFixedPoint,
+    }
+
+    impl LowRankPlusDiag<'_> {
+        fn quad_form_classified(&self, v: &[f64]) -> linearspan_core::Result<(f64, QuadTier)> {
+            let n = self.dim();
+            if v.len() != n {
+                return Err(Error::DimensionMismatch {
+                    context: "LowRankPlusDiag::quad_form vector length".to_owned(),
+                    expected: n,
+                    actual: v.len(),
+                });
+            }
+            if n == 0 {
+                return Ok((0.0, QuadTier::FastTree));
+            }
+            let safe_v = super::safe_slice("v", v)?;
+            if self.safe_op && safe_v {
+                if let Some(q) = self.fast_quad_form(v) {
+                    return Ok((q, QuadTier::FastTree));
+                }
+                if let Some(q) = self.compensated_quad_form_safe(v) {
+                    return Ok((q, QuadTier::CompensatedEft));
+                }
+            }
+            Ok((self.exact_quad_form(v)?, QuadTier::ExactFixedPoint))
+        }
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn next_uniform01(&mut self) -> f64 {
+            let u = (self.next_u64() >> 11) as f64 * f64::from_bits((1023 - 53) << 52);
+            u.max(1e-15)
+        }
+
+        fn next_normal(&mut self) -> f64 {
+            let u1 = self.next_uniform01();
+            let u2 = self.next_uniform01();
+            (-2.0 * u1.ln()).sqrt() * (core::f64::consts::TAU * u2).cos()
+        }
+    }
+
+    #[test]
+    fn issue39_gaussian_fast_tree_zero_fallback_and_certified_accuracy() {
+        let shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(1, 64), (3, 129), (16, 128), (17, 131)]
+        } else {
+            &[
+                (1, 2000),
+                (3, 2000),
+                (16, 1999),
+                (16, 2000),
+                (16, 2001),
+                (17, 2000),
+                (17, 2001),
+                (64, 2000),
+                (64, 10000),
+            ]
+        };
+
+        let mut rng = SplitMix64(0x39_2026_0001);
+        for &(k_rows, n_cols) in shapes {
+            let b_cm = Mat::from_fn(k_rows, n_cols, |_, _| rng.next_normal());
+            let b_rm = b_cm.to_row_major();
+            let v: Vec<f64> = (0..n_cols).map(|_| rng.next_normal()).collect();
+            let d_vec: Vec<f64> = (0..n_cols)
+                .map(|_| 0.25 + 3.75 * rng.next_uniform01())
+                .collect();
+
+            // Padded strided views with poisoned NaN padding.
+            let mut pad_cm = Mat::from_fn(k_rows + 2, n_cols + 2, |_, _| f64::NAN);
+            for j in 0..n_cols {
+                for k in 0..k_rows {
+                    pad_cm[(k + 1, j + 1)] = b_cm[(k, j)];
+                }
+            }
+            let sub_cm = pad_cm.as_ref().submatrix(1, 1, k_rows, n_cols).unwrap();
+            let pad_rm = pad_cm.to_row_major();
+            let sub_rm = pad_rm.as_ref().submatrix(1, 1, k_rows, n_cols).unwrap();
+
+            let alphas: &[f64] = if n_cols >= 10000 {
+                &[1.75]
+            } else {
+                &[1.75, -0.5]
+            };
+            for &alpha in alphas {
+                // Vector diagonal (d ~ U(0.25, 4.0)) and scalar diagonal (d = 0.0).
+                let op_ref_vec = LowRankPlusDiag::with_diag(alpha, b_cm.as_ref(), &d_vec).unwrap();
+                let exact_vec = op_ref_vec.exact_quad_form(&v).unwrap();
+                let op_ref_zero =
+                    LowRankPlusDiag::with_scalar_diag(alpha, b_cm.as_ref(), 0.0).unwrap();
+                let exact_zero = op_ref_zero.exact_quad_form(&v).unwrap();
+
+                for (name, view) in [
+                    ("cm", b_cm.as_ref()),
+                    ("rm", b_rm.as_ref()),
+                    ("sub_cm", sub_cm),
+                    ("sub_rm", sub_rm),
+                ] {
+                    let op_v = LowRankPlusDiag::with_diag(alpha, view, &d_vec).unwrap();
+                    let (q_v, tier_v) = op_v.quad_form_classified(&v).unwrap();
+                    assert_eq!(
+                        tier_v,
+                        QuadTier::FastTree,
+                        "expected FastTree on ({k_rows}x{n_cols}) {name} alpha={alpha} vec-diag"
+                    );
+                    assert_eq!(q_v.to_bits(), op_v.quad_form(&v).unwrap().to_bits());
+                    let rel_v = (q_v - exact_vec).abs() / exact_vec.abs().max(1.0);
+                    assert!(
+                        rel_v <= 1e-12,
+                        "({k_rows}x{n_cols}) {name} vec-diag rel_err={rel_v:e} > 1e-12"
+                    );
+
+                    let op_z = LowRankPlusDiag::with_scalar_diag(alpha, view, 0.0).unwrap();
+                    let (q_z, tier_z) = op_z.quad_form_classified(&v).unwrap();
+                    assert_eq!(
+                        tier_z,
+                        QuadTier::FastTree,
+                        "expected FastTree on ({k_rows}x{n_cols}) {name} alpha={alpha} d=0"
+                    );
+                    let rel_z = (q_z - exact_zero).abs() / exact_zero.abs().max(1.0);
+                    assert!(
+                        rel_z <= 1e-12,
+                        "({k_rows}x{n_cols}) {name} d=0 rel_err={rel_z:e} > 1e-12"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tier2_compensated_eft_handoff_on_moderate_cancellation() {
+        let (k_rows, n_cols) = if cfg!(miri) { (4, 64) } else { (16, 2000) };
+        let mut rng = SplitMix64(0x71e2_cafe);
+
+        // 1. Uncentered design B[k, j] = 1e6 + perturbation with exact zero-sum v (paired ±x).
+        let b_cm = Mat::from_fn(k_rows, n_cols, |_, _| 1.0e6 + rng.next_normal());
+        let b_rm = b_cm.to_row_major();
+        let mut v = vec![0.0_f64; n_cols];
+        for pair in v.as_chunks_mut::<2>().0 {
+            let x = rng.next_normal();
+            pair[0] = x;
+            pair[1] = -x;
+        }
+        for (name, view) in [("cm", b_cm.as_ref()), ("rm", b_rm.as_ref())] {
+            let op = LowRankPlusDiag::with_scalar_diag(1.0, view, 0.0).unwrap();
+            let (q, tier) = op.quad_form_classified(&v).unwrap();
+            assert_eq!(
+                tier,
+                QuadTier::CompensatedEft,
+                "expected CompensatedEft on uncentered design ({name})"
+            );
+            let exact = op.exact_quad_form(&v).unwrap();
+            let rel = (q - exact).abs() / exact.abs().max(1.0);
+            assert!(
+                rel <= 1e-13,
+                "uncentered design ({name}) rel_err={rel:e} > 1e-13"
+            );
+        }
+
+        // 2. Indefinite outer cancellation: alpha * ||B v||^2 ≈ -sum d_i v_i^2 * (1 + 1e-7).
+        let b_ind_cm = Mat::from_fn(k_rows, n_cols, |_, _| rng.next_normal());
+        let b_ind_rm = b_ind_cm.to_row_major();
+        let op_pos = LowRankPlusDiag::with_scalar_diag(1.0, b_ind_cm.as_ref(), 0.0).unwrap();
+        let lr_exact = op_pos.exact_quad_form(&v).unwrap();
+        let v_norm2: f64 = v.iter().map(|x| x * x).sum();
+        let d_cancel = -(lr_exact / v_norm2) / (1.0 + 1.0e-7);
+        let d_vec = vec![d_cancel; n_cols];
+
+        for (name, view) in [("cm", b_ind_cm.as_ref()), ("rm", b_ind_rm.as_ref())] {
+            let op_s = LowRankPlusDiag::with_scalar_diag(1.0, view, d_cancel).unwrap();
+            let (qs, tiers) = op_s.quad_form_classified(&v).unwrap();
+            assert_eq!(
+                tiers,
+                QuadTier::CompensatedEft,
+                "indefinite scalar ({name})"
+            );
+            let exact_s = op_s.exact_quad_form(&v).unwrap();
+            assert!((qs - exact_s).abs() <= 1e-13 * exact_s.abs());
+
+            let op_v = LowRankPlusDiag::with_diag(1.0, view, &d_vec).unwrap();
+            let (qv, tierv) = op_v.quad_form_classified(&v).unwrap();
+            assert_eq!(tierv, QuadTier::CompensatedEft, "indefinite vec ({name})");
+            let exact_v = op_v.exact_quad_form(&v).unwrap();
+            assert!((qv - exact_v).abs() <= 1e-13 * exact_v.abs());
+        }
+    }
+
+    #[test]
+    fn tier3_catastrophic_cancellation_exact_zero_and_extreme_scales() {
+        // 1. Intra-row cancellation near 1e-16 and beyond: 1e16 (exact via EFT/Exact) and
+        //    1e18 / 1e20 / 2^80 (strictly Tier 3 ExactFixedPoint, 0-ULP exact).
+        let b16 = MatRef::from_row_major_slice(&[1e16, 1.0, -1e16], 1, 3).unwrap();
+        let op16 = LowRankPlusDiag::with_scalar_diag(1.0, b16, 0.0).unwrap();
+        let (q16, t16) = op16.quad_form_classified(&[1.0, 1.0, 1.0]).unwrap();
+        assert_ne!(t16, QuadTier::FastTree);
+        assert_eq!(q16, 1.0);
+
+        for row in [
+            [1e18, 1.0, -1e18],
+            [1e20, 1.0, -1e20],
+            [pow2(80), 1e6, -pow2(80)],
+        ] {
+            let b_rm = MatRef::from_row_major_slice(&row, 1, 3).unwrap();
+            let b_cm = Mat::from_fn(2, 3, |k, j| if k == 0 { row[j] } else { 0.0 });
+            let want_d0 = row[1] * row[1];
+            for view in [b_rm, b_cm.as_ref()] {
+                let op0 = LowRankPlusDiag::with_scalar_diag(1.0, view, 0.0).unwrap();
+                let (q0, tier0) = op0.quad_form_classified(&[1.0, 1.0, 1.0]).unwrap();
+                assert_eq!(tier0, QuadTier::ExactFixedPoint);
+                assert_eq!(q0.to_bits(), want_d0.to_bits());
+
+                let op1 = LowRankPlusDiag::with_scalar_diag(1.0, view, 1.0).unwrap();
+                let (q1, tier1) = op1.quad_form_classified(&[1.0, 1.0, 1.0]).unwrap();
+                assert_eq!(tier1, QuadTier::ExactFixedPoint);
+                assert_eq!(q1.to_bits(), (want_d0 + 3.0).to_bits());
+            }
+        }
+
+        // 2. Exact-zero cancellation (nullspace and outer alpha * ||Bv||^2 + sum d_i v_i^2 == 0)
+        //    must return +0.0 (to_bits() == 0) via ExactFixedPoint.
+        let b_null = MatRef::from_row_major_slice(&[1.0, -1.0], 1, 2).unwrap();
+        let op_null = LowRankPlusDiag::with_scalar_diag(3.0, b_null, 0.0).unwrap();
+        let (qn, tn) = op_null.quad_form_classified(&[2.5, 2.5]).unwrap();
+        assert_eq!(tn, QuadTier::ExactFixedPoint);
+        assert_eq!(qn.to_bits(), 0);
+
+        let b_outer_zero = MatRef::from_row_major_slice(&[3.0, 4.0], 1, 2).unwrap();
+        let op_outer_zero = LowRankPlusDiag::with_diag(1.0, b_outer_zero, &[-49.0, 0.0]).unwrap();
+        let (qo, to) = op_outer_zero.quad_form_classified(&[1.0, 1.0]).unwrap();
+        assert_eq!(to, QuadTier::ExactFixedPoint);
+        assert_eq!(qo.to_bits(), 0);
+
+        // 3. Low-bit square cancellation & cross-exponent cancellation (Tier 3 exact 1.0).
+        let b_low_data = [pow2(30), 1.0];
+        let d_low = [-(pow2(60) + pow2(31)), 0.0];
+        let b_low = MatRef::from_row_major_slice(&b_low_data, 1, 2).unwrap();
+        let op_low = LowRankPlusDiag::with_diag(1.0, b_low, &d_low).unwrap();
+        let (ql, tl) = op_low.quad_form_classified(&[1.0, 1.0]).unwrap();
+        assert_eq!(tl, QuadTier::ExactFixedPoint);
+        assert_eq!(ql.to_bits(), 1.0_f64.to_bits());
+
+        let d_cross = [-1.0, -pow2(601)];
+        let b_cross = MatRef::from_row_major_slice(&[1.0, 1.0], 1, 2).unwrap();
+        let op_cross = LowRankPlusDiag::with_diag(1.0, b_cross, &d_cross).unwrap();
+        let (qc, tc) = op_cross.quad_form_classified(&[pow2(600), 1.0]).unwrap();
+        assert_eq!(tc, QuadTier::ExactFixedPoint);
+        assert_eq!(qc.to_bits(), 1.0_f64.to_bits());
+
+        // 4. Extreme scales 1e±300 & subnormal 2^-1074 go straight to Tier 3 ExactFixedPoint.
+        let b_hi = MatRef::from_col_major_slice(&[1e200], 1, 1).unwrap();
+        let op_hi = LowRankPlusDiag::with_scalar_diag(1e-300, b_hi, 0.0).unwrap();
+        let (q_hi, t_hi) = op_hi.quad_form_classified(&[1e100]).unwrap();
+        assert_eq!(t_hi, QuadTier::ExactFixedPoint);
+        assert!((q_hi / 1e300 - 1.0).abs() <= 4.0 * f64::EPSILON);
+
+        let b_lo = MatRef::from_col_major_slice(&[1e-200], 1, 1).unwrap();
+        let op_lo = LowRankPlusDiag::with_scalar_diag(1e300, b_lo, 0.0).unwrap();
+        let (q_lo, t_lo) = op_lo.quad_form_classified(&[1e-100]).unwrap();
+        assert_eq!(t_lo, QuadTier::ExactFixedPoint);
+        assert!((q_lo / 1e-300 - 1.0).abs() <= 4.0 * f64::EPSILON);
+
+        let min_sub = f64::from_bits(1);
+        let b_u = MatRef::from_col_major_slice(&[1.0], 1, 1).unwrap();
+        let op_sub = LowRankPlusDiag::with_scalar_diag(min_sub, b_u, 0.0).unwrap();
+        let (q_sub, t_sub) = op_sub.quad_form_classified(&[1.0]).unwrap();
+        assert_eq!(t_sub, QuadTier::ExactFixedPoint);
+        assert_eq!(q_sub.to_bits(), 1);
+    }
+
+    #[test]
+    fn signed_zeros_odd_dimensions_and_general_strided_views_parity() {
+        // -0.0 in B, v, diag, alpha never produces -0.0 on exact-zero quad_form.
+        let b_nz = MatRef::from_row_major_slice(&[-0.0, -0.0, -0.0, -0.0], 2, 2).unwrap();
+        let op_nz = LowRankPlusDiag::with_diag(-0.0, b_nz, &[-0.0, -0.0]).unwrap();
+        assert_eq!(op_nz.quad_form(&[-0.0, -0.0]).unwrap().to_bits(), 0);
+        let op_nz2 = LowRankPlusDiag::with_scalar_diag(-1.0, b_nz, -0.0).unwrap();
+        assert_eq!(op_nz2.quad_form(&[-0.0, 0.0]).unwrap().to_bits(), 0);
+
+        let ks: &[usize] = if cfg!(miri) {
+            &[0, 1, 3, 17]
+        } else {
+            &[0, 1, 3, 16, 17, 65]
+        };
+        let ns: &[usize] = if cfg!(miri) {
+            &[0, 1, 7, 129]
+        } else {
+            &[0, 1, 7, 127, 128, 129, 2000, 2001]
+        };
+
+        let mut ws = Workspace::new();
+        for &k in ks {
+            for &n in ns {
+                let b_cm = Mat::from_fn(k, n, |r, c| {
+                    ((r * 13 + c * 7 + 1) % 31) as f64 * 0.125 - 1.5
+                });
+                let b_rm = b_cm.to_row_major();
+                let v: Vec<f64> = (0..n)
+                    .map(|j| ((j * 5 + 3) % 19) as f64 * 0.25 - 2.0)
+                    .collect();
+                let d: Vec<f64> = (0..n).map(|j| 0.5 + (j % 7) as f64 * 0.25).collect();
+
+                // Build general non-unit strided views (rs=3, cs=7) and (rs=7, cs=3) on compact sizes.
+                let mut gen_buf1 = Vec::new();
+                let mut gen_buf2 = Vec::new();
+                let mut views: Vec<MatRef<'_, f64>> = vec![b_cm.as_ref(), b_rm.as_ref()];
+                if k > 0 && n > 0 && k <= 17 && n <= 129 {
+                    let (rs1, cs1) = (3_usize, 7_usize.max(3 * k + 1));
+                    gen_buf1.resize((k - 1) * rs1 + (n - 1) * cs1 + 1, f64::NAN);
+                    for r in 0..k {
+                        for c in 0..n {
+                            gen_buf1[r * rs1 + c * cs1] = b_cm[(r, c)];
+                        }
+                    }
+                    views.push(MatRef::from_strided_slice(&gen_buf1, k, n, rs1, cs1).unwrap());
+
+                    let (cs2, rs2) = (3_usize, 7_usize.max(3 * n + 1));
+                    gen_buf2.resize((k - 1) * rs2 + (n - 1) * cs2 + 1, f64::NAN);
+                    for r in 0..k {
+                        for c in 0..n {
+                            gen_buf2[r * rs2 + c * cs2] = b_cm[(r, c)];
+                        }
+                    }
+                    views.push(MatRef::from_strided_slice(&gen_buf2, k, n, rs2, cs2).unwrap());
+                }
+
+                let mut want_q: Option<f64> = None;
+                let mut want_y: Option<Vec<f64>> = None;
+                for view in views {
+                    let op = LowRankPlusDiag::with_diag(1.25, view, &d).unwrap();
+                    let mut out = vec![f64::NAN; n];
+                    op.matvec_into(&v, &mut out, &mut ws).unwrap();
+                    let out_alloc = op.matvec(&v).unwrap();
+                    for i in 0..n {
+                        assert_eq!(out[i].to_bits(), out_alloc[i].to_bits());
+                    }
+                    let q1 = op.quad_form(&v).unwrap();
+                    let q2 = op.quad_form_with_workspace(&v, &mut ws).unwrap();
+                    assert_eq!(q1.to_bits(), q2.to_bits());
+
+                    if let Some(wq) = want_q {
+                        assert!((q1 - wq).abs() <= 1e-12 * wq.abs().max(1.0));
+                    } else {
+                        want_q = Some(q1);
+                    }
+                    if let Some(wy) = &want_y {
+                        for i in 0..n {
+                            assert!((out[i] - wy[i]).abs() <= 1e-12 * wy[i].abs().max(1.0));
+                        }
+                    } else {
+                        want_y = Some(out);
+                    }
+                }
+            }
+        }
     }
 }
