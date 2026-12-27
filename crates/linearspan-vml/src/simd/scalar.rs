@@ -6,7 +6,7 @@
 //!    `#[target_feature]` drivers (`0` past-the-end reads/writes, `0`-ULP lane identity).
 //! 3. `0`-ULP bitwise differential oracle against all SIMD backends.
 
-use super::{SimdFloat, UnaryF32Op, UnaryF64Op};
+use super::{Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op};
 
 /// Pure-safe 1-lane `f64` vector wrapper.
 #[derive(Clone, Copy)]
@@ -24,6 +24,7 @@ impl SimdFloat for ScalarF64 {
     type Bits = u64;
     type Mask = bool;
     const LANES: usize = 1;
+    const HAS_32_REGS: bool = false;
 
     #[inline(always)]
     fn splat(v: f64) -> Self {
@@ -48,11 +49,6 @@ impl SimdFloat for ScalarF64 {
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         Self(self.0 * rhs.0)
-    }
-
-    #[inline(always)]
-    fn div(self, rhs: Self) -> Self {
-        Self(self.0 / rhs.0)
     }
 
     #[inline(always)]
@@ -116,6 +112,16 @@ impl SimdFloat for ScalarF64 {
     }
 
     #[inline(always)]
+    fn bits_shr_u4(a: u64) -> u64 {
+        a >> 4
+    }
+
+    #[inline(always)]
+    fn bits_shr_u_ln_idx(a: u64) -> u64 {
+        a >> 48
+    }
+
+    #[inline(always)]
     fn bits_shl_mant(a: u64) -> u64 {
         a << 52
     }
@@ -159,6 +165,18 @@ impl SimdFloat for ScalarF64 {
     fn select_bits(mask: bool, if_true: u64, if_false: u64) -> u64 {
         if mask { if_true } else { if_false }
     }
+
+    #[inline(always)]
+    fn lookup_exp_16(table: &Exp16Table<f64>, idx: u64) -> (Self, Self) {
+        let [hi, lo] = table.aos[(idx as usize) & 15];
+        (Self(hi), Self(lo))
+    }
+
+    #[inline(always)]
+    fn lookup_ln(table: &Ln16Table, idx: u64) -> (Self, Self, Self) {
+        let [inv_c, ln_hi, ln_lo, _] = table.aos[(idx as usize) & 15];
+        (Self(inv_c), Self(ln_hi), Self(ln_lo))
+    }
 }
 
 impl SimdFloat for ScalarF32 {
@@ -167,6 +185,7 @@ impl SimdFloat for ScalarF32 {
     type Bits = u32;
     type Mask = bool;
     const LANES: usize = 1;
+    const HAS_32_REGS: bool = false;
 
     #[inline(always)]
     fn splat(v: f32) -> Self {
@@ -191,11 +210,6 @@ impl SimdFloat for ScalarF32 {
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         Self(self.0 * rhs.0)
-    }
-
-    #[inline(always)]
-    fn div(self, rhs: Self) -> Self {
-        Self(self.0 / rhs.0)
     }
 
     #[inline(always)]
@@ -259,6 +273,16 @@ impl SimdFloat for ScalarF32 {
     }
 
     #[inline(always)]
+    fn bits_shr_u4(a: u32) -> u32 {
+        a >> 4
+    }
+
+    #[inline(always)]
+    fn bits_shr_u_ln_idx(a: u32) -> u32 {
+        a >> 17
+    }
+
+    #[inline(always)]
     fn bits_shl_mant(a: u32) -> u32 {
         a << 23
     }
@@ -302,6 +326,18 @@ impl SimdFloat for ScalarF32 {
     fn select_bits(mask: bool, if_true: u32, if_false: u32) -> u32 {
         if mask { if_true } else { if_false }
     }
+
+    #[inline(always)]
+    fn lookup_exp_16(table: &Exp16Table<f32>, idx: u32) -> (Self, Self) {
+        let [hi, lo] = table.aos[(idx as usize) & 15];
+        (Self(hi), Self(lo))
+    }
+
+    #[inline(always)]
+    fn lookup_ln(table: &Ln64Table, idx: u32) -> (Self, Self, Self) {
+        let [inv_c, ln_hi, ln_lo, _] = table.aos[(idx as usize) & 63];
+        (Self(inv_c), Self(ln_hi), Self(ln_lo))
+    }
 }
 
 /// Evaluate `op` elementwise from `src` into `dst` using the pure-safe `ScalarF64` backend.
@@ -310,8 +346,30 @@ pub(crate) fn map_f64_into<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op: Op)
     if src.len() < ScalarF64::LANES {
         return;
     }
-    for (&x, y) in src.iter().zip(dst) {
-        *y = op.eval(ScalarF64(x)).0;
+    let (s_rem, d_rem) = if Op::UNROLL_4X {
+        let (s4, st) = src.as_chunks::<4>();
+        let (d4, dt) = dst.as_chunks_mut::<4>();
+        for (sc, dc) in s4.iter().zip(d4) {
+            let (r0, r1) = op.eval_pair(ScalarF64(sc[0]), ScalarF64(sc[1]));
+            let (r2, r3) = op.eval_pair(ScalarF64(sc[2]), ScalarF64(sc[3]));
+            dc[0] = r0.0;
+            dc[1] = r1.0;
+            dc[2] = r2.0;
+            dc[3] = r3.0;
+        }
+        (st, dt)
+    } else {
+        (src, dst)
+    };
+    let (s2, s_tail) = s_rem.as_chunks::<2>();
+    let (d2, d_tail) = d_rem.as_chunks_mut::<2>();
+    for (sc, dc) in s2.iter().zip(d2) {
+        let (r0, r1) = op.eval_pair(ScalarF64(sc[0]), ScalarF64(sc[1]));
+        dc[0] = r0.0;
+        dc[1] = r1.0;
+    }
+    if let ([x], [y]) = (s_tail, d_tail) {
+        *y = op.eval(ScalarF64(*x)).0;
     }
 }
 
@@ -321,7 +379,27 @@ pub(crate) fn map_f64_in_place<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
     if buf.len() < ScalarF64::LANES {
         return;
     }
-    for x in buf {
+    let rem = if Op::UNROLL_4X {
+        let (b4, t) = buf.as_chunks_mut::<4>();
+        for c in b4 {
+            let (r0, r1) = op.eval_pair(ScalarF64(c[0]), ScalarF64(c[1]));
+            let (r2, r3) = op.eval_pair(ScalarF64(c[2]), ScalarF64(c[3]));
+            c[0] = r0.0;
+            c[1] = r1.0;
+            c[2] = r2.0;
+            c[3] = r3.0;
+        }
+        t
+    } else {
+        buf
+    };
+    let (b2, tail) = rem.as_chunks_mut::<2>();
+    for c in b2 {
+        let (r0, r1) = op.eval_pair(ScalarF64(c[0]), ScalarF64(c[1]));
+        c[0] = r0.0;
+        c[1] = r1.0;
+    }
+    if let [x] = tail {
         *x = op.eval(ScalarF64(*x)).0;
     }
 }
@@ -332,8 +410,30 @@ pub(crate) fn map_f32_into<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op: Op)
     if src.len() < ScalarF32::LANES {
         return;
     }
-    for (&x, y) in src.iter().zip(dst) {
-        *y = op.eval(ScalarF32(x)).0;
+    let (s_rem, d_rem) = if Op::UNROLL_4X {
+        let (s4, st) = src.as_chunks::<4>();
+        let (d4, dt) = dst.as_chunks_mut::<4>();
+        for (sc, dc) in s4.iter().zip(d4) {
+            let (r0, r1) = op.eval_pair(ScalarF32(sc[0]), ScalarF32(sc[1]));
+            let (r2, r3) = op.eval_pair(ScalarF32(sc[2]), ScalarF32(sc[3]));
+            dc[0] = r0.0;
+            dc[1] = r1.0;
+            dc[2] = r2.0;
+            dc[3] = r3.0;
+        }
+        (st, dt)
+    } else {
+        (src, dst)
+    };
+    let (s2, s_tail) = s_rem.as_chunks::<2>();
+    let (d2, d_tail) = d_rem.as_chunks_mut::<2>();
+    for (sc, dc) in s2.iter().zip(d2) {
+        let (r0, r1) = op.eval_pair(ScalarF32(sc[0]), ScalarF32(sc[1]));
+        dc[0] = r0.0;
+        dc[1] = r1.0;
+    }
+    if let ([x], [y]) = (s_tail, d_tail) {
+        *y = op.eval(ScalarF32(*x)).0;
     }
 }
 
@@ -343,7 +443,27 @@ pub(crate) fn map_f32_in_place<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
     if buf.len() < ScalarF32::LANES {
         return;
     }
-    for x in buf {
+    let rem = if Op::UNROLL_4X {
+        let (b4, t) = buf.as_chunks_mut::<4>();
+        for c in b4 {
+            let (r0, r1) = op.eval_pair(ScalarF32(c[0]), ScalarF32(c[1]));
+            let (r2, r3) = op.eval_pair(ScalarF32(c[2]), ScalarF32(c[3]));
+            c[0] = r0.0;
+            c[1] = r1.0;
+            c[2] = r2.0;
+            c[3] = r3.0;
+        }
+        t
+    } else {
+        buf
+    };
+    let (b2, tail) = rem.as_chunks_mut::<2>();
+    for c in b2 {
+        let (r0, r1) = op.eval_pair(ScalarF32(c[0]), ScalarF32(c[1]));
+        c[0] = r0.0;
+        c[1] = r1.0;
+    }
+    if let [x] = tail {
         *x = op.eval(ScalarF32(*x)).0;
     }
 }

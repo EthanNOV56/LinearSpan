@@ -18,18 +18,19 @@
 use core::arch::aarch64::{
     float32x4_t, float64x2_t, uint32x4_t, uint64x2_t, vabsq_f32, vabsq_f64, vaddq_f32, vaddq_f64,
     vaddq_u32, vaddq_u64, vandq_u32, vandq_u64, vbslq_f32, vbslq_f64, vbslq_u32, vbslq_u64,
-    vceqq_f32, vceqq_f64, vcgtq_f32, vcgtq_f64, vcltq_f32, vcltq_f64, vcvtq_f32_s32, vcvtq_f64_s64,
-    vdivq_f32, vdivq_f64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u32, vdupq_n_u64, vfmaq_f32, vfmaq_f64,
-    vfmsq_f32, vfmsq_f64, vld1q_f32, vld1q_f64, vmulq_f32, vmulq_f64, vmvnq_u32, vnegq_f32,
-    vnegq_f64, vorrq_u32, vorrq_u64, vreinterpretq_f32_u32, vreinterpretq_f64_u64,
-    vreinterpretq_s32_u32, vreinterpretq_s64_u64, vreinterpretq_u32_f32, vreinterpretq_u32_u64,
-    vreinterpretq_u64_f64, vreinterpretq_u64_u32, vshlq_n_u32, vshlq_n_u64, vshrq_n_u32,
-    vshrq_n_u64, vsqrtq_f32, vsqrtq_f64, vst1q_f32, vst1q_f64, vsubq_f32, vsubq_f64, vsubq_u32,
-    vsubq_u64,
+    vceqq_f32, vceqq_f64, vcgtq_f32, vcgtq_f64, vcltq_f32, vcltq_f64, vcombine_f32, vcvtq_f32_s32,
+    vcvtq_f64_s64, vdupq_n_f32, vdupq_n_f64, vdupq_n_u32, vdupq_n_u64, vfmaq_f32, vfmaq_f64,
+    vfmsq_f32, vfmsq_f64, vgetq_lane_u32, vgetq_lane_u64, vld1_f32, vld1q_f32, vld1q_f64,
+    vmulq_f32, vmulq_f64, vmvnq_u32, vnegq_f32, vnegq_f64, vorrq_u32, vorrq_u64,
+    vreinterpretq_f32_u32, vreinterpretq_f64_u64, vreinterpretq_s32_u32, vreinterpretq_s64_u64,
+    vreinterpretq_u32_f32, vreinterpretq_u32_u64, vreinterpretq_u64_f64, vreinterpretq_u64_u32,
+    vshlq_n_u32, vshlq_n_u64, vshrq_n_u32, vshrq_n_u64, vsqrtq_f32, vsqrtq_f64, vst1q_f32,
+    vst1q_f64, vsubq_f32, vsubq_f64, vsubq_u32, vsubq_u64, vtrn1q_f64, vtrn2q_f64, vuzp1q_f32,
+    vuzp2q_f32,
 };
 
 use super::scalar::{self, ScalarF32, ScalarF64};
-use super::{SimdFloat, UnaryF32Op, UnaryF64Op};
+use super::{Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op};
 
 /// Runtime/compile-time check for `aarch64` NEON (`ASIMD`) support.
 #[inline]
@@ -55,6 +56,7 @@ impl SimdFloat for NeonF64 {
     type Bits = uint64x2_t;
     type Mask = uint64x2_t;
     const LANES: usize = 2;
+    const HAS_32_REGS: bool = true;
 
     #[inline(always)]
     fn splat(v: f64) -> Self {
@@ -84,12 +86,6 @@ impl SimdFloat for NeonF64 {
     fn mul(self, rhs: Self) -> Self {
         // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
         Self(unsafe { vmulq_f64(self.0, rhs.0) })
-    }
-
-    #[inline(always)]
-    fn div(self, rhs: Self) -> Self {
-        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
-        Self(unsafe { vdivq_f64(self.0, rhs.0) })
     }
 
     #[inline(always)]
@@ -169,6 +165,18 @@ impl SimdFloat for NeonF64 {
     }
 
     #[inline(always)]
+    fn bits_shr_u4(a: uint64x2_t) -> uint64x2_t {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        unsafe { vshrq_n_u64::<4>(a) }
+    }
+
+    #[inline(always)]
+    fn bits_shr_u_ln_idx(a: uint64x2_t) -> uint64x2_t {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        unsafe { vshrq_n_u64::<48>(a) }
+    }
+
+    #[inline(always)]
     fn bits_shl_mant(a: uint64x2_t) -> uint64x2_t {
         // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
         unsafe { vshlq_n_u64::<52>(a) }
@@ -227,6 +235,54 @@ impl SimdFloat for NeonF64 {
         // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
         unsafe { vbslq_u64(mask, if_true, if_false) }
     }
+
+    #[inline(always)]
+    fn lookup_exp_16(table: &Exp16Table<f64>, idx: uint64x2_t) -> (Self, Self) {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i0 = (unsafe { vgetq_lane_u64::<0>(idx) } as usize) & 15;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i1 = (unsafe { vgetq_lane_u64::<1>(idx) } as usize) & 15;
+        let p0_ptr = table.aos[i0].as_ptr();
+        let p1_ptr = table.aos[i1].as_ptr();
+        // SAFETY: `table.aos[i0]` is a live `[f64; 2]` (16 bytes); `vld1q_f64` requires no alignment.
+        let p0 = unsafe { vld1q_f64(p0_ptr) };
+        // SAFETY: `table.aos[i1]` is a live `[f64; 2]` (16 bytes); `vld1q_f64` requires no alignment.
+        let p1 = unsafe { vld1q_f64(p1_ptr) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let t_hi = unsafe { vtrn1q_f64(p0, p1) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let t_lo = unsafe { vtrn2q_f64(p0, p1) };
+        (Self(t_hi), Self(t_lo))
+    }
+
+    #[inline(always)]
+    fn lookup_ln(table: &Ln16Table, idx: uint64x2_t) -> (Self, Self, Self) {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i0 = (unsafe { vgetq_lane_u64::<0>(idx) } as usize) & 15;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i1 = (unsafe { vgetq_lane_u64::<1>(idx) } as usize) & 15;
+        let r0 = table.aos[i0].as_chunks::<2>().0;
+        let r1 = table.aos[i1].as_chunks::<2>().0;
+        let ab0_ptr = r0[0].as_ptr();
+        let cd0_ptr = r0[1].as_ptr();
+        let ab1_ptr = r1[0].as_ptr();
+        let cd1_ptr = r1[1].as_ptr();
+        // SAFETY: `r0[0]` is a live `[f64; 2]` (16 bytes); `vld1q_f64` requires no alignment.
+        let ab0 = unsafe { vld1q_f64(ab0_ptr) };
+        // SAFETY: `r0[1]` is a live `[f64; 2]` (16 bytes); `vld1q_f64` requires no alignment.
+        let cd0 = unsafe { vld1q_f64(cd0_ptr) };
+        // SAFETY: `r1[0]` is a live `[f64; 2]` (16 bytes); `vld1q_f64` requires no alignment.
+        let ab1 = unsafe { vld1q_f64(ab1_ptr) };
+        // SAFETY: `r1[1]` is a live `[f64; 2]` (16 bytes); `vld1q_f64` requires no alignment.
+        let cd1 = unsafe { vld1q_f64(cd1_ptr) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let inv_c = unsafe { vtrn1q_f64(ab0, ab1) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let ln_hi = unsafe { vtrn2q_f64(ab0, ab1) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let ln_lo = unsafe { vtrn1q_f64(cd0, cd1) };
+        (Self(inv_c), Self(ln_hi), Self(ln_lo))
+    }
 }
 
 impl SimdFloat for NeonF32 {
@@ -235,6 +291,7 @@ impl SimdFloat for NeonF32 {
     type Bits = uint32x4_t;
     type Mask = uint32x4_t;
     const LANES: usize = 4;
+    const HAS_32_REGS: bool = true;
 
     #[inline(always)]
     fn splat(v: f32) -> Self {
@@ -264,12 +321,6 @@ impl SimdFloat for NeonF32 {
     fn mul(self, rhs: Self) -> Self {
         // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
         Self(unsafe { vmulq_f32(self.0, rhs.0) })
-    }
-
-    #[inline(always)]
-    fn div(self, rhs: Self) -> Self {
-        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
-        Self(unsafe { vdivq_f32(self.0, rhs.0) })
     }
 
     #[inline(always)]
@@ -347,6 +398,18 @@ impl SimdFloat for NeonF32 {
     }
 
     #[inline(always)]
+    fn bits_shr_u4(a: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        unsafe { vshrq_n_u32::<4>(a) }
+    }
+
+    #[inline(always)]
+    fn bits_shr_u_ln_idx(a: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        unsafe { vshrq_n_u32::<17>(a) }
+    }
+
+    #[inline(always)]
     fn bits_shl_mant(a: uint32x4_t) -> uint32x4_t {
         // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
         unsafe { vshlq_n_u32::<23>(a) }
@@ -400,134 +463,333 @@ impl SimdFloat for NeonF32 {
         // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
         unsafe { vbslq_u32(mask, if_true, if_false) }
     }
+
+    #[inline(always)]
+    fn lookup_exp_16(table: &Exp16Table<f32>, idx: uint32x4_t) -> (Self, Self) {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i0 = (unsafe { vgetq_lane_u32::<0>(idx) } as usize) & 15;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i1 = (unsafe { vgetq_lane_u32::<1>(idx) } as usize) & 15;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i2 = (unsafe { vgetq_lane_u32::<2>(idx) } as usize) & 15;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i3 = (unsafe { vgetq_lane_u32::<3>(idx) } as usize) & 15;
+        let p0_ptr = table.aos[i0].as_ptr();
+        let p1_ptr = table.aos[i1].as_ptr();
+        let p2_ptr = table.aos[i2].as_ptr();
+        let p3_ptr = table.aos[i3].as_ptr();
+        // SAFETY: `table.aos[i0]` is a live `[f32; 2]` (8 bytes); `vld1_f32` requires no alignment.
+        let p0 = unsafe { vld1_f32(p0_ptr) };
+        // SAFETY: `table.aos[i1]` is a live `[f32; 2]` (8 bytes); `vld1_f32` requires no alignment.
+        let p1 = unsafe { vld1_f32(p1_ptr) };
+        // SAFETY: `table.aos[i2]` is a live `[f32; 2]` (8 bytes); `vld1_f32` requires no alignment.
+        let p2 = unsafe { vld1_f32(p2_ptr) };
+        // SAFETY: `table.aos[i3]` is a live `[f32; 2]` (8 bytes); `vld1_f32` requires no alignment.
+        let p3 = unsafe { vld1_f32(p3_ptr) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let q01 = unsafe { vcombine_f32(p0, p1) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let q23 = unsafe { vcombine_f32(p2, p3) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let t_hi = unsafe { vuzp1q_f32(q01, q23) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let t_lo = unsafe { vuzp2q_f32(q01, q23) };
+        (Self(t_hi), Self(t_lo))
+    }
+
+    #[inline(always)]
+    fn lookup_ln(table: &Ln64Table, idx: uint32x4_t) -> (Self, Self, Self) {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i0 = (unsafe { vgetq_lane_u32::<0>(idx) } as usize) & 63;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i1 = (unsafe { vgetq_lane_u32::<1>(idx) } as usize) & 63;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i2 = (unsafe { vgetq_lane_u32::<2>(idx) } as usize) & 63;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let i3 = (unsafe { vgetq_lane_u32::<3>(idx) } as usize) & 63;
+        let p0 = table.aos[i0].as_ptr();
+        let p1 = table.aos[i1].as_ptr();
+        let p2 = table.aos[i2].as_ptr();
+        let p3 = table.aos[i3].as_ptr();
+        // SAFETY: `table.aos[i0]` is a live `[f32; 4]` (16 bytes); `vld1q_f32` requires no alignment.
+        let r0 = unsafe { vld1q_f32(p0) };
+        // SAFETY: `table.aos[i1]` is a live `[f32; 4]` (16 bytes); `vld1q_f32` requires no alignment.
+        let r1 = unsafe { vld1q_f32(p1) };
+        // SAFETY: `table.aos[i2]` is a live `[f32; 4]` (16 bytes); `vld1q_f32` requires no alignment.
+        let r2 = unsafe { vld1q_f32(p2) };
+        // SAFETY: `table.aos[i3]` is a live `[f32; 4]` (16 bytes); `vld1q_f32` requires no alignment.
+        let r3 = unsafe { vld1q_f32(p3) };
+
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let u0 = unsafe { vuzp1q_f32(r0, r1) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let u1 = unsafe { vuzp2q_f32(r0, r1) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let u2 = unsafe { vuzp1q_f32(r2, r3) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let u3 = unsafe { vuzp2q_f32(r2, r3) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let inv_c = unsafe { vuzp1q_f32(u0, u2) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let ln_hi = unsafe { vuzp1q_f32(u1, u3) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "neon")]` drivers; register-only.
+        let ln_lo = unsafe { vuzp2q_f32(u0, u2) };
+        (Self(inv_c), Self(ln_hi), Self(ln_lo))
+    }
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
+#[inline(always)]
 fn loadu_f64x2(src: &[f64; 2]) -> float64x2_t {
     let ptr = src.as_ptr();
     // SAFETY: `src` is a live shared `[f64; 2]` (16 initialized bytes with valid provenance);
-    // `vld1q_f64` imposes no 16-byte alignment requirement and `neon` is enabled.
+    // `vld1q_f64` imposes no 16-byte alignment requirement and is only invoked inside NEON drivers.
     unsafe { vld1q_f64(ptr) }
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
+#[inline(always)]
 fn storeu_f64x2(dst: &mut [f64; 2], vals: float64x2_t) {
     let ptr = dst.as_mut_ptr();
     // SAFETY: `dst` is an exclusive mutable `[f64; 2]` (16 writable bytes, unaliased);
-    // `vst1q_f64` imposes no 16-byte alignment requirement and `neon` is enabled.
+    // `vst1q_f64` imposes no 16-byte alignment requirement and is only invoked inside NEON drivers.
     unsafe { vst1q_f64(ptr, vals) }
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
+#[inline(always)]
 fn loadu_f32x4(src: &[f32; 4]) -> float32x4_t {
     let ptr = src.as_ptr();
     // SAFETY: `src` is a live shared `[f32; 4]` (16 initialized bytes with valid provenance);
-    // `vld1q_f32` imposes no 16-byte alignment requirement and `neon` is enabled.
+    // `vld1q_f32` imposes no 16-byte alignment requirement and is only invoked inside NEON drivers.
     unsafe { vld1q_f32(ptr) }
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
+#[inline(always)]
 fn storeu_f32x4(dst: &mut [f32; 4], vals: float32x4_t) {
     let ptr = dst.as_mut_ptr();
     // SAFETY: `dst` is an exclusive mutable `[f32; 4]` (16 writable bytes, unaliased);
-    // `vst1q_f32` imposes no 16-byte alignment requirement and `neon` is enabled.
+    // `vst1q_f32` imposes no 16-byte alignment requirement and is only invoked inside NEON drivers.
     unsafe { vst1q_f32(ptr, vals) }
 }
 
 #[target_feature(enable = "neon")]
 fn map_f64_into_impl<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op: Op) {
-    let (s4, s_tail) = src.as_chunks::<4>();
-    let (d4, d_tail) = dst.as_chunks_mut::<4>();
-    for (sb, db) in s4.iter().zip(d4) {
-        let sc = sb.as_chunks::<2>().0;
-        let dc = db.as_chunks_mut::<2>().0;
-        let v0 = NeonF64(loadu_f64x2(&sc[0]));
-        let v1 = NeonF64(loadu_f64x2(&sc[1]));
-        let r0 = op.eval(v0);
-        let r1 = op.eval(v1);
-        storeu_f64x2(&mut dc[0], r0.0);
-        storeu_f64x2(&mut dc[1], r1.0);
+    let (s_rem, d_rem) = if Op::UNROLL_4X {
+        let (s8, s_t) = src.as_chunks::<8>();
+        let (d8, d_t) = dst.as_chunks_mut::<8>();
+        for (sb, db) in s8.iter().zip(d8) {
+            let sc = sb.as_chunks::<2>().0;
+            let dc = db.as_chunks_mut::<2>().0;
+            let v0 = NeonF64(loadu_f64x2(&sc[0]));
+            let v1 = NeonF64(loadu_f64x2(&sc[1]));
+            let v2 = NeonF64(loadu_f64x2(&sc[2]));
+            let v3 = NeonF64(loadu_f64x2(&sc[3]));
+            let r0 = op.eval(v0);
+            let r1 = op.eval(v1);
+            let r2 = op.eval(v2);
+            let r3 = op.eval(v3);
+            storeu_f64x2(&mut dc[0], r0.0);
+            storeu_f64x2(&mut dc[1], r1.0);
+            storeu_f64x2(&mut dc[2], r2.0);
+            storeu_f64x2(&mut dc[3], r3.0);
+        }
+        (s_t, d_t)
+    } else {
+        (src, dst)
+    };
+    let (s4, s_tail) = s_rem.as_chunks::<4>();
+    let (d4, d_tail) = d_rem.as_chunks_mut::<4>();
+    if Op::UNROLL_4X {
+        if let ([sb], [db]) = (s4, d4) {
+            let sc = sb.as_chunks::<2>().0;
+            let dc = db.as_chunks_mut::<2>().0;
+            let v0 = NeonF64(loadu_f64x2(&sc[0]));
+            let v1 = NeonF64(loadu_f64x2(&sc[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_f64x2(&mut dc[0], r0.0);
+            storeu_f64x2(&mut dc[1], r1.0);
+        }
+    } else {
+        for (sb, db) in s4.iter().zip(d4) {
+            let sc = sb.as_chunks::<2>().0;
+            let dc = db.as_chunks_mut::<2>().0;
+            let v0 = NeonF64(loadu_f64x2(&sc[0]));
+            let v1 = NeonF64(loadu_f64x2(&sc[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_f64x2(&mut dc[0], r0.0);
+            storeu_f64x2(&mut dc[1], r1.0);
+        }
     }
-    let (s2, s_rem) = s_tail.as_chunks::<2>();
-    let (d2, d_rem) = d_tail.as_chunks_mut::<2>();
-    for (sc, dc) in s2.iter().zip(d2) {
+    let (s2, s_final) = s_tail.as_chunks::<2>();
+    let (d2, d_final) = d_tail.as_chunks_mut::<2>();
+    if let ([sc], [dc]) = (s2, d2) {
         let r = op.eval(NeonF64(loadu_f64x2(sc)));
         storeu_f64x2(dc, r.0);
     }
-    for (&x, y) in s_rem.iter().zip(d_rem) {
+    for (&x, y) in s_final.iter().zip(d_final) {
         *y = op.eval(ScalarF64(x)).0;
     }
 }
 
 #[target_feature(enable = "neon")]
 fn map_f64_in_place_impl<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
-    let (b4, tail) = buf.as_chunks_mut::<4>();
-    for blk in b4 {
-        let c = blk.as_chunks_mut::<2>().0;
-        let v0 = NeonF64(loadu_f64x2(&c[0]));
-        let v1 = NeonF64(loadu_f64x2(&c[1]));
-        let r0 = op.eval(v0);
-        let r1 = op.eval(v1);
-        storeu_f64x2(&mut c[0], r0.0);
-        storeu_f64x2(&mut c[1], r1.0);
+    let rem = if Op::UNROLL_4X {
+        let (b8, t) = buf.as_chunks_mut::<8>();
+        for blk in b8 {
+            let c = blk.as_chunks_mut::<2>().0;
+            let v0 = NeonF64(loadu_f64x2(&c[0]));
+            let v1 = NeonF64(loadu_f64x2(&c[1]));
+            let v2 = NeonF64(loadu_f64x2(&c[2]));
+            let v3 = NeonF64(loadu_f64x2(&c[3]));
+            let r0 = op.eval(v0);
+            let r1 = op.eval(v1);
+            let r2 = op.eval(v2);
+            let r3 = op.eval(v3);
+            storeu_f64x2(&mut c[0], r0.0);
+            storeu_f64x2(&mut c[1], r1.0);
+            storeu_f64x2(&mut c[2], r2.0);
+            storeu_f64x2(&mut c[3], r3.0);
+        }
+        t
+    } else {
+        buf
+    };
+    let (b4, tail) = rem.as_chunks_mut::<4>();
+    if Op::UNROLL_4X {
+        if let [blk] = b4 {
+            let c = blk.as_chunks_mut::<2>().0;
+            let v0 = NeonF64(loadu_f64x2(&c[0]));
+            let v1 = NeonF64(loadu_f64x2(&c[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_f64x2(&mut c[0], r0.0);
+            storeu_f64x2(&mut c[1], r1.0);
+        }
+    } else {
+        for blk in b4 {
+            let c = blk.as_chunks_mut::<2>().0;
+            let v0 = NeonF64(loadu_f64x2(&c[0]));
+            let v1 = NeonF64(loadu_f64x2(&c[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_f64x2(&mut c[0], r0.0);
+            storeu_f64x2(&mut c[1], r1.0);
+        }
     }
-    let (b2, rem) = tail.as_chunks_mut::<2>();
-    for c in b2 {
+    let (b2, final_rem) = tail.as_chunks_mut::<2>();
+    if let [c] = b2 {
         let r = op.eval(NeonF64(loadu_f64x2(c)));
         storeu_f64x2(c, r.0);
     }
-    for x in rem {
+    for x in final_rem {
         *x = op.eval(ScalarF64(*x)).0;
     }
 }
 
 #[target_feature(enable = "neon")]
 fn map_f32_into_impl<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op: Op) {
-    let (s8, s_tail) = src.as_chunks::<8>();
-    let (d8, d_tail) = dst.as_chunks_mut::<8>();
-    for (sb, db) in s8.iter().zip(d8) {
-        let sc = sb.as_chunks::<4>().0;
-        let dc = db.as_chunks_mut::<4>().0;
-        let v0 = NeonF32(loadu_f32x4(&sc[0]));
-        let v1 = NeonF32(loadu_f32x4(&sc[1]));
-        let r0 = op.eval(v0);
-        let r1 = op.eval(v1);
-        storeu_f32x4(&mut dc[0], r0.0);
-        storeu_f32x4(&mut dc[1], r1.0);
+    let (s_rem, d_rem) = if Op::UNROLL_4X {
+        let (s16, s_t) = src.as_chunks::<16>();
+        let (d16, d_t) = dst.as_chunks_mut::<16>();
+        for (sb, db) in s16.iter().zip(d16) {
+            let sc = sb.as_chunks::<4>().0;
+            let dc = db.as_chunks_mut::<4>().0;
+            let v0 = NeonF32(loadu_f32x4(&sc[0]));
+            let v1 = NeonF32(loadu_f32x4(&sc[1]));
+            let v2 = NeonF32(loadu_f32x4(&sc[2]));
+            let v3 = NeonF32(loadu_f32x4(&sc[3]));
+            let r0 = op.eval(v0);
+            let r1 = op.eval(v1);
+            let r2 = op.eval(v2);
+            let r3 = op.eval(v3);
+            storeu_f32x4(&mut dc[0], r0.0);
+            storeu_f32x4(&mut dc[1], r1.0);
+            storeu_f32x4(&mut dc[2], r2.0);
+            storeu_f32x4(&mut dc[3], r3.0);
+        }
+        (s_t, d_t)
+    } else {
+        (src, dst)
+    };
+    let (s8, s_tail) = s_rem.as_chunks::<8>();
+    let (d8, d_tail) = d_rem.as_chunks_mut::<8>();
+    if Op::UNROLL_4X {
+        if let ([sb], [db]) = (s8, d8) {
+            let sc = sb.as_chunks::<4>().0;
+            let dc = db.as_chunks_mut::<4>().0;
+            let v0 = NeonF32(loadu_f32x4(&sc[0]));
+            let v1 = NeonF32(loadu_f32x4(&sc[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_f32x4(&mut dc[0], r0.0);
+            storeu_f32x4(&mut dc[1], r1.0);
+        }
+    } else {
+        for (sb, db) in s8.iter().zip(d8) {
+            let sc = sb.as_chunks::<4>().0;
+            let dc = db.as_chunks_mut::<4>().0;
+            let v0 = NeonF32(loadu_f32x4(&sc[0]));
+            let v1 = NeonF32(loadu_f32x4(&sc[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_f32x4(&mut dc[0], r0.0);
+            storeu_f32x4(&mut dc[1], r1.0);
+        }
     }
-    let (s4, s_rem) = s_tail.as_chunks::<4>();
-    let (d4, d_rem) = d_tail.as_chunks_mut::<4>();
-    for (sc, dc) in s4.iter().zip(d4) {
+    let (s4, s_final) = s_tail.as_chunks::<4>();
+    let (d4, d_final) = d_tail.as_chunks_mut::<4>();
+    if let ([sc], [dc]) = (s4, d4) {
         let r = op.eval(NeonF32(loadu_f32x4(sc)));
         storeu_f32x4(dc, r.0);
     }
-    for (&x, y) in s_rem.iter().zip(d_rem) {
+    for (&x, y) in s_final.iter().zip(d_final) {
         *y = op.eval(ScalarF32(x)).0;
     }
 }
 
 #[target_feature(enable = "neon")]
 fn map_f32_in_place_impl<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
-    let (b8, tail) = buf.as_chunks_mut::<8>();
-    for blk in b8 {
-        let c = blk.as_chunks_mut::<4>().0;
-        let v0 = NeonF32(loadu_f32x4(&c[0]));
-        let v1 = NeonF32(loadu_f32x4(&c[1]));
-        let r0 = op.eval(v0);
-        let r1 = op.eval(v1);
-        storeu_f32x4(&mut c[0], r0.0);
-        storeu_f32x4(&mut c[1], r1.0);
+    let rem = if Op::UNROLL_4X {
+        let (b16, t) = buf.as_chunks_mut::<16>();
+        for blk in b16 {
+            let c = blk.as_chunks_mut::<4>().0;
+            let v0 = NeonF32(loadu_f32x4(&c[0]));
+            let v1 = NeonF32(loadu_f32x4(&c[1]));
+            let v2 = NeonF32(loadu_f32x4(&c[2]));
+            let v3 = NeonF32(loadu_f32x4(&c[3]));
+            let r0 = op.eval(v0);
+            let r1 = op.eval(v1);
+            let r2 = op.eval(v2);
+            let r3 = op.eval(v3);
+            storeu_f32x4(&mut c[0], r0.0);
+            storeu_f32x4(&mut c[1], r1.0);
+            storeu_f32x4(&mut c[2], r2.0);
+            storeu_f32x4(&mut c[3], r3.0);
+        }
+        t
+    } else {
+        buf
+    };
+    let (b8, tail) = rem.as_chunks_mut::<8>();
+    if Op::UNROLL_4X {
+        if let [blk] = b8 {
+            let c = blk.as_chunks_mut::<4>().0;
+            let v0 = NeonF32(loadu_f32x4(&c[0]));
+            let v1 = NeonF32(loadu_f32x4(&c[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_f32x4(&mut c[0], r0.0);
+            storeu_f32x4(&mut c[1], r1.0);
+        }
+    } else {
+        for blk in b8 {
+            let c = blk.as_chunks_mut::<4>().0;
+            let v0 = NeonF32(loadu_f32x4(&c[0]));
+            let v1 = NeonF32(loadu_f32x4(&c[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_f32x4(&mut c[0], r0.0);
+            storeu_f32x4(&mut c[1], r1.0);
+        }
     }
-    let (b4, rem) = tail.as_chunks_mut::<4>();
-    for c in b4 {
+    let (b4, final_rem) = tail.as_chunks_mut::<4>();
+    if let [c] = b4 {
         let r = op.eval(NeonF32(loadu_f32x4(c)));
         storeu_f32x4(c, r.0);
     }
-    for x in rem {
+    for x in final_rem {
         *x = op.eval(ScalarF32(*x)).0;
     }
 }

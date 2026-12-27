@@ -17,6 +17,8 @@ pub(crate) struct SqrtF64Op;
 pub(crate) struct SqrtF32Op;
 
 impl UnaryF64Op for SqrtF64Op {
+    const UNROLL_4X: bool = true;
+
     #[inline(always)]
     fn eval<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(self, x: V) -> V {
         x.sqrt()
@@ -24,6 +26,8 @@ impl UnaryF64Op for SqrtF64Op {
 }
 
 impl UnaryF32Op for SqrtF32Op {
+    const UNROLL_4X: bool = true;
+
     #[inline(always)]
     fn eval<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(self, x: V) -> V {
         x.sqrt()

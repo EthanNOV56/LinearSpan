@@ -16,20 +16,24 @@
 )]
 
 use std::arch::x86_64::{
-    __m256, __m256d, __m256i, _CMP_EQ_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _CMP_UNORD_Q, _mm256_add_epi32,
-    _mm256_add_epi64, _mm256_add_pd, _mm256_add_ps, _mm256_and_pd, _mm256_and_ps, _mm256_and_si256,
-    _mm256_blendv_pd, _mm256_blendv_ps, _mm256_castpd_si256, _mm256_castps_si256,
-    _mm256_castsi256_pd, _mm256_castsi256_ps, _mm256_cmp_pd, _mm256_cmp_ps, _mm256_cvtepi32_ps,
-    _mm256_div_pd, _mm256_div_ps, _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_fnmadd_pd,
-    _mm256_fnmadd_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd, _mm256_mul_ps, _mm256_or_pd,
-    _mm256_or_ps, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_set1_ps,
-    _mm256_slli_epi32, _mm256_slli_epi64, _mm256_sqrt_pd, _mm256_sqrt_ps, _mm256_srli_epi32,
-    _mm256_srli_epi64, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_epi32, _mm256_sub_epi64,
-    _mm256_sub_pd, _mm256_sub_ps, _mm256_xor_pd, _mm256_xor_ps,
+    __m128, __m128i, __m256, __m256d, __m256i, _CMP_EQ_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _CMP_UNORD_Q,
+    _mm_extract_epi32, _mm_extract_epi64, _mm_loadu_pd, _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps,
+    _mm_unpackhi_ps, _mm_unpacklo_ps, _mm256_add_epi32, _mm256_add_epi64, _mm256_add_pd,
+    _mm256_add_ps, _mm256_and_pd, _mm256_and_ps, _mm256_and_si256, _mm256_blendv_pd,
+    _mm256_blendv_ps, _mm256_castpd_si256, _mm256_castpd128_pd256, _mm256_castps_si256,
+    _mm256_castps128_ps256, _mm256_castsi256_pd, _mm256_castsi256_ps, _mm256_castsi256_si128,
+    _mm256_cmp_pd, _mm256_cmp_ps, _mm256_cvtepi32_ps, _mm256_extracti128_si256, _mm256_fmadd_pd,
+    _mm256_fmadd_ps, _mm256_fnmadd_pd, _mm256_fnmadd_ps, _mm256_insertf128_pd,
+    _mm256_insertf128_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd, _mm256_mul_ps,
+    _mm256_or_pd, _mm256_or_ps, _mm256_permute2f128_pd, _mm256_permutevar8x32_ps,
+    _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_set1_ps, _mm256_slli_epi32,
+    _mm256_slli_epi64, _mm256_sqrt_pd, _mm256_sqrt_ps, _mm256_srli_epi32, _mm256_srli_epi64,
+    _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_epi32, _mm256_sub_epi64, _mm256_sub_pd,
+    _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpacklo_pd, _mm256_xor_pd, _mm256_xor_ps,
 };
 
 use super::scalar::{self, ScalarF32, ScalarF64};
-use super::{SimdFloat, UnaryF32Op, UnaryF64Op};
+use super::{Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op};
 
 /// Runtime check for `x86_64` AVX2 + FMA support.
 #[inline]
@@ -78,6 +82,7 @@ impl SimdFloat for Avx2F64 {
     type Bits = __m256i;
     type Mask = __m256d;
     const LANES: usize = 4;
+    const HAS_32_REGS: bool = false;
 
     #[inline(always)]
     fn splat(v: f64) -> Self {
@@ -107,12 +112,6 @@ impl SimdFloat for Avx2F64 {
     fn mul(self, rhs: Self) -> Self {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
         Self(unsafe { _mm256_mul_pd(self.0, rhs.0) })
-    }
-
-    #[inline(always)]
-    fn div(self, rhs: Self) -> Self {
-        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
-        Self(unsafe { _mm256_div_pd(self.0, rhs.0) })
     }
 
     #[inline(always)]
@@ -193,6 +192,18 @@ impl SimdFloat for Avx2F64 {
     }
 
     #[inline(always)]
+    fn bits_shr_u4(a: __m256i) -> __m256i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        unsafe { _mm256_srli_epi64::<4>(a) }
+    }
+
+    #[inline(always)]
+    fn bits_shr_u_ln_idx(a: __m256i) -> __m256i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        unsafe { _mm256_srli_epi64::<48>(a) }
+    }
+
+    #[inline(always)]
     fn bits_shl_mant(a: __m256i) -> __m256i {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
         unsafe { _mm256_slli_epi64::<52>(a) }
@@ -244,6 +255,56 @@ impl SimdFloat for Avx2F64 {
     fn select_bits(mask: __m256d, if_true: __m256i, if_false: __m256i) -> __m256i {
         Self::select(mask, Self::from_bits(if_true), Self::from_bits(if_false)).to_bits()
     }
+
+    #[inline(always)]
+    fn lookup_exp_16(table: &Exp16Table<f64>, idx: __m256i) -> (Self, Self) {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let lo = unsafe { _mm256_castsi256_si128(idx) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let hi = unsafe { _mm256_extracti128_si256::<1>(idx) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let i0 = (unsafe { _mm_extract_epi64::<0>(lo) } as usize) & 15;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let i1 = (unsafe { _mm_extract_epi64::<1>(lo) } as usize) & 15;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let i2 = (unsafe { _mm_extract_epi64::<0>(hi) } as usize) & 15;
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let i3 = (unsafe { _mm_extract_epi64::<1>(hi) } as usize) & 15;
+
+        let p0_ptr = table.aos[i0].as_ptr();
+        let p1_ptr = table.aos[i1].as_ptr();
+        let p2_ptr = table.aos[i2].as_ptr();
+        let p3_ptr = table.aos[i3].as_ptr();
+        // SAFETY: `table.aos[i0]` is a live `[f64; 2]` (16 bytes); `_mm_loadu_pd` requires no alignment.
+        let p0 = unsafe { _mm_loadu_pd(p0_ptr) };
+        // SAFETY: `table.aos[i1]` is a live `[f64; 2]` (16 bytes); `_mm_loadu_pd` requires no alignment.
+        let p1 = unsafe { _mm_loadu_pd(p1_ptr) };
+        // SAFETY: `table.aos[i2]` is a live `[f64; 2]` (16 bytes); `_mm_loadu_pd` requires no alignment.
+        let p2 = unsafe { _mm_loadu_pd(p2_ptr) };
+        // SAFETY: `table.aos[i3]` is a live `[f64; 2]` (16 bytes); `_mm_loadu_pd` requires no alignment.
+        let p3 = unsafe { _mm_loadu_pd(p3_ptr) };
+
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let w0 = unsafe { _mm256_castpd128_pd256(p0) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let v02 = unsafe { _mm256_insertf128_pd::<1>(w0, p2) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let w1 = unsafe { _mm256_castpd128_pd256(p1) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let v13 = unsafe { _mm256_insertf128_pd::<1>(w1, p3) };
+
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let t_hi = unsafe { _mm256_unpacklo_pd(v02, v13) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let t_lo = unsafe { _mm256_unpackhi_pd(v02, v13) };
+        (Self(t_hi), Self(t_lo))
+    }
+
+    #[inline(always)]
+    fn lookup_ln(table: &Ln16Table, idx: __m256i) -> (Self, Self, Self) {
+        let (inv_c, ln_hi, ln_lo) = lookup_ln_16_f64_x4(table, idx);
+        (Self(inv_c), Self(ln_hi), Self(ln_lo))
+    }
 }
 
 impl SimdFloat for Avx2F32 {
@@ -252,6 +313,7 @@ impl SimdFloat for Avx2F32 {
     type Bits = __m256i;
     type Mask = __m256;
     const LANES: usize = 8;
+    const HAS_32_REGS: bool = false;
 
     #[inline(always)]
     fn splat(v: f32) -> Self {
@@ -281,12 +343,6 @@ impl SimdFloat for Avx2F32 {
     fn mul(self, rhs: Self) -> Self {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
         Self(unsafe { _mm256_mul_ps(self.0, rhs.0) })
-    }
-
-    #[inline(always)]
-    fn div(self, rhs: Self) -> Self {
-        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
-        Self(unsafe { _mm256_div_ps(self.0, rhs.0) })
     }
 
     #[inline(always)]
@@ -364,6 +420,18 @@ impl SimdFloat for Avx2F32 {
     }
 
     #[inline(always)]
+    fn bits_shr_u4(a: __m256i) -> __m256i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        unsafe { _mm256_srli_epi32::<4>(a) }
+    }
+
+    #[inline(always)]
+    fn bits_shr_u_ln_idx(a: __m256i) -> __m256i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        unsafe { _mm256_srli_epi32::<17>(a) }
+    }
+
+    #[inline(always)]
     fn bits_shl_mant(a: __m256i) -> __m256i {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
         unsafe { _mm256_slli_epi32::<23>(a) }
@@ -415,134 +483,411 @@ impl SimdFloat for Avx2F32 {
     fn select_bits(mask: __m256, if_true: __m256i, if_false: __m256i) -> __m256i {
         Self::select(mask, Self::from_bits(if_true), Self::from_bits(if_false)).to_bits()
     }
+
+    #[inline(always)]
+    fn lookup_exp_16(table: &Exp16Table<f32>, idx: __m256i) -> (Self, Self) {
+        let hi_chunks = table.hi.as_chunks::<8>().0;
+        let lo_chunks = table.lo.as_chunks::<8>().0;
+        let p_hi0 = hi_chunks[0].as_ptr();
+        let p_hi1 = hi_chunks[1].as_ptr();
+        let p_lo0 = lo_chunks[0].as_ptr();
+        let p_lo1 = lo_chunks[1].as_ptr();
+        // SAFETY: `hi_chunks[0]` is a live `[f32; 8]` (32 bytes); `_mm256_loadu_ps` requires no alignment.
+        let hi0 = unsafe { _mm256_loadu_ps(p_hi0) };
+        // SAFETY: `hi_chunks[1]` is a live `[f32; 8]` (32 bytes); `_mm256_loadu_ps` requires no alignment.
+        let hi1 = unsafe { _mm256_loadu_ps(p_hi1) };
+        // SAFETY: `lo_chunks[0]` is a live `[f32; 8]` (32 bytes); `_mm256_loadu_ps` requires no alignment.
+        let lo0 = unsafe { _mm256_loadu_ps(p_lo0) };
+        // SAFETY: `lo_chunks[1]` is a live `[f32; 8]` (32 bytes); `_mm256_loadu_ps` requires no alignment.
+        let lo1 = unsafe { _mm256_loadu_ps(p_lo1) };
+
+        // Shift bit 3 of `idx` (`0..15`) into the sign bit to select low (`0..7`) vs high (`8..15`) half.
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let hi_bits = unsafe { _mm256_slli_epi32::<28>(idx) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let hi_mask = unsafe { _mm256_castsi256_ps(hi_bits) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let h0 = unsafe { _mm256_permutevar8x32_ps(hi0, idx) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let h1 = unsafe { _mm256_permutevar8x32_ps(hi1, idx) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let t_hi = unsafe { _mm256_blendv_ps(h0, h1, hi_mask) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let l0 = unsafe { _mm256_permutevar8x32_ps(lo0, idx) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let l1 = unsafe { _mm256_permutevar8x32_ps(lo1, idx) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let t_lo = unsafe { _mm256_blendv_ps(l0, l1, hi_mask) };
+        (Self(t_hi), Self(t_lo))
+    }
+
+    #[inline(always)]
+    fn lookup_ln(table: &Ln64Table, idx: __m256i) -> (Self, Self, Self) {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let idx_lo = unsafe { _mm256_castsi256_si128(idx) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let idx_hi = unsafe { _mm256_extracti128_si256::<1>(idx) };
+        let (a_lo, b_lo, c_lo) = lookup_ln_64_f32_x4(table, idx_lo);
+        let (a_hi, b_hi, c_hi) = lookup_ln_64_f32_x4(table, idx_hi);
+
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let a_base = unsafe { _mm256_castps128_ps256(a_lo) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let inv_c = unsafe { _mm256_insertf128_ps::<1>(a_base, a_hi) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let b_base = unsafe { _mm256_castps128_ps256(b_lo) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let ln_hi = unsafe { _mm256_insertf128_ps::<1>(b_base, b_hi) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let c_base = unsafe { _mm256_castps128_ps256(c_lo) };
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let ln_lo = unsafe { _mm256_insertf128_ps::<1>(c_base, c_hi) };
+        (Self(inv_c), Self(ln_hi), Self(ln_lo))
+    }
 }
 
-#[inline]
-#[target_feature(enable = "avx2,fma")]
+/// 4-lane `f64` 16-entry AoS table gather + 4x3 register transpose (`1` 32-byte load per lane,
+/// `0` hardware `vgather*` instructions).
+#[inline(always)]
+fn lookup_ln_16_f64_x4(table: &Ln16Table, idx: __m256i) -> (__m256d, __m256d, __m256d) {
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let lo = unsafe { _mm256_castsi256_si128(idx) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let hi = unsafe { _mm256_extracti128_si256::<1>(idx) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let i0 = (unsafe { _mm_extract_epi64::<0>(lo) } as usize) & 15;
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let i1 = (unsafe { _mm_extract_epi64::<1>(lo) } as usize) & 15;
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let i2 = (unsafe { _mm_extract_epi64::<0>(hi) } as usize) & 15;
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let i3 = (unsafe { _mm_extract_epi64::<1>(hi) } as usize) & 15;
+
+    let p0 = table.aos[i0].as_ptr();
+    let p1 = table.aos[i1].as_ptr();
+    let p2 = table.aos[i2].as_ptr();
+    let p3 = table.aos[i3].as_ptr();
+    // SAFETY: `table.aos[i0]` is a live `[f64; 4]` (32 bytes); `_mm256_loadu_pd` requires no alignment.
+    let r0 = unsafe { _mm256_loadu_pd(p0) };
+    // SAFETY: `table.aos[i1]` is a live `[f64; 4]` (32 bytes); `_mm256_loadu_pd` requires no alignment.
+    let r1 = unsafe { _mm256_loadu_pd(p1) };
+    // SAFETY: `table.aos[i2]` is a live `[f64; 4]` (32 bytes); `_mm256_loadu_pd` requires no alignment.
+    let r2 = unsafe { _mm256_loadu_pd(p2) };
+    // SAFETY: `table.aos[i3]` is a live `[f64; 4]` (32 bytes); `_mm256_loadu_pd` requires no alignment.
+    let r3 = unsafe { _mm256_loadu_pd(p3) };
+
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let t0 = unsafe { _mm256_unpacklo_pd(r0, r1) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let t1 = unsafe { _mm256_unpackhi_pd(r0, r1) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let t2 = unsafe { _mm256_unpacklo_pd(r2, r3) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let t3 = unsafe { _mm256_unpackhi_pd(r2, r3) };
+
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let inv_c = unsafe { _mm256_permute2f128_pd::<0x20>(t0, t2) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let ln_hi = unsafe { _mm256_permute2f128_pd::<0x20>(t1, t3) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let ln_lo = unsafe { _mm256_permute2f128_pd::<0x31>(t0, t2) };
+    (inv_c, ln_hi, ln_lo)
+}
+
+#[inline(always)]
+fn lookup_ln_64_f32_x4(table: &Ln64Table, idx: __m128i) -> (__m128, __m128, __m128) {
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let i0 = (unsafe { _mm_extract_epi32::<0>(idx) } as usize) & 63;
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let i1 = (unsafe { _mm_extract_epi32::<1>(idx) } as usize) & 63;
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let i2 = (unsafe { _mm_extract_epi32::<2>(idx) } as usize) & 63;
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let i3 = (unsafe { _mm_extract_epi32::<3>(idx) } as usize) & 63;
+
+    let p0 = table.aos[i0].as_ptr();
+    let p1 = table.aos[i1].as_ptr();
+    let p2 = table.aos[i2].as_ptr();
+    let p3 = table.aos[i3].as_ptr();
+    // SAFETY: `table.aos[i0]` is a live `[f32; 4]` (16 bytes); `_mm_loadu_ps` requires no alignment.
+    let r0 = unsafe { _mm_loadu_ps(p0) };
+    // SAFETY: `table.aos[i1]` is a live `[f32; 4]` (16 bytes); `_mm_loadu_ps` requires no alignment.
+    let r1 = unsafe { _mm_loadu_ps(p1) };
+    // SAFETY: `table.aos[i2]` is a live `[f32; 4]` (16 bytes); `_mm_loadu_ps` requires no alignment.
+    let r2 = unsafe { _mm_loadu_ps(p2) };
+    // SAFETY: `table.aos[i3]` is a live `[f32; 4]` (16 bytes); `_mm_loadu_ps` requires no alignment.
+    let r3 = unsafe { _mm_loadu_ps(p3) };
+
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let t0 = unsafe { _mm_unpacklo_ps(r0, r1) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let t1 = unsafe { _mm_unpackhi_ps(r0, r1) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let t2 = unsafe { _mm_unpacklo_ps(r2, r3) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let t3 = unsafe { _mm_unpackhi_ps(r2, r3) };
+
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let inv_c = unsafe { _mm_movelh_ps(t0, t2) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let ln_hi = unsafe { _mm_movehl_ps(t2, t0) };
+    // SAFETY: Only invoked inside AVX2/AVX-512 drivers; register-only.
+    let ln_lo = unsafe { _mm_movelh_ps(t1, t3) };
+    (inv_c, ln_hi, ln_lo)
+}
+
+#[inline(always)]
 fn loadu_pd4(src: &[f64; 4]) -> __m256d {
     let ptr = src.as_ptr();
     // SAFETY: `src` is a live shared `[f64; 4]` (32 initialized bytes with valid provenance);
-    // `_mm256_loadu_pd` requires no 32-byte alignment and `avx2` is enabled.
+    // `_mm256_loadu_pd` requires no 32-byte alignment and is only invoked inside AVX2+FMA drivers.
     unsafe { _mm256_loadu_pd(ptr) }
 }
 
-#[inline]
-#[target_feature(enable = "avx2,fma")]
+#[inline(always)]
 fn storeu_pd4(dst: &mut [f64; 4], vals: __m256d) {
     let ptr = dst.as_mut_ptr();
     // SAFETY: `dst` is an exclusive mutable `[f64; 4]` (32 writable bytes, unaliased);
-    // `_mm256_storeu_pd` requires no 32-byte alignment and `avx2` is enabled.
+    // `_mm256_storeu_pd` requires no 32-byte alignment and is only invoked inside AVX2+FMA drivers.
     unsafe { _mm256_storeu_pd(ptr, vals) }
 }
 
-#[inline]
-#[target_feature(enable = "avx2,fma")]
+#[inline(always)]
 fn loadu_ps8(src: &[f32; 8]) -> __m256 {
     let ptr = src.as_ptr();
     // SAFETY: `src` is a live shared `[f32; 8]` (32 initialized bytes with valid provenance);
-    // `_mm256_loadu_ps` requires no 32-byte alignment and `avx2` is enabled.
+    // `_mm256_loadu_ps` requires no 32-byte alignment and is only invoked inside AVX2+FMA drivers.
     unsafe { _mm256_loadu_ps(ptr) }
 }
 
-#[inline]
-#[target_feature(enable = "avx2,fma")]
+#[inline(always)]
 fn storeu_ps8(dst: &mut [f32; 8], vals: __m256) {
     let ptr = dst.as_mut_ptr();
     // SAFETY: `dst` is an exclusive mutable `[f32; 8]` (32 writable bytes, unaliased);
-    // `_mm256_storeu_ps` requires no 32-byte alignment and `avx2` is enabled.
+    // `_mm256_storeu_ps` requires no 32-byte alignment and is only invoked inside AVX2+FMA drivers.
     unsafe { _mm256_storeu_ps(ptr, vals) }
 }
 
 #[target_feature(enable = "avx2,fma")]
 fn map_f64_into_impl<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op: Op) {
-    let (s8, s_tail) = src.as_chunks::<8>();
-    let (d8, d_tail) = dst.as_chunks_mut::<8>();
-    for (sb, db) in s8.iter().zip(d8) {
-        let sc = sb.as_chunks::<4>().0;
-        let dc = db.as_chunks_mut::<4>().0;
-        let v0 = Avx2F64(loadu_pd4(&sc[0]));
-        let v1 = Avx2F64(loadu_pd4(&sc[1]));
-        let r0 = op.eval(v0);
-        let r1 = op.eval(v1);
-        storeu_pd4(&mut dc[0], r0.0);
-        storeu_pd4(&mut dc[1], r1.0);
+    let (s_rem, d_rem) = if Op::UNROLL_4X {
+        let (s16, s_t) = src.as_chunks::<16>();
+        let (d16, d_t) = dst.as_chunks_mut::<16>();
+        for (sb, db) in s16.iter().zip(d16) {
+            let sc = sb.as_chunks::<4>().0;
+            let dc = db.as_chunks_mut::<4>().0;
+            let v0 = Avx2F64(loadu_pd4(&sc[0]));
+            let v1 = Avx2F64(loadu_pd4(&sc[1]));
+            let v2 = Avx2F64(loadu_pd4(&sc[2]));
+            let v3 = Avx2F64(loadu_pd4(&sc[3]));
+            let r0 = op.eval(v0);
+            let r1 = op.eval(v1);
+            let r2 = op.eval(v2);
+            let r3 = op.eval(v3);
+            storeu_pd4(&mut dc[0], r0.0);
+            storeu_pd4(&mut dc[1], r1.0);
+            storeu_pd4(&mut dc[2], r2.0);
+            storeu_pd4(&mut dc[3], r3.0);
+        }
+        (s_t, d_t)
+    } else {
+        (src, dst)
+    };
+    let (s8, s_tail) = s_rem.as_chunks::<8>();
+    let (d8, d_tail) = d_rem.as_chunks_mut::<8>();
+    if Op::UNROLL_4X {
+        if let ([sb], [db]) = (s8, d8) {
+            let sc = sb.as_chunks::<4>().0;
+            let dc = db.as_chunks_mut::<4>().0;
+            let v0 = Avx2F64(loadu_pd4(&sc[0]));
+            let v1 = Avx2F64(loadu_pd4(&sc[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_pd4(&mut dc[0], r0.0);
+            storeu_pd4(&mut dc[1], r1.0);
+        }
+    } else {
+        for (sb, db) in s8.iter().zip(d8) {
+            let sc = sb.as_chunks::<4>().0;
+            let dc = db.as_chunks_mut::<4>().0;
+            let v0 = Avx2F64(loadu_pd4(&sc[0]));
+            let v1 = Avx2F64(loadu_pd4(&sc[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_pd4(&mut dc[0], r0.0);
+            storeu_pd4(&mut dc[1], r1.0);
+        }
     }
-    let (s4, s_rem) = s_tail.as_chunks::<4>();
-    let (d4, d_rem) = d_tail.as_chunks_mut::<4>();
-    for (sc, dc) in s4.iter().zip(d4) {
+    let (s4, s_final) = s_tail.as_chunks::<4>();
+    let (d4, d_final) = d_tail.as_chunks_mut::<4>();
+    if let ([sc], [dc]) = (s4, d4) {
         let r = op.eval(Avx2F64(loadu_pd4(sc)));
         storeu_pd4(dc, r.0);
     }
-    for (&x, y) in s_rem.iter().zip(d_rem) {
+    for (&x, y) in s_final.iter().zip(d_final) {
         *y = op.eval(ScalarF64(x)).0;
     }
 }
 
 #[target_feature(enable = "avx2,fma")]
 fn map_f64_in_place_impl<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
-    let (b8, tail) = buf.as_chunks_mut::<8>();
-    for blk in b8 {
-        let c = blk.as_chunks_mut::<4>().0;
-        let v0 = Avx2F64(loadu_pd4(&c[0]));
-        let v1 = Avx2F64(loadu_pd4(&c[1]));
-        let r0 = op.eval(v0);
-        let r1 = op.eval(v1);
-        storeu_pd4(&mut c[0], r0.0);
-        storeu_pd4(&mut c[1], r1.0);
+    let rem = if Op::UNROLL_4X {
+        let (b16, t) = buf.as_chunks_mut::<16>();
+        for blk in b16 {
+            let c = blk.as_chunks_mut::<4>().0;
+            let v0 = Avx2F64(loadu_pd4(&c[0]));
+            let v1 = Avx2F64(loadu_pd4(&c[1]));
+            let v2 = Avx2F64(loadu_pd4(&c[2]));
+            let v3 = Avx2F64(loadu_pd4(&c[3]));
+            let r0 = op.eval(v0);
+            let r1 = op.eval(v1);
+            let r2 = op.eval(v2);
+            let r3 = op.eval(v3);
+            storeu_pd4(&mut c[0], r0.0);
+            storeu_pd4(&mut c[1], r1.0);
+            storeu_pd4(&mut c[2], r2.0);
+            storeu_pd4(&mut c[3], r3.0);
+        }
+        t
+    } else {
+        buf
+    };
+    let (b8, tail) = rem.as_chunks_mut::<8>();
+    if Op::UNROLL_4X {
+        if let [blk] = b8 {
+            let c = blk.as_chunks_mut::<4>().0;
+            let v0 = Avx2F64(loadu_pd4(&c[0]));
+            let v1 = Avx2F64(loadu_pd4(&c[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_pd4(&mut c[0], r0.0);
+            storeu_pd4(&mut c[1], r1.0);
+        }
+    } else {
+        for blk in b8 {
+            let c = blk.as_chunks_mut::<4>().0;
+            let v0 = Avx2F64(loadu_pd4(&c[0]));
+            let v1 = Avx2F64(loadu_pd4(&c[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_pd4(&mut c[0], r0.0);
+            storeu_pd4(&mut c[1], r1.0);
+        }
     }
-    let (b4, rem) = tail.as_chunks_mut::<4>();
-    for c in b4 {
+    let (b4, final_rem) = tail.as_chunks_mut::<4>();
+    if let [c] = b4 {
         let r = op.eval(Avx2F64(loadu_pd4(c)));
         storeu_pd4(c, r.0);
     }
-    for x in rem {
+    for x in final_rem {
         *x = op.eval(ScalarF64(*x)).0;
     }
 }
 
 #[target_feature(enable = "avx2,fma")]
 fn map_f32_into_impl<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op: Op) {
-    let (s16, s_tail) = src.as_chunks::<16>();
-    let (d16, d_tail) = dst.as_chunks_mut::<16>();
-    for (sb, db) in s16.iter().zip(d16) {
-        let sc = sb.as_chunks::<8>().0;
-        let dc = db.as_chunks_mut::<8>().0;
-        let v0 = Avx2F32(loadu_ps8(&sc[0]));
-        let v1 = Avx2F32(loadu_ps8(&sc[1]));
-        let r0 = op.eval(v0);
-        let r1 = op.eval(v1);
-        storeu_ps8(&mut dc[0], r0.0);
-        storeu_ps8(&mut dc[1], r1.0);
+    let (s_rem, d_rem) = if Op::UNROLL_4X {
+        let (s32, s_t) = src.as_chunks::<32>();
+        let (d32, d_t) = dst.as_chunks_mut::<32>();
+        for (sb, db) in s32.iter().zip(d32) {
+            let sc = sb.as_chunks::<8>().0;
+            let dc = db.as_chunks_mut::<8>().0;
+            let v0 = Avx2F32(loadu_ps8(&sc[0]));
+            let v1 = Avx2F32(loadu_ps8(&sc[1]));
+            let v2 = Avx2F32(loadu_ps8(&sc[2]));
+            let v3 = Avx2F32(loadu_ps8(&sc[3]));
+            let r0 = op.eval(v0);
+            let r1 = op.eval(v1);
+            let r2 = op.eval(v2);
+            let r3 = op.eval(v3);
+            storeu_ps8(&mut dc[0], r0.0);
+            storeu_ps8(&mut dc[1], r1.0);
+            storeu_ps8(&mut dc[2], r2.0);
+            storeu_ps8(&mut dc[3], r3.0);
+        }
+        (s_t, d_t)
+    } else {
+        (src, dst)
+    };
+    let (s16, s_tail) = s_rem.as_chunks::<16>();
+    let (d16, d_tail) = d_rem.as_chunks_mut::<16>();
+    if Op::UNROLL_4X {
+        if let ([sb], [db]) = (s16, d16) {
+            let sc = sb.as_chunks::<8>().0;
+            let dc = db.as_chunks_mut::<8>().0;
+            let v0 = Avx2F32(loadu_ps8(&sc[0]));
+            let v1 = Avx2F32(loadu_ps8(&sc[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_ps8(&mut dc[0], r0.0);
+            storeu_ps8(&mut dc[1], r1.0);
+        }
+    } else {
+        for (sb, db) in s16.iter().zip(d16) {
+            let sc = sb.as_chunks::<8>().0;
+            let dc = db.as_chunks_mut::<8>().0;
+            let v0 = Avx2F32(loadu_ps8(&sc[0]));
+            let v1 = Avx2F32(loadu_ps8(&sc[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_ps8(&mut dc[0], r0.0);
+            storeu_ps8(&mut dc[1], r1.0);
+        }
     }
-    let (s8, s_rem) = s_tail.as_chunks::<8>();
-    let (d8, d_rem) = d_tail.as_chunks_mut::<8>();
-    for (sc, dc) in s8.iter().zip(d8) {
+    let (s8, s_final) = s_tail.as_chunks::<8>();
+    let (d8, d_final) = d_tail.as_chunks_mut::<8>();
+    if let ([sc], [dc]) = (s8, d8) {
         let r = op.eval(Avx2F32(loadu_ps8(sc)));
         storeu_ps8(dc, r.0);
     }
-    for (&x, y) in s_rem.iter().zip(d_rem) {
+    for (&x, y) in s_final.iter().zip(d_final) {
         *y = op.eval(ScalarF32(x)).0;
     }
 }
 
 #[target_feature(enable = "avx2,fma")]
 fn map_f32_in_place_impl<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
-    let (b16, tail) = buf.as_chunks_mut::<16>();
-    for blk in b16 {
-        let c = blk.as_chunks_mut::<8>().0;
-        let v0 = Avx2F32(loadu_ps8(&c[0]));
-        let v1 = Avx2F32(loadu_ps8(&c[1]));
-        let r0 = op.eval(v0);
-        let r1 = op.eval(v1);
-        storeu_ps8(&mut c[0], r0.0);
-        storeu_ps8(&mut c[1], r1.0);
+    let rem = if Op::UNROLL_4X {
+        let (b32, t) = buf.as_chunks_mut::<32>();
+        for blk in b32 {
+            let c = blk.as_chunks_mut::<8>().0;
+            let v0 = Avx2F32(loadu_ps8(&c[0]));
+            let v1 = Avx2F32(loadu_ps8(&c[1]));
+            let v2 = Avx2F32(loadu_ps8(&c[2]));
+            let v3 = Avx2F32(loadu_ps8(&c[3]));
+            let r0 = op.eval(v0);
+            let r1 = op.eval(v1);
+            let r2 = op.eval(v2);
+            let r3 = op.eval(v3);
+            storeu_ps8(&mut c[0], r0.0);
+            storeu_ps8(&mut c[1], r1.0);
+            storeu_ps8(&mut c[2], r2.0);
+            storeu_ps8(&mut c[3], r3.0);
+        }
+        t
+    } else {
+        buf
+    };
+    let (b16, tail) = rem.as_chunks_mut::<16>();
+    if Op::UNROLL_4X {
+        if let [blk] = b16 {
+            let c = blk.as_chunks_mut::<8>().0;
+            let v0 = Avx2F32(loadu_ps8(&c[0]));
+            let v1 = Avx2F32(loadu_ps8(&c[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_ps8(&mut c[0], r0.0);
+            storeu_ps8(&mut c[1], r1.0);
+        }
+    } else {
+        for blk in b16 {
+            let c = blk.as_chunks_mut::<8>().0;
+            let v0 = Avx2F32(loadu_ps8(&c[0]));
+            let v1 = Avx2F32(loadu_ps8(&c[1]));
+            let (r0, r1) = op.eval_pair(v0, v1);
+            storeu_ps8(&mut c[0], r0.0);
+            storeu_ps8(&mut c[1], r1.0);
+        }
     }
-    let (b8, rem) = tail.as_chunks_mut::<8>();
-    for c in b8 {
+    let (b8, final_rem) = tail.as_chunks_mut::<8>();
+    if let [c] = b8 {
         let r = op.eval(Avx2F32(loadu_ps8(c)));
         storeu_ps8(c, r.0);
     }
-    for x in rem {
+    for x in final_rem {
         *x = op.eval(ScalarF32(*x)).0;
     }
 }

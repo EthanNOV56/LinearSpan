@@ -463,41 +463,93 @@ mod tests {
     fn explicit_x86_backends_match_scalar_bitwise() {
         let base64 = special_f64_inputs();
         let base32 = special_f32_inputs();
-        let n = 35;
+        let n = 67;
         let s64: Vec<f64> = (0..n).map(|i| base64[i % base64.len()]).collect();
         let s32: Vec<f32> = (0..n).map(|i| base32[i % base32.len()]).collect();
 
         let mut r64 = vec![0.0_f64; n];
         let mut g64 = vec![0.0_f64; n];
+        let mut ip64 = vec![0.0_f64; n];
         let mut r32 = vec![0.0_f32; n];
         let mut g32 = vec![0.0_f32; n];
+        let mut ip32 = vec![0.0_f32; n];
+
+        macro_rules! check_avx2_f64 {
+            ($op:expr, $name:literal) => {
+                scalar::map_f64_into(&s64, &mut r64, $op);
+                crate::simd::x86_avx2::map_f64_into(&s64, &mut g64, $op);
+                ip64.copy_from_slice(&s64);
+                crate::simd::x86_avx2::map_f64_in_place(&mut ip64, $op);
+                for i in 0..n {
+                    assert_f64_bits_or_nan(g64[i], r64[i], concat!("avx2 ", $name, " into"));
+                    assert_f64_bits_or_nan(ip64[i], r64[i], concat!("avx2 ", $name, " in_place"));
+                }
+            };
+        }
+
+        macro_rules! check_avx2_f32 {
+            ($op:expr, $name:literal) => {
+                scalar::map_f32_into(&s32, &mut r32, $op);
+                crate::simd::x86_avx2::map_f32_into(&s32, &mut g32, $op);
+                ip32.copy_from_slice(&s32);
+                crate::simd::x86_avx2::map_f32_in_place(&mut ip32, $op);
+                for i in 0..n {
+                    assert_f32_bits_or_nan(g32[i], r32[i], concat!("avx2 ", $name, " into"));
+                    assert_f32_bits_or_nan(ip32[i], r32[i], concat!("avx2 ", $name, " in_place"));
+                }
+            };
+        }
+
+        macro_rules! check_avx512_f64 {
+            ($op:expr, $name:literal) => {
+                scalar::map_f64_into(&s64, &mut r64, $op);
+                crate::simd::x86_avx512::map_f64_into(&s64, &mut g64, $op);
+                ip64.copy_from_slice(&s64);
+                crate::simd::x86_avx512::map_f64_in_place(&mut ip64, $op);
+                for i in 0..n {
+                    assert_f64_bits_or_nan(g64[i], r64[i], concat!("avx512 ", $name, " into"));
+                    assert_f64_bits_or_nan(ip64[i], r64[i], concat!("avx512 ", $name, " in_place"));
+                }
+            };
+        }
+
+        macro_rules! check_avx512_f32 {
+            ($op:expr, $name:literal) => {
+                scalar::map_f32_into(&s32, &mut r32, $op);
+                crate::simd::x86_avx512::map_f32_into(&s32, &mut g32, $op);
+                ip32.copy_from_slice(&s32);
+                crate::simd::x86_avx512::map_f32_in_place(&mut ip32, $op);
+                for i in 0..n {
+                    assert_f32_bits_or_nan(g32[i], r32[i], concat!("avx512 ", $name, " into"));
+                    assert_f32_bits_or_nan(ip32[i], r32[i], concat!("avx512 ", $name, " in_place"));
+                }
+            };
+        }
 
         if crate::simd::x86_avx2::has_avx2_fma() {
-            scalar::map_f64_into(&s64, &mut r64, ExpF64Op);
-            crate::simd::x86_avx2::map_f64_into(&s64, &mut g64, ExpF64Op);
-            for (&g, &r) in g64.iter().zip(&r64) {
-                assert_f64_bits_or_nan(g, r, "avx2 exp_f64");
-            }
-
-            scalar::map_f32_into(&s32, &mut r32, Log1pF32Op);
-            crate::simd::x86_avx2::map_f32_into(&s32, &mut g32, Log1pF32Op);
-            for (&g, &r) in g32.iter().zip(&r32) {
-                assert_f32_bits_or_nan(g, r, "avx2 log1p_f32");
-            }
+            check_avx2_f64!(ExpF64Op, "exp_f64");
+            check_avx2_f64!(Expm1F64Op, "expm1_f64");
+            check_avx2_f64!(LnF64Op, "ln_f64");
+            check_avx2_f64!(Log1pF64Op, "log1p_f64");
+            check_avx2_f64!(SqrtF64Op, "sqrt_f64");
+            check_avx2_f32!(ExpF32Op, "exp_f32");
+            check_avx2_f32!(Expm1F32Op, "expm1_f32");
+            check_avx2_f32!(LnF32Op, "ln_f32");
+            check_avx2_f32!(Log1pF32Op, "log1p_f32");
+            check_avx2_f32!(SqrtF32Op, "sqrt_f32");
         }
 
         if crate::simd::x86_avx512::has_avx512() {
-            scalar::map_f64_into(&s64, &mut r64, Expm1F64Op);
-            crate::simd::x86_avx512::map_f64_into(&s64, &mut g64, Expm1F64Op);
-            for (&g, &r) in g64.iter().zip(&r64) {
-                assert_f64_bits_or_nan(g, r, "avx512 expm1_f64");
-            }
-
-            scalar::map_f32_into(&s32, &mut r32, LnF32Op);
-            crate::simd::x86_avx512::map_f32_into(&s32, &mut g32, LnF32Op);
-            for (&g, &r) in g32.iter().zip(&r32) {
-                assert_f32_bits_or_nan(g, r, "avx512 ln_f32");
-            }
+            check_avx512_f64!(ExpF64Op, "exp_f64");
+            check_avx512_f64!(Expm1F64Op, "expm1_f64");
+            check_avx512_f64!(LnF64Op, "ln_f64");
+            check_avx512_f64!(Log1pF64Op, "log1p_f64");
+            check_avx512_f64!(SqrtF64Op, "sqrt_f64");
+            check_avx512_f32!(ExpF32Op, "exp_f32");
+            check_avx512_f32!(Expm1F32Op, "expm1_f32");
+            check_avx512_f32!(LnF32Op, "ln_f32");
+            check_avx512_f32!(Log1pF32Op, "log1p_f32");
+            check_avx512_f32!(SqrtF32Op, "sqrt_f32");
         }
     }
 

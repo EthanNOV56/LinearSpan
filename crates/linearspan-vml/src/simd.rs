@@ -17,6 +17,192 @@ pub(crate) mod aarch64_neon;
 #[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use core::sync::atomic::{AtomicU8, Ordering};
 
+/// 64-byte aligned 16-entry Tang `2^{j/16} = T_hi[j] + T_lo[j]` lookup table.
+///
+/// Stores both AoS pairs (for scalar, `Avx2F64`, and NEON) and `x86_64`-only SoA arrays
+/// (hoisted into ZMM/YMM registers for in-register `vpermi2q`/`vpermi2d`/`vpermps` lookups).
+#[repr(C, align(64))]
+pub(crate) struct Exp16Table<T> {
+    pub(crate) aos: [[T; 2]; 16],
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    pub(crate) hi: [T; 16],
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    pub(crate) lo: [T; 16],
+}
+
+impl Exp16Table<f64> {
+    pub(crate) const fn from_bits(entries: [(u64, u64); 16]) -> Self {
+        let mut aos = [[0.0_f64; 2]; 16];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut hi = [0.0_f64; 16];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut lo = [0.0_f64; 16];
+        let mut i = 0;
+        while i < 16 {
+            let h = f64::from_bits(entries[i].0);
+            let l = f64::from_bits(entries[i].1);
+            aos[i] = [h, l];
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            {
+                hi[i] = h;
+                lo[i] = l;
+            }
+            i += 1;
+        }
+        Self {
+            aos,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            hi,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            lo,
+        }
+    }
+}
+
+impl Exp16Table<f32> {
+    pub(crate) const fn from_bits(entries: [(u32, u32); 16]) -> Self {
+        let mut aos = [[0.0_f32; 2]; 16];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut hi = [0.0_f32; 16];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut lo = [0.0_f32; 16];
+        let mut i = 0;
+        while i < 16 {
+            let h = f32::from_bits(entries[i].0);
+            let l = f32::from_bits(entries[i].1);
+            aos[i] = [h, l];
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            {
+                hi[i] = h;
+                lo[i] = l;
+            }
+            i += 1;
+        }
+        Self {
+            aos,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            hi,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            lo,
+        }
+    }
+}
+
+/// 64-byte aligned 16-entry `f64` dyadic-reciprocal `(inv_c, ln_c_hi, ln_c_lo, 0.0)` lookup table.
+///
+/// Stores both 4-lane-padded AoS rows (for scalar, `Avx2F64`, and `NeonF64`) and `x86_64`-only
+/// SoA columns (hoisted into 6 ZMMs for `Avx512F64` in-register `vpermi2q` lookups with zero
+/// loop loads or GPR moves).
+#[repr(C, align(64))]
+pub(crate) struct Ln16Table {
+    pub(crate) aos: [[f64; 4]; 16],
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    pub(crate) inv_c: [f64; 16],
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    pub(crate) ln_hi: [f64; 16],
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    pub(crate) ln_lo: [f64; 16],
+}
+
+impl Ln16Table {
+    pub(crate) const fn from_bits(entries: [(u64, u64, u64); 16]) -> Self {
+        let mut aos = [[0.0_f64; 4]; 16];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut inv_c = [0.0_f64; 16];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut ln_hi = [0.0_f64; 16];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut ln_lo = [0.0_f64; 16];
+        let mut i = 0;
+        while i < 16 {
+            let ic = f64::from_bits(entries[i].0);
+            let hi = f64::from_bits(entries[i].1);
+            let lo = f64::from_bits(entries[i].2);
+            aos[i] = [ic, hi, lo, 0.0];
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            {
+                inv_c[i] = ic;
+                ln_hi[i] = hi;
+                ln_lo[i] = lo;
+            }
+            i += 1;
+        }
+        Self {
+            aos,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            inv_c,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            ln_hi,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            ln_lo,
+        }
+    }
+}
+
+/// 64-byte aligned 64-entry `f32` dyadic-reciprocal `(inv_c, ln_c_hi, ln_c_lo, 0.0)` lookup table.
+///
+/// Stores both 4-lane-padded AoS rows (for scalar, `Avx2F32`, and `NeonF32`) and `x86_64`-only
+/// SoA columns (hoisted into 12 ZMMs for `Avx512F32` in-register `vpermi2d` lookups with zero
+/// loop loads).
+#[repr(C, align(64))]
+pub(crate) struct Ln64Table {
+    pub(crate) aos: [[f32; 4]; 64],
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    pub(crate) inv_c: [f32; 64],
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    pub(crate) ln_hi: [f32; 64],
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    pub(crate) ln_lo: [f32; 64],
+}
+
+impl Ln64Table {
+    pub(crate) const fn from_bits(entries: [(u32, u32, u32); 64]) -> Self {
+        let mut aos = [[0.0_f32; 4]; 64];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut inv_c = [0.0_f32; 64];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut ln_hi = [0.0_f32; 64];
+        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+        let mut ln_lo = [0.0_f32; 64];
+        let mut i = 0;
+        while i < 64 {
+            let ic = f32::from_bits(entries[i].0);
+            let hi = f32::from_bits(entries[i].1);
+            let lo = f32::from_bits(entries[i].2);
+            aos[i] = [ic, hi, lo, 0.0];
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            {
+                inv_c[i] = ic;
+                ln_hi[i] = hi;
+                ln_lo[i] = lo;
+            }
+            i += 1;
+        }
+        Self {
+            aos,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            inv_c,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            ln_hi,
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            ln_lo,
+        }
+    }
+}
+
+/// Associates each scalar floating-point type with its optimal in-register `ln` lookup table.
+pub(crate) trait LnTableSpec: Copy {
+    type Table;
+}
+
+impl LnTableSpec for f64 {
+    type Table = Ln16Table;
+}
+
+impl LnTableSpec for f32 {
+    type Table = Ln64Table;
+}
+
 /// Private thin SIMD floating-point lane interface shared by all VML kernels.
 ///
 /// Every implementation method and every generic kernel body over `SimdFloat` MUST be marked
@@ -25,7 +211,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 /// cross-ISA bitwise parity.
 pub(crate) trait SimdFloat: Copy + Sized {
     /// Underlying IEEE-754 scalar type (`f64` or `f32`).
-    type Scalar: Copy;
+    type Scalar: LnTableSpec;
     /// Unsigned integer bit representation of `Scalar` (`u64` or `u32`).
     type ScalarBits: Copy;
     /// Vector integer bit representation matching `Self`'s width.
@@ -34,6 +220,9 @@ pub(crate) trait SimdFloat: Copy + Sized {
     type Mask: Copy;
     /// Number of scalar lanes processed per vector.
     const LANES: usize;
+    /// Whether the target ISA provides 32 architectural vector registers (AVX-512 / NEON),
+    /// enabling spill-free 2-stream lockstep `eval_pair` scheduling.
+    const HAS_32_REGS: bool;
 
     fn splat(v: Self::Scalar) -> Self;
     fn splat_bits(v: Self::ScalarBits) -> Self::Bits;
@@ -41,7 +230,6 @@ pub(crate) trait SimdFloat: Copy + Sized {
     fn add(self, rhs: Self) -> Self;
     fn sub(self, rhs: Self) -> Self;
     fn mul(self, rhs: Self) -> Self;
-    fn div(self, rhs: Self) -> Self;
     fn sqrt(self) -> Self;
     fn neg(self) -> Self;
     fn abs(self) -> Self;
@@ -60,6 +248,11 @@ pub(crate) trait SimdFloat: Copy + Sized {
     fn bits_and(a: Self::Bits, b: Self::Bits) -> Self::Bits;
     /// Unsigned logical right shift by `1` bit per lane.
     fn bits_shr_u1(a: Self::Bits) -> Self::Bits;
+    /// Unsigned logical right shift by `4` bits per lane.
+    fn bits_shr_u4(a: Self::Bits) -> Self::Bits;
+    /// Unsigned logical right shift extracting the rounded `ln` table index
+    /// (`48` for 16-entry `f64`, `17` for 64-entry `f32`).
+    fn bits_shr_u_ln_idx(a: Self::Bits) -> Self::Bits;
     /// Logical left shift by the mantissa width (`52` for `f64`, `23` for `f32`).
     fn bits_shl_mant(a: Self::Bits) -> Self::Bits;
     /// Unsigned logical right shift by the mantissa width (`52` for `f64`, `23` for `f32`).
@@ -72,18 +265,37 @@ pub(crate) trait SimdFloat: Copy + Sized {
     fn mask_or(a: Self::Mask, b: Self::Mask) -> Self::Mask;
     fn select(mask: Self::Mask, if_true: Self, if_false: Self) -> Self;
     fn select_bits(mask: Self::Mask, if_true: Self::Bits, if_false: Self::Bits) -> Self::Bits;
+
+    /// Gather `(T_hi[j], T_lo[j])` from a 16-entry Tang `2^{j/16}` table (`j in 0..16`).
+    fn lookup_exp_16(table: &Exp16Table<Self::Scalar>, idx: Self::Bits) -> (Self, Self);
+    /// Gather `(inv_c[i], ln_c_hi[i], ln_c_lo[i])` from the `ln` table
+    /// (`Ln16Table` for `f64`, `Ln64Table` for `f32`).
+    fn lookup_ln(
+        table: &<Self::Scalar as LnTableSpec>::Table,
+        idx: Self::Bits,
+    ) -> (Self, Self, Self);
 }
 
 /// Polymorphic unary `f64` kernel evaluated across vector and scalar tail lanes inside a
 /// single `#[target_feature]` driver.
 pub(crate) trait UnaryF64Op: Copy {
+    const UNROLL_4X: bool = false;
     fn eval<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(self, x: V) -> V;
+    #[inline(always)]
+    fn eval_pair<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(self, x0: V, x1: V) -> (V, V) {
+        (self.eval(x0), self.eval(x1))
+    }
 }
 
 /// Polymorphic unary `f32` kernel evaluated across vector and scalar tail lanes inside a
 /// single `#[target_feature]` driver.
 pub(crate) trait UnaryF32Op: Copy {
+    const UNROLL_4X: bool = false;
     fn eval<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(self, x: V) -> V;
+    #[inline(always)]
+    fn eval_pair<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(self, x0: V, x1: V) -> (V, V) {
+        (self.eval(x0), self.eval(x1))
+    }
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
