@@ -37,6 +37,8 @@ mod x86_avx512;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod x86_avx512_blas12;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod x86_avx512_direct;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod x86_avx512_eft;
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -49,6 +51,19 @@ mod aarch64_neon_eft;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2::has_avx2_fma;
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx512::has_avx512;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx512_direct::{
+    try_trmm_lower_left_in_place_leaf_avx512, try_trmm_lower_left_leaf_avx512,
+    try_trmm_lower_t_right_in_place_leaf_avx512, try_trmm_lower_t_right_leaf_avx512,
+    try_trsm_left_update_avx512,
+};
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx512_eft::{
+    try_axpy_short_avx2_fma as try_axpy_short_simd, try_trsm_lower_diag_avx512,
+    try_trsm_upper_diag_avx512, try_xpby_short_avx2_fma as try_xpby_short_simd,
+};
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn try_gemm_fused_checked(
     beta: f64,
@@ -59,8 +74,14 @@ pub(crate) fn try_gemm_fused_checked(
     par: Par,
     ws: &mut dyn crate::blas3::PackingScratch,
 ) -> bool {
+    if x86_avx512_direct::try_gemm_direct_checked_avx512(beta, c, alpha, a, b, par) {
+        return true;
+    }
     if x86_avx512::use_avx512_blas3(c.nrows(), c.ncols(), a.ncols(), false) {
         return x86_avx512::try_gemm_fused_checked_avx512(beta, c, alpha, a, b, par, ws);
+    }
+    if matches!(par, Par::Threads(t) if t > 1) {
+        return false;
     }
     x86_avx2::try_gemm_fused_checked(beta, c, alpha, a, b, par, ws)
 }
@@ -81,18 +102,34 @@ pub(crate) fn try_gemmt_fused_checked<const LOWER: bool>(
     x86_avx2::try_gemmt_fused_checked::<LOWER>(beta, c, alpha, a, b, par, ws)
 }
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
-pub(crate) const fn has_avx2_fma() -> bool {
-    false
+macro_rules! stub_non_x86 {
+    ($(fn $name:ident ($($arg:ty),*) -> $ret:ty = $val:expr;)*) => {
+        $(#[inline] pub(crate) fn $name($(_: $arg),*) -> $ret { $val })*
+    };
+}
+#[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+stub_non_x86! {
+    fn has_avx2_fma() -> bool = false;
+    fn has_avx512() -> bool = false;
+    fn try_axpy_short_simd(f64, &[f64], &mut [f64]) -> bool = false;
+    fn try_xpby_short_simd(&[f64], f64, &mut [f64]) -> Option<bool> = None;
+    fn try_trsm_left_update_avx512(&mut MatMut<'_, f64>, (usize, usize, usize, usize), MatRef<'_, f64>, Par, &mut Workspace) -> Result<bool> = Ok(false);
+    fn try_trsm_lower_diag_avx512(MatRef<'_, f64>, bool, &mut MatMut<'_, f64>) -> usize = 0;
+    fn try_trsm_upper_diag_avx512(MatRef<'_, f64>, &mut MatMut<'_, f64>) -> usize = 0;
+    fn try_trmm_lower_left_leaf_avx512(bool, &mut MatMut<'_, f64>, MatRef<'_, f64>, MatRef<'_, f64>) -> bool = false;
+    fn try_trmm_lower_left_in_place_leaf_avx512(MatRef<'_, f64>, &mut MatMut<'_, f64>) -> bool = false;
+    fn try_trmm_lower_t_right_leaf_avx512(&mut MatMut<'_, f64>, MatRef<'_, f64>, MatRef<'_, f64>) -> bool = false;
+    fn try_trmm_lower_t_right_in_place_leaf_avx512(MatRef<'_, f64>, &mut MatMut<'_, f64>) -> bool = false;
 }
 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
 #[inline]
 pub(crate) fn try_gemmt_fused_checked<const LOWER: bool>(
     _: f64,
-    _: &mut linearspan_core::MatMut<'_, f64>,
+    _: &mut MatMut<'_, f64>,
     _: f64,
-    _: linearspan_core::MatRef<'_, f64>,
-    _: linearspan_core::MatRef<'_, f64>,
-    _: linearspan_core::Par,
+    _: MatRef<'_, f64>,
+    _: MatRef<'_, f64>,
+    _: Par,
     _: &mut dyn crate::blas3::PackingScratch,
 ) -> bool {
     false
@@ -144,7 +181,24 @@ pub(crate) use x86_avx2_eft::{
     try_dot2_weighted_4way_avx2, try_eval_sym_lower_window_eft_avx2,
 };
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-pub(crate) use x86_avx2_small::try_overwrite;
+#[inline]
+pub(crate) fn try_overwrite(
+    beta: f64,
+    c: &mut MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: Option<MatRef<'_, f64>>,
+) -> bool {
+    if let Some(b_mat) = b
+        && alpha == 1.0
+        && beta == 0.0
+        && a.nrows().max(a.ncols()).max(c.ncols()) > x86_avx512_direct::L1D_UNPACKLESS_ZMM_FLOOR
+        && x86_avx512_direct::try_gemm_direct_avx512::<true>(beta, c, alpha, a, b_mat, false)
+    {
+        return true;
+    }
+    x86_avx2_small::try_overwrite(beta, c, alpha, a, b)
+}
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_vec::{
     add_slices_dispatch, add_sub_in_place_dispatch,
@@ -320,6 +374,23 @@ pub(crate) fn try_transpose_col_to_row_simd<T: Float, U: Float>(
         return Some(res);
     }
     x86_avx2_vec::try_transpose_col_to_row_avx2(src_data, ld, nrows, ncols, dst, convert)
+}
+
+#[inline]
+pub(crate) fn try_dot2_16way_simd(a: &[f64], b: &[f64]) -> Option<(f64, f64)> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        x86_avx512_eft::try_dot2_16way_x86(a, b)
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        aarch64_neon_eft::try_dot2_16way_neon(a, b)
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = (a, b);
+        None
+    }
 }
 
 #[inline]
@@ -1037,6 +1108,12 @@ pub(crate) fn try_ordinary_slice(s: &[f64]) -> Option<bool> {
 pub(crate) fn scan_fast_path<const PRODUCTS: bool>(a: MatRef<'_, f64>, lower: bool) -> bool {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if a.nrows().saturating_mul(a.ncols()) >= 64 {
+        if lower
+            && PRODUCTS
+            && let Some(ok) = x86_avx512_blas12::try_ordinary_lower_tri_avx512(a)
+        {
+            return ok;
+        }
         if !lower
             && let Some(flat) = a
                 .try_as_col_major_slice()
@@ -1173,6 +1250,12 @@ pub(crate) fn gemm_dispatch(
     ws: &mut Workspace,
 ) -> Result<()> {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    let mut c = c;
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if x86_avx512_direct::try_gemm_direct_unchecked_avx512(beta, &mut c, alpha, a, b, par) {
+        return Ok(());
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if x86_avx512::use_avx512_blas3(c.nrows(), c.ncols(), a.ncols(), false) {
         return x86_avx512::gemm_avx512(beta, c, alpha, a, b, par, ws);
     }
@@ -1246,6 +1329,10 @@ pub(crate) fn gemm_dispatch_with_frame(
 ) -> Result<()> {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     let mut c = c;
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if x86_avx512_direct::try_gemm_direct_unchecked_avx512(beta, &mut c, alpha, a, b, par) {
+        return Ok(());
+    }
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if x86_avx512::use_avx512_blas3(c.nrows(), c.ncols(), a.ncols(), false) {
         let need = x86_avx512::avx512_scratch_elems(c.nrows(), c.ncols(), a.ncols(), par, false)

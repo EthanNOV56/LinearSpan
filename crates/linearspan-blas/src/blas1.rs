@@ -134,7 +134,10 @@ pub fn with_fma<R>(f: impl FnOnce() -> R) -> R {
 /// Caller must ensure `x.len() == y.len()`.
 #[inline]
 pub(crate) fn axpy_slice(alpha: f64, x: &[f64], y: &mut [f64]) {
-    if alpha == 0.0 {
+    if alpha == 0.0 || x.is_empty() {
+        return;
+    }
+    if x.len() < SHORT_BLAS1_MAX && crate::simd::try_axpy_short_simd(alpha, x, y) {
         return;
     }
     crate::simd::axpy_dispatch(alpha, x, y);
@@ -174,6 +177,234 @@ pub fn scal(alpha: f64, x: &mut [f64]) {
 const ADD_SAFE_EXP_LIMIT: u64 = 2046_u64 << 52;
 const MUL_SAFE_EXP_LIMIT: u64 = (1023 + 511) << 52;
 const AXPY_F32_ALPHA_SAFE_LIMIT: u64 = 1917_u64 << 52;
+const SHORT_BLAS1_MAX: usize = 16;
+const ABS_BITS: u64 = 0x7fff_ffff_ffff_ffff;
+const FINITE_ADD: u64 = 0x0010_0000_0000_0000;
+const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
+
+#[inline(always)]
+const fn finite_bad_bit(r: f64) -> u64 {
+    (r.to_bits() & ABS_BITS).wrapping_add(FINITE_ADD)
+}
+
+#[inline(always)]
+fn short_binary_into<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
+    let n = dst.len();
+    if n == 0 {
+        return true;
+    }
+    if n <= 4 {
+        let mut tmp = [0.0_f64; 4];
+        let mut bad = 0_u64;
+        for ((d, &u), &v) in tmp[..n].iter_mut().zip(a).zip(b) {
+            let r = if SUB { u - v } else { u + v };
+            *d = r;
+            bad |= finite_bad_bit(r);
+        }
+        if (bad & SIGN_BIT) == 0 {
+            dst.copy_from_slice(&tmp[..n]);
+            return true;
+        }
+        return false;
+    }
+    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let mut bad = 0_u64;
+    let ((ca, ra), (cb, rb), (ct, rt)) = (
+        a.as_chunks::<4>(),
+        b.as_chunks::<4>(),
+        tmp[..n].as_chunks_mut::<4>(),
+    );
+    for ((d, u), v) in ct.iter_mut().zip(ca).zip(cb) {
+        for ((dk, &uk), &vk) in d.iter_mut().zip(u).zip(v) {
+            let r = if SUB { uk - vk } else { uk + vk };
+            *dk = r;
+            bad |= finite_bad_bit(r);
+        }
+    }
+    for ((d, &u), &v) in rt.iter_mut().zip(ra).zip(rb) {
+        let r = if SUB { u - v } else { u + v };
+        *d = r;
+        bad |= finite_bad_bit(r);
+    }
+    if (bad & SIGN_BIT) == 0 {
+        dst.copy_from_slice(&tmp[..n]);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn short_binary_in_place<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) -> bool {
+    let n = dst.len();
+    if n == 0 {
+        return true;
+    }
+    if n <= 4 {
+        let mut tmp = [0.0_f64; 4];
+        let mut bad = 0_u64;
+        for ((d, &u), &v) in tmp[..n].iter_mut().zip(dst.iter()).zip(rhs) {
+            let r = if SUB { u - v } else { u + v };
+            *d = r;
+            bad |= finite_bad_bit(r);
+        }
+        if (bad & SIGN_BIT) == 0 {
+            dst.copy_from_slice(&tmp[..n]);
+            return true;
+        }
+        return false;
+    }
+    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let mut bad = 0_u64;
+    let ((cd, rd), (cr, rr), (ct, rt)) = (
+        dst.as_chunks::<4>(),
+        rhs.as_chunks::<4>(),
+        tmp[..n].as_chunks_mut::<4>(),
+    );
+    for ((t, u), v) in ct.iter_mut().zip(cd).zip(cr) {
+        for ((tk, &uk), &vk) in t.iter_mut().zip(u).zip(v) {
+            let r = if SUB { uk - vk } else { uk + vk };
+            *tk = r;
+            bad |= finite_bad_bit(r);
+        }
+    }
+    for ((t, &u), &v) in rt.iter_mut().zip(rd).zip(rr) {
+        let r = if SUB { u - v } else { u + v };
+        *t = r;
+        bad |= finite_bad_bit(r);
+    }
+    if (bad & SIGN_BIT) == 0 {
+        dst.copy_from_slice(&tmp[..n]);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn short_scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> bool {
+    let n = dst.len();
+    if n <= 4 {
+        let mut tmp = [0.0_f64; 4];
+        let mut bad = 0_u64;
+        for (d, &u) in tmp[..n].iter_mut().zip(x) {
+            let r = alpha * u;
+            *d = r;
+            bad |= finite_bad_bit(r);
+        }
+        if (bad & SIGN_BIT) == 0 {
+            dst.copy_from_slice(&tmp[..n]);
+            return true;
+        }
+        return false;
+    }
+    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let mut bad = 0_u64;
+    let ((cx, rx), (ct, rt)) = (x.as_chunks::<4>(), tmp[..n].as_chunks_mut::<4>());
+    for (d, u) in ct.iter_mut().zip(cx) {
+        for (dk, &uk) in d.iter_mut().zip(u) {
+            let r = alpha * uk;
+            *dk = r;
+            bad |= finite_bad_bit(r);
+        }
+    }
+    for (d, &u) in rt.iter_mut().zip(rx) {
+        let r = alpha * u;
+        *d = r;
+        bad |= finite_bad_bit(r);
+    }
+    if (bad & SIGN_BIT) == 0 {
+        dst.copy_from_slice(&tmp[..n]);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn short_hadamard_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
+    let n = dst.len();
+    if n == 0 {
+        return true;
+    }
+    if n <= 4 {
+        let mut tmp = [0.0_f64; 4];
+        let mut bad = 0_u64;
+        for ((d, &u), &v) in tmp[..n].iter_mut().zip(a).zip(b) {
+            let r = u * v;
+            *d = r;
+            bad |= finite_bad_bit(r);
+        }
+        if (bad & SIGN_BIT) == 0 {
+            dst.copy_from_slice(&tmp[..n]);
+            return true;
+        }
+        return false;
+    }
+    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let mut bad = 0_u64;
+    let ((ca, ra), (cb, rb), (ct, rt)) = (
+        a.as_chunks::<4>(),
+        b.as_chunks::<4>(),
+        tmp[..n].as_chunks_mut::<4>(),
+    );
+    for ((d, u), v) in ct.iter_mut().zip(ca).zip(cb) {
+        for ((dk, &uk), &vk) in d.iter_mut().zip(u).zip(v) {
+            let r = uk * vk;
+            *dk = r;
+            bad |= finite_bad_bit(r);
+        }
+    }
+    for ((d, &u), &v) in rt.iter_mut().zip(ra).zip(rb) {
+        let r = u * v;
+        *d = r;
+        bad |= finite_bad_bit(r);
+    }
+    if (bad & SIGN_BIT) == 0 {
+        dst.copy_from_slice(&tmp[..n]);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn short_xpby_beta_zero(x: &[f64], y: &mut [f64]) -> bool {
+    let mut bad = 0_u64;
+    for &xi in x {
+        bad |= finite_bad_bit(xi);
+    }
+    if (bad & SIGN_BIT) == 0 {
+        y.copy_from_slice(x);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn short_xpby_scalar(x: &[f64], beta: f64, y: &mut [f64]) -> bool {
+    let n = x.len();
+    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let bad = with_fma(
+        #[inline(always)]
+        || {
+            let mut bad = 0_u64;
+            for ((d, &xi), &yi) in tmp[..n].iter_mut().zip(x).zip(y.iter()) {
+                let r = beta.mul_add(yi, xi);
+                *d = r;
+                bad |= finite_bad_bit(r);
+            }
+            bad
+        },
+    );
+    if (bad & SIGN_BIT) == 0 {
+        y.copy_from_slice(&tmp[..n]);
+        true
+    } else {
+        false
+    }
+}
 
 #[inline(always)]
 const fn add_safe(v: f64) -> bool {
@@ -460,6 +691,13 @@ fn vec_binary_in_place_impl<const SUB: bool>(
     context: &'static str,
 ) -> Result<()> {
     check_len2(dst.len(), rhs.len(), context)?;
+    if dst.len() < SHORT_BLAS1_MAX {
+        return if short_binary_in_place::<SUB>(dst, rhs) {
+            Ok(())
+        } else {
+            vec_binary_in_place_slow::<SUB>(dst, rhs)
+        };
+    }
     if let Some(ok) = crate::simd::try_checked_binary_in_place_simd::<SUB>(dst, rhs) {
         return if ok {
             Ok(())
@@ -502,6 +740,13 @@ fn vec_binary_into_impl<const SUB: bool>(
     dst_ctx: &'static str,
 ) -> Result<()> {
     check_len3(dst.len(), a.len(), b.len(), in_ctx, dst_ctx)?;
+    if dst.len() < SHORT_BLAS1_MAX {
+        return if short_binary_into::<SUB>(dst, a, b) {
+            Ok(())
+        } else {
+            vec_binary_into_slow::<SUB>(dst, a, b)
+        };
+    }
     if let Some(ok) = crate::simd::try_checked_binary_slices_simd::<SUB>(dst, a, b) {
         return if ok {
             Ok(())
@@ -627,6 +872,20 @@ pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
 #[inline]
 pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
     check_len2(x.len(), dst.len(), "scale_into slice length")?;
+    if x.len() < SHORT_BLAS1_MAX {
+        if x.is_empty() {
+            return if alpha.is_finite() {
+                Ok(())
+            } else {
+                Err(err_non_finite("alpha", 0))
+            };
+        }
+        return if short_scale_into(dst, alpha, x) {
+            Ok(())
+        } else {
+            scale_into_slow(dst, alpha, x)
+        };
+    }
     if !mul_safe(alpha) {
         return scale_into_slow(dst, alpha, x);
     }
@@ -677,6 +936,13 @@ pub fn hadamard_mul_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
         "hadamard_mul_into input length",
         "hadamard_mul_into destination length",
     )?;
+    if dst.len() < SHORT_BLAS1_MAX {
+        return if short_hadamard_into(dst, a, b) {
+            Ok(())
+        } else {
+            hadamard_mul_into_slow(dst, a, b)
+        };
+    }
     if let Some(ok) = crate::simd::try_hadamard_checked_simd(dst, a, b) {
         return if ok {
             Ok(())
@@ -776,6 +1042,30 @@ pub fn argmax_abs(x: &[f64]) -> Result<Option<usize>> {
 #[inline]
 pub fn xpby(x: &[f64], beta: f64, y: &mut [f64]) -> Result<()> {
     check_len2(x.len(), y.len(), "xpby vector length")?;
+    if x.len() < SHORT_BLAS1_MAX {
+        if beta == 0.0 {
+            return if short_xpby_beta_zero(x, y) {
+                Ok(())
+            } else {
+                xpby_beta_zero(x, y)
+            };
+        }
+        if x.is_empty() {
+            return if beta.is_finite() {
+                Ok(())
+            } else {
+                Err(err_non_finite("beta", 0))
+            };
+        }
+        if let Some(ok) = crate::simd::try_xpby_short_simd(x, beta, y) {
+            return if ok { Ok(()) } else { xpby_slow(x, beta, y) };
+        }
+        return if short_xpby_scalar(x, beta, y) {
+            Ok(())
+        } else {
+            xpby_slow(x, beta, y)
+        };
+    }
     if beta == 0.0 {
         return xpby_beta_zero(x, y);
     }
@@ -835,6 +1125,12 @@ fn preflight_xpby(x: &[f64], beta: f64, y: &[f64]) -> Result<()> {
 #[inline]
 pub fn widen_f32_to_f64(src: &[f32], dst: &mut [f64]) -> Result<()> {
     check_len2(src.len(), dst.len(), "widen_f32_to_f64 slice length")?;
+    if src.len() < SHORT_BLAS1_MAX {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = f64::from(s);
+        }
+        return Ok(());
+    }
     crate::simd::widen_f32_slices_dispatch(src, dst);
     Ok(())
 }
@@ -1503,5 +1799,112 @@ mod tests {
             })
         });
         assert!(unwound.is_err());
+    }
+
+    #[test]
+    fn short_blas1_fast_paths_cover_lengths_0_to_17_and_preserve_non_mutation() {
+        for len in 0..=17_usize {
+            let a: Vec<f64> = (0..len)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        -0.0
+                    } else {
+                        (i as f64) * 0.375 - 2.5
+                    }
+                })
+                .collect();
+            let b: Vec<f64> = (0..len).map(|i| 1.75 - (i as f64) * 0.25).collect();
+            let af: Vec<f32> = a.iter().map(|&v| v as f32).collect();
+
+            let mut out = vec![f64::NAN; len];
+            vec_add_into(&mut out, &a, &b).unwrap();
+            for i in 0..len {
+                assert_eq!(out[i].to_bits(), (a[i] + b[i]).to_bits());
+            }
+            vec_sub_into(&mut out, &a, &b).unwrap();
+            for i in 0..len {
+                assert_eq!(out[i].to_bits(), (a[i] - b[i]).to_bits());
+            }
+            scale_into(&mut out, -1.25, &a).unwrap();
+            for i in 0..len {
+                assert_eq!(out[i].to_bits(), (-1.25 * a[i]).to_bits());
+            }
+            hadamard_mul_into(&mut out, &a, &b).unwrap();
+            for i in 0..len {
+                assert_eq!(out[i].to_bits(), (a[i] * b[i]).to_bits());
+            }
+            widen_f32_to_f64(&af, &mut out).unwrap();
+            for i in 0..len {
+                assert_eq!(out[i].to_bits(), f64::from(af[i]).to_bits());
+            }
+
+            let mut ip = a.clone();
+            vec_add_in_place(&mut ip, &b).unwrap();
+            for i in 0..len {
+                assert_eq!(ip[i].to_bits(), (a[i] + b[i]).to_bits());
+            }
+            let mut ip2 = a.clone();
+            vec_sub_in_place(&mut ip2, &b).unwrap();
+            for i in 0..len {
+                assert_eq!(ip2[i].to_bits(), (a[i] - b[i]).to_bits());
+            }
+            let mut y_xpby = b.clone();
+            xpby(&a, -0.625, &mut y_xpby).unwrap();
+            for i in 0..len {
+                assert_eq!(
+                    y_xpby[i].to_bits(),
+                    (-0.625_f64).mul_add(b[i], a[i]).to_bits()
+                );
+            }
+            let mut y_axpy = b.clone();
+            axpy(-0.625, &a, &mut y_axpy).unwrap();
+            for i in 0..len {
+                assert_eq!(
+                    y_axpy[i].to_bits(),
+                    (-0.625_f64).mul_add(a[i], b[i]).to_bits()
+                );
+            }
+
+            if len > 0 {
+                // Non-mutation on late NaN / overflow across every short length.
+                let sentinel = vec![42.5_f64; len];
+                let mut dst = sentinel.clone();
+                let mut bad_a = a.clone();
+                let mut bad_b = b.clone();
+                bad_a[len - 1] = f64::MAX;
+                bad_b[len - 1] = f64::MAX;
+                assert!(matches!(
+                    vec_add_into(&mut dst, &bad_a, &bad_b),
+                    Err(Error::NumericalInstability { .. })
+                ));
+                assert_eq!(dst, sentinel);
+                assert!(matches!(
+                    scale_into(&mut dst, 2.0, &bad_a),
+                    Err(Error::NumericalInstability { .. })
+                ));
+                assert_eq!(dst, sentinel);
+                assert!(matches!(
+                    hadamard_mul_into(&mut dst, &bad_a, &bad_b),
+                    Err(Error::NumericalInstability { .. })
+                ));
+                assert_eq!(dst, sentinel);
+                let mut y_bad = bad_b.clone();
+                assert!(matches!(
+                    xpby(&bad_a, 2.0, &mut y_bad),
+                    Err(Error::NumericalInstability { .. })
+                ));
+                assert_eq!(y_bad, bad_b);
+
+                bad_b[len - 1] = f64::NAN;
+                assert_eq!(
+                    vec_sub_into(&mut dst, &a, &bad_b),
+                    Err(Error::NonFiniteInput {
+                        name: "b".to_owned(),
+                        index: len - 1,
+                    })
+                );
+                assert_eq!(dst, sentinel);
+            }
+        }
     }
 }

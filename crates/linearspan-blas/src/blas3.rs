@@ -217,11 +217,7 @@ fn checked_gemm<'c, S: PackingScratch + Send>(
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     let c = {
         let mut c = c;
-        if active
-            && ordinary(alpha)
-            && (beta == 0.0 || ordinary(beta))
-            && !matches!(par, linearspan_core::Par::Threads(t) if t > 1)
-        {
+        if active && ordinary(alpha) && (beta == 0.0 || ordinary(beta)) {
             if crate::simd::try_gemm_fused_checked(beta, &mut c, alpha, a, b, par, ws) {
                 return Ok(());
             }
@@ -734,11 +730,17 @@ mod tests {
 
     #[test]
     fn gemm_frame_checks_shapes_and_capacity_before_writing() {
-        let (m, n, k) = (37, 41, 23);
+        // Above direct-medium stack ceilings on every ISA (and > Miri KC = 32 under Miri) so
+        // every backend exercises the packed-frame capacity check before mutating `out`.
+        let (m, n, k) = if cfg!(miri) {
+            (37, 41, 33)
+        } else {
+            (131, 133, 97)
+        };
         let a = Mat::from_fn(m, k, |i, j| (i + j) as f64 * 0.1);
         let b = Mat::from_fn(k, n, |i, j| (i * j) as f64 * 0.2);
         let mut out = Mat::from_fn(m, n, |_, _| 1.0);
-        let mut expected = out.clone();
+        let expected = out.clone();
         let mut ws = Workspace::new();
         let mut run =
             |a| gemm_into_with_frame(1.0, out.as_mut(), -1.0, a, b.as_ref(), Par::Seq, ws.scope());
@@ -752,31 +754,37 @@ mod tests {
         ));
         assert_eq!(out, expected);
 
-        gemm_into(
-            1.0,
-            expected.as_mut(),
-            -1.0,
-            a.as_ref(),
-            b.as_ref(),
-            Par::Seq,
-            &mut ws,
-        )
-        .unwrap();
-        for par in [Par::Seq, Par::Threads(4)] {
-            let bytes = gemm_workspace_bytes(m, n, k, par).unwrap();
-            let mut scratch = Workspace::with_capacity_bytes(bytes).unwrap();
-            out.as_mut().fill(1.0);
-            gemm_into_with_frame(
+        for (dm, dn, dk) in [(m, n, k), (37, 41, 23)] {
+            let da = Mat::from_fn(dm, dk, |i, j| (i + j) as f64 * 0.1);
+            let db = Mat::from_fn(dk, dn, |i, j| (i * j) as f64 * 0.2);
+            let mut dout = Mat::from_fn(dm, dn, |_, _| 1.0);
+            let mut dexp = dout.clone();
+            gemm_into(
                 1.0,
-                out.as_mut(),
+                dexp.as_mut(),
                 -1.0,
-                a.as_ref(),
-                b.as_ref(),
-                par,
-                scratch.scope(),
+                da.as_ref(),
+                db.as_ref(),
+                Par::Seq,
+                &mut ws,
             )
             .unwrap();
-            assert_eq!(out, expected);
+            for par in [Par::Seq, Par::Threads(4)] {
+                let bytes = gemm_workspace_bytes(dm, dn, dk, par).unwrap();
+                let mut scratch = Workspace::with_capacity_bytes(bytes).unwrap();
+                dout.as_mut().fill(1.0);
+                gemm_into_with_frame(
+                    1.0,
+                    dout.as_mut(),
+                    -1.0,
+                    da.as_ref(),
+                    db.as_ref(),
+                    par,
+                    scratch.scope(),
+                )
+                .unwrap();
+                assert_eq!(dout, dexp);
+            }
         }
     }
 
@@ -931,6 +939,114 @@ mod tests {
             assert_eq!(c, saved);
             a[a_last] = saved_a;
             b[b_last] = saved_b;
+        }
+    }
+
+    #[test]
+    fn wave7_tall_woodbury_medium_all_layouts_and_4t_match_scalar_zero_ulp() {
+        let mut ws = Workspace::new();
+        let shapes: &[(usize, usize, usize)] = if cfg!(miri) {
+            &[(31, 17, 19), (65, 9, 17)]
+        } else {
+            &[
+                (31, 31, 31),
+                (32, 32, 32),
+                (33, 33, 33),
+                (47, 48, 49),
+                (63, 64, 65),
+                (95, 96, 97),
+                (79, 17, 17),
+                (129, 32, 32),
+                (64, 16, 300),
+                (300, 16, 64),
+            ]
+        };
+        for &(m, n, k) in shapes {
+            let a_cm = Mat::from_fn(m, k, |i, p| (((i * 7 + p * 3) % 29) as f64 - 14.0) * 0.0625);
+            let b_cm = Mat::from_fn(k, n, |p, j| {
+                (((p * 11 + j * 5) % 31) as f64 - 15.0) * 0.03125
+            });
+            let a_rm = a_cm.to_row_major();
+            let b_rm = b_cm.to_row_major();
+            let layout_triples: &[(bool, bool, bool)] = if m <= 97 && n <= 97 && k <= 97 {
+                &[
+                    (false, false, false),
+                    (false, false, true),
+                    (false, true, false),
+                    (false, true, true),
+                    (true, false, false),
+                    (true, false, true),
+                    (true, true, false),
+                    (true, true, true),
+                ]
+            } else {
+                &[(false, false, false), (false, true, false)]
+            };
+            for &(a_is_rm, b_is_rm, c_is_rm) in layout_triples {
+                let a = if a_is_rm {
+                    a_rm.as_ref()
+                } else {
+                    a_cm.as_ref()
+                };
+                let b = if b_is_rm {
+                    b_rm.as_ref()
+                } else {
+                    b_cm.as_ref()
+                };
+                let mut c_seq = if c_is_rm {
+                    Mat::from_fn_row_major(m, n, |i, j| ((i + j) % 7) as f64 * 0.125)
+                } else {
+                    Mat::from_fn(m, n, |i, j| ((i + j) % 7) as f64 * 0.125)
+                };
+                let mut c_par = c_seq.clone();
+                let mut c_ref = c_seq.clone();
+                gemm_into(0.0, c_seq.as_mut(), 1.0, a, b, Par::Seq, &mut ws).unwrap();
+                gemm_into(0.0, c_par.as_mut(), 1.0, a, b, Par::Threads(4), &mut ws).unwrap();
+                super::gemm_scalar_into(0.0, c_ref.as_mut(), 1.0, a, b, Par::Seq, &mut ws).unwrap();
+                for j in 0..n {
+                    for i in 0..m {
+                        assert_eq!(c_seq[(i, j)].to_bits(), c_ref[(i, j)].to_bits());
+                        assert_eq!(c_par[(i, j)].to_bits(), c_ref[(i, j)].to_bits());
+                    }
+                }
+            }
+        }
+        #[cfg(not(miri))]
+        {
+            let n = 512;
+            let a = Mat::from_fn(n, n, |i, p| {
+                (((i * 13 + p * 7) % 37) as f64 - 18.0) * 0.03125
+            });
+            let b = Mat::from_fn(n, n, |p, j| {
+                (((p * 5 + j * 17) % 41) as f64 - 20.0) * 0.03125
+            });
+            let mut c_seq = Mat::<f64>::zeros(n, n);
+            let mut c_par = Mat::<f64>::zeros(n, n);
+            gemm_into(
+                0.0,
+                c_seq.as_mut(),
+                1.0,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            gemm_into(
+                0.0,
+                c_par.as_mut(),
+                1.0,
+                a.as_ref(),
+                b.as_ref(),
+                Par::Threads(4),
+                &mut ws,
+            )
+            .unwrap();
+            for j in 0..n {
+                for i in 0..n {
+                    assert_eq!(c_seq[(i, j)].to_bits(), c_par[(i, j)].to_bits());
+                }
+            }
         }
     }
 }

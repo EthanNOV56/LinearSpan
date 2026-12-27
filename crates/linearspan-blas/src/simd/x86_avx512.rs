@@ -13,11 +13,10 @@
 
 use std::arch::x86_64::{
     __m512d, __m512i, __mmask8, _mm512_add_epi64, _mm512_and_si512, _mm512_castpd_si512,
-    _mm512_cmpeq_epi64_mask, _mm512_div_pd, _mm512_fmadd_pd, _mm512_loadu_pd,
-    _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_or_si512,
-    _mm512_permutexvar_pd, _mm512_set1_epi64, _mm512_set1_pd, _mm512_setr_epi64, _mm512_setzero_pd,
-    _mm512_setzero_si512, _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_unpackhi_pd,
-    _mm512_unpacklo_pd,
+    _mm512_cmpeq_epi64_mask, _mm512_fmadd_pd, _mm512_loadu_pd, _mm512_mask_storeu_pd,
+    _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_or_si512, _mm512_permutexvar_pd,
+    _mm512_set1_epi64, _mm512_set1_pd, _mm512_setr_epi64, _mm512_setzero_pd, _mm512_setzero_si512,
+    _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
 };
 
 use linearspan_core::{MatMut, MatRef, Par, Result, Workspace, WorkspaceFrame};
@@ -43,20 +42,68 @@ use super::packing_par::{
     resolve_avx512_workers, resolve_lower_slabs, run_shared_par_16x8,
 };
 use super::x86_avx512_blas12::try_ordinary_slice_avx512;
+pub(super) use super::x86_avx512_direct::trsm_panel_avx512;
 use crate::blas3::scale_or_zero_symmetric;
 use crate::products::ordinary;
 
 const MR_512: usize = 16;
 const NR_512: usize = 8;
 
+static AVX512_CAPS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn init_avx512_caps() -> u8 {
+    let supported = std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("fma");
+    let caps = if !supported {
+        1
+    } else if cfg!(any(miri, target_env = "sgx")) {
+        2
+    } else {
+        #[allow(unused_unsafe, reason = "__cpuid is unsafe on MSRV 1.89")]
+        // SAFETY: x86_64 supports CPUID and Miri/SGX are excluded above; register-only.
+        let leaf = |id| unsafe { std::arch::x86_64::__cpuid(id) };
+        let i = leaf(0);
+        let heavy = if i.eax < 1
+            || [i.ebx, i.edx, i.ecx].map(u32::to_le_bytes) != [*b"Genu", *b"ineI", *b"ntel"]
+        {
+            false
+        } else {
+            let sig = leaf(1).eax;
+            let (bf, ef, bm, em) = (
+                (sig >> 8) & 15,
+                (sig >> 20) & 255,
+                (sig >> 4) & 15,
+                (sig >> 16) & 15,
+            );
+            let fam = if bf == 0x0f { bf + ef } else { bf };
+            let model = if bf == 6 || bf == 0x0f {
+                (em << 4) | bm
+            } else {
+                bm
+            };
+            fam == 6 && model == 0x55
+        };
+        if heavy { 3 } else { 2 }
+    };
+    AVX512_CAPS.store(caps, std::sync::atomic::Ordering::Relaxed);
+    caps
+}
+
+#[inline(always)]
+fn avx512_caps() -> u8 {
+    let c = AVX512_CAPS.load(std::sync::atomic::Ordering::Relaxed);
+    if c != 0 { c } else { init_avx512_caps() }
+}
+
 /// Runtime check for `x86_64` AVX-512 Foundation + DQ + VL + FMA support (no `avx512bw`).
 #[inline]
 #[must_use]
-pub(super) fn has_avx512() -> bool {
-    std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512dq")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("fma")
+pub(crate) fn has_avx512() -> bool {
+    avx512_caps() >= 2
 }
 
 /// Portable CPUID check for Intel Skylake-SP / Cascade Lake / Cooper Lake (`GenuineIntel &&
@@ -64,40 +111,12 @@ pub(super) fn has_avx512() -> bool {
 #[inline]
 #[must_use]
 pub(super) fn cpuid_has_heavy_avx512_license() -> bool {
-    if cfg!(any(miri, target_env = "sgx")) {
-        return false;
-    }
-    static HEAVY_LICENSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HEAVY_LICENSE.get_or_init(|| {
-        #[allow(unused_unsafe, reason = "__cpuid is unsafe on MSRV 1.89")]
-        // SAFETY: x86_64 supports CPUID and Miri/SGX are excluded above; register-only.
-        let leaf = |id| unsafe { std::arch::x86_64::__cpuid(id) };
-        let i = leaf(0);
-        if i.eax < 1
-            || [i.ebx, i.edx, i.ecx].map(u32::to_le_bytes) != [*b"Genu", *b"ineI", *b"ntel"]
-        {
-            return false;
-        }
-        let sig = leaf(1).eax;
-        let (bf, ef, bm, em) = (
-            (sig >> 8) & 15,
-            (sig >> 20) & 255,
-            (sig >> 4) & 15,
-            (sig >> 16) & 15,
-        );
-        let fam = if bf == 0x0f { bf + ef } else { bf };
-        let model = if bf == 6 || bf == 0x0f {
-            (em << 4) | bm
-        } else {
-            bm
-        };
-        fam == 6 && model == 0x55
-    })
+    avx512_caps() == 3
 }
 
 #[inline]
 #[must_use]
-fn cache_blocking_avx512() -> (usize, usize) {
+pub(super) fn cache_blocking_avx512() -> (usize, usize) {
     #[cfg(miri)]
     {
         (MC_MIN, NC_MIN)
@@ -606,7 +625,7 @@ fn accum_ord_flag(flag: __m512i, v: __m512d, neg767: __m512i) -> __m512i {
 /// Vectorized AVX-512 `A` panel packer (`MR = 16`) with `4 + 4` staged transpose, `p_band = 8`
 /// stride de-aliasing, and optional fused `CHECK` exponent certification.
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn pack_a_panel_avx512<const CHECK: bool>(
+pub(super) fn pack_a_panel_avx512<const CHECK: bool>(
     a: MatRef<'_, f64>,
     (r0, mc, k0, kc): (usize, usize, usize, usize),
     dst: &mut [f64],
@@ -692,7 +711,7 @@ fn pack_a_panel_avx512<const CHECK: bool>(
 /// Vectorized AVX-512 `B` (or weighted `diag(w) * X`) panel packer (`NR = 8`) with `4 + 4`
 /// staged transpose, `p_band = 8` stride de-aliasing, and optional fused `CHECK`.
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn pack_b_panel_avx512<const CHECK: bool>(
+pub(super) fn pack_b_panel_avx512<const CHECK: bool>(
     b: MatRef<'_, f64>,
     weights: Option<&[f64]>,
     (k0, kc, c0, nc): (usize, usize, usize, usize),
@@ -787,12 +806,12 @@ fn pack_b_panel_avx512<const CHECK: bool>(
 }
 
 #[derive(Clone, Copy)]
-struct GemmArgs<'a>(
-    f64,
-    f64,
-    MatRef<'a, f64>,
-    MatRef<'a, f64>,
-    Option<&'a [f64]>,
+pub(super) struct GemmArgs<'a>(
+    pub(super) f64,
+    pub(super) f64,
+    pub(super) MatRef<'a, f64>,
+    pub(super) MatRef<'a, f64>,
+    pub(super) Option<&'a [f64]>,
 );
 
 /// Small-matrix stack-micro-tiled AVX-512 kernel (`0` workspace bytes, `0`-ULP `KC` parity).
@@ -848,7 +867,7 @@ fn slab_small_mode_avx512<const MODE: u8>(
 /// `16 x 8` column strips to the outlined 16-ZMM kernel [`strip_packed_16x8_avx512`].
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn compute_panel_16x8<const MODE: u8>(
+pub(super) fn compute_panel_16x8<const MODE: u8>(
     c_slab: &mut MatMut<'_, f64>,
     [i0, j0, ro, co, mc, nc, kc]: [usize; 7],
     (alpha, beta, first_k): (f64, f64, bool),
@@ -1022,12 +1041,13 @@ fn extract_b_from_shared_a(
 }
 
 /// Unified `compute_col_task` (`SPLIT_COLS = true`) / `compute_row_task` (`SPLIT_COLS = false`)
-/// parallel BLIS task kernel with SYRK `shared_pack_a -> local_b` fast extraction.
+/// parallel BLIS task kernel with SYRK `shared_pack_a -> local_b` fast extraction and `s_sub`-outer
+/// L2-pinned loop ordering.
 #[cfg(feature = "rayon")]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn compute_shared_task_avx512<const MODE: u8, const SPLIT_COLS: bool>(
+pub(super) fn compute_shared_task_avx512<const MODE: u8, const SPLIT_COLS: bool>(
     GemmArgs(alpha, beta, a, b, weights): GemmArgs<'_>,
-    (inner_cap, worker_cap, syrk_same_a): (usize, usize, bool),
+    (inner_cap, worker_cap, syrk_same_a, prepacked_b0): (usize, usize, bool, bool),
     (p0, kc, first_k): (usize, usize, bool),
     (s_blk, s_len): (usize, usize),
     (t_off, c_task): (usize, &mut MatMut<'_, f64>),
@@ -1067,20 +1087,22 @@ fn compute_shared_task_avx512<const MODE: u8, const SPLIT_COLS: bool>(
             packed_panel_elems::<MR_512>(tb, kc)
         };
         if SPLIT_COLS {
-            if syrk_same_a
-                && weights.is_none()
-                && gt >= s_blk
-                && gt + tb <= s_blk + s_len
-                && (gt - s_blk).is_multiple_of(NR_512)
-            {
-                extract_b_from_shared_a(shared_p, gt - s_blk, tb, kc, &mut local_p[..loc_used]);
-            } else {
-                pack_b_panel_avx512::<false>(
-                    b,
-                    weights,
-                    (p0, kc, gt, tb),
-                    &mut local_p[..loc_used],
-                );
+            if !(prepacked_b0 && t_sub == 0) {
+                if syrk_same_a
+                    && weights.is_none()
+                    && gt >= s_blk
+                    && gt + tb <= s_blk + s_len
+                    && (gt - s_blk).is_multiple_of(NR_512)
+                {
+                    extract_b_from_shared_a(shared_p, gt - s_blk, tb, kc, &mut local_p[..loc_used]);
+                } else {
+                    pack_b_panel_avx512::<false>(
+                        b,
+                        weights,
+                        (p0, kc, gt, tb),
+                        &mut local_p[..loc_used],
+                    );
+                }
             }
         } else {
             pack_a_panel_avx512::<false>(a, (gt, tb, p0, kc), &mut local_p[..loc_used]);
@@ -1132,11 +1154,11 @@ fn run_shared_mode_avx512<const MODE: u8, const SPLIT_COLS: bool>(
     par: Par,
     ws: &mut dyn crate::blas3::PackingScratch,
 ) -> Result<()> {
-    let (m, n, k) = (c.nrows(), c.ncols(), args.2.ncols());
+    let (m, n, k, tri) = (c.nrows(), c.ncols(), args.2.ncols(), MODE != TRI_NONE);
     let (_, w_cap, _, _, _, total) = if SPLIT_COLS {
-        par_shared_col_layout_512(m, n, k, mc_cap, nc_cap, workers)
+        par_shared_col_layout_512(m, n, k, mc_cap, nc_cap, workers, tri)
     } else {
-        par_shared_row_layout_512(m, n, k, mc_cap, nc_cap, workers)
+        par_shared_row_layout_512(m, n, k, mc_cap, nc_cap, workers, tri)
     };
     let inner_cap = if SPLIT_COLS { mc_cap } else { nc_cap };
     let (scratch, _) = ws.packing_frame(total)?.try_alloc::<f64>(total)?;
@@ -1161,7 +1183,7 @@ fn run_shared_mode_avx512<const MODE: u8, const SPLIT_COLS: bool>(
             unsafe {
                 compute_shared_task_avx512::<MODE, SPLIT_COLS>(
                     args,
-                    (inner_cap, w_cap, syrk_same_a),
+                    (inner_cap, w_cap, syrk_same_a, false),
                     pk,
                     blk,
                     task,
@@ -1259,14 +1281,27 @@ fn try_fused_checked_impl<const MODE: u8>(
     } else {
         (c.reborrow_mut(), a, b)
     };
+    let (mc_cap, nc_cap) = cache_blocking_avx512();
     #[cfg(feature = "rayon")]
-    if resolve_avx512_workers(&cv, m, n, k, sym, par).1 > 1 {
-        return false;
+    {
+        let (split_cols, workers) = resolve_avx512_workers(&cv, m, n, k, sym, par);
+        if workers > 1 {
+            if MODE == TRI_NONE && split_cols && (beta == 0.0 || k <= KC) {
+                return super::x86_avx512_direct::try_fused_checked_par_avx512(
+                    (beta, alpha),
+                    cv,
+                    (a, b),
+                    (mc_cap, nc_cap, workers),
+                    par,
+                    ws,
+                );
+            }
+            return false;
+        }
     }
     #[cfg(not(feature = "rayon"))]
     let _ = par;
 
-    let (mc_cap, nc_cap) = cache_blocking_avx512();
     let needed = seq_scratch_elems_512(mc_cap, nc_cap, m, n, k);
     let Ok(frame) = ws.packing_frame(needed) else {
         return false;
@@ -1471,71 +1506,6 @@ pub(super) fn gram_xtwx_avx512(
     Ok(())
 }
 
-/// Right-side transposed lower triangular panel solver ($X L^\top = B$, `b.ncols() <= 64`) using
-/// `16 x 8` AVX-512 tiles (`RIGHT_PANEL_LEAF = 48 = 3 x 16 = 6 x 8`), returning `(rows, cols)`.
-pub(super) fn trsm_panel_avx512(l: MatRef<'_, f64>, b: MatMut<'_, f64>) -> Result<(usize, usize)> {
-    if b.nrows() < MR_512
-        || b.ncols() < NR_512
-        || !b.is_col_major()
-        || b.ncols() > super::TRSM_PANEL_MAX
-        || !has_avx512()
-    {
-        return Ok((0, 0));
-    }
-    // SAFETY: `has_avx512()` verified AVX-512F/DQ/VL + FMA support above. Checked matrix splits
-    // separate prior columns from each exclusive output tile; all loads/stores use bounded arrays.
-    unsafe { trsm_panel_avx512_inner(l, b) }
-}
-
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn trsm_panel_avx512_inner(l: MatRef<'_, f64>, mut b: MatMut<'_, f64>) -> Result<(usize, usize)> {
-    let (full, rows) = ((b.ncols() / NR_512) * NR_512, (b.nrows() / MR_512) * MR_512);
-    let mut coeffs = [[0.0_f64; NR_512]; super::TRSM_PANEL_MAX];
-
-    for j in (0..full).step_by(NR_512) {
-        for (p, line) in coeffs[..j + NR_512].iter_mut().enumerate() {
-            for (r, slot) in line.iter_mut().enumerate().skip(p.saturating_sub(j)) {
-                *slot = -l[(j + r, p)];
-            }
-        }
-        let (prior, mut rhs) = b.reborrow_mut().split_at_col_mut(j)?;
-        let (ld, x) = (prior.col_stride(), prior.as_ref().as_storage_slice());
-
-        for i in (0..rows).step_by(MR_512) {
-            let solved = with_col_slices_8_mut(&mut rhs, i, 0, MR_512, |cols| {
-                let mut acc = Acc16x8::zero();
-                for (c, col_s) in cols.iter().enumerate() {
-                    let ch = col_s.as_chunks::<8>().0;
-                    acc.c[c] = (loadu_pd8(&ch[0]), loadu_pd8(&ch[1]));
-                }
-                for (p, line) in coeffs[..j].iter().enumerate() {
-                    let ac = x[i + p * ld..i + p * ld + MR_512].as_chunks::<8>().0;
-                    rank1_step_16x8!(acc, loadu_pd8(&ac[0]), loadu_pd8(&ac[1]), *line);
-                }
-                for c in 0..NR_512 {
-                    let row = &coeffs[j + c];
-                    let d = _mm512_set1_pd(-row[c]);
-                    let (lo, hi) = (_mm512_div_pd(acc.c[c].0, d), _mm512_div_pd(acc.c[c].1, d));
-                    let ch = cols[c].as_chunks_mut::<8>().0;
-                    storeu_pd8(&mut ch[0], lo);
-                    storeu_pd8(&mut ch[1], hi);
-                    for (acc_r, &coeff) in acc.c[c + 1..].iter_mut().zip(&row[c + 1..]) {
-                        let t = _mm512_set1_pd(coeff);
-                        acc_r.0 = _mm512_fmadd_pd(lo, t, acc_r.0);
-                        acc_r.1 = _mm512_fmadd_pd(hi, t, acc_r.1);
-                    }
-                }
-            });
-            if solved.is_none() {
-                return Err(linearspan_core::Error::InvalidInput {
-                    detail: "expected eight contiguous TRSM column strips".to_owned(),
-                });
-            }
-        }
-    }
-    Ok((rows, full))
-}
-
 #[cfg(test)]
 mod tests {
     use linearspan_core::{Mat, MatRef, Par, Workspace};
@@ -1610,7 +1580,7 @@ mod tests {
 
         // Smoothness & layout-symmetry of `use_avx512_blas3_for` across odd/neighbor sizes.
         for heavy in [false, true] {
-            for &d in &[31_usize, 32, 33, 63, 64, 65] {
+            for &d in &[31_usize, 32, 33, 65] {
                 assert!(!use_avx512_blas3_for(d, d, d, false, heavy));
             }
             for &d in &[127_usize, 128, 129, 130] {
@@ -1622,13 +1592,17 @@ mod tests {
             assert!(!use_avx512_blas3_for(476, 24, 76, false, heavy));
             assert!(!use_avx512_blas3_for(76, 476, 24, false, heavy));
             assert!(!use_avx512_blas3_for(63, 63, 63, true, heavy));
-            for &(m, n, k) in &[(65, 130, 64), (129, 64, 96), (255, 65, 128)] {
+            for &(m, n, k) in &[(64, 16, 5000), (65, 130, 64), (129, 64, 96), (255, 65, 128)] {
                 assert_eq!(
                     use_avx512_blas3_for(m, n, k, false, heavy),
                     use_avx512_blas3_for(n, m, k, false, heavy),
                 );
             }
         }
+        assert!(use_avx512_blas3_for(63, 63, 63, false, false));
+        assert!(use_avx512_blas3_for(64, 64, 64, false, false));
+        assert!(use_avx512_blas3_for(64, 16, 5000, false, false));
+        assert!(use_avx512_blas3_for(16, 64, 5000, false, false));
         assert!(use_avx512_blas3_for(64, 64, 64, true, false));
         assert!(use_avx512_blas3_for(65, 65, 65, true, false));
 
@@ -2170,13 +2144,15 @@ mod tests {
             return;
         }
         let cases: &[(usize, usize)] = if cfg!(miri) {
-            &[(15, 8), (16, 7), (16, 8), (17, 9), (32, 16)]
+            &[(3, 8), (15, 8), (16, 7), (16, 8), (17, 9), (32, 16)]
         } else {
             &[
+                (3, 8),
                 (15, 8),
                 (16, 7),
                 (16, 8),
                 (17, 9),
+                (28, 16),
                 (32, 16),
                 (48, 48),
                 (65, 64),
@@ -2199,12 +2175,12 @@ mod tests {
             let b_init = make_mat(m, k, false, 53);
             let mut b_got = b_init.clone();
             let (rows, cols) = trsm_panel_avx512(l.as_ref(), b_got.as_mut()).unwrap();
-            if m < MR_512 || k < NR_512 {
+            if m < 4 || k < NR_512 {
                 assert_eq!((rows, cols), (0, 0));
                 assert_bitwise_eq(b_got.as_ref(), b_init.as_ref(), "trsm fallback untouched");
                 continue;
             }
-            assert_eq!(rows, (m / MR_512) * MR_512);
+            assert_eq!(rows, (m / 4) * 4);
             assert_eq!(cols, (k / NR_512) * NR_512);
 
             let mut b_ref = b_init.clone();

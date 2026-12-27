@@ -202,6 +202,96 @@ fn gemm_frame_auto_layout(
     }
 }
 
+/// Native `ColMajor` recursive `2 x 2` out-of-place right transposed lower-triangular product
+/// `out <- Z * L^T`, matching `trmm_lower_left_into_impl(out^T, L, Z^T)` bit-for-bit while keeping
+/// `out` and `z` in native unit-stride column-major layout for ZMM `16 x 8` leaves and direct GEMM.
+fn trmm_lower_t_right_into_col_major(
+    mut out: MatMut<'_, f64>,
+    z: MatRef<'_, f64>,
+    l: MatRef<'_, f64>,
+    par: Par,
+    mut frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (m, n) = out.shape();
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if n <= TRMM_NB {
+        if !crate::simd::try_trmm_lower_t_right_leaf_avx512(&mut out, z, l) {
+            trmm_lower_left_unblocked_acc(false, out.transpose_mut(), l, z.transpose());
+        }
+        return Ok(());
+    }
+
+    let (h, bot) = split_trmm_dim(n);
+    let z_left = z.subcols(0, h)?;
+    let z_right = z.subcols(h, bot)?;
+    let (mut out_left, mut out_right) = out.split_at_col_mut(h)?;
+
+    trmm_lower_t_right_into_col_major(
+        out_right.reborrow_mut(),
+        z_right,
+        l.submatrix(h, h, bot, bot)?,
+        par,
+        frame.reborrow(),
+    )?;
+    gemm_frame_auto_layout(
+        1.0,
+        out_right,
+        1.0,
+        z_left,
+        l.submatrix(h, 0, bot, h)?.transpose(),
+        par,
+        frame.reborrow(),
+    )?;
+    trmm_lower_t_right_into_col_major(
+        out_left.reborrow_mut(),
+        z_left,
+        l.submatrix(0, 0, h, h)?,
+        par,
+        frame,
+    )
+}
+
+/// Native `ColMajor` zero-copy recursive `2 x 2` in-place right transposed lower-triangular
+/// product `Z <- Z * L^T`, using `split_at_col_mut(h)` and ZMM `16 x 8` leaves.
+fn trmm_lower_t_right_in_place_col_major(
+    l: MatRef<'_, f64>,
+    mut z: MatMut<'_, f64>,
+    par: Par,
+    mut frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    let (m, n) = z.shape();
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if n <= TRMM_NB {
+        if !crate::simd::try_trmm_lower_t_right_in_place_leaf_avx512(l, &mut z) {
+            trmm_lower_left_unblocked_in_place(l, z.transpose_mut());
+        }
+        return Ok(());
+    }
+
+    let (h, bot) = split_trmm_dim(n);
+    let (z_left, mut z_right) = z.split_at_col_mut(h)?;
+    trmm_lower_t_right_in_place_col_major(
+        l.submatrix(h, h, bot, bot)?,
+        z_right.reborrow_mut(),
+        par,
+        frame.reborrow(),
+    )?;
+    gemm_frame_auto_layout(
+        1.0,
+        z_right,
+        1.0,
+        z_left.as_ref(),
+        l.submatrix(h, 0, bot, h)?.transpose(),
+        par,
+        frame.reborrow(),
+    )?;
+    trmm_lower_t_right_in_place_col_major(l.submatrix(0, 0, h, h)?, z_left, par, frame)
+}
+
 /// Recursive `2 × 2` blocked out-of-place left lower-triangular product $C \leftarrow L Z$ on
 /// validated ordinary-range operands, ordered bottom-to-top to match [`trmm_lower_left_in_place_impl`]
 /// bit-for-bit while overwriting uninitialized (`NaN`) output leaves before accumulating.
@@ -747,16 +837,25 @@ pub fn trmm_lower_t_right_into<'exec>(
     check_dim("trmm_lower_t_right out.ncols vs l.ncols", n, out.ncols())?;
     check_factor_size(z)?;
     check_factor_size(l)?;
-    if !out.is_empty()
-        && n <= TRMM_NB
-        && try_trmm_lower_left_small_checked(
+    if !out.is_empty() && n <= TRMM_NB {
+        if out.is_col_major()
+            && z.is_col_major()
+            && crate::simd::has_avx512()
+            && super::trmm_micro::try_ordinary_mat_inline::<true>(l) == Some(true)
+            && super::trmm_micro::try_ordinary_mat_inline::<false>(z) == Some(true)
+            && crate::simd::try_trmm_lower_t_right_leaf_avx512(&mut out, z, l)
+        {
+            let _ = (par, ws);
+            return Ok(());
+        }
+        if try_trmm_lower_left_small_checked(
             &mut out.reborrow_mut().transpose_mut(),
             l,
             z.transpose(),
-        )
-    {
-        let _ = (par, ws);
-        return Ok(());
+        ) {
+            let _ = (par, ws);
+            return Ok(());
+        }
     }
     let ordinary_z = ordinary_matrix("z", z, false)?;
     let ordinary_l = ordinary_matrix("l", l, true)?;
@@ -768,13 +867,22 @@ pub fn trmm_lower_t_right_into<'exec>(
     }
     if n <= TRMM_NB {
         let _ = (par, ws);
-        trmm_lower_left_unblocked_acc(false, out.transpose_mut(), l, z.transpose());
+        if !(out.is_col_major()
+            && z.is_col_major()
+            && crate::simd::try_trmm_lower_t_right_leaf_avx512(&mut out, z, l))
+        {
+            trmm_lower_left_unblocked_acc(false, out.transpose_mut(), l, z.transpose());
+        }
         return Ok(());
     }
     let m = z.nrows();
     par.into().run(|par| {
         let frame = ws.try_scope(left_gemm_bytes(n, m, par)?)?;
-        trmm_lower_left_into_impl(out.transpose_mut(), l, z.transpose(), par, frame)
+        if out.is_col_major() && z.is_col_major() && crate::simd::has_avx512() {
+            trmm_lower_t_right_into_col_major(out, z, l, par, frame)
+        } else {
+            trmm_lower_left_into_impl(out.transpose_mut(), l, z.transpose(), par, frame)
+        }
     })
 }
 
@@ -813,12 +921,20 @@ pub fn trmm_lower_t_right_in_place<'exec>(
     check_dim("trmm_lower_t_right z.ncols vs l.nrows", n, z.ncols())?;
     check_factor_size(l)?;
     check_factor_size(z.as_ref())?;
-    if !z.is_empty()
-        && n <= TRMM_NB
-        && try_trmm_lower_left_small_in_place_checked(l, &mut z.reborrow_mut().transpose_mut())
-    {
-        let _ = (par, ws);
-        return Ok(());
+    if !z.is_empty() && n <= TRMM_NB {
+        if z.is_col_major()
+            && crate::simd::has_avx512()
+            && super::trmm_micro::try_ordinary_mat_inline::<true>(l) == Some(true)
+            && super::trmm_micro::try_ordinary_mat_inline::<false>(z.as_ref()) == Some(true)
+            && crate::simd::try_trmm_lower_t_right_in_place_leaf_avx512(l, &mut z)
+        {
+            let _ = (par, ws);
+            return Ok(());
+        }
+        if try_trmm_lower_left_small_in_place_checked(l, &mut z.reborrow_mut().transpose_mut()) {
+            let _ = (par, ws);
+            return Ok(());
+        }
     }
     let ordinary_l = ordinary_matrix("l", l, true)?;
     let ordinary_z = ordinary_matrix("z", z.as_ref(), false)?;
@@ -830,13 +946,21 @@ pub fn trmm_lower_t_right_in_place<'exec>(
     }
     if n <= TRMM_NB {
         let _ = (par, ws);
-        trmm_lower_left_unblocked_in_place(l, z.transpose_mut());
+        if !(z.is_col_major()
+            && crate::simd::try_trmm_lower_t_right_in_place_leaf_avx512(l, &mut z))
+        {
+            trmm_lower_left_unblocked_in_place(l, z.transpose_mut());
+        }
         return Ok(());
     }
     let m = z.nrows();
     par.into().run(|par| {
         let frame = ws.try_scope(left_in_place_bytes(n, m, par)?)?;
-        trmm_lower_left_in_place_impl(l, z.transpose_mut(), par, frame)
+        if z.is_col_major() && crate::simd::has_avx512() {
+            trmm_lower_t_right_in_place_col_major(l, z, par, frame)
+        } else {
+            trmm_lower_left_in_place_impl(l, z.transpose_mut(), par, frame)
+        }
     })
 }
 

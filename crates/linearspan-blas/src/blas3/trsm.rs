@@ -63,14 +63,31 @@ const fn left_split(m: usize) -> usize {
     (m.div_ceil(TRSM_NB) / 2) * TRSM_NB
 }
 
-/// Split dimension for recursive column-major right-side `TRSM` (`n > RIGHT_PANEL_LEAF`).
-///
-/// Splits near `n / 2` on an exact multiple of `NR = 6` (preferring `24 = lcm(MR=8, NR=6)` when
-/// `n >= 96`) so interior leaves and off-diagonal GEMM column panels hit `8 × 6` AVX2 tiles with
-/// zero column remainder across even, odd, and neighboring (`N - 1`, `N + 1`) orders.
 #[inline]
-const fn right_col_major_split(n: usize) -> usize {
+fn right_panel_leaf() -> usize {
+    if !cfg!(miri) && crate::simd::has_avx512() {
+        return crate::simd::TRSM_PANEL_MAX;
+    }
+    RIGHT_PANEL_LEAF
+}
+
+/// Split dimension for recursive column-major right-side `TRSM` (`n > right_panel_leaf()`).
+///
+/// On AVX-512, splits on multiples of `16` (fallback `8`) with leaf cap `64 == TRSM_PANEL_MAX`
+/// so `N = 128, 256, 512` hit `16 x 8` ZMM tiles with zero column fringe. On AVX2/other targets,
+/// splits on `24 = lcm(MR=8, NR=6)` (fallback `6`).
+#[inline]
+fn right_col_major_split(n: usize) -> usize {
     let half = n / 2;
+    if !cfg!(miri) && crate::simd::has_avx512() {
+        return if half >= 16 {
+            (half / 16) * 16
+        } else if half >= 8 {
+            (half / 8) * 8
+        } else {
+            half
+        };
+    }
     if !cfg!(miri) && half >= 48 {
         (half / 24) * 24
     } else if half >= 6 {
@@ -270,7 +287,10 @@ fn trsm_lower_left_impl(
         par,
         ws,
     )?;
-    subtract_left_off_diag_staged(&mut b, 0, h, h, bot, l.submatrix(h, 0, bot, h)?, par, ws)?;
+    let l_off = l.submatrix(h, 0, bot, h)?;
+    if !crate::simd::try_trsm_left_update_avx512(&mut b, (0, h, h, bot), l_off, par, ws)? {
+        subtract_left_off_diag_staged(&mut b, 0, h, h, bot, l_off, par, ws)?;
+    }
     trsm_lower_left_impl(
         l.submatrix(h, h, bot, bot)?,
         unit_diag,
@@ -320,16 +340,10 @@ fn trsm_upper_left_impl(
         par,
         ws,
     )?;
-    subtract_left_off_diag_staged(
-        &mut b,
-        top,
-        bot,
-        0,
-        top,
-        u.submatrix(0, top, top, bot)?,
-        par,
-        ws,
-    )?;
+    let u_off = u.submatrix(0, top, top, bot)?;
+    if !crate::simd::try_trsm_left_update_avx512(&mut b, (top, bot, 0, top), u_off, par, ws)? {
+        subtract_left_off_diag_staged(&mut b, top, bot, 0, top, u_off, par, ws)?;
+    }
     trsm_upper_left_impl(
         u.submatrix(0, 0, top, top)?,
         b.subrows_mut(0, top)?,
@@ -352,7 +366,7 @@ fn trsm_right_lower_t_col_major(
     if m == 0 || n == 0 {
         return Ok(());
     }
-    if n <= RIGHT_PANEL_LEAF {
+    if n <= right_panel_leaf() {
         return solve_right_lower_t_panel(l, b);
     }
 
@@ -612,7 +626,7 @@ pub fn trsm_upper_right_in_place<'exec>(
     ws: &mut Workspace,
 ) -> Result<()> {
     validate_trsm_right(u, b.as_ref(), "trsm_upper_right")?;
-    if b.ncols() <= RIGHT_PANEL_LEAF {
+    if b.ncols() <= right_panel_leaf() {
         return solve_right_lower_t_panel(u.transpose(), b);
     }
     par.into().run(|par| {

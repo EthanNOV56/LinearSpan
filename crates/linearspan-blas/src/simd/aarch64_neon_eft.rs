@@ -11,7 +11,9 @@
     reason = "Quarantined runtime-checked aarch64 NEON multi-lane EFT kernels on bounds-checked slices."
 )]
 
-use core::arch::aarch64::{float64x2_t, vaddq_f64, vfmaq_f64, vmulq_f64, vnegq_f64, vsubq_f64};
+use core::arch::aarch64::{
+    float64x2_t, vabsq_f64, vaddq_f64, vfmaq_f64, vmulq_f64, vnegq_f64, vsubq_f64,
+};
 
 use linearspan_core::two_sum;
 
@@ -202,6 +204,131 @@ pub(crate) fn try_dd_add_sq_lanes_neon(
     true
 }
 
+// --- Canonical `16`-Lane `Dot2` (`dot2_16way_neon`) for `compensated_dot` (`n >= 64`) ---
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn dot2_step_f64x2(
+    s: &mut float64x2_t,
+    c: &mut float64x2_t,
+    m: &mut float64x2_t,
+    vx: float64x2_t,
+    vy: float64x2_t,
+) {
+    let p = vmulq_f64(vx, vy);
+    let ep = vfmaq_f64(vnegq_f64(p), vx, vy);
+    let t = vaddq_f64(*s, p);
+    let v = vsubq_f64(t, *s);
+    let es = vaddq_f64(vsubq_f64(*s, vsubq_f64(t, v)), vsubq_f64(p, v));
+    *s = t;
+    *c = vaddq_f64(*c, vaddq_f64(ep, es));
+    *m = vaddq_f64(*m, vabsq_f64(p));
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn merge_dot2_f64x2(
+    (sa, ca): (float64x2_t, float64x2_t),
+    (sb, cb): (float64x2_t, float64x2_t),
+) -> (float64x2_t, float64x2_t) {
+    let (s, e) = two_sum_f64x2(sa, sb);
+    (s, vaddq_f64(vaddq_f64(ca, cb), e))
+}
+
+#[cfg_attr(target_feature = "neon", inline)]
+#[target_feature(enable = "neon")]
+fn dot2_16way_neon_impl(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let (mut s_all, mut c_all, mut m_all) =
+        ([[0.0_f64; 2]; 8], [[0.0_f64; 2]; 8], [[0.0_f64; 2]; 8]);
+    let mut run_half = |a_blk: &[[f64; 16]], b_blk: &[[f64; 16]], base: usize| {
+        let mut s = [
+            loadu_f64x2(&s_all[base]),
+            loadu_f64x2(&s_all[base + 1]),
+            loadu_f64x2(&s_all[base + 2]),
+            loadu_f64x2(&s_all[base + 3]),
+        ];
+        let mut c = [
+            loadu_f64x2(&c_all[base]),
+            loadu_f64x2(&c_all[base + 1]),
+            loadu_f64x2(&c_all[base + 2]),
+            loadu_f64x2(&c_all[base + 3]),
+        ];
+        let mut m = [
+            loadu_f64x2(&m_all[base]),
+            loadu_f64x2(&m_all[base + 1]),
+            loadu_f64x2(&m_all[base + 2]),
+            loadu_f64x2(&m_all[base + 3]),
+        ];
+        for (ka, kb) in a_blk.iter().zip(b_blk) {
+            let (ca, cb) = (ka.as_chunks::<2>().0, kb.as_chunks::<2>().0);
+            for q in 0..4 {
+                dot2_step_f64x2(
+                    &mut s[q],
+                    &mut c[q],
+                    &mut m[q],
+                    loadu_f64x2(&ca[base + q]),
+                    loadu_f64x2(&cb[base + q]),
+                );
+            }
+        }
+        for q in 0..4 {
+            storeu_f64x2(&mut s_all[base + q], s[q]);
+            storeu_f64x2(&mut c_all[base + q], c[q]);
+            storeu_f64x2(&mut m_all[base + q], m[q]);
+        }
+    };
+    let ((a16, ra), (b16, rb)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    for (ba, bb) in a16.chunks(16).zip(b16.chunks(16)) {
+        run_half(ba, bb, 0);
+        run_half(ba, bb, 4);
+    }
+    for (k, (&xv, &yv)) in ra.iter().zip(rb).enumerate() {
+        let p = xv * yv;
+        let ep = xv.mul_add(yv, -p);
+        let s_slot = &mut s_all[k / 2][k & 1];
+        let t = *s_slot + p;
+        let v = t - *s_slot;
+        let es = (*s_slot - (t - v)) + (p - v);
+        *s_slot = t;
+        c_all[k / 2][k & 1] += ep + es;
+        m_all[k / 2][k & 1] += p.abs();
+    }
+    let mut s8 = [loadu_f64x2(&s_all[0]); 4];
+    let mut c8 = [loadu_f64x2(&c_all[0]); 4];
+    let mut m8 = [loadu_f64x2(&m_all[0]); 4];
+    for k in 0..4 {
+        let (ms, mc) = merge_dot2_f64x2(
+            (loadu_f64x2(&s_all[k]), loadu_f64x2(&c_all[k])),
+            (loadu_f64x2(&s_all[k + 4]), loadu_f64x2(&c_all[k + 4])),
+        );
+        s8[k] = ms;
+        c8[k] = mc;
+        m8[k] = vaddq_f64(loadu_f64x2(&m_all[k]), loadu_f64x2(&m_all[k + 4]));
+    }
+    let (s4_0, c4_0) = merge_dot2_f64x2((s8[0], c8[0]), (s8[2], c8[2]));
+    let (s4_1, c4_1) = merge_dot2_f64x2((s8[1], c8[1]), (s8[3], c8[3]));
+    let m4_0 = vaddq_f64(m8[0], m8[2]);
+    let m4_1 = vaddq_f64(m8[1], m8[3]);
+    let (s2, c2) = merge_dot2_f64x2((s4_0, c4_0), (s4_1, c4_1));
+    let m2 = vaddq_f64(m4_0, m4_1);
+    let (mut sa, mut ca, mut ma) = ([0.0_f64; 2], [0.0_f64; 2], [0.0_f64; 2]);
+    storeu_f64x2(&mut sa, s2);
+    storeu_f64x2(&mut ca, c2);
+    storeu_f64x2(&mut ma, m2);
+    let (sum, es) = two_sum(sa[0], sa[1]);
+    (sum + ((ca[0] + ca[1]) + es), ma[0] + ma[1])
+}
+
+#[inline]
+pub(crate) fn try_dot2_16way_neon(a: &[f64], b: &[f64]) -> Option<(f64, f64)> {
+    let n = a.len().min(b.len());
+    if n == 0 || !has_neon() {
+        return None;
+    }
+    // SAFETY: `has_neon()` verified NEON support; shared slices are valid and equal-length.
+    Some(unsafe { dot2_16way_neon_impl(&a[..n], &b[..n]) })
+}
+
 #[cfg(test)]
 mod tests {
     use linearspan_core::two_sum;
@@ -253,6 +380,57 @@ mod tests {
                 assert_eq!(g_qhi[i].to_bits(), r_qhi[i].to_bits());
                 assert_eq!(g_qlo[i].to_bits(), r_qlo[i].to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn neon_dot2_16way_matches_scalar_zero_ulp() {
+        if !has_neon() {
+            return;
+        }
+        let merge = |l: (f64, f64), r: (f64, f64)| -> (f64, f64) {
+            let (s, e) = two_sum(l.0, r.0);
+            (s, (l.1 + r.1) + e)
+        };
+        let lens: &[usize] = if cfg!(miri) {
+            &[1, 15, 16, 17, 64, 65]
+        } else {
+            &[1, 15, 16, 17, 63, 64, 65, 127, 128, 257, 513]
+        };
+        for &n in lens {
+            let a: Vec<f64> = (0..n)
+                .map(|i| ((i * 19 + 5) % 97) as f64 * 0.125 - 6.0)
+                .collect();
+            let b: Vec<f64> = (0..n)
+                .map(|i| ((i * 13 + 7) % 89) as f64 * 0.0625 - 2.75)
+                .collect();
+            let (mut s, mut c, mut m) = ([0.0_f64; 16], [0.0_f64; 16], [0.0_f64; 16]);
+            for (i, (&xv, &yv)) in a.iter().zip(&b).enumerate() {
+                let p = xv * yv;
+                let ep = xv.mul_add(yv, -p);
+                let (t, es) = two_sum(s[i & 15], p);
+                s[i & 15] = t;
+                c[i & 15] += ep + es;
+                m[i & 15] += p.abs();
+            }
+            let (mut s8, mut c8, mut m8) = ([0.0; 8], [0.0; 8], [0.0; 8]);
+            for k in 0..8 {
+                (s8[k], c8[k]) = merge((s[k], c[k]), (s[k + 8], c[k + 8]));
+                m8[k] = m[k] + m[k + 8];
+            }
+            let (mut s4, mut c4, mut m4) = ([0.0; 4], [0.0; 4], [0.0; 4]);
+            for k in 0..4 {
+                (s4[k], c4[k]) = merge((s8[k], c8[k]), (s8[k + 4], c8[k + 4]));
+                m4[k] = m8[k] + m8[k + 4];
+            }
+            let (sum, comp) = merge(
+                merge((s4[0], c4[0]), (s4[2], c4[2])),
+                merge((s4[1], c4[1]), (s4[3], c4[3])),
+            );
+            let want = (sum + comp, (m4[0] + m4[2]) + (m4[1] + m4[3]));
+            let got = super::try_dot2_16way_neon(&a, &b).unwrap();
+            assert_eq!(got.0.to_bits(), want.0.to_bits());
+            assert_eq!(got.1.to_bits(), want.1.to_bits());
         }
     }
 }

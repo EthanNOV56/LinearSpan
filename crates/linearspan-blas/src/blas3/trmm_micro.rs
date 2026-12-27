@@ -399,6 +399,9 @@ pub(super) fn try_trmm_lower_left_small_checked(
             {
                 return false;
             }
+            if crate::simd::try_trmm_lower_left_leaf_avx512(false, out, l, z) {
+                return true;
+            }
             if m <= 16 {
                 trmm_lower_left_acc_body::<16, 4>(false, out.reborrow_mut(), l, z);
             } else {
@@ -424,6 +427,9 @@ pub(super) fn trmm_lower_left_unblocked_acc(
 ) {
     let (m, n) = out.shape();
     if m == 0 || n == 0 {
+        return;
+    }
+    if m <= TRMM_NB && crate::simd::try_trmm_lower_left_leaf_avx512(accumulate, &mut out, l, z) {
         return;
     }
 
@@ -569,6 +575,9 @@ pub(super) fn try_trmm_lower_left_small_in_place_checked(
             {
                 return false;
             }
+            if crate::simd::try_trmm_lower_left_in_place_leaf_avx512(l, z) {
+                return true;
+            }
             if m <= 16 {
                 trmm_lower_left_in_place_body::<16, 4>(l, z.reborrow_mut());
             } else {
@@ -584,6 +593,9 @@ pub(super) fn try_trmm_lower_left_small_in_place_checked(
 pub(super) fn trmm_lower_left_unblocked_in_place(l: MatRef<'_, f64>, mut z: MatMut<'_, f64>) {
     let (m, n) = z.shape();
     if m == 0 || n == 0 {
+        return;
+    }
+    if m <= TRMM_NB && crate::simd::try_trmm_lower_left_in_place_leaf_avx512(l, &mut z) {
         return;
     }
 

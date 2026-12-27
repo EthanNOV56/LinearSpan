@@ -16,17 +16,17 @@ use std::arch::x86_64::{
     __m256, __m256d, __m256i, __m512d, __m512i, _mm_add_sd, _mm_cvtsd_f64, _mm256_add_pd,
     _mm256_castpd256_pd128, _mm256_castsi256_ps, _mm256_extractf128_pd, _mm256_fmadd_pd,
     _mm256_hadd_pd, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_or_si256,
-    _mm256_permute2x128_si256, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
-    _mm256_storeu_si256, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32,
-    _mm256_unpacklo_epi64, _mm512_add_epi32, _mm512_add_epi64, _mm512_add_pd, _mm512_and_pd,
-    _mm512_and_si512, _mm512_castpd_si512, _mm512_castpd256_pd512, _mm512_castpd512_pd256,
-    _mm512_castps_si512, _mm512_castsi512_pd, _mm512_castsi512_si256, _mm512_cmpeq_epi32_mask,
-    _mm512_cmpeq_epi64_mask, _mm512_cmpgt_epi64_mask, _mm512_cvtps_pd, _mm512_extractf64x4_pd,
-    _mm512_extracti64x4_epi64, _mm512_fmadd_pd, _mm512_insertf64x4, _mm512_loadu_pd,
-    _mm512_loadu_ps, _mm512_mask_blend_epi64, _mm512_max_epu32, _mm512_min_epu32, _mm512_mul_pd,
-    _mm512_or_si512, _mm512_set_epi64, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_set1_pd,
-    _mm512_setzero_pd, _mm512_setzero_si512, _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_sub_pd,
-    _mm512_unpackhi_pd, _mm512_unpacklo_pd,
+    _mm256_permute2x128_si256, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd,
+    _mm256_storeu_pd, _mm256_storeu_si256, _mm256_testz_si256, _mm256_unpackhi_epi32,
+    _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm512_add_epi32,
+    _mm512_add_epi64, _mm512_add_pd, _mm512_and_pd, _mm512_and_si512, _mm512_castpd_si512,
+    _mm512_castpd256_pd512, _mm512_castpd512_pd256, _mm512_castps_si512, _mm512_castsi512_pd,
+    _mm512_castsi512_si256, _mm512_cmpeq_epi32_mask, _mm512_cmpeq_epi64_mask,
+    _mm512_cmpgt_epi64_mask, _mm512_cvtps_pd, _mm512_extractf64x4_pd, _mm512_extracti64x4_epi64,
+    _mm512_fmadd_pd, _mm512_insertf64x4, _mm512_loadu_pd, _mm512_loadu_ps, _mm512_mask_blend_epi64,
+    _mm512_max_epu32, _mm512_min_epu32, _mm512_mul_pd, _mm512_or_si512, _mm512_set_epi64,
+    _mm512_set1_epi32, _mm512_set1_epi64, _mm512_set1_pd, _mm512_setzero_pd, _mm512_setzero_si512,
+    _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_sub_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
 };
 
 use linearspan_core::{Error, Float, MatMut, MatRef, Result};
@@ -1464,6 +1464,59 @@ pub(crate) fn try_ger_avx512(alpha: f64, x: &[f64], y: &[f64], a: &mut MatMut<'_
     unsafe { ger_avx512_fma(alpha, x, y, a) }
 }
 
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn ordinary_lower_tri_avx512_impl(a: MatRef<'_, f64>) -> Option<bool> {
+    let (n, neg767, mut flag) = (
+        a.nrows(),
+        _mm512_set1_epi64(-(767_i64 << 52)),
+        _mm512_setzero_si512(),
+    );
+    let mut scan = |seg: &[f64]| {
+        let (b8, tail) = seg.as_chunks::<8>();
+        for c in b8 {
+            flag = _mm512_or_si512(
+                flag,
+                _mm512_add_epi64(_mm512_castpd_si512(loadu_pd8(c)), neg767),
+            );
+        }
+        tail.iter().all(|&v| ordinary(v))
+    };
+    let (data, stride, col_major) = if let Some((d, s)) = a.try_strided_col_major() {
+        (d, s, true)
+    } else if let Some((d, s)) = a.try_strided_row_major() {
+        (d, s, false)
+    } else {
+        return None;
+    };
+    let seg_at = |k: usize| {
+        if col_major {
+            &data[k * stride + k..k * stride + n]
+        } else {
+            &data[k * stride..k * stride + k + 1]
+        }
+    };
+    if !(0..n).all(|k| scan(seg_at(k))) {
+        return Some(false);
+    }
+    let lo_hi = _mm256_or_si256(
+        _mm512_castsi512_si256(flag),
+        _mm512_extracti64x4_epi64::<1>(flag),
+    );
+    Some(
+        _mm256_testz_si256(lo_hi, _mm256_set1_epi64x(0x600_i64 << 52)) != 0
+            || (0..n).all(|k| seg_at(k).iter().all(|&v| ordinary(v))),
+    )
+}
+
+#[inline]
+pub(super) fn try_ordinary_lower_tri_avx512(a: MatRef<'_, f64>) -> Option<bool> {
+    if a.is_empty() || a.nrows() != a.ncols() || !has_avx512() {
+        return None;
+    }
+    // SAFETY: `has_avx512()` verified `avx512f,avx512dq,avx512vl,fma`; strictly reads `i >= j`.
+    unsafe { ordinary_lower_tri_avx512_impl(a) }
+}
+
 #[cfg(test)]
 mod tests {
     use linearspan_core::{Error, Mat, MatMut};
@@ -2183,6 +2236,43 @@ mod tests {
             for i in 0..n {
                 assert_bits_eq(got_rm[i], want_rm[i], "symv_rm");
             }
+        }
+    }
+
+    #[test]
+    fn ordinary_lower_tri_avx512_ignores_strict_upper_and_detects_bad_lower() {
+        if !has_avx512() {
+            return;
+        }
+        for &n in &[1_usize, 7, 8, 9, 17, 33] {
+            let mut cm = Mat::from_fn(n, n, |i, j| {
+                if i < j {
+                    f64::NAN
+                } else if (i + j) % 7 == 0 {
+                    -0.0
+                } else {
+                    1.0 + ((i + j) % 11) as f64 * 0.125
+                }
+            });
+            let mut rm = cm.to_row_major();
+            assert_eq!(
+                super::try_ordinary_lower_tri_avx512(cm.as_ref()),
+                Some(true)
+            );
+            assert_eq!(
+                super::try_ordinary_lower_tri_avx512(rm.as_ref()),
+                Some(true)
+            );
+            cm[(n - 1, 0)] = f64::from_bits(1);
+            rm[(n - 1, 0)] = f64::INFINITY;
+            assert_eq!(
+                super::try_ordinary_lower_tri_avx512(cm.as_ref()),
+                Some(false)
+            );
+            assert_eq!(
+                super::try_ordinary_lower_tri_avx512(rm.as_ref()),
+                Some(false)
+            );
         }
     }
 }

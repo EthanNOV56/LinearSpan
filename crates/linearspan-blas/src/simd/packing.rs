@@ -174,7 +174,13 @@ pub(crate) const DIRECT_SMALL_K_MAX: usize = MICRO_KC;
 /// touching `Workspace` panel allocation.
 pub(crate) const SMALL_MNK_MAX: usize = 4_096;
 
-/// Dimension threshold `min(m, n, k) <= 16` activating the small-matrix fast path.
+/// Portable L1d work bound capping `min(m, n, k) <= SMALL_DIM_MAX` small-GEMM classification so
+/// tall/wide-thin products (e.g. `10000x16x16` and Woodbury `5000x64x16`) route into fused
+/// BLIS / AVX-512 direct kernels instead of small-matrix fallback.
+pub(crate) const SMALL_WORK_MAX: usize = 32_768;
+
+/// Dimension threshold `min(m, n, k) <= 16` activating the small-matrix fast path when total
+/// work stays within [`SMALL_WORK_MAX`].
 pub(crate) const SMALL_DIM_MAX: usize = 16;
 
 /// Stack micro-panel reduction sub-chunk (`8 * 64 * 8 = 4 KiB` for `A`, `6 * 64 * 8 = 3 KiB`
@@ -189,8 +195,10 @@ pub(crate) const MICRO_KC: usize = 16;
 #[inline]
 #[must_use]
 pub(crate) const fn is_small_gemm(m: usize, n: usize, k: usize) -> bool {
-    m.saturating_mul(n).saturating_mul(k) <= SMALL_MNK_MAX
-        || (m <= SMALL_DIM_MAX || n <= SMALL_DIM_MAX || k <= SMALL_DIM_MAX)
+    let work = m.saturating_mul(n).saturating_mul(k);
+    work <= SMALL_MNK_MAX
+        || ((m <= SMALL_DIM_MAX || n <= SMALL_DIM_MAX || k <= SMALL_DIM_MAX)
+            && work <= SMALL_WORK_MAX)
 }
 
 /// Returns `true` when a symmetric `n x n` rank-`k` update (`syrk` / `gram_xtwx`) should run

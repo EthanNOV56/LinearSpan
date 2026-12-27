@@ -1363,7 +1363,9 @@ fn main() {
         let mut s_lo = vec![0.0_f64; n_eft];
         let mut q_hi = vec![0.0_f64; n_eft];
         let mut q_lo = vec![0.0_f64; n_eft];
-        let a_edge = -2.0_f64.powi(1022) + 2.0_f64.powi(970);
+        const P1022: f64 = f64::from_bits((1023_u64 + 1022) << 52);
+        const P970: f64 = f64::from_bits((1023_u64 + 970) << 52);
+        let a_edge = -P1022 + P970;
 
         let stb_rows = if cfg!(miri) { 9 } else { 33 };
         let stb_rs = 20_usize;
@@ -1404,7 +1406,7 @@ fn main() {
             let mut r_hi = [a_edge];
             let mut r_lo = [0.0];
             dd_add_lanes_in_place(&mut r_hi, &mut r_lo, &[f64::MAX]).unwrap();
-            assert_eq!(r_lo[0], -2.0_f64.powi(970));
+            assert_eq!(r_lo[0], -P970);
 
             pack_row_major_to_stb_tile::<4>(&stb_src, stb_rows, stb_rs, 1, 3, 0, &mut tile4)
                 .unwrap();
@@ -1452,6 +1454,124 @@ fn main() {
             );
             assert_eq!(pws.capacity_bytes(), pcap);
         });
+    }
+
+    // 12. Wave 7 direct tall/medium GEMM (`tall_l1_b` & `N = 48 / 64` all layouts), short BLAS-1
+    //     (`n = 3..15`), and 16-way `compensated_dot` (`n = 513` / `4099`) perform strictly 0 allocs.
+    {
+        let (tm, tk, tn) = if cfg!(miri) {
+            (64, 16, 16)
+        } else {
+            (96, 16, 16)
+        };
+        let a_tall = Mat::from_fn(tm, tk, |i, p| ((i + p) % 13) as f64 * 0.05 - 0.3);
+        let b_tall = Mat::from_fn(tk, tn, |p, j| ((p * 2 + j) % 11) as f64 * 0.05 - 0.2);
+        let mut c_tall = Mat::<f64>::zeros(tm, tn);
+
+        let mn = if cfg!(miri) { 24 } else { 48 };
+        let a_med_cm = Mat::from_fn(mn, mn, |i, p| ((i * 3 + p) % 17) as f64 * 0.04 - 0.3);
+        let a_med_rm = a_med_cm.to_row_major();
+        let b_med_cm = Mat::from_fn(mn, mn, |p, j| ((p + j * 5) % 19) as f64 * 0.04 - 0.3);
+        let b_med_rm = b_med_cm.to_row_major();
+        let mut c_med_cm = Mat::<f64>::zeros(mn, mn);
+        let mut c_med_rm = Mat::<f64>::zeros_row_major(mn, mn);
+
+        let n_dot = if cfg!(miri) { 129 } else { 4099 };
+        let da: Vec<f64> = (0..n_dot)
+            .map(|i| ((i * 19 + 5) % 97) as f64 * 0.125 - 6.0)
+            .collect();
+        let db: Vec<f64> = (0..n_dot)
+            .map(|i| ((i * 13 + 7) % 89) as f64 * 0.0625 - 2.75)
+            .collect();
+        let sx = [1.25_f64; 13];
+        let sy = [-0.75_f64; 13];
+        let mut sdst = [0.0_f64; 13];
+        let mut sy_mut = sy;
+
+        let mut w7_ws = Workspace::new();
+        // Warm up workspace once for non-AVX512 hosts.
+        gemm_into(
+            0.0,
+            c_tall.as_mut(),
+            1.0,
+            a_tall.as_ref(),
+            b_tall.as_ref(),
+            Par::Seq,
+            &mut w7_ws,
+        )
+        .unwrap();
+        gemm_into(
+            0.0,
+            c_med_cm.as_mut(),
+            1.0,
+            a_med_cm.as_ref(),
+            b_med_cm.as_ref(),
+            Par::Seq,
+            &mut w7_ws,
+        )
+        .unwrap();
+        gemm_into(
+            0.0,
+            c_med_rm.as_mut(),
+            1.0,
+            a_med_rm.as_ref(),
+            b_med_rm.as_ref(),
+            Par::Seq,
+            &mut w7_ws,
+        )
+        .unwrap();
+        let w7_cap = w7_ws.capacity_bytes();
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            gemm_into(
+                0.0,
+                c_tall.as_mut(),
+                1.0,
+                a_tall.as_ref(),
+                b_tall.as_ref(),
+                Par::Seq,
+                &mut w7_ws,
+            )
+            .unwrap();
+            gemm_into(
+                0.0,
+                c_med_cm.as_mut(),
+                1.0,
+                a_med_cm.as_ref(),
+                b_med_rm.as_ref(),
+                Par::Seq,
+                &mut w7_ws,
+            )
+            .unwrap();
+            gemm_into(
+                0.0,
+                c_med_rm.as_mut(),
+                1.0,
+                a_med_rm.as_ref(),
+                b_med_cm.as_ref(),
+                Par::Seq,
+                &mut w7_ws,
+            )
+            .unwrap();
+            for len in [3_usize, 7, 13] {
+                vec_add_into(&mut sdst[..len], &sx[..len], &sy[..len]).unwrap();
+                vec_sub_into(&mut sdst[..len], &sx[..len], &sy[..len]).unwrap();
+                scale_into(&mut sdst[..len], 0.5, &sx[..len]).unwrap();
+                hadamard_mul_into(&mut sdst[..len], &sx[..len], &sy[..len]).unwrap();
+                sy_mut[..len].copy_from_slice(&sy[..len]);
+                xpby(&sx[..len], 0.25, &mut sy_mut[..len]).unwrap();
+                linearspan_blas::axpy(0.25, &sx[..len], &mut sy_mut[..len]).unwrap();
+            }
+            let cd = compensated_dot(&da, &db).unwrap();
+            assert!(cd.is_finite());
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "Wave 7 hot loops performed unexpected heap allocations"
+        );
+        assert_eq!(w7_ws.capacity_bytes(), w7_cap);
     }
 }
 

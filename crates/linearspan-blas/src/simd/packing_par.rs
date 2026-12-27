@@ -727,7 +727,8 @@ pub(super) fn use_avx512_blas3_for(
 ) -> bool {
     const MIN_LIGHT: u128 = 16_384;
     const MIN_HEAVY: u128 = 262_144;
-    if k < 32 {
+    let min_k = if heavy_license { 32 } else { 16 };
+    if k < min_k {
         return false;
     }
     let floor = if heavy_license { MIN_HEAVY } else { MIN_LIGHT };
@@ -766,7 +767,7 @@ pub(super) fn use_avx512_blas3_for(
         > 7_u128
             .saturating_mul(pad_mn)
             .saturating_mul(ku)
-            .saturating_add(168_u128.saturating_mul(mu + nu).saturating_mul(ku))
+            .saturating_add(42_u128.saturating_mul(mu + nu).saturating_mul(ku))
             .saturating_add(192_u128.saturating_mul(mn))
 }
 
@@ -914,7 +915,8 @@ pub(super) fn resolve_avx512_workers(
 }
 
 /// Runtime `(task_nc, b_worker_cols, a_shared_rows, shared_a_elems, worker_b_stride, total)` for
-/// shared-`pack_a` + dynamic column-task `16 x 8` parallel BLIS.
+/// shared-`pack_a` + column-slab (`TRI_NONE`: 1 slab/worker for L2 `shared_a` pinning;
+/// `TRI_LOWER`/`TRI_UPPER`: `4 * workers` dynamic tasks) `16 x 8` parallel BLIS.
 #[cfg(all(feature = "rayon", target_arch = "x86_64"))]
 #[inline]
 pub(super) fn par_shared_col_layout_512(
@@ -924,12 +926,11 @@ pub(super) fn par_shared_col_layout_512(
     mc_cap: usize,
     nc_cap: usize,
     workers: usize,
+    tri: bool,
 ) -> (usize, usize, usize, usize, usize, usize) {
     let max_kc = k.min(KC);
-    let target_tasks = (4 * workers)
-        .min(MAX_COL_TASKS_512)
-        .min(n.div_ceil(8))
-        .max(1);
+    let raw_tasks = if tri { 4 * workers } else { workers };
+    let target_tasks = raw_tasks.min(MAX_COL_TASKS_512).min(n.div_ceil(8)).max(1);
     let task_nc = round_up_tile::<8>(n.div_ceil(target_tasks));
     let b_worker_cols = task_nc.min(nc_cap);
     let a_shared_cap = if cfg!(miri) {
@@ -954,7 +955,7 @@ pub(super) fn par_shared_col_layout_512(
 }
 
 /// Runtime `(task_mc, a_worker_rows, b_shared_cols, shared_b_elems, worker_a_stride, total)` for
-/// shared-`pack_b` + dynamic row-task `16 x 8` parallel BLIS (un-transposed row-major outputs).
+/// shared-`pack_b` + row-slab `16 x 8` parallel BLIS (un-transposed row-major outputs).
 #[cfg(all(feature = "rayon", target_arch = "x86_64"))]
 #[inline]
 pub(super) fn par_shared_row_layout_512(
@@ -964,12 +965,11 @@ pub(super) fn par_shared_row_layout_512(
     mc_cap: usize,
     nc_cap: usize,
     workers: usize,
+    tri: bool,
 ) -> (usize, usize, usize, usize, usize, usize) {
     let max_kc = k.min(KC);
-    let target_tasks = (4 * workers)
-        .min(MAX_COL_TASKS_512)
-        .min(m.div_ceil(16))
-        .max(1);
+    let raw_tasks = if tri { 4 * workers } else { workers };
+    let target_tasks = raw_tasks.min(MAX_COL_TASKS_512).min(m.div_ceil(16)).max(1);
     let task_mc = round_up_tile::<16>(m.div_ceil(target_tasks));
     let a_worker_rows = task_mc.min(mc_cap);
     let b_shared_cap = if cfg!(miri) {
@@ -1020,9 +1020,8 @@ pub(super) fn par_shared_avx512_elems(
     let col_budget = |rows: usize, cols: usize| {
         let a_rows = round_up_tile::<16>(rows).min(shared_cap);
         let shared_a = (a_rows * max_kc).next_multiple_of(8);
-        let b_cols = round_up_tile::<8>(cols.div_ceil(4))
+        let b_cols = round_up_tile::<8>(cols)
             .saturating_add(8 * workers)
-            .max(workers.saturating_mul(round_up_tile::<8>(cols.div_ceil(MAX_COL_TASKS_512))))
             .min(workers.saturating_mul(nc_cap));
         (shared_a + L1D_PHASE_PAD_F64 + b_cols * max_kc + workers * WORKER_B_SKEW_F64)
             .next_multiple_of(8)
@@ -1030,9 +1029,8 @@ pub(super) fn par_shared_avx512_elems(
     let row_budget = {
         let b_cols = round_up_tile::<8>(n).min(shared_cap).max(8);
         let shared_b = (b_cols * max_kc).next_multiple_of(8);
-        let a_rows = round_up_tile::<16>(m.div_ceil(4))
+        let a_rows = round_up_tile::<16>(m)
             .saturating_add(16 * workers)
-            .max(workers.saturating_mul(round_up_tile::<16>(m.div_ceil(MAX_COL_TASKS_512))))
             .min(workers.saturating_mul(mc_cap));
         (shared_b + L1D_PHASE_PAD_F64 + a_rows * max_kc + workers * WORKER_B_SKEW_F64)
             .next_multiple_of(8)
@@ -1044,9 +1042,11 @@ pub(super) fn par_shared_avx512_elems(
 
 #[cfg(all(feature = "rayon", target_arch = "x86_64"))]
 type SharedTaskSlot<'a> = Mutex<Option<(usize, MatMut<'a, f64>)>>;
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+type SlabSlot<'a> = Mutex<Option<(usize, usize, &'a mut [f64])>>;
 
 /// Pure-safe 2-phase shared-panel parallel `16 x 8` BLIS executor (`SPLIT_COLS = true`: shared
-/// `pack_a` + dynamic column tasks; `SPLIT_COLS = false`: shared `pack_b` + dynamic row tasks).
+/// `pack_a` + column slabs; `SPLIT_COLS = false`: shared `pack_b` + row slabs).
 ///
 /// Reuses any active [`Par::with_batch`] scope without collapsing to sequential execution and
 /// preserves exact `0`-ULP `1T == NT` parity across `p0 = 0, KC, 2*KC, ...`.
@@ -1075,10 +1075,11 @@ pub(super) fn run_shared_par_16x8<const MODE: u8, const SPLIT_COLS: bool>(
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (m, n) = (out.nrows(), out.ncols());
+    let tri = MODE != TRI_NONE;
     let (task_step, _, shared_span, shared_elems, worker_stride, _) = if SPLIT_COLS {
-        par_shared_col_layout_512(m, n, k, mc_cap, nc_cap, workers)
+        par_shared_col_layout_512(m, n, k, mc_cap, nc_cap, workers, tri)
     } else {
-        par_shared_row_layout_512(m, n, k, mc_cap, nc_cap, workers)
+        par_shared_row_layout_512(m, n, k, mc_cap, nc_cap, workers, tri)
     };
     let (shared_panel, rest) = scratch.split_at_mut(shared_elems);
     let workers_all = &mut rest[L1D_PHASE_PAD_F64..L1D_PHASE_PAD_F64 + workers * worker_stride];
@@ -1158,6 +1159,168 @@ pub(super) fn run_shared_par_16x8<const MODE: u8, const SPLIT_COLS: bool>(
         });
     });
     Ok(())
+}
+
+/// Fused checked `TRI_NONE` (`SPLIT_COLS = true`) shared-`pack_a` parallel `16 x 8` BLIS driver:
+/// inside ONE persistent [`Par::with_batch`] scope, Phase 0 packs `p0 = 0` `shared_a` + `local_b`
+/// with fused ordinary-range validation and checks all remaining unpacked submatrices before ANY
+/// write to `out`. Returns `Ok(false)` (leaving `out` bitwise untouched) if any active entry is
+/// non-ordinary.
+#[cfg(all(feature = "rayon", target_arch = "x86_64"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Pure-safe fused checked shared-panel BLIS orchestrator keeps phase callbacks explicit."
+)]
+pub(super) fn run_shared_par_checked_16x8(
+    out: MatMut<'_, f64>,
+    k: usize,
+    (mc_cap, nc_cap): (usize, usize),
+    par: Par,
+    workers: usize,
+    scratch: &mut [f64],
+    phase0_worker: impl Fn(
+        usize,
+        usize,
+        usize,
+        &mut [f64],
+        Option<(usize, &MatMut<'_, f64>, &mut [f64])>,
+    ) -> bool
+    + Send
+    + Sync,
+    pack_shared: impl Fn(usize, usize, usize, usize, &mut [f64]) + Send + Sync,
+    compute_task: impl Fn(
+        (usize, usize, bool),
+        (usize, usize),
+        (usize, &mut MatMut<'_, f64>),
+        &[f64],
+        &mut [f64],
+        bool,
+    ) + Send
+    + Sync,
+) -> Result<bool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (m, n) = (out.nrows(), out.ncols());
+    let (task_step, _, shared_span, shared_elems, worker_stride, _) =
+        par_shared_col_layout_512(m, n, k, mc_cap, nc_cap, workers, false);
+    let (shared_panel, rest) = scratch.split_at_mut(shared_elems);
+    let workers_all = &mut rest[L1D_PHASE_PAD_F64..L1D_PHASE_PAD_F64 + workers * worker_stride];
+
+    let actual_tasks = n.div_ceil(task_step).min(workers);
+    let mut tasks: [SharedTaskSlot<'_>; MAX_PAR_SLABS] =
+        [const { Mutex::new(None) }; MAX_PAR_SLABS];
+    let (mut mat_rem, mut offset) = (out, 0_usize);
+    for (idx, slot) in tasks.iter_mut().enumerate().take(actual_tasks) {
+        let len = if idx + 1 == actual_tasks {
+            n - offset
+        } else {
+            task_step.min(n - offset)
+        };
+        let (part, next) = mat_rem.split_at_col_mut(len)?;
+        mat_rem = next;
+        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((offset, part));
+        offset += len;
+    }
+
+    let ok = par.with_batch(|batch| {
+        batch.run(|_| {
+            let all_ok = AtomicBool::new(true);
+            {
+                let (kc0, span0) = (k.min(KC), m.min(shared_span));
+                let (num_strips0, s_step0) = (span0.div_ceil(16), 16 * kc0);
+                let mut s_parts: [SlabSlot<'_>; MAX_PAR_SLABS] =
+                    [const { Mutex::new(None) }; MAX_PAR_SLABS];
+                let mut l_parts: [Mutex<Option<&mut [f64]>>; MAX_PAR_SLABS] =
+                    [const { Mutex::new(None) }; MAX_PAR_SLABS];
+                let (mut s_rem, mut l_rem) = (
+                    &mut shared_panel[..num_strips0 * s_step0],
+                    &mut workers_all[..],
+                );
+                let (base_s, extra_s, mut s_off) =
+                    (num_strips0 / workers, num_strips0 % workers, 0);
+                for w in 0..workers {
+                    let sc = base_s + usize::from(w < extra_s);
+                    let (sp, sn) = s_rem.split_at_mut(sc * s_step0);
+                    s_rem = sn;
+                    *s_parts[w].get_mut().unwrap_or_else(|e| e.into_inner()) =
+                        Some((s_off, sc, sp));
+                    s_off += sc;
+                    let (lp, ln) = l_rem.split_at_mut(worker_stride);
+                    l_rem = ln;
+                    *l_parts[w].get_mut().unwrap_or_else(|e| e.into_inner()) = Some(lp);
+                }
+                execute_chunks(par, workers, 1, |w_start, w_end| {
+                    for w in w_start..w_end {
+                        let (Some((s0, sc, sb)), Some(lb)) = (
+                            s_parts[w].lock().unwrap_or_else(|e| e.into_inner()).take(),
+                            l_parts[w].lock().unwrap_or_else(|e| e.into_inner()).take(),
+                        ) else {
+                            continue;
+                        };
+                        let w_ok = if w < actual_tasks {
+                            let guard = tasks[w].lock().unwrap_or_else(|e| e.into_inner());
+                            guard.as_ref().is_none_or(|(t_off, c_task)| {
+                                phase0_worker(w, s0, sc, sb, Some((*t_off, c_task, lb)))
+                            })
+                        } else {
+                            phase0_worker(w, s0, sc, sb, None)
+                        };
+                        if !w_ok {
+                            all_ok.store(false, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+            if !all_ok.load(Ordering::Acquire) {
+                return false;
+            }
+            for p0 in (0..k).step_by(KC) {
+                let (kc, first_k, s_step) = ((k - p0).min(KC), p0 == 0, 16 * (k - p0).min(KC));
+                for blk in (0..m).step_by(shared_span) {
+                    let span = (m - blk).min(shared_span);
+                    let active_shared = &mut shared_panel[..span.div_ceil(16) * s_step];
+                    let prepacked = p0 == 0 && blk == 0;
+                    if !prepacked {
+                        distribute_strips(active_shared, s_step, par, workers, |dst, strip| {
+                            let s0 = blk + strip * 16;
+                            pack_shared(p0, kc, s0, (blk + span - s0).min(16), dst);
+                        });
+                    }
+                    let shared_ro: &[f64] = active_shared;
+                    let mut l_parts: [Mutex<Option<&mut [f64]>>; MAX_PAR_SLABS] =
+                        [const { Mutex::new(None) }; MAX_PAR_SLABS];
+                    let mut l_rem = &mut workers_all[..];
+                    for slot in l_parts.iter_mut().take(workers) {
+                        let (lp, ln) = l_rem.split_at_mut(worker_stride);
+                        l_rem = ln;
+                        *slot.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(lp);
+                    }
+                    execute_chunks(par, actual_tasks, 1, |w_start, w_end| {
+                        for w in w_start..w_end {
+                            let Some(lb) =
+                                l_parts[w].lock().unwrap_or_else(|e| e.into_inner()).take()
+                            else {
+                                continue;
+                            };
+                            let mut guard = tasks[w].lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some((t_off, ref mut c_task)) = *guard {
+                                compute_task(
+                                    (p0, kc, first_k),
+                                    (blk, span),
+                                    (t_off, c_task),
+                                    shared_ro,
+                                    lb,
+                                    prepacked,
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+            true
+        })
+    });
+    Ok(ok)
 }
 
 /// Shared parallel/sequential driver running a packed BLIS lower-triangle kernel across slabs

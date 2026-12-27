@@ -854,11 +854,10 @@ fn recover_dot(a: &[f64], b: &[f64]) -> Result<f64> {
 /// low-order product and addition bits across all slice lengths, including
 /// short reductions and same-lane cancellations. Empty slices return `Ok(0.0)`.
 ///
-/// The fast pass evaluates a four-lane Ogita–Rump–Oishi `Dot2` transformation:
-/// each product `a[i] * b[i]` is split into a rounded head and FMA remainder
-/// (`two_prod`), accumulated into lane `i % 4` via Knuth's branchless
-/// `two_sum`, and reduced across the four lanes with a fixed two-level
-/// `two_sum` merge tree. Within the certified normal window this keeps the
+/// The fast pass evaluates an Ogita–Rump–Oishi `Dot2` transformation (`4`-lane for `n < 64`,
+/// `16`-lane for `n >= 64`): each product `a[i] * b[i]` is split into a rounded head and FMA
+/// remainder (`two_prod`), accumulated into lane `i % L` via Knuth's branchless `two_sum`, and
+/// reduced across lanes with a fixed binary `two_sum` merge tree. Within the certified normal window this keeps the
 /// pre-rounding compensation error below `2^-7` ULP (faithful `< 1`-ULP
 /// rounding). The reduction order is deterministic and bitwise identical
 /// across slice alignments and scalar or SIMD builds.
@@ -1115,21 +1114,79 @@ fn dot2_4way(a: &[f64], b: &[f64]) -> (f64, f64) {
     (sum + comp, mag)
 }
 
+const DOT2_16WAY_MIN: usize = 64;
+
+#[inline(always)]
+fn dot2_16way(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let mut s = [0.0_f64; 16];
+    let mut c = [0.0_f64; 16];
+    let mut m = [0.0_f64; 16];
+
+    let (chunks_a, rem_a) = a.as_chunks::<16>();
+    let (chunks_b, rem_b) = b.as_chunks::<16>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
+        for k in 0..16 {
+            dot2_step(&mut s[k], &mut c[k], &mut m[k], ca[k], cb[k]);
+        }
+    }
+    for (k, (&x, &y)) in rem_a.iter().zip(rem_b).enumerate() {
+        dot2_step(&mut s[k], &mut c[k], &mut m[k], x, y);
+    }
+
+    let mut s8 = [0.0_f64; 8];
+    let mut c8 = [0.0_f64; 8];
+    let mut m8 = [0.0_f64; 8];
+    for k in 0..8 {
+        let (ms, mc) = merge_dot2((s[k], c[k]), (s[k + 8], c[k + 8]));
+        s8[k] = ms;
+        c8[k] = mc;
+        m8[k] = m[k] + m[k + 8];
+    }
+    let mut s4 = [0.0_f64; 4];
+    let mut c4 = [0.0_f64; 4];
+    let mut m4 = [0.0_f64; 4];
+    for k in 0..4 {
+        let (ms, mc) = merge_dot2((s8[k], c8[k]), (s8[k + 4], c8[k + 4]));
+        s4[k] = ms;
+        c4[k] = mc;
+        m4[k] = m8[k] + m8[k + 4];
+    }
+    let l0 = merge_dot2((s4[0], c4[0]), (s4[2], c4[2]));
+    let l1 = merge_dot2((s4[1], c4[1]), (s4[3], c4[3]));
+    let (sum, comp) = merge_dot2(l0, l1);
+    let mag = (m4[0] + m4[2]) + (m4[1] + m4[3]);
+    (sum + comp, mag)
+}
+
+#[inline]
 fn compensated_dot_fast(a: &[f64], b: &[f64]) -> Option<f64> {
-    let (total, mag) = crate::simd::try_dot2_4way_avx2(a, b).unwrap_or_else(|| {
-        with_fma(
-            #[inline(always)]
-            || dot2_4way(a, b),
-        )
-    });
+    let (total, mag) = if a.len() >= DOT2_16WAY_MIN {
+        crate::simd::try_dot2_16way_simd(a, b).unwrap_or_else(|| {
+            with_fma(
+                #[inline(always)]
+                || dot2_16way(a, b),
+            )
+        })
+    } else {
+        crate::simd::try_dot2_4way_avx2(a, b).unwrap_or_else(|| {
+            with_fma(
+                #[inline(always)]
+                || dot2_4way(a, b),
+            )
+        })
+    };
     // Keep |total| >= 2^-900 so cumulative subnormal two_prod rounding (< n * 2^-1075)
-    // stays below 2^-115 * |total|, and cap (n/4 + 4)^2 * mag <= 2^44 * |total| so
+    // stays below 2^-115 * |total|, and cap steps^2 * mag <= 2^44 * |total| so
     // the second-order Dot2 error stays below 2^-7 ULP before the final rounding.
     const MIN: f64 = f64::from_bits((1023 - 900) << 52);
     const MAX: f64 = f64::from_bits((1023 + 960) << 52);
     const COND_SCALE: f64 = f64::from_bits((1023 + 44) << 52);
     let abs_total = total.abs();
-    let steps = (a.len() / 4 + 4) as f64;
+    let steps = (if a.len() >= DOT2_16WAY_MIN {
+        a.len() / 16 + 5
+    } else {
+        a.len() / 4 + 4
+    }) as f64;
     if (MIN..=MAX).contains(&abs_total)
         && steps < 67_108_864.0
         && (steps * steps) * mag <= COND_SCALE * abs_total
@@ -2341,6 +2398,52 @@ mod tests {
             assert_eq!(n_par.1, n_seq.1);
             assert_eq!(sum_f32_to_f64_tree16(&a32, par).to_bits(), sf_seq.to_bits());
             assert_eq!(dot_f32_tree16(&a32, &b32, par).to_bits(), df_seq.to_bits());
+        }
+    }
+
+    #[test]
+    fn compensated_dot_16way_is_alignment_invariant_and_within_one_ulp_of_exact() {
+        let lens: &[usize] = if cfg!(miri) {
+            &[64, 65, 128, 129]
+        } else {
+            &[64, 65, 127, 128, 257, 513, 4099]
+        };
+        let max_n = *lens.last().unwrap();
+        let raw_a: Vec<f64> = (0..max_n + 8)
+            .map(|i| (((i * 37 + 11) % 131) as f64 - 65.0) * 0.125)
+            .collect();
+        let raw_b: Vec<f64> = (0..max_n + 8)
+            .map(|i| (((i * 23 + 17) % 113) as f64 - 56.0) * 0.0625)
+            .collect();
+        for &n in lens {
+            let (a0, b0) = (&raw_a[..n], &raw_b[..n]);
+            let ref_scalar = crate::blas1::with_fma(
+                #[inline(always)]
+                || super::dot2_16way(a0, b0).0,
+            );
+            let got0 = compensated_dot(a0, b0).unwrap();
+            assert_eq!(got0.to_bits(), ref_scalar.to_bits());
+            let exact = linearspan_core::exact::sum_triple_products(
+                a0.iter().zip(b0).map(|(&x, &y)| [x, y, 1.0]),
+            )
+            .unwrap();
+            let ulp_diff = got0.to_bits().abs_diff(exact.to_bits());
+            assert!(
+                ulp_diff <= 1,
+                "n={n}: got={got0} exact={exact} ulp={ulp_diff}"
+            );
+            for off in [1_usize, 3, 7] {
+                let mut a_off = vec![0.0_f64; n + off];
+                let mut b_off = vec![0.0_f64; n + off];
+                a_off[off..].copy_from_slice(a0);
+                b_off[off..].copy_from_slice(b0);
+                assert_eq!(
+                    compensated_dot(&a_off[off..], &b_off[off..])
+                        .unwrap()
+                        .to_bits(),
+                    got0.to_bits()
+                );
+            }
         }
     }
 }

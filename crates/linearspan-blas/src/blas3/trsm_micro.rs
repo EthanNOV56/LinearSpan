@@ -563,6 +563,13 @@ pub(super) fn trsm_lower_diag_in_place(
     {
         return trsv_lower_validated(l, unit_diag, col);
     }
+    let zmm_done = crate::simd::try_trsm_lower_diag_avx512(l, unit_diag, &mut b);
+    if zmm_done == n {
+        return Ok(());
+    }
+    if zmm_done > 0 {
+        b = b.split_at_col_mut(zmm_done)?.1;
+    }
 
     if let Some((l_data, ldl)) = l.try_strided_col_major() {
         let solver = ForwardDirect {
@@ -784,6 +791,13 @@ pub(super) fn trsm_upper_diag_in_place(u: MatRef<'_, f64>, mut b: MatMut<'_, f64
         && let Some(col) = b.col_slice_mut(0, 0, m)
     {
         return trsv_upper_validated(u, col);
+    }
+    let zmm_done = crate::simd::try_trsm_upper_diag_avx512(u, &mut b);
+    if zmm_done == n {
+        return Ok(());
+    }
+    if zmm_done > 0 {
+        b = b.split_at_col_mut(zmm_done)?.1;
     }
 
     if let Some((u_data, ldu)) = u.try_strided_col_major() {
@@ -1104,18 +1118,27 @@ pub(super) fn solve_right_lower_t_panel(l: MatRef<'_, f64>, mut b: MatMut<'_, f6
     // `cols..k`, then `4`-row remainder strips (`m % 8 >= 4`, e.g., `m = 4..7`, rows `16..20` of
     // `m = 20`) across `0..k`, and any final `1..=3` rows directly in-place.
     if b.is_col_major() && (rows < m || cols < k) {
-        let vec_rows8 = if cols > 0 { rows } else { (m / 8) * 8 };
+        let vec_rows = if cols > 0 { rows } else { (m / 8) * 8 };
+        let r8_end = (vec_rows / 8) * 8;
+        let r4_end = r8_end + ((vec_rows - r8_end) / 4) * 4;
         let mut ok = true;
         with_fma(
             #[inline(always)]
             || {
-                if vec_rows8 > 0 && cols < k {
-                    if sweep_right_col_strips::<8>(l, &mut b, 0, vec_rows8, cols) {
-                        rows = vec_rows8;
-                        cols = k;
-                    } else {
+                if cols < k {
+                    if r8_end > 0 && !sweep_right_col_strips::<8>(l, &mut b, 0, r8_end, cols) {
                         ok = false;
                         return;
+                    }
+                    if r4_end > r8_end
+                        && !sweep_right_col_strips::<4>(l, &mut b, r8_end, r4_end, cols)
+                    {
+                        ok = false;
+                        return;
+                    }
+                    if r4_end > 0 {
+                        rows = r4_end;
+                        cols = k;
                     }
                 }
                 if ok && cols == k && rows + 4 <= m {
