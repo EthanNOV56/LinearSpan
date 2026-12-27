@@ -6,21 +6,26 @@
 
 [0.1.0](release-readiness.md) established the initial pure-Rust linear
 algebra release. Through `0.1.5` (`5c25ac7`, formally verified at Wave 6
-snapshot [`2e254fc`](verification/snapshots/2026-12-26_2e254fca682f_x86_64/summary.md),
-followed by short-slice AVX2 dispatch fix `81bf04a` / `#37`), the
-workspace builds on the `0.1.4` (`7eec374`) inventory (**181 distinct
+snapshot [`2e254fc`](verification/snapshots/2026-12-26_2e254fca682f_x86_64/summary.md))
+and the post-`0.1.5` Waves 1–3 cycle (through `3ec1e96`, MSRV **`1.89.0`**),
+the workspace builds on the `0.1.4` (`7eec374`) inventory (**181 distinct
 mathematical operations**, **721 documented public items**) and adds
 triangular-output `gemmt`, `LowRankWoodbury`,
-`WeightedOrthogonalProjector`, `aarch64` NEON L1/L2/L3 microkernels,
-4T+ look-ahead tile DAG Cholesky and LU (`#25`), relaxed supernodal
-BLAS-3 sparse Cholesky (`#26`), 2-stage Successive Band Reduction
-(`#27`), blocked `RealSchur`/triangular BLAS/Toeplitz/EFT kernels, and
-the bounded `<= 16 MiB` thread-local `Workspace` pool (`347/347` live
-oracle and benchmark `[api_coverage]` ratchet, `0` tracked gaps). Focus
-next on the remaining open pure-LA issues (`#24` AVX-512, `#38`, `#39`,
-`#41`, `#42`), the remaining reproducible performance margins, and the
-open mathematical and ergonomic contracts below. Application maintainers
-test their own integrations.
+`WeightedOrthogonalProjector`, `aarch64` NEON and portable runtime-dispatched
+`x86_64` AVX-512 L1/L2/L3 microkernels (`#24`), 4T+ look-ahead tile DAG
+Cholesky and LU (`#25`) with portable Brent critical-path scheduling and
+zero-allocation adaptive backoff (`#38`), relaxed supernodal BLAS-3
+sparse Cholesky (`#26`), 2-stage Successive Band Reduction (`#27`),
+certified 3-tier `LowRankPlusDiag::quad_form` + sample-partitioned
+row-major Gram (`#39`), fused micro-tile transposes (`#41`), cross-ISA
+`0`-ULP `Tree-16` deterministic reductions and fused `f32 -> f64`
+kernels (`#42`: `sum`, `asum`, `nrm2`, `sum_f32_to_f64`,
+`axpy_f32_to_f64`), and the bounded `<= 16 MiB` thread-local `Workspace`
+pool (**`352/352`** live oracle and benchmark `[api_coverage]` ratchet,
+`0` tracked gaps, `11` audited `unsafe` files). Focus next on the open
+mathematical and ergonomic backlog contracts below (starting with Track 1
+ergonomics and Track 3 factorizations). Application maintainers test
+their own integrations.
 
 ## After 0.1.0
 
@@ -110,49 +115,30 @@ At the Wave 6 quiet-machine Linux `x86_64` formal release snapshot
   `wave4` (Woodbury & `WeightedOrthogonalProjector`) `22/22` wins
   (`0.303×` geomean); `pipelines` `7/7` wins (`1.47×–2.45×` vs `faer`,
   `3.60×` 4T scaling, `+1.92 MiB` 4T `VmHWM` burst delta).
-- **Post-`v0.1.5` `HEAD = 81bf04a` (`Fixes #37`) verification:** All 5
-  publishable crates pass `fmt`, `clippy -D warnings`, `lint-no-simd`,
-  `doc-check`, `test`, `test-no-simd`, `test-serde`, `cargo +1.89 check`,
-  `policy` (`7/7`, `347/347` live oracle & benchmark coverage), `--oracles`
-  (`6/6` NIST StRD, `13/13` `faer`, `14/14` API coverage, `4/4` AMD),
-  and Miri strict-provenance (`linearspan-core` `97/97` + `zero_alloc_arena`,
-  `linearspan-blas` `138/138`, `miri-avx2` `138/138`, plus `miri-avx512`
-  probe `25/25` confirming nightly Miri accepts `+avx512f,+avx512dq,+avx512vl,+fma`).
-  (`aarch64` Miri last passed on `edf9e322` before the `81bf04a` NEON edit
-  and needs re-verification when the offline Linux sysroot cache is
-  present.)
+- **Post-`v0.1.5` Waves 1–3 (`81bf04a` through `3ec1e96`, MSRV `1.89.0`):**
+  - **Wave 1 (`#38` & `#39`):** Shipped zero-`callq fma` small triangular/Cholesky paths (`52b118d`, `d=20` `trsm`/`trmm`/`trmv` `1.43×–2.34×`), certified 3-tier `LowRankPlusDiag::quad_form` + compact-`K` `matvec` (`1a7d07b`, `quad_form` `27.9×–53.8×`, `ColMajor matvec` `4.35×`), sample-partitioned row-major Gram (`3a60447`, `10k×64` 4T `1.72×`, `10001×65` 4T `2.01×`, `1.05×` parity with `ColMajor`), smooth tall-skinny `ColPivQr` & `ThinSvd` blocking (`73896a4`, `1.09×–1.86×`), and portable Brent critical-path DAG scheduling + `DagSignal`/`DagBackoff` + `ThroughputTracker` steering (`0d650db`).
+  - **Wave 2 (`MSRV 1.89`, `#41`, `#42`):** Bumped workspace MSRV `1.88 -> 1.89` with `miri-avx512` recipe (`c7484a3`), split `blas1` and `simd/packing` into sibling modules (`bb48b28`), shipped fused AVX2/NEON micro-tile transposes (`d7b8e9a`, Sweep 5 `16/16` wins, `2.29×` geomean, `ld=65536/65537` `0.938×–0.993×`), and added `0`-ULP `Tree-16` deterministic reductions & fused `f32 -> f64` kernels (`b882239`: `sum`, `asum`, `nrm2`, `sum_f32_to_f64`, `axpy_f32_to_f64`; `[api_coverage]` ratcheted to **`352/352`, `0` gaps**).
+  - **Wave 3 (`#24` `x86_64` AVX-512 + BLAS-3 polish, `3ec1e96`):** Shipped runtime-dispatched `avx512f+dq+vl+fma` L1/L2/L3 backend (ZMM `16×8`/`16×6` BLIS, 2-phase shared-`pack_a` + dynamic `task_nc` parallel BLIS, roofline `use_avx512_blas3`, fused `<CHECK>` packing, `Tree-16` AVX-512 & AVX2 kernels). Verified on live Zen 4 (`AMD Ryzen 7 7800X3D`) with all 6 crates passing `fmt`, `clippy -D warnings`, `lint-no-simd`, `doc-check` (`+ --all-features`), **`cargo +1.89 check`**, `policy 7/7` (`11` audited `unsafe` files, max prod LOC `1548/1550`, `352/352` api-coverage), live AVX-512 & `no-simd` tests (`test-blas 171/171`, `dag_zero_alloc 1/1`, `test-doc 84/84`, `test-serde 127/127`), `--oracles` (`6/6`, `13/13`, `14/14`, `4/4`), Windows `--scipy` (**`92/92 + 25/25`**), and Miri strict-provenance (**`miri-blas 167/167` + `13/13` PASS**, **`miri-blas-avx2 167/167` + `13/13` PASS**, `miri-avx512` `4/12` full PASS + `8/12` stopping cleanly on 2 nightly Miri unimplemented LLVM shims `permvar.df.512` & `mask.cvtps2pd.512`, **`0` UB**). On 3-run paired medians vs `faer 0.23.2`, Wave 3B beats Wave 0 across `1T GEMM 128/256/512` (`1.103× / 0.940× [WIN] / 1.053×`), `4T GEMM 128/256/512/1024` (`0.953× [WIN] / 1.091× / 1.178× / 1.160×`), `4T Cholesky 128/512/1024` (`0.694× / 0.705× / 0.746×`), `4T LU 128/512/1024` (`0.388× / 0.417× / 0.359×`), `mat_add`/`mat_axpy` (`0.727×–0.927×`), and `Sweep 5 tile-transpose` (`0.349×–0.397×`).
 
-Remaining measured performance margins and post-`v0.1.5` targets:
+Remaining follow-up targets before `v0.1.6` / Track 1:
 
-1. **Issue `#38` (`v0.1.5` regressions):** 4T hybrid-CPU Cholesky DAG
-   spin-wait cliff (`384×384`, `500×500`) and `SymEig 400×400` 4T
-   variance; `ColPivQr 4000×48` (`NB=48` / `p=49` cliff); small `d=20`
-   dense/triangular loops (`Cholesky`, `trsm`, `trmm`); and `ThinSvd
-   1500×64` tall-skinny 1T/4T scaling.
-2. **Issue `#39` (`v0.1.5` perf traps):** `LowRankPlusDiag::quad_form`
-   linear-$N$ Wilkinson false fallback on Gaussian `16×2000` (and
-   `K << N` `matvec` `ColMajor` overhead) plus `gram_xtx_into` `RowMajor`
-   vs `ColMajor` 4T gap (`10k×64`).
-3. **GEMM microkernel margins & remainder cliffs (`2e254fc`):**
-   1T/4T large GEMM sits near parity (`1.004×–1.144×` within `1.5×` vs
-   `faer`/`numpy`; long-term target remains `>= 105%` throughput),
-   alongside non-tile boundaries (`N=31, 48, 63, 65`: `1.046×–1.063×`),
-   `N=64` mixed C/F triples (`1.052×–1.081×`), rectangular GEMM
-   (`100×500×100`: `1.109×`), DRAM 2D `mat_add_into` `N=1024`, and
-   `Packed Cholesky+TRSV N=128` (`1.54×–1.60×` vs dense `faer`).
+1. **Cross-host quiet-machine release snapshot:** Re-run full 8-stack formal snapshot on quiet Linux `x86_64` (including hybrid P/E-core re-measurement of `#38` DAG scheduling and offline `aarch64` Miri re-check).
+2. **Remaining BLAS-3 margins:** Continue closing `4T GEMM 256/512/1024` and `1T GEMM 512/1024` toward the long-term `>= 105%` throughput target vs `faer`/`numpy`, plus `Packed Cholesky+TRSV N=128` (`1.54×–1.60×` vs dense `faer`).
+3. **Roadmap P0 foundations:** Track 1 API ergonomics (`WorkspaceReq`, `Uplo`/`DiagKind`/`Trans`, unified solver traits) and Track 3 dense factorizations (`Bunch-Kaufman LDL^T`, Modified Cholesky, Cholesky rank-$r$ updates/downdates).
 
 ### Tracked architectural and pure-LA issues
 
 | Issue | Status | Scope |
 | --- | --- | --- |
-| [#24](https://github.com/EthanNOV56/LinearSpan/issues/24) | Open (`aarch64` NEON shipped in `v0.1.5`) | Remaining scope: runtime-dispatched `x86_64` AVX-512 microkernel backend (`avx512f+dq+vl+fma`) with ZMM register tiles preserving scalar parity and `0`-ULP `1T == NT` fixed-`KC` determinism (co-designed with `#42` under workspace MSRV `1.89`). |
-| [#25](https://github.com/EthanNOV56/LinearSpan/issues/25) | Closed (`v0.1.5`) | 4T+ Cholesky and LU look-ahead tile DAG scheduling shipped in `v0.1.5` (follow-up hybrid-CPU synchronization and Brent critical-path tuning tracked in `#38`). |
+| [#24](https://github.com/EthanNOV56/LinearSpan/issues/24) | Shipped (`3ec1e96`, MSRV `1.89`) | `aarch64` NEON (`v0.1.5`) and portable runtime-dispatched `x86_64` AVX-512 (`avx512f+dq+vl+fma`) L1/L2/L3 backends preserving scalar parity and `0`-ULP `1T == NT` fixed-`KC` determinism. |
+| [#25](https://github.com/EthanNOV56/LinearSpan/issues/25) | Closed (`v0.1.5`) | 4T+ Cholesky and LU look-ahead tile DAG scheduling shipped in `v0.1.5`. |
 | [#26](https://github.com/EthanNOV56/LinearSpan/issues/26) | Closed (`v0.1.5`) | Relaxed supernodal BLAS-3 sparse Cholesky factorization shipped in `v0.1.5` (clean `35/35` Eigen and `1/1` CHOLMOD sweeps at Wave 6). |
 | [#27](https://github.com/EthanNOV56/LinearSpan/issues/27) | Closed (`v0.1.5`) | 2-stage Successive Band Reduction (SBR) for `SymEig` and `ThinSvd` shipped in `v0.1.5`. |
-| [#38](https://github.com/EthanNOV56/LinearSpan/issues/38) | Open | `v0.1.5` performance regressions: hybrid-CPU Cholesky/LU/SymEig DAG sync & scheduling, `ColPivQr 4000×48`, small `d=20` loops, and `ThinSvd 1500×64`. |
-| [#39](https://github.com/EthanNOV56/LinearSpan/issues/39) | Open | `LowRankPlusDiag::quad_form` certified error-bound cascade + `K << N` `matvec` optimization, and `gram_xtx_into` `RowMajor` 4T throughput. |
-| [#41](https://github.com/EthanNOV56/LinearSpan/issues/41) | Open | Extend and optimize existing `transpose_tile_{col_to_row,row_to_col}[_widening]` kernels (fused AVX2/NEON `f32->f64` widen-transpose, small-tile low-overhead dispatch, pow2 `col_stride` resilience). |
-| [#42](https://github.com/EthanNOV56/LinearSpan/issues/42) | Open | Cross-ISA (`Scalar == NEON == AVX2 == AVX-512`) `0`-ULP fixed-tree deterministic reduction contract (`dot`, `sum`, `nrm2`, `asum`) and fused `f32->f64` reductions. |
+| [#38](https://github.com/EthanNOV56/LinearSpan/issues/38) | Shipped (`52b118d`, `73896a4`, `0d650db`) | Portable Brent critical-path DAG scheduling + `DagSignal`/`DagBackoff` + `ThroughputTracker` steering, smooth tall-skinny `ColPivQr`/`ThinSvd` blocking, and zero-`callq fma` small `d=20` triangular/Cholesky paths. |
+| [#39](https://github.com/EthanNOV56/LinearSpan/issues/39) | Shipped (`1a7d07b`, `3a60447`) | Certified 3-tier `LowRankPlusDiag::quad_form` cascade + compact-`K` `matvec` optimization (`27.9×–53.8×` / `4.35×`), and sample-partitioned AVX2 row-major Gram (`1.72×–2.01×`, `1.05×` parity with `ColMajor`). |
+| [#40](https://github.com/EthanNOV56/LinearSpan/issues/40) | Closed (`not planned`) | Domain-specialized ML elementwise activations (`exp`/`ln`/`sigmoid`/`softmax_rows`) rejected per [`ADR-001` §8](decisions/ADR-001-four-layer-pure-rust-architecture.md) and [Out of scope](#out-of-scope); pure-LA matrix functions (`expm`/`logm`) remain in Track 5. |
+| [#41](https://github.com/EthanNOV56/LinearSpan/issues/41) | Shipped (`d7b8e9a`, `3ec1e96`) | Optimized existing `transpose_tile_{col_to_row,row_to_col}[_widening]` kernels with fused AVX2/NEON/AVX-512 `f32 -> f64` widening, low-overhead small-tile paths, and pow2 `col_stride` resilience (`2.29×–2.87×` Sweep 5 geomean). |
+| [#42](https://github.com/EthanNOV56/LinearSpan/issues/42) | Shipped (`b882239`, `3ec1e96`) | Cross-ISA (`Scalar == NEON == AVX2 == AVX-512`) `0`-ULP fixed-tree `Tree-16` deterministic reductions (`dot`, `sum`, `nrm2`, `asum`) and fused `f32 -> f64` kernels (`dot_f32`, `sum_f32_to_f64`, `axpy_f32_to_f64`). |
 
 ## Linear algebra backlog
 
@@ -186,15 +172,20 @@ benchmarking, and every hot path must preserve `0`-allocation `*_into` /
 A backlog row groups closely related routines sharing one mathematical
 contract family; it is not a 1-to-1 count of Rust functions:
 
-- **Shipped through `v0.1.5` (`5c25ac7` / `81bf04a`):** Built on the
-  `v0.1.4` (`7eec374`) inventory (**181 distinct mathematical operations**
-  across **721 documented public items**), adding `gemmt_{lower,upper}`,
-  `LowRankWoodbury`, `WeightedOrthogonalProjector`, `aarch64` NEON
-  microkernels, look-ahead DAG Cholesky/LU (`#25`), supernodal sparse
-  Cholesky (`#26`), 2-stage SBR (`#27`), and the bounded TLS `Workspace`
-  pool, with **`347/347` live oracle and benchmark coverage** (`0`
-  tracked gaps in `[api_coverage]`). Partially implemented rows below
-  state their current boundary and list only remaining open scope.
+- **Shipped through post-`v0.1.5` Waves 1–3 (`3ec1e96`, MSRV `1.89.0`):**
+  Built on the `v0.1.4` (`7eec374`) inventory (**181 distinct mathematical
+  operations** across **721 documented public items**), adding
+  `gemmt_{lower,upper}`, `LowRankWoodbury`, `WeightedOrthogonalProjector`,
+  `aarch64` NEON & `x86_64` AVX-512 backends (`#24`), look-ahead DAG
+  Cholesky/LU (`#25`, `#38`), supernodal sparse Cholesky (`#26`), 2-stage
+  SBR (`#27`), certified 3-tier `LowRankPlusDiag` & sample-partitioned
+  row-major Gram (`#39`), fused micro-tile transposes (`#41`), `Tree-16`
+  deterministic reductions & fused `f32 -> f64` (`#42`: `sum`, `asum`,
+  `nrm2`, `sum_f32_to_f64`, `axpy_f32_to_f64`), and the bounded TLS
+  `Workspace` pool, with **`352/352` live oracle and benchmark coverage**
+  (`0` tracked gaps in `[api_coverage]`, `11` audited `unsafe` files).
+  Partially implemented rows below state their current boundary and list
+  only remaining open scope.
 - **Open roadmap:** **301 contract rows** across 10 tracks (`58 P0`,
   `139 P1`, `80 P2`, `24 P3`), unpacking into **~550+ discrete
   real-domain mathematical routines** (and **>1,000 operational Rust
@@ -285,8 +276,8 @@ are listed in [Out of scope](#out-of-scope).
 | General two-scalar vector combine (`axpby`) | P0 | `v0.1.4` has `axpy` ($\beta = 1$) and `xpby` ($\alpha = 1$). Add single-pass checked `axpby` ($y \leftarrow \alpha x + \beta y$) with `beta == 0.0` NaN-safe overwrite for Krylov hot loops. | Compare against scalar oracle across tails, `beta == 0.0` with `NaN` in `y`, and `0` allocations. | Reference BLAS 3.12 `*axpby`, BLIS `axpbyv` |
 | Induced matrix operator norms and row/column normalization | P0 | `v0.1.4` ships vector `l1_norm`/`inf_norm`/`L2NormAccumulator`/diff/weighted norms, `mat_max_abs`, `frobenius_norm` and `SymEig::condition_number`. Add induced `opnorm` ($1, 2, \infty$, nuclear) distinct from elementwise norms and `normalize_rows`/`normalize_cols`. | Recover rows/columns from norms and normalized outputs; verify extreme-scale safety (`1e±300`) without overflow/underflow. | NumPy `_TestNorm2D.test_matrix_2x2`, ndarray-linalg `n_columns`, Julia `LinearAlgebra.opnorm` |
 | Hager–Higham 1-norm factor condition estimators (`*gecon`, `*pocon`, `*gtcon`) | P0 | Add 1-norm/$\infty$-norm reciprocal condition number estimation from retained `Lu`, `Cholesky` and tridiagonal factors using Hager–Higham block 1-norm estimation without inverting the factor. | Verify `rcond` bounds on Hilbert and diagonal-scaled matrices and distinguish 1-norm `rcond` from SVD 2-norm conditioning. | LAPACK `*gecon`/`*pocon`/`*gtcon`, NumPy `TestCond.test_basic_nonsvd`, ndarray-linalg `rcond_hilbert` |
-| Triangular-output GEMM (`gemmt`) | P0 | `v0.1.5` ships `gemmt_{lower,upper}[_into]` (`blas3/gemmt.rs`) with `0`-ULP `1T == NT` and `#26` supernodal use. Complete unified `Uplo`/`Trans` API, optional bitwise mirroring, and AVX-512 microkernel support (`#24`). | Compare against full `gemm`, poison opposite triangle, verify `beta == 0.0` overwrite, `0`-ULP `1T == NT` and optional bitwise mirroring. | Reference BLAS 3.12 `*gemmtr`, BLIS/OpenBLAS/oneMKL `gemmt`, `faer` `triangular::matmul` |
-| Small-matrix unpackless direct microkernels ($4 \le N \le 32$) | P0 | `v0.1.5` ships AVX2 direct small-matrix and remainder-tile GEMM/SYRK microkernels (`x86_avx2_small.rs`). Close remaining small `d=20` triangular/Cholesky overhead (`#38`), `N=64` mixed C/F layouts, and add NEON/AVX-512 parity (`#24`). | Verify `0`-ULP scalar parity, `beta == 0.0` overwrite, and throughput gains over packed `gemm` on square and rectangular small shapes. | `nano-gemm` (`faer 0.24`), `Octavian.jl`, Blaze `StaticMatrix` |
+| Triangular-output GEMM (`gemmt`) | P0 | `v0.1.5` + `3ec1e96` ship `gemmt_{lower,upper}[_into]` (`blas3/gemmt.rs`) with AVX2, NEON, and AVX-512 microkernels (`#24`), `0`-ULP `1T == NT`, and `#26` supernodal use. Complete unified `Uplo`/`Trans` API and optional bitwise mirroring. | Compare against full `gemm`, poison opposite triangle, verify `beta == 0.0` overwrite, `0`-ULP `1T == NT` and optional bitwise mirroring. | Reference BLAS 3.12 `*gemmtr`, BLIS/OpenBLAS/oneMKL `gemmt`, `faer` `triangular::matmul` |
+| Small-matrix unpackless direct microkernels ($4 \le N \le 32$) | P0 | `v0.1.5` + Waves 1–3 ship AVX2 direct small-matrix GEMM/SYRK (`x86_avx2_small.rs`), zero-`callq fma` small triangular kernels (`52b118d`), and roofline AVX-512 crossover (`3ec1e96`). Close remaining small `d=20` Cholesky and `N=64` mixed C/F margins and add NEON direct microkernels. | Verify `0`-ULP scalar parity, `beta == 0.0` overwrite, and throughput gains over packed `gemm` on square and rectangular small shapes. | `nano-gemm` (`faer 0.24`), `Octavian.jl`, Blaze `StaticMatrix` |
 | Dense symmetric BLAS-3 (`syr2k`, `symm`) | P0 | `v0.1.4` ships `syr_into`, `syr2_into` and internal `syr2k_lower_into`. Expose public upper/lower `syr2k` (without $n\times n$ temporary) and left/right `symm` preserving `beta == 0.0` overwrite and bitwise symmetry. | Compare both triangle choices with general products; poison unread triangles with `NaN`. | SciPy `TestBLAS3Syr2k.test_syr2k`, Eigen 5.0 `syr2k`, BLIS salt tests |
 | Complete triangular BLAS-2/3 (upper and unit-diagonal `trmm`, `trmv`, `trsv`) | P0 | `v0.1.4` ships lower `trmm_lower_*`, `trmv_lower*` and 5 `trsv` variants. Complete upper, unit-diagonal, right-side and transposed `trmm`/`trmv`/`trsv` with `beta == 0.0` overwrite and unread-triangle isolation. | Poison opposite triangles and implicit unit diagonals; match general `gemm`/`gemv` and verify `0` allocations. | SciPy `TestTRMM.test_side`, `faer::BlockStructure`, BLAS `*trmm`/`*trmv`/`*trsv` |
 | Overflow-safe scaled triangular solves (`*latrs`, `*latrs3`) | P0 | Solve $\operatorname{op}(T)x = s b$ with dynamic scale factor $s \in (0, 1]$ preventing overflow on nearly singular triangles (public/internal kernel for `rcond`, inverse iteration, Sylvester and Riccati). | Construct ill-conditioned triangular systems whose unscaled solution overflows `f64::MAX` and verify exact residual in scaled units. | LAPACK `*latrs`, `*latrs3` |
@@ -660,7 +651,7 @@ and the [sparse reconstruction test](verification/upstream-regressions.md#sparse
 
 The two `v0.1.3` follow-ups formerly tracked here—wiring the `v0.1.3`/
 `v0.1.4` additions into `linearspan-bench --scipy` (expanded through
-`v0.1.5` Wave 6 to `91/91` NumPy/SciPy + `25/25` analytic/exact checks)
+Waves 1–3 `3ec1e96` to `92/92` NumPy/SciPy + `25/25` analytic/exact checks)
 and systematic `0`-ULP `1T == NT` determinism assertions (`UnpivotedQr`,
 `GenSymEig`, `solve_discrete_lyapunov_into`, `Mat::try_from_fn_with_par`)—landed
 in `962a8e4` and are documented in
