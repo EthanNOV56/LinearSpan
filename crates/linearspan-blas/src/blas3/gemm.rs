@@ -1834,4 +1834,97 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn gram_xtx_and_xtwx_row_major_tall_skinny_match_col_major_and_fail_closed() {
+        let widths: &[usize] = if cfg!(miri) {
+            &[5, 15, 16]
+        } else {
+            &[15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 96, 128]
+        };
+        let k = if cfg!(miri) { 131 } else { 1_543 };
+        let w: Vec<f64> = (0..k).map(|t| ((t * 7) % 19) as f64 / 9.0 - 1.0).collect();
+        let mut ws = Workspace::new();
+
+        for &p in widths {
+            let stride = p + 5;
+            let mut raw = vec![f64::NAN; k * stride];
+            for t in 0..k {
+                for j in 0..p {
+                    raw[t * stride + j] = ((t * 13 + j * 29) % 97) as f64 / 53.0 - 0.9;
+                }
+            }
+            let x_rm = MatRef::from_strided_slice(&raw, k, p, stride, 1).unwrap();
+            let x_cm = x_rm.to_owned_mat();
+
+            let mut ref_xtx = Mat::from_fn(p, p, |_, _| f64::NAN);
+            let mut ref_xtwx = Mat::from_fn(p, p, |_, _| f64::NAN);
+            super::syrk_scalar_into(
+                0.0,
+                ref_xtx.as_mut(),
+                1.0,
+                x_cm.as_ref().transpose(),
+                Par::Seq,
+                &mut ws,
+            )
+            .unwrap();
+            super::gram_xtwx_scalar_into(ref_xtwx.as_mut(), x_cm.as_ref(), &w, Par::Seq, &mut ws)
+                .unwrap();
+
+            let tol = (k as f64) * f64::EPSILON * 8.0;
+            for out_rm in [false, true] {
+                let mut g_rm = if out_rm {
+                    Mat::from_fn_row_major(p, p, |_, _| f64::NAN)
+                } else {
+                    Mat::from_fn(p, p, |_, _| f64::NAN)
+                };
+                let mut gw_rm = g_rm.clone();
+                gram_xtx_into(g_rm.as_mut(), x_rm, Par::Seq, &mut ws).unwrap();
+                gram_xtwx_into(gw_rm.as_mut(), x_rm, &w, Par::Seq, &mut ws).unwrap();
+                assert_bitwise_symmetric(g_rm.as_ref());
+                assert_bitwise_symmetric(gw_rm.as_ref());
+                assert_mat_close(g_rm.as_ref(), ref_xtx.as_ref(), tol);
+                assert_mat_close(gw_rm.as_ref(), ref_xtwx.as_ref(), tol);
+
+                #[cfg(all(feature = "rayon", not(miri)))]
+                for par in [Par::Auto, Par::Threads(2), Par::Threads(4)] {
+                    let mut g_par = if out_rm {
+                        Mat::from_fn_row_major(p, p, |_, _| f64::NAN)
+                    } else {
+                        Mat::from_fn(p, p, |_, _| f64::NAN)
+                    };
+                    let mut gw_par = g_par.clone();
+                    gram_xtx_into(g_par.as_mut(), x_rm, par, &mut ws).unwrap();
+                    gram_xtwx_into(gw_par.as_mut(), x_rm, &w, par, &mut ws).unwrap();
+                    assert_bitwise_symmetric(g_par.as_ref());
+                    assert_bitwise_symmetric(gw_par.as_ref());
+                    for i in 0..p {
+                        for j in 0..p {
+                            assert_eq!(g_par[(i, j)].to_bits(), g_rm[(i, j)].to_bits());
+                            assert_eq!(gw_par[(i, j)].to_bits(), gw_rm[(i, j)].to_bits());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fail-closed non-finite rejection on row-major tall input leaves `out` untouched.
+        let p = 17;
+        let mut bad = Mat::from_fn_row_major(k, p, |t, j| ((t + j) % 7) as f64 * 0.25);
+        let mut out = Mat::from_fn(p, p, |i, j| (i * p + j) as f64 + 1.0);
+        let saved = out.clone();
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            bad[(k - 1, p - 1)] = bad_val;
+            assert!(matches!(
+                gram_xtx_into(out.as_mut(), bad.as_ref(), Par::Threads(4), &mut ws),
+                Err(Error::NonFiniteInput { .. })
+            ));
+            assert_eq!(out, saved);
+            assert!(matches!(
+                gram_xtwx_into(out.as_mut(), bad.as_ref(), &w, Par::Threads(4), &mut ws),
+                Err(Error::NonFiniteInput { .. })
+            ));
+            assert_eq!(out, saved);
+        }
+    }
 }
