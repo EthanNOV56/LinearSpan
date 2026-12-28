@@ -69,12 +69,12 @@ fn transpose_split_neon_impl(
             let do0 = c * dst_stride + r;
             let do1 = (c + 1) * dst_stride + r;
             let (dr0, _) = dst_re[do0..do0 + 2].as_chunks_mut::<2>();
-            let (dr1, _) = dst_re[do1..do1 + 2].as_chunks_mut::<2>();
-            let (di0, _) = dst_im[do0..do0 + 2].as_chunks_mut::<2>();
-            let (di1, _) = dst_im[do1..do1 + 2].as_chunks_mut::<2>();
             storeu_f64x2(&mut dr0[0], vtrn1q_f64(vr0, vr1));
+            let (dr1, _) = dst_re[do1..do1 + 2].as_chunks_mut::<2>();
             storeu_f64x2(&mut dr1[0], vtrn2q_f64(vr0, vr1));
+            let (di0, _) = dst_im[do0..do0 + 2].as_chunks_mut::<2>();
             storeu_f64x2(&mut di0[0], vtrn1q_f64(vi0, vi1));
+            let (di1, _) = dst_im[do1..do1 + 2].as_chunks_mut::<2>();
             storeu_f64x2(&mut di1[0], vtrn2q_f64(vi0, vi1));
             c += 2;
         }
