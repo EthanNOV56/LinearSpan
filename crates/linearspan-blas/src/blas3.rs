@@ -30,8 +30,9 @@ pub use gemm::{
     syrk_plus_diag_into, trace,
 };
 pub(crate) use gemm::{
-    gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into, syr2k_lower_scalar_into,
-    syrk_lower_scalar_into, syrk_scalar_into,
+    gemm_scalar_into, gemm_scalar_into_with_frame, gram_xtwx_scalar_into,
+    gram_xtx_prevalidated_scratch, syr2k_lower_scalar_into, syrk_lower_scalar_into,
+    syrk_scalar_into,
 };
 pub use trmm::{
     trmm_lower_left_in_place, trmm_lower_left_into, trmm_lower_lower_in_place,
@@ -63,7 +64,7 @@ impl PackingScratch for WorkspaceFrame<'_> {
 }
 
 #[inline]
-fn validate_active(name: &str, a: MatRef<'_, f64>) -> Result<()> {
+pub(crate) fn validate_active(name: &str, a: MatRef<'_, f64>) -> Result<()> {
     if crate::simd::scan_fast_path::<false>(a, false) {
         return Ok(());
     }
@@ -267,7 +268,7 @@ fn checked_gemm<'c, S: PackingScratch + Send>(
 // representable result. The first pass detects errors without mutating C.
 // Each dot reads only its own old C entry, so a second pass needs no copy.
 #[cold]
-fn exact_gemm(
+pub(crate) fn exact_gemm(
     beta: f64,
     mut c: MatMut<'_, f64>,
     alpha: f64,
@@ -350,6 +351,71 @@ fn try_gemm_overwrite(
     } else {
         tiny_square::<3>(out, left, right)
     }
+}
+
+#[inline(always)]
+pub(crate) fn try_tiny_square_prechecked(
+    beta: f64,
+    c: &mut MatMut<'_, f64>,
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> bool {
+    let n = a.nrows();
+    if alpha != 1.
+        || beta != 0.
+        || !(1..=3).contains(&n)
+        || a.ncols() != n
+        || b.shape() != (n, n)
+        || c.shape() != (n, n)
+    {
+        return false;
+    }
+    if n == 1 {
+        c[(0, 0)] = a[(0, 0)] * b[(0, 0)] + 0.;
+        return true;
+    }
+    let (out, left, right) = if c.row_stride() == 1 {
+        (
+            c.try_as_col_major_slice_mut(),
+            a.try_as_col_major_slice(),
+            b.try_as_col_major_slice(),
+        )
+    } else {
+        (
+            c.try_as_row_major_slice_mut(),
+            b.try_as_row_major_slice(),
+            a.try_as_row_major_slice(),
+        )
+    };
+    let (Some(out), Some(left), Some(right)) = (out, left, right) else {
+        return false;
+    };
+    if n == 2 {
+        tiny_square_unchecked::<2>(out, left, right);
+    } else {
+        tiny_square_unchecked::<3>(out, left, right);
+    }
+    true
+}
+
+#[inline(always)]
+fn tiny_square_unchecked<const N: usize>(out: &mut [f64], a: &[f64], b: &[f64]) {
+    let (a, b, c) = (
+        &a.as_chunks::<N>().0[..N],
+        &b.as_chunks::<N>().0[..N],
+        &mut out.as_chunks_mut::<N>().0[..N],
+    );
+    crate::blas1::with_fma(
+        #[inline(always)]
+        || {
+            for j in 0..N {
+                for i in 0..N {
+                    c[j][i] = (0..N).fold(0., |s, p| a[p][i].mul_add(b[j][p], s));
+                }
+            }
+        },
+    );
 }
 
 #[inline(always)]

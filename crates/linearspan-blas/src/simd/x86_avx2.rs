@@ -48,11 +48,26 @@ use super::packing_par::{
     max_par_slab_len, resolve_blis_par_slabs, resolve_lower_slabs, run_blis_par_slabs,
 };
 
-/// Runtime check for `x86_64` AVX2 + FMA support (cached atomically by `std::arch`).
+static AVX2_FMA_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn detect_avx2_fma() -> bool {
+    let ok =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    AVX2_FMA_CACHE.store(1 + u8::from(!ok), std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
+/// Runtime check for `x86_64` AVX2 + FMA support cached in a single relaxed byte.
 #[inline]
 #[must_use]
 pub(crate) fn has_avx2_fma() -> bool {
-    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    match AVX2_FMA_CACHE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => detect_avx2_fma(),
+    }
 }
 
 /// `12`-YMM register accumulator tile representing an `8 x 6` column-major block of `f64`s.

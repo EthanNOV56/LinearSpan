@@ -36,12 +36,18 @@ fn run_fma<R>(kernel: impl FnOnce() -> R) -> R {
     kernel()
 }
 
+#[cold]
+#[inline(never)]
+fn run_scalar<R>(kernel: impl FnOnce() -> R) -> R {
+    kernel()
+}
+
 /// Execute `kernel` inside a NEON-enabled target-feature body so `f64::mul_add` lowers
 /// directly to hardware `fmadd` without libm call overhead.
 #[inline]
 pub(crate) fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
     if !has_neon() {
-        return kernel();
+        return run_scalar(kernel);
     }
     // SAFETY: `has_neon()` verified NEON support; `kernel` is a safe `FnOnce` moved by value
     // introducing no pointer, alignment, bounds, or aliasing preconditions.

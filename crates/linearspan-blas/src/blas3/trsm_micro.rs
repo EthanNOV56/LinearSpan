@@ -545,6 +545,28 @@ fn sweep_rhs_strips<S: StripSolver>(b: &mut MatMut<'_, f64>, solver: &S) {
     }
 }
 
+#[inline(never)]
+fn run_strip_solver<S: StripSolver>(b: &mut MatMut<'_, f64>, solver: &S) {
+    with_fma(
+        #[inline(always)]
+        || sweep_rhs_strips(b, solver),
+    );
+}
+
+#[inline(never)]
+fn sweep_right_col_strips_fma<const R: usize>(
+    l: MatRef<'_, f64>,
+    b: &mut MatMut<'_, f64>,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+) -> bool {
+    with_fma(
+        #[inline(always)]
+        || sweep_right_col_strips::<R>(l, b, row_start, row_end, col_start),
+    )
+}
+
 /// Solve a diagonal lower-triangular block $L X = B$ (`m = l.nrows() <= TRSM_NB`) in place,
 /// reading strictly `i > p` (and `i == p` only when `!unit_diag`).
 pub(super) fn trsm_lower_diag_in_place(
@@ -578,10 +600,7 @@ pub(super) fn trsm_lower_diag_in_place(
             l_data,
             ldl,
         };
-        with_fma(
-            #[inline(always)]
-            || sweep_rhs_strips(&mut b, &solver),
-        );
+        run_strip_solver(&mut b, &solver);
         return Ok(());
     }
 
@@ -602,10 +621,7 @@ pub(super) fn trsm_lower_diag_in_place(
         l_data: &l_sub,
         ldl: TRSM_NB,
     };
-    with_fma(
-        #[inline(always)]
-        || sweep_rhs_strips(&mut b, &solver),
-    );
+    run_strip_solver(&mut b, &solver);
     Ok(())
 }
 
@@ -802,19 +818,13 @@ pub(super) fn trsm_upper_diag_in_place(u: MatRef<'_, f64>, mut b: MatMut<'_, f64
 
     if let Some((u_data, ldu)) = u.try_strided_col_major() {
         let solver = BackwardColDirect { m, u_data, ldu };
-        with_fma(
-            #[inline(always)]
-            || sweep_rhs_strips(&mut b, &solver),
-        );
+        run_strip_solver(&mut b, &solver);
         return Ok(());
     }
 
     if let Some((u_data, ldu)) = u.try_strided_row_major() {
         let solver = BackwardRowDirect { m, u_data, ldu };
-        with_fma(
-            #[inline(always)]
-            || sweep_rhs_strips(&mut b, &solver),
-        );
+        run_strip_solver(&mut b, &solver);
         return Ok(());
     }
 
@@ -831,10 +841,7 @@ pub(super) fn trsm_upper_diag_in_place(u: MatRef<'_, f64>, mut b: MatMut<'_, f64
         u_data: &u_sup,
         ldu: TRSM_NB,
     };
-    with_fma(
-        #[inline(always)]
-        || sweep_rhs_strips(&mut b, &solver),
-    );
+    run_strip_solver(&mut b, &solver);
     Ok(())
 }
 
@@ -1114,46 +1121,41 @@ pub(super) fn solve_right_lower_t_panel(l: MatRef<'_, f64>, mut b: MatMut<'_, f6
     #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
     let (mut rows, mut cols) = (0_usize, 0_usize);
 
-    // Vectorize remaining column-major strips in a single `with_fma`: `8`-row strips across
-    // `cols..k`, then `4`-row remainder strips (`m % 8 >= 4`, e.g., `m = 4..7`, rows `16..20` of
-    // `m = 20`) across `0..k`, and any final `1..=3` rows directly in-place.
+    // Vectorize remaining column-major strips via outlined FMA sweep boundaries: `8`-row strips
+    // across `cols..k`, `4`-row remainder strips (`m % 8 >= 4`) across `0..k`, and any final
+    // `1..=3` rows directly in-place.
     if b.is_col_major() && (rows < m || cols < k) {
         let vec_rows = if cols > 0 { rows } else { (m / 8) * 8 };
         let r8_end = (vec_rows / 8) * 8;
         let r4_end = r8_end + ((vec_rows - r8_end) / 4) * 4;
         let mut ok = true;
-        with_fma(
-            #[inline(always)]
-            || {
-                if cols < k {
-                    if r8_end > 0 && !sweep_right_col_strips::<8>(l, &mut b, 0, r8_end, cols) {
-                        ok = false;
-                        return;
-                    }
-                    if r4_end > r8_end
-                        && !sweep_right_col_strips::<4>(l, &mut b, r8_end, r4_end, cols)
-                    {
-                        ok = false;
-                        return;
-                    }
-                    if r4_end > 0 {
-                        rows = r4_end;
-                        cols = k;
-                    }
-                }
-                if ok && cols == k && rows + 4 <= m {
-                    let row_end4 = rows + ((m - rows) / 4) * 4;
-                    if sweep_right_col_strips::<4>(l, &mut b, rows, row_end4, 0) {
-                        rows = row_end4;
-                    }
-                } else if ok && cols == 0 && rows == 0 && m >= 4 {
-                    let row_end4 = (m / 4) * 4;
-                    if sweep_right_col_strips::<4>(l, &mut b, 0, row_end4, 0) {
-                        rows = row_end4;
-                        cols = k;
-                    }
-                }
-                if rows < m || cols < k {
+        if cols < k {
+            if (r8_end > 0 && !sweep_right_col_strips_fma::<8>(l, &mut b, 0, r8_end, cols))
+                || (r4_end > r8_end
+                    && !sweep_right_col_strips_fma::<4>(l, &mut b, r8_end, r4_end, cols))
+            {
+                ok = false;
+            } else if r4_end > 0 {
+                rows = r4_end;
+                cols = k;
+            }
+        }
+        if ok && cols == k && rows + 4 <= m {
+            let row_end4 = rows + ((m - rows) / 4) * 4;
+            if sweep_right_col_strips_fma::<4>(l, &mut b, rows, row_end4, 0) {
+                rows = row_end4;
+            }
+        } else if ok && cols == 0 && rows == 0 && m >= 4 {
+            let row_end4 = (m / 4) * 4;
+            if sweep_right_col_strips_fma::<4>(l, &mut b, 0, row_end4, 0) {
+                rows = row_end4;
+                cols = k;
+            }
+        }
+        if ok && (rows < m || cols < k) {
+            with_fma(
+                #[inline(always)]
+                || {
                     for j in 0..k {
                         let first = if j < cols { rows } else { 0 };
                         if first >= m {
@@ -1168,11 +1170,11 @@ pub(super) fn solve_right_lower_t_panel(l: MatRef<'_, f64>, mut b: MatMut<'_, f6
                             b[(i, j)] = x / diag;
                         }
                     }
-                    rows = m;
-                    cols = k;
-                }
-            },
-        );
+                },
+            );
+            rows = m;
+            cols = k;
+        }
     } else if rows == 0 && cols == 0 && b.is_row_major() {
         // Row-major `b` (`m × k`, `k <= 64`): when `l` is already strided row-major, read its
         // rows directly with ZERO `neg_l` stack buffer; otherwise use tiered `16 / 32 / 64` pack.

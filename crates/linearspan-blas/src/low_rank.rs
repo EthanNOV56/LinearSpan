@@ -1003,57 +1003,66 @@ impl<'a> LowRankPlusDiag<'a> {
         }
     }
 
-    fn fast_quad_form(&self, v: &[f64]) -> Option<f64> {
-        let n = self.dim();
-        let t_len = self.b.nrows();
-        let active_lr = self.alpha != 0.0 && t_len > 0;
-
-        let (signed, abs_total, sum_rt, sum_r2, hb) = with_fma(
+    #[inline(never)]
+    fn fast_quad_lr_row_fma(
+        data: &[f64],
+        ld: usize,
+        t_len: usize,
+        v: &[f64],
+    ) -> (f64, f64, f64, usize) {
+        let n = v.len();
+        with_fma(
             #[inline(always)]
             || {
-                let (sum_t2, sum_rt, sum_r2, hb) = if !active_lr {
-                    (0.0, 0.0, 0.0, 0_usize)
-                } else if let Some((data, ld)) = self.b.try_strided_row_major() {
-                    let mut outer = OuterQuadAccum::new();
-                    let k4 = t_len / 4 * 4;
-                    for k0 in (0..k4).step_by(4) {
-                        let r0 = &data[k0 * ld..k0 * ld + n];
-                        let r1 = &data[(k0 + 1) * ld..(k0 + 1) * ld + n];
-                        let r2 = &data[(k0 + 2) * ld..(k0 + 2) * ld + n];
-                        let r3 = &data[(k0 + 3) * ld..(k0 + 3) * ld + n];
-                        let mut t_tree = VecBinaryTree::<4>::new();
-                        let mut r_tree = VecBinaryTree::<4>::new();
-                        for j0 in (0..n).step_by(ROW_BLK) {
-                            let end = (j0 + ROW_BLK).min(n);
-                            let vb = &v[j0..end];
-                            let (t0, m0) = row_blk_16lane(&r0[j0..end], vb);
-                            let (t1, m1) = row_blk_16lane(&r1[j0..end], vb);
-                            let (t2, m2) = row_blk_16lane(&r2[j0..end], vb);
-                            let (t3, m3) = row_blk_16lane(&r3[j0..end], vb);
-                            t_tree.push([t0, t1, t2, t3]);
-                            r_tree.push([m0, m1, m2, m3]);
-                        }
-                        let ts = t_tree.finish();
-                        let rs = r_tree.finish();
-                        for (t, r) in ts.into_iter().zip(rs) {
-                            outer.push(t, r);
-                        }
+                let mut outer = OuterQuadAccum::new();
+                let k4 = t_len / 4 * 4;
+                for k0 in (0..k4).step_by(4) {
+                    let r0 = &data[k0 * ld..k0 * ld + n];
+                    let r1 = &data[(k0 + 1) * ld..(k0 + 1) * ld + n];
+                    let r2 = &data[(k0 + 2) * ld..(k0 + 2) * ld + n];
+                    let r3 = &data[(k0 + 3) * ld..(k0 + 3) * ld + n];
+                    let mut t_tree = VecBinaryTree::<4>::new();
+                    let mut r_tree = VecBinaryTree::<4>::new();
+                    for j0 in (0..n).step_by(ROW_BLK) {
+                        let end = (j0 + ROW_BLK).min(n);
+                        let vb = &v[j0..end];
+                        let (t0, m0) = row_blk_16lane(&r0[j0..end], vb);
+                        let (t1, m1) = row_blk_16lane(&r1[j0..end], vb);
+                        let (t2, m2) = row_blk_16lane(&r2[j0..end], vb);
+                        let (t3, m3) = row_blk_16lane(&r3[j0..end], vb);
+                        t_tree.push([t0, t1, t2, t3]);
+                        r_tree.push([m0, m1, m2, m3]);
                     }
-                    for k in k4..t_len {
-                        let row = &data[k * ld..k * ld + n];
-                        let mut t_tree = BinaryTree::new();
-                        let mut r_tree = BinaryTree::new();
-                        for j0 in (0..n).step_by(ROW_BLK) {
-                            let end = (j0 + ROW_BLK).min(n);
-                            let (tk, mk) = row_blk_16lane(&row[j0..end], &v[j0..end]);
-                            t_tree.push(tk);
-                            r_tree.push(mk);
-                        }
-                        outer.push(t_tree.finish(), r_tree.finish());
+                    let (ts, rs) = (t_tree.finish(), r_tree.finish());
+                    for (t, r) in ts.into_iter().zip(rs) {
+                        outer.push(t, r);
                     }
-                    let (t2, rt, r2) = outer.finish();
-                    (t2, rt, r2, h_b_row(n))
-                } else if let Some((data, ld)) = self.b.try_strided_col_major() {
+                }
+                for k in k4..t_len {
+                    let row = &data[k * ld..k * ld + n];
+                    let mut t_tree = BinaryTree::new();
+                    let mut r_tree = BinaryTree::new();
+                    for j0 in (0..n).step_by(ROW_BLK) {
+                        let end = (j0 + ROW_BLK).min(n);
+                        let (tk, mk) = row_blk_16lane(&row[j0..end], &v[j0..end]);
+                        t_tree.push(tk);
+                        r_tree.push(mk);
+                    }
+                    outer.push(t_tree.finish(), r_tree.finish());
+                }
+                let (t2, rt, r2) = outer.finish();
+                (t2, rt, r2, h_b_row(n))
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn fast_quad_lr_col_or_strided_fma(b: MatRef<'_, f64>, v: &[f64]) -> (f64, f64, f64, usize) {
+        let (t_len, n) = (b.nrows(), v.len());
+        with_fma(
+            #[inline(always)]
+            || {
+                if let Some((data, ld)) = b.try_strided_col_major() {
                     let mut outer = OuterQuadAccum::new();
                     let mut k0 = 0_usize;
                     while k0 + 16 <= t_len {
@@ -1076,7 +1085,7 @@ impl<'a> LowRankPlusDiag<'a> {
                     }
                     let (t2, rt, r2) = outer.finish();
                     (t2, rt, r2, h_b_col(n))
-                } else if self.b.row_stride() <= self.b.col_stride() {
+                } else if b.row_stride() <= b.col_stride() {
                     let mut outer = OuterQuadAccum::new();
                     for k0 in (0..t_len).step_by(COL_ROW_STRIP) {
                         let len = (t_len - k0).min(COL_ROW_STRIP);
@@ -1086,10 +1095,9 @@ impl<'a> LowRankPlusDiag<'a> {
                             let j_end = (j0 + COL_J_BLK).min(n);
                             let (mut tb, mut rb) = ([0.0; COL_ROW_STRIP], [0.0; COL_ROW_STRIP]);
                             for (off, &vj) in v[j0..j_end].iter().enumerate() {
-                                let j = j0 + off;
-                                let vj_abs = vj.abs();
+                                let (j, vj_abs) = (j0 + off, vj.abs());
                                 for r in 0..len {
-                                    let bkj = self.b[(k0 + r, j)];
+                                    let bkj = b[(k0 + r, j)];
                                     tb[r] = vj.mul_add(bkj, tb[r]);
                                     rb[r] = vj_abs.mul_add(bkj.abs(), rb[r]);
                                 }
@@ -1114,8 +1122,7 @@ impl<'a> LowRankPlusDiag<'a> {
                             let (mut s, mut m) = ([0.0_f64; 16], [0.0_f64; 16]);
                             for off in 0..len {
                                 let lane = off & 15;
-                                let bkj = self.b[(k, j0 + off)];
-                                let vj = v[j0 + off];
+                                let (bkj, vj) = (b[(k, j0 + off)], v[j0 + off]);
                                 s[lane] = bkj.mul_add(vj, s[lane]);
                                 m[lane] = bkj.abs().mul_add(vj.abs(), m[lane]);
                             }
@@ -1126,28 +1133,39 @@ impl<'a> LowRankPlusDiag<'a> {
                     }
                     let (t2, rt, r2) = outer.finish();
                     (t2, rt, r2, h_b_row(n))
-                };
-
-                let lr_signed = self.alpha * sum_t2;
-                let lr_abs = lr_signed.abs();
-                let (diag_signed, diag_abs) = match self.diag {
-                    DiagKind::Scalar(0.0) => (0.0, 0.0),
-                    DiagKind::Scalar(d) => {
-                        let sq = sum_squares_tree16(v);
-                        let val = d * sq;
-                        (val, val.abs())
-                    }
-                    DiagKind::Vector(d) => weighted_squares_tree16(d, v),
-                };
-                (
-                    lr_signed + diag_signed,
-                    lr_abs + diag_abs,
-                    sum_rt,
-                    sum_r2,
-                    hb,
-                )
+                }
             },
-        );
+        )
+    }
+
+    fn fast_quad_form(&self, v: &[f64]) -> Option<f64> {
+        let n = self.dim();
+        let t_len = self.b.nrows();
+        let active_lr = self.alpha != 0.0 && t_len > 0;
+        let (sum_t2, sum_rt, sum_r2, hb) = if !active_lr {
+            (0.0, 0.0, 0.0, 0_usize)
+        } else if let Some((data, ld)) = self.b.try_strided_row_major() {
+            Self::fast_quad_lr_row_fma(data, ld, t_len, v)
+        } else {
+            Self::fast_quad_lr_col_or_strided_fma(self.b, v)
+        };
+        let lr_signed = self.alpha * sum_t2;
+        let lr_abs = lr_signed.abs();
+        let (diag_signed, diag_abs) = match self.diag {
+            DiagKind::Scalar(0.0) => (0.0, 0.0),
+            DiagKind::Scalar(d) => with_fma(
+                #[inline(always)]
+                || {
+                    let val = d * sum_squares_tree16(v);
+                    (val, val.abs())
+                },
+            ),
+            DiagKind::Vector(d) => with_fma(
+                #[inline(always)]
+                || weighted_squares_tree16(d, v),
+            ),
+        };
+        let (signed, abs_total) = (lr_signed + diag_signed, lr_abs + diag_abs);
 
         if !signed.is_finite() || !abs_total.is_finite() {
             return None;

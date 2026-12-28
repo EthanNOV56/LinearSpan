@@ -9,11 +9,79 @@ use linearspan_core::{
 // 2^(3*280+64) = 2^904. Normal-range products need no exponent splitting.
 pub(crate) const FIRST: u64 = (1023 - 280) << 52;
 pub(crate) const END: u64 = (1023 + 280) << 52;
+pub(crate) const GRADUAL_EXP_LIMIT: u32 = 1023 + 280;
 
 #[inline]
 pub(crate) fn ordinary(v: f64) -> bool {
     let bits = v.to_bits() & (u64::MAX >> 1);
     (bits == 0) | (bits.wrapping_sub(FIRST) < END - FIRST)
+}
+
+/// Upper-only magnitude bound (`|v| < 2^280`, `biased_exp < 1303`) certifying that
+/// finite operands (including `0.0`, subnormals, and `1e-200`) cannot overflow in
+/// triple-product GEMV (`|beta * y_i + alpha * sum A_{ij} x_j| < 2^905 << f64::MAX`)
+/// while permitting IEEE-754 gradual underflow in a single SIMD pass.
+#[inline]
+pub(crate) const fn bounded_gradual(v: f64) -> bool {
+    (v.to_bits() & (u64::MAX >> 1)) < END
+}
+
+#[inline]
+pub(crate) fn slice_bounded_gradual(data: &[f64]) -> bool {
+    crate::simd::try_slice_exp_lt_avx2(data, GRADUAL_EXP_LIMIT)
+        .unwrap_or_else(|| data.iter().fold(true, |ok, &x| ok & bounded_gradual(x)))
+}
+
+pub(crate) fn bounded_gradual_slice(name: &str, data: &[f64]) -> Result<bool> {
+    let bounded = slice_bounded_gradual(data);
+    if !bounded {
+        validate_finite_slice_named(name, data)?;
+    }
+    Ok(bounded)
+}
+
+/// Fast SIMD-backed upper-only scan for contiguous or unit-strided matrices.
+pub(crate) fn matrix_bounded_gradual_fast(a: MatRef<'_, f64>) -> bool {
+    if a.is_empty() {
+        return true;
+    }
+    if let Some(flat) = a
+        .try_as_col_major_slice()
+        .or_else(|| a.try_as_row_major_slice())
+    {
+        return slice_bounded_gradual(flat);
+    }
+    if let Some((data, stride)) = a.try_strided_col_major() {
+        return (0..a.ncols())
+            .all(|j| slice_bounded_gradual(&data[j * stride..j * stride + a.nrows()]));
+    }
+    if let Some((data, stride)) = a.try_strided_row_major() {
+        return (0..a.nrows())
+            .all(|i| slice_bounded_gradual(&data[i * stride..i * stride + a.ncols()]));
+    }
+    false
+}
+
+/// Scan all live entries of `a` for `|v| < 2^280`, validating finiteness in canonical
+/// column-major order before any write when an out-of-range or non-finite entry exists.
+pub(crate) fn bounded_gradual_matrix(name: &str, a: MatRef<'_, f64>) -> Result<bool> {
+    if matrix_bounded_gradual_fast(a) {
+        return Ok(true);
+    }
+    let mut bounded = true;
+    for j in 0..a.ncols() {
+        for i in 0..a.nrows() {
+            let x = a[(i, j)];
+            if !x.is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: name.to_owned(),
+                    index: j * a.nrows() + i,
+                });
+            }
+            bounded &= bounded_gradual(x);
+        }
+    }
+    Ok(bounded)
 }
 
 pub(crate) fn ordinary_slice(name: &str, data: &[f64]) -> Result<bool> {
@@ -234,6 +302,39 @@ mod tests {
                 quad_form(&[v], a.as_ref()),
                 Err(Error::NumericalInstability { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn gradual_range_scan_accepts_subnormals_and_rejects_large_or_non_finite() {
+        for (bits, expected) in [
+            (0, Ok(true)),
+            (1, Ok(true)),
+            (FIRST - 1, Ok(true)),
+            (FIRST, Ok(true)),
+            (END - 1, Ok(true)),
+            (END, Ok(false)),
+            (f64::MAX.to_bits(), Ok(false)),
+            (f64::INFINITY.to_bits(), Err(())),
+            (f64::NAN.to_bits(), Err(())),
+        ] {
+            for sign in [0, 1 << 63] {
+                let v = f64::from_bits(bits | sign);
+                let mut slice = [1.0; 24];
+                slice[19] = v;
+                assert_eq!(bounded_gradual_slice("v", &slice).map_err(|_| ()), expected);
+                let mut m = Mat::from_fn(4, 5, |_, _| 1e-200);
+                m[(2, 3)] = v;
+                for view in [m.as_ref(), m.to_row_major().as_ref()] {
+                    assert_eq!(
+                        bounded_gradual_matrix("m", view),
+                        expected.map_err(|()| Error::NonFiniteInput {
+                            name: "m".into(),
+                            index: 3 * 4 + 2,
+                        })
+                    );
+                }
+            }
         }
     }
 }

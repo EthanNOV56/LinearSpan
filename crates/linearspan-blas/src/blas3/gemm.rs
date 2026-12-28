@@ -1211,6 +1211,40 @@ fn gram_xtx_into_scratch<'exec>(
     par.run(|par| syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws))
 }
 
+pub(crate) fn gram_xtx_prevalidated_scratch<'exec>(
+    mut out: MatMut<'_, f64>,
+    x: MatRef<'_, f64>,
+    is_ordinary: bool,
+    par: Execution<'exec>,
+    ws: &mut dyn crate::blas3::PackingScratch,
+) -> Result<()> {
+    let p = validate_square_mat(out.as_ref())?;
+    if x.ncols() != p {
+        return Err(Error::DimensionMismatch {
+            context: "gram_xtx x.ncols vs out.nrows".to_owned(),
+            expected: p,
+            actual: x.ncols(),
+        });
+    }
+    if !is_ordinary {
+        return crate::products::exact_gram(out, x, None);
+    }
+    if x.nrows() >= 256 && crate::simd::try_overwrite(0., &mut out, 1., x.transpose(), None) {
+        return Ok(());
+    }
+    let k = x.nrows();
+    if k > 16
+        && p > 16
+        && k <= KC
+        && p <= NC
+        && let Some((src, ld)) = x.try_strided_col_major()
+        && let Some(dst) = out.try_as_col_major_slice_mut()
+    {
+        return par.run(|_| compact_gram(src, ld, k, p, dst, ws));
+    }
+    par.run(|par| syrk_dispatch(0.0, out, 1.0, x.transpose(), par, ws))
+}
+
 /// Compute the symmetric Gram matrix $\text{out} \leftarrow X^\top X$ in place with exact
 /// bitwise symmetry and strictly `0` heap allocations after [`Workspace`] warm-up.
 ///

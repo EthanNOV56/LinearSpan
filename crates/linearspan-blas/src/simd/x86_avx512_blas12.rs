@@ -11,17 +11,16 @@
     reason = "AVX-512 Level-1/2 SIMD kernels verified via scalar oracles and Miri"
 )]
 
-use core::any::TypeId;
 use std::arch::x86_64::{
     __m256, __m256d, __m256i, __m512d, __m512i, _mm_add_sd, _mm_cvtsd_f64, _mm256_add_pd,
     _mm256_castpd256_pd128, _mm256_castsi256_ps, _mm256_extractf128_pd, _mm256_fmadd_pd,
     _mm256_hadd_pd, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_or_si256,
     _mm256_permute2x128_si256, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd,
-    _mm256_storeu_pd, _mm256_storeu_si256, _mm256_testz_si256, _mm256_unpackhi_epi32,
-    _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm512_add_epi32,
-    _mm512_add_epi64, _mm512_add_pd, _mm512_and_pd, _mm512_and_si512, _mm512_castpd_si512,
-    _mm512_castpd256_pd512, _mm512_castpd512_pd256, _mm512_castps_si512, _mm512_castsi512_pd,
-    _mm512_castsi512_si256, _mm512_cmpeq_epi32_mask, _mm512_cmpeq_epi64_mask,
+    _mm256_setzero_si256, _mm256_storeu_pd, _mm256_storeu_si256, _mm256_testz_si256,
+    _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+    _mm512_add_epi32, _mm512_add_epi64, _mm512_add_pd, _mm512_and_pd, _mm512_and_si512,
+    _mm512_castpd_si512, _mm512_castpd256_pd512, _mm512_castpd512_pd256, _mm512_castps_si512,
+    _mm512_castsi512_pd, _mm512_castsi512_si256, _mm512_cmpeq_epi32_mask, _mm512_cmpeq_epi64_mask,
     _mm512_cmpgt_epi64_mask, _mm512_cvtps_pd, _mm512_extractf64x4_pd, _mm512_extracti64x4_epi64,
     _mm512_fmadd_pd, _mm512_insertf64x4, _mm512_loadu_pd, _mm512_loadu_ps, _mm512_mask_blend_epi64,
     _mm512_max_epu32, _mm512_min_epu32, _mm512_mul_pd, _mm512_or_si512, _mm512_set_epi64,
@@ -31,6 +30,7 @@ use std::arch::x86_64::{
 
 use linearspan_core::{Error, Float, MatMut, MatRef, Result};
 
+use super::x86_avx2_vec::{cast_rows_mut, cast_shared_slice, dispatch_strip_avx2};
 use crate::products::{END, FIRST, ordinary};
 
 const INF_MAG_BITS_I64: i64 = 0x7ff0_0000_0000_0000;
@@ -47,15 +47,7 @@ pub(super) const ZMM_BLAS2_ELEMS_MIN: usize = 512;
 /// Portable analytical 512-bit Level-2 minimum unit-stride vector length (`>= 32` `f64` = 4 ZMMs).
 pub(super) const ZMM_BLAS2_UNIT_MIN: usize = 32;
 
-/// Runtime CPUID gate for `avx512f + avx512dq + avx512vl + fma` (strictly excluding `avx512bw`).
-#[inline]
-#[must_use]
-pub(super) fn has_avx512() -> bool {
-    std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512dq")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("fma")
-}
+pub(super) use super::x86_avx512::has_avx512;
 
 #[inline(always)]
 fn mag_ge(v: f64, lim: u64) -> bool {
@@ -809,7 +801,7 @@ pub(super) fn transpose8_f64(c: [__m512d; 8]) -> [__m512d; 8] {
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
 fn transpose8_u32(c: [__m256i; 8]) -> [__m256i; 8] {
-    let z = _mm512_castsi512_si256(_mm512_setzero_si512());
+    let z = _mm256_setzero_si256();
     let (mut t, mut u, mut r) = ([z; 8], [z; 8], [z; 8]);
     for k in 0..4 {
         t[2 * k] = _mm256_unpacklo_epi32(c[2 * k], c[2 * k + 1]);
@@ -833,21 +825,23 @@ macro_rules! tr8_rows {
         tr8_rows!(@go $s, $ld, $r, $nc, $d, _mm512_setzero_pd(), loadu_pd8, transpose8_f64, |o, v| storeu_pd8(o, v), |v| v)
     };
     (f32, $s:expr, $ld:expr, $r:expr, $nc:expr, $d:expr) => {
-        tr8_rows!(@go $s, $ld, $r, $nc, $d, _mm512_castsi512_si256(_mm512_setzero_si512()), loadu_f32x8_bits, transpose8_u32, |o, v| {
+        tr8_rows!(@go $s, $ld, $r, $nc, $d, _mm256_setzero_si256(), loadu_f32x8_bits, transpose8_u32, |o, v| {
             // SAFETY: `o` is an exclusive `[f32; 8]` (32B provenance); unaligned store.
             unsafe { _mm256_storeu_si256(o.as_mut_ptr().cast::<__m256i>(), v) }
         }, |v| v)
     };
     (widen, $s:expr, $ld:expr, $r:expr, $nc:expr, $d:expr) => {
-        tr8_rows!(@go $s, $ld, $r, $nc, $d, _mm512_castsi512_si256(_mm512_setzero_si512()), loadu_f32x8_bits, transpose8_u32, |o, v| storeu_pd8(o, _mm512_cvtps_pd(_mm256_castsi256_ps(v))), f64::from)
+        tr8_rows!(@go $s, $ld, $r, $nc, $d, _mm256_setzero_si256(), loadu_f32x8_bits, transpose8_u32, |o, v| storeu_pd8(o, _mm512_cvtps_pd(_mm256_castsi256_ps(v))), f64::from)
     };
     (@go $s:expr, $ld:expr, $r:expr, $nc:expr, $d:expr, $z:expr, $ld8:ident, $tr:ident, |$o:ident, $tv:ident| $st:expr, $cv:expr) => {{
         let (mut d, body) = ($d.map(|row| row.as_chunks_mut::<8>()), $nc / 8 * 8);
         for c in (0..body).step_by(8) {
+            let base = $r + c * $ld;
+            let win = &$s[base..base + 7 * $ld + 8];
             let mut cols = [$z; 8];
             for (k, slot) in cols.iter_mut().enumerate() {
-                let p = $r + (c + k) * $ld;
-                *slot = $ld8(&$s[p..p + 8].as_chunks::<8>().0[0]);
+                let p = k * $ld;
+                *slot = $ld8(&win[p..p + 8].as_chunks::<8>().0[0]);
             }
             for (dj, $tv) in d.iter_mut().zip($tr(cols)) {
                 let $o = &mut dj.0[c / 8];
@@ -862,24 +856,31 @@ macro_rules! tr8_rows {
     }};
 }
 
-#[inline]
-fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
-    if TypeId::of::<T>() != TypeId::of::<Dst>() {
-        return None;
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn transpose_col_to_row_tail_avx512<T: Float, U: Float>(
+    kind: u8,
+    strip: &[T],
+    ld: usize,
+    (end, nrows, start, nc): (usize, usize, usize, usize),
+    dst: &mut MatMut<'_, U>,
+    convert: impl Fn(T) -> U + Copy,
+) -> Result<()> {
+    let has_tail4 = nrows - end >= 4;
+    let rem_start = if has_tail4 { end + 4 } else { end };
+    let rem = nrows - rem_start;
+    if has_tail4 {
+        let rows4 = dst
+            .row_slices_4_mut(end, start, nc)
+            .ok_or_else(super::err_tile_row_span)?;
+        dispatch_strip_avx2::<4, T, U>(kind, &strip[end..], ld, nc, rows4);
     }
-    // SAFETY: `TypeId` equality guarantees identical layout/validity; shared provenance preserved.
-    Some(unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<Dst>(), s.len()) })
-}
-
-#[inline]
-fn cast_mut_8<U: 'static, Dst: 'static>(rows: [&mut [U]; 8]) -> Option<[&mut [Dst]; 8]> {
-    if TypeId::of::<U>() != TypeId::of::<Dst>() {
-        return None;
+    if rem > 0 {
+        let mut sub = dst.reborrow_mut().subcols_mut(start, nc)?;
+        super::copy_rem_rows(strip, ld, (rem_start, rem), nc, &mut sub, convert)?;
     }
-    Some(rows.map(|s| {
-        // SAFETY: `TypeId` equality guarantees identical layout/validity; exclusive provenance preserved.
-        unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<Dst>(), s.len()) }
-    }))
+    Ok(())
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
@@ -890,47 +891,52 @@ fn transpose_col_to_row_avx512_impl<T: Float, U: Float>(
     dst: &mut MatMut<'_, U>,
     convert: impl Fn(T) -> U + Copy,
 ) -> Result<()> {
+    let Some(kind) = super::tile_transpose_kind::<T, U>() else {
+        return Ok(());
+    };
     let ((nrows, ncols), end) = (dims, dims.0 / 8 * 8);
     for start in (0..ncols).step_by(128) {
         let (nc, strip) = ((ncols - start).min(128), &src_data[start * ld..]);
         for r in (0..end).step_by(8) {
-            let Some(rows) = dst.row_slices_8_mut(r, start, nc) else {
-                return Err(Error::InvalidInput {
-                    detail: "invalid tile row span".into(),
-                });
-            };
-            match (TypeId::of::<T>(), TypeId::of::<U>()) {
-                (t, u) if t == TypeId::of::<f64>() && u == TypeId::of::<f64>() => {
+            let rows = dst
+                .row_slices_8_mut(r, start, nc)
+                .ok_or_else(super::err_tile_row_span)?;
+            match kind {
+                0 => {
                     if let (Some(s), Some(d)) = (
                         cast_shared_slice::<T, f64>(strip),
-                        cast_mut_8::<U, f64>(rows),
+                        cast_rows_mut::<8, U, f64>(rows),
                     ) {
                         tr8_rows!(f64, s, ld, r, nc, d);
                     }
                 }
-                (t, u) if t == TypeId::of::<f32>() && u == TypeId::of::<f32>() => {
+                1 => {
                     if let (Some(s), Some(d)) = (
                         cast_shared_slice::<T, f32>(strip),
-                        cast_mut_8::<U, f32>(rows),
+                        cast_rows_mut::<8, U, f32>(rows),
                     ) {
                         tr8_rows!(f32, s, ld, r, nc, d);
                     }
                 }
-                (t, u) if t == TypeId::of::<f32>() && u == TypeId::of::<f64>() => {
+                _ => {
                     if let (Some(s), Some(d)) = (
                         cast_shared_slice::<T, f32>(strip),
-                        cast_mut_8::<U, f64>(rows),
+                        cast_rows_mut::<8, U, f64>(rows),
                     ) {
                         tr8_rows!(widen, s, ld, r, nc, d);
                     }
                 }
-                _ => {}
             }
         }
-    }
-    for r in end..nrows {
-        for c in 0..ncols {
-            dst[(r, c)] = convert(src_data[r + ld * c]);
+        if end < nrows {
+            transpose_col_to_row_tail_avx512(
+                kind,
+                strip,
+                ld,
+                (end, nrows, start, nc),
+                dst,
+                convert,
+            )?;
         }
     }
     Ok(())
@@ -946,12 +952,18 @@ pub(super) fn try_transpose_col_to_row_avx512<T: Float, U: Float>(
     dst: &mut MatMut<'_, U>,
     convert: impl Fn(T) -> U + Copy,
 ) -> Option<Result<()>> {
-    let (ti, ui) = (TypeId::of::<T>(), TypeId::of::<U>());
-    let (f64_id, f32_id) = (TypeId::of::<f64>(), TypeId::of::<f32>());
-    let pair = (ti == f64_id && ui == f64_id) || (ti == f32_id && (ui == f32_id || ui == f64_id));
-    if nrows < 8 || ncols < 8 || !pair || !has_avx512() {
+    if nrows < 8 || ncols < 8 || !has_avx512() {
         return None;
     }
+    let min_elems = if super::x86_avx512::cpuid_has_heavy_avx512_license() {
+        ZMM_BLAS1_F64_MIN
+    } else {
+        64
+    };
+    if nrows.saturating_mul(ncols) < min_elems {
+        return None;
+    }
+    super::tile_transpose_kind::<T, U>()?;
     // SAFETY: `has_avx512()` verified `avx512f,avx512dq,avx512vl,fma`; slices are bounds-checked.
     Some(unsafe { transpose_col_to_row_avx512_impl(src_data, ld, (nrows, ncols), dst, convert) })
 }
@@ -1952,9 +1964,17 @@ mod tests {
             return;
         }
         let shapes: &[(usize, usize)] = if cfg!(miri) {
-            &[(8, 8), (11, 13)]
+            &[(11, 13), (12, 12), (15, 11)]
         } else {
-            &[(8, 8), (9, 15), (16, 17), (19, 131)]
+            &[
+                (8, 16),
+                (9, 15),
+                (12, 20),
+                (15, 137),
+                (16, 17),
+                (19, 131),
+                (63, 16),
+            ]
         };
         for &(m, n) in shapes {
             let (ld, rs) = (m + 3, n + 5);
@@ -1963,17 +1983,21 @@ mod tests {
             let guard32 = f32::from_bits(0x7fc0_5555);
             let guard64 = f64::from_bits(0x7ff8_0000_0000_0888);
 
-            let mut src64 = vec![f64::NAN; ld * n];
-            let mut src32 = vec![f32::NAN; ld * n];
+            let mut src64 = vec![f64::NAN; (n - 1) * ld + m];
+            let mut src32 = vec![f32::NAN; (n - 1) * ld + m];
             for c in 0..n {
                 for r in 0..m {
-                    src64[r + c * ld] = if (r, c) == (3, 5) {
+                    src64[r + c * ld] = if (r, c) == (3, 5) || (r, c) == (m - 1, n - 1) {
                         qnan64
+                    } else if (r + c).is_multiple_of(11) {
+                        -0.0
                     } else {
                         (r * 13 + c) as f64 - 7.5
                     };
-                    src32[r + c * ld] = if (r, c) == (3, 5) {
+                    src32[r + c * ld] = if (r, c) == (3, 5) || (r, c) == (m - 1, n - 1) {
                         snan32
+                    } else if (r + c).is_multiple_of(11) {
+                        -0.0
                     } else {
                         (r * 7 + c) as f32 - 3.25
                     };
@@ -2025,6 +2049,197 @@ mod tests {
                 }
                 if r + 1 < m {
                     assert_eq!(out_w[r * rs + n].to_bits(), guard64.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transpose_avx512_zmm_gate_and_pow2_stride_tails_match_scalar() {
+        if !has_avx512() {
+            return;
+        }
+        let guard32 = f32::from_bits(0x7fc0_5555);
+        let guard64 = f64::from_bits(0x7ff8_0000_0000_0888);
+
+        // Heavy-P2 CPUs keep the 128-element ZMM gate; zero-downclock AVX-512 CPUs unlock
+        // single 8x8 ZMM tiles (>= 64 elements). Both paths match scalar to 0 ULP.
+        let expect_avx512 = !super::super::x86_avx512::cpuid_has_heavy_avx512_license();
+        let small_shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(8, 8), (8, 12)]
+        } else {
+            &[(8, 8), (8, 12), (8, 15)]
+        };
+        for &(m, n) in small_shapes {
+            let (ld, rs) = (m + 3, n + 5);
+            let mut src64 = vec![f64::NAN; (n - 1) * ld + m];
+            let mut src32 = vec![f32::NAN; (n - 1) * ld + m];
+            for c in 0..n {
+                for r in 0..m {
+                    src64[r + c * ld] = (r * 17 + c) as f64 * 0.25 - 4.0;
+                    src32[r + c * ld] = (r * 11 + c) as f32 * 0.5 - 2.25;
+                }
+            }
+
+            let mut out64 = vec![guard64; (m - 1) * rs + n];
+            {
+                let mut dst = MatMut::from_strided_slice_mut(&mut out64, m, n, rs, 1).unwrap();
+                let res = try_transpose_col_to_row_avx512(&src64, ld, m, n, &mut dst, |v| v);
+                if expect_avx512 {
+                    res.unwrap().unwrap();
+                } else {
+                    assert!(res.is_none());
+                    crate::simd::try_transpose_col_to_row_simd(&src64, ld, m, n, &mut dst, |v| v)
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+            for r in 0..m {
+                for c in 0..n {
+                    assert_eq!(out64[r * rs + c].to_bits(), src64[r + c * ld].to_bits());
+                }
+                if r + 1 < m {
+                    assert_eq!(out64[r * rs + n].to_bits(), guard64.to_bits());
+                }
+            }
+
+            let mut out32 = vec![guard32; (m - 1) * rs + n];
+            {
+                let mut dst = MatMut::from_strided_slice_mut(&mut out32, m, n, rs, 1).unwrap();
+                let res = try_transpose_col_to_row_avx512(&src32, ld, m, n, &mut dst, |v| v);
+                if expect_avx512 {
+                    res.unwrap().unwrap();
+                } else {
+                    assert!(res.is_none());
+                    crate::simd::try_transpose_col_to_row_simd(&src32, ld, m, n, &mut dst, |v| v)
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+            for r in 0..m {
+                for c in 0..n {
+                    assert_eq!(out32[r * rs + c].to_bits(), src32[r + c * ld].to_bits());
+                }
+                if r + 1 < m {
+                    assert_eq!(out32[r * rs + n].to_bits(), guard32.to_bits());
+                }
+            }
+
+            let mut out_w = vec![guard64; (m - 1) * rs + n];
+            {
+                let mut dst = MatMut::from_strided_slice_mut(&mut out_w, m, n, rs, 1).unwrap();
+                let res = try_transpose_col_to_row_avx512(&src32, ld, m, n, &mut dst, f64::from);
+                if expect_avx512 {
+                    res.unwrap().unwrap();
+                } else {
+                    assert!(res.is_none());
+                    crate::simd::try_transpose_col_to_row_simd(
+                        &src32,
+                        ld,
+                        m,
+                        n,
+                        &mut dst,
+                        f64::from,
+                    )
+                    .unwrap()
+                    .unwrap();
+                }
+            }
+            for r in 0..m {
+                for c in 0..n {
+                    assert_bits_eq(
+                        out_w[r * rs + c],
+                        f64::from(src32[r + c * ld]),
+                        "small widen",
+                    );
+                }
+                if r + 1 < m {
+                    assert_eq!(out_w[r * rs + n].to_bits(), guard64.to_bits());
+                }
+            }
+        }
+
+        // Power-of-two column stride ld = 65536 (64 under Miri) with tail rows {12, 13, 15}.
+        let ld = if cfg!(miri) { 64 } else { 65_536 };
+        let ncols = if cfg!(miri) { 13 } else { 17 };
+        let rs = ncols + 3;
+        let qnan64 = f64::from_bits(0x7ff8_0000_0000_0911);
+        let snan32 = f32::from_bits(0x7f80_0456);
+        for nrows in [12_usize, 13, 15] {
+            let len = (ncols - 1) * ld + nrows;
+            let mut src64 = vec![f64::NAN; len];
+            let mut src32 = vec![f32::NAN; len];
+            for c in 0..ncols {
+                for r in 0..nrows {
+                    src64[r + c * ld] = if (r, c) == (nrows - 1, ncols - 1) {
+                        qnan64
+                    } else if (r + c).is_multiple_of(9) {
+                        f64::from_bits(1)
+                    } else {
+                        (r * 23 + c * 5) as f64 * 0.125 - 6.5
+                    };
+                    src32[r + c * ld] = if (r, c) == (nrows - 1, ncols - 1) {
+                        snan32
+                    } else if (r + c).is_multiple_of(9) {
+                        f32::from_bits(1)
+                    } else {
+                        (r * 13 + c * 3) as f32 * 0.25 - 3.75
+                    };
+                }
+            }
+
+            let mut out64 = vec![guard64; (nrows - 1) * rs + ncols];
+            {
+                let mut dst =
+                    MatMut::from_strided_slice_mut(&mut out64, nrows, ncols, rs, 1).unwrap();
+                try_transpose_col_to_row_avx512(&src64, ld, nrows, ncols, &mut dst, |v| v)
+                    .unwrap()
+                    .unwrap();
+            }
+            for r in 0..nrows {
+                for c in 0..ncols {
+                    assert_eq!(out64[r * rs + c].to_bits(), src64[r + c * ld].to_bits());
+                }
+                if r + 1 < nrows {
+                    assert_eq!(out64[r * rs + ncols].to_bits(), guard64.to_bits());
+                }
+            }
+
+            let mut out32 = vec![guard32; (nrows - 1) * rs + ncols];
+            {
+                let mut dst =
+                    MatMut::from_strided_slice_mut(&mut out32, nrows, ncols, rs, 1).unwrap();
+                try_transpose_col_to_row_avx512(&src32, ld, nrows, ncols, &mut dst, |v| v)
+                    .unwrap()
+                    .unwrap();
+            }
+            for r in 0..nrows {
+                for c in 0..ncols {
+                    assert_eq!(out32[r * rs + c].to_bits(), src32[r + c * ld].to_bits());
+                }
+                if r + 1 < nrows {
+                    assert_eq!(out32[r * rs + ncols].to_bits(), guard32.to_bits());
+                }
+            }
+
+            let mut out_w = vec![guard64; (nrows - 1) * rs + ncols];
+            {
+                let mut dst =
+                    MatMut::from_strided_slice_mut(&mut out_w, nrows, ncols, rs, 1).unwrap();
+                try_transpose_col_to_row_avx512(&src32, ld, nrows, ncols, &mut dst, f64::from)
+                    .unwrap()
+                    .unwrap();
+            }
+            for r in 0..nrows {
+                for c in 0..ncols {
+                    assert_bits_eq(
+                        out_w[r * rs + c],
+                        f64::from(src32[r + c * ld]),
+                        "pow2 widen",
+                    );
+                }
+                if r + 1 < nrows {
+                    assert_eq!(out_w[r * rs + ncols].to_bits(), guard64.to_bits());
                 }
             }
         }

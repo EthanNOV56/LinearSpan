@@ -11,12 +11,16 @@ pub use comp_gemv::{
 pub use syr_trmv::{syr_into, syr2_into, trmv_lower_in_place, trmv_lower_t_in_place};
 
 use linearspan_core::{
-    Col, Error, MatMut, MatRef, Result, exact::sum_triple_products, validate_finite_mat_named,
-    validate_finite_slice_named, validate_square_mat,
+    Col, Error, MatMut, MatRef, Result,
+    exact::{sum_triple_products, sum_triple_products_gradual},
+    validate_finite_mat_named, validate_finite_slice_named, validate_square_mat,
 };
 
 use crate::blas1::{axpy_slice, scal};
-use crate::products::{ordinary, ordinary_matrix, ordinary_slice};
+use crate::products::{
+    bounded_gradual, bounded_gradual_matrix, bounded_gradual_slice, matrix_bounded_gradual_fast,
+    ordinary, ordinary_matrix, ordinary_slice,
+};
 use crate::simd::dot_dispatch;
 
 #[inline]
@@ -72,7 +76,13 @@ pub fn gemv_panel_into(
 }
 
 /// Internal `y <- beta * y + alpha * A * x` assuming dimensions are already validated.
-fn gemv_impl(beta: f64, y: &mut [f64], alpha: f64, a: MatRef<'_, f64>, x: &[f64]) -> Result<()> {
+pub(crate) fn gemv_impl(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
     let m = a.nrows();
     let n = a.ncols();
     if m == 0 {
@@ -266,9 +276,31 @@ fn gemv_checked<const T: bool>(
 
     // Preflight only exceptional rows. Recompute them on commit so a late
     // range error leaves y intact without allocating a temporary vector.
+    gemv_exceptional_fallback::<false>(beta, y, alpha, op, x, common, matrix)
+}
+
+/// Shared atomic preflight + commit fallback for strict (`GRADUAL = false`) and
+/// gradual-underflow (`GRADUAL = true`) GEMV rows whose active operands leave the
+/// single-pass SIMD range or contain `x[j] == 0.0`-masked non-finite matrix entries.
+pub(crate) fn gemv_exceptional_fallback<const GRADUAL: bool>(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    op: MatRef<'_, f64>,
+    x: &[f64],
+    common: bool,
+    matrix: bool,
+) -> Result<()> {
+    let in_range = |v: f64| {
+        if GRADUAL {
+            bounded_gradual(v)
+        } else {
+            ordinary(v)
+        }
+    };
     let exceptional = |i: usize, old: f64| {
-        let safe = |(j, &v): (usize, &f64)| v == 0.0 || ordinary(op[(i, j)]);
-        if common && ordinary(old) && (matrix || x.iter().enumerate().all(safe)) {
+        let safe = |(j, &v): (usize, &f64)| v == 0.0 || in_range(op[(i, j)]);
+        if common && in_range(old) && (matrix || x.iter().enumerate().all(safe)) {
             return None;
         }
         let terms = x
@@ -276,9 +308,12 @@ fn gemv_checked<const T: bool>(
             .enumerate()
             .filter(|&(_, &v)| v != 0.0)
             .map(|(j, &v)| [op[(i, j)], v, alpha]);
-        Some(sum_triple_products(
-            terms.chain((beta != 0.0).then_some([beta, old, 1.0])),
-        ))
+        let iter = terms.chain((beta != 0.0).then_some([beta, old, 1.0]));
+        Some(if GRADUAL {
+            sum_triple_products_gradual(iter)
+        } else {
+            sum_triple_products(iter)
+        })
     };
     for (i, v) in y.iter().enumerate() {
         if let Some(value) = exceptional(i, if beta == 0.0 { 0.0 } else { *v }) {
@@ -315,6 +350,71 @@ fn gemv_checked<const T: bool>(
         }
     }
     Ok(())
+}
+
+// Upper-only gradual matrix scan preserving canonical column-major indices and x[j] == 0.0 masking.
+fn gemv_gradual_matrix<const T: bool>(a: MatRef<'_, f64>, x: &[f64]) -> Result<bool> {
+    if !x.contains(&0.0) {
+        return bounded_gradual_matrix("a", a);
+    }
+    if matrix_bounded_gradual_fast(a) {
+        return Ok(true);
+    }
+    let mut clean = true;
+    for j in 0..a.ncols() {
+        for i in 0..a.nrows() {
+            let v = a[(i, j)];
+            if x[if T { i } else { j }] == 0.0 {
+                clean &= v.is_finite();
+                continue;
+            }
+            if !v.is_finite() {
+                return Err(Error::NonFiniteInput {
+                    name: "a".to_owned(),
+                    index: j * a.nrows() + i,
+                });
+            }
+            clean &= bounded_gradual(v);
+        }
+    }
+    Ok(clean)
+}
+
+fn gemv_gradual_checked<const T: bool>(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    validate_finite_slice_named("alpha", &[alpha])?;
+    validate_finite_slice_named("beta", &[beta])?;
+    let op = if T { a.transpose() } else { a };
+    if y.is_empty() || x.is_empty() || alpha == 0.0 {
+        if beta != 0.0 {
+            validate_finite_slice_named("y", y)?;
+            if beta != 1.0 {
+                for &v in y.iter() {
+                    let z = beta * v;
+                    if !z.is_finite() {
+                        return Err(Error::NumericalInstability {
+                            detail: "GEMV scaled entry overflowed f64 range".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        return gemv_impl(beta, y, alpha, op, x);
+    }
+
+    let bounded_scalars = bounded_gradual(alpha) && bounded_gradual(beta);
+    let common = bounded_gradual_slice("x", x)? && bounded_scalars;
+    let matrix = gemv_gradual_matrix::<T>(a, x)?;
+    let output = beta == 0.0 || bounded_gradual_slice("y", y)?;
+    if common && matrix && output {
+        return gemv_impl(beta, y, alpha, op, x);
+    }
+    gemv_exceptional_fallback::<true>(beta, y, alpha, op, x, common, matrix)
 }
 
 /// Compute $y \leftarrow \beta y + \alpha A x$ in place with layout-aware unit-stride dispatch
@@ -391,6 +491,60 @@ pub fn gemv_t(a: MatRef<'_, f64>, x: &[f64]) -> Result<Col<f64>> {
     let mut y = Col::<f64>::try_zeros(a.ncols())?;
     gemv_checked::<true>(0.0, y.as_mut_slice(), 1.0, a, x)?;
     Ok(y)
+}
+
+/// Compute $y \leftarrow \beta y + \alpha A x$ in place with IEEE-754 gradual underflow,
+/// layout-aware unit-stride dispatch, and strictly zero heap allocations.
+///
+/// Unlike [`gemv_into`], which rejects nonzero rows that round to zero via
+/// [`Error::NumericalInstability`], `gemv_gradual_into` allows subnormal and underflowing
+/// entries (`|v| < 2^280`) to run directly in a single full-speed SIMD pass, while still
+/// failing closed on non-finite active inputs ([`Error::NonFiniteInput`]) and genuine
+/// overflow beyond `f64::MAX` ([`Error::NumericalInstability`]) without mutating `y`.
+///
+/// When `beta == 0.0`, pre-existing entries in `y` (including `NaN` or `±Inf`) are
+/// overwritten without multiplying by `0.0`. Zero entries of `x` mask the corresponding
+/// columns of `a`.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`,
+/// [`Error::InvalidInput`] on logical size overflow, [`Error::NonFiniteInput`] for
+/// non-finite active inputs, or [`Error::NumericalInstability`] if any row overflows
+/// `f64::MAX`. Errors leave `y` unchanged.
+pub fn gemv_gradual_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    check_gemv::<false>(a, x.len(), Some(y.len()))?;
+    gemv_gradual_checked::<false>(beta, y, alpha, a, x)
+}
+
+/// Compute $y \leftarrow \beta y + \alpha A^\top x$ in place with IEEE-754 gradual
+/// underflow, layout-aware unit-stride dispatch, and strictly zero heap allocations.
+///
+/// Matches [`gemv_gradual_into`] on the transposed operator $A^\top$: subnormal and
+/// underflowing inputs (`|v| < 2^280`) run directly in a single SIMD pass, while non-finite
+/// active inputs and genuine overflow beyond `f64::MAX` fail closed without mutating `y`.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] if `x.len() != a.nrows()` or `y.len() != a.ncols()`,
+/// [`Error::InvalidInput`] on logical size overflow, [`Error::NonFiniteInput`] for
+/// non-finite active inputs, or [`Error::NumericalInstability`] if any row overflows
+/// `f64::MAX`. Errors leave `y` unchanged.
+pub fn gemv_t_gradual_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> Result<()> {
+    check_gemv::<true>(a, x.len(), Some(y.len()))?;
+    gemv_gradual_checked::<true>(beta, y, alpha, a, x)
 }
 
 #[inline]
@@ -1162,9 +1316,9 @@ mod tests {
     use linearspan_core::{Error, Mat, MatMut, MatRef};
 
     use super::{
-        gemv, gemv_into, gemv_t, gemv_t_into, ger_into, quad_form, symv_into, trsv_lower_in_place,
-        trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
-        trsv_upper_t_in_place,
+        gemv, gemv_gradual_into, gemv_into, gemv_t, gemv_t_gradual_into, gemv_t_into, ger_into,
+        quad_form, symv_into, trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place,
+        trsv_upper_in_place, trsv_upper_t_in_place,
     };
 
     #[test]
@@ -1715,5 +1869,122 @@ mod tests {
             Err(Error::SingularMatrix { .. })
         ));
         assert_eq!(rhs, orig);
+    }
+
+    #[test]
+    fn gemv_gradual_handles_underflow_masking_nan_overwrite_and_atomic_overflow() {
+        let tiny = f64::from_bits(1);
+        // Case 1 & 2: tiny active coordinates (1e-165, 1e-200) and mixed normal + underflowing rows
+        // across ColMajor and RowMajor layouts, plus beta == 0.0 NaN overwrite.
+        let a_cm = Mat::from_fn(4, 3, |i, j| match i {
+            0 => 1e-200,
+            1 => 1e-165,
+            2 => {
+                if j == 0 {
+                    2.0
+                } else {
+                    1e-200
+                }
+            }
+            _ => {
+                if j == 0 {
+                    0.5
+                } else if j == 1 {
+                    -0.5
+                } else {
+                    1e-170
+                }
+            }
+        });
+        let a_rm = a_cm.to_row_major();
+        let x_tiny = [1e-200, 1e-200, 1e-200];
+        let x_mix = [1.0, 1.0, 1e-170];
+        for view in [a_cm.as_ref(), a_rm.as_ref()] {
+            let mut y = [f64::NAN; 4];
+            gemv_gradual_into(0.0, &mut y, 1.0, view, &x_tiny).unwrap();
+            assert_eq!(y[0], 0.0);
+            assert_eq!(y[1], 0.0);
+            assert_eq!(y[2], 2e-200);
+            assert_eq!(y[3], 0.0);
+
+            y = [f64::INFINITY; 4];
+            gemv_gradual_into(0.0, &mut y, 1.0, view, &x_mix).unwrap();
+            assert_eq!(y[0], 2e-200);
+            assert_eq!(y[1], 2e-165);
+            assert_eq!(y[2], 2.0);
+            assert_eq!(y[3], 0.0);
+
+            // Transposed gradual GEMV with beta == 0.0 overwriting NaN.
+            let mut yt = [f64::NAN; 3];
+            gemv_t_gradual_into(0.0, &mut yt, 1.0, view, &[1e-200; 4]).unwrap();
+            assert_eq!(yt[0], 2.0 * 1e-200 + 0.5 * 1e-200);
+            assert_eq!(yt[1], -0.5 * 1e-200);
+            assert_eq!(yt[2], 0.0);
+        }
+
+        // alpha == 0.0 allows beta * y gradual underflow, but rejects beta * y overflow atomically.
+        let mut y_scale = [tiny, 2.0, -tiny, 4.0];
+        gemv_gradual_into(0.5, &mut y_scale, 0.0, a_cm.as_ref(), &[f64::NAN; 3]).unwrap();
+        assert_eq!(y_scale, [0.0, 1.0, 0.0, 2.0]);
+        let mut y_ovf_scale = [1.0, 2.0, 3.0, f64::MAX];
+        let saved_scale = y_ovf_scale;
+        assert!(matches!(
+            gemv_gradual_into(2.0, &mut y_ovf_scale, 0.0, a_cm.as_ref(), &[1.0; 3]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(y_ovf_scale, saved_scale);
+
+        // x[j] == 0.0 masks a NaN column in A, while active NaN fails closed without mutating y.
+        let mut masked = Mat::from_fn(3, 3, |_, _| 1.0);
+        masked[(1, 1)] = f64::NAN;
+        for view in [masked.as_ref(), masked.to_row_major().as_ref()] {
+            let mut y = [f64::NAN; 3];
+            gemv_gradual_into(0.0, &mut y, 1.0, view, &[2.0, 0.0, 3.0]).unwrap();
+            assert_eq!(y, [5.0; 3]);
+            let saved = y;
+            assert_eq!(
+                gemv_gradual_into(0.0, &mut y, 1.0, view, &[2.0, 1.0, 3.0]),
+                Err(Error::NonFiniteInput {
+                    name: "a".to_owned(),
+                    index: 4,
+                })
+            );
+            assert_eq!(y, saved);
+        }
+
+        // Case 3: late-row overflow (f64::MAX / 1e308) fails closed atomically leaving y intact.
+        let mut extreme = Mat::from_fn(4, 2, |i, _| if i < 3 { 1e-200 } else { f64::MAX });
+        for view in [extreme.as_ref(), extreme.to_row_major().as_ref()] {
+            let mut y = [7.0, 8.0, 9.0, 10.0];
+            let saved = y;
+            assert!(matches!(
+                gemv_gradual_into(1.0, &mut y, 1.0, view, &[1.0, 2.0]),
+                Err(Error::NumericalInstability { .. })
+            ));
+            assert_eq!(y, saved);
+        }
+        // Cancelling overflow + gradual underflow in extreme fallback succeeds.
+        extreme[(3, 0)] = f64::MAX;
+        extreme[(3, 1)] = -f64::MAX;
+        let mut y_can = [0.0; 4];
+        gemv_gradual_into(0.0, &mut y_can, 2.0, extreme.as_ref(), &[1.0, 1.0]).unwrap();
+        assert_eq!(y_can[3], 0.0);
+        // Active NaN/±Inf in x, alpha, beta, y fail closed without mutating y.
+        let mut y_bad = [1.0, 2.0, 3.0, 4.0];
+        let saved_bad = y_bad;
+        assert_eq!(
+            gemv_gradual_into(
+                0.0,
+                &mut y_bad,
+                1.0,
+                extreme.as_ref(),
+                &[1.0, f64::INFINITY]
+            ),
+            Err(Error::NonFiniteInput {
+                name: "x".to_owned(),
+                index: 1,
+            })
+        );
+        assert_eq!(y_bad, saved_bad);
     }
 }

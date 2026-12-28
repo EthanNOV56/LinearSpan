@@ -8,19 +8,19 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use linearspan_blas::blas3::{syr2k_lower_into, syrk_lower_into};
+use linearspan_blas::blas3::{gemm_workspace_bytes, syr2k_lower_into, syrk_lower_into};
 use linearspan_blas::{
-    LowRankPlusDiag, apply_block_householder_left_in_place,
+    LowRankPlusDiag, ValidatedMat, ValidatedMatRef, apply_block_householder_left_in_place,
     apply_block_householder_transpose_left_in_place, apply_givens_cols, apply_givens_rows,
     argmax_abs, asum, axpy_f32_to_f64, build_block_householder_t, compensated_dot,
     compensated_gemv_into, compensated_gemv_t_into, compensated_sym_lower_residual_eft,
     compensated_symv_lower_into, dd_add_lanes_in_place, dd_add_sq_lanes_in_place, dot_f32,
-    frobenius_inner, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame, gemmt_upper_into,
-    gemmt_upper_into_with_frame, gemmt_workspace_bytes, gemv_into, gemv_t_into, ger_into,
-    givens_rotation, gram_xtwx_into, gram_xtx_into, gram_xtx_into_with_frame,
-    gram_xtx_workspace_bytes, hadamard_mul_into, householder_reflector, l1d_tile_row_stride,
-    mat_add_into, mat_axpy_in_place, mat_scal_in_place, mat_sub_into,
-    mirror_lower_to_upper_in_place, mirror_upper_to_lower_in_place, nrm2,
+    dot_gradual, frobenius_inner, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame,
+    gemmt_upper_into, gemmt_upper_into_with_frame, gemmt_workspace_bytes, gemv_gradual_into,
+    gemv_into, gemv_t_gradual_into, gemv_t_into, ger_into, givens_rotation, gram_xtwx_into,
+    gram_xtx_into, gram_xtx_into_with_frame, gram_xtx_workspace_bytes, hadamard_mul_into,
+    householder_reflector, l1d_tile_row_stride, mat_add_into, mat_axpy_in_place, mat_scal_in_place,
+    mat_sub_into, mirror_lower_to_upper_in_place, mirror_upper_to_lower_in_place, nrm2,
     pack_row_major_to_stb_tile, quad_form, scale_into, sum, sum_f32_to_f64, symmetrize_in_place,
     symv_into, syr_into, syr2_into, syrk_into, syrk_plus_diag_into, trace,
     transpose_tile_col_to_row, transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
@@ -32,7 +32,7 @@ use linearspan_blas::{
     trsm_upper_t_left_in_place, trsv_lower_in_place, trsv_lower_t_in_place,
     trsv_unit_lower_in_place, trsv_upper_in_place, trsv_upper_t_in_place,
     unpack_stb_tile_to_row_major, vec_add_in_place, vec_add_into, vec_sub_in_place, vec_sub_into,
-    weighted_dot, with_fma, xpby,
+    weighted_dot, with_fma, with_simd, xpby,
 };
 use linearspan_core::{Execution, Mat, MatMut, Par, Workspace};
 
@@ -1572,6 +1572,109 @@ fn main() {
             "Wave 7 hot loops performed unexpected heap allocations"
         );
         assert_eq!(w7_ws.capacity_bytes(), w7_cap);
+    }
+
+    // 13. Wave 8 gradual-underflow (`dot_gradual`, `gemv[_t]_gradual_into`), pre-validated
+    //     `ValidatedMatRef` (all 7 hot methods + `.transpose()`), and `with_simd` perform
+    //     strictly 0 heap allocations after workspace warm-up.
+    {
+        let (vm, vk, vn) = if cfg!(miri) {
+            (16, 12, 10)
+        } else {
+            (48, 24, 20)
+        };
+        let va = Mat::from_fn(vm, vk, |i, j| {
+            ((i * 5 + j * 3 + 1) % 29) as f64 * 0.05 - 0.6
+        });
+        let vb = Mat::from_fn(vk, vn, |i, j| {
+            ((i * 3 + j * 7 + 1) % 23) as f64 * 0.05 - 0.5
+        });
+        let va_sub = Mat::from_fn(vm, vk, |_, _| 1e-200);
+        let va_val = ValidatedMatRef::new(va.as_ref()).unwrap();
+        let va_sub_val = ValidatedMatRef::new(va_sub.as_ref()).unwrap();
+        let vb_val = ValidatedMat::new(vb.clone()).unwrap();
+
+        let vx: Vec<f64> = (0..vk).map(|j| (j as f64) * 0.1 - 0.5).collect();
+        let vx_tiny = vec![1e-200_f64; vk];
+        let vxt: Vec<f64> = (0..vm).map(|i| (i as f64) * 0.05 - 0.4).collect();
+        let vw: Vec<f64> = (0..vm).map(|i| 0.5 + (i % 7) as f64 * 0.1).collect();
+        let mut vy = vec![0.0_f64; vm];
+        let mut vyt = vec![0.0_f64; vk];
+        let mut vc = Mat::<f64>::zeros(vm, vn);
+        let mut vg = Mat::<f64>::zeros(vk, vk);
+
+        let g_bytes = gemm_workspace_bytes(vm, vn, vk, Par::Seq).unwrap();
+        let x_bytes = gram_xtx_workspace_bytes(vm, vk, Par::Seq).unwrap();
+        let mut w8_ws = Workspace::with_capacity_bytes(g_bytes.max(x_bytes)).unwrap();
+        let mut w8_frame_ws = Workspace::with_capacity_bytes(g_bytes.max(x_bytes)).unwrap();
+        va_val
+            .gemm_into(0.0, vc.as_mut(), 1.0, &vb_val, Par::Seq, &mut w8_ws)
+            .unwrap();
+        va_val
+            .gram_xtx_into(vg.as_mut(), Par::Seq, &mut w8_ws)
+            .unwrap();
+        va_val
+            .gram_xtwx_into(vg.as_mut(), &vw, Par::Seq, &mut w8_ws)
+            .unwrap();
+        let w8_cap = w8_ws.capacity_bytes();
+        let w8_frame_cap = w8_frame_ws.capacity_bytes();
+
+        let n_grad = if cfg!(miri) { 64 } else { 520 };
+        let gd_a = vec![1e-200_f64; n_grad];
+        let gd_b = vec![1e-200_f64; n_grad];
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            assert_eq!(dot_gradual(&gd_a, &gd_b).unwrap(), 0.0);
+            gemv_gradual_into(0.0, &mut vy, 1.0, va_sub.as_ref(), &vx_tiny).unwrap();
+            gemv_t_gradual_into(0.0, &mut vyt, 1.0, va_sub.as_ref(), &vxt).unwrap();
+
+            va_val.gemv_into(0.0, &mut vy, 1.0, &vx).unwrap();
+            va_val
+                .transpose()
+                .gemv_into(0.0, &mut vyt, 1.0, &vxt)
+                .unwrap();
+            va_sub_val
+                .gemv_gradual_into(0.0, &mut vy, 1.0, &vx_tiny)
+                .unwrap();
+            va_val
+                .gemm_into(0.0, vc.as_mut(), 1.0, vb.as_ref(), Par::Seq, &mut w8_ws)
+                .unwrap();
+            va_val
+                .gemm_into(0.5, vc.as_mut(), 1.0, &vb_val, Par::Seq, &mut w8_ws)
+                .unwrap();
+            va_val
+                .gemm_into_with_frame(
+                    0.0,
+                    vc.as_mut(),
+                    1.0,
+                    vb_val.as_validated_ref(),
+                    Par::Seq,
+                    w8_frame_ws.scope(),
+                )
+                .unwrap();
+            va_val
+                .gram_xtx_into(vg.as_mut(), Par::Seq, &mut w8_ws)
+                .unwrap();
+            va_val
+                .gram_xtx_into_with_frame(vg.as_mut(), Par::Seq, w8_frame_ws.scope())
+                .unwrap();
+            va_val
+                .gram_xtwx_into(vg.as_mut(), &vw, Par::Seq, &mut w8_ws)
+                .unwrap();
+            let simd_val = with_simd(
+                #[inline(always)]
+                || vx[0].mul_add(vw[0], 1.0),
+            );
+            assert!(simd_val.is_finite());
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "Wave 8 validated / gradual / with_simd hot loops performed unexpected heap allocations"
+        );
+        assert_eq!(w8_ws.capacity_bytes(), w8_cap);
+        assert_eq!(w8_frame_ws.capacity_bytes(), w8_frame_cap);
     }
 }
 

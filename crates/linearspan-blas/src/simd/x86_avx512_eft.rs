@@ -19,11 +19,12 @@ use std::arch::x86_64::{
     _mm256_castpd_si256, _mm256_castpd256_pd128, _mm256_castsi256_pd, _mm256_cmpeq_epi64,
     _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_mul_pd, _mm256_or_si256,
     _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_si256, _mm256_sub_pd, _mm256_testz_si256,
-    _mm512_add_pd, _mm512_and_pd, _mm512_and_si512, _mm512_castpd_si512, _mm512_castpd512_pd256,
-    _mm512_castsi512_pd, _mm512_castsi512_si256, _mm512_div_pd, _mm512_extractf64x4_pd,
-    _mm512_extracti64x4_epi64, _mm512_fmadd_pd, _mm512_fmsub_pd, _mm512_fnmadd_pd, _mm512_loadu_pd,
-    _mm512_loadu_si512, _mm512_mul_pd, _mm512_set1_epi64, _mm512_set1_pd, _mm512_setzero_pd,
-    _mm512_storeu_si512, _mm512_sub_pd,
+    _mm512_add_epi32, _mm512_add_pd, _mm512_and_pd, _mm512_and_si512, _mm512_castpd_si512,
+    _mm512_castpd512_pd256, _mm512_castsi512_pd, _mm512_castsi512_si256, _mm512_cmpeq_epi32_mask,
+    _mm512_div_pd, _mm512_extractf64x4_pd, _mm512_extracti64x4_epi64, _mm512_fmadd_pd,
+    _mm512_fmsub_pd, _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_loadu_si512, _mm512_max_epu32,
+    _mm512_min_epu32, _mm512_mul_pd, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_set1_pd,
+    _mm512_setzero_pd, _mm512_setzero_si512, _mm512_storeu_si512, _mm512_sub_pd,
 };
 
 use linearspan_core::{MatMut, MatRef, two_sum};
@@ -105,8 +106,17 @@ fn dd_add_lanes_avx512_fma(sum_hi: &mut [f64], sum_lo: &mut [f64], x: &[f64]) {
         let ([x0, x1], _) = x16.as_chunks::<8>() else {
             continue;
         };
-        dd_add_block8(h0, l0, x0);
-        dd_add_block8(h1, l1, x1);
+        let (vh0, vh1) = (loadu_pd8(h0), loadu_pd8(h1));
+        let (vl0, vl1) = (loadu_pd8(l0), loadu_pd8(l1));
+        let (vx0, vx1) = (loadu_pd8(x0), loadu_pd8(x1));
+        let (s0, e0) = two_sum_pd8(vh0, vx0);
+        let (s1, e1) = two_sum_pd8(vh1, vx1);
+        let (nh0, nl0) = two_sum_pd8(s0, _mm512_add_pd(vl0, e0));
+        let (nh1, nl1) = two_sum_pd8(s1, _mm512_add_pd(vl1, e1));
+        storeu_pd8(h0, nh0);
+        storeu_pd8(l0, nl0);
+        storeu_pd8(h1, nh1);
+        storeu_pd8(l1, nl1);
     }
     let (ch8, rh) = rh16.as_chunks_mut::<8>();
     let (cl8, rl) = rl16.as_chunks_mut::<8>();
@@ -195,6 +205,88 @@ fn dd_add_sq_lanes_avx512_fma(
         let (qs, qe) = two_sum(*qhi, p_hi);
         (*qhi, *qlo) = two_sum(qs, (qe + p_lo) + *qlo);
     }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn accum_max_hi_epu32_zmm(acc: __m512i, v: __m512d) -> __m512i {
+    let bits = _mm512_castpd_si512(v);
+    _mm512_max_epu32(acc, _mm512_add_epi32(bits, bits))
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn max_hi_epu32_lt_zmm(acc: __m512i, exp_limit: u32) -> bool {
+    let thresh = _mm512_set1_epi32((exp_limit << 21) as i32);
+    (_mm512_cmpeq_epi32_mask(_mm512_min_epu32(acc, thresh), thresh) & 0xAAAA) == 0
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn slices_exp_lt3_avx512_impl(a: &[f64], b: &[f64], c: &[f64], exp_limit: u32) -> bool {
+    if exp_limit > 2047 {
+        return true;
+    }
+    let lim = u64::from(exp_limit) << 52;
+    let ((ba, ra), (bb, rb), (bc, rc)) =
+        (a.as_chunks::<8>(), b.as_chunks::<8>(), c.as_chunks::<8>());
+    if ra.iter().zip(rb).zip(rc).rev().any(|((&xa, &xb), &xc)| {
+        (xa.to_bits() & (u64::MAX >> 1)) >= lim
+            || (xb.to_bits() & (u64::MAX >> 1)) >= lim
+            || (xc.to_bits() & (u64::MAX >> 1)) >= lim
+    }) {
+        return false;
+    }
+    let mut m0 = _mm512_setzero_si512();
+    let mut m1 = _mm512_setzero_si512();
+    let mut m2 = _mm512_setzero_si512();
+    for ((qa, qb), qc) in ba.iter().zip(bb).zip(bc).rev() {
+        m0 = accum_max_hi_epu32_zmm(m0, loadu_pd8(qa));
+        m1 = accum_max_hi_epu32_zmm(m1, loadu_pd8(qb));
+        m2 = accum_max_hi_epu32_zmm(m2, loadu_pd8(qc));
+    }
+    let m = _mm512_max_epu32(_mm512_max_epu32(m0, m1), m2);
+    max_hi_epu32_lt_zmm(m, exp_limit)
+}
+
+#[cfg_attr(
+    all(
+        target_feature = "avx512f",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        target_feature = "fma"
+    ),
+    inline
+)]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn checked_dd_add_lanes_avx512_fma(
+    sum_hi: &mut [f64],
+    sum_lo: &mut [f64],
+    x: &[f64],
+    exp_limit: u32,
+) -> bool {
+    if !slices_exp_lt3_avx512_impl(sum_hi, sum_lo, x, exp_limit) {
+        return false;
+    }
+    dd_add_lanes_avx512_fma(sum_hi, sum_lo, x);
+    true
+}
+
+#[inline]
+pub(crate) fn try_checked_dd_add_lanes_avx512(
+    sum_hi: &mut [f64],
+    sum_lo: &mut [f64],
+    x: &[f64],
+    exp_limit: u32,
+) -> Option<bool> {
+    let n = x.len().min(sum_hi.len()).min(sum_lo.len());
+    if n < ZMM_BLAS1_F64_MIN || !has_avx512() {
+        return None;
+    }
+    // SAFETY: `has_avx512()` verified `avx512f,avx512dq,avx512vl,fma`; slices are equal-length and bounds-checked.
+    Some(unsafe {
+        checked_dd_add_lanes_avx512_fma(&mut sum_hi[..n], &mut sum_lo[..n], &x[..n], exp_limit)
+    })
 }
 
 #[inline]
@@ -977,6 +1069,33 @@ pub(crate) fn try_trsm_upper_diag_avx512(u: MatRef<'_, f64>, b: &mut MatMut<'_, 
     }
     // SAFETY: `has_avx512()` verified AVX-512F/DQ/VL + FMA; `u_sup` is packed upper triangle.
     unsafe { trsm_upper_diag_row_avx512_inner((&u_sup, TRSM_LEAF_MAX), b) }
+}
+
+#[cfg_attr(
+    all(
+        target_feature = "avx512f",
+        target_feature = "avx512dq",
+        target_feature = "avx512vl",
+        target_feature = "fma"
+    ),
+    inline
+)]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn run_avx512<R>(kernel: impl FnOnce() -> R) -> R {
+    kernel()
+}
+
+/// Execute `kernel` inside an `avx512f,avx512dq,avx512vl,fma` target-feature frame when
+/// supported at runtime, falling back to `avx2,fma` or direct scalar execution otherwise.
+#[inline]
+pub(crate) fn with_simd<R>(kernel: impl FnOnce() -> R) -> R {
+    if has_avx512() {
+        // SAFETY: `has_avx512()` verified `avx512f`, `avx512dq`, `avx512vl`, and `fma`
+        // support at runtime. `kernel` is a safe `FnOnce` moved by value, introducing no
+        // pointer, alignment, bounds, or aliasing preconditions.
+        return unsafe { run_avx512(kernel) };
+    }
+    super::x86_avx2_blas12::with_fma(kernel)
 }
 
 #[cfg(test)]

@@ -81,6 +81,53 @@ pub fn dot(a: &[f64], b: &[f64]) -> Result<f64> {
     ordered_dot(a, b)
 }
 
+/// Compute the inner product of two equal-length slices with IEEE-754 gradual underflow.
+///
+/// Matches [`dot`] across all normal-range, exact-cancellation, non-finite, and overflow
+/// inputs, while accepting mathematically nonzero inner products that underflow into the
+/// binary64 subnormal range or round to `±0.0` (`|sum| <= 2^-1075`) instead of returning
+/// [`Error::NumericalInstability`].
+///
+/// Below 512 entries, evaluates four ordered FMA lanes (`((s0 + s1) + (s2 + s3)) + rem`) and
+/// retries non-finite sums via
+/// [`sum_triple_products_gradual`](linearspan_core::exact::sum_triple_products_gradual).
+/// At 512 entries and above, evaluates the deterministic `Tree-16` block reduction and
+/// certifies provably underflowing inputs (`|a_i|, |b_i| < 2^(exp_lim - 1023)` with
+/// `n * 2^(2*exp_lim - 2046) <= 2^-1075`) in a single SIMD pass without invoking exact
+/// replay. Performs zero heap allocations on success.
+///
+/// # Errors
+///
+/// Returns [`Error::DimensionMismatch`] for unequal lengths,
+/// [`Error::NonFiniteInput`] for the first non-finite value in `a` then `b`,
+/// or [`Error::NumericalInstability`] if the exact inner product overflows `f64::MAX`.
+#[inline(always)]
+pub fn dot_gradual(a: &[f64], b: &[f64]) -> Result<f64> {
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "fma"
+        ),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    if a.len() < TREE16_BLOCK {
+        return ordered_dot_gradual(a, b);
+    }
+    if a.len() >= TREE16_BLOCK && a.len() == b.len() {
+        return long_dot_gradual(a, b).map_or_else(|| recover_dot_gradual(a, b), Ok);
+    }
+    ordered_dot_gradual(a, b)
+}
+
+#[inline(always)]
+fn ordered_dot_gradual(a: &[f64], b: &[f64]) -> Result<f64> {
+    if let Some(sum) = dot_4way(a, b)? {
+        return Ok(sum);
+    }
+    recover_dot_gradual(a, b)
+}
+
 /// Internal reduction for Householder panels, projections, and spectral
 /// reconstructions that must match their four-chain reference order.
 /// Retry a non-finite sum exactly. Use `dot_4way` to handle lost range
@@ -847,6 +894,54 @@ fn recover_dot(a: &[f64], b: &[f64]) -> Result<f64> {
     linearspan_core::exact::sum_triple_products(a.iter().zip(b).map(|(&x, &y)| [x, y, 1.]))
 }
 
+fn long_dot_gradual(a: &[f64], b: &[f64]) -> Option<f64> {
+    if a.is_empty() {
+        return Some(0.0);
+    }
+    let (sum, magnitude) = with_fma(
+        #[inline(always)]
+        || blocked_product(a, b),
+    );
+    const MIN: f64 = f64::from_bits((1023 - 900) << 52);
+    const MAX: f64 = f64::from_bits((1023 + 960) << 52);
+    if (MIN..=MAX).contains(&sum.abs()) && magnitude <= 65535.0 * sum.abs() {
+        return Some(sum);
+    }
+    // Fast gradual-zero certification: when sum == 0 && magnitude == 0 (already
+    // certifying zero NaN/±Inf terms), verify either |a_i|, |b_i| < 2^(exp_lim - 1023)
+    // so |sum| < n * 2^(2*exp_lim - 2046) <= 2^-1075 (0-ULP RNE 0.0), or disjoint supports.
+    if sum == 0.0 && magnitude == 0.0 {
+        let log2_ceil = a
+            .len()
+            .checked_next_power_of_two()
+            .map_or(usize::BITS, usize::trailing_zeros);
+        let exp_lim = 971_u32.saturating_sub(log2_ceil) / 2;
+        let provably_underflows = crate::simd::try_slices_exp_lt2_avx2(a, exp_lim, b, exp_lim)
+            .unwrap_or_else(|| {
+                let lim = u64::from(exp_lim) << 52;
+                a.iter().zip(b).fold(true, |ok, (&x, &y)| {
+                    ok & ((x.to_bits() & (u64::MAX >> 1)) < lim)
+                        & ((y.to_bits() & (u64::MAX >> 1)) < lim)
+                })
+            });
+        if provably_underflows
+            || a.iter()
+                .zip(b)
+                .fold(true, |ok, (&x, &y)| ok & ((x == 0.) | (y == 0.)))
+        {
+            return Some(sum);
+        }
+    }
+    None
+}
+
+#[cold]
+fn recover_dot_gradual(a: &[f64], b: &[f64]) -> Result<f64> {
+    linearspan_core::validate_finite_slice_named("a", a)?;
+    linearspan_core::validate_finite_slice_named("b", b)?;
+    linearspan_core::exact::sum_triple_products_gradual(a.iter().zip(b).map(|(&x, &y)| [x, y, 1.]))
+}
+
 /// Compute a compensated inner product of two equal-length `f64` slices.
 ///
 /// Unlike [`dot`], which prioritizes raw throughput via four uncompensated FMA
@@ -1298,9 +1393,10 @@ mod tests {
     use linearspan_core::{Error, Par};
 
     use super::{
-        asum, asum_block_16, asum_tree16, compensated_dot, dot, dot_f32, dot_f32_tree16, nrm2,
-        nrm2_block_16, nrm2_tree16, reduce_blocks_par, reduce_lanes_16, sum, sum_block_16,
-        sum_f32_to_f64, sum_f32_to_f64_block_16, sum_f32_to_f64_tree16, sum_tree16, weighted_dot,
+        asum, asum_block_16, asum_tree16, compensated_dot, dot, dot_f32, dot_f32_tree16,
+        dot_gradual, nrm2, nrm2_block_16, nrm2_tree16, reduce_blocks_par, reduce_lanes_16, sum,
+        sum_block_16, sum_f32_to_f64, sum_f32_to_f64_block_16, sum_f32_to_f64_tree16, sum_tree16,
+        weighted_dot,
     };
 
     const fn pow2(exp: i32) -> f64 {
@@ -2442,6 +2538,101 @@ mod tests {
                         .unwrap()
                         .to_bits(),
                     got0.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dot_gradual_covers_unit_cancellation_underflow_overflow_and_non_finite() {
+        assert_eq!(dot_gradual(&[], &[]).unwrap().to_bits(), 0);
+        assert!(matches!(
+            dot_gradual(&[1.0], &[]),
+            Err(Error::DimensionMismatch { .. })
+        ));
+
+        let dims: &[usize] = if cfg!(miri) {
+            &[3, 511, 512, 513]
+        } else {
+            &[3, 511, 512, 513, 1029]
+        };
+        for &n in dims {
+            // Case 1: quasi-orthogonal unit vectors cancelling O(1) terms down to tiny tail.
+            let mut u = vec![0.0_f64; n];
+            let mut e = vec![0.0_f64; n];
+            u[0] = 0.5;
+            u[1] = -0.5;
+            e[0] = 0.5;
+            e[1] = 0.5;
+            u[n - 1] = 1e-170;
+            e[n - 1] = 1e-170;
+            assert_eq!(dot_gradual(&u, &e).unwrap(), 0.0);
+
+            // Case 2: gradual underflow (1e-165 and 1e-200) -> Ok(0.0) across dim cliff.
+            for scale in [1e-165_f64, 1e-200] {
+                let a = vec![scale; n];
+                let b = vec![scale; n];
+                assert_eq!(dot_gradual(&a, &b).unwrap(), 0.0);
+                // Negative gradual underflow also succeeds with finite zero.
+                let neg_a = vec![-scale; n];
+                let res = dot_gradual(&neg_a, &b).unwrap();
+                assert_eq!(res, 0.0);
+            }
+
+            // Subnormal recovery: 2^-537 * 2^-537 = 2^-1074 survives exact replay.
+            let mut sa = vec![0.0_f64; n];
+            let mut sb = vec![0.0_f64; n];
+            sa[0] = pow2(-537);
+            sb[0] = pow2(-537);
+            assert_eq!(dot_gradual(&sa, &sb).unwrap(), f64::from_bits(1));
+
+            // Case 3a: genuine overflow (1e308 / f64::MAX) fails closed with NumericalInstability.
+            let mut ovf_a = vec![0.0_f64; n];
+            let mut ovf_b = vec![0.0_f64; n];
+            ovf_a[0] = f64::MAX;
+            ovf_b[0] = 2.0;
+            assert!(matches!(
+                dot_gradual(&ovf_a, &ovf_b),
+                Err(Error::NumericalInstability { .. })
+            ));
+            ovf_a[0] = 1e308;
+            ovf_b[0] = 10.0;
+            assert!(matches!(
+                dot_gradual(&ovf_a, &ovf_b),
+                Err(Error::NumericalInstability { .. })
+            ));
+
+            // Cancelling overflow + gradual underflow recovers Ok(0.0).
+            let mut can_a = vec![0.0_f64; n];
+            let mut can_b = vec![0.0_f64; n];
+            can_a[0] = f64::MAX;
+            can_b[0] = 2.0;
+            can_a[1] = -f64::MAX;
+            can_b[1] = 2.0;
+            can_a[n - 1] = 1e-200;
+            can_b[n - 1] = 1e-200;
+            assert_eq!(dot_gradual(&can_a, &can_b).unwrap(), 0.0);
+
+            // Case 3b: NaN / ±Inf fail closed with NonFiniteInput (a checked before b).
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut ba = vec![1e-200; n];
+                let mut bb = vec![1e-200; n];
+                ba[n - 1] = bad;
+                assert_eq!(
+                    dot_gradual(&ba, &bb),
+                    Err(Error::NonFiniteInput {
+                        name: "a".to_owned(),
+                        index: n - 1,
+                    })
+                );
+                ba[n - 1] = 0.0;
+                bb[n - 1] = bad;
+                assert_eq!(
+                    dot_gradual(&ba, &bb),
+                    Err(Error::NonFiniteInput {
+                        name: "b".to_owned(),
+                        index: n - 1,
+                    })
                 );
             }
         }

@@ -383,38 +383,74 @@ fn trmm_lower_left_acc_body<const CAP: usize, const STRIPS: usize>(
     }
 }
 
-/// Fused single-`with_fma` check + compute for small `m <= TRMM_NB` out-of-place `out <- L * Z`.
+#[inline(never)]
+fn trmm_left_acc_16_fma(
+    accumulate: bool,
+    out: MatMut<'_, f64>,
+    l: MatRef<'_, f64>,
+    z: MatRef<'_, f64>,
+) {
+    with_fma(
+        #[inline(always)]
+        || trmm_lower_left_acc_body::<16, 4>(accumulate, out, l, z),
+    );
+}
+
+#[inline(never)]
+fn trmm_left_acc_32_fma(
+    accumulate: bool,
+    out: MatMut<'_, f64>,
+    l: MatRef<'_, f64>,
+    z: MatRef<'_, f64>,
+) {
+    with_fma(
+        #[inline(always)]
+        || trmm_lower_left_acc_body::<TRMM_NB, { TRMM_NB / 4 }>(accumulate, out, l, z),
+    );
+}
+
+#[inline(never)]
+fn trmm_left_ip_16_fma(l: MatRef<'_, f64>, z: MatMut<'_, f64>) {
+    with_fma(
+        #[inline(always)]
+        || trmm_lower_left_in_place_body::<16, 4>(l, z),
+    );
+}
+
+#[inline(never)]
+fn trmm_left_ip_32_fma(l: MatRef<'_, f64>, z: MatMut<'_, f64>) {
+    with_fma(
+        #[inline(always)]
+        || trmm_lower_left_in_place_body::<TRMM_NB, { TRMM_NB / 4 }>(l, z),
+    );
+}
+
+/// Fused check + compute for small `m <= TRMM_NB` out-of-place `out <- L * Z`.
 /// Returns `false` without mutating `out` if any entry is non-ordinary or non-unit-strided.
 pub(super) fn try_trmm_lower_left_small_checked(
     out: &mut MatMut<'_, f64>,
     l: MatRef<'_, f64>,
     z: MatRef<'_, f64>,
 ) -> bool {
-    let m = out.nrows();
-    with_fma(
+    let ok = with_fma(
         #[inline(always)]
         || {
-            if try_ordinary_mat_inline::<true>(l) != Some(true)
-                || try_ordinary_mat_inline::<false>(z) != Some(true)
-            {
-                return false;
-            }
-            if crate::simd::try_trmm_lower_left_leaf_avx512(false, out, l, z) {
-                return true;
-            }
-            if m <= 16 {
-                trmm_lower_left_acc_body::<16, 4>(false, out.reborrow_mut(), l, z);
-            } else {
-                trmm_lower_left_acc_body::<TRMM_NB, { TRMM_NB / 4 }>(
-                    false,
-                    out.reborrow_mut(),
-                    l,
-                    z,
-                );
-            }
-            true
+            try_ordinary_mat_inline::<true>(l) == Some(true)
+                && try_ordinary_mat_inline::<false>(z) == Some(true)
         },
-    )
+    );
+    if !ok {
+        return false;
+    }
+    if crate::simd::try_trmm_lower_left_leaf_avx512(false, out, l, z) {
+        return true;
+    }
+    if out.nrows() <= 16 {
+        trmm_left_acc_16_fma(false, out.reborrow_mut(), l, z);
+    } else {
+        trmm_left_acc_32_fma(false, out.reborrow_mut(), l, z);
+    }
+    true
 }
 
 /// Unblocked left lower-triangular product (`out <- (accumulate ? out : 0) + L * Z`), strictly
@@ -432,15 +468,14 @@ pub(super) fn trmm_lower_left_unblocked_acc(
     if m <= TRMM_NB && crate::simd::try_trmm_lower_left_leaf_avx512(accumulate, &mut out, l, z) {
         return;
     }
-
-    with_fma(
-        #[inline(always)]
-        || {
-            if m <= 16 {
-                trmm_lower_left_acc_body::<16, 4>(accumulate, out, l, z);
-            } else if m <= TRMM_NB {
-                trmm_lower_left_acc_body::<TRMM_NB, { TRMM_NB / 4 }>(accumulate, out, l, z);
-            } else {
+    if m <= 16 {
+        trmm_left_acc_16_fma(accumulate, out, l, z);
+    } else if m <= TRMM_NB {
+        trmm_left_acc_32_fma(accumulate, out, l, z);
+    } else {
+        with_fma(
+            #[inline(always)]
+            || {
                 for j in 0..n {
                     for i in 0..m {
                         let mut sum = if accumulate { out[(i, j)] } else { 0.0 };
@@ -450,9 +485,9 @@ pub(super) fn trmm_lower_left_unblocked_acc(
                         out[(i, j)] = sum;
                     }
                 }
-            }
-        },
-    );
+            },
+        );
+    }
 }
 
 #[inline(always)]
@@ -560,32 +595,31 @@ fn trmm_lower_left_in_place_body<const CAP: usize, const STRIPS: usize>(
     }
 }
 
-/// Fused single-`with_fma` check + compute for small `m <= TRMM_NB` in-place `Z <- L * Z`.
+/// Fused check + compute for small `m <= TRMM_NB` in-place `Z <- L * Z`.
 /// Returns `false` without mutating `z` if any entry is non-ordinary or non-unit-strided.
 pub(super) fn try_trmm_lower_left_small_in_place_checked(
     l: MatRef<'_, f64>,
     z: &mut MatMut<'_, f64>,
 ) -> bool {
-    let m = z.nrows();
-    with_fma(
+    let ok = with_fma(
         #[inline(always)]
         || {
-            if try_ordinary_mat_inline::<true>(l) != Some(true)
-                || try_ordinary_mat_inline::<false>(z.as_ref()) != Some(true)
-            {
-                return false;
-            }
-            if crate::simd::try_trmm_lower_left_in_place_leaf_avx512(l, z) {
-                return true;
-            }
-            if m <= 16 {
-                trmm_lower_left_in_place_body::<16, 4>(l, z.reborrow_mut());
-            } else {
-                trmm_lower_left_in_place_body::<TRMM_NB, { TRMM_NB / 4 }>(l, z.reborrow_mut());
-            }
-            true
+            try_ordinary_mat_inline::<true>(l) == Some(true)
+                && try_ordinary_mat_inline::<false>(z.as_ref()) == Some(true)
         },
-    )
+    );
+    if !ok {
+        return false;
+    }
+    if crate::simd::try_trmm_lower_left_in_place_leaf_avx512(l, z) {
+        return true;
+    }
+    if z.nrows() <= 16 {
+        trmm_left_ip_16_fma(l, z.reborrow_mut());
+    } else {
+        trmm_left_ip_32_fma(l, z.reborrow_mut());
+    }
+    true
 }
 
 /// Unblocked in-place left lower-triangular product $Z \leftarrow L Z$, staging `<= TRMM_NB`
@@ -598,15 +632,14 @@ pub(super) fn trmm_lower_left_unblocked_in_place(l: MatRef<'_, f64>, mut z: MatM
     if m <= TRMM_NB && crate::simd::try_trmm_lower_left_in_place_leaf_avx512(l, &mut z) {
         return;
     }
-
-    with_fma(
-        #[inline(always)]
-        || {
-            if m <= 16 {
-                trmm_lower_left_in_place_body::<16, 4>(l, z);
-            } else if m <= TRMM_NB {
-                trmm_lower_left_in_place_body::<TRMM_NB, { TRMM_NB / 4 }>(l, z);
-            } else {
+    if m <= 16 {
+        trmm_left_ip_16_fma(l, z);
+    } else if m <= TRMM_NB {
+        trmm_left_ip_32_fma(l, z);
+    } else {
+        with_fma(
+            #[inline(always)]
+            || {
                 for j in 0..n {
                     for i in (0..m).rev() {
                         let mut sum = 0.0_f64;
@@ -616,9 +649,9 @@ pub(super) fn trmm_lower_left_unblocked_in_place(l: MatRef<'_, f64>, mut z: MatM
                         z[(i, j)] = sum;
                     }
                 }
-            }
-        },
-    );
+            },
+        );
+    }
 }
 
 #[inline(always)]

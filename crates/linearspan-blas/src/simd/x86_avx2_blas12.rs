@@ -24,10 +24,16 @@ fn run_fma<R>(kernel: impl FnOnce() -> R) -> R {
     kernel()
 }
 
+#[cold]
+#[inline(never)]
+fn run_scalar<R>(kernel: impl FnOnce() -> R) -> R {
+    kernel()
+}
+
 #[inline]
 pub(crate) fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
     if !has_avx2_fma() {
-        return kernel();
+        return run_scalar(kernel);
     }
     // SAFETY: Both target features are present. The only argument is a safe
     // FnOnce moved by value. No pointer access, alignment, bounds or aliasing

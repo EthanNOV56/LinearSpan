@@ -282,6 +282,15 @@ pub fn dd_add_lanes_in_place(sum_hi: &mut [f64], sum_lo: &mut [f64], x: &[f64]) 
     if n == 0 {
         return Ok(());
     }
+    if let Some(ok) =
+        crate::simd::try_checked_dd_add_lanes_avx512(sum_hi, sum_lo, x, DD_ADD_SAFE_EXP)
+    {
+        return if ok {
+            Ok(())
+        } else {
+            dd_add_lanes_slow(sum_hi, sum_lo, x)
+        };
+    }
     let fast_ok = slices_exp_lt2(sum_hi, DD_ADD_SAFE_EXP, sum_lo, DD_ADD_SAFE_EXP)
         && slice_exp_lt(x, DD_ADD_SAFE_EXP);
     if !fast_ok {

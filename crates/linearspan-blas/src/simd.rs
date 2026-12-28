@@ -60,8 +60,9 @@ pub(crate) use x86_avx512_direct::{
 };
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx512_eft::{
-    try_axpy_short_avx2_fma as try_axpy_short_simd, try_trsm_lower_diag_avx512,
-    try_trsm_upper_diag_avx512, try_xpby_short_avx2_fma as try_xpby_short_simd,
+    try_axpy_short_avx2_fma as try_axpy_short_simd, try_checked_dd_add_lanes_avx512,
+    try_trsm_lower_diag_avx512, try_trsm_upper_diag_avx512,
+    try_xpby_short_avx2_fma as try_xpby_short_simd,
 };
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 #[inline]
@@ -112,6 +113,7 @@ stub_non_x86! {
     fn has_avx2_fma() -> bool = false;
     fn has_avx512() -> bool = false;
     fn try_axpy_short_simd(f64, &[f64], &mut [f64]) -> bool = false;
+    fn try_checked_dd_add_lanes_avx512(&mut [f64], &mut [f64], &[f64], u32) -> Option<bool> = None;
     fn try_xpby_short_simd(&[f64], f64, &mut [f64]) -> Option<bool> = None;
     fn try_trsm_left_update_avx512(&mut MatMut<'_, f64>, (usize, usize, usize, usize), MatRef<'_, f64>, Par, &mut Workspace) -> Result<bool> = Ok(false);
     fn try_trsm_lower_diag_avx512(MatRef<'_, f64>, bool, &mut MatMut<'_, f64>) -> usize = 0;
@@ -136,12 +138,19 @@ pub(crate) fn try_gemmt_fused_checked<const LOWER: bool>(
 }
 
 #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-pub(crate) use aarch64_neon_blas12::with_fma;
+pub(crate) use aarch64_neon_blas12::{with_fma, with_fma as with_simd};
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 pub(crate) use x86_avx2_blas12::with_fma;
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) use x86_avx512_eft::with_simd;
 #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[inline]
 pub(crate) fn with_fma<R>(kernel: impl FnOnce() -> R) -> R {
+    kernel()
+}
+#[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[inline]
+pub(crate) fn with_simd<R>(kernel: impl FnOnce() -> R) -> R {
     kernel()
 }
 

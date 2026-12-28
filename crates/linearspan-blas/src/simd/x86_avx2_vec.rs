@@ -1115,7 +1115,7 @@ super::impl_xpose_strip!(
 );
 
 #[inline]
-fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
+pub(super) fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
     if TypeId::of::<T>() != TypeId::of::<Dst>() {
         return None;
     }
@@ -1128,7 +1128,7 @@ fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
 }
 
 #[inline]
-fn cast_rows_mut<const H: usize, U: 'static, Dst: 'static>(
+pub(super) fn cast_rows_mut<const H: usize, U: 'static, Dst: 'static>(
     rows: [&mut [U]; H],
 ) -> Option<[&mut [Dst]; H]> {
     if TypeId::of::<U>() != TypeId::of::<Dst>() {
@@ -1146,7 +1146,7 @@ fn cast_rows_mut<const H: usize, U: 'static, Dst: 'static>(
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn dispatch_strip_avx2<const H: usize, T: Float, U: Float>(
+pub(super) fn dispatch_strip_avx2<const H: usize, T: Float, U: Float>(
     kind: u8,
     src_base: &[T],
     ld: usize,

@@ -2,12 +2,13 @@
 //!
 //! ## Additional BLAS operations
 //!
-//! - **Checked vector ops, runtime FMA dispatch, deterministic `Tree-16` reductions, SIMD EFT
-//!   lanes, and widening `f32 -> f64` ops:**
-//!   [`with_fma`], [`dd_add_lanes_in_place`], [`dd_add_sq_lanes_in_place`], [`sum`], [`asum`],
-//!   [`nrm2`], [`sum_f32_to_f64`], [`axpy_f32_to_f64`], [`vec_add_in_place`],
-//!   [`vec_sub_in_place`], [`vec_add_into`], [`vec_sub_into`], [`scale_into`],
-//!   [`hadamard_mul_into`], [`argmax_abs`], [`xpby`], [`compensated_dot`], and [`weighted_dot`].
+//! - **Checked vector ops, runtime FMA/SIMD dispatch, deterministic `Tree-16` reductions, SIMD
+//!   EFT lanes, gradual-underflow inner products, and widening `f32 -> f64` ops:**
+//!   [`with_fma`], [`with_simd`], [`dd_add_lanes_in_place`], [`dd_add_sq_lanes_in_place`],
+//!   [`dot_gradual`], [`sum`], [`asum`], [`nrm2`], [`sum_f32_to_f64`], [`axpy_f32_to_f64`],
+//!   [`vec_add_in_place`], [`vec_sub_in_place`], [`vec_add_into`], [`vec_sub_into`],
+//!   [`scale_into`], [`hadamard_mul_into`], [`argmax_abs`], [`xpby`], [`compensated_dot`], and
+//!   [`weighted_dot`].
 //! - **Blocked tile transposes & `RowMajor <-> STb` pack/unpack:** [`transpose_tile_col_to_row`],
 //!   [`transpose_tile_col_to_row_widening`], [`transpose_tile_row_to_col`],
 //!   [`transpose_tile_row_to_col_widening`], [`pack_row_major_to_stb_tile`], and
@@ -16,10 +17,12 @@
 //!   [`mat_sub_into`], [`mat_axpy_in_place`], [`mat_scal_in_place`],
 //!   [`mirror_lower_to_upper_in_place`], [`mirror_upper_to_lower_in_place`], and
 //!   [`frobenius_inner`].
-//! - **Symmetric rank updates, triangular products, and matrix-free operators:** [`syr_into`],
-//!   [`syr2_into`], [`trmv_lower_in_place`], [`trmv_lower_t_in_place`],
-//!   [`compensated_gemv_into`], [`compensated_gemv_t_into`], [`compensated_symv_lower_into`],
-//!   [`gemmt_lower_into`], [`gemmt_upper_into`], blocked lower `trmm_*`, and [`LowRankPlusDiag`].
+//! - **Pre-validated matrix handles, gradual-underflow GEMV, symmetric rank updates, triangular
+//!   products, and matrix-free operators:** [`ValidatedMat`], [`ValidatedMatRef`], [`GemmRhs`],
+//!   [`gemv_gradual_into`], [`gemv_t_gradual_into`], [`syr_into`], [`syr2_into`],
+//!   [`trmv_lower_in_place`], [`trmv_lower_t_in_place`], [`compensated_gemv_into`],
+//!   [`compensated_gemv_t_into`], [`compensated_symv_lower_into`], [`gemmt_lower_into`],
+//!   [`gemmt_upper_into`], blocked lower `trmm_*`, and [`LowRankPlusDiag`].
 #![deny(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -44,22 +47,25 @@ pub mod low_rank;
 pub mod mat_ops;
 mod products;
 mod simd;
+pub mod validated;
 
 pub use blas1::{
     argmax_abs, asum, axpy, axpy_f32_to_f64, compensated_dot, dd_add_lanes_in_place,
-    dd_add_sq_lanes_in_place, dot, dot_f32, hadamard_mul_into, l1d_tile_row_stride, nrm2,
-    pack_row_major_to_stb_tile, scal, scale_into, sum, sum_f32_to_f64, transpose_tile_col_to_row,
-    transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
+    dd_add_sq_lanes_in_place, dot, dot_f32, dot_gradual, hadamard_mul_into, l1d_tile_row_stride,
+    nrm2, pack_row_major_to_stb_tile, scal, scale_into, sum, sum_f32_to_f64,
+    transpose_tile_col_to_row, transpose_tile_col_to_row_widening, transpose_tile_row_to_col,
     transpose_tile_row_to_col_widening, unpack_stb_tile_to_row_major, vec_add_in_place,
-    vec_add_into, vec_sub_in_place, vec_sub_into, weighted_dot, widen_f32_to_f64, with_fma, xpby,
+    vec_add_into, vec_sub_in_place, vec_sub_into, weighted_dot, widen_f32_to_f64, with_fma,
+    with_simd, xpby,
 };
 #[doc(hidden)]
 pub use blas2::compensated_sym_lower_residual_eft;
 pub use blas2::{
-    compensated_gemv_into, compensated_gemv_t_into, compensated_symv_lower_into, gemv, gemv_into,
-    gemv_t, gemv_t_into, ger_into, quad_form, symv_into, syr_into, syr2_into, trmv_lower_in_place,
-    trmv_lower_t_in_place, trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place,
-    trsv_upper_in_place, trsv_upper_t_in_place,
+    compensated_gemv_into, compensated_gemv_t_into, compensated_symv_lower_into, gemv,
+    gemv_gradual_into, gemv_into, gemv_t, gemv_t_gradual_into, gemv_t_into, ger_into, quad_form,
+    symv_into, syr_into, syr2_into, trmv_lower_in_place, trmv_lower_t_in_place,
+    trsv_lower_in_place, trsv_lower_t_in_place, trsv_unit_lower_in_place, trsv_upper_in_place,
+    trsv_upper_t_in_place,
 };
 pub use blas3::{
     gemm, gemm_into, gemmt_lower_into, gemmt_lower_into_with_frame, gemmt_upper_into,
@@ -81,3 +87,4 @@ pub use mat_ops::{
     frobenius_inner, mat_add, mat_add_into, mat_axpy_in_place, mat_scal_in_place, mat_sub,
     mat_sub_into, mirror_lower_to_upper_in_place, mirror_upper_to_lower_in_place,
 };
+pub use validated::{GemmRhs, ValidatedMat, ValidatedMatRef};

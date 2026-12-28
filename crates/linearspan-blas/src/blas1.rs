@@ -7,7 +7,9 @@ mod reduce;
 mod transpose;
 
 pub use eft::{dd_add_lanes_in_place, dd_add_sq_lanes_in_place};
-pub use reduce::{asum, compensated_dot, dot, dot_f32, nrm2, sum, sum_f32_to_f64, weighted_dot};
+pub use reduce::{
+    asum, compensated_dot, dot, dot_f32, dot_gradual, nrm2, sum, sum_f32_to_f64, weighted_dot,
+};
 #[doc(hidden)]
 pub use reduce::{dot_4way, ordered_dot};
 pub use transpose::{
@@ -127,6 +129,46 @@ use linearspan_core::{Error, Result};
 #[inline]
 pub fn with_fma<R>(f: impl FnOnce() -> R) -> R {
     crate::simd::with_fma(f)
+}
+
+/// Execute a safe closure `f` inside the widest runtime-supported SIMD + hardware-FMA
+/// target-feature frame (`avx512f,avx512dq,avx512vl,fma` -> `avx2,fma` on `x86_64`,
+/// `neon` on `aarch64`, or direct scalar execution on other targets and
+/// `--no-default-features` builds).
+///
+/// Unlike [`with_fma`], which intentionally stops at `avx2,fma` on `x86_64` to keep
+/// closure monomorphization lean and avoid `VF=4` vs `VF=8` autovectorization drift on
+/// short or scalar-FMA loops, `with_simd` opts into AVX-512 code generation when the
+/// host supports `avx512f + avx512dq + avx512vl + fma`.
+///
+/// # Compiler-Boundary Guarantees
+///
+/// 1. **Single-Execution & Unwind Transparency:** `f` executes strictly once with zero
+///    heap allocations, an atomic-cached runtime CPUID probe (~1 predicted branch), zero
+///    pointer or alignment preconditions on safe closures, and transparent panic unwinding.
+/// 2. **Closure Inlining Rule:** Target-feature codegen applies **only** to code inlined
+///    into `with_simd`'s `#[target_feature]` frame. Hoist `with_simd` outside hot loops,
+///    annotate the closure and helpers called inside it with `#[inline(always)]`, and pass
+///    concrete closures rather than `fn` pointers or `dyn FnOnce`.
+/// 3. **Determinism Note:** Elementwise and explicit-lane FMA loops (`f64::mul_add`) remain
+///    `0`-ULP identical across ISAs; avoid relying on compiler auto-reassociation of plain
+///    reductions if bitwise cross-ISA parity is required.
+///
+/// # Examples
+///
+/// ```
+/// use linearspan_blas::with_simd;
+///
+/// let xs = [1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+/// let out = with_simd(
+///     #[inline(always)]
+///     || xs.map(|x| x.mul_add(2.0, 1.0)),
+/// );
+/// assert_eq!(out, [3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0]);
+/// ```
+#[inline]
+pub fn with_simd<R>(f: impl FnOnce() -> R) -> R {
+    crate::simd::with_simd(f)
 }
 
 /// Internal equal-length `y <- alpha * x + y` using 4-way `f64::mul_add`.
@@ -1796,6 +1838,41 @@ mod tests {
         let unwound = std::panic::catch_unwind(|| {
             super::with_fma(|| -> f64 {
                 panic!("expected unwind through with_fma");
+            })
+        });
+        assert!(unwound.is_err());
+    }
+
+    #[test]
+    fn with_simd_preserves_zero_ulp_parity_single_execution_and_unwind() {
+        let mut calls = 0_usize;
+        let samples = [
+            (1.3_f64, 2.7, -3.1),
+            (f64::from_bits(1), f64::from_bits(1), 0.0),
+            (-0.0, -0.0, -0.0),
+            (f64::MAX, 1.0, -f64::MAX),
+            (1e154, 1e154, -1e308),
+            (f64::INFINITY, 1.0, 0.0),
+            (f64::NAN, 1.0, 2.0),
+        ];
+        let got = super::with_simd(
+            #[inline(always)]
+            || {
+                calls += 1;
+                samples.map(|(a, b, c)| a.mul_add(b, c))
+            },
+        );
+        assert_eq!(calls, 1);
+        for ((a, b, c), g) in samples.into_iter().zip(got) {
+            let want = a.mul_add(b, c);
+            assert!(
+                g.to_bits() == want.to_bits() || (g.is_nan() && want.is_nan()),
+                "with_simd mismatch on ({a:?}, {b:?}, {c:?})"
+            );
+        }
+        let unwound = std::panic::catch_unwind(|| {
+            super::with_simd(|| -> f64 {
+                panic!("expected unwind through with_simd");
             })
         });
         assert!(unwound.is_err());
