@@ -20,8 +20,8 @@ const EXPM1_F64_SAT: f64 = f64::from_bits(0xc042_b708_8723_20e1);
 const INV_LN2_16_F64: f64 = f64::from_bits(0x4037_1547_652b_82fe);
 const LN2_16_HI_F64: f64 = f64::from_bits(0x3fa6_2e42_fefa_0000);
 const NEG_LN2_16_LO_F64: f64 = f64::from_bits(0xbd3c_f79a_bc9e_3b3a);
-const RNE_SHIFT_F64_BITS: u64 = 0x4338_0000_0000_0000;
-const RNE_SHIFT_F64: f64 = f64::from_bits(RNE_SHIFT_F64_BITS);
+pub(crate) const RNE_SHIFT_F64_BITS: u64 = 0x4338_0000_0000_0000;
+pub(crate) const RNE_SHIFT_F64: f64 = f64::from_bits(RNE_SHIFT_F64_BITS);
 const BIAS_F64: u64 = 1023;
 
 const EC3_F64: f64 = f64::from_bits(0x3fc5_5555_5555_5559);
@@ -30,7 +30,7 @@ const EC5_F64: f64 = f64::from_bits(0x3f81_1111_1108_fa87);
 const EC6_F64: f64 = f64::from_bits(0x3f56_c181_f3b4_facb);
 const EC7_F64: f64 = f64::from_bits(0x3f2a_01b8_8a1a_2f1b);
 
-static EXP2_16_F64: Exp16Table<f64> = Exp16Table::<f64>::from_bits([
+pub(crate) static EXP2_16_F64: Exp16Table<f64> = Exp16Table::<f64>::from_bits([
     (0x3ff0_0000_0000_0000, 0x0000_0000_0000_0000),
     (0x3ff0_b558_6cf9_890f, 0x3c98_a62e_4adc_610b),
     (0x3ff1_72b8_3c7d_517b, 0xbc81_9041_b9d7_8a76),
@@ -57,14 +57,14 @@ const EXPM1_F32_SAT: f32 = f32::from_bits(0xc18a_a122);
 const INV_LN2_16_F32: f32 = f32::from_bits(0x41b8_aa3b);
 const LN2_16_HI_F32: f32 = f32::from_bits(0x3d31_7000);
 const NEG_LN2_16_LO_F32: f32 = f32::from_bits(0xb605_fdf4);
-const RNE_SHIFT_F32_BITS: u32 = 0x4b40_0000;
-const RNE_SHIFT_F32: f32 = f32::from_bits(RNE_SHIFT_F32_BITS);
+pub(crate) const RNE_SHIFT_F32_BITS: u32 = 0x4b40_0000;
+pub(crate) const RNE_SHIFT_F32: f32 = f32::from_bits(RNE_SHIFT_F32_BITS);
 const BIAS_F32: u32 = 127;
 
 const EC3_F32: f32 = f32::from_bits(0x3e2a_ab84);
 const EC4_F32: f32 = f32::from_bits(0x3d2a_ab5a);
 
-static EXP2_16_F32: Exp16Table<f32> = Exp16Table::<f32>::from_bits([
+pub(crate) static EXP2_16_F32: Exp16Table<f32> = Exp16Table::<f32>::from_bits([
     (0x3f80_0000, 0x0000_0000),
     (0x3f85_aac3, 0x334f_9891),
     (0x3f8b_95c2, 0xb260_aba1),
@@ -160,7 +160,7 @@ impl UnaryF32Op for Expm1F32Op {
 }
 
 #[inline(always)]
-fn exp_poly_f64<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(r: V, r2: V) -> V {
+pub(crate) fn exp_poly_f64<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(r: V, r2: V) -> V {
     let r4 = r2.mul(r2);
     r.fmadd(
         r4.fmadd(
@@ -175,12 +175,15 @@ fn exp_poly_f64<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(r: V, r2: V) -> V 
 }
 
 #[inline(always)]
-fn exp_poly_f32<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(r: V) -> V {
+pub(crate) fn exp_poly_f32<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(r: V) -> V {
     r.fmadd(r.fmadd(V::splat(EC4_F32), V::splat(EC3_F32)), V::splat(0.5))
 }
 
 #[inline(always)]
-fn scale_pow2_f64<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(y: V, k_shl4: V::Bits) -> V {
+pub(crate) fn scale_pow2_f64<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(
+    y: V,
+    k_shl4: V::Bits,
+) -> V {
     let sum_b = V::bits_shr_u4(V::bits_add(k_shl4, V::splat_bits(32 * BIAS_F64)));
     let b1 = V::bits_shr_u1(sum_b);
     let b2 = V::bits_sub(sum_b, b1);
@@ -190,7 +193,10 @@ fn scale_pow2_f64<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(y: V, k_shl4: V:
 }
 
 #[inline(always)]
-fn scale_pow2_f32<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(y: V, k_shl4: V::Bits) -> V {
+pub(crate) fn scale_pow2_f32<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(
+    y: V,
+    k_shl4: V::Bits,
+) -> V {
     let sum_b = V::bits_shr_u4(V::bits_add(k_shl4, V::splat_bits(32 * BIAS_F32)));
     let b1 = V::bits_shr_u1(sum_b);
     let b2 = V::bits_sub(sum_b, b1);

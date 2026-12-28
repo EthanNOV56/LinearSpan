@@ -17,6 +17,7 @@
 mod error;
 mod exp;
 mod ln;
+mod pow;
 mod simd;
 mod sqrt;
 
@@ -28,6 +29,10 @@ pub use exp::{
 pub use ln::{
     ln_f32_in_place, ln_f32_into, ln_f64_in_place, ln_f64_into, log1p_f32_in_place, log1p_f32_into,
     log1p_f64_in_place, log1p_f64_into,
+};
+pub use pow::{
+    pow_f32_in_place, pow_f32_into, pow_f64_in_place, pow_f64_into, pow_scalar_f32_in_place,
+    pow_scalar_f32_into, pow_scalar_f64_in_place, pow_scalar_f64_into,
 };
 pub use sqrt::{sqrt_f32_in_place, sqrt_f32_into, sqrt_f64_in_place, sqrt_f64_into};
 

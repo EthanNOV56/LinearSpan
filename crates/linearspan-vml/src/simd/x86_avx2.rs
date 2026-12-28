@@ -24,16 +24,19 @@ use std::arch::x86_64::{
     _mm256_castps128_ps256, _mm256_castsi256_pd, _mm256_castsi256_ps, _mm256_castsi256_si128,
     _mm256_cmp_pd, _mm256_cmp_ps, _mm256_cvtepi32_ps, _mm256_extracti128_si256, _mm256_fmadd_pd,
     _mm256_fmadd_ps, _mm256_fnmadd_pd, _mm256_fnmadd_ps, _mm256_insertf128_pd,
-    _mm256_insertf128_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_mul_pd, _mm256_mul_ps,
-    _mm256_or_pd, _mm256_or_ps, _mm256_permute2f128_pd, _mm256_permutevar8x32_ps,
-    _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_set1_ps, _mm256_slli_epi32,
-    _mm256_slli_epi64, _mm256_sqrt_pd, _mm256_sqrt_ps, _mm256_srli_epi32, _mm256_srli_epi64,
-    _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_epi32, _mm256_sub_epi64, _mm256_sub_pd,
-    _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpacklo_pd, _mm256_xor_pd, _mm256_xor_ps,
+    _mm256_insertf128_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_movemask_pd, _mm256_movemask_ps,
+    _mm256_mul_pd, _mm256_mul_ps, _mm256_or_pd, _mm256_or_ps, _mm256_permute2f128_pd,
+    _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd,
+    _mm256_set1_ps, _mm256_slli_epi32, _mm256_slli_epi64, _mm256_sqrt_pd, _mm256_sqrt_ps,
+    _mm256_srli_epi32, _mm256_srli_epi64, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_epi32,
+    _mm256_sub_epi64, _mm256_sub_pd, _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
+    _mm256_xor_pd, _mm256_xor_ps,
 };
 
 use super::scalar::{self, ScalarF32, ScalarF64};
-use super::{Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op};
+use super::{
+    BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op,
+};
 
 /// Runtime check for `x86_64` AVX2 + FMA support.
 #[inline]
@@ -254,6 +257,25 @@ impl SimdFloat for Avx2F64 {
     #[inline(always)]
     fn select_bits(mask: __m256d, if_true: __m256i, if_false: __m256i) -> __m256i {
         Self::select(mask, Self::from_bits(if_true), Self::from_bits(if_false)).to_bits()
+    }
+
+    #[inline(always)]
+    fn any_mask(mask: __m256d) -> bool {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let bits = unsafe { _mm256_movemask_pd(mask) };
+        bits != 0
+    }
+
+    #[inline(always)]
+    fn patch_special(
+        mask: __m256d,
+        fast_out: Self,
+        x: Self,
+        y: Self,
+        f: fn(f64, f64) -> f64,
+    ) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers.
+        Self(unsafe { patch_special_avx2_f64(mask, fast_out.0, x.0, y.0, f) })
     }
 
     #[inline(always)]
@@ -485,6 +507,25 @@ impl SimdFloat for Avx2F32 {
     }
 
     #[inline(always)]
+    fn any_mask(mask: __m256) -> bool {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        let bits = unsafe { _mm256_movemask_ps(mask) };
+        bits != 0
+    }
+
+    #[inline(always)]
+    fn patch_special(
+        mask: __m256,
+        fast_out: Self,
+        x: Self,
+        y: Self,
+        f: fn(f32, f32) -> f32,
+    ) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers.
+        Self(unsafe { patch_special_avx2_f32(mask, fast_out.0, x.0, y.0, f) })
+    }
+
+    #[inline(always)]
     fn lookup_exp_16(table: &Exp16Table<f32>, idx: __m256i) -> (Self, Self) {
         let hi_chunks = table.hi.as_chunks::<8>().0;
         let lo_chunks = table.lo.as_chunks::<8>().0;
@@ -666,6 +707,58 @@ fn storeu_ps8(dst: &mut [f32; 8], vals: __m256) {
     // SAFETY: `dst` is an exclusive mutable `[f32; 8]` (32 writable bytes, unaliased);
     // `_mm256_storeu_ps` requires no 32-byte alignment and is only invoked inside AVX2+FMA drivers.
     unsafe { _mm256_storeu_ps(ptr, vals) }
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn patch_special_avx2_f64(
+    mask: __m256d,
+    fast_out: __m256d,
+    x: __m256d,
+    y: __m256d,
+    f: fn(f64, f64) -> f64,
+) -> __m256d {
+    // SAFETY: `target_feature(enable = "avx2,fma")` is active; register-only.
+    let mut bits = unsafe { _mm256_movemask_pd(mask) } as u32;
+    let mut out = [0.0_f64; 4];
+    let mut xa = [0.0_f64; 4];
+    let mut ya = [0.0_f64; 4];
+    storeu_pd4(&mut out, fast_out);
+    storeu_pd4(&mut xa, x);
+    storeu_pd4(&mut ya, y);
+    while bits != 0 {
+        let i = bits.trailing_zeros() as usize;
+        out[i] = f(xa[i], ya[i]);
+        bits &= bits - 1;
+    }
+    loadu_pd4(&out)
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2,fma")]
+fn patch_special_avx2_f32(
+    mask: __m256,
+    fast_out: __m256,
+    x: __m256,
+    y: __m256,
+    f: fn(f32, f32) -> f32,
+) -> __m256 {
+    // SAFETY: `target_feature(enable = "avx2,fma")` is active; register-only.
+    let mut bits = unsafe { _mm256_movemask_ps(mask) } as u32;
+    let mut out = [0.0_f32; 8];
+    let mut xa = [0.0_f32; 8];
+    let mut ya = [0.0_f32; 8];
+    storeu_ps8(&mut out, fast_out);
+    storeu_ps8(&mut xa, x);
+    storeu_ps8(&mut ya, y);
+    while bits != 0 {
+        let i = bits.trailing_zeros() as usize;
+        out[i] = f(xa[i], ya[i]);
+        bits &= bits - 1;
+    }
+    loadu_ps8(&out)
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -934,4 +1027,206 @@ pub(crate) fn map_f32_in_place<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
     }
     // SAFETY: `has_avx2_fma()` verified runtime AVX2+FMA support; slice is bounds-safe.
     unsafe { map_f32_in_place_impl(buf, op) };
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn map_binary_f64_into_impl<Op: BinaryF64Op>(base: &[f64], exp: &[f64], dst: &mut [f64], op: Op) {
+    let (b8, b_tail) = base.as_chunks::<8>();
+    let (e8, e_tail) = exp.as_chunks::<8>();
+    let (d8, d_tail) = dst.as_chunks_mut::<8>();
+    for ((bb, eb), db) in b8.iter().zip(e8).zip(d8) {
+        let bc = bb.as_chunks::<4>().0;
+        let ec = eb.as_chunks::<4>().0;
+        let dc = db.as_chunks_mut::<4>().0;
+        let (r0, r1) = op.eval_pair(
+            Avx2F64(loadu_pd4(&bc[0])),
+            Avx2F64(loadu_pd4(&ec[0])),
+            Avx2F64(loadu_pd4(&bc[1])),
+            Avx2F64(loadu_pd4(&ec[1])),
+        );
+        storeu_pd4(&mut dc[0], r0.0);
+        storeu_pd4(&mut dc[1], r1.0);
+    }
+    let (b4, b_final) = b_tail.as_chunks::<4>();
+    let (e4, e_final) = e_tail.as_chunks::<4>();
+    let (d4, d_final) = d_tail.as_chunks_mut::<4>();
+    if let ([bc], [ec], [dc]) = (b4, e4, d4) {
+        let r = op.eval(Avx2F64(loadu_pd4(bc)), Avx2F64(loadu_pd4(ec)));
+        storeu_pd4(dc, r.0);
+    }
+    for ((&x, &y), z) in b_final.iter().zip(e_final).zip(d_final) {
+        *z = op.eval(ScalarF64(x), ScalarF64(y)).0;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn map_binary_f64_in_place_impl<Op: BinaryF64Op>(base: &mut [f64], exp: &[f64], op: Op) {
+    let (b8, b_tail) = base.as_chunks_mut::<8>();
+    let (e8, e_tail) = exp.as_chunks::<8>();
+    for (bb, eb) in b8.iter_mut().zip(e8) {
+        let bc = bb.as_chunks_mut::<4>().0;
+        let ec = eb.as_chunks::<4>().0;
+        let (r0, r1) = op.eval_pair(
+            Avx2F64(loadu_pd4(&bc[0])),
+            Avx2F64(loadu_pd4(&ec[0])),
+            Avx2F64(loadu_pd4(&bc[1])),
+            Avx2F64(loadu_pd4(&ec[1])),
+        );
+        storeu_pd4(&mut bc[0], r0.0);
+        storeu_pd4(&mut bc[1], r1.0);
+    }
+    let (b4, b_final) = b_tail.as_chunks_mut::<4>();
+    let (e4, e_final) = e_tail.as_chunks::<4>();
+    if let ([bc], [ec]) = (b4, e4) {
+        let r = op.eval(Avx2F64(loadu_pd4(bc)), Avx2F64(loadu_pd4(ec)));
+        storeu_pd4(bc, r.0);
+    }
+    for (x, &y) in b_final.iter_mut().zip(e_final) {
+        *x = op.eval(ScalarF64(*x), ScalarF64(y)).0;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn map_binary_f32_into_impl<Op: BinaryF32Op>(base: &[f32], exp: &[f32], dst: &mut [f32], op: Op) {
+    let (b16, b_tail) = base.as_chunks::<16>();
+    let (e16, e_tail) = exp.as_chunks::<16>();
+    let (d16, d_tail) = dst.as_chunks_mut::<16>();
+    for ((bb, eb), db) in b16.iter().zip(e16).zip(d16) {
+        let bc = bb.as_chunks::<8>().0;
+        let ec = eb.as_chunks::<8>().0;
+        let dc = db.as_chunks_mut::<8>().0;
+        let (r0, r1) = op.eval_pair(
+            Avx2F32(loadu_ps8(&bc[0])),
+            Avx2F32(loadu_ps8(&ec[0])),
+            Avx2F32(loadu_ps8(&bc[1])),
+            Avx2F32(loadu_ps8(&ec[1])),
+        );
+        storeu_ps8(&mut dc[0], r0.0);
+        storeu_ps8(&mut dc[1], r1.0);
+    }
+    let (b8, b_final) = b_tail.as_chunks::<8>();
+    let (e8, e_final) = e_tail.as_chunks::<8>();
+    let (d8, d_final) = d_tail.as_chunks_mut::<8>();
+    if let ([bc], [ec], [dc]) = (b8, e8, d8) {
+        let r = op.eval(Avx2F32(loadu_ps8(bc)), Avx2F32(loadu_ps8(ec)));
+        storeu_ps8(dc, r.0);
+    }
+    for ((&x, &y), z) in b_final.iter().zip(e_final).zip(d_final) {
+        *z = op.eval(ScalarF32(x), ScalarF32(y)).0;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn map_binary_f32_in_place_impl<Op: BinaryF32Op>(base: &mut [f32], exp: &[f32], op: Op) {
+    let (b16, b_tail) = base.as_chunks_mut::<16>();
+    let (e16, e_tail) = exp.as_chunks::<16>();
+    for (bb, eb) in b16.iter_mut().zip(e16) {
+        let bc = bb.as_chunks_mut::<8>().0;
+        let ec = eb.as_chunks::<8>().0;
+        let (r0, r1) = op.eval_pair(
+            Avx2F32(loadu_ps8(&bc[0])),
+            Avx2F32(loadu_ps8(&ec[0])),
+            Avx2F32(loadu_ps8(&bc[1])),
+            Avx2F32(loadu_ps8(&ec[1])),
+        );
+        storeu_ps8(&mut bc[0], r0.0);
+        storeu_ps8(&mut bc[1], r1.0);
+    }
+    let (b8, b_final) = b_tail.as_chunks_mut::<8>();
+    let (e8, e_final) = e_tail.as_chunks::<8>();
+    if let ([bc], [ec]) = (b8, e8) {
+        let r = op.eval(Avx2F32(loadu_ps8(bc)), Avx2F32(loadu_ps8(ec)));
+        storeu_ps8(bc, r.0);
+    }
+    for (x, &y) in b_final.iter_mut().zip(e_final) {
+        *x = op.eval(ScalarF32(*x), ScalarF32(y)).0;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn map_binary_f64_into_fallback<Op: BinaryF64Op>(
+    base: &[f64],
+    exp: &[f64],
+    dst: &mut [f64],
+    op: Op,
+) {
+    scalar::map_binary_f64_into(base, exp, dst, op);
+}
+
+#[cold]
+#[inline(never)]
+fn map_binary_f64_in_place_fallback<Op: BinaryF64Op>(base: &mut [f64], exp: &[f64], op: Op) {
+    scalar::map_binary_f64_in_place(base, exp, op);
+}
+
+#[cold]
+#[inline(never)]
+fn map_binary_f32_into_fallback<Op: BinaryF32Op>(
+    base: &[f32],
+    exp: &[f32],
+    dst: &mut [f32],
+    op: Op,
+) {
+    scalar::map_binary_f32_into(base, exp, dst, op);
+}
+
+#[cold]
+#[inline(never)]
+fn map_binary_f32_in_place_fallback<Op: BinaryF32Op>(base: &mut [f32], exp: &[f32], op: Op) {
+    scalar::map_binary_f32_in_place(base, exp, op);
+}
+
+/// Evaluate binary `op` from `(base, exp)` into `dst` using AVX2+FMA (or scalar fallback).
+#[inline]
+pub(crate) fn map_binary_f64_into<Op: BinaryF64Op>(
+    base: &[f64],
+    exp: &[f64],
+    dst: &mut [f64],
+    op: Op,
+) {
+    if !has_avx2_fma() {
+        map_binary_f64_into_fallback(base, exp, dst, op);
+        return;
+    }
+    // SAFETY: `has_avx2_fma()` verified runtime AVX2+FMA support; slices are bounds-safe.
+    unsafe { map_binary_f64_into_impl(base, exp, dst, op) };
+}
+
+/// Evaluate binary `op` in place on `base` with `exp` using AVX2+FMA (or scalar fallback).
+#[inline]
+pub(crate) fn map_binary_f64_in_place<Op: BinaryF64Op>(base: &mut [f64], exp: &[f64], op: Op) {
+    if !has_avx2_fma() {
+        map_binary_f64_in_place_fallback(base, exp, op);
+        return;
+    }
+    // SAFETY: `has_avx2_fma()` verified runtime AVX2+FMA support; slices are bounds-safe.
+    unsafe { map_binary_f64_in_place_impl(base, exp, op) };
+}
+
+/// Evaluate binary `op` from `(base, exp)` into `dst` using AVX2+FMA (or scalar fallback).
+#[inline]
+pub(crate) fn map_binary_f32_into<Op: BinaryF32Op>(
+    base: &[f32],
+    exp: &[f32],
+    dst: &mut [f32],
+    op: Op,
+) {
+    if !has_avx2_fma() {
+        map_binary_f32_into_fallback(base, exp, dst, op);
+        return;
+    }
+    // SAFETY: `has_avx2_fma()` verified runtime AVX2+FMA support; slices are bounds-safe.
+    unsafe { map_binary_f32_into_impl(base, exp, dst, op) };
+}
+
+/// Evaluate binary `op` in place on `base` with `exp` using AVX2+FMA (or scalar fallback).
+#[inline]
+pub(crate) fn map_binary_f32_in_place<Op: BinaryF32Op>(base: &mut [f32], exp: &[f32], op: Op) {
+    if !has_avx2_fma() {
+        map_binary_f32_in_place_fallback(base, exp, op);
+        return;
+    }
+    // SAFETY: `has_avx2_fma()` verified runtime AVX2+FMA support; slices are bounds-safe.
+    unsafe { map_binary_f32_in_place_impl(base, exp, op) };
 }

@@ -6,7 +6,9 @@
 //!    `#[target_feature]` drivers (`0` past-the-end reads/writes, `0`-ULP lane identity).
 //! 3. `0`-ULP bitwise differential oracle against all SIMD backends.
 
-use super::{Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op};
+use super::{
+    BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op,
+};
 
 /// Pure-safe 1-lane `f64` vector wrapper.
 #[derive(Clone, Copy)]
@@ -164,6 +166,16 @@ impl SimdFloat for ScalarF64 {
     #[inline(always)]
     fn select_bits(mask: bool, if_true: u64, if_false: u64) -> u64 {
         if mask { if_true } else { if_false }
+    }
+
+    #[inline(always)]
+    fn any_mask(mask: bool) -> bool {
+        mask
+    }
+
+    #[inline(always)]
+    fn patch_special(mask: bool, fast_out: Self, x: Self, y: Self, f: fn(f64, f64) -> f64) -> Self {
+        if mask { Self(f(x.0, y.0)) } else { fast_out }
     }
 
     #[inline(always)]
@@ -328,6 +340,16 @@ impl SimdFloat for ScalarF32 {
     }
 
     #[inline(always)]
+    fn any_mask(mask: bool) -> bool {
+        mask
+    }
+
+    #[inline(always)]
+    fn patch_special(mask: bool, fast_out: Self, x: Self, y: Self, f: fn(f32, f32) -> f32) -> Self {
+        if mask { Self(f(x.0, y.0)) } else { fast_out }
+    }
+
+    #[inline(always)]
     fn lookup_exp_16(table: &Exp16Table<f32>, idx: u32) -> (Self, Self) {
         let [hi, lo] = table.aos[(idx as usize) & 15];
         (Self(hi), Self(lo))
@@ -465,5 +487,97 @@ pub(crate) fn map_f32_in_place<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
     }
     if let [x] = tail {
         *x = op.eval(ScalarF32(*x)).0;
+    }
+}
+
+/// Evaluate binary `op` elementwise from `(base, exp)` into `dst` using `ScalarF64`.
+#[inline]
+pub(crate) fn map_binary_f64_into<Op: BinaryF64Op>(
+    base: &[f64],
+    exp: &[f64],
+    dst: &mut [f64],
+    op: Op,
+) {
+    let (b2, b_tail) = base.as_chunks::<2>();
+    let (e2, e_tail) = exp.as_chunks::<2>();
+    let (d2, d_tail) = dst.as_chunks_mut::<2>();
+    for ((bc, ec), dc) in b2.iter().zip(e2).zip(d2) {
+        let (r0, r1) = op.eval_pair(
+            ScalarF64(bc[0]),
+            ScalarF64(ec[0]),
+            ScalarF64(bc[1]),
+            ScalarF64(ec[1]),
+        );
+        dc[0] = r0.0;
+        dc[1] = r1.0;
+    }
+    if let ([x], [y], [z]) = (b_tail, e_tail, d_tail) {
+        *z = op.eval(ScalarF64(*x), ScalarF64(*y)).0;
+    }
+}
+
+/// Evaluate binary `op` elementwise in place on `base` with `exp` using `ScalarF64`.
+#[inline]
+pub(crate) fn map_binary_f64_in_place<Op: BinaryF64Op>(base: &mut [f64], exp: &[f64], op: Op) {
+    let (b2, b_tail) = base.as_chunks_mut::<2>();
+    let (e2, e_tail) = exp.as_chunks::<2>();
+    for (bc, ec) in b2.iter_mut().zip(e2) {
+        let (r0, r1) = op.eval_pair(
+            ScalarF64(bc[0]),
+            ScalarF64(ec[0]),
+            ScalarF64(bc[1]),
+            ScalarF64(ec[1]),
+        );
+        bc[0] = r0.0;
+        bc[1] = r1.0;
+    }
+    if let ([x], [y]) = (b_tail, e_tail) {
+        *x = op.eval(ScalarF64(*x), ScalarF64(*y)).0;
+    }
+}
+
+/// Evaluate binary `op` elementwise from `(base, exp)` into `dst` using `ScalarF32`.
+#[inline]
+pub(crate) fn map_binary_f32_into<Op: BinaryF32Op>(
+    base: &[f32],
+    exp: &[f32],
+    dst: &mut [f32],
+    op: Op,
+) {
+    let (b2, b_tail) = base.as_chunks::<2>();
+    let (e2, e_tail) = exp.as_chunks::<2>();
+    let (d2, d_tail) = dst.as_chunks_mut::<2>();
+    for ((bc, ec), dc) in b2.iter().zip(e2).zip(d2) {
+        let (r0, r1) = op.eval_pair(
+            ScalarF32(bc[0]),
+            ScalarF32(ec[0]),
+            ScalarF32(bc[1]),
+            ScalarF32(ec[1]),
+        );
+        dc[0] = r0.0;
+        dc[1] = r1.0;
+    }
+    if let ([x], [y], [z]) = (b_tail, e_tail, d_tail) {
+        *z = op.eval(ScalarF32(*x), ScalarF32(*y)).0;
+    }
+}
+
+/// Evaluate binary `op` elementwise in place on `base` with `exp` using `ScalarF32`.
+#[inline]
+pub(crate) fn map_binary_f32_in_place<Op: BinaryF32Op>(base: &mut [f32], exp: &[f32], op: Op) {
+    let (b2, b_tail) = base.as_chunks_mut::<2>();
+    let (e2, e_tail) = exp.as_chunks::<2>();
+    for (bc, ec) in b2.iter_mut().zip(e2) {
+        let (r0, r1) = op.eval_pair(
+            ScalarF32(bc[0]),
+            ScalarF32(ec[0]),
+            ScalarF32(bc[1]),
+            ScalarF32(ec[1]),
+        );
+        bc[0] = r0.0;
+        bc[1] = r1.0;
+    }
+    if let ([x], [y]) = (b_tail, e_tail) {
+        *x = op.eval(ScalarF32(*x), ScalarF32(*y)).0;
     }
 }

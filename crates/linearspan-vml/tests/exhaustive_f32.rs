@@ -7,7 +7,10 @@
 //! - Exact IEEE-754 special-value, signed-zero (`-0.0`), overflow/underflow transition,
 //!   and `NaN` propagation behavior.
 
-use linearspan_vml::{exp_f32_into, expm1_f32_into, ln_f32_into, log1p_f32_into, sqrt_f32_into};
+use linearspan_vml::{
+    exp_f32_into, expm1_f32_into, ln_f32_into, log1p_f32_into, pow_f32_into, pow_scalar_f32_into,
+    sqrt_f32_into,
+};
 
 #[cfg(not(miri))]
 const CHUNK: usize = 4096;
@@ -210,5 +213,111 @@ fn f32_boundary_neighborhoods_and_strided_sweep() {
         assert_eq!(ln_f32_into(&samples, &mut dst), Ok(()));
         assert_eq!(log1p_f32_into(&samples, &mut dst), Ok(()));
         assert_eq!(sqrt_f32_into(&samples, &mut dst), Ok(()));
+    }
+}
+
+#[test]
+fn pow_f32_strided_and_boundary_oracle_under_one_ulp() {
+    let exponents: &[f32] = &[
+        0.0, -0.0, 1.0, 2.0, -1.0, 0.5, -0.5, 1.5, -2.3, 3.0, -3.0, 0.125, 10.0, -10.0, 127.0,
+        -127.0,
+    ];
+
+    let anchors: &[u32] = &[
+        0x0000_0000, // +0.0 & smallest positive subnormals
+        0x0080_0000, // MIN_POSITIVE
+        0x3f00_0000, // 0.5
+        0x3f80_0000, // 1.0
+        0x4000_0000, // 2.0
+        0x7f7f_ffff, // f32::MAX / +Inf / NaN boundary
+        0x8000_0000, // -0.0
+        0xbf80_0000, // -1.0
+        0xc000_0000, // -2.0
+    ];
+
+    let radius: u32 = if cfg!(miri) { 2 } else { 64 };
+    let mut bases = Vec::new();
+    for &anchor in anchors {
+        let lo = anchor.saturating_sub(radius);
+        let hi = anchor.saturating_add(radius);
+        for bits in lo..=hi {
+            bases.push(f32::from_bits(bits));
+        }
+    }
+
+    #[cfg(not(miri))]
+    {
+        // Strided sweep across positive and negative binary32 bit patterns (brisk in release & debug).
+        let stride: u64 = if cfg!(debug_assertions) {
+            262_147
+        } else {
+            65_537
+        };
+        let mut bits: u64 = 0;
+        while bits <= u64::from(u32::MAX) {
+            bases.push(f32::from_bits(bits as u32));
+            bits += stride;
+        }
+    }
+
+    let n = bases.len();
+    let mut tier1 = vec![0.0_f32; n];
+    let mut tier2 = vec![0.0_f32; n];
+
+    for &e in exponents {
+        let exp_slice = vec![e; n];
+        assert_eq!(pow_f32_into(&bases, &exp_slice, &mut tier1), Ok(()));
+        assert_eq!(pow_scalar_f32_into(&bases, e, &mut tier2), Ok(()));
+
+        for ((&x, &g1), &g2) in bases.iter().zip(&tier1).zip(&tier2) {
+            // Tier-1 == Tier-2 mechanical 0-ULP identity.
+            if g1.is_nan() {
+                assert!(g2.is_nan(), "pow_f32({x:?}, {e:?}) tier2 mismatch");
+            } else {
+                assert_eq!(
+                    g1.to_bits(),
+                    g2.to_bits(),
+                    "pow_f32({x:?}, {e:?}) tier1!=tier2: 0x{:08x} vs 0x{:08x}",
+                    g1.to_bits(),
+                    g2.to_bits()
+                );
+            }
+
+            #[cfg(not(miri))]
+            {
+                if e == 0.0 || x == 1.0 {
+                    assert_eq!(g1.to_bits(), 1.0_f32.to_bits());
+                } else if x.is_nan() {
+                    assert!(g1.is_nan());
+                } else if e == 1.0 {
+                    assert_eq!(g1.to_bits(), x.to_bits());
+                } else if e == 2.0 {
+                    assert_eq!(g1.to_bits(), (x * x).to_bits());
+                } else if x.is_finite() && x > 0.0 {
+                    let ref64 = f64::from(x).powf(f64::from(e));
+                    let f32_overflow_thresh = f64::from_bits(0x47ef_ffff_f000_0000); // (2 - 2^-24) * 2^127
+                    let f32_max_ulp = f64::from_bits(0x4670_0000_0000_0000); // 2^104
+                    let f32_half_min_sub = f64::from_bits(0x3690_0000_0000_0000); // 2^-150
+                    if ref64 >= f32_overflow_thresh + f32_max_ulp {
+                        assert_eq!(g1, f32::INFINITY, "pow_f32({x:?}, {e:?}) overflow");
+                    } else if ref64 >= f32_overflow_thresh - f32_max_ulp {
+                        assert!(
+                            g1 == f32::INFINITY || g1 == f32::MAX,
+                            "pow_f32({x:?}, {e:?}) near overflow: got {g1:?}, ref64 {ref64:?}"
+                        );
+                    } else if ref64 < f32_half_min_sub * 0.5 {
+                        assert_eq!(g1.to_bits(), 0, "pow_f32({x:?}, {e:?}) underflow");
+                    } else {
+                        let ulp = ulp_f32_vs_f64(g1, ref64);
+                        assert!(
+                            ulp < 1.0,
+                            "pow_f32(0x{:08x}={x:?}, 0x{:08x}={e:?}): got {g1:?}, ref64 {ref64:?}, ulp {ulp}",
+                            x.to_bits(),
+                            e.to_bits()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -41,3 +41,10 @@ pub(crate) fn check_len(src_len: usize, dst_len: usize) -> Result<()> {
     }
     Ok(())
 }
+
+/// Validate that `base`, `exp`, and `dst` have identical lengths before any write occurs.
+#[inline]
+pub(crate) fn check_binary_len(base_len: usize, exp_len: usize, dst_len: usize) -> Result<()> {
+    check_len(base_len, dst_len)?;
+    check_len(exp_len, dst_len)
+}

@@ -265,6 +265,16 @@ pub(crate) trait SimdFloat: Copy + Sized {
     fn mask_or(a: Self::Mask, b: Self::Mask) -> Self::Mask;
     fn select(mask: Self::Mask, if_true: Self, if_false: Self) -> Self;
     fn select_bits(mask: Self::Mask, if_true: Self::Bits, if_false: Self::Bits) -> Self::Bits;
+    /// Returns `true` if any lane in `mask` is active.
+    fn any_mask(mask: Self::Mask) -> bool;
+    /// Replace every active lane `i` of `fast_out` with `f(x[i], y[i])`.
+    fn patch_special(
+        mask: Self::Mask,
+        fast_out: Self,
+        x: Self,
+        y: Self,
+        f: fn(Self::Scalar, Self::Scalar) -> Self::Scalar,
+    ) -> Self;
 
     /// Gather `(T_hi[j], T_lo[j])` from a 16-entry Tang `2^{j/16}` table (`j in 0..16`).
     fn lookup_exp_16(table: &Exp16Table<Self::Scalar>, idx: Self::Bits) -> (Self, Self);
@@ -295,6 +305,38 @@ pub(crate) trait UnaryF32Op: Copy {
     #[inline(always)]
     fn eval_pair<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(self, x0: V, x1: V) -> (V, V) {
         (self.eval(x0), self.eval(x1))
+    }
+}
+
+/// Polymorphic binary `f64` kernel evaluated across vector and scalar tail lanes inside a
+/// single `#[target_feature]` driver.
+pub(crate) trait BinaryF64Op: Copy {
+    fn eval<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(self, x: V, y: V) -> V;
+    #[inline(always)]
+    fn eval_pair<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(
+        self,
+        x0: V,
+        y0: V,
+        x1: V,
+        y1: V,
+    ) -> (V, V) {
+        (self.eval(x0, y0), self.eval(x1, y1))
+    }
+}
+
+/// Polymorphic binary `f32` kernel evaluated across vector and scalar tail lanes inside a
+/// single `#[target_feature]` driver.
+pub(crate) trait BinaryF32Op: Copy {
+    fn eval<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(self, x: V, y: V) -> V;
+    #[inline(always)]
+    fn eval_pair<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(
+        self,
+        x0: V,
+        y0: V,
+        x1: V,
+        y1: V,
+    ) -> (V, V) {
+        (self.eval(x0, y0), self.eval(x1, y1))
     }
 }
 
@@ -366,6 +408,34 @@ fn isa_tag() -> u8 {
     }
 }
 
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_f64_into_scalar<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op: Op) {
+    scalar::map_f64_into(src, dst, op);
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_f64_in_place_scalar<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
+    scalar::map_f64_in_place(buf, op);
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_f32_into_scalar<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op: Op) {
+    scalar::map_f32_into(src, dst, op);
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_f32_in_place_scalar<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
+    scalar::map_f32_in_place(buf, op);
+}
+
 /// Dispatch an out-of-place `f64` VML kernel over equal-length slices.
 #[inline]
 pub(crate) fn dispatch_f64_into<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op: Op) {
@@ -382,7 +452,7 @@ pub(crate) fn dispatch_f64_into<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op
             ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
                 x86_avx2::map_f64_into(src, dst, op);
             }
-            _ => scalar::map_f64_into(src, dst, op),
+            _ => dispatch_f64_into_scalar(src, dst, op),
         }
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -390,7 +460,7 @@ pub(crate) fn dispatch_f64_into<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op
         if isa_tag() == ISA_NEON {
             aarch64_neon::map_f64_into(src, dst, op);
         } else {
-            scalar::map_f64_into(src, dst, op);
+            dispatch_f64_into_scalar(src, dst, op);
         }
     }
     #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -415,7 +485,7 @@ pub(crate) fn dispatch_f64_in_place<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
             ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
                 x86_avx2::map_f64_in_place(buf, op);
             }
-            _ => scalar::map_f64_in_place(buf, op),
+            _ => dispatch_f64_in_place_scalar(buf, op),
         }
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -423,7 +493,7 @@ pub(crate) fn dispatch_f64_in_place<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
         if isa_tag() == ISA_NEON {
             aarch64_neon::map_f64_in_place(buf, op);
         } else {
-            scalar::map_f64_in_place(buf, op);
+            dispatch_f64_in_place_scalar(buf, op);
         }
     }
     #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -448,7 +518,7 @@ pub(crate) fn dispatch_f32_into<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op
             ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
                 x86_avx2::map_f32_into(src, dst, op);
             }
-            _ => scalar::map_f32_into(src, dst, op),
+            _ => dispatch_f32_into_scalar(src, dst, op),
         }
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -456,7 +526,7 @@ pub(crate) fn dispatch_f32_into<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op
         if isa_tag() == ISA_NEON {
             aarch64_neon::map_f32_into(src, dst, op);
         } else {
-            scalar::map_f32_into(src, dst, op);
+            dispatch_f32_into_scalar(src, dst, op);
         }
     }
     #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -481,7 +551,7 @@ pub(crate) fn dispatch_f32_in_place<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
             ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
                 x86_avx2::map_f32_in_place(buf, op);
             }
-            _ => scalar::map_f32_in_place(buf, op),
+            _ => dispatch_f32_in_place_scalar(buf, op),
         }
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
@@ -489,11 +559,191 @@ pub(crate) fn dispatch_f32_in_place<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
         if isa_tag() == ISA_NEON {
             aarch64_neon::map_f32_in_place(buf, op);
         } else {
-            scalar::map_f32_in_place(buf, op);
+            dispatch_f32_in_place_scalar(buf, op);
         }
     }
     #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         scalar::map_f32_in_place(buf, op);
+    }
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_binary_f64_into_scalar<Op: BinaryF64Op>(
+    base: &[f64],
+    exp: &[f64],
+    dst: &mut [f64],
+    op: Op,
+) {
+    scalar::map_binary_f64_into(base, exp, dst, op);
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_binary_f64_in_place_scalar<Op: BinaryF64Op>(base: &mut [f64], exp: &[f64], op: Op) {
+    scalar::map_binary_f64_in_place(base, exp, op);
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_binary_f32_into_scalar<Op: BinaryF32Op>(
+    base: &[f32],
+    exp: &[f32],
+    dst: &mut [f32],
+    op: Op,
+) {
+    scalar::map_binary_f32_into(base, exp, dst, op);
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_binary_f32_in_place_scalar<Op: BinaryF32Op>(base: &mut [f32], exp: &[f32], op: Op) {
+    scalar::map_binary_f32_in_place(base, exp, op);
+}
+
+/// Dispatch an out-of-place binary `f64` VML kernel over equal-length slices.
+#[inline]
+pub(crate) fn dispatch_binary_f64_into<Op: BinaryF64Op>(
+    base: &[f64],
+    exp: &[f64],
+    dst: &mut [f64],
+    op: Op,
+) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let n = base.len();
+        match isa_tag() {
+            ISA_AVX512 if n >= x86_avx512::Avx512F64::LANES => {
+                x86_avx512::map_binary_f64_into(base, exp, dst, op);
+            }
+            ISA_AVX512_HEAVY_0X55 if n >= AVX512_HEAVY_MIN_ELEMS => {
+                x86_avx512::map_binary_f64_into(base, exp, dst, op);
+            }
+            ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
+                x86_avx2::map_binary_f64_into(base, exp, dst, op);
+            }
+            _ => dispatch_binary_f64_into_scalar(base, exp, dst, op),
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if isa_tag() == ISA_NEON {
+            aarch64_neon::map_binary_f64_into(base, exp, dst, op);
+        } else {
+            dispatch_binary_f64_into_scalar(base, exp, dst, op);
+        }
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        scalar::map_binary_f64_into(base, exp, dst, op);
+    }
+}
+
+/// Dispatch an in-place binary `f64` VML kernel over equal-length slices.
+#[inline]
+pub(crate) fn dispatch_binary_f64_in_place<Op: BinaryF64Op>(base: &mut [f64], exp: &[f64], op: Op) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let n = base.len();
+        match isa_tag() {
+            ISA_AVX512 if n >= x86_avx512::Avx512F64::LANES => {
+                x86_avx512::map_binary_f64_in_place(base, exp, op);
+            }
+            ISA_AVX512_HEAVY_0X55 if n >= AVX512_HEAVY_MIN_ELEMS => {
+                x86_avx512::map_binary_f64_in_place(base, exp, op);
+            }
+            ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
+                x86_avx2::map_binary_f64_in_place(base, exp, op);
+            }
+            _ => dispatch_binary_f64_in_place_scalar(base, exp, op),
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if isa_tag() == ISA_NEON {
+            aarch64_neon::map_binary_f64_in_place(base, exp, op);
+        } else {
+            dispatch_binary_f64_in_place_scalar(base, exp, op);
+        }
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        scalar::map_binary_f64_in_place(base, exp, op);
+    }
+}
+
+/// Dispatch an out-of-place binary `f32` VML kernel over equal-length slices.
+#[inline]
+pub(crate) fn dispatch_binary_f32_into<Op: BinaryF32Op>(
+    base: &[f32],
+    exp: &[f32],
+    dst: &mut [f32],
+    op: Op,
+) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let n = base.len();
+        match isa_tag() {
+            ISA_AVX512 if n >= x86_avx512::Avx512F32::LANES => {
+                x86_avx512::map_binary_f32_into(base, exp, dst, op);
+            }
+            ISA_AVX512_HEAVY_0X55 if n >= AVX512_HEAVY_MIN_ELEMS => {
+                x86_avx512::map_binary_f32_into(base, exp, dst, op);
+            }
+            ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
+                x86_avx2::map_binary_f32_into(base, exp, dst, op);
+            }
+            _ => dispatch_binary_f32_into_scalar(base, exp, dst, op),
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if isa_tag() == ISA_NEON {
+            aarch64_neon::map_binary_f32_into(base, exp, dst, op);
+        } else {
+            dispatch_binary_f32_into_scalar(base, exp, dst, op);
+        }
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        scalar::map_binary_f32_into(base, exp, dst, op);
+    }
+}
+
+/// Dispatch an in-place binary `f32` VML kernel over equal-length slices.
+#[inline]
+pub(crate) fn dispatch_binary_f32_in_place<Op: BinaryF32Op>(base: &mut [f32], exp: &[f32], op: Op) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let n = base.len();
+        match isa_tag() {
+            ISA_AVX512 if n >= x86_avx512::Avx512F32::LANES => {
+                x86_avx512::map_binary_f32_in_place(base, exp, op);
+            }
+            ISA_AVX512_HEAVY_0X55 if n >= AVX512_HEAVY_MIN_ELEMS => {
+                x86_avx512::map_binary_f32_in_place(base, exp, op);
+            }
+            ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
+                x86_avx2::map_binary_f32_in_place(base, exp, op);
+            }
+            _ => dispatch_binary_f32_in_place_scalar(base, exp, op),
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if isa_tag() == ISA_NEON {
+            aarch64_neon::map_binary_f32_in_place(base, exp, op);
+        } else {
+            dispatch_binary_f32_in_place_scalar(base, exp, op);
+        }
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        scalar::map_binary_f32_in_place(base, exp, op);
     }
 }
