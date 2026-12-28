@@ -7,38 +7,48 @@
 [0.1.0](release-readiness.md) established the initial pure-Rust linear
 algebra release. Through `0.1.5` (`5c25ac7`, formally verified at Wave 6
 snapshot [`2e254fc`](verification/snapshots/2026-12-26_2e254fca682f_x86_64/summary.md))
-and the post-`0.1.5` Waves 1–7 cycle (through `7f4f142` / `5e46150` /
-`6d5bb4e` / `a04edb8`, MSRV **`1.89.0`**, **8 workspace crates across
-the 4-layer DAG**: 7 publishable crates + private `linearspan-bench`),
-the workspace builds on the `0.1.4` (`7eec374`) inventory (**181
-distinct mathematical operations**, **721 documented public items**)
-and adds triangular-output `gemmt`, `LowRankWoodbury`,
-`WeightedOrthogonalProjector` (with zero-alloc
-`WeightedOrthogonalProjectorView` and `build_full_rank`), `aarch64` NEON
-and portable runtime-dispatched `x86_64` AVX-512 L1/L2/L3 microkernels
-(`#24`, extended in Wave 7 with direct/tall ZMM GEMM, L2-pinned 4T
-GEMM, ZMM `trsm`/`trmm`, and FMA-balanced `dot2_16way`), 4T+ look-ahead
-tile DAG Cholesky and LU (`#25`) with portable Brent critical-path
-scheduling and zero-allocation adaptive backoff (`#38`), relaxed
-supernodal BLAS-3 sparse Cholesky (`#26`), 2-stage Successive Band
-Reduction (`#27`), certified 3-tier `LowRankPlusDiag::quad_form` +
-sample-partitioned row-major Gram (`#39`), fused micro-tile transposes
-(`#41`), cross-ISA `0`-ULP `Tree-16` deterministic reductions and fused
-`f32 -> f64` kernels (`#42`), public `with_fma` (`#44`), 35-limb
-`ExactAccumulator` + Dekker-safe non-FMA `two_prod` + SIMD EFT lanes +
-bit-preserving `RowMajor <-> STb` tile pack/unpack + `SmallQr`/`gram_xtx`
-frame APIs (`#46`), optional default-OFF pure-Rust `linearspan-fft`
-(`#45`, [`ADR-003`](decisions/ADR-003-pure-rust-fft-sibling-crate.md),
-with packed Radix-8 Stockham, set-skewed L1d ping-pong, L2 tile-batched
-`ColMajor`, and SIMD Bailey), zero-dependency orthogonal `linearspan-vml`
-(`#43`, [`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md),
-with in-register Tang $2^{j/16}$ `exp`/`expm1` and `vpermi2q`
-`LN_16_F64` tables), and the bounded `<= 16 MiB` thread-local
-`Workspace` pool (**`427/427`** live oracle and benchmark
-`[api_coverage]` ratchet, `0` tracked gaps, `23` audited `unsafe`
-files). Focus next on the open mathematical and ergonomic backlog
-contracts below (starting with Track 1 ergonomics and Track 3
-factorizations). Application maintainers test their own integrations.
+and the post-`0.1.5` Waves 1–8 cycle (through `9da817d`, MSRV **`1.89.0`**,
+**8 workspace crates across the 4-layer DAG**: 7 publishable crates +
+private `linearspan-bench`), the workspace builds on the `0.1.4`
+(`7eec374`) inventory (**181 distinct mathematical operations**, **721
+documented public items**) and adds triangular-output `gemmt`,
+`LowRankWoodbury`, `WeightedOrthogonalProjector` (with zero-alloc
+`WeightedOrthogonalProjectorView`, `build_full_rank`, and
+`project_mat_in_place_with_frame`), `aarch64` NEON and portable
+runtime-dispatched `x86_64` AVX-512 L1/L2/L3 microkernels (`#24`,
+extended in Waves 7–8 with direct/tall ZMM GEMM, L2-pinned 4T GEMM, ZMM
+`trsm`/`trmm`, FMA-balanced `dot2_16way`, and license-gated ZMM tile
+transpose `#47`), 4T+ look-ahead tile DAG Cholesky and LU (`#25`) with
+portable Brent critical-path scheduling and zero-allocation adaptive
+backoff (`#38`), relaxed supernodal BLAS-3 sparse Cholesky (`#26`) with
+iteration-0 zero-alloc `SparseSelInv::from_symbolic` and chordal-fill
+off-diagonal flushing (`#49`), 2-stage Successive Band Reduction (`#27`),
+certified 3-tier `LowRankPlusDiag::quad_form` + sample-partitioned
+row-major Gram (`#39`), fused micro-tile transposes (`#41`, `#47`),
+cross-ISA `0`-ULP `Tree-16` deterministic reductions and fused
+`f32 -> f64` kernels (`#42`), public `with_fma` (`#44`) & `with_simd`
+(`#52`), 35-limb `ExactAccumulator` + Dekker-safe non-FMA `two_prod` +
+`two_sqr_fma`/`two_prod_in_range` + SIMD EFT lanes + `Vec`-backed
+row-major `Mat` + `RowMajor <-> STb` tile pack/unpack +
+`SmallQr`/`gram_xtx` frame APIs (`#46`, `#48`), gradual-underflow
+`dot_gradual`/`gemv[_t]_gradual_into`/`sum_triple_products_gradual`
+(`#50`), pre-validated `ValidatedMatRef`/`ValidatedMat`/`GemmRhs`
+handles (`#51`), cold `run_scalar` + `.text` symbol-size slimming and
+`tools/policy/check_text_sizes.py` (`#53`), optional default-OFF
+pure-Rust `linearspan-fft` (`#45`,
+[`ADR-003`](decisions/ADR-003-pure-rust-fft-sibling-crate.md), with
+packed Radix-8 Stockham, set-skewed L1d ping-pong, L2 tile-batched
+`ColMajor`, and SIMD Bailey), zero-dependency orthogonal
+`linearspan-vml` (`#43`, `#52`,
+[`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md), 28
+functions including in-register Tang $2^{j/16}$ `exp`/`expm1`,
+`vpermi2q` `LN_16_F64`, and `< 0.53 ULP` SIMD `pow`/`pow_scalar`), and
+the bounded `<= 16 MiB` thread-local `Workspace` pool (**`454/454`**
+live oracle and benchmark `[api_coverage]` ratchet, `0` tracked gaps,
+`23` audited `unsafe` files). Focus next on the open mathematical and
+ergonomic backlog contracts below (starting with Track 1 ergonomics and
+Track 3 factorizations). Application maintainers test their own
+integrations.
 
 ## After 0.1.0
 
@@ -128,7 +138,7 @@ At the Wave 6 quiet-machine Linux `x86_64` formal release snapshot
   `wave4` (Woodbury & `WeightedOrthogonalProjector`) `22/22` wins
   (`0.303×` geomean); `pipelines` `7/7` wins (`1.47×–2.45×` vs `faer`,
   `3.60×` 4T scaling, `+1.92 MiB` 4T `VmHWM` burst delta).
-- **Post-`v0.1.5` Waves 1–7 (`81bf04a` through `7f4f142` / `5e46150` / `6d5bb4e` / `a04edb8`, MSRV `1.89.0`, 8 workspace crates):**
+- **Post-`v0.1.5` Waves 1–8 (`81bf04a` through `9da817d`, MSRV `1.89.0`, 8 workspace crates):**
   - **Wave 1 (`#38` & `#39`):** Shipped zero-`callq fma` small triangular/Cholesky paths (`52b118d`, `d=20` `trsm`/`trmm`/`trmv` `1.43×–2.34×`), certified 3-tier `LowRankPlusDiag::quad_form` + compact-`K` `matvec` (`1a7d07b`, `quad_form` `27.9×–53.8×`, `ColMajor matvec` `4.35×`), sample-partitioned row-major Gram (`3a60447`, `10k×64` 4T `1.72×`, `10001×65` 4T `2.01×`, `1.05×` parity with `ColMajor`), smooth tall-skinny `ColPivQr` & `ThinSvd` blocking (`73896a4`, `1.09×–1.86×`), and portable Brent critical-path DAG scheduling + `DagSignal`/`DagBackoff` + `ThroughputTracker` steering (`0d650db`).
   - **Wave 2 (`MSRV 1.89`, `#41`, `#42`):** Bumped workspace MSRV `1.88 -> 1.89` with `miri-avx512` recipe (`c7484a3`), split `blas1` and `simd/packing` into sibling modules (`bb48b28`), shipped fused AVX2/NEON micro-tile transposes (`d7b8e9a`, Sweep 5 `16/16` wins, `2.29×` geomean, `ld=65536/65537` `0.938×–0.993×`), and added `0`-ULP `Tree-16` deterministic reductions & fused `f32 -> f64` kernels (`b882239`: `sum`, `asum`, `nrm2`, `sum_f32_to_f64`, `axpy_f32_to_f64`; `[api_coverage]` ratcheted to **`352/352`, `0` gaps**).
   - **Wave 3 (`#24` `x86_64` AVX-512 + BLAS-3 polish, `3ec1e96` / `926abca`):** Shipped runtime-dispatched `avx512f+dq+vl+fma` L1/L2/L3 backend (ZMM `16×8`/`16×6` BLIS, 2-phase shared-`pack_a` + dynamic `task_nc` parallel BLIS, roofline `use_avx512_blas3`, fused `<CHECK>` packing, `Tree-16` AVX-512 & AVX2 kernels, and `926abca` tightened `seq_scratch_elems_512` preserving the `16 MiB` `linearspan-sparse` `3d_24x24x24` TLS cap). On 3-run paired medians vs `faer 0.23.2` (`AMD Ryzen 7 7800X3D`), Wave 3B beats Wave 0 across `1T GEMM 128/256/512` (`1.103× / 0.940× [WIN] / 1.053×`), `4T GEMM 128/256/512/1024` (`0.953× [WIN] / 1.091× / 1.178× / 1.160×`), `4T Cholesky 128/512/1024` (`0.694× / 0.705× / 0.746×`), `4T LU 128/512/1024` (`0.388× / 0.417× / 0.359×`), `mat_add`/`mat_axpy` (`0.727×–0.927×`), and `Sweep 5 tile-transpose` (`0.349×–0.397×`).
@@ -141,11 +151,20 @@ At the Wave 6 quiet-machine Linux `x86_64` formal release snapshot
     - **FFT (`6d5bb4e`):** Added sequential `tw8_v8` packed pure-SSA Radix-8 Stockham, 64B-aligned set-skewed ping-pong scratch (`+2/+4/+6/+8` curing 38-way `4096 B` L1d set conflicts), L2 tile-batched `ColMajor` (`batch 1024×64` `1.94×`, `4096×32` `1.87×`), and full SIMD Bailey (`n=65536` `2.20×` vs Pre-W7, `4.22×` vs ref; `22/22` wins, `0/22` regressions).
     - **VML (`a04edb8`):** Added in-register `vpermi2q`/`vpermi2d` Tang $2^{j/16}$ `exp`/`expm1` (`exp_f64` `+14%..+28%`, `expm1_f64` `+18%..+20%`), 16-entry in-register `vpermi2q` `LN_16_F64` (`6` ZMMs, `0` loads, `0` divisions: `ln_f64` `+22%..+23%` / `4.00×` vs `std`, `log1p_f64` `+11%..+16%` / `4.12×` vs `std`), 2× lockstep `eval_pair`, 4× `sqrt` unrolling (`sqrt_f32` `9.55×`), and Miri-clean `vcmppd`/`vcmpps` masking.
     - **Verification Sign-Off (live Zen 4 `7800X3D`, quiet-host CPU `10.2%–14.2% < 15%`):** All 8 workspace crates pass `fmt`, strict `clippy -D warnings` (incl. `linearspan --all-features`), `lint-no-simd`, `doc-check`, **`cargo +1.89 check`**, and `check_policy.py` **`7/7`** (`23` audited `unsafe` files, `262` `.rs` files, max prod LOC `1,547 <= 1,550`, **`427/427` `[api_coverage]` `0` gaps**). Live oracles: `zero_alloc_{arena,blas,dense,fft,vml}` `CountingAllocator == 0`; **`exhaustive_f32` PASS (all `4,294,967,296` `f32` bits `< 1.0 ULP` / `sqrt == 0.0`, `83.81s`)**; `--oracles` ALL PASS (`NIST 6/6`, `faer 13/13`, `API cov 17/17`, `AMD 4`); `--scipy` ALL PASS (`NumPy/SciPy 92/92`, `Analytic 25/25`, Wave 4 `15` Fraction RNE, `scipy.fft <= 2.06e-15`, VML `262,144`-pt 110-digit Decimal **`exp 0.7302`, `expm1 0.5485`, `ln 0.5000`, `log1p 0.5053`, `sqrt 0.0000` ULP**). Strict-provenance Miri (`-Zmiri-strict-provenance`, `rustc 1.103.0-nightly`): **10/10 suites 100% PASS, `0` UB, `0` unsupported shims** — `linearspan-vml` (`x64 5/5` + `zero_alloc_vml`, `avx2 5/5`, **`avx512 5/5`**), `linearspan-fft` (`x64 13/13` + `zero_alloc_fft`, `avx2 13/13`, **`avx512 13/13`**), and `linearspan-blas` (`zero_alloc_blas` + Wave 7.1 `10/10` across `x64`, `avx2`, **`avx512`**), alongside Wave 4–6 `miri-core` (`103/103` + `zero_alloc_arena`, `0` UB).
+  - **Wave 8 + 8.1 Downstream Polish, SIMD `pow*`, Pre-Validated Handles & `.text`/iCache Discipline (`9e8704d` through `9da817d`, `#47`–`#53`):**
+    - **`#47` Portable ZMM Tile Transpose (`99d926f`, `9da817d`):** Gated ZMM transpose volume by `cpuid_has_heavy_avx512_license()` (`128` elements on heavy-P2 CPUs vs `64` on zero-downclock AVX-512), L1d-blocked `nrows % 8` tails, and cached AVX2/AVX-512 dispatch; measured quiet-host `col_to_row f64 8×8` **`40.5 ns`** (`1.88×` vs ref), `16×8` **`50.4 ns`** (`2.81×` vs ref), `64×64` **`632.7 ns`** (**`7.55×` vs ref**, `+9%` vs W7.1), and `row_to_col_widen 64×64` **`510.5 ns`** (`8.80×` vs ref).
+    - **`#48` Core/Dense Hot-Path Ergonomics (`9e8704d`, `659a434`):** Marked core EFT ops `#[inline(always)]`, added `two_sqr_fma` and `two_prod_in_range`, added `Vec`-backed row-major `Mat` constructors, inlined `SmallQr::solve_ls_mat` helpers, and added `WeightedOrthogonalProjectorView::project_mat_in_place_with_frame`.
+    - **`#49` Sparse SelInv Robustness & Iteration-0 Zero-Alloc (`793ac56`, `f48ef51`):** Flushed decaying chordal-fill off-diagonal Takahashi entries cleanly to `0.0` while enforcing strict fail-closed `Error::NumericalInstability` on `z_kk <= 0.0` diagonals, and exposed `SparseSelInv::from_symbolic` (iteration-0 `CountingAllocator == 0` verified in `zero_alloc_sparse`).
+    - **`#50` Gradual-Underflow BLAS-1/2 (`cd5d1f5`):** Added `dot_gradual`, `gemv_gradual_into`, `gemv_t_gradual_into`, and `sum_triple_products_gradual` handling subnormal gradual underflow without spurious failures.
+    - **`#51` Pre-Validated Matrix Handles (`cd5d1f5`):** Added `ValidatedMatRef`, `ValidatedMat`, and `GemmRhs` caching 1-byte `MatrixRangeClass` (`Ordinary` / `SubOrdinary` / `Extreme`) once on construction with `0`-ULP bitwise parity to top-level entry points: measured **`1.63×–1.86×`** on repeated `gemv_into ×100` (`256×256`, `2048×512`, `50000×20`) and **`1.06×–1.14×`** on `gram_xtwx_into 50000×20` (`validated_w8.tsv`, `8/8` pass).
+    - **`#52` Public `with_simd` & VML Phase-2 `pow*` (`cd5d1f5`, `fb82861`, [`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md)):** Added public `with_simd` runtime dispatch seam and 8 `< 1.0 ULP` zero-dep SIMD `pow_{f64,f32}_{into,in_place}` & `pow_scalar_{f64,f32}_{into,in_place}` kernels (`pow_f64` **`0.5297 ULP`**, `pow_f32` **`0.5272 ULP`** via 110-digit Python `Decimal`, `0`-ULP cross-ISA & Tier-1/Tier-2 parity, 100% IEEE-754-2019 special values, **`3.66×–4.74×`** vs `std::powf` across `n = 16..100k`, `168/168` VML wins vs `std-libm`).
+    - **`#53` Cold `run_scalar`, `.text` Slimming & Regime 10 Cold-iCache (`3cc7164`, `898ba31`, `a8bd628`, `065a23a`, `7f25360`, `64ed15b`, `ffa0f5a`, `2cc1daf`, `9da817d`):** Outlined cold `run_scalar` & oversized FMA loops across `blas`/`dense`/`sparse`/`fft`, added `tools/policy/check_text_sizes.py` (PE64+PDB/ELF symbol auditor: **`0 / 8,698`** non-bench `linearspan*` symbols `> 64 KiB`, max **`49.44 KiB`**, `--strict` exit `0`), and added Regime 10 cold-iCache interleaved 5-kernel benchmark (**`217.1 µs` vs `faer+std` `1.36×` faster**). Wave 8.1 (`9da817d`) also recovered `dd_add_lanes_in_place n=4096` (`2.50 µs`, `1.47×` vs W8 / `1.04×` vs W7.1 via fused L1d-zipped backward ZMM scan) and `3D Poisson solve(K=16)` (`1.16×–1.21×` vs W8).
+    - **Verification Sign-Off (`main @ 9da817d`, live Zen 4 `7800X3D`, quiet-host CPU `2.6%–10.7% < 15%`):** `check_policy.py` **PASS (`7/7`)** (**`454/454`** live oracle & benchmark `[api_coverage]`, `0` gaps, `23` audited `unsafe` files, max prod LOC `1,548 <= 1,550`), `fmt`, strict `clippy -D warnings` (default + `--no-default-features` + `--all-features`), `cargo +1.89 check`, `121/121` doc-tests, `exhaustive_f32` (`4.29B` bits + `pow_f32` oracle, `79.03s`), `--oracles` (`NIST 6/6`, `faer 13/13`, `API cov 18/18`, `AMD 4/4`), `--scipy` (`92/92` + `25/25` + Wave 4 Fraction RNE + `scipy.fft <= 2.06e-15` + VML 110-digit Decimal `0.5000–0.7302 ULP` incl. `pow_f64 0.5297` & `pow_f32 0.5272`), quiet-host benchmarks (`598/598` on `f48ef51` + `348/348` re-verify on `9da817d`), and strict-provenance Miri **`0` UB across all crates** (`linearspan-vml` `10/10` across `x64`/`avx2`/`avx512` `0` shims, `linearspan-core` `45/45` `0` shims, `linearspan-blas` `zero_alloc_blas` + Wave 8/8.1 across `x64`/`avx2`/`avx512` `0` shims on all non-`cvtps2pd` tests).
 
 Remaining follow-up targets before `v0.1.6` / Track 1:
 
 1. **Cross-host quiet-machine release snapshot:** Re-run full 8-stack formal snapshot on quiet Linux `x86_64` (including hybrid P/E-core re-measurement of `#38` DAG scheduling and offline `aarch64` Miri re-check).
-2. **Remaining BLAS-3 margins:** Continue closing `4T GEMM 256/512/1024` and `1T GEMM 512/1024` toward the long-term `>= 105%` throughput target vs `faer`/`numpy`, plus `Packed Cholesky+TRSV N=128` (`1.54×–1.60×` vs dense `faer`).
+2. **Remaining BLAS-3 & small `SymEig` margins:** Continue closing `4T GEMM 256/512/1024` and `1T GEMM 512/1024` toward the long-term `>= 105%` throughput target vs `faer`/`numpy`, `Packed Cholesky+TRSV N=128`, and investigate the remaining `SymEig nearest_psd/sqrt_psd N=64` delta (`1.05× / 1.09×` vs `faer` at `9da817d` — still ahead of `faer`, down from Wave 7.1's `1.40× / 1.44×` outside `qr_iter.rs`, e.g. `tridiag`/`reconstruct_nonneg_diag`).
 3. **Roadmap P0 foundations:** Track 1 API ergonomics (`WorkspaceReq`, `Uplo`/`DiagKind`/`Trans`, unified solver traits) and Track 3 dense factorizations (`Bunch-Kaufman LDL^T`, Modified Cholesky, Cholesky rank-$r$ updates/downdates).
 
 ### Tracked architectural and pure-LA issues
@@ -161,10 +180,17 @@ Remaining follow-up targets before `v0.1.6` / Track 1:
 | [#40](https://github.com/EthanNOV56/LinearSpan/issues/40) | Closed (`not planned`) | Domain-specialized ML elementwise activations (`sigmoid`/`softmax_rows`) and stats combinators rejected per [`ADR-001` §8](decisions/ADR-001-four-layer-pure-rust-architecture.md) and [Out of scope](#out-of-scope); pure-LA matrix functions (`expm`/`logm`) remain in Track 5, while raw IEEE-754 elementwise transcendentals live in orthogonal default-OFF `linearspan-vml` ([`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md), `#43`). |
 | [#41](https://github.com/EthanNOV56/LinearSpan/issues/41) | Shipped (`d7b8e9a`, `3ec1e96`) | Optimized existing `transpose_tile_{col_to_row,row_to_col}[_widening]` kernels with fused AVX2/NEON/AVX-512 `f32 -> f64` widening, low-overhead small-tile paths, and pow2 `col_stride` resilience (`2.29×–2.87×` Sweep 5 geomean). |
 | [#42](https://github.com/EthanNOV56/LinearSpan/issues/42) | Shipped (`b882239`, `3ec1e96`) | Cross-ISA (`Scalar == NEON == AVX2 == AVX-512`) `0`-ULP fixed-tree `Tree-16` deterministic reductions (`dot`, `sum`, `nrm2`, `asum`) and fused `f32 -> f64` kernels (`dot_f32`, `sum_f32_to_f64`, `axpy_f32_to_f64`). |
-| [#43](https://github.com/EthanNOV56/LinearSpan/issues/43) | Shipped (`9ea6752`, [`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md)) | Orthogonal zero-dependency `linearspan-vml` sibling crate (default-OFF `vml` feature under `linearspan::vml`) implementing the closed 20-function `< 1.0 ULP` IEEE-754 whitelist (`exp`/`expm1`/`ln`/`log1p`/`sqrt`, `f64` & `f32`), verified across all `4.29B` `f32` bits, `262,144`-pt 110-digit Decimal `f64` (`<= 0.7907 ULP`), and `120/120` quiet-host wins vs `std-libm`. |
+| [#43](https://github.com/EthanNOV56/LinearSpan/issues/43) | Shipped (`9ea6752`, `a04edb8`, `fb82861`, [`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md)) | Orthogonal zero-dependency `linearspan-vml` sibling crate (default-OFF `vml` feature under `linearspan::vml`) implementing the closed 28-function `< 1.0 ULP` IEEE-754 whitelist (Phase 1: `exp`/`expm1`/`ln`/`log1p`/`sqrt`; Phase 2 `#52b`: `pow`/`pow_scalar`, `f64` & `f32`), verified across all `4.29B` `f32` bits, 110-digit Decimal `f64`/`f32` (`0.5000–0.7302 ULP`), `168/168` quiet-host wins vs `std-libm`, and `10/10` `0`-shim Miri across `x64`/`avx2`/`avx512`. |
 | [#44](https://github.com/EthanNOV56/LinearSpan/issues/44) | Shipped (`faafb8d`) | Promoted `linearspan_blas::with_fma` (re-exported on `linearspan`) to a documented public runtime FMA dispatch seam with explicit compiler-inlining guarantees and `0`-ULP value invariance. |
-| [#45](https://github.com/EthanNOV56/LinearSpan/issues/45) | Shipped (`9ea6752`, [`ADR-003`](decisions/ADR-003-pure-rust-fft-sibling-crate.md)) | Zero-external-dependency pure-Rust PocketFFT-style `linearspan-fft` crate (Tier-1 sibling of `linearspan-blas`, default-OFF `fft` feature) providing `FFT`/`IFFT`/`RFFT`/`IRFFT`/`DCT-II`/`DCT-III`/`IDCT-II` (`scipy.fft <= 2.06e-15`, `0`-alloc `Workspace`, `100%` `miri-fft` pass across `x64`/`avx2`/`avx512`). |
+| [#45](https://github.com/EthanNOV56/LinearSpan/issues/45) | Shipped (`9ea6752`, `6d5bb4e`, [`ADR-003`](decisions/ADR-003-pure-rust-fft-sibling-crate.md)) | Zero-external-dependency pure-Rust PocketFFT-style `linearspan-fft` crate (Tier-1 sibling of `linearspan-blas`, default-OFF `fft` feature) providing `FFT`/`IFFT`/`RFFT`/`IRFFT`/`DCT-II`/`DCT-III`/`IDCT-II` (`scipy.fft <= 2.06e-15`, `0`-alloc `Workspace`, `100%` `miri-fft` pass across `x64`/`avx2`/`avx512`). |
 | [#46](https://github.com/EthanNOV56/LinearSpan/issues/46) | Shipped (`faafb8d`) | RFC-LS-1/3/4/5: 35-limb `ExactAccumulator` + single-RNE `u128` division, `0`-`fma@PLT` Dekker `two_prod` + SIMD `dd_add[_sq]_lanes_in_place`, bit-preserving `RowMajor <-> STb` tile pack/unpack, zero-alloc `WeightedOrthogonalProjectorView` / `build_full_rank` / small-`k` fast path (`1.41×–2.80×` vs `faer`), and `SmallQr`/`gram_xtx` frame APIs. |
+| [#47](https://github.com/EthanNOV56/LinearSpan/issues/47) | Shipped (`99d926f`, `9da817d`) | Portable `cpuid_has_heavy_avx512_license()` ZMM tile-transpose volume gate (`128` vs `64`), L1d-blocked `nrows % 8` tails, and cached AVX2/AVX-512 dispatch (`8×8` `40.5 ns`, `64×64` `632.7 ns` = `7.55×` ref). |
+| [#48](https://github.com/EthanNOV56/LinearSpan/issues/48) | Shipped (`9e8704d`, `659a434`) | `#[inline(always)]` core EFT ops, `two_sqr_fma` & `two_prod_in_range`, `Vec`-backed row-major `Mat` constructors, inlined `SmallQr::solve_ls_mat` helpers, and `WeightedOrthogonalProjectorView::project_mat_in_place_with_frame`. |
+| [#49](https://github.com/EthanNOV56/LinearSpan/issues/49) | Shipped (`793ac56`, `f48ef51`) | Sparse `SelInv` off-diagonal chordal-fill decay flush to `0.0`, strict fail-closed `z_kk <= 0.0` diagonal guard, and `SparseSelInv::from_symbolic` (iteration-0 `CountingAllocator == 0`). |
+| [#50](https://github.com/EthanNOV56/LinearSpan/issues/50) | Shipped (`cd5d1f5`) | Gradual-underflow BLAS-1/2 entry points: `dot_gradual`, `gemv_gradual_into`, `gemv_t_gradual_into`, and `sum_triple_products_gradual`. |
+| [#51](https://github.com/EthanNOV56/LinearSpan/issues/51) | Shipped (`cd5d1f5`) | Pre-validated `ValidatedMatRef`, `ValidatedMat`, and `GemmRhs` handles eliminating redundant $O(mn)$ finiteness scans with `0`-ULP parity (`1.63×–1.86×` repeated `gemv`, `1.06×–1.14×` `gram_xtwx`). |
+| [#52](https://github.com/EthanNOV56/LinearSpan/issues/52) | Shipped (`cd5d1f5`, `fb82861`, [`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md)) | Public `with_simd` runtime dispatch seam and VML Phase-2 `< 0.53 ULP` SIMD `pow_{f64,f32}_{into,in_place}` & `pow_scalar_{f64,f32}_{into,in_place}` (`3.66×–4.74×` vs `std::powf`, `0`-shim Miri). |
+| [#53](https://github.com/EthanNOV56/LinearSpan/issues/53) | Shipped (`3cc7164`, `898ba31`, `a8bd628`, `065a23a`, `64ed15b`, `9da817d`) | Cold `run_scalar` & oversized FMA-loop `.text` slimming (`0 / 8,698` non-bench `linearspan*` symbols `> 64 KiB`, max `49.44 KiB`), `tools/policy/check_text_sizes.py`, and Regime 10 cold-iCache benchmark (`217.1 µs` vs `faer+std` `1.36×`). |
 
 ## Linear algebra backlog
 
@@ -198,30 +224,36 @@ benchmarking, and every hot path must preserve `0`-allocation `*_into` /
 A backlog row groups closely related routines sharing one mathematical
 contract family; it is not a 1-to-1 count of Rust functions:
 
-- **Shipped through post-`v0.1.5` Waves 1–7 (`7f4f142` / `5e46150` / `6d5bb4e` / `a04edb8`, MSRV `1.89.0`, 8 crates):**
+- **Shipped through post-`v0.1.5` Waves 1–8 (`9da817d`, MSRV `1.89.0`, 8 crates):**
   Built on the `v0.1.4` (`7eec374`) inventory (**181 distinct mathematical
   operations** across **721 documented public items**), adding
   `gemmt_{lower,upper}`, `LowRankWoodbury`, `WeightedOrthogonalProjector`
-  & zero-alloc `WeightedOrthogonalProjectorView` (`#46`), `aarch64` NEON
-  & `x86_64` AVX-512 backends (`#24`, extended with Wave 7 direct/tall
-  ZMM GEMM, L2-pinned 4T GEMM, ZMM `trsm`/`trmm`, and FMA-balanced
-  `dot2_16way`), look-ahead DAG Cholesky/LU (`#25`, `#38`), supernodal
-  sparse Cholesky (`#26`), 2-stage SBR (`#27`), certified 3-tier
-  `LowRankPlusDiag` & sample-partitioned row-major Gram (`#39`), fused
-  micro-tile transposes (`#41`), `Tree-16` deterministic reductions &
-  fused `f32 -> f64` (`#42`), public `with_fma` (`#44`), 35-limb
-  `ExactAccumulator`, `0`-`fma@PLT` Dekker `two_prod`, SIMD EFT lanes,
+  & zero-alloc `WeightedOrthogonalProjectorView` (`#46`, `#48`), `aarch64`
+  NEON & `x86_64` AVX-512 backends (`#24`, `#47`, extended with Wave 7
+  direct/tall ZMM GEMM, L2-pinned 4T GEMM, ZMM `trsm`/`trmm`, and
+  FMA-balanced `dot2_16way`), look-ahead DAG Cholesky/LU (`#25`, `#38`),
+  supernodal sparse Cholesky (`#26`) & iteration-0 zero-alloc
+  `SparseSelInv::from_symbolic` (`#49`), 2-stage SBR (`#27`), certified
+  3-tier `LowRankPlusDiag` & sample-partitioned row-major Gram (`#39`),
+  fused micro-tile transposes (`#41`, `#47`), `Tree-16` deterministic
+  reductions & fused `f32 -> f64` (`#42`), public `with_fma` (`#44`) &
+  `with_simd` (`#52`), 35-limb `ExactAccumulator`, `0`-`fma@PLT` Dekker
+  `two_prod`, `two_sqr_fma`/`two_prod_in_range`, SIMD EFT lanes,
   `RowMajor <-> STb` tile pack/unpack, `SmallQr`/`gram_xtx` frame APIs
-  (`#46`), Wave 7 AM-GM 1-step refined Cholesky, single-`Mat`
+  (`#46`, `#48`), gradual-underflow `dot_gradual`/`gemv[_t]_gradual_into`
+  (`#50`), pre-validated `ValidatedMatRef`/`ValidatedMat`/`GemmRhs`
+  (`#51`), cold `run_scalar` `.text` slimming & `check_text_sizes.py`
+  (`#53`), Wave 7 AM-GM 1-step refined Cholesky, single-`Mat`
   `EquilibratedCholesky`, `NB=16` packed Cholesky, compact-WY QR/CPQR
   & Bartels–Stewart Discrete Sylvester (`5e46150`), default-OFF
   `linearspan-fft` (`#45`,
   [`ADR-003`](decisions/ADR-003-pure-rust-fft-sibling-crate.md), with
   Radix-8 Stockham, set-skewed L1d ping-pong, L2 tile-batched `ColMajor`,
-  and SIMD Bailey), default-OFF zero-dep `linearspan-vml` (`#43`,
-  [`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md), with
-  in-register Tang $2^{j/16}$ `exp`/`expm1` & `vpermi2q` `LN_16_F64`),
-  and the bounded TLS `Workspace` pool, with **`427/427` live oracle and
+  and SIMD Bailey), default-OFF zero-dep `linearspan-vml` (`#43`, `#52`,
+  [`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md), 28
+  functions including in-register Tang $2^{j/16}$ `exp`/`expm1`,
+  `vpermi2q` `LN_16_F64`, and `< 0.53 ULP` SIMD `pow`/`pow_scalar`),
+  and the bounded TLS `Workspace` pool, with **`454/454` live oracle and
   benchmark coverage** (`0` tracked gaps in `[api_coverage]`, `23`
   audited `unsafe` files). Partially implemented rows below state their
   current boundary and list only remaining open scope.
@@ -669,7 +701,7 @@ scope:
 | Matrix permanent (`#P`-complete combinatorics) | Exact Ryser permanent, MCMC permanent samplers | Exact matrix permanent is `#P`-complete ($O(n 2^n)$); it belongs to combinatorics rather than polynomial-time numerical linear algebra. |
 | Runtime machine-code JIT and C++ expression-template ASTs | oneMKL JIT small-GEMM emission, `Eigen`/`Blaze` lazy expression ASTs | LinearSpan uses static Rust SIMD microkernels and explicit `*_into`/`*_in_place` + `Workspace` APIs for auditable `unsafe` and Miri verification. |
 | Full PDE mesh, FE, nonlinear solver and state-space control synthesis frameworks | `PETSc` `DM`/`SNES`/`TS`, `SciML`, `SLICOT` `AB*`/`TB*`/`SB10` $H_\infty$ synthesis | LinearSpan owns the underlying matrix equations and structured decompositions; application-level PDE, nonlinear, and control synthesis frameworks live above it. |
-| Non-linalg special functions, ML activations and DataFrame statistics | `sigmoid`, `silu`, `gelu`, `softmax_rows`, `logsumexp`, `entropy`, `faer::stats::meanvar`, public `scipy.linalg` test matrices (`leslie`, `helmert`, `hadamard`) | `linearspan-blas` stays 100% pure linear algebra (`ADR-001` §8, closed `#40`); raw IEEE-754 elementwise transcendentals live strictly in orthogonal default-OFF `linearspan-vml` ([`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md), closed 20-fn whitelist, ML/stats combinators permanently forbidden) and pure-Rust spectral transforms in default-OFF `linearspan-fft` ([`ADR-003`](decisions/ADR-003-pure-rust-fft-sibling-crate.md)). Statistical estimators belong in `statoxide` and ML layers in `arborsum`. |
+| Non-linalg special functions, ML activations and DataFrame statistics | `sigmoid`, `silu`, `gelu`, `softmax_rows`, `logsumexp`, `entropy`, `faer::stats::meanvar`, public `scipy.linalg` test matrices (`leslie`, `helmert`, `hadamard`) | `linearspan-blas` stays 100% pure linear algebra (`ADR-001` §8, closed `#40`); raw IEEE-754 elementwise transcendentals live strictly in orthogonal default-OFF `linearspan-vml` ([`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md), closed 28-fn whitelist across Phases 1–2, ML/stats combinators permanently forbidden) and pure-Rust spectral transforms in default-OFF `linearspan-fft` ([`ADR-003`](decisions/ADR-003-pure-rust-fft-sibling-crate.md)). Statistical estimators belong in `statoxide` and ML layers in `arborsum`. |
 
 ## Regression work on supported operations
 

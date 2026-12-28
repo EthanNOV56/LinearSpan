@@ -1,7 +1,7 @@
 # ADR-002: Orthogonal Zero-Dependency `linearspan-vml` Sibling Crate
 
-- **Status:** Accepted
-- **Date:** 2026-12-27
+- **Status:** Accepted (Phase 1: 2026-12-27; Phase 2 `pow*` expansion: 2026-12-28)
+- **Date:** 2026-12-27 (updated 2026-12-28)
 - **Deciders:** LinearSpan Architecture Review
 - **Related:** [ADR-001](ADR-001-four-layer-pure-rust-architecture.md)
 
@@ -47,13 +47,13 @@ invariants ([ADR-001](ADR-001-four-layer-pure-rust-architecture.md)).
      `pub type Result<T> = core::result::Result<T, VmlError>` with `Display` and
      `std::error::Error`.
    - `*_into` functions validate `src.len() == dst.len()` before writing any byte of `dst`.
-4. **Strictly closed Phase-1 API whitelist (20 functions):**
-   - Five elementary operations: `exp`, `expm1`, `ln`, `log1p`, `sqrt`.
-   - Two precisions: `f64`, `f32`.
-   - Two zero-allocation slice modes: `*_into(src: &[T], dst: &mut [T]) -> Result<()>` and
-     `*_in_place(buf: &mut [T])`.
-   - Certified accuracy: strictly `< 1.0 ULP` across all finite inputs for `exp`, `expm1`,
-     `ln`, `log1p`, and exact `0.0 ULP` (IEEE-754 hardware square root) for `sqrt`.
+4. **Strictly closed, explicitly reviewed elementary math whitelist (28 functions across Phases 1–2):**
+   - **Phase 1 (20 unary functions):** `exp`, `expm1`, `ln`, `log1p`, `sqrt` across `f64` and `f32`, each in zero-allocation `*_into(src: &[T], dst: &mut [T]) -> Result<()>` and `*_in_place(buf: &mut [T])` forms.
+   - **Phase 2 (`#52b`, 8 power functions, approved 2026-12-28):**
+     - Binary slice power: `pow_f64_into`, `pow_f64_in_place`, `pow_f32_into`, `pow_f32_in_place` (`x[i].powf(y[i])`, checking both operand lengths against `dst` before mutating any byte).
+     - Broadcast scalar exponent: `pow_scalar_f64_into`, `pow_scalar_f64_in_place`, `pow_scalar_f32_into`, `pow_scalar_f32_in_place` (`x[i].powf(exp)`).
+   - **Certified accuracy:** strictly `< 1.0 ULP` across all finite inputs for `exp`, `expm1`, `ln`, `log1p`, and `pow`/`pow_scalar` (`pow_f64` certified `0.5297 ULP` and `pow_f32` certified `0.5272 ULP` against 110-digit Python `Decimal`, with `0`-ULP bitwise parity across `Scalar == NEON == AVX2+FMA == AVX-512` and between `pow_*` and `pow_scalar_*`), and exact `0.0 ULP` (IEEE-754 hardware square root) for `sqrt`.
+   - **Measured Phase-2 verification (`9da817d`):** `3.66×–4.74×` vs `std::powf` across `n = 16..100k` (`pow_f64` `3.66×–3.96×`, `pow_scalar_f64` `3.84×–4.25×`, `pow_f32` `2.75×–4.28×`, `pow_scalar_f32` `3.21×–4.74×`), `0` external/workspace dependencies, `CountingAllocator == 0`, 100% IEEE-754-2019 `pow` special-value compliance, and `10/10` strict-provenance Miri PASS with `0` UB and `0` unsupported shims across `x64`, `avx2`, and `avx512`.
 5. **Permanent scope fence against ML and statistical combinators:**
    - Consistent with [ADR-001](ADR-001-four-layer-pure-rust-architecture.md) §8, ML
      activations (`sigmoid`, `silu`, `gelu`, `softplus`, `softmax_rows`) and statistical
