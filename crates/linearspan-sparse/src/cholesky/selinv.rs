@@ -420,51 +420,40 @@ impl SparseCholesky {
 
         self.compute_z_into(z_values, rest.reborrow())?;
 
-        // Validate and stage all restored entries before mutating `out.values`.
-        let (restored, _) = rest.try_alloc::<f64>(nnz_l)?;
+        // `compute_z_into` already certified every diagonal (`z_kk.is_finite() && z_kk > 0.0`)
+        // and off-diagonal (`is_finite()`) entry, so the unscaled scatter is infallible and can
+        // write `out.values` directly without staging or a nested per-column loop.
         if !self.scaled {
-            for lo in 0..n {
-                let base = sym.l_col_ptr[lo];
-                let d_val = z_values[base];
-                if !d_val.is_finite() || d_val <= 0.0 {
-                    return Err(Error::NumericalInstability {
-                        detail: format!(
-                            "sparse selected inverse diagonal entry ({0}, {0}) is non-positive or non-finite",
-                            sym.perm[lo]
-                        ),
-                    });
-                }
-                restored[base] = d_val;
-                let end = sym.l_col_ptr[lo + 1];
-                for (dst, &z) in restored[base + 1..end]
-                    .iter_mut()
-                    .zip(&z_values[base + 1..end])
-                {
-                    *dst = if z == 0.0 { 0.0 } else { z };
-                }
+            for (&(p1, p2), &z) in out.scatter_map.iter().zip(z_values.iter()) {
+                let val = z + 0.0;
+                out.values[p1] = val;
+                out.values[p2] = val;
             }
-        } else {
-            for lo in 0..n {
-                let u_lo = sym.perm[lo];
-                let e_lo = self.exp_at(u_lo);
-                let base = sym.l_col_ptr[lo];
-                let d_val = checked_solution(z_values[base], 2 * e_lo)?;
-                if !d_val.is_finite() || d_val <= 0.0 {
-                    return Err(Error::NumericalInstability {
-                        detail: format!(
-                            "sparse selected inverse diagonal entry ({u_lo}, {u_lo}) is non-positive or non-finite"
-                        ),
-                    });
-                }
-                restored[base] = d_val;
+            return Ok(());
+        }
 
-                let r_start = sym.row_starts[lo];
-                let len = sym.l_col_ptr[lo + 1] - base;
-                for (off, &hi) in sym.l_row_idx[r_start + 1..r_start + len].iter().enumerate() {
-                    let u_hi = sym.perm[hi as usize];
-                    let idx = base + 1 + off;
-                    restored[idx] = scale_offdiag(z_values[idx], e_lo + self.exp_at(u_hi))?;
-                }
+        // Validate and stage all unscaled entries before mutating `out.values`.
+        let (restored, _) = rest.try_alloc::<f64>(nnz_l)?;
+        for lo in 0..n {
+            let u_lo = sym.perm[lo];
+            let e_lo = self.exp_at(u_lo);
+            let base = sym.l_col_ptr[lo];
+            let d_val = checked_solution(z_values[base], 2 * e_lo)?;
+            if !d_val.is_finite() || d_val <= 0.0 {
+                return Err(Error::NumericalInstability {
+                    detail: format!(
+                        "sparse selected inverse diagonal entry ({u_lo}, {u_lo}) is non-positive or non-finite"
+                    ),
+                });
+            }
+            restored[base] = d_val;
+
+            let r_start = sym.row_starts[lo];
+            let len = sym.l_col_ptr[lo + 1] - base;
+            for (off, &hi) in sym.l_row_idx[r_start + 1..r_start + len].iter().enumerate() {
+                let u_hi = sym.perm[hi as usize];
+                let idx = base + 1 + off;
+                restored[idx] = scale_offdiag(z_values[idx], e_lo + self.exp_at(u_hi))?;
             }
         }
 
@@ -533,15 +522,18 @@ impl SparseCholesky {
 
         self.compute_z_into(z_values, rest.reborrow())?;
 
+        if !self.scaled {
+            for (k, &orig) in sym.perm.iter().enumerate() {
+                diag_out[orig] = z_values[sym.l_col_ptr[k]];
+            }
+            return Ok(());
+        }
+
         let (staged, _) = rest.try_alloc::<f64>(n)?;
         for (k, slot) in staged.iter_mut().enumerate() {
             let z_kk = z_values[sym.l_col_ptr[k]];
             let orig = sym.perm[k];
-            let d_val = if self.scaled {
-                checked_solution(z_kk, 2 * self.exp_at(orig))?
-            } else {
-                z_kk
-            };
+            let d_val = checked_solution(z_kk, 2 * self.exp_at(orig))?;
             if !d_val.is_finite() || d_val <= 0.0 {
                 return Err(Error::NumericalInstability {
                     detail: format!(
@@ -1979,6 +1971,51 @@ mod tests {
                 full_times[1],
                 full_times[1] / sel_times[samples / 2],
             );
+        }
+    }
+
+    #[test]
+    fn unscaled_selinv_direct_scatter_canonicalizes_zero_and_matches_inverse_diag() {
+        // Stationary AR(1)-like tridiagonal with positive off-diagonals produces negative Z
+        // entries that flush to -0.0 across distant chordal edges; direct unscaled scatter must
+        // canonicalize -0.0 -> +0.0, preserve bitwise symmetry, and match inverse_diag_into.
+        let n = 64_usize;
+        let mut triplets = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            triplets.push((i, i, 4.0));
+            if i + 1 < n {
+                triplets.push((i + 1, i, 1e-300));
+            }
+        }
+        // Add a chordal bridge so L has structural off-diagonals that decay cleanly to ±0.0.
+        triplets.push((n - 1, 0, 1e-300));
+        let a = CscMat::from_triplets(n, n, &triplets).unwrap();
+        let sym = SymbolicSparseCholesky::analyze(a.as_view()).unwrap();
+        let mut ws = Workspace::new();
+        let chol = SparseCholesky::factor_with_symbolic(&sym, a.as_view(), &mut ws).unwrap();
+        assert!(!chol.scaled);
+
+        let mut sel = SparseSelInv::from_symbolic(&sym).unwrap();
+        chol.selected_inverse_into(&mut sel, &mut ws).unwrap();
+        let mut diag = vec![0.0_f64; n];
+        chol.inverse_diag_into(&mut diag, &mut ws).unwrap();
+
+        for &v in sel.values() {
+            assert!(v.is_finite());
+            if v == 0.0 {
+                assert_eq!(v.to_bits(), 0, "expected canonical +0.0, got {v:?}");
+            }
+        }
+        for (i, &expected_diag) in diag.iter().enumerate() {
+            let d = sel.get(i, i).unwrap();
+            assert!(d > 0.0);
+            assert_eq!(d.to_bits(), expected_diag.to_bits());
+            if i + 1 < n {
+                assert_eq!(
+                    sel.get(i + 1, i).unwrap().to_bits(),
+                    sel.get(i, i + 1).unwrap().to_bits()
+                );
+            }
         }
     }
 }
