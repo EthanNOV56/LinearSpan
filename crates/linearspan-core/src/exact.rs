@@ -179,6 +179,8 @@ pub fn two_prod(a: f64, b: f64) -> (f64, f64) {
             && (ea + eb).wrapping_sub(1078) <= 1989
         {
             dekker_two_prod_in_range(a, b)
+        } else if (a == 0.0 && eb < 0x7ff) || (b == 0.0 && ea < 0x7ff) {
+            (a * b, 0.0)
         } else {
             two_prod_extreme_cold(a, b)
         }
@@ -233,6 +235,8 @@ pub fn two_sqr(a: f64) -> (f64, f64) {
             let err2 = err1 - (a_hi + a_hi) * a_lo;
             let lo = (a_lo * a_lo - err2) + 0.0;
             (hi, lo)
+        } else if a == 0.0 {
+            (0.0, 0.0)
         } else {
             two_prod_extreme_cold(a, a)
         }
@@ -2362,6 +2366,50 @@ mod tests {
                     index: 1,
                 })
             );
+        }
+    }
+
+    #[test]
+    fn two_prod_and_two_sqr_signed_zero_inline_parity_with_fma() {
+        let zeros = [0.0_f64, -0.0_f64];
+        let peers = [
+            0.0_f64,
+            -0.0,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for &z in &zeros {
+            let (sh, sl) = two_sqr(z);
+            let (fh, fl) = two_sqr_fma(z);
+            assert_eq!(sh.to_bits(), 0);
+            assert_eq!(sl.to_bits(), 0);
+            assert_eq!(sh.to_bits(), fh.to_bits());
+            assert_eq!(sl.to_bits(), fl.to_bits());
+            for &p in &peers {
+                for &(a, b) in &[(z, p), (p, z)] {
+                    let (h, l) = two_prod(a, b);
+                    let (fh, fl) = two_prod_fma(a, b);
+                    if p.is_finite() {
+                        assert_eq!(h.to_bits(), fh.to_bits(), "hi mismatch for ({a:?}, {b:?})");
+                        assert_eq!(l.to_bits(), fl.to_bits(), "lo mismatch for ({a:?}, {b:?})");
+                        assert_eq!(l.to_bits(), 0, "lo must be +0.0 for ({a:?}, {b:?})");
+                    } else {
+                        assert!(h.is_nan(), "expected NaN hi for ({a:?}, {b:?})");
+                        assert!(l.is_nan(), "expected NaN lo for ({a:?}, {b:?})");
+                    }
+                }
+            }
         }
     }
 }
