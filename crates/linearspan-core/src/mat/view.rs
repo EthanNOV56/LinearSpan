@@ -586,6 +586,11 @@ impl<'a, T: Float> MatRef<'a, T> {
 
     /// Fallibly copies this view into a newly allocated 64-byte aligned row-major [`Mat<T>`].
     ///
+    /// Because this allocates a 64-byte aligned [`AlignedVec`](crate::AlignedVec), calling
+    /// [`Mat::into_vec`] afterward performs an $O(mn)$ copy. Use
+    /// [`Self::try_to_owned_row_major_vec`] for $O(1)$ zero-copy [`Mat::into_vec`] ownership
+    /// transfer.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`, or
@@ -600,6 +605,10 @@ impl<'a, T: Float> MatRef<'a, T> {
 
     /// Copies this view into a newly allocated 64-byte aligned row-major [`Mat<T>`].
     ///
+    /// Because this allocates a 64-byte aligned [`AlignedVec`](crate::AlignedVec), calling
+    /// [`Mat::into_vec`] afterward performs an $O(mn)$ copy. Use [`Self::to_owned_row_major_vec`]
+    /// for $O(1)$ zero-copy [`Mat::into_vec`] ownership transfer.
+    ///
     /// # Panics
     ///
     /// Panics if `nrows * ncols` overflows `usize` or if memory allocation fails, matching
@@ -611,6 +620,30 @@ impl<'a, T: Float> MatRef<'a, T> {
             crate::mat::owned::copy_view_to_row_major_slice(self, dst);
         }
         out
+    }
+
+    /// Fallibly copies this view into a `Vec`-backed row-major [`Mat<T>`] so [`Mat::into_vec`]
+    /// transfers ownership in $O(1)$ with zero copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`, or
+    /// [`Error::AllocationFailed`] if heap allocation fails.
+    pub fn try_to_owned_row_major_vec(self) -> Result<Mat<T>> {
+        crate::mat::owned::try_copy_view_to_row_major_vec(self)
+    }
+
+    /// Copies this view into a `Vec`-backed row-major [`Mat<T>`] so [`Mat::into_vec`] transfers
+    /// ownership in $O(1)$ with zero copying.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `nrows * ncols` overflows `usize` or if memory allocation fails, matching
+    /// [`Self::to_owned_row_major`]. Use [`Self::try_to_owned_row_major_vec`] for fail-closed
+    /// handling.
+    #[must_use]
+    pub fn to_owned_row_major_vec(self) -> Mat<T> {
+        crate::mat::owned::copy_view_to_row_major_vec(self)
     }
 }
 
@@ -1214,6 +1247,17 @@ impl<'a, T: Float> MatMut<'a, T> {
         ])
     }
 
+    #[inline]
+    fn empty_like(&self, nrows: usize, ncols: usize) -> Self {
+        Self {
+            data: &mut [],
+            nrows,
+            ncols,
+            row_stride: self.row_stride,
+            col_stride: self.col_stride,
+        }
+    }
+
     /// Splits a column-major mutable view into two disjoint mutable column blocks
     /// `(0..mid, mid..ncols)` in 100% safe Rust.
     ///
@@ -1241,40 +1285,17 @@ impl<'a, T: Float> MatMut<'a, T> {
             });
         }
         if self.is_empty() {
-            let empty_left = Self {
-                data: &mut [],
-                nrows: self.nrows,
-                ncols: mid,
-                row_stride: self.row_stride,
-                col_stride: self.col_stride,
-            };
-            let empty_right = Self {
-                data: &mut [],
-                nrows: self.nrows,
-                ncols: self.ncols - mid,
-                row_stride: self.row_stride,
-                col_stride: self.col_stride,
-            };
-            return Ok((empty_left, empty_right));
+            return Ok((
+                self.empty_like(self.nrows, mid),
+                self.empty_like(self.nrows, self.ncols - mid),
+            ));
         }
         if mid == 0 {
-            let empty_left = Self {
-                data: &mut [],
-                nrows: self.nrows,
-                ncols: 0,
-                row_stride: self.row_stride,
-                col_stride: self.col_stride,
-            };
+            let empty_left = self.empty_like(self.nrows, 0);
             return Ok((empty_left, self));
         }
         if mid == self.ncols {
-            let empty_right = Self {
-                data: &mut [],
-                nrows: self.nrows,
-                ncols: 0,
-                row_stride: self.row_stride,
-                col_stride: self.col_stride,
-            };
+            let empty_right = self.empty_like(self.nrows, 0);
             return Ok((self, empty_right));
         }
         let split_offset = mid * self.col_stride;
@@ -1330,40 +1351,17 @@ impl<'a, T: Float> MatMut<'a, T> {
             });
         }
         if self.is_empty() {
-            let empty_top = Self {
-                data: &mut [],
-                nrows: mid,
-                ncols: self.ncols,
-                row_stride: self.row_stride,
-                col_stride: self.col_stride,
-            };
-            let empty_bot = Self {
-                data: &mut [],
-                nrows: self.nrows - mid,
-                ncols: self.ncols,
-                row_stride: self.row_stride,
-                col_stride: self.col_stride,
-            };
-            return Ok((empty_top, empty_bot));
+            return Ok((
+                self.empty_like(mid, self.ncols),
+                self.empty_like(self.nrows - mid, self.ncols),
+            ));
         }
         if mid == 0 {
-            let empty_top = Self {
-                data: &mut [],
-                nrows: 0,
-                ncols: self.ncols,
-                row_stride: self.row_stride,
-                col_stride: self.col_stride,
-            };
+            let empty_top = self.empty_like(0, self.ncols);
             return Ok((empty_top, self));
         }
         if mid == self.nrows {
-            let empty_bot = Self {
-                data: &mut [],
-                nrows: 0,
-                ncols: self.ncols,
-                row_stride: self.row_stride,
-                col_stride: self.col_stride,
-            };
+            let empty_bot = self.empty_like(0, self.ncols);
             return Ok((self, empty_bot));
         }
         let split_offset = mid * self.row_stride;
@@ -1954,6 +1952,105 @@ mod tests {
         let oom_view = MatRef::from_strided_slice(&one, usize::MAX, 1, 0, 0).unwrap();
         assert!(matches!(
             oom_view.try_to_owned_row_major(),
+            Err(Error::AllocationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn to_owned_row_major_vec_handles_layouts_errors_and_zero_copy_into_vec() {
+        use crate::{Layout, Mat};
+
+        // 1. Packed row-major view -> O(1) zero-copy `into_vec()`.
+        let rbuf = [1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let rm_view = MatRef::from_row_major_slice(&rbuf, 2, 3).unwrap();
+        let owned_rm = rm_view.to_owned_row_major_vec();
+        assert_eq!(owned_rm.layout(), Layout::RowMajor);
+        assert!(owned_rm.as_ref().is_row_major());
+        assert_eq!(owned_rm.as_ref(), rm_view);
+        let rm_ptr = owned_rm.try_as_row_major_slice().unwrap().as_ptr();
+        let rm_vec = owned_rm.into_vec();
+        assert_eq!(rm_vec.as_ptr(), rm_ptr);
+        assert_eq!(rm_vec, rbuf);
+
+        let try_rm = rm_view.try_to_owned_row_major_vec().unwrap();
+        let try_rm_ptr = try_rm.try_as_row_major_slice().unwrap().as_ptr();
+        let try_rm_vec = try_rm.into_vec();
+        assert_eq!(try_rm_vec.as_ptr(), try_rm_ptr);
+        assert_eq!(try_rm_vec, rbuf);
+
+        // 2. Strided row-major view (column-sliced submatrix).
+        let big_rm = Mat::from_fn_row_major(5, 7, |i, j| (i * 100 + j) as f64);
+        let sub_rm = big_rm.as_ref().submatrix(1, 2, 3, 4).unwrap();
+        assert!(sub_rm.is_row_major());
+        assert_eq!(sub_rm.try_as_row_major_slice(), None);
+        for owned_sub in [
+            sub_rm.to_owned_row_major_vec(),
+            sub_rm.try_to_owned_row_major_vec().unwrap(),
+        ] {
+            assert_eq!(owned_sub.layout(), Layout::RowMajor);
+            assert!(owned_sub.as_ref().is_row_major());
+            assert_eq!(owned_sub.as_ref(), sub_rm);
+            let sptr = owned_sub.try_as_row_major_slice().unwrap().as_ptr();
+            let svec = owned_sub.into_vec();
+            assert_eq!(svec.as_ptr(), sptr);
+            assert_eq!(svec.len(), 12);
+        }
+
+        // 3. Large column-major view (> 64x64 to exercise cache-blocked tiles & remainder).
+        let (rows, cols) = if cfg!(miri) { (9, 11) } else { (70, 69) };
+        let cm = Mat::from_fn(rows, cols, |i, j| (i * 1000 + j) as f64);
+        for owned_cm in [
+            cm.as_ref().to_owned_row_major_vec(),
+            cm.as_ref().try_to_owned_row_major_vec().unwrap(),
+        ] {
+            assert_eq!(owned_cm.layout(), Layout::RowMajor);
+            assert!(owned_cm.as_ref().is_row_major());
+            assert_eq!(owned_cm.as_ref(), cm.as_ref());
+            let cptr = owned_cm.try_as_row_major_slice().unwrap().as_ptr();
+            let cvec = owned_cm.into_vec();
+            assert_eq!(cvec.as_ptr(), cptr);
+            assert_eq!(cvec.len(), rows * cols);
+        }
+
+        // 4. Bit-exact -0.0 / NaN preservation and broadcast views.
+        let nan_bits = 0x7ff8_0000_0000_0456_u64;
+        let special = [-0.0_f64, f64::from_bits(nan_bits), 3.0, -4.0];
+        let cm_sp = MatRef::from_col_major_slice(&special, 2, 2).unwrap();
+        let rm_sp = cm_sp.to_owned_row_major_vec();
+        assert_eq!(rm_sp[(0, 0)].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(rm_sp[(1, 0)].to_bits(), nan_bits);
+        assert_eq!(rm_sp[(0, 1)].to_bits(), 3.0_f64.to_bits());
+        assert_eq!(rm_sp[(1, 1)].to_bits(), (-4.0_f64).to_bits());
+
+        let one = [9.5_f64];
+        let bcast = MatRef::from_strided_slice(&one, 3, 4, 0, 0).unwrap();
+        let owned_bcast = bcast.try_to_owned_row_major_vec().unwrap();
+        assert_eq!(owned_bcast.layout(), Layout::RowMajor);
+        assert_eq!(owned_bcast.as_ref(), bcast);
+        let bptr = owned_bcast.try_as_row_major_slice().unwrap().as_ptr();
+        let bvec = owned_bcast.into_vec();
+        assert_eq!(bvec.as_ptr(), bptr);
+        assert_eq!(bvec, vec![9.5_f64; 12]);
+
+        // 5. Empty views and fail-closed overflow / OOM on huge broadcast views.
+        let empty = MatRef::<f64>::from_row_major_slice(&[], 0, 5).unwrap();
+        let owned_empty = empty.try_to_owned_row_major_vec().unwrap();
+        assert_eq!(owned_empty.layout(), Layout::RowMajor);
+        assert!(owned_empty.as_ref().is_row_major());
+        assert_eq!(owned_empty.shape(), (0, 5));
+        assert!(owned_empty.try_as_row_major_slice().unwrap().is_empty());
+        let evec = owned_empty.into_vec();
+        assert!(evec.is_empty());
+        assert_eq!(evec.capacity(), 0);
+
+        let ovf_view = MatRef::from_strided_slice(&one, usize::MAX, 2, 0, 0).unwrap();
+        assert!(matches!(
+            ovf_view.try_to_owned_row_major_vec(),
+            Err(Error::InvalidInput { .. })
+        ));
+        let oom_view = MatRef::from_strided_slice(&one, usize::MAX, 1, 0, 0).unwrap();
+        assert!(matches!(
+            oom_view.try_to_owned_row_major_vec(),
             Err(Error::AllocationFailed { .. })
         ));
     }

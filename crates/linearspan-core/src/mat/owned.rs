@@ -146,6 +146,11 @@ impl<T: Float> Mat<T> {
     /// Uses OS zero-page allocation when `val` is exact positive zero (`+0.0`), and performs a
     /// single aligned allocation and fill otherwise (preserving `-0.0` and any `NaN` payload).
     ///
+    /// Because this constructor allocates a 64-byte aligned [`AlignedVec`], calling
+    /// [`Self::into_vec`] afterward performs an $O(mn)$ copy. Use
+    /// [`Self::try_from_elem_row_major_vec`] when you need $O(1)$ zero-copy ownership transfer
+    /// via [`Self::into_vec`].
+    ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`, or
@@ -165,6 +170,37 @@ impl<T: Float> Mat<T> {
         };
         Ok(Self {
             storage: MatStorage::Aligned(buf),
+            nrows,
+            ncols,
+            layout: Layout::RowMajor,
+        })
+    }
+
+    /// Fallibly allocates a `Vec`-backed row-major `nrows x ncols` matrix filled with `value`.
+    ///
+    /// Preserves exact bit patterns (including `-0.0` and `NaN` payloads) and enables $O(1)$
+    /// zero-copy ownership transfer via [`Self::into_vec`]. Use [`Self::try_from_elem_row_major`]
+    /// instead when 64-byte SIMD alignment is required.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] if `nrows * ncols` overflows `usize`, or
+    /// [`Error::AllocationFailed`] if the byte size exceeds allocator limits or allocation fails.
+    pub fn try_from_elem_row_major_vec(nrows: usize, ncols: usize, value: T) -> Result<Self> {
+        let len = nrows
+            .checked_mul(ncols)
+            .ok_or_else(|| Error::InvalidInput {
+                detail: format!("matrix dimensions ({nrows} x {ncols}) overflow usize"),
+            })?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| Error::AllocationFailed {
+                bytes: len.saturating_mul(core::mem::size_of::<T>()),
+                align: core::mem::align_of::<T>(),
+            })?;
+        buf.resize(len, value);
+        Ok(Self {
+            storage: MatStorage::Vec(buf),
             nrows,
             ncols,
             layout: Layout::RowMajor,
@@ -328,8 +364,11 @@ impl<T: Float> Mat<T> {
 
     /// Consumes this matrix and returns its flat backing buffer in its current [`Self::layout`].
     ///
-    /// Performs zero copies when the matrix was constructed via [`Self::from_col_major_vec`] or
-    /// [`Self::from_row_major_vec`].
+    /// Performs zero copies in $O(1)$ when the matrix was constructed via
+    /// [`Self::from_col_major_vec`], [`Self::from_row_major_vec`],
+    /// [`Self::try_from_elem_row_major_vec`], [`MatRef::to_owned_row_major_vec`], or
+    /// [`MatRef::try_to_owned_row_major_vec`], and copies in $O(mn)$ when backed by a 64-byte
+    /// aligned [`AlignedVec`].
     #[inline]
     #[must_use]
     pub fn into_vec(self) -> Vec<T> {
@@ -547,6 +586,73 @@ pub(super) fn copy_view_to_row_major_slice<T: Float>(src: MatRef<'_, T>, dst: &m
             j0 = j_end;
         }
         i0 = i_end;
+    }
+}
+
+/// Fallibly copies an arbitrary strided [`MatRef`] into a `Vec`-backed row-major [`Mat<T>`].
+pub(super) fn try_copy_view_to_row_major_vec<T: Float>(src: MatRef<'_, T>) -> Result<Mat<T>> {
+    let nrows = src.nrows();
+    let ncols = src.ncols();
+    let len = nrows
+        .checked_mul(ncols)
+        .ok_or_else(|| Error::InvalidInput {
+            detail: format!("matrix dimensions ({nrows} x {ncols}) overflow usize"),
+        })?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| Error::AllocationFailed {
+            bytes: len.saturating_mul(core::mem::size_of::<T>()),
+            align: core::mem::align_of::<T>(),
+        })?;
+    if len > 0 {
+        if let Some(packed) = src.try_as_row_major_slice() {
+            buf.extend_from_slice(packed);
+        } else if let Some((data, row_stride)) = src.try_strided_row_major() {
+            for i in 0..nrows {
+                buf.extend_from_slice(&data[i * row_stride..i * row_stride + ncols]);
+            }
+        } else {
+            buf.resize(len, T::ZERO);
+            copy_view_to_row_major_slice(src, &mut buf);
+        }
+    }
+    Ok(Mat {
+        storage: MatStorage::Vec(buf),
+        nrows,
+        ncols,
+        layout: Layout::RowMajor,
+    })
+}
+
+/// Copies an arbitrary strided [`MatRef`] into a `Vec`-backed row-major [`Mat<T>`].
+pub(super) fn copy_view_to_row_major_vec<T: Float>(src: MatRef<'_, T>) -> Mat<T> {
+    let nrows = src.nrows();
+    let ncols = src.ncols();
+    assert!(
+        nrows.checked_mul(ncols).is_some(),
+        "matrix dimensions ({nrows} x {ncols}) overflow usize"
+    );
+    let len = nrows * ncols;
+    let buf = if len == 0 {
+        Vec::new()
+    } else if let Some(packed) = src.try_as_row_major_slice() {
+        packed.to_vec()
+    } else if let Some((data, row_stride)) = src.try_strided_row_major() {
+        let mut buf = Vec::with_capacity(len);
+        for i in 0..nrows {
+            buf.extend_from_slice(&data[i * row_stride..i * row_stride + ncols]);
+        }
+        buf
+    } else {
+        let mut buf = vec![T::ZERO; len];
+        copy_view_to_row_major_slice(src, &mut buf);
+        buf
+    };
+    Mat {
+        storage: MatStorage::Vec(buf),
+        nrows,
+        ncols,
+        layout: Layout::RowMajor,
     }
 }
 
@@ -890,6 +996,75 @@ mod tests {
         ));
         assert!(matches!(
             Mat::<f64>::try_from_elem_row_major(usize::MAX, 1, 0.0),
+            Err(Error::AllocationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn try_from_elem_row_major_vec_preserves_contents_errors_and_zero_copy_into_vec() {
+        // Exact contents, layout, and O(1) zero-copy pointer preservation for f64 and f32.
+        let mat64 = Mat::<f64>::try_from_elem_row_major_vec(4, 5, 3.25).unwrap();
+        assert_eq!(mat64.layout(), Layout::RowMajor);
+        assert!(mat64.as_ref().is_row_major());
+        assert_eq!(mat64.shape(), (4, 5));
+        let slice64 = mat64.try_as_row_major_slice().unwrap();
+        assert_eq!(slice64.len(), 20);
+        assert!(slice64.iter().all(|&v| v == 3.25));
+        let ptr64 = slice64.as_ptr();
+        let vec64 = mat64.into_vec();
+        assert_eq!(vec64.as_ptr(), ptr64);
+        assert_eq!(vec64.len(), 20);
+        assert!(vec64.iter().all(|&v| v == 3.25));
+
+        let mat32 = Mat::<f32>::try_from_elem_row_major_vec(3, 4, -2.5).unwrap();
+        assert_eq!(mat32.layout(), Layout::RowMajor);
+        assert!(mat32.as_ref().is_row_major());
+        let ptr32 = mat32.try_as_row_major_slice().unwrap().as_ptr();
+        let vec32 = mat32.into_vec();
+        assert_eq!(vec32.as_ptr(), ptr32);
+        assert!(vec32.iter().all(|&v| v == -2.5));
+
+        // +0.0, -0.0, and custom NaN payload bit-exactness.
+        let z64 = Mat::<f64>::try_from_elem_row_major_vec(2, 3, 0.0).unwrap();
+        assert!(
+            z64.try_as_row_major_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.to_bits() == 0)
+        );
+        let nz64 = Mat::<f64>::try_from_elem_row_major_vec(2, 3, -0.0).unwrap();
+        let nz_ptr = nz64.try_as_row_major_slice().unwrap().as_ptr();
+        let nz_vec = nz64.into_vec();
+        assert_eq!(nz_vec.as_ptr(), nz_ptr);
+        assert!(nz_vec.iter().all(|v| v.to_bits() == (-0.0_f64).to_bits()));
+
+        let payload = f64::from_bits(0x7ff8_0000_0000_0123);
+        let nans = Mat::<f64>::try_from_elem_row_major_vec(2, 2, payload).unwrap();
+        let nan_ptr = nans.try_as_row_major_slice().unwrap().as_ptr();
+        let nan_vec = nans.into_vec();
+        assert_eq!(nan_vec.as_ptr(), nan_ptr);
+        assert!(nan_vec.iter().all(|v| v.to_bits() == payload.to_bits()));
+
+        // Empty shapes succeed without allocating.
+        for (m, n) in [(0, 0), (0, usize::MAX), (usize::MAX, 0)] {
+            let empty = Mat::<f64>::try_from_elem_row_major_vec(m, n, 7.0).unwrap();
+            assert_eq!(empty.layout(), Layout::RowMajor);
+            assert!(empty.as_ref().is_row_major());
+            assert_eq!(empty.shape(), (m, n));
+            assert!(empty.is_empty());
+            assert!(empty.try_as_row_major_slice().unwrap().is_empty());
+            let evec = empty.into_vec();
+            assert!(evec.is_empty());
+            assert_eq!(evec.capacity(), 0);
+        }
+
+        // Dimension overflow and excessive allocation fail closed identically to aligned variant.
+        assert!(matches!(
+            Mat::<f64>::try_from_elem_row_major_vec(usize::MAX, 2, 1.0),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            Mat::<f64>::try_from_elem_row_major_vec(usize::MAX, 1, 1.0),
             Err(Error::AllocationFailed { .. })
         ));
     }

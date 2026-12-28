@@ -46,7 +46,7 @@ pub use csr::CsrStorage;
 pub use error::{Error, Result};
 pub use exact::{
     ExactAccumulator, NeumaierSum, dd_add_with_err, neumaier_sum, quick_two_sum, two_prod,
-    two_prod_fma, two_sqr, two_sum,
+    two_prod_fma, two_prod_in_range, two_sqr, two_sqr_fma, two_sum,
 };
 pub use layout::Layout;
 pub use mat::{ColIter, Mat, MatMut, MatRef, RowIter};

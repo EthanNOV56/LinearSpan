@@ -27,7 +27,7 @@ const MAX_FAST_CONDITION: f64 = 1e6;
 
 /// Knuth's error-free floating-point sum `(hi, lo)` satisfying `a + b = hi + lo` exactly in
 /// real arithmetic whenever neither `hi` nor intermediate differences overflow or flush subnormals.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let hi = a + b;
@@ -63,6 +63,24 @@ pub fn quick_two_sum(a: f64, b: f64) -> (f64, f64) {
 pub fn two_prod_fma(a: f64, b: f64) -> (f64, f64) {
     let hi = a * b;
     (hi, a.mul_add(b, -hi))
+}
+
+/// Error-free floating-point square `(hi, lo)` computed directly via [`f64::mul_add`].
+///
+/// Marked `#[inline(always)]` so callers inside FMA-enabled dispatch regions (such as
+/// `linearspan_blas::with_fma`) or hardware-FMA target builds inline this primitive across
+/// crate boundaries into hardware `vfmadd`/`vfmsub` instructions without falling back to
+/// software `libm::fma`.
+///
+/// Exact (`a * a = hi + lo` in real arithmetic) for finite `a` in non-overflowing,
+/// non-underflowing range. Outside FMA-enabled targets, prefer [`two_sqr`] to avoid software
+/// `fma` call overhead.
+#[inline(always)]
+#[must_use]
+pub fn two_sqr_fma(a: f64) -> (f64, f64) {
+    let p = a * a;
+    let e = a.mul_add(a, -p);
+    (p, e)
 }
 
 #[inline(always)]
@@ -105,6 +123,7 @@ fn normalize_finite_nonzero(mut x: f64) -> (f64, i32) {
 }
 
 #[cold]
+#[inline(never)]
 fn two_prod_extreme_cold(a: f64, b: f64) -> (f64, f64) {
     let hi = a * b;
     if !a.is_finite() || !b.is_finite() {
@@ -147,7 +166,7 @@ fn two_prod_extreme_cold(a: f64, b: f64) -> (f64, f64) {
 /// and a Veltkamp–Dekker fast path with exact power-of-two rescaling on portable non-FMA builds,
 /// guaranteeing `0`-ULP bitwise parity with hardware [`two_prod_fma`] across all finite,
 /// subnormal, and non-finite `f64` inputs without invoking software `libm::fma`.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn two_prod(a: f64, b: f64) -> (f64, f64) {
     if HAS_COMPILE_TIME_HW_FMA {
@@ -166,18 +185,45 @@ pub fn two_prod(a: f64, b: f64) -> (f64, f64) {
     }
 }
 
+/// Branchless error-free floating-point product `(hi, lo)` for ordinary-range finite inputs.
+///
+/// Uses hardware FMA ([`two_prod_fma`]) when compiled with FMA support (`fma` on x86/x86_64
+/// or `neon` on `aarch64`), and invokes the Veltkamp–Dekker fast path directly with zero
+/// exponent-extraction branches on portable non-FMA builds.
+///
+/// Guarantees `0`-ULP bitwise parity (including signed-zero parity on exact cancellation and
+/// `±0.0` operands) with [`two_prod`] and [`two_prod_fma`] whenever the preconditions hold.
+///
+/// # Preconditions
+///
+/// Callers must guarantee both operands are finite and satisfy
+/// `|a|, |b| in [2^-480, 2^480] U {0}` and `|a * b| in [2^-960, 2^960] U {0}` so that neither
+/// the Veltkamp split (`(2^27 + 1) * x`) nor the product `a * b` overflows or underflows into
+/// subnormal rounding. Violating these preconditions never panics or causes undefined
+/// behavior, but may lose accuracy or return non-finite residuals on non-FMA builds; use
+/// [`two_prod`] for arbitrary-range or untrusted inputs.
+#[inline(always)]
+#[must_use]
+pub fn two_prod_in_range(a: f64, b: f64) -> (f64, f64) {
+    if HAS_COMPILE_TIME_HW_FMA {
+        two_prod_fma(a, b)
+    } else {
+        dekker_two_prod_in_range(a, b)
+    }
+}
+
 /// Error-free floating-point square `(hi, lo)` satisfying `a * a = hi + lo` exactly in real
 /// arithmetic whenever no overflow or subnormal underflow occurs.
 ///
-/// Uses hardware FMA when compiled with FMA support (`fma` on x86/x86_64 or `neon` on `aarch64`),
-/// and a 10-operation single-split Veltkamp–Dekker fast path with exact power-of-two rescaling on
-/// portable non-FMA builds, guaranteeing `0`-ULP bitwise parity with `two_prod_fma(a, a)` across
-/// all `f64` inputs without invoking software `libm::fma`.
-#[inline]
+/// Uses hardware FMA ([`two_sqr_fma`]) when compiled with FMA support (`fma` on x86/x86_64 or
+/// `neon` on `aarch64`), and a 10-operation single-split Veltkamp–Dekker fast path with exact
+/// power-of-two rescaling on portable non-FMA builds, guaranteeing `0`-ULP bitwise parity with
+/// [`two_sqr_fma`] across all `f64` inputs without invoking software `libm::fma`.
+#[inline(always)]
 #[must_use]
 pub fn two_sqr(a: f64) -> (f64, f64) {
     if HAS_COMPILE_TIME_HW_FMA {
-        two_prod_fma(a, a)
+        two_sqr_fma(a)
     } else {
         let ea = ((a.to_bits() >> 52) & 0x7ff) as u32;
         if ea.wrapping_sub(539) <= 994 {
@@ -381,8 +427,10 @@ impl ExactAccumulator {
     /// Validate that all entries in `values` are finite and accumulate them atomically.
     ///
     /// If any element is non-finite, `self` is left unmodified and [`Error::NonFiniteInput`]
-    /// is returned with the earliest offending index. Slices longer than 32 elements are scanned
-    /// in a single memory pass using an $O(1)$ stack staging copy.
+    /// is returned with the earliest offending index. For fail-closed atomicity, slices longer
+    /// than 32 elements clone `self` onto an $O(1)$ stack staging copy and commit on success;
+    /// use [`Self::add_slice_sticky`] for zero-clone single-pass IEEE-754 sticky accumulation
+    /// when fail-closed rollback is not required.
     ///
     /// # Errors
     ///
@@ -710,6 +758,11 @@ impl ExactAccumulator {
 
     /// Return the single correctly rounded finite `f64` quotient `sum / divisor`, failing
     /// closed on zero divisor, sticky non-finite state, or overflow beyond `f64::MAX`.
+    ///
+    /// See [`Self::finalize_div_u128`] for the non-erroring IEEE-754 variant (`0 / 0 -> NaN`,
+    /// `±nonzero / 0 -> ±Inf`). Callers that require `divisor == 0 -> NaN` unconditionally
+    /// (even after nonzero accumulation) should guard `divisor == 0` up front before calling
+    /// [`Self::finalize_div_u128`].
     ///
     /// # Errors
     ///
@@ -1059,6 +1112,33 @@ pub fn sum_triple_products(terms: impl IntoIterator<Item = [f64; 3]>) -> Result<
     checked_product_sum(product_magnitude::<3, PRODUCT_WORDS>(terms)?, PRODUCT_UNIT)
 }
 
+/// Sum `x*y*z` exactly, rounding once to the nearest binary64 value
+/// (ties to even) with IEEE-754 gradual underflow.
+///
+/// Matches [`sum_triple_products`] on all finite non-underflowing results,
+/// exact cancellations (`Ok(+0.0)`), non-finite inputs ([`Error::NonFiniteInput`]),
+/// and genuine overflow beyond `f64::MAX` ([`Error::NumericalInstability`]),
+/// while rounding nonzero exact sums with `|sum| <= 2^-1075` to signed `±0.0`
+/// instead of returning [`Error::NumericalInstability`].
+/// Accepts up to `usize::MAX` triples, with no heap allocation on success.
+///
+/// # Errors
+///
+/// Returns [`Error::NonFiniteInput`] at the first non-finite triple, or
+/// [`Error::NumericalInstability`] if the rounded sum overflows `f64::MAX`.
+pub fn sum_triple_products_gradual(terms: impl IntoIterator<Item = [f64; 3]>) -> Result<f64> {
+    let Some((mag, sign, msb)) = product_magnitude::<3, PRODUCT_WORDS>(terms)? else {
+        return Ok(0.0);
+    };
+    let value = round_binary64(&mag, sign, msb, PRODUCT_UNIT);
+    if !value.is_finite() {
+        return Err(Error::NumericalInstability {
+            detail: "sum of triple products overflowed the representable range".to_owned(),
+        });
+    }
+    Ok(value)
+}
+
 /// Sum `x*y*z*2^shift` with independent integer shifts in `-3200..=3200`.
 /// Products and cancellation are exact, with one final round to nearest
 /// binary64, ties to even. Zero cancellation returns positive zero.
@@ -1348,7 +1428,8 @@ pub fn neumaier_sum(values: &[f64]) -> Result<f64> {
 mod tests {
     use super::{
         ExactAccumulator, dd_add_with_err, neumaier_sum, quick_two_sum, scaled_triple_sum,
-        sum_triple_products, two_prod, two_prod_fma, two_sqr, two_sum,
+        sum_triple_products, two_prod, two_prod_fma, two_prod_in_range, two_sqr, two_sqr_fma,
+        two_sum,
     };
     use crate::Error;
 
@@ -2076,6 +2157,211 @@ mod tests {
             let (t_hi, t_lo) = two_sum(a, b);
             assert_eq!(q_hi.to_bits(), t_hi.to_bits());
             assert_eq!(q_lo.to_bits(), t_lo.to_bits());
+        }
+    }
+
+    #[test]
+    fn two_sqr_fma_and_two_prod_in_range_match_oracles_and_exact_accumulator() {
+        let min_sub = f64::from_bits(1);
+        let max_sub = f64::from_bits((1_u64 << 52) - 1);
+
+        let assert_f64_bits_eq = |got: f64, expected: f64| {
+            if expected.is_nan() {
+                assert!(got.is_nan(), "expected NaN, got {got}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "mismatch: got {got} ({:#018x}) vs expected {expected} ({:#018x})",
+                    got.to_bits(),
+                    expected.to_bits()
+                );
+            }
+        };
+
+        // 1. `two_sqr_fma` matches `two_sqr` and `two_prod_fma(a, a)` bit-for-bit across the full range.
+        let sqr_values = [
+            0.0,
+            -0.0,
+            min_sub,
+            -min_sub,
+            max_sub,
+            f64::MIN_POSITIVE,
+            pow2_f64(-538),
+            pow2_f64(-480),
+            -(1.0 + pow2_f64(-27)) * pow2_f64(-480),
+            1.0,
+            -1.0,
+            1.0 + pow2_f64(-27),
+            1.0 + pow2_f64(-26) + pow2_f64(-52),
+            core::f64::consts::PI,
+            -core::f64::consts::E,
+            core::f64::consts::SQRT_2,
+            (1.0 + pow2_f64(-27)) * pow2_f64(480),
+            (1.0 - pow2_f64(-53)) * pow2_f64(480),
+            1e300,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for &a in &sqr_values {
+            let (f_hi, f_lo) = two_sqr_fma(a);
+            let (s_hi, s_lo) = two_sqr(a);
+            let (p_hi, p_lo) = two_prod_fma(a, a);
+            assert_f64_bits_eq(f_hi, s_hi);
+            assert_f64_bits_eq(f_lo, s_lo);
+            assert_f64_bits_eq(f_hi, p_hi);
+            assert_f64_bits_eq(f_lo, p_lo);
+        }
+
+        // Exactness of `two_sqr_fma` against `ExactAccumulator` and exact product cancellation.
+        for &a in &[
+            1.0 + pow2_f64(-27),
+            1.0 + pow2_f64(-26) + pow2_f64(-52),
+            core::f64::consts::PI,
+            -core::f64::consts::E,
+            (1.0 + pow2_f64(-27)) * pow2_f64(-480),
+            (1.0 - pow2_f64(-53)) * pow2_f64(480),
+        ] {
+            let (p, e) = two_sqr_fma(a);
+            let mut acc = ExactAccumulator::new();
+            acc.add(p);
+            acc.add(e);
+            assert_eq!(acc.finalize().to_bits(), p.to_bits());
+            // Exact identity: a * a - p - e == 0 with zero residual across 200+ bits.
+            assert_eq!(
+                sum_triple_products([[a, a, 1.0], [-p, 1.0, 1.0], [-e, 1.0, 1.0]])
+                    .unwrap()
+                    .to_bits(),
+                0
+            );
+        }
+
+        // 2. `two_prod_in_range` matches `two_prod` and `two_prod_fma` bit-for-bit across
+        //    the documented ordinary range `|a|, |b| in [2^-480, 2^480] U {0}`.
+        let in_range_values = [
+            0.0,
+            -0.0,
+            pow2_f64(-480),
+            -pow2_f64(-480),
+            (1.0 + pow2_f64(-27)) * pow2_f64(-480),
+            -(1.0 + pow2_f64(-26) + pow2_f64(-52)) * pow2_f64(-480),
+            pow2_f64(-200),
+            -1.0,
+            1.0,
+            1.0 + pow2_f64(-27),
+            -(1.0 + pow2_f64(-26)),
+            1.0 + pow2_f64(-26) + pow2_f64(-52),
+            core::f64::consts::PI,
+            -core::f64::consts::E,
+            core::f64::consts::SQRT_2,
+            pow2_f64(200),
+            (1.0 - pow2_f64(-53)) * pow2_f64(480),
+            -(1.0 - pow2_f64(-53)) * pow2_f64(480),
+            pow2_f64(480),
+            -pow2_f64(480),
+        ];
+
+        for &a in &in_range_values {
+            for &b in &in_range_values {
+                let (ir_hi, ir_lo) = two_prod_in_range(a, b);
+                let (tp_hi, tp_lo) = two_prod(a, b);
+                let (fm_hi, fm_lo) = two_prod_fma(a, b);
+                assert_f64_bits_eq(ir_hi, tp_hi);
+                assert_f64_bits_eq(ir_lo, tp_lo);
+                assert_f64_bits_eq(ir_hi, fm_hi);
+                assert_f64_bits_eq(ir_lo, fm_lo);
+
+                // Verify exact real-arithmetic identity `a * b == ir_hi + ir_lo` via exact sum.
+                if a != 0.0 && b != 0.0 {
+                    assert_eq!(
+                        sum_triple_products([[a, b, 1.0], [-ir_hi, 1.0, 1.0], [-ir_lo, 1.0, 1.0]])
+                            .unwrap()
+                            .to_bits(),
+                        0
+                    );
+                }
+            }
+        }
+
+        // Explicit signed-zero parity checks matching `two_prod` and IEEE-754 RNE `mul_add`.
+        for (a, b) in [
+            (0.0, 0.0),
+            (-0.0, 0.0),
+            (0.0, -0.0),
+            (-0.0, -0.0),
+            (-0.0, 1.0),
+            (1.0, -0.0),
+            (-0.0, -1.0),
+            (-1.0, 1.0),
+            (-(1.0 + pow2_f64(-26)), 1.0),
+        ] {
+            let (ir_hi, ir_lo) = two_prod_in_range(a, b);
+            let (tp_hi, tp_lo) = two_prod(a, b);
+            assert_eq!(ir_hi.to_bits(), tp_hi.to_bits());
+            assert_eq!(ir_lo.to_bits(), 0);
+            assert_eq!(ir_lo.to_bits(), tp_lo.to_bits());
+        }
+    }
+
+    #[test]
+    fn sum_triple_products_gradual_allows_underflow_and_rejects_overflow_and_non_finite() {
+        use super::sum_triple_products_gradual as sum_grad;
+        let tiny = f64::from_bits(1);
+        // Empty and exact cancellation yield +0.0.
+        assert_eq!(sum_grad(core::iter::empty()).unwrap().to_bits(), 0);
+        assert_eq!(
+            sum_grad([[f64::MAX, 2.0, 1.0], [-f64::MAX, 2.0, 1.0]])
+                .unwrap()
+                .to_bits(),
+            0
+        );
+        // Gradual underflow preserves IEEE-754 sign of ±0.0 (|sum| <= 2^-1075).
+        assert_eq!(sum_grad([[tiny, 0.5, 1.0]]).unwrap().to_bits(), 0);
+        assert_eq!(
+            sum_grad([[-tiny, 0.5, 1.0]]).unwrap().to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(sum_grad([[1e-200, 1e-200, 1.0]]).unwrap().to_bits(), 0);
+        assert_eq!(
+            sum_grad([[-1e-200, 1e-200, 1.0]]).unwrap().to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        // Subnormal boundary: 2^-1075 + 2^-3222 rounds up to 2^-1074.
+        assert_eq!(
+            sum_grad([[tiny, 0.5, 1.0], [tiny, tiny, tiny]]).unwrap(),
+            tiny
+        );
+        // Cancelling overflow + gradual underflow succeeds.
+        assert_eq!(
+            sum_grad([
+                [f64::MAX, 2.0, 1.0],
+                [-f64::MAX, 2.0, 1.0],
+                [1e-200, 1e-200, 1.0],
+            ])
+            .unwrap()
+            .to_bits(),
+            0
+        );
+        // Genuine overflow still fails closed with NumericalInstability.
+        assert!(matches!(
+            sum_grad([[f64::MAX, 2.0, 1.0]]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert!(matches!(
+            sum_grad([[-f64::MAX, 2.0, 1.0]]),
+            Err(Error::NumericalInstability { .. })
+        ));
+        // Non-finite inputs fail closed with NonFiniteInput at first offending index.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                sum_grad([[1e-200, 1e-200, 1.0], [0.0, bad, 1.0]]),
+                Err(Error::NonFiniteInput {
+                    name: "triple product".to_owned(),
+                    index: 1,
+                })
+            );
         }
     }
 }
