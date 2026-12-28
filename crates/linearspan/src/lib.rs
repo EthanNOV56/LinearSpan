@@ -139,8 +139,10 @@ pub use linearspan_sparse as sparse;
 pub use linearspan_vml as vml;
 
 pub use linearspan_blas::{
-    LowRankPlusDiag, dd_add_lanes_in_place, dd_add_sq_lanes_in_place, gram_xtx_into_with_frame,
-    gram_xtx_workspace_bytes, pack_row_major_to_stb_tile, unpack_stb_tile_to_row_major, with_fma,
+    GemmRhs, LowRankPlusDiag, ValidatedMat, ValidatedMatRef, dd_add_lanes_in_place,
+    dd_add_sq_lanes_in_place, dot_gradual, gemv_gradual_into, gemv_t_gradual_into,
+    gram_xtx_into_with_frame, gram_xtx_workspace_bytes, pack_row_major_to_stb_tile,
+    unpack_stb_tile_to_row_major, with_fma, with_simd,
 };
 
 pub use linearspan_core::{
@@ -149,8 +151,8 @@ pub use linearspan_core::{
     ParallelExecutor, Result, RowIter, SeqExecutor, Workspace, WorkspaceFrame, WorkspaceScalar,
     Zeroable, dd_add_with_err, exact_pow2_scale, frobenius_norm, inf_norm, l1_norm, l2_diff_norm,
     l2_norm, linf_diff_norm, mat_max_abs, max_asymmetry, neumaier_sum, quick_two_sum, two_prod,
-    two_prod_fma, two_sqr, two_sum, validate_finite_slice_f32, validate_finite_slice_f32_named,
-    weighted_l2_norm,
+    two_prod_fma, two_prod_in_range, two_sqr, two_sqr_fma, two_sum, validate_finite_slice_f32,
+    validate_finite_slice_f32_named, weighted_l2_norm,
 };
 
 #[cfg(feature = "dense")]
@@ -179,4 +181,10 @@ pub use linearspan_sparse::{
     solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into, sparse_spd_trace_ainv_b,
     sparse_spd_trace_ainv_b_with_workspace, spmm_csr_into, spmm_csr_view_into, spmv_csc,
     spmv_csc_into, spmv_csr, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into, strict_lnz_for_order,
+};
+
+#[cfg(feature = "vml")]
+pub use linearspan_vml::{
+    pow_f32_in_place, pow_f32_into, pow_f64_in_place, pow_f64_into, pow_scalar_f32_in_place,
+    pow_scalar_f32_into, pow_scalar_f64_in_place, pow_scalar_f64_into,
 };

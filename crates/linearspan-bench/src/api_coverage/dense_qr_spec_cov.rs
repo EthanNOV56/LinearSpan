@@ -56,12 +56,20 @@ fn verify_projector_view(
     let mut vpm3 = Mat::zeros(m, k);
     view.project_mat_into_with_frame(y_mat, vpm3.as_mut(), rem.reborrow())
         .map_err(|e| e.to_string())?;
+    let mut vpm4 = y_mat.to_owned_mat();
+    view.project_mat_in_place(vpm4.as_mut(), ws_mat)
+        .map_err(|e| e.to_string())?;
+    let mut vpm5 = y_mat.to_owned_mat();
+    view.project_mat_in_place_with_frame(vpm5.as_mut(), rem.reborrow())
+        .map_err(|e| e.to_string())?;
     Ok(rel_vec_diff(vp1.as_slice(), ex_res_y)
         .max(rel_vec_diff(&vp2, ex_res_y))
         .max(rel_vec_diff(&vp3, ex_res_y))
         .max(rel_frob_diff_ls_vs_faer(vpm1.as_ref(), ex_res_ym))
         .max(rel_frob_diff_ls_vs_faer(vpm2.as_ref(), ex_res_ym))
-        .max(rel_frob_diff_ls_vs_faer(vpm3.as_ref(), ex_res_ym)))
+        .max(rel_frob_diff_ls_vs_faer(vpm3.as_ref(), ex_res_ym))
+        .max(rel_frob_diff_ls_vs_faer(vpm4.as_ref(), ex_res_ym))
+        .max(rel_frob_diff_ls_vs_faer(vpm5.as_ref(), ex_res_ym)))
 }
 
 fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
@@ -432,6 +440,13 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
     wop_fr
         .project_mat_into_with_frame(y_mat.as_ref(), rm_wop3.as_mut(), wop_mws.scope())
         .map_err(|e| e.to_string())?;
+    let mut rm_wop4 = y_mat.clone();
+    wop.project_mat_in_place(rm_wop4.as_mut(), &mut wop_mws)
+        .map_err(|e| e.to_string())?;
+    let mut rm_wop5 = y_mat.clone();
+    wop_fr
+        .project_mat_in_place_with_frame(rm_wop5.as_mut(), wop_mws.scope())
+        .map_err(|e| e.to_string())?;
 
     let sw_ex = faer::Mat::from_fn(m, n_blocks + p, |i, j| {
         if j < n_blocks {
@@ -517,6 +532,14 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
         ))
         .max(rel_frob_diff_ls_vs_faer(
             rm_wop3.as_ref(),
+            ex_res_ym.as_ref(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            rm_wop4.as_ref(),
+            ex_res_ym.as_ref(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            rm_wop5.as_ref(),
             ex_res_ym.as_ref(),
         ))
         .max(e_view1)
@@ -854,6 +877,18 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
                     wop_mws.scope(),
                 )
                 .map_err(|e| e.to_string())?;
+                rm_wop4
+                    .as_mut()
+                    .copy_from(y_mat.as_ref())
+                    .map_err(|e| e.to_string())?;
+                p0.project_mat_in_place(rm_wop4.as_mut(), &mut wop_mws)
+                    .map_err(|e| e.to_string())?;
+                rm_wop5
+                    .as_mut()
+                    .copy_from(y_mat.as_ref())
+                    .map_err(|e| e.to_string())?;
+                p_fr.project_mat_in_place_with_frame(rm_wop5.as_mut(), wop_mws.scope())
+                    .map_err(|e| e.to_string())?;
                 {
                     let (pv1, mut rem1) = WeightedOrthogonalProjector::build_into(
                         m,
@@ -892,7 +927,24 @@ fn run_qr_and_mgs(runner: &mut CovRunner) -> Result<(), String> {
                             rem1.reborrow(),
                         )
                         .map_err(|e| e.to_string())?;
-                    black_box((pr1, prm, vp1, vpm, &r_wop2, &r_wop3, &rm_wop2, &rm_wop3));
+                    rm_wop4
+                        .as_mut()
+                        .copy_from(y_mat.as_ref())
+                        .map_err(|e| e.to_string())?;
+                    view_ref
+                        .project_mat_in_place(rm_wop4.as_mut(), &mut wop_mws)
+                        .map_err(|e| e.to_string())?;
+                    rm_wop5
+                        .as_mut()
+                        .copy_from(y_mat.as_ref())
+                        .map_err(|e| e.to_string())?;
+                    view_ref
+                        .project_mat_in_place_with_frame(rm_wop5.as_mut(), rem1.reborrow())
+                        .map_err(|e| e.to_string())?;
+                    black_box((
+                        pr1, prm, vp1, vpm, &r_wop2, &r_wop3, &rm_wop2, &rm_wop3, &rm_wop4,
+                        &rm_wop5,
+                    ));
                 }
                 {
                     let (pv2, mut rem2) = WeightedOrthogonalProjector::build_full_rank_into(

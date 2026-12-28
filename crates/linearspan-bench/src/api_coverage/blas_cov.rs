@@ -13,7 +13,7 @@ use linearspan::blas::blas3::{
     syrk_lower_into_with_frame, syrk_lower_workspace_bytes,
 };
 use linearspan::blas::givens::apply_givens_pair;
-use linearspan::{LowRankPlusDiag, Mat, Par, Workspace, blas};
+use linearspan::{LowRankPlusDiag, Mat, Par, ValidatedMat, ValidatedMatRef, Workspace, blas};
 
 use crate::bench::Baseline;
 use crate::data::{
@@ -109,10 +109,21 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
     blas::widen_f32_to_f64(&xf32, &mut widened).map_err(|e| e.to_string())?;
     let wid_ref: Vec<f64> = xf32.iter().map(|&v| f64::from(v)).collect();
 
-    // Runtime FMA region (`with_fma`) & SIMD multi-lane EFT (`dd_add[_sq]_lanes_in_place`).
+    // Runtime FMA/SIMD regions (`with_fma`, `with_simd`), `dot_gradual`, & SIMD multi-lane EFT.
     let xs = x.as_slice();
     let ys = y.as_slice();
+    let dg = blas::dot_gradual(xs, ys).map_err(|e| e.to_string())?;
+    let dg_ref = blas::dot(xs, ys).map_err(|e| e.to_string())?;
+    let dg_under = blas::dot_gradual(&[1e-200], &[1e-200]).map_err(|e| e.to_string())?;
     let fma_dot = blas::with_fma(
+        #[inline(always)]
+        || {
+            xs.iter()
+                .zip(ys.iter())
+                .fold(0.0_f64, |acc, (&a, &b)| a.mul_add(b, acc))
+        },
+    );
+    let simd_dot = blas::with_simd(
         #[inline(always)]
         || {
             xs.iter()
@@ -124,7 +135,10 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
         .iter()
         .zip(ys.iter())
         .fold(0.0_f64, |acc, (&a, &b)| a.mul_add(b, acc));
-    let fma_bits_ok = fma_dot.to_bits() == fma_dot_ref.to_bits();
+    let fma_bits_ok = fma_dot.to_bits() == fma_dot_ref.to_bits()
+        && simd_dot.to_bits() == fma_dot_ref.to_bits()
+        && dg.to_bits() == dg_ref.to_bits()
+        && dg_under == 0.0;
 
     let mut dd_hi = vec![1e16_f64; n];
     let mut dd_lo = vec![0.0_f64; n];
@@ -371,7 +385,17 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 blas::transpose_tile_row_to_col_widening(src_f32_rm.as_ref(), dst_w_cm.as_mut())
                     .map_err(|e| e.to_string())?;
+                let r_dg =
+                    blas::dot_gradual(black_box(xs), black_box(ys)).map_err(|e| e.to_string())?;
                 let r_fma = blas::with_fma(
+                    #[inline(always)]
+                    || {
+                        xs.iter()
+                            .zip(ys.iter())
+                            .fold(0.0_f64, |acc, (&a, &b)| a.mul_add(b, acc))
+                    },
+                );
+                let r_simd = blas::with_simd(
                     #[inline(always)]
                     || {
                         xs.iter()
@@ -447,7 +471,9 @@ fn run_blas1_and_tiles(runner: &mut CovRunner) -> Result<(), String> {
                     r4,
                     r5,
                     r6,
+                    r_dg,
                     r_fma,
+                    r_simd,
                     am,
                     &y_axpy_f32,
                     &y_axpy,
@@ -511,11 +537,17 @@ fn run_blas2_and_low_rank(runner: &mut CovRunner) -> Result<(), String> {
     let ym_f = col_to_faer_mat(y_m.as_slice());
     let yn_f = col_to_faer_mat(y_n.as_slice());
 
-    // gemv, gemv_t, gemv_t_into, compensated_gemv[_t]_into.
+    // gemv, gemv_t, gemv_t_into, gemv[_t]_gradual_into, compensated_gemv[_t]_into.
     let g1 = blas::gemv(a.as_ref(), x.as_slice()).map_err(|e| e.to_string())?;
+    let mut gg1 = vec![0.0; m];
+    blas::gemv_gradual_into(0.0, &mut gg1, 1.0, a.as_ref(), x.as_slice())
+        .map_err(|e| e.to_string())?;
     let gt1 = blas::gemv_t(a.as_ref(), y_m.as_slice()).map_err(|e| e.to_string())?;
     let mut gt2 = vec![0.0; n];
     blas::gemv_t_into(0.0, &mut gt2, 1.0, a.as_ref(), y_m.as_slice()).map_err(|e| e.to_string())?;
+    let mut ggt1 = vec![0.0; n];
+    blas::gemv_t_gradual_into(0.0, &mut ggt1, 1.0, a.as_ref(), y_m.as_slice())
+        .map_err(|e| e.to_string())?;
     let mut cg1 = vec![0.0; m];
     blas::compensated_gemv_into(0.0, &mut cg1, 1.0, a.as_ref(), x.as_slice())
         .map_err(|e| e.to_string())?;
@@ -593,9 +625,11 @@ fn run_blas2_and_low_rank(runner: &mut CovRunner) -> Result<(), String> {
     };
 
     let e_b2 = rel_vec_diff(g1.as_slice(), &ref_ax)
+        .max(rel_vec_diff(&gg1, &ref_ax))
         .max(rel_vec_diff(&cg1, &ref_ax))
         .max(rel_vec_diff(gt1.as_slice(), &ref_aty))
         .max(rel_vec_diff(&gt2, &ref_aty))
+        .max(rel_vec_diff(&ggt1, &ref_aty))
         .max(rel_vec_diff(&cgt1, &ref_aty))
         .max(rel_vec_diff(&sy, &ref_symv))
         .max(rel_vec_diff(&csy, &ref_symv))
@@ -629,8 +663,12 @@ fn run_blas2_and_low_rank(runner: &mut CovRunner) -> Result<(), String> {
             8,
             || {
                 let r1 = blas::gemv(a.as_ref(), x.as_slice()).map_err(|e| e.to_string())?;
+                blas::gemv_gradual_into(0.0, &mut gg1, 1.0, a.as_ref(), x.as_slice())
+                    .map_err(|e| e.to_string())?;
                 let r2 = blas::gemv_t(a.as_ref(), y_m.as_slice()).map_err(|e| e.to_string())?;
                 blas::gemv_t_into(0.0, &mut gt2, 1.0, a.as_ref(), y_m.as_slice())
+                    .map_err(|e| e.to_string())?;
+                blas::gemv_t_gradual_into(0.0, &mut ggt1, 1.0, a.as_ref(), y_m.as_slice())
                     .map_err(|e| e.to_string())?;
                 blas::compensated_gemv_into(0.0, &mut cg1, 1.0, a.as_ref(), x.as_slice())
                     .map_err(|e| e.to_string())?;
@@ -675,7 +713,9 @@ fn run_blas2_and_low_rank(runner: &mut CovRunner) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 let lm = op1.matvec(x.as_slice()).map_err(|e| e.to_string())?;
                 let lq = op2.quad_form(x.as_slice()).map_err(|e| e.to_string())?;
-                black_box((r1, r2, lm, lq, &gt2, &cg1, &sy, &gmat, &s1, &s2, &ts_ut));
+                black_box((
+                    r1, r2, lm, lq, &gg1, &ggt1, &gt2, &cg1, &sy, &gmat, &s1, &s2, &ts_ut,
+                ));
                 Ok(())
             },
             || {
@@ -1234,8 +1274,167 @@ fn run_blas3_transforms_and_matops(runner: &mut CovRunner) -> Result<(), String>
     Ok(())
 }
 
+fn run_validated_blas(runner: &mut CovRunner) -> Result<(), String> {
+    let (m, n, k) = (56, 32, 24);
+    let a = gen_dense(m, n, 7130);
+    let b = gen_dense(n, k, 7131);
+    let x = gen_col(n, 7132);
+    let weights: Vec<f64> = (0..m).map(|i| 0.5 + (i % 7) as f64 * 0.25).collect();
+
+    let a_owned = ValidatedMat::new(a.clone()).map_err(|e| e.to_string())?;
+    let a_val = ValidatedMatRef::new(a.as_ref()).map_err(|e| e.to_string())?;
+    let b_val = ValidatedMatRef::new(b.as_ref()).map_err(|e| e.to_string())?;
+    if a_owned.as_validated_ref() != a_val {
+        return Err("ValidatedMat::as_validated_ref mismatch".to_owned());
+    }
+
+    let mut y_v = vec![0.0; m];
+    let mut y_vg = vec![0.0; m];
+    let mut y_ref = vec![0.0; m];
+    a_val
+        .gemv_into(0.0, &mut y_v, 1.0, x.as_slice())
+        .map_err(|e| e.to_string())?;
+    a_val
+        .gemv_gradual_into(0.0, &mut y_vg, 1.0, x.as_slice())
+        .map_err(|e| e.to_string())?;
+    blas::gemv_into(0.0, &mut y_ref, 1.0, a.as_ref(), x.as_slice()).map_err(|e| e.to_string())?;
+
+    let mut ws = Workspace::new();
+    let g_bytes = gemm_workspace_bytes(m, k, n, Par::Seq).map_err(|e| e.to_string())?;
+    let gx_bytes = blas::gram_xtx_workspace_bytes(m, n, Par::Seq).map_err(|e| e.to_string())?;
+    let mut f_ws = Workspace::with_capacity_bytes(g_bytes.max(gx_bytes).max(1024))
+        .map_err(|e| e.to_string())?;
+
+    let mut c_v = Mat::zeros(m, k);
+    let mut c_vf = Mat::zeros(m, k);
+    let mut c_ref = Mat::zeros(m, k);
+    a_val
+        .gemm_into(0.0, c_v.as_mut(), 1.0, b_val, Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    a_val
+        .gemm_into_with_frame(0.0, c_vf.as_mut(), 1.0, b_val, Par::Seq, f_ws.scope())
+        .map_err(|e| e.to_string())?;
+    blas::gemm_into(
+        0.0,
+        c_ref.as_mut(),
+        1.0,
+        a.as_ref(),
+        b.as_ref(),
+        Par::Seq,
+        &mut ws,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut gx_v = Mat::zeros(n, n);
+    let mut gx_vf = Mat::zeros(n, n);
+    let mut gx_ref = Mat::zeros(n, n);
+    a_val
+        .gram_xtx_into(gx_v.as_mut(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    a_val
+        .gram_xtx_into_with_frame(gx_vf.as_mut(), Par::Seq, f_ws.scope())
+        .map_err(|e| e.to_string())?;
+    blas::gram_xtx_into(gx_ref.as_mut(), a.as_ref(), Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let mut gxw_v = Mat::zeros(n, n);
+    let mut gxw_ref = Mat::zeros(n, n);
+    a_val
+        .gram_xtwx_into(gxw_v.as_mut(), &weights, Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+    blas::gram_xtwx_into(gxw_ref.as_mut(), a.as_ref(), &weights, Par::Seq, &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let bits_ok = y_v
+        .iter()
+        .zip(&y_ref)
+        .all(|(u, v)| u.to_bits() == v.to_bits())
+        && y_vg
+            .iter()
+            .zip(&y_ref)
+            .all(|(u, v)| u.to_bits() == v.to_bits())
+        && c_v == c_ref
+        && c_vf == c_ref
+        && gx_v == gx_ref
+        && gx_vf == gx_ref
+        && gxw_v == gxw_ref;
+    check_sym("ValidatedMatRef::gram_xtx_into", gx_v.as_ref())?;
+    check_sym("ValidatedMatRef::gram_xtwx_into", gxw_v.as_ref())?;
+
+    let a_f = ls_to_faer(a.as_ref());
+    let b_f = ls_to_faer(b.as_ref());
+    let c_f = &a_f * &b_f;
+    let err = rel_frob_diff_ls_vs_faer(c_v.as_ref(), c_f.as_ref()).max(if bits_ok {
+        0.0
+    } else {
+        f64::INFINITY
+    });
+    check_tol("ValidatedMatRef BLAS-2/3", err, DENSE_TOL)?;
+    runner.record_oracle(
+        "BLAS ValidatedMatRef 7 kernels",
+        format!("max_err={err:.2e}, zero_ulp_bits_ok={bits_ok}"),
+        err,
+        DENSE_TOL,
+        bits_ok,
+    );
+
+    if runner.bench_enabled() {
+        let mut c_out_f = faer::Mat::<f64>::zeros(m, k);
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            8,
+            || {
+                a_val
+                    .gemv_into(0.0, &mut y_v, 1.0, black_box(x.as_slice()))
+                    .map_err(|e| e.to_string())?;
+                a_val
+                    .gemv_gradual_into(0.0, &mut y_vg, 1.0, black_box(x.as_slice()))
+                    .map_err(|e| e.to_string())?;
+                a_val
+                    .gemm_into(0.0, c_v.as_mut(), 1.0, b_val, Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                a_val
+                    .gemm_into_with_frame(0.0, c_vf.as_mut(), 1.0, b_val, Par::Seq, f_ws.scope())
+                    .map_err(|e| e.to_string())?;
+                a_val
+                    .gram_xtx_into(gx_v.as_mut(), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                a_val
+                    .gram_xtx_into_with_frame(gx_vf.as_mut(), Par::Seq, f_ws.scope())
+                    .map_err(|e| e.to_string())?;
+                a_val
+                    .gram_xtwx_into(gxw_v.as_mut(), black_box(&weights), Par::Seq, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                black_box((&y_v, &y_vg, &c_v, &c_vf, &gx_v, &gx_vf, &gxw_v));
+                Ok(())
+            },
+            || {
+                faer_matmul::matmul(
+                    &mut c_out_f,
+                    Accum::Replace,
+                    &a_f,
+                    &b_f,
+                    1.0,
+                    faer::Par::Seq,
+                );
+                black_box(&c_out_f);
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "blas ValidatedMatRef 7 ops 56x32",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
     run_blas1_and_tiles(runner)?;
     run_blas2_and_low_rank(runner)?;
-    run_blas3_transforms_and_matops(runner)
+    run_blas3_transforms_and_matops(runner)?;
+    run_validated_blas(runner)
 }

@@ -1,4 +1,4 @@
-//! Oracle and benchmark coverage for all 20 `linearspan-vml` public functions.
+//! Oracle and benchmark coverage for all 28 `linearspan-vml` public functions.
 
 use std::hint::black_box;
 
@@ -6,7 +6,9 @@ use linearspan_vml::{
     exp_f32_in_place, exp_f32_into, exp_f64_in_place, exp_f64_into, expm1_f32_in_place,
     expm1_f32_into, expm1_f64_in_place, expm1_f64_into, ln_f32_in_place, ln_f32_into,
     ln_f64_in_place, ln_f64_into, log1p_f32_in_place, log1p_f32_into, log1p_f64_in_place,
-    log1p_f64_into, sqrt_f32_in_place, sqrt_f32_into, sqrt_f64_in_place, sqrt_f64_into,
+    log1p_f64_into, pow_f32_in_place, pow_f32_into, pow_f64_in_place, pow_f64_into,
+    pow_scalar_f32_in_place, pow_scalar_f32_into, pow_scalar_f64_in_place, pow_scalar_f64_into,
+    sqrt_f32_in_place, sqrt_f32_into, sqrt_f64_in_place, sqrt_f64_into,
 };
 
 use crate::bench::Baseline;
@@ -137,8 +139,16 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
     let n = 257;
     let (exp64, pos64, log1p64) = build_f64_inputs(n);
     let (exp32, pos32, log1p32) = build_f32_inputs(n);
+    let pow_y64: Vec<f64> = (0..n)
+        .map(|i| -4.5 + 9.0 * (i as f64) / ((n - 1).max(1) as f64))
+        .collect();
+    let pow_y32: Vec<f32> = pow_y64.iter().map(|&v| v as f32).collect();
+    let pow_s64 = 1.375_f64;
+    let pow_s32 = 1.375_f32;
+    let pow_sv64 = vec![pow_s64; n];
+    let pow_sv32 = vec![pow_s32; n];
 
-    // 1. Live differential oracles over all 20 public VML functions.
+    // 1. Live differential oracles over all 28 public VML functions.
     let u_exp64 = check_f64_pair(
         "exp_f64",
         &exp64,
@@ -172,11 +182,45 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
         f64::sqrt,
         0,
     )?;
+
+    // pow_f64_{into,in_place} & pow_scalar_f64_{into,in_place}
+    let mut p_dst64 = vec![0.0_f64; n];
+    let mut p_ip64 = pos64.clone();
+    pow_f64_into(&pos64, &pow_y64, &mut p_dst64).map_err(|e| format!("pow_f64_into: {e}"))?;
+    pow_f64_in_place(&mut p_ip64, &pow_y64).map_err(|e| format!("pow_f64_in_place: {e}"))?;
+    let mut u_pow64 = 0_u64;
+    for i in 0..n {
+        if p_dst64[i].to_bits() != p_ip64[i].to_bits() {
+            return Err(format!("pow_f64: into vs in_place bit mismatch at {i}"));
+        }
+        let u = ulp_f64_vs_ref(p_dst64[i], pos64[i].powf(pow_y64[i]))?;
+        if u > 2 {
+            return Err(format!("pow_f64[{i}]: ULP diff {u} > 2"));
+        }
+        u_pow64 = u_pow64.max(u);
+    }
+    let mut ps_dst64 = vec![0.0_f64; n];
+    let mut ps_ip64 = pos64.clone();
+    let mut ps_vec64 = vec![0.0_f64; n];
+    pow_scalar_f64_into(&pos64, pow_s64, &mut ps_dst64)
+        .map_err(|e| format!("pow_scalar_f64_into: {e}"))?;
+    pow_scalar_f64_in_place(&mut ps_ip64, pow_s64);
+    pow_f64_into(&pos64, &pow_sv64, &mut ps_vec64).map_err(|e| e.to_string())?;
+    for i in 0..n {
+        if ps_dst64[i].to_bits() != ps_ip64[i].to_bits()
+            || ps_dst64[i].to_bits() != ps_vec64[i].to_bits()
+        {
+            return Err(format!("pow_scalar_f64: bitwise parity mismatch at {i}"));
+        }
+        u_pow64 = u_pow64.max(ulp_f64_vs_ref(ps_dst64[i], pos64[i].powf(pow_s64))?);
+    }
+
     let max_u64 = u_exp64
         .max(u_expm164)
         .max(u_ln64)
         .max(u_log1p64)
-        .max(u_sqrt64);
+        .max(u_sqrt64)
+        .max(u_pow64);
 
     let u_exp32 = check_f32_pair(
         "exp_f32",
@@ -218,20 +262,56 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
         f64::sqrt,
         0.0,
     )?;
+
+    // pow_f32_{into,in_place} & pow_scalar_f32_{into,in_place}
+    let mut p_dst32 = vec![0.0_f32; n];
+    let mut p_ip32 = pos32.clone();
+    pow_f32_into(&pos32, &pow_y32, &mut p_dst32).map_err(|e| format!("pow_f32_into: {e}"))?;
+    pow_f32_in_place(&mut p_ip32, &pow_y32).map_err(|e| format!("pow_f32_in_place: {e}"))?;
+    let mut u_pow32 = 0.0_f64;
+    for i in 0..n {
+        if p_dst32[i].to_bits() != p_ip32[i].to_bits() {
+            return Err(format!("pow_f32: into vs in_place bit mismatch at {i}"));
+        }
+        let exact = f64::from(pos32[i]).powf(f64::from(pow_y32[i]));
+        let u = ulp_f32_vs_f64_oracle(p_dst32[i], exact)?;
+        if u >= 1.0 {
+            return Err(format!("pow_f32[{i}]: ULP err {u:.4} >= 1.0"));
+        }
+        u_pow32 = u_pow32.max(u);
+    }
+    let mut ps_dst32 = vec![0.0_f32; n];
+    let mut ps_ip32 = pos32.clone();
+    let mut ps_vec32 = vec![0.0_f32; n];
+    pow_scalar_f32_into(&pos32, pow_s32, &mut ps_dst32)
+        .map_err(|e| format!("pow_scalar_f32_into: {e}"))?;
+    pow_scalar_f32_in_place(&mut ps_ip32, pow_s32);
+    pow_f32_into(&pos32, &pow_sv32, &mut ps_vec32).map_err(|e| e.to_string())?;
+    for i in 0..n {
+        if ps_dst32[i].to_bits() != ps_ip32[i].to_bits()
+            || ps_dst32[i].to_bits() != ps_vec32[i].to_bits()
+        {
+            return Err(format!("pow_scalar_f32: bitwise parity mismatch at {i}"));
+        }
+        let exact = f64::from(pos32[i]).powf(f64::from(pow_s32));
+        u_pow32 = u_pow32.max(ulp_f32_vs_f64_oracle(ps_dst32[i], exact)?);
+    }
+
     let max_u32 = u_exp32
         .max(u_expm132)
         .max(u_ln32)
         .max(u_log1p32)
-        .max(u_sqrt32);
+        .max(u_sqrt32)
+        .max(u_pow32);
 
     runner.record_oracle(
-        "VML all 20 f64/f32 ops (ULP oracle)",
+        "VML all 28 f64/f32 ops (ULP oracle)",
         format!(
-            "f64_max_ulp={max_u64} (sqrt={u_sqrt64}), f32_max_ulp={max_u32:.3} (sqrt={u_sqrt32:.1})"
+            "f64_max_ulp={max_u64} (sqrt={u_sqrt64}, pow={u_pow64}), f32_max_ulp={max_u32:.3} (sqrt={u_sqrt32:.1}, pow={u_pow32:.3})"
         ),
         max_u32.max(max_u64 as f64),
-        1.0,
-        u_sqrt64 == 0 && u_sqrt32 == 0.0,
+        2.0,
+        u_sqrt64 == 0 && u_sqrt32 == 0.0 && u_pow32 < 1.0,
     );
 
     if runner.bench_enabled() {
@@ -259,6 +339,14 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
                 sqrt_f64_into(black_box(&pos64), &mut d64).map_err(|e| e.to_string())?;
                 ip64.copy_from_slice(&pos64);
                 sqrt_f64_in_place(&mut ip64);
+                pow_f64_into(black_box(&pos64), black_box(&pow_y64), &mut d64)
+                    .map_err(|e| e.to_string())?;
+                ip64.copy_from_slice(&pos64);
+                pow_f64_in_place(&mut ip64, black_box(&pow_y64)).map_err(|e| e.to_string())?;
+                pow_scalar_f64_into(black_box(&pos64), black_box(pow_s64), &mut d64)
+                    .map_err(|e| e.to_string())?;
+                ip64.copy_from_slice(&pos64);
+                pow_scalar_f64_in_place(&mut ip64, black_box(pow_s64));
                 black_box((&d64, &ip64));
                 Ok(())
             },
@@ -278,12 +366,22 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
                 for (&x, y) in black_box(&pos64).iter().zip(ref64.iter_mut()) {
                     *y = x.sqrt();
                 }
+                for ((&x, &e), y) in black_box(&pos64)
+                    .iter()
+                    .zip(black_box(&pow_y64))
+                    .zip(ref64.iter_mut())
+                {
+                    *y = x.powf(e);
+                }
+                for (&x, y) in black_box(&pos64).iter().zip(ref64.iter_mut()) {
+                    *y = x.powf(black_box(pow_s64));
+                }
                 black_box(&ref64);
                 Ok(())
             },
         )?;
         runner.record_bench(
-            "vml all 10 f64 ops (into+in_place) n=257",
+            "vml all 14 f64 ops (into+in_place) n=257",
             t_ls,
             t_ref,
             Baseline::StdLibm,
@@ -312,6 +410,14 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
                 sqrt_f32_into(black_box(&pos32), &mut d32).map_err(|e| e.to_string())?;
                 ip32.copy_from_slice(&pos32);
                 sqrt_f32_in_place(&mut ip32);
+                pow_f32_into(black_box(&pos32), black_box(&pow_y32), &mut d32)
+                    .map_err(|e| e.to_string())?;
+                ip32.copy_from_slice(&pos32);
+                pow_f32_in_place(&mut ip32, black_box(&pow_y32)).map_err(|e| e.to_string())?;
+                pow_scalar_f32_into(black_box(&pos32), black_box(pow_s32), &mut d32)
+                    .map_err(|e| e.to_string())?;
+                ip32.copy_from_slice(&pos32);
+                pow_scalar_f32_in_place(&mut ip32, black_box(pow_s32));
                 black_box((&d32, &ip32));
                 Ok(())
             },
@@ -331,12 +437,22 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
                 for (&x, y) in black_box(&pos32).iter().zip(ref32.iter_mut()) {
                     *y = x.sqrt();
                 }
+                for ((&x, &e), y) in black_box(&pos32)
+                    .iter()
+                    .zip(black_box(&pow_y32))
+                    .zip(ref32.iter_mut())
+                {
+                    *y = x.powf(e);
+                }
+                for (&x, y) in black_box(&pos32).iter().zip(ref32.iter_mut()) {
+                    *y = x.powf(black_box(pow_s32));
+                }
                 black_box(&ref32);
                 Ok(())
             },
         )?;
         runner.record_bench(
-            "vml all 10 f32 ops (into+in_place) n=257",
+            "vml all 14 f32 ops (into+in_place) n=257",
             t_ls,
             t_ref,
             Baseline::StdLibm,

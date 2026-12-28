@@ -4,13 +4,14 @@ use std::hint::black_box;
 
 use linearspan::core::exact::{
     scaled_quadruple_sum, scaled_triple_sum, sum_scaled_triple_products, sum_triple_products,
+    sum_triple_products_gradual,
 };
 use linearspan::core::norm::{pow2_exponent, scale_by_pow2_exp};
 use linearspan::{
-    ExactAccumulator, L2NormAccumulator, NeumaierSum, dd_add_with_err, exact_pow2_scale,
+    ExactAccumulator, L2NormAccumulator, Mat, NeumaierSum, dd_add_with_err, exact_pow2_scale,
     frobenius_norm, inf_norm, l1_norm, l2_diff_norm, l2_norm, linf_diff_norm, mat_max_abs,
-    max_asymmetry, neumaier_sum, quick_two_sum, two_prod, two_prod_fma, two_sqr, two_sum,
-    weighted_l2_norm,
+    max_asymmetry, neumaier_sum, quick_two_sum, two_prod, two_prod_fma, two_prod_in_range, two_sqr,
+    two_sqr_fma, two_sum, weighted_l2_norm,
 };
 
 use crate::bench::Baseline;
@@ -29,17 +30,33 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
     let y_tp = 1.0 + 2.0_f64.powi(-27);
     let (p_hi, p_lo) = two_prod(x_tp, y_tp);
     let (pf_hi, pf_lo) = two_prod_fma(x_tp, y_tp);
+    let (pir_hi, pir_lo) = two_prod_in_range(x_tp, y_tp);
     let (sq_hi, sq_lo) = two_sqr(x_tp);
+    let (sqf_hi, sqf_lo) = two_sqr_fma(x_tp);
     let (sq_ref_hi, sq_ref_lo) = two_prod_fma(x_tp, x_tp);
     let ((dd_hi, dd_lo), dd_err) =
         dd_add_with_err(s_hi, s_lo, p_hi, p_lo).map_err(|e| format!("dd_add_with_err: {e}"))?;
     let exact_p_lo = 2.0_f64.powi(-53);
+    let rm_vec = Mat::try_from_elem_row_major_vec(3, 2, -0.0_f64).map_err(|e| e.to_string())?;
+    let rm_copy1 = rm_vec.as_ref().to_owned_row_major_vec();
+    let rm_copy2 = rm_vec
+        .as_ref()
+        .try_to_owned_row_major_vec()
+        .map_err(|e| e.to_string())?;
+    let rm_vec_ok = rm_copy1 == rm_vec
+        && rm_copy2 == rm_vec
+        && rm_copy1[(2, 1)].to_bits() == (-0.0_f64).to_bits();
     let eft_bits_ok = qs_hi.to_bits() == s_hi.to_bits()
         && qs_lo.to_bits() == s_lo.to_bits()
         && pf_hi.to_bits() == p_hi.to_bits()
         && pf_lo.to_bits() == p_lo.to_bits()
+        && pir_hi.to_bits() == pf_hi.to_bits()
+        && pir_lo.to_bits() == pf_lo.to_bits()
         && sq_hi.to_bits() == sq_ref_hi.to_bits()
-        && sq_lo.to_bits() == sq_ref_lo.to_bits();
+        && sq_lo.to_bits() == sq_ref_lo.to_bits()
+        && sqf_hi.to_bits() == sq_ref_hi.to_bits()
+        && sqf_lo.to_bits() == sq_ref_lo.to_bits()
+        && rm_vec_ok;
     let err_eft = ((s_hi - a) + s_lo - b)
         .abs()
         .max((p_lo - exact_p_lo).abs())
@@ -112,6 +129,9 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
         [1.5, 2.0, 0.5],
     ];
     let stp = sum_triple_products(triples).map_err(|e| e.to_string())?;
+    let stp_grad = sum_triple_products_gradual(triples).map_err(|e| e.to_string())?;
+    let stp_grad_u =
+        sum_triple_products_gradual([[1e-200, 1e-200, 1.0]]).map_err(|e| e.to_string())?;
     let scaled_triples = [
         ([2.0_f64.powi(30), 2.0_f64.powi(30), 1.0], 0),
         ([-2.0_f64.powi(30), 2.0_f64.powi(30), 1.0], 0),
@@ -128,6 +148,8 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
     let (sq_val, sq_exp) = scaled_quadruple_sum(quads).map_err(|e| e.to_string())?;
     let sq_rec = scale_by_pow2_exp(sq_val, sq_exp);
     let err_multi = rel_scalar(stp, 1.5)
+        .max(rel_scalar(stp_grad, 1.5))
+        .max(stp_grad_u.abs())
         .max(rel_scalar(sstp, 6.0))
         .max(rel_scalar(st_rec, 1.5))
         .max(rel_scalar(sq_rec, 6.0));
@@ -153,9 +175,11 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
                 let (qs, qe) = quick_two_sum(black_box(a), black_box(b));
                 let (p, pe) = two_prod(black_box(1.125), black_box(2.375));
                 let (pf, pfe) = two_prod_fma(black_box(1.125), black_box(2.375));
+                let (pir, pire) = two_prod_in_range(black_box(1.125), black_box(2.375));
                 let (sq, sqe) = two_sqr(black_box(1.125));
+                let (sqf, sqfe) = two_sqr_fma(black_box(1.125));
                 let dd = dd_add_with_err(s, e, p, pe).map_err(|er| er.to_string())?;
-                black_box((qs, qe, pf, pfe, sq, sqe, dd));
+                black_box((qs, qe, pf, pfe, pir, pire, sq, sqe, sqf, sqfe, dd));
                 Ok(())
             },
             || {
@@ -213,13 +237,15 @@ fn run_eft_and_accumulators(runner: &mut CovRunner) -> Result<(), String> {
             || {
                 let a1 = sum_triple_products(black_box(triple_vec.iter().copied()))
                     .map_err(|e| e.to_string())?;
+                let a1g = sum_triple_products_gradual(black_box(triple_vec.iter().copied()))
+                    .map_err(|e| e.to_string())?;
                 let a2 = sum_scaled_triple_products(black_box(scaled_vec.iter().copied()))
                     .map_err(|e| e.to_string())?;
                 let a3 = scaled_triple_sum(black_box(triple_vec.iter().copied()))
                     .map_err(|e| e.to_string())?;
                 let a4 = scaled_quadruple_sum(black_box(quad_vec.iter().copied()))
                     .map_err(|e| e.to_string())?;
-                black_box((a1, a2, a3, a4));
+                black_box((a1, a1g, a2, a3, a4));
                 Ok(())
             },
             || {

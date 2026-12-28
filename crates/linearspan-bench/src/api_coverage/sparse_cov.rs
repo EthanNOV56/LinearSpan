@@ -8,8 +8,8 @@ use faer::linalg::solvers::{DenseSolveCore, Solve};
 use faer::sparse::linalg::cholesky::{SymmetricOrdering, factorize_symbolic_cholesky};
 use faer::sparse::linalg::matmul::sparse_dense_matmul;
 use linearspan::{
-    BandedCholesky, CscMat, CsrMat, Mat, SparseCholesky, SymbolicSparseCholesky, Workspace,
-    amd_order, amd_order_csc_with_dense_factor, amd_order_with_dense_factor,
+    BandedCholesky, CscMat, CsrMat, Mat, SparseCholesky, SparseSelInv, SymbolicSparseCholesky,
+    Workspace, amd_order, amd_order_csc_with_dense_factor, amd_order_with_dense_factor,
     banded_spd_trace_ainv_b, solve_banded_spd, solve_spd_cg_op_unpreconditioned_into,
     sparse_spd_trace_ainv_b, sparse_spd_trace_ainv_b_with_workspace, spmm_csr_view_into, spmv_csc,
     spmv_csc_into, spmv_csr, spmv_t_csc_into, spmv_t_csr_into,
@@ -483,6 +483,14 @@ fn run_three_phase_cholesky_and_selinv(runner: &mut CovRunner) -> Result<(), Str
     let mut selinv = sc.selected_inverse().map_err(|e| e.to_string())?;
     sc.selected_inverse_into(&mut selinv, &mut ws)
         .map_err(|e| e.to_string())?;
+    let mut selinv_sym = SparseSelInv::from_symbolic(&sym).map_err(|e| e.to_string())?;
+    sc.selected_inverse_into(&mut selinv_sym, &mut ws)
+        .map_err(|e| e.to_string())?;
+    for j in 0..n {
+        if selinv_sym.col_entries(j) != selinv.col_entries(j) {
+            return Err(format!("SparseSelInv::from_symbolic mismatch at col {j}"));
+        }
+    }
     let diag_owned = sc.inverse_diag().map_err(|e| e.to_string())?;
     let mut diag_in = vec![0.0_f64; n];
     sc.inverse_diag_into(&mut diag_in, &mut ws)
@@ -637,6 +645,11 @@ fn run_three_phase_cholesky_and_selinv(runner: &mut CovRunner) -> Result<(), Str
                 let si = black_box(&sc)
                     .selected_inverse()
                     .map_err(|e| e.to_string())?;
+                let mut si_sym =
+                    SparseSelInv::from_symbolic(black_box(&sym)).map_err(|e| e.to_string())?;
+                black_box(&sc)
+                    .selected_inverse_into(&mut si_sym, &mut ws)
+                    .map_err(|e| e.to_string())?;
                 black_box(&sc)
                     .selected_inverse_into(&mut selinv, &mut ws)
                     .map_err(|e| e.to_string())?;
@@ -652,7 +665,7 @@ fn run_three_phase_cholesky_and_selinv(runner: &mut CovRunner) -> Result<(), Str
                     &mut ws,
                 )
                 .map_err(|e| e.to_string())?;
-                black_box((si, &selinv, d1, &diag_in, t1, t2));
+                black_box((si, si_sym, &selinv, d1, &diag_in, t1, t2));
                 Ok(())
             },
             || {

@@ -1619,3 +1619,280 @@ fn facade_vml_namespaced_smoke() {
         })
     );
 }
+
+#[test]
+fn facade_wave8_core_and_blas_reexports() {
+    use linearspan::core::exact::sum_triple_products_gradual;
+    use linearspan::{
+        GemmRhs, Mat, Par, ValidatedMat, ValidatedMatRef, Workspace, dot_gradual,
+        gemv_gradual_into, gemv_t_gradual_into, two_prod_fma, two_prod_in_range, two_sqr_fma,
+        with_simd,
+    };
+
+    // #47: Vec-backed row-major constructors & conversions.
+    let rm_vec = Mat::try_from_elem_row_major_vec(2, 3, -0.0_f64).unwrap();
+    assert_eq!(rm_vec.shape(), (2, 3));
+    assert_eq!(rm_vec[(1, 2)].to_bits(), (-0.0_f64).to_bits());
+    let src = Mat::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3).unwrap();
+    let owned_rm = src.as_ref().to_owned_row_major_vec();
+    let try_rm = src.as_ref().try_to_owned_row_major_vec().unwrap();
+    assert_eq!(owned_rm, src);
+    assert_eq!(try_rm, src);
+    assert_eq!(owned_rm.into_vec(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+    // #48/#50: EFT helpers and gradual triple product sum.
+    let x = 1.0 + 2.0_f64.powi(-26);
+    let y = 1.0 + 2.0_f64.powi(-27);
+    assert_eq!(two_sqr_fma(x), two_prod_fma(x, x));
+    assert_eq!(two_prod_in_range(x, y), two_prod_fma(x, y));
+    let grad_sum = sum_triple_products_gradual([[1e-200, 1e-200, 1.0], [1.5, 2.0, 0.5]]).unwrap();
+    assert_eq!(grad_sum, 1.5);
+    assert_eq!(
+        sum_triple_products_gradual([[1e-200, 1e-200, 1.0]]).unwrap(),
+        0.0
+    );
+
+    // #50: gradual-underflow BLAS-1/2 and with_simd.
+    assert_eq!(dot_gradual(&[1e-200, 2.0], &[1e-200, 3.0]).unwrap(), 6.0);
+    assert_eq!(dot_gradual(&[1e-200], &[1e-200]).unwrap(), 0.0);
+    let simd_val = with_simd(
+        #[inline(always)]
+        || 2.0_f64.mul_add(3.0, 4.0),
+    );
+    assert_eq!(simd_val, 10.0);
+
+    let tiny = 2.0_f64.powi(-600);
+    let a_grad = Mat::from_row_major_slice(&[tiny, 2.0, 3.0, tiny], 2, 2).unwrap();
+    let mut y_grad = [0.0; 2];
+    gemv_gradual_into(0.0, &mut y_grad, 1.0, a_grad.as_ref(), &[tiny, 1.0]).unwrap();
+    assert_eq!(y_grad, [2.0, 4.0 * tiny]);
+    let mut yt_grad = [0.0; 2];
+    gemv_t_gradual_into(0.0, &mut yt_grad, 1.0, a_grad.as_ref(), &[tiny, 1.0]).unwrap();
+    assert_eq!(yt_grad, [3.0, 3.0 * tiny]);
+
+    let a_small = Mat::from_row_major_slice(&[tiny, tiny, tiny, tiny], 2, 2).unwrap();
+    gemv_gradual_into(0.0, &mut y_grad, 1.0, a_small.as_ref(), &[tiny, tiny]).unwrap();
+    assert_eq!(y_grad, [0.0, 0.0]);
+    gemv_t_gradual_into(0.0, &mut yt_grad, 1.0, a_small.as_ref(), &[tiny, tiny]).unwrap();
+    assert_eq!(yt_grad, [0.0, 0.0]);
+
+    // #51: ValidatedMat, ValidatedMatRef, and GemmRhs.
+    fn run_validated_gemm<'b, R: GemmRhs<'b>>(
+        a: &ValidatedMatRef<'_, f64>,
+        b: R,
+        ws: &mut Workspace,
+    ) -> Mat<f64> {
+        let mut c = Mat::zeros(a.nrows(), 2);
+        a.gemm_into(0.0, c.as_mut(), 1.0, b, Par::Seq, ws).unwrap();
+        c
+    }
+
+    let a_owned = ValidatedMat::new(src.clone()).unwrap();
+    assert!(a_owned.is_ordinary());
+    assert_eq!(a_owned.shape(), (2, 3));
+    let a_val = a_owned.as_validated_ref();
+    assert_eq!(a_val.as_mat_ref(), src.as_ref());
+    let b_mat = Mat::from_row_major_slice(&[1.0, 0.0, 0.0, 1.0, 1.0, 1.0], 3, 2).unwrap();
+    let b_owned = ValidatedMat::new(b_mat.clone()).unwrap();
+    let b_val = b_owned.as_validated_ref();
+
+    let mut ws = Workspace::new();
+    let c_raw = run_validated_gemm(&a_val, b_mat.as_ref(), &mut ws);
+    let c_vref = run_validated_gemm(&a_val, b_val, &mut ws);
+    let c_vown = run_validated_gemm(&a_val, &b_owned, &mut ws);
+    let mut c_frame = Mat::zeros(2, 2);
+    let g_bytes = blas::blas3::gemm_workspace_bytes(2, 2, 3, Par::Seq).unwrap();
+    let mut f_ws = Workspace::with_capacity_bytes(g_bytes.max(1024)).unwrap();
+    let b_val_ref: &ValidatedMatRef<'_, f64> = &b_val;
+    a_val
+        .gemm_into_with_frame(
+            0.0,
+            c_frame.as_mut(),
+            1.0,
+            b_val_ref,
+            Par::Seq,
+            f_ws.scope(),
+        )
+        .unwrap();
+    assert_eq!(c_raw, c_vref);
+    assert_eq!(c_raw, c_vown);
+    assert_eq!(c_raw, c_frame);
+
+    let mut y_v = [0.0; 2];
+    a_val
+        .gemv_into(0.0, &mut y_v, 1.0, &[1.0, 2.0, 3.0])
+        .unwrap();
+    let mut y_vg = [0.0; 2];
+    a_val
+        .gemv_gradual_into(0.0, &mut y_vg, 1.0, &[1.0, 2.0, 3.0])
+        .unwrap();
+    assert_eq!(y_v, [14.0, 32.0]);
+    assert_eq!(y_vg, y_v);
+    let mut yt_v = [0.0; 3];
+    a_val
+        .transpose()
+        .gemv_into(0.0, &mut yt_v, 1.0, &[1.0, 2.0])
+        .unwrap();
+    assert_eq!(yt_v, [9.0, 12.0, 15.0]);
+
+    let mut gx = Mat::zeros(3, 3);
+    a_val.gram_xtx_into(gx.as_mut(), Par::Seq, &mut ws).unwrap();
+    let mut gx_f = Mat::zeros(3, 3);
+    a_val
+        .gram_xtx_into_with_frame(gx_f.as_mut(), Par::Seq, f_ws.scope())
+        .unwrap();
+    assert_eq!(gx, gx_f);
+    let mut gxw = Mat::zeros(3, 3);
+    a_val
+        .gram_xtwx_into(gxw.as_mut(), &[1.0, 2.0], Par::Seq, &mut ws)
+        .unwrap();
+    assert_eq!(gxw[(0, 1)].to_bits(), gxw[(1, 0)].to_bits());
+    assert_eq!(a_owned.into_inner(), src);
+}
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_wave8_projector_mat_in_place() {
+    use linearspan::{IndicatorSubspace, Mat, WeightedOrthogonalProjector, Workspace};
+
+    let m = 8_usize;
+    let block_ids = [0_usize, 0, 1, 1, 0, 1, 0, 1];
+    let weights = [1.0, 2.0, 1.5, 0.5, 2.5, 1.0, 0.75, 1.25];
+    let basis = Mat::from_fn(m, 2, |i, j| match j {
+        0 => (i as f64) * 0.5 + 1.0,
+        _ => ((i * i + 1) as f64) * 0.25,
+    });
+    let y_mat = Mat::from_fn(m, 3, |i, c| ((i + 1) * (c + 2)) as f64 * 0.5 - 3.0);
+
+    let proj = WeightedOrthogonalProjector::build(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks: 2,
+        },
+        Some(&weights),
+        basis.as_ref(),
+        None,
+    )
+    .unwrap();
+    let expected = proj.project_mat(y_mat.as_ref()).unwrap();
+
+    let mut ws = Workspace::with_capacity_bytes(
+        WeightedOrthogonalProjector::build_workspace_bytes(m, 2, 2).unwrap()
+            + WeightedOrthogonalProjector::mat_project_workspace_bytes(m, 2, 3).unwrap(),
+    )
+    .unwrap();
+
+    let mut y_ip1 = y_mat.clone();
+    proj.project_mat_in_place(y_ip1.as_mut(), &mut ws).unwrap();
+    let mut y_ip2 = y_mat.clone();
+    proj.project_mat_in_place_with_frame(y_ip2.as_mut(), ws.scope())
+        .unwrap();
+    assert_eq!(y_ip1, expected);
+    assert_eq!(y_ip2, expected);
+
+    let (view, mut rem) = WeightedOrthogonalProjector::build_into(
+        m,
+        IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks: 2,
+        },
+        Some(&weights),
+        basis.as_ref(),
+        None,
+        ws.scope(),
+    )
+    .unwrap();
+    let mut y_vp1 = y_mat.clone();
+    let mut ws2 = Workspace::new();
+    view.project_mat_in_place(y_vp1.as_mut(), &mut ws2).unwrap();
+    let mut y_vp2 = y_mat.clone();
+    view.project_mat_in_place_with_frame(y_vp2.as_mut(), rem.reborrow())
+        .unwrap();
+    assert_eq!(y_vp1, expected);
+    assert_eq!(y_vp2, expected);
+}
+
+#[cfg(feature = "sparse")]
+#[test]
+fn facade_wave8_sparse_selinv_from_symbolic() {
+    use linearspan::{CscMat, SparseCholesky, SparseSelInv, SymbolicSparseCholesky, Workspace};
+
+    let csc = CscMat::from_triplets(
+        4,
+        4,
+        &[
+            (0, 0, 4.0),
+            (1, 0, -1.0),
+            (1, 1, 4.0),
+            (2, 1, -1.0),
+            (2, 2, 4.0),
+            (3, 2, -1.0),
+            (3, 3, 4.0),
+        ],
+    )
+    .unwrap();
+    let sym = SymbolicSparseCholesky::analyze(csc.as_view()).unwrap();
+    let mut ws = Workspace::new();
+    let chol = SparseCholesky::factor_with_symbolic(&sym, csc.as_view(), &mut ws).unwrap();
+    let direct = chol.selected_inverse().unwrap();
+    let mut prealloc = SparseSelInv::from_symbolic(&sym).unwrap();
+    chol.selected_inverse_into(&mut prealloc, &mut ws).unwrap();
+    for j in 0..4 {
+        assert_eq!(prealloc.col_entries(j), direct.col_entries(j));
+    }
+}
+
+#[cfg(feature = "vml")]
+#[test]
+fn facade_wave8_vml_pow_reexports() {
+    use linearspan::vml::VmlError;
+    use linearspan::{
+        pow_f32_in_place, pow_f32_into, pow_f64_in_place, pow_f64_into, pow_scalar_f32_in_place,
+        pow_scalar_f32_into, pow_scalar_f64_in_place, pow_scalar_f64_into,
+    };
+
+    let b64 = [2.0_f64, 4.0, -3.0, 9.0];
+    let e64 = [3.0_f64, 0.5, 2.0, 0.5];
+    let mut d64 = [0.0_f64; 4];
+    pow_f64_into(&b64, &e64, &mut d64).unwrap();
+    let mut ip64 = b64;
+    pow_f64_in_place(&mut ip64, &e64).unwrap();
+    for ((&g, &p), &w) in d64.iter().zip(&ip64).zip(&[8.0, 2.0, 9.0, 3.0]) {
+        assert_eq!(g.to_bits(), p.to_bits());
+        assert!((g - w).abs() <= 1e-14);
+    }
+
+    let mut sd64 = [0.0_f64; 4];
+    pow_scalar_f64_into(&b64, 2.0, &mut sd64).unwrap();
+    let mut sip64 = b64;
+    pow_scalar_f64_in_place(&mut sip64, 2.0);
+    assert_eq!(sd64, [4.0, 16.0, 9.0, 81.0]);
+    assert_eq!(sip64, sd64);
+
+    let b32 = [2.0_f32, 4.0, -3.0, 9.0];
+    let e32 = [3.0_f32, 0.5, 2.0, 0.5];
+    let mut d32 = [0.0_f32; 4];
+    pow_f32_into(&b32, &e32, &mut d32).unwrap();
+    let mut ip32 = b32;
+    pow_f32_in_place(&mut ip32, &e32).unwrap();
+    for ((&g, &p), &w) in d32.iter().zip(&ip32).zip(&[8.0_f32, 2.0, 9.0, 3.0]) {
+        assert_eq!(g.to_bits(), p.to_bits());
+        assert!((g - w).abs() <= 1e-6);
+    }
+
+    let mut sd32 = [0.0_f32; 4];
+    pow_scalar_f32_into(&b32, 2.0, &mut sd32).unwrap();
+    let mut sip32 = b32;
+    pow_scalar_f32_in_place(&mut sip32, 2.0);
+    assert_eq!(sd32, [4.0_f32, 16.0, 9.0, 81.0]);
+    assert_eq!(sip32, sd32);
+
+    assert_eq!(
+        pow_f64_into(&b64, &e64[..2], &mut d64),
+        Err(VmlError::LengthMismatch {
+            src_len: 2,
+            dst_len: 4,
+        })
+    );
+}

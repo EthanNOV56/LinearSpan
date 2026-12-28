@@ -1522,7 +1522,8 @@ pub(crate) fn run(tsv: bool) -> Result<(), String> {
     let rep_1t = PipelineReporter::new(tsv, 1);
     bench_iter_gram_chol_solve(rep_1t)?;
     bench_woodbury_projector_loop(rep_1t)?;
-    bench_outer_4t_mixed_solvers(tsv)
+    bench_outer_4t_mixed_solvers(tsv)?;
+    crate::icache_bench::run_embedded(tsv)
 }
 
 #[cfg(test)]

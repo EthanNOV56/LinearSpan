@@ -20,6 +20,7 @@ mod ecosystem;
 mod fft_bench;
 mod grid_reference;
 mod hp_reference;
+mod icache_bench;
 mod nist;
 mod oracles;
 mod ordering;
@@ -32,6 +33,7 @@ mod sweeps;
 mod timing;
 mod timing_checks;
 mod v014_bench;
+mod validated_bench;
 mod vml_bench;
 mod wave3_bench;
 mod wave4_bench;
@@ -102,7 +104,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-wave4[-tsv] | --bench-pipelines[-tsv] | --bench-fft[-tsv] | --bench-vml[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-wave4[-tsv] | --bench-pipelines[-tsv] | --bench-icache[-tsv] | --bench-validated[-tsv] | --bench-fft[-tsv] | --bench-vml[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -121,6 +123,12 @@ fn print_usage() {
     println!("  --bench-wave4[-tsv] : Wave 4 reusable Cholesky Woodbury benchmarks");
     println!(
         "  --bench-pipelines[-tsv] : Wave 6b pure-LA multi-operator composition pipeline benchmarks"
+    );
+    println!(
+        "  --bench-icache[-tsv]    : Issue #53 interleaved 5-kernel cold-iCache benchmark (Regime 10)"
+    );
+    println!(
+        "  --bench-validated[-tsv] : Wave 8 (#51) ValidatedMatRef repeated gemv/gram_xtwx benchmarks"
     );
     println!("  --bench-fft[-tsv]   : Wave 5 FFT, RFFT, and DCT-II/III paired benchmarks");
     println!("  --bench-vml[-tsv]   : Wave 6 VML (exp, expm1, ln, log1p, sqrt) paired benchmarks");
@@ -162,6 +170,10 @@ fn main() -> ExitCode {
                 | "--bench-wave4-tsv"
                 | "--bench-pipelines"
                 | "--bench-pipelines-tsv"
+                | "--bench-icache"
+                | "--bench-icache-tsv"
+                | "--bench-validated"
+                | "--bench-validated-tsv"
                 | "--bench-fft"
                 | "--bench-fft-tsv"
                 | "--bench-vml"
@@ -241,6 +253,20 @@ fn main() -> ExitCode {
                 provenance::Provenance::collect().print_comment_header();
             }
             pipeline_bench::run(tsv).map(|()| true)
+        }
+        "--bench-icache" | "--bench-icache-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            icache_bench::run(tsv).map(|()| true)
+        }
+        "--bench-validated" | "--bench-validated-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            validated_bench::run(tsv).map(|()| true)
         }
         "--bench-fft" | "--bench-fft-tsv" => {
             let tsv = mode.ends_with("-tsv");
