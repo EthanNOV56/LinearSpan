@@ -1505,7 +1505,7 @@ fn main() {
             c_med_cm.as_mut(),
             1.0,
             a_med_cm.as_ref(),
-            b_med_cm.as_ref(),
+            b_med_rm.as_ref(),
             Par::Seq,
             &mut w7_ws,
         )
@@ -1515,7 +1515,7 @@ fn main() {
             c_med_rm.as_mut(),
             1.0,
             a_med_rm.as_ref(),
-            b_med_rm.as_ref(),
+            b_med_cm.as_ref(),
             Par::Seq,
             &mut w7_ws,
         )
