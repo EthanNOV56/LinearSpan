@@ -587,7 +587,8 @@ impl ProjectorRef<'_> {
 /// $Q \in \mathbb{R}^{m \times r}$ for $\operatorname{span}((I - P_{\mathcal{E}}^W) X)$ once in
 /// $O(m k^2)$ time without materializing an expanded $m \times (B + k)$ matrix, then evaluates
 /// single-vector ([`Self::project_in_place`], [`Self::project_in_place_with_frame`]) and BLAS-3
-/// multi-RHS ([`Self::project_mat_into`], [`Self::project_mat_into_with_frame`]) projections in
+/// multi-RHS ([`Self::project_mat_into`], [`Self::project_mat_into_with_frame`],
+/// [`Self::project_mat_in_place`], [`Self::project_mat_in_place_with_frame`]) projections in
 /// $O(m r)$ time per vector with strictly `0` heap allocations on a pre-sized [`Workspace`] or
 /// [`linearspan_core::WorkspaceFrame`].
 ///
@@ -733,8 +734,9 @@ impl WeightedOrthogonalProjector {
         self.ws_bytes
     }
 
-    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_mat_into`]
-    /// and [`Self::project_mat_into_with_frame`] on an $m \times \text{ncols}$ target matrix
+    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_mat_into`],
+    /// [`Self::project_mat_into_with_frame`], [`Self::project_mat_in_place`], and
+    /// [`Self::project_mat_in_place_with_frame`] on an $m \times \text{ncols}$ target matrix
     /// ($O(r \cdot \text{ncols})$ plus bounded BLAS-3 tile packing scratch; `0` when $m == 0$,
     /// $\text{ncols} == 0$, `basis_rank == 0`, or `complement_dim == 0`).
     ///
@@ -813,10 +815,10 @@ impl WeightedOrthogonalProjector {
     }
 
     /// Static monotone upper-bound [`Workspace`] capacity in bytes required by
-    /// [`Self::project_mat_into_with_frame`] (or
-    /// [`WeightedOrthogonalProjectorView::project_mat_into_with_frame`]) for any projector with
-    /// ambient dimension `dim`, `basis_rank <= max_basis_cols`, and an `dim x ncols` target
-    /// matrix.
+    /// [`Self::project_mat_into_with_frame`], [`Self::project_mat_in_place_with_frame`],
+    /// [`WeightedOrthogonalProjectorView::project_mat_into_with_frame`], and
+    /// [`WeightedOrthogonalProjectorView::project_mat_in_place_with_frame`] for any projector with
+    /// ambient dimension `dim`, `basis_rank <= max_basis_cols`, and a `dim x ncols` target matrix.
     ///
     /// # Errors
     ///
@@ -877,8 +879,9 @@ impl WeightedOrthogonalProjectorView<'_> {
         self.inner.ws_bytes
     }
 
-    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_mat_into`]
-    /// and [`Self::project_mat_into_with_frame`] on an $m \times \text{ncols}$ target matrix.
+    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_mat_into`],
+    /// [`Self::project_mat_into_with_frame`], [`Self::project_mat_in_place`], and
+    /// [`Self::project_mat_in_place_with_frame`] on an $m \times \text{ncols}$ target matrix.
     ///
     /// # Errors
     ///

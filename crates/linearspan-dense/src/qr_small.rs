@@ -54,21 +54,66 @@ const WY_NB: usize = 32;
 #[cfg(miri)]
 const WY_NB: usize = 16;
 
-/// Validate a non-negative finite tolerance parameter.
-#[inline]
-pub(crate) fn validate_tolerance(name: &str, tol: f64) -> Result<()> {
+#[cold]
+fn invalid_tolerance_err(name: &str, tol: f64) -> Error {
     if !tol.is_finite() {
-        return Err(Error::NonFiniteInput {
+        Error::NonFiniteInput {
             name: name.to_owned(),
             index: 0,
-        });
-    }
-    if tol < 0.0 {
-        return Err(Error::InvalidInput {
+        }
+    } else {
+        Error::InvalidInput {
             detail: format!("`{name}` must be non-negative, got {tol}"),
-        });
+        }
+    }
+}
+
+/// Validate a non-negative finite tolerance parameter.
+#[inline(always)]
+pub(crate) fn validate_tolerance(name: &str, tol: f64) -> Result<()> {
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(invalid_tolerance_err(name, tol));
     }
     Ok(())
+}
+
+#[cold]
+fn dim_mismatch_err(context: &str, suffix: &str, expected: usize, actual: usize) -> Error {
+    Error::DimensionMismatch {
+        context: format!("{context} {suffix}"),
+        expected,
+        actual,
+    }
+}
+
+#[cold]
+fn underdetermined_err(m: usize, p: usize) -> Error {
+    Error::SingularMatrix {
+        detail: format!("SmallQr requires full column rank (nrows={m} must be >= ncols={p})"),
+    }
+}
+
+#[cold]
+fn rank_non_finite_err(j: usize) -> Error {
+    Error::NumericalInstability {
+        detail: format!("SmallQr diagonal R[{j}, {j}] is non-finite"),
+    }
+}
+
+#[cold]
+fn rank_zero_diag_err() -> Error {
+    Error::SingularMatrix {
+        detail: "SmallQr factor has identically zero R diagonal".to_owned(),
+    }
+}
+
+#[cold]
+fn rank_deficient_err(j: usize, d: f64, rank_tol: f64) -> Error {
+    Error::SingularMatrix {
+        detail: format!(
+            "SmallQr rank-deficient at column {j}: |R[{j},{j}]| = {d:.3e} <= {rank_tol:.3e}"
+        ),
+    }
 }
 
 /// Column-equilibrated small-batch Householder QR solver with strict fail-closed full-rank
@@ -149,7 +194,7 @@ impl SmallQr {
             .ok_or_else(|| Error::InvalidInput {
                 detail: "internal SmallQr matrix is not column-major".to_owned(),
             })?;
-        let wide = scaling::equilibrate(a, ordinary, qr_flat, |j, scale, exp| {
+        let wide = scaling::equilibrate(a, ordinary, qr_flat, &mut |j, scale, exp| {
             columns[j].scale = scale;
             columns[j].exp = exp;
         })?;
@@ -170,33 +215,26 @@ impl SmallQr {
         })
     }
 
+    #[inline(always)]
     fn check_rank_diag(work_a: &[f64], m: usize, p: usize, tol: f64) -> Result<()> {
         let mut max_diag = 0.0_f64;
         for j in 0..p {
             let d = work_a[j * m + j].abs();
             if !d.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: format!("SmallQr diagonal R[{j}, {j}] is non-finite"),
-                });
+                return Err(rank_non_finite_err(j));
             }
             if d > max_diag {
                 max_diag = d;
             }
         }
         if max_diag <= 0.0 {
-            return Err(Error::SingularMatrix {
-                detail: "SmallQr factor has identically zero R diagonal".to_owned(),
-            });
+            return Err(rank_zero_diag_err());
         }
         let rank_tol = tol * max_diag * (m as f64).sqrt();
         for j in 0..p {
             let d = work_a[j * m + j].abs();
             if d <= rank_tol {
-                return Err(Error::SingularMatrix {
-                    detail: format!(
-                        "SmallQr rank-deficient at column {j}: |R[{j},{j}]| = {d:.3e} <= {rank_tol:.3e}"
-                    ),
-                });
+                return Err(rank_deficient_err(j, d, rank_tol));
             }
         }
         Ok(())
@@ -279,7 +317,7 @@ impl SmallQr {
                 qr: self.qr.as_ref(),
                 rank: p,
             }
-            .solve(b.as_mat(), out.as_mat_mut(), scratch, |j| {
+            .solve(b.as_mat(), out.as_mat_mut(), scratch, &|j| {
                 (
                     j,
                     Scaled::new(self.columns[j].scale, i64::from(self.columns[j].exp)),
@@ -371,7 +409,18 @@ impl SmallQr {
         mut out: ColMut<'_, f64>,
         ws: &mut Workspace,
     ) -> Result<()> {
-        Self::solve_ls_mat_into(a, b.as_mat(), tol, out.as_mat_mut(), ws)
+        let Some(layout) = Self::prepare_solve_ls_mat(
+            "SmallQr::solve_ls_mat_into",
+            a,
+            b.as_mat(),
+            tol,
+            out.as_mat(),
+        )?
+        else {
+            return Ok(());
+        };
+        let frame = ws.try_scope(layout.bytes)?;
+        Self::solve_ls_mat_core(a, b.as_mat(), tol, out.as_mat_mut(), layout, frame)
     }
 
     /// Factor `a` ($m \times p$, $m \ge p$) and solve $\min_\beta \|A \beta - b\|_2$ into `out`
@@ -440,6 +489,7 @@ impl SmallQr {
         Self::solve_ls_mat_core(a, b, tol, out, layout, frame)
     }
 
+    #[inline(always)]
     fn prepare_solve_ls_mat(
         context: &str,
         a: MatRef<'_, f64>,
@@ -453,34 +503,18 @@ impl SmallQr {
         let p = a.ncols();
         let nrhs = b.ncols();
         if b.nrows() != m {
-            return Err(Error::DimensionMismatch {
-                context: format!("{context} rhs rows"),
-                expected: m,
-                actual: b.nrows(),
-            });
+            return Err(dim_mismatch_err(context, "rhs rows", m, b.nrows()));
         }
         if out.nrows() != p {
-            return Err(Error::DimensionMismatch {
-                context: format!("{context} out rows"),
-                expected: p,
-                actual: out.nrows(),
-            });
+            return Err(dim_mismatch_err(context, "out rows", p, out.nrows()));
         }
         if out.ncols() != nrhs {
-            return Err(Error::DimensionMismatch {
-                context: format!("{context} out cols"),
-                expected: nrhs,
-                actual: out.ncols(),
-            });
+            return Err(dim_mismatch_err(context, "out cols", nrhs, out.ncols()));
         }
         let ordinary = scaling::ordinary_design(a)?;
         validate_finite_mat_named("b", b)?;
         if m < p {
-            return Err(Error::SingularMatrix {
-                detail: format!(
-                    "SmallQr requires full column rank (nrows={m} must be >= ncols={p})"
-                ),
-            });
+            return Err(underdetermined_err(m, p));
         }
         if nrhs == 0 {
             return Ok(None);
@@ -521,6 +555,32 @@ impl SmallQr {
         }))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn solve_ls_mat_wide(
+        a: MatRef<'_, f64>,
+        b: MatRef<'_, f64>,
+        tol: f64,
+        out: MatMut<'_, f64>,
+        work_a: &mut [f64],
+        scaling: (&[f64], &[u32]),
+        scratch: &mut [f64],
+    ) -> Result<()> {
+        let (m, p) = a.shape();
+        panel::factor(m, p, work_a, None)?;
+        Self::check_rank_diag(work_a, m, p, tol)?;
+        let (scales, col_exps_u32) = scaling;
+        wide::Projection {
+            a,
+            qr: MatRef::from_col_major_slice(work_a, m, p)?,
+            rank: p,
+        }
+        .solve(b, out, scratch, &|j| {
+            (j, Scaled::new(scales[j], i64::from(col_exps_u32[j] as i32)))
+        })
+    }
+
+    #[inline(always)]
     fn solve_ls_mat_core(
         a: MatRef<'_, f64>,
         b: MatRef<'_, f64>,
@@ -538,21 +598,20 @@ impl SmallQr {
         let (col_exps_u32, frame) = frame.try_alloc::<u32>(p)?;
         let (rhs_shifts_u32, frame) = frame.try_alloc::<u32>(nrhs)?;
 
-        if scaling::equilibrate(a, layout.ordinary, work_a, |j, scale, exp| {
+        if scaling::equilibrate(a, layout.ordinary, work_a, &mut |j, scale, exp| {
             scales[j] = scale;
             col_exps_u32[j] = exp as u32;
         })? {
-            panel::factor(m, p, work_a, None)?;
-            Self::check_rank_diag(work_a, m, p, tol)?;
             let scratch = frame.try_alloc::<f64>(layout.extra)?.0;
-            return wide::Projection {
+            return Self::solve_ls_mat_wide(
                 a,
-                qr: MatRef::from_col_major_slice(work_a, m, p)?,
-                rank: p,
-            }
-            .solve(b, out, scratch, |j| {
-                (j, Scaled::new(scales[j], i64::from(col_exps_u32[j] as i32)))
-            });
+                b,
+                tol,
+                out,
+                work_a,
+                (scales, col_exps_u32),
+                scratch,
+            );
         }
         // A contiguous response can be scaled as it is packed. Keep
         // strided input in the original workspace-first order.

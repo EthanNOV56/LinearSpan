@@ -6,7 +6,7 @@ use std::sync::{
 
 use super::tile::{
     NR_TILE as NR, PACK_ROWS as ROWS, PackedPanel as Panel, PackedRows as Rows,
-    apply_fused_l2_panels, strip_panel,
+    apply_fused_l2_panels_fma, strip_panel, strip_panel_fma,
 };
 use super::{CHOL_NB, cholesky_unblocked_in_place};
 use crate::dag_sync::{DagBackoff, DagSignal, ThroughputTracker, dag_effective_workers};
@@ -697,6 +697,30 @@ fn coop_solve_and_pack_chunk(
     Ok((false, usize::MAX))
 }
 
+#[inline(never)]
+fn coop_solve_and_pack_chunk_fma(
+    top: &Square,
+    prev_data: Option<&[Panel]>,
+    prev_row_offset: usize,
+    chunk_h: usize,
+    chunk_cols: &mut [Option<MatMut<'_, f64>>; CHOL_NB],
+    pack_out: &mut [Panel; COOP_CHUNK_STRIPS],
+) -> Result<(bool, usize)> {
+    with_fma(
+        #[inline(always)]
+        || {
+            coop_solve_and_pack_chunk(
+                top,
+                prev_data,
+                prev_row_offset,
+                chunk_h,
+                chunk_cols,
+                pack_out,
+            )
+        },
+    )
+}
+
 #[inline]
 fn start_rows_at(
     target: &mut MatMut<'_, f64>,
@@ -728,6 +752,22 @@ fn start_rows_at(
             .copy_from_slice(&col[j..]);
     }
     Ok(true)
+}
+
+#[inline]
+fn read_pack_slot<'r, 'd>(
+    ring_opts: &'r [Option<RwLock<PackSlot<'d>>>],
+    step: usize,
+    win_depth: usize,
+) -> Result<std::sync::RwLockReadGuard<'r, PackSlot<'d>>> {
+    let rw = ring_opts[step % win_depth]
+        .as_ref()
+        .ok_or_else(column_error)?;
+    let g = rw.read().unwrap_or_else(|e| e.into_inner());
+    if g.step != step {
+        return Err(column_error());
+    }
+    Ok(g)
 }
 
 #[inline]
@@ -940,40 +980,27 @@ pub(super) fn factor_prefix(
                             {
                                 backoff.reset();
                                 let mut local_pack = [[[0.; ROWS]; CHOL_NB]; COOP_CHUNK_STRIPS];
-                                let chunk_res = with_fma(
-                                    #[inline(always)]
-                                    || -> Result<(bool, usize)> {
-                                        if with_prev {
-                                            let Some(prev_rw) =
-                                                &ring_opts[(c_step - 1) % win_depth]
-                                            else {
-                                                return Err(column_error());
-                                            };
-                                            let prev_g =
-                                                prev_rw.read().unwrap_or_else(|e| e.into_inner());
-                                            if prev_g.step != c_step - 1 {
-                                                return Err(column_error());
-                                            }
-                                            coop_solve_and_pack_chunk(
-                                                &top_c,
-                                                Some(&prev_g.data[..prev_g.active_len]),
-                                                CHOL_NB + row_start,
-                                                chunk_h,
-                                                &mut chunk_cols,
-                                                &mut local_pack,
-                                            )
-                                        } else {
-                                            coop_solve_and_pack_chunk(
-                                                &top_c,
-                                                None,
-                                                row_start,
-                                                chunk_h,
-                                                &mut chunk_cols,
-                                                &mut local_pack,
-                                            )
+                                let chunk_res = (|| -> Result<(bool, usize)> {
+                                    let prev_guard = if with_prev {
+                                        Some(read_pack_slot(&ring_opts, c_step - 1, win_depth)?)
+                                    } else {
+                                        None
+                                    };
+                                    let (prev_slice, row_off) = match prev_guard.as_ref() {
+                                        Some(g) => {
+                                            (Some(&g.data[..g.active_len]), CHOL_NB + row_start)
                                         }
-                                    },
-                                );
+                                        None => (None, row_start),
+                                    };
+                                    coop_solve_and_pack_chunk_fma(
+                                        &top_c,
+                                        prev_slice,
+                                        row_off,
+                                        chunk_h,
+                                        &mut chunk_cols,
+                                        &mut local_pack,
+                                    )
+                                })();
 
                                 let mut should_notify = false;
                                 match chunk_res {
@@ -1162,60 +1189,41 @@ pub(super) fn factor_prefix(
                             let batch_end = s + max_fuse;
                             let batch_cnt = batch_end - s;
 
-                            let step_res = with_fma(
-                                #[inline(always)]
-                                || -> Result<()> {
-                                    let mut guards = [const { None }; MAX_FUSE_STEPS];
+                            let step_res = (|| -> Result<()> {
+                                let mut guards = [const { None }; MAX_FUSE_STEPS];
+                                for (idx, step_id) in (s..batch_end).enumerate() {
+                                    guards[idx] =
+                                        Some(read_pack_slot(&ring_opts, step_id, win_depth)?);
+                                }
+                                if batch_cnt == 1 || sub_n <= L2_FUSE_ROW_CUTOFF {
                                     for (idx, step_id) in (s..batch_end).enumerate() {
-                                        let Some(rw) = &ring_opts[step_id % win_depth] else {
-                                            return Err(column_error());
-                                        };
-                                        let g = rw.read().unwrap_or_else(|e| e.into_inner());
-                                        if g.step != step_id {
-                                            return Err(column_error());
-                                        }
-                                        guards[idx] = Some(g);
+                                        let g = guards[idx].as_ref().ok_or_else(column_error)?;
+                                        let r_base = (step_id + 1) * CHOL_NB;
+                                        strip_panel_fma(
+                                            &mut col_mat,
+                                            &g.data[..g.active_len],
+                                            r_base,
+                                            col_off - r_base,
+                                        )?;
                                     }
-
-                                    // When `sub_n <= L2_FUSE_ROW_CUTOFF` or `batch_cnt == 1`, `col_mat`
-                                    // already fits in per-core L2: sweep each panel once with zero sub-tile overhead.
-                                    if batch_cnt == 1 || sub_n <= L2_FUSE_ROW_CUTOFF {
-                                        for (idx, step_id) in (s..batch_end).enumerate() {
-                                            let Some(g) = &guards[idx] else {
-                                                return Err(column_error());
-                                            };
-                                            let r_base = (step_id + 1) * CHOL_NB;
-                                            strip_panel(
-                                                &mut col_mat,
-                                                &g.data[..g.active_len],
-                                                r_base,
-                                                col_off - r_base,
-                                            )?;
-                                        }
-                                        return Ok(());
-                                    }
-
-                                    // For large trailing matrices (`sub_n > 1024`) with `2..=4` ready panels,
-                                    // pre-gather `rhs` per `48`-col chunk and fuse updates across `256`-row L2 blocks!
-                                    let mut panel_slices: [&[Panel]; MAX_FUSE_STEPS] =
-                                        [&[]; MAX_FUSE_STEPS];
-                                    for (idx, g_opt) in guards.iter().enumerate().take(batch_cnt) {
-                                        let Some(g) = g_opt else {
-                                            return Err(column_error());
-                                        };
-                                        panel_slices[idx] = &g.data[..g.active_len];
-                                    }
-                                    apply_fused_l2_panels(
-                                        &mut col_mat,
-                                        &panel_slices,
-                                        batch_cnt,
-                                        s,
-                                        col_off,
-                                        total_strips,
-                                        ROW_TILE_STRIPS,
-                                    )
-                                },
-                            );
+                                    return Ok(());
+                                }
+                                let mut panel_slices: [&[Panel]; MAX_FUSE_STEPS] =
+                                    [&[]; MAX_FUSE_STEPS];
+                                for (idx, g_opt) in guards.iter().enumerate().take(batch_cnt) {
+                                    let g = g_opt.as_ref().ok_or_else(column_error)?;
+                                    panel_slices[idx] = &g.data[..g.active_len];
+                                }
+                                apply_fused_l2_panels_fma(
+                                    &mut col_mat,
+                                    &panel_slices,
+                                    batch_cnt,
+                                    s,
+                                    col_off,
+                                    total_strips,
+                                    ROW_TILE_STRIPS,
+                                )
+                            })();
 
                             let mut freed_slot = false;
                             for step_id in s..batch_end {
@@ -1281,21 +1289,14 @@ pub(super) fn factor_prefix(
                                     .is_some_and(|sl| !sl.contains(&0.))
                             {
                                 let mut top_c = [[0.; CHOL_NB]; CHOL_NB];
-                                let top_ok = if let Some(prev_rw) = &ring_opts[(c - 1) % win_depth]
-                                {
-                                    let prev_g = prev_rw.read().unwrap_or_else(|e| e.into_inner());
-                                    if prev_g.step == c - 1 {
-                                        start_rows_at(
-                                            &mut col_mat,
-                                            c * CHOL_NB,
-                                            Some(&prev_g.data[..prev_g.active_len]),
-                                            &mut top_c,
-                                        )
-                                    } else {
-                                        Ok(false)
-                                    }
-                                } else {
-                                    Ok(false)
+                                let top_ok = match read_pack_slot(&ring_opts, c - 1, win_depth) {
+                                    Ok(prev_g) => start_rows_at(
+                                        &mut col_mat,
+                                        c * CHOL_NB,
+                                        Some(&prev_g.data[..prev_g.active_len]),
+                                        &mut top_c,
+                                    ),
+                                    Err(_) => Ok(false),
                                 };
                                 match top_ok {
                                     Ok(true) => {
@@ -1360,25 +1361,16 @@ pub(super) fn factor_prefix(
                             // Fallback when cooperative queue is busy, ring slot is still draining,
                             // or `start_rows_at` deferred a disputed/zero pivot: complete step `c - 1`
                             // via `strip_panel` so `s` advances monotonically to `c`.
-                            let last_res = with_fma(
-                                #[inline(always)]
-                                || -> Result<()> {
-                                    let Some(rw) = &ring_opts[(c - 1) % win_depth] else {
-                                        return Err(column_error());
-                                    };
-                                    let g = rw.read().unwrap_or_else(|e| e.into_inner());
-                                    if g.step != c - 1 {
-                                        return Err(column_error());
-                                    }
+                            let last_res =
+                                read_pack_slot(&ring_opts, c - 1, win_depth).and_then(|g| {
                                     let r_base = c * CHOL_NB;
-                                    strip_panel(
+                                    strip_panel_fma(
                                         &mut col_mat,
                                         &g.data[..g.active_len],
                                         r_base,
                                         col_off - r_base,
                                     )
-                                },
-                            );
+                                });
                             if consumers_left[(c - 1) % win_depth].fetch_sub(1, Ordering::AcqRel)
                                 == 1
                             {
@@ -2343,7 +2335,7 @@ mod tests {
                 packs[2].as_slice(),
                 &[],
             ];
-            super::apply_fused_l2_panels(
+            super::super::tile::apply_fused_l2_panels(
                 &mut got.as_mut(),
                 &slices,
                 3,

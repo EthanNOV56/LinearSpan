@@ -312,6 +312,9 @@ fn rotate_pair(
 // order. For QL read the columns in reverse, which reverses the sign
 // of each sine. Separate slice arguments let the compiler vectorize
 // this loop without speculating about overlapping columns.
+//
+// Always invoked inside an enclosing `with_fma` region.
+#[inline(always)]
 fn rotate_three(
     x: &mut [f64],
     y: &mut [f64],
@@ -319,16 +322,49 @@ fn rotate_three(
     (c, s): (f64, f64),
     (u, v): (f64, f64),
 ) {
-    with_fma(
-        #[inline(always)]
-        move || {
-            for ((x, y), z) in x.iter_mut().zip(y).zip(z) {
-                let (first, middle) = apply_givens_pair(c, s, *x, *y);
-                *x = first;
-                (*y, *z) = apply_givens_pair(u, v, middle, *z);
-            }
-        },
-    );
+    for ((x, y), z) in x.iter_mut().zip(y).zip(z) {
+        let (first, middle) = apply_givens_pair(c, s, *x, *y);
+        *x = first;
+        (*y, *z) = apply_givens_pair(u, v, middle, *z);
+    }
+}
+
+/// Apply Givens rotation `(c, s)` to distinct columns `(c0, c1)` of packed column-major
+/// `q` (`n` rows) inside an enclosing `with_fma` region, matching `apply_givens_cols` to `0` ULP.
+#[inline(always)]
+fn rotate_col_pair_in_fma(q: &mut [f64], n: usize, c0: usize, c1: usize, c: f64, s: f64) {
+    if n == 0 || (c == 1.0 && s == 0.0) {
+        return;
+    }
+    let (lo, hi) = (c0.min(c1), c0.max(c1));
+    let (left, right) = q.split_at_mut(hi * n);
+    let a = &mut left[lo * n..(lo + 1) * n];
+    let b = &mut right[..n];
+    let (col0, col1) = if c0 > c1 { (b, a) } else { (a, b) };
+    for (x, y) in col0.iter_mut().zip(col1) {
+        (*x, *y) = apply_givens_pair(c, s, *x, *y);
+    }
+}
+
+#[inline(always)]
+fn apply_givens_cols_in_fma(
+    mut q: MatMut<'_, f64>,
+    c0: usize,
+    c1: usize,
+    c: f64,
+    s: f64,
+) -> Result<()> {
+    let n = q.nrows();
+    let ncols = q.ncols();
+    if c0 != c1
+        && c0 < ncols
+        && c1 < ncols
+        && let Some(data) = q.try_as_col_major_slice_mut()
+    {
+        rotate_col_pair_in_fma(data, n, c0, c1, c, s);
+        return Ok(());
+    }
+    apply_givens_cols(q, c0, c1, c, s)
 }
 
 #[inline(always)]
@@ -339,30 +375,31 @@ fn rotate_neighbors<const REVERSE: bool>(
     b: (f64, f64),
 ) -> Result<()> {
     let n = q.nrows();
-    // The BLAS identity case skips all writes, including signed zeros.
-    if a.1 != 0.0
-        && b.1 != 0.0
-        && let Some(q) = q.try_as_col_major_slice_mut()
+    let ncols = q.ncols();
+    let i = first + usize::from(REVERSE);
+    let j = first + usize::from(!REVERSE);
+    let sa = if REVERSE { -a.1 } else { a.1 };
+    let sb = if REVERSE { -b.1 } else { b.1 };
+    if first + 2 < ncols
+        && let Some(data) = q.try_as_col_major_slice_mut()
     {
-        let (x, rest) = q[first * n..(first + 3) * n].split_at_mut(n);
-        let (y, z) = rest.split_at_mut(n);
-        if REVERSE {
-            rotate_three(z, y, x, a, b);
+        // The BLAS identity case skips all writes, including signed zeros.
+        if a.1 != 0.0 && b.1 != 0.0 {
+            let (x, rest) = data[first * n..(first + 3) * n].split_at_mut(n);
+            let (y, z) = rest.split_at_mut(n);
+            if REVERSE {
+                rotate_three(z, y, x, a, b);
+            } else {
+                rotate_three(x, y, z, a, b);
+            }
         } else {
-            rotate_three(x, y, z, a, b);
+            rotate_col_pair_in_fma(data, n, i, i + 1, a.0, sa);
+            rotate_col_pair_in_fma(data, n, j, j + 1, b.0, sb);
         }
         return Ok(());
     }
-    let i = first + usize::from(REVERSE);
-    let j = first + usize::from(!REVERSE);
-    apply_givens_cols(
-        q.reborrow_mut(),
-        i,
-        i + 1,
-        a.0,
-        if REVERSE { -a.1 } else { a.1 },
-    )?;
-    apply_givens_cols(q, j, j + 1, b.0, if REVERSE { -b.1 } else { b.1 })
+    apply_givens_cols(q.reborrow_mut(), i, i + 1, a.0, sa)?;
+    apply_givens_cols(q, j, j + 1, b.0, sb)
 }
 
 /// Execute one implicit symmetric QR bulge-chase step from `l` down to `m` (`m >= l + 2`).
@@ -424,7 +461,7 @@ fn qr_step_top_to_bottom<const WIDE: bool>(
         if want_q {
             let k = i - l;
             if WIDE || q.col_stride() != q.nrows() || k >= (m - l) / 2 * 2 {
-                apply_givens_cols(q.reborrow_mut(), i, i + 1, c, s)?;
+                apply_givens_cols_in_fma(q.reborrow_mut(), i, i + 1, c, s)?;
             } else if k.is_multiple_of(2) {
                 previous = (c, s);
             } else {
@@ -495,7 +532,7 @@ fn ql_step_bottom_to_top<const WIDE: bool>(
         if want_q {
             let k = m - 1 - i;
             if WIDE || q.col_stride() != q.nrows() || k >= (m - l) / 2 * 2 {
-                apply_givens_cols(q.reborrow_mut(), i, i + 1, c, s_col)?;
+                apply_givens_cols_in_fma(q.reborrow_mut(), i, i + 1, c, s_col)?;
             } else if k.is_multiple_of(2) {
                 previous = (c, s);
             } else {
@@ -926,11 +963,15 @@ mod tests {
                     if backwards {
                         apply_givens_cols(want.as_mut(), 2, 3, a.0, -a.1).unwrap();
                         apply_givens_cols(want.as_mut(), 1, 2, b.0, -b.1).unwrap();
-                        super::rotate_neighbors::<true>(q.as_mut(), 1, a, b).unwrap();
+                        super::with_fma(|| {
+                            super::rotate_neighbors::<true>(q.as_mut(), 1, a, b).unwrap();
+                        });
                     } else {
                         apply_givens_cols(want.as_mut(), 1, 2, a.0, a.1).unwrap();
                         apply_givens_cols(want.as_mut(), 2, 3, b.0, b.1).unwrap();
-                        super::rotate_neighbors::<false>(q.as_mut(), 1, a, b).unwrap();
+                        super::with_fma(|| {
+                            super::rotate_neighbors::<false>(q.as_mut(), 1, a, b).unwrap();
+                        });
                     }
                     for (&x, &y) in q
                         .as_ref()

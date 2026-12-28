@@ -112,7 +112,7 @@ fn pack_group<const ROW: bool, const W: usize>(
     a: MatRef<'_, f64>,
     start: usize,
     qr: &mut [f64],
-    save: &mut impl FnMut(usize, f64, i32),
+    save: &mut dyn FnMut(usize, f64, i32),
 ) -> bool {
     let m = a.nrows();
     let stride = a.row_stride();
@@ -191,7 +191,7 @@ fn pack_group<const ROW: bool, const W: usize>(
 fn pack<const ROW: bool>(
     a: MatRef<'_, f64>,
     qr: &mut [f64],
-    save: &mut impl FnMut(usize, f64, i32),
+    save: &mut dyn FnMut(usize, f64, i32),
 ) -> bool {
     // Keep the last group together so a lone trailing column shares
     // its serial norm pass with the preceding four columns. Splitting
@@ -214,25 +214,45 @@ fn pack<const ROW: bool>(
     }
 }
 
+#[inline(never)]
+fn pack_col_major_fma(
+    a: MatRef<'_, f64>,
+    qr: &mut [f64],
+    save: &mut dyn FnMut(usize, f64, i32),
+) -> bool {
+    with_fma(
+        #[inline(always)]
+        || pack::<false>(a, qr, save),
+    )
+}
+
+#[inline(never)]
+fn pack_row_major_fma(
+    a: MatRef<'_, f64>,
+    qr: &mut [f64],
+    save: &mut dyn FnMut(usize, f64, i32),
+) -> bool {
+    with_fma(
+        #[inline(always)]
+        || pack::<true>(a, qr, save),
+    )
+}
+
 pub(super) fn equilibrate(
     a: MatRef<'_, f64>,
     ordinary: bool,
     qr: &mut [f64],
-    mut save: impl FnMut(usize, f64, i32),
+    save: &mut dyn FnMut(usize, f64, i32),
 ) -> Result<bool> {
-    if ordinary
-        && with_fma(
-            #[inline(always)]
-            || {
-                if a.is_col_major() {
-                    pack::<false>(a, qr, &mut save)
-                } else {
-                    pack::<true>(a, qr, &mut save)
-                }
-            },
-        )
-    {
-        return Ok(false);
+    if ordinary {
+        let ok = if a.is_col_major() {
+            pack_col_major_fma(a, qr, save)
+        } else {
+            pack_row_major_fma(a, qr, save)
+        };
+        if ok {
+            return Ok(false);
+        }
     }
 
     let mut wide = false;

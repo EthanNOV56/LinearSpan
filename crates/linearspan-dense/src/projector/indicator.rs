@@ -134,11 +134,7 @@ impl IndicatorRef<'_> {
     /// Inner fused `(I - P_{\mathcal{E}}^W)` + $\|v_{\text{after}}\|_{\hat{W}}^2$ intended to
     /// run inside an enclosing `with_fma` block.
     #[inline(always)]
-    pub(super) fn apply_slice_fast_with_norm_inner(
-        self,
-        w_hat: Option<&[f64]>,
-        v: &mut [f64],
-    ) -> f64 {
+    fn apply_slice_fast_with_norm_inner(self, w_hat: Option<&[f64]>, v: &mut [f64]) -> f64 {
         match self {
             Self::Empty => weighted_sq_fast_inner(w_hat, v),
             Self::Constant(st) => {
@@ -627,6 +623,184 @@ impl IndicatorRef<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Project 4 ordinary column-major slices **in place** inside a single `with_fma` block,
+    /// returning `tilde_sq` with exact `0`-ULP bitwise parity against [`Self::project_4cols_from_to`].
+    #[inline(never)]
+    fn project_4cols_in_place(self, w_hat: Option<&[f64]>, dst: [&mut [f64]; 4]) -> [f64; 4] {
+        let [d0, d1, d2, d3] = dst;
+        let m = d0.len();
+        with_fma(
+            #[inline(always)]
+            || match self {
+                Self::Empty => {
+                    let mut sq = [0.0_f64; 4];
+                    for i in 0..m {
+                        let x = [d0[i], d1[i], d2[i], d3[i]];
+                        let wi = w_hat.map_or(1.0, |w| w[i]);
+                        for c in 0..4 {
+                            sq[c] = (wi * x[c]).mul_add(x[c], sq[c]);
+                        }
+                    }
+                    sq
+                }
+                Self::Constant(st) => {
+                    let (mut hi, mut lo) = ([0.0_f64; 4], [0.0_f64; 4]);
+                    for i in 0..m {
+                        let x = [d0[i], d1[i], d2[i], d3[i]];
+                        let wx = match w_hat {
+                            Some(w) => [w[i] * x[0], w[i] * x[1], w[i] * x[2], w[i] * x[3]],
+                            None => x,
+                        };
+                        dd_acc_4x(&mut hi, &mut lo, wx);
+                    }
+                    let mu = [0, 1, 2, 3].map(|c| dd_div_f64(hi[c], lo[c], st.s_hi, st.s_lo));
+                    let mut tilde_sq = [0.0_f64; 4];
+                    for i in 0..m {
+                        let tx = [d0[i] - mu[0], d1[i] - mu[1], d2[i] - mu[2], d3[i] - mu[3]];
+                        (d0[i], d1[i], d2[i], d3[i]) = (tx[0], tx[1], tx[2], tx[3]);
+                        let wi = w_hat.map_or(1.0, |w| w[i]);
+                        for c in 0..4 {
+                            tilde_sq[c] = (wi * tx[c]).mul_add(tx[c], tilde_sq[c]);
+                        }
+                    }
+                    tilde_sq
+                }
+                Self::CompactPartition { compact_id, stats } => {
+                    let mut hi = [[0.0_f64; 4]; L1_BLOCK_ACC_CAP];
+                    let mut lo = [[0.0_f64; 4]; L1_BLOCK_ACC_CAP];
+                    for i in 0..m {
+                        let x = [d0[i], d1[i], d2[i], d3[i]];
+                        let wx = match w_hat {
+                            Some(w) => [w[i] * x[0], w[i] * x[1], w[i] * x[2], w[i] * x[3]],
+                            None => x,
+                        };
+                        let cid = compact_id[i];
+                        if cid != SINGLETON_BLOCK {
+                            let b = usize::from(cid);
+                            dd_acc_4x(&mut hi[b], &mut lo[b], wx);
+                        }
+                    }
+                    let mut mu = [[0.0_f64; 4]; L1_BLOCK_ACC_CAP];
+                    for b in 0..(stats.len() / 4) {
+                        let st = BlockStat::read_at(stats, b);
+                        for c in 0..4 {
+                            mu[b][c] = dd_div_f64(hi[b][c], lo[b][c], st.s_hi, st.s_lo);
+                        }
+                    }
+                    let mut tilde_sq = [0.0_f64; 4];
+                    for i in 0..m {
+                        let cid = compact_id[i];
+                        let tx = if cid == SINGLETON_BLOCK {
+                            [0.0; 4]
+                        } else {
+                            let mub = mu[usize::from(cid)];
+                            [
+                                d0[i] - mub[0],
+                                d1[i] - mub[1],
+                                d2[i] - mub[2],
+                                d3[i] - mub[3],
+                            ]
+                        };
+                        (d0[i], d1[i], d2[i], d3[i]) = (tx[0], tx[1], tx[2], tx[3]);
+                        let wi = w_hat.map_or(1.0, |w| w[i]);
+                        for c in 0..4 {
+                            tilde_sq[c] = (wi * tx[c]).mul_add(tx[c], tilde_sq[c]);
+                        }
+                    }
+                    tilde_sq
+                }
+                Self::CsrPartition {
+                    singleton_rows,
+                    block_offsets,
+                    block_rows,
+                    stats,
+                } => {
+                    for &r in singleton_rows {
+                        (d0[r], d1[r], d2[r], d3[r]) = (0.0, 0.0, 0.0, 0.0);
+                    }
+                    for b in 0..(stats.len() / 4) {
+                        let st = BlockStat::read_at(stats, b);
+                        let rows = &block_rows[block_offsets[b]..block_offsets[b + 1]];
+                        let (mut hi, mut lo) = ([0.0_f64; 4], [0.0_f64; 4]);
+                        for &r in rows {
+                            let x = [d0[r], d1[r], d2[r], d3[r]];
+                            let wx = match w_hat {
+                                Some(w) => [w[r] * x[0], w[r] * x[1], w[r] * x[2], w[r] * x[3]],
+                                None => x,
+                            };
+                            dd_acc_4x(&mut hi, &mut lo, wx);
+                        }
+                        let mu = [0, 1, 2, 3].map(|c| dd_div_f64(hi[c], lo[c], st.s_hi, st.s_lo));
+                        for &r in rows {
+                            d0[r] -= mu[0];
+                            d1[r] -= mu[1];
+                            d2[r] -= mu[2];
+                            d3[r] -= mu[3];
+                        }
+                    }
+                    [
+                        weighted_sq_fast_inner(w_hat, d0),
+                        weighted_sq_fast_inner(w_hat, d1),
+                        weighted_sq_fast_inner(w_hat, d2),
+                        weighted_sq_fast_inner(w_hat, d3),
+                    ]
+                }
+            },
+        )
+    }
+
+    /// Project an ordinary matrix `y_inout` **in place** and write $\|\tilde{y}_c\|_{\hat{W}}^2$
+    /// into `tilde_sq_out` (`0` heap allocations, `0` extra matrix copy), preserving exact `0`-ULP
+    /// bitwise parity with [`Self::project_mat_ordinary_into`].
+    pub(super) fn project_mat_ordinary_in_place(
+        self,
+        w_hat: Option<&[f64]>,
+        mut y_inout: MatMut<'_, f64>,
+        mut tilde_sq_out: Option<&mut [f64]>,
+    ) {
+        let (m, ncols) = y_inout.shape();
+        if m == 0 || ncols == 0 {
+            return;
+        }
+        if matches!(self, Self::Empty) && tilde_sq_out.is_none() {
+            return;
+        }
+        if y_inout.is_col_major() {
+            let full4 = (ncols / 4) * 4;
+            let mut c0 = 0_usize;
+            while c0 < full4 {
+                if let Some(dst4) = y_inout.reborrow_mut().col_slices_4_mut(0, c0, m) {
+                    let tsq = self.project_4cols_in_place(w_hat, dst4);
+                    if let Some(sq_out) = tilde_sq_out.as_deref_mut() {
+                        sq_out[c0..c0 + 4].copy_from_slice(&tsq);
+                    }
+                }
+                c0 += 4;
+            }
+            for c in full4..ncols {
+                if let Some(dst_c) = y_inout.reborrow_mut().col_slice_mut(0, c, m) {
+                    let tsq = self.apply_slice_fast_with_norm(w_hat, dst_c);
+                    if let Some(sq_out) = tilde_sq_out.as_deref_mut() {
+                        sq_out[c] = tsq;
+                    }
+                }
+            }
+            return;
+        }
+
+        self.apply_mat_strided_ordinary(w_hat, &mut y_inout);
+        if let Some(sq_out) = tilde_sq_out {
+            for (c, slot) in sq_out.iter_mut().enumerate().take(ncols) {
+                let mut sum = 0.0_f64;
+                for i in 0..m {
+                    let v = y_inout[(i, c)];
+                    sum = (w_hat.map_or(1.0, |w| w[i]) * v).mul_add(v, sum);
+                }
+                *slot = sum;
+            }
+        }
     }
 
     fn apply_mat_rows_4x(

@@ -39,32 +39,37 @@ enum SmallMgsStatus {
     NeedBothExact,
 }
 
-#[inline(always)]
-fn mgs2_two_passes<const L: usize>(
+#[inline(never)]
+fn mgs_pass_small_build_fma(
+    r: usize,
     qw_buf: &[f64],
     q_buf: &[f64],
     dim: usize,
     v: &mut [f64],
-) -> SmallMgsStatus {
-    let (_, c1_ok, v1_ok) = mgs_pass_const::<L, true>(qw_buf, q_buf, dim, v);
-    if !c1_ok {
-        return SmallMgsStatus::NeedBothExact;
+) -> (bool, bool) {
+    #[inline(always)]
+    fn pass<const L: usize>(qw: &[f64], q: &[f64], dim: usize, v: &mut [f64]) -> (bool, bool) {
+        let (_, c_ok, v_ok) = mgs_pass_const::<L, true>(qw, q, dim, v);
+        (c_ok, v_ok)
     }
-    if !v1_ok {
-        return SmallMgsStatus::NeedPass2Exact;
-    }
-    let (_, c2_ok, v2_ok) = mgs_pass_const::<L, true>(qw_buf, q_buf, dim, v);
-    if !c2_ok {
-        return SmallMgsStatus::NeedPass2Exact;
-    }
-    if !v2_ok {
-        return SmallMgsStatus::DoneOutOfRange;
-    }
-    SmallMgsStatus::Done
+    with_fma(
+        #[inline(always)]
+        || match r {
+            1 => pass::<1>(qw_buf, q_buf, dim, v),
+            2 => pass::<2>(qw_buf, q_buf, dim, v),
+            3 => pass::<3>(qw_buf, q_buf, dim, v),
+            4 => pass::<4>(qw_buf, q_buf, dim, v),
+            5 => pass::<5>(qw_buf, q_buf, dim, v),
+            6 => pass::<6>(qw_buf, q_buf, dim, v),
+            7 => pass::<7>(qw_buf, q_buf, dim, v),
+            8 => pass::<8>(qw_buf, q_buf, dim, v),
+            _ => (false, false),
+        },
+    )
 }
 
-/// Hoisted single-`with_fma` small-rank ($1 \le r \le 8$) two-pass MGS + Step-A indicator polish
-/// returning `(status, q_hint)`.
+/// Small-rank ($1 \le r \le 8$) two-pass MGS + Step-A indicator polish returning
+/// `(status, q_hint)`.
 #[inline(never)]
 fn mgs2_small_and_polish(
     q_buf: &[f64],
@@ -75,27 +80,31 @@ fn mgs2_small_and_polish(
     w_hat: Option<&[f64]>,
     v: &mut [f64],
 ) -> (SmallMgsStatus, f64) {
-    with_fma(
-        #[inline(always)]
-        || {
-            let status = match kept_rank {
-                1 => mgs2_two_passes::<1>(qw_buf, q_buf, dim, v),
-                2 => mgs2_two_passes::<2>(qw_buf, q_buf, dim, v),
-                3 => mgs2_two_passes::<3>(qw_buf, q_buf, dim, v),
-                4 => mgs2_two_passes::<4>(qw_buf, q_buf, dim, v),
-                5 => mgs2_two_passes::<5>(qw_buf, q_buf, dim, v),
-                6 => mgs2_two_passes::<6>(qw_buf, q_buf, dim, v),
-                7 => mgs2_two_passes::<7>(qw_buf, q_buf, dim, v),
-                8 => mgs2_two_passes::<8>(qw_buf, q_buf, dim, v),
-                _ => SmallMgsStatus::NeedBothExact,
-            };
-            if matches!(status, SmallMgsStatus::Done) {
-                let q_hint = ind_ref.apply_slice_fast_with_norm_inner(w_hat, v);
-                (SmallMgsStatus::Done, q_hint)
+    if !(1..=SMALL_MGS_MAX_RANK).contains(&kept_rank) {
+        return (SmallMgsStatus::NeedBothExact, 0.0);
+    }
+    for pass in 0..2 {
+        let (c_ok, v_ok) = mgs_pass_small_build_fma(kept_rank, qw_buf, q_buf, dim, v);
+        if !c_ok {
+            let st = if pass == 0 {
+                SmallMgsStatus::NeedBothExact
             } else {
-                (status, 0.0)
-            }
-        },
+                SmallMgsStatus::NeedPass2Exact
+            };
+            return (st, 0.0);
+        }
+        if !v_ok {
+            let st = if pass == 0 {
+                SmallMgsStatus::NeedPass2Exact
+            } else {
+                SmallMgsStatus::DoneOutOfRange
+            };
+            return (st, 0.0);
+        }
+    }
+    (
+        SmallMgsStatus::Done,
+        ind_ref.apply_slice_fast_with_norm(w_hat, v),
     )
 }
 

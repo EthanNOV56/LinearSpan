@@ -1,9 +1,9 @@
 //! Single-vector (`project`, `project_in_place`, `project_in_place_with_frame`) and multi-RHS
-//! (`project_mat`, `project_mat_into`, `project_mat_into_with_frame`) evaluation shared across
-//! [`WeightedOrthogonalProjector`] and [`WeightedOrthogonalProjectorView`] via [`ProjectorRef`],
-//! with hoisted single-`with_fma` small-$r$ ($r \le 8$) apply, zero-packing L1d-blocked `with_fma`
-//! panel kernels ($r \le 32$), Kahan-Parlett adaptive re-orthogonalization, and zero-allocation
-//! extreme-scale fallback.
+//! (`project_mat`, `project_mat_into`, `project_mat_into_with_frame`, `project_mat_in_place`,
+//! `project_mat_in_place_with_frame`) evaluation shared across [`WeightedOrthogonalProjector`] and
+//! [`WeightedOrthogonalProjectorView`] via [`ProjectorRef`], with hoisted single-`with_fma`
+//! small-$r$ ($r \le 8$) apply, zero-packing L1d-blocked `with_fma` panel kernels ($r \le 32$),
+//! Kahan-Parlett adaptive re-orthogonalization, and zero-allocation extreme-scale fallback.
 
 #![forbid(unsafe_code)]
 
@@ -20,7 +20,7 @@ use linearspan_core::{
 use super::{
     DIRECT_PANEL_MAX_RANK, PANEL_ROW_BLK, ProjectorRef, SMALL_MGS_MAX_RANK,
     WeightedOrthogonalProjector, WeightedOrthogonalProjectorView, all_in_safe_range_mat,
-    all_in_safe_range_slice, check_mat_bytes, dim_mismatch, in_safe_range, mgs_pass_const,
+    all_in_safe_range_slice, check_mat_bytes, dim_mismatch, mgs_pass_const,
     needs_kahan_parlett_pass2, sub_scaled_prod,
 };
 
@@ -32,21 +32,33 @@ enum SmallApplyStatus {
     Overflow,
 }
 
-#[inline(always)]
-fn apply_small_pass1<const L: usize>(
+#[inline(never)]
+fn mgs_pass_small_apply_fma(
+    r: usize,
     qw_flat: &[f64],
     q_flat: &[f64],
     dim: usize,
     y: &mut [f64],
-    tilde_sq: f64,
-) -> (bool, bool) {
-    let (c1, c1_ok, y_ok) = mgs_pass_const::<L, false>(qw_flat, q_flat, dim, y);
-    if !c1_ok || !y_ok {
-        return (false, false);
+) -> (f64, bool, bool) {
+    #[inline(always)]
+    fn pass<const L: usize>(qw: &[f64], q: &[f64], dim: usize, y: &mut [f64]) -> (f64, bool, bool) {
+        let (c, c_ok, y_ok) = mgs_pass_const::<L, false>(qw, q, dim, y);
+        (sq_norm_short(&c), c_ok, y_ok)
     }
-    let c1_sq = sq_norm_short(&c1);
-    let col_zero = tilde_sq == 0.0 && c1_sq == 0.0 && y.iter().all(|&v| v == 0.0);
-    (true, needs_kahan_parlett_pass2(c1_sq, tilde_sq, col_zero))
+    with_fma(
+        #[inline(always)]
+        || match r {
+            1 => pass::<1>(qw_flat, q_flat, dim, y),
+            2 => pass::<2>(qw_flat, q_flat, dim, y),
+            3 => pass::<3>(qw_flat, q_flat, dim, y),
+            4 => pass::<4>(qw_flat, q_flat, dim, y),
+            5 => pass::<5>(qw_flat, q_flat, dim, y),
+            6 => pass::<6>(qw_flat, q_flat, dim, y),
+            7 => pass::<7>(qw_flat, q_flat, dim, y),
+            8 => pass::<8>(qw_flat, q_flat, dim, y),
+            _ => (0.0, false, false),
+        },
+    )
 }
 
 impl ProjectorRef<'_> {
@@ -185,96 +197,47 @@ impl ProjectorRef<'_> {
         self.project_slice_extreme(y)
     }
 
-    /// Single hoisted `with_fma` fast path for `basis_rank <= 8` (`0` workspace bytes):
+    /// Small-rank fast path for `basis_rank <= 8` (`0` workspace bytes):
     /// performs range check (without mutating `y` on failure) + Step-A indicator projection +
     /// Pass-1 `Q_W^T y` / `y -= Q c_1` + Kahan-Parlett check + conditional Pass-2 + polish.
     #[inline(never)]
     fn project_slice_small_rank(&self, y: &mut [f64]) -> SmallApplyStatus {
-        with_fma(
-            #[inline(always)]
-            || {
-                if !y.iter().fold(true, |ok, &v| ok & in_safe_range(v)) {
-                    return SmallApplyStatus::OutOfRange;
-                }
-                let tilde_sq = self
-                    .indicator
-                    .apply_slice_fast_with_norm_inner(self.w_hat, y);
-                let r = self.basis_rank;
-                if r == 0 {
-                    return if tilde_sq.is_finite() {
-                        SmallApplyStatus::Finite
-                    } else {
-                        SmallApplyStatus::NeedFiniteCheck
-                    };
-                }
-                let q_flat = self.q_flat;
-                let qw_flat = self.qw_flat.unwrap_or(q_flat);
-                let dim = self.dim;
-                let (ok1, need_p2) = match r {
-                    1 => apply_small_pass1::<1>(qw_flat, q_flat, dim, y, tilde_sq),
-                    2 => apply_small_pass1::<2>(qw_flat, q_flat, dim, y, tilde_sq),
-                    3 => apply_small_pass1::<3>(qw_flat, q_flat, dim, y, tilde_sq),
-                    4 => apply_small_pass1::<4>(qw_flat, q_flat, dim, y, tilde_sq),
-                    5 => apply_small_pass1::<5>(qw_flat, q_flat, dim, y, tilde_sq),
-                    6 => apply_small_pass1::<6>(qw_flat, q_flat, dim, y, tilde_sq),
-                    7 => apply_small_pass1::<7>(qw_flat, q_flat, dim, y, tilde_sq),
-                    8 => apply_small_pass1::<8>(qw_flat, q_flat, dim, y, tilde_sq),
-                    _ => return SmallApplyStatus::OutOfRange,
-                };
-                if !ok1 {
-                    return SmallApplyStatus::Overflow;
-                }
-                if !need_p2 {
-                    return SmallApplyStatus::Finite;
-                }
-                let (c2_ok, y2_ok) = match r {
-                    1 => {
-                        let (_, c_ok, y_ok) = mgs_pass_const::<1, false>(qw_flat, q_flat, dim, y);
-                        (c_ok, y_ok)
-                    }
-                    2 => {
-                        let (_, c_ok, y_ok) = mgs_pass_const::<2, false>(qw_flat, q_flat, dim, y);
-                        (c_ok, y_ok)
-                    }
-                    3 => {
-                        let (_, c_ok, y_ok) = mgs_pass_const::<3, false>(qw_flat, q_flat, dim, y);
-                        (c_ok, y_ok)
-                    }
-                    4 => {
-                        let (_, c_ok, y_ok) = mgs_pass_const::<4, false>(qw_flat, q_flat, dim, y);
-                        (c_ok, y_ok)
-                    }
-                    5 => {
-                        let (_, c_ok, y_ok) = mgs_pass_const::<5, false>(qw_flat, q_flat, dim, y);
-                        (c_ok, y_ok)
-                    }
-                    6 => {
-                        let (_, c_ok, y_ok) = mgs_pass_const::<6, false>(qw_flat, q_flat, dim, y);
-                        (c_ok, y_ok)
-                    }
-                    7 => {
-                        let (_, c_ok, y_ok) = mgs_pass_const::<7, false>(qw_flat, q_flat, dim, y);
-                        (c_ok, y_ok)
-                    }
-                    8 => {
-                        let (_, c_ok, y_ok) = mgs_pass_const::<8, false>(qw_flat, q_flat, dim, y);
-                        (c_ok, y_ok)
-                    }
-                    _ => return SmallApplyStatus::OutOfRange,
-                };
-                if !c2_ok || !y2_ok {
-                    return SmallApplyStatus::Overflow;
-                }
-                let sq2 = self
-                    .indicator
-                    .apply_slice_fast_with_norm_inner(self.w_hat, y);
-                if sq2.is_finite() {
-                    SmallApplyStatus::Finite
-                } else {
-                    SmallApplyStatus::NeedFiniteCheck
-                }
-            },
-        )
+        if !all_in_safe_range_slice(y) {
+            return SmallApplyStatus::OutOfRange;
+        }
+        let tilde_sq = self.indicator.apply_slice_fast_with_norm(self.w_hat, y);
+        let r = self.basis_rank;
+        if r == 0 {
+            return if tilde_sq.is_finite() {
+                SmallApplyStatus::Finite
+            } else {
+                SmallApplyStatus::NeedFiniteCheck
+            };
+        }
+        if !(1..=SMALL_MGS_MAX_RANK).contains(&r) {
+            return SmallApplyStatus::OutOfRange;
+        }
+        let q_flat = self.q_flat;
+        let qw_flat = self.qw_flat.unwrap_or(q_flat);
+        let dim = self.dim;
+        let (c1_sq, c1_ok, y1_ok) = mgs_pass_small_apply_fma(r, qw_flat, q_flat, dim, y);
+        if !c1_ok || !y1_ok {
+            return SmallApplyStatus::Overflow;
+        }
+        let col_zero = tilde_sq == 0.0 && c1_sq == 0.0 && y.iter().all(|&v| v == 0.0);
+        if !needs_kahan_parlett_pass2(c1_sq, tilde_sq, col_zero) {
+            return SmallApplyStatus::Finite;
+        }
+        let (_, c2_ok, y2_ok) = mgs_pass_small_apply_fma(r, qw_flat, q_flat, dim, y);
+        if !c2_ok || !y2_ok {
+            return SmallApplyStatus::Overflow;
+        }
+        let sq2 = self.indicator.apply_slice_fast_with_norm(self.w_hat, y);
+        if sq2.is_finite() {
+            SmallApplyStatus::Finite
+        } else {
+            SmallApplyStatus::NeedFiniteCheck
+        }
     }
 
     fn project_slice_ordinary_with_coeff(&self, y: &mut [f64], coeff: &mut [f64]) -> Result<()> {
@@ -378,6 +341,33 @@ impl ProjectorRef<'_> {
         self.project_mat_validated_into_with_frame(y, y_safe, out, frame)
     }
 
+    pub(super) fn project_mat_in_place(
+        &self,
+        y_inout: MatMut<'_, f64>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let y_safe = self.validate_project_mat_in_place_args(y_inout.as_ref())?;
+        let needed = self.project_mat_workspace_bytes(y_inout.ncols())?;
+        let frame = ws.try_scope(needed)?;
+        self.project_mat_validated_in_place_with_frame(y_inout, y_safe, frame)
+    }
+
+    pub(super) fn project_mat_in_place_with_frame(
+        &self,
+        y_inout: MatMut<'_, f64>,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        let y_safe = self.validate_project_mat_in_place_args(y_inout.as_ref())?;
+        let needed = self.project_mat_workspace_bytes(y_inout.ncols())?;
+        if frame.remaining_bytes() < needed {
+            return Err(Error::AllocationFailed {
+                bytes: needed,
+                align: 64,
+            });
+        }
+        self.project_mat_validated_in_place_with_frame(y_inout, y_safe, frame)
+    }
+
     fn validate_project_mat_args(&self, y: MatRef<'_, f64>, out: MatRef<'_, f64>) -> Result<bool> {
         let m = self.dim;
         let ncols = y.ncols();
@@ -410,6 +400,26 @@ impl ProjectorRef<'_> {
         Ok(y_safe)
     }
 
+    fn validate_project_mat_in_place_args(&self, y_inout: MatRef<'_, f64>) -> Result<bool> {
+        let m = self.dim;
+        if y_inout.nrows() != m {
+            return Err(dim_mismatch(
+                "WeightedOrthogonalProjector::project_mat_in_place y_inout rows",
+                m,
+                y_inout.nrows(),
+            ));
+        }
+        check_mat_bytes(
+            "WeightedOrthogonalProjector::project_mat_in_place y_inout",
+            y_inout,
+        )?;
+        let y_safe = all_in_safe_range_mat(y_inout);
+        if !y_safe {
+            validate_finite_mat_named("y_inout", y_inout)?;
+        }
+        Ok(y_safe)
+    }
+
     fn project_mat_validated_into_with_frame(
         &self,
         y: MatRef<'_, f64>,
@@ -431,7 +441,7 @@ impl ProjectorRef<'_> {
         if r == 0 && self.ordinary_weights && y_safe {
             self.indicator
                 .project_mat_ordinary_into(self.w_hat, y, out.reborrow_mut(), None)?;
-            return Self::check_finite_mat(out.as_ref());
+            return Self::check_finite_mat(out.as_ref(), "project_mat_into");
         }
 
         if r > 0 && self.ordinary_q && y_safe {
@@ -443,7 +453,7 @@ impl ProjectorRef<'_> {
                     bytes: usize::MAX,
                     align: 64,
                 })?;
-            let (scratch, mut gf) = frame.try_alloc::<f64>(scratch_elems)?;
+            let (scratch, gf) = frame.try_alloc::<f64>(scratch_elems)?;
             // Non-destructive capacity check BEFORE Step A mutates `out`.
             if !use_direct {
                 let gemm_need = gemm_workspace_bytes(r, ncols, m, Par::Seq)?
@@ -465,62 +475,149 @@ impl ProjectorRef<'_> {
                 Some(tilde_sq),
             )?;
 
-            // Step B Pass 1: C_1 = Q_W^T * out, out -= Q * C_1.
-            let mut pass1_finite =
-                self.apply_q_panel_pass(use_direct, &mut out, coeff_buf, gf.reborrow())?;
-
-            // Kahan-Parlett per-column cancellation check (`||c_1||_2^2 > 0.25 ||tilde_y||_W^2`).
-            let mut cancel_count = 0_usize;
-            for (c, tsq_slot) in tilde_sq.iter_mut().enumerate() {
-                let tsq = *tsq_slot;
-                let c_slice = &coeff_buf[c * r..(c + 1) * r];
-                let c1_sq = sq_norm_short(c_slice);
-                let col_zero = tsq == 0.0 && c1_sq == 0.0 && Self::is_col_zero(out.as_ref(), c);
-                if needs_kahan_parlett_pass2(c1_sq, tsq, col_zero) {
-                    *tsq_slot = -1.0; // tag column `c` for Pass-2 re-orthogonalization
-                    cancel_count += 1;
-                }
-            }
-
-            if cancel_count > 0 {
-                if !out.is_col_major()
-                    || (ncols >= 8 && cancel_count * 2 >= ncols)
-                    || cancel_count == ncols
-                {
-                    let _ =
-                        self.apply_q_panel_pass(use_direct, &mut out, coeff_buf, gf.reborrow())?;
-                    self.indicator
-                        .apply_mat_strided_ordinary(self.w_hat, &mut out);
-                    pass1_finite = false;
-                } else {
-                    let q_ref = MatRef::from_col_major_slice(self.q_flat, m, r)?;
-                    let qw_ref =
-                        MatRef::from_col_major_slice(self.qw_flat.unwrap_or(self.q_flat), m, r)?;
-                    let c_tmp = &mut coeff_buf[..r];
-                    for (c, &tag) in tilde_sq.iter().enumerate() {
-                        if tag < 0.0
-                            && let Some(col) = out.reborrow_mut().col_slice_mut(0, c, m)
-                        {
-                            gemv_panel_into(0.0, c_tmp, 1.0, qw_ref.transpose(), col)?;
-                            gemv_panel_into(1.0, col, -1.0, q_ref, c_tmp)?;
-                            let _ = self.indicator.apply_slice_fast_with_norm(self.w_hat, col);
-                            pass1_finite &= with_fma(
-                                #[inline(always)]
-                                || col.iter().fold(true, |ok, v| ok & v.is_finite()),
-                            );
-                        }
-                    }
-                }
-            }
-
-            if use_direct && pass1_finite {
-                return Ok(());
-            }
-            return Self::check_finite_mat(out.as_ref());
+            return self.project_mat_q_in_place_with_coeff(
+                use_direct,
+                &mut out,
+                tilde_sq,
+                coeff_buf,
+                gf,
+                "project_mat_into",
+            );
         }
 
         // Extreme-scale fallback: project column-by-column using zero heap allocations.
         self.project_mat_extreme_fallback(y, out)
+    }
+
+    fn project_mat_validated_in_place_with_frame(
+        &self,
+        mut y_inout: MatMut<'_, f64>,
+        y_safe: bool,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        let m = self.dim;
+        let ncols = y_inout.ncols();
+        if m == 0 || ncols == 0 {
+            return Ok(());
+        }
+        if self.complement_dim() == 0 {
+            y_inout.fill(0.0);
+            return Ok(());
+        }
+
+        let r = self.basis_rank;
+        if r == 0 && self.ordinary_weights && y_safe {
+            self.indicator
+                .project_mat_ordinary_in_place(self.w_hat, y_inout.reborrow_mut(), None);
+            return Self::check_finite_mat(y_inout.as_ref(), "project_mat_in_place");
+        }
+
+        if r > 0 && self.ordinary_q && y_safe {
+            let use_direct = r <= DIRECT_PANEL_MAX_RANK && y_inout.is_col_major();
+            let scratch_elems = r
+                .checked_add(1)
+                .and_then(|rp| rp.checked_mul(ncols))
+                .ok_or(Error::AllocationFailed {
+                    bytes: usize::MAX,
+                    align: 64,
+                })?;
+            let (scratch, gf) = frame.try_alloc::<f64>(scratch_elems)?;
+            if !use_direct {
+                let gemm_need = gemm_workspace_bytes(r, ncols, m, Par::Seq)?
+                    .max(gemm_workspace_bytes(m, ncols, r, Par::Seq)?);
+                if gf.remaining_bytes() < gemm_need {
+                    return Err(Error::AllocationFailed {
+                        bytes: gemm_need,
+                        align: 64,
+                    });
+                }
+            }
+            let (tilde_sq, coeff_buf) = scratch.split_at_mut(ncols);
+
+            // Step A: in-place 4-column AVX2 `two_sum` block projection + `tilde_sq` norms.
+            self.indicator.project_mat_ordinary_in_place(
+                self.w_hat,
+                y_inout.reborrow_mut(),
+                Some(tilde_sq),
+            );
+
+            return self.project_mat_q_in_place_with_coeff(
+                use_direct,
+                &mut y_inout,
+                tilde_sq,
+                coeff_buf,
+                gf,
+                "project_mat_in_place",
+            );
+        }
+
+        // Extreme-scale fallback: project column-by-column in place using zero heap allocations.
+        self.project_mat_extreme_in_place(y_inout, "project_mat_in_place")
+    }
+
+    fn project_mat_q_in_place_with_coeff(
+        &self,
+        use_direct: bool,
+        out: &mut MatMut<'_, f64>,
+        tilde_sq: &mut [f64],
+        coeff_buf: &mut [f64],
+        mut gf: WorkspaceFrame<'_>,
+        op: &'static str,
+    ) -> Result<()> {
+        let m = self.dim;
+        let r = self.basis_rank;
+        let ncols = out.ncols();
+
+        // Step B Pass 1: C_1 = Q_W^T * out, out -= Q * C_1.
+        let mut pass1_finite =
+            self.apply_q_panel_pass(use_direct, out, coeff_buf, gf.reborrow())?;
+
+        // Kahan-Parlett per-column cancellation check (`||c_1||_2^2 > 0.25 ||tilde_y||_W^2`).
+        let mut cancel_count = 0_usize;
+        for (c, tsq_slot) in tilde_sq.iter_mut().enumerate() {
+            let tsq = *tsq_slot;
+            let c_slice = &coeff_buf[c * r..(c + 1) * r];
+            let c1_sq = sq_norm_short(c_slice);
+            let col_zero = tsq == 0.0 && c1_sq == 0.0 && Self::is_col_zero(out.as_ref(), c);
+            if needs_kahan_parlett_pass2(c1_sq, tsq, col_zero) {
+                *tsq_slot = -1.0; // tag column `c` for Pass-2 re-orthogonalization
+                cancel_count += 1;
+            }
+        }
+
+        if cancel_count > 0 {
+            if !out.is_col_major()
+                || (ncols >= 8 && cancel_count * 2 >= ncols)
+                || cancel_count == ncols
+            {
+                let _ = self.apply_q_panel_pass(use_direct, out, coeff_buf, gf.reborrow())?;
+                self.indicator.apply_mat_strided_ordinary(self.w_hat, out);
+                pass1_finite = false;
+            } else {
+                let q_ref = MatRef::from_col_major_slice(self.q_flat, m, r)?;
+                let qw_ref =
+                    MatRef::from_col_major_slice(self.qw_flat.unwrap_or(self.q_flat), m, r)?;
+                let c_tmp = &mut coeff_buf[..r];
+                for (c, &tag) in tilde_sq.iter().enumerate() {
+                    if tag < 0.0
+                        && let Some(col) = out.reborrow_mut().col_slice_mut(0, c, m)
+                    {
+                        gemv_panel_into(0.0, c_tmp, 1.0, qw_ref.transpose(), col)?;
+                        gemv_panel_into(1.0, col, -1.0, q_ref, c_tmp)?;
+                        let _ = self.indicator.apply_slice_fast_with_norm(self.w_hat, col);
+                        pass1_finite &= with_fma(
+                            #[inline(always)]
+                            || col.iter().fold(true, |ok, v| ok & v.is_finite()),
+                        );
+                    }
+                }
+            }
+        }
+
+        if use_direct && pass1_finite {
+            return Ok(());
+        }
+        Self::check_finite_mat(out.as_ref(), op)
     }
 
     fn apply_q_panel_pass(
@@ -580,9 +677,18 @@ impl ProjectorRef<'_> {
         y: MatRef<'_, f64>,
         mut out: MatMut<'_, f64>,
     ) -> Result<()> {
-        let m = self.dim;
-        let ncols = y.ncols();
         out.copy_from(y)?;
+        self.project_mat_extreme_in_place(out, "project_mat_into")
+    }
+
+    #[cold]
+    fn project_mat_extreme_in_place(
+        &self,
+        mut out: MatMut<'_, f64>,
+        op: &'static str,
+    ) -> Result<()> {
+        let m = self.dim;
+        let ncols = out.ncols();
         if out.is_col_major() {
             for j in 0..ncols {
                 if let Some(col) = out.reborrow_mut().col_slice_mut(0, j, m) {
@@ -610,14 +716,13 @@ impl ProjectorRef<'_> {
                 }
             }
         }
-        Self::check_finite_mat(out.as_ref())
+        Self::check_finite_mat(out.as_ref(), op)
     }
 
     #[inline]
-    fn check_finite_mat(out: MatRef<'_, f64>) -> Result<()> {
+    fn check_finite_mat(out: MatRef<'_, f64>, op: &'static str) -> Result<()> {
         validate_finite_mat_named("out", out).map_err(|_| Error::NumericalInstability {
-            detail: "WeightedOrthogonalProjector::project_mat_into overflowed finite f64 range"
-                .to_owned(),
+            detail: format!("WeightedOrthogonalProjector::{op} overflowed finite f64 range"),
         })
     }
 }
@@ -733,6 +838,51 @@ impl WeightedOrthogonalProjector {
         self.as_projector_ref()
             .project_mat_into_with_frame(y, out, frame)
     }
+
+    /// Project every column of `y_inout` **in place** using L1d-blocked direct panel kernels
+    /// ($r \le 32$, column-major) or BLAS-3 GEMM ($r > 32$ or non-column-major) with zero extra
+    /// $m \times \text{ncols}$ output buffer, performing strictly `0` heap allocations once `ws`
+    /// holds at least [`Self::project_mat_workspace_bytes`]`(y_inout.ncols())` bytes.
+    ///
+    /// Requires the exact same scratch budget as [`Self::project_mat_into`]
+    /// ([`Self::project_mat_workspace_bytes`]`(y_inout.ncols())`). Preserves exact `0`-ULP bitwise
+    /// parity with [`Self::project_mat_into`] across column-major, row-major, and strided views.
+    /// Shape, byte-size overflow, finiteness, and workspace capacity checks execute before any
+    /// write to `y_inout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`] if `y_inout.nrows() != self.dim()`,
+    /// [`Error::NonFiniteInput`] if `y_inout` contains `NaN` or infinite values,
+    /// [`Error::InvalidInput`] on logical byte-size overflow, [`Error::AllocationFailed`] if `ws`
+    /// cannot reserve scratch space, or [`Error::NumericalInstability`] if the projected output
+    /// overflows finite `f64`.
+    pub fn project_mat_in_place(&self, y_inout: MatMut<'_, f64>, ws: &mut Workspace) -> Result<()> {
+        self.as_projector_ref().project_mat_in_place(y_inout, ws)
+    }
+
+    /// Project every column of `y_inout` **in place** using a pre-sized [`WorkspaceFrame`] with
+    /// zero extra $m \times \text{ncols}$ output copy and strictly `0` heap allocations.
+    ///
+    /// Requires the exact same scratch budget as [`Self::project_mat_into_with_frame`]: pre-size
+    /// `frame` to at least [`Self::project_mat_workspace_bytes`]`(y_inout.ncols())` (or static
+    /// upper bound [`Self::mat_project_workspace_bytes`]`(dim, max_basis_cols, y_inout.ncols())`).
+    /// Preserves exact `0`-ULP bitwise parity with [`Self::project_mat_into_with_frame`] across
+    /// column-major, row-major, and strided views. Shape, byte-size overflow, finiteness, and
+    /// frame capacity checks all execute before any write to `y_inout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], [`Error::InvalidInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_mat_in_place_with_frame(
+        &self,
+        y_inout: MatMut<'_, f64>,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        self.as_projector_ref()
+            .project_mat_in_place_with_frame(y_inout, frame)
+    }
 }
 
 impl WeightedOrthogonalProjectorView<'_> {
@@ -817,6 +967,44 @@ impl WeightedOrthogonalProjectorView<'_> {
         frame: WorkspaceFrame<'_>,
     ) -> Result<()> {
         self.inner.project_mat_into_with_frame(y, out, frame)
+    }
+
+    /// Project every column of `y_inout` **in place** using a reusable [`Workspace`] with zero
+    /// extra $m \times \text{ncols}$ output buffer (`0` heap allocations once `ws` holds at least
+    /// [`Self::project_mat_workspace_bytes`]`(y_inout.ncols())` bytes).
+    ///
+    /// Requires the exact same scratch budget as [`Self::project_mat_into`] and preserves exact
+    /// `0`-ULP bitwise parity with it across column-major, row-major, and strided views. All
+    /// shape, byte-size overflow, finiteness, and capacity checks precede any write to `y_inout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], [`Error::InvalidInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_mat_in_place(&self, y_inout: MatMut<'_, f64>, ws: &mut Workspace) -> Result<()> {
+        self.inner.project_mat_in_place(y_inout, ws)
+    }
+
+    /// Project every column of `y_inout` **in place** using a pre-sized [`WorkspaceFrame`]
+    /// (typically `rem_frame.reborrow()` returned by [`WeightedOrthogonalProjector::build_into`])
+    /// with zero extra $m \times \text{ncols}$ output copy and strictly `0` heap allocations.
+    ///
+    /// Requires the exact same scratch budget as [`Self::project_mat_into_with_frame`]: pre-size
+    /// `frame` to at least [`Self::project_mat_workspace_bytes`]`(y_inout.ncols())` (or static
+    /// upper bound [`WeightedOrthogonalProjector::mat_project_workspace_bytes`]`(dim,
+    /// max_basis_cols, y_inout.ncols())`). All shape, byte-size overflow, finiteness, and frame
+    /// capacity checks execute before any write to `y_inout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DimensionMismatch`], [`Error::NonFiniteInput`], [`Error::InvalidInput`],
+    /// [`Error::AllocationFailed`], or [`Error::NumericalInstability`].
+    pub fn project_mat_in_place_with_frame(
+        &self,
+        y_inout: MatMut<'_, f64>,
+        frame: WorkspaceFrame<'_>,
+    ) -> Result<()> {
+        self.inner.project_mat_in_place_with_frame(y_inout, frame)
     }
 }
 

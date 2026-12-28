@@ -470,7 +470,7 @@ impl ColPivQr {
                 qr: self.qr.as_ref(),
                 rank: r,
             }
-            .solve(b, out, scratch, |j| {
+            .solve(b, out, scratch, &|j| {
                 let k = self.col_perm[j];
                 (
                     k,

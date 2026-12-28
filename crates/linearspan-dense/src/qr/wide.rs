@@ -136,7 +136,7 @@ impl Projection<'_> {
         &self,
         rows: &'a mut [f64],
         bounds: &'a mut [[f64; 2]],
-        column: impl Fn(usize) -> (usize, Scaled) + Copy,
+        column: &dyn Fn(usize) -> (usize, Scaled),
     ) -> Bounds<'a> {
         let r = self.rank;
         let m = self.a.nrows();
@@ -206,7 +206,7 @@ impl Projection<'_> {
         history: &[[f64; 2]],
         correction: &mut [[f64; 2]],
         limits: &Bounds<'_>,
-        column: impl Fn(usize) -> (usize, Scaled) + Copy,
+        column: &dyn Fn(usize) -> (usize, Scaled),
     ) -> i64 {
         let (r, m) = (self.rank, self.a.nrows());
         let square = m == r;
@@ -255,7 +255,7 @@ impl Projection<'_> {
     fn solve_correction(
         &self,
         correction: &mut [[f64; 2]],
-        column: impl Fn(usize) -> (usize, Scaled) + Copy,
+        column: &dyn Fn(usize) -> (usize, Scaled),
     ) -> i64 {
         let r = self.rank;
         // R^T z = gradient, R y = z. R is only a preconditioner.
@@ -296,7 +296,7 @@ impl Projection<'_> {
         &self,
         b: MatRef<'_, f64>,
         x: MatRef<'_, f64>,
-        column: impl Fn(usize) -> (usize, Scaled) + Copy,
+        column: &dyn Fn(usize) -> (usize, Scaled),
     ) -> Result<bool> {
         let r = self.rank;
         for j in 0..r {
@@ -315,12 +315,14 @@ impl Projection<'_> {
         Ok(true)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn solve(
         &self,
         b: MatRef<'_, f64>,
         mut out: MatMut<'_, f64>,
         scratch: &mut [f64],
-        column: impl Fn(usize) -> (usize, Scaled) + Copy,
+        column: &dyn Fn(usize) -> (usize, Scaled),
     ) -> Result<()> {
         let r = self.rank;
         out.fill(0.);
@@ -521,6 +523,7 @@ fn dot(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Result<Expansion> {
 }
 
 impl Projection<'_> {
+    #[inline(never)]
     fn direct(
         &self,
         b: MatRef<'_, f64>,

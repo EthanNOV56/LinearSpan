@@ -625,3 +625,44 @@ pub(super) fn apply_fused_l2_panels<const MAX_FUSE: usize>(
     }
     Ok(())
 }
+
+/// Out-of-line `with_fma` boundary for [`strip_panel`] shared across DAG workers.
+#[inline(never)]
+pub(super) fn strip_panel_fma(
+    target: &mut MatMut<'_, f64>,
+    data: &[PackedPanel],
+    r_base: usize,
+    col_start: usize,
+) -> Result<()> {
+    with_fma(
+        #[inline(always)]
+        || strip_panel(target, data, r_base, col_start),
+    )
+}
+
+/// Out-of-line `with_fma` boundary for [`apply_fused_l2_panels`].
+#[inline(never)]
+pub(super) fn apply_fused_l2_panels_fma<const MAX_FUSE: usize>(
+    target: &mut MatMut<'_, f64>,
+    panels: &[&[PackedPanel]; MAX_FUSE],
+    batch_cnt: usize,
+    s: usize,
+    col_off: usize,
+    total_strips: usize,
+    row_tile_strips: usize,
+) -> Result<()> {
+    with_fma(
+        #[inline(always)]
+        || {
+            apply_fused_l2_panels(
+                target,
+                panels,
+                batch_cnt,
+                s,
+                col_off,
+                total_strips,
+                row_tile_strips,
+            )
+        },
+    )
+}

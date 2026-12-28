@@ -2065,6 +2065,685 @@ fn check_wave4_view_full_rank_and_zero_alloc() -> Result<()> {
     Ok(())
 }
 
+fn check_mat_bitwise_eq(got: MatRef<'_, f64>, want: MatRef<'_, f64>, label: &str) -> Result<()> {
+    check(
+        got.shape() == want.shape(),
+        format!(
+            "{label}: shape mismatch {:?} != {:?}",
+            got.shape(),
+            want.shape()
+        ),
+    )?;
+    for j in 0..got.ncols() {
+        for i in 0..got.nrows() {
+            let a = got[(i, j)];
+            let b = want[(i, j)];
+            check(
+                a.to_bits() == b.to_bits(),
+                format!(
+                    "{label}: 0-ULP mismatch at ({i}, {j}): got {a:e} (0x{:016x}), want {b:e} (0x{:016x})",
+                    a.to_bits(),
+                    b.to_bits(),
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_project_mat_in_place_parity_zero_alloc_and_fail_closed() -> Result<()> {
+    let mut rng = Rng(0x2026_4842);
+
+    // 1. Exact 0-ULP bitwise parity vs project_mat_into_with_frame + CountingAllocator == 0
+    //    across WeightedOrthogonalProjector and WeightedOrthogonalProjectorView,
+    //    k in {0, 1, 4, 8, 12, 24, 37}, nrhs in {0, 1, 4, 16},
+    //    ColMajor, RowMajor, strided ColMajor (NaN-padded), strided RowMajor (NaN-padded),
+    //    and general non-unit-stride views, across indicator modes (None, Constant, Compact, Csr).
+    let dim_std = 64_usize;
+    let ids_compact: Vec<usize> = (0..dim_std)
+        .map(|i| if i == 3 { 9 } else { (i * 5 + 1) % 9 })
+        .collect();
+    let weights_std: Vec<f64> = (0..dim_std)
+        .map(|i| 0.5 + 0.15 * ((i * 7 + 3) % 13) as f64)
+        .collect();
+
+    let modes: [(&str, usize, Option<&[f64]>, IndicatorSubspace<'_>); 4] = [
+        ("none_unweighted", 0, None, IndicatorSubspace::None),
+        (
+            "const_weighted",
+            1,
+            Some(&weights_std),
+            IndicatorSubspace::Constant,
+        ),
+        (
+            "compact_weighted",
+            10,
+            Some(&weights_std),
+            IndicatorSubspace::Partition {
+                block_ids: &ids_compact,
+                num_blocks: 10,
+            },
+        ),
+        (
+            "compact_unweighted",
+            10,
+            None,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_compact,
+                num_blocks: 10,
+            },
+        ),
+    ];
+
+    for (mode_idx, (mode_name, num_blocks, w_opt, ind)) in modes.iter().enumerate() {
+        let k_list: &[usize] = if mode_idx == 2 {
+            &[0, 1, 4, 8, 12, 24, 37]
+        } else {
+            &[0, 1, 4, 8, 12, 24]
+        };
+
+        for &k in k_list {
+            let x = Mat::from_fn(dim_std, k, |i, j| {
+                (((i + 1) * (j + 2) * 11 + j * j * 5 + i * 3) as f64 * 0.19).sin()
+                    + if i == j + 11 { 1.75 } else { 0.0 }
+            });
+            let proj = WeightedOrthogonalProjector::build_full_rank(
+                dim_std,
+                *ind,
+                *w_opt,
+                x.as_ref(),
+                None,
+            )?;
+            check(
+                proj.basis_rank() == k,
+                format!("expected full rank {k} for {mode_name}"),
+            )?;
+
+            for &nrhs in &[0_usize, 1, 4, 16] {
+                let y_cm = Mat::from_fn(dim_std, nrhs, |i, c| {
+                    // Inject near-subspace cancellation on column 0 (when k > 0) to cover Pass-2.
+                    if c == 0 && k > 0 {
+                        x[(i, 0)] + 1e-8 * ((i * 13 + 7) as f64).cos()
+                    } else {
+                        ((i * 17 + c * 23 + 3) as f64 * 0.21).sin()
+                    }
+                });
+                let y_rm = y_cm.to_row_major();
+                let needed = proj.project_mat_workspace_bytes(nrhs)?;
+                let mut ws_ref = Workspace::with_capacity_bytes(needed)?;
+                let mut ws_ip = Workspace::with_capacity_bytes(needed)?;
+
+                // 1a. ColMajor: project_mat_in_place & project_mat_in_place_with_frame == project_mat_into_with_frame (0-ULP)
+                let mut want_cm = Mat::from_fn(dim_std, nrhs, |_, _| f64::NAN);
+                proj.project_mat_into_with_frame(y_cm.as_ref(), want_cm.as_mut(), ws_ref.scope())?;
+
+                let mut got_cm_ws = y_cm.clone();
+                let mut got_cm_fr = y_cm.clone();
+                let before = snapshot();
+                proj.project_mat_in_place(got_cm_ws.as_mut(), &mut ws_ip)?;
+                proj.project_mat_in_place_with_frame(got_cm_fr.as_mut(), ws_ip.scope())?;
+                let after = snapshot();
+                check(
+                    after == before,
+                    format!(
+                        "CountingAllocator != 0 in owned ColMajor project_mat_in_place ({mode_name}, k={k}, nrhs={nrhs}): {before:?} -> {after:?}"
+                    ),
+                )?;
+                check_mat_bitwise_eq(
+                    got_cm_ws.as_ref(),
+                    want_cm.as_ref(),
+                    &format!("owned ColMajor ws ({mode_name}, k={k}, nrhs={nrhs})"),
+                )?;
+                check_mat_bitwise_eq(
+                    got_cm_fr.as_ref(),
+                    want_cm.as_ref(),
+                    &format!("owned ColMajor frame ({mode_name}, k={k}, nrhs={nrhs})"),
+                )?;
+
+                // 1b. RowMajor: exact 0-ULP bitwise parity + CountingAllocator == 0
+                let mut want_rm = Mat::from_fn_row_major(dim_std, nrhs, |_, _| f64::NAN);
+                proj.project_mat_into_with_frame(y_rm.as_ref(), want_rm.as_mut(), ws_ref.scope())?;
+
+                let mut got_rm_ws = y_rm.clone();
+                let mut got_rm_fr = y_rm.clone();
+                let before = snapshot();
+                proj.project_mat_in_place(got_rm_ws.as_mut(), &mut ws_ip)?;
+                proj.project_mat_in_place_with_frame(got_rm_fr.as_mut(), ws_ip.scope())?;
+                let after = snapshot();
+                check(
+                    after == before,
+                    format!(
+                        "CountingAllocator != 0 in owned RowMajor project_mat_in_place ({mode_name}, k={k}, nrhs={nrhs}): {before:?} -> {after:?}"
+                    ),
+                )?;
+                check_mat_bitwise_eq(
+                    got_rm_ws.as_ref(),
+                    want_rm.as_ref(),
+                    &format!("owned RowMajor ws ({mode_name}, k={k}, nrhs={nrhs})"),
+                )?;
+                check_mat_bitwise_eq(
+                    got_rm_fr.as_ref(),
+                    want_rm.as_ref(),
+                    &format!("owned RowMajor frame ({mode_name}, k={k}, nrhs={nrhs})"),
+                )?;
+
+                // 1c. Strided ColMajor with NaN padding outside active rows
+                if nrhs > 0 {
+                    let cs_pad = dim_std + 5;
+                    let mut pad_src = vec![f64::NAN; cs_pad * nrhs];
+                    for j in 0..nrhs {
+                        for i in 0..dim_std {
+                            pad_src[j * cs_pad + 2 + i] = y_cm[(i, j)];
+                        }
+                    }
+                    let mut pad_want = vec![f64::NAN; cs_pad * nrhs];
+                    let mut pad_got = pad_src.clone();
+                    {
+                        let src_view =
+                            MatRef::from_strided_slice(&pad_src[2..], dim_std, nrhs, 1, cs_pad)?;
+                        let want_view = MatMut::from_strided_slice_mut(
+                            &mut pad_want[2..],
+                            dim_std,
+                            nrhs,
+                            1,
+                            cs_pad,
+                        )?;
+                        proj.project_mat_into_with_frame(src_view, want_view, ws_ref.scope())?;
+                    }
+                    let before = snapshot();
+                    {
+                        let got_view = MatMut::from_strided_slice_mut(
+                            &mut pad_got[2..],
+                            dim_std,
+                            nrhs,
+                            1,
+                            cs_pad,
+                        )?;
+                        proj.project_mat_in_place_with_frame(got_view, ws_ip.scope())?;
+                    }
+                    let after = snapshot();
+                    check(
+                        after == before,
+                        format!(
+                            "CountingAllocator != 0 in strided ColMajor ({mode_name}, k={k}, nrhs={nrhs})"
+                        ),
+                    )?;
+                    let want_v =
+                        MatRef::from_strided_slice(&pad_want[2..], dim_std, nrhs, 1, cs_pad)?;
+                    let got_v =
+                        MatRef::from_strided_slice(&pad_got[2..], dim_std, nrhs, 1, cs_pad)?;
+                    check_mat_bitwise_eq(
+                        got_v,
+                        want_v,
+                        &format!("strided ColMajor ({mode_name}, k={k}, nrhs={nrhs})"),
+                    )?;
+                    // Verify NaN sentinels outside active rows were untouched.
+                    for j in 0..nrhs {
+                        check(
+                            pad_got[j * cs_pad].is_nan()
+                                && pad_got[j * cs_pad + 1].is_nan()
+                                && pad_got[j * cs_pad + 2 + dim_std].is_nan(),
+                            "strided ColMajor NaN sentinel clobbered",
+                        )?;
+                    }
+
+                    // 1d. Strided RowMajor with NaN padding outside active columns
+                    let rs_pad = nrhs + 3;
+                    let mut rpad_src = vec![f64::NAN; dim_std * rs_pad];
+                    for i in 0..dim_std {
+                        for j in 0..nrhs {
+                            rpad_src[i * rs_pad + 1 + j] = y_cm[(i, j)];
+                        }
+                    }
+                    let mut rpad_want = vec![f64::NAN; dim_std * rs_pad];
+                    let mut rpad_got = rpad_src.clone();
+                    {
+                        let src_view =
+                            MatRef::from_strided_slice(&rpad_src[1..], dim_std, nrhs, rs_pad, 1)?;
+                        let want_view = MatMut::from_strided_slice_mut(
+                            &mut rpad_want[1..],
+                            dim_std,
+                            nrhs,
+                            rs_pad,
+                            1,
+                        )?;
+                        proj.project_mat_into_with_frame(src_view, want_view, ws_ref.scope())?;
+                    }
+                    let before = snapshot();
+                    {
+                        let got_view = MatMut::from_strided_slice_mut(
+                            &mut rpad_got[1..],
+                            dim_std,
+                            nrhs,
+                            rs_pad,
+                            1,
+                        )?;
+                        proj.project_mat_in_place_with_frame(got_view, ws_ip.scope())?;
+                    }
+                    let after = snapshot();
+                    check(
+                        after == before,
+                        format!(
+                            "CountingAllocator != 0 in strided RowMajor ({mode_name}, k={k}, nrhs={nrhs})"
+                        ),
+                    )?;
+                    let want_v =
+                        MatRef::from_strided_slice(&rpad_want[1..], dim_std, nrhs, rs_pad, 1)?;
+                    let got_v =
+                        MatRef::from_strided_slice(&rpad_got[1..], dim_std, nrhs, rs_pad, 1)?;
+                    check_mat_bitwise_eq(
+                        got_v,
+                        want_v,
+                        &format!("strided RowMajor ({mode_name}, k={k}, nrhs={nrhs})"),
+                    )?;
+                    for i in 0..dim_std {
+                        check(
+                            rpad_got[i * rs_pad].is_nan()
+                                && rpad_got[i * rs_pad + 1 + nrhs].is_nan(),
+                            "strided RowMajor NaN sentinel clobbered",
+                        )?;
+                    }
+                }
+
+                // 1e. WeightedOrthogonalProjectorView: single Workspace::scope() with ONLY ONE
+                //     m x nrhs buffer (ZERO extra output copy!) + project_mat_in_place[_with_frame]
+                let view_total = Workspace::bytes_for::<f64>(dim_std * nrhs)?
+                    + WeightedOrthogonalProjector::build_workspace_bytes(dim_std, *num_blocks, k)?
+                    + WeightedOrthogonalProjector::mat_project_workspace_bytes(dim_std, k, nrhs)?;
+                let mut ws_single = Workspace::with_capacity_bytes(view_total)?;
+                let single_cap = ws_single.capacity_bytes();
+                let before_view = snapshot();
+                {
+                    let frame = ws_single.scope();
+                    let (y_buf, frame) = frame.try_alloc::<f64>(dim_std * nrhs)?;
+                    y_buf.copy_from_slice(y_cm.as_ref().as_storage_slice());
+                    let (view, mut rem) = WeightedOrthogonalProjector::build_full_rank_into(
+                        dim_std,
+                        *ind,
+                        *w_opt,
+                        x.as_ref(),
+                        None,
+                        frame,
+                    )?;
+                    let y_mut = MatMut::from_col_major_slice_mut(y_buf, dim_std, nrhs)?;
+                    view.project_mat_in_place_with_frame(y_mut, rem.reborrow())?;
+                    let after_view = snapshot();
+                    check(
+                        after_view == before_view,
+                        format!(
+                            "CountingAllocator != 0 in single-scope view project_mat_in_place_with_frame ({mode_name}, k={k}, nrhs={nrhs}): {before_view:?} -> {after_view:?}"
+                        ),
+                    )?;
+                    let got_ref = MatRef::from_col_major_slice(y_buf, dim_std, nrhs)?;
+                    check_mat_bitwise_eq(
+                        got_ref,
+                        want_cm.as_ref(),
+                        &format!("view ColMajor frame ({mode_name}, k={k}, nrhs={nrhs})"),
+                    )?;
+
+                    // Also test view.project_mat_in_place(&mut ws_ip) on RowMajor with 0 allocs.
+                    let mut view_rm = y_rm.clone();
+                    let b_vrm = snapshot();
+                    view.project_mat_in_place(view_rm.as_mut(), &mut ws_ip)?;
+                    let a_vrm = snapshot();
+                    check(
+                        a_vrm == b_vrm,
+                        format!(
+                            "CountingAllocator != 0 in view RowMajor project_mat_in_place ({mode_name}, k={k}, nrhs={nrhs})"
+                        ),
+                    )?;
+                    check_mat_bitwise_eq(
+                        view_rm.as_ref(),
+                        want_rm.as_ref(),
+                        &format!("view RowMajor ws ({mode_name}, k={k}, nrhs={nrhs})"),
+                    )?;
+                }
+                check(
+                    ws_single.capacity_bytes() == single_cap,
+                    "single-scope workspace grew unexpectedly",
+                )?;
+            }
+        }
+    }
+
+    // 2. General non-unit-stride view (`row_stride = 2`) + CsrPartition (`num_multi > 256`) +
+    //    extreme-scale (`1e-240` weights / `1e220` RHS) + `dim == 0` + `complement_dim == 0`
+    {
+        let m_g = 24_usize;
+        let nrhs_g = 5_usize;
+        let x_g = rng.mat(m_g, 6, 1.0);
+        let proj_g = WeightedOrthogonalProjector::build(
+            m_g,
+            IndicatorSubspace::Constant,
+            None,
+            x_g.as_ref(),
+            None,
+        )?;
+        let rs_g = 2_usize;
+        let cs_g = m_g * rs_g + 3;
+        let mut g_src = vec![f64::NAN; cs_g * nrhs_g];
+        for j in 0..nrhs_g {
+            for i in 0..m_g {
+                g_src[j * cs_g + i * rs_g] = ((i * 11 + j * 7 + 1) as f64 * 0.31).sin();
+            }
+        }
+        let mut g_want = vec![f64::NAN; cs_g * nrhs_g];
+        let mut g_got = g_src.clone();
+        let mut ws_g = Workspace::with_capacity_bytes(proj_g.project_mat_workspace_bytes(nrhs_g)?)?;
+        {
+            let sv = MatRef::from_strided_slice(&g_src, m_g, nrhs_g, rs_g, cs_g)?;
+            let wv = MatMut::from_strided_slice_mut(&mut g_want, m_g, nrhs_g, rs_g, cs_g)?;
+            proj_g.project_mat_into_with_frame(sv, wv, ws_g.scope())?;
+        }
+        {
+            let gv = MatMut::from_strided_slice_mut(&mut g_got, m_g, nrhs_g, rs_g, cs_g)?;
+            proj_g.project_mat_in_place_with_frame(gv, ws_g.scope())?;
+        }
+        check_mat_bitwise_eq(
+            MatRef::from_strided_slice(&g_got, m_g, nrhs_g, rs_g, cs_g)?,
+            MatRef::from_strided_slice(&g_want, m_g, nrhs_g, rs_g, cs_g)?,
+            "general non-unit-stride project_mat_in_place_with_frame",
+        )?;
+
+        // CsrPartition (`num_multi = 265 > 256`) + ColMajor 4-col and tail
+        let m_csr = 540_usize;
+        let ids_csr: Vec<usize> = (0..m_csr)
+            .map(|i| if i < 10 { 265 + i } else { (i - 10) % 265 })
+            .collect();
+        let x_csr = rng.mat(m_csr, 6, 1.0);
+        let proj_csr = WeightedOrthogonalProjector::build(
+            m_csr,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_csr,
+                num_blocks: 275,
+            },
+            None,
+            x_csr.as_ref(),
+            None,
+        )?;
+        let y_csr = rng.mat(m_csr, 6, 1.0);
+        let mut want_csr = Mat::zeros(m_csr, 6);
+        let mut got_csr = y_csr.clone();
+        let mut ws_csr = Workspace::with_capacity_bytes(proj_csr.project_mat_workspace_bytes(6)?)?;
+        proj_csr.project_mat_into_with_frame(y_csr.as_ref(), want_csr.as_mut(), ws_csr.scope())?;
+        let b_csr = snapshot();
+        proj_csr.project_mat_in_place_with_frame(got_csr.as_mut(), ws_csr.scope())?;
+        let a_csr = snapshot();
+        check(
+            a_csr == b_csr,
+            "CountingAllocator != 0 on CsrPartition in-place",
+        )?;
+        check_mat_bitwise_eq(got_csr.as_ref(), want_csr.as_ref(), "CsrPartition in-place")?;
+
+        // Extreme-scale weights (1e-240) and RHS (1e220)
+        let w_ext: Vec<f64> = (0..24).map(|i| 1e-240 * (1.0 + 0.25 * i as f64)).collect();
+        let x_ext = rng.mat(24, 4, 1e-180);
+        let proj_ext = WeightedOrthogonalProjector::build(
+            24,
+            IndicatorSubspace::Constant,
+            Some(&w_ext),
+            x_ext.as_ref(),
+            None,
+        )?;
+        let y_ext_cm = rng.mat(24, 5, 1e220);
+        let y_ext_rm = y_ext_cm.to_row_major();
+        let mut want_ext_cm = Mat::zeros(24, 5);
+        let mut want_ext_rm = Mat::from_fn_row_major(24, 5, |_, _| 0.0);
+        let mut got_ext_cm = y_ext_cm.clone();
+        let mut got_ext_rm = y_ext_rm.clone();
+        let mut ws_ext = Workspace::with_capacity_bytes(proj_ext.project_mat_workspace_bytes(5)?)?;
+        proj_ext.project_mat_into_with_frame(
+            y_ext_cm.as_ref(),
+            want_ext_cm.as_mut(),
+            ws_ext.scope(),
+        )?;
+        proj_ext.project_mat_into_with_frame(
+            y_ext_rm.as_ref(),
+            want_ext_rm.as_mut(),
+            ws_ext.scope(),
+        )?;
+        let b_ext = snapshot();
+        proj_ext.project_mat_in_place_with_frame(got_ext_cm.as_mut(), ws_ext.scope())?;
+        proj_ext.project_mat_in_place_with_frame(got_ext_rm.as_mut(), ws_ext.scope())?;
+        let a_ext = snapshot();
+        check(
+            a_ext == b_ext,
+            "CountingAllocator != 0 on extreme-scale in-place",
+        )?;
+        check_mat_bitwise_eq(
+            got_ext_cm.as_ref(),
+            want_ext_cm.as_ref(),
+            "extreme ColMajor in-place",
+        )?;
+        check_mat_bitwise_eq(
+            got_ext_rm.as_ref(),
+            want_ext_rm.as_ref(),
+            "extreme RowMajor in-place",
+        )?;
+
+        // Wide 440-decade alternating weights (`ordinary_q == false` -> 0 workspace bytes)
+        let w_wide: Vec<f64> = (0..16)
+            .map(|i| if i % 2 == 0 { 1e-220 } else { 1e220 })
+            .collect();
+        let x_wide = rng.mat(16, 3, 1.0);
+        let proj_wide = WeightedOrthogonalProjector::build(
+            16,
+            IndicatorSubspace::Constant,
+            Some(&w_wide),
+            x_wide.as_ref(),
+            None,
+        )?;
+        check(
+            proj_wide.project_mat_workspace_bytes(5)? == 0,
+            "expected 0 workspace bytes for extreme-scale projector",
+        )?;
+        let y_wide_cm = rng.mat(16, 5, 1.0);
+        let y_wide_rm = y_wide_cm.to_row_major();
+        let mut want_wide_cm = Mat::zeros(16, 5);
+        let mut want_wide_rm = Mat::from_fn_row_major(16, 5, |_, _| 0.0);
+        let mut got_wide_cm = y_wide_cm.clone();
+        let mut got_wide_rm = y_wide_rm.clone();
+        let mut zero_ws = Workspace::new();
+        proj_wide.project_mat_into_with_frame(
+            y_wide_cm.as_ref(),
+            want_wide_cm.as_mut(),
+            zero_ws.scope(),
+        )?;
+        proj_wide.project_mat_into_with_frame(
+            y_wide_rm.as_ref(),
+            want_wide_rm.as_mut(),
+            zero_ws.scope(),
+        )?;
+        let b_wide = snapshot();
+        proj_wide.project_mat_in_place_with_frame(got_wide_cm.as_mut(), zero_ws.scope())?;
+        proj_wide.project_mat_in_place_with_frame(got_wide_rm.as_mut(), zero_ws.scope())?;
+        let a_wide = snapshot();
+        check(
+            a_wide == b_wide,
+            "CountingAllocator != 0 on wide-weight in-place",
+        )?;
+        check_mat_bitwise_eq(
+            got_wide_cm.as_ref(),
+            want_wide_cm.as_ref(),
+            "wide ColMajor in-place",
+        )?;
+        check_mat_bitwise_eq(
+            got_wide_rm.as_ref(),
+            want_wide_rm.as_ref(),
+            "wide RowMajor in-place",
+        )?;
+
+        // dim == 0 and complement_dim == 0
+        let proj_m0 = WeightedOrthogonalProjector::build(
+            0,
+            IndicatorSubspace::None,
+            None,
+            Mat::zeros(0, 2).as_ref(),
+            None,
+        )?;
+        let mut empty_ws = Workspace::new();
+        proj_m0.project_mat_in_place(Mat::zeros(0, 4).as_mut(), &mut empty_ws)?;
+        proj_m0.project_mat_in_place_with_frame(Mat::zeros(0, 4).as_mut(), empty_ws.scope())?;
+
+        let ids_sing: Vec<usize> = (0..6).collect();
+        let proj_zero_comp = WeightedOrthogonalProjector::build(
+            6,
+            IndicatorSubspace::Partition {
+                block_ids: &ids_sing,
+                num_blocks: 6,
+            },
+            None,
+            Mat::zeros(6, 0).as_ref(),
+            None,
+        )?;
+        let mut y_zc = Mat::from_fn(6, 4, |i, j| (i + j + 1) as f64);
+        proj_zero_comp.project_mat_in_place_with_frame(y_zc.as_mut(), empty_ws.scope())?;
+        check(
+            y_zc.as_ref().as_storage_slice().iter().all(|&v| v == 0.0),
+            "zero complement project_mat_in_place_with_frame must zero y_inout",
+        )?;
+    }
+
+    // 3. Strict fail-closed atomicity: y_inout MUST remain bitwise identical on
+    //    DimensionMismatch, NonFiniteInput (NaN / ±Inf), and AllocationFailed (undersized frame)
+    //    for BOTH WeightedOrthogonalProjector and WeightedOrthogonalProjectorView, across
+    //    k in {4, 12, 37}, ColMajor and RowMajor!
+    {
+        let dim_f = 64_usize;
+        for &k in &[4_usize, 12, 37] {
+            let x_f = rng.mat(dim_f, k, 1.0);
+            let proj_f = WeightedOrthogonalProjector::build(
+                dim_f,
+                IndicatorSubspace::Constant,
+                None,
+                x_f.as_ref(),
+                None,
+            )?;
+            let needed = proj_f.project_mat_workspace_bytes(4)?;
+            check(needed >= 64, format!("expected needed >= 64 for k={k}"))?;
+            let mut full_ws = Workspace::with_capacity_bytes(needed)?;
+            let mut small_ws = Workspace::with_capacity_bytes(needed - 64)?;
+
+            // 3a. DimensionMismatch (including nrhs == 0 and nrhs == 4)
+            for &bad_nrhs in &[0_usize, 4] {
+                let mut y_wrong = rng.mat(dim_f - 1, bad_nrhs, 1.0);
+                let snap = y_wrong.clone();
+                check(
+                    matches!(
+                        proj_f.project_mat_in_place(y_wrong.as_mut(), &mut full_ws),
+                        Err(Error::DimensionMismatch {
+                            expected,
+                            actual,
+                            ..
+                        }) if expected == dim_f && actual == dim_f - 1
+                    ),
+                    "expected DimensionMismatch in project_mat_in_place",
+                )?;
+                check_mat_bitwise_eq(y_wrong.as_ref(), snap.as_ref(), "dim mismatch ws non-mut")?;
+
+                check(
+                    matches!(
+                        proj_f.project_mat_in_place_with_frame(y_wrong.as_mut(), full_ws.scope()),
+                        Err(Error::DimensionMismatch {
+                            expected,
+                            actual,
+                            ..
+                        }) if expected == dim_f && actual == dim_f - 1
+                    ),
+                    "expected DimensionMismatch in project_mat_in_place_with_frame",
+                )?;
+                check_mat_bitwise_eq(
+                    y_wrong.as_ref(),
+                    snap.as_ref(),
+                    "dim mismatch frame non-mut",
+                )?;
+            }
+
+            // 3b. NonFiniteInput (NaN / +Inf / -Inf) in both ColMajor & RowMajor
+            for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for is_rm in [false, true] {
+                    let mut y_bad = if is_rm {
+                        rng.mat(dim_f, 4, 1.0).to_row_major()
+                    } else {
+                        rng.mat(dim_f, 4, 1.0)
+                    };
+                    y_bad[(dim_f - 3, 2)] = bad_val;
+                    let snap = y_bad.clone();
+                    check(
+                        matches!(
+                            proj_f.project_mat_in_place(y_bad.as_mut(), &mut full_ws),
+                            Err(Error::NonFiniteInput { name, .. }) if name == "y_inout"
+                        ),
+                        "expected NonFiniteInput in project_mat_in_place",
+                    )?;
+                    check_mat_bitwise_eq(y_bad.as_ref(), snap.as_ref(), "non-finite ws non-mut")?;
+
+                    check(
+                        matches!(
+                            proj_f.project_mat_in_place_with_frame(y_bad.as_mut(), full_ws.scope()),
+                            Err(Error::NonFiniteInput { name, .. }) if name == "y_inout"
+                        ),
+                        "expected NonFiniteInput in project_mat_in_place_with_frame",
+                    )?;
+                    check_mat_bitwise_eq(
+                        y_bad.as_ref(),
+                        snap.as_ref(),
+                        "non-finite frame non-mut",
+                    )?;
+                }
+            }
+
+            // 3c. Under-sized WorkspaceFrame on BOTH owned projector and view
+            for is_rm in [false, true] {
+                let mut y_guard = if is_rm {
+                    rng.mat(dim_f, 4, 1.0).to_row_major()
+                } else {
+                    rng.mat(dim_f, 4, 1.0)
+                };
+                let snap = y_guard.clone();
+                check(
+                    matches!(
+                        proj_f.project_mat_in_place_with_frame(y_guard.as_mut(), small_ws.scope()),
+                        Err(Error::AllocationFailed { align: 64, .. })
+                    ),
+                    format!("undersized frame must fail for owned k={k} rm={is_rm}"),
+                )?;
+                check_mat_bitwise_eq(
+                    y_guard.as_ref(),
+                    snap.as_ref(),
+                    &format!("undersized frame non-mutation owned k={k} rm={is_rm}"),
+                )?;
+
+                // Same check on WeightedOrthogonalProjectorView
+                let build_bytes = WeightedOrthogonalProjector::build_workspace_bytes(dim_f, 1, k)?;
+                let mut build_ws = Workspace::with_capacity_bytes(build_bytes)?;
+                let (view_f, _) = WeightedOrthogonalProjector::build_into(
+                    dim_f,
+                    IndicatorSubspace::Constant,
+                    None,
+                    x_f.as_ref(),
+                    None,
+                    build_ws.scope(),
+                )?;
+                check(
+                    matches!(
+                        view_f.project_mat_in_place_with_frame(y_guard.as_mut(), small_ws.scope()),
+                        Err(Error::AllocationFailed { align: 64, .. })
+                    ),
+                    format!("undersized frame must fail for view k={k} rm={is_rm}"),
+                )?;
+                check_mat_bitwise_eq(
+                    y_guard.as_ref(),
+                    snap.as_ref(),
+                    &format!("undersized frame non-mutation view k={k} rm={is_rm}"),
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[test]
 fn weighted_orthogonal_projector_full_suite() -> Result<()> {
     check_zero_alloc_hot_loops()?;
@@ -2073,5 +2752,6 @@ fn weighted_orthogonal_projector_full_suite() -> Result<()> {
     check_ill_conditioned_and_dense_qr_parity()?;
     check_extreme_scales_and_compensated_cancellation()?;
     check_kahan_parlett_near_subspace_and_large_regimes()?;
-    check_wave4_view_full_rank_and_zero_alloc()
+    check_wave4_view_full_rank_and_zero_alloc()?;
+    check_project_mat_in_place_parity_zero_alloc_and_fail_closed()
 }
