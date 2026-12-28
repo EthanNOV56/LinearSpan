@@ -6,13 +6,17 @@
 
 Read the [architecture](architecture/overview.md) for dependency direction, layout
 and execution policy. [ADR-001](decisions/ADR-001-four-layer-pure-rust-architecture.md)
-records the original design. Use the [release criteria](release-readiness.md)
+records the core four-layer design, [ADR-002](decisions/ADR-002-orthogonal-vml-sibling-crate.md)
+governs `linearspan-vml`, and [ADR-003](decisions/ADR-003-pure-rust-fft-sibling-crate.md)
+governs `linearspan-fft`. Use the [release criteria](release-readiness.md)
 for the current scope.
 
 | Working on | Contract | Code and examples |
 | --- | --- | --- |
 | Views, numerical primitives or scratch | [Core](specifications/core.md) | [linearspan-core](../../crates/linearspan-core/README.md) |
+| Zero-dep SIMD transcendentals (`exp`/`ln`/`sqrt`/`pow`) | [ADR-002](decisions/ADR-002-orthogonal-vml-sibling-crate.md) | [linearspan-vml](../../crates/linearspan-vml/README.md) |
 | Products, triangular solves or SIMD | [BLAS](specifications/blas.md) | [linearspan-blas](../../crates/linearspan-blas/README.md) |
+| Pure-Rust PocketFFT-style FFT, RFFT and DCT | [ADR-003](decisions/ADR-003-pure-rust-fft-sibling-crate.md) | [linearspan-fft](../../crates/linearspan-fft/README.md) |
 | Dense factors, spectra or equations | [Dense](specifications/dense.md) | [linearspan-dense](../../crates/linearspan-dense/README.md) |
 | Compressed matrices, ordering or banded solves | [Sparse](specifications/sparse.md) | [linearspan-sparse](../../crates/linearspan-sparse/README.md) |
 | Imports and feature selection | [Facade](../../crates/linearspan/src/lib.rs) | [Public API tests](../../crates/linearspan/tests/public_api.rs) |
@@ -46,9 +50,9 @@ and tests the tools themselves. No published crate requires Python.
 | --- | --- |
 | Every change | `just ci` runs formatting, Clippy, policy, dependency audit, rustdoc, build, MSRV and tests. |
 | Features or dispatch | `just lint-no-simd`, `cargo test --no-default-features --features dense,sparse` and `cargo test --workspace --all-features` |
-| Audited low-level files | `just miri` and `just miri-avx2` with nightly Miri. Check the [allowlist](../../tools/policy/policy.toml) first. |
+| Audited low-level files | `just miri`, `just miri-avx2`, and `just miri-avx512` with nightly Miri. Check the [allowlist](../../tools/policy/policy.toml) first. |
 | Scratch or allocation behavior | Run the affected crate's `zero_alloc_*` integration test. Warm the operation at the measured shape and thread budget. |
-| Package contents | `just publish-check` lists and compiles the five packages against a fresh local registry, then compares the license texts in each archive with the workspace copies. It saves verified `.crate` files under Cargo’s `target/package/` directory. |
+| Package contents | `just publish-check` lists and compiles all seven publishable packages against a fresh local registry, then compares the license texts in each archive with the workspace copies. It saves verified `.crate` files under Cargo’s `target/package/` directory. |
 
 ## Evaluate accuracy and speed
 

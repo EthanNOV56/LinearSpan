@@ -1,5 +1,137 @@
 # Changelog
 
+## 0.1.6 — 2026-12-28
+
+### Workspace & MSRV
+
+- Raised workspace MSRV from Rust `1.88` to **`1.89`** to enable stable
+  `x86_64` AVX-512 intrinsics (`avx512f+dq+vl+fma`) and expanded the workspace
+  to **7 publishable pure-Rust crates** (plus private `linearspan-bench`) by
+  adding orthogonal zero-dependency `linearspan-vml` (`ADR-002`, opt-in
+  `vml` feature off by default) and PocketFFT-style `linearspan-fft`
+  (`ADR-003`, opt-in `fft` feature off by default).
+
+### Core (`linearspan-core`)
+
+- Upgraded `ExactAccumulator` to 35 limbs (`2,240` bits/sign) with atomic
+  single-pass `add_slice`, 4-state sticky `add_slice_sticky`, weighted
+  `add_weighted_u64`, and $O(1)$ single-RNE `u128` division
+  `finalize_div_u128` (#46).
+- Replaced portable non-FMA `two_prod` and `two_sqr` with `0`-`fma@PLT`
+  Veltkamp–Dekker + extreme-scale power-of-two rescaling (`0` software `fma`
+  calls verified via `--emit=asm`), added `#[inline(always)]` EFT helpers
+  `two_prod_fma`, `two_sqr_fma`, `two_prod_in_range`, `quick_two_sum`, and
+  inline `±0.0` parity with `f64::mul_add` (#46, #48, #54).
+- Added `exact::sum_triple_products_gradual` for gradual-underflow exact
+  product summation (#50), `#[repr(C)]` layout + `WorkspaceScalar` on
+  `Complex64` (#45), and `Vec`-backed row-major `Mat` constructors
+  (`try_from_elem_row_major`, `try_from_elem_row_major_vec`,
+  `MatRef::try_to_owned_row_major*`) (#46, #48).
+
+### Vector Math Library (`linearspan-vml`, new crate — #43, #52b, `ADR-002`)
+
+- Added orthogonal zero-dependency Tier-0 sibling crate `linearspan-vml`
+  (empty `[dependencies]`, zero `build.rs`, `--no-default-features` 100%
+  pure-safe scalar fallback, opt-in `linearspan::vml` namespace) with a
+  closed 28-function IEEE-754 elementary math whitelist:
+  - Phase 1 (20 unary functions): `exp`, `expm1`, `ln`, `log1p`, `sqrt`
+    (`f64` & `f32`, `*_into` & `*_in_place`) with in-register Tang $2^{j/16}$
+    `exp`/`expm1`, 16-entry `vpermi2q` `LN_16_F64` (zero loads, zero
+    divisions), 2× lockstep `eval_pair`, and 4× unrolled `sqrt` (#43).
+  - Phase 2 (8 power functions): `pow_{f64,f32}_{into,in_place}` and
+    `pow_scalar_{f64,f32}_{into,in_place}` via double-double `log2 + exp2`
+    with 100% IEEE-754-2019 special values (#52b).
+- Certified `< 1.0 ULP` (`sqrt == 0.0 ULP`) across all `4,294,967,296` `f32`
+  bit patterns and 110-digit Python `Decimal` (`262,144` pts/fn for unary ops:
+  `exp 0.7302`, `expm1 0.5485`, `ln 0.5000`, `log1p 0.5053`, `sqrt 0.0000`;
+  `32,768` pts/fn for `pow`: `pow_f64 0.5297`, `pow_f32 0.5272` ULP),
+  `0`-ULP `Scalar == NEON == AVX2+FMA == AVX-512` parity, `168/168` quiet-host
+  wins vs `std-libm` (`pow*` `3.66×–4.74×`), `CountingAllocator == 0`, and
+  `10/10` strict-provenance Miri PASS (`0` UB, `0` shims across `x64`, `avx2`,
+  `avx512`).
+
+### BLAS (`linearspan-blas`)
+
+- Added portable runtime-dispatched `x86_64` AVX-512 (`avx512f+dq+vl+fma`)
+  L1/L2/L3 microkernels: ZMM `16×8`/`16×6` BLIS GEMM/SYRK/GEMMT, 1-slab/worker
+  L2-pinned 4T GEMM (`3.21×` at `N=512`), unpackless direct/tall ZMM GEMM
+  with `2*MR` L1d floor and `K_CAP=64` stack specialization, ZMM `trsm`/`trmm`
+  leaves, `AtomicU8` capability caching with Intel Skylake-SP `0x55`
+  heavy-license protection, and `0`-ULP `1T == NT` parity (#24, #38).
+- Added cross-ISA `0`-ULP `Tree-16` deterministic reductions (`sum`, `asum`,
+  `nrm2`) and fused `f32 -> f64` kernels (`sum_f32_to_f64`,
+  `axpy_f32_to_f64`), plus 50/50 FMA/FADD pipe-balanced `dot2_16way` (#42).
+- Optimized blocked tile transposes (`transpose_tile_*[_widening]`) with
+  fused AVX2/NEON/AVX-512 widening, L1d-blocked `nrows % 8` tails, and
+  license-gated ZMM volume (`128` vs `64`; `8×8` `40.5 ns`, `64×64` `632.7 ns`
+  = `7.55×` ref) (#41, #47).
+- Added sample-partitioned row-major Gram (`1.72×–2.01×` 4T), certified
+  3-tier `LowRankPlusDiag::quad_form` (`27.9×–53.8×`), and `gram_xtx` frame
+  APIs (#39, #46).
+- Promoted `with_fma` (#44) and added `with_simd` (#52a), SIMD multi-lane
+  `dd_add[_sq]_lanes_in_place` with fused L1d-zipped backward ZMM scan,
+  bit-preserving `RowMajor <-> STb` (`B ∈ {4, 8, 16}`) tile pack/unpack (#46),
+  gradual-underflow `dot_gradual` / `gemv_gradual_into` / `gemv_t_gradual_into`
+  (#50), and pre-validated `ValidatedMatRef` / `ValidatedMat` / `GemmRhs`
+  (`1.63×–1.86×` repeated `gemv`, `1.06×–1.14×` `gram_xtwx`, `0`-ULP parity,
+  #51).
+- Outlined cold `run_scalar` and oversized FMA dispatch boundaries for L1i
+  slimming (#53) and fixed `zero_alloc_blas` warmup under `aarch64` CI.
+
+### Spectral Engine (`linearspan-fft`, new crate — #45, `ADR-003`)
+
+- Added pure-Rust zero-external-dependency Tier-1 `linearspan-fft` crate
+  (sibling of `linearspan-blas`, opt-in `fft` feature off by default)
+  providing 1D and batched `FFT`, `IFFT`, `RFFT`, `IRFFT`, and
+  `DCT-II` / `DCT-III` / `IDCT-II` with `<= 0.55 ULP` `libm`-free
+  `sincos_2pi_ratio`, sequential `tw8_v8` packed pure-SSA Radix-8 + 2/3/4/5
+  Split-Complex Stockham, `u128` Bluestein Chirp-Z, odd `{3,5}`-smooth
+  PocketFFT real half-complex Stockham, Makhoul length-$N$ DCT, 64B-aligned
+  set-skewed L1d ping-pong scratch, L2 tile-batched `ColMajor`, SIMD
+  1-transpose strip-Bailey, `exact_pow2_scale` extreme-scale protection,
+  `CountingAllocator == 0`, `scipy.fft <= 2.06e-15`, and `100%` `0`-UB
+  `0`-shim Miri across `x64`, `avx2`, and `avx512`.
+
+### Dense Solvers (`linearspan-dense`)
+
+- Added single-lifetime zero-alloc `WeightedOrthogonalProjectorView<'a>`,
+  `build_full_rank[_into]`, small-`k` (`<= 8`) fast paths,
+  `project_mat_in_place_with_frame`, and `SmallQr` frame sizing/inlining
+  (#46, #48).
+- Accelerated `Cholesky::solve_refined_into` (`3.54×` / `2.47×` at `N=128/512`)
+  via an $O(n)$ AM-GM trace-determinant 1-step convergence certificate and
+  single-basic-block 2-stream SLP EFT; accelerated `EquilibratedCholesky`
+  (`7.82×` / `3.17×`) via single-`Mat` `with_fma` equilibration; accelerated
+  `Packed Cholesky + TRSV` (`~2.50×` at `N=128`) via `NB=16` `4×2` blocking;
+  accelerated `ColPivQr`/`UnpivotedQr`/`apply_qt_left` via hoisted-`with_fma`
+  compact-WY (`qr/panel_wy.rs`), Pythagorean `col_sq` early-abort, and
+  `BLOCKED_EXP_LIMIT=240`; and accelerated `Discrete Sylvester` (`2.55×` /
+  `2.82×`) via zero-alloc `with_fma` Bartels–Stewart (#38, #48, #53).
+- Upgraded 4T+ Cholesky/LU look-ahead DAG scheduling with portable Brent
+  critical-path ordering, `DagSignal`/`DagBackoff`, and `ThroughputTracker`
+  steering (#38), and slimmed oversized `.text` symbols (#53).
+
+### Sparse Solvers (`linearspan-sparse`)
+
+- Added `SparseSelInv::from_symbolic` (iteration-0 `CountingAllocator == 0`),
+  flushed decaying chordal-fill off-diagonal Takahashi entries cleanly to
+  `0.0` while enforcing strict fail-closed `Error::NumericalInstability` on
+  `z_kk <= 0.0` diagonals, and added unscaled direct scatter in
+  `selected_inverse_into` / `inverse_diag_into` (#49, #55).
+- Outlined supernodal FMA loops for `.text` slimming (#53) and replaced
+  panel `copy_from_slice` with inline array copies in `solve_mat`.
+
+### Verification, Benchmarks & Tooling
+
+- Expanded `[api_coverage]` to **`454/454`** live oracle and benchmark
+  coverage (`0` tracked gaps across all 7 publishable crates) and `23`
+  audited `unsafe` files (`max prod LOC 1,548 <= 1,550`).
+- Added `tools/policy/check_text_sizes.py` (PE64+PDB/ELF symbol auditor:
+  `0 / 8,698` non-bench `linearspan*` symbols `> 64 KiB`, max `49.44 KiB`)
+  and Regime 10 cold-iCache interleaved benchmark (`217.1 µs`, `1.36×` vs
+  `faer+std`) (#53), plus Wave 4–8 `--scipy` oracles (Python `Fraction` RNE,
+  `scipy.fft`, and 110-digit Decimal VML).
+
 ## 0.1.5 — 2026-12-26
 
 ### Core (`linearspan-core`)

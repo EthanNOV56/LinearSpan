@@ -5,7 +5,11 @@
 Use this overview to decide which crate owns a change, which data layouts
 it must accept and how it should reuse memory. For the rationale behind
 the layer boundaries, see
-[ADR-001](../decisions/ADR-001-four-layer-pure-rust-architecture.md).
+[ADR-001](../decisions/ADR-001-four-layer-pure-rust-architecture.md),
+[ADR-002](../decisions/ADR-002-orthogonal-vml-sibling-crate.md)
+(`linearspan-vml`), and
+[ADR-003](../decisions/ADR-003-pure-rust-fft-sibling-crate.md)
+(`linearspan-fft`).
 
 ---
 
@@ -14,32 +18,39 @@ the layer boundaries, see
 ```mermaid
 flowchart TD
     CORE["L0: linearspan-core\n(Errors, Float/Complex64, Layout, Par,\nMat/MatRef/MatMut, AlignedVec/Workspace,\nExactAccumulator, l2_norm, exact_pow2_scale)"]
-    BLAS["L1: linearspan-blas\n(BLAS-1/2/3, SYRK, TRSM, Householder/Givens,\nSafe Scalar Oracles + Quarantined AVX2/FMA)"]
-    DENSE["L2: linearspan-dense\n(#![forbid(unsafe_code)]\nCholesky, LU, QR, SVD, SymEig, GenSymEig,\nReal Schur, Lyapunov/Sylvester/Woodbury/Kron)"]
-    SPARSE["L2: linearspan-sparse\n(#![forbid(unsafe_code)]\nCSR/CSC, SpMV/SpMM, Jacobi-PCG,\nAMD, Sparse Cholesky, Banded SPD + Takahashi)"]
+    VML["L0 Sibling: linearspan-vml\n(Zero-dep < 1.0 ULP SIMD exp/expm1/ln/log1p/sqrt/pow,\nopt-in vml feature)"]
+    BLAS["L1: linearspan-blas\n(BLAS-1/2/3, SYRK, GEMMT, TRSM, Householder/Givens,\nSafe Scalar Oracles + Quarantined AVX-512/AVX2/NEON)"]
+    FFT["L1 Sibling: linearspan-fft\n(Pure-Rust PocketFFT Stockham/Bluestein/Bailey,\nFFT/RFFT/DCT-II/III, opt-in fft feature)"]
+    DENSE["L2: linearspan-dense\n(#![forbid(unsafe_code)]\nCholesky, LU, QR, SVD, SymEig, GenSymEig,\nReal Schur, Lyapunov/Sylvester/Woodbury/Projector)"]
+    SPARSE["L2: linearspan-sparse\n(#![forbid(unsafe_code)]\nCSR/CSC, SpMV/SpMM, Jacobi-PCG,\nAMD, Sparse Cholesky, SelInv, Banded SPD)"]
     FACADE["L3: linearspan\n(#![forbid(unsafe_code)] Umbrella Facade)"]
     BENCH["L3 Dev: linearspan-bench\n(unpublished, external comparisons)"]
 
     CORE --> BLAS
+    CORE --> FFT
     CORE --> DENSE
     BLAS --> DENSE
     CORE --> SPARSE
     BLAS --> SPARSE
     CORE --> FACADE
+    VML -.-> FACADE
     BLAS --> FACADE
+    FFT -.-> FACADE
     DENSE --> FACADE
     SPARSE --> FACADE
     FACADE --> BENCH
 ```
 
-Arrows point from a dependency to its consumer. The facade enables the two solver crates independently.
+Arrows point from a dependency to its consumer (dashed arrows indicate
+default-OFF opt-in features on the umbrella crate). The facade enables
+the solver, FFT, and VML crates independently.
 
 ### Workspace invariants
 
 1. **Monotonic acyclicity:** Dependencies flow strictly downward (`L3 -> L2 -> L1 -> L0`).
-2. **Independent L2 siblings:** `linearspan-dense` and `linearspan-sparse` never depend on each other, so applications can select either solver independently.
-3. **Zero external compute engines.** The five publishable crates use no third-party linear algebra backend. [Policy](../../../tools/policy/policy.toml) excludes comparison libraries from their direct and transitive dependencies.
-4. **`unsafe` quarantine.** `linearspan-dense`, `linearspan-sparse`, `linearspan`, and `linearspan-bench` permanently enforce `#![forbid(unsafe_code)]`. Only explicitly allowlisted low-level files in `linearspan-core` (64B aligned storage) and `linearspan-blas` (SIMD microkernels) may contain `unsafe`.
+2. **Independent siblings:** `linearspan-core` and `linearspan-vml` (L0), `linearspan-blas` and `linearspan-fft` (L1), and `linearspan-dense` and `linearspan-sparse` (L2) never depend on their siblings, so applications can select each capability independently.
+3. **Zero external compute engines.** All seven publishable crates use no third-party linear algebra, FFT, or math backend. [Policy](../../../tools/policy/policy.toml) excludes comparison libraries from their direct and transitive dependencies.
+4. **`unsafe` quarantine.** `linearspan-dense`, `linearspan-sparse`, `linearspan`, and `linearspan-bench` permanently enforce `#![forbid(unsafe_code)]`. Only explicitly allowlisted low-level files in `linearspan-core` (64B aligned storage), `linearspan-vml`, `linearspan-blas`, and `linearspan-fft` (SIMD microkernels) may contain `unsafe`.
 
 Only the unpublished benchmark crate can select the optional
 `ndarray-linalg` backend. Its OpenBLAS build tools use `option-ext`

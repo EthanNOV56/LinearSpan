@@ -87,22 +87,26 @@ fn main() -> Result<()> {
 | Task | Start with |
 | --- | --- |
 | Multiply dense matrices | `blas::gemm` for an owned result, `blas::gemm_into` for reusable output and scratch, or `blas::gemmt_lower_into` / `gemmt_upper_into` for triangular output |
+| Amortize matrix validation across repeated BLAS-2/3 loops | `blas::ValidatedMatRef`, `blas::ValidatedMat`, and `blas::GemmRhs` (`0`-ULP parity) |
+| Run gradual-underflow BLAS-1/2 or custom FMA/SIMD closures | `blas::dot_gradual`, `blas::gemv_gradual_into`, `blas::gemv_t_gradual_into`, `blas::with_fma`, and `blas::with_simd` |
 | Solve a general nonsingular square system | `Lu::factor`, then `solve` |
 | Solve a diagonal-plus-low-rank SPD system (`D + α BᵀB` or `D + U M Uᵀ`) | `LowRankWoodbury::factor_low_rank_plus_diag` or `factor_general` |
-| Project onto a weighted orthogonal complement | `WeightedOrthogonalProjector` with `IndicatorSubspace` |
+| Project onto a weighted orthogonal complement | `WeightedOrthogonalProjector` or zero-alloc `WeightedOrthogonalProjectorView` (`project_mat_in_place_with_frame`) with `IndicatorSubspace` |
 | Solve a full-column-rank least-squares system | `ColPivQr::factor_equilibrated`, then `solve_ls` |
 | Solve least squares with dependent columns | [Basic QR or minimum-norm SVD](docs/user-guide/least-squares.md) |
 | Reuse storage across sequential or outer-parallel ops | [`Workspace` multi-operator composition](docs/user-guide/composition.md) and [reusable factor buffers](crates/linearspan-dense/README.md#refit-a-changing-design) |
 | Compute singular values or symmetric eigenvalues | `ThinSvd` or `SymEig` (`ThinSvd::singular_values_only*` / `SymEig::eigenvalues_only*` for values only; `GenSymEig` for `Av = λBv`) |
-| Solve a sparse SPD system | [Lower CSC for `SparseCholesky` (`refactor_into`, `solve_mat_into`) or full CSC for `solve_spd_cg_into`](docs/user-guide/storage.md#sparse-inputs) |
+| Solve a sparse SPD system or compute selected inverse | [Lower CSC for `SparseCholesky` (`refactor_into`, `solve_mat_into`, `SparseSelInv::from_symbolic`) or full CSC for `solve_spd_cg_into`](docs/user-guide/storage.md#sparse-inputs) |
 | Count symbolic fill for an external elimination order | [`strict_lnz_for_order`](crates/linearspan-sparse/README.md#count-fill-for-a-given-ordering) |
 | Solve an SPD system stored by diagonals | `BandedCholesky` |
+| Compute 1D/batched `FFT`, `RFFT`, or `DCT-II/III` (opt-in `fft` feature) | `linearspan::fft::{FftPlan, RfftPlan, DctPlan}` (`linearspan-fft`) |
+| Evaluate `< 1.0 ULP` SIMD `exp`/`expm1`/`ln`/`log1p`/`sqrt`/`pow` (opt-in `vml` feature) | `linearspan::vml::{exp_*, expm1_*, ln_*, log1p_*, sqrt_*, pow_*, pow_scalar_*}` (`linearspan-vml`) |
 
 The examples in individual crates use direct dependencies. With the
 single `linearspan` dependency above, use `linearspan::core`,
-`linearspan::blas`, `linearspan::dense` and `linearspan::sparse`
-where those examples use `linearspan_core`, `linearspan_blas`,
-`linearspan_dense` and `linearspan_sparse`.
+`linearspan::blas`, `linearspan::dense`, `linearspan::sparse`,
+`linearspan::fft` (`fft` feature), and `linearspan::vml` (`vml` feature)
+where those examples use `linearspan_*`.
 
 Dense products and solvers use `f64`. For `f32` data, `blas::dot_f32`
 returns `f64` and `blas::widen_f32_to_f64` converts a slice. Dense storage
@@ -147,18 +151,28 @@ the [2026-12-26 snapshot summary](docs/developer/verification/snapshots/2026-12-
     (`L2 norm n=17`: `1.316×` vs `nalgebra`, `1.021×` vs `ndarray`), and
     fixed-order `0`-ULP reductions sit slightly behind unconstrained dot loops
     (`Dot n=4099` `1.051×` vs `faer`, `Dot n=1e6` `1.046×` vs `numpy`).
-  - *Pure-Rust AVX2 `GEMM` microkernel margin:* `1.007×–1.020×` (1T at
-    `128/256/512`) and `1.004×–1.144×` (4T at `256/512/1024`) vs `faer`, plus
-    `1.004×` (1T) and `1.015×` (4T) at `1024` vs `numpy`. AVX-512 kernels
-    remain future work once the workspace MSRV moves to Rust `1.89+`.
+  - *Pure-Rust AVX2 `GEMM` microkernel margin on the `2e254fca` snapshot:*
+    `1.007×–1.020×` (1T at `128/256/512`) and `1.004×–1.144×` (4T at
+    `256/512/1024`) vs `faer`, plus `1.004×` (1T) and `1.015×` (4T) at `1024`
+    vs `numpy`. In `v0.1.6` (MSRV `1.89`), portable runtime-dispatched
+    `x86_64` AVX-512 (`avx512f+dq+vl+fma`) L1/L2/L3 microkernels,
+    `linearspan-fft`, and `linearspan-vml` landed and were separately measured
+    on a quiet Windows Zen 4 (`AMD Ryzen 7 7800X3D`, `2.6%–14.2%` CPU load)
+    host (see [roadmap.md](docs/developer/roadmap.md) and
+    [CHANGELOG.md](CHANGELOG.md)); a fresh 8-stack Linux snapshot is tracked
+    next.
   - *4T multi-thread variance:* `LU 256 (4T)` vs `numpy` (`1.032×` worst of 3
     runs; `1.0005×` run-1 win) and `Cholesky 512 (4T)` vs `scipy-potrf`
     (`1.160×` single-run 4T jitter; `1.57×` faster on run 1).
-- **Mechanical verification:** `347 / 347` live oracle and benchmark coverage
-  (`0` tracked gaps), NIST StRD `6/6`, NumPy/SciPy `91/91`, Analytic `25/25`,
-  Miri strict-provenance (`x86_64`, AVX2+FMA, and cross-arch `aarch64`),
-  `#![forbid(unsafe_code)]` in L2/L3 crates, zero `build.rs`, and zero
-  mandatory external dependencies.
+- **Mechanical verification (`v0.1.6`, 7 publishable crates):** **`454 / 454`**
+  live oracle and benchmark coverage (`0` tracked gaps), NIST StRD `6/6`,
+  NumPy/SciPy `92/92`, Analytic `25/25`, Wave 4 Python `Fraction` exact-RNE,
+  `scipy.fft <= 2.06e-15`, exhaustive `4.29B`-bit `f32` + 110-digit Decimal
+  VML (`0.5000–0.7302 ULP`, `sqrt == 0.0000`), `0 / 8,698` non-bench
+  `linearspan*` `.text` symbols `> 64 KiB` (`tools/policy/check_text_sizes.py`,
+  max `49.44 KiB`), Miri strict-provenance (`x86_64`, AVX2+FMA, AVX-512, and
+  cross-arch `aarch64`), `#![forbid(unsafe_code)]` in L2/L3 crates, zero
+  `build.rs`, and zero mandatory external dependencies.
 
 Reproduce the oracle suite and timing summaries locally:
 
@@ -177,9 +191,11 @@ not enable `simd`.
 | Feature | What it enables |
 | --- | --- |
 | `dense` | Dense factorizations, eigensolvers, structured projectors, Woodbury and matrix equations |
-| `sparse` | CSR and CSC matrices, iterative and direct solvers, banded Cholesky |
-| `simd` | Runtime dispatch for `x86_64` AVX2/FMA and `aarch64` NEON kernels with pure-safe scalar fallback |
-| `rayon` | Optional Rayon execution for supported operations such as parallel GEMM and factorizations |
+| `sparse` | CSR and CSC matrices, iterative and direct solvers, selected inverse (`SparseSelInv`), banded Cholesky |
+| `fft` | Optional (default OFF) pure-Rust PocketFFT-style 1D/batched `FFT`, `RFFT`, and `DCT-II/III` (`linearspan::fft`) |
+| `vml` | Optional (default OFF) zero-dependency `< 1.0 ULP` SIMD `exp`/`expm1`/`ln`/`log1p`/`sqrt`/`pow` (`linearspan::vml`) |
+| `simd` | Runtime dispatch for `x86_64` AVX-512 & AVX2+FMA and `aarch64` NEON kernels with pure-safe scalar fallback |
+| `rayon` | Optional Rayon execution for supported operations such as parallel GEMM, batched FFT, and factorizations |
 | `serde` | Optional serialization of finite `Mat<f64>` values as `(rows, columns, row_major_data)` |
 
 For repeated products and dense factorizations, pass the token from

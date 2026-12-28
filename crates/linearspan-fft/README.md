@@ -54,9 +54,11 @@ fn main() -> Result<()> {
 ## Features & Architecture
 
 - **Default `simd` feature:** Enables runtime-dispatched `x86_64` AVX-512 / AVX2+FMA and
-  `aarch64` NEON kernels with `0`-ULP bitwise parity against the pure-safe `f64::mul_add`
-  scalar engine. Disable default features (`--no-default-features`) for a 100% pure-safe
-  scalar build with zero `unsafe` blocks compiled.
+  `aarch64` NEON kernels (sequential `tw8_v8` packed Radix-8 + 2/3/4/5 Stockham, set-skewed
+  64B-aligned L1d ping-pong scratch, L2 tile-batched `ColMajor`, and SIMD 1-transpose
+  strip-Bailey) with `0`-ULP bitwise parity against the pure-safe `f64::mul_add` scalar
+  engine. Disable default features (`--no-default-features`) for a 100% pure-safe scalar
+  build with zero `unsafe` blocks compiled.
 - **Optional `rayon` feature (default OFF):** Enables deterministic multi-threaded batched
   column transforms (`0`-ULP `Par::Seq == Par::Threads(n)`).
 - **Phase-2 composability:** Batched split-complex and real transforms accept arbitrary

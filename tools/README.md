@@ -20,10 +20,11 @@ numerical self-tests.
 | File | Purpose | Inputs | Outputs |
 | --- | --- | --- | --- |
 | [`policy/policy.toml`](policy/policy.toml) | Workspace invariant config (4-layer DAG, forbidden deps, `unsafe` allowlist, strict lint ratchet, structural limits, API coverage pointer) | Loaded by `policy/check_policy.py` | — |
-| [`policy/api_coverage.toml`](policy/api_coverage.toml) | Monotonic oracle & benchmark coverage manifest (`347/347` tracked public numerical APIs, `0` gaps) | Loaded by `policy/api_coverage.py` | — |
+| [`policy/api_coverage.toml`](policy/api_coverage.toml) | Monotonic oracle & benchmark coverage manifest (`454/454` tracked public numerical APIs, `0` gaps) | Loaded by `policy/api_coverage.py` | — |
 | [`policy/check_policy.py`](policy/check_policy.py) | Enforces all 7 workspace policy gates (`arch`, `unsafe-audit`, `strict-lint-ratchet`, `structural-hygiene`, `diff-guard`, `hygiene`, `api-coverage`) | `policy/policy.toml`, `policy/api_coverage.toml`, `deny.toml`, workspace files, `git diff` | Pass/fail summary on `stdout` (`0` = pass, `1` = violation) |
 | [`policy/api_coverage.py`](policy/api_coverage.py) | Extracts non-`#[doc(hidden)]` public numerical APIs and checks live oracle and timed benchmark call sites against `policy/api_coverage.toml` | Workspace crates, `linearspan-bench` sources, `policy/api_coverage.toml` | `CoverageReport` consumed by `policy/check_policy.py` |
-| [`policy/check_packages.py`](policy/check_packages.py) | Lists, packages, and verifies dual-license archives for all five publishable crates in an isolated scratch registry | Workspace `Cargo.toml` manifests and license files | Verified `.crate` archives under `target/package/` |
+| [`policy/check_text_sizes.py`](policy/check_text_sizes.py) | Audits `.text` symbol sizes across ELF and PE64 (`.pdata` + MSVC `.pdb`) release binaries to catch oversized monomorphizations and iCache regressions | Compiled release binary (e.g., `target/release/linearspan-bench`), `--warn-kib`, `--max-kib`, `--strict` | Top symbol-size table (`--top`), optional JSON, exit `0`/`1` under `--strict` |
+| [`policy/check_packages.py`](policy/check_packages.py) | Lists, packages, and verifies dual-license archives for all seven publishable crates in an isolated scratch registry | Workspace `Cargo.toml` manifests and license files | Verified `.crate` archives under `target/package/` |
 
 ### Benchmarks, Provenance & Upstream Indexing (`tools/bench/`)
 
@@ -57,14 +58,18 @@ numerical self-tests.
 
 ## Reproducible Commands
 
-### 1. Policy, Static Gates & API Coverage (`347/347`)
+### 1. Policy, Static Gates, API Coverage (`454/454`) & `.text` Symbol Audit
 
 ```bash
 # Full static verification gate (fmt, clippy -D warnings, policy, cargo-deny, rustdoc, cargo check)
 just check
 
-# Run the 7-gate workspace policy checker directly (includes 347/347 oracle & bench coverage ratchet)
+# Run the 7-gate workspace policy checker directly (includes 454/454 oracle & bench coverage ratchet)
 python3 -B tools/policy/check_policy.py
+
+# Audit non-bench linearspan* .text symbol sizes on a release binary (fails if any symbol > 64 KiB)
+python3 -B tools/policy/check_text_sizes.py \
+  --binary target/release/linearspan-bench --top 15 --warn-kib 40 --max-kib 64 --strict
 
 # Check only the current git diff for safety regressions
 just policy-diff
@@ -157,6 +162,6 @@ python3 -B tools/bench/compare_benchmarks.py --strict run1.tsv run2.tsv run3.tsv
 ### 6. Packaging Check
 
 ```bash
-# Build and verify all five publishable .crate archives without uploading
+# Build and verify all seven publishable .crate archives without uploading
 just publish-check
 ```

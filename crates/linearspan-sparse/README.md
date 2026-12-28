@@ -62,12 +62,14 @@ values must still meet the requested relative residual tolerance.
 wider elimination fronts and a Gershgorin-certified simplicial path for sparse
 fronts. When solving a sequence of SPD matrices sharing the same sparsity
 pattern, analyze the pattern once with `SymbolicSparseCholesky::analyze`,
-update numerical values in place with `refactor_into`, and solve multiple
-right-hand sides together with `solve_mat_into` using a shared `Workspace`.
+update numerical values in place with `refactor_into`, solve multiple
+right-hand sides together with `solve_mat_into`, and preallocate a reusable
+Takahashi selected inverse with `SparseSelInv::from_symbolic` (iteration-0
+zero-allocation `selected_inverse_into`) using a shared `Workspace`.
 
 ```rust
 use linearspan_core::{Mat, MatRef, Result, Workspace};
-use linearspan_sparse::{CscMat, SparseCholesky, SymbolicSparseCholesky};
+use linearspan_sparse::{CscMat, SparseCholesky, SparseSelInv, SymbolicSparseCholesky};
 
 fn main() -> Result<()> {
     let a1 = CscMat::from_triplets(2, 2, &[(0, 0, 4.0), (1, 0, -1.0), (1, 1, 3.0)])?;
@@ -86,6 +88,11 @@ fn main() -> Result<()> {
     factor.solve_mat_into(rhs, out.as_mut(), &mut ws)?;
     assert!((out[(0, 0)] - 1.0).abs() < 1e-12 && (out[(1, 0)] - 1.0).abs() < 1e-12);
     assert!((out[(0, 1)] - 2.0).abs() < 1e-12 && (out[(1, 1)] - 1.0).abs() < 1e-12);
+
+    // Preallocate selected inverse from symbolic analysis for iteration-0 zero-alloc updates.
+    let mut sel_inv = SparseSelInv::from_symbolic(&sym)?;
+    factor.selected_inverse_into(&mut sel_inv, &mut ws)?;
+    assert!(sel_inv.get(0, 0).is_some_and(|v| (v - 4.0 / 19.0).abs() < 1e-12));
     Ok(())
 }
 ```

@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/linearspan"
 readme = "README.md"
-description = "Pure-Rust numerical linear algebra workspace with zero-copy dual-layout views, BLAS, dense/sparse solvers, and exact scalar numerics"
+description = "Pure-Rust numerical workspace with dual-layout views, BLAS, dense/sparse solvers, PocketFFT-style FFT/DCT, SIMD VML, and exact scalar numerics"
 keywords.workspace = true
 categories.workspace = true
 

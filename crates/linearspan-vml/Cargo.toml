@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/linearspan-vml"
 readme = "README.md"
-description = "Zero-dependency pure-Rust SIMD vector math library (exp, expm1, ln, log1p, sqrt) with < 1.0 ULP accuracy and 0-ULP cross-ISA parity"
+description = "Zero-dependency pure-Rust SIMD vector math library (exp, expm1, ln, log1p, sqrt, pow) with < 1.0 ULP accuracy and 0-ULP cross-ISA parity"
 keywords.workspace = true
 categories.workspace = true
 

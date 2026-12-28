@@ -28,10 +28,11 @@ fn main() -> Result<()> {
 }
 ```
 
-Matrix kernels use `f64`. For `f32` vectors use `dot_f32` or
-`widen_f32_to_f64`. The default `simd` feature enables runtime dispatch
-for `x86_64` AVX2+FMA and `aarch64` NEON kernels with a pure-safe scalar
-fallback. Disable default features for scalar kernels only.
+Matrix kernels use `f64`. For `f32` vectors use `dot_f32`, `sum_f32_to_f64`,
+`axpy_f32_to_f64`, or `widen_f32_to_f64`. The default `simd` feature enables
+runtime dispatch for `x86_64` AVX-512 (`avx512f+dq+vl+fma`) and AVX2+FMA and
+`aarch64` NEON kernels with a pure-safe scalar fallback. Disable default
+features for scalar kernels only.
 To enable parallel execution across supported BLAS-3 kernels (such as
 GEMM, GEMMT, SYRK, and weighted Gram), add `features = ["rayon"]` to the
 `linearspan-blas` dependency.
@@ -65,6 +66,37 @@ fn main() -> Result<()> {
     assert_eq!(c[(1, 0)], 11.0);
     assert_eq!(c[(1, 1)], 25.0);
     assert!(c[(0, 1)].is_nan());
+    Ok(())
+}
+```
+
+## Pre-validated matrices, gradual underflow, and runtime SIMD dispatch
+
+When an immutable matrix is reused across many `gemv` / `gemv_t` / `gram_xtwx`
+/ `gemm` calls, wrap it once in `ValidatedMatRef` or `ValidatedMat` (or
+`GemmRhs`) to validate finiteness and classify its magnitude range upfront with
+`0`-ULP parity. For workloads that accept IEEE-754 gradual underflow, use
+`dot_gradual`, `gemv_gradual_into`, and `gemv_t_gradual_into`. Use `with_fma`
+or `with_simd` to run custom numeric closures under runtime-detected hardware
+FMA/SIMD features.
+
+```rust
+use linearspan_blas::{ValidatedMatRef, dot_gradual, with_simd};
+use linearspan_core::{MatRef, Result};
+
+fn main() -> Result<()> {
+    let a = MatRef::from_row_major_slice(&[1.0, 2.0, 3.0, 4.0], 2, 2)?;
+    let valid_a = ValidatedMatRef::new(a)?;
+    let mut y = [0.0; 2];
+    valid_a.gemv_into(0.0, &mut y, 1.0, &[1.0, 1.0])?;
+    assert_eq!(y, [3.0, 7.0]);
+
+    valid_a.gemv_gradual_into(0.0, &mut y, 1.0, &[1e-300, 1e-300])?;
+    assert!((y[0] - 3e-300).abs() <= 1e-314);
+    assert_eq!(dot_gradual(&[1e-200, 2.0], &[1e-200, 3.0])?, 6.0);
+
+    let sum = with_simd(|| [1.0_f64, 2.0, 3.0].into_iter().sum::<f64>());
+    assert_eq!(sum, 6.0);
     Ok(())
 }
 ```

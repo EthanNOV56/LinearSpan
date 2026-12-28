@@ -21,7 +21,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.89"
 authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
@@ -33,13 +33,13 @@ categories = ["mathematics", "science", "algorithms"]
 
 [workspace.dependencies]
 # Internal workspace crates
-linearspan-core = { path = "crates/linearspan-core", version = "0.1.5" }
-linearspan-vml = { path = "crates/linearspan-vml", version = "0.1.5", default-features = false }
-linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.5", default-features = false }
-linearspan-fft = { path = "crates/linearspan-fft", version = "0.1.5", default-features = false }
-linearspan-dense = { path = "crates/linearspan-dense", version = "0.1.5", default-features = false }
-linearspan-sparse = { path = "crates/linearspan-sparse", version = "0.1.5", default-features = false }
-linearspan = { path = "crates/linearspan", version = "0.1.5" }
+linearspan-core = { path = "crates/linearspan-core", version = "0.1.6" }
+linearspan-vml = { path = "crates/linearspan-vml", version = "0.1.6", default-features = false }
+linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.6", default-features = false }
+linearspan-fft = { path = "crates/linearspan-fft", version = "0.1.6", default-features = false }
+linearspan-dense = { path = "crates/linearspan-dense", version = "0.1.6", default-features = false }
+linearspan-sparse = { path = "crates/linearspan-sparse", version = "0.1.6", default-features = false }
+linearspan = { path = "crates/linearspan", version = "0.1.6" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

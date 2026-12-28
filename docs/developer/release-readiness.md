@@ -120,7 +120,7 @@ Run the [workspace checks](../../justfile) sequentially with four build jobs.
 Use Python 3 with NumPy and SciPy for independent numerical checks.
 Testing the entire workspace with `--all-features` includes the benchmark
 crate's optional solver adapter and needs system OpenBLAS development
-files. The five publishable crates have no such requirement.
+files. The seven publishable crates have no such requirement.
 
 ```sh
 just ci
@@ -130,6 +130,7 @@ cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 just miri
 just miri-avx2
+just miri-avx512
 just bench --oracles
 just bench --scipy
 just bench --bench
@@ -156,7 +157,9 @@ just publish-check
   extreme finite scales, scalar and SIMD parity across tails and strides,
   bitwise symmetry and deterministic results across thread counts.
 - **Storage reuse.** Require zero allocations per warmed iteration in the
-  four `zero_alloc_*` suites. Test factorization separately from reuse.
+  `zero_alloc_*` suites (`zero_alloc_arena`, `zero_alloc_vml`,
+  `zero_alloc_blas`, `zero_alloc_fft`, `zero_alloc_dense`, and
+  `zero_alloc_sparse`). Test factorization separately from reuse.
   Exercise `ColPivQrBuffer`, `ThinSvdBuffer` and `SymEigBuffer` with
   `Par::Seq` and a warmed `Par::with_batch`. Preallocate a `Workspace`
   for PCG and Takahashi traces.
@@ -170,7 +173,7 @@ just publish-check
   `Display`, and explicit facade re-exports. Remove public items without
   a production caller or a specification.
 - **Rustdoc.** Review crate, module and public item documentation across
-  the five publishable crates. Cover arguments, errors, safety where
+  all seven publishable crates. Cover arguments, errors, safety where
   applicable, complexity, numerical guarantees, determinism and
   allocations. Run the examples as doctests in `just ci` and build
   all-feature documentation with warnings denied.
@@ -178,9 +181,9 @@ just publish-check
   changelog, both licenses, benchmark and NIST/SciPy accuracy tables,
   and repository hygiene. Verify each package's description, keywords,
   categories, repository and documentation links.
-- **Packaging.** Inspect the contents and builds of all five archives
+- **Packaging.** Inspect the contents and builds of all seven archives
   with `just publish-check`. Dry-run publication in dependency order.
   Once all checks pass, publish
-  `linearspan-core`, `linearspan-blas`, `linearspan-dense`,
-  `linearspan-sparse` and `linearspan` in that order. Keep
-  `linearspan-bench` private.
+  `linearspan-core`, `linearspan-vml`, `linearspan-blas`,
+  `linearspan-fft`, `linearspan-dense`, `linearspan-sparse`, and
+  `linearspan` in that order. Keep `linearspan-bench` private.

@@ -154,12 +154,14 @@ For structured `N × N` SPD systems `D + α BᵀB` (`factor_low_rank_plus_diag`)
 or `D + U M Uᵀ` (`factor_general`) with `r ≪ N`, `LowRankWoodbury` factors in
 `O(N r² + r³)` time without allocating an `N × N` dense matrix and computes
 exact `log_det()`. For weighted orthogonal complement projections onto
-`(E + span(X))⊥_W`, `WeightedOrthogonalProjector` combines a compact
-`IndicatorSubspace` (`None`, `Constant`, or `Partition`) with a `W`-orthonormal
-basis for `(I - P_E) X` without materializing `[E, X]`.
+`(E + span(X))⊥_W`, `WeightedOrthogonalProjector` (and zero-allocation
+`WeightedOrthogonalProjectorView`, `build_full_rank[_into]`,
+`project_mat_in_place_with_frame`) combines a compact `IndicatorSubspace`
+(`None`, `Constant`, or `Partition`) with a `W`-orthonormal basis for
+`(I - P_E) X` without materializing `[E, X]`.
 
 ```rust
-use linearspan_core::{MatRef, Result, Workspace};
+use linearspan_core::{Mat, MatRef, Result, Workspace};
 use linearspan_dense::{IndicatorSubspace, LowRankWoodbury, WeightedOrthogonalProjector};
 
 fn main() -> Result<()> {
@@ -190,6 +192,10 @@ fn main() -> Result<()> {
     proj.project_in_place(&mut y, &mut ws)?;
     assert!((y[0] + 1.0).abs() < 1e-14 && (y[1] - 1.0).abs() < 1e-14);
     assert!((y[2] + 2.0).abs() < 1e-14 && (y[3] - 2.0).abs() < 1e-14);
+
+    let mut ym = Mat::from_col_major_slice(&[1.0, 3.0, 10.0, 14.0], 4, 1)?;
+    proj.project_mat_in_place_with_frame(ym.as_mut(), ws.scope())?;
+    assert!((ym[(0, 0)] + 1.0).abs() < 1e-14 && (ym[(3, 0)] - 2.0).abs() < 1e-14);
     Ok(())
 }
 ```
