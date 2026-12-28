@@ -1416,6 +1416,88 @@ AVX2+FMA, `Linux 7.0.0-56-generic`, `RAYON_NUM_THREADS=4`,
     `vm_hwm_4t_burst_delta_kib = 1,968 KiB` (`1.92 MiB`),
     `vm_hwm_total_delta_kib = 4,500 KiB` (`4.39 MiB`).
 
+## 0.1.6 AVX-512 & new suite measurements on 2026-12-28
+
+The [`2e254fc`](snapshots/2026-12-26_2e254fca682f_x86_64/summary.md) pinned
+Linux 8-stack archive above remains the latest full multi-driver (`Eigen` /
+`CHOLMOD` / `ndarray-linalg` / `NumPy` / `SciPy` `runs=3`) snapshot because
+the `0.1.6` verification host below runs Windows without `taskset` or system
+`Eigen`/`CHOLMOD`/`OpenBLAS` libraries. The measurements below record the
+new `v0.1.6` crates, AVX-512 microkernels, and Waves 7–8.1 suites on a
+separate quiet AVX-512 host (`AMD Ryzen 7 7800X3D`, Zen 4, Windows `x86_64`,
+runtime-dispatched `avx512f+dq+vl+fma` without `-C target-cpu=native`, Rust
+`1.100.1`, `RAYON_NUM_THREADS=4`, host CPU load `2.6%–10.7%` `< 15%` via
+Win32 `GetSystemTimes` 3-second averages across Waves 8 / 8.1; code tree
+verified at `9da817d`, followed by `#54` `06e1f8c`, `#55` `58d9449`, and
+release metadata `c3349ab`):
+
+- **Verification, oracles, Miri, `.text` & packaging (`v0.1.6`):**
+  - `tools/policy/check_policy.py` **PASS (`7/7`)**: **`454/454`** live
+    oracle coverage, **`454/454`** benchmark coverage, `0` gaps, `23` audited
+    `unsafe` files, `266` `.rs` files, max prod LOC `1548 <= 1550`, hygiene
+    clean across `446` files.
+  - GitHub Actions CI (`f9ea37f`, Run `52216450692`): **3/3 PASS** (`verify`
+    x86-64, `verify-aarch64`, and `miri`).
+  - Live oracles: `--oracles` ALL PASS (`NIST StRD 6/6`, `faer 0.23.2 13/13`,
+    `API coverage 18/18`, `AMD 0.2.2 4/4`); `--scipy` ALL PASS (`NumPy 2.5.5`
+    / `SciPy 1.18.1` **`92/92`**, `Analytic 25/25`, Wave 4 `15` Fraction RNE,
+    `scipy.fft <= 2.06e-15`, VML 110-digit Python `Decimal`: `exp 0.7302`,
+    `expm1 0.5485`, `ln 0.5000`, `log1p 0.5053`, `sqrt 0.0000`,
+    **`pow_f64 0.5297`**, **`pow_f32 0.5272`** ULP, with bitwise `0`-ULP
+    `pow_scalar` parity); `linearspan-vml --release --test exhaustive_f32`
+    PASS across all `4,294,967,296` `f32` bit patterns plus `pow_f32` edge
+    sweeps.
+  - Strict-provenance Miri (`-Zmiri-strict-provenance`): **`0` UB** across
+    `linearspan-core` (`45/45` + `exact` `23/23`), `linearspan-vml`
+    (`x64`/`avx2`/`avx512` `30/30`, `0` shims), `linearspan-fft`
+    (`x64`/`avx2`/`avx512`, `0` shims), and `linearspan-blas` (`x64`/`avx2`
+    + `avx512` non-`cvtps2pd` suites, `0` new shims).
+  - `.text` symbol-size audit (`tools/policy/check_text_sizes.py --binary target/release/linearspan-bench.exe --max-kib 64 --strict`):
+    **exit `0`**, **`0 / 8,698`** non-bench `linearspan*` symbols `> 64 KiB`
+    (max `49.44 KiB`, down from `99.8 KiB` pre-`#53`).
+  - Packaging (`just publish-check`): **7/7** `0.1.6` `.crate` archives
+    verified (`linearspan-core`, `linearspan-vml`, `linearspan-blas`,
+    `linearspan-fft`, `linearspan-dense`, `linearspan-sparse`, `linearspan`).
+
+### New `v0.1.6` benchmark suites (`598/598` + `348/348` validations PASS)
+
+| Suite / Workload | Baseline | LinearSpan `v0.1.6` | Baseline time | Ratio (`ref / ls`) | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| `FFT 1D pow2 n=65536` (`--bench-fft-tsv`) | scalar Stockham ref | — | — | **`4.22×`** | `2.20×` vs Pre-W7; `22/22` FFT/RFFT/DCT wins (`batch 1024×64` `1.94×`, `4096×32` `1.87×`, `DCT-II 4096` `5.84×`) |
+| `VML pow_f64_into n=100k` (`--bench-vml-tsv`) | `std::f64::powf` | `236.6 µs` | `935.9 µs` | **`3.96×`** | `3.66×–3.96×` across `n=16..100k`; `168/168` VML wins vs `std-libm` |
+| `VML pow_scalar_f64_into n=100k` | `std::f64::powf` | `227.9 µs` | `967.3 µs` | **`4.25×`** | `3.84×–4.25×` across `n=16..100k`; `0`-ULP parity with `pow_f64_into` |
+| `VML pow_f32_into n=100k` | `std::f32::powf` | `110.5 µs` | `459.7 µs` | **`4.16×`** | `2.75×–4.28×` across `n=16..100k` (`ln_f64` `4.00×`, `log1p_f64` `4.12×`, `sqrt_f32` `9.55×`) |
+| `VML pow_scalar_f32_into n=100k` | `std::f32::powf` | `105.5 µs` | `500.4 µs` | **`4.74×`** | `3.21×–4.74×` across `n=16..100k`; `0`-ULP parity with `pow_f32_into` |
+| `ValidatedMatRef::gemv_into ×100 (256×256 Col / Row)` | `blas::gemv_into` | `437.8 / 417.9 µs` | `714.1 / 528.4 µs` | **`1.63× / 1.26×`** | `--bench-validated-tsv` (`8/8` pass, `0`-ULP bitwise parity) |
+| `ValidatedMatRef::gemv_into ×100 (2048×512 Col / Row)` | `blas::gemv_into` | `8.77 / 8.12 ms` | `15.30 / 15.11 ms` | **`1.74× / 1.86×`** | Eliminates redundant $O(mn)$ finiteness scan |
+| `ValidatedMatRef::gemv_into ×100 (50000×20 Col / Row)` | `blas::gemv_into` | `8.15 / 7.61 ms` | `14.37 / 13.92 ms` | **`1.76× / 1.83×`** | `gram_xtwx_into 50000×20` Col `1.14×` / Row `1.06×` |
+| `Regime 10 cold-iCache 5-kernel loop (16 steps)` | `faer 0.23 + std` | `217.05 µs` | `~295 µs` | **`1.36×`** | `--bench-icache-tsv`: `SmallQr` -> `Projector` -> `Cholesky` -> `trsm` -> `vml`, `~37 KiB` data vs `> 160 KiB` `.text` |
+
+### Selected Wave 7 + Wave 8.1 AVX-512 kernel highlights (`AMD Ryzen 7 7800X3D`)
+
+| Workload | Baseline | LinearSpan `v0.1.6` | Ratio / Speedup |
+| --- | --- | ---: | --- |
+| `transpose_tile_col_to_row f64 8×8 / 16×8 / 64×64` (`#47`) | scalar tile ref | `40.5 / 50.4 / 632.7 ns` | **`1.88× / 2.81× / 7.55×`** (`row_to_col_widen 64×64` `510.5 ns` = `8.80×`) |
+| `dd_add_lanes_in_place n=4096` (`--bench-wave4-tsv`) | scalar EFT loop | `2.50 µs` | **`1.43×`** vs ref (`1.47×` vs W8 via L1d-zipped backward ZMM scan) |
+| `GEMM 512×512 4T` / `(4096×32)*(32×32)` | `faer 0.23` / Pre-W7 | — | `3.21×` vs Pre-W7 (W7.0 peak `4.04×` / `0.98×` vs `faer`); tall `2.51×` |
+| `trsm_lower_left N=512` / `trsm_lower_t_right 128..512` | `faer 0.23` | — | **`1.29×`** / **`1.01×–1.11×`** vs `faer` |
+| `EquilibratedCholesky N=128 / 512` | Pre-W7 / `faer 0.23` | — | **`7.82× / 3.17×`** vs Pre-W7 (`1.46×` vs `faer`) |
+| `Cholesky::solve_refined_into N=128 / 512` | Pre-W7 | — | **`3.54× / 2.47×`** via $O(n)$ AM-GM 1-step cert + 2-stream SLP EFT |
+| `UnpivotedQr 100k×32 4T` | `faer 0.23` | `6.94 ms` | **`2.93×`** vs `faer` (`2.16×` vs Pre-W7) |
+| `Discrete Sylvester N=32 / 64` | Pre-W7 / `faer 0.23` | — | **`2.55× / 2.82×`** vs Pre-W7 (`1.01×` vs `faer`) |
+| `3D Poisson n=10 / 16 solve(K=16)` (`--sweeps-tsv`) | `faer 0.23` | `137.05 µs / 1.12 ms` | **`1.77× / 1.54×`** vs `faer` (`1.16×–1.21×` vs W8 after inline panel copy) |
+
+- **Caveats & follow-up:**
+  - These `0.1.6` timings come from single-run quiet-host Windows AVX-512
+    verification rather than a pinned `runs=3` Linux 8-stack campaign; refresh
+    the archived Linux `snapshots/` bundle next time all 8 rival stacks are
+    benchmarked together on Linux.
+  - On `AMD Ryzen 7 7800X3D`, `SymEig nearest_psd/sqrt_psd N=64` stays faster
+    than `faer 0.23` (`285.5 / 293.7 µs`, `1.05× / 1.09×` vs `faer`) but sits
+    below Wave 7.1 (`1.40× / 1.44×`; `SymEig N >= 128` is `0.99×–1.01×`),
+    tracked in [roadmap.md](../roadmap.md#v015-wave-6-formal-verification-and-post-015-focus)
+    for follow-up outside `qr_iter.rs`.
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity
@@ -1444,6 +1526,14 @@ done
 python3 tools/bench/compare_benchmarks.py --strict --runs 3 target/measurements/full-*.tsv
 python3 tools/bench/compare_benchmarks.py --strict --runs 5 target/measurements/small-2-*.tsv
 python3 tools/bench/compare_benchmarks.py --strict --runs 5 target/measurements/small-8-*.tsv
+# Additional v0.1.6 suites & .text symbol-size audit:
+"$bin" --bench-wave4-tsv > target/measurements/wave4.tsv
+"$bin" --bench-pipelines-tsv > target/measurements/pipelines.tsv
+"$bin" --bench-fft-tsv > target/measurements/fft.tsv
+"$bin" --bench-vml-tsv > target/measurements/vml.tsv
+"$bin" --bench-validated-tsv > target/measurements/validated.tsv
+"$bin" --bench-icache-tsv > target/measurements/icache.tsv
+python3 tools/policy/check_text_sizes.py --binary "$bin" --top 30 --warn-kib 40 --max-kib 64 --strict
 ```
 
 The [comparison tool](../../../tools/bench/compare_benchmarks.py) checks each run against
