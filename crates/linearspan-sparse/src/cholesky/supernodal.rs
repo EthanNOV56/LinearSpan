@@ -3,6 +3,7 @@
 //! Cholesky, `PivotProbe` / CRT minor certification, and exact-CSC extraction for relaxed
 //! supernodal [`super::SparseCholesky`].
 
+use linearspan_blas::blas1::with_fma;
 use linearspan_blas::blas3::{
     gemm_into_with_frame, gemmt_lower_into_with_frame, syrk_lower_into_with_frame,
     trsm_lower_t_right_in_place,
@@ -431,13 +432,13 @@ fn apply_small_descendant_update(
 }
 
 /// Apply descendant supernode `d`'s compact `m_d × n_d` off-diagonal Schur-complement update to
-/// ancestor supernode `s`'s split `(l11, l21)` panels.
+/// ancestor supernode `s`'s split `(l11, l21)` panels inside its own hardware-FMA frame.
 #[allow(
     clippy::too_many_arguments,
-    reason = "hot frontal assembly helper borrows disjoint supernode slices and pre-allocated workspace buffers"
+    reason = "outlined FMA boundary for frontal descendant Schur-complement updates"
 )]
-#[inline(always)]
-fn apply_descendant_update(
+#[inline(never)]
+fn apply_descendant_update_fma(
     u_col_base: &[f64],
     m_d: usize,
     n_d: usize,
@@ -455,207 +456,213 @@ fn apply_descendant_update(
     contrib_buf: &mut [f64],
     mut blas_frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    let p = p1 + p2;
-    let min_fmas = if contig_c0.is_some() {
-        BLAS3_CONTIG_MIN_FMAS
-    } else {
-        BLAS3_NONCONTIG_MIN_FMAS
-    };
-    if n_d <= 4 || p.saturating_mul(p1).saturating_mul(n_d) < min_fmas {
-        apply_small_descendant_update(
-            u_col_base,
-            m_d,
-            n_d,
-            k1,
-            p1,
-            p2,
-            l11,
-            n_s,
-            l21,
-            m_s,
-            contig_c0,
-            bot_contig_r0,
-            rel_top,
-            rel_bot,
-        );
-        return Ok(());
-    }
-
-    let u_full = MatRef::from_strided_slice(&u_col_base[k1..], p, n_d, 1, m_d)?;
-    let u1 = u_full.subrows(0, p1)?;
-
-    if let Some(c0) = contig_c0 {
-        {
-            let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
-            let c11_dst = l11_mat.submatrix_mut(c0, c0, p1, p1)?;
-            gemmt_lower_into_with_frame(
-                1.0,
-                c11_dst,
-                -1.0,
-                u1,
-                u1.transpose(),
-                Par::Seq,
-                blas_frame.reborrow(),
-            )?;
-        }
-        if p2 == 0 {
-            return Ok(());
-        }
-        let u2 = u_full.subrows(p1, p2)?;
-        return update_l21_contig_cols(
-            u2,
-            u1,
-            l21,
-            m_s,
-            n_s,
-            c0,
-            p1,
-            rel_bot,
-            bot_contig_r0,
-            contrib_buf,
-            blas_frame,
-        );
-    }
-
-    // Two-run in-place BLAS-3 decomposition when `rel_top` splits into exactly two wide intervals!
-    let c_a = rel_top[0] as usize;
-    let mut split = 1_usize;
-    while split < p1 && (rel_top[split] as usize) == c_a + split {
-        split += 1;
-    }
-    let len_b = p1 - split;
-    if split >= 8 && len_b >= 8 {
-        let c_b = rel_top[split] as usize;
-        if (rel_top[p1 - 1] as usize) - c_b + 1 == len_b {
-            let ua = u1.subrows(0, split)?;
-            let ub = u1.subrows(split, len_b)?;
-            {
-                let mut l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
-                gemmt_lower_into_with_frame(
-                    1.0,
-                    l11_mat
-                        .reborrow_mut()
-                        .submatrix_mut(c_a, c_a, split, split)?,
-                    -1.0,
-                    ua,
-                    ua.transpose(),
-                    Par::Seq,
-                    blas_frame.reborrow(),
-                )?;
-                gemm_into_with_frame(
-                    1.0,
-                    l11_mat
-                        .reborrow_mut()
-                        .submatrix_mut(c_b, c_a, len_b, split)?,
-                    -1.0,
-                    ub,
-                    ua.transpose(),
-                    Par::Seq,
-                    blas_frame.reborrow(),
-                )?;
-                gemmt_lower_into_with_frame(
-                    1.0,
-                    l11_mat.submatrix_mut(c_b, c_b, len_b, len_b)?,
-                    -1.0,
-                    ub,
-                    ub.transpose(),
-                    Par::Seq,
-                    blas_frame.reborrow(),
-                )?;
-            }
-            if p2 > 0 {
-                let u2 = u_full.subrows(p1, p2)?;
-                update_l21_contig_cols(
-                    u2,
-                    ua,
+    with_fma(
+        #[inline(always)]
+        || {
+            let p = p1 + p2;
+            let min_fmas = if contig_c0.is_some() {
+                BLAS3_CONTIG_MIN_FMAS
+            } else {
+                BLAS3_NONCONTIG_MIN_FMAS
+            };
+            if n_d <= 4 || p.saturating_mul(p1).saturating_mul(n_d) < min_fmas {
+                apply_small_descendant_update(
+                    u_col_base,
+                    m_d,
+                    n_d,
+                    k1,
+                    p1,
+                    p2,
+                    l11,
+                    n_s,
                     l21,
                     m_s,
-                    n_s,
-                    c_a,
-                    split,
-                    rel_bot,
+                    contig_c0,
                     bot_contig_r0,
-                    contrib_buf,
-                    blas_frame.reborrow(),
-                )?;
-                update_l21_contig_cols(
+                    rel_top,
+                    rel_bot,
+                );
+                return Ok(());
+            }
+
+            let u_full = MatRef::from_strided_slice(&u_col_base[k1..], p, n_d, 1, m_d)?;
+            let u1 = u_full.subrows(0, p1)?;
+
+            if let Some(c0) = contig_c0 {
+                {
+                    let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+                    let c11_dst = l11_mat.submatrix_mut(c0, c0, p1, p1)?;
+                    gemmt_lower_into_with_frame(
+                        1.0,
+                        c11_dst,
+                        -1.0,
+                        u1,
+                        u1.transpose(),
+                        Par::Seq,
+                        blas_frame.reborrow(),
+                    )?;
+                }
+                if p2 == 0 {
+                    return Ok(());
+                }
+                let u2 = u_full.subrows(p1, p2)?;
+                return update_l21_contig_cols(
                     u2,
-                    ub,
+                    u1,
                     l21,
                     m_s,
                     n_s,
-                    c_b,
-                    len_b,
+                    c0,
+                    p1,
                     rel_bot,
                     bot_contig_r0,
                     contrib_buf,
                     blas_frame,
-                )?;
+                );
             }
-            return Ok(());
-        }
-    }
 
-    let mut c_off = 0_usize;
-    while c_off < p1 {
-        let cb = (p1 - c_off).min(CONTRIB_STRIP_NB);
-        let p_rem = p - c_off;
-        let p2_rem = p_rem - cb;
-        let u_rem = u_full.subrows(c_off, p_rem)?;
-        let u1_strip = u_rem.subrows(0, cb)?;
-        let contrib_slice = &mut contrib_buf[..p_rem * cb];
-
-        if cb < 32 && p2_rem > 0 {
-            let contrib_mat = MatMut::from_col_major_slice_mut(contrib_slice, p_rem, cb)?;
-            gemm_into_with_frame(
-                0.0,
-                contrib_mat,
-                1.0,
-                u_rem,
-                u1_strip.transpose(),
-                Par::Seq,
-                blas_frame.reborrow(),
-            )?;
-        } else {
-            let mut contrib_mat = MatMut::from_col_major_slice_mut(contrib_slice, p_rem, cb)?;
-            let c11_tmp = contrib_mat.reborrow_mut().subrows_mut(0, cb)?;
-            gemmt_lower_into_with_frame(
-                0.0,
-                c11_tmp,
-                1.0,
-                u1_strip,
-                u1_strip.transpose(),
-                Par::Seq,
-                blas_frame.reborrow(),
-            )?;
-            if p2_rem > 0 {
-                let u2_rem = u_rem.subrows(cb, p2_rem)?;
-                let c21_tmp = contrib_mat.subrows_mut(cb, p2_rem)?;
-                gemm_into_with_frame(
-                    0.0,
-                    c21_tmp,
-                    1.0,
-                    u2_rem,
-                    u1_strip.transpose(),
-                    Par::Seq,
-                    blas_frame.reborrow(),
-                )?;
+            // Two-run in-place BLAS-3 decomposition when `rel_top` splits into exactly two wide intervals!
+            let c_a = rel_top[0] as usize;
+            let mut split = 1_usize;
+            while split < p1 && (rel_top[split] as usize) == c_a + split {
+                split += 1;
             }
-        }
+            let len_b = p1 - split;
+            if split >= 8 && len_b >= 8 {
+                let c_b = rel_top[split] as usize;
+                if (rel_top[p1 - 1] as usize) - c_b + 1 == len_b {
+                    let ua = u1.subrows(0, split)?;
+                    let ub = u1.subrows(split, len_b)?;
+                    {
+                        let mut l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+                        gemmt_lower_into_with_frame(
+                            1.0,
+                            l11_mat
+                                .reborrow_mut()
+                                .submatrix_mut(c_a, c_a, split, split)?,
+                            -1.0,
+                            ua,
+                            ua.transpose(),
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                        gemm_into_with_frame(
+                            1.0,
+                            l11_mat
+                                .reborrow_mut()
+                                .submatrix_mut(c_b, c_a, len_b, split)?,
+                            -1.0,
+                            ub,
+                            ua.transpose(),
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                        gemmt_lower_into_with_frame(
+                            1.0,
+                            l11_mat.submatrix_mut(c_b, c_b, len_b, len_b)?,
+                            -1.0,
+                            ub,
+                            ub.transpose(),
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                    }
+                    if p2 > 0 {
+                        let u2 = u_full.subrows(p1, p2)?;
+                        update_l21_contig_cols(
+                            u2,
+                            ua,
+                            l21,
+                            m_s,
+                            n_s,
+                            c_a,
+                            split,
+                            rel_bot,
+                            bot_contig_r0,
+                            contrib_buf,
+                            blas_frame.reborrow(),
+                        )?;
+                        update_l21_contig_cols(
+                            u2,
+                            ub,
+                            l21,
+                            m_s,
+                            n_s,
+                            c_b,
+                            len_b,
+                            rel_bot,
+                            bot_contig_r0,
+                            contrib_buf,
+                            blas_frame,
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
 
-        scatter_subtract_split(
-            l11,
-            n_s,
-            l21,
-            m_s,
-            &rel_top[c_off..p1],
-            rel_bot,
-            cb,
-            contrib_slice,
-        );
-        c_off += cb;
-    }
-    Ok(())
+            let mut c_off = 0_usize;
+            while c_off < p1 {
+                let cb = (p1 - c_off).min(CONTRIB_STRIP_NB);
+                let p_rem = p - c_off;
+                let p2_rem = p_rem - cb;
+                let u_rem = u_full.subrows(c_off, p_rem)?;
+                let u1_strip = u_rem.subrows(0, cb)?;
+                let contrib_slice = &mut contrib_buf[..p_rem * cb];
+
+                if cb < 32 && p2_rem > 0 {
+                    let contrib_mat = MatMut::from_col_major_slice_mut(contrib_slice, p_rem, cb)?;
+                    gemm_into_with_frame(
+                        0.0,
+                        contrib_mat,
+                        1.0,
+                        u_rem,
+                        u1_strip.transpose(),
+                        Par::Seq,
+                        blas_frame.reborrow(),
+                    )?;
+                } else {
+                    let mut contrib_mat =
+                        MatMut::from_col_major_slice_mut(contrib_slice, p_rem, cb)?;
+                    let c11_tmp = contrib_mat.reborrow_mut().subrows_mut(0, cb)?;
+                    gemmt_lower_into_with_frame(
+                        0.0,
+                        c11_tmp,
+                        1.0,
+                        u1_strip,
+                        u1_strip.transpose(),
+                        Par::Seq,
+                        blas_frame.reborrow(),
+                    )?;
+                    if p2_rem > 0 {
+                        let u2_rem = u_rem.subrows(cb, p2_rem)?;
+                        let c21_tmp = contrib_mat.subrows_mut(cb, p2_rem)?;
+                        gemm_into_with_frame(
+                            0.0,
+                            c21_tmp,
+                            1.0,
+                            u2_rem,
+                            u1_strip.transpose(),
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                    }
+                }
+
+                scatter_subtract_split(
+                    l11,
+                    n_s,
+                    l21,
+                    m_s,
+                    &rel_top[c_off..p1],
+                    rel_bot,
+                    cb,
+                    contrib_slice,
+                );
+                c_off += cb;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Zero-allocation right-transposed lower triangular solve $B \leftarrow B L^{-\top}$ using
@@ -696,13 +703,13 @@ fn trsm_right_lower_t_with_frame(
 
 /// Blocked BLAS-3 Cholesky factorization on an L1/L2-resident `n_s × n_s` square diagonal block
 /// `l11` (`SUPER_NB = 48` right-looking panels, copying only active lower-triangle entries into
-/// `diag_tile` when `j1 < n_s` with zero strict-upper `.fill(0.0)`).
+/// `diag_tile` when `j1 < n_s` with zero strict-upper `.fill(0.0)`), owning its hardware-FMA frame.
 #[allow(
     clippy::too_many_arguments,
-    reason = "right-looking panel Cholesky borrows L11 slice, stack tile, and workspace frame"
+    reason = "outlined FMA boundary for right-looking diagonally-dominant supernode panel Cholesky"
 )]
-#[inline(always)]
-fn factor_dom_square(
+#[inline(never)]
+fn factor_dom_square_fma(
     l11: &mut [f64],
     n_s: usize,
     s0_col: usize,
@@ -712,100 +719,478 @@ fn factor_dom_square(
     comp_ln_diag: &mut f64,
     mut blas_frame: WorkspaceFrame<'_>,
 ) -> Result<()> {
-    let mut j0 = 0_usize;
-    while j0 < n_s {
-        let nb = (n_s - j0).min(SUPER_NB);
-        let j1 = j0 + nb;
-        for c in 0..nb {
-            let col = j0 + c;
-            {
-                let (left_p, right_p) = l11.split_at_mut(col * n_s);
-                let dst_cur = &mut right_p[col..j1];
-                let mut prev = j0;
-                while prev + 4 <= col {
-                    let c0 = left_p[prev * n_s + col];
-                    let c1 = left_p[(prev + 1) * n_s + col];
-                    let c2 = left_p[(prev + 2) * n_s + col];
-                    let c3 = left_p[(prev + 3) * n_s + col];
-                    let s0 = &left_p[prev * n_s + col..prev * n_s + j1];
-                    let s1 = &left_p[(prev + 1) * n_s + col..(prev + 1) * n_s + j1];
-                    let s2 = &left_p[(prev + 2) * n_s + col..(prev + 2) * n_s + j1];
-                    let s3 = &left_p[(prev + 3) * n_s + col..(prev + 3) * n_s + j1];
-                    for (r, dst) in dst_cur.iter_mut().enumerate() {
-                        let t0 = (-c0).mul_add(s0[r], *dst);
-                        let t1 = (-c1).mul_add(s1[r], t0);
-                        let t2 = (-c2).mul_add(s2[r], t1);
-                        *dst = (-c3).mul_add(s3[r], t2);
+    with_fma(
+        #[inline(always)]
+        || {
+            let mut j0 = 0_usize;
+            while j0 < n_s {
+                let nb = (n_s - j0).min(SUPER_NB);
+                let j1 = j0 + nb;
+                for c in 0..nb {
+                    let col = j0 + c;
+                    {
+                        let (left_p, right_p) = l11.split_at_mut(col * n_s);
+                        let dst_cur = &mut right_p[col..j1];
+                        let mut prev = j0;
+                        while prev + 4 <= col {
+                            let c0 = left_p[prev * n_s + col];
+                            let c1 = left_p[(prev + 1) * n_s + col];
+                            let c2 = left_p[(prev + 2) * n_s + col];
+                            let c3 = left_p[(prev + 3) * n_s + col];
+                            let s0 = &left_p[prev * n_s + col..prev * n_s + j1];
+                            let s1 = &left_p[(prev + 1) * n_s + col..(prev + 1) * n_s + j1];
+                            let s2 = &left_p[(prev + 2) * n_s + col..(prev + 2) * n_s + j1];
+                            let s3 = &left_p[(prev + 3) * n_s + col..(prev + 3) * n_s + j1];
+                            for (r, dst) in dst_cur.iter_mut().enumerate() {
+                                let t0 = (-c0).mul_add(s0[r], *dst);
+                                let t1 = (-c1).mul_add(s1[r], t0);
+                                let t2 = (-c2).mul_add(s2[r], t1);
+                                *dst = (-c3).mul_add(s3[r], t2);
+                            }
+                            prev += 4;
+                        }
+                        while prev < col {
+                            let l_cp = left_p[prev * n_s + col];
+                            if l_cp != 0.0 {
+                                let src_prev = &left_p[prev * n_s + col..prev * n_s + j1];
+                                for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
+                                    *dst = (-l_cp).mul_add(src, *dst);
+                                }
+                            }
+                            prev += 1;
+                        }
                     }
-                    prev += 4;
+                    let d = l11[col * n_s + col];
+                    if !(d > 0.0 && d.is_finite()) {
+                        return Err(Error::NotPositiveDefinite {
+                            pivot_index: s0_col + col,
+                            pivot_value: d,
+                        });
+                    }
+                    let l_kk = d.sqrt();
+                    l11[col * n_s + col] = l_kk;
+                    let inv = 1.0 / l_kk;
+                    for val in &mut l11[col * n_s + col + 1..col * n_s + j1] {
+                        *val *= inv;
+                    }
+                    neumaier_add(sum_ln_diag, comp_ln_diag, l_kk.ln());
                 }
-                while prev < col {
-                    let l_cp = left_p[prev * n_s + col];
+                if j1 < n_s {
+                    let trail_n = n_s - j1;
+                    for c in 0..nb {
+                        diag_tile[c * nb + c..(c + 1) * nb]
+                            .copy_from_slice(&l11[(j0 + c) * n_s + j0 + c..(j0 + c) * n_s + j1]);
+                    }
+                    let l_diag_nb = MatRef::from_col_major_slice(&diag_tile[..nb * nb], nb, nb)?;
+                    let mut l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+                    trsm_lower_t_right_in_place(
+                        l_diag_nb,
+                        l11_mat.reborrow_mut().submatrix_mut(j1, j0, trail_n, nb)?,
+                        Par::Seq,
+                        empty_ws,
+                    )?;
+                    let (left_11, right_11) = l11_mat.split_at_col_mut(j1)?;
+                    let l_sub = left_11.as_ref().submatrix(j1, j0, trail_n, nb)?;
+                    let l_trail = right_11.subrows_mut(j1, trail_n)?;
+                    if trail_n <= 96 {
+                        gemmt_lower_into_with_frame(
+                            1.0,
+                            l_trail,
+                            -1.0,
+                            l_sub,
+                            l_sub.transpose(),
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                    } else {
+                        syrk_lower_into_with_frame(
+                            1.0,
+                            l_trail,
+                            -1.0,
+                            l_sub,
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                    }
+                }
+                j0 = j1;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Outlined hardware-FMA Cholesky panel factorization for narrow (`n_s <= 8`) diagonally-dominant
+/// supernodes, factoring `l11` and solving `l21` in a single L1-resident pass.
+#[inline(never)]
+fn factor_dom_small_panel_fma(
+    l11: &mut [f64],
+    l21: &mut [f64],
+    s0: usize,
+    n_s: usize,
+    m_s: usize,
+    sum_ln_diag: &mut f64,
+    comp_ln_diag: &mut f64,
+) -> Result<()> {
+    with_fma(
+        #[inline(always)]
+        || {
+            for col in 0..n_s {
+                for prev in 0..col {
+                    let l_cp = l11[prev * n_s + col];
                     if l_cp != 0.0 {
-                        let src_prev = &left_p[prev * n_s + col..prev * n_s + j1];
+                        let (left_part, right_part) = l11.split_at_mut(col * n_s);
+                        let src_prev = &left_part[prev * n_s + col..(prev + 1) * n_s];
+                        let dst_cur = &mut right_part[col..n_s];
                         for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
                             *dst = (-l_cp).mul_add(src, *dst);
                         }
                     }
-                    prev += 1;
                 }
+                let d = l11[col * n_s + col];
+                if !(d > 0.0 && d.is_finite()) {
+                    return Err(Error::NotPositiveDefinite {
+                        pivot_index: s0 + col,
+                        pivot_value: d,
+                    });
+                }
+                let l_kk = d.sqrt();
+                l11[col * n_s + col] = l_kk;
+                let inv = 1.0 / l_kk;
+                for val in &mut l11[col * n_s + col + 1..(col + 1) * n_s] {
+                    *val *= inv;
+                }
+                if m_s > 0 {
+                    let (prev_21, cur_21_rest) = l21.split_at_mut(col * m_s);
+                    let dst_21 = &mut cur_21_rest[..m_s];
+                    let mut p = 0_usize;
+                    while p + 4 <= col {
+                        let c0 = l11[p * n_s + col];
+                        let c1 = l11[(p + 1) * n_s + col];
+                        let c2 = l11[(p + 2) * n_s + col];
+                        let c3 = l11[(p + 3) * n_s + col];
+                        let s0_21 = &prev_21[p * m_s..(p + 1) * m_s];
+                        let s1_21 = &prev_21[(p + 1) * m_s..(p + 2) * m_s];
+                        let s2_21 = &prev_21[(p + 2) * m_s..(p + 3) * m_s];
+                        let s3_21 = &prev_21[(p + 3) * m_s..(p + 4) * m_s];
+                        for (r, dst) in dst_21.iter_mut().enumerate() {
+                            let t0 = (-c0).mul_add(s0_21[r], *dst);
+                            let t1 = (-c1).mul_add(s1_21[r], t0);
+                            let t2 = (-c2).mul_add(s2_21[r], t1);
+                            *dst = (-c3).mul_add(s3_21[r], t2);
+                        }
+                        p += 4;
+                    }
+                    while p < col {
+                        let cp = l11[p * n_s + col];
+                        if cp != 0.0 {
+                            let sp_21 = &prev_21[p * m_s..(p + 1) * m_s];
+                            for (dst, &src) in dst_21.iter_mut().zip(sp_21) {
+                                *dst = (-cp).mul_add(src, *dst);
+                            }
+                        }
+                        p += 1;
+                    }
+                    for val in dst_21 {
+                        *val *= inv;
+                    }
+                }
+                neumaier_add(sum_ln_diag, comp_ln_diag, l_kk.ln());
             }
-            let d = l11[col * n_s + col];
-            if !(d > 0.0 && d.is_finite()) {
-                return Err(Error::NotPositiveDefinite {
-                    pivot_index: s0_col + col,
-                    pivot_value: d,
-                });
+            Ok(())
+        },
+    )
+}
+
+/// Outlined hardware-FMA panel factorization with `PivotProbe` / CRT minor certification for
+/// non-diagonally-dominant supernodes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "outlined FMA boundary for PivotProbe-certified non-dominant supernode panels"
+)]
+#[inline(never)]
+fn factor_nondom_panel_fma(
+    sym: &SymbolicInner,
+    l_values_before: &[f64],
+    fused: &mut bool,
+    scaled: bool,
+    scale_exps: &[i32],
+    probes: &mut [PivotProbe],
+    c_values: &[f64],
+    orig_diag: &[f64],
+    relative_roundoff: f64,
+    s0: usize,
+    s1: usize,
+    n_s: usize,
+    m_s: usize,
+    r_s_slice: &[u32],
+    l11: &mut [f64],
+    l21: &mut [f64],
+    diag_tile: &mut [f64; SUPER_NB * SUPER_NB],
+    empty_ws: &mut Workspace,
+    sum_ln_diag: &mut f64,
+    comp_ln_diag: &mut f64,
+    mut blas_frame: WorkspaceFrame<'_>,
+) -> Result<()> {
+    with_fma(
+        #[inline(always)]
+        || {
+            let mut j0 = 0_usize;
+            while j0 < n_s {
+                let nb = (n_s - j0).min(SUPER_NB);
+                let j1 = j0 + nb;
+                let mut certified_mask = 0_u64;
+
+                for c in 0..nb {
+                    let col = j0 + c;
+                    let k = s0 + col;
+
+                    for prev in j0..col {
+                        let l_cp = l11[prev * n_s + col];
+                        let prev_probe = probes[s0 + prev];
+                        probes[k].add(l_cp, prev_probe);
+                        if l_cp != 0.0 {
+                            let (left_part, right_part) = l11.split_at_mut(col * n_s);
+                            let src_prev = &left_part[prev * n_s + col..prev * n_s + j1];
+                            let dst_cur = &mut right_part[col..j1];
+                            for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
+                                *dst = (-l_cp).mul_add(src, *dst);
+                            }
+                        }
+                    }
+
+                    let d = l11[col * n_s + col];
+                    if !d.is_finite() {
+                        if d.is_sign_negative() {
+                            return Err(Error::NotPositiveDefinite {
+                                pivot_index: k,
+                                pivot_value: d,
+                            });
+                        }
+                        return Err(Error::NumericalInstability {
+                            detail: format!("Cholesky pivot overflowed or became NaN at step {k}"),
+                        });
+                    }
+
+                    let diag_k = orig_diag[k];
+                    let roundoff = relative_roundoff * diag_k;
+                    let mut l_kk = if d > 0.0 { d.sqrt() } else { 0.0 };
+                    let base_probe = probes[k];
+                    let mut state = base_probe;
+                    let check_pivot = if d <= roundoff { 0.0 } else { l_kk };
+                    state.finish(diag_k, check_pivot);
+
+                    let col_certified = if state.suspect() {
+                        verify_suspect_supernode_pivot(
+                            sym,
+                            l_values_before,
+                            l11,
+                            l21,
+                            s0,
+                            s1,
+                            n_s,
+                            m_s,
+                            r_s_slice,
+                            k,
+                            d,
+                            diag_k,
+                            l_kk,
+                            check_pivot,
+                            scaled,
+                            scale_exps,
+                            c_values,
+                            base_probe,
+                            &mut state,
+                        )?
+                    } else {
+                        None
+                    };
+
+                    if let Some(cert_col) = col_certified {
+                        *fused = true;
+                        certified_mask |= 1_u64 << c;
+                        l_kk = cert_col.diagonal();
+                        l11[col * n_s + col] = l_kk;
+                        let get = |i: usize, j: usize| {
+                            let (hi, lo) = (i.max(j), i.min(j));
+                            let target = hi as u32;
+                            (sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1])
+                                .find(|&pos| sym.c_row_idx[pos] == target)
+                                .map_or(0.0, |pos| c_values[pos])
+                        };
+                        for r in (col + 1)..n_s {
+                            l11[col * n_s + r] = cert_col.edge(s0 + r, get)?;
+                        }
+                        for (off, &g_row) in r_s_slice.iter().enumerate() {
+                            l21[col * m_s + off] = cert_col.edge(g_row as usize, get)?;
+                        }
+                    } else {
+                        l11[col * n_s + col] = l_kk;
+                        for r in (col + 1)..j1 {
+                            let quot = l11[col * n_s + r] / l_kk;
+                            if !quot.is_finite() {
+                                return Err(Error::NumericalInstability {
+                                    detail: format!(
+                                        "non-finite off-diagonal Cholesky factor entry at ({}, {k})",
+                                        s0 + r
+                                    ),
+                                });
+                            }
+                            l11[col * n_s + r] = quot;
+                        }
+                    }
+
+                    probes[k] = state;
+                    neumaier_add(sum_ln_diag, comp_ln_diag, l_kk.ln());
+                }
+
+                if j1 < n_s || m_s > 0 {
+                    if certified_mask == 0 {
+                        if j1 < n_s {
+                            for c in 0..nb {
+                                diag_tile[c * nb + c..(c + 1) * nb].copy_from_slice(
+                                    &l11[(j0 + c) * n_s + j0 + c..(j0 + c) * n_s + j1],
+                                );
+                            }
+                            let l_diag_nb =
+                                MatRef::from_col_major_slice(&diag_tile[..nb * nb], nb, nb)?;
+                            let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+                            let l_below_11 = l11_mat.submatrix_mut(j1, j0, n_s - j1, nb)?;
+                            trsm_lower_t_right_in_place(l_diag_nb, l_below_11, Par::Seq, empty_ws)?;
+                        }
+                        if m_s > 0 {
+                            let l11_ref = MatRef::from_col_major_slice(l11, n_s, n_s)?;
+                            let l_diag_nb = l11_ref.submatrix(j0, j0, nb, nb)?;
+                            let l21_mat = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
+                            let l_below_21 = l21_mat.subcols_mut(j0, nb)?;
+                            trsm_lower_t_right_in_place(l_diag_nb, l_below_21, Par::Seq, empty_ws)?;
+                        }
+                    } else {
+                        for c in 0..nb {
+                            let col = j0 + c;
+                            let k = s0 + col;
+                            let l_kk = l11[col * n_s + col];
+                            if (certified_mask & (1_u64 << c)) == 0 {
+                                for prev in j0..col {
+                                    let l_cp = l11[prev * n_s + col];
+                                    if l_cp != 0.0 {
+                                        for r in j1..n_s {
+                                            l11[col * n_s + r] = (-l_cp)
+                                                .mul_add(l11[prev * n_s + r], l11[col * n_s + r]);
+                                        }
+                                        for r in 0..m_s {
+                                            l21[col * m_s + r] = (-l_cp)
+                                                .mul_add(l21[prev * m_s + r], l21[col * m_s + r]);
+                                        }
+                                    }
+                                }
+                                for r in j1..n_s {
+                                    let quot = l11[col * n_s + r] / l_kk;
+                                    if !quot.is_finite() {
+                                        return Err(Error::NumericalInstability {
+                                            detail: format!(
+                                                "non-finite off-diagonal Cholesky factor entry at col {k}"
+                                            ),
+                                        });
+                                    }
+                                    l11[col * n_s + r] = quot;
+                                }
+                                for r in 0..m_s {
+                                    let quot = l21[col * m_s + r] / l_kk;
+                                    if !quot.is_finite() {
+                                        return Err(Error::NumericalInstability {
+                                            detail: format!(
+                                                "non-finite off-diagonal Cholesky factor entry at col {k}"
+                                            ),
+                                        });
+                                    }
+                                    l21[col * m_s + r] = quot;
+                                }
+                            }
+                        }
+                    }
+
+                    for c in 0..nb {
+                        let col = j0 + c;
+                        let k = s0 + col;
+                        let pk = probes[k];
+                        let col_11 = &l11[col * n_s..(col + 1) * n_s];
+                        for (r_off, &val) in col_11[j1..n_s].iter().enumerate() {
+                            if !val.is_finite() {
+                                return Err(Error::NumericalInstability {
+                                    detail: format!(
+                                        "non-finite off-diagonal Cholesky factor entry at ({}, {k})",
+                                        s0 + j1 + r_off
+                                    ),
+                                });
+                            }
+                            probes[s0 + j1 + r_off].add(val, pk);
+                        }
+                        if m_s > 0 {
+                            let col_21 = &l21[col * m_s..(col + 1) * m_s];
+                            for (&g_row, &val) in r_s_slice.iter().zip(col_21) {
+                                if !val.is_finite() {
+                                    return Err(Error::NumericalInstability {
+                                        detail: format!(
+                                            "non-finite off-diagonal Cholesky factor entry at ({g_row}, {k})"
+                                        ),
+                                    });
+                                }
+                                probes[g_row as usize].add(val, pk);
+                            }
+                        }
+                    }
+                }
+
+                if j1 < n_s {
+                    let trail_n = n_s - j1;
+                    let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
+                    let (left_11, right_11) = l11_mat.split_at_col_mut(j1)?;
+                    let l_sub_diag = left_11.as_ref().submatrix(j1, j0, trail_n, nb)?;
+                    let l_trail_diag = right_11.subrows_mut(j1, trail_n)?;
+
+                    if trail_n <= 96 {
+                        gemmt_lower_into_with_frame(
+                            1.0,
+                            l_trail_diag,
+                            -1.0,
+                            l_sub_diag,
+                            l_sub_diag.transpose(),
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                    } else {
+                        syrk_lower_into_with_frame(
+                            1.0,
+                            l_trail_diag,
+                            -1.0,
+                            l_sub_diag,
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                    }
+
+                    if m_s > 0 {
+                        let l21_mat = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
+                        let (left_21, right_21) = l21_mat.split_at_col_mut(j1)?;
+                        let l_off_pan = left_21.as_ref().subcols(j0, nb)?;
+                        gemm_into_with_frame(
+                            1.0,
+                            right_21,
+                            -1.0,
+                            l_off_pan,
+                            l_sub_diag.transpose(),
+                            Par::Seq,
+                            blas_frame.reborrow(),
+                        )?;
+                    }
+                }
+
+                j0 = j1;
             }
-            let l_kk = d.sqrt();
-            l11[col * n_s + col] = l_kk;
-            let inv = 1.0 / l_kk;
-            for val in &mut l11[col * n_s + col + 1..col * n_s + j1] {
-                *val *= inv;
-            }
-            neumaier_add(sum_ln_diag, comp_ln_diag, l_kk.ln());
-        }
-        if j1 < n_s {
-            let trail_n = n_s - j1;
-            for c in 0..nb {
-                diag_tile[c * nb + c..(c + 1) * nb]
-                    .copy_from_slice(&l11[(j0 + c) * n_s + j0 + c..(j0 + c) * n_s + j1]);
-            }
-            let l_diag_nb = MatRef::from_col_major_slice(&diag_tile[..nb * nb], nb, nb)?;
-            let mut l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
-            trsm_lower_t_right_in_place(
-                l_diag_nb,
-                l11_mat.reborrow_mut().submatrix_mut(j1, j0, trail_n, nb)?,
-                Par::Seq,
-                empty_ws,
-            )?;
-            let (left_11, right_11) = l11_mat.split_at_col_mut(j1)?;
-            let l_sub = left_11.as_ref().submatrix(j1, j0, trail_n, nb)?;
-            let l_trail = right_11.subrows_mut(j1, trail_n)?;
-            if trail_n <= 96 {
-                gemmt_lower_into_with_frame(
-                    1.0,
-                    l_trail,
-                    -1.0,
-                    l_sub,
-                    l_sub.transpose(),
-                    Par::Seq,
-                    blas_frame.reborrow(),
-                )?;
-            } else {
-                syrk_lower_into_with_frame(
-                    1.0,
-                    l_trail,
-                    -1.0,
-                    l_sub,
-                    Par::Seq,
-                    blas_frame.reborrow(),
-                )?;
-            }
-        }
-        j0 = j1;
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 /// Execute left-looking supernodal BLAS-3 numeric Cholesky factorization using an L1/L2-hot
@@ -813,9 +1198,8 @@ fn factor_dom_square(
 /// immediate per-supernode extraction into exact `l_values` with strictly zero heap allocations.
 #[allow(
     clippy::too_many_arguments,
-    reason = "numeric supernodal driver borrows disjoint factor and pre-allocated workspace slices directly inside with_fma"
+    reason = "numeric supernodal driver borrows disjoint factor and pre-allocated workspace slices"
 )]
-#[inline(always)]
 pub(crate) fn factor_supernodal(
     sym: &SymbolicInner,
     sn: &SupernodalSymbolic,
@@ -978,7 +1362,7 @@ pub(crate) fn factor_supernodal(
                 let l21_d_base = sn.sn_l21_offset[d];
                 let (u_col_base, l21_s) =
                     borrow_l21_pair_mut(l21_buf, l21_d_base, m_d * n_d, l21_s_base, l21_s_len)?;
-                apply_descendant_update(
+                apply_descendant_update_fma(
                     u_col_base,
                     m_d,
                     n_d,
@@ -1014,70 +1398,17 @@ pub(crate) fn factor_supernodal(
         };
 
         if diag_dominant && n_s <= 8 {
-            for col in 0..n_s {
-                for prev in 0..col {
-                    let l_cp = l11[prev * n_s + col];
-                    if l_cp != 0.0 {
-                        let (left_part, right_part) = l11.split_at_mut(col * n_s);
-                        let src_prev = &left_part[prev * n_s + col..(prev + 1) * n_s];
-                        let dst_cur = &mut right_part[col..n_s];
-                        for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
-                            *dst = (-l_cp).mul_add(src, *dst);
-                        }
-                    }
-                }
-                let d = l11[col * n_s + col];
-                if !(d > 0.0 && d.is_finite()) {
-                    return Err(Error::NotPositiveDefinite {
-                        pivot_index: s0 + col,
-                        pivot_value: d,
-                    });
-                }
-                let l_kk = d.sqrt();
-                l11[col * n_s + col] = l_kk;
-                let inv = 1.0 / l_kk;
-                for val in &mut l11[col * n_s + col + 1..(col + 1) * n_s] {
-                    *val *= inv;
-                }
-                if m_s > 0 {
-                    let (prev_21, cur_21_rest) = l21.split_at_mut(col * m_s);
-                    let dst_21 = &mut cur_21_rest[..m_s];
-                    let mut p = 0_usize;
-                    while p + 4 <= col {
-                        let c0 = l11[p * n_s + col];
-                        let c1 = l11[(p + 1) * n_s + col];
-                        let c2 = l11[(p + 2) * n_s + col];
-                        let c3 = l11[(p + 3) * n_s + col];
-                        let s0_21 = &prev_21[p * m_s..(p + 1) * m_s];
-                        let s1_21 = &prev_21[(p + 1) * m_s..(p + 2) * m_s];
-                        let s2_21 = &prev_21[(p + 2) * m_s..(p + 3) * m_s];
-                        let s3_21 = &prev_21[(p + 3) * m_s..(p + 4) * m_s];
-                        for (r, dst) in dst_21.iter_mut().enumerate() {
-                            let t0 = (-c0).mul_add(s0_21[r], *dst);
-                            let t1 = (-c1).mul_add(s1_21[r], t0);
-                            let t2 = (-c2).mul_add(s2_21[r], t1);
-                            *dst = (-c3).mul_add(s3_21[r], t2);
-                        }
-                        p += 4;
-                    }
-                    while p < col {
-                        let cp = l11[p * n_s + col];
-                        if cp != 0.0 {
-                            let sp_21 = &prev_21[p * m_s..(p + 1) * m_s];
-                            for (dst, &src) in dst_21.iter_mut().zip(sp_21) {
-                                *dst = (-cp).mul_add(src, *dst);
-                            }
-                        }
-                        p += 1;
-                    }
-                    for val in dst_21 {
-                        *val *= inv;
-                    }
-                }
-                neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
-            }
+            factor_dom_small_panel_fma(
+                l11,
+                l21,
+                s0,
+                n_s,
+                m_s,
+                &mut sum_ln_diag,
+                &mut comp_ln_diag,
+            )?;
         } else if diag_dominant {
-            factor_dom_square(
+            factor_dom_square_fma(
                 l11,
                 n_s,
                 s0,
@@ -1093,269 +1424,29 @@ pub(crate) fn factor_supernodal(
                 trsm_right_lower_t_with_frame(l11_ref, l21_mut, blas_frame.reborrow())?;
             }
         } else {
-            let mut j0 = 0_usize;
-            while j0 < n_s {
-                let nb = (n_s - j0).min(SUPER_NB);
-                let j1 = j0 + nb;
-                let mut certified_mask = 0_u64;
-
-                for c in 0..nb {
-                    let col = j0 + c;
-                    let k = s0 + col;
-
-                    for prev in j0..col {
-                        let l_cp = l11[prev * n_s + col];
-                        let prev_probe = probes[s0 + prev];
-                        probes[k].add(l_cp, prev_probe);
-                        if l_cp != 0.0 {
-                            let (left_part, right_part) = l11.split_at_mut(col * n_s);
-                            let src_prev = &left_part[prev * n_s + col..prev * n_s + j1];
-                            let dst_cur = &mut right_part[col..j1];
-                            for (dst, &src) in dst_cur.iter_mut().zip(src_prev) {
-                                *dst = (-l_cp).mul_add(src, *dst);
-                            }
-                        }
-                    }
-
-                    let d = l11[col * n_s + col];
-                    if !d.is_finite() {
-                        if d.is_sign_negative() {
-                            return Err(Error::NotPositiveDefinite {
-                                pivot_index: k,
-                                pivot_value: d,
-                            });
-                        }
-                        return Err(Error::NumericalInstability {
-                            detail: format!("Cholesky pivot overflowed or became NaN at step {k}"),
-                        });
-                    }
-
-                    let diag_k = orig_diag[k];
-                    let roundoff = relative_roundoff * diag_k;
-                    let mut l_kk = if d > 0.0 { d.sqrt() } else { 0.0 };
-                    let base_probe = probes[k];
-                    let mut state = base_probe;
-                    let check_pivot = if d <= roundoff { 0.0 } else { l_kk };
-                    state.finish(diag_k, check_pivot);
-
-                    let col_certified = if state.suspect() {
-                        verify_suspect_supernode_pivot(
-                            sym,
-                            &l_values[..sym.l_col_ptr[s0]],
-                            l11,
-                            l21,
-                            s0,
-                            s1,
-                            n_s,
-                            m_s,
-                            r_s_slice,
-                            k,
-                            d,
-                            diag_k,
-                            l_kk,
-                            check_pivot,
-                            scaled,
-                            scale_exps,
-                            c_values,
-                            base_probe,
-                            &mut state,
-                        )?
-                    } else {
-                        None
-                    };
-
-                    if let Some(cert_col) = col_certified {
-                        *fused = true;
-                        certified_mask |= 1_u64 << c;
-                        l_kk = cert_col.diagonal();
-                        l11[col * n_s + col] = l_kk;
-                        let get = |i: usize, j: usize| {
-                            let (hi, lo) = (i.max(j), i.min(j));
-                            let target = hi as u32;
-                            (sym.c_col_ptr[lo]..sym.c_col_ptr[lo + 1])
-                                .find(|&pos| sym.c_row_idx[pos] == target)
-                                .map_or(0.0, |pos| c_values[pos])
-                        };
-                        for r in (col + 1)..n_s {
-                            l11[col * n_s + r] = cert_col.edge(s0 + r, get)?;
-                        }
-                        for (off, &g_row) in r_s_slice.iter().enumerate() {
-                            l21[col * m_s + off] = cert_col.edge(g_row as usize, get)?;
-                        }
-                    } else {
-                        l11[col * n_s + col] = l_kk;
-                        for r in (col + 1)..j1 {
-                            let quot = l11[col * n_s + r] / l_kk;
-                            if !quot.is_finite() {
-                                return Err(Error::NumericalInstability {
-                                    detail: format!(
-                                        "non-finite off-diagonal Cholesky factor entry at ({}, {k})",
-                                        s0 + r
-                                    ),
-                                });
-                            }
-                            l11[col * n_s + r] = quot;
-                        }
-                    }
-
-                    probes[k] = state;
-                    neumaier_add(&mut sum_ln_diag, &mut comp_ln_diag, l_kk.ln());
-                }
-
-                if j1 < n_s || m_s > 0 {
-                    if certified_mask == 0 {
-                        if j1 < n_s {
-                            for c in 0..nb {
-                                diag_tile[c * nb + c..(c + 1) * nb].copy_from_slice(
-                                    &l11[(j0 + c) * n_s + j0 + c..(j0 + c) * n_s + j1],
-                                );
-                            }
-                            let l_diag_nb =
-                                MatRef::from_col_major_slice(&diag_tile[..nb * nb], nb, nb)?;
-                            let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
-                            let l_below_11 = l11_mat.submatrix_mut(j1, j0, n_s - j1, nb)?;
-                            trsm_lower_t_right_in_place(
-                                l_diag_nb,
-                                l_below_11,
-                                Par::Seq,
-                                &mut empty_ws,
-                            )?;
-                        }
-                        if m_s > 0 {
-                            let l11_ref = MatRef::from_col_major_slice(l11, n_s, n_s)?;
-                            let l_diag_nb = l11_ref.submatrix(j0, j0, nb, nb)?;
-                            let l21_mat = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
-                            let l_below_21 = l21_mat.subcols_mut(j0, nb)?;
-                            trsm_lower_t_right_in_place(
-                                l_diag_nb,
-                                l_below_21,
-                                Par::Seq,
-                                &mut empty_ws,
-                            )?;
-                        }
-                    } else {
-                        for c in 0..nb {
-                            let col = j0 + c;
-                            let k = s0 + col;
-                            let l_kk = l11[col * n_s + col];
-                            if (certified_mask & (1_u64 << c)) == 0 {
-                                for prev in j0..col {
-                                    let l_cp = l11[prev * n_s + col];
-                                    if l_cp != 0.0 {
-                                        for r in j1..n_s {
-                                            l11[col * n_s + r] = (-l_cp)
-                                                .mul_add(l11[prev * n_s + r], l11[col * n_s + r]);
-                                        }
-                                        for r in 0..m_s {
-                                            l21[col * m_s + r] = (-l_cp)
-                                                .mul_add(l21[prev * m_s + r], l21[col * m_s + r]);
-                                        }
-                                    }
-                                }
-                                for r in j1..n_s {
-                                    let quot = l11[col * n_s + r] / l_kk;
-                                    if !quot.is_finite() {
-                                        return Err(Error::NumericalInstability {
-                                            detail: format!(
-                                                "non-finite off-diagonal Cholesky factor entry at col {k}"
-                                            ),
-                                        });
-                                    }
-                                    l11[col * n_s + r] = quot;
-                                }
-                                for r in 0..m_s {
-                                    let quot = l21[col * m_s + r] / l_kk;
-                                    if !quot.is_finite() {
-                                        return Err(Error::NumericalInstability {
-                                            detail: format!(
-                                                "non-finite off-diagonal Cholesky factor entry at col {k}"
-                                            ),
-                                        });
-                                    }
-                                    l21[col * m_s + r] = quot;
-                                }
-                            }
-                        }
-                    }
-
-                    for c in 0..nb {
-                        let col = j0 + c;
-                        let k = s0 + col;
-                        let pk = probes[k];
-                        let col_11 = &l11[col * n_s..(col + 1) * n_s];
-                        for (r_off, &val) in col_11[j1..n_s].iter().enumerate() {
-                            if !val.is_finite() {
-                                return Err(Error::NumericalInstability {
-                                    detail: format!(
-                                        "non-finite off-diagonal Cholesky factor entry at ({}, {k})",
-                                        s0 + j1 + r_off
-                                    ),
-                                });
-                            }
-                            probes[s0 + j1 + r_off].add(val, pk);
-                        }
-                        if m_s > 0 {
-                            let col_21 = &l21[col * m_s..(col + 1) * m_s];
-                            for (&g_row, &val) in r_s_slice.iter().zip(col_21) {
-                                if !val.is_finite() {
-                                    return Err(Error::NumericalInstability {
-                                        detail: format!(
-                                            "non-finite off-diagonal Cholesky factor entry at ({g_row}, {k})"
-                                        ),
-                                    });
-                                }
-                                probes[g_row as usize].add(val, pk);
-                            }
-                        }
-                    }
-                }
-
-                if j1 < n_s {
-                    let trail_n = n_s - j1;
-                    let l11_mat = MatMut::from_col_major_slice_mut(l11, n_s, n_s)?;
-                    let (left_11, right_11) = l11_mat.split_at_col_mut(j1)?;
-                    let l_sub_diag = left_11.as_ref().submatrix(j1, j0, trail_n, nb)?;
-                    let l_trail_diag = right_11.subrows_mut(j1, trail_n)?;
-
-                    if trail_n <= 96 {
-                        gemmt_lower_into_with_frame(
-                            1.0,
-                            l_trail_diag,
-                            -1.0,
-                            l_sub_diag,
-                            l_sub_diag.transpose(),
-                            Par::Seq,
-                            blas_frame.reborrow(),
-                        )?;
-                    } else {
-                        syrk_lower_into_with_frame(
-                            1.0,
-                            l_trail_diag,
-                            -1.0,
-                            l_sub_diag,
-                            Par::Seq,
-                            blas_frame.reborrow(),
-                        )?;
-                    }
-
-                    if m_s > 0 {
-                        let l21_mat = MatMut::from_col_major_slice_mut(l21, m_s, n_s)?;
-                        let (left_21, right_21) = l21_mat.split_at_col_mut(j1)?;
-                        let l_off_pan = left_21.as_ref().subcols(j0, nb)?;
-                        gemm_into_with_frame(
-                            1.0,
-                            right_21,
-                            -1.0,
-                            l_off_pan,
-                            l_sub_diag.transpose(),
-                            Par::Seq,
-                            blas_frame.reborrow(),
-                        )?;
-                    }
-                }
-
-                j0 = j1;
-            }
+            factor_nondom_panel_fma(
+                sym,
+                &l_values[..sym.l_col_ptr[s0]],
+                fused,
+                scaled,
+                scale_exps,
+                probes,
+                c_values,
+                orig_diag,
+                relative_roundoff,
+                s0,
+                s1,
+                n_s,
+                m_s,
+                r_s_slice,
+                l11,
+                l21,
+                &mut diag_tile,
+                &mut empty_ws,
+                &mut sum_ln_diag,
+                &mut comp_ln_diag,
+                blas_frame.reborrow(),
+            )?;
         }
 
         // Immediately extract exact structural nonzeros of `s` while `l11` and `l21` are hot!
@@ -1539,32 +1630,49 @@ mod tests {
             }
         }
 
-        let sel_simp = chol_simp.selected_inverse().unwrap();
-        let sel_sup = chol_sup.selected_inverse().unwrap();
-        assert_eq!(sel_simp.col_ptr(), sel_sup.col_ptr());
-        assert_eq!(sel_simp.row_idx(), sel_sup.row_idx());
-        if n > 0 {
-            let sel_denom = l2_norm(sel_simp.values()).max(1e-300);
-            let sel_diff: Vec<f64> = sel_simp
-                .values()
-                .iter()
-                .zip(sel_sup.values())
-                .map(|(a, b)| a - b)
-                .collect();
-            assert!(
-                l2_norm(&sel_diff) / sel_denom <= 10.0 * tol,
-                "{label} SelInv diff {}",
-                l2_norm(&sel_diff) / sel_denom
-            );
-            let tr_simp = sparse_spd_trace_ainv_b(&chol_simp, mat.as_view()).unwrap();
-            let tr_sup = sparse_spd_trace_ainv_b(&chol_sup, mat.as_view()).unwrap();
-            assert!(
-                (tr_sup - tr_simp).abs() <= 10.0 * tol * tr_simp.abs().max(n as f64),
-                "{label} trace parity simp={tr_simp} vs sup={tr_sup}"
-            );
-            if !chol_simp.fused {
-                assert!(((tr_sup - n as f64) / (n as f64)).abs() <= 10.0 * tol);
+        match (chol_simp.selected_inverse(), chol_sup.selected_inverse()) {
+            (Ok(sel_simp), Ok(sel_sup)) => {
+                assert_eq!(sel_simp.col_ptr(), sel_sup.col_ptr());
+                assert_eq!(sel_simp.row_idx(), sel_sup.row_idx());
+                if n > 0 {
+                    let sel_denom = l2_norm(sel_simp.values()).max(1e-300);
+                    let sel_diff: Vec<f64> = sel_simp
+                        .values()
+                        .iter()
+                        .zip(sel_sup.values())
+                        .map(|(a, b)| a - b)
+                        .collect();
+                    assert!(
+                        l2_norm(&sel_diff) / sel_denom <= 10.0 * tol,
+                        "{label} SelInv diff {}",
+                        l2_norm(&sel_diff) / sel_denom
+                    );
+                    let tr_simp = sparse_spd_trace_ainv_b(&chol_simp, mat.as_view()).unwrap();
+                    let tr_sup = sparse_spd_trace_ainv_b(&chol_sup, mat.as_view()).unwrap();
+                    assert!(
+                        (tr_sup - tr_simp).abs() <= 10.0 * tol * tr_simp.abs().max(n as f64),
+                        "{label} trace parity simp={tr_simp} vs sup={tr_sup}"
+                    );
+                    if !chol_simp.fused {
+                        assert!(((tr_sup - n as f64) / (n as f64)).abs() <= 10.0 * tol);
+                    }
+                }
             }
+            (Err(Error::NumericalInstability { .. }), Err(Error::NumericalInstability { .. }))
+                if chol_simp.fused && chol_sup.fused =>
+            {
+                assert!(matches!(
+                    sparse_spd_trace_ainv_b(&chol_simp, mat.as_view()),
+                    Err(Error::NumericalInstability { .. })
+                ));
+                assert!(matches!(
+                    sparse_spd_trace_ainv_b(&chol_sup, mat.as_view()),
+                    Err(Error::NumericalInstability { .. })
+                ));
+            }
+            (r_simp, r_sup) => panic!(
+                "{label}: mismatched or unexpected SelInv outcomes: simp={r_simp:?}, sup={r_sup:?}"
+            ),
         }
     }
 

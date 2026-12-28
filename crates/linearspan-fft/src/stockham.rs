@@ -909,6 +909,239 @@ pub(crate) fn stockham_stage_1d_scalar(
     stockham_stage_1d_tail_scalar(stage, 0, src_re, src_im, dst_re, dst_im);
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Outlined scalar radix-5 batched Stockham stage takes split-complex buffers, strides, and column range."
+)]
+#[inline(never)]
+fn batched_radix5_scalar(
+    stage: &StageTwiddles,
+    ss: usize,
+    ds: usize,
+    c_start: usize,
+    c_end: usize,
+    src_re: &[f64],
+    src_im: &[f64],
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+) {
+    let l = stage.l;
+    let m = stage.m;
+    let lm = l * m;
+    let lm2 = 2 * lm;
+    let lm3 = 3 * lm;
+    let lm4 = 4 * lm;
+    for q in 0..m {
+        for j in 0..l {
+            let i0 = (l * q + j) * ss;
+            let i1 = (l * q + lm + j) * ss;
+            let i2 = (l * q + lm2 + j) * ss;
+            let i3 = (l * q + lm3 + j) * ss;
+            let i4 = (l * q + lm4 + j) * ss;
+            let o0 = (5 * l * q + j) * ds;
+            let o1 = o0 + l * ds;
+            let o2 = o1 + l * ds;
+            let o3 = o2 + l * ds;
+            let o4 = o3 + l * ds;
+            if l == 1 {
+                for c in c_start..c_end {
+                    let y = butterfly5_scalar(
+                        src_re[i0 + c],
+                        src_im[i0 + c],
+                        src_re[i1 + c],
+                        src_im[i1 + c],
+                        src_re[i2 + c],
+                        src_im[i2 + c],
+                        src_re[i3 + c],
+                        src_im[i3 + c],
+                        src_re[i4 + c],
+                        src_im[i4 + c],
+                    );
+                    dst_re[o0 + c] = y[0].0;
+                    dst_im[o0 + c] = y[0].1;
+                    dst_re[o1 + c] = y[1].0;
+                    dst_im[o1 + c] = y[1].1;
+                    dst_re[o2 + c] = y[2].0;
+                    dst_im[o2 + c] = y[2].1;
+                    dst_re[o3 + c] = y[3].0;
+                    dst_im[o3 + c] = y[3].1;
+                    dst_re[o4 + c] = y[4].0;
+                    dst_im[o4 + c] = y[4].1;
+                }
+            } else {
+                let (c1, s1) = (stage.cos[j], stage.sin[j]);
+                let (c2, s2) = (stage.cos[l + j], stage.sin[l + j]);
+                let (c3, s3) = (stage.cos[2 * l + j], stage.sin[2 * l + j]);
+                let (c4, s4) = (stage.cos[3 * l + j], stage.sin[3 * l + j]);
+                for c in c_start..c_end {
+                    let (z1r, z1i) = cmul_twiddle(src_re[i1 + c], src_im[i1 + c], c1, s1);
+                    let (z2r, z2i) = cmul_twiddle(src_re[i2 + c], src_im[i2 + c], c2, s2);
+                    let (z3r, z3i) = cmul_twiddle(src_re[i3 + c], src_im[i3 + c], c3, s3);
+                    let (z4r, z4i) = cmul_twiddle(src_re[i4 + c], src_im[i4 + c], c4, s4);
+                    let y = butterfly5_scalar(
+                        src_re[i0 + c],
+                        src_im[i0 + c],
+                        z1r,
+                        z1i,
+                        z2r,
+                        z2i,
+                        z3r,
+                        z3i,
+                        z4r,
+                        z4i,
+                    );
+                    dst_re[o0 + c] = y[0].0;
+                    dst_im[o0 + c] = y[0].1;
+                    dst_re[o1 + c] = y[1].0;
+                    dst_im[o1 + c] = y[1].1;
+                    dst_re[o2 + c] = y[2].0;
+                    dst_im[o2 + c] = y[2].1;
+                    dst_re[o3 + c] = y[3].0;
+                    dst_im[o3 + c] = y[3].1;
+                    dst_re[o4 + c] = y[4].0;
+                    dst_im[o4 + c] = y[4].1;
+                }
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Outlined scalar radix-8 batched Stockham stage takes split-complex buffers, strides, and column range."
+)]
+#[inline(never)]
+fn batched_radix8_scalar(
+    stage: &StageTwiddles,
+    ss: usize,
+    ds: usize,
+    c_start: usize,
+    c_end: usize,
+    src_re: &[f64],
+    src_im: &[f64],
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+) {
+    let l = stage.l;
+    let m = stage.m;
+    let lm = l * m;
+    let lm2 = 2 * lm;
+    let lm3 = 3 * lm;
+    let lm4 = 4 * lm;
+    let lm5 = 5 * lm;
+    let lm6 = 6 * lm;
+    let lm7 = 7 * lm;
+    for q in 0..m {
+        for j in 0..l {
+            let i0 = (l * q + j) * ss;
+            let i1 = (l * q + lm + j) * ss;
+            let i2 = (l * q + lm2 + j) * ss;
+            let i3 = (l * q + lm3 + j) * ss;
+            let i4 = (l * q + lm4 + j) * ss;
+            let i5 = (l * q + lm5 + j) * ss;
+            let i6 = (l * q + lm6 + j) * ss;
+            let i7 = (l * q + lm7 + j) * ss;
+            let o0 = (8 * l * q + j) * ds;
+            let o1 = o0 + l * ds;
+            let o2 = o1 + l * ds;
+            let o3 = o2 + l * ds;
+            let o4 = o3 + l * ds;
+            let o5 = o4 + l * ds;
+            let o6 = o5 + l * ds;
+            let o7 = o6 + l * ds;
+            if l == 1 {
+                for c in c_start..c_end {
+                    let y = butterfly8_scalar(
+                        src_re[i0 + c],
+                        src_im[i0 + c],
+                        src_re[i1 + c],
+                        src_im[i1 + c],
+                        src_re[i2 + c],
+                        src_im[i2 + c],
+                        src_re[i3 + c],
+                        src_im[i3 + c],
+                        src_re[i4 + c],
+                        src_im[i4 + c],
+                        src_re[i5 + c],
+                        src_im[i5 + c],
+                        src_re[i6 + c],
+                        src_im[i6 + c],
+                        src_re[i7 + c],
+                        src_im[i7 + c],
+                    );
+                    dst_re[o0 + c] = y[0].0;
+                    dst_im[o0 + c] = y[0].1;
+                    dst_re[o1 + c] = y[1].0;
+                    dst_im[o1 + c] = y[1].1;
+                    dst_re[o2 + c] = y[2].0;
+                    dst_im[o2 + c] = y[2].1;
+                    dst_re[o3 + c] = y[3].0;
+                    dst_im[o3 + c] = y[3].1;
+                    dst_re[o4 + c] = y[4].0;
+                    dst_im[o4 + c] = y[4].1;
+                    dst_re[o5 + c] = y[5].0;
+                    dst_im[o5 + c] = y[5].1;
+                    dst_re[o6 + c] = y[6].0;
+                    dst_im[o6 + c] = y[6].1;
+                    dst_re[o7 + c] = y[7].0;
+                    dst_im[o7 + c] = y[7].1;
+                }
+            } else {
+                let (c1, s1) = (stage.cos[j], stage.sin[j]);
+                let (c2, s2) = (stage.cos[l + j], stage.sin[l + j]);
+                let (c3, s3) = (stage.cos[2 * l + j], stage.sin[2 * l + j]);
+                let (c4, s4) = (stage.cos[3 * l + j], stage.sin[3 * l + j]);
+                let (c5, s5) = (stage.cos[4 * l + j], stage.sin[4 * l + j]);
+                let (c6, s6) = (stage.cos[5 * l + j], stage.sin[5 * l + j]);
+                let (c7, s7) = (stage.cos[6 * l + j], stage.sin[6 * l + j]);
+                for c in c_start..c_end {
+                    let (z1r, z1i) = cmul_twiddle(src_re[i1 + c], src_im[i1 + c], c1, s1);
+                    let (z2r, z2i) = cmul_twiddle(src_re[i2 + c], src_im[i2 + c], c2, s2);
+                    let (z3r, z3i) = cmul_twiddle(src_re[i3 + c], src_im[i3 + c], c3, s3);
+                    let (z4r, z4i) = cmul_twiddle(src_re[i4 + c], src_im[i4 + c], c4, s4);
+                    let (z5r, z5i) = cmul_twiddle(src_re[i5 + c], src_im[i5 + c], c5, s5);
+                    let (z6r, z6i) = cmul_twiddle(src_re[i6 + c], src_im[i6 + c], c6, s6);
+                    let (z7r, z7i) = cmul_twiddle(src_re[i7 + c], src_im[i7 + c], c7, s7);
+                    let y = butterfly8_scalar(
+                        src_re[i0 + c],
+                        src_im[i0 + c],
+                        z1r,
+                        z1i,
+                        z2r,
+                        z2i,
+                        z3r,
+                        z3i,
+                        z4r,
+                        z4i,
+                        z5r,
+                        z5i,
+                        z6r,
+                        z6i,
+                        z7r,
+                        z7i,
+                    );
+                    dst_re[o0 + c] = y[0].0;
+                    dst_im[o0 + c] = y[0].1;
+                    dst_re[o1 + c] = y[1].0;
+                    dst_im[o1 + c] = y[1].1;
+                    dst_re[o2 + c] = y[2].0;
+                    dst_im[o2 + c] = y[2].1;
+                    dst_re[o3 + c] = y[3].0;
+                    dst_im[o3 + c] = y[3].1;
+                    dst_re[o4 + c] = y[4].0;
+                    dst_im[o4 + c] = y[4].1;
+                    dst_re[o5 + c] = y[5].0;
+                    dst_im[o5 + c] = y[5].1;
+                    dst_re[o6 + c] = y[6].0;
+                    dst_im[o6 + c] = y[6].1;
+                    dst_re[o7 + c] = y[7].0;
+                    dst_im[o7 + c] = y[7].1;
+                }
+            }
+        }
+    }
+}
+
 /// Pure-safe scalar strided batched Stockham stage over row-major `(len, width)` buffers
 /// with source row stride `src_stride` and destination row stride `dst_stride`, covering
 /// column slice `c_start..c_end`.
@@ -1089,201 +1322,12 @@ pub(crate) fn stockham_stage_batched_range_scalar(
                 }
             }
         }
-        5 => {
-            let lm2 = 2 * lm;
-            let lm3 = 3 * lm;
-            let lm4 = 4 * lm;
-            for q in 0..m {
-                for j in 0..l {
-                    let i0 = (l * q + j) * ss;
-                    let i1 = (l * q + lm + j) * ss;
-                    let i2 = (l * q + lm2 + j) * ss;
-                    let i3 = (l * q + lm3 + j) * ss;
-                    let i4 = (l * q + lm4 + j) * ss;
-                    let o0 = (5 * l * q + j) * ds;
-                    let o1 = o0 + l * ds;
-                    let o2 = o1 + l * ds;
-                    let o3 = o2 + l * ds;
-                    let o4 = o3 + l * ds;
-                    if l == 1 {
-                        for c in c_start..c_end {
-                            let y = butterfly5_scalar(
-                                src_re[i0 + c],
-                                src_im[i0 + c],
-                                src_re[i1 + c],
-                                src_im[i1 + c],
-                                src_re[i2 + c],
-                                src_im[i2 + c],
-                                src_re[i3 + c],
-                                src_im[i3 + c],
-                                src_re[i4 + c],
-                                src_im[i4 + c],
-                            );
-                            dst_re[o0 + c] = y[0].0;
-                            dst_im[o0 + c] = y[0].1;
-                            dst_re[o1 + c] = y[1].0;
-                            dst_im[o1 + c] = y[1].1;
-                            dst_re[o2 + c] = y[2].0;
-                            dst_im[o2 + c] = y[2].1;
-                            dst_re[o3 + c] = y[3].0;
-                            dst_im[o3 + c] = y[3].1;
-                            dst_re[o4 + c] = y[4].0;
-                            dst_im[o4 + c] = y[4].1;
-                        }
-                    } else {
-                        let (c1, s1) = (stage.cos[j], stage.sin[j]);
-                        let (c2, s2) = (stage.cos[l + j], stage.sin[l + j]);
-                        let (c3, s3) = (stage.cos[2 * l + j], stage.sin[2 * l + j]);
-                        let (c4, s4) = (stage.cos[3 * l + j], stage.sin[3 * l + j]);
-                        for c in c_start..c_end {
-                            let (z1r, z1i) = cmul_twiddle(src_re[i1 + c], src_im[i1 + c], c1, s1);
-                            let (z2r, z2i) = cmul_twiddle(src_re[i2 + c], src_im[i2 + c], c2, s2);
-                            let (z3r, z3i) = cmul_twiddle(src_re[i3 + c], src_im[i3 + c], c3, s3);
-                            let (z4r, z4i) = cmul_twiddle(src_re[i4 + c], src_im[i4 + c], c4, s4);
-                            let y = butterfly5_scalar(
-                                src_re[i0 + c],
-                                src_im[i0 + c],
-                                z1r,
-                                z1i,
-                                z2r,
-                                z2i,
-                                z3r,
-                                z3i,
-                                z4r,
-                                z4i,
-                            );
-                            dst_re[o0 + c] = y[0].0;
-                            dst_im[o0 + c] = y[0].1;
-                            dst_re[o1 + c] = y[1].0;
-                            dst_im[o1 + c] = y[1].1;
-                            dst_re[o2 + c] = y[2].0;
-                            dst_im[o2 + c] = y[2].1;
-                            dst_re[o3 + c] = y[3].0;
-                            dst_im[o3 + c] = y[3].1;
-                            dst_re[o4 + c] = y[4].0;
-                            dst_im[o4 + c] = y[4].1;
-                        }
-                    }
-                }
-            }
-        }
-        8 => {
-            let lm2 = 2 * lm;
-            let lm3 = 3 * lm;
-            let lm4 = 4 * lm;
-            let lm5 = 5 * lm;
-            let lm6 = 6 * lm;
-            let lm7 = 7 * lm;
-            for q in 0..m {
-                for j in 0..l {
-                    let i0 = (l * q + j) * ss;
-                    let i1 = (l * q + lm + j) * ss;
-                    let i2 = (l * q + lm2 + j) * ss;
-                    let i3 = (l * q + lm3 + j) * ss;
-                    let i4 = (l * q + lm4 + j) * ss;
-                    let i5 = (l * q + lm5 + j) * ss;
-                    let i6 = (l * q + lm6 + j) * ss;
-                    let i7 = (l * q + lm7 + j) * ss;
-                    let o0 = (8 * l * q + j) * ds;
-                    let o1 = o0 + l * ds;
-                    let o2 = o1 + l * ds;
-                    let o3 = o2 + l * ds;
-                    let o4 = o3 + l * ds;
-                    let o5 = o4 + l * ds;
-                    let o6 = o5 + l * ds;
-                    let o7 = o6 + l * ds;
-                    if l == 1 {
-                        for c in c_start..c_end {
-                            let y = butterfly8_scalar(
-                                src_re[i0 + c],
-                                src_im[i0 + c],
-                                src_re[i1 + c],
-                                src_im[i1 + c],
-                                src_re[i2 + c],
-                                src_im[i2 + c],
-                                src_re[i3 + c],
-                                src_im[i3 + c],
-                                src_re[i4 + c],
-                                src_im[i4 + c],
-                                src_re[i5 + c],
-                                src_im[i5 + c],
-                                src_re[i6 + c],
-                                src_im[i6 + c],
-                                src_re[i7 + c],
-                                src_im[i7 + c],
-                            );
-                            dst_re[o0 + c] = y[0].0;
-                            dst_im[o0 + c] = y[0].1;
-                            dst_re[o1 + c] = y[1].0;
-                            dst_im[o1 + c] = y[1].1;
-                            dst_re[o2 + c] = y[2].0;
-                            dst_im[o2 + c] = y[2].1;
-                            dst_re[o3 + c] = y[3].0;
-                            dst_im[o3 + c] = y[3].1;
-                            dst_re[o4 + c] = y[4].0;
-                            dst_im[o4 + c] = y[4].1;
-                            dst_re[o5 + c] = y[5].0;
-                            dst_im[o5 + c] = y[5].1;
-                            dst_re[o6 + c] = y[6].0;
-                            dst_im[o6 + c] = y[6].1;
-                            dst_re[o7 + c] = y[7].0;
-                            dst_im[o7 + c] = y[7].1;
-                        }
-                    } else {
-                        let (c1, s1) = (stage.cos[j], stage.sin[j]);
-                        let (c2, s2) = (stage.cos[l + j], stage.sin[l + j]);
-                        let (c3, s3) = (stage.cos[2 * l + j], stage.sin[2 * l + j]);
-                        let (c4, s4) = (stage.cos[3 * l + j], stage.sin[3 * l + j]);
-                        let (c5, s5) = (stage.cos[4 * l + j], stage.sin[4 * l + j]);
-                        let (c6, s6) = (stage.cos[5 * l + j], stage.sin[5 * l + j]);
-                        let (c7, s7) = (stage.cos[6 * l + j], stage.sin[6 * l + j]);
-                        for c in c_start..c_end {
-                            let (z1r, z1i) = cmul_twiddle(src_re[i1 + c], src_im[i1 + c], c1, s1);
-                            let (z2r, z2i) = cmul_twiddle(src_re[i2 + c], src_im[i2 + c], c2, s2);
-                            let (z3r, z3i) = cmul_twiddle(src_re[i3 + c], src_im[i3 + c], c3, s3);
-                            let (z4r, z4i) = cmul_twiddle(src_re[i4 + c], src_im[i4 + c], c4, s4);
-                            let (z5r, z5i) = cmul_twiddle(src_re[i5 + c], src_im[i5 + c], c5, s5);
-                            let (z6r, z6i) = cmul_twiddle(src_re[i6 + c], src_im[i6 + c], c6, s6);
-                            let (z7r, z7i) = cmul_twiddle(src_re[i7 + c], src_im[i7 + c], c7, s7);
-                            let y = butterfly8_scalar(
-                                src_re[i0 + c],
-                                src_im[i0 + c],
-                                z1r,
-                                z1i,
-                                z2r,
-                                z2i,
-                                z3r,
-                                z3i,
-                                z4r,
-                                z4i,
-                                z5r,
-                                z5i,
-                                z6r,
-                                z6i,
-                                z7r,
-                                z7i,
-                            );
-                            dst_re[o0 + c] = y[0].0;
-                            dst_im[o0 + c] = y[0].1;
-                            dst_re[o1 + c] = y[1].0;
-                            dst_im[o1 + c] = y[1].1;
-                            dst_re[o2 + c] = y[2].0;
-                            dst_im[o2 + c] = y[2].1;
-                            dst_re[o3 + c] = y[3].0;
-                            dst_im[o3 + c] = y[3].1;
-                            dst_re[o4 + c] = y[4].0;
-                            dst_im[o4 + c] = y[4].1;
-                            dst_re[o5 + c] = y[5].0;
-                            dst_im[o5 + c] = y[5].1;
-                            dst_re[o6 + c] = y[6].0;
-                            dst_im[o6 + c] = y[6].1;
-                            dst_re[o7 + c] = y[7].0;
-                            dst_im[o7 + c] = y[7].1;
-                        }
-                    }
-                }
-            }
-        }
+        5 => batched_radix5_scalar(
+            stage, ss, ds, c_start, c_end, src_re, src_im, dst_re, dst_im,
+        ),
+        8 => batched_radix8_scalar(
+            stage, ss, ds, c_start, c_end, src_re, src_im, dst_re, dst_im,
+        ),
         _ => {}
     }
 }

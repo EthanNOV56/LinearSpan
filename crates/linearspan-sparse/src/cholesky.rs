@@ -551,28 +551,23 @@ impl SparseCholesky {
             };
 
             let mut probes = std::mem::take(&mut self.probes_buf);
-            let result = with_fma(
-                #[inline(always)]
-                || {
-                    supernodal::factor_supernodal(
-                        &sym_arc,
-                        sn,
-                        &mut self.l_values,
-                        &mut self.fused,
-                        self.scaled,
-                        &self.scale_exps,
-                        &mut probes,
-                        c_values,
-                        orig_diag,
-                        front_buf,
-                        l21_buf,
-                        contrib_buf,
-                        row_map,
-                        rel_rows,
-                        desc_meta,
-                        blas_frame,
-                    )
-                },
+            let result = supernodal::factor_supernodal(
+                &sym_arc,
+                sn,
+                &mut self.l_values,
+                &mut self.fused,
+                self.scaled,
+                &self.scale_exps,
+                &mut probes,
+                c_values,
+                orig_diag,
+                front_buf,
+                l21_buf,
+                contrib_buf,
+                row_map,
+                rel_rows,
+                desc_meta,
+                blas_frame,
             );
             self.probes_buf = probes;
             return match result {

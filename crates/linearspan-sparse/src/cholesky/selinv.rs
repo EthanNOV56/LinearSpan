@@ -33,32 +33,38 @@ use linearspan_core::{Error, Result, Workspace, WorkspaceFrame};
 
 use super::{SparseCholesky, SymbolicSparseCholesky};
 
-#[inline(always)]
-fn selinv_fma(a: f64, b: f64, c: f64) -> Result<f64> {
-    let val = a.mul_add(b, c);
-    if val == 0.0 && c == 0.0 && a != 0.0 && b != 0.0 {
+#[inline]
+fn scale_offdiag(value: f64, shift: i32) -> Result<f64> {
+    let out = scale_by_pow2_exp(value, shift);
+    if !out.is_finite() {
         return Err(Error::NumericalInstability {
-            detail: "sparse Takahashi update underflowed".to_owned(),
+            detail: "sparse selected inverse off-diagonal entry overflowed".to_owned(),
         });
     }
-    Ok(val)
+    Ok(if out == 0.0 { 0.0 } else { out })
 }
 
 #[inline]
-fn trace_term(z: f64, b: f64, shift: i32) -> Result<f64> {
+fn trace_term(z: f64, b: f64, shift: i32, is_diag: bool) -> Result<f64> {
     if z == 0.0 || b == 0.0 {
         return Ok(0.0);
     }
     let product = z * b;
-    if product.is_normal() {
-        return checked_solution(product, shift);
+    let (val, exp) = if product.is_normal() {
+        (product, shift)
+    } else {
+        let ez = pow2_exponent(z);
+        let eb = pow2_exponent(b);
+        (
+            scale_by_pow2_exp(z, -ez) * scale_by_pow2_exp(b, -eb),
+            shift + ez + eb,
+        )
+    };
+    if is_diag {
+        checked_solution(val, exp)
+    } else {
+        scale_offdiag(val, exp)
     }
-    let ez = pow2_exponent(z);
-    let eb = pow2_exponent(b);
-    checked_solution(
-        scale_by_pow2_exp(z, -ez) * scale_by_pow2_exp(b, -eb),
-        shift + ez + eb,
-    )
 }
 
 /// Reusable symmetric sparse selected inverse $A^{-1}$ restricted to the filled Cholesky
@@ -66,9 +72,10 @@ fn trace_term(z: f64, b: f64, shift: i32) -> Result<f64> {
 ///
 /// Stores both upper and lower triangles in canonical CSC layout (`col_ptr`, strictly increasing
 /// `row_idx`, and `values` of length `2 * nnz(L) - n`) with exact bitwise symmetry
-/// `self.get(i, j) == self.get(j, i)`. Repeated updates via
-/// [`SparseCholesky::selected_inverse_into`] overwrite `values` in place with **zero heap
-/// allocations**.
+/// `self.get(i, j) == self.get(j, i)`. Preallocate from symbolic analysis via
+/// [`Self::from_symbolic`] (or from an existing factor via [`SparseCholesky::selected_inverse`]);
+/// repeated updates via [`SparseCholesky::selected_inverse_into`] overwrite `values` in place with
+/// **zero heap allocations**.
 #[derive(Debug, Clone)]
 pub struct SparseSelInv {
     symbolic: SymbolicSparseCholesky,
@@ -90,7 +97,24 @@ impl PartialEq for SparseSelInv {
 }
 
 impl SparseSelInv {
-    fn allocate_for_symbolic(symbolic: &SymbolicSparseCholesky) -> Result<Self> {
+    /// Preallocate a reusable [`SparseSelInv`] buffer matching the filled Cholesky sparsity
+    /// pattern $\operatorname{pattern}(P^\top (L + L^\top) P)$ of `symbolic`, without requiring
+    /// a numeric [`SparseCholesky`] factor beforehand.
+    ///
+    /// All stored values are initialized to `+0.0` in canonical sorted CSC layout with exact
+    /// bitwise symmetry (`n == 0` yields `col_ptr = [0]` and empty `row_idx`/`values`), so
+    /// [`Self::as_view`], [`Self::into_csc`], and [`Self::get`] are valid immediately. Pairing
+    /// `SparseSelInv::from_symbolic(&sym)` with [`SparseCholesky::factor_with_symbolic`] and a
+    /// pre-sized [`Workspace`] enables strictly zero-allocation
+    /// [`SparseCholesky::selected_inverse_into`] starting at iteration 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`Error::AllocationFailed`] if CSC or scatter-map buffer allocation fails, or
+    /// - [`Error::NumericalInstability`] if the symmetric nonzero count `2 * nnz(L) - n`
+    ///   overflows `usize`.
+    pub fn from_symbolic(symbolic: &SymbolicSparseCholesky) -> Result<Self> {
         let sym = &*symbolic.inner;
         let n = sym.n;
         let nnz_l = sym.l_col_ptr[n];
@@ -341,18 +365,20 @@ impl SparseCholesky {
     /// [`Self::selected_inverse_into`].
     pub fn selected_inverse(&self) -> Result<SparseSelInv> {
         self.ensure_valid()?;
-        let mut out = SparseSelInv::allocate_for_symbolic(&self.symbolic)?;
+        let mut out = SparseSelInv::from_symbolic(&self.symbolic)?;
         let mut ws = Workspace::new();
         self.selected_inverse_into(&mut out, &mut ws)?;
         Ok(out)
     }
 
     /// Recompute exact entries of $A^{-1}$ on $\operatorname{pattern}(P^\top (L + L^\top) P)$ into
-    /// a preallocated [`SparseSelInv`] using `ws`, performing **strictly zero heap allocations**
-    /// once `ws` holds at least [`Self::selinv_workspace_bytes`] bytes.
+    /// a preallocated [`SparseSelInv`] (constructed via [`SparseSelInv::from_symbolic`] or
+    /// [`Self::selected_inverse`]) using `ws`, performing **strictly zero heap allocations** once
+    /// `ws` holds at least [`Self::selinv_workspace_bytes`] bytes.
     ///
-    /// `out` is left completely unmodified if pattern validation fails or any entry overflows or
-    /// underflows on binary scale restoration.
+    /// Off-diagonal fill entries whose magnitude decays below the subnormal `f64` threshold flush
+    /// cleanly to `+0.0`. `out` is left completely unmodified if pattern validation fails, any
+    /// diagonal entry underflows or becomes non-positive, or any entry overflows.
     ///
     /// # Errors
     ///
@@ -361,8 +387,8 @@ impl SparseCholesky {
     ///   factor or sparsity pattern,
     /// - [`Error::DimensionMismatch`] if `out.len() != self.len()`,
     /// - [`Error::AllocationFailed`] if `ws` must grow and allocation fails, or
-    /// - [`Error::NumericalInstability`] if a Takahashi recursion or unscaled inverse entry
-    ///   overflows or underflows.
+    /// - [`Error::NumericalInstability`] if a Takahashi recursion or unscaled entry overflows, or
+    ///   any diagonal entry underflows or becomes non-positive.
     pub fn selected_inverse_into(&self, out: &mut SparseSelInv, ws: &mut Workspace) -> Result<()> {
         self.ensure_valid()?;
         let sym = &*self.symbolic.inner;
@@ -397,8 +423,25 @@ impl SparseCholesky {
         // Validate and stage all restored entries before mutating `out.values`.
         let (restored, _) = rest.try_alloc::<f64>(nnz_l)?;
         if !self.scaled {
-            for (dst, &z) in restored.iter_mut().zip(z_values.iter()) {
-                *dst = if z == 0.0 { 0.0 } else { z };
+            for lo in 0..n {
+                let base = sym.l_col_ptr[lo];
+                let d_val = z_values[base];
+                if !d_val.is_finite() || d_val <= 0.0 {
+                    return Err(Error::NumericalInstability {
+                        detail: format!(
+                            "sparse selected inverse diagonal entry ({0}, {0}) is non-positive or non-finite",
+                            sym.perm[lo]
+                        ),
+                    });
+                }
+                restored[base] = d_val;
+                let end = sym.l_col_ptr[lo + 1];
+                for (dst, &z) in restored[base + 1..end]
+                    .iter_mut()
+                    .zip(&z_values[base + 1..end])
+                {
+                    *dst = if z == 0.0 { 0.0 } else { z };
+                }
             }
         } else {
             for lo in 0..n {
@@ -406,15 +449,21 @@ impl SparseCholesky {
                 let e_lo = self.exp_at(u_lo);
                 let base = sym.l_col_ptr[lo];
                 let d_val = checked_solution(z_values[base], 2 * e_lo)?;
-                restored[base] = if d_val == 0.0 { 0.0 } else { d_val };
+                if !d_val.is_finite() || d_val <= 0.0 {
+                    return Err(Error::NumericalInstability {
+                        detail: format!(
+                            "sparse selected inverse diagonal entry ({u_lo}, {u_lo}) is non-positive or non-finite"
+                        ),
+                    });
+                }
+                restored[base] = d_val;
 
                 let r_start = sym.row_starts[lo];
                 let len = sym.l_col_ptr[lo + 1] - base;
                 for (off, &hi) in sym.l_row_idx[r_start + 1..r_start + len].iter().enumerate() {
                     let u_hi = sym.perm[hi as usize];
                     let idx = base + 1 + off;
-                    let v = checked_solution(z_values[idx], e_lo + self.exp_at(u_hi))?;
-                    restored[idx] = if v == 0.0 { 0.0 } else { v };
+                    restored[idx] = scale_offdiag(z_values[idx], e_lo + self.exp_at(u_hi))?;
                 }
             }
         }
@@ -488,11 +537,19 @@ impl SparseCholesky {
         for (k, slot) in staged.iter_mut().enumerate() {
             let z_kk = z_values[sym.l_col_ptr[k]];
             let orig = sym.perm[k];
-            *slot = if self.scaled {
+            let d_val = if self.scaled {
                 checked_solution(z_kk, 2 * self.exp_at(orig))?
             } else {
                 z_kk
             };
+            if !d_val.is_finite() || d_val <= 0.0 {
+                return Err(Error::NumericalInstability {
+                    detail: format!(
+                        "sparse inverse diagonal entry ({orig}, {orig}) is non-positive or non-finite"
+                    ),
+                });
+            }
+            *slot = d_val;
         }
         for (k, &orig) in sym.perm.iter().enumerate() {
             diag_out[orig] = staged[k];
@@ -574,7 +631,7 @@ impl SparseCholesky {
             let z_bb = z_c[0];
             let mut acc_b = y_buf[b];
             for k in 0..W {
-                acc_b[k] = selinv_fma(z_bb, l_b[k], acc_b[k])?;
+                acc_b[k] = z_bb.mul_add(l_b[k], acc_b[k]);
             }
             if m == 1 {
                 y_buf[b] = acc_b;
@@ -587,8 +644,8 @@ impl SparseCholesky {
                     let a = b + 1 + offset;
                     let ya = &mut y_buf[a];
                     for k in 0..W {
-                        acc_b[k] = selinv_fma(z_ab, l_tails[k][a], acc_b[k])?;
-                        ya[k] = selinv_fma(z_ab, l_b[k], ya[k])?;
+                        acc_b[k] = z_ab.mul_add(l_tails[k][a], acc_b[k]);
+                        ya[k] = z_ab.mul_add(l_b[k], ya[k]);
                     }
                 }
             } else {
@@ -612,8 +669,8 @@ impl SparseCholesky {
                         pos += 1;
                         let ya = &mut y_buf[a];
                         for k in 0..W {
-                            acc_b[k] = selinv_fma(z_ab, l_tails[k][a], acc_b[k])?;
-                            ya[k] = selinv_fma(z_ab, l_b[k], ya[k])?;
+                            acc_b[k] = z_ab.mul_add(l_tails[k][a], acc_b[k]);
+                            ya[k] = z_ab.mul_add(l_b[k], ya[k]);
                         }
                     }
                 } else {
@@ -634,8 +691,8 @@ impl SparseCholesky {
                         rem_vals = &rem_vals[step + 1..];
                         let ya = &mut y_buf[a];
                         for k in 0..W {
-                            acc_b[k] = selinv_fma(z_ab, l_tails[k][a], acc_b[k])?;
-                            ya[k] = selinv_fma(z_ab, l_b[k], ya[k])?;
+                            acc_b[k] = z_ab.mul_add(l_tails[k][a], acc_b[k]);
+                            ya[k] = z_ab.mul_add(l_b[k], ya[k]);
                         }
                     }
                 }
@@ -654,10 +711,10 @@ impl SparseCholesky {
 
         for k in (0..W).rev() {
             let inv_diag = 1.0 / l_cols[k][0];
-            if !inv_diag.is_finite() {
+            if !(inv_diag.is_finite() && inv_diag > 0.0) {
                 return Err(Error::NumericalInstability {
                     detail: format!(
-                        "sparse Takahashi reciprocal pivot overflowed at column {}",
+                        "sparse Takahashi reciprocal pivot out of range at column {}",
                         j + k
                     ),
                 });
@@ -670,10 +727,10 @@ impl SparseCholesky {
                 for m in (k + 1)..W {
                     let l_mk = l_cols[k][m - k];
                     let z_rm = z_panel[rel_starts[m] + (W - m) + a];
-                    acc = selinv_fma(l_mk, z_rm, acc)?;
+                    acc = l_mk.mul_add(z_rm, acc);
                 }
                 let z_rk = -acc * inv_diag;
-                if !z_rk.is_finite() || (z_rk == 0.0 && acc != 0.0) {
+                if !z_rk.is_finite() {
                     return Err(Error::NumericalInstability {
                         detail: format!(
                             "sparse Takahashi recursion produced out-of-range entry Z[{}, {}]",
@@ -690,7 +747,7 @@ impl SparseCholesky {
                 let tail_p_start = rel_starts[p] + (W - p);
                 let mut acc = 0.0_f64;
                 for a in 0..d {
-                    acc = selinv_fma(z_panel[tail_p_start + a], l_tails[k][a], acc)?;
+                    acc = z_panel[tail_p_start + a].mul_add(l_tails[k][a], acc);
                 }
                 for m in (k + 1)..W {
                     let l_mk = l_cols[k][m - k];
@@ -699,10 +756,10 @@ impl SparseCholesky {
                     } else {
                         z_panel[rel_starts[p] + (m - p)]
                     };
-                    acc = selinv_fma(l_mk, z_pm, acc)?;
+                    acc = l_mk.mul_add(z_pm, acc);
                 }
                 let z_pk = -acc * inv_diag;
-                if !z_pk.is_finite() || (z_pk == 0.0 && acc != 0.0) {
+                if !z_pk.is_finite() {
                     return Err(Error::NumericalInstability {
                         detail: format!(
                             "sparse Takahashi recursion produced out-of-range entry Z[{}, {}]",
@@ -719,16 +776,16 @@ impl SparseCholesky {
             for m in (k + 1)..W {
                 let l_mk = l_cols[k][m - k];
                 let z_mk = z_panel[rel_starts[k] + (m - k)];
-                diag_acc = selinv_fma(l_mk, z_mk, diag_acc)?;
+                diag_acc = l_mk.mul_add(z_mk, diag_acc);
             }
             for a in 0..d {
-                diag_acc = selinv_fma(z_panel[tail_k_start + a], l_tails[k][a], diag_acc)?;
+                diag_acc = z_panel[tail_k_start + a].mul_add(l_tails[k][a], diag_acc);
             }
             let z_kk = (inv_diag - diag_acc) * inv_diag;
-            if !z_kk.is_finite() {
+            if !z_kk.is_finite() || z_kk <= 0.0 {
                 return Err(Error::NumericalInstability {
                     detail: format!(
-                        "sparse Takahashi recursion produced non-finite diagonal Z[{0}, {0}]",
+                        "sparse Takahashi recursion produced invalid diagonal Z[{0}, {0}]",
                         j + k
                     ),
                 });
@@ -763,6 +820,8 @@ pub fn sparse_spd_trace_ainv_b(factor: &SparseCholesky, b: CscView<'_, f64>) -> 
 /// workspace growth. Binary equilibration shifts of $A^{-1}$ and $B$ are combined per term
 /// without materializing unscaled $A^{-1}$, so extreme-scale products such as
 /// $\operatorname{tr}(A^{-1} A) = n$ remain finite even when $A^{-1}$ alone would overflow `f64`.
+/// Off-diagonal products whose magnitude decays below the subnormal `f64` threshold flush cleanly
+/// to `0.0`, while diagonal trace underflow or any overflow fails closed.
 ///
 /// # Errors
 ///
@@ -771,7 +830,8 @@ pub fn sparse_spd_trace_ainv_b(factor: &SparseCholesky, b: CscView<'_, f64>) -> 
 ///   (`row >= col`) outside $\operatorname{pattern}(P^\top (L + L^\top) P)$,
 /// - [`Error::DimensionMismatch`] if `b` is not `n × n` matching `factor.len()`,
 /// - [`Error::AllocationFailed`] if `ws` must grow and allocation fails, or
-/// - [`Error::NumericalInstability`] if a Takahashi recursion or trace term overflows/underflows.
+/// - [`Error::NumericalInstability`] if a Takahashi recursion or trace term overflows, or a
+///   diagonal trace term underflows.
 pub fn sparse_spd_trace_ainv_b_with_workspace(
     factor: &SparseCholesky,
     b: CscView<'_, f64>,
@@ -877,12 +937,13 @@ pub fn sparse_spd_trace_ainv_b_with_workspace(
                     })?;
                 z_values[sym.l_col_ptr[lo] + 1 + rel]
             };
-            let shift = if u == v {
+            let is_diag = u == v;
+            let shift = if is_diag {
                 2 * ev
             } else {
                 1 + ev + factor.exp_at(u)
             };
-            let term = trace_term(z_val, b_val, shift)?;
+            let term = trace_term(z_val, b_val, shift, is_diag)?;
             neumaier_add(&mut trace_sum, &mut trace_comp, term);
         }
     }
@@ -898,8 +959,10 @@ pub fn sparse_spd_trace_ainv_b_with_workspace(
 
 #[cfg(test)]
 mod tests {
-    use super::{sparse_spd_trace_ainv_b, sparse_spd_trace_ainv_b_with_workspace};
-    use crate::cholesky::SparseCholesky;
+    use super::{SparseSelInv, sparse_spd_trace_ainv_b, sparse_spd_trace_ainv_b_with_workspace};
+    use crate::amd::DEFAULT_AMD_DENSE_FACTOR;
+    use crate::cholesky::symbolic::SupernodalPolicy;
+    use crate::cholesky::{SparseCholesky, SymbolicSparseCholesky};
     use crate::csc::CscMat;
     use linearspan_core::{Error, Workspace};
 
@@ -1262,7 +1325,6 @@ mod tests {
 
     #[test]
     fn selected_inverse_into_rejects_mismatched_symbolic_ordering_without_mutation() {
-        use crate::cholesky::SymbolicSparseCholesky;
         use std::sync::Arc;
 
         // 1. Same input CSC matrix (identical lower_col_ptr and lower_row_idx) analyzed with two
@@ -1413,6 +1475,434 @@ mod tests {
 
     fn scale_by_exp_helper(exp: i32) -> f64 {
         linearspan_core::norm::scale_by_pow2_exp(1.0, exp)
+    }
+
+    #[test]
+    fn selinv_chordal_fill_decay_flushes_offdiag_underflow_cleanly() {
+        // (a) Cycle graph C_40 (N = 40, d_u = 1e10, edges -1.0 including closing chord (39, 0)),
+        //     tested unscaled (d_u = 1e10 and d_u = 1e25) AND scaled by 2^450 (self.scaled == true,
+        //     e_lo + e_hi = -482 < 0).
+        let n_cycle = 40_usize;
+        let build_cycle = |diag: f64, edge: f64| -> CscMat {
+            let mut triplets = Vec::with_capacity(2 * n_cycle + 1);
+            for i in 0..n_cycle {
+                triplets.push((i, i, diag));
+                if i + 1 < n_cycle {
+                    triplets.push((i + 1, i, edge));
+                }
+            }
+            triplets.push((n_cycle - 1, 0, edge));
+            CscMat::from_triplets(n_cycle, n_cycle, &triplets).unwrap()
+        };
+
+        // Unscaled C_40 with d_u = 1e10 (exercises Y = Z L and diag_acc subnormal product decay).
+        let c40 = build_cycle(1e10, -1.0);
+        let chol_c40 = SparseCholesky::factor(&c40).unwrap();
+        assert!(!chol_c40.scaled);
+        let sel_c40 = chol_c40.selected_inverse().unwrap();
+        let diag_c40 = chol_c40.inverse_diag().unwrap();
+        let ref_c40 = dense_inverse_via_chol(&c40);
+        let max_inv_c40 = ref_c40
+            .iter()
+            .fold(0.0_f64, |m, &v| m.max(v.abs()))
+            .max(1e-300);
+
+        for j in 0..n_cycle {
+            assert!(
+                (diag_c40[j] - ref_c40[j * n_cycle + j]).abs()
+                    <= 1e-12 * ref_c40[j * n_cycle + j].abs().max(max_inv_c40)
+            );
+            let (rows, vals) = sel_c40.col_entries(j).unwrap();
+            for (&i, &v) in rows.iter().zip(vals) {
+                if v == 0.0 {
+                    assert_eq!(
+                        v.to_bits(),
+                        0,
+                        "C_40 unscaled must canonicalize -0.0 to +0.0"
+                    );
+                }
+                assert_eq!(v.to_bits(), sel_c40.get(j, i).unwrap().to_bits());
+                let want = ref_c40[i * n_cycle + j];
+                assert!((v - want).abs() <= 1e-12 * want.abs().max(max_inv_c40));
+            }
+        }
+        let tr_c40 = sparse_spd_trace_ainv_b(&chol_c40, c40.as_view()).unwrap();
+        assert!(((tr_c40 - n_cycle as f64) / (n_cycle as f64)).abs() <= 1e-12);
+
+        let mut adj_trip = Vec::with_capacity(n_cycle);
+        for i in 0..(n_cycle - 1) {
+            adj_trip.push((i + 1, i, 1.0));
+        }
+        adj_trip.push((n_cycle - 1, 0, 1.0));
+        let b_adj = CscMat::from_triplets(n_cycle, n_cycle, &adj_trip).unwrap();
+        let tr_adj = sparse_spd_trace_ainv_b(&chol_c40, b_adj.as_view()).unwrap();
+        let tr_adj_ref: f64 = adj_trip
+            .iter()
+            .map(|&(r, c, v)| 2.0 * ref_c40[r * n_cycle + c] * v)
+            .sum();
+        assert!((tr_adj - tr_adj_ref).abs() <= 1e-12 * tr_adj_ref.abs().max(max_inv_c40));
+
+        // Unscaled C_40 with d_u = 1e25 (still !scaled; guarantees -acc * inv_diag flushes
+        // distant chordal fill directly to -0.0 -> canonicalized to +0.0 regardless of ordering).
+        let c40_stiff = build_cycle(1e25, -1.0);
+        let chol_stiff = SparseCholesky::factor(&c40_stiff).unwrap();
+        assert!(!chol_stiff.scaled);
+        let sel_stiff = chol_stiff.selected_inverse().unwrap();
+        let ref_stiff = dense_inverse_via_chol(&c40_stiff);
+        let max_inv_stiff = ref_stiff
+            .iter()
+            .fold(0.0_f64, |m, &v| m.max(v.abs()))
+            .max(1e-300);
+        let mut stiff_flushed_zero = false;
+        for j in 0..n_cycle {
+            let (rows, vals) = sel_stiff.col_entries(j).unwrap();
+            for (&i, &v) in rows.iter().zip(vals) {
+                if v == 0.0 {
+                    assert_eq!(v.to_bits(), 0, "stiff C_40 must canonicalize -0.0 to +0.0");
+                    if i != j {
+                        stiff_flushed_zero = true;
+                    }
+                }
+                assert_eq!(v.to_bits(), sel_stiff.get(j, i).unwrap().to_bits());
+                let want = ref_stiff[i * n_cycle + j];
+                assert!((v - want).abs() <= 1e-12 * want.abs().max(max_inv_stiff));
+            }
+        }
+        assert!(
+            stiff_flushed_zero,
+            "expected at least one unscaled stiff C_40 fill entry to flush to +0.0"
+        );
+        let tr_stiff = sparse_spd_trace_ainv_b(&chol_stiff, c40_stiff.as_view()).unwrap();
+        assert!(((tr_stiff - n_cycle as f64) / (n_cycle as f64)).abs() <= 1e-12);
+
+        // 2^450-scaled C_40 (self.scaled == true, e_lo + e_hi = -482 < 0): exercises
+        // scale_offdiag flushing nonzero Z entries to +0.0 and trace_term(..., is_diag = false).
+        let scale_450 = scale_by_exp_helper(450);
+        let c40_scaled = build_cycle(1e10 * scale_450, -scale_450);
+        let chol_scaled = SparseCholesky::factor(&c40_scaled).unwrap();
+        assert!(chol_scaled.scaled);
+        let sel_scaled = chol_scaled.selected_inverse().unwrap();
+        let diag_scaled = chol_scaled.inverse_diag().unwrap();
+        let max_inv_scaled = linearspan_core::norm::scale_by_pow2_exp(max_inv_c40, -450);
+        let mut scaled_flushed_zero = false;
+        let mut b_fill_trip = Vec::new();
+        for j in 0..n_cycle {
+            let want_d = linearspan_core::norm::scale_by_pow2_exp(ref_c40[j * n_cycle + j], -450);
+            assert!((diag_scaled[j] - want_d).abs() <= 1e-12 * want_d.abs().max(max_inv_scaled));
+            let (rows, vals) = sel_scaled.col_entries(j).unwrap();
+            for (&i, &v) in rows.iter().zip(vals) {
+                if v == 0.0 {
+                    assert_eq!(v.to_bits(), 0, "scaled C_40 must canonicalize -0.0 to +0.0");
+                    if i != j {
+                        scaled_flushed_zero = true;
+                    }
+                }
+                assert_eq!(v.to_bits(), sel_scaled.get(j, i).unwrap().to_bits());
+                let want = linearspan_core::norm::scale_by_pow2_exp(ref_c40[i * n_cycle + j], -450);
+                assert!((v - want).abs() <= 1e-12 * want.abs().max(max_inv_scaled));
+                if i > j {
+                    b_fill_trip.push((i, j, 1.0));
+                }
+            }
+        }
+        assert!(
+            scaled_flushed_zero,
+            "expected at least one 2^450-scaled C_40 fill entry to flush to +0.0"
+        );
+        let tr_scaled_id = sparse_spd_trace_ainv_b(&chol_scaled, c40_scaled.as_view()).unwrap();
+        assert!(((tr_scaled_id - n_cycle as f64) / (n_cycle as f64)).abs() <= 1e-12);
+
+        let b_fill = CscMat::from_triplets(n_cycle, n_cycle, &b_fill_trip).unwrap();
+        let tr_scaled_fill = sparse_spd_trace_ainv_b(&chol_scaled, b_fill.as_view()).unwrap();
+        let tr_scaled_fill_ref: f64 = b_fill_trip
+            .iter()
+            .map(|&(r, c, v)| {
+                2.0 * linearspan_core::norm::scale_by_pow2_exp(ref_c40[r * n_cycle + c], -450) * v
+            })
+            .sum();
+        assert!(
+            (tr_scaled_fill - tr_scaled_fill_ref).abs()
+                <= 1e-12 * tr_scaled_fill_ref.abs().max(max_inv_scaled)
+        );
+        let tr_scaled_adj = sparse_spd_trace_ainv_b(&chol_scaled, b_adj.as_view()).unwrap();
+        let tr_scaled_adj_ref = linearspan_core::norm::scale_by_pow2_exp(tr_adj_ref, -450);
+        assert!(
+            (tr_scaled_adj - tr_scaled_adj_ref).abs()
+                <= 1e-12 * tr_scaled_adj_ref.abs().max(max_inv_scaled)
+        );
+
+        // (b) 2D GMRF grid 20x20 (N = 400, d_u = 1e12, neighbor edges -1.0, both simplicial
+        //     and forced supernodal): exercises W = 2..4 supernode panels (z_rk, z_pk, diag_acc).
+        let side = 20_usize;
+        let n_grid = side * side;
+        let mut grid_trip = Vec::with_capacity(3 * n_grid);
+        for y in 0..side {
+            for x in 0..side {
+                let u = y * side + x;
+                grid_trip.push((u, u, 1e12));
+                if x + 1 < side {
+                    grid_trip.push((u + 1, u, -1.0));
+                }
+                if y + 1 < side {
+                    grid_trip.push((u + side, u, -1.0));
+                }
+            }
+        }
+        let grid = CscMat::from_triplets(n_grid, n_grid, &grid_trip).unwrap();
+        let sym_simp = SymbolicSparseCholesky::analyze_with_policy(
+            grid.as_view(),
+            DEFAULT_AMD_DENSE_FACTOR,
+            SupernodalPolicy::ForceSimplicial,
+        )
+        .unwrap();
+        let sym_sup = SymbolicSparseCholesky::analyze_with_policy(
+            grid.as_view(),
+            DEFAULT_AMD_DENSE_FACTOR,
+            SupernodalPolicy::ForceSupernodal,
+        )
+        .unwrap();
+        assert!(sym_simp.inner.supernodal.is_none());
+        assert!(sym_sup.inner.supernodal.is_some());
+        assert!(
+            sym_simp.inner.panels.windows(2).any(|w| w[1] - w[0] >= 2),
+            "20x20 GMRF must exercise W >= 2 supernode panels in SelInv"
+        );
+
+        let mut ws = Workspace::new();
+        let chol_simp =
+            SparseCholesky::factor_with_symbolic(&sym_simp, grid.as_view(), &mut ws).unwrap();
+        let chol_sup =
+            SparseCholesky::factor_with_symbolic(&sym_sup, grid.as_view(), &mut ws).unwrap();
+        let sel_simp = chol_simp.selected_inverse().unwrap();
+        let sel_sup = chol_sup.selected_inverse().unwrap();
+        let diag_simp = chol_simp.inverse_diag().unwrap();
+        let diag_sup = chol_sup.inverse_diag().unwrap();
+
+        assert_eq!(sel_simp.nnz(), sel_sup.nnz());
+        for (label, sel, diag, chol) in [
+            ("gmrf_20x20_simplicial", &sel_simp, &diag_simp, &chol_simp),
+            ("gmrf_20x20_supernodal", &sel_sup, &diag_sup, &chol_sup),
+        ] {
+            for (j, &d) in diag.iter().enumerate() {
+                assert!(d.is_finite() && d > 0.0, "{label}: diag[{j}]");
+                assert_eq!(
+                    d.to_bits(),
+                    sel.get(j, j).unwrap().to_bits(),
+                    "{label}: inverse_diag must match sel.get({j}, {j}) bitwise"
+                );
+                assert!(
+                    (d * 1e12 - 1.0).abs() <= 1e-12,
+                    "{label}: diag[{j}] = {d} out of expected 1e-12 range"
+                );
+                let (rows, vals) = sel.col_entries(j).unwrap();
+                for (&i, &v) in rows.iter().zip(vals) {
+                    if v == 0.0 {
+                        assert_eq!(v.to_bits(), 0, "{label}: -0.0 at ({i}, {j})");
+                    }
+                    assert_eq!(
+                        v.to_bits(),
+                        sel.get(j, i).unwrap().to_bits(),
+                        "{label}: bitwise symmetry broken at ({i}, {j})"
+                    );
+                }
+            }
+            let tr = sparse_spd_trace_ainv_b(chol, grid.as_view()).unwrap();
+            assert!(
+                ((tr - n_grid as f64) / (n_grid as f64)).abs() <= 1e-12,
+                "{label}: tr(A^-1 A) = {tr}, expected {n_grid}"
+            );
+        }
+        for (idx, (&vs, &vp)) in sel_simp
+            .values()
+            .iter()
+            .zip(sel_sup.values().iter())
+            .enumerate()
+        {
+            assert!(
+                (vs - vp).abs() <= 1e-12 * vs.abs().max(vp.abs()).max(1e-12),
+                "simplicial vs supernodal mismatch at offset {idx}: {vs} vs {vp}"
+            );
+        }
+        let mut rhs = vec![0.0_f64; n_grid];
+        for col in [0_usize, side - 1, n_grid / 2, n_grid - 1] {
+            rhs.fill(0.0);
+            rhs[col] = 1.0;
+            let x = chol_simp.solve(&rhs).unwrap();
+            let (rows, vals) = sel_simp.col_entries(col).unwrap();
+            for (&row, &v) in rows.iter().zip(vals) {
+                assert!(
+                    (v - x[row]).abs() <= 1e-12 * x[row].abs().max(1e-12),
+                    "20x20 GMRF ({row}, {col}): sel={v} vs solve={}",
+                    x[row]
+                );
+            }
+        }
+
+        // (c) Preserved fail-closed guards:
+        // 1. Off-diagonal overflow in trace_term (both shifted-product overflow and raw overflow).
+        let a_ovf1 =
+            CscMat::from_triplets(2, 2, &[(0, 0, 1.0), (1, 0, -0.5), (1, 1, 1.0)]).unwrap();
+        let chol_ovf1 = SparseCholesky::factor(&a_ovf1).unwrap();
+        let b_ovf = CscMat::from_triplets(2, 2, &[(1, 0, f64::MAX)]).unwrap();
+        assert!(matches!(
+            sparse_spd_trace_ainv_b(&chol_ovf1, b_ovf.as_view()),
+            Err(Error::NumericalInstability { .. })
+        ));
+        let a_ovf2 =
+            CscMat::from_triplets(2, 2, &[(0, 0, 0.25), (1, 0, -0.125), (1, 1, 0.25)]).unwrap();
+        let chol_ovf2 = SparseCholesky::factor(&a_ovf2).unwrap();
+        assert!(matches!(
+            sparse_spd_trace_ainv_b(&chol_ovf2, b_ovf.as_view()),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        // 2. Diagonal trace underflow fails closed (parity with banded.rs).
+        let a_diag = CscMat::from_triplets(2, 2, &[(0, 0, 4.0), (1, 1, 4.0)]).unwrap();
+        let chol_diag = SparseCholesky::factor(&a_diag).unwrap();
+        let b_tiny_diag = CscMat::from_triplets(2, 2, &[(0, 0, f64::from_bits(1))]).unwrap();
+        assert!(matches!(
+            sparse_spd_trace_ainv_b(&chol_diag, b_tiny_diag.as_view()),
+            Err(Error::NumericalInstability { .. })
+        ));
+
+        // 3. Diagonal overflow (sub_a = 2^-1040 * I) fails closed without mutating `out`
+        //    in both selected_inverse_into and inverse_diag_into.
+        let sub = scale_by_exp_helper(-1040);
+        let sub_a = CscMat::from_triplets(2, 2, &[(0, 0, sub), (1, 1, sub)]).unwrap();
+        let sym_2 = SymbolicSparseCholesky::analyze(a_diag.as_view()).unwrap();
+        let chol_ok =
+            SparseCholesky::factor_with_symbolic(&sym_2, a_diag.as_view(), &mut ws).unwrap();
+        let chol_sub =
+            SparseCholesky::factor_with_symbolic(&sym_2, sub_a.as_view(), &mut ws).unwrap();
+        let mut sel_sentinel = SparseSelInv::from_symbolic(&sym_2).unwrap();
+        chol_ok
+            .selected_inverse_into(&mut sel_sentinel, &mut ws)
+            .unwrap();
+        let snap_sel: Vec<u64> = sel_sentinel.values().iter().map(|v| v.to_bits()).collect();
+        assert!(matches!(
+            chol_sub.selected_inverse_into(&mut sel_sentinel, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(
+            sel_sentinel
+                .values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            snap_sel
+        );
+        let mut diag_sentinel = [42.0_f64, -7.0_f64];
+        let snap_diag = [diag_sentinel[0].to_bits(), diag_sentinel[1].to_bits()];
+        assert!(matches!(
+            chol_sub.inverse_diag_into(&mut diag_sentinel, &mut ws),
+            Err(Error::NumericalInstability { .. })
+        ));
+        assert_eq!(
+            [diag_sentinel[0].to_bits(), diag_sentinel[1].to_bits()],
+            snap_diag
+        );
+    }
+
+    #[test]
+    fn sparse_selinv_from_symbolic_preallocates_zeroed_valid_csc_and_matches_selected_inverse() {
+        // 1. Empty n == 0 symbolic preallocation.
+        let empty = CscMat::zeros(0, 0).unwrap();
+        let sym0 = SymbolicSparseCholesky::analyze(empty.as_view()).unwrap();
+        let mut sel0 = SparseSelInv::from_symbolic(&sym0).unwrap();
+        assert_eq!(sel0.nrows(), 0);
+        assert_eq!(sel0.ncols(), 0);
+        assert_eq!(sel0.len(), 0);
+        assert!(sel0.is_empty());
+        assert_eq!(sel0.nnz(), 0);
+        assert_eq!(sel0.col_ptr(), &[0]);
+        assert!(sel0.row_idx().is_empty());
+        assert!(sel0.values().is_empty());
+        assert!(sel0.col_entries(0).is_none());
+        assert!(sel0.get(0, 0).is_none());
+        let view0 = sel0.as_view().unwrap();
+        assert_eq!(view0.nrows(), 0);
+        assert_eq!(view0.nnz(), 0);
+        let csc0 = sel0.clone().into_csc().unwrap();
+        assert_eq!(csc0.nrows(), 0);
+        assert_eq!(csc0.nnz(), 0);
+
+        let mut ws = Workspace::new();
+        let chol0 = SparseCholesky::factor_with_symbolic(&sym0, empty.as_view(), &mut ws).unwrap();
+        chol0.selected_inverse_into(&mut sel0, &mut ws).unwrap();
+        assert_eq!(sel0, chol0.selected_inverse().unwrap());
+
+        // 2. Non-empty n > 0: preallocate from a structural-only (zero-valued) pattern before
+        //    any numeric factor exists.
+        let (gx, gy) = (5_usize, 5_usize);
+        let n = gx * gy;
+        let mut pattern_trip = Vec::new();
+        let mut spd_trip = Vec::new();
+        for y in 0..gy {
+            for x in 0..gx {
+                let u = y * gx + x;
+                pattern_trip.push((u, u, 0.0));
+                spd_trip.push((u, u, 4.25 + 0.05 * ((u % 4) as f64)));
+                if x + 1 < gx {
+                    pattern_trip.push((u + 1, u, 0.0));
+                    spd_trip.push((u + 1, u, -1.0));
+                }
+                if y + 1 < gy {
+                    pattern_trip.push((u + gx, u, 0.0));
+                    spd_trip.push((u + gx, u, -0.9));
+                }
+            }
+        }
+        let pattern = CscMat::from_triplets(n, n, &pattern_trip).unwrap();
+        let sym = SymbolicSparseCholesky::analyze(pattern.as_view()).unwrap();
+        let mut sel = SparseSelInv::from_symbolic(&sym).unwrap();
+        assert_eq!(sel.nrows(), n);
+        assert_eq!(sel.ncols(), n);
+        assert_eq!(sel.len(), n);
+        assert!(!sel.is_empty());
+        assert_eq!(sel.nnz(), 2 * sym.nnz_l() - n);
+        assert!(sel.values().iter().all(|v| v.to_bits() == 0));
+
+        // Valid CSC view & owned CSC immediately before any factorization.
+        let pre_view = sel.as_view().unwrap();
+        assert_eq!(pre_view.nrows(), n);
+        assert_eq!(pre_view.ncols(), n);
+        assert_eq!(pre_view.nnz(), sel.nnz());
+        let pre_csc = sel.clone().into_csc().unwrap();
+        assert_eq!(pre_csc.nnz(), sel.nnz());
+        for col in 0..n {
+            let (rows, vals) = sel.col_entries(col).unwrap();
+            for (&row, &val) in rows.iter().zip(vals) {
+                assert_eq!(val.to_bits(), 0);
+                assert_eq!(sel.get(col, row).unwrap().to_bits(), 0);
+            }
+        }
+
+        // Mismatched symbolic fails closed without mutating `sel` or growing `cold_ws`.
+        let diag_trip: Vec<(usize, usize, f64)> = (0..n).map(|i| (i, i, 2.0)).collect();
+        let diag_mat = CscMat::from_triplets(n, n, &diag_trip).unwrap();
+        let chol_other = SparseCholesky::factor(&diag_mat).unwrap();
+        let mut cold_ws = Workspace::new();
+        assert!(matches!(
+            chol_other.selected_inverse_into(&mut sel, &mut cold_ws),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert_eq!(cold_ws.capacity_bytes(), 0);
+        assert!(sel.values().iter().all(|v| v.to_bits() == 0));
+
+        // Populate into preallocated `sel` and verify 0-ULP bitwise equality vs `selected_inverse()`.
+        let spd = CscMat::from_triplets(n, n, &spd_trip).unwrap();
+        let chol = SparseCholesky::factor_with_symbolic(&sym, spd.as_view(), &mut ws).unwrap();
+        chol.selected_inverse_into(&mut sel, &mut ws).unwrap();
+        let expected = chol.selected_inverse().unwrap();
+        assert_eq!(sel, expected);
+        assert_eq!(
+            sel.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected
+                .values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

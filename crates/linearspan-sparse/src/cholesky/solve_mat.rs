@@ -21,8 +21,7 @@ impl<const W: usize> Panel<'_, W> {
         x: &mut [[f64; R]],
         j: usize,
     ) -> Result<()> {
-        let mut y = [[0.0_f64; R]; W];
-        y.copy_from_slice(&x[j..j + W]);
+        let mut y: [[f64; R]; W] = core::array::from_fn(|k| x[j + k]);
         for k in 0..W {
             let diag = self.cols[k][0];
             for slot in &mut y[k] {
@@ -35,6 +34,7 @@ impl<const W: usize> Panel<'_, W> {
                 }
                 *slot = quotient;
             }
+            x[j + k] = y[k];
             for m in k + 1..W {
                 let l_mk = self.cols[k][m - k];
                 let y_k = y[k];
@@ -43,7 +43,6 @@ impl<const W: usize> Panel<'_, W> {
                 }
             }
         }
-        x[j..j + W].copy_from_slice(&y);
 
         let n_rows = self.rows.len();
         if n_rows == 0 {
@@ -110,8 +109,7 @@ impl<const W: usize> Panel<'_, W> {
         x: &mut [[f64; R]],
         j: usize,
     ) -> Result<()> {
-        let mut y = [[0.0_f64; R]; W];
-        y.copy_from_slice(&x[j..j + W]);
+        let mut y: [[f64; R]; W] = core::array::from_fn(|k| x[j + k]);
 
         let n_rows = self.rows.len();
         if n_rows > 0 {

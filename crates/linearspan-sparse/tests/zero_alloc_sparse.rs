@@ -22,7 +22,7 @@ use linearspan_sparse::pcg::{
     pcg_op_workspace_bytes, solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into,
 };
 use linearspan_sparse::{
-    BandedCholesky, CscMat, CsrMat, SparseCholesky, SymbolicSparseCholesky,
+    BandedCholesky, CscMat, CsrMat, SparseCholesky, SparseSelInv, SymbolicSparseCholesky,
     banded_spd_trace_ainv_b_with_workspace, pcg_workspace_bytes, solve_spd_cg_into,
     sparse_spd_trace_ainv_b_with_workspace, spmm_csr_into, spmm_csr_view_into, spmv_csc_into,
     spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
@@ -262,9 +262,9 @@ fn main() -> Result<(), String> {
     let mut reusable_chol =
         SparseCholesky::factor_with_symbolic(&sym_chol, csc.as_view(), &mut chol_ws)
             .map_err(|e| e.to_string())?;
-    let mut selinv_out = reusable_chol
-        .selected_inverse()
-        .map_err(|e| e.to_string())?;
+    // Preallocate SparseSelInv directly from symbolic analysis (no throwaway selected_inverse()
+    // warmup) so selected_inverse_into achieves strictly 0 heap allocations starting at iter 0.
+    let mut selinv_out = SparseSelInv::from_symbolic(&sym_chol).map_err(|e| e.to_string())?;
     let mut inv_diag_out = vec![0.0_f64; n];
     let b_extreme_dense: Vec<f64> = b_dense.iter().map(|&v| v * 1e-300).collect();
     let b_extreme_view =
@@ -286,6 +286,9 @@ fn main() -> Result<(), String> {
         reusable_chol
             .selected_inverse_into(&mut selinv_out, &mut chol_ws)
             .map_err(|e| e.to_string())?;
+        if !matches!(selinv_out.get(0, 0), Some(v) if v > 0.0) {
+            return Err("selected_inverse_into did not populate positive diagonal".to_owned());
+        }
         reusable_chol
             .inverse_diag_into(&mut inv_diag_out, &mut chol_ws)
             .map_err(|e| e.to_string())?;
@@ -318,6 +321,9 @@ fn main() -> Result<(), String> {
         reusable_chol
             .selected_inverse_into(&mut selinv_out, &mut chol_ws)
             .map_err(|e| e.to_string())?;
+        if !matches!(selinv_out.get(0, 0), Some(v) if v > 0.0) {
+            return Err("selected_inverse_into did not populate positive diagonal".to_owned());
+        }
         reusable_chol
             .inverse_diag_into(&mut inv_diag_out, &mut chol_ws)
             .map_err(|e| e.to_string())?;
@@ -670,7 +676,9 @@ fn main() -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
         );
     let mut sup_ws = Workspace::with_capacity_bytes(sup_ws_bytes).map_err(|e| e.to_string())?;
-    let mut selinv_3d = sup_chol.selected_inverse().map_err(|e| e.to_string())?;
+    // Preallocate 3D supernodal SparseSelInv directly from symbolic analysis so
+    // selected_inverse_into achieves strictly 0 heap allocations starting at iter 0.
+    let mut selinv_3d = SparseSelInv::from_symbolic(&sym_3d).map_err(|e| e.to_string())?;
     let mut inv_diag_3d = vec![0.0_f64; n_3d];
     let rhs_3d: Vec<f64> = (0..n_3d).map(|i| ((i as f64) * 0.19).sin() + 0.5).collect();
     let rhs_3d_ext: Vec<f64> = rhs_3d.iter().map(|&v| v * 1e-300).collect();
@@ -703,6 +711,9 @@ fn main() -> Result<(), String> {
         sup_chol
             .selected_inverse_into(&mut selinv_3d, &mut sup_ws)
             .map_err(|e| e.to_string())?;
+        if !matches!(selinv_3d.get(0, 0), Some(v) if v > 0.0) {
+            return Err("3D selected_inverse_into did not populate positive diagonal".to_owned());
+        }
         sup_chol
             .inverse_diag_into(&mut inv_diag_3d, &mut sup_ws)
             .map_err(|e| e.to_string())?;
