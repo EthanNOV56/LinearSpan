@@ -398,9 +398,11 @@ fn factor_within_panel_fma(
                 }
                 within_u_mask[jj] = u_tail_mask;
 
-                let recip = (1.0e-288..=1.0e288)
-                    .contains(&u_kk.abs())
-                    .then(|| 1.0 / u_kk);
+                let recip = if (1.0e-288..=1.0e288).contains(&u_kk.abs()) {
+                    Some(1.0 / u_kk)
+                } else {
+                    None
+                };
                 let l_base = jj * n + st.panel_u_len[jj];
                 let col_jj_mut = &mut panel_x_raw[jj * n..jj * n + n_slots];
                 let mut l_cnt = 0_usize;

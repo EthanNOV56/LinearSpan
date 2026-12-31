@@ -379,9 +379,11 @@ fn factor_simplicial(
 
                 const RECIP_MIN: f64 = 1.0e-288;
                 const RECIP_MAX: f64 = 1.0e288;
-                let recip = (RECIP_MIN..=RECIP_MAX)
-                    .contains(&u_kk.abs())
-                    .then(|| 1.0 / u_kk);
+                let recip = if (RECIP_MIN..=RECIP_MAX).contains(&u_kk.abs()) {
+                    Some(1.0 / u_kk)
+                } else {
+                    None
+                };
 
                 for &r_u32 in &lower_rows[..n_lower] {
                     let r = r_u32 as usize;
