@@ -99,9 +99,9 @@ forbid_crates = [
 "crates/linearspan-fft/src/simd/x86_avx512_tile.rs" = "Runtime-checked x86_64 AVX-512F+DQ+VL+FMA 8x8 split-complex tile transpose, single-plane ColMajor gather/scatter, pair deinterleave/interleave, and Bailey twiddle kernels with strict Miri-clean intrinsic subset"
 "crates/linearspan-fft/src/simd/aarch64_neon.rs" = "Runtime-checked aarch64 NEON 1D and batched Stockham radix-2/3/4/5/8 butterflies and strided batch kernels on bounds-checked slices"
 "crates/linearspan-fft/src/simd/aarch64_neon_tile.rs" = "Runtime-checked aarch64 NEON 2x2 split-complex tile transpose, single-plane ColMajor gather/scatter, pair deinterleave/interleave, and Bailey twiddle kernels on bounds-checked slices"
-"crates/linearspan-vml/src/simd/x86_avx2.rs" = "Runtime-checked x86_64 AVX2+FMA 4xf64 and 8xf32 transcendental (exp, expm1, ln, log1p, sqrt) vector loops with strict-provenance tail handling"
-"crates/linearspan-vml/src/simd/x86_avx512.rs" = "Runtime-checked x86_64 AVX-512F+DQ+VL+FMA 8xf64 and 16xf32 transcendental (exp, expm1, ln, log1p, sqrt) vector loops with Miri-clean intrinsic subset and AVX2/scalar tail peel"
-"crates/linearspan-vml/src/simd/aarch64_neon.rs" = "Runtime-checked aarch64 NEON 2xf64 and 4xf32 transcendental (exp, expm1, ln, log1p, sqrt) vector loops with strict-provenance tail handling"
+"crates/linearspan-vml/src/simd/x86_avx2.rs" = "Runtime-checked x86_64 AVX2+FMA 4xf64 and 8xf32 transcendental (exp, expm1, ln, log1p, sqrt, pow, sin, cos, sincos, tanh, erf, erfc) vector loops with strict-provenance tail handling"
+"crates/linearspan-vml/src/simd/x86_avx512.rs" = "Runtime-checked x86_64 AVX-512F+DQ+VL+FMA 8xf64 and 16xf32 transcendental (exp, expm1, ln, log1p, sqrt, pow, sin, cos, sincos, tanh, erf, erfc) vector loops with Miri-clean intrinsic subset and AVX2/scalar tail peel"
+"crates/linearspan-vml/src/simd/aarch64_neon.rs" = "Runtime-checked aarch64 NEON 2xf64 and 4xf32 transcendental (exp, expm1, ln, log1p, sqrt, pow, sin, cos, sincos, tanh, erf, erfc) vector loops with strict-provenance tail handling"
 
 [strict_lint_ratchet]
 required_lints = [

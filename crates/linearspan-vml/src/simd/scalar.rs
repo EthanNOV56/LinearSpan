@@ -7,7 +7,8 @@
 //! 3. `0`-ULP bitwise differential oracle against all SIMD backends.
 
 use super::{
-    BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op,
+    BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryDualF32Op,
+    UnaryDualF64Op, UnaryF32Op, UnaryF64Op,
 };
 
 /// Pure-safe 1-lane `f64` vector wrapper.
@@ -51,6 +52,11 @@ impl SimdFloat for ScalarF64 {
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         Self(self.0 * rhs.0)
+    }
+
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        Self(self.0 / rhs.0)
     }
 
     #[inline(always)]
@@ -106,6 +112,11 @@ impl SimdFloat for ScalarF64 {
     #[inline(always)]
     fn bits_and(a: u64, b: u64) -> u64 {
         a & b
+    }
+
+    #[inline(always)]
+    fn bits_xor(a: u64, b: u64) -> u64 {
+        a ^ b
     }
 
     #[inline(always)]
@@ -225,6 +236,11 @@ impl SimdFloat for ScalarF32 {
     }
 
     #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        Self(self.0 / rhs.0)
+    }
+
+    #[inline(always)]
     fn sqrt(self) -> Self {
         Self(self.0.sqrt())
     }
@@ -277,6 +293,11 @@ impl SimdFloat for ScalarF32 {
     #[inline(always)]
     fn bits_and(a: u32, b: u32) -> u32 {
         a & b
+    }
+
+    #[inline(always)]
+    fn bits_xor(a: u32, b: u32) -> u32 {
+        a ^ b
     }
 
     #[inline(always)]
@@ -579,5 +600,55 @@ pub(crate) fn map_binary_f32_in_place<Op: BinaryF32Op>(base: &mut [f32], exp: &[
     }
     if let ([x], [y]) = (b_tail, e_tail) {
         *x = op.eval(ScalarF32(*x), ScalarF32(*y)).0;
+    }
+}
+
+/// Evaluate dual-output `op` elementwise from `src` into `(dst0, dst1)` using `ScalarF64`.
+#[inline]
+pub(crate) fn map_dual_f64_into<Op: UnaryDualF64Op>(
+    src: &[f64],
+    dst0: &mut [f64],
+    dst1: &mut [f64],
+    op: Op,
+) {
+    let (s2, s_tail) = src.as_chunks::<2>();
+    let (a2, a_tail) = dst0.as_chunks_mut::<2>();
+    let (b2, b_tail) = dst1.as_chunks_mut::<2>();
+    for ((sc, ac), bc) in s2.iter().zip(a2).zip(b2) {
+        let ((r0a, r0b), (r1a, r1b)) = op.eval_pair(ScalarF64(sc[0]), ScalarF64(sc[1]));
+        ac[0] = r0a.0;
+        bc[0] = r0b.0;
+        ac[1] = r1a.0;
+        bc[1] = r1b.0;
+    }
+    if let ([x], [ya], [yb]) = (s_tail, a_tail, b_tail) {
+        let (ra, rb) = op.eval(ScalarF64(*x));
+        *ya = ra.0;
+        *yb = rb.0;
+    }
+}
+
+/// Evaluate dual-output `op` elementwise from `src` into `(dst0, dst1)` using `ScalarF32`.
+#[inline]
+pub(crate) fn map_dual_f32_into<Op: UnaryDualF32Op>(
+    src: &[f32],
+    dst0: &mut [f32],
+    dst1: &mut [f32],
+    op: Op,
+) {
+    let (s2, s_tail) = src.as_chunks::<2>();
+    let (a2, a_tail) = dst0.as_chunks_mut::<2>();
+    let (b2, b_tail) = dst1.as_chunks_mut::<2>();
+    for ((sc, ac), bc) in s2.iter().zip(a2).zip(b2) {
+        let ((r0a, r0b), (r1a, r1b)) = op.eval_pair(ScalarF32(sc[0]), ScalarF32(sc[1]));
+        ac[0] = r0a.0;
+        bc[0] = r0b.0;
+        ac[1] = r1a.0;
+        bc[1] = r1b.0;
+    }
+    if let ([x], [ya], [yb]) = (s_tail, a_tail, b_tail) {
+        let (ra, rb) = op.eval(ScalarF32(*x));
+        *ya = ra.0;
+        *yb = rb.0;
     }
 }

@@ -1498,6 +1498,150 @@ release metadata `c3349ab`):
     tracked in [roadmap.md](../roadmap.md#v015-wave-6-formal-verification-and-post-015-focus)
     for follow-up outside `qr_iter.rs`.
 
+## Post-0.1.6 Wave 4 measurements on 2026-12-31 (Issues #56, #57, #58)
+
+Measured on the quiet Windows `x86_64` AVX-512 host (`16` logical CPUs, Zen 4
+runtime-dispatched `avx512f+dq+bw+vl+cd+fma` without `-C target-cpu=native`,
+base commit `cbde958e8532` Wave 4 working tree, crate `0.1.6`, `rustc 1.100.1
+(20ddd0171 2026-11-25)`, MSRV `1.89` verified via `cargo +1.89`,
+`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`, host CPU load `3.82%–6.76%`
+pre-bench and `1.78%–4.34%` post-bench, all `< 15%`):
+
+- **Static, policy, supply chain, docs & MSRV 1.89:**
+  - `cargo fmt --all -- --check`, `cargo clippy -D warnings` (workspace,
+    `linearspan-bench`, pure-safe `--no-default-features --features
+    dense,sparse,fft,vml`, and `linearspan --all-features`), `cargo deny check
+    advisories bans sources licenses`, `RUSTDOCFLAGS="-D warnings" cargo doc`
+    (workspace and `linearspan --all-features`), and `cargo +1.89 check`
+    (workspace, `linearspan --all-features`, `linearspan-vml`) ALL PASS.
+  - `tools/policy/check_policy.py` **PASS (`7/7`)**: 8 crates / 4-layer DAG,
+    4 `#![forbid(unsafe_code)]`, 23 audited `unsafe` files, `286` `.rs` files,
+    max prod LOC `1,548 <= 1,550`, **`506/506`** live oracle coverage and
+    **`506/506`** benchmark coverage (`0` gaps, `495` exempt).
+- **Tests, exhaustive `f32`, strict-provenance Miri & `.text` audit:**
+  - Publishable workspace tests: **`1,164` passed / `0` failed** (`17`
+    ignored); `linearspan --all-features` **`88/0`**; doctests **`147/0`**
+    (workspace) + **`3/0`** (`linearspan --all-features`); pure-safe scalar
+    fallback (`--no-default-features --features dense,sparse,fft,vml`)
+    **`1,077/0`**; `linearspan-core --features serde` **`139/0`**. (Two
+    pre-existing untouched `linearspan-bench` `timing.rs` Windows 100 ns QPC
+    unit-test flakes and one pre-existing untouched Windows path-separator test
+    in `tools/tests` [`74/75`] remain outside the publishable crates.)
+  - `linearspan-vml` exhaustive `f32` & strict-provenance Miri (`0` VML edits
+    after verification): `cargo test --release -p linearspan-vml --test
+    exhaustive_f32` **PASS (`77.59s`)** across all **4,294,967,296** `f32` bit
+    patterns (`< 1.0 ULP` for all 11 unary/dual kernels, `0.0 ULP` `sqrt`,
+    `0`-ULP bitwise `sincos == (sin, cos)`); `zero_alloc_vml`
+    `CountingAllocator == 0` across all 50 functions; `-Zmiri-strict-provenance`
+    **PASS (`0` UB, `0` unsupported shims)** across `x86_64` (`31/31` +
+    `zero_alloc_vml`), `miri-avx2` (`31/31`), and `miri-avx512` (`31/31`).
+  - `.text` symbol-size audit (`tools/policy/check_text_sizes.py --binary
+    target/release/linearspan-bench.exe --strict`): **PASS**, **`over_max = 0`**
+    out of `9,050` filtered non-bench `linearspan*` symbols (largest symbol
+    **`49.82 KiB`**, `51,014 B`; second `48.95 KiB`, `50,127 B`).
+- **Release & SciPy differential oracles (`NumPy 2.5.5` / `SciPy 1.18.1`):**
+  - `--oracles` **ALL PASS**: `NIST StRD 6/6`, `faer 0.23` `13/13`, `API
+    coverage 23/23`, `AMD 0.2.2 4/4`.
+  - `--scipy` **ALL PASS**: Core/Dense/Sparse `92/92`, Analytic `25/25`, Wave 4
+    exact rational, `scipy.fft <= 2.06e-15`, VML Phase 1–2 (`0.5000–0.7302 ULP`),
+    plus:
+    - **Issue #56 `SparseLu` oracle (`13` standard + `2` extreme cases):**
+      `worst_res = 1.15e-15`, `worst_diff = 5.05e-16`,
+      `worst_logdet = 7.77e-16`.
+    - **Issue #58 `RandomizedSvd` / `RandomizedSymEig` / Cholesky rank-1 oracle:**
+      `RandomizedSvd` (`9` cases: `max_ortho = 2.74e-15`,
+      `max_tail_ratio = 1.0000`), `RandomizedSymEig` (`7` cases:
+      `max_ortho = 2.19e-15`, `max_ritz = 5.58e-13`), Cholesky rank-1
+      update/downdate (`16` cases: `max_err = 2.83e-16`, `2` negative controls
+      PASS).
+    - **Issue #57 VML Phase-3 110/540-digit `Decimal` + SciPy ULP oracle (all `< 1.0 ULP`):**
+
+| Kernel | Samples (`n`) | Decimal Checked | Max ULP (bound `< 1.0`) |
+| --- | ---: | ---: | ---: |
+| `sin_f64` | 65,536 | 20,750 | **0.7328** |
+| `cos_f64` | 65,536 | 20,750 | **0.7278** |
+| `sin_f32` | 65,536 | 16,047 | **0.6895** |
+| `cos_f32` | 65,536 | 16,047 | **0.7273** |
+| `tanh_f64` | 65,536 | 12,416 | **0.5439** |
+| `tanh_f32` | 65,536 | 1,626 | **0.5342** |
+| `erf_f64` | 32,768 | 8,908 | **0.7351** |
+| `erfc_f64` | 32,768 | 14,443 | **0.7267** |
+| `erf_f32` | 65,536 | 2,992 | **0.6936** |
+| `erfc_f32` | 65,536 | 3,312 | **0.7570** |
+
+### Issue #57 — `linearspan-vml` Phase-3 (`--bench-vml`, Zen 4 AVX-512)
+
+| Kernel (`*_into`) | `n = 4,096` med (Gelem/s) | Ratio (`ref / ls`) | `n = 100,000` med (Gelem/s) | Ratio (`ref / ls`) | Baseline |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `sin_f64_into` | `4.95 µs` (`0.83 Ge/s`) | **3.82×** | `119.30 µs` (`0.84 Ge/s`) | **3.73×** | `std-libm` |
+| `cos_f64_into` | `4.91 µs` (`0.83 Ge/s`) | **3.65×** | `125.70 µs` (`0.80 Ge/s`) | **4.63×** | `std-libm` |
+| `sincos_f64_into` | `5.63 µs` (`0.73 Ge/s`) | **5.91×** | `139.90 µs` (`0.71 Ge/s`) | **5.87×** | `std-libm` |
+| `tanh_f64_into` | `5.81 µs` (`0.70 Ge/s`) | **5.22×** | `142.00 µs` (`0.70 Ge/s`) | **5.23×** | `std-libm` |
+| `erf_f64_into` | `12.83 µs` (`0.32 Ge/s`) | **3.76×** | `324.55 µs` (`0.31 Ge/s`) | **3.75×** | `fdlibm-scalar` |
+| `erfc_f64_into` | `16.24 µs` (`0.25 Ge/s`) | **3.26×** | `405.55 µs` (`0.25 Ge/s`) | **3.15×** | `fdlibm-scalar` |
+| `sin_f32_into` | `2.43 µs` (`1.68 Ge/s`) | **5.40×** | `59.05 µs` (`1.69 Ge/s`) | **5.53×** | `std-libm` |
+| `cos_f32_into` | `2.49 µs` (`1.65 Ge/s`) | **4.96×** | `61.30 µs` (`1.63 Ge/s`) | **4.99×** | `std-libm` |
+| `sincos_f32_into` | `2.73 µs` (`1.50 Ge/s`) | **9.18×** | `67.70 µs` (`1.48 Ge/s`) | **9.05×** | `std-libm` |
+| `tanh_f32_into` | `2.54 µs` (`1.61 Ge/s`) | **9.40×** | `61.25 µs` (`1.63 Ge/s`) | **9.55×** | `std-libm` |
+| `erf_f32_into` | `5.21 µs` (`0.79 Ge/s`) | **7.23×** | `127.90 µs` (`0.78 Ge/s`) | **7.17×** | `fdlibm-scalar` |
+| `erfc_f32_into` | `5.28 µs` (`0.78 Ge/s`) | **8.05×** | `129.20 µs` (`0.77 Ge/s`) | **7.89×** | `fdlibm-scalar` |
+
+- Odd-tail check (`n = 257`, `*_into`): `f64` `sin` `0.81 Ge/s` (`3.69×`), `cos`
+  `0.81 Ge/s` (`3.46×`), `sincos` `0.68 Ge/s` (`5.36×`), `tanh` `0.68 Ge/s`
+  (`5.00×`), `erf` `0.30 Ge/s` (`3.59×`), `erfc` `0.24 Ge/s` (`3.14×`); `f32`
+  `sin` `1.54 Ge/s` (`5.02×`), `cos` `1.51 Ge/s` (`4.69×`), `sincos` `1.41 Ge/s`
+  (`8.91×`), `tanh` `1.48 Ge/s` (`8.65×`), `erf` `0.74 Ge/s` (`6.81×`), `erfc`
+  `0.74 Ge/s` (`7.67×`).
+- Aggregate Phase-3 (`--bench-coverage`, `n = 257`): 11 `f64` ops `6.57 µs` vs
+  `12.35 µs` (**`1.88×`** vs `std-libm`); 11 `f32` ops `2.89 µs` vs `9.86 µs`
+  (**`3.42×`** vs `std-libm`).
+
+### Issue #58 — `linearspan-dense` Cholesky rank-1 & randomized decompositions (`--bench-coverage`, 1T vs `faer 0.23.2`)
+
+| Workload | LinearSpan med (min) | `faer 0.23.2` med (min) | Ratio (`ref / ls`) |
+| --- | ---: | ---: | ---: |
+| `cholesky_rank1 upd+down N=128` vs `faer` LLT | `27.41 µs` (`26.92 µs`) | `124.89 µs` (`114.65 µs`) | **4.56×** |
+| `Cholesky::rank1 upd+down N=128` vs `faer` LLT | `27.33 µs` (`26.58 µs`) | `117.60 µs` (`115.37 µs`) | **4.30×** |
+| `cholesky_rank1 upd+down N=512` vs `faer` LLT | `376.43 µs` (`363.55 µs`) | `2.56 ms` (`2.49 ms`) | **6.81×** |
+| `Cholesky::rank1 upd+down N=512` vs `faer` LLT | `378.07 µs` (`366.65 µs`) | `2.50 ms` (`2.49 ms`) | **6.62×** |
+| `RandomizedSvd::factor_into 1000×200 k=16` | `2.26 ms` (`2.19 ms`) | `9.98 ms` (`9.66 ms`) | **4.42×** |
+| `RandomizedSymEig all methods 128×128 k=10` | `777.67 µs` (`748.50 µs`) | `1.14 ms` (`1.12 ms`) | **1.47×** |
+| `RandomizedSymEig::factor_into 1000×1000 k=16` | `6.66 ms` (`6.13 ms`) | `139.46 ms` (`138.98 ms`) | **20.95×** |
+
+### Issue #56 — `linearspan-sparse` `COLAMD` & left-looking `SparseLu` (`--bench-coverage` & `--bench` Regime 4, 1T vs `faer 0.23.2`)
+
+| Workload | LinearSpan med (min) | `faer 0.23.2` med (min) | Ratio (`ref / ls`) |
+| --- | ---: | ---: | ---: |
+| `COLAMD order + csc n=144` | `58.54 µs` (`57.65 µs`) | `69.50 µs` (`67.47 µs`) | **1.19×** |
+| `Directed k-NN N=2000 SparseLu cold factor` | `4.17 ms` (`4.11 ms`) | `4.52 ms` (`4.39 ms`) | **1.08×** |
+| `Directed k-NN N=2000 SparseLu refactor+logdet` | `2.79 ms` (`2.77 ms`) | `2.59 ms` (`2.55 ms`) | `0.93×` |
+| `Directed k-NN N=2000 SparseLu solve_into` | `51.33 µs` (`50.67 µs`) | `52.19 µs` (`51.09 µs`) | **1.02×** |
+| `Directed k-NN N=2000 SparseLu solve_t_into` | `61.80 µs` (`61.34 µs`) | `50.88 µs` (`50.14 µs`) | `0.82×` |
+| `Directed k-NN N=10000 SparseLu cold factor` | `37.51 ms` (`37.19 ms`) | `18.44 ms` (`18.24 ms`) | `0.49×` |
+| `Directed k-NN N=10000 SparseLu refactor+logdet` | `29.75 ms` (`29.52 ms`) | `8.22 ms` (`8.05 ms`) | `0.28×` |
+| `Directed k-NN N=10000 SparseLu solve_into` | `351.00 µs` (`341.57 µs`) | `419.02 µs` (`412.02 µs`) | **1.19×** |
+| `Directed k-NN N=10000 SparseLu solve_t_into` | `473.99 µs` (`470.05 µs`) | `431.84 µs` (`420.12 µs`) | `0.91×` |
+
+- **Fill diagnostics & honest architectural trade-off:** `N = 2,000` produces
+  `nnz(A) = 12,000`, `nnz(L) = 37,576`, `nnz(U) = 43,593`
+  (`log|det| = -160.836293`); `N = 10,000` produces `nnz(A) = 60,000`,
+  `nnz(L) = 284,609`, `nnz(U) = 327,796` (`log|det| = -801.068316`). LinearSpan's
+  simplicial left-looking Gilbert–Peierls solver beats `faer 0.23.2` on
+  `COLAMD` (`1.19×`), `N = 2,000` cold factor (`1.08×`), and forward
+  `solve_into` (`1.02×` at `N = 2,000`, `1.19×` at `N = 10,000`), while
+  trailing `faer`'s supernodal sparse LU on `N = 10,000` cold factor (`0.49×`)
+  and numeric refactor (`0.28×`), motivating Track 6 BLAS-3 supernodal sparse LU.
+- **Existing Regimes 1–5 regression check:** Zero regressions on existing
+  workloads (`GEMM N=1024`: `72.13 GF/s` 1T / `281.13 GF/s` 4T, `0.98×` vs
+  `faer`; `Cholesky N=1024`: `47.23 GF/s` 1T `0.98×` / `123.86 GF/s` 4T
+  `1.29×`; `LU N=1024`: `56.47 GF/s` 1T `1.31×` / `176.46 GF/s` 4T `2.30×`;
+  `ColPivQr N=1024`: `42.40 GF/s` 1T `1.45×` / `98.03 GF/s` 4T `1.78×`;
+  `SymEig N=1024`: `116.35 ms` 1T `1.31×` / `44.66 ms` 4T `1.55×`; `ThinSvd
+  N=1024`: `251.93 ms` 1T `1.31×` / `94.22 ms` 4T `1.96×`; `2D Grid 50×50
+  SparseChol+solve`: `904.60 µs` `1.52×` vs `faer`; `AMD order + strict fill`:
+  `317.65 µs` `1.82×` vs `amd 0.2.2`; `gram_xtwx 50k×20 fused` 4T: `79.72 GF/s`
+  `8.52×` vs `faer`).
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity

@@ -9,13 +9,14 @@ use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
 use linearspan::{
-    Cholesky, CholeskyJitterPolicy, Col, EquilibratedCholesky, EquilibratedLu, LowRankWoodbury, Lu,
-    Mat, Par, Workspace, blas,
+    Cholesky, CholeskyJitterPolicy, Col, EquilibratedCholesky, EquilibratedLu, Error,
+    LowRankWoodbury, Lu, Mat, MatRef, Par, Workspace, blas, cholesky_rank1_downdate_in_place,
+    cholesky_rank1_update_in_place, cholesky_rank1_workspace_bytes,
 };
 
 use crate::bench::Baseline;
 use crate::data::{
-    col_to_faer_mat, gen_col, gen_dense, gen_invertible, gen_spd, ls_to_faer,
+    col_to_faer_mat, gen_col, gen_dense, gen_invertible, gen_spd, ls_to_faer, rel_frob_diff_ls,
     rel_frob_diff_ls_vs_faer, rel_vec_diff,
 };
 use crate::timing::pair;
@@ -507,8 +508,266 @@ fn run_lu_variants(runner: &mut CovRunner) -> Result<(), String> {
 
 pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
     run_cholesky_variants(runner)?;
+    run_cholesky_rank1_variants(runner)?;
     run_lu_variants(runner)?;
     run_woodbury_variants(runner)
+}
+
+fn mat_bits(a: MatRef<'_, f64>) -> Vec<u64> {
+    let mut out = Vec::with_capacity(a.nrows() * a.ncols());
+    for j in 0..a.ncols() {
+        for i in 0..a.nrows() {
+            out.push(a[(i, j)].to_bits());
+        }
+    }
+    out
+}
+
+fn lower_only_ls(a: MatRef<'_, f64>) -> Mat<f64> {
+    let n = a.nrows();
+    Mat::from_fn(n, n, |i, j| if i >= j { a[(i, j)] } else { 0.0 })
+}
+
+fn lower_only_faer(a: faer::MatRef<'_, f64>) -> faer::Mat<f64> {
+    let n = a.nrows();
+    faer::Mat::from_fn(n, n, |i, j| if i >= j { a[(i, j)] } else { 0.0 })
+}
+
+fn run_cholesky_rank1_variants(runner: &mut CovRunner) -> Result<(), String> {
+    let n = 64;
+    let spd = gen_spd(n, 7250);
+    let x_raw = gen_col(n, 7251);
+    let inv_sqrt_n = 1.0 / (n as f64).sqrt();
+    let x = Col::from_fn(n, |i| x_raw[i] * inv_sqrt_n);
+    let alpha_upd = 1.25_f64;
+    let alpha_down = 0.45_f64;
+
+    let a_upd = Mat::from_fn(n, n, |i, j| spd[(i, j)] + alpha_upd * x[i] * x[j]);
+    let a_down = Mat::from_fn(n, n, |i, j| spd[(i, j)] - alpha_down * x[i] * x[j]);
+
+    let llt_upd_f = ls_to_faer(a_upd.as_ref())
+        .llt(Side::Lower)
+        .map_err(|e| format!("faer llt upd: {e:?}"))?;
+    let llt_down_f = ls_to_faer(a_down.as_ref())
+        .llt(Side::Lower)
+        .map_err(|e| format!("faer llt down: {e:?}"))?;
+    let l_upd_ref_f = lower_only_faer(llt_upd_f.L());
+    let l_down_ref_f = lower_only_faer(llt_down_f.L());
+
+    let chol_upd_fresh = Cholesky::factor(a_upd.as_ref()).map_err(|e| e.to_string())?;
+    let chol_down_fresh = Cholesky::factor(a_down.as_ref()).map_err(|e| e.to_string())?;
+
+    let mut ws = Workspace::with_capacity_bytes(
+        cholesky_rank1_workspace_bytes(n).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let sentinel = f64::from_bits(f64::NAN.to_bits() | 0x2468);
+
+    // Free functions: cholesky_rank1_update_in_place & cholesky_rank1_downdate_in_place.
+    let base_chol = Cholesky::factor(spd.as_ref()).map_err(|e| e.to_string())?;
+    let mut l_upd = base_chol.lower_factor().to_owned_mat();
+    for j in 0..n {
+        for i in 0..j {
+            l_upd[(i, j)] = sentinel;
+        }
+    }
+    cholesky_rank1_update_in_place(l_upd.as_mut(), x.as_slice(), alpha_upd, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut upper_ok = true;
+    for j in 0..n {
+        for i in 0..j {
+            upper_ok &= l_upd[(i, j)].to_bits() == sentinel.to_bits();
+        }
+    }
+
+    let mut l_down = base_chol.lower_factor().to_owned_mat();
+    for j in 0..n {
+        for i in 0..j {
+            l_down[(i, j)] = sentinel;
+        }
+    }
+    cholesky_rank1_downdate_in_place(l_down.as_mut(), x.as_slice(), alpha_down, &mut ws)
+        .map_err(|e| e.to_string())?;
+    for j in 0..n {
+        for i in 0..j {
+            upper_ok &= l_down[(i, j)].to_bits() == sentinel.to_bits();
+        }
+    }
+
+    // Method wrappers: Cholesky::rank1_update_in_place & Cholesky::rank1_downdate_in_place.
+    let mut chol_u = Cholesky::factor(spd.as_ref()).map_err(|e| e.to_string())?;
+    chol_u
+        .rank1_update_in_place(x.as_ref(), alpha_upd, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut chol_d = Cholesky::factor(spd.as_ref()).map_err(|e| e.to_string())?;
+    chol_d
+        .rank1_downdate_in_place(x.as_ref(), alpha_down, &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    // Negative control: indefinite downdate fails closed with 0 mutated bytes.
+    let mut chol_neg = Cholesky::factor(spd.as_ref()).map_err(|e| e.to_string())?;
+    let before_bits = mat_bits(chol_neg.lower_factor());
+    let neg_res = chol_neg.rank1_downdate_in_place(x.as_ref(), 10_000.0, &mut ws);
+    let after_bits = mat_bits(chol_neg.lower_factor());
+    let neg_ok =
+        matches!(neg_res, Err(Error::NotPositiveDefinite { .. })) && before_bits == after_bits;
+
+    let l_upd_lo = lower_only_ls(l_upd.as_ref());
+    let l_down_lo = lower_only_ls(l_down.as_ref());
+    let e_upd = rel_frob_diff_ls_vs_faer(l_upd_lo.as_ref(), l_upd_ref_f.as_ref())
+        .max(rel_frob_diff_ls(
+            l_upd_lo.as_ref(),
+            chol_upd_fresh.lower_factor(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            chol_u.lower_factor(),
+            l_upd_ref_f.as_ref(),
+        ));
+    let e_down = rel_frob_diff_ls_vs_faer(l_down_lo.as_ref(), l_down_ref_f.as_ref())
+        .max(rel_frob_diff_ls(
+            l_down_lo.as_ref(),
+            chol_down_fresh.lower_factor(),
+        ))
+        .max(rel_frob_diff_ls_vs_faer(
+            chol_d.lower_factor(),
+            l_down_ref_f.as_ref(),
+        ));
+    let max_err = e_upd.max(e_down);
+    check_tol("Cholesky rank-1 update/downdate", max_err, DENSE_TOL)?;
+
+    runner.record_oracle(
+        "Dense Cholesky rank-1 update/downdate",
+        format!("upd={e_upd:.2e}, down={e_down:.2e}, upper={upper_ok}, neg={neg_ok}"),
+        max_err,
+        DENSE_TOL,
+        upper_ok && neg_ok,
+    );
+
+    if runner.bench_enabled() {
+        for &(bn, inner) in &[(128_usize, 6_usize), (512, 2)] {
+            let spd_n = gen_spd(bn, 7260 + bn as u64);
+            let x_raw_n = gen_col(bn, 7270 + bn as u64);
+            let inv_s = 1.0 / (bn as f64).sqrt();
+            let x_n = Col::from_fn(bn, |i| x_raw_n[i] * inv_s);
+            let alpha_n = 0.5_f64;
+            let a_upd_n = Mat::from_fn(bn, bn, |i, j| spd_n[(i, j)] + alpha_n * x_n[i] * x_n[j]);
+
+            let spd_nf = ls_to_faer(spd_n.as_ref());
+            let a_upd_nf = ls_to_faer(a_upd_n.as_ref());
+            let chol_ref = Cholesky::factor(spd_n.as_ref()).map_err(|e| e.to_string())?;
+            let mut l_work = chol_ref.lower_factor().to_owned_mat();
+            let mut chol_work = Cholesky::factor(spd_n.as_ref()).map_err(|e| e.to_string())?;
+            let mut ws_n = Workspace::with_capacity_bytes(
+                cholesky_rank1_workspace_bytes(bn).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+
+            // Free functions: rank-1 update+downdate roundtrip vs 2 fresh faer LLTs.
+            let (t_free, t_faer) = pair(
+                1,
+                6,
+                inner,
+                || {
+                    cholesky_rank1_update_in_place(
+                        l_work.as_mut(),
+                        black_box(x_n.as_slice()),
+                        alpha_n,
+                        &mut ws_n,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    cholesky_rank1_downdate_in_place(
+                        l_work.as_mut(),
+                        black_box(x_n.as_slice()),
+                        alpha_n,
+                        &mut ws_n,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    black_box(&l_work);
+                    Ok(())
+                },
+                || {
+                    let f1 = black_box(&a_upd_nf)
+                        .llt(Side::Lower)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let f2 = black_box(&spd_nf)
+                        .llt(Side::Lower)
+                        .map_err(|e| format!("{e:?}"))?;
+                    black_box((f1, f2));
+                    Ok(())
+                },
+            )?;
+            let drift_free = rel_frob_diff_ls(l_work.as_ref(), chol_ref.lower_factor());
+            check_tol("rank1 free bench roundtrip", drift_free, 1e-11)?;
+            runner.record_bench(
+                &format!("dense cholesky_rank1 upd+down N={bn} vs faer LLT"),
+                t_free,
+                t_faer,
+                Baseline::Faer,
+            );
+
+            // Cholesky methods: rank1_update_in_place + rank1_downdate_in_place vs faer LLT.
+            let (t_meth, t_faer_m) = pair(
+                1,
+                6,
+                inner,
+                || {
+                    chol_work
+                        .rank1_update_in_place(black_box(x_n.as_ref()), alpha_n, &mut ws_n)
+                        .map_err(|e| e.to_string())?;
+                    chol_work
+                        .rank1_downdate_in_place(black_box(x_n.as_ref()), alpha_n, &mut ws_n)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&chol_work);
+                    Ok(())
+                },
+                || {
+                    let f1 = black_box(&a_upd_nf)
+                        .llt(Side::Lower)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let f2 = black_box(&spd_nf)
+                        .llt(Side::Lower)
+                        .map_err(|e| format!("{e:?}"))?;
+                    black_box((f1, f2));
+                    Ok(())
+                },
+            )?;
+            let drift_meth = rel_frob_diff_ls(chol_work.lower_factor(), chol_ref.lower_factor());
+            check_tol("rank1 method bench roundtrip", drift_meth, 1e-11)?;
+            runner.record_bench(
+                &format!("dense Cholesky::rank1 upd+down N={bn} vs faer LLT"),
+                t_meth,
+                t_faer_m,
+                Baseline::Faer,
+            );
+
+            // Paired sanity timing against fresh LinearSpan Cholesky::factor at identical N.
+            let (t_r1, t_fresh) = pair(
+                1,
+                4,
+                inner,
+                || {
+                    chol_work
+                        .rank1_update_in_place(black_box(x_n.as_ref()), alpha_n, &mut ws_n)
+                        .map_err(|e| e.to_string())?;
+                    chol_work
+                        .rank1_downdate_in_place(black_box(x_n.as_ref()), alpha_n, &mut ws_n)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&chol_work);
+                    Ok(())
+                },
+                || {
+                    let c1 = Cholesky::factor_with_par(black_box(a_upd_n.as_ref()), Par::Seq)
+                        .map_err(|e| e.to_string())?;
+                    let c2 = Cholesky::factor_with_par(black_box(spd_n.as_ref()), Par::Seq)
+                        .map_err(|e| e.to_string())?;
+                    black_box((c1, c2));
+                    Ok(())
+                },
+            )?;
+            black_box((t_r1.median_ns, t_fresh.median_ns));
+        }
+    }
+    Ok(())
 }
 
 fn run_woodbury_variants(runner: &mut CovRunner) -> Result<(), String> {

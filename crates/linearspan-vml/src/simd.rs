@@ -230,6 +230,8 @@ pub(crate) trait SimdFloat: Copy + Sized {
     fn add(self, rhs: Self) -> Self;
     fn sub(self, rhs: Self) -> Self;
     fn mul(self, rhs: Self) -> Self;
+    /// IEEE-754 single-rounding lane division: `self / rhs`.
+    fn div(self, rhs: Self) -> Self;
     fn sqrt(self) -> Self;
     fn neg(self) -> Self;
     fn abs(self) -> Self;
@@ -246,6 +248,8 @@ pub(crate) trait SimdFloat: Copy + Sized {
     fn bits_add(a: Self::Bits, b: Self::Bits) -> Self::Bits;
     fn bits_sub(a: Self::Bits, b: Self::Bits) -> Self::Bits;
     fn bits_and(a: Self::Bits, b: Self::Bits) -> Self::Bits;
+    /// Bitwise XOR of two vector integer bit masks: `a ^ b`.
+    fn bits_xor(a: Self::Bits, b: Self::Bits) -> Self::Bits;
     /// Unsigned logical right shift by `1` bit per lane.
     fn bits_shr_u1(a: Self::Bits) -> Self::Bits;
     /// Unsigned logical right shift by `4` bits per lane.
@@ -337,6 +341,34 @@ pub(crate) trait BinaryF32Op: Copy {
         y1: V,
     ) -> (V, V) {
         (self.eval(x0, y0), self.eval(x1, y1))
+    }
+}
+
+/// Polymorphic 1-input, 2-output `f64` kernel (e.g. `sincos`) evaluated across vector and
+/// scalar tail lanes inside a single `#[target_feature]` driver.
+pub(crate) trait UnaryDualF64Op: Copy {
+    fn eval<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(self, x: V) -> (V, V);
+    #[inline(always)]
+    fn eval_pair<V: SimdFloat<Scalar = f64, ScalarBits = u64>>(
+        self,
+        x0: V,
+        x1: V,
+    ) -> ((V, V), (V, V)) {
+        (self.eval(x0), self.eval(x1))
+    }
+}
+
+/// Polymorphic 1-input, 2-output `f32` kernel (e.g. `sincos`) evaluated across vector and
+/// scalar tail lanes inside a single `#[target_feature]` driver.
+pub(crate) trait UnaryDualF32Op: Copy {
+    fn eval<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(self, x: V) -> (V, V);
+    #[inline(always)]
+    fn eval_pair<V: SimdFloat<Scalar = f32, ScalarBits = u32>>(
+        self,
+        x0: V,
+        x1: V,
+    ) -> ((V, V), (V, V)) {
+        (self.eval(x0), self.eval(x1))
     }
 }
 
@@ -745,5 +777,105 @@ pub(crate) fn dispatch_binary_f32_in_place<Op: BinaryF32Op>(base: &mut [f32], ex
     #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         scalar::map_binary_f32_in_place(base, exp, op);
+    }
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_dual_f64_into_scalar<Op: UnaryDualF64Op>(
+    src: &[f64],
+    dst0: &mut [f64],
+    dst1: &mut [f64],
+    op: Op,
+) {
+    scalar::map_dual_f64_into(src, dst0, dst1, op);
+}
+
+#[cfg(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cold]
+#[inline(never)]
+fn dispatch_dual_f32_into_scalar<Op: UnaryDualF32Op>(
+    src: &[f32],
+    dst0: &mut [f32],
+    dst1: &mut [f32],
+    op: Op,
+) {
+    scalar::map_dual_f32_into(src, dst0, dst1, op);
+}
+
+/// Dispatch an out-of-place 1-input, 2-output `f64` VML kernel over equal-length slices.
+#[inline]
+pub(crate) fn dispatch_dual_f64_into<Op: UnaryDualF64Op>(
+    src: &[f64],
+    dst0: &mut [f64],
+    dst1: &mut [f64],
+    op: Op,
+) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let n = src.len();
+        match isa_tag() {
+            ISA_AVX512 if n >= x86_avx512::Avx512F64::LANES => {
+                x86_avx512::map_dual_f64_into(src, dst0, dst1, op);
+            }
+            ISA_AVX512_HEAVY_0X55 if n >= AVX512_HEAVY_MIN_ELEMS => {
+                x86_avx512::map_dual_f64_into(src, dst0, dst1, op);
+            }
+            ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
+                x86_avx2::map_dual_f64_into(src, dst0, dst1, op);
+            }
+            _ => dispatch_dual_f64_into_scalar(src, dst0, dst1, op),
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if isa_tag() == ISA_NEON {
+            aarch64_neon::map_dual_f64_into(src, dst0, dst1, op);
+        } else {
+            dispatch_dual_f64_into_scalar(src, dst0, dst1, op);
+        }
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        scalar::map_dual_f64_into(src, dst0, dst1, op);
+    }
+}
+
+/// Dispatch an out-of-place 1-input, 2-output `f32` VML kernel over equal-length slices.
+#[inline]
+pub(crate) fn dispatch_dual_f32_into<Op: UnaryDualF32Op>(
+    src: &[f32],
+    dst0: &mut [f32],
+    dst1: &mut [f32],
+    op: Op,
+) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        let n = src.len();
+        match isa_tag() {
+            ISA_AVX512 if n >= x86_avx512::Avx512F32::LANES => {
+                x86_avx512::map_dual_f32_into(src, dst0, dst1, op);
+            }
+            ISA_AVX512_HEAVY_0X55 if n >= AVX512_HEAVY_MIN_ELEMS => {
+                x86_avx512::map_dual_f32_into(src, dst0, dst1, op);
+            }
+            ISA_AVX2 | ISA_AVX512 | ISA_AVX512_HEAVY_0X55 => {
+                x86_avx2::map_dual_f32_into(src, dst0, dst1, op);
+            }
+            _ => dispatch_dual_f32_into_scalar(src, dst0, dst1, op),
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    {
+        if isa_tag() == ISA_NEON {
+            aarch64_neon::map_dual_f32_into(src, dst0, dst1, op);
+        } else {
+            dispatch_dual_f32_into_scalar(src, dst0, dst1, op);
+        }
+    }
+    #[cfg(not(all(feature = "simd", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        scalar::map_dual_f32_into(src, dst0, dst1, op);
     }
 }

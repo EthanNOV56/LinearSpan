@@ -9,6 +9,7 @@ mod blas_cov;
 mod core_cov;
 mod dense_factor_cov;
 mod dense_qr_spec_cov;
+mod dense_rand_cov;
 mod fft_cov;
 mod sparse_cov;
 mod vml_cov;
@@ -105,6 +106,7 @@ pub(crate) fn run_oracles() -> Result<Vec<OracleResult>, String> {
     blas_cov::run(&mut runner)?;
     dense_factor_cov::run(&mut runner)?;
     dense_qr_spec_cov::run(&mut runner)?;
+    dense_rand_cov::run(&mut runner)?;
     sparse_cov::run(&mut runner)?;
     fft_cov::run(&mut runner)?;
     vml_cov::run(&mut runner)?;
@@ -119,6 +121,7 @@ pub(crate) fn run_benchmarks(table: Table) -> Result<(), String> {
     blas_cov::run(&mut runner)?;
     dense_factor_cov::run(&mut runner)?;
     dense_qr_spec_cov::run(&mut runner)?;
+    dense_rand_cov::run(&mut runner)?;
     sparse_cov::run(&mut runner)?;
     fft_cov::run(&mut runner)?;
     vml_cov::run(&mut runner)?;

@@ -21,14 +21,14 @@ use std::arch::x86_64::{
     _CMP_LT_OQ, _CMP_UNORD_Q, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_storeu_pd, _mm256_storeu_ps,
     _mm512_add_epi32, _mm512_add_epi64, _mm512_add_pd, _mm512_add_ps, _mm512_and_pd, _mm512_and_ps,
     _mm512_and_si512, _mm512_castpd_si512, _mm512_castps_si512, _mm512_castsi512_pd,
-    _mm512_castsi512_ps, _mm512_cmpgt_epi32_mask, _mm512_fmadd_pd, _mm512_fmadd_ps,
-    _mm512_fnmadd_pd, _mm512_fnmadd_ps, _mm512_loadu_pd, _mm512_loadu_ps, _mm512_mask_blend_epi32,
-    _mm512_mask_blend_epi64, _mm512_mask_blend_pd, _mm512_mask_blend_ps, _mm512_mul_pd,
-    _mm512_mul_ps, _mm512_permutex2var_epi32, _mm512_permutex2var_epi64, _mm512_set1_epi32,
-    _mm512_set1_epi64, _mm512_set1_pd, _mm512_set1_ps, _mm512_slli_epi32, _mm512_slli_epi64,
-    _mm512_sqrt_pd, _mm512_sqrt_ps, _mm512_srli_epi32, _mm512_srli_epi64, _mm512_storeu_pd,
-    _mm512_storeu_ps, _mm512_sub_epi32, _mm512_sub_epi64, _mm512_sub_pd, _mm512_sub_ps,
-    _mm512_xor_pd, _mm512_xor_ps,
+    _mm512_castsi512_ps, _mm512_cmpgt_epi32_mask, _mm512_div_pd, _mm512_div_ps, _mm512_fmadd_pd,
+    _mm512_fmadd_ps, _mm512_fnmadd_pd, _mm512_fnmadd_ps, _mm512_loadu_pd, _mm512_loadu_ps,
+    _mm512_mask_blend_epi32, _mm512_mask_blend_epi64, _mm512_mask_blend_pd, _mm512_mask_blend_ps,
+    _mm512_mul_pd, _mm512_mul_ps, _mm512_permutex2var_epi32, _mm512_permutex2var_epi64,
+    _mm512_set1_epi32, _mm512_set1_epi64, _mm512_set1_pd, _mm512_set1_ps, _mm512_slli_epi32,
+    _mm512_slli_epi64, _mm512_sqrt_pd, _mm512_sqrt_ps, _mm512_srli_epi32, _mm512_srli_epi64,
+    _mm512_storeu_pd, _mm512_storeu_ps, _mm512_sub_epi32, _mm512_sub_epi64, _mm512_sub_pd,
+    _mm512_sub_ps, _mm512_xor_pd, _mm512_xor_ps, _mm512_xor_si512,
 };
 #[cfg(miri)]
 use std::arch::x86_64::{
@@ -41,7 +41,8 @@ use std::arch::x86_64::{_mm512_cmp_pd_mask, _mm512_cmp_ps_mask};
 use super::scalar::{self, ScalarF32, ScalarF64};
 use super::x86_avx2::{Avx2F32, Avx2F64};
 use super::{
-    BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op,
+    BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryDualF32Op,
+    UnaryDualF64Op, UnaryF32Op, UnaryF64Op,
 };
 
 /// Runtime check for `x86_64` AVX-512 Foundation + DQ + VL + AVX2 + FMA support.
@@ -239,6 +240,12 @@ impl SimdFloat for Avx512F64 {
     }
 
     #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_div_pd(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
     fn sqrt(self) -> Self {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
         Self(unsafe { _mm512_sqrt_pd(self.0) })
@@ -307,6 +314,12 @@ impl SimdFloat for Avx512F64 {
     fn bits_and(a: __m512i, b: __m512i) -> __m512i {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
         unsafe { _mm512_and_si512(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_xor(a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_xor_si512(a, b) }
     }
 
     #[inline(always)]
@@ -470,6 +483,12 @@ impl SimdFloat for Avx512F32 {
     }
 
     #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        Self(unsafe { _mm512_div_ps(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
     fn sqrt(self) -> Self {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
         Self(unsafe { _mm512_sqrt_ps(self.0) })
@@ -538,6 +557,12 @@ impl SimdFloat for Avx512F32 {
     fn bits_and(a: __m512i, b: __m512i) -> __m512i {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
         unsafe { _mm512_and_si512(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_xor(a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx512f,...")]` drivers.
+        unsafe { _mm512_xor_si512(a, b) }
     }
 
     #[inline(always)]
@@ -1295,4 +1320,114 @@ pub(crate) fn map_binary_f32_in_place<Op: BinaryF32Op>(base: &mut [f32], exp: &[
     }
     // SAFETY: `has_avx512()` verified runtime AVX-512F/DQ/VL + AVX2 + FMA support.
     unsafe { map_binary_f32_in_place_impl(base, exp, op) };
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn map_dual_f64_into_impl<O: UnaryDualF64Op>(s: &[f64], a: &mut [f64], b: &mut [f64], op: O) {
+    let (s16, s_tail) = s.as_chunks::<16>();
+    let (a16, a_tail) = a.as_chunks_mut::<16>();
+    let (b16, b_tail) = b.as_chunks_mut::<16>();
+    for ((sb, ab), bb) in s16.iter().zip(a16).zip(b16) {
+        let sc = sb.as_chunks::<8>().0;
+        let ac = ab.as_chunks_mut::<8>().0;
+        let bc = bb.as_chunks_mut::<8>().0;
+        let ((r0a, r0b), (r1a, r1b)) =
+            op.eval_pair(Avx512F64(loadu_pd8(&sc[0])), Avx512F64(loadu_pd8(&sc[1])));
+        storeu_pd8(&mut ac[0], r0a.0);
+        storeu_pd8(&mut bc[0], r0b.0);
+        storeu_pd8(&mut ac[1], r1a.0);
+        storeu_pd8(&mut bc[1], r1b.0);
+    }
+    let (s8, s_tail4) = s_tail.as_chunks::<8>();
+    let (a8, a_tail4) = a_tail.as_chunks_mut::<8>();
+    let (b8, b_tail4) = b_tail.as_chunks_mut::<8>();
+    if let ([sc], [ac], [bc]) = (s8, a8, b8) {
+        let (ra, rb) = op.eval(Avx512F64(loadu_pd8(sc)));
+        storeu_pd8(ac, ra.0);
+        storeu_pd8(bc, rb.0);
+    }
+    let (s4, s_final) = s_tail4.as_chunks::<4>();
+    let (a4, a_final) = a_tail4.as_chunks_mut::<4>();
+    let (b4, b_final) = b_tail4.as_chunks_mut::<4>();
+    if let ([sc], [ac], [bc]) = (s4, a4, b4) {
+        let (ra, rb) = op.eval(Avx2F64::from_raw(loadu_pd4(sc)));
+        storeu_pd4(ac, ra.into_raw());
+        storeu_pd4(bc, rb.into_raw());
+    }
+    for ((&x, ya), yb) in s_final.iter().zip(a_final).zip(b_final) {
+        let (ra, rb) = op.eval(ScalarF64(x));
+        (*ya, *yb) = (ra.0, rb.0);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+fn map_dual_f32_into_impl<O: UnaryDualF32Op>(s: &[f32], a: &mut [f32], b: &mut [f32], op: O) {
+    let (s32, s_tail) = s.as_chunks::<32>();
+    let (a32, a_tail) = a.as_chunks_mut::<32>();
+    let (b32, b_tail) = b.as_chunks_mut::<32>();
+    for ((sb, ab), bb) in s32.iter().zip(a32).zip(b32) {
+        let sc = sb.as_chunks::<16>().0;
+        let ac = ab.as_chunks_mut::<16>().0;
+        let bc = bb.as_chunks_mut::<16>().0;
+        let ((r0a, r0b), (r1a, r1b)) =
+            op.eval_pair(Avx512F32(loadu_ps16(&sc[0])), Avx512F32(loadu_ps16(&sc[1])));
+        storeu_ps16(&mut ac[0], r0a.0);
+        storeu_ps16(&mut bc[0], r0b.0);
+        storeu_ps16(&mut ac[1], r1a.0);
+        storeu_ps16(&mut bc[1], r1b.0);
+    }
+    let (s16, s_tail8) = s_tail.as_chunks::<16>();
+    let (a16, a_tail8) = a_tail.as_chunks_mut::<16>();
+    let (b16, b_tail8) = b_tail.as_chunks_mut::<16>();
+    if let ([sc], [ac], [bc]) = (s16, a16, b16) {
+        let (ra, rb) = op.eval(Avx512F32(loadu_ps16(sc)));
+        storeu_ps16(ac, ra.0);
+        storeu_ps16(bc, rb.0);
+    }
+    let (s8, s_final) = s_tail8.as_chunks::<8>();
+    let (a8, a_final) = a_tail8.as_chunks_mut::<8>();
+    let (b8, b_final) = b_tail8.as_chunks_mut::<8>();
+    if let ([sc], [ac], [bc]) = (s8, a8, b8) {
+        let (ra, rb) = op.eval(Avx2F32::from_raw(loadu_ps8(sc)));
+        storeu_ps8(ac, ra.into_raw());
+        storeu_ps8(bc, rb.into_raw());
+    }
+    for ((&x, ya), yb) in s_final.iter().zip(a_final).zip(b_final) {
+        let (ra, rb) = op.eval(ScalarF32(x));
+        (*ya, *yb) = (ra.0, rb.0);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn map_dual_f64_into_fallback<O: UnaryDualF64Op>(s: &[f64], a: &mut [f64], b: &mut [f64], op: O) {
+    scalar::map_dual_f64_into(s, a, b, op);
+}
+
+#[cold]
+#[inline(never)]
+fn map_dual_f32_into_fallback<O: UnaryDualF32Op>(s: &[f32], a: &mut [f32], b: &mut [f32], op: O) {
+    scalar::map_dual_f32_into(s, a, b, op);
+}
+
+/// Evaluate dual-output `op` from `s` into `(a, b)` using AVX-512 (or scalar fallback).
+#[inline]
+pub(crate) fn map_dual_f64_into<O: UnaryDualF64Op>(s: &[f64], a: &mut [f64], b: &mut [f64], op: O) {
+    if has_avx512() {
+        // SAFETY: `has_avx512()` verified runtime AVX-512F/DQ/VL + AVX2 + FMA support.
+        unsafe { map_dual_f64_into_impl(s, a, b, op) };
+    } else {
+        map_dual_f64_into_fallback(s, a, b, op);
+    }
+}
+
+/// Evaluate dual-output `op` from `s` into `(a, b)` using AVX-512 (or scalar fallback).
+#[inline]
+pub(crate) fn map_dual_f32_into<O: UnaryDualF32Op>(s: &[f32], a: &mut [f32], b: &mut [f32], op: O) {
+    if has_avx512() {
+        // SAFETY: `has_avx512()` verified runtime AVX-512F/DQ/VL + AVX2 + FMA support.
+        unsafe { map_dual_f32_into_impl(s, a, b, op) };
+    } else {
+        map_dual_f32_into_fallback(s, a, b, op);
+    }
 }

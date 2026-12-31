@@ -1,18 +1,25 @@
-//! Oracle and benchmark coverage for all 28 `linearspan-vml` public functions.
+//! Oracle and benchmark coverage for all 50 `linearspan-vml` public functions.
 
 use std::hint::black_box;
 
 use linearspan_vml::{
-    exp_f32_in_place, exp_f32_into, exp_f64_in_place, exp_f64_into, expm1_f32_in_place,
-    expm1_f32_into, expm1_f64_in_place, expm1_f64_into, ln_f32_in_place, ln_f32_into,
-    ln_f64_in_place, ln_f64_into, log1p_f32_in_place, log1p_f32_into, log1p_f64_in_place,
-    log1p_f64_into, pow_f32_in_place, pow_f32_into, pow_f64_in_place, pow_f64_into,
-    pow_scalar_f32_in_place, pow_scalar_f32_into, pow_scalar_f64_in_place, pow_scalar_f64_into,
-    sqrt_f32_in_place, sqrt_f32_into, sqrt_f64_in_place, sqrt_f64_into,
+    cos_f32_in_place, cos_f32_into, cos_f64_in_place, cos_f64_into, erf_f32_in_place, erf_f32_into,
+    erf_f64_in_place, erf_f64_into, erfc_f32_in_place, erfc_f32_into, erfc_f64_in_place,
+    erfc_f64_into, exp_f32_in_place, exp_f32_into, exp_f64_in_place, exp_f64_into,
+    expm1_f32_in_place, expm1_f32_into, expm1_f64_in_place, expm1_f64_into, ln_f32_in_place,
+    ln_f32_into, ln_f64_in_place, ln_f64_into, log1p_f32_in_place, log1p_f32_into,
+    log1p_f64_in_place, log1p_f64_into, pow_f32_in_place, pow_f32_into, pow_f64_in_place,
+    pow_f64_into, pow_scalar_f32_in_place, pow_scalar_f32_into, pow_scalar_f64_in_place,
+    pow_scalar_f64_into, sin_f32_in_place, sin_f32_into, sin_f64_in_place, sin_f64_into,
+    sincos_f32_into, sincos_f64_into, sqrt_f32_in_place, sqrt_f32_into, sqrt_f64_in_place,
+    sqrt_f64_into, tanh_f32_in_place, tanh_f32_into, tanh_f64_in_place, tanh_f64_into,
 };
 
 use crate::bench::Baseline;
 use crate::timing::pair;
+use crate::vml_bench::{
+    scalar_ref_erf_f32, scalar_ref_erf_f64, scalar_ref_erfc_f32, scalar_ref_erfc_f64,
+};
 
 use super::CovRunner;
 
@@ -305,13 +312,184 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
         .max(u_pow32);
 
     runner.record_oracle(
-        "VML all 28 f64/f32 ops (ULP oracle)",
+        "VML Phase-1/2 28 f64/f32 ops (ULP oracle)",
         format!(
             "f64_max_ulp={max_u64} (sqrt={u_sqrt64}, pow={u_pow64}), f32_max_ulp={max_u32:.3} (sqrt={u_sqrt32:.1}, pow={u_pow32:.3})"
         ),
         max_u32.max(max_u64 as f64),
         2.0,
         u_sqrt64 == 0 && u_sqrt32 == 0.0 && u_pow32 < 1.0,
+    );
+
+    // 2. Live differential oracles over all 22 Issue #57 Phase-3 VML functions.
+    let trig64: Vec<f64> = (0..n)
+        .map(|i| -12.0 + 24.0 * (i as f64) / ((n - 1).max(1) as f64))
+        .collect();
+    let tanh64: Vec<f64> = (0..n)
+        .map(|i| -12.0 + 24.0 * (i as f64) / ((n - 1).max(1) as f64))
+        .collect();
+    let erf64: Vec<f64> = (0..n)
+        .map(|i| -5.5 + 11.0 * (i as f64) / ((n - 1).max(1) as f64))
+        .collect();
+    let erfc64: Vec<f64> = (0..n)
+        .map(|i| -5.0 + 17.0 * (i as f64) / ((n - 1).max(1) as f64))
+        .collect();
+    let trig32: Vec<f32> = trig64.iter().map(|&v| v as f32).collect();
+    let tanh32: Vec<f32> = (0..n)
+        .map(|i| -8.5_f32 + 17.0_f32 * (i as f32) / ((n - 1).max(1) as f32))
+        .collect();
+    let erf32: Vec<f32> = (0..n)
+        .map(|i| -3.8_f32 + 7.6_f32 * (i as f32) / ((n - 1).max(1) as f32))
+        .collect();
+    let erfc32: Vec<f32> = (0..n)
+        .map(|i| -3.5_f32 + 12.0_f32 * (i as f32) / ((n - 1).max(1) as f32))
+        .collect();
+
+    let u_sin64 = check_f64_pair(
+        "sin_f64",
+        &trig64,
+        sin_f64_into,
+        sin_f64_in_place,
+        f64::sin,
+        2,
+    )?;
+    let u_cos64 = check_f64_pair(
+        "cos_f64",
+        &trig64,
+        cos_f64_into,
+        cos_f64_in_place,
+        f64::cos,
+        2,
+    )?;
+    let u_tanh64 = check_f64_pair(
+        "tanh_f64",
+        &tanh64,
+        tanh_f64_into,
+        tanh_f64_in_place,
+        f64::tanh,
+        2,
+    )?;
+    let u_erf64 = check_f64_pair(
+        "erf_f64",
+        &erf64,
+        erf_f64_into,
+        erf_f64_in_place,
+        scalar_ref_erf_f64,
+        2,
+    )?;
+    let u_erfc64 = check_f64_pair(
+        "erfc_f64",
+        &erfc64,
+        erfc_f64_into,
+        erfc_f64_in_place,
+        scalar_ref_erfc_f64,
+        3,
+    )?;
+
+    let mut sc_s64 = vec![0.0_f64; n];
+    let mut sc_c64 = vec![0.0_f64; n];
+    let mut sep_s64 = vec![0.0_f64; n];
+    let mut sep_c64 = vec![0.0_f64; n];
+    sincos_f64_into(&trig64, &mut sc_s64, &mut sc_c64)
+        .map_err(|e| format!("sincos_f64_into: {e}"))?;
+    sin_f64_into(&trig64, &mut sep_s64).map_err(|e| format!("sin_f64_into: {e}"))?;
+    cos_f64_into(&trig64, &mut sep_c64).map_err(|e| format!("cos_f64_into: {e}"))?;
+    let mut u_sincos64 = 0_u64;
+    for i in 0..n {
+        if sc_s64[i].to_bits() != sep_s64[i].to_bits()
+            || sc_c64[i].to_bits() != sep_c64[i].to_bits()
+        {
+            return Err(format!("sincos_f64: bitwise parity mismatch at {i}"));
+        }
+        let (rs, rc) = trig64[i].sin_cos();
+        u_sincos64 = u_sincos64
+            .max(ulp_f64_vs_ref(sc_s64[i], rs)?)
+            .max(ulp_f64_vs_ref(sc_c64[i], rc)?);
+    }
+
+    let u_sin32 = check_f32_pair(
+        "sin_f32",
+        &trig32,
+        sin_f32_into,
+        sin_f32_in_place,
+        f64::sin,
+        0.999_999,
+    )?;
+    let u_cos32 = check_f32_pair(
+        "cos_f32",
+        &trig32,
+        cos_f32_into,
+        cos_f32_in_place,
+        f64::cos,
+        0.999_999,
+    )?;
+    let u_tanh32 = check_f32_pair(
+        "tanh_f32",
+        &tanh32,
+        tanh_f32_into,
+        tanh_f32_in_place,
+        f64::tanh,
+        0.999_999,
+    )?;
+    let u_erf32 = check_f32_pair(
+        "erf_f32",
+        &erf32,
+        erf_f32_into,
+        erf_f32_in_place,
+        scalar_ref_erf_f64,
+        0.999_999,
+    )?;
+    let u_erfc32 = check_f32_pair(
+        "erfc_f32",
+        &erfc32,
+        erfc_f32_into,
+        erfc_f32_in_place,
+        scalar_ref_erfc_f64,
+        0.999_999,
+    )?;
+
+    let mut sc_s32 = vec![0.0_f32; n];
+    let mut sc_c32 = vec![0.0_f32; n];
+    let mut sep_s32 = vec![0.0_f32; n];
+    let mut sep_c32 = vec![0.0_f32; n];
+    sincos_f32_into(&trig32, &mut sc_s32, &mut sc_c32)
+        .map_err(|e| format!("sincos_f32_into: {e}"))?;
+    sin_f32_into(&trig32, &mut sep_s32).map_err(|e| format!("sin_f32_into: {e}"))?;
+    cos_f32_into(&trig32, &mut sep_c32).map_err(|e| format!("cos_f32_into: {e}"))?;
+    let mut u_sincos32 = 0.0_f64;
+    for i in 0..n {
+        if sc_s32[i].to_bits() != sep_s32[i].to_bits()
+            || sc_c32[i].to_bits() != sep_c32[i].to_bits()
+        {
+            return Err(format!("sincos_f32: bitwise parity mismatch at {i}"));
+        }
+        let (rs, rc) = f64::from(trig32[i]).sin_cos();
+        u_sincos32 = u_sincos32
+            .max(ulp_f32_vs_f64_oracle(sc_s32[i], rs)?)
+            .max(ulp_f32_vs_f64_oracle(sc_c32[i], rc)?);
+    }
+
+    let max_ext64 = u_sin64
+        .max(u_cos64)
+        .max(u_sincos64)
+        .max(u_tanh64)
+        .max(u_erf64)
+        .max(u_erfc64);
+    let max_ext32 = u_sin32
+        .max(u_cos32)
+        .max(u_sincos32)
+        .max(u_tanh32)
+        .max(u_erf32)
+        .max(u_erfc32);
+
+    runner.record_oracle(
+        "VML Phase-3 22 f64/f32 ops (ULP oracle)",
+        format!(
+            "f64_max_ulp={max_ext64} (sin={u_sin64}, cos={u_cos64}, tanh={u_tanh64}, erf={u_erf64}, erfc={u_erfc64}), f32_max_ulp={max_ext32:.3}"
+        ),
+        max_ext32.max(max_ext64 as f64),
+        3.0,
+        max_ext32 < 1.0 && u_sincos64 <= 2,
     );
 
     if runner.bench_enabled() {
@@ -453,6 +631,132 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
         )?;
         runner.record_bench(
             "vml all 14 f32 ops (into+in_place) n=257",
+            t_ls,
+            t_ref,
+            Baseline::StdLibm,
+        );
+
+        let mut d64_b = vec![0.0_f64; n];
+        let mut ref64_b = vec![0.0_f64; n];
+        let (t_ls, t_ref) = pair(
+            1,
+            6,
+            8,
+            || {
+                sin_f64_into(black_box(&trig64), &mut d64).map_err(|e| e.to_string())?;
+                ip64.copy_from_slice(&trig64);
+                sin_f64_in_place(&mut ip64);
+                cos_f64_into(black_box(&trig64), &mut d64).map_err(|e| e.to_string())?;
+                ip64.copy_from_slice(&trig64);
+                cos_f64_in_place(&mut ip64);
+                sincos_f64_into(black_box(&trig64), &mut d64, &mut d64_b)
+                    .map_err(|e| e.to_string())?;
+                tanh_f64_into(black_box(&tanh64), &mut d64).map_err(|e| e.to_string())?;
+                ip64.copy_from_slice(&tanh64);
+                tanh_f64_in_place(&mut ip64);
+                erf_f64_into(black_box(&erf64), &mut d64).map_err(|e| e.to_string())?;
+                ip64.copy_from_slice(&erf64);
+                erf_f64_in_place(&mut ip64);
+                erfc_f64_into(black_box(&erfc64), &mut d64).map_err(|e| e.to_string())?;
+                ip64.copy_from_slice(&erfc64);
+                erfc_f64_in_place(&mut ip64);
+                black_box((&d64, &d64_b, &ip64));
+                Ok(())
+            },
+            || {
+                for (&x, y) in black_box(&trig64).iter().zip(ref64.iter_mut()) {
+                    *y = x.sin();
+                }
+                for (&x, y) in black_box(&trig64).iter().zip(ref64.iter_mut()) {
+                    *y = x.cos();
+                }
+                for ((&x, ys), yc) in black_box(&trig64)
+                    .iter()
+                    .zip(ref64.iter_mut())
+                    .zip(ref64_b.iter_mut())
+                {
+                    let (s, c) = x.sin_cos();
+                    *ys = s;
+                    *yc = c;
+                }
+                for (&x, y) in black_box(&tanh64).iter().zip(ref64.iter_mut()) {
+                    *y = x.tanh();
+                }
+                for (&x, y) in black_box(&erf64).iter().zip(ref64.iter_mut()) {
+                    *y = scalar_ref_erf_f64(x);
+                }
+                for (&x, y) in black_box(&erfc64).iter().zip(ref64.iter_mut()) {
+                    *y = scalar_ref_erfc_f64(x);
+                }
+                black_box((&ref64, &ref64_b));
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "vml phase-3 11 f64 ops (trig/tanh/erf/erfc) n=257",
+            t_ls,
+            t_ref,
+            Baseline::StdLibm,
+        );
+
+        let mut d32_b = vec![0.0_f32; n];
+        let mut ref32_b = vec![0.0_f32; n];
+        let (t_ls, t_ref) = pair(
+            1,
+            6,
+            8,
+            || {
+                sin_f32_into(black_box(&trig32), &mut d32).map_err(|e| e.to_string())?;
+                ip32.copy_from_slice(&trig32);
+                sin_f32_in_place(&mut ip32);
+                cos_f32_into(black_box(&trig32), &mut d32).map_err(|e| e.to_string())?;
+                ip32.copy_from_slice(&trig32);
+                cos_f32_in_place(&mut ip32);
+                sincos_f32_into(black_box(&trig32), &mut d32, &mut d32_b)
+                    .map_err(|e| e.to_string())?;
+                tanh_f32_into(black_box(&tanh32), &mut d32).map_err(|e| e.to_string())?;
+                ip32.copy_from_slice(&tanh32);
+                tanh_f32_in_place(&mut ip32);
+                erf_f32_into(black_box(&erf32), &mut d32).map_err(|e| e.to_string())?;
+                ip32.copy_from_slice(&erf32);
+                erf_f32_in_place(&mut ip32);
+                erfc_f32_into(black_box(&erfc32), &mut d32).map_err(|e| e.to_string())?;
+                ip32.copy_from_slice(&erfc32);
+                erfc_f32_in_place(&mut ip32);
+                black_box((&d32, &d32_b, &ip32));
+                Ok(())
+            },
+            || {
+                for (&x, y) in black_box(&trig32).iter().zip(ref32.iter_mut()) {
+                    *y = x.sin();
+                }
+                for (&x, y) in black_box(&trig32).iter().zip(ref32.iter_mut()) {
+                    *y = x.cos();
+                }
+                for ((&x, ys), yc) in black_box(&trig32)
+                    .iter()
+                    .zip(ref32.iter_mut())
+                    .zip(ref32_b.iter_mut())
+                {
+                    let (s, c) = x.sin_cos();
+                    *ys = s;
+                    *yc = c;
+                }
+                for (&x, y) in black_box(&tanh32).iter().zip(ref32.iter_mut()) {
+                    *y = x.tanh();
+                }
+                for (&x, y) in black_box(&erf32).iter().zip(ref32.iter_mut()) {
+                    *y = scalar_ref_erf_f32(x);
+                }
+                for (&x, y) in black_box(&erfc32).iter().zip(ref32.iter_mut()) {
+                    *y = scalar_ref_erfc_f32(x);
+                }
+                black_box((&ref32, &ref32_b));
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "vml phase-3 11 f32 ops (trig/tanh/erf/erfc) n=257",
             t_ls,
             t_ref,
             Baseline::StdLibm,

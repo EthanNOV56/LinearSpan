@@ -1,8 +1,9 @@
 # linearspan-sparse
 
 Solve sparse and banded linear systems in pure Rust. This crate provides CSR
-and CSC storage, sparse matrix products, AMD ordering, sparse and banded
-Cholesky factorizations, Jacobi-preconditioned conjugate gradient (PCG), and
+and CSC storage, sparse matrix products, AMD and COLAMD fill-reducing
+orderings, sparse and banded Cholesky factorizations, nonsymmetric sparse LU
+factorization (`SparseLu`), Jacobi-preconditioned conjugate gradient (PCG), and
 the Takahashi trace for banded systems.
 
 The example targets 0.1. For a source checkout, point each
@@ -146,5 +147,65 @@ fn main() -> linearspan_core::Result<()> {
 For LinearSpan's own `amd_order`, `estimated_lnz()` includes the diagonal,
 so subtract the dimension for a strict count. Solver memory also includes
 the matrix, indices, permutations, work buffers and any separate diagonal.
+
+## Nonsymmetric sparse LU factorization and COLAMD ordering
+
+For general nonsymmetric square CSC matrices, `colamd_order` and
+`colamd_order_csc` compute fill-reducing column permutations (`ColamdOrder`)
+over the bipartite quotient graph without forming `A^T A`. `SymbolicSparseLu`
+caches the column permutation and sparsity pattern for repeated factorizations,
+while `SparseLu` computes a left-looking Gilbert–Peierls factorization
+`P D_r A D_c Q = L U` with Eisenstat–Liu symmetric pruning, threshold partial
+pivoting (default `pivot_tol = 0.1`, strict partial pivoting at `1.0`),
+automatic power-of-two binary equilibration on extreme scales, exact-compensated
+`log_abs_det()` and `det_sign()`, and zero-allocation `solve_into`,
+`solve_transpose_into`, and `solve_mat_into`.
+
+On `refactor_into`, upfront dimension, `pivot_tol`, pattern-mismatch, or
+workspace-allocation errors preserve the prior valid factorization; if numeric
+elimination fails (e.g. `Error::SingularMatrix`), the factor is marked invalid
+(`log_abs_det()` returns `NaN`, `det_sign()` returns `0`, and subsequent solves
+fail closed with `Error::InvalidInput`) until a later `refactor_into` succeeds.
+
+```rust
+use linearspan_core::{Result, Workspace};
+use linearspan_sparse::{CscMat, SparseLu, SymbolicSparseLu, colamd_order_csc};
+
+fn main() -> Result<()> {
+    let a1 = CscMat::from_triplets(2, 2, &[
+        (0, 0, 2.0), (0, 1, 3.0),
+        (1, 0, 1.0), (1, 1, 4.0),
+    ])?;
+    let a2 = CscMat::from_triplets(2, 2, &[
+        (0, 0, 3.0), (0, 1, 1.0),
+        (1, 0, 2.0), (1, 1, 5.0),
+    ])?;
+
+    let order = colamd_order_csc(a1.as_view())?;
+    assert_eq!(order.len(), 2);
+
+    let sym = SymbolicSparseLu::analyze(&a1)?;
+    let mut ws = Workspace::with_capacity_bytes(
+        sym.factor_workspace_bytes()?.max(sym.solve_workspace_bytes()?),
+    )?;
+    let mut lu = SparseLu::factor_with_symbolic(&sym, a1.as_view(), 0.1, &mut ws)?;
+    assert_eq!(lu.det_sign(), 1);
+    assert!((lu.log_abs_det() - 5.0_f64.ln()).abs() < 1e-13);
+
+    // Refactor in place on the same CSC sparsity pattern.
+    lu.refactor_into(a2.as_view(), 0.1, &mut ws)?;
+    assert_eq!(lu.det_sign(), 1);
+    assert!((lu.log_abs_det() - 13.0_f64.ln()).abs() < 1e-13);
+
+    let mut x = [0.0; 2];
+    lu.solve_into(&[5.0, 12.0], &mut x, &mut ws)?;
+    assert!((x[0] - 1.0).abs() < 1e-12 && (x[1] - 2.0).abs() < 1e-12);
+
+    let mut xt = [0.0; 2];
+    lu.solve_transpose_into(&[7.0, 11.0], &mut xt, &mut ws)?;
+    assert!((xt[0] - 1.0).abs() < 1e-12 && (xt[1] - 2.0).abs() < 1e-12);
+    Ok(())
+}
+```
 
 Requires Rust 1.89 or later. Licensed under MIT or Apache-2.0 at your option.

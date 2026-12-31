@@ -40,11 +40,16 @@ mod pivot;
 mod pivot_tests;
 mod refine;
 mod tile;
+mod update;
 
 pub use self::equilibrated::{CholeskyJitterPolicy, EquilibratedCholesky};
 pub use packed::{
     cholesky_packed_lower_in_place, packed_lower_len, trsv_packed_lower_in_place,
     trsv_packed_lower_t_in_place,
+};
+pub use update::{
+    cholesky_rank1_downdate_in_place, cholesky_rank1_update_in_place,
+    cholesky_rank1_workspace_bytes,
 };
 
 /// Dimension threshold at or below which Cholesky uses the unblocked fast path directly.
@@ -1128,6 +1133,45 @@ impl Cholesky {
         let mut acc = ExactAccumulator::new();
         (0..self.dim()).for_each(|i| acc.add(self.l[(i, i)].ln()));
         2.0 * acc.finalize()
+    }
+
+    /// Update this Cholesky factorization $L L^\top$ in place to the factor $L' L'^\top$ of
+    /// $A + \alpha x x^\top$ ($\alpha \ge 0$), performing strictly `0` heap allocations when `ws`
+    /// holds at least [`cholesky_rank1_workspace_bytes`]`(self.dim())` bytes (or after warm-up).
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`cholesky_rank1_update_in_place`]. Every error leaves `self`
+    /// completely unmodified.
+    #[inline]
+    pub fn rank1_update_in_place(
+        &mut self,
+        x: ColRef<'_, f64>,
+        alpha: f64,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        cholesky_rank1_update_in_place(self.l.as_mut(), x.as_slice(), alpha, ws)
+    }
+
+    /// Downdate this Cholesky factorization $L L^\top$ in place to the factor $L' L'^\top$ of
+    /// $A - \alpha x x^\top$ ($\alpha \ge 0$), performing strictly `0` heap allocations when `ws`
+    /// holds at least [`cholesky_rank1_workspace_bytes`]`(self.dim())` bytes (or after warm-up).
+    ///
+    /// Fails closed with [`Error::NotPositiveDefinite`] and leaves `self` completely unmodified
+    /// whenever $A - \alpha x x^\top$ is not strictly positive definite.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`cholesky_rank1_downdate_in_place`]. Every error leaves `self`
+    /// completely unmodified.
+    #[inline]
+    pub fn rank1_downdate_in_place(
+        &mut self,
+        x: ColRef<'_, f64>,
+        alpha: f64,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        cholesky_rank1_downdate_in_place(self.l.as_mut(), x.as_slice(), alpha, ws)
     }
 }
 

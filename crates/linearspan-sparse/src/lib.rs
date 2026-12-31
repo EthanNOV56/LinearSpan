@@ -20,6 +20,15 @@
 //!   [`SparseCholesky::selected_inverse_into`], [`SparseCholesky::inverse_diag`],
 //!   [`SparseCholesky::inverse_diag_into`], [`sparse_spd_trace_ainv_b`], and
 //!   [`sparse_spd_trace_ainv_b_with_workspace`]).
+//! - **Column approximate minimum-degree ordering and nonsymmetric sparse LU factorization:**
+//!   [`ColamdOrder`], [`colamd_order`], and [`colamd_order_csc`] compute fill-reducing column
+//!   permutations; [`SymbolicSparseLu`] and [`SparseLu`] separate symbolic pattern analysis from
+//!   left-looking threshold-pivoted $P D_r A D_c Q = L U$ factorization, zero-allocation numeric
+//!   refactorization ([`SparseLu::factor_with_symbolic`], [`SparseLu::refactor_into`]), direct,
+//!   transposed, and multi-RHS solves ([`SparseLu::solve`], [`SparseLu::solve_transpose`],
+//!   [`SparseLu::solve_mat`], [`SparseLu::solve_into`], [`SparseLu::solve_transpose_into`],
+//!   [`SparseLu::solve_mat_into`]), and exact-compensated log-determinant evaluation
+//!   ([`SparseLu::log_abs_det`], [`SparseLu::det_sign`]).
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -38,9 +47,11 @@
 pub mod amd;
 pub mod banded;
 pub mod cholesky;
+pub mod colamd;
 pub mod csc;
 pub mod csr;
 mod equilibration;
+pub mod lu;
 pub mod pcg;
 pub mod spmv;
 
@@ -56,8 +67,10 @@ pub use cholesky::{
     SparseCholesky, SparseSelInv, SymbolicSparseCholesky, sparse_spd_trace_ainv_b,
     sparse_spd_trace_ainv_b_with_workspace,
 };
+pub use colamd::{ColamdOrder, colamd_order, colamd_order_csc};
 pub use csc::{CscMat, CscView};
 pub use csr::{CsrMat, CsrView};
+pub use lu::{SparseLu, SymbolicSparseLu};
 pub use pcg::{
     pcg_op_workspace_bytes, pcg_workspace_bytes, solve_spd_cg_into, solve_spd_cg_op_into,
     solve_spd_cg_op_unpreconditioned_into,

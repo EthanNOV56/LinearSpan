@@ -22,6 +22,7 @@ pub mod matrix_eq;
 pub mod projector;
 pub mod qr;
 pub mod qr_small;
+pub mod randomized;
 mod reuse;
 mod scaled;
 pub mod schur;
@@ -34,7 +35,9 @@ pub mod woodbury;
 
 pub use cholesky::{
     Cholesky, CholeskyJitterPolicy, EquilibratedCholesky, cholesky_packed_lower_in_place,
-    packed_lower_len, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+    cholesky_rank1_downdate_in_place, cholesky_rank1_update_in_place,
+    cholesky_rank1_workspace_bytes, packed_lower_len, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place,
 };
 pub use lu::{EquilibratedLu, Lu};
 pub use matrix_eq::{
@@ -53,6 +56,9 @@ pub use qr_small::{
     GivensQrState, SmallQr, WeightedMgsBasis, givens_qr_merge_in_place,
     givens_qr_update_row_in_place, orthonormal_basis, scale_upper_col_pow2_in_place,
     weighted_mgs_project,
+};
+pub use randomized::{
+    RandomizedSvd, RandomizedSvdBuffer, RandomizedSymEig, RandomizedSymEigBuffer,
 };
 pub use schur::{RealSchur, real_eigenvalues};
 pub use svd::{ThinSvd, ThinSvdBuffer};

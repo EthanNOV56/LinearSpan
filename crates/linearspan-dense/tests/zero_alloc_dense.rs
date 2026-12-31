@@ -12,12 +12,14 @@ use linearspan_blas::gemm;
 use linearspan_core::{Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, Workspace};
 use linearspan_dense::{
     Cholesky, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu, GenSymEig,
-    GivensQrState, IndicatorSubspace, Lu, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer,
-    UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis, WeightedOrthogonalProjector,
-    cholesky_packed_lower_in_place, durbin_toeplitz_into, durbin_toeplitz_workspace_bytes,
-    givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao_into, kronecker_into,
-    merge_triangular_qr_into, packed_lower_len, scale_upper_col_pow2_in_place,
-    solve_discrete_lyapunov_into, solve_symmetric_toeplitz_into,
+    GivensQrState, IndicatorSubspace, Lu, RandomizedSvd, RandomizedSvdBuffer, RandomizedSymEig,
+    RandomizedSymEigBuffer, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr,
+    UnpivotedQrBuffer, WeightedMgsBasis, WeightedOrthogonalProjector,
+    cholesky_packed_lower_in_place, cholesky_rank1_downdate_in_place,
+    cholesky_rank1_update_in_place, cholesky_rank1_workspace_bytes, durbin_toeplitz_into,
+    durbin_toeplitz_workspace_bytes, givens_qr_merge_in_place, givens_qr_update_row_in_place,
+    khatri_rao_into, kronecker_into, merge_triangular_qr_into, packed_lower_len,
+    scale_upper_col_pow2_in_place, solve_discrete_lyapunov_into, solve_symmetric_toeplitz_into,
     symmetric_toeplitz_workspace_bytes, triangular_qr_merge_workspace_bytes,
     triangular_qr_panel_workspace_bytes, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
     update_triangular_qr_panel_in_place,
@@ -1084,6 +1086,7 @@ fn main() {
     check_wave3b_values_only_zero_alloc();
     check_lu_fringe_and_wide_panel_zero_alloc();
     check_wave4_projector_and_small_qr_frame_zero_alloc();
+    check_issue58_rand_and_chol_update_zero_alloc();
 }
 
 #[cfg(test)]
@@ -2399,5 +2402,357 @@ fn check_wave4_projector_and_small_qr_frame_zero_alloc() {
             before,
             "ColPivQr::factor_into allocated for 50000x{p_tall}"
         );
+    }
+}
+
+#[cfg(test)]
+fn check_issue58_rand_and_chol_update_zero_alloc() {
+    // 1. Cholesky rank-1 update & downdate (`cholesky_rank1_*_in_place` and
+    //    `Cholesky::rank1_*_in_place`): pre-sized via `cholesky_rank1_workspace_bytes(n)` AND
+    //    warmed via `alpha == 0.0` no-op, across ordinary + `1e±150` scales and ColMajor/RowMajor.
+    let chol_sizes: &[usize] = if cfg!(miri) { &[1, 7] } else { &[1, 7, 16, 48] };
+    for &n in chol_sizes {
+        let base_a = Mat::from_fn(n, n, |i, j| {
+            if i == j {
+                (n as f64) * 0.5 + 4.0
+            } else {
+                let lo = i.min(j);
+                let hi = i.max(j);
+                (((lo * 11 + hi * 7 + 3) % 19) as f64 - 9.0) * 0.02
+            }
+        });
+        let base_chol = Cholesky::factor(base_a.as_ref()).unwrap();
+        let base_l = base_chol.lower_factor().to_owned();
+        let base_x: Vec<f64> = (0..n)
+            .map(|i| (((i * 13 + 5) % 17) as f64 - 8.0) * 0.05)
+            .collect();
+
+        for &scale in &[1.0_f64, 1.0e-150, 1.0e150] {
+            let l_src_cm = Mat::from_fn(
+                n,
+                n,
+                |i, j| {
+                    if i >= j { base_l[(i, j)] * scale } else { 0.0 }
+                },
+            );
+            let l_src_rm = l_src_cm.to_row_major();
+            let x_scaled: Vec<f64> = base_x.iter().map(|&v| v * scale).collect();
+            let x_col = Col::from_slice(&x_scaled);
+
+            // (a) First-call zero-alloc via `cholesky_rank1_workspace_bytes(n)` for ColMajor & RowMajor.
+            let needed = cholesky_rank1_workspace_bytes(n).unwrap();
+            let mut ws_sized = Workspace::with_capacity_bytes(needed).unwrap();
+            let cap_sized = ws_sized.capacity_bytes();
+            let mut l_cm = l_src_cm.clone();
+            let mut l_rm = l_src_rm.clone();
+
+            let before = snapshot();
+            for _ in 0..4 {
+                l_cm.as_mut().copy_from(l_src_cm.as_ref()).unwrap();
+                cholesky_rank1_update_in_place(l_cm.as_mut(), &x_scaled, 1.5, &mut ws_sized)
+                    .unwrap();
+                cholesky_rank1_downdate_in_place(l_cm.as_mut(), &x_scaled, 1.5, &mut ws_sized)
+                    .unwrap();
+
+                l_rm.as_mut().copy_from(l_src_rm.as_ref()).unwrap();
+                cholesky_rank1_update_in_place(l_rm.as_mut(), &x_scaled, 1.5, &mut ws_sized)
+                    .unwrap();
+                cholesky_rank1_downdate_in_place(l_rm.as_mut(), &x_scaled, 1.5, &mut ws_sized)
+                    .unwrap();
+            }
+            assert_eq!(
+                snapshot(),
+                before,
+                "cholesky_rank1_*_in_place pre-sized allocated (n={n}, scale={scale:e})"
+            );
+            assert_eq!(ws_sized.capacity_bytes(), cap_sized);
+
+            // (b) Warmed via `alpha == 0.0` no-op on a fresh `Workspace::new()`.
+            let mut ws_noop = Workspace::new();
+            l_cm.as_mut().copy_from(l_src_cm.as_ref()).unwrap();
+            cholesky_rank1_update_in_place(l_cm.as_mut(), &x_scaled, 0.0, &mut ws_noop).unwrap();
+            let cap_noop = ws_noop.capacity_bytes();
+            assert!(cap_noop >= needed);
+
+            let before_noop = snapshot();
+            for _ in 0..4 {
+                l_cm.as_mut().copy_from(l_src_cm.as_ref()).unwrap();
+                cholesky_rank1_update_in_place(l_cm.as_mut(), &x_scaled, 0.75, &mut ws_noop)
+                    .unwrap();
+                cholesky_rank1_downdate_in_place(l_cm.as_mut(), &x_scaled, 0.75, &mut ws_noop)
+                    .unwrap();
+            }
+            assert_eq!(
+                snapshot(),
+                before_noop,
+                "cholesky_rank1_*_in_place after alpha==0 warm-up allocated (n={n}, scale={scale:e})"
+            );
+            assert_eq!(ws_noop.capacity_bytes(), cap_noop);
+
+            // (c) `Cholesky::rank1_update_in_place` and `Cholesky::rank1_downdate_in_place`
+            //     (ordinary scale, since `Cholesky::factor` squares `1e±150` -> `1e±300` which is
+            //     also valid!).
+            let a_scaled = Mat::from_fn(n, n, |i, j| base_a[(i, j)] * scale * scale);
+            if let Ok(mut chol_obj) = Cholesky::factor(a_scaled.as_ref()) {
+                let mut ws_obj = Workspace::new();
+                chol_obj
+                    .rank1_downdate_in_place(x_col.as_ref(), 0.0, &mut ws_obj)
+                    .unwrap();
+                let cap_obj = ws_obj.capacity_bytes();
+                let before_obj = snapshot();
+                for _ in 0..4 {
+                    chol_obj
+                        .rank1_update_in_place(x_col.as_ref(), 1.25, &mut ws_obj)
+                        .unwrap();
+                    chol_obj
+                        .rank1_downdate_in_place(x_col.as_ref(), 1.25, &mut ws_obj)
+                        .unwrap();
+                }
+                assert_eq!(
+                    snapshot(),
+                    before_obj,
+                    "Cholesky::rank1_*_in_place allocated (n={n}, scale={scale:e})"
+                );
+                assert_eq!(ws_obj.capacity_bytes(), cap_obj);
+            }
+        }
+    }
+
+    // 2. `RandomizedSvd::factor_into`: warmed on `Mat::zeros`, then dense (tall, wide, and
+    //    full-rank short-circuit), rank-deficient, and `1e±300` inputs under `Par::Seq` and
+    //    `Par::Threads(2).with_batch(...)`.
+    let svd_cases: &[(usize, usize, usize, usize, usize)] = if cfg!(miri) {
+        &[(24, 14, 4, 4, 1), (14, 24, 4, 4, 1), (10, 8, 5, 5, 1)]
+    } else {
+        &[
+            (96, 40, 8, 6, 2),
+            (40, 96, 8, 6, 2),
+            (64, 48, 6, 6, 0),
+            (24, 20, 10, 12, 1), // ell == min_dim exact short-circuit
+        ]
+    };
+
+    for &(m, n, rank, oversampling, n_power_iters) in svd_cases {
+        let zero = Mat::zeros(m, n);
+        let dense = Mat::from_fn(m, n, |i, j| {
+            let v = (((i * 37 + j * 19 + i * j * 7) % 1013) as f64 - 506.0) / 512.0;
+            if i == j { v + 3.0 } else { v }
+        });
+        let rank_def = Mat::from_fn(m, n, |i, j| {
+            let a1 = ((i % 11) as f64 - 5.0) * 0.25;
+            let b1 = ((j % 7) as f64 - 3.0) * 0.5;
+            let a2 = ((i * 3 + 1) as f64 * 0.1).sin();
+            let b2 = ((j * 5 + 2) as f64 * 0.1).cos();
+            a1 * b1 + a2 * b2
+        });
+        let tiny = Mat::from_fn(m, n, |i, j| dense[(i, j)] * 1.0e-300);
+        let huge = Mat::from_fn(m, n, |i, j| dense[(i, j)] * 1.0e300);
+        let panels = [&dense, &rank_def, &tiny, &huge, &zero];
+
+        // Sequential zero-alloc after `Mat::zeros` warm-up.
+        let mut buf_seq = RandomizedSvdBuffer::new();
+        let mut ws_seq = Workspace::new();
+        RandomizedSvd::factor_into(
+            zero.as_ref(),
+            rank,
+            oversampling,
+            n_power_iters,
+            42,
+            Par::Seq,
+            &mut buf_seq,
+            &mut ws_seq,
+        )
+        .unwrap();
+        let cap_seq = ws_seq.capacity_bytes();
+
+        let before = snapshot();
+        for panel in panels {
+            let f = RandomizedSvd::factor_into(
+                panel.as_ref(),
+                rank,
+                oversampling,
+                n_power_iters,
+                42,
+                Par::Seq,
+                &mut buf_seq,
+                &mut ws_seq,
+            )
+            .unwrap();
+            assert_eq!(f.rank(), rank);
+            assert!(f.singular_values().iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "RandomizedSvd::factor_into Seq allocated ({m}x{n}, k={rank}, p={oversampling}, q={n_power_iters})"
+        );
+        assert_eq!(ws_seq.capacity_bytes(), cap_seq);
+
+        // Parallel batched zero-alloc under `Par::Threads(2).with_batch(...)`.
+        let mut buf_par = RandomizedSvdBuffer::new();
+        let mut ws_par = Workspace::new();
+        Par::Threads(2)
+            .with_batch(|batch| -> linearspan_core::Result<()> {
+                RandomizedSvd::factor_into(
+                    zero.as_ref(),
+                    rank,
+                    oversampling,
+                    n_power_iters,
+                    42,
+                    batch,
+                    &mut buf_par,
+                    &mut ws_par,
+                )?;
+                let cap_par = ws_par.capacity_bytes();
+                let before_par = snapshot();
+                for panel in panels {
+                    let f = RandomizedSvd::factor_into(
+                        panel.as_ref(),
+                        rank,
+                        oversampling,
+                        n_power_iters,
+                        42,
+                        batch,
+                        &mut buf_par,
+                        &mut ws_par,
+                    )?;
+                    assert_eq!(f.rank(), rank);
+                    assert!(f.singular_values().iter().all(|v| v.is_finite()));
+                }
+                assert_eq!(
+                    snapshot(),
+                    before_par,
+                    "RandomizedSvd::factor_into Threads(2) batch allocated ({m}x{n}, k={rank}, p={oversampling}, q={n_power_iters})"
+                );
+                assert_eq!(ws_par.capacity_bytes(), cap_par);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // 3. `RandomizedSymEig::factor_into`: warmed on `Mat::zeros`, then symmetric, asymmetric,
+    //    indefinite, and `1e±300` inputs under `Par::Seq` and `Par::Threads(2).with_batch(...)`.
+    let eig_cases: &[(usize, usize, usize, usize)] = if cfg!(miri) {
+        &[(20, 4, 4, 1), (10, 5, 6, 1)]
+    } else {
+        &[
+            (80, 8, 8, 2),
+            (64, 6, 6, 0),
+            (20, 10, 12, 1), // ell == n exact short-circuit
+        ]
+    };
+
+    for &(n, rank, oversampling, n_power_iters) in eig_cases {
+        let zero = Mat::zeros(n, n);
+        let sym_spd = Mat::from_fn(n, n, |i, j| {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            let v = (((lo * 41 + hi * 17 + 5) % 997) as f64 - 498.0) / 512.0;
+            if i == j { v + 5.0 } else { v }
+        });
+        let asym = Mat::from_fn(n, n, |i, j| {
+            let sym_part = sym_spd[(i, j)];
+            let skew = if i < j {
+                0.35
+            } else if i > j {
+                -0.35
+            } else {
+                0.0
+            };
+            sym_part + skew
+        });
+        let indef = Mat::from_fn(n, n, |i, j| {
+            let lo = i.min(j);
+            let hi = i.max(j);
+            let v = (((lo * 29 + hi * 53 + 7) % 991) as f64 - 495.0) / 256.0;
+            if i == j {
+                if i % 2 == 0 { 4.0 + v } else { -4.0 - v }
+            } else {
+                v
+            }
+        });
+        let tiny = Mat::from_fn(n, n, |i, j| indef[(i, j)] * 1.0e-300);
+        let huge = Mat::from_fn(n, n, |i, j| indef[(i, j)] * 1.0e300);
+        let panels = [&sym_spd, &asym, &indef, &tiny, &huge, &zero];
+
+        // Sequential zero-alloc after `Mat::zeros` warm-up.
+        let mut buf_seq = RandomizedSymEigBuffer::new();
+        let mut ws_seq = Workspace::new();
+        RandomizedSymEig::factor_into(
+            zero.as_ref(),
+            rank,
+            oversampling,
+            n_power_iters,
+            77,
+            Par::Seq,
+            &mut buf_seq,
+            &mut ws_seq,
+        )
+        .unwrap();
+        let cap_seq = ws_seq.capacity_bytes();
+
+        let before = snapshot();
+        for panel in panels {
+            let f = RandomizedSymEig::factor_into(
+                panel.as_ref(),
+                rank,
+                oversampling,
+                n_power_iters,
+                77,
+                Par::Seq,
+                &mut buf_seq,
+                &mut ws_seq,
+            )
+            .unwrap();
+            assert_eq!(f.rank(), rank);
+            assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "RandomizedSymEig::factor_into Seq allocated (n={n}, k={rank}, p={oversampling}, q={n_power_iters})"
+        );
+        assert_eq!(ws_seq.capacity_bytes(), cap_seq);
+
+        // Parallel batched zero-alloc under `Par::Threads(2).with_batch(...)`.
+        let mut buf_par = RandomizedSymEigBuffer::new();
+        let mut ws_par = Workspace::new();
+        Par::Threads(2)
+            .with_batch(|batch| -> linearspan_core::Result<()> {
+                RandomizedSymEig::factor_into(
+                    zero.as_ref(),
+                    rank,
+                    oversampling,
+                    n_power_iters,
+                    77,
+                    batch,
+                    &mut buf_par,
+                    &mut ws_par,
+                )?;
+                let cap_par = ws_par.capacity_bytes();
+                let before_par = snapshot();
+                for panel in panels {
+                    let f = RandomizedSymEig::factor_into(
+                        panel.as_ref(),
+                        rank,
+                        oversampling,
+                        n_power_iters,
+                        77,
+                        batch,
+                        &mut buf_par,
+                        &mut ws_par,
+                    )?;
+                    assert_eq!(f.rank(), rank);
+                    assert!(f.eigenvalues().iter().all(|v| v.is_finite()));
+                }
+                assert_eq!(
+                    snapshot(),
+                    before_par,
+                    "RandomizedSymEig::factor_into Threads(2) batch allocated (n={n}, k={rank}, p={oversampling}, q={n_power_iters})"
+                );
+                assert_eq!(ws_par.capacity_bytes(), cap_par);
+                Ok(())
+            })
+            .unwrap();
     }
 }

@@ -2,7 +2,10 @@
 
 mod extended;
 mod fft;
+mod randomized;
+mod sparse_lu;
 mod vml;
+mod vml_ext;
 mod wave4;
 
 use std::io::Write;
@@ -1020,5 +1023,8 @@ pub(crate) fn run() -> Result<bool, String> {
     wave4::run_wave4_exact_and_scipy_oracles()?;
     fft::run_fft_scipy_oracles()?;
     vml::run_vml_scipy_oracles()?;
+    vml_ext::run_vml_ext_oracles()?;
+    sparse_lu::run_sparse_lu_oracles()?;
+    randomized::run_randomized_and_rank1_oracles()?;
     Ok(true)
 }

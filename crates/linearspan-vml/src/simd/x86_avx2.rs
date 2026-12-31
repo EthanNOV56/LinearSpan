@@ -22,20 +22,21 @@ use std::arch::x86_64::{
     _mm256_add_ps, _mm256_and_pd, _mm256_and_ps, _mm256_and_si256, _mm256_blendv_pd,
     _mm256_blendv_ps, _mm256_castpd_si256, _mm256_castpd128_pd256, _mm256_castps_si256,
     _mm256_castps128_ps256, _mm256_castsi256_pd, _mm256_castsi256_ps, _mm256_castsi256_si128,
-    _mm256_cmp_pd, _mm256_cmp_ps, _mm256_cvtepi32_ps, _mm256_extracti128_si256, _mm256_fmadd_pd,
-    _mm256_fmadd_ps, _mm256_fnmadd_pd, _mm256_fnmadd_ps, _mm256_insertf128_pd,
-    _mm256_insertf128_ps, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_movemask_pd, _mm256_movemask_ps,
-    _mm256_mul_pd, _mm256_mul_ps, _mm256_or_pd, _mm256_or_ps, _mm256_permute2f128_pd,
-    _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_set1_pd,
-    _mm256_set1_ps, _mm256_slli_epi32, _mm256_slli_epi64, _mm256_sqrt_pd, _mm256_sqrt_ps,
-    _mm256_srli_epi32, _mm256_srli_epi64, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_epi32,
-    _mm256_sub_epi64, _mm256_sub_pd, _mm256_sub_ps, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
-    _mm256_xor_pd, _mm256_xor_ps,
+    _mm256_cmp_pd, _mm256_cmp_ps, _mm256_cvtepi32_ps, _mm256_div_pd, _mm256_div_ps,
+    _mm256_extracti128_si256, _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_fnmadd_pd, _mm256_fnmadd_ps,
+    _mm256_insertf128_pd, _mm256_insertf128_ps, _mm256_loadu_pd, _mm256_loadu_ps,
+    _mm256_movemask_pd, _mm256_movemask_ps, _mm256_mul_pd, _mm256_mul_ps, _mm256_or_pd,
+    _mm256_or_ps, _mm256_permute2f128_pd, _mm256_permutevar8x32_ps, _mm256_set1_epi32,
+    _mm256_set1_epi64x, _mm256_set1_pd, _mm256_set1_ps, _mm256_slli_epi32, _mm256_slli_epi64,
+    _mm256_sqrt_pd, _mm256_sqrt_ps, _mm256_srli_epi32, _mm256_srli_epi64, _mm256_storeu_pd,
+    _mm256_storeu_ps, _mm256_sub_epi32, _mm256_sub_epi64, _mm256_sub_pd, _mm256_sub_ps,
+    _mm256_unpackhi_pd, _mm256_unpacklo_pd, _mm256_xor_pd, _mm256_xor_ps, _mm256_xor_si256,
 };
 
 use super::scalar::{self, ScalarF32, ScalarF64};
 use super::{
-    BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryF32Op, UnaryF64Op,
+    BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryDualF32Op,
+    UnaryDualF64Op, UnaryF32Op, UnaryF64Op,
 };
 
 /// Runtime check for `x86_64` AVX2 + FMA support.
@@ -118,6 +119,12 @@ impl SimdFloat for Avx2F64 {
     }
 
     #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        Self(unsafe { _mm256_div_pd(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
     fn sqrt(self) -> Self {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
         Self(unsafe { _mm256_sqrt_pd(self.0) })
@@ -186,6 +193,12 @@ impl SimdFloat for Avx2F64 {
     fn bits_and(a: __m256i, b: __m256i) -> __m256i {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
         unsafe { _mm256_and_si256(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_xor(a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        unsafe { _mm256_xor_si256(a, b) }
     }
 
     #[inline(always)]
@@ -368,6 +381,12 @@ impl SimdFloat for Avx2F32 {
     }
 
     #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        Self(unsafe { _mm256_div_ps(self.0, rhs.0) })
+    }
+
+    #[inline(always)]
     fn sqrt(self) -> Self {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
         Self(unsafe { _mm256_sqrt_ps(self.0) })
@@ -433,6 +452,12 @@ impl SimdFloat for Avx2F32 {
     fn bits_and(a: __m256i, b: __m256i) -> __m256i {
         // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
         unsafe { _mm256_and_si256(a, b) }
+    }
+
+    #[inline(always)]
+    fn bits_xor(a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Only invoked inside `#[target_feature(enable = "avx2,fma")]` drivers; register-only.
+        unsafe { _mm256_xor_si256(a, b) }
     }
 
     #[inline(always)]
@@ -1229,4 +1254,130 @@ pub(crate) fn map_binary_f32_in_place<Op: BinaryF32Op>(base: &mut [f32], exp: &[
     }
     // SAFETY: `has_avx2_fma()` verified runtime AVX2+FMA support; slices are bounds-safe.
     unsafe { map_binary_f32_in_place_impl(base, exp, op) };
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn map_dual_f64_into_impl<Op: UnaryDualF64Op>(
+    src: &[f64],
+    dst0: &mut [f64],
+    dst1: &mut [f64],
+    op: Op,
+) {
+    let (s8, s_tail) = src.as_chunks::<8>();
+    let (a8, a_tail) = dst0.as_chunks_mut::<8>();
+    let (b8, b_tail) = dst1.as_chunks_mut::<8>();
+    for ((sb, ab), bb) in s8.iter().zip(a8).zip(b8) {
+        let sc = sb.as_chunks::<4>().0;
+        let ac = ab.as_chunks_mut::<4>().0;
+        let bc = bb.as_chunks_mut::<4>().0;
+        let ((r0a, r0b), (r1a, r1b)) =
+            op.eval_pair(Avx2F64(loadu_pd4(&sc[0])), Avx2F64(loadu_pd4(&sc[1])));
+        storeu_pd4(&mut ac[0], r0a.0);
+        storeu_pd4(&mut bc[0], r0b.0);
+        storeu_pd4(&mut ac[1], r1a.0);
+        storeu_pd4(&mut bc[1], r1b.0);
+    }
+    let (s4, s_final) = s_tail.as_chunks::<4>();
+    let (a4, a_final) = a_tail.as_chunks_mut::<4>();
+    let (b4, b_final) = b_tail.as_chunks_mut::<4>();
+    if let ([sc], [ac], [bc]) = (s4, a4, b4) {
+        let (ra, rb) = op.eval(Avx2F64(loadu_pd4(sc)));
+        storeu_pd4(ac, ra.0);
+        storeu_pd4(bc, rb.0);
+    }
+    for ((&x, ya), yb) in s_final.iter().zip(a_final).zip(b_final) {
+        let (ra, rb) = op.eval(ScalarF64(x));
+        *ya = ra.0;
+        *yb = rb.0;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+fn map_dual_f32_into_impl<Op: UnaryDualF32Op>(
+    src: &[f32],
+    dst0: &mut [f32],
+    dst1: &mut [f32],
+    op: Op,
+) {
+    let (s16, s_tail) = src.as_chunks::<16>();
+    let (a16, a_tail) = dst0.as_chunks_mut::<16>();
+    let (b16, b_tail) = dst1.as_chunks_mut::<16>();
+    for ((sb, ab), bb) in s16.iter().zip(a16).zip(b16) {
+        let sc = sb.as_chunks::<8>().0;
+        let ac = ab.as_chunks_mut::<8>().0;
+        let bc = bb.as_chunks_mut::<8>().0;
+        let ((r0a, r0b), (r1a, r1b)) =
+            op.eval_pair(Avx2F32(loadu_ps8(&sc[0])), Avx2F32(loadu_ps8(&sc[1])));
+        storeu_ps8(&mut ac[0], r0a.0);
+        storeu_ps8(&mut bc[0], r0b.0);
+        storeu_ps8(&mut ac[1], r1a.0);
+        storeu_ps8(&mut bc[1], r1b.0);
+    }
+    let (s8, s_final) = s_tail.as_chunks::<8>();
+    let (a8, a_final) = a_tail.as_chunks_mut::<8>();
+    let (b8, b_final) = b_tail.as_chunks_mut::<8>();
+    if let ([sc], [ac], [bc]) = (s8, a8, b8) {
+        let (ra, rb) = op.eval(Avx2F32(loadu_ps8(sc)));
+        storeu_ps8(ac, ra.0);
+        storeu_ps8(bc, rb.0);
+    }
+    for ((&x, ya), yb) in s_final.iter().zip(a_final).zip(b_final) {
+        let (ra, rb) = op.eval(ScalarF32(x));
+        *ya = ra.0;
+        *yb = rb.0;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn map_dual_f64_into_fallback<Op: UnaryDualF64Op>(
+    src: &[f64],
+    dst0: &mut [f64],
+    dst1: &mut [f64],
+    op: Op,
+) {
+    scalar::map_dual_f64_into(src, dst0, dst1, op);
+}
+
+#[cold]
+#[inline(never)]
+fn map_dual_f32_into_fallback<Op: UnaryDualF32Op>(
+    src: &[f32],
+    dst0: &mut [f32],
+    dst1: &mut [f32],
+    op: Op,
+) {
+    scalar::map_dual_f32_into(src, dst0, dst1, op);
+}
+
+/// Evaluate dual-output `op` from `src` into `(dst0, dst1)` using AVX2+FMA (or scalar fallback).
+#[inline]
+pub(crate) fn map_dual_f64_into<Op: UnaryDualF64Op>(
+    src: &[f64],
+    dst0: &mut [f64],
+    dst1: &mut [f64],
+    op: Op,
+) {
+    if !has_avx2_fma() {
+        map_dual_f64_into_fallback(src, dst0, dst1, op);
+        return;
+    }
+    // SAFETY: `has_avx2_fma()` verified runtime AVX2+FMA support; slices are bounds-safe.
+    unsafe { map_dual_f64_into_impl(src, dst0, dst1, op) };
+}
+
+/// Evaluate dual-output `op` from `src` into `(dst0, dst1)` using AVX2+FMA (or scalar fallback).
+#[inline]
+pub(crate) fn map_dual_f32_into<Op: UnaryDualF32Op>(
+    src: &[f32],
+    dst0: &mut [f32],
+    dst1: &mut [f32],
+    op: Op,
+) {
+    if !has_avx2_fma() {
+        map_dual_f32_into_fallback(src, dst0, dst1, op);
+        return;
+    }
+    // SAFETY: `has_avx2_fma()` verified runtime AVX2+FMA support; slices are bounds-safe.
+    unsafe { map_dual_f32_into_impl(src, dst0, dst1, op) };
 }

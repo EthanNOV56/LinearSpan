@@ -5,8 +5,8 @@
 //! provide `dense` and `sparse` solvers and enable `simd` dispatch.
 //! Enable `rayon` for parallel execution across GEMM, GEMMT, SYRK, weighted Gram,
 //! `Cholesky`, `Lu`, `ColPivQr`, `UnpivotedQr`, `SymEig`, `ThinSvd`,
-//! `GenSymEig`, `solve_discrete_lyapunov_into`, and `Mat::try_from_fn_with_par`,
-//! or `serde` for `Mat<f64>` serialization.
+//! `GenSymEig`, `RandomizedSvd`, `RandomizedSymEig`, `solve_discrete_lyapunov_into`,
+//! and `Mat::try_from_fn_with_par`, or `serde` for `Mat<f64>` serialization.
 //!
 //! Dense products and solvers use `f64`. Dense and sparse views accept
 //! `f32` or `f64` entries. Sparse products can multiply an `f32` matrix
@@ -158,13 +158,15 @@ pub use linearspan_core::{
 #[cfg(feature = "dense")]
 pub use linearspan_dense::{
     Cholesky, CholeskyJitterPolicy, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu,
-    GenSymEig, GivensQrState, IndicatorSubspace, LowRankWoodbury, Lu, RealSchur, SmallQr, SymEig,
+    GenSymEig, GivensQrState, IndicatorSubspace, LowRankWoodbury, Lu, RandomizedSvd,
+    RandomizedSvdBuffer, RandomizedSymEig, RandomizedSymEigBuffer, RealSchur, SmallQr, SymEig,
     SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis,
     WeightedOrthogonalProjector, WeightedOrthogonalProjectorView, cholesky_packed_lower_in_place,
-    durbin_toeplitz_into, durbin_toeplitz_workspace_bytes, givens_qr_merge_in_place,
-    givens_qr_update_row_in_place, khatri_rao, khatri_rao_into, kronecker, kronecker_into,
-    merge_triangular_qr, merge_triangular_qr_into, orthonormal_basis, packed_lower_len,
-    real_eigenvalues, scale_upper_col_pow2_in_place, solve_discrete_lyapunov,
+    cholesky_rank1_downdate_in_place, cholesky_rank1_update_in_place,
+    cholesky_rank1_workspace_bytes, durbin_toeplitz_into, durbin_toeplitz_workspace_bytes,
+    givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao, khatri_rao_into,
+    kronecker, kronecker_into, merge_triangular_qr, merge_triangular_qr_into, orthonormal_basis,
+    packed_lower_len, real_eigenvalues, scale_upper_col_pow2_in_place, solve_discrete_lyapunov,
     solve_discrete_lyapunov_into, solve_discrete_sylvester, solve_symmetric_toeplitz,
     solve_symmetric_toeplitz_into, symmetric_toeplitz_workspace_bytes,
     triangular_qr_merge_workspace_bytes, triangular_qr_panel_workspace_bytes,
@@ -174,11 +176,12 @@ pub use linearspan_dense::{
 
 #[cfg(feature = "sparse")]
 pub use linearspan_sparse::{
-    AmdOrder, BandedCholesky, CscMat, CscView, CsrMat, CsrView, SparseCholesky, SparseSelInv,
-    SymbolicSparseCholesky, amd_order, amd_order_csc, amd_order_csc_with_dense_factor,
-    amd_order_with_dense_factor, banded_spd_trace_ainv_b, banded_spd_trace_ainv_b_with_workspace,
-    pcg_op_workspace_bytes, pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into,
-    solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into, sparse_spd_trace_ainv_b,
+    AmdOrder, BandedCholesky, ColamdOrder, CscMat, CscView, CsrMat, CsrView, SparseCholesky,
+    SparseLu, SparseSelInv, SymbolicSparseCholesky, SymbolicSparseLu, amd_order, amd_order_csc,
+    amd_order_csc_with_dense_factor, amd_order_with_dense_factor, banded_spd_trace_ainv_b,
+    banded_spd_trace_ainv_b_with_workspace, colamd_order, colamd_order_csc, pcg_op_workspace_bytes,
+    pcg_workspace_bytes, solve_banded_spd, solve_spd_cg_into, solve_spd_cg_op_into,
+    solve_spd_cg_op_unpreconditioned_into, sparse_spd_trace_ainv_b,
     sparse_spd_trace_ainv_b_with_workspace, spmm_csr_into, spmm_csr_view_into, spmv_csc,
     spmv_csc_into, spmv_csr, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into, strict_lnz_for_order,
 };

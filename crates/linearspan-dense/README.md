@@ -223,6 +223,59 @@ fn main() -> Result<()> {
 ```
 
 For full decompositions use `ThinSvd`, `SymEig`, `GenSymEig` or `RealSchur`.
+
+## Cholesky rank-1 updates and randomized truncated decompositions
+
+Update or downdate a lower-triangular Cholesky factor in place via
+`Cholesky::rank1_update_in_place` / `Cholesky::rank1_downdate_in_place` or the
+standalone `cholesky_rank1_update_in_place` / `cholesky_rank1_downdate_in_place`
+functions (with `Workspace` sized by `cholesky_rank1_workspace_bytes`). Both
+read and write strictly the lower triangle (`i >= j`) with zero heap
+allocations; downdates certify positive definiteness before mutating `L`,
+failing closed with `Error::NotPositiveDefinite` and zero mutated bytes when
+`L L^T - alpha x x^T` ceases to be positive definite.
+
+For truncated leading singular triplets or largest-magnitude symmetric
+eigenpairs, `RandomizedSvd` (with `RandomizedSvdBuffer`) and `RandomizedSymEig`
+(with `RandomizedSymEigBuffer`) run QR-stabilized subspace iteration using a
+stateless `Philox4x32-10` + Algorithm AS 241 standard normal test matrix with
+extreme-scale binary equilibration, guaranteeing `0`-ULP `1T == NT` determinism
+across `Par::Seq`, `Par::Auto`, and `Par::Threads(k)` and zero heap allocations
+after warm-up via `factor_into`.
+
+```rust
+use linearspan_core::{ColRef, Mat, MatRef, Par, Result, Workspace};
+use linearspan_dense::{
+    Cholesky, RandomizedSvd, RandomizedSvdBuffer, RandomizedSymEig,
+    cholesky_rank1_workspace_bytes,
+};
+
+fn main() -> Result<()> {
+    // In-place Cholesky rank-1 update and fail-closed downdate.
+    let a = MatRef::from_row_major_slice(&[4.0, 1.0, 1.0, 3.0], 2, 2)?;
+    let mut chol = Cholesky::factor(a)?;
+    let v = [1.0, 2.0];
+    let mut ws = Workspace::with_capacity_bytes(cholesky_rank1_workspace_bytes(2)?)?;
+    chol.rank1_update_in_place(ColRef::from_slice(&v), 1.0, &mut ws)?;
+    chol.rank1_downdate_in_place(ColRef::from_slice(&v), 1.0, &mut ws)?;
+    assert!((chol.lower_factor()[(0, 0)] - 2.0).abs() < 1e-13);
+
+    // Deterministic truncated randomized SVD and symmetric EVD.
+    let diag = Mat::from_fn(4, 4, |i, j| if i == j { (4 - i) as f64 } else { 0.0 });
+    let mut buf = RandomizedSvdBuffer::new();
+    let rsvd = RandomizedSvd::factor_into(
+        diag.as_ref(), 2, 2, 1, 42, Par::Seq, &mut buf, &mut ws,
+    )?;
+    assert!((rsvd.singular_values()[0] - 4.0).abs() < 1e-12);
+    assert!((rsvd.singular_values()[1] - 3.0).abs() < 1e-12);
+
+    let reig = RandomizedSymEig::factor(diag.as_ref(), 2, 2, 1, 42)?;
+    assert!((reig.eigenvalues()[0] - 4.0).abs() < 1e-12);
+    assert!((reig.eigenvalues()[1] - 3.0).abs() < 1e-12);
+    Ok(())
+}
+```
+
 The `matrix_eq` module includes discrete Lyapunov and Sylvester solvers.
 The default `simd` and optional `rayon` features forward to BLAS.
 

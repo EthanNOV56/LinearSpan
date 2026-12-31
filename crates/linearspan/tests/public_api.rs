@@ -1896,3 +1896,419 @@ fn facade_wave8_vml_pow_reexports() {
         })
     );
 }
+
+#[cfg(feature = "sparse")]
+#[test]
+fn facade_issue56_colamd_and_sparse_lu() {
+    use linearspan::{
+        ColamdOrder, CscMat, Mat, SparseLu, SymbolicSparseLu, Workspace, colamd_order,
+        colamd_order_csc, spmv_csc, spmv_t_csc_into,
+    };
+
+    // Nonsymmetric 4x4 matrix with exact determinant det(A) = +107.
+    let triplets = [
+        (0, 0, 2.0),
+        (2, 0, 1.0),
+        (0, 1, 1.0),
+        (1, 1, 3.0),
+        (3, 1, 2.0),
+        (1, 2, -1.0),
+        (2, 2, 4.0),
+        (2, 3, 2.0),
+        (3, 3, 5.0),
+    ];
+    let a = CscMat::from_triplets(4, 4, &triplets).unwrap();
+
+    let ord_raw: ColamdOrder = colamd_order(4, 4, a.col_ptr(), a.row_idx()).unwrap();
+    let ord_csc = colamd_order_csc(a.as_view()).unwrap();
+    assert_eq!(ord_raw, ord_csc);
+    assert_eq!(ord_csc.len(), 4);
+    assert!(!ord_csc.is_empty());
+    for (k, &p) in ord_csc.perm().iter().enumerate() {
+        assert_eq!(ord_csc.inv_perm()[p], k);
+    }
+
+    let sym = SymbolicSparseLu::analyze(&a).unwrap();
+    let sym_view = SymbolicSparseLu::analyze_view(a.as_view()).unwrap();
+    assert_eq!(sym, sym_view);
+    assert_eq!(sym.dim(), 4);
+    assert_eq!(sym.nnz_a(), a.nnz());
+    let sym_id = SymbolicSparseLu::analyze_with_order(a.as_view(), &[0, 1, 2, 3]).unwrap();
+    assert_eq!(sym_id.col_perm(), &[0, 1, 2, 3]);
+    assert_eq!(sym_id.col_inv_perm(), &[0, 1, 2, 3]);
+
+    let lu_direct = SparseLu::factor(&a).unwrap();
+    let lu_view = SparseLu::factor_view(a.as_view()).unwrap();
+    let lu_strict = SparseLu::factor_with_pivot_threshold(&a, 1.0).unwrap();
+    assert_eq!(lu_direct.dim(), 4);
+    assert_eq!(lu_direct.det_sign(), 1);
+    assert_eq!(lu_view.det_sign(), 1);
+    assert_eq!(lu_strict.det_sign(), 1);
+    assert!((lu_direct.log_abs_det() - 107.0_f64.ln()).abs() <= 1e-13);
+    assert!((lu_view.log_abs_det() - 107.0_f64.ln()).abs() <= 1e-13);
+    assert!((lu_strict.log_abs_det() - 107.0_f64.ln()).abs() <= 1e-13);
+    assert!(lu_direct.nnz_l() >= 4 && lu_direct.nnz_u() >= 4);
+    assert_eq!(lu_direct.row_perm().len(), 4);
+    assert_eq!(lu_direct.col_perm().len(), 4);
+    assert_eq!(lu_direct.symbolic(), &sym);
+
+    let ws_bytes = sym
+        .factor_workspace_bytes()
+        .unwrap()
+        .max(sym.solve_workspace_bytes().unwrap())
+        .max(sym.solve_mat_workspace_bytes(2).unwrap());
+    let mut ws = Workspace::with_capacity_bytes(ws_bytes).unwrap();
+    let mut lu = SparseLu::factor_with_symbolic(&sym, a.as_view(), 0.1, &mut ws).unwrap();
+    assert!(lu.refactor_workspace_bytes().unwrap() <= ws_bytes);
+    assert!(lu.solve_workspace_bytes().unwrap() <= ws_bytes);
+    assert!(lu.solve_mat_workspace_bytes(2).unwrap() <= ws_bytes);
+
+    let x_true = [1.0, -2.0, 3.0, -0.5];
+    let b = spmv_csc(a.as_view(), &x_true).unwrap();
+    let x_sol = lu.solve(&b).unwrap();
+    let mut x_into = [0.0; 4];
+    lu.solve_into(&b, &mut x_into, &mut ws).unwrap();
+    for i in 0..4 {
+        assert!((x_sol[i] - x_true[i]).abs() <= 1e-13);
+        assert_eq!(x_sol[i].to_bits(), x_into[i].to_bits());
+    }
+
+    let mut bt = [0.0; 4];
+    spmv_t_csc_into(a.as_view(), &x_true, &mut bt).unwrap();
+    let xt_sol = lu.solve_transpose(&bt).unwrap();
+    let mut xt_into = [0.0; 4];
+    lu.solve_transpose_into(&bt, &mut xt_into, &mut ws).unwrap();
+    for i in 0..4 {
+        assert!((xt_sol[i] - x_true[i]).abs() <= 1e-13);
+        assert_eq!(xt_sol[i].to_bits(), xt_into[i].to_bits());
+    }
+
+    let x_true2 = [-1.5, 0.5, 2.0, 4.0];
+    let b2 = spmv_csc(a.as_view(), &x_true2).unwrap();
+    let rhs_mat = Mat::from_fn(4, 2, |i, j| if j == 0 { b[i] } else { b2[i] });
+    let xm = lu.solve_mat(rhs_mat.as_ref()).unwrap();
+    let mut xm_into = Mat::zeros(4, 2);
+    lu.solve_mat_into(rhs_mat.as_ref(), xm_into.as_mut(), &mut ws)
+        .unwrap();
+    for i in 0..4 {
+        assert!((xm[(i, 0)] - x_true[i]).abs() <= 1e-13);
+        assert!((xm[(i, 1)] - x_true2[i]).abs() <= 1e-13);
+        assert_eq!(xm[(i, 0)].to_bits(), xm_into[(i, 0)].to_bits());
+        assert_eq!(xm[(i, 1)].to_bits(), xm_into[(i, 1)].to_bits());
+    }
+
+    // Negate row 0 on the identical CSC pattern: det(A_neg) = -107.
+    let triplets_neg = [
+        (0, 0, -2.0),
+        (2, 0, 1.0),
+        (0, 1, -1.0),
+        (1, 1, 3.0),
+        (3, 1, 2.0),
+        (1, 2, -1.0),
+        (2, 2, 4.0),
+        (2, 3, 2.0),
+        (3, 3, 5.0),
+    ];
+    let a_neg = CscMat::from_triplets(4, 4, &triplets_neg).unwrap();
+    lu.refactor_into(a_neg.as_view(), 0.1, &mut ws).unwrap();
+    assert_eq!(lu.det_sign(), -1);
+    assert!((lu.log_abs_det() - 107.0_f64.ln()).abs() <= 1e-13);
+    let b_neg = spmv_csc(a_neg.as_view(), &x_true).unwrap();
+    let x_neg = lu.solve(&b_neg).unwrap();
+    for (&got, &want) in x_neg.iter().zip(&x_true) {
+        assert!((got - want).abs() <= 1e-13);
+    }
+}
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_issue58_cholesky_rank1_and_randomized_decompositions() {
+    use linearspan::{
+        Cholesky, ColRef, Mat, Par, RandomizedSvd, RandomizedSvdBuffer, RandomizedSymEig,
+        RandomizedSymEigBuffer, Workspace, cholesky_rank1_downdate_in_place,
+        cholesky_rank1_update_in_place, cholesky_rank1_workspace_bytes,
+    };
+
+    // 1. Cholesky rank-1 update/downdate (free functions + Cholesky methods).
+    let a =
+        Mat::from_row_major_slice(&[4.0, 1.0, 0.5, 1.0, 3.0, -0.5, 0.5, -0.5, 2.5], 3, 3).unwrap();
+    let x = [1.0, -0.5, 0.75];
+    let alpha = 2.0;
+    let a_upd = Mat::from_fn(3, 3, |i, j| a[(i, j)] + alpha * x[i] * x[j]);
+    let chol_orig = Cholesky::factor(a.as_ref()).unwrap();
+    let chol_upd_ref = Cholesky::factor(a_upd.as_ref()).unwrap();
+
+    let ws_bytes = cholesky_rank1_workspace_bytes(3).unwrap();
+    let mut ws = Workspace::with_capacity_bytes(ws_bytes).unwrap();
+    let sentinel = f64::from_bits(f64::NAN.to_bits() | 0x5858);
+    let mut l_raw = chol_orig.lower_factor().to_owned_mat();
+    for j in 0..3 {
+        for i in 0..j {
+            l_raw[(i, j)] = sentinel;
+        }
+    }
+    cholesky_rank1_update_in_place(l_raw.as_mut(), &x, alpha, &mut ws).unwrap();
+    for j in 0..3 {
+        for i in 0..j {
+            assert_eq!(l_raw[(i, j)].to_bits(), sentinel.to_bits());
+        }
+        for i in j..3 {
+            assert!((l_raw[(i, j)] - chol_upd_ref.lower_factor()[(i, j)]).abs() <= 1e-13);
+        }
+    }
+    cholesky_rank1_downdate_in_place(l_raw.as_mut(), &x, alpha, &mut ws).unwrap();
+    for j in 0..3 {
+        for i in 0..j {
+            assert_eq!(l_raw[(i, j)].to_bits(), sentinel.to_bits());
+        }
+        for i in j..3 {
+            assert!((l_raw[(i, j)] - chol_orig.lower_factor()[(i, j)]).abs() <= 1e-13);
+        }
+    }
+
+    let mut chol = chol_orig.clone();
+    chol.rank1_update_in_place(ColRef::from_slice(&x), alpha, &mut ws)
+        .unwrap();
+    for j in 0..3 {
+        for i in j..3 {
+            assert!(
+                (chol.lower_factor()[(i, j)] - chol_upd_ref.lower_factor()[(i, j)]).abs() <= 1e-13
+            );
+        }
+    }
+    chol.rank1_downdate_in_place(ColRef::from_slice(&x), alpha, &mut ws)
+        .unwrap();
+    for j in 0..3 {
+        for i in j..3 {
+            assert!(
+                (chol.lower_factor()[(i, j)] - chol_orig.lower_factor()[(i, j)]).abs() <= 1e-13
+            );
+        }
+    }
+    let before_fail = chol.lower_factor().to_owned_mat();
+    assert!(matches!(
+        chol.rank1_downdate_in_place(ColRef::from_slice(&[10.0, 0.0, 0.0]), 1.0, &mut ws),
+        Err(Error::NotPositiveDefinite { .. })
+    ));
+    assert_eq!(chol.lower_factor(), before_fail.as_ref());
+
+    // 2. RandomizedSvd & RandomizedSvdBuffer on exact rank-2 12x8 matrix (singular values 5, 2).
+    let inv_sqrt6 = 1.0 / 6.0_f64.sqrt();
+    let u0 = |i: usize| if i < 6 { inv_sqrt6 } else { 0.0 };
+    let u1 = |i: usize| if i >= 6 { inv_sqrt6 } else { 0.0 };
+    let v0 = |j: usize| if j < 4 { 0.5 } else { 0.0 };
+    let v1 = |j: usize| if j >= 4 { 0.5 } else { 0.0 };
+    let a_rect = Mat::from_fn(12, 8, |i, j| 5.0 * u0(i) * v0(j) + 2.0 * u1(i) * v1(j));
+
+    let rsvd = RandomizedSvd::factor(a_rect.as_ref(), 2, 3, 2, 42).unwrap();
+    let rsvd_seq = RandomizedSvd::factor_with_par(a_rect.as_ref(), 2, 3, 2, 42, Par::Seq).unwrap();
+    let rsvd_par =
+        RandomizedSvd::factor_with_par(a_rect.as_ref(), 2, 3, 2, 42, Par::Threads(2)).unwrap();
+    assert_eq!((rsvd.nrows(), rsvd.ncols(), rsvd.rank()), (12, 8, 2));
+    assert_eq!(rsvd.u().shape(), (12, 2));
+    assert_eq!(rsvd.v().shape(), (8, 2));
+    for (i, want) in [5.0, 2.0].into_iter().enumerate() {
+        assert!((rsvd.singular_values()[i] - want).abs() <= 1e-12);
+        assert_eq!(
+            rsvd_seq.singular_values()[i].to_bits(),
+            rsvd_par.singular_values()[i].to_bits()
+        );
+    }
+
+    let mut omega_svd = Mat::zeros(8, 4);
+    omega_svd[(0, 0)] = 1.0;
+    omega_svd[(4, 1)] = 1.0;
+    omega_svd[(1, 2)] = 1.0;
+    omega_svd[(5, 3)] = 1.0;
+    let rsvd_om =
+        RandomizedSvd::factor_with_omega(a_rect.as_ref(), omega_svd.as_ref(), 2, 1, Par::Seq)
+            .unwrap();
+    assert!((rsvd_om.singular_values()[0] - 5.0).abs() <= 1e-12);
+    assert!((rsvd_om.singular_values()[1] - 2.0).abs() <= 1e-12);
+
+    let mut svd_buf = RandomizedSvdBuffer::new();
+    let mut r_ws = Workspace::new();
+    let rsvd_in = RandomizedSvd::factor_into(
+        a_rect.as_ref(),
+        2,
+        3,
+        2,
+        42,
+        Par::Seq,
+        &mut svd_buf,
+        &mut r_ws,
+    )
+    .unwrap();
+    for (&got, &want) in rsvd_in
+        .singular_values()
+        .iter()
+        .zip(rsvd_seq.singular_values())
+    {
+        assert_eq!(got.to_bits(), want.to_bits());
+    }
+
+    // 3. RandomizedSymEig & RandomizedSymEigBuffer on exact rank-2 12x12 symmetric matrix (7, -3).
+    let a_sym = Mat::from_fn(12, 12, |i, j| 7.0 * u0(i) * u0(j) - 3.0 * u1(i) * u1(j));
+    let reig = RandomizedSymEig::factor(a_sym.as_ref(), 2, 3, 2, 99).unwrap();
+    let reig_seq =
+        RandomizedSymEig::factor_with_par(a_sym.as_ref(), 2, 3, 2, 99, Par::Seq).unwrap();
+    let reig_par =
+        RandomizedSymEig::factor_with_par(a_sym.as_ref(), 2, 3, 2, 99, Par::Threads(2)).unwrap();
+    assert_eq!((reig.dim(), reig.rank()), (12, 2));
+    assert_eq!(reig.eigenvectors().shape(), (12, 2));
+    for (i, want) in [7.0, -3.0].into_iter().enumerate() {
+        assert!((reig.eigenvalues()[i] - want).abs() <= 1e-12);
+        assert_eq!(
+            reig_seq.eigenvalues()[i].to_bits(),
+            reig_par.eigenvalues()[i].to_bits()
+        );
+    }
+
+    let mut omega_eig = Mat::zeros(12, 4);
+    omega_eig[(0, 0)] = 1.0;
+    omega_eig[(6, 1)] = 1.0;
+    omega_eig[(1, 2)] = 1.0;
+    omega_eig[(7, 3)] = 1.0;
+    let reig_om =
+        RandomizedSymEig::factor_with_omega(a_sym.as_ref(), omega_eig.as_ref(), 2, 1, Par::Seq)
+            .unwrap();
+    assert!((reig_om.eigenvalues()[0] - 7.0).abs() <= 1e-12);
+    assert!((reig_om.eigenvalues()[1] - (-3.0)).abs() <= 1e-12);
+
+    let mut eig_buf = RandomizedSymEigBuffer::new();
+    let reig_in = RandomizedSymEig::factor_into(
+        a_sym.as_ref(),
+        2,
+        3,
+        2,
+        99,
+        Par::Seq,
+        &mut eig_buf,
+        &mut r_ws,
+    )
+    .unwrap();
+    for (&got, &want) in reig_in.eigenvalues().iter().zip(reig_seq.eigenvalues()) {
+        assert_eq!(got.to_bits(), want.to_bits());
+    }
+}
+
+#[cfg(feature = "vml")]
+#[test]
+fn facade_issue57_vml_namespaced_trig_tanh_erf() {
+    use linearspan::vml::{
+        VmlError, cos_f32_in_place, cos_f32_into, cos_f64_in_place, cos_f64_into, erf_f32_in_place,
+        erf_f32_into, erf_f64_in_place, erf_f64_into, erfc_f32_in_place, erfc_f32_into,
+        erfc_f64_in_place, erfc_f64_into, sin_f32_in_place, sin_f32_into, sin_f64_in_place,
+        sin_f64_into, sincos_f32_into, sincos_f64_into, tanh_f32_in_place, tanh_f32_into,
+        tanh_f64_in_place, tanh_f64_into,
+    };
+
+    let xs64 = [0.0_f64, 0.5, -1.0, core::f64::consts::FRAC_PI_2];
+    let mut s64 = [0.0_f64; 4];
+    let mut c64 = [0.0_f64; 4];
+    let mut sc_s64 = [0.0_f64; 4];
+    let mut sc_c64 = [0.0_f64; 4];
+    sin_f64_into(&xs64, &mut s64).unwrap();
+    cos_f64_into(&xs64, &mut c64).unwrap();
+    sincos_f64_into(&xs64, &mut sc_s64, &mut sc_c64).unwrap();
+    let mut s64_ip = xs64;
+    let mut c64_ip = xs64;
+    sin_f64_in_place(&mut s64_ip);
+    cos_f64_in_place(&mut c64_ip);
+    for i in 0..4 {
+        assert_eq!(s64[i].to_bits(), s64_ip[i].to_bits());
+        assert_eq!(c64[i].to_bits(), c64_ip[i].to_bits());
+        assert_eq!(s64[i].to_bits(), sc_s64[i].to_bits());
+        assert_eq!(c64[i].to_bits(), sc_c64[i].to_bits());
+        assert!((s64[i] - xs64[i].sin()).abs() <= 1e-15);
+        assert!((c64[i] - xs64[i].cos()).abs() <= 1e-15);
+    }
+
+    let mut t64 = [0.0_f64; 4];
+    let mut t64_ip = xs64;
+    tanh_f64_into(&xs64, &mut t64).unwrap();
+    tanh_f64_in_place(&mut t64_ip);
+    for i in 0..4 {
+        assert_eq!(t64[i].to_bits(), t64_ip[i].to_bits());
+        assert!((t64[i] - xs64[i].tanh()).abs() <= 1e-15);
+    }
+
+    let mut erf64 = [0.0_f64; 4];
+    let mut erf64_ip = xs64;
+    let mut erfc64 = [0.0_f64; 4];
+    let mut erfc64_ip = xs64;
+    erf_f64_into(&xs64, &mut erf64).unwrap();
+    erf_f64_in_place(&mut erf64_ip);
+    erfc_f64_into(&xs64, &mut erfc64).unwrap();
+    erfc_f64_in_place(&mut erfc64_ip);
+    assert_eq!(erf64[0], 0.0);
+    assert_eq!(erfc64[0], 1.0);
+    assert!((erf64[1] - 0.520_499_877_813_046_5_f64).abs() <= 1e-15);
+    for i in 0..4 {
+        assert_eq!(erf64[i].to_bits(), erf64_ip[i].to_bits());
+        assert_eq!(erfc64[i].to_bits(), erfc64_ip[i].to_bits());
+        assert!((erf64[i] + erfc64[i] - 1.0).abs() <= 1e-15);
+    }
+
+    let xs32 = [0.0_f32, 0.5, -1.0, core::f32::consts::FRAC_PI_2];
+    let mut s32 = [0.0_f32; 4];
+    let mut c32 = [0.0_f32; 4];
+    let mut sc_s32 = [0.0_f32; 4];
+    let mut sc_c32 = [0.0_f32; 4];
+    sin_f32_into(&xs32, &mut s32).unwrap();
+    cos_f32_into(&xs32, &mut c32).unwrap();
+    sincos_f32_into(&xs32, &mut sc_s32, &mut sc_c32).unwrap();
+    let mut s32_ip = xs32;
+    let mut c32_ip = xs32;
+    sin_f32_in_place(&mut s32_ip);
+    cos_f32_in_place(&mut c32_ip);
+    for i in 0..4 {
+        assert_eq!(s32[i].to_bits(), s32_ip[i].to_bits());
+        assert_eq!(c32[i].to_bits(), c32_ip[i].to_bits());
+        assert_eq!(s32[i].to_bits(), sc_s32[i].to_bits());
+        assert_eq!(c32[i].to_bits(), sc_c32[i].to_bits());
+        assert!((s32[i] - xs32[i].sin()).abs() <= 1e-6);
+        assert!((c32[i] - xs32[i].cos()).abs() <= 1e-6);
+    }
+
+    let mut t32 = [0.0_f32; 4];
+    let mut t32_ip = xs32;
+    tanh_f32_into(&xs32, &mut t32).unwrap();
+    tanh_f32_in_place(&mut t32_ip);
+    for i in 0..4 {
+        assert_eq!(t32[i].to_bits(), t32_ip[i].to_bits());
+        assert!((t32[i] - xs32[i].tanh()).abs() <= 1e-6);
+    }
+
+    let mut erf32 = [0.0_f32; 4];
+    let mut erf32_ip = xs32;
+    let mut erfc32 = [0.0_f32; 4];
+    let mut erfc32_ip = xs32;
+    erf_f32_into(&xs32, &mut erf32).unwrap();
+    erf_f32_in_place(&mut erf32_ip);
+    erfc_f32_into(&xs32, &mut erfc32).unwrap();
+    erfc_f32_in_place(&mut erfc32_ip);
+    assert_eq!(erf32[0], 0.0);
+    assert_eq!(erfc32[0], 1.0);
+    assert!((erf32[1] - 0.520_499_9_f32).abs() <= 1e-6);
+    for i in 0..4 {
+        assert_eq!(erf32[i].to_bits(), erf32_ip[i].to_bits());
+        assert_eq!(erfc32[i].to_bits(), erfc32_ip[i].to_bits());
+        assert!((erf32[i] + erfc32[i] - 1.0).abs() <= 1e-6);
+    }
+
+    assert_eq!(
+        sincos_f64_into(&xs64, &mut sc_s64[..2], &mut sc_c64),
+        Err(VmlError::LengthMismatch {
+            src_len: 4,
+            dst_len: 2,
+        })
+    );
+    assert_eq!(
+        sincos_f32_into(&xs32, &mut sc_s32, &mut sc_c32[..3]),
+        Err(VmlError::LengthMismatch {
+            src_len: 4,
+            dst_len: 3,
+        })
+    );
+}

@@ -22,10 +22,10 @@ use linearspan_sparse::pcg::{
     pcg_op_workspace_bytes, solve_spd_cg_op_into, solve_spd_cg_op_unpreconditioned_into,
 };
 use linearspan_sparse::{
-    BandedCholesky, CscMat, CsrMat, SparseCholesky, SparseSelInv, SymbolicSparseCholesky,
-    banded_spd_trace_ainv_b_with_workspace, pcg_workspace_bytes, solve_spd_cg_into,
-    sparse_spd_trace_ainv_b_with_workspace, spmm_csr_into, spmm_csr_view_into, spmv_csc_into,
-    spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
+    BandedCholesky, CscMat, CsrMat, SparseCholesky, SparseLu, SparseSelInv, SymbolicSparseCholesky,
+    SymbolicSparseLu, banded_spd_trace_ainv_b_with_workspace, pcg_workspace_bytes,
+    solve_spd_cg_into, sparse_spd_trace_ainv_b_with_workspace, spmm_csr_into, spmm_csr_view_into,
+    spmv_csc_into, spmv_csr_into, spmv_t_csc_into, spmv_t_csr_into,
 };
 
 struct CountingAllocator;
@@ -757,6 +757,272 @@ fn main() -> Result<(), String> {
             sup_ws.capacity_bytes()
         ));
     }
+
+    // Nonsymmetric SparseLu: verify strictly 0 heap allocations across solve_into,
+    // solve_transpose_into, solve_mat_into (ColMajor & RowMajor, odd K = 17), and steady-state
+    // refactor_into including ordinary <-> 1e-300 <-> 1e300 scale transitions.
+    let side_lu = 9_usize;
+    let n_lu = side_lu * side_lu;
+    let mut lu_trip_ord = Vec::with_capacity(5 * n_lu);
+    let mut lu_trip_alt = Vec::with_capacity(5 * n_lu);
+    let mut lu_trip_tiny = Vec::with_capacity(5 * n_lu);
+    let mut lu_trip_huge = Vec::with_capacity(5 * n_lu);
+    for r in 0..side_lu {
+        for c in 0..side_lu {
+            let u = r * side_lu + c;
+            let diag = 4.5 + 0.05 * ((u % 7) as f64);
+            let diag_alt = 4.2 + 0.07 * ((u % 5) as f64);
+            lu_trip_ord.push((u, u, diag));
+            lu_trip_alt.push((u, u, diag_alt));
+            lu_trip_tiny.push((u, u, diag * 1e-300));
+            lu_trip_huge.push((u, u, diag * 1e300));
+            if c + 1 < side_lu {
+                lu_trip_ord.push((u, u + 1, -1.35));
+                lu_trip_ord.push((u + 1, u, -0.65));
+                lu_trip_alt.push((u, u + 1, -1.55));
+                lu_trip_alt.push((u + 1, u, -0.45));
+                lu_trip_tiny.push((u, u + 1, -1.35e-300));
+                lu_trip_tiny.push((u + 1, u, -0.65e-300));
+                lu_trip_huge.push((u, u + 1, -1.35e300));
+                lu_trip_huge.push((u + 1, u, -0.65e300));
+            }
+            if r + 1 < side_lu {
+                lu_trip_ord.push((u, u + side_lu, -1.15));
+                lu_trip_ord.push((u + side_lu, u, -0.75));
+                lu_trip_alt.push((u, u + side_lu, -1.25));
+                lu_trip_alt.push((u + side_lu, u, -0.65));
+                lu_trip_tiny.push((u, u + side_lu, -1.15e-300));
+                lu_trip_tiny.push((u + side_lu, u, -0.75e-300));
+                lu_trip_huge.push((u, u + side_lu, -1.15e300));
+                lu_trip_huge.push((u + side_lu, u, -0.75e300));
+            }
+        }
+    }
+    let csc_lu_ord = CscMat::from_triplets(n_lu, n_lu, &lu_trip_ord).map_err(|e| e.to_string())?;
+    let csc_lu_alt = CscMat::from_triplets(n_lu, n_lu, &lu_trip_alt).map_err(|e| e.to_string())?;
+    let csc_lu_tiny =
+        CscMat::from_triplets(n_lu, n_lu, &lu_trip_tiny).map_err(|e| e.to_string())?;
+    let csc_lu_huge =
+        CscMat::from_triplets(n_lu, n_lu, &lu_trip_huge).map_err(|e| e.to_string())?;
+
+    let sym_lu = SymbolicSparseLu::analyze(&csc_lu_ord).map_err(|e| e.to_string())?;
+    let k_lu = 17_usize;
+    let lu_ws_bytes = sym_lu
+        .factor_workspace_bytes()
+        .map_err(|e| e.to_string())?
+        .max(sym_lu.solve_workspace_bytes().map_err(|e| e.to_string())?)
+        .max(
+            sym_lu
+                .solve_mat_workspace_bytes(k_lu)
+                .map_err(|e| e.to_string())?,
+        );
+    let mut lu_ws = Workspace::with_capacity_bytes(lu_ws_bytes).map_err(|e| e.to_string())?;
+
+    let mut sparse_lu =
+        SparseLu::factor_with_symbolic(&sym_lu, csc_lu_ord.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+    let lu_rhs_ord: Vec<f64> = (0..n_lu).map(|i| ((i as f64) * 0.27).sin() + 1.0).collect();
+    let lu_rhs_tiny: Vec<f64> = lu_rhs_ord.iter().map(|&v| v * 1e-300).collect();
+    let lu_rhs_huge: Vec<f64> = lu_rhs_ord.iter().map(|&v| v * 1e300).collect();
+    let mut lu_out = vec![0.0_f64; n_lu];
+
+    let b_lu_col: Vec<f64> = (0..(n_lu * k_lu))
+        .map(|idx| ((idx as f64) * 0.13).cos() + 0.25)
+        .collect();
+    let b_lu_col_tiny: Vec<f64> = b_lu_col.iter().map(|&v| v * 1e-300).collect();
+    let b_lu_col_huge: Vec<f64> = b_lu_col.iter().map(|&v| v * 1e300).collect();
+    let b_lu_row: Vec<f64> = (0..(n_lu * k_lu))
+        .map(|idx| ((idx as f64) * 0.19).sin() - 0.35)
+        .collect();
+    let b_lu_row_tiny: Vec<f64> = b_lu_row.iter().map(|&v| v * 1e-300).collect();
+    let b_lu_row_huge: Vec<f64> = b_lu_row.iter().map(|&v| v * 1e300).collect();
+    let mut x_lu_col_buf = vec![0.0_f64; n_lu * k_lu];
+    let mut x_lu_row_buf = vec![0.0_f64; n_lu * k_lu];
+
+    let b_lu_col_view =
+        MatRef::from_col_major_slice(&b_lu_col, n_lu, k_lu).map_err(|e| e.to_string())?;
+    let b_lu_col_tiny_view =
+        MatRef::from_col_major_slice(&b_lu_col_tiny, n_lu, k_lu).map_err(|e| e.to_string())?;
+    let b_lu_col_huge_view =
+        MatRef::from_col_major_slice(&b_lu_col_huge, n_lu, k_lu).map_err(|e| e.to_string())?;
+    let b_lu_row_view =
+        MatRef::from_row_major_slice(&b_lu_row, n_lu, k_lu).map_err(|e| e.to_string())?;
+    let b_lu_row_tiny_view =
+        MatRef::from_row_major_slice(&b_lu_row_tiny, n_lu, k_lu).map_err(|e| e.to_string())?;
+    let b_lu_row_huge_view =
+        MatRef::from_row_major_slice(&b_lu_row_huge, n_lu, k_lu).map_err(|e| e.to_string())?;
+
+    // Verify immediate ordinary -> 1e-300 scale transition on a fresh factor performs 0 heap
+    // allocations (confirming row_exps/col_exps are pre-reserved at factor_with_symbolic time).
+    reset_alloc_count();
+    sparse_lu
+        .refactor_into(csc_lu_tiny.as_view(), 0.1, &mut lu_ws)
+        .map_err(|e| e.to_string())?;
+    check_zero_allocs(
+        "SparseLu::refactor_into (first ordinary -> 1e-300 transition)",
+        alloc_count(),
+    )?;
+
+    // Warm up remaining numeric variants so L/U factor buffers reach steady-state capacity.
+    sparse_lu
+        .refactor_into(csc_lu_alt.as_view(), 0.1, &mut lu_ws)
+        .map_err(|e| e.to_string())?;
+    sparse_lu
+        .refactor_into(csc_lu_huge.as_view(), 0.1, &mut lu_ws)
+        .map_err(|e| e.to_string())?;
+    sparse_lu
+        .refactor_into(csc_lu_ord.as_view(), 0.1, &mut lu_ws)
+        .map_err(|e| e.to_string())?;
+
+    // Standalone solve_into / solve_transpose_into / solve_mat_into (ordinary + 1e-300 + 1e300).
+    let lu_factor_tiny =
+        SparseLu::factor_with_symbolic(&sym_lu, csc_lu_tiny.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+    let lu_factor_huge =
+        SparseLu::factor_with_symbolic(&sym_lu, csc_lu_huge.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+
+    reset_alloc_count();
+    for _ in 0..6 {
+        sparse_lu
+            .solve_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        lu_factor_tiny
+            .solve_into(&lu_rhs_tiny, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        lu_factor_huge
+            .solve_into(&lu_rhs_huge, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs(
+        "SparseLu::solve_into (ordinary + 1e-300 + 1e300)",
+        alloc_count(),
+    )?;
+
+    reset_alloc_count();
+    for _ in 0..6 {
+        sparse_lu
+            .solve_transpose_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        lu_factor_tiny
+            .solve_transpose_into(&lu_rhs_tiny, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        lu_factor_huge
+            .solve_transpose_into(&lu_rhs_huge, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs(
+        "SparseLu::solve_transpose_into (ordinary + 1e-300 + 1e300)",
+        alloc_count(),
+    )?;
+
+    reset_alloc_count();
+    for _ in 0..4 {
+        for (factor, b_col, b_row) in [
+            (&sparse_lu, b_lu_col_view, b_lu_row_view),
+            (&lu_factor_tiny, b_lu_col_tiny_view, b_lu_row_tiny_view),
+            (&lu_factor_huge, b_lu_col_huge_view, b_lu_row_huge_view),
+        ] {
+            {
+                let x_col = MatMut::from_col_major_slice_mut(&mut x_lu_col_buf, n_lu, k_lu)
+                    .map_err(|e| e.to_string())?;
+                factor
+                    .solve_mat_into(b_col, x_col, &mut lu_ws)
+                    .map_err(|e| e.to_string())?;
+            }
+            {
+                let x_row = MatMut::from_row_major_slice_mut(&mut x_lu_row_buf, n_lu, k_lu)
+                    .map_err(|e| e.to_string())?;
+                factor
+                    .solve_mat_into(b_row, x_row, &mut lu_ws)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    check_zero_allocs(
+        "SparseLu::solve_mat_into (ColMajor & RowMajor, K=17, ordinary + 1e-300 + 1e300)",
+        alloc_count(),
+    )?;
+
+    // Steady-state refactor_into cycling ordinary <-> 1e-300 <-> alt <-> 1e300 <-> ordinary.
+    reset_alloc_count();
+    for _ in 0..4 {
+        sparse_lu
+            .refactor_into(csc_lu_ord.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_transpose_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+
+        sparse_lu
+            .refactor_into(csc_lu_tiny.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_into(&lu_rhs_tiny, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_transpose_into(&lu_rhs_tiny, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+
+        sparse_lu
+            .refactor_into(csc_lu_alt.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+
+        sparse_lu
+            .refactor_into(csc_lu_huge.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_into(&lu_rhs_huge, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_transpose_into(&lu_rhs_huge, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs(
+        "SparseLu::refactor_into steady state (ordinary <-> 1e-300 <-> alt <-> 1e300)",
+        alloc_count(),
+    )?;
+    if lu_ws.capacity_bytes() != lu_ws_bytes {
+        return Err(format!(
+            "lu_ws unexpectedly grew from {lu_ws_bytes} to {}",
+            lu_ws.capacity_bytes()
+        ));
+    }
+
+    // Cold wide-exponent fallback path on 600-decade mixed matrix must also allocate 0 bytes.
+    let csc_lu_wide = CscMat::from_triplets(
+        2,
+        2,
+        &[(0, 0, 1e-300), (0, 1, 1e300), (1, 0, 2e-300), (1, 1, 3e300)],
+    )
+    .map_err(|e| e.to_string())?;
+    let wide_lu = SparseLu::factor(&csc_lu_wide).map_err(|e| e.to_string())?;
+    let wide_ws_bytes = wide_lu.solve_workspace_bytes().map_err(|e| e.to_string())?;
+    let mut wide_ws = Workspace::with_capacity_bytes(wide_ws_bytes).map_err(|e| e.to_string())?;
+    let mut wide_out = [0.0_f64; 2];
+
+    reset_alloc_count();
+    for _ in 0..8 {
+        wide_lu
+            .solve_into(&[2.0, 5.0], &mut wide_out, &mut wide_ws)
+            .map_err(|e| e.to_string())?;
+        if (wide_out[0] - 1e300).abs() > 1e286 || (wide_out[1] - 1e-300).abs() > 1e-314 {
+            return Err(format!("wide SparseLu solve_into mismatch: {wide_out:?}"));
+        }
+        wide_lu
+            .solve_transpose_into(&[3e-300, 4e300], &mut wide_out, &mut wide_ws)
+            .map_err(|e| e.to_string())?;
+    }
+    check_zero_allocs(
+        "SparseLu::{solve_into, solve_transpose_into} (600-decade wide fallback)",
+        alloc_count(),
+    )?;
 
     Ok(())
 }

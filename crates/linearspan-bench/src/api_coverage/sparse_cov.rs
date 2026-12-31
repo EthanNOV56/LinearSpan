@@ -6,11 +6,17 @@ use faer::Side;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::solvers::{DenseSolveCore, Solve};
 use faer::sparse::linalg::cholesky::{SymmetricOrdering, factorize_symbolic_cholesky};
+use faer::sparse::linalg::colamd::{
+    Control as FaerColamdControl, order as faer_colamd_order,
+    order_scratch as faer_colamd_order_scratch,
+};
+use faer::sparse::linalg::lu::{NumericLu, factorize_symbolic_lu};
 use faer::sparse::linalg::matmul::sparse_dense_matmul;
 use linearspan::{
-    BandedCholesky, CscMat, CsrMat, Mat, SparseCholesky, SparseSelInv, SymbolicSparseCholesky,
-    Workspace, amd_order, amd_order_csc_with_dense_factor, amd_order_with_dense_factor,
-    banded_spd_trace_ainv_b, solve_banded_spd, solve_spd_cg_op_unpreconditioned_into,
+    BandedCholesky, CscMat, CsrMat, Mat, SparseCholesky, SparseLu, SparseSelInv,
+    SymbolicSparseCholesky, SymbolicSparseLu, Workspace, amd_order,
+    amd_order_csc_with_dense_factor, amd_order_with_dense_factor, banded_spd_trace_ainv_b,
+    colamd_order, colamd_order_csc, solve_banded_spd, solve_spd_cg_op_unpreconditioned_into,
     sparse_spd_trace_ainv_b, sparse_spd_trace_ainv_b_with_workspace, spmm_csr_view_into, spmv_csc,
     spmv_csc_into, spmv_csr, spmv_t_csc_into, spmv_t_csr_into,
 };
@@ -23,6 +29,7 @@ use crate::data::{
 };
 use crate::grid_reference as grid;
 use crate::hp_reference::PentaLdl;
+use crate::sparse_bench::build_directed_knn_i_minus_rho_w;
 use crate::timing::pair;
 
 use super::{BANDED_TOL, CovRunner, DENSE_TOL, PCG_TOL, check_tol, col_from_faer, rel_scalar};
@@ -450,7 +457,8 @@ fn run_csc_csr_and_pcg(runner: &mut CovRunner) -> Result<(), String> {
 pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
     run_banded_and_amd(runner)?;
     run_csc_csr_and_pcg(runner)?;
-    run_three_phase_cholesky_and_selinv(runner)
+    run_three_phase_cholesky_and_selinv(runner)?;
+    run_colamd_and_sparse_lu(runner)
 }
 
 fn run_three_phase_cholesky_and_selinv(runner: &mut CovRunner) -> Result<(), String> {
@@ -677,6 +685,355 @@ fn run_three_phase_cholesky_and_selinv(runner: &mut CovRunner) -> Result<(), Str
         )?;
         runner.record_bench(
             "sparse SelInv + inverse_diag + trace 12x12",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+    }
+
+    Ok(())
+}
+
+fn check_bijection(
+    label: &str,
+    perm: &[usize],
+    inv_perm: &[usize],
+    n: usize,
+) -> Result<(), String> {
+    if perm.len() != n || inv_perm.len() != n {
+        return Err(format!("{label}: wrong permutation length"));
+    }
+    for (k, &j) in perm.iter().enumerate() {
+        if j >= n || inv_perm[j] != k {
+            return Err(format!("{label}: invalid bijection at position {k}"));
+        }
+    }
+    Ok(())
+}
+
+fn faer_dense_slogdet(a: &faer::Mat<f64>) -> (i8, f64) {
+    let n = a.nrows();
+    let lu_f = a.partial_piv_lu();
+    let perm_fwd = lu_f.P().arrays().0;
+    let mut visited = vec![false; n];
+    let mut swaps = 0_usize;
+    for i in 0..n {
+        if !visited[i] {
+            let mut cur = i;
+            let mut cycle = 0_usize;
+            while !visited[cur] {
+                visited[cur] = true;
+                cur = perm_fwd[cur];
+                cycle += 1;
+            }
+            if cycle > 1 {
+                swaps += cycle - 1;
+            }
+        }
+    }
+    let mut sign: i8 = if swaps.is_multiple_of(2) { 1 } else { -1 };
+    let mut log_abs = 0.0_f64;
+    let u = lu_f.U();
+    for i in 0..n {
+        let d = u[(i, i)];
+        if d < 0.0 {
+            sign = -sign;
+        }
+        log_abs += d.abs().ln();
+    }
+    (sign, log_abs)
+}
+
+fn run_colamd_and_sparse_lu(runner: &mut CovRunner) -> Result<(), String> {
+    let n = 144_usize;
+    let k_rhs = 8_usize;
+    let (a0, a0_f) = build_directed_knn_i_minus_rho_w(n, 5, 0.35, 7450)?;
+    let (a1, a1_f) = build_directed_knn_i_minus_rho_w(n, 5, 0.72, 7450)?;
+
+    let rhs = gen_col(n, 7451);
+    let rhs_t = gen_col(n, 7452);
+    let rhs_mat = gen_dense(n, k_rhs, 7453);
+    let b = rhs.as_slice();
+    let bt = rhs_t.as_slice();
+    let b_f = col_to_faer_mat(b);
+    let bt_f = col_to_faer_mat(bt);
+    let rhs_mat_f = ls_to_faer(rhs_mat.as_ref());
+
+    // 1. COLAMD ordering (raw CSC + CscView) verified against faer::sparse::linalg::colamd.
+    let o_raw = colamd_order(n, n, a0.col_ptr(), a0.row_idx()).map_err(|e| e.to_string())?;
+    let o_view = colamd_order_csc(a0.as_view()).map_err(|e| e.to_string())?;
+    check_bijection("colamd_order", o_raw.perm(), o_raw.inv_perm(), n)?;
+    check_bijection("colamd_order_csc", o_view.perm(), o_view.inv_perm(), n)?;
+    if o_raw != o_view {
+        return Err("colamd_order vs colamd_order_csc mismatch".to_owned());
+    }
+
+    let mut faer_perm = vec![0_usize; n];
+    let mut faer_inv = vec![0_usize; n];
+    let mut colamd_mem = MemBuffer::new(faer_colamd_order_scratch::<usize>(n, n, a0.nnz()));
+    faer_colamd_order(
+        &mut faer_perm,
+        &mut faer_inv,
+        a0_f.symbolic(),
+        FaerColamdControl::default(),
+        MemStack::new(&mut colamd_mem),
+    )
+    .map_err(|e| format!("faer colamd: {e:?}"))?;
+    check_bijection("faer colamd", &faer_perm, &faer_inv, n)?;
+
+    // 2. SymbolicSparseLu::{analyze, analyze_view, analyze_with_order}.
+    let sym_owned = SymbolicSparseLu::analyze(&a0).map_err(|e| e.to_string())?;
+    let sym_view = SymbolicSparseLu::analyze_view(a0.as_view()).map_err(|e| e.to_string())?;
+    let sym_ord = SymbolicSparseLu::analyze_with_order(a0.as_view(), o_raw.perm())
+        .map_err(|e| e.to_string())?;
+    if sym_owned != sym_view || sym_owned != sym_ord {
+        return Err("SymbolicSparseLu analyze / analyze_view / analyze_with_order mismatch".into());
+    }
+
+    // 3. SparseLu::{factor, factor_view, factor_with_pivot_threshold, factor_with_symbolic,
+    //    refactor_into, log_abs_det, det_sign, solve, solve_transpose, solve_mat, solve_into,
+    //    solve_transpose_into, solve_mat_into}.
+    let mut ws = Workspace::new();
+    let lu_fac = SparseLu::factor(&a1).map_err(|e| e.to_string())?;
+    let lu_view = SparseLu::factor_view(a1.as_view()).map_err(|e| e.to_string())?;
+    let lu_thr = SparseLu::factor_with_pivot_threshold(&a1, 1.0).map_err(|e| e.to_string())?;
+    let mut lu_refac = SparseLu::factor_with_symbolic(&sym_owned, a0.as_view(), 0.1, &mut ws)
+        .map_err(|e| e.to_string())?;
+    lu_refac
+        .refactor_into(a1.as_view(), 0.1, &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let x_fac = lu_fac.solve(b).map_err(|e| e.to_string())?;
+    let x_view = lu_view.solve(b).map_err(|e| e.to_string())?;
+    let x_thr = lu_thr.solve(b).map_err(|e| e.to_string())?;
+    let x_refac = lu_refac.solve(b).map_err(|e| e.to_string())?;
+    let xt_refac = lu_refac.solve_transpose(bt).map_err(|e| e.to_string())?;
+    let xm_refac = lu_refac
+        .solve_mat(rhs_mat.as_ref())
+        .map_err(|e| e.to_string())?;
+
+    let mut x_in = vec![0.0_f64; n];
+    lu_refac
+        .solve_into(b, &mut x_in, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut xt_in = vec![0.0_f64; n];
+    lu_refac
+        .solve_transpose_into(bt, &mut xt_in, &mut ws)
+        .map_err(|e| e.to_string())?;
+    let mut xm_in = Mat::zeros(n, k_rhs);
+    lu_refac
+        .solve_mat_into(rhs_mat.as_ref(), xm_in.as_mut(), &mut ws)
+        .map_err(|e| e.to_string())?;
+
+    let ld_fac = lu_fac.log_abs_det();
+    let ld_view = lu_view.log_abs_det();
+    let ld_thr = lu_thr.log_abs_det();
+    let ld_refac = lu_refac.log_abs_det();
+    let sgn_fac = lu_fac.det_sign();
+    let sgn_view = lu_view.det_sign();
+    let sgn_thr = lu_thr.det_sign();
+    let sgn_refac = lu_refac.det_sign();
+
+    // Independent faer sparse LU (solve / solve_transpose / solve_mat) + dense partial_piv_lu
+    // (exact log_abs_det & det_sign).
+    let lu_f = a1_f.sp_lu().map_err(|e| format!("faer sp_lu: {e:?}"))?;
+    let x_f = col_from_faer(&lu_f.solve(&b_f));
+    let mut xt_f_mat = bt_f.clone();
+    lu_f.solve_transpose_in_place(&mut xt_f_mat);
+    let xt_f = col_from_faer(&xt_f_mat);
+    let xm_f = lu_f.solve(&rhs_mat_f);
+
+    let dense_row = a1.to_dense_row_major().map_err(|e| e.to_string())?;
+    let dense_f = faer::Mat::from_fn(n, n, |i, j| dense_row[i * n + j]);
+    let (sgn_ref, ld_ref) = faer_dense_slogdet(&dense_f);
+
+    let e_solve = rel_vec_diff(&x_fac, &x_f)
+        .max(rel_vec_diff(&x_view, &x_f))
+        .max(rel_vec_diff(&x_thr, &x_f))
+        .max(rel_vec_diff(&x_refac, &x_f))
+        .max(rel_vec_diff(&x_in, &x_f));
+    let e_solvet = rel_vec_diff(&xt_refac, &xt_f).max(rel_vec_diff(&xt_in, &xt_f));
+    let e_mat = rel_frob_diff_ls_vs_faer(xm_refac.as_ref(), xm_f.as_ref())
+        .max(rel_frob_diff_ls_vs_faer(xm_in.as_ref(), xm_f.as_ref()));
+    let e_ld = rel_scalar(ld_fac, ld_ref)
+        .max(rel_scalar(ld_view, ld_ref))
+        .max(rel_scalar(ld_thr, ld_ref))
+        .max(rel_scalar(ld_refac, ld_ref));
+    let signs_ok =
+        sgn_fac == sgn_ref && sgn_view == sgn_ref && sgn_thr == sgn_ref && sgn_refac == sgn_ref;
+    let max_err = e_solve.max(e_solvet).max(e_mat).max(e_ld);
+
+    check_tol("sparse COLAMD + SparseLu", max_err, DENSE_TOL)?;
+    runner.record_oracle(
+        "Sparse COLAMD & SparseLu (all 18 APIs)",
+        format!("solve={e_solve:.2e}, solve_t={e_solvet:.2e}, mat={e_mat:.2e}, logdet={e_ld:.2e}"),
+        max_err,
+        DENSE_TOL,
+        signs_ok,
+    );
+
+    if runner.bench_enabled() {
+        // Bench 1: COLAMD ordering (colamd_order + colamd_order_csc vs faer colamd::order).
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            4,
+            || {
+                let r1 = colamd_order(n, n, black_box(a0.col_ptr()), black_box(a0.row_idx()))
+                    .map_err(|e| e.to_string())?;
+                let r2 = colamd_order_csc(black_box(a0.as_view())).map_err(|e| e.to_string())?;
+                black_box((r1, r2));
+                Ok(())
+            },
+            || {
+                for _ in 0..2 {
+                    faer_colamd_order(
+                        &mut faer_perm,
+                        &mut faer_inv,
+                        black_box(a0_f.symbolic()),
+                        FaerColamdControl::default(),
+                        MemStack::new(&mut colamd_mem),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                }
+                black_box((&faer_perm, &faer_inv));
+                Ok(())
+            },
+        )?;
+        runner.record_bench("sparse COLAMD order + csc n=144", t_ls, t_f, Baseline::Faer);
+
+        // Bench 2: SymbolicSparseLu + SparseLu factor/refactor/log_abs_det/det_sign vs faer LU.
+        let sym_f = factorize_symbolic_lu(a0_f.symbolic(), Default::default())
+            .map_err(|e| format!("{e:?}"))?;
+        let mut num_f = NumericLu::<usize, f64>::new();
+        let mut fac_mem = MemBuffer::new(
+            sym_f.factorize_numeric_lu_scratch::<f64>(faer::Par::Seq, Default::default()),
+        );
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            1,
+            || {
+                let s1 = SymbolicSparseLu::analyze(black_box(&a0)).map_err(|e| e.to_string())?;
+                let s2 = SymbolicSparseLu::analyze_view(black_box(a0.as_view()))
+                    .map_err(|e| e.to_string())?;
+                let s3 = SymbolicSparseLu::analyze_with_order(
+                    black_box(a0.as_view()),
+                    black_box(o_raw.perm()),
+                )
+                .map_err(|e| e.to_string())?;
+                let f1 = SparseLu::factor(black_box(&a1)).map_err(|e| e.to_string())?;
+                let f2 =
+                    SparseLu::factor_view(black_box(a1.as_view())).map_err(|e| e.to_string())?;
+                let f3 = SparseLu::factor_with_pivot_threshold(black_box(&a1), 1.0)
+                    .map_err(|e| e.to_string())?;
+                let mut f4 =
+                    SparseLu::factor_with_symbolic(&s1, black_box(a0.as_view()), 0.1, &mut ws)
+                        .map_err(|e| e.to_string())?;
+                f4.refactor_into(black_box(a1.as_view()), 0.1, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                let ld = f4.log_abs_det();
+                let sg = f4.det_sign();
+                black_box((s2, s3, f1, f2, f3, ld, sg));
+                Ok(())
+            },
+            || {
+                let sf = factorize_symbolic_lu(black_box(a0_f.symbolic()), Default::default())
+                    .map_err(|e| format!("{e:?}"))?;
+                let lf1 = black_box(&a1_f).sp_lu().map_err(|e| format!("{e:?}"))?;
+                let lf2 = sf
+                    .factorize_numeric_lu(
+                        &mut num_f,
+                        black_box(a1_f.as_ref()),
+                        faer::Par::Seq,
+                        MemStack::new(&mut fac_mem),
+                        Default::default(),
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+                black_box((lf1, lf2));
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "sparse SymbolicLu + SparseLu factor/refactor",
+            t_ls,
+            t_f,
+            Baseline::Faer,
+        );
+
+        // Bench 3: SparseLu solve/solve_transpose/solve_mat (+ *_into) vs faer LuRef solves.
+        let mut solve1_mem = MemBuffer::new(sym_f.solve_in_place_scratch::<f64>(1, faer::Par::Seq));
+        let mut solve_t_mem =
+            MemBuffer::new(sym_f.solve_transpose_in_place_scratch::<f64>(1, faer::Par::Seq));
+        let mut solvem_mem =
+            MemBuffer::new(sym_f.solve_in_place_scratch::<f64>(k_rhs, faer::Par::Seq));
+        let lu_f_ref = sym_f
+            .factorize_numeric_lu(
+                &mut num_f,
+                a1_f.as_ref(),
+                faer::Par::Seq,
+                MemStack::new(&mut fac_mem),
+                Default::default(),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let mut xf1 = b_f.clone();
+        let mut xft = bt_f.clone();
+        let mut xfm = rhs_mat_f.clone();
+
+        let (t_ls, t_f) = pair(
+            1,
+            6,
+            4,
+            || {
+                let s1 = black_box(&lu_refac)
+                    .solve(black_box(b))
+                    .map_err(|e| e.to_string())?;
+                let s2 = black_box(&lu_refac)
+                    .solve_transpose(black_box(bt))
+                    .map_err(|e| e.to_string())?;
+                let s3 = black_box(&lu_refac)
+                    .solve_mat(black_box(rhs_mat.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                black_box(&lu_refac)
+                    .solve_into(black_box(b), &mut x_in, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                black_box(&lu_refac)
+                    .solve_transpose_into(black_box(bt), &mut xt_in, &mut ws)
+                    .map_err(|e| e.to_string())?;
+                black_box(&lu_refac)
+                    .solve_mat_into(black_box(rhs_mat.as_ref()), xm_in.as_mut(), &mut ws)
+                    .map_err(|e| e.to_string())?;
+                black_box((s1, s2, s3, &x_in, &xt_in, &xm_in));
+                Ok(())
+            },
+            || {
+                xf1.copy_from(&b_f);
+                lu_f_ref.solve_in_place_with_conj(
+                    faer::Conj::No,
+                    xf1.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut solve1_mem),
+                );
+                xft.copy_from(&bt_f);
+                lu_f_ref.solve_transpose_in_place_with_conj(
+                    faer::Conj::No,
+                    xft.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut solve_t_mem),
+                );
+                xfm.copy_from(&rhs_mat_f);
+                lu_f_ref.solve_in_place_with_conj(
+                    faer::Conj::No,
+                    xfm.as_mut(),
+                    faer::Par::Seq,
+                    MemStack::new(&mut solvem_mem),
+                );
+                black_box((&xf1, &xft, &xfm));
+                Ok(())
+            },
+        )?;
+        runner.record_bench(
+            "sparse SparseLu solve/t/mat (+_into) n=144",
             t_ls,
             t_f,
             Baseline::Faer,
