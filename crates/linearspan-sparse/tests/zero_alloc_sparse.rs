@@ -765,6 +765,7 @@ fn main() -> Result<(), String> {
     let n_lu = side_lu * side_lu;
     let mut lu_trip_ord = Vec::with_capacity(5 * n_lu);
     let mut lu_trip_alt = Vec::with_capacity(5 * n_lu);
+    let mut lu_trip_flip = Vec::with_capacity(5 * n_lu);
     let mut lu_trip_tiny = Vec::with_capacity(5 * n_lu);
     let mut lu_trip_huge = Vec::with_capacity(5 * n_lu);
     for r in 0..side_lu {
@@ -772,15 +773,26 @@ fn main() -> Result<(), String> {
             let u = r * side_lu + c;
             let diag = 4.5 + 0.05 * ((u % 7) as f64);
             let diag_alt = 4.2 + 0.07 * ((u % 5) as f64);
+            let flip_head = c == 1 && (r % 2 == 1);
+            let flip_tail = c == 2 && (r % 2 == 1);
+            let diag_flip = if flip_head || flip_tail { 1.0e-4 } else { diag };
             lu_trip_ord.push((u, u, diag));
             lu_trip_alt.push((u, u, diag_alt));
+            lu_trip_flip.push((u, u, diag_flip));
             lu_trip_tiny.push((u, u, diag * 1e-300));
             lu_trip_huge.push((u, u, diag * 1e300));
             if c + 1 < side_lu {
+                let (f_ur, f_ru) = if flip_head {
+                    (5.0, 5.0)
+                } else {
+                    (-1.35, -0.65)
+                };
                 lu_trip_ord.push((u, u + 1, -1.35));
                 lu_trip_ord.push((u + 1, u, -0.65));
                 lu_trip_alt.push((u, u + 1, -1.55));
                 lu_trip_alt.push((u + 1, u, -0.45));
+                lu_trip_flip.push((u, u + 1, f_ur));
+                lu_trip_flip.push((u + 1, u, f_ru));
                 lu_trip_tiny.push((u, u + 1, -1.35e-300));
                 lu_trip_tiny.push((u + 1, u, -0.65e-300));
                 lu_trip_huge.push((u, u + 1, -1.35e300));
@@ -791,6 +803,8 @@ fn main() -> Result<(), String> {
                 lu_trip_ord.push((u + side_lu, u, -0.75));
                 lu_trip_alt.push((u, u + side_lu, -1.25));
                 lu_trip_alt.push((u + side_lu, u, -0.65));
+                lu_trip_flip.push((u, u + side_lu, -1.15));
+                lu_trip_flip.push((u + side_lu, u, -0.75));
                 lu_trip_tiny.push((u, u + side_lu, -1.15e-300));
                 lu_trip_tiny.push((u + side_lu, u, -0.75e-300));
                 lu_trip_huge.push((u, u + side_lu, -1.15e300));
@@ -800,6 +814,8 @@ fn main() -> Result<(), String> {
     }
     let csc_lu_ord = CscMat::from_triplets(n_lu, n_lu, &lu_trip_ord).map_err(|e| e.to_string())?;
     let csc_lu_alt = CscMat::from_triplets(n_lu, n_lu, &lu_trip_alt).map_err(|e| e.to_string())?;
+    let csc_lu_flip =
+        CscMat::from_triplets(n_lu, n_lu, &lu_trip_flip).map_err(|e| e.to_string())?;
     let csc_lu_tiny =
         CscMat::from_triplets(n_lu, n_lu, &lu_trip_tiny).map_err(|e| e.to_string())?;
     let csc_lu_huge =
@@ -863,15 +879,19 @@ fn main() -> Result<(), String> {
         alloc_count(),
     )?;
 
-    // Warm up remaining numeric variants so L/U factor buffers reach steady-state capacity.
+    // Warm up remaining numeric variants (including pivot-flipping bail-out) so L/U factor
+    // buffers reach steady-state capacity.
     sparse_lu
         .refactor_into(csc_lu_alt.as_view(), 0.1, &mut lu_ws)
+        .map_err(|e| e.to_string())?;
+    sparse_lu
+        .refactor_into(csc_lu_flip.as_view(), 0.1, &mut lu_ws)
         .map_err(|e| e.to_string())?;
     sparse_lu
         .refactor_into(csc_lu_huge.as_view(), 0.1, &mut lu_ws)
         .map_err(|e| e.to_string())?;
     sparse_lu
-        .refactor_into(csc_lu_ord.as_view(), 0.1, &mut lu_ws)
+        .refactor_into(csc_lu_ord.as_view(), 0.5, &mut lu_ws)
         .map_err(|e| e.to_string())?;
 
     // Standalone solve_into / solve_transpose_into / solve_mat_into (ordinary + 1e-300 + 1e300).
@@ -944,9 +964,18 @@ fn main() -> Result<(), String> {
         alloc_count(),
     )?;
 
-    // Steady-state refactor_into cycling ordinary <-> 1e-300 <-> alt <-> 1e300 <-> ordinary.
+    // Steady-state refactor_into cycling static-pivot hits (`ord -> alt -> ord`), pivot-flip
+    // bail-out (`ord -> flip -> ord`), and extreme-scale transitions (`1e-300`, `1e300`).
     reset_alloc_count();
     for _ in 0..4 {
+        // Static-pivot fast-path hit (`ord -> alt -> ord`).
+        sparse_lu
+            .refactor_into(csc_lu_alt.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+
         sparse_lu
             .refactor_into(csc_lu_ord.as_view(), 0.1, &mut lu_ws)
             .map_err(|e| e.to_string())?;
@@ -955,6 +984,17 @@ fn main() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         sparse_lu
             .solve_transpose_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+
+        // Pivot-flip bail-out (`ord -> flip`, dynamic fallback) + recovery (`flip -> ord`).
+        sparse_lu
+            .refactor_into(csc_lu_flip.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .solve_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
+        sparse_lu
+            .refactor_into(csc_lu_ord.as_view(), 0.5, &mut lu_ws)
             .map_err(|e| e.to_string())?;
 
         sparse_lu
@@ -968,13 +1008,6 @@ fn main() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
 
         sparse_lu
-            .refactor_into(csc_lu_alt.as_view(), 0.1, &mut lu_ws)
-            .map_err(|e| e.to_string())?;
-        sparse_lu
-            .solve_into(&lu_rhs_ord, &mut lu_out, &mut lu_ws)
-            .map_err(|e| e.to_string())?;
-
-        sparse_lu
             .refactor_into(csc_lu_huge.as_view(), 0.1, &mut lu_ws)
             .map_err(|e| e.to_string())?;
         sparse_lu
@@ -983,9 +1016,13 @@ fn main() -> Result<(), String> {
         sparse_lu
             .solve_transpose_into(&lu_rhs_huge, &mut lu_out, &mut lu_ws)
             .map_err(|e| e.to_string())?;
+
+        sparse_lu
+            .refactor_into(csc_lu_ord.as_view(), 0.1, &mut lu_ws)
+            .map_err(|e| e.to_string())?;
     }
     check_zero_allocs(
-        "SparseLu::refactor_into steady state (ordinary <-> 1e-300 <-> alt <-> 1e300)",
+        "SparseLu::refactor_into steady state (static hit + pivot-flip bail-out + 1e-300/1e300)",
         alloc_count(),
     )?;
     if lu_ws.capacity_bytes() != lu_ws_bytes {

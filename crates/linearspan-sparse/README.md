@@ -153,19 +153,30 @@ the matrix, indices, permutations, work buffers and any separate diagonal.
 For general nonsymmetric square CSC matrices, `colamd_order` and
 `colamd_order_csc` compute fill-reducing column permutations (`ColamdOrder`)
 over the bipartite quotient graph without forming `A^T A`. `SymbolicSparseLu`
-caches the column permutation and sparsity pattern for repeated factorizations,
-while `SparseLu` computes a left-looking Gilbert–Peierls factorization
-`P D_r A D_c Q = L U` with Eisenstat–Liu symmetric pruning, threshold partial
-pivoting (default `pivot_tol = 0.1`, strict partial pivoting at `1.0`),
-automatic power-of-two binary equilibration on extreme scales, exact-compensated
-`log_abs_det()` and `det_sign()`, and zero-allocation `solve_into`,
-`solve_transpose_into`, and `solve_mat_into`.
+caches the column permutation, column elimination tree, and sparsity pattern
+for repeated factorizations, while `SparseLu` computes a pure-safe
+**supernodal left-looking panel LU** factorization `P D_r A D_c Q = L U`
+(panel width 32, relaxed supernodes with `linearspan-blas` BLAS-3 `GEMM`
+updates, SoA panel workspace, `ORDINARY_L21_FLAG` exact-GEMM range guard with
+gradual-underflow fallback, targeted Eisenstat–Liu symmetric pruning,
+threshold partial pivoting with default `pivot_tol = 0.1` and strict partial
+pivoting at `1.0`, automatic power-of-two binary equilibration on extreme
+scales, exact-compensated `log_abs_det()` and `det_sign()`, and zero-allocation
+`4×4` register-tiled supernodal `solve_into`, `solve_transpose_into`, and
+`solve_mat_into`, with an automatic `O(n)`-workspace 1-column simplicial
+fallback for tiny or strictly low-degree chain matrices).
 
-On `refactor_into`, upfront dimension, `pivot_tol`, pattern-mismatch, or
-workspace-allocation errors preserve the prior valid factorization; if numeric
-elimination fails (e.g. `Error::SingularMatrix`), the factor is marked invalid
-(`log_abs_det()` returns `NaN`, `det_sign()` returns `0`, and subsequent solves
-fail closed with `Error::InvalidInput`) until a later `refactor_into` succeeds.
+When refactoring a valid unscaled supernodal factor on the same CSC sparsity
+pattern, `refactor_into` first attempts a fail-closed `SamePattern_SameRowPerm`
+in-place static-pivot fast path (reusing the existing supernode layout and row
+permutation with zero DFS and zero extra workspace bytes), automatically
+bailing out to dynamic supernodal panel LU on any missing fill,
+threshold-pivot violation, or numerical instability. Upfront dimension,
+`pivot_tol`, pattern-mismatch, or workspace-allocation errors preserve the
+prior valid factorization; if numeric elimination fails (e.g.
+`Error::SingularMatrix`), the factor is marked invalid (`log_abs_det()`
+returns `NaN`, `det_sign()` returns `0`, and subsequent solves fail closed
+with `Error::InvalidInput`) until a later `refactor_into` succeeds.
 
 ```rust
 use linearspan_core::{Result, Workspace};

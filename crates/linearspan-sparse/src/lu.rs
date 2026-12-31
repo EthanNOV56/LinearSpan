@@ -1,10 +1,13 @@
 //! Nonsymmetric sparse $L U$ factorization ($P D_r A D_c Q = L U$) with COLAMD
-//! column ordering, left-looking Gilbert–Peierls elimination, Eisenstat–Liu
+//! column ordering, supernodal left-looking panel BLAS-3 elimination, Eisenstat–Liu
 //! symmetric structural pruning, threshold partial pivoting, exact binary
 //! equilibration, and overflow-safe compensated log-determinant computation.
 
 mod factor;
+mod panel;
+mod panel_bmod;
 mod solve;
+mod static_refactor;
 mod symbolic;
 
 pub use symbolic::SymbolicSparseLu;
@@ -20,7 +23,7 @@ use factor::{reserve_amortized, validate_pivot_tol};
 /// Default diagonal-preferring threshold partial-pivoting parameter ($\tau = 0.1$).
 pub(crate) const DEFAULT_PIVOT_TOL: f64 = 0.1;
 
-/// Left-looking Gilbert–Peierls sparse $L U$ factorization $P D_r A D_c Q = L U$ with
+/// Left-looking supernodal sparse $L U$ factorization $P D_r A D_c Q = L U$ with
 /// Eisenstat–Liu symmetric structural pruning, threshold partial pivoting, exact binary
 /// row/column equilibration, and overflow-safe log-determinant computation.
 ///
@@ -33,17 +36,45 @@ pub(crate) const DEFAULT_PIVOT_TOL: f64 = 0.1;
 #[derive(Debug, Clone)]
 pub struct SparseLu {
     pub(crate) symbolic: SymbolicSparseLu,
-    pub(crate) l_col_ptr: Vec<usize>,
-    pub(crate) l_row_idx: Vec<u32>,
-    pub(crate) l_values: Vec<f64>,
+    /// Number of completed supernodes `n_sup` (`0 <= n_sup <= n`).
+    pub(crate) n_sup: usize,
+    /// Supernode column boundaries `0..=n_sup` (`sup_col_ptr[0] == 0`, `sup_col_ptr[n_sup] == n`).
+    /// Pre-allocated to length `n + 1` in `factor_with_symbolic` so `refactor_into` never reallocates.
+    pub(crate) sup_col_ptr: Vec<usize>,
+    /// Offsets into `l_sup_row_idx` for each supernode `0..=n_sup` (`h_s = sup_row_ptr[s+1] - sup_row_ptr[s]`).
+    /// Pre-allocated to length `n + 1` in `factor_with_symbolic`.
+    pub(crate) sup_row_ptr: Vec<usize>,
+    /// Concatenated supernode row indices in permuted pivot coordinates (`0..n` after post-factor `pinv` remap):
+    /// for supernode `s` (`n_s = s_1 - s_0`, `r_st = sup_row_ptr[s]`, `r_en = sup_row_ptr[s+1]`, `h_s = r_en - r_st`):
+    /// - `l_sup_row_idx[r_st .. r_st + n_s]` holds `[s_0, s_0 + 1, ..., s_1 - 1]`.
+    /// - `l_sup_row_idx[r_st + n_s .. r_en]` holds the `m_s = h_s - n_s` off-diagonal rows (`>= s_1`).
+    pub(crate) l_sup_row_idx: Vec<u32>,
+    /// Offsets into `l_sup_vals` for each supernode `0..=n_sup` (`sup_val_ptr[s+1] - sup_val_ptr[s] == h_s * n_s`).
+    /// Pre-allocated to length `n + 1` in `factor_with_symbolic`.
+    pub(crate) sup_val_ptr: Vec<usize>,
+    /// Contiguous column-major dense supernode panels `M_s` (`h_s × n_s`, column stride `h_s`):
+    /// for local column `c in 0..n_s` (`base = v_st + c * h_s`):
+    /// - `M_s[0..=c, c]` stores `U_{s_0 + r, s_0 + c}` (with pivot `U_{kk}` at `base + c`).
+    /// - `M_s[c+1..n_s, c]` stores unit-lower `L_{s_0 + r, s_0 + c}` (unit diagonal `1.0` implicit).
+    /// - `M_s[n_s..h_s, c]` stores off-diagonal panel `L_21` (`m_s × n_s`).
+    pub(crate) l_sup_vals: Vec<f64>,
+    /// Compact CSC column pointers (`length n + 1`) for strictly off-supernode upper entries (`row < s_0`).
     pub(crate) u_col_ptr: Vec<usize>,
+    /// Off-supernode upper row indices in permuted pivot coordinates (`row < s_0`).
     pub(crate) u_row_idx: Vec<u32>,
+    /// Off-supernode upper numeric values.
     pub(crate) u_values: Vec<f64>,
+    /// Diagonal pivots `U_{kk}` (`length n`).
     pub(crate) u_diag: Vec<f64>,
+    /// Forward row permutation (`length n`, `(P A~)_{k, :} = A~_{row_perm[k], :}`).
     pub(crate) row_perm: Vec<usize>,
     pub(crate) scaled: bool,
     pub(crate) row_exps: Vec<i32>,
     pub(crate) col_exps: Vec<i32>,
+    /// Stored nonzero count of unit lower-triangular `L` (including `n` unit diagonals).
+    pub(crate) nnz_l_total: usize,
+    /// Stored nonzero count of upper-triangular `U` (including `n` diagonal pivots).
+    pub(crate) nnz_u_total: usize,
     pub(crate) log_abs_det: f64,
     pub(crate) det_sign: i8,
     pub(crate) valid: bool,
@@ -81,7 +112,9 @@ impl SparseLu {
     /// failure, or [`Error::NumericalInstability`] if equilibration or elimination overflows.
     pub fn factor_view(a: CscView<'_, f64>) -> Result<Self> {
         let symbolic = SymbolicSparseLu::analyze_view(a)?;
-        with_tls_workspace(|ws| Self::factor_with_symbolic(&symbolic, a, DEFAULT_PIVOT_TOL, ws))
+        with_tls_workspace(|ws| {
+            Self::factor_with_symbolic_prevalidated(&symbolic, a.values(), DEFAULT_PIVOT_TOL, ws)
+        })
     }
 
     /// Factorize a square nonsingular [`CscMat`] with an explicit threshold partial-pivoting
@@ -102,7 +135,9 @@ impl SparseLu {
         validate_pivot_tol(pivot_tol)?;
         let view = a.as_view();
         let symbolic = SymbolicSparseLu::analyze_view(view)?;
-        with_tls_workspace(|ws| Self::factor_with_symbolic(&symbolic, view, pivot_tol, ws))
+        with_tls_workspace(|ws| {
+            Self::factor_with_symbolic_prevalidated(&symbolic, view.values(), pivot_tol, ws)
+        })
     }
 
     /// Factorize a square [`CscView`] reusing a precomputed [`SymbolicSparseLu`] column ordering
@@ -141,25 +176,46 @@ impl SparseLu {
         }
         validate_pivot_tol(pivot_tol)?;
         symbolic.matches_pattern(a)?;
+        Self::factor_with_symbolic_prevalidated(symbolic, a.values(), pivot_tol, ws)
+    }
 
-        let mut l_row_idx = Vec::new();
-        let mut l_values = Vec::new();
+    fn factor_with_symbolic_prevalidated(
+        symbolic: &SymbolicSparseLu,
+        a_values: &[f64],
+        pivot_tol: f64,
+        ws: &mut Workspace,
+    ) -> Result<Self> {
+        let n = symbolic.dim();
+        let mut l_sup_row_idx = Vec::new();
+        let mut l_sup_vals = Vec::new();
         let mut u_row_idx = Vec::new();
         let mut u_values = Vec::new();
-        let hint = a.nnz();
-        reserve_amortized(&mut l_row_idx, hint)?;
-        reserve_amortized(&mut l_values, hint)?;
-        reserve_amortized(&mut u_row_idx, hint)?;
-        reserve_amortized(&mut u_values, hint)?;
+        let hint = a_values.len();
+        let (l_idx_cap, l_val_cap, u_cap) = if symbolic.inner.use_supernodal {
+            (
+                hint.saturating_mul(2),
+                hint.saturating_mul(6),
+                hint.saturating_mul(5),
+            )
+        } else {
+            (hint, hint.saturating_mul(2), hint)
+        };
+        reserve_amortized(&mut l_sup_row_idx, l_idx_cap)?;
+        reserve_amortized(&mut l_sup_vals, l_val_cap)?;
+        reserve_amortized(&mut u_row_idx, u_cap)?;
+        reserve_amortized(&mut u_values, u_cap)?;
 
-        // Always allocate length-`n` equilibration vectors up front (even when the initial
-        // matrix is unscaled) so subsequent `refactor_into` calls transitioning between
-        // ordinary and extreme scales perform strictly 0 heap allocations.
+        // Always allocate fixed-length `n + 1` pointer arrays and length-`n` equilibration vectors
+        // up front so subsequent `refactor_into` calls (including ordinary <-> extreme-scale
+        // transitions) perform strictly 0 heap allocations.
         let mut lu = Self {
             symbolic: symbolic.clone(),
-            l_col_ptr: filled_vec(n + 1, 0_usize)?,
-            l_row_idx,
-            l_values,
+            n_sup: 0,
+            sup_col_ptr: filled_vec(n + 1, 0_usize)?,
+            sup_row_ptr: filled_vec(n + 1, 0_usize)?,
+            l_sup_row_idx,
+            sup_val_ptr: filled_vec(n + 1, 0_usize)?,
+            l_sup_vals,
             u_col_ptr: filled_vec(n + 1, 0_usize)?,
             u_row_idx,
             u_values,
@@ -168,11 +224,13 @@ impl SparseLu {
             scaled: false,
             row_exps: filled_vec(n, 0_i32)?,
             col_exps: filled_vec(n, 0_i32)?,
+            nnz_l_total: 0,
+            nnz_u_total: 0,
             log_abs_det: 0.0,
             det_sign: 1,
             valid: false,
         };
-        lu.refactor_into(a, pivot_tol, ws)?;
+        lu.refactor_prevalidated(a_values, pivot_tol, ws)?;
         Ok(lu)
     }
 
@@ -243,11 +301,7 @@ impl SparseLu {
     #[inline]
     #[must_use]
     pub fn nnz_l(&self) -> usize {
-        if self.valid {
-            self.l_values.len() + self.symbolic.dim()
-        } else {
-            0
-        }
+        if self.valid { self.nnz_l_total } else { 0 }
     }
 
     /// Total number of stored nonzeros in upper-triangular $U$ (including the $n$ diagonal
@@ -255,11 +309,7 @@ impl SparseLu {
     #[inline]
     #[must_use]
     pub fn nnz_u(&self) -> usize {
-        if self.valid {
-            self.u_values.len() + self.symbolic.dim()
-        } else {
-            0
-        }
+        if self.valid { self.nnz_u_total } else { 0 }
     }
 
     /// Forward row permutation slice of length `n`
@@ -331,6 +381,32 @@ mod tests {
         CscMat::from_triplets(n, n, &triplets).unwrap()
     }
 
+    fn build_advection_diffusion_3d(side: usize, alpha: f64) -> CscMat {
+        let n = side * side * side;
+        let mut triplets = Vec::with_capacity(7 * n);
+        for z in 0..side {
+            for y in 0..side {
+                for x in 0..side {
+                    let u = (z * side + y) * side + x;
+                    triplets.push((u, u, 6.4 + 0.02 * ((u % 5) as f64)));
+                    if x + 1 < side {
+                        triplets.push((u, u + 1, -1.0 - alpha));
+                        triplets.push((u + 1, u, -1.0 + alpha));
+                    }
+                    if y + 1 < side {
+                        triplets.push((u, u + side, -1.0 - 0.6 * alpha));
+                        triplets.push((u + side, u, -1.0 + 0.6 * alpha));
+                    }
+                    if z + 1 < side {
+                        triplets.push((u, u + side * side, -1.0 - 0.3 * alpha));
+                        triplets.push((u + side * side, u, -1.0 + 0.3 * alpha));
+                    }
+                }
+            }
+        }
+        CscMat::from_triplets(n, n, &triplets).unwrap()
+    }
+
     fn build_directed_ring_graph(n: usize, k_out: usize, weight: f64) -> CscMat {
         let mut triplets = Vec::with_capacity(n * (k_out + 1));
         let step = 1.0 / (k_out as f64);
@@ -340,6 +416,32 @@ mod tests {
                 let j = (i + d * 3 - 1) % n;
                 if j != i {
                     triplets.push((i, j, -weight * step));
+                }
+            }
+        }
+        CscMat::from_triplets(n, n, &triplets).unwrap()
+    }
+
+    fn build_directed_knn_splitmix(n: usize, k_neighbors: usize, rho: f64, seed: u64) -> CscMat {
+        let mut state = seed;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut triplets = Vec::with_capacity(n * (k_neighbors + 1));
+        let w = -rho / (k_neighbors as f64);
+        let mut picked = Vec::with_capacity(k_neighbors);
+        for i in 0..n {
+            triplets.push((i, i, 1.0));
+            picked.clear();
+            while picked.len() < k_neighbors {
+                let cand = (next_u64() as usize) % n;
+                if cand != i && !picked.contains(&cand) {
+                    picked.push(cand);
+                    triplets.push((i, cand, w));
                 }
             }
         }
@@ -468,6 +570,8 @@ mod tests {
         let lu_01 = SparseLu::factor_with_pivot_threshold(&a, 0.1).unwrap();
         let lu_10 = SparseLu::factor_with_pivot_threshold(&a, 1.0).unwrap();
 
+        assert!(lu_01.symbolic.inner.use_supernodal);
+        assert!(lu_01.n_sup < n, "expected relaxed supernodes on 10x10 grid");
         assert_eq!(lu_01.det_sign(), lu_10.det_sign());
         assert!((lu_01.log_abs_det() - lu_10.log_abs_det()).abs() <= 1e-12);
 
@@ -496,6 +600,70 @@ mod tests {
                 Err(Error::InvalidInput { .. })
             ));
         }
+    }
+
+    #[test]
+    fn supernodal_odd_sizes_3d_pde_and_simplicial_gate() {
+        // 1. Tridiagonal N = 40 stays on the O(n) simplicial path.
+        let n_tri = 40_usize;
+        let mut tri_trips = Vec::with_capacity(3 * n_tri);
+        for i in 0..n_tri {
+            tri_trips.push((i, i, 4.0 + 0.05 * (i as f64)));
+            if i + 1 < n_tri {
+                tri_trips.push((i, i + 1, -1.2));
+                tri_trips.push((i + 1, i, -0.8));
+            }
+        }
+        let tri = CscMat::from_triplets(n_tri, n_tri, &tri_trips).unwrap();
+        let sym_tri = SymbolicSparseLu::analyze(&tri).unwrap();
+        assert!(!sym_tri.inner.use_supernodal);
+        let lu_tri = SparseLu::factor(&tri).unwrap();
+        assert_eq!(lu_tri.n_sup, n_tri);
+        let b_tri: Vec<f64> = (0..n_tri).map(|i| (i as f64) * 0.13 - 1.0).collect();
+        assert!(rel_residual(&tri, &lu_tri.solve(&b_tri).unwrap(), &b_tri) <= 1e-13);
+        assert!(rel_residual_t(&tri, &lu_tri.solve_transpose(&b_tri).unwrap(), &b_tri) <= 1e-13);
+
+        // 2. Odd & neighboring sizes N in {199, 200, 201} directed k-NN exercising supernodal panel LU.
+        for n in [199_usize, 200, 201] {
+            let a = build_directed_knn_splitmix(n, 5, 0.75, 9701 + n as u64);
+            let sym = SymbolicSparseLu::analyze(&a).unwrap();
+            assert!(sym.inner.use_supernodal);
+            let ws_bytes = sym.factor_workspace_bytes().unwrap();
+            let mut ws = Workspace::with_capacity_bytes(ws_bytes).unwrap();
+            let lu01 = SparseLu::factor_with_symbolic(&sym, a.as_view(), 0.1, &mut ws).unwrap();
+            assert!(lu01.n_sup < n, "expected supernodes for k-NN n={n}");
+            assert_eq!(ws.capacity_bytes(), ws_bytes);
+
+            let lu10 = SparseLu::factor_with_symbolic(&sym, a.as_view(), 1.0, &mut ws).unwrap();
+            assert_eq!(lu01.det_sign(), lu10.det_sign());
+            assert!((lu01.log_abs_det() - lu10.log_abs_det()).abs() <= 1e-11);
+
+            let b: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.29).sin() + 0.5).collect();
+            assert!(rel_residual(&a, &lu01.solve(&b).unwrap(), &b) <= 1e-13);
+            assert!(rel_residual_t(&a, &lu01.solve_transpose(&b).unwrap(), &b) <= 1e-13);
+            assert!(rel_residual(&a, &lu10.solve(&b).unwrap(), &b) <= 1e-13);
+        }
+
+        // 3. 3D advection-diffusion (6^3 = 216) exercising wide BLAS-3 Tier-2C updates & refactor.
+        let a3d = build_advection_diffusion_3d(6, 0.45);
+        let a3d_alt = build_advection_diffusion_3d(6, -0.35);
+        let n3d = a3d.nrows();
+        let sym3d = SymbolicSparseLu::analyze(&a3d).unwrap();
+        assert!(sym3d.inner.use_supernodal);
+        let req3d = sym3d.factor_workspace_bytes().unwrap();
+        let mut ws3d = Workspace::with_capacity_bytes(req3d).unwrap();
+        let mut lu3d =
+            SparseLu::factor_with_symbolic(&sym3d, a3d.as_view(), 0.1, &mut ws3d).unwrap();
+        assert!(lu3d.n_sup < n3d / 2, "expected wide supernodes on 3D PDE");
+        let b3d: Vec<f64> = (0..n3d).map(|i| ((i as f64) * 0.19).cos() + 0.4).collect();
+        assert!(rel_residual(&a3d, &lu3d.solve(&b3d).unwrap(), &b3d) <= 1e-13);
+        assert!(rel_residual_t(&a3d, &lu3d.solve_transpose(&b3d).unwrap(), &b3d) <= 1e-13);
+
+        lu3d.refactor_into(a3d_alt.as_view(), 0.1, &mut ws3d)
+            .unwrap();
+        assert_eq!(ws3d.capacity_bytes(), req3d);
+        assert!(rel_residual(&a3d_alt, &lu3d.solve(&b3d).unwrap(), &b3d) <= 1e-13);
+        assert!(rel_residual_t(&a3d_alt, &lu3d.solve_transpose(&b3d).unwrap(), &b3d) <= 1e-13);
     }
 
     #[test]
@@ -534,6 +702,48 @@ mod tests {
         assert!(rel_residual(&a, &x, &b) <= 1e-14);
         let xt = lu.solve_transpose(&b).unwrap();
         assert!(rel_residual_t(&a, &xt, &b) <= 1e-14);
+
+        // Supernodal-sized (n = 40) block-diagonal embedding of the exact cancellation pattern
+        // coupled to a dense supernode core.
+        let n_big = 40_usize;
+        let mut trips = Vec::new();
+        for blk in 0..8 {
+            let off = blk * 5;
+            for (r, c, v) in [
+                (0, 0, 2.0),
+                (1, 0, 2.0),
+                (3, 0, 4.0),
+                (0, 1, 1.0),
+                (1, 1, 2.0),
+                (2, 1, 1.0),
+                (3, 1, 2.0),
+                (0, 2, 1.0),
+                (1, 2, 1.0),
+                (2, 2, 3.0),
+                (4, 2, 1.0),
+                (1, 3, 2.0),
+                (3, 3, 5.0),
+                (4, 3, -1.0),
+                (2, 4, 2.0),
+                (3, 4, 1.0),
+                (4, 4, 6.0),
+            ] {
+                trips.push((off + r, off + c, v));
+            }
+            if blk + 1 < 8 {
+                trips.push((off + 4, off + 5, 0.5));
+                trips.push((off + 5, off + 4, -0.25));
+            }
+        }
+        let a_big = CscMat::from_triplets(n_big, n_big, &trips).unwrap();
+        let sym_big = SymbolicSparseLu::analyze(&a_big).unwrap();
+        assert!(sym_big.inner.use_supernodal);
+        let lu_big = SparseLu::factor(&a_big).unwrap();
+        let b_big: Vec<f64> = (0..n_big)
+            .map(|i| ((i as f64) * 0.43).sin() + 0.2)
+            .collect();
+        assert!(rel_residual(&a_big, &lu_big.solve(&b_big).unwrap(), &b_big) <= 1e-13);
+        assert!(rel_residual_t(&a_big, &lu_big.solve_transpose(&b_big).unwrap(), &b_big) <= 1e-13);
     }
 
     #[test]
@@ -572,77 +782,81 @@ mod tests {
             Err(Error::SingularMatrix { .. })
         ));
 
-        // Numerically singular row-stochastic I - W on directed k-regular graphs (k in {3, 4, 7})
-        for k_out in [3_usize, 4, 7] {
-            let sing = build_directed_ring_graph(24, k_out, 1.0);
-            assert!(matches!(
-                SparseLu::factor(&sing),
-                Err(Error::SingularMatrix { .. })
-            ));
+        // Numerically singular row-stochastic I - W on both simplicial (n=24) and supernodal (n=64) sizes.
+        for n in [24_usize, 64] {
+            for k_out in [3_usize, 4, 7] {
+                let sing = build_directed_ring_graph(n, k_out, 1.0);
+                assert!(matches!(
+                    SparseLu::factor(&sing),
+                    Err(Error::SingularMatrix { .. })
+                ));
+            }
         }
     }
 
     #[test]
     fn refactor_into_preserves_on_upfront_error_and_invalidates_on_singular_mid_factor() {
-        let a0 = build_directed_ring_graph(20, 4, 0.25);
-        let sym = SymbolicSparseLu::analyze(&a0).unwrap();
-        let mut ws = Workspace::new();
-        let mut lu = SparseLu::factor_with_symbolic(&sym, a0.as_view(), 0.1, &mut ws).unwrap();
+        for n in [20_usize, 64] {
+            let a0 = build_directed_ring_graph(n, 4, 0.25);
+            let sym = SymbolicSparseLu::analyze(&a0).unwrap();
+            let mut ws = Workspace::new();
+            let mut lu = SparseLu::factor_with_symbolic(&sym, a0.as_view(), 0.1, &mut ws).unwrap();
 
-        let b: Vec<f64> = (0..20).map(|i| (i as f64) * 0.5 - 3.0).collect();
-        let x0 = lu.solve(&b).unwrap();
-        let det0 = lu.log_abs_det();
-        let sign0 = lu.det_sign();
+            let b: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5 - 3.0).collect();
+            let x0 = lu.solve(&b).unwrap();
+            let det0 = lu.log_abs_det();
+            let sign0 = lu.det_sign();
 
-        // 1. Valid refactor on same pattern with a different parameter
-        let a1 = build_directed_ring_graph(20, 4, 0.7);
-        lu.refactor_into(a1.as_view(), 0.1, &mut ws).unwrap();
-        let x1 = lu.solve(&b).unwrap();
-        assert!(rel_residual(&a1, &x1, &b) <= 1e-13);
-        let det1 = lu.log_abs_det();
-        let sign1 = lu.det_sign();
+            // 1. Valid refactor on same pattern with a different parameter
+            let a1 = build_directed_ring_graph(n, 4, 0.7);
+            lu.refactor_into(a1.as_view(), 0.1, &mut ws).unwrap();
+            let x1 = lu.solve(&b).unwrap();
+            assert!(rel_residual(&a1, &x1, &b) <= 1e-13);
+            let det1 = lu.log_abs_det();
+            let sign1 = lu.det_sign();
 
-        // 2. Upfront errors (dimension mismatch, bad pivot_tol, pattern mismatch) preserve `lu`!
-        let wrong_dim =
-            CscMat::from_triplets(3, 3, &[(0, 0, 1.0), (1, 1, 1.0), (2, 2, 1.0)]).unwrap();
-        assert!(matches!(
-            lu.refactor_into(wrong_dim.as_view(), 0.1, &mut ws),
-            Err(Error::DimensionMismatch { .. })
-        ));
-        assert!(matches!(
-            lu.refactor_into(a1.as_view(), 0.0, &mut ws),
-            Err(Error::InvalidInput { .. })
-        ));
-        let diff_pattern = build_directed_ring_graph(20, 3, 0.5);
-        assert!(matches!(
-            lu.refactor_into(diff_pattern.as_view(), 0.1, &mut ws),
-            Err(Error::InvalidInput { .. })
-        ));
-        assert_eq!(lu.log_abs_det(), det1);
-        assert_eq!(lu.det_sign(), sign1);
-        assert_eq!(lu.solve(&b).unwrap(), x1);
+            // 2. Upfront errors (dimension mismatch, bad pivot_tol, pattern mismatch) preserve `lu`!
+            let wrong_dim =
+                CscMat::from_triplets(3, 3, &[(0, 0, 1.0), (1, 1, 1.0), (2, 2, 1.0)]).unwrap();
+            assert!(matches!(
+                lu.refactor_into(wrong_dim.as_view(), 0.1, &mut ws),
+                Err(Error::DimensionMismatch { .. })
+            ));
+            assert!(matches!(
+                lu.refactor_into(a1.as_view(), 0.0, &mut ws),
+                Err(Error::InvalidInput { .. })
+            ));
+            let diff_pattern = build_directed_ring_graph(n, 3, 0.5);
+            assert!(matches!(
+                lu.refactor_into(diff_pattern.as_view(), 0.1, &mut ws),
+                Err(Error::InvalidInput { .. })
+            ));
+            assert_eq!(lu.log_abs_det(), det1);
+            assert_eq!(lu.det_sign(), sign1);
+            assert_eq!(lu.solve(&b).unwrap(), x1);
 
-        // 3. Singular matrix on the SAME pattern invalidates `lu` (fail-closed)
-        let a_sing = build_directed_ring_graph(20, 4, 1.0);
-        assert!(matches!(
-            lu.refactor_into(a_sing.as_view(), 0.1, &mut ws),
-            Err(Error::SingularMatrix { .. })
-        ));
-        assert!(lu.log_abs_det().is_nan());
-        assert_eq!(lu.det_sign(), 0);
-        assert!(matches!(lu.solve(&b), Err(Error::InvalidInput { .. })));
-        assert!(matches!(
-            lu.solve_transpose(&b),
-            Err(Error::InvalidInput { .. })
-        ));
+            // 3. Singular matrix on the SAME pattern invalidates `lu` (fail-closed)
+            let a_sing = build_directed_ring_graph(n, 4, 1.0);
+            assert!(matches!(
+                lu.refactor_into(a_sing.as_view(), 0.1, &mut ws),
+                Err(Error::SingularMatrix { .. })
+            ));
+            assert!(lu.log_abs_det().is_nan());
+            assert_eq!(lu.det_sign(), 0);
+            assert!(matches!(lu.solve(&b), Err(Error::InvalidInput { .. })));
+            assert!(matches!(
+                lu.solve_transpose(&b),
+                Err(Error::InvalidInput { .. })
+            ));
 
-        // 4. Subsequent valid refactor recovers `lu` cleanly
-        lu.refactor_into(a0.as_view(), 0.1, &mut ws).unwrap();
-        assert!((lu.log_abs_det() - det0).abs() <= 1e-13);
-        assert_eq!(lu.det_sign(), sign0);
-        let x0_rec = lu.solve(&b).unwrap();
-        let diff: Vec<f64> = x0.iter().zip(&x0_rec).map(|(u, v)| u - v).collect();
-        assert!(l2_norm(&diff) <= 1e-13 * l2_norm(&x0).max(1.0));
+            // 4. Subsequent valid refactor recovers `lu` cleanly
+            lu.refactor_into(a0.as_view(), 0.1, &mut ws).unwrap();
+            assert!((lu.log_abs_det() - det0).abs() <= 1e-13);
+            assert_eq!(lu.det_sign(), sign0);
+            let x0_rec = lu.solve(&b).unwrap();
+            let diff: Vec<f64> = x0.iter().zip(&x0_rec).map(|(u, v)| u - v).collect();
+            assert!(l2_norm(&diff) <= 1e-13 * l2_norm(&x0).max(1.0));
+        }
     }
 
     #[test]
@@ -722,57 +936,66 @@ mod tests {
 
     #[test]
     fn extreme_scales_subnormals_and_wide_exponent_fallback() {
-        // 1. Uniform 1e-300 and 1e+300 nonsymmetric grids
-        let base = build_directed_convection_2d(4, 0.35);
-        let base_lu = SparseLu::factor(&base).unwrap();
-        let n = base.nrows();
-        let b_unit: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + 1.0).collect();
-        let x_unit = base_lu.solve(&b_unit).unwrap();
+        // 1. Uniform 1e-300 and 1e+300 nonsymmetric grids across both simplicial (4x4) and supernodal (8x8)
+        for side in [4_usize, 8] {
+            let base = build_directed_convection_2d(side, 0.35);
+            let base_lu = SparseLu::factor(&base).unwrap();
+            let n = base.nrows();
+            let b_unit: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + 1.0).collect();
+            let x_unit = base_lu.solve(&b_unit).unwrap();
 
-        for exp in [-996_i32, 996_i32] {
-            let (nr, nc, cp, ri, mut vals) = base.clone().into_parts();
-            for v in &mut vals {
-                *v = scale_by_pow2_exp(*v, exp);
+            for exp in [-996_i32, 996_i32] {
+                let (nr, nc, cp, ri, mut vals) = base.clone().into_parts();
+                for v in &mut vals {
+                    *v = scale_by_pow2_exp(*v, exp);
+                }
+                let scaled_mat = CscMat::new(nr, nc, cp, ri, vals).unwrap();
+                let lu_s = SparseLu::factor(&scaled_mat).unwrap();
+                assert_eq!(lu_s.det_sign(), base_lu.det_sign());
+                let expected_log_det =
+                    base_lu.log_abs_det() + (n as f64) * (f64::from(exp)) * core::f64::consts::LN_2;
+                assert!(
+                    (lu_s.log_abs_det() - expected_log_det).abs()
+                        <= 1e-12 * expected_log_det.abs().max(1.0)
+                );
+                let b_scaled: Vec<f64> =
+                    b_unit.iter().map(|&v| scale_by_pow2_exp(v, exp)).collect();
+                let x_s = lu_s.solve(&b_scaled).unwrap();
+                let diff: Vec<f64> = x_s.iter().zip(&x_unit).map(|(u, v)| u - v).collect();
+                assert!(l2_norm(&diff) / l2_norm(&x_unit) <= 1e-12);
             }
-            let scaled_mat = CscMat::new(nr, nc, cp, ri, vals).unwrap();
-            let lu_s = SparseLu::factor(&scaled_mat).unwrap();
-            assert_eq!(lu_s.det_sign(), base_lu.det_sign());
-            let expected_log_det =
-                base_lu.log_abs_det() + (n as f64) * (f64::from(exp)) * core::f64::consts::LN_2;
-            assert!(
-                (lu_s.log_abs_det() - expected_log_det).abs()
-                    <= 1e-12 * expected_log_det.abs().max(1.0)
-            );
-            let b_scaled: Vec<f64> = b_unit.iter().map(|&v| scale_by_pow2_exp(v, exp)).collect();
-            let x_s = lu_s.solve(&b_scaled).unwrap();
-            let diff: Vec<f64> = x_s.iter().zip(&x_unit).map(|(u, v)| u - v).collect();
-            assert!(l2_norm(&diff) / l2_norm(&x_unit) <= 1e-12);
-        }
 
-        // 1b. Refactor transition: ordinary -> 2^-996 -> ordinary on same symbolic pattern
-        let mut ws_scale = Workspace::new();
-        let mut lu_trans =
-            SparseLu::factor_with_symbolic(base_lu.symbolic(), base.as_view(), 0.1, &mut ws_scale)
+            // 1b. Refactor transition: ordinary -> 2^-996 -> ordinary on same symbolic pattern
+            let ws_req = base_lu.refactor_workspace_bytes().unwrap();
+            let mut ws_scale = Workspace::with_capacity_bytes(ws_req).unwrap();
+            let mut lu_trans = SparseLu::factor_with_symbolic(
+                base_lu.symbolic(),
+                base.as_view(),
+                0.1,
+                &mut ws_scale,
+            )
+            .unwrap();
+            let (nr, nc, cp, ri, mut vals_tiny) = base.clone().into_parts();
+            for v in &mut vals_tiny {
+                *v = scale_by_pow2_exp(*v, -996);
+            }
+            let tiny_grid = CscMat::new(nr, nc, cp, ri, vals_tiny).unwrap();
+            lu_trans
+                .refactor_into(tiny_grid.as_view(), 0.1, &mut ws_scale)
                 .unwrap();
-        let (nr, nc, cp, ri, mut vals_tiny) = base.clone().into_parts();
-        for v in &mut vals_tiny {
-            *v = scale_by_pow2_exp(*v, -996);
+            let b_tiny: Vec<f64> = b_unit.iter().map(|&v| scale_by_pow2_exp(v, -996)).collect();
+            let x_tiny = lu_trans.solve(&b_tiny).unwrap();
+            let diff_tiny: Vec<f64> = x_tiny.iter().zip(&x_unit).map(|(u, v)| u - v).collect();
+            assert!(l2_norm(&diff_tiny) / l2_norm(&x_unit) <= 1e-12);
+            lu_trans
+                .refactor_into(base.as_view(), 0.1, &mut ws_scale)
+                .unwrap();
+            assert_eq!(ws_scale.capacity_bytes(), ws_req);
+            assert!((lu_trans.log_abs_det() - base_lu.log_abs_det()).abs() <= 1e-13);
+            let x_back = lu_trans.solve(&b_unit).unwrap();
+            let diff_back: Vec<f64> = x_back.iter().zip(&x_unit).map(|(u, v)| u - v).collect();
+            assert!(l2_norm(&diff_back) / l2_norm(&x_unit) <= 1e-13);
         }
-        let tiny_grid = CscMat::new(nr, nc, cp, ri, vals_tiny).unwrap();
-        lu_trans
-            .refactor_into(tiny_grid.as_view(), 0.1, &mut ws_scale)
-            .unwrap();
-        let b_tiny: Vec<f64> = b_unit.iter().map(|&v| scale_by_pow2_exp(v, -996)).collect();
-        let x_tiny = lu_trans.solve(&b_tiny).unwrap();
-        let diff_tiny: Vec<f64> = x_tiny.iter().zip(&x_unit).map(|(u, v)| u - v).collect();
-        assert!(l2_norm(&diff_tiny) / l2_norm(&x_unit) <= 1e-12);
-        lu_trans
-            .refactor_into(base.as_view(), 0.1, &mut ws_scale)
-            .unwrap();
-        assert!((lu_trans.log_abs_det() - base_lu.log_abs_det()).abs() <= 1e-13);
-        let x_back = lu_trans.solve(&b_unit).unwrap();
-        let diff_back: Vec<f64> = x_back.iter().zip(&x_unit).map(|(u, v)| u - v).collect();
-        assert!(l2_norm(&diff_back) / l2_norm(&x_unit) <= 1e-13);
 
         // 2. 600-decade mixed-scale nonsymmetric 2x2:
         //    [[1e-300, 1e300], [2e-300, 3e300]] * [1e300, 1e-300] = [2.0, 5.0]
@@ -788,8 +1011,6 @@ mod tests {
         let x_m = lu_m.solve(&[2.0, 5.0]).unwrap();
         assert!((x_m[0] / 1e300 - 1.0).abs() <= 1e-14);
         assert!((x_m[1] / 1e-300 - 1.0).abs() <= 1e-14);
-        // Transpose: [[1e-300, 2e-300], [1e300, 3e300]] * [1e300, 1e300] = [3.0, 4e600] -> pick
-        // x_t = [1.0, 1.0] => A^T x_t = [3e-300, 4e300] (600-decade RHS spread -> Tier C!)
         let xt_m = lu_m.solve_transpose(&[3e-300, 4e300]).unwrap();
         assert!((xt_m[0] - 1.0).abs() <= 1e-14);
         assert!((xt_m[1] - 1.0).abs() <= 1e-14);

@@ -1642,6 +1642,98 @@ pre-bench and `1.78%–4.34%` post-bench, all `< 15%`):
   `317.65 µs` `1.82×` vs `amd 0.2.2`; `gram_xtwx 50k×20 fused` 4T: `79.72 GF/s`
   `8.52×` vs `faer`).
 
+## Supernodal Panel `SparseLu` v4 upgrade on 2026-12-31
+
+Upgraded `#56` `SparseLu` in `linearspan-sparse` (`#![forbid(unsafe_code)]`)
+from the Wave 4 simplicial left-looking engine to a pure-safe **supernodal
+left-looking panel LU** engine (`PANEL_W = 32`, relaxed supernodes with
+`linearspan-blas` BLAS-3 `GEMM` updates, SoA panel workspace,
+`ORDINARY_L21_FLAG` exact-GEMM range guard, `4×4` register-tiled supernodal
+solves) plus a fail-closed `SamePattern_SameRowPerm` in-place static-pivot
+`refactor_into` fast path (`try_refactor_same_pivots`) with automatic bail-out
+to dynamic supernodal LU on missing fill or threshold-pivot violation.
+
+Measured on the same quiet Windows `x86_64` AVX-512 host (`16` logical CPUs,
+Zen 4 runtime-dispatched `avx512f+dq+bw+vl+cd+fma` without
+`-C target-cpu=native`, base commit `3999ee6dc151` v4 working tree, crate
+`0.1.6`, `rustc 1.100.1 (20ddd0171 2026-11-25)`, MSRV `1.89` verified via
+`cargo +1.89`, `CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`, host CPU
+utilization `2.2%–7.3%` — pre-bench `3.69%`, `3.17%`, `2.97%`; post-bench
+`2.16%`, `2.85%`, `7.33%`, all `< 15%`):
+
+- **Static, policy, docs, MSRV 1.89, tests & `.text` audit:**
+  - `cargo fmt --all -- --check`, all 4 `cargo clippy -D warnings` gates
+    (workspace, `linearspan-bench`, pure-safe `--no-default-features --features
+    dense,sparse,fft,vml`, and `linearspan --all-features`), `RUSTDOCFLAGS="-D
+    warnings" cargo doc` (workspace + `--all-features`), and `cargo +1.89
+    check` (workspace + `--all-features`) ALL PASS (`0` warnings).
+  - `tools/policy/check_policy.py` **PASS (`7/7`)**: 8 crates / 4-layer DAG,
+    4 `#![forbid(unsafe_code)]`, 23 audited `unsafe` files, `289` `.rs` files,
+    max prod LOC `1,548 <= 1,550`, **`506/506`** live oracle coverage and
+    **`506/506`** benchmark coverage (`0` gaps, `495` exempt).
+  - Tests & zero-allocation proof: `linearspan-sparse` (SIMD +
+    `--no-default-features` pure-safe scalar fallback) **`156` passed, `0`
+    failed** (`2` pre-existing manual profiling tests ignored), `sparse_lu`
+    **`13/13`** (including static-refactor & bail-out adversarial regression
+    tests), `linearspan --all-features --test public_api` **`36/36`**,
+    `linearspan-sparse` doctests **`8/8`**, and standalone `zero_alloc_sparse`
+    **PASS** on supernodal `n_lu = 81 >= 32` proving **`CountingAllocator == 0`**
+    across both static-pivot `refactor_into` hits and dynamic pivot-flip
+    bail-outs, ordinary $\leftrightarrow 10^{\pm 300}$ scale transitions, and
+    supernodal `solve_into`/`solve_transpose_into`/`solve_mat_into`.
+  - Release & SciPy oracles: `--oracles` **ALL PASS** (`NIST StRD 6/6`,
+    `faer 0.23` `13/13`, `API coverage 23/23` incl. `SparseLu` `max = 3.90e-16`
+    vs `tol = 1e-12`, `AMD 0.2.2 4/4`); `--scipy` **ALL PASS** (`NumPy 2.5.5`
+    / `SciPy 1.18.1`: Core/Dense/Sparse `92/92`, Analytic `25/25`, Issue #56
+    `SciPy SparseLu` `13` standard + `2` extreme cases: **`worst_res = 1.55e-15`**,
+    **`worst_diff = 4.83e-16`**, **`worst_logdet = 2.57e-16`**).
+  - `.text` symbol-size audit (`tools/policy/check_text_sizes.py --strict`):
+    **PASS** (`over_max = 0` out of `9,088` filtered non-bench symbols; largest
+    non-bench symbol **`49.82 KiB`** / `51,014 B`; largest `linearspan_sparse`
+    symbol `49.39 KiB` / `50,579 B`, all strictly `<= 64 KiB`).
+
+### Directed k-NN `SparseLu`: Simplicial -> Supernodal v3 -> Supernodal v4 (`--bench` Regime 4, 1T vs `faer 0.23.2`)
+
+| Workload | Simplicial (Wave 4) | Supernodal v3 | Supernodal v4 med (min) | v4 vs Simp | `faer 0.23.2` (v4 run) | Ratio vs `faer` (`Simp -> v3 -> v4`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `N=2000 cold factor` | `4.17 ms` | `2.99 ms` | **`2.94 ms`** (`2.81 ms`) | **1.42×** | `4.52 ms` (`4.26 ms`) | `1.08× -> 1.53× ->` **`1.54×`** |
+| `N=2000 refactor+logdet` | `2.79 ms` | `1.67 ms` | **`1.06 ms`** (`1.04 ms`) | **2.63×** | `2.60 ms` (`2.55 ms`) | `0.93× -> 1.55× ->` **`2.44×`** |
+| `N=2000 solve_into` | `51.33 µs` | `43.97 µs` | **`42.84 µs`** (`42.18 µs`) | **1.20×** | `49.41 µs` (`47.13 µs`) | `1.02× -> 1.18× ->` **`1.15×`** |
+| `N=2000 solve_t_into` | `61.80 µs` | `39.43 µs` | **`39.30 µs`** (`38.32 µs`) | **1.57×** | `50.80 µs` (`49.27 µs`) | `0.82× -> 1.30× ->` **`1.29×`** |
+| `N=10000 cold factor` | `37.51 ms` | `19.00 ms` | **`19.10 ms`** (`18.91 ms`) | **1.96×** | `18.64 ms` (`18.55 ms`) | `0.49× -> 0.98× ->` **`0.98×`** |
+| `N=10000 refactor+logdet` | `29.75 ms` | `12.05 ms` | **`8.15 ms`** (`8.06 ms`) | **3.65×** | `8.30 ms` (`8.21 ms`) | `0.28× -> 0.71× ->` **`1.02×`** |
+| `N=10000 solve_into` | `351.00 µs` | `338.29 µs` | **`336.56 µs`** (`320.20 µs`) | **1.04×** | `440.48 µs` (`432.15 µs`) | `1.19× -> 1.31× ->` **`1.31×`** |
+| `N=10000 solve_t_into` | `473.99 µs` | `326.46 µs` | **`323.09 µs`** (`292.60 µs`) | **1.47×** | `438.39 µs` (`428.95 µs`) | `0.91× -> 1.37× ->` **`1.36×`** |
+
+- **Highlights & fill diagnostics:** Beats `faer 0.23.2` on **7 / 8**
+  `SparseLu` workloads (`1.15×–2.44×` at `N = 2,000`; `1.02×–1.36×` on
+  `N = 10,000` `refactor+logdet`, `solve_into`, and `solve_t_into`) and
+  reaches `0.98×` parity on `N = 10,000` cold factor (`19.10 ms` vs `18.64 ms`).
+  Full 5-stage `N = 10,000` `refactor+logdet` progression: Simplicial
+  (`29.75 ms`, `0.28×`) -> v1 (`14.30 ms`, `0.57×`) -> v2 (`12.64 ms`, `0.64×`)
+  -> v3 (`12.05 ms`, `0.71×`) -> **v4 (`8.15 ms` med / `8.06 ms` min, `1.02×`
+  vs `faer` `8.30 ms`, `3.65×` over Simplicial)**. Supernodal fill diagnostics:
+  `N = 2,000` `nnz(A) = 12,000`, `nnz(L) = 41,256`, `nnz(U) = 43,593`,
+  `log|det| = -160.836293`; `N = 10,000` `nnz(A) = 60,000`,
+  `nnz(L) = 306,139`, `nnz(U) = 327,796`, `log|det| = -801.068316` (exact
+  determinant match).
+- **Small coverage suite (`--bench-coverage`, `n = 144`, 1T vs `faer 0.23.2`):**
+  `COLAMD order + csc n=144` `56.02 µs` (`54.65 µs` min) vs `65.75 µs`
+  (**`1.17×`**), `SymbolicLu + SparseLu factor/refactor` `469.05 µs`
+  (`409.40 µs` min) vs `299.80 µs` (`0.64×`), `SparseLu solve/t/mat (+_into)`
+  `18.46 µs` (`18.35 µs` min) vs `11.46 µs` (`0.62×`).
+- **Existing Regimes 1–5 regression check:** Zero regressions on untouched
+  dense and sparse workloads (`2D Grid 50×50 SparseChol+solve`: `895.75 µs`
+  **`1.56×`** vs `faer`; `SparseChol solve only`: `35.80 µs` **`1.47×`**;
+  `AMD order + strict fill`: `309.00 µs` **`1.88×`** vs `amd 0.2.2`;
+  `HP n=100k b=2 solve (reuse)`: `275.60 µs` **`1.47×`**; `GEMM N=1024`:
+  `71.85 GF/s` 1T `0.98×` / `271.80 GF/s` 4T `0.97×`; `LU N=1024`:
+  `56.92 GF/s` 1T **`1.34×`** / `175.29 GF/s` 4T **`2.32×`**; `ColPivQr N=1024`:
+  `42.58 GF/s` 1T **`1.44×`** / `99.25 GF/s` 4T **`1.79×`**; `SymEig N=1024`:
+  `115.98 ms` 1T **`1.31×`** / `44.99 ms` 4T **`1.52×`**; `ThinSvd N=1024`:
+  `250.66 ms` 1T **`1.30×`** / `94.30 ms` 4T **`1.95×`**; `gram_xtwx 50k×20
+  fused (4T)`: `78.74 GF/s` **`8.61×`** vs `faer`).
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity

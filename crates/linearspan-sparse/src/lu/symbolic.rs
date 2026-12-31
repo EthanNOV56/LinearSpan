@@ -1,12 +1,18 @@
-//! Reusable symbolic pattern analysis and fill-reducing column ordering
-//! ([`SymbolicSparseLu`]) for nonsymmetric sparse $L U$ factorization.
+//! Reusable symbolic pattern analysis, column elimination tree, and fill-reducing
+//! column ordering ([`SymbolicSparseLu`]) for nonsymmetric sparse $L U$ factorization.
 
 use std::sync::Arc;
 
-use linearspan_core::{Error, Result, Workspace};
+use linearspan_blas::blas3::gemm_workspace_bytes;
+use linearspan_core::{Error, Par, Result, Workspace};
 
 use crate::csc::{CscMat, CscView};
 use crate::{filled_vec, reserve_len};
+
+use super::panel::{MAX_SUP_W, PANEL_W};
+
+/// Sentinel `u32` index denoting an absent slot, root parent, or unmapped row.
+pub(crate) const NONE32: u32 = u32::MAX;
 
 /// Checked 64-byte aligned workspace byte addition failing closed on `isize::MAX` overflow.
 #[inline]
@@ -51,6 +57,55 @@ fn clone_slice_fallible<T: Copy>(src: &[T]) -> Result<Vec<T>> {
     Ok(dst)
 }
 
+/// Compute the exact column elimination tree of $(A Q)^\top (A Q)$ in permuted column
+/// coordinates `0..n` via virtual path compression, together with the portable symbolic
+/// gate selecting the supernodal panel engine vs the 1-column simplicial kernel.
+fn compute_col_etree_and_gate(
+    n: usize,
+    col_perm: &[usize],
+    a_col_ptr: &[usize],
+    a_row_idx: &[u32],
+    ancestor: &mut [u32],
+) -> Result<(Vec<u32>, bool)> {
+    let mut etree_parent = filled_vec(n, NONE32)?;
+    ancestor[..n].fill(NONE32);
+    let mut prev_in_row = filled_vec(n, NONE32)?;
+
+    let mut max_col_nnz = 0_usize;
+    for (k, &orig_c) in col_perm.iter().enumerate() {
+        let k32 = k as u32;
+        let start = a_col_ptr[orig_c];
+        let end = a_col_ptr[orig_c + 1];
+        max_col_nnz = max_col_nnz.max(end - start);
+        for &orig_r_u32 in &a_row_idx[start..end] {
+            let orig_r = orig_r_u32 as usize;
+            let j0 = prev_in_row[orig_r];
+            if j0 != NONE32 {
+                let mut curr = j0 as usize;
+                while curr < k {
+                    let nxt = ancestor[curr];
+                    ancestor[curr] = k32;
+                    if nxt == NONE32 {
+                        etree_parent[curr] = k32;
+                        break;
+                    }
+                    curr = nxt as usize;
+                }
+            }
+            prev_in_row[orig_r] = k32;
+        }
+    }
+
+    let nnz_a = a_row_idx.len();
+    // Portable structural gate: tiny dimensions (< 32) and strictly low-degree chains
+    // (diagonal, permutation, bidiagonal, tridiagonal: nnz(A) <= 3n and max col deg <= 3)
+    // have zero BLAS-3 supernodes and run the O(n)-workspace 1-column simplicial kernel.
+    // All 2D/3D grids, directed k-NN, FEM, circuit/hub, and general sparse matrices
+    // activate the Supernodal Panel BLAS-3 engine.
+    let use_supernodal = n >= 32 && !(nnz_a <= n.saturating_mul(3) && max_col_nnz <= 3);
+    Ok((etree_parent, use_supernodal))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SymbolicLuInner {
     pub(crate) n: usize,
@@ -59,15 +114,20 @@ pub(crate) struct SymbolicLuInner {
     pub(crate) col_parity: i8,
     pub(crate) a_col_ptr: Vec<usize>,
     pub(crate) a_row_idx: Vec<u32>,
+    /// Column elimination tree of `(A Q)^T (A Q)` in permuted column coordinates `0..n`
+    /// (`NONE32` for roots). Precomputed once in `O(nnz(A))` via virtual path compression.
+    pub(crate) etree_parent: Vec<u32>,
+    /// Portable symbolic gate selecting Supernodal Panel LU vs 1-column Simplicial LU.
+    pub(crate) use_supernodal: bool,
 }
 
 /// Reusable column-ordering and CSC sparsity-pattern analysis for nonsymmetric sparse $L U$
 /// factorization ($P D_r A D_c Q = L U$).
 ///
-/// Precomputes and caches the fill-reducing column permutation $Q$ (and its exact cycle parity)
-/// together with the validated square CSC sparsity pattern of $A$ so repeated factorizations on
-/// matrices sharing the same sparsity structure skip column ordering and validate pattern equality
-/// in a single sequential scan.
+/// Precomputes and caches the fill-reducing column permutation $Q$ (and its exact cycle parity),
+/// the column elimination tree of $(A Q)^\top (A Q)$, and the validated square CSC sparsity
+/// pattern of $A$ so repeated factorizations on matrices sharing the same sparsity structure
+/// skip column ordering and validate pattern equality in a single sequential scan.
 ///
 /// Cloning `SymbolicSparseLu` is $O(1)$ (`Arc`-backed) with zero buffer copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +254,8 @@ impl SymbolicSparseLu {
                 col_parity: 1,
                 a_col_ptr: filled_vec(1, 0_usize)?,
                 a_row_idx: Vec::new(),
+                etree_parent: Vec::new(),
+                use_supernodal: false,
             }),
         })
     }
@@ -212,6 +274,9 @@ impl SymbolicSparseLu {
         reserve_len(&mut a_row_idx, a.row_idx().len())?;
         a_row_idx.extend(a.row_idx().iter().map(|&r| r as u32));
 
+        let (etree_parent, use_supernodal) =
+            compute_col_etree_and_gate(n, &col_perm, &a_col_ptr, &a_row_idx, &mut visited)?;
+
         Ok(Self {
             inner: Arc::new(SymbolicLuInner {
                 n,
@@ -220,6 +285,8 @@ impl SymbolicSparseLu {
                 col_parity,
                 a_col_ptr,
                 a_row_idx,
+                etree_parent,
+                use_supernodal,
             }),
         })
     }
@@ -294,17 +361,48 @@ impl SymbolicSparseLu {
         if n == 0 {
             return Ok(0);
         }
-        let b_x = Workspace::bytes_for::<f64>(n)?;
-        let b_prune = Workspace::bytes_for::<usize>(n)?;
-        let b_u32 = Workspace::bytes_for::<u32>(n)?;
-        let b_i32 = Workspace::bytes_for::<i32>(n)?;
+        if !self.inner.use_supernodal {
+            let b_x = Workspace::bytes_for::<f64>(n)?;
+            let b_prune = Workspace::bytes_for::<usize>(n)?;
+            let b_u32 = Workspace::bytes_for::<u32>(n)?;
+            let b_i32 = Workspace::bytes_for::<i32>(n)?;
 
-        let mut total = add_ws_bytes(b_x, b_prune)?;
-        for _ in 0..7 {
-            total = add_ws_bytes(total, b_u32)?;
+            let mut total = add_ws_bytes(b_x, b_prune)?;
+            for _ in 0..7 {
+                total = add_ws_bytes(total, b_u32)?;
+            }
+            total = add_ws_bytes(total, b_i32)?;
+            return add_ws_bytes(total, b_i32);
         }
-        total = add_ws_bytes(total, b_i32)?;
-        add_ws_bytes(total, b_i32)
+
+        let wn = n.checked_mul(PANEL_W).ok_or(Error::AllocationFailed {
+            bytes: usize::MAX,
+            align: 64,
+        })?;
+        let b_panel_f64 = Workspace::bytes_for::<f64>(wn)?;
+        let b_useg_f64 = Workspace::bytes_for::<f64>(MAX_SUP_W * PANEL_W)?;
+        let b_panel_u32 = Workspace::bytes_for::<u32>(wn)?;
+        let b_usize_n = Workspace::bytes_for::<usize>(n)?;
+        let b_u32_n = Workspace::bytes_for::<u32>(n)?;
+        let b_i32_n = Workspace::bytes_for::<i32>(n)?;
+        let b_u8_n = Workspace::bytes_for::<u8>(n)?;
+        let b_gemm = gemm_workspace_bytes(n, PANEL_W, MAX_SUP_W, Par::Seq)?;
+
+        let mut total = 0_usize;
+        for _ in 0..3 {
+            total = add_ws_bytes(total, b_panel_f64)?;
+        }
+        total = add_ws_bytes(total, b_useg_f64)?;
+        total = add_ws_bytes(total, b_panel_u32)?;
+        total = add_ws_bytes(total, b_usize_n)?;
+        for _ in 0..13 {
+            total = add_ws_bytes(total, b_u32_n)?;
+        }
+        for _ in 0..2 {
+            total = add_ws_bytes(total, b_i32_n)?;
+        }
+        total = add_ws_bytes(total, b_u8_n)?;
+        add_ws_bytes(total, b_gemm)
     }
 
     /// Exact 64-byte aligned [`Workspace`] byte capacity required for zero-allocation
