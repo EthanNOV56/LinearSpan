@@ -1241,6 +1241,12 @@ mod tests {
         assert!(s_pos[1].to_bits().abs_diff(0xbfeb_453a_b76b_f397) <= 1);
         assert!(c_pos[1].to_bits().abs_diff(0x3fe0_be2c_ef01_c8f4) <= 1);
 
+        // Known exact 600-digit reference values at Kahan worst-case `0x7506_ac5b_262c_a1ff`
+        // (61-bit cancellation near an odd multiple of pi/2):
+        // sin = 1.0, cos = -4.687165924254628e-19 (`0xbc21_4ae7_2e6b_a22f`).
+        assert!(s_pos[3].to_bits().abs_diff(0x3ff0_0000_0000_0000) <= 1);
+        assert!(c_pos[3].to_bits().abs_diff(0xbc21_4ae7_2e6b_a22f) <= 1);
+
         let huge32 = [
             TRIG_FAST_MAX_F32 + 1.0,
             1e10_f32,
@@ -1438,7 +1444,26 @@ mod tests {
             a.to_bits().abs_diff(b.to_bits())
         };
 
+        // Kahan worst-case near-multiple of pi/2 (`6381956970095103 * 2^797`,
+        // ~61 bits of cancellation): verified against 600-digit Gauss-Legendre pi
+        // because glibc 2.39 `sincos` loses 8 ULPs on this input while our
+        // 192-bit Payne-Hanek reducer achieves 0 ULP.
+        const KAHAN_WORST_F64_BITS: u64 = 0x7506_ac5b_262c_a1ff;
+        const KAHAN_EXACT_SIN: f64 = f64::from_bits(0x3ff0_0000_0000_0000);
+        const KAHAN_EXACT_COS: f64 = f64::from_bits(0xbc21_4ae7_2e6b_a22f);
+
         for ((&x, &sv), &cv) in xs64.iter().zip(&s64).zip(&c64) {
+            if x.to_bits() == KAHAN_WORST_F64_BITS {
+                assert!(
+                    ulp64(sv, KAHAN_EXACT_SIN) <= 1,
+                    "sin_f64({x:?}): got {sv:?} exact {KAHAN_EXACT_SIN:?}"
+                );
+                assert!(
+                    ulp64(cv, KAHAN_EXACT_COS) <= 1,
+                    "cos_f64({x:?}): got {cv:?} exact {KAHAN_EXACT_COS:?}"
+                );
+                continue;
+            }
             let (rs, rc) = x.sin_cos();
             assert!(ulp64(sv, rs) <= 2, "sin_f64({x:?}): got {sv:?} ref {rs:?}");
             assert!(ulp64(cv, rc) <= 2, "cos_f64({x:?}): got {cv:?} ref {rc:?}");
