@@ -94,7 +94,7 @@ fn init_avx512_caps() -> u8 {
 }
 
 #[inline(always)]
-fn avx512_caps() -> u8 {
+pub(super) fn avx512_caps() -> u8 {
     let c = AVX512_CAPS.load(std::sync::atomic::Ordering::Relaxed);
     if c != 0 { c } else { init_avx512_caps() }
 }

@@ -13,7 +13,9 @@ use linearspan::blas::blas3::{
     syrk_lower_into_with_frame, syrk_lower_workspace_bytes,
 };
 use linearspan::blas::givens::apply_givens_pair;
-use linearspan::{LowRankPlusDiag, Mat, Par, ValidatedMat, ValidatedMatRef, Workspace, blas};
+use linearspan::{
+    LowRankPlusDiag, Mat, MatMut, MatRef, Par, ValidatedMat, ValidatedMatRef, Workspace, blas,
+};
 
 use crate::bench::Baseline;
 use crate::data::{
@@ -1432,8 +1434,84 @@ fn run_validated_blas(runner: &mut CovRunner) -> Result<(), String> {
     Ok(())
 }
 
+fn run_narrow_tile_and_short_blas1(runner: &mut CovRunner) -> Result<(), String> {
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+    let e2s = |e: linearspan::Error| e.to_string();
+    let special_f32 = |i: usize| match i % 13 {
+        0 => 0.0_f32,
+        1 => -0.0,
+        2 => f32::from_bits(1),
+        3 => f32::from_bits(0x8000_0001),
+        4 => f32::from_bits(0x7F80_0123),
+        5 => f32::from_bits(0xFF80_0456),
+        6 => f32::from_bits(0x7FC0_0123),
+        7 => f32::INFINITY,
+        8 => f32::NEG_INFINITY,
+        _ => (i as f32) * 0.25 - 11.5,
+    };
+    let (h, mut tile_ok) = (64_usize, true);
+    for p in [1_usize, 3, 7, 15, 16, 32, 33] {
+        let rs = blas::l1d_tile_row_stride(p);
+        let src: Vec<f32> = (0..h * p).map(special_f32).collect();
+        let mut rm = vec![f32::from_bits(SENTINEL); h * rs + 2];
+        let s_cm = MatRef::from_strided_slice(&src, h, p, 1, h).map_err(e2s)?;
+        let d_rm =
+            MatMut::from_strided_slice_mut(&mut rm[1..1 + h * rs], h, p, rs, 1).map_err(e2s)?;
+        blas::transpose_tile_col_to_row(s_cm, d_rm).map_err(e2s)?;
+        tile_ok &= rm[0].to_bits() == SENTINEL && rm[h * rs + 1].to_bits() == SENTINEL;
+        for r in 0..h {
+            tile_ok &= (0..p).all(|c| rm[1 + r * rs + c].to_bits() == src[r + c * h].to_bits())
+                && (p..rs).all(|c| rm[1 + r * rs + c].to_bits() == SENTINEL);
+        }
+        let mut cm_rt = vec![f32::from_bits(SENTINEL); h * p + 2];
+        let s_rm = MatRef::from_strided_slice(&rm[1..1 + h * rs], h, p, rs, 1).map_err(e2s)?;
+        let d_cm =
+            MatMut::from_strided_slice_mut(&mut cm_rt[1..1 + h * p], h, p, 1, h).map_err(e2s)?;
+        blas::transpose_tile_row_to_col(s_rm, d_cm).map_err(e2s)?;
+        tile_ok &= cm_rt[0].to_bits() == SENTINEL && cm_rt[h * p + 1].to_bits() == SENTINEL;
+        tile_ok &= cm_rt[1..1 + h * p]
+            .iter()
+            .zip(&src)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+    }
+    let bits_eq = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(u, v)| u.to_bits() == v.to_bits());
+    let mut sx: Vec<f64> = (0..32).map(|i| (i as f64) * 0.375 - 4.25).collect();
+    let mut sy: Vec<f64> = (0..32).map(|i| (i as f64) * -0.125 + 1.5).collect();
+    sx[..4].copy_from_slice(&[0.0, 0.0, -0.0, -0.0]);
+    sy[..4].copy_from_slice(&[0.0, -0.0, 0.0, -0.0]);
+    let mut short_ok = true;
+    for alpha in [1.0_f64, -1.0, 0.375] {
+        let mut out = sy.clone();
+        blas::axpy(alpha, &sx, &mut out).map_err(e2s)?;
+        let want: Vec<f64> = (0..32).map(|i| alpha.mul_add(sx[i], sy[i])).collect();
+        short_ok &= bits_eq(&out, &want);
+    }
+    let mut add_out = vec![0.0_f64; 32];
+    blas::vec_add_into(&mut add_out, &sx, &sy).map_err(e2s)?;
+    let add_want: Vec<f64> = (0..32).map(|i| sx[i] + sy[i]).collect();
+    short_ok &= bits_eq(&add_out, &add_want);
+    let mut bad_x = sx.clone();
+    bad_x[31] = f64::NAN;
+    let guard: Vec<f64> = (0..32).map(|i| (i as f64) + 99.25).collect();
+    let (mut dst_rb, mut ip_rb, mut xpby_rb) = (guard.clone(), guard.clone(), guard.clone());
+    short_ok &= blas::vec_add_into(&mut dst_rb, &bad_x, &sy).is_err() && bits_eq(&dst_rb, &guard);
+    short_ok &= blas::vec_add_in_place(&mut ip_rb, &bad_x).is_err() && bits_eq(&ip_rb, &guard);
+    short_ok &= blas::xpby(&bad_x, 0.5, &mut xpby_rb).is_err() && bits_eq(&xpby_rb, &guard);
+    let err = [f64::INFINITY, 0.0][usize::from(tile_ok && short_ok)];
+    check_tol("narrow f32 tile & short BLAS-1", err, 0.0)?;
+    runner.record_oracle(
+        "BLAS narrow f32 tiles & short BLAS-1",
+        format!("tile_bits_ok={tile_ok}, short32_ok={short_ok}"),
+        err,
+        0.0,
+        tile_ok && short_ok,
+    );
+    Ok(())
+}
+
 pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
     run_blas1_and_tiles(runner)?;
+    run_narrow_tile_and_short_blas1(runner)?;
     run_blas2_and_low_rank(runner)?;
     run_blas3_transforms_and_matops(runner)?;
     run_validated_blas(runner)

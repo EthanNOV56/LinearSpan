@@ -21,6 +21,7 @@ mod fft_bench;
 mod grid_reference;
 mod hp_reference;
 mod icache_bench;
+mod micro;
 mod nist;
 mod oracles;
 mod ordering;
@@ -104,7 +105,7 @@ fn run_oracles() -> Result<bool, String> {
 )]
 fn print_usage() {
     println!(
-        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-wave4[-tsv] | --bench-pipelines[-tsv] | --bench-icache[-tsv] | --bench-validated[-tsv] | --bench-fft[-tsv] | --bench-vml[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
+        "Usage: linearspan-bench [--smoke | --oracles | --scipy | --bench[-tsv] | --bench-small[-tsv] | --bench-v014[-tsv] | --bench-wave3[-tsv] | --bench-wave4[-tsv] | --bench-pipelines[-tsv] | --bench-icache[-tsv] | --bench-validated[-tsv] | --bench-fft[-tsv] | --bench-vml[-tsv] | --bench-micro[-tsv] | --bench-coverage[-tsv] | --sweeps[-tsv|-smoke] | --provenance-json | --all | --help]"
     );
     println!("  (default / --smoke) : Fast core + NIST + faer smoke verification");
     println!(
@@ -132,6 +133,9 @@ fn print_usage() {
     );
     println!("  --bench-fft[-tsv]   : Wave 5 FFT, RFFT, and DCT-II/III paired benchmarks");
     println!("  --bench-vml[-tsv]   : Wave 6 VML (exp, expm1, ln, log1p, sqrt) paired benchmarks");
+    println!(
+        "  --bench-micro[-tsv] : Issues #59/#60/#61 finite-validation, short BLAS-1 & tile-transpose micro-benchmarks"
+    );
     println!(
         "  --sweeps[-tsv|-smoke] : Tiny/boundary, all-8 layout, rectangular & 3D Poisson sweeps (GFLOP/s)"
     );
@@ -178,6 +182,8 @@ fn main() -> ExitCode {
                 | "--bench-fft-tsv"
                 | "--bench-vml"
                 | "--bench-vml-tsv"
+                | "--bench-micro"
+                | "--bench-micro-tsv"
                 | "--bench-coverage"
                 | "--bench-coverage-tsv"
                 | "--sweeps"
@@ -281,6 +287,13 @@ fn main() -> ExitCode {
                 provenance::Provenance::collect().print_comment_header();
             }
             vml_bench::run(tsv).map(|()| true)
+        }
+        "--bench-micro" | "--bench-micro-tsv" => {
+            let tsv = mode.ends_with("-tsv");
+            if tsv {
+                provenance::Provenance::collect().print_comment_header();
+            }
+            micro::run(tsv).map(|()| true)
         }
         "--bench-coverage" | "--bench-coverage-tsv" => {
             let tsv = mode.ends_with("-tsv");

@@ -1676,6 +1676,44 @@ fn main() {
         assert_eq!(w8_ws.capacity_bytes(), w8_cap);
         assert_eq!(w8_frame_ws.capacity_bytes(), w8_frame_cap);
     }
+
+    // 14. Narrow (64x1, 64x3, 64x7, 64x15) and wide (64x16, 64x32, 64x33, 64x64) f32 tile
+    //     transposes (`col_to_row` & `row_to_col`) perform strictly 0 heap allocations.
+    {
+        let widths: &[usize] = &[1, 3, 7, 15, 16, 32, 33, 64];
+        let mut cm_srcs = Vec::with_capacity(widths.len());
+        let mut rm_bufs = Vec::with_capacity(widths.len());
+        let mut cm_bufs = Vec::with_capacity(widths.len());
+        for &p in widths {
+            let src = Mat::<f32>::from_fn(64, p, |r, c| (r * 65 + c) as f32);
+            let rs = l1d_tile_row_stride(p);
+            let col_ld = l1d_tile_row_stride(64);
+            cm_srcs.push((p, rs, col_ld, src));
+            rm_bufs.push(vec![0.0_f32; 64 * rs]);
+            cm_bufs.push(vec![0.0_f32; p * col_ld]);
+        }
+
+        let before = snapshot();
+        for _ in 0..ITERS {
+            for (((p, rs, col_ld, src), rm_buf), cm_buf) in
+                cm_srcs.iter().zip(&mut rm_bufs).zip(&mut cm_bufs)
+            {
+                let dst_rm = MatMut::from_strided_slice_mut(rm_buf, 64, *p, *rs, 1).unwrap();
+                transpose_tile_col_to_row(src.as_ref(), dst_rm).unwrap();
+
+                let src_rm =
+                    linearspan_core::MatRef::from_strided_slice(rm_buf, 64, *p, *rs, 1).unwrap();
+                let dst_cm = MatMut::from_strided_slice_mut(cm_buf, 64, *p, 1, *col_ld).unwrap();
+                transpose_tile_row_to_col(src_rm, dst_cm).unwrap();
+                assert_eq!(cm_buf[(*p - 1) * *col_ld + 63], src[(63, *p - 1)]);
+            }
+        }
+        assert_eq!(
+            snapshot(),
+            before,
+            "narrow/wide f32 tile transposes performed unexpected heap allocations"
+        );
+    }
 }
 
 // A single test owns the process-wide allocator. Cross several periods

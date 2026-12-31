@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use linearspan_core::arena::{MAX_TLS_WORKSPACE_BYTES, WorkspaceFrame, with_tls_workspace};
 use linearspan_core::{
-    AlignedVec, Error, ExactAccumulator, Workspace, quick_two_sum, two_prod, two_prod_fma, two_sqr,
+    AlignedVec, Error, ExactAccumulator, MatRef, Workspace, quick_two_sum, two_prod, two_prod_fma,
+    two_sqr, validate_finite_mat, validate_finite_slice, validate_finite_slice_f32,
 };
 
 struct CountingAllocator;
@@ -514,5 +515,43 @@ fn main() {
     assert_eq!(
         after_exact, before_exact,
         "ExactAccumulator / scalar EFT hot loop performed unexpected heap allocations"
+    );
+
+    // 11. Runtime-dispatched SIMD finiteness validation (`validate_finite_slice`,
+    //     `validate_finite_slice_f32`, and `validate_finite_mat` across col-major and row-major
+    //     views) performs strictly zero heap allocations across short, medium (`256`), and
+    //     multi-block (`4096`) clean inputs.
+    let val_f64_32 = [1.25_f64; 32];
+    let val_f64_256 = [1.25_f64; 256];
+    let val_f64_4096 = vec![1.25_f64; 4096];
+    let val_f32_32 = [-0.75_f32; 32];
+    let val_f32_256 = [-0.75_f32; 256];
+    let val_f32_4096 = vec![-0.75_f32; 4096];
+    let mat_col_256 = MatRef::from_col_major_slice(&val_f64_256, 64, 4).unwrap();
+    let mat_row_256 = MatRef::from_row_major_slice(&val_f64_256, 64, 4).unwrap();
+    let mat_col_4096 = MatRef::from_col_major_slice(&val_f64_4096, 64, 64).unwrap();
+    let mat_row_4096 = MatRef::from_row_major_slice(&val_f64_4096, 64, 64).unwrap();
+
+    // Warm up one-time runtime feature detection cache before measuring.
+    validate_finite_slice(&val_f64_256).unwrap();
+    validate_finite_slice_f32(&val_f32_256).unwrap();
+
+    let before_validate = snapshot();
+    for _ in 0..PRE_ITERS {
+        validate_finite_slice(&val_f64_32).unwrap();
+        validate_finite_slice(&val_f64_256).unwrap();
+        validate_finite_slice(&val_f64_4096).unwrap();
+        validate_finite_slice_f32(&val_f32_32).unwrap();
+        validate_finite_slice_f32(&val_f32_256).unwrap();
+        validate_finite_slice_f32(&val_f32_4096).unwrap();
+        validate_finite_mat(mat_col_256).unwrap();
+        validate_finite_mat(mat_row_256).unwrap();
+        validate_finite_mat(mat_col_4096).unwrap();
+        validate_finite_mat(mat_row_4096).unwrap();
+    }
+    let after_validate = snapshot();
+    assert_eq!(
+        after_validate, before_validate,
+        "clean finite slice/matrix validation performed unexpected heap allocations"
     );
 }

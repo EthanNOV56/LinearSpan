@@ -242,7 +242,7 @@ fn dot_avx2_fma(a: &[f64], b: &[f64]) -> f64 {
 /// `f64::mul_add`), peeling `0..=3` leading elements so bulk stores are 32-byte aligned.
 ///
 /// Caller must ensure `x.len() == y.len()`.
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn axpy_avx2_fma(alpha: f64, x: &[f64], y: &mut [f64]) {
     if alpha == 0.0 {

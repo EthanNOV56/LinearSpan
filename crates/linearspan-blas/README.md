@@ -29,10 +29,11 @@ fn main() -> Result<()> {
 ```
 
 Matrix kernels use `f64`. For `f32` vectors use `dot_f32`, `sum_f32_to_f64`,
-`axpy_f32_to_f64`, or `widen_f32_to_f64`. The default `simd` feature enables
-runtime dispatch for `x86_64` AVX-512 (`avx512f+dq+vl+fma`) and AVX2+FMA and
-`aarch64` NEON kernels with a pure-safe scalar fallback. Disable default
-features for scalar kernels only.
+`axpy_f32_to_f64`, or `widen_f32_to_f64`. The default `simd` feature forwards
+to `linearspan-core/simd` and enables runtime dispatch for `x86_64` AVX-512
+(`avx512f+dq+vl+fma`), `x86_64` AVX2+FMA, and `aarch64` NEON kernels with a
+pure-safe scalar fallback. Disable default features (`--no-default-features`)
+for pure-safe scalar kernels only.
 To enable parallel execution across supported BLAS-3 kernels (such as
 GEMM, GEMMT, SYRK, and weighted Gram), add `features = ["rayon"]` to the
 `linearspan-blas` dependency.
@@ -44,6 +45,60 @@ form. Recursive Level-3 triangular kernels (`trsm_*_in_place` and `trmm_*`)
 exploit blocked GEMM updates on larger panels. Rank-1 outer updates
 (`ger_into(alpha, x, y, a)`) and BLAS-1 helpers (`axpy`, `widen_f32_to_f64`,
 `transpose_tile_col_to_row`) place the destination last.
+
+## Short-slice BLAS-1 fast-paths
+
+Short vector operations use register-width inline fast-paths and low-overhead
+SIMD dispatch while maintaining `0`-ULP scalar/SIMD parity and atomic
+fail-closed rollback:
+
+- **`axpy`:** `alpha == ±0.0` is an immediate no-op without reading `x` or
+  modifying `y`. For `1 <= len <= 15`, `alpha == ±1.0` runs a zero-dispatch
+  inline `0`-ULP vector update (`+=` / `-=`), and general `alpha != ±1.0`
+  uses inline hardware FMA on compile-time FMA / `aarch64` NEON targets or
+  runtime-dispatched sub-YMM XMM (`1..=3`, no `vzeroupper`) and dual-pipe YMM
+  (`4..=15`) short-FMA kernels on portable `x86_64`; longer slices (`>= 16`)
+  use alignment-peeled AVX2 (`16..=127`) and AVX-512 (`>= 128`). For tight
+  loops over general `alpha` (or `beta` in `xpby`), wrap the outer loop in
+  `with_fma(#[inline(always)] || { ... })` so the FMA microkernel inlines
+  directly into the hoisted FMA frame.
+- **Checked elementwise operations & `xpby`:** `vec_add_into`, `vec_sub_into`,
+  `vec_add_in_place`, `vec_sub_in_place`, `scale_into`, and
+  `hadamard_mul_into` use register-direct inline staging for `len <= 4`
+  (zero external `memcpy`, zero `vzeroupper`) and dispatch `len >= 5` directly
+  to register-direct AVX2 / alignment-peeled AVX-512 without stack staging;
+  `xpby` uses `1..=3` XMM FMA (`0` `vzeroupper`) and register-direct
+  AVX2/AVX-512 above. Every checked operation leaves the destination bitwise
+  untouched on any dimension, non-finite, or overflow error.
+- **`widen_f32_to_f64`:** Uses inline branchless widening for `len <= 4` and
+  enters AVX2 at `len >= 8` (AVX-512 at `len >= 256`).
+- **Reductions:** `Tree-16` block reductions (`dot`, `dot_gradual`, `sum`,
+  `asum`, `nrm2`, `dot_f32`, `sum_f32_to_f64`) retain their existing SIMD
+  cutoffs (`VEC_AVX2_MIN = 16`) unchanged.
+
+## Strided tile transposes
+
+`transpose_tile_col_to_row`, `transpose_tile_row_to_col`,
+`transpose_tile_col_to_row_widening`, and `transpose_tile_row_to_col_widening`
+transpose strided `f32` and `f64` tiles (with optional `f32 -> f64` widening)
+through a single upfront layout and 2D span validation plus capability
+dispatch:
+
+- **Bit-preserving SIMD & narrow-dimension handling:** On `x86_64` AVX-512,
+  inline zero-boundary EVEX kernels perform `16 × 16` ZMM integer-bit `f32`
+  transposes, `8 × 8` ZMM `f64` transposes, and fused `16 × 8` / `8 × 8`
+  `f32 -> f64` widening without out-of-line tile helper spills, with narrow
+  row/column strips handled via fault-suppressing zero-masked loads (`1..=8`
+  and `9..=15`) and unmasked `8 + 4 + 2 + 1` prefix stores so destination
+  padding columns are never touched and every IEEE-754 bit pattern (`-0.0`,
+  subnormals, `±Inf`, quiet and signaling `NaN` payloads) is preserved
+  verbatim. `4 KiB`-page blocking keeps active pages bounded on large
+  power-of-two leading dimensions.
+- **Multi-ISA fallback:** Hoisted `8 × 8` / `4 × 4` AVX2, `aarch64` NEON, and
+  pure-safe hoisted scalar fallbacks provide identical bit-exact results.
+- **L1d bank-rotation stride:** Use `l1d_tile_row_stride(ncols)` (`32 -> 33`,
+  `64 -> 65`) when allocating row-major destination tiles to avoid L1d cache
+  set aliasing across consecutive rows.
 
 ## Triangular-output products (`gemmt`)
 

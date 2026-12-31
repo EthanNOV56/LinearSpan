@@ -14,17 +14,17 @@
 )]
 
 use std::arch::x86_64::{
-    __m128d, __m256d, __m512d, __m512i, _mm_add_pd, _mm_cvtsd_f64, _mm_fmadd_sd, _mm_set_sd,
-    _mm_storeu_pd, _mm_sub_pd, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_and_si256,
-    _mm256_castpd_si256, _mm256_castpd256_pd128, _mm256_castsi256_pd, _mm256_cmpeq_epi64,
-    _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_mul_pd, _mm256_or_si256,
-    _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_si256, _mm256_sub_pd, _mm256_testz_si256,
-    _mm512_add_epi32, _mm512_add_pd, _mm512_and_pd, _mm512_and_si512, _mm512_castpd_si512,
-    _mm512_castpd512_pd256, _mm512_castsi512_pd, _mm512_castsi512_si256, _mm512_cmpeq_epi32_mask,
-    _mm512_div_pd, _mm512_extractf64x4_pd, _mm512_extracti64x4_epi64, _mm512_fmadd_pd,
-    _mm512_fmsub_pd, _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_loadu_si512, _mm512_max_epu32,
-    _mm512_min_epu32, _mm512_mul_pd, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_set1_pd,
-    _mm512_setzero_pd, _mm512_setzero_si512, _mm512_storeu_si512, _mm512_sub_pd,
+    __m128d, __m256d, __m512d, __m512i, _mm_add_pd, _mm_cvtsd_f64, _mm_fmadd_pd, _mm_fmadd_sd,
+    _mm_loadu_pd, _mm_set_sd, _mm_set1_pd, _mm_storeu_pd, _mm_sub_pd, _mm256_add_pd, _mm256_and_pd,
+    _mm256_castpd256_pd128, _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_extractf128_pd,
+    _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi64x,
+    _mm256_set1_pd, _mm256_setzero_si256, _mm256_sub_pd, _mm256_testz_si256, _mm512_add_epi32,
+    _mm512_add_pd, _mm512_and_pd, _mm512_and_si512, _mm512_castpd_si512, _mm512_castpd512_pd256,
+    _mm512_castsi512_pd, _mm512_castsi512_si256, _mm512_cmpeq_epi32_mask, _mm512_div_pd,
+    _mm512_extractf64x4_pd, _mm512_extracti64x4_epi64, _mm512_fmadd_pd, _mm512_fmsub_pd,
+    _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_loadu_si512, _mm512_max_epu32, _mm512_min_epu32,
+    _mm512_mul_pd, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_set1_pd, _mm512_setzero_pd,
+    _mm512_setzero_si512, _mm512_storeu_si512, _mm512_sub_pd,
 };
 
 use linearspan_core::{MatMut, MatRef, two_sum};
@@ -434,9 +434,16 @@ fn dot2_scalar_tail_step(s: &mut f64, c: &mut f64, m: &mut f64, x: f64, y: f64) 
 }
 
 #[inline]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "fma")]
+fn loadu_pd2(src: &[f64; 2]) -> __m128d {
+    // SAFETY: `src` is a live shared `[f64; 2]` (16B provenance); unaligned load; SSE2 baseline.
+    unsafe { _mm_loadu_pd(src.as_ptr()) }
+}
+
+#[inline]
+#[target_feature(enable = "fma")]
 fn storeu_pd2(dst: &mut [f64; 2], v: __m128d) {
-    // SAFETY: `dst` is an exclusive `[f64; 2]` (16B provenance); unaligned store; SSE2 implied.
+    // SAFETY: `dst` is an exclusive `[f64; 2]` (16B provenance); unaligned store; SSE2 baseline.
     unsafe { _mm_storeu_pd(dst.as_mut_ptr(), v) }
 }
 
@@ -737,77 +744,119 @@ pub(super) fn try_dot2_16way_x86(a: &[f64], b: &[f64]) -> Option<(f64, f64)> {
     None
 }
 
-#[target_feature(enable = "avx2,fma")]
-fn axpy_short_avx2_fma_impl(alpha: f64, x: &[f64], y: &mut [f64]) {
-    let av = _mm256_set1_pd(alpha);
-    let ((x4, xr), (y4, yr)) = (x.as_chunks::<4>(), y.as_chunks_mut::<4>());
-    for (xv, yv) in x4.iter().zip(y4) {
-        storeu_pd4(yv, _mm256_fmadd_pd(av, loadu_pd4(xv), loadu_pd4(yv)));
+const SHORT_FMA_MAX: usize = 15;
+const SHORT_XPBY_XMM_MAX: usize = 3;
+
+/// Strictly 128-bit XMM short `axpy` for `1 <= n <= 3` (`< 1` YMM vector).
+/// Touches zero YMM registers so LLVM's `X86VZeroUpper` pass emits zero `vzeroupper` instructions.
+#[inline]
+#[target_feature(enable = "fma")]
+fn axpy_short_xmm_fma_impl(alpha: f64, x: &[f64], y: &mut [f64]) {
+    let n = x.len().min(y.len());
+    let av = _mm_set1_pd(alpha);
+    if let (Some(x2), Some(y2)) = (x[..n].first_chunk::<2>(), y[..n].first_chunk_mut::<2>()) {
+        storeu_pd2(y2, _mm_fmadd_pd(av, loadu_pd2(x2), loadu_pd2(y2)));
     }
-    for (&xv, yv) in xr.iter().zip(yr) {
-        *yv = _mm_cvtsd_f64(_mm_fmadd_sd(
-            _mm_set_sd(alpha),
-            _mm_set_sd(xv),
-            _mm_set_sd(*yv),
-        ));
+    if (n & 1) != 0 {
+        let i = n - 1;
+        y[i] = _mm_cvtsd_f64(_mm_fmadd_sd(av, _mm_set_sd(x[i]), _mm_set_sd(y[i])));
     }
 }
 
+/// Dual-pipe YMM short `axpy` for `4 <= n <= 15` (`8 + 4` YMM + branchless `2` XMM + `1` scalar).
+/// Skips AVX-512 and alignment-peel overhead while keeping `#[inline]` for `with_fma`.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
-fn xpby_short_avx2_fma_impl(x: &[f64], beta: f64, y: &mut [f64]) -> bool {
-    let (n, mut tmp, bv) = (x.len(), [0.0_f64; 16], _mm256_set1_pd(beta));
-    let (abs_m, fin_add) = (
-        _mm256_set1_epi64x(i64::MAX),
-        _mm256_set1_epi64x(0x0010_0000_0000_0000),
-    );
-    let (mut vbad, mut sbad) = (_mm256_setzero_si256(), 0_u64);
-    let ((x4, xr), (y4, yr), (t4, tr)) = (
-        x.as_chunks::<4>(),
-        y.as_chunks::<4>(),
-        tmp[..n].as_chunks_mut::<4>(),
-    );
-    for ((xv, yv), dv) in x4.iter().zip(y4).zip(t4) {
-        let r = _mm256_fmadd_pd(bv, loadu_pd4(yv), loadu_pd4(xv));
-        storeu_pd4(dv, r);
-        vbad = _mm256_or_si256(
-            vbad,
-            _mm256_add_epi64(_mm256_and_si256(_mm256_castpd_si256(r), abs_m), fin_add),
-        );
+fn axpy_short_avx2_fma_impl(alpha: f64, x: &[f64], y: &mut [f64]) {
+    let n = x.len().min(y.len());
+    let av = _mm256_set1_pd(alpha);
+    let ((x8, xr8), (y8, yr8)) = (x[..n].as_chunks::<8>(), y[..n].as_chunks_mut::<8>());
+    for (xb, yb) in x8.iter().zip(y8) {
+        let (xa, ya) = (xb.as_chunks::<4>().0, yb.as_chunks_mut::<4>().0);
+        let r0 = _mm256_fmadd_pd(av, loadu_pd4(&xa[0]), loadu_pd4(&ya[0]));
+        let r1 = _mm256_fmadd_pd(av, loadu_pd4(&xa[1]), loadu_pd4(&ya[1]));
+        storeu_pd4(&mut ya[0], r0);
+        storeu_pd4(&mut ya[1], r1);
     }
-    for ((&xv, &yv), dv) in xr.iter().zip(yr).zip(tr) {
-        let r = _mm_cvtsd_f64(_mm_fmadd_sd(
-            _mm_set_sd(beta),
-            _mm_set_sd(yv),
-            _mm_set_sd(xv),
-        ));
-        *dv = r;
-        sbad |= (r.to_bits() & 0x7fff_ffff_ffff_ffff).wrapping_add(0x0010_0000_0000_0000);
+    let (xr4, yr4) = if let (Some((x4, xt)), Some((y4, yt))) = (
+        xr8.split_first_chunk::<4>(),
+        yr8.split_first_chunk_mut::<4>(),
+    ) {
+        storeu_pd4(y4, _mm256_fmadd_pd(av, loadu_pd4(x4), loadu_pd4(y4)));
+        (xt, yt)
+    } else {
+        (xr8, yr8)
+    };
+    let av2 = _mm256_castpd256_pd128(av);
+    if let (Some(x2), Some(y2)) = (xr4.first_chunk::<2>(), yr4.first_chunk_mut::<2>()) {
+        storeu_pd2(y2, _mm_fmadd_pd(av2, loadu_pd2(x2), loadu_pd2(y2)));
     }
-    let ok = _mm256_testz_si256(vbad, _mm256_set1_epi64x(i64::MIN)) != 0
-        && (sbad & 0x8000_0000_0000_0000) == 0;
+    if (xr4.len() & 1) != 0 {
+        let i = xr4.len() - 1;
+        yr4[i] = _mm_cvtsd_f64(_mm_fmadd_sd(av2, _mm_set_sd(xr4[i]), _mm_set_sd(yr4[i])));
+    }
+}
+
+/// Strictly 128-bit XMM short checked `xpby` for `1 <= n <= 3` (`< 1` YMM vector).
+/// Touches zero YMM registers so LLVM's `X86VZeroUpper` pass emits zero `vzeroupper` instructions.
+#[inline]
+#[target_feature(enable = "fma")]
+fn xpby_short_xmm_fma_impl(x: &[f64], beta: f64, y: &mut [f64]) -> bool {
+    let n = x.len().min(y.len());
+    let mut tmp = [0.0_f64; 4];
+    let bv = _mm_set1_pd(beta);
+    if let (Some(x2), Some(y2), Some(t2)) = (
+        x[..n].first_chunk::<2>(),
+        y[..n].first_chunk::<2>(),
+        tmp[..n].first_chunk_mut::<2>(),
+    ) {
+        storeu_pd2(t2, _mm_fmadd_pd(bv, loadu_pd2(y2), loadu_pd2(x2)));
+    }
+    if (n & 1) != 0 {
+        let i = n - 1;
+        tmp[i] = _mm_cvtsd_f64(_mm_fmadd_sd(bv, _mm_set_sd(y[i]), _mm_set_sd(x[i])));
+    }
+    let mut bad = 0_u64;
+    for &r in &tmp[..n] {
+        bad |= (r.to_bits() & 0x7fff_ffff_ffff_ffff).wrapping_add(0x0010_0000_0000_0000);
+    }
+    let ok = (bad & 0x8000_0000_0000_0000) == 0;
     if ok {
-        y.copy_from_slice(&tmp[..n]);
+        if let Some(y2) = y[..n].first_chunk_mut::<2>() {
+            *y2 = [tmp[0], tmp[1]];
+        }
+        if (n & 1) != 0 {
+            let i = n - 1;
+            y[i] = tmp[i];
+        }
     }
     ok
 }
 
 #[inline]
 pub(crate) fn try_axpy_short_avx2_fma(alpha: f64, x: &[f64], y: &mut [f64]) -> bool {
-    if !has_avx2_fma() {
+    let n = x.len().min(y.len());
+    if n > SHORT_FMA_MAX || !has_avx2_fma() {
         return false;
     }
-    // SAFETY: `has_avx2_fma()` verified `avx2,fma`; caller ensured `x.len() == y.len() < 16`.
-    unsafe { axpy_short_avx2_fma_impl(alpha, x, y) };
+    if n < 4 {
+        // SAFETY: `has_avx2_fma()` verified `fma`; `x` and `y` have length >= `n`.
+        unsafe { axpy_short_xmm_fma_impl(alpha, &x[..n], &mut y[..n]) };
+    } else {
+        // SAFETY: `has_avx2_fma()` verified `avx2,fma`; `x` and `y` have length >= `n`.
+        unsafe { axpy_short_avx2_fma_impl(alpha, &x[..n], &mut y[..n]) };
+    }
     true
 }
 
 #[inline]
 pub(crate) fn try_xpby_short_avx2_fma(x: &[f64], beta: f64, y: &mut [f64]) -> Option<bool> {
-    if x.len() >= 16 || !has_avx2_fma() {
+    let n = x.len().min(y.len());
+    if n > SHORT_XPBY_XMM_MAX || !has_avx2_fma() {
         return None;
     }
-    // SAFETY: `has_avx2_fma()` verified `avx2,fma`; caller ensured `x.len() == y.len() < 16`.
-    Some(unsafe { xpby_short_avx2_fma_impl(x, beta, y) })
+    // SAFETY: `has_avx2_fma()` verified `fma`; `x` and `y` have length >= `n`.
+    Some(unsafe { xpby_short_xmm_fma_impl(&x[..n], beta, &mut y[..n]) })
 }
 
 // --- ZMM `16`-Column Left-Diagonal TRSM Leaves (`trsm_{lower,upper}_diag_avx512`) ---
@@ -1305,33 +1354,58 @@ mod tests {
             }
         }
         if super::has_avx2_fma() {
-            for n in 0..16_usize {
-                let x = &raw_a[..n];
-                let mut ya = raw_b[..n].to_vec();
-                let mut yb = raw_b[..n].to_vec();
-                assert!(super::try_axpy_short_avx2_fma(-1.375, x, &mut ya));
-                assert_eq!(
-                    super::try_xpby_short_avx2_fma(x, -0.625, &mut yb),
-                    Some(true)
-                );
-                for i in 0..n {
-                    assert_eq!(
-                        ya[i].to_bits(),
-                        (-1.375_f64).mul_add(x[i], raw_b[i]).to_bits()
-                    );
-                    assert_eq!(
-                        yb[i].to_bits(),
-                        (-0.625_f64).mul_add(raw_b[i], x[i]).to_bits()
-                    );
+            for &off in &[0_usize, 1, 3] {
+                for n in 0..=15_usize {
+                    let x = &raw_a[off..off + n];
+                    let y0 = &raw_b[off..off + n];
+                    let mut ya = y0.to_vec();
+                    assert!(super::try_axpy_short_avx2_fma(-1.375, x, &mut ya));
+                    for i in 0..n {
+                        assert_eq!(ya[i].to_bits(), (-1.375_f64).mul_add(x[i], y0[i]).to_bits());
+                    }
+                    if n <= 3 {
+                        let mut yb = y0.to_vec();
+                        assert_eq!(
+                            super::try_xpby_short_avx2_fma(x, -0.625, &mut yb),
+                            Some(true)
+                        );
+                        for i in 0..n {
+                            assert_eq!(
+                                yb[i].to_bits(),
+                                (-0.625_f64).mul_add(y0[i], x[i]).to_bits()
+                            );
+                        }
+                    }
                 }
             }
-            let mut y_bad = [1.0, 2.0, 3.0, 4.0, f64::MAX];
-            let saved = y_bad;
+            let mut y16 = raw_b[..16].to_vec();
+            assert!(!super::try_axpy_short_avx2_fma(
+                -1.375,
+                &raw_a[..16],
+                &mut y16
+            ));
+            assert_eq!(y16, raw_b[..16]);
+
+            let mut y4 = raw_b[..4].to_vec();
             assert_eq!(
-                super::try_xpby_short_avx2_fma(&[1.0; 5], 2.0, &mut y_bad),
-                Some(false)
+                super::try_xpby_short_avx2_fma(&raw_a[..4], -0.625, &mut y4),
+                None
             );
-            assert_eq!(y_bad, saved);
+            assert_eq!(y4, raw_b[..4]);
+
+            for bad_len in [1_usize, 2, 3] {
+                let mut y_bad = vec![1.0_f64; bad_len];
+                y_bad[0] = -0.0;
+                y_bad[bad_len - 1] = f64::MAX;
+                let saved = y_bad.clone();
+                assert_eq!(
+                    super::try_xpby_short_avx2_fma(&vec![1.0; bad_len], 2.0, &mut y_bad),
+                    Some(false)
+                );
+                for (g, s) in y_bad.iter().zip(&saved) {
+                    assert_eq!(g.to_bits(), s.to_bits());
+                }
+            }
         }
     }
 }

@@ -33,7 +33,7 @@ categories = ["mathematics", "science", "algorithms"]
 
 [workspace.dependencies]
 # Internal workspace crates
-linearspan-core = { path = "crates/linearspan-core", version = "0.1.6" }
+linearspan-core = { path = "crates/linearspan-core", version = "0.1.6", default-features = false }
 linearspan-vml = { path = "crates/linearspan-vml", version = "0.1.6", default-features = false }
 linearspan-blas = { path = "crates/linearspan-blas", version = "0.1.6", default-features = false }
 linearspan-fft = { path = "crates/linearspan-fft", version = "0.1.6", default-features = false }

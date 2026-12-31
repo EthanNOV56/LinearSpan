@@ -1,8 +1,6 @@
 //! Quarantined `x86_64` AVX2+FMA checked BLAS-1 vector kernels (`vec_{add,sub}_{into,in_place}`,
 //! `scale_into`, `hadamard_mul_into`, `xpby`, `widen_f32_to_f64`, `dot_f32`, `argmax_abs`),
-//! backward exponent-ceiling pre-scans, fused allocating `mat_{add,sub}` commits, and
-//! L1d-blocked `4 x 4` tile-transpose microkernels (`f64 -> f64`, `f32 -> f32`, and fused
-//! widening `f32 -> f64`).
+//! backward exponent-ceiling pre-scans, and fused allocating `mat_{add,sub}` commits.
 //!
 //! Every kernel maintains exact `0`-ULP parity with its paired pure-safe scalar reference
 //! implementation across arbitrary alignments, tail lengths, subnormals, signed zeros (`±0.0`),
@@ -10,27 +8,24 @@
 
 #![allow(
     unsafe_code,
-    reason = "Quarantined runtime-checked x86_64 AVX2+FMA checked BLAS-1 vector and 4x4 tile-transpose microkernels on bounds-checked slices."
+    reason = "Quarantined runtime-checked x86_64 AVX2+FMA checked BLAS-1 vector microkernels on bounds-checked slices."
 )]
 
-use core::any::TypeId;
 use std::arch::x86_64::{
     __m128, __m128i, __m256d, __m256i, _mm_add_epi32, _mm_add_sd, _mm_castsi128_ps,
     _mm_cmpeq_epi32, _mm_cvtsd_f64, _mm_loadu_ps, _mm_loadu_si128, _mm_max_epu32, _mm_min_epu32,
-    _mm_movemask_ps, _mm_set1_epi32, _mm_setzero_si128, _mm_storeu_si128, _mm_unpackhi_epi32,
-    _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi32, _mm256_add_epi64,
-    _mm256_add_pd, _mm256_and_pd, _mm256_and_si256, _mm256_blendv_epi8, _mm256_castpd_si256,
-    _mm256_castpd256_pd128, _mm256_castsi256_pd, _mm256_castsi256_ps, _mm256_cmpeq_epi32,
-    _mm256_cmpeq_epi64, _mm256_cmpgt_epi64, _mm256_cvtps_pd, _mm256_extractf128_pd,
-    _mm256_fmadd_pd, _mm256_hadd_pd, _mm256_loadu_si256, _mm256_max_epu32, _mm256_min_epu32,
-    _mm256_movemask_ps, _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_set1_pd, _mm256_setr_epi64x, _mm256_setzero_pd, _mm256_setzero_si256,
-    _mm256_storeu_si256, _mm256_sub_pd,
+    _mm_movemask_ps, _mm_set1_epi32, _mm_setzero_si128, _mm_storeu_si128, _mm256_add_epi32,
+    _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_and_si256, _mm256_blendv_epi8,
+    _mm256_castpd_si256, _mm256_castpd256_pd128, _mm256_castsi256_pd, _mm256_castsi256_ps,
+    _mm256_cmpeq_epi32, _mm256_cmpeq_epi64, _mm256_cmpgt_epi64, _mm256_cvtps_pd,
+    _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_hadd_pd, _mm256_loadu_si256, _mm256_max_epu32,
+    _mm256_min_epu32, _mm256_movemask_ps, _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi32,
+    _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setr_epi64x, _mm256_setzero_pd,
+    _mm256_setzero_si256, _mm256_storeu_si256, _mm256_sub_pd,
 };
 
-use linearspan_core::{Error, Float, MatMut, Result};
+use linearspan_core::{Error, Result};
 
-use super::stream::transpose4;
 use super::x86_avx2::has_avx2_fma;
 use super::x86_avx2_direct::{loadu_pd4, storeu_pd4};
 
@@ -39,15 +34,24 @@ use super::x86_avx2_direct::{loadu_pd4, storeu_pd4};
 const INF_MAG_BITS_I64: i64 = 0x7ff0_0000_0000_0000;
 
 /// Minimum slice length where runtime AVX2 dispatch beats the inline SSE2 fast path on
-/// checked `f64` elementwise vector scans and operations (`16` `f64`s = 128 bytes = 2 cache lines).
+/// `Tree-16` block reductions, standalone pre-scans, fused allocating commits, and `f32 -> f64`
+/// `axpy` (`16` `f64`s = 128 bytes = 2 cache lines).
 pub(super) const VEC_AVX2_MIN: usize = 16;
 
-/// Minimum slice length where runtime AVX2 dispatch beats the inline SSE2 fast path on
+/// Minimum slice length where direct YMM checked/unchecked elementwise BLAS-1 (`add`, `sub`,
+/// `scale`, `hadamard`) beats inline scalar execution (`n > 4` register-direct cutoff).
+const ELEMWISE_AVX2_MIN: usize = 5;
+
+/// Minimum slice length where 256-bit AVX2 `vcvtps2pd` (`2 × YMM = 64 B` output) beats inline
+/// SSE2 widening.
+const WIDEN_F32_AVX2_MIN: usize = 8;
+
+/// Minimum slice length where runtime AVX2 dispatch beats the inline SSE2 4-way loop on
 /// widening `f32` inner products (`32` `f32`s = 128 bytes = 2 cache lines).
 const DOT_F32_AVX2_MIN: usize = 32;
 
 /// Minimum slice length where runtime AVX2 dispatch beats the inline SSE2 4-way loop on
-/// store-bound single-pass operations (`widen_f32_to_f64`, `scal`: 8 cache lines written).
+/// store-bound single-pass operations (`scal`: 8 cache lines written).
 pub(super) const STREAM_STORE_AVX2_MIN: usize = 64;
 
 /// Minimum slice length for AVX2 integer-magnitude `argmax_abs` (`2 x 16`-wide vector blocks).
@@ -65,7 +69,7 @@ pub(super) fn align32_peel(dst: &[f64]) -> usize {
 /// Unaligned 128-bit load of `4` contiguous `f32` values from a safe fixed-size reference.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn loadu_ps4(src: &[f32; 4]) -> __m128 {
+pub(super) fn loadu_ps4(src: &[f32; 4]) -> __m128 {
     let ptr = src.as_ptr();
     // SAFETY: `src` is a live shared reference to `[f32; 4]` (16 initialized bytes), so `ptr`
     // is non-null, carries valid provenance for 16 bytes, and `_mm_loadu_ps` imposes no 16-byte
@@ -76,23 +80,12 @@ fn loadu_ps4(src: &[f32; 4]) -> __m128 {
 /// Bit-preserving unaligned 128-bit integer load of `4` contiguous `f32` bit patterns.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn loadu_f32x4_bits(src: &[f32; 4]) -> __m128i {
+pub(super) fn loadu_f32x4_bits(src: &[f32; 4]) -> __m128i {
     let ptr = src.as_ptr().cast::<__m128i>();
     // SAFETY: `src` is a live shared reference to `[f32; 4]` (16 initialized bytes), so `ptr`
     // is non-null, carries valid shared provenance for 16 bytes, and `_mm_loadu_si128` imposes
     // no 16-byte alignment requirement and performs zero floating-point NaN canonicalization.
     unsafe { _mm_loadu_si128(ptr) }
-}
-
-/// Bit-preserving unaligned 128-bit integer store of `4` contiguous `f32` bit patterns.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn storeu_f32x4_bits(dst: &mut [f32; 4], vals: __m128i) {
-    let ptr = dst.as_mut_ptr().cast::<__m128i>();
-    // SAFETY: `dst` is an exclusive mutable reference to `[f32; 4]` (16 writable bytes), so
-    // `ptr` is non-null, unaliased, carries valid mutable provenance for 16 bytes, and
-    // `_mm_storeu_si128` imposes no 16-byte alignment requirement.
-    unsafe { _mm_storeu_si128(ptr, vals) }
 }
 
 /// Unaligned 256-bit store of `4` signed 64-bit integers into an exclusive fixed-size reference.
@@ -140,104 +133,139 @@ fn max_hi_epu32_lt(acc: __m256i, exp_limit: u32) -> bool {
     (_mm256_movemask_ps(_mm256_castsi256_ps(ge)) & 0b1010_1010) == 0
 }
 
-/// Backward 16-wide + 4-wide AVX2 exponent-ceiling scan leaving the slice prefix cache-hot.
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+/// Backward overlapping-boundary + 32B-aligned AVX2 exponent-ceiling scan leaving the slice
+/// prefix cache-hot.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn slice_exp_lt_avx2_impl(s: &[f64], exp_limit: u32) -> bool {
-    let limit_bits = u64::from(exp_limit) << 52;
-    let (blocks, tail) = s.as_chunks::<16>();
-    let (quads, rem) = tail.as_chunks::<4>();
-    for &v in rem.iter().rev() {
-        if (v.to_bits() & (u64::MAX >> 1)) >= limit_bits {
-            return false;
-        }
+    if exp_limit > 2047 {
+        return true;
     }
-    let mut m0 = _mm256_setzero_si256();
-    let mut m1 = _mm256_setzero_si256();
+    let Some((head, tail)) = s.first_chunk::<4>().zip(s.last_chunk::<4>()) else {
+        let limit_bits = u64::from(exp_limit) << 52;
+        return !s
+            .iter()
+            .any(|&v| (v.to_bits() & (u64::MAX >> 1)) >= limit_bits);
+    };
+    let mut m0 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(head));
+    let mut m1 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(tail));
+    if s.len() <= 8 {
+        return max_hi_epu32_lt(_mm256_max_epu32(m0, m1), exp_limit);
+    }
     let mut m2 = _mm256_setzero_si256();
     let mut m3 = _mm256_setzero_si256();
+    let v4 = s[align32_peel(s)..].as_chunks::<4>().0;
+    let (blocks, quads) = v4.as_chunks::<4>();
     for q in quads.iter().rev() {
         m0 = accum_max_hi_epu32(m0, loadu_pd4(q));
     }
     for blk in blocks.iter().rev() {
-        let (c, _) = blk.as_chunks::<4>();
-        m0 = accum_max_hi_epu32(m0, loadu_pd4(&c[0]));
-        m1 = accum_max_hi_epu32(m1, loadu_pd4(&c[1]));
-        m2 = accum_max_hi_epu32(m2, loadu_pd4(&c[2]));
-        m3 = accum_max_hi_epu32(m3, loadu_pd4(&c[3]));
+        m0 = accum_max_hi_epu32(m0, loadu_pd4(&blk[0]));
+        m1 = accum_max_hi_epu32(m1, loadu_pd4(&blk[1]));
+        m2 = accum_max_hi_epu32(m2, loadu_pd4(&blk[2]));
+        m3 = accum_max_hi_epu32(m3, loadu_pd4(&blk[3]));
     }
     let m01 = _mm256_max_epu32(m0, m1);
     let m23 = _mm256_max_epu32(m2, m3);
     max_hi_epu32_lt(_mm256_max_epu32(m01, m23), exp_limit)
 }
 
-/// Zipped backward 16-wide + 4-wide AVX2 dual-slice exponent-ceiling scan keeping the leading
-/// prefix of BOTH `a` and `b` hot in L1/L2/L3 cache immediately before the forward commit.
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+/// Zipped backward overlapping-boundary + independently 32B-aligned AVX2 dual-slice
+/// exponent-ceiling scan keeping the leading prefix of BOTH `a` and `b` hot in L1/L2/L3 cache.
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn slices_exp_lt2_avx2_impl(a: &[f64], exp_a: u32, b: &[f64], exp_b: u32) -> bool {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
-    let lim_a = u64::from(exp_a) << 52;
-    let lim_b = u64::from(exp_b) << 52;
-    let (ba, ta) = a.as_chunks::<16>();
-    let (bb, tb) = b.as_chunks::<16>();
-    let (qa, ra) = ta.as_chunks::<4>();
-    let (qb, rb) = tb.as_chunks::<4>();
-    for (&va, &vb) in ra.iter().zip(rb.iter()).rev() {
-        if (va.to_bits() & (u64::MAX >> 1)) >= lim_a || (vb.to_bits() & (u64::MAX >> 1)) >= lim_b {
-            return false;
-        }
-    }
+    let (Some((ha, ta)), Some((hb, tb))) = (
+        a.first_chunk::<4>().zip(a.last_chunk::<4>()),
+        b.first_chunk::<4>().zip(b.last_chunk::<4>()),
+    ) else {
+        let lim_a = u64::from(exp_a.min(2048)) << 52;
+        let lim_b = u64::from(exp_b.min(2048)) << 52;
+        return !a.iter().zip(b.iter()).any(|(&va, &vb)| {
+            (va.to_bits() & (u64::MAX >> 1)) >= lim_a || (vb.to_bits() & (u64::MAX >> 1)) >= lim_b
+        });
+    };
 
     if exp_a == exp_b {
-        let mut m0 = _mm256_setzero_si256();
-        let mut m1 = _mm256_setzero_si256();
-        let mut m2 = _mm256_setzero_si256();
-        let mut m3 = _mm256_setzero_si256();
-        for (va, vb) in qa.iter().zip(qb.iter()).rev() {
-            m0 = accum_max_hi_epu32(m0, loadu_pd4(va));
-            m1 = accum_max_hi_epu32(m1, loadu_pd4(vb));
+        if exp_a > 2047 {
+            return true;
+        }
+        let mut m0 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(ha));
+        let mut m1 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(hb));
+        let mut m2 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(ta));
+        let mut m3 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(tb));
+        if n <= 8 {
+            let m01 = _mm256_max_epu32(m0, m1);
+            let m23 = _mm256_max_epu32(m2, m3);
+            return max_hi_epu32_lt(_mm256_max_epu32(m01, m23), exp_a);
+        }
+        let (va, vb) = (
+            a[align32_peel(a)..].as_chunks::<4>().0,
+            b[align32_peel(b)..].as_chunks::<4>().0,
+        );
+        let m = va.len().min(vb.len());
+        if let Some(extra) = va.get(m) {
+            m0 = accum_max_hi_epu32(m0, loadu_pd4(extra));
+        }
+        if let Some(extra) = vb.get(m) {
+            m1 = accum_max_hi_epu32(m1, loadu_pd4(extra));
+        }
+        let ((ba, qa), (bb, qb)) = (va[..m].as_chunks::<4>(), vb[..m].as_chunks::<4>());
+        for (xa, xb) in qa.iter().zip(qb.iter()).rev() {
+            m0 = accum_max_hi_epu32(m0, loadu_pd4(xa));
+            m1 = accum_max_hi_epu32(m1, loadu_pd4(xb));
         }
         for (ka, kb) in ba.iter().zip(bb.iter()).rev() {
-            let (ca, _) = ka.as_chunks::<4>();
-            let (cb, _) = kb.as_chunks::<4>();
-            m0 = accum_max_hi_epu32(m0, loadu_pd4(&ca[0]));
-            m1 = accum_max_hi_epu32(m1, loadu_pd4(&ca[1]));
-            m2 = accum_max_hi_epu32(m2, loadu_pd4(&ca[2]));
-            m3 = accum_max_hi_epu32(m3, loadu_pd4(&ca[3]));
-            m0 = accum_max_hi_epu32(m0, loadu_pd4(&cb[0]));
-            m1 = accum_max_hi_epu32(m1, loadu_pd4(&cb[1]));
-            m2 = accum_max_hi_epu32(m2, loadu_pd4(&cb[2]));
-            m3 = accum_max_hi_epu32(m3, loadu_pd4(&cb[3]));
+            m0 = accum_max_hi_epu32(m0, loadu_pd4(&ka[0]));
+            m1 = accum_max_hi_epu32(m1, loadu_pd4(&ka[1]));
+            m2 = accum_max_hi_epu32(m2, loadu_pd4(&ka[2]));
+            m3 = accum_max_hi_epu32(m3, loadu_pd4(&ka[3]));
+            m0 = accum_max_hi_epu32(m0, loadu_pd4(&kb[0]));
+            m1 = accum_max_hi_epu32(m1, loadu_pd4(&kb[1]));
+            m2 = accum_max_hi_epu32(m2, loadu_pd4(&kb[2]));
+            m3 = accum_max_hi_epu32(m3, loadu_pd4(&kb[3]));
         }
         let m01 = _mm256_max_epu32(m0, m1);
         let m23 = _mm256_max_epu32(m2, m3);
         return max_hi_epu32_lt(_mm256_max_epu32(m01, m23), exp_a);
     }
 
-    let mut ma0 = _mm256_setzero_si256();
-    let mut ma1 = _mm256_setzero_si256();
-    let mut mb0 = _mm256_setzero_si256();
-    let mut mb1 = _mm256_setzero_si256();
-    for (va, vb) in qa.iter().zip(qb.iter()).rev() {
-        ma0 = accum_max_hi_epu32(ma0, loadu_pd4(va));
-        mb0 = accum_max_hi_epu32(mb0, loadu_pd4(vb));
+    let mut ma0 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(ha));
+    let mut ma1 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(ta));
+    let mut mb0 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(hb));
+    let mut mb1 = accum_max_hi_epu32(_mm256_setzero_si256(), loadu_pd4(tb));
+    if n > 8 {
+        let (va, vb) = (
+            a[align32_peel(a)..].as_chunks::<4>().0,
+            b[align32_peel(b)..].as_chunks::<4>().0,
+        );
+        let m = va.len().min(vb.len());
+        if let Some(extra) = va.get(m) {
+            ma0 = accum_max_hi_epu32(ma0, loadu_pd4(extra));
+        }
+        if let Some(extra) = vb.get(m) {
+            mb0 = accum_max_hi_epu32(mb0, loadu_pd4(extra));
+        }
+        let ((ba, qa), (bb, qb)) = (va[..m].as_chunks::<4>(), vb[..m].as_chunks::<4>());
+        for (xa, xb) in qa.iter().zip(qb.iter()).rev() {
+            ma0 = accum_max_hi_epu32(ma0, loadu_pd4(xa));
+            mb0 = accum_max_hi_epu32(mb0, loadu_pd4(xb));
+        }
+        for (ka, kb) in ba.iter().zip(bb.iter()).rev() {
+            ma0 = accum_max_hi_epu32(ma0, loadu_pd4(&ka[0]));
+            ma1 = accum_max_hi_epu32(ma1, loadu_pd4(&ka[1]));
+            ma0 = accum_max_hi_epu32(ma0, loadu_pd4(&ka[2]));
+            ma1 = accum_max_hi_epu32(ma1, loadu_pd4(&ka[3]));
+            mb0 = accum_max_hi_epu32(mb0, loadu_pd4(&kb[0]));
+            mb1 = accum_max_hi_epu32(mb1, loadu_pd4(&kb[1]));
+            mb0 = accum_max_hi_epu32(mb0, loadu_pd4(&kb[2]));
+            mb1 = accum_max_hi_epu32(mb1, loadu_pd4(&kb[3]));
+        }
     }
-    for (ka, kb) in ba.iter().zip(bb.iter()).rev() {
-        let (ca, _) = ka.as_chunks::<4>();
-        let (cb, _) = kb.as_chunks::<4>();
-        ma0 = accum_max_hi_epu32(ma0, loadu_pd4(&ca[0]));
-        ma1 = accum_max_hi_epu32(ma1, loadu_pd4(&ca[1]));
-        ma0 = accum_max_hi_epu32(ma0, loadu_pd4(&ca[2]));
-        ma1 = accum_max_hi_epu32(ma1, loadu_pd4(&ca[3]));
-        mb0 = accum_max_hi_epu32(mb0, loadu_pd4(&cb[0]));
-        mb1 = accum_max_hi_epu32(mb1, loadu_pd4(&cb[1]));
-        mb0 = accum_max_hi_epu32(mb0, loadu_pd4(&cb[2]));
-        mb1 = accum_max_hi_epu32(mb1, loadu_pd4(&cb[3]));
-    }
-    max_hi_epu32_lt(_mm256_max_epu32(ma0, ma1), exp_a)
-        && max_hi_epu32_lt(_mm256_max_epu32(mb0, mb1), exp_b)
+    (exp_a > 2047 || max_hi_epu32_lt(_mm256_max_epu32(ma0, ma1), exp_a))
+        && (exp_b > 2047 || max_hi_epu32_lt(_mm256_max_epu32(mb0, mb1), exp_b))
 }
 
 #[inline]
@@ -263,12 +291,12 @@ pub(crate) fn try_slices_exp_lt2_avx2(
     Some(unsafe { slices_exp_lt2_avx2_impl(a, exp_a, b, exp_b) })
 }
 
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn binary_slices_avx2_impl<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) {
     let n = dst.len().min(a.len()).min(b.len());
     let (dst, a, b) = (&mut dst[..n], &a[..n], &b[..n]);
-    let lead = align32_peel(dst);
+    let lead = if n >= 16 { align32_peel(dst) } else { 0 };
     for i in 0..lead {
         dst[i] = if SUB { a[i] - b[i] } else { a[i] + b[i] };
     }
@@ -309,12 +337,12 @@ fn binary_slices_avx2_impl<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64
     }
 }
 
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn binary_in_place_avx2_impl<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) {
     let n = dst.len().min(rhs.len());
     let (dst, rhs) = (&mut dst[..n], &rhs[..n]);
-    let lead = align32_peel(dst);
+    let lead = if n >= 16 { align32_peel(dst) } else { 0 };
     for i in 0..lead {
         if SUB {
             dst[i] -= rhs[i];
@@ -385,7 +413,7 @@ pub(crate) fn try_checked_binary_slices_avx2<const SUB: bool>(
     a: &[f64],
     b: &[f64],
 ) -> Option<bool> {
-    if dst.len().min(a.len()).min(b.len()) < VEC_AVX2_MIN || !has_avx2_fma() {
+    if dst.len().min(a.len()).min(b.len()) < ELEMWISE_AVX2_MIN || !has_avx2_fma() {
         return None;
     }
     // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
@@ -399,7 +427,7 @@ pub(crate) fn try_checked_binary_in_place_avx2<const SUB: bool>(
     dst: &mut [f64],
     rhs: &[f64],
 ) -> Option<bool> {
-    if dst.len().min(rhs.len()) < VEC_AVX2_MIN || !has_avx2_fma() {
+    if dst.len().min(rhs.len()) < ELEMWISE_AVX2_MIN || !has_avx2_fma() {
         return None;
     }
     // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `rhs` is shared.
@@ -409,7 +437,7 @@ pub(crate) fn try_checked_binary_in_place_avx2<const SUB: bool>(
 #[inline]
 fn binary_slices_dispatch<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) {
     let n = dst.len().min(a.len()).min(b.len());
-    if n >= VEC_AVX2_MIN && has_avx2_fma() {
+    if n >= ELEMWISE_AVX2_MIN && has_avx2_fma() {
         // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
         unsafe { binary_slices_avx2_impl::<SUB>(&mut dst[..n], &a[..n], &b[..n]) };
         return;
@@ -445,7 +473,7 @@ pub(crate) fn sub_slices_dispatch(dst: &mut [f64], a: &[f64], b: &[f64]) {
 #[inline]
 pub(crate) fn add_sub_in_place_dispatch<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) {
     let n = dst.len().min(rhs.len());
-    if n >= VEC_AVX2_MIN && has_avx2_fma() {
+    if n >= ELEMWISE_AVX2_MIN && has_avx2_fma() {
         // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `rhs` is shared.
         unsafe { binary_in_place_avx2_impl::<SUB>(&mut dst[..n], &rhs[..n]) };
         return;
@@ -555,12 +583,12 @@ pub(crate) fn try_fused_binary_alloc_avx2(
     }
 }
 
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn scale_slices_avx2_impl(dst: &mut [f64], alpha: f64, x: &[f64]) {
     let n = dst.len().min(x.len());
     let (dst, x) = (&mut dst[..n], &x[..n]);
-    let lead = align32_peel(dst);
+    let lead = if n >= 16 { align32_peel(dst) } else { 0 };
     for i in 0..lead {
         dst[i] = alpha * x[i];
     }
@@ -600,7 +628,7 @@ fn scale_checked_avx2_impl(dst: &mut [f64], alpha: f64, x: &[f64]) -> bool {
 /// Single-dispatch checked `dst = alpha * x` (caller verified `mul_safe(alpha)`).
 #[inline]
 pub(crate) fn try_scale_checked_avx2(dst: &mut [f64], alpha: f64, x: &[f64]) -> Option<bool> {
-    if dst.len().min(x.len()) < VEC_AVX2_MIN || !has_avx2_fma() {
+    if dst.len().min(x.len()) < ELEMWISE_AVX2_MIN || !has_avx2_fma() {
         return None;
     }
     // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `x` is shared.
@@ -611,7 +639,7 @@ pub(crate) fn try_scale_checked_avx2(dst: &mut [f64], alpha: f64, x: &[f64]) -> 
 #[inline]
 pub(crate) fn scale_slices_avx2(dst: &mut [f64], alpha: f64, x: &[f64]) {
     let n = dst.len().min(x.len());
-    if n >= VEC_AVX2_MIN && has_avx2_fma() {
+    if n >= ELEMWISE_AVX2_MIN && has_avx2_fma() {
         // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `x` is shared.
         unsafe { scale_slices_avx2_impl(&mut dst[..n], alpha, &x[..n]) };
         return;
@@ -629,12 +657,12 @@ pub(crate) fn scale_slices_avx2(dst: &mut [f64], alpha: f64, x: &[f64]) {
     }
 }
 
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn hadamard_slices_avx2_impl(dst: &mut [f64], a: &[f64], b: &[f64]) {
     let n = dst.len().min(a.len()).min(b.len());
     let (dst, a, b) = (&mut dst[..n], &a[..n], &b[..n]);
-    let lead = align32_peel(dst);
+    let lead = if n >= 16 { align32_peel(dst) } else { 0 };
     for i in 0..lead {
         dst[i] = a[i] * b[i];
     }
@@ -676,7 +704,7 @@ fn hadamard_checked_avx2_impl(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
 /// Single-dispatch checked `dst = a * b`.
 #[inline]
 pub(crate) fn try_hadamard_checked_avx2(dst: &mut [f64], a: &[f64], b: &[f64]) -> Option<bool> {
-    if dst.len().min(a.len()).min(b.len()) < VEC_AVX2_MIN || !has_avx2_fma() {
+    if dst.len().min(a.len()).min(b.len()) < ELEMWISE_AVX2_MIN || !has_avx2_fma() {
         return None;
     }
     // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
@@ -687,7 +715,7 @@ pub(crate) fn try_hadamard_checked_avx2(dst: &mut [f64], a: &[f64], b: &[f64]) -
 #[inline]
 pub(crate) fn hadamard_slices_avx2(dst: &mut [f64], a: &[f64], b: &[f64]) {
     let n = dst.len().min(a.len()).min(b.len());
-    if n >= VEC_AVX2_MIN && has_avx2_fma() {
+    if n >= ELEMWISE_AVX2_MIN && has_avx2_fma() {
         // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `a`, `b` are shared.
         unsafe { hadamard_slices_avx2_impl(&mut dst[..n], &a[..n], &b[..n]) };
         return;
@@ -706,7 +734,7 @@ pub(crate) fn hadamard_slices_avx2(dst: &mut [f64], a: &[f64], b: &[f64]) {
     }
 }
 
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn xpby_slices_avx2_impl(x: &[f64], beta: f64, y: &mut [f64]) {
     let n = x.len().min(y.len());
@@ -797,12 +825,12 @@ pub(crate) fn xpby_slices_avx2(x: &[f64], beta: f64, y: &mut [f64]) {
     }
 }
 
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
+#[inline]
 #[target_feature(enable = "avx2,fma")]
 fn widen_f32_slices_avx2_impl(src: &[f32], dst: &mut [f64]) {
     let n = src.len().min(dst.len());
     let (src, dst) = (&src[..n], &mut dst[..n]);
-    let lead = align32_peel(dst);
+    let lead = if n >= 16 { align32_peel(dst) } else { 0 };
     for i in 0..lead {
         dst[i] = f64::from(src[i]);
     }
@@ -828,7 +856,7 @@ fn widen_f32_slices_avx2_impl(src: &[f32], dst: &mut [f64]) {
 #[inline]
 pub(crate) fn widen_f32_slices_avx2(src: &[f32], dst: &mut [f64]) {
     let n = src.len().min(dst.len());
-    if n >= STREAM_STORE_AVX2_MIN && has_avx2_fma() {
+    if n >= WIDEN_F32_AVX2_MIN && has_avx2_fma() {
         // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `dst` is exclusive and `src` is shared.
         unsafe { widen_f32_slices_avx2_impl(&src[..n], &mut dst[..n]) };
         return;
@@ -1022,215 +1050,6 @@ pub(crate) fn try_argmax_abs_avx2(x: &[f64]) -> Option<Result<Option<usize>>> {
     }
     // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `x` is a valid shared slice.
     Some(unsafe { argmax_abs_avx2_impl(x) })
-}
-
-/// Bit-preserving in-register `4 x 4` 32-bit transpose (`__m128i` integer shuffles preserve
-/// all quiet and signaling `NaN` payload bits without floating-point canonicalization).
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn transpose4_u32(c: [__m128i; 4]) -> [__m128i; 4] {
-    let t0 = _mm_unpacklo_epi32(c[0], c[1]);
-    let t1 = _mm_unpackhi_epi32(c[0], c[1]);
-    let t2 = _mm_unpacklo_epi32(c[2], c[3]);
-    let t3 = _mm_unpackhi_epi32(c[2], c[3]);
-    [
-        _mm_unpacklo_epi64(t0, t2),
-        _mm_unpackhi_epi64(t0, t2),
-        _mm_unpacklo_epi64(t1, t3),
-        _mm_unpackhi_epi64(t1, t3),
-    ]
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn xpose_4x4_f64(c: [&[f64; 4]; 4], d: [&mut [f64; 4]; 4]) {
-    let tr = transpose4([
-        loadu_pd4(c[0]),
-        loadu_pd4(c[1]),
-        loadu_pd4(c[2]),
-        loadu_pd4(c[3]),
-    ]);
-    storeu_pd4(d[0], tr[0]);
-    storeu_pd4(d[1], tr[1]);
-    storeu_pd4(d[2], tr[2]);
-    storeu_pd4(d[3], tr[3]);
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn xpose_4x4_f32(c: [&[f32; 4]; 4], d: [&mut [f32; 4]; 4]) {
-    let tr = transpose4_u32([
-        loadu_f32x4_bits(c[0]),
-        loadu_f32x4_bits(c[1]),
-        loadu_f32x4_bits(c[2]),
-        loadu_f32x4_bits(c[3]),
-    ]);
-    storeu_f32x4_bits(d[0], tr[0]);
-    storeu_f32x4_bits(d[1], tr[1]);
-    storeu_f32x4_bits(d[2], tr[2]);
-    storeu_f32x4_bits(d[3], tr[3]);
-}
-
-/// Fused AVX2 `4 x 4` `f32 -> f64` widening transpose: loads `f32` columns via `_mm_loadu_ps`,
-/// widens in-register via `_mm256_cvtps_pd`, transposes via `unpacklo/hi` + `permute2f128`,
-/// and stores contiguous `f64` rows with zero intermediate buffer.
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-fn xpose_4x4_f32_f64(c: [&[f32; 4]; 4], d: [&mut [f64; 4]; 4]) {
-    let tr = transpose4([
-        _mm256_cvtps_pd(loadu_ps4(c[0])),
-        _mm256_cvtps_pd(loadu_ps4(c[1])),
-        _mm256_cvtps_pd(loadu_ps4(c[2])),
-        _mm256_cvtps_pd(loadu_ps4(c[3])),
-    ]);
-    storeu_pd4(d[0], tr[0]);
-    storeu_pd4(d[1], tr[1]);
-    storeu_pd4(d[2], tr[2]);
-    storeu_pd4(d[3], tr[3]);
-}
-
-super::impl_xpose_strip!(
-    transpose_strip_f64,
-    "avx2,fma",
-    f64,
-    f64,
-    xpose_4x4_f64,
-    core::convert::identity
-);
-super::impl_xpose_strip!(
-    transpose_strip_f32,
-    "avx2,fma",
-    f32,
-    f32,
-    xpose_4x4_f32,
-    core::convert::identity
-);
-super::impl_xpose_strip!(
-    transpose_strip_f32_f64,
-    "avx2,fma",
-    f32,
-    f64,
-    xpose_4x4_f32_f64,
-    f64::from
-);
-
-#[inline]
-pub(super) fn cast_shared_slice<T: 'static, Dst: 'static>(s: &[T]) -> Option<&[Dst]> {
-    if TypeId::of::<T>() != TypeId::of::<Dst>() {
-        return None;
-    }
-    let ptr = s.as_ptr().cast::<Dst>();
-    let len = s.len();
-    // SAFETY: `TypeId::of::<T>() == TypeId::of::<Dst>()` certifies `T` and `Dst` are the exact
-    // same concrete `'static` type with identical size, alignment, and validity invariants, and
-    // `ptr` preserves `s`'s shared provenance over `len` elements for lifetime `'_`.
-    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
-}
-
-#[inline]
-pub(super) fn cast_rows_mut<const H: usize, U: 'static, Dst: 'static>(
-    rows: [&mut [U]; H],
-) -> Option<[&mut [Dst]; H]> {
-    if TypeId::of::<U>() != TypeId::of::<Dst>() {
-        return None;
-    }
-    Some(rows.map(|s| {
-        let ptr = s.as_mut_ptr().cast::<Dst>();
-        let len = s.len();
-        // SAFETY: `TypeId::of::<U>() == TypeId::of::<Dst>()` checked above certifies `U` and
-        // `Dst` are identical concrete `'static` types with matching layout, and `ptr`
-        // preserves `s`'s exclusive mutable provenance over `len` elements for lifetime `'_`.
-        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
-    }))
-}
-
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-pub(super) fn dispatch_strip_avx2<const H: usize, T: Float, U: Float>(
-    kind: u8,
-    src_base: &[T],
-    ld: usize,
-    ncols: usize,
-    rows: [&mut [U]; H],
-) {
-    match kind {
-        0 => {
-            if let (Some(s), Some(d)) = (
-                cast_shared_slice::<T, f64>(src_base),
-                cast_rows_mut::<H, U, f64>(rows),
-            ) {
-                transpose_strip_f64::<H>(s, ld, ncols, d);
-            }
-        }
-        1 => {
-            if let (Some(s), Some(d)) = (
-                cast_shared_slice::<T, f32>(src_base),
-                cast_rows_mut::<H, U, f32>(rows),
-            ) {
-                transpose_strip_f32::<H>(s, ld, ncols, d);
-            }
-        }
-        _ => {
-            if let (Some(s), Some(d)) = (
-                cast_shared_slice::<T, f32>(src_base),
-                cast_rows_mut::<H, U, f64>(rows),
-            ) {
-                transpose_strip_f32_f64::<H>(s, ld, ncols, d);
-            }
-        }
-    }
-}
-
-#[cfg_attr(all(target_feature = "avx2", target_feature = "fma"), inline)]
-#[target_feature(enable = "avx2,fma")]
-fn transpose_col_to_row_avx2_impl<T: Float, U: Float>(
-    kind: u8,
-    src_data: &[T],
-    ld: usize,
-    (nrows, ncols): (usize, usize),
-    dst: &mut MatMut<'_, U>,
-    convert: impl Fn(T) -> U + Copy,
-) -> Result<()> {
-    super::run_tile_strips!(
-        src_data,
-        ld,
-        nrows,
-        ncols,
-        dst,
-        U,
-        dispatch_strip_avx2,
-        kind
-    );
-    let rem = nrows & 3;
-    if rem > 0 {
-        super::copy_rem_rows(src_data, ld, (nrows - rem, rem), ncols, dst, convert)?;
-    }
-    Ok(())
-}
-
-/// Dispatched AVX2 L1d-blocked `4 x 4` column-to-row tile transpose for `(f64 -> f64)`,
-/// `(f32 -> f32)`, and fused widening `(f32 -> f64)`.
-#[inline]
-pub(crate) fn try_transpose_col_to_row_avx2<T: Float, U: Float>(
-    src_data: &[T],
-    ld: usize,
-    nrows: usize,
-    ncols: usize,
-    dst: &mut MatMut<'_, U>,
-    convert: impl Fn(T) -> U + Copy,
-) -> Option<Result<()>> {
-    if nrows < 4 || ncols < 4 {
-        return None;
-    }
-    let kind = super::tile_transpose_kind::<T, U>()?;
-    if !has_avx2_fma() {
-        return None;
-    }
-    // SAFETY: `has_avx2_fma()` verified `avx2` and `fma`; `src_data` and `dst` are validated
-    // strided views whose fixed-size 4-element chunks are bounds-checked via `as_chunks[_mut]`.
-    Some(unsafe {
-        transpose_col_to_row_avx2_impl(kind, src_data, ld, (nrows, ncols), dst, convert)
-    })
 }
 
 #[inline]
@@ -1546,18 +1365,18 @@ pub(super) fn try_stb_avx2<const B: usize, const PACK: bool>(
 
 #[cfg(test)]
 mod tests {
-    use linearspan_core::{Error, MatMut};
+    use linearspan_core::Error;
 
     use super::{
-        ARGMAX_AVX2_MIN, DOT_F32_AVX2_MIN, VEC_AVX2_MIN, add_slices_dispatch, asum_block_16_avx2,
-        dot_block_16_avx2, dot_f32_avx2_fma, dot_f32_block_16_avx2, fused_binary_alloc_avx2_impl,
-        hadamard_slices_avx2, nrm2_block_16_avx2, scale_slices_avx2, slice_exp_lt_avx2_impl,
-        slices_exp_lt2_avx2_impl, sub_slices_dispatch, sum_block_16_avx2,
+        ARGMAX_AVX2_MIN, DOT_F32_AVX2_MIN, ELEMWISE_AVX2_MIN, VEC_AVX2_MIN, add_slices_dispatch,
+        asum_block_16_avx2, dot_block_16_avx2, dot_f32_avx2_fma, dot_f32_block_16_avx2,
+        fused_binary_alloc_avx2_impl, hadamard_slices_avx2, nrm2_block_16_avx2, scale_slices_avx2,
+        slice_exp_lt_avx2_impl, slices_exp_lt2_avx2_impl, sub_slices_dispatch, sum_block_16_avx2,
         sum_f32_to_f64_block_16_avx2, try_argmax_abs_avx2, try_axpy_f32_to_f64_avx2,
         try_checked_binary_in_place_avx2, try_checked_binary_slices_avx2, try_dot_f32_avx2,
         try_fused_binary_alloc_avx2, try_hadamard_checked_avx2, try_scale_checked_avx2,
-        try_slice_exp_lt_avx2, try_slices_exp_lt2_avx2, try_transpose_col_to_row_avx2,
-        try_xpby_checked_avx2, widen_f32_slices_avx2, xpby_slices_avx2,
+        try_slice_exp_lt_avx2, try_slices_exp_lt2_avx2, try_xpby_checked_avx2,
+        widen_f32_slices_avx2, xpby_slices_avx2,
     };
     use crate::simd::x86_avx2::has_avx2_fma;
 
@@ -1581,7 +1400,9 @@ mod tests {
         let raw_bf32: Vec<f32> = (0..max_n + 4).map(|i| 0.75 + (i as f32) * 0.125).collect();
 
         for off in [0_usize, 1, 2, 3] {
-            for n in [0_usize, 1, 3, 4, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            for n in [
+                0_usize, 1, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 63, 64, 65,
+            ] {
                 let a = &raw_a[off..off + n];
                 let b = &raw_b[off..off + n];
                 let mut dst_buf = vec![f64::NAN; n + 4];
@@ -1617,7 +1438,7 @@ mod tests {
                 assert_eq!(try_xpby_checked_avx2(a, -0.625, &mut y2), Some(true));
                 assert_eq!(y2, y);
 
-                if n >= VEC_AVX2_MIN {
+                if n >= ELEMWISE_AVX2_MIN {
                     dst.fill(f64::NAN);
                     assert_eq!(
                         try_checked_binary_slices_avx2::<false>(dst, a, b),
@@ -1637,6 +1458,8 @@ mod tests {
                     assert_eq!(try_checked_binary_slices_avx2::<false>(dst, a, b), None);
                     assert_eq!(try_scale_checked_avx2(dst, -1.75, a), None);
                     assert_eq!(try_hadamard_checked_avx2(dst, a, b), None);
+                    let mut ip = a.to_vec();
+                    assert_eq!(try_checked_binary_in_place_avx2::<true>(&mut ip, b), None);
                 }
 
                 let af32 = &raw_af32[off..off + n];
@@ -1740,51 +1563,6 @@ mod tests {
             try_argmax_abs_avx2(&inf_then_nan).unwrap(),
             Err(Error::NonFiniteInput { ref name, index: 3 }) if name == "x"
         ));
-
-        // 4x4/8x4/16x4 AVX2 tile transposes: f32 NaN payload preservation + fused f32->f64 widening.
-        for &(m, n, ld, rs) in &[
-            (5_usize, 7_usize, 8_usize, 10_usize),
-            (16, 8, 19, 9),
-            (8, 16, 11, 17),
-        ] {
-            let snan = f32::from_bits(0x7f80_0123);
-            let mut src = vec![f32::from_bits(0x7fc0_beef); ld * n];
-            for c in 0..n {
-                for r in 0..m {
-                    src[r + c * ld] = match (r, c) {
-                        (2, 3) => snan,
-                        (0, 1) => -0.0_f32,
-                        (1, 0) => f32::from_bits(1),
-                        _ => (r * 10 + c) as f32,
-                    };
-                }
-            }
-            let guard = f32::from_bits(0x7fc0_7777);
-            let mut out = vec![guard; (m - 1) * rs + n];
-            {
-                let mut dst = MatMut::from_strided_slice_mut(&mut out, m, n, rs, 1).unwrap();
-                try_transpose_col_to_row_avx2(&src, ld, m, n, &mut dst, |v| v)
-                    .unwrap()
-                    .unwrap();
-            }
-            assert_eq!(out[2 * rs + 3].to_bits(), snan.to_bits());
-            assert_eq!(out[1].to_bits(), (-0.0_f32).to_bits());
-            assert_eq!(out[rs].to_bits(), f32::from_bits(1).to_bits());
-            assert_eq!(out[n].to_bits(), guard.to_bits());
-
-            let guard64 = f64::from_bits(0x7ff8_0000_0000_7777);
-            let mut out_w = vec![guard64; (m - 1) * rs + n];
-            {
-                let mut dst = MatMut::from_strided_slice_mut(&mut out_w, m, n, rs, 1).unwrap();
-                try_transpose_col_to_row_avx2(&src, ld, m, n, &mut dst, f64::from)
-                    .unwrap()
-                    .unwrap();
-            }
-            assert!(out_w[2 * rs + 3].is_nan());
-            assert_eq!(out_w[1].to_bits(), (-0.0_f64).to_bits());
-            assert_eq!(out_w[rs].to_bits(), f64::from(f32::from_bits(1)).to_bits());
-            assert_eq!(out_w[n].to_bits(), guard64.to_bits());
-        }
     }
 
     #[test]
@@ -1982,5 +1760,125 @@ mod tests {
         check::<4>();
         check::<8>();
         check::<16>();
+    }
+
+    #[test]
+    fn avx2_exp_prescans_cover_all_elements_across_mismatched_32b_offsets() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let lens: &[usize] = if cfg!(miri) {
+            &[0, 1, 3, 4, 5, 8, 9, 15, 16, 17, 33]
+        } else {
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 65]
+        };
+        let offsets: &[usize] = if cfg!(miri) {
+            &[0, 1, 3]
+        } else {
+            &[0, 1, 2, 3]
+        };
+        let half_max = 0.5 * f64::MAX;
+        let mul_ok = f64::from_bits(1533_u64 << 52);
+        let mul_bad = f64::from_bits(1534_u64 << 52);
+
+        for &n in lens {
+            let mut buf_a = vec![half_max; n + 4];
+            let mut buf_b = vec![mul_ok; n + 4];
+            for &oa in offsets {
+                for &ob in offsets {
+                    let a = &buf_a[oa..oa + n];
+                    let b = &buf_b[ob..ob + n];
+                    // SAFETY: `has_avx2_fma()` verified above.
+                    assert!(unsafe { slice_exp_lt_avx2_impl(a, 2046) });
+                    // SAFETY: `has_avx2_fma()` verified above.
+                    assert!(unsafe { slice_exp_lt_avx2_impl(a, 2048) });
+                    // SAFETY: `has_avx2_fma()` verified above.
+                    assert!(unsafe { slices_exp_lt2_avx2_impl(a, 2046, b, 2046) });
+                    // SAFETY: `has_avx2_fma()` verified above.
+                    assert!(unsafe { slices_exp_lt2_avx2_impl(a, 2046, b, 1534) });
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            let probes = [
+                0,
+                1.min(n - 1),
+                3.min(n - 1),
+                4.min(n - 1),
+                n / 2,
+                n.saturating_sub(5),
+                n.saturating_sub(4),
+                n.saturating_sub(2),
+                n - 1,
+            ];
+            for &oa in offsets {
+                for &ob in offsets {
+                    for &pos in &probes {
+                        buf_a[oa + pos] = f64::MAX;
+                        // SAFETY: `has_avx2_fma()` verified above.
+                        let ok = unsafe { slice_exp_lt_avx2_impl(&buf_a[oa..oa + n], 2046) };
+                        assert!(!ok, "slice_exp_lt missed pos={pos} n={n} oa={oa}");
+                        // SAFETY: `has_avx2_fma()` verified above.
+                        let ok = unsafe {
+                            slices_exp_lt2_avx2_impl(
+                                &buf_a[oa..oa + n],
+                                2046,
+                                &buf_b[ob..ob + n],
+                                2046,
+                            )
+                        };
+                        assert!(
+                            !ok,
+                            "slices_exp_lt2(eq,a) missed pos={pos} n={n} oa={oa} ob={ob}"
+                        );
+                        // SAFETY: `has_avx2_fma()` verified above.
+                        let ok = unsafe {
+                            slices_exp_lt2_avx2_impl(
+                                &buf_a[oa..oa + n],
+                                2046,
+                                &buf_b[ob..ob + n],
+                                1534,
+                            )
+                        };
+                        assert!(
+                            !ok,
+                            "slices_exp_lt2(ne,a) missed pos={pos} n={n} oa={oa} ob={ob}"
+                        );
+                        buf_a[oa + pos] = half_max;
+
+                        buf_b[ob + pos] = f64::MAX;
+                        // SAFETY: `has_avx2_fma()` verified above.
+                        let ok = unsafe {
+                            slices_exp_lt2_avx2_impl(
+                                &buf_a[oa..oa + n],
+                                2046,
+                                &buf_b[ob..ob + n],
+                                2046,
+                            )
+                        };
+                        assert!(
+                            !ok,
+                            "slices_exp_lt2(eq,b) missed pos={pos} n={n} oa={oa} ob={ob}"
+                        );
+                        buf_b[ob + pos] = mul_bad;
+                        // SAFETY: `has_avx2_fma()` verified above.
+                        let ok = unsafe {
+                            slices_exp_lt2_avx2_impl(
+                                &buf_a[oa..oa + n],
+                                2046,
+                                &buf_b[ob..ob + n],
+                                1534,
+                            )
+                        };
+                        assert!(
+                            !ok,
+                            "slices_exp_lt2(ne,b) missed pos={pos} n={n} oa={oa} ob={ob}"
+                        );
+                        buf_b[ob + pos] = mul_ok;
+                    }
+                }
+            }
+        }
     }
 }

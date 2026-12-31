@@ -1,10 +1,12 @@
 # Specification: `linearspan-core` (Layer 0)
 
 - **Layer:** L0 (`zero_workspace_deps`, `no_build_rs`, zero mandatory external deps)
-- **Safety:** `#![deny(unsafe_code)]`; scoped `#[allow(unsafe_code, reason = "...")]` permitted **only** in allowlisted `src/arena/aligned_vec.rs` (Miri strict-provenance gated).
-- **Optional features (all default OFF):**
-  - `rayon` — enables `Par::Auto` / `Par::Threads` Rayon dispatch with outer-Rayon nesting detection.
-  - `serde` — enables validated `Serialize`/`Deserialize` on `Mat<f64>`.
+- **Safety:** `#![deny(unsafe_code)]`; scoped `#[allow(unsafe_code, reason = "...")]` permitted **only** in allowlisted files registered in [`tools/policy/policy.toml`](../../../tools/policy/policy.toml): [`src/arena/aligned_vec.rs`](../../../crates/linearspan-core/src/arena/aligned_vec.rs), [`src/validate/simd_x86.rs`](../../../crates/linearspan-core/src/validate/simd_x86.rs), and [`src/validate/simd_neon.rs`](../../../crates/linearspan-core/src/validate/simd_neon.rs) (all Miri strict-provenance gated).
+- **Features:**
+  - `default = ["simd"]` (`simd = []`, zero external dependencies) — enables runtime-dispatched 4-ISA finite validation (`x86_64` AVX-512 / AVX2, `aarch64` NEON). Disabling `simd` (`--no-default-features`) compiles the 100% pure-safe scalar validation fallback.
+  - Optional external-dependency features (default OFF):
+    - `rayon` — enables `Par::Auto` / `Par::Threads` Rayon dispatch with outer-Rayon nesting detection.
+    - `serde` — enables validated `Serialize`/`Deserialize` on `Mat<f64>`.
 
 ---
 
@@ -21,7 +23,7 @@
 | `mat::{MatRef, MatMut, Mat, RowIter, ColIter}` | Non-layout-generic strided views (`nrows`, `ncols`, `row_stride`, `col_stride`; `MatRef: Send + Sync`, `MatMut: Send`). Zero-copy `from_col_major_slice`, `from_row_major_slice`, `from_strided_slice`, `transpose()`, `submatrix()`, `subrows()`, `subcols()`, `row()`, `col()`, `const fn` `try_as_col_major_slice()`, `try_as_row_major_slice()`, `try_strided_col_major()`, `try_strided_row_major()`, plus `const fn` `rows_iter()` / `cols_iter()` yielding `RowIter` / `ColIter` (`Iterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `FusedIterator`, `Clone`, `Debug`) across arbitrary unpadded strided views. Dual-layout owned `Mat<T>`: defaults to 64B-aligned `ColMajor` (`zeros`, `from_fn`, `identity`), plus zero-copy `RowMajor` (`zeros_row_major`, `from_row_major_vec`, `into_vec`). | `so-linalg` + 18 `so-*` crates, `so-py/src/numpy_bridge.rs`, `alfars-risk`, `alfars-expr` (optional `ndarray::Array2` replacement), `arborsum-core/src/dataset/views.rs`. |
 | `Mat::try_from_fn_with_par` | Build a 64-byte aligned column-major matrix by writing independent entries once in unspecified order. Validate dimensions and allocation before invoking the initializer. Accept a policy or a batch token. | `Lu::factor_with_par` folds row ordering into the owned input copy. |
 | `vec::{ColRef, ColMut, Col}` | Lightweight 1D vector views/owned column with zero-copy conversions from `&[T]` to `ColRef` and from `&mut [T]` to `ColMut` for regression and Newton solve buffers. | `so-formula`, `so-survival`, `so-linalg` (`col_ref_from_slice`, `col_to_vec`). |
-| `validate` | `validate_finite_slice`, `validate_finite_slice_named`, `validate_finite_slice_f32`, `validate_finite_slice_f32_named` (earliest non-finite index), `validate_finite_mat` (deterministic earliest linear offset), `validate_non_empty_mat`, `validate_square_mat`, `check_slice_shape` (overflow-safe `checked_mul`). | All `so-linalg` solvers, `alfars-risk`, `alfars-book`, `arborsum-core/src/tree/predict.rs`. |
+| `validate` | `validate_finite_slice`, `validate_finite_slice_named`, `validate_finite_slice_f32`, `validate_finite_slice_f32_named` (4-ISA runtime-dispatched `sNaN`-exception-free integer-bit ascending block-wise validation reporting the exact earliest non-finite index), `validate_finite_mat`, `validate_finite_mat_named` (layout-invariant deterministic earliest column-major linear offset), `validate_non_empty_mat`, `validate_square_mat`, `check_slice_shape` (overflow-safe `checked_mul`). | All `so-linalg` solvers, `alfars-risk`, `alfars-book`, `arborsum-core`. |
 | `norm::{pow2_exponent, scale_by_pow2_exp}` | Integer exponent of the magnitude, including subnormals, with exponent 0 for zero or non-finite inputs. Apply a signed binary shift in one rounding. Check representability at solver boundaries. | Dense QR, SVD, SymEig, LU and sparse SPD solvers share exponent arithmetic for StatOxide regression and risk models. |
 | `norm::{l2_norm, L2NormAccumulator, inf_norm, l1_norm, l2_diff_norm, linf_diff_norm, weighted_l2_norm, mat_max_abs, max_asymmetry, exact_pow2_scale, frobenius_norm}` | Extract the power of two for normal and subnormal values. Compute vector and strided matrix norms with compensated sums at ordinary scales and [single rounding at extreme scales](../architecture/numerics.md#rounding-norms-at-extreme-scales). Streaming `Copy` `L2NormAccumulator` (`dlassq`-style scaled double-double sum-of-squares with associative `merge`), total `inf_norm` / `l1_norm` (`NaN > ±Inf` priority), and fail-closed `l2_diff_norm`, `linf_diff_norm`, `weighted_l2_norm`, `mat_max_abs`, and `max_asymmetry` (all zero-allocation, overflow/underflow-safe). | `linearspan` root compatibility, 15 files across `statoxide` & `alfars-risk/src/spectral.rs` (`exact_pow2_scale`), `so-linalg/src/view.rs`. |
 | `minor::gram_midpoint_negative` (internal) | Return the exact parity of the number of singular values below a half-integer multiple of the smallest positive binary64 value, through the first normal binade. Accept finite, nonempty tall or square matrices. | [Thin SVD](../architecture/numerics.md#deciding-a-subnormal-rounding-from-the-input) uses column prefixes to distinguish a true null direction from lost range. |
@@ -76,14 +78,77 @@ These operations serve `arborsum-core` without requiring a solver crate, Rayon o
   `core::csr::CsrBuffers` owns validated buffers so `CsrMat::as_view` can
   borrow them in O(1) without an unchecked constructor.
 
+### 4-ISA SIMD finite validation
+
+[`validate.rs`](../../../crates/linearspan-core/src/validate.rs) orchestrates
+fail-closed finiteness validation over `f64` and `f32` slices and strided
+matrices, delegating long scans (when `feature = "simd"` is enabled) to two
+quarantined allowlisted modules:
+[`validate/simd_x86.rs`](../../../crates/linearspan-core/src/validate/simd_x86.rs)
+and
+[`validate/simd_neon.rs`](../../../crates/linearspan-core/src/validate/simd_neon.rs).
+
+- **4-ISA runtime parity:** Supports `x86_64` AVX-512
+  (`avx512f + avx512dq + avx512vl + avx2`), `x86_64` AVX2 (`avx2`), `aarch64`
+  NEON (`neon`), and a 100% pure-safe blocked scalar integer-bit fallback
+  (`--no-default-features` and other targets). On `x86_64`, capability
+  detection is cached in a 1-byte `AtomicU8` (`X86_VALIDATE_CAPS`) so hot
+  calls pay one relaxed byte load.
+- **`sNaN`-exception-free integer bit checks:** Every backend loads raw
+  integer bits via strict-provenance fixed-array chunk references and executes
+  exclusively integer bitwise masks and unsigned 32-bit extrema—zero
+  floating-point instructions inspect input lanes, avoiding `FE_INVALID`
+  exceptions on signaling `NaN` payloads:
+  - `f32`: masks bit 31 (`0x7FFF_FFFF`) and checks unsigned 32-bit block
+    maximum `< 0x7F80_0000`.
+  - `f64`: masks with high-dword `MASK_HI = 0x7FFF_FFFF_0000_0000` (zeroing
+    low dwords and sign bits) and checks unsigned 32-bit block maximum
+    `< 0x7FF0_0000`, which rejects every `±Inf`, `qNaN`, and low-bit-only
+    `sNaN` (`0x7FF0_0000_0000_0001`, `0xFFF0_0000_0000_0001`) identically to
+    a 64-bit unsigned magnitude comparison while sharing a single 32-bit
+    reduction across AVX-512, AVX2, and NEON.
+- **Portable crossovers & ascending block-wise early termination:** Slices
+  shorter than 512 bytes (`< 64` `f64` or `< 128` `f32`) run an inline
+  branchless integer-bit scan without call, capability-probe, or `vzeroupper`
+  overhead. Longer slices scan ascending `4 KiB` blocks (`512` `f64` /
+  `1,024` `f32` in production; `64` / `128` under Miri), selecting `4×`
+  unrolled AVX-512 at `>= 1 KiB` (`128` `f64` / `256` `f32`) on standard
+  hosts—or `>= 16 KiB` (`2,048` `f64` / `4,096` `f32`) on Intel `family 6,
+  model 0x55` hosts to keep medium slices on 256-bit YMM. On the first dirty
+  block, a `#[cold]` scalar locator returns the exact earliest offending index
+  (`Error::NonFiniteInput { name, index }`) in `O(index + block)` work without
+  reading subsequent blocks.
+- **`validate_finite_mat` / `validate_finite_mat_named` integration:**
+  Contiguous column-major matrices delegate directly to SIMD slice validation.
+  Strided column-major views scan each active column slice while skipping
+  inactive inter-column padding. Contiguous and strided row-major views
+  fast-path through the SIMD scanner and, on the first dirty block, fall back
+  to canonical column-major order so the reported linear offset
+  `col * nrows + row` stays strictly deterministic across all physical layouts.
+
 ---
 
 ## 2. Verification Requirements
 
-1. **Miri strict provenance:** `MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib` passes 100%, covering `AlignedVec` (including zero-sized, realloc, alignment 64/128, drop), `Workspace` (nested scopes, alignment padding, reuse), and strided `MatRef`/`MatMut` split-borrows.
-2. **Zero-alloc hot loop:** `CountingAllocator` integration test confirms strictly `0` allocations after `Workspace` warm-up.
-3. **Numerical edge cases:** `l2_norm`, `exact_pow2_scale`, `two_sum`, `dd_add_with_err`, `neumaier_sum`, and `ExactAccumulator` verified on `[]`, `±0.0`, `f64::from_bits(1)` (min subnormal), `f64::MAX` boundary pairs, `[2^60, 1.0, -2^60]` catastrophic cancellation, `±Inf`, and `NaN`.
-4. **MSRV 1.89:** Compiles cleanly with `cargo +1.89 check -p linearspan-core --all-targets`.
-5. **Storage:** Test pop/drop ownership and reuse under Miri, strided and split
+1. **Miri strict provenance (x64, AVX2, AVX-512):** `just miri`,
+   `just miri-avx2` (`-C target-feature=+avx2,+fma`), and `just miri-avx512`
+   (`-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma`) all pass 100% on
+   `linearspan-core --lib` with `-Zmiri-strict-provenance`, covering
+   `AlignedVec` (including zero-sized, realloc, alignment 64/128, drop),
+   `Workspace` (nested scopes, alignment padding, reuse), strided
+   `MatRef`/`MatMut` split-borrows, and all `validate` SIMD kernels across
+   block boundaries and unaligned slice starts.
+2. **Pure-safe scalar fallback:** `cargo test -p linearspan-core --no-default-features`
+   and `just test-no-simd` verify 100% bit-exact parity of the scalar
+   validation fallback across IEEE-754 edge patterns (`±0.0`, subnormals,
+   `±Inf`, `qNaN`, low-bit `sNaN`) and multi-hit earliest-index cases.
+3. **Zero-alloc hot loop:** `CountingAllocator` integration test
+   (`zero_alloc_arena`) confirms strictly `0` allocations after `Workspace`
+   warm-up and across repeated clean `validate_finite_slice`,
+   `validate_finite_slice_f32`, and `validate_finite_mat` calls at short,
+   medium, and multi-block lengths.
+4. **Numerical edge cases:** `l2_norm`, `exact_pow2_scale`, `two_sum`, `dd_add_with_err`, `neumaier_sum`, and `ExactAccumulator` verified on `[]`, `±0.0`, `f64::from_bits(1)` (min subnormal), `f64::MAX` boundary pairs, `[2^60, 1.0, -2^60]` catastrophic cancellation, `±Inf`, and `NaN`.
+5. **MSRV 1.89:** Compiles cleanly with `cargo +1.89 check -p linearspan-core --all-targets`.
+6. **Storage:** Test pop/drop ownership and reuse under Miri, strided and split
    view span bounds, malformed CSR structures, and zero-copy row slices with
    nonzero bases and non-finite `f32` and `f64` payloads.

@@ -54,94 +54,128 @@ fn check_tile_shape(
     Ok(())
 }
 
+#[inline]
+fn scalar_strip_cap<U: Float>(dst_rs: usize) -> usize {
+    let rs_bytes = dst_rs.saturating_mul(core::mem::size_of::<U>());
+    if rs_bytes >= 4096 && (rs_bytes & 4095) == 0 {
+        4
+    } else if rs_bytes >= 2048 && (rs_bytes & 2047) == 0 {
+        8
+    } else {
+        16
+    }
+}
+
 /// Pure-safe 4-column micro-strip transpose over `H` (`4`, `8`, or `16`) destination rows.
 /// Consuming all `H` contiguous rows per 4-column source strip avoids L1d cache-set thrashing
 /// at power-of-two `ld` (`4096`, `65536`) while preserving exact `0`-ULP bit patterns.
 #[inline]
-fn transpose_strip_scalar<const H: usize, T: Float, U: Float>(
-    convert: impl Fn(T) -> U + Copy,
+fn transpose_strip_scalar_hoisted<const H: usize, T: Float, U: Float>(
     src_base: &[T],
     ld: usize,
     ncols: usize,
-    rows: [&mut [U]; H],
+    dst_base: &mut [U],
+    dst_rs: usize,
+    convert: impl Fn(T) -> U + Copy,
 ) {
-    let mut d = rows.map(|row| row.as_chunks_mut::<4>());
     let nblk = ncols / 4;
     let body = nblk * 4;
-    {
-        let (d_groups, _) = d.as_chunks_mut::<4>();
-        for blk in 0..nblk {
-            let base = blk * 4 * ld;
-            let (s0, _) = src_base[base..base + H].as_chunks::<4>();
-            let (s1, _) = src_base[base + ld..base + ld + H].as_chunks::<4>();
-            let (s2, _) = src_base[base + 2 * ld..base + 2 * ld + H].as_chunks::<4>();
-            let (s3, _) = src_base[base + 3 * ld..base + 3 * ld + H].as_chunks::<4>();
-            for (b, [g0, g1, g2, g3]) in d_groups.iter_mut().enumerate() {
-                let (x0, x1, x2, x3) = (&s0[b], &s1[b], &s2[b], &s3[b]);
-                g0.0[blk] = [
-                    convert(x0[0]),
-                    convert(x1[0]),
-                    convert(x2[0]),
-                    convert(x3[0]),
-                ];
-                g1.0[blk] = [
-                    convert(x0[1]),
-                    convert(x1[1]),
-                    convert(x2[1]),
-                    convert(x3[1]),
-                ];
-                g2.0[blk] = [
-                    convert(x0[2]),
-                    convert(x1[2]),
-                    convert(x2[2]),
-                    convert(x3[2]),
-                ];
-                g3.0[blk] = [
-                    convert(x0[3]),
-                    convert(x1[3]),
-                    convert(x2[3]),
-                    convert(x3[3]),
-                ];
+    for blk in 0..nblk {
+        let c0 = blk * 4;
+        let base = c0 * ld;
+        let (s0, _) = src_base[base..base + H].as_chunks::<4>();
+        let (s1, _) = src_base[base + ld..base + ld + H].as_chunks::<4>();
+        let (s2, _) = src_base[base + 2 * ld..base + 2 * ld + H].as_chunks::<4>();
+        let (s3, _) = src_base[base + 3 * ld..base + 3 * ld + H].as_chunks::<4>();
+        for b in 0..(H / 4) {
+            let (x0, x1, x2, x3) = (&s0[b], &s1[b], &s2[b], &s3[b]);
+            for sub in 0..4 {
+                let row_off = (b * 4 + sub) * dst_rs + c0;
+                dst_base[row_off..row_off + 4].copy_from_slice(&[
+                    convert(x0[sub]),
+                    convert(x1[sub]),
+                    convert(x2[sub]),
+                    convert(x3[sub]),
+                ]);
             }
         }
     }
-    for (t, c) in (body..ncols).enumerate() {
+    for c in body..ncols {
         let col = &src_base[c * ld..c * ld + H];
-        for (slot, &val) in d.iter_mut().zip(col.iter()) {
-            slot.1[t] = convert(val);
+        for (j, &val) in col.iter().enumerate() {
+            dst_base[j * dst_rs + c] = convert(val);
         }
     }
 }
 
-/// Pure-safe scalar reference column-to-row tile transpose matching SIMD micro-strip order.
+/// Pure-safe scalar reference column-to-row tile transpose operating on hoisted strided slices.
 fn transpose_col_to_row_scalar<T: Float, U: Float>(
     src_data: &[T],
     ld: usize,
-    nrows: usize,
-    ncols: usize,
-    dst: &mut MatMut<'_, U>,
+    (nrows, ncols): (usize, usize),
+    dst_data: &mut [U],
+    dst_rs: usize,
     convert: impl Fn(T) -> U + Copy,
-) -> Result<()> {
-    if nrows >= 4 {
-        crate::simd::run_tile_strips!(
-            src_data,
-            ld,
-            nrows,
-            ncols,
-            dst,
-            U,
-            transpose_strip_scalar,
-            convert
-        );
+) {
+    let cap = scalar_strip_cap::<U>(dst_rs);
+    let col_step = ncols.min(128);
+    let r4 = nrows & !3;
+    let mut start = 0_usize;
+    while start < ncols {
+        let blk_cols = (ncols - start).min(col_step);
+        let src_panel = &src_data[start * ld..];
+        let mut r = 0_usize;
+        if cap >= 16 {
+            while r + 16 <= r4 {
+                transpose_strip_scalar_hoisted::<16, T, U>(
+                    &src_panel[r..],
+                    ld,
+                    blk_cols,
+                    &mut dst_data[r * dst_rs + start..],
+                    dst_rs,
+                    convert,
+                );
+                r += 16;
+            }
+        }
+        if cap >= 8 {
+            while r + 8 <= r4 {
+                transpose_strip_scalar_hoisted::<8, T, U>(
+                    &src_panel[r..],
+                    ld,
+                    blk_cols,
+                    &mut dst_data[r * dst_rs + start..],
+                    dst_rs,
+                    convert,
+                );
+                r += 8;
+            }
+        }
+        while r + 4 <= r4 {
+            transpose_strip_scalar_hoisted::<4, T, U>(
+                &src_panel[r..],
+                ld,
+                blk_cols,
+                &mut dst_data[r * dst_rs + start..],
+                dst_rs,
+                convert,
+            );
+            r += 4;
+        }
+        start += blk_cols;
     }
-    let rem = nrows & 3;
+    let rem = nrows - r4;
     if rem > 0 {
-        crate::simd::copy_rem_rows(src_data, ld, (nrows - rem, rem), ncols, dst, convert)?;
+        for c in 0..ncols {
+            let col = &src_data[r4 + c * ld..r4 + c * ld + rem];
+            for (j, &val) in col.iter().enumerate() {
+                dst_data[(r4 + j) * dst_rs + c] = convert(val);
+            }
+        }
     }
-    Ok(())
 }
 
-/// Shared blocked 4-column tile layout-transpose engine copying `dst[(r, c)] = convert(src[(r, c)])`.
+/// Shared blocked tile layout-transpose engine copying `dst[(r, c)] = convert(src[(r, c)])`.
 /// Caller must have already verified `src.shape() == dst.shape()`.
 #[inline]
 fn transpose_tile_col_to_row_unchecked<T: Float, U: Float>(
@@ -155,15 +189,20 @@ fn transpose_tile_col_to_row_unchecked<T: Float, U: Float>(
         return Ok(());
     }
 
-    if let Some((src_data, ld)) = src.try_strided_col_major()
-        && dst.is_row_major()
-    {
-        if let Some(res) = crate::simd::try_transpose_col_to_row_simd(
-            src_data, ld, nrows, ncols, &mut dst, convert,
-        ) {
-            return res;
+    if let Some((src_data, ld)) = src.try_strided_col_major() {
+        if crate::simd::try_transpose_col_to_row_simd(
+            src_data,
+            ld,
+            (nrows, ncols),
+            &mut dst,
+            convert,
+        )? {
+            return Ok(());
         }
-        return transpose_col_to_row_scalar(src_data, ld, nrows, ncols, &mut dst, convert);
+        if let Some((dst_data, dst_rs)) = dst.try_strided_row_major_mut() {
+            transpose_col_to_row_scalar(src_data, ld, (nrows, ncols), dst_data, dst_rs, convert);
+            return Ok(());
+        }
     }
 
     // Cache-blocked general strided fallback (handles non-unit-stride or already-row-major views).
@@ -239,7 +278,7 @@ pub fn transpose_tile_col_to_row<T: Float>(src: MatRef<'_, T>, dst: MatMut<'_, T
 /// tile `dst` (`dst[(r, c)] = src[(r, c)].to_f64()`) in a single fused L1d-friendly 4-column
 /// blocked pass.
 ///
-/// On AVX2 and NEON hosts, `f32 -> f64` widening loads `4 x 4` tiles directly into SIMD
+/// On AVX-512, AVX2, and NEON hosts, `f32 -> f64` widening loads tiles directly into SIMD
 /// registers, widens in-register, transposes, and stores contiguous `f64` rows with zero
 /// intermediate buffer. Designed for zero-allocation stack/workspace row-tile staging (using
 /// [`MatRef::from_strided_slice`] on `src` and [`l1d_tile_row_stride`] on `dst`).
@@ -279,7 +318,7 @@ pub fn transpose_tile_row_to_col<T: Float>(src: MatRef<'_, T>, dst: MatMut<'_, T
 /// Convert a `(nrows, ncols)` row-major tile `src` of `f32` or `f64` into a column-major `f64`
 /// tile `dst` (`dst[(r, c)] = src[(r, c)].to_f64()`) in a single fused L1d-friendly blocked pass.
 ///
-/// On AVX2 and NEON hosts, `f32 -> f64` widening fuses load, in-register conversion,
+/// On AVX-512, AVX2, and NEON hosts, `f32 -> f64` widening fuses load, in-register conversion,
 /// transpose, and contiguous `f64` column stores with zero intermediate buffer. Performs zero
 /// heap allocations without modifying padding outside the active span.
 ///
@@ -810,6 +849,7 @@ mod tests {
             8 => f32::from_bits(0x7fc0_0123),
             9 => f32::from_bits(0xffc0_0456),
             10 => f32::from_bits(0x7f80_0123),
+            11 => f32::from_bits(0xff80_0456),
             _ => ((idx as f32) * 0.375) - 7.5,
         }
     }
@@ -847,7 +887,13 @@ mod tests {
                     shapes.push((m, n));
                 }
             }
-            shapes.extend_from_slice(&[(8, 32), (32, 8), (16, 32), (33, 17), (64, 64)]);
+            for &p in &[
+                1_usize, 3, 5, 7, 8, 9, 12, 15, 16, 17, 20, 30, 32, 33, 48, 63, 64, 65,
+            ] {
+                shapes.push((64, p));
+                shapes.push((p, 64));
+            }
+            shapes.extend_from_slice(&[(8, 32), (32, 8), (16, 32), (33, 17), (48, 30), (65, 65)]);
         }
 
         let guard32 = f32::from_bits(0x7fc0_5a5a);
@@ -903,7 +949,8 @@ mod tests {
                 )
                 .unwrap();
                 let (sdata, sld) = src64.try_strided_col_major().unwrap();
-                transpose_col_to_row_scalar(sdata, sld, m, n, &mut dst, |v| v).unwrap();
+                let (ddata, drs) = dst.try_strided_row_major_mut().unwrap();
+                transpose_col_to_row_scalar(sdata, sld, (m, n), ddata, drs, |v| v);
             }
             for (g, w) in got64.iter().zip(&ref64) {
                 assert_eq!(g.to_bits(), w.to_bits());
@@ -967,7 +1014,8 @@ mod tests {
                 )
                 .unwrap();
                 let (sdata, sld) = src32.try_strided_col_major().unwrap();
-                transpose_col_to_row_scalar(sdata, sld, m, n, &mut dst, |v| v).unwrap();
+                let (ddata, drs) = dst.try_strided_row_major_mut().unwrap();
+                transpose_col_to_row_scalar(sdata, sld, (m, n), ddata, drs, |v| v);
             }
             for (g, w) in got32.iter().zip(&ref32) {
                 assert_eq!(g.to_bits(), w.to_bits());
@@ -996,7 +1044,8 @@ mod tests {
                 )
                 .unwrap();
                 let (sdata, sld) = src32.try_strided_col_major().unwrap();
-                transpose_col_to_row_scalar(sdata, sld, m, n, &mut dst, f64::from).unwrap();
+                let (ddata, drs) = dst.try_strided_row_major_mut().unwrap();
+                transpose_col_to_row_scalar(sdata, sld, (m, n), ddata, drs, f64::from);
             }
             for (g, w) in got_w.iter().zip(&ref_w) {
                 assert!(g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()));
@@ -1037,11 +1086,23 @@ mod tests {
             &[4096, 65_536, 65_537]
         };
         let shapes: &[(usize, usize)] = if cfg!(miri) {
-            &[(8, 8), (16, 8), (5, 7)]
+            &[(8, 8), (16, 8), (5, 7), (17, 15)]
         } else {
-            &[(8, 8), (16, 8), (8, 32), (17, 13)]
+            &[
+                (8, 8),
+                (16, 8),
+                (8, 32),
+                (17, 13),
+                (64, 7),
+                (64, 16),
+                (64, 32),
+                (64, 33),
+                (64, 64),
+            ]
         };
 
+        let canary32 = f32::from_bits(0xDEAD_BEEF);
+        let canary64 = f64::from_bits(0xFFF8_0000_DEAD_BEEF);
         for &ld in strides {
             for &(m, n) in shapes {
                 let len = (n - 1) * ld + m;
@@ -1054,13 +1115,19 @@ mod tests {
                     }
                 }
                 let rs = l1d_tile_row_stride(n);
-                let mut dst_f64 = vec![-99.0_f64; m * rs];
-                let mut dst_w = vec![-99.0_f64; m * rs];
+                let mut dst_f64 = vec![canary64; m * rs];
+                let mut dst_f32 = vec![canary32; m * rs];
+                let mut dst_w = vec![canary64; m * rs];
                 let view64 = MatRef::from_strided_slice(&src_f64, m, n, 1, ld).unwrap();
                 let view32 = MatRef::from_strided_slice(&src_f32, m, n, 1, ld).unwrap();
                 transpose_tile_col_to_row(
                     view64,
                     MatMut::from_strided_slice_mut(&mut dst_f64, m, n, rs, 1).unwrap(),
+                )
+                .unwrap();
+                transpose_tile_col_to_row(
+                    view32,
+                    MatMut::from_strided_slice_mut(&mut dst_f32, m, n, rs, 1).unwrap(),
                 )
                 .unwrap();
                 transpose_tile_col_to_row_widening(
@@ -1072,23 +1139,43 @@ mod tests {
                 for r in 0..m {
                     for c in 0..n {
                         assert_eq!(dst_f64[r * rs + c].to_bits(), src_f64[r + c * ld].to_bits());
+                        assert_eq!(dst_f32[r * rs + c].to_bits(), src_f32[r + c * ld].to_bits());
                         let gw = dst_w[r * rs + c];
                         let ww = f64::from(src_f32[r + c * ld]);
                         assert!(gw.to_bits() == ww.to_bits() || (gw.is_nan() && ww.is_nan()));
                     }
+                    for c in n..rs {
+                        assert_eq!(dst_f64[r * rs + c].to_bits(), canary64.to_bits());
+                        assert_eq!(dst_f32[r * rs + c].to_bits(), canary32.to_bits());
+                        assert_eq!(dst_w[r * rs + c].to_bits(), canary64.to_bits());
+                    }
                 }
 
                 // Destination power-of-two col_stride (row_to_col into strided col-major table).
-                let mut dst_col = vec![-77.0_f64; len];
+                let mut dst_col64 = vec![canary64; len];
                 let rm64 = MatRef::from_strided_slice(&dst_f64, m, n, rs, 1).unwrap();
                 transpose_tile_row_to_col(
                     rm64,
-                    MatMut::from_strided_slice_mut(&mut dst_col, m, n, 1, ld).unwrap(),
+                    MatMut::from_strided_slice_mut(&mut dst_col64, m, n, 1, ld).unwrap(),
+                )
+                .unwrap();
+                let mut dst_col32 = vec![canary32; len];
+                let rm32 = MatRef::from_strided_slice(&dst_f32, m, n, rs, 1).unwrap();
+                transpose_tile_row_to_col(
+                    rm32,
+                    MatMut::from_strided_slice_mut(&mut dst_col32, m, n, 1, ld).unwrap(),
                 )
                 .unwrap();
                 for c in 0..n {
                     for r in 0..m {
-                        assert_eq!(dst_col[r + c * ld].to_bits(), src_f64[r + c * ld].to_bits());
+                        assert_eq!(
+                            dst_col64[r + c * ld].to_bits(),
+                            src_f64[r + c * ld].to_bits()
+                        );
+                        assert_eq!(
+                            dst_col32[r + c * ld].to_bits(),
+                            src_f32[r + c * ld].to_bits()
+                        );
                     }
                 }
             }

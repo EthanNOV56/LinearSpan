@@ -82,12 +82,14 @@ miri:
 
 # Run Miri with strict provenance and AVX2+FMA enabled across L0/L1 SIMD kernels
 miri-avx2:
+    RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib
     RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
     RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-fft --lib
     RUSTFLAGS="-C target-feature=+avx2,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-vml --lib
 
 # Run Miri with strict provenance and AVX-512+FMA enabled across L0/L1 SIMD kernels
 miri-avx512:
+    RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-core --lib
     RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-blas --lib
     RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-fft --lib
     RUSTFLAGS="-C target-feature=+avx512f,+avx512dq,+avx512vl,+fma" MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p linearspan-vml --lib

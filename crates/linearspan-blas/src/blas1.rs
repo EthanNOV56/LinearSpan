@@ -39,7 +39,9 @@ use linearspan_core::{Error, Result};
 ///    code inlined into `with_fma`'s `#[target_feature]` frame. Hoist `with_fma` outside hot
 ///    loops, pass concrete closures (never `fn` pointers or `dyn FnOnce`), and annotate helper
 ///    functions called inside `f` with `#[inline(always)]` (LLVM blocks plain `#[inline]` across
-///    target-feature mismatches).
+///    target-feature mismatches). Note that [`axpy`] and [`xpby`] short-slice FMA microkernels
+///    carry `#[inline]` and fuse automatically into an enclosing `with_fma` frame when called
+///    from an `#[inline(always)]` closure.
 /// 3. **Zero-Allocation & Safety/Unwind Transparency:** Performs strictly `0` heap allocations,
 ///    uses an atomic-cached runtime CPUID probe (~1 predicted branch), imposes zero pointer or
 ///    alignment preconditions on safe closures, and propagates panics transparently.
@@ -171,16 +173,83 @@ pub fn with_simd<R>(f: impl FnOnce() -> R) -> R {
     crate::simd::with_simd(f)
 }
 
+#[inline(always)]
+fn axpy_unit_short<const SUB: bool>(x: &[f64], y: &mut [f64]) {
+    let n = x.len().min(y.len());
+    let ((cx, rx), (cy, ry)) = (x[..n].as_chunks::<4>(), y[..n].as_chunks_mut::<4>());
+    for (vx, vy) in cx.iter().zip(cy) {
+        for (yv, &xv) in vy.iter_mut().zip(vx) {
+            if SUB {
+                *yv -= xv;
+            } else {
+                *yv += xv;
+            }
+        }
+    }
+    if let (Some(x2), Some(y2)) = (rx.first_chunk::<2>(), ry.first_chunk_mut::<2>()) {
+        for (yv, &xv) in y2.iter_mut().zip(x2) {
+            if SUB {
+                *yv -= xv;
+            } else {
+                *yv += xv;
+            }
+        }
+    }
+    if (rx.len() & 1) != 0 {
+        let last = rx.len() - 1;
+        if SUB {
+            ry[last] -= rx[last];
+        } else {
+            ry[last] += rx[last];
+        }
+    }
+}
+
+#[inline(always)]
+fn axpy_fma_short(alpha: f64, x: &[f64], y: &mut [f64]) {
+    let n = x.len().min(y.len());
+    let ((cx, rx), (cy, ry)) = (x[..n].as_chunks::<4>(), y[..n].as_chunks_mut::<4>());
+    for (vx, vy) in cx.iter().zip(cy) {
+        for (yv, &xv) in vy.iter_mut().zip(vx) {
+            *yv = alpha.mul_add(xv, *yv);
+        }
+    }
+    for (&xv, yv) in rx.iter().zip(ry) {
+        *yv = alpha.mul_add(xv, *yv);
+    }
+}
+
 /// Internal equal-length `y <- alpha * x + y` using 4-way `f64::mul_add`.
 ///
 /// Caller must ensure `x.len() == y.len()`.
 #[inline]
 pub(crate) fn axpy_slice(alpha: f64, x: &[f64], y: &mut [f64]) {
-    if alpha == 0.0 || x.is_empty() {
+    let alpha_bits = alpha.to_bits();
+    let alpha_abs = alpha_bits & ABS_BITS;
+    if alpha_abs == 0 || x.is_empty() {
         return;
     }
-    if x.len() < SHORT_BLAS1_MAX && crate::simd::try_axpy_short_simd(alpha, x, y) {
-        return;
+    if x.len() < SHORT_AXPY_MAX {
+        if alpha_abs == ONE_BITS {
+            if (alpha_bits & SIGN_BIT) == 0 {
+                axpy_unit_short::<false>(x, y);
+            } else {
+                axpy_unit_short::<true>(x, y);
+            }
+            return;
+        }
+        let handled = if cfg!(any(
+            target_feature = "fma",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )) {
+            axpy_fma_short(alpha, x, y);
+            true
+        } else {
+            crate::simd::try_axpy_short_simd(alpha, x, y)
+        };
+        if handled {
+            return;
+        }
     }
     crate::simd::axpy_dispatch(alpha, x, y);
 }
@@ -188,7 +257,11 @@ pub(crate) fn axpy_slice(alpha: f64, x: &[f64], y: &mut [f64]) {
 /// Update `y` in place via $y \leftarrow \alpha x + y$ using 4-way `f64::mul_add`.
 ///
 /// When `alpha == 0.0`, returns immediately without reading `x` or modifying `y`
-/// (standard BLAS `daxpy` semantics).
+/// (standard BLAS `daxpy` semantics). For short slices (`len <= 15`), `alpha == 1.0` and
+/// `alpha == -1.0` execute zero-dispatch inline `0`-ULP vector updates without `#[target_feature]`
+/// calls or `vzeroupper`. Tight loops over general `alpha != ±1.0` on portable `x86_64` builds
+/// can wrap the outer loop in [`with_fma`] (`with_fma(#[inline(always)] || { ... })`) so the
+/// short FMA microkernel inlines directly into the hoisted FMA frame.
 ///
 /// # Errors
 ///
@@ -219,10 +292,12 @@ pub fn scal(alpha: f64, x: &mut [f64]) {
 const ADD_SAFE_EXP_LIMIT: u64 = 2046_u64 << 52;
 const MUL_SAFE_EXP_LIMIT: u64 = (1023 + 511) << 52;
 const AXPY_F32_ALPHA_SAFE_LIMIT: u64 = 1917_u64 << 52;
-const SHORT_BLAS1_MAX: usize = 16;
+const SHORT_AXPY_MAX: usize = 16;
+const SHORT_REG_MAX: usize = 4;
 const ABS_BITS: u64 = 0x7fff_ffff_ffff_ffff;
 const FINITE_ADD: u64 = 0x0010_0000_0000_0000;
 const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
+const ONE_BITS: u64 = 0x3ff0_0000_0000_0000;
 
 #[inline(always)]
 const fn finite_bad_bit(r: f64) -> u64 {
@@ -230,222 +305,104 @@ const fn finite_bad_bit(r: f64) -> u64 {
 }
 
 #[inline(always)]
-fn short_binary_into<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
+fn commit_short4(dst: &mut [f64], tmp: &[f64; 4]) {
+    let n = dst.len();
+    if let Some(d4) = dst.first_chunk_mut::<4>() {
+        *d4 = *tmp;
+        return;
+    }
+    if let Some(d2) = dst.first_chunk_mut::<2>() {
+        *d2 = [tmp[0], tmp[1]];
+    }
+    if (n & 1) != 0 {
+        dst[n - 1] = tmp[n - 1];
+    }
+}
+
+#[inline(always)]
+fn short4_zip2(dst: &mut [f64], a: &[f64], b: &[f64], op: impl Fn(f64, f64) -> f64) -> bool {
     let n = dst.len();
     if n == 0 {
         return true;
     }
-    if n <= 4 {
-        let mut tmp = [0.0_f64; 4];
-        let mut bad = 0_u64;
-        for ((d, &u), &v) in tmp[..n].iter_mut().zip(a).zip(b) {
-            let r = if SUB { u - v } else { u + v };
-            *d = r;
-            bad |= finite_bad_bit(r);
-        }
-        if (bad & SIGN_BIT) == 0 {
-            dst.copy_from_slice(&tmp[..n]);
-            return true;
-        }
-        return false;
-    }
-    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let mut tmp = [0.0_f64; 4];
     let mut bad = 0_u64;
-    let ((ca, ra), (cb, rb), (ct, rt)) = (
-        a.as_chunks::<4>(),
-        b.as_chunks::<4>(),
-        tmp[..n].as_chunks_mut::<4>(),
-    );
-    for ((d, u), v) in ct.iter_mut().zip(ca).zip(cb) {
-        for ((dk, &uk), &vk) in d.iter_mut().zip(u).zip(v) {
-            let r = if SUB { uk - vk } else { uk + vk };
-            *dk = r;
-            bad |= finite_bad_bit(r);
-        }
-    }
-    for ((d, &u), &v) in rt.iter_mut().zip(ra).zip(rb) {
-        let r = if SUB { u - v } else { u + v };
+    for ((d, &u), &v) in tmp[..n].iter_mut().zip(a).zip(b) {
+        let r = op(u, v);
         *d = r;
         bad |= finite_bad_bit(r);
     }
-    if (bad & SIGN_BIT) == 0 {
-        dst.copy_from_slice(&tmp[..n]);
-        true
-    } else {
-        false
+    let ok = (bad & SIGN_BIT) == 0;
+    if ok {
+        commit_short4(dst, &tmp);
     }
+    ok
 }
 
 #[inline(always)]
-fn short_binary_in_place<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) -> bool {
+fn short4_in_place(dst: &mut [f64], rhs: &[f64], op: impl Fn(f64, f64) -> f64) -> bool {
     let n = dst.len();
     if n == 0 {
         return true;
     }
-    if n <= 4 {
-        let mut tmp = [0.0_f64; 4];
-        let mut bad = 0_u64;
-        for ((d, &u), &v) in tmp[..n].iter_mut().zip(dst.iter()).zip(rhs) {
-            let r = if SUB { u - v } else { u + v };
-            *d = r;
-            bad |= finite_bad_bit(r);
-        }
-        if (bad & SIGN_BIT) == 0 {
-            dst.copy_from_slice(&tmp[..n]);
-            return true;
-        }
-        return false;
-    }
-    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let mut tmp = [0.0_f64; 4];
     let mut bad = 0_u64;
-    let ((cd, rd), (cr, rr), (ct, rt)) = (
-        dst.as_chunks::<4>(),
-        rhs.as_chunks::<4>(),
-        tmp[..n].as_chunks_mut::<4>(),
-    );
-    for ((t, u), v) in ct.iter_mut().zip(cd).zip(cr) {
-        for ((tk, &uk), &vk) in t.iter_mut().zip(u).zip(v) {
-            let r = if SUB { uk - vk } else { uk + vk };
-            *tk = r;
-            bad |= finite_bad_bit(r);
-        }
-    }
-    for ((t, &u), &v) in rt.iter_mut().zip(rd).zip(rr) {
-        let r = if SUB { u - v } else { u + v };
-        *t = r;
+    for ((d, &u), &v) in tmp[..n].iter_mut().zip(dst.iter()).zip(rhs) {
+        let r = op(u, v);
+        *d = r;
         bad |= finite_bad_bit(r);
     }
-    if (bad & SIGN_BIT) == 0 {
-        dst.copy_from_slice(&tmp[..n]);
-        true
-    } else {
-        false
+    let ok = (bad & SIGN_BIT) == 0;
+    if ok {
+        commit_short4(dst, &tmp);
     }
+    ok
 }
 
 #[inline(always)]
-fn short_scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> bool {
+fn short4_scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> bool {
     let n = dst.len();
-    if n <= 4 {
-        let mut tmp = [0.0_f64; 4];
-        let mut bad = 0_u64;
-        for (d, &u) in tmp[..n].iter_mut().zip(x) {
-            let r = alpha * u;
-            *d = r;
-            bad |= finite_bad_bit(r);
-        }
-        if (bad & SIGN_BIT) == 0 {
-            dst.copy_from_slice(&tmp[..n]);
-            return true;
-        }
-        return false;
-    }
-    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let mut tmp = [0.0_f64; 4];
     let mut bad = 0_u64;
-    let ((cx, rx), (ct, rt)) = (x.as_chunks::<4>(), tmp[..n].as_chunks_mut::<4>());
-    for (d, u) in ct.iter_mut().zip(cx) {
-        for (dk, &uk) in d.iter_mut().zip(u) {
-            let r = alpha * uk;
-            *dk = r;
-            bad |= finite_bad_bit(r);
-        }
-    }
-    for (d, &u) in rt.iter_mut().zip(rx) {
+    for (d, &u) in tmp[..n].iter_mut().zip(x) {
         let r = alpha * u;
         *d = r;
         bad |= finite_bad_bit(r);
     }
-    if (bad & SIGN_BIT) == 0 {
-        dst.copy_from_slice(&tmp[..n]);
-        true
-    } else {
-        false
+    let ok = (bad & SIGN_BIT) == 0;
+    if ok {
+        commit_short4(dst, &tmp);
     }
+    ok
 }
 
 #[inline(always)]
-fn short_hadamard_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
-    let n = dst.len();
+fn short4_xpby_beta_zero(x: &[f64], y: &mut [f64]) -> bool {
+    let n = x.len();
     if n == 0 {
         return true;
     }
-    if n <= 4 {
-        let mut tmp = [0.0_f64; 4];
-        let mut bad = 0_u64;
-        for ((d, &u), &v) in tmp[..n].iter_mut().zip(a).zip(b) {
-            let r = u * v;
-            *d = r;
-            bad |= finite_bad_bit(r);
-        }
-        if (bad & SIGN_BIT) == 0 {
-            dst.copy_from_slice(&tmp[..n]);
-            return true;
-        }
-        return false;
-    }
-    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
+    let mut tmp = [0.0_f64; 4];
     let mut bad = 0_u64;
-    let ((ca, ra), (cb, rb), (ct, rt)) = (
-        a.as_chunks::<4>(),
-        b.as_chunks::<4>(),
-        tmp[..n].as_chunks_mut::<4>(),
-    );
-    for ((d, u), v) in ct.iter_mut().zip(ca).zip(cb) {
-        for ((dk, &uk), &vk) in d.iter_mut().zip(u).zip(v) {
-            let r = uk * vk;
-            *dk = r;
-            bad |= finite_bad_bit(r);
-        }
-    }
-    for ((d, &u), &v) in rt.iter_mut().zip(ra).zip(rb) {
-        let r = u * v;
-        *d = r;
-        bad |= finite_bad_bit(r);
-    }
-    if (bad & SIGN_BIT) == 0 {
-        dst.copy_from_slice(&tmp[..n]);
-        true
-    } else {
-        false
-    }
-}
-
-#[inline(always)]
-fn short_xpby_beta_zero(x: &[f64], y: &mut [f64]) -> bool {
-    let mut bad = 0_u64;
-    for &xi in x {
+    for (d, &xi) in tmp[..n].iter_mut().zip(x) {
+        *d = xi;
         bad |= finite_bad_bit(xi);
     }
-    if (bad & SIGN_BIT) == 0 {
-        y.copy_from_slice(x);
-        true
-    } else {
-        false
+    let ok = (bad & SIGN_BIT) == 0;
+    if ok {
+        commit_short4(y, &tmp);
     }
+    ok
 }
 
 #[inline(always)]
-fn short_xpby_scalar(x: &[f64], beta: f64, y: &mut [f64]) -> bool {
-    let n = x.len();
-    let mut tmp = [0.0_f64; SHORT_BLAS1_MAX];
-    let bad = with_fma(
+fn short4_xpby_fma(x: &[f64], beta: f64, y: &mut [f64]) -> bool {
+    short4_in_place(
+        y,
+        x,
         #[inline(always)]
-        || {
-            let mut bad = 0_u64;
-            for ((d, &xi), &yi) in tmp[..n].iter_mut().zip(x).zip(y.iter()) {
-                let r = beta.mul_add(yi, xi);
-                *d = r;
-                bad |= finite_bad_bit(r);
-            }
-            bad
-        },
-    );
-    if (bad & SIGN_BIT) == 0 {
-        y.copy_from_slice(&tmp[..n]);
-        true
-    } else {
-        false
-    }
+        |yi, xi| beta.mul_add(yi, xi),
+    )
 }
 
 #[inline(always)]
@@ -536,94 +493,6 @@ fn preflight_binary(
         return Err(err_instability(detail));
     }
     Ok(())
-}
-
-#[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-#[inline(always)]
-fn binary_slices_scalar<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) {
-    let n = dst.len().min(a.len()).min(b.len());
-    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
-    let (ca, ra) = a[..n].as_chunks::<4>();
-    let (cb, rb) = b[..n].as_chunks::<4>();
-    for ((d, x), y) in cd.iter_mut().zip(ca).zip(cb) {
-        if SUB {
-            d[0] = x[0] - y[0];
-            d[1] = x[1] - y[1];
-            d[2] = x[2] - y[2];
-            d[3] = x[3] - y[3];
-        } else {
-            d[0] = x[0] + y[0];
-            d[1] = x[1] + y[1];
-            d[2] = x[2] + y[2];
-            d[3] = x[3] + y[3];
-        }
-    }
-    for ((d, &x), &y) in rd.iter_mut().zip(ra).zip(rb) {
-        *d = if SUB { x - y } else { x + y };
-    }
-}
-
-#[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-#[inline(always)]
-fn binary_in_place_scalar<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) {
-    let n = dst.len().min(rhs.len());
-    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
-    let (cr, rr) = rhs[..n].as_chunks::<4>();
-    for (d, r) in cd.iter_mut().zip(cr) {
-        if SUB {
-            d[0] -= r[0];
-            d[1] -= r[1];
-            d[2] -= r[2];
-            d[3] -= r[3];
-        } else {
-            d[0] += r[0];
-            d[1] += r[1];
-            d[2] += r[2];
-            d[3] += r[3];
-        }
-    }
-    for (d, &r) in rd.iter_mut().zip(rr) {
-        if SUB {
-            *d -= r;
-        } else {
-            *d += r;
-        }
-    }
-}
-
-#[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-#[inline(always)]
-fn scale_slices_scalar(dst: &mut [f64], alpha: f64, x: &[f64]) {
-    let n = dst.len().min(x.len());
-    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
-    let (cx, rx) = x[..n].as_chunks::<4>();
-    for (d, vx) in cd.iter_mut().zip(cx) {
-        d[0] = alpha * vx[0];
-        d[1] = alpha * vx[1];
-        d[2] = alpha * vx[2];
-        d[3] = alpha * vx[3];
-    }
-    for (d, &v) in rd.iter_mut().zip(rx) {
-        *d = alpha * v;
-    }
-}
-
-#[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-#[inline(always)]
-fn hadamard_slices_scalar(dst: &mut [f64], a: &[f64], b: &[f64]) {
-    let n = dst.len().min(a.len()).min(b.len());
-    let (cd, rd) = dst[..n].as_chunks_mut::<4>();
-    let (ca, ra) = a[..n].as_chunks::<4>();
-    let (cb, rb) = b[..n].as_chunks::<4>();
-    for ((d, ua), vb) in cd.iter_mut().zip(ca).zip(cb) {
-        d[0] = ua[0] * vb[0];
-        d[1] = ua[1] * vb[1];
-        d[2] = ua[2] * vb[2];
-        d[3] = ua[3] * vb[3];
-    }
-    for ((d, &u), &v) in rd.iter_mut().zip(ra).zip(rb) {
-        *d = u * v;
-    }
 }
 
 #[cold]
@@ -726,6 +595,35 @@ fn xpby_slow(x: &[f64], beta: f64, y: &mut [f64]) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), cold)]
+#[inline(never)]
+fn vec_binary_in_place_scalar_checked<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    let ok = crate::simd::try_slices_exp_lt2_avx2(dst, 2046, rhs, 2046).unwrap_or_else(|| {
+        dst.iter()
+            .zip(rhs)
+            .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v))
+    });
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    let ok = dst
+        .iter()
+        .zip(rhs)
+        .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v));
+    if !ok {
+        return false;
+    }
+    crate::simd::add_sub_in_place_dispatch::<SUB>(dst, rhs);
+    true
+}
+
+#[inline]
+fn vec_binary_in_place_fast<const SUB: bool>(dst: &mut [f64], rhs: &[f64]) -> bool {
+    if let Some(ok) = crate::simd::try_checked_binary_in_place_simd::<SUB>(dst, rhs) {
+        return ok;
+    }
+    vec_binary_in_place_scalar_checked::<SUB>(dst, rhs)
+}
+
 #[inline(always)]
 fn vec_binary_in_place_impl<const SUB: bool>(
     dst: &mut [f64],
@@ -733,44 +631,56 @@ fn vec_binary_in_place_impl<const SUB: bool>(
     context: &'static str,
 ) -> Result<()> {
     check_len2(dst.len(), rhs.len(), context)?;
-    if dst.len() < SHORT_BLAS1_MAX {
-        return if short_binary_in_place::<SUB>(dst, rhs) {
+    if dst.len() <= SHORT_REG_MAX {
+        return if short4_in_place(
+            dst,
+            rhs,
+            #[inline(always)]
+            |u, v| if SUB { u - v } else { u + v },
+        ) {
             Ok(())
         } else {
             vec_binary_in_place_slow::<SUB>(dst, rhs)
         };
     }
-    if let Some(ok) = crate::simd::try_checked_binary_in_place_simd::<SUB>(dst, rhs) {
-        return if ok {
-            Ok(())
-        } else {
-            vec_binary_in_place_slow::<SUB>(dst, rhs)
-        };
+    if vec_binary_in_place_fast::<SUB>(dst, rhs) {
+        Ok(())
+    } else {
+        vec_binary_in_place_slow::<SUB>(dst, rhs)
     }
+}
+
+#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), cold)]
+#[inline(never)]
+fn vec_binary_into_scalar_checked<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    {
-        if !crate::simd::try_slices_exp_lt2_avx2(dst, 2046, rhs, 2046).unwrap_or_else(|| {
-            dst.iter()
-                .zip(rhs)
-                .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v))
-        }) {
-            return vec_binary_in_place_slow::<SUB>(dst, rhs);
-        }
-        crate::simd::add_sub_in_place_dispatch::<SUB>(dst, rhs);
-        Ok(())
-    }
+    let ok = crate::simd::try_slices_exp_lt2_avx2(a, 2046, b, 2046).unwrap_or_else(|| {
+        a.iter()
+            .zip(b)
+            .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v))
+    });
     #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-    {
-        let ok = dst
-            .iter()
-            .zip(rhs)
-            .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v));
-        if !ok {
-            return vec_binary_in_place_slow::<SUB>(dst, rhs);
-        }
-        binary_in_place_scalar::<SUB>(dst, rhs);
-        Ok(())
+    let ok = a
+        .iter()
+        .zip(b)
+        .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v));
+    if !ok {
+        return false;
     }
+    if SUB {
+        crate::simd::sub_slices_dispatch(dst, a, b);
+    } else {
+        crate::simd::add_slices_dispatch(dst, a, b);
+    }
+    true
+}
+
+#[inline]
+fn vec_binary_into_fast<const SUB: bool>(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
+    if let Some(ok) = crate::simd::try_checked_binary_slices_simd::<SUB>(dst, a, b) {
+        return ok;
+    }
+    vec_binary_into_scalar_checked::<SUB>(dst, a, b)
 }
 
 #[inline(always)]
@@ -782,47 +692,23 @@ fn vec_binary_into_impl<const SUB: bool>(
     dst_ctx: &'static str,
 ) -> Result<()> {
     check_len3(dst.len(), a.len(), b.len(), in_ctx, dst_ctx)?;
-    if dst.len() < SHORT_BLAS1_MAX {
-        return if short_binary_into::<SUB>(dst, a, b) {
+    if dst.len() <= SHORT_REG_MAX {
+        return if short4_zip2(
+            dst,
+            a,
+            b,
+            #[inline(always)]
+            |u, v| if SUB { u - v } else { u + v },
+        ) {
             Ok(())
         } else {
             vec_binary_into_slow::<SUB>(dst, a, b)
         };
     }
-    if let Some(ok) = crate::simd::try_checked_binary_slices_simd::<SUB>(dst, a, b) {
-        return if ok {
-            Ok(())
-        } else {
-            vec_binary_into_slow::<SUB>(dst, a, b)
-        };
-    }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    {
-        if !crate::simd::try_slices_exp_lt2_avx2(a, 2046, b, 2046).unwrap_or_else(|| {
-            a.iter()
-                .zip(b)
-                .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v))
-        }) {
-            return vec_binary_into_slow::<SUB>(dst, a, b);
-        }
-        if SUB {
-            crate::simd::sub_slices_dispatch(dst, a, b);
-        } else {
-            crate::simd::add_slices_dispatch(dst, a, b);
-        }
+    if vec_binary_into_fast::<SUB>(dst, a, b) {
         Ok(())
-    }
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-    {
-        let ok = a
-            .iter()
-            .zip(b)
-            .fold(true, |acc, (&u, &v)| acc & add_safe(u) & add_safe(v));
-        if !ok {
-            return vec_binary_into_slow::<SUB>(dst, a, b);
-        }
-        binary_slices_scalar::<SUB>(dst, a, b);
-        Ok(())
+    } else {
+        vec_binary_into_slow::<SUB>(dst, a, b)
     }
 }
 
@@ -901,6 +787,32 @@ pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
     )
 }
 
+#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), cold)]
+#[inline(never)]
+fn scale_into_scalar_checked(dst: &mut [f64], alpha: f64, x: &[f64]) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    let ok = crate::simd::try_slice_exp_lt_avx2(x, 1534)
+        .unwrap_or_else(|| x.iter().fold(true, |acc, &v| acc & mul_safe(v)));
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    let ok = x.iter().fold(true, |acc, &v| acc & mul_safe(v));
+    if !ok {
+        return false;
+    }
+    crate::simd::scale_slices_dispatch(dst, alpha, x);
+    true
+}
+
+#[inline]
+fn scale_into_fast(dst: &mut [f64], alpha: f64, x: &[f64]) -> bool {
+    if !mul_safe(alpha) {
+        return false;
+    }
+    if let Some(ok) = crate::simd::try_scale_checked_simd(dst, alpha, x) {
+        return ok;
+    }
+    scale_into_scalar_checked(dst, alpha, x)
+}
+
 /// Write `dst[i] = alpha * x[i]` with upfront finiteness and overflow validation.
 ///
 /// Pre-existing contents of `dst` are ignored on overwrite, and any error leaves `dst`
@@ -914,7 +826,7 @@ pub fn vec_sub_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
 #[inline]
 pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
     check_len2(x.len(), dst.len(), "scale_into slice length")?;
-    if x.len() < SHORT_BLAS1_MAX {
+    if x.len() <= SHORT_REG_MAX {
         if x.is_empty() {
             return if alpha.is_finite() {
                 Ok(())
@@ -922,41 +834,46 @@ pub fn scale_into(dst: &mut [f64], alpha: f64, x: &[f64]) -> Result<()> {
                 Err(err_non_finite("alpha", 0))
             };
         }
-        return if short_scale_into(dst, alpha, x) {
+        return if short4_scale_into(dst, alpha, x) {
             Ok(())
         } else {
             scale_into_slow(dst, alpha, x)
         };
     }
-    if !mul_safe(alpha) {
-        return scale_into_slow(dst, alpha, x);
+    if scale_into_fast(dst, alpha, x) {
+        Ok(())
+    } else {
+        scale_into_slow(dst, alpha, x)
     }
-    if let Some(ok) = crate::simd::try_scale_checked_simd(dst, alpha, x) {
-        return if ok {
-            Ok(())
-        } else {
-            scale_into_slow(dst, alpha, x)
-        };
-    }
+}
+
+#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), cold)]
+#[inline(never)]
+fn hadamard_mul_into_scalar_checked(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
     #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    {
-        if !crate::simd::try_slice_exp_lt_avx2(x, 1534)
-            .unwrap_or_else(|| x.iter().fold(true, |acc, &v| acc & mul_safe(v)))
-        {
-            return scale_into_slow(dst, alpha, x);
-        }
-        crate::simd::scale_slices_dispatch(dst, alpha, x);
-        Ok(())
-    }
+    let ok = crate::simd::try_slices_exp_lt2_avx2(a, 1534, b, 1534).unwrap_or_else(|| {
+        a.iter()
+            .zip(b)
+            .fold(true, |acc, (&u, &v)| acc & mul_safe(u) & mul_safe(v))
+    });
     #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-    {
-        let ok = x.iter().fold(true, |acc, &v| acc & mul_safe(v));
-        if !ok {
-            return scale_into_slow(dst, alpha, x);
-        }
-        scale_slices_scalar(dst, alpha, x);
-        Ok(())
+    let ok = a
+        .iter()
+        .zip(b)
+        .fold(true, |acc, (&u, &v)| acc & mul_safe(u) & mul_safe(v));
+    if !ok {
+        return false;
     }
+    crate::simd::hadamard_slices_dispatch(dst, a, b);
+    true
+}
+
+#[inline]
+fn hadamard_mul_into_fast(dst: &mut [f64], a: &[f64], b: &[f64]) -> bool {
+    if let Some(ok) = crate::simd::try_hadamard_checked_simd(dst, a, b) {
+        return ok;
+    }
+    hadamard_mul_into_scalar_checked(dst, a, b)
 }
 
 /// Write the elementwise Hadamard product `dst[i] = a[i] * b[i]`.
@@ -978,43 +895,23 @@ pub fn hadamard_mul_into(dst: &mut [f64], a: &[f64], b: &[f64]) -> Result<()> {
         "hadamard_mul_into input length",
         "hadamard_mul_into destination length",
     )?;
-    if dst.len() < SHORT_BLAS1_MAX {
-        return if short_hadamard_into(dst, a, b) {
+    if dst.len() <= SHORT_REG_MAX {
+        return if short4_zip2(
+            dst,
+            a,
+            b,
+            #[inline(always)]
+            |u, v| u * v,
+        ) {
             Ok(())
         } else {
             hadamard_mul_into_slow(dst, a, b)
         };
     }
-    if let Some(ok) = crate::simd::try_hadamard_checked_simd(dst, a, b) {
-        return if ok {
-            Ok(())
-        } else {
-            hadamard_mul_into_slow(dst, a, b)
-        };
-    }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    {
-        if !crate::simd::try_slices_exp_lt2_avx2(a, 1534, b, 1534).unwrap_or_else(|| {
-            a.iter()
-                .zip(b)
-                .fold(true, |acc, (&u, &v)| acc & mul_safe(u) & mul_safe(v))
-        }) {
-            return hadamard_mul_into_slow(dst, a, b);
-        }
-        crate::simd::hadamard_slices_dispatch(dst, a, b);
+    if hadamard_mul_into_fast(dst, a, b) {
         Ok(())
-    }
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-    {
-        let ok = a
-            .iter()
-            .zip(b)
-            .fold(true, |acc, (&u, &v)| acc & mul_safe(u) & mul_safe(v));
-        if !ok {
-            return hadamard_mul_into_slow(dst, a, b);
-        }
-        hadamard_slices_scalar(dst, a, b);
-        Ok(())
+    } else {
+        hadamard_mul_into_slow(dst, a, b)
     }
 }
 
@@ -1058,6 +955,38 @@ pub fn argmax_abs(x: &[f64]) -> Result<Option<usize>> {
     Ok(Some(best_idx))
 }
 
+#[cfg_attr(all(feature = "simd", target_arch = "x86_64"), cold)]
+#[inline(never)]
+fn xpby_scalar_checked(x: &[f64], beta: f64, y: &mut [f64]) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
+    let ok = crate::simd::try_slices_exp_lt2_avx2(x, 2046, y, 1534).unwrap_or_else(|| {
+        x.iter()
+            .zip(y.iter())
+            .fold(true, |acc, (&xi, &yi)| acc & add_safe(xi) & mul_safe(yi))
+    });
+    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
+    let ok = x
+        .iter()
+        .zip(y.iter())
+        .fold(true, |acc, (&xi, &yi)| acc & add_safe(xi) & mul_safe(yi));
+    if !ok {
+        return false;
+    }
+    crate::simd::xpby_slices_dispatch(x, beta, y);
+    true
+}
+
+#[inline]
+fn xpby_fast(x: &[f64], beta: f64, y: &mut [f64]) -> bool {
+    if !mul_safe(beta) {
+        return false;
+    }
+    if let Some(ok) = crate::simd::try_xpby_checked_simd(x, beta, y) {
+        return ok;
+    }
+    xpby_scalar_checked(x, beta, y)
+}
+
 /// Update `y` in place via $y \leftarrow x + \beta y$ using fused multiply-add (`beta.mul_add(y[i], x[i])`).
 ///
 /// When `beta == 0.0`, `y` is overwritten directly with `x` after validating `x`, ignoring any
@@ -1084,61 +1013,48 @@ pub fn argmax_abs(x: &[f64]) -> Result<Option<usize>> {
 #[inline]
 pub fn xpby(x: &[f64], beta: f64, y: &mut [f64]) -> Result<()> {
     check_len2(x.len(), y.len(), "xpby vector length")?;
-    if x.len() < SHORT_BLAS1_MAX {
-        if beta == 0.0 {
-            return if short_xpby_beta_zero(x, y) {
+    if x.is_empty() {
+        return if beta.is_finite() {
+            Ok(())
+        } else {
+            Err(err_non_finite("beta", 0))
+        };
+    }
+    if beta == 0.0 {
+        if x.len() <= SHORT_REG_MAX {
+            return if short4_xpby_beta_zero(x, y) {
                 Ok(())
             } else {
                 xpby_beta_zero(x, y)
             };
         }
-        if x.is_empty() {
-            return if beta.is_finite() {
-                Ok(())
-            } else {
-                Err(err_non_finite("beta", 0))
-            };
+        if crate::simd::try_slice_exp_lt_avx2(x, 2047) == Some(true) {
+            y.copy_from_slice(x);
+            return Ok(());
         }
-        if let Some(ok) = crate::simd::try_xpby_short_simd(x, beta, y) {
-            return if ok { Ok(()) } else { xpby_slow(x, beta, y) };
-        }
-        return if short_xpby_scalar(x, beta, y) {
-            Ok(())
-        } else {
-            xpby_slow(x, beta, y)
-        };
-    }
-    if beta == 0.0 {
         return xpby_beta_zero(x, y);
     }
-    if !mul_safe(beta) {
-        return xpby_slow(x, beta, y);
-    }
-    if let Some(ok) = crate::simd::try_xpby_checked_simd(x, beta, y) {
+    if x.len() < SHORT_REG_MAX {
+        let ok = if cfg!(any(
+            target_feature = "fma",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )) {
+            short4_xpby_fma(x, beta, y)
+        } else if let Some(ok) = crate::simd::try_xpby_short_simd(x, beta, y) {
+            ok
+        } else {
+            with_fma(
+                #[inline(always)]
+                || short4_xpby_fma(x, beta, y),
+            )
+        };
         return if ok { Ok(()) } else { xpby_slow(x, beta, y) };
     }
-    #[cfg(all(feature = "simd", target_arch = "aarch64"))]
-    {
-        if !crate::simd::try_slices_exp_lt2_avx2(x, 2046, y, 1534).unwrap_or_else(|| {
-            x.iter()
-                .zip(y.iter())
-                .fold(true, |acc, (&xi, &yi)| acc & add_safe(xi) & mul_safe(yi))
-        }) {
-            return xpby_slow(x, beta, y);
-        }
+    if xpby_fast(x, beta, y) {
+        Ok(())
+    } else {
+        xpby_slow(x, beta, y)
     }
-    #[cfg(not(all(feature = "simd", target_arch = "aarch64")))]
-    {
-        let ok = x
-            .iter()
-            .zip(y.iter())
-            .fold(true, |acc, (&xi, &yi)| acc & add_safe(xi) & mul_safe(yi));
-        if !ok {
-            return xpby_slow(x, beta, y);
-        }
-    }
-    crate::simd::xpby_slices_dispatch(x, beta, y);
-    Ok(())
 }
 
 #[cold]
@@ -1167,9 +1083,22 @@ fn preflight_xpby(x: &[f64], beta: f64, y: &[f64]) -> Result<()> {
 #[inline]
 pub fn widen_f32_to_f64(src: &[f32], dst: &mut [f64]) -> Result<()> {
     check_len2(src.len(), dst.len(), "widen_f32_to_f64 slice length")?;
-    if src.len() < SHORT_BLAS1_MAX {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d = f64::from(s);
+    let n = src.len();
+    if n <= SHORT_REG_MAX {
+        if let (Some(s4), Some(d4)) = (src.first_chunk::<4>(), dst.first_chunk_mut::<4>()) {
+            *d4 = [
+                f64::from(s4[0]),
+                f64::from(s4[1]),
+                f64::from(s4[2]),
+                f64::from(s4[3]),
+            ];
+            return Ok(());
+        }
+        if let (Some(s2), Some(d2)) = (src.first_chunk::<2>(), dst.first_chunk_mut::<2>()) {
+            *d2 = [f64::from(s2[0]), f64::from(s2[1])];
+        }
+        if (n & 1) != 0 {
+            dst[n - 1] = f64::from(src[n - 1]);
         }
         return Ok(());
     }
@@ -1879,8 +1808,8 @@ mod tests {
     }
 
     #[test]
-    fn short_blas1_fast_paths_cover_lengths_0_to_17_and_preserve_non_mutation() {
-        for len in 0..=17_usize {
+    fn short_blas1_fast_paths_cover_lengths_0_to_34_and_preserve_non_mutation() {
+        for len in 0..=34_usize {
             let a: Vec<f64> = (0..len)
                 .map(|i| {
                     if i % 5 == 0 {

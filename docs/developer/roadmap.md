@@ -48,10 +48,14 @@ Phase-3 `< 0.76 ULP` `sin`/`cos`/`sincos`/`tanh`/`erf`/`erfc` `#57`),
 with fail-closed static-pivot `refactor_into` (`#56`),
 in-place lower-triangular Cholesky rank-1 update/downdate and
 deterministic `0`-ULP `1T == NT` `RandomizedSvd`/`RandomizedSymEig`
-(`#58`), and the bounded `<= 16 MiB` thread-local `Workspace` pool
-(**`506/506`** live oracle and benchmark `[api_coverage]` ratchet, `0`
-tracked gaps, `23` audited `unsafe` files, `289` `.rs` files, max prod
-LOC `1,548 <= 1,550`). Focus next on the open mathematical and
+(`#58`), `linearspan-core` default `simd` 4-ISA `sNaN`-exception-free
+integer-bit finite validation (`#59`), register-direct short-slice BLAS-1
+fast-paths and alignment-peeled ZMM/YMM exponent pre-scans (`#60`),
+hoisted zero-boundary EVEX `16×16` ZMM `f32` / narrow `1..=15` strided
+tile transposes (`#61`), and the bounded `<= 16 MiB` thread-local
+`Workspace` pool (**`506/506`** live oracle and benchmark `[api_coverage]`
+ratchet, `0` tracked gaps, `26` audited `unsafe` files, `296` `.rs` files,
+max prod LOC `1,548 <= 1,550`). Focus next on the open mathematical and
 ergonomic backlog contracts below (starting with Track 1 ergonomics and
 Track 3 factorizations). Application maintainers test their own
 integrations.
@@ -202,6 +206,9 @@ Remaining follow-up targets after `v0.1.6` (`c3349ab`):
 | [#56](https://github.com/EthanNOV56/LinearSpan/issues/56) | Shipped (post-`v0.1.6`, v4 supernodal) | Pure-safe `ColamdOrder` (`colamd_order`, `colamd_order_csc`) and nonsymmetric supernodal left-looking panel `SymbolicSparseLu`/`SparseLu` ($P D_r A D_c Q = L U$, panel width `32`, relaxed supernodes with `linearspan-blas` BLAS-3 `GEMM` updates, SoA panel workspace, `ORDINARY_L21_FLAG` exact-GEMM guard, targeted Eisenstat–Liu pruning, threshold partial pivoting default `0.1`, binary Ruiz equilibration, `log_abs_det`/`det_sign`, `4×4` register-tiled zero-alloc `solve*_into`, and fail-closed `SamePattern_SameRowPerm` static-pivot `refactor_into` with automatic bail-out to dynamic supernodal LU). Verified vs SciPy `splu`/`slogdet` (`worst_res = 1.55e-15`, `worst_diff = 4.83e-16`, `worst_logdet = 2.57e-16`, `CountingAllocator == 0` on both static-pivot hits & pivot-flip bail-outs); quiet-host Zen 4 AVX-512 vs `faer 0.23.2`: beats `faer` on `7/8` `SparseLu` workloads (`COLAMD n=144` `1.17×`; `N=2,000` `1.15×–2.44×`: cold `2.94 ms` `1.54×`, `refactor+logdet` `1.06 ms` `2.44×`, `solve_into` `42.84 µs` `1.15×`, `solve_t_into` `39.30 µs` `1.29×`; `N=10,000` cold `19.10 ms` `0.98×` / `1.96×` vs simplicial, `refactor+logdet` `8.15 ms` `1.02×` vs `faer` / `3.65×` vs simplicial, `solve_into` `336.56 µs` `1.31×`, `solve_t_into` `323.09 µs` `1.36×`). |
 | [#57](https://github.com/EthanNOV56/LinearSpan/issues/57) | Shipped (post-`v0.1.6`, [`ADR-002`](decisions/ADR-002-orthogonal-vml-sibling-crate.md)) | `linearspan-vml` Phase-3 whitelist expansion (`28 -> 50` functions: `sin`, `cos`, `sincos`, `tanh`, `erf`, `erfc` × `f64`/`f32`, strictly under default-OFF `linearspan::vml::*`, zero new `unsafe` files, zero-caller `exp2`/`log2` deferred). Verified `< 1.0 ULP` via 110/540-digit Decimal (`0.5342–0.7570 ULP`), exhaustive `4,294,967,296` `f32` patterns, `CountingAllocator == 0`, strict-provenance Miri `x64`/`avx2`/`avx512` (`31/31`, `0` UB / `0` shims), and quiet-host Zen 4 AVX-512 `3.15×–5.91×` (`f64`) / `4.96×–9.55×` (`f32`) at `n = 4096..100k`. |
 | [#58](https://github.com/EthanNOV56/LinearSpan/issues/58) | Shipped (post-`v0.1.6`) | In-place lower-triangular Cholesky rank-1 update & fail-closed zero-mutation backward-Givens downdate (`cholesky_rank1_{update,downdate}_in_place`, `Cholesky::rank1_{update,downdate}_in_place`, `cholesky_rank1_workspace_bytes`), plus `RandomizedSvd`/`RandomizedSvdBuffer` and `RandomizedSymEig`/`RandomizedSymEigBuffer` (`Philox4x32-10` + AS 241 `0`-ULP `1T == NT` PRNG, strip-streamed binary equilibration, `CountingAllocator == 0`). SciPy oracle PASS (`Cholesky` rank-1 `max_err = 2.83e-16`; `RandomizedSvd` `max_ortho = 2.74e-15`, `max_tail_ratio = 1.0000`; `RandomizedSymEig` `max_ortho = 2.19e-15`, `max_ritz = 5.58e-13`); quiet-host Zen 4 vs `faer 0.23.2`: Cholesky rank-1 `4.30×–4.56×` (`N=128`) / `6.62×–6.81×` (`N=512`), `RandomizedSvd 1000×200 k=16` `4.42×`, `RandomizedSymEig 1000×1000 k=16` `20.95×`. |
+| [#59](https://github.com/EthanNOV56/LinearSpan/issues/59) | Shipped (post-`v0.1.6`) | `linearspan-core` default `simd` feature (`default = ["simd"]`, `simd = []`, zero external deps; `--no-default-features` compiles 100% pure-safe scalar fallback) and allowlisted `validate/simd_{x86,neon}.rs` 4-ISA runtime-dispatched ascending `4 KiB` block-wise `sNaN`-exception-free integer-bit finite validation (`AVX-512` / `AVX2` / `aarch64` NEON / scalar, exact earliest-index reporting, `validate_finite_mat[_named]` integration, `zero_alloc_arena` `0` allocs, strict-provenance Miri `x64`/`avx2`/`avx512`). Quiet-host Zen 4 `--bench-micro`: `validate_finite_slice` (`f64`) peaks at **`214.45 GB/s`** (`len=1,024`, `6.44×` vs scalar) and **`116.13 GB/s`** at `len=4M` (`4.76×`); `validate_finite_slice_f32` peaks at **`190.51 GB/s`** (`len=1,024`, `14.76×`) and **`113.47 GB/s`** at `len=4M` (`8.25×`). |
+| [#60](https://github.com/EthanNOV56/LinearSpan/issues/60) | Shipped (post-`v0.1.6`) | Short-slice BLAS-1 fast-paths & alignment-peeled pre-scans: register-direct `SHORT_REG_MAX = 4` (`[0.0; 4]` + `commit_short4`), `ELEMWISE_AVX2_MIN = 5`, `WIDEN_F32_AVX2_MIN = 8`, `SHORT_AXPY_MAX = 16` (`1..=15` inline `axpy_unit_short`/`axpy_fma_short`), `SHORT_FMA_MAX = 15` (`1..=3` strictly 128-bit XMM without `vzeroupper` + `4..=15` dual-pipe YMM), `xpby` `1..=3` XMM + register-direct AVX2/AVX-512, non-`sret` `*_fast -> bool` dispatch with cold-outlined scalar fallbacks, independent overlapping-boundary `align64_peel` dual-ZMM / `align32_peel` pre-scans (`VEC_AVX2_MIN = 16` unchanged for `Tree-16` reductions), and atomic fail-closed rollback (`tests/short_blas1.rs`, strict-provenance Miri `x64`/`avx2`/`avx512`). Quiet-host Zen 4: Sweep 4 short/medium cliffs eliminated (`vec_add_in_place N=16` `9.8 -> 8.8 ns`, `xpby N=16` `13.2 -> 12.0 ns`, `hadamard_mul_into N=32` `22.2 -> 18.7 ns`, `widen N=32` `7.2 -> 4.9 ns`); `--bench-micro` `axpy` `alpha=0.375` `len=64` hits `10.8 ns` direct (`1.98×` vs `faer` / `7.78×` vs scalar) and `9.8 ns` `with_fma` (`2.24×` vs `faer` / `8.26×` vs scalar). |
+| [#61](https://github.com/EthanNOV56/LinearSpan/issues/61) | Shipped (post-`v0.1.6`) | Quarantined `simd/x86_tile.rs` bit-preserving strided tile-transpose engine with hoisted single-validation `(src_data, ld, dst_data, dst_rs)` + `check_2d_spans` dispatch, zero-boundary EVEX inline macros (`transpose16_u32!`, `transpose16x8_u32_zmm!`, `transpose8_f64!`) eliminating out-of-line helper spills and per-tile `vzeroupper`, `while` induction loops, `4 KiB`-page blocking, narrow `1..=15` zero-masked loads + unmasked `8+4+2+1` prefix stores, hoisted `8×8`/`4×4` AVX2, `aarch64` NEON + pure-safe hoisted scalar fallback, and preserved `l1d_tile_row_stride` (`32->33`, `64->65`; strict-provenance Miri `x64`/`avx2`/`avx512`, `0` warm allocs). Quiet-host Zen 4: `--bench-micro` `row_to_col f32 64×P` peaks at **`119.83 GB/s`** (`11.20×` at `64×48`), `108.92 GB/s` (`10.85×` at `64×32`), `102.48 GB/s` (`9.53×` at `64×64`), `88.70 GB/s` (`8.31×` at `64×15`), `48.38 GB/s` (`4.53×` at `64×7`); `col_to_row f32 ld=65536 vs 65537` achieves `pow2/odd = 0.60×–0.92×` up to `71.12 GB/s`; Sweep 5 `f64 64×64` `612.6 -> 589.7 ns` (`7.94×`), `f64 8×32` `59.2 -> 46.5 ns` (`-21.5%`), `f64 16×8 ld=65536` `1.58 µs -> 863.7 ns` (`-45.3%`), and `f64 64×32` guard **`127.30 GB/s`** (`5.96×`). |
 
 ## Linear algebra backlog
 
@@ -268,11 +275,14 @@ contract family; it is not a 1-to-1 count of Rust functions:
   `ColamdOrder` and nonsymmetric supernodal panel `SymbolicSparseLu`/`SparseLu`
   with fail-closed static-pivot `refactor_into` (`#56`),
   Cholesky rank-1 update/downdate and deterministic `RandomizedSvd`/
-  `RandomizedSymEig` (`#58`), and the bounded TLS `Workspace` pool, with
+  `RandomizedSymEig` (`#58`), 4-ISA SIMD finite validation (`#59`),
+  register-direct short-slice BLAS-1 fast-paths & alignment-peeled
+  pre-scans (`#60`), hoisted zero-boundary EVEX `16×16` ZMM `f32` / narrow
+  tile transposes (`#61`), and the bounded TLS `Workspace` pool, with
   **`506/506` live oracle and benchmark coverage** (`0` tracked gaps in
-  `[api_coverage]`, `23` audited `unsafe` files). Partially implemented
-  rows below state their current boundary and list only remaining open
-  scope.
+  `[api_coverage]`, `26` audited `unsafe` files, `296` `.rs` files).
+  Partially implemented rows below state their current boundary and list
+  only remaining open scope.
 - **Open roadmap:** **301 contract rows** across 10 tracks (`58 P0`,
   `139 P1`, `80 P2`, `24 P3`), unpacking into **~550+ discrete
   real-domain mathematical routines** (and **>1,000 operational Rust

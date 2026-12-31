@@ -1734,6 +1734,176 @@ utilization `2.2%–7.3%` — pre-bench `3.69%`, `3.17%`, `2.97%`; post-bench
   `250.66 ms` 1T **`1.30×`** / `94.30 ms` 4T **`1.95×`**; `gram_xtwx 50k×20
   fused (4T)`: `78.74 GF/s` **`8.61×`** vs `faer`).
 
+## Core SIMD Finite Validation (#59), Short-Slice BLAS-1 (#60) & AVX-512 16×16 `f32` Tile Transpose (#61) on 2026-12-31
+
+Shipped three targeted Layer 0 / Layer 1 kernel upgrades (`#59` 4-ISA
+`sNaN`-exception-free SIMD finite validation in `linearspan-core` with default
+`simd = []`, `#60` register-direct short-slice BLAS-1 fast-paths and
+alignment-peeled exponent pre-scans in `linearspan-blas`, and `#61` hoisted
+zero-boundary EVEX `16×16` ZMM `f32` / narrow `1..=15` strided tile
+transposes in `simd/x86_tile.rs`) plus the dedicated `--bench-micro` /
+`--bench-micro-tsv` micro-benchmark suite (`188` data rows + `1` header row,
+canonical 17-column TSV).
+
+Measured against pre-change baseline `6bf1d9a` (quiet-host CPU `12.31%–13.26%`)
+on the same quiet Windows `x86_64` AVX-512 host (`sse4.2,avx,avx2,fma,f16c,bmi2,avx512f,avx512dq,avx512bw,avx512vl,avx512cd`,
+runtime-dispatched without `-C target-cpu=native`, `rustc 1.100.1`, `--release`,
+`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`, Free RAM `15.86–16.03 / 31.10 GiB`,
+all quiet-host 3×1 s CPU loads `< 15%`: `--bench-micro` `6.12% -> 4.61%`,
+`--sweeps` `10.35% -> 10.72%`, `--bench-icache` `13.76% -> 14.37%`):
+
+- **Static, policy, MSRV 1.89, tests, oracles & Miri (`100%` GREEN):**
+  - `cargo fmt --all -- --check`, all 4 `cargo clippy -D warnings` profiles
+    (workspace, `linearspan-bench`, pure-safe `--no-default-features --features
+    dense,sparse,fft,vml`, and `linearspan --all-features`), `cargo deny`,
+    `RUSTDOCFLAGS="-D warnings" cargo doc` (workspace + `--all-features`), and
+    `cargo +1.89 check --all-targets` (`msrv`) ALL PASS.
+  - `tools/policy/check_policy.py` **PASS (`7/7`)**: 8 crates / 4-layer DAG,
+    26 audited `unsafe` files, `296` `.rs` files, max prod LOC `1,548 <= 1,550`,
+    **`506/506`** live oracle coverage and **`506/506`** benchmark coverage
+    (`0` gaps).
+  - Tests & live oracles: `cargo test --workspace --exclude linearspan-bench`,
+    `cargo test --doc --workspace`, `--no-default-features` scalar fallback
+    (`linearspan-blas` and full workspace), `tests/short_blas1.rs`,
+    `zero_alloc_arena`, `zero_alloc_blas`, `--oracles`, `--scipy`, and
+    `--bench-micro-tsv` (`189` rows, all `17` columns) ALL PASS.
+  - Strict-provenance Miri (`-Zmiri-strict-provenance`, `0` UB, `0`
+    unsupported shims): `linearspan-core` `validate` (`13` passed × `x64` /
+    `AVX2+FMA` / `AVX-512+FMA`) + `zero_alloc_arena`; `linearspan-blas`
+    `x86_tile` (`x64` / `AVX2+FMA` / `AVX-512+FMA`), `x86_avx512_eft`
+    (`x64` / `AVX2+FMA` / `AVX-512+FMA`), `x86_avx2_vec` (`x64` / `AVX2+FMA`),
+    and `x86_avx512_blas12` (`x64` / `AVX-512+FMA`).
+- **`.text` symbol-size audit (`tools/policy/check_text_sizes.py --strict`) &
+  Regime 10 cold-iCache (`--bench-icache`):**
+  - `.text --strict` **PASS**: `over_max = 0`, `warn = 11`, max non-bench
+    symbol (`SmallQr` callee) **`49.82 KiB` (`51,014 B`)** unchanged vs
+    `6bf1d9a`, total filtered `.text` `9,814.9 KiB -> 9,832.9 KiB`
+    (`+18.0 KiB` / `+0.18%`, reduced `-15.6 KiB` from pre-fix `9,848.5 KiB`).
+  - Regime 10 `icache_interleaved_5kernels` (16 steps, ~37 KiB, `Par::Seq`):
+    `216.15 µs` (`213.65 µs` min, `1.38×` vs `298.55 µs`) at `6bf1d9a` ->
+    **`217.20 µs`** (`215.20 µs` min, **`1.37×`** vs `297.30 µs`, `+0.5%`
+    flat; `max_rel_err = 7.18e-16`, `0` reallocs).
+
+### Issue #59 — 4-ISA SIMD finite validation (`--bench-micro`, 1T)
+
+| Workload | LinearSpan med (min) | Throughput | Scalar ref med (min) | Ratio (`scalar / ls`) |
+| --- | ---: | ---: | ---: | ---: |
+| `validate_f64 clean len=63` | `10.8 ns` (`10.8 ns`) | `46.45 GB/s` | `25.3 ns` (`22.5 ns`) | **2.33×** |
+| `validate_f64 clean len=64` | `7.8 ns` (`7.8 ns`) | `65.75 GB/s` | `25.3 ns` (`22.8 ns`) | **3.25×** |
+| `validate_f64 clean len=128` | `9.1 ns` (`9.1 ns`) | `112.22 GB/s` | `52.6 ns` (`32.7 ns`) | **5.77×** |
+| `validate_f64 clean len=1,024` | `38.2 ns` (`33.4 ns`) | **`214.45 GB/s`** | `246.1 ns` (`232.8 ns`) | **6.44×** |
+| `validate_f64 clean len=65,536` | `3.45 µs` (`3.41 µs`) | `152.06 GB/s` | `24.85 µs` (`18.52 µs`) | **7.21×** |
+| `validate_f64 clean len=65,537 off=1` | `3.72 µs` (`3.65 µs`) | `140.99 GB/s` | `24.80 µs` (`18.57 µs`) | **6.67×** |
+| `validate_f64 clean len=4,194,304` | `288.95 µs` (`273.10 µs`) | `116.13 GB/s` | `1.38 ms` (`1.17 ms`) | **4.76×** |
+| `validate_f32 clean len=64` | `5.2 ns` (`5.2 ns`) | `48.88 GB/s` | `22.1 ns` (`14.2 ns`) | **4.23×** |
+| `validate_f32 clean len=128` | `8.2 ns` (`7.8 ns`) | `62.82 GB/s` | `47.7 ns` (`34.0 ns`) | **5.86×** |
+| `validate_f32 clean len=1,024` | `21.5 ns` (`21.4 ns`) | **`190.51 GB/s`** | `317.3 ns` (`295.4 ns`) | **14.76×** |
+| `validate_f32 clean len=65,536` | `1.75 µs` (`1.74 µs`) | `149.80 GB/s` | `19.66 µs` (`18.95 µs`) | **11.24×** |
+| `validate_f32 clean len=65,537 off=1` | `1.88 µs` (`1.85 µs`) | `139.35 GB/s` | `19.37 µs` (`18.75 µs`) | **10.30×** |
+| `validate_f32 clean len=4,194,304` | `147.85 µs` (`147.00 µs`) | `113.47 GB/s` | `1.22 ms` (`1.21 ms`) | **8.25×** |
+| `validate_f64 mid/late hit (len=1,048,576)` | `33.91 µs` / `69.67 µs` | `123.70` / `120.40 GB/s` | `179.00 µs` / `355.86 µs` | **5.28×** / **5.11×** |
+| `validate_f32 mid/late hit (len=1,048,576)` | `17.05 µs` / `35.25 µs` | `123.00` / `118.99 GB/s` | `155.57 µs` / `311.40 µs` | **9.12×** / **8.83×** |
+
+*(Early non-finite hits at `idx = 3` in a `1,048,576`-element array terminate
+after the first `4 KiB` block in `50.6 ns` (`f64`) / `50.1 ns` (`f32`) without
+reading remaining blocks.)*
+
+### Issue #60 — Short-slice BLAS-1 fast-paths (`6bf1d9a` -> Final Sweep 4 & `--bench-micro`, 1T)
+
+Initial Wave 4 benchmarking caught regression cliffs when `N = 16, 32` were
+staged through `[0.0_f64; 32]` stack buffers and `#[inline(never)]` `*_long`
+wrappers (`vec_add_in_place N=16` `18.9 ns` `+92.9%`, `scale_into N=16/32`
+`17.6 / 22.0 ns`, `axpy len=32` `13.0 ns`). Replacing the 32-element stack
+stage with register-direct `SHORT_REG_MAX = 4` (`[0.0; 4]` + `commit_short4`),
+`ELEMWISE_AVX2_MIN = 5`, `WIDEN_F32_AVX2_MIN = 8`, `SHORT_AXPY_MAX = 16`,
+`SHORT_FMA_MAX = 15`, non-`sret` `*_fast -> bool` dispatch with cold-outlined
+scalar fallbacks, and independent `align64_peel` dual-ZMM / `align32_peel`
+pre-scans eliminated the short/medium cliffs:
+
+| Sweep 4 Workload | `6bf1d9a` med (`ref/ls`) | Wave 4 Pre-Fix | Final med (`ref/ls`) | Delta vs `6bf1d9a` |
+| --- | ---: | ---: | ---: | ---: |
+| `vec_add_in_place N=3` | `8.7 ns` (`0.29×`) | `8.4 ns` | `8.2 ns` (`0.31×`) | **−5.7%** |
+| `scale_into N=3` | `14.9 ns` (`0.07×`) | `14.2 ns` | `14.0 ns` (`0.08×`) | **−6.0%** |
+| `xpby N=3` | `10.9 ns` (`0.36×`) | `10.0 ns` | `9.7 ns` (`0.41×`) | **−11.0%** |
+| `widen_f32_to_f64 N=3` | `2.9 ns` (`0.48×`) | `3.0 ns` | `2.6 ns` (`0.55×`) | **−10.3%** |
+| `vec_add_in_place N=7` | `8.8 ns` (`0.28×`) | `9.3 ns` | `7.7 ns` (`0.33×`) | **−12.5%** |
+| `xpby N=7` | `11.1 ns` (`0.81×`) | `11.5 ns` | `9.9 ns` (`0.88×`) | **−10.8%** |
+| `vec_add_into N=16` | `9.7 ns` (`0.48×`) | `8.8 ns` | `8.9 ns` (`0.52×`) | **−8.2%** |
+| `vec_add_in_place N=16` | `9.8 ns` (`0.46×`) | `18.9 ns` (`+92.9%`) | **`8.8 ns`** (`0.51×`) | **−10.2%** |
+| `scale_into N=16` | `13.4 ns` (`0.33×`) | `17.6 ns` (`+31.3%`) | `14.4 ns` (`0.29×`) | `+7.5%` |
+| `xpby N=16` | `13.2 ns` (`1.55×`) | `16.0 ns` (`+21.2%`) | **`12.0 ns`** (`1.57×`) | **−9.1%** |
+| `scale_into N=32` | `17.4 ns` (`0.54×`) | `22.0 ns` (`+26.4%`) | `17.8 ns` (`0.53×`, min `17.3`) | `+2.3%` |
+| `hadamard_mul_into N=32` | `22.2 ns` (`0.80×`) | `21.4 ns` | **`18.7 ns`** (`0.42×`) | **−15.8%** |
+| `widen_f32_to_f64 N=32` | `7.2 ns` (`0.56×`) | `6.0 ns` | **`4.9 ns`** (`0.72×`) | **−31.9%** |
+| `vec_add_into N=64` | `16.7 ns` (`1.06×`) | `20.6 ns` (`+23.4%`) | **`15.9 ns`** (`1.04×`) | **−4.8%** |
+| `vec_add_in_place N=64` | `16.1 ns` (`1.03×`) | `18.3 ns` (`+13.7%`) | `16.5 ns` (`1.02×`, min `16.0`) | `+2.5%` |
+| `vec_add_into N=2048` | `404.8 ns` (`1.38×`) | `463.4 ns` | `450.2 ns` (`1.21×`) | `+11.2%` |
+| `hadamard_mul_into N=2048` | `391.0 ns` (`1.39×`) | `460.1 ns` | `445.9 ns` (`1.23×`) | `+14.0%` |
+| `xpby N=2048` | `366.9 ns` (`7.11×`) | `295.9 ns` | **`334.7 ns`** (`7.08×`) | **−8.8%** |
+| `dot_f32 N=2048` | `186.9 ns` (`2.32×`) | `190.7 ns` | **`179.3 ns`** (`2.42×`) | **−4.1%** |
+
+*(Honest `N = 2048` note: on two-input `16 KiB` checked operations
+`vec_add_into` and `hadamard_mul_into`, independent per-slice `align64_peel`
+dual-ZMM pre-scans eliminate 64B cache-line-split stalls across mismatched
+heap alignments while staying **`1.21×–1.23×`** faster than `faer 0.23.2`,
+and `widen_f32_to_f64` / `dot_f32` / `argmax_abs` remain flat or faster.)*
+
+Selected `--bench-micro` `axpy` highlights (`1T`, amortized `ns/call`):
+`alpha = 0.375` direct runs `4.0–6.2 ns` across `len = 1..15`, `5.6 ns` at
+`len = 16` (`1.07×` vs `faer 0.23.2`), `9.8 / 10.1 ns` at `len = 31 / 32`
+(down from `13.1 / 13.0 ns` pre-fix; `1.10× / 1.07×` vs `faer`), `8.1 ns` at
+`len = 33` (`1.33×` vs `faer` / `5.15×` vs scalar), and **`10.8 ns`** at
+`len = 64` (**`1.98×`** vs `faer` / `7.78×` vs scalar), while hoisting inside
+`with_fma` reaches `7.1 ns` at `len = 33` (`1.40×` vs `faer`) and **`9.8 ns`**
+at `len = 64` (**`2.24×`** vs `faer` / `8.26×` vs scalar). `alpha = ±1.0`
+runs `3.5–6.2 ns` across `len = 1..15` and `11.3–11.4 ns` at `len = 64`
+(`1.42×–1.43×` vs `faer`).
+
+### Issue #61 — AVX-512 16×16 `f32` & hoisted strided tile transpose (`6bf1d9a` -> Final Sweep 5 & `--bench-micro`, 1T)
+
+Initial Wave 4 benchmarking caught `64×64` `f64`/widening regressions of
+`+31.4%..+36.8%` (`830.8 ns`, `769.1 ns`, `677.3 ns`) and `8×32 f64` `+8.3%`
+caused by out-of-line `tile_*_avx512` helper calls triggering Windows x64
+`xmm6..xmm14` spills and per-tile `vzeroupper`. Replacing out-of-line tile
+helpers with a single entry `check_2d_spans` guard, single-op raw-pointer
+leaves, zero-boundary EVEX inline macros (`transpose16_u32!`,
+`transpose16x8_u32_zmm!`, `transpose8_f64!`), and `while` induction loops
+eliminated every Sweep 5 cliff while delivering large `f32` and large-stride
+gains:
+
+| Sweep 5 Workload | `6bf1d9a` med (`ref/ls`) | Wave 4 Pre-Fix | Final med (`ref/ls`) | Delta vs `6bf1d9a` |
+| --- | ---: | ---: | ---: | ---: |
+| `col_to_row f64 8×8` | `42.3 ns` (`1.71×`) | `32.9 ns` | **`33.6 ns`** (`2.09×`) | **−20.6%** |
+| `col_to_row f64 16×8` | `51.2 ns` (`2.78×`) | `43.3 ns` | **`35.4 ns`** (`3.97×`) | **−30.9%** |
+| `col_to_row f64 8×32` | `59.2 ns` (`4.75×`) | `64.1 ns` (`+8.3%`) | **`46.5 ns`** (`6.05×`) | **−21.5%** |
+| `row_to_col_widen 8×32` | `85.0 ns` (`3.22×`) | `58.0 ns` | **`56.9 ns`** (`4.72×`) | **−33.1%** |
+| `col_to_row f64 64×64` | `612.6 ns` (`7.85×`) | `830.8 ns` (`+35.6%`) | **`589.7 ns`** (`7.94×`, min `551.2`) | **−3.7%** |
+| `col_to_row_widen 64×64` | `562.1 ns` (`7.99×`) | `769.1 ns` (`+36.8%`) | `579.6 ns` (`7.81×`, min `556.4`) | `+3.1%` (min flat) |
+| `row_to_col_widen 64×64` | `515.5 ns` (`9.00×`) | `677.3 ns` (`+31.4%`) | **`512.2 ns`** (`9.01×`, min `501.3`) | **−0.6%** |
+| `col_to_row f64 16×8 ld=65536` | `1.58 µs` (`pow2/odd=0.940×`) | `1.10 µs` | **`863.7 ns`** (`pow2/odd=0.812×`) | **−45.3%** |
+| `col_to_row f64 8×32 ld=65536` | `7.24 µs` (`pow2/odd=1.004×`) | `5.36 µs` | **`6.26 µs`** (`pow2/odd=0.940×`) | **−13.5%** |
+
+Selected `--bench-micro` `#61` `f32` and `f64`/widening guard highlights (`1T`):
+
+| Workload (`--bench-micro`) | LinearSpan med (min) | Throughput | Baseline med | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| `row_to_col f32 64×1` (`src_rs=1, dst_ld=64`) | `28.1 ns` (`27.9 ns`) | `18.22 GB/s` | `49.7 ns` (scalar) | **1.77×** |
+| `row_to_col f32 64×7` (`src_rs=7, dst_ld=64`) | `74.1 ns` (`73.2 ns`) | `48.38 GB/s` | `335.7 ns` (scalar) | **4.53×** |
+| `row_to_col f32 64×15` (`src_rs=15, dst_ld=64`) | `86.6 ns` (`85.5 ns`) | `88.70 GB/s` | `719.9 ns` (scalar) | **8.31×** |
+| `row_to_col f32 64×16` (`src_rs=17, dst_ld=64`) | `89.9 ns` (`88.4 ns`) | `91.16 GB/s` | `768.5 ns` (scalar) | **8.55×** |
+| `row_to_col f32 64×32` (`src_rs=33, dst_ld=64`) | `150.4 ns` (`142.9 ns`) | **`108.92 GB/s`** | `1.63 µs` (scalar) | **10.85×** |
+| `row_to_col f32 64×48` (`src_rs=49, dst_ld=64`) | `205.1 ns` (`203.0 ns`) | **`119.83 GB/s`** | `2.30 µs` (scalar) | **11.20×** |
+| `row_to_col f32 64×64` (`src_rs=65, dst_ld=64`) | `319.7 ns` (`312.5 ns`) | **`102.48 GB/s`** | `3.05 µs` (scalar) | **9.53×** |
+| `col_to_row f32 64×64 ld=65536 vs 65537` | `495.3 ns` (`485.9 ns`) | `66.15 GB/s` | `793.8 ns` (`ld=65537`) | `pow2/odd=0.62×` |
+| `col_to_row f32 496×16 ld=65536 vs 65537` | `892.8 ns` (`879.8 ns`) | `71.12 GB/s` | `1.49 µs` (`ld=65537`) | `pow2/odd=0.60×` |
+| `col_to_row f32 496×64 ld=65536 vs 65537` | `3.70 µs` (`3.63 µs`) | `68.61 GB/s` | `5.74 µs` (`ld=65537`) | `pow2/odd=0.64×` |
+| `col_to_row f64 64×32` (`dst_rs=33`) | `257.4 ns` (`252.3 ns`) | **`127.30 GB/s`** | `1.53 µs` (scalar) | **5.96×** |
+| `row_to_col_widen f32->f64 64×32` (`src_rs=33`) | `236.3 ns` (`235.2 ns`) | `104.00 GB/s` | `1.61 µs` (scalar) | **6.81×** |
+
+*(Across all 10 `col_to_row f32 ld=65536 vs 65537` workloads spanning heights
+`64` and `496` and widths `7, 15, 16, 32, 64`, `pow2/odd` stays in
+`0.60×–0.92×` with zero power-of-two cache-set cliff.)*
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity
@@ -1769,6 +1939,7 @@ python3 tools/bench/compare_benchmarks.py --strict --runs 5 target/measurements/
 "$bin" --bench-vml-tsv > target/measurements/vml.tsv
 "$bin" --bench-validated-tsv > target/measurements/validated.tsv
 "$bin" --bench-icache-tsv > target/measurements/icache.tsv
+"$bin" --bench-micro-tsv > target/measurements/micro.tsv
 python3 tools/policy/check_text_sizes.py --binary "$bin" --top 30 --warn-kib 40 --max-kib 64 --strict
 ```
 

@@ -15,7 +15,7 @@ categories.workspace = true
 
 [features]
 default = ["simd"]
-simd = ["linearspan-blas/simd"]
+simd = ["linearspan-core/simd", "linearspan-blas/simd"]
 
 [dependencies]
 linearspan-core.workspace = true

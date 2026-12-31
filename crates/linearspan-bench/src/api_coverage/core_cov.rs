@@ -7,11 +7,12 @@ use linearspan::core::exact::{
     sum_triple_products_gradual,
 };
 use linearspan::core::norm::{pow2_exponent, scale_by_pow2_exp};
+use linearspan::core::{validate_finite_mat, validate_finite_slice, validate_finite_slice_f32};
 use linearspan::{
-    ExactAccumulator, L2NormAccumulator, Mat, NeumaierSum, dd_add_with_err, exact_pow2_scale,
-    frobenius_norm, inf_norm, l1_norm, l2_diff_norm, l2_norm, linf_diff_norm, mat_max_abs,
-    max_asymmetry, neumaier_sum, quick_two_sum, two_prod, two_prod_fma, two_prod_in_range, two_sqr,
-    two_sqr_fma, two_sum, weighted_l2_norm,
+    Error, ExactAccumulator, L2NormAccumulator, Mat, MatRef, NeumaierSum, dd_add_with_err,
+    exact_pow2_scale, frobenius_norm, inf_norm, l1_norm, l2_diff_norm, l2_norm, linf_diff_norm,
+    mat_max_abs, max_asymmetry, neumaier_sum, quick_two_sum, two_prod, two_prod_fma,
+    two_prod_in_range, two_sqr, two_sqr_fma, two_sum, weighted_l2_norm,
 };
 
 use crate::bench::Baseline;
@@ -415,7 +416,127 @@ fn run_norms_and_scaling(runner: &mut CovRunner) -> Result<(), String> {
     Ok(())
 }
 
+fn check_finite_err(res: linearspan::Result<()>, expected: Option<usize>) -> bool {
+    match (res, expected) {
+        (Ok(()), None) => true,
+        (Err(Error::NonFiniteInput { index, .. }), Some(want)) => index == want,
+        _ => false,
+    }
+}
+
+fn run_finite_validation(runner: &mut CovRunner) -> Result<(), String> {
+    let c64 = [
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::MIN,
+    ];
+    let d64 = [
+        f64::from_bits(0x7FF0_0000_0000_0001),
+        f64::from_bits(0xFFF0_0000_0000_0001),
+        f64::from_bits(0x7FF0_0000_FFFF_FFFF),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let c32 = [
+        0.0_f32,
+        -0.0,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::from_bits(0x007F_FFFF),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
+    ];
+    let d32 = [
+        f32::from_bits(0x7F80_0001),
+        f32::from_bits(0xFF80_0001),
+        f32::from_bits(0x7FBF_FFFF),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let mut b64: Vec<f64> = (0..1033).map(|i| c64[i % c64.len()]).collect();
+    let mut b32: Vec<f32> = (0..1033).map(|i| c32[i % c32.len()]).collect();
+    let mut ok = true;
+
+    for (li, len) in [63_usize, 64, 127, 128, 511, 512, 513, 1023, 1024, 1025]
+        .into_iter()
+        .enumerate()
+    {
+        for (oi, off) in [0_usize, 1, 3, 7].into_iter().enumerate() {
+            ok &= check_finite_err(validate_finite_slice(&b64[off..off + len]), None)
+                && check_finite_err(validate_finite_slice_f32(&b32[off..off + len]), None);
+            for (pi, pos) in [0, len / 2, len - 1].into_iter().enumerate() {
+                let (s64, s32) = (b64[off + pos], b32[off + pos]);
+                (b64[off + pos], b32[off + pos]) = (
+                    d64[(li + oi + pi) % d64.len()],
+                    d32[(li + oi + pi) % d32.len()],
+                );
+                let e64 = b64[off..off + len].iter().position(|v| !v.is_finite());
+                let e32 = b32[off..off + len].iter().position(|v| !v.is_finite());
+                ok &= check_finite_err(validate_finite_slice(&b64[off..off + len]), e64)
+                    && check_finite_err(validate_finite_slice_f32(&b32[off..off + len]), e32);
+                (b64[off + pos], b32[off + pos]) = (s64, s32);
+            }
+        }
+    }
+    for &(a, b) in &[(0_usize, 1_usize), (3, 511), (511, 512), (512, 1024)] {
+        let (sa, sb) = (b64[1 + a], b64[1 + b]);
+        (b64[1 + a], b64[1 + b]) = (d64[0], f64::INFINITY);
+        ok &= check_finite_err(validate_finite_slice(&b64[1..1026]), Some(a));
+        (b64[1 + a], b64[1 + b]) = (sa, sb);
+    }
+    for &(a, b) in &[(0_usize, 1_usize), (7, 1023), (1023, 1024)] {
+        let (sa, sb) = (b32[3 + a], b32[3 + b]);
+        (b32[3 + a], b32[3 + b]) = (d32[0], f32::NEG_INFINITY);
+        ok &= check_finite_err(validate_finite_slice_f32(&b32[3..1028]), Some(a));
+        (b32[3 + a], b32[3 + b]) = (sa, sb);
+    }
+    let (mr, mc, stride) = (131_usize, 9_usize, 136_usize);
+    let (mut cm, mut rm) = (vec![1.25_f64; mr * mc], vec![1.25_f64; mr * mc]);
+    let cm_ok = MatRef::from_col_major_slice(&cm, mr, mc).map_err(|e| e.to_string())?;
+    let rm_ok = MatRef::from_row_major_slice(&rm, mr, mc).map_err(|e| e.to_string())?;
+    ok &= check_finite_err(validate_finite_mat(cm_ok), None)
+        && check_finite_err(validate_finite_mat(rm_ok), None);
+    (cm[5 * mr + 1], cm[2 * mr + 90]) = (d64[0], d64[1]);
+    (rm[mc + 5], rm[90 * mc + 2]) = (d64[0], d64[1]);
+    let cm_bad = MatRef::from_col_major_slice(&cm, mr, mc).map_err(|e| e.to_string())?;
+    let rm_bad = MatRef::from_row_major_slice(&rm, mr, mc).map_err(|e| e.to_string())?;
+    ok &= check_finite_err(validate_finite_mat(cm_bad), Some(2 * mr + 90))
+        && check_finite_err(validate_finite_mat(rm_bad), Some(2 * mr + 90));
+    let (mut scm, mut srm) = (vec![d64[0]; stride * 5], vec![d64[1]; stride * 5]);
+    for k in 0..5 {
+        scm[k * stride..k * stride + 131].fill(0.5);
+        srm[k * stride..k * stride + 131].fill(-0.5);
+    }
+    let v_scm = MatRef::from_strided_slice(&scm, 131, 5, 1, stride).map_err(|e| e.to_string())?;
+    let v_srm = MatRef::from_strided_slice(&srm, 5, 131, stride, 1).map_err(|e| e.to_string())?;
+    ok &= check_finite_err(validate_finite_mat(v_scm), None)
+        && check_finite_err(validate_finite_mat(v_srm), None);
+    scm[3 * stride + 130] = d64[0];
+    (srm[130], srm[4 * stride + 70]) = (d64[0], d64[2]);
+    let v_scm2 = MatRef::from_strided_slice(&scm, 131, 5, 1, stride).map_err(|e| e.to_string())?;
+    let v_srm2 = MatRef::from_strided_slice(&srm, 5, 131, stride, 1).map_err(|e| e.to_string())?;
+    ok &= check_finite_err(validate_finite_mat(v_scm2), Some(3 * 131 + 130))
+        && check_finite_err(validate_finite_mat(v_srm2), Some(70 * 5 + 4));
+    runner.record_oracle(
+        "Core finite validation (f64/f32/mat)",
+        format!("ok={ok}"),
+        if ok { 0.0 } else { f64::INFINITY },
+        0.0,
+        ok,
+    );
+    Ok(())
+}
+
 pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
     run_eft_and_accumulators(runner)?;
-    run_norms_and_scaling(runner)
+    run_norms_and_scaling(runner)?;
+    run_finite_validation(runner)
 }

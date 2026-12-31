@@ -1042,6 +1042,19 @@ impl<'a, T: Float> MatMut<'a, T> {
         self.data.get_mut(..len)
     }
 
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn try_strided_row_major_mut(&mut self) -> Option<(&mut [T], usize)> {
+        if self.is_empty() {
+            Some((&mut [], 0))
+        } else if self.is_row_major() {
+            Some((self.data, self.row_stride))
+        } else {
+            None
+        }
+    }
+
     /// Returns a contiguous mutable slice covering `row_start..row_start + len` of column `col`
     /// when unit-strided (`row_stride == 1 || len <= 1`), without allocating or exposing inter-column gaps.
     #[inline]
@@ -2052,6 +2065,55 @@ mod tests {
         assert!(matches!(
             oom_view.try_to_owned_row_major_vec(),
             Err(Error::AllocationFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn try_strided_row_major_mut_handles_contiguous_strided_col_major_and_empty() {
+        // 1. Contiguous row-major view.
+        let mut rm_buf = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut rm = MatMut::from_row_major_slice_mut(&mut rm_buf, 2, 3).unwrap();
+        {
+            let (data, rs) = rm.try_strided_row_major_mut().unwrap();
+            assert_eq!(rs, 3);
+            assert_eq!(data.len(), 6);
+            data[rs + 2] = 99.0;
+        }
+        assert_eq!(rm[(1, 2)], 99.0);
+
+        // 2. Strided row-major view with L1d-padded row stride (`ncols = 8`, `row_stride = 9`).
+        let sentinel = f32::from_bits(0xDEAD_BEEF);
+        let mut padded = [sentinel; 3 * 9];
+        let mut strided = MatMut::from_strided_slice_mut(&mut padded, 3, 8, 9, 1).unwrap();
+        {
+            let (data, rs) = strided.try_strided_row_major_mut().unwrap();
+            assert_eq!(rs, 9);
+            for r in 0..3 {
+                for c in 0..8 {
+                    data[r * rs + c] = (r * 10 + c) as f32;
+                }
+            }
+        }
+        assert_eq!(strided[(2, 7)], 27.0);
+        for r in 0..3 {
+            assert_eq!(padded[r * 9 + 8].to_bits(), sentinel.to_bits());
+        }
+
+        // 3. Non-degenerate column-major view returns `None`.
+        let mut cm_buf = [0.0_f32; 6];
+        let mut cm = MatMut::from_col_major_slice_mut(&mut cm_buf, 2, 3).unwrap();
+        assert!(cm.try_strided_row_major_mut().is_none());
+
+        // 4. Empty views return `Some((&mut [], 0))`.
+        let mut empty_r = MatMut::<f32>::from_row_major_slice_mut(&mut [], 0, 4).unwrap();
+        assert!(matches!(
+            empty_r.try_strided_row_major_mut(),
+            Some((s, 0)) if s.is_empty()
+        ));
+        let mut empty_c = MatMut::<f32>::from_col_major_slice_mut(&mut [], 4, 0).unwrap();
+        assert!(matches!(
+            empty_c.try_strided_row_major_mut(),
+            Some((s, 0)) if s.is_empty()
         ));
     }
 }

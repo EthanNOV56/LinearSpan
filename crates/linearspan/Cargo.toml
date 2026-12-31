@@ -20,6 +20,7 @@ sparse = ["dep:linearspan-sparse"]
 fft = ["dep:linearspan-fft"]
 vml = ["dep:linearspan-vml"]
 simd = [
+    "linearspan-core/simd",
     "linearspan-blas/simd",
     "linearspan-dense?/simd",
     "linearspan-sparse?/simd",

@@ -14,7 +14,9 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = []
+default = ["simd"]
+# Runtime-dispatched SIMD finite validation (`x86_64` AVX-512/AVX2, `aarch64` NEON); disable for 100% pure-safe scalar fallback.
+simd = []
 # Rayon-backed `Par::Auto` / `Par::Threads` dispatch with outer-Rayon nesting detection.
 rayon = ["dep:rayon"]
 # Canonical finite-validated `Serialize` / `Deserialize` for `Mat<f64>`.

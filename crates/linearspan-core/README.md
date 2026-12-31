@@ -97,7 +97,30 @@ loops.
 indices. Nested row slices retain the original pointer offsets and preserve
 all value bits, including NaN payloads, infinities and signed zeros.
 
-The default feature set is empty. Enable `serde` for finite `Mat<f64>`
+## Finite slice and matrix validation
+
+`validate_finite_slice`, `validate_finite_slice_named`,
+`validate_finite_slice_f32`, `validate_finite_slice_f32_named`,
+`validate_finite_mat`, and `validate_finite_mat_named` verify that every
+element is finite (`!is_nan() && !is_infinite()`) with zero heap allocations
+on clean inputs.
+
+With the default `simd` feature enabled, long scans use runtime-dispatched
+4-ISA ascending block-wise integer-bit validation (`x86_64` AVX-512, `x86_64`
+AVX2, `aarch64` NEON, and a pure-safe scalar fallback). Because every backend
+inspects raw IEEE-754 integer bit patterns without floating-point operations,
+signaling `NaN` payloads never raise floating-point exceptions. Any non-finite
+input stops at the first failing block and reports `Error::NonFiniteInput` at
+the exact earliest index (and for matrices, the deterministic earliest
+column-major linear offset `col * nrows + row` independent of physical layout
+or stride padding).
+
+## Feature flags
+
+`simd` is enabled by default (`default = ["simd"]`, `simd = []`, zero external
+dependencies). Disable default features (`--no-default-features`) to compile
+the 100% pure-safe scalar validation fallback. Optional external-dependency
+features are off by default: enable `serde` for finite `Mat<f64>`
 serialization or `rayon` for parallel chunk execution.
 
 Use `Par::with_batch` when one thread submits many operations. Its
