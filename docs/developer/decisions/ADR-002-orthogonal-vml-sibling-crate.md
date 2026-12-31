@@ -1,6 +1,6 @@
 # ADR-002: Orthogonal Zero-Dependency `linearspan-vml` Sibling Crate
 
-- **Status:** Accepted (Phase 1: 2026-12-27; Phase 2 `pow*` expansion: 2026-12-28; Phase 3 trig/`tanh`/`erf`/`erfc` expansion: 2026-12-31)
+- **Status:** Accepted (Phase 1: 2026-12-27; Phase 2 `pow*` expansion: 2026-12-28; Phase 3 trig/`tanh`/`erf`/`erfc` expansion: 2026-12-31; Phase 3 follow-up zero-OS-`libm` certification & `powi*`: 2026-12-31)
 - **Date:** 2026-12-27 (updated 2026-12-31)
 - **Deciders:** LinearSpan Architecture Review
 - **Related:** [ADR-001](ADR-001-four-layer-pure-rust-architecture.md)
@@ -47,7 +47,7 @@ invariants ([ADR-001](ADR-001-four-layer-pure-rust-architecture.md)).
      `pub type Result<T> = core::result::Result<T, VmlError>` with `Display` and
      `std::error::Error`.
    - `*_into` functions validate `src.len() == dst.len()` before writing any byte of `dst`.
-4. **Strictly closed, explicitly reviewed elementary math whitelist (50 functions across Phases 1–3):**
+4. **Strictly closed, explicitly reviewed elementary math whitelist (56 functions across Phases 1–3 + `powi*`):**
    - **Phase 1 (20 unary functions):** `exp`, `expm1`, `ln`, `log1p`, `sqrt` across `f64` and `f32`, each in zero-allocation `*_into(src: &[T], dst: &mut [T]) -> Result<()>` and `*_in_place(buf: &mut [T])` forms.
    - **Phase 2 (`#52b`, 8 power functions, approved 2026-12-28):**
      - Binary slice power: `pow_f64_into`, `pow_f64_in_place`, `pow_f32_into`, `pow_f32_in_place` (`x[i].powf(y[i])`, checking both operand lengths against `dst` before mutating any byte).
@@ -59,7 +59,11 @@ invariants ([ADR-001](ADR-001-four-layer-pure-rust-architecture.md)).
      - Error functions (`erf.rs`, `erfc.rs`, 8 functions): `erf_{f64,f32}_{into,in_place}` and `erfc_{f64,f32}_{into,in_place}` (using exact FMA `TwoSqr` double-double $e^{-x^2}$ evaluation and single-rounding subnormal tail reconstruction for `erfc`).
      - Exposed strictly under `linearspan_vml::*` and opt-in `linearspan::vml::*` (`vml` feature OFF by default) with zero root-namespace pollution on `linearspan::*`.
      - Zero-caller `exp2` and `log2` remain explicitly **deferred** under caller-first discipline (`AGENTS.md` §1.1).
-   - **Accuracy contract:** strictly `< 1.0 ULP` across all finite inputs for `exp`, `expm1`, `ln`, `log1p`, `pow`/`pow_scalar`, `sin`, `cos`, `sincos`, `tanh`, `erf`, and `erfc` (with `0`-ULP bitwise parity across `Scalar == NEON == AVX2+FMA == AVX-512` and between `sincos` and standalone `(sin, cos)`), and exact `0.0 ULP` (IEEE-754 hardware square root) for `sqrt`.
+   - **Phase 3 follow-up (`#57`, 6 pure-Rust integer-exponent power functions & zero-OS-`libm` certification, approved 2026-12-31):**
+     - Integer-exponent power (`powi.rs`, 100% safe Rust, `0` new `unsafe` files): scalar `powi_f64`, `powi_f32` and broadcast-exponent slice kernels `powi_scalar_f64_into`, `powi_scalar_f64_in_place`, `powi_scalar_f32_into`, `powi_scalar_f32_in_place`.
+     - Uses `exp.unsigned_abs()` (safe for `i32::MIN`), specialized operators for `exp ∈ {-2, -1, 0, 1, 2, 3, 4}` (`exp == 0` fills `+1.0` for all inputs including `±0.0`, `±Inf`, and `NaN`), trailing-zero-peeled binary squaring for general `exp >= 5`, and branchless two-path extreme-scale negative-exponent rescue (`1.0 / pow_pos(x, n)` fast path rescued via `(1.0 / x)^n` when `|r| < MIN_POSITIVE || |r| > MAX`) to avoid spurious `0.0` underflow and subnormal precision loss on large/tiny bases.
+     - Uses exclusively IEEE-754 basic operations (`mul`, `div`, `abs`, comparisons, select), guaranteeing `0`-ULP cross-ISA (`Scalar == NEON == AVX2+FMA == AVX-512`) and cross-OS (`Linux == Windows`) bitwise determinism.
+   - **Accuracy contract:** strictly `< 1.0 ULP` across all finite inputs for `exp`, `expm1`, `ln`, `log1p`, `pow`/`pow_scalar`, `sin`, `cos`, `sincos`, `tanh`, `erf`, and `erfc` (with `0`-ULP bitwise parity across `Scalar == NEON == AVX2+FMA == AVX-512` and between `sincos` and standalone `(sin, cos)`), exact `0.0 ULP` (IEEE-754 hardware square root) for `sqrt`, and Higham binary-squaring bounds for `powi*` (`0.0 ULP` for `exp ∈ {0, 1}`, `<= 0.5 ULP` for `exp ∈ {-1, 2}`, `O(|exp|)` ULPs for general integer exponents; callers needing `< 1.0 ULP` for large `|exp|` use `pow_scalar_*`).
 5. **Permanent scope fence against ML and statistical combinators:**
    - Consistent with [ADR-001](ADR-001-four-layer-pure-rust-architecture.md) §8, domain,
      statistical, and ML wrappers (`pnorm`, `norm_cdf`, `erfinv`, `probit`, `sigmoid`,
@@ -77,12 +81,12 @@ invariants ([ADR-001](ADR-001-four-layer-pure-rust-architecture.md)).
      `erfc(+Inf) = +0.0`, `erfc(-Inf) = 2.0`), and `NaN` (with `sNaN` quieted via
      `x + x`) evaluate branchlessly per lane.
 7. **Quarantined `unsafe`, thin private `SimdFloat` trait, and `0`-ULP cross-ISA parity:**
-   - Mathematical kernels (`exp.rs`, `ln.rs`, `sqrt.rs`, `pow.rs`, `trig.rs`, `tanh.rs`,
+   - Mathematical kernels (`exp.rs`, `ln.rs`, `sqrt.rs`, `pow.rs`, `powi.rs`, `trig.rs`, `tanh.rs`,
      `erf.rs`, `erfc.rs`) are 100% safe Rust written once over a private
-     `pub(crate) trait SimdFloat` (never exposed in the public API). Phase 3 adds zero new
-     `unsafe` files, extending only the private `SimdFloat` trait with `div` and `bits_xor`
-     plus dual-output `UnaryDualF{64,32}Op` slice drivers in the three existing allowlisted
-     backends.
+     `pub(crate) trait SimdFloat` (never exposed in the public API). Phase 3 and `powi*` add
+     zero new `unsafe` files, extending only the private `SimdFloat` trait with `div` and
+     `bits_xor` plus dual-output `UnaryDualF{64,32}Op` slice drivers in the three existing
+     allowlisted backends.
    - `unsafe` remains strictly quarantined to three files registered in
      [`tools/policy/policy.toml`](../../../tools/policy/policy.toml)
      `[unsafe_audit.allowed_files]`:
@@ -93,6 +97,27 @@ invariants ([ADR-001](ADR-001-four-layer-pure-rust-architecture.md)).
    - Every SIMD backend performs zero past-the-end reads or writes (`-Zmiri-strict-provenance`),
      uses only Miri-supported intrinsics, and produces `0`-ULP bitwise identical outputs across
      `Scalar == NEON == AVX2+FMA == AVX-512`.
+8. **Zero-OS-`libm` invariant and mechanical enforcement:**
+   - `linearspan-vml` emits zero calls to OS `libm`, UCRT, glibc, or `compiler_builtins` math
+     routines (`0` `fma`, `fmaf`, `exp*`, `log*`, `pow*`, `sin*`, `cos*`, `tanh*`, `erf*`,
+     `erfc*`, `sqrt*`, `__powi*`). Hardware `sqrtsd`/`sqrtss`/`fsqrt` is emitted directly for
+     `sqrt`.
+   - On portable non-static-FMA builds (`x86_64` SSE2 baseline, `--no-default-features`, cold
+     special-value handlers), [`src/simd/scalar.rs`](../../../crates/linearspan-vml/src/simd/scalar.rs)
+     implements 100% safe IEEE-754-2019 single-rounding `soft_fma_f64` (`u128` 108-bit
+     significand + sticky-bit RNE, `#[inline(never)]`) and `soft_fma_f32` (exact `f64` product
+     + Knuth `TwoSum` + Boldo–Melquiond round-to-odd), achieving `0.0-ULP` parity with hardware
+     FMA without importing `fma`/`fmaf`. On `x86_64` AVX2 and AVX-512 scalar tails,
+     `X86ScalarF{64,32}` in [`src/simd/x86_avx2.rs`](../../../crates/linearspan-vml/src/simd/x86_avx2.rs)
+     executes `#[target_feature(enable = "fma")]` `x86_hw_fma_f{64,32}` so hardware
+     `vfmadd213sd`/`ss` is emitted in both debug and release builds.
+   - Enforced mechanically by two gates:
+     - Static source check `vml-no-libm` in [`tools/policy/check_policy.py`](../../../tools/policy/check_policy.py)
+       (forbidding `extern "C"/"system"`, OS-`libm` float methods, and unquarantined `.mul_add(`
+       inside `crates/linearspan-vml/src/`).
+     - Binary symbol and callgraph auditor [`tools/policy/check_vml_no_libm.py`](../../../tools/policy/check_vml_no_libm.py)
+       (verifying COFF/ELF `.rlib` archives, PE64+PDB binaries, and ELF64 binaries carry zero
+       forbidden OS-`libm` symbols reachable from `linearspan_vml`).
 
 ## Alternatives Considered
 

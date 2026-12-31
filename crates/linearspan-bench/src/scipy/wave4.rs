@@ -2,7 +2,7 @@
 //! `WeightedOrthogonalProjector` `#36`).
 
 use linearspan::{
-    ExactAccumulator, IndicatorSubspace, LowRankWoodbury, Mat, MatRef, Par,
+    CertifiedMgs2Projector, ExactAccumulator, IndicatorSubspace, LowRankWoodbury, Mat, MatRef, Par,
     WeightedOrthogonalProjector, Workspace, blas,
 };
 
@@ -340,6 +340,7 @@ fn push_mat(buf: &mut Vec<u8>, a: MatRef<'_, f64>) {
 }
 
 const WAVE4_EXACT_SCIPY_PY: &str = r#"
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import struct
 import sys
@@ -505,12 +506,111 @@ for cid in range(n_proj_cases):
                 f"WeightedOrthogonalProjector {tag} case {cid}: ey={ey:.3e}, eym={eym:.3e}"
             )
 
+# 5. Issue #62: WeightedOrthogonalProjector incremental append 0-ULP parity & SciPy QR check.
+n_inc_cases = read_u64()
+for cid in range(n_inc_cases):
+    w = read_f64_vec()
+    e_mat = read_mat()
+    x_mat = read_mat()
+    y_vec = read_f64_vec()
+    yp_batch_bits = read_u64_vec()
+    yp_inc_bits = read_u64_vec()
+    if yp_batch_bits != yp_inc_bits:
+        raise AssertionError(f"WeightedOrthogonalProjector append case {cid}: 0-ULP bit mismatch")
+    yp = np.array([f64_from_bits(b) for b in yp_inc_bits], dtype="<f8")
+    sw = np.sqrt(w)
+    a_full = np.hstack([e_mat, x_mat])
+    q_ref, _ = la.qr(sw[:, None] * a_full, mode="economic")
+    yw = sw * y_vec
+    ref_y = (yw - q_ref @ (q_ref.T @ yw)) / sw
+    ey = float(la.norm(yp - ref_y)) / max(float(la.norm(ref_y)), 1.0)
+    if ey > 1e-11:
+        raise AssertionError(f"WeightedOrthogonalProjector append case {cid}: rel err {ey:.3e} > 1e-11")
+
+# 6. Issue #62: CertifiedMgs2Projector exact Decimal + SciPy certification verification.
+def exact_dec_proj(b_mat, w_vec, y_vec):
+    m, r = b_mat.shape
+    with localcontext() as ctx:
+        ctx.prec = 110
+        w_d = [Decimal.from_float(float(v)) for v in w_vec]
+        q_cols = []
+        for j in range(r):
+            v = [Decimal.from_float(float(b_mat[i, j])) for i in range(m)]
+            for q in q_cols:
+                h = sum(w_d[i] * q[i] * v[i] for i in range(m))
+                v = [v[i] - h * q[i] for i in range(m)]
+            for q in q_cols:
+                h = sum(w_d[i] * q[i] * v[i] for i in range(m))
+                v = [v[i] - h * q[i] for i in range(m)]
+            nrm = sum(w_d[i] * v[i] * v[i] for i in range(m)).sqrt()
+            q_cols.append([v[i] / nrm for i in range(m)])
+        y_d = [Decimal.from_float(float(v)) for v in y_vec]
+        for q in q_cols:
+            c = sum(w_d[i] * q[i] * y_d[i] for i in range(m))
+            y_d = [y_d[i] - c * q[i] for i in range(m)]
+        return y_d
+
+n_cert_cases = read_u64()
+for cid in range(n_cert_cases):
+    w = read_f64_vec()
+    b_mat = read_mat()
+    q_got = read_mat()
+    r_got = read_mat()
+    y_vec = read_f64_vec()
+    yp_got = read_f64_vec()
+    delta_got = read_f64_vec()
+    lev_got = read_f64_vec()
+    meta = read_f64_vec()
+    phi_q_got, omega_r_got = float(meta[0]), float(meta[1])
+
+    # Exact Frobenius orthogonality defect ||Q^T W Q - I||_F and ||R^{-1}||_2
+    with localcontext() as ctx:
+        ctx.prec = 110
+        m, r = q_got.shape
+        w_d = [Decimal.from_float(float(v)) for v in w]
+        q_d = [[Decimal.from_float(float(q_got[i, j])) for j in range(r)] for i in range(m)]
+        gram_err_sq = Decimal(0)
+        for a in range(r):
+            for b in range(r):
+                s = sum(w_d[i] * q_d[i][a] * q_d[i][b] for i in range(m))
+                if a == b:
+                    s -= Decimal(1)
+                gram_err_sq += s * s
+        exact_phi_q = float(gram_err_sq.sqrt())
+    if not (phi_q_got >= exact_phi_q * (1.0 - 1e-12)):
+        raise AssertionError(
+            f"CertifiedMgs2Projector case {cid}: phi_q={phi_q_got:.3e} < exact={exact_phi_q:.3e}"
+        )
+
+    sv_r = la.svdvals(r_got)
+    exact_rinv_2 = 1.0 / float(sv_r[-1])
+    if not (omega_r_got >= exact_rinv_2 * (1.0 - 1e-12)):
+        raise AssertionError(
+            f"CertifiedMgs2Projector case {cid}: omega_r={omega_r_got:.3e} < ||R^-1||_2={exact_rinv_2:.3e}"
+        )
+
+    lev_ref = np.sum(q_got * q_got, axis=1)
+    lev_err = float(np.max(np.abs(lev_got - lev_ref))) / max(float(np.max(lev_ref)), 1.0)
+    if lev_err > 1e-13:
+        raise AssertionError(f"CertifiedMgs2Projector case {cid}: row_leverage_sq err={lev_err:.3e}")
+
+    y_exact_d = exact_dec_proj(b_mat, w, y_vec)
+    with localcontext() as ctx:
+        ctx.prec = 110
+        for i in range(len(y_vec)):
+            true_err = float(abs(Decimal.from_float(float(yp_got[i])) - y_exact_d[i]))
+            if not (true_err <= float(delta_got[i])):
+                raise AssertionError(
+                    f"CertifiedMgs2Projector case {cid} row {i}: true_err={true_err:.3e} > delta={delta_got[i]:.3e}"
+                )
+
 if pos != len(buf):
     raise AssertionError(f"trailing bytes in Wave 4 oracle stream: {len(buf) - pos}")
 print(
     f"Wave 4 exact-rational & SciPy oracle PASS "
     f"({n_acc_cases} Fraction RNE cases, {len(x_add)}+{len(x_sq)} DD lanes, "
-    f"{n_stb_cases} STb layouts, {n_proj_cases} projector cases)"
+    f"{n_stb_cases} STb layouts, {n_proj_cases} projector cases, "
+    f"{n_inc_cases} incremental append cases, {n_cert_cases} certified MGS2 cases)"
 )
 "#;
 
@@ -861,6 +961,158 @@ pub(super) fn run_wave4_exact_and_scipy_oracles() -> Result<(), String> {
         push_mat(&mut payload, ym_v.as_ref());
         push_f64_slice(&mut payload, &yp_vfr);
         push_mat(&mut payload, ym_vfr.as_ref());
+    }
+
+    // 5. Issue #62: WeightedOrthogonalProjector incremental append 0-ULP parity vs build & SciPy.
+    {
+        let m = 72_usize;
+        let num_blocks = 8_usize;
+        let k = 8_usize;
+        let block_ids: Vec<usize> = (0..m).map(|i| (i * 5 + 3) % num_blocks).collect();
+        let weights: Vec<f64> = (0..m)
+            .map(|i| 0.5 + 0.25 * ((i * 7 + 1) % 11) as f64)
+            .collect();
+        let x = gen_dense(m, k, 6250);
+        let y_vec = gen_col(m, 6251);
+        let ind = IndicatorSubspace::Partition {
+            block_ids: &block_ids,
+            num_blocks,
+        };
+        let p_batch = WeightedOrthogonalProjector::build(m, ind, Some(&weights), x.as_ref(), None)
+            .map_err(|e| format!("append oracle build: {e}"))?;
+        let mut p_inc = WeightedOrthogonalProjector::with_capacity(m, ind, Some(&weights), k, None)
+            .map_err(|e| format!("append oracle with_capacity: {e}"))?;
+        let bytes = WeightedOrthogonalProjector::append_col_workspace_bytes(m, k)
+            .map_err(|e| e.to_string())?;
+        let mut ws_inc = Workspace::with_capacity_bytes(bytes).map_err(|e| e.to_string())?;
+        for j in 0..k {
+            let col: Vec<f64> = (0..m).map(|i| x[(i, j)]).collect();
+            p_inc
+                .append_col_in_place_with_frame(&col, ws_inc.scope())
+                .map_err(|e| format!("append oracle col {j}: {e}"))?;
+        }
+        let yp_b = p_batch
+            .project(y_vec.as_slice())
+            .map_err(|e| e.to_string())?;
+        let yp_i = p_inc.project(y_vec.as_slice()).map_err(|e| e.to_string())?;
+        let e_mat = Mat::from_fn(
+            m,
+            num_blocks,
+            |i, b| {
+                if block_ids[i] == b { 1.0 } else { 0.0 }
+            },
+        );
+        let yp_b_bits: Vec<u64> = yp_b.as_slice().iter().map(|v| v.to_bits()).collect();
+        let yp_i_bits: Vec<u64> = yp_i.as_slice().iter().map(|v| v.to_bits()).collect();
+        push_u64(&mut payload, 1);
+        push_f64_slice(&mut payload, &weights);
+        push_mat(&mut payload, e_mat.as_ref());
+        push_mat(&mut payload, x.as_ref());
+        push_f64_slice(&mut payload, y_vec.as_slice());
+        push_u64_slice(&mut payload, &yp_b_bits);
+        push_u64_slice(&mut payload, &yp_i_bits);
+    }
+
+    // 6. Issue #62: CertifiedMgs2Projector exact 110-digit Decimal + SciPy certification oracle:
+    //    (a) well-conditioned m=600, r=8 unweighted
+    //    (b) ill-conditioned kappa=1e8 unweighted (m=64, r=6)
+    //    (c) ill-conditioned kappa=1e12 weighted kappa(W)=1e4 (m=64, r=6)
+    //    (d) adversarial tie-breaking B=[1,2,3,4,5], y=[1,2,3,4,5]
+    //    (e) adversarial tie-breaking B=[1,2,3,4,5], r=[0,0,0,1,2]
+    push_u64(&mut payload, 5);
+    let mut push_cert_case = |b_mat: &Mat<f64>,
+                              w_opt: Option<&[f64]>,
+                              y_vec: &[f64],
+                              rel_tol: Option<f64>|
+     -> Result<(), String> {
+        let m = b_mat.nrows();
+        let proj = CertifiedMgs2Projector::build(m, w_opt, b_mat.as_ref(), rel_tol)
+            .map_err(|e| format!("CertifiedMgs2Projector::build: {e}"))?;
+        if proj.basis_rank() != b_mat.ncols() {
+            return Err(format!(
+                "CertifiedMgs2Projector expected full rank {}, got {}",
+                b_mat.ncols(),
+                proj.basis_rank()
+            ));
+        }
+        let (yp, delta) = proj
+            .project_certified(y_vec)
+            .map_err(|e| format!("project_certified: {e}"))?;
+        let w_full: Vec<f64> = match w_opt {
+            Some(w) => w.to_vec(),
+            None => vec![1.0; m],
+        };
+        push_f64_slice(&mut payload, &w_full);
+        push_mat(&mut payload, b_mat.as_ref());
+        push_mat(&mut payload, proj.basis());
+        push_mat(&mut payload, proj.r_factor());
+        push_f64_slice(&mut payload, y_vec);
+        push_f64_slice(&mut payload, yp.as_slice());
+        push_f64_slice(&mut payload, delta.as_slice());
+        push_f64_slice(&mut payload, proj.row_leverage_sq());
+        push_f64_slice(
+            &mut payload,
+            &[proj.orthogonality_defect(), proj.r_inv_norm_bound()],
+        );
+        Ok(())
+    };
+
+    // (a) well-conditioned m=600, r=8 unweighted
+    {
+        let b600 = gen_dense(600, 8, 6260);
+        let y600 = gen_col(600, 6261);
+        push_cert_case(&b600, None, y600.as_slice(), None)?;
+    }
+    // (b) ill-conditioned kappa=1e8 unweighted (m=64, r=6)
+    {
+        let m = 64_usize;
+        let r = 6_usize;
+        let u_f = crate::data::ls_to_faer(gen_dense(m, r, 6262).as_ref())
+            .qr()
+            .compute_thin_Q();
+        let v_f = crate::data::ls_to_faer(gen_dense(r, r, 6263).as_ref())
+            .qr()
+            .compute_thin_Q();
+        let b_ill = Mat::from_fn(m, r, |i, j| {
+            let mut s = 0.0;
+            for l in 0..r {
+                let sv = 1e8_f64.powf(-(l as f64) / ((r - 1) as f64));
+                s += u_f[(i, l)] * sv * v_f[(j, l)];
+            }
+            s
+        });
+        let y_ill = gen_col(m, 6264);
+        push_cert_case(&b_ill, None, y_ill.as_slice(), Some(1e-14))?;
+    }
+    // (c) ill-conditioned kappa=1e12 weighted kappa(W)=1e4 (m=64, r=6)
+    {
+        let m = 64_usize;
+        let r = 6_usize;
+        let w: Vec<f64> = (0..m)
+            .map(|i| 1e4_f64.powf(((i * 13 + 5) % m) as f64 / ((m - 1) as f64) - 0.5))
+            .collect();
+        let u_f = crate::data::ls_to_faer(gen_dense(m, r, 6265).as_ref())
+            .qr()
+            .compute_thin_Q();
+        let v_f = crate::data::ls_to_faer(gen_dense(r, r, 6266).as_ref())
+            .qr()
+            .compute_thin_Q();
+        let b_ill = Mat::from_fn(m, r, |i, j| {
+            let mut s = 0.0;
+            for l in 0..r {
+                let sv = 1e12_f64.powf(-(l as f64) / ((r - 1) as f64));
+                s += u_f[(i, l)] * sv * v_f[(j, l)];
+            }
+            s / w[i].sqrt()
+        });
+        let y_ill = gen_col(m, 6267);
+        push_cert_case(&b_ill, Some(&w), y_ill.as_slice(), Some(1e-14))?;
+    }
+    // (d) & (e) adversarial tie-breaking B=[1,2,3,4,5], y=[1,2,3,4,5] and r=[0,0,0,1,2]
+    {
+        let b_tie = Mat::from_fn(5, 1, |i, _| (i + 1) as f64);
+        push_cert_case(&b_tie, None, &[1.0, 2.0, 3.0, 4.0, 5.0], None)?;
+        push_cert_case(&b_tie, None, &[0.0, 0.0, 0.0, 1.0, 2.0], None)?;
     }
 
     super::run_python_oracle(

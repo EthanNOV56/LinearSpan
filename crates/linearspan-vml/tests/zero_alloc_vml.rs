@@ -1,4 +1,4 @@
-//! Integration test proving strictly `0` heap allocations across all 50 public
+//! Integration test proving strictly `0` heap allocations across all 56 public
 //! `linearspan-vml` functions after initial warm-up, measured via a custom `#[global_allocator]`.
 //!
 //! Covers normal, odd/tail-length, Payne–Hanek cold-path (`sin`/`cos`/`sincos`), and `erfc`
@@ -18,9 +18,11 @@ use linearspan_vml::{
     ln_f32_in_place, ln_f32_into, ln_f64_in_place, ln_f64_into, log1p_f32_in_place, log1p_f32_into,
     log1p_f64_in_place, log1p_f64_into, pow_f32_in_place, pow_f32_into, pow_f64_in_place,
     pow_f64_into, pow_scalar_f32_in_place, pow_scalar_f32_into, pow_scalar_f64_in_place,
-    pow_scalar_f64_into, sin_f32_in_place, sin_f32_into, sin_f64_in_place, sin_f64_into,
-    sincos_f32_into, sincos_f64_into, sqrt_f32_in_place, sqrt_f32_into, sqrt_f64_in_place,
-    sqrt_f64_into, tanh_f32_in_place, tanh_f32_into, tanh_f64_in_place, tanh_f64_into,
+    pow_scalar_f64_into, powi_f32, powi_f64, powi_scalar_f32_in_place, powi_scalar_f32_into,
+    powi_scalar_f64_in_place, powi_scalar_f64_into, sin_f32_in_place, sin_f32_into,
+    sin_f64_in_place, sin_f64_into, sincos_f32_into, sincos_f64_into, sqrt_f32_in_place,
+    sqrt_f32_into, sqrt_f64_in_place, sqrt_f64_into, tanh_f32_in_place, tanh_f32_into,
+    tanh_f64_in_place, tanh_f64_into,
 };
 
 struct CountingAllocator;
@@ -278,6 +280,19 @@ fn main() {
             pow_scalar_f32_in_place(&mut buf32, e);
         }
 
+        for e in [i32::MIN, -17, -2, -1, 0, 1, 2, 3, 4, 17, i32::MAX] {
+            assert_eq!(powi_scalar_f64_into(&src64, e, &mut dst64), Ok(()));
+            buf64.copy_from_slice(&src64);
+            powi_scalar_f64_in_place(&mut buf64, e);
+            assert_eq!(powi_scalar_f32_into(&src32, e, &mut dst32), Ok(()));
+            buf32.copy_from_slice(&src32);
+            powi_scalar_f32_in_place(&mut buf32, e);
+            let s64 = powi_f64(src64[0], e);
+            let s32 = powi_f32(src32[0], e);
+            assert_eq!(dst64[0].to_bits(), s64.to_bits());
+            assert_eq!(dst32[0].to_bits(), s32.to_bits());
+        }
+
         // Phase-3 trig kernels (normal + odd-length + Payne-Hanek cold paths).
         assert_eq!(sin_f64_into(&src64, &mut dst64), Ok(()));
         buf64.copy_from_slice(&src64);
@@ -371,6 +386,20 @@ fn main() {
             Err(VmlError::LengthMismatch {
                 src_len: N - 1,
                 dst_len: N,
+            })
+        );
+        assert_eq!(
+            powi_scalar_f64_into(&src64, 3, &mut dst64[..N - 1]),
+            Err(VmlError::LengthMismatch {
+                src_len: N,
+                dst_len: N - 1,
+            })
+        );
+        assert_eq!(
+            powi_scalar_f32_into(&src32, -2, &mut dst32[..N - 1]),
+            Err(VmlError::LengthMismatch {
+                src_len: N,
+                dst_len: N - 1,
             })
         );
         assert_eq!(

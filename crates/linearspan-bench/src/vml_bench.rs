@@ -1,9 +1,9 @@
-//! Paired VML benchmarks (`--bench-vml` / `--bench-vml-tsv`) comparing all 50 public
-//! `linearspan-vml` functions (`{exp, expm1, ln, log1p, sqrt, pow, pow_scalar, sin, cos,
-//! sincos, tanh, erf, erfc}` x `{f64, f32}` x `{into, in_place}`, `sincos` `into`-only)
-//! against Rust scalar `std` (`libm`) and a pure-Rust Sun `fdlibm` scalar `erf`/`erfc`
-//! baseline across `n in {16, 64, 256, 257, 4096, 100_000}` with out-of-timer validation and
-//! canonical 17-column TSV telemetry.
+//! Paired VML benchmarks (`--bench-vml` / `--bench-vml-tsv`) comparing all 56 public
+//! `linearspan-vml` functions (`{exp, expm1, ln, log1p, sqrt, pow, pow_scalar, powi_scalar, sin,
+//! cos, sincos, tanh, erf, erfc}` x `{f64, f32}` x `{into, in_place}`, `sincos` `into`-only, plus
+//! scalar `powi_f64`/`powi_f32`) against Rust scalar `std` (`libm`) and a pure-Rust Sun `fdlibm`
+//! scalar `erf`/`erfc` baseline across `n in {16, 64, 256, 257, 4096, 100_000}` with out-of-timer
+//! validation and canonical 17-column TSV telemetry.
 
 #![allow(
     clippy::print_stdout,
@@ -20,9 +20,11 @@ use linearspan_vml::{
     ln_f32_into, ln_f64_in_place, ln_f64_into, log1p_f32_in_place, log1p_f32_into,
     log1p_f64_in_place, log1p_f64_into, pow_f32_in_place, pow_f32_into, pow_f64_in_place,
     pow_f64_into, pow_scalar_f32_in_place, pow_scalar_f32_into, pow_scalar_f64_in_place,
-    pow_scalar_f64_into, sin_f32_in_place, sin_f32_into, sin_f64_in_place, sin_f64_into,
-    sincos_f32_into, sincos_f64_into, sqrt_f32_in_place, sqrt_f32_into, sqrt_f64_in_place,
-    sqrt_f64_into, tanh_f32_in_place, tanh_f32_into, tanh_f64_in_place, tanh_f64_into,
+    pow_scalar_f64_into, powi_f32, powi_f64, powi_scalar_f32_in_place, powi_scalar_f32_into,
+    powi_scalar_f64_in_place, powi_scalar_f64_into, sin_f32_in_place, sin_f32_into,
+    sin_f64_in_place, sin_f64_into, sincos_f32_into, sincos_f64_into, sqrt_f32_in_place,
+    sqrt_f32_into, sqrt_f64_in_place, sqrt_f64_into, tanh_f32_in_place, tanh_f32_into,
+    tanh_f64_in_place, tanh_f64_into,
 };
 
 use crate::bench::fmt_time;
@@ -1388,5 +1390,108 @@ pub(crate) fn run(tsv: bool) -> Result<(), String> {
     );
     bench_sincos_f32(rep)?;
 
+    rep.section("Issue #57: linearspan-vml pure-Rust powi (f64 & f32 vs std powi)");
+    bench_powi(rep)?;
+
+    Ok(())
+}
+
+fn bench_powi(rep: VmlReporter) -> Result<(), String> {
+    if powi_f64(2.0, -1074).to_bits() != 1_u64 || powi_f32(2.0, -149).to_bits() != 1_u32 {
+        return Err("powi extreme-scale subnormal rescue smoke check failed".into());
+    }
+    let lengths: &[usize] = &[257, 4096, 100_000];
+    let exps: &[i32] = &[-2, 2, 3, 5, 17, -17];
+    for &exp in exps {
+        let ulp_lim = u64::from(exp.unsigned_abs()).max(1);
+        for &n in lengths {
+            let base64: Vec<f64> = (0..n)
+                .map(|i| {
+                    let s = if (i & 1) == 0 { 1.0 } else { -1.0 };
+                    s * (0.5 + 1.5 * (i as f64) / ((n - 1).max(1) as f64))
+                })
+                .collect();
+            let base32: Vec<f32> = base64.iter().map(|&v| v as f32).collect();
+            let mut d64 = vec![0.0_f64; n];
+            let mut r64 = vec![0.0_f64; n];
+            let mut ip64 = base64.clone();
+            let mut d32 = vec![0.0_f32; n];
+            let mut r32 = vec![0.0_f32; n];
+            let mut ip32 = base32.clone();
+            let inner = inner_iters_for(n);
+
+            powi_scalar_f64_into(&base64, exp, &mut d64).map_err(|e| e.to_string())?;
+            powi_scalar_f64_in_place(&mut ip64, exp);
+            powi_scalar_f32_into(&base32, exp, &mut d32).map_err(|e| e.to_string())?;
+            powi_scalar_f32_in_place(&mut ip32, exp);
+            for i in 0..n {
+                if d64[i].to_bits() != ip64[i].to_bits()
+                    || d64[i].to_bits() != powi_f64(base64[i], exp).to_bits()
+                    || d64[i].to_bits().abs_diff(base64[i].powi(exp).to_bits()) > ulp_lim
+                {
+                    return Err(format!("powi_f64(exp={exp}, n={n})[{i}] validation failed"));
+                }
+                if d32[i].to_bits() != ip32[i].to_bits()
+                    || d32[i].to_bits() != powi_f32(base32[i], exp).to_bits()
+                    || u64::from(d32[i].to_bits().abs_diff(base32[i].powi(exp).to_bits()))
+                        > ulp_lim + 1
+                {
+                    return Err(format!("powi_f32(exp={exp}, n={n})[{i}] validation failed"));
+                }
+            }
+
+            let (t_ls64, t_ref64) = pair(
+                2,
+                8,
+                inner,
+                || {
+                    powi_scalar_f64_into(black_box(&base64), black_box(exp), &mut d64)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&d64);
+                    Ok(())
+                },
+                || {
+                    for (&x, y) in black_box(&base64).iter().zip(r64.iter_mut()) {
+                        *y = x.powi(black_box(exp));
+                    }
+                    black_box(&r64);
+                    Ok(())
+                },
+            )?;
+            rep.row(
+                &format!("powi_scalar_f64_into exp={exp} n={n}"),
+                &t_ls64,
+                &t_ref64,
+                n,
+                "std-powi",
+            );
+
+            let (t_ls32, t_ref32) = pair(
+                2,
+                8,
+                inner,
+                || {
+                    powi_scalar_f32_into(black_box(&base32), black_box(exp), &mut d32)
+                        .map_err(|e| e.to_string())?;
+                    black_box(&d32);
+                    Ok(())
+                },
+                || {
+                    for (&x, y) in black_box(&base32).iter().zip(r32.iter_mut()) {
+                        *y = x.powi(black_box(exp));
+                    }
+                    black_box(&r32);
+                    Ok(())
+                },
+            )?;
+            rep.row(
+                &format!("powi_scalar_f32_into exp={exp} n={n}"),
+                &t_ls32,
+                &t_ref32,
+                n,
+                "std-powi",
+            );
+        }
+    }
     Ok(())
 }

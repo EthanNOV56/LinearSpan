@@ -16,9 +16,10 @@
 use linearspan_vml::{
     VmlError, cos_f32_in_place, cos_f32_into, cos_f64_in_place, cos_f64_into, erf_f32_in_place,
     erf_f32_into, erf_f64_in_place, erf_f64_into, erfc_f32_in_place, erfc_f32_into,
-    erfc_f64_in_place, erfc_f64_into, sin_f32_in_place, sin_f32_into, sin_f64_in_place,
-    sin_f64_into, sincos_f32_into, sincos_f64_into, tanh_f32_in_place, tanh_f32_into,
-    tanh_f64_in_place, tanh_f64_into,
+    erfc_f64_in_place, erfc_f64_into, powi_f32, powi_f64, powi_scalar_f32_in_place,
+    powi_scalar_f32_into, powi_scalar_f64_in_place, powi_scalar_f64_into, sin_f32_in_place,
+    sin_f32_into, sin_f64_in_place, sin_f64_into, sincos_f32_into, sincos_f64_into,
+    tanh_f32_in_place, tanh_f32_into, tanh_f64_in_place, tanh_f64_into,
 };
 
 use crate::vml_bench::{
@@ -881,6 +882,99 @@ verify_unary("erfc", False, 2.5, "fdlibm_")
 verify_unary("erf", True, 1.0, "fdlibm_")
 verify_unary("erfc", True, 2.5, "fdlibm_")
 
+def verify_powi(is_f32):
+    global pos
+    tag = "f32" if is_f32 else "f64"
+    pz = POS_ZERO_32 if is_f32 else POS_ZERO_64
+    nz = NEG_ZERO_32 if is_f32 else NEG_ZERO_64
+    one = ONE_32 if is_f32 else ONE_64
+    none = NEG_ONE_32 if is_f32 else NEG_ONE_64
+    pinf = 0x7F80_0000 if is_f32 else 0x7FF0_0000_0000_0000
+    ninf = 0xFF80_0000 if is_f32 else 0xFFF0_0000_0000_0000
+    max_fin = (Decimal(2) - Decimal(2) ** (-24)) * (Decimal(2) ** 127) if is_f32 else (
+        (Decimal(2) - Decimal(2) ** (-53)) * (Decimal(2) ** 1023)
+    )
+    min_half_sub = Decimal(2) ** (-150) if is_f32 else Decimal(2) ** (-1075)
+    num_exps = read_u64()
+    max_ratio = 0.0
+    total_pts = 0
+    for _ in range(num_exps):
+        exp = struct.unpack_from("<i", buf, pos)[0]
+        pos += 4
+        xs_b = read_u32_array() if is_f32 else read_u64_array()
+        ys_b = read_u32_array() if is_f32 else read_u64_array()
+        total_pts += len(xs_b)
+        odd = (abs(exp) & 1) == 1
+        higham = 0.0 if exp in (0, 1) else (0.5 if exp in (-1, 2) else float(abs(exp)))
+        for xb_i, yb_i in zip(xs_b, ys_b):
+            xb, yb = int(xb_i), int(yb_i)
+            x = bits_to_f32(xb) if is_f32 else bits_to_f64(xb)
+            y = bits_to_f32(yb) if is_f32 else bits_to_f64(yb)
+            if exp == 0:
+                if yb != one:
+                    raise AssertionError(f"powi_{tag}({x!r}, 0): got 0x{yb:x} != +1.0")
+                continue
+            if math.isnan(x):
+                if not math.isnan(y):
+                    raise AssertionError(f"powi_{tag}(NaN, {exp}): got {y!r}")
+                continue
+            if exp == 1:
+                if yb != xb:
+                    raise AssertionError(f"powi_{tag}({x!r}, 1): 0x{yb:x} != 0x{xb:x}")
+                continue
+            if x == 0.0:
+                neg = math.copysign(1.0, x) < 0.0
+                if exp > 0:
+                    want = nz if (neg and odd) else pz
+                else:
+                    want = ninf if (neg and odd) else pinf
+                if yb != want:
+                    raise AssertionError(f"powi_{tag}({x!r}, {exp}): 0x{yb:x} != 0x{want:x}")
+                continue
+            if math.isinf(x):
+                neg = x < 0.0
+                if exp > 0:
+                    want = ninf if (neg and odd) else pinf
+                else:
+                    want = nz if (neg and odd) else pz
+                if yb != want:
+                    raise AssertionError(f"powi_{tag}({x!r}, {exp}): 0x{yb:x} != 0x{want:x}")
+                continue
+            if abs(exp) > 2000:
+                ax = abs(x)
+                if ax == 1.0:
+                    want = none if (x < 0.0 and odd) else one
+                elif (ax > 1.0 and exp > 0) or (ax < 1.0 and exp < 0):
+                    want = ninf if (x < 0.0 and odd) else pinf
+                else:
+                    want = nz if (x < 0.0 and odd) else pz
+                if yb != want:
+                    raise AssertionError(f"powi_{tag}({x!r}, {exp}): 0x{yb:x} != 0x{want:x}")
+                continue
+            with localcontext() as ctx:
+                ctx.prec = 140
+                ex = Decimal.from_float(x) ** exp
+                aex = abs(ex)
+                if aex >= max_fin:
+                    want = ninf if (ex < 0) else pinf
+                    if yb != want:
+                        raise AssertionError(f"powi_{tag}({x!r}, {exp}) ovf: 0x{yb:x} != 0x{want:x}")
+                elif aex <= min_half_sub:
+                    want = nz if (x < 0.0 and odd) else pz
+                    if yb != want:
+                        raise AssertionError(f"powi_{tag}({x!r}, {exp}) udf: 0x{yb:x} != 0x{want:x}")
+                else:
+                    u = ulp_dec(is_f32, yb, ex)
+                    lim = higham + 0.5
+                    if u > lim:
+                        raise AssertionError(f"powi_{tag}({x!r}, {exp}): ULP {u:.4f} > {lim}")
+                    if higham > 0.0:
+                        max_ratio = max(max_ratio, u / higham)
+    summary.append(f"powi_{tag}:pts={total_pts},max_ulp_over_higham={max_ratio:.3f}")
+
+verify_powi(False)
+verify_powi(True)
+
 if pos != len(buf):
     raise AssertionError(f"trailing bytes in VML Phase-3 oracle stream: {len(buf) - pos}")
 
@@ -1032,6 +1126,128 @@ pub(crate) fn run_vml_ext_oracles() -> Result<(), String> {
     push_u64(&mut payload, ref32_x.len() as u64);
     push_f32_bits(&mut payload, ref32_x);
     push_f32_bits(&mut payload, &ref32_erfc);
+
+    // 6. Pure-Rust zero-libm `powi*` 140-digit Decimal + extreme-scale rescue oracle (`f64` & `f32`)
+    let powi_exps_f64 = [
+        i32::MIN,
+        -1074,
+        -17,
+        -4,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        17,
+        i32::MAX,
+    ];
+    let mut powi_x64 = specials_f64().to_vec();
+    powi_x64.extend_from_slice(&[
+        2.0,
+        -2.0,
+        0.5,
+        -0.5,
+        1.375,
+        -0.875,
+        1e-200,
+        1e-160,
+        1e-154,
+        1e155,
+        1e200,
+        f64::from_bits(0x1ff0_0000_0000_0001),
+        f64::from_bits(0x5ff8_0000_0000_0000),
+    ]);
+    let mut state64 = 0x0057_0064_u64;
+    for _ in 0..96 {
+        let u = (next_rand(&mut state64) >> 11) as f64 * 2.0_f64.powi(-53);
+        let sign = if (next_rand(&mut state64) & 1) == 0 {
+            1.0
+        } else {
+            -1.0
+        };
+        powi_x64.push(sign * 2.0_f64.powf(-8.0 + 16.0 * u));
+    }
+    push_u64(&mut payload, powi_exps_f64.len() as u64);
+    for &exp in &powi_exps_f64 {
+        let mut y = vec![0.0_f64; powi_x64.len()];
+        powi_scalar_f64_into(&powi_x64, exp, &mut y)
+            .map_err(|e| format!("powi_scalar_f64_into({exp}): {e}"))?;
+        let mut ip = powi_x64.clone();
+        powi_scalar_f64_in_place(&mut ip, exp);
+        check_into_vs_in_place_f64("powi_f64", &y, &ip)?;
+        for (&bx, &by) in powi_x64.iter().zip(&y) {
+            if !eq_f64_bits_or_nan(by, powi_f64(bx, exp)) {
+                return Err(format!("powi_f64({bx:?}, {exp}) != slice bitwise"));
+            }
+        }
+        payload.extend_from_slice(&exp.to_le_bytes());
+        push_f64_bits(&mut payload, &powi_x64);
+        push_f64_bits(&mut payload, &y);
+    }
+
+    let powi_exps_f32 = [
+        i32::MIN,
+        -149,
+        -17,
+        -4,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        17,
+        i32::MAX,
+    ];
+    let mut powi_x32 = specials_f32().to_vec();
+    powi_x32.extend_from_slice(&[
+        2.0,
+        -2.0,
+        0.5,
+        -0.5,
+        1.375,
+        -0.875,
+        1e-25,
+        1e-20,
+        1e20,
+        1e25,
+        f32::from_bits(0x1f80_0001),
+        f32::from_bits(0x5fc0_0000),
+    ]);
+    let mut state32 = 0x0057_0032_u64;
+    for _ in 0..96 {
+        let u = (next_rand(&mut state32) >> 11) as f64 * 2.0_f64.powi(-53);
+        let sign = if (next_rand(&mut state32) & 1) == 0 {
+            1.0_f32
+        } else {
+            -1.0_f32
+        };
+        powi_x32.push(sign * (2.0_f64.powf(-4.0 + 8.0 * u) as f32));
+    }
+    push_u64(&mut payload, powi_exps_f32.len() as u64);
+    for &exp in &powi_exps_f32 {
+        let mut y = vec![0.0_f32; powi_x32.len()];
+        powi_scalar_f32_into(&powi_x32, exp, &mut y)
+            .map_err(|e| format!("powi_scalar_f32_into({exp}): {e}"))?;
+        let mut ip = powi_x32.clone();
+        powi_scalar_f32_in_place(&mut ip, exp);
+        check_into_vs_in_place_f32("powi_f32", &y, &ip)?;
+        for (&bx, &by) in powi_x32.iter().zip(&y) {
+            if !eq_f32_bits_or_nan(by, powi_f32(bx, exp)) {
+                return Err(format!("powi_f32({bx:?}, {exp}) != slice bitwise"));
+            }
+        }
+        payload.extend_from_slice(&exp.to_le_bytes());
+        push_f32_bits(&mut payload, &powi_x32);
+        push_f32_bits(&mut payload, &y);
+    }
 
     super::run_python_oracle(
         VML_EXT_DECIMAL_PY,

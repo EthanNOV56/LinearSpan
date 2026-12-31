@@ -33,11 +33,45 @@ use std::arch::x86_64::{
     _mm256_unpackhi_pd, _mm256_unpacklo_pd, _mm256_xor_pd, _mm256_xor_ps, _mm256_xor_si256,
 };
 
-use super::scalar::{self, ScalarF32, ScalarF64};
+use super::scalar;
 use super::{
     BinaryF32Op, BinaryF64Op, Exp16Table, Ln16Table, Ln64Table, SimdFloat, UnaryDualF32Op,
     UnaryDualF64Op, UnaryF32Op, UnaryF64Op,
 };
+
+/// Hardware-FMA 1-lane `f64` helper for `x86_64` AVX2/AVX-512 scalar tails (`0` OS-`libm` calls).
+#[inline]
+#[target_feature(enable = "fma")]
+fn x86_hw_fma_f64(a: f64, b: f64, c: f64) -> f64 {
+    a.mul_add(b, c)
+}
+
+/// Hardware-FMA 1-lane `f32` helper for `x86_64` AVX2/AVX-512 scalar tails (`0` OS-`libm` calls).
+#[inline]
+#[target_feature(enable = "fma")]
+fn x86_hw_fma_f32(a: f32, b: f32, c: f32) -> f32 {
+    a.mul_add(b, c)
+}
+
+/// Hardware-FMA 1-lane `f64` wrapper invoked exclusively inside `#[target_feature(enable = "...,fma")]` drivers.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct X86ScalarF64(pub(super) f64);
+
+/// Hardware-FMA 1-lane `f32` wrapper invoked exclusively inside `#[target_feature(enable = "...,fma")]` drivers.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct X86ScalarF32(pub(super) f32);
+
+scalar::impl_scalar_f64_simd!(X86ScalarF64, |a, b, c| {
+    // SAFETY: Only invoked inside `#[target_feature(enable = "...,fma")]` drivers; register-only.
+    unsafe { x86_hw_fma_f64(a, b, c) }
+});
+
+scalar::impl_scalar_f32_simd!(X86ScalarF32, |a, b, c| {
+    // SAFETY: Only invoked inside `#[target_feature(enable = "...,fma")]` drivers; register-only.
+    unsafe { x86_hw_fma_f32(a, b, c) }
+});
 
 /// Runtime check for `x86_64` AVX2 + FMA support.
 #[inline]
@@ -841,7 +875,7 @@ fn map_f64_into_impl<Op: UnaryF64Op>(src: &[f64], dst: &mut [f64], op: Op) {
         storeu_pd4(dc, r.0);
     }
     for (&x, y) in s_final.iter().zip(d_final) {
-        *y = op.eval(ScalarF64(x)).0;
+        *y = op.eval(X86ScalarF64(x)).0;
     }
 }
 
@@ -894,7 +928,7 @@ fn map_f64_in_place_impl<Op: UnaryF64Op>(buf: &mut [f64], op: Op) {
         storeu_pd4(c, r.0);
     }
     for x in final_rem {
-        *x = op.eval(ScalarF64(*x)).0;
+        *x = op.eval(X86ScalarF64(*x)).0;
     }
 }
 
@@ -953,7 +987,7 @@ fn map_f32_into_impl<Op: UnaryF32Op>(src: &[f32], dst: &mut [f32], op: Op) {
         storeu_ps8(dc, r.0);
     }
     for (&x, y) in s_final.iter().zip(d_final) {
-        *y = op.eval(ScalarF32(x)).0;
+        *y = op.eval(X86ScalarF32(x)).0;
     }
 }
 
@@ -1006,7 +1040,7 @@ fn map_f32_in_place_impl<Op: UnaryF32Op>(buf: &mut [f32], op: Op) {
         storeu_ps8(c, r.0);
     }
     for x in final_rem {
-        *x = op.eval(ScalarF32(*x)).0;
+        *x = op.eval(X86ScalarF32(*x)).0;
     }
 }
 
@@ -1080,7 +1114,7 @@ fn map_binary_f64_into_impl<Op: BinaryF64Op>(base: &[f64], exp: &[f64], dst: &mu
         storeu_pd4(dc, r.0);
     }
     for ((&x, &y), z) in b_final.iter().zip(e_final).zip(d_final) {
-        *z = op.eval(ScalarF64(x), ScalarF64(y)).0;
+        *z = op.eval(X86ScalarF64(x), X86ScalarF64(y)).0;
     }
 }
 
@@ -1107,7 +1141,7 @@ fn map_binary_f64_in_place_impl<Op: BinaryF64Op>(base: &mut [f64], exp: &[f64], 
         storeu_pd4(bc, r.0);
     }
     for (x, &y) in b_final.iter_mut().zip(e_final) {
-        *x = op.eval(ScalarF64(*x), ScalarF64(y)).0;
+        *x = op.eval(X86ScalarF64(*x), X86ScalarF64(y)).0;
     }
 }
 
@@ -1137,7 +1171,7 @@ fn map_binary_f32_into_impl<Op: BinaryF32Op>(base: &[f32], exp: &[f32], dst: &mu
         storeu_ps8(dc, r.0);
     }
     for ((&x, &y), z) in b_final.iter().zip(e_final).zip(d_final) {
-        *z = op.eval(ScalarF32(x), ScalarF32(y)).0;
+        *z = op.eval(X86ScalarF32(x), X86ScalarF32(y)).0;
     }
 }
 
@@ -1164,7 +1198,7 @@ fn map_binary_f32_in_place_impl<Op: BinaryF32Op>(base: &mut [f32], exp: &[f32], 
         storeu_ps8(bc, r.0);
     }
     for (x, &y) in b_final.iter_mut().zip(e_final) {
-        *x = op.eval(ScalarF32(*x), ScalarF32(y)).0;
+        *x = op.eval(X86ScalarF32(*x), X86ScalarF32(y)).0;
     }
 }
 
@@ -1286,7 +1320,7 @@ fn map_dual_f64_into_impl<Op: UnaryDualF64Op>(
         storeu_pd4(bc, rb.0);
     }
     for ((&x, ya), yb) in s_final.iter().zip(a_final).zip(b_final) {
-        let (ra, rb) = op.eval(ScalarF64(x));
+        let (ra, rb) = op.eval(X86ScalarF64(x));
         *ya = ra.0;
         *yb = rb.0;
     }
@@ -1322,7 +1356,7 @@ fn map_dual_f32_into_impl<Op: UnaryDualF32Op>(
         storeu_ps8(bc, rb.0);
     }
     for ((&x, ya), yb) in s_final.iter().zip(a_final).zip(b_final) {
-        let (ra, rb) = op.eval(ScalarF32(x));
+        let (ra, rb) = op.eval(X86ScalarF32(x));
         *ya = ra.0;
         *yb = rb.0;
     }

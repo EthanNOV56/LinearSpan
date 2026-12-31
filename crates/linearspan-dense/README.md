@@ -200,6 +200,28 @@ fn main() -> Result<()> {
 }
 ```
 
+### Incremental basis append and strict non-FMA certified MGS2
+
+For sequential basis expansion without $O(K^3 m)$ rebuilds, reserve basis
+column capacity once with `WeightedOrthogonalProjector::with_capacity` and
+append columns one at a time in $O(m \cdot r)$ time via `append_col_in_place`
+or `append_col_in_place_with_frame` (sized by `append_col_workspace_bytes`),
+reusing the same allocation across loops via $O(1)$ `reset()` with `0` heap
+allocations and `0`-ULP bitwise parity against batch `build`.
+
+When cross-ISA / cross-OS bit-reproducibility without FMA contraction or
+explicit a-posteriori residual bounds are required, use the sibling
+`CertifiedMgs2Projector` and `Mgs2ColStatus` types. `CertifiedMgs2Projector`
+runs strict non-FMA IEEE-754 unconditional 2-pass weighted MGS2 with exact
+power-of-two equilibration, reports `Mgs2ColStatus::Accepted` or
+`Mgs2ColStatus::RankDeficient` per column, maintains incremental certification
+metadata (`r_factor`, `r_inv_factor`, `r_inv_norm_bound`,
+`orthogonality_defect` via pure non-FMA `Dot2`, and per-row
+`row_leverage_sq`), and computes non-asymptotic componentwise residual error
+bounds via `project_certified`, `project_certified_in_place`, and
+`project_certified_in_place_with_frame` with zero heap allocations on a
+pre-sized `Workspace`.
+
 ## Values-only spectra and generalized eigenproblems
 
 When eigenvectors or singular vectors are not needed, use the values-only

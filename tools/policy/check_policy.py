@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Workspace policy guard for LinearSpan.
 
-Enforces the seven workspace-specific invariants that standard Rust tools do not
+Enforces the eight workspace-specific invariants that standard Rust tools do not
 provide out of the box:
 
   1. arch                - Acyclic 4-layer DAG (`core -> blas -> {dense, sparse} -> facade`),
@@ -13,6 +13,7 @@ provide out of the box:
   5. diff-guard          - Block newly added panics/unwraps/unsafe and bare `#[allow(...)]`
   6. hygiene             - OSS desensitization, secrets guard, and relative markdown link integrity
   7. api-coverage        - Monotonic oracle & benchmark coverage ratchet over public numerical APIs
+  8. vml-no-libm         - Zero OS-`libm` float methods / `extern "C"` leaks in `linearspan-vml/src`
 
 Usage:
     python3 tools/policy/check_policy.py
@@ -62,6 +63,13 @@ RE_CRATE_DENY_CFG_NOT_TEST = re.compile(
 RE_ZERO_LEGACY = re.compile(r"::legacy\b|\b(?:crate|super|self)::legacy\b|\bmod\s+legacy\b")
 RE_PATH_ATTR = re.compile(r"#!?\[\s*path\s*=")
 RE_PUB_USE_GLOB = re.compile(r"\bpub(?:\([^)]*\))?\s+use\s+[^;]*::\*\s*;")
+RE_VML_EXTERN_ABI = re.compile(r'\bextern\s+"(?:C|system)(?:-unwind)?"')
+RE_VML_FORBIDDEN_LIBM_METHOD = re.compile(
+    r"\.(?:powi|powf|exp|exp2|exp_m1|ln|log|log2|log10|ln_1p|"
+    r"sin|cos|sin_cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|"
+    r"hypot|cbrt|floor|ceil|round|round_ties_even|trunc|fract|rem_euclid|div_euclid)\s*\("
+)
+RE_VML_MUL_ADD = re.compile(r"\.mul_add\s*\(")
 
 DIFF_FORBIDDEN: list[tuple[str, re.Pattern[str], str | None]] = [
     ("unwrap", re.compile(r"\.unwrap\s*\("), None),
@@ -795,6 +803,65 @@ def check_api_coverage(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> Chec
     )
 
 
+def check_vml_no_libm(repo_root: Path = REPO_ROOT) -> CheckResult:
+    """Enforce zero OS-`libm` std float method / extern ABI leaks in `linearspan-vml/src`."""
+    t0 = time.monotonic()
+    vml_src = repo_root / "crates" / "linearspan-vml" / "src"
+    findings: list[str] = []
+    scanned = 0
+
+    if vml_src.is_dir():
+        for rs in sorted(vml_src.rglob("*.rs")):
+            scanned += 1
+            rel = rs.relative_to(repo_root).as_posix()
+            src = rs.read_text(encoding="utf-8")
+            lines = src.splitlines()
+            prod_end = production_prefix_end_line(src) - 1
+
+            for idx in range(prod_end):
+                lineno = idx + 1
+                raw_code = lines[idx].split("//", 1)[0]
+                code = RE_STR_LITERAL.sub('""', raw_code)
+
+                if RE_VML_EXTERN_ABI.search(raw_code):
+                    findings.append(
+                        f"{rel}:{lineno}: forbidden extern C/system block in linearspan-vml"
+                    )
+
+                for m in RE_VML_FORBIDDEN_LIBM_METHOD.finditer(code):
+                    findings.append(
+                        f"{rel}:{lineno}: forbidden OS-libm float method `{m.group(0)}` in linearspan-vml"
+                    )
+
+                if RE_VML_MUL_ADD.search(code):
+                    ctx = "\n".join(lines[max(0, idx - 12) : idx])
+                    allowed_scalar = (
+                        rel == "crates/linearspan-vml/src/simd/scalar.rs"
+                        and 'target_feature = "fma"' in ctx
+                        and "not(any(" not in ctx
+                    )
+                    allowed_x86 = (
+                        rel == "crates/linearspan-vml/src/simd/x86_avx2.rs"
+                        and '#[target_feature(enable = "fma")]' in ctx
+                    )
+                    if not (allowed_scalar or allowed_x86):
+                        findings.append(
+                            f"{rel}:{lineno}: unquarantined `.mul_add(` in linearspan-vml "
+                            "(allowed only in compile-time hardware-FMA cfg arm in simd/scalar.rs "
+                            "or #[target_feature(enable = \"fma\")] helpers in simd/x86_avx2.rs)"
+                        )
+
+    return CheckResult(
+        "vml-no-libm",
+        not findings,
+        time.monotonic() - t0,
+        f"verified {scanned} linearspan-vml source file(s): 0 OS-libm leaks"
+        if not findings
+        else f"{len(findings)} linearspan-vml OS-libm violation(s)",
+        findings,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Workspace policy guard for LinearSpan.")
     parser.add_argument("--diff", action="store_true", help="Run only git diff-guard")
@@ -813,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
             check_diff_guard(cfg, REPO_ROOT, args.base),
             check_hygiene(REPO_ROOT),
             check_api_coverage(cfg, REPO_ROOT),
+            check_vml_no_libm(REPO_ROOT),
         ]
     )
 

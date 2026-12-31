@@ -475,7 +475,7 @@ fn payne_hanek_pio2_f64(ax: f64) -> (u8, ScalarF64, ScalarF64) {
     let e = ((ux >> 52) as i32) - 1023; // e in 15..=1023 (`f32` widened >= 2^15, `f64` >= 2^20)
     let sig = (1_u64 << 52) | (ux & ((1_u64 << 52) - 1));
     let p = (e + 76) as usize; // in 91..=1099
-    let j = p >> 6; // in 1..=17 (`j - 1 >= 0` and `j + 3 <= 20` always in bounds)
+    let j = (p >> 6).clamp(1, 17); // in 1..=17 (`j - 1 >= 0` and `j + 3 <= 20` always in bounds)
     let b = (p & 63) as u32;
 
     let words = [

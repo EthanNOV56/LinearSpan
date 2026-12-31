@@ -157,11 +157,12 @@ pub use linearspan_core::{
 
 #[cfg(feature = "dense")]
 pub use linearspan_dense::{
-    Cholesky, CholeskyJitterPolicy, ColPivQr, ColPivQrBuffer, EquilibratedCholesky, EquilibratedLu,
-    GenSymEig, GivensQrState, IndicatorSubspace, LowRankWoodbury, Lu, RandomizedSvd,
-    RandomizedSvdBuffer, RandomizedSymEig, RandomizedSymEigBuffer, RealSchur, SmallQr, SymEig,
-    SymEigBuffer, ThinSvd, ThinSvdBuffer, UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis,
-    WeightedOrthogonalProjector, WeightedOrthogonalProjectorView, cholesky_packed_lower_in_place,
+    CertifiedMgs2Projector, Cholesky, CholeskyJitterPolicy, ColPivQr, ColPivQrBuffer,
+    EquilibratedCholesky, EquilibratedLu, GenSymEig, GivensQrState, IndicatorSubspace,
+    LowRankWoodbury, Lu, Mgs2ColStatus, RandomizedSvd, RandomizedSvdBuffer, RandomizedSymEig,
+    RandomizedSymEigBuffer, RealSchur, SmallQr, SymEig, SymEigBuffer, ThinSvd, ThinSvdBuffer,
+    UnpivotedQr, UnpivotedQrBuffer, WeightedMgsBasis, WeightedOrthogonalProjector,
+    WeightedOrthogonalProjectorView, cholesky_packed_lower_in_place,
     cholesky_rank1_downdate_in_place, cholesky_rank1_update_in_place,
     cholesky_rank1_workspace_bytes, durbin_toeplitz_into, durbin_toeplitz_workspace_bytes,
     givens_qr_merge_in_place, givens_qr_update_row_in_place, khatri_rao, khatri_rao_into,

@@ -45,7 +45,8 @@ pub use matrix_eq::{
     solve_discrete_lyapunov_into, solve_discrete_sylvester, woodbury_update,
 };
 pub use projector::{
-    IndicatorSubspace, WeightedOrthogonalProjector, WeightedOrthogonalProjectorView,
+    CertifiedMgs2Projector, IndicatorSubspace, Mgs2ColStatus, WeightedOrthogonalProjector,
+    WeightedOrthogonalProjectorView,
 };
 pub use qr::{
     ColPivQr, ColPivQrBuffer, UnpivotedQr, UnpivotedQrBuffer, merge_triangular_qr,

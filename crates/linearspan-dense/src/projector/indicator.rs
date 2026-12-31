@@ -499,6 +499,208 @@ impl IndicatorRef<'_> {
         }
     }
 
+    /// Exact single-column lane projection equivalent to [`Self::project_4cols_impl`] (bit-for-bit
+    /// identical reduction order in `i` for every indicator backend), writing `(I - P_{\mathcal{E}}^W) x`
+    /// into `dst` and returning `(orig_sq, tilde_sq)`.
+    #[inline(always)]
+    fn project_1col_build_impl(
+        self,
+        w_hat: Option<&[f64]>,
+        m: usize,
+        load: impl Fn(usize) -> f64,
+        dst: &mut [f64],
+    ) -> (f64, f64) {
+        match self {
+            Self::Empty => {
+                let mut sq = 0.0_f64;
+                for (i, slot) in dst.iter_mut().enumerate().take(m) {
+                    let x = load(i);
+                    *slot = x;
+                    let wi = w_hat.map_or(1.0, |w| w[i]);
+                    sq = (wi * x).mul_add(x, sq);
+                }
+                (sq, sq)
+            }
+            Self::Constant(st) => {
+                let (mut hi, mut lo, mut orig_sq) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for i in 0..m {
+                    let x = load(i);
+                    let wx = match w_hat {
+                        Some(w) => w[i] * x,
+                        None => x,
+                    };
+                    orig_sq = wx.mul_add(x, orig_sq);
+                    let (s, e) = two_sum(hi, wx);
+                    hi = s;
+                    lo += e;
+                }
+                let mu = dd_div_f64(hi, lo, st.s_hi, st.s_lo);
+                let mut tilde_sq = 0.0_f64;
+                for (i, slot) in dst.iter_mut().enumerate().take(m) {
+                    let tx = load(i) - mu;
+                    *slot = tx;
+                    let wi = w_hat.map_or(1.0, |w| w[i]);
+                    tilde_sq = (wi * tx).mul_add(tx, tilde_sq);
+                }
+                (orig_sq, tilde_sq)
+            }
+            Self::CompactPartition { compact_id, stats } => {
+                let mut hi = [0.0_f64; L1_BLOCK_ACC_CAP];
+                let mut lo = [0.0_f64; L1_BLOCK_ACC_CAP];
+                let mut orig_sq = 0.0_f64;
+                for (i, &cid) in compact_id.iter().enumerate() {
+                    let x = load(i);
+                    let wx = match w_hat {
+                        Some(w) => w[i] * x,
+                        None => x,
+                    };
+                    orig_sq = wx.mul_add(x, orig_sq);
+                    if cid != SINGLETON_BLOCK {
+                        let b = usize::from(cid);
+                        let (s, e) = two_sum(hi[b], wx);
+                        hi[b] = s;
+                        lo[b] += e;
+                    }
+                }
+                let mut mu = [0.0_f64; L1_BLOCK_ACC_CAP];
+                for b in 0..(stats.len() / 4) {
+                    let st = BlockStat::read_at(stats, b);
+                    mu[b] = dd_div_f64(hi[b], lo[b], st.s_hi, st.s_lo);
+                }
+                let mut tilde_sq = 0.0_f64;
+                for (i, (&cid, slot)) in compact_id.iter().zip(dst.iter_mut()).enumerate() {
+                    let tx = if cid == SINGLETON_BLOCK {
+                        0.0
+                    } else {
+                        load(i) - mu[usize::from(cid)]
+                    };
+                    *slot = tx;
+                    let wi = w_hat.map_or(1.0, |w| w[i]);
+                    tilde_sq = (wi * tx).mul_add(tx, tilde_sq);
+                }
+                (orig_sq, tilde_sq)
+            }
+            Self::CsrPartition {
+                singleton_rows,
+                block_offsets,
+                block_rows,
+                stats,
+            } => {
+                let mut orig_sq = 0.0_f64;
+                for (i, slot) in dst.iter_mut().enumerate().take(m) {
+                    let x = load(i);
+                    *slot = x;
+                    let wi = w_hat.map_or(1.0, |w| w[i]);
+                    orig_sq = (wi * x).mul_add(x, orig_sq);
+                }
+                for &r in singleton_rows {
+                    dst[r] = 0.0;
+                }
+                for b in 0..(stats.len() / 4) {
+                    let st = BlockStat::read_at(stats, b);
+                    let rows = &block_rows[block_offsets[b]..block_offsets[b + 1]];
+                    let (mut hi, mut lo) = (0.0_f64, 0.0_f64);
+                    for &r in rows {
+                        let x = dst[r];
+                        let wx = match w_hat {
+                            Some(w) => w[r] * x,
+                            None => x,
+                        };
+                        let (s, e) = two_sum(hi, wx);
+                        hi = s;
+                        lo += e;
+                    }
+                    let mu = dd_div_f64(hi, lo, st.s_hi, st.s_lo);
+                    for &r in rows {
+                        dst[r] -= mu;
+                    }
+                }
+                let tilde_sq = weighted_sq_fast_inner(w_hat, dst);
+                (orig_sq, tilde_sq)
+            }
+        }
+    }
+
+    /// Project a single ordinary column slice `src` directly into `dst` with exact `0`-ULP parity
+    /// against each lane of [`Self::project_4cols_from_to`], returning `(orig_sq, tilde_sq)`.
+    #[inline(never)]
+    pub(super) fn project_1col_build_from_to(
+        self,
+        w_hat: Option<&[f64]>,
+        src: &[f64],
+        dst: &mut [f64],
+    ) -> (f64, f64) {
+        let m = src.len();
+        with_fma(
+            #[inline(always)]
+            || {
+                self.project_1col_build_impl(
+                    w_hat,
+                    m,
+                    #[inline(always)]
+                    |i| src[i],
+                    dst,
+                )
+            },
+        )
+    }
+
+    /// Project a single column `col` of a strided row-major buffer directly into `dst` with exact
+    /// `0`-ULP parity against [`Self::project_1col_build_from_to`].
+    #[inline(never)]
+    fn project_1col_build_row_major_into(
+        self,
+        w_hat: Option<&[f64]>,
+        src: &[f64],
+        row_stride: usize,
+        col: usize,
+        dst: &mut [f64],
+    ) -> (f64, f64) {
+        let m = dst.len();
+        with_fma(
+            #[inline(always)]
+            || {
+                self.project_1col_build_impl(
+                    w_hat,
+                    m,
+                    #[inline(always)]
+                    |i| src[i * row_stride + col],
+                    dst,
+                )
+            },
+        )
+    }
+
+    /// Project column `col` of an arbitrary-layout ordinary matrix `mat` directly into `dst` with
+    /// exact `0`-ULP parity against [`Self::project_1col_build_from_to`].
+    pub(super) fn project_1col_build_mat_col_into(
+        self,
+        w_hat: Option<&[f64]>,
+        mat: MatRef<'_, f64>,
+        col: usize,
+        dst: &mut [f64],
+    ) -> (f64, f64) {
+        let m = dst.len();
+        if let Some((data, cs)) = mat.try_strided_col_major() {
+            return self.project_1col_build_from_to(w_hat, &data[col * cs..col * cs + m], dst);
+        }
+        if let Some((data, rs)) = mat.try_strided_row_major() {
+            return self.project_1col_build_row_major_into(w_hat, data, rs, col, dst);
+        }
+        with_fma(
+            #[inline(always)]
+            || {
+                self.project_1col_build_impl(
+                    w_hat,
+                    m,
+                    #[inline(always)]
+                    |i| mat[(i, col)],
+                    dst,
+                )
+            },
+        )
+    }
+
     /// Project 4 ordinary column-major slices directly from `src` into `dst` (without pre-copying
     /// `dst`), returning `(orig_sq, tilde_sq)` in 2 sequential AVX2 streams.
     #[inline(never)]

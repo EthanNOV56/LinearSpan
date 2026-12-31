@@ -1904,6 +1904,121 @@ Selected `--bench-micro` `#61` `f32` and `f64`/widening guard highlights (`1T`):
 `64` and `496` and widths `7, 15, 16, 32, 64`, `pow2/odd` stays in
 `0.60×–0.92×` with zero power-of-two cache-set cliff.)*
 
+## Zero-OS-`libm` VML + Pure-Rust `powi*` (#57) & Incremental / Certified Orthogonal Projectors (#62) on 2026-12-31
+
+Implemented two Wave B deliverables on top of `0f3d0d1`:
+
+1. **`#57` follow-up (`linearspan-vml`):** Replaced unguarded scalar
+   `.mul_add(` calls with 100% safe IEEE-754 single-rounding `soft_fma_f64` /
+   `soft_fma_f32` plus hardware-FMA `X86ScalarF{64,32}` tails, eliminating all
+   `3,421` OS-`libm` (`fma`/`fmaf`) calls from `linearspan-vml` (enforced
+   mechanically by 8th policy check `vml-no-libm` in `check_policy.py` and
+   `tools/policy/check_vml_no_libm.py`), clamped `payne_hanek_pio2_f64`, and
+   added 6 pure-Rust integer-exponent power APIs (`powi_f64`, `powi_f32`,
+   `powi_scalar_f{64,32}_{into,in_place}`, expanding VML from `50` to `56`
+   functions with `0` new `unsafe` files).
+2. **`#62` (`linearspan-dense`, `#![forbid(unsafe_code)]`):** Added
+   zero-allocation $O(m \cdot r)$ incremental 1-column append on
+   `WeightedOrthogonalProjector` (`with_capacity`, `capacity_cols`,
+   `tolerance`, `reset()`, `append_col_workspace_bytes`,
+   `append_col_in_place[_with_frame]`, `0`-ULP parity with `build`,
+   `projector/apply.rs` untouched), plus isolated sibling strict non-FMA
+   `CertifiedMgs2Projector` and `Mgs2ColStatus` with incremental certification
+   metadata (`r_factor`, `r_inv_factor`, `r_inv_norm_bound`,
+   `orthogonality_defect` via pure non-FMA `Dot2`, `row_leverage_sq`) and
+   non-asymptotic componentwise residual error bounds (`project_certified*`).
+
+Measured on the same quiet Windows `x86_64` AVX-512 host (`16` logical CPUs,
+runtime-dispatched `sse4.2,avx,avx2,fma,f16c,bmi2,avx512f,avx512dq,avx512bw,avx512vl,avx512cd`
+without `-C target-cpu=native`, `rustc 1.100.1 (20ddd0171 2026-11-25)`, MSRV
+`1.89` verified via `cargo +1.89`, `--release`, `CARGO_BUILD_JOBS=4`,
+`RAYON_NUM_THREADS=4`, NumPy `2.5.5` / SciPy `1.18.1`, all quiet-host 3×1 s
+CPU loads `< 15%`: `--bench-vml` `10.36% -> 11.23%`, `--bench-coverage`
+`4.80% -> 11.87%`, `--bench-wave4` `4.68% -> 5.57%`):
+
+- **Static, policy, zero-OS-`libm`, Miri, tests, oracles & `.text` (`100%` GREEN):**
+  - `cargo fmt --all -- --check`, all 4 `cargo clippy -D warnings` profiles
+    (workspace, `linearspan-bench`, pure-safe `--no-default-features --features
+    dense,sparse,fft,vml`, and `linearspan --all-features`), `cargo deny`,
+    `RUSTDOCFLAGS="-D warnings" cargo doc` (workspace + `--all-features`),
+    `cargo +1.89 check --workspace --all-targets`, and `test_vml_no_libm.py`
+    (`6/6`) ALL PASS.
+  - `tools/policy/check_policy.py` **PASS (`8/8`)**: `8` crates / 4-layer DAG,
+    `4` `#![forbid(unsafe_code)]`, `26` audited `unsafe` files, `303` `.rs`
+    files, max prod LOC `1,548 <= 1,550`, **`529/529`** live oracle coverage
+    and **`529/529`** benchmark coverage (`0` gaps, `523` exempt), and
+    **`vml-no-libm`** (`16` source files, `0` leaks).
+  - **Zero-OS-`libm` binary audits (`tools/policy/check_vml_no_libm.py --strict`):**
+    - Release COFF `.rlib` (`default` `1,551,702 B` & `--no-default-features`
+      `991,804 B`): **PASS** (`Seeds: 2 | Forbidden OS-libm hits: 0`).
+    - Release PE64+PDB (`linearspan-bench.exe`): **PASS** (**`Seeds: 72 |
+      Reachable: 317 | Forbidden OS-libm hits: 0`**, down from `3,421`
+      pre-`#57`).
+  - **Miri & zero-allocation proof:** `linearspan-vml` Miri
+    `-Zmiri-strict-provenance` **4/4 PASS** (`x64 --lib` `33/33`,
+    `zero_alloc_vml`, `AVX2+FMA --lib` `33/33`, `AVX-512+FMA --lib` `33/33`,
+    `0` UB / `0` unsupported shims); `CountingAllocator == 0` verified across
+    all `56` VML ops (`zero_alloc_vml`) and `#62` incremental append +
+    `CertifiedMgs2Projector` (`projector_append_certified`).
+  - **Tests & live oracles:** pure-safe no-SIMD **`1,116` passed / `0`
+    failed**, workspace doctests **`153` passed / `0` failed**, publishable
+    workspace **`1,187` passed / `0` failed** (`38/38` `linearspan
+    --all-features --test public_api`); `--oracles` **ALL PASS** (`28/28` API
+    coverage incl. `WeightedOrthogonalProjector` append `rel_err = 3.167e-16`
+    `0`-ULP, `CertifiedMgs2Projector` `rel_err = 2.111e-16`
+    `phi_q = 3.30e-16` `omega_r = 2.13e-1` `0`-ULP, `VML powi`
+    `f64_max_ulp = 2`, `f32_max_ulp = 4.319`, `rescue = true`); `--scipy`
+    **ALL PASS** (110/540-digit Decimal VML `< 1.0 ULP` + `powi_f64: 1,875` /
+    `powi_f32: 1,860` `max_ulp_over_higham = 1.000`, Wave 4 exact rational +
+    `1` incremental append + `5` certified MGS2 cases).
+  - **`.text` size audit (`tools/policy/check_text_sizes.py --strict`):**
+    **PASS** (`9,149/20,416` symbols, **`9,927.6 KiB`**, `+94.7 KiB` /
+    `+0.96%` vs `0f3d0d1`, **`over_max = 0, warn = 11`**, max **`49.82 KiB`**
+    / `51,014 B` unchanged).
+
+### Issue #57 — Pure-Rust `powi_scalar_*_into` (`--bench-vml`, 1T vs `std::powi`)
+
+| Workload (`powi_scalar_*_into`) | `n = 257` med (`Ge/s`, `ref/ls`) | `n = 4,096` med (`Ge/s`, `ref/ls`) | `n = 100,000` med (`Ge/s`, `ref/ls`) |
+| --- | ---: | ---: | ---: |
+| `f64 exp = -2` | `79.7 ns` (`3.23`, **39.86×**) | `987.5 ns` (`4.15`, **41.90×**) | `24.10 µs` (`4.15`, **42.46×**) |
+| `f32 exp = -2` | `31.2 ns` (`8.22`, **53.15×**) | `362.5 ns` (`11.30`, **60.12×**) | `9.15 µs` (`10.93`, **60.89×**) |
+| `f64 exp = 2` | `25.8 ns` (`9.97`, **99.79×**) | `500.0 ns` (`8.19`, **82.11×**) | `13.40 µs` (`7.46`, **94.11×**) |
+| `f32 exp = 2` | `14.1 ns` (`18.28`, **95.44×**) | `162.5 ns` (`25.21`, **131.19×**) | `6.50 µs` (`15.38`, **81.88×**) |
+| `f64 exp = 3` | `23.4 ns` (`10.97`, **110.13×**) | `531.2 ns` (`7.71`, **76.67×**) | `13.45 µs` (`7.43`, **74.94×**) |
+| `f32 exp = 3` | `15.6 ns` (`16.45`, **86.80×**) | `162.5 ns` (`25.21`, **133.04×**) | `7.30 µs` (`13.70`, **72.35×**) |
+| `f64 exp = 5` | `56.2 ns` (`4.57`, **45.21×**) | `812.5 ns` (`5.04`, **50.28×**) | `19.40 µs` (`5.15`, **52.18×**) |
+| `f32 exp = 5` | `32.8 ns` (`7.83`, **40.74×**) | `337.5 ns` (`12.14`, **64.74×**) | `9.30 µs` (`10.75`, **56.73×**) |
+| `f64 exp = 17` | `75.0 ns` (`3.43`, **33.92×**) | `1.00 µs` (`4.10`, **40.56×**) | `26.15 µs` (`3.82`, **38.21×**) |
+| `f32 exp = 17` | `46.1 ns` (`5.58`, **29.24×**) | `437.5 ns` (`9.36`, **48.94×**) | `13.90 µs` (`7.19`, **39.23×**) |
+| `f64 exp = -17` | `98.4 ns` (`2.61`, **26.10×**) | `1.49 µs` (`2.74`, **27.02×**) | `36.90 µs` (`2.71`, **27.10×**) |
+| `f32 exp = -17` | `54.7 ns` (`4.70`, **24.46×**) | `650.0 ns` (`6.30`, **32.52×**) | `18.15 µs` (`5.51`, **28.69×**) |
+
+- Aggregate `--bench-coverage` (`vml powi all 6 ops n=257`): **`906.2 ns`**
+  (`900.0 ns` min) vs `16.02 µs` (`std-libm`) = **`17.67×`**.
+- Existing Phase-1/2/3 VML non-regression check (`--bench-vml`, `n = 4,096 /
+  100,000`): all kernels remained flat with zero regression (`exp_f64`
+  `4.71× / 4.45×`, `pow_scalar_f32` `4.71× / 4.88×`, `sin_f64` `3.62× / 3.55×`,
+  `sincos_f64` `5.05× / 5.26×`, `tanh_f64` `5.15× / 5.07×`, `erf_f64`
+  `3.83× / 3.83×`, `erfc_f64` `3.20× / 3.16×`, `sincos_f32` `9.09× / 8.72×`,
+  `tanh_f32` `9.58× / 9.78×`, `erfc_f32` `8.05× / 7.94×`).
+
+### Issue #62 — Incremental Append & `CertifiedMgs2Projector` (`--bench-coverage` & `--bench-wave4`, 1T)
+
+| Workload (`--bench-coverage`) | LinearSpan med (min) | Reference med (min) | Ratio (`ref / ls`) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `WeightedOrthogonalProjector K=8 append vs rebuild m=64` | **`4.13 µs`** (`4.12 µs`) | `18.77 µs` (`18.69 µs`) | **4.55×** | Incremental 1-col append vs full rebuild |
+| `WeightedOrthogonalProjector K=8 append vs rebuild m=600` | **`27.00 µs`** (`26.48 µs`) | `112.54 µs` (`111.67 µs`) | **4.17×** | Incremental 1-col append vs full rebuild |
+| `CertifiedMgs2Projector all 14 ops m=600 r=8` | **`739.95 µs`** (`736.00 µs`) | `28.73 µs` (`24.70 µs`) | `0.04×` | 14-op certified non-FMA DD/MGS2 + residual-bound bundle vs single baseline op |
+
+- **Existing `WeightedOrthogonalProjector` non-regression (`--bench-wave4`,
+  1T vs `faer 0.23.2`):** **20 / 20** workloads beat `faer 0.23.2`
+  (**`1.10×–21.54×`**) with zero regression (`build+project m=2000 B=100 k=10`
+  `199.20 µs` `9.33×`, `m=5000 B=200 k=12` `572.60 µs` `21.54×`, `build
+  m=2000/5000` `200.95 / 528.95 µs` `1.52× / 1.58×`, `project_mat_into rhs=16`
+  `79.60 / 216.70 µs` `1.56× / 1.51×`, `build_into+1rhs CM/RM m=512 k=1`
+  `5.28 / 5.19 µs` `1.18× / 1.10×`, `build_into+16rhs CM/RM m=2000 k=8`
+  `153.05 / 152.65 µs` `2.39× / 2.33×`).
+
 ## Reproducing the current suite
 
 Run from the repository root. On Linux, choose an appropriate affinity
@@ -1941,6 +2056,7 @@ python3 tools/bench/compare_benchmarks.py --strict --runs 5 target/measurements/
 "$bin" --bench-icache-tsv > target/measurements/icache.tsv
 "$bin" --bench-micro-tsv > target/measurements/micro.tsv
 python3 tools/policy/check_text_sizes.py --binary "$bin" --top 30 --warn-kib 40 --max-kib 64 --strict
+python3 tools/policy/check_vml_no_libm.py --binary "$bin" --strict
 ```
 
 The [comparison tool](../../../tools/bench/compare_benchmarks.py) checks each run against

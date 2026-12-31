@@ -12,10 +12,15 @@
 
 #![forbid(unsafe_code)]
 
+mod append;
 mod apply;
 mod build;
+mod certified;
+mod certified_apply;
 mod indicator;
 mod indicator_build;
+
+pub use certified::{CertifiedMgs2Projector, Mgs2ColStatus};
 
 use linearspan_blas::{blas1::with_fma, blas3::gemm_workspace_bytes};
 use linearspan_core::{
@@ -647,16 +652,23 @@ pub struct WeightedOrthogonalProjector {
     dim: usize,
     indicator_rank: usize,
     basis_rank: usize,
+    /// Logical reserved column capacity (`max_basis_cols` for `with_capacity`, `basis_rank` for
+    /// `build` and `build_full_rank`).
+    basis_cap: usize,
     ws_bytes: usize,
+    /// Relative squared-norm collinearity drop threshold $\tau \ge 0$ (default `1e-18`).
+    rel_sq_tol: f64,
     indicator: IndicatorBackend,
     w_hat: Option<Vec<f64>>,
     ordinary_weights: bool,
     ordinary_q: bool,
-    /// Column-major `dim x basis_rank` matrix $Q$ satisfying $Q^\top \hat{W} Q = I_r$ and
+    /// Column-major `dim x phys_cap` matrix (`phys_cap = (dim - indicator_rank).min(basis_cap)`)
+    /// whose leading `dim * basis_rank` entries store $Q$ satisfying $Q^\top \hat{W} Q = I_r$ and
     /// $Q \perp_{\hat{W}} \mathcal{E}$.
     q_mat: Mat<f64>,
-    /// Pre-weighted column-major `dim x basis_rank` matrix $Q_W = \hat{W} Q$ when `w_hat` is
-    /// `Some` and `ordinary_q` holds (`None` when unweighted, where $Q_W = Q$).
+    /// Pre-weighted column-major `dim x phys_cap` matrix whose leading `dim * basis_rank` entries
+    /// store $Q_W = \hat{W} Q$ when `w_hat` is `Some` and `ordinary_weights` holds (`None` when
+    /// unweighted, where $Q_W = Q$).
     qw_mat: Option<Mat<f64>>,
 }
 
@@ -676,6 +688,7 @@ pub struct WeightedOrthogonalProjectorView<'a> {
 impl WeightedOrthogonalProjector {
     #[inline]
     fn as_projector_ref(&self) -> ProjectorRef<'_> {
+        let active_elems = self.dim * self.basis_rank;
         ProjectorRef {
             dim: self.dim,
             indicator_rank: self.indicator_rank,
@@ -685,8 +698,14 @@ impl WeightedOrthogonalProjector {
             w_hat: self.w_hat.as_deref(),
             ordinary_weights: self.ordinary_weights,
             ordinary_q: self.ordinary_q,
-            q_flat: self.q_mat.as_ref().as_storage_slice(),
-            qw_flat: self.qw_mat.as_ref().map(|m| m.as_ref().as_storage_slice()),
+            q_flat: &self.q_mat.as_ref().as_storage_slice()[..active_elems],
+            qw_flat: if self.ordinary_q && active_elems > 0 {
+                self.qw_mat
+                    .as_ref()
+                    .map(|m| &m.as_ref().as_storage_slice()[..active_elems])
+            } else {
+                None
+            },
         }
     }
 
@@ -723,6 +742,58 @@ impl WeightedOrthogonalProjector {
     #[must_use]
     pub const fn complement_dim(&self) -> usize {
         self.dim - (self.indicator_rank + self.basis_rank)
+    }
+
+    /// Maximum number of accepted dense basis columns $Q$ reserved without reallocation.
+    ///
+    /// Equal to `max_basis_cols` for projectors created with [`Self::with_capacity`], and equal to
+    /// [`Self::basis_rank`] for projectors created with [`Self::build`] or [`Self::build_full_rank`].
+    #[inline]
+    #[must_use]
+    pub const fn capacity_cols(&self) -> usize {
+        self.basis_cap
+    }
+
+    /// Relative squared-norm collinearity drop threshold $\tau \ge 0$ configured on this projector.
+    #[inline]
+    #[must_use]
+    pub const fn tolerance(&self) -> f64 {
+        self.rel_sq_tol
+    }
+
+    /// Clear all accepted dense basis columns in $O(1)$ time with `0` heap allocations or
+    /// deallocations, retaining ambient dimension `dim`, precomputed `indicator` statistics,
+    /// centered `weights`, `tolerance`, and [`Self::capacity_cols`].
+    #[inline]
+    pub fn reset(&mut self) {
+        self.basis_rank = 0;
+        self.ws_bytes = 0;
+        self.ordinary_q = self.ordinary_weights && (self.w_hat.is_none() || self.qw_mat.is_some());
+    }
+
+    /// Monotone 64-byte aligned [`Workspace`] capacity in bytes required by
+    /// [`Self::append_col_in_place`] and [`Self::append_col_in_place_with_frame`] for ambient
+    /// dimension `dim` and reserved capacity up to `max_basis_cols`.
+    ///
+    /// Returns `Ok(0)` when `dim == 0` or `max_basis_cols == 0`. For `dim > 0` and
+    /// `max_basis_cols > 0`, reserves `dim` working `f64` elements plus (when
+    /// `min(dim, max_basis_cols) > 8`) `min(dim, max_basis_cols)` MGS coefficient `f64` elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AllocationFailed`] if the byte budget overflows addressable [`Workspace`]
+    /// limits.
+    pub fn append_col_workspace_bytes(dim: usize, max_basis_cols: usize) -> Result<usize> {
+        if dim == 0 || max_basis_cols == 0 {
+            return Ok(0);
+        }
+        let v_bytes = Workspace::bytes_for::<f64>(dim)?;
+        let r_cap = dim.min(max_basis_cols);
+        if r_cap <= SMALL_MGS_MAX_RANK {
+            Ok(v_bytes)
+        } else {
+            add_ws_bytes(v_bytes, Workspace::bytes_for::<f64>(r_cap)?)
+        }
     }
 
     /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::project_in_place`]

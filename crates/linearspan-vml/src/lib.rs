@@ -20,6 +20,7 @@ mod error;
 mod exp;
 mod ln;
 mod pow;
+mod powi;
 mod simd;
 mod sqrt;
 mod tanh;
@@ -40,6 +41,10 @@ pub use pow::{
     pow_f32_in_place, pow_f32_into, pow_f64_in_place, pow_f64_into, pow_scalar_f32_in_place,
     pow_scalar_f32_into, pow_scalar_f64_in_place, pow_scalar_f64_into,
 };
+pub use powi::{
+    powi_f32, powi_f64, powi_scalar_f32_in_place, powi_scalar_f32_into, powi_scalar_f64_in_place,
+    powi_scalar_f64_into,
+};
 pub use sqrt::{sqrt_f32_in_place, sqrt_f32_into, sqrt_f64_in_place, sqrt_f64_into};
 pub use tanh::{tanh_f32_in_place, tanh_f32_into, tanh_f64_in_place, tanh_f64_into};
 pub use trig::{
@@ -54,6 +59,12 @@ mod tests {
     use crate::erfc::{ErfcF32Op, ErfcF64Op};
     use crate::exp::{ExpF32Op, ExpF64Op, Expm1F32Op, Expm1F64Op};
     use crate::ln::{LnF32Op, LnF64Op, Log1pF32Op, Log1pF64Op};
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    use crate::powi::{
+        PowiFourF32Op, PowiFourF64Op, PowiNegF32Op, PowiNegF64Op, PowiNegOneF32Op, PowiNegOneF64Op,
+        PowiNegTwoF32Op, PowiNegTwoF64Op, PowiOneF32Op, PowiOneF64Op, PowiPosF32Op, PowiPosF64Op,
+        PowiThreeF32Op, PowiThreeF64Op, PowiTwoF32Op, PowiTwoF64Op,
+    };
     use crate::simd::scalar;
     use crate::sqrt::{SqrtF32Op, SqrtF64Op};
     use crate::tanh::{TanhF32Op, TanhF64Op};
@@ -805,6 +816,20 @@ mod tests {
             check_avx2_f64!(TanhF64Op, "tanh_f64");
             check_avx2_f64!(ErfF64Op, "erf_f64");
             check_avx2_f64!(ErfcF64Op, "erfc_f64");
+            check_avx2_f64!(PowiOneF64Op, "powi_1_f64");
+            check_avx2_f64!(PowiNegOneF64Op, "powi_m1_f64");
+            check_avx2_f64!(PowiTwoF64Op, "powi_2_f64");
+            check_avx2_f64!(PowiNegTwoF64Op, "powi_m2_f64");
+            check_avx2_f64!(PowiThreeF64Op, "powi_3_f64");
+            check_avx2_f64!(PowiFourF64Op, "powi_4_f64");
+            check_avx2_f64!(PowiPosF64Op { n: 17 }, "powi_17_f64");
+            check_avx2_f64!(PowiNegF64Op { n: 17 }, "powi_m17_f64");
+            check_avx2_f64!(
+                PowiNegF64Op {
+                    n: i32::MIN.unsigned_abs()
+                },
+                "powi_min_f64"
+            );
             scalar::map_dual_f64_into(&s64, &mut r64, &mut r64_b, SinCosF64Op);
             crate::simd::x86_avx2::map_dual_f64_into(&s64, &mut g64, &mut g64_b, SinCosF64Op);
             for i in 0..n {
@@ -822,6 +847,20 @@ mod tests {
             check_avx2_f32!(TanhF32Op, "tanh_f32");
             check_avx2_f32!(ErfF32Op, "erf_f32");
             check_avx2_f32!(ErfcF32Op, "erfc_f32");
+            check_avx2_f32!(PowiOneF32Op, "powi_1_f32");
+            check_avx2_f32!(PowiNegOneF32Op, "powi_m1_f32");
+            check_avx2_f32!(PowiTwoF32Op, "powi_2_f32");
+            check_avx2_f32!(PowiNegTwoF32Op, "powi_m2_f32");
+            check_avx2_f32!(PowiThreeF32Op, "powi_3_f32");
+            check_avx2_f32!(PowiFourF32Op, "powi_4_f32");
+            check_avx2_f32!(PowiPosF32Op { n: 17 }, "powi_17_f32");
+            check_avx2_f32!(PowiNegF32Op { n: 17 }, "powi_m17_f32");
+            check_avx2_f32!(
+                PowiNegF32Op {
+                    n: i32::MIN.unsigned_abs()
+                },
+                "powi_min_f32"
+            );
             scalar::map_dual_f32_into(&s32, &mut r32, &mut r32_b, SinCosF32Op);
             crate::simd::x86_avx2::map_dual_f32_into(&s32, &mut g32, &mut g32_b, SinCosF32Op);
             for i in 0..n {
@@ -841,6 +880,20 @@ mod tests {
             check_avx512_f64!(TanhF64Op, "tanh_f64");
             check_avx512_f64!(ErfF64Op, "erf_f64");
             check_avx512_f64!(ErfcF64Op, "erfc_f64");
+            check_avx512_f64!(PowiOneF64Op, "powi_1_f64");
+            check_avx512_f64!(PowiNegOneF64Op, "powi_m1_f64");
+            check_avx512_f64!(PowiTwoF64Op, "powi_2_f64");
+            check_avx512_f64!(PowiNegTwoF64Op, "powi_m2_f64");
+            check_avx512_f64!(PowiThreeF64Op, "powi_3_f64");
+            check_avx512_f64!(PowiFourF64Op, "powi_4_f64");
+            check_avx512_f64!(PowiPosF64Op { n: 17 }, "powi_17_f64");
+            check_avx512_f64!(PowiNegF64Op { n: 17 }, "powi_m17_f64");
+            check_avx512_f64!(
+                PowiNegF64Op {
+                    n: i32::MIN.unsigned_abs()
+                },
+                "powi_min_f64"
+            );
             scalar::map_dual_f64_into(&s64, &mut r64, &mut r64_b, SinCosF64Op);
             crate::simd::x86_avx512::map_dual_f64_into(&s64, &mut g64, &mut g64_b, SinCosF64Op);
             for i in 0..n {
@@ -858,6 +911,20 @@ mod tests {
             check_avx512_f32!(TanhF32Op, "tanh_f32");
             check_avx512_f32!(ErfF32Op, "erf_f32");
             check_avx512_f32!(ErfcF32Op, "erfc_f32");
+            check_avx512_f32!(PowiOneF32Op, "powi_1_f32");
+            check_avx512_f32!(PowiNegOneF32Op, "powi_m1_f32");
+            check_avx512_f32!(PowiTwoF32Op, "powi_2_f32");
+            check_avx512_f32!(PowiNegTwoF32Op, "powi_m2_f32");
+            check_avx512_f32!(PowiThreeF32Op, "powi_3_f32");
+            check_avx512_f32!(PowiFourF32Op, "powi_4_f32");
+            check_avx512_f32!(PowiPosF32Op { n: 17 }, "powi_17_f32");
+            check_avx512_f32!(PowiNegF32Op { n: 17 }, "powi_m17_f32");
+            check_avx512_f32!(
+                PowiNegF32Op {
+                    n: i32::MIN.unsigned_abs()
+                },
+                "powi_min_f32"
+            );
             scalar::map_dual_f32_into(&s32, &mut r32, &mut r32_b, SinCosF32Op);
             crate::simd::x86_avx512::map_dual_f32_into(&s32, &mut g32, &mut g32_b, SinCosF32Op);
             for i in 0..n {

@@ -2312,3 +2312,141 @@ fn facade_issue57_vml_namespaced_trig_tanh_erf() {
         })
     );
 }
+
+#[cfg(feature = "vml")]
+#[test]
+fn facade_issue57_vml_namespaced_powi() {
+    use linearspan::vml::{
+        VmlError, powi_f32, powi_f64, powi_scalar_f32_in_place, powi_scalar_f32_into,
+        powi_scalar_f64_in_place, powi_scalar_f64_into,
+    };
+
+    assert_eq!(powi_f64(f64::NAN, 0).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(powi_f64(2.0, -1074).to_bits(), 1_u64);
+    assert_eq!(powi_f64(-1.0, i32::MIN).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(powi_f32(f32::NAN, 0).to_bits(), 1.0_f32.to_bits());
+    assert_eq!(powi_f32(2.0, -149).to_bits(), 1_u32);
+    assert_eq!(powi_f32(-1.0, i32::MIN).to_bits(), 1.0_f32.to_bits());
+
+    let xs64 = [-2.0_f64, -0.5, 0.25, 1.5, 2.0];
+    let mut d64 = [0.0_f64; 5];
+    let mut ip64 = xs64;
+    for exp in [i32::MIN, -2, -1, 0, 1, 2, 3, 5] {
+        powi_scalar_f64_into(&xs64, exp, &mut d64).unwrap();
+        ip64.copy_from_slice(&xs64);
+        powi_scalar_f64_in_place(&mut ip64, exp);
+        for i in 0..xs64.len() {
+            let s = powi_f64(xs64[i], exp);
+            assert_eq!(d64[i].to_bits(), s.to_bits());
+            assert_eq!(ip64[i].to_bits(), s.to_bits());
+        }
+    }
+
+    let xs32 = [-2.0_f32, -0.5, 0.25, 1.5, 2.0];
+    let mut d32 = [0.0_f32; 5];
+    let mut ip32 = xs32;
+    for exp in [i32::MIN, -2, -1, 0, 1, 2, 3, 5] {
+        powi_scalar_f32_into(&xs32, exp, &mut d32).unwrap();
+        ip32.copy_from_slice(&xs32);
+        powi_scalar_f32_in_place(&mut ip32, exp);
+        for i in 0..xs32.len() {
+            let s = powi_f32(xs32[i], exp);
+            assert_eq!(d32[i].to_bits(), s.to_bits());
+            assert_eq!(ip32[i].to_bits(), s.to_bits());
+        }
+    }
+
+    assert_eq!(
+        powi_scalar_f64_into(&xs64, 2, &mut d64[..3]),
+        Err(VmlError::LengthMismatch {
+            src_len: 5,
+            dst_len: 3,
+        })
+    );
+    assert_eq!(
+        powi_scalar_f32_into(&xs32, -2, &mut d32[..2]),
+        Err(VmlError::LengthMismatch {
+            src_len: 5,
+            dst_len: 2,
+        })
+    );
+}
+
+#[cfg(feature = "dense")]
+#[test]
+fn facade_issue62_projector_append_and_certified_mgs2() {
+    use linearspan::{
+        CertifiedMgs2Projector, IndicatorSubspace, Mat, Mgs2ColStatus, WeightedOrthogonalProjector,
+        Workspace,
+    };
+
+    let dim = 6;
+    let block_ids = [0_usize, 0, 0, 1, 1, 1];
+    let weights = [1.0, 2.0, 1.5, 1.0, 2.5, 1.25];
+    let c0 = [1.0, -1.0, 0.5, 2.0, -0.5, 1.0];
+    let c1 = [0.25, 1.5, -2.0, 0.5, 1.0, -1.5];
+    let y = [3.0, -1.0, 2.0, 4.0, -2.0, 1.5];
+
+    let ind = IndicatorSubspace::Partition {
+        block_ids: &block_ids,
+        num_blocks: 2,
+    };
+    let basis = Mat::from_fn(dim, 2, |i, j| if j == 0 { c0[i] } else { c1[i] });
+    let batch =
+        WeightedOrthogonalProjector::build(dim, ind, Some(&weights), basis.as_ref(), None).unwrap();
+
+    let mut inc =
+        WeightedOrthogonalProjector::with_capacity(dim, ind, Some(&weights), 2, None).unwrap();
+    assert_eq!(inc.capacity_cols(), 2);
+    assert_eq!(inc.basis_rank(), 0);
+    assert_eq!(inc.tolerance().to_bits(), 1e-18_f64.to_bits());
+
+    let ws_bytes = WeightedOrthogonalProjector::append_col_workspace_bytes(dim, 2).unwrap();
+    let mut ws = Workspace::with_capacity_bytes(ws_bytes).unwrap();
+    assert!(inc.append_col_in_place(&c0, &mut ws).unwrap());
+    assert!(inc.append_col_in_place(&c1, &mut ws).unwrap());
+    assert_eq!(inc.basis_rank(), batch.basis_rank());
+
+    let y_batch = batch.project(&y).unwrap();
+    let y_inc = inc.project(&y).unwrap();
+    for (&a, &b) in y_inc.as_slice().iter().zip(y_batch.as_slice()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    inc.reset();
+    assert_eq!(inc.basis_rank(), 0);
+    assert_eq!(inc.capacity_cols(), 2);
+    assert!(inc.append_col_in_place_with_frame(&c0, ws.scope()).unwrap());
+    assert!(inc.append_col_in_place_with_frame(&c1, ws.scope()).unwrap());
+    let y_after_reset = inc.project(&y).unwrap();
+    for (&a, &b) in y_after_reset.as_slice().iter().zip(y_batch.as_slice()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    let cert_batch =
+        CertifiedMgs2Projector::build(dim, Some(&weights), basis.as_ref(), None).unwrap();
+    let mut cert = CertifiedMgs2Projector::with_capacity(dim, Some(&weights), 2, None).unwrap();
+    let cert_ws_bytes = CertifiedMgs2Projector::append_col_workspace_bytes(dim, 2).unwrap();
+    let mut cert_ws = Workspace::with_capacity_bytes(cert_ws_bytes).unwrap();
+    let s0 = cert.append_col_in_place(&c0, &mut cert_ws).unwrap();
+    let s1 = cert.append_col_in_place(&c1, &mut cert_ws).unwrap();
+    assert!(matches!(s0, Mgs2ColStatus::Accepted { basis_col: 0, .. }));
+    assert!(matches!(s1, Mgs2ColStatus::Accepted { basis_col: 1, .. }));
+    assert_eq!(cert.basis_rank(), cert_batch.basis_rank());
+    assert!(cert.orthogonality_defect() < 1e-14);
+    assert!(cert.r_inv_norm_bound().is_finite() && cert.r_inv_norm_bound() > 0.0);
+    assert_eq!(cert.row_leverage_sq().len(), dim);
+
+    let (yc, delta) = cert.project_certified(&y).unwrap();
+    let (yc_batch, delta_batch) = cert_batch.project_certified(&y).unwrap();
+    for i in 0..dim {
+        assert_eq!(yc[i].to_bits(), yc_batch[i].to_bits());
+        assert_eq!(delta[i].to_bits(), delta_batch[i].to_bits());
+        assert!(delta[i].is_finite() && delta[i] >= 0.0 && delta[i] < 1e-12);
+    }
+
+    cert.reset();
+    assert_eq!(cert.basis_rank(), 0);
+    let s_zero = cert.append_col_in_place(&[0.0; 6], &mut cert_ws).unwrap();
+    assert!(matches!(s_zero, Mgs2ColStatus::RankDeficient { .. }));
+}
