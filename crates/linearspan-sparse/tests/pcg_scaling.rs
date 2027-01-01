@@ -403,3 +403,191 @@ fn fused_pcg_odd_sizes_extreme_scales_and_matrix_free_parity() {
     ));
     assert_eq!(x_untouched, [7.0, 8.0, 9.0]);
 }
+
+#[test]
+fn extreme_inner_product_underflow_and_warm_start_overflow_regressions() {
+    let mut ws = Workspace::new();
+
+    // 1a. Unpreconditioned op PCG: A = 1e-298 * [[4, -1], [-1, 4]], b = [2.4e-10, 2.4e-10].
+    //     `ap_0` is normal (~7.2e-308), while `p_0^T A p_0` (~3.46e-317) is deep subnormal in
+    //     `dot_4way` and must fall back to full-precision dyadic scaling.
+    {
+        let s = 1e-298_f64;
+        let b = [2.4e-10_f64, 2.4e-10];
+        let mut x = [0.0; 2];
+        let iters = solve_spd_cg_op_unpreconditioned_into(
+            2,
+            |v, av| {
+                av[0] = (4.0 * s) * v[0] - s * v[1];
+                av[1] = -s * v[0] + (4.0 * s) * v[1];
+                Ok(())
+            },
+            &b,
+            &mut x,
+            1e-12,
+            10,
+            &mut ws,
+        )
+        .unwrap();
+        assert!((1..=2).contains(&iters));
+        let want = 0.8e288_f64;
+        for &xi in &x {
+            assert!(
+                (xi / want - 1.0).abs() <= 1e-12,
+                "got {xi:e}, want {want:e}"
+            );
+        }
+    }
+
+    // 1b. Unpreconditioned op PCG: A = 1e-285 * diag(1, 2), b = [1.0, 1e-20], tol = 1e-30.
+    //     Iter 2 has normal `p_1 ~ 1e-20` and normal `ap_1 ~ 2e-305`, yet `p_1^T ap_1 = 2e-325`
+    //     underflows to exact `0.0` in `dot_4way` and must be rescued by `DyadicInner::of_fallback`.
+    {
+        let s = 1e-285_f64;
+        let b = [1.0_f64, 1e-20];
+        let mut x = [0.0; 2];
+        let iters = solve_spd_cg_op_unpreconditioned_into(
+            2,
+            |v, av| {
+                av[0] = s * v[0];
+                av[1] = (2.0 * s) * v[1];
+                Ok(())
+            },
+            &b,
+            &mut x,
+            1e-30,
+            10,
+            &mut ws,
+        )
+        .unwrap();
+        assert!(iters <= 4);
+        assert!((x[0] / 1e285 - 1.0).abs() <= 1e-12);
+        assert!((x[1] / 0.5e265 - 1.0).abs() <= 1e-12);
+    }
+
+    // 2. Unpreconditioned op PCG: A = diag(1.0, 2.0), b = [1.0, 1e-160], tol = 1e-180.
+    //    Iter 1 leaves `r = [0.0, -1e-160]`, where `square = r^T r = 1e-320` is subnormal.
+    {
+        let b = [1.0, 1e-160];
+        let mut x = [0.0; 2];
+        let iters = solve_spd_cg_op_unpreconditioned_into(
+            2,
+            |v, av| {
+                av[0] = v[0];
+                av[1] = 2.0 * v[1];
+                Ok(())
+            },
+            &b,
+            &mut x,
+            1e-180,
+            10,
+            &mut ws,
+        )
+        .unwrap();
+        assert!(iters <= 4);
+        assert!((x[0] - 1.0).abs() <= 1e-15);
+        assert!((x[1] / 0.5e-160 - 1.0).abs() <= 1e-12);
+    }
+
+    // 3. Preconditioned op PCG: A = 1e300 * tridiag(4, -1), M^-1 = 2.5e-301 * I, tol = 1e-13.
+    //    As `||r||` shrinks below 1e-10, `r^T (M^-1 r)` underflows binary64 in `dot_4way`.
+    {
+        let n = 12_usize;
+        let a_scale = 1e300_f64;
+        let m_inv = 2.5e-301_f64;
+        let x_true: Vec<f64> = (0..n).map(|i| ((i + 1) as f64) * 1e-300).collect();
+        let mut b = vec![0.0; n];
+        for (i, bi) in b.iter_mut().enumerate() {
+            let mut sum = 4.0 * ((i + 1) as f64);
+            if i > 0 {
+                sum -= i as f64;
+            }
+            if i + 1 < n {
+                sum -= (i + 2) as f64;
+            }
+            *bi = sum;
+        }
+        let mut x = vec![0.0; n];
+        let iters = solve_spd_cg_op_into(
+            n,
+            |v, av| {
+                for (i, avi) in av.iter_mut().enumerate() {
+                    let mut sum = (4.0 * a_scale) * v[i];
+                    if i > 0 {
+                        sum -= a_scale * v[i - 1];
+                    }
+                    if i + 1 < n {
+                        sum -= a_scale * v[i + 1];
+                    }
+                    *avi = sum;
+                }
+                Ok(())
+            },
+            |r, z| {
+                for (zi, &ri) in z.iter_mut().zip(r) {
+                    *zi = m_inv * ri;
+                }
+                Ok(())
+            },
+            &b,
+            &mut x,
+            1e-13,
+            100,
+            &mut ws,
+        )
+        .unwrap();
+        assert!((1..=40).contains(&iters));
+        for (i, (&xi, &xt)) in x.iter().zip(&x_true).enumerate() {
+            assert!(
+                ((xi - xt) / xt).abs() <= 1e-11,
+                "i={i}: got {xi:e}, want {xt:e}"
+            );
+        }
+    }
+
+    // 4. `solve_spd_cg_into` warm start x_0 = [1e160, 1e160] on A = diag(1.0, 2.0), b = [1.0, 1.0].
+    //    Initial `r^T D^-1 r` and `p^T A p` overflow binary64 on the ordinary `!wide` path.
+    {
+        let a = system(1.0, 0.0, 2.0);
+        let b = [1.0, 1.0];
+        let mut x = [1e160, 1e160];
+        let iters = a.solve_spd_cg_into(&b, &mut x, 1e-12, 10, &mut ws).unwrap();
+        assert!(iters <= 4);
+        assert!((x[0] - 1.0).abs() <= 1e-12);
+        assert!((x[1] - 0.5).abs() <= 1e-12);
+    }
+
+    // 5. `solve_spd_cg_into` cold start (and coupled/warm variants) on A = diag(2^32, 2^31),
+    //    b = [1e-100, 1e-158], tol = 1e-70: diagonals sit at `LIMIT = 2^32` and `max_b = EXTREME_LO`,
+    //    so `!wide` and `scale = 1.0` while the second component's `r^T D^-1 r` underflows binary64.
+    {
+        let d0 = p(32);
+        let d1 = p(31);
+        let b = [1e-100, 1e-158];
+        let a_diag = system(d0, 0.0, d1);
+        let mut x_cold = [0.0; 2];
+        a_diag
+            .solve_spd_cg_into(&b, &mut x_cold, 1e-70, 10, &mut ws)
+            .unwrap();
+        assert!((x_cold[0] / (b[0] / d0) - 1.0).abs() <= 1e-14);
+        assert!((x_cold[1] / (b[1] / d1) - 1.0).abs() <= 1e-14);
+
+        // Warm start isolating component 1 so `r_0 = [0.0, 1e-158]` underflows `r^T D^-1 r`.
+        let mut x_warm = [b[0] / d0, 0.0];
+        a_diag
+            .solve_spd_cg_into(&b, &mut x_warm, 1e-70, 10, &mut ws)
+            .unwrap();
+        assert!((x_warm[0] / (b[0] / d0) - 1.0).abs() <= 1e-14);
+        assert!((x_warm[1] / (b[1] / d1) - 1.0).abs() <= 1e-14);
+
+        // Weakly coupled cold start forcing iter 2 with `r_1 = [0.0, ~-2.3e-160]`.
+        let a_coupled = system(d0, 1e-50, d1);
+        let mut x_coupled = [0.0; 2];
+        a_coupled
+            .solve_spd_cg_into(&b, &mut x_coupled, 1e-70, 10, &mut ws)
+            .unwrap();
+        let ax = spmv_csc(a_coupled.as_view(), &x_coupled).unwrap();
+        let res = [b[0] - ax[0], b[1] - ax[1]];
+        assert!(l2_norm(&res) <= 1e-70 * l2_norm(&b));
+    }
+}

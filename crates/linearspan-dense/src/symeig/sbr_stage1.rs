@@ -924,14 +924,7 @@ fn merge_dc_values_halves(
     for v in u_raw.iter_mut() {
         *v /= u_norm;
     }
-    let rho_raw = beta.abs() * (u_norm * u_norm);
-
-    let mut scale_max = rho_raw;
-    for &dv in d.iter() {
-        scale_max = scale_max.max(dv.abs());
-    }
-    let scale_shift = -ilog2_floor_pos(scale_max);
-    let rho_scaled = scale_by_pow2_exp(rho_raw, scale_shift);
+    let (scale_shift, rho_scaled) = super::dc::scale_dc_merge_rho(d, beta.abs(), u_norm);
 
     let mut m_idx = 0_usize;
     let (mut i1, mut i2) = (0_usize, n1);

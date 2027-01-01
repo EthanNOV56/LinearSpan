@@ -87,14 +87,16 @@ pub fn householder_reflector(x: &mut [f64]) -> (f64, f64) {
     }
 
     // Exact power-of-two rescaling into a safe middle exponent window with zero mantissa loss.
-    let mut unscale_steps: i32 = 0; // >0 means multiply beta by SCALE_DOWN_600 that many times
+    let mut deep_subnormal = false;
     let mut unscale_pow2: Option<f64> = None;
 
     if scale_probe > HI_THRESH {
+        let p2 = exact_pow2_scale(scale_probe);
+        let inv_p2 = 1.0 / p2;
         for v in x.iter_mut() {
-            *v *= SCALE_DOWN_600;
+            *v *= inv_p2;
         }
-        unscale_steps = -1; // unscale beta by * SCALE_UP_600
+        unscale_pow2 = Some(p2);
     } else if scale_probe < LO_THRESH {
         // Use exact_pow2_scale when reciprocal fits in normal f64; use 2-step 2^600 for deep subnormals.
         let p2 = exact_pow2_scale(scale_probe);
@@ -109,11 +111,11 @@ pub fn householder_reflector(x: &mut [f64]) -> (f64, f64) {
             for v in x.iter_mut() {
                 *v = (*v * SCALE_UP_600) * SCALE_UP_600;
             }
-            unscale_steps = 2;
+            deep_subnormal = true;
         }
     }
 
-    if unscale_steps != 0 || unscale_pow2.is_some() {
+    if deep_subnormal || unscale_pow2.is_some() {
         norm = l2_norm(x);
     }
     let alpha = x[0];
@@ -129,9 +131,7 @@ pub fn householder_reflector(x: &mut [f64]) -> (f64, f64) {
 
     let beta = if let Some(p2) = unscale_pow2 {
         beta_scaled * p2
-    } else if unscale_steps == -1 {
-        beta_scaled * SCALE_UP_600
-    } else if unscale_steps == 2 {
+    } else if deep_subnormal {
         (beta_scaled * SCALE_DOWN_600) * SCALE_DOWN_600
     } else {
         beta_scaled
@@ -705,8 +705,27 @@ mod tests {
         let (beta_sub, tau_sub) = householder_reflector(&mut sub);
         assert_eq!(beta_sub, -f64::from_bits(5));
         assert!((tau_sub - 1.6).abs() <= 1e-15);
-        assert_eq!(sub[0], 1.0);
-        assert!((sub[1] - 0.5).abs() <= 1e-15);
+        // Wide dynamic range above HI_THRESH must downscale by exact_pow2_scale(scale_probe)
+        // instead of fixed 2^-600, preserving tiny tails without underflow or mantissa loss.
+        for (tail_exp, want_exp) in [(-500_i32, -902_i32), (-450, -852)] {
+            let orig = [super::pow2_f64(401), 1.5 * super::pow2_f64(tail_exp)];
+            let mut v = orig;
+            let (beta, tau) = householder_reflector(&mut v);
+            let want_v1 = 1.5 * super::pow2_f64(want_exp);
+            assert_eq!(beta, -orig[0]);
+            assert_eq!(tau, 2.0);
+            assert_eq!(v[0], 1.0);
+            assert!(
+                (v[1] / want_v1 - 1.0).abs() <= 2.0 * f64::EPSILON,
+                "tail_exp={tail_exp}: got {:e}, want {:e}",
+                v[1],
+                want_v1
+            );
+            let mut y = orig;
+            apply_single_reflector(&v, tau, &mut y);
+            assert_eq!(y[0], beta);
+            assert!(y[1].abs() <= 2.0 * f64::EPSILON * orig[1]);
+        }
     }
 
     #[test]

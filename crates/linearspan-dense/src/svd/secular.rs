@@ -132,9 +132,9 @@ fn dx_to_dtau(sigma: f64, dx: f64) -> f64 {
 #[inline]
 fn safeguarded_bisect(tau_lo: f64, tau_hi: f64) -> f64 {
     if tau_lo > 0.0 && tau_hi > 64.0 * tau_lo {
-        (tau_lo * tau_hi).sqrt()
+        tau_lo.sqrt() * tau_hi.sqrt()
     } else if tau_hi < 0.0 && tau_lo < 64.0 * tau_hi {
-        -((tau_lo * tau_hi).sqrt())
+        -(tau_lo.abs().sqrt() * tau_hi.abs().sqrt())
     } else {
         0.5 * (tau_lo + tau_hi)
     }
@@ -176,7 +176,7 @@ fn solve_secular_dlasd4(
         let tau_mid = 0.5 * h;
         let (f_mid, psi_mid, phi_mid, dpsi_mid, dphi_mid, err_mid) =
             eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, dj, j, tau_mid);
-        if f_mid.abs() <= err_mid {
+        if f_mid.is_finite() && f_mid.abs() <= err_mid {
             return Ok(SvdSecularRoot {
                 origin_idx: j,
                 tau: tau_mid,
@@ -235,7 +235,7 @@ fn solve_secular_dlasd4(
         let tau_mid = 0.5 * upper;
         let (f_mid, _psi_mid, _phi_mid, dpsi_mid, _dphi_mid, err_mid) =
             eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, dm1, orig, tau_mid);
-        if f_mid.abs() <= err_mid {
+        if f_mid.is_finite() && f_mid.abs() <= err_mid {
             return Ok(SvdSecularRoot {
                 origin_idx: orig,
                 tau: tau_mid,
@@ -272,6 +272,14 @@ fn solve_secular_dlasd4(
     for _iter in 0..MAX_SECULAR_ITERS {
         let (f, _psi, _phi, dpsi, dphi, err_f) =
             eval_svd_secular_shifted(poles, shifted_poles, w, rho_inv, orig_pole, j, tau);
+
+        if !f.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: format!(
+                    "SVD secular evaluation became non-finite at j={j}/{m}, tau={tau:.3e}"
+                ),
+            });
+        }
 
         if f < 0.0 {
             tau_lo = tau_lo.max(tau);
@@ -475,9 +483,11 @@ pub(super) fn solve_and_reconstruct_svd_secular(
 
 #[cfg(test)]
 mod tests {
-    use super::{SvdSecularRoot, reconstruct_gu_eisenstat_svd_z};
+    use super::{
+        SvdSecularRoot, reconstruct_gu_eisenstat_svd_z, safeguarded_bisect, solve_secular_dlasd4,
+    };
     use crate::pow2_f64;
-    use linearspan_core::Par;
+    use linearspan_core::{Error, Par};
 
     fn shifted(poles: &[f64], origin_idx: usize, tau: f64) -> SvdSecularRoot {
         SvdSecularRoot {
@@ -565,5 +575,18 @@ mod tests {
         // -2(1-2^-56)^256 rounds to -2(1-2^-48) even though each ratio rounds to one.
         assert_eq!(z[0], -2.0 * (1.0 - pow2_f64(-48)));
         assert_eq!(z.map(f64::to_bits), parallel.map(f64::to_bits));
+    }
+
+    #[test]
+    fn safeguarded_bisect_avoids_underflow_to_pole_and_solver_rejects_nan() {
+        let mid_pos = safeguarded_bisect(f64::MIN_POSITIVE, 0.5);
+        assert!(mid_pos.is_finite() && mid_pos > f64::MIN_POSITIVE && mid_pos < 0.5);
+
+        let mid_neg = safeguarded_bisect(-0.5, -f64::MIN_POSITIVE);
+        assert!(mid_neg.is_finite() && mid_neg > -0.5 && mid_neg < -f64::MIN_POSITIVE);
+
+        let mut shifted_poles = [0.0; 2];
+        let res = solve_secular_dlasd4(&[0.0, 1.0], &[f64::NAN, 1.0], 1.0, 0, &mut shifted_poles);
+        assert!(matches!(res, Err(Error::NumericalInstability { .. })));
     }
 }

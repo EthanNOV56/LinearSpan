@@ -328,6 +328,33 @@ impl Inner {
         Ok(Self(inner, 0))
     }
 
+    #[cold]
+    fn of_scaled(x: &[f64], y: &[f64]) -> Result<Self> {
+        if x.iter().any(|v| !v.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+            return Err(unstable("PCG working inner product lost range"));
+        }
+        let max_x = x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let max_y = y.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        if max_x == 0.0 || max_y == 0.0 {
+            return Ok(Self(0.0, 0));
+        }
+        let ex = pow2_exponent(max_x);
+        let ey = pow2_exponent(max_y);
+        let mut s = 0.0_f64;
+        let mut c = 0.0_f64;
+        for (&u, &v) in x.iter().zip(y) {
+            crate::neumaier_add(
+                &mut s,
+                &mut c,
+                scale_by_pow2_exp(u, -ex) * scale_by_pow2_exp(v, -ey),
+            );
+        }
+        let exp = ex
+            .checked_add(ey)
+            .ok_or_else(|| unstable("PCG inner product exponent overflow"))?;
+        Ok(Self(s + c, exp))
+    }
+
     fn positive_rz(self) -> Result<Self> {
         if !self.0.is_finite() || self.0 <= 0.0 {
             return Err(unstable("PCG invalid preconditioned inner product"));
@@ -337,11 +364,14 @@ impl Inner {
 
     #[inline]
     fn ratio<const EQ: bool>(self, den: Self) -> f64 {
-        let q = self.0 / den.0;
-        if EQ {
-            scale_by_pow2_exp(q, self.1 - den.1)
+        if EQ || self.1 != den.1 {
+            let es = pow2_exponent(self.0);
+            let ed = pow2_exponent(den.0);
+            let q = scale_by_pow2_exp(self.0, -es) / scale_by_pow2_exp(den.0, -ed);
+            let exp_diff = (i64::from(self.1) + i64::from(es)) - (i64::from(den.1) + i64::from(ed));
+            scale_by_pow2_exp(q, exp_diff.clamp(-3000, 3000) as i32)
         } else {
-            q
+            self.0 / den.0
         }
     }
 }
@@ -579,9 +609,12 @@ impl Coordinates<'_> {
             let jacobi: &[f64] = self.jacobi;
             let rz = with_fma(
                 #[inline(always)]
-                move || precondition_ordinary_inner(r, jacobi, z),
+                || precondition_ordinary_inner(r, jacobi, z),
             );
-            return Inner(rz, 0).positive_rz();
+            if rz.is_normal() && rz > 0.0 {
+                return Ok(Inner(rz, 0));
+            }
+            return Inner::of_scaled(r, z)?.positive_rz();
         }
         for ((zi, &d), &ri) in z.iter_mut().zip(self.jacobi.iter()).zip(r) {
             *zi = ri / d;
@@ -617,7 +650,12 @@ impl Coordinates<'_> {
                 self.mul::<true>(p, ap)?;
                 Inner::of::<true>(p, ap)?
             } else {
-                Inner(gather_csc_and_dot(self.a, p, ap), 0)
+                let raw = gather_csc_and_dot(self.a, p, ap);
+                if raw.is_normal() && raw > 0.0 {
+                    Inner(raw, 0)
+                } else {
+                    Inner::of_scaled(p, ap)?
+                }
             };
             if !pap.0.is_finite() {
                 return Err(unstable("PCG non-finite curvature"));
@@ -674,8 +712,8 @@ impl Coordinates<'_> {
             // is valid. Check it only when another step is actually needed.
             if EQ {
                 next = self.precondition::<true>(r, ap)?;
-            } else {
-                next = next.positive_rz()?;
+            } else if !next.0.is_normal() || next.0 <= 0.0 {
+                next = Inner::of_scaled(r, ap)?.positive_rz()?;
             }
             let beta = next.ratio::<EQ>(rz);
             if !beta.is_finite() {
@@ -752,7 +790,8 @@ impl DyadicInner {
     fn of_fallback(u: &[f64], v: &[f64]) -> Result<Self> {
         if let Ok(exact) = linearspan_core::exact::sum_triple_products(
             u.iter().zip(v.iter()).map(|(&x, &y)| [x, y, 1.0]),
-        ) {
+        ) && (exact == 0.0 || exact.is_normal())
+        {
             return Ok(Self(exact, 0));
         }
         let max_u = u.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
@@ -778,7 +817,10 @@ impl DyadicInner {
     }
 
     fn of(u: &[f64], v: &[f64]) -> Result<Self> {
-        if let Some(sum) = dot_4way(u, v)? {
+        if let Some(sum) = dot_4way(u, v)?
+            && sum.is_normal()
+            && sum > 0.0
+        {
             return Ok(Self(sum, 0));
         }
         Self::of_fallback(u, v)
@@ -786,11 +828,14 @@ impl DyadicInner {
 
     // Fuse callback output finiteness verification with `dot_4way(u, v)`:
     // Because `u` is already finite and IEEE-754 FMA maps both `0.0 * ±Inf`
-    // and `x * NaN` to `NaN` (which is absorbing under `+`), a finite `dot_4way`
-    // result mathematically proves every entry of `v` is finite without an extra scan.
+    // and `x * NaN` to `NaN` (which is absorbing under `+`), a normal positive
+    // `dot_4way` result proves every entry of `v` is finite without an extra scan.
     #[inline]
     fn of_checked_rhs(u: &[f64], v: &[f64], non_finite_msg: &str) -> Result<Self> {
-        if let Some(sum) = dot_4way(u, v)? {
+        if let Some(sum) = dot_4way(u, v)?
+            && sum.is_normal()
+            && sum > 0.0
+        {
             return Ok(Self(sum, 0));
         }
         if v.iter().any(|x| !x.is_finite()) {
@@ -806,9 +851,15 @@ impl DyadicInner {
 
     #[inline]
     fn ratio(self, den: Self) -> f64 {
-        let q = self.0 / den.0;
-        let exp_diff = i64::from(self.1) - i64::from(den.1);
-        scale_by_pow2_exp(q, exp_diff.clamp(-3000, 3000) as i32)
+        if self.1 != den.1 {
+            let es = pow2_exponent(self.0);
+            let ed = pow2_exponent(den.0);
+            let q = scale_by_pow2_exp(self.0, -es) / scale_by_pow2_exp(den.0, -ed);
+            let exp_diff = (i64::from(self.1) + i64::from(es)) - (i64::from(den.1) + i64::from(ed));
+            scale_by_pow2_exp(q, exp_diff.clamp(-3000, 3000) as i32)
+        } else {
+            self.0 / den.0
+        }
     }
 }
 
@@ -1334,7 +1385,7 @@ where
         }
 
         let next_rz = if UNPRECOND {
-            if square.is_finite() {
+            if square.is_normal() {
                 DyadicInner(square, 0)
             } else {
                 DyadicInner::of(r, r)?

@@ -17,17 +17,56 @@ use linearspan_core::{
 use crate::qr_small::validate_tolerance;
 use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
 
-use super::certified_apply::{dot_non_fma_4lane, norm_w_non_fma_safe, sum_sq_non_fma};
+use super::certified_apply::{dot_non_fma_4lane, norm_w_non_fma_safe};
 use super::{SMALL_MGS_MAX_RANK, add_ws_bytes, check_mat_bytes, dim_mismatch};
 
 /// Binary64 unit roundoff $u = 2^{-53}$.
 pub(super) const U_F64: f64 = pow2_f64(-53);
 
 /// Smallest positive binary64 subnormal $2^{-1074}$.
-const SUBNORMAL_MIN: f64 = f64::from_bits(1);
+pub(super) const SUBNORMAL_MIN: f64 = f64::from_bits(1);
 
 /// Veltkamp-Dekker splitting constant $2^{27} + 1$.
 const DEKKER_SPLIT: f64 = 134_217_729.0;
+
+/// Pure non-FMA outward-rounded upper bound `>= sqrt(a^2 + b^2)` for `a >= 0.0`, `b >= 0.0`,
+/// free of intermediate overflow/underflow and OS `libm` calls.
+#[inline]
+fn hypot_non_fma_upper(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return f64::INFINITY;
+    }
+    let hi = a.max(b);
+    let lo = a.min(b);
+    if hi == 0.0 {
+        return 0.0;
+    }
+    if lo == 0.0 {
+        return hi;
+    }
+    let t = lo / hi;
+    let scaled = (hi * (1.0 + t * t).sqrt()) / (1.0 - 6.0 * U_F64);
+    if hi < f64::MIN_POSITIVE {
+        scaled + 2.0 * SUBNORMAL_MIN
+    } else {
+        scaled
+    }
+}
+
+/// Outward-rounded norm inflation `>= val * factor` that remains strictly sound even when `val`
+/// is a positive subnormal (where multiplicative scaling alone can round down by `0.5 * ULP`).
+#[inline]
+pub(super) fn inflate_norm_upper(val: f64, factor: f64) -> f64 {
+    if val == 0.0 {
+        return 0.0;
+    }
+    let scaled = val * factor;
+    if val < f64::MIN_POSITIVE {
+        scaled + 2.0 * SUBNORMAL_MIN
+    } else {
+        scaled
+    }
+}
 
 /// Higham's error factor $\gamma_n = \frac{n u}{1 - n u}$ ($+\infty$ when $n u \ge 1$).
 #[inline]
@@ -110,12 +149,12 @@ fn two_prod_non_fma(a: f64, b: f64) -> (f64, f64) {
 fn dot2_weighted_non_fma(u: &[f64], v: &[f64], w_hat: Option<&[f64]>, init_hi: f64) -> (f64, f64) {
     let mut s_hi = init_hi;
     let mut s_lo = 0.0_f64;
-    let mut abs_sum = 0.0_f64;
+    let mut abs_sum = init_hi.abs();
     if let Some(w) = w_hat {
         for ((&wi, &ui), &vi) in w.iter().zip(u).zip(v) {
-            let (p_hi, p_lo) = two_prod_non_fma(ui, vi);
-            let (wp_hi, wp_lo1) = two_prod_non_fma(wi, p_hi);
-            let wp_lo = wp_lo1 + wi * p_lo;
+            let (wu_hi, wu_lo) = two_prod_non_fma(wi, ui);
+            let (wp_hi, wp_lo1) = two_prod_non_fma(wu_hi, vi);
+            let wp_lo = wp_lo1 + wu_lo * vi;
             let (ns, e) = two_sum(s_hi, wp_hi);
             s_hi = ns;
             s_lo += e + wp_lo;
@@ -352,17 +391,17 @@ pub struct CertifiedMgs2Projector {
     scale_exps: Vec<i32>,
     kept_cols: Vec<usize>,
     build_statuses: Vec<Mgs2ColStatus>,
+    /// Certified upper bound on `||hat_W^{1/2} 1||_2 = sqrt(sum_i hat_w_i)` (retained across reset).
+    w_hat_sum_sqrt: f64,
     q_row_sq: Vec<f64>,
-    q_row_bound: Vec<f64>,
-    e_row_sq: Vec<f64>,
+    q_hat_row_bound: Vec<f64>,
     e_row_bound: Vec<f64>,
-    phi_q_sq: f64,
     phi_q: f64,
-    r_frob_sq: f64,
-    z_frob_sq: f64,
+    r_frob_hat: f64,
+    z_frob_hat: f64,
+    omega_r_hat: f64,
     omega_r: f64,
-    eps_r_sq: f64,
-    eps_r: f64,
+    eps_r_hat: f64,
 }
 
 impl CertifiedMgs2Projector {
@@ -553,9 +592,19 @@ impl CertifiedMgs2Projector {
         let scale_exps = try_vec_with_capacity(phys_cap)?;
         let kept_cols = try_vec_with_capacity(phys_cap)?;
         let q_row_sq = try_alloc_vec(dim, 0.0_f64)?;
-        let q_row_bound = try_alloc_vec(dim, 0.0_f64)?;
-        let e_row_sq = try_alloc_vec(dim, 0.0_f64)?;
+        let q_hat_row_bound = try_alloc_vec(dim, 0.0_f64)?;
         let e_row_bound = try_alloc_vec(dim, 0.0_f64)?;
+        let w_hat_sum_sqrt = if dim == 0 {
+            0.0
+        } else if let Some(w) = w_hat.as_deref() {
+            let mut acc = 0.0_f64;
+            for &wi in w {
+                acc = hypot_non_fma_upper(acc, wi.sqrt());
+            }
+            acc / (1.0 - 2.0 * U_F64)
+        } else {
+            (dim as f64).sqrt() / (1.0 - 2.0 * U_F64)
+        };
 
         Ok(Self {
             dim,
@@ -574,17 +623,16 @@ impl CertifiedMgs2Projector {
             scale_exps,
             kept_cols,
             build_statuses: Vec::new(),
+            w_hat_sum_sqrt,
             q_row_sq,
-            q_row_bound,
-            e_row_sq,
+            q_hat_row_bound,
             e_row_bound,
-            phi_q_sq: 0.0,
             phi_q: 0.0,
-            r_frob_sq: 0.0,
-            z_frob_sq: 0.0,
+            r_frob_hat: 0.0,
+            z_frob_hat: 0.0,
+            omega_r_hat: 0.0,
             omega_r: 0.0,
-            eps_r_sq: 0.0,
-            eps_r: 0.0,
+            eps_r_hat: 0.0,
         })
     }
 
@@ -599,16 +647,14 @@ impl CertifiedMgs2Projector {
         self.kept_cols.clear();
         self.build_statuses.clear();
         self.q_row_sq.fill(0.0);
-        self.q_row_bound.fill(0.0);
-        self.e_row_sq.fill(0.0);
+        self.q_hat_row_bound.fill(0.0);
         self.e_row_bound.fill(0.0);
-        self.phi_q_sq = 0.0;
         self.phi_q = 0.0;
-        self.r_frob_sq = 0.0;
-        self.z_frob_sq = 0.0;
+        self.r_frob_hat = 0.0;
+        self.z_frob_hat = 0.0;
+        self.omega_r_hat = 0.0;
         self.omega_r = 0.0;
-        self.eps_r_sq = 0.0;
-        self.eps_r = 0.0;
+        self.eps_r_hat = 0.0;
     }
 
     /// Monotone 64-byte aligned [`Workspace`] capacity in bytes required by
@@ -948,6 +994,8 @@ impl CertifiedMgs2Projector {
         }
         self.r_mat[(r, r)] = diag_r;
 
+        let (h1_norm_raw, _, _) = norm_w_non_fma_safe(h1, None)?;
+        let (h2_norm_raw, _, _) = norm_w_non_fma_safe(h2, None)?;
         let next_ws = Self::project_workspace_bytes(r + 1)?;
 
         // --- Commit barrier: no fallible operations beyond this point ---
@@ -955,10 +1003,10 @@ impl CertifiedMgs2Projector {
             r,
             diag_r,
             r_kk_hat,
-            scaled_norm,
+            norm0_hat,
             norm1_hat,
-            h1,
-            h2,
+            h1_norm_raw,
+            h2_norm_raw,
             v_sum_abs,
         );
         self.scale_exps.push(e_k);
@@ -977,24 +1025,25 @@ impl CertifiedMgs2Projector {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Incremental commit updates R^{-1}, phi_Q, eps_R, and per-row bounds from validated pass scalars."
+        reason = "Incremental commit updates R^{-1}, phi_Q, eps_R_hat, and per-row bounds from validated pass scalars."
     )]
     fn commit_certification_column(
         &mut self,
         r: usize,
         diag_r: f64,
         r_kk_hat: f64,
-        scaled_norm: f64,
+        norm0_hat: f64,
         norm1_hat: f64,
-        h1: &[f64],
-        h2: &[f64],
+        h1_norm_raw: f64,
+        h2_norm_raw: f64,
         v_sum_abs: &[f64],
     ) {
         let m = self.dim;
         let r_new = r + 1;
         let s_w = self.weight_half_exp;
 
-        // 1. Incremental O(r^2) back-substitution for column `r` of Z ≈ R^{-1} and omega_R.
+        // 1. Incremental O(r^2) back-substitution for column `r` of Z ≈ R^{-1} and scale-free
+        //    hat-coordinate Frobenius norms ||hat_R||_F, ||hat_Z||_F, omega_R_hat >= ||hat_R^{-1}||_2.
         self.r_inv_mat[(r, r)] = 1.0 / diag_r;
         for i in (0..r).rev() {
             let mut acc = 0.0_f64;
@@ -1004,86 +1053,100 @@ impl CertifiedMgs2Projector {
             self.r_inv_mat[(i, r)] = -acc / self.r_mat[(i, i)];
         }
         for i in 0..r_new {
-            let rv = self.r_mat[(i, r)];
-            let zv = self.r_inv_mat[(i, r)];
-            self.r_frob_sq += rv * rv;
-            self.z_frob_sq += zv * zv;
+            let r_hat_ir = scale_by_pow2_exp(self.r_mat[(i, r)], s_w);
+            let z_hat_ir = scale_by_pow2_exp(self.r_inv_mat[(i, r)], -s_w);
+            self.r_frob_hat = hypot_non_fma_upper(self.r_frob_hat, r_hat_ir.abs());
+            self.z_frob_hat = hypot_non_fma_upper(self.z_frob_hat, z_hat_ir.abs());
         }
-        let n_tri = (r_new as f64) * ((r_new + 1) as f64) * 0.5;
-        let frob_infl = 1.0 / (1.0 - (n_tri + 3.0) * U_F64).max(1e-300);
-        let rho_r = frob_infl * self.r_frob_sq.sqrt();
-        let rho_z = frob_infl * self.z_frob_sq.sqrt();
-        let eta_r = (gamma(r_new) * rho_r * rho_z) / (1.0 - 4.0 * U_F64);
-        let omega = if eta_r < 1.0 && eta_r.is_finite() {
-            rho_z / ((1.0 - eta_r) * (1.0 - 4.0 * U_F64))
+        let eta_r = (gamma(r_new) * self.r_frob_hat * self.z_frob_hat) / (1.0 - 4.0 * U_F64);
+        let omega_hat = if eta_r < 1.0 && eta_r.is_finite() {
+            self.z_frob_hat / ((1.0 - eta_r) * (1.0 - 4.0 * U_F64))
         } else {
             f64::INFINITY
         };
-        self.omega_r = if omega.is_nan() { f64::INFINITY } else { omega };
+        self.omega_r_hat = if omega_hat.is_nan() {
+            f64::INFINITY
+        } else {
+            omega_hat
+        };
+        let omega_scaled = scale_by_pow2_exp(self.omega_r_hat, s_w);
+        self.omega_r = if omega_scaled.is_finite()
+            && self.omega_r_hat > 0.0
+            && omega_scaled < f64::MIN_POSITIVE
+        {
+            omega_scaled + SUBNORMAL_MIN
+        } else {
+            omega_scaled
+        };
 
         // 2. Incremental O(m * r) orthogonality defect phi_Q >= ||Q^T W Q - I||_F via Dot2.
         let phi_prev = self.phi_q;
         let g_m2 = gamma(m + 2);
         let g_err_factor = g_m2 * g_m2 + 3.0 * (U_F64 * U_F64);
         let m_denom = (1.0 - (m as f64) * U_F64).max(1e-300);
+        let dot2_sub_guard = 0.5 * (m as f64) * SUBNORMAL_MIN;
         let w_hat_ref = self.w_hat.as_deref();
         let q_hat_flat = match &self.q_hat_mat {
             Some(mat) => mat.as_ref().as_storage_slice(),
             None => self.q_mat.as_ref().as_storage_slice(),
         };
         let q_hat_k = &q_hat_flat[r * m..(r + 1) * m];
-        let mut add_phi_sq = 0.0_f64;
+        let mut phi = self.phi_q;
         for j in 0..r {
             let q_hat_j = &q_hat_flat[j * m..(j + 1) * m];
             let (g_jk, m_jk) = dot2_weighted_non_fma(q_hat_j, q_hat_k, w_hat_ref, 0.0);
-            let g_bar = (g_jk.abs() + g_err_factor * (m_jk / m_denom)) / (1.0 - 2.0 * U_F64);
-            add_phi_sq = (add_phi_sq + 2.0 * (g_bar * g_bar)) / (1.0 - 2.0 * U_F64);
+            let g_bar = (g_jk.abs() + g_err_factor * (m_jk / m_denom) + dot2_sub_guard)
+                / (1.0 - 2.0 * U_F64);
+            phi = hypot_non_fma_upper(phi, g_bar);
+            phi = hypot_non_fma_upper(phi, g_bar);
         }
         let (g_kk, m_kk) = dot2_weighted_non_fma(q_hat_k, q_hat_k, w_hat_ref, -1.0);
-        let g_kk_bar = (g_kk.abs() + g_err_factor * (m_kk / m_denom)) / (1.0 - 2.0 * U_F64);
-        add_phi_sq = (add_phi_sq + g_kk_bar * g_kk_bar) / (1.0 - 2.0 * U_F64);
-        self.phi_q_sq = (self.phi_q_sq + add_phi_sq) / (1.0 - 4.0 * U_F64);
-        let phi = self.phi_q_sq.sqrt() / (1.0 - 2.0 * U_F64);
+        let g_kk_bar =
+            (g_kk.abs() + g_err_factor * (m_kk / m_denom) + dot2_sub_guard) / (1.0 - 2.0 * U_F64);
+        phi = hypot_non_fma_upper(phi, g_kk_bar);
         self.phi_q = if phi.is_nan() { f64::INFINITY } else { phi };
 
-        // 3. Incremental backward reconstruction bounds eps_R >= ||W^{1/2} E_R||_F and
-        //    per-row bounds e_row_bound[i] >= ||E_R[i, :]||_2, q_row_bound[i] >= ||Q[i, :]||_2.
-        let r_denom = (1.0 - ((r + 2) as f64) * U_F64).max(1e-300);
-        let h1_norm_hat = sum_sq_non_fma(h1).sqrt() / r_denom;
-        let h2_norm_hat = sum_sq_non_fma(h2).sqrt() / r_denom;
-        let h_sum_norm = scale_by_pow2_exp(h1_norm_hat + h2_norm_hat, -s_w);
-        let norm1 = scale_by_pow2_exp(norm1_hat, -s_w);
+        // 3. Incremental backward reconstruction bounds eps_R_hat >= ||hat_W^{1/2} E_R||_F and
+        //    per-row bounds e_row_bound[i] >= ||E_R[i, :]||_2, q_hat_row_bound[i] >= ||hat_Q[i, :]||_2.
+        let d_dot = dot_rounding_depth(m, self.w_hat.is_some());
+        let norm_inf = 1.0 / (1.0 - ((d_dot + 4) as f64) * U_F64).max(1e-300);
+        let r_inf = 1.0 / (1.0 - ((r + 3) as f64) * U_F64).max(1e-300);
+        let h1_norm_hat = inflate_norm_upper(h1_norm_raw, r_inf);
+        let h2_norm_hat = inflate_norm_upper(h2_norm_raw, r_inf);
+        let h_sum_norm_hat = h1_norm_hat + h2_norm_hat;
+        let norm0_hat_up = inflate_norm_upper(norm0_hat, norm_inf);
+        let norm1_hat_up = inflate_norm_upper(norm1_hat, norm_inf);
         let sq_1_phi = (1.0 + phi_prev).sqrt();
         let sq_1_phi_new = (1.0 + self.phi_q).sqrt();
         let gk = gamma(r);
         let gk1 = gamma(r_new);
-        let sub_guard = SUBNORMAL_MIN * diag_r.max(r_kk_hat);
+        let sub_guard_row = SUBNORMAL_MIN * (r_kk_hat + (r as f64));
 
-        let eps_rk = (gk * scaled_norm
-            + gk * norm1
-            + sq_1_phi * (((r as f64).sqrt() * gk1 + U_F64) * h_sum_norm)
-            + (U_F64 * sq_1_phi_new * diag_r + sub_guard * (m as f64).sqrt()))
+        let eps_rk_hat = (gk * norm0_hat_up
+            + gk * norm1_hat_up
+            + sq_1_phi * (((r as f64).sqrt() * gk1 + U_F64) * h_sum_norm_hat)
+            + (U_F64 * sq_1_phi_new * r_kk_hat + sub_guard_row * self.w_hat_sum_sqrt))
             / (1.0 - 8.0 * U_F64);
-        self.eps_r_sq = (self.eps_r_sq + eps_rk * eps_rk) / (1.0 - 4.0 * U_F64);
-        self.eps_r = self.eps_r_sq.sqrt() / (1.0 - 2.0 * U_F64);
+        self.eps_r_hat = hypot_non_fma_upper(self.eps_r_hat, eps_rk_hat);
 
-        let new_row_inf = 1.0 / (1.0 - ((r_new + 2) as f64) * U_F64).max(1e-300);
         let q_k = &self.q_mat.as_ref().as_storage_slice()[r * m..(r + 1) * m];
-        for (i, &q_ki) in q_k.iter().enumerate() {
-            let q_prev_i = self.q_row_bound[i];
+        let q_hat_k = match &self.q_hat_mat {
+            Some(mat) => &mat.as_ref().as_storage_slice()[r * m..(r + 1) * m],
+            None => q_k,
+        };
+        for i in 0..m {
+            let q_ki = q_k[i];
+            let q_hat_ki = q_hat_k[i];
+            let q_hat_prev_i = self.q_hat_row_bound[i];
             let v_term = if r == 0 { 0.0 } else { gk * v_sum_abs[i] };
             let e_ik = (v_term
-                + (gk1 + U_F64) * q_prev_i * h_sum_norm
-                + U_F64 * diag_r * q_ki.abs()
-                + sub_guard)
+                + (gk1 + U_F64) * q_hat_prev_i * h_sum_norm_hat
+                + U_F64 * r_kk_hat * q_hat_ki.abs()
+                + sub_guard_row)
                 / (1.0 - 8.0 * U_F64);
-            let next_e_sq = self.e_row_sq[i] + e_ik * e_ik;
-            self.e_row_sq[i] = next_e_sq;
-            self.e_row_bound[i] = next_e_sq.sqrt() * new_row_inf;
-
-            let next_q_sq = self.q_row_sq[i] + q_ki * q_ki;
-            self.q_row_sq[i] = next_q_sq;
-            self.q_row_bound[i] = next_q_sq.sqrt() * new_row_inf;
+            self.e_row_bound[i] = hypot_non_fma_upper(self.e_row_bound[i], e_ik);
+            self.q_hat_row_bound[i] = hypot_non_fma_upper(self.q_hat_row_bound[i], q_hat_ki.abs());
+            self.q_row_sq[i] += q_ki * q_ki;
         }
     }
 
@@ -1265,13 +1328,13 @@ impl CertifiedMgs2Projector {
     }
 
     #[inline]
-    pub(super) const fn weight_half_exp(&self) -> i32 {
-        self.weight_half_exp
+    pub(super) fn w_hat(&self) -> Option<&[f64]> {
+        self.w_hat.as_deref()
     }
 
     #[inline]
-    pub(super) fn w_hat(&self) -> Option<&[f64]> {
-        self.w_hat.as_deref()
+    pub(super) const fn w_hat_sum_sqrt(&self) -> f64 {
+        self.w_hat_sum_sqrt
     }
 
     #[inline]
@@ -1291,8 +1354,8 @@ impl CertifiedMgs2Projector {
     }
 
     #[inline]
-    pub(super) fn q_row_bound(&self) -> &[f64] {
-        &self.q_row_bound
+    pub(super) fn q_hat_row_bound(&self) -> &[f64] {
+        &self.q_hat_row_bound
     }
 
     #[inline]
@@ -1301,8 +1364,13 @@ impl CertifiedMgs2Projector {
     }
 
     #[inline]
-    pub(super) const fn eps_r(&self) -> f64 {
-        self.eps_r
+    pub(super) const fn eps_r_hat(&self) -> f64 {
+        self.eps_r_hat
+    }
+
+    #[inline]
+    pub(super) const fn omega_r_hat(&self) -> f64 {
+        self.omega_r_hat
     }
 }
 
@@ -1475,7 +1543,7 @@ mod tests {
                         ztzu[j] += z_f[(i, j)] * zu[i];
                     }
                 }
-                let nrm = sum_sq_non_fma(&ztzu).sqrt();
+                let nrm = norm_w_non_fma_safe(&ztzu, None).unwrap().0;
                 for (dst, &val) in u.iter_mut().zip(&ztzu) {
                     *dst = val / nrm;
                 }
@@ -1486,7 +1554,7 @@ mod tests {
                     zu[i] += z_f[(i, j)] * u[j];
                 }
             }
-            let rinv_est = sum_sq_non_fma(&zu).sqrt();
+            let rinv_est = norm_w_non_fma_safe(&zu, None).unwrap().0;
             assert!(
                 batch.r_inv_norm_bound() >= rinv_est * (1.0 - 1e-12),
                 "omega_r={} < ||R^{{-1}}||_2 est={rinv_est}",
@@ -1610,5 +1678,120 @@ mod tests {
             CertifiedMgs2Projector::build_full_rank(3, None, dep.as_ref(), None),
             Err(Error::SingularMatrix { .. })
         ));
+    }
+
+    #[test]
+    fn hypot_upper_and_dot2_wide_weights_and_init_abs_sum() {
+        // 1. hypot_non_fma_upper exactness and outward soundness across full f64 range.
+        assert_eq!(hypot_non_fma_upper(0.0, 0.0), 0.0);
+        assert_eq!(hypot_non_fma_upper(3.5, 0.0), 3.5);
+        assert_eq!(hypot_non_fma_upper(0.0, 3.5), 3.5);
+        let h_34 = hypot_non_fma_upper(3.0, 4.0);
+        assert!(h_34 >= 5.0 && (h_34 - 5.0) <= 1e-14);
+        let tiny_norm = pow2_f64(-545);
+        let h_tiny = hypot_non_fma_upper(tiny_norm, tiny_norm);
+        assert!(h_tiny.is_finite() && h_tiny >= tiny_norm * std::f64::consts::SQRT_2);
+        let h_sub = hypot_non_fma_upper(SUBNORMAL_MIN, SUBNORMAL_MIN);
+        assert!(h_sub.is_finite() && h_sub >= 2.0 * SUBNORMAL_MIN);
+        let h_big = hypot_non_fma_upper(pow2_f64(1020), pow2_f64(1020));
+        assert!(h_big.is_finite() && h_big >= pow2_f64(1020) * std::f64::consts::SQRT_2);
+        assert!(hypot_non_fma_upper(f64::INFINITY, 1.0).is_infinite());
+
+        // 2. dot2_weighted_non_fma includes |init_hi| in abs_sum and preserves wide-weight products.
+        let u_unit = [0.6, 0.8];
+        let (val_unw, abs_unw) = dot2_weighted_non_fma(&u_unit, &u_unit, None, -1.0);
+        assert!(val_unw.abs() < 1e-15);
+        assert!(
+            abs_unw >= 1.0 + 0.6 * 0.6 + 0.8 * 0.8 - 1e-15,
+            "abs_sum={abs_unw} must include |init_hi| = 1.0"
+        );
+
+        let mut w_wide = vec![pow2_f64(1020); 16];
+        w_wide.push(pow2_f64(-1020));
+        let u_small = vec![pow2_f64(-538); 17];
+        let (val_wide, abs_wide) =
+            dot2_weighted_non_fma(&u_small, &u_small, Some(&w_wide), -pow2_f64(-52));
+        // 16 * 2^1020 * (2^-538)^2 = 16 * 2^-56 = 2^-52; subtracting 2^-52 leaves exact 0.0.
+        assert_eq!(val_wide, 0.0);
+        assert!(
+            abs_wide >= 2.0 * pow2_f64(-52) * (1.0 - 1e-15),
+            "abs_wide={abs_wide:e} dropped wide-weight terms or init_hi"
+        );
+
+        // 3. norm_w_non_fma_safe handles wide weights without spurious NumericalInstability.
+        let ones = vec![1.0_f64; 17];
+        let (nrm_wide, exp_wide, denom_wide) = norm_w_non_fma_safe(&ones, Some(&w_wide)).unwrap();
+        assert_eq!(nrm_wide, pow2_f64(512));
+        assert_eq!(exp_wide, 510);
+        assert_eq!(denom_wide, 4.0);
+
+        // 4. Wide-weight projector builds and certifies cleanly.
+        let b_wide = Mat::from_fn(17, 1, |_, _| 1.0);
+        let p_wide =
+            CertifiedMgs2Projector::build_full_rank(17, Some(&w_wide), b_wide.as_ref(), None)
+                .unwrap();
+        assert!(p_wide.orthogonality_defect() < 1e-14);
+        assert!(p_wide.r_inv_norm_bound().is_finite() && p_wide.r_inv_norm_bound() > 0.0);
+        let (yp_w, dp_w) = p_wide.project_certified(&ones).unwrap();
+        for i in 0..17 {
+            assert!(dp_w[i].is_finite() && yp_w[i].abs() <= dp_w[i]);
+        }
+    }
+
+    #[test]
+    fn scale_free_metadata_survives_eps_rk_and_extreme_weight_boundaries() {
+        // 1. eps_rk underflow reproducer: w = [2^-970; 8], 2-col basis with kappa ~ 2^25.
+        let m = 8;
+        let w_970 = vec![pow2_f64(-970); m];
+        let mut b_ill = Mat::<f64>::zeros(m, 2);
+        b_ill[(0, 0)] = 1.0;
+        b_ill[(0, 1)] = 1.0;
+        b_ill[(1, 1)] = pow2_f64(-25);
+        let p_970 =
+            CertifiedMgs2Projector::build_full_rank(m, Some(&w_970), b_ill.as_ref(), Some(1e-12))
+                .unwrap();
+        assert!(p_970.eps_r_hat() > 0.0 && p_970.eps_r_hat().is_finite());
+        assert!(p_970.r_inv_norm_bound().is_finite() && p_970.r_inv_norm_bound() > 0.0);
+        let y_970 = [1.0, pow2_f64(-25), 2.5, -1.5, 0.25, -0.75, 1.25, -2.0];
+        let y_970_exact = [0.0, 0.0, 2.5, -1.5, 0.25, -0.75, 1.25, -2.0];
+        let (yp_970, dp_970) = p_970.project_certified(&y_970).unwrap();
+        for i in 0..m {
+            assert!(dp_970[i].is_finite(), "delta[{i}] not finite");
+            assert!(
+                (yp_970[i] - y_970_exact[i]).abs() <= dp_970[i],
+                "bound violated at {i}: err={:e} > delta={:e}",
+                (yp_970[i] - y_970_exact[i]).abs(),
+                dp_970[i]
+            );
+        }
+
+        // 2. Extreme weights w = [2^1022; 4] and w = [2^-1022; 4]: finite omega_r and delta_out.
+        let b4 =
+            Mat::from_col_major_slice(&[1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0], 4, 2).unwrap();
+        let y4 = [3.0, 1.0, -1.0, 1.0];
+        // b4 span has mean 1.0 on even indices and 1.0 on odd indices:
+        // even entries [3, -1] -> mean 1.0 -> resid [2, -2]; odd entries [1, 1] -> resid [0, 0].
+        let y4_exact = [2.0, 0.0, -2.0, 0.0];
+        for exp in [-1022_i32, 1022_i32] {
+            let w_ext = vec![pow2_f64(exp); 4];
+            let p_ext = CertifiedMgs2Projector::build_full_rank(4, Some(&w_ext), b4.as_ref(), None)
+                .unwrap();
+            assert!(
+                p_ext.r_inv_norm_bound().is_finite() && p_ext.r_inv_norm_bound() > 0.0,
+                "omega_r invalid at weight exp={exp}: {:e}",
+                p_ext.r_inv_norm_bound()
+            );
+            assert!(p_ext.orthogonality_defect() < 1e-13);
+            let (yp, dp) = p_ext.project_certified(&y4).unwrap();
+            for i in 0..4 {
+                assert!(dp[i].is_finite(), "delta[{i}] not finite at exp={exp}");
+                assert!(
+                    (yp[i] - y4_exact[i]).abs() <= dp[i],
+                    "bound violated at exp={exp}, i={i}: err={:e} > delta={:e}",
+                    (yp[i] - y4_exact[i]).abs(),
+                    dp[i]
+                );
+            }
+        }
     }
 }

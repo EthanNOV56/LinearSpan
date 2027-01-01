@@ -348,9 +348,9 @@ fn exterior_rational_step(f: f64, dpsi_total: f64, z_last: f64, dr: f64) -> f64 
 #[inline]
 fn safeguarded_bisect(tau_lo: f64, tau_hi: f64) -> f64 {
     if tau_lo > 0.0 && tau_hi > 64.0 * tau_lo {
-        (tau_lo * tau_hi).sqrt()
+        tau_lo.sqrt() * tau_hi.sqrt()
     } else if tau_hi < 0.0 && tau_lo < 64.0 * tau_hi {
-        -((tau_lo * tau_hi).sqrt())
+        -(tau_lo.abs().sqrt() * tau_hi.abs().sqrt())
     } else {
         0.5 * (tau_lo + tau_hi)
     }
@@ -382,7 +382,7 @@ pub(super) fn solve_secular_dlaed4(
         let tau_mid = 0.5 * h;
         let (f_mid, psi_mid, phi_mid, dpsi_mid, dphi_mid, err_mid) =
             eval_secular_origin(poles, z, pj, rho_inv, j, tau_mid);
-        if f_mid.abs() <= err_mid {
+        if f_mid.is_finite() && f_mid.abs() <= err_mid {
             return Ok(SecularRoot {
                 origin_idx: j,
                 tau: tau_mid,
@@ -426,7 +426,7 @@ pub(super) fn solve_secular_dlaed4(
         let tau_mid = 0.5 * upper;
         let (f_mid, _psi_mid, _phi_mid, dpsi_mid, _dphi_mid, err_mid) =
             eval_secular_origin(poles, z, p_last, rho_inv, orig, tau_mid);
-        if f_mid.abs() <= err_mid {
+        if f_mid.is_finite() && f_mid.abs() <= err_mid {
             return Ok(SecularRoot {
                 origin_idx: orig,
                 tau: tau_mid,
@@ -459,7 +459,11 @@ pub(super) fn solve_secular_dlaed4(
     for _iter in 0..MAX_SECULAR_ITERS {
         let (f, _psi, _phi, dpsi, dphi, err_f) =
             eval_secular_origin(poles, z, pole_orig, rho_inv, j, tau);
-
+        if !f.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: format!("secular f non-finite at j={j}/{k}, tau={tau:.3e}"),
+            });
+        }
         if f < 0.0 {
             tau_lo = tau_lo.max(tau);
         } else if f > 0.0 {
@@ -2094,5 +2098,17 @@ mod tests {
             assert_eq!(out[0], -1.0 / f64::MAX);
             assert_eq!(out[n - 1], f64::MAX);
         }
+    }
+
+    #[test]
+    fn safeguarded_bisect_avoids_underflow_to_pole_and_dlaed4_rejects_nan() {
+        let mid_pos = super::safeguarded_bisect(f64::MIN_POSITIVE, 0.5);
+        assert!(mid_pos.is_finite() && mid_pos > f64::MIN_POSITIVE && mid_pos < 0.5);
+
+        let mid_neg = super::safeguarded_bisect(-0.5, -f64::MIN_POSITIVE);
+        assert!(mid_neg.is_finite() && mid_neg > -0.5 && mid_neg < -f64::MIN_POSITIVE);
+
+        let res = super::solve_secular_dlaed4(&[0.0, 1.0], &[f64::NAN, 1.0], 1.0, 0);
+        assert!(matches!(res, Err(Error::NumericalInstability { .. })));
     }
 }

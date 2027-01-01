@@ -1244,6 +1244,133 @@ fn suite_certified_zero_alloc_and_atomic() -> Result<()> {
     check(cert.basis_rank() == 2, "cert basis_rank == 2 at cap")
 }
 
+fn pow2_int(exp: i32) -> f64 {
+    f64::from_bits(((1023 + exp) as u64) << 52)
+}
+
+fn suite_certified_issue63_and_extreme_zero_alloc() -> Result<()> {
+    // 1. Issue #63 exact reproducer (m = 64, k = 3, kappa ~ 1e9) across [1e-200..1e160]
+    //    with CountingAllocator == 0 on project_certified_in_place (r <= 8 -> 0 ws bytes).
+    let m = 64;
+    let eps = pow2_int(-30);
+    let mut basis = Mat::<f64>::zeros(m, 3);
+    for i in 0..m {
+        let b0 = 1.0_f64;
+        let b1 = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let d = match i % 3 {
+            0 => eps,
+            1 => -eps,
+            _ => 0.0,
+        };
+        basis[(i, 0)] = b0;
+        basis[(i, 1)] = b1;
+        basis[(i, 2)] = b0 + d;
+    }
+    let proj = CertifiedMgs2Projector::build_full_rank(m, None, basis.as_ref(), Some(1e-12))?;
+    check(proj.workspace_bytes() == 0, "r=3 requires 0 ws bytes")?;
+
+    let mut y_buf = vec![0.0_f64; m];
+    let mut d_buf = vec![0.0_f64; m];
+    let mut ws = Workspace::new();
+    let scales = [1e-200_f64, 1e-180, 1e-154, 1e-150, 1.0, 1e150, 1e154, 1e160];
+
+    let before = counts();
+    let mut all_sound = true;
+    for &scale in &scales {
+        for (i, slot) in y_buf.iter_mut().enumerate() {
+            *slot = scale * 1.5 * (basis[(i, 0)] - basis[(i, 2)]);
+        }
+        proj.project_certified_in_place(&mut y_buf, &mut d_buf, &mut ws)?;
+        for (&yi, &di) in y_buf.iter().zip(&d_buf) {
+            all_sound &= di.is_finite() && yi.abs() <= di;
+        }
+
+        for (i, slot) in y_buf.iter_mut().enumerate() {
+            *slot = scale * basis[(i, 0)];
+        }
+        proj.project_certified_in_place(&mut y_buf, &mut d_buf, &mut ws)?;
+        for (&yi, &di) in y_buf.iter().zip(&d_buf) {
+            all_sound &= di.is_finite() && yi.abs() <= di;
+        }
+    }
+    let after = counts();
+    check(
+        all_sound,
+        "Issue #63 extreme-scale certified bounds violated",
+    )?;
+    check(
+        after == before,
+        format!(
+            "Issue #63 project_certified_in_place must perform 0 heap allocs: before={before:?}, after={after:?}"
+        ),
+    )?;
+
+    // 2. Subnormal y boundary with CountingAllocator == 0.
+    let a5 = Mat::from_col_major_slice(&[1.0, 2.0, 3.0, 4.0, 5.0], 5, 1)?;
+    let p5 = CertifiedMgs2Projector::build_full_rank(5, None, a5.as_ref(), None)?;
+    let s_min = pow2_int(-1022);
+    let mut y5 = [s_min, 2.0 * s_min, 3.0 * s_min, 4.0 * s_min, 5.0 * s_min];
+    let mut d5 = [0.0_f64; 5];
+    let b5 = counts();
+    p5.project_certified_in_place(&mut y5, &mut d5, &mut ws)?;
+    let a5_cnt = counts();
+    check(
+        a5_cnt == b5,
+        "subnormal project_certified_in_place must allocate 0",
+    )?;
+    for (i, (&yi, &di)) in y5.iter().zip(&d5).enumerate() {
+        check(
+            di.is_finite() && yi.abs() <= di,
+            format!(
+                "subnormal bound violated at {i}: |y|={:e}, d={di:e}",
+                yi.abs()
+            ),
+        )?;
+    }
+
+    // 3. Extreme weights (2^-1022, 2^1022) and premature -s_w scaling (2^-900 / 2^-700, 2^900 / 2^700).
+    let b4 = Mat::from_col_major_slice(&[1.0, 1.0, 1.0, 1.0], 4, 1)?;
+    for (w_exp, y_exp) in [(-1022, 0), (1022, 0), (-900, -700), (900, 700)] {
+        let w4 = [pow2_int(w_exp); 4];
+        let p4 = CertifiedMgs2Projector::build_full_rank(4, Some(&w4), b4.as_ref(), None)?;
+        check(
+            p4.r_inv_norm_bound().is_finite() && p4.r_inv_norm_bound() > 0.0,
+            format!("omega_r invalid for w_exp={w_exp}"),
+        )?;
+        let sc = pow2_int(y_exp);
+        let y4 = [sc, sc, -2.0 * sc, 0.0];
+        let (yp4, d4) = p4.project_certified(&y4)?;
+        for i in 0..4 {
+            check(
+                d4[i].is_finite() && (yp4[i] - y4[i]).abs() <= d4[i],
+                format!("extreme weight/y bound violated ({w_exp},{y_exp}) at {i}"),
+            )?;
+        }
+    }
+
+    // 4. Wide weights [2^1020; 16, 2^-1020] build + zero-alloc project_certified_in_place.
+    let mut w_wide = vec![pow2_int(1020); 16];
+    w_wide.push(pow2_int(-1020));
+    let b_wide = Mat::from_fn(17, 1, |_, _| 1.0);
+    let p_wide = CertifiedMgs2Projector::build_full_rank(17, Some(&w_wide), b_wide.as_ref(), None)?;
+    let mut y_wide = vec![1.0_f64; 17];
+    let mut d_wide = vec![0.0_f64; 17];
+    let bw = counts();
+    p_wide.project_certified_in_place(&mut y_wide, &mut d_wide, &mut ws)?;
+    let aw = counts();
+    check(
+        aw == bw,
+        "wide-weight project_certified_in_place must allocate 0",
+    )?;
+    for (i, (&yi, &di)) in y_wide.iter().zip(&d_wide).enumerate() {
+        check(
+            di.is_finite() && yi.abs() <= di,
+            format!("wide-weight bound violated at {i}"),
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn projector_append_and_certified_mgs2_suite() -> Result<()> {
     suite_wop_zero_ulp_parity()?;
@@ -1251,5 +1378,6 @@ fn projector_append_and_certified_mgs2_suite() -> Result<()> {
     suite_wop_zero_alloc_hot_loops()?;
     suite_wop_fail_closed_and_atomic()?;
     suite_certified_parity_and_bounds()?;
-    suite_certified_zero_alloc_and_atomic()
+    suite_certified_zero_alloc_and_atomic()?;
+    suite_certified_issue63_and_extreme_zero_alloc()
 }

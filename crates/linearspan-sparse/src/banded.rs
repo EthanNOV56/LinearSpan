@@ -763,16 +763,16 @@ pub fn banded_spd_trace_ainv_b_with_workspace(
 
         // Diagonal entry Z[j, j]:
         //   Z[j, j] = (1 / L[j, j]) * (1 / L[j, j] - sum_{m=1}^{k_max_l} L[j + m, j] * Z[j + m, j])
-        let mut diag_acc = 0.0_f64;
+        let mut diag_rhs = inv_l_jj;
         for m in 1..=k_max_l {
             let l_mj = factor.l_data[base_l + m];
             let z_mj = z_ring[row_j_offset + m];
-            diag_acc = band_update(l_mj, z_mj, diag_acc)?;
+            diag_rhs = band_update(-l_mj, z_mj, diag_rhs)?;
         }
-        let z_jj = (inv_l_jj - diag_acc) * inv_l_jj;
-        if !z_jj.is_finite() {
+        let z_jj = diag_rhs * inv_l_jj;
+        if !z_jj.is_finite() || z_jj <= 0.0 {
             return Err(Error::NumericalInstability {
-                detail: format!("Takahashi recursion produced non-finite diagonal Z[{j}, {j}]"),
+                detail: format!("Takahashi recursion produced out-of-range diagonal Z[{j}, {j}]"),
             });
         }
         z_ring[row_j_offset] = z_jj;
@@ -1758,5 +1758,12 @@ mod tests {
                 Err(Error::NotPositiveDefinite { .. })
             ));
         }
+    }
+
+    #[test]
+    fn takahashi_trace_handles_tiny_off_diagonal_without_spurious_underflow() {
+        let factor = BandedCholesky::factor(&[&[1.0, 1.0], &[1e-200]]).unwrap();
+        let tr = banded_spd_trace_ainv_b(&factor, &[&[1.0, 1.0]]).unwrap();
+        assert!((tr - 2.0).abs() <= 1e-15, "expected 2.0, got {tr:.16e}");
     }
 }

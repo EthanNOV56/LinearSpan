@@ -449,6 +449,29 @@ pub(super) fn tear_tridiag_mid(d: &mut [f64], e: &mut [f64]) -> (usize, f64, f64
     (n1, beta, theta)
 }
 
+/// Exact power-of-two exponent scaling for `(d, rho)` where `rho = abs_beta * u_norm^2`,
+/// avoiding overflow/underflow of `abs_beta * (u_norm * u_norm)` near `f64::MAX` / `f64::MIN_POSITIVE`.
+#[inline]
+pub(super) fn scale_dc_merge_rho(d: &[f64], abs_beta: f64, u_norm: f64) -> (i32, f64) {
+    let e_beta = ilog2_floor_pos(abs_beta);
+    let e_u = ilog2_floor_pos(u_norm);
+    let beta_m = scale_by_pow2_exp(abs_beta, -e_beta);
+    let u_m = scale_by_pow2_exp(u_norm, -e_u);
+    let rho_m = beta_m * (u_m * u_m);
+    let base_exp = e_beta + 2 * e_u;
+    let mut max_exp = base_exp + ilog2_floor_pos(rho_m);
+    for &dv in d {
+        if dv != 0.0 {
+            max_exp = max_exp.max(ilog2_floor_pos(dv));
+        }
+    }
+    let scale_shift = -max_exp;
+    (
+        scale_shift,
+        scale_by_pow2_exp(rho_m, base_exp + scale_shift),
+    )
+}
+
 /// Merge two solved child blocks `0..n1` and `n1..m` after rank-1 tearing `(beta, theta)`.
 #[allow(
     clippy::too_many_arguments,
@@ -491,15 +514,9 @@ fn merge_dc_halves(
     for v in u_raw.iter_mut() {
         *v /= u_norm;
     }
-    let rho_raw = beta.abs() * (u_norm * u_norm);
-
-    // Exact power-of-two scaling of `(d, rho)` so `max(max |d_i|, rho) in [1.0, 2.0)`.
-    let mut scale_max = rho_raw;
-    for &dv in d.iter() {
-        scale_max = scale_max.max(dv.abs());
-    }
-    let scale_shift = -ilog2_floor_pos(scale_max);
-    let rho_scaled = scale_by_pow2_exp(rho_raw, scale_shift);
+    // Exact power-of-two scaling of `(d, rho)` so `max(max |d_i|, rho) in [1.0, 2.0)` without
+    // overflowing `beta.abs() * (u_norm * u_norm)` when `|beta|` is near `f64::MAX`.
+    let (scale_shift, rho_scaled) = scale_dc_merge_rho(d, beta.abs(), u_norm);
 
     // Merge the two already-sorted halves `0..n1` and `n1..m` into ascending pole order in O(m).
     let mut m_idx = 0_usize;
@@ -2038,5 +2055,84 @@ mod tests {
             ),
             Err(Error::NonFiniteInput { .. })
         ));
+    }
+
+    #[test]
+    fn cuppen_dc_merge_handles_beta_near_f64_max_without_rho_overflow() {
+        // Direct unit check on `scale_dc_merge_rho`: `beta = 2^1023`, `u_norm = sqrt(2)` would
+        // overflow `beta * u_norm^2 = 2^1024` to `+Inf`, but scaled `rho_scaled` stays in [1, 2).
+        let huge = crate::pow2_f64(1023);
+        let (shift, rho_scaled) =
+            super::scale_dc_merge_rho(&[-huge, 0.0, 1.0], huge, core::f64::consts::SQRT_2);
+        assert_eq!(shift, -1024);
+        assert!(rho_scaled.is_finite() && (rho_scaled - 1.0).abs() <= 4.0 * f64::EPSILON);
+
+        // Wide-spectrum unreduced tridiagonal block (`n = 40 > DC_LEAF = 32`) spanning
+        // `2^-1022..2^1023` so `centered_spectrum_shift(-1022, 1023) == 0` (`block_shift == 0`)
+        // and the midpoint tear hits `beta = e[19] = 2^1023` directly in both `dc` and
+        // `sbr_stage1::tridiag_eig_dc_values_only`.
+        let n = 40_usize;
+        let d_orig = vec![0.0_f64; n];
+        let mut e_orig = vec![1.0_f64; n - 1];
+        e_orig[0] = f64::MIN_POSITIVE;
+        e_orig[n / 2 - 1] = huge;
+
+        let mut d_dc = d_orig.clone();
+        let mut e_dc = e_orig.clone();
+        let mut q_dc = Mat::from_fn(n, n, |i, j| if i == j { 1.0 } else { 0.0 });
+        let mut ws = Workspace::new();
+        tridiag_eig_dc(
+            &mut d_dc,
+            &mut e_dc,
+            q_dc.as_mut(),
+            Par::Seq,
+            &mut ws,
+            &mut Default::default(),
+        )
+        .unwrap();
+
+        let mut d_val = d_orig;
+        let mut e_val = e_orig;
+        let vbytes = crate::symeig::sbr_stage1::dc_values_only_frame_bytes(n).unwrap();
+        let frame = ws.try_scope(vbytes).unwrap();
+        crate::symeig::sbr_stage1::tridiag_eig_dc_values_only(
+            &mut d_val,
+            &mut e_val,
+            Par::Seq,
+            frame,
+        )
+        .unwrap();
+
+        assert!(d_dc.iter().all(|v| v.is_finite()));
+        assert!(d_val.iter().all(|v| v.is_finite()));
+        for k in 0..(n - 1) {
+            assert!(d_dc[k] <= d_dc[k + 1]);
+            assert!(d_val[k] <= d_val[k + 1]);
+        }
+        assert!((d_dc[0] + huge).abs() <= 1e-13 * huge);
+        assert!((d_dc[n - 1] - huge).abs() <= 1e-13 * huge);
+        assert!((d_val[0] + huge).abs() <= 1e-13 * huge);
+        assert!((d_val[n - 1] - huge).abs() <= 1e-13 * huge);
+        for k in 1..(n - 1) {
+            assert!(
+                (d_dc[k] - d_val[k]).abs() <= 1e-12,
+                "k={k}: dc={} vs val={}",
+                d_dc[k],
+                d_val[k]
+            );
+        }
+
+        let ortho = frobenius_norm(
+            Mat::from_fn(n, n, |i, j| {
+                let mut dot = 0.0_f64;
+                for k in 0..n {
+                    dot += q_dc[(k, i)] * q_dc[(k, j)];
+                }
+                dot - if i == j { 1.0 } else { 0.0 }
+            })
+            .as_ref(),
+        )
+        .unwrap();
+        assert!(ortho <= 1e-13, "ortho={ortho:.3e}");
     }
 }
