@@ -52,6 +52,7 @@ pub(crate) enum Baseline {
     Amd,
     ScalarFft,
     StdLibm,
+    SelfRef,
 }
 
 impl Baseline {
@@ -63,6 +64,7 @@ impl Baseline {
             Self::Amd => ("amd+strict", "0.2.2"),
             Self::ScalarFft => ("scalar-fft-ref", "1"),
             Self::StdLibm => ("std-libm", "1"),
+            Self::SelfRef => ("linearspan-ref", "0.1.6"),
         }
     }
 }

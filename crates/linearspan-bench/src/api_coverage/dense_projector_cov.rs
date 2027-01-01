@@ -444,6 +444,173 @@ pub(crate) fn run(runner: &mut CovRunner) -> Result<(), String> {
             t_faer,
             Baseline::Faer,
         );
+
+        // Granular per-operation size-gradient sweep for CertifiedMgs2Projector
+        // (unweighted + weighted across m in {64, 600, 2000}, r in {8, 16}).
+        for &(m_s, r_s, weighted, inner_p) in &[
+            (64_usize, 8_usize, false, 64_usize),
+            (600, 8, false, 16),
+            (600, 8, true, 16),
+            (2000, 8, false, 4),
+            (2000, 16, true, 2),
+        ] {
+            let tag = if weighted { "W" } else { "U" };
+            let ws_vec: Vec<f64> = (0..m_s).map(|i| 0.75 + 0.05 * ((i % 11) as f64)).collect();
+            let w_opt = weighted.then_some(ws_vec.as_slice());
+            let b_s = gen_dense(m_s, r_s, 6240 + (m_s + r_s) as u64);
+            let b_cols = mat_cols(&b_s);
+            let y_s = gen_col(m_s, 6250 + m_s as u64);
+            let ym_s = gen_dense(m_s, 4, 6260 + m_s as u64);
+            let bytes = CertifiedMgs2Projector::append_col_workspace_bytes(m_s, r_s)
+                .map_err(err_s)?
+                .max(CertifiedMgs2Projector::mat_project_workspace_bytes(r_s, 4).map_err(err_s)?);
+            let mut ws_s = Workspace::with_capacity_bytes(bytes).map_err(err_s)?;
+            let mut ws_ref = Workspace::with_capacity_bytes(bytes).map_err(err_s)?;
+            let mut proj_s =
+                CertifiedMgs2Projector::with_capacity(m_s, w_opt, r_s, None).map_err(err_s)?;
+
+            let (t_app, t_wop) = pair(
+                1,
+                6,
+                (inner_p / 4).max(1),
+                || {
+                    proj_s.reset();
+                    for col in &b_cols {
+                        let _ = proj_s
+                            .append_col_in_place(black_box(col), &mut ws_s)
+                            .map_err(err_s)?;
+                    }
+                    black_box(proj_s.orthogonality_defect());
+                    Ok(())
+                },
+                || {
+                    let mut wop = WeightedOrthogonalProjector::with_capacity(
+                        m_s,
+                        IndicatorSubspace::None,
+                        w_opt,
+                        r_s,
+                        None,
+                    )
+                    .map_err(err_s)?;
+                    for col in &b_cols {
+                        let _ = wop
+                            .append_col_in_place(black_box(col), &mut ws_ref)
+                            .map_err(err_s)?;
+                    }
+                    black_box(wop.basis_rank());
+                    Ok(())
+                },
+            )?;
+            runner.record_bench(
+                &format!("CertifiedMgs2 append_col {tag} m={m_s} r={r_s}"),
+                t_app,
+                t_wop,
+                Baseline::SelfRef,
+            );
+
+            // Populate proj_s once for apply benchmarks.
+            proj_s.reset();
+            for col in &b_cols {
+                let _ = proj_s.append_col_in_place(col, &mut ws_s).map_err(err_s)?;
+            }
+            let wop_ref = WeightedOrthogonalProjector::build(
+                m_s,
+                IndicatorSubspace::None,
+                w_opt,
+                b_s.as_ref(),
+                None,
+            )
+            .map_err(err_s)?;
+            let (mut y_p, mut y_ref, mut y_c, mut d_c) = (
+                vec![0.0_f64; m_s],
+                vec![0.0_f64; m_s],
+                vec![0.0_f64; m_s],
+                vec![0.0_f64; m_s],
+            );
+            let (mut ym_o, mut ym_ref) = (Mat::zeros(m_s, 4), Mat::zeros(m_s, 4));
+
+            let (t_proj, t_wproj) = pair(
+                1,
+                6,
+                inner_p,
+                || {
+                    y_p.copy_from_slice(black_box(y_s.as_slice()));
+                    proj_s
+                        .project_in_place(&mut y_p, &mut ws_s)
+                        .map_err(err_s)?;
+                    black_box(&y_p);
+                    Ok(())
+                },
+                || {
+                    y_ref.copy_from_slice(black_box(y_s.as_slice()));
+                    wop_ref
+                        .project_in_place(&mut y_ref, &mut ws_ref)
+                        .map_err(err_s)?;
+                    black_box(&y_ref);
+                    Ok(())
+                },
+            )?;
+            runner.record_bench(
+                &format!("CertifiedMgs2 project_ip {tag} m={m_s} r={r_s}"),
+                t_proj,
+                t_wproj,
+                Baseline::SelfRef,
+            );
+
+            let (t_cert, t_proj2) = pair(
+                1,
+                6,
+                inner_p,
+                || {
+                    y_c.copy_from_slice(black_box(y_s.as_slice()));
+                    proj_s
+                        .project_certified_in_place(&mut y_c, &mut d_c, &mut ws_s)
+                        .map_err(err_s)?;
+                    black_box((&y_c, &d_c));
+                    Ok(())
+                },
+                || {
+                    y_p.copy_from_slice(black_box(y_s.as_slice()));
+                    proj_s
+                        .project_in_place(&mut y_p, &mut ws_ref)
+                        .map_err(err_s)?;
+                    black_box(&y_p);
+                    Ok(())
+                },
+            )?;
+            runner.record_bench(
+                &format!("CertifiedMgs2 proj_cert_ip {tag} m={m_s} r={r_s}"),
+                t_cert,
+                t_proj2,
+                Baseline::SelfRef,
+            );
+
+            let (t_mat, t_wmat) = pair(
+                1,
+                6,
+                (inner_p / 2).max(1),
+                || {
+                    proj_s
+                        .project_mat_into(black_box(ym_s.as_ref()), ym_o.as_mut(), &mut ws_s)
+                        .map_err(err_s)?;
+                    black_box(&ym_o);
+                    Ok(())
+                },
+                || {
+                    wop_ref
+                        .project_mat_into(black_box(ym_s.as_ref()), ym_ref.as_mut(), &mut ws_ref)
+                        .map_err(err_s)?;
+                    black_box(&ym_ref);
+                    Ok(())
+                },
+            )?;
+            runner.record_bench(
+                &format!("CertifiedMgs2 proj_mat k=4 {tag} m={m_s} r={r_s}"),
+                t_mat,
+                t_wmat,
+                Baseline::SelfRef,
+            );
+        }
     }
 
     Ok(())

@@ -9,14 +9,15 @@
 #![forbid(unsafe_code)]
 
 use linearspan_core::{
-    Col, Error, Mat, MatMut, MatRef, Result, Workspace, WorkspaceFrame, validate_finite_mat_named,
-    validate_finite_slice_named,
+    Col, Error, Mat, MatMut, MatRef, Result, Workspace, WorkspaceFrame, two_sum,
+    validate_finite_mat_named, validate_finite_slice_named,
 };
 
 use crate::{ilog2_floor_pos, pow2_f64, scale_by_pow2_exp};
 
 use super::certified::{
-    CertifiedMgs2Projector, SUBNORMAL_MIN, U_F64, dot_rounding_depth, gamma, inflate_norm_upper,
+    CertifiedMgs2Projector, SUBNORMAL_MIN, U_F64, dekker_two_prod_in_range, dot_rounding_depth,
+    gamma, inflate_norm_upper,
 };
 use super::{PANEL_ROW_BLK, SMALL_MGS_MAX_RANK, check_mat_bytes, dim_mismatch};
 
@@ -26,7 +27,7 @@ const NORM_FAST_FLOOR: f64 = pow2_f64(-800);
 
 /// Canonical 4-lane non-FMA IEEE-754 inner product with fixed parenthesization
 /// `(s[0] + s[1]) + (s[2] + s[3]) + tail`, guaranteeing `0`-ULP invariance across all targets.
-#[inline]
+#[inline(always)]
 pub(super) fn dot_non_fma_4lane(a: &[f64], b: &[f64]) -> f64 {
     let (ac, ar) = a.as_chunks::<4>();
     let (bc, br) = b.as_chunks::<4>();
@@ -44,8 +45,386 @@ pub(super) fn dot_non_fma_4lane(a: &[f64], b: &[f64]) -> f64 {
     total
 }
 
+/// 4-column batched strict non-FMA inner products `coeff[j] = dot_non_fma_4lane(qw_j, y)` with
+/// `0`-ULP bitwise parity against sequential [`dot_non_fma_4lane`] calls and 4x lower `y` traffic.
+#[inline(always)]
+pub(super) fn dot_4col_non_fma_4lane(
+    qw_hat_flat: &[f64],
+    m: usize,
+    y: &[f64],
+    coeff: &mut [f64],
+    err_msg: &'static str,
+) -> Result<()> {
+    let r = coeff.len();
+    let (yc, yr) = y.as_chunks::<4>();
+    let full_m4 = yc.len() * 4;
+    let mut j = 0_usize;
+    while j + 4 <= r {
+        let q0 = qw_hat_flat[j * m..j * m + full_m4].as_chunks::<4>().0;
+        let q1 = qw_hat_flat[(j + 1) * m..(j + 1) * m + full_m4]
+            .as_chunks::<4>()
+            .0;
+        let q2 = qw_hat_flat[(j + 2) * m..(j + 2) * m + full_m4]
+            .as_chunks::<4>()
+            .0;
+        let q3 = qw_hat_flat[(j + 3) * m..(j + 3) * m + full_m4]
+            .as_chunks::<4>()
+            .0;
+        let (mut s0, mut s1, mut s2, mut s3) =
+            ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+        for (idx, &yv) in yc.iter().enumerate() {
+            let (u0, u1, u2, u3) = (q0[idx], q1[idx], q2[idx], q3[idx]);
+            for lane in 0..4 {
+                s0[lane] += u0[lane] * yv[lane];
+                s1[lane] += u1[lane] * yv[lane];
+                s2[lane] += u2[lane] * yv[lane];
+                s3[lane] += u3[lane] * yv[lane];
+            }
+        }
+        let sums = [s0, s1, s2, s3];
+        for (c, sc) in sums.iter().enumerate() {
+            let mut tot = (sc[0] + sc[1]) + (sc[2] + sc[3]);
+            let qt = &qw_hat_flat[(j + c) * m + full_m4..(j + c + 1) * m];
+            for (&qv, &yv) in qt.iter().zip(yr) {
+                tot += qv * yv;
+            }
+            if !tot.is_finite() {
+                return Err(Error::NumericalInstability {
+                    detail: err_msg.to_owned(),
+                });
+            }
+            coeff[j + c] = tot;
+        }
+        j += 4;
+    }
+    while j < r {
+        let cj = dot_non_fma_4lane(&qw_hat_flat[j * m..(j + 1) * m], y);
+        if !cj.is_finite() {
+            return Err(Error::NumericalInstability {
+                detail: err_msg.to_owned(),
+            });
+        }
+        coeff[j] = cj;
+        j += 1;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn slice_all_finite_4lane(xs: &[f64]) -> bool {
+    let (chunks, tail) = xs.as_chunks::<4>();
+    let mut ok = [true; 4];
+    for c in chunks {
+        ok[0] &= c[0].is_finite();
+        ok[1] &= c[1].is_finite();
+        ok[2] &= c[2].is_finite();
+        ok[3] &= c[3].is_finite();
+    }
+    let mut all = (ok[0] & ok[1]) & (ok[2] & ok[3]);
+    for &x in tail {
+        all &= x.is_finite();
+    }
+    all
+}
+
+/// 16-row register-blocked unit-stride non-FMA subtraction `y -= hat_Q * coeff` in strictly
+/// ascending `j = 0..r` order (`0`-ULP identical to per-row inner `j`, reading/writing `y` once
+/// per tile in 4 YMM registers with hoisted finiteness verification).
+#[inline(always)]
+pub(super) fn sub_q_coeff_strip_tiled(
+    q_hat_flat: &[f64],
+    m: usize,
+    y: &mut [f64],
+    coeff: &[f64],
+    err_msg: &'static str,
+) -> Result<()> {
+    let full_m16 = (m / 16) * 16;
+    let mut r0 = 0_usize;
+    while r0 < full_m16 {
+        let mut c0 = [y[r0], y[r0 + 1], y[r0 + 2], y[r0 + 3]];
+        let mut c1 = [y[r0 + 4], y[r0 + 5], y[r0 + 6], y[r0 + 7]];
+        let mut c2 = [y[r0 + 8], y[r0 + 9], y[r0 + 10], y[r0 + 11]];
+        let mut c3 = [y[r0 + 12], y[r0 + 13], y[r0 + 14], y[r0 + 15]];
+        for (j, &cj) in coeff.iter().enumerate() {
+            let q = &q_hat_flat[j * m + r0..j * m + r0 + 16];
+            for l in 0..4 {
+                c0[l] -= q[l] * cj;
+                c1[l] -= q[l + 4] * cj;
+                c2[l] -= q[l + 8] * cj;
+                c3[l] -= q[l + 12] * cj;
+            }
+        }
+        y[r0..r0 + 4].copy_from_slice(&c0);
+        y[r0 + 4..r0 + 8].copy_from_slice(&c1);
+        y[r0 + 8..r0 + 12].copy_from_slice(&c2);
+        y[r0 + 12..r0 + 16].copy_from_slice(&c3);
+        r0 += 16;
+    }
+    if full_m16 < m {
+        let y_tail = &mut y[full_m16..m];
+        for (j, &cj) in coeff.iter().enumerate() {
+            let q_tail = &q_hat_flat[j * m + full_m16..(j + 1) * m];
+            for (yi, &qi) in y_tail.iter_mut().zip(q_tail) {
+                *yi -= qi * cj;
+            }
+        }
+    }
+    if !slice_all_finite_4lane(y) {
+        return Err(Error::NumericalInstability {
+            detail: err_msg.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// 16-row register-blocked non-FMA subtraction `y -= hat_Q * coeff` fused with
+/// `sum_abs_out[i] = |y_in[i]| + |y_out[i]|` in a single pass over `y`.
+#[inline(always)]
+pub(super) fn sub_q_coeff_strip_tiled_abs_sum(
+    q_hat_flat: &[f64],
+    m: usize,
+    y: &mut [f64],
+    sum_abs_out: &mut [f64],
+    coeff: &[f64],
+    err_msg: &'static str,
+) -> Result<()> {
+    let full_m16 = (m / 16) * 16;
+    let mut r0 = 0_usize;
+    while r0 < full_m16 {
+        let mut c0 = [y[r0], y[r0 + 1], y[r0 + 2], y[r0 + 3]];
+        let mut c1 = [y[r0 + 4], y[r0 + 5], y[r0 + 6], y[r0 + 7]];
+        let mut c2 = [y[r0 + 8], y[r0 + 9], y[r0 + 10], y[r0 + 11]];
+        let mut c3 = [y[r0 + 12], y[r0 + 13], y[r0 + 14], y[r0 + 15]];
+        let a0 = [c0[0].abs(), c0[1].abs(), c0[2].abs(), c0[3].abs()];
+        let a1 = [c1[0].abs(), c1[1].abs(), c1[2].abs(), c1[3].abs()];
+        let a2 = [c2[0].abs(), c2[1].abs(), c2[2].abs(), c2[3].abs()];
+        let a3 = [c3[0].abs(), c3[1].abs(), c3[2].abs(), c3[3].abs()];
+        for (j, &cj) in coeff.iter().enumerate() {
+            let q = &q_hat_flat[j * m + r0..j * m + r0 + 16];
+            for l in 0..4 {
+                c0[l] -= q[l] * cj;
+                c1[l] -= q[l + 4] * cj;
+                c2[l] -= q[l + 8] * cj;
+                c3[l] -= q[l + 12] * cj;
+            }
+        }
+        y[r0..r0 + 4].copy_from_slice(&c0);
+        y[r0 + 4..r0 + 8].copy_from_slice(&c1);
+        y[r0 + 8..r0 + 12].copy_from_slice(&c2);
+        y[r0 + 12..r0 + 16].copy_from_slice(&c3);
+        let a_out = &mut sum_abs_out[r0..r0 + 16];
+        for l in 0..4 {
+            a_out[l] = a0[l] + c0[l].abs();
+            a_out[l + 4] = a1[l] + c1[l].abs();
+            a_out[l + 8] = a2[l] + c2[l].abs();
+            a_out[l + 12] = a3[l] + c3[l].abs();
+        }
+        r0 += 16;
+    }
+    if full_m16 < m {
+        for (dst, &yi) in sum_abs_out[full_m16..m].iter_mut().zip(&y[full_m16..m]) {
+            *dst = yi.abs();
+        }
+        let y_tail = &mut y[full_m16..m];
+        for (j, &cj) in coeff.iter().enumerate() {
+            let q_tail = &q_hat_flat[j * m + full_m16..(j + 1) * m];
+            for (yi, &qi) in y_tail.iter_mut().zip(q_tail) {
+                *yi -= qi * cj;
+            }
+        }
+        for (dst, &yi) in sum_abs_out[full_m16..m].iter_mut().zip(&y[full_m16..m]) {
+            *dst += yi.abs();
+        }
+    }
+    if !slice_all_finite_4lane(y) {
+        return Err(Error::NumericalInstability {
+            detail: err_msg.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn dot2_merge_4lane(s_hi: [f64; 4], s_lo: [f64; 4], abs_sum: [f64; 4], init_hi: f64) -> (f64, f64) {
+    let (a_hi, e0) = two_sum(s_hi[0], s_hi[1]);
+    let (b_hi, e1) = two_sum(s_hi[2], s_hi[3]);
+    let (ab_hi, e2) = two_sum(a_hi, b_hi);
+    let (t_hi, e3) = two_sum(init_hi, ab_hi);
+    let lo = ((s_lo[0] + s_lo[1]) + (s_lo[2] + s_lo[3])) + ((e0 + e1) + (e2 + e3));
+    let abs_tot = init_hi.abs() + ((abs_sum[0] + abs_sum[1]) + (abs_sum[2] + abs_sum[3]));
+    (t_hi + lo, abs_tot)
+}
+
+/// Veltkamp-Dekker splitting constant $2^{27} + 1$.
+const DEKKER_SPLIT_4: f64 = 134_217_729.0;
+
+#[inline(always)]
+fn dekker_two_prod_4(a: [f64; 4], b: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let hi = [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]];
+    let ca = [
+        DEKKER_SPLIT_4 * a[0],
+        DEKKER_SPLIT_4 * a[1],
+        DEKKER_SPLIT_4 * a[2],
+        DEKKER_SPLIT_4 * a[3],
+    ];
+    let a_hi = [
+        ca[0] - (ca[0] - a[0]),
+        ca[1] - (ca[1] - a[1]),
+        ca[2] - (ca[2] - a[2]),
+        ca[3] - (ca[3] - a[3]),
+    ];
+    let a_lo = [
+        a[0] - a_hi[0],
+        a[1] - a_hi[1],
+        a[2] - a_hi[2],
+        a[3] - a_hi[3],
+    ];
+    let cb = [
+        DEKKER_SPLIT_4 * b[0],
+        DEKKER_SPLIT_4 * b[1],
+        DEKKER_SPLIT_4 * b[2],
+        DEKKER_SPLIT_4 * b[3],
+    ];
+    let b_hi = [
+        cb[0] - (cb[0] - b[0]),
+        cb[1] - (cb[1] - b[1]),
+        cb[2] - (cb[2] - b[2]),
+        cb[3] - (cb[3] - b[3]),
+    ];
+    let b_lo = [
+        b[0] - b_hi[0],
+        b[1] - b_hi[1],
+        b[2] - b_hi[2],
+        b[3] - b_hi[3],
+    ];
+    let err1 = [
+        hi[0] - a_hi[0] * b_hi[0],
+        hi[1] - a_hi[1] * b_hi[1],
+        hi[2] - a_hi[2] * b_hi[2],
+        hi[3] - a_hi[3] * b_hi[3],
+    ];
+    let err2 = [
+        err1[0] - a_lo[0] * b_hi[0],
+        err1[1] - a_lo[1] * b_hi[1],
+        err1[2] - a_lo[2] * b_hi[2],
+        err1[3] - a_lo[3] * b_hi[3],
+    ];
+    let err3 = [
+        err2[0] - a_hi[0] * b_lo[0],
+        err2[1] - a_hi[1] * b_lo[1],
+        err2[2] - a_hi[2] * b_lo[2],
+        err2[3] - a_hi[3] * b_lo[3],
+    ];
+    let lo = [
+        a_lo[0] * b_lo[0] - err3[0],
+        a_lo[1] * b_lo[1] - err3[1],
+        a_lo[2] * b_lo[2] - err3[2],
+        a_lo[3] * b_lo[3] - err3[3],
+    ];
+    (hi, lo)
+}
+
+#[inline(always)]
+fn two_sum_4(a: [f64; 4], b: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let s = [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let v = [s[0] - a[0], s[1] - a[1], s[2] - a[2], s[3] - a[3]];
+    let e = [
+        (a[0] - (s[0] - v[0])) + (b[0] - v[0]),
+        (a[1] - (s[1] - v[1])) + (b[1] - v[1]),
+        (a[2] - (s[2] - v[2])) + (b[2] - v[2]),
+        (a[3] - (s[3] - v[3])) + (b[3] - v[3]),
+    ];
+    (s, e)
+}
+
+/// Branchless 4-lane Ogita-Rump-Oishi `Dot2` for `(u, v)` in strict-normal range
+/// (`[2^-300, 2^300]`): unweighted `init_hi + sum_i u_i * v_i` OR pre-expanded weighted
+/// `init_hi + sum_i (wk_hi_i + wk_lo_i) * u_i` (stage-by-stage 4-wide AVX2 YMM vectorization,
+/// zero stack spills, and zero FMA).
+#[inline(always)]
+pub(super) fn dot2_1col_preweighted_fast(
+    u: &[f64],
+    wk_hi: &[f64],
+    wk_lo: Option<&[f64]>,
+    init_hi: f64,
+) -> (f64, f64) {
+    let (uc, ur) = u.as_chunks::<4>();
+    let (hc, hr) = wk_hi.as_chunks::<4>();
+    let (mut s_hi, mut s_lo, mut abs_sum) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    if let Some(lo_slice) = wk_lo {
+        let (lc, lr) = lo_slice.as_chunks::<4>();
+        for ((&uv, &hv), &lv) in uc.iter().zip(hc).zip(lc) {
+            let (p_hi, p_lo1) = dekker_two_prod_4(hv, uv);
+            let (ns, e) = two_sum_4(s_hi, p_hi);
+            s_hi = ns;
+            s_lo = [
+                s_lo[0] + (e[0] + (p_lo1[0] + lv[0] * uv[0])),
+                s_lo[1] + (e[1] + (p_lo1[1] + lv[1] * uv[1])),
+                s_lo[2] + (e[2] + (p_lo1[2] + lv[2] * uv[2])),
+                s_lo[3] + (e[3] + (p_lo1[3] + lv[3] * uv[3])),
+            ];
+            abs_sum = [
+                abs_sum[0] + p_hi[0].abs(),
+                abs_sum[1] + p_hi[1].abs(),
+                abs_sum[2] + p_hi[2].abs(),
+                abs_sum[3] + p_hi[3].abs(),
+            ];
+        }
+        for ((&ui, &hi), &li) in ur.iter().zip(hr).zip(lr) {
+            let (p_hi, p_lo1) = dekker_two_prod_in_range(hi, ui);
+            let (ns, e) = two_sum(s_hi[0], p_hi);
+            s_hi[0] = ns;
+            s_lo[0] += e + (p_lo1 + li * ui);
+            abs_sum[0] += p_hi.abs();
+        }
+    } else {
+        for (&uv, &hv) in uc.iter().zip(hc) {
+            let (p_hi, p_lo) = dekker_two_prod_4(uv, hv);
+            let (ns, e) = two_sum_4(s_hi, p_hi);
+            s_hi = ns;
+            s_lo = [
+                s_lo[0] + (e[0] + p_lo[0]),
+                s_lo[1] + (e[1] + p_lo[1]),
+                s_lo[2] + (e[2] + p_lo[2]),
+                s_lo[3] + (e[3] + p_lo[3]),
+            ];
+            abs_sum = [
+                abs_sum[0] + p_hi[0].abs(),
+                abs_sum[1] + p_hi[1].abs(),
+                abs_sum[2] + p_hi[2].abs(),
+                abs_sum[3] + p_hi[3].abs(),
+            ];
+        }
+        for (&ui, &hi) in ur.iter().zip(hr) {
+            let (p_hi, p_lo) = dekker_two_prod_in_range(ui, hi);
+            let (ns, e) = two_sum(s_hi[0], p_hi);
+            s_hi[0] = ns;
+            s_lo[0] += e + p_lo;
+            abs_sum[0] += p_hi.abs();
+        }
+    }
+    dot2_merge_4lane(s_hi, s_lo, abs_sum, init_hi)
+}
+
+/// Precompute the exact Dekker low-order residual `wk_lo[i]` of `w_hat[i] * q_hat_k[i]` into
+/// dead scratch buffer `wk_lo_out` once per `append_col` (`qw_hat_k[i]` already stores `wk_hi`).
+#[inline(always)]
+pub(super) fn precompute_wk_lo_fast(w_hat: &[f64], q_hat_k: &[f64], wk_lo_out: &mut [f64]) {
+    let (wc, wr) = w_hat.as_chunks::<4>();
+    let (kc, kr) = q_hat_k.as_chunks::<4>();
+    let (oc, or) = wk_lo_out.as_chunks_mut::<4>();
+    for ((&wv, &kv), ov) in wc.iter().zip(kc).zip(oc) {
+        let (_, lo) = dekker_two_prod_4(wv, kv);
+        *ov = lo;
+    }
+    for ((&wi, &ki), oi) in wr.iter().zip(kr).zip(or) {
+        let (_, lo) = dekker_two_prod_in_range(wi, ki);
+        *oi = lo;
+    }
+}
+
 /// Canonical 4-lane non-FMA weighted squared norm $\sum_i (\hat{w}_i v_i) v_i$.
-#[inline]
+#[inline(always)]
 fn norm_sq_non_fma_w(v: &[f64], w_hat: Option<&[f64]>) -> f64 {
     let Some(w) = w_hat else {
         return dot_non_fma_4lane(v, v);
@@ -69,6 +448,7 @@ fn norm_sq_non_fma_w(v: &[f64], w_hat: Option<&[f64]>) -> f64 {
 /// Cold prescaled 4-lane non-FMA weighted squared norm on $2^{\text{shift}} v$ with zero extra
 /// allocation.
 #[cold]
+#[inline(never)]
 fn norm_sq_non_fma_w_scaled(v: &[f64], w_hat: Option<&[f64]>, shift: i32) -> f64 {
     let (vc, vr) = v.as_chunks::<4>();
     let mut s = [0.0_f64; 4];
@@ -114,12 +494,19 @@ fn norm_sq_non_fma_w_scaled(v: &[f64], w_hat: Option<&[f64]>, shift: i32) -> f64
 ///
 /// When `prescale_exp == 0`, normalizing by `div_denom` evaluates `v[i] / div_denom`; when
 /// `prescale_exp != 0`, normalizing evaluates `scale_by_pow2_exp(v[i], -prescale_exp) / div_denom`.
+#[inline(always)]
 pub(super) fn norm_w_non_fma_safe(v: &[f64], w_hat: Option<&[f64]>) -> Result<(f64, i32, f64)> {
     let sq = norm_sq_non_fma_w(v, w_hat);
     if sq >= NORM_FAST_FLOOR && sq.is_finite() {
         let r = sq.sqrt();
         return Ok((r, 0, r));
     }
+    norm_w_non_fma_safe_cold(v, w_hat)
+}
+
+#[cold]
+#[inline(never)]
+fn norm_w_non_fma_safe_cold(v: &[f64], w_hat: Option<&[f64]>) -> Result<(f64, i32, f64)> {
     let mut max_e = i32::MIN;
     if let Some(w) = w_hat {
         for (&wi, &x) in w.iter().zip(v) {
@@ -255,33 +642,28 @@ impl CertifiedMgs2Projector {
         let q_hat_flat = self.q_hat_flat();
         let qw_hat_flat = self.qw_hat_flat();
 
-        for _pass in 0..2 {
-            for (j, slot) in coeff.iter_mut().enumerate() {
-                let cj = dot_non_fma_4lane(&qw_hat_flat[j * m..(j + 1) * m], y);
-                if !cj.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail:
-                            "CertifiedMgs2Projector projection inner product overflowed finite f64"
-                                .to_owned(),
-                    });
+        linearspan_blas::with_simd(
+            #[inline(always)]
+            || {
+                for _pass in 0..2 {
+                    dot_4col_non_fma_4lane(
+                        qw_hat_flat,
+                        m,
+                        y,
+                        coeff,
+                        "CertifiedMgs2Projector projection inner product overflowed finite f64",
+                    )?;
+                    sub_q_coeff_strip_tiled(
+                        q_hat_flat,
+                        m,
+                        y,
+                        coeff,
+                        "CertifiedMgs2Projector projection residual overflowed finite f64",
+                    )?;
                 }
-                *slot = cj;
-            }
-            for (i, yi) in y.iter_mut().enumerate() {
-                let mut cur = *yi;
-                for (j, &cj) in coeff.iter().enumerate() {
-                    cur -= q_hat_flat[j * m + i] * cj;
-                }
-                if !cur.is_finite() {
-                    return Err(Error::NumericalInstability {
-                        detail: "CertifiedMgs2Projector projection residual overflowed finite f64"
-                            .to_owned(),
-                    });
-                }
-                *yi = cur;
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     /// Project `y` onto $\operatorname{span}(B)^{\perp_W}$ and return `(y_perp, delta)` where
@@ -409,7 +791,50 @@ impl CertifiedMgs2Projector {
         let norm_inf = 1.0 / (1.0 - ((d_dot + 4) as f64) * U_F64).max(1e-300);
         let r_inf = 1.0 / (1.0 - ((r + 3) as f64) * U_F64).max(1e-300);
 
-        let (y_n0, y_exp, _) = norm_w_non_fma_safe(y, w_hat)?;
+        let (y_n0, y_exp, c1_n0, y1_n0, y1_exp, c2_n0) = linearspan_blas::with_simd(
+            #[inline(always)]
+            || -> Result<(f64, i32, f64, f64, i32, f64)> {
+                let (y_n0, y_exp, _) = norm_w_non_fma_safe(y, w_hat)?;
+
+                // Pass 1: c1_hat = hat_Q_W^T y, y^(1) = y - hat_Q c1_hat,
+                // and stash |y_i| + |y^(1)_i| directly in delta_out[i].
+                dot_4col_non_fma_4lane(
+                    qw_hat_flat,
+                    m,
+                    y,
+                    coeff,
+                    "CertifiedMgs2Projector Pass-1 inner product overflowed finite f64",
+                )?;
+                let (c1_n0, _, _) = norm_w_non_fma_safe(coeff, None)?;
+                sub_q_coeff_strip_tiled_abs_sum(
+                    q_hat_flat,
+                    m,
+                    y,
+                    delta_out,
+                    coeff,
+                    "CertifiedMgs2Projector Pass-1 residual overflowed finite f64",
+                )?;
+                let (y1_n0, y1_exp, _) = norm_w_non_fma_safe(y, w_hat)?;
+
+                // Pass 2 (unconditional): c2_hat = hat_Q_W^T y^(1), y_perp = y^(1) - hat_Q c2_hat.
+                dot_4col_non_fma_4lane(
+                    qw_hat_flat,
+                    m,
+                    y,
+                    coeff,
+                    "CertifiedMgs2Projector Pass-2 inner product overflowed finite f64",
+                )?;
+                let (c2_n0, _, _) = norm_w_non_fma_safe(coeff, None)?;
+                sub_q_coeff_strip_tiled(
+                    q_hat_flat,
+                    m,
+                    y,
+                    coeff,
+                    "CertifiedMgs2Projector Pass-2 residual overflowed finite f64",
+                )?;
+                Ok((y_n0, y_exp, c1_n0, y1_n0, y1_exp, c2_n0))
+            },
+        )?;
         let y_is_zero = y_n0 == 0.0 && y_exp == 0;
         let y_norm_hat = if y_is_zero {
             0.0
@@ -418,37 +843,7 @@ impl CertifiedMgs2Projector {
         } else {
             inflate_norm_upper(y_n0, norm_inf)
         };
-
-        // Pass 1: c1_hat = hat_Q_W^T y, y^(1) = y - hat_Q c1_hat,
-        // and stash |y_i| + |y^(1)_i| directly in delta_out[i].
-        for (j, slot) in coeff.iter_mut().enumerate() {
-            let cj = dot_non_fma_4lane(&qw_hat_flat[j * m..(j + 1) * m], y);
-            if !cj.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "CertifiedMgs2Projector Pass-1 inner product overflowed finite f64"
-                        .to_owned(),
-                });
-            }
-            *slot = cj;
-        }
-        let (c1_n0, _, _) = norm_w_non_fma_safe(coeff, None)?;
         let c1_norm_hat = inflate_norm_upper(c1_n0, r_inf);
-        for (i, (yi, d_slot)) in y.iter_mut().zip(delta_out.iter_mut()).enumerate() {
-            let y_orig = *yi;
-            let mut cur = y_orig;
-            for (j, &cj) in coeff.iter().enumerate() {
-                cur -= q_hat_flat[j * m + i] * cj;
-            }
-            if !cur.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "CertifiedMgs2Projector Pass-1 residual overflowed finite f64"
-                        .to_owned(),
-                });
-            }
-            *yi = cur;
-            *d_slot = y_orig.abs() + cur.abs();
-        }
-        let (y1_n0, y1_exp, _) = norm_w_non_fma_safe(y, w_hat)?;
         let y1_norm_hat = if y1_n0 == 0.0 && y1_exp == 0 {
             0.0
         } else if y1_n0 == 0.0 {
@@ -456,33 +851,7 @@ impl CertifiedMgs2Projector {
         } else {
             inflate_norm_upper(y1_n0, norm_inf)
         };
-
-        // Pass 2 (unconditional): c2_hat = hat_Q_W^T y^(1), y_perp = y^(1) - hat_Q c2_hat.
-        for (j, slot) in coeff.iter_mut().enumerate() {
-            let cj = dot_non_fma_4lane(&qw_hat_flat[j * m..(j + 1) * m], y);
-            if !cj.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "CertifiedMgs2Projector Pass-2 inner product overflowed finite f64"
-                        .to_owned(),
-                });
-            }
-            *slot = cj;
-        }
-        let (c2_n0, _, _) = norm_w_non_fma_safe(coeff, None)?;
         let c2_norm_hat = inflate_norm_upper(c2_n0, r_inf);
-        for (i, yi) in y.iter_mut().enumerate() {
-            let mut cur = *yi;
-            for (j, &cj) in coeff.iter().enumerate() {
-                cur -= q_hat_flat[j * m + i] * cj;
-            }
-            if !cur.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "CertifiedMgs2Projector Pass-2 residual overflowed finite f64"
-                        .to_owned(),
-                });
-            }
-            *yi = cur;
-        }
 
         if y_is_zero {
             delta_out.fill(0.0);
@@ -546,10 +915,30 @@ impl CertifiedMgs2Projector {
         let row_sub_guard = (2.0 * (r as f64) + 4.0) * SUBNORMAL_MIN;
         let q_hat_row_bound = self.q_hat_row_bound();
         let e_row_bound = self.e_row_bound();
-        for ((d_slot, &qr_i), &er_i) in delta_out.iter_mut().zip(q_hat_row_bound).zip(e_row_bound) {
-            *d_slot =
-                (gr * *d_slot + qr_i * k_q_hat + er_i * k_e_shared + row_sub_guard) * out_guard;
-        }
+        linearspan_blas::with_simd(
+            #[inline(always)]
+            || {
+                let (dc, dr) = delta_out.as_chunks_mut::<4>();
+                let (qc, qr) = q_hat_row_bound.as_chunks::<4>();
+                let (ec, er) = e_row_bound.as_chunks::<4>();
+                for ((dv, &qv), &ev) in dc.iter_mut().zip(qc).zip(ec) {
+                    *dv = [
+                        (gr * dv[0] + qv[0] * k_q_hat + ev[0] * k_e_shared + row_sub_guard)
+                            * out_guard,
+                        (gr * dv[1] + qv[1] * k_q_hat + ev[1] * k_e_shared + row_sub_guard)
+                            * out_guard,
+                        (gr * dv[2] + qv[2] * k_q_hat + ev[2] * k_e_shared + row_sub_guard)
+                            * out_guard,
+                        (gr * dv[3] + qv[3] * k_q_hat + ev[3] * k_e_shared + row_sub_guard)
+                            * out_guard,
+                    ];
+                }
+                for ((d_slot, &qr_i), &er_i) in dr.iter_mut().zip(qr).zip(er) {
+                    *d_slot = (gr * *d_slot + qr_i * k_q_hat + er_i * k_e_shared + row_sub_guard)
+                        * out_guard;
+                }
+            },
+        );
         Ok(())
     }
 
@@ -686,47 +1075,52 @@ impl CertifiedMgs2Projector {
         let qw_hat_flat = self.qw_hat_flat();
         let full_m4 = (m / 4) * 4;
 
-        let mut c0 = 0_usize;
-        while c0 < ncols {
-            let kb = (ncols - c0).min(4);
-            if kb == 4
-                && let Some(mut cols4) = out.col_slices_4_mut(0, c0, m)
-            {
-                project_4cols_col_major_strip_tiled(
-                    q_hat_flat,
-                    qw_hat_flat,
-                    m,
-                    full_m4,
-                    r,
-                    &mut cols4,
-                    &mut acc_buf[..r * 16],
-                    &mut c_buf[..r * 4],
-                )?;
-            } else if kb == 1
-                && let Some(col0) = out.col_slice_mut(0, c0, m)
-            {
-                project_1col_strip_buf(q_hat_flat, qw_hat_flat, m, col0, &mut c_buf[..r])?;
-            } else {
-                project_kb_strided_strip_tiled(
-                    q_hat_flat,
-                    qw_hat_flat,
-                    m,
-                    full_m4,
-                    r,
-                    c0,
-                    kb,
-                    out.reborrow_mut(),
-                    &mut acc_buf[..r * kb * 4],
-                    &mut c_buf[..r * kb],
-                )?;
-            }
-            c0 += kb;
-        }
-        Ok(())
+        linearspan_blas::with_simd(
+            #[inline(always)]
+            || {
+                let mut c0 = 0_usize;
+                while c0 < ncols {
+                    let kb = (ncols - c0).min(4);
+                    if kb == 4
+                        && let Some(mut cols4) = out.col_slices_4_mut(0, c0, m)
+                    {
+                        project_4cols_col_major_strip_tiled(
+                            q_hat_flat,
+                            qw_hat_flat,
+                            m,
+                            full_m4,
+                            r,
+                            &mut cols4,
+                            &mut acc_buf[..r * 16],
+                            &mut c_buf[..r * 4],
+                        )?;
+                    } else if kb == 1
+                        && let Some(col0) = out.col_slice_mut(0, c0, m)
+                    {
+                        project_1col_strip_buf(q_hat_flat, qw_hat_flat, m, col0, &mut c_buf[..r])?;
+                    } else {
+                        project_kb_strided_strip_tiled(
+                            q_hat_flat,
+                            qw_hat_flat,
+                            m,
+                            full_m4,
+                            r,
+                            c0,
+                            kb,
+                            out.reborrow_mut(),
+                            &mut acc_buf[..r * kb * 4],
+                            &mut c_buf[..r * kb],
+                        )?;
+                    }
+                    c0 += kb;
+                }
+                Ok(())
+            },
+        )
     }
 }
 
-#[inline]
+#[inline(always)]
 fn project_1col_strip_buf(
     q_hat_flat: &[f64],
     qw_hat_flat: &[f64],
@@ -735,30 +1129,20 @@ fn project_1col_strip_buf(
     coeff: &mut [f64],
 ) -> Result<()> {
     for _pass in 0..2 {
-        for (j, slot) in coeff.iter_mut().enumerate() {
-            let cj = dot_non_fma_4lane(&qw_hat_flat[j * m..(j + 1) * m], col);
-            if !cj.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail: "CertifiedMgs2Projector::project_mat_into inner product overflowed finite f64"
-                        .to_owned(),
-                });
-            }
-            *slot = cj;
-        }
-        for (i, yi) in col.iter_mut().enumerate() {
-            let mut cur = *yi;
-            for (j, &cj) in coeff.iter().enumerate() {
-                cur -= q_hat_flat[j * m + i] * cj;
-            }
-            if !cur.is_finite() {
-                return Err(Error::NumericalInstability {
-                    detail:
-                        "CertifiedMgs2Projector::project_mat_into residual overflowed finite f64"
-                            .to_owned(),
-                });
-            }
-            *yi = cur;
-        }
+        dot_4col_non_fma_4lane(
+            qw_hat_flat,
+            m,
+            col,
+            coeff,
+            "CertifiedMgs2Projector::project_mat_into inner product overflowed finite f64",
+        )?;
+        sub_q_coeff_strip_tiled(
+            q_hat_flat,
+            m,
+            col,
+            coeff,
+            "CertifiedMgs2Projector::project_mat_into residual overflowed finite f64",
+        )?;
     }
     Ok(())
 }
@@ -766,6 +1150,7 @@ fn project_1col_strip_buf(
 /// 128-row × 4-RHS strip-tiled strict non-FMA two-pass projection on 4 contiguous column slices,
 /// preserving exact 4-lane reduction order and ascending `j = 0..r` subtraction (`0`-ULP parity
 /// with single-vector [`CertifiedMgs2Projector::project_in_place`]).
+#[inline(always)]
 #[allow(
     clippy::too_many_arguments,
     reason = "Strip-tiled 4-RHS kernel takes explicit scratch slices to guarantee zero allocation."
@@ -841,37 +1226,58 @@ fn project_4cols_col_major_strip_tiled(
             }
         }
 
-        // Strip-tiled subtraction `out -= hat_Q * C` in ascending `j = 0..r` order.
+        // 4-row-vectorized × 4-RHS register-blocked subtraction `out -= hat_Q * C` in strictly
+        // ascending `j = 0..r` order: loads `cols4[0..4]` once into 4 YMM accumulators, sweeps
+        // `j = 0..r` reusing each 4-row chunk of `hat_Q`, and stores `cols4[0..4]` once.
+        let [col0, col1, col2, col3] = cols4;
         let mut r0 = 0_usize;
-        while r0 < m {
-            let blk_end = (r0 + PANEL_ROW_BLK).min(m);
-            for idx in r0..blk_end {
-                let mut cur0 = cols4[0][idx];
-                let mut cur1 = cols4[1][idx];
-                let mut cur2 = cols4[2][idx];
-                let mut cur3 = cols4[3][idx];
-                for j in 0..r {
-                    let qv = q_hat_flat[j * m + idx];
-                    let cj = j * 4;
-                    cur0 -= qv * c_blk[cj];
-                    cur1 -= qv * c_blk[cj + 1];
-                    cur2 -= qv * c_blk[cj + 2];
-                    cur3 -= qv * c_blk[cj + 3];
+        while r0 < full_m4 {
+            let mut cur0 = [col0[r0], col0[r0 + 1], col0[r0 + 2], col0[r0 + 3]];
+            let mut cur1 = [col1[r0], col1[r0 + 1], col1[r0 + 2], col1[r0 + 3]];
+            let mut cur2 = [col2[r0], col2[r0 + 1], col2[r0 + 2], col2[r0 + 3]];
+            let mut cur3 = [col3[r0], col3[r0 + 1], col3[r0 + 2], col3[r0 + 3]];
+            for j in 0..r {
+                let q = &q_hat_flat[j * m + r0..j * m + r0 + 4];
+                let cj = j * 4;
+                let (c0, c1, c2, c3) = (c_blk[cj], c_blk[cj + 1], c_blk[cj + 2], c_blk[cj + 3]);
+                for l in 0..4 {
+                    cur0[l] -= q[l] * c0;
+                    cur1[l] -= q[l] * c1;
+                    cur2[l] -= q[l] * c2;
+                    cur3[l] -= q[l] * c3;
                 }
-                if !cur0.is_finite() || !cur1.is_finite() || !cur2.is_finite() || !cur3.is_finite()
-                {
-                    return Err(Error::NumericalInstability {
-                        detail:
-                            "CertifiedMgs2Projector::project_mat_into residual overflowed finite f64"
-                                .to_owned(),
-                    });
-                }
-                cols4[0][idx] = cur0;
-                cols4[1][idx] = cur1;
-                cols4[2][idx] = cur2;
-                cols4[3][idx] = cur3;
             }
-            r0 = blk_end;
+            col0[r0..r0 + 4].copy_from_slice(&cur0);
+            col1[r0..r0 + 4].copy_from_slice(&cur1);
+            col2[r0..r0 + 4].copy_from_slice(&cur2);
+            col3[r0..r0 + 4].copy_from_slice(&cur3);
+            r0 += 4;
+        }
+        for idx in full_m4..m {
+            let (mut cur0, mut cur1, mut cur2, mut cur3) =
+                (col0[idx], col1[idx], col2[idx], col3[idx]);
+            for j in 0..r {
+                let qv = q_hat_flat[j * m + idx];
+                let cj = j * 4;
+                cur0 -= qv * c_blk[cj];
+                cur1 -= qv * c_blk[cj + 1];
+                cur2 -= qv * c_blk[cj + 2];
+                cur3 -= qv * c_blk[cj + 3];
+            }
+            col0[idx] = cur0;
+            col1[idx] = cur1;
+            col2[idx] = cur2;
+            col3[idx] = cur3;
+        }
+        if !slice_all_finite_4lane(col0)
+            || !slice_all_finite_4lane(col1)
+            || !slice_all_finite_4lane(col2)
+            || !slice_all_finite_4lane(col3)
+        {
+            return Err(Error::NumericalInstability {
+                detail: "CertifiedMgs2Projector::project_mat_into residual overflowed finite f64"
+                    .to_owned(),
+            });
         }
     }
     Ok(())
