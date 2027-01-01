@@ -21,6 +21,12 @@ oracle_files = [
     "crates/linearspan-bench/src/ordering.rs",
     "crates/linearspan-bench/src/scipy.rs",
     "crates/linearspan-bench/src/scipy/extended.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/blas.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/core_ops.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/dense_factor.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/dense_spectral.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/sparse_fft_vml.rs",
     "crates/linearspan-bench/src/scipy/wave4.rs",
     "crates/linearspan-bench/src/scipy/fft.rs",
     "crates/linearspan-bench/src/scipy/vml.rs",
@@ -76,6 +82,16 @@ bench_files = [
     "crates/linearspan-bench/src/api_coverage/fft_cov.rs",
     "crates/linearspan-bench/src/api_coverage/vml_cov.rs",
     "crates/linearspan/tests/kernel_latency.rs",
+]
+
+# Dedicated dual-polarity extreme-scale (<= 1e-160 and >= 1e+160) adversarial oracle files.
+extreme_scale_oracle_files = [
+    "crates/linearspan-bench/src/scipy/extreme_scale.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/blas.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/core_ops.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/dense_factor.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/dense_spectral.rs",
+    "crates/linearspan-bench/src/scipy/extreme_scale/sparse_fft_vml.rs",
 ]
 
 # Files whose primary function is a single timed benchmark helper module.
@@ -257,3 +273,33 @@ tracked_oracle_gaps = []
 
 # Monotonic ratchet: ZERO tracked benchmark gaps (100% benchmark coverage).
 tracked_bench_gaps = []
+
+# Purely symbolic, graph-ordering, or bit-preserving memory-layout APIs with no
+# floating-point magnitude scaling semantics.
+extreme_scale_exempt_items = [
+    "linearspan-blas::pack_row_major_to_stb_tile",
+    "linearspan-blas::transpose_tile_col_to_row",
+    "linearspan-blas::transpose_tile_col_to_row_widening",
+    "linearspan-blas::transpose_tile_row_to_col",
+    "linearspan-blas::transpose_tile_row_to_col_widening",
+    "linearspan-blas::unpack_stb_tile_to_row_major",
+    "linearspan-fft::next_smooth_len",
+    "linearspan-sparse::CscMat::from_symmetric_block_2x2_upper",
+    "linearspan-sparse::SparseSelInv::from_symbolic",
+    "linearspan-sparse::SymbolicSparseCholesky::analyze",
+    "linearspan-sparse::SymbolicSparseCholesky::analyze_with_dense_factor",
+    "linearspan-sparse::SymbolicSparseLu::analyze",
+    "linearspan-sparse::SymbolicSparseLu::analyze_view",
+    "linearspan-sparse::SymbolicSparseLu::analyze_with_order",
+    "linearspan-sparse::amd_order",
+    "linearspan-sparse::amd_order_csc",
+    "linearspan-sparse::amd_order_csc_with_dense_factor",
+    "linearspan-sparse::amd_order_with_dense_factor",
+    "linearspan-sparse::colamd_order",
+    "linearspan-sparse::colamd_order_csc",
+    "linearspan-sparse::strict_lnz_for_order",
+]
+
+# Monotonic ratchet: ZERO tracked dual-polarity extreme-scale (<= 1e-154 and >= 1e+154)
+# oracle gaps (100% live extreme-scale adversarial oracle coverage across all 508 tracked APIs).
+tracked_extreme_scale_gaps = []

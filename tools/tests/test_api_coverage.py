@@ -26,6 +26,7 @@ def _base_manifest(**overrides) -> dict:
         "crates": ["demo-crate"],
         "oracle_files": ["bench/oracles.rs"],
         "bench_files": ["bench/bench.rs"],
+        "extreme_scale_oracle_files": [],
         "whole_file_bench": [],
         "exempt_types": ["Config"],
         "exempt_method_names": ["len"],
@@ -35,6 +36,9 @@ def _base_manifest(**overrides) -> dict:
         "oracle_helper_only": [],
         "tracked_oracle_gaps": [],
         "tracked_bench_gaps": [],
+        "extreme_scale_exempt_items": [],
+        "tracked_extreme_scale_gaps": [],
+        "enforce_extreme_scale": False,
     }
     cfg.update(overrides)
     return cfg
@@ -179,6 +183,189 @@ class ApiCoverageGateTests(unittest.TestCase):
             )
             self.assertEqual(rep.findings, [])
             self.assertIn("demo-crate::helper_norm", rep.oracle_gaps)
+
+    def test_extreme_scale_ratchet_enforces_dual_polarity_and_rejects_false_credit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root,
+                "crates/demo-crate/src/lib.rs",
+                """
+                pub fn covered_f64() {}
+                pub fn sibling_o1_f64() {}
+                pub fn clamp_only_f64() {}
+                pub fn single_polarity_f64() {}
+                pub fn covered_f32() {}
+                pub fn uncovered_f32() {}
+                pub fn symbolic_order() {}
+                """,
+            )
+            _write(
+                root,
+                "bench/oracles.rs",
+                """
+                fn kitchen_sink() {
+                    for s in [1e-200_f64, 1e200_f64] {
+                        let _ = s;
+                        covered_f64();
+                    }
+                    // Sibling O(1) loop in same function must NOT inherit credit.
+                    for i in 0..4 {
+                        let _ = i;
+                        sibling_o1_f64();
+                    }
+                    // Defensive denominator clamp `.max(1e-300)` + high literal must NOT count as low.
+                    {
+                        let big = 1e200_f64;
+                        let _ = big / 1.0_f64.max(1e-300);
+                        clamp_only_f64();
+                    }
+                    // Single polarity (low only, no high >= 1e154) must NOT count.
+                    {
+                        let tiny = 1e-200_f64;
+                        let _ = tiny;
+                        single_polarity_f64();
+                    }
+                    // f32 dual polarity (<= 1e-20 and >= 1e+20).
+                    for s in [1e-25_f32, 1e25_f32] {
+                        let _ = s;
+                        covered_f32();
+                    }
+                    uncovered_f32();
+                    symbolic_order();
+                }
+                """,
+            )
+            _write(
+                root,
+                "bench/bench.rs",
+                """
+                fn run() {
+                    pair(1, 4, 1, || {
+                        covered_f64();
+                        sibling_o1_f64();
+                        clamp_only_f64();
+                        single_polarity_f64();
+                        covered_f32();
+                        uncovered_f32();
+                        symbolic_order();
+                    }, || {});
+                }
+                """,
+            )
+            rep = api_coverage.evaluate_api_coverage(
+                _base_manifest(
+                    enforce_extreme_scale=True,
+                    extreme_scale_exempt_items=["demo-crate::symbolic_order"],
+                ),
+                root,
+            )
+            self.assertEqual(
+                rep.extreme_scale_covered,
+                ["demo-crate::covered_f32", "demo-crate::covered_f64"],
+            )
+            self.assertEqual(
+                rep.extreme_scale_gaps,
+                [
+                    "demo-crate::clamp_only_f64",
+                    "demo-crate::sibling_o1_f64",
+                    "demo-crate::single_polarity_f64",
+                    "demo-crate::uncovered_f32",
+                ],
+            )
+            self.assertTrue(
+                any(
+                    "untracked extreme-scale oracle gap: `demo-crate::sibling_o1_f64`" in f
+                    for f in rep.findings
+                )
+            )
+            self.assertTrue(
+                any(
+                    "untracked extreme-scale oracle gap: `demo-crate::clamp_only_f64`" in f
+                    for f in rep.findings
+                )
+            )
+            self.assertTrue(
+                any(
+                    "untracked extreme-scale oracle gap: `demo-crate::single_polarity_f64`" in f
+                    for f in rep.findings
+                )
+            )
+            self.assertTrue(
+                any(
+                    "untracked extreme-scale oracle gap: `demo-crate::uncovered_f32`" in f
+                    for f in rep.findings
+                )
+            )
+
+            # Stale tracked extreme-scale gap must fail the monotonic ratchet.
+            rep_stale = api_coverage.evaluate_api_coverage(
+                _base_manifest(
+                    enforce_extreme_scale=True,
+                    extreme_scale_exempt_items=["demo-crate::symbolic_order"],
+                    tracked_extreme_scale_gaps=[
+                        "demo-crate::covered_f64",
+                        "demo-crate::clamp_only_f64",
+                        "demo-crate::sibling_o1_f64",
+                        "demo-crate::single_polarity_f64",
+                        "demo-crate::uncovered_f32",
+                    ],
+                ),
+                root,
+            )
+            self.assertTrue(
+                any(
+                    "stale tracked_extreme_scale_gaps entry `demo-crate::covered_f64`" in f
+                    for f in rep_stale.findings
+                )
+            )
+
+    def test_function_pointer_extreme_scale_credit_and_local_shadow_rejection(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root,
+                "crates/demo-crate/src/lib.rs",
+                "pub fn fn_ptr_target_f64(_x: &[f64], _y: &mut [f64]) {}\n"
+                "pub fn shadowed_local_f64(_x: f64) -> f64 { 0.0 }\n",
+            )
+            _write(
+                root,
+                "bench/oracles.rs",
+                "fn build_extreme() -> Vec<f64> {\n"
+                "    vec![f64::MIN_POSITIVE, f64::MAX]\n"
+                "}\n"
+                "fn eval_pair(_xs: &[f64], _f: fn(&[f64], &mut [f64])) {}\n"
+                "fn consume(_v: f64) {}\n"
+                "pub fn run() {\n"
+                "    let xs = build_extreme();\n"
+                "    eval_pair(\n"
+                "        &xs,\n"
+                "        fn_ptr_target_f64,\n"
+                "    );\n"
+                "    let shadowed_local_f64 = 1.0_f64;\n"
+                "    consume(shadowed_local_f64);\n"
+                "}\n"
+                "pub fn run_o1() {\n"
+                "    shadowed_local_f64(1.0);\n"
+                "}\n",
+            )
+            _write(
+                root,
+                "bench/bench.rs",
+                "pub fn bench() {\n"
+                "    let mut y = [0.0];\n"
+                "    fn_ptr_target_f64(&[1.0], &mut y);\n"
+                "    shadowed_local_f64(1.0);\n"
+                "}\n",
+            )
+            rep = api_coverage.evaluate_api_coverage(
+                _base_manifest(enforce_extreme_scale=True), root
+            )
+            self.assertIn("demo-crate::fn_ptr_target_f64", rep.extreme_scale_covered)
+            self.assertIn("demo-crate::shadowed_local_f64", rep.extreme_scale_gaps)
 
 
 if __name__ == "__main__":

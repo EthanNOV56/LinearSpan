@@ -790,6 +790,7 @@ def check_api_coverage(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> Chec
         f"ratcheted {rep.tracked_numerical} numerical APIs "
         f"(oracle {len(rep.oracle_covered)}/{rep.tracked_numerical}, "
         f"bench {len(rep.bench_covered)}/{rep.tracked_numerical}, "
+        f"extreme-scale {len(rep.extreme_scale_covered)}/{rep.extreme_scale_tracked}, "
         f"{rep.exempt_count} exempt)"
         if not rep.findings
         else f"{len(rep.findings)} api-coverage ratchet violation(s)"

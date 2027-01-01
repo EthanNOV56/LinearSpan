@@ -1,6 +1,7 @@
 //! Send exact binary64 fixtures to an independent NumPy/SciPy process.
 
 mod extended;
+mod extreme_scale;
 mod fft;
 mod randomized;
 mod sparse_lu;
@@ -1021,6 +1022,7 @@ pub(crate) fn run() -> Result<bool, String> {
         "NumPy/SciPy oracle suite",
     )?;
     wave4::run_wave4_exact_and_scipy_oracles()?;
+    extreme_scale::run_extreme_scale_oracles()?;
     fft::run_fft_scipy_oracles()?;
     vml::run_vml_scipy_oracles()?;
     vml_ext::run_vml_ext_oracles()?;
